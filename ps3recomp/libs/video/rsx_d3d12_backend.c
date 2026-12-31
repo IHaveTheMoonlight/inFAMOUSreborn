@@ -40,6 +40,10 @@ static int dlss_hooks_on(void) { static int on = -1; if (__builtin_expect(on < 0
 #elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
 #include <emmintrin.h>   /* baseline x86-64 / MSVC SSE2 */
 #endif
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#define RSX_HAVE_NEON 1
+#include <arm_neon.h>    /* ARM64 NEON parity for hot copies/compares/checksums */
+#endif
 #if defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__)
 #include <intrin.h>
 #endif
@@ -537,6 +541,11 @@ static inline void d3d12_texrec_copy(D3D12TexRec* dst, const D3D12TexRec* src)
     __m128i v1 = _mm_loadu_si128((const __m128i*)((const u8*)src + 16));
     _mm_storeu_si128((__m128i*)dst, v0);
     _mm_storeu_si128((__m128i*)((u8*)dst + 16), v1);
+#elif defined(RSX_HAVE_NEON)
+    const uint32x4_t v0 = vld1q_u32((const uint32_t*)(const void*)src);
+    const uint32x4_t v1 = vld1q_u32((const uint32_t*)(const void*)src + 4);
+    vst1q_u32((uint32_t*)(void*)dst, v0);
+    vst1q_u32((uint32_t*)(void*)dst + 4, v1);
 #else
     memcpy(dst, src, sizeof(*dst));
 #endif
@@ -562,6 +571,12 @@ static inline int d3d12_texrec_eq(const D3D12TexRec* a, const D3D12TexRec* b)
                                _mm_loadu_si128((const __m128i*)((const u8*)b + 16)));
     __m128i d = _mm_or_si128(d0, d1);
     return _mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_setzero_si128())) == 0xFFFF;
+#elif defined(RSX_HAVE_NEON)
+    const uint32x4_t d0 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)a),
+                                    vld1q_u32((const uint32_t*)(const void*)b));
+    const uint32x4_t d1 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)a + 4),
+                                    vld1q_u32((const uint32_t*)(const void*)b + 4));
+    return vmaxvq_u32(vorrq_u32(d0, d1)) == 0u;
 #else
     return memcmp(a, b, sizeof(*a)) == 0;
 #endif
@@ -819,6 +834,14 @@ static inline int pso_l1_key_eq(const PsoL1Key* a, const PsoL1Key* b)
                                _mm_loadu_si128((const __m128i*)((const u8*)b + 32)));
     __m128i da = _mm_or_si128(_mm_or_si128(d0, d1), d2);
     return _mm_movemask_epi8(_mm_cmpeq_epi8(da, _mm_setzero_si128())) == 0xFFFF;
+#elif defined(RSX_HAVE_NEON)
+    const uint32x4_t d0 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)a),
+                                    vld1q_u32((const uint32_t*)(const void*)b));
+    const uint32x4_t d1 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)a + 4),
+                                    vld1q_u32((const uint32_t*)(const void*)b + 4));
+    const uint32x4_t d2 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)a + 8),
+                                    vld1q_u32((const uint32_t*)(const void*)b + 8));
+    return vmaxvq_u32(vorrq_u32(vorrq_u32(d0, d1), d2)) == 0u;
 #else
     return memcmp(a, b, sizeof *a) == 0;
 #endif
@@ -997,11 +1020,13 @@ static inline void srv_alias_copy(D3D12DrawRecord* dr, const D3D12DrawRecord* sp
     dr->zsamp_rt = sp->zsamp_rt;
     dr->shkey = sp->shkey;
     dr->tex_rt_mask = sp->tex_rt_mask;
-    /* shz[]/tex_rt[] are only read for bits present in shkey/tex_rt_mask: copy
-     * the whole inline tails unconditionally (one 4B + one 16B move) and avoid
-     * hot-path branches + ctz loops when those masks are 0. */
-    memcpy(dr->shz, sp->shz, sizeof dr->shz);
-    memcpy(dr->tex_rt, sp->tex_rt, sizeof dr->tex_rt);
+    /* shz[]/tex_rt[] are only read for bits present in shkey/tex_rt_mask.
+     * Most draws sample neither shadows nor feedback RTs, so skip both tail
+     * copies entirely in that common case. */
+    if (__builtin_expect((sp->shkey | sp->tex_rt_mask) != 0u, 0)) {
+        memcpy(dr->shz, sp->shz, sizeof dr->shz);
+        memcpy(dr->tex_rt, sp->tex_rt, sizeof dr->tex_rt);
+    }
 }
 
 static inline int srv_alias_same(const D3D12DrawRecord* a, const D3D12DrawRecord* b, u32 bm)
@@ -1389,14 +1414,20 @@ static inline int vp_bits_eq(const D3D12_VIEWPORT* a, const D3D12_VIEWPORT* b)
     memcpy(&b0, (const u8*)b + 0, 8); memcpy(&b1, (const u8*)b + 8, 8); memcpy(&b2, (const u8*)b + 16, 8);
     return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0u;
 }
+static inline int rect_bits_eq(const D3D12_RECT* a, const D3D12_RECT* b)
+{
+    u64 a0, a1, b0, b1;
+    memcpy(&a0, (const u8*)a + 0, 8); memcpy(&a1, (const u8*)a + 8, 8);
+    memcpy(&b0, (const u8*)b + 0, 8); memcpy(&b1, (const u8*)b + 8, 8);
+    return ((a0 ^ b0) | (a1 ^ b1)) == 0u;
+}
 static void cmd_rect(const D3D12_VIEWPORT* vp, const D3D12_RECT* sc)
 {
     if (!s_bound_rect_valid || !vp_bits_eq(&s_bound_viewport, vp)) {
         s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, vp);
         s_bound_viewport = *vp;
     }
-    if (!s_bound_rect_valid || s_bound_scissor.left != sc->left || s_bound_scissor.top != sc->top ||
-        s_bound_scissor.right != sc->right || s_bound_scissor.bottom != sc->bottom) {
+    if (!s_bound_rect_valid || !rect_bits_eq(&s_bound_scissor, sc)) {
         s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, sc);
         s_bound_scissor = *sc;
     }
@@ -6948,6 +6979,16 @@ static u32 tex_csum_dense_avx2(const u8* base, u32 nbytes, u32 step)
  * Keeps the exact same sample positions as tex_csum_step() (so changes are
  * noticed in the same places), but breaks the 3-cycle serial FNV dependency
  * chain into four parallel lanes (4x fewer cycles per sampled word). */
+#if (defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))) && \
+    !defined(__SSE4_1__) && !defined(__AVX2__)
+/* Low 32 bits of four independent lane products (SSE2 has only 32x32->64 even lanes). */
+static inline __m128i tex_mullo_epi32_sse2(__m128i a, __m128i b)
+{
+    const __m128i e = _mm_mul_epu32(a, b);
+    const __m128i o = _mm_mul_epu32(_mm_srli_si128(a, 4), _mm_srli_si128(b, 4));
+    return _mm_unpacklo_epi64(_mm_unpacklo_epi32(e, o), _mm_unpackhi_epi32(e, o));
+}
+#endif
 static u32 tex_csum_fast_step(const u8* base, u32 nbytes, u32 step)
 {
     const u32 P = 16777619u;
@@ -6967,6 +7008,31 @@ static u32 tex_csum_fast_step(const u8* base, u32 nbytes, u32 step)
         }
         u32 lanes[4];
         _mm_storeu_si128((__m128i*)lanes, vh);
+        h0 = lanes[0]; h1 = lanes[1]; h2 = lanes[2]; h3 = lanes[3];
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+        /* Baseline x86-64 SSE2 twin of the SSE4.1 path (same four-lane FNV order). */
+        __m128i vh = _mm_setr_epi32((int)h0, (int)h1, (int)h2, (int)h3);
+        const __m128i vp = _mm_set1_epi32((int)P);
+        for (; i + 32u <= nbytes; i += 32u) {
+            vh = tex_mullo_epi32_sse2(_mm_xor_si128(vh, _mm_loadu_si128((const __m128i*)(base + i))), vp);
+            vh = tex_mullo_epi32_sse2(_mm_xor_si128(vh, _mm_loadu_si128((const __m128i*)(base + i + 16u))), vp);
+        }
+        u32 lanes[4];
+        _mm_storeu_si128((__m128i*)lanes, vh);
+        h0 = lanes[0]; h1 = lanes[1]; h2 = lanes[2]; h3 = lanes[3];
+#elif defined(RSX_HAVE_NEON)
+        /* ARM64 NEON parity: wide multiply is a direct 4-lane 32-bit low product. */
+        uint32x4_t vh = vdupq_n_u32(h0);
+        vh = vsetq_lane_u32(h1, vh, 1);
+        vh = vsetq_lane_u32(h2, vh, 2);
+        vh = vsetq_lane_u32(h3, vh, 3);
+        const uint32x4_t vp = vdupq_n_u32(P);
+        for (; i + 32u <= nbytes; i += 32u) {
+            vh = vmulq_u32(veorq_u32(vh, vld1q_u32((const uint32_t*)(const void*)(base + i))), vp);
+            vh = vmulq_u32(veorq_u32(vh, vld1q_u32((const uint32_t*)(const void*)(base + i + 16u))), vp);
+        }
+        u32 lanes[4];
+        vst1q_u32(lanes, vh);
         h0 = lanes[0]; h1 = lanes[1]; h2 = lanes[2]; h3 = lanes[3];
 #else
         for (; i + 32u <= nbytes; i += 32u) {
@@ -7230,7 +7296,7 @@ static inline void vp_tex_l1_put(u32 key, u32 w, u32 h, u32 fmt, int cube, u32 f
     l1->fs = fs; l1->cube = cube; l1->slot = slot; l1->frame = s_tex_frame;
 }
 
-static int tex_assoc_on(void)
+static inline int tex_assoc_on(void)
 {
     extern volatile int g_abx, g_ab_phase;
     if (s_tex_assoc_cfg < 0) {
@@ -8778,7 +8844,7 @@ static D3D12_NOINLINE int vp_upload_tex_slow(u32 p_off, u32 p_w, u32 p_h, u32 p_
 /* v225A: texture lookup + decode + upload time on the render thread */
 #undef TEX_CSUM
 
-static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
+static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips, int telem)
 {
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
      * tried against the TDR and does not help, because PERF shows the upload
@@ -8792,6 +8858,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
           if (++used > budget) return -1;   /* try again next frame */
       } }
     extern uint8_t* vm_base;
+    const u32 tf = s_tex_frame;
     const u32 key_off = off;         /* lookup key: the offset as bound */
     /* Hashed hints: L1 direct-mapped cache for slots already bound (used==1) this frame,
      * backed by v227A's 4-way s_tex_assoc table and an authoritative scan over [0, hwm).
@@ -8803,13 +8870,12 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
      * face stride only when the rest of the entry already matches: a valid L1 hit
      * proves the caller's fields and the heap were valid when the entry was stored. */
     {
-        const u32 tf = s_tex_frame;
         const VPTexL1Ent* l1 = &s_vp_tex_l1[tex_l1_bucket(key_off)];
         if (__builtin_expect(tf != 0u && l1->frame == tf &&
                              l1->key == key_off && l1->w == w && l1->h == h &&
                              l1->fmt == fmt && l1->cube == cube &&
                              (!cube || l1->fs == rsx_texture_cube_face_stride(fmt, w, h, mips, 0)), 1)) {
-            if (__builtin_expect(ps3_telem_enabled(), 0)) s_tex_assoc_l1++;
+            if (__builtin_expect(telem, 0)) s_tex_assoc_l1++;
             return l1->slot;
         }
     }
@@ -8831,7 +8897,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt &&
             c->cube == cube && c->face_stride == face_stride) {
             hint = i; hint_way = way;
-            if (way == 0) s_tex_assoc_first++; else s_tex_assoc_extra++;
+            if (__builtin_expect(telem, 0)) { if (way == 0) s_tex_assoc_first++; else s_tex_assoc_extra++; }
             break;
         }
     }
@@ -8839,13 +8905,13 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         hint = tex_ht_find(hh, key_off, w, h, fmt, cube, face_stride);
         if (hint >= 0) {
             hint_way = -1;
-            s_tex_assoc_extra++;
+            if (__builtin_expect(telem, 0)) s_tex_assoc_extra++;
         } else {
-            s_tex_assoc_scan++;
+            if (__builtin_expect(telem, 0)) s_tex_assoc_scan++;
         }
     }
     { static u32 report_frame = 0;
-      if (__builtin_expect(ps3_telem_enabled(), 0) && (u32)(s_tex_frame - report_frame) >= 600u) {
+      if (__builtin_expect(telem, 0) && (u32)(tf - report_frame) >= 600u) {
           report_frame = s_tex_frame;
           fprintf(stderr, "[TEX_ASSOC] last 600 frames: L1 %llu, first-way %llu, extra-way/ht %llu, misses %llu (mode %s)%c",
                   (unsigned long long)s_tex_assoc_l1, (unsigned long long)s_tex_assoc_first,
@@ -8858,13 +8924,13 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         VPTexSlot* c = &s_d3d.vp_tex[hint];
         const int i = hint;
         {
-            if (c->used_gen == s_tex_frame) {
+            if (c->used_gen == tf) {
                 if (hint_way != 0) tex_assoc_note(hh, i, assoc);
                 vp_tex_l1_put(key_off, w, h, fmt, cube, face_stride, i);
                 return i;   /* already bound this frame */
             }
             _kg_k = kg_want_kbm();
-            c->lru = s_tex_frame;
+            c->lru = tf;
             { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
               if (nocache < 0) { const char* e = getenv("TEX_NOCACHE");
                                  nocache = e ? atoi(e) : 0; }
@@ -8875,9 +8941,9 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
             const int _rw_active = tex_rwatch_on() && rsx_watch_on() && rsx_watch_ready();
             const u32 nb = tex_fast_nbytes(fmt, w, h);
             const u32 f_now = _rw_active ? *(volatile u32*)&s_frame_no : 0u;
-            if (_rw_active && tex_rwatch_clean_ro(i, c, nb, face_stride, basef, _kg_k, s_tex_frame, f_now)) {
+            if (_rw_active && tex_rwatch_clean_ro(i, c, nb, face_stride, basef, _kg_k, tf, f_now)) {
                 s_rw_tex_skip++;
-                c->used_gen = s_tex_frame; c->lru = s_tex_frame;
+                c->used_gen = tf; c->lru = tf;
                 if (hint_way != 0) tex_assoc_note(hh, i, assoc);
                 vp_tex_l1_put(key_off, w, h, fmt, cube, face_stride, i);
                 return i;
@@ -8911,7 +8977,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
                         } else { c->rw_state = 1u; c->rw_gen = 0; c->rw_kg = (u8)_kg_k; }
                     }
                 }
-                c->used_gen = s_tex_frame; c->lru = s_tex_frame;
+                c->used_gen = tf; c->lru = tf;
                 if (hint_way != 0) tex_assoc_note(hh, i, assoc);
                 vp_tex_l1_put(key_off, w, h, fmt, cube, face_stride, i);
                 return i;
@@ -8926,12 +8992,12 @@ tex_hit_done:;
                               key_off, hh, assoc, _kg_k, slot);
 }
 
-static inline int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
+static inline int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips, int telem)
 {
-    if (__builtin_expect(!ps3_telem_enabled(), 1))
-        return vp_upload_tex_slot_impl(off, w, h, fmt, cube, mips);
+    if (__builtin_expect(!telem, 1))
+        return vp_upload_tex_slot_impl(off, w, h, fmt, cube, mips, 0);
     const unsigned long long t0 = hz_tsc();
-    const int r = vp_upload_tex_slot_impl(off, w, h, fmt, cube, mips);
+    const int r = vp_upload_tex_slot_impl(off, w, h, fmt, cube, mips, 1);
     hz_add(HZ_TEX_TSC, (long long)(hz_tsc() - t0));
     return r;
 }
@@ -9499,6 +9565,36 @@ static inline int vp_cb_eq_aligned16(const void* a, const void* b, u32 bytes)
         if (_mm_movemask_epi8(_mm_cmpeq_epi8(d, z)) != 0xFFFF) return 0;
     }
     return 1;
+#elif defined(RSX_HAVE_NEON)
+    const u8* p = (const u8*)a;
+    const u8* q = (const u8*)b;
+    while (bytes >= 64u) {
+        const uint32x4_t d0 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)p),
+                                        vld1q_u32((const uint32_t*)(const void*)q));
+        const uint32x4_t d1 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)(p + 16)),
+                                        vld1q_u32((const uint32_t*)(const void*)(q + 16)));
+        const uint32x4_t d2 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)(p + 32)),
+                                        vld1q_u32((const uint32_t*)(const void*)(q + 32)));
+        const uint32x4_t d3 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)(p + 48)),
+                                        vld1q_u32((const uint32_t*)(const void*)(q + 48)));
+        const uint32x4_t d = vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3));
+        if (vmaxvq_u32(d) != 0u) return 0;
+        p += 64; q += 64; bytes -= 64u;
+    }
+    if (bytes >= 32u) {
+        const uint32x4_t d0 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)p),
+                                        vld1q_u32((const uint32_t*)(const void*)q));
+        const uint32x4_t d1 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)(p + 16)),
+                                        vld1q_u32((const uint32_t*)(const void*)(q + 16)));
+        if (vmaxvq_u32(vorrq_u32(d0, d1)) != 0u) return 0;
+        p += 32; q += 32; bytes -= 32u;
+    }
+    if (bytes >= 16u) {
+        const uint32x4_t d = veorq_u32(vld1q_u32((const uint32_t*)(const void*)p),
+                                       vld1q_u32((const uint32_t*)(const void*)q));
+        if (vmaxvq_u32(d) != 0u) return 0;
+    }
+    return 1;
 #else
     return memcmp(a, b, bytes) == 0;
 #endif
@@ -9574,6 +9670,16 @@ static inline void vp_cb_copy_aligned16(void* dst, const void* src, u32 bytes)
     if (bytes >= 16u) {
         _mm_storeu_si128((__m128i*)d, _mm_loadu_si128((const __m128i*)s));
     }
+#elif defined(RSX_HAVE_NEON)
+    while (bytes >= 32u) {
+        const uint32x4_t v0 = vld1q_u32((const uint32_t*)(const void*)s);
+        const uint32x4_t v1 = vld1q_u32((const uint32_t*)(const void*)(s + 16));
+        vst1q_u32((uint32_t*)(void*)d, v0);
+        vst1q_u32((uint32_t*)(void*)(d + 16), v1);
+        s += 32; d += 32; bytes -= 32u;
+    }
+    if (bytes >= 16u)
+        vst1q_u32((uint32_t*)(void*)d, vld1q_u32((const uint32_t*)(const void*)s));
 #else
     memcpy(d, s, bytes);
 #endif
@@ -9636,6 +9742,21 @@ static inline void vp_cb_copy_shadow_aligned16(void* dst, void* sh, const void* 
         _mm_storeu_si128((__m128i*)d, v0);
         _mm_storeu_si128((__m128i*)h, v0);
     }
+#elif defined(RSX_HAVE_NEON)
+    while (bytes >= 32u) {
+        const uint32x4_t v0 = vld1q_u32((const uint32_t*)(const void*)s);
+        const uint32x4_t v1 = vld1q_u32((const uint32_t*)(const void*)(s + 16));
+        vst1q_u32((uint32_t*)(void*)d, v0);
+        vst1q_u32((uint32_t*)(void*)(d + 16), v1);
+        vst1q_u32((uint32_t*)(void*)h, v0);
+        vst1q_u32((uint32_t*)(void*)(h + 16), v1);
+        s += 32; d += 32; h += 32; bytes -= 32u;
+    }
+    if (bytes >= 16u) {
+        const uint32x4_t v0 = vld1q_u32((const uint32_t*)(const void*)s);
+        vst1q_u32((uint32_t*)(void*)d, v0);
+        vst1q_u32((uint32_t*)(void*)h, v0);
+    }
 #else
     memcpy(d, s, bytes);
     memcpy(h, s, bytes);
@@ -9696,6 +9817,7 @@ static __attribute__((noinline)) void vp_record_fpcb_slow(
     /* Wave 57B: cache the hot per-draw/global fields once (no reloads across the slow packer). */
     const u32 fp_addr = dr ? dr->fp_addr : 0u;
     const u32 alpha_ctl = dr ? dr->alpha_ctl : 0u;
+    const int telem = ps3_telem_enabled();
     const u8 unnorm_mask = s_d3d.cur_tex_unnorm_mask;
     void* const fpcb_mapped = s_d3d.vp_fpcb_mapped;
     /* Wave 35: defer the WC slot pointer until the fast path missed. */
@@ -9770,15 +9892,15 @@ static __attribute__((noinline)) void vp_record_fpcb_slow(
             if (fpr_on && s_snap && fpm_on && m->addr == fp_addr && mlen_s && m->sp &&
                 m->sep == s_fpsnap_ep && fpm_spar(m) == par) {
                 if (__builtin_expect(rwt && m->swd_tg == rwt && (u32)(s_frame_no - m->swd_gen) < 64u, 1)) {
-                    fpr_eq = 1; s_rw_fp_skip++;
+                    fpr_eq = 1; if (__builtin_expect(telem, 0)) s_rw_fp_skip++;
                 } else if (__builtin_expect(rw_rdy && (u32)(s_frame_no - m->swd_gen) < 64u &&
                                             rsx_watch_region_clean(src, mlen_s, m->swd_gen), 1)) {
                     m->swd_tg = rwt;
-                    fpr_eq = 1; s_rw_fp_skip++;
+                    fpr_eq = 1; if (__builtin_expect(telem, 0)) s_rw_fp_skip++;
                 } else {
                     if (rw_on) rsx_watch_arm_region(src, mlen_s);
                     fpr_eq = (memcmp(src, m->sp, mlen_s) == 0);
-                    s_rw_fp_cmp++;
+                    if (__builtin_expect(telem, 0)) s_rw_fp_cmp++;
                     if (fpr_eq) { m->swd_gen = s_frame_no; m->swd_tg = 0; }
                 }
             }
@@ -9787,19 +9909,20 @@ static __attribute__((noinline)) void vp_record_fpcb_slow(
                 memcpy(&ts[20], mc->klast, (size_t)skw * 4u);
                 ((D3D12DrawRecord*)dr)->fp_uc = m->sp;
                 uh = m->smh; kwords = skw;
-                s_fpm_hit++; s_fpr_fast++;
+                if (__builtin_expect(telem, 0)) { s_fpm_hit++; s_fpr_fast++; }
             } else
             if (fpm_on && m->addr == fp_addr && mlen_s && fp_memo_match(m, mc, src, &ts[20], &mh)) {
                 const u8* uc_ = s_snap ? fpsnap_get_known(fp_addr, src, mlen_s, mh) : NULL;
                 ((D3D12DrawRecord*)dr)->fp_uc = uc_;
                 uh = uc_ ? mh : 0;
-                s_fpm_hit++;
+                if (__builtin_expect(telem, 0)) s_fpm_hit++;
                 kwords = 4u * (mc->nisk < FP_K_SLOTS ? mc->nisk : FP_K_SLOTS);
                 if (fpr_on && uc_) {
                     m->sp = uc_; m->sep = s_fpsnap_ep; m->smh = mh;
                     fpm_set_skw_spar_inv(m, kwords, par);
                     m->swd_gen = 0; m->swd_tg = 0;
-                    memcpy(mc->klast, &ts[20], (size_t)kwords * 4u); s_fpr_slow++;
+                    memcpy(mc->klast, &ts[20], (size_t)kwords * 4u);
+                    if (__builtin_expect(telem, 0)) s_fpr_slow++;
                 }
             } else {
             m->sp = NULL; m->swd_tg = 0; fpm_clear_fcb(m);
@@ -9825,7 +9948,7 @@ static __attribute__((noinline)) void vp_record_fpcb_slow(
                         mc->nisk = 0; for (u32 b_ = 0; b_ < (used_ >> 4) && b_ < 256u; b_++) mc->nisk += mc->isk[b_];
                     } else { fpm_set_len(m, 0u); fpm_clear_fcb(m); }
                 } else { fpm_set_len(m, 0u); fpm_clear_fcb(m); }
-                s_fpm_miss++;
+                if (__builtin_expect(telem, 0)) s_fpm_miss++;
             }
             }
             ((D3D12DrawRecord*)dr)->fp_uh = uh;
@@ -9871,7 +9994,7 @@ static __attribute__((noinline)) void vp_record_fpcb_slow(
         if (s_fl_meta.k == kwords && s_fl_meta.slot < s_fcb_alloc && s_fl_meta.frame == s_frame_no && s_fl_meta.batch == s_batch_epoch &&
             s_fl_meta.par == (int)par && vp_cb_eq_aligned16(s_fl, tsb, nw * 4u) && vp_cb_eq_aligned16(&s_fl[280], &tsb[280], 16u)) {
             chosen_slot = s_fl_meta.slot;
-            ((D3D12DrawRecord*)dr)->fcb_slot = chosen_slot; s_fl_hit++;
+            ((D3D12DrawRecord*)dr)->fcb_slot = chosen_slot; if (__builtin_expect(telem, 0)) s_fl_hit++;
         } else {
             chosen_slot = (s_fcb_alloc < s_max_draws) ? s_fcb_alloc++ : slot;
             float* const f_wc = (float*)((char*)fpcb_mapped
@@ -9882,7 +10005,7 @@ static __attribute__((noinline)) void vp_record_fpcb_slow(
             s_fl_meta.k = kwords; s_fl_meta.slot = chosen_slot; s_fl_meta.frame = s_frame_no; s_fl_meta.batch = s_batch_epoch; s_fl_meta.par = (int)par;
             s_fl_meta.sp = (!no_alpha && unnorm_mask == 0) ? dr->fp_uc : NULL;
             s_fl_meta.alpha = alpha_ctl; s_fl_meta.a2c = a2c; s_fl_meta.rwh = fcb_rwh;
-            s_fl_wr++;
+            if (__builtin_expect(telem, 0)) s_fl_wr++;
         }
         if (m_slow && !no_alpha && unnorm_mask == 0 && fpr_on && fpm_on &&
             m_slow->addr == fp_addr && fpm_len(m_slow) && m_slow->sp && m_slow->sp == dr->fp_uc &&
@@ -9890,7 +10013,7 @@ static __attribute__((noinline)) void vp_record_fpcb_slow(
             !(alpha_ctl & ~FPM_ALPHA_MASK) && chosen_slot < 32768u) {
             fpm_set_fcb(m_slow, chosen_slot, s_frame_no, s_batch_epoch, alpha_ctl, a2c, fcb_rwh);
         }
-        if (__builtin_expect(s_frame_no >= s_fl_rep_next, 0)) {
+        if (__builtin_expect(telem && s_frame_no >= s_fl_rep_next, 0)) {
             s_fl_rep_next = (s_frame_no / 600u + 1u) * 600u;
             fprintf(stderr, "[FPCB_STAGE] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_fl_hit,
                     (unsigned long long)s_fl_wr, 100.0 * s_fl_hit / (double)(s_fl_hit + s_fl_wr + 1), 10);
@@ -9917,6 +10040,12 @@ static inline void vcb_mask_or16(u32* dm, const u32* rm)
         _mm_storeu_si128((__m128i*)(dm + i), _mm_or_si128(_mm_loadu_si128((const __m128i*)(dm + i)),
                                                           _mm_loadu_si128((const __m128i*)(rm + i))));
 }
+#elif defined(RSX_HAVE_NEON)
+static inline void vcb_mask_or16(u32* dm, const u32* rm)
+{
+    for (int i = 0; i < 16; i += 4)
+        vst1q_u32(dm + i, vorrq_u32(vld1q_u32(dm + i), vld1q_u32(rm + i)));
+}
 #else
 static inline void vcb_mask_or16(u32* dm, const u32* rm)
 {
@@ -9933,6 +10062,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
     }
     extern volatile int g_abx;
     const u32 abx = (u32)g_abx;
+    const int telem = ps3_telem_enabled();
     const u32 par = (u32)s_d3d.vp_parity;
     const VPVSEntry* const ve = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) ? &s_d3d.vp_vs[vs_idx] : NULL;
     /* v221C: s_vs_attr (only read by the frame capture) is re-written only when the attribute layout changed since the
@@ -10016,15 +10146,15 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                         const u8* fsrc = vm_base + foff;
                         int fp_eq;
                         if (__builtin_expect(rwt && mf->swd_tg == rwt && (u32)(s_frame_no - mf->swd_gen) < 64u, 1)) {
-                            fp_eq = 1; s_rw_fp_skip++;
+                            fp_eq = 1; if (__builtin_expect(telem, 0)) s_rw_fp_skip++;
                         } else if (__builtin_expect(rw_rdy && (u32)(s_frame_no - mf->swd_gen) < 64u &&
                                                     rsx_watch_region_clean(fsrc, mlen, mf->swd_gen), 1)) {
                             mf->swd_tg = rwt;
-                            fp_eq = 1; s_rw_fp_skip++;
+                            fp_eq = 1; if (__builtin_expect(telem, 0)) s_rw_fp_skip++;
                         } else {
                             if (rw_on) rsx_watch_arm_region(fsrc, mlen);
                             fp_eq = (memcmp(fsrc, mf->sp, mlen) == 0);
-                            s_rw_fp_cmp++;
+                            if (__builtin_expect(telem, 0)) s_rw_fp_cmp++;
                             if (fp_eq) { mf->swd_gen = s_frame_no; mf->swd_tg = 0; }
                         }
                         if (__builtin_expect(fp_eq, 1)) {
@@ -10042,7 +10172,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                                 lod_sky_apply(wr, mf->sp);
                             if (__builtin_expect(glass_candidate(wr), 0))
                                 glass_apply(wr);
-                            s_fpm_hit++; s_fpr_fast++; s_fl_hit++;
+                            if (__builtin_expect(telem, 0)) { s_fpm_hit++; s_fpr_fast++; s_fl_hit++; }
                             goto fpcb_done;
                         }
                     }
@@ -10139,7 +10269,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         rsx_state* stw = (rsx_state*)st;
         const int raw_cchg = stw->vertex_constants_dirty;
         int cchg = raw_cchg;
-        stw->vertex_constants_dirty = 0;
+        if (raw_cchg) stw->vertex_constants_dirty = 0;
         if (raw_cchg && s_vcb_hn > 0) {
             const u32 rlo = st->vertex_constants_lo, rhi = st->vertex_constants_hi;
             if (__builtin_expect(rlo > rhi || rhi >= 512u, 0)) {
@@ -10221,6 +10351,24 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                                                            _mm256_loadu_si256((const __m256i*)(ve->cuse + 8)));
                             __m256i _da = _mm256_or_si256(_d0, _d1);
                             clean = _mm256_testz_si256(_da, _da);
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+                            const __m128i _z = _mm_setzero_si128();
+                            __m128i _d0 = _mm_and_si128(_mm_loadu_si128((const __m128i*)he->dirty_mask),
+                                                        _mm_loadu_si128((const __m128i*)ve->cuse));
+                            __m128i _d1 = _mm_and_si128(_mm_loadu_si128((const __m128i*)(he->dirty_mask + 4)),
+                                                        _mm_loadu_si128((const __m128i*)(ve->cuse + 4)));
+                            __m128i _d2 = _mm_and_si128(_mm_loadu_si128((const __m128i*)(he->dirty_mask + 8)),
+                                                        _mm_loadu_si128((const __m128i*)(ve->cuse + 8)));
+                            __m128i _d3 = _mm_and_si128(_mm_loadu_si128((const __m128i*)(he->dirty_mask + 12)),
+                                                        _mm_loadu_si128((const __m128i*)(ve->cuse + 12)));
+                            __m128i _da = _mm_or_si128(_mm_or_si128(_d0, _d1), _mm_or_si128(_d2, _d3));
+                            clean = _mm_movemask_epi8(_mm_cmpeq_epi8(_da, _z)) == 0xFFFF;
+#elif defined(RSX_HAVE_NEON)
+                            const uint32x4_t _d0 = vandq_u32(vld1q_u32(he->dirty_mask), vld1q_u32(ve->cuse));
+                            const uint32x4_t _d1 = vandq_u32(vld1q_u32(he->dirty_mask + 4), vld1q_u32(ve->cuse + 4));
+                            const uint32x4_t _d2 = vandq_u32(vld1q_u32(he->dirty_mask + 8), vld1q_u32(ve->cuse + 8));
+                            const uint32x4_t _d3 = vandq_u32(vld1q_u32(he->dirty_mask + 12), vld1q_u32(ve->cuse + 12));
+                            clean = vmaxvq_u32(vorrq_u32(vorrq_u32(_d0, _d1), vorrq_u32(_d2, _d3))) == 0u;
 #else
                             for (u32 wi = 0; wi < 16u; wi++) if (he->dirty_mask[wi] & ve->cuse[wi]) { clean = 0; break; }
 #endif
@@ -10248,16 +10396,18 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             }
             if (reuse) {
                 ((D3D12DrawRecord*)dr)->vcb_slot = s_vcb_last.slot;
-                s_vcb_hit++;
-                if (__builtin_expect(s_frame_no >= s_vcb_rep_next, 0)) {
-                    s_vcb_rep_next = (s_frame_no / 600u + 1u) * 600u;
-                    fprintf(stderr, "[VCB_DEDUP] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_vcb_hit,
-                            (unsigned long long)s_vcb_full, 100.0 * s_vcb_hit / (double)(s_vcb_hit + s_vcb_full + 1), 10);
-                    s_vcb_hit = s_vcb_full = 0; }
+                if (__builtin_expect(telem, 0)) {
+                    s_vcb_hit++;
+                    if (__builtin_expect(s_frame_no >= s_vcb_rep_next, 0)) {
+                        s_vcb_rep_next = (s_frame_no / 600u + 1u) * 600u;
+                        fprintf(stderr, "[VCB_DEDUP] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_vcb_hit,
+                                (unsigned long long)s_vcb_full, 100.0 * s_vcb_hit / (double)(s_vcb_hit + s_vcb_full + 1), 10);
+                        s_vcb_hit = s_vcb_full = 0; }
+                }
                 return;
             }
         }
-        s_vcb_full++;
+        if (__builtin_expect(telem, 0)) s_vcb_full++;
         const u32 vslot = (dr && s_vcb_last.alloc < s_max_draws) ? s_vcb_last.alloc++ : slot;
         if (dr) ((D3D12DrawRecord*)dr)->vcb_slot = vslot;
         s_vcb_last.slot = vslot; s_vcb_last.frame = s_frame_no; s_vcb_last.batch = s_batch_epoch; s_vcb_last.par = (int)par; s_vcb_last.vs = vs_idx; s_vcb_last.ve = ve; s_vcb_last.hash = ve ? ve->hash : 0;
@@ -11067,14 +11217,14 @@ static inline void srv_write_ex_batched(SrvCopyBatch* b, u32 heap_slot, u32 src_
  * hoisted once per frame.  Keep the exact same cache/meta semantics. */
 static inline void srv_write_ex_draw(SrvCopyBatch* b, u32 heap_slot, u32 src_slot,
                                      ID3D12Resource* res, DXGI_FORMAT fmt,
-                                     UINT mapping, int cube, int dedupe)
+                                     UINT mapping, int cube, int flags)
 {
-    if (__builtin_expect(dedupe, 1)) {
+    if (__builtin_expect(flags & 1, 1)) {   /* bit 0: SRV dedupe, bit 1: telemetry */
         const u32 i = heap_slot - DRAW_SRV_BASE;
         const u64 meta = ((u64)s_srv_gen << 32) | (u32)fmt | ((u32)mapping << 12) | ((u32)(cube != 0) << 28);
         SrvShEnt* const se = &s_srvsh[i];
         if (__builtin_expect(se->meta == meta && se->res == res, 1)) {
-            if (ps3_telem_enabled()) s_sf_srv_skips++;
+            if (__builtin_expect(flags & 2, 0)) s_sf_srv_skips++;
             return;
         }
         se->res = res;
@@ -12656,6 +12806,10 @@ static inline void rmt_mdi_write_zero_vbase(D3D12_DRAW_INDEXED_ARGUMENTS* dst, c
     const __m128i di = _mm_loadl_epi64((const __m128i*)&r->draw_count);
     _mm_storeu_si128((__m128i*)dst, _mm_unpacklo_epi32(di, _mm_setr_epi32(1, 0, 0, 0)));
     dst->StartInstanceLocation = sinst;
+#elif defined(RSX_HAVE_NEON)
+    const uint32x4_t v = { r->draw_count, 1u, r->ib_first, 0u };
+    vst1q_u32((uint32_t*)(void*)dst, v);
+    dst->StartInstanceLocation = sinst;
 #else
     dst->IndexCountPerInstance = r->draw_count;
     dst->InstanceCount = 1u;
@@ -12671,6 +12825,10 @@ static inline void rmt_mdi_write_vbase(D3D12_DRAW_INDEXED_ARGUMENTS* dst, const 
     const __m128i di = _mm_loadl_epi64((const __m128i*)&r->draw_count);
     const __m128i ov = _mm_unpacklo_epi32(_mm_cvtsi32_si128(1), _mm_cvtsi32_si128((int)vbase));
     _mm_storeu_si128((__m128i*)dst, _mm_unpacklo_epi32(di, ov));
+    dst->StartInstanceLocation = sinst;
+#elif defined(RSX_HAVE_NEON)
+    const uint32x4_t v = { r->draw_count, 1u, r->ib_first, (u32)vbase };
+    vst1q_u32((uint32_t*)(void*)dst, v);
     dst->StartInstanceLocation = sinst;
 #else
     dst->IndexCountPerInstance = r->draw_count;
@@ -12809,6 +12967,13 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
     D3D12_VIEWPORT bound_vp = {0};
     D3D12_RECT bound_sc = {0};
     int bound_rect_valid = 0;
+    /* Chunk 0 runs on the render-thread command list right after cmd_rect(); seed its
+     * viewport/scissor shadow so the first draw does not re-emit identical state. */
+    if (jb->is_first && s_bound_rect_valid) {
+        bound_vp = s_bound_viewport;
+        bound_sc = s_bound_scissor;
+        bound_rect_valid = 1;
+    }
     float bound_dbmin = 0.0f, bound_dbmax = 0.0f;
     int bound_db_valid = 0;
 
@@ -13192,8 +13357,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     clvt->RSSetViewports(cl, 1, &dvp); bound_vp = dvp;
                     if (telem_on) st_state_chg = 1;
                 }
-                if (!bound_rect_valid || bound_sc.left != dsc.left || bound_sc.top != dsc.top ||
-                    bound_sc.right != dsc.right || bound_sc.bottom != dsc.bottom) {
+                if (!bound_rect_valid || !rect_bits_eq(&bound_sc, &dsc)) {
                     RMT_FLUSH_MDI();
                     clvt->RSSetScissorRects(cl, 1, &dsc); bound_sc = dsc;
                     if (telem_on) st_state_chg = 1;
@@ -13851,6 +14015,9 @@ rmt_pass1_done:
         memcpy(jb->zs_dirty, zs_dirty, sizeof zs_dirty);
         memcpy(jb->zs_need_init, zs_need_init, sizeof zs_need_init);
         memcpy(jb->lsk_marked, lsk_marked, sizeof lsk_marked);
+        /* Only the state at the START of each chunk is needed; the final chunk has no
+         * successor, so simulating its draws (the largest chunk) would be discarded. */
+        if (k == nw - 1) break;
         const RmtRec* const recs = s_rmt_recs;
         for (u32 d = d0; d < d1; d++) {
         const RmtRec* r = &recs[d];
@@ -13902,9 +14069,12 @@ rmt_pass1_done:
 
         const u32 mk = (u32)((sb >> 40) & 0xFFFFFFu);
         if (want != cur_rt || mk != cur_mk || want_zs != cur_zs) {
-            const int wm0 = (int)(mk & 0xFFu) - 1;
-            const int wm1 = (int)((mk >> 8) & 0xFFu) - 1;
-            const int wm2 = (int)((mk >> 16) & 0xFFu) - 1;
+            int wm0 = -1, wm1 = -1, wm2 = -1;
+            if (__builtin_expect(mk != 0u, 0)) {
+                wm0 = (int)(mk & 0xFFu) - 1;
+                wm1 = (int)((mk >> 8) & 0xFFu) - 1;
+                wm2 = (int)((mk >> 16) & 0xFFu) - 1;
+            }
             if (want_zs >= 0) { zs_st[want_zs] = D3D12_RESOURCE_STATE_DEPTH_WRITE; zs_need_init[want_zs] = 0; }
             if (want >= 0) rt_st[want] = D3D12_RESOURCE_STATE_RENDER_TARGET;
             if (wm0 >= 0) rt_st[wm0] = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -14492,6 +14662,7 @@ static void render_frame_exec(void)
     const int _pso_l1_mode = (!_pso_fpoff && !_pso_cb0 && !s_bis_literal);
     const int _pso_use_kaddr = (_pso_kaddr || s_bis_kaddr);
     const int _srv_dedupe_frame = srv_dedupe_on();
+    const int _srv_flags = (_srv_dedupe_frame ? 1 : 0) | (_sf_telem ? 2 : 0);
     u64 _srv_aliased = 0, _srv_filled = 0;
     /* Wave 32/57B: 2-entry tex_gen O(1) fast-alias (consecutive same-material
      * draws and A/B material alternation both skip hash + memcmp + tgen L1). */
@@ -14539,6 +14710,7 @@ static void render_frame_exec(void)
     int _pre_last_cw_slot = -2;
     static int _pre_cube_cfg = -1;
     if (__builtin_expect(_pre_cube_cfg < 0, 0)) { const char* e = getenv("RSX_CUBE_TEX"); _pre_cube_cfg = e ? atoi(e) : 1; }
+    const int _pre_cube_en = _pre_cube_cfg;
     u32* const _pre_bt_meta = (s_bt_on && s_bt_meta_map[fi]) ? s_bt_meta_map[fi] : NULL;
     static u64 _bt_st_pso = 0;
     static int _pre_ed = -1, _pre_sd = -1, _pre_cw = -1, _pre_en = -1, _pre_subvp_dbg = -1, _pre_tex_binddbg = -1;
@@ -14714,7 +14886,7 @@ static void render_frame_exec(void)
         const u32 _dr_meta_valid = dr->fp_meta_valid;
         const u32 _dr_unit_mask = dr_fp_unit_mask(dr);
         const u32 _cube_raw = (u32)dr->tex_cube_mask;
-        const u32 _cube_mask = _pre_cube_cfg ? _cube_raw : 0u;
+        const u32 _cube_mask = _pre_cube_en ? _cube_raw : 0u;
         const u32 _cube_eff_lo = _cube_mask & _dr_unit_mask;
         int _bt_ok = 0;
         if (__builtin_expect(_pre_bt_meta != NULL, 0)) {
@@ -14773,7 +14945,7 @@ static void render_frame_exec(void)
                     }
                     if (__builtin_expect(_ts < 0, 0)) {
                         double _tt = _pre_perf ? perf_now() : 0.0;
-                        _ts = vp_upload_tex_slot(dtex[_u].off, dtex[_u].w, dtex[_u].h, dtex[_u].fmt, 0, dtex[_u].mips);
+                        _ts = vp_upload_tex_slot(dtex[_u].off, dtex[_u].w, dtex[_u].h, dtex[_u].fmt, 0, dtex[_u].mips, _sf_telem);
                         if (_pre_perf) s_perf_tex += perf_now() - _tt;
                         if (_ts >= 0 && __builtin_expect(_snap_ok, 1))
                             _dr_snap->unit_slot[_u] = (u16)((u32)_ts << 1);
@@ -14915,15 +15087,16 @@ bt_legacy_fallback:
             _snap_srvinfo = _dr_snap->unit_srvinfo;
             _snap_slots = _dr_snap->unit_slot;
         }
+        const u32 _wbase = s_dsrv_base + _d * RSX_D3D_TEX_UNITS;   /* v225A RF_EARLY halves */
         while (_unit_mask) {
             const int _u = __builtin_ctz(_unit_mask);
             _unit_mask &= _unit_mask - 1u;
-            u32 wslot = s_dsrv_base + _d * RSX_D3D_TEX_UNITS + (u32)_u;   /* v225A RF_EARLY halves */
+            const u32 wslot = _wbase + (u32)_u;
             if (!dtex[_u].set) {
                 const int _nc = (int)((_cube_mask >> _u) & 1u);
                 srv_write_ex_draw(&_srv_cb, wslot, _nc ? SRV_SRC_NULL_CUBE : SRV_SRC_NULL_2D,
                              NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
-                             D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, _nc, _srv_dedupe_frame);
+                             D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, _nc, _srv_flags);
                 continue;
             }
             const u32 _ufmt = dtex[_u].fmt;
@@ -14943,7 +15116,7 @@ bt_legacy_fallback:
                     !(dr->zeta_off && s_zs[zi].off == dr->zeta_off)) {
                     srv_write_ex_draw(&_srv_cb, wslot, SRV_SRC_ZS_BASE + (u32)zi,
                                  s_zs[zi].res, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, _srv_dedupe_frame);
+                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, _srv_flags);
                     dr->shkey |= (1u << _u) | ((dtex[_u].zf & 7u) << (4 + 3 * _u));
                     dr->shz[_u] = (s8)zi;
                     { static int _n = 0; if ((_n < 4 && _n++ < 4))
@@ -14978,7 +15151,7 @@ bt_legacy_fallback:
                                     "colour-sampled (same size is never skipped)");
                         srv_write_ex_draw(&_srv_cb, wslot, SRV_SRC_RT_BASE + (u32)crt,
                                   _pre_off_rt[crt].res, (DXGI_FORMAT)_pre_off_rt[crt].dxgi,
-                                  rsx_remap_to_d3d(dtex[_u].ctrl1, 0x85u), 0, _srv_dedupe_frame);
+                                  rsx_remap_to_d3d(dtex[_u].ctrl1, 0x85u), 0, _srv_flags);
                         { static int _n = 0; if ((_n < 6 && _n++ < 6))
                             fprintf(stderr, "[ZETA] draw %u samples depth 0x%X on unit %d (fmt 0x%02X %ux%u) -> colour copy%c",
                                     (unsigned)_d, s_zs[zi].off, _u, dtex[_u].fmt, dtex[_u].w, dtex[_u].h, 10); }
@@ -14995,7 +15168,7 @@ bt_legacy_fallback:
                                      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
                                      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
                                      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
-                                     D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1), 0, _srv_dedupe_frame);
+                                     D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1), 0, _srv_flags);
                     zset_add_wh(s_zset_shadow, s_zset_shadow_wh, &s_zset_shadow_n,
                                 dtex[_u].raw,
                                 (dtex[_u].w << 16) | (dtex[_u].h & 0xFFFFu),
@@ -15007,11 +15180,11 @@ bt_legacy_fallback:
                     continue;
                 }
             }
-            const int _scr_fmt_ok = !(_ubf == 0x81 || _ubf == 0x8B ||
-                                      (_ubf >= 0x86 && _ubf <= 0x88));
             if (!_decl_cube && _pre_screen_copy &&
                 !(_pre_disp_rt && _u_lr >= 0) &&
                 dtex[_u].w == _pre_w && dtex[_u].h == _pre_h) {
+                const int _scr_fmt_ok = !(_ubf == 0x81 || _ubf == 0x8B ||
+                                          (_ubf >= 0x86 && _ubf <= 0x88));
                 if (_pre_en && (_scr_fmt_ok || _pre_en >= 2)) {
                     { static int _n = 0; if ((_n < 3 && _n++ < 3))
                         fprintf(stderr, "[SCREENTEX] bound frame copy at unit %d for"
@@ -15019,7 +15192,7 @@ bt_legacy_fallback:
                                 dtex[_u].w, dtex[_u].h, 10); }
                     srv_write_ex_draw(&_srv_cb, wslot, SRV_SRC_SCREEN_COPY,
                               _pre_screen_copy, DXGI_FORMAT_R8G8B8A8_UNORM,
-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, _srv_dedupe_frame);
+                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, _srv_flags);
                     continue;
                 }
             }
@@ -15057,7 +15230,7 @@ bt_legacy_fallback:
                               (_ubf == 0x85u) ? (_snap_srvinfo
                                   ? (_snap_srvinfo[_u] & 0xFFFFu)
                                   : srv_tex_info(dtex[_u].fmt, dtex[_u].w, dtex[_u].h, dtex[_u].ctrl1) & 0xFFFFu)
-                                 : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, _srv_dedupe_frame);
+                                 : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, _srv_flags);
                     continue;
                 }
                 const u32 _bf = _ubf;
@@ -15074,7 +15247,7 @@ bt_legacy_fallback:
                         double _tt = _pre_perf ? perf_now() : 0.0;
                         ts = vp_upload_tex_slot(dtex[_u].off, dtex[_u].w,
                                                 dtex[_u].h, dtex[_u].fmt,
-                                                _cube, dtex[_u].mips);
+                                                _cube, dtex[_u].mips, _sf_telem);
                         if (_pre_perf) s_perf_tex += perf_now() - _tt;
                         if (ts >= 0 && __builtin_expect(_snap_slots != NULL, 1))
                             _dr_snap->unit_slot[_u] = (u16)(((u32)ts << 1) | (u32)_cube);
@@ -15089,12 +15262,12 @@ bt_legacy_fallback:
                             : srv_tex_info(dtex[_u].fmt, dtex[_u].w, dtex[_u].h, dtex[_u].ctrl1);
                         srv_write_ex_draw(&_srv_cb, wslot, SRV_SRC_VPTEX_BASE + (u32)ts,
                                   _pre_vp_tex[ts].res, (DXGI_FORMAT)(_ui >> 16),
-                                  _ui & 0xFFFFu, _cube, _srv_dedupe_frame);
+                                  _ui & 0xFFFFu, _cube, _srv_flags);
                         continue;
                     }
                 }
             }
-            {
+            if (__builtin_expect(_sf_telem, 0)) {
                 extern volatile long g_v244_tex_null, g_v244_tex_noslot;
                 static u32 rep = 0; g_v244_tex_null++;
                 if (_pre_frame_no / 600u != rep) { rep = _pre_frame_no / 600u;
@@ -15108,7 +15281,7 @@ bt_legacy_fallback:
                         dtex[_u].h, dtex[_u].fmt, 10); } }
             srv_write_ex_draw(&_srv_cb, wslot, _decl_cube ? SRV_SRC_NULL_CUBE : SRV_SRC_NULL_2D,
                          NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
-                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, _decl_cube, _srv_dedupe_frame);
+                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, _decl_cube, _srv_flags);
         }
         srv_batch_flush(&_srv_cb);
         }
@@ -15158,12 +15331,11 @@ bt_skip_srv:
                 const u32 _vs_hash_k = (_vs_k >= 0) ? _pre_vp_vs[_vs_k].hash : 0u;
                 const u32 _kaddr = _pso_use_kaddr ? _fp_addr_d : 0u;
                 const u32 _uhash = dr->fp_code_hash ^ 0xB0FFE7EDu;
-                int _mru_i = -1;
                 if (__builtin_expect(_p_l1[_p_mru].pso != NULL &&
                     pso_l1_key_match(&_p_l1[_p_mru].key, _kaddr, _uhash, _blend_d, _cmk,
                                      _cull_d, _cbsh, _vs_hash_k, _cur_vp_gen,
                                      (u32)_rtfmt, _vs_k, _expt, (u32)_nrts), 1)) {
-                    _mru_i = _p_mru;
+                    dr->pso_memo = _p_l1[_p_mru].pso;
                 } else {
                     /* Steady-state consecutive draws hit the scalar compare above
                      * without materializing the 48 B key.  State switches build the
@@ -15174,6 +15346,7 @@ bt_skip_srv:
                         (u32)_rtfmt, _vs_k, _expt, (u32)_nrts
                     };
                     const u32 _tag = pso_key_tag(&_ck);
+                    int _mru_i = -1;
                     for (int _mi = 0; _mi < 4; _mi++) {
                         if (_mi != _p_mru && _p_l1[_mi].tag == _tag && _p_l1[_mi].pso &&
                             pso_l1_key_eq(&_p_l1[_mi].key, &_ck)) { _mru_i = _mi; break; }
@@ -15740,8 +15913,8 @@ bt_skip_srv:
                 s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &vbv0);
             }
             int vp_memo_valid = 0, vp_memo_rt = -99;
-            u32 vp_memo_x = 0, vp_memo_y = 0, vp_memo_w = 0, vp_memo_h = 0, vp_memo_rtoff = 0, vp_memo_rtw = 0, vp_memo_rth = 0;
-            u32 vp_memo_zmin = 0, vp_memo_zmax = 0;
+            u32 vp_memo_rtoff = 0, vp_memo_rtw = 0, vp_memo_rth = 0;
+            u64 vp_memo_xy = 0, vp_memo_wh = 0, vp_memo_zmm = 0;
             u32 last_zoff = 0, last_zw = 0, last_zh = 0;
             int last_zs_slot = -1;
             gq_mark(GQ_VPBEGIN);   /* v199 */
@@ -16161,12 +16334,12 @@ bt_skip_srv:
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
                 {
-                    u32 _zmin_b, _zmax_b;
-                    memcpy(&_zmin_b, &dr->zmin, 4); memcpy(&_zmax_b, &dr->zmax, 4);
+                    u64 cur_xy, cur_wh, cur_zmm;
+                    memcpy(&cur_xy, &dr->vp_x, 8);
+                    memcpy(&cur_wh, &dr->vp_w, 8);
+                    memcpy(&cur_zmm, &dr->zmin, 8);
                     if (!vp_memo_valid || cur_rt != vp_memo_rt ||
-                        dr->vp_x != vp_memo_x || dr->vp_y != vp_memo_y ||
-                        dr->vp_w != vp_memo_w || dr->vp_h != vp_memo_h ||
-                        _zmin_b != vp_memo_zmin || _zmax_b != vp_memo_zmax ||
+                        ((cur_xy ^ vp_memo_xy) | (cur_wh ^ vp_memo_wh) | (cur_zmm ^ vp_memo_zmm)) != 0u ||
                         (dr->rt_off != 0) != (vp_memo_rtoff != 0) ||
                         (dr->rt_off && (dr->rt_w != vp_memo_rtw || dr->rt_h != vp_memo_rth))) {
                         float tw = (cur_rt >= 0) ? (float)_rec_off_rt[cur_rt].w : (float)BBW;
@@ -16200,8 +16373,7 @@ bt_skip_srv:
                         dvp_w = dvp.Width;    dvp_h = dvp.Height;
                         cmd_rect(&dvp, &dsc);
                         vp_memo_valid = 1; vp_memo_rt = cur_rt;
-                        vp_memo_x = dr->vp_x; vp_memo_y = dr->vp_y; vp_memo_w = dr->vp_w; vp_memo_h = dr->vp_h;
-                        vp_memo_zmin = _zmin_b; vp_memo_zmax = _zmax_b;
+                        vp_memo_xy = cur_xy; vp_memo_wh = cur_wh; vp_memo_zmm = cur_zmm;
                         vp_memo_rtoff = dr->rt_off; vp_memo_rtw = dr->rt_w; vp_memo_rth = dr->rt_h;
                     }
                     if (__builtin_expect(s_rec_vslog_n != 0, 0)) {
@@ -18563,13 +18735,27 @@ static u32 s_vc_hint_n = 0, s_vc_hint_mn = 0, s_vc_hint_mx = 0;
 static const u32* s_vc_mm_L = NULL;
 static u32 s_vc_mm_n = 0, s_vc_mm_mn = 0, s_vc_mm_mx = 0;
 static int s_vc_mm_ok = 0;
-/* Wave 40E/57: exact u32 min/max and index rewrite helpers shared by vib_build, vc_lookup
- * and drw_regions. AVX2 (16 indices/iter), SSE4.1 (16/iter), SSE2 (16/8 index rewrite),
- * 4-way scalar fallback for every other host CPU. */
+/* Wave 40E/57/pass-10: exact u32 min/max and index rewrite helpers shared by vib_build,
+ * vc_lookup and drw_regions. AVX2 (16 indices/iter), SSE4.1 (16/iter), SSE2 (16/8 both
+ * min/max and index ops), ARM64 NEON (16/8), 4-way scalar fallback for every other host CPU. */
+#if (defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))) && \
+    !defined(__SSE4_1__) && !defined(__AVX2__)
+static inline __m128i vc_sse2_min_epi32(__m128i a, __m128i b)
+{
+    const __m128i gt = _mm_cmpgt_epi32(a, b);
+    return _mm_or_si128(_mm_and_si128(gt, b), _mm_andnot_si128(gt, a));
+}
+static inline __m128i vc_sse2_max_epi32(__m128i a, __m128i b)
+{
+    const __m128i gt = _mm_cmpgt_epi32(a, b);
+    return _mm_or_si128(_mm_and_si128(gt, a), _mm_andnot_si128(gt, b));
+}
+#endif
 static inline void vc_minmax_u32(const u32* L, u32 n, u32* pmn, u32* pmx)
 {
     u32 mn = 0xFFFFFFFFu, mx = 0, j = 0;
-#if defined(__AVX2__) || defined(__SSE4_1__)
+#if defined(__AVX2__) || defined(__SSE4_1__) || defined(__SSE2__) || \
+    (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))) || defined(RSX_HAVE_NEON)
     if (n >= 16) {
 #if defined(__AVX2__)
         __m256i vmn0 = _mm256_set1_epi32(-1), vmx0 = _mm256_setzero_si256();
@@ -18589,7 +18775,13 @@ static inline void vc_minmax_u32(const u32* L, u32 n, u32* pmn, u32* pmx)
         vmx0 = _mm256_max_epu32(vmx0, vmx1);
         __m128i mn128 = _mm_min_epu32(_mm256_castsi256_si128(vmn0), _mm256_extracti128_si256(vmn0, 1));
         __m128i mx128 = _mm_max_epu32(_mm256_castsi256_si128(vmx0), _mm256_extracti128_si256(vmx0, 1));
-#else   /* v242B PORT_CPU_COMPAT (no AVX2): same min/max, SSE4.1 */
+        mn128 = _mm_min_epu32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(1, 0, 3, 2)));
+        mn128 = _mm_min_epu32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(2, 3, 0, 1)));
+        mx128 = _mm_max_epu32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(1, 0, 3, 2)));
+        mx128 = _mm_max_epu32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(2, 3, 0, 1)));
+        mn = (u32)_mm_cvtsi128_si32(mn128);
+        mx = (u32)_mm_cvtsi128_si32(mx128);
+#elif defined(__SSE4_1__)   /* v242B PORT_CPU_COMPAT (no AVX2): same min/max, SSE4.1 */
         __m128i vmn0 = _mm_set1_epi32(-1), vmx0 = _mm_setzero_si128(), vmn1 = vmn0, vmx1 = vmx0;
         for (; j + 16 <= n; j += 16) {
             const __m128i a0 = _mm_loadu_si128((const __m128i*)(L + j));
@@ -18609,13 +18801,65 @@ static inline void vc_minmax_u32(const u32* L, u32 n, u32* pmn, u32* pmx)
         }
         __m128i mn128 = _mm_min_epu32(vmn0, vmn1);
         __m128i mx128 = _mm_max_epu32(vmx0, vmx1);
-#endif
         mn128 = _mm_min_epu32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(1, 0, 3, 2)));
         mn128 = _mm_min_epu32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(2, 3, 0, 1)));
         mx128 = _mm_max_epu32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(1, 0, 3, 2)));
         mx128 = _mm_max_epu32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(2, 3, 0, 1)));
         mn = (u32)_mm_cvtsi128_si32(mn128);
         mx = (u32)_mm_cvtsi128_si32(mx128);
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+        /* Baseline x86-64 SSE2: compare toggling 0x80000000 turns unsigned order into signed order. */
+        const __m128i bias = _mm_set1_epi32((int)0x80000000u);
+        __m128i vmn0 = _mm_set1_epi32(0x7FFFFFFF), vmx0 = bias, vmn1 = vmn0, vmx1 = vmx0;
+        for (; j + 16 <= n; j += 16) {
+            const __m128i a0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(L + j)), bias);
+            const __m128i a1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(L + j + 4)), bias);
+            const __m128i a2 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(L + j + 8)), bias);
+            const __m128i a3 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(L + j + 12)), bias);
+            vmn0 = vc_sse2_min_epi32(vmn0, a0); vmx0 = vc_sse2_max_epi32(vmx0, a0);
+            vmn1 = vc_sse2_min_epi32(vmn1, a1); vmx1 = vc_sse2_max_epi32(vmx1, a1);
+            vmn0 = vc_sse2_min_epi32(vmn0, a2); vmx0 = vc_sse2_max_epi32(vmx0, a2);
+            vmn1 = vc_sse2_min_epi32(vmn1, a3); vmx1 = vc_sse2_max_epi32(vmx1, a3);
+        }
+        if (j + 8 <= n) {
+            const __m128i v0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(L + j)), bias);
+            const __m128i v1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(L + j + 4)), bias);
+            vmn0 = vc_sse2_min_epi32(vmn0, v0); vmx0 = vc_sse2_max_epi32(vmx0, v0);
+            vmn1 = vc_sse2_min_epi32(vmn1, v1); vmx1 = vc_sse2_max_epi32(vmx1, v1);
+            j += 8;
+        }
+        __m128i mn128 = vc_sse2_min_epi32(vmn0, vmn1);
+        __m128i mx128 = vc_sse2_max_epi32(vmx0, vmx1);
+        mn128 = vc_sse2_min_epi32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(1, 0, 3, 2)));
+        mn128 = vc_sse2_min_epi32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(2, 3, 0, 1)));
+        mx128 = vc_sse2_max_epi32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(1, 0, 3, 2)));
+        mx128 = vc_sse2_max_epi32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(2, 3, 0, 1)));
+        mn = ((u32)_mm_cvtsi128_si32(mn128)) ^ 0x80000000u;
+        mx = ((u32)_mm_cvtsi128_si32(mx128)) ^ 0x80000000u;
+#elif defined(RSX_HAVE_NEON)
+        uint32x4_t vmn0 = vdupq_n_u32(0xFFFFFFFFu), vmx0 = vdupq_n_u32(0u);
+        uint32x4_t vmn1 = vmn0, vmx1 = vmx0;
+        for (; j + 16 <= n; j += 16) {
+            const uint32x4_t v0 = vld1q_u32(L + j);
+            const uint32x4_t v1 = vld1q_u32(L + j + 4u);
+            const uint32x4_t v2 = vld1q_u32(L + j + 8u);
+            const uint32x4_t v3 = vld1q_u32(L + j + 12u);
+            vmn0 = vminq_u32(vmn0, v0); vmx0 = vmaxq_u32(vmx0, v0);
+            vmn1 = vminq_u32(vmn1, v1); vmx1 = vmaxq_u32(vmx1, v1);
+            vmn0 = vminq_u32(vmn0, v2); vmx0 = vmaxq_u32(vmx0, v2);
+            vmn1 = vminq_u32(vmn1, v3); vmx1 = vmaxq_u32(vmx1, v3);
+        }
+        if (j + 8 <= n) {
+            const uint32x4_t v0 = vld1q_u32(L + j);
+            const uint32x4_t v1 = vld1q_u32(L + j + 4u);
+            vmn0 = vminq_u32(vmn0, v0); vmx0 = vmaxq_u32(vmx0, v0);
+            vmn1 = vminq_u32(vmn1, v1); vmx1 = vmaxq_u32(vmx1, v1);
+            j += 8;
+        }
+        vmn0 = vminq_u32(vmn0, vmn1); vmx0 = vmaxq_u32(vmx0, vmx1);
+        mn = vminvq_u32(vmn0);
+        mx = vmaxvq_u32(vmx0);
+#endif
     }
 #endif
     /* 4-way scalar tail / fallback hides min/max dependency latency on non-SIMD hosts. */
@@ -18678,6 +18922,16 @@ static inline void vc_ib_fill(u32* ib, const u32* L, u32 n, u32 add)
         _mm_storeu_si128((__m128i*)(ib + j), _mm_add_epi32(_mm_loadu_si128((const __m128i*)(L + j)), va));
         j += 4u;
     }
+#elif defined(RSX_HAVE_NEON)
+    const uint32x4_t va = vdupq_n_u32(add);
+    for (; j + 16u <= n; j += 16u) {
+        vst1q_u32(ib + j, vaddq_u32(vld1q_u32(L + j), va));
+        vst1q_u32(ib + j + 4u, vaddq_u32(vld1q_u32(L + j + 4u), va));
+        vst1q_u32(ib + j + 8u, vaddq_u32(vld1q_u32(L + j + 8u), va));
+        vst1q_u32(ib + j + 12u, vaddq_u32(vld1q_u32(L + j + 12u), va));
+    }
+    for (; j + 4u <= n; j += 4u)
+        vst1q_u32(ib + j, vaddq_u32(vld1q_u32(L + j), va));
 #else
     for (; j + 4u <= n; j += 4u) {
         ib[j] = L[j] + add; ib[j + 1u] = L[j + 1u] + add;
@@ -18835,6 +19089,28 @@ static void read_guest_indices(const rsx_state* st, u32 first, u32 n, u32* dst)
             _mm_storeu_si128((__m128i*)(dst + j), _mm_cvtepu16_epi32(v));
             _mm_storeu_si128((__m128i*)(dst + j + 4), _mm_cvtepu16_epi32(_mm_srli_si128(v, 8)));
         }
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+        const __m128i z = _mm_setzero_si128();
+        for (; j + 8 <= n; j += 8) {
+            __m128i v = _mm_loadu_si128((const __m128i*)(q + (size_t)j * 2));
+            v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+            _mm_storeu_si128((__m128i*)(dst + j), _mm_unpacklo_epi16(v, z));
+            _mm_storeu_si128((__m128i*)(dst + j + 4), _mm_unpackhi_epi16(v, z));
+        }
+#elif defined(RSX_HAVE_NEON)
+        for (; j + 16 <= n; j += 16) {
+            const uint16x8_t a = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(q + (size_t)j * 2)));
+            const uint16x8_t b = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(q + (size_t)j * 2 + 16)));
+            vst1q_u32(dst + j, vmovl_u16(vget_low_u16(a)));
+            vst1q_u32(dst + j + 4, vmovl_u16(vget_high_u16(a)));
+            vst1q_u32(dst + j + 8, vmovl_u16(vget_low_u16(b)));
+            vst1q_u32(dst + j + 12, vmovl_u16(vget_high_u16(b)));
+        }
+        for (; j + 8 <= n; j += 8) {
+            const uint16x8_t a = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(q + (size_t)j * 2)));
+            vst1q_u32(dst + j, vmovl_u16(vget_low_u16(a)));
+            vst1q_u32(dst + j + 4, vmovl_u16(vget_high_u16(a)));
+        }
 #endif
         for (; j < n; j++) dst[j] = ((u32)q[(size_t)j * 2] << 8) | q[(size_t)j * 2 + 1];
     } else {
@@ -18862,6 +19138,20 @@ static void read_guest_indices(const rsx_state* st, u32 first, u32 n, u32* dst)
         for (; j + 8 <= n; j += 8) {
             _mm_storeu_si128((__m128i*)(dst + j), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(q + (size_t)j * 4)), sw32));
             _mm_storeu_si128((__m128i*)(dst + j + 4), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(q + (size_t)j * 4 + 16)), sw32));
+        }
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+        for (; j + 4 <= n; j += 4) {
+            __m128i v = _mm_loadu_si128((const __m128i*)(q + (size_t)j * 4));
+            v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+            v = _mm_shufflehi_epi16(_mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1));
+            _mm_storeu_si128((__m128i*)(dst + j), v);
+        }
+#elif defined(RSX_HAVE_NEON)
+        for (; j + 8 <= n; j += 8) {
+            uint8x16_t a = vrev32q_u8(vld1q_u8(q + (size_t)j * 4));
+            uint8x16_t b = vrev32q_u8(vld1q_u8(q + (size_t)j * 4 + 16));
+            vst1q_u8((u8*)dst + (size_t)j * 4, a);
+            vst1q_u8((u8*)dst + (size_t)(j + 4) * 4, b);
         }
 #endif
         for (; j < n; j++) { u32 w; memcpy(&w, q + (size_t)j * 4, 4); dst[j] = __builtin_bswap32(w); }
@@ -19580,7 +19870,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 dr->vs_idx = vp_get_vs(s_d3d.current_rsx_state);
                 dr->is_clear = 0;
                 dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
-                dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend); if (dr->mrtk & (1u << 20)) dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, 1);   /* v91 */
+                dr->blend_key = (dr->blend || (dr->mrtk & (1u << 20))) ? rsx_blend_key(s_d3d.current_rsx_state, 1) : 0u;   /* v91 */
                 { static int _bdbg = -1; if (__builtin_expect(_bdbg < 0, 0)) _bdbg = getenv("BLENDDBG") ? 1 : 0;
                   if (__builtin_expect(_bdbg, 0)) { static u32 seen[32]; static int ns=0;
                     u32 k = (dr->blend ? 0x80000000u : 0u) | dr->blend_key;
@@ -19724,7 +20014,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             dr->vs_idx = vp_get_vs(s_d3d.current_rsx_state);
             dr->is_clear = 0;
             dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
-            dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend); if (dr->mrtk & (1u << 20)) dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, 1);   /* v91 */
+            dr->blend_key = (dr->blend || (dr->mrtk & (1u << 20))) ? rsx_blend_key(s_d3d.current_rsx_state, 1) : 0u;   /* v91 */
             dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
             dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
             if (s_d3d.current_rsx_state) {
@@ -19955,7 +20245,7 @@ static u64 vc_hash_bytes(const u8* p, size_t n, u64 h)
  * of VP_VERT_STRIDE) -- either already there or arriving via this frame's copy -- and the
  * caller writes indices vbase + (L[j] - mn). */
 static u64 s_vc_uniq = 0;
-static u32 vc_store_list(const rsx_state* st, const u32* L, u32 n, u32* ib);
+static u32 vc_store_list(const rsx_state* st, const u32* L, u32 n, u32* ib, int telem);
 /* v192 VC_ASYNC (see vcw_* below vc_store_list) */
 #define VCW_MAXR 8
 static int vcw_active(void);
@@ -20468,7 +20758,7 @@ static inline void vcsave_set(VcSave* vs, u64 key0, u64 full, const u8* const* l
     vs->nr = nr; vs->mn = mn; vs->span = span; vs->e = e; vs->data = data; vs->pad = pad;
     vs->valid = 1;
 }
-static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* span_out, int store_only, VcSave* vs)
+static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* span_out, int store_only, VcSave* vs, int telem)
 {
     if (vs) vs->valid = 0;
     s_vc_mm_ok = 0;
@@ -20486,7 +20776,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
     if (mx < mn || span > n || span > 4096u) {
         if (!store_only) return 0;
         vcw_drain();   /* v192: vc_store_list touches the cache state the worker owns */
-        u32 u = vc_store_list(st, L, n, ib);
+        u32 u = vc_store_list(st, L, n, ib, telem);
         if (!u) return 0;
         *span_out = u; return 1;
     }
@@ -20580,7 +20870,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
             u32 sl; const int e2 = vc_find(m->full, &sl);
             if (swq) swq->sl = sl;
             if (e2 >= 0) {
-                s_vc_fk_fast++; s_vc_fk_bytes_saved += tot;
+                if (__builtin_expect(telem, 0)) { s_vc_fk_fast++; s_vc_fk_bytes_saved += tot; }
                 s_vc_ent[e2].last = s_frame_no;
                 if (vc_lru_exact()) { VcEnt* x = &s_vc_ent[e2]; if (s_vc_lru_head[x->cls] != e2) { vc_lru_unlink(e2); vc_lru_front(e2); } }
                 const u32 hdata = s_vc_ht[sl].data;
@@ -20588,14 +20878,14 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
                 vc_ib_fill(ib, L, n, vb - mn);
                 if (vs) vcsave_set(vs, key0, m->full, lo, len, (u32)nr, mn, span, e2, hdata, m->pad);
                 *span_out = span;
-                s_vc_hits++; s_vc_hitv += span;
+                if (__builtin_expect(telem, 0)) { s_vc_hits++; s_vc_hitv += span; }
                 return 1;
             }
         }
         /* slow: full hash (below), then remember it for this batch identity */
         if (sw && rsx_watch_on()) for (int r = 0; r < nr; r++) rsx_watch_arm_region(lo[r], len[r]);
         u64 fk = key;
-        for (int r = 0; r < nr; r++) { fk = vc_hash_bytes(lo[r], len[r], fk); s_vc_hashb += len[r]; }
+        for (int r = 0; r < nr; r++) { fk = vc_hash_bytes(lo[r], len[r], fk); if (__builtin_expect(telem, 0)) s_vc_hashb += len[r]; }
         if (!fk) fk = 1;
         if (sw && mapclean && fk != m->full) {   /* v220: the map said clean, the bytes changed -> a writer the hook misses */
             s_swd_missed++;
@@ -20605,7 +20895,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
         m->ik = ik; m->smp = smp; m->full = fk; m->vf = s_frame_no;
         m->pad = sw ? s_frame_no : s_ww_async ? s_ww_g : s_ww_g + 1;   /* v219 VC_WW: pages written in or after this generation invalidate this key; v220 VC_SWD: the frame it was hashed in */
         if (ww) for (int r = 0; r < nr; r++) ww_mark_used(lo[r], len[r]);
-        s_vc_fk_slow++;
+        if (__builtin_expect(telem, 0)) s_vc_fk_slow++;
         key = fk;
         if ((s_vc_tomb > VC_HT / 8)) vc_ht_rebuild();
         { u32 sl; e = vc_find(key, &sl); if (e >= 0) hit_data = s_vc_ht[sl].data; if (swq) swq->sl = sl; }
@@ -20653,7 +20943,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
                                 if ((u32)pf->e < VC_ENTS) VC_PFT0(&s_vc_ent[pf->e]); }
             else if (pf) { pf->ik = ik; pf->e = -1; }
         }
-        for (int r = 0; r < nr; r++) { key = vc_hash_bytes(lo[r], len[r], key); s_vc_hashb += len[r]; }
+        for (int r = 0; r < nr; r++) { key = vc_hash_bytes(lo[r], len[r], key); if (__builtin_expect(telem, 0)) s_vc_hashb += len[r]; }
         if (!key) key = 1;
         if ((s_vc_tomb > VC_HT / 8)) vc_ht_rebuild();
         { u32 sl; e = vc_find(key, &sl); if (e >= 0) { hit_data = s_vc_ht[sl].data; if (pf) { pf->slot = sl; pf->e = e; } }
@@ -20669,15 +20959,15 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
         else for (u32 j = 0; j < n; j++) ib[j] = vb + (L[j] - mn);
         if (vs && m_save) vcsave_set(vs, key0, key, lo, len, (u32)nr, mn, span, e, hit_data, m_save->pad);
         *span_out = span;
-        s_vc_hits++; s_vc_hitv += span;
+        if (__builtin_expect(telem, 0)) { s_vc_hits++; s_vc_hitv += span; }
         return 1;
     }
     /* miss: convert into this frame's upload chunk, copy into the cache */
     int par = s_d3d.vp_parity;
-    if (s_vc_ncp[par] >= VC_COPIES || !s_vpc_res[par][s_vpc_cur]) { s_vc_fail++; return 0; }
+    if (s_vc_ncp[par] >= VC_COPIES || !s_vpc_res[par][s_vpc_cur]) { if (__builtin_expect(telem, 0)) s_vc_fail++; return 0; }
     u32 blk = 0;
     e = vc_alloc(c, &blk);
-    if (e < 0) { s_vc_fail++; return 0; }
+    if (e < 0) { if (__builtin_expect(telem, 0)) s_vc_fail++; return 0; }
     u32 data = vc_div_vpk(blk + stride - 1u, s_vpk) * stride;
     VcEnt* x = &s_vc_ent[e];
     x->key = key; x->data = data; x->last = s_frame_no; x->live = keyed;
@@ -20697,22 +20987,22 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
     s_d3d.vp_vb_offset += (u32)bytes;
     { u32 vb = vc_div_vpk(data, s_vpk); if (pfon) vc_ib_fill(ib, L, n, vb - mn); else for (u32 j = 0; j < n; j++) ib[j] = vb + (L[j] - mn); }
     *span_out = span;
-    s_vc_miss++; s_vc_missv += span;
+    if (__builtin_expect(telem, 0)) { s_vc_miss++; s_vc_missv += span; }
     return 1;
 }
 /* Sparse list (range wider than the list): unique vertices via vib_build into the upload
  * chunk, then one copy into a fresh, unkeyed cache entry. Returns the unique count. */
-static u32 vc_store_list(const rsx_state* st, const u32* L, u32 n, u32* ib)
+static u32 vc_store_list(const rsx_state* st, const u32* L, u32 n, u32* ib, int telem)
 {
     const u32 stride = VP_VERT_STRIDE;
     int par = s_d3d.vp_parity;
-    if (s_vc_ncp[par] >= VC_COPIES || !s_vpc_res[par][s_vpc_cur]) { s_vc_fail++; return 0; }
+    if (s_vc_ncp[par] >= VC_COPIES || !s_vpc_res[par][s_vpc_cur]) { if (__builtin_expect(telem, 0)) s_vc_fail++; return 0; }
     u64 maxb = (u64)n * stride;
     int c = vc_cls_for_bytes(maxb, stride);
-    if (c >= VC_CLASSES) { s_vc_fail++; return 0; }
+    if (c >= VC_CLASSES) { if (__builtin_expect(telem, 0)) s_vc_fail++; return 0; }
     u32 blk = 0;
     int e = vc_alloc(c, &blk);
-    if (e < 0) { s_vc_fail++; return 0; }
+    if (e < 0) { if (__builtin_expect(telem, 0)) s_vc_fail++; return 0; }
     u32 data = vc_div_vpk(blk + stride - 1u, s_vpk) * stride;
     VcEnt* x = &s_vc_ent[e];
     x->key = 0x8000000000000000ull | ++s_vc_uniq; x->data = data; x->last = s_frame_no; x->live = 0;
@@ -20723,7 +21013,7 @@ static u32 vc_store_list(const rsx_state* st, const u32* L, u32 n, u32* ib)
     VcCopy* cp = &s_vc_cp[par][s_vc_ncp[par]++];
     cp->chunk = s_vpc_cur; cp->src = s_d3d.vp_vb_offset; cp->dst = data; cp->bytes = u * stride;
     s_d3d.vp_vb_offset += u * stride;
-    s_vc_miss++; s_vc_missv += u;
+    if (__builtin_expect(telem, 0)) { s_vc_miss++; s_vc_missv += u; }
     return u;
 }
 /* ===========================================================================
@@ -20758,11 +21048,12 @@ static void vcw_run(const VcwJob* j)
 {
     const u32 stride = j->stride, n = j->n, mn = j->mn, span = j->span;
     const int par = j->par;
+    const int telem = ps3_telem_enabled();
     const u32* L = s_vcw_arena + j->larena;
     u32* ib = j->ib;
     u64 key = j->key0; int e = -1; u32 data = 0;
     if (j->keyed) {
-        for (u32 r = 0; r < j->nr; r++) { key = vc_hash_bytes(j->lo[r], j->len[r], key); s_vc_hashb += j->len[r]; }
+        for (u32 r = 0; r < j->nr; r++) { key = vc_hash_bytes(j->lo[r], j->len[r], key); if (__builtin_expect(telem, 0)) s_vc_hashb += j->len[r]; }
         if (!key) key = 1;
         if ((s_vc_tomb > VC_HT / 8)) vc_ht_rebuild();
         u32 sl; e = vc_find(key, &sl); if (e >= 0) data = s_vc_ht[sl].data;
@@ -20773,7 +21064,7 @@ static void vcw_run(const VcwJob* j)
         if (vc_lru_exact()) { VcEnt* x = &s_vc_ent[e]; if (s_vc_lru_head[x->cls] != e) { vc_lru_unlink(e); vc_lru_front(e); } }
         const u32 vb = j_vpk ? vc_div_vpk(data, j_vpk) : (data / stride);
         vc_ib_fill(ib, L, n, vb - mn);
-        s_vc_hits++; s_vc_hitv += span;
+        if (__builtin_expect(telem, 0)) { s_vc_hits++; s_vc_hitv += span; }
         return;
     }
     {
@@ -20797,12 +21088,12 @@ static void vcw_run(const VcwJob* j)
         s_vcw_stage_off[par] = so + bytes;
         const u32 vb = j_vpk ? vc_div_vpk(data, j_vpk) : (data / stride);
         vc_ib_fill(ib, L, n, vb - mn);
-        s_vc_miss++; s_vc_missv += span;
+        if (__builtin_expect(telem, 0)) { s_vc_miss++; s_vc_missv += span; }
         return;
     }
 degen:
     for (u32 q = 0; q < n; q++) ib[q] = 0;
-    s_vc_fail++; s_vcw_degen++;
+    if (__builtin_expect(telem, 0)) { s_vc_fail++; s_vcw_degen++; }
 }
 static DWORD WINAPI vcw_thread(LPVOID p)
 {
@@ -21222,6 +21513,7 @@ static inline int drw_active(void)
 #define HOTCFG_SAMPPACK (1u << 2)
 #define HOTCFG_PERF     (1u << 3)
 #define HOTCFG_RWATCH   (1u << 4)
+#define HOTCFG_TELEM    (1u << 5)
 static u32 s_hot_cfg = 0;
 static __attribute__((noinline)) u32 hot_cfg_init(void)
 {
@@ -21232,6 +21524,7 @@ static __attribute__((noinline)) u32 hot_cfg_init(void)
     if (samp_pack_on())   c |= HOTCFG_SAMPPACK;
     if (perf_on())        c |= HOTCFG_PERF;
     if (rsx_watch_on())   c |= HOTCFG_RWATCH;
+    if (ps3_telem_enabled()) c |= HOTCFG_TELEM;
     s_hot_cfg = c | 0x80000000u;   /* high bit = valid, even when every flag is 0 */
     return s_hot_cfg;
 }
@@ -21355,6 +21648,7 @@ static int drw_regions(const u32* L, u32 n, u64* key_out, const u8** lo, u32* le
 static DrwEnt* drw_probe(const rsx_state* st, u32 first, u32 n, u32 hcfg, u64* id_out, u64* ih_out, int* hit_out)
 {
     extern uint8_t* vm_base;
+    const int telem = (hcfg & HOTCFG_TELEM) != 0u;
     u32 isz; const u8* p = drw_idx_ptr(st, first, &isz);
     const u64 firstn = ((u64)first << 32) | n;
     const u64 id = vc_mix(vc_mix(vc_mix(drw_plan_id(), (u64)(uintptr_t)p), firstn), isz);
@@ -21388,7 +21682,7 @@ static DrwEnt* drw_probe(const rsx_state* st, u32 first, u32 n, u32 hcfg, u64* i
                          d->ih_tg == rwt && d->rw_tg == rwt &&
                          (u32)(fno - d->ih_gen) < 64u && (u32)(fno - d->hgen) < 64u, 1)) {
         *id_out = id; *ih_out = d->ih; *hit_out = 0;
-        s_drw_try++; s_rw_idx_skip++;
+        if (__builtin_expect(telem, 0)) { s_drw_try++; s_rw_idx_skip++; }
         const int e = d->e;
         if (__builtin_expect((u32)e < VC_ENTS, 1)) {
             const VcEnt* x = &s_vc_ent[e];
@@ -21397,13 +21691,13 @@ static DrwEnt* drw_probe(const rsx_state* st, u32 first, u32 n, u32 hcfg, u64* i
                 const u32 iogen = g_gcm_iomap_gen;
                 if (__builtin_expect(d->io_gen == iogen, 1)) { *hit_out = 1; return d; }
                 const DrwCold* dc = &s_drw_cold[ix];
-                if (drw_psig(dc->mn, d->span) != dc->psig) { s_drw_psm++; return d; }
+                if (drw_psig(dc->mn, d->span) != dc->psig) { if (__builtin_expect(telem, 0)) s_drw_psm++; return d; }
                 d->io_gen = iogen;
                 *hit_out = 1;
                 return d;
             }
         }
-        s_drw_gone++;
+        if (__builtin_expect(telem, 0)) s_drw_gone++;
         return d;
     }
     const int rw_on = (hcfg & HOTCFG_RWATCH) != 0;
@@ -21415,27 +21709,27 @@ static DrwEnt* drw_probe(const rsx_state* st, u32 first, u32 n, u32 hcfg, u64* i
         id_ok = 1;
         if (__builtin_expect(rwt && d->ih_tg == rwt, 1)) {
             ih = d->ih; ih_ok = 1;
-            s_rw_idx_skip++;
+            if (__builtin_expect(telem, 0)) s_rw_idx_skip++;
         } else if (rsx_watch_region_clean_raw(g_rsx_watch_pg, s_swd_gen, vm_base, p, n * isz, d->ih_gen)) {
             d->ih_tg = rwt;
             ih = d->ih; ih_ok = 1;
-            s_rw_idx_skip++;
+            if (__builtin_expect(telem, 0)) s_rw_idx_skip++;
         } else {
             rsx_watch_arm_region(p, n * isz);
             ih = (u64)XXH3_64bits_withSeed(p, (size_t)n * isz, (XXH64_hash_t)0xD1D10223ull);
-            s_rw_idx_hash++;
+            if (__builtin_expect(telem, 0)) s_rw_idx_hash++;
             if (d->ih == ih) { d->ih_gen = fno; d->ih_tg = 0; ih_ok = 1; }
         }
     } else {
         if (rw_on) rsx_watch_arm_region(p, n * isz);
         ih = (u64)XXH3_64bits_withSeed(p, (size_t)n * isz, (XXH64_hash_t)0xD1D10223ull);
-        s_rw_idx_hash++;
+        if (__builtin_expect(telem, 0)) s_rw_idx_hash++;
         if (d->id == id && d->ih == ih) { d->ih_gen = fno; d->ih_tg = 0; }
     }
     *id_out = id; *ih_out = ih; *hit_out = 0;
-    s_drw_try++;
-    if (!id_ok && __builtin_expect(d->id != id || !d->n, 0)) { s_drw_new++; return d; }
-    if (!ih_ok && __builtin_expect(d->ih != ih, 0)) { s_drw_ihm++; return d; }
+    if (__builtin_expect(telem, 0)) s_drw_try++;
+    if (!id_ok && __builtin_expect(d->id != id || !d->n, 0)) { if (__builtin_expect(telem, 0)) s_drw_new++; return d; }
+    if (!ih_ok && __builtin_expect(d->ih != ih, 0)) { if (__builtin_expect(telem, 0)) s_drw_ihm++; return d; }
     const u32 age = (u32)(fno - d->hgen);
     int rw_clean = 0;
     DrwCold* dc = &s_drw_cold[ix];
@@ -21451,16 +21745,16 @@ static DrwEnt* drw_probe(const rsx_state* st, u32 first, u32 n, u32 hcfg, u64* i
         }
     }
     if (__builtin_expect(!rw_clean, 0)) {
-        if (age >= (u32)s_swd_ver) { s_drw_ver++; return d; }
-        for (int r = 0; r < dc->nr; r++) if (!swd_region_clean(dc->lo[r], dc->len[r], d->hgen)) { s_drw_stale++; return d; }
+        if (age >= (u32)s_swd_ver) { if (__builtin_expect(telem, 0)) s_drw_ver++; return d; }
+        for (int r = 0; r < dc->nr; r++) if (!swd_region_clean(dc->lo[r], dc->len[r], d->hgen)) { if (__builtin_expect(telem, 0)) s_drw_stale++; return d; }
     }
-    if (__builtin_expect((u32)d->e >= VC_ENTS, 0)) { s_drw_gone++; return d; }
+    if (__builtin_expect((u32)d->e >= VC_ENTS, 0)) { if (__builtin_expect(telem, 0)) s_drw_gone++; return d; }
     { const VcEnt* x = &s_vc_ent[d->e];
-      if (__builtin_expect(!x->live || x->key != d->key || x->data != d->data, 0)) { s_drw_gone++; return d; } }
+      if (__builtin_expect(!x->live || x->key != d->key || x->data != d->data, 0)) { if (__builtin_expect(telem, 0)) s_drw_gone++; return d; } }
     { extern volatile u32 g_gcm_iomap_gen;
       const u32 iogen = g_gcm_iomap_gen;
       if (__builtin_expect(d->io_gen != iogen, 0)) {
-          if (drw_psig(dc->mn, d->span) != dc->psig) { s_drw_psm++; return d; }
+          if (drw_psig(dc->mn, d->span) != dc->psig) { if (__builtin_expect(telem, 0)) s_drw_psm++; return d; }
           d->io_gen = iogen;
       } }
     *hit_out = 1;
@@ -21501,21 +21795,40 @@ static inline void vc_copy_u32(u32* dst, const u32* src, u32 n)
     }
     for (; j + 4u <= n; j += 4u)
         _mm_storeu_si128((__m128i*)(dst + j), _mm_loadu_si128((const __m128i*)(src + j)));
+#elif defined(RSX_HAVE_NEON)
+    for (; j + 16u <= n; j += 16u) {
+        const uint32x4_t v0 = vld1q_u32(src + j);
+        const uint32x4_t v1 = vld1q_u32(src + j + 4u);
+        const uint32x4_t v2 = vld1q_u32(src + j + 8u);
+        const uint32x4_t v3 = vld1q_u32(src + j + 12u);
+        vst1q_u32(dst + j, v0);
+        vst1q_u32(dst + j + 4u, v1);
+        vst1q_u32(dst + j + 8u, v2);
+        vst1q_u32(dst + j + 12u, v3);
+    }
+    for (; j + 8u <= n; j += 8u) {
+        vst1q_u32(dst + j, vld1q_u32(src + j));
+        vst1q_u32(dst + j + 4u, vld1q_u32(src + j + 4u));
+    }
+    if (j + 4u <= n) {
+        vst1q_u32(dst + j, vld1q_u32(src + j));
+        j += 4u;
+    }
 #endif
     for (; j < n; j++) dst[j] = src[j];
 }
 /* Replay: same side effects as a vc_lookup hit (entry stamped, stats) + last frame's absolute indices. */
-static __attribute__((always_inline)) inline void drw_emit(DrwEnt* d, u32* ib, u32* span_out)
+static __attribute__((always_inline)) inline void drw_emit(DrwEnt* d, u32* ib, u32* span_out, int telem)
 {
     const int e = d->e;
     s_vc_ent[e].last = s_frame_no;   /* unconditional store: line already hot from drw_probe, removes branch */
     if (__builtin_expect(s_vc_lru_ex == 1, 0)) { VcEnt* x = &s_vc_ent[e]; if (s_vc_lru_head[x->cls] != e) { vc_lru_unlink(e); vc_lru_front(e); } }
     if (ib) vc_copy_u32(ib, s_drw_cold[d - s_drw].ib, d->n);
     *span_out = d->span;
-    s_vc_hits++; s_vc_hitv += d->span; s_drw_hit++;
+    if (__builtin_expect(telem, 0)) { s_vc_hits++; s_vc_hitv += d->span; s_drw_hit++; }
 }
 /* After a successful vc_lookup on the normal path: remember what it did (only for the VC_SWD keyed path). */
-static void drw_store(DrwEnt* d, u64 id, u64 ih, const u32* L, u32 n, const VcSave* vs)
+static void drw_store(DrwEnt* d, u64 id, u64 ih, const u32* L, u32 n, const VcSave* vs, int telem)
 {
     DrwCold* dc = &s_drw_cold[d - s_drw];
     const u8* lo[48]; u32 len[48]; int nr = 0; u32 mn, span;
@@ -21524,25 +21837,25 @@ static void drw_store(DrwEnt* d, u64 id, u64 ih, const u32* L, u32 n, const VcSa
     if (vs && vs->valid) {
         /* Wave 57: vc_lookup already built the key/regions and located this entry. */
         nr = (int)vs->nr;
-        if (nr > DRW_MAXR) { s_drw_nostore++; return; }
+        if (nr > DRW_MAXR) { if (__builtin_expect(telem, 0)) s_drw_nostore++; return; }
         full = vs->full; e = vs->e; data = vs->data; pad = vs->pad;
         mn = vs->mn; span = vs->span;
-        if ((u32)e >= VC_ENTS || !s_vc_ent[e].live) { s_drw_nostore++; return; }
+        if ((u32)e >= VC_ENTS || !s_vc_ent[e].live) { if (__builtin_expect(telem, 0)) s_drw_nostore++; return; }
     } else {
         u64 key0;
-        if (!drw_regions(L, n, &key0, lo, len, &nr, &mn, &span) || nr > DRW_MAXR) { s_drw_nostore++; return; }
+        if (!drw_regions(L, n, &key0, lo, len, &nr, &mn, &span) || nr > DRW_MAXR) { if (__builtin_expect(telem, 0)) s_drw_nostore++; return; }
         u64 ik = vc_mix(key0, (u64)nr);
         for (int r = 0; r < nr; r++) ik = vc_mix(vc_mix(ik, (u64)(uintptr_t)lo[r]), len[r]);
         const VcFk* m = &s_vc_fk[vc_slot(ik) & (VC_FK_N - 1)];
-        if (m->ik != ik) { s_drw_nostore++; return; }
+        if (m->ik != ik) { if (__builtin_expect(telem, 0)) s_drw_nostore++; return; }
         u32 sl; e = vc_find(m->full, &sl);
-        if (e < 0 || !s_vc_ent[e].live) { s_drw_nostore++; return; }
+        if (e < 0 || !s_vc_ent[e].live) { if (__builtin_expect(telem, 0)) s_drw_nostore++; return; }
         full = m->full; data = s_vc_ht[sl].data; pad = m->pad;
     }
     if (dc->cap < n) {
         const u32 nc = n < 256u ? 256u : n;
         u32* q = (u32*)realloc(dc->ib, (size_t)nc * 4u);
-        if (!q) { s_drw_nostore++; return; }
+        if (!q) { if (__builtin_expect(telem, 0)) s_drw_nostore++; return; }
         dc->ib = q; dc->cap = nc;
     }
     vc_ib_fill(dc->ib, L, n, vc_div_vpk(data, s_vpk) - mn);
@@ -21560,7 +21873,7 @@ static void drw_store(DrwEnt* d, u64 id, u64 ih, const u32* L, u32 n, const VcSa
     dc->psig = drw_psig(mn, span);
     { extern volatile u32 g_gcm_iomap_gen; d->io_gen = g_gcm_iomap_gen; }
     d->id = id;
-    s_drw_store++;
+    if (__builtin_expect(telem, 0)) s_drw_store++;
 }
 /* DRW_CHECK=1: the replayed key / indices against a full recomputation (reads the indices into L). */
 static void drw_check(const rsx_state* st, const DrwEnt* d, u32 first, u32 n, u32* L)
@@ -21664,7 +21977,7 @@ static __attribute__((noinline)) void draw_indexed_icache_promote(DrwEnt* dw, u3
 static __attribute__((noinline)) int draw_indexed_phcont(
     const rsx_state* st, u32 first, u32 count, u32 nout, int cont_old,
     D3D12DrawRecord* pq, DrwEnt* dw, u32 par, u32 vstride, int ic_avail,
-    int p_on, double _tv,
+    int p_on, double _tv, int telem,
     u32* out_ib_rec, u32* out_ib_n, u32* out_emitted, int* out_ib_mode)
 {
     u32 span = 0;
@@ -21675,8 +21988,8 @@ static __attribute__((noinline)) int draw_indexed_phcont(
     const u32 ic_st = IC_STAMP_CUR;
     if (ic_avail && pq_vc_tri && pq->ib_stamp == ic_st &&
         pq_ib_end == dw->ic_off) {
-        drw_emit(dw, NULL, &span);
-        s_ic_hits++; s_ic_merges++;
+        drw_emit(dw, NULL, &span, telem);
+        if (__builtin_expect(telem, 0)) { s_ic_hits++; s_ic_merges++; }
         if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
         pq->vertex_count += span; pq->index_count += nout;
         s_d3d.merge_first_end = first + count;
@@ -21684,8 +21997,8 @@ static __attribute__((noinline)) int draw_indexed_phcont(
     }
     if (pq_vc_tri && pq->ib_stamp == s_frame_no && pq_ib_end == s_ib_off) {
         u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
-        drw_emit(dw, ib, &span);
-        s_ic_misses++;
+        drw_emit(dw, ib, &span, telem);
+        if (__builtin_expect(telem, 0)) s_ic_misses++;
         if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
         pq->vertex_count += span; pq->index_count += nout;
         s_ib_off += nout * 4u;
@@ -21694,13 +22007,13 @@ static __attribute__((noinline)) int draw_indexed_phcont(
     }
     const int cont_mid_tri = (pq->index_count % 3u) != 0u;
     if (__builtin_expect(ic_avail && !cont_mid_tri, 1)) {
-        drw_emit(dw, NULL, &span);
-        s_ic_hits++;
+        drw_emit(dw, NULL, &span, telem);
+        if (__builtin_expect(telem, 0)) s_ic_hits++;
         *out_ib_mode = 2; *out_ib_rec = dw->ic_off; *out_ib_n = nout; *out_emitted = span;
     } else {
         u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
-        drw_emit(dw, ib, &span);
-        s_ic_misses++;
+        drw_emit(dw, ib, &span, telem);
+        if (__builtin_expect(telem, 0)) s_ic_misses++;
         *out_ib_mode = 1; *out_ib_rec = s_ib_off; *out_ib_n = nout; *out_emitted = span;
         s_ib_off += nout * 4u;
     }
@@ -21712,7 +22025,7 @@ static __attribute__((noinline)) int draw_indexed_vc_slow(
     const rsx_state* st, u32 primitive, u32 first, u32 count, u32 nout,
     int is_tri, int ph_cont, int cont_old, int vc_avail,
     D3D12DrawRecord* pq, DrwEnt* dw, u64 dw_id, u64 dw_ih,
-    u32 vstride, u32 par, int p_on,
+    u32 vstride, u32 par, int p_on, int telem,
     u32* out_rec, u32* out_rec_chunk,
     u32* out_ib_rec, u32* out_ib_n, u32* out_emitted, int* out_ib_mode)
 {
@@ -21726,7 +22039,7 @@ static __attribute__((noinline)) int draw_indexed_vc_slow(
     if (L && (is_tri || G)) {
         if (is_tri) {
             if (!dc_hit) read_guest_indices(st, first, count, L);
-            else { s_dc_reuse_chunks++; s_dc_reuse_indices += count; }
+            else if (__builtin_expect(telem, 0)) { s_dc_reuse_chunks++; s_dc_reuse_indices += count; }
         } else {
             read_guest_indices(st, first, count, G);
             u32 o = 0, tris = count - 2;
@@ -21743,11 +22056,11 @@ static __attribute__((noinline)) int draw_indexed_vc_slow(
             const int vc_merge = !cont_old && pq_idx_merge;
             u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
             VcSave vsv;
-            const int vc_ok = !cont_old && vc_lookup(st, L, nout, ib, &span, vc_merge, dw ? &vsv : NULL);
+            const int vc_ok = !cont_old && vc_lookup(st, L, nout, ib, &span, vc_merge, dw ? &vsv : NULL, telem);
             if (vc_ok) {
-                if (dw) drw_store(dw, dw_id, dw_ih, L, nout, dw ? &vsv : NULL);
+                if (dw) drw_store(dw, dw_id, dw_ih, L, nout, dw ? &vsv : NULL, telem);
                 s_vc_mm_ok = 0;   /* consumed (drw_store) or no longer valid for this L */
-                s_ic_misses++;
+                if (__builtin_expect(telem, 0)) s_ic_misses++;
                 if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
                 if (vc_merge) {
                     pq->vertex_count += span; pq->index_count += nout;
@@ -21864,6 +22177,7 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
     }
     if (__builtin_expect((u32)(count - 1u) >= s_vp_max_verts, 0)) return;
     const u32 hcfg = hot_cfg();
+    const int telem = (hcfg & HOTCFG_TELEM) != 0u;
     const rsx_state* st = s_d3d.current_rsx_state;
     if (__builtin_expect(shadow_skip_draw(st) != 0, 0)) return;   /* v30e */
     /* Wave 53D/55: collapse the cold GEOM dump + FRAME_SPLIT checks into one branch and cache the
@@ -21950,16 +22264,16 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
                     }
                     if (__builtin_expect(ph_cont, 0)) {
                         if (draw_indexed_phcont(st, first, count, nout, cont_old, pq, dw, par, vstride, ic_avail,
-                                                p_on, _tv, &ib_rec, &ib_n, &emitted, &ib_mode))
+                                                p_on, _tv, telem, &ib_rec, &ib_n, &emitted, &ib_mode))
                             return;
                     } else if (__builtin_expect(ic_avail, 1)) {
-                        drw_emit(dw, NULL, &span);
-                        s_ic_hits++;
+                        drw_emit(dw, NULL, &span, telem);
+                        if (__builtin_expect(telem, 0)) s_ic_hits++;
                         ib_mode = 2; ib_rec = dw->ic_off; ib_n = nout; emitted = span;
                     } else {
                         u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
-                        drw_emit(dw, ib, &span);
-                        s_ic_misses++;
+                        drw_emit(dw, ib, &span, telem);
+                        if (__builtin_expect(telem, 0)) s_ic_misses++;
                         ib_mode = 1; ib_rec = s_ib_off; ib_n = nout; emitted = span;
                         s_ib_off += nout * 4u;
                     }
@@ -21967,7 +22281,7 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
                     rec = 0; rec_chunk = VC_CHUNK_ID;
                 } else {
                     const int sr = draw_indexed_vc_slow(st, primitive, first, count, nout, is_tri, ph_cont, cont_old,
-                                                        vc_avail, pq, dw, dw_id, dw_ih, vstride, par, p_on,
+                                                        vc_avail, pq, dw, dw_id, dw_ih, vstride, par, p_on, telem,
                                                         &rec, &rec_chunk, &ib_rec, &ib_n, &emitted, &ib_mode);
                     if (__builtin_expect(sr == 1, 0)) return;
                 }
@@ -22088,7 +22402,8 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
 {
     if (count <= 256u) { d3d12_draw_indexed_one(ud, primitive, first, count); return; }
     const rsx_state* st = s_d3d.current_rsx_state;
-    s_dc_runs++; s_dc_idx += count;
+    const int telem = ps3_telem_enabled();
+    if (__builtin_expect(telem, 0)) { s_dc_runs++; s_dc_idx += count; }
     const u32 nb = (count + 255u) >> 8;
     int ok = primitive == RSX_PRIMITIVE_TRIANGLES && st && !st->imm_active && st->vertex_attribs[0].enabled &&
              s_d3d.pipeline_ready && vtx_indexed_on() && vc_on() && nb <= DC_MAXBLK;
@@ -22098,7 +22413,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
         if (p) { s_dc_buf = p; s_dc_cap = c; } else ok = 0;
     }
     if (!ok) {   /* the original 256 pieces */
-        s_dc_split++;
+        if (__builtin_expect(telem, 0)) s_dc_split++;
         for (u32 o = 0; o < count; o += 256u) d3d12_draw_indexed_one(ud, primitive, first + o, (count - o) < 256u ? (count - o) : 256u);
         return;
     }
@@ -22119,29 +22434,29 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
         if (__builtin_expect(dr->id == dr_id && dr->nch && rw_rdy && (u32)(s_frame_no - dr->ih_gen) < 64u, 1)) {
             if (__builtin_expect(rwt && dr->ih_tg == rwt, 1)) {
                 dr_ih = dr->ih;
-                s_rw_idx_skip++;
+                if (__builtin_expect(telem, 0)) s_rw_idx_skip++;
             } else if (rsx_watch_region_clean_raw(g_rsx_watch_pg, s_swd_gen, vm_base, ip, count * isz, dr->ih_gen)) {
                 dr->ih_tg = rwt;
                 dr_ih = dr->ih;
-                s_rw_idx_skip++;
+                if (__builtin_expect(telem, 0)) s_rw_idx_skip++;
             } else {
                 rsx_watch_arm_region(ip, count * isz);
                 dr_ih = (u64)XXH3_64bits_withSeed(ip, (size_t)count * isz, (XXH64_hash_t)0xD1D20223ull);
-                s_rw_idx_hash++;
+                if (__builtin_expect(telem, 0)) s_rw_idx_hash++;
                 if (dr->id == dr_id && dr->ih == dr_ih) { dr->ih_gen = s_frame_no; dr->ih_tg = 0; }
             }
         } else {
             if (rw_on) rsx_watch_arm_region(ip, count * isz);
             dr_ih = (u64)XXH3_64bits_withSeed(ip, (size_t)count * isz, (XXH64_hash_t)0xD1D20223ull);
-            s_rw_idx_hash++;
+            if (__builtin_expect(telem, 0)) s_rw_idx_hash++;
             if (dr->id == dr_id && dr->ih == dr_ih) { dr->ih_gen = s_frame_no; dr->ih_tg = 0; }
         }
-        s_drw_run++;
+        if (__builtin_expect(telem, 0)) s_drw_run++;
         if (__builtin_expect(dr->id == dr_id && dr->ih == dr_ih && dr->nch, 1)) {
-            s_drw_runhit++;
+            if (__builtin_expect(telem, 0)) s_drw_runhit++;
             const u32 nch = dr->nch;
             const u32* ends = drw_run_ends(dr);
-            s_dc_blocks += nb; s_dc_chunks += nch;
+            if (__builtin_expect(telem, 0)) { s_dc_blocks += nb; s_dc_chunks += nch; }
             s_drw_runact = 1; s_drw_runih = dr_ih;
             s_drw_run_base = ip_base; s_drw_run_isz = isz;
             vf_plan(st);
@@ -22184,7 +22499,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
     u32* dr_ends_dst = dr ? ((nb <= DRWR_INLINE) ? dr->ends_in : dr->ends) : NULL;
     s_vf_run_cached = 1;
     s_drw_run_base = ip_base; s_drw_run_isz = isz;
-    s_dc_blocks += nb;
+    if (__builtin_expect(telem, 0)) s_dc_blocks += nb;
     for (u32 b = 0; b < nb; ) {
         u32 mn = 0xFFFFFFFFu, mx = 0, ntot = 0; int best = -1;
         u32 best_mn = blk[b].mn, best_mx = blk[b].mx;
@@ -22197,9 +22512,9 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
             if ((mx - mn) < ntot) { best = (int)e; best_mn = mn; best_mx = mx; }
         }
         const u32 eb = best >= 0 ? (u32)best : b;
-        if (best < 0) s_dc_sparse1++;
-        if (eb > b) { s_dc_multi++; s_dc_mblocks += eb - b + 1u; }
-        s_dc_chunks++;
+        if (best < 0) { if (__builtin_expect(telem, 0)) s_dc_sparse1++; }
+        if (eb > b) { if (__builtin_expect(telem, 0)) { s_dc_multi++; s_dc_mblocks += eb - b + 1u; } }
+        if (__builtin_expect(telem, 0)) s_dc_chunks++;
         const u32 o = b << 8, next = (eb + 1u) << 8, end = next < count ? next : count;
         if (dr) { dr_ends_dst[dr->nch++] = end; s_drw_runact = 1; s_drw_runih = dr_ih; }   /* v223 DRW */
         s_vc_hint_L = s_dc_buf + o; s_vc_hint_n = end - o;
@@ -22538,6 +22853,19 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                                         _mm_loadu_si128((const __m128i*)((const u8*)tex + 16)));
             __m128i _da = _mm_or_si128(_d0, _d1);
             _ltk_eq = _mm_testz_si128(_da, _da);
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+            __m128i _d0 = _mm_xor_si128(_mm_load_si128((const __m128i*)k),
+                                        _mm_loadu_si128((const __m128i*)tex));
+            __m128i _d1 = _mm_xor_si128(_mm_load_si128((const __m128i*)((const u8*)k + 16)),
+                                        _mm_loadu_si128((const __m128i*)((const u8*)tex + 16)));
+            __m128i _da = _mm_or_si128(_d0, _d1);
+            _ltk_eq = _mm_movemask_epi8(_mm_cmpeq_epi8(_da, _mm_setzero_si128())) == 0xFFFF;
+#elif defined(RSX_HAVE_NEON)
+            const uint32x4_t _d0 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)k),
+                                             vld1q_u32((const uint32_t*)(const void*)tex));
+            const uint32x4_t _d1 = veorq_u32(vld1q_u32((const uint32_t*)(const void*)k + 4),
+                                             vld1q_u32((const uint32_t*)(const void*)tex + 4));
+            _ltk_eq = vmaxvq_u32(vorrq_u32(_d0, _d1)) == 0u;
 #else
             _ltk_eq = (k->off == tex->offset && k->fmt == tex->format && k->addr == tex->address &&
                        k->c0 == tex->control0 && k->c1 == tex->control1 && k->flt == tex->filter &&

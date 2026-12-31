@@ -141,10 +141,9 @@ s32 cellMicIsOpen(s32 devNum)
 
 s32 cellMicGetType(s32 devNum, s32* type)
 {
-    (void)devNum;
-    if (PPU_MEM_UNLIKELY(!type)) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
-    vm_write32((u32)(uintptr_t)type, (u32)CELL_MIC_TYPE_UNKNOWN);
-    return CELL_OK;
+    /* Identical stub contract to GetSignalState: both write zero on a valid
+     * out-pointer, so tail-call it instead of duplicating the guest store. */
+    return cellMicGetSignalState(devNum, type);
 }
 
 s32 cellMicSetNotifyCallback(CellMicCallback callback, void* arg)

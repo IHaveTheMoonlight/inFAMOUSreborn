@@ -936,6 +936,65 @@ static AUDIO_UNUSED void audio_mix_port_be_f32_fast(const float* src, u32 nch, f
     }
 }
 
+/* Scalar fused fallback for unsupported channel layouts/lengths.  Out of line
+ * so the fixed 256-sample 2ch/8ch mixer path stays compact. */
+static AUDIO_NOINLINE void audio_mix_and_clear_port_be_f32_scalar(
+    float* src, u32 nch, float level, float* dst, u32 nsamples, u32 fill_u32)
+{
+    u32* w = (u32*)src;
+    if (nch == 8) {
+        for (u32 s = 0; s < nsamples; s++) {
+            float* p = src + s * 8u;
+            float left   = ld_be_f32(p + 0) * level;
+            float right  = ld_be_f32(p + 1) * level;
+            float center = ld_be_f32(p + 2) * level * 0.707f;
+            float lfe    = ld_be_f32(p + 3) * level * 0.5f;
+            float rl     = ld_be_f32(p + 4) * level * 0.5f;
+            float rr     = ld_be_f32(p + 5) * level * 0.5f;
+            float sl     = ld_be_f32(p + 6) * level * 0.3f;
+            float sr     = ld_be_f32(p + 7) * level * 0.3f;
+            u32* wp = w + s * 8u;
+            wp[0] = fill_u32; wp[1] = fill_u32; wp[2] = fill_u32; wp[3] = fill_u32;
+            wp[4] = fill_u32; wp[5] = fill_u32; wp[6] = fill_u32; wp[7] = fill_u32;
+            left  += center + lfe + rl + sl;
+            right += center + lfe + rr + sr;
+            dst[s * 2u + 0] = left;
+            dst[s * 2u + 1] = right;
+        }
+        return;
+    }
+    if (nch == 2) {
+        for (u32 s = 0; s < nsamples; s++) {
+            float* p = src + s * 2u;
+            const float left  = ld_be_f32(p + 0) * level;
+            const float right = ld_be_f32(p + 1) * level;
+            u32* wp = w + s * 2u;
+            wp[0] = fill_u32; wp[1] = fill_u32;
+            dst[s * 2u + 0] = left;
+            dst[s * 2u + 1] = right;
+        }
+        return;
+    }
+    if (nch <= 1) {
+        for (u32 s = 0; s < nsamples; s++) {
+            const float v = ld_be_f32(&src[s]) * level;
+            w[s] = fill_u32;
+            dst[s * 2u + 0] = v;
+            dst[s * 2u + 1] = v;
+        }
+        return;
+    }
+    for (u32 s = 0; s < nsamples; s++) {
+        float* p = src + s * nch;
+        const float left  = ld_be_f32(p + 0) * level;
+        const float right = ld_be_f32(p + 1) * level;
+        u32* wp = w + s * nch;
+        for (u32 c = 0; c < nch; c++) wp[c] = fill_u32;
+        dst[s * 2u + 0] = left;
+        dst[s * 2u + 1] = right;
+    }
+}
+
 /* Fused single-pass BE->LE stereo downmix + ring-buffer clear (cuts L1d traffic in half). */
 static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
                                             float* dst, u32 nsamples, u32 fill_u32)
@@ -1376,58 +1435,7 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
 #endif
     /* Scalar fused fallback: load/convert, fill the consumed ring block and
      * write the stereo downmix in one pass instead of mixing then clearing. */
-    u32* w = (u32*)src;
-    if (nch == 8) {
-        for (u32 s = 0; s < nsamples; s++) {
-            float* p = src + s * 8u;
-            float left   = ld_be_f32(p + 0) * level;
-            float right  = ld_be_f32(p + 1) * level;
-            float center = ld_be_f32(p + 2) * level * 0.707f;
-            float lfe    = ld_be_f32(p + 3) * level * 0.5f;
-            float rl     = ld_be_f32(p + 4) * level * 0.5f;
-            float rr     = ld_be_f32(p + 5) * level * 0.5f;
-            float sl     = ld_be_f32(p + 6) * level * 0.3f;
-            float sr     = ld_be_f32(p + 7) * level * 0.3f;
-            u32* wp = w + s * 8u;
-            wp[0] = fill_u32; wp[1] = fill_u32; wp[2] = fill_u32; wp[3] = fill_u32;
-            wp[4] = fill_u32; wp[5] = fill_u32; wp[6] = fill_u32; wp[7] = fill_u32;
-            left  += center + lfe + rl + sl;
-            right += center + lfe + rr + sr;
-            dst[s * 2u + 0] = left;
-            dst[s * 2u + 1] = right;
-        }
-        return;
-    }
-    if (nch == 2) {
-        for (u32 s = 0; s < nsamples; s++) {
-            float* p = src + s * 2u;
-            const float left  = ld_be_f32(p + 0) * level;
-            const float right = ld_be_f32(p + 1) * level;
-            u32* wp = w + s * 2u;
-            wp[0] = fill_u32; wp[1] = fill_u32;
-            dst[s * 2u + 0] = left;
-            dst[s * 2u + 1] = right;
-        }
-        return;
-    }
-    if (nch <= 1) {
-        for (u32 s = 0; s < nsamples; s++) {
-            const float v = ld_be_f32(&src[s]) * level;
-            w[s] = fill_u32;
-            dst[s * 2u + 0] = v;
-            dst[s * 2u + 1] = v;
-        }
-        return;
-    }
-    for (u32 s = 0; s < nsamples; s++) {
-        float* p = src + s * nch;
-        const float left  = ld_be_f32(p + 0) * level;
-        const float right = ld_be_f32(p + 1) * level;
-        u32* wp = w + s * nch;
-        for (u32 c = 0; c < nch; c++) wp[c] = fill_u32;
-        dst[s * 2u + 0] = left;
-        dst[s * 2u + 1] = right;
-    }
+    audio_mix_and_clear_port_be_f32_scalar(src, nch, level, dst, nsamples, fill_u32);
 }
 
 static void audio_accumulate_f32_fast(float* acc, const float* src, u32 count)
@@ -2028,10 +2036,14 @@ static inline void audio_dot_energy_stride2_stereo_d(const float* a, const float
     __m256d vc = _mm256_setzero_pd();
     __m256d ve = _mm256_setzero_pd();
     for (; i + 2 <= n_pairs; i += 2) {
-        /* Two contiguous stereo frames are four contiguous floats: one
-         * 128-bit load yields the same lanes as two 64-bit loads + unpack. */
-        const __m128 fa = _mm_loadu_ps(a + i * 4);
-        const __m128 fb = _mm_loadu_ps(b + i * 4);
+        /* Select every second stereo frame (stride 2): frames at i*4 and
+         * i*4 + 4, matching the SSE2/scalar pass exactly. */
+        const __m128 fa = _mm_castpd_ps(_mm_unpacklo_pd(
+            _mm_load_sd((const double*)(const void*)(a + i * 4)),
+            _mm_load_sd((const double*)(const void*)(a + i * 4 + 4))));
+        const __m128 fb = _mm_castpd_ps(_mm_unpacklo_pd(
+            _mm_load_sd((const double*)(const void*)(b + i * 4)),
+            _mm_load_sd((const double*)(const void*)(b + i * 4 + 4))));
         __m256d da = _mm256_cvtps_pd(fa);
         __m256d db = _mm256_cvtps_pd(fb);
         vc = _mm256_add_pd(vc, _mm256_mul_pd(da, db));
@@ -2060,12 +2072,16 @@ static inline void audio_dot_energy_stride2_stereo_d(const float* a, const float
     float64x2_t vc = vdupq_n_f64(0.0);
     float64x2_t ve = vdupq_n_f64(0.0);
     for (; i + 2 <= n_pairs; i += 2) {
-        const float32x4_t fa = vld1q_f32(a + i * 4);
-        const float32x4_t fb = vld1q_f32(b + i * 4);
-        const float64x2_t da0 = vcvt_f64_f32(vget_low_f32(fa));
-        const float64x2_t db0 = vcvt_f64_f32(vget_low_f32(fb));
-        const float64x2_t da1 = vcvt_f64_f32(vget_high_f32(fa));
-        const float64x2_t db1 = vcvt_f64_f32(vget_high_f32(fb));
+        /* Select every second stereo frame (stride 2): frames at i*4 and
+         * i*4 + 4, matching the SSE2/scalar pass exactly. */
+        const float32x2_t a0 = vld1_f32(a + i * 4);
+        const float32x2_t b0 = vld1_f32(b + i * 4);
+        const float32x2_t a1 = vld1_f32(a + i * 4 + 4);
+        const float32x2_t b1 = vld1_f32(b + i * 4 + 4);
+        const float64x2_t da0 = vcvt_f64_f32(a0);
+        const float64x2_t db0 = vcvt_f64_f32(b0);
+        const float64x2_t da1 = vcvt_f64_f32(a1);
+        const float64x2_t db1 = vcvt_f64_f32(b1);
         vc = vaddq_f64(vc, vmulq_f64(da0, db0));
         ve = vaddq_f64(ve, vmulq_f64(db0, db0));
         vc = vaddq_f64(vc, vmulq_f64(da1, db1));
@@ -2164,10 +2180,15 @@ static inline float* audio_plc_linear(int p)
     const u32 per = CELL_AUDIO_BLOCK_SAMPLES * 2u;
     const u32 h = s_plc_head[p] & PLC_RING_MASK;
     const float* ring = s_plc_hist[p];
-    memcpy(s_plc_lin + 0u * per, ring + ((h + 0u) & PLC_RING_MASK) * per, per * sizeof(float));
-    memcpy(s_plc_lin + 1u * per, ring + ((h + 1u) & PLC_RING_MASK) * per, per * sizeof(float));
-    memcpy(s_plc_lin + 2u * per, ring + ((h + 2u) & PLC_RING_MASK) * per, per * sizeof(float));
-    memcpy(s_plc_lin + 3u * per, ring + ((h + 3u) & PLC_RING_MASK) * per, per * sizeof(float));
+    if (h == 0u) {
+        memcpy(s_plc_lin, ring, (size_t)(PLC_HB * per) * sizeof(float));
+    } else {
+        const u32 tail_blocks = PLC_HB - h;
+        memcpy(s_plc_lin, ring + (size_t)h * per,
+               (size_t)(tail_blocks * per) * sizeof(float));
+        memcpy(s_plc_lin + (size_t)tail_blocks * per, ring,
+               (size_t)(h * per) * sizeof(float));
+    }
     return s_plc_lin;
 }
 
@@ -2180,10 +2201,17 @@ static PPU_MEM_NOINLINE const float* audio_plc3_xf_lut(void)
     }
     return s_plc3_xf_lut;
 }
+static PPU_MEM_NOINLINE int audio_plc_on_resolve(int* cache)
+{
+    const char* e = getenv("AUDIO_PLC");
+    const int on = (e && *e == '0') ? 0 : 1;
+    *cache = on;
+    return on;
+}
 static inline int audio_plc_on(void)
 {
     static int on = -1;
-    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("AUDIO_PLC"); on = (e && *e == '0') ? 0 : 1; }
+    if (__builtin_expect(on < 0, 0)) return audio_plc_on_resolve(&on);
     return on;
 }
 static PPU_MEM_NOINLINE int audio_plc_mode(void)
@@ -2197,16 +2225,28 @@ static PPU_MEM_NOINLINE int audio_plc_mode(void)
     return m;
 }
 /* Diagnostics opt-in; cached once on the mixer thread (no getenv in hot loops). */
+static PPU_MEM_NOINLINE int audio_peak_diag_resolve(int* cache)
+{
+    const int on = getenv("AUDIO_PEAK") ? 1 : 0;
+    *cache = on;
+    return on;
+}
 static inline int audio_peak_diag_on(void)
 {
     static int on = -1;
-    if (__builtin_expect(on < 0, 0)) on = getenv("AUDIO_PEAK") ? 1 : 0;
+    if (__builtin_expect(on < 0, 0)) return audio_peak_diag_resolve(&on);
+    return on;
+}
+static PPU_MEM_NOINLINE int audio_rate_resolve(int* cache)
+{
+    const int on = getenv("AUDIO_RATE") ? 1 : 0;
+    *cache = on;
     return on;
 }
 static inline int audio_rate_on(void)
 {
     static int on = -1;
-    if (__builtin_expect(on < 0, 0)) on = getenv("AUDIO_RATE") ? 1 : 0;
+    if (__builtin_expect(on < 0, 0)) return audio_rate_resolve(&on);
     return on;
 }
 /* mode 3 gain at t blocks into a gap: 1 for the first 2 blocks, linear fade over the 3rd */
@@ -2217,18 +2257,22 @@ static inline float plc3_gain(float t) { return t < 2.0f ? 1.0f : (t >= 3.0f ? 0
  * keeps writing relative to the published index, so every block gets LAG more periods (5.33 ms each) before it
  * is played. play137: in heavy scenes the producer delivered ~187 blocks/s (= real time) but often a few ms late
  * at the moment of consumption -> up to 268 "late holes" per 5 s. Costs LAG x 5.33 ms of latency. */
+static PPU_MEM_NOINLINE int audio_lag_resolve(int* cache)
+{
+    const char* e = getenv("AUDIO_LAG_BLOCKS");
+    int lag = e ? atoi(e) : 2;
+    if (lag < 0) lag = 0;
+    if (lag > 4) lag = 4;
+    e = getenv("AUDIO_LAG_ON");
+    const int v = (e && *e == '1') ? lag : 0;   /* v139: off by default; ABX 0x20 is eager mode now */
+    *cache = v;
+    return v;
+}
 static inline u32 audio_lag_blocks(void)
 {
     extern volatile int g_abx;
     static int cached = -1;
-    if (__builtin_expect(cached < 0, 0)) {
-        const char* e = getenv("AUDIO_LAG_BLOCKS");
-        int lag = e ? atoi(e) : 2;
-        if (lag < 0) lag = 0;
-        if (lag > 4) lag = 4;
-        e = getenv("AUDIO_LAG_ON");
-        cached = (e && *e == '1') ? lag : 0;   /* v139: off by default; ABX 0x20 is eager mode now */
-    }
+    if (__builtin_expect(cached < 0, 0)) return (u32)audio_lag_resolve(&cached);
     (void)g_abx;
     return (u32)cached;
 }
@@ -2439,9 +2483,15 @@ static int audio_block_empty(const float* src, u32 nfloats)
 static int s_sent = -1;
 static int s_stall_run[CELL_AUDIO_PORT_MAX];
 static unsigned long long s_n_stall, s_n_stall_giveup;
+static PPU_MEM_NOINLINE int audio_sent_resolve(void)
+{
+    const char* e = getenv("AUDIO_SENTINEL");
+    s_sent = (e && *e == '0') ? 0 : 1;
+    return s_sent;
+}
 static inline int audio_sent_on(void)
 {
-    if (__builtin_expect(s_sent < 0, 0)) { const char* e = getenv("AUDIO_SENTINEL"); s_sent = (e && *e == '0') ? 0 : 1; }
+    if (__builtin_expect(s_sent < 0, 0)) return audio_sent_resolve();
     return s_sent;
 }
 static PPU_MEM_NOINLINE int audio_stall_max(void)
@@ -4133,23 +4183,24 @@ s32 cellAudioPortStop(u32 portNum)
 s32 cellAudioGetPortBlockTag(u32 portNum, u64 blockNo, u64* tag)
 {
     uint32_t tag_ea = (uint32_t)(uintptr_t)tag;
-    if (!s_audio_initialized)
+    if (PPU_MEM_UNLIKELY(!s_audio_initialized))
         return CELL_AUDIO_ERROR_NOT_INIT;
-    if (portNum >= CELL_AUDIO_PORT_MAX)
+    if (PPU_MEM_UNLIKELY(portNum >= CELL_AUDIO_PORT_MAX))
         return CELL_AUDIO_ERROR_PARAM;
     AudioPortSlot* port = &s_ports[portNum];
-    if (!__atomic_load_n(&port->in_use, __ATOMIC_ACQUIRE))
+    if (PPU_MEM_UNLIKELY(!__atomic_load_n(&port->in_use, __ATOMIC_ACQUIRE)))
         return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
-    if (!tag_ea)
+    if (PPU_MEM_UNLIKELY(!tag_ea))
         return CELL_AUDIO_ERROR_PARAM;
 
     /* Lock-free snapshot: the mixer publishes read_index atomically, and the
      * port params are immutable while in_use is set. */
-    const u64 nblk = port->param.nBlock ? port->param.nBlock : 1;
-    if (blockNo >= nblk)
+    const u64 nblk = __builtin_expect(port->param.nBlock != 0, 1) ? port->param.nBlock : 1;
+    if (PPU_MEM_UNLIKELY(blockNo >= nblk))
         return CELL_AUDIO_ERROR_PARAM;
     const u64 ridx = __atomic_load_n(&port->read_index, __ATOMIC_RELAXED);
-    const u64 rem = (nblk & (nblk - 1u)) == 0u ? (ridx & (nblk - 1u)) : (ridx % nblk);
+    const u64 rem = __builtin_expect((nblk & (nblk - 1u)) == 0u, 1)
+                  ? (ridx & (nblk - 1u)) : (ridx % nblk);
     u64 t = ridx + blockNo - rem;
     if (blockNo < rem) t += nblk;
 
@@ -4157,24 +4208,36 @@ s32 cellAudioGetPortBlockTag(u32 portNum, u64 blockNo, u64* tag)
     return CELL_OK;
 }
 
+/* Exact unsigned division by 48000 (magic multiplier), avoiding the 64-bit
+ * divq GCC emits when this expression is placed in a cold partition. */
+static inline u64 audio_tag_to_us(u64 tag)
+{
+    const u64 x = tag * 256000000ULL;
+#if defined(__SIZEOF_INT128__)
+    return (u64)(((unsigned __int128)x * 0xAEC33E1F671529A5ULL) >> 79);
+#else
+    return x / 48000ULL;
+#endif
+}
+
 s32 cellAudioGetPortTimestamp(u32 portNum, u64 tag, u64* stamp)
 {
     uint32_t stamp_ea = (uint32_t)(uintptr_t)stamp;
-    if (!s_audio_initialized)
+    if (PPU_MEM_UNLIKELY(!s_audio_initialized))
         return CELL_AUDIO_ERROR_NOT_INIT;
-    if (portNum >= CELL_AUDIO_PORT_MAX)
+    if (PPU_MEM_UNLIKELY(portNum >= CELL_AUDIO_PORT_MAX))
         return CELL_AUDIO_ERROR_PARAM;
     AudioPortSlot* port = &s_ports[portNum];
-    if (!__atomic_load_n(&port->in_use, __ATOMIC_ACQUIRE))
+    if (PPU_MEM_UNLIKELY(!__atomic_load_n(&port->in_use, __ATOMIC_ACQUIRE)))
         return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
-    if (!stamp_ea)
+    if (PPU_MEM_UNLIKELY(!stamp_ea))
         return CELL_AUDIO_ERROR_PARAM;
 
     const u64 global_counter = __atomic_load_n(&port->read_index, __ATOMIC_RELAXED);
-    if (tag > global_counter)
+    if (PPU_MEM_UNLIKELY(tag > global_counter))
         return CELL_AUDIO_ERROR_TAG_NOT_FOUND;
 
-    u64 t = s_audio_start_us + tag * 256000000ULL / 48000ULL;
+    u64 t = s_audio_start_us + audio_tag_to_us(tag);
     vm_write64(stamp_ea, t);
     return CELL_OK;
 }

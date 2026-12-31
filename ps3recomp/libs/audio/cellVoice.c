@@ -41,11 +41,11 @@ typedef struct {
 static VOICE_ALIGN64 VoiceState s_state = { 0, 0, 0, -1, { 0 } };   /* trace starts unresolved */
 typedef char voice_state_cacheline_check[(sizeof(VoiceState) == 64) ? 1 : -1];
 
-/* One cache line per port slot so idle port probes touch one line. */
+/* One cache line per port slot so idle port probes touch one line.  The
+ * ports_used bitmask is the authoritative slot state, so no in_use flag. */
 typedef struct {
-    int in_use;
     CellVoicePortParam param;
-    u8 _pad_cacheline[24];   /* 40 -> 64 bytes */
+    u8 _pad_cacheline[28];   /* 36 -> 64 bytes */
 } VoicePort;
 typedef char voice_port_cacheline_check[(sizeof(VoicePort) == 64) ? 1 : -1];
 
@@ -114,7 +114,8 @@ s32 cellVoiceInit(const CellVoiceInitParam* param)
         voice_trace_init();
     if (PPU_MEM_UNLIKELY(VOICE_LOAD_RLX32(&s_state.initialized)))
         return (s32)CELL_VOICE_ERROR_ALREADY_INITIALIZED;
-    memset(s_ports, 0, sizeof(s_ports));
+    /* Clearing the usage bitmask is enough: a reserved slot's param copy is
+     * always written in full by CreatePort, and GetPortInfo checks the mask. */
     s_state.ports_used = 0;
     VOICE_STORE_RLX32(&s_state.initialized, 1);
     VOICE_STORE_RLX32(&s_state.started, 0);
@@ -143,7 +144,6 @@ s32 cellVoiceCreatePort(const CellVoicePortParam* param, CellVoicePortId* portId
     const int i = voice_first_free_port(used);
     if (PPU_MEM_UNLIKELY(i < 0))
         return (s32)CELL_VOICE_ERROR_OUT_OF_MEMORY;
-    s_ports[i].in_use = 1;
     s_ports[i].param = *GUEST_PTR(param, const CellVoicePortParam*);
     s_state.ports_used = used | (1u << i);
     vm_write32((u32)(uintptr_t)portId, (u32)i);
@@ -156,7 +156,6 @@ s32 cellVoiceDeletePort(CellVoicePortId portId)
         return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
     if (PPU_MEM_UNLIKELY(!voice_port_in_use(portId)))
         return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
-    s_ports[portId].in_use = 0;
     s_state.ports_used &= ~(1u << portId);
     return CELL_OK;
 }

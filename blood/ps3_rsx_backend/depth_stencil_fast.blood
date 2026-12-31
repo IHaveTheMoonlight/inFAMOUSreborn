@@ -176,6 +176,22 @@ pub fn native_rsx_unpack_z24s8_be_to_f32_u8(
     let denom_scalar = RSX_Z24_MAX.to_f32()
 
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        ds_fast_unpack_z24s8_8(src_be, mut dst_d32f, mut dst_s8, i, mask8, s8_mask8, denom8)
+        ds_fast_unpack_z24s8_8(
+            src_be, mut dst_d32f, mut dst_s8, i + 8u64,
+            mask8, s8_mask8, denom8,
+        )
+        ds_fast_unpack_z24s8_8(
+            src_be, mut dst_d32f, mut dst_s8, i + 16u64,
+            mask8, s8_mask8, denom8,
+        )
+        ds_fast_unpack_z24s8_8(
+            src_be, mut dst_d32f, mut dst_s8, i + 24u64,
+            mask8, s8_mask8, denom8,
+        )
+        i += 32u64
+    }
     while i + 16u64 <= n {
         ds_fast_unpack_z24s8_8(src_be, mut dst_d32f, mut dst_s8, i, mask8, s8_mask8, denom8)
         ds_fast_unpack_z24s8_8(
@@ -199,6 +215,40 @@ pub fn native_rsx_unpack_z24s8_be_to_f32_u8(
         i += 1u64
     }
     pixel_count.to_i32()
+}
+
+// Unpack sixteen big-endian D16 texels at `i` into f32 depth values.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ds_fast_unpack_d16_16(
+    src_be: [u8],
+    mut dst_d32f: [f32],
+    i: u64,
+    swap_mask8: simd<u32, 8>,
+    low16_mask8: simd<u32, 8>,
+    denom8: simd<f32, 8>,
+) {
+    let raw = std.simd.u32x8.load(src_be, i * 2u64)
+    let sw = ((raw & swap_mask8) << 8u32) | ((raw >> 8u32) & swap_mask8)
+    let even = std.simd.f32x8.div(
+        std.simd.u32x8.to_f32(sw & low16_mask8),
+        denom8,
+    )
+    let odd = std.simd.f32x8.div(
+        std.simd.u32x8.to_f32(sw >> 16u32),
+        denom8,
+    )
+    let e = std.simd.f32x8.to_array(even)
+    let o = std.simd.f32x8.to_array(odd)
+    let packed0 = std.simd.f32x8.from_array([
+        e[0], o[0], e[1], o[1], e[2], o[2], e[3], o[3],
+    ])
+    let packed1 = std.simd.f32x8.from_array([
+        e[4], o[4], e[5], o[5], e[6], o[6], e[7], o[7],
+    ])
+    std.simd.f32x8.store_slice(packed0, mut dst_d32f, i)
+    std.simd.f32x8.store_slice(packed1, mut dst_d32f, i + 8u64)
 }
 
 // ----------------------------------------------------------------------------
@@ -239,27 +289,20 @@ pub fn native_rsx_unpack_d16_be_to_f32(
     let denom_scalar = RSX_D16_MAX.to_f32()
 
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        ds_fast_unpack_d16_16(
+            src_be, mut dst_d32f, i, swap_mask8, low16_mask8, denom8,
+        )
+        ds_fast_unpack_d16_16(
+            src_be, mut dst_d32f, i + 16u64,
+            swap_mask8, low16_mask8, denom8,
+        )
+        i += 32u64
+    }
     while i + 16u64 <= n {
-        let raw = std.simd.u32x8.load(src_be, i * 2u64)
-        let sw = ((raw & swap_mask8) << 8u32) | ((raw >> 8u32) & swap_mask8)
-        let even = std.simd.f32x8.div(
-            std.simd.u32x8.to_f32(sw & low16_mask8),
-            denom8,
+        ds_fast_unpack_d16_16(
+            src_be, mut dst_d32f, i, swap_mask8, low16_mask8, denom8,
         )
-        let odd = std.simd.f32x8.div(
-            std.simd.u32x8.to_f32(sw >> 16u32),
-            denom8,
-        )
-        let e = std.simd.f32x8.to_array(even)
-        let o = std.simd.f32x8.to_array(odd)
-        let packed0 = std.simd.f32x8.from_array([
-            e[0], o[0], e[1], o[1], e[2], o[2], e[3], o[3],
-        ])
-        let packed1 = std.simd.f32x8.from_array([
-            e[4], o[4], e[5], o[5], e[6], o[6], e[7], o[7],
-        ])
-        std.simd.f32x8.store_slice(packed0, mut dst_d32f, i)
-        std.simd.f32x8.store_slice(packed1, mut dst_d32f, i + 8u64)
         i += 16u64
     }
     while i + 8u64 <= n {

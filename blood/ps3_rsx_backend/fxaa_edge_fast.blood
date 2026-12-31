@@ -220,7 +220,7 @@ pub fn native_rsx_rgba8_to_luma_u8_batch(
     ])
     let zero32 = std.simd.u32x4.splat(0u32)
     let bias128 = std.simd.u32x4.splat(128u32)
-    let div256 = std.simd.f32x4.splat(256.0f32)
+    let shift8 = std.simd.u32x4.splat(8u32)
     let i: u64 = 0u64
     while i + 8u64 <= count {
         let off = i * 4u64
@@ -230,16 +230,8 @@ pub fn native_rsx_rgba8_to_luma_u8_batch(
         let dot1 = std.simd.u8x16.udot(zero32, px1, wts)
         let sum0 = std.simd.u32x4.wrapping_add(dot0, bias128)
         let sum1 = std.simd.u32x4.wrapping_add(dot1, bias128)
-        let q0 = std.simd.f32x4.div(
-            std.simd.u32x4.to_f32(sum0),
-            div256,
-        )
-        let q1 = std.simd.f32x4.div(
-            std.simd.u32x4.to_f32(sum1),
-            div256,
-        )
-        let lv0 = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(q0))
-        let lv1 = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(q1))
+        let lv0 = std.simd.u32x4.to_array(sum0 >> shift8)
+        let lv1 = std.simd.u32x4.to_array(sum1 >> shift8)
         let lo = lv0[0] | (lv0[1] << 8u32) |
             (lv0[2] << 16u32) | (lv0[3] << 24u32)
         let hi = lv1[0] | (lv1[1] << 8u32) |
@@ -256,11 +248,7 @@ pub fn native_rsx_rgba8_to_luma_u8_batch(
         let px = std.simd.u8x16.load(src_rgba, off)
         let dot = std.simd.u8x16.udot(zero32, px, wts)
         let sum = std.simd.u32x4.wrapping_add(dot, bias128)
-        let q = std.simd.f32x4.div(
-            std.simd.u32x4.to_f32(sum),
-            div256,
-        )
-        let lv = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(q))
+        let lv = std.simd.u32x4.to_array(sum >> shift8)
         let packed = lv[0] | (lv[1] << 8u32) |
             (lv[2] << 16u32) | (lv[3] << 24u32)
         std.bytes.store_u32_le_slice(mut out_luma, i, packed)

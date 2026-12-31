@@ -211,23 +211,24 @@ priv fn bc_dec_bc3_row(
     c3: u32,
     apal: [u32; 8],
 ) -> simd<u32, 4> {
-    let cs = std.simd.u32x4.to_array(
-        bc_dec_pick4_vec(
-            c0,
-            c1,
-            c2,
-            c3,
-            cbits & 3u32,
-            (cbits >> 2u32) & 3u32,
-            (cbits >> 4u32) & 3u32,
-            (cbits >> 6u32) & 3u32,
-        ),
+    let cs = bc_dec_pick4_vec(
+        c0,
+        c1,
+        c2,
+        c3,
+        cbits & 3u32,
+        (cbits >> 2u32) & 3u32,
+        (cbits >> 4u32) & 3u32,
+        (cbits >> 6u32) & 3u32,
     )
-    let px0 = (cs[0] & 0x00FFFFFFu32) | (apal[abits & 7u64] << 24u32)
-    let px1 = (cs[1] & 0x00FFFFFFu32) | (apal[(abits >> 3u64) & 7u64] << 24u32)
-    let px2 = (cs[2] & 0x00FFFFFFu32) | (apal[(abits >> 6u64) & 7u64] << 24u32)
-    let px3 = (cs[3] & 0x00FFFFFFu32) | (apal[(abits >> 9u64) & 7u64] << 24u32)
-    std.simd.u32x4.from_array([px0, px1, px2, px3])
+    let alpha = std.simd.u32x4.from_array([
+        apal[abits & 7u64],
+        apal[(abits >> 3u64) & 7u64],
+        apal[(abits >> 6u64) & 7u64],
+        apal[(abits >> 9u64) & 7u64],
+    ])
+    let rgb_mask = std.simd.u32x4.splat(0x00FFFFFFu32)
+    (cs & rgb_mask) | (alpha << 24u32)
 }
 
 @inline(always)
@@ -563,6 +564,19 @@ pub fn native_rsx_decode_bc1_surface(
         let bx: u64 = 0u64
         let s_off = sy0
         let d_off = drow
+        while bx + 8u64 <= full_bw {
+            bc_dec_bc1_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
+            bc_dec_bc1_block_pitched(src, s_off + 8u64, mut dst_rgba, d_off + 16u64, dp)
+            bc_dec_bc1_block_pitched(src, s_off + 16u64, mut dst_rgba, d_off + 32u64, dp)
+            bc_dec_bc1_block_pitched(src, s_off + 24u64, mut dst_rgba, d_off + 48u64, dp)
+            bc_dec_bc1_block_pitched(src, s_off + 32u64, mut dst_rgba, d_off + 64u64, dp)
+            bc_dec_bc1_block_pitched(src, s_off + 40u64, mut dst_rgba, d_off + 80u64, dp)
+            bc_dec_bc1_block_pitched(src, s_off + 48u64, mut dst_rgba, d_off + 96u64, dp)
+            bc_dec_bc1_block_pitched(src, s_off + 56u64, mut dst_rgba, d_off + 112u64, dp)
+            s_off += 64u64
+            d_off += 128u64
+            bx += 8u64
+        }
         while bx + 4u64 <= full_bw {
             bc_dec_bc1_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
             bc_dec_bc1_block_pitched(src, s_off + 8u64, mut dst_rgba, d_off + 16u64, dp)
@@ -664,6 +678,19 @@ pub fn native_rsx_decode_bc3_surface(
         let bx: u64 = 0u64
         let s_off = sy0
         let d_off = drow
+        while bx + 8u64 <= full_bw {
+            bc_dec_bc3_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
+            bc_dec_bc3_block_pitched(src, s_off + 16u64, mut dst_rgba, d_off + 16u64, dp)
+            bc_dec_bc3_block_pitched(src, s_off + 32u64, mut dst_rgba, d_off + 32u64, dp)
+            bc_dec_bc3_block_pitched(src, s_off + 48u64, mut dst_rgba, d_off + 48u64, dp)
+            bc_dec_bc3_block_pitched(src, s_off + 64u64, mut dst_rgba, d_off + 64u64, dp)
+            bc_dec_bc3_block_pitched(src, s_off + 80u64, mut dst_rgba, d_off + 80u64, dp)
+            bc_dec_bc3_block_pitched(src, s_off + 96u64, mut dst_rgba, d_off + 96u64, dp)
+            bc_dec_bc3_block_pitched(src, s_off + 112u64, mut dst_rgba, d_off + 112u64, dp)
+            s_off += 128u64
+            d_off += 128u64
+            bx += 8u64
+        }
         while bx + 4u64 <= full_bw {
             bc_dec_bc3_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
             bc_dec_bc3_block_pitched(src, s_off + 16u64, mut dst_rgba, d_off + 16u64, dp)

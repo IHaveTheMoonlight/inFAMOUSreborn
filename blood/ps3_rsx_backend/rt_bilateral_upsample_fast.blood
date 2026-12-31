@@ -63,7 +63,7 @@ priv fn bup_k_clamp_i64(v: i64, max_idx: i64) -> i64 {
 // for hw * hh half texels and fw * fh full texels. Returns fw * fh, or -1 on
 // invalid/OOB input (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bilateral_upsample_2x_f32(
@@ -293,7 +293,7 @@ pub fn native_rsx_bilateral_upsample_2x_f32(
 // Requires w, h >= 1, parity <= 1, and both slices at least w * h * 3
 // elements. Returns w * h, or -1 on invalid/OOB input (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_checkerboard_resolve_2d_rgb32f(
@@ -324,6 +324,8 @@ pub fn native_rsx_checkerboard_resolve_2d_rgb32f(
         return -1i32
     }
 
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let four8 = std.simd.f32x8.splat(4.0f32)
     let y: u64 = 0u64
     while y < h64 {
         let row_base = y * w64 * 3u64
@@ -346,52 +348,232 @@ pub fn native_rsx_checkerboard_resolve_2d_rgb32f(
         // Reconstruct the missing parity from the four cardinal neighbors.
         let xr: u64 = 1u64 - copy_start
         while xr < w64 {
-            let o = row_base + xr * 3u64
-            let rsum: f32 = 0.0f32
-            let gsum: f32 = 0.0f32
-            let bsum: f32 = 0.0f32
-            let count: u32 = 0u32
-
-            if xr > 0u64 {
-                let no = row_base + (xr - 1u64) * 3u64
-                rsum += bup_k_nan_to_zero(src_rgb[no])
-                gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
-                bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
-                count += 1u32
-            }
-            if xr + 1u64 < w64 {
-                let no = row_base + (xr + 1u64) * 3u64
-                rsum += bup_k_nan_to_zero(src_rgb[no])
-                gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
-                bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
-                count += 1u32
-            }
-            if has_up {
-                let no = row_up + xr * 3u64
-                rsum += bup_k_nan_to_zero(src_rgb[no])
-                gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
-                bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
-                count += 1u32
-            }
-            if has_dn {
-                let no = row_dn + xr * 3u64
-                rsum += bup_k_nan_to_zero(src_rgb[no])
-                gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
-                bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
-                count += 1u32
-            }
-
-            if count == 0u32 {
-                dst_rgb[o] = bup_k_nan_to_zero(src_rgb[o])
-                dst_rgb[o + 1u64] = bup_k_nan_to_zero(src_rgb[o + 1u64])
-                dst_rgb[o + 2u64] = bup_k_nan_to_zero(src_rgb[o + 2u64])
+            if xr > 0u64 && xr + 15u64 < w64 && has_up && has_dn {
+                let lr = std.simd.f32x8.from_array([
+                    src_rgb[row_base + (xr - 1u64) * 3u64],
+                    src_rgb[row_base + (xr + 1u64) * 3u64],
+                    src_rgb[row_base + (xr + 3u64) * 3u64],
+                    src_rgb[row_base + (xr + 5u64) * 3u64],
+                    src_rgb[row_base + (xr + 7u64) * 3u64],
+                    src_rgb[row_base + (xr + 9u64) * 3u64],
+                    src_rgb[row_base + (xr + 11u64) * 3u64],
+                    src_rgb[row_base + (xr + 13u64) * 3u64],
+                ])
+                let lg = std.simd.f32x8.from_array([
+                    src_rgb[row_base + (xr - 1u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 1u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 3u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 5u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 7u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 9u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 11u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 13u64) * 3u64 + 1u64],
+                ])
+                let lb = std.simd.f32x8.from_array([
+                    src_rgb[row_base + (xr - 1u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 1u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 3u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 5u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 7u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 9u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 11u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 13u64) * 3u64 + 2u64],
+                ])
+                let rr = std.simd.f32x8.from_array([
+                    src_rgb[row_base + (xr + 1u64) * 3u64],
+                    src_rgb[row_base + (xr + 3u64) * 3u64],
+                    src_rgb[row_base + (xr + 5u64) * 3u64],
+                    src_rgb[row_base + (xr + 7u64) * 3u64],
+                    src_rgb[row_base + (xr + 9u64) * 3u64],
+                    src_rgb[row_base + (xr + 11u64) * 3u64],
+                    src_rgb[row_base + (xr + 13u64) * 3u64],
+                    src_rgb[row_base + (xr + 15u64) * 3u64],
+                ])
+                let rg = std.simd.f32x8.from_array([
+                    src_rgb[row_base + (xr + 1u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 3u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 5u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 7u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 9u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 11u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 13u64) * 3u64 + 1u64],
+                    src_rgb[row_base + (xr + 15u64) * 3u64 + 1u64],
+                ])
+                let rb = std.simd.f32x8.from_array([
+                    src_rgb[row_base + (xr + 1u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 3u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 5u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 7u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 9u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 11u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 13u64) * 3u64 + 2u64],
+                    src_rgb[row_base + (xr + 15u64) * 3u64 + 2u64],
+                ])
+                let ur = std.simd.f32x8.from_array([
+                    src_rgb[row_up + xr * 3u64],
+                    src_rgb[row_up + (xr + 2u64) * 3u64],
+                    src_rgb[row_up + (xr + 4u64) * 3u64],
+                    src_rgb[row_up + (xr + 6u64) * 3u64],
+                    src_rgb[row_up + (xr + 8u64) * 3u64],
+                    src_rgb[row_up + (xr + 10u64) * 3u64],
+                    src_rgb[row_up + (xr + 12u64) * 3u64],
+                    src_rgb[row_up + (xr + 14u64) * 3u64],
+                ])
+                let ug = std.simd.f32x8.from_array([
+                    src_rgb[row_up + xr * 3u64 + 1u64],
+                    src_rgb[row_up + (xr + 2u64) * 3u64 + 1u64],
+                    src_rgb[row_up + (xr + 4u64) * 3u64 + 1u64],
+                    src_rgb[row_up + (xr + 6u64) * 3u64 + 1u64],
+                    src_rgb[row_up + (xr + 8u64) * 3u64 + 1u64],
+                    src_rgb[row_up + (xr + 10u64) * 3u64 + 1u64],
+                    src_rgb[row_up + (xr + 12u64) * 3u64 + 1u64],
+                    src_rgb[row_up + (xr + 14u64) * 3u64 + 1u64],
+                ])
+                let ub = std.simd.f32x8.from_array([
+                    src_rgb[row_up + xr * 3u64 + 2u64],
+                    src_rgb[row_up + (xr + 2u64) * 3u64 + 2u64],
+                    src_rgb[row_up + (xr + 4u64) * 3u64 + 2u64],
+                    src_rgb[row_up + (xr + 6u64) * 3u64 + 2u64],
+                    src_rgb[row_up + (xr + 8u64) * 3u64 + 2u64],
+                    src_rgb[row_up + (xr + 10u64) * 3u64 + 2u64],
+                    src_rgb[row_up + (xr + 12u64) * 3u64 + 2u64],
+                    src_rgb[row_up + (xr + 14u64) * 3u64 + 2u64],
+                ])
+                let dr = std.simd.f32x8.from_array([
+                    src_rgb[row_dn + xr * 3u64],
+                    src_rgb[row_dn + (xr + 2u64) * 3u64],
+                    src_rgb[row_dn + (xr + 4u64) * 3u64],
+                    src_rgb[row_dn + (xr + 6u64) * 3u64],
+                    src_rgb[row_dn + (xr + 8u64) * 3u64],
+                    src_rgb[row_dn + (xr + 10u64) * 3u64],
+                    src_rgb[row_dn + (xr + 12u64) * 3u64],
+                    src_rgb[row_dn + (xr + 14u64) * 3u64],
+                ])
+                let dg = std.simd.f32x8.from_array([
+                    src_rgb[row_dn + xr * 3u64 + 1u64],
+                    src_rgb[row_dn + (xr + 2u64) * 3u64 + 1u64],
+                    src_rgb[row_dn + (xr + 4u64) * 3u64 + 1u64],
+                    src_rgb[row_dn + (xr + 6u64) * 3u64 + 1u64],
+                    src_rgb[row_dn + (xr + 8u64) * 3u64 + 1u64],
+                    src_rgb[row_dn + (xr + 10u64) * 3u64 + 1u64],
+                    src_rgb[row_dn + (xr + 12u64) * 3u64 + 1u64],
+                    src_rgb[row_dn + (xr + 14u64) * 3u64 + 1u64],
+                ])
+                let db = std.simd.f32x8.from_array([
+                    src_rgb[row_dn + xr * 3u64 + 2u64],
+                    src_rgb[row_dn + (xr + 2u64) * 3u64 + 2u64],
+                    src_rgb[row_dn + (xr + 4u64) * 3u64 + 2u64],
+                    src_rgb[row_dn + (xr + 6u64) * 3u64 + 2u64],
+                    src_rgb[row_dn + (xr + 8u64) * 3u64 + 2u64],
+                    src_rgb[row_dn + (xr + 10u64) * 3u64 + 2u64],
+                    src_rgb[row_dn + (xr + 12u64) * 3u64 + 2u64],
+                    src_rgb[row_dn + (xr + 14u64) * 3u64 + 2u64],
+                ])
+                let lrsum = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.add(
+                            std.simd.f32x8.add(
+                                zero8,
+                                std.simd.f32x8.select(lr != lr, zero8, lr),
+                            ),
+                            std.simd.f32x8.select(rr != rr, zero8, rr),
+                        ),
+                        std.simd.f32x8.select(ur != ur, zero8, ur),
+                    ),
+                    std.simd.f32x8.select(dr != dr, zero8, dr),
+                )
+                let lgsum = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.add(
+                            std.simd.f32x8.add(
+                                zero8,
+                                std.simd.f32x8.select(lg != lg, zero8, lg),
+                            ),
+                            std.simd.f32x8.select(rg != rg, zero8, rg),
+                        ),
+                        std.simd.f32x8.select(ug != ug, zero8, ug),
+                    ),
+                    std.simd.f32x8.select(dg != dg, zero8, dg),
+                )
+                let lbsum = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.add(
+                            std.simd.f32x8.add(
+                                zero8,
+                                std.simd.f32x8.select(lb != lb, zero8, lb),
+                            ),
+                            std.simd.f32x8.select(rb != rb, zero8, rb),
+                        ),
+                        std.simd.f32x8.select(ub != ub, zero8, ub),
+                    ),
+                    std.simd.f32x8.select(db != db, zero8, db),
+                )
+                let rs = std.simd.f32x8.to_array(
+                    std.simd.f32x8.div(lrsum, four8),
+                )
+                let gs = std.simd.f32x8.to_array(
+                    std.simd.f32x8.div(lgsum, four8),
+                )
+                let bs = std.simd.f32x8.to_array(
+                    std.simd.f32x8.div(lbsum, four8),
+                )
+                let k: u64 = 0u64
+                while k < 8u64 {
+                    let o = row_base + (xr + k * 2u64) * 3u64
+                    dst_rgb[o] = rs[k]
+                    dst_rgb[o + 1u64] = gs[k]
+                    dst_rgb[o + 2u64] = bs[k]
+                    k += 1u64
+                }
+                xr += 16u64
             } else {
-                let count_f = count.to_f32()
-                dst_rgb[o] = rsum / count_f
-                dst_rgb[o + 1u64] = gsum / count_f
-                dst_rgb[o + 2u64] = bsum / count_f
+                let o = row_base + xr * 3u64
+                let rsum: f32 = 0.0f32
+                let gsum: f32 = 0.0f32
+                let bsum: f32 = 0.0f32
+                let count: u32 = 0u32
+
+                if xr > 0u64 {
+                    let no = row_base + (xr - 1u64) * 3u64
+                    rsum += bup_k_nan_to_zero(src_rgb[no])
+                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                    count += 1u32
+                }
+                if xr + 1u64 < w64 {
+                    let no = row_base + (xr + 1u64) * 3u64
+                    rsum += bup_k_nan_to_zero(src_rgb[no])
+                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                    count += 1u32
+                }
+                if has_up {
+                    let no = row_up + xr * 3u64
+                    rsum += bup_k_nan_to_zero(src_rgb[no])
+                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                    count += 1u32
+                }
+                if has_dn {
+                    let no = row_dn + xr * 3u64
+                    rsum += bup_k_nan_to_zero(src_rgb[no])
+                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                    count += 1u32
+                }
+
+                if count == 0u32 {
+                    dst_rgb[o] = bup_k_nan_to_zero(src_rgb[o])
+                    dst_rgb[o + 1u64] = bup_k_nan_to_zero(src_rgb[o + 1u64])
+                    dst_rgb[o + 2u64] = bup_k_nan_to_zero(src_rgb[o + 2u64])
+                } else {
+                    let count_f = count.to_f32()
+                    dst_rgb[o] = rsum / count_f
+                    dst_rgb[o + 1u64] = gsum / count_f
+                    dst_rgb[o + 2u64] = bsum / count_f
+                }
+                xr += 2u64
             }
-            xr += 2u64
         }
         y += 1u64
     }

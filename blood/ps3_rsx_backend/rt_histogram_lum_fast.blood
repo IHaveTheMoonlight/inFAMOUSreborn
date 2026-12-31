@@ -71,7 +71,7 @@ priv fn hlum_k_lum_bin(
 // min_log_lum / max_log_lum are non-finite or max_log_lum <= min_log_lum
 // (out_bins64 untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_hdr_lum_histogram64(
@@ -232,7 +232,7 @@ pub fn native_rsx_hdr_lum_histogram64(
 // non-finite or max_log_lum <= min_log_lum, or the percentiles are non-finite
 // or out of range (out_avg_lum1 untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_hdr_hist_avg_lum(
@@ -260,14 +260,9 @@ pub fn native_rsx_hdr_hist_avg_lum(
     let total: u64 = 0u64
     let b: u64 = 1u64
     while b + 8u64 <= hlum_k_HIST_BINS {
-        let chunk = std.simd.u32x8.to_array(
+        total += std.simd.u32x8.reduce_add(
             std.simd.u32x8.load_slice(bins64, b),
-        )
-        let k: u64 = 0u64
-        while k < 8u64 {
-            total += chunk[k].to_u64()
-            k += 1u64
-        }
+        ).to_u64()
         b += 8u64
     }
     while b < hlum_k_HIST_BINS {
@@ -336,7 +331,7 @@ pub fn native_rsx_hdr_hist_avg_lum(
 // Writes next to out_lum1[0] and returns 0, or -1 on invalid input
 // (out_lum1 untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_hdr_adapt_exposure(

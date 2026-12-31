@@ -227,7 +227,7 @@ priv fn pcss_k_sample_depths_x8(
 // is non-finite, radius or bias is negative, `depth_map` has fewer than
 // w * h elements, or `out_avg_z1` is empty. Output is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pcss_blocker_search_2d(
@@ -269,32 +269,36 @@ pub fn native_rsx_pcss_blocker_search_2d(
     let threshold = receiver_z - bias
     let blocker_sum: f32 = 0.0f32
     let blockers: u32 = 0u32
+    let th8 = std.simd.f32x8.splat(threshold)
+    let neg_max8 = std.simd.f32x8.splat(
+        std.f32.from_bits(0xFF7FFFFFu32),
+    )
     let i: u64 = 0u64
     while i + 8u64 <= n {
-        let da = std.simd.f32x8.to_array(
-            pcss_k_sample_depths_x8(
-                depth_map,
-                wu,
-                wf,
-                max_x,
-                hf,
-                max_y,
-                u,
-                v,
-                search_radius_uv,
-                n_f,
-                i,
-                rot_rad,
-            ),
+        let dv = pcss_k_sample_depths_x8(
+            depth_map,
+            wu,
+            wf,
+            max_x,
+            hf,
+            max_y,
+            u,
+            v,
+            search_radius_uv,
+            n_f,
+            i,
+            rot_rad,
         )
-        let k: u64 = 0u64
-        while k < 8u64 {
-            let d = da[k]
-            if std.f32.is_finite(d) && d < threshold {
-                blocker_sum += d
-                blockers += 1u32
-            }
-            k += 1u64
+        let hits = std.simd.boolx8.bitmask(
+            (dv < th8) & (dv >= neg_max8),
+        )
+        let da = std.simd.f32x8.to_array(dv)
+        blockers += std.u32.popcount(hits)
+        let bits = hits
+        while bits != 0u32 {
+            let lane = std.u32.trailing_zeros(bits)
+            blocker_sum += da[lane.to_u64()]
+            bits = bits & (bits - 1u32)
         }
         i += 8u64
     }
@@ -338,7 +342,7 @@ pub fn native_rsx_pcss_blocker_search_2d(
 // not greater than 1e-6, light_size_uv or min_r is negative, max_r < min_r,
 // or `out_r1` is empty. Output is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pcss_penumbra_radius(
@@ -385,7 +389,7 @@ pub fn native_rsx_pcss_penumbra_radius(
 // is non-finite, radius or bias is negative, `depth_map` has fewer than
 // w * h elements, or `out_vis1` is empty. Output is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pcss_vogel_pcf_2d(
@@ -426,33 +430,32 @@ pub fn native_rsx_pcss_vogel_pcf_2d(
     let n_f = n_samples.to_f32()
     let threshold = receiver_z - bias
     let lit: u32 = 0u32
+    let th8 = std.simd.f32x8.splat(threshold)
+    let pos_max8 = std.simd.f32x8.splat(std.f32.MAX)
+    let neg_max8 = std.simd.f32x8.splat(
+        std.f32.from_bits(0xFF7FFFFFu32),
+    )
     let i: u64 = 0u64
     while i + 8u64 <= n {
-        let da = std.simd.f32x8.to_array(
-            pcss_k_sample_depths_x8(
-                depth_map,
-                wu,
-                wf,
-                max_x,
-                hf,
-                max_y,
-                u,
-                v,
-                filter_radius_uv,
-                n_f,
-                i,
-                rot_rad,
-            ),
+        let dv = pcss_k_sample_depths_x8(
+            depth_map,
+            wu,
+            wf,
+            max_x,
+            hf,
+            max_y,
+            u,
+            v,
+            filter_radius_uv,
+            n_f,
+            i,
+            rot_rad,
         )
-        let k: u64 = 0u64
-        while k < 8u64 {
-            let d = da[k]
-            if std.f32.is_nan(d) ||
-                (std.f32.is_finite(d) && threshold <= d) {
-                lit += 1u32
-            }
-            k += 1u64
-        }
+        let finite = (dv >= neg_max8) & (dv <= pos_max8)
+        let lit_bits = std.simd.boolx8.bitmask(
+            (dv != dv) | (finite & (dv >= th8)),
+        )
+        lit += std.u32.popcount(lit_bits)
         i += 8u64
     }
     while i < n {

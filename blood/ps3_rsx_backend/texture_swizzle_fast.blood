@@ -239,6 +239,44 @@ pub fn native_rsx_unswizzle_2d_u32(
             let drow = y.to_u64() * pitch
             let mx: u32 = 0u32
             let x: u32 = 0u32
+            while x + 16u32 <= width {
+                let x_high0 = (x >> m) << high_shift
+                let s_off0 = (row_base | mx | x_high0).to_u64() << 2u64
+                let d_off0 = drow + (x.to_u64() << 2u64)
+                rsx_unswizzle_4x4_u32(
+                    src, s_off0, mut dst, d_off0, pitch,
+                    lo0, hi0, lo1, hi1,
+                )
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                let x1 = x + 4u32
+                let x_high1 = (x1 >> m) << high_shift
+                let s_off1 = (row_base | mx | x_high1).to_u64() << 2u64
+                let d_off1 = drow + (x1.to_u64() << 2u64)
+                rsx_unswizzle_4x4_u32(
+                    src, s_off1, mut dst, d_off1, pitch,
+                    lo0, hi0, lo1, hi1,
+                )
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                let x2 = x + 8u32
+                let x_high2 = (x2 >> m) << high_shift
+                let s_off2 = (row_base | mx | x_high2).to_u64() << 2u64
+                let d_off2 = drow + (x2.to_u64() << 2u64)
+                rsx_unswizzle_4x4_u32(
+                    src, s_off2, mut dst, d_off2, pitch,
+                    lo0, hi0, lo1, hi1,
+                )
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                let x3 = x + 12u32
+                let x_high3 = (x3 >> m) << high_shift
+                let s_off3 = (row_base | mx | x_high3).to_u64() << 2u64
+                let d_off3 = drow + (x3.to_u64() << 2u64)
+                rsx_unswizzle_4x4_u32(
+                    src, s_off3, mut dst, d_off3, pitch,
+                    lo0, hi0, lo1, hi1,
+                )
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                x += 16u32
+            }
             while x + 8u32 <= width {
                 let x_high0 = (x >> m) << high_shift
                 let s_off0 = (row_base | mx | x_high0).to_u64() << 2u64
@@ -341,6 +379,32 @@ pub fn native_rsx_unswizzle_2d_u16(
             let drow = y.to_u64() * pitch
             let mx: u32 = 0u32
             let x: u32 = 0u32
+            while x + 16u32 <= width {
+                let x_high0 = (x >> m) << high_shift
+                let s_off0 = (row_base | mx | x_high0).to_u64() << 1u64
+                let d_off0 = drow + (x.to_u64() << 1u64)
+                rsx_unswizzle_4x4_u16(src, s_off0, mut dst, d_off0, pitch, pat)
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                let x1 = x + 4u32
+                let x_high1 = (x1 >> m) << high_shift
+                let s_off1 = (row_base | mx | x_high1).to_u64() << 1u64
+                let d_off1 = drow + (x1.to_u64() << 1u64)
+                rsx_unswizzle_4x4_u16(src, s_off1, mut dst, d_off1, pitch, pat)
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                let x2 = x + 8u32
+                let x_high2 = (x2 >> m) << high_shift
+                let s_off2 = (row_base | mx | x_high2).to_u64() << 1u64
+                let d_off2 = drow + (x2.to_u64() << 1u64)
+                rsx_unswizzle_4x4_u16(src, s_off2, mut dst, d_off2, pitch, pat)
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                let x3 = x + 12u32
+                let x_high3 = (x3 >> m) << high_shift
+                let s_off3 = (row_base | mx | x_high3).to_u64() << 1u64
+                let d_off3 = drow + (x3.to_u64() << 1u64)
+                rsx_unswizzle_4x4_u16(src, s_off3, mut dst, d_off3, pitch, pat)
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                x += 16u32
+            }
             while x + 8u32 <= width {
                 let x_high0 = (x >> m) << high_shift
                 let s_off0 = (row_base | mx | x_high0).to_u64() << 1u64
@@ -423,6 +487,32 @@ pub fn native_rsx_unswizzle_2d_u8(
             let drow = y.to_u64() * pitch
             let mx: u32 = 0u32
             let x: u32 = 0u32
+            while x + 16u32 <= width {
+                let x_high0 = (x >> m) << high_shift
+                let s_off0 = (row_base | mx | x_high0).to_u64()
+                let d_off0 = drow + x.to_u64()
+                rsx_unswizzle_4x4_u8(src, s_off0, mut dst, d_off0, pitch, pat)
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                let x1 = x + 4u32
+                let x_high1 = (x1 >> m) << high_shift
+                let s_off1 = (row_base | mx | x_high1).to_u64()
+                let d_off1 = drow + x1.to_u64()
+                rsx_unswizzle_4x4_u8(src, s_off1, mut dst, d_off1, pitch, pat)
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                let x2 = x + 8u32
+                let x_high2 = (x2 >> m) << high_shift
+                let s_off2 = (row_base | mx | x_high2).to_u64()
+                let d_off2 = drow + x2.to_u64()
+                rsx_unswizzle_4x4_u8(src, s_off2, mut dst, d_off2, pitch, pat)
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                let x3 = x + 12u32
+                let x_high3 = (x3 >> m) << high_shift
+                let s_off3 = (row_base | mx | x_high3).to_u64()
+                let d_off3 = drow + x3.to_u64()
+                rsx_unswizzle_4x4_u8(src, s_off3, mut dst, d_off3, pitch, pat)
+                mx = rsx_morton_step4(mx, x_mask, y_mask)
+                x += 16u32
+            }
             while x + 8u32 <= width {
                 let x_high0 = (x >> m) << high_shift
                 let s_off0 = (row_base | mx | x_high0).to_u64()

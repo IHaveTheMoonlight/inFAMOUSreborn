@@ -198,33 +198,17 @@ pub fn native_rsx_bc1_encode_block(rgba16: [u8], mut out_block: [u8]) -> i32 {
         return -1i32
     }
 
-    let mask8 = std.simd.u32x8.splat(0xFFu32)
-    let min_r8 = std.simd.u32x8.splat(255u32)
-    let min_g8 = std.simd.u32x8.splat(255u32)
-    let min_b8 = std.simd.u32x8.splat(255u32)
-    let max_r8 = std.simd.u32x8.splat(0u32)
-    let max_g8 = std.simd.u32x8.splat(0u32)
-    let max_b8 = std.simd.u32x8.splat(0u32)
-    let i: u64 = 0u64
-    while i < 2u64 {
-        let p = std.simd.u32x8.load(rgba16, i * 32u64)
-        let r = p & mask8
-        let g = (p >> 8u32) & mask8
-        let b = (p >> 16u32) & mask8
-        min_r8 = std.simd.u32x8.min(min_r8, r)
-        min_g8 = std.simd.u32x8.min(min_g8, g)
-        min_b8 = std.simd.u32x8.min(min_b8, b)
-        max_r8 = std.simd.u32x8.max(max_r8, r)
-        max_g8 = std.simd.u32x8.max(max_g8, g)
-        max_b8 = std.simd.u32x8.max(max_b8, b)
-        i += 1u64
-    }
-    let min_r = std.simd.u32x8.reduce_min(min_r8)
-    let min_g = std.simd.u32x8.reduce_min(min_g8)
-    let min_b = std.simd.u32x8.reduce_min(min_b8)
-    let max_r = std.simd.u32x8.reduce_max(max_r8)
-    let max_g = std.simd.u32x8.reduce_max(max_g8)
-    let max_b = std.simd.u32x8.reduce_max(max_b8)
+    let mask16 = std.simd.u32x16.splat(0xFFu32)
+    let p = std.simd.u32x16.load(rgba16, 0u64)
+    let r = p & mask16
+    let g = (p >> 8u32) & mask16
+    let b = (p >> 16u32) & mask16
+    let min_r = std.simd.u32x16.reduce_min(r)
+    let min_g = std.simd.u32x16.reduce_min(g)
+    let min_b = std.simd.u32x16.reduce_min(b)
+    let max_r = std.simd.u32x16.reduce_max(r)
+    let max_g = std.simd.u32x16.reduce_max(g)
+    let max_b = std.simd.u32x16.reduce_max(b)
 
     let inset_r = (max_r - min_r) >> 4u32
     let inset_g = (max_g - min_g) >> 4u32
@@ -550,6 +534,45 @@ pub fn native_rsx_rgba8_sse_error(
     ])
     let sse: i64 = 0i64
     let i: u64 = 0u64
+    while i + 16u64 <= count {
+        let off = i * 4u64
+        let va0 = std.simd.u8x16.load(a, off)
+        let vb0 = std.simd.u8x16.load(b, off)
+        let va1 = std.simd.u8x16.load(a, off + 16u64)
+        let vb1 = std.simd.u8x16.load(b, off + 16u64)
+        let va2 = std.simd.u8x16.load(a, off + 32u64)
+        let vb2 = std.simd.u8x16.load(b, off + 32u64)
+        let va3 = std.simd.u8x16.load(a, off + 48u64)
+        let vb3 = std.simd.u8x16.load(b, off + 48u64)
+        let diff0 = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(va0, vb0),
+            std.simd.u8x16.min(va0, vb0),
+        ) & rgb_mask
+        let diff1 = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(va1, vb1),
+            std.simd.u8x16.min(va1, vb1),
+        ) & rgb_mask
+        let diff2 = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(va2, vb2),
+            std.simd.u8x16.min(va2, vb2),
+        ) & rgb_mask
+        let diff3 = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(va3, vb3),
+            std.simd.u8x16.min(va3, vb3),
+        ) & rgb_mask
+        let s01 = std.simd.u32x4.wrapping_add(
+            std.simd.u8x16.udot(zero32, diff0, diff0),
+            std.simd.u8x16.udot(zero32, diff1, diff1),
+        )
+        let s23 = std.simd.u32x4.wrapping_add(
+            std.simd.u8x16.udot(zero32, diff2, diff2),
+            std.simd.u8x16.udot(zero32, diff3, diff3),
+        )
+        sse += std.simd.u32x4.reduce_add(
+            std.simd.u32x4.wrapping_add(s01, s23),
+        ).to_i64()
+        i += 16u64
+    }
     while i + 8u64 <= count {
         let off = i * 4u64
         let va0 = std.simd.u8x16.load(a, off)

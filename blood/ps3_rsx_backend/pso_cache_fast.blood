@@ -101,6 +101,31 @@ pub fn native_rsx_pso_cache_key_hash64(words: [u32], count: u32) -> u64 {
     let n = if requested < available { requested } else { available }
     let h: u64 = 0x9E3779B97F4A7C15u64
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let w0 = std.simd.u32x8.to_array(
+            std.simd.u32x8.load_slice(words, i),
+        )
+        let w1 = std.simd.u32x8.to_array(
+            std.simd.u32x8.load_slice(words, i + 8u64),
+        )
+        h = pso_cf_absorb(h, w0[0])
+        h = pso_cf_absorb(h, w0[1])
+        h = pso_cf_absorb(h, w0[2])
+        h = pso_cf_absorb(h, w0[3])
+        h = pso_cf_absorb(h, w0[4])
+        h = pso_cf_absorb(h, w0[5])
+        h = pso_cf_absorb(h, w0[6])
+        h = pso_cf_absorb(h, w0[7])
+        h = pso_cf_absorb(h, w1[0])
+        h = pso_cf_absorb(h, w1[1])
+        h = pso_cf_absorb(h, w1[2])
+        h = pso_cf_absorb(h, w1[3])
+        h = pso_cf_absorb(h, w1[4])
+        h = pso_cf_absorb(h, w1[5])
+        h = pso_cf_absorb(h, w1[6])
+        h = pso_cf_absorb(h, w1[7])
+        i += 16u64
+    }
     while i + 8u64 <= n {
         let w = std.simd.u32x8.to_array(
             std.simd.u32x8.load_slice(words, i),

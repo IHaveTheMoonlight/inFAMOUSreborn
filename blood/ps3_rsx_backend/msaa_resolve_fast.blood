@@ -336,28 +336,29 @@ priv fn msaa_r_f32_to_u8(v: f32) -> u8 {
 }
 
 // ----------------------------------------------------------------------------
-// Load one channel of eight consecutive RGBA8 pixels as f32x8 lanes.
-// Two portable 16-byte loads are swizzled into the low eight byte lanes and
-// widened through i16x16/i16x8/i32x8, avoiding eight scalar byte loads.
+// Extract one channel of eight packed RGBA8 pixels as f32x8 lanes.
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn msaa_r_load_lane8(
-    row: [u8],
-    off: u64,
-    mask_lo: simd<u8, 16>,
-    mask_hi: simd<u8, 16>,
+priv fn msaa_r_channel8(
+    words: simd<u32, 8>,
+    mask: simd<u32, 8>,
+    shift: simd<u32, 8>,
 ) -> simd<f32, 8> {
-    let lo = std.simd.u8x16.load(row, off)
-    let hi = std.simd.u8x16.load(row, off + 16u64)
-    let gathered = std.simd.u8x16.swizzle(lo, mask_lo) |
-        std.simd.u8x16.swizzle(hi, mask_hi)
-    let wide = std.simd.i16x16.widen_u8(gathered)
-    let tmp: [u8; 32] = [0u8; 32]
-    std.simd.i16x16.store(wide, mut tmp, 0u64)
-    let lanes = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 0u64))
-    std.simd.i32x8.to_f32(lanes)
+    std.simd.u32x8.to_f32((words >> shift) & mask)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_round_channel8(
+    v: simd<f32, 8>,
+    half: simd<f32, 8>,
+    mask: simd<u32, 8>,
+) -> simd<u32, 8> {
+    let clamped = std.simd.f32x8.clamp(v, 0.0f32, 255.0f32)
+    std.simd.f32x8.to_u32(std.simd.f32x8.add(clamped, half)) & mask
 }
 
 @inline(always)
@@ -518,42 +519,12 @@ pub fn native_rsx_unsharp_mask_rgba8_row(
     let s_v8 = std.simd.f32x8.splat(s)
     let quarter = std.simd.f32x4.splat(0.25f32)
     let inv255 = std.simd.f32x4.splat(1.0f32 / 255.0f32)
-    let r_lo = std.simd.u8x16.from_array([
-        0u8, 4u8, 8u8, 12u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-    ])
-    let r_hi = std.simd.u8x16.from_array([
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0u8, 4u8, 8u8, 12u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-    ])
-    let g_lo = std.simd.u8x16.from_array([
-        1u8, 5u8, 9u8, 13u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-    ])
-    let g_hi = std.simd.u8x16.from_array([
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        1u8, 5u8, 9u8, 13u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-    ])
-    let b_lo = std.simd.u8x16.from_array([
-        2u8, 6u8, 10u8, 14u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-    ])
-    let b_hi = std.simd.u8x16.from_array([
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        2u8, 6u8, 10u8, 14u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-        0x80u8, 0x80u8, 0x80u8, 0x80u8,
-    ])
+    let mask8 = std.simd.u32x8.splat(0xFFu32)
+    let alpha_mask8 = std.simd.u32x8.splat(0xFF000000u32)
+    let sh0 = std.simd.u32x8.splat(0u32)
+    let sh8 = std.simd.u32x8.splat(8u32)
+    let sh16 = std.simd.u32x8.splat(16u32)
+    let half8 = std.simd.f32x8.splat(0.5f32)
 
     let x: u32 = 0u32
     // Leftmost pixel (edge clamp) in scalar f32x4.
@@ -567,70 +538,41 @@ pub fn native_rsx_unsharp_mask_rgba8_row(
         let off = x.to_u64() * 4u64
         let loff = off - 4u64
         let roff = off + 4u64
+        let cw = std.simd.u32x8.load(cur_row, off)
+        let lw = std.simd.u32x8.load(cur_row, loff)
+        let rw = std.simd.u32x8.load(cur_row, roff)
+        let uw = std.simd.u32x8.load(prev_row, off)
+        let dw = std.simd.u32x8.load(next_row, off)
         let cr = msaa_r_unsharp_one_channel(
-            msaa_r_load_lane8(cur_row, off, r_lo, r_hi),
-            msaa_r_load_lane8(cur_row, loff, r_lo, r_hi),
-            msaa_r_load_lane8(cur_row, roff, r_lo, r_hi),
-            msaa_r_load_lane8(prev_row, off, r_lo, r_hi),
-            msaa_r_load_lane8(next_row, off, r_lo, r_hi),
+            msaa_r_channel8(cw, mask8, sh0),
+            msaa_r_channel8(lw, mask8, sh0),
+            msaa_r_channel8(rw, mask8, sh0),
+            msaa_r_channel8(uw, mask8, sh0),
+            msaa_r_channel8(dw, mask8, sh0),
             s_v8,
         )
         let cg = msaa_r_unsharp_one_channel(
-            msaa_r_load_lane8(cur_row, off, g_lo, g_hi),
-            msaa_r_load_lane8(cur_row, loff, g_lo, g_hi),
-            msaa_r_load_lane8(cur_row, roff, g_lo, g_hi),
-            msaa_r_load_lane8(prev_row, off, g_lo, g_hi),
-            msaa_r_load_lane8(next_row, off, g_lo, g_hi),
+            msaa_r_channel8(cw, mask8, sh8),
+            msaa_r_channel8(lw, mask8, sh8),
+            msaa_r_channel8(rw, mask8, sh8),
+            msaa_r_channel8(uw, mask8, sh8),
+            msaa_r_channel8(dw, mask8, sh8),
             s_v8,
         )
         let cb = msaa_r_unsharp_one_channel(
-            msaa_r_load_lane8(cur_row, off, b_lo, b_hi),
-            msaa_r_load_lane8(cur_row, loff, b_lo, b_hi),
-            msaa_r_load_lane8(cur_row, roff, b_lo, b_hi),
-            msaa_r_load_lane8(prev_row, off, b_lo, b_hi),
-            msaa_r_load_lane8(next_row, off, b_lo, b_hi),
+            msaa_r_channel8(cw, mask8, sh16),
+            msaa_r_channel8(lw, mask8, sh16),
+            msaa_r_channel8(rw, mask8, sh16),
+            msaa_r_channel8(uw, mask8, sh16),
+            msaa_r_channel8(dw, mask8, sh16),
             s_v8,
         )
-        let ar = std.simd.f32x8.to_array(cr)
-        let ag = std.simd.f32x8.to_array(cg)
-        let ab = std.simd.f32x8.to_array(cb)
-        let p0 = msaa_r_f32_to_u8(ar[0]).to_u32()
-            | (msaa_r_f32_to_u8(ag[0]).to_u32() << 8u32)
-            | (msaa_r_f32_to_u8(ab[0]).to_u32() << 16u32)
-            | (cur_row[off + 3u64].to_u32() << 24u32)
-        let p1 = msaa_r_f32_to_u8(ar[1]).to_u32()
-            | (msaa_r_f32_to_u8(ag[1]).to_u32() << 8u32)
-            | (msaa_r_f32_to_u8(ab[1]).to_u32() << 16u32)
-            | (cur_row[off + 7u64].to_u32() << 24u32)
-        let p2 = msaa_r_f32_to_u8(ar[2]).to_u32()
-            | (msaa_r_f32_to_u8(ag[2]).to_u32() << 8u32)
-            | (msaa_r_f32_to_u8(ab[2]).to_u32() << 16u32)
-            | (cur_row[off + 11u64].to_u32() << 24u32)
-        let p3 = msaa_r_f32_to_u8(ar[3]).to_u32()
-            | (msaa_r_f32_to_u8(ag[3]).to_u32() << 8u32)
-            | (msaa_r_f32_to_u8(ab[3]).to_u32() << 16u32)
-            | (cur_row[off + 15u64].to_u32() << 24u32)
-        let p4 = msaa_r_f32_to_u8(ar[4]).to_u32()
-            | (msaa_r_f32_to_u8(ag[4]).to_u32() << 8u32)
-            | (msaa_r_f32_to_u8(ab[4]).to_u32() << 16u32)
-            | (cur_row[off + 19u64].to_u32() << 24u32)
-        let p5 = msaa_r_f32_to_u8(ar[5]).to_u32()
-            | (msaa_r_f32_to_u8(ag[5]).to_u32() << 8u32)
-            | (msaa_r_f32_to_u8(ab[5]).to_u32() << 16u32)
-            | (cur_row[off + 23u64].to_u32() << 24u32)
-        let p6 = msaa_r_f32_to_u8(ar[6]).to_u32()
-            | (msaa_r_f32_to_u8(ag[6]).to_u32() << 8u32)
-            | (msaa_r_f32_to_u8(ab[6]).to_u32() << 16u32)
-            | (cur_row[off + 27u64].to_u32() << 24u32)
-        let p7 = msaa_r_f32_to_u8(ar[7]).to_u32()
-            | (msaa_r_f32_to_u8(ag[7]).to_u32() << 8u32)
-            | (msaa_r_f32_to_u8(ab[7]).to_u32() << 16u32)
-            | (cur_row[off + 31u64].to_u32() << 24u32)
-        std.simd.u32x8.store(
-            std.simd.u32x8.from_array([p0, p1, p2, p3, p4, p5, p6, p7]),
-            mut out_row,
-            off,
-        )
+        let rq = msaa_r_round_channel8(cr, half8, mask8)
+        let gq = msaa_r_round_channel8(cg, half8, mask8)
+        let bq = msaa_r_round_channel8(cb, half8, mask8)
+        let packed = rq | (gq << 8u32) | (bq << 16u32) |
+            (cw & alpha_mask8)
+        std.simd.u32x8.store(packed, mut out_row, off)
         x += 8u32
     }
     while x < width {

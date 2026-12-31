@@ -40,6 +40,12 @@ extern "C" uint64_t vm_read64(uint64_t a);
 extern "C" void     vm_write32(uint64_t a, uint32_t v);
 extern "C" void     vm_write64(uint64_t a, uint64_t v);
 
+/* Guest sys_lwmutex_t field offsets (shared by the helpers below and the CRT
+ * handlers): +0x00 owner, +0x04 waiter, +0x08 attribute, +0x0C recur, ... */
+#define LWM_OWNER  0x00
+#define LWM_ATTR   0x08
+#define LWM_RECUR  0x0C
+
 #ifdef _WIN32
 extern "C" unsigned char g_v243a_stflag[];
 extern "C" volatile int  g_v243a_sel;
@@ -76,6 +82,53 @@ static inline uint32_t lwm_vm_read32(uint32_t x)
         return __builtin_bswap32(v);
     }
     return vm_read32(x);
+}
+
+/* Same fast store gate for an 8-byte guest value (sys_ppu_thread_get_id):
+ * stflag bit0 = SPU reservation, bit1 = null/wrap/RSX-watch-armed line. Falls
+ * back to the exact vm_write64 for any flagged line or non-standard mode. */
+static inline void lwm_vm_write64(uint32_t x, uint64_t v)
+{
+#ifdef _WIN32
+    if (__builtin_expect(g_v243a_sel == 3, 1)) {
+        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
+            const uint64_t be = __builtin_bswap64(v);
+            memcpy(vm_base + x, &be, 8);
+            return;
+        }
+        vm_write64(x, v);
+        return;
+    }
+#else
+    if (g_v243a_stflag && &g_v243a_sel && __builtin_expect(g_v243a_sel == 3, 1)) {
+        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
+            const uint64_t be = __builtin_bswap64(v);
+            memcpy(vm_base + x, &be, 8);
+            return;
+        }
+        vm_write64(x, v);
+        return;
+    }
+#endif
+    vm_write64(x, v);
+}
+
+/* Read owner (+0x00) and recursive_count (+0x0C) with one shared bounds test
+ * when both words pass the fast-load gate; fall back per-word otherwise. */
+static inline void lwm_vm_read_pair(uint32_t x, uint32_t* owner, uint32_t* recur)
+{
+    if (__builtin_expect((uint64_t)x + (LWM_RECUR + 4u) <= g_ppu_ld32_lim &&
+                         x != ppu_hle_inject_base + 0x2008u &&
+                         x + LWM_RECUR != ppu_hle_inject_base + 0x2008u, 1)) {
+        uint32_t o, r;
+        memcpy(&o, vm_base + x, 4);
+        memcpy(&r, vm_base + x + LWM_RECUR, 4);
+        *owner = __builtin_bswap32(o);
+        *recur = __builtin_bswap32(r);
+        return;
+    }
+    *owner = lwm_vm_read32(x);
+    *recur = lwm_vm_read32(x + LWM_RECUR);
 }
 
 static inline void lwm_vm_write32(uint32_t x, uint32_t v)
@@ -252,9 +305,6 @@ static void sys_process_is_stack(ppu_context* ctx)
  *   +0x0C recursive_count (u32)   +0x10 sleep_queue (u32)   +0x14 pad
  * sys_lwmutex_attribute_t: +0x00 protocol  +0x04 recursive  +0x08 name[8]
  * -----------------------------------------------------------------------*/
-#define LWM_OWNER  0x00
-#define LWM_ATTR   0x08
-#define LWM_RECUR  0x0C
 /* Owner id = ctx->thread_id, which is nonzero for every thread since main
  * registers as id 1 (ppu_thread_register_main). The old 0->1 fallback made
  * main alias the FIRST CREATED thread: each passed the other's recursive
@@ -1156,8 +1206,8 @@ static void sys_lwcond_wait(ppu_context* ctx)
     const int fair = g_lwm_cfg.fair;
     struct LwmSlot* sl = lwm_slot_fast(lwmutex); HANDLE s = sl ? sl->sem : nullptr;
     if (sl && (fast || s)) {
-        uint32_t own = lwm_vm_read32(lwmutex + LWM_OWNER);
-        uint32_t rc  = lwm_vm_read32(lwmutex + LWM_RECUR);
+        uint32_t own, rc;
+        lwm_vm_read_pair(lwmutex, &own, &rc);
         const LwcRuntimeCfg& lc = lwc_rt_cfg();
         const bool lws = lc.lws != 0;
         if (__builtin_expect(lws, 0)) lws_report();
@@ -1271,7 +1321,7 @@ static void sys_ppu_thread_get_id(ppu_context* ctx)
     /* Every registered thread has a nonzero id (main = 1 via
      * ppu_thread_register_main); 0 = unregistered scratch ctx, report the same
      * never-a-real-thread sentinel the lwmutex owner stamps use. */
-    if (p) vm_write64(p, ctx->thread_id ? (uint64_t)ctx->thread_id : 0x7FFFFFFEull);
+    if (p) lwm_vm_write64(p, ctx->thread_id ? (uint64_t)ctx->thread_id : 0x7FFFFFFEull);
     ctx->gpr[3] = 0;
 }
 

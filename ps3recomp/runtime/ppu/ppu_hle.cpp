@@ -35,6 +35,23 @@
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>       /* getenv, atoi (boot trace) */
+#include "../platform/win32_compat.h"   /* Win32 timing / interlocked shims on POSIX */
+#ifndef _WIN32
+/* Host cycle counter for HLESTAT; Windows gets it from <intrin.h> above. */
+static inline unsigned long long hle_rdtsc(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((unsigned long long)hi << 32) | lo;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+#endif
+}
+#define __rdtsc hle_rdtsc
+#endif
 
 /* Single flat NID -> handler table (all modules share it; resolution is by
  * NID which is globally unique). Sized for the firmware import surface. */
@@ -75,6 +92,7 @@ static HleFastTable s_hle_ht_buf[2];
 
 /* Hot read-only dispatch cache line (never written after startup / rebuild). */
 alignas(64) static int           s_hle_fast_mode  = 0;   /* 1 = fast table, 2 = fast table + direct lwmutex */
+static uint32_t                  s_hle_fast_gen   = 1;   /* bumped when a rebuilt table is published */
 static int                       s_fz_off         = 0;
 static int                       s_nospill        = 0;
 static int                       s_inflight_on    = 1;
@@ -521,6 +539,41 @@ static inline const HleFastEntry* hle_ht_lookup(const HleFastTable* tab, uint32_
     return nullptr;
 }
 
+/* L1-resident per-thread NID cache in front of the 128 KB shared table. Hot
+ * imports repeat a handful of NIDs (event/sync/fs helpers) while the shared
+ * table's random sets usually live in L2. Entries copy the resolved fields and
+ * are keyed by (nid, table pointer, published generation), so a table rebuild
+ * or double-buffer flip invalidates them without any global cache flush. */
+#define HLE_NID_CACHE_WAYS 4u
+struct HleFastCacheEntry {
+    const HleFastTable* tab;
+    uint32_t nid;
+    uint32_t gen;
+    uint32_t kind;
+    uint32_t pad;
+    void*    fn;
+    const char* name;
+};
+static_assert(sizeof(HleFastCacheEntry) == 40, "HleFastCacheEntry must stay compact");
+static inline const HleFastCacheEntry* hle_ht_lookup_cached(const HleFastTable* tab,
+                                                           uint32_t gen, uint32_t nid)
+{
+    static thread_local HleFastCacheEntry s_cache[HLE_NID_CACHE_WAYS];
+    const uint32_t ci = (nid * HLE_HT_H2_MUL) >> (32u - 2u);
+    HleFastCacheEntry& ce = s_cache[ci];
+    if (__builtin_expect(ce.nid == nid && ce.gen == gen && ce.tab == tab, 1))
+        return &ce;
+    const HleFastEntry* e = hle_ht_lookup(tab, nid);
+    if (!e) return nullptr;
+    ce.nid  = e->nid;
+    ce.gen  = gen;
+    ce.tab  = tab;
+    ce.kind = e->kind;
+    ce.fn   = e->fn;
+    ce.name = e->name;
+    return &ce;
+}
+
 HLE_NOINLINE static void hle_fast_rebuild(void)
 {
     if (__atomic_exchange_n(&s_hle_ht_lock, 1, __ATOMIC_ACQUIRE) != 0)
@@ -565,6 +618,7 @@ HLE_NOINLINE static void hle_fast_rebuild(void)
     if (!__atomic_load_n(&s_hle_ht_dirty, __ATOMIC_ACQUIRE) &&
         g_ctx_count == ctx_n && nid_n2 == nid_n) {
         __atomic_store_n(&s_hle_ht_cur, next, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&s_hle_fast_gen, 1u, __ATOMIC_RELAXED);
         const int allow = hle_fast_cfg_allowed();
         const int lwm_direct = (lwm_lock_exact && lwm_unlock_exact);
         __atomic_store_n(&s_hle_fast_mode, allow ? (lwm_direct ? 2 : 1) : 0, __ATOMIC_RELEASE);
@@ -1435,7 +1489,8 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         return;
     }
     const HleFastTable* tab = __atomic_load_n(&s_hle_ht_cur, __ATOMIC_RELAXED);
-    const HleFastEntry* e = hle_ht_lookup(tab, nid);
+    const uint32_t gen = __atomic_load_n(&s_hle_fast_gen, __ATOMIC_RELAXED);
+    const HleFastCacheEntry* e = hle_ht_lookup_cached(tab, gen, nid);
     if (__builtin_expect(e == nullptr, 0)) {
         ps3_hle_call_slow(nid, ctx, ra);
         return;

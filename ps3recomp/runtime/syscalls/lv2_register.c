@@ -504,11 +504,13 @@ typedef struct {
      * waiting on the command queue never woke. */
     struct { uint32_t spup; uint32_t queue; } evt_bind[8];
     int                 evt_bind_n;
+    int                 evt_last;   /* direct-mapped lookup hint, always validated */
     /* sys_spu_thread_bind_queue(thread, queue, spuq_num): the queues this
      * thread may sys_spu_thread_receive_event on, keyed by the spuq number the
      * SPU writes to its out-mailbox before `stop 0x110`. */
     struct { uint32_t spuq_num; uint32_t queue; } recv_bind[8];
     int                 recv_bind_n;
+    int                 recv_last;  /* direct-mapped lookup hint, always validated */
     /* 1 = a lifted host thread serves its own receive_event (SPU_LIFTED_RECV);
      * the per-request interpreted re-run must leave this thread alone. */
     int                 lifted_recv;
@@ -558,7 +560,7 @@ static LV2_NOINLINE spu_group_t* spu_find_group_slow(uint32_t id)
     if (hwm > MAX_SPU_GROUPS) hwm = MAX_SPU_GROUPS;
     for (uint32_t i = 0; i < hwm; i++) {
         if (s_spu_groups[i].in_use && s_spu_groups[i].id == id) {
-            LV2_ATOM_STORE_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)], (uint8_t)i);
+            LV2_ATOM_STORE_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)], (uint8_t)(i + 1u));
             return &s_spu_groups[i];
         }
     }
@@ -566,9 +568,9 @@ static LV2_NOINLINE spu_group_t* spu_find_group_slow(uint32_t id)
 }
 static inline spu_group_t* spu_find_group(uint32_t id)
 {
-    uint32_t idx = (uint32_t)LV2_ATOM_LOAD_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)]);
-    if (LV2_LIKELY(idx < MAX_SPU_GROUPS)) {
-        spu_group_t* g = &s_spu_groups[idx];
+    uint32_t v = (uint32_t)LV2_ATOM_LOAD_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)]);
+    if (LV2_LIKELY(v != 0)) {
+        spu_group_t* g = &s_spu_groups[v - 1u];
         if (LV2_LIKELY(g->in_use && g->id == id))
             return g;
     }
@@ -588,7 +590,7 @@ static spu_group_t* spu_alloc_group(void)
             s_spu_groups[i].state  = SPU_GROUP_STATE_INITIALIZED;
             s_spu_groups[i].exit_status = 0;
             s_spu_groups[i].cause  = SPU_GROUP_CAUSE_ALL_THREADS_EXIT;
-            LV2_ATOM_STORE_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)], (uint8_t)i);
+            LV2_ATOM_STORE_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)], (uint8_t)(i + 1u));
             if (i + 1 > s_spu_group_hwm) LV2_ATOM_STORE_U32_RLX(&s_spu_group_hwm, i + 1);
             s_spu_group_hint = (i + 1) & (MAX_SPU_GROUPS - 1);
             return &s_spu_groups[i];
@@ -603,7 +605,7 @@ static LV2_NOINLINE spu_thread_t* spu_find_thread_slow(uint32_t tid)
     if (hwm > MAX_SPU_THREADS) hwm = MAX_SPU_THREADS;
     for (uint32_t i = 0; i < hwm; i++) {
         if (s_spu_threads[i].in_use && s_spu_threads[i].tid == tid) {
-            LV2_ATOM_STORE_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)], (uint16_t)i);
+            LV2_ATOM_STORE_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)], (uint16_t)(i + 1u));
             return &s_spu_threads[i];
         }
     }
@@ -611,13 +613,48 @@ static LV2_NOINLINE spu_thread_t* spu_find_thread_slow(uint32_t tid)
 }
 static inline spu_thread_t* spu_find_thread(uint32_t tid)
 {
-    uint32_t idx = (uint32_t)LV2_ATOM_LOAD_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)]);
-    if (LV2_LIKELY(idx < MAX_SPU_THREADS)) {
-        spu_thread_t* t = &s_spu_threads[idx];
+    uint32_t v = (uint32_t)LV2_ATOM_LOAD_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)]);
+    if (LV2_LIKELY(v != 0)) {
+        spu_thread_t* t = &s_spu_threads[v - 1u];
         if (LV2_LIKELY(t->in_use && t->tid == tid))
             return t;
     }
     return spu_find_thread_slow(tid);
+}
+
+/* Validated last-slot hints for the small per-thread port tables (hot SPU
+ * event/mailbox paths). Indexing the table is O(1) in the common case while
+ * still handling slot reuse or a rebind correctly. */
+static inline uint32_t spu_thread_evt_queue(spu_thread_t* t, uint32_t port)
+{
+    const int n = t->evt_bind_n;
+    if (n <= 0) return 0;
+    const int last = LV2_ATOM_LOAD_RLX(&t->evt_last);
+    if (last >= 0 && last < n && t->evt_bind[last].spup == port)
+        return t->evt_bind[last].queue;
+    for (int i = 0; i < n; i++) {
+        if (t->evt_bind[i].spup == port) {
+            LV2_ATOM_STORE_RLX(&t->evt_last, i);
+            return t->evt_bind[i].queue;
+        }
+    }
+    return 0;
+}
+static inline uint32_t spu_thread_recv_queue(spu_thread_t* t, uint32_t key)
+{
+    const int n = t->recv_bind_n;
+    if (n <= 0) return 0;
+    const int last = LV2_ATOM_LOAD_RLX(&t->recv_last);
+    if (last >= 0 && last < n && t->recv_bind[last].spuq_num == key)
+        return t->recv_bind[last].queue;
+    for (int i = 0; i < n; i++) {
+        if (t->recv_bind[i].spuq_num == key) {
+            LV2_ATOM_STORE_RLX(&t->recv_last, i);
+            return t->recv_bind[i].queue;
+        }
+    }
+    if (n == 1) return t->recv_bind[0].queue;
+    return 0;
 }
 
 static spu_thread_t* spu_alloc_thread(void)
@@ -630,7 +667,7 @@ static spu_thread_t* spu_alloc_thread(void)
             uint32_t tid = s_spu_next_thread_id++;
             s_spu_threads[i].in_use = 1;
             s_spu_threads[i].tid    = tid;
-            LV2_ATOM_STORE_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)], (uint16_t)i);
+            LV2_ATOM_STORE_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)], (uint16_t)(i + 1u));
             if (i + 1 > s_spu_thread_hwm) LV2_ATOM_STORE_U32_RLX(&s_spu_thread_hwm, i + 1);
             s_spu_thread_hint = (i + 1) & (MAX_SPU_THREADS - 1);
             return &s_spu_threads[i];
@@ -648,6 +685,7 @@ static spu_thread_t* spu_alloc_thread(void)
 #define SPU_QUEUE_MAP_SIZE   256
 #define SPU_QUEUE_MAP_WORDS  ((MAX_SPU_THREADS + 31) / 32)
 static uint32_t s_spu_queue_map[SPU_QUEUE_MAP_SIZE][SPU_QUEUE_MAP_WORDS];
+static uint32_t s_spu_queue_count[SPU_QUEUE_MAP_SIZE];   /* bound bits per queue */
 
 #if defined(_MSC_VER)
 #  define LV2_ATOM_LOAD_U32_ACQ(p) ((uint32_t)lv2_atom_load_acq32((const volatile int32_t*)(p)))
@@ -661,14 +699,20 @@ static uint32_t s_spu_queue_map[SPU_QUEUE_MAP_SIZE][SPU_QUEUE_MAP_WORDS];
 
 static void spu_queue_map_bind(uint32_t q, uint32_t idx)
 {
-    if (q < SPU_QUEUE_MAP_SIZE && idx < MAX_SPU_THREADS)
-        LV2_ATOM_OR_U32(&s_spu_queue_map[q][idx >> 5], 1u << (idx & 31));
+    if (q < SPU_QUEUE_MAP_SIZE && idx < MAX_SPU_THREADS) {
+        const uint32_t bit = 1u << (idx & 31);
+        const uint32_t old = LV2_ATOM_OR_U32(&s_spu_queue_map[q][idx >> 5], bit);
+        if (!(old & bit)) LV2_ATOM_INC_U32(&s_spu_queue_count[q]);
+    }
 }
 
 static void spu_queue_map_unbind(uint32_t q, uint32_t idx)
 {
-    if (q < SPU_QUEUE_MAP_SIZE && idx < MAX_SPU_THREADS)
-        LV2_ATOM_AND_U32(&s_spu_queue_map[q][idx >> 5], ~(1u << (idx & 31)));
+    if (q < SPU_QUEUE_MAP_SIZE && idx < MAX_SPU_THREADS) {
+        const uint32_t bit = 1u << (idx & 31);
+        const uint32_t old = LV2_ATOM_AND_U32(&s_spu_queue_map[q][idx >> 5], ~bit);
+        if (old & bit) LV2_ATOM_DEC_U32(&s_spu_queue_count[q]);
+    }
 }
 
 static inline uint32_t lv2_ctz32(uint32_t x)
@@ -687,6 +731,7 @@ static inline uint32_t lv2_ctz32(uint32_t x)
 static spu_thread_t* spu_find_connected_thread(uint32_t q)
 {
     if (LV2_LIKELY(q < SPU_QUEUE_MAP_SIZE)) {
+        if (LV2_ATOM_LOAD_U32_RLX(&s_spu_queue_count[q]) == 0) return NULL;
         for (uint32_t w = 0; w < SPU_QUEUE_MAP_WORDS; w++) {
             uint32_t bits = LV2_ATOM_LOAD_U32_ACQ(&s_spu_queue_map[q][w]);
             while (bits) {
@@ -729,6 +774,17 @@ static inline uint32_t vm_read_be32(uint32_t guest_addr)
     val = LV2_BSWAP32(val);
 #endif
     return val;
+}
+
+static inline void vm_write_be64(uint32_t guest_addr, uint64_t val)
+{
+    extern uint8_t* vm_base;
+    if (!vm_base || !guest_addr) return;
+    uint64_t be = val;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    be = LV2_BSWAP64(be);
+#endif
+    memcpy(vm_base + guest_addr, &be, 8);
 }
 
 /* syscall 872: sys_ss_get_open_psid(CellSsOpenPSID* psid { u64 high; u64 low })
@@ -1157,10 +1213,7 @@ static int spu_lifted_recv_hook(spu_context* sc, uint32_t key, uint32_t out[4])
 {
     spu_thread_t* t = spu_find_thread(sc->spu_id);
     if (!t || !t->lifted_recv) return 1;
-    uint32_t q = 0;
-    for (int i = 0; i < t->recv_bind_n; i++)
-        if (t->recv_bind[i].spuq_num == key) { q = t->recv_bind[i].queue; break; }
-    if (!q && t->recv_bind_n == 1) q = t->recv_bind[0].queue;
+    uint32_t q = spu_thread_recv_queue(t, key);
     static int s_logged = 0;
     if (!q && t->connected_queue > 1) {
         /* No sys_spu_thread_bind_queue seen. inFamous creates the request
@@ -1181,9 +1234,10 @@ static int spu_lifted_recv_hook(spu_context* sc, uint32_t key, uint32_t out[4])
                 t->tid, key, q); fflush(stderr); }
     /* The worker is back at its receive: the previous request is finished.
      * SPU_SPEED=1 logs how long each request took on the SPU thread. */
-    { int _sp = spu_speed_flags();
+    if (t->recv_inflight) {
+      int _sp = spu_speed_flags();
       static unsigned long long s_n = 0; static double s_tot = 0;
-      if (_sp && t->recv_inflight) {
+      if (_sp) {
           LARGE_INTEGER t1, fq; QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
           double ms = (double)(t1.QuadPart - s_recv_t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
           s_n++; s_tot += ms;
@@ -1231,7 +1285,10 @@ static int64_t sys_spu_thread_bind_queue_handler(ppu_context* ctx)
         for (int i = 0; i < t->recv_bind_n; i++)
             if (t->recv_bind[i].spuq_num == num) { slot = i; break; }
         if (slot < 0 && t->recv_bind_n < 8) slot = t->recv_bind_n++;
-        if (slot >= 0) { t->recv_bind[slot].spuq_num = num; t->recv_bind[slot].queue = q; }
+        if (slot >= 0) {
+            t->recv_bind[slot].spuq_num = num; t->recv_bind[slot].queue = q;
+            LV2_ATOM_STORE_RLX(&t->recv_last, slot);
+        }
     }
     fprintf(stderr, "[SPU] thread_bind_queue tid=0x%X queue=0x%X spuq_num=0x%X%s\n",
             tid, q, num, t ? "" : " (thread not found)");
@@ -2177,14 +2234,7 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
              * reports ENOTCONN and silently consumes every decoded-frame
              * completion. Prefer the matching per-thread binding. */
             thread = spu_find_thread(spu_id);
-            if (thread) {
-                for (int i = 0; i < thread->evt_bind_n; ++i) {
-                    if (thread->evt_bind[i].spup == port) {
-                        queue = thread->evt_bind[i].queue;
-                        break;
-                    }
-                }
-            }
+            if (thread) queue = spu_thread_evt_queue(thread, port);
             if (!queue) {
                 AcquireSRWLockShared(&s_spu_port_lock);
                 spu_group_t* group = spu_find_group(group_id);
@@ -2241,7 +2291,10 @@ static int64_t sys_spu_thread_connect_event_handler(ppu_context* ctx)
         for (int i = 0; i < t->evt_bind_n; i++)
             if (t->evt_bind[i].spup == spup) { slot = i; break; }
         if (slot < 0 && t->evt_bind_n < 8) slot = t->evt_bind_n++;
-        if (slot >= 0) { t->evt_bind[slot].spup = spup; t->evt_bind[slot].queue = eq; }
+        if (slot >= 0) {
+            t->evt_bind[slot].spup = spup; t->evt_bind[slot].queue = eq;
+            LV2_ATOM_STORE_RLX(&t->evt_last, slot);
+        }
     }
     fprintf(stderr, "[SPU] thread_connect_event tid=0x%X queue=0x%X et=0x%X spup=0x%X%s\n",
             tid, eq, et, (uint32_t)ctx->gpr[6], t ? "" : " (thread not found)");
@@ -2291,9 +2344,8 @@ static void ydkj_spu_out_mbox_deliver(uint32_t group_id, uint32_t spu_id,
      * that; only fall back to the default binding when the port is unknown (a
      * plain out-mailbox value is PPU-polled, not port-addressed). */
     if (t) {
-        uint32_t port = (value >> 24) & 0xFF;
-        for (int i = 0; i < t->evt_bind_n; i++)
-            if (t->evt_bind[i].spup == port) { q = t->evt_bind[i].queue; break; }
+        const uint32_t port = (value >> 24) & 0xFF;
+        q = spu_thread_evt_queue(t, port);
     }
     if (!q && t && t->connected_queue) q = t->connected_queue;
     if (!q) { spu_group_t* g = spu_find_group(group_id); if (g) q = g->event_queue_id; }
@@ -2409,8 +2461,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
           uint64_t v = 0;
           for (uint32_t k = 0; k < type && k < 8; k++)
               v = (v << 8) | jls[ls_offset + k];
-          for (int k = 0; k < 8; k++)
-              vm_base[value_ea + k] = (uint8_t)(v >> (56 - 8 * k));
+          vm_write_be64(value_ea, v);
           { static int n = 0;
             if (LV2_UNLIKELY(lv2_env_bool(&s_env_spu_lsread_trace, "SPU_LSREAD_TRACE") &&
                             (n < 8 && n++ < 8)))
@@ -2463,13 +2514,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
         return -1;
     }
     /* Write 8-byte BE value to guest. */
-    {
-        uint64_t be = value;
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        be = LV2_BSWAP64(be);
-#endif
-        memcpy(vm_base + value_ea, &be, 8);
-    }
+    vm_write_be64(value_ea, value);
     ctx->gpr[3] = 0;
     return 0;
 }

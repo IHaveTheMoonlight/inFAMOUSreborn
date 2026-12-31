@@ -86,6 +86,25 @@ priv fn packet_store_be32(mut vm: [u8], off: u64, value: u32) {
 @budget(max_heap_allocs: 0)
 priv fn packet_copy_bytes(mut vm: [u8], dst_off: u64, src_off: u64, count: u64) {
     let i: u64 = 0u64
+    while i + 256u64 <= count {
+        let c0 = std.simd.u8x32.load(vm, src_off + i)
+        let c1 = std.simd.u8x32.load(vm, src_off + i + 32u64)
+        let c2 = std.simd.u8x32.load(vm, src_off + i + 64u64)
+        let c3 = std.simd.u8x32.load(vm, src_off + i + 96u64)
+        let c4 = std.simd.u8x32.load(vm, src_off + i + 128u64)
+        let c5 = std.simd.u8x32.load(vm, src_off + i + 160u64)
+        let c6 = std.simd.u8x32.load(vm, src_off + i + 192u64)
+        let c7 = std.simd.u8x32.load(vm, src_off + i + 224u64)
+        std.simd.u8x32.store(c0, mut vm, dst_off + i)
+        std.simd.u8x32.store(c1, mut vm, dst_off + i + 32u64)
+        std.simd.u8x32.store(c2, mut vm, dst_off + i + 64u64)
+        std.simd.u8x32.store(c3, mut vm, dst_off + i + 96u64)
+        std.simd.u8x32.store(c4, mut vm, dst_off + i + 128u64)
+        std.simd.u8x32.store(c5, mut vm, dst_off + i + 160u64)
+        std.simd.u8x32.store(c6, mut vm, dst_off + i + 192u64)
+        std.simd.u8x32.store(c7, mut vm, dst_off + i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= count {
         let c0 = std.simd.u8x32.load(vm, src_off + i)
         let c1 = std.simd.u8x32.load(vm, src_off + i + 32u64)
@@ -180,6 +199,18 @@ pub fn native_ppu_0041aa70_copy_packet(
     let s = src_base_64
     let d = dst_ptr_64 + 8u64
     let block: u32 = 0u32
+    // Two independent packet blocks per iteration (each block is header + 0x80B).
+    while block + 2u32 <= full_blocks {
+        packet_store_be32(mut vm, d, PACKET_BLOCK_HEADER)
+        packet_copy_bytes(mut vm, d + 4u64, s, PACKET_BLOCK_DATA)
+        packet_store_be32(mut vm, d + PACKET_BLOCK_STRIDE.to_u64(), PACKET_BLOCK_HEADER)
+        packet_copy_bytes(
+            mut vm, d + PACKET_BLOCK_STRIDE.to_u64() + 4u64, s + 0x80u64, PACKET_BLOCK_DATA,
+        )
+        s += 0x100u64
+        d += PACKET_BLOCK_STRIDE.to_u64() * 2u64
+        block += 2u32
+    }
     while block < full_blocks {
         packet_store_be32(mut vm, d, PACKET_BLOCK_HEADER)
         packet_copy_bytes(mut vm, d + 4u64, s, PACKET_BLOCK_DATA)

@@ -293,6 +293,19 @@ pub fn native_pm_wwsjob_ls_fill64(mut ls: [u8], dst_addr: u32, byte_len: u32, va
     let cur = (dst_addr & ps3_cpu_state.SPU_LS_MASK).to_u64()
     let rem = byte_len.to_u64()
     let cap = ls.len()
+    // 256-byte tier: eight independent 32-byte pattern stores per iteration.
+    while rem >= 256u64 && cur + 256u64 <= cap {
+        std.simd.u8x32.store(pat_v32, mut ls, cur)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 32u64)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 64u64)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 96u64)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 128u64)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 160u64)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 192u64)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 224u64)
+        cur += 256u64
+        rem -= 256u64
+    }
     while rem >= 128u64 && cur + 128u64 <= cap {
         std.simd.u8x32.store(pat_v32, mut ls, cur)
         std.simd.u8x32.store(pat_v32, mut ls, cur + 32u64)
@@ -363,6 +376,36 @@ pub fn native_pm_wwsjob_scan_queue(
         0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32, 0u32,
     ])
     let zero8 = std.simd.u32x8.splat(0u32)
+    // 8-entry tier: two 32-byte loads cover eight ring slots per iteration.
+    if max_slots >= 8u32 {
+        while idx <= max_slots - 8u32 {
+            let off = ((ring_base + (idx << 3u32)) & ps3_cpu_state.SPU_LS_MASK).to_u64()
+            if off + 64u64 > cap || off + 64u64 > ps3_cpu_state.SPU_LS_SIZE {
+                break
+            }
+            let lanes0 = std.simd.u32x8.load(ls, off) & hdr_mask
+            let lanes1 = std.simd.u32x8.load(ls, off + 32u64) & hdr_mask
+            let nz0 = std.simd.boolx8.bitmask(lanes0 != zero8) & 0x55u32
+            let nz1 = std.simd.boolx8.bitmask(lanes1 != zero8) & 0x55u32
+            if (nz0 | nz1) != 0u32 {
+                if nz0 != 0u32 {
+                    let lane = std.u32.trailing_zeros(nz0) >> 1u32
+                    let found = idx + lane
+                    let hdr = std.bytes.load_u32_be(
+                        ls, off + (lane << 3u32).to_u64(),
+                    )
+                    return (found, hdr)
+                }
+                let lane = std.u32.trailing_zeros(nz1) >> 1u32
+                let found = idx + 4u32 + lane
+                let hdr = std.bytes.load_u32_be(
+                    ls, off + 32u64 + (lane << 3u32).to_u64(),
+                )
+                return (found, hdr)
+            }
+            idx += 8u32
+        }
+    }
     if max_slots >= 4u32 {
         while idx <= max_slots - 4u32 {
             let off = ((ring_base + (idx << 3u32)) & ps3_cpu_state.SPU_LS_MASK).to_u64()

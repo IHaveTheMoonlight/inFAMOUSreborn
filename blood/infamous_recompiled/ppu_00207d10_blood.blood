@@ -92,6 +92,26 @@ priv fn p00207_memmove_raw(
     }
     if dst_ea > src_ea && dst_ea < (src_ea + byte_len) {
         let rem = n
+        while rem >= 256u64 {
+            let k = rem - 256u64
+            let v0 = std.simd.u8x32.load(vm, src + k)
+            let v1 = std.simd.u8x32.load(vm, src + k + 32u64)
+            let v2 = std.simd.u8x32.load(vm, src + k + 64u64)
+            let v3 = std.simd.u8x32.load(vm, src + k + 96u64)
+            let v4 = std.simd.u8x32.load(vm, src + k + 128u64)
+            let v5 = std.simd.u8x32.load(vm, src + k + 160u64)
+            let v6 = std.simd.u8x32.load(vm, src + k + 192u64)
+            let v7 = std.simd.u8x32.load(vm, src + k + 224u64)
+            std.simd.u8x32.store(v7, mut vm, dst + k + 224u64)
+            std.simd.u8x32.store(v6, mut vm, dst + k + 192u64)
+            std.simd.u8x32.store(v5, mut vm, dst + k + 160u64)
+            std.simd.u8x32.store(v4, mut vm, dst + k + 128u64)
+            std.simd.u8x32.store(v3, mut vm, dst + k + 96u64)
+            std.simd.u8x32.store(v2, mut vm, dst + k + 64u64)
+            std.simd.u8x32.store(v1, mut vm, dst + k + 32u64)
+            std.simd.u8x32.store(v0, mut vm, dst + k)
+            rem -= 256u64
+        }
         while rem >= 128u64 {
             let k = rem - 128u64
             let v0 = std.simd.u8x32.load(vm, src + k)
@@ -142,6 +162,25 @@ priv fn p00207_memmove_raw(
         }
     } else {
         let i: u64 = 0u64
+        while i + 256u64 <= n {
+            let v0 = std.simd.u8x32.load(vm, src + i)
+            let v1 = std.simd.u8x32.load(vm, src + i + 32u64)
+            let v2 = std.simd.u8x32.load(vm, src + i + 64u64)
+            let v3 = std.simd.u8x32.load(vm, src + i + 96u64)
+            let v4 = std.simd.u8x32.load(vm, src + i + 128u64)
+            let v5 = std.simd.u8x32.load(vm, src + i + 160u64)
+            let v6 = std.simd.u8x32.load(vm, src + i + 192u64)
+            let v7 = std.simd.u8x32.load(vm, src + i + 224u64)
+            std.simd.u8x32.store(v0, mut vm, dst + i)
+            std.simd.u8x32.store(v1, mut vm, dst + i + 32u64)
+            std.simd.u8x32.store(v2, mut vm, dst + i + 64u64)
+            std.simd.u8x32.store(v3, mut vm, dst + i + 96u64)
+            std.simd.u8x32.store(v4, mut vm, dst + i + 128u64)
+            std.simd.u8x32.store(v5, mut vm, dst + i + 160u64)
+            std.simd.u8x32.store(v6, mut vm, dst + i + 192u64)
+            std.simd.u8x32.store(v7, mut vm, dst + i + 224u64)
+            i += 256u64
+        }
         while i + 128u64 <= n {
             let v0 = std.simd.u8x32.load(vm, src + i)
             let v1 = std.simd.u8x32.load(vm, src + i + 32u64)

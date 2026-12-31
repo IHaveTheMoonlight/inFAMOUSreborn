@@ -348,8 +348,14 @@ pub fn native_audio_downmix_51_to_stereo_f32(
     let k = SCF_DOWNMIX_K
     let vk8 = std.simd.f32x8.splat(k)
     let vlfe8 = std.simd.f32x8.splat(lfe_gain)
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let frame: u64 = 0u64
+    while frame < end16 {
+        scf_downmix51_8_frames(in_6ch, mut out_2ch, frame, vk8, vlfe8)
+        scf_downmix51_8_frames(in_6ch, mut out_2ch, frame + 8u64, vk8, vlfe8)
+        frame = frame + 16u64
+    }
     while frame < end8 {
         scf_downmix51_8_frames(in_6ch, mut out_2ch, frame, vk8, vlfe8)
         frame = frame + 8u64
@@ -404,8 +410,14 @@ pub fn native_audio_downmix_71_to_stereo_f32(
     let k = SCF_DOWNMIX_K
     let vk8 = std.simd.f32x8.splat(k)
     let vlfe8 = std.simd.f32x8.splat(lfe_gain)
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let frame: u64 = 0u64
+    while frame < end16 {
+        scf_downmix71_8_frames(in_8ch, mut out_2ch, frame, vk8, vlfe8)
+        scf_downmix71_8_frames(in_8ch, mut out_2ch, frame + 8u64, vk8, vlfe8)
+        frame = frame + 16u64
+    }
     while frame < end8 {
         scf_downmix71_8_frames(in_8ch, mut out_2ch, frame, vk8, vlfe8)
         frame = frame + 8u64
@@ -535,9 +547,25 @@ pub fn native_audio_meter_peak_rms_clip(
     let vmax8 = vzero8
     let vsum8 = vzero8
     let clipped: u64 = 0u64
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end16 {
+        let raw0 = std.simd.f32x8.load_slice(src, i)
+        let x0 = std.simd.f32x8.select(raw0 == raw0, raw0, vzero8)
+        let ax0 = std.simd.f32x8.abs(x0)
+        vmax8 = std.simd.f32x8.max(vmax8, ax0)
+        clipped = clipped + std.u32.popcount(std.simd.boolx8.bitmask(ax0 >= vclip8)).to_u64()
+        vsum8 = std.simd.f32x8.fma(x0, x0, vsum8)
+        let raw1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let x1 = std.simd.f32x8.select(raw1 == raw1, raw1, vzero8)
+        let ax1 = std.simd.f32x8.abs(x1)
+        vmax8 = std.simd.f32x8.max(vmax8, ax1)
+        clipped = clipped + std.u32.popcount(std.simd.boolx8.bitmask(ax1 >= vclip8)).to_u64()
+        vsum8 = std.simd.f32x8.fma(x1, x1, vsum8)
+        i = i + 16u64
+    }
     while i < end8 {
         let raw = std.simd.f32x8.load_slice(src, i)
         let x = std.simd.f32x8.select(raw == raw, raw, vzero8)

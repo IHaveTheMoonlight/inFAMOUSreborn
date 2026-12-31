@@ -211,6 +211,7 @@ pub fn native_audio_crossfade_eq_power_f32x4(
     let tc = std.f32.clamp(t, 0.0f32, 1.0f32)
     let ga = std.f32.sqrt(1.0f32 - tc)
     let gb = std.f32.sqrt(tc)
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let vga8 = std.simd.f32x8.splat(ga)
@@ -218,6 +219,25 @@ pub fn native_audio_crossfade_eq_power_f32x4(
     let vzero8 = std.simd.f32x8.splat(0.0f32)
     let veps8 = std.simd.f32x8.splat(DYN_COMP_DENORMAL_EPS)
     let i: u64 = 0u64
+    while i < end16 {
+        let va0 = std.simd.f32x8.load_slice(a, i)
+        let vb0 = std.simd.f32x8.load_slice(b, i)
+        let mixed0 = std.simd.f32x8.fma(va0, vga8, std.simd.f32x8.mul(vb0, vgb8))
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(mixed0, vzero8, veps8),
+            mut out,
+            i,
+        )
+        let va1 = std.simd.f32x8.load_slice(a, i + 8u64)
+        let vb1 = std.simd.f32x8.load_slice(b, i + 8u64)
+        let mixed1 = std.simd.f32x8.fma(va1, vga8, std.simd.f32x8.mul(vb1, vgb8))
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(mixed1, vzero8, veps8),
+            mut out,
+            i + 8u64,
+        )
+        i = i + 16u64
+    }
     while i < end8 {
         let va = std.simd.f32x8.load_slice(a, i)
         let vb = std.simd.f32x8.load_slice(b, i)
@@ -268,11 +288,55 @@ pub fn native_audio_deinterleave_stereo_f32x4(
     if n > DYN_COMP_I32_MAX || interleaved_lr.len() < total || out_l.len() < n || out_r.len() < n {
         return -1i32
     }
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let vzero8 = std.simd.f32x8.splat(0.0f32)
     let veps8 = std.simd.f32x8.splat(DYN_COMP_DENORMAL_EPS)
     let i: u64 = 0u64
+    while i < end16 {
+        let s0 = std.simd.f32x8.load_slice(interleaved_lr, i * 2u64)
+        let s1 = std.simd.f32x8.load_slice(interleaved_lr, i * 2u64 + 8u64)
+        let s2 = std.simd.f32x8.load_slice(interleaved_lr, i * 2u64 + 16u64)
+        let s3 = std.simd.f32x8.load_slice(interleaved_lr, i * 2u64 + 24u64)
+        let a0 = std.simd.f32x8.to_array(s0)
+        let a1 = std.simd.f32x8.to_array(s1)
+        let a2 = std.simd.f32x8.to_array(s2)
+        let a3 = std.simd.f32x8.to_array(s3)
+        let l0 = std.simd.f32x8.from_array([
+            a0[0], a0[2], a0[4], a0[6], a1[0], a1[2], a1[4], a1[6],
+        ])
+        let r0 = std.simd.f32x8.from_array([
+            a0[1], a0[3], a0[5], a0[7], a1[1], a1[3], a1[5], a1[7],
+        ])
+        let l1 = std.simd.f32x8.from_array([
+            a2[0], a2[2], a2[4], a2[6], a3[0], a3[2], a3[4], a3[6],
+        ])
+        let r1 = std.simd.f32x8.from_array([
+            a2[1], a2[3], a2[5], a2[7], a3[1], a3[3], a3[5], a3[7],
+        ])
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(l0, vzero8, veps8),
+            mut out_l,
+            i,
+        )
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(r0, vzero8, veps8),
+            mut out_r,
+            i,
+        )
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(l1, vzero8, veps8),
+            mut out_l,
+            i + 8u64,
+        )
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(r1, vzero8, veps8),
+            mut out_r,
+            i + 8u64,
+        )
+        i = i + 16u64
+    }
     while i < end8 {
         let s0 = std.simd.f32x8.load_slice(interleaved_lr, i * 2u64)
         let s1 = std.simd.f32x8.load_slice(interleaved_lr, i * 2u64 + 8u64)

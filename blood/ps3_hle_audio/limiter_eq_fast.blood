@@ -132,9 +132,23 @@ pub fn native_audio_tanh_saturate_f32x4(mut buf: [f32], count: u32, drive: f32) 
     let v27_8 = std.simd.f32x8.splat(27.0f32)
     let v9_8 = std.simd.f32x8.splat(9.0f32)
     let vdrive8 = std.simd.f32x8.splat(drive)
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end16 {
+        let v0 = std.simd.f32x8.load_slice(buf, i)
+        let y0 = leq_k_tanh_f32x8_with_consts(
+            v0, vdrive8, vzero8, vlo8, vhi8, vlim_lo8, vlim_hi8, v27_8, v9_8,
+        )
+        std.simd.f32x8.store_slice(y0, mut buf, i)
+        let v1 = std.simd.f32x8.load_slice(buf, i + 8u64)
+        let y1 = leq_k_tanh_f32x8_with_consts(
+            v1, vdrive8, vzero8, vlo8, vhi8, vlim_lo8, vlim_hi8, v27_8, v9_8,
+        )
+        std.simd.f32x8.store_slice(y1, mut buf, i + 8u64)
+        i = i + 16u64
+    }
     while i < end8 {
         let v = std.simd.f32x8.load_slice(buf, i)
         let y = leq_k_tanh_f32x8_with_consts(

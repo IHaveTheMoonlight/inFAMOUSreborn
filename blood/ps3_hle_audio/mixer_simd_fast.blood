@@ -317,6 +317,7 @@ priv fn simd_fast_pack_pcm16x8(v: simd<i32, 8>) -> simd<i16, 8> {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_mix_be_add_impl(src_be: [u8], mut dst_f32: [f32], n: u64, gain: f32) {
     if n == 0u64 {
         return
@@ -328,9 +329,37 @@ priv fn simd_fast_mix_be_add_impl(src_be: [u8], mut dst_f32: [f32], n: u64, gain
     let vzero4 = std.simd.f32x4.splat(0.0f32)
     let vmin4 = std.simd.f32x4.splat(std.f32.MIN_POSITIVE)
     let vg = std.simd.f32x4.splat(gain)
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end16 {
+        let vs0 = simd_fast_sanitize_audio_f32x8_with_consts(
+            simd_fast_load_be_f32x8(src_be, i * 4u64, bswap32),
+            vzero8,
+            vmin8,
+        )
+        let va0 = std.simd.f32x8.load_slice(dst_f32, i)
+        let mixed0 = std.simd.f32x8.fma(vs0, vg8, va0)
+        std.simd.f32x8.store_slice(
+            simd_fast_sanitize_audio_f32x8_with_consts(mixed0, vzero8, vmin8),
+            mut dst_f32,
+            i,
+        )
+        let vs1 = simd_fast_sanitize_audio_f32x8_with_consts(
+            simd_fast_load_be_f32x8(src_be, (i + 8u64) * 4u64, bswap32),
+            vzero8,
+            vmin8,
+        )
+        let va1 = std.simd.f32x8.load_slice(dst_f32, i + 8u64)
+        let mixed1 = std.simd.f32x8.fma(vs1, vg8, va1)
+        std.simd.f32x8.store_slice(
+            simd_fast_sanitize_audio_f32x8_with_consts(mixed1, vzero8, vmin8),
+            mut dst_f32,
+            i + 8u64,
+        )
+        i = i + 16u64
+    }
     while i < end8 {
         let vs = simd_fast_sanitize_audio_f32x8_with_consts(
             simd_fast_load_be_f32x8(src_be, i * 4u64, bswap32),
@@ -416,9 +445,15 @@ pub fn native_audio_downmix_8ch_to_2ch(
     if src_8ch.len() < in_needed || dst_2ch.len() < out_needed {
         return -1i32
     }
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let f: u64 = 0u64
+    while f < end16 {
+        simd_fast_downmix_8_frames(src_8ch, mut dst_2ch, f)
+        simd_fast_downmix_8_frames(src_8ch, mut dst_2ch, f + 8u64)
+        f = f + 16u64
+    }
     while f < end8 {
         simd_fast_downmix_8_frames(src_8ch, mut dst_2ch, f)
         f = f + 8u64
@@ -464,8 +499,34 @@ pub fn native_audio_f32_to_pcm16_clamped(
     let vscale8 = std.simd.f32x8.splat(32767.0f32)
     let vhalf8 = std.simd.f32x8.splat(0.5f32)
     let vnhalf8 = std.simd.f32x8.splat(-0.5f32)
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let i: u64 = 0u64
+    while i < end16 {
+        let converted0 = simd_fast_pcm16_i32x8_with_consts(
+            std.simd.f32x8.load_slice(src_f32, i),
+            vzero8,
+            vlo8,
+            vhi8,
+            vscale8,
+            vhalf8,
+            vnhalf8,
+        )
+        let packed0 = simd_fast_pack_pcm16x8(converted0)
+        std.simd.i16x8.store_slice(packed0, mut dst_i16, i)
+        let converted1 = simd_fast_pcm16_i32x8_with_consts(
+            std.simd.f32x8.load_slice(src_f32, i + 8u64),
+            vzero8,
+            vlo8,
+            vhi8,
+            vscale8,
+            vhalf8,
+            vnhalf8,
+        )
+        let packed1 = simd_fast_pack_pcm16x8(converted1)
+        std.simd.i16x8.store_slice(packed1, mut dst_i16, i + 8u64)
+        i = i + 16u64
+    }
     while i < end8 {
         let converted = simd_fast_pcm16_i32x8_with_consts(
             std.simd.f32x8.load_slice(src_f32, i),

@@ -256,7 +256,19 @@ pub fn native_audio_frac_delay_read_batch(
     let vfrac8 = std.simd.f32x8.splat(frac)
     let vfrac = std.simd.f32x4.splat(frac)
     while i < n {
-        if i + 8u64 <= n && pos.to_u64() + 8u64 < rlen {
+        if i + 16u64 <= n && pos.to_u64() + 16u64 < rlen {
+            let p0 = pos.to_u64()
+            let a0 = std.simd.f32x8.load_slice(ring, p0)
+            let a1 = std.simd.f32x8.load_slice(ring, p0 + 1u64)
+            let v0 = std.simd.f32x8.fma(std.simd.f32x8.sub(a1, a0), vfrac8, a0)
+            std.simd.f32x8.store_slice(v0, mut out_samples, i)
+            let a2 = std.simd.f32x8.load_slice(ring, p0 + 8u64)
+            let a3 = std.simd.f32x8.load_slice(ring, p0 + 9u64)
+            let v1 = std.simd.f32x8.fma(std.simd.f32x8.sub(a3, a2), vfrac8, a2)
+            std.simd.f32x8.store_slice(v1, mut out_samples, i + 8u64)
+            pos = pos + 16u32
+            i = i + 16u64
+        } else if i + 8u64 <= n && pos.to_u64() + 8u64 < rlen {
             let p0 = pos.to_u64()
             let a0 = std.simd.f32x8.load_slice(ring, p0)
             let a1 = std.simd.f32x8.load_slice(ring, p0 + 1u64)

@@ -812,13 +812,13 @@ static inline __attribute__((always_inline)) void spu_drain_call_fast_body(
     spu_context* ctx, uint32_t return_pc);
 
 static __attribute__((noinline, cold)) void spu_drain_call_fastret_init_slow(
-    spu_context* ctx, uint32_t return_pc, void (*fn)(spu_context*))
+    spu_context* ctx)
 {
-    if (spu_drain_fastret_init() > 0) {
-        ctx->drain_ret_pc = 0;
-        return;
-    }
-    spu_drain_call_slow(ctx, return_pc & SPU_LS_MASK, fn);
+    /* Both SPU_DRAIN_FASTRET outcomes return at a matching pc with no pending
+     * trampoline: fastret on/off only decides future call routing, and the
+     * slow loop with fn == 0 is exactly a drain_ret_pc clear. */
+    spu_drain_fastret_init();
+    ctx->drain_ret_pc = 0;
 }
 
 static inline __attribute__((always_inline)) void spu_drain_call_fast_body(
@@ -827,16 +827,17 @@ static inline __attribute__((always_inline)) void spu_drain_call_fast_body(
     void (*fn)(spu_context*) = g_spu_trampoline_fn;
     if (__builtin_expect(((ctx->pc ^ return_pc) & SPU_LS_MASK) == 0u, 1)) {
         if (__builtin_expect(!fn, 1)) {
-            int fr = __atomic_load_n(&s_drain_fastret, __ATOMIC_RELAXED);
-            if (__builtin_expect(fr > 0, 1)) {
-                ctx->drain_ret_pc = 0;
-                return;
-            }
+            const int fr = __atomic_load_n(&s_drain_fastret, __ATOMIC_RELAXED);
             if (__builtin_expect(fr < 0, 0)) {
-                spu_drain_call_fastret_init_slow(ctx, return_pc, fn);
+                spu_drain_call_fastret_init_slow(ctx);
                 return;
             }
-        } else if (__builtin_expect(fn == spu_indirect_branch, 1)) {
+            /* fr > 0 is the fastret no-op; fr == 0 also ends at a matching pc
+             * with fn == 0, which the slow loop reduces to this same clear. */
+            ctx->drain_ret_pc = 0;
+            return;
+        }
+        if (__builtin_expect(fn == spu_indirect_branch, 1)) {
             /* Fast exit when SPU_RET returned at depth 0 straight to return_pc (0-frame leaf). */
             g_spu_trampoline_fn = 0;
             ctx->drain_ret_pc = 0;

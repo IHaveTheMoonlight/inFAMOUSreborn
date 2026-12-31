@@ -26,6 +26,9 @@
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+#include <xmmintrin.h>
+#endif
 #if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
 #include <arm_neon.h>
 #define SPU_DMA_NEON 1
@@ -38,6 +41,25 @@ extern "C" {
 #endif
 
 extern uint8_t* vm_base;
+
+/* Pass 8: hardware-agnostic full store fence that avoids the compiler's
+ * stack-memory lock-or form for __atomic_thread_fence (same approach as
+ * spu_channels.c's spu_seq_cst_fence): x86 mfence, ARM64 dmb ish, generic
+ * fallback. Keeps the PUT/Dekker paths free of red-zone stack fences. */
+static inline __attribute__((always_inline)) void spu_dma_seq_cst_fence(void)
+{
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    _mm_mfence();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#  if defined(_MSC_VER) && !defined(__clang__)
+    __dmb(0xB);   /* inner shareable full barrier */
+#  else
+    __asm__ __volatile__("dmb ish" ::: "memory");
+#  endif
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 
 /* Guard against a guest DMA whose effective address lands in reserved-but-
  * uncommitted guest memory (the 4 GB VM is MEM_RESERVE; only main mem / RSX /
@@ -251,7 +273,8 @@ static __attribute__((noinline)) void spu_dma_copy_large(
      * 128-byte unrolled q-register loop, 64-byte loop and a 16-byte tail. */
     if (__builtin_expect((n & 15u) == 0u, 1)) {
         uint32_t off = 0u;
-        for (; off + 128u <= n; off += 128u) {
+        const uint32_t n128 = n & ~127u;
+        for (; off < n128; off += 128u) {
             uint8x16_t v0 = vld1q_u8(s + off +   0u);
             uint8x16_t v1 = vld1q_u8(s + off +  16u);
             uint8x16_t v2 = vld1q_u8(s + off +  32u);
@@ -269,7 +292,7 @@ static __attribute__((noinline)) void spu_dma_copy_large(
             vst1q_u8(d + off +  96u, v6);
             vst1q_u8(d + off + 112u, v7);
         }
-        for (; off + 64u <= n; off += 64u) {
+        if (off + 64u <= n) {
             uint8x16_t v0 = vld1q_u8(s + off +  0u);
             uint8x16_t v1 = vld1q_u8(s + off + 16u);
             uint8x16_t v2 = vld1q_u8(s + off + 32u);
@@ -278,8 +301,9 @@ static __attribute__((noinline)) void spu_dma_copy_large(
             vst1q_u8(d + off + 16u, v1);
             vst1q_u8(d + off + 32u, v2);
             vst1q_u8(d + off + 48u, v3);
+            off += 64u;
         }
-        for (; off + 16u <= n; off += 16u) {
+        for (; off < n; off += 16u) {
             uint8x16_t v0 = vld1q_u8(s + off);
             vst1q_u8(d + off, v0);
         }
@@ -290,7 +314,8 @@ static __attribute__((noinline)) void spu_dma_copy_large(
      * 256/128-byte unrolled loops eliminate vcruntime140.dll!memcpy calls on large mesh/audio DMAs. */
     if (__builtin_expect((n & 15u) == 0u, 1)) {
         uint32_t off = 0u;
-        for (; off + 256u <= n; off += 256u) {
+        const uint32_t n256 = n & ~255u;
+        for (; off < n256; off += 256u) {
             __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +   0u));
             __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  32u));
             __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  64u));
@@ -308,7 +333,7 @@ static __attribute__((noinline)) void spu_dma_copy_large(
             _mm256_storeu_si256((__m256i*)(void*)(d + off + 192u), v6);
             _mm256_storeu_si256((__m256i*)(void*)(d + off + 224u), v7);
         }
-        for (; off + 128u <= n; off += 128u) {
+        if (off + 128u <= n) {
             __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  0u));
             __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 32u));
             __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 64u));
@@ -317,6 +342,7 @@ static __attribute__((noinline)) void spu_dma_copy_large(
             _mm256_storeu_si256((__m256i*)(void*)(d + off + 32u), v1);
             _mm256_storeu_si256((__m256i*)(void*)(d + off + 64u), v2);
             _mm256_storeu_si256((__m256i*)(void*)(d + off + 96u), v3);
+            off += 128u;
         }
         for (; off + 32u <= n; off += 32u) {
             __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off));
@@ -333,7 +359,8 @@ static __attribute__((noinline)) void spu_dma_copy_large(
      * unrolled, then 64-byte / 16-byte chunks), so non-AVX2 builds avoid the libc call too. */
     if (__builtin_expect((n & 15u) == 0u, 1)) {
         uint32_t off = 0u;
-        for (; off + 128u <= n; off += 128u) {
+        const uint32_t n128 = n & ~127u;
+        for (; off < n128; off += 128u) {
             __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +   0u));
             __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  16u));
             __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  32u));
@@ -351,7 +378,7 @@ static __attribute__((noinline)) void spu_dma_copy_large(
             _mm_storeu_si128((__m128i*)(void*)(d + off +  96u), v6);
             _mm_storeu_si128((__m128i*)(void*)(d + off + 112u), v7);
         }
-        for (; off + 64u <= n; off += 64u) {
+        if (off + 64u <= n) {
             __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  0u));
             __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + off + 16u));
             __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + off + 32u));
@@ -360,8 +387,9 @@ static __attribute__((noinline)) void spu_dma_copy_large(
             _mm_storeu_si128((__m128i*)(void*)(d + off + 16u), v1);
             _mm_storeu_si128((__m128i*)(void*)(d + off + 32u), v2);
             _mm_storeu_si128((__m128i*)(void*)(d + off + 48u), v3);
+            off += 64u;
         }
-        for (; off + 16u <= n; off += 16u) {
+        for (; off < n; off += 16u) {
             __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off));
             _mm_storeu_si128((__m128i*)(void*)(d + off), v0);
         }
@@ -399,7 +427,9 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
      * NEON exact 48/80/96/112B paths with no overlapping reloads.
      * Pass 7: balanced <=32/64/96/128 branch tree cuts the exact-size decision
      * depth to 2-4 compares and keeps clang from folding it into an indirect
-     * jump table; the >128B loops are tail-called from spu_dma_copy_large. */
+     * jump table; the >128B loops are tail-called from spu_dma_copy_large.
+     * Pass 8: the arbitrary 65..96B overlap path needs only head64 + tail32
+     * (6/3 SIMD loads instead of 8/4); all bounds unchanged. */
     if (__builtin_expect(n <= 128u, 1)) {
 #if SPU_DMA_NEON
         if (n <= 32u) {
@@ -485,18 +515,14 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             uint8x16_t v1 = vld1q_u8(s +  16u);
             uint8x16_t v2 = vld1q_u8(s +  32u);
             uint8x16_t v3 = vld1q_u8(s +  48u);
-            uint8x16_t v4 = vld1q_u8(s + n - 64u);
-            uint8x16_t v5 = vld1q_u8(s + n - 48u);
-            uint8x16_t v6 = vld1q_u8(s + n - 32u);
-            uint8x16_t v7 = vld1q_u8(s + n - 16u);
+            uint8x16_t v4 = vld1q_u8(s + n - 32u);
+            uint8x16_t v5 = vld1q_u8(s + n - 16u);
             vst1q_u8(d +   0u, v0);
             vst1q_u8(d +  16u, v1);
             vst1q_u8(d +  32u, v2);
             vst1q_u8(d +  48u, v3);
-            vst1q_u8(d + n - 64u, v4);
-            vst1q_u8(d + n - 48u, v5);
-            vst1q_u8(d + n - 32u, v6);
-            vst1q_u8(d + n - 16u, v7);
+            vst1q_u8(d + n - 32u, v4);
+            vst1q_u8(d + n - 16u, v5);
             return;
         } else {
             if (n == 112u) {
@@ -621,12 +647,10 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             }
             __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
             __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
-            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + n - 64u));
-            __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(s + n - 32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + n - 32u));
             _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
             _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
-            _mm256_storeu_si256((__m256i*)(void*)(d + n - 64u), v2);
-            _mm256_storeu_si256((__m256i*)(void*)(d + n - 32u), v3);
+            _mm256_storeu_si256((__m256i*)(void*)(d + n - 32u), v2);
             return;
         } else {
             if (n == 112u) {
@@ -753,18 +777,14 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s +  16u));
             __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s +  32u));
             __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s +  48u));
-            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s + n - 64u));
-            __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s + n - 48u));
-            __m128i v6 = _mm_loadu_si128((const __m128i*)(const void*)(s + n - 32u));
-            __m128i v7 = _mm_loadu_si128((const __m128i*)(const void*)(s + n - 16u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s + n - 32u));
+            __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s + n - 16u));
             _mm_storeu_si128((__m128i*)(void*)(d +   0u), v0);
             _mm_storeu_si128((__m128i*)(void*)(d +  16u), v1);
             _mm_storeu_si128((__m128i*)(void*)(d +  32u), v2);
             _mm_storeu_si128((__m128i*)(void*)(d +  48u), v3);
-            _mm_storeu_si128((__m128i*)(void*)(d + n - 64u), v4);
-            _mm_storeu_si128((__m128i*)(void*)(d + n - 48u), v5);
-            _mm_storeu_si128((__m128i*)(void*)(d + n - 32u), v6);
-            _mm_storeu_si128((__m128i*)(void*)(d + n - 16u), v7);
+            _mm_storeu_si128((__m128i*)(void*)(d + n - 32u), v4);
+            _mm_storeu_si128((__m128i*)(void*)(d + n - 16u), v5);
             return;
         } else {
             if (n == 112u) {
@@ -1163,7 +1183,7 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
             mfc_do_transfer_put_reserved_slow(spu, ea_ptr, ls_ptr, size, a0, a1);
         } else {
             spu_dma_copy(ea_ptr, ls_ptr, size);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            spu_dma_seq_cst_fence();
             if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0))
                 spu_coh_notify_span_slow(spu, a0, a1);
         }
@@ -1870,7 +1890,7 @@ static inline __attribute__((always_inline)) void mfc_putl_flush_dekker(
     uint32_t n = *pending_n;
     if (!n) return;
     *pending_n = 0u;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    spu_dma_seq_cst_fence();
     if (__builtin_expect(!spu_coh_armed_fast(), 0)) return;
     /* s_coh_armed is monotonic; it was just observed set above. */
     mfc_putl_flush_dekker_armed(spu, pending, n);
@@ -1911,13 +1931,18 @@ static inline __attribute__((always_inline)) void mfc_list_prefetch_elem(
     }
 }
 
-/* Specialized zero-stack-frame GETL fast loop: returns number of elements completed
- * (caller falls through to general loop for remaining elements on stall/fallback). */
-static inline __attribute__((always_inline)) uint32_t mfc_run_list_get_fast(
+typedef struct mfc_list_fast_res {
+    uint32_t count;
+    uint32_t dest_lsa;
+} mfc_list_fast_res;
+
+/* Specialized GETL fast loop: returns number of elements completed plus the
+ * updated destination LSA in registers, so the loop owns dest_lsa instead of
+ * bouncing it through a caller stack slot on every element. */
+static inline __attribute__((always_inline)) mfc_list_fast_res mfc_run_list_get_fast(
     uint8_t* ls_base, uint8_t* vm, const uint8_t* pg_bm,
-    const uint8_t* ep, uint32_t num_left, uint32_t* dest_lsa_io, uint32_t img2_block)
+    const uint8_t* ep, uint32_t num_left, uint32_t dest_lsa, uint32_t img2_block)
 {
-    uint32_t dest_lsa = *dest_lsa_io;
     uint32_t cached_pg = ~0u;
     uint32_t i = 0u;
     const uint8_t* const list_end = ep + (size_t)num_left * 8u;
@@ -1956,21 +1981,21 @@ static inline __attribute__((always_inline)) uint32_t mfc_run_list_get_fast(
         else
             el = nel;
     }
-    *dest_lsa_io = dest_lsa;
-    return i;
+    mfc_list_fast_res res;
+    res.count = i;
+    res.dest_lsa = dest_lsa;
+    return res;
 }
 
 /* Specialized PUTL fast loop with batched Dekker fences (out-of-line so GETL keeps a
- * zero-overhead stack frame). Returns number of elements completed. */
-static __attribute__((noinline)) uint32_t mfc_run_list_put_fast(
+ * zero-overhead stack frame). Returns count + updated destination LSA. */
+static __attribute__((noinline)) mfc_list_fast_res mfc_run_list_put_fast(
     spu_context* spu, uint8_t* ls_base, uint8_t* vm, const uint8_t* pg_bm,
     void (*put_hook)(uint32_t, uint32_t),
-    const uint8_t* ep, uint32_t num_left, uint32_t* dest_lsa_io)
+    const uint8_t* ep, uint32_t num_left, uint32_t dest_lsa)
 {
     mfc_put_span pending_put[64];
     uint32_t pending_n = 0u;
-    uint32_t last_a0 = 0u, last_a1 = 0u;
-    uint32_t dest_lsa = *dest_lsa_io;
     uint32_t cached_pg = ~0u;
     uint32_t i = 0u;
     /* Once no SPU has ever reserved a line, none of this list's elements can hit
@@ -2008,20 +2033,21 @@ static __attribute__((noinline)) uint32_t mfc_run_list_put_fast(
         if (__builtin_expect(coh_armed && spu_coh_range_reserved_armed_fast(a0, a1), 0)) break;
         if (__builtin_expect(!mfc_pg_range_ok_cached(pg_bm, eal, xfer_size, &cached_pg), 0)) break;
         spu_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
-        if (pending_n > 0u && last_a1 < 0xFFFFFF80u &&
-            a0 <= last_a1 + 128u &&
-            a1 >= last_a0 &&
-            last_a1 - last_a0 < 0x10000u) {
-            if (a0 < last_a0) { last_a0 = a0; pending_put[pending_n - 1u].a0 = a0; }
-            if (a1 > last_a1) { last_a1 = a1; pending_put[pending_n - 1u].a1 = a1; }
+        /* Pass 8: merge against the last pending span in place instead of
+         * keeping two extra live registers (last_a0/last_a1) across the loop. */
+        mfc_put_span* const last = pending_n ? &pending_put[pending_n - 1u] : (mfc_put_span*)0;
+        if (last != 0 && last->a1 < 0xFFFFFF80u &&
+            a0 <= last->a1 + 128u &&
+            a1 >= last->a0 &&
+            last->a1 - last->a0 < 0x10000u) {
+            if (a0 < last->a0) last->a0 = a0;
+            if (a1 > last->a1) last->a1 = a1;
         } else {
             if (__builtin_expect(pending_n == 64u, 0))
                 mfc_putl_flush_dekker(spu, pending_put, &pending_n);
             pending_put[pending_n].a0 = a0;
             pending_put[pending_n].a1 = a1;
             pending_n++;
-            last_a0 = a0;
-            last_a1 = a1;
         }
         if (__builtin_expect(put_hook != NULL, 0)) {
             mfc_putl_flush_dekker(spu, pending_put, &pending_n);
@@ -2037,8 +2063,10 @@ static __attribute__((noinline)) uint32_t mfc_run_list_put_fast(
             el = nel;
     }
     if (pending_n) mfc_putl_flush_dekker(spu, pending_put, &pending_n);
-    *dest_lsa_io = dest_lsa;
-    return i;
+    mfc_list_fast_res res;
+    res.count = i;
+    res.dest_lsa = dest_lsa;
+    return res;
 }
 
 static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
@@ -2081,11 +2109,17 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
     uint32_t start_i = 0u;
     if (__builtin_expect(direct_elems, 1)) {
         if (list_fast_get && __builtin_expect(v246c_d == 0u, 1)) {
-            start_i = mfc_run_list_get_fast(ls_base, vm, pg_bm, ep, num_left, &dest_lsa, img2_block);
+            const mfc_list_fast_res res =
+                mfc_run_list_get_fast(ls_base, vm, pg_bm, ep, num_left, dest_lsa, img2_block);
+            start_i = res.count;
+            dest_lsa = res.dest_lsa;
             if (__builtin_expect(start_i == num_left, 1)) return 0;
             ep += (size_t)start_i * 8u;
         } else if (list_fast_put) {
-            start_i = mfc_run_list_put_fast(spu, ls_base, vm, pg_bm, put_hook, ep, num_left, &dest_lsa);
+            const mfc_list_fast_res res =
+                mfc_run_list_put_fast(spu, ls_base, vm, pg_bm, put_hook, ep, num_left, dest_lsa);
+            start_i = res.count;
+            dest_lsa = res.dest_lsa;
             if (__builtin_expect(start_i == num_left, 1)) return 0;
             ep += (size_t)start_i * 8u;
         }
@@ -2896,19 +2930,25 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
       const uint64_t rep_key = ((uint64_t)lsa << 32) | (uint64_t)(uint32_t)ea;
       if (__builtin_expect(spu->policy_mode != 0, 0) && !mfc_repeat_pm_too()) {
           rt->rep = 0;
-      } else if (__builtin_expect(rt->ctx == (const void*)spu &&
-                                  rt->key == rep_key, 0)) {
-          uint32_t limit = s_limit;
-          if (__builtin_expect(limit == 0u, 0)) {
-              const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
-              limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
-              s_limit = limit;
+      } else if (__builtin_expect(rt->ctx == (const void*)spu, 1)) {
+          /* Pass 8: same-context sequential transfers only rewrite the key
+           * (skip the redundant TLS ctx store) and reset the repeat count. */
+          if (rt->key != rep_key) {
+              rt->key = rep_key;
+              rt->rep = 0;
+          } else {
+              uint32_t limit = s_limit;
+              if (__builtin_expect(limit == 0u, 0)) {
+                  const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
+                  limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
+                  s_limit = limit;
+              }
+              if (__builtin_expect(++rt->rep >= limit, 0)) {
+                  rt->rep = 0;   /* re-arm: the chain may run this job again */
+                  mfc_repeat_halt_slow(spu, ea, limit);
+              }
           }
-          if (__builtin_expect(++rt->rep >= limit, 0)) {
-              rt->rep = 0;   /* re-arm: the chain may run this job again */
-              mfc_repeat_halt_slow(spu, ea, limit);
-          }
-      } else { rt->key = rep_key; rt->ctx = (const void*)spu; rt->rep = 0; } }
+      } else { rt->ctx = (const void*)spu; rt->key = rep_key; rt->rep = 0; } }
 
     /* Mark tag as in-progress */
     mfc->tag_completed &= ~(1u << tag);

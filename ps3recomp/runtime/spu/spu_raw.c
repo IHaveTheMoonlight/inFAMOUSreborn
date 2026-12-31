@@ -463,18 +463,22 @@ static void raw_out_mbox_hook(uint32_t group, uint32_t spu_id, int is_intr, uint
     }
     if (spu_id < SPU_RAW_COUNT) {
         raw_spu* const s = &s_spu[spu_id];
-        spu_context* const c = s->ctx;
-        if (s->used && c) {
-            uint8_t* const vm = vm_base;
-            be32_store_p(vm, s->base + SPU_RAW_OUT_MBOX, v);
-            const uint32_t bit = is_intr ? 0x1u : 0x10u;
-            uint32_t st = __atomic_fetch_or(&s->int_stat, bit, __ATOMIC_RELEASE) | bit;
-            if (__builtin_expect((st & __atomic_load_n(&s->int_mask, __ATOMIC_ACQUIRE)) != 0u, 0)) {
-                raw_out_mbox_with_intr(s, c);
+        /* Test used before loading ctx: an uncreated slot's context pointer is
+         * dead, and this keeps the non-raw/unused path to one branch+load. */
+        if (s->used) {
+            spu_context* const c = s->ctx;
+            if (c) {
+                uint8_t* const vm = vm_base;
+                be32_store_p(vm, s->base + SPU_RAW_OUT_MBOX, v);
+                const uint32_t bit = is_intr ? 0x1u : 0x10u;
+                uint32_t st = __atomic_fetch_or(&s->int_stat, bit, __ATOMIC_RELEASE) | bit;
+                if (__builtin_expect((st & __atomic_load_n(&s->int_mask, __ATOMIC_ACQUIRE)) != 0u, 0)) {
+                    raw_out_mbox_with_intr(s, c);
+                    return;
+                }
+                publish_c_vm(s, c, vm);
                 return;
             }
-            publish_c_vm(s, c, vm);
-            return;
         }
     }
     if (s_prev_out_hook) s_prev_out_hook(group, spu_id, is_intr, v);
@@ -759,7 +763,11 @@ RAW_INLINE void raw_store_sig_notify_impl(raw_spu* s, int i, uint32_t val)
 {
     spu_context* const c = s->ctx;
     if (!c) return;
-    spu_channel_write(&c->ch_sig_notify[i], val);
+    /* Fixed-slot callers make i a constant; binding the channel once lets the
+     * inlined channel write use one base offset instead of recomputing the
+     * 280-byte stride per field. */
+    spu_channel* const ch = &c->ch_sig_notify[i];
+    spu_channel_write(ch, val);
     if (__builtin_expect(__atomic_load_n(&c->ch_wait_cv, __ATOMIC_ACQUIRE) != NULL, 0))
         spu_ch_wake(c);
 }
@@ -774,13 +782,25 @@ RAW_COLD void raw_store_sig_notify_slow(raw_spu* s, int i, uint32_t val)
     raw_store_sig_notify_impl(s, i, val);
 }
 
-RAW_NOINLINE void raw_store_sig_notify(raw_spu* s, int i, uint32_t val)
+/* Two fixed-slot entries so the channel index is a compile-time constant: the
+ * generic variable-index form made GCC rematerialise the 280-byte struct
+ * stride (three imuls) on every signal write. */
+RAW_NOINLINE void raw_store_sig_notify0(raw_spu* s, uint32_t val)
 {
     if (__builtin_expect(__atomic_load_n(&s_sigstat_n, __ATOMIC_RELAXED) != 0, 0)) {
-        raw_store_sig_notify_slow(s, i, val);
+        raw_store_sig_notify_slow(s, 0, val);
         return;
     }
-    raw_store_sig_notify_impl(s, i, val);
+    raw_store_sig_notify_impl(s, 0, val);
+}
+
+RAW_NOINLINE void raw_store_sig_notify1(raw_spu* s, uint32_t val)
+{
+    if (__builtin_expect(__atomic_load_n(&s_sigstat_n, __ATOMIC_RELAXED) != 0, 0)) {
+        raw_store_sig_notify_slow(s, 1, val);
+        return;
+    }
+    raw_store_sig_notify_impl(s, 1, val);
 }
 
 /* Dispatch a problem-state store. Takes the SPU index rather than a raw_spu*
@@ -809,23 +829,28 @@ RAW_INLINE void raw_store_exec(uint32_t n, uint32_t off, uint32_t val)
     }
     if (page == 0x54000u) {
         if (off == SPU_RAW_SIG_NOTIFY1)
-            raw_store_sig_notify(&s_spu[n], 0, val);
+            raw_store_sig_notify0(&s_spu[n], val);
         return;
     }
     if (page == 0x5C000u && off == SPU_RAW_SIG_NOTIFY2)
-        raw_store_sig_notify(&s_spu[n], 1, val);
+        raw_store_sig_notify1(&s_spu[n], val);
 }
 
 /* SPU_RAW_DBG trace path, including lazy env parsing: kept completely out of
  * raw_store_exec's inlined switch so the common disabled case carries no call
  * and no callee-saved prologue. */
-RAW_COLD void raw_store_traced(raw_spu* s, uint32_t off, uint32_t val, int width)
+RAW_COLD void raw_store_traced(uint32_t ea, uint32_t val, int width)
 {
+    /* Takes the public (ea, val, width) argument order so the hot caller can
+     * tail-call it without register shuffles before the common path splits off;
+     * recomputing off/n here is free on the cold diagnostic path. */
+    const uint32_t span_off = ea - SPU_RAW_BASE;
+    const uint32_t off = span_off & (SPU_RAW_STRIDE - 1u);
+    const uint32_t n   = span_off >> 20;
     int d = __atomic_load_n(&s_raw_dbg, __ATOMIC_RELAXED);
     if (d < 0) d = raw_env_flag_slow(&s_raw_dbg, "SPU_RAW_DBG");
-    if (d != 0)
-        raw_trace_store((unsigned)(s - s_spu), off, val, width);
-    raw_store_exec((uint32_t)(s - s_spu), off, val);
+    if (d != 0) raw_trace_store(n, off, val, width);
+    raw_store_exec(n, off, val);
 }
 
 void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
@@ -836,7 +861,7 @@ void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
     const uint32_t n   = span_off >> 20;
 
     if (__builtin_expect(__atomic_load_n(&s_raw_dbg, __ATOMIC_RELAXED) != 0, 0)) {
-        raw_store_traced(&s_spu[n], off, val, width);
+        raw_store_traced(ea, val, width);
         return;
     }
     raw_store_exec(n, off, val);
@@ -869,7 +894,7 @@ RAW_NOINLINE int raw_reg_load_out_mbox(raw_spu* s, spu_context* c, uint32_t* out
 
 /* Out-of-line register cases: keeping QSTATUS/TAGSTATUS/STATUS/OUT_MBOX off
  * the mailbox-status poll frame leaves spu_raw_reg_load's hot path tiny. */
-RAW_NOINLINE int raw_reg_load_other(raw_spu* s, uint32_t off, uint32_t* out)
+RAW_NOINLINE int raw_reg_load_other(uint32_t off, uint32_t* out, raw_spu* s)
 {
     switch (off) {
     case SPU_RAW_MFC_QSTATUS:
@@ -915,7 +940,7 @@ int spu_raw_reg_load(uint32_t ea, uint32_t* out)
         return 1;
     }
 
-    return raw_reg_load_other(s, off, out);
+    return raw_reg_load_other(off, out, s);
 }
 
 /* ---------------------------------------------------------------------------

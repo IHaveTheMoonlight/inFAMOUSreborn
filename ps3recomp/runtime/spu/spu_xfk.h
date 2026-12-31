@@ -19,7 +19,27 @@
  * the compiler lowers them to register moves, never a stack copy or a call. */
 SPU__XFK_INLINE __m128 spu__xfk_ld(u128 a) { __m128 v; memcpy(&v, &a, sizeof v); return v; }
 SPU__XFK_INLINE u128   spu__xfk_st(__m128 v) { u128 r; memcpy(&r, &v, sizeof r); return r; }
+#if defined(__SSE4_1__)
 SPU__XFK_INLINE __m128 spu__xfk_clamp(__m128 v) { return spu__xfq(v); }
+#else
+/* Plain SSE2 has no pminud, so spu__xfq branches on g_spu_xfloat around a
+ * mask/blend clamp. Do the same clamp as one branchless blend keyed by the
+ * flag: identical bits for every input (exponent-255 lanes saturate to
+ * +-FLT_MAX when xfloat is on, untouched when off), but no per-operand
+ * clamp branch splitting the lifted loop CFG. */
+SPU__XFK_INLINE __m128 spu__xfk_clamp(__m128 v)
+{
+    const __m128i i = _mm_castps_si128(v);
+    const __m128i e = _mm_set1_epi32(0x7F800000);
+    const __m128i m = _mm_cmpeq_epi32(_mm_and_si128(i, e), e);
+    const __m128i cl = _mm_or_si128(_mm_and_si128(i, _mm_set1_epi32((int)0x80000000u)),
+                                    _mm_set1_epi32(0x7F7FFFFF));
+    const __m128i on = _mm_set1_epi32(-(spu__xfloat_on() != 0));
+    const __m128i do_cl = _mm_and_si128(m, on);
+    return _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(do_cl, cl),
+                                         _mm_andnot_si128(do_cl, i)));
+}
+#endif
 
 #if defined(SPU_XFK_EXACT)
 #  define SPU__XFKC(m, i, v) spu__xfk_clamp(v)

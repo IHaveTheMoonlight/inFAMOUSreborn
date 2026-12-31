@@ -21,14 +21,18 @@
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
 static int s_ssl_trace = -1;
+static PPU_MEM_NOINLINE int ssl_trace_resolve(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    SSL_STORE_RLX32(&s_ssl_trace, v);
+    return v;
+}
 static inline int ssl_trace_on(void)
 {
-    int v = SSL_LOAD_RLX32(&s_ssl_trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        SSL_STORE_RLX32(&s_ssl_trace, v);
-    }
+    const int v = SSL_LOAD_RLX32(&s_ssl_trace);
+    if (PPU_MEM_UNLIKELY(v < 0))
+        return ssl_trace_resolve();
     return v;
 }
 
@@ -61,9 +65,20 @@ static PPU_MEM_NOINLINE void ssl_trace_cert_public_key(void)
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
 #endif
+#endif
+
+/* Cold fallback fill when no host entropy source is available. */
+static PPU_MEM_NOINLINE void ssl_fill_pseudo(u8* buf, u32 size)
+{
+    for (u32 i = 0; i < size; i++)
+        buf[i] = (u8)(i * 37 + 13);
+}
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -121,10 +136,8 @@ s32 cellSslCertGetSerialNumber(CellSslCertId certId, u8* serial, u32* serialSize
 
     /* Fake serial number */
     if (vm_read32((u32)(uintptr_t)serialSize) >= 4) {
-        serial[0] = 0x01;
-        serial[1] = 0x00;
-        serial[2] = 0x00;
-        serial[3] = 0x01;
+        static const u8 serial_id[4] = { 0x01, 0x00, 0x00, 0x01 };
+        memcpy(serial, serial_id, sizeof(serial_id));
         vm_write32((u32)(uintptr_t)serialSize, 4);
     }
     return CELL_OK;
@@ -169,18 +182,34 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     if (status != 0) {
         /* Fallback: fill with pseudo-random */
-        for (u32 i = 0; i < size; i++)
-            buf[i] = (u8)(i * 37 + 13);
+        ssl_fill_pseudo(buf, size);
     }
 #else
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        ssize_t ignored = read(fd, buf, size);
-        (void)ignored;
-        close(fd);
-    } else {
-        for (u32 i = 0; i < size; i++)
-            buf[i] = (u8)(i * 37 + 13);
+#if defined(__linux__)
+    u32 got = 0;
+    while (got < size) {
+        const ssize_t r = getrandom(buf + got, (size_t)(size - got), 0);
+        if (r > 0) {
+            got += (u32)r;
+            continue;
+        }
+        if (r < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    u32 filled = got;
+#else
+    u32 filled = 0;
+#endif
+    if (filled < size) {
+        const int fd = open("/dev/urandom", O_RDONLY);
+        if (fd >= 0) {
+            ssize_t ignored = read(fd, buf + filled, (size_t)(size - filled));
+            (void)ignored;
+            close(fd);
+        } else {
+            ssl_fill_pseudo(buf + filled, size - filled);
+        }
     }
 #endif
 

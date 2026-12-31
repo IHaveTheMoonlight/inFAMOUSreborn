@@ -20,14 +20,18 @@
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
 static int s_rudp_trace = -1;
+static PPU_MEM_NOINLINE int rudp_trace_resolve(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    RUDP_STORE_RLX32(&s_rudp_trace, v);
+    return v;
+}
 static inline int rudp_trace_on(void)
 {
-    int v = RUDP_LOAD_RLX32(&s_rudp_trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        RUDP_STORE_RLX32(&s_rudp_trace, v);
-    }
+    const int v = RUDP_LOAD_RLX32(&s_rudp_trace);
+    if (PPU_MEM_UNLIKELY(v < 0))
+        return rudp_trace_resolve();
     return v;
 }
 
@@ -67,7 +71,7 @@ typedef struct {
 static RudpCtx s_ctx[CELL_RUDP_CTX_MAX];
 
 /* Bounds + single relaxed flag load for the context lookup fast path. */
-static inline RudpCtx* rudp_ctx_get(CellRudpCtxId ctxId)
+static PPU_FORCEINLINE RudpCtx* rudp_ctx_get(CellRudpCtxId ctxId)
 {
     if (PPU_MEM_UNLIKELY(ctxId >= CELL_RUDP_CTX_MAX))
         return NULL;
@@ -112,10 +116,10 @@ s32 cellRudpCreateContext(const CellRudpOption* option,
 
     for (int i = 0; i < CELL_RUDP_CTX_MAX; i++) {
         if (!RUDP_LOAD_RLX32(&s_ctx[i].in_use)) {
-            memset(&s_ctx[i], 0, sizeof(RudpCtx));
-            RUDP_STORE_RLX32(&s_ctx[i].state, CELL_RUDP_STATE_IDLE);
+            /* Every field is written below; no full-slot memset needed. */
             s_ctx[i].handler = handler;
             s_ctx[i].handlerArg = arg;
+            RUDP_STORE_RLX32(&s_ctx[i].state, CELL_RUDP_STATE_IDLE);
             RUDP_STORE_RLX32(&s_ctx[i].in_use, 1);
             vm_write32((u32)(uintptr_t)ctxId, (u32)i);
             return CELL_OK;

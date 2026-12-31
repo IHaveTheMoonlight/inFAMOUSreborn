@@ -21,14 +21,18 @@
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
 static int s_net_trace = -1;
+static PPU_MEM_NOINLINE int net_trace_resolve(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    NET_STORE_RLX32(&s_net_trace, v);
+    return v;
+}
 static inline int net_trace_on(void)
 {
-    int v = NET_LOAD_RLX32(&s_net_trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        NET_STORE_RLX32(&s_net_trace, v);
-    }
+    const int v = NET_LOAD_RLX32(&s_net_trace);
+    if (PPU_MEM_UNLIKELY(v < 0))
+        return net_trace_resolve();
     return v;
 }
 
@@ -173,7 +177,8 @@ s32 cellNetResolverStartAsynDNS(u32 resolver_id, const char* hostname,
 {
     (void)timeout;
 
-    if (PPU_MEM_UNLIKELY(net_trace_on()))
+    const int trace = net_trace_on();
+    if (PPU_MEM_UNLIKELY(trace))
         net_trace_resolver_start(resolver_id, hostname);
 
     if (resolver_id >= MAX_RESOLVERS)
@@ -202,12 +207,12 @@ s32 cellNetResolverStartAsynDNS(u32 resolver_id, const char* hostname,
                         (flags & NET_RES_IN_USE) | NET_RES_DONE);
         freeaddrinfo(result);
 
-        if (PPU_MEM_UNLIKELY(net_trace_on()))
+        if (PPU_MEM_UNLIKELY(trace))
             net_trace_resolved(hostname, resolved);
         return CELL_OK;
     }
 
-    if (PPU_MEM_UNLIKELY(net_trace_on()))
+    if (PPU_MEM_UNLIKELY(trace))
         net_trace_resolve_failed(hostname);
     NET_STORE_RLX32(&s_resolvers[resolver_id].flags,
                     (flags & NET_RES_IN_USE) | NET_RES_DONE);

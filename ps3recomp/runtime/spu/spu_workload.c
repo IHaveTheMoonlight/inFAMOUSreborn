@@ -1386,29 +1386,8 @@ static inline unsigned efbits_home(uint32_t obj)
     return (unsigned)((obj * 2654435761u) >> 28) & (SPU_EFBITS_MAX - 1u);
 }
 
-void spu_ef_bits_post(uint32_t obj, uint16_t bits)
+static SPU_WL_NOINLINE void spu_ef_bits_post_slow(uint32_t obj, uint16_t bits)
 {
-    if (!obj || !bits) return;
-    if (__builtin_expect(obj == s_efbits_hint_obj, 1)) {
-        const unsigned i = s_efbits_hint_idx & (SPU_EFBITS_MAX - 1u);
-        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_RELAXED);
-        if ((uint32_t)(w >> 32) == obj) {
-            for (;;) {
-                if (((uint16_t)(w & 0xFFFFu) & bits) == bits) return;   /* already owed */
-                if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, w | (uint64_t)bits,
-                                                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                    return;
-                if ((uint32_t)(w >> 32) != obj) break;   /* recycled: full lookup */
-            }
-        } else if (w == 0) {
-            const uint64_t want_new = ((uint64_t)obj << 32) | (uint32_t)bits;
-            if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, want_new,
-                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                __atomic_add_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
-                return;
-            }
-        }
-    }
     const uint64_t want_new = ((uint64_t)obj << 32) | (uint32_t)bits;
     const unsigned start = efbits_home(obj);
     for (unsigned n = 0; n < SPU_EFBITS_MAX; n++) {
@@ -1442,6 +1421,32 @@ void spu_ef_bits_post(uint32_t obj, uint16_t bits)
             break;   /* occupied by another object -> next probe slot */
         }
     }
+}
+
+void spu_ef_bits_post(uint32_t obj, uint16_t bits)
+{
+    if (!obj || !bits) return;
+    if (__builtin_expect(obj == s_efbits_hint_obj, 1)) {
+        const unsigned i = s_efbits_hint_idx & (SPU_EFBITS_MAX - 1u);
+        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_RELAXED);
+        if ((uint32_t)(w >> 32) == obj) {
+            for (;;) {
+                if (((uint16_t)(w & 0xFFFFu) & bits) == bits) return;   /* already owed */
+                if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, w | (uint64_t)bits,
+                                                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    return;
+                if ((uint32_t)(w >> 32) != obj) break;   /* recycled: full lookup */
+            }
+        } else if (w == 0) {
+            const uint64_t want_new = ((uint64_t)obj << 32) | (uint32_t)bits;
+            if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, want_new,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_add_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+    }
+    spu_ef_bits_post_slow(obj, bits);
 }
 
 /* Take (and clear) whatever is owed to `obj`. 0 = nothing pending. */
@@ -1539,12 +1544,10 @@ int spu_taskset_consume_wake(uint32_t taskset_ea)
  * The guest names its wait object in the WAIT_SIGNAL argument, and for YDKJ`s
  * CRI tasks the flag the PPU sets is exactly wait_obj + 0x80 -- so a Set can
  * address the one task that was waiting for it instead of every parked task. */
-int spu_taskset_signal_parked_obj(uint32_t taskset_ea, uint32_t wait_obj)
+static SPU_WL_NOINLINE int spu_taskset_signal_parked_obj_locked(uint32_t taskset_ea, uint32_t wait_obj)
 {
-    if (!taskset_ea) return 0;
     uint64_t sig[SPU_PARKED_MAX];
     int n = 0;
-    PARK_LOCK();
     uint64_t pm = s_parked_mask;
     while (pm) {
         int i = spu_wl_ctz64(pm);
@@ -1560,38 +1563,21 @@ int spu_taskset_signal_parked_obj(uint32_t taskset_ea, uint32_t wait_obj)
     return n;
 }
 
+int spu_taskset_signal_parked_obj(uint32_t taskset_ea, uint32_t wait_obj)
+{
+    if (!taskset_ea) return 0;
+    PARK_LOCK();
+    if (__builtin_expect(s_parked_mask == 0, 0)) { PARK_UNLOCK(); return 0; }
+    return spu_taskset_signal_parked_obj_locked(taskset_ea, wait_obj);
+}
+
 /* Queue producers know the guest wait-object address but not necessarily the
  * owning taskset (CellSpursLFQueue stores a CellSpurs owner at +0x70). Locate
  * the parked task by that object across tasksets and deliver the normal latched
  * task signal. This keeps the queue HLE independent of title-specific taskset
  * addresses. */
-int spu_taskset_signal_parked_any(uint32_t wait_obj)
+static SPU_WL_NOINLINE int spu_taskset_signal_parked_any_locked(uint32_t wait_obj)
 {
-    /* Publish first so a task entering parked state concurrently cannot fall
-     * through the gap between our scan and its registration. */
-    PARK_LOCK();
-    if (wait_obj) {
-        int stored = 0;
-        uint32_t wm = s_obj_wake_mask;
-        while (wm) {
-            int i = spu_wl_ctz32(wm);
-            wm &= wm - 1u;
-            if (s_obj_wake[i] == wait_obj) {
-                if (s_obj_wake_count[i] != UINT32_MAX) s_obj_wake_count[i]++;
-                stored = 1;
-                break;
-            }
-        }
-        if (!stored) {
-            uint32_t free_w = (~s_obj_wake_mask) & ((1u << SPU_OBJ_WAKE_MAX) - 1u);
-            if (free_w) {
-                int i = spu_wl_ctz32(free_w);
-                s_obj_wake_count[i] = 1;
-                s_obj_wake[i] = wait_obj;
-                s_obj_wake_mask |= (1u << i);
-            }
-        }
-    }
     uint64_t sig[SPU_PARKED_MAX];
     int n = 0;
     uint64_t pm = s_parked_mask;
@@ -1622,13 +1608,56 @@ int spu_taskset_signal_parked_any(uint32_t wait_obj)
     for (int j = 0; j < n; j++)
         spu_taskset_signal_task((uint32_t)(sig[j] >> 32),
                                 (uint32_t)(sig[j] & 0xFFFFFFFFu) - 1u);
-    if (__builtin_expect(!spu_workload_fast_runtime(), 0)) {
-        static spu_wl_cl_int s_log_n;
-        if (spu_wl_load_int(&s_log_n.v) < 24 &&
-            __atomic_add_fetch(&s_log_n.v, 1, __ATOMIC_RELAXED) <= 24)
-            fprintf(stderr, "[spu_workload] object wake obj=0x%08X parked_matches=%d\n",
-                    wait_obj, n);
+    return n;
+}
+
+static spu_wl_cl_int s_parked_any_log_n;
+static SPU_WL_NOINLINE void signal_parked_any_log(uint32_t wait_obj, int n)
+{
+    if (spu_wl_load_int(&s_parked_any_log_n.v) < 24 &&
+        __atomic_add_fetch(&s_parked_any_log_n.v, 1, __ATOMIC_RELAXED) <= 24)
+        fprintf(stderr, "[spu_workload] object wake obj=0x%08X parked_matches=%d\n",
+                wait_obj, n);
+}
+
+int spu_taskset_signal_parked_any(uint32_t wait_obj)
+{
+    /* Publish first so a task entering parked state concurrently cannot fall
+     * through the gap between our scan and its registration. */
+    PARK_LOCK();
+    if (wait_obj) {
+        int stored = 0;
+        uint32_t wm = s_obj_wake_mask;
+        while (wm) {
+            int i = spu_wl_ctz32(wm);
+            wm &= wm - 1u;
+            if (s_obj_wake[i] == wait_obj) {
+                if (s_obj_wake_count[i] != UINT32_MAX) s_obj_wake_count[i]++;
+                stored = 1;
+                break;
+            }
+        }
+        if (!stored) {
+            uint32_t free_w = (~s_obj_wake_mask) & ((1u << SPU_OBJ_WAKE_MAX) - 1u);
+            if (free_w) {
+                int i = spu_wl_ctz32(free_w);
+                s_obj_wake_count[i] = 1;
+                s_obj_wake[i] = wait_obj;
+                s_obj_wake_mask |= (1u << i);
+            }
+        }
     }
+    int n;
+    if (__builtin_expect(s_parked_mask == 0, 0)) {
+        if (wait_obj) s_obj_latch.sets++;   /* under PARK_LOCK */
+        PARK_UNLOCK();
+        n = 0;
+    } else {
+        n = spu_taskset_signal_parked_any_locked(wait_obj);
+    }
+    if (__builtin_expect(!spu_workload_fast_runtime(), 0) &&
+        __builtin_expect(spu_wl_load_int(&s_parked_any_log_n.v) < 24, 0))
+        signal_parked_any_log(wait_obj, n);
     return n;
 }
 
@@ -1780,6 +1809,37 @@ static void tstat_signal(uint32_t ts, uint32_t task)
     tstat_unlock();
 }
 
+static spu_wl_cl_int s_sig_log_n;
+static SPU_WL_NOINLINE void spu_sig_log_slow(uint32_t taskset_ea, uint32_t taskId)
+{
+    if (spu_wl_load_int(&s_sig_log_n.v) < 24 &&
+        __atomic_add_fetch(&s_sig_log_n.v, 1, __ATOMIC_RELAXED) <= 24)
+        fprintf(stderr, "[spu_workload] signal task %u (taskset 0x%08X)\n",
+                taskId, taskset_ea);
+}
+
+/* SPU_SIG_STATS=1: signals per second per (taskset, task, caller). */
+static SPU_WL_NOINLINE void spu_sig_stats_slow(uint32_t taskset_ea, uint32_t taskId, uintptr_t c)
+{
+    static uint32_t ts[32], tk[32]; static uintptr_t ca[32]; static unsigned cnt[32];
+    static unsigned long long t0;
+    extern unsigned long long ps3_ms_now(void);
+    for (int i = 0; i < 32; i++) {
+        if (cnt[i] && ts[i] == taskset_ea && tk[i] == taskId && ca[i] == c) { cnt[i]++; break; }
+        if (!cnt[i] && !ts[i]) { ts[i] = taskset_ea; tk[i] = taskId; ca[i] = c; cnt[i] = 1; break; }
+    }
+    unsigned long long now = ps3_ms_now();
+    if (!t0) t0 = now;
+    if (now - t0 >= 5000) {
+        for (int i = 0; i < 32 && ts[i]; i++) {
+            fprintf(stderr, "[sig-stats] taskset=0x%08X task=%u caller=%p %.1f/s\n",
+                    ts[i], tk[i], (void*)ca[i], cnt[i] * 1000.0 / (now - t0));
+            cnt[i] = 0; ts[i] = 0;
+        }
+        t0 = now;
+    }
+}
+
 void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
 {
     if (!taskset_ea || taskId >= 128) return;
@@ -1800,34 +1860,11 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
     if (s_sig_waiters > 0) pthread_cond_broadcast(&s_sig_cv);
     pthread_mutex_unlock(&s_sig_lock.v);
 #endif
-    if (__builtin_expect(!spu_wl_fast_runtime(wl_cfg), 0)) {
-        static spu_wl_cl_int s_log_n;
-        if (spu_wl_load_int(&s_log_n.v) < 24 &&
-            __atomic_add_fetch(&s_log_n.v, 1, __ATOMIC_RELAXED) <= 24)
-            fprintf(stderr, "[spu_workload] signal task %u (taskset 0x%08X)\n",
-                    taskId, taskset_ea);
-    }
-    /* SPU_SIG_STATS=1: signals per second per (taskset, task, caller). */
-    if (__builtin_expect(wl_cfg & SPU_WL_CFG_SIG_STATS, 0)) {
-        static uint32_t ts[32], tk[32]; static uintptr_t ca[32]; static unsigned cnt[32];
-        static unsigned long long t0;
-        extern unsigned long long ps3_ms_now(void);
-        const uintptr_t c = (uintptr_t)__builtin_return_address(0);
-        for (int i = 0; i < 32; i++) {
-            if (cnt[i] && ts[i] == taskset_ea && tk[i] == taskId && ca[i] == c) { cnt[i]++; break; }
-            if (!cnt[i] && !ts[i]) { ts[i] = taskset_ea; tk[i] = taskId; ca[i] = c; cnt[i] = 1; break; }
-        }
-        unsigned long long now = ps3_ms_now();
-        if (!t0) t0 = now;
-        if (now - t0 >= 5000) {
-            for (int i = 0; i < 32 && ts[i]; i++) {
-                fprintf(stderr, "[sig-stats] taskset=0x%08X task=%u caller=%p %.1f/s\n",
-                        ts[i], tk[i], (void*)ca[i], cnt[i] * 1000.0 / (now - t0));
-                cnt[i] = 0; ts[i] = 0;
-            }
-            t0 = now;
-        }
-    }
+    if (__builtin_expect(!spu_wl_fast_runtime(wl_cfg), 0) &&
+        __builtin_expect(spu_wl_load_int(&s_sig_log_n.v) < 24, 0))
+        spu_sig_log_slow(taskset_ea, taskId);
+    if (__builtin_expect(wl_cfg & SPU_WL_CFG_SIG_STATS, 0))
+        spu_sig_stats_slow(taskset_ea, taskId, (uintptr_t)__builtin_return_address(0));
 }
 
 /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
@@ -1911,85 +1948,96 @@ static SPU_WL_NOINLINE void wait_signal_drain_log(uint32_t taskId, uint32_t task
     }
 }
 
-int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+/* ran= is the wall time this task spent OUT of the wait (decode/mix work per
+ * round) -- decisive for "is the Bink decode CPU-bound". TLS: each task runs
+ * on its own host thread. */
+static _Thread_local unsigned long long s_wait_exit_ms;
+static _Thread_local long long s_tst_exit_us, s_tst_entry_us;
+
+static SPU_WL_NOINLINE void wait_signal_entry_diag(uint32_t taskset_ea, uint32_t taskId)
 {
-    if (!taskset_ea || taskId >= 128) return 0;
-    const int wl_cfg = spu_wl_cfg_get();
-    /* ran= is the wall time this task spent OUT of the wait (decode/mix work
-     * per round) -- decisive for "is the Bink decode CPU-bound". TLS: each
-     * task runs on its own host thread. */
-    static _Thread_local unsigned long long s_wait_exit_ms;
-    static _Thread_local long long s_tst_exit_us, s_tst_entry_us;
-    { extern void ps3_ftl(int, uint32_t, uint32_t); extern volatile uint32_t g_ftl_line;
-      if (__builtin_expect(g_ftl_line != 0u, 1)) ps3_ftl(6, taskset_ea, taskId); }   /* v115 */
-    if (wl_cfg & SPU_WL_CFG_TASK_STATS) {
-        long long now = tstat_us();
-        tstat_lock();
-        TaskStat* s = tstat_slot(taskset_ea, taskId);
-        if (s && s_tst_exit_us) {
-            long long a = now - s_tst_exit_us;
-            s->runs++; s->act_us += a; if (a > s->act_max) s->act_max = a;
-        }
-        tstat_flush(now);
-        tstat_unlock();
-        s_tst_entry_us = now;
+    static spu_wl_cl_int s_wait_n;
+    int n = __atomic_add_fetch(&s_wait_n.v, 1, __ATOMIC_RELAXED);
+    if (n < 200 || (n % 500) == 0) {
+        extern unsigned long long ps3_ms_now(void);
+        unsigned long long _now = ps3_ms_now();
+        wait_signal_entry_log(n, taskId, taskset_ea,
+                              s_wait_exit_ms ? (_now - s_wait_exit_ms) : 0ull);
     }
-    if (__builtin_expect(!spu_wl_fast_runtime(wl_cfg), 0)) {
-        static spu_wl_cl_int s_wait_n;
-        int n = __atomic_add_fetch(&s_wait_n.v, 1, __ATOMIC_RELAXED);
-        if (n < 200 || (n % 500) == 0) {
-            extern unsigned long long ps3_ms_now(void);
-            unsigned long long _now = ps3_ms_now();
-            wait_signal_entry_log(n, taskId, taskset_ea,
-                                  s_wait_exit_ms ? (_now - s_wait_exit_ms) : 0ull);
-        }
-    }
-    /* LBP_SYNC_ACK: taskset sync-lane bookkeeping. On real SPURS the taskset
-     * POLICY MODULE advances the per-SPU progress lanes (sync+0x40+16*row:
-     * ticket u16 @+0, consumer lanes @+2..) as tasks are processed; our HLE
-     * runs the task on a dedicated thread and re-runs the PM ~never, so the
-     * lanes froze and the skip path's min-of-lanes barrier (sub_4D3730) hung
-     * forever. A task ENTERING WAIT_SIGNAL has by definition drained all work
-     * dispatched to it, so advancing the active lanes to the published ticket
-     * here is semantically the PM's bookkeeping, batched. Validation gate. */
-    if (__builtin_expect(wl_cfg & SPU_WL_CFG_SYNC_ACK, 0)) {
-        extern uint32_t g_barrier_sync_watch;
-        uint32_t b = g_barrier_sync_watch;
-        if (b) {
-            for (int row = 0; row < 4; row++) {
-                uint32_t p = b + 0x40 + 16u * (uint32_t)row;
-                extern uint8_t* vm_base;
-                uint16_t ticket = (uint16_t)((vm_base[p] << 8) | vm_base[p+1]);
-                for (int lane = 0; lane < 7; lane++) {
-                    uint32_t la = p + 2 + 2u * (uint32_t)lane;
-                    uint16_t cur = (uint16_t)((vm_base[la] << 8) | vm_base[la+1]);
-                    if (cur != 0xFFFF && cur < ticket) {
-                        vm_base[la]   = (uint8_t)(ticket >> 8);
-                        vm_base[la+1] = (uint8_t)ticket;
-                    }
+}
+
+/* LBP_SYNC_ACK: taskset sync-lane bookkeeping. On real SPURS the taskset
+ * POLICY MODULE advances the per-SPU progress lanes (sync+0x40+16*row:
+ * ticket u16 @+0, consumer lanes @+2..) as tasks are processed; our HLE runs
+ * the task on a dedicated thread and re-runs the PM ~never, so the lanes froze
+ * and the skip path's min-of-lanes barrier (sub_4D3730) hung forever. A task
+ * ENTERING WAIT_SIGNAL has by definition drained all work dispatched to it, so
+ * advancing the active lanes to the published ticket here is semantically the
+ * PM's bookkeeping, batched. Validation gate. */
+static SPU_WL_NOINLINE void wait_signal_sync_ack(void)
+{
+    extern uint32_t g_barrier_sync_watch;
+    uint32_t b = g_barrier_sync_watch;
+    if (b) {
+        for (int row = 0; row < 4; row++) {
+            uint32_t p = b + 0x40 + 16u * (uint32_t)row;
+            extern uint8_t* vm_base;
+            uint16_t ticket = (uint16_t)((vm_base[p] << 8) | vm_base[p+1]);
+            for (int lane = 0; lane < 7; lane++) {
+                uint32_t la = p + 2 + 2u * (uint32_t)lane;
+                uint16_t cur = (uint16_t)((vm_base[la] << 8) | vm_base[la+1]);
+                if (cur != 0xFFFF && cur < ticket) {
+                    vm_base[la]   = (uint8_t)(ticket >> 8);
+                    vm_base[la+1] = (uint8_t)ticket;
                 }
             }
-            { static int _a = 0; if ((_a < 8 && _a++ < 8))
-                fprintf(stderr, "[sync-ack] lanes advanced to tickets (sync=0x%08X)\n", b); }
         }
+        { static int _a = 0; if ((_a < 8 && _a++ < 8))
+            fprintf(stderr, "[sync-ack] lanes advanced to tickets (sync=0x%08X)\n", b); }
     }
-    unsigned secs = 0;
-    /* LBP_WS_DRAIN=<secs>: EXPERIMENT (general work-drained approximation).
-     * A task ENTERING WAIT_SIGNAL has drained the work dispatched to it. In our
-     * one-shot SPU model the producer task ran to completion already, so the
-     * signal never arrives and the consumer blocks forever (movie/audio/loading
-     * deadlock). If set, after <secs> of no real signal we RETURN rc=0 as if the
-     * kernel resumed the task with "no pending work" -- lets it run its post-wait
-     * path (complete its loop / set completion flags) instead of hanging. 0/unset
-     * keeps the block-forever behaviour. Reversible, opt-in. */
-    unsigned drain = (unsigned)s_wl_ws_drain_s;
-    int drained = 0;
+}
+
+static SPU_WL_NOINLINE void wait_signal_tstat_entry(uint32_t taskset_ea, uint32_t taskId)
+{
+    long long now = tstat_us();
+    tstat_lock();
+    TaskStat* s = tstat_slot(taskset_ea, taskId);
+    if (s && s_tst_exit_us) {
+        long long a = now - s_tst_exit_us;
+        s->runs++; s->act_us += a; if (a > s->act_max) s->act_max = a;
+    }
+    tstat_flush(now);
+    tstat_unlock();
+    s_tst_entry_us = now;
+}
+
+static SPU_WL_NOINLINE void wait_signal_tstat_exit(uint32_t taskset_ea, uint32_t taskId)
+{
+    long long now = tstat_us();
+    tstat_lock();
+    TaskStat* s = tstat_slot(taskset_ea, taskId);
+    if (s) {
+        if (s->sig_us) {
+            long long from = s->sig_us > s_tst_entry_us ? s->sig_us : s_tst_entry_us;
+            long long l = now - from;
+            s->wakes++; s->lat_us += l; if (l > s->lat_max) s->lat_max = l;
+            s->sig_us = 0;
+        } else s->aw++;
+    }
+    tstat_unlock();
+    s_tst_exit_us = now;
+}
+
+/* Cold park/sleep loop for WAIT_SIGNAL (s_sig_lock held on entry and return).
+ * Consumes the delivered signal (guest bit, shadow, counter) unless WS_DRAIN
+ * resumed the task without one. Returns bit31 = drained, low bits = seconds. */
+static SPU_WL_NOINLINE uint32_t wait_signal_park_slow(uint32_t taskset_ea, uint32_t taskId,
+                                                      int wl_cfg, int shadow_on, unsigned drain,
+                                                      int sh_slot)
+{
     int waiting = 0;
-    const int shadow_on = (wl_cfg & SPU_WL_CFG_SIG_SHADOW) != 0;
-    /* Release the global SPU-serial lock while parked so another SPU task can
-     * run (and possibly signal us); re-acquired before returning to resume. */
-    if (wl_cfg & SPU_WL_CFG_SERIAL) spu_serial_unlock_raw();
-    int sh_slot = -1;   /* cached shadow slot (entries never move while locked) */
+    int drained = 0;
+    unsigned secs = 0;
 #ifdef _WIN32
     /* LFQueue layout / wait-object read is only needed once we actually have
      * to sleep: the common resume path has a pending signal already and skips
@@ -1998,7 +2046,6 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     DWORD per_ms = 1000u;
     int lfq_ready = 0;
     unsigned waited_ms = 0;
-    AcquireSRWLockExclusive(&s_sig_lock.v);
     for (;;) {
         if (spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) break;
         if (shadow_on) {
@@ -2024,16 +2071,6 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
             if (drain && secs >= drain) { drained = 1; break; }
         }
     }
-    if (waiting) s_sig_waiters--;
-    if (!drained) {
-        spurs_bitset_clear(taskset_ea + CSTS_SIGNALLED, taskId);
-        if (shadow_on) {
-            if (sh_slot < 0) sh_slot = spu_sig_shadow_slot(taskset_ea, taskId, 0);
-            if (sh_slot >= 0) s_shadow_pend[sh_slot] = 0;
-        }
-        s_sig_consumed[taskId]++;
-    }
-    ReleaseSRWLockExclusive(&s_sig_lock.v);
 #else
     /* LFQueue layout / wait-object read is only needed once we actually have
      * to sleep: the common resume path has a pending signal already and skips
@@ -2042,7 +2079,6 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     unsigned per_ms = 1000u;
     int lfq_ready = 0;
     unsigned waited_ms = 0;
-    pthread_mutex_lock(&s_sig_lock.v);
     for (;;) {
         if (spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) break;
         if (shadow_on) {
@@ -2071,6 +2107,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
             if (drain && secs >= drain) { drained = 1; break; }
         }
     }
+#endif
     if (waiting) s_sig_waiters--;
     if (!drained) {
         spurs_bitset_clear(taskset_ea + CSTS_SIGNALLED, taskId);
@@ -2080,6 +2117,63 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
         }
         s_sig_consumed[taskId]++;
     }
+    return (drained ? 0x80000000u : 0u) | (secs & 0x7FFFFFFFu);
+}
+
+int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+{
+    if (!taskset_ea || taskId >= 128) return 0;
+    const int wl_cfg = spu_wl_cfg_get();
+    { extern void ps3_ftl(int, uint32_t, uint32_t); extern volatile uint32_t g_ftl_line;
+      if (__builtin_expect(g_ftl_line != 0u, 1)) ps3_ftl(6, taskset_ea, taskId); }   /* v115 */
+    if (wl_cfg & SPU_WL_CFG_TASK_STATS) wait_signal_tstat_entry(taskset_ea, taskId);
+    if (__builtin_expect(!spu_wl_fast_runtime(wl_cfg), 0))
+        wait_signal_entry_diag(taskset_ea, taskId);
+    if (__builtin_expect(wl_cfg & SPU_WL_CFG_SYNC_ACK, 0))
+        wait_signal_sync_ack();
+    /* LBP_WS_DRAIN=<secs>: EXPERIMENT (general work-drained approximation).
+     * A task ENTERING WAIT_SIGNAL has drained the work dispatched to it. In our
+     * one-shot SPU model the producer task ran to completion already, so the
+     * signal never arrives and the consumer blocks forever (movie/audio/loading
+     * deadlock). If set, after <secs> of no real signal we RETURN rc=0 as if the
+     * kernel resumed the task with "no pending work" -- lets it run its post-wait
+     * path (complete its loop / set completion flags) instead of hanging. 0/unset
+     * keeps the block-forever behaviour. Reversible, opt-in. */
+    unsigned drain = (unsigned)s_wl_ws_drain_s;
+    const int shadow_on = (wl_cfg & SPU_WL_CFG_SIG_SHADOW) != 0;
+    /* Release the global SPU-serial lock while parked so another SPU task can
+     * run (and possibly signal us); re-acquired before returning to resume. */
+    if (wl_cfg & SPU_WL_CFG_SERIAL) spu_serial_unlock_raw();
+    unsigned secs = 0;
+    int drained = 0;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_sig_lock.v);
+#else
+    pthread_mutex_lock(&s_sig_lock.v);
+#endif
+    {
+        int satisfied = spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId);
+        int sh_slot = -1;
+        if (!satisfied && shadow_on) {
+            sh_slot = spu_sig_shadow_slot(taskset_ea, taskId, 0);
+            if (sh_slot >= 0 && s_shadow_pend[sh_slot]) satisfied = 1;
+        }
+        if (__builtin_expect(satisfied, 1)) {
+            spurs_bitset_clear(taskset_ea + CSTS_SIGNALLED, taskId);
+            if (shadow_on) {
+                if (sh_slot < 0) sh_slot = spu_sig_shadow_slot(taskset_ea, taskId, 0);
+                if (sh_slot >= 0) s_shadow_pend[sh_slot] = 0;
+            }
+            s_sig_consumed[taskId]++;
+        } else {
+            const uint32_t r = wait_signal_park_slow(taskset_ea, taskId, wl_cfg, shadow_on, drain, sh_slot);
+            drained = (int)(r >> 31);
+            secs = r & 0x7FFFFFFFu;
+        }
+    }
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_sig_lock.v);
+#else
     pthread_mutex_unlock(&s_sig_lock.v);
 #endif
     if (drained) wait_signal_drain_log(taskId, taskset_ea, secs);
@@ -2090,21 +2184,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
         extern unsigned long long ps3_ms_now(void);
         s_wait_exit_ms = ps3_ms_now();   /* stamp for the next entry's ran= */
     }
-    if (wl_cfg & SPU_WL_CFG_TASK_STATS) {
-        long long now = tstat_us();
-        tstat_lock();
-        TaskStat* s = tstat_slot(taskset_ea, taskId);
-        if (s) {
-            if (s->sig_us) {
-                long long from = s->sig_us > s_tst_entry_us ? s->sig_us : s_tst_entry_us;
-                long long l = now - from;
-                s->wakes++; s->lat_us += l; if (l > s->lat_max) s->lat_max = l;
-                s->sig_us = 0;
-            } else s->aw++;
-        }
-        tstat_unlock();
-        s_tst_exit_us = now;
-    }
+    if (wl_cfg & SPU_WL_CFG_TASK_STATS) wait_signal_tstat_exit(taskset_ea, taskId);
     return 0;
 }
 

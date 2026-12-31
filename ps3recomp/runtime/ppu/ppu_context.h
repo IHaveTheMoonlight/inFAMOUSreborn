@@ -188,9 +188,10 @@ static PPU_FORCEINLINE void ppu_cr_set_u32(ppu_context* ctx, int field, uint32_t
 /* ---------------------------------------------------------------------------
  * XER helpers
  * -----------------------------------------------------------------------*/
-static PPU_FORCEINLINE int ppu_xer_get_so(const ppu_context* ctx) { return (ctx->xer & PPU_XER_SO) != 0; }
-static PPU_FORCEINLINE int ppu_xer_get_ov(const ppu_context* ctx) { return (ctx->xer & PPU_XER_OV) != 0; }
-static PPU_FORCEINLINE int ppu_xer_get_ca(const ppu_context* ctx) { return (ctx->xer & PPU_XER_CA) != 0; }
+/* Shift/mask form yields a 0/1 int directly (one shift vs test+setcc+zext). */
+static PPU_FORCEINLINE int ppu_xer_get_so(const ppu_context* ctx) { return (int)(ctx->xer >> 31); }
+static PPU_FORCEINLINE int ppu_xer_get_ov(const ppu_context* ctx) { return (int)((ctx->xer >> 30) & 1u); }
+static PPU_FORCEINLINE int ppu_xer_get_ca(const ppu_context* ctx) { return (int)((ctx->xer >> 29) & 1u); }
 
 static PPU_FORCEINLINE void ppu_xer_set_ca(ppu_context* ctx, int ca)
 {

@@ -731,7 +731,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u || ppu_mem_coh_maybe_(_ea))) { \
+    if (PPU_MEM_UNLIKELY(ppu_mem_store_slow_(g_ww_hi | (uint32_t)g_resv_store_active, _ea))) { \
         const u128* _src = &(ctx)->vr[vs];                          \
         ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
     } else {                                                        \
@@ -752,7 +752,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u || ppu_mem_coh_maybe_(_ea))) { \
+    if (PPU_MEM_UNLIKELY(ppu_mem_store_slow_(g_ww_hi | (uint32_t)g_resv_store_active, _ea))) { \
         const u128* _src = &(ctx)->vr[vs];                          \
         ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
     } else {                                                        \
@@ -772,7 +772,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u || ppu_mem_coh_maybe_(_ea))) { \
+    if (PPU_MEM_UNLIKELY(ppu_mem_store_slow_(g_ww_hi | (uint32_t)g_resv_store_active, _ea))) { \
         const u128* _src = &(ctx)->vr[vs];                          \
         ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
     } else {                                                        \
@@ -1085,6 +1085,15 @@ static PPU_FORCEINLINE void ppu_ops_vperm_(ppu_context* ctx, int vd, int va,
     const u128* _ctrl = &ctx->vr[vc];
     const uint8_t* _table = (const uint8_t*)_ab;
     u128 _tmp;
+    /* Keep this byte gather as a compact loop: fully unrolling it makes Clang
+     * materialize 16 live byte results plus the table on the stack (six
+     * callee-saved pushes and per-byte spills) for no gain on the cold
+     * fallback path. */
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__) && (__GNUC__ >= 8)
+#pragma GCC unroll 1
+#endif
     for (int _i = 0; _i < 16; _i++)
         _tmp._u8[_i] = _table[_ctrl->_u8[_i] & 0x1Fu];
     ctx->vr[vd] = _tmp;

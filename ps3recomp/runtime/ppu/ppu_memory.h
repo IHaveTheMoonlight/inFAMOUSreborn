@@ -208,26 +208,46 @@ static PPU_MEM_NOINLINE uint64_t vm_block_first_reserved_weak_(uint32_t first, u
 }
 #endif
 
-/* Bitmap bit for `addr`'s 128-byte line; requires the weak symbols to be
+/* Bitmap bit for a 128-byte line index; requires the weak symbols to be
  * present (checked by callers) and the armed gate to be on. */
-static PPU_FORCEINLINE int ppu_mem_coh_bit_(uint32_t addr)
+static PPU_FORCEINLINE int ppu_mem_coh_bit_line_(uint32_t line)
 {
-    uint32_t line = addr >> 7;
     return (int)((__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED)
                   >> (line & 7u)) & 1u);
 }
 
-/* Bitmap scan for a known-armed range (first/last already line-aligned). */
+/* Bitmap bit for `addr`'s 128-byte line. */
+static PPU_FORCEINLINE int ppu_mem_coh_bit_(uint32_t addr)
+{
+    return ppu_mem_coh_bit_line_(addr >> 7);
+}
+
+/* Bitmap scan for a known-armed range (first/last already line-aligned).
+ * Whole bitmap bytes are tested at once, so a multi-line block skips eight
+ * unreserved lines per load and uses ctz to locate the first marked line. */
 static PPU_FORCEINLINE int vm_block_scan_(uint32_t first, uint32_t last, uint32_t* first_hit)
 {
-    for (uint32_t line = first; ; line += 128u) {
-        if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(line))) {
-            if (first_hit) *first_hit = line;
+    uint32_t line = first >> 7;
+    uint32_t end  = last >> 7;
+    for (;;) {
+        if (line <= end && (line & 7u) == 0u && end - line >= 7u) {
+            do {
+                uint32_t bits = __atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED);
+                if (PPU_MEM_UNLIKELY(bits != 0u)) {
+                    if (first_hit) *first_hit = (line + (uint32_t)__builtin_ctz(bits)) << 7;
+                    return 1;
+                }
+                line += 8u;
+            } while (line <= end && end - line >= 7u);
+            if (line > end) return 0;
+        }
+        if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_line_(line))) {
+            if (first_hit) *first_hit = line << 7;
             return 1;
         }
-        if (line == last) break;
+        if (line == end) return 0;
+        line++;
     }
-    return 0;
 }
 #endif
 
@@ -254,40 +274,36 @@ static PPU_FORCEINLINE int ppu_mem_coh_is_(uint32_t addr)
 #endif
 }
 
-/* Same probe for single-store gates whose slow path rechecks the exact
- * condition.  Returning 1 when the weak bitmap symbols are absent simply
- * routes the store through that exact slow path, so the inline fast path
- * needs no fallback call (and therefore no argument spills on Clang). */
-static PPU_FORCEINLINE int ppu_mem_coh_maybe_(uint32_t addr)
+/* Combined slow-path gate for inline guest stores.  `extra_gate` is the
+ * diagnostic/reservation gate (write-watch / PPU reservation); it always
+ * forces the slow path because that path also performs the non-coherence
+ * bookkeeping.  The armed branch selects the exact bitmap probe, and the
+ * result is folded with the extra gate before the single slow-path branch so
+ * both the idle and the SPU-armed common cases pay two predictable branches
+ * instead of repeating the gate checks in the slow path. */
+static PPU_FORCEINLINE int ppu_mem_store_slow_(uint32_t extra_gate, uint32_t addr)
 {
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
     int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
-    if (PPU_MEM_UNLIKELY(armed <= 0)) {
+    if (armed > 0)
+        return (int)(extra_gate | (uint32_t)ppu_mem_coh_bit_(addr));
 #if !defined(SPU_COHERENCY_H)
-        if (PPU_MEM_UNLIKELY(armed < 0))   /* weak sentinel: fall back to exact slow path */
-            return 1;
-#endif
-        return 0;
-    }
-    return ppu_mem_coh_bit_(addr);
+    return (int)(extra_gate | (uint32_t)(armed < 0)); /* weak sentinel -> slow */
 #else
-    return spu_coh_is_reserved(addr);
+    return (int)extra_gate;
+#endif
+#else
+    return extra_gate != 0u || spu_coh_is_reserved(addr);
 #endif
 }
 
-/* Per-line probe for block paths after an armed/fallback decision is already
- * known, or for notify loops where the first line is guaranteed reserved. */
-static PPU_FORCEINLINE int ppu_mem_coh_line_direct_(uint32_t addr)
+/* Same probe for callers that only have an address (slow paths recheck the
+ * exact condition).  Returning 1 when the weak bitmap symbols are absent
+ * simply routes the store through that exact slow path, so the inline fast
+ * path needs no fallback call (and therefore no argument spills on Clang). */
+static PPU_FORCEINLINE int ppu_mem_coh_maybe_(uint32_t addr)
 {
-#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
-#if !defined(SPU_COHERENCY_H)
-    if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) < 0))
-        return ppu_mem_coh_weak_(addr);
-#endif
-    return ppu_mem_coh_bit_(addr);
-#else
-    return spu_coh_is_reserved(addr);
-#endif
+    return ppu_mem_store_slow_(0u, addr);
 }
 
 #define VM_WRITE_COH(addr, src, n)                                            \
@@ -394,7 +410,7 @@ static PPU_MEM_NOINLINE void vm_write64_slow_(uint32_t addr, uint64_t val)
 
 static PPU_FORCEINLINE void vm_write8(uint32_t addr, uint8_t val)
 {
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || ppu_mem_coh_maybe_(addr))) {
+    if (PPU_MEM_UNLIKELY(ppu_mem_store_slow_(g_ww_hi, addr))) {
         vm_write8_slow_(addr, val);
         return;
     }
@@ -403,7 +419,7 @@ static PPU_FORCEINLINE void vm_write8(uint32_t addr, uint8_t val)
 
 static PPU_FORCEINLINE void vm_write16(uint32_t addr, uint16_t val)
 {
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || ppu_mem_coh_maybe_(addr))) {
+    if (PPU_MEM_UNLIKELY(ppu_mem_store_slow_(g_ww_hi, addr))) {
         vm_write16_slow_(addr, val);
         return;
     }
@@ -413,8 +429,8 @@ static PPU_FORCEINLINE void vm_write16(uint32_t addr, uint16_t val)
 
 static PPU_FORCEINLINE void vm_write32(uint32_t addr, uint32_t val)
 {
-    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
-                         ppu_mem_coh_maybe_(addr))) {
+    if (PPU_MEM_UNLIKELY(ppu_mem_store_slow_(
+            g_ww_hi | (uint32_t)g_resv_store_active, addr))) {
         vm_write32_slow_(addr, val);
         return;
     }
@@ -424,8 +440,8 @@ static PPU_FORCEINLINE void vm_write32(uint32_t addr, uint32_t val)
 
 static PPU_FORCEINLINE void vm_write64(uint32_t addr, uint64_t val)
 {
-    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
-                         ppu_mem_coh_maybe_(addr))) {
+    if (PPU_MEM_UNLIKELY(ppu_mem_store_slow_(
+            g_ww_hi | (uint32_t)g_resv_store_active, addr))) {
         vm_write64_slow_(addr, val);
         return;
     }
@@ -500,26 +516,60 @@ static PPU_FORCEINLINE int vm_block_reserved(uint32_t guest_dst, size_t len)
     return vm_block_first_reserved(guest_dst, len, NULL);
 }
 
+/* Notify every marked line in the inclusive line-index range [first, last].
+ * Iterating bitmap bytes with ctz avoids a per-line byte load and lets sparse
+ * reservations in a large block be walked directly. */
+static PPU_FORCEINLINE void vm_block_notify_range_(uint32_t first, uint32_t last)
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(SPU_COHERENCY_H)
+    if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) < 0)) {
+        for (uint32_t line = first; ; line++) {
+            if (PPU_MEM_UNLIKELY(ppu_mem_coh_weak_(line << 7)))
+                spu_coh_notify_write(line << 7);
+            if (line == last) break;
+        }
+        return;
+    }
+#endif
+    uint32_t line = first;
+    while (line <= last) {
+        uint32_t byte_idx = line >> 3;
+        uint32_t lo = line & 7u;
+        uint32_t hi = (last - line >= 7u - lo) ? 7u : (last & 7u);
+        uint32_t bits = __atomic_load_n(&s_coh_bitmap[byte_idx], __ATOMIC_RELAXED) >> lo;
+        uint32_t width = hi - lo + 1u;
+        if (width < 8u) bits &= (1u << width) - 1u;
+        while (bits != 0u) {
+            uint32_t k = (uint32_t)__builtin_ctz(bits);
+            bits &= bits - 1u;
+            spu_coh_notify_write((line + k) << 7);
+        }
+        line = (byte_idx << 3) + hi + 1u;
+    }
+#else
+    for (uint32_t line = first; ; line++) {
+        if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(line << 7)))
+            spu_coh_notify_write(line << 7);
+        if (line == last) break;
+    }
+#endif
+}
+
 static PPU_FORCEINLINE void vm_block_notify_from(uint32_t first_hit, uint32_t guest_dst, size_t len)
 {
     uint32_t last = (uint32_t)(guest_dst + (len - 1)) & ~127u;
     /* Lines are marked and never unmarked, so first_hit is guaranteed reserved. */
     spu_coh_notify_write(first_hit);
     if (first_hit == last) return;
-    for (uint32_t line = first_hit + 128u; ; line += 128u) {
-        if (PPU_MEM_UNLIKELY(ppu_mem_coh_line_direct_(line))) spu_coh_notify_write(line);
-        if (line == last) break;
-    }
+    vm_block_notify_range_((first_hit >> 7) + 1u, last >> 7);
 }
 
 static PPU_FORCEINLINE void vm_block_notify(uint32_t guest_dst, size_t len)
 {
     uint32_t first = guest_dst & ~127u;
     uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    for (uint32_t line = first; ; line += 128u) {
-        if (PPU_MEM_UNLIKELY(ppu_mem_coh_line_direct_(line))) spu_coh_notify_write(line);
-        if (line == last) break;
-    }
+    vm_block_notify_range_(first >> 7, last >> 7);
 }
 
 static PPU_MEM_NOINLINE void vm_memcpy_to_reserved_(uint32_t guest_dst, const void* host_src,
@@ -796,14 +846,17 @@ static PPU_FORCEINLINE int ppu_stwcx(ppu_context* ctx, uint32_t addr, uint32_t v
      * reverse), and the reserving SPU gets its lost-reservation event. */
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
     int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
-    if (PPU_MEM_UNLIKELY(armed <= 0)) {
 #if !defined(SPU_COHERENCY_H)
+    if (PPU_MEM_UNLIKELY(armed != 0)) {
         if (PPU_MEM_UNLIKELY(armed < 0))
             return ppu_mem_stwcx_weak_(ctx, addr, val);
-#endif
-    } else if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(addr))) {
-        return ppu_mem_stwcx_coh_(ctx, addr, val);
+        if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(addr)))
+            return ppu_mem_stwcx_coh_(ctx, addr, val);
     }
+#else
+    if (armed > 0 && PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(addr)))
+        return ppu_mem_stwcx_coh_(ctx, addr, val);
+#endif
 #else
     if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr)))
         return ppu_mem_stwcx_coh_(ctx, addr, val);
@@ -839,14 +892,17 @@ static PPU_FORCEINLINE int ppu_stdcx(ppu_context* ctx, uint32_t addr, uint64_t v
 
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
     int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
-    if (PPU_MEM_UNLIKELY(armed <= 0)) {
 #if !defined(SPU_COHERENCY_H)
+    if (PPU_MEM_UNLIKELY(armed != 0)) {
         if (PPU_MEM_UNLIKELY(armed < 0))
             return ppu_mem_stdcx_weak_(ctx, addr, val);
-#endif
-    } else if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(addr))) {
-        return ppu_mem_stdcx_coh_(ctx, addr, val);
+        if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(addr)))
+            return ppu_mem_stdcx_coh_(ctx, addr, val);
     }
+#else
+    if (armed > 0 && PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(addr)))
+        return ppu_mem_stdcx_coh_(ctx, addr, val);
+#endif
 #else
     if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr)))
         return ppu_mem_stdcx_coh_(ctx, addr, val);

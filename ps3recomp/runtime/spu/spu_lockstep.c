@@ -120,14 +120,9 @@ int yz_lockstep_enabled(void)
 }
 
 /* Disabled lockstep is the default: one relaxed atomic load and a predicted
- * branch, with no second volatile re-read or out-of-line call. */
-static inline __attribute__((always_inline)) int ls_hot(void)
-{
-    const int on = __atomic_load_n(&g_yz_lockstep_on, __ATOMIC_RELAXED);
-    if (__builtin_expect(on == 0, 1)) return 0;
-    if (__builtin_expect(on < 0, 0)) return yz_lockstep_enabled();
-    return 1;
-}
+ * branch, with no second volatile re-read or out-of-line call. Pass 7 keeps
+ * the tick/block entry points frameless leaves by tail-calling the enabled,
+ * first-use and quantum-expiry bodies out of line. */
 
 static __attribute__((noinline, cold)) void ls_warn_starvation(spu_context* ctx)
 {
@@ -265,10 +260,8 @@ void yz_lockstep_unregister(spu_context* ctx)
     LS_UNLOCK();
 }
 
-void yz_lockstep_tick(spu_context* ctx)
+static __attribute__((noinline, cold)) void yz_lockstep_tick_expire(spu_context* ctx)
 {
-    if (!ls_hot()) return;
-    if (__builtin_expect(++ctx->lockstep_quantum_ctr < s_quantum, 1)) return;
     ctx->lockstep_quantum_ctr = 0;
 
     LS_LOCK();
@@ -279,17 +272,50 @@ void yz_lockstep_tick(spu_context* ctx)
     LS_UNLOCK();
 }
 
-void yz_lockstep_block_begin(spu_context* ctx)
+static __attribute__((noinline, cold)) void yz_lockstep_tick_init(spu_context* ctx)
 {
-    if (!ls_hot()) return;
+    if (!yz_lockstep_enabled()) return;
+    if (__builtin_expect(++ctx->lockstep_quantum_ctr < s_quantum, 1)) return;
+    yz_lockstep_tick_expire(ctx);
+}
+
+void yz_lockstep_tick(spu_context* ctx)
+{
+    const int on = __atomic_load_n(&g_yz_lockstep_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(on == 0, 1)) return;
+    if (__builtin_expect(on < 0, 0)) {
+        yz_lockstep_tick_init(ctx);
+        return;
+    }
+    if (__builtin_expect(++ctx->lockstep_quantum_ctr < s_quantum, 1)) return;
+    yz_lockstep_tick_expire(ctx);
+}
+
+static __attribute__((noinline, cold)) void yz_lockstep_block_begin_slow(spu_context* ctx)
+{
     LS_LOCK();
     ls_release_locked(ctx, /*keep_runnable=*/0);
     LS_UNLOCK();
 }
 
-void yz_lockstep_block_end(spu_context* ctx)
+static __attribute__((noinline, cold)) void yz_lockstep_block_begin_init(spu_context* ctx)
 {
-    if (!ls_hot()) return;
+    if (yz_lockstep_enabled()) yz_lockstep_block_begin_slow(ctx);
+}
+
+void yz_lockstep_block_begin(spu_context* ctx)
+{
+    const int on = __atomic_load_n(&g_yz_lockstep_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(on == 0, 1)) return;
+    if (__builtin_expect(on < 0, 0)) {
+        yz_lockstep_block_begin_init(ctx);
+        return;
+    }
+    yz_lockstep_block_begin_slow(ctx);
+}
+
+static __attribute__((noinline, cold)) void yz_lockstep_block_end_slow(spu_context* ctx)
+{
     LS_LOCK();
     int idx = ls_find_slot(ctx); if (idx >= 0) s_ring[idx].runnable = 1;
     if (s_holder != 0 && s_holder != ctx) {
@@ -297,4 +323,20 @@ void yz_lockstep_block_end(spu_context* ctx)
     }
     ls_acquire_locked(ctx);
     LS_UNLOCK();
+}
+
+static __attribute__((noinline, cold)) void yz_lockstep_block_end_init(spu_context* ctx)
+{
+    if (yz_lockstep_enabled()) yz_lockstep_block_end_slow(ctx);
+}
+
+void yz_lockstep_block_end(spu_context* ctx)
+{
+    const int on = __atomic_load_n(&g_yz_lockstep_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(on == 0, 1)) return;
+    if (__builtin_expect(on < 0, 0)) {
+        yz_lockstep_block_end_init(ctx);
+        return;
+    }
+    yz_lockstep_block_end_slow(ctx);
 }

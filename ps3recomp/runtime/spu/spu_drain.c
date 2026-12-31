@@ -414,8 +414,6 @@ static void spu_irq_regs_save(spu_context* ctx)
     memcpy(ctx->irq_gpr, ctx->gpr, sizeof ctx->irq_gpr);
 }
 
-/* Called from spu_indirect_branch on every dispatch. Restores + clears when
- * the iret lands. Returns 1 if a restore happened (diagnostic). */
 /* Drop any saved register file belonging to this context. The save slots are
  * keyed by RAW POINTER, and an spu_context is typically a stack local -- so a
  * later, unrelated run lands on the same address and inherits the earlier
@@ -441,38 +439,45 @@ static __attribute__((noinline, cold)) void spu_irq_log_iret_driver(const spu_co
                 ctx->host_depth, ctx->pc & SPU_LS_MASK);
 }
 
+/* Pass 7: called from spu_indirect_branch on every dispatch, so keep the
+ * irq_saved == 0 fast path a frameless leaf and tail-call the actual restore
+ * work out of line. Returns 1 if a restore happened (diagnostic). */
+static __attribute__((noinline, cold)) int spu_irq_regs_restore_slow(spu_context* ctx)
+{
+    memcpy(ctx->gpr, ctx->irq_gpr, sizeof ctx->irq_gpr);
+    ctx->irq_saved = 0;
+    /* The iret completed below the frame that took the interrupt:
+     * abandon the handler's host frames and resume there. */
+    spu_irq_frame* f = spu_irq_frame_live_head(ctx);
+    if (__builtin_expect(f != 0, 1)) {
+        if (ctx->host_depth <= f->depth) {
+            ctx->irq_frame = f->prev;      /* returned to its loop the ordinary way */
+        } else {
+            if (spu_irqtrace_on()) spu_irq_log_iret_frame(ctx, f->depth);
+#if SPU_HAVE_FASTJMP
+            if (f->fast) spu_fj_jump(&f->fj, 1);   /* v157 */
+#endif
+            longjmp(f->env, 1);
+        }
+    } else if (ctx->host_depth > 0) {
+        /* Taken by the top-level driver loop (depth 0), which
+         * keeps no frame: the driver's own restart re-enters at
+         * srr0 with the host stack empty, which is that frame. */
+        if (spu_irqtrace_on()) spu_irq_log_iret_driver(ctx);
+        extern void spu_restart_dispatch(spu_context*);
+        spu_restart_dispatch(ctx);
+    }
+    return 1;
+}
+
 int spu_irq_regs_maybe_restore(spu_context* ctx)
 {
     if (__builtin_expect(!ctx->irq_saved, 1))
         return 0;
-    if ((ctx->pc & SPU_LS_MASK) == (ctx->irq_resume_pc & SPU_LS_MASK) &&
-        ctx->int_enable) {
-        memcpy(ctx->gpr, ctx->irq_gpr, sizeof ctx->irq_gpr);
-        ctx->irq_saved = 0;
-        /* The iret completed below the frame that took the interrupt:
-         * abandon the handler's host frames and resume there. */
-        spu_irq_frame* f = spu_irq_frame_live_head(ctx);
-        if (__builtin_expect(f != 0, 1)) {
-            if (ctx->host_depth <= f->depth) {
-                ctx->irq_frame = f->prev;      /* returned to its loop the ordinary way */
-            } else {
-                if (spu_irqtrace_on()) spu_irq_log_iret_frame(ctx, f->depth);
-#if SPU_HAVE_FASTJMP
-                if (f->fast) spu_fj_jump(&f->fj, 1);   /* v157 */
-#endif
-                longjmp(f->env, 1);
-            }
-        } else if (ctx->host_depth > 0) {
-            /* Taken by the top-level driver loop (depth 0), which
-             * keeps no frame: the driver's own restart re-enters at
-             * srr0 with the host stack empty, which is that frame. */
-            if (spu_irqtrace_on()) spu_irq_log_iret_driver(ctx);
-            extern void spu_restart_dispatch(spu_context*);
-            spu_restart_dispatch(ctx);
-        }
-        return 1;
-    }
-    return 0;
+    if ((ctx->pc & SPU_LS_MASK) != (ctx->irq_resume_pc & SPU_LS_MASK) ||
+        !ctx->int_enable)
+        return 0;
+    return spu_irq_regs_restore_slow(ctx);
 }
 
 static inline __attribute__((always_inline)) int spu_irq_not_taken_log_gate(void)
@@ -800,16 +805,35 @@ run_fn:
     }
 #undef SPU_DRAIN_POP_IRQ
 }
-void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+/* Pass 7: split the rare depth-guard, first-use fastret-init and full drain
+ * cases into cold helpers reached by tail calls, so the common return path is
+ * a frameless leaf (no stack setup / register saves on every lifted call). */
+static inline __attribute__((always_inline)) void spu_drain_call_fast_body(
+    spu_context* ctx, uint32_t return_pc);
+
+static __attribute__((noinline, cold)) void spu_drain_call_fastret_init_slow(
+    spu_context* ctx, uint32_t return_pc, void (*fn)(spu_context*))
 {
-    spu_depth_guard_fast(ctx);
+    if (spu_drain_fastret_init() > 0) {
+        ctx->drain_ret_pc = 0;
+        return;
+    }
+    spu_drain_call_slow(ctx, return_pc & SPU_LS_MASK, fn);
+}
+
+static inline __attribute__((always_inline)) void spu_drain_call_fast_body(
+    spu_context* ctx, uint32_t return_pc)
+{
     void (*fn)(spu_context*) = g_spu_trampoline_fn;
     if (__builtin_expect(((ctx->pc ^ return_pc) & SPU_LS_MASK) == 0u, 1)) {
         if (__builtin_expect(!fn, 1)) {
             int fr = __atomic_load_n(&s_drain_fastret, __ATOMIC_RELAXED);
-            if (__builtin_expect(fr < 0, 0)) fr = spu_drain_fastret_init();
             if (__builtin_expect(fr > 0, 1)) {
                 ctx->drain_ret_pc = 0;
+                return;
+            }
+            if (__builtin_expect(fr < 0, 0)) {
+                spu_drain_call_fastret_init_slow(ctx, return_pc, fn);
                 return;
             }
         } else if (__builtin_expect(fn == spu_indirect_branch, 1)) {
@@ -820,4 +844,20 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
         }
     }
     spu_drain_call_slow(ctx, return_pc & SPU_LS_MASK, fn);
+}
+
+static __attribute__((noinline, cold)) void spu_drain_call_depth_slow(
+    spu_context* ctx, uint32_t return_pc)
+{
+    spu_depth_guard(ctx);
+    spu_drain_call_fast_body(ctx, return_pc);
+}
+
+void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+{
+    if (__builtin_expect(ctx->host_depth + 64u >= g_spu_depth_lim, 0)) {
+        spu_drain_call_depth_slow(ctx, return_pc);
+        return;
+    }
+    spu_drain_call_fast_body(ctx, return_pc);
 }

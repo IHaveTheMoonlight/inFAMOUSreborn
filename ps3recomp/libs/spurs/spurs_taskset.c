@@ -47,31 +47,56 @@ static inline uint64_t ts_be32x2_raw(const uint32_t* v)
     return ps3_bswap64(raw);
 }
 
-/* Inline reservation probe with the weak-symbol fallback kept whole-function
+/* Inline reservation probes with the weak-symbol fallback kept whole-function
  * (returning 1 routes the rare "weak bitmap absent" test build through the
  * regular vm_write path, which calls spu_coh_is_reserved). No call appears on
  * the common path, so the builders stay leaf functions with no stack frame. */
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
+static inline int ts_range_reserved(uint32_t guest_dst, size_t len)
+{
+    uint32_t first = guest_dst & ~127u;
+    uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
+    for (uint32_t line = first; ; line += 128u) {
+        uint32_t idx = line >> 7;
+        if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
+                                               __ATOMIC_RELAXED)
+                               >> (idx & 7u)) & 1u) != 0u))
+            return 1;
+        if (line == last) break;
+    }
+    return 0;
+}
+#endif
+
 static inline int ts_block_reserved(uint32_t guest_dst, size_t len)
 {
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
     if (PPU_MEM_UNLIKELY((uintptr_t)(const void*)&s_coh_armed == 0))
         return 1;
     if (len == 0) return 0;
-    uint32_t first = guest_dst & ~127u;
-    uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    for (uint32_t line = first; ; line += 128u) {
-        if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) != 0)) {
-            uint32_t idx = line >> 7;
-            if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
-                                                   __ATOMIC_RELAXED)
-                                   >> (idx & 7u)) & 1u) != 0u))
-                return 1;
-        }
-        if (line == last) break;
-    }
-    return 0;
+    if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) == 0))
+        return 0;
+    return ts_range_reserved(guest_dst, len);
 #else
     return vm_block_first_reserved(guest_dst, len, NULL);
+#endif
+}
+
+/* Probe two disjoint ranges under one armed/weak-symbol gate check. */
+static inline int ts_blocks_reserved2(uint32_t dst1, size_t len1,
+                                      uint32_t dst2, size_t len2)
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
+    if (PPU_MEM_UNLIKELY((uintptr_t)(const void*)&s_coh_armed == 0))
+        return 1;
+    if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) == 0))
+        return 0;
+    if (len1 != 0 && ts_range_reserved(dst1, len1)) return 1;
+    if (len2 != 0 && ts_range_reserved(dst2, len2)) return 1;
+    return 0;
+#else
+    if (vm_block_first_reserved(dst1, len1, NULL)) return 1;
+    return vm_block_first_reserved(dst2, len2, NULL);
 #endif
 }
 
@@ -115,11 +140,11 @@ static PPU_MEM_NOINLINE void ts_init_slow(uint32_t taskset_ea, uint32_t spurs_ea
 void spurs_taskset_init(uint32_t taskset_ea, uint32_t spurs_ea, uint64_t args,
                         uint32_t wid, uint32_t size, uint32_t evf1, uint32_t evf2)
 {
-    /* One reservation probe covers the whole 0x00..0x7F header (bitsets plus
-     * spurs/args/wid/x78), and one covers the 0x1890..0x189F tail words. */
+    /* One reservation gate covers the whole 0x00..0x7F header (bitsets plus
+     * spurs/args/wid/x78) and the 0x1890..0x189F tail words. */
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0 || g_ww_hi != 0u ||
-                         ts_block_reserved(taskset_ea, CSTS_X78 + 8u) ||
-                         ts_block_reserved(taskset_ea + CSTS_SIZE_FIELD, 0x10u))) {
+                         ts_blocks_reserved2(taskset_ea, CSTS_X78 + 8u,
+                                             taskset_ea + CSTS_SIZE_FIELD, 0x10u))) {
         ts_init_slow(taskset_ea, spurs_ea, args, wid, size, evf1, evf2);
         return;
     }
@@ -183,15 +208,6 @@ static PPU_MEM_NOINLINE void ts_add_task_slow(uint32_t taskset_ea, uint32_t task
     vm_write32(ready_ea,   vm_read32(ready_ea)   | mask);
 }
 
-/* Rare path of add_task: taskinfo took the fast path but the bitset line is
- * reserved. Keeping it terminal lets the common path tail-call it. */
-static PPU_MEM_NOINLINE void ts_add_task_bitset_slow(uint32_t enabled_ea,
-                                                     uint32_t ready_ea, uint32_t mask)
-{
-    vm_write32(enabled_ea, vm_read32(enabled_ea) | mask);
-    vm_write32(ready_ea,   vm_read32(ready_ea)   | mask);
-}
-
 /* Register a task: write task_info[taskId] (args/elf/context/ls_pattern) and mark the
  * task enabled + ready so the PM's SELECT_TASK picks it. arg/ls_pattern may be NULL. */
 void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_ea,
@@ -206,47 +222,44 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
     if (PPU_MEM_UNLIKELY(hooks || ts_block_reserved(ti, TI_SIZE))) {
         ts_add_task_slow(taskset_ea, taskId, elf_ea, context, arg, ls_pattern);
         return;
-    } else {
-        /* Common path: write the 48-byte TaskInfo directly in big-endian form
-         * without staging through a stack buffer. Adjacent u32 pairs become
-         * one byte-swapped u64 store (6 stores instead of 12); the arg and
-         * ls-pattern pairs load/shuffle as u64 too. */
-        uint8_t* const vb = vm_base;
-        uint64_t a0 = 0, a1 = 0;
-        if (arg) {
-            a0 = ts_be32x2_raw(arg);
-            a1 = ts_be32x2_raw(arg + 2);
-        }
-        memcpy(vb + (uint32_t)(ti + TI_ARGS),     &a0, 8u);
-        memcpy(vb + (uint32_t)(ti + TI_ARGS + 8), &a1, 8u);
-        ts_put_be64(vb + (uint32_t)(ti + TI_ELF),      elf_ea);
-        ts_put_be64(vb + (uint32_t)(ti + TI_CONTEXT),  context);
-        uint64_t p0 = 0, p1 = 0;
-        if (ls_pattern) {
-            p0 = ts_be32x2_raw(ls_pattern);
-            p1 = ts_be32x2_raw(ls_pattern + 2);
-        }
-        memcpy(vb + (uint32_t)(ti + TI_LS_PATTERN),     &p0, 8u);
-        memcpy(vb + (uint32_t)(ti + TI_LS_PATTERN + 8), &p1, 8u);
     }
+
+    /* Common path: write the 48-byte TaskInfo directly in big-endian form
+     * without staging through a stack buffer. Adjacent u32 pairs become
+     * one byte-swapped u64 store (6 stores instead of 12); the arg and
+     * ls-pattern pairs load/shuffle as u64 too. */
+    uint8_t* const vb = vm_base;
+    uint64_t a0 = 0, a1 = 0;
+    if (arg) {
+        a0 = ts_be32x2_raw(arg);
+        a1 = ts_be32x2_raw(arg + 2);
+    }
+    memcpy(vb + (uint32_t)(ti + TI_ARGS),     &a0, 8u);
+    memcpy(vb + (uint32_t)(ti + TI_ARGS + 8), &a1, 8u);
+    ts_put_be64(vb + (uint32_t)(ti + TI_ELF),      elf_ea);
+    ts_put_be64(vb + (uint32_t)(ti + TI_CONTEXT),  context);
+    uint64_t p0 = 0, p1 = 0;
+    if (ls_pattern) {
+        p0 = ts_be32x2_raw(ls_pattern);
+        p1 = ts_be32x2_raw(ls_pattern + 2);
+    }
+    memcpy(vb + (uint32_t)(ti + TI_LS_PATTERN),     &p0, 8u);
+    memcpy(vb + (uint32_t)(ti + TI_LS_PATTERN + 8), &p1, 8u);
 
     uint32_t word_off = (taskId >> 5) << 2;
     uint32_t mask = 0x80000000u >> (taskId & 31u);
-    uint32_t enabled_ea = taskset_ea + CSTS_ENABLED + word_off;
-    uint32_t ready_ea   = taskset_ea + CSTS_READY   + word_off;
+    uint32_t ready_ea = taskset_ea + CSTS_READY + word_off;
     /* ready/enabled words are 0x20 bytes apart in the same taskset line; probe
      * the whole interval once and avoid two per-store gate checks. */
     if (PPU_MEM_UNLIKELY(ts_block_reserved(ready_ea,
                                            CSTS_ENABLED - CSTS_READY + 4u))) {
-        ts_add_task_bitset_slow(enabled_ea, ready_ea, mask);
+        ts_add_task_slow(taskset_ea, taskId, elf_ea, context, arg, ls_pattern);
         return;
-    } else {
-        uint8_t* const vb = vm_base;
-        uint8_t* const enabled_p = vb + enabled_ea;
-        uint8_t* const ready_p   = vb + ready_ea;
-        ts_put_be32(enabled_p, ts_get_be32(enabled_p) | mask);
-        ts_put_be32(ready_p,   ts_get_be32(ready_p)   | mask);
     }
+    uint8_t* const enabled_p = vb + (uint32_t)(taskset_ea + CSTS_ENABLED + word_off);
+    uint8_t* const ready_p   = vb + ready_ea;
+    ts_put_be32(enabled_p, ts_get_be32(enabled_p) | mask);
+    ts_put_be32(ready_p,   ts_get_be32(ready_p)   | mask);
 }
 
 /* Set the taskset's on-task-exit handler EA (CellSpursTaskset.x78). */

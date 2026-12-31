@@ -82,31 +82,23 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
         /* First half: tasks start..63 (MSB-first), then 64..127, then wrap. */
         const uint64_t head_mask = ~0ull >> start;
         const uint64_t rdy0      = pm_load_be64(ready);
-        uint64_t run0            = 0;
-        int have_run0            = 0;
-        if (rdy0 & head_mask) {
-            run0 = pm_load_be64(running);
-            have_run0 = 1;
-            uint64_t c = rdy0 & ~run0 & head_mask;
+        uint64_t tail            = 0;
+        if (rdy0 != 0ull) {
+            const uint64_t avail0 = rdy0 & ~pm_load_be64(running);
+            uint64_t c = avail0 & head_mask;
             if (c != 0ull)
                 return (int)pm_clz64(c);
+            /* start == 0 makes ~head_mask zero, so no separate wrap test. */
+            tail = avail0 & ~head_mask;
         }
-        uint64_t rdy1 = pm_load_be64(ready + 8);
+        const uint64_t rdy1 = pm_load_be64(ready + 8);
         if (rdy1 != 0ull) {
-            uint64_t c = rdy1 & ~pm_load_be64(running + 8);
+            const uint64_t c = rdy1 & ~pm_load_be64(running + 8);
             if (c != 0ull)
                 return 64 + (int)pm_clz64(c);
         }
-        if (start != 0u) {
-            uint64_t rdy_tail = rdy0 & ~head_mask;
-            if (rdy_tail != 0ull) {
-                if (!have_run0)
-                    run0 = pm_load_be64(running);
-                uint64_t c = rdy_tail & ~run0;
-                if (c != 0ull)
-                    return (int)pm_clz64(c);
-            }
-        }
+        if (tail != 0ull)
+            return (int)pm_clz64(tail);
         return -1;
     }
 
@@ -114,31 +106,22 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
     const uint32_t start1    = start - 64u;
     const uint64_t head_mask = ~0ull >> start1;
     const uint64_t rdy1      = pm_load_be64(ready + 8);
-    uint64_t run1            = 0;
-    int have_run1            = 0;
-    if (rdy1 & head_mask) {
-        run1 = pm_load_be64(running + 8);
-        have_run1 = 1;
-        uint64_t c = rdy1 & ~run1 & head_mask;
+    uint64_t tail            = 0;
+    if (rdy1 != 0ull) {
+        const uint64_t avail1 = rdy1 & ~pm_load_be64(running + 8);
+        uint64_t c = avail1 & head_mask;
         if (c != 0ull)
             return 64 + (int)pm_clz64(c);
+        tail = avail1 & ~head_mask;
     }
-    uint64_t rdy0 = pm_load_be64(ready);
+    const uint64_t rdy0 = pm_load_be64(ready);
     if (rdy0 != 0ull) {
-        uint64_t c = rdy0 & ~pm_load_be64(running);
+        const uint64_t c = rdy0 & ~pm_load_be64(running);
         if (c != 0ull)
             return (int)pm_clz64(c);
     }
-    if (start1 != 0u) {
-        uint64_t rdy_tail = rdy1 & ~head_mask;
-        if (rdy_tail != 0ull) {
-            if (!have_run1)
-                run1 = pm_load_be64(running + 8);
-            uint64_t c = rdy_tail & ~run1;
-            if (c != 0ull)
-                return 64 + (int)pm_clz64(c);
-        }
-    }
+    if (tail != 0ull)
+        return 64 + (int)pm_clz64(tail);
     return -1;
 }
 
@@ -164,16 +147,18 @@ static inline int pm_block_reserved(uint32_t guest_dst, size_t len)
     if (PPU_MEM_UNLIKELY((uintptr_t)(const void*)&s_coh_armed == 0))
         return 1;
     if (len == 0) return 0;
+    /* Nothing can be reserved while the armed gate is clear; leave the line
+     * range entirely uncomputed on the common path. */
+    if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) == 0))
+        return 0;
     uint32_t first = guest_dst & ~127u;
     uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
     for (uint32_t line = first; ; line += 128u) {
-        if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) != 0)) {
-            uint32_t idx = line >> 7;
-            if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
-                                                   __ATOMIC_RELAXED)
-                                   >> (idx & 7u)) & 1u) != 0u))
-                return 1;
-        }
+        uint32_t idx = line >> 7;
+        if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
+                                               __ATOMIC_RELAXED)
+                               >> (idx & 7u)) & 1u) != 0u))
+            return 1;
         if (line == last) break;
     }
     return 0;

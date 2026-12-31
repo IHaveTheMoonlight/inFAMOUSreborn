@@ -22,27 +22,39 @@ typedef struct {
      * state, and 64-byte alignment keeps queue slots off each other's lines.
      * Completion tracking is a monotonic window instead of a 1 KB ring:
      * job IDs are assigned 1,2,3,... and every pushed job completes
-     * immediately, so the remembered IDs are always the contiguous range
-     * [completedMaxId - completedCount + 1, completedMaxId]. */
+     * immediately, so completedMaxId also equals the total number of jobs
+     * completed and the retained window size is min(completedMaxId, MAX_JOBS).
+     * The next ID and high-water mark stay adjacent in the same 8-byte word. */
     _Alignas(64) u32 maxJobs;
+    u32 in_use;         /* flag read by every lookup */
     u32 nextJobId;
-    u32 completedCount; /* retained completion window size (0..MAX_JOBS) */
     u32 completedMaxId; /* highest job ID completed */
-    int in_use;
 } JqState;
 
 static JqState s_queues[CELL_SPURS_JQ_MAX_QUEUES];
 static u32 s_queues_used;
 
-/* Resolve a host queue-handle pointer to its state, or NULL when invalid. */
-static inline JqState* jq_lookup_host(const u32* jq)
+/* Resolve a queue slot to its state, or NULL when invalid. */
+static inline JqState* jq_lookup_slot(u32 slot)
 {
-    if (PPU_MEM_UNLIKELY(!jq)) return NULL;
-    u32 slot = *jq;
     if (PPU_MEM_UNLIKELY(slot >= CELL_SPURS_JQ_MAX_QUEUES)) return NULL;
     JqState* q = &s_queues[slot];
     if (PPU_MEM_UNLIKELY(!q->in_use)) return NULL;
     return q;
+}
+
+/* Resolve a non-null guest queue-handle pointer to its state. */
+static inline JqState* jq_lookup_guest_nonnull(const void* guest_jq)
+{
+    const u32* jq = (const u32*)(vm_base + (u32)(uintptr_t)guest_jq);
+    return jq_lookup_slot(*jq);
+}
+
+/* Resolve a guest queue-handle pointer to its state, or NULL when invalid. */
+static inline JqState* jq_lookup_guest(const void* guest_jq)
+{
+    if (PPU_MEM_UNLIKELY(!guest_jq)) return NULL;
+    return jq_lookup_guest_nonnull(guest_jq);
 }
 
 /* Check whether a job ID has completed in the given queue. The retained
@@ -50,22 +62,21 @@ static inline JqState* jq_lookup_host(const u32* jq)
  * answers in O(1) with no scan. */
 static inline int jq_is_completed(const JqState* q, CellSpursJobId id)
 {
-    /* Job ID 0 is invalid / never assigned. */
-    if (id == 0) return 0;
-    /* Anything above the high-water mark has never completed. */
-    if (id > q->completedMaxId) return 0;
-    /* Contiguous retained range: window size 0 means nothing is retained. */
-    return (q->completedMaxId - id) < q->completedCount;
+    /* With every pushed job completing immediately, the retained IDs are
+     * 1..min(completedMaxId, MAX_JOBS). Both bounds fold into unsigned
+     * distance checks: dist < completedMaxId rejects id 0 (dist == maxId)
+     * and ids above the high-water mark (wrapped dist), while dist < MAX_JOBS
+     * enforces the 256-entry window. */
+    const u32 max_id = q->completedMaxId;
+    const u32 dist = max_id - id;
+    return dist < max_id && dist < CELL_SPURS_JQ_MAX_JOBS;
 }
 
-/* Record a job as completed. Callers mark jobs complete immediately, so the
- * pending count stays zero (the queue is only full for maxJobs == 0). */
+/* Record a job as completed. Callers mark jobs complete immediately with
+ * strictly increasing IDs, so the new ID is always the high-water mark. */
 static inline void jq_mark_completed(JqState* q, CellSpursJobId id)
 {
-    /* Saturating increment to MAX_JOBS, branchless. */
-    q->completedCount += (q->completedCount < CELL_SPURS_JQ_MAX_JOBS);
-    if (id > q->completedMaxId)
-        q->completedMaxId = id;
+    q->completedMaxId = id;
 }
 
 /* Cold create/destroy diagnostics outlined from the hot paths. */
@@ -174,19 +185,13 @@ static PPU_MEM_NOINLINE s32 jq_push_id_slow(JqState* q, u32 id_ea, CellSpursJobI
     return CELL_OK;
 }
 
-/* Host-pointer core. cellSpursJobQueuePort2PushSync reads the queue id out of
- * the port into a LOCAL and pushes with its address, so it cannot go through
- * the entry point -- that translates its argument as a guest EA and would
- * resolve a host stack address to a nonsense queue slot. Same shape as
- * cellHttpUtil's escape core. */
-static inline s32 jq_push_host(const u32* jq, const void* job,
-                               u32 jobSize, u32 tag, u32* id_ea)
+/* Push core for a resolved queue. id_ea is a guest EA written by hand (NULL
+ * skips the store); the caller owns the handle translation so Push/PushJob
+ * and the port path share this body without duplicate null checks. */
+static inline s32 jq_push_state(JqState* q, const void* job,
+                                u32 jobSize, u32 tag, u32* id_ea)
 {
     (void)job; (void)jobSize; (void)tag;
-
-    JqState* q = jq_lookup_host(jq);
-    if (PPU_MEM_UNLIKELY(!q))
-        return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
     /* Pending count is always zero (the job completes immediately); a queue
      * with maxJobs == 0 is the only full case. */
@@ -194,14 +199,13 @@ static inline s32 jq_push_host(const u32* jq, const void* job,
         return (s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL;
 
     u32 jobId = q->nextJobId++;
-
+    u32 ea = (u32)(uintptr_t)id_ea;
     if (id_ea) {
-        u32 ea = (u32)(uintptr_t)id_ea;
         if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
                              ppu_mem_coh_maybe_(ea)))
             return jq_push_id_slow(q, ea, jobId);
         uint32_t raw = ps3_bswap32(jobId);
-        memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+        memcpy(vm_base + ea, &raw, sizeof(raw));
     }
 
     /*
@@ -216,14 +220,19 @@ static inline s32 jq_push_host(const u32* jq, const void* job,
 s32 cellSpursJobQueuePush(CellSpursJobQueue* jq, const void* job,
                           u32 jobSize, u32 tag, CellSpursJobId* id)
 {
-    return jq_push_host(GUEST_PTR(jq, const u32*), job, jobSize, tag, id);
+    JqState* q = jq_lookup_guest(jq);
+    if (PPU_MEM_UNLIKELY(!q))
+        return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+    return jq_push_state(q, job, jobSize, tag, id);
 }
 
 s32 cellSpursJobQueuePushJob(CellSpursJobQueue* jq, const CellSpursJob256* job,
                              u32 tag, CellSpursJobId* id)
 {
-    return jq_push_host(GUEST_PTR(jq, const u32*), job,
-                        (u32)sizeof(CellSpursJob256), tag, id);
+    JqState* q = jq_lookup_guest(jq);
+    if (PPU_MEM_UNLIKELY(!q))
+        return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+    return jq_push_state(q, job, (u32)sizeof(CellSpursJob256), tag, id);
 }
 
 s32 cellSpursJobQueuePort2Create(CellSpursJobQueue* jq, CellSpursJobQueuePort* port)
@@ -247,8 +256,9 @@ s32 cellSpursJobQueuePort2PushSync(CellSpursJobQueuePort* port,
 {
     port = GUEST_PTR(port, CellSpursJobQueuePort*);
     if (PPU_MEM_UNLIKELY(!port)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
-    CellSpursJobQueue jq = *port;
-    return jq_push_host((const u32*)&jq, job, jobSize, tag, id);
+    JqState* q = jq_lookup_slot(*port);
+    if (PPU_MEM_UNLIKELY(!q)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+    return jq_push_state(q, job, jobSize, tag, id);
 }
 
 s32 cellSpursJobQueueSendSignal(CellSpursJobQueue* jq, CellSpursJobId id)
@@ -260,8 +270,7 @@ s32 cellSpursJobQueueSendSignal(CellSpursJobQueue* jq, CellSpursJobId id)
 
 s32 cellSpursJobQueueWait(CellSpursJobQueue* jq, CellSpursJobId id)
 {
-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
-    const JqState* q = jq_lookup_host(jq);
+    const JqState* q = jq_lookup_guest(jq);
     if (PPU_MEM_UNLIKELY(!q))
         return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
@@ -274,8 +283,7 @@ s32 cellSpursJobQueueWait(CellSpursJobQueue* jq, CellSpursJobId id)
 
 s32 cellSpursJobQueueTryWait(CellSpursJobQueue* jq, CellSpursJobId id)
 {
-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
-    const JqState* q = jq_lookup_host(jq);
+    const JqState* q = jq_lookup_guest(jq);
     if (PPU_MEM_UNLIKELY(!q))
         return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
@@ -288,10 +296,8 @@ s32 cellSpursJobQueueTryWait(CellSpursJobQueue* jq, CellSpursJobId id)
 
 s32 cellSpursJobQueueGetCount(CellSpursJobQueue* jq, u32* count)
 {
-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
     if (PPU_MEM_UNLIKELY(!jq || !count)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
-
-    const JqState* q = jq_lookup_host(jq);
+    const JqState* q = jq_lookup_guest_nonnull(jq);
     if (PPU_MEM_UNLIKELY(!q)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
     vm_write32((u32)(uintptr_t)count, 0u);

@@ -56,41 +56,53 @@ pub fn bits_be(insn: u32, hi: u32, lo: u32) -> u32 {
     (insn >> shift) & mask
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn hex_nibble_char(nib: u64, upper: bool) -> u8 {
+    if nib < 10u64 {
+        (48u64 + nib).to_u8()
+    } else if upper {
+        (55u64 + nib).to_u8()
+    } else {
+        (87u64 + nib).to_u8()
+    }
+}
+
+// Emit `val` in hex, left-padding with zeroes to `min_width`. Leading zero
+// padding and significant digits are separate loops so the hot digit loop
+// needs no per-character width comparison or decimal-string lookup.
 pub fn push_hex_upper(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
-    let digits = "0123456789ABCDEF"
     let bits = 64u64 - std.u64.leading_zeros(val)
     let digit_count: u64 = if val == 0u64 { 1u64 } else { (bits + 3u64) >> 2u64 }
-    let width = if min_width > digit_count { min_width } else { digit_count }
-    let k: u64 = 0u64
-    while k < width {
-        let d = width - 1u64 - k
-        let ch: u8 = if d >= digit_count {
-            48u8
-        } else {
-            let nib = (val >> (d * 4u64)) & 0xFu64
-            std.text.byte(digits, nib)
-        }
-        out.push_byte(ch)
-        k = k + 1u64
+    let pad: u64 = if min_width > digit_count { min_width - digit_count } else { 0u64 }
+    let p: u64 = 0u64
+    while p < pad {
+        out.push_byte(48u8)
+        p = p + 1u64
+    }
+    let d = digit_count
+    while d > 0u64 {
+        d = d - 1u64
+        let nib = (val >> (d * 4u64)) & 0xFu64
+        out.push_byte(hex_nibble_char(nib, true))
     }
 }
 
 pub fn push_hex_lower(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
-    let digits = "0123456789abcdef"
     let bits = 64u64 - std.u64.leading_zeros(val)
     let digit_count: u64 = if val == 0u64 { 1u64 } else { (bits + 3u64) >> 2u64 }
-    let width = if min_width > digit_count { min_width } else { digit_count }
-    let k: u64 = 0u64
-    while k < width {
-        let d = width - 1u64 - k
-        let ch: u8 = if d >= digit_count {
-            48u8
-        } else {
-            let nib = (val >> (d * 4u64)) & 0xFu64
-            std.text.byte(digits, nib)
-        }
-        out.push_byte(ch)
-        k = k + 1u64
+    let pad: u64 = if min_width > digit_count { min_width - digit_count } else { 0u64 }
+    let p: u64 = 0u64
+    while p < pad {
+        out.push_byte(48u8)
+        p = p + 1u64
+    }
+    let d = digit_count
+    while d > 0u64 {
+        d = d - 1u64
+        let nib = (val >> (d * 4u64)) & 0xFu64
+        out.push_byte(hex_nibble_char(nib, false))
     }
 }
 
@@ -101,12 +113,11 @@ pub fn hex_u32(val: u32, width: u64) -> str {
 }
 
 pub fn hex_digest_lower(digest: [u8; 20]) -> str {
-    let digits = "0123456789abcdef"
     let b = std.bytes.Bytes.with_capacity(40u64)
     for i in 0u64..20u64 {
         let v = digest[i]
-        b.push_byte(std.text.byte(digits, (v >> 4u8).to_u64()))
-        b.push_byte(std.text.byte(digits, (v & 0x0Fu8).to_u64()))
+        b.push_byte(hex_nibble_char((v >> 4u8).to_u64(), false))
+        b.push_byte(hex_nibble_char((v & 0x0Fu8).to_u64(), false))
     }
     b.into_str_lossy()
 }
@@ -215,27 +226,27 @@ pub fn contains_u8(xs: [u8], v: u8) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn contains_u32(xs: [u32], v: u32) -> bool {
     let n = xs.len()
-    let target = std.simd.u32x8.splat(v)
+    let target = std.simd.u32x16.splat(v)
     let i: u64 = 0u64
-    while i + 32u64 <= n {
-        let c0 = std.simd.u32x8.load_slice(xs, i)
-        let c1 = std.simd.u32x8.load_slice(xs, i + 8u64)
-        let c2 = std.simd.u32x8.load_slice(xs, i + 16u64)
-        let c3 = std.simd.u32x8.load_slice(xs, i + 24u64)
-        let hit = std.simd.boolx8.bitmask(
+    while i + 64u64 <= n {
+        let c0 = std.simd.u32x16.load_slice(xs, i)
+        let c1 = std.simd.u32x16.load_slice(xs, i + 16u64)
+        let c2 = std.simd.u32x16.load_slice(xs, i + 32u64)
+        let c3 = std.simd.u32x16.load_slice(xs, i + 48u64)
+        let hit = std.simd.boolx16.bitmask(
             (c0 == target) | (c1 == target) | (c2 == target) | (c3 == target)
         )
         if hit != 0u32 {
             return true
         }
-        i += 32u64
+        i += 64u64
     }
-    while i + 8u64 <= n {
-        let chunk = std.simd.u32x8.load_slice(xs, i)
-        if std.simd.boolx8.bitmask(chunk == target) != 0u32 {
+    while i + 16u64 <= n {
+        let chunk = std.simd.u32x16.load_slice(xs, i)
+        if std.simd.boolx16.bitmask(chunk == target) != 0u32 {
             return true
         }
-        i += 8u64
+        i += 16u64
     }
     while i < n {
         if xs[i] == v {

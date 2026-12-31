@@ -625,6 +625,10 @@ priv fn find_nul_byte_sce(data: [u8], start: u64, limit: u64) -> u64 {
         let m5 = std.simd.boolx32.bitmask(c5 == zero)
         let m6 = std.simd.boolx32.bitmask(c6 == zero)
         let m7 = std.simd.boolx32.bitmask(c7 == zero)
+        if (m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7) == 0u32 {
+            pos = pos + 256u64
+            continue
+        }
         if m0 != 0u32 {
             return pos + std.u32.trailing_zeros(m0).to_u64()
         }
@@ -646,10 +650,7 @@ priv fn find_nul_byte_sce(data: [u8], start: u64, limit: u64) -> u64 {
         if m6 != 0u32 {
             return pos + 192u64 + std.u32.trailing_zeros(m6).to_u64()
         }
-        if m7 != 0u32 {
-            return pos + 224u64 + std.u32.trailing_zeros(m7).to_u64()
-        }
-        pos = pos + 256u64
+        return pos + 224u64 + std.u32.trailing_zeros(m7).to_u64()
     }
     while pos + 128u64 <= lim {
         let c0 = std.simd.u8x32.load(data, pos)
@@ -660,6 +661,10 @@ priv fn find_nul_byte_sce(data: [u8], start: u64, limit: u64) -> u64 {
         let m1 = std.simd.boolx32.bitmask(c1 == zero)
         let m2 = std.simd.boolx32.bitmask(c2 == zero)
         let m3 = std.simd.boolx32.bitmask(c3 == zero)
+        if (m0 | m1 | m2 | m3) == 0u32 {
+            pos = pos + 128u64
+            continue
+        }
         if m0 != 0u32 {
             return pos + std.u32.trailing_zeros(m0).to_u64()
         }
@@ -669,23 +674,21 @@ priv fn find_nul_byte_sce(data: [u8], start: u64, limit: u64) -> u64 {
         if m2 != 0u32 {
             return pos + 64u64 + std.u32.trailing_zeros(m2).to_u64()
         }
-        if m3 != 0u32 {
-            return pos + 96u64 + std.u32.trailing_zeros(m3).to_u64()
-        }
-        pos = pos + 128u64
+        return pos + 96u64 + std.u32.trailing_zeros(m3).to_u64()
     }
     while pos + 64u64 <= lim {
         let c0 = std.simd.u8x32.load(data, pos)
         let c1 = std.simd.u8x32.load(data, pos + 32u64)
         let m0 = std.simd.boolx32.bitmask(c0 == zero)
         let m1 = std.simd.boolx32.bitmask(c1 == zero)
+        if (m0 | m1) == 0u32 {
+            pos = pos + 64u64
+            continue
+        }
         if m0 != 0u32 {
             return pos + std.u32.trailing_zeros(m0).to_u64()
         }
-        if m1 != 0u32 {
-            return pos + 32u64 + std.u32.trailing_zeros(m1).to_u64()
-        }
-        pos = pos + 64u64
+        return pos + 32u64 + std.u32.trailing_zeros(m1).to_u64()
     }
     while pos + 32u64 <= lim {
         let chunk = std.simd.u8x32.load(data, pos)

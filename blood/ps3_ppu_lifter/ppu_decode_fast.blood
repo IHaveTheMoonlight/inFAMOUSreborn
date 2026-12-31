@@ -160,6 +160,27 @@ priv fn ppu_decode_is_block_end(insn: u32) -> bool {
     }
 }
 
+// Test a 32-byte chunk for leading opcode bytes that can start a terminator.
+// Candidate classes 0x08..0x0F (op 2/3), 0x40..0x4F (op 16..19) and
+// 0x7C..0x7F (op 31) are recognized with three masked equalities, avoiding
+// the six comparisons of three separate range checks.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ppu_decode_term_byte_mask(
+    c: simd<u8, 32>,
+    mf8: simd<u8, 32>,
+    mf0: simd<u8, 32>,
+    mfc: simd<u8, 32>,
+    v08: simd<u8, 32>,
+    v40: simd<u8, 32>,
+    v7c: simd<u8, 32>,
+) -> u32 {
+    std.simd.boolx32.bitmask(
+        ((c & mf8) == v08) | ((c & mf0) == v40) | ((c & mfc) == v7c)
+    )
+}
+
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_scan_basic_blocks(
@@ -188,6 +209,12 @@ pub fn native_ppu_scan_basic_blocks(
     let i: u64 = 0u64
     let off: u64 = 0u64
     let last_was_end = false
+    let mf8 = std.simd.u8x32.splat(0xF8u8)
+    let mf0 = std.simd.u8x32.splat(0xF0u8)
+    let mfc = std.simd.u8x32.splat(0xFCu8)
+    let v08 = std.simd.u8x32.splat(0x08u8)
+    let v40 = std.simd.u8x32.splat(0x40u8)
+    let v7c = std.simd.u8x32.splat(0x7Cu8)
     while i < count {
         if emitted >= cap {
             return emitted.to_i32()
@@ -204,46 +231,14 @@ pub fn native_ppu_scan_basic_blocks(
             let c5 = std.simd.u8x32.load(code_be, off + 160u64)
             let c6 = std.simd.u8x32.load(code_be, off + 192u64)
             let c7 = std.simd.u8x32.load(code_be, off + 224u64)
-            let h0 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c0, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c0, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c0, 124u8, 127u8)
-            )
-            let h1 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c1, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c1, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c1, 124u8, 127u8)
-            )
-            let h2 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c2, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c2, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c2, 124u8, 127u8)
-            )
-            let h3 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c3, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c3, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c3, 124u8, 127u8)
-            )
-            let h4 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c4, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c4, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c4, 124u8, 127u8)
-            )
-            let h5 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c5, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c5, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c5, 124u8, 127u8)
-            )
-            let h6 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c6, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c6, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c6, 124u8, 127u8)
-            )
-            let h7 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c7, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c7, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c7, 124u8, 127u8)
-            )
+            let h0 = ppu_decode_term_byte_mask(c0, mf8, mf0, mfc, v08, v40, v7c)
+            let h1 = ppu_decode_term_byte_mask(c1, mf8, mf0, mfc, v08, v40, v7c)
+            let h2 = ppu_decode_term_byte_mask(c2, mf8, mf0, mfc, v08, v40, v7c)
+            let h3 = ppu_decode_term_byte_mask(c3, mf8, mf0, mfc, v08, v40, v7c)
+            let h4 = ppu_decode_term_byte_mask(c4, mf8, mf0, mfc, v08, v40, v7c)
+            let h5 = ppu_decode_term_byte_mask(c5, mf8, mf0, mfc, v08, v40, v7c)
+            let h6 = ppu_decode_term_byte_mask(c6, mf8, mf0, mfc, v08, v40, v7c)
+            let h7 = ppu_decode_term_byte_mask(c7, mf8, mf0, mfc, v08, v40, v7c)
             if ((h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7) & 0x11111111u32) == 0u32 {
                 i += 64u64
                 off += 256u64
@@ -256,26 +251,10 @@ pub fn native_ppu_scan_basic_blocks(
             let c1 = std.simd.u8x32.load(code_be, off + 32u64)
             let c2 = std.simd.u8x32.load(code_be, off + 64u64)
             let c3 = std.simd.u8x32.load(code_be, off + 96u64)
-            let h0 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c0, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c0, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c0, 124u8, 127u8)
-            )
-            let h1 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c1, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c1, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c1, 124u8, 127u8)
-            )
-            let h2 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c2, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c2, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c2, 124u8, 127u8)
-            )
-            let h3 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c3, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(c3, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(c3, 124u8, 127u8)
-            )
+            let h0 = ppu_decode_term_byte_mask(c0, mf8, mf0, mfc, v08, v40, v7c)
+            let h1 = ppu_decode_term_byte_mask(c1, mf8, mf0, mfc, v08, v40, v7c)
+            let h2 = ppu_decode_term_byte_mask(c2, mf8, mf0, mfc, v08, v40, v7c)
+            let h3 = ppu_decode_term_byte_mask(c3, mf8, mf0, mfc, v08, v40, v7c)
             if ((h0 | h1 | h2 | h3) & 0x11111111u32) == 0u32 {
                 i += 32u64
                 off += 128u64
@@ -286,16 +265,8 @@ pub fn native_ppu_scan_basic_blocks(
         if i + 16u64 <= count {
             let d0 = std.simd.u8x32.load(code_be, off)
             let d1 = std.simd.u8x32.load(code_be, off + 32u64)
-            let k0 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(d0, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(d0, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(d0, 124u8, 127u8)
-            )
-            let k1 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(d1, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(d1, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(d1, 124u8, 127u8)
-            )
+            let k0 = ppu_decode_term_byte_mask(d0, mf8, mf0, mfc, v08, v40, v7c)
+            let k1 = ppu_decode_term_byte_mask(d1, mf8, mf0, mfc, v08, v40, v7c)
             if ((k0 | k1) & 0x11111111u32) == 0u32 {
                 i += 16u64
                 off += 64u64
@@ -305,11 +276,7 @@ pub fn native_ppu_scan_basic_blocks(
         }
         if i + 8u64 <= count {
             let chunk = std.simd.u8x32.load(code_be, off)
-            let hit = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(chunk, 8u8, 15u8)
-                    | std.simd.u8x32.in_range(chunk, 64u8, 79u8)
-                    | std.simd.u8x32.in_range(chunk, 124u8, 127u8)
-            )
+            let hit = ppu_decode_term_byte_mask(chunk, mf8, mf0, mfc, v08, v40, v7c)
             if (hit & 0x11111111u32) == 0u32 {
                 i += 8u64
                 off += 32u64

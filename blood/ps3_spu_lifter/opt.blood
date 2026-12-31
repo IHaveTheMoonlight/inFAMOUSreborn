@@ -465,6 +465,33 @@ pub struct SpuXfloatPlan {
     pub elided_checks: u64 = 0u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn block_starts_are_sorted(xs: [u32]) -> bool {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        if xs[i] < xs[i - 1u64] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn sorted_u32_contains(xs: [u32], v: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let x = xs[mid]
+        if x == v { return true }
+        if x < v { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
 pub fn analyze_xfloat_elision(func_insns: [SpuInsn], block_starts: [u32]) -> SpuXfloatPlan {
     let n = func_insns.len()
     let masks = Vec.with_capacity<u8>(n)
@@ -472,10 +499,16 @@ pub fn analyze_xfloat_elision(func_insns: [SpuInsn], block_starts: [u32]) -> Spu
     let clean: [u64; 2] = [0u64; 2]
     let total: u64 = 0u64
     let elided: u64 = 0u64
+    let starts_sorted = block_starts_are_sorted(block_starts)
 
     for i in 0u64..n {
         let ins = func_insns[i]
-        if contains_u32(block_starts, ins.addr) {
+        let at_block_start = if starts_sorted {
+            sorted_u32_contains(block_starts, ins.addr)
+        } else {
+            contains_u32(block_starts, ins.addr)
+        }
+        if at_block_start {
             clean = [0u64; 2]
         }
         let mn = ins.mnemonic

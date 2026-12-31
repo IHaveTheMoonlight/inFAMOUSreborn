@@ -280,6 +280,27 @@ pub fn native_cpu_pack_spu_gprs_be(gpr_words: [u32], mut out_be: [u8], reg_count
     let mask = std.simd.u32x8.splat(0x00FF00FFu32)
     let mask16 = std.simd.u32x16.splat(0x00FF00FFu32)
     let r: u64 = 0u64
+    while r + 32u64 <= regs {
+        let w = r * 4u64
+        let o = r * 16u64
+        let v0 = std.simd.u32x16.load_slice(gpr_words, w)
+        let v1 = std.simd.u32x16.load_slice(gpr_words, w + 16u64)
+        let v2 = std.simd.u32x16.load_slice(gpr_words, w + 32u64)
+        let v3 = std.simd.u32x16.load_slice(gpr_words, w + 48u64)
+        let v4 = std.simd.u32x16.load_slice(gpr_words, w + 64u64)
+        let v5 = std.simd.u32x16.load_slice(gpr_words, w + 80u64)
+        let v6 = std.simd.u32x16.load_slice(gpr_words, w + 96u64)
+        let v7 = std.simd.u32x16.load_slice(gpr_words, w + 112u64)
+        ctx_snap_store_u32x16_be(v0, mask16, mut out_be, o)
+        ctx_snap_store_u32x16_be(v1, mask16, mut out_be, o + 64u64)
+        ctx_snap_store_u32x16_be(v2, mask16, mut out_be, o + 128u64)
+        ctx_snap_store_u32x16_be(v3, mask16, mut out_be, o + 192u64)
+        ctx_snap_store_u32x16_be(v4, mask16, mut out_be, o + 256u64)
+        ctx_snap_store_u32x16_be(v5, mask16, mut out_be, o + 320u64)
+        ctx_snap_store_u32x16_be(v6, mask16, mut out_be, o + 384u64)
+        ctx_snap_store_u32x16_be(v7, mask16, mut out_be, o + 448u64)
+        r += 32u64
+    }
     while r + 16u64 <= regs {
         let w = r * 4u64
         let o = r * 16u64

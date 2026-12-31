@@ -580,9 +580,9 @@ static __attribute__((noinline)) void coh_release_locked_slow(spu_context* ctx, 
  * stripe lock. In addition to clearing the slot's private rline it drops the
  * slot's bit from that stripe's resv_mask immediately, so the following
  * spu_coh_notify_write usually sees an empty mask and skips the full scan. */
-void spu_coh_release_locked(spu_context* ctx, uint32_t ea)
+static inline __attribute__((always_inline)) int coh_release_locked_fast(
+    spu_context* ctx, unsigned st)
 {
-    if (!ctx) return;
     if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
         const int s = t_coh_slots[0].slot;
         if (__builtin_expect(s >= 0 && s < SPU_COH_MAX_CTX &&
@@ -590,14 +590,19 @@ void spu_coh_release_locked(spu_context* ctx, uint32_t ea)
             CohRline* const rline = &s_coh_rline[s];
             if (__atomic_load_n(&rline->v, __ATOMIC_RELAXED) != 0u)
                 __atomic_store_n(&rline->v, 0u, __ATOMIC_RELEASE);
-            const unsigned st = (ea >> SPU_COH_LINE_SHIFT) &
-                                __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED);
             const uint64_t bit = 1ull << (s & 63);
             g_ll[st].resv_mask[s >> 6] &= ~bit;
-            return;
+            return 1;
         }
     }
-    coh_release_locked_slow(ctx, ea);
+    return 0;
+}
+void spu_coh_release_locked(spu_context* ctx, uint32_t ea)
+{
+    if (!ctx) return;
+    const unsigned st = ll_idx_locked(ea);
+    if (__builtin_expect(!coh_release_locked_fast(ctx, st), 0))
+        coh_release_locked_slow(ctx, ea);
 }
 
 /* Drop a context from the reserving set.
@@ -807,6 +812,85 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
 void spu_coh_notify_write(uint32_t ea)
 {
     coh_notify_write_entry(ea, NULL, 1);
+}
+
+/* Pass-7: combined PUTLLC/PUTLLUC unlock tails. Each does the same release ->
+ * notify -> unlock sequence as the three exported calls it replaces, but in
+ * one TU so the stripe mask/`ea >> 7` math and resv_mask empty check stay in
+ * one leaf frame instead of three cross-TU calls. Exact order is preserved:
+ * PUTLLC clears resv_valid, releases its own slot/mask bit, notifies only on
+ * commit, then unlocks; PUTLLUC notifies while its own reservation is still
+ * visible, clears it, then releases/unlocks. */
+static inline __attribute__((always_inline)) int coh_stripe_reserved(unsigned st)
+{
+    const volatile uint64_t* const rm = g_ll[st].resv_mask;
+    /* Volatile sequential OR: keeps this 4-word test scalar (no AVX2 ymm
+     * stack realignment in the leaf fast path) and uses one accumulator. */
+    uint64_t m = rm[0];
+    m |= rm[1];
+    m |= rm[2];
+    m |= rm[3];
+    return m != 0ull;
+}
+
+static __attribute__((noinline, cold)) void coh_putllc_unlock_release_slow(
+    spu_context* ctx, uint32_t ea, int ok, unsigned st)
+{
+    coh_release_locked_slow(ctx, ea);
+    if (ok && coh_stripe_reserved(st))
+        coh_notify_write_slow(ea, NULL, 1);
+    ctx->atomic_stat = ok ? 0 : 1;
+    ll_rel(&g_ll[st].v);
+}
+
+static __attribute__((noinline, cold)) void coh_putllc_unlock_notify_slow(
+    spu_context* ctx, uint32_t ea, int ok, unsigned st)
+{
+    coh_notify_write_slow(ea, NULL, 1);
+    ctx->atomic_stat = ok ? 0 : 1;
+    ll_rel(&g_ll[st].v);
+}
+
+void spu_coh_putllc_unlock(spu_context* ctx, uint32_t ea, int ok)
+{
+    const unsigned st = ll_idx_locked(ea);
+    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+    if (__builtin_expect(!coh_release_locked_fast(ctx, st), 0))
+        return coh_putllc_unlock_release_slow(ctx, ea, ok, st);
+    if (ok && __builtin_expect(coh_stripe_reserved(st), 0))
+        return coh_putllc_unlock_notify_slow(ctx, ea, ok, st);
+    ctx->atomic_stat = ok ? 0 : 1;
+    ll_rel(&g_ll[st].v);
+}
+
+static __attribute__((noinline, cold)) void coh_putlluc_unlock_notify_slow(
+    spu_context* ctx, uint32_t ea, unsigned st)
+{
+    coh_notify_write_slow(ea, NULL, 1);
+    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+    ctx->atomic_stat = 2;
+    if (!coh_release_locked_fast(ctx, st))
+        coh_release_locked_slow(ctx, ea);
+    ll_rel(&g_ll[st].v);
+}
+
+static __attribute__((noinline, cold)) void coh_putlluc_unlock_release_slow(
+    spu_context* ctx, uint32_t ea, unsigned st)
+{
+    coh_release_locked_slow(ctx, ea);
+    ll_rel(&g_ll[st].v);
+}
+
+void spu_coh_putlluc_unlock(spu_context* ctx, uint32_t ea)
+{
+    const unsigned st = ll_idx_locked(ea);
+    if (__builtin_expect(coh_stripe_reserved(st), 0))
+        return coh_putlluc_unlock_notify_slow(ctx, ea, st);
+    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+    ctx->atomic_stat = 2;
+    if (__builtin_expect(!coh_release_locked_fast(ctx, st), 0))
+        return coh_putlluc_unlock_release_slow(ctx, ea, st);
+    ll_rel(&g_ll[st].v);
 }
 
 

@@ -56,6 +56,15 @@ static inline int spu_fast_runtime(void)
 extern "C"
 #endif
 void spu_coh_release_locked(spu_context* ctx, uint32_t ea);
+/* Pass-7 combined PUTLLC/PUTLLUC lock tails (spu_coherency.c). */
+#ifdef __cplusplus
+extern "C" {
+#endif
+void spu_coh_putllc_unlock(spu_context* ctx, uint32_t ea, int ok);
+void spu_coh_putlluc_unlock(spu_context* ctx, uint32_t ea);
+#ifdef __cplusplus
+}
+#endif
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
 #include "spu_lockstep.h"
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
@@ -72,6 +81,25 @@ void spu_coh_release_locked(spu_context* ctx, uint32_t ea);
 #include <time.h>
 #endif
 #include <xmmintrin.h>
+/* Full host store fence without the compiler's stack-memory lock-or form
+ * used for __atomic_thread_fence (keeps a stack-memory fence out of the PUT
+ * fast paths). Hardware-independent: x86 mfence, ARM64 dmb ish, generic
+ * atomic fence elsewhere. */
+static inline __attribute__((always_inline)) void spu_seq_cst_fence(void)
+{
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    _mm_mfence();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#  if defined(_MSC_VER) && !defined(__clang__)
+    _ReadWriteBarrier();
+    __dmb(0xB);   /* inner shareable full barrier */
+#  else
+    __asm__ __volatile__("dmb ish" ::: "memory");
+#  endif
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 #if defined(__AVX2__)
 #include <immintrin.h>
 static inline int spu_line_eq_128(const uint8_t* a, const uint8_t* b)
@@ -1939,15 +1967,7 @@ static __attribute__((noinline)) void spu_atomic_putllc_fast(
         if (__builtin_expect(ed != 0u, 1))
             ok = spu_putllc_commit_diff_fast(mem, ls, ctx->resv_line, (uint32_t)(ed >> 1));
     }
-    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
-    spu_coh_release_locked(ctx, ea);
-    if (__builtin_expect(ok, 1)) {
-        spu_coh_notify_write(ea);
-        ctx->atomic_stat = 0;
-    } else {
-        ctx->atomic_stat = 1;
-    }
-    spu_lockline_unlock_ea(ea);
+    spu_coh_putllc_unlock(ctx, ea, ok);
     if (ok) {
         extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
         if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u);
@@ -1980,15 +2000,7 @@ static __attribute__((noinline)) void spu_atomic_putllc_memcpy_fast(
             ok = 1;
         }
     }
-    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
-    spu_coh_release_locked(ctx, ea);
-    if (__builtin_expect(ok, 1)) {
-        spu_coh_notify_write(ea);
-        ctx->atomic_stat = 0;
-    } else {
-        ctx->atomic_stat = 1;
-    }
-    spu_lockline_unlock_ea(ea);
+    spu_coh_putllc_unlock(ctx, ea, ok);
     if (ok) {
         extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
         if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u);
@@ -2007,11 +2019,7 @@ static __attribute__((noinline)) void spu_atomic_putlluc_fast(
     uint8_t* const ls = ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK);
     uint8_t* const mem = vm_base + ea;
     spu_line_copy_128(mem, ls);
-    spu_coh_notify_write(ea);
-    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
-    ctx->atomic_stat = 2;
-    spu_coh_release_locked(ctx, ea);
-    spu_lockline_unlock_ea(ea);
+    spu_coh_putlluc_unlock(ctx, ea);
     { extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
       if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u); }
     if (__builtin_expect(g_spu_line_commit_hook != NULL, 0))
@@ -2551,7 +2559,7 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_put_span_fast(
         __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
         const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
         spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        spu_seq_cst_fence();
         const int need_notify = spu_ch_range_reserved_fast(a0, a1);
         if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0))
             spu_put_post_copy_slow(ctx, ea, sz, a0, a1, need_notify);
@@ -2569,6 +2577,9 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_put_fast(
     if (__builtin_expect(g_barrier_sync_watch == 0u && spu_fast_runtime_cfg(cfg), 1)) {
         const uint32_t a0 = ea & ~127u;
         const uint32_t a1 = (ea + sz - 1u) & ~127u;
+        /* The sz > 128 clause is implied by a0 == a1 (plain_fast already
+         * validated ea + sz <= 2^32), but keeping it lets the compiler fold
+         * the inlined spu_dma_copy's n <= 128 check here. */
         if (__builtin_expect(a0 != a1 || sz > 128u, 0)) {
             spu_wrch_mfc_plain_put_span_fast(ctx, v, ea, sz, a0, a1);
             return;
@@ -2577,7 +2588,7 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_put_fast(
             __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
             const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
             spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            spu_seq_cst_fence();
             const int need_notify = spu_ch_line_reserved_fast(a0);
             if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0))
                 spu_put_post_copy_line_slow(ctx, a0, need_notify);
@@ -2779,7 +2790,7 @@ static __attribute__((noinline)) void spu_wrch_mfc_list_put_fast(
                 const uint32_t a1 = (eal + xfer_size - 1u) & ~127u;
                 if (__builtin_expect(!spu_ch_range_reserved_fast(a0, a1), 1)) {
                     spu_ch_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
-                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    spu_seq_cst_fence();
                     if (__builtin_expect(spu_ch_range_reserved_fast(a0, a1), 0))
                         spu_coh_notify_span_slow(ctx, a0, a1);
                     if (__builtin_expect(dmastat, 0)) {
@@ -2905,8 +2916,9 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                 spu_wrch_mfc_cmd_fast(ctx, v, cfg);
                 return;
             }
-            const uint32_t slot = idx - (idx == 6u ? 1u : 0u);
-            const uint32_t mask = (idx == 4u) ? 0x1Fu : 0xFFFFFFFFu;
+            const uint32_t slot = idx - (uint32_t)(idx == 6u);
+            /* 0xFFFFFFFF + (is_tag << 5) completes to 0x1F for MFC_TagID. */
+            const uint32_t mask = 0xFFFFFFFFu + ((uint32_t)(idx == 4u) << 5);
             (&ctx->mfc_lsa)[slot] = v & mask;
             return;
         }

@@ -5625,11 +5625,33 @@ extern "C" uint32_t ppu_load_elf(const char* path)
             continue;
         }
         uint8_t* const dst = vm + (uint32_t)p_vaddr;
-        /* v264: stream each PT_LOAD straight from the file into guest memory
-         * instead of buffering the whole EBOOT and copying it a second time. */
+        /* Stream each PT_LOAD through a 64 KiB staging buffer and copy into
+         * guest memory in user space. On Windows/Wine, vm_base uses MEM_RESERVE
+         * + VEH demand-commit; passing dst straight to fread/NtReadFile fails
+         * because kernel reads do not invoke user-mode VEH on uncommitted pages. */
         if (p_filesz) {
-            if (fseek(f, (long)p_offset, SEEK_SET) != 0 ||
-                fread(dst, 1, (size_t)p_filesz, f) != (size_t)p_filesz) {
+            if (fseek(f, (long)p_offset, SEEK_SET) != 0) {
+                fprintf(stderr, "[ppu] segment %u seek failed at 0x%llX+0x%llX, skipped\n",
+                        i, (unsigned long long)p_offset, (unsigned long long)p_filesz);
+                continue;
+            }
+            const size_t kChunk = 65536;
+            uint8_t* stage = (uint8_t*)malloc(kChunk);
+            size_t rem = (size_t)p_filesz;
+            size_t off = 0;
+            int read_ok = (stage != NULL);
+            while (read_ok && rem > 0) {
+                const size_t n = rem < kChunk ? rem : kChunk;
+                if (fread(stage, 1, n, f) != n) {
+                    read_ok = 0;
+                    break;
+                }
+                memcpy(dst + off, stage, n);
+                off += n;
+                rem -= n;
+            }
+            free(stage);
+            if (!read_ok) {
                 fprintf(stderr, "[ppu] segment %u read failed at 0x%llX+0x%llX, skipped\n",
                         i, (unsigned long long)p_offset, (unsigned long long)p_filesz);
                 continue;

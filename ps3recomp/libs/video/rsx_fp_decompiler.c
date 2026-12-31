@@ -34,12 +34,15 @@
 
 #if defined(_MSC_VER)
 #define FP_COLD_NOINLINE __declspec(noinline)
+#define FP_NOINLINE __declspec(noinline)
 #define FP_FORCEINLINE static __forceinline
 #elif defined(__GNUC__) || defined(__clang__)
 #define FP_COLD_NOINLINE __attribute__((noinline, cold))
+#define FP_NOINLINE __attribute__((noinline))
 #define FP_FORCEINLINE static inline __attribute__((always_inline))
 #else
 #define FP_COLD_NOINLINE
+#define FP_NOINLINE
 #define FP_FORCEINLINE static inline
 #endif
 
@@ -1177,9 +1180,11 @@ FP_COLD_NOINLINE static int fp_format_float4_slow(char* dst, size_t cap,
                     (double)k[0], (double)k[1], (double)k[2], (double)k[3]);
 }
 
-/* snprintf-compatible "float4(%g,%g,%g,%g)" builder. */
-FP_FORCEINLINE int fp_format_float4_literal(char* dst, size_t cap,
-                                           const float* k)
+/* snprintf-compatible "float4(%g,%g,%g,%g)" builder. Outlined: only
+ * instructions with inline constants reach it, and one shared copy keeps the
+ * 42 KB decode loop's instruction footprint smaller. */
+FP_NOINLINE static int fp_format_float4_literal(char* dst, size_t cap,
+                                                const float* k)
 {
     if (cap < 96u)
         return fp_format_float4_slow(dst, cap, k);
@@ -1200,11 +1205,21 @@ FP_FORCEINLINE int fp_format_float4_literal(char* dst, size_t cap,
     return (int)(d - dst);
 }
 
-/* One pass over the program computes the structural hash and (when out is
- * non-NULL) fills the inline constant block at the same time, so literal
- * hashing does not rescan the whole program just to collect constants. */
+/* Small cache of inline constants filled during the structural hash scan.
+ * Programs with more constants than fit here fall back to a rescan in
+ * rsx_fp_literal_source_hash, so the public entry never puts the full 32 KiB
+ * rsx_fp_constant_block on the stack. */
+enum { FP_HASH_CONST_CACHE = 32 };
+typedef struct {
+    u32 values[FP_HASH_CONST_CACHE][4];
+    u32 count;
+    int overflow;
+} fp_hash_const_cache;
+
+/* One pass over the program computes the structural hash and optionally fills
+ * the small constant cache. */
 static u64 fp_structural_hash_scan(const u8* ucode, u32 max_bytes, u64 seed,
-                                   rsx_fp_constant_block* out)
+                                   fp_hash_const_cache* cache)
 {
     if (!ucode)
         return 0;
@@ -1215,25 +1230,30 @@ static u64 fp_structural_hash_scan(const u8* ucode, u32 max_bytes, u64 seed,
     u32 constant_count = 0;
     while (off + 32u <= max_bytes) {
         const fp_raw16 a = fp_read_raw16(ucode + off);
-        const fp_raw16 b = fp_read_raw16(ucode + off + 16);
         hash = fp_hash16_ptr(ucode + off, hash);
         instruction_count++;
-        off += 16u;
         if (FP_RAW_HAS_CONST(a)) {
             if (constant_count >= RSX_FP_MAX_INLINE_CONSTANTS)
                 return 0;
-            if (out) {
-                const fp_words16 cw = fp_words16_from_raw(&b);
-                u32* dst = out->values[constant_count];
-                dst[0] = cw.w0; dst[1] = cw.w1;
-                dst[2] = cw.w2; dst[3] = cw.w3;
+            if (cache) {
+                if (cache->count < FP_HASH_CONST_CACHE) {
+                    const fp_raw16 p = fp_read_raw16(ucode + off + 16);
+                    const fp_words16 cw = fp_words16_from_raw(&p);
+                    u32* dst = cache->values[cache->count++];
+                    dst[0] = cw.w0; dst[1] = cw.w1;
+                    dst[2] = cw.w2; dst[3] = cw.w3;
+                } else {
+                    cache->overflow = 1;
+                }
             }
             constant_count++;
-            off += 16u;
+            off += 32u;
             if (FP_RAW_END(a.lo)) goto fp_struct_done;
             continue;
         }
         if (FP_RAW_END(a.lo)) goto fp_struct_done;
+        off += 16u;
+        const fp_raw16 b = fp_read_raw16(ucode + off);
         hash = fp_hash16_ptr(ucode + off, hash);
         instruction_count++;
         off += 16u;
@@ -1241,12 +1261,16 @@ static u64 fp_structural_hash_scan(const u8* ucode, u32 max_bytes, u64 seed,
             if (off + 16u > max_bytes ||
                 constant_count >= RSX_FP_MAX_INLINE_CONSTANTS)
                 return 0;
-            if (out) {
-                const fp_raw16 c = fp_read_raw16(ucode + off);
-                const fp_words16 cw = fp_words16_from_raw(&c);
-                u32* dst = out->values[constant_count];
-                dst[0] = cw.w0; dst[1] = cw.w1;
-                dst[2] = cw.w2; dst[3] = cw.w3;
+            if (cache) {
+                if (cache->count < FP_HASH_CONST_CACHE) {
+                    const fp_raw16 p = fp_read_raw16(ucode + off);
+                    const fp_words16 cw = fp_words16_from_raw(&p);
+                    u32* dst = cache->values[cache->count++];
+                    dst[0] = cw.w0; dst[1] = cw.w1;
+                    dst[2] = cw.w2; dst[3] = cw.w3;
+                } else {
+                    cache->overflow = 1;
+                }
             }
             constant_count++;
             off += 16u;
@@ -1262,12 +1286,16 @@ static u64 fp_structural_hash_scan(const u8* ucode, u32 max_bytes, u64 seed,
             if (off + 16u > max_bytes ||
                 constant_count >= RSX_FP_MAX_INLINE_CONSTANTS)
                 return 0;
-            if (out) {
-                const fp_raw16 c = fp_read_raw16(ucode + off);
-                const fp_words16 cw = fp_words16_from_raw(&c);
-                u32* dst = out->values[constant_count];
-                dst[0] = cw.w0; dst[1] = cw.w1;
-                dst[2] = cw.w2; dst[3] = cw.w3;
+            if (cache) {
+                if (cache->count < FP_HASH_CONST_CACHE) {
+                    const fp_raw16 p = fp_read_raw16(ucode + off);
+                    const fp_words16 cw = fp_words16_from_raw(&p);
+                    u32* dst = cache->values[cache->count++];
+                    dst[0] = cw.w0; dst[1] = cw.w1;
+                    dst[2] = cw.w2; dst[3] = cw.w3;
+                } else {
+                    cache->overflow = 1;
+                }
             }
             constant_count++;
             off += 16u;
@@ -1276,19 +1304,6 @@ static u64 fp_structural_hash_scan(const u8* ucode, u32 max_bytes, u64 seed,
     }
     return 0;
 fp_struct_done:
-    if (out) {
-        out->count = constant_count;
-        /* Sanitize only after the scan is known to succeed, so malformed
-         * programs do not bump g_rsx_fp_nonfinite_constants early. */
-        for (u32 i = 0; i < constant_count; i++) {
-            fp_words16 cw;
-            cw.w0 = out->values[i][0]; cw.w1 = out->values[i][1];
-            cw.w2 = out->values[i][2]; cw.w3 = out->values[i][3];
-            cw = fp_sanitize_words16(cw);
-            out->values[i][0] = cw.w0; out->values[i][1] = cw.w1;
-            out->values[i][2] = cw.w2; out->values[i][3] = cw.w3;
-        }
-    }
     hash = fp_hash_bytes(&instruction_count, sizeof(instruction_count), hash);
     hash = fp_hash_bytes(&constant_count, sizeof(constant_count), hash);
     return hash;
@@ -1299,29 +1314,109 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
     return fp_structural_hash_scan(ucode, max_bytes, seed, NULL);
 }
 
+/* Format and hash one inline constant literal (sanitizing it in place first,
+ * in program order, so g_rsx_fp_nonfinite_constants counts exactly as the
+ * decompiler does). */
+static int fp_hash_literal_cw(fp_words16 cw, u64* hash)
+{
+    cw = fp_sanitize_words16(cw);
+    float value[4];
+    memcpy(&value[0], &cw.w0, 4);
+    memcpy(&value[1], &cw.w1, 4);
+    memcpy(&value[2], &cw.w2, 4);
+    memcpy(&value[3], &cw.w3, 4);
+    char literal[128];
+    const int length = fp_format_float4_literal(
+        literal, sizeof(literal), value);
+    if (length < 0 || (u32)length >= sizeof(literal))
+        return -1;
+    *hash = fp_hash_bytes(literal, (u32)length, *hash);
+    return 0;
+}
+
+static int fp_hash_literal_const(const fp_raw16* raw, u64* hash)
+{
+    return fp_hash_literal_cw(fp_words16_from_raw(raw), hash);
+}
+
+/* Fallback pass over a structurally valid program when the inline-constant
+ * cache overflowed: format and hash each constant literal in order. */
+static int fp_hash_inline_literals(const u8* ucode, u32 max_bytes, u64 seed,
+                                   u64* out_hash)
+{
+    u64 hash = seed;
+    u32 off = 0;
+    u32 constant_count = 0;
+    while (off + 32u <= max_bytes) {
+        const fp_raw16 a = fp_read_raw16(ucode + off);
+        const fp_raw16 b = fp_read_raw16(ucode + off + 16);
+        off += 16u;
+        if (FP_RAW_HAS_CONST(a)) {
+            if (constant_count >= RSX_FP_MAX_INLINE_CONSTANTS ||
+                fp_hash_literal_const(&b, &hash) != 0)
+                return -1;
+            constant_count++;
+            off += 16u;
+            if (FP_RAW_END(a.lo)) { *out_hash = hash; return 0; }
+            continue;
+        }
+        if (FP_RAW_END(a.lo)) { *out_hash = hash; return 0; }
+        off += 16u;
+        if (FP_RAW_HAS_CONST(b)) {
+            if (off + 16u > max_bytes ||
+                constant_count >= RSX_FP_MAX_INLINE_CONSTANTS)
+                return -1;
+            const fp_raw16 c = fp_read_raw16(ucode + off);
+            if (fp_hash_literal_const(&c, &hash) != 0)
+                return -1;
+            constant_count++;
+            off += 16u;
+        }
+        if (FP_RAW_END(b.lo)) { *out_hash = hash; return 0; }
+    }
+    while (off + 16u <= max_bytes) {
+        const fp_raw16 iw = fp_read_raw16(ucode + off);
+        off += 16u;
+        if (FP_RAW_HAS_CONST(iw)) {
+            if (off + 16u > max_bytes ||
+                constant_count >= RSX_FP_MAX_INLINE_CONSTANTS)
+                return -1;
+            const fp_raw16 c = fp_read_raw16(ucode + off);
+            if (fp_hash_literal_const(&c, &hash) != 0)
+                return -1;
+            constant_count++;
+            off += 16u;
+        }
+        if (FP_RAW_END(iw.lo)) { *out_hash = hash; return 0; }
+    }
+    return -1;
+}
+
 u64 rsx_fp_literal_source_hash(
     const u8* ucode, u32 max_bytes, u64 seed)
 {
-    rsx_fp_constant_block constants;
+    fp_hash_const_cache cache;
+    cache.count = 0;
+    cache.overflow = 0;
     const u64 structural =
-        fp_structural_hash_scan(ucode, max_bytes, seed, &constants);
+        fp_structural_hash_scan(ucode, max_bytes, seed, &cache);
     if (!structural)
         return 0;
     u64 hash = structural;
-    for (u32 slot = 0; slot < constants.count; ++slot) {
-        float value[4];
-        for (u32 component = 0; component < 4; ++component)
-            memcpy(
-                &value[component],
-                &constants.values[slot][component],
-                sizeof(value[component]));
-        char literal[128];
-        const int length = fp_format_float4_literal(
-            literal, sizeof(literal), value);
-        if (length < 0 || (u32)length >= sizeof(literal))
-            return 0;
-        hash = fp_hash_bytes(literal, (u32)length, hash);
+    if (!cache.overflow) {
+        for (u32 i = 0; i < cache.count; ++i) {
+            fp_words16 cw;
+            cw.w0 = cache.values[i][0];
+            cw.w1 = cache.values[i][1];
+            cw.w2 = cache.values[i][2];
+            cw.w3 = cache.values[i][3];
+            if (fp_hash_literal_cw(cw, &hash) != 0)
+                return 0;
+        }
+        return hash;
     }
+    if (fp_hash_inline_literals(ucode, max_bytes, structural, &hash) != 0)
+        return 0;
     return hash;
 }
 
@@ -1396,7 +1491,7 @@ FP_FORCEINLINE void out_bytes(Out* o, const char* s, u32 n)
     o->len = len + n;
 }
 
-/* Append one formatted source/operand expression from a fixed 200-byte
+/* Append one formatted source/operand expression from a fixed 96-byte
  * scratch buffer. Head/tail overlapping copies handle short lengths with one
  * or two unaligned moves and never read or write past the logical length, so
  * partial output on buffer overflow stays byte-identical as well. */
@@ -1407,7 +1502,7 @@ FP_FORCEINLINE void out_expr(Out* o, const char* s, u32 n)
         o->ok = 0; o->len = o->cap; return;
     }
     char* d = o->p + len;
-    if (n > 64u) {
+    if (n >= 16u) {
         u32 off = 0;
         do {
             memcpy(d + off, s + off, 16u);
@@ -1415,21 +1510,9 @@ FP_FORCEINLINE void out_expr(Out* o, const char* s, u32 n)
         } while (off + 16u <= n);
         if (off != n)
             memcpy(d + n - 16u, s + n - 16u, 16u);
-    } else if (n >= 8u && n <= 16u) {
+    } else if (n >= 8u) {
         memcpy(d, s, 8u);
         memcpy(d + n - 8u, s + n - 8u, 8u);
-    } else if (n > 16u && n <= 32u) {
-        memcpy(d, s, 16u);
-        memcpy(d + n - 16u, s + n - 16u, 16u);
-    } else if (n > 32u && n <= 48u) {
-        memcpy(d, s, 16u);
-        memcpy(d + 16u, s + 16u, 16u);
-        memcpy(d + n - 16u, s + n - 16u, 16u);
-    } else if (n > 48u && n <= 64u) {
-        memcpy(d, s, 16u);
-        memcpy(d + 16u, s + 16u, 16u);
-        memcpy(d + 32u, s + 32u, 16u);
-        memcpy(d + n - 16u, s + n - 16u, 16u);
     } else if (n >= 4u) {
         memcpy(d, s, 4u);
         memcpy(d + n - 4u, s + n - 4u, 4u);
@@ -1778,9 +1861,9 @@ static const char* input_expr_len(u32 input_src, u32* out_len)
 #undef FP_RETURN_INPUT_LITERAL
 
 /* Build the swizzled/negated/abs'd HLSL for one source directly into `buf`.
- * The longest expansion (the FACING expression or a truncated literal plus
- * wrapper) is well below the 200-byte scratch buffers callers provide.
- * Returns byte length written. */
+ * The longest expansion (a float4 literal or the FACING expression plus the
+ * negate/abs wrappers) is 76 bytes, well below the 96-byte scratch buffers
+ * callers provide. Returns byte length written. */
 FP_FORCEINLINE u32 fmt_src_fast(const Src* s, const char* input_text, u32 input_len,
                                const char* const_text, u32 const_len, char* buf)
 {
@@ -2097,8 +2180,10 @@ FP_COLD_NOINLINE static int fp_emit_tail_and_preamble(
     return 0;
 }
 
-FP_FORCEINLINE void out_cond_expr(Out* o, u32 w1, int is_uncond, int is_never,
-                                 u32 cc_read)
+/* Flow-control branch conditions are rare; keep this scratch-buffer helper
+ * out of the per-instruction decode frame and code stream. */
+FP_COLD_NOINLINE static void out_cond_expr(Out* o, u32 w1, int is_uncond,
+                                           int is_never, u32 cc_read)
 {
     if (is_uncond) { out_lit(o, "true"); return; }
     if (is_never)  { out_lit(o, "false"); return; }
@@ -2191,7 +2276,7 @@ static int rsx_fp_decompile_internal(
      * at (0 = none) and where it ends. See the branch case below. */
     enum { FP_MAX_BLOCKS = 32 };
     u32 blk_else[FP_MAX_BLOCKS], blk_end[FP_MAX_BLOCKS];
-    int blk_loop[FP_MAX_BLOCKS];
+    u8 blk_loop[FP_MAX_BLOCKS];
     int n_blk = 0, n_loop = 0, loops_open = 0;
 
     while (off + 16 <= max_bytes) {
@@ -2356,7 +2441,7 @@ static int rsx_fp_decompile_internal(
             ((src_mask & 4u) && t2 == FP_REG_TYPE_INPUT))
             input_text = input_expr_len(input_src, &input_len);
 
-        char k_buf[128];
+        char k_buf[96];
         const char* const_text = NULL;
         u32 const_len = 0;
         if (has_k &&
@@ -2380,7 +2465,7 @@ static int rsx_fp_decompile_internal(
             }
         }
 
-        char a[200], b[200], c[200];
+        char a[96], b[96], c[96];
         u32 alen = 0, blen = 0, clen = 0;
         if (src_mask & 1u)
             alen = fmt_src_fast(&s0, input_text, input_len,

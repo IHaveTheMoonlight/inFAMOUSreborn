@@ -155,7 +155,7 @@ VP_INLINE void out_bytes(Out* o, const char* s, u32 n)
     }
 }
 
-/* Append one formatted source/operand expression from a fixed 96-byte
+/* Append one formatted source/operand expression from a fixed 48-byte
  * scratch buffer. Head/tail overlapping copies handle short lengths with one
  * or two unaligned moves and never read or write past the logical length, so
  * partial output on buffer overflow stays byte-identical as well. */
@@ -163,17 +163,7 @@ VP_INLINE void out_expr(Out* o, const char* s, u32 n)
 {
     if (VP_UNLIKELY(o->len + n >= o->cap)) { o->overflow = 1; return; }
     char* d = o->p + o->len;
-    if (n >= 8u && n <= 16u) {
-        memcpy(d, s, 8u);
-        memcpy(d + n - 8u, s + n - 8u, 8u);
-    } else if (n > 16u && n <= 32u) {
-        memcpy(d, s, 16u);
-        memcpy(d + n - 16u, s + n - 16u, 16u);
-    } else if (n > 32u && n <= 48u) {
-        memcpy(d, s, 16u);
-        memcpy(d + 16u, s + 16u, 16u);
-        memcpy(d + n - 16u, s + n - 16u, 16u);
-    } else if (n > 48u) {
+    if (n >= 16u) {
         u32 off = 0;
         do {
             memcpy(d + off, s + off, 16u);
@@ -181,6 +171,9 @@ VP_INLINE void out_expr(Out* o, const char* s, u32 n)
         } while (off + 16u <= n);
         if (off != n)
             memcpy(d + n - 16u, s + n - 16u, 16u);
+    } else if (n >= 8u) {
+        memcpy(d, s, 8u);
+        memcpy(d + n - 8u, s + n - 8u, 8u);
     } else if (n >= 4u) {
         memcpy(d, s, 4u);
         memcpy(d + n - 4u, s + n - 4u, 4u);
@@ -520,14 +513,14 @@ VP_INLINE void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len
     emit_store_cc_slow(b, dst_prefix, prefix_len, idx, m, mlen, cc);
 }
 
-/* Build the FLOW comment into `b` and the state-machine branch snippet into
- * `term`, returning the snippet length. Outlined cold: flow programs are rare
- * and this keeps the hot instruction loop small. */
-VP_COLD_NOINLINE static u32 vp_emit_flow(Out* b, char* term, u32 term_cap,
-                                         u32 d0, u32 d2, u32 d3, u32 sca_op,
-                                         u32 cond, int cond_test, int instrs)
+/* Emit the FLOW comment into `b`. The state-machine branch snippet is emitted
+ * after the scalar ALU of the same instruction (see vp_emit_flow_term).
+ * Both halves are outlined cold: flow programs are rare and this keeps their
+ * scratch buffers out of the hot instruction loop's stack frame. */
+VP_COLD_NOINLINE static void vp_emit_flow_comment(
+    Out* b, u32 d0, u32 d2, u32 d3, u32 sca_op,
+    u32 cond, int cond_test, int instrs)
 {
-    Out ft = { term, term_cap, 0u, 0 };
     const u32 tgt = vp_branch_target(d0, d2, d3);
     out_lit(b, "    /* FLOW ");
     out_bytes(b, rsx_vp_sca_name(sca_op), vp_sca_name_len(sca_op));
@@ -545,6 +538,14 @@ VP_COLD_NOINLINE static u32 vp_emit_flow(Out* b, char* term, u32 term_cap,
     out_ch(b, SWZ[(d0 >> 4) & 3]);
     out_ch(b, SWZ[(d0 >> 2) & 3]);
     out_lit(b, " */\n");
+}
+
+VP_COLD_NOINLINE static void vp_emit_flow_term(
+    Out* b, u32 d0, u32 d2, u32 d3, u32 sca_op, u32 cond, int instrs)
+{
+    char term[256];
+    Out ft = { term, sizeof(term), 0u, 0 };
+    const u32 tgt = vp_branch_target(d0, d2, d3);
     /* The condition applies whether or not cond_test is set: every branch in
      * these programs has test=0 with a real cond. */
     char c[48];
@@ -592,7 +593,7 @@ VP_COLD_NOINLINE static u32 vp_emit_flow(Out* b, char* term, u32 term_cap,
         out_bytes(&ft, rsx_vp_sca_name(sca_op), vp_sca_name_len(sca_op));
         out_lit(&ft, " not modelled */\n");
     }
-    return ft.len;
+    out_bytes(b, term, ft.len);
 }
 
 /* Source-use masks indexed by opcode; bit7 = opcode makes analysis inexact.
@@ -961,7 +962,7 @@ vp_scan_done: ;
         int cond_test = (d0 >> 13) & 1;
         u32 cond = (d0 >> 10) & 7;
 
-        char A[96], B[96], C[96];
+        char A[48], B[48], C[48];
         u32 Alen = 0, Blen = 0, Clen = 0;
 
         u32 dst_tmp     = (d0 >> 15) & 0x3F;
@@ -1143,11 +1144,10 @@ vp_scan_done: ;
         /* Flow control has no write mask, so the ALU path below skips it
          * silently. Mark it, with the decoded target, so a dump shows where a
          * program branches. */
-        char flow_term[256];
-        u32 flow_len = 0;
+        int flow_sca = 0;
         if (VP_UNLIKELY(vp_is_flow(sca_op))) {
-            flow_len = vp_emit_flow(&b, flow_term, sizeof(flow_term),
-                                    d0, d2, d3, sca_op, cond, cond_test, instrs);
+            flow_sca = 1;
+            vp_emit_flow_comment(&b, d0, d2, d3, sca_op, cond, cond_test, instrs);
         }
         /* ---- scalar ALU (reads SRC2) ---- */
         if (sm && sca_op != 0x00) {
@@ -1213,8 +1213,8 @@ vp_scan_done: ;
             }
         }
 
-        if (has_flow && flow_len) {
-            out_bytes(&b, flow_term, flow_len);
+        if (has_flow && flow_sca) {
+            vp_emit_flow_term(&b, d0, d2, d3, sca_op, cond, instrs);
             out_lit(&b, "    }\n");
             block_open = 0;
         }

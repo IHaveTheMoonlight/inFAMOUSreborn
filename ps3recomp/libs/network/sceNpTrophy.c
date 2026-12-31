@@ -57,14 +57,17 @@ static inline int trophy_range_reserved(u32 ea, u32 len)
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
 static int s_trophy_trace = -1;
+static PPU_MEM_NOINLINE int trophy_trace_init_slow(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    TROPHY_STORE_RLX32(&s_trophy_trace, v);
+    return v;
+}
 static inline int trophy_trace_on(void)
 {
     int v = TROPHY_LOAD_RLX32(&s_trophy_trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        TROPHY_STORE_RLX32(&s_trophy_trace, v);
-    }
+    if (PPU_MEM_UNLIKELY(v < 0)) return trophy_trace_init_slow();
     return v;
 }
 
@@ -189,15 +192,18 @@ static void trophy_copy_cstr(char* dst, size_t cap, const char* src)
 
 static char* trophy_put_u64(char* dst, u64 v)
 {
-    char tmp[24];
-    size_t i = sizeof(tmp);
+    char* p = dst;
     do {
-        tmp[--i] = (char)('0' + (v % 10u));
+        *p++ = (char)('0' + (v % 10u));
         v /= 10u;
     } while (v != 0u);
-    size_t n = sizeof(tmp) - i;
-    memcpy(dst, tmp + i, n);
-    return dst + n;
+    char* end = p - 1;
+    while (dst < end) {
+        char t = *dst;
+        *dst++ = *end;
+        *end-- = t;
+    }
+    return p;
 }
 
 static PPU_MEM_NOINLINE void trophy_ensure_dir(void)
@@ -710,6 +716,14 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
     return CELL_OK;
 }
 
+static PPU_MEM_NOINLINE void trophy_write_unlock_state_slow(
+    u32 flags_ea, u32 count_ea, const u32* bits, u32 total)
+{
+    for (u32 w = 0; w < (SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32); w++)
+        vm_write32(flags_ea + w * 4u, bits[w]);
+    vm_write32(count_ea, total);
+}
+
 s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
                                     SceNpTrophyHandle handle,
                                     SceNpTrophyFlagArray* flags,
@@ -740,17 +754,16 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
         if (TROPHY_LIKELY((bits[0] | bits[1] | bits[2] | bits[3]) == 0u)) {
             memset(dst, 0, 16);
         } else {
-            u32 be[SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32];
-            for (u32 w = 0; w < (SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32); w++)
-                be[w] = ps3_bswap32(bits[w]);
-            memcpy(dst, be, sizeof(be));
+            for (u32 w = 0; w < (SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32); w++) {
+                u32 be = ps3_bswap32(bits[w]);
+                memcpy(dst + w * 4u, &be, 4);
+            }
         }
         u32 total_be = ps3_bswap32(ctx->total_trophies);
         memcpy(vm_ptr8(count_ea), &total_be, sizeof(total_be));
     } else {
-        for (u32 w = 0; w < (SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32); w++)
-            vm_write32(flags_ea + w * 4u, bits[w]);
-        vm_write32(count_ea, ctx->total_trophies);
+        trophy_write_unlock_state_slow(flags_ea, count_ea, bits,
+                                       ctx->total_trophies);
     }
     return CELL_OK;
 }

@@ -22,14 +22,17 @@
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
 static int s_np_trace = -1;
+static PPU_MEM_NOINLINE int np_trace_init_slow(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    NP_STORE_RLX32(&s_np_trace, v);
+    return v;
+}
 static inline int np_trace_on(void)
 {
     int v = NP_LOAD_RLX32(&s_np_trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        NP_STORE_RLX32(&s_np_trace, v);
-    }
+    if (PPU_MEM_UNLIKELY(v < 0)) return np_trace_init_slow();
     return v;
 }
 
@@ -260,6 +263,14 @@ s32 sceNpGetAccountAge(s32 userId, s32* age)
     return CELL_OK;
 }
 
+static inline int np_range_reserved(u32 ea, u32 len)
+{
+    if (ppu_mem_coh_line_direct_(ea)) return 1;
+    if (((ea & 0x7Fu) + len) > 0x80u)
+        return ppu_mem_coh_line_direct_(ea + (len - 1u));
+    return 0;
+}
+
 s32 sceNpGetMyLanguages(SceNpMyLanguages* langs)
 {
     if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
@@ -269,9 +280,17 @@ s32 sceNpGetMyLanguages(SceNpMyLanguages* langs)
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     u32 langs_ea = (u32)(uintptr_t)langs;
-    vm_write32(langs_ea + 0, SCE_NP_LANG_ENGLISH);
-    vm_write32(langs_ea + 4, 0);
-    vm_write32(langs_ea + 8, 0);
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         np_range_reserved(langs_ea, 12u))) {
+        vm_write32(langs_ea + 0, SCE_NP_LANG_ENGLISH);
+        vm_write32(langs_ea + 4, 0);
+        vm_write32(langs_ea + 8, 0);
+    } else {
+        u8* dst = vm_ptr8(langs_ea);
+        u32 lang_be = ps3_bswap32(SCE_NP_LANG_ENGLISH);
+        memcpy(dst, &lang_be, 4);
+        memset(dst + 4, 0, 8);
+    }
 
     if (PPU_MEM_UNLIKELY(np_trace_on()))
         np_trace_my_languages();

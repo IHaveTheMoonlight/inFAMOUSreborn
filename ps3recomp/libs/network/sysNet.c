@@ -103,14 +103,17 @@ typedef struct {
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
 static int s_sysnet_trace = -1;
+static PPU_MEM_NOINLINE int sysnet_trace_init_slow(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    SYSNET_STORE_RLX32(&s_sysnet_trace, v);
+    return v;
+}
 static inline int sysnet_trace_on(void)
 {
     int v = SYSNET_LOAD_RLX32(&s_sysnet_trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        SYSNET_STORE_RLX32(&s_sysnet_trace, v);
-    }
+    if (PPU_MEM_UNLIKELY(v < 0)) return sysnet_trace_init_slow();
     return v;
 }
 
@@ -134,7 +137,7 @@ static uint32_t scratch(uint32_t* ea, uint32_t size)
     return *ea;
 }
 
-static int32_t fail(int32_t err)
+static PPU_MEM_NOINLINE int32_t fail(int32_t err)
 {
     s_errno = err;
     if (s_errno_ea) vm_write32(s_errno_ea, (uint32_t)err);
@@ -366,15 +369,22 @@ static void sleep_ms(int ms)
 }
 
 /* MSG_DONTWAIT on a blocking socket. Winsock has no such flag, so both
- * platforms ask poll whether the call would block instead of passing it on. */
-static int would_block(const net_socket_slot* slot, int32_t flags, short ev)
+ * platforms ask poll whether the call would block instead of passing it on.
+ * The poll probe stays out of line so the common send/recv frame carries no
+ * stack pollfd; only the rare blocking+DONTWAIT case calls it. */
+static PPU_MEM_NOINLINE int would_block_poll(const net_socket_slot* slot, short ev)
 {
-    if (!(flags & SYS_NET_MSG_DONTWAIT) || slot->nonblocking) return 0;
     host_pollfd p;
     p.fd = slot->host_fd;
     p.events = ev;
     p.revents = 0;
     return host_poll(&p, 1, 0) == 0;
+}
+
+static inline int would_block(const net_socket_slot* slot, int32_t flags, short ev)
+{
+    if (!(flags & SYS_NET_MSG_DONTWAIT) || slot->nonblocking) return 0;
+    return would_block_poll(slot, ev);
 }
 
 static int set_nonblocking(host_socket_t fd, int on)
@@ -534,7 +544,11 @@ int32_t sys_net_bnet_send(int32_t s, const void* buf, uint32_t len, int32_t flag
     const net_socket_slot* slot = &s_sockets[s];
     if (would_block(slot, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
     int n = send(slot->host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0);
-    return n == HOST_SOCKET_ERROR ? host_fail() : n;
+    if (n == HOST_SOCKET_ERROR) {
+        host_fail();
+        return -1;
+    }
+    return n;
 }
 
 int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t flags,
@@ -549,7 +563,11 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
     if (would_block(slot, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
     int n = sendto(slot->host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0,
                    (struct sockaddr*)&a, sizeof(a));
-    return n == HOST_SOCKET_ERROR ? host_fail() : n;
+    if (n == HOST_SOCKET_ERROR) {
+        host_fail();
+        return -1;
+    }
+    return n;
 }
 
 int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
@@ -558,7 +576,11 @@ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
     const net_socket_slot* slot = &s_sockets[s];
     if (would_block(slot, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
     int n = recv(slot->host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
-    return n == HOST_SOCKET_ERROR ? host_fail() : n;
+    if (n == HOST_SOCKET_ERROR) {
+        host_fail();
+        return -1;
+    }
+    return n;
 }
 
 int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
@@ -573,7 +595,10 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
     memset(&a, 0, sizeof(a));
     int n = recvfrom(slot->host_fd, GUEST_PTR(EA(buf), char*), (int)len,
                      host_recv_flags(flags), (struct sockaddr*)&a, &alen);
-    if (n == HOST_SOCKET_ERROR) return host_fail();
+    if (n == HOST_SOCKET_ERROR) {
+        host_fail();
+        return -1;
+    }
     write_sockaddr(EA(from), EA(fromlen), &a);
     return n;
 }
@@ -771,7 +796,7 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
 int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms)
 {
     int32_t gfd[NET_POLL_MAX];
-    short gev[NET_POLL_MAX], grev[NET_POLL_MAX];
+    short revs[NET_POLL_MAX];   /* input events -> output revents */
     uint32_t base = EA(fds);
     if (PPU_MEM_UNLIKELY(nfds > NET_POLL_MAX)) return fail(SYS_NET_EINVAL);
     if (PPU_MEM_UNLIKELY(!base && nfds)) return fail(SYS_NET_EINVAL);
@@ -787,18 +812,18 @@ int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms
         memcpy(&raw_fd, src + i * 8u, 4);
         memcpy(&raw_ev, src + i * 8u + 4u, 2);
         gfd[i] = (int32_t)ps3_bswap32(raw_fd);
-        gev[i] = (short)ps3_bswap16(raw_ev);
+        revs[i] = (short)ps3_bswap16(raw_ev);
     }
-    int r = run_poll(gfd, gev, grev, (int)nfds, timeout_ms);
+    int r = run_poll(gfd, revs, revs, (int)nfds, timeout_ms);
     if (r < 0) return r;
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_reserved(base, nfds * 8u))) {
         for (uint32_t i = 0; i < nfds; i++)
-            vm_write16(base + i * 8u + 6u, (uint16_t)grev[i]);
+            vm_write16(base + i * 8u + 6u, (uint16_t)revs[i]);
     } else {
         uint8_t* dst = vm_ptr8(base);
         for (uint32_t i = 0; i < nfds; i++) {
-            uint16_t raw = ps3_bswap16((uint16_t)grev[i]);
+            uint16_t raw = ps3_bswap16((uint16_t)revs[i]);
             memcpy(dst + i * 8u + 6u, &raw, 2);
         }
     }
@@ -813,15 +838,21 @@ static inline int fdset_range_reserved(uint32_t ea)
     return 0;
 }
 
+static PPU_MEM_NOINLINE void write_fdset_slow(uint32_t ea, const uint32_t* words,
+                                              uint32_t nwords, int any_set)
+{
+    for (uint32_t w = 0; w < 32; w++) {
+        uint32_t v = (w < nwords && any_set && words) ? words[w] : 0u;
+        vm_write32(ea + w * 4, v);
+    }
+}
+
 static void write_fdset(uint32_t ea, const uint32_t* words, uint32_t nwords,
                         int any_set)
 {
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          fdset_range_reserved(ea))) {
-        for (uint32_t w = 0; w < 32; w++) {
-            uint32_t v = (w < nwords && any_set && words) ? words[w] : 0u;
-            vm_write32(ea + w * 4, v);
-        }
+        write_fdset_slow(ea, words, nwords, any_set);
         return;
     }
     uint8_t* dst = vm_ptr8(ea);
@@ -918,9 +949,8 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
     /* Rewrite the sets to hold only what is ready; the except set never is. */
     if (ex) write_fdset(ex, out_rd, nwords, 0);
     if (rd && rd == wr) {
-        uint32_t both[32];
-        for (uint32_t w = 0; w < nwords; w++) both[w] = out_rd[w] | out_wr[w];
-        write_fdset(rd, both, nwords, any_rd | any_wr);
+        for (uint32_t w = 0; w < nwords; w++) out_rd[w] |= out_wr[w];
+        write_fdset(rd, out_rd, nwords, any_rd | any_wr);
     } else {
         if (rd) write_fdset(rd, out_rd, nwords, any_rd);
         if (wr) write_fdset(wr, out_wr, nwords, any_wr);

@@ -49,27 +49,33 @@ static int s_netctl_initialized = 0;
  * their offline path (verified against LBP's working RPCS3 boot, where
  * GetState never reported a connection). PS3_NET_ONLINE=1 restores the old
  * fake-connected behaviour for online experiments. */
+static int s_netctl_online = -1;
+static PPU_MEM_NOINLINE int netctl_online_init_slow(void)
+{
+    int v = getenv("PS3_NET_ONLINE") ? 1 : 0;
+    NETCTL_STORE_RLX32(&s_netctl_online, v);
+    return v;
+}
 static inline int netctl_online(void)
 {
-    static int v = -1;
-    int cached = NETCTL_LOAD_RLX32(&v);
-    if (PPU_MEM_UNLIKELY(cached < 0)) {
-        cached = getenv("PS3_NET_ONLINE") ? 1 : 0;
-        NETCTL_STORE_RLX32(&v, cached);
-    }
+    int cached = NETCTL_LOAD_RLX32(&s_netctl_online);
+    if (PPU_MEM_UNLIKELY(cached < 0)) return netctl_online_init_slow();
     return cached;
 }
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
 static int s_netctl_trace = -1;
+static PPU_MEM_NOINLINE int netctl_trace_init_slow(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    NETCTL_STORE_RLX32(&s_netctl_trace, v);
+    return v;
+}
 static inline int netctl_trace_on(void)
 {
     int v = NETCTL_LOAD_RLX32(&s_netctl_trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        NETCTL_STORE_RLX32(&s_netctl_trace, v);
-    }
+    if (PPU_MEM_UNLIKELY(v < 0)) return netctl_trace_init_slow();
     return v;
 }
 
@@ -269,23 +275,23 @@ s32 cellNetCtlGetState(s32* state)
     if (PPU_MEM_UNLIKELY(!state))
         return CELL_NET_CTL_ERROR_INVALID_ADDR;
 
-    if (PPU_MEM_UNLIKELY(!netctl_online())) {
-        /* Offline: FAIL the query rather than report state=Disconnected.
-         * LBP's connect job (sub_F433C(0)) polls GetState forever until
-         * IPObtained and only exits on ret<0 -- and the working RPCS3 boot
-         * shows exactly one GetState call failing with NOT_INITIALIZED,
-         * after which the game proceeds offline. Still write a sane state
-         * for callers that ignore the return value. */
-        vm_write32((uint32_t)(uintptr_t)state, CELL_NET_CTL_STATE_Disconnected);
+    if (PPU_MEM_UNLIKELY(netctl_online())) {
+        vm_write32((uint32_t)(uintptr_t)state, CELL_NET_CTL_STATE_IPObtained);
         if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-            netctl_trace_get_state_offline();
-        return CELL_NET_CTL_ERROR_NOT_INITIALIZED;
+            netctl_trace_get_state_online();
+        return CELL_OK;
     }
 
-    vm_write32((uint32_t)(uintptr_t)state, CELL_NET_CTL_STATE_IPObtained);
+    /* Offline: FAIL the query rather than report state=Disconnected.
+     * LBP's connect job (sub_F433C(0)) polls GetState forever until
+     * IPObtained and only exits on ret<0 -- and the working RPCS3 boot
+     * shows exactly one GetState call failing with NOT_INITIALIZED,
+     * after which the game proceeds offline. Still write a sane state
+     * for callers that ignore the return value. */
+    vm_write32((uint32_t)(uintptr_t)state, CELL_NET_CTL_STATE_Disconnected);
     if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-        netctl_trace_get_state_online();
-    return CELL_OK;
+        netctl_trace_get_state_offline();
+    return CELL_NET_CTL_ERROR_NOT_INITIALIZED;
 }
 
 s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)

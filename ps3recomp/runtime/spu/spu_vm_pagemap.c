@@ -15,4 +15,13 @@
  * 128-byte lines): the bitmap is a hot read-mostly table shared by all SPU
  * workers (mfc_ea_range_committed / atomic fast paths); aligning it keeps the
  * 8 KB table from sharing its first/last cache line with unrelated globals. */
-_Alignas(128) unsigned char g_vm_page_bitmap[65536 / 8];
+/* Hidden visibility marks the table non-preemptible so the linker can relax
+ * PIC/GOT accesses to it in every same-image TU to direct RIP-relative loads
+ * (the same trick as the internal SPU fastjmp symbols). */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+#  define SPU_PAGEMAP_HIDDEN __attribute__((visibility("hidden")))
+#else
+#  define SPU_PAGEMAP_HIDDEN
+#endif
+_Alignas(128) SPU_PAGEMAP_HIDDEN unsigned char g_vm_page_bitmap[65536 / 8];
+#undef SPU_PAGEMAP_HIDDEN

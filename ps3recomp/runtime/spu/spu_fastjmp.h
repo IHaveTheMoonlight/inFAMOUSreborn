@@ -37,14 +37,17 @@ typedef struct spu_fjbuf { uint64_t q[32]; } spu_fjbuf;   /* 256 bytes (= MSVC x
 #  define SPU_HAVE_FASTJMP 0
 #endif
 
-#if SPU_HAVE_FASTJMP
 /* Internal runtime symbol: hidden visibility lets same-image callers use a
- * direct PC-relative call instead of a PLT/GOT stub in PIC builds. */
+ * direct PC-relative call instead of a PLT/GOT stub in PIC builds. Defined
+ * outside SPU_FASTJMP_DEFINE so every including TU gets the same declaration,
+ * and undefined again at the end of the header. */
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
 #  define SPU_FJ_HIDDEN __attribute__((visibility("hidden")))
 #else
 #  define SPU_FJ_HIDDEN
 #endif
+
+#if SPU_HAVE_FASTJMP
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -128,7 +131,7 @@ SPU_FJ_HIDDEN __attribute__((naked, noreturn, aligned(16))) SPU_FJ_ABI void spu_
         "jmpq  *%r11\n\t");
 }
 #undef SPU_FJ_MOVX
-#undef SPU_FJ_HIDDEN
 #endif /* SPU_FASTJMP_DEFINE */
 #endif /* SPU_HAVE_FASTJMP */
+#undef SPU_FJ_HIDDEN
 #endif /* SPU_FASTJMP_H */

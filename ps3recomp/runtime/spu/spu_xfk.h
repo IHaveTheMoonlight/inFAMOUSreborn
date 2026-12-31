@@ -14,7 +14,7 @@
 #  define SPU__XFK_INLINE static inline
 #endif
 
-#if defined(SPU__FSIMD) && SPU__FSIMD
+#if defined(SPU__FSIMD) && SPU__FSIMD && (defined(__SSE2__) || defined(_M_X64))
 /* Bitcasts are forced inline through the same memcpy idiom as spu__fld/spu__fst:
  * the compiler lowers them to register moves, never a stack copy or a call. */
 SPU__XFK_INLINE __m128 spu__xfk_ld(u128 a) { __m128 v; memcpy(&v, &a, sizeof v); return v; }
@@ -37,31 +37,45 @@ SPU__XFK_INLINE __m128 spu__xfk_clamp(__m128 v) { return spu__xfq(v); }
 #define spu_fms_k(a, b, c, m)  spu__xfk_st(_mm_fmsub_ps (SPU__XFKC(m, 0, spu__xfk_ld(a)), SPU__XFKC(m, 1, spu__xfk_ld(b)), SPU__XFKC(m, 2, spu__xfk_ld(c))))
 #define spu_fnms_k(a, b, c, m) spu__xfk_st(_mm_fnmadd_ps(SPU__XFKC(m, 0, spu__xfk_ld(a)), SPU__XFKC(m, 1, spu__xfk_ld(b)), SPU__XFKC(m, 2, spu__xfk_ld(c))))
 #else
-/* No hardware FMA: fall back to the helpers' exact fmaf path (operands all
- * clamped, which is the architectural SPU behaviour). */
-#define spu_fma_k(a, b, c, m)  spu_fma(a, b, c)
-#define spu_fms_k(a, b, c, m)  spu_fms(a, b, c)
-#define spu_fnms_k(a, b, c, m) spu_fnms(a, b, c)
+/* No hardware FMA: keep the mask semantics in the exact fmaf path instead of
+ * clamping every operand through spu_fma/spu_fms/spu_fnms. The bit tests are
+ * compile-time constants in lifted code, so unclamped operands cost nothing. */
+SPU__XFK_INLINE __m128 spu__xfk_clamp_m(unsigned m, int i, __m128 v)
+{
+#if defined(SPU_XFK_EXACT)
+    (void)m; (void)i;
+    return spu__xfk_clamp(v);
+#else
+    return (((m & (1u << i)) != 0u) ? spu__xfk_clamp(v) : v);
+#endif
+}
+SPU__XFK_INLINE u128 spu__xfk_scalar_fma(u128 a, u128 b, u128 c, unsigned m, int neg_b, int neg_c)
+{
+    const __m128 va = spu__xfk_clamp_m(m, 0, spu__xfk_ld(a));
+    const __m128 vb = spu__xfk_clamp_m(m, 1, spu__xfk_ld(b));
+    const __m128 vc = spu__xfk_clamp_m(m, 2, spu__xfk_ld(c));
+    u128 ra = spu__xfk_st(va), rb = spu__xfk_st(vb), rc = spu__xfk_st(vc), r;
+    for (int i = 0; i < 4; i++) {
+        const float fb = neg_b ? -rb._f32[i] : rb._f32[i];
+        const float fc = neg_c ? -rc._f32[i] : rc._f32[i];
+        r._f32[i] = fmaf(ra._f32[i], fb, fc);
+    }
+    return r;
+}
+#define spu_fma_k(a, b, c, m)  spu__xfk_scalar_fma((a), (b), (c), (m), 0, 0)
+#define spu_fms_k(a, b, c, m)  spu__xfk_scalar_fma((a), (b), (c), (m), 0, 1)
+#define spu_fnms_k(a, b, c, m) spu__xfk_scalar_fma((a), (b), (c), (m), 1, 0)
 #endif
 #elif defined(__aarch64__) && !defined(__AARCH64EB__) && \
       (defined(__ARM_NEON) || defined(__ARM_NEON__))
 /* ARM64 NEON path (the context/LS helpers already include arm_neon.h). The
- * clamp is the same exponent-255 -> max-finite substitution as spu_xf, and
- * the fused forms use NEON's single-rounding FMA in the same operand order
- * as the scalar helpers. */
+ * clamp is the helper's two integer mins (or runtime limits with
+ * SPU_XFLOAT_RUNTIME), exactly like the SSE4.1 path, and the fused forms use
+ * NEON's single-rounding FMA in the same operand order as the scalar helpers. */
 #include <arm_neon.h>
 SPU__XFK_INLINE float32x4_t spu__xfk_nld(u128 a) { float32x4_t v; memcpy(&v, &a, sizeof v); return v; }
 SPU__XFK_INLINE u128 spu__xfk_nst(float32x4_t v) { u128 r; memcpy(&r, &v, sizeof r); return r; }
-SPU__XFK_INLINE float32x4_t spu__xfk_nclamp(float32x4_t v)
-{
-    if (!spu__xfloat_on()) return v;
-    const uint32x4_t i = vreinterpretq_u32_f32(v);
-    const uint32x4_t e = vdupq_n_u32(0x7F800000u);
-    const uint32x4_t m = vceqq_u32(vandq_u32(i, e), e);
-    const uint32x4_t cl = vorrq_u32(vandq_u32(i, vdupq_n_u32(0x80000000u)),
-                                    vdupq_n_u32(0x7F7FFFFFu));
-    return vreinterpretq_f32_u32(vbslq_u32(m, cl, i));
-}
+SPU__XFK_INLINE float32x4_t spu__xfk_nclamp(float32x4_t v) { return spu__xfq(v); }
 #if defined(SPU_XFK_EXACT)
 #  define SPU__XFKC(m, i, v) spu__xfk_nclamp(v)
 #else

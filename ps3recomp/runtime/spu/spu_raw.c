@@ -26,6 +26,10 @@
  * instead of inventing a second one.
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
+#  define _POSIX_C_SOURCE 200809L   /* nanosleep in spu_intr.inc under strict -std=c11 */
+#endif
+
 #include "spu_raw.h"
 #include "spu_context.h"
 #include "spu_workload.h"
@@ -345,12 +349,17 @@ RAW_INLINE void publish_c(raw_spu* s, spu_context* c)
 {
     if (!c) return;
     uint8_t* const vm = vm_base;
-    be32_store_p(vm, s->base + SPU_RAW_STATUS, c->status);
+    /* Snapshot the fields once: the guest-window stores may alias anything as
+     * far as the compiler knows, so a second c->ch_out_mbox.count read would
+     * reload it from memory. */
+    const uint32_t status = c->status;
+    const uint32_t out_n  = c->ch_out_mbox.count;
+    const uint32_t in_n   = c->ch_in_mbox.count;
+    const uint32_t intr_n = c->ch_out_intr_mbox.count;
+    be32_store_p(vm, s->base + SPU_RAW_STATUS, status);
     be32_store_p(vm, s->base + SPU_RAW_MBOX_STATUS,
-                 MBOX_STATUS(c->ch_out_mbox.count,
-                             SPU_IN_MBOX_FREE(c->ch_in_mbox.count),
-                             c->ch_out_intr_mbox.count));
-    if (c->ch_out_mbox.count)
+                 MBOX_STATUS(out_n, SPU_IN_MBOX_FREE(in_n), intr_n));
+    if (out_n)
         be32_store_p(vm, s->base + SPU_RAW_OUT_MBOX, c->ch_out_mbox.value);
 }
 
@@ -636,30 +645,37 @@ RAW_NOINLINE void raw_store_sig_notify(raw_spu* s, uint32_t off, uint32_t val)
     spu_ch_wake(c);
 }
 
-RAW_INLINE void raw_store_exec(raw_spu* s, uint32_t off, uint32_t val)
+/* Dispatch a problem-state store. Takes the SPU index rather than a raw_spu*
+ * so no-op proxy config writes (LSA/EAH/EAL/Size_Tag/NPC share page 0x43 with
+ * only Class_CMD) never compute or touch the per-SPU record. A page-first test
+ * also beats the sparse switch: every side-effect register lives in one of
+ * four 4 KB pages, and proxy config writes take one page compare + one offset
+ * compare. */
+RAW_INLINE void raw_store_exec(uint32_t n, uint32_t off, uint32_t val)
 {
-    switch (off) {
-    case SPU_RAW_RUNCNTL:
-        if (val == RUNCNTL_RUN) raw_spu_start(s);
-        else if (s->ctx)        s->ctx->status = SPU_STATUS_STOPPED;
-        break;
-
-    case SPU_RAW_IN_MBOX:
-        raw_store_in_mbox(s, val);
-        break;
-
-    case SPU_RAW_SIG_NOTIFY1:
-    case SPU_RAW_SIG_NOTIFY2:
-        raw_store_sig_notify(s, off, val);
-        break;
-
-    case SPU_RAW_MFC_CLASS_CMD:
-        raw_store_mfc_cmd(s, val);
-        break;
-
-    default:
-        break;   /* NPC and the other proxy registers are read back from memory */
+    const uint32_t page = off & 0xFF000u;
+    if (__builtin_expect(page == 0x43000u, 1)) {
+        if (off == SPU_RAW_MFC_CLASS_CMD)
+            raw_store_mfc_cmd(&s_spu[n], val);
+        return;
     }
+    if (page == 0x44000u) {
+        if (off == SPU_RAW_IN_MBOX) {
+            raw_store_in_mbox(&s_spu[n], val);
+        } else if (off == SPU_RAW_RUNCNTL) {
+            raw_spu* const s = &s_spu[n];
+            if (val == RUNCNTL_RUN) raw_spu_start(s);
+            else if (s->ctx)        s->ctx->status = SPU_STATUS_STOPPED;
+        }
+        return;
+    }
+    if (page == 0x54000u) {
+        if (off == SPU_RAW_SIG_NOTIFY1)
+            raw_store_sig_notify(&s_spu[n], off, val);
+        return;
+    }
+    if (page == 0x5C000u && off == SPU_RAW_SIG_NOTIFY2)
+        raw_store_sig_notify(&s_spu[n], off, val);
 }
 
 /* SPU_RAW_DBG trace path, including lazy env parsing: kept completely out of
@@ -671,20 +687,21 @@ RAW_COLD void raw_store_traced(raw_spu* s, uint32_t off, uint32_t val, int width
     if (d < 0) d = raw_env_flag_slow(&s_raw_dbg, "SPU_RAW_DBG");
     if (d != 0)
         raw_trace_store((unsigned)(s - s_spu), off, val, width);
-    raw_store_exec(s, off, val);
+    raw_store_exec((uint32_t)(s - s_spu), off, val);
 }
 
 void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
 {
-    uint32_t off;
-    raw_spu* s = spu_for(ea, &off);
-    if (!s) return;
+    const uint32_t span_off = ea - SPU_RAW_BASE;
+    if (__builtin_expect(span_off >= SPU_RAW_SPAN, 0)) return;
+    const uint32_t off = span_off & (SPU_RAW_STRIDE - 1u);
+    const uint32_t n   = span_off >> 20;
 
     if (__builtin_expect(__atomic_load_n(&s_raw_dbg, __ATOMIC_RELAXED) != 0, 0)) {
-        raw_store_traced(s, off, val, width);
+        raw_store_traced(&s_spu[n], off, val, width);
         return;
     }
-    raw_store_exec(s, off, val);
+    raw_store_exec(n, off, val);
 }
 
 /* Out-of-line register cases: keeping QSTATUS/TAGSTATUS/STATUS/OUT_MBOX off

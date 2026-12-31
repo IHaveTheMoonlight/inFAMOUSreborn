@@ -145,18 +145,21 @@
 
 #if defined(_MSC_VER)
 #  define SYS_RSX_NOINLINE         __declspec(noinline)
+#  define SYS_RSX_COLD             __declspec(noinline)
 #  define SYS_RSX_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #  define SYS_RSX_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
 #  define SYS_RSX_LOAD_RLX_U32(p)    (*(const volatile uint32_t*)(p))
 #  define SYS_RSX_STORE_RLX_U32(p,v) (*(volatile uint32_t*)(p) = (uint32_t)(v))
 #elif defined(__clang__) || defined(__GNUC__)
 #  define SYS_RSX_NOINLINE         __attribute__((noinline))
+#  define SYS_RSX_COLD             __attribute__((noinline, cold))
 #  define SYS_RSX_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define SYS_RSX_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #  define SYS_RSX_LOAD_RLX_U32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define SYS_RSX_STORE_RLX_U32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #else
 #  define SYS_RSX_NOINLINE
+#  define SYS_RSX_COLD
 #  define SYS_RSX_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #  define SYS_RSX_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
 #  define SYS_RSX_LOAD_RLX_U32(p)    (*(const volatile uint32_t*)(p))
@@ -181,8 +184,8 @@ static inline int rsx_dbg_maybe(void)
     return SYS_RSX_LOAD_RLX32(&s_rsx_dbg) != 0;
 }
 
-static SYS_RSX_NOINLINE void rsx_log_memory_allocate(ppu_context* ctx,
-                                                      u32 size, u32 local)
+static SYS_RSX_COLD void rsx_log_memory_allocate(ppu_context* ctx,
+                                                 u32 size, u32 local)
 {
     if (!rsx_dbg()) return;
     fprintf(stderr, "[sys_rsx] memory_allocate(size=0x%X flags=0x%X) -> "
@@ -190,21 +193,21 @@ static SYS_RSX_NOINLINE void rsx_log_memory_allocate(ppu_context* ctx,
             size, (u32)ctx->gpr[6], local, RSX_MEM_HANDLE);
 }
 
-static SYS_RSX_NOINLINE void rsx_log_iomap(u32 io, u32 ea, u32 size)
+static SYS_RSX_COLD void rsx_log_iomap(u32 io, u32 ea, u32 size)
 {
     if (!rsx_dbg()) return;
     fprintf(stderr, "[sys_rsx] iomap io=0x%08X <- ea=0x%08X size=0x%X\n",
             io, ea, size);
 }
 
-static SYS_RSX_NOINLINE void rsx_log_fifo(u32 put, u32 get)
+static SYS_RSX_COLD void rsx_log_fifo(u32 put, u32 get)
 {
     if (!rsx_dbg()) return;
     fprintf(stderr, "[sys_rsx] FIFO put=0x%08X get=0x%08X\n", put, get);
 }
 
-static SYS_RSX_NOINLINE void rsx_log_unhandled_packet(u32 pkt, u64 a3,
-                                                       u64 a4, u64 a5)
+static SYS_RSX_COLD void rsx_log_unhandled_packet(u32 pkt, u64 a3,
+                                                  u64 a4, u64 a5)
 {
     fprintf(stderr, "[sys_rsx] context_attribute packet 0x%03X accepted "
                     "(not emulated) a3=0x%llX a4=0x%llX a5=0x%llX\n",
@@ -212,25 +215,25 @@ static SYS_RSX_NOINLINE void rsx_log_unhandled_packet(u32 pkt, u64 a3,
             (unsigned long long)a5);
 }
 
-static SYS_RSX_NOINLINE void rsx_log_device_map_missing(u64 dev)
+static SYS_RSX_COLD void rsx_log_device_map_missing(u64 dev)
 {
     if (!rsx_dbg()) return;
     fprintf(stderr, "[sys_rsx] device_map(dev=%llu) -> not present\n",
             (unsigned long long)dev);
 }
 
-static SYS_RSX_NOINLINE void rsx_log_device_map_ok(void)
+static SYS_RSX_COLD void rsx_log_device_map_ok(void)
 {
     if (!rsx_dbg()) return;
     fprintf(stderr, "[sys_rsx] device_map(dev=8) -> 0x%08X\n", RSX_DEVICE_EA);
 }
 
-static SYS_RSX_NOINLINE void rsx_log_isr_queue_fail(void)
+static SYS_RSX_COLD void rsx_log_isr_queue_fail(void)
 {
     fprintf(stderr, "[sys_rsx] could not create the gcm ISR event queue\n");
 }
 
-static SYS_RSX_NOINLINE void rsx_log_isr_queue_ok(uint32_t qid)
+static SYS_RSX_COLD void rsx_log_isr_queue_ok(uint32_t qid)
 {
     fprintf(stderr, "[sys_rsx] gcm ISR queue id=%u published at driver_info+0x12D0\n",
             qid);
@@ -265,7 +268,7 @@ static void rsx_zero_region(u32 ea, u32 size)
 
 /* Slow path for the driver info header when write-watch or PPU reservations
  * are active: each field goes through vm_write32 so those hooks see it. */
-static SYS_RSX_NOINLINE void rsx_driver_info_header_slow(u32 local_size)
+static SYS_RSX_COLD void rsx_driver_info_header_slow(u32 local_size)
 {
     vm_write32(RSX_DRIVER_INFO_EA + 0x00, RSX_DRIVER_VERSION);
     vm_write32(RSX_DRIVER_INFO_EA + 0x04, RSX_GPU_VERSION);
@@ -306,7 +309,7 @@ static int s_di_ready = 0;
 
 static void rsx_isr_queue_bringup(void);
 
-static void rsx_driver_info_init(u32 local_size)
+static SYS_RSX_NOINLINE void rsx_driver_info_init(u32 local_size)
 {
     if (s_di_ready) return;
     s_di_ready = 1;
@@ -328,7 +331,7 @@ static uint32_t s_isr_qid = 0;
 
 static unsigned long s_user_cmd_count = 0;
 
-static SYS_RSX_NOINLINE void rsx_log_user_cmd(unsigned long n, uint32_t arg)
+static SYS_RSX_COLD void rsx_log_user_cmd(unsigned long n, uint32_t arg)
 {
     uint32_t mask = vm_read32(RSX_DRIVER_INFO_EA + RSX_DI_HANDLERS);
     fprintf(stderr, "[usercmd] #%lu arg=0x%08X handlers=0x%X qid=%u\n",
@@ -340,11 +343,11 @@ static SYS_RSX_NOINLINE void rsx_log_user_cmd(unsigned long n, uint32_t arg)
  * exactly as rsx::thread::send_event does. Sending an unmasked event is not
  * merely wasteful: gcm's ISR dispatches on the flag bits, so a bit it never
  * asked for reaches a handler slot it never filled in. */
-static inline void rsx_send_event(uint64_t flags)
+static inline void rsx_send_event_at(uint32_t di, uint64_t flags)
 {
     uint32_t qid = SYS_RSX_LOAD_RLX_U32(&s_isr_qid);
     if (!qid) return;
-    uint32_t mask = vm_read32(RSX_DRIVER_INFO_EA + RSX_DI_HANDLERS);
+    uint32_t mask = vm_read32(di + RSX_DI_HANDLERS);
     flags &= (uint64_t)mask;
     if (!flags) return;
     sys_event_queue_push_by_id(qid, 0, 0, flags, 0);
@@ -352,12 +355,22 @@ static inline void rsx_send_event(uint64_t flags)
 
 /* Periodic diagnostic arm of rsx_raise_user_cmd. Keeping it out of line lets
  * the hot path skip both the printf spill frame and the register saves. */
-static SYS_RSX_NOINLINE void rsx_raise_user_cmd_logged(uint32_t arg,
-                                                        unsigned long n)
+static SYS_RSX_COLD void rsx_raise_user_cmd_logged(uint32_t arg,
+                                                   unsigned long n)
 {
+    const u32 di = RSX_DRIVER_INFO_EA;
     rsx_log_user_cmd(n, arg);
-    vm_write32(RSX_DRIVER_INFO_EA + RSX_DI_USER_CMD_PARAM, arg);
-    rsx_send_event(SYS_RSX_EVENT_USER_CMD);
+    vm_write32(di + RSX_DI_USER_CMD_PARAM, arg);
+    rsx_send_event_at(di, SYS_RSX_EVENT_USER_CMD);
+}
+
+/* Slow write-watch/reservation/coherence arm of rsx_raise_user_cmd. Doing the
+ * store and the event post here lets the hot path tail-call it without a stack
+ * frame or live register spills. */
+static SYS_RSX_COLD void rsx_raise_user_cmd_slow(uint32_t arg, u32 di)
+{
+    vm_write32(di + RSX_DI_USER_CMD_PARAM, arg);
+    rsx_send_event_at(di, SYS_RSX_EVENT_USER_CMD);
 }
 
 /* The RSX raises this when the FIFO executes GCM_SET_USER_COMMAND (method
@@ -382,8 +395,16 @@ void rsx_raise_user_cmd(uint32_t arg)
         rsx_raise_user_cmd_logged(arg, n);
         return;
     }
-    vm_write32(RSX_DRIVER_INFO_EA + RSX_DI_USER_CMD_PARAM, arg);
-    rsx_send_event(SYS_RSX_EVENT_USER_CMD);
+    const u32 di = RSX_DRIVER_INFO_EA;
+    const u32 param_ea = di + RSX_DI_USER_CMD_PARAM;
+    if (SYS_RSX_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(param_ea))) {
+        rsx_raise_user_cmd_slow(arg, di);
+        return;
+    }
+    const u32 raw = ps3_bswap32(arg);
+    memcpy(vm_ptr8(param_ea), &raw, sizeof(raw));
+    rsx_send_event_at(di, SYS_RSX_EVENT_USER_CMD);
 }
 
 static void rsx_isr_queue_bringup(void)
@@ -481,7 +502,7 @@ static int64_t sc_rsx_context_free(ppu_context* ctx) { (void)ctx; return CELL_OK
 /* 672: sys_rsx_context_iomap(u32 ctx, u32 io, u32 ea, u32 size, u64 flags)
  * Arg order taken from the wrapper: cellGcmMapEaIoAddress(ea, io, size) loads
  * r30=r28=ea, r29=io, r31=size and passes r4=r29(io), r5=r28(ea), r6=r31. */
-static SYS_RSX_NOINLINE int64_t rsx_context_iomap_dbg(ppu_context* ctx)
+static SYS_RSX_COLD int64_t rsx_context_iomap_dbg(ppu_context* ctx)
 {
     const u32 io = (u32)ctx->gpr[4];
     const u32 ea = (u32)ctx->gpr[5];
@@ -518,8 +539,8 @@ static u64 s_attr_seen_bits[16];
 static u32 s_attr_seen_hi[32];
 static int s_attr_seen_n = 0, s_attr_seen_hi_n = 0;
 
-static SYS_RSX_NOINLINE int64_t rsx_context_attribute_other(ppu_context* ctx,
-                                                             u32 pkt)
+static SYS_RSX_COLD int64_t rsx_context_attribute_other(ppu_context* ctx,
+                                                        u32 pkt)
 {
     const uint64_t a3 = ctx->gpr[5], a4 = ctx->gpr[6], a5 = ctx->gpr[7];
     if (SYS_RSX_UNLIKELY(s_attr_seen_n >= 32))
@@ -546,7 +567,7 @@ static SYS_RSX_NOINLINE int64_t rsx_context_attribute_other(ppu_context* ctx,
 
 /* Cold debug/log path of the FIFO packet. Doing both calls here keeps the
  * dispatcher free of callee-saved register spills on the hot path. */
-static SYS_RSX_NOINLINE int64_t rsx_context_attribute_fifo_dbg(ppu_context* ctx)
+static SYS_RSX_COLD int64_t rsx_context_attribute_fifo_dbg(ppu_context* ctx)
 {
     const u32 put = (u32)ctx->gpr[5], get = (u32)ctx->gpr[6];
     cellGcm_syscall_set_fifo(put, get);
@@ -566,7 +587,7 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
         return CELL_OK;
     }
 
-    if (pkt == 0x104u) {               /* display buffer set */
+    if (SYS_RSX_UNLIKELY(pkt == 0x104u)) { /* display buffer set */
         /* Packing read off cellGcmSetDisplayBuffer(id, offset, pitch, w, h):
          *   a3 = id & 0xFF
          *   a4 = (width << 32) | height
@@ -580,9 +601,11 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
     }
 
     /* Repeated accepted-but-unemulated ids skip the cold helper completely. */
-    if (pkt < 1024u &&
-        (s_attr_seen_bits[pkt >> 6] & (1ull << (pkt & 63u))))
+    if (SYS_RSX_LIKELY(pkt < 1024u) &&
+        SYS_RSX_LIKELY((s_attr_seen_bits[pkt >> 6] &
+                        (1ull << (pkt & 63u))) != 0)) {
         return CELL_OK;
+    }
     return rsx_context_attribute_other(ctx, pkt);
 }
 

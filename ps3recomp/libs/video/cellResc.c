@@ -18,12 +18,14 @@
 #  define RESC_LIKELY(x)   (x)
 #  define RESC_UNLIKELY(x) (x)
 #  define RESC_NOINLINE    __declspec(noinline)
+#  define RESC_NOINLINE_ONLY __declspec(noinline)
 #  define RESC_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #  define RESC_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
 #else
 #  define RESC_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define RESC_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#  define RESC_NOINLINE    __attribute__((noinline))
+#  define RESC_NOINLINE    __attribute__((noinline, cold))
+#  define RESC_NOINLINE_ONLY __attribute__((noinline))
 #  define RESC_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define RESC_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #endif
@@ -161,6 +163,87 @@ static RESC_NOINLINE void resc_log_exit(void)
     printf("[cellResc] Exit()\n");
 }
 
+/* Single-exit cold logging wrappers. Keeping the log (and its argument spills)
+ * behind one outlined tail call lets the hot API body stay a leaf function
+ * with no stack frame even with verbose logging enabled. */
+static RESC_NOINLINE s32 resc_set_src_logged(s32 index, s32 rc)
+{
+    resc_log_set_src(index);
+    if (rc == CELL_OK)
+        resc_log_set_src_detail(index, &s_src[index]);
+    return rc;
+}
+
+static RESC_NOINLINE s32 resc_create_interlace_table_logged(u32 tableLen,
+                                                             s32 depth,
+                                                             s32 rc)
+{
+    resc_log_interlace_table(tableLen, depth);
+    return rc;
+}
+
+/* Guest callback invocation (8 register args) is outlined so its outgoing
+ * argument area stays out of the flip hot paths. */
+static RESC_NOINLINE_ONLY void resc_invoke_guest_opd(u32 opd)
+{
+    ps3_invoke_guest(opd, 1, 0, 0, 0, 0, 0, 0, 0);
+}
+
+/* Fast guest stores that tail-call the existing vm_write slow path only when
+ * write-watch, reservations or SPU coherence actually need it. */
+static RESC_NOINLINE s32 resc_store32_slow_ok(u32 ea, u32 val)
+{
+    vm_write32(ea, val);
+    return CELL_OK;
+}
+
+static inline void resc_store32_direct(u32 ea, u32 val)
+{
+    const u32 raw = ps3_bswap32(val);
+    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+}
+
+static inline s32 resc_store32_ok(u32 ea, u32 val)
+{
+    if (RESC_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                      ppu_mem_coh_maybe_(ea)))
+        return resc_store32_slow_ok(ea, val);
+    resc_store32_direct(ea, val);
+    return CELL_OK;
+}
+
+static RESC_NOINLINE s32 resc_store64_slow_ok(u32 ea, u64 val)
+{
+    vm_write64(ea, val);
+    return CELL_OK;
+}
+
+static inline s32 resc_store64_ok(u32 ea, u64 val)
+{
+    if (RESC_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                      ppu_mem_coh_maybe_(ea)))
+        return resc_store64_slow_ok(ea, val);
+    const u64 raw = ps3_bswap64(val);
+    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+    return CELL_OK;
+}
+
+/* Out-of-line slow arm for the three independent buffer-size outputs: the
+ * common no-watch/no-reservation/no-coherence case stores all three directly
+ * without a stack frame. */
+static RESC_NOINLINE s32 resc_get_buffer_size_slow(u32* colorBufSize,
+                                                    u32* vertexBufSize,
+                                                    u32* fragmentBufSize)
+{
+    if (colorBufSize)
+        vm_write32((uint32_t)(uintptr_t)colorBufSize, 1920 * 1080 * 4);
+    if (vertexBufSize)
+        vm_write32((uint32_t)(uintptr_t)vertexBufSize, 64 * 1024);
+    if (fragmentBufSize)
+        vm_write32((uint32_t)(uintptr_t)fragmentBufSize, 256 * 1024);
+    return CELL_OK;
+}
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
@@ -218,8 +301,7 @@ s32 cellRescGetNumColorBuffers(u32 displayMode, u32 palTemporalMode, u32* numBuf
     u32 count = ((palTemporalMode - CELL_RESC_PAL_60_INTERPOLATE) <=
                  (CELL_RESC_PAL_60_INTERPOLATE_DROP_FLEXIBLE -
                   CELL_RESC_PAL_60_INTERPOLATE)) ? 6u : 2u;
-    vm_write32((uint32_t)(uintptr_t)numBufs, count);
-    return CELL_OK;
+    return resc_store32_ok((uint32_t)(uintptr_t)numBufs, count);
 }
 
 s32 cellRescGetBufferSize(u32* colorBufSize, u32* vertexBufSize, u32* fragmentBufSize)
@@ -227,13 +309,23 @@ s32 cellRescGetBufferSize(u32* colorBufSize, u32* vertexBufSize, u32* fragmentBu
     if (RESC_UNLIKELY(!s_initialized))
         return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
 
+    const u32 color_ea = colorBufSize ? (u32)(uintptr_t)colorBufSize : 0u;
+    const u32 vertex_ea = vertexBufSize ? (u32)(uintptr_t)vertexBufSize : 0u;
+    const u32 fragment_ea = fragmentBufSize ? (u32)(uintptr_t)fragmentBufSize : 0u;
+    if (RESC_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                      (colorBufSize && ppu_mem_coh_maybe_(color_ea)) ||
+                      (vertexBufSize && ppu_mem_coh_maybe_(vertex_ea)) ||
+                      (fragmentBufSize && ppu_mem_coh_maybe_(fragment_ea))))
+        return resc_get_buffer_size_slow(colorBufSize, vertexBufSize,
+                                         fragmentBufSize);
+
     /* Provide reasonable buffer sizes for state tracking */
     if (colorBufSize)
-        vm_write32((uint32_t)(uintptr_t)colorBufSize, 1920 * 1080 * 4); /* RGBA 1080p */
+        resc_store32_direct(color_ea, 1920 * 1080 * 4); /* RGBA 1080p */
     if (vertexBufSize)
-        vm_write32((uint32_t)(uintptr_t)vertexBufSize, 64 * 1024); /* 64KB vertex buffer */
+        resc_store32_direct(vertex_ea, 64 * 1024); /* 64KB vertex buffer */
     if (fragmentBufSize)
-        vm_write32((uint32_t)(uintptr_t)fragmentBufSize, 256 * 1024); /* 256KB fragment shader */
+        resc_store32_direct(fragment_ea, 256 * 1024); /* 256KB fragment shader */
 
     return CELL_OK;
 }
@@ -256,53 +348,53 @@ s32 cellRescSetBufferAddress(void* colorBuf, void* vertexBuf, void* fragmentBuf)
 
 s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
 {
-    if (RESC_UNLIKELY(resc_log_maybe()))
-        resc_log_set_src(index);
-
-    if (RESC_UNLIKELY(!s_initialized))
-        return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
-
-    if (RESC_UNLIKELY(!src || index < 0 || index >= 8))
-        return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
-
-    /* Decoded to host order: the guest struct is big-endian. Read the whole
-     * 16-byte struct as two words instead of four separate address
-     * translations, then write the host struct as two words as well. */
-    const u32 ea = (u32)(uintptr_t)src;
+    s32 rc;
+    if (RESC_UNLIKELY(!s_initialized)) {
+        rc = (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
+    } else if (RESC_UNLIKELY(!src || index < 0 || index >= 8)) {
+        rc = (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
+    } else {
+        /* Decoded to host order: the guest struct is big-endian. Read the whole
+         * 16-byte struct as two words instead of four separate address
+         * translations, then write the host struct as two words as well. */
+        const u32 ea = (u32)(uintptr_t)src;
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
     __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    u32 raw[4];
-    memcpy(raw, vm_ptr8(ea), sizeof(raw));
-    const u32 wh = ps3_bswap32(raw[2]);
-    const u32 fmt = ps3_bswap32(raw[0]);
-    const u32 pitch = ps3_bswap32(raw[1]);
-    const u32 offset = ps3_bswap32(raw[3]);
-    s_src[index].format = fmt;
-    s_src[index].pitch  = pitch;
-    s_src[index].width  = (u16)(wh >> 16);
-    s_src[index].height = (u16)(wh & 0xFFFFu);
-    s_src[index].offset = offset;
+        u32 raw[4];
+        memcpy(raw, vm_ptr8(ea), sizeof(raw));
+        const u32 wh = ps3_bswap32(raw[2]);
+        const u32 fmt = ps3_bswap32(raw[0]);
+        const u32 pitch = ps3_bswap32(raw[1]);
+        const u32 offset = ps3_bswap32(raw[3]);
+        s_src[index].format = fmt;
+        s_src[index].pitch  = pitch;
+        s_src[index].width  = (u16)(wh >> 16);
+        s_src[index].height = (u16)(wh & 0xFFFFu);
+        s_src[index].offset = offset;
 #else
-    u64 lo_raw, hi_raw;
-    memcpy(&lo_raw, vm_ptr8(ea), sizeof(lo_raw));
-    memcpy(&hi_raw, vm_ptr8(ea) + 8, sizeof(hi_raw));
-    /* Big-endian format||pitch word becomes (format << 32) | pitch after one
-     * bswap64; rotate halves into the little-endian host order pitch||format. */
-    const u64 lo_swapped = ps3_bswap64(lo_raw);
-    const u64 lo = (lo_swapped >> 32) | (lo_swapped << 32);
-    const u32 wh = ps3_bswap32((u32)hi_raw);
-    const u32 offset = ps3_bswap32((u32)(hi_raw >> 32));
-    /* Host struct is format, pitch, width, height, offset (4/4/2/2/4, no
-     * padding): compose two 64-bit words for the 16-byte destination. */
-    const u32 wh_host = (wh >> 16) | (wh << 16);
-    const u64 hi = (u64)wh_host | ((u64)offset << 32);
-    u8* dst = (u8*)&s_src[index];
-    memcpy(dst, &lo, sizeof(lo));
-    memcpy(dst + 8, &hi, sizeof(hi));
+        u64 lo_raw, hi_raw;
+        memcpy(&lo_raw, vm_ptr8(ea), sizeof(lo_raw));
+        memcpy(&hi_raw, vm_ptr8(ea) + 8, sizeof(hi_raw));
+        /* Big-endian format||pitch word becomes (format << 32) | pitch after one
+         * bswap64; rotate halves into the little-endian host order pitch||format. */
+        const u64 lo_swapped = ps3_bswap64(lo_raw);
+        const u64 lo = (lo_swapped >> 32) | (lo_swapped << 32);
+        const u32 wh = ps3_bswap32((u32)hi_raw);
+        const u32 offset = ps3_bswap32((u32)(hi_raw >> 32));
+        /* Host struct is format, pitch, width, height, offset (4/4/2/2/4, no
+         * padding): compose two 64-bit words for the 16-byte destination. */
+        const u32 wh_host = (wh >> 16) | (wh << 16);
+        const u64 hi = (u64)wh_host | ((u64)offset << 32);
+        u8* dst = (u8*)&s_src[index];
+        memcpy(dst, &lo, sizeof(lo));
+        memcpy(dst + 8, &hi, sizeof(hi));
 #endif
+        rc = CELL_OK;
+    }
+
     if (RESC_UNLIKELY(resc_log_maybe()))
-        resc_log_set_src_detail(index, &s_src[index]);
-    return CELL_OK;
+        return resc_set_src_logged(index, rc);
+    return rc;
 }
 
 s32 cellRescSetDsts(u32 displayMode, const CellRescDsts* dsts)
@@ -363,7 +455,7 @@ s32 cellRescSetConvertAndFlip(s32 index)
         resc_log_convert_and_flip(index, nbuf);
 
     if (RESC_UNLIKELY(s_flip_handler_opd))
-        ps3_invoke_guest(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+        resc_invoke_guest_opd(s_flip_handler_opd);
 
     return CELL_OK;
 }
@@ -389,8 +481,7 @@ s32 cellRescGetDisplayMode(u32* displayMode)
     if (RESC_UNLIKELY(!displayMode))
         return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
 
-    vm_write32((uint32_t)(uintptr_t)displayMode, s_display_mode);
-    return CELL_OK;
+    return resc_store32_ok((uint32_t)(uintptr_t)displayMode, s_display_mode);
 }
 
 s32 cellRescGetLastFlipTime(u64* time)
@@ -398,8 +489,7 @@ s32 cellRescGetLastFlipTime(u64* time)
     if (RESC_UNLIKELY(!time))
         return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
 
-    vm_write64((uint32_t)(uintptr_t)time, s_last_flip_time);
-    return CELL_OK;
+    return resc_store64_ok((uint32_t)(uintptr_t)time, s_last_flip_time);
 }
 
 void cellRescResetFlipStatus(void)
@@ -418,9 +508,9 @@ s32 cellRescGetFlipStatus(void)
         return RESC_LOAD_RLX32(&s_flip_status);
     s_last_flip_time++;
     if (RESC_UNLIKELY(s_flip_handler_opd))
-        ps3_invoke_guest(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+        resc_invoke_guest_opd(s_flip_handler_opd);
     if (RESC_UNLIKELY(s_vblank_handler_opd))
-        ps3_invoke_guest(s_vblank_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+        resc_invoke_guest_opd(s_vblank_handler_opd);
     return RESC_LOAD_RLX32(&s_flip_status);
 }
 
@@ -435,21 +525,21 @@ s32 cellRescSetPalInterpolateDropFlexRatio(float ratio)
 s32 cellRescCreateInterlaceTable(void* buf, float ea, u32 tableLen, s32 depth)
 {
     (void)ea;
-    (void)depth;
+
+    s32 rc = CELL_OK;
+    if (RESC_UNLIKELY(!buf)) {
+        rc = (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
+    } else {
+        /* Fill with simple linear interpolation weights (double reciprocal matches float div) */
+        float* table = (float*)buf;
+        const double inv = 1.0 / (double)(tableLen > 1 ? tableLen - 1 : 1);
+        for (u32 i = 0; i < tableLen; i++)
+            table[i] = (float)((double)i * inv);
+    }
 
     if (RESC_UNLIKELY(resc_log_maybe()))
-        resc_log_interlace_table(tableLen, depth);
-
-    if (RESC_UNLIKELY(!buf))
-        return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
-
-    /* Fill with simple linear interpolation weights (double reciprocal matches float div) */
-    float* table = (float*)buf;
-    const double inv = 1.0 / (double)(tableLen > 1 ? tableLen - 1 : 1);
-    for (u32 i = 0; i < tableLen; i++)
-        table[i] = (float)((double)i * inv);
-
-    return CELL_OK;
+        return resc_create_interlace_table_logged(tableLen, depth, rc);
+    return rc;
 }
 
 s32 cellRescAdjustAspectRatio(float horizontal, float vertical)

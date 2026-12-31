@@ -25,7 +25,7 @@
 #else
 #  define VOUT_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define VOUT_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#  define VOUT_NOINLINE    __attribute__((noinline))
+#  define VOUT_NOINLINE    __attribute__((noinline, cold))
 #  define VOUT_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define VOUT_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #  define VOUT_LOAD_RLX_U32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
@@ -318,7 +318,7 @@ s32 cellVideoOutConfigure(u32 videoOut, CellVideoOutConfiguration* config,
     VOUT_STORE_RLX_U32(&s_aspect, aspect);
 
     u32 pitch = ps3_bswap32(pitch_raw);
-    if (pitch == 0) {
+    if (VOUT_UNLIKELY(pitch == 0)) {
         u16 w, h;
         get_resolution_wh(resolutionId, &w, &h);
         pitch = (u32)w * 4;

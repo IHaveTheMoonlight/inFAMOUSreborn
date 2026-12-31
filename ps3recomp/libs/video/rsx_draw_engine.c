@@ -26,9 +26,11 @@
 #include <immintrin.h>
 #define RSX_DE_AVX2  1
 #define RSX_DE_SSE41 1
+#define RSX_DE_SSSE3 1
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
 #include <smmintrin.h>
 #define RSX_DE_SSE41 1
+#define RSX_DE_SSSE3 1
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -64,6 +66,57 @@ static inline u16 rsx_de_rd_be16(const u8* p)
 #else
     return (u16)((w >> 8) | (w << 8));
 #endif
+}
+
+/* Expand a contiguous big-endian index run into compact draw references.
+ * The SSSE3 path byte-swaps and interleaves `base_index` four references at
+ * a time; the scalar tail is the exact portable fallback. */
+static inline void eng_expand_refs_u32(const u8* p, rsx_vertex_ref* dst,
+                                       u32 count, u32 base_index)
+{
+    u32 i = 0;
+#ifdef RSX_DE_SSSE3
+    const __m128i bs = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+    const __m128i base = _mm_set1_epi32((int)base_index);
+    for (; i + 4u <= count; i += 4u) {
+        const __m128i v = _mm_shuffle_epi8(
+            _mm_loadu_si128((const __m128i*)(const void*)(p + (size_t)i * 4u)),
+            bs);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi32(v, base));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 2u),
+                         _mm_unpackhi_epi32(v, base));
+    }
+#endif
+    for (; i < count; i++) {
+        dst[i].vertex_id = rsx_de_rd_be32(p + (size_t)i * 4u);
+        dst[i].base_index = base_index;
+    }
+}
+
+static inline void eng_expand_refs_u16(const u8* p, rsx_vertex_ref* dst,
+                                       u32 count, u32 base_index)
+{
+    u32 i = 0;
+#ifdef RSX_DE_SSSE3
+    const __m128i bs = _mm_setr_epi8(
+        1, 0, -1, -1,  3, 2, -1, -1,  5, 4, -1, -1,  7, 6, -1, -1);
+    const __m128i base = _mm_set1_epi32((int)base_index);
+    for (; i + 4u <= count; i += 4u) {
+        const __m128i raw = _mm_loadl_epi64(
+            (const __m128i*)(const void*)(p + (size_t)i * 2u));
+        const __m128i v = _mm_shuffle_epi8(raw, bs);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi32(v, base));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 2u),
+                         _mm_unpackhi_epi32(v, base));
+    }
+#endif
+    for (; i < count; i++) {
+        dst[i].vertex_id = (u32)rsx_de_rd_be16(p + (size_t)i * 2u);
+        dst[i].base_index = base_index;
+    }
 }
 
 /* Guest memory and the RSX offset resolvers, declared the way every backend
@@ -475,6 +528,8 @@ u32 rsx_draw_engine_topology_index_count(u32 primitive, u32 source_refs,
     case RSX_PRIMITIVE_TRIANGLE_STRIP:
     case RSX_PRIMITIVE_TRIANGLE_FAN:
     case RSX_PRIMITIVE_POLYGON: {
+        if (!cut_count)
+            return source_refs >= 3u ? (source_refs - 2u) * 3u : 0u;
         u32 total = 0, begin = 0;
         for (u32 s = 0; s < segments; s++) {
             const u32 end = s < cut_count ? cuts[s] : source_refs;
@@ -487,6 +542,9 @@ u32 rsx_draw_engine_topology_index_count(u32 primitive, u32 source_refs,
     case RSX_PRIMITIVE_QUAD_STRIP: {
         /* Two vertices per quad after the first pair, so a segment of n
          * carries (n - 2) / 2 quads and an odd trailing vertex is dropped. */
+        if (!cut_count)
+            return source_refs >= 4u
+                ? ((source_refs - 2u) / 2u) * 6u : 0u;
         u32 total = 0, begin = 0;
         for (u32 s = 0; s < segments; s++) {
             const u32 end = s < cut_count ? cuts[s] : source_refs;
@@ -600,14 +658,40 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
             const u32 count = end > begin ? end - begin : 0;
             if (count < 3) { begin = end; continue; }
             if (!occurrence_to_unique) {
-                u32* out = indices + write;
-                u32 v = begin + 1u;
-                for (u32 i = 1; i + 1 < count; i++, out += 3, v++) {
+                const u32 tris = count - 2u;
+                u32 i = 0;
+#ifdef RSX_DE_AVX2
+                __m256i f0 = _mm256_add_epi32(
+                    _mm256_set1_epi32((int)begin),
+                    _mm256_setr_epi32(0, 1, 2, 0, 2, 3, 0, 3));
+                __m256i f1 = _mm256_add_epi32(
+                    _mm256_set1_epi32((int)begin),
+                    _mm256_setr_epi32(4, 0, 4, 5, 0, 5, 6, 0));
+                __m256i f2 = _mm256_add_epi32(
+                    _mm256_set1_epi32((int)begin),
+                    _mm256_setr_epi32(6, 7, 0, 7, 8, 0, 8, 9));
+                const __m256i s0 = _mm256_setr_epi32(0, 8, 8, 0, 8, 8, 0, 8);
+                const __m256i s1 = _mm256_setr_epi32(8, 0, 8, 8, 0, 8, 8, 0);
+                const __m256i s2 = _mm256_setr_epi32(8, 8, 0, 8, 8, 0, 8, 8);
+                for (; i + 8u <= tris; i += 8u) {
+                    u32* out = indices + write;
+                    _mm256_storeu_si256((__m256i*)(void*)out, f0);
+                    _mm256_storeu_si256((__m256i*)(void*)(out + 8u), f1);
+                    _mm256_storeu_si256((__m256i*)(void*)(out + 16u), f2);
+                    f0 = _mm256_add_epi32(f0, s0);
+                    f1 = _mm256_add_epi32(f1, s1);
+                    f2 = _mm256_add_epi32(f2, s2);
+                    write += 24u;
+                }
+#endif
+                for (; i < tris; i++) {
+                    u32* out = indices + write;
+                    const u32 v = begin + 1u + i;
                     out[0] = begin;
                     out[1] = v;
                     out[2] = v + 1u;
+                    write += 3u;
                 }
-                write += (count - 2u) * 3u;
             } else {
                 const u32* occ = occurrence_to_unique;
                 const u32 v0 = occ[begin];
@@ -630,23 +714,48 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
             const u32 count = end > begin ? end - begin : 0;
             if (count < 4) { begin = end; continue; }
             if (!occurrence_to_unique) {
-                u32* out = indices + write;
-                u32 b = begin;
-                for (u32 q = 0; q + 3 < count; q += 2, out += 6, b += 2) {
+                const u32 nquads = (count - 2u) / 2u;
+                u32 q = 0;
+#ifdef RSX_DE_AVX2
+                __m256i q0 = _mm256_add_epi32(
+                    _mm256_set1_epi32((int)begin),
+                    _mm256_setr_epi32(0, 1, 2, 1, 3, 2, 2, 3));
+                __m256i q1 = _mm256_add_epi32(
+                    _mm256_set1_epi32((int)begin),
+                    _mm256_setr_epi32(4, 3, 5, 4, 4, 5, 6, 5));
+                __m256i q2 = _mm256_add_epi32(
+                    _mm256_set1_epi32((int)begin),
+                    _mm256_setr_epi32(7, 6, 6, 7, 8, 7, 9, 8));
+                const __m256i step8 = _mm256_set1_epi32(8);
+                for (; q + 4u <= nquads; q += 4u) {
+                    u32* out = indices + write;
+                    _mm256_storeu_si256((__m256i*)(void*)out, q0);
+                    _mm256_storeu_si256((__m256i*)(void*)(out + 8u), q1);
+                    _mm256_storeu_si256((__m256i*)(void*)(out + 16u), q2);
+                    q0 = _mm256_add_epi32(q0, step8);
+                    q1 = _mm256_add_epi32(q1, step8);
+                    q2 = _mm256_add_epi32(q2, step8);
+                    write += 24u;
+                }
+#endif
+                for (; q < nquads; q++) {
+                    u32* out = indices + write;
+                    const u32 b = begin + q * 2u;
                     out[0] = b;      out[1] = b + 1u; out[2] = b + 2u;
                     out[3] = b + 1u; out[4] = b + 3u; out[5] = b + 2u;
+                    write += 6u;
                 }
-                write += ((count - 2u) / 2u) * 6u;
             } else {
                 const u32* occ = occurrence_to_unique;
-                u32* out = indices + write;
-                for (u32 q = 0; q + 3 < count; q += 2, out += 6) {
-                    const u32 b = begin + q;
+                const u32 nquads = (count - 2u) / 2u;
+                for (u32 q = 0; q < nquads; q++) {
+                    const u32 b = begin + q * 2u;
                     const u32 v0 = occ[b], v1 = occ[b + 1u], v2 = occ[b + 2u], v3 = occ[b + 3u];
+                    u32* out = indices + write;
                     out[0] = v0; out[1] = v1; out[2] = v2;
                     out[3] = v1; out[4] = v3; out[5] = v2;
+                    write += 6u;
                 }
-                write += ((count - 2u) / 2u) * 6u;
             }
             begin = end;
         }
@@ -1403,6 +1512,14 @@ static int dc_reserve_indices(u32 count)
     return 1;
 }
 
+/* Batch form of rsx_vertex_fetch_one (rsx_vertex_compact.c). Keeping the
+ * per-vertex loop inside the compact module lets the compiler hoist the plan
+ * fields across the whole reference list and drops one external call per
+ * vertex. */
+int rsx_vertex_fetch_batch(const rsx_vertex_fetch_plan* plan,
+                           const rsx_vertex_ref* refs, u32 count,
+                           u8* out, u32 stride);
+
 /* Turn this group's batches into a reference list, recording a CUT rather
  * than fetching a phantom vertex wherever the restart sentinel appears, then
  * collapse repeated references and fetch each unique vertex once.
@@ -1485,51 +1602,36 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
             if (RSX_DE_LIKELY(emitted == count)) {
                 /* No restart sentinel in this run: expand without any
                  * per-index restart check. */
-                if (ia.is_u32) {
-                    const u8* p = run;
-                    for (u32 i = 0; i < count; i++, p += 4) {
-                        dst[i].vertex_id = rsx_de_rd_be32(p);
-                        dst[i].base_index = base_index;
-                    }
-                } else {
-                    const u8* p = run;
-                    for (u32 i = 0; i < count; i++, p += 2) {
-                        dst[i].vertex_id = (u32)rsx_de_rd_be16(p);
-                        dst[i].base_index = base_index;
-                    }
-                }
+                if (ia.is_u32)
+                    eng_expand_refs_u32(run, dst, count, base_index);
+                else
+                    eng_expand_refs_u16(run, dst, count, base_index);
                 dc.n_refs = base_refs + count;
             } else {
                 /* Cut positions are absolute reference offsets: emit each
                  * non-restart span and step over its sentinel index. */
                 const u8* p = run;
                 u32 out = 0;
-                if (ia.is_u32) {
-                    for (u32 c = cut_base; c < dc.n_cuts; c++) {
-                        const u32 limit = dc.cuts[c] - base_refs;
-                        for (; out < limit; out++, p += 4) {
-                            dst[out].vertex_id = rsx_de_rd_be32(p);
-                            dst[out].base_index = base_index;
-                        }
-                        p += 4;
+                const u32 step = ia.is_u32 ? 4u : 2u;
+                for (u32 c = cut_base; c < dc.n_cuts; c++) {
+                    const u32 limit = dc.cuts[c] - base_refs;
+                    const u32 n = limit > out ? limit - out : 0u;
+                    if (n) {
+                        if (ia.is_u32)
+                            eng_expand_refs_u32(p, dst + out, n, base_index);
+                        else
+                            eng_expand_refs_u16(p, dst + out, n, base_index);
+                        p += (size_t)n * step;
+                        out = limit;
                     }
-                    for (; out < emitted; out++, p += 4) {
-                        dst[out].vertex_id = rsx_de_rd_be32(p);
-                        dst[out].base_index = base_index;
-                    }
-                } else {
-                    for (u32 c = cut_base; c < dc.n_cuts; c++) {
-                        const u32 limit = dc.cuts[c] - base_refs;
-                        for (; out < limit; out++, p += 2) {
-                            dst[out].vertex_id = (u32)rsx_de_rd_be16(p);
-                            dst[out].base_index = base_index;
-                        }
-                        p += 2;
-                    }
-                    for (; out < emitted; out++, p += 2) {
-                        dst[out].vertex_id = (u32)rsx_de_rd_be16(p);
-                        dst[out].base_index = base_index;
-                    }
+                    p += step;
+                }
+                const u32 n = emitted > out ? emitted - out : 0u;
+                if (n) {
+                    if (ia.is_u32)
+                        eng_expand_refs_u32(p, dst + out, n, base_index);
+                    else
+                        eng_expand_refs_u16(p, dst + out, n, base_index);
                 }
                 dc.n_refs = base_refs + emitted;
             }
@@ -1560,21 +1662,10 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
     const u32 stride = layout->stride;
     const u32 n_refs = dc.n_refs;
     const rsx_vertex_ref* refs = dc.refs;
-    if (stride) {
-        u8* dst = dc.verts;
-        for (u32 i = 0; i < n_refs; i++, dst += stride) {
-            if (!rsx_vertex_fetch_one(&dc.fetch_plan, &refs[i], dst)) {
-                dc.fetch_ok = 0;
-                return;
-            }
-        }
-    } else {
-        for (u32 i = 0; i < n_refs; i++) {
-            if (!rsx_vertex_fetch_one(&dc.fetch_plan, &refs[i], NULL)) {
-                dc.fetch_ok = 0;
-                return;
-            }
-        }
+    if (!rsx_vertex_fetch_batch(&dc.fetch_plan, refs, n_refs,
+                                stride ? dc.verts : NULL, stride)) {
+        dc.fetch_ok = 0;
+        return;
     }
     dc.n_verts = n_refs;
 }

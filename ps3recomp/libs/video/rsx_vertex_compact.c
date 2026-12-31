@@ -936,6 +936,14 @@ static inline int rsx_vertex_decode_element_core(
     switch (type) {
     case RSX_VTX_TYPE_FLOAT:
 #ifdef RSX_CMP_SSSE3
+        if (n == 2u) {
+            const __m128i bs32 = _mm_setr_epi8(
+                3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+            const __m128i v = _mm_shuffle_epi8(
+                _mm_loadl_epi64((const __m128i*)source), bs32);
+            _mm_storel_epi64((__m128i*)out, v);
+            return 1;
+        }
 #ifdef RSX_CMP_SSE41
         if (n == 3u) {
             const __m128i bs32 = _mm_setr_epi8(
@@ -960,6 +968,16 @@ static inline int rsx_vertex_decode_element_core(
                 1, 0, -1, -1,  3, 2, -1, -1,  5, 4, -1, -1,  7, 6, -1, -1);
             const __m128i h = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)source), shuf);
             _mm_storeu_si128((__m128i*)out, rsx_cmp_half_lanes_to_f32(h));
+            return 1;
+        }
+        if (n == 2u) {
+            u32 lo4;
+            memcpy(&lo4, source, 4);
+            const __m128i shuf = _mm_setr_epi8(
+                1, 0, -1, -1,  3, 2, -1, -1,  -1, -1, -1, -1,  -1, -1, -1, -1);
+            const __m128i h = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)lo4), shuf);
+            const __m128i fv = rsx_cmp_half_lanes_to_f32(h);
+            _mm_storel_pi((__m64*)out, _mm_castsi128_ps(fv));
             return 1;
         }
         if (n == 3u) {
@@ -1021,6 +1039,15 @@ static inline int rsx_vertex_decode_element_core(
             _mm_storeu_ps(out, _mm_cvtepi32_ps(iv));
             return 1;
         }
+#ifdef RSX_CMP_SSE41
+        if (n == 3u) {
+            const u32 raw = (u32)source[0] | ((u32)source[1] << 8) |
+                            ((u32)source[2] << 16);
+            const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+            rsx_cmp_store_3f(out, _mm_cvtepi32_ps(iv));
+            return 1;
+        }
+#endif
 #endif
         rsx_compact_decode_uint8_generic(n, source, out);
         return 1;
@@ -1180,7 +1207,29 @@ void rsx_vertex_fetch_plan_prepare(
     u32 base_first = UINT_MAX;
     u32 base_last = 0;
     if (refs && count && !plan->inline_data && plan->guest_ptr) {
-        for (u32 i = 0; i < count; i++) {
+        u32 i = 0;
+        for (; i + 4u <= count; i += 4u) {
+            const u32 e0 =
+                (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
+            const u32 e1 =
+                (refs[i + 1u].vertex_id + refs[i + 1u].base_index) &
+                0x000FFFFFu;
+            const u32 e2 =
+                (refs[i + 2u].vertex_id + refs[i + 2u].base_index) &
+                0x000FFFFFu;
+            const u32 e3 =
+                (refs[i + 3u].vertex_id + refs[i + 3u].base_index) &
+                0x000FFFFFu;
+            const u32 lo01 = e0 < e1 ? e0 : e1;
+            const u32 lo23 = e2 < e3 ? e2 : e3;
+            const u32 lo = lo01 < lo23 ? lo01 : lo23;
+            const u32 hi01 = e0 > e1 ? e0 : e1;
+            const u32 hi23 = e2 > e3 ? e2 : e3;
+            const u32 hi = hi01 > hi23 ? hi01 : hi23;
+            if (lo < base_first) base_first = lo;
+            if (hi > base_last) base_last = hi;
+        }
+        for (; i < count; i++) {
             const u32 element =
                 (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
             if (element < base_first) base_first = element;
@@ -1297,11 +1346,9 @@ static RSX_CMP_NOINLINE int rsx_vertex_fetch_one_slow(
     return 1;
 }
 
-int rsx_vertex_fetch_one(
+RSX_CMP_ALWAYS_INLINE static inline int rsx_vertex_fetch_one_core(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* ref, u8* out)
 {
-    if (RSX_CMP_UNLIKELY(!plan || !ref || (!out && plan->layout.stride)))
-        return 0;
     const u32 count = plan->layout.count;
     const u32 base_element =
         (ref->vertex_id + ref->base_index) & 0x000FFFFFu;
@@ -1351,6 +1398,31 @@ int rsx_vertex_fetch_one(
                 return 0;
             memcpy(value, fetch->default_value, 16);
         }
+    }
+    return 1;
+}
+
+int rsx_vertex_fetch_one(
+    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* ref, u8* out)
+{
+    if (RSX_CMP_UNLIKELY(!plan || !ref || (!out && plan->layout.stride)))
+        return 0;
+    return rsx_vertex_fetch_one_core(plan, ref, out);
+}
+
+int rsx_vertex_fetch_batch(
+    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs,
+    u32 count, u8* out, u32 stride)
+{
+    if (RSX_CMP_UNLIKELY(!plan || (!refs && count) ||
+                         (!out && (stride || plan->layout.stride))))
+        return 0;
+    u8* dst = out;
+    for (u32 i = 0; i < count; i++) {
+        if (RSX_CMP_UNLIKELY(!rsx_vertex_fetch_one_core(
+                plan, &refs[i], dst)))
+            return 0;
+        if (stride) dst += stride;
     }
     return 1;
 }

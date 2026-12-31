@@ -540,6 +540,19 @@ static HTTP_NOINLINE const char* http_find_header_end(const char* buf, u32 len)
             }
             i += 61u;
         }
+        while (i + 32u <= limit) {
+            const __m256i v = _mm256_loadu_si256(
+                (const __m256i*)(buf + i));
+            const u32 cr = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(v, cr256));
+            const u32 lf = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(v, lf256));
+            const u32 pat = cr & (lf >> 1) & (cr >> 2) & (lf >> 3) &
+                            0x1FFFFFFFu;
+            if (pat)
+                return buf + i + http_ctz32(pat) + 4;
+            i += 29u;
+        }
     }
 #endif
 #if defined(HTTP_X86_SIMD)

@@ -355,23 +355,32 @@ s32 cellRescGetBufferSize(u32* colorBufSize, u32* vertexBufSize, u32* fragmentBu
     if (RESC_UNLIKELY(!s_initialized))
         return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
 
-    const u32 color_ea = colorBufSize ? (u32)(uintptr_t)colorBufSize : 0u;
-    const u32 vertex_ea = vertexBufSize ? (u32)(uintptr_t)vertexBufSize : 0u;
-    const u32 fragment_ea = fragmentBufSize ? (u32)(uintptr_t)fragmentBufSize : 0u;
-    if (RESC_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                      (colorBufSize && ppu_mem_coh_maybe_(color_ea)) ||
-                      (vertexBufSize && ppu_mem_coh_maybe_(vertex_ea)) ||
-                      (fragmentBufSize && ppu_mem_coh_maybe_(fragment_ea))))
+    const u32 color_ea = (u32)(uintptr_t)colorBufSize;
+    const u32 vertex_ea = (u32)(uintptr_t)vertexBufSize;
+    const u32 fragment_ea = (u32)(uintptr_t)fragmentBufSize;
+    if (RESC_UNLIKELY((color_ea | vertex_ea | fragment_ea) != 0u &&
+                      ((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                       (color_ea && ppu_mem_coh_maybe_(color_ea)) ||
+                       (vertex_ea && ppu_mem_coh_maybe_(vertex_ea)) ||
+                       (fragment_ea && ppu_mem_coh_maybe_(fragment_ea)))))
         return resc_get_buffer_size_slow(colorBufSize, vertexBufSize,
                                          fragmentBufSize);
 
-    /* Provide reasonable buffer sizes for state tracking */
-    if (colorBufSize)
-        resc_store32_direct(color_ea, 1920 * 1080 * 4); /* RGBA 1080p */
-    if (vertexBufSize)
-        resc_store32_direct(vertex_ea, 64 * 1024); /* 64KB vertex buffer */
-    if (fragmentBufSize)
-        resc_store32_direct(fragment_ea, 256 * 1024); /* 256KB fragment shader */
+    /* Provide reasonable buffer sizes for state tracking. Resolve vm_base once
+     * for all three stores instead of reloading it on each branch. */
+    u8* const base = vm_base;
+    if (color_ea) {
+        const u32 raw = ps3_bswap32(1920 * 1080 * 4); /* RGBA 1080p */
+        memcpy(base + color_ea, &raw, sizeof(raw));
+    }
+    if (vertex_ea) {
+        const u32 raw = ps3_bswap32(64 * 1024); /* 64KB vertex buffer */
+        memcpy(base + vertex_ea, &raw, sizeof(raw));
+    }
+    if (fragment_ea) {
+        const u32 raw = ps3_bswap32(256 * 1024); /* 256KB fragment shader */
+        memcpy(base + fragment_ea, &raw, sizeof(raw));
+    }
 
     return CELL_OK;
 }

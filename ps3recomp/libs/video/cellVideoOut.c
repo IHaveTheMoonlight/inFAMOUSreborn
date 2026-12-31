@@ -275,27 +275,18 @@ static VOUT_NOINLINE s32 vout_configure_logged(u32 videoOut,
 
 s32 cellVideoOutGetState(u32 videoOut, u32 deviceIndex, CellVideoOutState* state)
 {
+    s32 result;
     if (VOUT_UNLIKELY(!state)) {
-        const s32 err = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
-        if (VOUT_UNLIKELY(vout_log_maybe()))
-            return vout_log_state(videoOut, deviceIndex, err);
-        return err;
-    }
-
-    /* PRIMARY (0) and SECONDARY (1) are the only valid outputs. */
-    if (VOUT_UNLIKELY(videoOut > CELL_VIDEO_OUT_SECONDARY)) {
-        const s32 err = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
-        if (VOUT_UNLIKELY(vout_log_maybe()))
-            return vout_log_state(videoOut, deviceIndex, err);
-        return err;
-    }
-
-    u8* dst = vm_base + (uint32_t)(uintptr_t)state;
-    if (VOUT_LIKELY(videoOut == CELL_VIDEO_OUT_PRIMARY)) {
-        /* state=0 (ENABLED; PhyreEngine gates RT config on ENABLED), colorSpace=RGB;
-         * displayMode: resolutionId, scanMode=PROGRESSIVE, conversion=0, aspect=16:9,
-         * refreshRates=be16(0x0001) (59.94Hz flag). Pack both 8-byte halves so every
-         * compiler emits two wide guest stores instead of byte stores. */
+        result = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+    } else if (VOUT_LIKELY(videoOut == CELL_VIDEO_OUT_PRIMARY)) {
+        /* PRIMARY (0) is the default; SECONDARY (1) is the only other valid
+         * output. Test PRIMARY first so the common path is one compare.
+         * state=0 (ENABLED; PhyreEngine gates RT config on ENABLED),
+         * colorSpace=RGB; displayMode: resolutionId, scanMode=PROGRESSIVE,
+         * conversion=0, aspect=16:9, refreshRates=be16(0x0001) (59.94Hz flag).
+         * Pack both 8-byte halves so every compiler emits two wide guest
+         * stores instead of byte stores. */
+        u8* dst = vm_base + (uint32_t)(uintptr_t)state;
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
     __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         static const u8 hdr[8] = { 0, CELL_VIDEO_OUT_COLOR_SPACE_RGB, 0, 0, 0, 0, 0, 0 };
@@ -319,13 +310,18 @@ s32 cellVideoOutGetState(u32 videoOut, u32 deviceIndex, CellVideoOutState* state
         memcpy(dst + 0, &hdr, sizeof(hdr));
         memcpy(dst + 8, &dm, sizeof(dm));
 #endif
-    } else {
+        result = CELL_OK;
+    } else if (videoOut == CELL_VIDEO_OUT_SECONDARY) {
+        u8* dst = vm_base + (uint32_t)(uintptr_t)state;
         memset(dst, 0, sizeof(CellVideoOutState));
+        result = CELL_OK;
+    } else {
+        result = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
     }
 
     if (VOUT_UNLIKELY(vout_log_maybe()))
-        return vout_log_state(videoOut, deviceIndex, CELL_OK);
-    return CELL_OK;
+        return vout_log_state(videoOut, deviceIndex, result);
+    return result;
 }
 
 s32 cellVideoOutGetResolution(u32 resolutionId, CellVideoOutResolution* resolution)
@@ -364,83 +360,85 @@ s32 cellVideoOutGetConfiguration(u32 videoOut, CellVideoOutConfiguration* config
 {
     (void)option;
 
+    s32 result;
     if (VOUT_UNLIKELY(!config)) {
-        const s32 err = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
-        if (VOUT_UNLIKELY(vout_log_maybe()))
-            return vout_log_get_configuration(videoOut, err);
-        return err;
-    }
-
-    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY)) {
-        const s32 err = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
-        if (VOUT_UNLIKELY(vout_log_maybe()))
-            return vout_log_get_configuration(videoOut, err);
-        return err;
-    }
-
-    /* Guest config is 16 bytes: three u8 fields, nine zero reserved bytes, and
-     * a big-endian pitch. Pack into two words so it stores without a local
-     * aggregate/stack-protector frame. */
+        result = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+    } else if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY)) {
+        result = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+    } else {
+        /* Guest config is 16 bytes: three u8 fields, nine zero reserved bytes,
+         * and a big-endian pitch. Pack into two words so it stores without a
+         * local aggregate/stack-protector frame. */
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
     __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    const u64 lo = ((u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id) << 56)
-                 | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_color_format) << 48)
-                 | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_aspect) << 40);
-    const u64 hi = (u64)VOUT_LOAD_RLX_U32(&s_pitch);
+        const u64 lo = ((u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id) << 56)
+                     | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_color_format) << 48)
+                     | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_aspect) << 40);
+        const u64 hi = (u64)VOUT_LOAD_RLX_U32(&s_pitch);
 #else
-    const u64 lo = (u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id)
-                 | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_color_format) << 8)
-                 | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_aspect) << 16);
-    const u64 hi = (u64)ps3_bswap32(VOUT_LOAD_RLX_U32(&s_pitch)) << 32;
+        const u64 lo = (u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id)
+                     | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_color_format) << 8)
+                     | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_aspect) << 16);
+        const u64 hi = (u64)ps3_bswap32(VOUT_LOAD_RLX_U32(&s_pitch)) << 32;
 #endif
-    u8* dst = vm_base + (uint32_t)(uintptr_t)config;
-    memcpy(dst, &lo, sizeof(lo));
-    memcpy(dst + 8, &hi, sizeof(hi));
+        u8* dst = vm_base + (uint32_t)(uintptr_t)config;
+        memcpy(dst, &lo, sizeof(lo));
+        memcpy(dst + 8, &hi, sizeof(hi));
+        result = CELL_OK;
+    }
 
     if (VOUT_UNLIKELY(vout_log_maybe()))
-        return vout_log_get_configuration(videoOut, CELL_OK);
-    return CELL_OK;
+        return vout_log_get_configuration(videoOut, result);
+    return result;
 }
 
 s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
                                CellVideoOutDeviceInfo* info)
 {
+    s32 result;
     if (VOUT_UNLIKELY(!info)) {
-        const s32 err = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
-        if (VOUT_UNLIKELY(vout_log_maybe()))
-            return vout_log_device_info(videoOut, deviceIndex, err);
-        return err;
+        result = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+    } else if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY)) {
+        result = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+    } else {
+        /* Copy the fixed 268-byte guest device info in 16-byte chunks plus 8+4
+         * tails so both GCC and Clang inline the copy and keep the hot path a
+         * leaf (Clang otherwise emits a PLT memcpy call and a callee-saved
+         * spill). Four chunks per loop cut GCC's loop branch overhead while
+         * Clang still fully unrolls. */
+        u8* dst = vm_base + (uint32_t)(uintptr_t)info;
+        const u8* src = (const u8*)&s_default_device_info;
+        for (u32 off = 0; off < 256u; off += 64u) {
+            u64 lo, hi;
+            memcpy(&lo, src + off + 0, sizeof(lo));
+            memcpy(&hi, src + off + 8, sizeof(hi));
+            memcpy(dst + off + 0, &lo, sizeof(lo));
+            memcpy(dst + off + 8, &hi, sizeof(hi));
+            memcpy(&lo, src + off + 16, sizeof(lo));
+            memcpy(&hi, src + off + 24, sizeof(hi));
+            memcpy(dst + off + 16, &lo, sizeof(lo));
+            memcpy(dst + off + 24, &hi, sizeof(hi));
+            memcpy(&lo, src + off + 32, sizeof(lo));
+            memcpy(&hi, src + off + 40, sizeof(hi));
+            memcpy(dst + off + 32, &lo, sizeof(lo));
+            memcpy(dst + off + 40, &hi, sizeof(hi));
+            memcpy(&lo, src + off + 48, sizeof(lo));
+            memcpy(&hi, src + off + 56, sizeof(hi));
+            memcpy(dst + off + 48, &lo, sizeof(lo));
+            memcpy(dst + off + 56, &hi, sizeof(hi));
+        }
+        u64 tail8;
+        memcpy(&tail8, src + 256, sizeof(tail8));
+        memcpy(dst + 256, &tail8, sizeof(tail8));
+        u32 tail4;
+        memcpy(&tail4, src + 264, sizeof(tail4));
+        memcpy(dst + 264, &tail4, sizeof(tail4));
+        result = CELL_OK;
     }
-
-    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY)) {
-        const s32 err = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
-        if (VOUT_UNLIKELY(vout_log_maybe()))
-            return vout_log_device_info(videoOut, deviceIndex, err);
-        return err;
-    }
-
-    /* Copy the fixed 268-byte guest device info in 16-byte chunks plus 8+4
-     * tails so both GCC and Clang inline the copy and keep the hot path a leaf
-     * (Clang otherwise emits a PLT memcpy call and a callee-saved spill). */
-    u8* dst = vm_base + (uint32_t)(uintptr_t)info;
-    const u8* src = (const u8*)&s_default_device_info;
-    for (u32 off = 0; off < 256u; off += 16u) {
-        u64 lo, hi;
-        memcpy(&lo, src + off, sizeof(lo));
-        memcpy(&hi, src + off + 8, sizeof(hi));
-        memcpy(dst + off, &lo, sizeof(lo));
-        memcpy(dst + off + 8, &hi, sizeof(hi));
-    }
-    u64 tail8;
-    memcpy(&tail8, src + 256, sizeof(tail8));
-    memcpy(dst + 256, &tail8, sizeof(tail8));
-    u32 tail4;
-    memcpy(&tail4, src + 264, sizeof(tail4));
-    memcpy(dst + 264, &tail4, sizeof(tail4));
 
     if (VOUT_UNLIKELY(vout_log_maybe()))
-        return vout_log_device_info(videoOut, deviceIndex, CELL_OK);
-    return CELL_OK;
+        return vout_log_device_info(videoOut, deviceIndex, result);
+    return result;
 }
 
 s32 cellVideoOutGetNumberOfDevice(u32 videoOut)

@@ -190,16 +190,16 @@ static inline int rsx_dbg_maybe(void)
 /* Fast guest stores: callers gate on write-watch/reservation/coherence first
  * and route the slow arm out of line, so these stores never pull a slow-call
  * frame into the hot entry paths. */
-static inline void rsx_store32_direct(u32 ea, u32 val)
+static inline void rsx_store32_at(u8* base, u32 ea, u32 val)
 {
     const u32 raw = ps3_bswap32(val);
-    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+    memcpy(base + ea, &raw, sizeof(raw));
 }
 
-static inline void rsx_store64_direct(u32 ea, u64 val)
+static inline void rsx_store64_at(u8* base, u32 ea, u64 val)
 {
     const u64 raw = ps3_bswap64(val);
-    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+    memcpy(base + ea, &raw, sizeof(raw));
 }
 
 static SYS_RSX_COLD void rsx_log_memory_allocate(u32 size, u32 flags,
@@ -361,14 +361,22 @@ static SYS_RSX_COLD void rsx_log_user_cmd(unsigned long n, uint32_t arg)
  * exactly as rsx::thread::send_event does. Sending an unmasked event is not
  * merely wasteful: gcm's ISR dispatches on the flag bits, so a bit it never
  * asked for reaches a handler slot it never filled in. */
-static inline void rsx_send_event_at(uint32_t di, uint64_t flags)
+static inline void rsx_send_event_at_base(u8* base, uint32_t di,
+                                           uint64_t flags)
 {
     uint32_t qid = SYS_RSX_LOAD_RLX_U32(&s_isr_qid);
     if (!qid) return;
-    uint32_t mask = vm_read32(di + RSX_DI_HANDLERS);
+    uint32_t mask_raw;
+    memcpy(&mask_raw, base + (u32)(di + RSX_DI_HANDLERS), sizeof(mask_raw));
+    uint32_t mask = ps3_bswap32(mask_raw);
     flags &= (uint64_t)mask;
     if (!flags) return;
     sys_event_queue_push_by_id(qid, 0, 0, flags, 0);
+}
+
+static inline void rsx_send_event_at(uint32_t di, uint64_t flags)
+{
+    rsx_send_event_at_base(vm_base, di, flags);
 }
 
 /* Periodic diagnostic arm of rsx_raise_user_cmd. Keeping it out of line lets
@@ -420,9 +428,9 @@ void rsx_raise_user_cmd(uint32_t arg)
         rsx_raise_user_cmd_slow(arg, di);
         return;
     }
-    const u32 raw = ps3_bswap32(arg);
-    memcpy(vm_ptr8(param_ea), &raw, sizeof(raw));
-    rsx_send_event_at(di, SYS_RSX_EVENT_USER_CMD);
+    u8* const base = vm_base;
+    rsx_store32_at(base, param_ea, arg);
+    rsx_send_event_at_base(base, di, SYS_RSX_EVENT_USER_CMD);
 }
 
 static void rsx_isr_queue_bringup(void)
@@ -482,19 +490,20 @@ static int64_t sc_rsx_memory_allocate(ppu_context* ctx)
 
     const u32 h_ea    = (u32)ctx->gpr[3];
     const u32 addr_ea = (u32)ctx->gpr[4];
-    const u32 flags   = (u32)ctx->gpr[6];
 
     if (SYS_RSX_UNLIKELY((h_ea | addr_ea) != 0u &&
                          ((g_ww_hi | (u32)g_resv_store_active) != 0u ||
                           (h_ea && ppu_mem_coh_maybe_(h_ea)) ||
                           (addr_ea && ppu_mem_coh_maybe_(addr_ea)))))
-        return rsx_memory_allocate_slow(h_ea, addr_ea, local, size, flags);
+        return rsx_memory_allocate_slow(h_ea, addr_ea, local, size,
+                                        (u32)ctx->gpr[6]);
 
-    if (h_ea)    rsx_store32_direct(h_ea, RSX_MEM_HANDLE);
-    if (addr_ea) rsx_store64_direct(addr_ea, (uint64_t)local);
+    u8* const base = vm_base;
+    if (h_ea)    rsx_store32_at(base, h_ea, RSX_MEM_HANDLE);
+    if (addr_ea) rsx_store64_at(base, addr_ea, (uint64_t)local);
 
     if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
-        return rsx_memory_allocate_logged(size, flags, local);
+        return rsx_memory_allocate_logged(size, (u32)ctx->gpr[6], local);
     return CELL_OK;
 }
 
@@ -515,32 +524,76 @@ static SYS_RSX_NOINLINE int32_t rsx_dmactl_off(void)
     return SYS_RSX_LOAD_RLX32(&s_rsx_dmactl_off);
 }
 
-/* 670: sys_rsx_context_allocate(u32* ctx_id, u64* lpar_dma_control,
- *                               u64* lpar_driver_info, u64* lpar_reports,
- *                               u64 mem_handle, u64 system_mode) */
-static int64_t sc_rsx_context_allocate(ppu_context* ctx)
+/* context_allocate is bring-up, but it still runs four guest stores. Keep the
+ * coherence/watch/reservation probes in a leaf-ish helper so GCC does not
+ * tail-duplicate the four-store sequence across every combination of null
+ * output pointers, and let the hot path resolve vm_base once. */
+static SYS_RSX_NOINLINE int rsx_context_allocate_needs_slow(ppu_context* ctx)
 {
-    u32 id_ea  = (u32)ctx->gpr[3];
-    u32 dma_ea = (u32)ctx->gpr[4];
-    u32 di_ea  = (u32)ctx->gpr[5];
-    u32 rep_ea = (u32)ctx->gpr[6];
+    const u32 id_ea  = (u32)ctx->gpr[3];
+    const u32 dma_ea = (u32)ctx->gpr[4];
+    const u32 di_ea  = (u32)ctx->gpr[5];
+    const u32 rep_ea = (u32)ctx->gpr[6];
+    if ((id_ea | dma_ea | di_ea | rep_ea) == 0u)
+        return 0;
+    if (SYS_RSX_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u))
+        return 1;
+    return (id_ea && ppu_mem_coh_maybe_(id_ea)) ||
+           (dma_ea && ppu_mem_coh_maybe_(dma_ea)) ||
+           (di_ea && ppu_mem_coh_maybe_(di_ea)) ||
+           (rep_ea && ppu_mem_coh_maybe_(rep_ea));
+}
 
-    /* memory_allocate always runs first on this path, but do not depend on it. */
-    cellGcm_syscall_bringup(0);
-    rsx_driver_info_init(0x10000000u);   /* no-op if memory_allocate already ran */
-
+/* Slow arm of context_allocate: route every output through the full slow
+ * store hooks (write-watch, reservation break, SPU coherence) in order. */
+static SYS_RSX_COLD int64_t rsx_context_allocate_slow(ppu_context* ctx)
+{
     /* The driver reads put/get/ref at lpar_dma_control + 0x40, and the FIFO
      * walker reads them at cellGcm_control_guest_addr(). Line the two up here
      * and the driver's ordinary flushes drive the existing walker with no
      * further plumbing. SYS_RSX_DMACTL_OFF overrides the 0x40 if some other
      * firmware revision disagrees. */
     const u32 ctrl = cellGcm_control_guest_addr();
-    u32 dma_control = ctrl - (u32)rsx_dmactl_off();
+    const u32 dma_control = ctrl - (u32)rsx_dmactl_off();
+    const u32 id_ea  = (u32)ctx->gpr[3];
+    const u32 dma_ea = (u32)ctx->gpr[4];
+    const u32 di_ea  = (u32)ctx->gpr[5];
+    const u32 rep_ea = (u32)ctx->gpr[6];
 
-    if (id_ea)  vm_write32(id_ea, RSX_CONTEXT_ID);
-    if (dma_ea) vm_write64(dma_ea, (uint64_t)dma_control);
-    if (di_ea)  vm_write64(di_ea,  (uint64_t)RSX_DRIVER_INFO_EA);
-    if (rep_ea) vm_write64(rep_ea, (uint64_t)RSX_REPORTS_EA);
+    if (id_ea)  vm_write32_slow_(id_ea, RSX_CONTEXT_ID);
+    if (dma_ea) vm_write64_slow_(dma_ea, (uint64_t)dma_control);
+    if (di_ea)  vm_write64_slow_(di_ea,  (uint64_t)RSX_DRIVER_INFO_EA);
+    if (rep_ea) vm_write64_slow_(rep_ea, (uint64_t)RSX_REPORTS_EA);
+
+    rsx_log_context_allocate(dma_control, ctrl, ctx->gpr[8]);
+    return CELL_OK;
+}
+
+/* 670: sys_rsx_context_allocate(u32* ctx_id, u64* lpar_dma_control,
+ *                               u64* lpar_driver_info, u64* lpar_reports,
+ *                               u64 mem_handle, u64 system_mode) */
+static int64_t sc_rsx_context_allocate(ppu_context* ctx)
+{
+    /* memory_allocate always runs first on this path, but do not depend on it. */
+    cellGcm_syscall_bringup(0);
+    rsx_driver_info_init(0x10000000u);
+
+    if (SYS_RSX_UNLIKELY(rsx_context_allocate_needs_slow(ctx)))
+        return rsx_context_allocate_slow(ctx);
+
+    const u32 ctrl = cellGcm_control_guest_addr();
+    const u32 dma_control = ctrl - (u32)rsx_dmactl_off();
+
+    const u32 id_ea  = (u32)ctx->gpr[3];
+    const u32 dma_ea = (u32)ctx->gpr[4];
+    const u32 di_ea  = (u32)ctx->gpr[5];
+    const u32 rep_ea = (u32)ctx->gpr[6];
+
+    u8* const base = vm_base;
+    if (id_ea)  rsx_store32_at(base, id_ea, RSX_CONTEXT_ID);
+    if (dma_ea) rsx_store64_at(base, dma_ea, (uint64_t)dma_control);
+    if (di_ea)  rsx_store64_at(base, di_ea,  (uint64_t)RSX_DRIVER_INFO_EA);
+    if (rep_ea) rsx_store64_at(base, rep_ea, (uint64_t)RSX_REPORTS_EA);
 
     rsx_log_context_allocate(dma_control, ctrl, ctx->gpr[8]);
     return CELL_OK;
@@ -563,13 +616,10 @@ static SYS_RSX_COLD int64_t rsx_context_iomap_dbg(ppu_context* ctx)
 
 static int64_t sc_rsx_context_iomap(ppu_context* ctx)
 {
-    const u32 io   = (u32)ctx->gpr[4];
-    const u32 ea   = (u32)ctx->gpr[5];
-    const u32 size = (u32)ctx->gpr[6];
-
     if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
         return rsx_context_iomap_dbg(ctx);
-    cellGcm_syscall_iomap(ea, io, size);
+    cellGcm_syscall_iomap((u32)ctx->gpr[5], (u32)ctx->gpr[4],
+                          (u32)ctx->gpr[6]);
     return CELL_OK;
 }
 
@@ -700,8 +750,9 @@ static int64_t sc_rsx_device_map(ppu_context* ctx)
                           (b_ea && ppu_mem_coh_maybe_(b_ea)))))
         return rsx_device_map_slow(a_ea, b_ea);
 
-    if (a_ea) rsx_store64_direct(a_ea, (uint64_t)RSX_DEVICE_EA);
-    if (b_ea) rsx_store64_direct(b_ea, 0);
+    u8* const base = vm_base;
+    if (a_ea) rsx_store64_at(base, a_ea, (uint64_t)RSX_DEVICE_EA);
+    if (b_ea) rsx_store64_at(base, b_ea, 0);
 
     if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
         return rsx_device_map_logged_ok();

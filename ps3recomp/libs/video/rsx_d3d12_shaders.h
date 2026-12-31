@@ -23,28 +23,12 @@
  * -----------------------------------------------------------------------*/
 
 static const char s_vs_basic_hlsl[] =
-    "struct VSInput {\n"
-    "    float3 position : POSITION;\n"
-    "    float4 color    : COLOR;\n"
-    "};\n"
-    "struct VSOutput {\n"
-    "    float4 position : SV_POSITION;\n"
-    "    float4 color    : COLOR;\n"
-    "};\n"
-    "VSOutput main(VSInput input) {\n"
-    "    VSOutput output;\n"
-    "    output.position = float4(input.position, 1.0);\n"
-    "    output.color = input.color;\n"
-    "    return output;\n"
-    "}\n";
+    "struct VSInput{float3 position:POSITION;float4 color:COLOR;};struct VSOutput{float4 position:SV_"
+    "POSITION;float4 color:COLOR;};VSOutput main(VSInput input){VSOutput output;output.position=float"
+    "4(input.position,1.0);output.color=input.color;return output;}";
 
 static const char s_ps_basic_hlsl[] =
-    "struct PSInput {\n"
-    "    float4 color    : COLOR;\n"
-    "};\n"
-    "float4 main(PSInput input) : SV_TARGET {\n"
-    "    return input.color;\n"
-    "}\n";
+    "struct PSInput{float4 color:COLOR;};float4 main(PSInput input):SV_TARGET{return input.color;}";
 
 /* ---------------------------------------------------------------------------
  * Solid color fill shader (no vertex attributes needed)
@@ -56,17 +40,11 @@ static const char s_ps_basic_hlsl[] =
  * The bit tests select the -1 / 3 corner directly, avoiding int-to-float
  * conversion and multiply-add per axis. */
 static const char s_vs_solid_hlsl[] =
-    "float4 main(uint vertexID : SV_VertexID) : SV_POSITION {\n"
-    "    return float4(((vertexID & 1u) != 0u) ? 3.0 : -1.0, ((vertexID & 2u) != 0u) ? 3.0 : -1.0, 0.0, 1.0);\n"
-    "}\n";
+    "float4 main(uint vertexID:SV_VertexID):SV_POSITION{return float4(((vertexID&1u)!=0u)?3.0:-1.0,(("
+    "vertexID&2u)!=0u)?3.0:-1.0,0.0,1.0);}";
 
 static const char s_ps_solid_hlsl[] =
-    "cbuffer Constants : register(b0) {\n"
-    "    float4 fillColor;\n"
-    "};\n"
-    "float4 main() : SV_TARGET {\n"
-    "    return fillColor;\n"
-    "}\n";
+    "cbuffer Constants:register(b0){float4 fillColor;};float4 main():SV_TARGET{return fillColor;}";
 
 /* ---------------------------------------------------------------------------
  * Textured quad shader (for framebuffer display)
@@ -76,29 +54,12 @@ static const char s_ps_solid_hlsl[] =
  * -----------------------------------------------------------------------*/
 
 static const char s_vs_textured_hlsl[] =
-    "struct VSInput {\n"
-    "    float2 position : POSITION;\n"
-    "    float2 texcoord : TEXCOORD;\n"
-    "};\n"
-    "struct VSOutput {\n"
-    "    float4 position : SV_POSITION;\n"
-    "    float2 texcoord : TEXCOORD;\n"
-    "};\n"
-    "VSOutput main(VSInput input) {\n"
-    "    VSOutput output;\n"
-    "    output.position = float4(input.position, 0.0, 1.0);\n"
-    "    output.texcoord = input.texcoord;\n"
-    "    return output;\n"
-    "}\n";
+    "struct VSInput{float2 position:POSITION;float2 texcoord:TEXCOORD;};struct VSOutput{float4 positi"
+    "on:SV_POSITION;float2 texcoord:TEXCOORD;};VSOutput main(VSInput input){VSOutput output;output.po"
+    "sition=float4(input.position,0.0,1.0);output.texcoord=input.texcoord;return output;}";
 
 static const char s_ps_textured_hlsl[] =
-    "Texture2D    tex0 : register(t0);\n"
-    "SamplerState samp0 : register(s0);\n"
-    "struct PSInput {\n"
-    "    float2 texcoord : TEXCOORD;\n"
-    "};\n"
-    "float4 main(PSInput input) : SV_TARGET {\n"
-    "    return tex0.Sample(samp0, input.texcoord);\n"
-    "}\n";
+    "Texture2D tex0:register(t0);SamplerState samp0:register(s0);struct PSInput{float2 texcoord:TEXCO"
+    "ORD;};float4 main(PSInput input):SV_TARGET{return tex0.Sample(samp0,input.texcoord);}";
 
 #endif /* PS3RECOMP_RSX_D3D12_SHADERS_H */

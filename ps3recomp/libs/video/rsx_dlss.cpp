@@ -25,6 +25,9 @@
 #include <immintrin.h>
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
 #include <arm_neon.h>
 #endif
@@ -419,6 +422,13 @@ DLSS_INLINE int raw_eq64(const float* a, const float* b)
     const __m256 x1 = _mm256_xor_ps(_mm256_loadu_ps(a + 8), _mm256_loadu_ps(b + 8));
     const __m256i z = _mm256_castps_si256(_mm256_or_ps(x0, x1));
     return _mm256_testz_si256(z, z) != 0;
+#elif defined(__SSE4_1__)
+    const __m128 x0 = _mm_xor_ps(_mm_loadu_ps(a + 0), _mm_loadu_ps(b + 0));
+    const __m128 x1 = _mm_xor_ps(_mm_loadu_ps(a + 4), _mm_loadu_ps(b + 4));
+    const __m128 x2 = _mm_xor_ps(_mm_loadu_ps(a + 8), _mm_loadu_ps(b + 8));
+    const __m128 x3 = _mm_xor_ps(_mm_loadu_ps(a + 12), _mm_loadu_ps(b + 12));
+    const __m128i z = _mm_castps_si128(_mm_or_ps(_mm_or_ps(x0, x1), _mm_or_ps(x2, x3)));
+    return _mm_testz_si128(z, z) != 0;
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
     const __m128 x0 = _mm_xor_ps(_mm_loadu_ps(a + 0), _mm_loadu_ps(b + 0));
     const __m128 x1 = _mm_xor_ps(_mm_loadu_ps(a + 4), _mm_loadu_ps(b + 4));
@@ -444,20 +454,16 @@ DLSS_INLINE int raw_eq64(const float* a, const float* b)
             (load_u64(a + 12) ^ load_u64(b + 12)) | (load_u64(a + 14) ^ load_u64(b + 14))) == 0;
 #endif
 }
-/* Eight FNV-folded words in four independent lanes: the two rounds per lane run in
- * parallel, then mix64 gives the final avalanche for the low-bit table index. */
+/* Eight words in four independent lanes: one multiply round per lane, then
+ * mix64 gives the final avalanche for the low-bit table index. */
 DLSS_INLINE uint64_t hash_fnv8(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                                uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
 {
     const uint64_t seed = 1469598103934665603ULL, prime = 1099511628211ULL;
-    uint64_t h0 = (seed ^ a0) * prime;
-    uint64_t h1 = (seed ^ a1) * prime;
-    uint64_t h2 = (seed ^ a2) * prime;
-    uint64_t h3 = (seed ^ a3) * prime;
-    h0 = (h0 ^ a4) * prime;
-    h1 = (h1 ^ a5) * prime;
-    h2 = (h2 ^ a6) * prime;
-    h3 = (h3 ^ a7) * prime;
+    const uint64_t h0 = ((seed ^ a0) * prime) ^ rotl64(a1, 13);
+    const uint64_t h1 = ((seed ^ a2) * prime) ^ rotl64(a3, 29);
+    const uint64_t h2 = ((seed ^ a4) * prime) ^ rotl64(a5, 43);
+    const uint64_t h3 = ((seed ^ a6) * prime) ^ rotl64(a7, 59);
     return mix64((h0 + rotl64(h1, 23)) ^ (rotl64(h2, 41) + rotl64(h3, 59)));
 }
 inline uint64_t hash_cam64(const float* c263)
@@ -575,16 +581,6 @@ struct ObjTable {
             i = (i + 1u) & mask;
         }
     }
-    const ObjSlot* find(uint64_t key) const {
-        if (!mask) return nullptr;
-        size_t i = (size_t)key & mask;
-        for (;;) {
-            const ObjSlot& s = slots[i];
-            if (s.gen != gen) return nullptr;
-            if (s.key == key) return &s;
-            i = (i + 1u) & mask;
-        }
-    }
     void swap(ObjTable& o) {
         slots.swap(o.slots); std::swap(count, o.count);
         std::swap(mask, o.mask); std::swap(limit, o.limit); std::swap(gen, o.gen);
@@ -594,6 +590,16 @@ struct ObjTable {
         if (++gen == 0) { gen = 1; for (auto& s : slots) s.gen = 0; }
     }
 };
+DLSS_INLINE const ObjSlot* find_obj_slot(const ObjSlot* slots, size_t mask, uint32_t gen, uint64_t key)
+{
+    size_t i = (size_t)key & mask;
+    for (;;) {
+        const ObjSlot& s = slots[i];
+        if (s.gen != gen) return nullptr;
+        if (s.key == key) return &s;
+        i = (i + 1u) & mask;
+    }
+}
 ObjTable s_obj_cur, s_obj_prev;
 std::vector<float> s_obj_dx, s_obj_dy, s_obj_dz;
 int s_obj_prev_valid = 0;
@@ -608,10 +614,43 @@ void cam_note(const rsx_dlss_draw_info* di)
         if (DLSS_UNLIKELY(!s_cam_votes.touch(m)))
             s_cam_votes.add_slow(m, di->posscale[2], di->posoffset[2]);
     }
-    if ((cu8 & 0x0000000Fu) == 0x0000000Fu && c[259 * 4 + 3] == 1.0f) {  /* c256..c259 */
+    if ((cu8 & 0x0000000Fu) == 0x0000000Fu && float_bits(c[259 * 4 + 3]) == 0x3F800000u) {  /* c256..c259 */
         const uint64_t h = hash_obj60(c + 256 * 4, di->vs_hash, di->fp_addr, di->vcount);
         s_obj_cur.add(h, c[259 * 4 + 0], c[259 * 4 + 1], c[259 * 4 + 2]);
     }
+}
+
+/* Row-major 4x4 transpose (columns -> rows) for the camera matrix. */
+DLSS_INLINE void transpose4x4(float* dst, const float* src)
+{
+#if defined(__AVX2__) || defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+    const __m128 r0 = _mm_loadu_ps(src + 0);
+    const __m128 r1 = _mm_loadu_ps(src + 4);
+    const __m128 r2 = _mm_loadu_ps(src + 8);
+    const __m128 r3 = _mm_loadu_ps(src + 12);
+    const __m128 t0 = _mm_unpacklo_ps(r0, r1);
+    const __m128 t1 = _mm_unpackhi_ps(r0, r1);
+    const __m128 t2 = _mm_unpacklo_ps(r2, r3);
+    const __m128 t3 = _mm_unpackhi_ps(r2, r3);
+    _mm_storeu_ps(dst + 0, _mm_movelh_ps(t0, t2));
+    _mm_storeu_ps(dst + 4, _mm_movehl_ps(t2, t0));
+    _mm_storeu_ps(dst + 8, _mm_movelh_ps(t1, t3));
+    _mm_storeu_ps(dst + 12, _mm_movehl_ps(t3, t1));
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    const float32x4_t r0 = vld1q_f32(src + 0);
+    const float32x4_t r1 = vld1q_f32(src + 4);
+    const float32x4_t r2 = vld1q_f32(src + 8);
+    const float32x4_t r3 = vld1q_f32(src + 12);
+    const float32x4x2_t t0 = vtrnq_f32(r0, r1);
+    const float32x4x2_t t1 = vtrnq_f32(r2, r3);
+    vst1q_f32(dst + 0, vcombine_f32(vget_low_f32(t0.val[0]), vget_low_f32(t1.val[0])));
+    vst1q_f32(dst + 4, vcombine_f32(vget_low_f32(t0.val[1]), vget_low_f32(t1.val[1])));
+    vst1q_f32(dst + 8, vcombine_f32(vget_high_f32(t0.val[0]), vget_high_f32(t1.val[0])));
+    vst1q_f32(dst + 12, vcombine_f32(vget_high_f32(t0.val[1]), vget_high_f32(t1.val[1])));
+#else
+    for (int r = 0; r < 4; r++)
+        for (int k = 0; k < 4; k++) dst[r * 4 + k] = src[k * 4 + r];
+#endif
 }
 
 DLSS_NOINLINE DLSS_COLD void log_cam_finish(int cam_valid, int delta_valid, const float* delta,
@@ -635,22 +674,31 @@ DLSS_NOINLINE void cam_finish(Batch& b)
     }
     if (best && best->n >= 20 && best->n * 4 >= total) {
         /* columns c263..c266 -> row-major rows; z lane through the draw's viewport epilogue */
-        for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) b.cam[r * 4 + k] = best->raw[k * 4 + r];
+        transpose4x4(b.cam, best->raw);
         for (int k = 0; k < 4; k++) b.cam[8 + k] = best->zs * b.cam[8 + k] + best->zo * b.cam[12 + k];   /* GL z -> D3D z */
         b.cam_valid = 1;
     }
     if (s_obj_prev_valid && s_obj_cur.count >= 8u && s_obj_prev.count >= 8u) {   /* nd < 8 cannot vote */
-        s_obj_dx.clear(); s_obj_dy.clear(); s_obj_dz.clear();
+        const size_t cap = s_obj_cur.count;
+        s_obj_dx.resize(cap); s_obj_dy.resize(cap); s_obj_dz.resize(cap);
+        float* const dx = s_obj_dx.data();
+        float* const dy = s_obj_dy.data();
+        float* const dz = s_obj_dz.data();
+        size_t nd = 0;
         const uint32_t ogen = s_obj_cur.gen;
+        const ObjSlot* const pslots = s_obj_prev.slots.data();
+        const size_t pmask = s_obj_prev.mask;
+        const uint32_t pgen = s_obj_prev.gen;
         for (const auto& kv : s_obj_cur.slots) {
             if (kv.gen != ogen || kv.n != 1) continue;         /* instanced copies are ambiguous */
-            const ObjSlot* it = s_obj_prev.find(kv.key);
+            const ObjSlot* it = find_obj_slot(pslots, pmask, pgen, kv.key);
             if (!it || it->n != 1) continue;
-            s_obj_dx.push_back(it->t[0] - kv.t[0]);
-            s_obj_dy.push_back(it->t[1] - kv.t[1]);
-            s_obj_dz.push_back(it->t[2] - kv.t[2]);
+            dx[nd] = it->t[0] - kv.t[0];
+            dy[nd] = it->t[1] - kv.t[1];
+            dz[nd] = it->t[2] - kv.t[2];
+            nd++;
         }
-        const size_t nd = s_obj_dx.size();
+        s_obj_dx.resize(nd); s_obj_dy.resize(nd); s_obj_dz.resize(nd);
         if (nd >= 8) {   /* the shift most matched objects agree on (within 0.5 cm) */
             const float* __restrict px = s_obj_dx.data();
             const float* __restrict py = s_obj_dy.data();
@@ -664,32 +712,47 @@ DLSS_NOINLINE void cam_finish(Batch& b)
                 const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
                 const __m256 half = _mm256_set1_ps(0.5f);
                 const __m256 vrx = _mm256_set1_ps(rx), vry = _mm256_set1_ps(ry), vrz = _mm256_set1_ps(rz);
+                __m256i vcnt = _mm256_setzero_si256();
                 for (; j + 8 <= nd; j += 8) {
                     const __m256 mx = _mm256_cmp_ps(_mm256_and_ps(_mm256_sub_ps(_mm256_loadu_ps(px + j), vrx), absm), half, _CMP_LT_OQ);
                     const __m256 my = _mm256_cmp_ps(_mm256_and_ps(_mm256_sub_ps(_mm256_loadu_ps(py + j), vry), absm), half, _CMP_LT_OQ);
                     const __m256 mz = _mm256_cmp_ps(_mm256_and_ps(_mm256_sub_ps(_mm256_loadu_ps(pz + j), vrz), absm), half, _CMP_LT_OQ);
-                    const int mask = _mm256_movemask_ps(_mm256_and_ps(_mm256_and_ps(mx, my), mz));
-#if defined(__GNUC__) || defined(__clang__)
-                    n += (size_t)__builtin_popcount((unsigned)mask);
-#else
-                    for (unsigned u = (unsigned)mask; u; u &= u - 1u) n++;
-#endif
+                    vcnt = _mm256_sub_epi32(vcnt, _mm256_castps_si256(_mm256_and_ps(_mm256_and_ps(mx, my), mz)));
+                }
+                if (j != 0) {
+                    __m128i c = _mm_add_epi32(_mm256_castsi256_si128(vcnt), _mm256_extracti128_si256(vcnt, 1));
+                    c = _mm_add_epi32(c, _mm_srli_si128(c, 8));
+                    c = _mm_add_epi32(c, _mm_srli_si128(c, 4));
+                    n = (size_t)_mm_cvtsi128_si32(c);
                 }
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
                 const __m128 absm = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
                 const __m128 half = _mm_set1_ps(0.5f);
                 const __m128 vrx = _mm_set1_ps(rx), vry = _mm_set1_ps(ry), vrz = _mm_set1_ps(rz);
+                __m128i vcnt = _mm_setzero_si128();
                 for (; j + 4 <= nd; j += 4) {
                     const __m128 mx = _mm_cmplt_ps(_mm_and_ps(_mm_sub_ps(_mm_loadu_ps(px + j), vrx), absm), half);
                     const __m128 my = _mm_cmplt_ps(_mm_and_ps(_mm_sub_ps(_mm_loadu_ps(py + j), vry), absm), half);
                     const __m128 mz = _mm_cmplt_ps(_mm_and_ps(_mm_sub_ps(_mm_loadu_ps(pz + j), vrz), absm), half);
-                    const int mask = _mm_movemask_ps(_mm_and_ps(_mm_and_ps(mx, my), mz));
-#if defined(__GNUC__) || defined(__clang__)
-                    n += (size_t)__builtin_popcount((unsigned)mask);
-#else
-                    for (unsigned u = (unsigned)mask; u; u &= u - 1u) n++;
-#endif
+                    vcnt = _mm_sub_epi32(vcnt, _mm_castps_si128(_mm_and_ps(_mm_and_ps(mx, my), mz)));
                 }
+                if (j != 0) {
+                    vcnt = _mm_add_epi32(vcnt, _mm_srli_si128(vcnt, 8));
+                    vcnt = _mm_add_epi32(vcnt, _mm_srli_si128(vcnt, 4));
+                    n = (size_t)_mm_cvtsi128_si32(vcnt);
+                }
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+                const float32x4_t half = vdupq_n_f32(0.5f);
+                const float32x4_t vrx = vdupq_n_f32(rx), vry = vdupq_n_f32(ry), vrz = vdupq_n_f32(rz);
+                uint32x4_t vcnt = vdupq_n_u32(0);
+                const uint32x4_t ones = vdupq_n_u32(1);
+                for (; j + 4 <= nd; j += 4) {
+                    const uint32x4_t mx = vcltq_f32(vabsq_f32(vsubq_f32(vld1q_f32(px + j), vrx)), half);
+                    const uint32x4_t my = vcltq_f32(vabsq_f32(vsubq_f32(vld1q_f32(py + j), vry)), half);
+                    const uint32x4_t mz = vcltq_f32(vabsq_f32(vsubq_f32(vld1q_f32(pz + j), vrz)), half);
+                    vcnt = vaddq_u32(vcnt, vandq_u32(vandq_u32(vandq_u32(mx, my), mz), ones));
+                }
+                n = (size_t)vaddvq_u32(vcnt);
 #endif
                 for (; j < nd; j++)
                     if (fabsf(px[j] - rx) < 0.5f && fabsf(py[j] - ry) < 0.5f && fabsf(pz[j] - rz) < 0.5f) n++;
@@ -1528,7 +1591,7 @@ void out_to_backbuffer(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
 }
 
 /* Upscaling without DLSS this frame: the finished frame enlarged into the backbuffer. */
-void upscale_fallback(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
+DLSS_NOINLINE void upscale_fallback(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
 {
     if (!s_fsnap || !build_pipeline() || !ensure_resources()) return;
     float k[44] = {0};
@@ -1543,7 +1606,7 @@ void upscale_fallback(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
 }
 
 /* One DLSS frame into the backbuffer. Returns 0 when DLSS did not run (nothing written to the backbuffer). */
-int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
+DLSS_NOINLINE int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
 {
     const bool up = upscaling();
     const uint32_t w = s_render_w, h = s_render_h, ow = s_out_w, oh = s_out_h;
@@ -1600,7 +1663,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
             s_srv_for = zs;
         }
     }
-    float k[44] = {0};
+    float k[44];
     int mv_on = 0, cut = 0;
     if (g.mv) {
         const float* d = s_exec.delta;
@@ -1613,9 +1676,10 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
             memcpy(k, inv, 64); memcpy(k + 16, pv, 64); mv_on = 1;
         }
     }
+    if (!mv_on) memset(k, 0, 32 * sizeof(float));
     k[32] = (float)w; k[33] = (float)h; k[34] = s_exec.jx; k[35] = s_exec.jy;
     k[36] = mv_on ? (g.mvfix ? 2.0f : 1.0f) : 0.0f; k[37] = (float)g.debug_mv; k[38] = s_prev_jx; k[39] = s_prev_jy;
-    k[40] = (float)ow; k[41] = (float)oh;
+    k[40] = (float)ow; k[41] = (float)oh; k[42] = 0.0f; k[43] = 0.0f;
     barrier(cl, s_pdz, s_pdz_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);   /* last frame's depth */
     bind_compute(cl, k);
     cl->SetPipelineState(s_pso_mv);

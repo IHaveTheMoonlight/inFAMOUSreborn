@@ -79,10 +79,12 @@ typedef struct RsxEnvEntry RsxEnvEntry;
 static RSX_GETENV_ALIGN RsxEnvEntry rsx_env_entries[RSX_GETENV_CACHE_SIZE];
 
 /* Cold path: collision probing, first fill, or a full table. Kept out of line
- * so the per-call-site inline probe stays tiny. */
-static RSX_GETENV_NOINLINE char* rsx_env_lookup_slow(const char* name, unsigned start)
+ * so the per-call-site inline probe stays tiny; the hash is recomputed here
+ * rather than passed from the hot probe. */
+static RSX_GETENV_NOINLINE char* rsx_env_lookup_slow(const char* name)
 {
     const unsigned mask = RSX_GETENV_CACHE_SIZE - 1u;
+    const unsigned start = ((uint32_t)(uintptr_t)name * UINT32_C(2654435761)) >> 22;
     unsigned k = start;
     do {
         struct RsxEnvEntry* const e = &rsx_env_entries[k];
@@ -112,14 +114,16 @@ static RSX_GETENV_INLINE char* rsx_cached_getenv(const char* name)
      * string literals in a translation unit sit close together, so mixing the
      * address spreads them much better than the low 10 address bits. */
     const uint32_t h = (uint32_t)(uintptr_t)name * UINT32_C(2654435761);
-    const unsigned start = (unsigned)(h >> 22);   /* top 10 bits of the 32-bit product */
-    struct RsxEnvEntry* const e = &rsx_env_entries[start];
+    /* Top 10 product bits scaled to the 16-byte entry stride: one AND off the
+     * shifted product addresses the entry with no extra shift/multiply. */
+    const unsigned off = (unsigned)((h >> 18) & UINT32_C(0x3FF0));
+    struct RsxEnvEntry* const e = (struct RsxEnvEntry*)((char*)rsx_env_entries + off);
     const char* const kk = rsx_env_load_key(&e->key);
     if (RSX_GETENV_LIKELY(kk == name)) {
         rsx_env_acquire_after_load();
         return e->val;
     }
-    return rsx_env_lookup_slow(name, start);
+    return rsx_env_lookup_slow(name);
 }
 #define getenv(n) rsx_cached_getenv(n)
 

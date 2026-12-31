@@ -88,25 +88,36 @@ pub const FW_SPU_JOB_CTX_LS_ADDR: u32 = 0x0400u32
 pub const FW_SPU_JOB_DESC_LS_ADDR: u32 = 0x0500u32
 
 // Parse an ATRAC3 decoder job descriptor from guest RAM
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn parse_at3_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuAt3JobParams {
+    let w01 = vm.read_u64(param_ea + 0x00u32)
+    let w23 = vm.read_u64(param_ea + 0x08u32)
+    let w45 = vm.read_u64(param_ea + 0x10u32)
     FwSpuAt3JobParams {
-        src_ea: vm.read_u32(param_ea + 0x00u32),
-        dst_ea: vm.read_u32(param_ea + 0x04u32),
-        src_size: vm.read_u32(param_ea + 0x08u32),
-        channels: vm.read_u32(param_ea + 0x0Cu32),
-        sample_rate: vm.read_u32(param_ea + 0x10u32),
-        frame_samples: vm.read_u32(param_ea + 0x14u32),
+        src_ea: (w01 >> 32u64).to_u32(),
+        dst_ea: w01.to_u32(),
+        src_size: (w23 >> 32u64).to_u32(),
+        channels: w23.to_u32(),
+        sample_rate: (w45 >> 32u64).to_u32(),
+        frame_samples: w45.to_u32(),
         status_ea: vm.read_u32(param_ea + 0x18u32),
     }
 }
 
 // Parse a CRI middleware job descriptor from guest RAM
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn parse_cri_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuCriJobParams {
+    let w01 = vm.read_u64(param_ea + 0x00u32)
+    let w23 = vm.read_u64(param_ea + 0x08u32)
     FwSpuCriJobParams {
-        cmd_id: vm.read_u32(param_ea + 0x00u32),
-        io_in_ea: vm.read_u32(param_ea + 0x04u32),
-        io_out_ea: vm.read_u32(param_ea + 0x08u32),
-        io_size: vm.read_u32(param_ea + 0x0Cu32),
+        cmd_id: (w01 >> 32u64).to_u32(),
+        io_in_ea: w01.to_u32(),
+        io_out_ea: (w23 >> 32u64).to_u32(),
+        io_size: w23.to_u32(),
         work_ea: vm.read_u32(param_ea + 0x10u32),
         status_ea: vm.read_u32(param_ea + 0x14u32),
     }
@@ -324,6 +335,7 @@ pub fn FwSpuRegistry.new() -> FwSpuRegistry {
     reg
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FwSpuRegistry.find_index_by_name(reg: FwSpuRegistry, name: str) -> i32 {
     for i in 0u64..reg.descriptors.len() {
         if reg.descriptors[i].active && reg.descriptors[i].name == name {
@@ -333,6 +345,7 @@ pub fn FwSpuRegistry.find_index_by_name(reg: FwSpuRegistry, name: str) -> i32 {
     -1i32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FwSpuRegistry.find_index_by_kind(reg: FwSpuRegistry, kind: FwSpuKind) -> i32 {
     for i in 0u64..reg.descriptors.len() {
         if reg.descriptors[i].active && reg.descriptors[i].kind == kind {
@@ -342,6 +355,7 @@ pub fn FwSpuRegistry.find_index_by_kind(reg: FwSpuRegistry, kind: FwSpuKind) -> 
     -1i32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FwSpuRegistry.find_index_by_fingerprint(reg: FwSpuRegistry, fp: u64) -> i32 {
     if fp == 0u64 { return -1i32 }
     for i in 0u64..reg.descriptors.len() {
@@ -352,6 +366,7 @@ pub fn FwSpuRegistry.find_index_by_fingerprint(reg: FwSpuRegistry, fp: u64) -> i
     -1i32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FwSpuRegistry.find_index_by_id(reg: FwSpuRegistry, id: u32) -> i32 {
     for i in 0u64..reg.descriptors.len() {
         if reg.descriptors[i].active && reg.descriptors[i].id == id {
@@ -410,7 +425,12 @@ pub fn FwSpuRegistry.dispatch(
     spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x0Cu32, req.work_area_ea)
     if req.job_ea != 0u32 && req.size_desc > 0u32 {
         let copy_len = if req.size_desc <= JOB256_SIZE { req.size_desc } else { JOB256_SIZE }
+        let word_bytes = copy_len & 0xFFFFFFFCu32
         let o: u32 = 0u32
+        while o < word_bytes {
+            spu.ls_write_u32(FW_SPU_JOB_DESC_LS_ADDR + o, vm.read_u32(req.job_ea + o))
+            o = o + 4u32
+        }
         while o < copy_len {
             spu.ls[(FW_SPU_JOB_DESC_LS_ADDR + o).to_u64()] = vm.read_u8(req.job_ea + o)
             o = o + 1u32

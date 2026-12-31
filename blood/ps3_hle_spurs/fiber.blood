@@ -202,6 +202,8 @@ pub fn FiberRuntime.delete_fiber(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn copy_ppu_ctx(dst: ps3_cpu_state.PpuContext) -> ps3_cpu_state.PpuContext {
     ps3_cpu_state.PpuContext {
         gpr: dst.gpr,
@@ -225,6 +227,7 @@ priv fn copy_ppu_ctx(dst: ps3_cpu_state.PpuContext) -> ps3_cpu_state.PpuContext 
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.switch_fiber(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
     if !rt.initialized { return CELL_FIBER_ERROR_STAT }
     let idx = fiber_id.to_u64()
@@ -245,6 +248,7 @@ pub fn FiberRuntime.switch_fiber(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.switch_fiber_with_ctx(
     mut rt: FiberRuntime,
     fiber_id: u32,
@@ -278,6 +282,7 @@ pub fn FiberRuntime.switch_fiber_with_ctx(
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.yield_fiber(mut rt: FiberRuntime) -> i32 {
     if !rt.initialized || rt.current_fiber < 0i32 {
         return CELL_FIBER_ERROR_PERM
@@ -289,6 +294,7 @@ pub fn FiberRuntime.yield_fiber(mut rt: FiberRuntime) -> i32 {
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.yield_fiber_with_ctx(
     mut rt: FiberRuntime,
     mut ppu: ps3_cpu_state.PpuContext,
@@ -306,6 +312,7 @@ pub fn FiberRuntime.yield_fiber_with_ctx(
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.exit_fiber_with_code(mut rt: FiberRuntime, exit_code: i32) -> i32 {
     if !rt.initialized || rt.current_fiber < 0i32 {
         return CELL_FIBER_ERROR_PERM
@@ -324,10 +331,12 @@ pub fn FiberRuntime.exit_fiber_with_code(mut rt: FiberRuntime, exit_code: i32) -
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.exit_fiber(mut rt: FiberRuntime) -> i32 {
     rt.exit_fiber_with_code(0i32)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.exit_fiber_with_ctx(
     mut rt: FiberRuntime,
     exit_code: i32,
@@ -340,6 +349,7 @@ pub fn FiberRuntime.exit_fiber_with_ctx(
     rc
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.join_fiber(mut rt: FiberRuntime, fiber_id: u32) -> Result<i32, i32> {
     if !rt.initialized { return .Err(CELL_FIBER_ERROR_STAT) }
     let idx = fiber_id.to_u64()
@@ -360,6 +370,8 @@ pub fn FiberRuntime.join_fiber(mut rt: FiberRuntime, fiber_id: u32) -> Result<i3
     .Err(CELL_FIBER_ERROR_AGAIN)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.get_self(rt: FiberRuntime) -> Result<u32, i32> {
     if rt.current_fiber < 0i32 {
         return .Err(CELL_FIBER_ERROR_PERM)
@@ -382,6 +394,8 @@ pub fn FiberRuntime.get_current_fiber(
     }
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.get_fiber_state(rt: FiberRuntime, fiber_id: u32) -> Result<u32, i32> {
     let idx = fiber_id.to_u64()
     if idx >= CELL_FIBER_MAX_FIBERS || !rt.fibers[idx].in_use {
@@ -406,6 +420,7 @@ pub fn FiberRuntime.get_fiber_state_to_guest(
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.sleep(mut rt: FiberRuntime) -> i32 {
     if !rt.initialized || rt.current_fiber < 0i32 {
         return CELL_FIBER_ERROR_PERM
@@ -416,6 +431,7 @@ pub fn FiberRuntime.sleep(mut rt: FiberRuntime) -> i32 {
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.sleep_with_ctx(
     mut rt: FiberRuntime,
     mut ppu: ps3_cpu_state.PpuContext,
@@ -432,6 +448,7 @@ pub fn FiberRuntime.sleep_with_ctx(
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.wakeup(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
     let idx = fiber_id.to_u64()
     if idx >= CELL_FIBER_MAX_FIBERS || !rt.fibers[idx].in_use {
@@ -445,6 +462,8 @@ pub fn FiberRuntime.wakeup(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.set_step_pc(mut rt: FiberRuntime, fiber_id: u32, next_pc: u32) -> i32 {
     let idx = fiber_id.to_u64()
     if idx >= CELL_FIBER_MAX_FIBERS || !rt.fibers[idx].in_use {
@@ -454,6 +473,8 @@ pub fn FiberRuntime.set_step_pc(mut rt: FiberRuntime, fiber_id: u32, next_pc: u3
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.get_step_pc(rt: FiberRuntime, fiber_id: u32) -> Result<u32, i32> {
     let idx = fiber_id.to_u64()
     if idx >= CELL_FIBER_MAX_FIBERS || !rt.fibers[idx].in_use {
@@ -465,6 +486,7 @@ pub fn FiberRuntime.get_step_pc(rt: FiberRuntime, fiber_id: u32) -> Result<u32, 
 // Priority-aware cooperative scheduler: picks lowest numeric priority among
 // ready fibers (INITIALIZED or SUSPENDED), round-robin from rr_cursor.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.pick_next_ready(mut rt: FiberRuntime) -> Option<u32> {
     let best_id: i32 = -1i32
     let best_prio: u32 = 0xFFFFFFFFu32

@@ -164,8 +164,9 @@ pub fn SpursTasksetManager.new() -> SpursTasksetManager {
 // ----------------------------------------------------------------------------
 // 128-bit MSB-first task bitset helpers on big-endian guest memory
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_taskset_taskinfo_ea(taskset_ea: u32, task_id: u32) -> u32 {
     taskset_ea + CSTS_TASKINFO + task_id * TI_SIZE
 }
@@ -198,6 +199,7 @@ pub fn spurs_bitset_test(vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) -> bo
 // Low-level BE CellSpursTaskset layout builders (spurs_taskset.c)
 // ----------------------------------------------------------------------------
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_taskset_init(
     mut vm: ps3_vm.GuestVm,
     taskset_ea: u32,
@@ -208,12 +210,7 @@ pub fn spurs_taskset_init(
     evf1: u32,
     evf2: u32,
 ) {
-    let off: u32 = CSTS_RUNNING
-    while off <= CSTS_WAITING {
-        vm.write_u64(taskset_ea + off, 0u64)
-        vm.write_u64(taskset_ea + off + 8u32, 0u64)
-        off = off + 0x10u32
-    }
+    vm.memset(taskset_ea + CSTS_RUNNING, 0u8, (CSTS_WAITING + 0x10u32 - CSTS_RUNNING).to_u64())
     vm.write_u64(taskset_ea + CSTS_SPURS, spurs_ea.to_u64())
     vm.write_u64(taskset_ea + CSTS_ARGS, args)
     vm.write_u32(taskset_ea + CSTS_ENABLE_CLEAR_LS, 0x0000007Fu32)
@@ -225,6 +222,7 @@ pub fn spurs_taskset_init(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_taskset_add_task(
     mut vm: ps3_vm.GuestVm,
     taskset_ea: u32,
@@ -235,19 +233,16 @@ pub fn spurs_taskset_add_task(
     ls_pattern: [u32; 4],
 ) {
     let ti = spurs_taskset_taskinfo_ea(taskset_ea, task_id)
-    for i in 0u64..4u64 {
-        vm.write_u32(ti + TI_ARGS + i.to_u32() * 4u32, arg[i])
-    }
+    vm.write_u128(ti + TI_ARGS, ps3_core.U128.from_u32s(arg[0], arg[1], arg[2], arg[3]))
     vm.write_u64(ti + TI_ELF, elf_ea)
     vm.write_u64(ti + TI_CONTEXT, context)
-    for i in 0u64..4u64 {
-        vm.write_u32(ti + TI_LS_PATTERN + i.to_u32() * 4u32, ls_pattern[i])
-    }
+    vm.write_u128(ti + TI_LS_PATTERN, ps3_core.U128.from_u32s(ls_pattern[0], ls_pattern[1], ls_pattern[2], ls_pattern[3]))
     spurs_bitset_set(mut vm, taskset_ea + CSTS_ENABLED, task_id)
     spurs_bitset_set(mut vm, taskset_ea + CSTS_READY, task_id)
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_taskset_set_exit_handler(
     mut vm: ps3_vm.GuestVm,
     taskset_ea: u32,
@@ -318,6 +313,7 @@ priv fn ls_write_be64(mut spu: ps3_cpu_state.SpuContext, lsa: u32, val: u64) {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_pm_build_context(
     mut spu: ps3_cpu_state.SpuContext,
     vm: ps3_vm.GuestVm,
@@ -329,8 +325,8 @@ pub fn spurs_pm_build_context(
     // Copy CellSpursTaskset header (0x80 bytes) into LS 0x2700
     let o: u32 = 0u32
     while o < 0x80u32 {
-        spu.ls_write_u32(STC_BASE + o, vm.read_u32(taskset_ea + o))
-        o = o + 4u32
+        spu.ls_write128(STC_BASE + o, vm.read_u128(taskset_ea + o))
+        o = o + 16u32
     }
 
     ls_write_be64(mut spu, STC_TASKSET_PTR, taskset_ea.to_u64())
@@ -358,8 +354,8 @@ pub fn spurs_pm_build_context(
     let ti = spurs_taskset_taskinfo_ea(taskset_ea, task_id)
     let t: u32 = 0u32
     while t < TI_SIZE {
-        spu.ls_write_u32(STC_TEMP_TASKINFO + t, vm.read_u32(ti + t))
-        t = t + 4u32
+        spu.ls_write128(STC_TEMP_TASKINFO + t, vm.read_u128(ti + t))
+        t = t + 16u32
     }
 
     // Full-coverage LS pattern (each emulated task owns a dedicated 256 KB LS)
@@ -451,6 +447,7 @@ priv fn pattern_bit_set(pat: [u32; 4], block: u32) -> bool {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn task_save_context(
     mut vm: ps3_vm.GuestVm,
     spu: ps3_cpu_state.SpuContext,
@@ -481,6 +478,7 @@ pub fn task_save_context(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn task_restore_context(
     mut spu: ps3_cpu_state.SpuContext,
     vm: ps3_vm.GuestVm,
@@ -502,8 +500,8 @@ pub fn task_restore_context(
             let dst_base = blk * SPURS_LS_BLOCK
             let o: u32 = 0u32
             while o < SPURS_LS_BLOCK {
-                spu.ls_write_u32(dst_base + o, vm.read_u32(cursor + o))
-                o = o + 4u32
+                spu.ls_write128(dst_base + o, vm.read_u128(cursor + o))
+                o = o + 16u32
             }
             cursor = cursor + SPURS_LS_BLOCK
         }
@@ -514,7 +512,7 @@ pub fn task_restore_context(
 // ----------------------------------------------------------------------------
 // High-level Taskset & Task Lifecycle Manager
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn find_taskset(mgr: SpursTasksetManager, ea: u32) -> i32 {
     let mask = mgr.taskset_active_mask & 0xFFFFu32
@@ -528,7 +526,8 @@ priv fn find_taskset(mgr: SpursTasksetManager, ea: u32) -> i32 {
     -1i32
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn find_task_idx(mgr: SpursTasksetManager, taskset_ea: u32, task_id: u32) -> i32 {
     let n = mgr.tasks.len()
     for i in 0u64..n {

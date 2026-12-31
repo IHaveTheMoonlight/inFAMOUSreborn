@@ -136,8 +136,9 @@ pub struct DecodedJob {
 }
 
 // Decode a single 64-bit MFC DMA list element (high u32 = stall|size, low u32 = ea)
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn decode_dma_list_element(raw: u64) -> DmaListEntry {
     let hi = (raw >> 32u64).to_u32()
     let lo = raw.to_u32()
@@ -313,6 +314,7 @@ priv fn find_chain(mgr: SpursJobChainManager, jc_ea: u32) -> i32 {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn job_chain_attribute_initialize(
     mut vm: ps3_vm.GuestVm,
     jm_revision: u32,
@@ -332,9 +334,10 @@ pub fn job_chain_attribute_initialize(
         attr_ea + JCATTR_SIZE_DESC,
         ((size_job_descriptor & 0xFFFFu32) << 16u32) | (max_grabbed_job & 0xFFFFu32),
     )
-    for i in 0u32..8u32 {
-        let p = if prio_ea != 0u32 { vm.read_u8(prio_ea + i) } else { 0u8 }
-        vm.write_u8(attr_ea + JCATTR_PRIORITY + i, p)
+    if prio_ea != 0u32 {
+        vm.memcpy(attr_ea + JCATTR_PRIORITY, prio_ea, 8u64)
+    } else {
+        vm.write_u64(attr_ea + JCATTR_PRIORITY, 0u64)
     }
     vm.write_u32(attr_ea + JCATTR_MAX_CONT, max_contention)
     vm.write_u32(attr_ea + JCATTR_AUTO_RDY, 0u32)
@@ -347,6 +350,7 @@ pub fn job_chain_attribute_initialize(
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn job_chain_attribute_set_name(
     mut vm: ps3_vm.GuestVm,
     attr_ea: u32,
@@ -743,14 +747,14 @@ priv fn empty_jq_slot() -> SpursJobQueueSlot {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn jq_next_idx(idx: u32, cap: u32) -> u32 {
     let n = idx + 1u32
     if n >= cap { 0u32 } else { n }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn jq_prev_idx(idx: u32, cap: u32) -> u32 {
     if idx == 0u32 { cap - 1u32 } else { idx - 1u32 }
@@ -769,17 +773,17 @@ pub fn SpursJobQueueManager.new() -> SpursJobQueueManager {
     SpursJobQueueManager { queues, in_use_mask: 0u32 }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn job_queue_attribute_initialize(mut vm: ps3_vm.GuestVm, attr_ea: u32) -> i32 {
     if attr_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
     vm.memset(attr_ea, 0u8, 0x24u64)
     vm.write_u32(attr_ea + JQATTR_MAX_JOBS, 64u32)
     vm.write_u32(attr_ea + JQATTR_MAX_GRAB, 1u32)
-    for i in 0u32..8u32 {
-        vm.write_u8(attr_ea + JQATTR_PRIORITIES + i, CELL_SPURS_JQ_PRIORITY_NORMAL)
-    }
+    vm.memset(attr_ea + JQATTR_PRIORITIES, CELL_SPURS_JQ_PRIORITY_NORMAL, 8u64)
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn job_queue_attribute_set_max_grab(mut vm: ps3_vm.GuestVm, attr_ea: u32, max_grab: u32) -> i32 {
     if attr_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
     vm.write_u32(attr_ea + JQATTR_MAX_GRAB, max_grab)
@@ -1021,6 +1025,7 @@ pub fn SpursJobQueueManager.sync(mut mgr: SpursJobQueueManager, vm: ps3_vm.Guest
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.port2_create(mut vm: ps3_vm.GuestVm, jq_ea: u32, port_out_ea: u32) -> i32 {
     if jq_ea == 0u32 || port_out_ea == 0u32 {
         return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
@@ -1205,6 +1210,7 @@ pub fn DaisyManager.destroy_pipe(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn DaisyManager.push(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe_ea: u32, data_ea: u32) -> i32 {
     if pipe_ea == 0u32 || data_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
     let slot = vm.read_u32(pipe_ea).to_u64()
@@ -1228,6 +1234,7 @@ pub fn DaisyManager.push(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe_ea: u32
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn DaisyManager.pop(mut mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: u32, data_ea: u32) -> i32 {
     if pipe_ea == 0u32 || data_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
     let slot = vm.read_u32(pipe_ea).to_u64()
@@ -1249,6 +1256,7 @@ pub fn DaisyManager.pop(mut mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: 
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn DaisyManager.get_count(mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: u32, count_out_ea: u32) -> i32 {
     if pipe_ea == 0u32 || count_out_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
     let slot = vm.read_u32(pipe_ea).to_u64()
@@ -1260,6 +1268,7 @@ pub fn DaisyManager.get_count(mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn DaisyManager.get_free_count(mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: u32, count_out_ea: u32) -> i32 {
     if pipe_ea == 0u32 || count_out_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
     let slot = vm.read_u32(pipe_ea).to_u64()

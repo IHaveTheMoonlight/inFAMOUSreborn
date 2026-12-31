@@ -1076,6 +1076,32 @@ static inline int32x4_t rsx_load_4x_s16_be_neon(const u8* p)
     return vmovl_s16(vreinterpret_s16_u16(h));
 }
 
+/* Two adjacent 4-lane inputs from one 16-byte load: byte-swap and widen once
+ * instead of issuing two 8-byte loads and two reverses. */
+static inline void rsx_half_load8_be_bits_neon(const u8* p, uint32x4_t out[2])
+{
+    const uint8x16_t raw = vld1q_u8(p);
+    const uint16x8_t h = vreinterpretq_u16_u8(vrev16q_u8(raw));
+    out[0] = rsx_half_lanes_to_f32_bits_neon(vmovl_u16(vget_low_u16(h)));
+    out[1] = rsx_half_lanes_to_f32_bits_neon(vmovl_u16(vget_high_u16(h)));
+}
+
+static inline void rsx_load_8x_s16_be_neon(const u8* p, int32x4_t out[2])
+{
+    const uint8x16_t raw = vld1q_u8(p);
+    const uint16x8_t h = vreinterpretq_u16_u8(vrev16q_u8(raw));
+    out[0] = vmovl_s16(vreinterpret_s16_u16(vget_low_u16(h)));
+    out[1] = vmovl_s16(vreinterpret_s16_u16(vget_high_u16(h)));
+}
+
+static inline void rsx_unorm8_8_iv_neon(const u8* p, uint32x4_t out[2])
+{
+    const uint8x8_t b = vld1_u8(p);
+    const uint16x8_t w = vmovl_u8(b);
+    out[0] = vmovl_u16(vget_low_u16(w));
+    out[1] = vmovl_u16(vget_high_u16(w));
+}
+
 static inline int32x4_t rsx_load_3x_s16_be_neon(const u8* p)
 {
     u32 lo;
@@ -1659,6 +1685,22 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 const __m256i bs32 = _mm256_setr_epi8(
                     3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12,
                     3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+                for (; i + 8u <= limit; i += 8u) {
+                    const u8* sp = src + (size_t)i * 16u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sp));
+                    const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sp + 32u));
+                    const __m256i v2 = _mm256_loadu_si256((const __m256i*)(sp + 64u));
+                    const __m256i v3 = _mm256_loadu_si256((const __m256i*)(sp + 96u));
+                    _mm256_storeu_si256((__m256i*)(op),
+                        _mm256_shuffle_epi8(v0, bs32));
+                    _mm256_storeu_si256((__m256i*)(op + 8u),
+                        _mm256_shuffle_epi8(v1, bs32));
+                    _mm256_storeu_si256((__m256i*)(op + 16u),
+                        _mm256_shuffle_epi8(v2, bs32));
+                    _mm256_storeu_si256((__m256i*)(op + 24u),
+                        _mm256_shuffle_epi8(v3, bs32));
+                }
                 for (; i + 4u <= limit; i += 4u) {
                     const u8* sp = src + (size_t)i * 16u;
                     float* op = dst + (size_t)i * 4u;
@@ -1738,6 +1780,29 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 const __m128i bs16 = _mm_setr_epi8(
                     1, 0,  3, 2,  5, 4,  7, 6,
                     9, 8,  11, 10,  13, 12,  15, 14);
+                const __m256i bs16_256 = _mm256_setr_epi8(
+                    1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14,
+                    1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14);
+                for (; i + 8u <= limit; i += 8u) {
+                    const u8* sp = src + (size_t)i * 8u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m256i r0 = _mm256_shuffle_epi8(
+                        _mm256_loadu_si256((const __m256i*)(sp)), bs16_256);
+                    const __m256i r1 = _mm256_shuffle_epi8(
+                        _mm256_loadu_si256((const __m256i*)(sp + 32u)), bs16_256);
+                    _mm256_storeu_si256((__m256i*)(op),
+                        rsx_half_lanes_to_f32_bits_avx2(
+                            _mm256_cvtepu16_epi32(_mm256_castsi256_si128(r0))));
+                    _mm256_storeu_si256((__m256i*)(op + 8u),
+                        rsx_half_lanes_to_f32_bits_avx2(
+                            _mm256_cvtepu16_epi32(_mm256_extracti128_si256(r0, 1))));
+                    _mm256_storeu_si256((__m256i*)(op + 16u),
+                        rsx_half_lanes_to_f32_bits_avx2(
+                            _mm256_cvtepu16_epi32(_mm256_castsi256_si128(r1))));
+                    _mm256_storeu_si256((__m256i*)(op + 24u),
+                        rsx_half_lanes_to_f32_bits_avx2(
+                            _mm256_cvtepu16_epi32(_mm256_extracti128_si256(r1, 1))));
+                }
                 for (; i + 4u <= limit; i += 4u) {
                     const u8* sp = src + (size_t)i * 8u;
                     float* op = dst + (size_t)i * 4u;
@@ -1766,12 +1831,10 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
 #ifdef RSX_VTX_NEON
             if (stride == 8u) {
                 for (; i + 2u <= limit; i += 2u) {
-                    rsx_store_4f_bits_neon(
-                        dst + (size_t)i * 4u,
-                        rsx_half_load4_be_bits_neon(src + (size_t)i * 8u));
-                    rsx_store_4f_bits_neon(
-                        dst + (size_t)(i + 1u) * 4u,
-                        rsx_half_load4_be_bits_neon(src + (size_t)(i + 1u) * 8u));
+                    uint32x4_t v[2];
+                    rsx_half_load8_be_bits_neon(src + (size_t)i * 8u, v);
+                    rsx_store_4f_bits_neon(dst + (size_t)i * 4u, v[0]);
+                    rsx_store_4f_bits_neon(dst + (size_t)(i + 1u) * 4u, v[1]);
                 }
                 for (; i < limit; i++) {
                     rsx_store_4f_bits_neon(
@@ -1832,7 +1895,30 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 const __m128i bs16 = _mm_setr_epi8(
                     1, 0,  3, 2,  5, 4,  7, 6,
                     9, 8,  11, 10,  13, 12,  15, 14);
+                const __m256i bs16_256 = _mm256_setr_epi8(
+                    1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14,
+                    1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14);
                 const __m256 denom = _mm256_set1_ps(32767.0f);
+                for (; i + 8u <= limit; i += 8u) {
+                    const u8* sp = src + (size_t)i * 8u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m256i r0 = _mm256_shuffle_epi8(
+                        _mm256_loadu_si256((const __m256i*)(sp)), bs16_256);
+                    const __m256i r1 = _mm256_shuffle_epi8(
+                        _mm256_loadu_si256((const __m256i*)(sp + 32u)), bs16_256);
+                    _mm256_storeu_ps(op, _mm256_div_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
+                            _mm256_castsi256_si128(r0))), denom));
+                    _mm256_storeu_ps(op + 8u, _mm256_div_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
+                            _mm256_extracti128_si256(r0, 1))), denom));
+                    _mm256_storeu_ps(op + 16u, _mm256_div_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
+                            _mm256_castsi256_si128(r1))), denom));
+                    _mm256_storeu_ps(op + 24u, _mm256_div_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
+                            _mm256_extracti128_si256(r1, 1))), denom));
+                }
                 for (; i + 4u <= limit; i += 4u) {
                     const u8* sp = src + (size_t)i * 8u;
                     float* op = dst + (size_t)i * 4u;
@@ -1860,14 +1946,12 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
 #ifdef RSX_VTX_NEON
             if (stride == 8u) {
                 for (; i + 2u <= limit; i += 2u) {
-                    rsx_store_4f_bits_neon(
-                        dst + (size_t)i * 4u,
-                        rsx_snorm16_4_bits_neon(
-                            rsx_load_4x_s16_be_neon(src + (size_t)i * 8u)));
-                    rsx_store_4f_bits_neon(
-                        dst + (size_t)(i + 1u) * 4u,
-                        rsx_snorm16_4_bits_neon(
-                            rsx_load_4x_s16_be_neon(src + (size_t)(i + 1u) * 8u)));
+                    int32x4_t iv[2];
+                    rsx_load_8x_s16_be_neon(src + (size_t)i * 8u, iv);
+                    rsx_store_4f_bits_neon(dst + (size_t)i * 4u,
+                                           rsx_snorm16_4_bits_neon(iv[0]));
+                    rsx_store_4f_bits_neon(dst + (size_t)(i + 1u) * 4u,
+                                           rsx_snorm16_4_bits_neon(iv[1]));
                 }
                 for (; i < limit; i++) {
                     rsx_store_4f_bits_neon(
@@ -1929,6 +2013,23 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
 #ifdef RSX_VTX_AVX2
             if (stride == 4u) {
                 const __m256 denom = _mm256_set1_ps(255.0f);
+                for (; i + 8u <= limit; i += 8u) {
+                    const u8* sp = src + (size_t)i * 4u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m256i raw = _mm256_loadu_si256((const __m256i*)(sp));
+                    const __m128i r0 = _mm256_castsi256_si128(raw);
+                    const __m128i r1 = _mm256_extracti128_si256(raw, 1);
+                    _mm256_storeu_ps(op, _mm256_div_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(r0)), denom));
+                    _mm256_storeu_ps(op + 8u, _mm256_div_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                            _mm_srli_si128(r0, 8))), denom));
+                    _mm256_storeu_ps(op + 16u, _mm256_div_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(r1)), denom));
+                    _mm256_storeu_ps(op + 24u, _mm256_div_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                            _mm_srli_si128(r1, 8))), denom));
+                }
                 for (; i + 4u <= limit; i += 4u) {
                     const u8* sp = src + (size_t)i * 4u;
                     float* op = dst + (size_t)i * 4u;
@@ -1953,13 +2054,16 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
 #ifdef RSX_VTX_NEON
             if (stride == 4u) {
                 for (; i + 2u <= limit; i += 2u) {
-                    u32 raw0, raw1;
-                    memcpy(&raw0, src + (size_t)i * 4u, 4);
-                    memcpy(&raw1, src + (size_t)(i + 1u) * 4u, 4);
+                    uint32x4_t iv[2];
+                    rsx_unorm8_8_iv_neon(src + (size_t)i * 4u, iv);
                     rsx_store_4f_bits_neon(dst + (size_t)i * 4u,
-                                           rsx_unorm8_4_bits_neon(raw0));
+                        vreinterpretq_u32_f32(vdivq_f32(
+                            vcvtq_f32_s32(vreinterpretq_s32_u32(iv[0])),
+                            vdupq_n_f32(255.0f))));
                     rsx_store_4f_bits_neon(dst + (size_t)(i + 1u) * 4u,
-                                           rsx_unorm8_4_bits_neon(raw1));
+                        vreinterpretq_u32_f32(vdivq_f32(
+                            vcvtq_f32_s32(vreinterpretq_s32_u32(iv[1])),
+                            vdupq_n_f32(255.0f))));
                 }
                 for (; i < limit; i++) {
                     u32 raw;
@@ -2016,6 +2120,25 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 const __m128i bs16 = _mm_setr_epi8(
                     1, 0,  3, 2,  5, 4,  7, 6,
                     9, 8,  11, 10,  13, 12,  15, 14);
+                const __m256i bs16_256 = _mm256_setr_epi8(
+                    1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14,
+                    1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14);
+                for (; i + 8u <= limit; i += 8u) {
+                    const u8* sp = src + (size_t)i * 8u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m256i r0 = _mm256_shuffle_epi8(
+                        _mm256_loadu_si256((const __m256i*)(sp)), bs16_256);
+                    const __m256i r1 = _mm256_shuffle_epi8(
+                        _mm256_loadu_si256((const __m256i*)(sp + 32u)), bs16_256);
+                    _mm256_storeu_ps(op, _mm256_cvtepi32_ps(
+                        _mm256_cvtepi16_epi32(_mm256_castsi256_si128(r0))));
+                    _mm256_storeu_ps(op + 8u, _mm256_cvtepi32_ps(
+                        _mm256_cvtepi16_epi32(_mm256_extracti128_si256(r0, 1))));
+                    _mm256_storeu_ps(op + 16u, _mm256_cvtepi32_ps(
+                        _mm256_cvtepi16_epi32(_mm256_castsi256_si128(r1))));
+                    _mm256_storeu_ps(op + 24u, _mm256_cvtepi32_ps(
+                        _mm256_cvtepi16_epi32(_mm256_extracti128_si256(r1, 1))));
+                }
                 for (; i + 4u <= limit; i += 4u) {
                     const u8* sp = src + (size_t)i * 8u;
                     float* op = dst + (size_t)i * 4u;
@@ -2040,14 +2163,12 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
 #ifdef RSX_VTX_NEON
             if (stride == 8u) {
                 for (; i + 2u <= limit; i += 2u) {
-                    rsx_store_4f_bits_neon(
-                        dst + (size_t)i * 4u,
-                        rsx_sint16_4_bits_neon(
-                            rsx_load_4x_s16_be_neon(src + (size_t)i * 8u)));
-                    rsx_store_4f_bits_neon(
-                        dst + (size_t)(i + 1u) * 4u,
-                        rsx_sint16_4_bits_neon(
-                            rsx_load_4x_s16_be_neon(src + (size_t)(i + 1u) * 8u)));
+                    int32x4_t iv[2];
+                    rsx_load_8x_s16_be_neon(src + (size_t)i * 8u, iv);
+                    rsx_store_4f_bits_neon(dst + (size_t)i * 4u,
+                                           rsx_sint16_4_bits_neon(iv[0]));
+                    rsx_store_4f_bits_neon(dst + (size_t)(i + 1u) * 4u,
+                                           rsx_sint16_4_bits_neon(iv[1]));
                 }
                 for (; i < limit; i++) {
                     rsx_store_4f_bits_neon(
@@ -2106,6 +2227,21 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
         if (n == 4u) {
 #ifdef RSX_VTX_AVX2
             if (stride == 4u) {
+                for (; i + 8u <= limit; i += 8u) {
+                    const u8* sp = src + (size_t)i * 4u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m256i raw = _mm256_loadu_si256((const __m256i*)(sp));
+                    const __m128i r0 = _mm256_castsi256_si128(raw);
+                    const __m128i r1 = _mm256_extracti128_si256(raw, 1);
+                    _mm256_storeu_ps(op, _mm256_cvtepi32_ps(
+                        _mm256_cvtepu8_epi32(r0)));
+                    _mm256_storeu_ps(op + 8u, _mm256_cvtepi32_ps(
+                        _mm256_cvtepu8_epi32(_mm_srli_si128(r0, 8))));
+                    _mm256_storeu_ps(op + 16u, _mm256_cvtepi32_ps(
+                        _mm256_cvtepu8_epi32(r1)));
+                    _mm256_storeu_ps(op + 24u, _mm256_cvtepi32_ps(
+                        _mm256_cvtepu8_epi32(_mm_srli_si128(r1, 8))));
+                }
                 for (; i + 4u <= limit; i += 4u) {
                     const u8* sp = src + (size_t)i * 4u;
                     float* op = dst + (size_t)i * 4u;
@@ -2127,13 +2263,14 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
 #ifdef RSX_VTX_NEON
             if (stride == 4u) {
                 for (; i + 2u <= limit; i += 2u) {
-                    u32 raw0, raw1;
-                    memcpy(&raw0, src + (size_t)i * 4u, 4);
-                    memcpy(&raw1, src + (size_t)(i + 1u) * 4u, 4);
+                    uint32x4_t iv[2];
+                    rsx_unorm8_8_iv_neon(src + (size_t)i * 4u, iv);
                     rsx_store_4f_bits_neon(dst + (size_t)i * 4u,
-                                           rsx_uint8_4_bits_neon(raw0));
+                        vreinterpretq_u32_f32(vcvtq_f32_s32(
+                            vreinterpretq_s32_u32(iv[0]))));
                     rsx_store_4f_bits_neon(dst + (size_t)(i + 1u) * 4u,
-                                           rsx_uint8_4_bits_neon(raw1));
+                        vreinterpretq_u32_f32(vcvtq_f32_s32(
+                            vreinterpretq_s32_u32(iv[1]))));
                 }
                 for (; i < limit; i++) {
                     u32 raw;

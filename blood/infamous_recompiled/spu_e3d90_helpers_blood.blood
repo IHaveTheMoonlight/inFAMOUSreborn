@@ -196,6 +196,28 @@ priv fn e3h_set_gpr_splat(mut gpr: [u32], reg: u64, value: u32) {
     gpr[base + 3u64] = value
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn e3h_st_f4x2_raw(
+    mut ls: [u8],
+    off: u64,
+    lo: simd<f32, 4>,
+    hi: simd<f32, 4>,
+) {
+    let bswap32 = std.simd.u8x32.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.f32x4.store(lo, mut tmp, 0u64)
+    std.simd.f32x4.store(hi, mut tmp, 16u64)
+    let raw = std.simd.u8x32.load(tmp, 0u64)
+    let sw = std.simd.u8x32.swizzle(raw, bswap32)
+    std.simd.u8x32.store(sw, mut ls, off)
+}
+
 // Store (min at dst+0, max at dst+16) with the exact 32-byte fast path and
 // 16-byte wrap-around slow path used by 7AE0 and 7598.
 @inline(always)
@@ -207,8 +229,7 @@ priv fn e3h_store_aabb(
     max_v: simd<f32, 4>,
 ) {
     if dst_m <= E3H_LS_SIZE - 32u32 {
-        e3h_st_f4_raw(mut ls, (dst_m + 0x10u32).to_u64(), max_v)
-        e3h_st_f4_raw(mut ls, dst_m.to_u64(), min_v)
+        e3h_st_f4x2_raw(mut ls, dst_m.to_u64(), min_v, max_v)
     } else {
         e3h_st_f4(mut ls, dst_m + 0x10u32, max_v)
         e3h_st_f4(mut ls, dst_m, min_v)

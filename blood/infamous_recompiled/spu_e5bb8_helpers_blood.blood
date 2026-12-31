@@ -178,6 +178,28 @@ priv fn e5bb8h_ls_store_f32x4_be(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
     std.simd.u8x16.store(sw, mut ls, off)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn e5bb8h_ls_store_f32x4_pair_be(
+    mut ls: [u8],
+    off: u64,
+    lo: simd<f32, 4>,
+    hi: simd<f32, 4>,
+) {
+    let bswap32 = std.simd.u8x32.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.f32x4.store(lo, mut tmp, 0u64)
+    std.simd.f32x4.store(hi, mut tmp, 16u64)
+    let raw = std.simd.u8x32.load(tmp, 0u64)
+    let sw = std.simd.u8x32.swizzle(raw, bswap32)
+    std.simd.u8x32.store(sw, mut ls, off)
+}
+
 // ----------------------------------------------------------------------------
 // 1. spu_nk_e5BB8_9390 -- scalar FP16 -> FP32 bits in r3.w0
 // ----------------------------------------------------------------------------
@@ -346,10 +368,16 @@ pub fn spu_nk_e5BB8_8E30(mut ls: [u8], mut gpr: [u32]) {
     let r2 = std.simd.f32x4.fma(std.simd.f32x4.mul(axis, ax_z), omc, b2)
     let r3 = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32])
 
-    // Each 16-byte row wraps independently modulo 256 KiB, matching both the
-    // contiguous fast path and the aligned-wrap slow path of the C kernel.
-    e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x00u32, r0)
-    e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x10u32, r1)
-    e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x20u32, r2)
-    e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x30u32, r3)
+    // Fast path: when all four rows are contiguous, emit two 32-byte stores.
+    // Otherwise each 16-byte row wraps independently modulo 256 KiB, matching
+    // both the contiguous fast path and the aligned-wrap slow path of the C kernel.
+    if dst_m <= E5BB8H_LS_SIZE - 64u32 {
+        e5bb8h_ls_store_f32x4_pair_be(mut ls, dst_m.to_u64(), r0, r1)
+        e5bb8h_ls_store_f32x4_pair_be(mut ls, (dst_m + 0x20u32).to_u64(), r2, r3)
+    } else {
+        e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x00u32, r0)
+        e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x10u32, r1)
+        e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x20u32, r2)
+        e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x30u32, r3)
+    }
 }

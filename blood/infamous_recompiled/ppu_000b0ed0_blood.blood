@@ -242,11 +242,11 @@ priv fn b0ed0_sdiv_i32(num: i32, den: i32) -> i32 {
 @inline(always)
 @overflow(wrap)
 priv fn b0ed0_zero_weights(mut vm: [u8], weights_ea: u32) {
-    let zero16 = std.simd.u8x16.splat(0u8)
+    let zero32 = std.simd.u8x32.splat(0u8)
     let off = weights_ea.to_u64()
     let i: u64 = 0u64
-    while i < 30u64 {
-        std.simd.u8x16.store(zero16, mut vm, off + i * 16u64)
+    while i < 15u64 {
+        std.simd.u8x32.store(zero32, mut vm, off + i * 32u64)
         i += 1u64
     }
 }

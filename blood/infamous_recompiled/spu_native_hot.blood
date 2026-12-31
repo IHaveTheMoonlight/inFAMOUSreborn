@@ -220,7 +220,25 @@ pub fn native_jobmod_69f0_f16_to_f32_bits_x4(h: simd<u32, 4>) -> simd<u32, 4> {
     sign | exp_bits | mant
 }
 
-// Zero-alloc 4-wide batch f16 -> f32 conversion matching 0x00009390 bit-for-bit.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_jobmod_69f0_f16_to_f32_bits_x8(h: simd<u32, 8>) -> simd<u32, 8> {
+    let zero = std.simd.u32x8.splat(0u32)
+    let bits = h & std.simd.u32x8.splat(0xFFFFu32)
+    let sign = (bits >> std.simd.u32x8.splat(15u32)) << std.simd.u32x8.splat(31u32)
+    let exp = (bits >> std.simd.u32x8.splat(10u32)) & std.simd.u32x8.splat(0x1Fu32)
+    let mant = (bits & std.simd.u32x8.splat(0x3FFu32)) << std.simd.u32x8.splat(13u32)
+    let nz = exp != zero
+    let exp_bits = std.simd.u32x8.select(
+        nz,
+        (exp + std.simd.u32x8.splat(112u32)) << std.simd.u32x8.splat(23u32),
+        zero,
+    )
+    sign | exp_bits | mant
+}
+
+// Zero-alloc 8-wide batch f16 -> f32 conversion matching 0x00009390 bit-for-bit.
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_jobmod_69f0_f16_to_f32_batch_simd(
@@ -229,6 +247,31 @@ pub fn native_jobmod_69f0_f16_to_f32_batch_simd(
     count: u64,
 ) {
     let i: u64 = 0u64
+    while i + 8u64 <= count {
+        let hv = std.simd.u32x8.from_array([
+            src_h[i].to_u32(),
+            src_h[i + 1u64].to_u32(),
+            src_h[i + 2u64].to_u32(),
+            src_h[i + 3u64].to_u32(),
+            src_h[i + 4u64].to_u32(),
+            src_h[i + 5u64].to_u32(),
+            src_h[i + 6u64].to_u32(),
+            src_h[i + 7u64].to_u32(),
+        ])
+        let fv = std.simd.u32x8.to_array(native_jobmod_69f0_f16_to_f32_bits_x8(hv))
+        let out = std.simd.f32x8.from_array([
+            std.f32.from_bits(fv[0]),
+            std.f32.from_bits(fv[1]),
+            std.f32.from_bits(fv[2]),
+            std.f32.from_bits(fv[3]),
+            std.f32.from_bits(fv[4]),
+            std.f32.from_bits(fv[5]),
+            std.f32.from_bits(fv[6]),
+            std.f32.from_bits(fv[7]),
+        ])
+        std.simd.f32x8.store_slice(out, mut dst_f32, i)
+        i += 8u64
+    }
     while i + 4u64 <= count {
         let hv = std.simd.u32x4.from_array([
             src_h[i].to_u32(),
@@ -444,6 +487,28 @@ priv fn store_f32x4_be_words(mut dst: [u8], off: u64, v: simd<f32, 4>) {
     std.simd.u8x16.store(sw, mut dst, off)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn store_f32x4_pair_be_words(
+    mut dst: [u8],
+    off: u64,
+    lo: simd<f32, 4>,
+    hi: simd<f32, 4>,
+) {
+    let bswap32 = std.simd.u8x32.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.f32x4.store(lo, mut tmp, 0u64)
+    std.simd.f32x4.store(hi, mut tmp, 16u64)
+    let raw = std.simd.u8x32.load(tmp, 0u64)
+    let sw = std.simd.u8x32.swizzle(raw, bswap32)
+    std.simd.u8x32.store(sw, mut dst, off)
+}
+
 // Bounds-checked zero-alloc 72-byte big-endian record packer matching 0xB688:
 //   [+0x00] = 0x00441EFC (record header magic)
 //   [+0x04] = tag_word
@@ -463,10 +528,8 @@ pub fn native_jobmod_b668_pack_record72(
     write_be_u32_checked(mut dst, off, 0x00441EFCu32)
     write_be_u32_checked(mut dst, off + 4u64, tag_word)
 
-    store_f32x4_be_words(mut dst, off + 8u64, m.r0)
-    store_f32x4_be_words(mut dst, off + 24u64, m.r1)
-    store_f32x4_be_words(mut dst, off + 40u64, m.r2)
-    store_f32x4_be_words(mut dst, off + 56u64, m.r3)
+    store_f32x4_pair_be_words(mut dst, off + 8u64, m.r0, m.r1)
+    store_f32x4_pair_be_words(mut dst, off + 40u64, m.r2, m.r3)
     true
 }
 
@@ -954,10 +1017,8 @@ pub fn native_jobmod_55b0_pack_node64_be(mut dst: [u8], off: u64, xformed: Mat4)
     if off > dst.len() || dst.len() - off < 64u64 {
         return false
     }
-    store_f32x4_be_words(mut dst, off, xformed.r0)
-    store_f32x4_be_words(mut dst, off + 16u64, xformed.r1)
-    store_f32x4_be_words(mut dst, off + 32u64, xformed.r2)
-    store_f32x4_be_words(mut dst, off + 48u64, xformed.r3)
+    store_f32x4_pair_be_words(mut dst, off, xformed.r0, xformed.r1)
+    store_f32x4_pair_be_words(mut dst, off + 32u64, xformed.r2, xformed.r3)
     true
 }
 

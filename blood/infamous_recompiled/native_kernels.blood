@@ -273,10 +273,32 @@ pub fn native_pm_wwsjob_ls_fill64(mut ls: [u8], dst_addr: u32, byte_len: u32, va
         (val_hi >> 24u32).to_u8(), (val_hi >> 16u32).to_u8(), (val_hi >> 8u32).to_u8(), val_hi.to_u8(),
         (val_lo >> 24u32).to_u8(), (val_lo >> 16u32).to_u8(), (val_lo >> 8u32).to_u8(), val_lo.to_u8(),
     ]
+    let pat_bytes32: [u8; 32] = [
+        (val_hi >> 24u32).to_u8(), (val_hi >> 16u32).to_u8(), (val_hi >> 8u32).to_u8(), val_hi.to_u8(),
+        (val_lo >> 24u32).to_u8(), (val_lo >> 16u32).to_u8(), (val_lo >> 8u32).to_u8(), val_lo.to_u8(),
+        (val_hi >> 24u32).to_u8(), (val_hi >> 16u32).to_u8(), (val_hi >> 8u32).to_u8(), val_hi.to_u8(),
+        (val_lo >> 24u32).to_u8(), (val_lo >> 16u32).to_u8(), (val_lo >> 8u32).to_u8(), val_lo.to_u8(),
+        (val_hi >> 24u32).to_u8(), (val_hi >> 16u32).to_u8(), (val_hi >> 8u32).to_u8(), val_hi.to_u8(),
+        (val_lo >> 24u32).to_u8(), (val_lo >> 16u32).to_u8(), (val_lo >> 8u32).to_u8(), val_lo.to_u8(),
+        (val_hi >> 24u32).to_u8(), (val_hi >> 16u32).to_u8(), (val_hi >> 8u32).to_u8(), val_hi.to_u8(),
+        (val_lo >> 24u32).to_u8(), (val_lo >> 16u32).to_u8(), (val_lo >> 8u32).to_u8(), val_lo.to_u8(),
+    ]
+    let pat_v32 = std.simd.u8x32.from_array(pat_bytes32)
     let pat_v = std.simd.u8x16.from_array(pat_bytes)
     let cur = (dst_addr & ps3_cpu_state.SPU_LS_MASK).to_u64()
     let rem = byte_len.to_u64()
     let cap = ls.len()
+    while rem >= 64u64 && cur + 64u64 <= cap {
+        std.simd.u8x32.store(pat_v32, mut ls, cur)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 32u64)
+        cur += 64u64
+        rem -= 64u64
+    }
+    while rem >= 32u64 && cur + 32u64 <= cap {
+        std.simd.u8x32.store(pat_v32, mut ls, cur)
+        cur += 32u64
+        rem -= 32u64
+    }
     while rem >= 16u64 && cur + 16u64 <= cap {
         std.simd.u8x16.store(pat_v, mut ls, cur)
         cur += 16u64
@@ -334,6 +356,19 @@ pub fn native_ppu_table_find_u32(table: [u32], needle: u32) -> i32 {
     let n = table.len()
     let i: u64 = 0u64
     let needle8 = std.simd.u32x8.splat(needle)
+    while i + 16u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(table, i)
+        let v1 = std.simd.u32x8.load_slice(table, i + 8u64)
+        let m0 = std.simd.boolx8.bitmask(v0 == needle8)
+        let m1 = std.simd.boolx8.bitmask(v1 == needle8)
+        if (m0 | m1) != 0u32 {
+            if m0 != 0u32 {
+                return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32()
+            }
+            return (i + 8u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32()
+        }
+        i += 16u64
+    }
     while i + 8u64 <= n {
         let m = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i) == needle8)
         if m != 0u32 {

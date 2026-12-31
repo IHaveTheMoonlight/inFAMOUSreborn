@@ -97,14 +97,10 @@ priv fn ppu0020_copy_64_aligned(
 ) {
     let s0 = src_aligned.to_u64()
     let d0 = dst_aligned.to_u64()
-    let v0 = std.simd.u8x16.load(vm, s0)
-    std.simd.u8x16.store(v0, mut vm, d0)
-    let v1 = std.simd.u8x16.load(vm, s0 + 16u64)
-    std.simd.u8x16.store(v1, mut vm, d0 + 16u64)
-    let v2 = std.simd.u8x16.load(vm, s0 + 32u64)
-    std.simd.u8x16.store(v2, mut vm, d0 + 32u64)
-    let v3 = std.simd.u8x16.load(vm, s0 + 48u64)
-    std.simd.u8x16.store(v3, mut vm, d0 + 48u64)
+    let v0 = std.simd.u8x32.load(vm, s0)
+    std.simd.u8x32.store(v0, mut vm, d0)
+    let v1 = std.simd.u8x32.load(vm, s0 + 32u64)
+    std.simd.u8x32.store(v1, mut vm, d0 + 32u64)
 }
 
 // ============================================================================

@@ -626,17 +626,11 @@ pub fn native_edf40_63d8(mut ls: [u8], mut gpr: [u32]) -> i32 {
 
     // r21 = mullo_epi32(r3_new & 0xFFFF, 44)
     // r10 = slli_epi32(mullo_epi16(srli_epi32(r3_new, 16), 44), 16)
-    let r3n = std.simd.u32x4.to_array(r3_new)
-    let r21_lanes: [u32; 4] = [0u32; 4]
-    let r10_lanes: [u32; 4] = [0u32; 4]
-    for i in 0u64..4u64 {
-        let lane = r3n[i]
-        r21_lanes[i] = (lane & 0xFFFFu32).wrapping_mul(44u32)
-        let hi = (lane >> 16u32).wrapping_mul(44u32)
-        r10_lanes[i] = (hi & 0xFFFFu32) << 16u32
-    }
-    let r21 = std.simd.u32x4.from_array(r21_lanes)
-    let r10 = std.simd.u32x4.from_array(r10_lanes)
+    let k44 = std.simd.u32x4.splat(44u32)
+    let kffff = std.simd.u32x4.splat(0xFFFFu32)
+    let r21 = (r3_new & kffff) * k44
+    let hi_mul = (r3_new >> std.simd.u32x4.splat(16u32)) * k44
+    let r10 = (hi_mul & kffff) << std.simd.u32x4.splat(16u32)
 
     let r89 = std.simd.u32x4.splat(0u32)
     let r8 = edf40k_cuflt_155(r100)

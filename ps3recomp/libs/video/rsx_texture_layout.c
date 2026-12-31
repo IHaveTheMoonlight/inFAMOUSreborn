@@ -179,6 +179,42 @@ static inline u32 rsx_row_counter_next(rsx_row_counter* r, u32 y)
     return rsx_swizzle_offset_i(0u, y, r->l2w, r->l2h);
 }
 
+#if defined(RSX_TEX_SSSE3) || defined(RSX_TEX_NEON)
+/* Per-tile-row iterator: yields the Morton texel offset of (0, 4*t) for
+ * tile rows t = 0,1,2,...  With min(log2w, log2h) = m >= 2, the low m bits of
+ * y = 4*t spread to bits 5..2m-1 while the remaining y bits shift to 2m, which
+ * is the same increment/wrap counter shape as one texel row -- one
+ * subtract/and per 4-row tile group instead of a full spread/interleave. */
+typedef struct {
+    rsx_morton_counter c;
+    u32 l2w, l2h;
+    int fast;
+} rsx_tile_row_counter;
+
+static inline void rsx_tile_row_counter_init(rsx_tile_row_counter* r,
+                                              u32 log2w, u32 log2h)
+{
+    const u32 m = (log2w < log2h) ? log2w : log2h;
+    r->l2w = log2w; r->l2h = log2h;
+    if (__builtin_expect(m >= 2u && m <= 15u, 1)) {
+        rsx_morton_counter_init(&r->c,
+            rsx_morton_spread16((1u << (m - 2u)) - 1u) << 5,
+            1u << (2u * m));
+        r->fast = 1;
+    } else {
+        rsx_morton_counter_init(&r->c, 0u, 0u);
+        r->fast = 0;
+    }
+}
+
+static inline u32 rsx_tile_row_counter_next(rsx_tile_row_counter* r, u32 y)
+{
+    if (__builtin_expect(r->fast, 1))
+        return rsx_morton_counter_next(&r->c);
+    return rsx_swizzle_offset_i(0u, y, r->l2w, r->l2h);
+}
+#endif
+
 void rsx_texture_layout(u32 rsx_fmt, u32 w, u32 h, rsx_tex_layout* out)
 {
     rsx_texture_layout_pitched(rsx_fmt, w, h, 0, out);
@@ -503,6 +539,18 @@ static void rsx_decode_linear32_argb_span(u8* d, const u8* sr, u32 n,
         }
 #ifdef RSX_TEX_AVX2
         const __m256i am256 = _mm256_set1_epi32((int)amask);
+        for (; x + 32u <= n; x += 32u) {
+            const u8* sp = sr + (size_t)x * 4u;
+            u8* dp = d + (size_t)x * 4u;
+            const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sp));
+            const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sp + 32u));
+            const __m256i v2 = _mm256_loadu_si256((const __m256i*)(sp + 64u));
+            const __m256i v3 = _mm256_loadu_si256((const __m256i*)(sp + 96u));
+            _mm256_storeu_si256((__m256i*)(dp),        _mm256_or_si256(v0, am256));
+            _mm256_storeu_si256((__m256i*)(dp + 32u),  _mm256_or_si256(v1, am256));
+            _mm256_storeu_si256((__m256i*)(dp + 64u),  _mm256_or_si256(v2, am256));
+            _mm256_storeu_si256((__m256i*)(dp + 96u),  _mm256_or_si256(v3, am256));
+        }
         for (; x + 16u <= n; x += 16u) {
             const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sr + (size_t)x * 4u));
             const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sr + (size_t)x * 4u + 32u));
@@ -592,6 +640,18 @@ static void rsx_decode_linear32_argb_span(u8* d, const u8* sr, u32 n,
 #endif
     if (!amask) {
 #ifdef RSX_TEX_AVX2
+        for (; x + 32u <= n; x += 32u) {
+            const u8* sp = sr + (size_t)x * 4u;
+            u8* dp = d + (size_t)x * 4u;
+            const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sp));
+            const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sp + 32u));
+            const __m256i v2 = _mm256_loadu_si256((const __m256i*)(sp + 64u));
+            const __m256i v3 = _mm256_loadu_si256((const __m256i*)(sp + 96u));
+            _mm256_storeu_si256((__m256i*)(dp),        _mm256_shuffle_epi8(v0, shuf256));
+            _mm256_storeu_si256((__m256i*)(dp + 32u),  _mm256_shuffle_epi8(v1, shuf256));
+            _mm256_storeu_si256((__m256i*)(dp + 64u),  _mm256_shuffle_epi8(v2, shuf256));
+            _mm256_storeu_si256((__m256i*)(dp + 96u),  _mm256_shuffle_epi8(v3, shuf256));
+        }
         for (; x + 16u <= n; x += 16u) {
             const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sr + (size_t)x * 4u));
             const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sr + (size_t)x * 4u + 32u));
@@ -657,6 +717,22 @@ static void rsx_decode_linear32_argb_span(u8* d, const u8* sr, u32 n,
         }
     } else {
 #ifdef RSX_TEX_AVX2
+        for (; x + 32u <= n; x += 32u) {
+            const u8* sp = sr + (size_t)x * 4u;
+            u8* dp = d + (size_t)x * 4u;
+            const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sp));
+            const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sp + 32u));
+            const __m256i v2 = _mm256_loadu_si256((const __m256i*)(sp + 64u));
+            const __m256i v3 = _mm256_loadu_si256((const __m256i*)(sp + 96u));
+            _mm256_storeu_si256((__m256i*)(dp),
+                _mm256_or_si256(_mm256_shuffle_epi8(v0, shuf256), am256));
+            _mm256_storeu_si256((__m256i*)(dp + 32u),
+                _mm256_or_si256(_mm256_shuffle_epi8(v1, shuf256), am256));
+            _mm256_storeu_si256((__m256i*)(dp + 64u),
+                _mm256_or_si256(_mm256_shuffle_epi8(v2, shuf256), am256));
+            _mm256_storeu_si256((__m256i*)(dp + 96u),
+                _mm256_or_si256(_mm256_shuffle_epi8(v3, shuf256), am256));
+        }
         for (; x + 16u <= n; x += 16u) {
             const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sr + (size_t)x * 4u));
             const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sr + (size_t)x * 4u + 32u));
@@ -751,6 +827,16 @@ static void rsx_bswap16_span(u8* d, const u8* s, size_t nbytes)
     const __m256i shuf256 = _mm256_setr_epi8(
         1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14,
         1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14);
+    for (; i + 128u <= nbytes; i += 128u) {
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(s + i));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(s + i + 32u));
+        const __m256i v2 = _mm256_loadu_si256((const __m256i*)(s + i + 64u));
+        const __m256i v3 = _mm256_loadu_si256((const __m256i*)(s + i + 96u));
+        _mm256_storeu_si256((__m256i*)(d + i),        _mm256_shuffle_epi8(v0, shuf256));
+        _mm256_storeu_si256((__m256i*)(d + i + 32u),  _mm256_shuffle_epi8(v1, shuf256));
+        _mm256_storeu_si256((__m256i*)(d + i + 64u),  _mm256_shuffle_epi8(v2, shuf256));
+        _mm256_storeu_si256((__m256i*)(d + i + 96u),  _mm256_shuffle_epi8(v3, shuf256));
+    }
     for (; i + 64u <= nbytes; i += 64u) {
         const __m256i v0 = _mm256_loadu_si256((const __m256i*)(s + i));
         const __m256i v1 = _mm256_loadu_si256((const __m256i*)(s + i + 32u));
@@ -830,6 +916,16 @@ static void rsx_bswap32_span(u8* d, const u8* s, size_t nbytes)
     const __m256i shuf256 = _mm256_setr_epi8(
         3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12,
         3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+    for (; i + 128u <= nbytes; i += 128u) {
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(s + i));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(s + i + 32u));
+        const __m256i v2 = _mm256_loadu_si256((const __m256i*)(s + i + 64u));
+        const __m256i v3 = _mm256_loadu_si256((const __m256i*)(s + i + 96u));
+        _mm256_storeu_si256((__m256i*)(d + i),        _mm256_shuffle_epi8(v0, shuf256));
+        _mm256_storeu_si256((__m256i*)(d + i + 32u),  _mm256_shuffle_epi8(v1, shuf256));
+        _mm256_storeu_si256((__m256i*)(d + i + 64u),  _mm256_shuffle_epi8(v2, shuf256));
+        _mm256_storeu_si256((__m256i*)(d + i + 96u),  _mm256_shuffle_epi8(v3, shuf256));
+    }
     for (; i + 64u <= nbytes; i += 64u) {
         const __m256i v0 = _mm256_loadu_si256((const __m256i*)(s + i));
         const __m256i v1 = _mm256_loadu_si256((const __m256i*)(s + i + 32u));
@@ -1166,14 +1262,27 @@ static inline uint8x16_t rsx_depth24_4x_neon(uint8x16_t raw)
 
 #ifdef RSX_TEX_AVX2
 #define RSX_LIN_PACKED16_AVX2(BASEF)                                                    \
+    for (; x + 32u <= n; x += 32u) {                                                    \
+        __m256i a0, b0, a1, b1;                                                         \
+        const u8* sp = s + (size_t)x * 2u;                                              \
+        u8* dp = d + (size_t)x * 4u;                                                    \
+        rsx_unpack_16x_packed16_avx2_inlane(                                            \
+            (BASEF), _mm256_loadu_si256((const __m256i*)(sp)), &a0, &b0);               \
+        _mm256_storeu_si256((__m256i*)(dp),       _mm256_permute2x128_si256(a0, b0, 0x20)); \
+        _mm256_storeu_si256((__m256i*)(dp + 32u), _mm256_permute2x128_si256(a0, b0, 0x31)); \
+        rsx_unpack_16x_packed16_avx2_inlane(                                            \
+            (BASEF), _mm256_loadu_si256((const __m256i*)(sp + 32u)), &a1, &b1);         \
+        _mm256_storeu_si256((__m256i*)(dp + 64u), _mm256_permute2x128_si256(a1, b1, 0x20)); \
+        _mm256_storeu_si256((__m256i*)(dp + 96u), _mm256_permute2x128_si256(a1, b1, 0x31)); \
+    }                                                                                   \
     for (; x + 16u <= n; x += 16u) {                                                    \
         __m256i a, b;                                                                   \
+        const u8* sp = s + (size_t)x * 2u;                                              \
+        u8* dp = d + (size_t)x * 4u;                                                    \
         rsx_unpack_16x_packed16_avx2_inlane(                                            \
-            (BASEF), _mm256_loadu_si256((const __m256i*)(s + (size_t)x * 2u)), &a, &b); \
-        _mm_storeu_si128((__m128i*)(d + (size_t)x * 4u),        _mm256_castsi256_si128(a));       \
-        _mm_storeu_si128((__m128i*)(d + (size_t)x * 4u + 16u),  _mm256_castsi256_si128(b));       \
-        _mm_storeu_si128((__m128i*)(d + (size_t)x * 4u + 32u),  _mm256_extracti128_si256(a, 1));  \
-        _mm_storeu_si128((__m128i*)(d + (size_t)x * 4u + 48u),  _mm256_extracti128_si256(b, 1));  \
+            (BASEF), _mm256_loadu_si256((const __m256i*)(sp)), &a, &b);                 \
+        _mm256_storeu_si256((__m256i*)(dp),       _mm256_permute2x128_si256(a, b, 0x20)); \
+        _mm256_storeu_si256((__m256i*)(dp + 32u), _mm256_permute2x128_si256(a, b, 0x31)); \
     }
 #else
 #define RSX_LIN_PACKED16_AVX2(BASEF)
@@ -1319,6 +1428,14 @@ static void rsx_decode_linear_y16x16_rgba8_span(const rsx_tex_layout* tl, u8* d,
     (void)tl;
     u32 x = 0;
 #ifdef RSX_TEX_AVX2
+    for (; x + 16u <= n; x += 16u) {
+        const u8* sp = s + (size_t)x * 4u;
+        u8* dp = d + (size_t)x * 4u;
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sp));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sp + 32u));
+        _mm256_storeu_si256((__m256i*)(dp),       rsx_y16x16_8x_avx2(v0));
+        _mm256_storeu_si256((__m256i*)(dp + 32u), rsx_y16x16_8x_avx2(v1));
+    }
     for (; x + 8u <= n; x += 8u) {
         const __m256i v = _mm256_loadu_si256((const __m256i*)(s + (size_t)x * 4u));
         _mm256_storeu_si256((__m256i*)(d + (size_t)x * 4u), rsx_y16x16_8x_avx2(v));
@@ -1366,6 +1483,14 @@ static void rsx_decode_linear_depth24_span(const rsx_tex_layout* tl, u8* d,
     (void)tl;
     u32 x = 0;
 #ifdef RSX_TEX_AVX2
+    for (; x + 16u <= n; x += 16u) {
+        const u8* sp = s + (size_t)x * 4u;
+        u8* dp = d + (size_t)x * 4u;
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sp));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sp + 32u));
+        _mm256_storeu_si256((__m256i*)(dp),       rsx_depth24_8x_avx2(v0));
+        _mm256_storeu_si256((__m256i*)(dp + 32u), rsx_depth24_8x_avx2(v1));
+    }
     for (; x + 8u <= n; x += 8u) {
         const __m256i v = _mm256_loadu_si256((const __m256i*)(s + (size_t)x * 4u));
         _mm256_storeu_si256((__m256i*)(d + (size_t)x * 4u), rsx_depth24_8x_avx2(v));
@@ -1605,8 +1730,10 @@ static inline __m128i rsx_tile32_apply_sse(rsx_tile32_op op, __m128i v,
         const __m256i am256   = (AM256);                                                     \
         (void)shuf256; (void)am256;                                                          \
         RSX_TEX_ALIGN32 u8 strip[4][4096];                                                      \
+        rsx_tile_row_counter yc;                                                             \
+        rsx_tile_row_counter_init(&yc, l2w, l2h);                                            \
         for (u32 y = 0; y < h; y += 4u) {                                                    \
-            const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 4u;         \
+            const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 4u;             \
             for (u32 bx0 = 0; bx0 < nbx; bx0 += 256u) {                                      \
                 const u32 bx_lim = (bx0 + 256u < nbx) ? (bx0 + 256u) : nbx;                  \
                 const u32 chunk_bytes = (bx_lim - bx0) << 4;                                 \
@@ -1629,7 +1756,14 @@ static inline __m128i rsx_tile32_apply_sse(rsx_tile32_op op, __m128i v,
                 }                                                                            \
                 for (u32 r = 0; r < 4u; r++) {                                               \
                     u8* dr = d + (size_t)(y + r) * dst_pitch + dst_x0;                       \
-                    for (u32 x = 0; x < chunk_bytes; x += 32u)                               \
+                    u32 x = 0;                                                               \
+                    for (; x + 64u <= chunk_bytes; x += 64u) {                               \
+                        _mm256_stream_si256((__m256i*)(dr + x),                              \
+                                            _mm256_load_si256((const __m256i*)(strip[r] + x))); \
+                        _mm256_stream_si256((__m256i*)(dr + x + 32u),                        \
+                                            _mm256_load_si256((const __m256i*)(strip[r] + x + 32u))); \
+                    }                                                                        \
+                    for (; x < chunk_bytes; x += 32u)                                        \
                         _mm256_stream_si256((__m256i*)(dr + x),                              \
                                             _mm256_load_si256((const __m256i*)(strip[r] + x))); \
                 }                                                                            \
@@ -1648,8 +1782,10 @@ static inline __m128i rsx_tile32_apply_sse(rsx_tile32_op op, __m128i v,
         const __m256i shuf256 = (SHUF256);                                                   \
         const __m256i am256   = (AM256);                                                     \
         (void)shuf256; (void)am256;                                                          \
+        rsx_tile_row_counter yc;                                                             \
+        rsx_tile_row_counter_init(&yc, l2w, l2h);                                            \
         for (u32 y = 0; y < h; y += 4u) {                                                    \
-            const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 4u;         \
+            const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 4u;             \
             u8* d0 = d + (size_t)y * dst_pitch;                                              \
             u8* d1 = d0 + dst_pitch;                                                         \
             u8* d2 = d1 + dst_pitch;                                                         \
@@ -1693,8 +1829,10 @@ static inline __m128i rsx_tile32_apply_sse(rsx_tile32_op op, __m128i v,
         const __m128i shuf128 = (SHUF128);                                                   \
         const __m128i am128   = (AM128);                                                     \
         (void)shuf128; (void)am128;                                                          \
+        rsx_tile_row_counter yc;                                                             \
+        rsx_tile_row_counter_init(&yc, l2w, l2h);                                            \
         for (u32 y = 0; y < h; y += 4u) {                                                    \
-            const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 4u;         \
+            const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 4u;             \
             u8* d0 = d + (size_t)y * dst_pitch;                                              \
             u8* d1 = d0 + dst_pitch;                                                         \
             u8* d2 = d1 + dst_pitch;                                                         \
@@ -1796,8 +1934,10 @@ static void rsx_decode_swizzled_r8_tiles(u8* d, u32 dst_pitch, const u8* src,
 #endif
     const __m128i deint128 = _mm_setr_epi8(
         0, 1, 4, 5,  2, 3, 6, 7,  8, 9, 12, 13,  10, 11, 14, 15);
+    rsx_tile_row_counter yc;
+    rsx_tile_row_counter_init(&yc, l2w, l2h);
     for (u32 y = 0; y < h; y += 4u) {
-        const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h);
+        const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y);
         u8* d0 = d + (size_t)y * dst_pitch;
         u8* d1 = d0 + dst_pitch;
         u8* d2 = d1 + dst_pitch;
@@ -1805,6 +1945,27 @@ static void rsx_decode_swizzled_r8_tiles(u8* d, u32 dst_pitch, const u8* src,
         u32 bx = 0;
 #ifdef RSX_TEX_AVX2
         if (w >= 8u) {
+            for (; bx + 4u <= nbx; bx += 4u) {
+                const u8* pa_s = sy + xblk[bx];
+                const u8* pb_s = sy + xblk[bx + 2u];
+                const __m256i pa = _mm256_permutevar8x32_epi32(
+                    _mm256_shuffle_epi8(
+                        _mm256_loadu_si256((const __m256i*)pa_s), deint256),
+                    perm256);
+                const __m256i pb = _mm256_permutevar8x32_epi32(
+                    _mm256_shuffle_epi8(
+                        _mm256_loadu_si256((const __m256i*)pb_s), deint256),
+                    perm256);
+                const __m128i a01 = _mm256_castsi256_si128(pa);
+                const __m128i a23 = _mm256_extracti128_si256(pa, 1);
+                const __m128i b01 = _mm256_castsi256_si128(pb);
+                const __m128i b23 = _mm256_extracti128_si256(pb, 1);
+                const u32 dx = bx << 2;
+                _mm_storeu_si128((__m128i*)(d0 + dx), _mm_unpacklo_epi64(a01, b01));
+                _mm_storeu_si128((__m128i*)(d1 + dx), _mm_unpackhi_epi64(a01, b01));
+                _mm_storeu_si128((__m128i*)(d2 + dx), _mm_unpacklo_epi64(a23, b23));
+                _mm_storeu_si128((__m128i*)(d3 + dx), _mm_unpackhi_epi64(a23, b23));
+            }
             for (; bx + 2u <= nbx; bx += 2u) {
                 const u8* sblk = sy + xblk[bx];
                 const u32 dx = bx << 2;
@@ -1859,6 +2020,35 @@ static void rsx_decode_swizzled_r8_tiles(u8* d, u32 dst_pitch, const u8* src,
 #ifdef RSX_TEX_AVX2
 #define RSX_TILE16_AVX2_BODY(MODE, BASEF)                                                    \
     if (w >= 8u) {                                                                           \
+        if ((MODE) != 2) {                                                                   \
+            for (; bx + 4u <= nbx; bx += 4u) {                                               \
+                const u8* sblka = sy + xblk[bx];                                             \
+                const u8* sblkb = sy + xblk[bx + 2u];                                        \
+                const u32 dx = bx << 3;                                                      \
+                __m256i v0a = _mm256_loadu_si256((const __m256i*)(sblka));                   \
+                __m256i v1a = _mm256_loadu_si256((const __m256i*)(sblka + 32u));             \
+                __m256i v0b = _mm256_loadu_si256((const __m256i*)(sblkb));                   \
+                __m256i v1b = _mm256_loadu_si256((const __m256i*)(sblkb + 32u));             \
+                if ((MODE) == 1) {                                                           \
+                    v0a = _mm256_shuffle_epi8(v0a, bs16_256);                                \
+                    v1a = _mm256_shuffle_epi8(v1a, bs16_256);                                \
+                    v0b = _mm256_shuffle_epi8(v0b, bs16_256);                                \
+                    v1b = _mm256_shuffle_epi8(v1b, bs16_256);                                \
+                }                                                                            \
+                const __m256i p0a = _mm256_permutevar8x32_epi32(v0a, perm256);               \
+                const __m256i p1a = _mm256_permutevar8x32_epi32(v1a, perm256);               \
+                const __m256i p0b = _mm256_permutevar8x32_epi32(v0b, perm256);               \
+                const __m256i p1b = _mm256_permutevar8x32_epi32(v1b, perm256);               \
+                const __m256i r02a = _mm256_unpacklo_epi64(p0a, p1a);                        \
+                const __m256i r13a = _mm256_unpackhi_epi64(p0a, p1a);                        \
+                const __m256i r02b = _mm256_unpacklo_epi64(p0b, p1b);                        \
+                const __m256i r13b = _mm256_unpackhi_epi64(p0b, p1b);                        \
+                _mm256_storeu_si256((__m256i*)(d0 + dx), _mm256_permute2x128_si256(r02a, r02b, 0x20)); \
+                _mm256_storeu_si256((__m256i*)(d1 + dx), _mm256_permute2x128_si256(r13a, r13b, 0x20)); \
+                _mm256_storeu_si256((__m256i*)(d2 + dx), _mm256_permute2x128_si256(r02a, r02b, 0x31)); \
+                _mm256_storeu_si256((__m256i*)(d3 + dx), _mm256_permute2x128_si256(r13a, r13b, 0x31)); \
+            }                                                                                \
+        }                                                                                    \
         for (; bx + 2u <= nbx; bx += 2u) {                                                   \
             const u8* sblk = sy + xblk[bx];                                                  \
             const u32 dx = bx << ((MODE) == 2 ? 4u : 3u);                                    \
@@ -1943,8 +2133,10 @@ static void rsx_decode_swizzled_r8_tiles(u8* d, u32 dst_pitch, const u8* src,
 
 #define RSX_TILE16_LOOP(MODE, BASEF)                                                         \
     do {                                                                                     \
+        rsx_tile_row_counter yc;                                                             \
+        rsx_tile_row_counter_init(&yc, l2w, l2h);                                            \
         for (u32 y = 0; y < h; y += 4u) {                                                    \
-            const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 2u;         \
+            const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 2u;             \
             u8* d0 = d + (size_t)y * dst_pitch;                                              \
             u8* d1 = d0 + dst_pitch;                                                         \
             u8* d2 = d1 + dst_pitch;                                                         \
@@ -2037,8 +2229,10 @@ static void rsx_decode_swizzled_64bit_bswap16_tiles(u8* d, u32 dst_pitch,
         1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14);
 #endif
 
+    rsx_tile_row_counter yc;
+    rsx_tile_row_counter_init(&yc, l2w, l2h);
     for (u32 y = 0; y < h; y += 4u) {
-        const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 8u;
+        const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 8u;
         u8* d0 = d + (size_t)y * dst_pitch;
         u8* d1 = d0 + dst_pitch;
         u8* d2 = d1 + dst_pitch;
@@ -2087,8 +2281,10 @@ static void rsx_decode_swizzled_128bit_bswap32_tiles(u8* d, u32 dst_pitch,
         3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
 #endif
 
+    rsx_tile_row_counter yc;
+    rsx_tile_row_counter_init(&yc, l2w, l2h);
     for (u32 y = 0; y < h; y += 4u) {
-        const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 16u;
+        const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 16u;
         u8* d0 = d + (size_t)y * dst_pitch;
         u8* d1 = d0 + dst_pitch;
         u8* d2 = d1 + dst_pitch;
@@ -2150,8 +2346,10 @@ static inline uint8x16_t rsx_tile32_apply_neon(rsx_tile32_op op, uint8x16_t v,
         const uint8x16_t shuf_v = (SHUFVEC);                                                \
         const uint8x16_t am_v = (AMVEC);                                                    \
         (void)shuf_v; (void)am_v;                                                           \
+        rsx_tile_row_counter yc;                                                            \
+        rsx_tile_row_counter_init(&yc, l2w, l2h);                                           \
         for (u32 y = 0; y < h; y += 4u) {                                                   \
-            const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 4u;        \
+            const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 4u;            \
             u8* d0 = d + (size_t)y * dst_pitch;                                             \
             u8* d1 = d0 + dst_pitch;                                                        \
             u8* d2 = d1 + dst_pitch;                                                        \
@@ -2218,14 +2416,39 @@ static void rsx_decode_swizzled_r8_tiles(u8* d, u32 dst_pitch, const u8* src,
     };
     const uint8x16_t deint = vld1q_u8(k_deint);
 
+    rsx_tile_row_counter yc;
+    rsx_tile_row_counter_init(&yc, l2w, l2h);
     for (u32 y = 0; y < h; y += 4u) {
-        const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h);
+        const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y);
         u8* d0 = d + (size_t)y * dst_pitch;
         u8* d1 = d0 + dst_pitch;
         u8* d2 = d1 + dst_pitch;
         u8* d3 = d2 + dst_pitch;
         u32 bx = 0;
         if (w >= 8u) {
+            for (; bx + 4u <= nbx; bx += 4u) {
+                const uint8x16_t a = vqtbl1q_u8(vld1q_u8(sy + xblk[bx]), deint);
+                const uint8x16_t b = vqtbl1q_u8(vld1q_u8(sy + xblk[bx + 1u]), deint);
+                const uint8x16_t c = vqtbl1q_u8(vld1q_u8(sy + xblk[bx + 2u]), deint);
+                const uint8x16_t d4 = vqtbl1q_u8(vld1q_u8(sy + xblk[bx + 3u]), deint);
+                const uint32x4x2_t za = vzipq_u32(vreinterpretq_u32_u8(a),
+                                                  vreinterpretq_u32_u8(b));
+                const uint32x4x2_t zb = vzipq_u32(vreinterpretq_u32_u8(c),
+                                                  vreinterpretq_u32_u8(d4));
+                const u32 dx = bx << 2;
+                const uint64x2_t qa0 = vreinterpretq_u64_u32(za.val[0]);
+                const uint64x2_t qa1 = vreinterpretq_u64_u32(za.val[1]);
+                const uint64x2_t qb0 = vreinterpretq_u64_u32(zb.val[0]);
+                const uint64x2_t qb1 = vreinterpretq_u64_u32(zb.val[1]);
+                vst1q_u8(d0 + dx, vreinterpretq_u8_u64(
+                    vcombine_u64(vget_low_u64(qa0), vget_low_u64(qb0))));
+                vst1q_u8(d1 + dx, vreinterpretq_u8_u64(
+                    vcombine_u64(vget_high_u64(qa0), vget_high_u64(qb0))));
+                vst1q_u8(d2 + dx, vreinterpretq_u8_u64(
+                    vcombine_u64(vget_low_u64(qa1), vget_low_u64(qb1))));
+                vst1q_u8(d3 + dx, vreinterpretq_u8_u64(
+                    vcombine_u64(vget_high_u64(qa1), vget_high_u64(qb1))));
+            }
             for (; bx + 2u <= nbx; bx += 2u) {
                 const uint8x16_t a = vqtbl1q_u8(vld1q_u8(sy + xblk[bx]), deint);
                 const uint8x16_t b = vqtbl1q_u8(vld1q_u8(sy + xblk[bx + 1u]), deint);
@@ -2258,8 +2481,10 @@ static void rsx_decode_swizzled_r8_tiles(u8* d, u32 dst_pitch, const u8* src,
 
 #define RSX_TILE16_NEON_LOOP(MODE, BASEF)                                                   \
     do {                                                                                    \
+        rsx_tile_row_counter yc;                                                            \
+        rsx_tile_row_counter_init(&yc, l2w, l2h);                                           \
         for (u32 y = 0; y < h; y += 4u) {                                                   \
-            const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 2u;        \
+            const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 2u;            \
             u8* d0 = d + (size_t)y * dst_pitch;                                             \
             u8* d1 = d0 + dst_pitch;                                                        \
             u8* d2 = d1 + dst_pitch;                                                        \
@@ -2385,8 +2610,10 @@ static void rsx_decode_swizzled_64bit_bswap16_tiles(u8* d, u32 dst_pitch,
     const u32 nbx = w >> 2;
     rsx_fill_xblk4(xblk, nbx, l2w, l2h, 8u);
 
+    rsx_tile_row_counter yc;
+    rsx_tile_row_counter_init(&yc, l2w, l2h);
     for (u32 y = 0; y < h; y += 4u) {
-        const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 8u;
+        const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 8u;
         u8* d0 = d + (size_t)y * dst_pitch;
         u8* d1 = d0 + dst_pitch;
         u8* d2 = d1 + dst_pitch;
@@ -2422,8 +2649,10 @@ static void rsx_decode_swizzled_128bit_bswap32_tiles(u8* d, u32 dst_pitch,
     const u32 nbx = w >> 2;
     rsx_fill_xblk4(xblk, nbx, l2w, l2h, 16u);
 
+    rsx_tile_row_counter yc;
+    rsx_tile_row_counter_init(&yc, l2w, l2h);
     for (u32 y = 0; y < h; y += 4u) {
-        const u8* sy = src + (size_t)rsx_swizzle_offset_i(0u, y, l2w, l2h) * 16u;
+        const u8* sy = src + (size_t)rsx_tile_row_counter_next(&yc, y) * 16u;
         u8* d0 = d + (size_t)y * dst_pitch;
         u8* d1 = d0 + dst_pitch;
         u8* d2 = d1 + dst_pitch;

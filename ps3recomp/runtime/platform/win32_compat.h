@@ -523,8 +523,16 @@ typedef SRWLOCK* PSRWLOCK;
 
 static inline void ps3__rwl_init(void* p) { pthread_rwlock_init((pthread_rwlock_t*)p, NULL); }
 static inline void ps3__rwl_fini(void* p) { pthread_rwlock_destroy((pthread_rwlock_t*)p); }
+/* Outlined so the common already-materialised path is a load and branch with
+ * no setup for the init/fini/size arguments on its stack frame. */
+static PS3__NOINLINE pthread_rwlock_t* ps3_srw_slow(SRWLOCK* l)
+{ return (pthread_rwlock_t*)ps3_lazy_obj_slow((void**)l, sizeof(pthread_rwlock_t), ps3__rwl_init, ps3__rwl_fini); }
 static PS3__ALWAYS_INLINE pthread_rwlock_t* ps3_srw(SRWLOCK* l)
-{ return (pthread_rwlock_t*)ps3_lazy_obj_d((void**)l, sizeof(pthread_rwlock_t), ps3__rwl_init, ps3__rwl_fini); }
+{
+    pthread_rwlock_t* cur = (pthread_rwlock_t*)__atomic_load_n((void**)l, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != NULL, 1)) return cur;
+    return ps3_srw_slow(l);
+}
 
 static PS3__ALWAYS_INLINE void InitializeSRWLock(SRWLOCK* l)          { *l = NULL; }
 static PS3__ALWAYS_INLINE void AcquireSRWLockExclusive(SRWLOCK* l)    { pthread_rwlock_wrlock(ps3_srw(l)); }
@@ -606,8 +614,14 @@ static inline void ps3__cv_fini(void* p)
     pthread_cond_destroy(&cv->c);
     pthread_mutex_destroy(&cv->m);
 }
+static PS3__NOINLINE ps3_condvar* ps3_cv_slow(CONDITION_VARIABLE* c)
+{ return (ps3_condvar*)ps3_lazy_obj_slow((void**)c, sizeof(ps3_condvar), ps3__cv_init, ps3__cv_fini); }
 static PS3__ALWAYS_INLINE ps3_condvar* ps3_cv(CONDITION_VARIABLE* c)
-{ return (ps3_condvar*)ps3_lazy_obj_d((void**)c, sizeof(ps3_condvar), ps3__cv_init, ps3__cv_fini); }
+{
+    ps3_condvar* cur = (ps3_condvar*)__atomic_load_n((void**)c, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != NULL, 1)) return cur;
+    return ps3_cv_slow(c);
+}
 
 static PS3__ALWAYS_INLINE void InitializeConditionVariable(CONDITION_VARIABLE* c) { *c = NULL; }
 static PS3__NOINLINE void ps3__cv_wake_slow(ps3_condvar* cv, int all)
@@ -749,8 +763,14 @@ static inline void ps3__once_fini(void* p)
     pthread_cond_destroy(&o->c);
     pthread_mutex_destroy(&o->m);
 }
+static PS3__NOINLINE ps3_init_once* ps3_once_slow(INIT_ONCE* once)
+{ return (ps3_init_once*)ps3_lazy_obj_slow((void**)&once->Ptr, sizeof(ps3_init_once), ps3__once_init, ps3__once_fini); }
 static PS3__ALWAYS_INLINE ps3_init_once* ps3_once(INIT_ONCE* once)
-{ return (ps3_init_once*)ps3_lazy_obj_d((void**)&once->Ptr, sizeof(ps3_init_once), ps3__once_init, ps3__once_fini); }
+{
+    ps3_init_once* cur = (ps3_init_once*)__atomic_load_n(&once->Ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != NULL, 1)) return cur;
+    return ps3_once_slow(once);
+}
 
 static PS3__ALWAYS_INLINE void InitOnceInitialize(PINIT_ONCE once) { once->Ptr = NULL; }
 
@@ -786,19 +806,30 @@ static PS3__NOINLINE BOOL ps3__once_execute_slow(ps3_init_once* o, PINIT_ONCE on
     return TRUE;
 }
 
+static PS3__NOINLINE BOOL ps3__once_resolve_slow(INIT_ONCE* once, PINIT_ONCE_FN fn,
+                                                  PVOID parameter, PVOID* context)
+{
+    ps3_init_once* o = ps3_once(once);
+    if (__builtin_expect(!o, 0)) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ps3__once_execute_slow(o, once, fn, parameter, context);
+}
+
 static PS3__ALWAYS_INLINE BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn,
                                                    PVOID parameter, PVOID* context)
 {
-    ps3_init_once* o = (once && fn) ? ps3_once(once) : NULL;
-    if (__builtin_expect(!o, 0)) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!once || !fn, 0)) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
 
     /* Lock-free fast path once initialisation completed (ACQUIRE pairs with
-     * RELEASE store of PS3_ONCE_DONE after o->context is published). */
-    if (__builtin_expect(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) == PS3_ONCE_DONE, 1)) {
+     * RELEASE store of PS3_ONCE_DONE after o->context is published). Keep the
+     * lazy-materialisation path out of line so callers do not reserve a frame
+     * for it on every already-initialised call. */
+    ps3_init_once* o = (ps3_init_once*)__atomic_load_n(&once->Ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(o != NULL &&
+        __atomic_load_n(&o->state, __ATOMIC_ACQUIRE) == PS3_ONCE_DONE, 1)) {
         if (context) *context = o->context;
         return TRUE;
     }
-    return ps3__once_execute_slow(o, once, fn, parameter, context);
+    return ps3__once_resolve_slow(once, fn, parameter, context);
 }
 
 /* ---------------------------------------------------------------------------

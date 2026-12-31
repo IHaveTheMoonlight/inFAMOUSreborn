@@ -207,9 +207,10 @@ static PS3__NOINLINE unsigned long long w32_mono_ns_scalar_slow(int mode)
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
 }
 
-static PS3__NOINLINE unsigned long long w32_mono_ns_anchor_slow(unsigned int cpu,
+static PS3__NOINLINE unsigned long long w32_mono_ns_anchor_slow(const ps3_w32_cpu_anchor* hint,
                                                                uint64_t now_tsc)
 {
+    unsigned int cpu = (unsigned int)(hint - s_w32_cpu_anchors);
     const ps3_w32_cpu_anchor* a = w32_anchor_init_cpu(cpu, &now_tsc);
     uint64_t tsc0  = a->tsc0;
     uint64_t mono0 = a->mono0_ns;
@@ -234,10 +235,10 @@ unsigned long long ps3_mono_ns_fast(void)
     unsigned int lo, hi, aux;
     __asm__ __volatile__("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
     uint64_t now_tsc = ((uint64_t)hi << 32) | lo;
-    unsigned int cpu = aux & (PS3_W32_CPU_ANCHOR_MAX - 1u);
-    const ps3_w32_cpu_anchor* a = &s_w32_cpu_anchors[cpu];
+    const ps3_w32_cpu_anchor* a =
+        &s_w32_cpu_anchors[aux & (PS3_W32_CPU_ANCHOR_MAX - 1u)];
     if (__builtin_expect(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE), 0))
-        return w32_mono_ns_anchor_slow(cpu, now_tsc);
+        return w32_mono_ns_anchor_slow(a, now_tsc);
     uint64_t tsc0  = a->tsc0;
     uint64_t mono0 = a->mono0_ns;
     uint64_t q32   = a->ns_q32;
@@ -401,7 +402,7 @@ static void ft_store(FILETIME* out, unsigned long long v)
 /* Is the object signaled right now? For a timer that means its due time has
  * passed, which is why timed waits below also wake at the earliest due time.
  * Call with s_lock held. */
-static int obj_signaled_locked(const ps3_obj* o, unsigned long long now)
+static PS3__NOINLINE int obj_signaled_locked(const ps3_obj* o, unsigned long long now)
 {
     switch (o->kind) {
     case OBJ_EVENT:     return __atomic_load_n(&o->signaled, __ATOMIC_RELAXED);
@@ -413,7 +414,7 @@ static int obj_signaled_locked(const ps3_obj* o, unsigned long long now)
 }
 
 /* Take the object: what a successful wait does to it. Call with s_lock held. */
-static void obj_consume_locked(ps3_obj* o, unsigned long long now)
+static PS3__NOINLINE void obj_consume_locked(ps3_obj* o, unsigned long long now)
 {
     switch (o->kind) {
     case OBJ_EVENT:     if (!o->manual) __atomic_store_n(&o->signaled, 0, __ATOMIC_RELAXED); break;
@@ -1503,17 +1504,62 @@ BOOL Thread32Next(HANDLE snapshot, THREADENTRY32* entry)
 }
 
 /* --- waits ----------------------------------------------------------------- */
+/* Waitable timers need a clock read and a due-time cap on each pass; keep
+ * that out of line so the common event/semaphore/thread wait stays compact. */
+static PS3__NOINLINE DWORD wait_single_timer(ps3_obj* o, DWORD ms)
+{
+    DWORD result = WAIT_TIMEOUT;
+
+    if (ms == 0) {
+        pthread_mutex_lock(&s_lock);
+        unsigned long long now = mono_ns();
+        if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; }
+        pthread_mutex_unlock(&s_lock);
+        if (result == WAIT_TIMEOUT) SetLastError(ERROR_TIMEOUT);
+        return result;
+    }
+
+    unsigned long long deadline = 0ull;
+    int deadline_set = (ms == INFINITE);
+    int timed = (ms != INFINITE);
+    int ref_held = 0;
+    pthread_mutex_lock(&s_lock);
+    for (;;) {
+        unsigned long long now = mono_ns();
+        if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; break; }
+        if (!ref_held) { o->refs++; ref_held = 1; }
+        if (timed && !deadline_set) {
+            deadline = now + (unsigned long long)ms * 1000000ull;
+            deadline_set = 1;
+        }
+        o->waiters++;
+        int wrc = wait_until_locked(&o->cv, deadline, obj_next_due_locked(o), now);
+        o->waiters--;
+        if (wrc == ETIMEDOUT) {
+            /* One last look: the state may have changed exactly at the deadline. */
+            now = mono_ns();
+            if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; }
+            break;
+        }
+    }
+    if (ref_held) obj_release_locked(o);
+    pthread_mutex_unlock(&s_lock);
+    if (result == WAIT_TIMEOUT) SetLastError(ERROR_TIMEOUT);
+    return result;
+}
+
 static PS3__NOINLINE DWORD wait_single_object(ps3_obj* o, DWORD ms)
 {
-    int is_timer = (o->kind == OBJ_TIMER);
+    if (__builtin_expect(o->kind == OBJ_TIMER, 0))
+        return wait_single_timer(o, ms);
+
     DWORD result = WAIT_TIMEOUT;
 
     if (ms == 0) {
         /* Polling needs no reference: the object cannot go away while s_lock
          * is held and the lock is never dropped. */
         pthread_mutex_lock(&s_lock);
-        unsigned long long now = is_timer ? mono_ns() : 0ull;
-        if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; }
+        if (obj_signaled_locked(o, 0ull)) { obj_consume_locked(o, 0ull); result = WAIT_OBJECT_0; }
         pthread_mutex_unlock(&s_lock);
         if (result == WAIT_TIMEOUT) SetLastError(ERROR_TIMEOUT);
         return result;
@@ -1524,34 +1570,32 @@ static PS3__NOINLINE DWORD wait_single_object(ps3_obj* o, DWORD ms)
      * once the wait can drop s_lock: CloseHandle cannot free the object while
      * s_lock is held, so an immediate consume needs no refcount churn. */
     unsigned long long deadline = 0ull;
-    int deadline_set = (ms == INFINITE);
+    unsigned long long now = 0ull;
+    int deadline_set = 0;
     int timed = (ms != INFINITE);
     int ref_held = 0;
     pthread_mutex_lock(&s_lock);
     for (;;) {
-        unsigned long long now = is_timer ? mono_ns() : 0ull;
-        if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; break; }
+        if (obj_signaled_locked(o, 0ull)) { obj_consume_locked(o, 0ull); result = WAIT_OBJECT_0; break; }
         if (!ref_held) { o->refs++; ref_held = 1; }
         if (timed) {
             if (!deadline_set) {
-                if (!is_timer) now = mono_ns();
+                now = mono_ns();
                 deadline = now + (unsigned long long)ms * 1000000ull;
                 deadline_set = 1;
             }
 #if !defined(__linux__)
-            else if (!is_timer) {
+            else {
                 now = mono_ns();
             }
 #endif
         }
         o->waiters++;
-        int wrc = wait_until_locked(&o->cv, deadline,
-                                    is_timer ? obj_next_due_locked(o) : 0ull, now);
+        int wrc = wait_until_locked(&o->cv, deadline, 0ull, now);
         o->waiters--;
         if (wrc == ETIMEDOUT) {
             /* One last look: the state may have changed exactly at the deadline. */
-            now = is_timer ? mono_ns() : 0ull;
-            if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; }
+            if (obj_signaled_locked(o, 0ull)) { obj_consume_locked(o, 0ull); result = WAIT_OBJECT_0; }
             break;
         }
     }
@@ -1745,6 +1789,13 @@ static inline int pl_equal_aligned(const volatile void* a, const void* cmp, size
     default: return 0;
     }
 }
+/* Timeout re-check leg, outlined so wait_on_address_generic carries one
+ * inline size dispatch instead of two and pays the extra call only on the
+ * rare timed-out wake. */
+static PS3__NOINLINE int pl_equal_recheck(const volatile void* a, const void* cmp, size_t size)
+{
+    return pl_equal(a, cmp, size);
+}
 
 #if defined(__linux__)
 /* Timed futex leg, outlined so wait_on_address_u32_slow's infinite path and
@@ -1834,7 +1885,7 @@ static PS3__NOINLINE BOOL wait_on_address_generic(volatile VOID* address, PVOID 
         } else {
             rc = pl_cond_timedwait_bucket(b, ms);
         }
-        if (rc == ETIMEDOUT && pl_equal(address, compare, size)) ok = FALSE;
+        if (rc == ETIMEDOUT && pl_equal_recheck(address, compare, size)) ok = FALSE;
     }
     __atomic_fetch_sub(&s_pl_w[b].packed, (1ull << 32), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s_pl[b].m);
@@ -1900,7 +1951,7 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
 }
 
 static PS3__NOINLINE void wake_addr_slow(PVOID address, uint64_t w,
-                                         unsigned b, int wake_all)
+                                         const pl_wait_slot* slot, int wake_all)
 {
 #if defined(__linux__)
     if (((uint32_t)w != 0u) && (((uintptr_t)address & 3u) == 0))
@@ -1913,6 +1964,7 @@ static PS3__NOINLINE void wake_addr_slow(PVOID address, uint64_t w,
     if ((w >> 32) != 0ull) {
         /* A parking-lot waiter registers only after pl_init(), so the buckets
          * are already initialised whenever the high word is non-zero. */
+        unsigned b = (unsigned)(slot - s_pl_w);
         pthread_mutex_lock(&s_pl[b].m);
         pthread_cond_broadcast(&s_pl[b].c);
         pthread_mutex_unlock(&s_pl[b].m);
@@ -1922,11 +1974,11 @@ static PS3__NOINLINE void wake_addr_slow(PVOID address, uint64_t w,
 static inline void ps3__wake_addr(PVOID address, int wake_all)
 {
     if (__builtin_expect(!address, 0)) return;
-    unsigned b = pl_bucket(address);
+    const pl_wait_slot* slot = &s_pl_w[pl_bucket(address)];
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    uint64_t w = __atomic_load_n(&s_pl_w[b].packed, __ATOMIC_ACQUIRE);
+    uint64_t w = __atomic_load_n(&slot->packed, __ATOMIC_ACQUIRE);
     if (__builtin_expect(w == 0ull, 1)) return;
-    wake_addr_slow(address, w, b, wake_all);
+    wake_addr_slow(address, w, slot, wake_all);
 }
 
 void WakeByAddressAll(PVOID address)    { ps3__wake_addr(address, 1); }

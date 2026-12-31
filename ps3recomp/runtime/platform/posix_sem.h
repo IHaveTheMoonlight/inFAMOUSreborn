@@ -48,7 +48,7 @@ typedef struct ps3_sem_impl {
 
 typedef struct { ps3_sem_impl* p; } ps3_sem_t;
 
-static inline int ps3_sem_init(ps3_sem_t* s, unsigned initial)
+PS3_SEM_COLD int ps3_sem_init(ps3_sem_t* s, unsigned initial)
 {
     ps3_sem_impl* p = (ps3_sem_impl*)calloc(1, sizeof *p);
     if (!p) { errno = ENOMEM; return -1; }
@@ -61,7 +61,7 @@ static inline int ps3_sem_init(ps3_sem_t* s, unsigned initial)
     return 0;
 }
 
-static inline int ps3_sem_destroy(ps3_sem_t* s)
+PS3_SEM_COLD int ps3_sem_destroy(ps3_sem_t* s)
 {
     ps3_sem_impl* p = s->p;
     if (!p) return 0;

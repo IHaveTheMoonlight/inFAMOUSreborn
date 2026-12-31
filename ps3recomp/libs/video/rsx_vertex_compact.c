@@ -1722,6 +1722,38 @@ void rsx_vertex_fetch_plan_set_inline(
     plan->inline_bytes = bytes;
 }
 
+static RSX_CMP_NOINLINE void rsx_vertex_fetch_plan_prepare_inline(
+    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count)
+{
+    const u32 stride0 = plan->inline_stride;
+    const u32 verts0 = stride0 ? plan->inline_bytes / stride0 : 0u;
+    for (u32 slot = 0; slot < plan->layout.count; slot++) {
+        const u32 attr = plan->layout.attrs[slot];
+        rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
+        fetch->stable_base = NULL;
+        fetch->stable_first = 0;
+        fetch->stable_last = 0;
+        if (!refs || !count ||
+            !fetch->desc.type || !fetch->desc.size || !fetch->elem_size)
+            continue;
+        /* INLINE_ARRAY: the stream is already one contiguous, correctly
+         * strided array per attribute, which is exactly what stable_base
+         * describes -- so it needs no resolver and no bounds fallback, only
+         * the right base. */
+        const u32 stride = stride0 ? stride0 : fetch->stride;
+        const u32 off = plan->inline_off[attr];
+        if (!stride || off + fetch->elem_size > stride)
+            continue;
+        const u32 verts = stride0 ? verts0 : plan->inline_bytes / stride;
+        if (!verts)
+            continue;
+        fetch->stride = stride;
+        fetch->stable_base = plan->inline_data + off;
+        fetch->stable_first = 0;
+        fetch->stable_last = verts - 1;
+    }
+}
+
 void rsx_vertex_fetch_plan_prepare(
     rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count)
 {
@@ -1824,6 +1856,10 @@ void rsx_vertex_fetch_plan_prepare(
             if (element > base_last) base_last = element;
         }
     }
+    if (plan->inline_data) {
+        rsx_vertex_fetch_plan_prepare_inline(plan, refs, count);
+        return;
+    }
     for (u32 slot = 0; slot < plan->layout.count; slot++) {
         const u32 attr = plan->layout.attrs[slot];
         rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
@@ -1833,26 +1869,6 @@ void rsx_vertex_fetch_plan_prepare(
         if (!refs || !count ||
             !fetch->desc.type || !fetch->desc.size || !fetch->elem_size)
             continue;
-
-        /* INLINE_ARRAY: the stream is already one contiguous, correctly
-         * strided array per attribute, which is exactly what stable_base
-         * describes -- so it needs no resolver and no bounds fallback, only
-         * the right base. */
-        if (plan->inline_data) {
-            const u32 stride =
-                plan->inline_stride ? plan->inline_stride : fetch->stride;
-            const u32 off = plan->inline_off[attr];
-            if (!stride || off + fetch->elem_size > stride)
-                continue;
-            const u32 verts = plan->inline_bytes / stride;
-            if (!verts)
-                continue;
-            fetch->stride = stride;
-            fetch->stable_base = plan->inline_data + off;
-            fetch->stable_first = 0;
-            fetch->stable_last = verts - 1;
-            continue;
-        }
 
         if (!plan->guest_ptr)
             continue;
@@ -2652,7 +2668,55 @@ RSX_CMP_ALWAYS_INLINE static inline int rsx_cmp_decode_pair_dispatch(
 
 #if defined(RSX_CMP_SSE2) || defined(RSX_CMP_NEON)
 #define RSX_CMP_PAIR_BATCH 1
-RSX_CMP_ALWAYS_INLINE static inline int rsx_vertex_fetch_pair(
+/* Formats outside the paired SIMD dispatch (1-component attributes and
+ * unsupported types) decode through the scalar element core.  Keeping that
+ * path out of line leaves the paired hot loop free of inlined copies of the
+ * full format switch and its register pressure.  The scalar decoder itself
+ * is one out-of-line copy shared by both cold fallbacks. */
+static RSX_CMP_NOINLINE int rsx_cmp_decode_element_slow(
+    u32 type, u32 size, const u8* source, float out[4])
+{
+    return rsx_vertex_decode_element_core(type, size, source, out);
+}
+
+static RSX_CMP_NOINLINE int rsx_cmp_decode_pair_fallback(
+    u32 type, u32 size, const u8* s0, const u8* s1,
+    float* v0, float* v1, const float* default_value, int attr_zero)
+{
+    const u8* const src[2] = { s0, s1 };
+    float* const dst[2] = { v0, v1 };
+    for (u32 k = 0; k < 2u; k++) {
+        if (!rsx_cmp_decode_element_slow(type, size, src[k], dst[k])) {
+            if (attr_zero)
+                return 0;
+            memcpy(dst[k], default_value, 16);
+        }
+    }
+    return 1;
+}
+
+static RSX_CMP_NOINLINE int rsx_cmp_decode_quad_fallback(
+    u32 type, u32 size, const u8* s0, const u8* s1,
+    const u8* s2, const u8* s3,
+    float* v0, float* v1, float* v2, float* v3,
+    const float* default_value, int attr_zero)
+{
+    const u8* const src[4] = { s0, s1, s2, s3 };
+    float* const dst[4] = { v0, v1, v2, v3 };
+    for (u32 k = 0; k < 4u; k++) {
+        if (!rsx_cmp_decode_element_slow(type, size, src[k], dst[k])) {
+            if (attr_zero)
+                return 0;
+            memcpy(dst[k], default_value, 16);
+        }
+    }
+    return 1;
+}
+
+/* Odd tails and instanced/frequency draws (where the four-vertex path bows
+ * out) use the two-vertex path.  Out of line keeps the four-vertex hot loop's
+ * register pressure down. */
+static RSX_CMP_NOINLINE int rsx_vertex_fetch_pair(
     const rsx_vertex_fetch_plan* plan,
     const rsx_vertex_ref* r0, const rsx_vertex_ref* r1,
     u8* out0, u8* out1)
@@ -2706,18 +2770,11 @@ RSX_CMP_ALWAYS_INLINE static inline int rsx_vertex_fetch_pair(
             v1 += 16u;
             continue;
         }
-        if (RSX_CMP_UNLIKELY(!rsx_vertex_decode_element_core(
-                type, size, s0, (float*)(void*)v0))) {
-            if (RSX_CMP_UNLIKELY(attr == 0))
-                return 0;
-            memcpy(v0, fetch->default_value, 16);
-        }
-        if (RSX_CMP_UNLIKELY(!rsx_vertex_decode_element_core(
-                type, size, s1, (float*)(void*)v1))) {
-            if (RSX_CMP_UNLIKELY(attr == 0))
-                return 0;
-            memcpy(v1, fetch->default_value, 16);
-        }
+        if (RSX_CMP_UNLIKELY(!rsx_cmp_decode_pair_fallback(
+                type, size, s0, s1,
+                (float*)(void*)v0, (float*)(void*)v1,
+                fetch->default_value, attr == 0)))
+            return 0;
         v0 += 16u;
         v1 += 16u;
     }
@@ -2782,16 +2839,12 @@ RSX_CMP_ALWAYS_INLINE static inline int rsx_vertex_fetch_quad(
                            type, size, s2, s3,
                            (float*)(void*)v2, (float*)(void*)v3);
         if (RSX_CMP_UNLIKELY(!ok)) {
-            const u8* const src[4] = { s0, s1, s2, s3 };
-            u8* const dst[4] = { v0, v1, v2, v3 };
-            for (u32 k = 0; k < 4u; k++) {
-                if (RSX_CMP_UNLIKELY(!rsx_vertex_decode_element_core(
-                        type, size, src[k], (float*)(void*)dst[k]))) {
-                    if (RSX_CMP_UNLIKELY(attr == 0))
-                        return 0;
-                    memcpy(dst[k], fetch->default_value, 16);
-                }
-            }
+            if (RSX_CMP_UNLIKELY(!rsx_cmp_decode_quad_fallback(
+                    type, size, s0, s1, s2, s3,
+                    (float*)(void*)v0, (float*)(void*)v1,
+                    (float*)(void*)v2, (float*)(void*)v3,
+                    fetch->default_value, attr == 0)))
+                return 0;
         }
         v0 += 16u; v1 += 16u; v2 += 16u; v3 += 16u;
     }

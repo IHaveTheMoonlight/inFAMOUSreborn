@@ -1040,6 +1040,13 @@ priv fn vdec_fill_pattern(mut dst: [u8], byte_len: u64, pat16: [u8; 16]) {
     ])
     let pv16 = std.simd.u8x16.from_array(pat16)
     let i: u64 = 0u64
+    while i + 128u64 <= byte_len {
+        std.simd.u8x32.store_slice(pv32, mut dst, i)
+        std.simd.u8x32.store_slice(pv32, mut dst, i + 32u64)
+        std.simd.u8x32.store_slice(pv32, mut dst, i + 64u64)
+        std.simd.u8x32.store_slice(pv32, mut dst, i + 96u64)
+        i = i + 128u64
+    }
     while i + 64u64 <= byte_len {
         std.simd.u8x32.store_slice(pv32, mut dst, i)
         std.simd.u8x32.store_slice(pv32, mut dst, i + 32u64)

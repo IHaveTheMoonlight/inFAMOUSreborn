@@ -211,6 +211,24 @@ priv fn ycbcr_to_rgb_i32(y_val: i32, cb_val: i32, cr_val: i32) -> (u8, u8, u8) {
     (clamp_u8(r), clamp_u8(g), clamp_u8(b))
 }
 
+// Arithmetic right shift by 16 on eight exact small values held in f32.
+@inline(always)
+@overflow(wrap)
+priv fn jpeg_shift16_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let q = std.simd.f32x8.mul(num, std.simd.f32x8.splat(1.0f32 / 65536.0f32))
+    let t = std.simd.f32x8.to_i32(q)
+    let tf = std.simd.i32x8.to_f32(t)
+    let frac = std.simd.f32x8.sub(q, tf)
+    let neg_nonint = (q < zero) & (frac != zero)
+    let dec = std.simd.i32x8.splat(1i32)
+    std.simd.i32x8.select(
+        neg_nonint,
+        std.simd.i32x8.wrapping_sub(t, dec),
+        t,
+    )
+}
+
 @inline
 priv fn idct_8x8_fast(coeffs: [f32; 64], mut out: [i32; 64]) {
     let tmp: [f32; 64] = [0.0f32; 64]
@@ -899,6 +917,12 @@ pub fn jpg_decode(data: [u8], desired_channels: u32) -> Result<JpgImage, i32> {
 
             // Write MCU pixels with hoisted 4:4:4/1:1 Q16 integer YCbCr -> RGB fast path
             if no_subsampling && num_comp == 3u64 && out_ch == 3u32 {
+                let v91881 = std.simd.f32x8.splat(91881.0f32)
+                let v22554 = std.simd.f32x8.splat(-22554.0f32)
+                let v46802 = std.simd.f32x8.splat(-46802.0f32)
+                let v116130 = std.simd.f32x8.splat(116130.0f32)
+                let v128 = std.simd.f32x8.splat(128.0f32)
+                let v32768 = std.simd.f32x8.splat(32768.0f32)
                 for py in 0u32..8u32 {
                     let y = my * 8u32 + py
                     if y >= height { break }
@@ -906,16 +930,67 @@ pub fn jpg_decode(data: [u8], desired_channels: u32) -> Result<JpgImage, i32> {
                     let row_di = (y.to_u64() * w_u + (mx * 8u32).to_u64()) * 3u64
                     let lim_x = width - mx * 8u32
                     let count_x = if lim_x < 8u32 { lim_x } else { 8u32 }
-                    for px in 0u32..count_x {
-                        let bi = row_p + px.to_u64()
-                        let (r, g, b) = ycbcr_to_rgb_i32(comp_bufs[0][bi], comp_bufs[1][bi], comp_bufs[2][bi])
-                        let di = row_di + px.to_u64() * 3u64
-                        pixels[di] = r
-                        pixels[di + 1u64] = g
-                        pixels[di + 2u64] = b
+                    if count_x == 8u32 {
+                        let yv = std.simd.i32x8.from_array([
+                            comp_bufs[0][row_p], comp_bufs[0][row_p + 1u64],
+                            comp_bufs[0][row_p + 2u64], comp_bufs[0][row_p + 3u64],
+                            comp_bufs[0][row_p + 4u64], comp_bufs[0][row_p + 5u64],
+                            comp_bufs[0][row_p + 6u64], comp_bufs[0][row_p + 7u64],
+                        ])
+                        let cbv = std.simd.f32x8.sub(std.simd.f32x8.from_array([
+                            comp_bufs[1][row_p].to_f32(), comp_bufs[1][row_p + 1u64].to_f32(),
+                            comp_bufs[1][row_p + 2u64].to_f32(), comp_bufs[1][row_p + 3u64].to_f32(),
+                            comp_bufs[1][row_p + 4u64].to_f32(), comp_bufs[1][row_p + 5u64].to_f32(),
+                            comp_bufs[1][row_p + 6u64].to_f32(), comp_bufs[1][row_p + 7u64].to_f32(),
+                        ]), v128)
+                        let crv = std.simd.f32x8.sub(std.simd.f32x8.from_array([
+                            comp_bufs[2][row_p].to_f32(), comp_bufs[2][row_p + 1u64].to_f32(),
+                            comp_bufs[2][row_p + 2u64].to_f32(), comp_bufs[2][row_p + 3u64].to_f32(),
+                            comp_bufs[2][row_p + 4u64].to_f32(), comp_bufs[2][row_p + 5u64].to_f32(),
+                            comp_bufs[2][row_p + 6u64].to_f32(), comp_bufs[2][row_p + 7u64].to_f32(),
+                        ]), v128)
+                        let ra = std.simd.i32x8.to_array(std.simd.i32x8.clamp(
+                            std.simd.i32x8.wrapping_add(yv, jpeg_shift16_f32x8(
+                                std.simd.f32x8.add(std.simd.f32x8.mul(v91881, crv), v32768),
+                            )), 0i32, 255i32))
+                        let ga = std.simd.i32x8.to_array(std.simd.i32x8.clamp(
+                            std.simd.i32x8.wrapping_add(yv, jpeg_shift16_f32x8(
+                                std.simd.f32x8.add(std.simd.f32x8.add(
+                                    std.simd.f32x8.mul(v22554, cbv),
+                                    std.simd.f32x8.mul(v46802, crv),
+                                ), v32768),
+                            )), 0i32, 255i32))
+                        let ba = std.simd.i32x8.to_array(std.simd.i32x8.clamp(
+                            std.simd.i32x8.wrapping_add(yv, jpeg_shift16_f32x8(
+                                std.simd.f32x8.add(std.simd.f32x8.mul(v116130, cbv), v32768),
+                            )), 0i32, 255i32))
+                        let out24: [u8; 24] = [0u8; 24]
+                        let k: u64 = 0u64
+                        while k < 8u64 {
+                            out24[k * 3u64] = ra[k].to_u32().to_u8()
+                            out24[k * 3u64 + 1u64] = ga[k].to_u32().to_u8()
+                            out24[k * 3u64 + 2u64] = ba[k].to_u32().to_u8()
+                            k = k + 1u64
+                        }
+                        let _ = std.slice.copy_from(mut pixels[row_di..row_di + 24u64], out24[0u64..24u64])
+                    } else {
+                        for px in 0u32..count_x {
+                            let bi = row_p + px.to_u64()
+                            let (r, g, b) = ycbcr_to_rgb_i32(comp_bufs[0][bi], comp_bufs[1][bi], comp_bufs[2][bi])
+                            let di = row_di + px.to_u64() * 3u64
+                            pixels[di] = r
+                            pixels[di + 1u64] = g
+                            pixels[di + 2u64] = b
+                        }
                     }
                 }
             } else if no_subsampling && num_comp == 3u64 && out_ch == 4u32 {
+                let v91881 = std.simd.f32x8.splat(91881.0f32)
+                let v22554 = std.simd.f32x8.splat(-22554.0f32)
+                let v46802 = std.simd.f32x8.splat(-46802.0f32)
+                let v116130 = std.simd.f32x8.splat(116130.0f32)
+                let v128 = std.simd.f32x8.splat(128.0f32)
+                let v32768 = std.simd.f32x8.splat(32768.0f32)
                 for py in 0u32..8u32 {
                     let y = my * 8u32 + py
                     if y >= height { break }
@@ -923,14 +998,61 @@ pub fn jpg_decode(data: [u8], desired_channels: u32) -> Result<JpgImage, i32> {
                     let row_di = (y.to_u64() * w_u + (mx * 8u32).to_u64()) * 4u64
                     let lim_x = width - mx * 8u32
                     let count_x = if lim_x < 8u32 { lim_x } else { 8u32 }
-                    for px in 0u32..count_x {
-                        let bi = row_p + px.to_u64()
-                        let (r, g, b) = ycbcr_to_rgb_i32(comp_bufs[0][bi], comp_bufs[1][bi], comp_bufs[2][bi])
-                        let di = row_di + px.to_u64() * 4u64
-                        pixels[di] = r
-                        pixels[di + 1u64] = g
-                        pixels[di + 2u64] = b
-                        pixels[di + 3u64] = 255u8
+                    if count_x == 8u32 {
+                        let yv = std.simd.i32x8.from_array([
+                            comp_bufs[0][row_p], comp_bufs[0][row_p + 1u64],
+                            comp_bufs[0][row_p + 2u64], comp_bufs[0][row_p + 3u64],
+                            comp_bufs[0][row_p + 4u64], comp_bufs[0][row_p + 5u64],
+                            comp_bufs[0][row_p + 6u64], comp_bufs[0][row_p + 7u64],
+                        ])
+                        let cbv = std.simd.f32x8.sub(std.simd.f32x8.from_array([
+                            comp_bufs[1][row_p].to_f32(), comp_bufs[1][row_p + 1u64].to_f32(),
+                            comp_bufs[1][row_p + 2u64].to_f32(), comp_bufs[1][row_p + 3u64].to_f32(),
+                            comp_bufs[1][row_p + 4u64].to_f32(), comp_bufs[1][row_p + 5u64].to_f32(),
+                            comp_bufs[1][row_p + 6u64].to_f32(), comp_bufs[1][row_p + 7u64].to_f32(),
+                        ]), v128)
+                        let crv = std.simd.f32x8.sub(std.simd.f32x8.from_array([
+                            comp_bufs[2][row_p].to_f32(), comp_bufs[2][row_p + 1u64].to_f32(),
+                            comp_bufs[2][row_p + 2u64].to_f32(), comp_bufs[2][row_p + 3u64].to_f32(),
+                            comp_bufs[2][row_p + 4u64].to_f32(), comp_bufs[2][row_p + 5u64].to_f32(),
+                            comp_bufs[2][row_p + 6u64].to_f32(), comp_bufs[2][row_p + 7u64].to_f32(),
+                        ]), v128)
+                        let ra = std.simd.i32x8.to_array(std.simd.i32x8.clamp(
+                            std.simd.i32x8.wrapping_add(yv, jpeg_shift16_f32x8(
+                                std.simd.f32x8.add(std.simd.f32x8.mul(v91881, crv), v32768),
+                            )), 0i32, 255i32))
+                        let ga = std.simd.i32x8.to_array(std.simd.i32x8.clamp(
+                            std.simd.i32x8.wrapping_add(yv, jpeg_shift16_f32x8(
+                                std.simd.f32x8.add(std.simd.f32x8.add(
+                                    std.simd.f32x8.mul(v22554, cbv),
+                                    std.simd.f32x8.mul(v46802, crv),
+                                ), v32768),
+                            )), 0i32, 255i32))
+                        let ba = std.simd.i32x8.to_array(std.simd.i32x8.clamp(
+                            std.simd.i32x8.wrapping_add(yv, jpeg_shift16_f32x8(
+                                std.simd.f32x8.add(std.simd.f32x8.mul(v116130, cbv), v32768),
+                            )), 0i32, 255i32))
+                        let pix = std.simd.u8x32.from_array([
+                            ra[0].to_u32().to_u8(), ga[0].to_u32().to_u8(), ba[0].to_u32().to_u8(), 255u8,
+                            ra[1].to_u32().to_u8(), ga[1].to_u32().to_u8(), ba[1].to_u32().to_u8(), 255u8,
+                            ra[2].to_u32().to_u8(), ga[2].to_u32().to_u8(), ba[2].to_u32().to_u8(), 255u8,
+                            ra[3].to_u32().to_u8(), ga[3].to_u32().to_u8(), ba[3].to_u32().to_u8(), 255u8,
+                            ra[4].to_u32().to_u8(), ga[4].to_u32().to_u8(), ba[4].to_u32().to_u8(), 255u8,
+                            ra[5].to_u32().to_u8(), ga[5].to_u32().to_u8(), ba[5].to_u32().to_u8(), 255u8,
+                            ra[6].to_u32().to_u8(), ga[6].to_u32().to_u8(), ba[6].to_u32().to_u8(), 255u8,
+                            ra[7].to_u32().to_u8(), ga[7].to_u32().to_u8(), ba[7].to_u32().to_u8(), 255u8,
+                        ])
+                        std.simd.u8x32.store_slice(pix, mut pixels, row_di)
+                    } else {
+                        for px in 0u32..count_x {
+                            let bi = row_p + px.to_u64()
+                            let (r, g, b) = ycbcr_to_rgb_i32(comp_bufs[0][bi], comp_bufs[1][bi], comp_bufs[2][bi])
+                            let di = row_di + px.to_u64() * 4u64
+                            pixels[di] = r
+                            pixels[di + 1u64] = g
+                            pixels[di + 2u64] = b
+                            pixels[di + 3u64] = 255u8
+                        }
                     }
                 }
             } else {

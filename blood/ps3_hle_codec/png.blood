@@ -293,7 +293,7 @@ pub struct PngImage {
 // PNG Filter Helpers (RFC 2083 / ISO 15948)
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     let ia = a.to_i32()
@@ -322,8 +322,17 @@ priv fn unfilter_scanline_into(filter: u8, bpp: u64, row: [u8], prev: [u8], has_
         }
         1 => {
             let _ = std.slice.copy_from(mut dst[0u64..first], row[0u64..first])
-            for i in first..n {
+            let i = first
+            while i + 4u64 <= n {
                 dst[i] = row[i] + dst[i - bpp]
+                dst[i + 1u64] = row[i + 1u64] + dst[i + 1u64 - bpp]
+                dst[i + 2u64] = row[i + 2u64] + dst[i + 2u64 - bpp]
+                dst[i + 3u64] = row[i + 3u64] + dst[i + 3u64 - bpp]
+                i = i + 4u64
+            }
+            while i < n {
+                dst[i] = row[i] + dst[i - bpp]
+                i = i + 1u64
             }
         }
         2 => {
@@ -360,8 +369,17 @@ priv fn unfilter_scanline_into(filter: u8, bpp: u64, row: [u8], prev: [u8], has_
             for i in 0u64..first {
                 dst[i] = row[i] + (prev[i] >> 1u8)
             }
-            for i in first..n {
+            let i = first
+            while i + 4u64 <= n {
                 dst[i] = row[i] + (((dst[i - bpp].to_u32() + prev[i].to_u32()) >> 1u32).to_u8())
+                dst[i + 1u64] = row[i + 1u64] + (((dst[i + 1u64 - bpp].to_u32() + prev[i + 1u64].to_u32()) >> 1u32).to_u8())
+                dst[i + 2u64] = row[i + 2u64] + (((dst[i + 2u64 - bpp].to_u32() + prev[i + 2u64].to_u32()) >> 1u32).to_u8())
+                dst[i + 3u64] = row[i + 3u64] + (((dst[i + 3u64 - bpp].to_u32() + prev[i + 3u64].to_u32()) >> 1u32).to_u8())
+                i = i + 4u64
+            }
+            while i < n {
+                dst[i] = row[i] + (((dst[i - bpp].to_u32() + prev[i].to_u32()) >> 1u32).to_u8())
+                i = i + 1u64
             }
         }
         4 => {
@@ -408,6 +426,14 @@ priv fn unfilter_scanline_in_buf(
         1 => {
             let _ = std.slice.copy_from(mut buf[cur_off..cur_off + first], row[0u64..first])
             let i = first
+            while i + 4u64 <= n {
+                let d = cur_off + i
+                buf[d] = row[i] + buf[d - bpp]
+                buf[d + 1u64] = row[i + 1u64] + buf[d + 1u64 - bpp]
+                buf[d + 2u64] = row[i + 2u64] + buf[d + 2u64 - bpp]
+                buf[d + 3u64] = row[i + 3u64] + buf[d + 3u64 - bpp]
+                i = i + 4u64
+            }
             while i < n {
                 let d = cur_off + i
                 buf[d] = row[i] + buf[d - bpp]
@@ -452,6 +478,15 @@ priv fn unfilter_scanline_in_buf(
                 buf[cur_off + i] = row[i] + (buf[prev_off + i] >> 1u8)
             }
             let i = first
+            while i + 4u64 <= n {
+                let d = cur_off + i
+                let p = prev_off + i
+                buf[d] = row[i] + (((buf[d - bpp].to_u32() + buf[p].to_u32()) >> 1u32).to_u8())
+                buf[d + 1u64] = row[i + 1u64] + (((buf[d + 1u64 - bpp].to_u32() + buf[p + 1u64].to_u32()) >> 1u32).to_u8())
+                buf[d + 2u64] = row[i + 2u64] + (((buf[d + 2u64 - bpp].to_u32() + buf[p + 2u64].to_u32()) >> 1u32).to_u8())
+                buf[d + 3u64] = row[i + 3u64] + (((buf[d + 3u64 - bpp].to_u32() + buf[p + 3u64].to_u32()) >> 1u32).to_u8())
+                i = i + 4u64
+            }
             while i < n {
                 let d = cur_off + i
                 let p = prev_off + i

@@ -22,6 +22,25 @@ priv fn codec_clamp_u8(v: i32) -> u8 {
     }
 }
 
+// Arithmetic right shift by 8 on eight exact small values held in f32.
+// Matches `x >> 8` (floor division by 256, including negatives) bit-exactly.
+@inline(always)
+@overflow(wrap)
+priv fn codec_shift8_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let q = std.simd.f32x8.mul(num, std.simd.f32x8.splat(1.0f32 / 256.0f32))
+    let t = std.simd.f32x8.to_i32(q)
+    let tf = std.simd.i32x8.to_f32(t)
+    let frac = std.simd.f32x8.sub(q, tf)
+    let neg_nonint = (q < zero) & (frac != zero)
+    let dec = std.simd.i32x8.splat(1i32)
+    std.simd.i32x8.select(
+        neg_nonint,
+        std.simd.i32x8.wrapping_sub(t, dec),
+        t,
+    )
+}
+
 /// Exact ITU-T H.264 4x4 integer inverse transform with prediction add.
 /// Applies the horizontal butterfly to each coefficient row, the identical
 /// vertical butterfly to each column, then adds `(val + 32) >> 6` to the
@@ -137,12 +156,83 @@ pub fn native_codec_nv12_bt709_to_rgba8(
         return -1i32
     }
 
+    let s16 = std.simd.f32x8.splat(16.0f32)
+    let s128 = std.simd.f32x8.splat(128.0f32)
+    let s298 = std.simd.f32x8.splat(298.0f32)
+    let s459 = std.simd.f32x8.splat(459.0f32)
+    let s55 = std.simd.f32x8.splat(55.0f32)
+    let s136 = std.simd.f32x8.splat(136.0f32)
+    let s541 = std.simd.f32x8.splat(541.0f32)
+
     let y: u64 = 0u64
     while y < h {
         let y_base = y * yp
         let uv_base = (y >> 1u64) * uvp
         let dst_base = y * dp
         let x: u64 = 0u64
+        // 8-pixel fast path: four chroma pairs -> one u8x32 RGBA store.
+        while x + 8u64 <= w {
+            let y8 = std.simd.f32x8.from_array([
+                y_plane[y_base + x].to_f32(),
+                y_plane[y_base + x + 1u64].to_f32(),
+                y_plane[y_base + x + 2u64].to_f32(),
+                y_plane[y_base + x + 3u64].to_f32(),
+                y_plane[y_base + x + 4u64].to_f32(),
+                y_plane[y_base + x + 5u64].to_f32(),
+                y_plane[y_base + x + 6u64].to_f32(),
+                y_plane[y_base + x + 7u64].to_f32(),
+            ])
+            let u0 = uv_plane[uv_base + x].to_f32()
+            let v0 = uv_plane[uv_base + x + 1u64].to_f32()
+            let u1 = uv_plane[uv_base + x + 2u64].to_f32()
+            let v1 = uv_plane[uv_base + x + 3u64].to_f32()
+            let u2 = uv_plane[uv_base + x + 4u64].to_f32()
+            let v2 = uv_plane[uv_base + x + 5u64].to_f32()
+            let u3 = uv_plane[uv_base + x + 6u64].to_f32()
+            let v3 = uv_plane[uv_base + x + 7u64].to_f32()
+            let cb8 = std.simd.f32x8.from_array([u0, u0, u1, u1, u2, u2, u3, u3])
+            let cr8 = std.simd.f32x8.from_array([v0, v0, v1, v1, v2, v2, v3, v3])
+            let c8 = std.simd.f32x8.sub(y8, s16)
+            let d8 = std.simd.f32x8.sub(cb8, s128)
+            let e8 = std.simd.f32x8.sub(cr8, s128)
+            let yv = std.simd.f32x8.mul(s298, c8)
+            let rnum = std.simd.f32x8.add(
+                std.simd.f32x8.add(yv, std.simd.f32x8.mul(s459, e8)),
+                s128,
+            )
+            let gnum = std.simd.f32x8.add(
+                std.simd.f32x8.sub(
+                    std.simd.f32x8.sub(yv, std.simd.f32x8.mul(s55, d8)),
+                    std.simd.f32x8.mul(s136, e8),
+                ),
+                s128,
+            )
+            let bnum = std.simd.f32x8.add(
+                std.simd.f32x8.add(yv, std.simd.f32x8.mul(s541, d8)),
+                s128,
+            )
+            let ra = std.simd.i32x8.to_array(
+                std.simd.i32x8.clamp(codec_shift8_f32x8(rnum), 0i32, 255i32),
+            )
+            let ga = std.simd.i32x8.to_array(
+                std.simd.i32x8.clamp(codec_shift8_f32x8(gnum), 0i32, 255i32),
+            )
+            let ba = std.simd.i32x8.to_array(
+                std.simd.i32x8.clamp(codec_shift8_f32x8(bnum), 0i32, 255i32),
+            )
+            let pix = std.simd.u8x32.from_array([
+                ra[0].to_u32().to_u8(), ga[0].to_u32().to_u8(), ba[0].to_u32().to_u8(), 255u8,
+                ra[1].to_u32().to_u8(), ga[1].to_u32().to_u8(), ba[1].to_u32().to_u8(), 255u8,
+                ra[2].to_u32().to_u8(), ga[2].to_u32().to_u8(), ba[2].to_u32().to_u8(), 255u8,
+                ra[3].to_u32().to_u8(), ga[3].to_u32().to_u8(), ba[3].to_u32().to_u8(), 255u8,
+                ra[4].to_u32().to_u8(), ga[4].to_u32().to_u8(), ba[4].to_u32().to_u8(), 255u8,
+                ra[5].to_u32().to_u8(), ga[5].to_u32().to_u8(), ba[5].to_u32().to_u8(), 255u8,
+                ra[6].to_u32().to_u8(), ga[6].to_u32().to_u8(), ba[6].to_u32().to_u8(), 255u8,
+                ra[7].to_u32().to_u8(), ga[7].to_u32().to_u8(), ba[7].to_u32().to_u8(), 255u8,
+            ])
+            std.simd.u8x32.store_slice(pix, mut dst_rgba, dst_base + x * 4u64)
+            x += 8u64
+        }
         // 4-pixel fast path: two chroma samples -> one 16-byte RGBA store.
         while x + 4u64 <= w {
             let u0 = uv_plane[uv_base + x].to_i32()

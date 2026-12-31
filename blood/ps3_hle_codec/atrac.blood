@@ -412,6 +412,16 @@ pub fn atrac_overlap_add_gain(
 ) {
     let vg = std.simd.f32x8.splat(gc_scale)
     let i: u64 = 0u64
+    while i + 16u64 <= num_samples {
+        let ib0 = std.simd.f32x8.load_slice(in_buf, i)
+        let pv0 = std.simd.f32x8.load_slice(prev, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.mul(ib0, vg), pv0), mut out, i)
+        let i1 = i + 8u64
+        let ib1 = std.simd.f32x8.load_slice(in_buf, i1)
+        let pv1 = std.simd.f32x8.load_slice(prev, i1)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.mul(ib1, vg), pv1), mut out, i1)
+        i = i + 16u64
+    }
     while i + 8u64 <= num_samples {
         let ib = std.simd.f32x8.load_slice(in_buf, i)
         let pv = std.simd.f32x8.load_slice(prev, i)
@@ -457,7 +467,40 @@ pub fn atrac_imdct_subband(spec: [f32], mut out: [f32], win: [f32]) {
     let n_quarter = n_f * 0.25f64 + 0.5f64
     let pi_over_n = std.f64.PI / n_f
     let scale = 2.0f64 / n_f
-    for n in 0u64..n_full {
+    let scale_v = std.simd.f64x4.splat(scale)
+    let n: u64 = 0u64
+    while n + 4u64 <= n_full {
+        let c0a = std.f64.cos(pi_over_n * (n.to_f64() + n_quarter))
+        let c0b = std.f64.cos(pi_over_n * ((n + 1u64).to_f64() + n_quarter))
+        let c0c = std.f64.cos(pi_over_n * ((n + 2u64).to_f64() + n_quarter))
+        let c0d = std.f64.cos(pi_over_n * ((n + 3u64).to_f64() + n_quarter))
+        let factor = std.simd.f64x4.from_array([
+            2.0f64 * (2.0f64 * c0a * c0a - 1.0f64),
+            2.0f64 * (2.0f64 * c0b * c0b - 1.0f64),
+            2.0f64 * (2.0f64 * c0c * c0c - 1.0f64),
+            2.0f64 * (2.0f64 * c0d * c0d - 1.0f64),
+        ])
+        let init = std.simd.f64x4.from_array([c0a, c0b, c0c, c0d])
+        let prev = init
+        let cur = init
+        let acc = std.simd.f64x4.splat(0.0f64)
+        let k: u64 = 0u64
+        while k < k_end {
+            let sv = std.simd.f64x4.splat(spec[k].to_f64())
+            acc = std.simd.f64x4.add(acc, std.simd.f64x4.mul(sv, cur))
+            let next = std.simd.f64x4.sub(std.simd.f64x4.mul(factor, cur), prev)
+            prev = cur
+            cur = next
+            k = k + 1u64
+        }
+        let scaled = std.simd.f64x4.to_array(std.simd.f64x4.mul(acc, scale_v))
+        out[n] = scaled[0].to_f32() * win[n]
+        out[n + 1u64] = scaled[1].to_f32() * win[n + 1u64]
+        out[n + 2u64] = scaled[2].to_f32() * win[n + 2u64]
+        out[n + 3u64] = scaled[3].to_f32() * win[n + 3u64]
+        n = n + 4u64
+    }
+    while n < n_full {
         let theta = pi_over_n * (n.to_f64() + n_quarter)
         let c0 = std.f64.cos(theta)
         let factor = 2.0f64 * (2.0f64 * c0 * c0 - 1.0f64)
@@ -473,6 +516,7 @@ pub fn atrac_imdct_subband(spec: [f32], mut out: [f32], win: [f32]) {
             k = k + 1u64
         }
         out[n] = (acc * scale).to_f32() * win[n]
+        n = n + 1u64
     }
 }
 

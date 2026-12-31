@@ -567,6 +567,7 @@ pub struct Celp8Slot {
     pub bit_rate: u32 = CELL_ADEC_CELP8_BITRATE_6200
 }
 
+@derive(Copy)
 pub struct AdecCelp8State {
     pub slots: [Celp8Slot; 8]
 }

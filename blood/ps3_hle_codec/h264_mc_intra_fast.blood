@@ -133,6 +133,29 @@ pub fn native_codec_h264_chroma_mc_bilinear(
         let c = ref_src[src_row + rs].to_i32()
         let d = ref_src[src_row + rs + 1u64].to_i32()
         let x: u64 = 0u64
+        while x + 4u64 < w {
+            dst[dst_row + x] = ((w00 * a + w10 * b + w01 * c + w11 * d + 32i32) >> 6i32).to_u8()
+            a = b
+            b = ref_src[src_row + x + 2u64].to_i32()
+            c = d
+            d = ref_src[src_row + rs + x + 2u64].to_i32()
+            dst[dst_row + x + 1u64] = ((w00 * a + w10 * b + w01 * c + w11 * d + 32i32) >> 6i32).to_u8()
+            a = b
+            b = ref_src[src_row + x + 3u64].to_i32()
+            c = d
+            d = ref_src[src_row + rs + x + 3u64].to_i32()
+            dst[dst_row + x + 2u64] = ((w00 * a + w10 * b + w01 * c + w11 * d + 32i32) >> 6i32).to_u8()
+            a = b
+            b = ref_src[src_row + x + 4u64].to_i32()
+            c = d
+            d = ref_src[src_row + rs + x + 4u64].to_i32()
+            dst[dst_row + x + 3u64] = ((w00 * a + w10 * b + w01 * c + w11 * d + 32i32) >> 6i32).to_u8()
+            a = b
+            b = ref_src[src_row + x + 5u64].to_i32()
+            c = d
+            d = ref_src[src_row + rs + x + 5u64].to_i32()
+            x = x + 4u64
+        }
         while x + 1u64 < w {
             let out = (w00 * a + w10 * b + w01 * c + w11 * d + 32i32) >> 6i32
             dst[dst_row + x] = out.to_u8()

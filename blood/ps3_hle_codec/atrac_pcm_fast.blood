@@ -48,19 +48,29 @@ pub fn native_codec_imdct_overlap_add_f32x4(
     }
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let i: u64 = 0u64
-    while i + 16u64 <= end8 {
+    while i + 32u64 <= end8 {
+        let i1 = i + 8u64
+        let i2 = i + 16u64
+        let i3 = i + 24u64
         let c0 = std.simd.f32x8.load_slice(cur, i)
         let w0 = std.simd.f32x8.load_slice(win, i)
         let p0 = std.simd.f32x8.load_slice(prev, i)
         std.simd.f32x8.store_slice(std.simd.f32x8.fma(c0, w0, p0), mut out, i)
-        let i1 = i + 8u64
         let c1 = std.simd.f32x8.load_slice(cur, i1)
         let w1 = std.simd.f32x8.load_slice(win, i1)
         let p1 = std.simd.f32x8.load_slice(prev, i1)
         std.simd.f32x8.store_slice(std.simd.f32x8.fma(c1, w1, p1), mut out, i1)
-        i = i + 16u64
+        let c2 = std.simd.f32x8.load_slice(cur, i2)
+        let w2 = std.simd.f32x8.load_slice(win, i2)
+        let p2 = std.simd.f32x8.load_slice(prev, i2)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(c2, w2, p2), mut out, i2)
+        let c3 = std.simd.f32x8.load_slice(cur, i3)
+        let w3 = std.simd.f32x8.load_slice(win, i3)
+        let p3 = std.simd.f32x8.load_slice(prev, i3)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(c3, w3, p3), mut out, i3)
+        i = i + 32u64
     }
-    if i < end8 {
+    while i < end8 {
         let c0 = std.simd.f32x8.load_slice(cur, i)
         let w0 = std.simd.f32x8.load_slice(win, i)
         let p0 = std.simd.f32x8.load_slice(prev, i)

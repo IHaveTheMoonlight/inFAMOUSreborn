@@ -2903,6 +2903,60 @@ static PAD_NOINLINE void pad_log_periph(u32 max_connect, u32 now_connect)
         printf("[cellPad] PeriphGetInfo(max=%u now=%u) -> STANDARD class\n",
                max_connect, now_connect);
 }
+
+/* Constant host-endian image of the common virtual-pad-only view (same rule
+ * as cellPadGetInfo2's s_pad_info2_default, extended with the two zero
+ * peripheral-class arrays). */
+static const u32 s_pad_periph_default[sizeof(CellPadPeriphInfo) / 4] = {
+    CELL_PAD_MAX_PORT_NUM, 1u, 0u,
+    CELL_PAD_STATUS_CONNECTED, CELL_PAD_STATUS_DISCONNECTED, CELL_PAD_STATUS_DISCONNECTED,
+    CELL_PAD_STATUS_DISCONNECTED, CELL_PAD_STATUS_DISCONNECTED, CELL_PAD_STATUS_DISCONNECTED,
+    CELL_PAD_STATUS_DISCONNECTED,
+    0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    CELL_PAD_CAPABILITY_PS3_CONFORMITY | CELL_PAD_CAPABILITY_PRESS_MODE |
+    CELL_PAD_CAPABILITY_SENSOR_MODE | CELL_PAD_CAPABILITY_HP_ANALOG_STICK |
+    CELL_PAD_CAPABILITY_ACTUATOR,
+    0u, 0u, 0u, 0u, 0u, 0u,
+    0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    0u, 0u, 0u, 0u, 0u, 0u, 0u
+};
+
+/* Cold builder for the non-default port layouts: keeps the stack struct and
+ * canary out of the common virtual-pad-only entry point. */
+static PAD_NOINLINE void pad_periph_getinfo_slow(u32 ea)
+{
+    CellPadPeriphInfo _in;
+    memset(&_in, 0, sizeof(CellPadPeriphInfo));
+    _in.max_connect = s_max_connect;
+    _in.system_info = 0;
+
+    u32 connected = 0;
+    for (u32 i = 0; i < s_max_connect && i < CELL_PAD_MAX_PORT_NUM; i++) {
+        /* Same virtual-pad-on-port-0 rule as cellPadGetInfo2, so both views of
+         * the ports agree (a game that cross-checks them must see one truth). */
+        if ((i < PAD_MAX_HOST_PORTS && s_host_state[i].connected) || i == 0) {
+            _in.port_status[i]       = CELL_PAD_STATUS_CONNECTED;
+            _in.port_setting[i]      = s_port_setting[i];
+            _in.device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
+                                     | CELL_PAD_CAPABILITY_PRESS_MODE
+                                     | CELL_PAD_CAPABILITY_SENSOR_MODE
+                                     | CELL_PAD_CAPABILITY_HP_ANALOG_STICK
+                                     | CELL_PAD_CAPABILITY_ACTUATOR;
+            _in.device_type[i]       = CELL_PAD_DEV_TYPE_STANDARD;
+            _in.pclass_type[i]       = CELL_PAD_PCLASS_TYPE_STANDARD;
+            _in.pclass_profile[i]    = 0;
+            connected++;
+        } else {
+            _in.port_status[i] = CELL_PAD_STATUS_DISCONNECTED;
+        }
+    }
+    _in.now_connect = connected;
+
+    pad_vm_write_be32_struct(ea, (const u32*)&_in, (u32)(sizeof(CellPadPeriphInfo) / 4));
+    pad_log_periph(_in.max_connect, connected);
+}
+
 s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
 {
     if (!s_pad_initialized)
@@ -2912,37 +2966,16 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
 
     pad_poll_backend();
 
-    CellPadPeriphInfo _in; CellPadPeriphInfo* info = &_in;
-    memset(info, 0, sizeof(CellPadPeriphInfo));
-    info->max_connect = s_max_connect;
-    info->system_info = 0;
-
-    u32 connected = 0;
-    for (u32 i = 0; i < s_max_connect && i < CELL_PAD_MAX_PORT_NUM; i++) {
-        /* Same virtual-pad-on-port-0 rule as cellPadGetInfo2, so both views of
-         * the ports agree (a game that cross-checks them must see one truth). */
-        if ((i < PAD_MAX_HOST_PORTS && s_host_state[i].connected) || i == 0) {
-            info->port_status[i]       = CELL_PAD_STATUS_CONNECTED;
-            info->port_setting[i]      = s_port_setting[i];
-            info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
-                                       | CELL_PAD_CAPABILITY_PRESS_MODE
-                                       | CELL_PAD_CAPABILITY_SENSOR_MODE
-                                       | CELL_PAD_CAPABILITY_HP_ANALOG_STICK
-                                       | CELL_PAD_CAPABILITY_ACTUATOR;
-            info->device_type[i]       = CELL_PAD_DEV_TYPE_STANDARD;
-            info->pclass_type[i]       = CELL_PAD_PCLASS_TYPE_STANDARD;
-            info->pclass_profile[i]    = 0;
-            connected++;
-        } else {
-            info->port_status[i] = CELL_PAD_STATUS_DISCONNECTED;
-        }
+    const u32 ea = (u32)(uintptr_t)info_guest;
+    if (PAD_LIKELY(s_max_connect == CELL_PAD_MAX_PORT_NUM &&
+                   !s_host_state[1].connected && !s_host_state[2].connected &&
+                   !s_host_state[3].connected && s_port_setting[0] == 0)) {
+        pad_vm_write_be32_struct(ea, s_pad_periph_default,
+                                 (u32)(sizeof(CellPadPeriphInfo) / 4));
+        pad_log_periph(CELL_PAD_MAX_PORT_NUM, 1u);
+        return CELL_OK;
     }
-    info->now_connect = connected;
-
-    pad_vm_write_be32_struct((u32)(uintptr_t)info_guest, (const u32*)info,
-                             (u32)(sizeof(CellPadPeriphInfo) / 4));
-
-    pad_log_periph(info->max_connect, connected);
+    pad_periph_getinfo_slow(ea);
     return CELL_OK;
 }
 

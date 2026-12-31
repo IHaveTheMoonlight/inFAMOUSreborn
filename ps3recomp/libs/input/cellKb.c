@@ -108,15 +108,32 @@ static KB_NOINLINE s32 kb_vm_write_be3_slow(u32 ea, u32 w0, u32 w1, u32 w2, s32 
     return ret;
 }
 
-/* Fast single-line-pair reservation probe for a <=128-byte store: exact when
- * the SPU bitmap is armed, and route-to-slow on the weak-sentinel standalone
- * build without pulling a cross-TU call into the hot writer. */
+/* Fast reservation probe for a <=128-byte store: exact when the SPU bitmap
+ * is armed (armed gate loaded once for every line in the range), and
+ * route-to-slow on the weak-sentinel standalone build without pulling a
+ * cross-TU call into the hot writer. */
 static KB_FORCEINLINE int kb_block_maybe_reserved(u32 ea, u32 n)
 {
     const u32 first = ea & ~127u;
     const u32 last = (ea + n - 1u) & ~127u;
-    if (PPU_MEM_UNLIKELY(ppu_mem_coh_maybe_(first))) return 1;
-    return last != first && PPU_MEM_UNLIKELY(ppu_mem_coh_maybe_(last));
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(armed <= 0)) {
+#if !defined(SPU_COHERENCY_H)
+        if (PPU_MEM_UNLIKELY(armed < 0)) return 1;
+#endif
+        return 0;
+    }
+    for (u32 line = first; ; line += 128u) {
+        if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(line))) return 1;
+        if (line == last) return 0;
+    }
+#else
+    for (u32 line = first; ; line += 128u) {
+        if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(line))) return 1;
+        if (line == last) return 0;
+    }
+#endif
 }
 
 static KB_FORCEINLINE int kb_write_needs_slow(u32 ea, u32 n)

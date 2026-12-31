@@ -367,7 +367,8 @@ int pad_sdl3_get(PadSdlPad* out, int max)
     const int n = snap_n < max ? snap_n : max;
     if (n > 0 && s_pub >= 0) {
         const int src = s_pub;
-        memcpy(out, s_buf[src].pads, sizeof(PadSdlPad) * (size_t)n);
+        for (int i = 0; i < n; i++)
+            out[i] = s_buf[src].pads[i];
     }
     LeaveCriticalSection(&s_lock);
     return n;

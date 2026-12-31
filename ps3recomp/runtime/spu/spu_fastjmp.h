@@ -38,11 +38,18 @@ typedef struct spu_fjbuf { uint64_t q[32]; } spu_fjbuf;   /* 256 bytes (= MSVC x
 #endif
 
 #if SPU_HAVE_FASTJMP
+/* Internal runtime symbol: hidden visibility lets same-image callers use a
+ * direct PC-relative call instead of a PLT/GOT stub in PIC builds. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+#  define SPU_FJ_HIDDEN __attribute__((visibility("hidden")))
+#else
+#  define SPU_FJ_HIDDEN
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
-__attribute__((returns_twice)) SPU_FJ_ABI int  spu_fj_set(spu_fjbuf* b);
-__attribute__((noreturn))      SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v);
+SPU_FJ_HIDDEN __attribute__((returns_twice)) SPU_FJ_ABI int  spu_fj_set(spu_fjbuf* b);
+SPU_FJ_HIDDEN __attribute__((noreturn))      SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v);
 #ifdef __cplusplus
 }
 #endif
@@ -55,7 +62,7 @@ __attribute__((noreturn))      SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v);
 #endif
 /* Layout: 0 rbx, 8 rbp, 16 rdi, 24 rsi, 32 r12, 40 r13, 48 r14, 56 r15, 64 rsp-after-return,
  * 72 return rip, 80 mxcsr (4), 84 x87 cw (2), 96..255 xmm6..xmm15. */
-__attribute__((naked)) SPU_FJ_ABI int spu_fj_set(spu_fjbuf* b)
+SPU_FJ_HIDDEN __attribute__((naked, aligned(16))) SPU_FJ_ABI int spu_fj_set(spu_fjbuf* b)
 {
     __asm__ volatile(
         "movq %rbx,   0(%rcx)\n\t"
@@ -86,7 +93,7 @@ __attribute__((naked)) SPU_FJ_ABI int spu_fj_set(spu_fjbuf* b)
         "ret\n\t");
 }
 
-__attribute__((naked, noreturn)) SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v)
+SPU_FJ_HIDDEN __attribute__((naked, noreturn, aligned(16))) SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v)
 {
     __asm__ volatile(
         /* Normalize 0 -> 1 without a branch: longjmp callers pass either the
@@ -94,6 +101,9 @@ __attribute__((naked, noreturn)) SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v
         "testl %edx, %edx\n\t"
         "movl $1, %eax\n\t"
         "cmovnel %edx, %eax\n\t"
+        /* Prefetch the return RIP into a volatile scratch register early so the
+         * final indirect jump does not stall on a fresh memory load. */
+        "movq  72(%rcx), %r11\n\t"
         "movq   0(%rcx), %rbx\n\t"
         "movq   8(%rcx), %rbp\n\t"
         "movq  16(%rcx), %rdi\n\t"
@@ -115,9 +125,10 @@ __attribute__((naked, noreturn)) SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v
         SPU_FJ_MOVX " 224(%rcx), %xmm14\n\t"
         SPU_FJ_MOVX " 240(%rcx), %xmm15\n\t"
         "movq  64(%rcx), %rsp\n\t"
-        "jmpq *72(%rcx)\n\t");
+        "jmpq  *%r11\n\t");
 }
 #undef SPU_FJ_MOVX
+#undef SPU_FJ_HIDDEN
 #endif /* SPU_FASTJMP_DEFINE */
 #endif /* SPU_HAVE_FASTJMP */
 #endif /* SPU_FASTJMP_H */

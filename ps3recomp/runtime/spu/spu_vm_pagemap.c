@@ -11,7 +11,8 @@
  * a self-healing cache (miss -> one VirtualQuery -> remember), so a port that
  * never seeds it is correct, just slower on first touch per page. */
 
-/* 64-byte aligned: the bitmap is a hot read-mostly table shared by all SPU
+/* Cache-line aligned (128 bytes covers both x86 64-byte and Apple/ARM64
+ * 128-byte lines): the bitmap is a hot read-mostly table shared by all SPU
  * workers (mfc_ea_range_committed / atomic fast paths); aligning it keeps the
  * 8 KB table from sharing its first/last cache line with unrelated globals. */
-_Alignas(64) unsigned char g_vm_page_bitmap[65536 / 8];
+_Alignas(128) unsigned char g_vm_page_bitmap[65536 / 8];

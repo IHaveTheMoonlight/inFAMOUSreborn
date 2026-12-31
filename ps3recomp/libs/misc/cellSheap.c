@@ -168,6 +168,13 @@ s32 cellSheapFree(CellSheapHandle handle, void* ptr)
     return sheap_free_slow(h, blocks, count, target);
 }
 
+/* Tail-called store slow path keeps the common query frameless. */
+static PPU_MEM_NOINLINE s32 sheap_store_max_slow(u32 ea, u32 free_bytes)
+{
+    vm_write32_slow_(ea, free_bytes);
+    return CELL_OK;
+}
+
 static inline s32 sheap_query_max_impl(CellSheapHandle handle, u32* maxFree)
 {
     if (PPU_MEM_UNLIKELY(handle >= CELL_SHEAP_MAX || !s_heaps[handle].in_use ||
@@ -176,7 +183,13 @@ static inline s32 sheap_query_max_impl(CellSheapHandle handle, u32* maxFree)
 
     const SheapState* h = &s_heaps[handle];
     /* offset never exceeds totalSize, so the subtraction cannot wrap. */
-    vm_write32((u32)(uintptr_t)maxFree, h->totalSize - h->offset);
+    const u32 free_bytes = h->totalSize - h->offset;
+    const u32 ea = (u32)(uintptr_t)maxFree;
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(ea)))
+        return sheap_store_max_slow(ea, free_bytes);
+    const u32 raw = ps3_bswap32(free_bytes);
+    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
     return CELL_OK;
 }
 

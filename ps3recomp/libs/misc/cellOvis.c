@@ -32,6 +32,24 @@ static PPU_MEM_NOINLINE s32 ovis_arg_error(int initialized)
                              : CELL_OVIS_ERROR_NOT_INITIALIZED);
 }
 
+/* Guest 32-bit store with a tail-called slow path: successful calls stay
+ * frameless while slow diagnostics keep the exact vm_write32 side effects. */
+static PPU_MEM_NOINLINE s32 ovis_store32_ok(u32 ea, u32 val)
+{
+    vm_write32_slow_(ea, val);
+    return CELL_OK;
+}
+
+static inline s32 ovis_store32(u32 ea, u32 val)
+{
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(ea)))
+        return ovis_store32_ok(ea, val);
+    const u32 raw = ps3_bswap32(val);
+    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+    return CELL_OK;
+}
+
 /* API */
 
 s32 cellOvisInit(void)
@@ -56,8 +74,7 @@ s32 cellOvisGetOverlayTableSize(const char* filePath, u32* tableSize)
     (void)filePath;
     if (PPU_MEM_UNLIKELY(!s_ovis.initialized | !tableSize))
         return ovis_arg_error(s_ovis.initialized);
-    vm_write32((u32)(uintptr_t)tableSize, (u32)0);
-    return CELL_OK;
+    return ovis_store32((u32)(uintptr_t)tableSize, 0u);
 }
 
 s32 cellOvisCreateOverlay(const void* table, u32 tableSize, CellOvisHandle* handle)
@@ -65,8 +82,8 @@ s32 cellOvisCreateOverlay(const void* table, u32 tableSize, CellOvisHandle* hand
     (void)table; (void)tableSize;
     if (PPU_MEM_UNLIKELY(!s_ovis.initialized | !handle))
         return ovis_arg_error(s_ovis.initialized);
-    vm_write32((u32)(uintptr_t)handle, (u32)s_ovis.next_handle++);
-    return CELL_OK;
+    const u32 next = s_ovis.next_handle++;
+    return ovis_store32((u32)(uintptr_t)handle, next);
 }
 
 s32 cellOvisDestroyOverlay(CellOvisHandle handle)

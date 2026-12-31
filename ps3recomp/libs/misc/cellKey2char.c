@@ -114,6 +114,24 @@ static PPU_MEM_NOINLINE s32 k2c_arg_error(int handle_ok)
                            : CELL_K2C_ERROR_INVALID_HANDLE);
 }
 
+/* Guest 32-bit store with a tail-called slow path, so successful key and
+ * mode queries keep no stack frame around the rare watch/reservation arm. */
+static PPU_MEM_NOINLINE s32 k2c_store32_ok(u32 ea, u32 val)
+{
+    vm_write32_slow_(ea, val);
+    return CELL_OK;
+}
+
+static inline s32 k2c_store32(u32 ea, u32 val)
+{
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(ea)))
+        return k2c_store32_ok(ea, val);
+    const u32 raw = ps3_bswap32(val);
+    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+    return CELL_OK;
+}
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
@@ -159,16 +177,15 @@ s32 cellKey2CharKeyCodeToChar(CellKey2CharHandle handle,
         return k2c_arg_error(handle_ok);
 
     const u32 idx = (u32)rawcode - HID_KEY_A;
+    u32 count = 1u;
     if (PPU_MEM_UNLIKELY(idx > (HID_KEY_SLASH - HID_KEY_A))) {
-        vm_write32((u32)(uintptr_t)charNum, 0);
-        return CELL_OK;
+        count = 0u;
+    } else {
+        const u32 mode = ((mkey & MKEY_SHIFT) != 0) | (led & LED_CAPS_LOCK);
+        /* Every in-range scancode maps to a non-zero character. */
+        charCode[0] = s_k2c_map[idx][mode];
     }
-
-    const u32 mode  = ((mkey & MKEY_SHIFT) != 0) | (led & LED_CAPS_LOCK);
-    /* Every in-range scancode maps to a non-zero character. */
-    charCode[0] = s_k2c_map[idx][mode];
-    vm_write32((u32)(uintptr_t)charNum, 1);
-    return CELL_OK;
+    return k2c_store32((u32)(uintptr_t)charNum, count);
 }
 
 s32 cellKey2CharSetMode(CellKey2CharHandle handle, s32 mode)
@@ -187,6 +204,5 @@ s32 cellKey2CharGetMode(CellKey2CharHandle handle, s32* mode)
     if (PPU_MEM_UNLIKELY(!handle_ok || !mode))
         return k2c_arg_error(handle_ok);
 
-    vm_write32((u32)(uintptr_t)mode, (u32)s_contexts[handle].mode);
-    return CELL_OK;
+    return k2c_store32((u32)(uintptr_t)mode, (u32)s_contexts[handle].mode);
 }

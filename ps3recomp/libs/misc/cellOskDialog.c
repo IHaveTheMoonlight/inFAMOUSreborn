@@ -220,38 +220,127 @@ static PPU_MEM_NOINLINE void osk_store_guest_utf16_reserved(
     spu_lockline_unlock();
 }
 
-/* Bulk-store big-endian UTF-16 while preserving WWATCH and SPU coherency. */
-static OSK_NOINLINE void osk_store_guest_utf16(u32 ea,
-                                               const CellOskDialogChar* src,
-                                               u32 count)
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(SPU_COHERENCY_H)
+static OSK_NOINLINE void osk_store_guest_utf16_weak(
+    u32 ea, const CellOskDialogChar* src, u32 count)
+{
+    u32 first_hit = 0;
+    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(
+            ea, (size_t)count * sizeof(CellOskDialogChar), &first_hit))) {
+        osk_store_guest_utf16_reserved(ea, src, count, first_hit);
+        return;
+    }
+    osk_put_guest_utf16(vm_ptr8(ea), src, count);
+}
+#endif
+
+/* Bulk store once WWATCH overlap has already been ruled out.  The ELF armed
+ * gate and bitmap scan are inline; cold weak/reserved arms tail-call helpers
+ * so the common no-watch, no-reservation path keeps no stack frame. */
+static OSK_NOINLINE void osk_store_guest_utf16_guarded(
+    u32 ea, const CellOskDialogChar* src, u32 count)
 {
     const size_t nbytes = (size_t)count * sizeof(CellOskDialogChar);
-    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
-                         (u64)ea + (u64)nbytes > g_ww_lo)) {
-        osk_store_guest_utf16_watch(ea, src, count);
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(armed <= 0)) {
+#if !defined(SPU_COHERENCY_H)
+        if (PPU_MEM_UNLIKELY(armed < 0)) {
+            osk_store_guest_utf16_weak(ea, src, count);
+            return;
+        }
+#endif
+        osk_put_guest_utf16(vm_ptr8(ea), src, count);
+        return;
     }
-
+    const uint32_t first = ea & ~127u;
+    const uint32_t last = (uint32_t)(ea + (nbytes - 1u)) & ~127u;
+    for (uint32_t line = first; ; line += 128u) {
+        if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(line))) {
+            osk_store_guest_utf16_reserved(ea, src, count, line);
+            return;
+        }
+        if (line == last)
+            break;
+    }
+    osk_put_guest_utf16(vm_ptr8(ea), src, count);
+#else
     u32 first_hit = 0;
     if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, nbytes, &first_hit))) {
         osk_store_guest_utf16_reserved(ea, src, count, first_hit);
         return;
     }
-
     osk_put_guest_utf16(vm_ptr8(ea), src, count);
+#endif
 }
 
-/* Push the stored UTF-16 result into the guest callback struct. */
-static inline void osk_write_guest_result(CellOskDialogCallbackReturnParam* result,
-                                          u32 result_code)
+static OSK_NOINLINE void osk_store_guest_utf16_watch_guard(
+    u32 ea, const CellOskDialogChar* src, u32 count)
 {
-    const u32 res_ea = GUEST_EA(result);
+    osk_store_guest_utf16_watch(ea, src, count);
+    osk_store_guest_utf16_guarded(ea, src, count);
+}
+
+/* Bulk-store big-endian UTF-16 while preserving WWATCH and SPU coherency. */
+static OSK_NOINLINE void osk_store_guest_utf16(u32 ea,
+                                               const CellOskDialogChar* src,
+                                               u32 count)
+{
+    if (count == 0)
+        return;
+    const size_t nbytes = (size_t)count * sizeof(CellOskDialogChar);
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
+                         (u64)ea + (u64)nbytes > g_ww_lo)) {
+        osk_store_guest_utf16_watch_guard(ea, src, count);
+        return;
+    }
+    osk_store_guest_utf16_guarded(ea, src, count);
+}
+
+/* Cold arm for the callback struct writes when diagnostics, watch or
+ * coherence hooks are active; mirrors two vm_write32 calls then finishes. */
+static OSK_NOINLINE s32 osk_write_guest_result_slow(
+    u32 res_ea, u32 result_code)
+{
     vm_write32(res_ea + OSKRET_O_RESULT, result_code);
     vm_write32(res_ea + OSKRET_O_NUMCHARS, s_result_length);
     const u32 str_ea = vm_read32(res_ea + OSKRET_O_PRESULTSTRING);
     if (str_ea && s_result_length > 0) {
-        /* Include the NUL terminator, as the old per-unit loop did. */
         osk_store_guest_utf16(str_ea, s_result_text, s_result_length + 1u);
     }
+    return CELL_OK;
+}
+
+/* Push the stored UTF-16 result into the guest callback struct. */
+static inline s32 osk_write_guest_result(CellOskDialogCallbackReturnParam* result,
+                                         u32 result_code)
+{
+    const u32 res_ea = GUEST_EA(result);
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(res_ea) ||
+                         ppu_mem_coh_maybe_(res_ea + OSKRET_O_NUMCHARS)))
+        return osk_write_guest_result_slow(res_ea, result_code);
+
+    const u32 result_raw = ps3_bswap32(result_code);
+    const u32 len = s_result_length;
+    const u32 len_raw = ps3_bswap32(len);
+    memcpy(vm_ptr8(res_ea + OSKRET_O_RESULT), &result_raw, sizeof(result_raw));
+    memcpy(vm_ptr8(res_ea + OSKRET_O_NUMCHARS), &len_raw, sizeof(len_raw));
+    const u32 str_ea = vm_read32(res_ea + OSKRET_O_PRESULTSTRING);
+    if (str_ea && len > 0) {
+        /* Include the NUL terminator, as the old per-unit loop did. */
+        osk_store_guest_utf16(str_ea, s_result_text, len + 1u);
+    }
+    return CELL_OK;
+}
+
+/* Guest 32-bit stores with a tail-called slow path keep GetSize frameless. */
+static OSK_NOINLINE s32 osk_store_size_slow(u32 width_ea, u32 height_ea)
+{
+    vm_write32(width_ea, 640u);
+    vm_write32(height_ea, 240u);
+    return CELL_OK;
 }
 
 void cellOskDialogSetDefaultResponse(const char* text)
@@ -348,7 +437,8 @@ s32 cellOskDialogUnloadAsync(CellOskDialogCallbackReturnParam* result)
     osk_trace_unload();
 
     if (result)
-        osk_write_guest_result(result, CELL_OSK_DIALOG_INPUT_FIELD_RESULT_OK);
+        (void)osk_write_guest_result(
+            result, CELL_OSK_DIALOG_INPUT_FIELD_RESULT_OK);
 
     s_osk_loaded = 0;
     return CELL_OK;
@@ -360,8 +450,16 @@ s32 cellOskDialogGetSize(u32* width, u32* height)
         return CELL_OSK_ERROR_INVALID_PARAMETER;
 
     /* Standard PS3 OSK dimensions */
-    vm_write32((u32)(uintptr_t)width, (u32)640);
-    vm_write32((u32)(uintptr_t)height, (u32)240);
+    const u32 width_ea = (u32)(uintptr_t)width;
+    const u32 height_ea = (u32)(uintptr_t)height;
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(width_ea) ||
+                         ppu_mem_coh_maybe_(height_ea)))
+        return osk_store_size_slow(width_ea, height_ea);
+    const u32 w_raw = ps3_bswap32(640u);
+    const u32 h_raw = ps3_bswap32(240u);
+    memcpy(vm_ptr8(width_ea), &w_raw, sizeof(w_raw));
+    memcpy(vm_ptr8(height_ea), &h_raw, sizeof(h_raw));
     return CELL_OK;
 }
 
@@ -412,7 +510,5 @@ s32 cellOskDialogGetInputText(CellOskDialogCallbackReturnParam* result)
     const u32 code = (s_result_length > 0)
                    ? CELL_OSK_DIALOG_INPUT_FIELD_RESULT_OK
                    : CELL_OSK_DIALOG_INPUT_FIELD_RESULT_NO_INPUT_TEXT;
-    osk_write_guest_result(result, code);
-
-    return CELL_OK;
+    return osk_write_guest_result(result, code);
 }

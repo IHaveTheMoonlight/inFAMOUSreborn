@@ -61,6 +61,13 @@ static inline void gcm_msvc_store_rel_u32(volatile u32* p, u32 v) { _WriteBarrie
 #define GCM_FENCE_ACQ()                _ReadWriteBarrier()
 #define GCM_FENCE_REL()                _ReadWriteBarrier()
 #endif
+#if defined(_MSC_VER)
+#define GCM_CACHELINE_ALIGN __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+#define GCM_CACHELINE_ALIGN __attribute__((aligned(64)))
+#else
+#define GCM_CACHELINE_ALIGN
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 #define GCM_ATOMIC_LOAD_RELX_I64(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #define GCM_ATOMIC_LOAD_ACQ_I64(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
@@ -947,9 +954,8 @@ void cellGcmTickFlip(void)
  * populated by cellGcmInit / cellGcmMapMainMemory / MapEaIoAddress). */
 static u32 gcm_io2ea(u32 io)
 {
-    u32 page = io >> 20;
-    if (page >= 65536) return 0;
-    u16 ea_page = s_ea_address_table[page];
+    const u32 page = io >> 20;   /* u32 >> 20 is at most 4095: always in table */
+    const u16 ea_page = s_ea_address_table[page];
     if (ea_page == 0xFFFF) return 0;
     return ((u32)ea_page << 20) | (io & 0xFFFFFu);
 }
@@ -1423,7 +1429,12 @@ int cellGcm_take_flip_pending_synced(void)
 #define GCM_REF_QMASK (GCM_REF_QLEN - 1u)
 _Static_assert((GCM_REF_QLEN & GCM_REF_QMASK) == 0u, "GCM_REF_QLEN must be a power of 2");
 static u32 s_ref_q[GCM_REF_QLEN];
-static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer (FIFO walker), locked consumer */
+/* Head and tail live on separate cache lines: the FIFO walker writes tail on
+ * every fence while polling guest threads read both and publication writes
+ * head. Keeping the two counters apart stops that write traffic from
+ * invalidating the line the other side is polling. */
+static GCM_CACHELINE_ALIGN volatile u32 s_ref_qhead = 0;
+static GCM_CACHELINE_ALIGN volatile u32 s_ref_qtail = 0;   /* single producer (FIFO walker), locked consumer */
 static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
 
 /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
@@ -1608,19 +1619,19 @@ static GCM_NOINLINE void gcm_fifo_dump_around(u32 getoff)
 }
 
 
-static int s_gcm_ref_push_log = -1;
-static int s_gcm_ref_pub_log = -1;
+static int s_gcm_ref_push_log = 0;
+static int s_gcm_ref_pub_log = 0;
 static GCM_NOINLINE void gcm_ref_push_log(u32 v, u32 getoff)
 {
     fprintf(stderr, "[refq] drained fence 0x%X at getoff=%08X\n", v, getoff);
 }
 static void gcm_ref_push_at(u32 v, u32 getoff)
 {
-    if (__builtin_expect(s_gcm_ref_push_log < 0, 0))
-        s_gcm_ref_push_log = getenv("GCM_REFLOG") ? 1 : 0;
     if (__builtin_expect(s_gcm_ref_push_log, 0)) gcm_ref_push_log(v, getoff);
     const u32 t = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qtail);
-    if (__builtin_expect(t - GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qhead) >= GCM_REF_QLEN, 0)) {
+    /* Only the slow overflow path needs a fresh head; a stale smaller value
+     * merely takes the lock and rechecks it there. */
+    if (__builtin_expect(t - GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead) >= GCM_REF_QLEN, 0)) {
         /* Overflow: serialize dropping oldest with concurrent ref polls. */
         AcquireSRWLockExclusive(&s_ref_pub_lock);
         const u32 h = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead);
@@ -1664,8 +1675,6 @@ static GCM_FORCEINLINE int gcm_ref_publish_at(u32 h)
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
      * timeline. Same stream = same ordering. */
-    if (__builtin_expect(s_gcm_ref_pub_log < 0, 0))
-        s_gcm_ref_pub_log = getenv("GCM_REFPUB") ? 1 : 0;
     if (__builtin_expect(s_gcm_ref_pub_log, 0)) gcm_ref_publish_log(val);
     GCM_ATOMIC_STORE_REL_U32(&s_ref_qhead, h + 1u);
     g_gcm_ref_pub_count++;
@@ -2366,12 +2375,21 @@ static GCM_FORCEINLINE GCM_WALK_TARGET u32 gcm_cmpeq_mask4(gcm_v16b a, gcm_v16b 
     const gcm_v4i eq = ((gcm_v4i)a == (gcm_v4i)b);
     return (u32)__builtin_ia32_movmskps((gcm_v4f)eq);
 }
+static GCM_FORCEINLINE GCM_WALK_TARGET gcm_v16b gcm_or16(gcm_v16b a, gcm_v16b b) {
+    return a | b;
+}
 static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_zero16(const void* p) {
     return gcm_diff_zero16(gcm_loadu16(p));
 }
 static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_zero32(const void* p) {
     const u8* const q = (const u8*)p;
-    return gcm_zero16(q) & gcm_zero16(q + 16);
+    return gcm_diff_zero16(gcm_or16(gcm_loadu16(q), gcm_loadu16(q + 16)));
+}
+static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_zero64(const void* p) {
+    const u8* const q = (const u8*)p;
+    const gcm_v16b a = gcm_or16(gcm_loadu16(q),      gcm_loadu16(q + 16));
+    const gcm_v16b b = gcm_or16(gcm_loadu16(q + 32), gcm_loadu16(q + 48));
+    return gcm_diff_zero16(gcm_or16(a, b));
 }
 #define GCM_HAS_WALK_V16 1
 #elif defined(GCM_TC_SSE41_X86)
@@ -2391,12 +2409,21 @@ static GCM_FORCEINLINE int gcm_diff_zero16(gcm_v16b d) { return _mm_testz_si128(
 static GCM_FORCEINLINE u32 gcm_cmpeq_mask4(gcm_v16b a, gcm_v16b b) {
     return (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a, b)));
 }
+static GCM_FORCEINLINE gcm_v16b gcm_or16(gcm_v16b a, gcm_v16b b) {
+    return _mm_or_si128(a, b);
+}
 static GCM_FORCEINLINE int gcm_zero16(const void* p) {
     return gcm_diff_zero16(gcm_loadu16(p));
 }
 static GCM_FORCEINLINE int gcm_zero32(const void* p) {
     const u8* const q = (const u8*)p;
-    return gcm_zero16(q) & gcm_zero16(q + 16);
+    return gcm_diff_zero16(gcm_or16(gcm_loadu16(q), gcm_loadu16(q + 16)));
+}
+static GCM_FORCEINLINE int gcm_zero64(const void* p) {
+    const u8* const q = (const u8*)p;
+    const gcm_v16b a = gcm_or16(gcm_loadu16(q),      gcm_loadu16(q + 16));
+    const gcm_v16b b = gcm_or16(gcm_loadu16(q + 32), gcm_loadu16(q + 48));
+    return gcm_diff_zero16(gcm_or16(a, b));
 }
 #define GCM_HAS_WALK_V16 1
 #else
@@ -2416,6 +2443,19 @@ static GCM_FORCEINLINE int gcm_zero32(const void* p) {
     __builtin_memcpy(&c, q + 16, 8);
     __builtin_memcpy(&d, q + 24, 8);
     return (a | b | c | d) == 0ull;
+}
+static GCM_FORCEINLINE int gcm_zero64(const void* p) {
+    const u8* const q = (const u8*)p;
+    u64 a, b, c, d, e, f, g, h;
+    __builtin_memcpy(&a, q, 8);
+    __builtin_memcpy(&b, q + 8, 8);
+    __builtin_memcpy(&c, q + 16, 8);
+    __builtin_memcpy(&d, q + 24, 8);
+    __builtin_memcpy(&e, q + 32, 8);
+    __builtin_memcpy(&f, q + 40, 8);
+    __builtin_memcpy(&g, q + 48, 8);
+    __builtin_memcpy(&h, q + 56, 8);
+    return (a | b | c | d | e | f | g | h) == 0ull;
 }
 #endif
 
@@ -2454,6 +2494,10 @@ static GCM_FORCEINLINE GCM_WALK_TARGET void gcm_fifo_copy_tconst_w(
                 return;
             }
             u32 k = 0;
+            for (; k + 8u <= n; k += 8u) {
+                gcm_storeu16(dst + k, gcm_bswap16(gcm_loadu16(sp + 4u * k)));
+                gcm_storeu16(dst + k + 4u, gcm_bswap16(gcm_loadu16(sp + 4u * (k + 4u))));
+            }
             for (; k + 4u <= n; k += 4u)
                 gcm_storeu16(dst + k, gcm_bswap16(gcm_loadu16(sp + 4u * k)));
             const u32 rem = n - k;
@@ -2469,6 +2513,28 @@ static GCM_FORCEINLINE GCM_WALK_TARGET void gcm_fifo_copy_tconst_w(
         u32 k = 0;
         u32 first_k = n, last_k = 0;
         u32 first_mask = 0u, last_mask = 0u;
+        for (; k + 8u <= n; k += 8u) {
+            const gcm_v16b nv0 = gcm_bswap16(gcm_loadu16(sp + 4u * k));
+            const gcm_v16b nv1 = gcm_bswap16(gcm_loadu16(sp + 4u * (k + 4u)));
+            const gcm_v16b ov0 = gcm_loadu16(dst + k);
+            const gcm_v16b ov1 = gcm_loadu16(dst + k + 4u);
+            const u32 eq0 = gcm_cmpeq_mask4(nv0, ov0);
+            const u32 eq1 = gcm_cmpeq_mask4(nv1, ov1);
+            if (__builtin_expect((eq0 & eq1) != 0xFu, 0)) {
+                if (eq0 != 0xFu) {
+                    const u32 neq = eq0 ^ 0xFu;
+                    gcm_storeu16(dst + k, nv0);
+                    if (first_k == n) { first_k = k; first_mask = neq; }
+                    last_k = k; last_mask = neq;
+                }
+                if (eq1 != 0xFu) {
+                    const u32 neq = eq1 ^ 0xFu;
+                    gcm_storeu16(dst + k + 4u, nv1);
+                    if (first_k == n) { first_k = k + 4u; first_mask = neq; }
+                    last_k = k + 4u; last_mask = neq;
+                }
+            }
+        }
         for (; k + 4u <= n; k += 4u) {
             const gcm_v16b nv = gcm_bswap16(gcm_loadu16(sp + 4u * k));
             const gcm_v16b ov = gcm_loadu16(dst + k);
@@ -2865,17 +2931,22 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
             if (__builtin_expect(w == 0u && getoff < put, 0)) {
                 u32 end = getoff + 4u;
                 const u32 lim = (seg_end < put) ? seg_end : put;
-                while (end + 32u <= lim && budget >= 8) {
+                while (lim - end >= 64u && budget >= 16) {
+                    if (!gcm_zero64(cur_page_ptr + (end - base_io))) break;
+                    end += 64u;
+                    budget -= 16;
+                }
+                while (lim - end >= 32u && budget >= 8) {
                     if (!gcm_zero32(cur_page_ptr + (end - base_io))) break;
                     end += 32u;
                     budget -= 8;
                 }
-                while (end + 16u <= lim && budget >= 4) {
+                while (lim - end >= 16u && budget >= 4) {
                     if (!gcm_zero16(cur_page_ptr + (end - base_io))) break;
                     end += 16u;
                     budget -= 4;
                 }
-                while (end + 8u <= lim && budget >= 2) {
+                while (lim - end >= 8u && budget >= 2) {
                     u64 raw64;
                     __builtin_memcpy(&raw64, cur_page_ptr + (end - base_io), 8);
                     if (raw64 != 0ull) break;
@@ -3521,6 +3592,8 @@ static GCM_NOINLINE void gcm_init_drain_flags(void)
     { const char* fp_e = getenv("FP_DUMP"); s_w12_fp_dump = (fp_e && *fp_e) ? 1 : 0; }
     s_w12_vdata_dbg = getenv("VDATA_DBG") ? 1 : 0;
     s_w12_surf_dbg = (getenv("SURFDBG") || getenv("RTT_DUMP")) ? 1 : 0;
+    s_gcm_ref_push_log = getenv("GCM_REFLOG") ? 1 : 0;
+    s_gcm_ref_pub_log  = getenv("GCM_REFPUB") ? 1 : 0;
     s_w12_fast_static_ok = (s_w12_direct && s_w12_tcf && s_w12_gf && s_w12_idx &&
                             s_w12_sp && s_w12_sp2 && !s_w12_recdbg && !s_w12_tf &&
                             !s_w12_sp2_load_dbg && !s_w12_fp_dump && !s_w12_vdata_dbg &&
@@ -4731,9 +4804,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
  * (~200 frames at the 256KB default), which looked like a GPU/driver hang. */
 static u32 gcm_ea2io(u32 ea)
 {
-    u32 page = ea >> 20;
-    if (page >= 65536) return 0xFFFFFFFFu;
-    u16 io_page = s_io_address_table[page];
+    const u32 page = ea >> 20;   /* u32 >> 20 is at most 4095: always in table */
+    const u16 io_page = s_io_address_table[page];
     if (io_page == 0xFFFF) return 0xFFFFFFFFu;
     return ((u32)io_page << 20) | (ea & 0xFFFFFu);
 }
@@ -5292,9 +5364,8 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
      * overlap, and a title with a large IO region (gcm/cube: 16MB) otherwise
      * gets its VRAM vertex/texture/FP reads resolved into the empty command
      * buffer. */
-    if (address >= s_config.localAddress &&
-        address < s_config.localAddress + s_config.localSize) {
-        u32 loff = address - s_config.localAddress;
+    const u32 loff = address - s_config.localAddress;
+    if (__builtin_expect(loff < s_config.localSize, 1)) {
         u32 lpage = loff >> 20;
         if (lpage < sizeof(s_local_offset_page) && !s_local_offset_page[lpage]) {
             s_local_offset_page[lpage] = 1;
@@ -5306,9 +5377,9 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
 
     /* IO-mapped main memory: consult offset table */
     u32 page = address >> 20;
-    if (s_io_address_table[page] != 0xFFFF) {
-        u32 io_page = s_io_address_table[page];
-        vm_write32(off_ea, (io_page << 20) | (address & 0xFFFFF));
+    const u16 io_page = s_io_address_table[page];
+    if (__builtin_expect(io_page != 0xFFFFu, 1)) {
+        vm_write32(off_ea, ((u32)io_page << 20) | (address & 0xFFFFF));
         return CELL_OK;
     }
 
@@ -5460,10 +5531,10 @@ s32 cellGcmIoOffsetToAddress(u32 ioOffset, u32* ea)
     if (!ea_ea)
         return CELL_GCM_ERROR_INVALID_VALUE;
 
-    u32 page = ioOffset >> 20;
-    if (page < 65536 && s_ea_address_table[page] != 0xFFFF) {
-        u32 ea_page = s_ea_address_table[page];
-        vm_write32(ea_ea, (ea_page << 20) | (ioOffset & 0xFFFFF));
+    const u32 page = ioOffset >> 20;
+    const u16 ea_page = s_ea_address_table[page];
+    if (ea_page != 0xFFFFu) {
+        vm_write32(ea_ea, ((u32)ea_page << 20) | (ioOffset & 0xFFFFF));
         return CELL_OK;
     }
 
@@ -5485,16 +5556,14 @@ s32 cellGcmIoOffsetToAddress(u32 ioOffset, u32* ea)
  * IO window are treated as main. */
 u32 cellGcmResolveOffset(u32 offset)
 {
-    u32 page = offset >> 20;
+    const u32 page = offset >> 20;   /* max 4095: always in the offset tables */
     /* A page the guest derived from a LOCAL EA resolves to VRAM even when the
      * IO table also covers that page number (overlapping offset spaces). */
     if (page < sizeof(s_local_offset_page) && s_local_offset_page[page])
         return s_config.localAddress + offset;
-    if (page < 65536) {
-        u16 ea_page = s_ea_address_table[page];
-        if (ea_page != 0 && ea_page != 0xFFFF)
-            return ((u32)ea_page << 20) | (offset & 0xFFFFF);
-    }
+    const u16 ea_page = s_ea_address_table[page];
+    if (ea_page != 0 && ea_page != 0xFFFFu)
+        return ((u32)ea_page << 20) | (offset & 0xFFFFF);
     return s_config.localAddress + offset;
 }
 
@@ -5507,12 +5576,10 @@ u32 cellGcmResolveOffset(u32 offset)
  * "not IO-mapped" from "IO-mapped at 0". */
 u32 cellGcmResolveIO(u32 offset)
 {
-    u32 page = offset >> 20;
-    if (page < 65536) {
-        u16 ea_page = s_ea_address_table[page];
-        if (ea_page != 0 && ea_page != 0xFFFF)
-            return ((u32)ea_page << 20) | (offset & 0xFFFFF);
-    }
+    const u32 page = offset >> 20;   /* max 4095: always in the offset table */
+    const u16 ea_page = s_ea_address_table[page];
+    if (ea_page != 0 && ea_page != 0xFFFFu)
+        return ((u32)ea_page << 20) | (offset & 0xFFFFF);
     return 0;
 }
 
@@ -6212,9 +6279,9 @@ void cellGcm_syscall_iomap(u32 ea, u32 io, u32 size)
 
 void cellGcm_syscall_iounmap(u32 io, u32 size)
 {
-    u32 page = io >> 20;
-    u32 ea = (page < 65536 && s_ea_address_table[page] != 0xFFFF)
-             ? ((u32)s_ea_address_table[page] << 20) : 0;
+    const u32 page = io >> 20;
+    const u16 ea_page = s_ea_address_table[page];
+    u32 ea = (ea_page != 0xFFFFu) ? ((u32)ea_page << 20) : 0;
     if (ea) clear_offset_table(ea, io, size);
     s_last_drained_off = 0xFFFFFFFFu;
 }

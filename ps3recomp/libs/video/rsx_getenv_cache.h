@@ -23,7 +23,7 @@ static RSX_GETENV_INLINE const char* rsx_env_load_key(const char* volatile* p)
 {
     return *p;
 }
-static RSX_GETENV_INLINE void rsx_env_acquire_fence(void)
+static RSX_GETENV_INLINE void rsx_env_acquire_after_load(void)
 {
     _ReadBarrier();
 }
@@ -49,12 +49,9 @@ static RSX_GETENV_INLINE void rsx_env_store_key(const char* volatile* p, const c
 #  endif
 static RSX_GETENV_INLINE const char* rsx_env_load_key(const char* volatile* p)
 {
-    return __atomic_load_n(p, __ATOMIC_RELAXED);
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
-static RSX_GETENV_INLINE void rsx_env_acquire_fence(void)
-{
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-}
+static RSX_GETENV_INLINE void rsx_env_acquire_after_load(void) {}
 static RSX_GETENV_INLINE int rsx_env_cas_key(const char* volatile* p,
                                              const char* expected, const char* desired)
 {
@@ -75,13 +72,14 @@ static RSX_GETENV_INLINE char* rsx_cached_getenv(const char* name)
         char* val;
     };
     static struct RsxEnvEntry s_entries[N];   /* zero-initialised, no lazy-init branch */
-    const uintptr_t h = ((uintptr_t)name >> 2) * (uintptr_t)2654435761u;
-    unsigned k = (unsigned)h & (N - 1u);
-    for (unsigned remaining = N; remaining != 0; remaining--) {
+    const uint32_t h = (uint32_t)((uintptr_t)name >> 2) * 2654435761u;
+    const unsigned start = (unsigned)h & (N - 1u);
+    unsigned k = start;
+    do {
         struct RsxEnvEntry* const e = &s_entries[k];
         const char* const kk = rsx_env_load_key(&e->key);
         if (RSX_GETENV_LIKELY(kk == name)) {
-            rsx_env_acquire_fence();
+            rsx_env_acquire_after_load();
             return e->val;
         }
         if (RSX_GETENV_UNLIKELY(!kk)) {
@@ -95,7 +93,7 @@ static RSX_GETENV_INLINE char* rsx_cached_getenv(const char* name)
         if (RSX_GETENV_UNLIKELY(kk == (const char*)1))
             return (getenv)(name);   /* slot being filled by another thread */
         k = (k + 1u) & (N - 1u);
-    }
+    } while (k != start);
     return (getenv)(name);
 }
 #define getenv(n) rsx_cached_getenv(n)

@@ -56,8 +56,7 @@ static const char s_ps_basic_hlsl[] =
 static const char s_vs_solid_hlsl[] =
     "float4 main(uint vertexID : SV_VertexID) : SV_POSITION {\n"
     "    // Full-screen triangle trick: 3 vertices cover the entire screen\n"
-    "    float2 uv = float2(vertexID & 1, vertexID & 2);\n"
-    "    return float4(uv * float2(4.0, 2.0) - 1.0, 0.0, 1.0);\n"
+    "    return float4((vertexID & 1u) * 4.0 - 1.0, (vertexID & 2u) * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
 static const char s_ps_solid_hlsl[] =

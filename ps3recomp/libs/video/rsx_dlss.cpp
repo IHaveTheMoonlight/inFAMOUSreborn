@@ -279,6 +279,7 @@ float s_halton_ndc[64][2];
 int s_halton_ready = 0;
 uint32_t s_ndc_w = 0, s_ndc_h = 0;
 uint32_t s_rec_jidx = 0;                 /* presented frames handed off so far (record side) */
+uint32_t s_rec_jphase = 0;               /* s_rec_jidx % s_jphases, updated once per presented frame */
 void init_halton_px()
 {
     if (s_halton_ready) return;
@@ -300,10 +301,9 @@ void ensure_jitter_ndc()
     s_ndc_w = s_render_w;
     s_ndc_h = s_render_h;
 }
-inline void jitter_px(uint32_t k, float* jx, float* jy)
+inline void jitter_px_idx(uint32_t idx, float* jx, float* jy)
 {
-    if (!s_halton_ready) init_halton_px();
-    const uint32_t idx = k % s_jphases;
+    if (DLSS_UNLIKELY(!s_halton_ready)) init_halton_px();
     *jx = s_halton_px[idx][0];
     *jy = s_halton_px[idx][1];
 }
@@ -1139,6 +1139,7 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
         if (!g.mipbias_set) g.mipbias = log2f(ratio) - 1.0f;
         const float ph = 8.0f / (ratio * ratio);
         s_jphases = ph > 64.0f ? 64u : ph < 16.0f ? 16u : (uint32_t)ceilf(ph);
+        s_rec_jphase = s_rec_jidx % s_jphases;
         if (s_render_w && s_render_h) ensure_jitter_ndc();
     }
     publish_hot();
@@ -1210,17 +1211,21 @@ float rsx_dlss_mip_bias(void) { return mip_bias_fast(); }
 int rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, uint32_t zh, uint32_t rt_off,
                             uint32_t rt_w, uint32_t rt_h, uint32_t vp_w, uint32_t vp_h, uint32_t guest_w, uint32_t guest_h)
 {
-    if (!depth_test || !zeta_off || !rt_off) return 0;                    /* off-screen scene with depth only */
-    if (((zw ^ guest_w) | (zh ^ guest_h) | (rt_w ^ guest_w) | (rt_h ^ guest_h)) != 0) return 0;
-    if (vp_w && vp_h && ((vp_w ^ guest_w) | (vp_h ^ guest_h)) != 0) return 0;   /* no sub-viewport passes */
-    return 1;
+    const unsigned base_ok = (unsigned)(depth_test != 0) & (unsigned)(zeta_off != 0u) &
+                             (unsigned)(rt_off != 0u);                         /* off-screen scene with depth only */
+    const unsigned size_ok = (unsigned)((((zw ^ guest_w) | (zh ^ guest_h) |
+                                          (rt_w ^ guest_w) | (rt_h ^ guest_h)) == 0u));
+    const unsigned vp_ok = (unsigned)(vp_w == 0u) | (unsigned)(vp_h == 0u) |
+                           (unsigned)(((vp_w ^ guest_w) | (vp_h ^ guest_h)) == 0u);   /* no sub-viewport passes */
+    return (int)(base_ok & size_ok & vp_ok);
 }
 
 void rsx_dlss_jitter_ndc(float* dx, float* dy)
 {
-    if (!active_fast() || !g.jitter || !s_render_w || !s_render_h) return;
+    if (DLSS_UNLIKELY((active_fast() == 0) | (g.jitter == 0) |
+                      (s_render_w == 0u) | (s_render_h == 0u))) return;
     if (DLSS_UNLIKELY(s_ndc_w != s_render_w || s_ndc_h != s_render_h)) ensure_jitter_ndc();
-    const uint32_t idx = s_rec_jidx % s_jphases;
+    const uint32_t idx = s_rec_jphase;
     *dx += s_halton_ndc[idx][0];              /* geometry moves +jx px right ...  */
     *dy += s_halton_ndc[idx][1];              /* ... and +jy px down (NDC y is up) */
 }
@@ -1228,7 +1233,7 @@ void rsx_dlss_jitter_ndc(float* dx, float* dy)
 void rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies)
 {
     if (!di) return;
-    if (g.probe && s_pstate < 2) probe_draw(di, qualifies);
+    if (DLSS_UNLIKELY(g.probe != 0 && s_pstate < 2)) probe_draw(di, qualifies);
     if (!qualifies) {
         /* The composite: after the frame's scene, the first opaque full-screen triangle/quad on the display buffer
          * without depth test. In inFamous it applies the post-processing; everything after it is the HUD. */
@@ -1254,12 +1259,13 @@ void rsx_dlss_handoff(int present)
     if (present && active && g.mv) cam_finish(s_rec);
     s_exec = s_rec;
     s_exec.zeta = s_zeta_votes.best();
-    if (active && g.jitter) jitter_px(s_rec_jidx, &s_exec.jx, &s_exec.jy);
+    if (active && g.jitter) jitter_px_idx(s_rec_jphase, &s_exec.jx, &s_exec.jy);
     else s_exec.jx = s_exec.jy = 0.0f;
     s_rec.last_q = 0xFFFFFFFFu;          /* record indices restart with the next batch */
     s_rec.composite = 0xFFFFFFFFu;
     if (present) {
         s_rec_jidx++;
+        s_rec_jphase = s_rec_jidx % s_jphases;
         s_rec = Batch();
         s_zeta_votes.clear();
     }

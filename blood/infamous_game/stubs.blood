@@ -122,6 +122,8 @@ pub fn StubRegistry.has_native_fn(reg: StubRegistry, addr: u32) -> bool {
 }
 
 /// Context override stub for _cellSpursLFQueuePushBody (NID 0x8A85674D).
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn StubRegistry.cell_spurs_lfqueue_push_body(
     mut reg: StubRegistry,
     mut ctx: ps3_cpu_state.PpuContext,
@@ -140,11 +142,15 @@ pub fn StubRegistry.cell_spurs_lfqueue_push_body(
 // v195 Native Pause Menu Handlers & Script Patcher
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn StubRegistry.pm_native_settings(mut reg: StubRegistry, mut ctx: ps3_cpu_state.PpuContext) {
     reg.uiov_request = 1
     ctx.set_ret(0u64)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn StubRegistry.pm_native_quit(mut reg: StubRegistry, mut ctx: ps3_cpu_state.PpuContext) {
     reg.uiov_request = 2
     ctx.set_ret(0u64)
@@ -153,6 +159,7 @@ pub fn StubRegistry.pm_native_quit(mut reg: StubRegistry, mut ctx: ps3_cpu_state
 /// Exact port of pm_native_trim(): trims lOidCmd down to <= 7 rows, dropping
 /// Watch Movies (0x19F4A), then Dead Drops (0x19F49), then Saved Data (0x19F4D).
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn StubRegistry.pm_native_trim(
     mut reg: StubRegistry,
     mut vm: ps3_vm.GuestVm,
@@ -195,7 +202,9 @@ pub fn StubRegistry.pm_native_trim(
     n
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pm_match_words(vm: ps3_vm.GuestVm, ea: u32, words: [u32]) -> bool {
     for i in 0u64..words.len() {
         let expect = words[i]
@@ -206,7 +215,9 @@ priv fn pm_match_words(vm: ps3_vm.GuestVm, ea: u32, words: [u32]) -> bool {
     true
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pm_write_words(mut vm: ps3_vm.GuestVm, ea: u32, words: [u32]) {
     for i in 0u64..words.len() {
         vm.write_u32(ea + (4u64 * i).to_u32(), words[i])
@@ -216,6 +227,7 @@ priv fn pm_write_words(mut vm: ps3_vm.GuestVm, ea: u32, words: [u32]) {
 /// Exact port of pm_patch_script(uint32_t A): verifies every retail word site
 /// before patching the pause-menu bytecode to add Settings and Quit Game.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn pm_patch_script(mut vm: ps3_vm.GuestVm, anchor_ea: u32) -> bool {
     let anchor: [u32; 9] = PM_ANCHOR_W
     if !pm_match_words(vm, anchor_ea, anchor) {
@@ -307,6 +319,7 @@ pub fn pm_patch_script(mut vm: ps3_vm.GuestVm, anchor_ea: u32) -> bool {
 
 /// Replaces `<key>\0<text>\0` with `new_text` when it fits inside the existing text slot.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn pm_patch_lang_text(mut vm: ps3_vm.GuestVm, key_ea: u32, key: str, new_text: str) -> bool {
     let klen = key.len()
     for i in 0u64..klen {
@@ -350,12 +363,14 @@ pub fn pm_patch_lang_text(mut vm: ps3_vm.GuestVm, key_ea: u32, key: str, new_tex
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn infamous_movie_pool(vm: ps3_vm.GuestVm, player_ea: u32) -> u32 {
     if player_ea == 0u32 { return 0u32 }
     vm.read_u32(player_ea + MOVIE_OFF_POOL)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn infamous_movie_pool_should_wait(vm: ps3_vm.GuestVm, player_ea: u32, waited_ms: u32, limit_ms: u32) -> bool {
     if player_ea == 0u32 || limit_ms == 0u32 || waited_ms >= limit_ms {
         return false
@@ -393,6 +408,7 @@ pub fn CellProbeState.new(enabled: bool) -> CellProbeState {
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellProbeState.record(mut cp: CellProbeState, g: u32, idx: i32, ready: bool, now_ns: u64) {
     if !cp.enabled || idx < 0 || idx >= 128 { return }
     let i = idx.to_u64()
@@ -415,6 +431,8 @@ pub fn CellProbeState.record(mut cp: CellProbeState, g: u32, idx: i32, ready: bo
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellProbeState.waiting_count(cp: CellProbeState) -> u32 {
     let n = 0u32
     for i in 0u64..128u64 {
@@ -423,7 +441,9 @@ pub fn CellProbeState.waiting_count(cp: CellProbeState) -> u32 {
     n
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn CellProbeState.ready_bit_count(cp: CellProbeState, vm: ps3_vm.GuestVm) -> u32 {
     if cp.last_g == 0u32 { return 0u32 }
     let bits = 0u32
@@ -445,6 +465,8 @@ pub struct AnimLodEntry {
     pub chk_frame: u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn AnimLodEntry.empty() -> AnimLodEntry {
     AnimLodEntry { obj: 0u32, sz: 0u16, is_player: false, chk_frame: 0u32 }
 }
@@ -477,12 +499,14 @@ pub fn AnimLodState.from_config(cfg: GameConfig) -> AnimLodState {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn AnimLodState.enabled(s: AnimLodState, abx: i32) -> bool {
     s.env_on || (abx & ABX_ANIM_LOD_BIT) != 0
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn al_find(mut s: AnimLodState, obj: u32, add: bool) -> Option<u64> {
     let h = ((obj * 2654435761u32) >> 19u32).to_u64() & 8191u64
     for _k in 0u64..64u64 {
@@ -500,11 +524,13 @@ priv fn al_find(mut s: AnimLodState, obj: u32, add: bool) -> Option<u64> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn al_abs(x: f32) -> f32 {
     if x < 0.0f32 { 0.0f32 - x } else { x }
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn AnimLodState.is_player_obj(s: AnimLodState, vm: ps3_vm.GuestVm, obj: u32) -> bool {
     if !s.player_guard { return false }
     let px = vm.read_f32(EA_COLE_POS_VEC)
@@ -545,6 +571,7 @@ pub fn AnimLodState.is_player_obj(s: AnimLodState, vm: ps3_vm.GuestVm, obj: u32)
 
 /// Port of infamous_anim_lod_note() from stubs.cpp.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn AnimLodState.note(mut s: AnimLodState, vm: ps3_vm.GuestVm, jo: u32, lr: u32, frame: u32, abx: i32) {
     if !s.enabled(abx) { return }
     if jo < 0x10000u32 || jo >= 0xF0000000u32 || lr != ANIM_KICK_LR { return }
@@ -570,6 +597,7 @@ pub fn AnimLodState.note(mut s: AnimLodState, vm: ps3_vm.GuestVm, jo: u32, lr: u
 
 /// Port of infamous_anim_lod_skip() from stubs.cpp.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn AnimLodState.should_skip(
     mut s: AnimLodState,
     vm: ps3_vm.GuestVm,

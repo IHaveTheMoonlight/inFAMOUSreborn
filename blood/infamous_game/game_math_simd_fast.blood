@@ -4,9 +4,9 @@ namespace infamous_game
 // Portable Game Math SIMD Kernels (Blood 0.0.28)
 //
 // Hardware-agnostic, zero-allocation physics and animation kernels built only
-// from portable std.simd.f32x4 operations and scalar f32 helpers. No x86,
-// AVX2, or vendor-specific intrinsics are used: the same code runs on every
-// CPU and GPU backend Blood targets.
+// from portable std.simd.f32x8/f32x4/u8x32 operations and scalar helpers. No
+// x86, AVX2, or vendor-specific intrinsics are used: the same code runs on
+// every CPU and GPU backend Blood targets.
 //
 //   - Kay-Kajiya slab ray/AABB intersection batch (4 boxes per f32x4 step)
 //   - Ray/sphere intersection batch (4 spheres per f32x4 step)
@@ -39,6 +39,26 @@ priv fn gm_simd_transpose_f32x4(
     )
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn gm_simd_transpose_f32x8(
+    s0: simd<f32, 8>,
+    s1: simd<f32, 8>,
+    s2: simd<f32, 8>,
+    s3: simd<f32, 8>,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let a = std.simd.f32x8.to_array(s0)
+    let b = std.simd.f32x8.to_array(s1)
+    let c = std.simd.f32x8.to_array(s2)
+    let d = std.simd.f32x8.to_array(s3)
+    (
+        std.simd.f32x8.from_array([a[0], a[4], b[0], b[4], c[0], c[4], d[0], d[4]]),
+        std.simd.f32x8.from_array([a[1], a[5], b[1], b[5], c[1], c[5], d[1], d[5]]),
+        std.simd.f32x8.from_array([a[2], a[6], b[2], b[6], c[2], c[6], d[2], d[6]]),
+        std.simd.f32x8.from_array([a[3], a[7], b[3], b[7], c[3], c[7], d[3], d[7]]),
+    )
+}
+
 // ----------------------------------------------------------------------------
 // 1. Kay-Kajiya slab ray/AABB intersection batch
 //
@@ -65,6 +85,53 @@ priv fn gm_simd_load_xyz4(
         std.simd.f32x4.from_array([v0[0], v0[3], v1[2], v2[1]]),
         std.simd.f32x4.from_array([v0[1], v1[0], v1[3], v2[2]]),
         std.simd.f32x4.from_array([v0[2], v1[1], v2[0], v2[3]]),
+    )
+}
+
+// Loads eight contiguous xyz triples (24 floats) with three f32x8 vector
+// loads and de-interleaves them into x/y/z lane vectors.
+@inline(always)
+@overflow(wrap)
+priv fn gm_simd_load_xyz8(
+    xyz: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let v0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(xyz, base))
+    let v1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(xyz, base + 8u64))
+    let v2 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(xyz, base + 16u64))
+    (
+        std.simd.f32x8.from_array([
+            v0[0], v0[3], v0[6], v1[1], v1[4], v1[7], v2[2], v2[5],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[1], v0[4], v0[7], v1[2], v1[5], v2[0], v2[3], v2[6],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[2], v0[5], v1[0], v1[3], v1[6], v2[1], v2[4], v2[7],
+        ]),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gm_simd_slab_axis8(
+    dmin: simd<f32, 8>,
+    dmax: simd<f32, 8>,
+    inv: simd<f32, 8>,
+    zero: simd<f32, 8>,
+    ninf: simd<f32, 8>,
+    pinf: simd<f32, 8>,
+) -> (simd<f32, 8>, simd<f32, 8>) {
+    let t1 = std.simd.f32x8.mul(dmin, inv)
+    let t2 = std.simd.f32x8.mul(dmax, inv)
+    let nan_mask = (t1 != t1) | (t2 != t2)
+    let inv_zero = inv == zero
+    let inside = (dmin <= zero) & (dmax >= zero)
+    let lo_finite = std.simd.f32x8.select(nan_mask, ninf, std.simd.f32x8.min(t1, t2))
+    let hi_finite = std.simd.f32x8.select(nan_mask, pinf, std.simd.f32x8.max(t1, t2))
+    (
+        std.simd.f32x8.select(inv_zero, std.simd.f32x8.select(inside, ninf, pinf), lo_finite),
+        std.simd.f32x8.select(inv_zero, std.simd.f32x8.select(inside, pinf, ninf), hi_finite),
     )
 }
 
@@ -201,9 +268,62 @@ pub fn native_game_ray_aabb_batch_f32x4(
     let pinf = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
     let max_tv = std.simd.f32x4.splat(max_t)
     let miss = std.simd.f32x4.splat(-1.0f32)
+    let oxv8 = std.simd.f32x8.splat(ox)
+    let oyv8 = std.simd.f32x8.splat(oy)
+    let ozv8 = std.simd.f32x8.splat(oz)
+    let ixv8 = std.simd.f32x8.splat(ix)
+    let iyv8 = std.simd.f32x8.splat(iy)
+    let izv8 = std.simd.f32x8.splat(iz)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let ninf8 = std.simd.f32x8.splat(std.f32.from_bits(0xFF800000u32))
+    let pinf8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F800000u32))
+    let max_tv8 = std.simd.f32x8.splat(max_t)
+    let miss8 = std.simd.f32x8.splat(-1.0f32)
 
     let hits: u32 = 0u32
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let b = i * 3u64
+        let (mnx, mny, mnz) = gm_simd_load_xyz8(aabb_min_xyz, b)
+        let (mxx, mxy, mxz) = gm_simd_load_xyz8(aabb_max_xyz, b)
+
+        let (lox, hix) = gm_simd_slab_axis8(
+            std.simd.f32x8.sub(mnx, oxv8),
+            std.simd.f32x8.sub(mxx, oxv8),
+            ixv8,
+            zero8,
+            ninf8,
+            pinf8,
+        )
+        let (loy, hiy) = gm_simd_slab_axis8(
+            std.simd.f32x8.sub(mny, oyv8),
+            std.simd.f32x8.sub(mxy, oyv8),
+            iyv8,
+            zero8,
+            ninf8,
+            pinf8,
+        )
+        let (loz, hiz) = gm_simd_slab_axis8(
+            std.simd.f32x8.sub(mnz, ozv8),
+            std.simd.f32x8.sub(mxz, ozv8),
+            izv8,
+            zero8,
+            ninf8,
+            pinf8,
+        )
+
+        let t_near = std.simd.f32x8.max(std.simd.f32x8.max(lox, loy), loz)
+        let t_far = std.simd.f32x8.min(std.simd.f32x8.min(hix, hiy), hiz)
+        let hit_v = std.simd.f32x8.select(t_near >= zero8, t_near, t_far)
+        let valid = (t_near <= t_far)
+            & (t_far >= zero8)
+            & (hit_v <= max_tv8)
+        let res = std.simd.f32x8.select(valid, hit_v, miss8)
+        std.simd.f32x8.store_slice(res, mut out_hit_t, i)
+        hits += std.u32.popcount(std.simd.boolx8.bitmask(valid))
+        i += 8u64
+    }
+
     while i + 4u64 <= n {
         let b = i * 3u64
         let (mnx, mny, mnz) = gm_simd_load_xyz4(aabb_min_xyz, b)
@@ -356,9 +476,56 @@ pub fn native_game_ray_sphere_batch_f32x4(
     let zero = std.simd.f32x4.splat(0.0f32)
     let max_tv = std.simd.f32x4.splat(max_t)
     let miss = std.simd.f32x4.splat(-1.0f32)
+    let oxv8 = std.simd.f32x8.splat(ox)
+    let oyv8 = std.simd.f32x8.splat(oy)
+    let ozv8 = std.simd.f32x8.splat(oz)
+    let dxv8 = std.simd.f32x8.splat(dx)
+    let dyv8 = std.simd.f32x8.splat(dy)
+    let dzv8 = std.simd.f32x8.splat(dz)
+    let av8 = std.simd.f32x8.splat(a_s)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let a_pos8 = av8 > zero8
+    let safe_a8 = std.simd.f32x8.select(a_pos8, av8, std.simd.f32x8.splat(1.0f32))
+    let max_tv8 = std.simd.f32x8.splat(max_t)
+    let miss8 = std.simd.f32x8.splat(-1.0f32)
 
     let hits: u32 = 0u32
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 4u64
+        let s0 = std.simd.f32x8.load_slice(spheres_xyzw, base)
+        let s1 = std.simd.f32x8.load_slice(spheres_xyzw, base + 8u64)
+        let s2 = std.simd.f32x8.load_slice(spheres_xyzw, base + 16u64)
+        let s3 = std.simd.f32x8.load_slice(spheres_xyzw, base + 24u64)
+        let (cx, cy, cz, r) = gm_simd_transpose_f32x8(s0, s1, s2, s3)
+
+        let ocx = std.simd.f32x8.sub(oxv8, cx)
+        let ocy = std.simd.f32x8.sub(oyv8, cy)
+        let ocz = std.simd.f32x8.sub(ozv8, cz)
+        let b_v = std.simd.f32x8.add(
+            std.simd.f32x8.add(std.simd.f32x8.mul(ocx, dxv8), std.simd.f32x8.mul(ocy, dyv8)),
+            std.simd.f32x8.mul(ocz, dzv8),
+        )
+        let oc_sq = std.simd.f32x8.add(
+            std.simd.f32x8.add(std.simd.f32x8.mul(ocx, ocx), std.simd.f32x8.mul(ocy, ocy)),
+            std.simd.f32x8.mul(ocz, ocz),
+        )
+        let c_v = std.simd.f32x8.sub(oc_sq, std.simd.f32x8.mul(r, r))
+        let disc = std.simd.f32x8.sub(std.simd.f32x8.mul(b_v, b_v), std.simd.f32x8.mul(av8, c_v))
+        let disc_ok = disc >= zero8
+        let safe_disc = std.simd.f32x8.select(disc_ok, disc, zero8)
+        let sq = std.simd.f32x8.sqrt(safe_disc)
+        let neg_b = std.simd.f32x8.neg(b_v)
+        let t0 = std.simd.f32x8.div(std.simd.f32x8.sub(neg_b, sq), safe_a8)
+        let t1 = std.simd.f32x8.div(std.simd.f32x8.add(neg_b, sq), safe_a8)
+        let hit_v = std.simd.f32x8.select(t0 > zero8, t0, t1)
+        let valid = disc_ok & a_pos8 & (hit_v > zero8) & (hit_v <= max_tv8)
+        let res = std.simd.f32x8.select(valid, hit_v, miss8)
+        std.simd.f32x8.store_slice(res, mut out_hit_t, i)
+        hits += std.u32.popcount(std.simd.boolx8.bitmask(valid))
+        i += 8u64
+    }
+
     while i + 4u64 <= n {
         let base = i * 4u64
         let s0 = std.simd.f32x4.load_slice(spheres_xyzw, base)
@@ -487,11 +654,19 @@ pub fn native_game_skin_4bone_batch(
 
     // Bone indices are u8, so any bone_count >= 256 accepts every index.
     if nb <= 255u64 {
-        let limit_v = std.simd.u8x16.splat(nb.to_u8())
+        let limit_v = std.simd.u8x32.splat(nb.to_u8())
         let k: u64 = 0u64
+        while k + 32u64 <= need_w {
+            let idx_v = std.simd.u8x32.load_slice(bone_idx4, k)
+            if std.simd.boolx32.bitmask(idx_v < limit_v) != 0u32 {
+                return -1i32
+            }
+            k += 32u64
+        }
+        let limit_v16 = std.simd.u8x16.splat(nb.to_u8())
         while k + 16u64 <= need_w {
             let idx_v = std.simd.u8x16.load_slice(bone_idx4, k)
-            if !std.simd.boolx16.all(idx_v < limit_v) {
+            if !std.simd.boolx16.all(idx_v < limit_v16) {
                 return -1i32
             }
             k += 16u64

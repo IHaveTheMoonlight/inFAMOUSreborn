@@ -39,6 +39,7 @@ pub struct RuntimeInfo {
     pub headless: bool
 }
 
+@budget(max_heap_allocs: 0)
 pub fn detect_runtime_info(cfg: GameConfig) -> RuntimeInfo {
     let g = match cfg.graphics_backend {
         .Auto => default_graphics_backend(),
@@ -200,6 +201,7 @@ pub fn InfamousSession.boot(mut s: InfamousSession, entry_opd: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn InfamousSession.apply_system_language(mut s: InfamousSession, cell_lang: i32) -> LangApplyResult {
     s.cfg.ps3_lang = cell_lang
     s.cfg.lang = GameLang.from_cell_sysutil_lang(cell_lang)
@@ -208,12 +210,14 @@ pub fn InfamousSession.apply_system_language(mut s: InfamousSession, cell_lang: 
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn InfamousSession.request_flip(mut s: InfamousSession) {
     s.flip_requests = s.flip_requests + 1u64
     s.flip_pending = true
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn InfamousSession.take_flip_pending(mut s: InfamousSession) -> bool {
     if !s.flip_pending { return false }
     s.flip_pending = false
@@ -297,6 +301,7 @@ pub fn InfamousSession.dispatch_spu_jobmod(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn InfamousSession.handle_window_close(mut s: InfamousSession) {
     s.window_closed = true
     if !s.cfg.close_keeps_running {
@@ -305,6 +310,7 @@ pub fn InfamousSession.handle_window_close(mut s: InfamousSession) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn InfamousSession.sys_process_exit(mut s: InfamousSession, code: i32) {
     s.sys_exit_called = true
     s.sys_exit_code = code
@@ -315,11 +321,13 @@ pub fn InfamousSession.sys_process_exit(mut s: InfamousSession, code: i32) {
 
 /// Exact exit status rule from main.cpp: returns guest sys_process_exit code if called, else 0.
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn InfamousSession.exit_code(s: InfamousSession) -> i32 {
     if s.sys_exit_called { s.sys_exit_code } else { 0 }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn InfamousSession.is_headless(s: InfamousSession) -> bool {
     s.runtime.headless
 }

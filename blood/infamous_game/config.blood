@@ -68,6 +68,8 @@ pub fn UpscaleMode.parse(s: str) -> UpscaleMode {
     .Off
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn UpscaleMode.as_str(m: UpscaleMode) -> str {
     match m {
         .Off => "off",
@@ -79,6 +81,8 @@ pub fn UpscaleMode.as_str(m: UpscaleMode) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn VsyncMode.as_str(m: VsyncMode) -> str {
     match m {
         .On => "on",
@@ -328,18 +332,26 @@ pub fn GameConfig.default() -> GameConfig {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cfg_ascii_lower(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn str_eq_ci_cfg(a: str, b: str) -> bool {
     let ra: [u8] = a
     let rb: [u8] = b
     let n = ra.len()
     if n != rb.len() { return false }
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let av = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(ra, i))
+        let bv = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(rb, i))
+        if std.simd.boolx32.bitmask(av != bv) != 0u32 { return false }
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let av = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(ra, i))
         let bv = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(rb, i))
@@ -351,6 +363,40 @@ priv fn str_eq_ci_cfg(a: str, b: str) -> bool {
         i += 1u64
     }
     true
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cfg_find_nl(text: str, start: u64) -> u64 {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let nl32 = std.simd.u8x32.splat(10u8)
+    let nl16 = std.simd.u8x16.splat(10u8)
+    let pos = start
+    while pos + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(bytes, pos)
+        let mask = std.simd.boolx32.bitmask(v == nl32)
+        if mask != 0u32 {
+            return pos + std.u32.trailing_zeros(mask).to_u64()
+        }
+        pos += 32u64
+    }
+    if pos + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(bytes, pos)
+        let mask = std.simd.boolx16.bitmask(v == nl16)
+        if mask != 0u32 {
+            return pos + std.u32.trailing_zeros(mask).to_u64()
+        }
+        pos += 16u64
+    }
+    while pos < n {
+        if bytes[pos] == 10u8 {
+            return pos
+        }
+        pos += 1u64
+    }
+    n
 }
 
 @inline(always)
@@ -406,6 +452,7 @@ priv fn parse_u64_hex_or_dec(s: str, fallback: u64) -> u64 {
 
 /// Returns true if `key` is one of the 12 keys accepted by main.cpp load_settings_ini().
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_settings_ini_key(key: str) -> bool {
     match key {
         "FULLSCREEN" | "PRESENT_VSYNC" | "UI_FPS_CAP" | "KBM_GLYPHS" | "PAD_MOUSE_SPEED" |
@@ -424,6 +471,7 @@ pub fn GameConfig.apply_settings_ini_kv(mut cfg: GameConfig, key: str, value: st
 
 /// Applies the LOW_CPU=1 preset from main.cpp (wins over launcher defaults).
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GameConfig.apply_low_cpu_preset(mut cfg: GameConfig) {
     cfg.low_cpu = true
     cfg.anim_lod = true
@@ -629,10 +677,8 @@ pub fn GameConfig.parse_ini_ex(mut cfg: GameConfig, text: str, strict_settings_i
     let n = text.len()
     while pos < n {
         let start = pos
-        while pos < n && std.text.byte(text, pos) != 10u8 {
-            pos = pos + 1u64
-        }
-        let end = pos
+        let end = cfg_find_nl(text, start)
+        pos = end
         if pos < n { pos = pos + 1u64 }
         // Trim trailing '\r'
         let line_end = if end > start && std.text.byte(text, end - 1u64) == 13u8 { end - 1u64 } else { end }

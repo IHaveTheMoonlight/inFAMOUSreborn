@@ -70,6 +70,8 @@ pub enum GameLang {
     EnGb
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GameLang.code(lang: GameLang) -> str {
     match lang {
         .En => "en",
@@ -87,6 +89,8 @@ pub fn GameLang.code(lang: GameLang) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GameLang.name(lang: GameLang) -> str {
     match lang {
         .En => "English",
@@ -104,6 +108,8 @@ pub fn GameLang.name(lang: GameLang) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GameLang.archive_name(lang: GameLang) -> str {
     match lang {
         .En => "english",
@@ -129,6 +135,8 @@ pub fn GameLang.subtitles_path(lang: GameLang) -> str {
     std.text.concat("movies/subtitles/", lang.archive_name())
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GameLang.is_eu_disc_lang(lang: GameLang) -> bool {
     match lang {
         .En | .Fr | .De | .Es | .It | .Nl => true,
@@ -136,6 +144,8 @@ pub fn GameLang.is_eu_disc_lang(lang: GameLang) -> bool {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GameLang.to_cell_sysutil_lang(lang: GameLang) -> i32 {
     match lang {
         .En => CELL_SYSUTIL_LANG_ENGLISH_US,
@@ -153,10 +163,14 @@ pub fn GameLang.to_cell_sysutil_lang(lang: GameLang) -> i32 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GameLang.to_game_lang_id(lang: GameLang) -> i32 {
     cell_lang_to_game_lang(lang.to_cell_sysutil_lang())
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GameLang.from_cell_sysutil_lang(cell: i32) -> GameLang {
     match cell {
         1 => .En,
@@ -177,6 +191,7 @@ pub fn GameLang.from_cell_sysutil_lang(cell: i32) -> GameLang {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 {
         b + 32u8
@@ -187,12 +202,19 @@ priv fn ascii_lower_byte(b: u8) -> u8 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn str_eq_ci(a: str, b: str) -> bool {
     let ra: [u8] = a
     let rb: [u8] = b
     let n = ra.len()
     if n != rb.len() { return false }
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let av = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(ra, i))
+        let bv = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(rb, i))
+        if std.simd.boolx32.bitmask(av != bv) != 0u32 { return false }
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let av = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(ra, i))
         let bv = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(rb, i))
@@ -253,6 +275,8 @@ pub fn GameLang.parse(s: str) -> Option<GameLang> {
 /// CELL_SYSUTIL_LANG_ -> game's internal number:
 /// same up to Polish (16), except Chinese (10 -> 11);
 /// Portuguese (Brazil) 17 -> 7; English (UK) 18 -> 17.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn cell_lang_to_game_lang(cell: i32) -> i32 {
     if cell == CELL_SYSUTIL_LANG_ENGLISH_GB {
         GAME_LANG_ENGLISH_UK
@@ -266,6 +290,8 @@ pub fn cell_lang_to_game_lang(cell: i32) -> i32 {
 }
 
 /// The US release list (index 0) ships English (1), French (2), and Spanish (3).
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_us_default_lang(game_lang: i32) -> bool {
     game_lang == GAME_LANG_ENGLISH || game_lang == GAME_LANG_FRENCH || game_lang == GAME_LANG_SPANISH
 }
@@ -302,6 +328,8 @@ pub struct LangHookState {
     pub applied_entry_ea: u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn LangHookState.new() -> LangHookState {
     LangHookState {
         done: false,

@@ -301,15 +301,18 @@ pub fn SpuWorkloadRegistry.register_all(mut r: SpuWorkloadRegistry) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.workload_count(r: SpuWorkloadRegistry) -> u64 {
     r.workloads.len()
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.jobmod_count(r: SpuWorkloadRegistry) -> u64 {
     r.jobmods.len()
 }
 
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.total_jobmod_funcs(r: SpuWorkloadRegistry) -> u64 {
     let sum: u64 = 0u64
     for i in 0u64..r.jobmods.len() {
@@ -318,6 +321,7 @@ pub fn SpuWorkloadRegistry.total_jobmod_funcs(r: SpuWorkloadRegistry) -> u64 {
     sum
 }
 
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.clean_jobmod_count(r: SpuWorkloadRegistry) -> u64 {
     let cnt: u64 = 0u64
     for i in 0u64..r.jobmods.len() {
@@ -328,6 +332,8 @@ pub fn SpuWorkloadRegistry.clean_jobmod_count(r: SpuWorkloadRegistry) -> u64 {
     cnt
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.find_workload_by_hash(r: SpuWorkloadRegistry, hash: u64) -> Option<u64> {
     let wls = r.workloads.view_of()
     let n = wls.len()
@@ -339,6 +345,8 @@ pub fn SpuWorkloadRegistry.find_workload_by_hash(r: SpuWorkloadRegistry, hash: u
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.lookup_workload(r: SpuWorkloadRegistry, image_bytes: [u8]) -> Option<u64> {
     let h = ps3_core.fnv1a_64(image_bytes)
     r.find_workload_by_hash(h)
@@ -373,6 +381,7 @@ priv fn jobmod_static_name(image_id: i32) -> str {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn find_jobmod_by_u64s(r: SpuWorkloadRegistry, lo: u64, hi: u64) -> Option<u64> {
     let jms = r.jobmods.view_of()
     let n = jms.len()
@@ -398,10 +407,13 @@ priv fn find_jobmod_by_u64s(r: SpuWorkloadRegistry, lo: u64, hi: u64) -> Option<
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.find_jobmod_by_sig(r: SpuWorkloadRegistry, sig: [u8; 16]) -> Option<u64> {
     find_jobmod_by_u64s(r, std.bytes.load_u64_le(sig, 0u64), std.bytes.load_u64_le(sig, 8u64))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.find_jobmod_by_id(r: SpuWorkloadRegistry, image_id: i32) -> Option<u64> {
     for i in 0u64..r.jobmods.len() {
         if r.jobmods[i].image_id == image_id {
@@ -413,6 +425,8 @@ pub fn SpuWorkloadRegistry.find_jobmod_by_id(r: SpuWorkloadRegistry, image_id: i
 
 /// Port of spu_overlay_note_get(): matches the first 16 bytes of a DMA'd jobmod
 /// overlay against the 21 registered signatures and updates spu.image_id.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.note_overlay_dma(
     r: SpuWorkloadRegistry,
     mut spu: ps3_cpu_state.SpuContext,
@@ -505,6 +519,7 @@ pub fn SpuWorkloadRegistry.dispatch_workload_by_hash(
     dispatch_workload_slow(mut r, mut spu, hash)
 }
 
+@inline(always)
 pub fn SpuWorkloadRegistry.dispatch_workload(
     mut r: SpuWorkloadRegistry,
     mut spu: ps3_cpu_state.SpuContext,

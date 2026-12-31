@@ -4,9 +4,10 @@ namespace infamous_game
 // Portable Zero-Allocation Flat-Array BVH Builder, Refitter, AABB Query &
 // Raycast Kernels (Blood 0.0.28)
 //
-// Hardware-agnostic scalar kernels that operate only on caller-provided slices
-// and fixed-size stack arrays. No x86/AVX/vendor intrinsics or heap allocation
-// are used: results are identical on every CPU architecture. Every public
+// Hardware-agnostic kernels that operate only on caller-provided slices,
+// portable std.simd f32x8/f32x4 vectors, and fixed-size stack arrays. No
+// x86/AVX/vendor intrinsics or heap allocation are used: results are identical
+// on every CPU architecture. Every public
 // kernel is annotated with `@budget(max_heap_allocs: 0)` and
 // `@overflow(wrap)`, validates all slice bounds up front, and returns -1
 // without writing outputs on invalid input.
@@ -101,6 +102,51 @@ priv fn bvh_load_aabb4(
 
 @inline(always)
 @overflow(wrap)
+priv fn bvh_join_f32x8(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
+    let aa = std.simd.f32x4.to_array(a)
+    let bb = std.simd.f32x4.to_array(b)
+    std.simd.f32x8.from_array([
+        aa[0], aa[1], aa[2], aa[3],
+        bb[0], bb[1], bb[2], bb[3],
+    ])
+}
+
+// Loads eight primitive AABBs (6 floats each) and de-interleaves them into
+// per-axis min/max f32x8 vectors.
+@inline(always)
+@overflow(wrap)
+priv fn bvh_load_aabb8(
+    prim_aabbs: [f32],
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+    p4: u32,
+    p5: u32,
+    p6: u32,
+    p7: u32,
+) -> (
+    simd<f32, 8>,
+    simd<f32, 8>,
+    simd<f32, 8>,
+    simd<f32, 8>,
+    simd<f32, 8>,
+    simd<f32, 8>,
+) {
+    let (a0, a1, a2, a3, a4, a5) = bvh_load_aabb4(prim_aabbs, p0, p1, p2, p3)
+    let (b0, b1, b2, b3, b4, b5) = bvh_load_aabb4(prim_aabbs, p4, p5, p6, p7)
+    (
+        bvh_join_f32x8(a0, b0),
+        bvh_join_f32x8(a1, b1),
+        bvh_join_f32x8(a2, b2),
+        bvh_join_f32x8(a3, b3),
+        bvh_join_f32x8(a4, b4),
+        bvh_join_f32x8(a5, b5),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn bvh_min4(v: simd<f32, 4>, cur: f32) -> f32 {
     let a = std.simd.f32x4.to_array(v)
     let r = cur
@@ -120,6 +166,38 @@ priv fn bvh_max4(v: simd<f32, 4>, cur: f32) -> f32 {
     if a[1] > r { r = a[1] }
     if a[2] > r { r = a[2] }
     if a[3] > r { r = a[3] }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bvh_min8(v: simd<f32, 8>, cur: f32) -> f32 {
+    let a = std.simd.f32x8.to_array(v)
+    let r = cur
+    if a[0] < r { r = a[0] }
+    if a[1] < r { r = a[1] }
+    if a[2] < r { r = a[2] }
+    if a[3] < r { r = a[3] }
+    if a[4] < r { r = a[4] }
+    if a[5] < r { r = a[5] }
+    if a[6] < r { r = a[6] }
+    if a[7] < r { r = a[7] }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bvh_max8(v: simd<f32, 8>, cur: f32) -> f32 {
+    let a = std.simd.f32x8.to_array(v)
+    let r = cur
+    if a[0] > r { r = a[0] }
+    if a[1] > r { r = a[1] }
+    if a[2] > r { r = a[2] }
+    if a[3] > r { r = a[3] }
+    if a[4] > r { r = a[4] }
+    if a[5] > r { r = a[5] }
+    if a[6] > r { r = a[6] }
+    if a[7] > r { r = a[7] }
     r
 }
 
@@ -419,6 +497,109 @@ priv fn bvh_ray_aabb_near4(
     std.simd.f32x4.select(lo <= hi, lo, miss)
 }
 
+// Eight-lane widening of bvh_ray_aabb_near4 for f32x8-capable targets.
+@inline(always)
+@overflow(wrap)
+priv fn bvh_ray_aabb_near8(
+    oxv: simd<f32, 8>,
+    oyv: simd<f32, 8>,
+    ozv: simd<f32, 8>,
+    dx_zero: bool,
+    inv_dxv: simd<f32, 8>,
+    dy_zero: bool,
+    inv_dyv: simd<f32, 8>,
+    dz_zero: bool,
+    inv_dzv: simd<f32, 8>,
+    limit: f32,
+    mnx: simd<f32, 8>,
+    mny: simd<f32, 8>,
+    mnz: simd<f32, 8>,
+    mxx: simd<f32, 8>,
+    mxy: simd<f32, 8>,
+    mxz: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let miss = std.simd.f32x8.splat(-1.0f32)
+    if !(limit >= 0.0f32) {
+        return miss
+    }
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let pinf = std.simd.f32x8.splat(std.f32.from_bits(0x7F800000u32))
+    let ninf = std.simd.f32x8.splat(std.f32.from_bits(0xFF800000u32))
+    let lo = zero
+    let hi = std.simd.f32x8.splat(limit)
+
+    if dx_zero {
+        let inside = (oxv == oxv) & (oxv >= mnx) & (oxv <= mxx)
+        lo = std.simd.f32x8.select(inside, lo, pinf)
+        hi = std.simd.f32x8.select(inside, hi, ninf)
+    } else {
+        let t1 = std.simd.f32x8.mul(std.simd.f32x8.sub(mnx, oxv), inv_dxv)
+        let t2 = std.simd.f32x8.mul(std.simd.f32x8.sub(mxx, oxv), inv_dxv)
+        let nan_mask = (t1 != t1) | (t2 != t2)
+        let swap = t1 < t2
+        let tlo = std.simd.f32x8.select(swap, t1, t2)
+        let thi = std.simd.f32x8.select(swap, t2, t1)
+        lo = std.simd.f32x8.select(
+            nan_mask,
+            pinf,
+            std.simd.f32x8.select(tlo > lo, tlo, lo),
+        )
+        hi = std.simd.f32x8.select(
+            nan_mask,
+            ninf,
+            std.simd.f32x8.select(thi < hi, thi, hi),
+        )
+    }
+
+    if dy_zero {
+        let inside = (oyv == oyv) & (oyv >= mny) & (oyv <= mxy)
+        lo = std.simd.f32x8.select(inside, lo, pinf)
+        hi = std.simd.f32x8.select(inside, hi, ninf)
+    } else {
+        let t1 = std.simd.f32x8.mul(std.simd.f32x8.sub(mny, oyv), inv_dyv)
+        let t2 = std.simd.f32x8.mul(std.simd.f32x8.sub(mxy, oyv), inv_dyv)
+        let nan_mask = (t1 != t1) | (t2 != t2)
+        let swap = t1 < t2
+        let tlo = std.simd.f32x8.select(swap, t1, t2)
+        let thi = std.simd.f32x8.select(swap, t2, t1)
+        lo = std.simd.f32x8.select(
+            nan_mask,
+            pinf,
+            std.simd.f32x8.select(tlo > lo, tlo, lo),
+        )
+        hi = std.simd.f32x8.select(
+            nan_mask,
+            ninf,
+            std.simd.f32x8.select(thi < hi, thi, hi),
+        )
+    }
+
+    if dz_zero {
+        let inside = (ozv == ozv) & (ozv >= mnz) & (ozv <= mxz)
+        lo = std.simd.f32x8.select(inside, lo, pinf)
+        hi = std.simd.f32x8.select(inside, hi, ninf)
+    } else {
+        let t1 = std.simd.f32x8.mul(std.simd.f32x8.sub(mnz, ozv), inv_dzv)
+        let t2 = std.simd.f32x8.mul(std.simd.f32x8.sub(mxz, ozv), inv_dzv)
+        let nan_mask = (t1 != t1) | (t2 != t2)
+        let swap = t1 < t2
+        let tlo = std.simd.f32x8.select(swap, t1, t2)
+        let thi = std.simd.f32x8.select(swap, t2, t1)
+        lo = std.simd.f32x8.select(
+            nan_mask,
+            pinf,
+            std.simd.f32x8.select(tlo > lo, tlo, lo),
+        )
+        hi = std.simd.f32x8.select(
+            nan_mask,
+            ninf,
+            std.simd.f32x8.select(thi < hi, thi, hi),
+        )
+    }
+
+    std.simd.f32x8.select(lo <= hi, lo, miss)
+}
+
 // ----------------------------------------------------------------------------
 // Up-front tree validation: checks node slice length, child indices, leaf
 // primitive ranges against prim_indices/prim_aabbs, and stack depth <= 64.
@@ -575,7 +756,72 @@ pub fn native_game_bvh_build_flat(
         let cmaxz = cminz
 
         let scan: u32 = 1u32
-        if cur_count >= 5u32 {
+        if cur_count >= 9u32 {
+            let half_v8 = std.simd.f32x8.splat(0.5f32)
+            let vminx = std.simd.f32x8.splat(minx)
+            let vminy = std.simd.f32x8.splat(miny)
+            let vminz = std.simd.f32x8.splat(minz)
+            let vmaxx = std.simd.f32x8.splat(maxx)
+            let vmaxy = std.simd.f32x8.splat(maxy)
+            let vmaxz = std.simd.f32x8.splat(maxz)
+            let vcminx = std.simd.f32x8.splat(cminx)
+            let vcminy = std.simd.f32x8.splat(cminy)
+            let vcminz = std.simd.f32x8.splat(cminz)
+            let vcmaxx = std.simd.f32x8.splat(cmaxx)
+            let vcmaxy = std.simd.f32x8.splat(cmaxy)
+            let vcmaxz = std.simd.f32x8.splat(cmaxz)
+            while scan + 8u32 <= cur_count {
+                let base = (cur_start + scan).to_u64()
+                let p0 = prim_indices[base]
+                let p1 = prim_indices[base + 1u64]
+                let p2 = prim_indices[base + 2u64]
+                let p3 = prim_indices[base + 3u64]
+                let p4 = prim_indices[base + 4u64]
+                let p5 = prim_indices[base + 5u64]
+                let p6 = prim_indices[base + 6u64]
+                let p7 = prim_indices[base + 7u64]
+                let (gx0, gy0, gz0, gx1, gy1, gz1) =
+                    bvh_load_aabb8(prim_aabbs, p0, p1, p2, p3, p4, p5, p6, p7)
+                vminx = std.simd.f32x8.select(gx0 < vminx, gx0, vminx)
+                vminy = std.simd.f32x8.select(gy0 < vminy, gy0, vminy)
+                vminz = std.simd.f32x8.select(gz0 < vminz, gz0, vminz)
+                vmaxx = std.simd.f32x8.select(gx1 > vmaxx, gx1, vmaxx)
+                vmaxy = std.simd.f32x8.select(gy1 > vmaxy, gy1, vmaxy)
+                vmaxz = std.simd.f32x8.select(gz1 > vmaxz, gz1, vmaxz)
+                let gcx = std.simd.f32x8.add(
+                    std.simd.f32x8.mul(gx0, half_v8),
+                    std.simd.f32x8.mul(gx1, half_v8),
+                )
+                let gcy = std.simd.f32x8.add(
+                    std.simd.f32x8.mul(gy0, half_v8),
+                    std.simd.f32x8.mul(gy1, half_v8),
+                )
+                let gcz = std.simd.f32x8.add(
+                    std.simd.f32x8.mul(gz0, half_v8),
+                    std.simd.f32x8.mul(gz1, half_v8),
+                )
+                vcminx = std.simd.f32x8.select(gcx < vcminx, gcx, vcminx)
+                vcminy = std.simd.f32x8.select(gcy < vcminy, gcy, vcminy)
+                vcminz = std.simd.f32x8.select(gcz < vcminz, gcz, vcminz)
+                vcmaxx = std.simd.f32x8.select(gcx > vcmaxx, gcx, vcmaxx)
+                vcmaxy = std.simd.f32x8.select(gcy > vcmaxy, gcy, vcmaxy)
+                vcmaxz = std.simd.f32x8.select(gcz > vcmaxz, gcz, vcmaxz)
+                scan += 8u32
+            }
+            minx = bvh_min8(vminx, minx)
+            miny = bvh_min8(vminy, miny)
+            minz = bvh_min8(vminz, minz)
+            maxx = bvh_max8(vmaxx, maxx)
+            maxy = bvh_max8(vmaxy, maxy)
+            maxz = bvh_max8(vmaxz, maxz)
+            cminx = bvh_min8(vcminx, cminx)
+            cminy = bvh_min8(vcminy, cminy)
+            cminz = bvh_min8(vcminz, cminz)
+            cmaxx = bvh_max8(vcmaxx, cmaxx)
+            cmaxy = bvh_max8(vcmaxy, cmaxy)
+            cmaxz = bvh_max8(vcmaxz, cmaxz)
+        }
+        if scan + 4u32 <= cur_count {
             let half_v = std.simd.f32x4.splat(0.5f32)
             let vminx = std.simd.f32x4.splat(minx)
             let vminy = std.simd.f32x4.splat(miny)
@@ -841,6 +1087,19 @@ pub fn native_game_bvh_query_aabb(
     let qmaxx = query_aabb[3u64]
     let qmaxy = query_aabb[4u64]
     let qmaxz = query_aabb[5u64]
+    // Hoist query splats once per query instead of per visited leaf.
+    let qminx_v4 = std.simd.f32x4.splat(qminx)
+    let qminy_v4 = std.simd.f32x4.splat(qminy)
+    let qminz_v4 = std.simd.f32x4.splat(qminz)
+    let qmaxx_v4 = std.simd.f32x4.splat(qmaxx)
+    let qmaxy_v4 = std.simd.f32x4.splat(qmaxy)
+    let qmaxz_v4 = std.simd.f32x4.splat(qmaxz)
+    let qminx_v8 = std.simd.f32x8.splat(qminx)
+    let qminy_v8 = std.simd.f32x8.splat(qminy)
+    let qminz_v8 = std.simd.f32x8.splat(qminz)
+    let qmaxx_v8 = std.simd.f32x8.splat(qmaxx)
+    let qmaxy_v8 = std.simd.f32x8.splat(qmaxy)
+    let qmaxz_v8 = std.simd.f32x8.splat(qmaxz)
 
     let stack: [u32; 64] = [0u32; 64]
     let top: u32 = 1u32
@@ -875,13 +1134,41 @@ pub fn native_game_bvh_query_aabb(
             } else {
                 let first = nodes[base + 6u64].to_u64()
                 let count = cnt.to_u64()
-                let qminx_v = std.simd.f32x4.splat(qminx)
-                let qminy_v = std.simd.f32x4.splat(qminy)
-                let qminz_v = std.simd.f32x4.splat(qminz)
-                let qmaxx_v = std.simd.f32x4.splat(qmaxx)
-                let qmaxy_v = std.simd.f32x4.splat(qmaxy)
-                let qmaxz_v = std.simd.f32x4.splat(qmaxz)
                 let k: u64 = 0u64
+                while k + 8u64 <= count {
+                    if hits >= max_hits {
+                        return hits.to_i32()
+                    }
+                    let p0 = prim_indices[first + k]
+                    let p1 = prim_indices[first + k + 1u64]
+                    let p2 = prim_indices[first + k + 2u64]
+                    let p3 = prim_indices[first + k + 3u64]
+                    let p4 = prim_indices[first + k + 4u64]
+                    let p5 = prim_indices[first + k + 5u64]
+                    let p6 = prim_indices[first + k + 6u64]
+                    let p7 = prim_indices[first + k + 7u64]
+                    let (mnx, mny, mnz, mxx, mxy, mxz) =
+                        bvh_load_aabb8(prim_aabbs, p0, p1, p2, p3, p4, p5, p6, p7)
+                    let overlap = (mnx <= qmaxx_v8) & (mxx >= qminx_v8)
+                        & (mny <= qmaxy_v8) & (mxy >= qminy_v8)
+                        & (mnz <= qmaxz_v8) & (mxz >= qminz_v8)
+                    let mask = std.simd.boolx8.bitmask(overlap)
+                    if mask != 0u32 {
+                        let prims: [u32; 8] = [p0, p1, p2, p3, p4, p5, p6, p7]
+                        let lane: u64 = 0u64
+                        while lane < 8u64 {
+                            if (mask & (1u32 << lane.to_u32())) != 0u32 {
+                                if hits >= max_hits {
+                                    return hits.to_i32()
+                                }
+                                out_hits[hits.to_u64()] = prims[lane]
+                                hits += 1u32
+                            }
+                            lane += 1u64
+                        }
+                    }
+                    k += 8u64
+                }
                 while k + 4u64 <= count {
                     if hits >= max_hits {
                         return hits.to_i32()
@@ -892,9 +1179,9 @@ pub fn native_game_bvh_query_aabb(
                     let p3 = prim_indices[first + k + 3u64]
                     let (mnx, mny, mnz, mxx, mxy, mxz) =
                         bvh_load_aabb4(prim_aabbs, p0, p1, p2, p3)
-                    let overlap = (mnx <= qmaxx_v) & (mxx >= qminx_v)
-                        & (mny <= qmaxy_v) & (mxy >= qminy_v)
-                        & (mnz <= qmaxz_v) & (mxz >= qminz_v)
+                    let overlap = (mnx <= qmaxx_v4) & (mxx >= qminx_v4)
+                        & (mny <= qmaxy_v4) & (mxy >= qminy_v4)
+                        & (mnz <= qmaxz_v4) & (mxz >= qminz_v4)
                     let mask = std.simd.boolx4.bitmask(overlap)
                     if mask != 0u32 {
                         let prims: [u32; 4] = [p0, p1, p2, p3]
@@ -996,6 +1283,12 @@ pub fn native_game_bvh_raycast_first(
     let inv_dxv = std.simd.f32x4.splat(inv_dx)
     let inv_dyv = std.simd.f32x4.splat(inv_dy)
     let inv_dzv = std.simd.f32x4.splat(inv_dz)
+    let oxv8 = std.simd.f32x8.splat(ox)
+    let oyv8 = std.simd.f32x8.splat(oy)
+    let ozv8 = std.simd.f32x8.splat(oz)
+    let inv_dxv8 = std.simd.f32x8.splat(inv_dx)
+    let inv_dyv8 = std.simd.f32x8.splat(inv_dy)
+    let inv_dzv8 = std.simd.f32x8.splat(inv_dz)
 
     let stack: [u32; 64] = [0u32; 64]
     let top: u32 = 1u32
@@ -1079,6 +1372,40 @@ pub fn native_game_bvh_raycast_first(
                 let first = nodes[base + 6u64].to_u64()
                 let count = cnt.to_u64()
                 let k: u64 = 0u64
+                while k + 8u64 <= count {
+                    let p0 = prim_indices[first + k]
+                    let p1 = prim_indices[first + k + 1u64]
+                    let p2 = prim_indices[first + k + 2u64]
+                    let p3 = prim_indices[first + k + 3u64]
+                    let p4 = prim_indices[first + k + 4u64]
+                    let p5 = prim_indices[first + k + 5u64]
+                    let p6 = prim_indices[first + k + 6u64]
+                    let p7 = prim_indices[first + k + 7u64]
+                    let (mnx, mny, mnz, mxx, mxy, mxz) =
+                        bvh_load_aabb8(prim_aabbs, p0, p1, p2, p3, p4, p5, p6, p7)
+                    let tv = bvh_ray_aabb_near8(
+                        oxv8, oyv8, ozv8,
+                        dx_zero, inv_dxv8, dy_zero, inv_dyv8, dz_zero, inv_dzv8,
+                        best_t,
+                        mnx, mny, mnz, mxx, mxy, mxz,
+                    )
+                    let ts = std.simd.f32x8.to_array(tv)
+                    let prims: [u32; 8] = [p0, p1, p2, p3, p4, p5, p6, p7]
+                    let lane: u64 = 0u64
+                    while lane < 8u64 {
+                        let t = ts[lane]
+                        let prim = prims[lane]
+                        if t >= 0.0f32 {
+                            if !found || t < best_t || (t == best_t && prim < best_prim) {
+                                best_t = t
+                                best_prim = prim
+                                found = true
+                            }
+                        }
+                        lane += 1u64
+                    }
+                    k += 8u64
+                }
                 while k + 4u64 <= count {
                     let p0 = prim_indices[first + k]
                     let p1 = prim_indices[first + k + 1u64]
@@ -1186,7 +1513,40 @@ pub fn native_game_bvh_refit(
             let maxy = prim_aabbs[fb + 4u64]
             let maxz = prim_aabbs[fb + 5u64]
             let k: u64 = 1u64
-            if count >= 5u64 {
+            if count >= 9u64 {
+                let vminx = std.simd.f32x8.splat(minx)
+                let vminy = std.simd.f32x8.splat(miny)
+                let vminz = std.simd.f32x8.splat(minz)
+                let vmaxx = std.simd.f32x8.splat(maxx)
+                let vmaxy = std.simd.f32x8.splat(maxy)
+                let vmaxz = std.simd.f32x8.splat(maxz)
+                while k + 8u64 <= count {
+                    let p0 = prim_indices[first + k]
+                    let p1 = prim_indices[first + k + 1u64]
+                    let p2 = prim_indices[first + k + 2u64]
+                    let p3 = prim_indices[first + k + 3u64]
+                    let p4 = prim_indices[first + k + 4u64]
+                    let p5 = prim_indices[first + k + 5u64]
+                    let p6 = prim_indices[first + k + 6u64]
+                    let p7 = prim_indices[first + k + 7u64]
+                    let (gx0, gy0, gz0, gx1, gy1, gz1) =
+                        bvh_load_aabb8(prim_aabbs, p0, p1, p2, p3, p4, p5, p6, p7)
+                    vminx = std.simd.f32x8.select(gx0 < vminx, gx0, vminx)
+                    vminy = std.simd.f32x8.select(gy0 < vminy, gy0, vminy)
+                    vminz = std.simd.f32x8.select(gz0 < vminz, gz0, vminz)
+                    vmaxx = std.simd.f32x8.select(gx1 > vmaxx, gx1, vmaxx)
+                    vmaxy = std.simd.f32x8.select(gy1 > vmaxy, gy1, vmaxy)
+                    vmaxz = std.simd.f32x8.select(gz1 > vmaxz, gz1, vmaxz)
+                    k += 8u64
+                }
+                minx = bvh_min8(vminx, minx)
+                miny = bvh_min8(vminy, miny)
+                minz = bvh_min8(vminz, minz)
+                maxx = bvh_max8(vmaxx, maxx)
+                maxy = bvh_max8(vmaxy, maxy)
+                maxz = bvh_max8(vmaxz, maxz)
+            }
+            if k + 4u64 <= count {
                 let vminx = std.simd.f32x4.splat(minx)
                 let vminy = std.simd.f32x4.splat(miny)
                 let vminz = std.simd.f32x4.splat(minz)

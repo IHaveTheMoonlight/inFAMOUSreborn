@@ -203,6 +203,8 @@ pub struct M4 {
     pub m: [[f64; 4]; 4]
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn M4.identity() -> M4 {
     let m: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
     m[0][0] = 1.0f64
@@ -213,6 +215,7 @@ pub fn M4.identity() -> M4 {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn m4_read_guest(vm: ps3_vm.GuestVm, addr: u32) -> M4 {
     let m: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
     for i in 0u64..4u64 {
@@ -226,6 +229,7 @@ pub fn m4_read_guest(vm: ps3_vm.GuestVm, addr: u32) -> M4 {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn m4_write_guest(mut vm: ps3_vm.GuestVm, addr: u32, mat: M4) {
     for i in 0u64..4u64 {
         let q = ps3_core.U128 {
@@ -238,6 +242,8 @@ pub fn m4_write_guest(mut vm: ps3_vm.GuestVm, addr: u32, mat: M4) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn m4_mul(a: M4, b: M4) -> M4 {
     let r: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
     for i in 0u64..4u64 {
@@ -252,6 +258,7 @@ pub fn m4_mul(a: M4, b: M4) -> M4 {
     M4 { m: r }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn m4_inv(a: M4) -> Option<M4> {
     let aug: [[f64; 8]; 4] = [[0.0f64; 8]; 4]
     for i in 0u64..4u64 {
@@ -309,22 +316,26 @@ pub fn m4_inv(a: M4) -> Option<M4> {
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn tr_heap_ptr(p: u32) -> bool {
     p >= 0x10000000u32 && p < 0xC0000000u32 && (p & 3u32) == 0u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn tr_data_ptr(p: u32) -> bool {
     p >= 0x00700000u32 && p < 0x00A00000u32 && (p & 3u32) == 0u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn tr_vtable_ok(v: u32) -> bool {
     v >= 0x00700000u32 && v < 0x00800000u32 && (v & 3u32) == 0u32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tr_f32_abs(x: f32) -> f32 {
     if x < 0.0f32 { 0.0f32 - x } else { x }
 }
@@ -333,6 +344,7 @@ priv fn tr_f32_abs(x: f32) -> f32 {
 /// Also returns (mx, cur) fetched in a single big-endian u64 read to eliminate redundant VM lookups.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn trainer_player_object_with_hp(vm: ps3_vm.GuestVm) -> (u32, f32, f32) {
     // Fast path: slots 0 (0x0091032C), 1 (0x007BA080), 3 (0x008F7400) agree in most frames,
     // skipping slots 2 and 4; reuse the chunk 0x0091 lookup if slot 4 (0x009136BC) is needed.
@@ -399,11 +411,14 @@ priv fn trainer_player_object_with_hp(vm: ps3_vm.GuestVm) -> (u32, f32, f32) {
 
 /// Majority vote over the 5 player pointer slots (requires >= 2 matching pointers & valid HP range).
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn trainer_player_object(vm: ps3_vm.GuestVm) -> u32 {
     let (obj, _mx, _cur) = trainer_player_object_with_hp(vm)
     obj
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn trainer_actor_ok(vm: ps3_vm.GuestVm, obj: u32) -> bool {
     if !tr_heap_ptr(obj) || !tr_vtable_ok(vm.read_u32(obj)) {
         return false
@@ -420,6 +435,7 @@ pub fn trainer_actor_ok(vm: ps3_vm.GuestVm, obj: u32) -> bool {
     true
 }
 
+@budget(max_heap_allocs: 0)
 pub fn trainer_relation_toward(vm: ps3_vm.GuestVm, obj: u32, team: u32) -> i32 {
     let tab = vm.read_u32(obj + TR_OFF_REL)
     let n = vm.read_u32(obj + TR_OFF_REL + 4u32)
@@ -434,7 +450,9 @@ pub fn trainer_relation_toward(vm: ps3_vm.GuestVm, obj: u32, team: u32) -> i32 {
     TR_NEUTRAL_REL
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn trainer_entity_list_header(vm: ps3_vm.GuestVm, lo: u32) -> u32 {
     let t = vm.read_u32(TR_TITLE_TOC - 0x7C0Cu32)
     if !tr_data_ptr(t) { return 0u32 }
@@ -445,6 +463,7 @@ pub fn trainer_entity_list_header(vm: ps3_vm.GuestVm, lo: u32) -> u32 {
 
 /// Removes an embedded entity slot {vtable, s32 index} from the draw or shadow list.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn trainer_entity_list_remove(mut vm: ps3_vm.GuestVm, lo: u32, slot: u32) -> bool {
     let hdr = trainer_entity_list_header(vm, lo)
     if hdr == 0u32 { return false }
@@ -467,11 +486,15 @@ pub fn trainer_entity_list_remove(mut vm: ps3_vm.GuestVm, lo: u32, slot: u32) ->
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn trainer_model_id(vm: ps3_vm.GuestVm, obj: u32) -> u32 {
     let mi = vm.read_u32(obj + TR_OFF_MODEL_INST)
     if tr_heap_ptr(mi) { vm.read_u32(mi + TR_MODEL_INST_ID_OFF) } else { 0u32 }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn trainer_freeze_sig_ok(vm: ps3_vm.GuestVm) -> bool {
     vm.read_u32(TR_FN_ENTITY_THUNK) == TR_SIG_THUNK0 &&
     vm.read_u32(TR_FN_ENTITY_THUNK + 4u32) == TR_SIG_THUNK1 &&
@@ -479,6 +502,7 @@ pub fn trainer_freeze_sig_ok(vm: ps3_vm.GuestVm) -> bool {
 }
 
 /// Positions stand-in ped onto Cole's feet and heading yaw (exact trainer.cpp standin_place()).
+@budget(max_heap_allocs: 0)
 pub fn trainer_standin_place(mut vm: ps3_vm.GuestVm, ped: u32, cole: u32) {
     let px = vm.read_f32(cole + TR_OFF_POS)
     let py = vm.read_f32(cole + TR_OFF_POS + 4u32)
@@ -665,40 +689,57 @@ pub fn speed_name(idx: i32) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.set_max_hp_index(mut t: TrainerState, idx: i32) {
     let clamped = if idx < 0 { 0 } else if idx > 3 { 3 } else { idx }
     t.max_hp_idx = clamped
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.set_speed_index(mut t: TrainerState, idx: i32) {
     let clamped = if idx < 0 { 0 } else if idx > 4 { 4 } else { idx }
     t.speed_idx = clamped
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.set_player_model(mut t: TrainerState, choice: PlayerModelChoice) {
     t.model_req = choice
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.request_refill(mut t: TrainerState) {
     t.req_refill = true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.request_add_xp(mut t: TrainerState, steps: i32) {
     t.req_xp_steps = t.req_xp_steps + steps
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.request_karma(mut t: TrainerState, steps: i32) {
     t.req_karma_steps = t.req_karma_steps + steps
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.request_kill_enemies(mut t: TrainerState) {
     t.req_kill_mask = t.req_kill_mask | TR_KILL_ENEMIES
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.request_kill_civilians(mut t: TrainerState) {
     t.req_kill_mask = t.req_kill_mask | TR_KILL_CIVILIANS
 }
 
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.release_standin(mut t: TrainerState, mut vm: ps3_vm.GuestVm) {
     if t.standin_ea != 0u32 && t.standin_team_set && trainer_actor_ok(vm, t.standin_ea) {
         vm.write_u32(t.standin_ea + TR_OFF_TEAM, t.standin_saved_team)
@@ -742,6 +783,7 @@ priv fn kill_matching(mut t: TrainerState, mut vm: ps3_vm.GuestVm, which: u32) -
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn tr_f32_finite(x: f32) -> bool {
     (std.f32.to_bits(x) & 0x7F800000u32) != 0x7F800000u32
 }
@@ -1055,6 +1097,8 @@ pub fn TrainerState.tick(mut t: TrainerState, mut vm: ps3_vm.GuestVm, now_ms: u6
 // Super Speed Hooks (func_002B46B8 entry & func_00353320 setter)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.move_pre(mut t: TrainerState, mut vm: ps3_vm.GuestVm, move_comp_ea: u32) {
     if !t.mv_active || move_comp_ea != t.mv_comp {
         return
@@ -1067,6 +1111,8 @@ pub fn TrainerState.move_pre(mut t: TrainerState, mut vm: ps3_vm.GuestVm, move_c
     t.mv_active = false
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.move_set(
     mut t: TrainerState,
     vm: ps3_vm.GuestVm,
@@ -1105,10 +1151,14 @@ pub fn TrainerState.move_set(
     (wx, wy)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.move_pre_ctx(mut t: TrainerState, mut vm: ps3_vm.GuestVm, ctx: ps3_cpu_state.PpuContext) {
     t.move_pre(mut vm, ctx.gpr[5].to_u32())
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.move_set_ctx(
     mut t: TrainerState,
     vm: ps3_vm.GuestVm,
@@ -1125,6 +1175,8 @@ pub fn TrainerState.move_set_ctx(
 }
 
 /// Hook for func_000285A0(anim): returns true when stand-in's own animation job must be skipped.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.anim_hook(t: TrainerState, anim_ea: u32) -> bool {
     anim_ea != 0u32 && anim_ea == t.standin_anim_ea && t.standin_live
 }
@@ -1135,6 +1187,7 @@ pub fn TrainerState.anim_hook(t: TrainerState, anim_ea: u32) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn is_recent(ts_ms: u64, now_ms: u64) -> bool {
     ts_ms != 0u64 && now_ms >= ts_ms && (now_ms - ts_ms) < TR_RECENT_MS
 }
@@ -1151,6 +1204,8 @@ priv fn fmt_i32_str(val: i32) -> str {
     (try b.to_str()).ok() ?? "0"
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.row_count() -> i32 {
     TR_ROW_COUNT
 }
@@ -1218,6 +1273,7 @@ pub fn TrainerState.get_row(t: TrainerState, idx: i32, now_ms: u64) -> Option<Tr
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn TrainerState.change_row(mut t: TrainerState, idx: i32, dir: i32) {
     match idx {
         1 => { t.god_mode = !t.god_mode },

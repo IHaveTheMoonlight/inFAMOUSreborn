@@ -65,6 +65,7 @@ pub struct ClockSnapshot {
 
 /// Zero, near-zero (|f| < 0.01), or non-finite IEEE-754 float bits.
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_scale_stopped(bits: u32) -> bool {
     ((bits & CLOCK_STOPPED_EXP_MASK) == CLOCK_STOPPED_EXP_MASK) ||
     ((bits & CLOCK_STOPPED_ABS_MASK) < CLOCK_STOPPED_FLOOR_BITS)
@@ -82,7 +83,9 @@ pub fn clock_layout_valid(vm: ps3_vm.GuestVm) -> bool {
     vm.read_u32(CLOCK_BASE_PTR_EA) == CLOCK_BASE_EA
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn read_clock_snapshot(vm: ps3_vm.GuestVm) -> ClockSnapshot {
     let w: [u32; 36] = [0u32; 36]
     let base_off = (CLOCK_BASE_EA & ps3_vm.VM_CHUNK_MASK).to_u64()
@@ -150,6 +153,7 @@ pub struct LodAdapt {
     pub st_act: u32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn LodAdapt.from_config(cfg: GameConfig) -> LodAdapt {
     let la = LodAdapt {
         enabled: false,
@@ -197,6 +201,7 @@ pub fn LodAdapt.from_config(cfg: GameConfig) -> LodAdapt {
     la
 }
 
+@budget(max_heap_allocs: 0)
 pub fn LodAdapt.begin(mut la: LodAdapt, now_ns: u64, ab_phase: i32) -> bool {
     if !la.enabled { return false }
     if la.win_ns == 0u64 { la.win_ns = now_ns }
@@ -247,6 +252,7 @@ pub fn LodAdapt.begin(mut la: LodAdapt, now_ns: u64, ab_phase: i32) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn LodAdapt.end(mut la: LodAdapt, now_ns: u64) {
     if la.enabled {
         la.last_end_ns = now_ns
@@ -254,6 +260,7 @@ pub fn LodAdapt.end(mut la: LodAdapt, now_ns: u64) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn LodAdapt.effective_scale(la: LodAdapt) -> f32 {
     la.kscale * la.cur
 }
@@ -281,6 +288,7 @@ pub struct HeartbeatStats {
     pub reports_emitted: u64
 }
 
+@budget(max_heap_allocs: 0)
 pub fn HeartbeatStats.new(enabled: bool) -> HeartbeatStats {
     HeartbeatStats {
         enabled,
@@ -332,6 +340,7 @@ pub struct FramePacer {
     pub pause_real_change_ms: u64
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.from_config(cfg: GameConfig) -> FramePacer {
     let cap_fps: f64 = if cfg.fps_cap >= 5 && cfg.fps_cap <= 240 {
         cfg.fps_cap.to_f64()
@@ -380,6 +389,8 @@ pub fn FramePacer.from_config(cfg: GameConfig) -> FramePacer {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.set_ui_fps_cap(mut fp: FramePacer, fps: i32) {
     fp.ui_fps_cap = fps
     if fps == 0 {
@@ -392,6 +403,8 @@ pub fn FramePacer.set_ui_fps_cap(mut fp: FramePacer, fps: i32) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.toggle_cap_key(mut fp: FramePacer) -> bool {
     if !fp.cap_key_enabled { return fp.cap_active }
     fp.cap_active = !fp.cap_active
@@ -402,6 +415,7 @@ pub fn FramePacer.toggle_cap_key(mut fp: FramePacer) -> bool {
 /// Exact port of infamous_clock_probe::observe(addr, value, lr).
 /// Returns Some(channel) if the factor crossed the stopped/running boundary.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.observe_store(
     mut fp: FramePacer,
     vm: ps3_vm.GuestVm,
@@ -440,6 +454,7 @@ pub fn FramePacer.observe_store(
 /// Deterministic (takes explicit `now_ns` instead of blocking/sleeping).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.step_cap(mut fp: FramePacer, now_ns: u64, ab_phase: i32) -> u64 {
     if fp.lodadapt.enabled {
         let _ = fp.lodadapt.begin(now_ns, ab_phase)
@@ -494,6 +509,7 @@ pub fn FramePacer.step_cap(mut fp: FramePacer, now_ns: u64, ab_phase: i32) -> u6
 /// Returns how many NTSC 59.94 Hz vblank ticks are due at `now_ns` (resyncs if > 240 behind).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.tick_vblank_due(mut fp: FramePacer, now_ns: u64) -> u32 {
     if fp.vblank_next_ns == 0u64 {
         fp.vblank_next_ns = now_ns
@@ -515,12 +531,14 @@ pub fn FramePacer.tick_vblank_due(mut fp: FramePacer, now_ns: u64) -> u32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.record_flip(mut fp: FramePacer) {
     fp.heartbeat.window_flips = fp.heartbeat.window_flips + 1u64
     fp.heartbeat.total_flips = fp.heartbeat.total_flips + 1u64
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.record_fifo_drain(mut fp: FramePacer) {
     fp.heartbeat.window_fifo_drains = fp.heartbeat.window_fifo_drains + 1u64
     fp.heartbeat.total_fifo_drains = fp.heartbeat.total_fifo_drains + 1u64
@@ -529,6 +547,7 @@ pub fn FramePacer.record_fifo_drain(mut fp: FramePacer) {
 /// Returns true when the 10-second heartbeat window rolls over and computes FPS / avg wait stats.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.maybe_heartbeat(mut fp: FramePacer, now_ns: u64) -> bool {
     if !fp.heartbeat.enabled { return false }
     if fp.heartbeat.window_start_ns == 0u64 {
@@ -561,6 +580,8 @@ pub fn FramePacer.maybe_heartbeat(mut fp: FramePacer, now_ns: u64) -> bool {
 }
 
 /// Exact port of SIM-FROZEN detection: world ticks (base+4) stuck while real ticks (base+0x24) advance.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.poll_frozen(mut fp: FramePacer, vm: ps3_vm.GuestVm) -> bool {
     let w = vm.read_u32(CLOCK_BASE_EA + CLOCK_WORLD_TICKS_OFF)
     let r = vm.read_u32(CLOCK_BASE_EA + CLOCK_REAL_TICKS_OFF)
@@ -573,6 +594,8 @@ pub fn FramePacer.poll_frozen(mut fp: FramePacer, vm: ps3_vm.GuestVm) -> bool {
 
 /// Exact port of infamous_paused_probe() from stubs.cpp:
 /// paused when world clock unchanged for > 300 ms while real clock changed within < 300 ms.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.poll_paused(mut fp: FramePacer, vm: ps3_vm.GuestVm, now_ms: u64) -> bool {
     let w = vm.read_u32(CLOCK_BASE_EA + CLOCK_WORLD_TICKS_OFF)
     let r = vm.read_u32(CLOCK_BASE_EA + CLOCK_REAL_TICKS_OFF)
@@ -595,6 +618,7 @@ pub fn FramePacer.poll_paused(mut fp: FramePacer, vm: ps3_vm.GuestVm, now_ms: u6
 /// Fused frozen-world + pause probe: reads both clock tick words from one VM chunk lookup per frame.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.poll_frozen_paused(
     mut fp: FramePacer,
     vm: ps3_vm.GuestVm,

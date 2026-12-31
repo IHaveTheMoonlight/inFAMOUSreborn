@@ -88,6 +88,8 @@ pub fn Opts.defaults() -> Opts {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_known_cmd(s: str) -> bool {
     s == "install" || s == "doctor" || s == "verify" || s == "launch" || s == "update"
         || s == "extract-iso" || s == "apply-patches" || s == "make-patches"

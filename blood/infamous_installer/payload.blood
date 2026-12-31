@@ -36,6 +36,7 @@ priv fn has_magic_at(data: [u8], at: u64) -> bool {
     std.bytes.eq(data[at..(at + 8u64)], magic)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn find_trailer(data: [u8]) -> Option<TrailerInfo> {
     if data.len() < 24 {
         return .None

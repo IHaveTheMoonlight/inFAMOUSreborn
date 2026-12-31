@@ -93,6 +93,25 @@ pub fn native_nid_hash_probe_u32(
     let mask_u64 = mask.to_u64()
     let slot = ((needle * NID_FAST_HASH_MULTIPLIER) & mask).to_u64()
     let remaining = cap
+    while remaining >= 4u64 {
+        let k0 = keys[slot]
+        if k0 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if k0 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let k1 = keys[slot]
+        if k1 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if k1 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let k2 = keys[slot]
+        if k2 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if k2 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let k3 = keys[slot]
+        if k3 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if k3 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        remaining -= 4u64
+    }
     while remaining > 0u64 {
         let key = keys[slot]
         if key == needle {
@@ -134,6 +153,25 @@ pub fn native_nid_hash_insert_u32(
     let mask_u64 = mask.to_u64()
     let slot = ((key * NID_FAST_HASH_MULTIPLIER) & mask).to_u64()
     let remaining = cap
+    while remaining >= 4u64 {
+        let e0 = keys[slot]
+        if e0 == key { vals[slot] = val; return 1i32 }
+        if e0 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let e1 = keys[slot]
+        if e1 == key { vals[slot] = val; return 1i32 }
+        if e1 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let e2 = keys[slot]
+        if e2 == key { vals[slot] = val; return 1i32 }
+        if e2 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let e3 = keys[slot]
+        if e3 == key { vals[slot] = val; return 1i32 }
+        if e3 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        remaining -= 4u64
+    }
     while remaining > 0u64 {
         let existing = keys[slot]
         if existing == key {

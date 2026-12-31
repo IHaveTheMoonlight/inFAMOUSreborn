@@ -76,8 +76,40 @@ pub fn warn(s: str) needs { std.sys.Stdio } {
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn eq_ascii_ci(a: str, b: str) -> bool {
     std.text.eq_ignore_ascii_case(a, b)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn ci_bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let av = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, i))
+        let bv = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, i))
+        if std.simd.boolx32.bitmask(av != bv) != 0u32 {
+            return false
+        }
+        i += 32u64
+    }
+    if i < n && n >= 32u64 {
+        let tail = n - 32u64
+        let av = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, tail))
+        let bv = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, tail))
+        return std.simd.boolx32.bitmask(av != bv) == 0u32
+    }
+    while i < n {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 pub fn lower_ascii(s: str) -> str {
@@ -88,19 +120,73 @@ pub fn upper_ascii(s: str) -> str {
     std.text.ascii_upper_str(s)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn contains_ci(hay: str, needle: str) -> bool {
-    if needle.len() > hay.len() { return false }
-    lower_ascii(hay).contains(lower_ascii(needle))
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let nlen = nb.len()
+    if nlen == 0u64 {
+        return true
+    }
+    let hlen = hb.len()
+    if hlen < nlen {
+        return false
+    }
+    let first = std.simd.u8x32.splat(std.text.ascii_lower(nb[0]))
+    let first_scalar = std.text.ascii_lower(nb[0])
+    let limit = hlen - nlen + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        if i + 32u64 <= limit {
+            let v = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(hb, i))
+            let bits = std.simd.boolx32.bitmask(v == first)
+            if bits != 0u32 {
+                let base = i
+                let m = bits
+                while m != 0u32 {
+                    let pos = base + std.u32.trailing_zeros(m).to_u64()
+                    if nlen == 1u64 || ci_bytes_eq(hb[pos..(pos + nlen)], nb) {
+                        return true
+                    }
+                    m = m & (m - 1u32)
+                }
+            }
+            i += 32u64
+        } else {
+            if std.text.ascii_lower(hb[i]) == first_scalar
+                && (nlen == 1u64 || ci_bytes_eq(hb[i..(i + nlen)], nb))
+            {
+                return true
+            }
+            i += 1u64
+        }
+    }
+    false
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn starts_with_ci(s: str, prefix: str) -> bool {
-    if prefix.len() > s.len() { return false }
-    lower_ascii(s).starts_with(lower_ascii(prefix))
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    let plen = pb.len()
+    if plen > sb.len() {
+        return false
+    }
+    ci_bytes_eq(sb[0u64..plen], pb)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ends_with_ci(s: str, suffix: str) -> bool {
-    if suffix.len() > s.len() { return false }
-    lower_ascii(s).ends_with(lower_ascii(suffix))
+    let sb: [u8] = s
+    let nb: [u8] = suffix
+    let slen = sb.len()
+    let n = nb.len()
+    if n > slen {
+        return false
+    }
+    ci_bytes_eq(sb[(slen - n)..slen], nb)
 }
 
 @inline(always)
@@ -208,28 +294,46 @@ pub fn bytes_contains_sub(hay: [u8], needle: [u8]) -> bool {
     let b0v = std.simd.u8x32.splat(b0)
     let limit = last + 1u64
     let i: u64 = 0u64
-    while i < limit {
-        if i + 32u64 <= limit {
-            let v = std.simd.u8x32.load_slice(hay, i)
-            let bits = std.simd.boolx32.bitmask(v == b0v)
-            if bits != 0u32 {
-                let base = i
-                let m = bits
-                while m != 0u32 {
-                    let pos = base + std.u32.trailing_zeros(m).to_u64()
-                    if nlen == 1u64 || bytes_eq(hay[pos..(pos + nlen)], needle) {
-                        return true
-                    }
-                    m = m & (m - 1u32)
+    while i + 32u64 <= limit {
+        let v = std.simd.u8x32.load_slice(hay, i)
+        let bits = std.simd.boolx32.bitmask(v == b0v)
+        if bits != 0u32 {
+            let base = i
+            let m = bits
+            while m != 0u32 {
+                let pos = base + std.u32.trailing_zeros(m).to_u64()
+                if nlen == 1u64 || bytes_eq(hay[pos..(pos + nlen)], needle) {
+                    return true
                 }
+                m = m & (m - 1u32)
             }
-            i += 32u64
-        } else {
-            if hay[i] == b0 && (nlen == 1u64 || bytes_eq(hay[i..(i + nlen)], needle)) {
-                return true
-            }
-            i += 1u64
         }
+        i += 32u64
+    }
+    if i < limit && limit >= 32u64 {
+        let tail = limit - 32u64
+        let v = std.simd.u8x32.load_slice(hay, tail)
+        let raw_bits = std.simd.boolx32.bitmask(v == b0v)
+        let skip = (i - tail).to_u32()
+        let bits = raw_bits & (0xFFFFFFFFu32 << skip)
+        if bits != 0u32 {
+            let base = tail
+            let m = bits
+            while m != 0u32 {
+                let pos = base + std.u32.trailing_zeros(m).to_u64()
+                if nlen == 1u64 || bytes_eq(hay[pos..(pos + nlen)], needle) {
+                    return true
+                }
+                m = m & (m - 1u32)
+            }
+        }
+        return false
+    }
+    while i < limit {
+        if hay[i] == b0 && (nlen == 1u64 || bytes_eq(hay[i..(i + nlen)], needle)) {
+            return true
+        }
+        i += 1u64
     }
     false
 }
@@ -260,6 +364,7 @@ pub fn trim_quotes(s: str) -> str {
     }
 }
 
+@inline(always)
 pub fn trim_trailing_cr(s: str) -> str {
     let raw: [u8] = s
     let n = raw.len()
@@ -466,6 +571,52 @@ pub fn is_sep(b: u8) -> bool {
     b == '/' || b == '\\'
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn find_last_sep(raw: [u8], end: u64) -> Option<u64> {
+    let fwd = std.simd.u8x32.splat(47u8)
+    let bwd = std.simd.u8x32.splat(92u8)
+    let i = end
+    while i >= 32u64 {
+        let base = i - 32u64
+        let v = std.simd.u8x32.load_slice(raw, base)
+        let m = std.simd.boolx32.bitmask((v == fwd) | (v == bwd))
+        if m != 0u32 {
+            return .Some(base + (31u32 - std.u32.leading_zeros(m)).to_u64())
+        }
+        i = base
+    }
+    while i > 0u64 {
+        i -= 1u64
+        if is_sep(raw[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn find_last_byte(raw: [u8], end: u64, target: u8) -> Option<u64> {
+    let tv = std.simd.u8x32.splat(target)
+    let i = end
+    while i >= 32u64 {
+        let base = i - 32u64
+        let m = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, base) == tv)
+        if m != 0u32 {
+            return .Some(base + (31u32 - std.u32.leading_zeros(m)).to_u64())
+        }
+        i = base
+    }
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 pub fn to_forward_slashes(p: str) -> str {
     let raw: [u8] = p
     let n = raw.len()
@@ -549,78 +700,65 @@ pub fn join_slash(root: str, rel: str) -> str {
 }
 
 pub fn parent_dir(p: str) -> Option<str> {
-    let n = p.len()
-    while n > 1 && is_sep(p.byte(n - 1)) {
+    let raw: [u8] = p
+    let n = raw.len()
+    while n > 1u64 && is_sep(raw[n - 1u64]) {
         n -= 1
     }
     if n == 0 {
         return .None
     }
-    let idx: u64 = n
-    while idx > 0 {
-        if is_sep(p.byte(idx - 1)) {
-            if idx == 1 {
-                let r: str = p[0..1]
-                return .Some(r.clone())
-            }
-            let r: str = p[0..(idx - 1)]
-            return .Some(r.clone())
-        }
-        idx -= 1
+    let .Some(sep) = find_last_sep(raw, n) else {
+        return .None
     }
-    .None
+    if sep == 0u64 {
+        let r: str = p[0..1]
+        return .Some(r.clone())
+    }
+    let r: str = p[0..sep]
+    .Some(r.clone())
 }
 
 pub fn file_name(p: str) -> str {
-    let n = p.len()
-    while n > 0 && is_sep(p.byte(n - 1)) {
+    let raw: [u8] = p
+    let n = raw.len()
+    while n > 0 && is_sep(raw[n - 1u64]) {
         n -= 1
     }
     if n == 0 {
         return ""
     }
-    let idx: u64 = n
-    while idx > 0 {
-        if is_sep(p.byte(idx - 1)) {
-            return p[idx..n]
-        }
-        idx -= 1
+    let .Some(sep) = find_last_sep(raw, n) else {
+        return p[0..n]
     }
-    p[0..n]
+    p[(sep + 1u64)..n]
 }
 
 pub fn file_stem(p: str) -> str {
     let name = file_name(p)
-    let i = name.len()
-    while i > 0 {
-        let c = name.byte(i - 1)
-        if c == '.' {
-            if i == 1 {
-                return name
-            }
-            let r: str = name[0..(i - 1)]
-            return r.clone()
-        }
-        i -= 1
+    let raw: [u8] = name
+    let .Some(dot) = find_last_byte(raw, raw.len(), 46u8) else {
+        return name
     }
-    name
+    if dot == 0u64 {
+        return name
+    }
+    let r: str = name[0..dot]
+    r.clone()
 }
 
 pub fn extension(p: str) -> str {
     let name = file_name(p)
-    let i = name.len()
-    while i > 0 {
-        let c = name.byte(i - 1)
-        if c == '.' {
-            if i == 1 {
-                return ""
-            }
-            let r: str = name[i..name.len()]
-            return r.clone()
-        }
-        i -= 1
+    let raw: [u8] = name
+    let n = raw.len()
+    let .Some(dot) = find_last_byte(raw, n, 46u8) else {
+        return ""
     }
-    ""
+    if dot == 0u64 {
+        return ""
+    }
+    let r: str = name[(dot + 1u64)..n]
+    r.clone()
 }
 
 pub fn with_extension(p: str, ext: str) -> str {
@@ -1344,16 +1482,36 @@ pub fn run_cmd_env(
 }
 
 fn win_cmd_quote(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    let raw: [u8] = s
+    let n = raw.len()
+    let b = std.bytes.Bytes.with_capacity(n + 2u64)
     b.push_byte('"')
-    for i in 0u64..s.len() {
-        let ch = s.byte(i)
-        if ch == '"' {
+    let quote_v = std.simd.u8x32.splat(34u8)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(raw, i)
+            let mask = std.simd.boolx32.bitmask(v == quote_v)
+            if mask == 0u32 {
+                b.push_bytes(raw[i..(i + 32u64)])
+                i += 32u64
+                continue
+            }
+            let stop = i + std.u32.trailing_zeros(mask).to_u64()
+            if stop > i {
+                b.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+        }
+        let ch = raw[i]
+        if ch == 34u8 {
             b.push_byte('\\')
             b.push_byte('"')
         } else {
             b.push_byte(ch)
         }
+        i += 1u64
     }
     b.push_byte('"')
     b.into_str_lossy()

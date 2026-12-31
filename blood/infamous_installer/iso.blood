@@ -251,6 +251,8 @@ pub fn Aes128Enc.new(key: [u8; 16]) -> Aes128Enc {
     Aes128Enc { rk: w, sbox }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mix_col(a: u8, b: u8, c: u8, d: u8) -> u32 {
     let r0 = gmul(a, 2u8) ^ gmul(b, 3u8) ^ c ^ d
@@ -355,6 +357,27 @@ pub fn parse_key(data: [u8]) -> [u8; 16] fails { infamous_installer.util.Install
     let low_v = std.simd.u8x32.splat(32u8)
     let i: u64 = 0u64
     while i < dn {
+        if i + 64u64 <= dn {
+            let low0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) <= low_v)
+            let low1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 32u64) <= low_v)
+            if (low0 | low1) == 0u32 {
+                hex.push_bytes(data[i..(i + 64u64)])
+                i += 64u64
+                continue
+            }
+            if low0 == 0u32 {
+                let stop = i + 32u64 + std.u32.trailing_zeros(low1).to_u64()
+                hex.push_bytes(data[i..stop])
+                i = stop
+                continue
+            }
+            let stop0 = i + std.u32.trailing_zeros(low0).to_u64()
+            if stop0 > i {
+                hex.push_bytes(data[i..stop0])
+                i = stop0
+                continue
+            }
+        }
         if i + 32u64 <= dn {
             let v = std.simd.u8x32.load_slice(data, i)
             let low = std.simd.boolx32.bitmask(v <= low_v)
@@ -508,13 +531,35 @@ priv fn parse_plain_regions(s0: [u8], sectors: u64) -> Vec<PlainRange> {
     plain
 }
 
+priv const UTF16BE_ASCII_LO: [u8; 32] = [
+    1u8, 3u8, 5u8, 7u8, 9u8, 11u8, 13u8, 15u8,
+    17u8, 19u8, 21u8, 23u8, 25u8, 27u8, 29u8, 31u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
 priv fn decode_utf16_be(raw: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let sw = std.simd.u8x32.from_array(UTF16BE_ASCII_LO)
+    let zero_v = std.simd.u8x32.splat(0u8)
     let i: u64 = 0
-    while i + 1 < raw.len() {
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let z = std.simd.boolx32.bitmask(v == zero_v)
+        if (z & 0x55555555u32) != 0x55555555u32 {
+            break
+        }
+        let lows = std.simd.u8x32.swizzle(v, sw)
+        let tmp: [u8; 32] = [0u8; 32]
+        std.simd.u8x32.store(lows, mut tmp, 0u64)
+        out.push_bytes(tmp[0u64..16u64])
+        i += 32u64
+    }
+    while i + 1 < n {
         let hi = ps3_core.read_be_u16(raw, i).to_u32()
         i += 2
-        if hi >= 0xD800u32 && hi <= 0xDBFFu32 && i + 1 < raw.len() {
+        if hi >= 0xD800u32 && hi <= 0xDBFFu32 && i + 1 < n {
             let lo = ps3_core.read_be_u16(raw, i).to_u32()
             if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
                 i += 2

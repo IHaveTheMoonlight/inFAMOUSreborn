@@ -56,6 +56,17 @@ priv fn sfo_find_zero(d: [u8], from: u64) -> Option<u64> {
     let n = d.len()
     let zero_v = std.simd.u8x32.splat(0u8)
     let i = from
+    while i + 64u64 <= n {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, i) == zero_v)
+        if m0 != 0u32 {
+            return .Some(i + std.u32.trailing_zeros(m0).to_u64())
+        }
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, i + 32u64) == zero_v)
+        if m1 != 0u32 {
+            return .Some(i + 32u64 + std.u32.trailing_zeros(m1).to_u64())
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, i) == zero_v)
         if mask != 0u32 {
@@ -77,6 +88,21 @@ priv fn sfo_find_zero(d: [u8], from: u64) -> Option<u64> {
 priv fn sfo_trim_trailing_zeros(d: [u8], start: u64, end: u64) -> u64 {
     let zero_v = std.simd.u8x32.splat(0u8)
     let e = end
+    while e >= start + 64u64 {
+        let hi_chunk = e - 32u64
+        let neq1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, hi_chunk) != zero_v)
+        if neq1 != 0u32 {
+            let last = 31u32 - std.u32.leading_zeros(neq1)
+            return hi_chunk + last.to_u64() + 1u64
+        }
+        let lo_chunk = e - 64u64
+        let neq0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, lo_chunk) != zero_v)
+        if neq0 != 0u32 {
+            let last = 31u32 - std.u32.leading_zeros(neq0)
+            return lo_chunk + last.to_u64() + 1u64
+        }
+        e = lo_chunk
+    }
     while e >= start + 32u64 {
         let chunk = e - 32u64
         let neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, chunk) != zero_v)

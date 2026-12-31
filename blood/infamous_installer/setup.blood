@@ -107,6 +107,8 @@ pub fn default_location(title: str) -> str needs { std.sys.Env } {
     infamous_installer.util.join_slash(home, "Games/$title PC")
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn space_needed(payload_bytes: u64, game_bytes: u64) -> u64 {
     payload_bytes + game_bytes + 6442450944u64
 }
@@ -186,9 +188,12 @@ pub fn phase_for(heading: str) -> Option<PhaseInfo> {
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn is_internal_document_name(name: str) -> bool {
-    let l = infamous_installer.util.lower_ascii(name)
-    l.contains("handoff") || l.starts_with("agents_") || l.starts_with("coord_") || l.starts_with("thread_perf")
+    infamous_installer.util.contains_ci(name, "handoff")
+        || infamous_installer.util.starts_with_ci(name, "agents_")
+        || infamous_installer.util.starts_with_ci(name, "coord_")
+        || infamous_installer.util.starts_with_ci(name, "thread_perf")
 }
 
 /// Removes maintainer-only coordination documents left behind by older packages.

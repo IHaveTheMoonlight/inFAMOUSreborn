@@ -243,7 +243,7 @@ pub fn NidDatabase.module_count(db: NidDatabase) -> u64 {
 }
 
 /// Borrow an entry by its 32-bit NID.
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn NidDatabase.lookup_nid(db: NidDatabase, nid: u32) -> Option<view NidEntry> {
     if db.has_builtin_prefix {
@@ -262,6 +262,7 @@ pub fn NidDatabase.lookup_nid(db: NidDatabase, nid: u32) -> Option<view NidEntry
 }
 
 /// Lookup a 32-bit NID by symbol name.
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn NidDatabase.lookup_name(db: NidDatabase, name: str) -> Option<u32> {
     if db.by_name.get_view_str(name) is .Some(idx_v) {

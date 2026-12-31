@@ -328,6 +328,28 @@ priv fn wz_quote_win_arg(s: str) -> str {
     let quote_v = std.simd.u8x32.splat(34u8)
     let i: u64 = 0u64
     while i < n {
+        if i + 64u64 <= n {
+            let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i) == quote_v)
+            let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i + 32u64) == quote_v)
+            if (m0 | m1) == 0u32 {
+                b.push_bytes(raw[i..(i + 64u64)])
+                i += 64u64
+                continue
+            }
+            if m0 != 0u32 {
+                let stop = i + std.u32.trailing_zeros(m0).to_u64()
+                if stop > i {
+                    b.push_bytes(raw[i..stop])
+                    i = stop
+                    continue
+                }
+            } else {
+                let stop = i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+                b.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+        }
         if i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(raw, i)
             let mask = std.simd.boolx32.bitmask(v == quote_v)

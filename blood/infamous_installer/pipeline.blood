@@ -45,20 +45,39 @@ pub fn Vars.get(v: Vars, key: str) -> Option<str> {
 
 pub fn Vars.expand(v: Vars, s: str) -> str fails { infamous_installer.util.InstallError } {
     let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let raw: [u8] = s
+    let n = raw.len()
+    let open_v = std.simd.u8x32.splat(123u8)
+    let close_v = std.simd.u8x32.splat(125u8)
     let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
+    while i < n {
+        if i + 32u64 <= n {
+            let vec = std.simd.u8x32.load_slice(raw, i)
+            let mask = std.simd.boolx32.bitmask((vec == open_v) | (vec == close_v))
+            if mask == 0u32 {
+                out.push_bytes(raw[i..(i + 32u64)])
+                i += 32u64
+                continue
+            }
+            let stop = i + std.u32.trailing_zeros(mask).to_u64()
+            if stop > i {
+                out.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+        }
+        let c = raw[i]
         if c == '{' {
-            if i + 1 < s.len() && s.byte(i + 1) == '{' {
+            if i + 1 < n && raw[i + 1] == '{' {
                 out.push_byte('{')
                 i += 2
                 continue
             }
             let end = i + 1
-            while end < s.len() && s.byte(end) != '}' {
+            while end < n && raw[end] != '}' {
                 end += 1
             }
-            if end >= s.len() {
+            if end >= n {
                 fail infamous_installer.util.err("unterminated placeholder in \"$s\"")
             }
             let name = s[(i + 1)..end]
@@ -68,7 +87,7 @@ pub fn Vars.expand(v: Vars, s: str) -> str fails { infamous_installer.util.Insta
             out.push_str(val)
             i = end + 1
         } else if c == '}' {
-            if i + 1 < s.len() && s.byte(i + 1) == '}' {
+            if i + 1 < n && raw[i + 1] == '}' {
                 out.push_byte('}')
                 i += 2
                 continue

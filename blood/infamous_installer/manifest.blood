@@ -150,6 +150,7 @@ priv fn opt_bool(t: infamous_installer.toml.TomlTable, sect: str, key: str) -> b
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_valid_step_key(k: str) -> bool {
     k == "id" || k == "title" || k == "run" || k == "builtin" || k == "args"
         || k == "for_each" || k == "cwd" || k == "env" || k == "mkdirs"

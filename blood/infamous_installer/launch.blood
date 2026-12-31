@@ -286,6 +286,8 @@ pub fn scan_features_file(exe_path: str, cache_path: str) -> Features needs { st
 // Lightning bolt RGBA icon generator (mirrors infamous-launch.rs icon_rgba)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let dx = bx - ax
     let dy = by - ay
@@ -297,6 +299,8 @@ priv fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     std.f32.sqrt(ex * ex + ey * ey)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }

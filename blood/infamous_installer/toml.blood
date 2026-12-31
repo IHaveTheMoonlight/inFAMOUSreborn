@@ -265,15 +265,51 @@ priv fn Parser.comment(mut p: Parser) {
     p.pos = i
 }
 
+@budget(max_heap_allocs: 0)
 priv fn Parser.ws_nl(mut p: Parser) {
-    loop {
-        match p.peek() {
-            .Some(c) if c == ' ' || c == '\t' || c == '\r' || c == '\n' => {
-                let _ = p.bump()
-            }
-            .Some('#') => p.comment(),
-            _ => break,
+    let src = p.bytes.view_of()
+    let n = src.len()
+    let space_v = std.simd.u8x32.splat(32u8)
+    let tab_v = std.simd.u8x32.splat(9u8)
+    let cr_v = std.simd.u8x32.splat(13u8)
+    let nl_v = std.simd.u8x32.splat(10u8)
+    while p.pos < n {
+        if src[p.pos] == 35u8 {
+            p.comment()
+            continue
         }
+        let i = p.pos
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let ws = (v == space_v) | (v == tab_v) | (v == cr_v) | (v == nl_v)
+            let nonws = std.simd.boolx32.bitmask(ws) ^ 0xFFFFFFFFu32
+            if nonws != 0u32 {
+                let stop = std.u32.trailing_zeros(nonws).to_u64()
+                let prefix_mask = if stop == 0u64 { 0u32 } else { (1u32 << stop.to_u32()) - 1u32 }
+                p.line += std.u32.popcount(std.simd.boolx32.bitmask(v == nl_v) & prefix_mask).to_u64()
+                i += stop
+                break
+            }
+            p.line += std.u32.popcount(std.simd.boolx32.bitmask(v == nl_v)).to_u64()
+            i += 32u64
+        }
+        while i < n {
+            let c = src[i]
+            if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+                if c == 10u8 {
+                    p.line += 1u64
+                }
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        p.pos = i
+        if p.pos < n && src[p.pos] == 35u8 {
+            p.comment()
+            continue
+        }
+        break
     }
 }
 
@@ -298,14 +334,16 @@ priv fn Parser.hex4(mut p: Parser) -> u32 fails { TomlError } {
     if p.pos + 4 > p.bytes.len() {
         fail p.fail_here("bad \\u escape")
     }
-    let val: u32 = 0
-    for i in 0u64..4 {
-        let b = p.bytes.byte(p.pos + i)
-        let .Some(n) = std.enc.hex_nibble(b) else {
-            fail p.fail_here("bad \\u escape")
-        }
-        val = (val << 4u32) | n.to_u32()
-    }
+    let b0 = p.bytes.byte(p.pos)
+    let b1 = p.bytes.byte(p.pos + 1u64)
+    let b2 = p.bytes.byte(p.pos + 2u64)
+    let b3 = p.bytes.byte(p.pos + 3u64)
+    let .Some(n0) = std.enc.hex_nibble(b0) else { fail p.fail_here("bad \\u escape") }
+    let .Some(n1) = std.enc.hex_nibble(b1) else { fail p.fail_here("bad \\u escape") }
+    let .Some(n2) = std.enc.hex_nibble(b2) else { fail p.fail_here("bad \\u escape") }
+    let .Some(n3) = std.enc.hex_nibble(b3) else { fail p.fail_here("bad \\u escape") }
+    let val: u32 = (n0.to_u32() << 12u32) | (n1.to_u32() << 8u32)
+        | (n2.to_u32() << 4u32) | n3.to_u32()
     p.pos += 4
     if val >= 0xD800u32 && val <= 0xDFFFu32 {
         fail p.fail_here("bad code point")
@@ -317,14 +355,26 @@ priv fn Parser.hex8(mut p: Parser) -> u32 fails { TomlError } {
     if p.pos + 8 > p.bytes.len() {
         fail p.fail_here("bad \\U escape")
     }
-    let val: u32 = 0
-    for i in 0u64..8 {
-        let b = p.bytes.byte(p.pos + i)
-        let .Some(n) = std.enc.hex_nibble(b) else {
-            fail p.fail_here("bad \\U escape")
-        }
-        val = (val << 4u32) | n.to_u32()
-    }
+    let b0 = p.bytes.byte(p.pos)
+    let b1 = p.bytes.byte(p.pos + 1u64)
+    let b2 = p.bytes.byte(p.pos + 2u64)
+    let b3 = p.bytes.byte(p.pos + 3u64)
+    let b4 = p.bytes.byte(p.pos + 4u64)
+    let b5 = p.bytes.byte(p.pos + 5u64)
+    let b6 = p.bytes.byte(p.pos + 6u64)
+    let b7 = p.bytes.byte(p.pos + 7u64)
+    let .Some(n0) = std.enc.hex_nibble(b0) else { fail p.fail_here("bad \\U escape") }
+    let .Some(n1) = std.enc.hex_nibble(b1) else { fail p.fail_here("bad \\U escape") }
+    let .Some(n2) = std.enc.hex_nibble(b2) else { fail p.fail_here("bad \\U escape") }
+    let .Some(n3) = std.enc.hex_nibble(b3) else { fail p.fail_here("bad \\U escape") }
+    let .Some(n4) = std.enc.hex_nibble(b4) else { fail p.fail_here("bad \\U escape") }
+    let .Some(n5) = std.enc.hex_nibble(b5) else { fail p.fail_here("bad \\U escape") }
+    let .Some(n6) = std.enc.hex_nibble(b6) else { fail p.fail_here("bad \\U escape") }
+    let .Some(n7) = std.enc.hex_nibble(b7) else { fail p.fail_here("bad \\U escape") }
+    let val: u32 = (n0.to_u32() << 28u32) | (n1.to_u32() << 24u32)
+        | (n2.to_u32() << 20u32) | (n3.to_u32() << 16u32)
+        | (n4.to_u32() << 12u32) | (n5.to_u32() << 8u32)
+        | (n6.to_u32() << 4u32) | n7.to_u32()
     p.pos += 8
     if val > 0x10FFFFu32 || (val >= 0xD800u32 && val <= 0xDFFFu32) {
         fail p.fail_here("bad code point")
@@ -413,45 +463,82 @@ priv fn Parser.multiline_basic_string(mut p: Parser) -> str fails { TomlError } 
         let _ = p.bump()
     }
     let out = std.bytes.Bytes.new()
-    loop {
-        if p.starts_with("\"\"\"") {
-            p.pos += 3
-            break
+    let src = p.bytes.view_of()
+    let n = src.len()
+    let quote_v = std.simd.u8x32.splat(34u8)
+    let slash_v = std.simd.u8x32.splat(92u8)
+    let nl_v = std.simd.u8x32.splat(10u8)
+    while p.pos < n {
+        let run_start = p.pos
+        while p.pos + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, p.pos)
+            let special = std.simd.boolx32.bitmask((v == quote_v) | (v == slash_v))
+            let nl_bits = std.simd.boolx32.bitmask(v == nl_v)
+            if special != 0u32 {
+                let stop = std.u32.trailing_zeros(special)
+                let prefix_mask = if stop == 0u32 { 0u32 } else { (1u32 << stop) - 1u32 }
+                p.line += std.u32.popcount(nl_bits & prefix_mask).to_u64()
+                p.pos += stop.to_u64()
+                break
+            }
+            p.line += std.u32.popcount(nl_bits).to_u64()
+            p.pos += 32u64
         }
-        let .Some(c) = p.bump() else { fail p.fail_here("unterminated multi-line string") }
-        if c == '\\' {
-            let .Some(esc) = p.bump() else { fail p.fail_here("unterminated escape") }
-            match esc {
-                '"' => out.push_byte('"'),
-                '\\' => out.push_byte('\\'),
-                'n' => out.push_byte('\n'),
-                't' => out.push_byte('\t'),
-                'r' => out.push_byte('\r'),
-                'b' => out.push_byte(8u8),
-                'f' => out.push_byte(12u8),
-                'u' => {
-                    let cp = p.hex4()?
-                    let _ = out.push_scalar(cp)
-                }
-                'U' => {
-                    let cp = p.hex8()?
-                    let _ = out.push_scalar(cp)
-                }
-                '\n' => p.ws_nl(),
-                '\r' => p.ws_nl(),
-                ' ' => {
-                    while p.peek() is .Some(w) {
-                        if w == ' ' || w == '\t' || w == '\r' || w == '\n' {
-                            let _ = p.bump()
-                        } else {
-                            break
-                        }
+        while p.pos < n {
+            let b = src[p.pos]
+            if b == 34u8 || b == 92u8 {
+                break
+            }
+            if b == 10u8 {
+                p.line += 1u64
+            }
+            p.pos += 1u64
+        }
+        if p.pos > run_start {
+            out.push_bytes(src[run_start..p.pos])
+        }
+        if p.pos >= n {
+            fail p.fail_here("unterminated multi-line string")
+        }
+        if src[p.pos] == 34u8 {
+            if p.starts_with("\"\"\"") {
+                p.pos += 3
+                break
+            }
+            out.push_byte('"')
+            p.pos += 1u64
+            continue
+        }
+        p.pos += 1u64
+        let .Some(esc) = p.bump() else { fail p.fail_here("unterminated escape") }
+        match esc {
+            '"' => out.push_byte('"'),
+            '\\' => out.push_byte('\\'),
+            'n' => out.push_byte('\n'),
+            't' => out.push_byte('\t'),
+            'r' => out.push_byte('\r'),
+            'b' => out.push_byte(8u8),
+            'f' => out.push_byte(12u8),
+            'u' => {
+                let cp = p.hex4()?
+                let _ = out.push_scalar(cp)
+            }
+            'U' => {
+                let cp = p.hex8()?
+                let _ = out.push_scalar(cp)
+            }
+            '\n' => p.ws_nl(),
+            '\r' => p.ws_nl(),
+            ' ' => {
+                while p.peek() is .Some(w) {
+                    if w == ' ' || w == '\t' || w == '\r' || w == '\n' {
+                        let _ = p.bump()
+                    } else {
+                        break
                     }
                 }
-                _ => fail p.fail_here("unknown escape in multi-line string"),
             }
-        } else {
-            out.push_byte(c)
+            _ => fail p.fail_here("unknown escape in multi-line string"),
         }
     }
     out.to_str() catch { std.Malformed => fail p.fail_here("string is not UTF-8") }
@@ -509,16 +596,42 @@ priv fn Parser.multiline_literal_string(mut p: Parser) -> str fails { TomlError 
         let _ = p.bump()
     }
     let start = p.pos
-    loop {
+    let src = p.bytes.view_of()
+    let n = src.len()
+    let quote_v = std.simd.u8x32.splat(39u8)
+    let nl_v = std.simd.u8x32.splat(10u8)
+    while p.pos < n {
+        while p.pos + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, p.pos)
+            let q_bits = std.simd.boolx32.bitmask(v == quote_v)
+            let nl_bits = std.simd.boolx32.bitmask(v == nl_v)
+            if q_bits != 0u32 {
+                let stop = std.u32.trailing_zeros(q_bits)
+                let prefix_mask = if stop == 0u32 { 0u32 } else { (1u32 << stop) - 1u32 }
+                p.line += std.u32.popcount(nl_bits & prefix_mask).to_u64()
+                p.pos += stop.to_u64()
+                break
+            }
+            p.line += std.u32.popcount(nl_bits).to_u64()
+            p.pos += 32u64
+        }
+        while p.pos < n && src[p.pos] != 39u8 {
+            if src[p.pos] == 10u8 {
+                p.line += 1u64
+            }
+            p.pos += 1u64
+        }
+        if p.pos >= n {
+            break
+        }
         if p.starts_with("'''") {
             let slice = p.bytes.view_range(start, p.pos)
             p.pos += 3
             return std.text.from_utf8_lossy(slice)
         }
-        if p.bump() is .None {
-            fail p.fail_here("unterminated multi-line literal string")
-        }
+        p.pos += 1u64
     }
+    fail p.fail_here("unterminated multi-line literal string")
 }
 
 @inline(always)
@@ -587,9 +700,32 @@ priv fn Parser.dotted_key(mut p: Parser) -> Vec<str> fails { TomlError } {
 priv fn Parser.parse_int(mut p: Parser) -> i64 fails { TomlError } {
     let start = p.pos
     let _ = p.bump()
-    while p.peek() is .Some(c) {
+    let src = p.bytes.view_of()
+    let n = src.len()
+    let underscore_v = std.simd.u8x32.splat(95u8)
+    let zero_v = std.simd.u8x32.splat(48u8)
+    let nine_v = std.simd.u8x32.splat(57u8)
+    let upper_a = std.simd.u8x32.splat(65u8)
+    let upper_z = std.simd.u8x32.splat(90u8)
+    let lower_a = std.simd.u8x32.splat(97u8)
+    let lower_z = std.simd.u8x32.splat(122u8)
+    while p.pos + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(src, p.pos)
+        let ok = ((v >= upper_a) & (v <= upper_z))
+            | ((v >= lower_a) & (v <= lower_z))
+            | ((v >= zero_v) & (v <= nine_v))
+            | (v == underscore_v)
+        let bad = std.simd.boolx32.bitmask(ok) ^ 0xFFFFFFFFu32
+        if bad != 0u32 {
+            p.pos += std.u32.trailing_zeros(bad).to_u64()
+            break
+        }
+        p.pos += 32u64
+    }
+    while p.pos < n {
+        let c = src[p.pos]
         if std.text.is_ascii_alnum(c) || c == '_' {
-            let _ = p.bump()
+            p.pos += 1u64
         } else {
             break
         }

@@ -232,24 +232,24 @@ pub fn python_version(py: PyInterp) -> Option<(u32, u32)> needs { std.sys.Proces
 }
 
 priv fn py_dir_version(name: str) -> Option<u32> {
-    let low = infamous_installer.util.lower_ascii(name)
-    if !low.starts_with("python3") {
+    if !infamous_installer.util.starts_with_ci(name, "python3") {
         return .None
     }
-    let rest: str = low[7..]
-    let digits = std.bytes.Bytes.new()
-    for i in 0u64..rest.len() {
-        let b = rest.byte(i)
-        if b >= '0' && b <= '9' {
-            digits.push_byte(b)
+    let raw: [u8] = name
+    let n = raw.len()
+    let end: u64 = 7u64
+    while end < n {
+        let b = raw[end]
+        if b >= 48u8 && b <= 57u8 {
+            end += 1u64
         } else {
             break
         }
     }
-    if digits.len() == 0 {
+    if end == 7u64 {
         return .None
     }
-    let ds = digits.into_str_lossy()
+    let ds: str = name[7u64..end]
     let v = infamous_installer.util.parse_u64_radix(ds, 10u8) catch { infamous_installer.util.InstallError { .. } => return .None }
     .Some(v.to_u32())
 }

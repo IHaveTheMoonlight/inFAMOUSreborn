@@ -18,6 +18,8 @@ pub struct Lock {
     pub files: Vec<LockEntry>
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Lock.new() -> Lock {
     Lock { eboot: .None, files: [] }
 }
@@ -137,6 +139,8 @@ pub struct InstallState {
     pub applied: bool
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn InstallState.new() -> InstallState {
     InstallState { eboot: .None, done: [], applied: false }
 }

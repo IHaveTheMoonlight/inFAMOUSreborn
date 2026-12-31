@@ -62,12 +62,31 @@ priv fn compress_block(mut h: [u32; 8], b: [u8], at: u64) {
     std.simd.u32x8.store_slice(w1, mut w, 8u64)
     let wi: u64 = 16u64
     while wi < 64u64 {
-        let x15 = w[wi - 15u64]
-        let s0 = std.u32.rotate_right(x15, 7u32) ^ std.u32.rotate_right(x15, 18u32) ^ (x15 >> 3u32)
-        let x2 = w[wi - 2u64]
-        let s1 = std.u32.rotate_right(x2, 17u32) ^ std.u32.rotate_right(x2, 19u32) ^ (x2 >> 10u32)
-        w[wi] = w[wi - 16u64] + s0 + w[wi - 7u64] + s1
-        wi += 1u64
+        let x15_0 = w[wi - 15u64]
+        let s0_0 = std.u32.rotate_right(x15_0, 7u32) ^ std.u32.rotate_right(x15_0, 18u32) ^ (x15_0 >> 3u32)
+        let x2_0 = w[wi - 2u64]
+        let s1_0 = std.u32.rotate_right(x2_0, 17u32) ^ std.u32.rotate_right(x2_0, 19u32) ^ (x2_0 >> 10u32)
+        w[wi] = w[wi - 16u64] + s0_0 + w[wi - 7u64] + s1_0
+
+        let x15_1 = w[wi - 14u64]
+        let s0_1 = std.u32.rotate_right(x15_1, 7u32) ^ std.u32.rotate_right(x15_1, 18u32) ^ (x15_1 >> 3u32)
+        let x2_1 = w[wi - 1u64]
+        let s1_1 = std.u32.rotate_right(x2_1, 17u32) ^ std.u32.rotate_right(x2_1, 19u32) ^ (x2_1 >> 10u32)
+        w[wi + 1u64] = w[wi - 15u64] + s0_1 + w[wi - 6u64] + s1_1
+
+        let x15_2 = w[wi - 13u64]
+        let s0_2 = std.u32.rotate_right(x15_2, 7u32) ^ std.u32.rotate_right(x15_2, 18u32) ^ (x15_2 >> 3u32)
+        let x2_2 = w[wi]
+        let s1_2 = std.u32.rotate_right(x2_2, 17u32) ^ std.u32.rotate_right(x2_2, 19u32) ^ (x2_2 >> 10u32)
+        w[wi + 2u64] = w[wi - 14u64] + s0_2 + w[wi - 5u64] + s1_2
+
+        let x15_3 = w[wi - 12u64]
+        let s0_3 = std.u32.rotate_right(x15_3, 7u32) ^ std.u32.rotate_right(x15_3, 18u32) ^ (x15_3 >> 3u32)
+        let x2_3 = w[wi + 1u64]
+        let s1_3 = std.u32.rotate_right(x2_3, 17u32) ^ std.u32.rotate_right(x2_3, 19u32) ^ (x2_3 >> 10u32)
+        w[wi + 3u64] = w[wi - 13u64] + s0_3 + w[wi - 4u64] + s1_3
+
+        wi += 4u64
     }
     let a = h[0]
     let bv = h[1]
@@ -179,6 +198,8 @@ pub fn Sha256.update(mut st: Sha256, data: [u8]) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Sha256.update_str(mut st: Sha256, s: str) {
     let b: [u8] = s
     st.update(b)

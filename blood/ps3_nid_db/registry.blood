@@ -224,6 +224,8 @@ pub fn HleModuleRegistry.find_module(reg: HleModuleRegistry, name: str) -> Optio
 }
 
 /// Mark a registered module as loaded (returns CELL_ENOENT if unknown).
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HleModuleRegistry.load_module(mut reg: HleModuleRegistry, name: str) -> i32 {
     if reg.module_index.get_view_str(name) is .Some(idx_v) {
         let idx = idx_v
@@ -234,6 +236,8 @@ pub fn HleModuleRegistry.load_module(mut reg: HleModuleRegistry, name: str) -> i
 }
 
 /// Mark a registered module as unloaded (returns CELL_ENOENT if unknown).
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HleModuleRegistry.unload_module(mut reg: HleModuleRegistry, name: str) -> i32 {
     if reg.module_index.get_view_str(name) is .Some(idx_v) {
         let idx = idx_v

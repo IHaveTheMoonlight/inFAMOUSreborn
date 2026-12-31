@@ -27,6 +27,8 @@
 #  define RTC_UNLIKELY(x) (x)
 #  define RTC_NOINLINE    __declspec(noinline)
 #  define RTC_COLD
+#  define RTC_FORCEINLINE __forceinline
+#  define RTC_NOSTACKPROTECTOR
 #  if defined(_M_X64) || defined(_M_ARM64)
 #    define RTC_ALIGN64 __declspec(align(64))
 #  else
@@ -39,9 +41,18 @@ static __forceinline void rtc_store_rlx64(volatile uint64_t* p, uint64_t v) { *p
 #  define RTC_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define RTC_NOINLINE    __attribute__((noinline))
 #  define RTC_COLD        __attribute__((cold))
+#  define RTC_FORCEINLINE __attribute__((always_inline)) inline
 #  define RTC_ALIGN64      __attribute__((aligned(64)))
 #  define rtc_load_rlx64(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define rtc_store_rlx64(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  if defined(__has_attribute)
+#    if __has_attribute(no_stack_protector)
+#      define RTC_NOSTACKPROTECTOR __attribute__((no_stack_protector))
+#    endif
+#  endif
+#  ifndef RTC_NOSTACKPROTECTOR
+#    define RTC_NOSTACKPROTECTOR
+#  endif
 #endif
 
 /* Seconds between PS3 epoch (0001-01-01) and Unix epoch (1970-01-01) */
@@ -293,7 +304,7 @@ static RTC_NOINLINE RTC_COLD s64 rtc_local_utc_offset_slow(s64 now_sec, uint64_t
     return offset_sec;
 }
 
-static s64 rtc_local_utc_offset_for(s64 now_sec)
+static RTC_FORCEINLINE s64 rtc_local_utc_offset_for(s64 now_sec)
 {
     s64 bucket = (now_sec >= 0) ? (now_sec / 60) : ((now_sec - 59) / 60);
     /* Bias bucket by +2^31 and offset by +0x40000 (19 bits covers +/-262143s > +/-14h). */
@@ -439,7 +450,7 @@ static void rtc_dt_read(const CellRtcDateTime* p, CellRtcDateTime* v)
  * API implementations
  * -----------------------------------------------------------------------*/
 
-s32 cellRtcGetCurrentTick(CellRtcTick* pTick)
+RTC_NOSTACKPROTECTOR s32 cellRtcGetCurrentTick(CellRtcTick* pTick)
 {
     if (!pTick)
         return CELL_EINVAL;
@@ -455,7 +466,7 @@ s32 cellRtcGetCurrentTick(CellRtcTick* pTick)
 
 /* cellRtcGetCurrentClock(CellRtcDateTime* pClock, s32 iTimeZone) — UTC shifted
  * by iTimeZone minutes. LBP's boot path imports this (was missing entirely). */
-s32 cellRtcGetCurrentClock(CellRtcDateTime* pClock, s32 iTimeZone)
+RTC_NOSTACKPROTECTOR s32 cellRtcGetCurrentClock(CellRtcDateTime* pClock, s32 iTimeZone)
 {
     if (!pClock)
         return CELL_EINVAL;
@@ -471,7 +482,7 @@ s32 cellRtcGetCurrentClock(CellRtcDateTime* pClock, s32 iTimeZone)
     return CELL_OK;
 }
 
-s32 cellRtcGetCurrentClockLocalTime(CellRtcDateTime* pClock)
+RTC_NOSTACKPROTECTOR s32 cellRtcGetCurrentClockLocalTime(CellRtcDateTime* pClock)
 {
     if (!pClock)
         return CELL_EINVAL;
@@ -488,7 +499,7 @@ s32 cellRtcGetCurrentClockLocalTime(CellRtcDateTime* pClock)
     return CELL_OK;
 }
 
-s32 cellRtcGetCurrentClockUtc(CellRtcDateTime* pClock)
+RTC_NOSTACKPROTECTOR s32 cellRtcGetCurrentClockUtc(CellRtcDateTime* pClock)
 {
     if (!pClock)
         return CELL_EINVAL;
@@ -503,7 +514,7 @@ s32 cellRtcGetCurrentClockUtc(CellRtcDateTime* pClock)
     return CELL_OK;
 }
 
-s32 cellRtcGetTime_t(const CellRtcTick* pTick, s64* pTime)
+RTC_NOSTACKPROTECTOR s32 cellRtcGetTime_t(const CellRtcTick* pTick, s64* pTime)
 {
     if (!pTick || !pTime)
         return CELL_EINVAL;
@@ -516,7 +527,7 @@ s32 cellRtcGetTime_t(const CellRtcTick* pTick, s64* pTime)
     return CELL_OK;
 }
 
-s32 cellRtcSetTime_t(CellRtcTick* pTick, s64 iTime)
+RTC_NOSTACKPROTECTOR s32 cellRtcSetTime_t(CellRtcTick* pTick, s64 iTime)
 {
     if (!pTick)
         return CELL_EINVAL;
@@ -525,7 +536,7 @@ s32 cellRtcSetTime_t(CellRtcTick* pTick, s64 iTime)
     return CELL_OK;
 }
 
-s32 cellRtcTickAddYears(CellRtcTick* pTick0, const CellRtcTick* pTick1, s32 iAdd)
+RTC_NOSTACKPROTECTOR s32 cellRtcTickAddYears(CellRtcTick* pTick0, const CellRtcTick* pTick1, s32 iAdd)
 {
     if (!pTick0 || !pTick1)
         return CELL_EINVAL;
@@ -543,7 +554,7 @@ s32 cellRtcTickAddYears(CellRtcTick* pTick0, const CellRtcTick* pTick1, s32 iAdd
     return CELL_OK;
 }
 
-s32 cellRtcTickAddMonths(CellRtcTick* pTick0, const CellRtcTick* pTick1, s32 iAdd)
+RTC_NOSTACKPROTECTOR s32 cellRtcTickAddMonths(CellRtcTick* pTick0, const CellRtcTick* pTick1, s32 iAdd)
 {
     if (!pTick0 || !pTick1)
         return CELL_EINVAL;
@@ -611,7 +622,7 @@ s32 cellRtcTickAddMicroseconds(CellRtcTick* pTick0, const CellRtcTick* pTick1, s
     return CELL_OK;
 }
 
-s32 cellRtcConvertLocalTimeToUtc(const CellRtcTick* pLocalTime, CellRtcTick* pUtc)
+RTC_NOSTACKPROTECTOR s32 cellRtcConvertLocalTimeToUtc(const CellRtcTick* pLocalTime, CellRtcTick* pUtc)
 {
     if (!pLocalTime || !pUtc)
         return CELL_EINVAL;
@@ -621,7 +632,7 @@ s32 cellRtcConvertLocalTimeToUtc(const CellRtcTick* pLocalTime, CellRtcTick* pUt
     return CELL_OK;
 }
 
-s32 cellRtcConvertUtcToLocalTime(const CellRtcTick* pUtc, CellRtcTick* pLocalTime)
+RTC_NOSTACKPROTECTOR s32 cellRtcConvertUtcToLocalTime(const CellRtcTick* pUtc, CellRtcTick* pLocalTime)
 {
     if (!pUtc || !pLocalTime)
         return CELL_EINVAL;
@@ -631,7 +642,7 @@ s32 cellRtcConvertUtcToLocalTime(const CellRtcTick* pUtc, CellRtcTick* pLocalTim
     return CELL_OK;
 }
 
-s32 cellRtcFormatRfc2822(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZoneMinutes)
+RTC_NOSTACKPROTECTOR s32 cellRtcFormatRfc2822(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZoneMinutes)
 {
     if (!pszDateTime || !pTick)
         return CELL_EINVAL;
@@ -677,7 +688,7 @@ s32 cellRtcFormatRfc2822(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZ
     return CELL_OK;
 }
 
-s32 cellRtcFormatRfc3339(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZoneMinutes)
+RTC_NOSTACKPROTECTOR s32 cellRtcFormatRfc3339(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZoneMinutes)
 {
     if (!pszDateTime || !pTick)
         return CELL_EINVAL;
@@ -723,7 +734,7 @@ s32 cellRtcFormatRfc3339(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZ
     return CELL_OK;
 }
 
-s32 cellRtcGetDayOfWeek(s32 year, s32 month, s32 day)
+RTC_NOSTACKPROTECTOR s32 cellRtcGetDayOfWeek(s32 year, s32 month, s32 day)
 {
     int bdow = 0;
     if (blood_hybrid_rtc_get_day_of_week((int)year, (int)month, (int)day, &bdow))
@@ -735,7 +746,7 @@ s32 cellRtcGetDayOfWeek(s32 year, s32 month, s32 day)
     return (y + y/4 - y/100 + y/400 + t[month - 1] + day) % 7;
 }
 
-s32 cellRtcGetDaysInMonth(s32 year, s32 month)
+RTC_NOSTACKPROTECTOR s32 cellRtcGetDaysInMonth(s32 year, s32 month)
 {
     int bdays = 0;
     if (blood_hybrid_rtc_get_days_in_month((int)year, (int)month, &bdays))
@@ -749,7 +760,7 @@ s32 cellRtcGetDaysInMonth(s32 year, s32 month)
     return s_days_in_month[month - 1];
 }
 
-s32 cellRtcSetTick(CellRtcDateTime* pDateTime, const CellRtcTick* pTick)
+RTC_NOSTACKPROTECTOR s32 cellRtcSetTick(CellRtcDateTime* pDateTime, const CellRtcTick* pTick)
 {
     if (!pDateTime || !pTick)
         return CELL_EINVAL;
@@ -773,7 +784,7 @@ s32 cellRtcSetTick(CellRtcDateTime* pDateTime, const CellRtcTick* pTick)
     return CELL_OK;
 }
 
-s32 cellRtcGetTick(const CellRtcDateTime* pDateTime, CellRtcTick* pTick)
+RTC_NOSTACKPROTECTOR s32 cellRtcGetTick(const CellRtcDateTime* pDateTime, CellRtcTick* pTick)
 {
     if (!pDateTime || !pTick)
         return CELL_EINVAL;

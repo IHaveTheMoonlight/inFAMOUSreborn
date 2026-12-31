@@ -31,11 +31,20 @@
 #define HLE_SYS_FORCEINLINE __forceinline
 #define HLE_SYS_COLD
 #define HLE_SYS_ALIGN64     __declspec(align(64))
+#define HLE_SYS_NOSTACKPROTECTOR
 #else
 #define HLE_SYS_NOINLINE    __attribute__((noinline))
 #define HLE_SYS_FORCEINLINE __attribute__((always_inline)) inline
 #define HLE_SYS_COLD        __attribute__((cold))
 #define HLE_SYS_ALIGN64     __attribute__((aligned(64)))
+#ifdef __has_attribute
+#if __has_attribute(no_stack_protector)
+#define HLE_SYS_NOSTACKPROTECTOR __attribute__((no_stack_protector))
+#endif
+#endif
+#ifndef HLE_SYS_NOSTACKPROTECTOR
+#define HLE_SYS_NOSTACKPROTECTOR
+#endif
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -542,21 +551,22 @@ HLE_SYS_NOINLINE static void hle_guest_write_slow(u8* d, const u8* srcbuf, int f
     hle_rsx_watch_span(ea, size);
 }
 
-static inline void hle_guest_copy(void* dst, const void* src, u32 size)
+static HLE_SYS_NOINLINE void* hle_guest_copy(void* dst, const void* src, u32 size)
 {
     const u32 ea_d = (u32)(uintptr_t)dst;
     const u32 ea_s = (u32)(uintptr_t)src;
-    if (__builtin_expect(!ea_d || !ea_s || !size || ea_d == ea_s, 0)) return;
+    if (__builtin_expect(!ea_d || !ea_s || !size || ea_d == ea_s, 0)) return dst;
     u8* const d = vm_base + ea_d;
     const u8* const s = vm_base + ea_s;
     const int any = hle_span_any_reserved(ea_d, size);
     const int do_dep = (size <= 4096u && hle_dep_trace_on());
     if (__builtin_expect(any || do_dep, 0)) {
         hle_guest_write_slow(d, s, 0, ea_d, ea_s, size, do_dep, any);
-        return;
+        return dst;
     }
     hle_copy_raw(d, s, ea_d, ea_s, size);
     hle_rsx_watch_span(ea_d, size);
+    return dst;
 }
 
 void* _sys_memset(void* dst, s32 val, u32 size)
@@ -578,14 +588,12 @@ void* _sys_memset(void* dst, s32 val, u32 size)
 
 void* _sys_memcpy(void* dst, const void* src, u32 size)
 {
-    hle_guest_copy(dst, src, size);
-    return dst;
+    return hle_guest_copy(dst, src, size);
 }
 
 void* _sys_memmove(void* dst, const void* src, u32 size)
 {
-    hle_guest_copy(dst, src, size);
-    return dst;
+    return hle_guest_copy(dst, src, size);
 }
 
 s32 _sys_memcmp(const void* s1, const void* s2, u32 size)
@@ -618,7 +626,7 @@ extern u8* vm_base;  /* for guest-address diagnostics in the boot log */
 
 /* Allocation is shared by explicit creation and the guest's static
  * initializer path. The caller holds s_slot_lock across the guest slot write. */
-static HLE_SYS_NOINLINE s32 lwmutex_register_locked(sys_lwmutex_t_hle* lwmutex,
+HLE_SYS_NOSTACKPROTECTOR static HLE_SYS_NOINLINE s32 lwmutex_register_locked(sys_lwmutex_t_hle* lwmutex,
                                                     const sys_lwmutex_attribute_t* attr)
 {
     u32 idx = s_lwmutex_next;
@@ -670,15 +678,8 @@ static HLE_SYS_NOINLINE s32 lwmutex_register_locked(sys_lwmutex_t_hle* lwmutex,
  * ponytail: reuses the slot lock rather than a per-control one -- the call is
  * rare and only ever contended at start-up. */
 
-s32 sys_ppu_thread_once(u32 once_ctrl_ea, u32 init_opd)
+static HLE_SYS_NOINLINE HLE_SYS_COLD s32 sys_ppu_thread_once_slow(u32 once_ctrl_ea, u32 init_opd)
 {
-    if (!once_ctrl_ea)
-        return (s32)CELL_EINVAL;
-
-    /* Once already completed, the common repeated call needs no lock. */
-    if (__builtin_expect(vm_read32(once_ctrl_ea) != 0, 1))
-        return CELL_OK;
-
     slot_lock();
     const int first = (vm_read32(once_ctrl_ea) == 0);
     if (first)
@@ -693,6 +694,17 @@ s32 sys_ppu_thread_once(u32 once_ctrl_ea, u32 init_opd)
         g_ps3_guest_caller(init_opd, 0, 0, 0, 0, 0, 0, 0, 0);
     }
     return CELL_OK;
+}
+
+s32 sys_ppu_thread_once(u32 once_ctrl_ea, u32 init_opd)
+{
+    if (!once_ctrl_ea)
+        return (s32)CELL_EINVAL;
+
+    /* Once already completed, the common repeated call needs no lock. */
+    if (__builtin_expect(vm_read32(once_ctrl_ea) != 0, 1))
+        return CELL_OK;
+    return sys_ppu_thread_once_slow(once_ctrl_ea, init_opd);
 }
 
 s32 sys_lwmutex_create(sys_lwmutex_t_hle* lwmutex, const sys_lwmutex_attribute_t* attr)
@@ -731,7 +743,7 @@ static HLE_SYS_NOINLINE HLE_SYS_COLD s32 lwmutex_lock_invalid(sys_lwmutex_t_hle*
     return CELL_ESRCH;
 }
 
-static HLE_SYS_NOINLINE HLE_SYS_COLD s32 lwmutex_ensure_registered_slow(sys_lwmutex_t_hle* lwmutex)
+HLE_SYS_NOSTACKPROTECTOR static HLE_SYS_NOINLINE HLE_SYS_COLD s32 lwmutex_ensure_registered_slow(sys_lwmutex_t_hle* lwmutex)
 {
     slot_lock();
     s32 rc = CELL_OK;
@@ -991,7 +1003,7 @@ s32 sys_lwcond_signal_all(sys_lwcond_t_hle* lwcond)
     return CELL_OK;
 }
 
-s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeout)
+HLE_SYS_NOSTACKPROTECTOR s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeout)
 {
     YZ_XLAT(lwcond, sys_lwcond_t_hle*);
     if (__builtin_expect(ps3_log_verbose(), 0))
@@ -1239,9 +1251,8 @@ static void* yz_heap_alloc(u32 size, u32 align)
     return (void*)(uintptr_t)user;        /* guest EA; the flat VM is already backed */
 }
 
-/* Header already validated by the caller. Out-of-line and returning s32 so
- * the free entry points can tail-call it after their inline header decode. */
-static HLE_SYS_NOINLINE s32 yz_heap_free_ready(u32 user, u32 b, u32 off)
+/* Push an already-validated block back onto its size bin. */
+static HLE_SYS_FORCEINLINE void yz_heap_free_body(u32 user, u32 b, u32 off)
 {
     const u32 raw = user - off;
     if (__builtin_expect(heap_dbg_enabled(), 0))
@@ -1251,15 +1262,24 @@ static HLE_SYS_NOINLINE s32 yz_heap_free_ready(u32 user, u32 b, u32 off)
     vm_write32(raw, s_heap_bin[b]);
     s_heap_bin[b] = raw;
     slot_unlock();
+}
+
+/* Validated free used by realloc after it has decoded the header. */
+static HLE_SYS_NOINLINE s32 yz_heap_free_ready(u32 user, u32 b, u32 off)
+{
+    yz_heap_free_body(user, b, off);
     return CELL_OK;
 }
 
-static inline s32 yz_heap_free(u32 user)
+/* Out-of-line so the public free entry points sibling-tail-call it, and so
+ * the header decode is shared instead of duplicated in every wrapper. */
+static HLE_SYS_NOINLINE s32 yz_heap_free(u32 user)
 {
     if (!user || user < YZ_HEAP_BASE || user >= YZ_HEAP_END) return CELL_OK;
     u32 b, off;
     if (!yz_heap_decode_header(user, &b, &off)) return CELL_OK;   /* not ours / corrupt */
-    return yz_heap_free_ready(user, b, off);
+    yz_heap_free_body(user, b, off);
+    return CELL_OK;
 }
 
 void* sys_heap_malloc(sys_heap_t heap, u32 size)

@@ -15,6 +15,7 @@
 /* Guest-memory stores — out-params from the recompiled title are guest VM
  * addresses, not host pointers. */
 extern void vm_write8(uint64_t addr, uint8_t v);
+extern void vm_write16(uint64_t addr, uint16_t v);
 extern void vm_write32(uint64_t addr, uint32_t v);
 extern uint8_t* vm_base;
 
@@ -142,12 +143,8 @@ typedef struct GuestCompletion {
 static GuestCompletion* s_completion_head;
 static GuestCompletion* s_completion_tail;
 
-s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8])
+static inline s32 sysutil_completion_link(GuestCompletion* item)
 {
-    if (!opd) return CELL_OK;
-    GuestCompletion* item = malloc(sizeof(*item));
-    if (!item) return (s32)CELL_ENOMEM;
-    item->next = NULL; item->opd = opd; memcpy(item->args, args, sizeof(item->args));
     COMPLETION_LOCK();
     if (s_completion_tail) s_completion_tail->next = item;
     else s_completion_head = item;
@@ -160,10 +157,25 @@ s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8])
     return CELL_OK;
 }
 
+s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8])
+{
+    if (!opd) return CELL_OK;
+    GuestCompletion* item = malloc(sizeof(*item));
+    if (!item) return (s32)CELL_ENOMEM;
+    item->next = NULL; item->opd = opd; memcpy(item->args, args, sizeof(item->args));
+    return sysutil_completion_link(item);
+}
+
 s32 cellSysutilQueueGuestCallback(u32 opd, u64 arg0, u64 arg1)
 {
-    const u64 args[8] = {arg0, arg1, 0, 0, 0, 0, 0, 0};
-    return cellSysutilQueueGuestCallbackArgs(opd, args);
+    if (!opd) return CELL_OK;
+    GuestCompletion* item = malloc(sizeof(*item));
+    if (!item) return (s32)CELL_ENOMEM;
+    item->next = NULL; item->opd = opd;
+    item->args[0] = arg0; item->args[1] = arg1;
+    item->args[2] = 0; item->args[3] = 0; item->args[4] = 0;
+    item->args[5] = 0; item->args[6] = 0; item->args[7] = 0;
+    return sysutil_completion_link(item);
 }
 
 static SYSUTIL_NOINLINE void drain_guest_completions_slow(void)
@@ -446,13 +458,14 @@ s32 cellSysutilGetSystemParamInt(s32 id, u32 value_ea)
 /* buf_ea is a GUEST address, for the same reason and with the same history as
  * the Int form above: the body always treated it as one, and only the
  * declaration said otherwise. */
-static inline void sysutil_write_param_string(u32 buf_ea, u32 bufsize,
-                                              const char* s, u32 len)
+static SYSUTIL_NOINLINE void sysutil_write_param_string(u32 buf_ea, u32 bufsize,
+                                                        const char* s, u32 len)
 {
     const u32 limit = bufsize - 1u;
     const u32 n = (len < limit) ? len : limit;
     u32 i = 0;
-    /* Coalesce four guest bytes into one big-endian word store. */
+    /* Coalesce four guest bytes into one big-endian word store and the tail
+     * into a big-endian halfword where possible. */
     for (; i + 4u <= n; i += 4u) {
         const uint32_t w = ((uint32_t)(uint8_t)s[i]     << 24) |
                            ((uint32_t)(uint8_t)s[i + 1] << 16) |
@@ -460,7 +473,13 @@ static inline void sysutil_write_param_string(u32 buf_ea, u32 bufsize,
                             (uint32_t)(uint8_t)s[i + 3];
         vm_write32(buf_ea + i, w);
     }
-    for (; i < n; i++)
+    if (i + 2u <= n) {
+        const uint16_t h = (uint16_t)(((uint16_t)(uint8_t)s[i] << 8) |
+                                       (uint16_t)(uint8_t)s[i + 1]);
+        vm_write16(buf_ea + i, h);
+        i += 2u;
+    }
+    if (i < n)
         vm_write8(buf_ea + i, (uint8_t)s[i]);
     vm_write8(buf_ea + n, 0);
 }
@@ -472,12 +491,25 @@ s32 cellSysutilGetSystemParamString(s32 id, u32 buf_ea, u32 bufsize)
 
     switch (id) {
     case CELL_SYSUTIL_SYSTEMPARAM_ID_NICKNAME:
-        sysutil_write_param_string(buf_ea, bufsize, "ps3recomp_user",
-                                   (u32)(sizeof("ps3recomp_user") - 1));
+        if (SYSUTIL_LIKELY(bufsize >= 15u)) {
+            vm_write32(buf_ea + 0u, 0x70733372u);   /* "ps3r" */
+            vm_write32(buf_ea + 4u, 0x65636f6du);   /* "ecom" */
+            vm_write32(buf_ea + 8u, 0x705f7573u);   /* "p_us" */
+            vm_write16(buf_ea + 12u, 0x6572u);      /* "er" */
+            vm_write8(buf_ea + 14u, 0u);
+        } else {
+            sysutil_write_param_string(buf_ea, bufsize, "ps3recomp_user",
+                                       (u32)(sizeof("ps3recomp_user") - 1));
+        }
         break;
     case CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME:
-        sysutil_write_param_string(buf_ea, bufsize, "User",
-                                   (u32)(sizeof("User") - 1));
+        if (SYSUTIL_LIKELY(bufsize >= 5u)) {
+            vm_write32(buf_ea, 0x55736572u);        /* "User" */
+            vm_write8(buf_ea + 4u, 0u);
+        } else {
+            sysutil_write_param_string(buf_ea, bufsize, "User",
+                                       (u32)(sizeof("User") - 1));
+        }
         break;
     default:
         sysutil_log_unknown_param_str(id);

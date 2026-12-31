@@ -21,13 +21,10 @@
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
-#define FSU_NOINLINE __attribute__((noinline))
 #define FSU_COLD __attribute__((cold, noinline))
 #elif defined(_MSC_VER)
-#define FSU_NOINLINE __declspec(noinline)
 #define FSU_COLD __declspec(noinline)
 #else
-#define FSU_NOINLINE
 #define FSU_COLD
 #endif
 
@@ -138,9 +135,10 @@ s32 cellFsUtilWriteFile(const char* path, const void* buf, u64 size, u64* bytesW
     return CELL_OK;
 }
 
-/* Portable fallback copy. Outlined so the Linux regular-file sendfile path
- * does not carry its 64 KiB buffer, stack probe, and canary on every call. */
-static FSU_NOINLINE s32 cellFsUtilCopyFileStdio(const char* srcPath, const char* dstPath)
+/* Portable fallback copy. Outlined and kept out of the hot text section so
+ * the Linux regular-file sendfile path does not carry its 64 KiB buffer,
+ * stack probe, and canary on every call. */
+static FSU_COLD s32 cellFsUtilCopyFileStdio(const char* srcPath, const char* dstPath)
 {
     FILE* src = fopen(srcPath, "rb");
     if (!src) return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;

@@ -589,6 +589,19 @@ priv fn find_nul_byte_sce(data: [u8], start: u64, limit: u64) -> u64 {
     let zero = std.simd.u8x32.splat(0u8)
     let lim = if limit < data.len() { limit } else { data.len() }
     let pos = start
+    while pos + 64u64 <= lim {
+        let c0 = std.simd.u8x32.load(data, pos)
+        let c1 = std.simd.u8x32.load(data, pos + 32u64)
+        let m0 = std.simd.boolx32.bitmask(c0 == zero)
+        let m1 = std.simd.boolx32.bitmask(c1 == zero)
+        if m0 != 0u32 {
+            return pos + std.u32.trailing_zeros(m0).to_u64()
+        }
+        if m1 != 0u32 {
+            return pos + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        pos = pos + 64u64
+    }
     while pos + 32u64 <= lim {
         let chunk = std.simd.u8x32.load(data, pos)
         let m = std.simd.boolx32.bitmask(chunk == zero)
@@ -909,18 +922,40 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
         }
         for i in 0u64..phdrs.len() {
             let ph = phdrs[i]
-            if ph.p_type == PT_LOAD && ph.p_filesz >= 8u64 && (ph.p_flags & PF_X) == 0u32 {
+            if ph.p_type == PT_LOAD && ph.p_filesz >= 8u64 && (ph.p_flags & PF_X) == 0u32 &&
+               ph.p_offset + 8u64 <= data.len() {
+                // Sliding OPD window: carry the previous word into `code` so
+                // each 4-byte step performs one word load instead of two.
                 let off: u64 = 0u64
-                while off + 8u64 <= ph.p_filesz && ph.p_offset + off + 8u64 <= data.len() {
-                    let code = read_u32_e(data, ph.p_offset + off, be)
-                    let toc = read_u32_e(data, ph.p_offset + off + 4u64, be)
-                    if (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) &&
-                       toc != 0u32 && !in_addr_ranges(toc, cr_view) &&
-                       toc.to_u64() >= data_lo && toc.to_u64() < data_hi {
-                        let prev = toc_hist.get_view(toc) ?? 0u32
-                        let _ = toc_hist.put(toc, prev + 1u32)
+                let poff = ph.p_offset
+                let flen = ph.p_filesz
+                let dlen = data.len()
+                if be {
+                    let code = std.bytes.load_u32_be(data, poff)
+                    while off + 8u64 <= flen && poff + off + 8u64 <= dlen {
+                        let toc = std.bytes.load_u32_be(data, poff + off + 4u64)
+                        if (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) &&
+                           toc != 0u32 && !in_addr_ranges(toc, cr_view) &&
+                           toc.to_u64() >= data_lo && toc.to_u64() < data_hi {
+                            let prev = toc_hist.get_view(toc) ?? 0u32
+                            let _ = toc_hist.put(toc, prev + 1u32)
+                        }
+                        code = toc
+                        off = off + 4u64
                     }
-                    off = off + 4u64
+                } else {
+                    let code = std.bytes.load_u32_le(data, poff)
+                    while off + 8u64 <= flen && poff + off + 8u64 <= dlen {
+                        let toc = std.bytes.load_u32_le(data, poff + off + 4u64)
+                        if (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) &&
+                           toc != 0u32 && !in_addr_ranges(toc, cr_view) &&
+                           toc.to_u64() >= data_lo && toc.to_u64() < data_hi {
+                            let prev = toc_hist.get_view(toc) ?? 0u32
+                            let _ = toc_hist.put(toc, prev + 1u32)
+                        }
+                        code = toc
+                        off = off + 4u64
+                    }
                 }
             }
         }
@@ -942,19 +977,40 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
             module_toc = best_t
             for i in 0u64..phdrs.len() {
                 let ph = phdrs[i]
-                if ph.p_type == PT_LOAD && ph.p_filesz >= 8u64 && (ph.p_flags & PF_X) == 0u32 {
+                if ph.p_type == PT_LOAD && ph.p_filesz >= 8u64 && (ph.p_flags & PF_X) == 0u32 &&
+                   ph.p_offset + 8u64 <= data.len() {
                     let off: u64 = 0u64
-                    while off + 8u64 <= ph.p_filesz && ph.p_offset + off + 8u64 <= data.len() {
-                        let code = read_u32_e(data, ph.p_offset + off, be)
-                        let toc = read_u32_e(data, ph.p_offset + off + 4u64, be)
-                        if keep_tocs.contains(toc) && (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) {
-                            opd_entries.push(OpdEntry {
-                                opd_addr: (ph.p_vaddr + off).to_u32(),
-                                func_addr: code,
-                                toc_addr: toc,
-                            })
+                    let poff = ph.p_offset
+                    let flen = ph.p_filesz
+                    let dlen = data.len()
+                    if be {
+                        let code = std.bytes.load_u32_be(data, poff)
+                        while off + 8u64 <= flen && poff + off + 8u64 <= dlen {
+                            let toc = std.bytes.load_u32_be(data, poff + off + 4u64)
+                            if keep_tocs.contains(toc) && (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) {
+                                opd_entries.push(OpdEntry {
+                                    opd_addr: (ph.p_vaddr + off).to_u32(),
+                                    func_addr: code,
+                                    toc_addr: toc,
+                                })
+                            }
+                            code = toc
+                            off = off + 4u64
                         }
-                        off = off + 4u64
+                    } else {
+                        let code = std.bytes.load_u32_le(data, poff)
+                        while off + 8u64 <= flen && poff + off + 8u64 <= dlen {
+                            let toc = std.bytes.load_u32_le(data, poff + off + 4u64)
+                            if keep_tocs.contains(toc) && (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) {
+                                opd_entries.push(OpdEntry {
+                                    opd_addr: (ph.p_vaddr + off).to_u32(),
+                                    func_addr: code,
+                                    toc_addr: toc,
+                                })
+                            }
+                            code = toc
+                            off = off + 4u64
+                        }
                     }
                 }
             }

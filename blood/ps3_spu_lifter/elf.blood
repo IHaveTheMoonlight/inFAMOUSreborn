@@ -116,6 +116,19 @@ priv fn find_nul_byte(data: [u8], start: u64, limit: u64) -> u64 {
     let zero = std.simd.u8x32.splat(0u8)
     let lim = if limit < data.len() { limit } else { data.len() }
     let pos = start
+    while pos + 64u64 <= lim {
+        let c0 = std.simd.u8x32.load(data, pos)
+        let c1 = std.simd.u8x32.load(data, pos + 32u64)
+        let m0 = std.simd.boolx32.bitmask(c0 == zero)
+        let m1 = std.simd.boolx32.bitmask(c1 == zero)
+        if m0 != 0u32 {
+            return pos + std.u32.trailing_zeros(m0).to_u64()
+        }
+        if m1 != 0u32 {
+            return pos + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        pos = pos + 64u64
+    }
     while pos + 32u64 <= lim {
         let chunk = std.simd.u8x32.load(data, pos)
         let m = std.simd.boolx32.bitmask(chunk == zero)

@@ -227,6 +227,26 @@ pub fn native_ppu_scan_basic_blocks(
                 continue
             }
         }
+        if i + 16u64 <= count {
+            let d0 = std.simd.u8x32.load(code_be, off)
+            let d1 = std.simd.u8x32.load(code_be, off + 32u64)
+            let k0 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(d0, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(d0, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(d0, 124u8, 127u8)
+            )
+            let k1 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(d1, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(d1, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(d1, 124u8, 127u8)
+            )
+            if ((k0 | k1) & 0x11111111u32) == 0u32 {
+                i += 16u64
+                off += 64u64
+                last_was_end = false
+                continue
+            }
+        }
         if i + 8u64 <= count {
             let chunk = std.simd.u8x32.load(code_be, off)
             let hit = std.simd.boolx32.bitmask(

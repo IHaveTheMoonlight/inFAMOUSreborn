@@ -290,6 +290,26 @@ pub fn native_spu_scan_superblock_ends(
                 continue
             }
         }
+        if i + 16u32 <= insn_count {
+            let d0 = std.simd.u8x32.load(ls_code_be, off)
+            let d1 = std.simd.u8x32.load(ls_code_be, off + 32u64)
+            let k0 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(d0, 0x20u8, 0x23u8)
+                    | std.simd.u8x32.in_range(d0, 0x30u8, 0x33u8)
+                    | (d0 == zero_v) | (d0 == v25) | (d0 == v28) | (d0 == v35)
+            )
+            let k1 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(d1, 0x20u8, 0x23u8)
+                    | std.simd.u8x32.in_range(d1, 0x30u8, 0x33u8)
+                    | (d1 == zero_v) | (d1 == v25) | (d1 == v28) | (d1 == v35)
+            )
+            if ((k0 | k1) & 0x11111111u32) == 0u32 {
+                i += 16u32
+                off += 64u64
+                pc += 64u32
+                continue
+            }
+        }
         if i + 8u32 <= insn_count {
             let chunk = std.simd.u8x32.load(ls_code_be, off)
             let hit = std.simd.boolx32.bitmask(

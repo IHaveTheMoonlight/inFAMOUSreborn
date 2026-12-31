@@ -51,6 +51,25 @@ priv fn spu_ra_fast_touch_interval(
     }
 }
 
+// Record one packed [def, use0, use1, use2] tuple into the live intervals.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn spu_ra_fast_touch_insn(
+    mut start128: [i32],
+    mut end128: [i32],
+    d: u8,
+    u0: u8,
+    u1: u8,
+    u2: u8,
+    pc_i32: i32,
+) {
+    spu_ra_fast_touch_interval(mut start128, mut end128, d, pc_i32)
+    spu_ra_fast_touch_interval(mut start128, mut end128, u0, pc_i32)
+    spu_ra_fast_touch_interval(mut start128, mut end128, u1, pc_i32)
+    spu_ra_fast_touch_interval(mut start128, mut end128, u2, pc_i32)
+}
+
 // Test bit `reg` (0..=127) in a two-word 128-bit register mask.
 @inline(always)
 @overflow(wrap)
@@ -136,6 +155,20 @@ pub fn native_spu_live_intervals_build(
     }
 
     let pc: u32 = 0u32
+    while pc + 8u32 <= insn_count {
+        // One 256-bit load covers eight packed 4-byte register tuples.
+        let t = std.simd.u8x32.to_array(std.simd.u8x32.load(insns4, pc.to_u64() * 4u64))
+        let pc_i32 = pc.to_i32()
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, t[0], t[1], t[2], t[3], pc_i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, t[4], t[5], t[6], t[7], pc_i32 + 1i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, t[8], t[9], t[10], t[11], pc_i32 + 2i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, t[12], t[13], t[14], t[15], pc_i32 + 3i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, t[16], t[17], t[18], t[19], pc_i32 + 4i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, t[20], t[21], t[22], t[23], pc_i32 + 5i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, t[24], t[25], t[26], t[27], pc_i32 + 6i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, t[28], t[29], t[30], t[31], pc_i32 + 7i32)
+        pc += 8u32
+    }
     while pc < insn_count {
         let base = pc.to_u64() * 4u64
         let pc_i32 = pc.to_i32()
@@ -144,22 +177,23 @@ pub fn native_spu_live_intervals_build(
         let u0 = ((tuple >> 8u32) & 0xFFu32).to_u8()
         let u1 = ((tuple >> 16u32) & 0xFFu32).to_u8()
         let u2 = ((tuple >> 24u32) & 0xFFu32).to_u8()
-        spu_ra_fast_touch_interval(mut out_start128, mut out_end128, d, pc_i32)
-        spu_ra_fast_touch_interval(mut out_start128, mut out_end128, u0, pc_i32)
-        spu_ra_fast_touch_interval(mut out_start128, mut out_end128, u1, pc_i32)
-        spu_ra_fast_touch_interval(mut out_start128, mut out_end128, u2, pc_i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, d, u0, u1, u2, pc_i32)
         pc += 1u32
     }
 
+    // Count active intervals with 8-lane signed comparisons and popcount.
+    let zero_i32x8 = std.simd.i32x8.splat(0i32)
     let active: i32 = 0i32
     let i: u32 = 0u32
-    while i + 4u32 <= SPU_RA_FAST_REG_COUNT {
+    while i + 32u32 <= SPU_RA_FAST_REG_COUNT {
         let base = i.to_u64()
-        if out_start128[base] >= 0i32 { active += 1i32 }
-        if out_start128[base + 1u64] >= 0i32 { active += 1i32 }
-        if out_start128[base + 2u64] >= 0i32 { active += 1i32 }
-        if out_start128[base + 3u64] >= 0i32 { active += 1i32 }
-        i += 4u32
+        let m0 = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(out_start128, base) >= zero_i32x8)
+        let m1 = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(out_start128, base + 8u64) >= zero_i32x8)
+        let m2 = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(out_start128, base + 16u64) >= zero_i32x8)
+        let m3 = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(out_start128, base + 24u64) >= zero_i32x8)
+        active += (std.u32.popcount(m0) + std.u32.popcount(m1)
+            + std.u32.popcount(m2) + std.u32.popcount(m3)).to_i32()
+        i += 32u32
     }
     while i < SPU_RA_FAST_REG_COUNT {
         if out_start128[i.to_u64()] >= 0i32 {

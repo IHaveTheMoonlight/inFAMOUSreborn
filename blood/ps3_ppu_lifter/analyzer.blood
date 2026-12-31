@@ -115,6 +115,40 @@ priv fn abs_simm(s: i32) -> u32 {
     if s < 0i32 { (0i64 - s.to_i64()).to_u32() } else { s.to_u32() }
 }
 
+// Unpack eight big-endian / little-endian instruction words from one 32-byte
+// portable SIMD load without any host-endian assumptions.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn unpack_ppu_words_be(b: [u8; 32]) -> [u32; 8] {
+    [
+        (b[0u64].to_u32() << 24u32) | (b[1u64].to_u32() << 16u32) | (b[2u64].to_u32() << 8u32) | b[3u64].to_u32(),
+        (b[4u64].to_u32() << 24u32) | (b[5u64].to_u32() << 16u32) | (b[6u64].to_u32() << 8u32) | b[7u64].to_u32(),
+        (b[8u64].to_u32() << 24u32) | (b[9u64].to_u32() << 16u32) | (b[10u64].to_u32() << 8u32) | b[11u64].to_u32(),
+        (b[12u64].to_u32() << 24u32) | (b[13u64].to_u32() << 16u32) | (b[14u64].to_u32() << 8u32) | b[15u64].to_u32(),
+        (b[16u64].to_u32() << 24u32) | (b[17u64].to_u32() << 16u32) | (b[18u64].to_u32() << 8u32) | b[19u64].to_u32(),
+        (b[20u64].to_u32() << 24u32) | (b[21u64].to_u32() << 16u32) | (b[22u64].to_u32() << 8u32) | b[23u64].to_u32(),
+        (b[24u64].to_u32() << 24u32) | (b[25u64].to_u32() << 16u32) | (b[26u64].to_u32() << 8u32) | b[27u64].to_u32(),
+        (b[28u64].to_u32() << 24u32) | (b[29u64].to_u32() << 16u32) | (b[30u64].to_u32() << 8u32) | b[31u64].to_u32(),
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn unpack_ppu_words_le(b: [u8; 32]) -> [u32; 8] {
+    [
+        b[0u64].to_u32() | (b[1u64].to_u32() << 8u32) | (b[2u64].to_u32() << 16u32) | (b[3u64].to_u32() << 24u32),
+        b[4u64].to_u32() | (b[5u64].to_u32() << 8u32) | (b[6u64].to_u32() << 16u32) | (b[7u64].to_u32() << 24u32),
+        b[8u64].to_u32() | (b[9u64].to_u32() << 8u32) | (b[10u64].to_u32() << 16u32) | (b[11u64].to_u32() << 24u32),
+        b[12u64].to_u32() | (b[13u64].to_u32() << 8u32) | (b[14u64].to_u32() << 16u32) | (b[15u64].to_u32() << 24u32),
+        b[16u64].to_u32() | (b[17u64].to_u32() << 8u32) | (b[18u64].to_u32() << 16u32) | (b[19u64].to_u32() << 24u32),
+        b[20u64].to_u32() | (b[21u64].to_u32() << 8u32) | (b[22u64].to_u32() << 16u32) | (b[23u64].to_u32() << 24u32),
+        b[24u64].to_u32() | (b[25u64].to_u32() << 8u32) | (b[26u64].to_u32() << 16u32) | (b[27u64].to_u32() << 24u32),
+        b[28u64].to_u32() | (b[29u64].to_u32() << 8u32) | (b[30u64].to_u32() << 16u32) | (b[31u64].to_u32() << 24u32),
+    ]
+}
+
 // ============================================================================
 // Import Stub Discovery
 // Matches:
@@ -389,6 +423,7 @@ priv fn resolve_reg_addr_backward(
     .None
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn score_table_distance(bctr_addr: u32, targets: [u32]) -> u64 {
@@ -762,17 +797,52 @@ pub fn analyze_elf_functions(elf_bytes: [u8]) -> Result<ElfAnalysis, str> {
             let safe_words = if words < avail_words { words } else { avail_words }
             let fo = off_start
             let addr = base
+            let wi: u64 = 0u64
             if be {
-                for _wi in 0u64..safe_words {
+                while wi + 8u64 <= safe_words {
+                    let words = unpack_ppu_words_be(
+                        std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, fo))
+                    )
+                    all_insns.push(decode_ppu_fast(words[0], addr))
+                    all_insns.push(decode_ppu_fast(words[1], addr + 4u32))
+                    all_insns.push(decode_ppu_fast(words[2], addr + 8u32))
+                    all_insns.push(decode_ppu_fast(words[3], addr + 12u32))
+                    all_insns.push(decode_ppu_fast(words[4], addr + 16u32))
+                    all_insns.push(decode_ppu_fast(words[5], addr + 20u32))
+                    all_insns.push(decode_ppu_fast(words[6], addr + 24u32))
+                    all_insns.push(decode_ppu_fast(words[7], addr + 28u32))
+                    wi += 8u64
+                    fo = fo + 32u64
+                    addr = addr + 32u32
+                }
+                while wi < safe_words {
                     let raw = std.bytes.load_u32_be(elf_bytes, fo)
                     all_insns.push(decode_ppu_fast(raw, addr))
+                    wi += 1u64
                     fo = fo + 4u64
                     addr = addr + 4u32
                 }
             } else {
-                for _wi in 0u64..safe_words {
+                while wi + 8u64 <= safe_words {
+                    let words = unpack_ppu_words_le(
+                        std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, fo))
+                    )
+                    all_insns.push(decode_ppu_fast(words[0], addr))
+                    all_insns.push(decode_ppu_fast(words[1], addr + 4u32))
+                    all_insns.push(decode_ppu_fast(words[2], addr + 8u32))
+                    all_insns.push(decode_ppu_fast(words[3], addr + 12u32))
+                    all_insns.push(decode_ppu_fast(words[4], addr + 16u32))
+                    all_insns.push(decode_ppu_fast(words[5], addr + 20u32))
+                    all_insns.push(decode_ppu_fast(words[6], addr + 24u32))
+                    all_insns.push(decode_ppu_fast(words[7], addr + 28u32))
+                    wi += 8u64
+                    fo = fo + 32u64
+                    addr = addr + 32u32
+                }
+                while wi < safe_words {
                     let raw = std.bytes.load_u32_le(elf_bytes, fo)
                     all_insns.push(decode_ppu_fast(raw, addr))
+                    wi += 1u64
                     fo = fo + 4u64
                     addr = addr + 4u32
                 }

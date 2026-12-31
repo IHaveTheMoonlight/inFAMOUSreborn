@@ -88,6 +88,11 @@
  *   - 9450/5DE8/63D8: contiguous stack GPR saves use paired reversed 32B AVX2
  *     load/bswap/store (exact wrap fallback to two masked 16B stores).
  *
+ * Pass-7 tuning (bit-exact):
+ *   - 63D8: hoist the contiguous stack-pair wrap test out of all 15 pair saves
+ *     (one base check + unchecked fast pair stores, cold wrap fallback).
+ *   - 10000: AVX2 paired 32B byte-swapped stores for the four outcome rows.
+ *
  * 100% cross-vendor portable (SSE4.1 + FMA3, optional AVX2 DMA copy via
  * spu_nk_dma_copy: AMD, Intel, NVIDIA/any x86-64).
  * 100.000% bit-exact with lifted eDF40 under live SPU MXCSR (FZ+DAZ+RTZ).
@@ -397,28 +402,41 @@ static inline __attribute__((always_inline)) void ed_ld_rows4_pairs(
 }
 #endif
 
+/* Unchecked adjacent GPR pair store: caller guarantees both LS quadwords are
+ * contiguous 16B-aligned in-bounds lines (dst[0..31]). The AVX2 form loads the
+ * reversed pair in one 32B load, byte-swaps both lanes together and writes one
+ * 32B store; SSE4.1 uses two 16B byte-swapped stores without re-masking. */
+static inline __attribute__((always_inline)) void ed_st_gpr_pair_ls_fast(
+    uint8_t* dst, const spu_context* ctx, uint32_t r)
+{
+#if defined(__AVX2__)
+    const __m256i v = _mm256_loadu_si256(
+        (const __m256i*)(const void*)ctx->gpr[r]._u8);
+    const __m256i sw = _mm256_permute2x128_si256(v, v, 0x01);
+    _mm256_storeu_si256((__m256i*)(void*)dst,
+        _mm256_shuffle_epi8(sw, ed_bswap_mask256()));
+#else
+    const __m128i bs = ed_bswap_mask();
+    const __m128i hi = _mm_loadu_si128((const __m128i*)(const void*)ctx->gpr[r + 1u]._u8);
+    const __m128i lo = _mm_loadu_si128((const __m128i*)(const void*)ctx->gpr[r]._u8);
+    _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(hi, bs));
+    _mm_storeu_si128((__m128i*)(void*)(dst + 16u), _mm_shuffle_epi8(lo, bs));
+#endif
+}
+
 /* Store an adjacent GPR pair (gpr[r+1], gpr[r]) into two consecutive LS
  * quadwords at addr_lo and addr_lo+16. The fast path loads the reversed pair
  * in one 32B load, byte-swaps both lanes together and writes one 32B store. */
 static inline __attribute__((always_inline)) void ed_st_gpr_pair_ls(
     uint8_t* ls, uint32_t addr_lo, const spu_context* ctx, uint32_t r)
 {
-#if defined(__AVX2__)
     const uint32_t a0 = addr_lo & 0x3FFF0u;
     if (__builtin_expect(a0 <= SPU_LS_SIZE - 32u, 1)) {
-        const __m256i v = _mm256_loadu_si256(
-            (const __m256i*)(const void*)ctx->gpr[r]._u8);
-        const __m256i sw = _mm256_permute2x128_si256(v, v, 0x01);
-        _mm256_storeu_si256((__m256i*)(void*)(ls + a0),
-            _mm256_shuffle_epi8(sw, ed_bswap_mask256()));
+        ed_st_gpr_pair_ls_fast(ls + a0, ctx, r);
         return;
     }
     ed_st_ls128(ls, addr_lo, _mm_loadu_si128((const __m128i*)(const void*)ctx->gpr[r + 1u]._u8));
     ed_st_ls128(ls, addr_lo + 16u, _mm_loadu_si128((const __m128i*)(const void*)ctx->gpr[r]._u8));
-#else
-    ed_st_ls128(ls, addr_lo, _mm_loadu_si128((const __m128i*)(const void*)ctx->gpr[r + 1u]._u8));
-    ed_st_ls128(ls, addr_lo + 16u, _mm_loadu_si128((const __m128i*)(const void*)ctx->gpr[r]._u8));
-#endif
 }
 
 /* Store two adjacent quadword GPRs. Clang folds the pair into one 32-byte store
@@ -644,6 +662,18 @@ static inline __attribute__((always_inline)) __m128 ed_f4_ld(const uint8_t* ls, 
 static inline __attribute__((always_inline)) void ed_f4_st(uint8_t* ls, uint32_t addr, __m128 v) {
     ed_st_u32x4(ls, addr, _mm_castps_si128(v));
 }
+
+#if defined(__AVX2__)
+/* Store two adjacent 16B-aligned LS rows with one 32B byte-swapped store. */
+static inline __attribute__((always_inline)) void ed_f4_st_pair(
+    uint8_t* dst, __m128 a, __m128 b)
+{
+    const __m256i v = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_castps_si128(a)), _mm_castps_si128(b), 1);
+    _mm256_storeu_si256((__m256i*)(void*)dst,
+        _mm256_shuffle_epi8(v, ed_bswap_mask256()));
+}
+#endif
 
 static inline __attribute__((always_inline)) int ed_dma_ea_ok(uint32_t ea, uint32_t size) {
     return (uint32_t)(ea - 0x10000u) <= (0xFFFF0000u - size) && (ea >> 28) != 0xCu;
@@ -1698,10 +1728,15 @@ static inline __attribute__((always_inline)) int ed_10000_body_ex(
         spu__xfq(ed_f4_ld(ls, (r84 + 0xB0u) & 0x3FFF0u)));
     const __m128 r44 = _mm_blend_ps(r45, _mm_set1_ps(1.0f), 0x8);
 
+#if defined(__AVX2__)
+    ed_f4_st_pair(ls + r1 + 0x240u, r70, r80);
+    ed_f4_st_pair(ls + r1 + 0x260u, r52, r44);
+#else
     ed_f4_st(ls, r1 + 0x240u, r70);
     ed_f4_st(ls, r1 + 0x250u, r80);
     ed_f4_st(ls, r1 + 0x260u, r52);
     ed_f4_st(ls, r1 + 0x270u, r44);
+#endif
 
     ed_st_gpr2i(ctx, 2, _mm_setr_epi32(-1, -1, -1, 0), _mm_castps_si128(r3));
     ctx->gpr[93] = spu__vo(_mm_shuffle_epi32(c0i, _MM_SHUFFLE(1, 0, 3, 2))); /* rotqbyi(c0, 8) */
@@ -2893,6 +2928,27 @@ static inline int spu_nk_eDF40_5DE8(spu_context* ctx) {
     return 3;
 }
 
+/* Rare wrap-around fallback for 63D8's 15 contiguous stack GPR-pair saves. */
+static __attribute__((noinline, cold)) void ed_63d8_save_pairs_wrap(
+    uint8_t* ls, const spu_context* ctx, uint32_t r1)
+{
+    ed_st_gpr_pair_ls(ls, r1 - 0x1F0u, ctx, 109u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x1D0u, ctx, 107u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x1B0u, ctx, 105u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x190u, ctx, 103u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x170u, ctx, 101u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x150u, ctx,  99u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x130u, ctx,  97u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x110u, ctx,  95u);
+    ed_st_gpr_pair_ls(ls, r1 - 0xF0u,  ctx,  93u);
+    ed_st_gpr_pair_ls(ls, r1 - 0xD0u,  ctx,  91u);
+    ed_st_gpr_pair_ls(ls, r1 - 0xB0u,  ctx,  89u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x90u,  ctx,  87u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x70u,  ctx,  85u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x50u,  ctx,  83u);
+    ed_st_gpr_pair_ls(ls, r1 - 0x20u,  ctx,  80u);
+}
+
 /* ============================================================================
  * Kernel 11: eDF40::000063D8 -> 0000661C / 00006510
  *   Saves 33 stack quadwords, loads 3 unaligned words around r3+348/360/0x160,
@@ -2917,22 +2973,30 @@ static inline int spu_nk_eDF40_63D8(spu_context* ctx) {
     const __m128i r2 = _mm_cmpgt_epi32(r15, _mm_setzero_si128());
 
     /* Remaining 32 stack saves (all after the r3-based reads). The contiguous
-     * gpr descents are written as paired reversed 32B AVX2 loads/stores. */
-    ed_st_gpr_pair_ls(ls, r1 - 0x1F0u, ctx, 109u); /* 110,109 */
-    ed_st_gpr_pair_ls(ls, r1 - 0x1D0u, ctx, 107u); /* 108,107 */
-    ed_st_gpr_pair_ls(ls, r1 - 0x1B0u, ctx, 105u); /* 106,105 */
-    ed_st_gpr_pair_ls(ls, r1 - 0x190u, ctx, 103u); /* 104,103 */
-    ed_st_gpr_pair_ls(ls, r1 - 0x170u, ctx, 101u); /* 102,101 */
-    ed_st_gpr_pair_ls(ls, r1 - 0x150u, ctx,  99u); /* 100,99  */
-    ed_st_gpr_pair_ls(ls, r1 - 0x130u, ctx,  97u); /* 98,97   */
-    ed_st_gpr_pair_ls(ls, r1 - 0x110u, ctx,  95u); /* 96,95   */
-    ed_st_gpr_pair_ls(ls, r1 - 0xF0u,  ctx,  93u); /* 94,93   */
-    ed_st_gpr_pair_ls(ls, r1 - 0xD0u,  ctx,  91u); /* 92,91   */
-    ed_st_gpr_pair_ls(ls, r1 - 0xB0u,  ctx,  89u); /* 90,89   */
-    ed_st_gpr_pair_ls(ls, r1 - 0x90u,  ctx,  87u); /* 88,87   */
-    ed_st_gpr_pair_ls(ls, r1 - 0x70u,  ctx,  85u); /* 86,85   */
-    ed_st_gpr_pair_ls(ls, r1 - 0x50u,  ctx,  83u); /* 84,83   */
-    ed_st_gpr_pair_ls(ls, r1 - 0x20u,  ctx,  80u); /* 81,80   */
+     * gpr descents are written as paired reversed 32B AVX2 loads/stores. All
+     * 15 pair slots are contiguous in [sb-0x1F0, sb), so one base check hoists
+     * the individually-masked wrap test out of every pair save. */
+    const uint32_t sb = r1 & 0x3FFF0u;
+    if (__builtin_expect(sb >= 0x1F0u, 1)) {
+        uint8_t* sp = ls + (sb - 0x1F0u);
+        ed_st_gpr_pair_ls_fast(sp + 0x000u, ctx, 109u); /* 110,109 */
+        ed_st_gpr_pair_ls_fast(sp + 0x020u, ctx, 107u); /* 108,107 */
+        ed_st_gpr_pair_ls_fast(sp + 0x040u, ctx, 105u); /* 106,105 */
+        ed_st_gpr_pair_ls_fast(sp + 0x060u, ctx, 103u); /* 104,103 */
+        ed_st_gpr_pair_ls_fast(sp + 0x080u, ctx, 101u); /* 102,101 */
+        ed_st_gpr_pair_ls_fast(sp + 0x0A0u, ctx,  99u); /* 100,99  */
+        ed_st_gpr_pair_ls_fast(sp + 0x0C0u, ctx,  97u); /* 98,97   */
+        ed_st_gpr_pair_ls_fast(sp + 0x0E0u, ctx,  95u); /* 96,95   */
+        ed_st_gpr_pair_ls_fast(sp + 0x100u, ctx,  93u); /* 94,93   */
+        ed_st_gpr_pair_ls_fast(sp + 0x120u, ctx,  91u); /* 92,91   */
+        ed_st_gpr_pair_ls_fast(sp + 0x140u, ctx,  89u); /* 90,89   */
+        ed_st_gpr_pair_ls_fast(sp + 0x160u, ctx,  87u); /* 88,87   */
+        ed_st_gpr_pair_ls_fast(sp + 0x180u, ctx,  85u); /* 86,85   */
+        ed_st_gpr_pair_ls_fast(sp + 0x1A0u, ctx,  83u); /* 84,83   */
+        ed_st_gpr_pair_ls_fast(sp + 0x1D0u, ctx,  80u); /* 81,80   */
+    } else {
+        ed_63d8_save_pairs_wrap(ls, ctx, r1);
+    }
     ed_st_ls128(ls, r1 + 0x10u,  spu__vi(ctx->gpr[0]));
     ed_st_ls128(ls, r1 - 0x300u, r1_in);
 

@@ -60,6 +60,10 @@
  *   an explicit raw 32-bit load so GCC no longer emits a __memcpy_chk call and
  *   spills all live matrix XMM registers around it.
  *
+ * Pass-7 tuning (bit-exact):
+ *   Replace movemask+test on the hot frustum-plane and finite-matrix any-lane
+ *   predicates with SSE4.1 ptest tests (identical predicate, fewer uops).
+ *
  * Preserves the exact 1-slot double-buffer prefetch visitation order and exact SPU
  * floating-point / rounding semantics (bit-exact under FZ+DAZ+RTZ, RN, RU, and RD).
  */
@@ -218,8 +222,8 @@ static inline __attribute__((always_inline)) uint8_t e3_mat_is_finite(
     (void)k;
     const __m128i thr = _mm_set1_epi32(0x6BFFFFFF);
 #endif
-    return ((_mm_movemask_ps(_mm_castsi128_ps(
-        _mm_cmpgt_epi32(mhi, thr))) & 7) == 0) ? 1u : 0u;
+    const __m128i gt = _mm_cmpgt_epi32(mhi, thr);
+    return _mm_testz_si128(gt, _mm_setr_epi32(-1, -1, -1, 0)) ? 1u : 0u;
 }
 
 static inline __attribute__((always_inline)) int e3_unpack_xform_qaabb(
@@ -513,6 +517,12 @@ static __attribute__((noinline, cold)) int e3_test_bsp_deep_unordered(
     return e3_test_bsp_deep_body(ls, node, stk0, sp0, bmin, bmax, 0);
 }
 
+/* Any lane of (a > b) true: ptest avoids movemask + test on the funnel/plane path. */
+static inline __attribute__((always_inline)) int e3_gt_any(__m128 a, __m128 b) {
+    const __m128i c = _mm_castps_si128(_mm_cmpgt_ps(a, b));
+    return !_mm_testz_si128(c, c);
+}
+
 /* Outlined unordered (!ordered) frustum + BSP root test so the hot case 1 / case 2
  * fast path is strictly branch-free ordered blendvps. */
 static __attribute__((noinline, cold)) int e3_test_frustum_bsp_unordered(
@@ -529,7 +539,7 @@ static __attribute__((noinline, cold)) int e3_test_frustum_bsp_unordered(
     const __m128 hy = _mm_max_ps(_mm_mul_ps(wc->fp_y, bmin_y), _mm_mul_ps(wc->fp_y, bmax_y));
     const __m128 hz = _mm_max_ps(_mm_mul_ps(wc->fp_z, bmin_z), _mm_mul_ps(wc->fp_z, bmax_z));
     const __m128 fmax_dot = _mm_add_ps(_mm_add_ps(hx, hy), hz);
-    if (_mm_movemask_ps(_mm_cmpgt_ps(wc->fp_d, fmax_dot)) != 0) return 0;
+    if (e3_gt_any(wc->fp_d, fmax_dot)) return 0;
     if (!wc->bsp_aligned) return e3_test_bsp_unaligned(ls, wc->bsp_entry, bmin, bmax);
     return e3_test_bsp_deep_unordered(ls, wc->bsp_entry, 0u, 0u, bmin, bmax);
 }
@@ -555,7 +565,7 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
     const __m128 hz = _mm_mul_ps(wc->fp_z, _mm_blendv_ps(
         _mm_shuffle_ps(bmax, bmax, 0xAA), _mm_shuffle_ps(bmin, bmin, 0xAA), wc->fp_z));
     const __m128 fmax_dot = _mm_add_ps(_mm_add_ps(hx, hy), hz);
-    if (_mm_movemask_ps(_mm_cmpgt_ps(wc->fp_d, fmax_dot)) != 0) return 0;
+    if (e3_gt_any(wc->fp_d, fmax_dot)) return 0;
 
     if (__builtin_expect(!wc->bsp_aligned, 0)) {
         return e3_test_bsp_unaligned(ls, wc->bsp_entry, bmin, bmax);

@@ -1032,8 +1032,8 @@ static FONT_NOINLINE void font_metrics_store(CellFontGlyphMetrics* guest_ea,
 #endif
 }
 
-static void font_surface_load(CellFontRenderSurface* h,
-                              const CellFontRenderSurface* guest_ea)
+static FONT_ALWAYS_INLINE void font_surface_load(CellFontRenderSurface* h,
+                             const CellFontRenderSurface* guest_ea)
 {
     u32 ea = FONT_EA(guest_ea);
     if (!ea) {
@@ -1044,14 +1044,19 @@ static void font_surface_load(CellFontRenderSurface* h,
         h->height = 0;
         return;
     }
-    u32 raw[5];
-    vm_memcpy_from(raw, ea, sizeof(raw));
-    u32 buf = ps3_bswap32(raw[0]);
+    const u8* src = vm_ptr8(ea);
+    u32 w0, w1, w2, w3, w4;
+    memcpy(&w0, src, 4u);
+    memcpy(&w1, src + 4u, 4u);
+    memcpy(&w2, src + 8u, 4u);
+    memcpy(&w3, src + 12u, 4u);
+    memcpy(&w4, src + 16u, 4u);
+    u32 buf = ps3_bswap32(w0);
     h->buffer        = buf ? (u8*)(vm_base + buf) : NULL;
-    h->widthByte     = (s32)ps3_bswap32(raw[1]);
-    h->pixelSizeByte = (s32)ps3_bswap32(raw[2]);
-    h->width         = (s32)ps3_bswap32(raw[3]);
-    h->height        = (s32)ps3_bswap32(raw[4]);
+    h->widthByte     = (s32)ps3_bswap32(w1);
+    h->pixelSizeByte = (s32)ps3_bswap32(w2);
+    h->width         = (s32)ps3_bswap32(w3);
+    h->height        = (s32)ps3_bswap32(w4);
 }
 
 /* buffer is left as the title set it -- we render into the surface, never
@@ -1436,9 +1441,11 @@ static FONT_NOINLINE void font_metrics_for_slot_slow(
     metrics->v_advance   = slot->scale_y;
 }
 
-/* Fills a HOST metrics struct (and optionally returns the resolved glyph index). */
-static FONT_NOINLINE void font_metrics_for_slot(FontSlot* slot, u32 code,
-                                  CellFontGlyphMetrics* metrics, int* out_glyph)
+/* Resolves metrics for a glyph and optionally reports the glyph index.
+ * Cache hits return a pointer straight into the cache entry so callers do
+ * not copy the 32-byte struct twice; misses fill the caller's scratch. */
+static FONT_NOINLINE const CellFontGlyphMetrics* font_metrics_get(
+    FontSlot* slot, u32 code, CellFontGlyphMetrics* scratch, int* out_glyph)
 {
 #if FONT_HAS_STB
     if (FONT_LIKELY(slot->stb_valid)) {
@@ -1447,20 +1454,18 @@ static FONT_NOINLINE void font_metrics_for_slot(FontSlot* slot, u32 code,
             u32 scale_bits = slot->stb_scale_bits;
             FontMetricsEntry* me =
                 &cache->metrics[font_hash_code_scale(code, scale_bits)];
+            /* Missing glyphs fall through to the slow path: their h_advance
+             * depends on scale_x, which is not part of the cache key. */
             if (FONT_LIKELY(me->valid && me->code == code &&
-                            me->scale_bits == scale_bits)) {
-                *metrics = me->metrics;
-                /* Missing glyphs depend on scale_x, which is not part of the
-                 * cache key; all other fields are cached zeros. */
-                if (PPU_MEM_UNLIKELY(me->glyph == 0))
-                    metrics->h_advance = slot->scale_x * 0.5f;
+                            me->scale_bits == scale_bits && me->glyph != 0)) {
                 if (out_glyph) *out_glyph = me->glyph;
-                return;
+                return &me->metrics;
             }
         }
     }
 #endif
-    font_metrics_for_slot_slow(slot, code, metrics, out_glyph);
+    font_metrics_for_slot_slow(slot, code, scratch, out_glyph);
+    return scratch;
 }
 
 /* Vertical metrics are the horizontal block with the bearing/advance pairs
@@ -1485,12 +1490,12 @@ static FONT_NOINLINE void font_metrics_store_vertical(
 static FONT_NOINLINE s32 font_metrics_get_guest_slow(
     FontSlot* slot, u32 code, CellFontGlyphMetrics* metrics, int vertical)
 {
-    CellFontGlyphMetrics h;
-    font_metrics_for_slot(slot, code, &h, NULL);
+    CellFontGlyphMetrics scratch;
+    const CellFontGlyphMetrics* h = font_metrics_get(slot, code, &scratch, NULL);
     if (vertical)
-        font_metrics_store_vertical(metrics, &h);
+        font_metrics_store_vertical(metrics, h);
     else
-        font_metrics_store(metrics, &h);
+        font_metrics_store(metrics, h);
     return CELL_OK;
 }
 
@@ -1625,10 +1630,11 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
     FontSlot* slot = font_get_slot(font);
     if (!slot) return CELL_FONT_ERROR_INVALID_PARAMETER;
 
-    CellFontGlyphMetrics hm;
+    CellFontGlyphMetrics hm_scratch;
     int glyph = 0;
-    font_metrics_for_slot(slot, code, &hm, &glyph);
-    if (metrics) font_metrics_store(metrics, &hm);
+    const CellFontGlyphMetrics* hm =
+        font_metrics_get(slot, code, &hm_scratch, &glyph);
+    if (metrics) font_metrics_store(metrics, hm);
 
     CellFontRenderSurface hs;
     font_surface_load(&hs, surface);
@@ -1640,8 +1646,8 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
 
         const u8* bitmap = NULL;
         u8* owned_bitmap = NULL;
-        int bw = (int)hm.width;
-        int bh = (int)hm.height;
+        int bw = (int)hm->width;
+        int bh = (int)hm->height;
         u32 scale_bits = slot->stb_scale_bits;
         FontCache* cache = slot->cache;
 
@@ -1664,8 +1670,8 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
         }
 
         /* Hoist full X/Y clip bounds out of the inner blit loop. */
-        int dx = (int)(x + hm.h_bearing_x);
-        int dy = (int)(y - hm.h_bearing_y);
+        int dx = (int)(x + hm->h_bearing_x);
+        int dy = (int)(y - hm->h_bearing_y);
         int row0 = (dy < 0) ? -dy : 0;
         int row1 = (dy + bh > hs.height) ? (hs.height - dy) : bh;
         int col0 = (dx < 0) ? -dx : 0;
@@ -1714,8 +1720,8 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
 done:
 #endif
     if (image) {
-        font_image_store(image, (s32)hm.width, 1,
-                         (s32)hm.width, (s32)hm.height);
+        font_image_store(image, (s32)hm->width, 1,
+                         (s32)hm->width, (s32)hm->height);
     }
 
     return CELL_OK;

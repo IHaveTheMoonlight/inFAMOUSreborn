@@ -365,17 +365,20 @@ static void ft_font_clear(CellFontFT* font)
 /* Internal state */
 
 #define MAX_FT_FONTS 16
+#define FT_FONT_PATH_MAX 256
 
+/* Keep the hot metadata compact; paths live in a separate cold table so
+ * per-glyph slot lookups stay inside a few cache lines. */
 typedef struct {
     int in_use;
     float size;
     /* We don't have actual FreeType, so we store enough to return metrics */
     int from_file;
-    char path[256];
 } FTFontSlot;
 
 static int s_initialized = 0;
 static FTFontSlot s_fonts[MAX_FT_FONTS];
+static char s_font_paths[MAX_FT_FONTS][FT_FONT_PATH_MAX];
 
 /* API */
 
@@ -388,7 +391,7 @@ s32 cellFontFTInit(const CellFontFTConfig* config, CellFontFTLibrary* lib)
     if (s_initialized)
         return (s32)CELL_FONTFT_ERROR_ALREADY_INITIALIZED;
 
-    memset(s_fonts, 0, sizeof(s_fonts));
+    /* Slot metadata is already zero: static init or cellFontFTEnd()'s clear. */
     s_initialized = 1;
 
     if (lib) vm_write32(FT_EA(lib), 1);
@@ -402,6 +405,7 @@ s32 cellFontFTEnd(CellFontFTLibrary lib)
         fontft_trace_end();
 
     memset(s_fonts, 0, sizeof(s_fonts));
+    /* s_font_paths is write-only bookkeeping rewritten by OpenFontFile. */
     s_initialized = 0;
     return CELL_OK;
 }
@@ -433,8 +437,8 @@ s32 cellFontFTOpenFontFile(CellFontFTLibrary lib, const char* path,
     s_fonts[slot].in_use = 1;
     s_fonts[slot].size = 16.0f; /* default size */
     s_fonts[slot].from_file = 1;
-    strncpy(s_fonts[slot].path, path, sizeof(s_fonts[slot].path) - 1);
-    s_fonts[slot].path[sizeof(s_fonts[slot].path) - 1] = '\0';
+    strncpy(s_font_paths[slot], path, sizeof(s_font_paths[slot]) - 1);
+    s_font_paths[slot][sizeof(s_font_paths[slot]) - 1] = '\0';
 
     ft_font_store(font, (u32)slot, 1, 1.0f);
 

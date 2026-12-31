@@ -19,44 +19,10 @@
 #  define MEM_STORE_RLX32(p, v)  (*(volatile int32_t*)(p) = (int32_t)(v))
 #  define MEM_LOAD_RLX_U32(p)    (*(const volatile uint32_t*)(p))
 #  define MEM_STORE_RLX_U32(p,v) (*(volatile uint32_t*)(p) = (uint32_t)(v))
-/* Volatile access + compiler barrier matches the POSIX acquire/release
- * lowering (plain mov on x86-64, ldar/stlr on ARM64) without paying a locked
- * InterlockedCompareExchange/Exchange RMW on every lock-free query. */
-static __forceinline uint32_t mem_load_acq_u32(const volatile uint32_t* p) {
-    uint32_t v = *p;
-    _ReadBarrier();
-    return v;
-}
-static __forceinline void mem_store_rel_u32(volatile uint32_t* p, uint32_t v) {
-    _WriteBarrier();
-    *p = v;
-}
-static __forceinline uint64_t mem_load_acq_u64(const volatile uint64_t* p) {
-    uint64_t v = *p;
-    _ReadBarrier();
-    return v;
-}
-static __forceinline void mem_store_rel_u64(volatile uint64_t* p, uint64_t v) {
-    _WriteBarrier();
-    *p = v;
-}
-static __forceinline uint8_t mem_load_acq_u8(const volatile uint8_t* p) {
-    uint8_t v = *p;
-    _ReadBarrier();
-    return v;
-}
-static __forceinline void mem_store_rel_u8(volatile uint8_t* p, uint8_t v) {
-    _WriteBarrier();
-    *p = v;
-}
-#  define MEM_LOAD_ACQ_U32(p)     mem_load_acq_u32((const volatile uint32_t*)(p))
-#  define MEM_STORE_REL_U32(p,v)  mem_store_rel_u32((volatile uint32_t*)(p), (uint32_t)(v))
-#  define MEM_LOAD_ACQ_U64(p)     mem_load_acq_u64((const volatile uint64_t*)(p))
-#  define MEM_STORE_REL_U64(p,v)  mem_store_rel_u64((volatile uint64_t*)(p), (uint64_t)(v))
-#  define MEM_LOAD_ACQ_U8(p)      mem_load_acq_u8((const volatile uint8_t*)(p))
-#  define MEM_STORE_REL_U8(p,v)   mem_store_rel_u8((volatile uint8_t*)(p), (uint8_t)(v))
-#  define MEM_FADD_RLX_U32(p,v)   ((void)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
-#  define MEM_FSUB_RLX_U32(p,v)   ((void)InterlockedExchangeAdd((volatile LONG*)(p), -(LONG)(v)))
+#  define MEM_LOAD_RLX_U64(p)    (*(const volatile uint64_t*)(p))
+#  define MEM_STORE_RLX_U64(p,v) (*(volatile uint64_t*)(p) = (uint64_t)(v))
+#  define MEM_LOAD_RLX_U8(p)     (*(const volatile uint8_t*)(p))
+#  define MEM_STORE_RLX_U8(p,v)  (*(volatile uint8_t*)(p) = (uint8_t)(v))
 #  define MEM_FADD_RET_RLX_U32(p,v) ((uint32_t)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
 #  define MEM_FENCE_ACQ()         do { _ReadWriteBarrier(); MemoryBarrier(); } while (0)
 #  define MEM_FENCE_REL()         do { _ReadWriteBarrier(); MemoryBarrier(); } while (0)
@@ -70,14 +36,10 @@ static __forceinline void mem_store_rel_u8(volatile uint8_t* p, uint8_t v) {
 #  define MEM_STORE_RLX32(p, v)   __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #  define MEM_LOAD_RLX_U32(p)     __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define MEM_STORE_RLX_U32(p,v)  __atomic_store_n((p), (v), __ATOMIC_RELAXED)
-#  define MEM_LOAD_ACQ_U32(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#  define MEM_STORE_REL_U32(p,v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
-#  define MEM_LOAD_ACQ_U64(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#  define MEM_STORE_REL_U64(p,v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
-#  define MEM_LOAD_ACQ_U8(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#  define MEM_STORE_REL_U8(p,v)   __atomic_store_n((p), (v), __ATOMIC_RELEASE)
-#  define MEM_FADD_RLX_U32(p,v)   ((void)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
-#  define MEM_FSUB_RLX_U32(p,v)   ((void)__atomic_fetch_sub((p), (v), __ATOMIC_RELAXED))
+#  define MEM_LOAD_RLX_U64(p)     __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define MEM_STORE_RLX_U64(p,v)  __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define MEM_LOAD_RLX_U8(p)      __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define MEM_STORE_RLX_U8(p,v)   __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #  define MEM_FADD_RET_RLX_U32(p,v) ((uint32_t)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
 #  define MEM_FENCE_ACQ()         __atomic_thread_fence(__ATOMIC_ACQUIRE)
 #  define MEM_FENCE_REL()         __atomic_thread_fence(__ATOMIC_RELEASE)
@@ -146,6 +108,21 @@ MEM_ALIGN128 uint32_t g_sys_mem_bump_ptr = 0;
 
 static MEM_ALIGN128 uint32_t s_total_allocated = 0;
 
+/* All writers hold bump_lock, so the published total can use a plain relaxed
+ * store instead of a locked read-modify-write; lock-free readers already load
+ * it relaxed. */
+static inline void mem_total_add_locked(uint32_t size)
+{
+    MEM_STORE_RLX_U32(&s_total_allocated,
+                      MEM_LOAD_RLX_U32(&s_total_allocated) + size);
+}
+
+static inline void mem_total_sub_locked(uint32_t size)
+{
+    MEM_STORE_RLX_U32(&s_total_allocated,
+                      MEM_LOAD_RLX_U32(&s_total_allocated) - size);
+}
+
 /* O(1) allocation lookup hash map + high-water mark + MRU slot cache.
  * Protected by bump_lock() so free/get_page_attribute/allocate are TSan-clean. */
 #define MEM_HASH_SIZE 2048u
@@ -177,8 +154,9 @@ static MEM_ALIGN128 mem_alloc_cursor s_alloc_cursor = { 0, 0, -1 };
  *   bits 1..31   allocation base address (all bases are at least 64 KB aligned)
  *   bits 32..63  allocation size
  * 0 means "no usable snapshot" and queries fall back to the page map / locked
- * table, which also covers directly-populated records. Writers are serialized
- * by bump_lock; readers take one aligned acquire load. */
+ * table, which also covers directly-populated records. The snapshot carries
+ * its own result (no dependent fields), so writers are serialized by
+ * bump_lock and readers take one aligned relaxed load. */
 static MEM_ALIGN128 uint64_t s_mru_snap = 0;
 
 static inline void mem_mru_publish(uint32_t addr, uint32_t size, uint32_t page_size)
@@ -189,12 +167,12 @@ static inline void mem_mru_publish(uint32_t addr, uint32_t size, uint32_t page_s
         packed = (uint64_t)addr | ((uint64_t)size << 32) |
                  ((page_size == 0x100000u) ? 1ull : 0ull);
     }
-    MEM_STORE_REL_U64(&s_mru_snap, packed);
+    MEM_STORE_RLX_U64(&s_mru_snap, packed);
 }
 
 static inline int mem_mru_lookup(uint32_t addr, uint32_t* page_size)
 {
-    uint64_t v = MEM_LOAD_ACQ_U64(&s_mru_snap);
+    uint64_t v = MEM_LOAD_RLX_U64(&s_mru_snap);
     if (MEM_UNLIKELY(v == 0)) return 0;
     uint32_t base = (uint32_t)v & ~1u;
     uint32_t size = (uint32_t)(v >> 32);
@@ -207,12 +185,14 @@ static inline int mem_mru_lookup(uint32_t addr, uint32_t* page_size)
  * a tracked allocation is resolved with a single indexed load and no lock,
  * instead of probing the hash at up to three base candidates when the query
  * is not for the most recent allocation. 0 = untracked, 1 = 64 KB, 2 = 1 MB.
- * Updated under bump_lock; each entry is published/released atomically so
- * lock-free queries stay TSan-clean. */
+ * Updated under bump_lock; each entry is an atomic byte (relaxed), so
+ * lock-free queries stay TSan-clean without per-byte store-release loops. */
 #define MEM_PAGE_MAP_N  ((SYS_MEM_ALLOC_END - SYS_MEM_ALLOC_BASE) >> 16)
 static MEM_ALIGN128 uint8_t s_page_map[MEM_PAGE_MAP_N];
 
-static void mem_page_map_set_locked(uint32_t addr, uint32_t size, uint32_t page_size)
+/* Loop-heavy map fill is outlined so allocate() keeps a compact hot frame and
+ * one shared copy of the fill loop. */
+static MEM_NOINLINE void mem_page_map_set_locked(uint32_t addr, uint32_t size, uint32_t page_size)
 {
     if (size == 0 || (addr & 0xFFFFu) != 0 || (size & 0xFFFFu) != 0 ||
         addr < SYS_MEM_ALLOC_BASE || addr >= SYS_MEM_ALLOC_END ||
@@ -224,7 +204,7 @@ static void mem_page_map_set_locked(uint32_t addr, uint32_t size, uint32_t page_
     uint32_t idx = (addr - SYS_MEM_ALLOC_BASE) >> 16;
     uint8_t kind = (page_size == 0x100000u) ? 2u : 1u;
     for (uint32_t i = 0; i < count; i++)
-        MEM_STORE_REL_U8(&s_page_map[idx + i], kind);
+        MEM_STORE_RLX_U8(&s_page_map[idx + i], kind);
 }
 
 static void mem_page_map_clear_locked(uint32_t addr, uint32_t size)
@@ -237,14 +217,14 @@ static void mem_page_map_clear_locked(uint32_t addr, uint32_t size)
     if (count > max) count = max;
     uint32_t idx = (addr - SYS_MEM_ALLOC_BASE) >> 16;
     for (uint32_t i = 0; i < count; i++)
-        MEM_STORE_REL_U8(&s_page_map[idx + i], 0);
+        MEM_STORE_RLX_U8(&s_page_map[idx + i], 0);
 }
 
 static inline int mem_page_map_lookup(uint32_t addr, uint32_t* page_size)
 {
     uint32_t off = addr - SYS_MEM_ALLOC_BASE;
     if (off >= (SYS_MEM_ALLOC_END - SYS_MEM_ALLOC_BASE)) return 0;
-    uint8_t kind = MEM_LOAD_ACQ_U8(&s_page_map[off >> 16]);
+    uint8_t kind = MEM_LOAD_RLX_U8(&s_page_map[off >> 16]);
     if (MEM_UNLIKELY(kind == 0)) return 0;
     *page_size = (kind == 2u) ? 0x100000u : 0x10000u;
     return 1;
@@ -280,7 +260,7 @@ static inline mem_hash_entry mem_hash_get(uint32_t pos)
     return e;
 }
 
-static void mem_hash_insert(uint32_t addr, int slot)
+static MEM_NOINLINE void mem_hash_insert(uint32_t addr, int slot)
 {
     uint32_t h = mem_hash_addr(addr);
     for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
@@ -349,6 +329,13 @@ static void mem_hash_remove(uint32_t addr, int slot)
         mem_hash_erase_pos(m.pos);
 }
 
+/* Keep vm_commit()'s mprotect/VirtualAlloc and host-page-size resolution out
+ * of every syscall frame; all allocation and mapping paths share one copy. */
+static MEM_NOINLINE int32_t mem_commit_region(uint32_t addr, uint32_t size)
+{
+    return vm_commit(addr, size);
+}
+
 /* Guest threads are real host threads; serialize the bump allocator. */
 #ifdef _WIN32
 static MEM_ALIGN128 SRWLOCK s_bump_lock = SRWLOCK_INIT;
@@ -370,7 +357,7 @@ static MEM_NOINLINE void mem_alloc_commit_failed(uint32_t alloc_addr,
     mem_hash_remove(alloc_addr, slot);
     if (s_alloc_cursor.last_slot == slot) mem_set_mru_locked(-1);
     mem_page_map_clear_locked(alloc_addr, size);
-    MEM_FSUB_RLX_U32(&s_total_allocated, size);
+    mem_total_sub_locked(size);
     g_sys_mem_allocs[slot].active = 0;
     bump_unlock();
 }
@@ -385,7 +372,7 @@ static MEM_NOINLINE int mem_free_direct_scan_locked(uint32_t addr)
             if (s_alloc_cursor.last_slot == i) mem_set_mru_locked(-1);
             mem_page_map_clear_locked(g_sys_mem_allocs[i].addr,
                                       g_sys_mem_allocs[i].size);
-            MEM_FSUB_RLX_U32(&s_total_allocated, g_sys_mem_allocs[i].size);
+            mem_total_sub_locked(g_sys_mem_allocs[i].size);
             g_sys_mem_allocs[i].active = 0;
             return 1;
         }
@@ -492,7 +479,7 @@ int64_t sys_memory_allocate(ppu_context* ctx)
 
     uint32_t alloc_addr = g_sys_mem_bump_ptr;
     g_sys_mem_bump_ptr += size;
-    MEM_FADD_RLX_U32(&s_total_allocated, size);
+    mem_total_add_locked(size);
 
     sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
     a->active       = 1;       /* claim the slot before unlocking */
@@ -508,7 +495,7 @@ int64_t sys_memory_allocate(ppu_context* ctx)
 
     /* Commit the pages (window is outside the pre-committed main region);
      * fresh commits are already zeroed by the OS */
-    if (MEM_UNLIKELY(vm_commit(alloc_addr, size) != CELL_OK)) {
+    if (MEM_UNLIKELY(mem_commit_region(alloc_addr, size) != CELL_OK)) {
         mem_alloc_commit_failed(alloc_addr, size, slot);
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
@@ -541,7 +528,7 @@ int64_t sys_memory_free(ppu_context* ctx)
             if (s_alloc_cursor.last_slot == slot) mem_set_mru_locked(-1);
             mem_hash_erase_pos(match.pos);
             mem_page_map_clear_locked(m->addr, m->size);
-            MEM_FSUB_RLX_U32(&s_total_allocated, m->size);
+            mem_total_sub_locked(m->size);
             m->active = 0;
             bump_unlock();
             return CELL_OK;
@@ -668,12 +655,16 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
 {
     uint32_t addr     = LV2_ARG_U32(ctx, 0);
     uint32_t attr_out = LV2_ARG_PTR(ctx, 1);
+    /* Both the fast and slow paths always return CELL_OK; with no output
+     * buffer there is nothing to resolve. */
+    if (MEM_UNLIKELY(attr_out == 0))
+        return CELL_OK;
+
     uint32_t page_size = 0x10000;
 
     if (MEM_LIKELY(mem_mru_lookup(addr, &page_size) ||
                    mem_page_map_lookup(addr, &page_size))) {
-        if (attr_out != 0)
-            mem_write_page_attr(attr_out, page_size);
+        mem_write_page_attr(attr_out, page_size);
         return CELL_OK;
     }
     return mem_page_attribute_slow(addr, attr_out);
@@ -791,7 +782,7 @@ int64_t sys_mmapper_allocate_address(ppu_context* ctx)
     bump_unlock();
 
     /* Commit the reserved region */
-    vm_commit(alloc_addr, size);
+    (void)mem_commit_region(alloc_addr, size);
 
     if (addr_out != 0) {
         write_be32(addr_out, alloc_addr);
@@ -893,7 +884,7 @@ int64_t sys_mmapper_allocate_memory(ppu_context* ctx)
     g_sys_mem_bump_ptr += size;
     bump_unlock();
 
-    vm_commit(addr, size);
+    (void)mem_commit_region(addr, size);
 
     if (addr_out != 0)
         write_be32(addr_out, addr);
@@ -938,7 +929,7 @@ int64_t sys_mmapper_map_shared_memory(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     /* Commit the memory at the specified address */
-    int32_t rc = vm_commit(addr, s->size);
+    int32_t rc = mem_commit_region(addr, s->size);
     if (rc != CELL_OK)
         return (int64_t)(int32_t)rc;
 

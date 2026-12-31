@@ -145,7 +145,6 @@ static VM_NOINLINE int vm_scan_map_slot_locked(uint32_t addr)
 static inline int find_map_slot_locked(uint32_t addr, uint32_t* out_bucket)
 {
     *out_bucket = UINT32_MAX;
-    if (VM_UNLIKELY(s_vm_state.active_count == 0)) return -1;
     uint32_t off = addr - SYS_VM_REGION_BASE;
     if (VM_LIKELY((off & (SYS_VM_VSIZE_ALIGN - 1u)) == 0)) {
         uint32_t b = off / SYS_VM_VSIZE_ALIGN;
@@ -160,6 +159,9 @@ static inline int find_map_slot_locked(uint32_t addr, uint32_t* out_bucket)
             }
         }
     }
+    /* An empty table has no directly-populated entries to fall back to; keep
+     * that behavior without charging the hot direct-bucket hit for the test. */
+    if (VM_UNLIKELY(s_vm_state.active_count == 0)) return -1;
     return vm_scan_map_slot_locked(addr);
 }
 

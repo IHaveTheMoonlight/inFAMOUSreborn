@@ -289,6 +289,11 @@ static inline ppu_thread_info* thread_self_fast(ppu_context* ctx)
     return find_thread_fast(ctx->thread_id);
 }
 
+static THR_NOINLINE ppu_thread_info* find_thread_locked_slow(uint64_t thread_id)
+{
+    return find_thread(thread_id);
+}
+
 static inline ppu_thread_info* thread_self_locked(ppu_context* ctx)
 {
     uintptr_t base = (uintptr_t)g_ppu_threads;
@@ -297,7 +302,7 @@ static inline ppu_thread_info* thread_self_locked(ppu_context* ctx)
         ppu_thread_info* t = (ppu_thread_info*)addr;
         return t->state != PPU_THREAD_STATE_FREE ? t : NULL;
     }
-    return find_thread(ctx->thread_id);
+    return find_thread_locked_slow(ctx->thread_id);
 }
 
 static inline unsigned thread_index(const ppu_thread_info* t)
@@ -313,10 +318,32 @@ static inline void thread_clear_fields(ppu_thread_info* t)
     memset((uint8_t*)t + after_state, 0, sizeof(*t) - after_state);
 }
 
+/* Cold joiner wake/signal for thread_finish_locked; keeps the finish mutex /
+ * event work out of the common unjoined termination path. */
+static THR_NOINLINE void thread_wake_joiner_locked(ppu_thread_info* info, int detached)
+{
+    const uint64_t waiter_bit = 1ull << thread_index(info);
+    const int has_joiner = (s_join_waiters & waiter_bit) != 0;
+#ifndef _WIN32
+    if (has_joiner) {
+        pthread_mutex_lock(&info->finish_mutex);
+        pthread_cond_signal(&info->finish_cond);
+        pthread_mutex_unlock(&info->finish_mutex);
+    }
+#else
+    if (has_joiner)
+        SetEvent(info->finish_event);
+#endif
+    /* A detached thread self-cleans and cannot be joined; clear any stale
+     * waiter bit (a detach racing an in-flight joiner is still woken above). */
+    if (detached)
+        s_join_waiters &= ~waiter_bit;
+}
+
 /* Publish termination and wake joiners. Must be called under table_lock: it
  * keeps the finish notification ordered before the slot can be reclaimed or
  * its sync objects destroyed by detach/join. */
-static void thread_finish_locked(ppu_thread_info* info)
+static THR_NOINLINE void thread_finish_locked(ppu_thread_info* info)
 {
     const int st = info->state;
     /* sys_ppu_thread_exit may finish a thread and then the host proc epilogue
@@ -333,24 +360,8 @@ static void thread_finish_locked(ppu_thread_info* info)
 #endif
     /* No bit set unless a joiner is waiting, so skip the index multiply and
      * finish-mutex/cond work on the common unjoined path. */
-    if (THR_UNLIKELY(s_join_waiters != 0)) {
-        const uint64_t waiter_bit = 1ull << thread_index(info);
-        const int has_joiner = (s_join_waiters & waiter_bit) != 0;
-#ifndef _WIN32
-        if (has_joiner) {
-            pthread_mutex_lock(&info->finish_mutex);
-            pthread_cond_signal(&info->finish_cond);
-            pthread_mutex_unlock(&info->finish_mutex);
-        }
-#else
-        if (has_joiner)
-            SetEvent(info->finish_event);
-#endif
-        /* A detached thread self-cleans and cannot be joined; clear any stale
-         * waiter bit (a detach racing an in-flight joiner is still woken above). */
-        if (detached)
-            s_join_waiters &= ~waiter_bit;
-    }
+    if (THR_UNLIKELY(s_join_waiters != 0))
+        thread_wake_joiner_locked(info, detached);
 }
 
 /* ---------------------------------------------------------------------------
@@ -700,6 +711,17 @@ static THR_NOINLINE int thr_spawn_host_thread(ppu_thread_info* t)
 }
 #endif
 
+/* Outlines vm_stack_allocate()'s guard-page mprotect and host-page-size
+ * resolution plus ppu_set_stack() out of create's frame. */
+static THR_NOINLINE uint32_t thr_setup_guest_stack(ppu_thread_info* t,
+                                                   uint32_t stack_size)
+{
+    uint32_t stack_addr = vm_stack_allocate(&g_vm_stack_alloc, stack_size);
+    if (THR_UNLIKELY(stack_addr == 0)) return 0;
+    ppu_set_stack(&t->ctx, (uint64_t)stack_addr, (uint64_t)stack_size);
+    return stack_addr;
+}
+
 int64_t sys_ppu_thread_create(ppu_context* ctx)
 {
     uint32_t tid_out_addr = LV2_ARG_PTR(ctx, 0);
@@ -726,8 +748,8 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     thread_clear_fields(t);   /* state stays FREE until all fields are published */
 
     /* Allocate guest stack */
-    uint32_t stack_addr = vm_stack_allocate(&g_vm_stack_alloc, stack_size);
-    if (stack_addr == 0) {
+    uint32_t stack_addr = thr_setup_guest_stack(t, stack_size);
+    if (THR_UNLIKELY(stack_addr == 0)) {
         table_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
@@ -737,7 +759,6 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      * avoid a redundant ~1.1 KB clear here. */
     t->ctx.cia = entry;
     t->ctx.gpr[3] = arg;
-    ppu_set_stack(&t->ctx, (uint64_t)stack_addr, (uint64_t)stack_size);
     /* Copy TOC from creating thread */
     t->ctx.gpr[2] = ctx->gpr[2];
 
@@ -857,9 +878,8 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
 int64_t sys_ppu_thread_exit(ppu_context* ctx)
 {
     uint64_t status = LV2_ARG_U64(ctx, 0);
-    uint64_t tid = ctx->thread_id;
     if (THR_UNLIKELY(thr_log_verbose()))
-        thr_trace_exit(tid, status);
+        thr_trace_exit(ctx->thread_id, status);
 
     table_lock();
     ppu_thread_info* t = thread_self_locked(ctx);
@@ -2003,17 +2023,17 @@ void ps3_fz_enter(ppu_context* ctx, uint32_t kind, uint32_t num, void* vsave)
     uint64_t tid = ctx ? ctx->thread_id : 0;
     if (THR_UNLIKELY(tid >= FZ_MAXT || !fz_on())) { save->kind = 0xFFFFFFFFu; return; }
     if (THR_UNLIKELY(!THR_LOAD_RLX64(&s_fz_t0_ms))) fz_start_watch();
-    ps3_fz_rec* r = &s_fz[tid].rec;
     /* Snapshot the outgoing record with one 48-byte copy instead of a field
      * loop (the old 20-byte array loop became an out-of-line memcpy call). */
-    memcpy(save, r, sizeof(*save));
+    memcpy(save, &s_fz[tid].rec, sizeof(*save));
 
-    /* Resolve the clock before pulling ctx registers into registers so the
-     * clock call cannot clobber them and no 48-byte temporary is built. */
-    const uint32_t pad = THR_UNLIKELY(THR_LOAD_RLX32(&s_tr_on) > 0)
-                       ? (uint32_t)fz_now_us() : 0;
-    const uint64_t t0  = fz_now_ms();
-    const uint32_t seq = save->seq + 1;
+    /* Resolve the clock before pulling ctx registers or the slot pointer into
+     * registers: save is dead after the snapshot, so only ctx/kind/num stay
+     * live across the call and no register spills are needed. */
+    const uint64_t t0 = fz_now_ms();
+    tid = ctx->thread_id;
+    ps3_fz_rec* r = &s_fz[tid].rec;
+    const uint32_t seq = r->seq + 1;
     const uint32_t lr  = (uint32_t)ctx->lr;
     const uint32_t a0  = (uint32_t)ctx->gpr[3];
     const uint32_t a1  = (uint32_t)ctx->gpr[4];
@@ -2031,30 +2051,53 @@ void ps3_fz_enter(ppu_context* ctx, uint32_t kind, uint32_t num, void* vsave)
     THR_STORE_RLX_U32(&r->a[2], a2);
     THR_STORE_RLX_U32(&r->a[3], a3);
     THR_STORE_RLX_U32(&r->a[4], a4);
-    THR_STORE_RLX_U32(&r->pad, pad);
     THR_STORE_RLX64(&r->t0, t0);
+    /* Optional FIOS timestamp comes after the field writes so only the slot
+     * pointer and kind stay live across its clock call. */
+    uint32_t pad = 0;
+    if (THR_UNLIKELY(THR_LOAD_RLX32(&s_tr_on) > 0))
+        pad = (uint32_t)fz_now_us();
+    THR_STORE_RLX_U32(&r->pad, pad);
     THR_STORE_REL32((int32_t*)&r->kind, (int32_t)kind);
 }
 /* [FREEZE-IO]: cellFsRead (NID 0x4D5FF8E2) calls, bytes asked, slowest, per second. */
 static volatile long s_io_n[10], s_io_kb[10]; static volatile long long s_io_mx;
+
+/* Cold exit diagnostics, outlined so ps3_fz_exit's common restore path keeps a
+ * small frame and no formatting/atomic-accounting spills. */
+static THR_NOINLINE void fz_exit_slow_report(ps3_fz_rec* r, int tid, uint64_t d)
+{
+    fz_slow_add(r->kind, r->num, d);
+    uint32_t cls = fz_obj_class(r->kind, r->num);   /* v103B [FREEZE-SLOWOBJ] */
+    if (cls >= 1 && cls <= 3)
+        fz_obj_add(cls,
+                   (cls == 2 && r->a[0] >= 0x10000u) ? vm_read32(r->a[0]) : r->a[0],
+                   tid, r->lr, d);
+}
+
+static THR_NOINLINE void fz_exit_read_account(ps3_fz_rec* r, uint64_t d)
+{
+    int sec = (int)((fz_now_ms() / 1000u) % 10u);
+    InterlockedIncrement(&s_io_n[sec]); s_io_kb[sec] += (long)(r->a[2] >> 10);
+    InterlockedIncrement(&s_tr_io_tick);
+    { extern volatile long long g_fr_reads; g_fr_reads++; }   /* v113 FRAMEREC */
+    if ((long long)d > s_io_mx) s_io_mx = (long long)d;
+}
+
 void ps3_fz_exit(ppu_context* ctx, const void* vsave)
 {
     const ps3_fz_rec* save = (const ps3_fz_rec*)vsave;
     if (THR_UNLIKELY(save->kind == 0xFFFFFFFFu)) return;
-    uint64_t tid = ctx->thread_id;
+    /* Read the clock before resolving the slot/record so only ctx and save
+     * stay live across it; the exit timestamp is independent of the record. */
+    const uint64_t now = fz_now_ms();
+    const uint64_t tid = ctx->thread_id;
     ps3_fz_rec* r = &s_fz[tid].rec;
-    uint64_t d = fz_now_ms() - r->t0;
+    const uint64_t d = now - r->t0;
     if (THR_UNLIKELY(THR_LOAD_RLX32(&s_tr_on) > 0)) fz_tr_add((int)tid, r, fz_now_us());
-    if (THR_UNLIKELY(d >= 30)) { fz_slow_add(r->kind, r->num, d);
-        uint32_t cls = fz_obj_class(r->kind, r->num);   /* v103B [FREEZE-SLOWOBJ] */
-        if (cls >= 1 && cls <= 3) fz_obj_add(cls, (cls == 2 && r->a[0] >= 0x10000u) ? vm_read32(r->a[0]) : r->a[0], (int)tid, r->lr, d); }   /* lwcond: its lwmutex */
-    if (THR_UNLIKELY(r->kind == 2 && r->num == 0x4D5FF8E2u)) {
-        int sec = (int)((fz_now_ms() / 1000u) % 10u);
-        InterlockedIncrement(&s_io_n[sec]); s_io_kb[sec] += (long)(r->a[2] >> 10);
-        InterlockedIncrement(&s_tr_io_tick);
-        { extern volatile long long g_fr_reads; g_fr_reads++; }   /* v113 FRAMEREC */
-        if ((long long)d > s_io_mx) s_io_mx = (long long)d;
-    }
+    if (THR_UNLIKELY(d >= 30)) fz_exit_slow_report(r, (int)tid, d);
+    if (THR_UNLIKELY(r->kind == 2 && r->num == 0x4D5FF8E2u))
+        fz_exit_read_account(r, d);
     /* Restore the caller's saved record directly instead of copying it into a
      * 48-byte stack temporary; seq advances so "long block" reports stay once
      * per call. */

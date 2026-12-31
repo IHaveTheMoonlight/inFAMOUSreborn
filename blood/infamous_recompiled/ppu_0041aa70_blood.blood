@@ -82,6 +82,17 @@ priv fn packet_store_be32(mut vm: [u8], off: u64, value: u32) {
 @overflow(wrap)
 priv fn packet_copy_bytes(mut vm: [u8], dst_off: u64, src_off: u64, count: u64) {
     let i: u64 = 0u64
+    while i + 128u64 <= count {
+        let c0 = std.simd.u8x32.load(vm, src_off + i)
+        let c1 = std.simd.u8x32.load(vm, src_off + i + 32u64)
+        let c2 = std.simd.u8x32.load(vm, src_off + i + 64u64)
+        let c3 = std.simd.u8x32.load(vm, src_off + i + 96u64)
+        std.simd.u8x32.store(c0, mut vm, dst_off + i)
+        std.simd.u8x32.store(c1, mut vm, dst_off + i + 32u64)
+        std.simd.u8x32.store(c2, mut vm, dst_off + i + 64u64)
+        std.simd.u8x32.store(c3, mut vm, dst_off + i + 96u64)
+        i += 128u64
+    }
     while i + 64u64 <= count {
         let c0 = std.simd.u8x32.load(vm, src_off + i)
         let c1 = std.simd.u8x32.load(vm, src_off + i + 32u64)

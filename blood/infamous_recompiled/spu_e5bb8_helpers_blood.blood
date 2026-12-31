@@ -167,11 +167,15 @@ priv fn e5bb8h_ls_write_u16_be_wrapped(mut ls: [u8], addr: u32, value: u16) {
 @overflow(wrap)
 priv fn e5bb8h_ls_store_f32x4_be(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
     let off = (addr & E5BB8H_LS_ALIGN16_MASK).to_u64()
-    let a = std.simd.f32x4.to_array(v)
-    std.bytes.store_u32_be_slice(mut ls, off, std.f32.to_bits(a[0]))
-    std.bytes.store_u32_be_slice(mut ls, off + 4u64, std.f32.to_bits(a[1]))
-    std.bytes.store_u32_be_slice(mut ls, off + 8u64, std.f32.to_bits(a[2]))
-    std.bytes.store_u32_be_slice(mut ls, off + 12u64, std.f32.to_bits(a[3]))
+    let bswap = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    let raw = std.simd.u8x16.load(tmp, 0u64)
+    let sw = std.simd.u8x16.swizzle(raw, bswap)
+    std.simd.u8x16.store(sw, mut ls, off)
 }
 
 // ----------------------------------------------------------------------------

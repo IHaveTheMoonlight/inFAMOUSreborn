@@ -335,22 +335,43 @@ priv fn p114_v4_from_bytes(b: [u8; 16]) -> P114V4 {
 
 @inline(always)
 @overflow(wrap)
-priv fn p114_vperm(a: P114V4, b: P114V4, c: P114V4) -> P114V4 {
+priv fn p114_v4_to_bytes(v: P114V4) -> [u8; 16] {
     let out: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        let sel = (p114_v4_byte(c, i) & 0x1Fu8).to_u64()
-        out[i] = if sel < 16u64 {
-            p114_v4_byte(a, sel)
-        } else {
-            p114_v4_byte(b, sel - 16u64)
-        }
-    }
-    p114_v4_from_bytes(out)
+    std.bytes.store_u32_be_slice(mut out, 0u64, v.w0)
+    std.bytes.store_u32_be_slice(mut out, 4u64, v.w1)
+    std.bytes.store_u32_be_slice(mut out, 8u64, v.w2)
+    std.bytes.store_u32_be_slice(mut out, 12u64, v.w3)
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn p114_vperm(a: P114V4, b: P114V4, c: P114V4) -> P114V4 {
+    let av = std.simd.u8x16.from_array(p114_v4_to_bytes(a))
+    let bv = std.simd.u8x16.from_array(p114_v4_to_bytes(b))
+    let cv = std.simd.u8x16.from_array(p114_v4_to_bytes(c))
+    let sel = cv & std.simd.u8x16.splat(0x1Fu8)
+    let in_a = sel < std.simd.u8x16.splat(16u8)
+    let zero_idx = std.simd.u8x16.splat(0x80u8)
+    let idx_a = std.simd.u8x16.select(in_a, sel, zero_idx)
+    let idx_b = std.simd.u8x16.select(
+        in_a,
+        zero_idx,
+        std.simd.u8x16.wrapping_sub(sel, std.simd.u8x16.splat(16u8)),
+    )
+    let out = std.simd.u8x16.swizzle(av, idx_a) | std.simd.u8x16.swizzle(bv, idx_b)
+    p114_v4_from_bytes(std.simd.u8x16.to_array(out))
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn p114_alignr_bytes(a: P114V4, b: P114V4, n: u64) -> P114V4 {
+    if n <= 16u64 {
+        let av = std.simd.u8x16.from_array(p114_v4_to_bytes(a))
+        let bv = std.simd.u8x16.from_array(p114_v4_to_bytes(b))
+        let out = std.simd.u8x16.alignr(bv, av, n.to_u32())
+        return p114_v4_from_bytes(std.simd.u8x16.to_array(out))
+    }
     let out: [u8; 16] = [0u8; 16]
     for i in 0u64..16u64 {
         out[i] = if i + n < 16u64 {
@@ -390,15 +411,12 @@ priv fn p114_shuffle32(v: P114V4, imm: u32) -> P114V4 {
 @inline(always)
 @overflow(wrap)
 priv fn p114_blendv_bytes(a: P114V4, b: P114V4, mask: P114V4) -> P114V4 {
-    let out: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        out[i] = if (p114_v4_byte(mask, i) & 0x80u8) != 0u8 {
-            p114_v4_byte(b, i)
-        } else {
-            p114_v4_byte(a, i)
-        }
-    }
-    p114_v4_from_bytes(out)
+    let av = std.simd.u8x16.from_array(p114_v4_to_bytes(a))
+    let bv = std.simd.u8x16.from_array(p114_v4_to_bytes(b))
+    let mv = std.simd.u8x16.from_array(p114_v4_to_bytes(mask))
+    let sel = (mv & std.simd.u8x16.splat(0x80u8)) != std.simd.u8x16.splat(0u8)
+    let out = std.simd.u8x16.select(sel, bv, av)
+    p114_v4_from_bytes(std.simd.u8x16.to_array(out))
 }
 
 // ----------------------------------------------------------------------------

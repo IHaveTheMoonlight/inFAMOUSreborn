@@ -132,14 +132,28 @@ pub fn native_scene_bucket_drain_0020a930(
         let entries_bytes = count_u64 * 4u64
         if entries_off + entries_bytes > vm_len { break }
 
-        // Copy all active entry pointers (guest BE u32 -> host u32).
+        // Copy all active entry pointers (guest BE u32 -> host u32), 8-lane SIMD.
         let k: u64 = 0u64
+        let ff8 = std.simd.u32x8.splat(0x000000FFu32)
+        let ff00_8 = std.simd.u32x8.splat(0x0000FF00u32)
+        while k + 8u64 <= count_u64 {
+            let raw = std.simd.u32x8.load(vm, entries_off + k * 4u64)
+            let sw = ((raw & ff8) << std.simd.u32x8.splat(24u32))
+                | ((raw & ff00_8) << std.simd.u32x8.splat(8u32))
+                | ((raw >> std.simd.u32x8.splat(8u32)) & ff00_8)
+                | ((raw >> std.simd.u32x8.splat(24u32)) & ff8)
+            std.simd.u32x8.store_slice(sw, mut out_ptrs, drained + k)
+            k += 8u64
+        }
+        let ff4 = std.simd.u32x4.splat(0x000000FFu32)
+        let ff00_4 = std.simd.u32x4.splat(0x0000FF00u32)
         while k + 4u64 <= count_u64 {
-            let src = entries_off + k * 4u64
-            out_ptrs[drained + k] = scene_load_be32(vm, src)
-            out_ptrs[drained + k + 1u64] = scene_load_be32(vm, src + 4u64)
-            out_ptrs[drained + k + 2u64] = scene_load_be32(vm, src + 8u64)
-            out_ptrs[drained + k + 3u64] = scene_load_be32(vm, src + 12u64)
+            let raw = std.simd.u32x4.load(vm, entries_off + k * 4u64)
+            let sw = ((raw & ff4) << std.simd.u32x4.splat(24u32))
+                | ((raw & ff00_4) << std.simd.u32x4.splat(8u32))
+                | ((raw >> std.simd.u32x4.splat(8u32)) & ff00_4)
+                | ((raw >> std.simd.u32x4.splat(24u32)) & ff4)
+            std.simd.u32x4.store_slice(sw, mut out_ptrs, drained + k)
             k += 4u64
         }
         while k < count_u64 {

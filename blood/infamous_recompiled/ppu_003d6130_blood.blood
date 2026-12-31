@@ -112,22 +112,21 @@ pub fn native_ppu_003d6130_emit(
         std.bytes.store_u32_be_slice(mut vm, out_off, emit_word0_for_selector(selector))
         std.bytes.store_u32_be_slice(mut vm, out_off + 4u64, payload.to_u32())
         cursor = cursor + 8u32
-        std.bytes.store_u32_be_slice(mut vm, cursor_off, cursor)
         j += 1u64
     }
 
-    // Second loop: ascending scan over the 16 mask bits.
-    let bit: u32 = 0u32
-    while bit < 16u32 {
-        if (mask & (1u32 << bit)) != 0u32 {
-            let out_off = cursor.to_u64()
-            std.bytes.store_u32_be_slice(mut vm, out_off, emit_word0_for_mask_bit(bit))
-            std.bytes.store_u32_be_slice(mut vm, out_off + 4u64, 2u32)
-            cursor = cursor + 8u32
-            std.bytes.store_u32_be_slice(mut vm, cursor_off, cursor)
-        }
-        bit += 1u32
+    // Second loop: emit in ascending bit order, skipping unset mask bits.
+    let remaining = mask & 0xFFFFu32
+    while remaining != 0u32 {
+        let bit = std.u32.trailing_zeros(remaining)
+        remaining = remaining & (remaining - 1u32)
+        let out_off = cursor.to_u64()
+        std.bytes.store_u32_be_slice(mut vm, out_off, emit_word0_for_mask_bit(bit))
+        std.bytes.store_u32_be_slice(mut vm, out_off + 4u64, 2u32)
+        cursor = cursor + 8u32
     }
 
+    // Publish the final cursor once; all output ranges were prevalidated.
+    std.bytes.store_u32_be_slice(mut vm, cursor_off, cursor)
     1i32
 }

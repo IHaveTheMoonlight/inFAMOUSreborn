@@ -74,12 +74,15 @@ priv fn edf40k_state_ok(ls: [u8], gpr: [u32]) -> bool {
 @overflow(wrap)
 priv fn edf40k_ld128(ls: [u8], addr: u32) -> simd<u32, 4> {
     let base = (addr & EDF40K_LS_ALIGN16).to_u64()
-    std.simd.u32x4.from_array([
-        std.bytes.load_u32_be(ls, base),
-        std.bytes.load_u32_be(ls, base + 4u64),
-        std.bytes.load_u32_be(ls, base + 8u64),
-        std.bytes.load_u32_be(ls, base + 12u64),
+    let bswap = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
     ])
+    let raw = std.simd.u8x16.load(ls, base)
+    let sw = std.simd.u8x16.swizzle(raw, bswap)
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u8x16.store(sw, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
 }
 
 // Store four big-endian 32-bit lanes into the 16-byte aligned LS quadword at
@@ -88,11 +91,15 @@ priv fn edf40k_ld128(ls: [u8], addr: u32) -> simd<u32, 4> {
 @overflow(wrap)
 priv fn edf40k_st128(mut ls: [u8], addr: u32, v: simd<u32, 4>) {
     let base = (addr & EDF40K_LS_ALIGN16).to_u64()
-    let w = std.simd.u32x4.to_array(v)
-    std.bytes.store_u32_be_slice(mut ls, base, w[0])
-    std.bytes.store_u32_be_slice(mut ls, base + 4u64, w[1])
-    std.bytes.store_u32_be_slice(mut ls, base + 8u64, w[2])
-    std.bytes.store_u32_be_slice(mut ls, base + 12u64, w[3])
+    let bswap = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    let raw = std.simd.u8x16.load(tmp, 0u64)
+    let sw = std.simd.u8x16.swizzle(raw, bswap)
+    std.simd.u8x16.store(sw, mut ls, base)
 }
 
 @inline(always)

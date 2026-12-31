@@ -761,6 +761,42 @@ pub fn ppu_native_00287058_find_unvisited(
     count: i32,
 ) -> i32 {
     let i = start_idx
+    if start_idx >= 0i32 && start_idx < count {
+        let start_ea = done_ea + start_idx.to_u32()
+        let span = (count - start_idx).to_u64()
+        let off = (start_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+        if off + span <= ps3_vm.VM_CHUNK_SIZE {
+            let ci = (start_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+            let slot = vm.page_dir[ci]
+            if slot >= 0i32 {
+                let done_view = vm.chunks[slot.to_u64()].view_of()
+                let zero16 = std.simd.u8x16.splat(0u8)
+                while i < count {
+                    let pos = off + (i - start_idx).to_u64()
+                    if i + 16i32 <= count {
+                        let v = std.simd.u8x16.load(done_view, pos)
+                        let mask = std.simd.boolx16.bitmask(v == zero16)
+                        if mask == 0u32 {
+                            i += 16i32
+                            continue
+                        }
+                        i += std.u32.trailing_zeros(mask).to_i32()
+                    } else {
+                        if done_view[pos] != 0u8 {
+                            i += 1i32
+                            continue
+                        }
+                    }
+                    let parent = vm.read_u32(parent_ea + (i.to_u32() << 2u32)).to_i32()
+                    if parent < 0i32 || vm.read_u8(done_ea + parent.to_u32()) != 0u8 {
+                        return i
+                    }
+                    i += 1i32
+                }
+                return -1i32
+            }
+        }
+    }
     while i < count {
         if vm.read_u8(done_ea + i.to_u32()) == 0u8 {
             let parent = vm.read_u32(parent_ea + (i.to_u32() << 2u32)).to_i32()

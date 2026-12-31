@@ -141,6 +141,12 @@ priv fn p003546a0_vec_from_bytes(b: [u8; 16]) -> simd<u32, 4> {
 @inline(always)
 @overflow(wrap)
 priv fn p003546a0_alignr(a: simd<u32, 4>, b: simd<u32, 4>, imm: u32) -> simd<u32, 4> {
+    if imm <= 16u32 {
+        let ab = std.simd.u8x16.from_array(p003546a0_vec_to_bytes(a))
+        let bb = std.simd.u8x16.from_array(p003546a0_vec_to_bytes(b))
+        let out = std.simd.u8x16.alignr(bb, ab, imm)
+        return p003546a0_vec_from_bytes(std.simd.u8x16.to_array(out))
+    }
     let ab = p003546a0_vec_to_bytes(a)
     let bb = p003546a0_vec_to_bytes(b)
     let out: [u8; 16] = [0u8; 16]
@@ -158,31 +164,29 @@ priv fn p003546a0_alignr(a: simd<u32, 4>, b: simd<u32, 4>, imm: u32) -> simd<u32
 @inline(always)
 @overflow(wrap)
 priv fn p003546a0_vperm(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>) -> simd<u32, 4> {
-    let ab = p003546a0_vec_to_bytes(a)
-    let bb = p003546a0_vec_to_bytes(b)
-    let cb = p003546a0_vec_to_bytes(c)
-    let out: [u8; 16] = [0u8; 16]
-    let i: u64 = 0u64
-    while i < 16u64 {
-        let sel = cb[i]
-        let idx = (sel & 0x0Fu8).to_u64()
-        out[i] = if (sel & 0x10u8) != 0u8 { bb[idx] } else { ab[idx] }
-        i += 1u64
-    }
-    p003546a0_vec_from_bytes(out)
+    let ab = std.simd.u8x16.from_array(p003546a0_vec_to_bytes(a))
+    let bb = std.simd.u8x16.from_array(p003546a0_vec_to_bytes(b))
+    let cb = std.simd.u8x16.from_array(p003546a0_vec_to_bytes(c))
+    let idx = cb & std.simd.u8x16.splat(0x0Fu8)
+    let use_b = (cb & std.simd.u8x16.splat(0x10u8)) != std.simd.u8x16.splat(0u8)
+    let out = std.simd.u8x16.select(
+        use_b,
+        std.simd.u8x16.swizzle(bb, idx),
+        std.simd.u8x16.swizzle(ab, idx),
+    )
+    p003546a0_vec_from_bytes(std.simd.u8x16.to_array(out))
 }
 
 // lvsl base byte: bytes (base + i) mod 256.
 @inline(always)
 @overflow(wrap)
 priv fn p003546a0_lvsl(base: u8) -> simd<u32, 4> {
-    let out: [u8; 16] = [0u8; 16]
-    let i: u64 = 0u64
-    while i < 16u64 {
-        out[i] = (base.to_u32() + i.to_u32()).to_u8()
-        i += 1u64
-    }
-    p003546a0_vec_from_bytes(out)
+    let lanes = std.simd.u8x16.from_array([
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    ])
+    let out = std.simd.u8x16.wrapping_add(std.simd.u8x16.splat(base), lanes)
+    p003546a0_vec_from_bytes(std.simd.u8x16.to_array(out))
 }
 
 // _mm_shuffle_epi32(v, imm).

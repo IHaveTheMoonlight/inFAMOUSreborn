@@ -142,6 +142,11 @@ priv fn drawlist_copy_vm_to_slice(
     let dlen = dst.len()
     if size <= 64u64 && dlen >= 64u64
         && src <= vlen && vlen - src >= size {
+        while k + 32u64 <= size {
+            let v = std.simd.u8x32.load(vm, src + k)
+            std.simd.u8x32.store(v, mut dst, k)
+            k += 32u64
+        }
         while k + 16u64 <= size {
             let v = std.simd.u8x16.load(vm, src + k)
             std.simd.u8x16.store(v, mut dst, k)
@@ -182,6 +187,11 @@ priv fn drawlist_copy_slice_to_vm(
     let slen = src.len()
     if size <= 64u64 && slen >= 64u64
         && dst <= vlen && vlen - dst >= size {
+        while k + 32u64 <= size {
+            let v = std.simd.u8x32.load(src, k)
+            std.simd.u8x32.store(v, mut vm, dst + k)
+            k += 32u64
+        }
         while k + 16u64 <= size {
             let v = std.simd.u8x16.load(src, k)
             std.simd.u8x16.store(v, mut vm, dst + k)
@@ -222,6 +232,11 @@ priv fn drawlist_copy_vm_range(
     if size <= 64u64
         && dst <= vlen && vlen - dst >= size
         && src <= vlen && vlen - src >= size {
+        while k + 32u64 <= size {
+            let v = std.simd.u8x32.load(vm, src + k)
+            std.simd.u8x32.store(v, mut vm, dst + k)
+            k += 32u64
+        }
         while k + 16u64 <= size {
             let v = std.simd.u8x16.load(vm, src + k)
             std.simd.u8x16.store(v, mut vm, dst + k)
@@ -266,6 +281,13 @@ priv fn drawlist_swap_elements(
     if size <= 64u64
         && off_a <= vlen && vlen - off_a >= size
         && off_b <= vlen && vlen - off_b >= size {
+        while k + 32u64 <= size {
+            let va = std.simd.u8x32.load(vm, off_a + k)
+            let vb = std.simd.u8x32.load(vm, off_b + k)
+            std.simd.u8x32.store(vb, mut vm, off_a + k)
+            std.simd.u8x32.store(va, mut vm, off_b + k)
+            k += 32u64
+        }
         while k + 16u64 <= size {
             let va = std.simd.u8x16.load(vm, off_a + k)
             let vb = std.simd.u8x16.load(vm, off_b + k)

@@ -109,12 +109,26 @@ pub fn native_spurs_scan_done_window(
     let mut_i = start_idx.to_u64()
     if mut_i > n { mut_i = n }
 
+    let zero32 = std.simd.u8x32.splat(0u8)
     let zero16 = std.simd.u8x16.splat(0u8)
     let first: u64 = n
     let end: u64 = n
     let found: bool = false
 
     let i = mut_i
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load(vm, done_off + i)
+        let mask = std.simd.boolx32.bitmask(v == zero32)
+        if mask != 0u32 {
+            if !found {
+                first = i + std.u32.trailing_zeros(mask).to_u64()
+                found = true
+            }
+            let highest = 31u32 - std.u32.leading_zeros(mask)
+            end = i + highest.to_u64() + 1u64
+        }
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let v = std.simd.u8x16.load(vm, done_off + i)
         let mask = std.simd.boolx16.bitmask(v == zero16)
@@ -202,12 +216,32 @@ pub fn native_spurs_topo_pack_chain(
 
     // Clear state[] and copy the original slot pointer table into ptrs_ea so
     // slot_jobs_ea can be rewritten in place without clobbering unread inputs.
-    let i: u64 = 0u64
-    while i < n {
-        vm[state_off + i] = 0u8
-        let p = std.bytes.load_u32_be(vm, slot_off + i * 4u64)
-        std.bytes.store_u32_be_slice(mut vm, ptrs_off + i * 4u64, p)
-        i += 1u64
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let si: u64 = 0u64
+    while si + 64u64 <= n {
+        std.simd.u8x16.store(zero16, mut vm, state_off + si)
+        std.simd.u8x16.store(zero16, mut vm, state_off + si + 16u64)
+        std.simd.u8x16.store(zero16, mut vm, state_off + si + 32u64)
+        std.simd.u8x16.store(zero16, mut vm, state_off + si + 48u64)
+        si += 64u64
+    }
+    while si + 16u64 <= n {
+        std.simd.u8x16.store(zero16, mut vm, state_off + si)
+        si += 16u64
+    }
+    while si < n {
+        vm[state_off + si] = 0u8
+        si += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci + 32u64 <= words {
+        let v = std.simd.u8x32.load(vm, slot_off + ci)
+        std.simd.u8x32.store(v, mut vm, ptrs_off + ci)
+        ci += 32u64
+    }
+    while ci < words {
+        vm[ptrs_off + ci] = vm[slot_off + ci]
+        ci += 1u64
     }
 
     let packed: u64 = 0u64
@@ -274,11 +308,15 @@ pub fn native_spurs_topo_pack_chain(
         root += 1u64
     }
 
-    // Publish the packed pointer order into ptrs_ea as well.
+    // Publish the packed pointer order into ptrs_ea as well (raw byte copy).
     let j: u64 = 0u64
-    while j < n {
-        let p = std.bytes.load_u32_be(vm, slot_off + j * 4u64)
-        std.bytes.store_u32_be_slice(mut vm, ptrs_off + j * 4u64, p)
+    while j + 32u64 <= words {
+        let v = std.simd.u8x32.load(vm, slot_off + j)
+        std.simd.u8x32.store(v, mut vm, ptrs_off + j)
+        j += 32u64
+    }
+    while j < words {
+        vm[ptrs_off + j] = vm[slot_off + j]
         j += 1u64
     }
 
@@ -331,21 +369,37 @@ pub fn native_spurs_find_next_ready(
             | (end_idx.to_u32().to_u64())
     }
 
+    let zero32 = std.simd.u8x32.splat(0u8)
     let zero16 = std.simd.u8x16.splat(0u8)
     let r28 = cur_r28
     let idx = start_idx
 
     while idx < end_idx {
-        // SIMD fast-skip nonzero done[] bytes while a full 16-byte block fits.
-        while end_idx - idx >= 16i32 {
-            let v = std.simd.u8x16.load(vm, done_off + idx.to_u64())
-            let mask = std.simd.boolx16.bitmask(v == zero16)
+        // SIMD fast-skip nonzero done[] bytes while a full 32/16-byte block fits.
+        let found_zero = false
+        while end_idx - idx >= 32i32 {
+            let v = std.simd.u8x32.load(vm, done_off + idx.to_u64())
+            let mask = std.simd.boolx32.bitmask(v == zero32)
             if mask == 0u32 {
-                idx += 16i32
-                continue
+                idx += 32i32
+            } else {
+                idx += std.u32.trailing_zeros(mask).to_i32()
+                found_zero = true
+                break
             }
-            idx += std.u32.trailing_zeros(mask).to_i32()
-            break
+        }
+        if !found_zero {
+            while end_idx - idx >= 16i32 {
+                let v = std.simd.u8x16.load(vm, done_off + idx.to_u64())
+                let mask = std.simd.boolx16.bitmask(v == zero16)
+                if mask == 0u32 {
+                    idx += 16i32
+                } else {
+                    idx += std.u32.trailing_zeros(mask).to_i32()
+                    found_zero = true
+                    break
+                }
+            }
         }
         if idx >= end_idx { break }
 

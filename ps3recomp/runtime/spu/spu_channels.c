@@ -555,6 +555,34 @@ static inline __attribute__((always_inline)) void spu_ch_dma_copy(uint8_t* d, co
     }
     spu_ch_dma_copy_large(d, s, n);
 }
+/* Exact 16-byte-multiple spans <=128 B (the overwhelming DMA size class):
+ * selecting a constant size lets spu_dma_copy fold each branch to straight-line
+ * SIMD moves, so the hot path never reaches its out-of-line overlap helper and
+ * needs no callee-saved frame across a copy call. */
+static inline __attribute__((always_inline)) void spu_ch_dma_copy_aligned128(
+    uint8_t* d, const uint8_t* s, uint32_t n)
+{
+    if (n <= 32u) {
+        if (n == 16u) spu_dma_copy(d, s, 16u);
+        else          spu_dma_copy(d, s, 32u);
+    } else if (n <= 64u) {
+        if (n == 48u) spu_dma_copy(d, s, 48u);
+        else          spu_dma_copy(d, s, 64u);
+    } else if (n <= 96u) {
+        if (n == 80u) spu_dma_copy(d, s, 80u);
+        else          spu_dma_copy(d, s, 96u);
+    } else {
+        if (n == 112u) spu_dma_copy(d, s, 112u);
+        else          spu_dma_copy(d, s, 128u);
+    }
+}
+/* Out-of-line arbitrary-size copy for the GET/DMA-list fast paths: keeps the
+ * overlap/scalar-tail branches from inflating their hot loop frames. */
+static __attribute__((noinline)) void spu_ch_dma_copy_irregular(
+    uint8_t* d, const uint8_t* s, uint32_t n)
+{
+    spu_ch_dma_copy(d, s, n);
+}
 /* Single-line reservation bitmap test, same semantics as spu_dma.h's
  * spu_coh_range_reserved_fast specialized for a0 == a1. The hot plain PUT and
  * list PUT paths check one line at a time, so keep the multi-line 64-bit scan
@@ -2535,6 +2563,18 @@ static __attribute__((noinline)) void spu_put_post_copy_line_slow(
  * its own smaller frame/code footprint (the GET path has no coherence fence,
  * the PUT path has no overlay validation). Shared validation stays in the
  * tiny leaf dispatcher below, which needs no frame. */
+/* Non-multiple-of-16 GET/PUT spans take spu_dma_copy's out-of-line overlap
+ * helper, which forces the leaf exact-size paths to preserve context
+ * callee-saved registers across a call. Tail-call these helpers instead so the
+ * validated 16-byte-multiple spans stay frame-free straight-line SIMD moves. */
+static __attribute__((noinline)) void spu_wrch_mfc_plain_get_irregular_fast(
+    spu_context* ctx)
+{
+    const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    const uint32_t ea = ctx->mfc_eal;
+    const uint32_t sz = ctx->mfc_size;
+    spu_ch_dma_copy_irregular(ctx->ls + m_lsa, vm_base + ea, sz);
+}
 static __attribute__((noinline)) void spu_wrch_mfc_plain_get_fast(
     spu_context* ctx, uint32_t v)
 {
@@ -2550,10 +2590,33 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_get_fast(
             !(ctx->image_id == 2 && m_lsa == 0xC00u) &&
             ((g_spu_ovl_fast_skip ^ 1) | g_occ_live) == 0, 1) &&
         __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
-        spu_ch_dma_copy(ctx->ls + m_lsa, vm_base + ea, sz);
+        if (__builtin_expect((sz & 15u) != 0u, 0)) {
+            spu_wrch_mfc_plain_get_irregular_fast(ctx);
+            return;
+        }
+        if (__builtin_expect(sz <= 128u, 1))
+            spu_ch_dma_copy_aligned128(ctx->ls + m_lsa, vm_base + ea, sz);
+        else
+            spu_ch_dma_copy_large(ctx->ls + m_lsa, vm_base + ea, sz);
         return;
     }
     spu_wrch_mfc_cmd_slow(ctx, v);
+}
+
+/* Single-line PUT span with a non-multiple-of-16 size: same copy/fence/notify
+ * tail as the fast path, kept out of line so the exact-size path needs no
+ * callee-saved frame. */
+static __attribute__((noinline)) void spu_wrch_mfc_plain_put_line_irregular_fast(
+    spu_context* ctx, uint32_t a0)
+{
+    const uint32_t ea = ctx->mfc_eal;
+    const uint32_t sz = ctx->mfc_size;
+    const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    spu_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
+    spu_seq_cst_fence();
+    const int need_notify = spu_ch_line_reserved_fast(a0);
+    if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0))
+        spu_put_post_copy_line_slow(ctx, a0, need_notify);
 }
 static __attribute__((noinline)) void spu_wrch_mfc_plain_put_span_fast(
     spu_context* ctx, uint32_t v)
@@ -2569,10 +2632,10 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_put_span_fast(
             const uint32_t csz = ctx->mfc_size;
             if (__builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, cea, csz), 1)) {
                 const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
-                if (__builtin_expect(csz <= 128u, 1))
-                    spu_dma_copy(vm_base + cea, ctx->ls + m_lsa, csz);
+                if (__builtin_expect((csz & 15u) == 0u, 1))
+                    spu_ch_dma_copy_aligned128(vm_base + cea, ctx->ls + m_lsa, csz);
                 else
-                    spu_ch_dma_copy_large(vm_base + cea, ctx->ls + m_lsa, csz);
+                    spu_ch_dma_copy_irregular(vm_base + cea, ctx->ls + m_lsa, csz);
                 spu_seq_cst_fence();
                 const uint32_t ea2 = ctx->mfc_eal;
                 const uint32_t sz2 = ctx->mfc_size;
@@ -2652,8 +2715,12 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_put_fast(
          * callee-saved register). */
         if (__builtin_expect(!spu_ch_line_reserved_fast(a0), 1) &&
             __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, a0, 1u), 1)) {
+            if (__builtin_expect((sz & 15u) != 0u, 0)) {
+                spu_wrch_mfc_plain_put_line_irregular_fast(ctx, a0);
+                return;
+            }
             const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
-            spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
+            spu_ch_dma_copy_aligned128(vm_base + ea, ctx->ls + m_lsa, sz);
             spu_seq_cst_fence();
             const int need_notify = spu_ch_line_reserved_fast(a0);
             if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0))
@@ -2796,7 +2863,14 @@ static __attribute__((noinline)) void spu_wrch_mfc_list_get_fast(
                     !(img_is_2 && transfer_lsa == 0xC00u) &&
                     (!rc_any || !spu_rc_overlaps_lsa_any(ctx, transfer_lsa, xfer_size)) &&
                     mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
-                spu_ch_dma_copy(ls_base + transfer_lsa, vm + eal, xfer_size);
+                if (__builtin_expect((xfer_size & 15u) == 0u, 1)) {
+                    if (__builtin_expect(xfer_size <= 128u, 1))
+                        spu_ch_dma_copy_aligned128(ls_base + transfer_lsa, vm + eal, xfer_size);
+                    else
+                        spu_ch_dma_copy_large(ls_base + transfer_lsa, vm + eal, xfer_size);
+                } else {
+                    spu_ch_dma_copy_irregular(ls_base + transfer_lsa, vm + eal, xfer_size);
+                }
                 if (__builtin_expect(dmastat, 0)) {
                     g_spu_dmastat.n_get++;
                     g_spu_dmastat.b_get += xfer_size;
@@ -2855,7 +2929,14 @@ static __attribute__((noinline)) void spu_wrch_mfc_list_put_fast(
                 const uint32_t a0 = eal & ~127u;
                 const uint32_t a1 = (eal + xfer_size - 1u) & ~127u;
                 if (__builtin_expect(!spu_ch_range_reserved_fast(a0, a1), 1)) {
-                    spu_ch_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
+                    if (__builtin_expect((xfer_size & 15u) == 0u, 1)) {
+                        if (__builtin_expect(xfer_size <= 128u, 1))
+                            spu_ch_dma_copy_aligned128(vm + eal, ls_base + transfer_lsa, xfer_size);
+                        else
+                            spu_ch_dma_copy_large(vm + eal, ls_base + transfer_lsa, xfer_size);
+                    } else {
+                        spu_ch_dma_copy_irregular(vm + eal, ls_base + transfer_lsa, xfer_size);
+                    }
                     spu_seq_cst_fence();
                     if (__builtin_expect(spu_ch_range_reserved_fast(a0, a1), 0))
                         spu_coh_notify_span_slow(ctx, a0, a1);

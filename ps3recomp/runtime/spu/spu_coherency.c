@@ -18,6 +18,16 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#if defined(__AVX2__) || defined(__AVX__)
+#  include <immintrin.h>
+#elif defined(__SSE4_1__)
+#  include <smmintrin.h>
+#endif
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#  include <arm_neon.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -304,7 +314,10 @@ static _Alignas(128) volatile int s_coh_hi = 0;
 
 /* Policy contexts are reset with memset between runs, so a slot cannot live in
  * spu_context itself.  Cache recent ctx->slot mappings per host worker instead;
- * the pointer is validated against the registry to make reuse/unregister safe. */
+ * the pointer is validated against the registry to make reuse/unregister safe.
+ * Every entry written by coh_cache_slot_mru carries a slot in
+ * [0, SPU_COH_MAX_CTX), so the hot lookups need only the registry identity
+ * check, not a redundant range check. */
 typedef struct { spu_context* ctx; int slot; } CohTlsEnt;
 static SPU_THREAD_LOCAL CohTlsEnt t_coh_slots[16];
 static SPU_THREAD_LOCAL unsigned t_coh_slot_next;
@@ -355,8 +368,7 @@ static __attribute__((noinline)) int coh_find_slot_tls_miss(spu_context* ctx)
     for (int k = 1; k < 16; k++) {
         if (t_coh_slots[k].ctx == ctx) {
             int s = t_coh_slots[k].slot;
-            if (s >= 0 && s < SPU_COH_MAX_CTX &&
-                __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx) {
+            if (__atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx) {
                 /* Promote to MRU slot 0 */
                 CohTlsEnt tmp = t_coh_slots[0];
                 t_coh_slots[0] = t_coh_slots[k];
@@ -373,8 +385,7 @@ static inline int coh_find_slot_tls(spu_context* ctx)
 {
     if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
         int s = t_coh_slots[0].slot;
-        if (__builtin_expect(s >= 0 && s < SPU_COH_MAX_CTX &&
-                             __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx, 1))
+        if (__builtin_expect(__atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx, 1))
             return s;
         t_coh_slots[0].ctx = NULL;
     }
@@ -506,8 +517,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     if (__builtin_expect(!ctx, 0)) return;
     if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
         const int s0 = t_coh_slots[0].slot;
-        if (__builtin_expect(s0 >= 0 && s0 < SPU_COH_MAX_CTX &&
-                             __atomic_load_n(&s_coh_ctxs[s0], __ATOMIC_ACQUIRE) == ctx, 1)) {
+        if (__builtin_expect(__atomic_load_n(&s_coh_ctxs[s0], __ATOMIC_ACQUIRE) == ctx, 1)) {
             coh_reserve_slot_update(ctx, line, s0, 1, 0);
             return;
         }
@@ -536,8 +546,7 @@ void spu_coh_release(spu_context* ctx)
     if (!ctx) return;
     if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
         const int s = t_coh_slots[0].slot;
-        if (__builtin_expect(s >= 0 && s < SPU_COH_MAX_CTX &&
-                             __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx, 1)) {
+        if (__builtin_expect(__atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx, 1)) {
             /* Clear only this slot's private 128B line; notify_write on the stripe lazily
              * clears the stripe bit under its own lock. Zero LOCK ops, zero lock contention
              * (safe even when called without the stripe lock, e.g. spu_ch_check_resv). */
@@ -585,8 +594,7 @@ static inline __attribute__((always_inline)) int coh_release_slot_fast(
 {
     if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
         const int s = t_coh_slots[0].slot;
-        if (__builtin_expect(s >= 0 && s < SPU_COH_MAX_CTX &&
-                             __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx, 1)) {
+        if (__builtin_expect(__atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx, 1)) {
             CohRline* const rline = &s_coh_rline[s];
             if (__atomic_load_n(&rline->v, __ATOMIC_RELAXED) != 0u)
                 __atomic_store_n(&rline->v, 0u, __ATOMIC_RELEASE);
@@ -840,14 +848,31 @@ void spu_coh_notify_write(uint32_t ea)
  * visible, clears it, then releases/unlocks. */
 static inline __attribute__((always_inline)) int coh_stripe_reserved(const LLStripe* stripe)
 {
+    /* Called with the stripe lock held, so the 4-word mask is quiescent:
+     * an xmm pair of loads (ptest, SSE4.1+/AVX) or NEON test avoids the 4-load
+     * chain without pulling YMM/vzeroupper into the leaf unlock tails. Plain
+     * SSE2 uses the scalar path: its zero-test needs more ops than 4 ORs. */
+#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX2__)
+    const uint64_t* const rm = stripe->resv_mask;
+    const __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(rm + 0));
+    const __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(rm + 2));
+    const __m128i m = _mm_or_si128(a, b);
+    return !_mm_testz_si128(m, m);
+#elif defined(__aarch64__) && !defined(__AARCH64EB__) && \
+      (defined(__ARM_NEON) || defined(__ARM_NEON__))
+    const uint64_t* const rm = stripe->resv_mask;
+    const uint64x2_t m = vorrq_u64(vld1q_u64(rm + 0), vld1q_u64(rm + 2));
+    return (vgetq_lane_u64(m, 0) | vgetq_lane_u64(m, 1)) != 0ull;
+#else
     const volatile uint64_t* const rm = stripe->resv_mask;
-    /* Volatile sequential OR: keeps this 4-word test scalar (no AVX2 ymm
-     * stack realignment in the leaf fast path) and uses one accumulator. */
+    /* Volatile sequential OR: keeps this 4-word test scalar on targets without
+     * 128-bit SIMD and uses one accumulator. */
     uint64_t m = rm[0];
     m |= rm[1];
     m |= rm[2];
     m |= rm[3];
     return m != 0ull;
+#endif
 }
 
 static __attribute__((noinline, cold)) void coh_putllc_unlock_release_slow(

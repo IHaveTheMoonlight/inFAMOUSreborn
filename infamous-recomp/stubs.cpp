@@ -424,10 +424,56 @@ static int infamous_intro_fmv_skip(void)
     return 0;
 }
 
+extern "C" void (*volatile g_savedata_post_load_fn)(void);
+
+/* Repair any corrupted node IDs or pointer cycles in Scream/valloc's 32-node
+ * audio-ducking singly-linked list (nodes[32] at 0x009D7C08, stride 0x20,
+ * head at 0x009D8008) before world reload walks it in func_00510A70. */
+static void infamous_sanitize_valloc_duck_list(void)
+{
+    static const uint32_t BASE = 0x009D7C08u;
+    static const uint32_t HEAD = 0x009D8008u;
+    if (!vm_base || !pm_readable(BASE, 0x404u)) return;
+    int fixed_ids = 0, fixed_cycle = 0;
+    for (uint32_t i = 0; i < 32u; i++) {
+        uint32_t ea = BASE + (i << 5);
+        uint32_t id = vm_read32(ea);
+        if (id != i) {
+            vm_write32(ea, i);
+            fixed_ids++;
+        }
+    }
+    uint32_t head = vm_read32(HEAD);
+    uint32_t seen = 0u;
+    uint32_t prev_ea = 0u;
+    uint32_t cur = head;
+    while (cur != 0u) {
+        if (cur < BASE || cur >= HEAD || ((cur - BASE) & 0x1Fu) != 0u) {
+            if (prev_ea) vm_write32(prev_ea + 0x1Cu, 0u);
+            else vm_write32(HEAD, 0u);
+            fixed_cycle++;
+            break;
+        }
+        uint32_t idx = (cur - BASE) >> 5;
+        if (seen & (1u << idx)) {
+            if (prev_ea) vm_write32(prev_ea + 0x1Cu, 0u);
+            else vm_write32(HEAD, 0u);
+            fixed_cycle++;
+            break;
+        }
+        seen |= (1u << idx);
+        prev_ea = cur;
+        cur = vm_read32(cur + 0x1Cu);
+    }
+    std::fprintf(stderr, "[savedata-reload] valloc duck list head=0x%08X fixed_ids=%d fixed_cycle=%d\n",
+                 head, fixed_ids, fixed_cycle);
+}
+
 extern "C" void ps3_load_prx_modules(void)
 {
     g_uiov_paused_fn = infamous_paused_probe;
     g_pad_intro_skip_fn = infamous_intro_fmv_skip;
+    g_savedata_post_load_fn = infamous_sanitize_valloc_duck_list;
     infamous_clock_probe::init();
     ps3_sampler_start();
     infamous_hangdump_start();

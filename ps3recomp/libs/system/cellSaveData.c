@@ -63,6 +63,9 @@
 static char s_save_root[1024] = "./gamedata/dev_hdd0/home/00000001/savedata";
 static volatile int s_save_root_ready = 0;
 
+/* Optional game-specific hook invoked after a successful ListLoad2. */
+void (*volatile g_savedata_post_load_fn)(void) = NULL;
+
 #ifdef _WIN32
 /* Optional in-game overlay hooks (implemented in libs/video/rsx_ui_overlay.c). */
 extern int  uiov_dialog_available(void);
@@ -1560,8 +1563,10 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
     free(dirList);
     if (result == CELL_SAVEDATA_ERROR_NODATA)
         return CELL_SAVEDATA_RET_CANCEL;
-    if (result == CELL_OK)
+    if (result == CELL_OK) {
+        if (g_savedata_post_load_fn) g_savedata_post_load_fn();
         savedata_notify_toast("Game Loaded", selectedDir);
+    }
     return result;
 }
 

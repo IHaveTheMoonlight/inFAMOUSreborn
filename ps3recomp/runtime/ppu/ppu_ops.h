@@ -72,6 +72,43 @@
 #  include <intrin.h>
 #endif
 
+/* Aligned broadcast constants for VPERM.  The volatile lvalue keeps GCC from
+ * folding the load back into an immediate splat (movd+pshufd), so it uses a
+ * single memory operand instead. */
+#if PPU_OPS_SSE41
+#  if defined(_MSC_VER)
+static __declspec(align(16)) const unsigned char ppu_ops_vperm_0f[16] = {
+    0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,
+    0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F };
+#  else
+static volatile const unsigned char ppu_ops_vperm_0f[16] __attribute__((aligned(16), unused)) = {
+    0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,
+    0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F };
+#  endif
+#elif PPU_OPS_SSSE3
+#  if defined(_MSC_VER)
+static __declspec(align(16)) const unsigned char ppu_ops_vperm_1f[16] = {
+    0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,
+    0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F };
+static __declspec(align(16)) const unsigned char ppu_ops_vperm_70[16] = {
+    0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,
+    0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70 };
+static __declspec(align(16)) const unsigned char ppu_ops_vperm_f0[16] = {
+    0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,
+    0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,0xF0 };
+#  else
+static volatile const unsigned char ppu_ops_vperm_1f[16] __attribute__((aligned(16), unused)) = {
+    0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,
+    0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F };
+static volatile const unsigned char ppu_ops_vperm_70[16] __attribute__((aligned(16), unused)) = {
+    0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,
+    0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70 };
+static volatile const unsigned char ppu_ops_vperm_f0[16] __attribute__((aligned(16), unused)) = {
+    0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,
+    0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,0xF0,0xF0 };
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -135,22 +172,19 @@ static PPU_FORCEINLINE uint64_t ppu_ops_cntlzd_(uint64_t v)
 #endif
 }
 
+/* PPC sraw shifts a 32-bit sign-extended value arithmetically.  Shifting the
+ * sign-extended 64-bit value gives both the result (all-sign for counts >=32)
+ * and the shifted-out-bit test directly for every count <=63; no min/hi mask
+ * arithmetic is needed.  Saturating out-of-range counts preserves the old
+ * behaviour for callers that do not mask to the PPC 6-bit count. */
 static PPU_FORCEINLINE int32_t ppu_ops_sraw_(ppu_context* ctx, int32_t s, uint32_t n)
 {
-    uint32_t u = (uint32_t)s;
-    uint32_t hi = (uint32_t)(n >= 32u);   /* 0/1: shift count >= 32 */
-    /* eff = n for n < 32, else 31; branchless and defined for every n. */
-    uint32_t eff = (n & 31u) | ((0u - hi) & 31u);
-    int32_t r = s >> eff;
-#if PPU_OPS_BMI2
-    uint32_t lost = _bzhi_u32(u, n);
-#else
-    /* All shifted-out bits: low (n & 31) mask, or all ones when n >= 32. */
-    uint32_t lost = u & (((1u << (n & 31u)) - 1u) | (0u - hi));
-#endif
-    uint32_t ca = (u >> 31) & (uint32_t)(lost != 0u);
+    uint32_t sh = n > 63u ? 63u : n;
+    uint64_t w = (uint64_t)(int64_t)s;
+    int64_t r = (int64_t)w >> sh;
+    uint32_t ca = ((uint32_t)s >> 31) & (uint32_t)(w != ((uint64_t)r << sh));
     ppu_ops_set_ca_(ctx, ca);
-    return r;
+    return (int32_t)r;
 }
 
 static PPU_FORCEINLINE int64_t ppu_ops_srad_(ppu_context* ctx, int64_t s, uint32_t n)
@@ -160,13 +194,9 @@ static PPU_FORCEINLINE int64_t ppu_ops_srad_(ppu_context* ctx, int64_t s, uint32
     /* eff = n for n < 64, else 63; branchless and defined for every n. */
     uint32_t eff = (n & 63u) | ((0u - hi) & 63u);
     int64_t r = s >> eff;
-#if PPU_OPS_BMI2 && (defined(__x86_64__) || defined(_M_X64))
-    uint64_t lost = _bzhi_u64(u, n);
-#else
-    /* All shifted-out bits: low (n & 63) mask, or all ones when n >= 64. */
-    uint64_t lost = u & (((1ull << (n & 63u)) - 1ull) | (uint64_t)(0ull - (uint64_t)hi));
-#endif
-    uint32_t ca = (uint32_t)(u >> 63) & (uint32_t)(lost != 0ull);
+    /* A left shift by eff reconstructs u with the shifted-out bits cleared. */
+    uint32_t lost = hi | (uint32_t)(u != ((uint64_t)r << eff));
+    uint32_t ca = (uint32_t)(u >> 63) & lost;
     ppu_ops_set_ca_(ctx, ca);
     return r;
 }
@@ -414,19 +444,20 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
 } while(0)
 
 /* 64-bit shifts.
- * _n is masked to 0..127: bit 6 selects "shift count >= 64" -> result 0.
- * The low 6 bits drive the shift; the result is ANDed with 0 - (bit6 == 0)
- * ((_n >> 6) - 1 is all-ones for 0, zero for 1), branchless on all targets. */
+ * Bit 6 of the PPC 7-bit count selects "shift count >= 64" -> result 0.
+ * The low 6 bits drive the shift; selecting zero directly with a conditional
+ * lets GCC emit a test/branch (usually not taken) and Clang a test/cmov
+ * without materialising the all-ones mask. */
 #define PPU_SLD(ctx, rd, rs, rb) do {                               \
-    uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x7Fu;                 \
-    uint64_t _r = (ctx)->gpr[rs] << (_n & 0x3Fu);                   \
-    (ctx)->gpr[rd] = _r & ((uint64_t)(_n >> 6) - 1ULL);             \
+    uint64_t _c = (ctx)->gpr[rb];                                   \
+    uint64_t _r = (ctx)->gpr[rs] << (_c & 0x3Fu);                   \
+    (ctx)->gpr[rd] = (_c & 0x40u) ? 0ULL : _r;                      \
 } while(0)
 
 #define PPU_SRD(ctx, rd, rs, rb) do {                               \
-    uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x7Fu;                 \
-    uint64_t _r = (ctx)->gpr[rs] >> (_n & 0x3Fu);                   \
-    (ctx)->gpr[rd] = _r & ((uint64_t)(_n >> 6) - 1ULL);             \
+    uint64_t _c = (ctx)->gpr[rb];                                   \
+    uint64_t _r = (ctx)->gpr[rs] >> (_c & 0x3Fu);                   \
+    (ctx)->gpr[rd] = (_c & 0x40u) ? 0ULL : _r;                      \
 } while(0)
 
 #define PPU_SRAD(ctx, rd, rs, rb) \
@@ -968,7 +999,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
     __m128i _a   = _mm_load_si128((const __m128i*)&(ctx)->vr[va]); \
     __m128i _b   = _mm_load_si128((const __m128i*)&(ctx)->vr[vb]); \
     __m128i _c   = _mm_load_si128((const __m128i*)&(ctx)->vr[vc]); \
-    __m128i _idx = _mm_and_si128(_c, _mm_set1_epi8(0x0F));         \
+    __m128i _idx = _mm_and_si128(_c, _mm_load_si128((const __m128i*)ppu_ops_vperm_0f)); \
     __m128i _pa  = _mm_shuffle_epi8(_a, _idx);                     \
     __m128i _pb  = _mm_shuffle_epi8(_b, _idx);                     \
     /* blendv reads only bit 7 of each byte; the 16-bit shift puts control \
@@ -981,9 +1012,12 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_VPERM(ctx, vd, va, vb, vc) do {                        \
     __m128i _a   = _mm_load_si128((const __m128i*)&(ctx)->vr[va]); \
     __m128i _b   = _mm_load_si128((const __m128i*)&(ctx)->vr[vb]); \
-    __m128i _m   = _mm_and_si128(_mm_load_si128((const __m128i*)&(ctx)->vr[vc]), _mm_set1_epi8(0x1F)); \
-    __m128i _pa  = _mm_shuffle_epi8(_a, _mm_add_epi8(_m, _mm_set1_epi8(0x70))); \
-    __m128i _pb  = _mm_shuffle_epi8(_b, _mm_sub_epi8(_m, _mm_set1_epi8(0x10))); \
+    __m128i _m   = _mm_and_si128(_mm_load_si128((const __m128i*)&(ctx)->vr[vc]), \
+                                 _mm_load_si128((const __m128i*)ppu_ops_vperm_1f)); \
+    __m128i _pa  = _mm_shuffle_epi8(_a, _mm_add_epi8(_m, \
+                                 _mm_load_si128((const __m128i*)ppu_ops_vperm_70))); \
+    __m128i _pb  = _mm_shuffle_epi8(_b, _mm_add_epi8(_m, \
+                                 _mm_load_si128((const __m128i*)ppu_ops_vperm_f0))); \
     _mm_store_si128((__m128i*)&(ctx)->vr[vd], _mm_or_si128(_pa, _pb)); \
 } while(0)
 #elif PPU_OPS_NEON

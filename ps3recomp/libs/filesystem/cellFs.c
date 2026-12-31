@@ -106,20 +106,24 @@ enum {
 };
 static int s_cellfs_diag_cache = -1;
 
+static CFS_NOINLINE u32 cellfs_diag_init_(void)
+{
+    u32 m = 0;
+    if (getenv("PS3_FSLOG") != NULL || getenv("CELLFS_LOG") != NULL)
+        m |= CFS_DIAG_LOG;
+    {
+        const char* e = getenv("PS3_FSLOG_BT");
+        if (e && *e && *e != '0') m |= CFS_DIAG_BT | CFS_DIAG_LOG;
+    }
+    CFS_STORE_RLX32(&s_cellfs_diag_cache, (int)m);
+    return m;
+}
+
 static inline u32 cellfs_diag(void)
 {
     int v = CFS_LOAD_RLX32(&s_cellfs_diag_cache);
-    if (CFS_UNLIKELY(v < 0)) {
-        u32 m = 0;
-        if (getenv("PS3_FSLOG") != NULL || getenv("CELLFS_LOG") != NULL)
-            m |= CFS_DIAG_LOG;
-        {
-            const char* e = getenv("PS3_FSLOG_BT");
-            if (e && *e && *e != '0') m |= CFS_DIAG_BT | CFS_DIAG_LOG;
-        }
-        v = (int)m;
-        CFS_STORE_RLX32(&s_cellfs_diag_cache, v);
-    }
+    if (CFS_UNLIKELY(v < 0))
+        return cellfs_diag_init_();
     return (u32)v;
 }
 
@@ -435,11 +439,13 @@ static inline int fs_prefix_is_readonly(const char* ps3_prefix)
 
 /* Positive stats are cached only for the two read-only mount prefixes above.
  * Checking the guest path first lets writable mounts skip the shared
- * stat-cache mutex entirely on every TLS miss. */
-static inline int fs_ps3_path_could_be_readonly(const char* p)
+ * stat-cache mutex entirely on every TLS miss. Length-aware so the common
+ * non-/dev path pays one or two inline byte compares, never a strncmp call. */
+static inline int fs_ps3_path_could_be_readonly(const char* p, size_t plen)
 {
-    if (p[0] != '/' || p[1] != 'd') return 0;
-    return strncmp(p, "/dev_bdvd", 9) == 0 || strncmp(p, "/dev_flash", 10) == 0;
+    if (plen < 9 || p[0] != '/' || p[1] != 'd') return 0;
+    if (memcmp(p, "/dev_bdvd", 9) == 0) return 1;
+    return plen >= 10 && memcmp(p, "/dev_flash", 10) == 0;
 }
 
 /* ps3_vfs_ps3game_fallback() only inspects paths containing PS3_GAME/ or
@@ -914,6 +920,7 @@ static FsFstatCacheEntry s_fstat_cache[MAX_OPEN_FILES];
 
 typedef struct {
     int  in_use;
+    size_t host_path_len;
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
 #ifdef _WIN32
     HANDLE           find_handle;
@@ -1265,6 +1272,54 @@ s32 cellFsLseek(CellFsFd fd, s64 offset, s32 whence, u64* pos)
     return CELL_OK;
 }
 
+/* Cold fstat path: host syscall, stat conversion, read-only cache fill and
+ * fallback. Kept out of line so the cached read-only hit has no HOST_STAT_T
+ * stack frame or stack canary. */
+static CFS_NOINLINE s32 cellfs_fstat_slow_(CellFsFd fd, FsFileSlot* sf,
+                                           CellFsStat* sbh, u8 flags)
+{
+    const int fd_ro = (flags & CFS_FD_RO) != 0;
+    const u32 gen_now = fd_ro ? CFS_LOAD_ACQ32(&s_stat_gen_pub) : 0;
+    if (fd_ro && (flags & CFS_STAT_VALID) && sf->cached_gen == gen_now) {
+        memcpy(sbh, &s_fstat_cache[fd].stat, sizeof(CellFsStat));
+        return CELL_OK;
+    }
+#ifdef _WIN32
+    int file_no = _fileno(sf->host_fp);
+    HOST_STAT_T hst;
+    if (HOST_FSTAT(file_no, &hst) == 0) {
+        CellFsStat tmp;
+        fill_cellfs_stat(&tmp, &hst);
+        memcpy(sbh, &tmp, sizeof(tmp));
+        if (fd_ro && CFS_LOAD_ACQ32(&s_stat_gen_pub) == gen_now) {
+            s_fstat_cache[fd].stat = tmp;
+            sf->cached_gen = gen_now;
+            sf->flags = (u8)(flags | CFS_STAT_VALID);
+        }
+        return CELL_OK;
+    }
+#else
+    int file_no = fileno(sf->host_fp);
+    HOST_STAT_T hst;
+    if (HOST_FSTAT(file_no, &hst) == 0) {
+        CellFsStat tmp;
+        fill_cellfs_stat(&tmp, &hst);
+        memcpy(sbh, &tmp, sizeof(tmp));
+        if (fd_ro && CFS_LOAD_ACQ32(&s_stat_gen_pub) == gen_now) {
+            s_fstat_cache[fd].stat = tmp;
+            sf->cached_gen = gen_now;
+            sf->flags = (u8)(flags | CFS_STAT_VALID);
+        }
+        return CELL_OK;
+    }
+#endif
+    memset(sbh, 0, sizeof(CellFsStat));
+    sbh->st_mode = CELL_FS_S_IFREG | CELL_FS_S_IRUSR | CELL_FS_S_IWUSR;
+    sbh->st_blksize = 4096;
+    cellfs_stat_to_be(sbh);
+    return CELL_OK;
+}
+
 /* NID: 0xEF3BBD5A */
 s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
 {
@@ -1283,41 +1338,14 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
 
     if (CFS_LIKELY(sf->host_fp)) {
         const u8 flags = sf->flags;
-        const int fd_ro = (flags & CFS_FD_RO) != 0;
-        const u32 gen_now = CFS_LOAD_ACQ32(&s_stat_gen_pub);
-        if (fd_ro && (flags & CFS_STAT_VALID) && sf->cached_gen == gen_now) {
-            memcpy(sbh, &s_fstat_cache[fd].stat, sizeof(CellFsStat));
-            return CELL_OK;
-        }
-#ifdef _WIN32
-        int file_no = _fileno(sf->host_fp);
-        HOST_STAT_T hst;
-        if (HOST_FSTAT(file_no, &hst) == 0) {
-            CellFsStat tmp;
-            fill_cellfs_stat(&tmp, &hst);
-            memcpy(sbh, &tmp, sizeof(tmp));
-            if (fd_ro && CFS_LOAD_ACQ32(&s_stat_gen_pub) == gen_now) {
-                s_fstat_cache[fd].stat = tmp;
-                sf->cached_gen = gen_now;
-                sf->flags = (u8)(flags | CFS_STAT_VALID);
+        if ((flags & (CFS_FD_RO | CFS_STAT_VALID)) == (CFS_FD_RO | CFS_STAT_VALID)) {
+            const u32 gen_now = CFS_LOAD_ACQ32(&s_stat_gen_pub);
+            if (sf->cached_gen == gen_now) {
+                memcpy(sbh, &s_fstat_cache[fd].stat, sizeof(CellFsStat));
+                return CELL_OK;
             }
-            return CELL_OK;
         }
-#else
-        int file_no = fileno(sf->host_fp);
-        HOST_STAT_T hst;
-        if (HOST_FSTAT(file_no, &hst) == 0) {
-            CellFsStat tmp;
-            fill_cellfs_stat(&tmp, &hst);
-            memcpy(sbh, &tmp, sizeof(tmp));
-            if (fd_ro && CFS_LOAD_ACQ32(&s_stat_gen_pub) == gen_now) {
-                s_fstat_cache[fd].stat = tmp;
-                sf->cached_gen = gen_now;
-                sf->flags = (u8)(flags | CFS_STAT_VALID);
-            }
-            return CELL_OK;
-        }
-#endif
+        return cellfs_fstat_slow_(fd, sf, sbh, flags);
     }
 
     /* Fallback */
@@ -1328,37 +1356,17 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
     return CELL_OK;
 }
 
-/* NID: 0x2CB51F0D */
-s32 cellFsStat(const char* path, CellFsStat* sb)
+/* Cold stat path: shared read-only cache lookup, guest path translation,
+ * host stat, fallback and cache fill. Out of line so the TLS cache hit does
+ * not reserve a 1 KB host-path frame or its stack canary. */
+static CFS_NOINLINE s32 cellfs_stat_slow_(const char* gp, CellFsStat* dst,
+                                          size_t plen, u64 h, int cacheable)
 {
-    const char* gp = gpath(path);
-    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
-        cellfs_stat_diag_log_(gp);
-
-    if (!path || !sb || !gp)
-        return CELL_EFAULT;
-
-    CellFsStat* dst = (CellFsStat*)gptr(sb);
-    if (!dst) return CELL_EFAULT;
-
-    size_t plen = 0;
-    const u64 h = fs_hash_path(gp, &plen);
-    const int cacheable = (plen < CELL_FS_MAX_FS_PATH_LENGTH);
     u32 cfg_gen = 0, stat_gen = 0;
-
     if (cacheable) {
-        const u32 cfg_now = CFS_LOAD_ACQ32(&s_cfg_gen_pub);
-        const u32 stat_now = CFS_LOAD_ACQ32(&s_stat_gen_pub);
-        FsStatCacheEntry* ts = &s_tls_stat_cache[h & (FS_TLS_STAT_SLOTS - 1)];
-        if (ts->valid && ts->cfg_gen == cfg_now && ts->stat_gen == stat_now &&
-            ts->hash == h && ts->ps3_len == (u16)plen &&
-            memcmp(ts->ps3_path, gp, plen + 1) == 0) {
-            memcpy(dst, &ts->stat, sizeof(CellFsStat));
-            return CELL_OK;
-        }
         /* Positive stats are only ever stored for the read-only mounts, so
          * writable mounts skip the shared cache lock on every TLS miss. */
-        if (fs_ps3_path_could_be_readonly(gp)) {
+        if (fs_ps3_path_could_be_readonly(gp, plen)) {
             fs_lock();
             init_default_mappings_locked();
             cfg_gen  = s_cfg_gen;
@@ -1368,6 +1376,7 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
                 se->hash == h && se->ps3_len == (u16)plen &&
                 memcmp(se->ps3_path, gp, plen + 1) == 0) {
                 memcpy(dst, &se->stat, sizeof(CellFsStat));
+                FsStatCacheEntry* ts = &s_tls_stat_cache[h & (FS_TLS_STAT_SLOTS - 1)];
                 ts->hash     = h;
                 ts->cfg_gen  = cfg_gen;
                 ts->stat_gen = stat_gen;
@@ -1431,6 +1440,38 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
         memcpy(ts->ps3_path, gp, plen + 1);
     }
     return CELL_OK;
+}
+
+/* NID: 0x2CB51F0D */
+s32 cellFsStat(const char* path, CellFsStat* sb)
+{
+    const char* gp = gpath(path);
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        cellfs_stat_diag_log_(gp);
+
+    if (!path || !sb || !gp)
+        return CELL_EFAULT;
+
+    CellFsStat* dst = (CellFsStat*)gptr(sb);
+    if (!dst) return CELL_EFAULT;
+
+    size_t plen = 0;
+    const u64 h = fs_hash_path(gp, &plen);
+    const int cacheable = (plen < CELL_FS_MAX_FS_PATH_LENGTH);
+
+    if (cacheable) {
+        const u32 cfg_now = CFS_LOAD_ACQ32(&s_cfg_gen_pub);
+        const u32 stat_now = CFS_LOAD_ACQ32(&s_stat_gen_pub);
+        FsStatCacheEntry* ts = &s_tls_stat_cache[h & (FS_TLS_STAT_SLOTS - 1)];
+        if (CFS_LIKELY(ts->valid && ts->cfg_gen == cfg_now && ts->stat_gen == stat_now &&
+            ts->hash == h && ts->ps3_len == (u16)plen &&
+            memcmp(ts->ps3_path, gp, plen + 1) == 0)) {
+            memcpy(dst, &ts->stat, sizeof(CellFsStat));
+            return CELL_OK;
+        }
+    }
+
+    return cellfs_stat_slow_(gp, dst, plen, h, cacheable);
 }
 
 /* NID: 0x6D3BB15B */
@@ -1582,6 +1623,7 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
         if (hplen >= CELL_FS_MAX_FS_PATH_LENGTH) hplen = CELL_FS_MAX_FS_PATH_LENGTH - 1;
         memcpy(s_dirs[slot].host_path, host_path, hplen);
         s_dirs[slot].host_path[hplen] = '\0';
+        s_dirs[slot].host_path_len = hplen;
     }
 
 #ifdef _WIN32
@@ -1673,7 +1715,7 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
 #endif
     {
         char full_path[CELL_FS_MAX_FS_PATH_LENGTH];
-        size_t hp_len = strlen(s_dirs[fd].host_path);
+        size_t hp_len = s_dirs[fd].host_path_len;
         if (hp_len > sizeof(full_path) - 2) hp_len = sizeof(full_path) - 2;
         memcpy(full_path, s_dirs[fd].host_path, hp_len);
         size_t fp_len = hp_len;

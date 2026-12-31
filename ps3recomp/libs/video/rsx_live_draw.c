@@ -92,7 +92,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
 #else
 /* Cached per call site: several of these sit on per-draw paths. */
 #define LD_DIAG_ENABLED(name) ({ static int _ld_diag = -1; \
-    if (_ld_diag < 0) _ld_diag = getenv(name) != NULL; _ld_diag; })
+    if (_ld_diag < 0) { _ld_diag = getenv(name) != NULL; } _ld_diag; })
 #endif
 #include <string.h>
 
@@ -122,6 +122,12 @@ static volatile long g_ld_ps1_vram_ready = 0;
 #else
 #define LD_ALWAYS_INLINE inline
 #define LD_NOINLINE
+#endif
+
+#if defined(__clang__) || defined(__GNUC__)
+#define LD_MAYBE_UNUSED __attribute__((unused))
+#else
+#define LD_MAYBE_UNUSED
 #endif
 
 static inline u16 ld_bswap16(u16 v)
@@ -177,7 +183,7 @@ static LD_ALWAYS_INLINE u32 ld_read_be32(const u8* p)
 #endif
 }
 
-static inline u32 ld_ctz32(u32 v)
+static LD_MAYBE_UNUSED inline u32 ld_ctz32(u32 v)
 {
 #if defined(_MSC_VER)
     unsigned long idx = 0;
@@ -4162,7 +4168,8 @@ static void shader_disk_cache_store(
     const int temporary_length = snprintf(
         temporary, sizeof(temporary), "%s.tmp.%lu", path,
         (unsigned long)GetCurrentProcessId());
-    if (temporary_length <= 0 || temporary_length >= sizeof(temporary))
+    if (temporary_length <= 0 ||
+        temporary_length >= (int)sizeof(temporary))
         return;
 
     shader_disk_cache_header header;
@@ -4563,7 +4570,9 @@ static ID3D12PipelineState* build_pso(
                                   : "no compiler diagnostic";
             fprintf(stderr, "[pso-fail] vertex compile: %.768s\n", msg);
         }
-        if (err) err->lpVtbl->Release(err); return NULL;
+        if (err)
+            err->lpVtbl->Release(err);
+        return NULL;
     }
     if (err) {
         err->lpVtbl->Release(err);
@@ -5386,8 +5395,8 @@ static int ld_no_restart_enabled(void)
 }
 
 /* Contiguous index-array fast path for the legacy per-vertex fetch. The
- * batch is resolved once instead of once per index; the common no-restart
- * case skips the sentinel branch entirely. */
+ * batch is resolved once instead of once per index; vectorized/SWAR restart
+ * scans skip the sentinel branch entirely for the common no-restart draw. */
 static void fetch_index_span_legacy(
     const u8* source, u32 count, int is_u32, int restart_enabled,
     u32 restart_value, u32 base, u32 base_index)
@@ -5405,30 +5414,38 @@ static void fetch_index_span_legacy(
         return;
     }
     if (is_u32) {
-        for (u32 i = 0; i < count && dc.fetch_ok; i++) {
-            const u32 index = ld_read_be32(source + (size_t)i * 4u);
-            if (LD_UNLIKELY(index == restart_value)) {
-                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
-                                          dc.n_verts)) {
-                    dc.fetch_ok = 0;
-                    return;
-                }
-                continue;
+        u32 i = 0;
+        while (i < count && dc.fetch_ok) {
+            const u32 next = rsx_restart_find_next_u32(
+                source, count, restart_value, i);
+            for (; i < next && dc.fetch_ok; i++)
+                fetch_one(base, ld_read_be32(source + (size_t)i * 4u),
+                          base_index);
+            if (!dc.fetch_ok || next >= count)
+                return;
+            if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
+                                      dc.n_verts)) {
+                dc.fetch_ok = 0;
+                return;
             }
-            fetch_one(base, index, base_index);
+            i = next + 1u;
         }
     } else {
-        for (u32 i = 0; i < count && dc.fetch_ok; i++) {
-            const u32 index = ld_read_be16(source + (size_t)i * 2u);
-            if (LD_UNLIKELY(index == restart_value)) {
-                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
-                                          dc.n_verts)) {
-                    dc.fetch_ok = 0;
-                    return;
-                }
-                continue;
+        u32 i = 0;
+        while (i < count && dc.fetch_ok) {
+            const u32 next = rsx_restart_find_next_u16(
+                source, count, restart_value, i);
+            for (; i < next && dc.fetch_ok; i++)
+                fetch_one(base, ld_read_be16(source + (size_t)i * 2u),
+                          base_index);
+            if (!dc.fetch_ok || next >= count)
+                return;
+            if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
+                                      dc.n_verts)) {
+                dc.fetch_ok = 0;
+                return;
             }
-            fetch_one(base, index, base_index);
+            i = next + 1u;
         }
     }
 }
@@ -5451,33 +5468,66 @@ static void push_index_span_hoisted(
         }
         return;
     }
-    if (is_u32) {
-        for (u32 i = 0; i < count && dc.fetch_ok; i++) {
-            const u32 index = ld_read_be32(source + (size_t)i * 4u);
-            if (LD_UNLIKELY(index == restart_value)) {
-                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
-                                          dc.n_refs)) {
-                    dc.fetch_ok = 0;
-                    return;
-                }
-                continue;
+    const u32 base_refs = dc.n_refs;
+    const u32 cut_base = dc.n_cuts;
+    u32 emitted = count;
+    if (!rsx_restart_scan(source, count, is_u32, restart_value, base_refs,
+                          &dc.cuts, &dc.n_cuts, &dc.cap_cuts, &emitted)) {
+        dc.fetch_ok = 0;
+        return;
+    }
+    rsx_vertex_ref* dst = dc.refs + base_refs;
+    if (LD_LIKELY(emitted == count)) {
+        /* No restart sentinel in this run: expand without any per-index
+         * sentinel test. */
+        if (is_u32) {
+            const u8* p = source;
+            for (u32 i = 0; i < count; i++, p += 4u) {
+                dst[i].vertex_id = ld_read_be32(p);
+                dst[i].base_index = base_index;
             }
-            append_compact_ref(index, base_index);
+        } else {
+            const u8* p = source;
+            for (u32 i = 0; i < count; i++, p += 2u) {
+                dst[i].vertex_id = ld_read_be16(p);
+                dst[i].base_index = base_index;
+            }
+        }
+        dc.n_refs = base_refs + count;
+        return;
+    }
+    /* Cut positions are absolute reference offsets: emit each non-restart
+     * span and step over its sentinel index. */
+    const u8* p = source;
+    u32 out = 0;
+    if (is_u32) {
+        for (u32 c = cut_base; c < dc.n_cuts; c++) {
+            const u32 limit = dc.cuts[c] - base_refs;
+            for (; out < limit; out++, p += 4u) {
+                dst[out].vertex_id = ld_read_be32(p);
+                dst[out].base_index = base_index;
+            }
+            p += 4u;
+        }
+        for (; out < emitted; out++, p += 4u) {
+            dst[out].vertex_id = ld_read_be32(p);
+            dst[out].base_index = base_index;
         }
     } else {
-        for (u32 i = 0; i < count && dc.fetch_ok; i++) {
-            const u32 index = ld_read_be16(source + (size_t)i * 2u);
-            if (LD_UNLIKELY(index == restart_value)) {
-                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
-                                          dc.n_refs)) {
-                    dc.fetch_ok = 0;
-                    return;
-                }
-                continue;
+        for (u32 c = cut_base; c < dc.n_cuts; c++) {
+            const u32 limit = dc.cuts[c] - base_refs;
+            for (; out < limit; out++, p += 2u) {
+                dst[out].vertex_id = ld_read_be16(p);
+                dst[out].base_index = base_index;
             }
-            append_compact_ref(index, base_index);
+            p += 2u;
+        }
+        for (; out < emitted; out++, p += 2u) {
+            dst[out].vertex_id = ld_read_be16(p);
+            dst[out].base_index = base_index;
         }
     }
+    dc.n_refs = base_refs + emitted;
 }
 
 static void fetch_batches(void)
@@ -6916,7 +6966,10 @@ static LD_NOINLINE void live_draw_csv_emit_slow(
                 u32 xb = (dc.inl[o] << 24) | (dc.inl[o+1] << 16) | (dc.inl[o+2] << 8) | dc.inl[o+3];
                 u32 yb = (dc.inl[o+4] << 24) | (dc.inl[o+5] << 16) | (dc.inl[o+6] << 8) | dc.inl[o+7];
                 float x, y; memcpy(&x, &xb, 4); memcpy(&y, &yb, 4);
-                if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
             }
             fprintf(file, "bb=%.0f,%.0f-%.0f,%.0f ", x0, y0, x1, y1);
         }
@@ -7184,7 +7237,7 @@ static void compact_vertex_copy(
         dc.layout.stride);
 }
 
-static ld_compact_expand_result expand_compact_topology(
+static LD_MAYBE_UNUSED ld_compact_expand_result expand_compact_topology(
     u32 prim, u8** expanded, u32* expanded_vertices, int* owned)
 {
     *expanded = dc.compact_verts;
@@ -8742,7 +8795,9 @@ static int make_root_signature(void)
     rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     ID3DBlob* sig = NULL; ID3DBlob* err = NULL;
     if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
-        if (err) err->lpVtbl->Release(err); return -1;
+        if (err)
+            err->lpVtbl->Release(err);
+        return -1;
     }
     HRESULT hr = g.dev->lpVtbl->CreateRootSignature(g.dev, 0, sig->lpVtbl->GetBufferPointer(sig),
                                                     sig->lpVtbl->GetBufferSize(sig),

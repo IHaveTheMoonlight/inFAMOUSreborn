@@ -8,6 +8,7 @@
 #include "../../libs/video/rsx_getenv_cache.h"   /* cached getenv(): SPU hot paths called getenv per PM run (2026-10-04) */
 #if defined(__SSE2__) || defined(_M_X64)
 #include <xmmintrin.h>
+#include <emmintrin.h>
 #endif
 #include "spu_interp.h"
 #include "spu_helpers.h"
@@ -190,24 +191,27 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
  * registry generation invalidates the thread-local cache via t_spu_dc_gen. */
 #define SPU_DC_SHIFT 11
 #define SPU_DC_N (1u << SPU_DC_SHIFT)
-#define SPU_DC_VALID 8u
-/* Tag bits 0..2: SPU_DCF_*, bit 3: valid, bits 4..15: pc >> (2+SPU_DC_SHIFT). */
-#define SPU_DC_TAG(pc) ((uint32_t)(((pc) >> (2u + SPU_DC_SHIFT)) << 4) | SPU_DC_VALID)
-/* Expected token for the hot hit test: low 3 bits are pc bits 11..9 and are
- * ignored by the `(tag ^ tok) > 7` comparison. */
-#define SPU_DC_TOK(pc) ((uint32_t)((pc) >> (SPU_DC_SHIFT - 2u)) | SPU_DC_VALID)
+#define SPU_DC_VALID 0x8000u
+/* Tag layout: bits 0..10 = pc >> (SPU_DC_SHIFT-2) (bits 9..12 are slot-fixed,
+ * bits 13..17 distinguish aliases), bits 12..14 = SPU_DCF_* slow flags, bit 15
+ * = valid. The hot fetch compares the whole tag (plus the instruction word)
+ * against `(pc >> 9) | VALID` with one combined mismatch test: any flag bit
+ * also reads as mismatch and is dispatched by the shared cold resolver. */
+#define SPU_DC_FLAG_SHIFT 12u
+#define SPU_DC_FLAG_MASK (7u << SPU_DC_FLAG_SHIFT)
+#define SPU_DC_TAG(pc) ((uint32_t)(((pc) >> (SPU_DC_SHIFT - 2u)) | SPU_DC_VALID))
+#define SPU_DC_TOK(pc) SPU_DC_TAG(pc)
 typedef struct {
     uint32_t insn;
     union { int32_t imm; uint32_t tgt; } u;
-    uint16_t tag_flags; /* bits 0..2: SPU_DCF_*, bit 3: valid, bits 4..15: pc >> (2+SPU_DC_SHIFT) */
+    uint16_t tag_flags; /* bits 0..10: pc>>9, bits 12..14: SPU_DCF_*, bit 15: valid */
     uint8_t  op;
     uint8_t  rt, ra, rb, rc; /* register index * 2: lets x86 address gpr[reg] as [base + idx*8] */
     uint8_t  pad;
 } spu_dc_ent;
 typedef char spu_dc_ent_is_16[sizeof(spu_dc_ent) == 16 ? 1 : -1];
-/* Read the slow-path flags separately so the hot fetch path only tests the
- * already-loaded tag word instead of materialising the extracted value. */
-#define SPU_DC_SLOW_FLAGS(ce) ((uint32_t)(*(const volatile uint16_t*)&(ce)->tag_flags) & 7u)
+/* Extract the slow-path flags only on the cold path. */
+#define SPU_DC_SLOW_FLAGS(ce) (((uint32_t)(*(const volatile uint16_t*)&(ce)->tag_flags) >> SPU_DC_FLAG_SHIFT) & 7u)
 /* Byte offset of the direct-mapped entry: ((pc >> 2) & (SPU_DC_N-1)) * 16,
  * expressed as one mask + scaled index so x86 emits [base + idx*4]. */
 #define SPU_DC_PTR(base, pc) ((spu_dc_ent*)((char*)(base) + (((pc) & ((SPU_DC_N - 1u) << 2)) << 2)))
@@ -216,7 +220,7 @@ typedef char spu_op_fits_u8[SPU_OP_COUNT <= 255 ? 1 : -1];
  * shuffle): predecoded once at refill so the fast loop dispatches straight to the
  * cheaper one-source pshufb sequence without a per-execution source compare. */
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_INTERP_NO_CGOTO) && \
-    (SPU__SIMD || SPU__NEON)
+    (SPU__SIMD || SPU__NEON || SPU__SSE2)
 #define SPU_DC_SHUFB_SAME 1
 #define SPU_DC_OP_SHUFB_SAME ((uint8_t)SPU_OP_COUNT)
 #else
@@ -226,7 +230,7 @@ typedef char spu_op_fits_u8[SPU_OP_COUNT <= 255 ? 1 : -1];
  * masked table index in ce->u.imm so the hot op does not re-mask / negate it. */
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_INTERP_NO_CGOTO) && \
     !defined(SPU_INTERP_NO_VEC) && \
-    (SPU__SIMD || SPU__NEON)
+    (SPU__SIMD || SPU__NEON || SPU__SSE2)
 #define SPU_DC_ROT_FAST 1
 #else
 #define SPU_DC_ROT_FAST 0
@@ -684,7 +688,7 @@ static __attribute__((noinline)) spu_dc_ent* spu_dc_refill(spu_context* ctx, uin
     const uint32_t lif = (pc >= 0x40000u || (g_spu_fn_bitmap[pc >> 5] & (1u << ((pc >> 2) & 7)))) ? SPU_DCF_LIFTED : 0u;
     const uint32_t fl = lif | (pc == 0xA70u ? SPU_DCF_A70 : 0u)
                       | ((!lif && (g_abx & 0x10) && spu_plug_lookup(ctx, pc)) ? SPU_DCF_PLUG : 0u);
-    const uint16_t tag = (uint16_t)(SPU_DC_TAG(pc) | fl);
+    const uint16_t tag = (uint16_t)(SPU_DC_TAG(pc) | (fl << SPU_DC_FLAG_SHIFT));
     /* Pack the 16-byte entry into two 64-bit stores (fields match spu_dc_ent). */
     const uint64_t lo = (uint64_t)insn_raw | ((uint64_t)u << 32);
     const uint64_t hi = (uint64_t)tag
@@ -738,19 +742,45 @@ static __attribute__((noinline, unused)) int spu_step_cold_fast(spu_context* ctx
  * ARM64 NEON vrev32q_u8, x86 SSSE3 pshufb, or the portable bswap fallback. The
  * fast loop only runs after spu_interp_probe_init() confirmed no diagnostic
  * probes are armed, so none of the per-access probe gates are needed here. */
+/* Default x86-64 builds have SSE2 but not SSSE3 pshufb. Byte-swapping the
+ * four 32-bit lanes with three SSE2 ops plus two 16-bit lane shuffles beats the
+ * scalar 4x bswap + unpack path that spu__ls_ld128/st128 use when SPU_LS_SIMD
+ * is off. SSSE3+ keeps its single pshufb, NEON its vrev32q, portable its
+ * scalar fallback. Bit-exact with spu__ls_ld128/st128 (same per-word bswap). */
+#if SPU__SSE2 && !SPU__SIMD && !SPU__NEON
+static inline __attribute__((always_inline)) __m128i spu_interp_bswap32v(__m128i x) {
+    x = _mm_or_si128(_mm_slli_epi16(x, 8), _mm_srli_epi16(x, 8));
+    return _mm_shufflehi_epi16(_mm_shufflelo_epi16(x, 0xB1), 0xB1);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_ls_ld128(const uint8_t* p) {
+    const __m128i x = spu_interp_bswap32v(_mm_loadu_si128((const __m128i*)p));
+    u128 v; memcpy(&v, &x, 16); return v;
+}
+static inline __attribute__((always_inline, unused)) void spu_interp_ls_st128(uint8_t* p, u128 v) {
+    __m128i x; memcpy(&x, &v, 16);
+    _mm_storeu_si128((__m128i*)p, spu_interp_bswap32v(x));
+}
+#else
+static inline __attribute__((always_inline, unused)) u128 spu_interp_ls_ld128(const uint8_t* p) {
+    return spu__ls_ld128(p);
+}
+static inline __attribute__((always_inline, unused)) void spu_interp_ls_st128(uint8_t* p, u128 v) {
+    spu__ls_st128(p, v);
+}
+#endif
 static inline __attribute__((always_inline, unused)) u128 spu_fast_ls_rd(const uint8_t* ls, uint32_t lsa) {
-    return spu__ls_ld128(ls + (lsa & (SPU_LS_MASK & ~0xFu)));
+    return spu_interp_ls_ld128(ls + (lsa & (SPU_LS_MASK & ~0xFu)));
 }
 static inline __attribute__((always_inline, unused)) void spu_fast_ls_wr(uint8_t* ls, uint32_t lsa, u128 v) {
-    spu__ls_st128(ls + (lsa & (SPU_LS_MASK & ~0xFu)), v);
+    spu_interp_ls_st128(ls + (lsa & (SPU_LS_MASK & ~0xFu)), v);
 }
 /* lqa/lqr/stqa/stqr decode targets are already masked to 0x3FFF0: skip the
  * redundant alignment mask in the probe-free fast loop. */
 static inline __attribute__((always_inline, unused)) u128 spu_fast_ls_rd_aligned(const uint8_t* ls, uint32_t lsa) {
-    return spu__ls_ld128(ls + lsa);
+    return spu_interp_ls_ld128(ls + lsa);
 }
 static inline __attribute__((always_inline, unused)) void spu_fast_ls_wr_aligned(uint8_t* ls, uint32_t lsa, u128 v) {
-    spu__ls_st128(ls + lsa, v);
+    spu_interp_ls_st128(ls + lsa, v);
 }
 
 /* Resolve the lazily-initialised LS diagnostic probe gates once (same defaults as
@@ -767,6 +797,115 @@ static void spu_interp_probe_init(void) {
     }
 }
 
+#if SPU__SSE2 && !SPU__SIMD && !SPU__NEON
+/* Default x86-64 (SSE2, no SSSE3) fallbacks for the byte-permute helpers that
+ * spu_helpers.h implements with pshufb only when SPU__SIMD is on. The byte
+ * rotate/shift family is a whole-quadword shift, so it needs no arithmetic:
+ * convert to SPU byte order (lane i = SPU byte i), shift 64-bit lanes, convert
+ * back. shufb is a branchless 16-byte lookup (no per-byte mispredicting
+ * branches). Results are bit-identical to the scalar helpers; the SSSE3/AVX2
+ * and NEON builds keep their single pshufb / vqtbl paths. */
+static inline __attribute__((always_inline)) __m128i spu_interp_sse2_spuorder(u128 a) {
+    __m128i x; memcpy(&x, &a, 16);
+    return spu_interp_bswap32v(x);
+}
+static inline __attribute__((always_inline)) u128 spu_interp_sse2_hostorder(__m128i x) {
+    x = spu_interp_bswap32v(x);
+    u128 a; memcpy(&a, &x, 16); return a;
+}
+/* Repack byte lanes toward lower indices: out[i] = in[i+k] (0 <= k <= 15). */
+static inline __attribute__((always_inline)) __m128i spu_interp_sse2_shr_bytes(__m128i v, int k) {
+    if (k >= 8)
+        return _mm_srl_epi64(_mm_srli_si128(v, 8), _mm_cvtsi32_si128((k - 8) * 8));
+    const __m128i a = _mm_srl_epi64(v, _mm_cvtsi32_si128(k * 8));
+    const __m128i hi = _mm_srli_si128(v, 8);
+    const __m128i b = _mm_sll_epi64(hi, _mm_cvtsi32_si128(64 - k * 8));
+    return _mm_or_si128(a, b);
+}
+/* out[i] = in[i-k] (0 <= k <= 15). */
+static inline __attribute__((always_inline)) __m128i spu_interp_sse2_shl_bytes(__m128i v, int k) {
+    if (k >= 8)
+        return _mm_sll_epi64(_mm_slli_si128(v, 8), _mm_cvtsi32_si128((k - 8) * 8));
+    const __m128i a = _mm_sll_epi64(v, _mm_cvtsi32_si128(k * 8));
+    const __m128i lo = _mm_slli_si128(v, 8);
+    const __m128i b = _mm_srl_epi64(lo, _mm_cvtsi32_si128(64 - k * 8));
+    return _mm_or_si128(a, b);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqbyi_sse2(u128 a, uint32_t sh) {
+    sh &= 0x0Fu;
+    if (sh == 0u) return a;
+    const __m128i v = spu_interp_sse2_spuorder(a);
+    const __m128i r = _mm_or_si128(spu_interp_sse2_shr_bytes(v, (int)sh),
+                                   spu_interp_sse2_shl_bytes(v, 16 - (int)sh));
+    return spu_interp_sse2_hostorder(r);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_shlqbyi_sse2(u128 a, uint32_t sh) {
+    sh &= 0x1Fu;
+    if (sh >= 16u) return spu_zero();
+    const __m128i r = spu_interp_sse2_shr_bytes(spu_interp_sse2_spuorder(a), (int)sh);
+    return spu_interp_sse2_hostorder(r);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqmbyi_sse2(u128 a, uint32_t sh) {
+    if (sh >= 16u) return spu_zero();
+    const __m128i r = spu_interp_sse2_shl_bytes(spu_interp_sse2_spuorder(a), (int)sh);
+    return spu_interp_sse2_hostorder(r);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqby(u128 a, u128 b) {
+    return spu_interp_rotqbyi_sse2(a, b._u32[0]);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_shlqby(u128 a, u128 b) {
+    return spu_interp_shlqbyi_sse2(a, b._u32[0]);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_shlqbybi(u128 a, u128 b) {
+    return spu_interp_shlqbyi_sse2(a, b._u32[0] >> 3);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqbybi(u128 a, u128 b) {
+    return spu_interp_rotqbyi_sse2(a, b._u32[0] >> 3);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqmby(u128 a, u128 b) {
+    return spu_interp_rotqmbyi_sse2(a, (0u - b._u32[0]) & 0x1Fu);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqmbybi(u128 a, u128 b) {
+    return spu_interp_rotqmbyi_sse2(a, (0u - (b._u32[0] >> 3)) & 0x1Fu);
+}
+static const uint8_t spu_interp_shufb_lut_sse2[16] = {
+    0,0,0,0, 0,0,0,0, 0,0,0,0, 0xFF,0xFF,0x80,0x80
+};
+static inline __attribute__((always_inline, unused)) u128 spu_interp_shufb_sse2(u128 a, u128 b, u128 c) {
+    uint8_t ab[32], ct[16], r[16];
+    memcpy(ab, &a, 16); memcpy(ab + 16, &b, 16); memcpy(ct, &c, 16);
+    for (int h = 0; h < 16; h++) {
+        const uint8_t s = ct[h];
+        const uint8_t lo = ab[(s & 0x1Fu) ^ 3u];
+        const uint8_t hi = spu_interp_shufb_lut_sse2[s >> 4];
+        const uint8_t m = (uint8_t)(0u - ((uint32_t)s >> 7));
+        r[h] = (uint8_t)((lo & (uint8_t)~m) | (hi & m));
+    }
+    u128 o; memcpy(&o, r, 16); return o;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_shufb_same_sse2(u128 a, u128 c) {
+    uint8_t av[16], ct[16], r[16];
+    memcpy(av, &a, 16); memcpy(ct, &c, 16);
+    for (int h = 0; h < 16; h++) {
+        const uint8_t s = ct[h];
+        const uint8_t lo = av[(s & 0x0Fu) ^ 3u];
+        const uint8_t hi = spu_interp_shufb_lut_sse2[s >> 4];
+        const uint8_t m = (uint8_t)(0u - ((uint32_t)s >> 7));
+        r[h] = (uint8_t)((lo & (uint8_t)~m) | (hi & m));
+    }
+    u128 o; memcpy(&o, r, 16); return o;
+}
+#define spu_interp_shufb(a, b, c) spu_interp_shufb_sse2((a), (b), (c))
+#else
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqby(u128 a, u128 b) { return spu_rotqby(a, b); }
+static inline __attribute__((always_inline, unused)) u128 spu_interp_shlqby(u128 a, u128 b) { return spu_shlqby(a, b); }
+static inline __attribute__((always_inline, unused)) u128 spu_interp_shlqbybi(u128 a, u128 b) { return spu_shlqbybi(a, b); }
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqbybi(u128 a, u128 b) { return spu_rotqbybi(a, b); }
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqmby(u128 a, u128 b) { return spu_rotqmby(a, b); }
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqmbybi(u128 a, u128 b) { return spu_rotqmbybi(a, b); }
+#define spu_interp_shufb(a, b, c) spu_shufb((a), (b), (c))
+#endif
+
 #if SPU_DC_SHUFB_SAME
 /* shufb(a, a, c): bit 4 of the selector (a vs b) is redundant. Same pshufb/LUT
  * result as spu_shufb(a, a, c), without the second pshufb/blend/shift. */
@@ -779,13 +918,15 @@ static inline __attribute__((always_inline)) u128 spu_interp_shufb_same(u128 a, 
     const uint8x16_t lut = vld1q_u8(spu__t_shufb_lut);
     r = vorrq_u8(r, vqtbl1q_u8(lut, vshrq_n_u8(vc, 4)));
     return spu__nvst(r);
-#else
+#elif SPU__SIMD
     __m128i va, vc; memcpy(&va, &a, 16); memcpy(&vc, &c, 16);
     const __m128i idx = _mm_xor_si128(vc, _mm_set1_epi8(0x03));
     __m128i r = _mm_shuffle_epi8(va, idx);
     const __m128i lut = _mm_setr_epi8(0,0,0,0, 0,0,0,0, 0,0,0,0, (char)0xFF,(char)0xFF,(char)0x80,(char)0x80);
     r = _mm_or_si128(r, _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(vc, 4), _mm_set1_epi8(0x0F))));
     u128 o; memcpy(&o, &r, 16); return o;
+#else
+    return spu_interp_shufb_same_sse2(a, c);
 #endif
 }
 #endif
@@ -797,18 +938,93 @@ static inline __attribute__((always_inline)) u128 spu_interp_shufb_same(u128 a, 
  * is a compile-time constant; here the immediate is a runtime decode-cache field, so
  * that switch became a jump table + indirect branch. */
 static inline __attribute__((always_inline)) u128 spu_interp_rotqbyi(u128 a, uint32_t sh) {
+#if SPU__SSE2 && !SPU__SIMD && !SPU__NEON
+    return spu_interp_rotqbyi_sse2(a, sh);
+#else
     return spu__pshufb(a, spu__t_rot[sh]);
+#endif
 }
 static inline __attribute__((always_inline)) u128 spu_interp_shlqbyi(u128 a, uint32_t sh) {
+#if SPU__SSE2 && !SPU__SIMD && !SPU__NEON
+    return spu_interp_shlqbyi_sse2(a, sh);
+#else
     return sh >= 16u ? spu_zero() : spu__pshufb(a, spu__t_shl[sh]);
+#endif
 }
 static inline __attribute__((always_inline)) u128 spu_interp_rotqmbyi(u128 a, uint32_t sh) {
+#if SPU__SSE2 && !SPU__SIMD && !SPU__NEON
+    return spu_interp_rotqmbyi_sse2(a, sh);
+#else
     return sh >= 16u ? spu_zero() : spu__pshufb(a, spu__t_shr[sh]);
+#endif
 }
 #else
 #define spu_interp_rotqbyi(a, sh)  spu_rotqbyi((a), (sh))
 #define spu_interp_shlqbyi(a, sh)  spu_shlqbyi((a), (sh))
 #define spu_interp_rotqmbyi(a, i7) spu_rotqmbyi((a), (i7))
+#endif
+
+#if SPU__SSE2 && !defined(__FMA__) && !SPU__NEON
+/* SPU single-precision FMA on x86 builds without -mfma: spu_helpers.h calls
+ * libm fmaf() four times per instruction. In the SPU's normal MXCSR mode
+ * (round-to-zero + FTZ/DAZ, SPU_FLOAT_MODE=1) the exact product of two floats
+ * fits in a double and truncation composes, so (float)((double)a*b + c) is
+ * bit-identical to a single-rounded fmaf (same identity as ppu/v242b_softfma.h).
+ * SSE2 vectorizes the four lanes with cvtps2pd/mulpd/addpd/cvtpd_ps; other
+ * rounding modes keep the scalar fmaf reference path. */
+#if defined(__SSE4_1__) && !defined(SPU_XFLOAT_RUNTIME)
+#define SPU_INTERP_FMA_CLAMPED 1
+#else
+#define SPU_INTERP_FMA_CLAMPED 0
+#endif
+#if SPU_INTERP_FMA_CLAMPED
+#define SPU_INTERP_FMA_ATTR static inline __attribute__((always_inline, unused))
+#else
+/* On baseline SSE2 the extra gate check in an inlined handler changes GCC's
+ * whole-loop register allocation (reloads the TLS base per step); the
+ * out-of-line core keeps the dispatch registers intact and still replaces four
+ * libm fmaf calls with one call. */
+#define SPU_INTERP_FMA_ATTR static __attribute__((noinline, unused))
+#endif
+SPU_INTERP_FMA_ATTR u128 spu_interp_fma_core(__m128 va, __m128 vb, __m128 vc) {
+#if SPU_INTERP_FMA_CLAMPED
+    const int fast_rz = ((_mm_getcsr() & 0x6000u) == 0x6000u);
+#else
+    /* Unclamped xfloat=0 may pass Inf/NaN operands whose NaN payload the fmaf
+     * software fallback could choose differently from the double path. */
+    const int fast_rz = ((_mm_getcsr() & 0x6000u) == 0x6000u) && g_spu_xfloat;
+#endif
+    if (__builtin_expect(fast_rz, 1)) {
+        const __m128d a0 = _mm_cvtps_pd(va), b0 = _mm_cvtps_pd(vb), c0 = _mm_cvtps_pd(vc);
+        const __m128d a1 = _mm_cvtps_pd(_mm_movehl_ps(va, va));
+        const __m128d b1 = _mm_cvtps_pd(_mm_movehl_ps(vb, vb));
+        const __m128d c1 = _mm_cvtps_pd(_mm_movehl_ps(vc, vc));
+        const __m128d r0 = _mm_add_pd(_mm_mul_pd(a0, b0), c0);
+        const __m128d r1 = _mm_add_pd(_mm_mul_pd(a1, b1), c1);
+        return spu__fst(_mm_movelh_ps(_mm_cvtpd_ps(r0), _mm_cvtpd_ps(r1)));
+    }
+    const u128 ba = spu__fst(va), bb = spu__fst(vb), bc = spu__fst(vc);
+    u128 r;
+    for (int i = 0; i < 4; i++) r._f32[i] = fmaf(ba._f32[i], bb._f32[i], bc._f32[i]);
+    return r;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_fma(u128 a, u128 b, u128 c) {
+    return spu_interp_fma_core(spu__xfq(spu__fld(a)), spu__xfq(spu__fld(b)), spu__xfq(spu__fld(c)));
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_fms(u128 a, u128 b, u128 c) {
+    __m128 va = spu__xfq(spu__fld(a)), vb = spu__xfq(spu__fld(b)), vc = spu__xfq(spu__fld(c));
+    vc = _mm_castsi128_ps(_mm_xor_si128(_mm_castps_si128(vc), _mm_set1_epi32((int)0x80000000u)));
+    return spu_interp_fma_core(va, vb, vc);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_fnms(u128 a, u128 b, u128 c) {
+    __m128 va = spu__xfq(spu__fld(a)), vb = spu__xfq(spu__fld(b)), vc = spu__xfq(spu__fld(c));
+    vb = _mm_castsi128_ps(_mm_xor_si128(_mm_castps_si128(vb), _mm_set1_epi32((int)0x80000000u)));
+    return spu_interp_fma_core(va, vb, vc);
+}
+#else
+#define spu_interp_fma(a, b, c)  spu_fma((a), (b), (c))
+#define spu_interp_fms(a, b, c)  spu_fms((a), (b), (c))
+#define spu_interp_fnms(a, b, c) spu_fnms((a), (b), (c))
 #endif
 
 static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
@@ -886,6 +1102,7 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
         [SPU_cflts] = &&op_cflts, [SPU_cfltu] = &&op_cfltu, [SPU_csflt] = &&op_csflt, [SPU_cuflt] = &&op_cuflt,
         [SPU_frest] = &&op_frest, [SPU_frsqest] = &&op_frsqest,
         [SPU_fi] = &&op_fi,
+        [SPU_fesd] = &&op_fesd, [SPU_frds] = &&op_frds,
         [SPU_nop] = &&op_nop, [SPU_lnop] = &&op_nop, [SPU_hbr] = &&op_nop, [SPU_hbra] = &&op_nop, [SPU_hbrr] = &&op_nop,
         [SPU_sync] = &&op_nop, [SPU_dsync] = &&op_nop, [SPU_mtspr] = &&op_nop, [SPU_mfspr] = &&op_nop,
         [SPU_fscrrd] = &&op_nop, [SPU_fscrwr] = &&op_nop,
@@ -909,26 +1126,12 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
 #define CG_FETCH() do { \
         const uint32_t _insn = spu_fetch_raw32(ls, pc); \
         ce = SPU_DC_PTR(dc, pc); \
-        const uint32_t _tok = SPU_DC_TOK(pc); \
-        uint32_t _tag = ce->tag_flags; \
-        if (__builtin_expect(((_tag ^ _tok) > 7u) | (ce->insn != _insn), 0)) { \
-            gen = __atomic_load_n(&g_spu_fn_reg_gen, __ATOMIC_RELAXED); \
-            ce = spu_dc_refill(ctx, pc, _insn, gen); \
-            _tag = ce->tag_flags; \
-        } \
-        if (__builtin_expect((_tag & 7u) != 0u, 0)) goto CG_LBL(_cg_slow_, __LINE__); \
-        if (__builtin_expect(pc == stop_cmp, 0)) goto CG_LBL(_cg_slow_, __LINE__); \
-        CG_LBL(_cg_disp_, __LINE__): ; \
+        const uint32_t _tag = ce->tag_flags; \
+        const uint32_t _diff = _tag ^ SPU_DC_TOK(pc); \
+        if (__builtin_expect((_diff | (ce->insn ^ _insn)) != 0u, 0)) goto cg_cold; \
+        if (__builtin_expect(pc == stop_cmp, 0)) goto cg_stop; \
         steps++; \
         goto *s_disp[ce->op]; \
-        CG_LBL(_cg_slow_, __LINE__): { \
-            uint32_t _pc = pc, _ret = 0; \
-            int _frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, SPU_DC_SLOW_FLAGS(ce), steps, &_ret); \
-            pc = _pc; \
-            if (_frc == 1) return _ret; \
-            if (_frc == 2) goto cg_top; \
-            goto CG_LBL(_cg_disp_, __LINE__); \
-        } \
     } while (0)
 /* Clang gives each hot opcode its own successor prediction site (duplicated
  * fetch). GCC tail-merges those fetches anyway and at this opcode count can
@@ -1029,13 +1232,13 @@ op_rotm:    CG_T = spu_rotm(CG_A, CG_B); CG_NEXT();
 op_rotmi:   CG_T = spu_rotmi(CG_A, CG_I); CG_NEXT();
 op_rotma:   CG_T = spu_rotma(CG_A, CG_B); CG_NEXT();
 op_rotmai:  CG_T = spu_rotmai(CG_A, CG_I); CG_NEXT();
-op_shlqby:  CG_T = spu_shlqby(CG_A, CG_B); CG_NEXT();
+op_shlqby:  CG_T = spu_interp_shlqby(CG_A, CG_B); CG_NEXT();
 op_shlqbyi: CG_T = spu_interp_shlqbyi(CG_A, CG_I); CG_NEXT();
-op_rotqby:  CG_T = spu_rotqby(CG_A, CG_B); CG_NEXT();
+op_rotqby:  CG_T = spu_interp_rotqby(CG_A, CG_B); CG_NEXT();
 op_rotqbyi: CG_T = spu_interp_rotqbyi(CG_A, CG_I); CG_NEXT();
 op_rotqmbyi:CG_T = spu_interp_rotqmbyi(CG_A, CG_I); CG_NEXT();
 op_selb:    CG_RC = spu_selb(CG_A, CG_B, CG_T); CG_NEXT();
-op_shufb:   CG_RC = spu_shufb(CG_A, CG_B, CG_T); CG_NEXT();
+op_shufb:   CG_RC = spu_interp_shufb(CG_A, CG_B, CG_T); CG_NEXT();
 #if SPU_DC_SHUFB_SAME
 op_shufb_same: CG_RC = spu_interp_shufb_same(CG_A, CG_T); CG_NEXT();
 #endif
@@ -1046,9 +1249,9 @@ op_cdd:     CG_T = spu_cdd(CG_A, CG_I); CG_NEXT();
 op_fa:      CG_T = spu_fa(CG_A, CG_B); CG_NEXT();
 op_fs:      CG_T = spu_fs(CG_A, CG_B); CG_NEXT();
 op_fm:      CG_T = spu_fm(CG_A, CG_B); CG_NEXT();
-op_fma:     CG_RC = spu_fma(CG_A, CG_B, CG_T); CG_NEXT();
-op_fms:     CG_RC = spu_fms(CG_A, CG_B, CG_T); CG_NEXT();
-op_fnms:    CG_RC = spu_fnms(CG_A, CG_B, CG_T); CG_NEXT();
+op_fma:     CG_RC = spu_interp_fma(CG_A, CG_B, CG_T); CG_NEXT();
+op_fms:     CG_RC = spu_interp_fms(CG_A, CG_B, CG_T); CG_NEXT();
+op_fnms:    CG_RC = spu_interp_fnms(CG_A, CG_B, CG_T); CG_NEXT();
 op_fcgt:    CG_T = spu_fcgt(CG_A, CG_B); CG_NEXT();
 op_fceq:    CG_T = spu_fceq(CG_A, CG_B); CG_NEXT();
 op_fcmgt:   CG_T = spu_fcmgt(CG_A, CG_B); CG_NEXT();
@@ -1117,8 +1320,8 @@ op_shlqbi:  CG_T = spu_shlqbi(CG_A, CG_B); CG_NEXT_SHARED();
 op_shlqbii: CG_T = spu_shlqbii(CG_A, (int)CG_I); CG_NEXT_SHARED();
 op_rotqbi:  CG_T = spu_rotqbi(CG_A, CG_B); CG_NEXT_SHARED();
 op_rotqbii: CG_T = spu_rotqbii(CG_A, (int)CG_I); CG_NEXT_SHARED();
-op_shlqbybi:CG_T = spu_shlqbybi(CG_A, CG_B); CG_NEXT_SHARED();
-op_rotqbybi:CG_T = spu_rotqbybi(CG_A, CG_B); CG_NEXT_SHARED();
+op_shlqbybi:CG_T = spu_interp_shlqbybi(CG_A, CG_B); CG_NEXT_SHARED();
+op_rotqbybi:CG_T = spu_interp_rotqbybi(CG_A, CG_B); CG_NEXT_SHARED();
 op_fsm:     CG_T = spu_fsm(CG_A); CG_NEXT_SHARED();
 op_fsmb:    CG_T = spu_fsmb(CG_A); CG_NEXT_SHARED();
 op_fsmh:    CG_T = spu_fsmh(CG_A); CG_NEXT_SHARED();
@@ -1139,10 +1342,10 @@ op_bihnz:   CG_JUMP_SHARED(((CG_T._u32[0] & 0xFFFFu) != 0u) ? (CG_A._u32[0] & 0x
 /* Remaining quadword rotate/mask, generate-control, multiply-high-accumulate
  * and estimate ops. Kept after the hottest handlers and on the shared fetch
  * site (Clang) so they do not shift the hot dispatch body out of L1i. */
-op_rotqmby: CG_T = spu_rotqmby(CG_A, CG_B); CG_NEXT_SHARED();
+op_rotqmby: CG_T = spu_interp_rotqmby(CG_A, CG_B); CG_NEXT_SHARED();
 op_rotqmbii:CG_T = spu_rotqmbii(CG_A, (int)CG_I); CG_NEXT_SHARED();
 op_rotqmbi: CG_T = spu_rotqmbi(CG_A, CG_B); CG_NEXT_SHARED();
-op_rotqmbybi:CG_T = spu_rotqmbybi(CG_A, CG_B); CG_NEXT_SHARED();
+op_rotqmbybi:CG_T = spu_interp_rotqmbybi(CG_A, CG_B); CG_NEXT_SHARED();
 op_cbx:     CG_T = spu_cbx(CG_A, CG_B); CG_NEXT_SHARED();
 op_chx:     CG_T = spu_chx(CG_A, CG_B); CG_NEXT_SHARED();
 op_cwx:     CG_T = spu_cwx(CG_A, CG_B); CG_NEXT_SHARED();
@@ -1151,6 +1354,8 @@ op_mpyhha:  CG_T = spu_mpyhha(CG_A, CG_B, CG_T); CG_NEXT_SHARED();
 op_mpyhhau: CG_T = spu_mpyhhau(CG_A, CG_B, CG_T); CG_NEXT_SHARED();
 op_frest:   CG_T = spu_frest(CG_A); CG_NEXT_SHARED();
 op_frsqest: CG_T = spu_frsqest(CG_A); CG_NEXT_SHARED();
+op_fesd:    CG_T = spu_fesd(CG_A); CG_NEXT_SHARED();
+op_frds:    CG_T = spu_frds(CG_A); CG_NEXT_SHARED();
 /* Channel ops keep ctx->pc current across the out-of-line helper (probes/logs
  * read it) and reproduce the dry-run abort the cold path took. */
 #define CG_DRY_STOP() do { \
@@ -1171,6 +1376,40 @@ op_rchcnt: {
     ctx->pc = pc; CG_T = spu_splat_u32(spu_rchcnt(ctx, ce->ra >> 1)); pc += 4; ctx->pc = pc; CG_FETCH();
 }
 #undef CG_DRY_STOP
+/* Clean-tag stop_lsa hit: tag/insn already matched with no slow flags. */
+cg_stop: {
+    uint32_t _pc = pc, _ret = 0;
+    const int _frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, 0u, steps, &_ret);
+    pc = _pc;
+    if (_frc == 1) return _ret;
+    if (_frc == 2) goto cg_top;
+    steps++;
+    goto *s_disp[ce->op];
+}
+/* Shared cold fetch resolution: refill the decode-cache entry on a tag/insn
+ * miss, service slow-path flags or the stop_lsa hit, then dispatch the
+ * freshly decoded instruction. Kept single-instance so Clang's per-opcode
+ * successor fetch sites do not duplicate the refill/flags blocks. */
+cg_cold: {
+    const uint32_t _insn = spu_fetch_raw32(ls, pc);
+    ce = SPU_DC_PTR(dc, pc);
+    uint32_t _tag = ce->tag_flags;
+    const uint32_t _diff = _tag ^ SPU_DC_TOK(pc);
+    if (__builtin_expect((_diff & ~SPU_DC_FLAG_MASK) != 0u || ce->insn != _insn, 0)) {
+        gen = __atomic_load_n(&g_spu_fn_reg_gen, __ATOMIC_RELAXED);
+        ce = spu_dc_refill(ctx, pc, _insn, gen);
+        _tag = ce->tag_flags;
+    }
+    if (__builtin_expect((_tag & SPU_DC_FLAG_MASK) != 0u || pc == stop_cmp, 0)) {
+        uint32_t _pc = pc, _ret = 0;
+        const int _frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, SPU_DC_SLOW_FLAGS(ce), steps, &_ret);
+        pc = _pc;
+        if (_frc == 1) return _ret;
+        if (_frc == 2) goto cg_top;
+    }
+    steps++;
+    goto *s_disp[ce->op];
+}
 op_cold: {
     spu_ins d;
     uint32_t _pc = pc;
@@ -1215,11 +1454,15 @@ op_cold: {
         uint32_t insn_raw = spu_fetch_raw32(ls, pc);
         const spu_dc_ent* ce = SPU_DC_PTR(dc, pc);
         const uint32_t tok = SPU_DC_TOK(pc);
-        if (__builtin_expect(((ce->tag_flags ^ tok) > 7u) | (ce->insn != insn_raw), 0)) {
-            gen = __atomic_load_n(&g_spu_fn_reg_gen, __ATOMIC_RELAXED);
-            ce = spu_dc_refill(ctx, pc, insn_raw, gen);
+        const uint32_t tag = ce->tag_flags;
+        const uint32_t diff = tag ^ tok;
+        if (__builtin_expect((diff | (ce->insn ^ insn_raw)) != 0u, 0)) {
+            if (__builtin_expect((diff & ~SPU_DC_FLAG_MASK) != 0u || ce->insn != insn_raw, 0)) {
+                gen = __atomic_load_n(&g_spu_fn_reg_gen, __ATOMIC_RELAXED);
+                ce = spu_dc_refill(ctx, pc, insn_raw, gen);
+            }
         }
-        if (__builtin_expect((ce->tag_flags & 7u) != 0u || pc == stop_cmp, 0)) {
+        if (__builtin_expect((ce->tag_flags & SPU_DC_FLAG_MASK) != 0u || pc == stop_cmp, 0)) {
             uint32_t _pc = pc, ret = 0;
             int frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, SPU_DC_SLOW_FLAGS(ce), steps, &ret);
             pc = _pc;

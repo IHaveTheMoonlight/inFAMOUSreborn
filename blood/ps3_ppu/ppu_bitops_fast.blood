@@ -115,6 +115,7 @@ priv fn pbit_rlwinm_batch_core(
     }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_rlwinm_batch(
@@ -176,48 +177,43 @@ priv fn pbit_emit_clz_pop8(
     let w5 = src[i + 5u64]
     let w6 = src[i + 6u64]
     let w7 = src[i + 7u64]
-    let c0 = std.u64.leading_zeros(w0).to_u8().to_u32()
-    let c1 = std.u64.leading_zeros(w1).to_u8().to_u32()
-    let c2 = std.u64.leading_zeros(w2).to_u8().to_u32()
-    let c3 = std.u64.leading_zeros(w3).to_u8().to_u32()
-    let c4 = std.u64.leading_zeros(w4).to_u8().to_u32()
-    let c5 = std.u64.leading_zeros(w5).to_u8().to_u32()
-    let c6 = std.u64.leading_zeros(w6).to_u8().to_u32()
-    let c7 = std.u64.leading_zeros(w7).to_u8().to_u32()
-    std.bytes.store_u32_le_slice(
-        mut out_clz,
-        i,
-        c0 | (c1 << 8u32) | (c2 << 16u32) | (c3 << 24u32),
+    let c0 = std.u64.leading_zeros(w0)
+    let c1 = std.u64.leading_zeros(w1)
+    let c2 = std.u64.leading_zeros(w2)
+    let c3 = std.u64.leading_zeros(w3)
+    let c4 = std.u64.leading_zeros(w4)
+    let c5 = std.u64.leading_zeros(w5)
+    let c6 = std.u64.leading_zeros(w6)
+    let c7 = std.u64.leading_zeros(w7)
+    let clz_packed = c0
+        | (c1 << 8u64)
+        | (c2 << 16u64)
+        | (c3 << 24u64)
+        | (c4 << 32u64)
+        | (c5 << 40u64)
+        | (c6 << 48u64)
+        | (c7 << 56u64)
+    std.bytes.store_u64_le_slice(mut out_clz, i, clz_packed)
+    let pa = std.simd.u64x8.to_array(
+        std.simd.u64x8.popcount(std.simd.u64x8.load_slice(src, i)),
     )
-    std.bytes.store_u32_le_slice(
-        mut out_clz,
-        i + 4u64,
-        c4 | (c5 << 8u32) | (c6 << 16u32) | (c7 << 24u32),
-    )
-    let pa = std.simd.u64x4.to_array(
-        std.simd.u64x4.popcount(std.simd.u64x4.load_slice(src, i)),
-    )
-    let pb = std.simd.u64x4.to_array(
-        std.simd.u64x4.popcount(std.simd.u64x4.load_slice(src, i + 4u64)),
-    )
-    let p0 = pa[0].to_u8().to_u32()
-    let p1 = pa[1].to_u8().to_u32()
-    let p2 = pa[2].to_u8().to_u32()
-    let p3 = pa[3].to_u8().to_u32()
-    let p4 = pb[0].to_u8().to_u32()
-    let p5 = pb[1].to_u8().to_u32()
-    let p6 = pb[2].to_u8().to_u32()
-    let p7 = pb[3].to_u8().to_u32()
-    std.bytes.store_u32_le_slice(
-        mut out_pop,
-        i,
-        p0 | (p1 << 8u32) | (p2 << 16u32) | (p3 << 24u32),
-    )
-    std.bytes.store_u32_le_slice(
-        mut out_pop,
-        i + 4u64,
-        p4 | (p5 << 8u32) | (p6 << 16u32) | (p7 << 24u32),
-    )
+    let p0 = pa[0]
+    let p1 = pa[1]
+    let p2 = pa[2]
+    let p3 = pa[3]
+    let p4 = pa[4]
+    let p5 = pa[5]
+    let p6 = pa[6]
+    let p7 = pa[7]
+    let pop_packed = p0
+        | (p1 << 8u64)
+        | (p2 << 16u64)
+        | (p3 << 24u64)
+        | (p4 << 32u64)
+        | (p5 << 40u64)
+        | (p6 << 48u64)
+        | (p7 << 56u64)
+    std.bytes.store_u64_le_slice(mut out_pop, i, pop_packed)
 }
 
 @inline(always)
@@ -230,6 +226,25 @@ priv fn pbit_cntlzd_popcntd_core(
     n: u64,
 ) requires src.len() >= n && out_clz.len() >= n && out_pop.len() >= n {
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 8u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 16u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 24u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 32u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 40u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 48u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 56u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 64u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 72u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 80u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 88u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 96u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 104u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 112u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 120u64)
+        i += 128u64
+    }
     while i + 64u64 <= n {
         pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
         pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 8u64)
@@ -296,6 +311,7 @@ priv fn pbit_cntlzd_popcntd_core(
 // Batch `cntlzd` / `popcntd` over `count` 64-bit words using portable
 // leading-zero and popcount primitives. Returns count as i32, or -1 on OOB
 // without writing either output slice.
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_cntlzd_popcntd_batch(

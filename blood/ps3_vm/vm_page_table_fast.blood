@@ -82,7 +82,19 @@ priv fn vm_pt_apply_range(
     // Interior words are covered completely; fill them 128 bytes at a time.
     let fill_word = if mark_used { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
     let fill_v = std.simd.u64x4.splat(fill_word)
+    let fill_v8 = std.simd.u64x8.splat(fill_word)
     let w = first_word + 1u64
+    while w + 64u64 <= last_word {
+        std.simd.u64x8.store_slice(fill_v8, mut bitmap, w)
+        std.simd.u64x8.store_slice(fill_v8, mut bitmap, w + 8u64)
+        std.simd.u64x8.store_slice(fill_v8, mut bitmap, w + 16u64)
+        std.simd.u64x8.store_slice(fill_v8, mut bitmap, w + 24u64)
+        std.simd.u64x8.store_slice(fill_v8, mut bitmap, w + 32u64)
+        std.simd.u64x8.store_slice(fill_v8, mut bitmap, w + 40u64)
+        std.simd.u64x8.store_slice(fill_v8, mut bitmap, w + 48u64)
+        std.simd.u64x8.store_slice(fill_v8, mut bitmap, w + 56u64)
+        w += 64u64
+    }
     while w + 32u64 <= last_word {
         std.simd.u64x4.store_slice(fill_v, mut bitmap, w)
         std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 4u64)
@@ -159,11 +171,39 @@ priv fn vm_pt_alloc_core(
     let w: u64 = 0u64
     let full_words = total >> 6u64
     let allones_v = std.simd.u64x4.splat(0xFFFFFFFFFFFFFFFFu64)
+    let allones8_v = std.simd.u64x8.splat(0xFFFFFFFFFFFFFFFFu64)
     // The vector scan marks the end of the group it already inspected so mixed
     // groups are not reloaded once per scalar word.
     let checked_until: u64 = 0u64
     while w < need_words {
-        // Skip fully-allocated groups in vector compares (32/256B, 16, 8, 4).
+        // Skip fully-allocated groups in vector compares (64/512B, 32, 16, 8, 4).
+        if w >= checked_until && w + 64u64 <= full_words {
+            let nz = std.simd.boolx8.bitmask(
+                std.simd.u64x8.load_slice(bitmap, w) != allones8_v,
+            ) | std.simd.boolx8.bitmask(
+                std.simd.u64x8.load_slice(bitmap, w + 8u64) != allones8_v,
+            ) | std.simd.boolx8.bitmask(
+                std.simd.u64x8.load_slice(bitmap, w + 16u64) != allones8_v,
+            ) | std.simd.boolx8.bitmask(
+                std.simd.u64x8.load_slice(bitmap, w + 24u64) != allones8_v,
+            ) | std.simd.boolx8.bitmask(
+                std.simd.u64x8.load_slice(bitmap, w + 32u64) != allones8_v,
+            ) | std.simd.boolx8.bitmask(
+                std.simd.u64x8.load_slice(bitmap, w + 40u64) != allones8_v,
+            ) | std.simd.boolx8.bitmask(
+                std.simd.u64x8.load_slice(bitmap, w + 48u64) != allones8_v,
+            ) | std.simd.boolx8.bitmask(
+                std.simd.u64x8.load_slice(bitmap, w + 56u64) != allones8_v,
+            )
+            if nz != 0u32 {
+                checked_until = w + 64u64
+            } else {
+                run_len = 0u64
+                w += 64u64
+                checked_until = w
+                continue
+            }
+        }
         if w >= checked_until && w + 32u64 <= full_words {
             let nz = std.simd.boolx4.bitmask(
                 std.simd.u64x4.load_slice(bitmap, w) != allones_v,
@@ -374,6 +414,48 @@ priv fn vm_pt_prot_core(
     requires end_page <= prot_bytes.len() {
     let mask_v = std.simd.u8x32.splat(req_mask)
     let page = first_page
+    while page < end_page && end_page - page >= 512u64 {
+        let v0 = std.simd.u8x32.load(prot_bytes, page)
+        let v1 = std.simd.u8x32.load(prot_bytes, page + 32u64)
+        let v2 = std.simd.u8x32.load(prot_bytes, page + 64u64)
+        let v3 = std.simd.u8x32.load(prot_bytes, page + 96u64)
+        let v4 = std.simd.u8x32.load(prot_bytes, page + 128u64)
+        let v5 = std.simd.u8x32.load(prot_bytes, page + 160u64)
+        let v6 = std.simd.u8x32.load(prot_bytes, page + 192u64)
+        let v7 = std.simd.u8x32.load(prot_bytes, page + 224u64)
+        let v8 = std.simd.u8x32.load(prot_bytes, page + 256u64)
+        let v9 = std.simd.u8x32.load(prot_bytes, page + 288u64)
+        let v10 = std.simd.u8x32.load(prot_bytes, page + 320u64)
+        let v11 = std.simd.u8x32.load(prot_bytes, page + 352u64)
+        let v12 = std.simd.u8x32.load(prot_bytes, page + 384u64)
+        let v13 = std.simd.u8x32.load(prot_bytes, page + 416u64)
+        let v14 = std.simd.u8x32.load(prot_bytes, page + 448u64)
+        let v15 = std.simd.u8x32.load(prot_bytes, page + 480u64)
+        let ok0 = (v0 & mask_v) == mask_v
+        let ok1 = (v1 & mask_v) == mask_v
+        let ok2 = (v2 & mask_v) == mask_v
+        let ok3 = (v3 & mask_v) == mask_v
+        let ok4 = (v4 & mask_v) == mask_v
+        let ok5 = (v5 & mask_v) == mask_v
+        let ok6 = (v6 & mask_v) == mask_v
+        let ok7 = (v7 & mask_v) == mask_v
+        let ok8 = (v8 & mask_v) == mask_v
+        let ok9 = (v9 & mask_v) == mask_v
+        let ok10 = (v10 & mask_v) == mask_v
+        let ok11 = (v11 & mask_v) == mask_v
+        let ok12 = (v12 & mask_v) == mask_v
+        let ok13 = (v13 & mask_v) == mask_v
+        let ok14 = (v14 & mask_v) == mask_v
+        let ok15 = (v15 & mask_v) == mask_v
+        let q0 = (ok0 & ok1) & (ok2 & ok3)
+        let q1 = (ok4 & ok5) & (ok6 & ok7)
+        let q2 = (ok8 & ok9) & (ok10 & ok11)
+        let q3 = (ok12 & ok13) & (ok14 & ok15)
+        if !std.simd.boolx32.all((q0 & q1) & (q2 & q3)) {
+            return 0i32
+        }
+        page += 512u64
+    }
     while page < end_page && end_page - page >= 256u64 {
         let v0 = std.simd.u8x32.load(prot_bytes, page)
         let v1 = std.simd.u8x32.load(prot_bytes, page + 32u64)

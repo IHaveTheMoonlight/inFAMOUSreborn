@@ -284,6 +284,7 @@ priv fn vmxp_vperm_core(
     }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_vperm_batch(
@@ -350,6 +351,25 @@ priv fn vmxp_vpkswss_core(
     requires vb_be.len() >= bytes
     requires vd_be.len() >= bytes {
     let off: u64 = 0u64
+    while off + 256u64 <= bytes {
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 16u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 32u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 48u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 64u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 80u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 96u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 112u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 128u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 144u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 160u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 176u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 192u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 208u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 224u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 240u64)
+        off += 256u64
+    }
     while off + 128u64 <= bytes {
         vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off)
         vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 16u64)
@@ -374,6 +394,7 @@ priv fn vmxp_vpkswss_core(
     }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_vpkswss_be_batch(
@@ -438,6 +459,25 @@ priv fn vmxp_vpkshus_core(
     requires vb_be.len() >= bytes
     requires vd_be.len() >= bytes {
     let off: u64 = 0u64
+    while off + 256u64 <= bytes {
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 16u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 32u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 48u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 64u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 80u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 96u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 112u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 128u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 144u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 160u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 176u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 192u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 208u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 224u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 240u64)
+        off += 256u64
+    }
     while off + 128u64 <= bytes {
         vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off)
         vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 16u64)
@@ -462,6 +502,7 @@ priv fn vmxp_vpkshus_core(
     }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_vpkshus_be_batch(
@@ -546,6 +587,7 @@ priv fn vmxp_vsldoi_core(
     }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_vsldoi_batch(

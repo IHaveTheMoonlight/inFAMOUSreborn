@@ -283,6 +283,34 @@ priv fn vmx_batch_mat4_batch_mul_core(
     let parent = vmx_batch_prep_parent(vmx_batch_load_mat4_be(vm, parent_off))
     let i: u32 = 0u32
     let off: u64 = 0u64
+    while i + 8u32 <= count {
+        let local0 = vmx_batch_load_mat4_be(vm, locals_base + off)
+        let local1 = vmx_batch_load_mat4_be(vm, locals_base + off + 64u64)
+        let local2 = vmx_batch_load_mat4_be(vm, locals_base + off + 128u64)
+        let local3 = vmx_batch_load_mat4_be(vm, locals_base + off + 192u64)
+        let local4 = vmx_batch_load_mat4_be(vm, locals_base + off + 256u64)
+        let local5 = vmx_batch_load_mat4_be(vm, locals_base + off + 320u64)
+        let local6 = vmx_batch_load_mat4_be(vm, locals_base + off + 384u64)
+        let local7 = vmx_batch_load_mat4_be(vm, locals_base + off + 448u64)
+        let world0 = vmx_batch_mul_prepped(local0, parent)
+        let world1 = vmx_batch_mul_prepped(local1, parent)
+        let world2 = vmx_batch_mul_prepped(local2, parent)
+        let world3 = vmx_batch_mul_prepped(local3, parent)
+        let world4 = vmx_batch_mul_prepped(local4, parent)
+        let world5 = vmx_batch_mul_prepped(local5, parent)
+        let world6 = vmx_batch_mul_prepped(local6, parent)
+        let world7 = vmx_batch_mul_prepped(local7, parent)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off, world0)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 64u64, world1)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 128u64, world2)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 192u64, world3)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 256u64, world4)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 320u64, world5)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 384u64, world6)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 448u64, world7)
+        off += 512u64
+        i += 8u32
+    }
     while i + 4u32 <= count {
         let local0 = vmx_batch_load_mat4_be(vm, locals_base + off)
         let local1 = vmx_batch_load_mat4_be(vm, locals_base + off + 64u64)
@@ -357,6 +385,22 @@ priv fn vmx_batch_vec4_transform_core(
     let m3 = vmx_batch_dup_f32x4(m.r3)
     let i: u32 = 0u32
     let off: u64 = 0u64
+    while i + 8u32 <= count {
+        let v8_0 = vmx_batch_load_f32x8_be(vm, in_base + off)
+        let v8_1 = vmx_batch_load_f32x8_be(vm, in_base + off + 32u64)
+        let v8_2 = vmx_batch_load_f32x8_be(vm, in_base + off + 64u64)
+        let v8_3 = vmx_batch_load_f32x8_be(vm, in_base + off + 96u64)
+        let out0 = vmx_batch_transform_f32x8(v8_0, m0, m1, m2, m3)
+        let out1 = vmx_batch_transform_f32x8(v8_1, m0, m1, m2, m3)
+        let out2 = vmx_batch_transform_f32x8(v8_2, m0, m1, m2, m3)
+        let out3 = vmx_batch_transform_f32x8(v8_3, m0, m1, m2, m3)
+        vmx_batch_store_f32x8_be(mut out_vm, out_base + off, out0)
+        vmx_batch_store_f32x8_be(mut out_vm, out_base + off + 32u64, out1)
+        vmx_batch_store_f32x8_be(mut out_vm, out_base + off + 64u64, out2)
+        vmx_batch_store_f32x8_be(mut out_vm, out_base + off + 96u64, out3)
+        off += 128u64
+        i += 8u32
+    }
     while i + 4u32 <= count {
         let v8_0 = vmx_batch_load_f32x8_be(vm, in_base + off)
         let v8_1 = vmx_batch_load_f32x8_be(vm, in_base + off + 32u64)
@@ -428,6 +472,41 @@ priv fn vmx_batch_quat_slerp_core(
     let wb = std.simd.f32x4.splat(t)
     let i: u32 = 0u32
     let off: u64 = 0u64
+    while i + 8u32 <= count {
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off, qb_base + off, wa, wb, mut out_vm, out_base + off,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 16u64, qb_base + off + 16u64, wa, wb,
+            mut out_vm, out_base + off + 16u64,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 32u64, qb_base + off + 32u64, wa, wb,
+            mut out_vm, out_base + off + 32u64,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 48u64, qb_base + off + 48u64, wa, wb,
+            mut out_vm, out_base + off + 48u64,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 64u64, qb_base + off + 64u64, wa, wb,
+            mut out_vm, out_base + off + 64u64,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 80u64, qb_base + off + 80u64, wa, wb,
+            mut out_vm, out_base + off + 80u64,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 96u64, qb_base + off + 96u64, wa, wb,
+            mut out_vm, out_base + off + 96u64,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 112u64, qb_base + off + 112u64, wa, wb,
+            mut out_vm, out_base + off + 112u64,
+        )
+        off += 128u64
+        i += 8u32
+    }
     while i + 4u32 <= count {
         vmx_batch_quat_slerp_one(
             vm, qa_base + off, qb_base + off, wa, wb, mut out_vm, out_base + off,
@@ -468,6 +547,7 @@ priv fn vmx_batch_quat_slerp_core(
 // 4x4 big-endian matrix multiply: out = a * b.
 // Both inputs are loaded into local accumulators before any store, so
 // out_ea may alias a_ea or b_ea safely.
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_mat4_mul_be(
@@ -491,6 +571,7 @@ pub fn native_ppu_mat4_mul_be(
 
 // Batch 4x4 matrix multiply: worlds[i] = parent * locals[i] for 0..count,
 // with 64-byte stride. All ranges are validated before the first write.
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_mat4_batch_mul_be(
@@ -525,6 +606,7 @@ pub fn native_ppu_mat4_batch_mul_be(
 // Batch vec4 transform through a 4x4 matrix, 16-byte stride:
 // out[i] = in[i] * mat in PS3 row-vector layout (translation in row 3).
 // All ranges are validated before the first write.
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_vec4_batch_transform_be(
@@ -561,6 +643,7 @@ pub fn native_ppu_vec4_batch_transform_be(
 // Batch normalized quaternion blend (nlerp with shortest-arc hemisphere flip)
 // over big-endian quaternions, 16-byte stride. Each output is normalized to
 // unit length; a zero-length blend is left as zero rather than producing NaN.
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_quat_slerp_batch_be(

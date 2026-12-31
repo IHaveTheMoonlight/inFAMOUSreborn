@@ -186,6 +186,7 @@ priv fn elf_rel_validate_core(
 // and returns 1. Returns 0 for invalid headers, OOB lengths or a too-small
 // out_hdr slice (out_hdr is left untouched).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_elf64_validate_be(elf_bytes: [u8], len: u32, mut out_hdr: [u64]) -> i32 {
@@ -217,6 +218,7 @@ pub fn native_ppu_elf64_validate_be(elf_bytes: [u8], len: u32, mut out_hdr: [u64
 // unsupported relocation type, or -1 when the target field is out of bounds
 // (guest memory is untouched in the error cases).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_elf64_apply_reloc_be(
@@ -300,6 +302,7 @@ pub fn native_ppu_elf64_apply_reloc_be(
 // -1 for an unaligned/OOB address or a too-small out_pair slice (out_pair is
 // left untouched on error).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_opd_resolve_be(vm: [u8], opd_ea: u32, mut out_pair: [u32]) -> i32 {
@@ -366,6 +369,25 @@ priv fn elf_rel_emit_nids_core(
     let swizzle32 = std.simd.u8x32.from_array(ELF_REL_BSWAP32_SWIZZLE32)
     let swizzle16 = std.simd.u8x16.from_array(ELF_REL_BSWAP32_SWIZZLE16)
     let k: u64 = 0u64
+    while k + 128u64 <= count {
+        elf_rel_emit_nid8(vm, nid_start, k, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 8u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 16u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 24u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 32u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 40u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 48u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 56u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 64u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 72u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 80u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 88u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 96u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 104u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 112u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 120u64, mut out_nids, written_start, swizzle32)
+        k += 128u64
+    }
     while k + 64u64 <= count {
         elf_rel_emit_nid8(vm, nid_start, k, mut out_nids, written_start, swizzle32)
         elf_rel_emit_nid8(vm, nid_start, k + 8u64, mut out_nids, written_start, swizzle32)
@@ -434,6 +456,7 @@ priv fn elf_rel_emit_nids_core(
 // Returns the number of NIDs written, or -1 on malformed/OOB input (out_nids
 // is left untouched on error).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_scan_prx_stubs(

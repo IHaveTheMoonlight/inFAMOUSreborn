@@ -45,10 +45,13 @@ static __typeof__(SDL_GetGamepadProduct)* p_SDL_GetGamepadProduct;
 
 #if defined(_MSC_VER)
 #define PAD_NOINLINE __declspec(noinline)
+#define PAD_ALIGN64  __declspec(align(64))
 #elif defined(__GNUC__) || defined(__clang__)
 #define PAD_NOINLINE __attribute__((noinline))
+#define PAD_ALIGN64  __attribute__((aligned(64)))
 #else
 #define PAD_NOINLINE
+#define PAD_ALIGN64
 #endif
 
 #define MAXPADS 4
@@ -67,7 +70,13 @@ static int s_state = 0;                  /* 0 not started, 1 running, -1 off / f
 static OpenPad s_open[MAXPADS];
 static int s_nopen = 0;
 static CRITICAL_SECTION s_lock;
-static PadSdlPad s_buf[2][MAXPADS];  /* writer fills one; publishing swaps indices (no copy) */
+/* One 128-byte (two cache-line) snapshot buffer per side so the writer's
+ * buffer never shares a line with the one the guest thread is reading. */
+typedef struct {
+    PadSdlPad pads[MAXPADS];
+    unsigned char pad_[128u - sizeof(PadSdlPad) * MAXPADS];
+} PadSdlSnap;
+PAD_ALIGN64 static PadSdlSnap s_buf[2];  /* writer fills one; publishing swaps indices (no copy) */
 static int s_pub = -1;               /* buffer index currently published */
 static int s_work = 0;               /* buffer index the writer fills next */
 static volatile LONG s_nsnap = 0;
@@ -84,7 +93,7 @@ int pad_rumble_enabled(void)
     return v;
 }
 
-static HMODULE load_sdl(void)
+static PAD_NOINLINE HMODULE load_sdl(void)
 {
     const char* forced = getenv("PAD_SDL3_DLL");
     if (forced && *forced) return LoadLibraryExA(forced, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -113,7 +122,7 @@ static const char* type_name(SDL_GamepadType t)
     }
 }
 
-static int start(void)
+static PAD_NOINLINE int start(void)
 {
     const char* e = getenv("PAD_SDL");
     if (e && *e == '0') { printf("[cellPad] SDL3 gamepads off (PAD_SDL=0): XInput only\n"); fflush(stdout); return 0; }
@@ -251,7 +260,7 @@ static PAD_NOINLINE void log_connected(const char* name, SDL_GamepadType type, S
     fflush(stdout);
 }
 
-static void close_pad(int i)
+static PAD_NOINLINE void close_pad(int i)
 {
     const char* n = p_SDL_GetGamepadName(s_open[i].gp);
     log_disconnected(n);
@@ -262,7 +271,7 @@ static void close_pad(int i)
     InterlockedExchange(&s_rumble_req[MAXPADS - 1], 0);
 }
 
-static void rescan(void)
+static PAD_NOINLINE void rescan(void)
 {
     int n = 0;
     SDL_JoystickID* ids = p_SDL_GetGamepads(&n);
@@ -288,12 +297,15 @@ static void rescan(void)
     p_SDL_free(ids);
 }
 
+static PAD_NOINLINE int pad_sdl3_start_once(void)
+{
+    InitializeCriticalSection(&s_lock);
+    return start() ? 1 : -1;
+}
+
 void pad_sdl3_update(void)
 {
-    if (s_state == 0) {
-        InitializeCriticalSection(&s_lock);
-        s_state = start() ? 1 : -1;
-    }
+    if (s_state == 0) s_state = pad_sdl3_start_once();
     if (s_state < 0) return;
     p_SDL_UpdateGamepads();
     const unsigned long long now = GetTickCount64();
@@ -317,7 +329,7 @@ void pad_sdl3_update(void)
 
     /* read_pad fills every field of the active entries; s_buf padding stays
      * zero from static init, so no per-poll memset is needed. */
-    PadSdlPad* const snap = s_buf[s_work];
+    PadSdlPad* const snap = s_buf[s_work].pads;
     const uint32_t led = g_pad_lightbar_rgb;
     const int rumble_on = s_rumble;
     __typeof__(SDL_GetGamepadButton)* const get_btn = p_SDL_GetGamepadButton;
@@ -349,10 +361,11 @@ int pad_sdl3_get(PadSdlPad* out, int max)
     /* Lockless fast path for the very common "no SDL3 gamepads open" poll. */
     if (s_nsnap <= 0) return 0;
     EnterCriticalSection(&s_lock);
-    const int n = (int)s_nsnap < max ? (int)s_nsnap : max;
+    const int snap_n = (int)s_nsnap;
+    const int n = snap_n < max ? snap_n : max;
     if (n > 0 && s_pub >= 0) {
         const int src = s_pub;
-        memcpy(out, s_buf[src], sizeof(PadSdlPad) * (size_t)n);
+        memcpy(out, s_buf[src].pads, sizeof(PadSdlPad) * (size_t)n);
     }
     LeaveCriticalSection(&s_lock);
     return n;

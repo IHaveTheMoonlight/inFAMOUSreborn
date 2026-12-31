@@ -232,15 +232,10 @@ s32 cellMouseEnd(void)
  * u8, +2 x_axis s8, +3 y_axis s8, +4 wheel s8, +5 tilt s8, +6..7 pad. The
  * arg is a GUEST EA -- write via vm accessors (see cellMouseGetInfo below);
  * dereferencing it as a host pointer is an instant AV. */
-static inline void mouse_write_data(unsigned long long ea, u8 update, u8 buttons,
-                                    s8 x, s8 y, s8 wheel)
+/* Pack the two big-endian host words straight into the guest 8-byte sample
+ * (no stack bounce); PPU_WWATCH keeps its two word stores. */
+static MOUSE_NOINLINE void mouse_write_words(u32 dst_ea, u32 w0, u32 w1)
 {
-    /* Pack the 8 big-endian bytes in registers and write them straight to the
-     * guest buffer (no stack bounce); PPU_WWATCH keeps its two word stores. */
-    const u32 dst_ea = (u32)ea;
-    const u32 w0 = ((u32)update << 24) | ((u32)buttons << 16) |
-                   ((u32)(u8)x << 8) | (u32)(u8)y;
-    const u32 w1 = (u32)(u8)wheel << 24;
     if (PPU_MEM_UNLIKELY(g_ww_hi && dst_ea < g_ww_hi && (u64)dst_ea + 8u > g_ww_lo)) {
         vm_write32(dst_ea, w0);
         vm_write32(dst_ea + 4u, w1);
@@ -275,15 +270,16 @@ s32 cellMouseGetData(u32 port_no, CellMouseData* data)
         return CELL_MOUSE_ERROR_INVALID_PARAMETER;
 
     MousePortState* ms = &s_mouse_ports[port_no];
+    const u32 dst_ea = (u32)ea;
 
-    if (!ms->connected) {
-        mouse_write_data(ea, 0, 0, 0, 0, 0);
+    if (PPU_MEM_UNLIKELY(!ms->connected)) {
+        mouse_write_words(dst_ea, 0, 0);
         return CELL_MOUSE_ERROR_NO_DEVICE;
     }
 
     if (!ms->updated) {
         /* Idle poll: no accumulated motion, only the retained button state. */
-        mouse_write_data(ea, 0, ms->buttons, 0, 0, 0);
+        mouse_write_words(dst_ea, (u32)ms->buttons << 16, 0);
         return CELL_OK;
     }
 
@@ -292,7 +288,10 @@ s32 cellMouseGetData(u32 port_no, CellMouseData* data)
     const s8 dy = (s8)mouse_clamp_s8(ms->acc_dy);
     const s8 wh = (s8)mouse_clamp_s8(ms->acc_wheel);
 
-    mouse_write_data(ea, 1, ms->buttons, dx, dy, wh);
+    mouse_write_words(dst_ea,
+                      ((u32)1 << 24) | ((u32)ms->buttons << 16) |
+                      ((u32)(u8)dx << 8) | (u32)(u8)dy,
+                      (u32)(u8)wh << 24);
 
     /* Reset accumulated state */
     ms->acc_dx = 0;

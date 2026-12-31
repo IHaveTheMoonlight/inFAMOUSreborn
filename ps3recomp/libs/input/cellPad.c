@@ -2079,6 +2079,52 @@ static PAD_FORCEINLINE void pad_vm_write_pad_packet(u32 ea, s32 len, const u16* 
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
 }
 
+/* Fast default-setting packet writer: writes the fixed 132-byte packet
+ * straight from scalar values with no btn[] stack bounce. Only called from
+ * the common path after the PPU_WWATCH overlap check has already passed. */
+static PAD_NOINLINE void pad_vm_write_pad_packet_default_reserved(
+    u32 ea, u8* dst, u32 first_hit, u32 be_len,
+    u32 w0, u32 w1, u32 w2, u32 w3)
+{
+    const size_t total = 4u + (size_t)CELL_PAD_MAX_CODES * 2u;
+    spu_lockline_lock();
+    memcpy(dst, &be_len, 4u);
+    memcpy(dst + 4u, &w0, 4u);
+    memcpy(dst + 8u, &w1, 4u);
+    memcpy(dst + 12u, &w2, 4u);
+    memcpy(dst + 16u, &w3, 4u);
+    pad_zero_tail(dst + 20u, (CELL_PAD_MAX_CODES - 8u) * 2u);
+    vm_block_notify_from(first_hit, ea, total);
+    spu_lockline_unlock();
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
+}
+
+static PAD_FORCEINLINE void pad_vm_write_pad_packet_default(u32 ea, s32 len,
+                                                            u16 d1, u16 d2,
+                                                            u8 rx, u8 ry, u8 lx, u8 ly)
+{
+    const size_t total = 4u + (size_t)CELL_PAD_MAX_CODES * 2u;
+    const u32 be_len = ps3_bswap32((u32)len);
+    const u32 w0 = ps3_bswap32(0x00000074u);
+    const u32 w1 = ps3_bswap32(((u32)d1 << 16) | (u32)d2);
+    const u32 w2 = ps3_bswap32(((u32)rx << 16) | (u32)ry);
+    const u32 w3 = ps3_bswap32(((u32)lx << 16) | (u32)ly);
+    u8* dst = vm_ptr8(ea);
+    uint32_t first_hit = 0;
+    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, total, &first_hit))) {
+        pad_vm_write_pad_packet_default_reserved(ea, dst, first_hit, be_len,
+                                                 w0, w1, w2, w3);
+        return;
+    }
+    memcpy(dst, &be_len, 4u);
+    memcpy(dst + 4u, &w0, 4u);
+    memcpy(dst + 8u, &w1, 4u);
+    memcpy(dst + 12u, &w2, 4u);
+    memcpy(dst + 16u, &w3, 4u);
+    pad_zero_tail(dst + 20u, (CELL_PAD_MAX_CODES - 8u) * 2u);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
+}
+
 static inline void pad_vm_zero_pad_packet(u32 ea)
 {
     const size_t total = 4u + (size_t)CELL_PAD_MAX_CODES * 2u;
@@ -2647,16 +2693,7 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
         if (len && latched_used)
             (void)PAD_LATCH_CLEAR(port_no, latched_used);
 
-        u16 btn[8];
-        btn[0] = 0;
-        btn[1] = 0x74;
-        btn[2] = d1;
-        btn[3] = d2;
-        btn[4] = rx;
-        btn[5] = ry;
-        btn[6] = lx;
-        btn[7] = ly;
-        pad_vm_write_pad_packet(ea, len, btn, 8u);
+        pad_vm_write_pad_packet_default(ea, len, d1, d2, rx, ry, lx, ly);
         return CELL_OK;
     }
     return pad_getdata_outlined(port_no, env_flags, ea, gate);
@@ -2710,17 +2747,21 @@ s32 cellPadGetInfo(CellPadInfo2* info)
     return CELL_OK;
 }
 
-s32 cellPadGetInfo2(CellPadInfo2* info_guest)
+static const u32 s_pad_info2_default[sizeof(CellPadInfo2) / 4] = {
+    CELL_PAD_MAX_PORT_NUM, 1u, 0u,
+    CELL_PAD_STATUS_CONNECTED, CELL_PAD_STATUS_DISCONNECTED, CELL_PAD_STATUS_DISCONNECTED,
+    CELL_PAD_STATUS_DISCONNECTED, CELL_PAD_STATUS_DISCONNECTED, CELL_PAD_STATUS_DISCONNECTED,
+    CELL_PAD_STATUS_DISCONNECTED,
+    0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    CELL_PAD_CAPABILITY_PS3_CONFORMITY | CELL_PAD_CAPABILITY_PRESS_MODE |
+    CELL_PAD_CAPABILITY_SENSOR_MODE | CELL_PAD_CAPABILITY_HP_ANALOG_STICK |
+    CELL_PAD_CAPABILITY_ACTUATOR,
+    0u, 0u, 0u, 0u, 0u, 0u,
+    0u, 0u, 0u, 0u, 0u, 0u, 0u
+};
+
+static PAD_NOINLINE s32 pad_getinfo2_slow(u32 ea)
 {
-    if (!s_pad_initialized)
-        return CELL_PAD_ERROR_NOT_OPENED;
-
-    if (!info_guest)
-        return CELL_PAD_ERROR_INVALID_PARAMETER;
-
-    /* Poll to get latest connection state */
-    pad_poll_backend();
-
     /* Build in a local host struct, then copy to guest memory big-endian.
      * Fill every port slot exactly once (no memset + reconnect overwrite):
      * slots past max_connect or past the host port table are all-zero. */
@@ -2729,9 +2770,6 @@ s32 cellPadGetInfo2(CellPadInfo2* info_guest)
     _in.system_info = 0;
     u32 connected = 0;
     for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
-        /* Always present a virtual pad on port 0 (standard emulator behavior) so
-         * boot flows that block until a controller is connected can proceed even
-         * with no physical device attached. */
         const int present = (i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
                              (s_host_state[i].connected || i == 0));
         _in.port_status[i]       = present ? CELL_PAD_STATUS_CONNECTED
@@ -2749,9 +2787,33 @@ s32 cellPadGetInfo2(CellPadInfo2* info_guest)
     _in.now_connect = connected;
 
     /* copy to guest big-endian (CellPadInfo2 is all u32 fields) */
-    pad_vm_write_be32_struct((u32)(uintptr_t)info_guest, (const u32*)&_in,
+    pad_vm_write_be32_struct(ea, (const u32*)&_in,
                              (u32)(sizeof(CellPadInfo2) / 4));
     return CELL_OK;
+}
+
+s32 cellPadGetInfo2(CellPadInfo2* info_guest)
+{
+    if (!s_pad_initialized)
+        return CELL_PAD_ERROR_NOT_OPENED;
+
+    if (!info_guest)
+        return CELL_PAD_ERROR_INVALID_PARAMETER;
+
+    /* Poll to get latest connection state */
+    pad_poll_backend();
+
+    const u32 ea = (u32)(uintptr_t)info_guest;
+    if (PAD_LIKELY(s_max_connect == CELL_PAD_MAX_PORT_NUM &&
+                   !s_host_state[1].connected && !s_host_state[2].connected &&
+                   !s_host_state[3].connected && s_port_setting[0] == 0)) {
+        /* Common virtual-pad-only state: constant big-endian host image, no
+         * stack struct or per-port build loop. */
+        pad_vm_write_be32_struct(ea, s_pad_info2_default,
+                                 (u32)(sizeof(CellPadInfo2) / 4));
+        return CELL_OK;
+    }
+    return pad_getinfo2_slow(ea);
 }
 
 /* cellPadPeriphGetInfo -- the peripheral-class view of the pad ports (NID

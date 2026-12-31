@@ -392,6 +392,49 @@ static inline void evt_write_be64_ptr(uint8_t* p, uint64_t v)
     memcpy(p, &v, 8);
 }
 
+/* Store one 32-byte big-endian event from guest queue storage to host memory.
+ * Little-endian x86 gets SSSE3/AVX2 byte-shuffle copies where the compiler is
+ * targeting them, AArch64 uses baseline NEON vrev64, and every other target
+ * (including MSVC without AVX2 and big-endian hosts) uses the scalar path. */
+#if (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32))
+#  define EVT_HOST_NEEDS_BSWAP 1
+#endif
+#if defined(EVT_HOST_NEEDS_BSWAP) && \
+    (defined(__AVX2__) || (defined(_MSC_VER) && defined(_M_AVX2)) || \
+     defined(__SSSE3__) || (defined(__aarch64__) || defined(_M_ARM64)))
+#  define EVT_STORE_EVENT_SIMD 1
+#  if defined(__aarch64__) || defined(_M_ARM64)
+#    include <arm_neon.h>
+#  else
+#    include <immintrin.h>
+#  endif
+#endif
+
+#ifdef EVT_STORE_EVENT_SIMD
+static inline void evt_store_event_be(uint8_t* dst, const uint8_t* src)
+{
+#if defined(__AVX2__) || (defined(_MSC_VER) && defined(_M_AVX2))
+    const __m256i mask = _mm256_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+    __m256i v = _mm256_loadu_si256((const __m256i*)src);
+    _mm256_storeu_si256((__m256i*)dst, _mm256_shuffle_epi8(v, mask));
+#elif defined(__SSSE3__)
+    const __m128i mask = _mm_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+    __m128i lo = _mm_loadu_si128((const __m128i*)src);
+    __m128i hi = _mm_loadu_si128((const __m128i*)(src + 16));
+    _mm_storeu_si128((__m128i*)dst, _mm_shuffle_epi8(lo, mask));
+    _mm_storeu_si128((__m128i*)(dst + 16), _mm_shuffle_epi8(hi, mask));
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    uint8x16_t lo = vld1q_u8(src);
+    uint8x16_t hi = vld1q_u8(src + 16);
+    vst1q_u8(dst, vrev64q_u8(lo));
+    vst1q_u8(dst + 16, vrev64q_u8(hi));
+#endif
+}
+#endif
+
 #ifndef _WIN32
 /* Queue/flag condition variables use CLOCK_MONOTONIC where available. */
 static inline void evt_deadline_from_usec(uint64_t usec, struct timespec* ts)
@@ -864,11 +907,52 @@ static EVT_COLD void evt_queue_recv_sel_trace(ppu_context* ctx, uint32_t queue_i
 
 /* Store the dequeued event into the guest frame while still holding the
  * queue lock: the payload never has to survive the unlock call, shrinking
- * the blocking receive hot path's frame and spill traffic. */
+ * the blocking receive hot path's frame and spill traffic.  Copying the
+ * contiguous sys_event_t keeps both the guest frame update and the SIMD
+ * endian-swapped guest write reading each source word once. */
 static inline void evt_queue_recv_store(ppu_context* ctx, uint32_t event_addr,
-                                        uint64_t source, uint64_t data1,
-                                        uint64_t data2, uint64_t data3)
+                                        const sys_event_t* ev)
 {
+#if defined(EVT_HOST_NEEDS_BSWAP) && \
+    (defined(__AVX2__) || (defined(_MSC_VER) && defined(_M_AVX2)))
+    __m256i v = _mm256_loadu_si256((const __m256i*)ev);
+    _mm256_storeu_si256((__m256i*)&ctx->gpr[4], v);
+    if (event_addr != 0) {
+        const __m256i mask = _mm256_setr_epi8(
+            7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+            7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+        _mm256_storeu_si256((__m256i*)vm_to_host(event_addr),
+                            _mm256_shuffle_epi8(v, mask));
+    }
+#elif defined(EVT_HOST_NEEDS_BSWAP) && defined(__SSSE3__)
+    const __m128i mask = _mm_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+    __m128i lo = _mm_loadu_si128((const __m128i*)ev);
+    __m128i hi = _mm_loadu_si128((const __m128i*)((const uint8_t*)ev + 16));
+    _mm_storeu_si128((__m128i*)&ctx->gpr[4], lo);
+    _mm_storeu_si128((__m128i*)&ctx->gpr[6], hi);
+    if (event_addr != 0) {
+        uint8_t* out = (uint8_t*)vm_to_host(event_addr);
+        _mm_storeu_si128((__m128i*)out, _mm_shuffle_epi8(lo, mask));
+        _mm_storeu_si128((__m128i*)(out + 16), _mm_shuffle_epi8(hi, mask));
+    }
+#elif defined(EVT_HOST_NEEDS_BSWAP) && \
+      (defined(__aarch64__) || defined(_M_ARM64))
+    const uint8_t* src = (const uint8_t*)ev;
+    uint8x16_t lo = vld1q_u8(src);
+    uint8x16_t hi = vld1q_u8(src + 16);
+    vst1q_u8((uint8_t*)&ctx->gpr[4], lo);
+    vst1q_u8((uint8_t*)&ctx->gpr[6], hi);
+    if (event_addr != 0) {
+        uint8_t* out = (uint8_t*)vm_to_host(event_addr);
+        vst1q_u8(out, vrev64q_u8(lo));
+        vst1q_u8(out + 16, vrev64q_u8(hi));
+    }
+#else
+    uint64_t source = ev->source;
+    uint64_t data1  = ev->data1;
+    uint64_t data2  = ev->data2;
+    uint64_t data3  = ev->data3;
     ctx->gpr[4] = source;
     ctx->gpr[5] = data1;
     ctx->gpr[6] = data2;
@@ -880,6 +964,7 @@ static inline void evt_queue_recv_store(ppu_context* ctx, uint32_t event_addr,
         evt_write_be64_ptr(out + 16, data2);
         evt_write_be64_ptr(out + 24, data3);
     }
+#endif
 }
 
 static EVT_COLD EVT_NOIPA void evt_queue_recv_trace_after(ppu_context* ctx,
@@ -984,14 +1069,11 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_receive_slow(ppu_context* ctx,
     }
 
     int32_t head = q->head;
-    uint64_t source = q->buffer[head].source;
-    uint64_t data1  = q->buffer[head].data1;
-    uint64_t data2  = q->buffer[head].data2;
-    uint64_t data3  = q->buffer[head].data3;
+    const sys_event_t* ev = &q->buffer[head];
     q->head = evt_ring_next(head, q->capacity);
     q_count_after = q->count - 1;
     EVT_STORE_RLX32(&q->count, q_count_after);
-    evt_queue_recv_store(ctx, event_addr, source, data1, data2, data3);
+    evt_queue_recv_store(ctx, event_addr, ev);
     LeaveCriticalSection(evt_lock(ws));
 #else
     if (timeout_us == 0) {
@@ -1029,14 +1111,11 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_receive_slow(ppu_context* ctx,
     }
 
     int32_t head = q->head;
-    uint64_t source = q->buffer[head].source;
-    uint64_t data1  = q->buffer[head].data1;
-    uint64_t data2  = q->buffer[head].data2;
-    uint64_t data3  = q->buffer[head].data3;
+    const sys_event_t* ev = &q->buffer[head];
     q->head = evt_ring_next(head, q->capacity);
     q_count_after = q->count - 1;
     EVT_STORE_RLX32(&q->count, q_count_after);
-    evt_queue_recv_store(ctx, event_addr, source, data1, data2, data3);
+    evt_queue_recv_store(ctx, event_addr, ev);
     pthread_mutex_unlock(evt_lock(ws));
 #endif
 
@@ -1144,14 +1223,11 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     }
 
     int32_t head = q->head;
-    uint64_t source = q->buffer[head].source;
-    uint64_t data1  = q->buffer[head].data1;
-    uint64_t data2  = q->buffer[head].data2;
-    uint64_t data3  = q->buffer[head].data3;
+    const sys_event_t* ev = &q->buffer[head];
     q->head = evt_ring_next(head, q->capacity);
     int32_t q_count_after = count - 1;
     EVT_STORE_RLX32(&q->count, q_count_after);
-    evt_queue_recv_store(ctx, LV2_ARG_PTR(ctx, 1), source, data1, data2, data3);
+    evt_queue_recv_store(ctx, LV2_ARG_PTR(ctx, 1), ev);
 
 #ifdef _WIN32
     LeaveCriticalSection(evt_lock(ws));
@@ -1201,6 +1277,24 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_tryreceive_slow(sys_event_queue_
                  * per-element wrap branch. */
                 int32_t first = cap - head;
                 if (first > want) first = want;
+#ifdef EVT_STORE_EVENT_SIMD
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+                for (int32_t i = 0; i < first; i++) {
+                    const sys_event_t* ev = &q->buffer[head + i];
+                    uint8_t* dst = out + (uint32_t)((total + i) * 32);
+                    evt_store_event_be(dst, (const uint8_t*)ev);
+                }
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+                for (int32_t i = first; i < want; i++) {
+                    const sys_event_t* ev = &q->buffer[i - first];
+                    uint8_t* dst = out + (uint32_t)((total + i) * 32);
+                    evt_store_event_be(dst, (const uint8_t*)ev);
+                }
+#else
                 for (int32_t i = 0; i < first; i++) {
                     const sys_event_t* ev = &q->buffer[head + i];
                     uint8_t* dst = out + (uint32_t)((total + i) * 32);
@@ -1217,6 +1311,7 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_tryreceive_slow(sys_event_queue_
                     evt_write_be64_ptr(dst + 16, ev->data2);
                     evt_write_be64_ptr(dst + 24, ev->data3);
                 }
+#endif
             }
             int32_t next = head + want;
             if (next >= cap) next -= cap;

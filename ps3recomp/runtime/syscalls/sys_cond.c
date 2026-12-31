@@ -11,7 +11,7 @@
  *   false-share 64 B or 128 B cache lines and slot indexing is a single shift.
  * - sys_cond_signal / signal_all / signal_to skip the global table lock,
  *   per-cond signal_lock, and condvar broadcast syscall completely when
- *   waiters == 0 (atomic check on the sidecar) and dispatcher is leaf.
+ *   waiters == 1 (encoded live count + 1; 0 = inactive) and dispatcher is leaf.
  * - acquire_cond bypasses the global s_table_lock once a slot's persistent
  *   native lock+condvar are initialized.
  * - All diagnostic getenv() calls are folded into once-initialized atomics.
@@ -117,7 +117,7 @@ typedef union cond_native_line {
 typedef struct cond_fast_slot {
     int32_t                 active;
     uint32_t                mutex_id;
-    int32_t                 waiters;      /* live waiter count (seq_cst published before guest mutex unlock) */
+    int32_t                 waiters;      /* live waiter count + 1; 0 = inactive/destroyed */
     int32_t                 initialized;
     struct sys_cond_waiter* tail;         /* protected by the sidecar signal lock */
     uint8_t                 pad0[128 - 16 - sizeof(void*)];
@@ -345,7 +345,7 @@ int64_t sys_cond_create(ppu_context* ctx)
         c->waiters = NULL;
         fs->mutex_id = mid;
         fs->tail = NULL;
-        COND_STORE_RLX32(&fs->waiters, 0);
+        COND_STORE_REL32(&fs->waiters, 1);
         memcpy(c->name, &name64, 8);
         c->active = 1;
         COND_STORE_REL32(&fs->active, 1);
@@ -382,6 +382,7 @@ int64_t sys_cond_destroy(ppu_context* ctx)
     if (c->waiters) result = (int32_t)CELL_EBUSY;
     else {
         COND_STORE_REL32(&fs->active, 0);
+        COND_STORE_REL32(&fs->waiters, 0);
         c->active = 0;
         g_cond_id_addr[id] = 0;
         if (slot < s_cond_alloc_hint) s_cond_alloc_hint = slot;
@@ -519,7 +520,7 @@ static COND_COLD COND_NOIPA int64_t signal_cond_slow(ppu_context* ctx,
      * records return to the guest; waking an arbitrary host waiter could
      * leave the selected one asleep. Wake after releasing the signal lock so
      * the woken waiter does not immediately block on it. */
-    int wake_all = selected && COND_LOAD_RLX32(&fs->waiters) > 1;
+    int wake_all = selected && COND_LOAD_RLX32(&fs->waiters) > 2;
     cond_unlock(fs);
     if (selected) {
         if (wake_all) cond_wake(fs);
@@ -533,10 +534,13 @@ static inline int64_t signal_cond(ppu_context* ctx, int all)
     uint32_t id = LV2_ARG_U32(ctx, 0);
     if (COND_UNLIKELY(!id || id > SYS_COND_MAX)) return (int32_t)CELL_ESRCH;
     cond_fast_slot* fs = &s_cond_fast[id - 1];
-    if (COND_UNLIKELY(!COND_LOAD_ACQ32(&fs->active))) return (int32_t)CELL_ESRCH;
-    /* Lock-free fast path: skip global lock, per-cond lock, and condvar wake
-     * syscall when no waiters are registered. */
-    if (COND_LIKELY(COND_LOAD_SC32(&fs->waiters) == 0)) return CELL_OK;
+    /* Lock-free fast path: waiters is live count + 1, with 0 meaning an
+     * inactive/destroyed slot and 1 meaning no parked waiters. Folding active
+     * into waiters skips a second acquire load on every zero-waiter signal
+     * while keeping the seq_cst race edge with cond_wait's waiter publish. */
+    int32_t w = COND_LOAD_SC32(&fs->waiters);
+    if (COND_UNLIKELY(w == 0)) return (int32_t)CELL_ESRCH;
+    if (COND_LIKELY(w == 1)) return CELL_OK;
     return signal_cond_slow(ctx, fs, all);
 }
 
@@ -548,7 +552,8 @@ int64_t sys_cond_signal_to(ppu_context* ctx) { return signal_cond(ctx, 1); }
 
 void sys_cond_init(lv2_syscall_table* tbl)
 {
-    /* Static storage starts empty. Registration must not memset live locks. */
+    /* Static storage starts empty (waiters == 0 == inactive). Registration
+     * must not memset live locks. */
     s_cond_alloc_hint = 0;
     lv2_syscall_register(tbl, SYS_COND_CREATE, sys_cond_create);
     lv2_syscall_register(tbl, SYS_COND_DESTROY, sys_cond_destroy);

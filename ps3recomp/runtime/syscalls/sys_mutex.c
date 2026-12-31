@@ -122,6 +122,8 @@ MTX_ALIGN128 sys_mutex_info g_sys_mutexes[SYS_MUTEX_MAX];
  *   0 = unlocked
  *   1 = locked, no waiters
  *   2 = locked, possibly waiters parked on wait_cv
+ *  -1 = destroyed/inactive (defunct slot; distinguishes ESRCH from EBUSY/EPERM
+ *       without a separate acquire load of `active` on the uncontended path)
  * Line 0 (128 B) holds all hot fields accessed on the fast path. Each native
  * primitive gets its own 128 B line so it never straddles or shares a cache
  * line on either x86-64 (64 B + adjacent prefetch) or ARM64 (128 B). A final
@@ -247,18 +249,33 @@ static MTX_COLD_NOINLINE MTX_NOIPA int mtx_cond_prepare_wake(mtx_fast_slot* s)
     return (int)mtx_cold_rc(CELL_OK);
 }
 
+/* Non-owner unlock is cold; keep its active/EPERM/ESRCH selection out of
+ * sys_mutex_unlock's uncontended path and preserve a tail call. */
+static MTX_COLD_NOINLINE MTX_NOIPA int64_t mtx_unlock_bad_owner(mtx_fast_slot* s)
+{
+    if (!MTX_LOAD_ACQ32(&s->active))
+        return mtx_cold_rc((int64_t)(int32_t)CELL_ESRCH);
+    return mtx_cold_rc((int64_t)(int32_t)CELL_EPERM);
+}
+
 static MTX_NOINLINE MTX_NOIPA int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t caller_tid, uint64_t timeout_us)
 {
+    if (MTX_UNLIKELY(!MTX_LOAD_ACQ32(&s->active)))
+        return (int64_t)(int32_t)CELL_ESRCH;
+
     /* Bounded read-only spin on Zen 2 before sleeping: avoids OS park/wake
      * for short critical sections without hammering RFO traffic. */
     for (int spin = 0; spin < 32; spin++) {
-        if (MTX_LOAD_RLX32(&s->state) == 0) {
+        int32_t st = MTX_LOAD_RLX32(&s->state);
+        if (st == 0) {
             int32_t exp = 0;
             if (MTX_CAS_ACQ32(&s->state, &exp, 1)) {
                 MTX_STORE_RLX64(&s->owner_tid, caller_tid);
                 MTX_STORE_RLX32(&s->lock_count, 1);
                 return CELL_OK;
             }
+        } else if (MTX_UNLIKELY(st < 0)) {
+            return (int64_t)(int32_t)CELL_ESRCH;
         }
         MTX_PAUSE();
     }
@@ -267,7 +284,15 @@ static MTX_NOINLINE MTX_NOIPA int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t c
     int64_t deadline = (timeout_us > 0) ? lv2_usec_deadline(timeout_us) : 0;
     AcquireSRWLockExclusive(&s->wait_lock_line.lock);
     s->waiters++;
-    while (MTX_XCHG_ACQ32(&s->state, 2) != 0) {
+    for (;;) {
+        int32_t old = MTX_XCHG_ACQ32(&s->state, 2);
+        if (old == 0) break;
+        if (MTX_UNLIKELY(old < 0)) {
+            MTX_STORE_REL32(&s->state, -1);
+            s->waiters--;
+            ReleaseSRWLockExclusive(&s->wait_lock_line.lock);
+            return (int64_t)(int32_t)CELL_ESRCH;
+        }
         if (timeout_us == 0) {
             SleepConditionVariableSRW(&s->wait_cv_line.cv, &s->wait_lock_line.lock, INFINITE, 0);
         } else {
@@ -306,14 +331,29 @@ static MTX_NOINLINE MTX_NOIPA int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t c
     }
     pthread_mutex_lock(&s->wait_lock_line.lock);
     s->waiters++;
-    while (MTX_XCHG_ACQ32(&s->state, 2) != 0) {
+    for (;;) {
+        int32_t old = MTX_XCHG_ACQ32(&s->state, 2);
+        if (old == 0) break;
+        if (MTX_UNLIKELY(old < 0)) {
+            MTX_STORE_REL32(&s->state, -1);
+            s->waiters--;
+            pthread_mutex_unlock(&s->wait_lock_line.lock);
+            return (int64_t)(int32_t)CELL_ESRCH;
+        }
         if (timeout_us == 0) {
             pthread_cond_wait(&s->wait_cv_line.cv, &s->wait_lock_line.lock);
         } else {
             int rc = pthread_cond_timedwait(&s->wait_cv_line.cv, &s->wait_lock_line.lock, &deadline);
             if (rc == ETIMEDOUT) {
                 /* One final acquisition attempt before declaring timeout. */
-                if (MTX_XCHG_ACQ32(&s->state, 2) == 0) break;
+                int32_t old2 = MTX_XCHG_ACQ32(&s->state, 2);
+                if (old2 == 0) break;
+                if (MTX_UNLIKELY(old2 < 0)) {
+                    MTX_STORE_REL32(&s->state, -1);
+                    s->waiters--;
+                    pthread_mutex_unlock(&s->wait_lock_line.lock);
+                    return (int64_t)(int32_t)CELL_ESRCH;
+                }
                 s->waiters--;
                 pthread_mutex_unlock(&s->wait_lock_line.lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
@@ -478,6 +518,8 @@ int64_t sys_mutex_destroy(ppu_context* ctx)
 
     /* Native wait_lock/wait_cv stay initialized across slot recycling so a
      * racing caller can never touch a destroyed host primitive. */
+    MTX_STORE_RLX64(&s->owner_tid, 0);
+    MTX_STORE_REL32(&s->state, -1);
     MTX_STORE_REL32(&s->active, 0);
     MTX_STORE_REL32(&g_sys_mutexes[slot].active, 0);
     if (slot < s_mtx_alloc_hint) s_mtx_alloc_hint = slot;
@@ -501,21 +543,24 @@ int64_t sys_mutex_lock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     mtx_fast_slot* s = &s_mtx_fast[mutex_id - 1];
-    if (MTX_UNLIKELY(!MTX_LOAD_ACQ32(&s->active)))
-        return (int64_t)(int32_t)CELL_ESRCH;
-
     uint64_t caller_tid = ctx->thread_id;
 
     /* Test-and-test-and-set before the acquire CAS: a blocked lock call
      * only reads the shared state line instead of bouncing it with an RMW
-     * before entering the bounded slow-path spin. */
-    int32_t exp = 0;
-    if (MTX_LIKELY(MTX_LOAD_RLX32(&s->state) == 0) &&
-        MTX_LIKELY(MTX_CAS_ACQ32(&s->state, &exp, 1))) {
-        MTX_STORE_RLX64(&s->owner_tid, caller_tid);
-        MTX_STORE_RLX32(&s->lock_count, 1);
-        return CELL_OK;
+     * before entering the bounded slow-path spin.  The -1 destroyed sentinel
+     * folds the active check into this single state load. */
+    int32_t st = MTX_LOAD_RLX32(&s->state);
+    if (MTX_LIKELY(st == 0)) {
+        int32_t exp = 0;
+        if (MTX_LIKELY(MTX_CAS_ACQ32(&s->state, &exp, 1))) {
+            MTX_STORE_RLX64(&s->owner_tid, caller_tid);
+            MTX_STORE_RLX32(&s->lock_count, 1);
+            return CELL_OK;
+        }
+        st = exp;
     }
+    if (MTX_UNLIKELY(st < 0))
+        return (int64_t)(int32_t)CELL_ESRCH;
 
     /* Already owned by this guest thread? */
     if (MTX_LOAD_RLX64(&s->owner_tid) == caller_tid) {
@@ -541,20 +586,22 @@ int64_t sys_mutex_trylock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     mtx_fast_slot* s = &s_mtx_fast[mutex_id - 1];
-    if (MTX_UNLIKELY(!MTX_LOAD_ACQ32(&s->active)))
-        return (int64_t)(int32_t)CELL_ESRCH;
-
     uint64_t caller_tid = ctx->thread_id;
 
     /* Test-and-test-and-set: a polling trylock on a busy mutex only reads the
      * shared state line instead of issuing a locked RMW that bounces it. */
-    int32_t exp = 0;
-    if (MTX_LIKELY(MTX_LOAD_RLX32(&s->state) == 0) &&
-        MTX_LIKELY(MTX_CAS_ACQ32(&s->state, &exp, 1))) {
-        MTX_STORE_RLX64(&s->owner_tid, caller_tid);
-        MTX_STORE_RLX32(&s->lock_count, 1);
-        return CELL_OK;
+    int32_t st = MTX_LOAD_RLX32(&s->state);
+    if (MTX_LIKELY(st == 0)) {
+        int32_t exp = 0;
+        if (MTX_LIKELY(MTX_CAS_ACQ32(&s->state, &exp, 1))) {
+            MTX_STORE_RLX64(&s->owner_tid, caller_tid);
+            MTX_STORE_RLX32(&s->lock_count, 1);
+            return CELL_OK;
+        }
+        st = exp;
     }
+    if (MTX_UNLIKELY(st < 0))
+        return (int64_t)(int32_t)CELL_ESRCH;
 
     if (MTX_UNLIKELY(MTX_LOAD_RLX64(&s->owner_tid) == caller_tid) &&
         MTX_LOAD_RLX32(&s->recursive)) {
@@ -578,15 +625,10 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     mtx_fast_slot* s = &s_mtx_fast[mutex_id - 1];
-    if (MTX_UNLIKELY(!MTX_LOAD_ACQ32(&s->active)))
-        return (int64_t)(int32_t)CELL_ESRCH;
-
     uint64_t caller_tid = ctx->thread_id;
 
-    if (MTX_UNLIKELY(MTX_LOAD_RLX64(&s->owner_tid) != caller_tid)) {
-        /* Real lv2 returns EPERM for a non-owner unlock. */
-        return (int64_t)(int32_t)CELL_EPERM;
-    }
+    if (MTX_UNLIKELY(MTX_LOAD_RLX64(&s->owner_tid) != caller_tid))
+        return mtx_unlock_bad_owner(s);
 
     int32_t cnt = MTX_LOAD_RLX32(&s->lock_count);
     if (MTX_UNLIKELY(cnt > 1)) {

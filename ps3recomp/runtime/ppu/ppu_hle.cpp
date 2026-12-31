@@ -220,19 +220,22 @@ extern "C" __attribute__((weak)) unsigned char g_rsx_watch_pg[];
 extern "C" __attribute__((weak)) void          rsx_watch_on_write(uint32_t ea, uint32_t size);
 #endif
 
+#ifdef _WIN32
+static const int s_hle_rsx_watch_on = 1;
+#else
+static const int s_hle_rsx_watch_on =
+    (g_rsx_watch_pg != nullptr && rsx_watch_on_write != nullptr) ? 1 : 0;
+static const int s_hle_v243_present =
+    (g_v243a_stflag != nullptr && &g_v243a_sel != nullptr) ? 1 : 0;
+#endif
 static inline void hle_rsx_watch_check(uint32_t ea, uint32_t size)
 {
+    if (__builtin_expect(!s_hle_rsx_watch_on, 0)) return;
     if (!size) return;
     const uint32_t p0 = ea >> 12;
     const uint32_t p1 = (uint32_t)(((uint64_t)ea + size - 1u) >> 12);
-#ifdef _WIN32
     if (__builtin_expect(g_rsx_watch_pg[p0] == 1u || (p1 != p0 && g_rsx_watch_pg[p1] == 1u), 0))
         rsx_watch_on_write(ea, size);
-#else
-    if (g_rsx_watch_pg && rsx_watch_on_write &&
-        __builtin_expect(g_rsx_watch_pg[p0] == 1u || (p1 != p0 && g_rsx_watch_pg[p1] == 1u), 0))
-        rsx_watch_on_write(ea, size);
-#endif
 }
 
 static inline void hle_vm_write64_fast(uint64_t a, uint64_t v)
@@ -252,7 +255,7 @@ static inline void hle_vm_write64_fast(uint64_t a, uint64_t v)
         return;
     }
 #else
-    if (g_v243a_stflag && &g_v243a_sel && __builtin_expect(g_v243a_sel == 3, 1)) {
+    if (__builtin_expect(s_hle_v243_present && g_v243a_sel == 3, 1)) {
         if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
             const uint64_t be = __builtin_bswap64(v);
             memcpy(vm_base + x, &be, 8);
@@ -333,16 +336,17 @@ extern "C" __attribute__((weak)) void hle_sys_lwmutex_lock_fast(ppu_context* ctx
 extern "C" __attribute__((weak)) void hle_sys_lwmutex_unlock_fast(ppu_context* ctx);
 #endif
 
+#ifdef _WIN32
+static const int s_hle_gcm_pump_on = 1;
+#else
+static const int s_hle_gcm_pump_on =
+    (ppu_gcm_pump != nullptr && &g_gcm_user_pending != nullptr) ? 1 : 0;
+#endif
 static inline void hle_gcm_pump_if_pending(void)
 {
-#ifdef _WIN32
+    if (__builtin_expect(!s_hle_gcm_pump_on, 0)) return;
     if (__builtin_expect(__atomic_load_n(&g_gcm_user_pending, __ATOMIC_RELAXED) != 0, 0))
         ppu_gcm_pump();
-#else
-    if (__builtin_expect(!ppu_gcm_pump || !&g_gcm_user_pending, 0)) return;
-    if (__builtin_expect(__atomic_load_n(&g_gcm_user_pending, __ATOMIC_RELAXED) != 0, 0))
-        ppu_gcm_pump();
-#endif
 }
 /* The SPURS SPU kernel spawn hook, whose real definition is per-port
  * (flow_spurs_kernel.c). This used to be a weak extern DECLARATION written at
@@ -559,13 +563,22 @@ static_assert(sizeof(HleFastCacheEntry) == 32, "HleFastCacheEntry must stay comp
 static inline const HleFastCacheEntry* hle_ht_lookup_cached(const HleFastTable* tab,
                                                            uint32_t nid)
 {
-    static thread_local HleFastCacheEntry s_cache[HLE_NID_CACHE_WAYS];
+    alignas(64) static thread_local HleFastCacheEntry s_cache[HLE_NID_CACHE_WAYS];
     HleFastCacheEntry* const c = s_cache;
     const uint64_t key = ((uint64_t)tab->gen << 32) | nid;
     if (__builtin_expect(c[0].key == key, 1)) return &c[0];
-    if (c[1].key == key) return &c[1];
-    if (c[2].key == key) return &c[2];
-    if (c[3].key == key) return &c[3];
+    if (c[1].key == key) {
+        HleFastCacheEntry t = c[1]; c[1] = c[0]; c[0] = t;
+        return &c[0];
+    }
+    if (c[2].key == key) {
+        HleFastCacheEntry t = c[2]; c[2] = c[0]; c[0] = t;
+        return &c[0];
+    }
+    if (c[3].key == key) {
+        HleFastCacheEntry t = c[3]; c[3] = c[0]; c[0] = t;
+        return &c[0];
+    }
     const HleFastEntry* e = hle_ht_lookup(tab, nid);
     if (!e) return nullptr;
     c[3] = c[2];

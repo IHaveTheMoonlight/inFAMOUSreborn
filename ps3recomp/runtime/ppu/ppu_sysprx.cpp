@@ -59,19 +59,22 @@ extern "C" __attribute__((weak)) unsigned char g_rsx_watch_pg[];
 extern "C" __attribute__((weak)) void          rsx_watch_on_write(uint32_t ea, uint32_t size);
 #endif
 
+#ifdef _WIN32
+static const int s_lwm_rsx_watch_on = 1;
+#else
+static const int s_lwm_rsx_watch_on =
+    (g_rsx_watch_pg != nullptr && rsx_watch_on_write != nullptr) ? 1 : 0;
+static const int s_lwm_v243_present =
+    (g_v243a_stflag != nullptr && &g_v243a_sel != nullptr) ? 1 : 0;
+#endif
 static inline void lwm_rsx_watch_check(uint32_t ea, uint32_t size)
 {
+    if (__builtin_expect(!s_lwm_rsx_watch_on, 0)) return;
     if (!size) return;
     const uint32_t p0 = ea >> 12;
     const uint32_t p1 = (uint32_t)(((uint64_t)ea + size - 1u) >> 12);
-#ifdef _WIN32
     if (__builtin_expect(g_rsx_watch_pg[p0] == 1u || (p1 != p0 && g_rsx_watch_pg[p1] == 1u), 0))
         rsx_watch_on_write(ea, size);
-#else
-    if (g_rsx_watch_pg && rsx_watch_on_write &&
-        __builtin_expect(g_rsx_watch_pg[p0] == 1u || (p1 != p0 && g_rsx_watch_pg[p1] == 1u), 0))
-        rsx_watch_on_write(ea, size);
-#endif
 }
 
 static inline uint32_t lwm_vm_read32(uint32_t x)
@@ -101,7 +104,7 @@ static inline void lwm_vm_write64(uint32_t x, uint64_t v)
         return;
     }
 #else
-    if (g_v243a_stflag && &g_v243a_sel && __builtin_expect(g_v243a_sel == 3, 1)) {
+    if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
         if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
             const uint64_t be = __builtin_bswap64(v);
             memcpy(vm_base + x, &be, 8);
@@ -160,7 +163,7 @@ static inline void lwm_vm_write32(uint32_t x, uint32_t v)
         return;
     }
 #else
-    if (g_v243a_stflag && &g_v243a_sel && __builtin_expect(g_v243a_sel == 3, 1)) {
+    if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
         if (__builtin_expect((x & 127u) <= 124u &&
                              !(g_v243a_stflag[x >> 7] & 7u) &&
                              (uint32_t)(x - g_ppu_store_observer.begin) >= g_ppu_store_observer.size, 1)) {
@@ -213,7 +216,7 @@ static inline void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint32_t recu
             return;
         }
 #else
-        if (g_v243a_stflag && &g_v243a_sel && __builtin_expect(g_v243a_sel == 3, 1)) {
+        if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
             if (__builtin_expect(!(g_v243a_stflag[lwm >> 7] & 7u), 1)) {
                 const uint32_t be_own = __builtin_bswap32(owner);
                 const uint32_t be_rec = __builtin_bswap32(recur);
@@ -228,19 +231,18 @@ static inline void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint32_t recu
             return;
         }
 #endif
-    }
-    if (__builtin_expect((uint64_t)(uint32_t)(lwm - 0x1000u) + 16u <= g_ppu_st32_lim2 &&
-                         (uint32_t)(lwm - (ppu_hle_inject_base + 0x2000u)) >= 16u &&
-                         (lwm & 127u) <= 112u && g_ppu_store_observer.size == 0u, 1)) {
-        const uint32_t line = lwm >> 7;
-        if (__builtin_expect(((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u) == 0u, 1)) {
-            const uint32_t be_own = __builtin_bswap32(owner);
-            const uint32_t be_rec = __builtin_bswap32(recur);
-            memcpy(vm_base + lwm + 0x00, &be_own, 4);
-            memcpy(vm_base + lwm + 0x0C, &be_rec, 4);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            lwm_rsx_watch_check(lwm, 16u);
-            return;
+        if (__builtin_expect((uint64_t)(uint32_t)(lwm - 0x1000u) + 16u <= g_ppu_st32_lim2 &&
+                             (uint32_t)(lwm - (ppu_hle_inject_base + 0x2000u)) >= 16u, 1)) {
+            const uint32_t line = lwm >> 7;
+            if (__builtin_expect(((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u) == 0u, 1)) {
+                const uint32_t be_own = __builtin_bswap32(owner);
+                const uint32_t be_rec = __builtin_bswap32(recur);
+                memcpy(vm_base + lwm + 0x00, &be_own, 4);
+                memcpy(vm_base + lwm + 0x0C, &be_rec, 4);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                lwm_rsx_watch_check(lwm, 16u);
+                return;
+            }
         }
     }
     lwm_vm_write32(lwm + 0x00, owner);
@@ -495,7 +497,7 @@ static inline struct LwmSlot* lwm_slot_fast(uint32_t addr)
 {
     if (__builtin_expect(!addr, 0)) return nullptr;
     struct LwmCacheEnt { uint32_t addr; struct LwmSlot* sl; };
-    static thread_local LwmCacheEnt tls_cache[64];
+    alignas(64) static thread_local LwmCacheEnt tls_cache[64];
     LwmCacheEnt& ce = tls_cache[(addr * 2654435761u) >> 26];
     if (__builtin_expect(ce.addr == addr, 1)) return ce.sl;
     struct LwmSlot* sl = lwm_slot(addr);

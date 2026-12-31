@@ -631,6 +631,13 @@ static inline uint32_t spu_thread_evt_queue(spu_thread_t* t, uint32_t port)
     if (n <= 0) return 0;
     if (n == 1)
         return t->evt_bind[0].spup == port ? t->evt_bind[0].queue : 0;
+    /* Two-port threads (e.g. MultiStream command + printf) are common; check
+     * both slots directly instead of bouncing the last-slot hint. */
+    if (n == 2) {
+        if (t->evt_bind[0].spup == port) return t->evt_bind[0].queue;
+        if (t->evt_bind[1].spup == port) return t->evt_bind[1].queue;
+        return 0;
+    }
     const int last = LV2_ATOM_LOAD_RLX(&t->evt_last);
     if (last >= 0 && last < n && t->evt_bind[last].spup == port)
         return t->evt_bind[last].queue;
@@ -648,6 +655,11 @@ static inline uint32_t spu_thread_recv_queue(spu_thread_t* t, uint32_t key)
     if (n <= 0) return 0;
     /* Single binding: the old fallback returned it for any key. */
     if (n == 1) return t->recv_bind[0].queue;
+    if (n == 2) {
+        if (t->recv_bind[0].spuq_num == key) return t->recv_bind[0].queue;
+        if (t->recv_bind[1].spuq_num == key) return t->recv_bind[1].queue;
+        return 0;
+    }
     const int last = LV2_ATOM_LOAD_RLX(&t->recv_last);
     if (last >= 0 && last < n && t->recv_bind[last].spuq_num == key)
         return t->recv_bind[last].queue;

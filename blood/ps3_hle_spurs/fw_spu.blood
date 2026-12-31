@@ -88,7 +88,7 @@ pub const FW_SPU_JOB_CTX_LS_ADDR: u32 = 0x0400u32
 pub const FW_SPU_JOB_DESC_LS_ADDR: u32 = 0x0500u32
 
 // Parse an ATRAC3 decoder job descriptor from guest RAM
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn parse_at3_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuAt3JobParams {
@@ -106,7 +106,7 @@ pub fn parse_at3_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuAt3JobPar
 }
 
 // Parse a CRI middleware job descriptor from guest RAM
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn parse_cri_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuCriJobParams {
@@ -336,6 +336,7 @@ pub fn FwSpuRegistry.new() -> FwSpuRegistry {
     reg
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn FwSpuRegistry.find_index_by_name(reg: FwSpuRegistry, name: str) -> i32 {
     for i in 0u64..reg.descriptors.len() {
@@ -346,6 +347,7 @@ pub fn FwSpuRegistry.find_index_by_name(reg: FwSpuRegistry, name: str) -> i32 {
     -1i32
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn FwSpuRegistry.find_index_by_kind(reg: FwSpuRegistry, kind: FwSpuKind) -> i32 {
     for i in 0u64..reg.descriptors.len() {
@@ -356,6 +358,7 @@ pub fn FwSpuRegistry.find_index_by_kind(reg: FwSpuRegistry, kind: FwSpuKind) -> 
     -1i32
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn FwSpuRegistry.find_index_by_fingerprint(reg: FwSpuRegistry, fp: u64) -> i32 {
     if fp == 0u64 { return -1i32 }
@@ -367,6 +370,7 @@ pub fn FwSpuRegistry.find_index_by_fingerprint(reg: FwSpuRegistry, fp: u64) -> i
     -1i32
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn FwSpuRegistry.find_index_by_id(reg: FwSpuRegistry, id: u32) -> i32 {
     for i in 0u64..reg.descriptors.len() {
@@ -429,6 +433,13 @@ pub fn FwSpuRegistry.dispatch(
         let vec_bytes = copy_len & 0xFFFFFFF0u32
         let word_bytes = copy_len & 0xFFFFFFFCu32
         let o: u32 = 0u32
+        while o + 64u32 <= vec_bytes {
+            spu.ls_write128(FW_SPU_JOB_DESC_LS_ADDR + o, vm.read_u128(req.job_ea + o))
+            spu.ls_write128(FW_SPU_JOB_DESC_LS_ADDR + o + 16u32, vm.read_u128(req.job_ea + o + 16u32))
+            spu.ls_write128(FW_SPU_JOB_DESC_LS_ADDR + o + 32u32, vm.read_u128(req.job_ea + o + 32u32))
+            spu.ls_write128(FW_SPU_JOB_DESC_LS_ADDR + o + 48u32, vm.read_u128(req.job_ea + o + 48u32))
+            o = o + 64u32
+        }
         while o < vec_bytes {
             spu.ls_write128(FW_SPU_JOB_DESC_LS_ADDR + o, vm.read_u128(req.job_ea + o))
             o = o + 16u32

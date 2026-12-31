@@ -324,8 +324,7 @@ pub fn spurs_pm_mark_running(mut vm: ps3_vm.GuestVm, taskset_ea: u32, task_id: u
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn ls_write_be64(mut spu: ps3_cpu_state.SpuContext, lsa: u32, val: u64) {
-    spu.ls_write_u32(lsa, (val >> 32u64).to_u32())
-    spu.ls_write_u32(lsa + 4u32, val.to_u32())
+    std.bytes.store_u64_be_slice(mut spu.ls, lsa.to_u64(), val)
 }
 
 @overflow(wrap)
@@ -349,25 +348,29 @@ pub fn spurs_pm_build_context(
     spu.ls_write128(STC_BASE + 0x70u32, vm.read_u128(taskset_ea + 0x70u32))
 
     ls_write_be64(mut spu, STC_TASKSET_PTR, taskset_ea.to_u64())
-    spu.ls_write_u32(STC_SPU_NUM, spu_num)
-    spu.ls_write_u32(STC_DMA_TAG_ID, dma_tag_id)
+    ls_write_be64(
+        mut spu,
+        STC_SPU_NUM,
+        (spu_num.to_u64() << 32u64) | dma_tag_id.to_u64(),
+    )
     spu.ls_write_u32(STC_TASK_ID, task_id)
     spu.ls_write_u32(STC_TASKSET_MGMT_ADDR, STC_BASE)
     ls_write_be64(mut spu, STC_X2FC0, 0u64)
-    spu.ls_write_u32(STC_KERNEL_MGMT_ADDR, CELL_SPURS_KERNEL_CONTEXT_ADDR)
-    spu.ls_write_u32(STC_SYSCALL_ADDR, CELL_SPURS_TASKSET_PM_SYSCALL_ADDR)
+    ls_write_be64(
+        mut spu,
+        STC_KERNEL_MGMT_ADDR,
+        (CELL_SPURS_KERNEL_CONTEXT_ADDR.to_u64() << 32u64)
+            | CELL_SPURS_TASKSET_PM_SYSCALL_ADDR.to_u64(),
+    )
 
     // Populate SPURS kernel context (LS 0x100..0x1FF) with "TK" moduleId stamp
     let spurs_lo = vm.read_u32(taskset_ea + 0x64u32)
-    ls_write_be64(mut spu, 0x1C0u32, spurs_lo.to_u64())
-    spu.ls_write_u32(0x1C8u32, spu_num)
-    spu.ls_write_u32(0x1CCu32, dma_tag_id)
-    spu.ls[0x1E4u64] = 84u8 // 'T'
-    spu.ls[0x1E5u64] = 75u8 // 'K'
-    spu.ls[0x1E6u64] = 84u8
-    spu.ls[0x1E7u64] = 75u8
-    spu.ls[0x1E8u64] = 84u8
-    spu.ls[0x1E9u64] = 75u8
+    spu.ls_write128(
+        0x1C0u32,
+        ps3_core.U128.from_u32s(0u32, spurs_lo, spu_num, dma_tag_id),
+    )
+    std.bytes.store_u32_be_slice(mut spu.ls, 0x1E4u64, 0x544B544Bu32)
+    std.bytes.store_u16_be_slice(mut spu.ls, 0x1E8u64, 0x544Bu16)
 
     // Copy selected task's TaskInfo (48 bytes) into LS 0x2780
     let ti = spurs_taskset_taskinfo_ea(taskset_ea, task_id)

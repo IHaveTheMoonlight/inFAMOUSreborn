@@ -77,11 +77,10 @@ priv fn insert_mutex_waiter(mut kernel: Lv2Kernel, idx: u64, protocol: u32, tid:
             break
         }
     }
+    let old_len = kernel.mutexes[idx].waiters.len()
     kernel.mutexes[idx].waiters.push(tid)
-    let j = kernel.mutexes[idx].waiters.len() - 1u64
-    while j > insert_at {
-        kernel.mutexes[idx].waiters[j] = kernel.mutexes[idx].waiters[j - 1u64]
-        j = j - 1u64
+    if insert_at < old_len {
+        kernel.mutexes[idx].waiters.copy_within(insert_at + 1u64, insert_at, old_len - insert_at)
     }
     kernel.mutexes[idx].waiters[insert_at] = tid
 }
@@ -393,11 +392,10 @@ pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) 
                 break
             }
         }
+        let old_len = kernel.conds[cidx].waiters.len()
         kernel.conds[cidx].waiters.push(w)
-        let j = kernel.conds[cidx].waiters.len() - 1u64
-        while j > insert_at {
-            kernel.conds[cidx].waiters[j] = kernel.conds[cidx].waiters[j - 1u64]
-            j = j - 1u64
+        if insert_at < old_len {
+            kernel.conds[cidx].waiters.copy_within(insert_at + 1u64, insert_at, old_len - insert_at)
         }
         kernel.conds[cidx].waiters[insert_at] = w
     }

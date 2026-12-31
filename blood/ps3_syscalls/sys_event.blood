@@ -46,7 +46,7 @@ pub fn Lv2Kernel.event_queue_create_direct(mut kernel: Lv2Kernel, key: u64, size
     (slot + 1u64).to_u32()
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.event_queue_find_by_key(kernel: Lv2Kernel, key: u64) -> u32 {
     if key == 0u64 { return 0u32 }
@@ -99,7 +99,7 @@ pub fn Lv2Kernel.event_queue_pop_by_id(mut kernel: Lv2Kernel, queue_id: u32) -> 
     .Some(evt)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.event_queue_cancel_by_id(mut kernel: Lv2Kernel, queue_id: u32) {
     if queue_id == 0u32 || queue_id.to_u64() > kernel.event_queues.len() { return }
@@ -109,7 +109,7 @@ pub fn Lv2Kernel.event_queue_cancel_by_id(mut kernel: Lv2Kernel, queue_id: u32) 
     }
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.event_queue_uncancel_by_id(mut kernel: Lv2Kernel, queue_id: u32) {
     if queue_id == 0u32 || queue_id.to_u64() > kernel.event_queues.len() { return }

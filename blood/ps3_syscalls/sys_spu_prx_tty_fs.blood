@@ -107,8 +107,7 @@ pub fn sys_spu_image_open(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
     let img_ea = ctx.arg(0u64).to_u32()
     let path_ea = ctx.arg(1u64).to_u32()
     if img_ea != 0u32 {
-        vm.memset(img_ea, 0u8, 16u64)
-        vm.write_u32(img_ea + 0u32, SPU_IMAGE_TYPE_USER)
+        vm.write_u128(img_ea, ps3_core.U128.from_u32s(SPU_IMAGE_TYPE_USER, 0u32, 0u32, 0u32))
     }
     if path_ea == 0u32 {
         return set_ret(mut ctx, ps3_core.CELL_EFAULT)
@@ -132,7 +131,7 @@ pub fn sys_spu_image_import(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCon
     set_ret(mut ctx, rc)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_spu_image_close(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_OK)
@@ -189,10 +188,7 @@ pub fn sys_spu_thread_group_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state
 
     let gid = kernel.next_spu_group_id
     kernel.next_spu_group_id = kernel.next_spu_group_id + 1u32
-    let ports: Vec<u32> = []
-    for _p in 0u64..64u64 {
-        ports.push(0u32)
-    }
+    let ports = Vec.filled<u32>(64u64, 0u32)
 
     kernel.spu_groups[slot].active = true
     kernel.spu_groups[slot].id = gid
@@ -689,8 +685,11 @@ pub fn sys_spu_thread_group_connect_event_all_threads(mut kernel: Lv2Kernel, mut
     if out_ea == 0u32 {
         return set_ret(mut ctx, ps3_core.CELL_EFAULT)
     }
-    for port in 0u64..64u64 {
-        if (req & (1u64 << port)) != 0u64 && kernel.spu_groups[gidx].user_event_ports[port] == 0u32 {
+    let bits = req
+    while bits != 0u64 {
+        let port = std.u64.trailing_zeros(bits)
+        bits = bits & (bits - 1u64)
+        if kernel.spu_groups[gidx].user_event_ports[port] == 0u32 {
             kernel.spu_groups[gidx].user_event_ports[port] = eq
             vm.write_u8(out_ea, port.to_u8())
             return set_ret(mut ctx, ps3_core.CELL_OK)
@@ -834,6 +833,8 @@ pub fn sys_raw_spu_read_puint_mb(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_
 // sys_prx (461, 480..496)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn find_prx_module(kernel: Lv2Kernel, id: u32) -> Option<u64> {
     for i in 0u64..kernel.prx_modules.len() {
         if kernel.prx_modules[i].active && kernel.prx_modules[i].id == id {
@@ -847,10 +848,24 @@ priv fn extract_basename(path: str) -> str {
     let raw: [u8] = path
     let start: u64 = 0u64
     let n = raw.len()
-    for i in 0u64..n {
+    let slash_vec = std.simd.u8x32.splat(0x2Fu8)
+    let backslash_vec = std.simd.u8x32.splat(0x5Cu8)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let mask = std.simd.boolx32.bitmask(v == slash_vec)
+            | std.simd.boolx32.bitmask(v == backslash_vec)
+        if mask != 0u32 {
+            let high = 31u32 - std.u32.leading_zeros(mask)
+            start = i + high.to_u64() + 1u64
+        }
+        i += 32u64
+    }
+    while i < n {
         if raw[i] == 0x2Fu8 || raw[i] == 0x5Cu8 {
             start = i + 1u64
         }
+        i += 1u64
     }
     let out = std.bytes.Bytes.new()
     if start < n {
@@ -1211,7 +1226,7 @@ priv fn str_slice(s: str, from: u64, to: u64) -> str {
     (try out.to_str()).ok() ?? ""
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn str_find_sub(s: str, needle: str) -> Option<u64> {
     let sb: [u8] = s
@@ -1301,7 +1316,7 @@ pub fn sys_fs_translate_path(kernel: Lv2Kernel, ps3_path: str) -> str {
     (try b.to_str()).ok() ?? ps3_path
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn find_vfs_file(kernel: Lv2Kernel, path: str) -> Option<u64> {
     for i in 0u64..kernel.vfs_files.len() {
@@ -1357,7 +1372,7 @@ pub fn Lv2Kernel.mount_host_file(mut kernel: Lv2Kernel, vfs_path: str, host_path
     }
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn write_cell_fs_stat(mut vm: ps3_vm.GuestVm, stat_ea: u32, is_dir: bool, size: u64, mtime: u64) {
     let base_mode = CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH | CELL_FS_S_IWUSR

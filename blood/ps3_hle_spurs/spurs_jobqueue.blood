@@ -168,14 +168,12 @@ pub fn read_dma_list_from_guest(vm: ps3_vm.GuestVm, list_ea: u32, byte_size: u32
     let i: u64 = 0u64
     while i + 4u64 <= count {
         let off = i.to_u32() * 8u32
-        let r0 = vm.read_u64(list_ea + off)
-        let r1 = vm.read_u64(list_ea + off + 8u32)
-        let r2 = vm.read_u64(list_ea + off + 16u32)
-        let r3 = vm.read_u64(list_ea + off + 24u32)
-        out.push(decode_dma_list_element(r0))
-        out.push(decode_dma_list_element(r1))
-        out.push(decode_dma_list_element(r2))
-        out.push(decode_dma_list_element(r3))
+        let q0 = vm.read_u128(list_ea + off)
+        let q1 = vm.read_u128(list_ea + off + 16u32)
+        out.push(decode_dma_list_element(q0.hi_u64()))
+        out.push(decode_dma_list_element(q0.lo_u64()))
+        out.push(decode_dma_list_element(q1.hi_u64()))
+        out.push(decode_dma_list_element(q1.lo_u64()))
         i = i + 4u64
     }
     while i < count {
@@ -195,19 +193,22 @@ pub fn decode_job_descriptor(vm: ps3_vm.GuestVm, job_ea: u32, desc_size: u32) ->
     } else {
         JOB64_SIZE
     }
-    let ea_bin_raw = vm.read_u64(job_ea + JH_EA_BINARY)
+    let head = vm.read_u128(job_ea + JH_EA_BINARY)
+    let ea_bin_raw = head.hi_u64()
     let ea_binary = (ea_bin_raw & 0xFFFFFFF8u64).to_u32()
     let binary_flags = (ea_bin_raw & 7u64).to_u32()
     // Bytes +0x08..+0x0F hold sizeBinary/sizeDmaList/eaHighInput/useInOut.
-    let hdr_sizes = vm.read_u64(job_ea + JH_SIZE_BINARY)
+    let hdr_sizes = head.lo_u64()
     let size_binary = ((hdr_sizes >> 48u64) & 0xFFFFu64).to_u32() << 4u32
     let size_dma_list = ((hdr_sizes >> 32u64) & 0xFFFFu64).to_u32()
-    // Bytes +0x10..+0x17 hold sizeOut/sizeStack/sizeScratch.
-    let hdr_out = vm.read_u64(job_ea + JH_SIZE_OUT)
+    // Bytes +0x10..+0x1F hold sizeOut/sizeStack/sizeScratch plus
+    // sizeCacheDma/sizeWorkArea in the low 16 bits of word 2.
+    let out_word = vm.read_u128(job_ea + JH_SIZE_OUT)
+    let hdr_out = out_word.hi_u64()
     let size_out = (hdr_out >> 32u64).to_u32()
     let size_stack = ((hdr_out >> 16u64) & 0xFFFFu64).to_u32()
     let size_scratch = (hdr_out & 0xFFFFu64).to_u32()
-    let size_work_area = vm.read_u16(job_ea + JH_SIZE_WORK_AREA).to_u32()
+    let size_work_area = out_word.w2 & 0xFFFFu32
     let job_type = vm.read_u8(job_ea + JH_JOB_TYPE)
 
     let max_inline_bytes = eff_desc - JH_SIZE
@@ -952,7 +953,7 @@ priv fn jq_is_completed(q: SpursJobQueueSlot, id: u32) -> bool {
     false
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.push_id(
@@ -991,7 +992,7 @@ pub fn SpursJobQueueManager.push_id(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.push(
     mut mgr: SpursJobQueueManager,
@@ -1006,7 +1007,7 @@ pub fn SpursJobQueueManager.push(
     mgr.push_id(mut vm, vm.read_u32(jq_ea), job_ea, job_size, tag, id_out_ea)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.push_job256(
     mut mgr: SpursJobQueueManager,
@@ -1019,7 +1020,7 @@ pub fn SpursJobQueueManager.push_job256(
     mgr.push(mut vm, jq_ea, job_ea, JOB256_SIZE, tag, id_out_ea)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.pop(mut mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32) -> Result<QueuedJob, i32> {
@@ -1064,7 +1065,7 @@ pub fn SpursJobQueueManager.sync(mut mgr: SpursJobQueueManager, vm: ps3_vm.Guest
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.port2_create(mut vm: ps3_vm.GuestVm, jq_ea: u32, port_out_ea: u32) -> i32 {
     if jq_ea == 0u32 || port_out_ea == 0u32 {
@@ -1075,7 +1076,7 @@ pub fn SpursJobQueueManager.port2_create(mut vm: ps3_vm.GuestVm, jq_ea: u32, por
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.port2_push_sync(
@@ -1104,7 +1105,7 @@ pub fn SpursJobQueueManager.port2_push_sync(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.wait(mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32, job_id: u32) -> i32 {
     if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
@@ -1118,7 +1119,7 @@ pub fn SpursJobQueueManager.wait(mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, 
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.try_wait(mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32, job_id: u32) -> i32 {
     if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
@@ -1132,7 +1133,7 @@ pub fn SpursJobQueueManager.try_wait(mgr: SpursJobQueueManager, vm: ps3_vm.Guest
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.get_count(mgr: SpursJobQueueManager, mut vm: ps3_vm.GuestVm, jq_ea: u32, count_out_ea: u32) -> i32 {
     if jq_ea == 0u32 || count_out_ea == 0u32 {
@@ -1252,10 +1253,12 @@ pub fn DaisyManager.destroy_pipe(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe
 priv fn daisy_copy_entry_in(mut dst: [u8], vm: ps3_vm.GuestVm, src_ea: u32, es: u32) {
     let o: u32 = 0u32
     while o + 32u32 <= es {
-        std.bytes.store_u64_be_slice(mut dst, o.to_u64(), vm.read_u64(src_ea + o))
-        std.bytes.store_u64_be_slice(mut dst, (o + 8u32).to_u64(), vm.read_u64(src_ea + o + 8u32))
-        std.bytes.store_u64_be_slice(mut dst, (o + 16u32).to_u64(), vm.read_u64(src_ea + o + 16u32))
-        std.bytes.store_u64_be_slice(mut dst, (o + 24u32).to_u64(), vm.read_u64(src_ea + o + 24u32))
+        let q0 = vm.read_u128(src_ea + o)
+        let q1 = vm.read_u128(src_ea + o + 16u32)
+        std.bytes.store_u64_be_slice(mut dst, o.to_u64(), q0.hi_u64())
+        std.bytes.store_u64_be_slice(mut dst, (o + 8u32).to_u64(), q0.lo_u64())
+        std.bytes.store_u64_be_slice(mut dst, (o + 16u32).to_u64(), q1.hi_u64())
+        std.bytes.store_u64_be_slice(mut dst, (o + 24u32).to_u64(), q1.lo_u64())
         o = o + 32u32
     }
     while o + 8u32 <= es {
@@ -1272,7 +1275,7 @@ priv fn daisy_copy_entry_in(mut dst: [u8], vm: ps3_vm.GuestVm, src_ea: u32, es: 
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn DaisyManager.push(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe_ea: u32, data_ea: u32) -> i32 {
@@ -1295,7 +1298,7 @@ pub fn DaisyManager.push(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe_ea: u32
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn DaisyManager.pop(mut mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: u32, data_ea: u32) -> i32 {
@@ -1318,7 +1321,7 @@ pub fn DaisyManager.pop(mut mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: 
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn DaisyManager.get_count(mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: u32, count_out_ea: u32) -> i32 {
     if pipe_ea == 0u32 || count_out_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
@@ -1330,7 +1333,7 @@ pub fn DaisyManager.get_count(mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn DaisyManager.get_free_count(mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: u32, count_out_ea: u32) -> i32 {
     if pipe_ea == 0u32 || count_out_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }

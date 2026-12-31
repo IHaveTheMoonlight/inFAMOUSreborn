@@ -33,7 +33,7 @@ priv const SPURS_WL_FAST_PRIO_BYTES: u64 = 128u64
 // invalid input (`num_spus` not in 1..8, or any slice too short) with
 // `out_spu_wl` untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_wl_assign_spus(

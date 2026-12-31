@@ -23,7 +23,7 @@ namespace ps3_hle_spurs
 //
 // Returns the selected task id (0..127), or -1 when no task is runnable.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_taskset_select_ready(
@@ -91,7 +91,7 @@ pub fn native_spurs_taskset_select_ready(
 // Returns the number of newly woken tasks (0..128), or -1 when `state` has
 // fewer than 6 words (state untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_taskset_signal_batch(
@@ -162,9 +162,11 @@ pub fn native_spurs_lfqueue_step(
         return -1i32
     }
 
-    let head = meta[0]
-    let tail = meta[1]
-    let count = meta[2]
+    let meta4 = std.simd.u32x4.load_slice(meta, 0u64)
+    let head = std.simd.u32x4.lane(meta4, 0u64)
+    let tail = std.simd.u32x4.lane(meta4, 1u64)
+    let count = std.simd.u32x4.lane(meta4, 2u64)
+    let flags = std.simd.u32x4.lane(meta4, 3u64)
     if head >= max_depth || tail >= max_depth || count > max_depth {
         return -1i32
     }
@@ -175,8 +177,8 @@ pub fn native_spurs_lfqueue_step(
         }
         let slot = tail
         let next_tail = if tail + 1u32 == max_depth { 0u32 } else { tail + 1u32 }
-        meta[1] = next_tail
-        meta[2] = count + 1u32
+        let out4 = std.simd.u32x4.from_array([head, next_tail, count + 1u32, flags])
+        std.simd.u32x4.store_slice(out4, mut meta, 0u64)
         return slot.to_i32()
     }
 
@@ -185,8 +187,8 @@ pub fn native_spurs_lfqueue_step(
     }
     let slot = head
     let next_head = if head + 1u32 == max_depth { 0u32 } else { head + 1u32 }
-    meta[0] = next_head
-    meta[2] = count - 1u32
+    let out4 = std.simd.u32x4.from_array([next_head, tail, count - 1u32, flags])
+    std.simd.u32x4.store_slice(out4, mut meta, 0u64)
     slot.to_i32()
 }
 

@@ -4,7 +4,7 @@ namespace ps3_syscalls
 // Deterministic Timer Progression & Optional Host Clock Sync
 // ============================================================================
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.timebase_now(kernel: Lv2Kernel) -> u64 {
     let secs = kernel.now_usec / 1000000u64

@@ -56,7 +56,7 @@ priv const SPURS_CHAIN_SEEN_CAP: u64 = 64u64
 priv const SPURS_CHAIN_STEPS_PER_CMD: u64 = 8u64
 priv const SPURS_CHAIN_STEP_SLACK: u64 = 64u64
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_decode_chain_batch(
@@ -290,7 +290,7 @@ pub fn native_spurs_parse_job_header(
 // `out_count[0]`, or returns -1 on an out-of-bounds/invalid list or entry
 // (leaving `out_count` untouched). An empty list returns 0.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_sum_dma_list_bytes(

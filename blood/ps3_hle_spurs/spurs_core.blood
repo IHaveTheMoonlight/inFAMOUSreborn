@@ -294,7 +294,7 @@ priv fn write_ready_count(
 // Select highest-priority (lowest numeric priority value, tie-breaking by lowest
 // workload id) ready workload bound to spurs_ea for spu_num using O(set bits)
 // bitmask scanning over workload_ready_mask. Returns -1 if none are ready.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursRuntime.select_ready_workload(rt: SpursRuntime, spurs_ea: u32, spu_num: u32) -> i32 {
@@ -376,7 +376,7 @@ pub fn spurs_attribute_initialize(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn spurs_attribute_initialize_sdk(
     mut vm: ps3_vm.GuestVm,
@@ -514,20 +514,19 @@ pub fn SpursRuntime.cell_spurs_initialize_with_attribute(
     attr_ea: u32,
 ) -> i32 {
     if spurs_ea == 0u32 || attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
-    let n_spus = vm.read_u32(attr_ea + SPURS_ATTR_NSPUS)
-    let spu_prio = vm.read_u32(attr_ea + SPURS_ATTR_SPU_PRIO).to_i32()
-    let raw_flags = vm.read_u32(attr_ea + SPURS_ATTR_FLAGS)
+    let head = vm.read_u64(attr_ea + SPURS_ATTR_NSPUS)
+    let n_spus = (head >> 32u64).to_u32()
+    let spu_prio = head.to_u32().to_i32()
+    let tail = vm.read_u64(attr_ea + SPURS_ATTR_PREFIX_SIZE)
+    let plen = (tail >> 32u64).to_u32()
+    let raw_flags = tail.to_u32()
     let exit_flag = (raw_flags & 1u32).to_u8()
     let ppu_prio = (raw_flags >> 16u32).to_i32()
-    let plen = vm.read_u32(attr_ea + SPURS_ATTR_PREFIX_SIZE)
     let capped_len = if plen < 16u32 { plen } else { 15u32 }
-    // Load and unpack the 16-byte prefix with two packed guest reads, then
-    // mask bytes at/after the first NUL (and always keep byte 15 zero).
-    let pre_lo = vm.read_u64(attr_ea + SPURS_ATTR_PREFIX)
-    let pre_hi = vm.read_u64(attr_ea + SPURS_ATTR_PREFIX + 8u32)
-    let prefix: [u8; 16] = [0u8; 16]
-    std.bytes.store_u64_be_slice(mut prefix, 0u64, pre_lo)
-    std.bytes.store_u64_be_slice(mut prefix, 8u64, pre_hi)
+    // Load the 16-byte prefix with one packed u128 guest read, then mask
+    // bytes at/after the first NUL (and always keep byte 15 zero).
+    let pre = vm.read_u128(attr_ea + SPURS_ATTR_PREFIX)
+    let prefix = ps3_core.U128.to_be_bytes(pre)
     let pv = std.simd.u8x16.load_slice(prefix, 0u64)
     let zero_mask = std.simd.boolx16.bitmask(pv == std.simd.u8x16.splat(0u8))
     let keep_raw = if zero_mask == 0u32 { 15u32 } else { std.u32.trailing_zeros(zero_mask) }
@@ -1350,11 +1349,13 @@ pub fn SpursRuntime.event_flag_set(
     let slot = alloc_ef(mut rt, flag_ea)
     if slot < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
 
-    let events = vm.read_u16(flag_ea + EF_EVENTS)
+    let hdr = vm.read_u128(flag_ea)
+    let events = (hdr.w0 >> 16u32).to_u16()
     let updated = events | bits
-    let prev_pending = vm.read_u16(flag_ea + EF_SPU_PENDING_RECV)
-    let used = vm.read_u16(flag_ea + EF_SPU_USED_SLOTS) & (prev_pending ^ 0xFFFFu16)
-    let wait_mode = vm.read_u16(flag_ea + EF_SPU_WAIT_MODE)
+    let prev_pending = hdr.w0.to_u16()
+    let used = (hdr.w2 >> 16u32).to_u16() & (prev_pending ^ 0xFFFFu16)
+    let wait_mode = hdr.w2.to_u16()
+    let clear_mode = hdr.w3.to_u8()
     let events_to_clear: u16 = 0u16
     let pending_recv: u16 = 0u16
 
@@ -1374,9 +1375,9 @@ pub fn SpursRuntime.event_flag_set(
         }
     }
 
+    let next_pending = if pending_recv != 0u16 { prev_pending | pending_recv } else { prev_pending }
     let final_events = if pending_recv != 0u16 {
-        vm.write_u16(flag_ea + EF_SPU_PENDING_RECV, prev_pending | pending_recv)
-        if vm.read_u8(flag_ea + EF_CLEAR_MODE).to_u32() == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO {
+        if clear_mode.to_u32() == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO {
             updated & (events_to_clear ^ 0xFFFFu16)
         } else {
             updated
@@ -1384,7 +1385,10 @@ pub fn SpursRuntime.event_flag_set(
     } else {
         updated
     }
-    vm.write_u16(flag_ea + EF_EVENTS, final_events)
+    vm.write_u32(
+        flag_ea,
+        (final_events.to_u32() << 16u32) | next_pending.to_u32(),
+    )
 
     if pending_recv != 0u16 {
         let taskset_ea = vm.read_u64(flag_ea + EF_ADDR).to_u32()

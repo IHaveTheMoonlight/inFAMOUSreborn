@@ -39,7 +39,7 @@ priv const SPURS_DAG_FAST_MAX_SPUS: u32 = 32u32
 // `in_degree` or `out_ready`. Otherwise returns the number of newly ready
 // jobs (>= 0).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_dag_complete_job(

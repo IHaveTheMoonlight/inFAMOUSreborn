@@ -734,15 +734,14 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
     __m128 accv = eB_ss(acc);
     for (; i + 8 <= i_end + 1; i += 8, p += 64u, pf_off += 64u) {
         eB_prefetch_ls(ls, pf_off);
-        /* Paired 128b half loads (0,32)/(16,48) eliminate 2 vpermpds; vpalignr replaces vpermps. */
+        /* Two 32B loads (0,32) feed vperm2i128 lane pairing (0,32)/(16,48)
+         * before the bswap, replacing four 16B loads + inserts. */
+        const __m256i a = _mm256_loadu_si256((const __m256i*)(p + 0));
+        const __m256i b = _mm256_loadu_si256((const __m256i*)(p + 32));
         const __m256i v0 = _mm256_shuffle_epi8(
-            _mm256_inserti128_si256(
-                _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(p + 0))),
-                _mm_loadu_si128((const __m128i*)(p + 32)), 1), v_bswap);
+            _mm256_permute2x128_si256(a, b, 0x20), v_bswap);
         const __m256i v1 = _mm256_shuffle_epi8(
-            _mm256_inserti128_si256(
-                _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(p + 16))),
-                _mm_loadu_si128((const __m128i*)(p + 48)), 1), v_bswap);
+            _mm256_permute2x128_si256(a, b, 0x31), v_bswap);
         const __m256 v_nx = eB_xfq8(_mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(2, 0, 2, 0)));
         const __m256 v_ny = eB_xfq8(_mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(3, 1, 3, 1)));
 
@@ -762,6 +761,13 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
         const __m128 ny_hi = _mm256_extractf128_ps(v_ny, 1);
         px_x = _mm_cvtss_f32(_mm_shuffle_ps(nx_hi, nx_hi, 0xFF));
         py_x = _mm_cvtss_f32(_mm_shuffle_ps(ny_hi, ny_hi, 0xFF));
+        /* Materialize the last-vertex scalars before the sqrt block so Clang
+         * does not keep v_nx/v_ny live across it and spill two YMMs. */
+#if defined(__clang__)
+        __m128 pxv = eB_ss(px_x), pyv = eB_ss(py_x);
+        __asm__("" : "+x"(pxv), "+x"(pyv));
+        px_x = _mm_cvtss_f32(pxv); py_x = _mm_cvtss_f32(pyv);
+#endif
 
         const __m256 d2   = _mm256_add_ps(eB_mul8_unfused(dx, dx), eB_mul8_unfused(dy, dy));
         const __m256 lens = eB_sqrt8_d2_exact(d2);

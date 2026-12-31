@@ -802,10 +802,21 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
         {
             const uint8_t* pb = ls + r108;
             uint32_t pf_off = r108 + 208u * 2u + 0xB0u;
+#if defined(__AVX2__)
+            const __m256i bswap8 = e2_bswap8();
+#endif
             for (int32_t k = 0; k < r88; k++, pb += 208u, pf_off += 208u) {
                 e2_prefetch_ls(ls, pf_off);
+#if defined(__AVX2__)
+                /* Adjacent bmin/bmax quadwords: one 32B BE load + clamp. */
+                const __m256 ab = e2_xfq8(_mm256_castsi256_ps(_mm256_shuffle_epi8(
+                    _mm256_loadu_si256((const __m256i*)(pb + 0xB0u)), bswap8)));
+                const __m128 amin = _mm256_castps256_ps128(ab);
+                const __m128 amax = _mm256_extractf128_ps(ab, 1);
+#else
                 const __m128 amin = e2_xfq_v(e2_ld_f4_raw(pb, 0xB0u));
                 const __m128 amax = e2_xfq_v(e2_ld_f4_raw(pb, 0xC0u));
+#endif
                 minx[k] = _mm_cvtss_f32(amin);
                 miny[k] = _mm_cvtss_f32(_mm_shuffle_ps(amin, amin, 0x55));
                 minz[k] = _mm_cvtss_f32(_mm_shuffle_ps(amin, amin, 0xAA));

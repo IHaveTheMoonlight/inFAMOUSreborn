@@ -388,6 +388,22 @@ static __attribute__((noinline)) int e5_visible_exit(
     return (thresh > t) ? 1 : 2;
 }
 
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
+/* Store the updated q0/q1 quadwords for one particle: GCC AVX2 emits one
+ * 32B store on the usual non-wrapping path, with the exact wrapped fallback. */
+static inline __attribute__((always_inline)) void e5_st_q01(
+    uint8_t* ls, uint32_t r86, uint32_t r86_1,
+    __m128i q0_be, __m128i q1_out) {
+    if (__builtin_expect(r86 <= SPU_LS_SIZE - 32u, 1)) {
+        _mm256_storeu_si256((__m256i*)(ls + r86),
+            _mm256_inserti128_si256(_mm256_castsi128_si256(q0_be), q1_out, 1));
+        return;
+    }
+    _mm_storeu_si128((__m128i*)(ls + r86), q0_be);
+    _mm_storeu_si128((__m128i*)(ls + r86_1), q1_out);
+}
+#endif
+
 /* Native e5BB8 particle simulation + frustum cull loop (entry at 0x69F0).
  * Return codes:
  *   0 = finished all particles (r89 == r105) -> caller jumps to 0x72D8
@@ -466,7 +482,22 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
     for (;;) {
         const uint32_t r84m = r84 & SPU_LS_MASK;
         _mm_prefetch((const char*)(ls + ((r84m + 64u) & SPU_LS_MASK)), _MM_HINT_T0);
+#if defined(__AVX2__)
+        __m128i q0_raw, q1_raw;
+        if (__builtin_expect(r84m <= SPU_LS_SIZE - 32u, 1)) {
+            __m256i q01 = _mm256_loadu_si256((const __m256i*)(ls + r84m));
+#if defined(__clang__)
+            __asm__("" : "+x"(q01));
+#endif
+            q0_raw = _mm256_castsi256_si128(q01);
+            q1_raw = _mm256_extracti128_si256(q01, 1);
+        } else {
+            q1_raw = _mm_loadu_si128((const __m128i*)(ls + ((r84m + 16u) & SPU_LS_MASK)));
+            q0_raw = _mm_loadu_si128((const __m128i*)(ls + r84m));
+        }
+#else
         const __m128i q1_raw = _mm_loadu_si128((const __m128i*)(ls + ((r84m + 16u) & SPU_LS_MASK)));
+#endif
         const __m128 v_lv = e5_fp16x4_be_to_f32(q1_raw, k); /* (f_life, vx, vy, vz) */
         const float f_life = _mm_cvtss_f32(v_lv);
         uint32_t life_bits; memcpy(&life_bits, &f_life, 4);
@@ -477,7 +508,9 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
                               (life_ticks_f < -2147483648.0f) ? (int32_t)0x80000000 : (int32_t)life_ticks_f;
         }
         const int32_t life_ticks = prev_life_ticks;
+#if !defined(__AVX2__)
         const __m128i q0_raw = _mm_loadu_si128((const __m128i*)(ls + r84m));
+#endif
         /* q_pos_raw has already byte-swapped lane 3, so its raw bits are birth_t. */
         const __m128 q_pos_raw = _mm_castsi128_ps(_mm_shuffle_epi8(q0_raw, bswap4));
         const int32_t birth_t = (int32_t)_mm_extract_epi32(_mm_castps_si128(q_pos_raw), 3);
@@ -504,9 +537,15 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
         const __m128 v_vel    = _mm_add_ps(e5_fma4(m2, svz, e5_fma4(m1, svy, _mm_mul_ps(m0, svx))), m3);
         const __m128 v_newpos = e5_fma4(v_vel, v_dt, v_pos);
 
-        /* Single 16-byte store for q0 (updated pos.xyz + original birth_t in lane 3). */
+        /* q0 holds updated pos.xyz + original birth_t in lane 3. */
         const __m128 v_out_q0 = _mm_blend_ps(v_newpos, q_pos_raw, 0x8);
-        _mm_storeu_si128((__m128i*)(ls + r86), _mm_shuffle_epi8(_mm_castps_si128(v_out_q0), bswap4));
+        const __m128i q0_be = _mm_shuffle_epi8(_mm_castps_si128(v_out_q0), bswap4);
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
+        /* Deferred into the paired q0/q1 store below. */
+#else
+        (void)q0_be;
+        _mm_storeu_si128((__m128i*)(ls + r86), q0_be);
+#endif
 
         /* Blend packed 3x BE fp16 velocity directly into q1_raw (no partial stores!). */
         __m128i q1_out;
@@ -528,7 +567,11 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
         }
 
         if (birth_t > r108_time) {
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
+            e5_st_q01(ls, r86, r86_1, q0_be, q1_out);
+#else
             _mm_storeu_si128((__m128i*)(ls + r86_1), q1_out);
+#endif
             goto next_particle;
         }
 
@@ -566,7 +609,11 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
             q1_out = _mm_insert_epi16(q1_out, (int)__builtin_bswap16(e5_92E8_u16(ang_new)), 5);
             cull_size = size_f;
         }
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
+        e5_st_q01(ls, r86, r86_1, q0_be, q1_out);
+#else
         _mm_storeu_si128((__m128i*)(ls + r86_1), q1_out);
+#endif
 
         /* 6C90 + 6CC8: Branchless 4-plane SoA SIMD frustum sphere cull (exact IEEE-754 order). */
         const float rad = cull_size * cull_rad_scale;

@@ -45,10 +45,13 @@
 
 #if defined(_MSC_VER)
   #define EDAT_FORCEINLINE __forceinline
+  #define EDAT_COLD __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
   #define EDAT_FORCEINLINE inline __attribute__((always_inline))
+  #define EDAT_COLD __attribute__((cold, noinline))
 #else
   #define EDAT_FORCEINLINE inline
+  #define EDAT_COLD
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -557,6 +560,65 @@ static void aes128_prepare_dec_sw(const uint8_t rk[176], uint32_t dw[44])
     for (int i = 0; i < 4; i++) dw[40 + i] = be32(rk + i * 4);
 }
 
+/* Portable T-table round steps, fully unrolled so the compiler sees constant
+ * key-schedule offsets and has no loop bookkeeping inside a block. */
+#define AES_ENC_ROUND_SW(s0, s1, s2, s3, kp) do { \
+    const uint32_t* _k = (kp); \
+    uint32_t _t0 = AES_TE0[((s0) >> 24) & 0xFF] ^ AES_TE1[((s1) >> 16) & 0xFF] ^ \
+                   AES_TE2[((s2) >>  8) & 0xFF] ^ AES_TE3[(s3) & 0xFF] ^ _k[0]; \
+    uint32_t _t1 = AES_TE0[((s1) >> 24) & 0xFF] ^ AES_TE1[((s2) >> 16) & 0xFF] ^ \
+                   AES_TE2[((s3) >>  8) & 0xFF] ^ AES_TE3[(s0) & 0xFF] ^ _k[1]; \
+    uint32_t _t2 = AES_TE0[((s2) >> 24) & 0xFF] ^ AES_TE1[((s3) >> 16) & 0xFF] ^ \
+                   AES_TE2[((s0) >>  8) & 0xFF] ^ AES_TE3[(s1) & 0xFF] ^ _k[2]; \
+    uint32_t _t3 = AES_TE0[((s3) >> 24) & 0xFF] ^ AES_TE1[((s0) >> 16) & 0xFF] ^ \
+                   AES_TE2[((s1) >>  8) & 0xFF] ^ AES_TE3[(s2) & 0xFF] ^ _k[3]; \
+    (s0) = _t0; (s1) = _t1; (s2) = _t2; (s3) = _t3; \
+} while (0)
+
+#define AES_DEC_ROUND_SW(s0, s1, s2, s3, kp) do { \
+    const uint32_t* _k = (kp); \
+    uint32_t _t0 = AES_TD0[((s0) >> 24) & 0xFF] ^ AES_TD1[((s3) >> 16) & 0xFF] ^ \
+                   AES_TD2[((s2) >>  8) & 0xFF] ^ AES_TD3[(s1) & 0xFF] ^ _k[0]; \
+    uint32_t _t1 = AES_TD0[((s1) >> 24) & 0xFF] ^ AES_TD1[((s0) >> 16) & 0xFF] ^ \
+                   AES_TD2[((s3) >>  8) & 0xFF] ^ AES_TD3[(s2) & 0xFF] ^ _k[1]; \
+    uint32_t _t2 = AES_TD0[((s2) >> 24) & 0xFF] ^ AES_TD1[((s1) >> 16) & 0xFF] ^ \
+                   AES_TD2[((s0) >>  8) & 0xFF] ^ AES_TD3[(s3) & 0xFF] ^ _k[2]; \
+    uint32_t _t3 = AES_TD0[((s3) >> 24) & 0xFF] ^ AES_TD1[((s2) >> 16) & 0xFF] ^ \
+                   AES_TD2[((s1) >>  8) & 0xFF] ^ AES_TD3[(s0) & 0xFF] ^ _k[3]; \
+    (s0) = _t0; (s1) = _t1; (s2) = _t2; (s3) = _t3; \
+} while (0)
+
+#define AES_DEC2_ROUND_SW(a0, a1, a2, a3, b0, b1, b2, b3, kp) do { \
+    const uint32_t* _k = (kp); \
+    uint32_t _ta0 = AES_TD0[((a0) >> 24) & 0xFF] ^ AES_TD1[((a3) >> 16) & 0xFF] ^ \
+                    AES_TD2[((a2) >>  8) & 0xFF] ^ AES_TD3[(a1) & 0xFF] ^ _k[0]; \
+    uint32_t _tb0 = AES_TD0[((b0) >> 24) & 0xFF] ^ AES_TD1[((b3) >> 16) & 0xFF] ^ \
+                    AES_TD2[((b2) >>  8) & 0xFF] ^ AES_TD3[(b1) & 0xFF] ^ _k[0]; \
+    uint32_t _ta1 = AES_TD0[((a1) >> 24) & 0xFF] ^ AES_TD1[((a0) >> 16) & 0xFF] ^ \
+                    AES_TD2[((a3) >>  8) & 0xFF] ^ AES_TD3[(a2) & 0xFF] ^ _k[1]; \
+    uint32_t _tb1 = AES_TD0[((b1) >> 24) & 0xFF] ^ AES_TD1[((b0) >> 16) & 0xFF] ^ \
+                    AES_TD2[((b3) >>  8) & 0xFF] ^ AES_TD3[(b2) & 0xFF] ^ _k[1]; \
+    uint32_t _ta2 = AES_TD0[((a2) >> 24) & 0xFF] ^ AES_TD1[((a1) >> 16) & 0xFF] ^ \
+                    AES_TD2[((a0) >>  8) & 0xFF] ^ AES_TD3[(a3) & 0xFF] ^ _k[2]; \
+    uint32_t _tb2 = AES_TD0[((b2) >> 24) & 0xFF] ^ AES_TD1[((b1) >> 16) & 0xFF] ^ \
+                    AES_TD2[((b0) >>  8) & 0xFF] ^ AES_TD3[(b3) & 0xFF] ^ _k[2]; \
+    uint32_t _ta3 = AES_TD0[((a3) >> 24) & 0xFF] ^ AES_TD1[((a2) >> 16) & 0xFF] ^ \
+                    AES_TD2[((a1) >>  8) & 0xFF] ^ AES_TD3[(a0) & 0xFF] ^ _k[3]; \
+    uint32_t _tb3 = AES_TD0[((b3) >> 24) & 0xFF] ^ AES_TD1[((b2) >> 16) & 0xFF] ^ \
+                    AES_TD2[((b1) >>  8) & 0xFF] ^ AES_TD3[(b0) & 0xFF] ^ _k[3]; \
+    (a0) = _ta0; (a1) = _ta1; (a2) = _ta2; (a3) = _ta3; \
+    (b0) = _tb0; (b1) = _tb1; (b2) = _tb2; (b3) = _tb3; \
+} while (0)
+
+#define AES_UNROLL9(base, op, ...) do { \
+    const uint32_t* _base = (base); \
+    op(__VA_ARGS__, _base + 4);  op(__VA_ARGS__, _base + 8); \
+    op(__VA_ARGS__, _base + 12); op(__VA_ARGS__, _base + 16); \
+    op(__VA_ARGS__, _base + 20); op(__VA_ARGS__, _base + 24); \
+    op(__VA_ARGS__, _base + 28); op(__VA_ARGS__, _base + 32); \
+    op(__VA_ARGS__, _base + 36); \
+} while (0)
+
 /* Round loop and final SubBytes/ShiftRows/AddRoundKey in host-endian words.
  * The initial AddRoundKey is folded into the caller so block/CMAC/CBC loops
  * can keep their state and chaining words in registers across blocks. */
@@ -564,18 +626,7 @@ static EDAT_FORCEINLINE void aes128_encrypt_rounds_sw(const uint32_t w[44],
     uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
     uint32_t* o0, uint32_t* o1, uint32_t* o2, uint32_t* o3)
 {
-    for (int r = 1; r <= 9; r++) {
-        const uint32_t* k = w + r * 4;
-        uint32_t t0 = AES_TE0[(s0 >> 24) & 0xFF] ^ AES_TE1[(s1 >> 16) & 0xFF] ^
-                      AES_TE2[(s2 >>  8) & 0xFF] ^ AES_TE3[s3 & 0xFF] ^ k[0];
-        uint32_t t1 = AES_TE0[(s1 >> 24) & 0xFF] ^ AES_TE1[(s2 >> 16) & 0xFF] ^
-                      AES_TE2[(s3 >>  8) & 0xFF] ^ AES_TE3[s0 & 0xFF] ^ k[1];
-        uint32_t t2 = AES_TE0[(s2 >> 24) & 0xFF] ^ AES_TE1[(s3 >> 16) & 0xFF] ^
-                      AES_TE2[(s0 >>  8) & 0xFF] ^ AES_TE3[s1 & 0xFF] ^ k[2];
-        uint32_t t3 = AES_TE0[(s3 >> 24) & 0xFF] ^ AES_TE1[(s0 >> 16) & 0xFF] ^
-                      AES_TE2[(s1 >>  8) & 0xFF] ^ AES_TE3[s2 & 0xFF] ^ k[3];
-        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
-    }
+    AES_UNROLL9(w, AES_ENC_ROUND_SW, s0, s1, s2, s3);
     const uint32_t* kf = w + 40;
     *o0 = (((uint32_t)AES_SBOX[(s0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s1 >> 16) & 0xFF] << 16) |
            ((uint32_t)AES_SBOX[(s2 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_SBOX[ s3        & 0xFF]) ^ kf[0];
@@ -591,18 +642,7 @@ static EDAT_FORCEINLINE void aes128_decrypt_rounds_sw(const uint32_t dw[44],
     uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
     uint32_t* o0, uint32_t* o1, uint32_t* o2, uint32_t* o3)
 {
-    for (int r = 1; r <= 9; r++) {
-        const uint32_t* k = dw + r * 4;
-        uint32_t t0 = AES_TD0[(s0 >> 24) & 0xFF] ^ AES_TD1[(s3 >> 16) & 0xFF] ^
-                      AES_TD2[(s2 >>  8) & 0xFF] ^ AES_TD3[s1 & 0xFF] ^ k[0];
-        uint32_t t1 = AES_TD0[(s1 >> 24) & 0xFF] ^ AES_TD1[(s0 >> 16) & 0xFF] ^
-                      AES_TD2[(s3 >>  8) & 0xFF] ^ AES_TD3[s2 & 0xFF] ^ k[1];
-        uint32_t t2 = AES_TD0[(s2 >> 24) & 0xFF] ^ AES_TD1[(s1 >> 16) & 0xFF] ^
-                      AES_TD2[(s0 >>  8) & 0xFF] ^ AES_TD3[s3 & 0xFF] ^ k[2];
-        uint32_t t3 = AES_TD0[(s3 >> 24) & 0xFF] ^ AES_TD1[(s2 >> 16) & 0xFF] ^
-                      AES_TD2[(s1 >>  8) & 0xFF] ^ AES_TD3[s0 & 0xFF] ^ k[3];
-        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
-    }
+    AES_UNROLL9(dw, AES_DEC_ROUND_SW, s0, s1, s2, s3);
     const uint32_t* kf = dw + 40;
     *o0 = (((uint32_t)AES_ISBOX[(s0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(s3 >> 16) & 0xFF] << 16) |
            ((uint32_t)AES_ISBOX[(s2 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ s1        & 0xFF]) ^ kf[0];
@@ -651,27 +691,7 @@ static EDAT_FORCEINLINE void aes128_decrypt2_sw(const uint32_t dw[44],
     uint32_t a2 = a[2] ^ dw[2], a3 = a[3] ^ dw[3];
     uint32_t b0 = b[0] ^ dw[0], b1 = b[1] ^ dw[1];
     uint32_t b2 = b[2] ^ dw[2], b3 = b[3] ^ dw[3];
-    for (int r = 1; r <= 9; r++) {
-        const uint32_t* k = dw + r * 4;
-        uint32_t ta0 = AES_TD0[(a0 >> 24) & 0xFF] ^ AES_TD1[(a3 >> 16) & 0xFF] ^
-                       AES_TD2[(a2 >>  8) & 0xFF] ^ AES_TD3[a1 & 0xFF] ^ k[0];
-        uint32_t tb0 = AES_TD0[(b0 >> 24) & 0xFF] ^ AES_TD1[(b3 >> 16) & 0xFF] ^
-                       AES_TD2[(b2 >>  8) & 0xFF] ^ AES_TD3[b1 & 0xFF] ^ k[0];
-        uint32_t ta1 = AES_TD0[(a1 >> 24) & 0xFF] ^ AES_TD1[(a0 >> 16) & 0xFF] ^
-                       AES_TD2[(a3 >>  8) & 0xFF] ^ AES_TD3[a2 & 0xFF] ^ k[1];
-        uint32_t tb1 = AES_TD0[(b1 >> 24) & 0xFF] ^ AES_TD1[(b0 >> 16) & 0xFF] ^
-                       AES_TD2[(b3 >>  8) & 0xFF] ^ AES_TD3[b2 & 0xFF] ^ k[1];
-        uint32_t ta2 = AES_TD0[(a2 >> 24) & 0xFF] ^ AES_TD1[(a1 >> 16) & 0xFF] ^
-                       AES_TD2[(a0 >>  8) & 0xFF] ^ AES_TD3[a3 & 0xFF] ^ k[2];
-        uint32_t tb2 = AES_TD0[(b2 >> 24) & 0xFF] ^ AES_TD1[(b1 >> 16) & 0xFF] ^
-                       AES_TD2[(b0 >>  8) & 0xFF] ^ AES_TD3[b3 & 0xFF] ^ k[2];
-        uint32_t ta3 = AES_TD0[(a3 >> 24) & 0xFF] ^ AES_TD1[(a2 >> 16) & 0xFF] ^
-                       AES_TD2[(a1 >>  8) & 0xFF] ^ AES_TD3[a0 & 0xFF] ^ k[3];
-        uint32_t tb3 = AES_TD0[(b3 >> 24) & 0xFF] ^ AES_TD1[(b2 >> 16) & 0xFF] ^
-                       AES_TD2[(b1 >>  8) & 0xFF] ^ AES_TD3[b0 & 0xFF] ^ k[3];
-        a0 = ta0; a1 = ta1; a2 = ta2; a3 = ta3;
-        b0 = tb0; b1 = tb1; b2 = tb2; b3 = tb3;
-    }
+    AES_UNROLL9(dw, AES_DEC2_ROUND_SW, a0, a1, a2, a3, b0, b1, b2, b3);
     const uint32_t* kf = dw + 40;
     a[0] = (((uint32_t)AES_ISBOX[(a0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(a3 >> 16) & 0xFF] << 16) |
             ((uint32_t)AES_ISBOX[(a2 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ a1        & 0xFF]) ^ kf[0];
@@ -690,6 +710,11 @@ static EDAT_FORCEINLINE void aes128_decrypt2_sw(const uint32_t dw[44],
     b[3] = (((uint32_t)AES_ISBOX[(b3 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(b2 >> 16) & 0xFF] << 16) |
             ((uint32_t)AES_ISBOX[(b1 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ b0        & 0xFF]) ^ kf[3];
 }
+
+#undef AES_UNROLL9
+#undef AES_DEC2_ROUND_SW
+#undef AES_DEC_ROUND_SW
+#undef AES_ENC_ROUND_SW
 
 static void aes128_encrypt_block_sw(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16])
 {
@@ -1057,7 +1082,53 @@ static void aes128_cbc_decrypt_rk_hw(const uint8_t rk[176], const uint8_t iv[16]
     __m128i prev = _mm_loadu_si128((const __m128i*)iv);
     size_t off = 0;
 
-    /* 4-block interleaved pipeline fits all state, ciphertext, and round key
+    /* 8-block interleaved pipeline: keep only the eight decrypt states in
+     * registers and reload the ciphertext (before its in-place store) while
+     * chaining, which stays within 16 XMM registers with zero stack spills and
+     * hides AESDEC latency on wider cores. */
+    for (; off + 128 <= len; off += 128) {
+        const uint8_t* pin = in + off;
+        __m128i s0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(pin +   0)), d[0]);
+        __m128i s1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(pin +  16)), d[0]);
+        __m128i s2 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(pin +  32)), d[0]);
+        __m128i s3 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(pin +  48)), d[0]);
+        __m128i s4 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(pin +  64)), d[0]);
+        __m128i s5 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(pin +  80)), d[0]);
+        __m128i s6 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(pin +  96)), d[0]);
+        __m128i s7 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(pin + 112)), d[0]);
+
+        for (int r = 1; r <= 9; r++) {
+            __m128i dk = d[r];
+            s0 = _mm_aesdec_si128(s0, dk);
+            s1 = _mm_aesdec_si128(s1, dk);
+            s2 = _mm_aesdec_si128(s2, dk);
+            s3 = _mm_aesdec_si128(s3, dk);
+            s4 = _mm_aesdec_si128(s4, dk);
+            s5 = _mm_aesdec_si128(s5, dk);
+            s6 = _mm_aesdec_si128(s6, dk);
+            s7 = _mm_aesdec_si128(s7, dk);
+        }
+
+        __m128i chain = prev;
+#define EDAT_CBC_STORE_HW(i, st) do { \
+            __m128i _c = _mm_loadu_si128((const __m128i*)(pin + (i) * 16)); \
+            __m128i _o = _mm_xor_si128(_mm_aesdeclast_si128((st), d[10]), chain); \
+            _mm_storeu_si128((__m128i*)(out + off + (i) * 16), _o); \
+            chain = _c; \
+        } while (0)
+        EDAT_CBC_STORE_HW(0, s0);
+        EDAT_CBC_STORE_HW(1, s1);
+        EDAT_CBC_STORE_HW(2, s2);
+        EDAT_CBC_STORE_HW(3, s3);
+        EDAT_CBC_STORE_HW(4, s4);
+        EDAT_CBC_STORE_HW(5, s5);
+        EDAT_CBC_STORE_HW(6, s6);
+        EDAT_CBC_STORE_HW(7, s7);
+#undef EDAT_CBC_STORE_HW
+        prev = chain;
+    }
+
+    /* 4-block interleaved tail fits all state, ciphertext, and round key
      * temporaries in 16 XMM registers (zero stack spills) while saturating both
      * Zen 2 AES pipes and staying safe for in-place decryption. */
     for (; off + 64 <= len; off += 64) {
@@ -1178,28 +1249,18 @@ static void aes128_cmac_cbc_rk_hw(const uint8_t rk[176], const uint8_t iv[16],
     __m128i x = _mm_setzero_si128();
     __m128i cbc_chain = _mm_loadu_si128((const __m128i*)iv);
 
-    if (prefix != 0) {
-        __m128i prev_ct = _mm_loadu_si128((const __m128i*)in);
-        x = aes128_enc_m128(k, _mm_xor_si128(x, prev_ct));
-
-        /* Software-pipeline adjacent blocks: CMAC over block i is issued with
-         * the CBC decryption of block i-1, hiding the inverse-cipher chain
-         * behind the serial CMAC recurrence. */
-        for (size_t i = 1; i < prefix; i++) {
-            __m128i ci = _mm_loadu_si128((const __m128i*)(in + i * 16));
-            __m128i dec;
-            x = aes128_enc_dec_m128(k, _mm_xor_si128(x, ci), d, prev_ct, &dec);
-            _mm_storeu_si128((__m128i*)(out + (i - 1) * 16),
-                             _mm_xor_si128(dec, cbc_chain));
-            cbc_chain = prev_ct;
-            prev_ct = ci;
-        }
-
-        __m128i s = _mm_xor_si128(prev_ct, d[0]);
-        for (int r = 1; r <= 9; r++) s = _mm_aesdec_si128(s, d[r]);
-        s = _mm_xor_si128(_mm_aesdeclast_si128(s, d[10]), cbc_chain);
-        _mm_storeu_si128((__m128i*)(out + (prefix - 1) * 16), s);
-        cbc_chain = prev_ct;
+    /* Pair each block's CMAC encryption with the same block's CBC decryption.
+     * The two chains are independent and equal-latency, so every CBC block is
+     * hidden behind the serial CMAC recurrence and no block is left unpaired.
+     * Loading the ciphertext before storing its plaintext keeps in-place
+     * decryption safe. */
+    for (size_t i = 0; i < prefix; i++) {
+        __m128i ci = _mm_loadu_si128((const __m128i*)(in + i * 16));
+        __m128i dec;
+        x = aes128_enc_dec_m128(k, _mm_xor_si128(x, ci), d, ci, &dec);
+        _mm_storeu_si128((__m128i*)(out + i * 16),
+                         _mm_xor_si128(dec, cbc_chain));
+        cbc_chain = ci;
     }
 
     if (complete) {
@@ -1327,6 +1388,56 @@ static void aes128_cbc_decrypt_rk_hw(const uint8_t rk[176], const uint8_t iv[16]
 
     uint8x16_t prev = vld1q_u8(iv);
     size_t off = 0;
+    /* ARMv8 has 32 NEON registers, so an 8-block pipeline keeps all eight
+     * states, all eight ciphertext blocks for chaining, and the round-key
+     * temporaries in registers. */
+    for (; off + 128 <= len; off += 128) {
+        uint8x16_t c0 = vld1q_u8(in + off +   0);
+        uint8x16_t c1 = vld1q_u8(in + off +  16);
+        uint8x16_t c2 = vld1q_u8(in + off +  32);
+        uint8x16_t c3 = vld1q_u8(in + off +  48);
+        uint8x16_t c4 = vld1q_u8(in + off +  64);
+        uint8x16_t c5 = vld1q_u8(in + off +  80);
+        uint8x16_t c6 = vld1q_u8(in + off +  96);
+        uint8x16_t c7 = vld1q_u8(in + off + 112);
+        uint8x16_t s0 = vaesdq_u8(c0, d[0]);
+        uint8x16_t s1 = vaesdq_u8(c1, d[0]);
+        uint8x16_t s2 = vaesdq_u8(c2, d[0]);
+        uint8x16_t s3 = vaesdq_u8(c3, d[0]);
+        uint8x16_t s4 = vaesdq_u8(c4, d[0]);
+        uint8x16_t s5 = vaesdq_u8(c5, d[0]);
+        uint8x16_t s6 = vaesdq_u8(c6, d[0]);
+        uint8x16_t s7 = vaesdq_u8(c7, d[0]);
+        for (int r = 1; r <= 9; r++) {
+            uint8x16_t dk = d[r];
+            s0 = vaesdq_u8(vaesimcq_u8(s0), dk);
+            s1 = vaesdq_u8(vaesimcq_u8(s1), dk);
+            s2 = vaesdq_u8(vaesimcq_u8(s2), dk);
+            s3 = vaesdq_u8(vaesimcq_u8(s3), dk);
+            s4 = vaesdq_u8(vaesimcq_u8(s4), dk);
+            s5 = vaesdq_u8(vaesimcq_u8(s5), dk);
+            s6 = vaesdq_u8(vaesimcq_u8(s6), dk);
+            s7 = vaesdq_u8(vaesimcq_u8(s7), dk);
+        }
+        uint8x16_t dlast = d[10];
+        s0 = veorq_u8(veorq_u8(s0, dlast), prev);
+        s1 = veorq_u8(veorq_u8(s1, dlast), c0);
+        s2 = veorq_u8(veorq_u8(s2, dlast), c1);
+        s3 = veorq_u8(veorq_u8(s3, dlast), c2);
+        s4 = veorq_u8(veorq_u8(s4, dlast), c3);
+        s5 = veorq_u8(veorq_u8(s5, dlast), c4);
+        s6 = veorq_u8(veorq_u8(s6, dlast), c5);
+        s7 = veorq_u8(veorq_u8(s7, dlast), c6);
+        prev = c7;
+        vst1q_u8(out + off +   0, s0);
+        vst1q_u8(out + off +  16, s1);
+        vst1q_u8(out + off +  32, s2);
+        vst1q_u8(out + off +  48, s3);
+        vst1q_u8(out + off +  64, s4);
+        vst1q_u8(out + off +  80, s5);
+        vst1q_u8(out + off +  96, s6);
+        vst1q_u8(out + off + 112, s7);
+    }
     for (; off + 64 <= len; off += 64) {
         uint8x16_t c0 = vld1q_u8(in + off +  0);
         uint8x16_t c1 = vld1q_u8(in + off + 16);
@@ -1422,25 +1533,14 @@ static void aes128_cmac_cbc_rk_hw(const uint8_t rk[176], const uint8_t iv[16],
     uint8x16_t x = vdupq_n_u8(0);
     uint8x16_t cbc_chain = vld1q_u8(iv);
 
-    if (prefix != 0) {
-        uint8x16_t prev_ct = vld1q_u8(in);
-        x = aes128_enc_m128_arm(k, veorq_u8(x, prev_ct));
-
-        for (size_t i = 1; i < prefix; i++) {
-            uint8x16_t ci = vld1q_u8(in + i * 16);
-            uint8x16_t dec;
-            x = aes128_enc_dec_m128_arm(k, veorq_u8(x, ci), d, prev_ct, &dec);
-            vst1q_u8(out + (i - 1) * 16, veorq_u8(dec, cbc_chain));
-            cbc_chain = prev_ct;
-            prev_ct = ci;
-        }
-
-        uint8x16_t s = vaesdq_u8(prev_ct, d[0]);
-        for (int r = 1; r <= 9; r++)
-            s = vaesdq_u8(vaesimcq_u8(s), d[r]);
-        s = veorq_u8(veorq_u8(s, d[10]), cbc_chain);
-        vst1q_u8(out + (prefix - 1) * 16, s);
-        cbc_chain = prev_ct;
+    /* Same-index CMAC/CBC pairing: both chains are independent and the CBC
+     * block decrypts in the shadow of the serial CMAC recurrence. */
+    for (size_t i = 0; i < prefix; i++) {
+        uint8x16_t ci = vld1q_u8(in + i * 16);
+        uint8x16_t dec;
+        x = aes128_enc_dec_m128_arm(k, veorq_u8(x, ci), d, ci, &dec);
+        vst1q_u8(out + i * 16, veorq_u8(dec, cbc_chain));
+        cbc_chain = ci;
     }
 
     if (complete) {
@@ -2090,7 +2190,7 @@ int edat_is_npd(const char* host_path)
 
 /* The RIF key for a license-type-1/2 EDAT: $PS3_RIF_KEY as 32 hex chars, else
  * the 16 raw bytes of a <file>.rifkey sidecar. */
-static int edat_rif_key(const char* in_path, uint8_t out[16])
+static EDAT_COLD int edat_rif_key(const char* in_path, uint8_t out[16])
 {
     const char* e = getenv("PS3_RIF_KEY");
     if (e) {
@@ -2115,18 +2215,28 @@ static int edat_rif_key(const char* in_path, uint8_t out[16])
     return 0;
 }
 
+static EDAT_COLD int edat_selftest_failed(int rc)
+{
+    fprintf(stderr, "[edat] SELF-TEST FAILED (%d) -- refusing to decrypt; the "
+                    "AES/CMAC primitives are wrong and would silently produce "
+                    "garbage\n", rc);
+    return -100;
+}
+
+static EDAT_COLD int edat_hash_mismatch(uint32_t block)
+{
+    fprintf(stderr, "[edat] block %u hash mismatch -- wrong key or corrupt "
+                    "file; stopping rather than writing garbage\n", block);
+    return -11;
+}
+
 int edat_decrypt_file(const char* in_path, const char* out_path)
 {
     static int checked = 0;
     if (!EDAT_LOAD_RLX32(&checked)) {
         int rc = edat_selftest();
         EDAT_STORE_RLX32(&checked, 1);
-        if (rc != 0) {
-            fprintf(stderr, "[edat] SELF-TEST FAILED (%d) -- refusing to decrypt; the "
-                            "AES/CMAC primitives are wrong and would silently produce "
-                            "garbage\n", rc);
-            return -100;
-        }
+        if (rc != 0) return edat_selftest_failed(rc);
     }
 
     FILE* in = fopen(in_path, "rb");
@@ -2286,8 +2396,13 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
         }
 
         uint8_t block_hash[16];
-        if (meta_size == 0x20) xor16(block_hash, meta, meta + 16);
-        else                   memcpy(block_hash, meta, 16);
+        const uint8_t* expected_hash;
+        if (meta_size == 0x20) {
+            xor16(block_hash, meta, meta + 16);
+            expected_hash = block_hash;
+        } else {
+            expected_hash = meta;
+        }
 
         uint64_t len = block_size;
         if (b == total_blocks - 1 && (file_size % block_size))
@@ -2358,10 +2473,9 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
 #endif
                 hmac_sha1_sw(hkey, hmac_key_len, enc, (size_t)padded, mac);
         }
-        if (memcmp(mac, block_hash, 16) != 0) {
-            fprintf(stderr, "[edat] block %u hash mismatch -- wrong key or corrupt "
-                            "file; stopping rather than writing garbage\n", b);
-            rc = -11; break;
+        if (memcmp(mac, expected_hash, 16) != 0) {
+            rc = edat_hash_mismatch(b);
+            break;
         }
 
         if (!fused_cbc) {

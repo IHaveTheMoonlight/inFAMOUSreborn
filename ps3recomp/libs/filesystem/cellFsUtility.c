@@ -39,21 +39,35 @@ s32 cellFsUtilMkdirAll(const char* path, u32 mode)
     /* Fast path: a single mkdir either creates the leaf directly or tells us
      * the whole path already exists (the common repeat-call case). Paths with
      * backslashes keep the old separator-normalisation path below. */
-    if (!strchr(path, '\\') && (mkdir_p(path, mode) == 0 || errno == EEXIST))
+    const int has_backslash = memchr(path, '\\', len) != NULL;
+    if (!has_backslash && (mkdir_p(path, mode) == 0 || errno == EEXIST))
         return CELL_OK;
 
     memcpy(tmp, path, len + 1);
 
-    for (size_t i = 1; i < len; i++) {
-        if (tmp[i] == '/' || tmp[i] == '\\') {
-            if (tmp[i - 1] != '/') {
+    if (has_backslash) {
+        for (size_t i = 1; i < len; i++) {
+            if (tmp[i] == '/' || tmp[i] == '\\') {
+                if (tmp[i - 1] != '/') {
+                    tmp[i] = '\0';
+                    mkdir_p(tmp, mode);
+                }
+                tmp[i] = '/';
+            }
+        }
+    } else {
+        /* Common missing-parent case: only slashes can be separators. */
+        for (size_t i = 1; i < len; i++) {
+            if (tmp[i] == '/' && tmp[i - 1] != '/') {
                 tmp[i] = '\0';
                 mkdir_p(tmp, mode);
+                tmp[i] = '/';
             }
-            tmp[i] = '/';
         }
     }
-    mkdir_p(tmp, mode);
+    /* A trailing separator was already created by the scan above. */
+    if (len == 0 || tmp[len - 1] != '/')
+        mkdir_p(tmp, mode);
     return CELL_OK;
 }
 

@@ -87,10 +87,26 @@ static __forceinline int32_t mtx_xchg_acq32(volatile int32_t* p, int32_t v) {
 #endif
 
 #if defined(_MSC_VER)
-#  define MTX_NOINLINE __declspec(noinline)
+#  define MTX_COLD_NOINLINE __declspec(noinline)
+#  define MTX_NOINLINE      __declspec(noinline)
+#  define MTX_NOIPA
 #else
-#  define MTX_NOINLINE __attribute__((noinline))
+#  define MTX_COLD_NOINLINE __attribute__((cold, noinline))
+#  define MTX_NOINLINE      __attribute__((noinline))
+#  if defined(__GNUC__) && !defined(__clang__)
+#    define MTX_NOIPA       __attribute__((noipa))
+#  else
+#    define MTX_NOIPA
+#  endif
 #endif
+
+/* Keep cold helper returns opaque to IPO so tail-called cold paths stay
+ * tail jumps instead of forcing stack frames into the hot syscall entry. */
+static volatile int64_t s_mtx_cold_zero = 0;
+static inline int64_t mtx_cold_rc(int64_t rc)
+{
+    return rc + s_mtx_cold_zero;
+}
 
 /* ---------------------------------------------------------------------------
  * Globals & 64B-aligned sidecar
@@ -202,7 +218,7 @@ static MTX_NOINLINE void mtx_init_slot_sync(mtx_fast_slot* s)
 /* State was already released with XCHG (0/1/2 -> 0). Wake one parked waiter
  * only after acquiring wait_lock so a waiter cannot miss the transition
  * between its XCHG(state,2) and cond_wait. */
-static MTX_NOINLINE void mtx_wake_waiters(mtx_fast_slot* s)
+static MTX_COLD_NOINLINE MTX_NOIPA int64_t mtx_wake_waiters(mtx_fast_slot* s)
 {
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s->wait_lock_line.lock);
@@ -215,9 +231,10 @@ static MTX_NOINLINE void mtx_wake_waiters(mtx_fast_slot* s)
     pthread_mutex_unlock(&s->wait_lock_line.lock);
     if (wake) pthread_cond_signal(&s->wait_cv_line.cv);
 #endif
+    return mtx_cold_rc(CELL_OK);
 }
 
-static MTX_NOINLINE int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t caller_tid, uint64_t timeout_us)
+static MTX_NOINLINE MTX_NOIPA int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t caller_tid, uint64_t timeout_us)
 {
     /* Bounded read-only spin on Zen 2 before sleeping: avoids OS park/wake
      * for short critical sections without hammering RFO traffic. */
@@ -330,9 +347,8 @@ int sys_mutex_fast_cond_prepare(uint32_t mutex_id, uint64_t caller_tid, int* out
     /* State release below publishes owner_tid=0 to the next owner. */
     MTX_STORE_RLX64(&s->owner_tid, 0);
     int32_t prev = MTX_XCHG_REL32(&s->state, 0);
-    if (MTX_UNLIKELY(prev == 2)) {
-        mtx_wake_waiters(s);
-    }
+    if (MTX_UNLIKELY(prev == 2))
+        return (int)mtx_wake_waiters(s);
     return CELL_OK;
 }
 
@@ -561,9 +577,8 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
     /* Single RMW replaces CAS+store slow path; old==2 means waiters parked or
      * about to park, so wake one after releasing the word. */
     int32_t prev = MTX_XCHG_REL32(&s->state, 0);
-    if (MTX_UNLIKELY(prev == 2)) {
-        mtx_wake_waiters(s);
-    }
+    if (MTX_UNLIKELY(prev == 2))
+        return mtx_wake_waiters(s);
 
     return CELL_OK;
 }

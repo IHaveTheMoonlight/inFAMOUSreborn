@@ -57,10 +57,24 @@ static __forceinline int32_t cond_add_sc32(volatile int32_t* p, int32_t v) { ret
 #if defined(_MSC_VER)
 #  define COND_NOINLINE __declspec(noinline)
 #  define COND_COLD     __declspec(noinline)
+#  define COND_NOIPA
 #else
 #  define COND_NOINLINE __attribute__((noinline))
 #  define COND_COLD     __attribute__((noinline, cold))
+#  if defined(__GNUC__) && !defined(__clang__)
+#    define COND_NOIPA  __attribute__((noipa))
+#  else
+#    define COND_NOIPA
+#  endif
 #endif
+
+/* Keep cold helper returns opaque to IPO so tail-called cold paths stay
+ * tail jumps instead of forcing stack frames into the hot syscall entry. */
+static volatile int64_t s_cond_cold_zero = 0;
+static inline int64_t cond_cold_rc(int64_t rc)
+{
+    return rc + s_cond_cold_zero;
+}
 
 /* Keep `next` as the first field (sys_ppu_thread.c diagnostic walker casts
  * nodes to `struct sys_cond_waiter**`). */
@@ -358,17 +372,42 @@ int64_t sys_cond_destroy(ppu_context* ctx)
     return result;
 }
 
-int64_t sys_cond_wait(ppu_context* ctx)
+static COND_NOINLINE COND_NOIPA int64_t cond_wait_impl(ppu_context* ctx,
+                                                        uint32_t cond_id,
+                                                        uint64_t timeout);
+
+/* One-time env setup and opt-in wait diagnostics kept out of the steady-state
+ * wait entry; invoked only on the first wait or when PS3_COND_PEEK is set. */
+static COND_COLD COND_NOIPA int64_t cond_wait_prelude(ppu_context* ctx)
 {
     uint32_t cond_id = LV2_ARG_U32(ctx, 0);
     uint64_t timeout = LV2_ARG_U64(ctx, 1);
     cond_ensure_env();
-    /* Preserve upstream's opt-in wait diagnostics with cached env vars. */
     if (COND_UNLIKELY(s_cond_peek_ea != 0))
         cond_peek_log(cond_id);
 #ifdef _WIN32
     if (COND_UNLIKELY(s_cond_spurious_us > 0 && !timeout)) timeout = s_cond_spurious_us;
 #endif
+    return cond_wait_impl(ctx, cond_id, timeout);
+}
+
+int64_t sys_cond_wait(ppu_context* ctx)
+{
+    uint32_t cond_id = LV2_ARG_U32(ctx, 0);
+    uint64_t timeout = LV2_ARG_U64(ctx, 1);
+    if (COND_UNLIKELY(COND_LOAD_ACQ32(&s_cond_env_init) == 0 || s_cond_peek_ea != 0
+#ifdef _WIN32
+                      || (s_cond_spurious_us > 0 && timeout == 0)
+#endif
+                      ))
+        return cond_wait_prelude(ctx);
+    return cond_wait_impl(ctx, cond_id, timeout);
+}
+
+static COND_NOINLINE COND_NOIPA int64_t cond_wait_impl(ppu_context* ctx,
+                                                        uint32_t cond_id,
+                                                        uint64_t timeout)
+{
     if (timeout > ((1ull << 48) - 1)) timeout = (1ull << 48) - 1;
 
     cond_fast_slot* fs = NULL;
@@ -442,13 +481,13 @@ int64_t sys_cond_wait(ppu_context* ctx)
     return result;
 }
 
-static COND_NOINLINE int64_t signal_cond_slow(uint32_t id, cond_fast_slot* fs, int all)
+static COND_COLD COND_NOIPA int64_t signal_cond_slow(uint32_t id, cond_fast_slot* fs, int all)
 {
     sys_cond_info* c = &g_sys_conds[id - 1];
     cond_lock(fs);
     if (COND_UNLIKELY(!COND_LOAD_RLX32(&fs->active))) {
         cond_unlock(fs);
-        return (int32_t)CELL_ESRCH;
+        return cond_cold_rc((int32_t)CELL_ESRCH);
     }
     int selected = 0;
     for (struct sys_cond_waiter* w = c->waiters; w; w = w->next) {
@@ -468,7 +507,7 @@ static COND_NOINLINE int64_t signal_cond_slow(uint32_t id, cond_fast_slot* fs, i
         if (wake_all) cond_wake(fs);
         else cond_wake_one(fs);
     }
-    return CELL_OK;
+    return cond_cold_rc(CELL_OK);
 }
 
 static inline int64_t signal_cond(uint32_t id, int all)

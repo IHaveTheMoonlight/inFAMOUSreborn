@@ -29,6 +29,12 @@
 #define RSX_TEX_NEON 1
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define RSX_TEX_NOINLINE __attribute__((noinline))
+#else
+#define RSX_TEX_NOINLINE
+#endif
+
 /* v71 TEX95_RGBA8 (default 1): Y16_X16 (0x95, inFamous' 64x64 terrain normal map) is converted to
  * R8G8B8A8 = (Y>>8, X>>8, 0, 255) and uploaded like every A8R8G8B8 texture; the R16G16 path removed the
  * D3D12 device in v42. lanes_y16x16 reads components 0/1 either way. TEX95_RGBA8=0 = R16G16. */
@@ -2035,10 +2041,10 @@ static void rsx_decode_swizzled_r8_tiles(u8* d, u32 dst_pitch, const u8* src,
                     v0b = _mm256_shuffle_epi8(v0b, bs16_256);                                \
                     v1b = _mm256_shuffle_epi8(v1b, bs16_256);                                \
                 }                                                                            \
-                const __m256i p0a = _mm256_permutevar8x32_epi32(v0a, perm256);               \
-                const __m256i p1a = _mm256_permutevar8x32_epi32(v1a, perm256);               \
-                const __m256i p0b = _mm256_permutevar8x32_epi32(v0b, perm256);               \
-                const __m256i p1b = _mm256_permutevar8x32_epi32(v1b, perm256);               \
+                const __m256i p0a = _mm256_shuffle_epi32(v0a, _MM_SHUFFLE(3, 1, 2, 0));      \
+                const __m256i p1a = _mm256_shuffle_epi32(v1a, _MM_SHUFFLE(3, 1, 2, 0));      \
+                const __m256i p0b = _mm256_shuffle_epi32(v0b, _MM_SHUFFLE(3, 1, 2, 0));      \
+                const __m256i p1b = _mm256_shuffle_epi32(v1b, _MM_SHUFFLE(3, 1, 2, 0));      \
                 const __m256i r02a = _mm256_unpacklo_epi64(p0a, p1a);                        \
                 const __m256i r13a = _mm256_unpackhi_epi64(p0a, p1a);                        \
                 const __m256i r02b = _mm256_unpacklo_epi64(p0b, p1b);                        \
@@ -2058,8 +2064,8 @@ static void rsx_decode_swizzled_r8_tiles(u8* d, u32 dst_pitch, const u8* src,
                 v0 = _mm256_shuffle_epi8(v0, bs16_256);                                      \
                 v1 = _mm256_shuffle_epi8(v1, bs16_256);                                      \
             }                                                                                \
-            const __m256i p0 = _mm256_permutevar8x32_epi32(v0, perm256);                     \
-            const __m256i p1 = _mm256_permutevar8x32_epi32(v1, perm256);                     \
+            const __m256i p0 = _mm256_shuffle_epi32(v0, _MM_SHUFFLE(3, 1, 2, 0));            \
+            const __m256i p1 = _mm256_shuffle_epi32(v1, _MM_SHUFFLE(3, 1, 2, 0));            \
             const __m256i r02 = _mm256_unpacklo_epi64(p0, p1);                               \
             const __m256i r13 = _mm256_unpackhi_epi64(p0, p1);                               \
             if ((MODE) == 2) {                                                               \
@@ -2183,11 +2189,10 @@ static void rsx_decode_swizzled_16bit_tiles(const rsx_tex_layout* tl, u8* d,
     rsx_fill_xblk4(xblk, nbx, l2w, l2h, 2u);
 
 #ifdef RSX_TEX_AVX2
-    const __m256i perm256 = _mm256_setr_epi32(0, 2, 1, 3,  4, 6, 5, 7);
     const __m256i bs16_256 = _mm256_setr_epi8(
         1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14,
         1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14);
-    (void)perm256; (void)bs16_256;
+    (void)bs16_256;
 #endif
     const __m128i bs16_128 = _mm_setr_epi8(
         1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14);
@@ -2302,18 +2307,22 @@ static void rsx_decode_swizzled_128bit_bswap32_tiles(u8* d, u32 dst_pitch,
             _mm256_storeu_si256((__m256i*)(d2 + dx + 32u), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sblk + 192u)), bs32));
             _mm256_storeu_si256((__m256i*)(d3 + dx + 32u), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sblk + 224u)), bs32));
 #else
-            static const u8 k_dx[16] = {
-                0, 16, 0, 16, 32, 48, 32, 48, 0, 16, 0, 16, 32, 48, 32, 48
-            };
-            u8* const rows[4] = { d0 + dx, d1 + dx, d2 + dx, d3 + dx };
-            static const u8 k_dy[16] = {
-                0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3
-            };
-            for (u32 k = 0; k < 16u; k++) {
-                const __m128i v = _mm_shuffle_epi8(
-                    _mm_loadu_si128((const __m128i*)(sblk + k * 16u)), bs32);
-                _mm_storeu_si128((__m128i*)(rows[k_dy[k]] + k_dx[k]), v);
-            }
+            _mm_storeu_si128((__m128i*)(d0 + dx),       _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk)),        bs32));
+            _mm_storeu_si128((__m128i*)(d0 + dx + 16u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 16u)),  bs32));
+            _mm_storeu_si128((__m128i*)(d1 + dx),       _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 32u)),  bs32));
+            _mm_storeu_si128((__m128i*)(d1 + dx + 16u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 48u)),  bs32));
+            _mm_storeu_si128((__m128i*)(d0 + dx + 32u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 64u)),  bs32));
+            _mm_storeu_si128((__m128i*)(d0 + dx + 48u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 80u)),  bs32));
+            _mm_storeu_si128((__m128i*)(d1 + dx + 32u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 96u)),  bs32));
+            _mm_storeu_si128((__m128i*)(d1 + dx + 48u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 112u)), bs32));
+            _mm_storeu_si128((__m128i*)(d2 + dx),       _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 128u)), bs32));
+            _mm_storeu_si128((__m128i*)(d2 + dx + 16u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 144u)), bs32));
+            _mm_storeu_si128((__m128i*)(d3 + dx),       _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 160u)), bs32));
+            _mm_storeu_si128((__m128i*)(d3 + dx + 16u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 176u)), bs32));
+            _mm_storeu_si128((__m128i*)(d2 + dx + 32u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 192u)), bs32));
+            _mm_storeu_si128((__m128i*)(d2 + dx + 48u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 208u)), bs32));
+            _mm_storeu_si128((__m128i*)(d3 + dx + 32u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 224u)), bs32));
+            _mm_storeu_si128((__m128i*)(d3 + dx + 48u), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sblk + 240u)), bs32));
 #endif
         }
     }
@@ -2698,75 +2707,12 @@ static void rsx_decode_swizzled_128bit_bswap32_tiles(u8* d, u32 dst_pitch,
 #endif /* RSX_TEX_SSSE3 / RSX_TEX_NEON */
 #endif /* RSX_TEX_SSSE3 || RSX_TEX_NEON */
 
-static int rsx_decode_swizzled_fast(u8* d, u32 dst_pitch, const u8* src,
-                                    u32 w, u32 h, const rsx_tex_layout* tl,
-                                    int argb_as_rgba)
+static RSX_TEX_NOINLINE int rsx_decode_swizzled_fallback(
+    u8* d, u32 dst_pitch, const u8* src, u32 w, u32 h,
+    const rsx_tex_layout* tl, int argb_as_rgba)
 {
-    if (w > 4096u) return 0;
     const u32 l2w = rsx_log2_ceil(w), l2h = rsx_log2_ceil(h);
     const u32 sbpp = tl->bytes_per_texel, dbpp = tl->dst_bytes_per_texel;
-
-#if defined(RSX_TEX_SSSE3) || defined(RSX_TEX_NEON)
-    if (w >= 4u && h >= 4u && (w & 3u) == 0u && (h & 3u) == 0u) {
-        if ((tl->base_format == 0x85u || tl->base_format == 0x9Eu) &&
-            sbpp == 4u && dbpp == 4u) {
-            const u32 amask = (tl->base_format == 0x9Eu) ? 0xFF000000u : 0u;
-            const rsx_tile32_op op = argb_as_rgba
-                ? (amask ? RSX_TILE32_COPY_AMASK : RSX_TILE32_COPY)
-                : (amask ? RSX_TILE32_ARGB_TO_RGBA_AMASK : RSX_TILE32_ARGB_TO_RGBA);
-            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h, op, amask);
-            return 1;
-        }
-        if (tl->base_format == 0x95u && tl->fmt == RSX_TEXFMT_R8G8B8A8 &&
-            sbpp == 4u && dbpp == 4u) {
-            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h,
-                                            RSX_TILE32_Y16X16_RGBA8, 0u);
-            return 1;
-        }
-        if (tl->base_format == 0x90u && sbpp == 4u && dbpp == 4u) {
-            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h,
-                                            RSX_TILE32_DEPTH24, 0u);
-            return 1;
-        }
-        if (sbpp == 4u && dbpp == 4u &&
-            (tl->fmt == RSX_TEXFMT_R16G16 || tl->fmt == RSX_TEXFMT_R16G16F)) {
-            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h,
-                                            RSX_TILE32_BSWAP16, 0u);
-            return 1;
-        }
-        if (sbpp == 4u && dbpp == 4u && tl->fmt == RSX_TEXFMT_R32F) {
-            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h,
-                                            RSX_TILE32_BSWAP32, 0u);
-            return 1;
-        }
-        if (tl->fmt == RSX_TEXFMT_R8 && sbpp == 1u && dbpp == 1u) {
-            rsx_decode_swizzled_r8_tiles(d, dst_pitch, src, w, h, l2w, l2h);
-            return 1;
-        }
-        if (tl->fmt == RSX_TEXFMT_R8G8 && sbpp == 2u && dbpp == 2u) {
-            rsx_decode_swizzled_16bit_tiles(tl, d, dst_pitch, src, w, h, l2w, l2h, 0);
-            return 1;
-        }
-        if (tl->fmt == RSX_TEXFMT_R16 && sbpp == 2u && dbpp == 2u) {
-            rsx_decode_swizzled_16bit_tiles(tl, d, dst_pitch, src, w, h, l2w, l2h, 1);
-            return 1;
-        }
-        if ((tl->base_format == 0x82u || tl->base_format == 0x83u ||
-             tl->base_format == 0x84u || tl->base_format == 0x97u ||
-             tl->base_format == 0x9Du) && sbpp == 2u && dbpp == 4u) {
-            rsx_decode_swizzled_16bit_tiles(tl, d, dst_pitch, src, w, h, l2w, l2h, 2);
-            return 1;
-        }
-        if (tl->fmt == RSX_TEXFMT_R16G16B16A16F && sbpp == 8u && dbpp == 8u) {
-            rsx_decode_swizzled_64bit_bswap16_tiles(d, dst_pitch, src, w, h, l2w, l2h);
-            return 1;
-        }
-        if (tl->fmt == RSX_TEXFMT_R32G32B32A32F && sbpp == 16u && dbpp == 16u) {
-            rsx_decode_swizzled_128bit_bswap32_tiles(d, dst_pitch, src, w, h, l2w, l2h);
-            return 1;
-        }
-    }
-#endif
 
     /* Portable tabulated-Morton fallback (covers small w/h < 4 and non-SSSE3
      * builds).  Column offsets are generated incrementally in Morton order
@@ -2973,6 +2919,78 @@ static int rsx_decode_swizzled_fast(u8* d, u32 dst_pitch, const u8* src,
 #undef RSX_PACK16_UNPACK
     if (xs != xs_l) free(xs);
     return 1;
+}
+
+static int rsx_decode_swizzled_fast(u8* d, u32 dst_pitch, const u8* src,
+                                    u32 w, u32 h, const rsx_tex_layout* tl,
+                                    int argb_as_rgba)
+{
+    if (w > 4096u) return 0;
+#if defined(RSX_TEX_SSSE3) || defined(RSX_TEX_NEON)
+    const u32 l2w = rsx_log2_ceil(w), l2h = rsx_log2_ceil(h);
+    const u32 sbpp = tl->bytes_per_texel, dbpp = tl->dst_bytes_per_texel;
+    if (w >= 4u && h >= 4u && (w & 3u) == 0u && (h & 3u) == 0u) {
+        if ((tl->base_format == 0x85u || tl->base_format == 0x9Eu) &&
+            sbpp == 4u && dbpp == 4u) {
+            const u32 amask = (tl->base_format == 0x9Eu) ? 0xFF000000u : 0u;
+            const rsx_tile32_op op = argb_as_rgba
+                ? (amask ? RSX_TILE32_COPY_AMASK : RSX_TILE32_COPY)
+                : (amask ? RSX_TILE32_ARGB_TO_RGBA_AMASK : RSX_TILE32_ARGB_TO_RGBA);
+            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h, op, amask);
+            return 1;
+        }
+        if (tl->base_format == 0x95u && tl->fmt == RSX_TEXFMT_R8G8B8A8 &&
+            sbpp == 4u && dbpp == 4u) {
+            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h,
+                                            RSX_TILE32_Y16X16_RGBA8, 0u);
+            return 1;
+        }
+        if (tl->base_format == 0x90u && sbpp == 4u && dbpp == 4u) {
+            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h,
+                                            RSX_TILE32_DEPTH24, 0u);
+            return 1;
+        }
+        if (sbpp == 4u && dbpp == 4u &&
+            (tl->fmt == RSX_TEXFMT_R16G16 || tl->fmt == RSX_TEXFMT_R16G16F)) {
+            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h,
+                                            RSX_TILE32_BSWAP16, 0u);
+            return 1;
+        }
+        if (sbpp == 4u && dbpp == 4u && tl->fmt == RSX_TEXFMT_R32F) {
+            rsx_decode_swizzled_32bit_tiles(d, dst_pitch, src, w, h, l2w, l2h,
+                                            RSX_TILE32_BSWAP32, 0u);
+            return 1;
+        }
+        if (tl->fmt == RSX_TEXFMT_R8 && sbpp == 1u && dbpp == 1u) {
+            rsx_decode_swizzled_r8_tiles(d, dst_pitch, src, w, h, l2w, l2h);
+            return 1;
+        }
+        if (tl->fmt == RSX_TEXFMT_R8G8 && sbpp == 2u && dbpp == 2u) {
+            rsx_decode_swizzled_16bit_tiles(tl, d, dst_pitch, src, w, h, l2w, l2h, 0);
+            return 1;
+        }
+        if (tl->fmt == RSX_TEXFMT_R16 && sbpp == 2u && dbpp == 2u) {
+            rsx_decode_swizzled_16bit_tiles(tl, d, dst_pitch, src, w, h, l2w, l2h, 1);
+            return 1;
+        }
+        if ((tl->base_format == 0x82u || tl->base_format == 0x83u ||
+             tl->base_format == 0x84u || tl->base_format == 0x97u ||
+             tl->base_format == 0x9Du) && sbpp == 2u && dbpp == 4u) {
+            rsx_decode_swizzled_16bit_tiles(tl, d, dst_pitch, src, w, h, l2w, l2h, 2);
+            return 1;
+        }
+        if (tl->fmt == RSX_TEXFMT_R16G16B16A16F && sbpp == 8u && dbpp == 8u) {
+            rsx_decode_swizzled_64bit_bswap16_tiles(d, dst_pitch, src, w, h, l2w, l2h);
+            return 1;
+        }
+        if (tl->fmt == RSX_TEXFMT_R32G32B32A32F && sbpp == 16u && dbpp == 16u) {
+            rsx_decode_swizzled_128bit_bswap32_tiles(d, dst_pitch, src, w, h, l2w, l2h);
+            return 1;
+        }
+    }
+#endif
+
+    return rsx_decode_swizzled_fallback(d, dst_pitch, src, w, h, tl, argb_as_rgba);
 }
 
 void rsx_texture_decode(void* dst, u32 dst_pitch,

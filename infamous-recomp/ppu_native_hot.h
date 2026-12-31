@@ -252,6 +252,10 @@ static inline void pnh_stf32_pair(uint8_t* b, uint32_t a, float lo, float hi) {
     uint32_t u0, u1; memcpy(&u0, &lo, 4); memcpy(&u1, &hi, 4);
     pnh_st64(b, a, ((uint64_t)u0 << 32) | u1);
 }
+static inline void pnh_st_be32x3(uint8_t* b, uint32_t a, uint32_t w0, uint32_t w1, uint32_t w2) {
+    pnh_st64(b, a, ((uint64_t)w0 << 32) | w1);
+    pnh_st32(b, a + 8u, w2);
+}
 static inline void pnh_st32_raw(uint8_t* b, uint32_t a, uint32_t v) {
     uint32_t w = PNH_BSWAP32(v);
     memcpy(b + a, &w, 4);
@@ -2653,19 +2657,14 @@ loc_00116A88:
     r9 = pnh_ld32(vmb, r30 + 0xFFFF8008u);
     r4 = 0;
     r3 = (uint32_t)((uint64_t)((int64_t)(uint64_t)r3 * (int64_t)0x170));
-    r0 = pnh_ld8(vmb, r9 + 0x4880u);
+    r0 = pnh_ld32(vmb, r9 + 0x4880u);
     r3 = r3 + 0x3F0u;
-    const uint32_t r8v = pnh_ld8(vmb, r9 + 0x4883u);
+    const uint32_t r8v = r0 & 0xFFu;
     ctx->gpr[8] = r8v;
-    r11 = pnh_ld8(vmb, r9 + 0x4881u);
+    r11 = (r0 >> 8) & 0xFFu;
     r3 = r31 + r3;
-    r10 = pnh_ld8(vmb, r9 + 0x4882u);
-    pnh_st8(vmb, r1 + 0x70u, (uint8_t)r0);
-    pnh_st8(vmb, r1 + 0x71u, (uint8_t)r11);
-    pnh_st8(vmb, r1 + 0x72u, (uint8_t)r10);
-    pnh_st8(vmb, r1 + 0x73u, (uint8_t)r8v);
-    r0 = ((uint32_t)r0 << 24) | ((uint32_t)r11 << 16) |
-         ((uint32_t)r10 << 8) | r8v;
+    r10 = (r0 >> 16) & 0xFFu;
+    pnh_st32(vmb, r1 + 0x70u, r0);
     r3 = r3;
     r5 = ppc_rldimi(r5, r0, 0, 32);
     ctx->lr = 0x00116AD4u;
@@ -3068,10 +3067,8 @@ static inline int ppu_native_000B0880(ppu_context* ctx) {
     pnh_st64(vmb, r1 + 0xD0u, r28_0);
     pnh_st64(vmb, r1 + 0xD8u, r29_0);
     r27 = r5_0;
-    pnh_st32(vmb, r1 + 0x78u, r0);
-    pnh_st32(vmb, r1 + 0x7Cu, r9);
-    pnh_st32(vmb, r1 + 0x80u, r11);
-    pnh_st32(vmb, r1 + 0x84u, r10);
+    pnh_st64(vmb, r1 + 0x78u, ((uint64_t)r0 << 32) | r9);
+    pnh_st64(vmb, r1 + 0x80u, ((uint64_t)r11 << 32) | r10);
     r21 = r6_0;
     ctx->lr = 0x000B0910u;
     ctx->gpr[1] = r1; ctx->gpr[3] = r3; ctx->gpr[4] = r4; ctx->gpr[9] = r9; ctx->gpr[10] = r10;
@@ -4424,8 +4421,7 @@ loc_00362764:
     r3 = r21;
     r31 = (uint32_t)(r0 + r10);
     pnh_st32(vmb, r28 + 4u, (uint32_t)r9);
-    pnh_st32(vmb, r1 + 0x70u, r20);
-    pnh_st32(vmb, r1 + 0x74u, (uint32_t)r29);
+    pnh_st64(vmb, r1 + 0x70u, ((uint64_t)r20 << 32) | (uint32_t)r29);
     pnh_st32(vmb, r1 + 0x78u, (uint32_t)r26);
     ctx->lr = 0x003627A0u;
     ctx->gpr[0] = r0; ctx->gpr[3] = r3; ctx->gpr[9] = r9; ctx->gpr[10] = r10; ctx->gpr[11] = r11; 
@@ -4434,11 +4430,9 @@ loc_00362764:
     cr = ctx->cr;
     r11 = r31;
     r3 = (uint32_t)ctx->gpr[3]; r0 = r29 + r3;
-    pnh_st32(vmb, r11 + 8u, (uint32_t)r3);
     r9 = r3;
-    pnh_st32(vmb, r11 + 0u, (uint32_t)r3);
+    pnh_st_be32x3(vmb, r11, (uint32_t)r3, (uint32_t)r0, (uint32_t)r3);
     r9 = r26 + r9;
-    pnh_st32(vmb, r11 + 4u, (uint32_t)r0);
     r9 = r9 - 1u;
     r3 = r9 & r24;
     r10 = r3 + r22;
@@ -5683,23 +5677,25 @@ loc_00114CD4:
         r11 = pnh_ld32(vmb, r8 + 0xCu);
         r9 = r11 + 0x10u;
         r11 = r11 + 0x1Cu;
-        { uint32_t tmp = pnh_ld32(vmb, r9 + 0u); float ftmp; memcpy(&ftmp, &tmp, 4); f13 = ftmp; }
-        { uint32_t tmp = pnh_ld32(vmb, r9 + 4u); float ftmp; memcpy(&ftmp, &tmp, 4); f12 = ftmp; }
-        { uint32_t tmp = pnh_ld32(vmb, r9 + 8u); float ftmp; memcpy(&ftmp, &tmp, 4); f0 = ftmp; }
+        { float fa, fb; pnh_ldf32_pair(vmb, r9 + 0u, fa, fb); f13 = fa; f12 = fb;
+          f0 = pnh_ldf32(vmb, r9 + 8u); }
         r9 = 0x80u;
         uint32_t w13a, w12a, w0a;
-        { float ftmp = (float)f13; memcpy(&w13a, &ftmp, 4); pnh_st32(vmb, r1 + 0x90u, w13a); }
-        { float ftmp = (float)f12; memcpy(&w12a, &ftmp, 4); pnh_st32(vmb, r1 + 0x94u, w12a); }
-        { float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4); w0a = tmp; pnh_st32(vmb, r1 + 0x9Cu, tmp); }
-        { float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4); pnh_st32(vmb, r1 + 0x98u, tmp); }
-        { uint32_t tmp = pnh_ld32(vmb, r11 + 0u); float ftmp; memcpy(&ftmp, &tmp, 4); f13 = ftmp; }
-        { uint32_t tmp = pnh_ld32(vmb, r11 + 4u); float ftmp; memcpy(&ftmp, &tmp, 4); f12 = ftmp; }
-        { uint32_t tmp = pnh_ld32(vmb, r11 + 8u); float ftmp; memcpy(&ftmp, &tmp, 4); f0 = ftmp; }
+        {
+            const float f13a = (float)f13, f12a = (float)f12, f0a = (float)f0;
+            pnh_stf32_pair(vmb, r1 + 0x90u, f13a, f12a);
+            pnh_stf32_pair(vmb, r1 + 0x98u, f0a, f0a);
+            memcpy(&w13a, &f13a, 4); memcpy(&w12a, &f12a, 4); memcpy(&w0a, &f0a, 4);
+        }
+        { float fa, fb; pnh_ldf32_pair(vmb, r11 + 0u, fa, fb); f13 = fa; f12 = fb;
+          f0 = pnh_ldf32(vmb, r11 + 8u); }
         uint32_t w0b, w13b, w12b;
-        { float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4); w0b = tmp; pnh_st32(vmb, r1 + 0x8Cu, tmp); }
-        { float ftmp = (float)f13; memcpy(&w13b, &ftmp, 4); pnh_st32(vmb, r1 + 0x80u, w13b); }
-        { float ftmp = (float)f12; memcpy(&w12b, &ftmp, 4); pnh_st32(vmb, r1 + 0x84u, w12b); }
-        { float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4); pnh_st32(vmb, r1 + 0x88u, tmp); }
+        {
+            const float f0b = (float)f0, f13b = (float)f13, f12b = (float)f12;
+            pnh_stf32_pair(vmb, r1 + 0x80u, f13b, f12b);
+            pnh_stf32_pair(vmb, r1 + 0x88u, f0b, f0b);
+            memcpy(&w0b, &f0b, 4); memcpy(&w13b, &f13b, 4); memcpy(&w12b, &f12b, 4);
+        }
         const uint64_t g10 = pnh_ld32(vmb, r8 + 0x14u);
         ctx->gpr[10] = g10;
         if (PNH_LIKELY((r1 & 0xFu) == 0u))
@@ -5773,14 +5769,15 @@ loc_00114CD4:
         r9 = r9;
         v0 = _mm_loadu_si128((const __m128i*)(vmb + (r11 & ~0xFu)));
         v8 = _mm_shuffle_epi32(v0, 0x00);
-        { uint32_t tmp = pnh_ld32(vmb, r9 + 0u); float ftmp; memcpy(&ftmp, &tmp, 4); f13 = ftmp; }
-        { uint32_t tmp = pnh_ld32(vmb, r9 + 4u); float ftmp; memcpy(&ftmp, &tmp, 4); f12 = ftmp; }
-        { uint32_t tmp = pnh_ld32(vmb, r9 + 8u); float ftmp; memcpy(&ftmp, &tmp, 4); f0 = ftmp; }
+        { float fa, fb; pnh_ldf32_pair(vmb, r9 + 0u, fa, fb); f13 = fa; f12 = fb;
+          f0 = pnh_ldf32(vmb, r9 + 8u); }
         uint32_t w0c, w13c, w12c;
-        { float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4); w0c = tmp; pnh_st32(vmb, r1 + 0x7Cu, tmp); }
-        { float ftmp = (float)f13; memcpy(&w13c, &ftmp, 4); pnh_st32(vmb, r1 + 0x70u, w13c); }
-        { float ftmp = (float)f12; memcpy(&w12c, &ftmp, 4); pnh_st32(vmb, r1 + 0x74u, w12c); }
-        { float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4); pnh_st32(vmb, r1 + 0x78u, tmp); }
+        {
+            const float f0c = (float)f0, f13c = (float)f13, f12c = (float)f12;
+            pnh_stf32_pair(vmb, r1 + 0x70u, f13c, f12c);
+            pnh_stf32_pair(vmb, r1 + 0x78u, f0c, f0c);
+            memcpy(&w0c, &f0c, 4); memcpy(&w13c, &f13c, 4); memcpy(&w12c, &f12c, 4);
+        }
         if (PNH_LIKELY((r1 & 0xFu) == 0u))
             v0 = _mm_setr_epi32((int)PNH_BSWAP32(w13c), (int)PNH_BSWAP32(w12c),
                                 (int)PNH_BSWAP32(w0c),  (int)PNH_BSWAP32(w0c));
@@ -6202,99 +6199,68 @@ static inline int ppu_native_002235C0(ppu_context* ctx) {
     ps3_indirect_call(ctx);
     DRAIN_TRAMPOLINE(ctx);
     r2 = 0x0078BFC0u;
-    r9 = pnh_ld32(vmb, r1 + 0x74u);
     r8 = 0x90u;
-    r0 = ppc_rlwinm(r9, 2, 0, 29);
-    r11 = ppc_rlwinm(r9, 4, 0, 27);
-    r9 = r9 + 1u;
-    r11 = r11 - r0;
-    r0 = 0x140u;
-    r3 = (uint32_t)ctx->gpr[3];
-    r11 = r3 + r11;
-    pnh_st32(vmb, r1 + 0x74u, r9);
-    cr = ctx->cr;
-    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r24, 0);
-    r28 = r3;
-    pnh_st32(vmb, r11 + 0u, r0);
-    pnh_st32(vmb, r11 + 8u, r31);
-    r10 = pnh_ld32(vmb, r1 + 0x74u);
-    pnh_st32(vmb, r11 + 4u, r27);
-    r0 = ppc_rlwinm(r10, 2, 0, 29);
-    r9 = ppc_rlwinm(r10, 4, 0, 27);
-    r10 = r10 + 1u;
-    r9 = r9 - r0;
-    pnh_st32(vmb, r1 + 0x74u, r10);
-    r9 = r3 + r9;
-    pnh_st32(vmb, r9 + 8u, r31);
-    pnh_st32(vmb, r9 + 0u, r8);
-    r10 = pnh_ld32(vmb, r1 + 0x74u);
-    pnh_st32(vmb, r9 + 4u, r25);
-    r0 = ppc_rlwinm(r10, 2, 0, 29);
-    r11 = ppc_rlwinm(r10, 4, 0, 27);
-    r10 = r10 + 1u;
-    r11 = r11 - r0;
-    r0 = 0xC0u;
-    r11 = r3 + r11;
-    pnh_st32(vmb, r1 + 0x74u, r10);
-    pnh_st32(vmb, r11 + 0u, r0);
-    pnh_st32(vmb, r11 + 8u, r31);
-    r10 = pnh_ld32(vmb, r1 + 0x74u);
-    pnh_st32(vmb, r11 + 4u, r26);
-    r0 = ppc_rlwinm(r10, 2, 0, 29);
-    r9 = ppc_rlwinm(r10, 4, 0, 27);
-    r11 = 0xA0u;
-    r9 = r9 - r0;
-    r10 = r10 + 1u;
-    r9 = r3 + r9;
-    r0 = 3;
-    pnh_st32(vmb, r1 + 0x74u, r10);
-    pnh_st32(vmb, r9 + 4u, r18);
-    pnh_st32(vmb, r9 + 8u, r0);
-    pnh_st32(vmb, r9 + 0u, r11);
-    if ((cr & 2u) != 0u) goto loc_002237C8;
-    r11 = pnh_ld32(vmb, r1 + 0x74u);
-    r0 = ppc_rlwinm(r11, 2, 0, 29);
-    r9 = ppc_rlwinm(r11, 4, 0, 27);
-    r11 = r11 + 1u;
-    r9 = r9 - r0;
-    r0 = 0x2400u;
-    r9 = r3 + r9;
-    pnh_st32(vmb, r1 + 0x74u, r11);
-    pnh_st32(vmb, r9 + 4u, r24);
-    pnh_st32(vmb, r9 + 0u, r0);
-    pnh_st32(vmb, r9 + 8u, r31);
+    uint32_t pkt_count = pnh_ld32(vmb, r1 + 0x74u);
+    {
+        r9 = pkt_count;
+        r3 = (uint32_t)ctx->gpr[3];
+        r28 = r3;
+        const uint32_t slot = r28 + pkt_count * 12u;
+        r11 = slot;
+        pkt_count++;
+        cr = ctx->cr;
+        cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r24, 0);
+        pnh_st_be32x3(vmb, slot, 0x140u, r27, r31);
+        r10 = pkt_count;
+    }
+    {
+        const uint32_t slot = r28 + pkt_count * 12u;
+        pkt_count++;
+        r9 = slot;
+        pnh_st_be32x3(vmb, slot, r8, r25, r31);
+    }
+    {
+        const uint32_t slot = r28 + pkt_count * 12u;
+        pkt_count++;
+        r11 = slot;
+        pnh_st_be32x3(vmb, slot, 0xC0u, r26, r31);
+    }
+    {
+        const uint32_t slot = r28 + pkt_count * 12u;
+        pkt_count++;
+        r9 = slot;
+        pnh_st_be32x3(vmb, slot, 0xA0u, r18, 3u);
+    }
+    if ((cr & 2u) == 0u) {
+        const uint32_t slot = r28 + pkt_count * 12u;
+        pkt_count++;
+        r9 = slot;
+        pnh_st_be32x3(vmb, slot, 0x2400u, r24, r31);
+    }
 
 loc_002237C8:
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r23, 0);
     if ((cr & 2u) != 0u) goto loc_002237FC;
-    r9 = pnh_ld32(vmb, r1 + 0x74u);
-    r11 = ppc_rlwinm(r9, 4, 0, 27);
-    r0 = ppc_rlwinm(r9, 2, 0, 29);
-    r9 = r9 + 1u;
-    r11 = r11 - r0;
-    pnh_st32(vmb, r1 + 0x74u, r9);
-    r11 = r28 + r11;
-    pnh_st32(vmb, r11 + 4u, r22);
-    pnh_st32(vmb, r11 + 0u, r8);
-    pnh_st32(vmb, r11 + 8u, r31);
+    {
+        const uint32_t slot = r28 + pkt_count * 12u;
+        pkt_count++;
+        r11 = slot;
+        pnh_st_be32x3(vmb, slot, r8, r22, r31);
+    }
 
 loc_002237FC:
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r21, 0);
     if ((cr & 2u) != 0u) goto loc_00223840;
-    r11 = pnh_ld32(vmb, r1 + 0x74u);
-    r8 = pnh_ld16(vmb, r25 + 0x84u);
-    r0 = ppc_rlwinm(r11, 2, 0, 29);
-    r9 = ppc_rlwinm(r11, 4, 0, 27);
-    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r8, 0);
-    r9 = r9 - r0;
-    r11 = r11 + 1u;
-    r9 = r28 + r9;
-    r0 = 0xD0u;
-    pnh_st32(vmb, r1 + 0x74u, r11);
-    pnh_st32(vmb, r9 + 4u, r20);
-    pnh_st32(vmb, r9 + 0u, r0);
-    pnh_st32(vmb, r9 + 8u, r31);
-    if ((cr & 2u) == 0u) goto loc_002239D8;
+    {
+        r8 = pnh_ld16(vmb, r25 + 0x84u);
+        cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r8, 0);
+        const uint32_t slot = r28 + pkt_count * 12u;
+        pkt_count++;
+        r9 = slot;
+        r11 = pkt_count;
+        pnh_st_be32x3(vmb, slot, 0xD0u, r20, r31);
+        if ((cr & 2u) == 0u) goto loc_002239D8;
+    }
 
 loc_00223840:
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r16, 0);
@@ -6304,71 +6270,54 @@ loc_00223840:
     r7 = 0x30u;
 
 loc_00223858:
-    r11 = pnh_ld32(vmb, r1 + 0x74u);
-    r10 = r8;
-    r9 = ppc_rlwinm(r11, 4, 0, 27);
-    r0 = ppc_rlwinm(r11, 2, 0, 29);
-    r11 = r11 + 1u;
-    r9 = r9 - r0;
-    pnh_st32(vmb, r1 + 0x74u, r11);
-    r9 = r28 + r9;
-    pnh_st32(vmb, r9 + 4u, r8);
-    r8 = pnh_ld32(vmb, r10 + 0x2Cu);
-    pnh_st32(vmb, r9 + 8u, r6);
-    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r8, 0);
-    pnh_st32(vmb, r9 + 0u, r7);
-    if ((cr & 2u) == 0u) goto loc_00223858;
+    {
+        const uint32_t slot = r28 + pkt_count * 12u;
+        pkt_count++;
+        r11 = pkt_count;
+        r9 = slot;
+        r10 = r8;
+        pnh_st_be32x3(vmb, slot, r7, r8, r6);
+        r8 = pnh_ld32(vmb, r10 + 0x2Cu);
+        cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r8, 0);
+        if ((cr & 2u) == 0u) goto loc_00223858;
+    }
 
 loc_00223894:
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r15, 0);
     if ((cr & 2u) != 0u) goto loc_002238D4;
-    r11 = pnh_ld32(vmb, r1 + 0x74u);
-    r10 = pnh_ld32(vmb, r18 + 0x88u);
-    r0 = ppc_rlwinm(r11, 2, 0, 29);
-    r9 = ppc_rlwinm(r11, 4, 0, 27);
-    r10 = ppc_rlwinm(r10, 5, 0, 26);
-    r9 = r9 - r0;
-    r11 = r11 + 1u;
-    r9 = r28 + r9;
-    r0 = 1;
-    pnh_st32(vmb, r1 + 0x74u, r11);
-    pnh_st32(vmb, r9 + 4u, r15);
-    pnh_st32(vmb, r9 + 8u, r0);
-    pnh_st32(vmb, r9 + 0u, r10);
+    {
+        const uint32_t slot = r28 + pkt_count * 12u;
+        pkt_count++;
+        r9 = slot;
+        r11 = pkt_count;
+        r10 = pnh_ld32(vmb, r18 + 0x88u);
+        r10 = ppc_rlwinm(r10, 5, 0, 26);
+        pnh_st_be32x3(vmb, slot, r10, r15, 1u);
+    }
 
 loc_002238D4:
-    r9 = pnh_ld32(vmb, r1 + 0x74u);
     r6 = 0;
     r4 = pnh_ld32(vmb, r30 - 0x7FECu);
     r7 = r28;
-    r0 = ppc_rlwinm(r9, 2, 0, 29);
-    r10 = ppc_rlwinm(r9, 4, 0, 27);
-    r9 = r9 + 1u;
-    r10 = r10 - r0;
-    r0 = 3;
-    r10 = r28 + r10;
-    pnh_st32(vmb, r1 + 0x74u, r9);
-    ctx->gpr[5] = 0;
     r8 = 0xFFFFFFFFu;
     r3 = r17;
+    ctx->gpr[5] = 0;
     pnh_st32(vmb, r1 + 0x70u, r28);
-    pnh_st32(vmb, r10 + 8u, r0);
-    pnh_st32(vmb, r10 + 0u, r6);
-    r9 = pnh_ld32(vmb, r1 + 0x74u);
-    r0 = ppc_rlwinm(r9, 2, 0, 29);
-    r11 = ppc_rlwinm(r9, 4, 0, 27);
-    r9 = r9 + 1u;
-    r11 = r11 - r0;
-    r0 = pnh_ld32(vmb, r1 + 0x1CCu);
-    pnh_st32(vmb, r1 + 0x74u, r9);
-    r11 = r28 + r11;
-    pnh_st32(vmb, r10 + 4u, r0);
-    r0 = 2;
-    r9 = 0x3F70u;
-    pnh_st32(vmb, r11 + 8u, r0);
-    pnh_st32(vmb, r11 + 0u, r9);
-    pnh_st32(vmb, r11 + 4u, r6);
-    r6 = pnh_ld32(vmb, r1 + 0x74u);
+    {
+        const uint32_t slotA = r28 + pkt_count * 12u;
+        pkt_count++;
+        r10 = slotA;
+        r0 = pnh_ld32(vmb, r1 + 0x1CCu);
+        pnh_st_be32x3(vmb, slotA, 0u, r0, 3u);
+        const uint32_t slotB = r28 + pkt_count * 12u;
+        pkt_count++;
+        r11 = slotB;
+        r9 = 0x3F70u;
+        r0 = 2u;
+        pnh_st_be32x3(vmb, slotB, r9, 0u, r0);
+    }
+    pnh_st32(vmb, r1 + 0x74u, pkt_count);
+    r6 = pkt_count;
     ctx->lr = 0x00223964u;
     ctx->gpr[2] = r2;
     ctx->gpr[3] = r3;
@@ -6395,35 +6344,28 @@ loc_002238D4:
     return 1;
 
 loc_002239D8:
-    r9 = pnh_ld32(vmb, r1 + 0x74u);
     r8 = ppc_rlwinm(r8, 4, 0, 27);
-    r0 = ppc_rlwinm(r9, 2, 0, 29);
-    r11 = ppc_rlwinm(r9, 4, 0, 27);
-    r9 = r9 + 1u;
-    r11 = r11 - r0;
-    r0 = pnh_ld16(vmb, r25 + 0x86u);
-    pnh_st32(vmb, r1 + 0x74u, r9);
-    r11 = r28 + r11;
-    r10 = ppc_rlwinm(r0, 4, 0, 27);
-    r0 = ppc_rlwinm(r0, 2, 0, 29);
-    r10 = r10 - r0;
-    pnh_st32(vmb, r11 + 0u, r8);
-    pnh_st32(vmb, r11 + 8u, r31);
-    r8 = pnh_ld32(vmb, r1 + 0x74u);
-    r10 = r10 + 0xFu;
-    r0 = ppc_rlwinm(r8, 2, 0, 29);
-    r9 = ppc_rlwinm(r8, 4, 0, 27);
-    r10 = ppc_rlwinm(r10, 0, 0, 27);
-    r9 = r9 - r0;
-    r0 = pnh_ld32(vmb, r1 + 0x1A4u);
-    r8 = r8 + 1u;
-    r9 = r28 + r9;
-    pnh_st32(vmb, r11 + 4u, r0);
-    r0 = pnh_ld32(vmb, r1 + 0x1ACu);
-    pnh_st32(vmb, r1 + 0x74u, r8);
-    pnh_st32(vmb, r9 + 4u, r0);
-    pnh_st32(vmb, r9 + 8u, r31);
-    pnh_st32(vmb, r9 + 0u, r10);
+    {
+        const uint32_t slot1 = r28 + pkt_count * 12u;
+        pkt_count++;
+        r11 = slot1;
+        const uint32_t v1 = pnh_ld32(vmb, r1 + 0x1A4u);
+        pnh_st_be32x3(vmb, slot1, r8, v1, r31);
+        r0 = pnh_ld16(vmb, r25 + 0x86u);
+        r10 = ppc_rlwinm(r0, 4, 0, 27);
+        r0 = ppc_rlwinm(r0, 2, 0, 29);
+        r10 = r10 - r0;
+        r10 = r10 + 0xFu;
+        r10 = ppc_rlwinm(r10, 0, 0, 27);
+        const uint32_t slot2 = r28 + pkt_count * 12u;
+        pkt_count++;
+        r9 = slot2;
+        r0 = pnh_ld32(vmb, r1 + 0x1ACu);
+        pnh_st32(vmb, slot2 + 4u, r0);
+        pnh_st32(vmb, slot2 + 8u, r31);
+        pnh_st32(vmb, slot2 + 0u, r10);
+    }
+    r8 = pkt_count;
     goto loc_00223840;
 }
 
@@ -7226,8 +7168,9 @@ loc_003D616C:
 
 loc_003D61A0:
     {
-        const uint32_t word1 = pnh_ld16(vmb, (uint32_t)(r31 + 2u));
-        const uint32_t key   = pnh_ld16(vmb, (uint32_t)(r31 + 0u));
+        const uint32_t keyword = pnh_ld32(vmb, (uint32_t)r31);
+        const uint32_t word1 = keyword & 0xFFFFu;
+        const uint32_t key   = keyword >> 16;
         const uint32_t dst   = (uint32_t)r4;
         r11 = word1;
         r8 = dst;
@@ -7235,14 +7178,13 @@ loc_003D61A0:
         r5 = dst + 0x84u;
         r9 = (uint64_t)((((key << 2) + 0x1740u) & 0xFFFFFFFFu) | (4u << 16));
         const uint32_t mbit = (key & 0x20u) ? 0u : (1u << (key & 0x1Fu));
-        pnh_st32(vmb, dst + 4u, word1);
-        pnh_st32(vmb, dst + 0u, (uint32_t)r9);
+        pnh_st64(vmb, dst, ((uint64_t)(uint32_t)r9 << 32) | word1);
         r3 |= (uint64_t)(int64_t)(int32_t)mbit;
         r4 += 8u;
-        pnh_st32(vmb, (uint32_t)(r29 + 8u), (uint32_t)r4);
         r31 += 4u;
         ctr_l--;
         if (ctr_l != 0u) goto loc_003D61A0;
+        pnh_st32(vmb, (uint32_t)(r29 + 8u), (uint32_t)r4);
     }
     ctx->ctr = 0u;
 
@@ -7256,16 +7198,18 @@ loc_003D6204:
     cr = (cr & ~0xFu) | ((r3 & 0x8000u) ? 4u : 2u);
     {
         uint32_t bits = ~(uint32_t)r3 & 0xFFFFu;
-        while (bits != 0u) {
-            const uint32_t bit = (uint32_t)__builtin_ctz(bits);
-            bits &= bits - 1u;
-            const uint32_t word0 = ((0x1740u + (bit << 2)) | (4u << 16));
-            r9 = pnh_ld32(vmb, (uint32_t)(r29 + 8u));
-            r11 = (uint32_t)r9;
-            r9 = r9 + 8u;
-            pnh_st32(vmb, (uint32_t)(r29 + 8u), (uint32_t)r9);
-            pnh_st32(vmb, (uint32_t)(r11 + 0u), word0);
-            pnh_st32(vmb, (uint32_t)(r11 + 4u), (uint32_t)r7);
+        if (bits != 0u) {
+            uint32_t dst = pnh_ld32(vmb, (uint32_t)(r29 + 8u));
+            do {
+                const uint32_t bit = (uint32_t)__builtin_ctz(bits);
+                bits &= bits - 1u;
+                const uint32_t word0 = ((0x1740u + (bit << 2)) | (4u << 16));
+                r11 = dst;
+                dst += 8u;
+                r9 = dst;
+                pnh_st64(vmb, r11, ((uint64_t)word0 << 32) | (uint32_t)r7);
+            } while (bits != 0u);
+            pnh_st32(vmb, (uint32_t)(r29 + 8u), dst);
         }
     }
     ctr_l = 0;
@@ -8493,8 +8437,7 @@ static inline int ppu_native_000DB480(ppu_context* ctx) {
                 pnh_prefetch_t0(vmb + cur);
             continue;
         }
-        pnh_st32(vmb, (uint32_t)(r1 + 0x70u), (uint32_t)r9);
-        pnh_st32(vmb, (uint32_t)(r1 + 0x74u), g10);
+        pnh_st64(vmb, (uint32_t)(r1 + 0x70u), ((uint64_t)r9 << 32) | g10);
         ctx->lr = 0x000DB4E4u;
         ctx->gpr[0] = r0; ctx->gpr[1] = r1; ctx->gpr[3] = r8; ctx->gpr[11] = r11; ctx->gpr[30] = r30; ctx->cr = cr;
         func_00488EB8(ctx);
@@ -8506,8 +8449,7 @@ static inline int ppu_native_000DB480(ppu_context* ctx) {
         return 1;
     }
 loc_000DB504:
-    pnh_st32(vmb, (uint32_t)(r1 + 0x70u), (uint32_t)r9);
-    pnh_st32(vmb, (uint32_t)(r1 + 0x74u), g10);
+    pnh_st64(vmb, (uint32_t)(r1 + 0x70u), ((uint64_t)r9 << 32) | g10);
     ctx->lr = 0x000DB518u;
     ctx->gpr[0] = r0; ctx->gpr[1] = r1; ctx->gpr[3] = r8; ctx->gpr[11] = r11; ctx->gpr[30] = r30; ctx->cr = cr;
     func_00488EB8(ctx);
@@ -9724,6 +9666,16 @@ loc_0025CDA8:
         r11 = r11 + 1u;
         ctr_l = (uint32_t)r11;
         ctx->ctr = ctr_l;
+        const uint32_t vtx_w0 = PNH_BSWAP32((uint32_t)r4);
+        const uint32_t vtx_w1 = PNH_BSWAP32((uint32_t)r5);
+        const uint32_t vtx_w2 = PNH_BSWAP32(g12);
+        const uint32_t vtx_w3 = PNH_BSWAP32((uint32_t)r7);
+#if PNH_USE_SSE41
+        const __m128i vtx_vec = _mm_setr_epi32(
+            (int)vtx_w0, (int)vtx_w1, (int)vtx_w2, (int)vtx_w3);
+#else
+        const uint32_t vtx_w[4] = { vtx_w0, vtx_w1, vtx_w2, vtx_w3 };
+#endif
         do {
             r9 = (uint32_t)r6;
             r6 = r6 + 2u;
@@ -9735,15 +9687,9 @@ loc_0025CDA8:
 #if PNH_HAS_V243A
             if (PNH_LIKELY(pnh_st_range_ok(vtx_ea, vtx_ea + 15u))) {
 #if PNH_USE_SSE41
-                const __m128i v = pnh_bswap128(_mm_setr_epi32(
-                    (int)(uint32_t)r4, (int)(uint32_t)r5, (int)g12, (int)(uint32_t)r7));
-                _mm_storeu_si128((__m128i*)(void*)(vmb + vtx_ea), v);
+                _mm_storeu_si128((__m128i*)(void*)(vmb + vtx_ea), vtx_vec);
 #else
-                const uint32_t w[4] = {
-                    PNH_BSWAP32((uint32_t)r4), PNH_BSWAP32((uint32_t)r5),
-                    PNH_BSWAP32(g12), PNH_BSWAP32((uint32_t)r7)
-                };
-                memcpy(vmb + vtx_ea, w, 16);
+                memcpy(vmb + vtx_ea, vtx_w, 16);
 #endif
             } else {
                 pnh_st32(vmb, vtx_ea + 0xCu, (uint32_t)r7);
@@ -9752,6 +9698,7 @@ loc_0025CDA8:
                 pnh_st32(vmb, vtx_ea + 8u, g12);
             }
 #else
+            (void)vtx_w0; (void)vtx_w1; (void)vtx_w2; (void)vtx_w3;
             pnh_st32(vmb, vtx_ea + 0xCu, (uint32_t)r7);
             pnh_st32(vmb, vtx_ea + 0u, (uint32_t)r4);
             pnh_st32(vmb, vtx_ea + 4u, (uint32_t)r5);
@@ -10580,34 +10527,17 @@ loc_00222150:
     r11 = (uint64_t)(uint32_t)r11;
     r3 = r20;
     {
-        uint32_t tmp = pnh_ld32(vmb, (uint32_t)(r9 + 0x0));
-        float ftmp; memcpy(&ftmp, &tmp, 4); f13 = (double)ftmp;
+        float fa, fb;
+        pnh_ldf32_pair(vmb, (uint32_t)(r9 + 0x0), fa, fb);
+        f13 = (double)fa; f12 = (double)fb;
+        f0 = (double)pnh_ldf32(vmb, (uint32_t)(r9 + 0x8));
     }
     r4 = (uint64_t)(uint32_t)r16;
-    {
-        uint32_t tmp = pnh_ld32(vmb, (uint32_t)(r9 + 0x4));
-        float ftmp; memcpy(&ftmp, &tmp, 4); f12 = (double)ftmp;
-    }
-    {
-        uint32_t tmp = pnh_ld32(vmb, (uint32_t)(r9 + 0x8));
-        float ftmp; memcpy(&ftmp, &tmp, 4); f0 = (double)ftmp;
-    }
     r9 = 0xC0;
     {
-        float ftmp = (float)f13; uint32_t tmp; memcpy(&tmp, &ftmp, 4);
-        pnh_st32(vmb, (uint32_t)(r1 + 0x90), tmp);
-    }
-    {
-        float ftmp = (float)f12; uint32_t tmp; memcpy(&tmp, &ftmp, 4);
-        pnh_st32(vmb, (uint32_t)(r1 + 0x94), tmp);
-    }
-    {
-        float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4);
-        pnh_st32(vmb, (uint32_t)(r1 + 0x9C), tmp);
-    }
-    {
-        float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4);
-        pnh_st32(vmb, (uint32_t)(r1 + 0x98), tmp);
+        const float f13a = (float)f13, f12a = (float)f12, f0a = (float)f0;
+        pnh_stf32_pair(vmb, (uint32_t)(r1 + 0x90), f13a, f12a);
+        pnh_stf32_pair(vmb, (uint32_t)(r1 + 0x98), f0a, f0a);
     }
     {
         const uint64_t ea = (r1 + r0) & ~0xFULL;
@@ -10619,32 +10549,15 @@ loc_00222150:
         pnh_raw16_stvx(vmb, (uint32_t)ea, v0);
     }
     {
-        uint32_t tmp = pnh_ld32(vmb, (uint32_t)(r11 + 0x0));
-        float ftmp; memcpy(&ftmp, &tmp, 4); f13 = (double)ftmp;
+        float fa, fb;
+        pnh_ldf32_pair(vmb, (uint32_t)(r11 + 0x0), fa, fb);
+        f13 = (double)fa; f12 = (double)fb;
+        f0 = (double)pnh_ldf32(vmb, (uint32_t)(r11 + 0x8));
     }
     {
-        uint32_t tmp = pnh_ld32(vmb, (uint32_t)(r11 + 0x4));
-        float ftmp; memcpy(&ftmp, &tmp, 4); f12 = (double)ftmp;
-    }
-    {
-        uint32_t tmp = pnh_ld32(vmb, (uint32_t)(r11 + 0x8));
-        float ftmp; memcpy(&ftmp, &tmp, 4); f0 = (double)ftmp;
-    }
-    {
-        float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4);
-        pnh_st32(vmb, (uint32_t)(r1 + 0x8C), tmp);
-    }
-    {
-        float ftmp = (float)f13; uint32_t tmp; memcpy(&tmp, &ftmp, 4);
-        pnh_st32(vmb, (uint32_t)(r1 + 0x80), tmp);
-    }
-    {
-        float ftmp = (float)f12; uint32_t tmp; memcpy(&tmp, &ftmp, 4);
-        pnh_st32(vmb, (uint32_t)(r1 + 0x84), tmp);
-    }
-    {
-        float ftmp = (float)f0; uint32_t tmp; memcpy(&tmp, &ftmp, 4);
-        pnh_st32(vmb, (uint32_t)(r1 + 0x88), tmp);
+        const float f0b = (float)f0, f13b = (float)f13, f12b = (float)f12;
+        pnh_stf32_pair(vmb, (uint32_t)(r1 + 0x80), f13b, f12b);
+        pnh_stf32_pair(vmb, (uint32_t)(r1 + 0x88), f0b, f0b);
     }
     {
         const uint64_t ea = (r1 + r0) & ~0xFULL;

@@ -102,25 +102,10 @@ static void vdec_store_be(u32 ea, const u8* be, size_t nbytes)
     }
 }
 
-static void vdec_store_words(u32 ea, const u32* words, u32 nwords)
+static inline void vdec_put_be32(u8* be, size_t off, u32 v)
 {
-    u8 be[64u * 4u];
-    if (nwords > 64u) {
-        for (u32 done = 0; done < nwords; done += 64u) {
-            const u32 chunk = (nwords - done > 64u) ? 64u : (nwords - done);
-            for (u32 i = 0; i < chunk; i++) {
-                u32 w = ps3_bswap32(words[done + i]);
-                memcpy(be + (size_t)i * 4u, &w, 4);
-            }
-            vdec_store_be(ea + done * 4u, be, (size_t)chunk * 4u);
-        }
-        return;
-    }
-    for (u32 i = 0; i < nwords; i++) {
-        u32 w = ps3_bswap32(words[i]);
-        memcpy(be + (size_t)i * 4u, &w, 4);
-    }
-    vdec_store_be(ea, be, (size_t)nwords * 4u);
+    const u32 w = ps3_bswap32(v);
+    memcpy(be + off, &w, 4);
 }
 
 /* Deliver a vdec message to the guest callback (handle, msgType, msgData,
@@ -311,25 +296,25 @@ static void vdec_write_item(CellVdecHandle handle)
     const VdecSlot* v = &s_vdec[handle];
     const CellVdecPicItem* p = &v->lastPic;
     const u32 it = VDEC_ITEM_EA(handle), info = VDEC_INFO_EA(handle);
-    u32 words[64];
-    memset(words, 0, sizeof(words));
-    words[0]  = v->codecType;                          /* +0x00 */
-    words[1]  = p->startAddr;                          /* +0x04 */
-    words[2]  = p->size;                               /* +0x08 */
-    words[3]  = 0x01000000u;                           /* +0x0C u8 auNum = 1 */
-    words[4]  = (u32)(p->pts >> 32);                   /* +0x10 auPts[0] */
-    words[5]  = (u32)p->pts;                           /* +0x14 */
-    words[6]  = 0xFFFFFFFFu;                           /* +0x18 auPts[1] */
-    words[7]  = 0xFFFFFFFFu;                           /* +0x1C */
-    words[8]  = (u32)(p->dts >> 32);                   /* +0x20 auDts[0] */
-    words[9]  = (u32)p->dts;                           /* +0x24 */
-    words[10] = 0xFFFFFFFFu;                           /* +0x28 */
-    words[11] = 0xFFFFFFFFu;                           /* +0x2C */
-    words[12] = (u32)(p->userData >> 32);              /* +0x30 auUserData[0] */
-    words[13] = (u32)p->userData;                      /* +0x34 */
-    words[18] = info;                                  /* +0x48 picInfo */
-    words[32] = ((u32)p->width << 16) | (u32)p->height;/* +0x80 info block */
-    vdec_store_words(it, words, 64u);
+    u8 be[0x100];
+    memset(be, 0, sizeof(be));
+    vdec_put_be32(be, 0x00, v->codecType);
+    vdec_put_be32(be, 0x04, p->startAddr);
+    vdec_put_be32(be, 0x08, p->size);
+    vdec_put_be32(be, 0x0C, 0x01000000u);              /* u8 auNum = 1 */
+    vdec_put_be32(be, 0x10, (u32)(p->pts >> 32));      /* auPts[0] */
+    vdec_put_be32(be, 0x14, (u32)p->pts);
+    vdec_put_be32(be, 0x18, 0xFFFFFFFFu);              /* auPts[1] */
+    vdec_put_be32(be, 0x1C, 0xFFFFFFFFu);
+    vdec_put_be32(be, 0x20, (u32)(p->dts >> 32));      /* auDts[0] */
+    vdec_put_be32(be, 0x24, (u32)p->dts);
+    vdec_put_be32(be, 0x28, 0xFFFFFFFFu);
+    vdec_put_be32(be, 0x2C, 0xFFFFFFFFu);
+    vdec_put_be32(be, 0x30, (u32)(p->userData >> 32)); /* auUserData[0] */
+    vdec_put_be32(be, 0x34, (u32)p->userData);
+    vdec_put_be32(be, 0x48, info);                     /* picInfo */
+    vdec_put_be32(be, 0x80, ((u32)p->width << 16) | (u32)p->height);
+    vdec_store_be(it, be, sizeof(be));
 }
 
 /* cellVdecGetPicItem(handle, &item): the NEXT picture's item, without
@@ -379,26 +364,27 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
         if (pattern == 0) {
             memset(row_words, 0, rowlen);
         } else {
-            for (u32 x = 0; x < w; x++) row_words[x] = pattern;
+            const u32 be_pattern = ps3_bswap32(pattern);
+            for (u32 x = 0; x < w; x++) row_words[x] = be_pattern;
         }
-        for (u32 x = 0; x < w; x++) row_words[x] = ps3_bswap32(row_words[x]);
         store_bytes = rowlen;
         break; }
     case 2: {                                          /* UYVY: U Y V Y */
         rowlen = w * 2u;
         const u32 nwords = rowlen >> 2;
-        for (u32 x = 0; x < nwords; x++) row_words[x] = ps3_bswap32(0x10801080u);
+        const u32 be_pattern = ps3_bswap32(0x10801080u);
+        for (u32 x = 0; x < nwords; x++) row_words[x] = be_pattern;
         store_bytes = (size_t)nwords * 4u;
         break; }
     default: {                                         /* YUV420 planar */
         const u32 lwords = w >> 2;
-        for (u32 i = 0; i < lwords; i++) row_words[i] = ps3_bswap32(0x10101010u);
         const size_t luma_bytes = (size_t)lwords * 4u;
+        memset(row_words, 0x10, luma_bytes);
         for (u32 y = 0; y < h; y++)
             vdec_store_be(dst + (u64)y * w, row, luma_bytes);
         const u32 cwords = (w / 2u) >> 2;
-        for (u32 i = 0; i < cwords; i++) row_words[i] = ps3_bswap32(0x80808080u);
         const size_t chroma_bytes = (size_t)cwords * 4u;
+        memset(row_words, 0x80, chroma_bytes);
         const u32 c = dst + w * h;
         for (u32 y = 0; y < h; y++)
             vdec_store_be(c + (u64)y * (w / 2u), row, chroma_bytes);

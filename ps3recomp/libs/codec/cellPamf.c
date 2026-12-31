@@ -99,18 +99,20 @@ static inline u16 be16(const void* p)
 /* ---------------------------------------------------------------------------
  * Raw-type to SDK-type conversion (table replaces the per-descriptor switch)
  * -----------------------------------------------------------------------*/
+static const s8 s_pamf_raw_type_map[PAMF_RAW_TYPE_USERDATA + 1] = {
+    -1,
+    CELL_PAMF_STREAM_TYPE_AVC,
+    CELL_PAMF_STREAM_TYPE_M2V,
+    CELL_PAMF_STREAM_TYPE_ATRAC3PLUS,
+    CELL_PAMF_STREAM_TYPE_AC3,
+    CELL_PAMF_STREAM_TYPE_PAMF_LPCM,
+    CELL_PAMF_STREAM_TYPE_USER_DATA,
+};
+
 static inline s32 raw_type_to_sdk(u8 rawType)
 {
-    static const s8 map[PAMF_RAW_TYPE_USERDATA + 1] = {
-        -1,
-        CELL_PAMF_STREAM_TYPE_AVC,
-        CELL_PAMF_STREAM_TYPE_M2V,
-        CELL_PAMF_STREAM_TYPE_ATRAC3PLUS,
-        CELL_PAMF_STREAM_TYPE_AC3,
-        CELL_PAMF_STREAM_TYPE_PAMF_LPCM,
-        CELL_PAMF_STREAM_TYPE_USER_DATA,
-    };
-    return rawType <= PAMF_RAW_TYPE_USERDATA ? (s32)map[rawType] : -1;
+    return rawType <= PAMF_RAW_TYPE_USERDATA
+         ? (s32)s_pamf_raw_type_map[rawType] : -1;
 }
 
 /* ---------------------------------------------------------------------------
@@ -129,17 +131,42 @@ static inline s32 raw_type_to_sdk(u8 rawType)
  * -----------------------------------------------------------------------*/
 #define PAMF_MAX_READERS 8
 static struct { u32 ea; int in_use; CellPamfReader r; } s_readers[PAMF_MAX_READERS];
+static int s_last_reader = -1;
+
+static inline int pamf_last_reader_get(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&s_last_reader, __ATOMIC_RELAXED);
+#else
+    return s_last_reader;
+#endif
+}
+
+static inline void pamf_last_reader_set(int idx)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&s_last_reader, idx, __ATOMIC_RELAXED);
+#else
+    s_last_reader = idx;
+#endif
+}
 
 static CellPamfReader* pamf_host(CellPamfReader* guest_ea)
 {
     u32 ea = (u32)(uintptr_t)guest_ea;
     if (!ea)
         return NULL;
+    const int last = pamf_last_reader_get();
+    if ((unsigned)last < PAMF_MAX_READERS &&
+        s_readers[last].in_use && s_readers[last].ea == ea)
+        return &s_readers[last].r;
     int free_slot = -1;
     for (int i = 0; i < PAMF_MAX_READERS; i++) {
         if (s_readers[i].in_use) {
-            if (s_readers[i].ea == ea)
+            if (s_readers[i].ea == ea) {
+                pamf_last_reader_set(i);
                 return &s_readers[i].r;
+            }
         } else if (free_slot < 0) {
             free_slot = i;
         }
@@ -148,6 +175,7 @@ static CellPamfReader* pamf_host(CellPamfReader* guest_ea)
         s_readers[free_slot].in_use = 1;
         s_readers[free_slot].ea = ea;
         memset(&s_readers[free_slot].r, 0, sizeof(s_readers[free_slot].r));
+        pamf_last_reader_set(free_slot);
         return &s_readers[free_slot].r;
     }
     return NULL;
@@ -326,33 +354,23 @@ s32 cellPamfReaderSetStreamWithIndex(CellPamfReader* reader, u32 streamIndex)
 /* ---------------------------------------------------------------------------
  * Sample rate / channel lookup helpers for audio descriptors
  * -----------------------------------------------------------------------*/
-static u32 audio_sample_rate(u8 code)
+static const u16 s_pamf_audio_rate_map[3] = { 48000u, 44100u, 48000u };
+static const u8  s_pamf_audio_ch_map[9]    = { 2u, 1u, 2u, 2u, 2u, 2u, 6u, 2u, 8u };
+static const u8  s_pamf_lpcm_bits_map[3]  = { 16u, 16u, 24u };
+
+static inline u32 audio_sample_rate(u8 code)
 {
-    switch (code) {
-    case 1: return 44100;
-    case 2: return 48000;
-    default: return 48000;
-    }
+    return code <= 2u ? (u32)s_pamf_audio_rate_map[code] : 48000u;
 }
 
-static u8 audio_channels(u8 code)
+static inline u8 audio_channels(u8 code)
 {
-    switch (code) {
-    case 1: return 1;
-    case 2: return 2;
-    case 6: return 6;
-    case 8: return 8;
-    default: return 2;
-    }
+    return code <= 8u ? s_pamf_audio_ch_map[code] : (u8)2u;
 }
 
-static u8 lpcm_bits(u8 code)
+static inline u8 lpcm_bits(u8 code)
 {
-    switch (code) {
-    case 1: return 16;
-    case 2: return 24;
-    default: return 16;
-    }
+    return code <= 2u ? s_pamf_lpcm_bits_map[code] : (u8)16u;
 }
 
 static PPU_MEM_NOINLINE void pamf_trace_avc_info(const CellPamfAvcInfo* avc)

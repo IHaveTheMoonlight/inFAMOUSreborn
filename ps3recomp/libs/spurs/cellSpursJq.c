@@ -69,7 +69,8 @@ static inline int jq_is_completed(const JqState* q, CellSpursJobId id)
      * enforces the 256-entry window. */
     const u32 max_id = q->completedMaxId;
     const u32 dist = max_id - id;
-    return dist < max_id && dist < CELL_SPURS_JQ_MAX_JOBS;
+    const u32 limit = max_id < CELL_SPURS_JQ_MAX_JOBS ? max_id : CELL_SPURS_JQ_MAX_JOBS;
+    return dist < limit;
 }
 
 /* Record a job as completed. Callers mark jobs complete immediately with
@@ -88,6 +89,16 @@ static PPU_MEM_NOINLINE void jq_trace_create(void)
 static PPU_MEM_NOINLINE void jq_trace_destroy(u32 slot)
 {
     printf("[cellSpursJq] DestroyJobQueue(%u)\n", slot);
+}
+
+/* Cold destroy tail: print the diagnostic, clear the slot, and return OK so
+ * the entry point validates without a stack frame and tail-calls this. */
+static PPU_MEM_NOINLINE s32 jq_destroy_commit(u32 slot)
+{
+    jq_trace_destroy(slot);
+    s_queues[slot].in_use = 0;
+    s_queues_used &= ~(1u << slot);
+    return CELL_OK;
 }
 
 static inline int jq_ctz32(u32 v)
@@ -150,11 +161,13 @@ s32 cellSpursCreateJobQueue(void* spurs, CellSpursJobQueue* jq,
     int slot = jq_alloc();
     if (PPU_MEM_UNLIKELY(slot < 0)) return (s32)CELL_SPURS_JQ_ERROR_OUT_OF_MEMORY;
 
+    /* Every live field is written below; the struct padding is never read,
+     * so skip the full cache-line memset on creation. */
     JqState* q = &s_queues[slot];
-    memset(q, 0, sizeof(*q));
-    q->in_use = 1;
     q->maxJobs = attr->maxJobs;
+    q->in_use = 1;
     q->nextJobId = 1;
+    q->completedMaxId = 0;
     s_queues_used |= 1u << (u32)slot;
 
     *jq = (u32)slot;
@@ -163,17 +176,13 @@ s32 cellSpursCreateJobQueue(void* spurs, CellSpursJobQueue* jq,
 
 s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
 {
-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
     if (PPU_MEM_UNLIKELY(!jq)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
-    u32 slot = *jq;
+    u32 slot = *(const u32*)(vm_base + (u32)(uintptr_t)jq);
     if (PPU_MEM_UNLIKELY(slot >= CELL_SPURS_JQ_MAX_QUEUES || !s_queues[slot].in_use))
         return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
-    jq_trace_destroy(slot);
-    s_queues[slot].in_use = 0;
-    s_queues_used &= ~(1u << slot);
-    return CELL_OK;
+    return jq_destroy_commit(slot);
 }
 
 /* Rare id-store path: a hook/reservation/coherence gate is active. Finish the
@@ -183,6 +192,12 @@ static PPU_MEM_NOINLINE s32 jq_push_id_slow(JqState* q, u32 id_ea, CellSpursJobI
     vm_write32(id_ea, jobId);
     jq_mark_completed(q, jobId);
     return CELL_OK;
+}
+
+/* Rare zero-store path for GetCount, kept out of line for the same reason. */
+static PPU_MEM_NOINLINE void jq_count_slow(u32 count_ea)
+{
+    vm_write32(count_ea, 0u);
 }
 
 /* Push core for a resolved queue. id_ea is a guest EA written by hand (NULL
@@ -254,9 +269,8 @@ s32 cellSpursJobQueuePort2PushSync(CellSpursJobQueuePort* port,
                                    const void* job, u32 jobSize,
                                    u32 tag, CellSpursJobId* id)
 {
-    port = GUEST_PTR(port, CellSpursJobQueuePort*);
     if (PPU_MEM_UNLIKELY(!port)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
-    JqState* q = jq_lookup_slot(*port);
+    JqState* q = jq_lookup_guest_nonnull(port);
     if (PPU_MEM_UNLIKELY(!q)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
     return jq_push_state(q, job, jobSize, tag, id);
 }
@@ -300,7 +314,14 @@ s32 cellSpursJobQueueGetCount(CellSpursJobQueue* jq, u32* count)
     const JqState* q = jq_lookup_guest_nonnull(jq);
     if (PPU_MEM_UNLIKELY(!q)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
-    vm_write32((u32)(uintptr_t)count, 0u);
+    const u32 ea = (u32)(uintptr_t)count;
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(ea))) {
+        jq_count_slow(ea);
+        return CELL_OK;
+    }
+    const u32 zero = 0u;
+    memcpy(vm_base + ea, &zero, sizeof(zero));
     return CELL_OK;
 }
 

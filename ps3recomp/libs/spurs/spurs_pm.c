@@ -39,18 +39,16 @@ static inline int pm_clz64(uint64_t v)
  * helpers are used only on paths that already proved no write-watch,
  * reservation or SPU-coherence hook is active; they emit the same bytes as
  * the inline vm_write* fast path without repeating its gate checks. */
-static inline uint32_t pm_load_be32(const uint8_t* p)
+static inline uint64_t pm_load_raw64(const uint8_t* p)
 {
-    uint32_t raw;
+    uint64_t raw;
     memcpy(&raw, p, sizeof(raw));
-    return ps3_bswap32(raw);
+    return raw;
 }
 
 static inline uint64_t pm_load_be64(const uint8_t* p)
 {
-    uint64_t raw;
-    memcpy(&raw, p, sizeof(raw));
-    return ps3_bswap64(raw);
+    return ps3_bswap64(pm_load_raw64(p));
 }
 
 static inline void pm_store_be32(uint8_t* p, uint32_t v)
@@ -78,22 +76,24 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
     const uint8_t* const running = vm_ptr8(taskset_ea + CSTS_RUNNING);
     const uint32_t start      = (last_scheduled_task + 1u) & 127u;
 
+    /* Mask the raw big-endian pair before swapping: byte swap commutes with
+     * bitwise and/not, so each half pays one swap instead of two. */
     if (start < 64u) {
         /* First half: tasks start..63 (MSB-first), then 64..127, then wrap. */
         const uint64_t head_mask = ~0ull >> start;
-        const uint64_t rdy0      = pm_load_be64(ready);
+        const uint64_t raw0      = pm_load_raw64(ready);
         uint64_t tail            = 0;
-        if (rdy0 != 0ull) {
-            const uint64_t avail0 = rdy0 & ~pm_load_be64(running);
+        if (raw0 != 0ull) {
+            const uint64_t avail0 = ps3_bswap64(raw0 & ~pm_load_raw64(running));
             uint64_t c = avail0 & head_mask;
             if (c != 0ull)
                 return (int)pm_clz64(c);
             /* start == 0 makes ~head_mask zero, so no separate wrap test. */
             tail = avail0 & ~head_mask;
         }
-        const uint64_t rdy1 = pm_load_be64(ready + 8);
-        if (rdy1 != 0ull) {
-            const uint64_t c = rdy1 & ~pm_load_be64(running + 8);
+        const uint64_t raw1 = pm_load_raw64(ready + 8);
+        if (raw1 != 0ull) {
+            const uint64_t c = ps3_bswap64(raw1 & ~pm_load_raw64(running + 8));
             if (c != 0ull)
                 return 64 + (int)pm_clz64(c);
         }
@@ -105,18 +105,18 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
     /* Second half: tasks start..127 (MSB-first), then 0..63, then wrap. */
     const uint32_t start1    = start - 64u;
     const uint64_t head_mask = ~0ull >> start1;
-    const uint64_t rdy1      = pm_load_be64(ready + 8);
+    const uint64_t raw1      = pm_load_raw64(ready + 8);
     uint64_t tail            = 0;
-    if (rdy1 != 0ull) {
-        const uint64_t avail1 = rdy1 & ~pm_load_be64(running + 8);
+    if (raw1 != 0ull) {
+        const uint64_t avail1 = ps3_bswap64(raw1 & ~pm_load_raw64(running + 8));
         uint64_t c = avail1 & head_mask;
         if (c != 0ull)
             return 64 + (int)pm_clz64(c);
         tail = avail1 & ~head_mask;
     }
-    const uint64_t rdy0 = pm_load_be64(ready);
-    if (rdy0 != 0ull) {
-        const uint64_t c = rdy0 & ~pm_load_be64(running);
+    const uint64_t raw0 = pm_load_raw64(ready);
+    if (raw0 != 0ull) {
+        const uint64_t c = ps3_bswap64(raw0 & ~pm_load_raw64(running));
         if (c != 0ull)
             return (int)pm_clz64(c);
     }
@@ -144,22 +144,21 @@ static PPU_MEM_NOINLINE void pm_mark_running_slow(uint32_t taskset_ea, uint32_t 
 static inline int pm_block_reserved(uint32_t guest_dst, size_t len)
 {
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
-    if (PPU_MEM_UNLIKELY((uintptr_t)(const void*)&s_coh_armed == 0))
-        return 1;
     if (len == 0) return 0;
-    /* Nothing can be reserved while the armed gate is clear; leave the line
-     * range entirely uncomputed on the common path. */
-    if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) == 0))
-        return 0;
-    uint32_t first = guest_dst & ~127u;
-    uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    for (uint32_t line = first; ; line += 128u) {
-        uint32_t idx = line >> 7;
+    /* Negative is the weak-definition sentinel (no spu_coherency linked):
+     * report "possibly reserved" so the caller takes the exact slow path. */
+    const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(armed <= 0))
+        return armed < 0;
+    uint32_t idx  = guest_dst >> 7;
+    const uint32_t last = (uint32_t)(guest_dst + (len - 1)) >> 7;
+    for (;;) {
         if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
                                                __ATOMIC_RELAXED)
                                >> (idx & 7u)) & 1u) != 0u))
             return 1;
-        if (line == last) break;
+        if (idx == last) break;
+        idx++;
     }
     return 0;
 #else
@@ -187,8 +186,16 @@ void spurs_pm_mark_running(uint32_t taskset_ea, uint32_t taskId)
     uint8_t* const vb = vm_base;
     uint8_t* const ready_p   = vb + (uint32_t)(taskset_ea + CSTS_READY + word_off);
     uint8_t* const running_p = vb + (uint32_t)(taskset_ea + CSTS_RUNNING + word_off);
-    pm_store_be32(ready_p, pm_load_be32(ready_p) & ~mask);
-    pm_store_be32(running_p, pm_load_be32(running_p) | mask);
+    /* Both RMWs operate in the raw guest byte order, so swap the task mask
+     * once and reuse it for the clear and set. */
+    const uint32_t raw_mask = ps3_bswap32(mask);
+    uint32_t ready_raw, running_raw;
+    memcpy(&ready_raw, ready_p, sizeof(ready_raw));
+    memcpy(&running_raw, running_p, sizeof(running_raw));
+    ready_raw &= ~raw_mask;
+    running_raw |= raw_mask;
+    memcpy(ready_p, &ready_raw, sizeof(ready_raw));
+    memcpy(running_p, &running_raw, sizeof(running_raw));
     *(vb + (uint32_t)(taskset_ea + CSTS_LAST_SCHEDULED)) = (uint8_t)(taskId & 0xFFu);
 }
 

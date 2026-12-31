@@ -52,47 +52,52 @@ static inline uint64_t ts_be32x2_raw(const uint32_t* v)
  * regular vm_write path, which calls spu_coh_is_reserved). No call appears on
  * the common path, so the builders stay leaf functions with no stack frame. */
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
+static inline int ts_armed_snapshot(void)
+{
+    return __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+}
+
+/* Scan 128-byte line indices [guest_dst>>7, (guest_dst+len-1)>>7]. */
 static inline int ts_range_reserved(uint32_t guest_dst, size_t len)
 {
-    uint32_t first = guest_dst & ~127u;
-    uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    for (uint32_t line = first; ; line += 128u) {
-        uint32_t idx = line >> 7;
+    uint32_t idx = guest_dst >> 7;
+    const uint32_t last = (uint32_t)(guest_dst + (len - 1)) >> 7;
+    for (;;) {
         if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
                                                __ATOMIC_RELAXED)
                                >> (idx & 7u)) & 1u) != 0u))
             return 1;
-        if (line == last) break;
+        if (idx == last) break;
+        idx++;
     }
     return 0;
 }
-#endif
 
-static inline int ts_block_reserved(uint32_t guest_dst, size_t len)
+static inline int ts_block_reserved_armed(int armed, uint32_t guest_dst, size_t len)
 {
-#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
-    if (PPU_MEM_UNLIKELY((uintptr_t)(const void*)&s_coh_armed == 0))
-        return 1;
     if (len == 0) return 0;
-    if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) == 0))
-        return 0;
+    /* Negative is the weak-definition sentinel: route to the exact slow path. */
+    if (PPU_MEM_UNLIKELY(armed <= 0))
+        return armed < 0;
     return ts_range_reserved(guest_dst, len);
-#else
-    return vm_block_first_reserved(guest_dst, len, NULL);
-#endif
 }
+#else
+static inline int ts_armed_snapshot(void) { return 0; }
+static inline int ts_block_reserved_armed(int armed, uint32_t guest_dst, size_t len)
+{
+    (void)armed;
+    return vm_block_first_reserved(guest_dst, len, NULL);
+}
+#endif
 
 /* Probe two disjoint ranges under one armed/weak-symbol gate check. */
 static inline int ts_blocks_reserved2(uint32_t dst1, size_t len1,
                                       uint32_t dst2, size_t len2)
 {
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
-    if (PPU_MEM_UNLIKELY((uintptr_t)(const void*)&s_coh_armed == 0))
-        return 1;
-    if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) == 0))
-        return 0;
-    if (len1 != 0 && ts_range_reserved(dst1, len1)) return 1;
-    if (len2 != 0 && ts_range_reserved(dst2, len2)) return 1;
+    const int armed = ts_armed_snapshot();
+    if (len1 != 0 && ts_block_reserved_armed(armed, dst1, len1)) return 1;
+    if (len2 != 0 && ts_block_reserved_armed(armed, dst2, len2)) return 1;
     return 0;
 #else
     if (vm_block_first_reserved(dst1, len1, NULL)) return 1;
@@ -164,8 +169,18 @@ void spurs_taskset_init(uint32_t taskset_ea, uint32_t spurs_ea, uint64_t args,
                 ((uint64_t)evf1 << 32) | (uint64_t)evf2);
 }
 
-/* Rare path of add_task: hooks/reservations active on the TaskInfo record or
- * the ready/enabled words. Does the whole registration through vm_write*. */
+/* Rare path of add_task: the TaskInfo record was written on the fast path but
+ * the ready/enabled words' line is reserved. Only those two RMWs go through
+ * vm_write* so the TaskInfo isn't rewritten. */
+static PPU_MEM_NOINLINE void ts_add_task_bitset_slow(uint32_t enabled_ea,
+                                                     uint32_t ready_ea, uint32_t mask)
+{
+    vm_write32(enabled_ea, vm_read32(enabled_ea) | mask);
+    vm_write32(ready_ea,   vm_read32(ready_ea)   | mask);
+}
+
+/* Rare path of add_task: hooks/reservations active on the TaskInfo record.
+ * Does the whole registration through vm_write*. */
 static PPU_MEM_NOINLINE void ts_add_task_slow(uint32_t taskset_ea, uint32_t taskId,
                                               uint64_t elf_ea, uint64_t context,
                                               const uint32_t arg[4],
@@ -215,11 +230,13 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
                             const uint32_t ls_pattern[4])
 {
     uint32_t ti = spurs_taskset_taskinfo_ea(taskset_ea, taskId);
-    /* Snapshot hook mode once so both the TaskInfo and bitset stores use the
-     * same direct-store decision. */
+    /* Snapshot hook and reservation gates once so both the TaskInfo and bitset
+     * stores use the same direct-store decision. */
     const int hooks = (g_resv_store_active > 0 || g_ww_hi != 0u);
+    const int armed = ts_armed_snapshot();
 
-    if (PPU_MEM_UNLIKELY(hooks || ts_block_reserved(ti, TI_SIZE))) {
+    if (PPU_MEM_UNLIKELY(hooks ||
+                         ts_block_reserved_armed(armed, ti, TI_SIZE))) {
         ts_add_task_slow(taskset_ea, taskId, elf_ea, context, arg, ls_pattern);
         return;
     }
@@ -250,10 +267,11 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
     uint32_t mask = 0x80000000u >> (taskId & 31u);
     uint32_t ready_ea = taskset_ea + CSTS_READY + word_off;
     /* ready/enabled words are 0x20 bytes apart in the same taskset line; probe
-     * the whole interval once and avoid two per-store gate checks. */
-    if (PPU_MEM_UNLIKELY(ts_block_reserved(ready_ea,
-                                           CSTS_ENABLED - CSTS_READY + 4u))) {
-        ts_add_task_slow(taskset_ea, taskId, elf_ea, context, arg, ls_pattern);
+     * the whole interval once under the already-snapshotted armed gate. */
+    if (PPU_MEM_UNLIKELY(ts_block_reserved_armed(
+            armed, ready_ea, CSTS_ENABLED - CSTS_READY + 4u))) {
+        ts_add_task_bitset_slow(taskset_ea + CSTS_ENABLED + word_off,
+                                ready_ea, mask);
         return;
     }
     uint8_t* const enabled_p = vb + (uint32_t)(taskset_ea + CSTS_ENABLED + word_off);

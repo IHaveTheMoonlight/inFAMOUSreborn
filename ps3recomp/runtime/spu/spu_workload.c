@@ -1333,59 +1333,59 @@ void spu_taskset_parked_del(uint32_t taskset_ea, uint32_t taskId)
  * owed, and the WAIT_SIGNAL handler writes it into guest memory just before it
  * hands control back -- at which point the guest cannot yet have read it. */
 #define SPU_EFBITS_MAX 16
-static spu_wl_cl_lock s_ef_lk;
-static SPU_WL_ALIGN64 uint32_t s_efbits_obj[SPU_EFBITS_MAX];
-static SPU_WL_ALIGN64 uint32_t s_efbits_val[SPU_EFBITS_MAX];
-static uint32_t s_efbits_mask = 0;      /* occupied bits in s_efbits_obj/val */
+/* One 64-bit atomic word per slot: (u32 obj << 32) | u16 owed bits, 0 = free.
+ * Lock-free CAS post/take (each slot on its own cache line) keeps the PPU/SPU
+ * EventFlag Set path off the spinlock and avoids contending different objects
+ * (the old packed arrays put all 16 entries on one line). */
+typedef struct { SPU_WL_ALIGN64 volatile uint64_t w; } spu_efbits_slot;
+static spu_efbits_slot s_efbits[SPU_EFBITS_MAX];
 static spu_wl_cl_int s_efbits_n;        /* lock-free fast-path gate */
-#define EF_LOCK()   spu_wl_spin_lock(&s_ef_lk.v)
-#define EF_UNLOCK() spu_wl_spin_unlock(&s_ef_lk.v)
 
 void spu_ef_bits_post(uint32_t obj, uint16_t bits)
 {
-    if (!obj) return;
-    EF_LOCK();
-    uint32_t wm = s_efbits_mask;
-    while (wm) {
-        int i = spu_wl_ctz32(wm);
-        wm &= wm - 1u;
-        if (s_efbits_obj[i] == obj) {
-            s_efbits_val[i] |= bits;
-            EF_UNLOCK();
-            return;
+    if (!obj || !bits) return;
+    const uint64_t want_new = ((uint64_t)obj << 32) | (uint32_t)bits;
+    for (int i = 0; i < SPU_EFBITS_MAX; i++) {
+        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_ACQUIRE);
+        for (;;) {
+            const uint32_t owner = (uint32_t)(w >> 32);
+            if (owner == obj) {
+                if (((uint16_t)(w & 0xFFFFu) & bits) == bits) return;   /* already owed */
+                if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, w | (uint64_t)bits,
+                                                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    return;
+                continue;   /* word changed; re-evaluate this slot */
+            }
+            if (w == 0) {
+                if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, want_new,
+                                                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    __atomic_add_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
+                    return;
+                }
+                continue;
+            }
+            break;   /* occupied by another object -> next slot */
         }
     }
-    uint32_t free_m = (~s_efbits_mask) & ((1u << SPU_EFBITS_MAX) - 1u);
-    if (free_m) {
-        int i = spu_wl_ctz32(free_m);
-        s_efbits_val[i] = bits;
-        s_efbits_obj[i] = obj;
-        s_efbits_mask |= (1u << i);
-        spu_wl_store_int_rel(&s_efbits_n.v, spu_wl_load_int(&s_efbits_n.v) + 1);
-    }
-    EF_UNLOCK();
 }
 
 /* Take (and clear) whatever is owed to `obj`. 0 = nothing pending. */
 uint16_t spu_ef_bits_take(uint32_t obj)
 {
     if (!obj || __builtin_expect(spu_wl_load_int_acq(&s_efbits_n.v) == 0, 1)) return 0;
-    EF_LOCK();
-    uint16_t v = 0;
-    uint32_t wm = s_efbits_mask;
-    while (wm) {
-        int i = spu_wl_ctz32(wm);
-        wm &= wm - 1u;
-        if (s_efbits_obj[i] == obj) {
-            v = (uint16_t)s_efbits_val[i];
-            s_efbits_obj[i] = 0; s_efbits_val[i] = 0;
-            s_efbits_mask &= ~(1u << i);
-            spu_wl_store_int_rel(&s_efbits_n.v, spu_wl_load_int(&s_efbits_n.v) - 1);
-            break;
+    for (int i = 0; i < SPU_EFBITS_MAX; i++) {
+        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_ACQUIRE);
+        while (w) {
+            if ((uint32_t)(w >> 32) != obj) break;
+            if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, 0ull,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_sub_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
+                return (uint16_t)(w & 0xFFFFu);
+            }
+            /* changed (e.g. post merged more bits): retry with new value */
         }
     }
-    EF_UNLOCK();
-    return v;
+    return 0;
 }
 
 /* A direction-2 Set that finds NOBODY parked yet is a lost wakeup: the task

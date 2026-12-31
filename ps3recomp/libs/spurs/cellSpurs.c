@@ -262,6 +262,7 @@ static void ef_line_committed(uint32_t line)
          * parked yet, an entering waiter then either sees the new generation
          * (acquire -> sees the guest flag) or its WaitOnAddress compare fails. */
         ef_flag_signal(s);
+        break;   /* 128-byte-aligned flags: at most one slot per line */
     }
 }
 
@@ -2325,6 +2326,13 @@ static inline int spurs_tw_boost_wid(u32 w) { return (g_abx & 0x04) && w < 16 &&
  * The 1 ms timeout is only a correctness safety net for work completed by a
  * path outside the normal policy-module quantum. */
 static struct { _Alignas(64) volatile LONG gen; } s_tw_event_gen[17];
+/* Parked PPU task-wait event waiters per wid (own cache line each). The
+ * producer bumps gen unconditionally while a wait is open (so a spinning
+ * waiter's snapshot still sees progress), but only pays the WakeByAddressAll
+ * syscall/fence when a waiter is actually inside WaitOnAddress. Waiter
+ * registers before loading gen (SEQ_CST both sides) so a producer that skips
+ * the wake cannot race the transition into WaitOnAddress. */
+static struct { _Alignas(64) volatile LONG n; } s_tw_event_parked[17];
 static volatile LONG s_tw_event_waits, s_tw_event_wakes, s_tw_event_timeouts;
 /* v228/53E TASKWAIT_ADAPT (default ON; TASKWAIT_ADAPT=0 disables): TASKWAIT_EVENT
  * proved too coarse for the city path: a kernel wait saved CPU but cost throughput.
@@ -2597,7 +2605,11 @@ static SPURS_ALWAYS_INLINE void taskwait_event_signal(u32 wid)
 {
     if (wid >= 16 || g_tw_wid_n[wid] <= 0 || !taskwait_event_active()) return;
     InterlockedIncrement(&s_tw_event_gen[wid].gen);
-    WakeByAddressAll((PVOID)&s_tw_event_gen[wid].gen);
+    if (__atomic_load_n(&s_tw_event_parked[wid].n, __ATOMIC_SEQ_CST) <= 0) return;
+    if (__atomic_load_n(&g_tw_wid_n[wid], __ATOMIC_RELAXED) == 1)
+        WakeByAddressSingle((PVOID)&s_tw_event_gen[wid].gen);
+    else
+        WakeByAddressAll((PVOID)&s_tw_event_gen[wid].gen);
 }
 static SPURS_ALWAYS_INLINE void v242a_twsig(u32 wid)   /* v242A V242A_TWSIG: mid-quantum wake of a blocked PPU waiter */
 {
@@ -4943,11 +4955,17 @@ void ps3_taskwait_spin(void)
     if (__builtin_expect(k > 64, 0)) {
         if (t_tw_event_wid >= 0) {
             const u32 w = (u32)t_tw_event_wid;
-            const LONG before = __atomic_load_n(&s_tw_event_gen[w].gen, __ATOMIC_ACQUIRE);
+            /* Register as parked BEFORE loading the generation (SEQ_CST on both
+             * sides): a producer that bumps gen first either makes this load see
+             * the new value (skip the wait, guest rechecks at once) or sees n>0
+             * after its bump and wakes the WaitOnAddress below. */
+            __atomic_add_fetch(&s_tw_event_parked[w].n, 1, __ATOMIC_SEQ_CST);
+            const LONG before = __atomic_load_n(&s_tw_event_gen[w].gen, __ATOMIC_SEQ_CST);
             if (before != t_tw_event_seen) {
                 /* A producer signalled between the guest's predicate check and
                  * this hook: return so the guest rechecks instead of blocking
                  * on a generation that already advanced (would cost 1 ms). */
+                __atomic_sub_fetch(&s_tw_event_parked[w].n, 1, __ATOMIC_RELEASE);
                 t_tw_event_seen = before;
                 return;
             }
@@ -4957,6 +4975,7 @@ void ps3_taskwait_spin(void)
                 t_tw_event_wakes++;
             else
                 t_tw_event_timeouts++;
+            __atomic_sub_fetch(&s_tw_event_parked[w].n, 1, __ATOMIC_RELEASE);
         } else {
             /* v132 ABX 0x08 "less spinning": after ~64 rescans (~20 us) pause 16x per rescan -- the main thread (HIGHEST,
              * P-core) re-scanned the job list ~1.8M times/s, taking issue slots and cache lines from the SPU threads it waits on */
@@ -5093,7 +5112,8 @@ static SPURS_ALWAYS_INLINE void spurs_kick_slot_bump(unsigned i)
 }
 static SPURS_ALWAYS_INLINE void spurs_kick_slot_wake(unsigned i)
 {
-    spurs_kick_slot_bump(i);
+    /* The epoch was already bumped for every registered slot before the parked
+     * mask was claimed; waking must not bump it a second time. */
 #ifdef _WIN32
     SetEvent(s_kick_ev[i]);
 #else
@@ -6282,33 +6302,45 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
      * one — that is the signal naming the workload that is not executing.
      * SPURS_EF_FORCE=1 restores the old fake for A/B comparison only. */
     const int auto_clear = (vm_read8(ea + EF_CLEAR_MODE) == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO);
-    __atomic_add_fetch(&sync->waiters, 1, __ATOMIC_SEQ_CST);
-    __atomic_add_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
     const int ef_stats = ef_stats_on();
     const int fr_on = s_fr_on;
     LARGE_INTEGER ef_t0; ef_t0.QuadPart = 0;
     if (ef_stats || fr_on) QueryPerformanceCounter(&ef_t0);
     unsigned waits = 0;
     u16 current;
+    int registered = 0;
     for (;;) {
-        const LONG gen = __atomic_load_n(&sync->gen, __ATOMIC_SEQ_CST);
-        current = ef_r16(ea + EF_EVENTS);
-        if (!(is_and ? ((current & pattern) == pattern) : ((current & pattern) != 0))) {
-            if (!WaitOnAddress((volatile VOID*)&sync->gen, (PVOID)&gen, sizeof(gen), 2)) {
-                /* Report the stall once per second, naming what would have to run. */
-                if ((++waits % 500u) == 0)
-                    if (s_ef_block_log_n < 24) ef_wait_block_log(ea, pattern, is_and, current, waits);
-                if (waits >= 1000) {
-                    static int s_force = -1;
-                    if (__builtin_expect(s_force < 0, 0)) s_force = getenv("SPURS_EF_FORCE") ? 1 : 0;
-                    if (s_force) {
-                        fprintf(stderr, "[cellSpurs] EventFlagWait: SPURS_EF_FORCE -- faking pattern "
-                                        "0x%04X (NOT real; A/B only)\n", pattern);
-                        vm_write16(ea + EF_EVENTS, (u16)(current | pattern));
+        if (registered) {
+            const LONG gen = __atomic_load_n(&sync->gen, __ATOMIC_SEQ_CST);
+            current = ef_r16(ea + EF_EVENTS);
+            if (!(is_and ? ((current & pattern) == pattern) : ((current & pattern) != 0))) {
+                if (!WaitOnAddress((volatile VOID*)&sync->gen, (PVOID)&gen, sizeof(gen), 2)) {
+                    /* Report the stall once per second, naming what would have to run. */
+                    if ((++waits % 500u) == 0)
+                        if (s_ef_block_log_n < 24) ef_wait_block_log(ea, pattern, is_and, current, waits);
+                    if (waits >= 1000) {
+                        static int s_force = -1;
+                        if (__builtin_expect(s_force < 0, 0)) s_force = getenv("SPURS_EF_FORCE") ? 1 : 0;
+                        if (s_force) {
+                            fprintf(stderr, "[cellSpurs] EventFlagWait: SPURS_EF_FORCE -- faking pattern "
+                                            "0x%04X (NOT real; A/B only)\n", pattern);
+                            vm_write16(ea + EF_EVENTS, (u16)(current | pattern));
+                        }
                     }
                 }
+                continue;
             }
-            continue;
+        } else {
+            /* Already-satisfied fast path: skip the waiter registration on the
+             * shared s_ef_ppu_waiters line (read by every SPU line commit) and
+             * the per-flag waiters word. Register only when actually blocking. */
+            current = ef_r16(ea + EF_EVENTS);
+            if (!(is_and ? ((current & pattern) == pattern) : ((current & pattern) != 0))) {
+                __atomic_add_fetch(&sync->waiters, 1, __ATOMIC_SEQ_CST);
+                __atomic_add_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
+                registered = 1;
+                continue;
+            }
         }
         if (auto_clear) {
             /* Consume atomically against concurrent sets: re-read under the
@@ -6328,8 +6360,10 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
         break;
     }
 
-    __atomic_sub_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
-    __atomic_sub_fetch(&sync->waiters, 1, __ATOMIC_RELEASE);
+    if (registered) {
+        __atomic_sub_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&sync->waiters, 1, __ATOMIC_RELEASE);
+    }
     if (g_ftl_line && g_ftl_line != 0xFFFFFFFFu && (ea & ~127u) == g_ftl_line) { ps3_ftl(9, ea, current); ps3_fiosreq_woke(ea, current); }   /* v115/v118 */
     if (ef_stats) ef_wait_stats(ea, ef_t0.QuadPart);
     if (__builtin_expect(fr_on, 0)) { static LONGLONG s_fr_freq = 0;
@@ -6350,10 +6384,6 @@ s32 cellSpursEventFlagTryWait(CellSpursEventFlag* eventFlag, u16* bits,
     uint32_t bits_ea = (uint32_t)(uintptr_t)bits;
     if (!ea || !bits_ea)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-
-    EventFlagSync* sync = ef_sync_get(ea);
-    if (!sync)
-        return CELL_SPURS_TASK_ERROR_STAT;
 
     const int is_and = (mode == CELL_SPURS_EVENT_FLAG_AND);
     u16 pattern = vm_read16(bits_ea);
@@ -6388,10 +6418,6 @@ s32 cellSpursEventFlagClear(CellSpursEventFlag* eventFlag, u16 bits)
     uint32_t ea = (uint32_t)(uintptr_t)eventFlag;
     if (!ea)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-
-    EventFlagSync* sync = ef_sync_get(ea);
-    if (!sync)
-        return CELL_SPURS_TASK_ERROR_STAT;
 
     ef_line_begin(ea);
     ef_w16(ea + EF_EVENTS, (u16)(ef_r16(ea + EF_EVENTS) & ~bits));
@@ -7290,6 +7316,7 @@ s32 cellSpursGetInfo(u64 spurs_ea, u64 info_ea)
 
 s32 cellSpursSetExceptionEventHandler(u64 spurs_ea, u64 handler_ea, u64 arg_ea)
 {
+    (void)arg_ea;
     static int _n = 0;
     if ((_n < 4 && _n++ < 4))
         printf("[cellSpurs] SetExceptionEventHandler(spurs=0x%08X handler=0x%08X)\n",

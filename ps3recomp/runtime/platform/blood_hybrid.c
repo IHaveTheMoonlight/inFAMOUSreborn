@@ -222,10 +222,20 @@ static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_102e0_fast = NULL;
 static fn_blood_ppu_drawlist_sort_t   s_fn_ppu_drawlist_sort_fast = NULL;
 static fn_blood_spu_e3d90_walk_t      s_fn_spu_e3d90_walk_fast = NULL;
 
+#if defined(_MSC_VER)
+#define BH_ALIGN64 __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+#define BH_ALIGN64 _Alignas(64)
+#else
+#define BH_ALIGN64
+#endif
+
 #define BH_FAST_TABLE_MAX_SLOTS 16u
-static void*    s_fast_tables[BLOOD_FTBL_COUNT][BH_FAST_TABLE_MAX_SLOTS];
-static uint32_t s_fast_table_counts[BLOOD_FTBL_COUNT];
-static uint32_t s_fast_kernel_total = 0u;
+/* 16 pointers = 128 bytes/table; 64-byte base alignment gives every table
+ * cache-line-aligned rows, so a dispatch load touches one line. */
+static BH_ALIGN64 void*    s_fast_tables[BLOOD_FTBL_COUNT][BH_FAST_TABLE_MAX_SLOTS];
+static BH_ALIGN64 uint32_t s_fast_table_counts[BLOOD_FTBL_COUNT];
+static BH_ALIGN64 uint32_t s_fast_kernel_total = 0u;
 
 typedef struct {
     const char*     addr_sym;
@@ -279,7 +289,7 @@ static int s_mod_on[BLOOD_MOD_COUNT];
 static int s_mod_active[BLOOD_MOD_COUNT];
 static u32 s_total_blood_ui_mods = 0;
 static u32 s_total_ui_mods = 18;
-static unsigned long long s_fallbacks = 0;
+static BH_ALIGN64 unsigned long long s_fallbacks = 0;
 
 /* Compiler/CPU atomic helpers (zero overhead on x86-64; MSVC compatible) */
 #ifdef _MSC_VER
@@ -295,7 +305,6 @@ static unsigned long long s_fallbacks = 0;
 #define bh_cas_u32(p, expected, des)   (InterlockedCompareExchange((volatile LONG*)(p), (LONG)(des), (LONG)(expected)) == (LONG)(expected))
 #define bh_atomic_load_ptr_acq(p)      (*(void* volatile*)(p))
 #define bh_atomic_store_ptr_rel(p, v)  do { _WriteBarrier(); *(void* volatile*)(p) = (void*)(v); } while (0)
-#define BH_ALIGN64                     __declspec(align(64))
 #else
 #define bh_atomic_load_int_acq(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define bh_atomic_store_int_rel(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
@@ -308,7 +317,6 @@ static unsigned long long s_fallbacks = 0;
 #define bh_cas_u32(p, expected, des)   __sync_bool_compare_and_swap((p), (expected), (des))
 #define bh_atomic_load_ptr_acq(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define bh_atomic_store_ptr_rel(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
-#define BH_ALIGN64                     _Alignas(64)
 #endif
 
 /* Cold-path outlining keeps init, diagnostics and fallback logs out of the
@@ -329,11 +337,16 @@ static unsigned long long s_fallbacks = 0;
 
 /* Keep the per-thread stat-slot pointer in the static TLS block on ELF targets
  * so registered wrappers read it with one %fs-relative load instead of a
- * general-dynamic __tls_get_addr call. */
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__ELF__)
-#define BH_TLS_MODEL __attribute__((tls_model("initial-exec")))
+ * general-dynamic __tls_get_addr call. On Windows use native TLS (instead of
+ * MinGW/GCC emutls or a general-dynamic accessor) for the same single-load
+ * fast path under Wine/Proton. macOS/Mach-O keeps the default _Thread_local. */
+#if defined(_WIN32) && (defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__))
+#define BH_TLS_STATS_DECL static __declspec(thread) BhStatSlot* s_tls_stats = NULL
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__ELF__)
+#define BH_TLS_STATS_DECL static _Thread_local BhStatSlot* s_tls_stats \
+    __attribute__((tls_model("initial-exec"))) = NULL
 #else
-#define BH_TLS_MODEL
+#define BH_TLS_STATS_DECL static _Thread_local BhStatSlot* s_tls_stats = NULL
 #endif
 
 /* Cache-line-isolated per-thread call counters (eliminates cross-core false sharing
@@ -368,7 +381,7 @@ static int s_stat_slot_count = 0;
 
 /* Single TLS pointer: NULL before thread registration, private slot for threads 0..63,
  * or &s_stat_overflow for threads 64+. */
-static _Thread_local BhStatSlot* s_tls_stats BH_TLS_MODEL = NULL;
+BH_TLS_STATS_DECL;
 
 static BH_COLD_NOINLINE BhStatSlot* bh_register_thread_slow(void) {
     fn_blood_thread_t enter_fn = (fn_blood_thread_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_thread_enter);
@@ -839,7 +852,7 @@ typedef struct {
     char name[116];
 } BhNidCacheSlot;
 
-static BhNidCacheSlot s_nid_cache[512];
+static BH_ALIGN64 BhNidCacheSlot s_nid_cache[512];
 
 int blood_hybrid_resolve_nid(u32 nid, char* out_name, size_t out_cap) {
     if (!out_name || out_cap < 2) return 0;
@@ -941,9 +954,10 @@ typedef struct {
     u32 input_mask;
     int instrs;
     int exact;
+    u32 _pad[8]; /* 32B -> 64B cache-line-isolated cache slot */
 } BhVpInputsCache;
 
-static BhVpInputsCache s_vp_in_cache[256];
+static BH_ALIGN64 BhVpInputsCache s_vp_in_cache[256];
 
 int blood_hybrid_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
                                    u32* out_input_mask, int* out_exact) {

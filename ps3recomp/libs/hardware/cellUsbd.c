@@ -21,10 +21,13 @@ static int s_ldd_count = 0;
 
 #if defined(_MSC_VER)
 #define USBD_NOINLINE __declspec(noinline)
+#define USBD_COLD
 #elif defined(__GNUC__) || defined(__clang__)
 #define USBD_NOINLINE __attribute__((noinline, cold))
+#define USBD_COLD     __attribute__((cold))
 #else
 #define USBD_NOINLINE
+#define USBD_COLD
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -54,7 +57,7 @@ static USBD_NOINLINE void log_usbd_register_ldd(const CellUsbdLddOps* ops)
 
 /* API */
 
-s32 cellUsbdInit(void)
+USBD_COLD s32 cellUsbdInit(void)
 {
     log_usbd_init();
     if (USBD_UNLIKELY(s_initialized))
@@ -66,14 +69,14 @@ s32 cellUsbdInit(void)
     return CELL_OK;
 }
 
-s32 cellUsbdEnd(void)
+USBD_COLD s32 cellUsbdEnd(void)
 {
     log_usbd_end();
     s_initialized = 0;
     return CELL_OK;
 }
 
-s32 cellUsbdRegisterLdd(const CellUsbdLddOps* ops)
+USBD_COLD s32 cellUsbdRegisterLdd(const CellUsbdLddOps* ops)
 {
     log_usbd_register_ldd(ops);
     if (USBD_UNLIKELY(!s_initialized)) return (s32)CELL_USBD_ERROR_NOT_INITIALIZED;
@@ -83,13 +86,15 @@ s32 cellUsbdRegisterLdd(const CellUsbdLddOps* ops)
     return CELL_OK;
 }
 
-s32 cellUsbdUnregisterLdd(const CellUsbdLddOps* ops)
+USBD_COLD s32 cellUsbdUnregisterLdd(const CellUsbdLddOps* ops)
 {
     if (USBD_UNLIKELY(!s_initialized)) return (s32)CELL_USBD_ERROR_NOT_INITIALIZED;
     for (int i = 0; i < s_ldd_count; i++) {
         if (s_ldd_ops[i] == ops) {
-            for (int j = i; j < s_ldd_count - 1; j++)
-                s_ldd_ops[j] = s_ldd_ops[j + 1];
+            int remaining = s_ldd_count - i - 1;
+            if (remaining > 0)
+                memmove(&s_ldd_ops[i], &s_ldd_ops[i + 1],
+                        (size_t)remaining * sizeof s_ldd_ops[0]);
             s_ldd_count--;
             return CELL_OK;
         }

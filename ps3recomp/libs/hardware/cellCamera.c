@@ -26,10 +26,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
-
-extern void vm_write32(u32 addr, u32 value);
-extern u32  vm_read32(u32 addr);
-extern unsigned char* vm_base;
+#include "../../runtime/ppu/ppu_memory.h"   /* inline big-endian guest stores, vm_base */
 
 /* Fixed guest EA for the virtual camera's frame memory (RAW8 VGA = 300KB).
  * 0x032xxxxx sits after the GCM label (0x03000000) / control (0x03002000)
@@ -50,10 +47,13 @@ static u32 s_frame       = 0;
 
 #if defined(_MSC_VER)
 #define CAM_NOINLINE __declspec(noinline)
+#define CAM_ALIGN64  __declspec(align(64))
 #elif defined(__GNUC__) || defined(__clang__)
 #define CAM_NOINLINE __attribute__((noinline, cold))
+#define CAM_ALIGN64  _Alignas(64)
 #else
 #define CAM_NOINLINE
+#define CAM_ALIGN64
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -280,14 +280,17 @@ static const unsigned char s_cam_row_odd[CAM_W] = {
       7u,   0u,   6u,   0u,   5u,   0u,   4u,   0u,   4u,   0u,   3u,   0u,   2u,   0u,   1u,   0u,
 };
 
-static void cam_fill_frame(void)
+/* The gradient background depends only on the static row templates and row
+ * index, so build it once into a host cache line-aligned buffer and let each
+ * frame copy it into guest memory with libc's tuned memcpy. Keeps the cold
+ * gradient math out of the per-frame path and is byte-identical to filling
+ * every row directly. */
+static CAM_ALIGN64 unsigned char s_cam_base[CAM_W * CAM_H];
+static int s_cam_base_ready = 0;
+
+static CAM_NOINLINE void cam_build_base(void)
 {
-    if (!vm_base) return;
-    unsigned char* dst = vm_base + CAM_BUFFER_GUEST_EA;
-    u32 t = s_frame;
-    const int sq_w = 96;
-    int bx = (int)((t * 5u) % (u32)(CAM_W - 96));
-    int by = (int)((t * 3u) % (u32)(CAM_H - 96));
+    unsigned char* dst = s_cam_base;
     /* One even/odd row pair per iteration: 16-byte chunks, direct byte-lane
      * green mask (no per-row stack array/memcpy), no template branch. */
     for (int y = 0; y < CAM_H; y += 2) {
@@ -311,7 +314,30 @@ static void cam_fill_frame(void)
             memcpy(row1 + off + 8, &o1, sizeof o1);
         }
     }
-    /* Square overlay after the gradient fill: same byte span, no per-row branch. */
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&s_cam_base_ready, 1, __ATOMIC_RELEASE);
+#else
+    s_cam_base_ready = 1;
+#endif
+}
+
+static void cam_fill_frame(void)
+{
+    if (!vm_base) return;
+    unsigned char* dst = vm_base + CAM_BUFFER_GUEST_EA;
+    int ready;
+#if defined(__GNUC__) || defined(__clang__)
+    ready = __atomic_load_n(&s_cam_base_ready, __ATOMIC_ACQUIRE);
+#else
+    ready = s_cam_base_ready;
+#endif
+    if (CAM_UNLIKELY(!ready)) cam_build_base();
+    memcpy(dst, s_cam_base, sizeof s_cam_base);
+    u32 t = s_frame;
+    const int sq_w = 96;
+    int bx = (int)((t * 5u) % (u32)(CAM_W - 96));
+    int by = (int)((t * 3u) % (u32)(CAM_H - 96));
+    /* Square overlay after the background copy: same byte span, no per-row branch. */
     unsigned char* sq = dst + (unsigned)by * CAM_W + bx;
     for (int y = 0; y < sq_w; y++) {
         memset(sq + (unsigned)y * CAM_W, 250, (size_t)sq_w);

@@ -16,10 +16,13 @@ static u32 s_max_connect = 0;
 
 #if defined(_MSC_VER)
 #define GEM_NOINLINE __declspec(noinline)
+#define GEM_COLD
 #elif defined(__GNUC__) || defined(__clang__)
 #define GEM_NOINLINE __attribute__((noinline, cold))
+#define GEM_COLD     __attribute__((cold))
 #else
 #define GEM_NOINLINE
+#define GEM_COLD
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -41,7 +44,7 @@ static GEM_NOINLINE void log_gem_end(void)
 
 /* API */
 
-s32 cellGemInit(const CellGemAttribute* attr)
+GEM_COLD s32 cellGemInit(const CellGemAttribute* attr)
 {
     log_gem_init();
     if (GEM_UNLIKELY(s_initialized))
@@ -53,7 +56,7 @@ s32 cellGemInit(const CellGemAttribute* attr)
     return CELL_OK;
 }
 
-s32 cellGemEnd(void)
+GEM_COLD s32 cellGemEnd(void)
 {
     log_gem_end();
     s_initialized = 0;

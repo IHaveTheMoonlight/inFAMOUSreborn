@@ -1700,25 +1700,28 @@ void rsx_begin_draw_fast(rsx_state* state, u32 data)
 /* Hot transform-constant window (0x1F00..0x1FFC, minus the two aliasing
  * single-address methods). Shared by the leaf entry point and its traced
  * cold-path shim. */
-static RSX_COLD_NOINLINE void rsx_process_tconst_debug(rsx_state* state, u32 slot, u32 lane, u32 data)
-{
-    float f;
-    memcpy(&f, &data, 4);
-    rsx_log_tconst(state->transform_constant_load, slot, lane, f);
-    rsx_tconst_store_word(state, slot, lane, data);
-}
-static RSX_FORCEINLINE int rsx_process_tconst_fast(rsx_state* state, u32 method, u32 data)
+static RSX_COLD_NOINLINE int rsx_process_tconst_debug(rsx_state* state, u32 method, u32 data)
 {
     const u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
     const u32 slot = state->transform_constant_load + (reg_offset >> 2);
     const u32 lane = reg_offset & 3u;
-    if (RSX_LIKELY(slot < RSX_MAX_VERTEX_CONSTANTS)) {
-        if (RSX_UNLIKELY(s_tconst_dbg_active != 0)) {
-            rsx_process_tconst_debug(state, slot, lane, data);
-            return 0;
-        }
+    if (slot < RSX_MAX_VERTEX_CONSTANTS) {
+        float f;
+        memcpy(&f, &data, 4);
+        rsx_log_tconst(state->transform_constant_load, slot, lane, f);
         rsx_tconst_store_word(state, slot, lane, data);
     }
+    return 0;
+}
+static RSX_FORCEINLINE int rsx_process_tconst_fast(rsx_state* state, u32 method, u32 data)
+{
+    if (RSX_UNLIKELY(s_tconst_dbg_active != 0))
+        return rsx_process_tconst_debug(state, method, data);
+    const u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
+    const u32 slot = state->transform_constant_load + (reg_offset >> 2);
+    const u32 lane = reg_offset & 3u;
+    if (RSX_LIKELY(slot < RSX_MAX_VERTEX_CONSTANTS))
+        rsx_tconst_store_word(state, slot, lane, data);
     return 0;
 }
 static RSX_FORCEINLINE int rsx_process_tconst_window(u32 method)
@@ -3464,17 +3467,13 @@ static RSX_CMD_NOAVX_COLD_NOINLINE void rsx_cmd_slow_non_increasing(
         rsx_process_method(state, method, args[i]);
 }
 
-RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size)
+static RSX_NOINLINE RSX_CMD_NOAVX int rsx_process_command_buffer_fast(
+    rsx_state* state, const u32* buf, u32 size)
 {
     int methods_processed = 0;
     u32 pos = 0;
     const u32 count = size / 4; /* size in dwords */
-    /* s_any_trace only transitions from -1 to 0/1 on the first traced call, so
-     * cache the resolved state across packets instead of reloading per packet. */
-    int trace_active = (s_any_trace != 0);
 
-    if (RSX_UNLIKELY(count != 0u && s_cmdbuf_log_n < 16))
-        rsx_log_cmdbuf(count, buf[0]);
     while (pos < count) {
         const u32 header = buf[pos++];
         const u32 type = header >> 29;
@@ -3493,7 +3492,7 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
             if (n == 0u)
                 continue;
 
-            if (RSX_LIKELY(!trace_active)) {
+            {
                 /* Fast non-increasing (type == 2) draw bursts: bypass rsx_process_method per word. */
                 if (type == 2u) {
                     if (method == NV4097_DRAW_INDEX_ARRAY) {
@@ -3611,7 +3610,6 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                     continue;
                 goto slow_increasing;
             }
-
             if (type == 0u) {
             slow_increasing:
                 rsx_cmd_slow_increasing(state, method, args, n);
@@ -3619,8 +3617,6 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
             slow_non_increasing:
                 rsx_cmd_slow_non_increasing(state, method, args, n);
             }
-            if (RSX_UNLIKELY(trace_active))
-                trace_active = (s_any_trace != 0);
         } else if (type == 1u) {
             /* Jump — change command buffer read position */
             /* In recomp context, this is handled by the caller */
@@ -3632,6 +3628,59 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
     }
 
     return methods_processed;
+}
+
+/* Trace-enabled command-buffer processing is a cold diagnostic path; every
+ * packet goes through the traced per-method entry so the hot loop above never
+ * carries or tests the trace state. */
+static RSX_CMD_NOAVX_COLD_NOINLINE int rsx_process_command_buffer_traced(
+    rsx_state* state, const u32* buf, u32 size)
+{
+    int methods_processed = 0;
+    u32 pos = 0;
+    const u32 count = size / 4;
+    while (pos < count) {
+        const u32 header = buf[pos++];
+        const u32 type = header >> 29;
+        if (type == 0u || type == 2u) {
+            const u32 method = header & 0x1FFCu;
+            const u32 num_data = (header >> 18) & 0x7FFu;
+            const u32 avail = count - pos;
+            const u32 n = (num_data < avail) ? num_data : avail;
+            const u32* const args = buf + pos;
+            pos += n;
+            methods_processed += (int)n;
+            if (n == 0u)
+                continue;
+            if (type == 0u)
+                rsx_cmd_slow_increasing(state, method, args, n);
+            else
+                rsx_cmd_slow_non_increasing(state, method, args, n);
+            /* s_any_trace is -1 until the first traced method resolves it.
+             * Once it resolves to 0, switch to the fast loop for the rest of
+             * this buffer exactly like the old in-loop check did. */
+            if (s_any_trace == 0) {
+                methods_processed += rsx_process_command_buffer_fast(
+                    state, buf + pos, (count - pos) * 4u);
+                break;
+            }
+        } else if (type == 1u) {
+            break;
+        } else {
+            break;
+        }
+    }
+    return methods_processed;
+}
+
+RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size)
+{
+    const u32 count = size / 4;
+    if (RSX_UNLIKELY(count != 0u && s_cmdbuf_log_n < 16))
+        rsx_log_cmdbuf(count, buf[0]);
+    if (RSX_UNLIKELY(s_any_trace != 0))
+        return rsx_process_command_buffer_traced(state, buf, size);
+    return rsx_process_command_buffer_fast(state, buf, size);
 }
 
 /* v39: last NV4097_SET_ANTI_ALIASING_CONTROL value (see the 0x1D7C handler). */

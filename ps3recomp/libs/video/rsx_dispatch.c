@@ -605,7 +605,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
 
     /* Fragment/vertex texture blocks and constant vertex-attribute 4F slots
      * are plain register writes: no folding and no execution callbacks. */
-    if (method >= 0x1A00u && method < 0x1D00u)
+    if (RSX_DSP_LIKELY((method - 0x1A00u) < 0x300u))
         return;
 
     rsx_dispatch_method_special(rsx, method, arg);

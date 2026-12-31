@@ -124,7 +124,7 @@ priv fn clut_load_corner_pair(
 // lut_dim^3 * 3 floats, or either RGBA8 slice is shorter than 4 * pixel_count
 // bytes (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_apply_3dlut_trilinear_rgba8(
@@ -324,7 +324,7 @@ pub fn native_rsx_apply_3dlut_trilinear_rgba8(
 // range or either slice is shorter than 3 * pixel_count floats (destination
 // untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rec709_to_rec2020_batch(
@@ -512,11 +512,7 @@ pub fn native_rsx_rec709_to_rec2020_batch(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
-priv fn clut_pq_oetf_nits(nits: f32) -> f32 {
-    if std.f32.is_nan(nits) {
-        return 0.0f32
-    }
-    let y = std.f32.clamp(nits / 10000.0f32, 0.0f32, 1.0f32)
+priv fn clut_pq_oetf_from_y(y: f32) -> f32 {
     if y <= 0.0f32 {
         return 0.0f32
     }
@@ -532,6 +528,16 @@ priv fn clut_pq_oetf_nits(nits: f32) -> f32 {
     std.f32.pow(base, m2)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn clut_pq_oetf_nits(nits: f32) -> f32 {
+    if std.f32.is_nan(nits) {
+        return 0.0f32
+    }
+    let y = std.f32.clamp(nits / 10000.0f32, 0.0f32, 1.0f32)
+    clut_pq_oetf_from_y(y)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 3: SMPTE ST.2084 (PQ) HDR10 OETF batch encoder.
 //
@@ -542,7 +548,7 @@ priv fn clut_pq_oetf_nits(nits: f32) -> f32 {
 // Returns count, or -1 when count overflows the non-negative i32 range or
 // either slice is shorter than count floats (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pq_st2084_encode_batch(
@@ -558,7 +564,28 @@ pub fn native_rsx_pq_st2084_encode_batch(
         return -1i32
     }
 
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let tenk8 = std.simd.f32x8.splat(10000.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(linear_nits, i)
+        let safe = std.simd.f32x8.select(v != v, zero8, v)
+        let yv = std.simd.f32x8.clamp(
+            std.simd.f32x8.div(safe, tenk8),
+            0.0f32,
+            1.0f32,
+        )
+        let ya = std.simd.f32x8.to_array(yv)
+        out_pq[i] = clut_pq_oetf_from_y(ya[0])
+        out_pq[i + 1u64] = clut_pq_oetf_from_y(ya[1])
+        out_pq[i + 2u64] = clut_pq_oetf_from_y(ya[2])
+        out_pq[i + 3u64] = clut_pq_oetf_from_y(ya[3])
+        out_pq[i + 4u64] = clut_pq_oetf_from_y(ya[4])
+        out_pq[i + 5u64] = clut_pq_oetf_from_y(ya[5])
+        out_pq[i + 6u64] = clut_pq_oetf_from_y(ya[6])
+        out_pq[i + 7u64] = clut_pq_oetf_from_y(ya[7])
+        i += 8u64
+    }
     while i < n {
         out_pq[i] = clut_pq_oetf_nits(linear_nits[i])
         i += 1u64
@@ -579,7 +606,7 @@ pub fn native_rsx_pq_st2084_encode_batch(
 // Returns 256, or -1 when any parameter is invalid or out_lut has fewer than
 // 256 slots (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_build_gamma_lut_u8(
@@ -599,7 +626,59 @@ pub fn native_rsx_build_gamma_lut_u8(
     }
 
     let inv_255 = 1.0f32 / 255.0f32
+    let inv_v = std.simd.f32x8.splat(inv_255)
+    let half_v = std.simd.f32x8.splat(0.5f32)
+    let cont_v = std.simd.f32x8.splat(contrast)
+    let bright_v = std.simd.f32x8.splat(brightness)
+    let scale_v = std.simd.f32x8.splat(255.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= 256u64 {
+        let xv = std.simd.f32x8.mul(
+            std.simd.u32x8.to_f32(std.simd.u32x8.from_array([
+                i.to_u32(), (i + 1u64).to_u32(), (i + 2u64).to_u32(),
+                (i + 3u64).to_u32(), (i + 4u64).to_u32(),
+                (i + 5u64).to_u32(), (i + 6u64).to_u32(),
+                (i + 7u64).to_u32(),
+            ])),
+            inv_v,
+        )
+        let y0 = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.sub(xv, half_v),
+                    cont_v,
+                ),
+                half_v,
+            ),
+            bright_v,
+        )
+        let yv = std.simd.f32x8.clamp(y0, 0.0f32, 1.0f32)
+        let ya = std.simd.f32x8.to_array(yv)
+        let zv = std.simd.f32x8.from_array([
+            std.f32.pow(ya[0], gamma), std.f32.pow(ya[1], gamma),
+            std.f32.pow(ya[2], gamma), std.f32.pow(ya[3], gamma),
+            std.f32.pow(ya[4], gamma), std.f32.pow(ya[5], gamma),
+            std.f32.pow(ya[6], gamma), std.f32.pow(ya[7], gamma),
+        ])
+        let clamped = std.simd.f32x8.clamp(zv, 0.0f32, 1.0f32)
+        let out8 = std.simd.u32x8.to_array(
+            std.simd.f32x8.to_u32(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(clamped, scale_v),
+                    half_v,
+                ),
+            ),
+        )
+        out_lut[i] = out8[0].to_u8()
+        out_lut[i + 1u64] = out8[1].to_u8()
+        out_lut[i + 2u64] = out8[2].to_u8()
+        out_lut[i + 3u64] = out8[3].to_u8()
+        out_lut[i + 4u64] = out8[4].to_u8()
+        out_lut[i + 5u64] = out8[5].to_u8()
+        out_lut[i + 6u64] = out8[6].to_u8()
+        out_lut[i + 7u64] = out8[7].to_u8()
+        i += 8u64
+    }
     while i < 256u64 {
         let x = i.to_f32() * inv_255
         let y0 = (x - 0.5f32) * contrast + 0.5f32 + brightness

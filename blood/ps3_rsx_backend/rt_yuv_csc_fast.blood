@@ -97,7 +97,7 @@ priv fn ycsc_k_shift8_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
 // Returns `(w * h) as i32`, or -1 when `w` or `h` is zero, `w * h` exceeds
 // the non-negative i32 range, or any slice is too short (outputs untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rgba8_to_ycbcr709_420(
@@ -296,7 +296,7 @@ pub fn native_rsx_rgba8_to_ycbcr709_420(
 // Returns `(w * h) as i32`, or -1 when `w` or `h` is zero, `w * h` exceeds
 // the non-negative i32 range, or any slice is too short (output untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_ycbcr709_420_to_rgba8(
@@ -550,7 +550,7 @@ pub fn native_rsx_ycbcr709_420_to_rgba8(
 // range, either input slice is shorter than `count * 4` bytes, or
 // `out_mse4` has fewer than 4 floats (output untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_mse_rgba8(
@@ -590,6 +590,58 @@ pub fn native_rsx_compute_mse_rgba8(
         3u8, 7u8, 11u8, 15u8,
     ])
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let off = i * 4u64
+        let av0 = std.simd.u8x16.load(a_rgba, off)
+        let bv0 = std.simd.u8x16.load(b_rgba, off)
+        let av1 = std.simd.u8x16.load(a_rgba, off + 16u64)
+        let bv1 = std.simd.u8x16.load(b_rgba, off + 16u64)
+        let av2 = std.simd.u8x16.load(a_rgba, off + 32u64)
+        let bv2 = std.simd.u8x16.load(b_rgba, off + 32u64)
+        let av3 = std.simd.u8x16.load(a_rgba, off + 48u64)
+        let bv3 = std.simd.u8x16.load(b_rgba, off + 48u64)
+        let d0 = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(av0, bv0),
+            std.simd.u8x16.min(av0, bv0),
+        )
+        let d1 = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(av1, bv1),
+            std.simd.u8x16.min(av1, bv1),
+        )
+        let d2 = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(av2, bv2),
+            std.simd.u8x16.min(av2, bv2),
+        )
+        let d3 = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(av3, bv3),
+            std.simd.u8x16.min(av3, bv3),
+        )
+        let dt0 = std.simd.u8x16.swizzle(d0, transpose)
+        let dt1 = std.simd.u8x16.swizzle(d1, transpose)
+        let dt2 = std.simd.u8x16.swizzle(d2, transpose)
+        let dt3 = std.simd.u8x16.swizzle(d3, transpose)
+        let sa0 = std.simd.u32x4.to_array(
+            std.simd.u8x16.udot(zero32, dt0, dt0),
+        )
+        let sa1 = std.simd.u32x4.to_array(
+            std.simd.u8x16.udot(zero32, dt1, dt1),
+        )
+        let sa2 = std.simd.u32x4.to_array(
+            std.simd.u8x16.udot(zero32, dt2, dt2),
+        )
+        let sa3 = std.simd.u32x4.to_array(
+            std.simd.u8x16.udot(zero32, dt3, dt3),
+        )
+        sum_r += sa0[0].to_u64() + sa1[0].to_u64() +
+            sa2[0].to_u64() + sa3[0].to_u64()
+        sum_g += sa0[1].to_u64() + sa1[1].to_u64() +
+            sa2[1].to_u64() + sa3[1].to_u64()
+        sum_b += sa0[2].to_u64() + sa1[2].to_u64() +
+            sa2[2].to_u64() + sa3[2].to_u64()
+        sum_a += sa0[3].to_u64() + sa1[3].to_u64() +
+            sa2[3].to_u64() + sa3[3].to_u64()
+        i += 16u64
+    }
     while i + 8u64 <= n {
         let off = i * 4u64
         let av0 = std.simd.u8x16.load(a_rgba, off)

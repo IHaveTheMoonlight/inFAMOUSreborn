@@ -104,6 +104,34 @@ priv fn msaa_r_resolve_px(
 }
 
 // ----------------------------------------------------------------------------
+// Resolve two adjacent 16-byte 4-sample RGBA8 pixels with one u8x32 usdot.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn msaa_r_resolve_pair_px(
+    v: simd<u8, 32>,
+    gather32: simd<u8, 32>,
+    ones32: simd<i8, 32>,
+    zero_i32x8: simd<i32, 8>,
+    round_bias8: simd<u32, 8>,
+) -> (u32, u32) {
+    let grouped = std.simd.u8x32.swizzle(v, gather32)
+    let sums = std.simd.u8x32.usdot(zero_i32x8, grouped, ones32)
+    let si = std.simd.i32x8.to_array(sums)
+    let sums_u = std.simd.u32x8.from_array([
+        si[0].to_u32(), si[1].to_u32(), si[2].to_u32(), si[3].to_u32(),
+        si[4].to_u32(), si[5].to_u32(), si[6].to_u32(), si[7].to_u32(),
+    ])
+    let avg = std.simd.u32x8.wrapping_add(sums_u, round_bias8) >> 2u32
+    let lanes = std.simd.u32x8.to_array(avg)
+    let p0 = lanes[0] | (lanes[1] << 8u32) |
+        (lanes[2] << 16u32) | (lanes[3] << 24u32)
+    let p1 = lanes[4] | (lanes[5] << 8u32) |
+        (lanes[6] << 16u32) | (lanes[7] << 24u32)
+    (p0, p1)
+}
+
+// ----------------------------------------------------------------------------
 // Kernel 2: 4x MSAA RGBA8 -> 1x RGBA8 resolve.
 //
 // Source layout is 16 bytes per pixel: four contiguous RGBA8 samples
@@ -145,40 +173,37 @@ pub fn native_rsx_msaa4x_resolve_rgba8(
     let zero32 = std.simd.u32x4.splat(0u32)
     let round_bias = std.simd.u32x4.splat(2u32)
     let shift2 = std.simd.u32x4.splat(2u32)
+    let gather32 = std.simd.u8x32.from_array([
+        0u8, 4u8, 8u8, 12u8,
+        1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8,
+        3u8, 7u8, 11u8, 15u8,
+        0u8, 4u8, 8u8, 12u8,
+        1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8,
+        3u8, 7u8, 11u8, 15u8,
+    ])
+    let ones32 = std.simd.i8x32.splat(1i8)
+    let zero_i32x8 = std.simd.i32x8.splat(0i32)
+    let round_bias8 = std.simd.u32x8.splat(2u32)
     let p: u64 = 0u64
     while p + 8u64 <= count {
         let s = p * 16u64
-        let a0 = msaa_r_resolve_px(
-            std.simd.u8x16.load(src_4x, s), gather, ones16,
-            zero32, round_bias, shift2,
+        let (a0, a1) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s), gather32, ones32,
+            zero_i32x8, round_bias8,
         )
-        let a1 = msaa_r_resolve_px(
-            std.simd.u8x16.load(src_4x, s + 16u64), gather, ones16,
-            zero32, round_bias, shift2,
+        let (a2, a3) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s + 32u64), gather32, ones32,
+            zero_i32x8, round_bias8,
         )
-        let a2 = msaa_r_resolve_px(
-            std.simd.u8x16.load(src_4x, s + 32u64), gather, ones16,
-            zero32, round_bias, shift2,
+        let (a4, a5) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s + 64u64), gather32, ones32,
+            zero_i32x8, round_bias8,
         )
-        let a3 = msaa_r_resolve_px(
-            std.simd.u8x16.load(src_4x, s + 48u64), gather, ones16,
-            zero32, round_bias, shift2,
-        )
-        let a4 = msaa_r_resolve_px(
-            std.simd.u8x16.load(src_4x, s + 64u64), gather, ones16,
-            zero32, round_bias, shift2,
-        )
-        let a5 = msaa_r_resolve_px(
-            std.simd.u8x16.load(src_4x, s + 80u64), gather, ones16,
-            zero32, round_bias, shift2,
-        )
-        let a6 = msaa_r_resolve_px(
-            std.simd.u8x16.load(src_4x, s + 96u64), gather, ones16,
-            zero32, round_bias, shift2,
-        )
-        let a7 = msaa_r_resolve_px(
-            std.simd.u8x16.load(src_4x, s + 112u64), gather, ones16,
-            zero32, round_bias, shift2,
+        let (a6, a7) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s + 96u64), gather32, ones32,
+            zero_i32x8, round_bias8,
         )
         let packed8 = std.simd.u32x8.from_array([
             a0, a1, a2, a3, a4, a5, a6, a7,

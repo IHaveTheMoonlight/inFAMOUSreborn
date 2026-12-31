@@ -33,7 +33,7 @@ namespace ps3_rsx_backend
 // An empty rectangle (`rw == 0` or `rh == 0`) returns 0 after validation.
 // Returns `rw * rh` on success, or -1 when validation fails.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_clear_rgba8_rect_simd(
@@ -135,7 +135,7 @@ pub fn native_rsx_clear_rgba8_rect_simd(
 // Returns `count` on success, or -1 when validation fails (destination
 // untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_clear_rgba32f_simd(
@@ -187,6 +187,14 @@ pub fn native_rsx_clear_rgba32f_simd(
     count.to_i32()
 }
 
+// Pack four non-negative i32 channels into one little-endian RGBA8 word.
+@inline(always)
+@overflow(wrap)
+priv fn rtclr_pack_rgba(r: i32, g: i32, b: i32, a: i32) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) |
+        (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 3: premultiplied-source alpha-over blend on RGBA8.
 //
@@ -202,7 +210,7 @@ pub fn native_rsx_clear_rgba32f_simd(
 // `count` fits in i32. Returns `count` on success, or -1 on validation failure
 // (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_alpha_over_premul_rgba8(
@@ -239,7 +247,146 @@ pub fn native_rsx_alpha_over_premul_rgba8(
     let c127 = std.simd.f32x4.splat(127.0f32)
     let inv255 = std.simd.f32x4.splat(1.0f32 / 255.0f32)
     let max255 = std.simd.u32x4.splat(255u32)
+    let zero_i32x8 = std.simd.i32x8.splat(0i32)
+    let max255_i32x8 = std.simd.i32x8.splat(255i32)
+    let c127_8 = std.simd.f32x8.splat(127.0f32)
+    let inv255_8 = std.simd.f32x8.splat(1.0f32 / 255.0f32)
+    let m_r32 = std.simd.i8x32.from_array([
+        1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8,
+        1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8,
+        1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8,
+        1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8,
+    ])
+    let m_g32 = std.simd.i8x32.from_array([
+        0i8, 1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8,
+        0i8, 1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8,
+        0i8, 1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8,
+        0i8, 1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8,
+    ])
+    let m_b32 = std.simd.i8x32.from_array([
+        0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8, 0i8,
+        0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8, 0i8,
+        0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8, 0i8,
+        0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8, 0i8,
+    ])
+    let m_a32 = std.simd.i8x32.from_array([
+        0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8,
+        0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8,
+        0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8,
+        0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8,
+    ])
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let off = i * 4u64
+        let sv = std.simd.u8x32.load(src, off)
+        let dv = std.simd.u8x32.load(dst, off)
+        let sa_in = std.simd.u8x32.usdot(zero_i32x8, sv, m_a32)
+        let inv4 = std.simd.i32x8.wrapping_sub(max255_i32x8, sa_in)
+        let invf = std.simd.i32x8.to_f32(inv4)
+        let sr = std.simd.i32x8.clamp(
+            std.simd.i32x8.wrapping_add(
+                std.simd.u8x32.usdot(zero_i32x8, sv, m_r32),
+                std.simd.f32x8.to_i32(
+                    std.simd.f32x8.mul(
+                        std.simd.f32x8.add(
+                            std.simd.f32x8.mul(
+                                std.simd.i32x8.to_f32(
+                                    std.simd.u8x32.usdot(zero_i32x8, dv, m_r32),
+                                ),
+                                invf,
+                            ),
+                            c127_8,
+                        ),
+                        inv255_8,
+                    ),
+                ),
+            ),
+            0i32,
+            255i32,
+        )
+        let sg = std.simd.i32x8.clamp(
+            std.simd.i32x8.wrapping_add(
+                std.simd.u8x32.usdot(zero_i32x8, sv, m_g32),
+                std.simd.f32x8.to_i32(
+                    std.simd.f32x8.mul(
+                        std.simd.f32x8.add(
+                            std.simd.f32x8.mul(
+                                std.simd.i32x8.to_f32(
+                                    std.simd.u8x32.usdot(zero_i32x8, dv, m_g32),
+                                ),
+                                invf,
+                            ),
+                            c127_8,
+                        ),
+                        inv255_8,
+                    ),
+                ),
+            ),
+            0i32,
+            255i32,
+        )
+        let sb = std.simd.i32x8.clamp(
+            std.simd.i32x8.wrapping_add(
+                std.simd.u8x32.usdot(zero_i32x8, sv, m_b32),
+                std.simd.f32x8.to_i32(
+                    std.simd.f32x8.mul(
+                        std.simd.f32x8.add(
+                            std.simd.f32x8.mul(
+                                std.simd.i32x8.to_f32(
+                                    std.simd.u8x32.usdot(zero_i32x8, dv, m_b32),
+                                ),
+                                invf,
+                            ),
+                            c127_8,
+                        ),
+                        inv255_8,
+                    ),
+                ),
+            ),
+            0i32,
+            255i32,
+        )
+        let sa = std.simd.i32x8.clamp(
+            std.simd.i32x8.wrapping_add(
+                sa_in,
+                std.simd.f32x8.to_i32(
+                    std.simd.f32x8.mul(
+                        std.simd.f32x8.add(
+                            std.simd.f32x8.mul(
+                                std.simd.i32x8.to_f32(
+                                    std.simd.u8x32.usdot(zero_i32x8, dv, m_a32),
+                                ),
+                                invf,
+                            ),
+                            c127_8,
+                        ),
+                        inv255_8,
+                    ),
+                ),
+            ),
+            0i32,
+            255i32,
+        )
+        let ra = std.simd.i32x8.to_array(sr)
+        let ga = std.simd.i32x8.to_array(sg)
+        let ba = std.simd.i32x8.to_array(sb)
+        let aa = std.simd.i32x8.to_array(sa)
+        std.simd.u32x8.store(
+            std.simd.u32x8.from_array([
+                rtclr_pack_rgba(ra[0], ga[0], ba[0], aa[0]),
+                rtclr_pack_rgba(ra[1], ga[1], ba[1], aa[1]),
+                rtclr_pack_rgba(ra[2], ga[2], ba[2], aa[2]),
+                rtclr_pack_rgba(ra[3], ga[3], ba[3], aa[3]),
+                rtclr_pack_rgba(ra[4], ga[4], ba[4], aa[4]),
+                rtclr_pack_rgba(ra[5], ga[5], ba[5], aa[5]),
+                rtclr_pack_rgba(ra[6], ga[6], ba[6], aa[6]),
+                rtclr_pack_rgba(ra[7], ga[7], ba[7], aa[7]),
+            ]),
+            mut dst,
+            off,
+        )
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let off = i * 4u64
         let sv = std.simd.u8x16.load(src, off)

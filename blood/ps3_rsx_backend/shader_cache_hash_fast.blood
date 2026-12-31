@@ -192,6 +192,17 @@ pub fn native_rsx_fp_ucode_hash64(ucode: [u8], byte_len: u32) -> u64 {
     }
     let st = RsxHashState {}
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        rsx_hash_absorb32(mut st, ucode, i)
+        rsx_hash_absorb32(mut st, ucode, i + 32u64)
+        rsx_hash_absorb32(mut st, ucode, i + 64u64)
+        rsx_hash_absorb32(mut st, ucode, i + 96u64)
+        rsx_hash_absorb32(mut st, ucode, i + 128u64)
+        rsx_hash_absorb32(mut st, ucode, i + 160u64)
+        rsx_hash_absorb32(mut st, ucode, i + 192u64)
+        rsx_hash_absorb32(mut st, ucode, i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
         rsx_hash_absorb32(mut st, ucode, i)
         rsx_hash_absorb32(mut st, ucode, i + 32u64)
@@ -242,6 +253,20 @@ pub fn native_rsx_ucode_eq_simd(a: [u8], b: [u8], byte_len: u32) -> i32 {
     let zero16 = std.simd.u8x16.splat(0u8)
     let zero32 = std.simd.u8x32.splat(0u8)
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let d0 = std.simd.u8x32.load(a, i) ^ std.simd.u8x32.load(b, i)
+        let d1 = std.simd.u8x32.load(a, i + 32u64) ^ std.simd.u8x32.load(b, i + 32u64)
+        let d2 = std.simd.u8x32.load(a, i + 64u64) ^ std.simd.u8x32.load(b, i + 64u64)
+        let d3 = std.simd.u8x32.load(a, i + 96u64) ^ std.simd.u8x32.load(b, i + 96u64)
+        let d4 = std.simd.u8x32.load(a, i + 128u64) ^ std.simd.u8x32.load(b, i + 128u64)
+        let d5 = std.simd.u8x32.load(a, i + 160u64) ^ std.simd.u8x32.load(b, i + 160u64)
+        let d6 = std.simd.u8x32.load(a, i + 192u64) ^ std.simd.u8x32.load(b, i + 192u64)
+        let d7 = std.simd.u8x32.load(a, i + 224u64) ^ std.simd.u8x32.load(b, i + 224u64)
+        if std.simd.boolx32.bitmask((((d0 | d1) | (d2 | d3)) | ((d4 | d5) | (d6 | d7))) != zero32) != 0u32 {
+            return 0i32
+        }
+        i += 256u64
+    }
     while i + 128u64 <= n {
         let d0 = std.simd.u8x32.load(a, i) ^ std.simd.u8x32.load(b, i)
         let d1 = std.simd.u8x32.load(a, i + 32u64) ^ std.simd.u8x32.load(b, i + 32u64)
@@ -358,6 +383,45 @@ pub fn native_rsx_pso_key_hash64(words: [u32], count: u32) -> u64 {
     let s2 = RSX_PSO_SEED2
     let s3 = RSX_PSO_SEED3
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let w0 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(words, i))
+        let w1 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(words, i + 8u64))
+        let w2 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(words, i + 16u64))
+        let w3 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(words, i + 24u64))
+        s0 = rsx_wymix(s0 ^ w0[0].to_u64(), RSX_WY_K0)
+        s1 = rsx_wymix(s1 ^ w0[1].to_u64(), RSX_WY_K1)
+        s2 = rsx_wymix(s2 ^ w0[2].to_u64(), RSX_WY_K2)
+        s3 = rsx_wymix(s3 ^ w0[3].to_u64(), RSX_WY_K3)
+        s0 = rsx_wymix(s0 ^ w0[4].to_u64(), RSX_WY_K0)
+        s1 = rsx_wymix(s1 ^ w0[5].to_u64(), RSX_WY_K1)
+        s2 = rsx_wymix(s2 ^ w0[6].to_u64(), RSX_WY_K2)
+        s3 = rsx_wymix(s3 ^ w0[7].to_u64(), RSX_WY_K3)
+        s0 = rsx_wymix(s0 ^ w1[0].to_u64(), RSX_WY_K0)
+        s1 = rsx_wymix(s1 ^ w1[1].to_u64(), RSX_WY_K1)
+        s2 = rsx_wymix(s2 ^ w1[2].to_u64(), RSX_WY_K2)
+        s3 = rsx_wymix(s3 ^ w1[3].to_u64(), RSX_WY_K3)
+        s0 = rsx_wymix(s0 ^ w1[4].to_u64(), RSX_WY_K0)
+        s1 = rsx_wymix(s1 ^ w1[5].to_u64(), RSX_WY_K1)
+        s2 = rsx_wymix(s2 ^ w1[6].to_u64(), RSX_WY_K2)
+        s3 = rsx_wymix(s3 ^ w1[7].to_u64(), RSX_WY_K3)
+        s0 = rsx_wymix(s0 ^ w2[0].to_u64(), RSX_WY_K0)
+        s1 = rsx_wymix(s1 ^ w2[1].to_u64(), RSX_WY_K1)
+        s2 = rsx_wymix(s2 ^ w2[2].to_u64(), RSX_WY_K2)
+        s3 = rsx_wymix(s3 ^ w2[3].to_u64(), RSX_WY_K3)
+        s0 = rsx_wymix(s0 ^ w2[4].to_u64(), RSX_WY_K0)
+        s1 = rsx_wymix(s1 ^ w2[5].to_u64(), RSX_WY_K1)
+        s2 = rsx_wymix(s2 ^ w2[6].to_u64(), RSX_WY_K2)
+        s3 = rsx_wymix(s3 ^ w2[7].to_u64(), RSX_WY_K3)
+        s0 = rsx_wymix(s0 ^ w3[0].to_u64(), RSX_WY_K0)
+        s1 = rsx_wymix(s1 ^ w3[1].to_u64(), RSX_WY_K1)
+        s2 = rsx_wymix(s2 ^ w3[2].to_u64(), RSX_WY_K2)
+        s3 = rsx_wymix(s3 ^ w3[3].to_u64(), RSX_WY_K3)
+        s0 = rsx_wymix(s0 ^ w3[4].to_u64(), RSX_WY_K0)
+        s1 = rsx_wymix(s1 ^ w3[5].to_u64(), RSX_WY_K1)
+        s2 = rsx_wymix(s2 ^ w3[6].to_u64(), RSX_WY_K2)
+        s3 = rsx_wymix(s3 ^ w3[7].to_u64(), RSX_WY_K3)
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let w = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(words, i))
         let w1 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(words, i + 8u64))

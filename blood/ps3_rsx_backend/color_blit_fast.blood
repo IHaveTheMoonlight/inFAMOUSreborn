@@ -66,7 +66,7 @@ priv fn col_blt_yuv_pack(c: i32, d: i32, e: i32) -> u32 {
 // Returns width * height pixels converted, 0 for an empty frame, or -1 when a
 // pitch is too small, a slice is too short, or the pixel count overflows i32.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_yuv420_to_rgba8(
@@ -196,7 +196,7 @@ priv fn col_blt_box4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
 // is zero, or -1 when a pitch is too small, a slice is too short, or the
 // output pixel count overflows i32.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rgba8_downsample_2x2(
@@ -266,6 +266,38 @@ pub fn native_rsx_rgba8_downsample_2x2(
         0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8,
         2u8, 6u8, 10u8, 14u8, 3u8, 7u8, 11u8, 15u8,
     ])
+    let ones32 = std.simd.i8x32.splat(1i8)
+    let zero_i32x8 = std.simd.i32x8.splat(0i32)
+    let top_pat_even = std.simd.u8x32.from_array([
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let bot_pat_even = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    ])
+    let top_pat_odd = std.simd.u8x32.from_array([
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let bot_pat_odd = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    ])
+    let transpose4x232 = std.simd.u8x32.from_array([
+        0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8, 3u8, 7u8, 11u8, 15u8,
+        0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8, 3u8, 7u8, 11u8, 15u8,
+    ])
 
     let y: u32 = 0u32
     while y < dst_h {
@@ -273,6 +305,46 @@ pub fn native_rsx_rgba8_downsample_2x2(
         let r1 = r0 + sp
         let drow = y.to_u64() * dp
         let x: u32 = 0u32
+        while x + 4u32 <= dst_w {
+            let sx = (x.to_u64() * 2u64) * 4u64
+            let top = std.simd.u8x32.load(src, r0 + sx)
+            let bot = std.simd.u8x32.load(src, r1 + sx)
+            let me = std.simd.u8x32.swizzle(top, top_pat_even) |
+                std.simd.u8x32.swizzle(bot, bot_pat_even)
+            let tre = std.simd.u8x32.swizzle(me, transpose4x232)
+            let sums_e = std.simd.i32x8.to_array(
+                std.simd.u8x32.usdot(zero_i32x8, tre, ones32),
+            )
+            let mo = std.simd.u8x32.swizzle(top, top_pat_odd) |
+                std.simd.u8x32.swizzle(bot, bot_pat_odd)
+            let tro = std.simd.u8x32.swizzle(mo, transpose4x232)
+            let sums_o = std.simd.i32x8.to_array(
+                std.simd.u8x32.usdot(zero_i32x8, tro, ones32),
+            )
+            let p0 = (((sums_e[0] + 2i32) >> 2i32).to_u32()) |
+                ((((sums_e[1] + 2i32) >> 2i32).to_u32()) << 8u32) |
+                ((((sums_e[2] + 2i32) >> 2i32).to_u32()) << 16u32) |
+                ((((sums_e[3] + 2i32) >> 2i32).to_u32()) << 24u32)
+            let p1 = (((sums_o[0] + 2i32) >> 2i32).to_u32()) |
+                ((((sums_o[1] + 2i32) >> 2i32).to_u32()) << 8u32) |
+                ((((sums_o[2] + 2i32) >> 2i32).to_u32()) << 16u32) |
+                ((((sums_o[3] + 2i32) >> 2i32).to_u32()) << 24u32)
+            let p2 = (((sums_e[4] + 2i32) >> 2i32).to_u32()) |
+                ((((sums_e[5] + 2i32) >> 2i32).to_u32()) << 8u32) |
+                ((((sums_e[6] + 2i32) >> 2i32).to_u32()) << 16u32) |
+                ((((sums_e[7] + 2i32) >> 2i32).to_u32()) << 24u32)
+            let p3 = (((sums_o[4] + 2i32) >> 2i32).to_u32()) |
+                ((((sums_o[5] + 2i32) >> 2i32).to_u32()) << 8u32) |
+                ((((sums_o[6] + 2i32) >> 2i32).to_u32()) << 16u32) |
+                ((((sums_o[7] + 2i32) >> 2i32).to_u32()) << 24u32)
+            let doff = drow + x.to_u64() * 4u64
+            std.simd.u32x4.store(
+                std.simd.u32x4.from_array([p0, p1, p2, p3]),
+                mut dst,
+                doff,
+            )
+            x += 4u32
+        }
         while x + 2u32 <= dst_w {
             let sx = (x.to_u64() * 2u64) * 4u64
             let top = std.simd.u8x16.load(src, r0 + sx)
@@ -348,7 +420,7 @@ pub fn native_rsx_rgba8_downsample_2x2(
 // Returns pixel_count, or -1 when the slices are too small or pixel_count
 // overflows i32.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bgra8_to_rgba8_simd(
@@ -370,7 +442,57 @@ pub fn native_rsx_bgra8_to_rgba8_simd(
     let keep_ag = std.simd.u32x4.splat(0xFF00FF00u32)
     let low_byte = std.simd.u32x4.splat(0x000000FFu32)
     let i: u64 = 0u64
-    while i + 8u64 <= count {
+    while i + 32u64 <= count {
+        let off = i * 4u64
+        let p0 = std.simd.u32x8.load(src, off)
+        let p1 = std.simd.u32x8.load(src, off + 32u64)
+        let p2 = std.simd.u32x8.load(src, off + 64u64)
+        let p3 = std.simd.u32x8.load(src, off + 96u64)
+        std.simd.u32x8.store(
+            (p0 & keep_ag8) | ((p0 & low_byte8) << 16u32) |
+                ((p0 >> 16u32) & low_byte8),
+            mut dst,
+            off,
+        )
+        std.simd.u32x8.store(
+            (p1 & keep_ag8) | ((p1 & low_byte8) << 16u32) |
+                ((p1 >> 16u32) & low_byte8),
+            mut dst,
+            off + 32u64,
+        )
+        std.simd.u32x8.store(
+            (p2 & keep_ag8) | ((p2 & low_byte8) << 16u32) |
+                ((p2 >> 16u32) & low_byte8),
+            mut dst,
+            off + 64u64,
+        )
+        std.simd.u32x8.store(
+            (p3 & keep_ag8) | ((p3 & low_byte8) << 16u32) |
+                ((p3 >> 16u32) & low_byte8),
+            mut dst,
+            off + 96u64,
+        )
+        i += 32u64
+    }
+    if i + 16u64 <= count {
+        let off = i * 4u64
+        let p0 = std.simd.u32x8.load(src, off)
+        let p1 = std.simd.u32x8.load(src, off + 32u64)
+        std.simd.u32x8.store(
+            (p0 & keep_ag8) | ((p0 & low_byte8) << 16u32) |
+                ((p0 >> 16u32) & low_byte8),
+            mut dst,
+            off,
+        )
+        std.simd.u32x8.store(
+            (p1 & keep_ag8) | ((p1 & low_byte8) << 16u32) |
+                ((p1 >> 16u32) & low_byte8),
+            mut dst,
+            off + 32u64,
+        )
+        i += 16u64
+    }
+    if i + 8u64 <= count {
         let off = i * 4u64
         let p = std.simd.u32x8.load(src, off)
         let swapped = (p & keep_ag8) |
@@ -418,6 +540,28 @@ priv fn col_blt_rgba16f_channel_to_u8(bits: u16) -> u32 {
     std.f32.to_u32_sat(clamped * 255.0f32 + 0.5f32)
 }
 
+// Quantize eight half-float channels loaded as f32 lanes to u32 in 0..255.
+@inline(always)
+@overflow(wrap)
+priv fn col_blt_f16x8_to_u32(v: simd<f32, 8>) -> [u32; 8] {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let safe = std.simd.f32x8.select(v != v, zero, v)
+    let clamped = std.simd.f32x8.clamp(safe, 0.0f32, 1.0f32)
+    let scaled = std.simd.f32x8.add(
+        std.simd.f32x8.mul(clamped, std.simd.f32x8.splat(255.0f32)),
+        std.simd.f32x8.splat(0.5f32),
+    )
+    std.simd.u32x8.to_array(std.simd.f32x8.to_u32(scaled))
+}
+
+// Pack four RGBA channels from an eight-lane array starting at `base`.
+@inline(always)
+@overflow(wrap)
+priv fn col_blt_pack_lanes4(a: [u32; 8], base: u64) -> u32 {
+    a[base] | (a[base + 1u64] << 8u32) |
+        (a[base + 2u64] << 16u32) | (a[base + 3u64] << 24u32)
+}
+
 // ----------------------------------------------------------------------------
 // Convert one big-endian RGBA16F pixel (8 bytes at `s`) to packed RGBA8 u32.
 // ----------------------------------------------------------------------------
@@ -443,7 +587,7 @@ priv fn col_blt_rgba16f_pixel_pack(src_be: [u8], s: u64) -> u32 {
 // Returns pixel_count, or -1 when the slices are too small or pixel_count
 // overflows i32.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rgba16f_be_to_rgba8(
@@ -461,18 +605,44 @@ pub fn native_rsx_rgba16f_be_to_rgba8(
         return -1i32
     }
 
+    let bswap16 = std.simd.u8x32.from_array([
+        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+    ])
+    let tmp: [u8; 32] = [0u8; 32]
     let i: u64 = 0u64
     while i + 8u64 <= count {
         let s = i * 8u64
+        let sw0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, s), bswap16)
+        std.simd.u8x32.store(sw0, mut tmp, 0u64)
+        let r0 = col_blt_f16x8_to_u32(
+            std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp, 0u64)),
+        )
+        let r1 = col_blt_f16x8_to_u32(
+            std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp, 16u64)),
+        )
+        let sw1 = std.simd.u8x32.swizzle(
+            std.simd.u8x32.load(src_be, s + 32u64),
+            bswap16,
+        )
+        std.simd.u8x32.store(sw1, mut tmp, 0u64)
+        let r2 = col_blt_f16x8_to_u32(
+            std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp, 0u64)),
+        )
+        let r3 = col_blt_f16x8_to_u32(
+            std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp, 16u64)),
+        )
         let packed8 = std.simd.u32x8.from_array([
-            col_blt_rgba16f_pixel_pack(src_be, s),
-            col_blt_rgba16f_pixel_pack(src_be, s + 8u64),
-            col_blt_rgba16f_pixel_pack(src_be, s + 16u64),
-            col_blt_rgba16f_pixel_pack(src_be, s + 24u64),
-            col_blt_rgba16f_pixel_pack(src_be, s + 32u64),
-            col_blt_rgba16f_pixel_pack(src_be, s + 40u64),
-            col_blt_rgba16f_pixel_pack(src_be, s + 48u64),
-            col_blt_rgba16f_pixel_pack(src_be, s + 56u64),
+            col_blt_pack_lanes4(r0, 0u64),
+            col_blt_pack_lanes4(r0, 4u64),
+            col_blt_pack_lanes4(r1, 0u64),
+            col_blt_pack_lanes4(r1, 4u64),
+            col_blt_pack_lanes4(r2, 0u64),
+            col_blt_pack_lanes4(r2, 4u64),
+            col_blt_pack_lanes4(r3, 0u64),
+            col_blt_pack_lanes4(r3, 4u64),
         ])
         std.simd.u32x8.store(packed8, mut dst_rgba8, i * 4u64)
         i += 8u64

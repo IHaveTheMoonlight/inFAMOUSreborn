@@ -110,7 +110,7 @@ s32 cellNetInitialize(void)
     if (PPU_MEM_UNLIKELY(net_trace_on()))
         net_trace_initialize();
 
-    if (NET_LOAD_RLX32(&s_net_initialized))
+    if (PPU_MEM_UNLIKELY(NET_LOAD_RLX32(&s_net_initialized)))
         return (s32)CELL_NET_ERROR_ALREADY_INITIALIZED;
 
     if (!NET_LOAD_RLX32(&s_net_pool_initialized))
@@ -126,7 +126,7 @@ s32 cellNetFinalize(void)
     if (PPU_MEM_UNLIKELY(net_trace_on()))
         net_trace_finalize();
 
-    if (!NET_LOAD_RLX32(&s_net_initialized))
+    if (PPU_MEM_UNLIKELY(!NET_LOAD_RLX32(&s_net_initialized)))
         return (s32)CELL_NET_ERROR_NOT_INITIALIZED;
 
     NET_STORE_RLX32(&s_net_initialized, 0);
@@ -142,7 +142,7 @@ s32 cellNetResolverCreate(u32* resolver_id)
     if (PPU_MEM_UNLIKELY(net_trace_on()))
         net_trace_resolver_create();
 
-    if (!resolver_id)
+    if (PPU_MEM_UNLIKELY(!resolver_id))
         return (s32)CELL_NET_ERROR_INVALID_ARG;
 
     ResolverSlot* slot = s_resolvers;
@@ -166,7 +166,7 @@ s32 cellNetResolverDestroy(u32 resolver_id)
         return (s32)CELL_NET_ERROR_INVALID_ARG;
 
     u32 flags = (u32)NET_LOAD_RLX32(&s_resolvers[resolver_id].flags);
-    if (!(flags & NET_RES_IN_USE))
+    if (PPU_MEM_UNLIKELY(!(flags & NET_RES_IN_USE)))
         return (s32)CELL_NET_ERROR_INVALID_ARG;
 
     NET_STORE_RLX32(&s_resolvers[resolver_id].flags, flags & ~NET_RES_IN_USE);
@@ -182,14 +182,14 @@ s32 cellNetResolverStartAsynDNS(u32 resolver_id, const char* hostname,
     if (PPU_MEM_UNLIKELY(trace))
         net_trace_resolver_start(resolver_id, hostname);
 
-    if (resolver_id >= MAX_RESOLVERS)
+    if (PPU_MEM_UNLIKELY(resolver_id >= MAX_RESOLVERS))
         return (s32)CELL_NET_ERROR_INVALID_ARG;
 
     u32 flags = (u32)NET_LOAD_RLX32(&s_resolvers[resolver_id].flags);
-    if (!(flags & NET_RES_IN_USE))
+    if (PPU_MEM_UNLIKELY(!(flags & NET_RES_IN_USE)))
         return (s32)CELL_NET_ERROR_INVALID_ARG;
 
-    if (!hostname || !addr)
+    if (PPU_MEM_UNLIKELY(!hostname || !addr))
         return (s32)CELL_NET_ERROR_INVALID_ARG;
 
     /* Synchronous DNS lookup using host resolver */

@@ -1403,13 +1403,14 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
 
     /* Read more from socket if caller wants more. Cache content-length state
      * locally; it only changes on peer EOF, which breaks out of the loop. */
+    u32 body_rec = t->body_received;
     int cl_known = t->content_length_known;
     u64 clen = t->content_length;
     while (filled < size) {
         /* If content-length known, don't read past it */
         u32 want = size - filled;
         if (cl_known) {
-            const u64 remaining = clen - t->body_received;
+            const u64 remaining = clen - body_rec;
             if (remaining == 0)
                 break;
             if (want > remaining)
@@ -1431,7 +1432,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
             t->eof_reached = 1;
             if (!cl_known) {
                 /* For Connection: close responses, EOF is normal end */
-                clen = t->body_received;
+                clen = body_rec;
                 cl_known = 1;
                 t->content_length = clen;
                 t->content_length_known = 1;
@@ -1440,8 +1441,9 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         }
 
         filled += (u32)n;
-        t->body_received += (u32)n;
+        body_rec += (u32)n;
     }
+    t->body_received = body_rec;
 
     if (received)
         vm_write32((u32)(uintptr_t)received, (u32)filled);

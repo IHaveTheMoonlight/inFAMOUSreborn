@@ -111,7 +111,7 @@ s32 cellSslInit(void* pool, u32 poolSize)
     if (PPU_MEM_UNLIKELY(ssl_trace_on()))
         ssl_trace_init(poolSize);
 
-    if (SSL_LOAD_RLX32(&s_ssl_initialized))
+    if (PPU_MEM_UNLIKELY(SSL_LOAD_RLX32(&s_ssl_initialized)))
         return (s32)CELL_SSL_ERROR_ALREADY_INITIALIZED;
 
     SSL_STORE_RLX32(&s_ssl_initialized, 1);
@@ -123,7 +123,7 @@ s32 cellSslEnd(void)
     if (PPU_MEM_UNLIKELY(ssl_trace_on()))
         ssl_trace_end();
 
-    if (!SSL_LOAD_RLX32(&s_ssl_initialized))
+    if (PPU_MEM_UNLIKELY(!SSL_LOAD_RLX32(&s_ssl_initialized)))
         return (s32)CELL_SSL_ERROR_NOT_INITIALIZED;
 
     SSL_STORE_RLX32(&s_ssl_initialized, 0);
@@ -146,7 +146,7 @@ s32 cellSslCertGetSerialNumber(CellSslCertId certId, u8* serial, u32* serialSize
     if (PPU_MEM_UNLIKELY(ssl_trace_on()))
         ssl_trace_cert_serial();
 
-    if (!serial || !serialSize)
+    if (PPU_MEM_UNLIKELY(!serial || !serialSize))
         return (s32)CELL_SSL_ERROR_INVALID_ARG;
 
     /* Fake serial number */

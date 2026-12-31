@@ -29,9 +29,15 @@
 #if defined(_MSC_VER)
 #  define TMR_COLD_NOINLINE __declspec(noinline)
 #  define TMR_NOINLINE      __declspec(noinline)
+#  define TMR_NOIPA
 #else
 #  define TMR_COLD_NOINLINE __attribute__((cold, noinline))
 #  define TMR_NOINLINE      __attribute__((noinline))
+#  if defined(__GNUC__) && !defined(__clang__)
+#    define TMR_NOIPA       __attribute__((noipa))
+#  else
+#    define TMR_NOIPA
+#  endif
 #endif
 
 #ifndef _WIN32
@@ -152,12 +158,22 @@ static uint64_t s_tsc_to_tb_q64 = 0;    /* (PS3_TIMEBASE_FREQ << 64) / tsc_hz */
 static pthread_once_t s_tsc_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t s_cpu_anchor_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local uint64_t t_last_tb = 0;
-static _Thread_local unsigned int t_tsc_aux = 0;
 
 typedef struct timer_tsc_sample {
     const timer_cpu_anchor* anchor;
     uint64_t dtsc;
 } timer_tsc_sample;
+
+/* RDTSCP with the aux CPU id returned in a register: avoids the address-taken
+ * stack local (and stack-protector frame) and the dead TLS store the compiler
+ * keeps for __rdtscp(&tls_var). */
+static inline uint64_t timer_rdtscp(unsigned int* aux_out)
+{
+    unsigned int lo, hi, aux;
+    __asm__ __volatile__("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux) :: "memory");
+    *aux_out = aux;
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
 
 static int timer_clocksource_is_fast(void)
 {
@@ -280,10 +296,9 @@ static TMR_COLD_NOINLINE timer_tsc_sample timer_anchor_init_cpu(unsigned int cpu
 
 static inline timer_tsc_sample timer_tsc_sample_dt(void)
 {
-    /* Thread-local scratch for RDTSCP's aux output keeps this hot path free
-     * of an address-taken stack local (and its stack-protector frame). */
-    uint64_t now_tsc = (uint64_t)__rdtscp(&t_tsc_aux);
-    unsigned int cpu = t_tsc_aux & (TIMER_CPU_ANCHOR_MAX - 1u);
+    unsigned int aux = 0;
+    uint64_t now_tsc = timer_rdtscp(&aux);
+    unsigned int cpu = aux & (TIMER_CPU_ANCHOR_MAX - 1u);
     const timer_cpu_anchor* a = &s_cpu_anchors[cpu];
     if (TMR_UNLIKELY(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE)))
         return timer_anchor_init_cpu(cpu);
@@ -302,6 +317,21 @@ static TMR_NOINLINE uint64_t timer_timebase_now_clock(void)
     uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
     return timer_ns_to_tb(ns);
 }
+
+#if defined(__x86_64__) || defined(_M_X64)
+static TMR_COLD_NOINLINE uint64_t ppu_timebase_now_cold(void)
+{
+    if (timer_tsc_ready()) {
+        timer_tsc_sample smp = timer_tsc_sample_dt();
+        const timer_cpu_anchor* a = smp.anchor;
+        uint64_t tb = a->tb0 + (uint64_t)(((__uint128_t)smp.dtsc * s_tsc_to_tb_q64) >> 64);
+        if (tb < t_last_tb) tb = t_last_tb;
+        else                t_last_tb = tb;
+        return tb;
+    }
+    return timer_timebase_now_clock();
+}
+#endif
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -338,17 +368,24 @@ uint64_t ppu_timebase_now(void)
     return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
 #else
 #if defined(__x86_64__) || defined(_M_X64)
-    if (TMR_LIKELY(timer_tsc_ready())) {
-        timer_tsc_sample smp = timer_tsc_sample_dt();
-        const timer_cpu_anchor* a = smp.anchor;
+    const int m = __atomic_load_n(&s_tsc_mode, __ATOMIC_ACQUIRE);
+    if (TMR_LIKELY(m > 0)) {
+        unsigned int aux = 0;
+        uint64_t now_tsc = timer_rdtscp(&aux);
+        const timer_cpu_anchor* a = &s_cpu_anchors[aux & (TIMER_CPU_ANCHOR_MAX - 1u)];
+        if (TMR_UNLIKELY(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE)))
+            return ppu_timebase_now_cold();
+        uint64_t dtsc = (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0;
         /* Direct TSC -> PS3 timebase scaling avoids the intermediate ns
          * conversion (and its two divide-by-constants) on every mftb. */
-        uint64_t tb = a->tb0 + (uint64_t)(((__uint128_t)smp.dtsc * s_tsc_to_tb_q64) >> 64);
+        uint64_t tb = a->tb0 + (uint64_t)(((__uint128_t)dtsc * s_tsc_to_tb_q64) >> 64);
         /* Guarantee strict per-thread monotonicity across CPU migrations. */
         if (tb < t_last_tb) tb = t_last_tb;
         else                t_last_tb = tb;
         return tb;
     }
+    if (m == 0)
+        return ppu_timebase_now_cold();
 #endif
     return timer_timebase_now_clock();
 #endif
@@ -498,14 +535,6 @@ static TMR_COLD_NOINLINE uint32_t usleep_init_flags_once(void)
 }
 #endif
 
-static inline uint32_t usleep_get_flags(void)
-{
-    uint32_t f = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!(f & USLEEP_FLAG_INIT), 0))
-        f = usleep_init_flags_once();
-    return f;
-}
-
 static inline void usleep_pause_yield(void)
 {
 #ifdef _WIN32
@@ -633,7 +662,7 @@ static TMR_COLD_NOINLINE uint64_t usleep_diag_slow(ppu_context* ctx, uint64_t us
 
 /* Out-of-line general sleep path: keeps sys_timer_usleep's cooperative
  * 1..10us polling fast path free of the sleeping path's canary/timespec frame. */
-static TMR_NOINLINE int64_t usleep_slow(ppu_context* ctx, uint64_t usec, uint32_t flags)
+static TMR_NOINLINE TMR_NOIPA int64_t usleep_slow(ppu_context* ctx, uint64_t usec, uint32_t flags)
 {
     int capped = 0;
     if (TMR_UNLIKELY((flags & USLEEP_DIAG_MASK) != 0))
@@ -699,10 +728,24 @@ static TMR_NOINLINE int64_t usleep_slow(ppu_context* ctx, uint64_t usec, uint32_
     return CELL_OK;
 }
 
+/* First callable entry: resolve the env-var bitmask once, then preserve the
+ * cooperative yield fast path before falling through to the sleeping path. */
+static TMR_COLD_NOINLINE TMR_NOIPA int64_t usleep_init_dispatch(ppu_context* ctx, uint64_t usec)
+{
+    uint32_t flags = usleep_init_flags_once();
+    if (usec <= 10u && (flags & USLEEP_FLAG_U1_FAST)) {
+        if (usec != 0) usleep_pause_yield();
+        return CELL_OK;
+    }
+    return usleep_slow(ctx, usec, flags);
+}
+
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
-    const uint32_t flags = usleep_get_flags();
+    const uint32_t flags = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
+    if (TMR_UNLIKELY(!(flags & USLEEP_FLAG_INIT)))
+        return usleep_init_dispatch(ctx, usec);
 
     /* Ultra-fast cooperative poll yield for usleep(1..10) (e.g. CTaskMgr job wait at lr 0x002D0054).
      * Issue 4 SMT-friendly PAUSE instructions (~100 ns) and return immediately so completed SPU jobs
@@ -754,14 +797,38 @@ static TMR_NOINLINE timer_wallclock timer_wallclock_now(void)
     w.nsec = (uint64_t)ts.tv_nsec;
     return w;
 }
+
+static TMR_NOINLINE TMR_NOIPA int64_t timer_current_time_wallclock(uint32_t sec_addr, uint32_t nsec_addr)
+{
+    timer_wallclock wc = timer_wallclock_now();
+    if (sec_addr != 0) write_be64(sec_addr, wc.sec);
+    if (nsec_addr != 0) write_be64(nsec_addr, wc.nsec);
+    return CELL_OK;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+static TMR_COLD_NOINLINE TMR_NOIPA int64_t timer_current_time_slow(uint32_t sec_addr, uint32_t nsec_addr)
+{
+    if (timer_tsc_ready()) {
+        timer_tsc_sample smp = timer_tsc_sample_dt();
+        const timer_cpu_anchor* a = smp.anchor;
+        uint64_t dns = (uint64_t)(((__uint128_t)smp.dtsc * s_tsc_to_ns_q32) >> 32);
+        uint64_t total_ns = a->rt0_ns + dns;
+        uint64_t sec  = total_ns / 1000000000ULL;
+        uint64_t nsec = total_ns - sec * 1000000000ULL;
+        if (sec_addr != 0) write_be64(sec_addr, sec);
+        if (nsec_addr != 0) write_be64(nsec_addr, nsec);
+        return CELL_OK;
+    }
+    return timer_current_time_wallclock(sec_addr, nsec_addr);
+}
+#endif
 #endif
 
 int64_t sys_time_get_current_time(ppu_context* ctx)
 {
     uint32_t sec_addr  = LV2_ARG_PTR(ctx, 0);
     uint32_t nsec_addr = LV2_ARG_PTR(ctx, 1);
-
-    uint64_t sec, nsec;
 
 #ifdef _WIN32
     uint64_t q = ensure_qpc_freq();
@@ -770,6 +837,7 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
 
     /* Convert QPC to seconds + nanoseconds (fast path for standard 10 MHz QPC) */
     uint64_t ticks = (uint64_t)now.QuadPart;
+    uint64_t sec, nsec;
     if (__builtin_expect(q == 10000000ULL, 1)) {
         sec  = ticks / 10000000ULL;
         nsec = (ticks - sec * 10000000ULL) * 100ULL;
@@ -778,32 +846,36 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
         uint64_t remainder = ticks - sec * q;
         nsec = (remainder * 1000000000ULL) / q;
     }
-#else
-#if defined(__x86_64__) || defined(_M_X64)
-    if (TMR_LIKELY(timer_tsc_ready())) {
-        timer_tsc_sample smp = timer_tsc_sample_dt();
-        const timer_cpu_anchor* a = smp.anchor;
-        uint64_t dns = (uint64_t)(((__uint128_t)smp.dtsc * s_tsc_to_ns_q32) >> 32);
-        uint64_t total_ns = a->rt0_ns + dns;
-        sec  = total_ns / 1000000000ULL;
-        nsec = total_ns - sec * 1000000000ULL;
-    } else
-#endif
-    {
-        timer_wallclock wc = timer_wallclock_now();
-        sec  = wc.sec;
-        nsec = wc.nsec;
-    }
-#endif
-
     if (sec_addr != 0) {
         write_be64(sec_addr, sec);
     }
     if (nsec_addr != 0) {
         write_be64(nsec_addr, nsec);
     }
-
     return CELL_OK;
+#else
+#if defined(__x86_64__) || defined(_M_X64)
+    const int m = __atomic_load_n(&s_tsc_mode, __ATOMIC_ACQUIRE);
+    if (TMR_LIKELY(m > 0)) {
+        unsigned int aux = 0;
+        uint64_t now_tsc = timer_rdtscp(&aux);
+        const timer_cpu_anchor* a = &s_cpu_anchors[aux & (TIMER_CPU_ANCHOR_MAX - 1u)];
+        if (TMR_UNLIKELY(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE)))
+            return timer_current_time_slow(sec_addr, nsec_addr);
+        uint64_t dtsc = (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0;
+        uint64_t dns = (uint64_t)(((__uint128_t)dtsc * s_tsc_to_ns_q32) >> 32);
+        uint64_t total_ns = a->rt0_ns + dns;
+        uint64_t sec  = total_ns / 1000000000ULL;
+        uint64_t nsec = total_ns - sec * 1000000000ULL;
+        if (sec_addr != 0) write_be64(sec_addr, sec);
+        if (nsec_addr != 0) write_be64(nsec_addr, nsec);
+        return CELL_OK;
+    }
+    if (m == 0)
+        return timer_current_time_slow(sec_addr, nsec_addr);
+#endif
+    return timer_current_time_wallclock(sec_addr, nsec_addr);
+#endif
 }
 
 /* ---------------------------------------------------------------------------

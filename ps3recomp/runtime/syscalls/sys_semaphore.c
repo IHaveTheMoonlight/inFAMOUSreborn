@@ -54,7 +54,7 @@ static __forceinline int sem_cas_sc32(volatile int32_t* p, int32_t* exp, int32_t
 #  define SEM_LOAD_ACQ32(p)       __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #  define SEM_STORE_REL32(p, v)   __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #  define SEM_LOAD_SC32(p)        __atomic_load_n((p), __ATOMIC_SEQ_CST)
-#  define SEM_CAS_SC32(p, e, d)   __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)
+#  define SEM_CAS_SC32(p, e, d)   __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)
 #  define SEM_CAS_AR32(p, e, d)   __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
 #  define SEM_CAS_ACQ32(p, e, d)  __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)
 #  define SEM_ADD_SC32(p, v)      __atomic_add_fetch((p), (v), __ATOMIC_SEQ_CST)
@@ -66,9 +66,15 @@ static __forceinline int sem_cas_sc32(volatile int32_t* p, int32_t* exp, int32_t
 #if defined(_MSC_VER)
 #  define SEM_COLD_NOINLINE __declspec(noinline)
 #  define SEM_NOINLINE      __declspec(noinline)
+#  define SEM_NOIPA
 #else
 #  define SEM_COLD_NOINLINE __attribute__((cold, noinline))
 #  define SEM_NOINLINE      __attribute__((noinline))
+#  if defined(__GNUC__) && !defined(__clang__)
+#    define SEM_NOIPA       __attribute__((noipa))
+#  else
+#    define SEM_NOIPA
+#  endif
 #endif
 
 /* All diagnostic environment checks are resolved once into a single bitmask:
@@ -623,6 +629,25 @@ static SEM_COLD_NOINLINE int64_t sem_wait_inactive(ppu_context* ctx, int32_t fla
     return r;
 }
 
+/* Lock-free token acquire: single CAS when a token is available, else a brief
+ * read-only pause spin to catch active cross-core producers without paying a
+ * futex_wait/futex_wake roundtrip (~1.2 us on Zen 2). */
+static inline int sem_wait_try_fast(sem_fast_slot* fs)
+{
+    int32_t v = SEM_LOAD_RLX32(&fs->value);
+    while (v > 0) {
+        if (SEM_CAS_ACQ32(&fs->value, &v, v - 1))
+            return 1;
+    }
+    for (int sp = 0; sp < 32; sp++) {
+        SEM_PAUSE();
+        v = SEM_LOAD_RLX32(&fs->value);
+        if (v > 0 && SEM_CAS_ACQ32(&fs->value, &v, v - 1))
+            return 1;
+    }
+    return 0;
+}
+
 /* Blocking path kept out of sys_semaphore_wait so the uncontended token
  * acquisition avoids the block path's stack canary/large frame. */
 static SEM_NOINLINE int64_t sem_wait_block(uint32_t sem_id, uint64_t timeout_us, sem_fast_slot* fs)
@@ -630,6 +655,15 @@ static SEM_NOINLINE int64_t sem_wait_block(uint32_t sem_id, uint64_t timeout_us,
     /* Let a port complete pending SPU jobs and refresh the public diagnostic
      * mirror only when the lock-free attempt failed. */
     { extern void ps3_spu_job_complete_pending(void); ps3_spu_job_complete_pending(); }
+    /* The completion hook may have posted a token: retry lock-free before
+     * taking the mutex/cv and parking. */
+    {
+        int32_t v = SEM_LOAD_RLX32(&fs->value);
+        while (v > 0) {
+            if (SEM_CAS_ACQ32(&fs->value, &v, v - 1))
+                return CELL_OK;
+        }
+    }
     sys_semaphore_info* s = &g_sys_semaphores[sem_id - 1];
     SEM_STORE_REL32(&s->value, SEM_LOAD_RLX32(&fs->value));
 #ifdef _WIN32
@@ -637,7 +671,7 @@ static SEM_NOINLINE int64_t sem_wait_block(uint32_t sem_id, uint64_t timeout_us,
     for (;;) {
         EnterCriticalSection(&s->value_lock);
         SEM_ADD_SC32(&fs->waiters, 1);
-        int32_t v = SEM_LOAD_SC32(&fs->value);
+        int32_t v = SEM_LOAD_RLX32(&fs->value);
         while (v > 0) {
             if (SEM_CAS_ACQ32(&fs->value, &v, v - 1)) {
                 SEM_SUB_REL32(&fs->waiters, 1);
@@ -670,7 +704,7 @@ static SEM_NOINLINE int64_t sem_wait_block(uint32_t sem_id, uint64_t timeout_us,
 
     if (timeout_us == 0) {
         for (;;) {
-            int32_t v = SEM_LOAD_SC32(&fs->value);
+            int32_t v = SEM_LOAD_RLX32(&fs->value);
             if (v > 0) {
                 if (SEM_CAS_ACQ32(&fs->value, &v, v - 1))
                     break;
@@ -688,7 +722,7 @@ static SEM_NOINLINE int64_t sem_wait_block(uint32_t sem_id, uint64_t timeout_us,
             ts.tv_nsec -= 1000000000L;
         }
         for (;;) {
-            int32_t v = SEM_LOAD_SC32(&fs->value);
+            int32_t v = SEM_LOAD_RLX32(&fs->value);
             if (v > 0) {
                 if (SEM_CAS_ACQ32(&fs->value, &v, v - 1))
                     break;
@@ -726,10 +760,19 @@ static SEM_NOINLINE int64_t sem_wait_slow(ppu_context* ctx, uint32_t sem_id,
 #define SEM_DIAG_WAIT_MASK (SEM_FLAG_WAITDBG | SEM_FLAG_TID | SEM_FLAG_VERBOSE | \
                             SEM_FLAG_BC | SEM_FLAG_CHAIN)
 
-static inline int64_t sem_wait_core(ppu_context* ctx, int32_t flags)
+/* Everything outside the uncontended token acquisition lives here so the hot
+ * syscall stays a leaf: cold calls are tail jumps and the 64-bit timeout load
+ * is skipped unless we actually need to block/diagnose. */
+static SEM_COLD_NOINLINE int64_t sem_wait_slowpath(ppu_context* ctx, int32_t flags,
+                                                   int try_fast)
 {
     uint32_t sem_id     = LV2_ARG_U32(ctx, 0);
     uint64_t timeout_us = LV2_ARG_U64(ctx, 1);
+
+    if (SEM_UNLIKELY(!(flags & SEM_FLAG_INIT)))
+        flags = sem_init_flags_once();
+    if (SEM_UNLIKELY(flags & SEM_DIAG_WAIT_MASK))
+        sem_diag_wait_all(ctx, sem_id, timeout_us, flags);
 
     if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX))
         return sem_wait_bad_id(ctx, sem_id, flags);
@@ -737,49 +780,29 @@ static inline int64_t sem_wait_core(ppu_context* ctx, int32_t flags)
     sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
     if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active)))
         return sem_wait_inactive(ctx, flags);
-
-    /* Lock-free fast path: acquire a token directly without touching mtx/cv. */
-    int32_t v = SEM_LOAD_RLX32(&fs->value);
-    while (v > 0) {
-        if (SEM_CAS_ACQ32(&fs->value, &v, v - 1))
-            return CELL_OK;
-    }
-    /* Brief read-only pause spin catches active cross-core producers without
-     * paying a futex_wait/futex_wake roundtrip (~1.2 us on Zen 2). */
-    for (int sp = 0; sp < 32; sp++) {
-        SEM_PAUSE();
-        v = SEM_LOAD_RLX32(&fs->value);
-        if (v > 0 && SEM_CAS_ACQ32(&fs->value, &v, v - 1))
-            return CELL_OK;
-    }
+    if (try_fast && sem_wait_try_fast(fs))
+        return CELL_OK;
 
     return sem_wait_slow(ctx, sem_id, timeout_us, flags, fs);
-}
-
-static SEM_COLD_NOINLINE int64_t sem_wait_diag(ppu_context* ctx, int32_t flags)
-{
-    uint32_t sem_id     = LV2_ARG_U32(ctx, 0);
-    uint64_t timeout_us = LV2_ARG_U64(ctx, 1);
-    sem_diag_wait_all(ctx, sem_id, timeout_us, flags);
-    return sem_wait_core(ctx, flags);
-}
-
-static SEM_COLD_NOINLINE int64_t sem_wait_uninit(ppu_context* ctx)
-{
-    int32_t flags = sem_init_flags_once();
-    if (SEM_UNLIKELY(flags & SEM_DIAG_WAIT_MASK))
-        return sem_wait_diag(ctx, flags);
-    return sem_wait_core(ctx, flags);
 }
 
 int64_t sys_semaphore_wait(ppu_context* ctx)
 {
     const int32_t flags = SEM_LOAD_ACQ32(&s_sem_flags);
-    if (SEM_UNLIKELY(!(flags & SEM_FLAG_INIT)))
-        return sem_wait_uninit(ctx);
-    if (SEM_UNLIKELY(flags & SEM_DIAG_WAIT_MASK))
-        return sem_wait_diag(ctx, flags);
-    return sem_wait_core(ctx, flags);
+    if (SEM_UNLIKELY((flags & (SEM_FLAG_INIT | SEM_DIAG_WAIT_MASK)) != SEM_FLAG_INIT))
+        return sem_wait_slowpath(ctx, flags, 1);
+
+    uint32_t sem_id = LV2_ARG_U32(ctx, 0);
+    if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX))
+        return sem_wait_slowpath(ctx, flags, 0);
+
+    sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
+    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active)))
+        return sem_wait_slowpath(ctx, flags, 0);
+
+    if (SEM_LIKELY(sem_wait_try_fast(fs)))
+        return CELL_OK;
+    return sem_wait_slowpath(ctx, flags, 0);
 }
 
 /* ---------------------------------------------------------------------------
@@ -801,17 +824,27 @@ static SEM_NOINLINE int64_t sem_trywait_miss(void)
     return (int64_t)(int32_t)CELL_EBUSY;
 }
 
+static SEM_COLD_NOINLINE int64_t sem_trywait_slowpath(ppu_context* ctx, uint32_t sem_id)
+{
+    if (sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX)
+        return sem_trywait_bad_id(ctx, sem_id);
+    sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
+    if (!SEM_LOAD_ACQ32(&fs->active))
+        return sem_diag_trywait_inactive(sem_id, SEM_LOAD_RLX32(&fs->value),
+                                         SEM_LOAD_RLX32(&fs->max_value));
+    return sem_trywait_miss();
+}
+
 int64_t sys_semaphore_trywait(ppu_context* ctx)
 {
     uint32_t sem_id = LV2_ARG_U32(ctx, 0);
 
     if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX))
-        return sem_trywait_bad_id(ctx, sem_id);
+        return sem_trywait_slowpath(ctx, sem_id);
 
     sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
     if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active)))
-        return sem_diag_trywait_inactive(sem_id, SEM_LOAD_RLX32(&fs->value),
-                                         SEM_LOAD_RLX32(&fs->max_value));
+        return sem_trywait_slowpath(ctx, sem_id);
 
     /* Fully lock-free trywait: single CAS when token available, zero lock on empty. */
     int32_t v = SEM_LOAD_RLX32(&fs->value);
@@ -819,7 +852,7 @@ int64_t sys_semaphore_trywait(ppu_context* ctx)
         if (SEM_CAS_ACQ32(&fs->value, &v, v - 1))
             return CELL_OK;
     }
-    return sem_trywait_miss();
+    return sem_trywait_slowpath(ctx, sem_id);
 }
 
 /* ---------------------------------------------------------------------------
@@ -828,7 +861,7 @@ int64_t sys_semaphore_trywait(ppu_context* ctx)
  * r3 = sem_id
  * r4 = count (number to post)
  * -----------------------------------------------------------------------*/
-static SEM_NOINLINE int64_t sem_post_wake(uint32_t sem_id, int32_t count, sem_fast_slot* fs)
+static SEM_NOINLINE SEM_NOIPA int64_t sem_post_wake(uint32_t sem_id, int32_t count, sem_fast_slot* fs)
 {
     sys_semaphore_info* s = &g_sys_semaphores[sem_id - 1];
     /* Contention only: refresh the public diagnostic mirror. */
@@ -863,10 +896,17 @@ static SEM_COLD_NOINLINE int64_t sem_post_overflow(uint32_t sem_id, int32_t v,
     return (int64_t)(int32_t)CELL_EBUSY;
 }
 
-static inline int64_t sem_post_core(ppu_context* ctx, int32_t flags)
+/* Cold/diagnostic/error/overflow path for post; keeps the hot post a leaf so
+ * the common CAS + waiter load never pays a stack frame. */
+static SEM_COLD_NOINLINE int64_t sem_post_slowpath(ppu_context* ctx, int32_t flags)
 {
     uint32_t sem_id = LV2_ARG_U32(ctx, 0);
     int32_t  count  = LV2_ARG_S32(ctx, 1);
+
+    if (SEM_UNLIKELY(!(flags & SEM_FLAG_INIT)))
+        flags = sem_init_flags_once();
+    if (SEM_UNLIKELY(flags & SEM_DIAG_POST_MASK))
+        sem_diag_post(ctx, sem_id, count, flags);
 
     if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX))
         return sem_bad_id_rc(ctx, sem_id, "post", flags);
@@ -878,8 +918,6 @@ static inline int64_t sem_post_core(ppu_context* ctx, int32_t flags)
     if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    /* Lock-free Dekker-ordered post: CAS value with SEQ_CST, then check
-     * sidecar waiter count with SEQ_CST. Mutex is only entered if waiters > 0. */
     int32_t max_v = SEM_LOAD_RLX32(&fs->max_value);
     int32_t v = SEM_LOAD_RLX32(&fs->value);
     for (;;) {
@@ -889,34 +927,40 @@ static inline int64_t sem_post_core(ppu_context* ctx, int32_t flags)
             break;
     }
 
-    int32_t w = SEM_LOAD_SC32(&fs->waiters);
-    if (SEM_UNLIKELY(w > 0))
+    if (SEM_UNLIKELY(SEM_LOAD_SC32(&fs->waiters) > 0))
         return sem_post_wake(sem_id, count, fs);
     return CELL_OK;
-}
-
-static SEM_COLD_NOINLINE int64_t sem_post_diag(ppu_context* ctx, int32_t flags)
-{
-    sem_diag_post(ctx, LV2_ARG_U32(ctx, 0), LV2_ARG_S32(ctx, 1), flags);
-    return sem_post_core(ctx, flags);
-}
-
-static SEM_COLD_NOINLINE int64_t sem_post_uninit(ppu_context* ctx)
-{
-    int32_t flags = sem_init_flags_once();
-    if (SEM_UNLIKELY(flags & SEM_DIAG_POST_MASK))
-        return sem_post_diag(ctx, flags);
-    return sem_post_core(ctx, flags);
 }
 
 int64_t sys_semaphore_post(ppu_context* ctx)
 {
     const int32_t flags = SEM_LOAD_ACQ32(&s_sem_flags);
-    if (SEM_UNLIKELY(!(flags & SEM_FLAG_INIT)))
-        return sem_post_uninit(ctx);
-    if (SEM_UNLIKELY(flags & SEM_DIAG_POST_MASK))
-        return sem_post_diag(ctx, flags);
-    return sem_post_core(ctx, flags);
+    if (SEM_UNLIKELY((flags & (SEM_FLAG_INIT | SEM_DIAG_POST_MASK)) != SEM_FLAG_INIT))
+        return sem_post_slowpath(ctx, flags);
+
+    uint32_t sem_id = LV2_ARG_U32(ctx, 0);
+    int32_t  count  = LV2_ARG_S32(ctx, 1);
+    if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX || count <= 0))
+        return sem_post_slowpath(ctx, flags);
+
+    sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
+    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active)))
+        return sem_post_slowpath(ctx, flags);
+
+    /* Lock-free Dekker-ordered post: CAS value with SEQ_CST, then check
+     * sidecar waiter count with SEQ_CST. Mutex is only entered if waiters > 0. */
+    int32_t max_v = SEM_LOAD_RLX32(&fs->max_value);
+    int32_t v = SEM_LOAD_RLX32(&fs->value);
+    for (;;) {
+        if (SEM_UNLIKELY(v > max_v - count))
+            return sem_post_slowpath(ctx, flags);
+        if (SEM_CAS_SC32(&fs->value, &v, v + count))
+            break;
+    }
+
+    if (SEM_UNLIKELY(SEM_LOAD_SC32(&fs->waiters) > 0))
+        return sem_post_wake(sem_id, count, fs);
+    return CELL_OK;
 }
 
 /* ---------------------------------------------------------------------------

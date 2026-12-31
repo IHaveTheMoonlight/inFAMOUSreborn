@@ -72,6 +72,19 @@ static inline s32 sync2_ret_opaque(s32 v)
     return v;
 }
 
+/* Integer-add translation keeps the guest NULL check without a redundant
+ * vm_base == NULL branch on every translated argument. */
+static inline void* sync2_guest_ptr(uint32_t ea)
+{
+    if (!ea)
+        return (void*)0;
+    void* p = (void*)((uintptr_t)vm_base + ea);
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+    __asm__("" : "+r"(p));
+#endif
+    return p;
+}
+
 #ifndef _WIN32
 static inline struct timespec sync2_deadline_usec(clockid_t clk, u64 timeoutUsec)
 {
@@ -180,8 +193,9 @@ _Static_assert(sizeof(Sync2QueueInternal) <= CELL_SYNC2_QUEUE_SIZE,
 
 s32 cellSync2MutexAttributeInitialize(CellSync2MutexAttribute* attr)
 {
-    attr = GUEST_PTR(attr, CellSync2MutexAttribute*);
-    if (!attr) return CELL_SYNC2_ERROR_NULL_POINTER;
+    uint32_t ea = (uint32_t)(uintptr_t)attr;
+    if (!ea) return CELL_SYNC2_ERROR_NULL_POINTER;
+    attr = (CellSync2MutexAttribute*)sync2_guest_ptr(ea);
     attr->maxWaiters = 32;
     attr->recursive = 0;
     return CELL_OK;
@@ -189,12 +203,14 @@ s32 cellSync2MutexAttributeInitialize(CellSync2MutexAttribute* attr)
 
 s32 cellSync2MutexInit(CellSync2Mutex* mutex, const CellSync2MutexAttribute* attr)
 {
-    attr = GUEST_PTR(attr, const CellSync2MutexAttribute*);
+    uint32_t attr_ea = (uint32_t)(uintptr_t)attr;
     if (!mutex) return CELL_SYNC2_ERROR_NULL_POINTER;
 
     Sync2MutexInternal* m = (Sync2MutexInternal*)mutex;
     memset(m, 0, sizeof(Sync2MutexInternal));
-    m->recursive = attr ? attr->recursive : 0;
+    m->recursive = attr_ea
+        ? ((const CellSync2MutexAttribute*)sync2_guest_ptr(attr_ea))->recursive
+        : 0;
 
 #ifdef _WIN32
     InitializeCriticalSection(&m->cs);
@@ -316,8 +332,9 @@ s32 cellSync2MutexUnlock(CellSync2Mutex* mutex)
 
 s32 cellSync2CondAttributeInitialize(CellSync2CondAttribute* attr)
 {
-    attr = GUEST_PTR(attr, CellSync2CondAttribute*);
-    if (!attr) return CELL_SYNC2_ERROR_NULL_POINTER;
+    uint32_t ea = (uint32_t)(uintptr_t)attr;
+    if (!ea) return CELL_SYNC2_ERROR_NULL_POINTER;
+    attr = (CellSync2CondAttribute*)sync2_guest_ptr(ea);
     attr->maxWaiters = 32;
     return CELL_OK;
 }
@@ -343,7 +360,18 @@ s32 cellSync2CondInit(CellSync2Cond* cond, CellSync2Mutex* mutex,
     return CELL_OK;
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+static SYNC2_NOINLINE s32 sync2_cond_timedwait_slow(Sync2CondInternal* c,
+                                                    u64 timeoutUsec)
+{
+    DWORD ms = (DWORD)(timeoutUsec / 1000);
+    if (!SleepConditionVariableCS(&c->cv, &c->mutex->cs, ms))
+        return (GetLastError() == ERROR_TIMEOUT)
+               ? CELL_SYNC2_ERROR_TIMEDOUT
+               : CELL_SYNC2_ERROR_STAT;
+    return sync2_ret_opaque(CELL_OK);
+}
+#else
 static SYNC2_NOINLINE s32 sync2_cond_timedwait_slow(Sync2CondInternal* c,
                                                     u64 timeoutUsec)
 {
@@ -362,21 +390,18 @@ s32 cellSync2CondWait(CellSync2Cond* cond, u64 timeoutUsec)
     if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&c->initialized)))
         return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
-#ifdef _WIN32
-    DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
-    if (!SleepConditionVariableCS(&c->cv, &c->mutex->cs, ms))
-        return (GetLastError() == ERROR_TIMEOUT)
-               ? CELL_SYNC2_ERROR_TIMEDOUT
-               : CELL_SYNC2_ERROR_STAT;
-#else
     if (timeoutUsec == 0) {
+#ifdef _WIN32
+        if (!SleepConditionVariableCS(&c->cv, &c->mutex->cs, INFINITE))
+            return (GetLastError() == ERROR_TIMEOUT)
+                   ? CELL_SYNC2_ERROR_TIMEDOUT
+                   : CELL_SYNC2_ERROR_STAT;
+#else
         pthread_cond_wait(&c->cv, &c->mutex->mtx);
-    } else {
-        return sync2_cond_timedwait_slow(c, timeoutUsec);
-    }
 #endif
-
-    return CELL_OK;
+        return CELL_OK;
+    }
+    return sync2_cond_timedwait_slow(c, timeoutUsec);
 }
 
 s32 cellSync2CondSignal(CellSync2Cond* cond)
@@ -417,8 +442,9 @@ s32 cellSync2CondSignalAll(CellSync2Cond* cond)
 
 s32 cellSync2SemaphoreAttributeInitialize(CellSync2SemaphoreAttribute* attr)
 {
-    attr = GUEST_PTR(attr, CellSync2SemaphoreAttribute*);
-    if (!attr) return CELL_SYNC2_ERROR_NULL_POINTER;
+    uint32_t ea = (uint32_t)(uintptr_t)attr;
+    if (!ea) return CELL_SYNC2_ERROR_NULL_POINTER;
+    attr = (CellSync2SemaphoreAttribute*)sync2_guest_ptr(ea);
     attr->maxWaiters = 32;
     attr->maxValue = 0x7FFFFFFF;
     return CELL_OK;
@@ -427,13 +453,15 @@ s32 cellSync2SemaphoreAttributeInitialize(CellSync2SemaphoreAttribute* attr)
 s32 cellSync2SemaphoreInit(CellSync2Semaphore* sem, s32 initialValue,
                            const CellSync2SemaphoreAttribute* attr)
 {
-    attr = GUEST_PTR(attr, const CellSync2SemaphoreAttribute*);
+    uint32_t attr_ea = (uint32_t)(uintptr_t)attr;
     if (!sem) return CELL_SYNC2_ERROR_NULL_POINTER;
 
     Sync2SemInternal* s = (Sync2SemInternal*)sem;
     memset(s, 0, sizeof(Sync2SemInternal));
     s->value = initialValue;
-    s->maxValue = attr ? attr->maxValue : 0x7FFFFFFF;
+    s->maxValue = attr_ea
+        ? ((const CellSync2SemaphoreAttribute*)sync2_guest_ptr(attr_ea))->maxValue
+        : 0x7FFFFFFF;
 
 #ifdef _WIN32
     s->sem = CreateSemaphoreW(NULL, initialValue, s->maxValue, NULL);
@@ -448,6 +476,14 @@ s32 cellSync2SemaphoreInit(CellSync2Semaphore* sem, s32 initialValue,
 }
 
 #ifdef _WIN32
+static SYNC2_NOINLINE s32 sync2_sem_timedwait_one_win(HANDLE sem, u64 timeoutUsec)
+{
+    DWORD ms = (DWORD)(timeoutUsec / 1000);
+    DWORD rc = WaitForSingleObject(sem, ms);
+    if (rc == WAIT_OBJECT_0) return sync2_ret_opaque(CELL_OK);
+    if (rc == WAIT_TIMEOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
+    return CELL_SYNC2_ERROR_STAT;
+}
 static SYNC2_NOINLINE s32 sync2_sem_acquire_many(HANDLE sem, u32 count, DWORD ms)
 {
     for (u32 i = 0; i < count; i++) {
@@ -526,13 +562,21 @@ s32 cellSync2SemaphoreAcquire(CellSync2Semaphore* sem, u32 count,
     if (count == 0u) return CELL_OK;
 
 #ifdef _WIN32
-    DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
     if (SYNC2_LIKELY(count == 1u)) {
-        DWORD rc = WaitForSingleObject(s->sem, ms);
-        if (rc == WAIT_TIMEOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
-        if (rc != WAIT_OBJECT_0) return CELL_SYNC2_ERROR_STAT;
-        return CELL_OK;
+        if (timeoutUsec == 0) {
+            DWORD rc = WaitForSingleObject(s->sem, INFINITE);
+            if (rc == WAIT_OBJECT_0) return CELL_OK;
+            if (rc == WAIT_TIMEOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
+            return CELL_SYNC2_ERROR_STAT;
+        }
+        /* Zero-time probe avoids timeout conversion when uncontended. */
+        DWORD rc = WaitForSingleObject(s->sem, 0);
+        if (rc == WAIT_OBJECT_0) return CELL_OK;
+        if (rc == WAIT_TIMEOUT)
+            return sync2_sem_timedwait_one_win(s->sem, timeoutUsec);
+        return CELL_SYNC2_ERROR_STAT;
     }
+    DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
     return sync2_sem_acquire_many(s->sem, count, ms);
 #else
     if (timeoutUsec == 0) {
@@ -662,8 +706,9 @@ s32 cellSync2SemaphoreGetValue(const CellSync2Semaphore* sem, s32* value)
 
 s32 cellSync2QueueAttributeInitialize(CellSync2QueueAttribute* attr)
 {
-    attr = GUEST_PTR(attr, CellSync2QueueAttribute*);
-    if (!attr) return CELL_SYNC2_ERROR_NULL_POINTER;
+    uint32_t ea = (uint32_t)(uintptr_t)attr;
+    if (!ea) return CELL_SYNC2_ERROR_NULL_POINTER;
+    attr = (CellSync2QueueAttribute*)sync2_guest_ptr(ea);
     /* ponytail: writes the correct 128-byte ABI layout, but like the rest of this
      * module it does NOT translate the guest EA (GUEST_PTR) or byte-swap to
      * big-endian -- cellSync2QueueInit ignores attr, so nothing consumes these bytes
@@ -679,10 +724,11 @@ s32 cellSync2QueueInit(CellSync2Queue* queue, void* buffer,
                        u32 elemSize, u32 depth,
                        const CellSync2QueueAttribute* attr)
 {
-    buffer = GUEST_PTR(buffer, void*);
+    uint32_t buf_ea = (uint32_t)(uintptr_t)buffer;
     (void)attr;
 
-    if (!queue || !buffer) return CELL_SYNC2_ERROR_NULL_POINTER;
+    if (!queue || !buf_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
+    buffer = sync2_guest_ptr(buf_ea);
     if (elemSize == 0 || depth == 0) return CELL_SYNC2_ERROR_INVAL;
 
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
@@ -886,8 +932,9 @@ static SYNC2_NOINLINE s32 sync2_queue_pop_var_unlock(Sync2QueueInternal* q,
 s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
                        u64 timeoutUsec)
 {
-    data = GUEST_PTR(data, const void*);
-    if (!queue || !data) return CELL_SYNC2_ERROR_NULL_POINTER;
+    uint32_t d_ea = (uint32_t)(uintptr_t)data;
+    if (!queue || !d_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
+    data = sync2_guest_ptr(d_ea);
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
     if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&q->initialized)))
         return CELL_SYNC2_ERROR_NOT_INITIALIZED;
@@ -943,8 +990,9 @@ s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
 
 s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
 {
-    data = GUEST_PTR(data, const void*);
-    if (!queue || !data) return CELL_SYNC2_ERROR_NULL_POINTER;
+    uint32_t d_ea = (uint32_t)(uintptr_t)data;
+    if (!queue || !d_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
+    data = sync2_guest_ptr(d_ea);
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
     if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&q->initialized)))
         return CELL_SYNC2_ERROR_NOT_INITIALIZED;
@@ -1004,8 +1052,9 @@ s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
 s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
                       u64 timeoutUsec)
 {
-    data = GUEST_PTR(data, void*);
-    if (!queue || !data) return CELL_SYNC2_ERROR_NULL_POINTER;
+    uint32_t d_ea = (uint32_t)(uintptr_t)data;
+    if (!queue || !d_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
+    data = sync2_guest_ptr(d_ea);
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
     if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&q->initialized)))
         return CELL_SYNC2_ERROR_NOT_INITIALIZED;
@@ -1061,8 +1110,9 @@ s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
 
 s32 cellSync2QueueTryPop(CellSync2Queue* queue, void* data)
 {
-    data = GUEST_PTR(data, void*);
-    if (!queue || !data) return CELL_SYNC2_ERROR_NULL_POINTER;
+    uint32_t d_ea = (uint32_t)(uintptr_t)data;
+    if (!queue || !d_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
+    data = sync2_guest_ptr(d_ea);
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
     if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&q->initialized)))
         return CELL_SYNC2_ERROR_NOT_INITIALIZED;

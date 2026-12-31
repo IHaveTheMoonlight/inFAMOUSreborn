@@ -72,6 +72,33 @@ pub fn native_rsx_gaussian_weights_1d(
     n.to_i32()
 }
 
+// One clamp-to-edge blur output tap sequence; shared by scalar edges/tails.
+@inline(always)
+@overflow(wrap)
+priv fn pcf_k_blur_tap_scalar(
+    src: [f32],
+    x: u64,
+    r: u64,
+    kernel_len: u64,
+    max_x: u64,
+    weights: [f32],
+) -> f32 {
+    let acc: f32 = 0.0f32
+    let j: u64 = 0u64
+    while j < kernel_len {
+        let shifted = x + j
+        let sx = if shifted < r {
+            0u64
+        } else {
+            let idx = shifted - r
+            if idx > max_x { max_x } else { idx }
+        }
+        acc += src[sx] * weights[j]
+        j += 1u64
+    }
+    acc
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 2: separable 1D R32F blur row with clamp-to-edge boundaries.
 //
@@ -107,22 +134,34 @@ pub fn native_rsx_separable_blur_r32f_row(
     }
 
     let max_x = w - 1u64
+    // Interior texels (r .. w - r) never clamp a tap, so four adjacent
+    // outputs share contiguous taps and can be accumulated with f32x4.
+    let mid_begin = if r < w { r } else { w }
+    let mid_end = if w > r { w - r } else { 0u64 }
     let x: u64 = 0u64
-    while x < w {
-        let acc: f32 = 0.0f32
-        let j: u64 = 0u64
-        while j < kernel_len {
-            let shifted = x + j
-            let sx = if shifted < r {
-                0u64
-            } else {
-                let idx = shifted - r
-                if idx > max_x { max_x } else { idx }
+    while x < mid_begin {
+        dst[x] = pcf_k_blur_tap_scalar(src, x, r, kernel_len, max_x, weights)
+        x += 1u64
+    }
+    if mid_begin < mid_end {
+        while x + 4u64 <= mid_end {
+            let acc4 = std.simd.f32x4.splat(0.0f32)
+            let j: u64 = 0u64
+            while j < kernel_len {
+                let s = std.simd.f32x4.load_slice(src, x + j - r)
+                let wv = std.simd.f32x4.splat(weights[j])
+                acc4 = std.simd.f32x4.add(
+                    acc4,
+                    std.simd.f32x4.mul(s, wv),
+                )
+                j += 1u64
             }
-            acc += src[sx] * weights[j]
-            j += 1u64
+            std.simd.f32x4.store_slice(acc4, mut dst, x)
+            x += 4u64
         }
-        dst[x] = acc
+    }
+    while x < w {
+        dst[x] = pcf_k_blur_tap_scalar(src, x, r, kernel_len, max_x, weights)
         x += 1u64
     }
     width.to_i32()

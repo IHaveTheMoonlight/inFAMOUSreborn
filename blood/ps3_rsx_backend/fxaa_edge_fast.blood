@@ -14,29 +14,86 @@ namespace ps3_rsx_backend
 // rejected calls return -1 and leave the destination untouched.
 // ============================================================================
 
-// ----------------------------------------------------------------------------
-// Clamp a finite f32 to a rounded [0, 255] byte (round-half-up).
-// NaN maps to 0, values outside [0, 255] saturate.
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn fxaa_edge_round_u8(v: f32) -> u8 {
-    let safe = if std.f32.is_nan(v) { 0.0f32 } else { v }
-    let clamped = std.f32.clamp(safe, 0.0f32, 255.0f32)
-    std.f32.to_u32_sat(clamped + 0.5f32).to_u8()
-}
-
-// ----------------------------------------------------------------------------
-// Blend one channel toward the average of two neighbors:
+// Blend three packed RGB channels toward the average of two neighbors:
 //   avg = (n0 + n1) / 2
 //   out = round(cur + (avg - cur) * weight)
-// ----------------------------------------------------------------------------
+// NaN maps to 0, values outside [0, 255] saturate (matches scalar round).
 @inline(always)
 @overflow(wrap)
-priv fn fxaa_edge_blend_channel(cur: u8, n0: u8, n1: u8, weight: f32) -> u8 {
-    let avg = (n0.to_f32() + n1.to_f32()) * 0.5f32
-    let c = cur.to_f32()
-    fxaa_edge_round_u8(c + (avg - c) * weight)
+priv fn fxaa_edge_blend_rgb(
+    c0: u8,
+    c1: u8,
+    c2: u8,
+    n0: u8,
+    n1: u8,
+    n2: u8,
+    m0: u8,
+    m1: u8,
+    m2: u8,
+    weight: f32,
+) -> (u8, u8, u8) {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let half = std.simd.f32x4.splat(0.5f32)
+    let c4 = std.simd.f32x4.from_array([
+        c0.to_f32(), c1.to_f32(), c2.to_f32(), 0.0f32,
+    ])
+    let a4 = std.simd.f32x4.from_array([
+        n0.to_f32(), n1.to_f32(), n2.to_f32(), 0.0f32,
+    ])
+    let b4 = std.simd.f32x4.from_array([
+        m0.to_f32(), m1.to_f32(), m2.to_f32(), 0.0f32,
+    ])
+    let avg = std.simd.f32x4.mul(
+        std.simd.f32x4.add(a4, b4),
+        half,
+    )
+    let v = std.simd.f32x4.add(
+        c4,
+        std.simd.f32x4.mul(
+            std.simd.f32x4.sub(avg, c4),
+            std.simd.f32x4.splat(weight),
+        ),
+    )
+    let safe = std.simd.f32x4.select(v != v, zero, v)
+    let clamped = std.simd.f32x4.clamp(safe, 0.0f32, 255.0f32)
+    let rounded = std.simd.u32x4.to_array(
+        std.simd.f32x4.to_u32(
+            std.simd.f32x4.add(clamped, half),
+        ),
+    )
+    (
+        rounded[0].to_u8(),
+        rounded[1].to_u8(),
+        rounded[2].to_u8(),
+    )
+}
+
+// Classify one interior luma pixel into FXAA direction 0 / 1 / 2.
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_edge_classify_pixel(
+    c: u32,
+    n: u32,
+    s: u32,
+    west: u32,
+    east: u32,
+    threshold: u32,
+) -> u8 {
+    let mx0 = fxaa_edge_max_u32(c, n)
+    let mx1 = fxaa_edge_max_u32(s, west)
+    let mx2 = fxaa_edge_max_u32(mx0, mx1)
+    let mx = fxaa_edge_max_u32(mx2, east)
+    let mn0 = fxaa_edge_min_u32(c, n)
+    let mn1 = fxaa_edge_min_u32(s, west)
+    let mn2 = fxaa_edge_min_u32(mn0, mn1)
+    let mn = fxaa_edge_min_u32(mn2, east)
+    let range = mx - mn
+    if range < threshold {
+        return 0u8
+    }
+    let vgrad = fxaa_edge_absdiff_u32(n, s)
+    let hgrad = fxaa_edge_absdiff_u32(west, east)
+    if vgrad >= hgrad { 1u8 } else { 2u8 }
 }
 
 @inline(always)
@@ -98,7 +155,31 @@ pub fn native_rsx_rgba8_to_luma_u8_batch(
         return -1i32
     }
 
+    let wts = std.simd.u8x16.from_array([
+        54u8, 183u8, 19u8, 0u8,
+        54u8, 183u8, 19u8, 0u8,
+        54u8, 183u8, 19u8, 0u8,
+        54u8, 183u8, 19u8, 0u8,
+    ])
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let bias128 = std.simd.u32x4.splat(128u32)
+    let div256 = std.simd.f32x4.splat(256.0f32)
     let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let off = i * 4u64
+        let px = std.simd.u8x16.load(src_rgba, off)
+        let dot = std.simd.u8x16.udot(zero32, px, wts)
+        let sum = std.simd.u32x4.wrapping_add(dot, bias128)
+        let q = std.simd.f32x4.div(
+            std.simd.u32x4.to_f32(sum),
+            div256,
+        )
+        let lv = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(q))
+        let packed = lv[0] | (lv[1] << 8u32) |
+            (lv[2] << 16u32) | (lv[3] << 24u32)
+        std.bytes.store_u32_le_slice(mut out_luma, i, packed)
+        i += 4u64
+    }
     while i < count {
         let off = i * 4u64
         let r = src_rgba[off].to_u32()
@@ -150,49 +231,93 @@ pub fn native_rsx_fxaa_detect_edges_2d(
     }
 
     let threshold = min_contrast.to_u32()
+    let th16 = std.simd.u8x16.splat(min_contrast)
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let ones16 = std.simd.u8x16.splat(1u8)
+    let twos16 = std.simd.u8x16.splat(2u8)
     let edges: u64 = 0u64
     let y: u32 = 0u32
     while y < height {
-        let x: u32 = 0u32
-        while x < width {
-            let idx = y.to_u64() * w + x.to_u64()
-            if x == 0u32 || x == width - 1u32 ||
-                y == 0u32 || y == height - 1u32 {
-                out_edge_dir[idx] = 0u8
-            } else {
-                let c = luma[idx].to_u32()
-                let n = luma[idx - w].to_u32()
-                let s = luma[idx + w].to_u32()
-                let west = luma[idx - 1u64].to_u32()
-                let east = luma[idx + 1u64].to_u32()
-
-                let mx0 = fxaa_edge_max_u32(c, n)
-                let mx1 = fxaa_edge_max_u32(s, west)
-                let mx2 = fxaa_edge_max_u32(mx0, mx1)
-                let mx = fxaa_edge_max_u32(mx2, east)
-                let mn0 = fxaa_edge_min_u32(c, n)
-                let mn1 = fxaa_edge_min_u32(s, west)
-                let mn2 = fxaa_edge_min_u32(mn0, mn1)
-                let mn = fxaa_edge_min_u32(mn2, east)
-                let range = mx - mn
-
-                let dir = if range < threshold {
-                    0u8
+        let row = y.to_u64() * w
+        if y == 0u32 || y == height - 1u32 {
+            let xz: u64 = 0u64
+            while xz + 16u64 <= w {
+                std.simd.u8x16.store(zero16, mut out_edge_dir, row + xz)
+                xz += 16u64
+            }
+            while xz < w {
+                out_edge_dir[row + xz] = 0u8
+                xz += 1u64
+            }
+        } else {
+            out_edge_dir[row] = 0u8
+            let x: u64 = 1u64
+            while x + 16u64 <= w - 1u64 {
+                let idx = row + x
+                let c = std.simd.u8x16.load(luma, idx)
+                let n = std.simd.u8x16.load(luma, idx - w)
+                let s = std.simd.u8x16.load(luma, idx + w)
+                let west = std.simd.u8x16.load(luma, idx - 1u64)
+                let east = std.simd.u8x16.load(luma, idx + 1u64)
+                let mx = std.simd.u8x16.max(
+                    std.simd.u8x16.max(
+                        std.simd.u8x16.max(c, n),
+                        std.simd.u8x16.max(s, west),
+                    ),
+                    east,
+                )
+                let mn = std.simd.u8x16.min(
+                    std.simd.u8x16.min(
+                        std.simd.u8x16.min(c, n),
+                        std.simd.u8x16.min(s, west),
+                    ),
+                    east,
+                )
+                let range = std.simd.u8x16.wrapping_sub(mx, mn)
+                let vgrad = std.simd.u8x16.wrapping_sub(
+                    std.simd.u8x16.max(n, s),
+                    std.simd.u8x16.min(n, s),
+                )
+                let hgrad = std.simd.u8x16.wrapping_sub(
+                    std.simd.u8x16.max(west, east),
+                    std.simd.u8x16.min(west, east),
+                )
+                let is_low = range < th16
+                let dirs = std.simd.u8x16.select(
+                    is_low,
+                    zero16,
+                    std.simd.u8x16.select(
+                        vgrad >= hgrad,
+                        ones16,
+                        twos16,
+                    ),
+                )
+                std.simd.u8x16.store(dirs, mut out_edge_dir, idx)
+                edges += std.u32.popcount(
+                    std.simd.boolx16.bitmask(dirs != zero16),
+                ).to_u64()
+                x += 16u64
+            }
+            while x < w {
+                let idx = row + x
+                if x == w - 1u64 {
+                    out_edge_dir[idx] = 0u8
                 } else {
-                    let vgrad = fxaa_edge_absdiff_u32(n, s)
-                    let hgrad = fxaa_edge_absdiff_u32(west, east)
-                    if vgrad >= hgrad {
-                        1u8
-                    } else {
-                        2u8
+                    let dir = fxaa_edge_classify_pixel(
+                        luma[idx].to_u32(),
+                        luma[idx - w].to_u32(),
+                        luma[idx + w].to_u32(),
+                        luma[idx - 1u64].to_u32(),
+                        luma[idx + 1u64].to_u32(),
+                        threshold,
+                    )
+                    out_edge_dir[idx] = dir
+                    if dir != 0u8 {
+                        edges += 1u64
                     }
                 }
-                out_edge_dir[idx] = dir
-                if dir != 0u8 {
-                    edges += 1u64
-                }
+                x += 1u64
             }
-            x += 1u32
         }
         y += 1u32
     }
@@ -245,71 +370,90 @@ pub fn native_rsx_fxaa_blend_2d_rgba8(
         return -1i32
     }
 
+    let row_bytes = w * 4u64
     let y: u32 = 0u32
     while y < height {
-        let x: u32 = 0u32
-        while x < width {
-            let idx = y.to_u64() * w + x.to_u64()
-            let off = idx * 4u64
-            let dir = edge_dir[idx]
-            let is_border = x == 0u32 || x == width - 1u32 ||
-                y == 0u32 || y == height - 1u32
-            if is_border || dir == 0u8 {
-                dst_rgba[off] = src_rgba[off]
-                dst_rgba[off + 1u64] = src_rgba[off + 1u64]
-                dst_rgba[off + 2u64] = src_rgba[off + 2u64]
-                dst_rgba[off + 3u64] = src_rgba[off + 3u64]
-            } else if dir == 1u8 {
-                let n_off = off - w * 4u64
-                let s_off = off + w * 4u64
-                dst_rgba[off] = fxaa_edge_blend_channel(
-                    src_rgba[off],
-                    src_rgba[n_off],
-                    src_rgba[s_off],
-                    blend_weight,
-                )
-                dst_rgba[off + 1u64] = fxaa_edge_blend_channel(
-                    src_rgba[off + 1u64],
-                    src_rgba[n_off + 1u64],
-                    src_rgba[s_off + 1u64],
-                    blend_weight,
-                )
-                dst_rgba[off + 2u64] = fxaa_edge_blend_channel(
-                    src_rgba[off + 2u64],
-                    src_rgba[n_off + 2u64],
-                    src_rgba[s_off + 2u64],
-                    blend_weight,
-                )
-                dst_rgba[off + 3u64] = src_rgba[off + 3u64]
-            } else if dir == 2u8 {
-                let w_off = off - 4u64
-                let e_off = off + 4u64
-                dst_rgba[off] = fxaa_edge_blend_channel(
-                    src_rgba[off],
-                    src_rgba[w_off],
-                    src_rgba[e_off],
-                    blend_weight,
-                )
-                dst_rgba[off + 1u64] = fxaa_edge_blend_channel(
-                    src_rgba[off + 1u64],
-                    src_rgba[w_off + 1u64],
-                    src_rgba[e_off + 1u64],
-                    blend_weight,
-                )
-                dst_rgba[off + 2u64] = fxaa_edge_blend_channel(
-                    src_rgba[off + 2u64],
-                    src_rgba[w_off + 2u64],
-                    src_rgba[e_off + 2u64],
-                    blend_weight,
-                )
-                dst_rgba[off + 3u64] = src_rgba[off + 3u64]
-            } else {
-                dst_rgba[off] = src_rgba[off]
-                dst_rgba[off + 1u64] = src_rgba[off + 1u64]
-                dst_rgba[off + 2u64] = src_rgba[off + 2u64]
-                dst_rgba[off + 3u64] = src_rgba[off + 3u64]
+        let row = y.to_u64() * w
+        let row_off = row * 4u64
+        if y == 0u32 || y == height - 1u32 {
+            let b: u64 = 0u64
+            while b + 16u64 <= row_bytes {
+                let v = std.simd.u8x16.load(src_rgba, row_off + b)
+                std.simd.u8x16.store(v, mut dst_rgba, row_off + b)
+                b += 16u64
             }
-            x += 1u32
+            while b < row_bytes {
+                dst_rgba[row_off + b] = src_rgba[row_off + b]
+                b += 1u64
+            }
+        } else {
+            std.bytes.store_u32_le_slice(
+                mut dst_rgba,
+                row_off,
+                std.bytes.load_u32_le(src_rgba, row_off),
+            )
+            if w > 1u64 {
+                let up_off = row_off - w * 4u64
+                let dn_off = row_off + w * 4u64
+                let x: u64 = 1u64
+                while x + 1u64 < w {
+                    let idx = row + x
+                    let off = row_off + x * 4u64
+                    let dir = edge_dir[idx]
+                    if dir == 0u8 {
+                        std.bytes.store_u32_le_slice(
+                            mut dst_rgba,
+                            off,
+                            std.bytes.load_u32_le(src_rgba, off),
+                        )
+                    } else if dir == 1u8 {
+                        let no = up_off + x * 4u64
+                        let so = dn_off + x * 4u64
+                        let (r, g, b) = fxaa_edge_blend_rgb(
+                            src_rgba[off], src_rgba[off + 1u64],
+                            src_rgba[off + 2u64],
+                            src_rgba[no], src_rgba[no + 1u64],
+                            src_rgba[no + 2u64],
+                            src_rgba[so], src_rgba[so + 1u64],
+                            src_rgba[so + 2u64],
+                            blend_weight,
+                        )
+                        dst_rgba[off] = r
+                        dst_rgba[off + 1u64] = g
+                        dst_rgba[off + 2u64] = b
+                        dst_rgba[off + 3u64] = src_rgba[off + 3u64]
+                    } else if dir == 2u8 {
+                        let wo = off - 4u64
+                        let eo = off + 4u64
+                        let (r, g, b) = fxaa_edge_blend_rgb(
+                            src_rgba[off], src_rgba[off + 1u64],
+                            src_rgba[off + 2u64],
+                            src_rgba[wo], src_rgba[wo + 1u64],
+                            src_rgba[wo + 2u64],
+                            src_rgba[eo], src_rgba[eo + 1u64],
+                            src_rgba[eo + 2u64],
+                            blend_weight,
+                        )
+                        dst_rgba[off] = r
+                        dst_rgba[off + 1u64] = g
+                        dst_rgba[off + 2u64] = b
+                        dst_rgba[off + 3u64] = src_rgba[off + 3u64]
+                    } else {
+                        std.bytes.store_u32_le_slice(
+                            mut dst_rgba,
+                            off,
+                            std.bytes.load_u32_le(src_rgba, off),
+                        )
+                    }
+                    x += 1u64
+                }
+                let last = row_off + (w - 1u64) * 4u64
+                std.bytes.store_u32_le_slice(
+                    mut dst_rgba,
+                    last,
+                    std.bytes.load_u32_le(src_rgba, last),
+                )
+            }
         }
         y += 1u32
     }

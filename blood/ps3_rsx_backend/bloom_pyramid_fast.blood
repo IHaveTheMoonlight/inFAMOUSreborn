@@ -18,7 +18,7 @@ namespace ps3_rsx_backend
 
 // Clamp one HDR component: negative and NaN values become 0.0, and values
 // above `max_clamp` (including +Inf) saturate to `max_clamp`.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bloom_prefilter_component(v: f32, max_clamp: f32) -> f32 {
     if std.f32.is_nan(v) || v <= 0.0f32 {
@@ -31,7 +31,7 @@ priv fn bloom_prefilter_component(v: f32, max_clamp: f32) -> f32 {
 }
 
 // Rec.709 luminance clamped to be non-negative and NaN-safe.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bloom_karis_luma(r: f32, g: f32, b: f32) -> f32 {
     let l = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
@@ -43,14 +43,14 @@ priv fn bloom_karis_luma(r: f32, g: f32, b: f32) -> f32 {
 }
 
 // Karis firefly-suppression weight 1 / (1 + luma).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bloom_karis_weight(r: f32, g: f32, b: f32) -> f32 {
     1.0f32 / (1.0f32 + bloom_karis_luma(r, g, b))
 }
 
 // Clamp a signed coordinate to [0, max_index].
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bloom_clamp_index(raw: i64, max_index: i64) -> u64 {
     let c = if raw < 0i64 {
@@ -109,8 +109,77 @@ pub fn native_rsx_bloom_prefilter_rgb32f(
 
     let double_knee = 2.0f32 * knee
     let knee_denom = 4.0f32 * knee + 1.0e-5f32
+    let n = pixel_count.to_u64()
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let maxv = std.simd.f32x4.splat(max_clamp)
+    let thv = std.simd.f32x4.splat(threshold)
+    let knee_v = std.simd.f32x4.splat(knee)
+    let kdenom_v = std.simd.f32x4.splat(knee_denom)
+    let epsv = std.simd.f32x4.splat(1.0e-5f32)
     let i: u64 = 0u64
-    while i < pixel_count.to_u64() {
+    while i + 4u64 <= n {
+        let base = i * 3u64
+        let r0 = std.simd.f32x4.from_array([
+            src_rgb[base], src_rgb[base + 3u64],
+            src_rgb[base + 6u64], src_rgb[base + 9u64],
+        ])
+        let g0 = std.simd.f32x4.from_array([
+            src_rgb[base + 1u64], src_rgb[base + 4u64],
+            src_rgb[base + 7u64], src_rgb[base + 10u64],
+        ])
+        let b0 = std.simd.f32x4.from_array([
+            src_rgb[base + 2u64], src_rgb[base + 5u64],
+            src_rgb[base + 8u64], src_rgb[base + 11u64],
+        ])
+        let r = std.simd.f32x4.min(
+            std.simd.f32x4.select(r0 > zero, r0, zero),
+            maxv,
+        )
+        let g = std.simd.f32x4.min(
+            std.simd.f32x4.select(g0 > zero, g0, zero),
+            maxv,
+        )
+        let b = std.simd.f32x4.min(
+            std.simd.f32x4.select(b0 > zero, b0, zero),
+            maxv,
+        )
+        let br = std.simd.f32x4.max(
+            r,
+            std.simd.f32x4.max(g, b),
+        )
+        let soft_raw = std.simd.f32x4.clamp(
+            std.simd.f32x4.add(
+                std.simd.f32x4.sub(br, thv),
+                knee_v,
+            ),
+            0.0f32,
+            double_knee,
+        )
+        let soft_sq = std.simd.f32x4.mul(soft_raw, soft_raw)
+        let soft = if knee > 0.0f32 {
+            std.simd.f32x4.div(soft_sq, kdenom_v)
+        } else {
+            zero
+        }
+        let br_sub = std.simd.f32x4.sub(br, thv)
+        let contrib = std.simd.f32x4.div(
+            std.simd.f32x4.max(soft, br_sub),
+            std.simd.f32x4.max(br, epsv),
+        )
+        let ro = std.simd.f32x4.to_array(std.simd.f32x4.mul(r, contrib))
+        let go = std.simd.f32x4.to_array(std.simd.f32x4.mul(g, contrib))
+        let bo = std.simd.f32x4.to_array(std.simd.f32x4.mul(b, contrib))
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let o = base + k * 3u64
+            dst_rgb[o] = ro[k]
+            dst_rgb[o + 1u64] = go[k]
+            dst_rgb[o + 2u64] = bo[k]
+            k += 1u64
+        }
+        i += 4u64
+    }
+    while i < n {
         let base = i * 3u64
         let r = bloom_prefilter_component(src_rgb[base], max_clamp)
         let g = bloom_prefilter_component(src_rgb[base + 1u64], max_clamp)
@@ -192,6 +261,11 @@ pub fn native_rsx_bloom_downsample_karis_rgb32f(
 
     let max_x = sw - 1u64
     let max_y = sh - 1u64
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let lr = std.simd.f32x4.splat(0.2126f32)
+    let lg = std.simd.f32x4.splat(0.7152f32)
+    let lb = std.simd.f32x4.splat(0.0722f32)
     let y: u64 = 0u64
     while y < dh {
         let y0 = y * 2u64
@@ -199,6 +273,189 @@ pub fn native_rsx_bloom_downsample_karis_rgb32f(
         let row0 = y0 * sw
         let row1 = y1 * sw
         let x: u64 = 0u64
+        while x + 4u64 <= dw {
+            let xa = x * 2u64
+            let xb = xa + 2u64
+            let xc = xa + 4u64
+            let xd = xa + 6u64
+            let x1a = if xa + 1u64 > max_x { max_x } else { xa + 1u64 }
+            let x1b = if xb + 1u64 > max_x { max_x } else { xb + 1u64 }
+            let x1c = if xc + 1u64 > max_x { max_x } else { xc + 1u64 }
+            let x1d = if xd + 1u64 > max_x { max_x } else { xd + 1u64 }
+            let p00a = (row0 + xa) * 3u64
+            let p00b = (row0 + xb) * 3u64
+            let p00c = (row0 + xc) * 3u64
+            let p00d = (row0 + xd) * 3u64
+            let p10a = (row0 + x1a) * 3u64
+            let p10b = (row0 + x1b) * 3u64
+            let p10c = (row0 + x1c) * 3u64
+            let p10d = (row0 + x1d) * 3u64
+            let p01a = (row1 + xa) * 3u64
+            let p01b = (row1 + xb) * 3u64
+            let p01c = (row1 + xc) * 3u64
+            let p01d = (row1 + xd) * 3u64
+            let p11a = (row1 + x1a) * 3u64
+            let p11b = (row1 + x1b) * 3u64
+            let p11c = (row1 + x1c) * 3u64
+            let p11d = (row1 + x1d) * 3u64
+
+            let r00 = std.simd.f32x4.from_array([
+                src_rgb[p00a], src_rgb[p00b],
+                src_rgb[p00c], src_rgb[p00d],
+            ])
+            let g00 = std.simd.f32x4.from_array([
+                src_rgb[p00a + 1u64], src_rgb[p00b + 1u64],
+                src_rgb[p00c + 1u64], src_rgb[p00d + 1u64],
+            ])
+            let b00 = std.simd.f32x4.from_array([
+                src_rgb[p00a + 2u64], src_rgb[p00b + 2u64],
+                src_rgb[p00c + 2u64], src_rgb[p00d + 2u64],
+            ])
+            let r10 = std.simd.f32x4.from_array([
+                src_rgb[p10a], src_rgb[p10b],
+                src_rgb[p10c], src_rgb[p10d],
+            ])
+            let g10 = std.simd.f32x4.from_array([
+                src_rgb[p10a + 1u64], src_rgb[p10b + 1u64],
+                src_rgb[p10c + 1u64], src_rgb[p10d + 1u64],
+            ])
+            let b10 = std.simd.f32x4.from_array([
+                src_rgb[p10a + 2u64], src_rgb[p10b + 2u64],
+                src_rgb[p10c + 2u64], src_rgb[p10d + 2u64],
+            ])
+            let r01 = std.simd.f32x4.from_array([
+                src_rgb[p01a], src_rgb[p01b],
+                src_rgb[p01c], src_rgb[p01d],
+            ])
+            let g01 = std.simd.f32x4.from_array([
+                src_rgb[p01a + 1u64], src_rgb[p01b + 1u64],
+                src_rgb[p01c + 1u64], src_rgb[p01d + 1u64],
+            ])
+            let b01 = std.simd.f32x4.from_array([
+                src_rgb[p01a + 2u64], src_rgb[p01b + 2u64],
+                src_rgb[p01c + 2u64], src_rgb[p01d + 2u64],
+            ])
+            let r11 = std.simd.f32x4.from_array([
+                src_rgb[p11a], src_rgb[p11b],
+                src_rgb[p11c], src_rgb[p11d],
+            ])
+            let g11 = std.simd.f32x4.from_array([
+                src_rgb[p11a + 1u64], src_rgb[p11b + 1u64],
+                src_rgb[p11c + 1u64], src_rgb[p11d + 1u64],
+            ])
+            let b11 = std.simd.f32x4.from_array([
+                src_rgb[p11a + 2u64], src_rgb[p11b + 2u64],
+                src_rgb[p11c + 2u64], src_rgb[p11d + 2u64],
+            ])
+
+            let l00raw = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(lr, r00),
+                    std.simd.f32x4.mul(lg, g00),
+                ),
+                std.simd.f32x4.mul(lb, b00),
+            )
+            let l00 = std.simd.f32x4.select(l00raw > zero, l00raw, zero)
+            let l10raw = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(lr, r10),
+                    std.simd.f32x4.mul(lg, g10),
+                ),
+                std.simd.f32x4.mul(lb, b10),
+            )
+            let l10 = std.simd.f32x4.select(l10raw > zero, l10raw, zero)
+            let l01raw = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(lr, r01),
+                    std.simd.f32x4.mul(lg, g01),
+                ),
+                std.simd.f32x4.mul(lb, b01),
+            )
+            let l01 = std.simd.f32x4.select(l01raw > zero, l01raw, zero)
+            let l11raw = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(lr, r11),
+                    std.simd.f32x4.mul(lg, g11),
+                ),
+                std.simd.f32x4.mul(lb, b11),
+            )
+            let l11 = std.simd.f32x4.select(l11raw > zero, l11raw, zero)
+
+            let w00 = std.simd.f32x4.div(
+                one, std.simd.f32x4.add(one, l00),
+            )
+            let w10 = std.simd.f32x4.div(
+                one, std.simd.f32x4.add(one, l10),
+            )
+            let w01 = std.simd.f32x4.div(
+                one, std.simd.f32x4.add(one, l01),
+            )
+            let w11 = std.simd.f32x4.div(
+                one, std.simd.f32x4.add(one, l11),
+            )
+            let wsum = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.add(w00, w10),
+                    w01,
+                ),
+                w11,
+            )
+            let ro = std.simd.f32x4.to_array(
+                std.simd.f32x4.div(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.add(
+                            std.simd.f32x4.add(
+                                std.simd.f32x4.mul(w00, r00),
+                                std.simd.f32x4.mul(w10, r10),
+                            ),
+                            std.simd.f32x4.mul(w01, r01),
+                        ),
+                        std.simd.f32x4.mul(w11, r11),
+                    ),
+                    wsum,
+                ),
+            )
+            let go = std.simd.f32x4.to_array(
+                std.simd.f32x4.div(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.add(
+                            std.simd.f32x4.add(
+                                std.simd.f32x4.mul(w00, g00),
+                                std.simd.f32x4.mul(w10, g10),
+                            ),
+                            std.simd.f32x4.mul(w01, g01),
+                        ),
+                        std.simd.f32x4.mul(w11, g11),
+                    ),
+                    wsum,
+                ),
+            )
+            let bo = std.simd.f32x4.to_array(
+                std.simd.f32x4.div(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.add(
+                            std.simd.f32x4.add(
+                                std.simd.f32x4.mul(w00, b00),
+                                std.simd.f32x4.mul(w10, b10),
+                            ),
+                            std.simd.f32x4.mul(w01, b01),
+                        ),
+                        std.simd.f32x4.mul(w11, b11),
+                    ),
+                    wsum,
+                ),
+            )
+            let out = (y * dw + x) * 3u64
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let o = out + k * 3u64
+                dst_rgb[o] = ro[k]
+                dst_rgb[o + 1u64] = go[k]
+                dst_rgb[o + 2u64] = bo[k]
+                k += 1u64
+            }
+            x += 4u64
+        }
         while x < dw {
             let x0 = x * 2u64
             let x1 = if x0 + 1u64 > max_x { max_x } else { x0 + 1u64 }
@@ -331,24 +588,66 @@ pub fn native_rsx_bloom_upsample_tent_add_rgb32f(
             let w01 = (1.0f32 - fx) * fy
             let w11 = fx * fy
             let out = (y * hw + x) * 3u64
-            let s0 = w00 * low_rgb[p00] + w10 * low_rgb[p10] +
-                w01 * low_rgb[p01] + w11 * low_rgb[p11]
-            let s1 = w00 * low_rgb[p00 + 1u64] +
-                w10 * low_rgb[p10 + 1u64] +
-                w01 * low_rgb[p01 + 1u64] +
-                w11 * low_rgb[p11 + 1u64]
-            let s2 = w00 * low_rgb[p00 + 2u64] +
-                w10 * low_rgb[p10 + 2u64] +
-                w01 * low_rgb[p01 + 2u64] +
-                w11 * low_rgb[p11 + 2u64]
-            high_rgb[out] = high_rgb[out] + s0 * intensity
-            high_rgb[out + 1u64] = high_rgb[out + 1u64] + s1 * intensity
-            high_rgb[out + 2u64] = high_rgb[out + 2u64] + s2 * intensity
+            let lo00 = std.simd.f32x4.from_array([
+                low_rgb[p00], low_rgb[p00 + 1u64], low_rgb[p00 + 2u64], 0.0f32,
+            ])
+            let lo10 = std.simd.f32x4.from_array([
+                low_rgb[p10], low_rgb[p10 + 1u64], low_rgb[p10 + 2u64], 0.0f32,
+            ])
+            let lo01 = std.simd.f32x4.from_array([
+                low_rgb[p01], low_rgb[p01 + 1u64], low_rgb[p01 + 2u64], 0.0f32,
+            ])
+            let lo11 = std.simd.f32x4.from_array([
+                low_rgb[p11], low_rgb[p11 + 1u64], low_rgb[p11 + 2u64], 0.0f32,
+            ])
+            let sample = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(std.simd.f32x4.splat(w00), lo00),
+                        std.simd.f32x4.mul(std.simd.f32x4.splat(w10), lo10),
+                    ),
+                    std.simd.f32x4.mul(std.simd.f32x4.splat(w01), lo01),
+                ),
+                std.simd.f32x4.mul(std.simd.f32x4.splat(w11), lo11),
+            )
+            let hi4 = std.simd.f32x4.from_array([
+                high_rgb[out], high_rgb[out + 1u64], high_rgb[out + 2u64], 0.0f32,
+            ])
+            let res = std.simd.f32x4.add(
+                hi4,
+                std.simd.f32x4.mul(sample, std.simd.f32x4.splat(intensity)),
+            )
+            let ra = std.simd.f32x4.to_array(res)
+            high_rgb[out] = ra[0]
+            high_rgb[out + 1u64] = ra[1]
+            high_rgb[out + 2u64] = ra[2]
             x += 1u64
         }
         y += 1u64
     }
     high_texels.to_i32()
+}
+
+// One scalar chromatic-aberration output pixel (edges and vector tails).
+@inline(always)
+@overflow(wrap)
+priv fn bloom_k_chroma_pixel(
+    src_row: [u8],
+    x: u64,
+    max_x: i64,
+    shift: i64,
+    mut dst_row: [u8],
+) {
+    let xi = x.to_i64()
+    let rx = bloom_clamp_index(xi + shift, max_x)
+    let bx = bloom_clamp_index(xi - shift, max_x)
+    let out = x * 4u64
+    let roff = rx * 4u64
+    let boff = bx * 4u64
+    dst_row[out] = src_row[roff]
+    dst_row[out + 1u64] = src_row[out + 1u64]
+    dst_row[out + 2u64] = src_row[boff + 2u64]
+    dst_row[out + 3u64] = src_row[out + 3u64]
 }
 
 // ----------------------------------------------------------------------------
@@ -383,19 +682,65 @@ pub fn native_rsx_chromatic_aberration_row_rgba8(
 
     let max_x = width.to_i64() - 1i64
     let shift = shift_px.to_i64()
+    let abs_shift = if shift < 0i64 { -shift } else { shift }
+    let sabs = abs_shift.to_u64()
     let w = width.to_u64()
+    let start = if sabs < w { sabs } else { w }
+    let end = if w > sabs { w - sabs } else { 0u64 }
+
+    let pat_c = std.simd.u8x16.from_array([
+        0u8, 1u8, 0u8, 3u8,
+        4u8, 5u8, 4u8, 7u8,
+        8u8, 9u8, 8u8, 11u8,
+        12u8, 13u8, 12u8, 15u8,
+    ])
+    let pat_r = std.simd.u8x16.from_array([
+        0u8, 0u8, 0u8, 0u8,
+        4u8, 4u8, 4u8, 4u8,
+        8u8, 8u8, 8u8, 8u8,
+        12u8, 12u8, 12u8, 12u8,
+    ])
+    let pat_b = std.simd.u8x16.from_array([
+        2u8, 2u8, 2u8, 2u8,
+        6u8, 6u8, 6u8, 6u8,
+        10u8, 10u8, 10u8, 10u8,
+        14u8, 14u8, 14u8, 14u8,
+    ])
+    let mask_r = std.simd.boolx16.from_array([
+        true, false, false, false,
+        true, false, false, false,
+        true, false, false, false,
+        true, false, false, false,
+    ])
+    let mask_b = std.simd.boolx16.from_array([
+        false, false, true, false,
+        false, false, true, false,
+        false, false, true, false,
+        false, false, true, false,
+    ])
+
     let x: u64 = 0u64
+    while x < start {
+        bloom_k_chroma_pixel(src_row, x, max_x, shift, mut dst_row)
+        x += 1u64
+    }
+    while x + 4u64 <= end {
+        let out_off = x * 4u64
+        let roff = (x.to_i64() + shift).to_u64() * 4u64
+        let boff = (x.to_i64() - shift).to_u64() * 4u64
+        let c = std.simd.u8x16.load(src_row, out_off)
+        let rv = std.simd.u8x16.load(src_row, roff)
+        let bv = std.simd.u8x16.load(src_row, boff)
+        let csw = std.simd.u8x16.swizzle(c, pat_c)
+        let rsw = std.simd.u8x16.swizzle(rv, pat_r)
+        let bsw = std.simd.u8x16.swizzle(bv, pat_b)
+        let with_r = std.simd.u8x16.select(mask_r, rsw, csw)
+        let out = std.simd.u8x16.select(mask_b, bsw, with_r)
+        std.simd.u8x16.store(out, mut dst_row, out_off)
+        x += 4u64
+    }
     while x < w {
-        let xi = x.to_i64()
-        let rx = bloom_clamp_index(xi + shift, max_x)
-        let bx = bloom_clamp_index(xi - shift, max_x)
-        let out = x * 4u64
-        let roff = rx * 4u64
-        let boff = bx * 4u64
-        dst_row[out] = src_row[roff]
-        dst_row[out + 1u64] = src_row[out + 1u64]
-        dst_row[out + 2u64] = src_row[boff + 2u64]
-        dst_row[out + 3u64] = src_row[out + 3u64]
+        bloom_k_chroma_pixel(src_row, x, max_x, shift, mut dst_row)
         x += 1u64
     }
     width.to_i32()

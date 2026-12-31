@@ -29,34 +29,47 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
-priv fn taa_variance_clamp_channel(
+priv fn taa_variance_clamp_rgb(
     neigh9_rgb: [f32],
-    channel: u64,
     gamma: f32,
-    hist: f32,
-) -> f32 {
-    let sum = 0.0f32
-    let sum_sq = 0.0f32
+    hist_rgb3: [f32],
+) -> simd<f32, 4> {
+    let sum = std.simd.f32x4.splat(0.0f32)
+    let sum_sq = std.simd.f32x4.splat(0.0f32)
     let i: u64 = 0u64
     while i < 9u64 {
-        let x = neigh9_rgb[i * 3u64 + channel]
-        sum += x
-        sum_sq += x * x
+        let o = i * 3u64
+        let x = std.simd.f32x4.from_array([
+            neigh9_rgb[o],
+            neigh9_rgb[o + 1u64],
+            neigh9_rgb[o + 2u64],
+            0.0f32,
+        ])
+        sum = std.simd.f32x4.add(sum, x)
+        sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x, x))
         i += 1u64
     }
     let inv9 = 1.0f32 / 9.0f32
-    let m1 = sum * inv9
-    let m2 = sum_sq * inv9
-    let variance = m2 - m1 * m1
-    let sigma = std.f32.sqrt(std.f32.max(0.0f32, variance))
-    let radius = gamma * sigma
-    let lo = m1 - radius
-    let hi = m1 + radius
-    if std.f32.is_nan(hist) {
-        m1
-    } else {
-        std.f32.clamp(hist, lo, hi)
-    }
+    let m1 = std.simd.f32x4.mul(sum, std.simd.f32x4.splat(inv9))
+    let m2 = std.simd.f32x4.mul(sum_sq, std.simd.f32x4.splat(inv9))
+    let variance = std.simd.f32x4.sub(m2, std.simd.f32x4.mul(m1, m1))
+    let sigma = std.simd.f32x4.sqrt(
+        std.simd.f32x4.max(variance, std.simd.f32x4.splat(0.0f32)),
+    )
+    let radius = std.simd.f32x4.mul(std.simd.f32x4.splat(gamma), sigma)
+    let lo = std.simd.f32x4.sub(m1, radius)
+    let hi = std.simd.f32x4.add(m1, radius)
+    let hist = std.simd.f32x4.from_array([
+        hist_rgb3[0u64],
+        hist_rgb3[1u64],
+        hist_rgb3[2u64],
+        0.0f32,
+    ])
+    let safe_hist = std.simd.f32x4.select(hist != hist, m1, hist)
+    std.simd.f32x4.min(
+        std.simd.f32x4.max(safe_hist, lo),
+        hi,
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -86,7 +99,55 @@ pub fn native_rsx_rgb_to_ycocg_batch(
         return -1i32
     }
 
+    let q = std.simd.f32x4.splat(0.25f32)
+    let h = std.simd.f32x4.splat(0.5f32)
+    let nq = std.simd.f32x4.splat(-0.25f32)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 3u64
+        let r = std.simd.f32x4.from_array([
+            src_rgb[off], src_rgb[off + 3u64],
+            src_rgb[off + 6u64], src_rgb[off + 9u64],
+        ])
+        let g = std.simd.f32x4.from_array([
+            src_rgb[off + 1u64], src_rgb[off + 4u64],
+            src_rgb[off + 7u64], src_rgb[off + 10u64],
+        ])
+        let b = std.simd.f32x4.from_array([
+            src_rgb[off + 2u64], src_rgb[off + 5u64],
+            src_rgb[off + 8u64], src_rgb[off + 11u64],
+        ])
+        let yv = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(q, r),
+                std.simd.f32x4.mul(h, g),
+            ),
+            std.simd.f32x4.mul(q, b),
+        )
+        let co = std.simd.f32x4.sub(
+            std.simd.f32x4.mul(h, r),
+            std.simd.f32x4.mul(h, b),
+        )
+        let cg = std.simd.f32x4.sub(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(nq, r),
+                std.simd.f32x4.mul(h, g),
+            ),
+            std.simd.f32x4.mul(q, b),
+        )
+        let ya = std.simd.f32x4.to_array(yv)
+        let ca = std.simd.f32x4.to_array(co)
+        let ga = std.simd.f32x4.to_array(cg)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let o = off + k * 3u64
+            dst_ycocg[o] = ya[k]
+            dst_ycocg[o + 1u64] = ca[k]
+            dst_ycocg[o + 2u64] = ga[k]
+            k += 1u64
+        }
+        i += 4u64
+    }
     while i < n {
         let off = i * 3u64
         let r = src_rgb[off]
@@ -128,6 +189,36 @@ pub fn native_rsx_ycocg_to_rgb_batch(
     }
 
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 3u64
+        let y = std.simd.f32x4.from_array([
+            src_ycocg[off], src_ycocg[off + 3u64],
+            src_ycocg[off + 6u64], src_ycocg[off + 9u64],
+        ])
+        let co = std.simd.f32x4.from_array([
+            src_ycocg[off + 1u64], src_ycocg[off + 4u64],
+            src_ycocg[off + 7u64], src_ycocg[off + 10u64],
+        ])
+        let cg = std.simd.f32x4.from_array([
+            src_ycocg[off + 2u64], src_ycocg[off + 5u64],
+            src_ycocg[off + 8u64], src_ycocg[off + 11u64],
+        ])
+        let rv = std.simd.f32x4.sub(std.simd.f32x4.add(y, co), cg)
+        let gv = std.simd.f32x4.add(y, cg)
+        let bv = std.simd.f32x4.sub(std.simd.f32x4.sub(y, co), cg)
+        let ra = std.simd.f32x4.to_array(rv)
+        let ga = std.simd.f32x4.to_array(gv)
+        let ba = std.simd.f32x4.to_array(bv)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let o = off + k * 3u64
+            dst_rgb[o] = ra[k]
+            dst_rgb[o + 1u64] = ga[k]
+            dst_rgb[o + 2u64] = ba[k]
+            k += 1u64
+        }
+        i += 4u64
+    }
     while i < n {
         let off = i * 3u64
         let y = src_ycocg[off]
@@ -171,12 +262,11 @@ pub fn native_rsx_taa_variance_clamp_3x3(
         return -1i32
     }
 
-    let r = taa_variance_clamp_channel(neigh9_rgb, 0u64, gamma, hist_rgb3[0u64])
-    let g = taa_variance_clamp_channel(neigh9_rgb, 1u64, gamma, hist_rgb3[1u64])
-    let b = taa_variance_clamp_channel(neigh9_rgb, 2u64, gamma, hist_rgb3[2u64])
-    out_clamped3[0u64] = r
-    out_clamped3[1u64] = g
-    out_clamped3[2u64] = b
+    let outv = taa_variance_clamp_rgb(neigh9_rgb, gamma, hist_rgb3)
+    let lanes = std.simd.f32x4.to_array(outv)
+    out_clamped3[0u64] = lanes[0]
+    out_clamped3[1u64] = lanes[1]
+    out_clamped3[2u64] = lanes[2]
     1i32
 }
 
@@ -213,7 +303,56 @@ pub fn native_rsx_taa_blend_rgb_batch(
     }
 
     let inv_alpha = 1.0f32 - alpha
+    let av = std.simd.f32x4.splat(alpha)
+    let iv = std.simd.f32x4.splat(inv_alpha)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 3u64
+        let cur = std.simd.f32x4.from_array([
+            cur_rgb[off], cur_rgb[off + 3u64],
+            cur_rgb[off + 6u64], cur_rgb[off + 9u64],
+        ])
+        let hist = std.simd.f32x4.from_array([
+            clamped_hist_rgb[off], clamped_hist_rgb[off + 3u64],
+            clamped_hist_rgb[off + 6u64], clamped_hist_rgb[off + 9u64],
+        ])
+        let outr = std.simd.f32x4.add(
+            std.simd.f32x4.mul(cur, av),
+            std.simd.f32x4.mul(hist, iv),
+        )
+        let outg = std.simd.f32x4.add(
+            std.simd.f32x4.mul(std.simd.f32x4.from_array([
+                cur_rgb[off + 1u64], cur_rgb[off + 4u64],
+                cur_rgb[off + 7u64], cur_rgb[off + 10u64],
+            ]), av),
+            std.simd.f32x4.mul(std.simd.f32x4.from_array([
+                clamped_hist_rgb[off + 1u64], clamped_hist_rgb[off + 4u64],
+                clamped_hist_rgb[off + 7u64], clamped_hist_rgb[off + 10u64],
+            ]), iv),
+        )
+        let outb = std.simd.f32x4.add(
+            std.simd.f32x4.mul(std.simd.f32x4.from_array([
+                cur_rgb[off + 2u64], cur_rgb[off + 5u64],
+                cur_rgb[off + 8u64], cur_rgb[off + 11u64],
+            ]), av),
+            std.simd.f32x4.mul(std.simd.f32x4.from_array([
+                clamped_hist_rgb[off + 2u64], clamped_hist_rgb[off + 5u64],
+                clamped_hist_rgb[off + 8u64], clamped_hist_rgb[off + 11u64],
+            ]), iv),
+        )
+        let ra = std.simd.f32x4.to_array(outr)
+        let ga = std.simd.f32x4.to_array(outg)
+        let ba = std.simd.f32x4.to_array(outb)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let o = off + k * 3u64
+            out_rgb[o] = ra[k]
+            out_rgb[o + 1u64] = ga[k]
+            out_rgb[o + 2u64] = ba[k]
+            k += 1u64
+        }
+        i += 4u64
+    }
     while i < n {
         let off = i * 3u64
         out_rgb[off] = cur_rgb[off] * alpha +

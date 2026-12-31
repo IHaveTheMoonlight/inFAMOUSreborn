@@ -44,6 +44,25 @@ priv fn ycsc_k_sq_diff_u8(a: u8, b: u8) -> u64 {
     du * du
 }
 
+// Arithmetic right shift by 8 on four exact small integer values held in f32.
+// Matches `x >> 8` (floor division by 256, including negatives) bit-exactly.
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_k_shift8_f32x4(num: simd<f32, 4>) -> simd<i32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let q = std.simd.f32x4.mul(num, std.simd.f32x4.splat(1.0f32 / 256.0f32))
+    let t = std.simd.f32x4.to_i32(q)
+    let tf = std.simd.i32x4.to_f32(t)
+    let frac = std.simd.f32x4.sub(q, tf)
+    let neg_nonint = (q < zero) & (frac != zero)
+    let dec = std.simd.i32x4.splat(1i32)
+    std.simd.i32x4.select(
+        neg_nonint,
+        std.simd.i32x4.wrapping_sub(t, dec),
+        t,
+    )
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: RGBA8 -> BT.709 studio-swing YCbCr 4:2:0.
 //
@@ -91,19 +110,50 @@ pub fn native_rsx_rgba8_to_ycbcr709_420(
         return -1i32
     }
 
+    let wts = std.simd.u8x16.from_array([
+        47u8, 157u8, 16u8, 0u8,
+        47u8, 157u8, 16u8, 0u8,
+        47u8, 157u8, 16u8, 0u8,
+        47u8, 157u8, 16u8, 0u8,
+    ])
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let bias128 = std.simd.u32x4.splat(128u32)
+    let bias16 = std.simd.u32x4.splat(16u32)
+    let div256 = std.simd.f32x4.splat(256.0f32)
+
     let y: u32 = 0u32
     while y < h {
         let row = y.to_u64() * w64
-        let x: u32 = 0u32
-        while x < w {
-            let off = (row + x.to_u64()) * 4u64
+        let x: u64 = 0u64
+        while x + 4u64 <= w64 {
+            let off = (row + x) * 4u64
+            let px = std.simd.u8x16.load(src_rgba, off)
+            let dot = std.simd.u8x16.udot(zero32, px, wts)
+            let sum = std.simd.u32x4.wrapping_add(dot, bias128)
+            let q = std.simd.f32x4.div(
+                std.simd.u32x4.to_f32(sum),
+                div256,
+            )
+            let sh = std.simd.u32x4.wrapping_add(
+                std.simd.f32x4.to_u32(q),
+                bias16,
+            )
+            let yv = std.simd.u32x4.clamp(sh, 16u32, 235u32)
+            let ya = std.simd.u32x4.to_array(yv)
+            let packed = ya[0] | (ya[1] << 8u32) |
+                (ya[2] << 16u32) | (ya[3] << 24u32)
+            std.bytes.store_u32_le_slice(mut out_y, row + x, packed)
+            x += 4u64
+        }
+        while x < w64 {
+            let off = (row + x) * 4u64
             let r = src_rgba[off].to_i32()
             let g = src_rgba[off + 1u64].to_i32()
             let b = src_rgba[off + 2u64].to_i32()
             let y_raw = ((47i32 * r + 157i32 * g + 16i32 * b + 128i32) >> 8i32) + 16i32
             let y_val = ycsc_k_clamp_i32(y_raw, 16i32, 235i32)
-            out_y[row + x.to_u64()] = y_val.to_u32().to_u8()
-            x += 1u32
+            out_y[row + x] = y_val.to_u32().to_u8()
+            x += 1u64
         }
         y += 1u32
     }
@@ -120,19 +170,40 @@ pub fn native_rsx_rgba8_to_ycbcr709_420(
             let sum_g: u32 = 0u32
             let sum_b: u32 = 0u32
             let cnt: u32 = 0u32
-            let yy = y0
-            while yy < y_end {
-                let row = yy * w64
-                let xx = x0
-                while xx < x_end {
-                    let off = (row + xx) * 4u64
-                    sum_r += src_rgba[off].to_u32()
-                    sum_g += src_rgba[off + 1u64].to_u32()
-                    sum_b += src_rgba[off + 2u64].to_u32()
-                    cnt += 1u32
-                    xx += 1u64
+            if y0 + 2u64 <= h64 && x0 + 2u64 <= w64 {
+                let stride = w64 * 4u64
+                let p00 = (y0 * w64 + x0) * 4u64
+                let p01 = p00 + 4u64
+                let p10 = p00 + stride
+                let p11 = p10 + 4u64
+                sum_r = src_rgba[p00].to_u32() +
+                    src_rgba[p01].to_u32() +
+                    src_rgba[p10].to_u32() +
+                    src_rgba[p11].to_u32()
+                sum_g = src_rgba[p00 + 1u64].to_u32() +
+                    src_rgba[p01 + 1u64].to_u32() +
+                    src_rgba[p10 + 1u64].to_u32() +
+                    src_rgba[p11 + 1u64].to_u32()
+                sum_b = src_rgba[p00 + 2u64].to_u32() +
+                    src_rgba[p01 + 2u64].to_u32() +
+                    src_rgba[p10 + 2u64].to_u32() +
+                    src_rgba[p11 + 2u64].to_u32()
+                cnt = 4u32
+            } else {
+                let yy = y0
+                while yy < y_end {
+                    let row = yy * w64
+                    let xx = x0
+                    while xx < x_end {
+                        let off = (row + xx) * 4u64
+                        sum_r += src_rgba[off].to_u32()
+                        sum_g += src_rgba[off + 1u64].to_u32()
+                        sum_b += src_rgba[off + 2u64].to_u32()
+                        cnt += 1u32
+                        xx += 1u64
+                    }
+                    yy += 1u64
                 }
-                yy += 1u64
             }
             let avg_r = (sum_r / cnt).to_i32()
             let avg_g = (sum_g / cnt).to_i32()
@@ -197,15 +268,91 @@ pub fn native_rsx_ycbcr709_420_to_rgba8(
         return -1i32
     }
 
+    let s16 = std.simd.f32x4.splat(16.0f32)
+    let s128 = std.simd.f32x4.splat(128.0f32)
+    let s298 = std.simd.f32x4.splat(298.0f32)
+    let s459 = std.simd.f32x4.splat(459.0f32)
+    let s541 = std.simd.f32x4.splat(541.0f32)
+    let s55 = std.simd.f32x4.splat(55.0f32)
+    let s136 = std.simd.f32x4.splat(136.0f32)
+
     let y: u32 = 0u32
     while y < h {
         let yrow = y.to_u64() * w64
         let crow = (y >> 1u32).to_u64() * cw
-        let x: u32 = 0u32
-        while x < w {
-            let x64 = x.to_u64()
-            let c = y_plane[yrow + x64].to_i32() - 16i32
-            let cidx = crow + (x >> 1u32).to_u64()
+        let x: u64 = 0u64
+        while x + 4u64 <= w64 {
+            let y4 = std.simd.f32x4.from_array([
+                y_plane[yrow + x].to_f32(),
+                y_plane[yrow + x + 1u64].to_f32(),
+                y_plane[yrow + x + 2u64].to_f32(),
+                y_plane[yrow + x + 3u64].to_f32(),
+            ])
+            let cb4 = std.simd.f32x4.from_array([
+                cb_plane[crow + ((x) >> 1u32)].to_f32(),
+                cb_plane[crow + ((x + 1u64) >> 1u32)].to_f32(),
+                cb_plane[crow + ((x + 2u64) >> 1u32)].to_f32(),
+                cb_plane[crow + ((x + 3u64) >> 1u32)].to_f32(),
+            ])
+            let cr4 = std.simd.f32x4.from_array([
+                cr_plane[crow + ((x) >> 1u32)].to_f32(),
+                cr_plane[crow + ((x + 1u64) >> 1u32)].to_f32(),
+                cr_plane[crow + ((x + 2u64) >> 1u32)].to_f32(),
+                cr_plane[crow + ((x + 3u64) >> 1u32)].to_f32(),
+            ])
+            let c4 = std.simd.f32x4.sub(y4, s16)
+            let d4 = std.simd.f32x4.sub(cb4, s128)
+            let e4 = std.simd.f32x4.sub(cr4, s128)
+            let yv = std.simd.f32x4.mul(s298, c4)
+            let rnum = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    yv,
+                    std.simd.f32x4.mul(s459, e4),
+                ),
+                s128,
+            )
+            let gnum = std.simd.f32x4.add(
+                std.simd.f32x4.sub(
+                    std.simd.f32x4.sub(
+                        yv,
+                        std.simd.f32x4.mul(s55, d4),
+                    ),
+                    std.simd.f32x4.mul(s136, e4),
+                ),
+                s128,
+            )
+            let bnum = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    yv,
+                    std.simd.f32x4.mul(s541, d4),
+                ),
+                s128,
+            )
+            let ra = std.simd.i32x4.to_array(
+                std.simd.i32x4.clamp(ycsc_k_shift8_f32x4(rnum), 0i32, 255i32),
+            )
+            let ga = std.simd.i32x4.to_array(
+                std.simd.i32x4.clamp(ycsc_k_shift8_f32x4(gnum), 0i32, 255i32),
+            )
+            let ba = std.simd.i32x4.to_array(
+                std.simd.i32x4.clamp(ycsc_k_shift8_f32x4(bnum), 0i32, 255i32),
+            )
+            let outv = std.simd.u8x16.from_array([
+                ra[0].to_u32().to_u8(), ga[0].to_u32().to_u8(),
+                ba[0].to_u32().to_u8(), 255u8,
+                ra[1].to_u32().to_u8(), ga[1].to_u32().to_u8(),
+                ba[1].to_u32().to_u8(), 255u8,
+                ra[2].to_u32().to_u8(), ga[2].to_u32().to_u8(),
+                ba[2].to_u32().to_u8(), 255u8,
+                ra[3].to_u32().to_u8(), ga[3].to_u32().to_u8(),
+                ba[3].to_u32().to_u8(), 255u8,
+            ])
+            std.simd.u8x16.store(outv, mut out_rgba, (yrow + x) * 4u64)
+            x += 4u64
+        }
+        while x < w64 {
+            let c = y_plane[yrow + x].to_i32() - 16i32
+            let cidx = crow + (x >> 1u32)
             let d = cb_plane[cidx].to_i32() - 128i32
             let e = cr_plane[cidx].to_i32() - 128i32
             let yv = 298i32 * c
@@ -216,12 +363,12 @@ pub fn native_rsx_ycbcr709_420_to_rgba8(
                 255i32,
             )
             let b = ycsc_k_clamp_i32((yv + 541i32 * d + 128i32) >> 8i32, 0i32, 255i32)
-            let off = (yrow + x64) * 4u64
+            let off = (yrow + x) * 4u64
             out_rgba[off] = r.to_u32().to_u8()
             out_rgba[off + 1u64] = g.to_u32().to_u8()
             out_rgba[off + 2u64] = b.to_u32().to_u8()
             out_rgba[off + 3u64] = 255u8
-            x += 1u32
+            x += 1u64
         }
         y += 1u32
     }
@@ -275,7 +422,30 @@ pub fn native_rsx_compute_mse_rgba8(
     let sum_g: u64 = 0u64
     let sum_b: u64 = 0u64
     let sum_a: u64 = 0u64
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let transpose = std.simd.u8x16.from_array([
+        0u8, 4u8, 8u8, 12u8,
+        1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8,
+        3u8, 7u8, 11u8, 15u8,
+    ])
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 4u64
+        let av = std.simd.u8x16.load(a_rgba, off)
+        let bv = std.simd.u8x16.load(b_rgba, off)
+        let mx = std.simd.u8x16.max(av, bv)
+        let mn = std.simd.u8x16.min(av, bv)
+        let d = std.simd.u8x16.wrapping_sub(mx, mn)
+        let dt = std.simd.u8x16.swizzle(d, transpose)
+        let sums = std.simd.u8x16.udot(zero32, dt, dt)
+        let sa = std.simd.u32x4.to_array(sums)
+        sum_r += sa[0].to_u64()
+        sum_g += sa[1].to_u64()
+        sum_b += sa[2].to_u64()
+        sum_a += sa[3].to_u64()
+        i += 4u64
+    }
     while i < n {
         let off = i * 4u64
         sum_r += ycsc_k_sq_diff_u8(a_rgba[off], b_rgba[off])

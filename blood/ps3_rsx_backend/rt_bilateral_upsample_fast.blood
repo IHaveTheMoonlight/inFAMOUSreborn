@@ -106,6 +106,8 @@ pub fn native_rsx_bilateral_upsample_2x_f32(
     let fh_f = fh.to_f32()
     let max_xi = hw64.to_i64() - 1i64
     let max_yi = hh64.to_i64() - 1i64
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let sig4 = std.simd.f32x4.splat(sigma_z)
 
     let y: u64 = 0u64
     while y < fh64 {
@@ -115,6 +117,10 @@ pub fn native_rsx_bilateral_upsample_2x_f32(
         let iy_raw = iyf.to_i32().to_i64()
         let y0 = bup_k_clamp_i64(iy_raw, max_yi)
         let y1 = bup_k_clamp_i64(iy_raw + 1i64, max_yi)
+        let y0_row = y0.to_u64() * hw64
+        let y1_row = y1.to_u64() * hw64
+        let wy0 = 1.0f32 - uy
+        let wy1 = uy
         let full_row = y * fw64
         let x: u64 = 0u64
         while x < fw64 {
@@ -124,32 +130,53 @@ pub fn native_rsx_bilateral_upsample_2x_f32(
             let ix_raw = ixf.to_i32().to_i64()
             let x0 = bup_k_clamp_i64(ix_raw, max_xi)
             let x1 = bup_k_clamp_i64(ix_raw + 1i64, max_xi)
+            let x0u = x0.to_u64()
+            let x1u = x1.to_u64()
 
             let fz = bup_k_nan_to_zero(full_depth[full_row + x])
+            let wx0 = 1.0f32 - ux
+            let wx1 = ux
+            let i00 = y0_row + x0u
+            let i10 = y0_row + x1u
+            let i01 = y1_row + x0u
+            let i11 = y1_row + x1u
 
-            let sum: f32 = 0.0f32
-            let wsum: f32 = 0.0f32
-            let dy: u64 = 0u64
-            while dy < 2u64 {
-                let wy = if dy == 0u64 { 1.0f32 - uy } else { uy }
-                let tap_y = if dy == 0u64 { y0 } else { y1 }
-                let hrow = tap_y.to_u64() * hw64
-                let dx: u64 = 0u64
-                while dx < 2u64 {
-                    let wx = if dx == 0u64 { 1.0f32 - ux } else { ux }
-                    let tap_x = if dx == 0u64 { x0 } else { x1 }
-                    let idx = hrow + tap_x.to_u64()
-                    let v = bup_k_nan_to_zero(half_val[idx])
-                    let hz = half_depth[idx]
-                    let dz = std.f32.abs(hz - fz) / sigma_z
-                    let wz = 1.0f32 / (1.0f32 + dz * dz)
-                    let wt = wx * wy * wz
-                    sum += v * wt
-                    wsum += wt
-                    dx += 1u64
-                }
-                dy += 1u64
-            }
+            let v4 = std.simd.f32x4.from_array([
+                bup_k_nan_to_zero(half_val[i00]),
+                bup_k_nan_to_zero(half_val[i10]),
+                bup_k_nan_to_zero(half_val[i01]),
+                bup_k_nan_to_zero(half_val[i11]),
+            ])
+            let hz4 = std.simd.f32x4.from_array([
+                half_depth[i00],
+                half_depth[i10],
+                half_depth[i01],
+                half_depth[i11],
+            ])
+            let ws4 = std.simd.f32x4.from_array([
+                wx0 * wy0,
+                wx1 * wy0,
+                wx0 * wy1,
+                wx1 * wy1,
+            ])
+            let dz4 = std.simd.f32x4.div(
+                std.simd.f32x4.abs(
+                    std.simd.f32x4.sub(hz4, std.simd.f32x4.splat(fz)),
+                ),
+                sig4,
+            )
+            let wz4 = std.simd.f32x4.div(
+                one4,
+                std.simd.f32x4.add(
+                    one4,
+                    std.simd.f32x4.mul(dz4, dz4),
+                ),
+            )
+            let wt4 = std.simd.f32x4.mul(ws4, wz4)
+            let p = std.simd.f32x4.to_array(std.simd.f32x4.mul(v4, wt4))
+            let w = std.simd.f32x4.to_array(wt4)
+            let sum = 0.0f32 + p[0] + p[1] + p[2] + p[3]
+            let wsum = 0.0f32 + w[0] + w[1] + w[2] + w[3]
 
             out_full[full_row + x] = if wsum > 1.0e-12f32 {
                 sum / wsum
@@ -208,61 +235,72 @@ pub fn native_rsx_checkerboard_resolve_2d_rgb32f(
 
     let y: u64 = 0u64
     while y < h64 {
-        let x: u64 = 0u64
-        while x < w64 {
-            let o = (y * w64 + x) * 3u64
-            let px_parity = (x.to_u32() + y.to_u32()) & 1u32
-            if px_parity == parity {
+        let row_base = y * w64 * 3u64
+        let has_up = y > 0u64
+        let has_dn = y + 1u64 < h64
+        let row_up = if has_up { (y - 1u64) * w64 * 3u64 } else { 0u64 }
+        let row_dn = if has_dn { (y + 1u64) * w64 * 3u64 } else { 0u64 }
+
+        // Copy the resolved parity pixels (every other column).
+        let copy_start = if (y.to_u32() & 1u32) == parity { 0u64 } else { 1u64 }
+        let xc: u64 = copy_start
+        while xc < w64 {
+            let o = row_base + xc * 3u64
+            dst_rgb[o] = bup_k_nan_to_zero(src_rgb[o])
+            dst_rgb[o + 1u64] = bup_k_nan_to_zero(src_rgb[o + 1u64])
+            dst_rgb[o + 2u64] = bup_k_nan_to_zero(src_rgb[o + 2u64])
+            xc += 2u64
+        }
+
+        // Reconstruct the missing parity from the four cardinal neighbors.
+        let xr: u64 = 1u64 - copy_start
+        while xr < w64 {
+            let o = row_base + xr * 3u64
+            let rsum: f32 = 0.0f32
+            let gsum: f32 = 0.0f32
+            let bsum: f32 = 0.0f32
+            let count: u32 = 0u32
+
+            if xr > 0u64 {
+                let no = row_base + (xr - 1u64) * 3u64
+                rsum += bup_k_nan_to_zero(src_rgb[no])
+                gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                count += 1u32
+            }
+            if xr + 1u64 < w64 {
+                let no = row_base + (xr + 1u64) * 3u64
+                rsum += bup_k_nan_to_zero(src_rgb[no])
+                gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                count += 1u32
+            }
+            if has_up {
+                let no = row_up + xr * 3u64
+                rsum += bup_k_nan_to_zero(src_rgb[no])
+                gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                count += 1u32
+            }
+            if has_dn {
+                let no = row_dn + xr * 3u64
+                rsum += bup_k_nan_to_zero(src_rgb[no])
+                gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                count += 1u32
+            }
+
+            if count == 0u32 {
                 dst_rgb[o] = bup_k_nan_to_zero(src_rgb[o])
                 dst_rgb[o + 1u64] = bup_k_nan_to_zero(src_rgb[o + 1u64])
                 dst_rgb[o + 2u64] = bup_k_nan_to_zero(src_rgb[o + 2u64])
             } else {
-                let rsum: f32 = 0.0f32
-                let gsum: f32 = 0.0f32
-                let bsum: f32 = 0.0f32
-                let count: u32 = 0u32
-
-                if x > 0u64 {
-                    let no = (y * w64 + (x - 1u64)) * 3u64
-                    rsum += bup_k_nan_to_zero(src_rgb[no])
-                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
-                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
-                    count += 1u32
-                }
-                if x + 1u64 < w64 {
-                    let no = (y * w64 + (x + 1u64)) * 3u64
-                    rsum += bup_k_nan_to_zero(src_rgb[no])
-                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
-                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
-                    count += 1u32
-                }
-                if y > 0u64 {
-                    let no = ((y - 1u64) * w64 + x) * 3u64
-                    rsum += bup_k_nan_to_zero(src_rgb[no])
-                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
-                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
-                    count += 1u32
-                }
-                if y + 1u64 < h64 {
-                    let no = ((y + 1u64) * w64 + x) * 3u64
-                    rsum += bup_k_nan_to_zero(src_rgb[no])
-                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
-                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
-                    count += 1u32
-                }
-
-                if count == 0u32 {
-                    dst_rgb[o] = bup_k_nan_to_zero(src_rgb[o])
-                    dst_rgb[o + 1u64] = bup_k_nan_to_zero(src_rgb[o + 1u64])
-                    dst_rgb[o + 2u64] = bup_k_nan_to_zero(src_rgb[o + 2u64])
-                } else {
-                    let count_f = count.to_f32()
-                    dst_rgb[o] = rsum / count_f
-                    dst_rgb[o + 1u64] = gsum / count_f
-                    dst_rgb[o + 2u64] = bsum / count_f
-                }
+                let count_f = count.to_f32()
+                dst_rgb[o] = rsum / count_f
+                dst_rgb[o + 1u64] = gsum / count_f
+                dst_rgb[o + 2u64] = bsum / count_f
             }
-            x += 1u64
+            xr += 2u64
         }
         y += 1u64
     }

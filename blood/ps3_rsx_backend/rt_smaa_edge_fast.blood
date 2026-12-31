@@ -34,52 +34,26 @@ priv fn smaa_k_sanitize_f32(v: f32) -> f32 {
     }
 }
 
-// ----------------------------------------------------------------------------
-// Clamp an edge weight to [0.0, 1.0]; NaN maps to 0.0.
-// ----------------------------------------------------------------------------
+// Compute one luma-edge bitmask (scalar boundary / tail path).
 @inline(always)
 @overflow(wrap)
-priv fn smaa_k_clamp_weight(v: f32) -> f32 {
-    let safe = smaa_k_sanitize_f32(v)
-    std.f32.clamp(safe, 0.0f32, 1.0f32)
-}
-
-// ----------------------------------------------------------------------------
-// Clamp a finite f32 to [0.0, 255.0] and round half-up to u8.
-// NaN maps to 0, values outside [0, 255] saturate.
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn smaa_k_round_u8(v: f32) -> u8 {
-    let safe = smaa_k_sanitize_f32(v)
-    let clamped = std.f32.clamp(safe, 0.0f32, 255.0f32)
-    std.f32.to_u32_sat(clamped + 0.5f32).to_u8()
-}
-
-// ----------------------------------------------------------------------------
-// Blend one RGBA8 channel from the center and four edge-clamped neighbors:
-//   out = (center + wl*left + wr*right + wt*top + wb*bottom) / denom
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn smaa_k_blend_channel(
-    center: u8,
-    left: u8,
-    right: u8,
-    top: u8,
-    bottom: u8,
-    wl: f32,
-    wr: f32,
-    wt: f32,
-    wb: f32,
-    denom: f32,
+priv fn smaa_k_edge_mask_scalar(
+    luma: [f32],
+    row: u64,
+    row_t: u64,
+    x: u64,
+    w: u64,
+    threshold: f32,
 ) -> u8 {
-    let v = (center.to_f32() +
-        wl * left.to_f32() +
-        wr * right.to_f32() +
-        wt * top.to_f32() +
-        wb * bottom.to_f32()) / denom
-    smaa_k_round_u8(v)
+    let xl = if x == 0u64 { 0u64 } else { x - 1u64 }
+    let c = smaa_k_sanitize_f32(luma[row + x])
+    let l = smaa_k_sanitize_f32(luma[row + xl])
+    let t = smaa_k_sanitize_f32(luma[row_t + x])
+    let dl = std.f32.abs(c - l)
+    let dt = std.f32.abs(c - t)
+    let bit0 = if dl >= threshold { 1u8 } else { 0u8 }
+    let bit1 = if dt >= threshold { 2u8 } else { 0u8 }
+    bit0 | bit1
 }
 
 // ----------------------------------------------------------------------------
@@ -123,6 +97,8 @@ pub fn native_rsx_smaa_luma_edges_2d(
         return -1i32
     }
 
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let th = std.simd.f32x4.splat(threshold)
     let edges: u64 = 0u64
     let y: u32 = 0u32
     while y < h {
@@ -130,24 +106,44 @@ pub fn native_rsx_smaa_luma_edges_2d(
         let row = y64 * w64
         let yt = if y == 0u32 { 0u32 } else { y - 1u32 }
         let row_t = yt.to_u64() * w64
-        let x: u32 = 0u32
-        while x < w {
-            let x64 = x.to_u64()
-            let idx = row + x64
-            let c = smaa_k_sanitize_f32(luma[idx])
-            let xl = if x == 0u32 { 0u32 } else { x - 1u32 }
-            let l = smaa_k_sanitize_f32(luma[row + xl.to_u64()])
-            let t = smaa_k_sanitize_f32(luma[row_t + x64])
-            let dl = std.f32.abs(c - l)
-            let dt = std.f32.abs(c - t)
-            let bit0 = if dl >= threshold { 1u8 } else { 0u8 }
-            let bit1 = if dt >= threshold { 2u8 } else { 0u8 }
-            let mask = bit0 | bit1
-            out_edges[idx] = mask
+
+        // x == 0 has a clamped left neighbor equal to itself.
+        let m0 = smaa_k_edge_mask_scalar(luma, row, row_t, 0u64, w64, threshold)
+        out_edges[row] = m0
+        if m0 != 0u8 {
+            edges += 1u64
+        }
+
+        let x: u64 = 1u64
+        while x + 4u64 <= w64 {
+            let c0 = std.simd.f32x4.load_slice(luma, row + x)
+            let l0 = std.simd.f32x4.load_slice(luma, row + x - 1u64)
+            let t0 = std.simd.f32x4.load_slice(luma, row_t + x)
+            let c = std.simd.f32x4.select(c0 != c0, zero, c0)
+            let l = std.simd.f32x4.select(l0 != l0, zero, l0)
+            let t = std.simd.f32x4.select(t0 != t0, zero, t0)
+            let b0 = std.simd.f32x4.abs(std.simd.f32x4.sub(c, l)) >= th
+            let b1 = std.simd.f32x4.abs(std.simd.f32x4.sub(c, t)) >= th
+            let m0bits = std.simd.boolx4.bitmask(b0)
+            let m1bits = std.simd.boolx4.bitmask(b1)
+            let e0 = (m0bits & 1u32) | ((m1bits & 1u32) << 1u32)
+            let e1 = ((m0bits >> 1u32) & 1u32) | (((m1bits >> 1u32) & 1u32) << 1u32)
+            let e2 = ((m0bits >> 2u32) & 1u32) | (((m1bits >> 2u32) & 1u32) << 1u32)
+            let e3 = ((m0bits >> 3u32) & 1u32) | (((m1bits >> 3u32) & 1u32) << 1u32)
+            let packed = e0 | (e1 << 8u32) | (e2 << 16u32) | (e3 << 24u32)
+            std.bytes.store_u32_le_slice(mut out_edges, row + x, packed)
+            edges += std.u32.popcount(m0bits | m1bits).to_u64()
+            x += 4u64
+        }
+        while x < w64 {
+            let mask = smaa_k_edge_mask_scalar(
+                luma, row, row_t, x, w64, threshold,
+            )
+            out_edges[row + x] = mask
             if mask != 0u8 {
                 edges += 1u64
             }
-            x += 1u32
+            x += 1u64
         }
         y += 1u32
     }
@@ -275,23 +271,30 @@ pub fn native_rsx_smaa_blend_row_rgba8(
     let yb = if y + 1u32 >= h { h - 1u32 } else { y + 1u32 }
     let row_t = yt.to_u64() * w64
     let row_b = yb.to_u64() * w64
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let half = std.simd.f32x4.splat(0.5f32)
 
     let x: u32 = 0u32
     while x < w {
         let x64 = x.to_u64()
         let woff = x64 * 4u64
-        let wl = smaa_k_clamp_weight(edge_weights4[woff])
-        let wr = smaa_k_clamp_weight(edge_weights4[woff + 1u64])
-        let wt = smaa_k_clamp_weight(edge_weights4[woff + 2u64])
-        let wb = smaa_k_clamp_weight(edge_weights4[woff + 3u64])
+        let wraw = std.simd.f32x4.load_slice(edge_weights4, woff)
+        let wsafe = std.simd.f32x4.select(wraw != wraw, zero, wraw)
+        let wv = std.simd.f32x4.clamp(wsafe, 0.0f32, 1.0f32)
+        let wa = std.simd.f32x4.to_array(wv)
+        let wl = wa[0]
+        let wr = wa[1]
+        let wt = wa[2]
+        let wb = wa[3]
         let wsum = wl + wr + wt + wb
         let idx = row + x64
         let coff = idx * 4u64
         if wsum <= smaa_k_WSUM_EPS {
-            dst_rgba[coff] = src_rgba[coff]
-            dst_rgba[coff + 1u64] = src_rgba[coff + 1u64]
-            dst_rgba[coff + 2u64] = src_rgba[coff + 2u64]
-            dst_rgba[coff + 3u64] = src_rgba[coff + 3u64]
+            std.bytes.store_u32_le_slice(
+                mut dst_rgba,
+                coff,
+                std.bytes.load_u32_le(src_rgba, coff),
+            )
         } else {
             let xl = if x == 0u32 { 0u32 } else { x - 1u32 }
             let xr = if x + 1u32 >= w { w - 1u32 } else { x + 1u32 }
@@ -300,42 +303,62 @@ pub fn native_rsx_smaa_blend_row_rgba8(
             let toff = (row_t + x64) * 4u64
             let boff = (row_b + x64) * 4u64
             let denom = 1.0f32 + wsum
-            dst_rgba[coff] = smaa_k_blend_channel(
-                src_rgba[coff],
-                src_rgba[loff],
-                src_rgba[roff],
-                src_rgba[toff],
-                src_rgba[boff],
-                wl,
-                wr,
-                wt,
-                wb,
-                denom,
+            let c4 = std.simd.f32x4.from_array([
+                src_rgba[coff].to_f32(),
+                src_rgba[coff + 1u64].to_f32(),
+                src_rgba[coff + 2u64].to_f32(),
+                0.0f32,
+            ])
+            let l4 = std.simd.f32x4.from_array([
+                src_rgba[loff].to_f32(),
+                src_rgba[loff + 1u64].to_f32(),
+                src_rgba[loff + 2u64].to_f32(),
+                0.0f32,
+            ])
+            let r4 = std.simd.f32x4.from_array([
+                src_rgba[roff].to_f32(),
+                src_rgba[roff + 1u64].to_f32(),
+                src_rgba[roff + 2u64].to_f32(),
+                0.0f32,
+            ])
+            let t4 = std.simd.f32x4.from_array([
+                src_rgba[toff].to_f32(),
+                src_rgba[toff + 1u64].to_f32(),
+                src_rgba[toff + 2u64].to_f32(),
+                0.0f32,
+            ])
+            let b4 = std.simd.f32x4.from_array([
+                src_rgba[boff].to_f32(),
+                src_rgba[boff + 1u64].to_f32(),
+                src_rgba[boff + 2u64].to_f32(),
+                0.0f32,
+            ])
+            let wl4 = std.simd.f32x4.splat(wl)
+            let wr4 = std.simd.f32x4.splat(wr)
+            let wt4 = std.simd.f32x4.splat(wt)
+            let wb4 = std.simd.f32x4.splat(wb)
+            let sum4 = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.add(
+                            c4,
+                            std.simd.f32x4.mul(wl4, l4),
+                        ),
+                        std.simd.f32x4.mul(wr4, r4),
+                    ),
+                    std.simd.f32x4.mul(wt4, t4),
+                ),
+                std.simd.f32x4.mul(wb4, b4),
             )
-            dst_rgba[coff + 1u64] = smaa_k_blend_channel(
-                src_rgba[coff + 1u64],
-                src_rgba[loff + 1u64],
-                src_rgba[roff + 1u64],
-                src_rgba[toff + 1u64],
-                src_rgba[boff + 1u64],
-                wl,
-                wr,
-                wt,
-                wb,
-                denom,
+            let v4 = std.simd.f32x4.div(sum4, std.simd.f32x4.splat(denom))
+            let safe4 = std.simd.f32x4.select(v4 != v4, zero, v4)
+            let clamped4 = std.simd.f32x4.clamp(safe4, 0.0f32, 255.0f32)
+            let rounded4 = std.simd.u32x4.to_array(
+                std.simd.f32x4.to_u32(std.simd.f32x4.add(clamped4, half)),
             )
-            dst_rgba[coff + 2u64] = smaa_k_blend_channel(
-                src_rgba[coff + 2u64],
-                src_rgba[loff + 2u64],
-                src_rgba[roff + 2u64],
-                src_rgba[toff + 2u64],
-                src_rgba[boff + 2u64],
-                wl,
-                wr,
-                wt,
-                wb,
-                denom,
-            )
+            dst_rgba[coff] = rounded4[0].to_u8()
+            dst_rgba[coff + 1u64] = rounded4[1].to_u8()
+            dst_rgba[coff + 2u64] = rounded4[2].to_u8()
             dst_rgba[coff + 3u64] = src_rgba[coff + 3u64]
         }
         x += 1u32

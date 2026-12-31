@@ -1,9 +1,11 @@
 /*
  * ps3recomp - Kernel mutex syscalls (implementation)
  *
- * Zen 2 fast path:
- * - 64-byte-aligned sidecar slots eliminate false sharing across the 80 B
- *   public g_sys_mutexes[] array (where adjacent slots straddle cache lines).
+ * Zen 2 / ARM64 fast path:
+ * - 128-byte-aligned sidecar slots with a 512-byte (power-of-two) stride
+ *   eliminate false sharing across the 80 B public g_sys_mutexes[] array on
+ *   both 64 B (x86-64) and 128 B (ARM64/Apple Silicon) cache lines, and turn
+ *   slot indexing into a single shift instead of a 3x64 multiply sequence.
  * - Uncontended non-recursive and recursive lock/unlock run in a single
  *   atomic CAS on the slot's 0/1/2 Drepper state word with zero libc mutex
  *   call overhead and full TSan-clean acquire/release happens-before edges.
@@ -23,7 +25,7 @@
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
-#  define MTX_ALIGN64 __declspec(align(64))
+#  define MTX_ALIGN128 __declspec(align(128))
 #  define MTX_LIKELY(x)   (x)
 #  define MTX_UNLIKELY(x) (x)
 #  define MTX_PAUSE()     YieldProcessor()
@@ -32,9 +34,12 @@ static __forceinline int32_t mtx_load_rlx32(const volatile int32_t* p) { return 
 static __forceinline void mtx_store_rlx32(volatile int32_t* p, int32_t v) { *p = v; }
 static __forceinline int32_t mtx_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
 static __forceinline void mtx_store_rel32(volatile int32_t* p, int32_t v) { _WriteBarrier(); *p = v; }
-static __forceinline uint64_t mtx_load_rlx64(const volatile uint64_t* p) { return (uint64_t)InterlockedCompareExchange64((volatile LONG64*)p, 0, 0); }
-static __forceinline void mtx_store_rlx64(volatile uint64_t* p, uint64_t v) { InterlockedExchange64((volatile LONG64*)p, (LONG64)v); }
-static __forceinline void mtx_store_rel64(volatile uint64_t* p, uint64_t v) { _WriteBarrier(); InterlockedExchange64((volatile LONG64*)p, (LONG64)v); }
+/* Aligned 64-bit loads/stores are atomic on Windows x64; using Interlocked*
+ * here would turn every fast-path owner_tid read/write into a locked RMW
+ * that bounces the mutex cache line (and diverges from the GCC fast path). */
+static __forceinline uint64_t mtx_load_rlx64(const volatile uint64_t* p) { return *p; }
+static __forceinline void mtx_store_rlx64(volatile uint64_t* p, uint64_t v) { *p = v; }
+static __forceinline void mtx_store_rel64(volatile uint64_t* p, uint64_t v) { _WriteBarrier(); *p = v; }
 static __forceinline int mtx_cas_acq32(volatile int32_t* p, int32_t* exp, int32_t des) {
     int32_t prev = (int32_t)InterlockedCompareExchange((volatile LONG*)p, (LONG)des, (LONG)*exp);
     if (prev == *exp) return 1;
@@ -69,7 +74,7 @@ static __forceinline int32_t mtx_xchg_acq32(volatile int32_t* p, int32_t v) {
 #  else
 #    define MTX_PAUSE() ((void)0)
 #  endif
-#  define MTX_ALIGN64 __attribute__((aligned(64)))
+#  define MTX_ALIGN128 __attribute__((aligned(128)))
 #  define MTX_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define MTX_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define MTX_BSWAP32(x)  __builtin_bswap32((uint32_t)(x))
@@ -109,28 +114,29 @@ static inline int64_t mtx_cold_rc(int64_t rc)
 }
 
 /* ---------------------------------------------------------------------------
- * Globals & 64B-aligned sidecar
+ * Globals & 128B-aligned sidecar
  * -----------------------------------------------------------------------*/
-MTX_ALIGN64 sys_mutex_info g_sys_mutexes[SYS_MUTEX_MAX];
+MTX_ALIGN128 sys_mutex_info g_sys_mutexes[SYS_MUTEX_MAX];
 
 /* Drepper 3-state mutex word:
  *   0 = unlocked
  *   1 = locked, no waiters
  *   2 = locked, possibly waiters parked on wait_cv
- * First 64B line holds all hot fields accessed on the fast path. Each native
- * primitive gets its own 64B line (via a 64B-sized union), so wait_cv never
- * straddles two lines and slots remain a multiple of 64B apart. */
+ * Line 0 (128 B) holds all hot fields accessed on the fast path. Each native
+ * primitive gets its own 128 B line so it never straddles or shares a cache
+ * line on either x86-64 (64 B + adjacent prefetch) or ARM64 (128 B). A final
+ * 128 B pad keeps the slot stride at a power-of-two 512 B for shift indexing. */
 #ifdef _WIN32
 typedef union mtx_native_line {
     SRWLOCK            lock;
     CONDITION_VARIABLE cv;
-    uint8_t            pad[64];
+    uint8_t            pad[128];
 } mtx_native_line;
 #else
 typedef union mtx_native_line {
     pthread_mutex_t    lock;
     pthread_cond_t     cv;
-    uint8_t            pad[64];
+    uint8_t            pad[128];
 } mtx_native_line;
 #endif
 
@@ -142,12 +148,13 @@ typedef struct mtx_fast_slot {
     int32_t  recursive;
     int32_t  waiters;
     int32_t  initialized;
-    uint8_t  pad0[32];
+    uint8_t  pad0[128 - 32];
     mtx_native_line wait_lock_line;
     mtx_native_line wait_cv_line;
+    uint8_t  pad1[128];
 } mtx_fast_slot;
 
-static MTX_ALIGN64 mtx_fast_slot s_mtx_fast[SYS_MUTEX_MAX];
+static MTX_ALIGN128 mtx_fast_slot s_mtx_fast[SYS_MUTEX_MAX];
 static int s_mtx_alloc_hint = 0;
 
 #ifdef _WIN32
@@ -352,6 +359,18 @@ int sys_mutex_fast_cond_prepare(uint32_t mutex_id, uint64_t caller_tid, int* out
     return CELL_OK;
 }
 
+static MTX_NOINLINE MTX_NOIPA void mtx_cond_reacquire_slow(mtx_fast_slot* s,
+                                                           uint32_t mutex_id,
+                                                           uint64_t caller_tid,
+                                                           int depth)
+{
+    mtx_lock_slow(s, caller_tid, 0);
+    MTX_STORE_RLX32(&s->lock_count, depth);
+    sys_mutex_info* m = &g_sys_mutexes[mutex_id - 1];
+    MTX_STORE_RLX64(&m->owner_tid, caller_tid);
+    MTX_STORE_RLX32(&m->lock_count, depth);
+}
+
 void sys_mutex_fast_cond_reacquire(uint32_t mutex_id, uint64_t caller_tid, int depth)
 {
     mtx_fast_slot* s = &s_mtx_fast[mutex_id - 1];
@@ -359,14 +378,13 @@ void sys_mutex_fast_cond_reacquire(uint32_t mutex_id, uint64_t caller_tid, int d
     if (MTX_LIKELY(MTX_CAS_ACQ32(&s->state, &exp, 1))) {
         MTX_STORE_RLX64(&s->owner_tid, caller_tid);
         MTX_STORE_RLX32(&s->lock_count, depth);
-    } else {
-        mtx_lock_slow(s, caller_tid, 0);
-        MTX_STORE_RLX32(&s->lock_count, depth);
+        /* Mirror owner/count so test_cond_semantics.c and watchdog dumps match. */
+        sys_mutex_info* m = &g_sys_mutexes[mutex_id - 1];
+        MTX_STORE_RLX64(&m->owner_tid, caller_tid);
+        MTX_STORE_RLX32(&m->lock_count, depth);
+        return;
     }
-    /* Mirror owner/count so test_cond_semantics.c and watchdog dumps match. */
-    sys_mutex_info* m = &g_sys_mutexes[mutex_id - 1];
-    MTX_STORE_RLX64(&m->owner_tid, caller_tid);
-    MTX_STORE_RLX32(&m->lock_count, depth);
+    mtx_cond_reacquire_slow(s, mutex_id, caller_tid, depth);
 }
 
 /* ---------------------------------------------------------------------------

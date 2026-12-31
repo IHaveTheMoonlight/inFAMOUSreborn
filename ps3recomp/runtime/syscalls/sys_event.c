@@ -13,13 +13,14 @@
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
-#  define EVT_ALIGN64 __declspec(align(64))
+#  define EVT_ALIGN128 __declspec(align(128))
 #  define EVT_LIKELY(x)   (x)
 #  define EVT_UNLIKELY(x) (x)
 #  define EVT_BSWAP32(x)  _byteswap_ulong((unsigned long)(x))
 #  define EVT_BSWAP64(x)  _byteswap_uint64((unsigned long long)(x))
 #  define EVT_LOAD_RLX32(p)        (*(const volatile int32_t*)(p))
 #  define EVT_STORE_RLX32(p, v)    (*(volatile int32_t*)(p) = (int32_t)(v))
+#  define EVT_LOAD_RLX64(p)        (*(const volatile uint64_t*)(p))
 static __forceinline int32_t evt_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
 static __forceinline void evt_store_rel32(volatile int32_t* p, int32_t v) { _WriteBarrier(); *p = v; }
 static __forceinline uint64_t evt_load_acq64(const volatile uint64_t* p) { uint64_t v = *p; _ReadBarrier(); return v; }
@@ -29,8 +30,13 @@ static __forceinline void evt_store_rel64(volatile uint64_t* p, uint64_t v) { _W
 #  define EVT_LOAD_ACQ64(p)        evt_load_acq64((const volatile uint64_t*)(p))
 #  define EVT_STORE_REL64(p, v)    evt_store_rel64((volatile uint64_t*)(p), (uint64_t)(v))
 #  define EVT_FADD_I32(p, v)       ((int32_t)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
+/* x64 seq_cst loads are plain loads plus compiler barriers; a locked cmpxchg
+ * here would bounce the flag sidecar on every zero-waiter set. */
 static __forceinline int32_t evt_load_sc32(const volatile int32_t* p) {
-    return (int32_t)InterlockedCompareExchange((volatile LONG*)p, 0, 0);
+    int32_t v = *p;
+    _ReadBarrier();
+    _WriteBarrier();
+    return v;
 }
 static __forceinline int32_t evt_fadd_sc32(volatile int32_t* p, int32_t v) {
     return (int32_t)InterlockedExchangeAdd((volatile LONG*)p, (LONG)v);
@@ -41,17 +47,22 @@ static __forceinline int evt_cas64(volatile uint64_t* p, uint64_t* exp, uint64_t
     *exp = prev;
     return 0;
 }
+static __forceinline uint64_t evt_fand64(volatile uint64_t* p, uint64_t v) {
+    return (uint64_t)InterlockedAnd64((volatile LONG64*)p, (LONG64)v);
+}
 #  define EVT_LOAD_SC32(p)         evt_load_sc32((const volatile int32_t*)(p))
 #  define EVT_FADD_SC32(p, v)      evt_fadd_sc32((volatile int32_t*)(p), (int32_t)(v))
 #  define EVT_CAS64(p, e, d)       evt_cas64((volatile uint64_t*)(p), (e), (uint64_t)(d))
+#  define EVT_FAND64(p, v)         evt_fand64((volatile uint64_t*)(p), (uint64_t)(v))
 #else
-#  define EVT_ALIGN64 __attribute__((aligned(64)))
+#  define EVT_ALIGN128 __attribute__((aligned(128)))
 #  define EVT_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define EVT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define EVT_BSWAP32(x)  __builtin_bswap32((uint32_t)(x))
 #  define EVT_BSWAP64(x)  __builtin_bswap64((uint64_t)(x))
 #  define EVT_LOAD_RLX32(p)        __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define EVT_STORE_RLX32(p, v)    __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define EVT_LOAD_RLX64(p)        __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define EVT_LOAD_ACQ32(p)        __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #  define EVT_STORE_REL32(p, v)    __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #  define EVT_LOAD_ACQ64(p)        __atomic_load_n((p), __ATOMIC_ACQUIRE)
@@ -87,7 +98,7 @@ static inline int64_t evt_cold_rc(int64_t rc)
 
 static inline uint64_t evt_atomic_or64(uint64_t* p, uint64_t v)
 {
-    uint64_t old = EVT_LOAD_ACQ64(p);
+    uint64_t old = EVT_LOAD_RLX64(p);
     for (;;) {
         uint64_t nw = old | v;
         if (nw == old) return old;
@@ -100,7 +111,7 @@ static inline uint64_t evt_atomic_and64(uint64_t* p, uint64_t v)
 #ifdef EVT_FAND64
     return EVT_FAND64(p, v);
 #else
-    uint64_t old = EVT_LOAD_ACQ64(p);
+    uint64_t old = EVT_LOAD_RLX64(p);
     for (;;) {
         uint64_t nw = old & v;
         if (EVT_CAS64(p, &old, nw)) return old;
@@ -213,17 +224,18 @@ void (*g_spurs_kernel_hook)(uint32_t) = 0;
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
-EVT_ALIGN64 sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
-EVT_ALIGN64 sys_event_port_info  g_sys_event_ports[SYS_EVENT_PORT_MAX];
-EVT_ALIGN64 sys_event_flag_info  g_sys_event_flags[SYS_EVENT_FLAG_MAX];
+EVT_ALIGN128 sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
+EVT_ALIGN128 sys_event_port_info  g_sys_event_ports[SYS_EVENT_PORT_MAX];
+EVT_ALIGN128 sys_event_flag_info  g_sys_event_flags[SYS_EVENT_FLAG_MAX];
 
-/* 64-byte-aligned sidecar: each line holds one slot's waiter count +
- * persistent-init flag, its native mutex and its native condvar on separate
- * 64B lines. This eliminates Zen 2 false sharing across the public
- * g_sys_event_queues[] (4208B stride) and g_sys_event_flags[] (120B stride)
- * arrays, lets event_queue_push / event_flag_set skip futex/condvar wake
- * syscalls when no threads are parked, and keeps native primitives initialized
- * once per slot across queue/flag recycling, just like sys_mutex.c/sys_cond.c. */
+/* 128-byte-aligned sidecar with a 512-byte power-of-two stride: line 0 holds
+ * one slot's waiter count + persistent-init flag, and its native mutex and
+ * native condvar each occupy their own 128B line. This eliminates false
+ * sharing across 64B (x86-64) and 128B (ARM64/Apple) cache lines, turns slot
+ * indexing into a single shift, lets event_queue_push / event_flag_set skip
+ * futex/condvar wake syscalls when no threads are parked, and keeps native
+ * primitives initialized once per slot across queue/flag recycling, just like
+ * sys_mutex.c/sys_cond.c. */
 #ifdef _WIN32
 typedef CRITICAL_SECTION   evt_lock_t;
 typedef CONDITION_VARIABLE evt_cond_t;
@@ -235,19 +247,20 @@ typedef pthread_cond_t     evt_cond_t;
 typedef union evt_native_line {
     evt_lock_t lock;
     evt_cond_t cv;
-    uint8_t    pad[64];
+    uint8_t    pad[128];
 } evt_native_line;
 
 typedef struct evt_fast_slot {
     int32_t         waiters;
     int32_t         initialized;
-    uint8_t         pad0[56];
+    uint8_t         pad0[128 - 8];
     evt_native_line lock_line;
     evt_native_line cv_line;
+    uint8_t         pad1[128];
 } evt_fast_slot;
 
-static EVT_ALIGN64 evt_fast_slot s_queue_fast[SYS_EVENT_QUEUE_MAX];
-static EVT_ALIGN64 evt_fast_slot s_flag_fast[SYS_EVENT_FLAG_MAX];
+static EVT_ALIGN128 evt_fast_slot s_queue_fast[SYS_EVENT_QUEUE_MAX];
+static EVT_ALIGN128 evt_fast_slot s_flag_fast[SYS_EVENT_FLAG_MAX];
 
 static inline evt_lock_t* evt_lock(evt_fast_slot* s) { return &s->lock_line.lock; }
 static inline evt_cond_t* evt_cond(evt_fast_slot* s) { return &s->cv_line.cv; }
@@ -260,7 +273,7 @@ typedef struct evt_key_entry {
     uint32_t qid;      /* 0 = empty, 0xFFFFFFFF = tombstone, else 1..MAX */
     uint32_t pad;
 } evt_key_entry;
-static EVT_ALIGN64 evt_key_entry s_queue_key_map[EVT_KEY_MAP_SIZE];
+static EVT_ALIGN128 evt_key_entry s_queue_key_map[EVT_KEY_MAP_SIZE];
 static int s_queue_alloc_hint = 0;
 static int s_port_alloc_hint  = 0;
 static int s_flag_alloc_hint  = 0;
@@ -1069,17 +1082,16 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     if (EVT_UNLIKELY(EVT_LOAD_RLX32(&q->count) == 0))
         return evt_queue_receive_slow(ctx, q, ws, env, 1);
 
-#ifdef _WIN32
-    if (EVT_UNLIKELY(LV2_ARG_U64(ctx, 2) < 1000))
-        return evt_queue_receive_slow(ctx, q, ws, env, 0);
-#endif
-
+    /* Windows uses the same nonblocking fast path as POSIX here: if the
+     * queue empties before the lock is taken, flag 2 hands a locked queue to
+     * the slow path, which already implements the sub-ms Windows timeout. */
 #ifdef _WIN32
     EnterCriticalSection(evt_lock(ws));
 #else
     pthread_mutex_lock(evt_lock(ws));
 #endif
-    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&q->count) == 0))
+    int32_t count = EVT_LOAD_RLX32(&q->count);
+    if (EVT_UNLIKELY(count == 0))
         return evt_queue_receive_slow(ctx, q, ws, env, 2);
     if (EVT_UNLIKELY(!q->active)) {
 #ifdef _WIN32
@@ -1096,7 +1108,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     uint64_t data2  = q->buffer[head].data2;
     uint64_t data3  = q->buffer[head].data3;
     q->head = evt_ring_next(head, q->capacity);
-    int32_t q_count_after = q->count - 1;
+    int32_t q_count_after = count - 1;
     EVT_STORE_RLX32(&q->count, q_count_after);
 
 #ifdef _WIN32
@@ -1105,7 +1117,10 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     pthread_mutex_unlock(evt_lock(ws));
 #endif
 
-    evt_queue_recv_emit(ctx, queue_id, LV2_ARG_PTR(ctx, 1), env,
+    /* Reload trace-only context after unlocking so queue_id/env/event_addr do
+     * not occupy callee-saved registers across the lock calls. */
+    evt_queue_recv_emit(ctx, LV2_ARG_U32(ctx, 0), LV2_ARG_PTR(ctx, 1),
+                        (uint32_t)EVT_LOAD_RLX32((int32_t*)&s_evt_env_mask),
                         source, data1, data2, data3, q_count_after);
     return CELL_OK;
 }
@@ -1246,6 +1261,22 @@ int64_t sys_event_queue_drain(ppu_context* ctx)
  * EVENT PORTS
  * ========================================================================= */
 
+static EVT_COLD void evt_queue_push_stat(uint32_t qi)
+{
+    int es = s_ps3_evqstat;
+    if (EVT_UNLIKELY(es <= 0)) es = 1;
+    static unsigned long long np[SYS_EVENT_QUEUE_MAX + 1], n;
+    if (qi + 1u <= SYS_EVENT_QUEUE_MAX) np[qi + 1u]++;
+    if ((++n % (unsigned long long)es) == 0) {
+        fprintf(stderr, "[evqstat] %llu pushes;", n);
+        for (unsigned k = 1; k <= SYS_EVENT_QUEUE_MAX; k++)
+            if (np[k] || EVT_LOAD_RLX32(&g_sys_event_queues[k - 1].count))
+                fprintf(stderr, " q%u[pushed=%llu pending=%u]", k, np[k],
+                        (unsigned)EVT_LOAD_RLX32(&g_sys_event_queues[k - 1].count));
+        fprintf(stderr, "\n"); fflush(stderr);
+    }
+}
+
 /* Helper to enqueue an event into a queue. Takes the slot index directly so
  * the hot path never divides a pointer difference by sizeof(sys_event_queue_info),
  * and takes the payload in registers so callers need no stack event struct. */
@@ -1253,21 +1284,9 @@ static EVT_NOINLINE int event_queue_push(unsigned qi, uint64_t source,
                                          uint64_t data1, uint64_t data2,
                                          uint64_t data3, uint32_t env)
 {
-    sys_event_queue_info* q = &g_sys_event_queues[qi];
-    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVQSTAT)) {
-        int es = s_ps3_evqstat;
-        if (EVT_UNLIKELY(es <= 0)) es = 1;
-        static unsigned long long np[SYS_EVENT_QUEUE_MAX + 1], n;
-        if (qi + 1u <= SYS_EVENT_QUEUE_MAX) np[qi + 1u]++;
-        if ((++n % (unsigned long long)es) == 0) {
-            fprintf(stderr, "[evqstat] %llu pushes;", n);
-            for (unsigned k = 1; k <= SYS_EVENT_QUEUE_MAX; k++)
-                if (np[k] || EVT_LOAD_RLX32(&g_sys_event_queues[k - 1].count))
-                    fprintf(stderr, " q%u[pushed=%llu pending=%u]", k, np[k],
-                            (unsigned)EVT_LOAD_RLX32(&g_sys_event_queues[k - 1].count));
-            fprintf(stderr, "\n"); fflush(stderr);
-        }
-    }
+    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVQSTAT))
+        evt_queue_push_stat(qi);
+
     evt_fast_slot* ws = &s_queue_fast[qi];
 #ifdef _WIN32
     EnterCriticalSection(evt_lock(ws));
@@ -1275,7 +1294,10 @@ static EVT_NOINLINE int event_queue_push(unsigned qi, uint64_t source,
     pthread_mutex_lock(evt_lock(ws));
 #endif
 
-    if (EVT_UNLIKELY(q->count >= q->capacity)) {
+    sys_event_queue_info* q = &g_sys_event_queues[qi];
+    int32_t cap = q->capacity;
+    int32_t count = q->count;
+    if (EVT_UNLIKELY(count >= cap)) {
 #ifdef _WIN32
         LeaveCriticalSection(evt_lock(ws));
 #else
@@ -1284,13 +1306,15 @@ static EVT_NOINLINE int event_queue_push(unsigned qi, uint64_t source,
         return -1; /* full */
     }
 
-    sys_event_t* slot = &q->buffer[q->tail];
+    int32_t tail = q->tail;
+    sys_event_t* slot = &q->buffer[tail];
     slot->source = source;
     slot->data1  = data1;
     slot->data2  = data2;
     slot->data3  = data3;
-    q->tail = evt_ring_next(q->tail, q->capacity);
-    EVT_STORE_RLX32(&q->count, q->count + 1);
+    int32_t next = tail + 1;
+    q->tail = (next >= cap) ? 0 : next;
+    EVT_STORE_RLX32(&q->count, count + 1);
     int wake = (ws->waiters > 0);
 
     /* Release the queue lock before waking so the woken receiver can acquire
@@ -2009,7 +2033,12 @@ static EVT_COLD EVT_NOIPA int64_t evt_flag_wait_slowpath(ppu_context* ctx)
         }
     }
 
-    if (counted) EVT_FADD_SC32(&ws->waiters, -1);
+    if (counted) {
+        /* Protected by ws's lock; a stale >0 only sends a setter down the
+         * slow wake path, which is safe. Increment stays seq_cst. */
+        int32_t w = EVT_LOAD_RLX32(&ws->waiters);
+        EVT_STORE_RLX32(&ws->waiters, w - 1);
+    }
 #ifdef _WIN32
     LeaveCriticalSection(evt_lock(ws));
 #else
@@ -2105,24 +2134,49 @@ int64_t sys_event_flag_trywait(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     /* Fully lock-free: pattern updates are atomic CAS loops, and a miss is
-     * linearizable at the acquire load. */
-    for (;;) {
-        uint64_t snap = EVT_LOAD_ACQ64(&f->pattern);
-        if (!flag_check(snap, bitpat, mode)) {
-            if (result_addr != 0)
-                evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), snap);
-            return (int64_t)(int32_t)CELL_EBUSY;
+     * linearizable at the acquire load. Split AND/OR loops keep the common
+     * path branch-free per retry and leaf on both GCC and Clang. */
+    const uint32_t clear_mode = mode & (SYS_EVENT_FLAG_WAIT_CLEAR | SYS_EVENT_FLAG_WAIT_CLEAR_ALL);
+    const uint64_t clear_mask = (mode & SYS_EVENT_FLAG_WAIT_CLEAR) ? ~bitpat : 0ULL;
+    if (mode & SYS_EVENT_FLAG_WAIT_AND) {
+        for (;;) {
+            uint64_t snap = EVT_LOAD_ACQ64(&f->pattern);
+            if ((snap & bitpat) != bitpat) {
+                if (result_addr != 0)
+                    evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), snap);
+                return (int64_t)(int32_t)CELL_EBUSY;
+            }
+            if (clear_mode == 0) {
+                if (result_addr != 0)
+                    evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), snap);
+                return CELL_OK;
+            }
+            uint64_t nw = snap & clear_mask;
+            if (EVT_CAS64(&f->pattern, &snap, nw)) {
+                if (result_addr != 0)
+                    evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), snap);
+                return CELL_OK;
+            }
         }
-        if ((mode & (SYS_EVENT_FLAG_WAIT_CLEAR | SYS_EVENT_FLAG_WAIT_CLEAR_ALL)) == 0) {
-            if (result_addr != 0)
-                evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), snap);
-            return CELL_OK;
-        }
-        uint64_t nw = (mode & SYS_EVENT_FLAG_WAIT_CLEAR) ? (snap & ~bitpat) : 0ULL;
-        if (EVT_CAS64(&f->pattern, &snap, nw)) {
-            if (result_addr != 0)
-                evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), snap);
-            return CELL_OK;
+    } else {
+        for (;;) {
+            uint64_t snap = EVT_LOAD_ACQ64(&f->pattern);
+            if ((snap & bitpat) == 0) {
+                if (result_addr != 0)
+                    evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), snap);
+                return (int64_t)(int32_t)CELL_EBUSY;
+            }
+            if (clear_mode == 0) {
+                if (result_addr != 0)
+                    evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), snap);
+                return CELL_OK;
+            }
+            uint64_t nw = snap & clear_mask;
+            if (EVT_CAS64(&f->pattern, &snap, nw)) {
+                if (result_addr != 0)
+                    evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), snap);
+                return CELL_OK;
+            }
         }
     }
 }
@@ -2138,7 +2192,7 @@ static inline int64_t evt_flag_set_impl(uint32_t flag_id, uint64_t bitpat)
 
     /* Lock-free fast path: if every requested bit is already set, return
      * immediately without touching the pattern or the sidecar. */
-    uint64_t snap = EVT_LOAD_ACQ64(&f->pattern);
+    uint64_t snap = EVT_LOAD_RLX64(&f->pattern);
     for (;;) {
         uint64_t nw = snap | bitpat;
         if (nw == snap) return CELL_OK;
@@ -2197,7 +2251,7 @@ int64_t sys_event_flag_clear(ppu_context* ctx)
 
     /* PS3 LV2 sys_event_flag_clear(id, bitptn) performs pattern &= bitptn
      * (bits that are 0 in bitptn are cleared; callers pass ~mask). */
-    uint64_t snap = EVT_LOAD_ACQ64(&f->pattern);
+    uint64_t snap = EVT_LOAD_RLX64(&f->pattern);
     if ((snap & bitpat) == snap) return CELL_OK;
     (void)evt_atomic_and64(&f->pattern, bitpat);
     return CELL_OK;

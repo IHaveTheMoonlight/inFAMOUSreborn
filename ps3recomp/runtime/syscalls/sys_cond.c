@@ -5,12 +5,13 @@
  * Keep explicit wait records under a separate lock; signals never need the
  * guest mutex, and a later waiter cannot steal an earlier waiter's wakeup.
  *
- * Zen 2 fast paths:
- * - 64-byte-aligned sidecar slots hold active/mutex_id/waiters/initialized/tail
- *   so adjacent condvars never false-share cache lines.
+ * Zen 2 / ARM64 fast paths:
+ * - 128-byte-aligned sidecar slots with a 512-byte power-of-two stride hold
+ *   active/mutex_id/waiters/initialized/tail so adjacent condvars never
+ *   false-share 64 B or 128 B cache lines and slot indexing is a single shift.
  * - sys_cond_signal / signal_all / signal_to skip the global table lock,
  *   per-cond signal_lock, and condvar broadcast syscall completely when
- *   waiters == 0 (atomic acquire check on the sidecar).
+ *   waiters == 0 (atomic check on the sidecar) and dispatcher is leaf.
  * - acquire_cond bypasses the global s_table_lock once a slot's persistent
  *   native lock+condvar are initialized.
  * - All diagnostic getenv() calls are folded into once-initialized atomics.
@@ -25,14 +26,21 @@
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
-#  define COND_ALIGN64 __declspec(align(64))
+#  define COND_ALIGN128 __declspec(align(128))
 #  define COND_LIKELY(x)   (x)
 #  define COND_UNLIKELY(x) (x)
 static __forceinline int32_t cond_load_rlx32(const volatile int32_t* p) { return *p; }
 static __forceinline void cond_store_rlx32(volatile int32_t* p, int32_t v) { *p = v; }
 static __forceinline int32_t cond_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
 static __forceinline void cond_store_rel32(volatile int32_t* p, int32_t v) { _WriteBarrier(); *p = v; }
-static __forceinline int32_t cond_load_sc32(const volatile int32_t* p) { return (int32_t)InterlockedCompareExchange((volatile LONG*)p, 0, 0); }
+/* x64 seq_cst loads are plain loads plus compiler barriers; a locked cmpxchg
+ * here would bounce the cond line on every zero-waiter signal (Wine/Win32). */
+static __forceinline int32_t cond_load_sc32(const volatile int32_t* p) {
+    int32_t v = *p;
+    _ReadBarrier();
+    _WriteBarrier();
+    return v;
+}
 static __forceinline int32_t cond_add_sc32(volatile int32_t* p, int32_t v) { return (int32_t)InterlockedExchangeAdd((volatile LONG*)p, (LONG)v) + v; }
 #  define COND_LOAD_RLX32(p)     cond_load_rlx32((const volatile int32_t*)(p))
 #  define COND_STORE_RLX32(p, v) cond_store_rlx32((volatile int32_t*)(p), (int32_t)(v))
@@ -42,7 +50,7 @@ static __forceinline int32_t cond_add_sc32(volatile int32_t* p, int32_t v) { ret
 #  define COND_ADD_SC32(p, v)    cond_add_sc32((volatile int32_t*)(p), (int32_t)(v))
 #  define COND_ADD_RLX32(p, v)   cond_add_sc32((volatile int32_t*)(p), (int32_t)(v))
 #else
-#  define COND_ALIGN64 __attribute__((aligned(64)))
+#  define COND_ALIGN128 __attribute__((aligned(128)))
 #  define COND_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define COND_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define COND_LOAD_RLX32(p)     __atomic_load_n((p), __ATOMIC_RELAXED)
@@ -84,24 +92,25 @@ struct sys_cond_waiter {
     int signalled;
 };
 
-COND_ALIGN64 sys_cond_info g_sys_conds[SYS_COND_MAX];
+COND_ALIGN128 sys_cond_info g_sys_conds[SYS_COND_MAX];
 uint32_t g_cond_id_addr[SYS_COND_MAX + 1];
 
-/* 64-byte-aligned sidecar per condition variable: line 0 holds all hot
+/* 128-byte-aligned sidecar per condition variable: line 0 holds all hot
  * metadata/counters (separate from the 120B public sys_cond_info layout whose
- * native primitives false-share across slots), and the persistent native
- * signal mutex/condvar each occupy their own 64B line. */
+ * native primitives false-share across slots), the persistent native signal
+ * mutex and condvar each occupy their own 128B line, and a trailing 128B pad
+ * keeps the slot stride at a power-of-two 512B for shift indexing. */
 #ifdef _WIN32
 typedef union cond_native_line {
     CRITICAL_SECTION   lock;
     CONDITION_VARIABLE cv;
-    uint8_t            pad[64];
+    uint8_t            pad[128];
 } cond_native_line;
 #else
 typedef union cond_native_line {
     pthread_mutex_t    lock;
     pthread_cond_t     cv;
-    uint8_t            pad[64];
+    uint8_t            pad[128];
 } cond_native_line;
 #endif
 
@@ -111,12 +120,13 @@ typedef struct cond_fast_slot {
     int32_t                 waiters;      /* live waiter count (seq_cst published before guest mutex unlock) */
     int32_t                 initialized;
     struct sys_cond_waiter* tail;         /* protected by the sidecar signal lock */
-    uint8_t                 pad0[64 - 16 - sizeof(void*)];
+    uint8_t                 pad0[128 - 16 - sizeof(void*)];
     cond_native_line        lock_line;
     cond_native_line        cv_line;
+    uint8_t                 pad1[128];
 } cond_fast_slot;
 
-static COND_ALIGN64 cond_fast_slot s_cond_fast[SYS_COND_MAX];
+static COND_ALIGN128 cond_fast_slot s_cond_fast[SYS_COND_MAX];
 static int s_cond_alloc_hint = 0;
 
 static inline void cond_enqueue_waiter(sys_cond_info* c, cond_fast_slot* fs,
@@ -149,8 +159,11 @@ extern int  sys_mutex_fast_is_active(uint32_t mutex_id);
 extern int  sys_mutex_fast_cond_prepare(uint32_t mutex_id, uint64_t caller_tid, int* out_depth);
 extern void sys_mutex_fast_cond_reacquire(uint32_t mutex_id, uint64_t caller_tid, int depth);
 
-/* Once-initialized diagnostic env var cache */
+/* Once-initialized diagnostic env var cache. s_cond_wait_fast is 1 once
+ * init ran and no per-wait diagnostic/shim is armed, so sys_cond_wait's leaf
+ * dispatcher needs a single acquire load. */
 static int      s_cond_env_init = 0;
+static int      s_cond_wait_fast = 0;
 static int      s_cond_synclog = 0;
 static uint32_t s_cond_peek_ea = 0;
 static uint64_t s_cond_spurious_us = 0;
@@ -167,6 +180,12 @@ static COND_NOINLINE void cond_init_env_impl(void)
 #else
     s_cond_spurious_us = 0;
 #endif
+#ifdef _WIN32
+    int wait_fast = (s_cond_peek_ea == 0 && s_cond_spurious_us == 0);
+#else
+    int wait_fast = (s_cond_peek_ea == 0);
+#endif
+    COND_STORE_REL32(&s_cond_wait_fast, wait_fast);
     COND_STORE_REL32(&s_cond_env_init, 1);
 }
 
@@ -393,15 +412,9 @@ static COND_COLD COND_NOIPA int64_t cond_wait_prelude(ppu_context* ctx)
 
 int64_t sys_cond_wait(ppu_context* ctx)
 {
-    uint32_t cond_id = LV2_ARG_U32(ctx, 0);
-    uint64_t timeout = LV2_ARG_U64(ctx, 1);
-    if (COND_UNLIKELY(COND_LOAD_ACQ32(&s_cond_env_init) == 0 || s_cond_peek_ea != 0
-#ifdef _WIN32
-                      || (s_cond_spurious_us > 0 && timeout == 0)
-#endif
-                      ))
+    if (COND_UNLIKELY(COND_LOAD_ACQ32(&s_cond_wait_fast) == 0))
         return cond_wait_prelude(ctx);
-    return cond_wait_impl(ctx, cond_id, timeout);
+    return cond_wait_impl(ctx, LV2_ARG_U32(ctx, 0), LV2_ARG_U64(ctx, 1));
 }
 
 static COND_NOINLINE COND_NOIPA int64_t cond_wait_impl(ppu_context* ctx,
@@ -426,7 +439,10 @@ static COND_NOINLINE COND_NOIPA int64_t cond_wait_impl(ppu_context* ctx,
     int prep_rc = sys_mutex_fast_cond_prepare(mid, ctx->thread_id, &depth);
     if (COND_UNLIKELY(prep_rc != CELL_OK)) {
         cond_unlink_waiter(c, fs, &waiter);
-        COND_ADD_RLX32(&fs->waiters, -1);
+        /* Mutations are serialized by fs->lock; a plain relaxed store avoids a
+         * locked RMW on the slow/exit path while staying atomic for the
+         * lock-free zero-waiter signal check. */
+        COND_STORE_RLX32(&fs->waiters, COND_LOAD_RLX32(&fs->waiters) - 1);
         cond_unlock(fs);
         return prep_rc;
     }
@@ -474,7 +490,7 @@ static COND_NOINLINE COND_NOIPA int64_t cond_wait_impl(ppu_context* ctx,
     cond_unlink_waiter(c, fs, &waiter);
     /* Decrement is protected by fs->lock; a stale >0 only sends a signaller
      * down the locked path, which is safe. Increment stays seq_cst. */
-    COND_ADD_RLX32(&fs->waiters, -1);
+    COND_STORE_RLX32(&fs->waiters, COND_LOAD_RLX32(&fs->waiters) - 1);
     cond_unlock(fs);
 
     sys_mutex_fast_cond_reacquire(mid, ctx->thread_id, depth);

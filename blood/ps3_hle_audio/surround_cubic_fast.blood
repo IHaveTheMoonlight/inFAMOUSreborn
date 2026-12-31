@@ -34,6 +34,83 @@ priv fn scf_catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
     p1 + (p2 - p1) * h01 + m0 * h10 + m1 * h11
 }
 
+// Portable f32x4 version of the 4-tap Catmull-Rom kernel: lane-wise operation
+// order matches the scalar helper exactly.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn scf_catmull_rom_f32x4(
+    p0: simd<f32, 4>,
+    p1: simd<f32, 4>,
+    p2: simd<f32, 4>,
+    p3: simd<f32, 4>,
+    t: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let vone = std.simd.f32x4.splat(1.0f32)
+    let vtwo = std.simd.f32x4.splat(2.0f32)
+    let vthree = std.simd.f32x4.splat(3.0f32)
+    let vhalf = std.simd.f32x4.splat(0.5f32)
+    let t2 = std.simd.f32x4.mul(t, t)
+    let one_minus_t = std.simd.f32x4.sub(vone, t)
+    let h01 = std.simd.f32x4.mul(
+        t2,
+        std.simd.f32x4.sub(vthree, std.simd.f32x4.mul(vtwo, t)),
+    )
+    let h10 = std.simd.f32x4.mul(std.simd.f32x4.mul(t, one_minus_t), one_minus_t)
+    let h11 = std.simd.f32x4.mul(t2, std.simd.f32x4.sub(t, vone))
+    let m0 = std.simd.f32x4.mul(vhalf, std.simd.f32x4.sub(p2, p0))
+    let m1 = std.simd.f32x4.mul(vhalf, std.simd.f32x4.sub(p3, p1))
+    let term1 = std.simd.f32x4.mul(std.simd.f32x4.sub(p2, p1), h01)
+    let term2 = std.simd.f32x4.mul(m0, h10)
+    let term3 = std.simd.f32x4.mul(m1, h11)
+    std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.add(p1, term1), term2),
+        term3,
+    )
+}
+
+// Evaluate one output sample of the 4-tap Catmull-Rom cubic resampler.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn scf_cubic_sample_at(
+    src: [f32],
+    last: u64,
+    start_pos: f32,
+    step_ratio: f32,
+    i: u64,
+) -> f32 {
+    let pos = start_pos + i.to_f32() * step_ratio
+    if !(pos < SCF_POS_SAFE_MAX) {
+        return src[last]
+    }
+    let idx_f = std.f32.floor(pos)
+    let idx = idx_f.to_u64()
+    let t = pos - idx_f
+    if idx >= 1u64 && idx + 2u64 <= last {
+        return scf_catmull_rom_f32(
+            src[idx - 1u64],
+            src[idx],
+            src[idx + 1u64],
+            src[idx + 2u64],
+            t,
+        )
+    }
+    let i0 = if idx == 0u64 {
+        0u64
+    } else if idx - 1u64 < last {
+        idx - 1u64
+    } else {
+        last
+    }
+    let i1 = if idx < last { idx } else { last }
+    let next1 = idx + 1u64
+    let next2 = idx + 2u64
+    let i2 = if next1 < last { next1 } else { last }
+    let i3 = if next2 < last { next2 } else { last }
+    scf_catmull_rom_f32(src[i0], src[i1], src[i2], src[i3], t)
+}
+
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -488,38 +565,64 @@ pub fn native_audio_resample_cubic_mono_f32(
     }
     let last = sl - 1u64
     let i: u64 = 0u64
-    while i < oc {
-        let pos = start_pos + i.to_f32() * step_ratio
-        if !(pos < SCF_POS_SAFE_MAX) {
-            dst[i] = src[last]
-        } else {
-            let idx_f = std.f32.floor(pos)
-            let idx = idx_f.to_u64()
-            let t = pos - idx_f
-            if idx >= 1u64 && idx + 2u64 <= last {
-                dst[i] = scf_catmull_rom_f32(
-                    src[idx - 1u64],
-                    src[idx],
-                    src[idx + 1u64],
-                    src[idx + 2u64],
-                    t,
+    while i + 4u64 <= oc {
+        let pos0 = start_pos + i.to_f32() * step_ratio
+        let pos1 = start_pos + (i + 1u64).to_f32() * step_ratio
+        let pos2 = start_pos + (i + 2u64).to_f32() * step_ratio
+        let pos3 = start_pos + (i + 3u64).to_f32() * step_ratio
+        if pos0 < SCF_POS_SAFE_MAX && pos1 < SCF_POS_SAFE_MAX &&
+            pos2 < SCF_POS_SAFE_MAX && pos3 < SCF_POS_SAFE_MAX {
+            let idx0_f = std.f32.floor(pos0)
+            let idx1_f = std.f32.floor(pos1)
+            let idx2_f = std.f32.floor(pos2)
+            let idx3_f = std.f32.floor(pos3)
+            let idx0 = idx0_f.to_u64()
+            let idx1 = idx1_f.to_u64()
+            let idx2 = idx2_f.to_u64()
+            let idx3 = idx3_f.to_u64()
+            if idx0 >= 1u64 && idx0 + 2u64 <= last &&
+                idx1 >= 1u64 && idx1 + 2u64 <= last &&
+                idx2 >= 1u64 && idx2 + 2u64 <= last &&
+                idx3 >= 1u64 && idx3 + 2u64 <= last {
+                let vp0 = std.simd.f32x4.from_array([
+                    src[idx0 - 1u64], src[idx1 - 1u64],
+                    src[idx2 - 1u64], src[idx3 - 1u64],
+                ])
+                let vp1 = std.simd.f32x4.from_array([
+                    src[idx0], src[idx1], src[idx2], src[idx3],
+                ])
+                let vp2 = std.simd.f32x4.from_array([
+                    src[idx0 + 1u64], src[idx1 + 1u64],
+                    src[idx2 + 1u64], src[idx3 + 1u64],
+                ])
+                let vp3 = std.simd.f32x4.from_array([
+                    src[idx0 + 2u64], src[idx1 + 2u64],
+                    src[idx2 + 2u64], src[idx3 + 2u64],
+                ])
+                let vt = std.simd.f32x4.from_array([
+                    pos0 - idx0_f, pos1 - idx1_f, pos2 - idx2_f, pos3 - idx3_f,
+                ])
+                std.simd.f32x4.store_slice(
+                    scf_catmull_rom_f32x4(vp0, vp1, vp2, vp3, vt),
+                    mut dst,
+                    i,
                 )
             } else {
-                let i0 = if idx == 0u64 {
-                    0u64
-                } else if idx - 1u64 < last {
-                    idx - 1u64
-                } else {
-                    last
-                }
-                let i1 = if idx < last { idx } else { last }
-                let next1 = idx + 1u64
-                let next2 = idx + 2u64
-                let i2 = if next1 < last { next1 } else { last }
-                let i3 = if next2 < last { next2 } else { last }
-                dst[i] = scf_catmull_rom_f32(src[i0], src[i1], src[i2], src[i3], t)
+                dst[i] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i)
+                dst[i + 1u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 1u64)
+                dst[i + 2u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 2u64)
+                dst[i + 3u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 3u64)
             }
+        } else {
+            dst[i] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i)
+            dst[i + 1u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 1u64)
+            dst[i + 2u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 2u64)
+            dst[i + 3u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 3u64)
         }
+        i = i + 4u64
+    }
+    while i < oc {
+        dst[i] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i)
         i = i + 1u64
     }
     out_count.to_i32()
@@ -552,10 +655,38 @@ pub fn native_audio_meter_peak_rms_clip(
     let vmax8 = vzero8
     let vsum8 = vzero8
     let clipped: u64 = 0u64
+    let end32 = n & 0xFFFFFFFFFFFFFFE0u64
     let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end32 {
+        let raw0 = std.simd.f32x8.load_slice(src, i)
+        let x0 = std.simd.f32x8.select(raw0 == raw0, raw0, vzero8)
+        let ax0 = std.simd.f32x8.abs(x0)
+        vmax8 = std.simd.f32x8.max(vmax8, ax0)
+        clipped = clipped + std.u32.popcount(std.simd.boolx8.bitmask(ax0 >= vclip8)).to_u64()
+        vsum8 = std.simd.f32x8.fma(x0, x0, vsum8)
+        let raw1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let x1 = std.simd.f32x8.select(raw1 == raw1, raw1, vzero8)
+        let ax1 = std.simd.f32x8.abs(x1)
+        vmax8 = std.simd.f32x8.max(vmax8, ax1)
+        clipped = clipped + std.u32.popcount(std.simd.boolx8.bitmask(ax1 >= vclip8)).to_u64()
+        vsum8 = std.simd.f32x8.fma(x1, x1, vsum8)
+        let raw2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let x2 = std.simd.f32x8.select(raw2 == raw2, raw2, vzero8)
+        let ax2 = std.simd.f32x8.abs(x2)
+        vmax8 = std.simd.f32x8.max(vmax8, ax2)
+        clipped = clipped + std.u32.popcount(std.simd.boolx8.bitmask(ax2 >= vclip8)).to_u64()
+        vsum8 = std.simd.f32x8.fma(x2, x2, vsum8)
+        let raw3 = std.simd.f32x8.load_slice(src, i + 24u64)
+        let x3 = std.simd.f32x8.select(raw3 == raw3, raw3, vzero8)
+        let ax3 = std.simd.f32x8.abs(x3)
+        vmax8 = std.simd.f32x8.max(vmax8, ax3)
+        clipped = clipped + std.u32.popcount(std.simd.boolx8.bitmask(ax3 >= vclip8)).to_u64()
+        vsum8 = std.simd.f32x8.fma(x3, x3, vsum8)
+        i = i + 32u64
+    }
     while i < end16 {
         let raw0 = std.simd.f32x8.load_slice(src, i)
         let x0 = std.simd.f32x8.select(raw0 == raw0, raw0, vzero8)

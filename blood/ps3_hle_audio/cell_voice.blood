@@ -4,6 +4,8 @@ namespace ps3_hle_audio
 // cellVoice HLE State Machine (faithfully mirrors cellVoice.c)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_voice_init_param() -> VoiceInitParam {
     VoiceInitParam {
         app_type: 0i32,
@@ -13,6 +15,8 @@ priv fn empty_voice_init_param() -> VoiceInitParam {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_voice_port_param() -> VoicePortParam {
     VoicePortParam {
         port_type: 0u32,
@@ -24,6 +28,8 @@ priv fn empty_voice_port_param() -> VoicePortParam {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_voice_port() -> VoicePort {
     VoicePort {
         in_use: false,
@@ -51,7 +57,9 @@ pub fn VoiceState.new() -> VoiceState {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn read_voice_init_param(vm: ps3_vm.GuestVm, ea: u32) -> VoiceInitParam {
     if ea == 0u32 {
         return empty_voice_init_param()
@@ -69,7 +77,9 @@ priv fn read_voice_init_param(vm: ps3_vm.GuestVm, ea: u32) -> VoiceInitParam {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn read_voice_port_param(vm: ps3_vm.GuestVm, ea: u32) -> VoicePortParam {
     VoicePortParam {
         port_type: vm.read_u32(ea),
@@ -86,7 +96,9 @@ priv fn read_voice_port_param(vm: ps3_vm.GuestVm, ea: u32) -> VoicePortParam {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn write_voice_port_param(mut vm: ps3_vm.GuestVm, ea: u32, p: VoicePortParam) {
     vm.write_u32(ea, p.port_type)
     vm.write_u32(ea + 4u32, p.threshold)
@@ -220,7 +232,6 @@ pub fn VoiceState.stop(mut vs: VoiceState) -> i32 {
     ps3_core.CELL_OK
 }
 
-@overflow(wrap)
 pub fn VoiceState.set_notify_event_type(mut vs: VoiceState, event_type: u32, enable_flag: u32) -> i32 {
     if !vs.initialized {
         return CELL_VOICE_ERROR_NOT_INITIALIZED

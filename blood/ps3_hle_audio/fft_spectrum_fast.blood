@@ -381,10 +381,30 @@ priv fn fft_fast_fft_impl(mut re: [f32], mut im: [f32], n: u64, inverse: u32) {
     if inverse != 0u32 {
         let scale = 1.0f32 / n.to_f32()
         let vscale8 = std.simd.f32x8.splat(scale)
+        let end32 = n & 0xFFFFFFFFFFFFFFE0u64
         let end16 = n & 0xFFFFFFFFFFFFFFF0u64
         let end8 = n & 0xFFFFFFFFFFFFFFF8u64
         let end4 = n & 0xFFFFFFFFFFFFFFFCu64
         let k: u64 = 0u64
+        while k < end32 {
+            let rv0 = std.simd.f32x8.load_slice(re, k)
+            let iv0 = std.simd.f32x8.load_slice(im, k)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(rv0, vscale8), mut re, k)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(iv0, vscale8), mut im, k)
+            let rv1 = std.simd.f32x8.load_slice(re, k + 8u64)
+            let iv1 = std.simd.f32x8.load_slice(im, k + 8u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(rv1, vscale8), mut re, k + 8u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(iv1, vscale8), mut im, k + 8u64)
+            let rv2 = std.simd.f32x8.load_slice(re, k + 16u64)
+            let iv2 = std.simd.f32x8.load_slice(im, k + 16u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(rv2, vscale8), mut re, k + 16u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(iv2, vscale8), mut im, k + 16u64)
+            let rv3 = std.simd.f32x8.load_slice(re, k + 24u64)
+            let iv3 = std.simd.f32x8.load_slice(im, k + 24u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(rv3, vscale8), mut re, k + 24u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(iv3, vscale8), mut im, k + 24u64)
+            k = k + 32u64
+        }
         while k < end16 {
             let rv0 = std.simd.f32x8.load_slice(re, k)
             let iv0 = std.simd.f32x8.load_slice(im, k)
@@ -525,10 +545,30 @@ pub fn native_audio_fft_mag_sq_f32x4(
     if re.len() < n || im.len() < n || out_pow.len() < n {
         return -1i32
     }
+    let end32 = n & 0xFFFFFFFFFFFFFFE0u64
     let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end32 {
+        let vr0 = std.simd.f32x8.load_slice(re, i)
+        let vi0 = std.simd.f32x8.load_slice(im, i)
+        let p0 = std.simd.f32x8.fma(vr0, vr0, std.simd.f32x8.mul(vi0, vi0))
+        std.simd.f32x8.store_slice(p0, mut out_pow, i)
+        let vr1 = std.simd.f32x8.load_slice(re, i + 8u64)
+        let vi1 = std.simd.f32x8.load_slice(im, i + 8u64)
+        let p1 = std.simd.f32x8.fma(vr1, vr1, std.simd.f32x8.mul(vi1, vi1))
+        std.simd.f32x8.store_slice(p1, mut out_pow, i + 8u64)
+        let vr2 = std.simd.f32x8.load_slice(re, i + 16u64)
+        let vi2 = std.simd.f32x8.load_slice(im, i + 16u64)
+        let p2 = std.simd.f32x8.fma(vr2, vr2, std.simd.f32x8.mul(vi2, vi2))
+        std.simd.f32x8.store_slice(p2, mut out_pow, i + 16u64)
+        let vr3 = std.simd.f32x8.load_slice(re, i + 24u64)
+        let vi3 = std.simd.f32x8.load_slice(im, i + 24u64)
+        let p3 = std.simd.f32x8.fma(vr3, vr3, std.simd.f32x8.mul(vi3, vi3))
+        std.simd.f32x8.store_slice(p3, mut out_pow, i + 24u64)
+        i = i + 32u64
+    }
     while i < end16 {
         let vr0 = std.simd.f32x8.load_slice(re, i)
         let vi0 = std.simd.f32x8.load_slice(im, i)

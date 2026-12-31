@@ -922,12 +922,7 @@ pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u
                             continue
                         }
                         let q_total = rt.ports[q].param.n_block * ns * rt.ports[q].param.n_channel
-                        for fi in 0u64..q_total {
-                            let ea = rt.ports[q].port_addr + (fi * 4u64).to_u32()
-                            if vm.read_u32(ea) == AUDIO_SENTINEL_NEG_ZERO_BITS {
-                                vm.write_u32(ea, 0u32)
-                            }
-                        }
+                        guest_block_sanitize_sentinels(mut vm, rt.ports[q].port_addr, q_total)
                     }
                 }
             }

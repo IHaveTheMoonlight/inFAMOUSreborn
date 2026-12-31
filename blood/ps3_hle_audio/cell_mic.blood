@@ -4,6 +4,8 @@ namespace ps3_hle_audio
 // cellMic HLE State Machine (faithfully mirrors cellMic.c + optional virtual mic)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn mic_empty_device() -> MicDeviceSlot {
     MicDeviceSlot {
         attached: false,
@@ -33,6 +35,9 @@ pub fn MicState.new() -> MicState {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mic_valid_dev(dev_num: i32) -> bool {
     dev_num >= 0i32 && dev_num.to_u64() < CELL_MIC_MAX_DEVICES
 }

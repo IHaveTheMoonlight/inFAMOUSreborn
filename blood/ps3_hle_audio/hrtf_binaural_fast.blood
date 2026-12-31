@@ -257,6 +257,39 @@ pub fn native_audio_frac_delay_read_batch(
     let i: u64 = 0u64
     let vfrac8 = std.simd.f32x8.splat(frac)
     let vfrac = std.simd.f32x4.splat(frac)
+    while i + 32u64 <= n && pos.to_u64() + 32u64 < rlen {
+        let p0 = pos.to_u64()
+        let a0 = std.simd.f32x8.load_slice(ring, p0)
+        let a1 = std.simd.f32x8.load_slice(ring, p0 + 1u64)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(std.simd.f32x8.sub(a1, a0), vfrac8, a0),
+            mut out_samples,
+            i,
+        )
+        let a2 = std.simd.f32x8.load_slice(ring, p0 + 8u64)
+        let a3 = std.simd.f32x8.load_slice(ring, p0 + 9u64)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(std.simd.f32x8.sub(a3, a2), vfrac8, a2),
+            mut out_samples,
+            i + 8u64,
+        )
+        let a4 = std.simd.f32x8.load_slice(ring, p0 + 16u64)
+        let a5 = std.simd.f32x8.load_slice(ring, p0 + 17u64)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(std.simd.f32x8.sub(a5, a4), vfrac8, a4),
+            mut out_samples,
+            i + 16u64,
+        )
+        let a6 = std.simd.f32x8.load_slice(ring, p0 + 24u64)
+        let a7 = std.simd.f32x8.load_slice(ring, p0 + 25u64)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(std.simd.f32x8.sub(a7, a6), vfrac8, a6),
+            mut out_samples,
+            i + 24u64,
+        )
+        pos = pos + 32u32
+        i = i + 32u64
+    }
     while i < n {
         if i + 16u64 <= n && pos.to_u64() + 16u64 < rlen {
             let p0 = pos.to_u64()
@@ -505,6 +538,35 @@ pub fn native_audio_distance_atten_batch(
             i = i + 1u64
         }
         return count.to_i32()
+    }
+    let neg_roll = 0.0f32 - rolloff
+    while i < end8 {
+        let raw = std.simd.f32x8.load_slice(dists, i)
+        let d = aud_hr_clamp_dist_f32x8(raw, vref8, vmax8)
+        let ratios = std.simd.f32x8.to_array(std.simd.f32x8.div(d, vref8))
+        let e0 = std.f32.pow(ratios[0], neg_roll)
+        let e1 = std.f32.pow(ratios[1], neg_roll)
+        let e2 = std.f32.pow(ratios[2], neg_roll)
+        let e3 = std.f32.pow(ratios[3], neg_roll)
+        let e4 = std.f32.pow(ratios[4], neg_roll)
+        let e5 = std.f32.pow(ratios[5], neg_roll)
+        let e6 = std.f32.pow(ratios[6], neg_roll)
+        let e7 = std.f32.pow(ratios[7], neg_roll)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                if std.f32.is_finite(e0) { e0 } else { 0.0f32 },
+                if std.f32.is_finite(e1) { e1 } else { 0.0f32 },
+                if std.f32.is_finite(e2) { e2 } else { 0.0f32 },
+                if std.f32.is_finite(e3) { e3 } else { 0.0f32 },
+                if std.f32.is_finite(e4) { e4 } else { 0.0f32 },
+                if std.f32.is_finite(e5) { e5 } else { 0.0f32 },
+                if std.f32.is_finite(e6) { e6 } else { 0.0f32 },
+                if std.f32.is_finite(e7) { e7 } else { 0.0f32 },
+            ]),
+            mut out_gains,
+            i,
+        )
+        i = i + 8u64
     }
     while i < n {
         let raw = dists[i]

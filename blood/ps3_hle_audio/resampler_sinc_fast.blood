@@ -60,6 +60,83 @@ priv fn lsnc_k_lanczos2_weights_interior(f: f32) -> (f32, f32, f32, f32) {
     (w0, w1, w2, w3)
 }
 
+// Scalar reference tap evaluation for one output sample (exact boundary
+// clamping and normalization semantics).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn lsnc_k_resample_sample(
+    src: [f32],
+    last_idx: i64,
+    start_pos: f32,
+    step: f32,
+    i: u64,
+) -> f32 {
+    let pos = start_pos + i.to_f32() * step
+    let base = std.f32.to_i32_sat(std.f32.floor(pos))
+    let base64 = base.to_i64()
+    let sum: f32 = 0.0f32
+    let wsum: f32 = 0.0f32
+    if base64 >= 1i64 && base64 + 2i64 <= last_idx {
+        let ubase = base64.to_u64()
+        let frac = pos - base.to_f32()
+        let w0: f32 = 0.0f32
+        let w1: f32 = 0.0f32
+        let w2: f32 = 0.0f32
+        let w3: f32 = 0.0f32
+        if std.f32.is_finite(frac) && frac >= lsnc_k_EPS && frac <= 1.0f32 - lsnc_k_EPS {
+            let (iw0, iw1, iw2, iw3) = lsnc_k_lanczos2_weights_interior(frac)
+            w0 = iw0
+            w1 = iw1
+            w2 = iw2
+            w3 = iw3
+        } else {
+            let t0 = base64 - 1i64
+            let t1 = base64
+            let t2 = base64 + 1i64
+            let t3 = base64 + 2i64
+            w0 = lsnc_k_lanczos2_weight(pos - t0.to_f32())
+            w1 = lsnc_k_lanczos2_weight(pos - t1.to_f32())
+            w2 = lsnc_k_lanczos2_weight(pos - t2.to_f32())
+            w3 = lsnc_k_lanczos2_weight(pos - t3.to_f32())
+        }
+        let s0 = src[ubase - 1u64]
+        let s1 = src[ubase]
+        let s2 = src[ubase + 1u64]
+        let s3 = src[ubase + 2u64]
+        let v0 = if std.f32.is_nan(s0) { 0.0f32 } else { s0 }
+        let v1 = if std.f32.is_nan(s1) { 0.0f32 } else { s1 }
+        let v2 = if std.f32.is_nan(s2) { 0.0f32 } else { s2 }
+        let v3 = if std.f32.is_nan(s3) { 0.0f32 } else { s3 }
+        sum = v0 * w0
+        wsum = w0
+        sum = sum + v1 * w1
+        wsum = wsum + w1
+        sum = sum + v2 * w2
+        wsum = wsum + w2
+        sum = sum + v3 * w3
+        wsum = wsum + w3
+    } else {
+        for k in -1i32..=2i32 {
+            let tap = base64 + k.to_i64()
+            let x = pos - tap.to_f32()
+            let w = lsnc_k_lanczos2_weight(x)
+            let clamped = if tap < 0i64 {
+                0i64
+            } else if tap > last_idx {
+                last_idx
+            } else {
+                tap
+            }
+            let s = src[clamped.to_u64()]
+            let sample = if std.f32.is_nan(s) { 0.0f32 } else { s }
+            sum = sum + sample * w
+            wsum = wsum + w
+        }
+    }
+    if wsum != 0.0f32 { sum / wsum } else { 0.0f32 }
+}
+
 // ============================================================================
 // Public Kernels
 // ============================================================================
@@ -97,71 +174,88 @@ pub fn native_audio_resample_lanczos2_mono(
     }
 
     let last_idx = (sf - 1u64).to_i64()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vone = std.simd.f32x4.splat(1.0f32)
     let i: u64 = 0u64
-    while i < df {
-        let pos = start_pos + i.to_f32() * step
-        let base = std.f32.to_i32_sat(std.f32.floor(pos))
-        let base64 = base.to_i64()
-        let sum: f32 = 0.0f32
-        let wsum: f32 = 0.0f32
-        if base64 >= 1i64 && base64 + 2i64 <= last_idx {
-            let ubase = base64.to_u64()
-            let frac = pos - base.to_f32()
-            let w0: f32 = 0.0f32
-            let w1: f32 = 0.0f32
-            let w2: f32 = 0.0f32
-            let w3: f32 = 0.0f32
-            if std.f32.is_finite(frac) && frac >= lsnc_k_EPS && frac <= 1.0f32 - lsnc_k_EPS {
-                let (iw0, iw1, iw2, iw3) = lsnc_k_lanczos2_weights_interior(frac)
-                w0 = iw0
-                w1 = iw1
-                w2 = iw2
-                w3 = iw3
-            } else {
-                let t0 = base64 - 1i64
-                let t1 = base64
-                let t2 = base64 + 1i64
-                let t3 = base64 + 2i64
-                w0 = lsnc_k_lanczos2_weight(pos - t0.to_f32())
-                w1 = lsnc_k_lanczos2_weight(pos - t1.to_f32())
-                w2 = lsnc_k_lanczos2_weight(pos - t2.to_f32())
-                w3 = lsnc_k_lanczos2_weight(pos - t3.to_f32())
-            }
-            let s0 = src[ubase - 1u64]
-            let s1 = src[ubase]
-            let s2 = src[ubase + 1u64]
-            let s3 = src[ubase + 2u64]
-            let v0 = if std.f32.is_nan(s0) { 0.0f32 } else { s0 }
-            let v1 = if std.f32.is_nan(s1) { 0.0f32 } else { s1 }
-            let v2 = if std.f32.is_nan(s2) { 0.0f32 } else { s2 }
-            let v3 = if std.f32.is_nan(s3) { 0.0f32 } else { s3 }
-            sum = v0 * w0
-            wsum = w0
-            sum = sum + v1 * w1
-            wsum = wsum + w1
-            sum = sum + v2 * w2
-            wsum = wsum + w2
-            sum = sum + v3 * w3
-            wsum = wsum + w3
+    while i + 4u64 <= df {
+        let pos0 = start_pos + i.to_f32() * step
+        let pos1 = start_pos + (i + 1u64).to_f32() * step
+        let pos2 = start_pos + (i + 2u64).to_f32() * step
+        let pos3 = start_pos + (i + 3u64).to_f32() * step
+        let b0 = std.f32.to_i32_sat(std.f32.floor(pos0))
+        let b1 = std.f32.to_i32_sat(std.f32.floor(pos1))
+        let b2 = std.f32.to_i32_sat(std.f32.floor(pos2))
+        let b3 = std.f32.to_i32_sat(std.f32.floor(pos3))
+        let b64_0 = b0.to_i64()
+        let b64_1 = b1.to_i64()
+        let b64_2 = b2.to_i64()
+        let b64_3 = b3.to_i64()
+        let f0 = pos0 - b0.to_f32()
+        let f1 = pos1 - b1.to_f32()
+        let f2 = pos2 - b2.to_f32()
+        let f3 = pos3 - b3.to_f32()
+        let interior = b64_0 >= 1i64 && b64_0 + 2i64 <= last_idx &&
+            b64_1 >= 1i64 && b64_1 + 2i64 <= last_idx &&
+            b64_2 >= 1i64 && b64_2 + 2i64 <= last_idx &&
+            b64_3 >= 1i64 && b64_3 + 2i64 <= last_idx
+        let frac_ok = std.f32.is_finite(f0) && f0 >= lsnc_k_EPS && f0 <= 1.0f32 - lsnc_k_EPS &&
+            std.f32.is_finite(f1) && f1 >= lsnc_k_EPS && f1 <= 1.0f32 - lsnc_k_EPS &&
+            std.f32.is_finite(f2) && f2 >= lsnc_k_EPS && f2 <= 1.0f32 - lsnc_k_EPS &&
+            std.f32.is_finite(f3) && f3 >= lsnc_k_EPS && f3 <= 1.0f32 - lsnc_k_EPS
+        if interior && frac_ok {
+            let u0 = b64_0.to_u64()
+            let u1 = b64_1.to_u64()
+            let u2 = b64_2.to_u64()
+            let u3 = b64_3.to_u64()
+            let (w00, w01, w02, w03) = lsnc_k_lanczos2_weights_interior(f0)
+            let (w10, w11, w12, w13) = lsnc_k_lanczos2_weights_interior(f1)
+            let (w20, w21, w22, w23) = lsnc_k_lanczos2_weights_interior(f2)
+            let (w30, w31, w32, w33) = lsnc_k_lanczos2_weights_interior(f3)
+            let w0v = std.simd.f32x4.from_array([w00, w10, w20, w30])
+            let w1v = std.simd.f32x4.from_array([w01, w11, w21, w31])
+            let w2v = std.simd.f32x4.from_array([w02, w12, w22, w32])
+            let w3v = std.simd.f32x4.from_array([w03, w13, w23, w33])
+            let s0raw = std.simd.f32x4.from_array([
+                src[u0 - 1u64], src[u1 - 1u64], src[u2 - 1u64], src[u3 - 1u64],
+            ])
+            let s1raw = std.simd.f32x4.from_array([
+                src[u0], src[u1], src[u2], src[u3],
+            ])
+            let s2raw = std.simd.f32x4.from_array([
+                src[u0 + 1u64], src[u1 + 1u64], src[u2 + 1u64], src[u3 + 1u64],
+            ])
+            let s3raw = std.simd.f32x4.from_array([
+                src[u0 + 2u64], src[u1 + 2u64], src[u2 + 2u64], src[u3 + 2u64],
+            ])
+            let s0 = std.simd.f32x4.select(s0raw == s0raw, s0raw, vzero)
+            let s1 = std.simd.f32x4.select(s1raw == s1raw, s1raw, vzero)
+            let s2 = std.simd.f32x4.select(s2raw == s2raw, s2raw, vzero)
+            let s3 = std.simd.f32x4.select(s3raw == s3raw, s3raw, vzero)
+            let sum = std.simd.f32x4.mul(s0, w0v)
+            let wsum = w0v
+            let sum1 = std.simd.f32x4.add(sum, std.simd.f32x4.mul(s1, w1v))
+            let wsum1 = std.simd.f32x4.add(wsum, w1v)
+            let sum2 = std.simd.f32x4.add(sum1, std.simd.f32x4.mul(s2, w2v))
+            let wsum2 = std.simd.f32x4.add(wsum1, w2v)
+            let sum3 = std.simd.f32x4.add(sum2, std.simd.f32x4.mul(s3, w3v))
+            let wsum3 = std.simd.f32x4.add(wsum2, w3v)
+            let den = std.simd.f32x4.select(wsum3 != vzero, wsum3, vone)
+            let q = std.simd.f32x4.div(sum3, den)
+            std.simd.f32x4.store_slice(
+                std.simd.f32x4.select(wsum3 != vzero, q, vzero),
+                mut dst,
+                i,
+            )
         } else {
-            for k in -1i32..=2i32 {
-                let tap = base64 + k.to_i64()
-                let x = pos - tap.to_f32()
-                let w = lsnc_k_lanczos2_weight(x)
-                let clamped = if tap < 0i64 {
-                    0i64
-                } else if tap > last_idx {
-                    last_idx
-                } else {
-                    tap
-                }
-                let s = src[clamped.to_u64()]
-                let sample = if std.f32.is_nan(s) { 0.0f32 } else { s }
-                sum = sum + sample * w
-                wsum = wsum + w
-            }
+            dst[i] = lsnc_k_resample_sample(src, last_idx, start_pos, step, i)
+            dst[i + 1u64] = lsnc_k_resample_sample(src, last_idx, start_pos, step, i + 1u64)
+            dst[i + 2u64] = lsnc_k_resample_sample(src, last_idx, start_pos, step, i + 2u64)
+            dst[i + 3u64] = lsnc_k_resample_sample(src, last_idx, start_pos, step, i + 3u64)
         }
-        dst[i] = if wsum != 0.0f32 { sum / wsum } else { 0.0f32 }
+        i = i + 4u64
+    }
+    while i < df {
+        dst[i] = lsnc_k_resample_sample(src, last_idx, start_pos, step, i)
         i = i + 1u64
     }
     df.to_i32()

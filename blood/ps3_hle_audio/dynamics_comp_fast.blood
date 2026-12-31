@@ -215,6 +215,7 @@ pub fn native_audio_crossfade_eq_power_f32x4(
     let tc = std.f32.clamp(t, 0.0f32, 1.0f32)
     let ga = std.f32.sqrt(1.0f32 - tc)
     let gb = std.f32.sqrt(tc)
+    let end32 = n & 0xFFFFFFFFFFFFFFE0u64
     let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
@@ -223,6 +224,41 @@ pub fn native_audio_crossfade_eq_power_f32x4(
     let vzero8 = std.simd.f32x8.splat(0.0f32)
     let veps8 = std.simd.f32x8.splat(DYN_COMP_DENORMAL_EPS)
     let i: u64 = 0u64
+    while i < end32 {
+        let va0 = std.simd.f32x8.load_slice(a, i)
+        let vb0 = std.simd.f32x8.load_slice(b, i)
+        let mixed0 = std.simd.f32x8.fma(va0, vga8, std.simd.f32x8.mul(vb0, vgb8))
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(mixed0, vzero8, veps8),
+            mut out,
+            i,
+        )
+        let va1 = std.simd.f32x8.load_slice(a, i + 8u64)
+        let vb1 = std.simd.f32x8.load_slice(b, i + 8u64)
+        let mixed1 = std.simd.f32x8.fma(va1, vga8, std.simd.f32x8.mul(vb1, vgb8))
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(mixed1, vzero8, veps8),
+            mut out,
+            i + 8u64,
+        )
+        let va2 = std.simd.f32x8.load_slice(a, i + 16u64)
+        let vb2 = std.simd.f32x8.load_slice(b, i + 16u64)
+        let mixed2 = std.simd.f32x8.fma(va2, vga8, std.simd.f32x8.mul(vb2, vgb8))
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(mixed2, vzero8, veps8),
+            mut out,
+            i + 16u64,
+        )
+        let va3 = std.simd.f32x8.load_slice(a, i + 24u64)
+        let vb3 = std.simd.f32x8.load_slice(b, i + 24u64)
+        let mixed3 = std.simd.f32x8.fma(va3, vga8, std.simd.f32x8.mul(vb3, vgb8))
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(mixed3, vzero8, veps8),
+            mut out,
+            i + 24u64,
+        )
+        i = i + 32u64
+    }
     while i < end16 {
         let va0 = std.simd.f32x8.load_slice(a, i)
         let vb0 = std.simd.f32x8.load_slice(b, i)

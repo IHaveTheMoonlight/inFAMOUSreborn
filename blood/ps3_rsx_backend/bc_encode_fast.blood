@@ -52,6 +52,77 @@ priv fn bc_enc_unpack_rgb565(c: u16) -> (u32, u32, u32) {
 }
 
 // ----------------------------------------------------------------------------
+// Horizontal min/max reductions for 16 byte lanes (swizzle tree).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_enc_reduce_min_u8x16(v: simd<u8, 16>) -> u8 {
+    let m0 = std.simd.u8x16.min(
+        v,
+        std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([
+            8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+            0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        ])),
+    )
+    let m1 = std.simd.u8x16.min(
+        m0,
+        std.simd.u8x16.swizzle(m0, std.simd.u8x16.from_array([
+            4u8, 5u8, 6u8, 7u8, 0u8, 1u8, 2u8, 3u8,
+            4u8, 5u8, 6u8, 7u8, 0u8, 1u8, 2u8, 3u8,
+        ])),
+    )
+    let m2 = std.simd.u8x16.min(
+        m1,
+        std.simd.u8x16.swizzle(m1, std.simd.u8x16.from_array([
+            2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 0u8, 1u8,
+            2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 0u8, 1u8,
+        ])),
+    )
+    let m3 = std.simd.u8x16.min(
+        m2,
+        std.simd.u8x16.swizzle(m2, std.simd.u8x16.from_array([
+            1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+            1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+        ])),
+    )
+    std.simd.u8x16.lane(m3, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_enc_reduce_max_u8x16(v: simd<u8, 16>) -> u8 {
+    let m0 = std.simd.u8x16.max(
+        v,
+        std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([
+            8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+            0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        ])),
+    )
+    let m1 = std.simd.u8x16.max(
+        m0,
+        std.simd.u8x16.swizzle(m0, std.simd.u8x16.from_array([
+            4u8, 5u8, 6u8, 7u8, 0u8, 1u8, 2u8, 3u8,
+            4u8, 5u8, 6u8, 7u8, 0u8, 1u8, 2u8, 3u8,
+        ])),
+    )
+    let m2 = std.simd.u8x16.max(
+        m1,
+        std.simd.u8x16.swizzle(m1, std.simd.u8x16.from_array([
+            2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 0u8, 1u8,
+            2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 0u8, 1u8,
+        ])),
+    )
+    let m3 = std.simd.u8x16.max(
+        m2,
+        std.simd.u8x16.swizzle(m2, std.simd.u8x16.from_array([
+            1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+            1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+        ])),
+    )
+    std.simd.u8x16.lane(m3, 0u64)
+}
+
+// ----------------------------------------------------------------------------
 // BC1/DXT1 opaque block encoder (16 RGBA8 pixels, row-major 4x4).
 //
 // Computes the per-channel min/max bounding box, insets both endpoints by
@@ -69,38 +140,33 @@ pub fn native_rsx_bc1_encode_block(rgba16: [u8], mut out_block: [u8]) -> i32 {
         return -1i32
     }
 
-    let min_r: u32 = 255u32
-    let min_g: u32 = 255u32
-    let min_b: u32 = 255u32
-    let max_r: u32 = 0u32
-    let max_g: u32 = 0u32
-    let max_b: u32 = 0u32
+    let mask8 = std.simd.u32x4.splat(0xFFu32)
+    let min_r4 = std.simd.u32x4.splat(255u32)
+    let min_g4 = std.simd.u32x4.splat(255u32)
+    let min_b4 = std.simd.u32x4.splat(255u32)
+    let max_r4 = std.simd.u32x4.splat(0u32)
+    let max_g4 = std.simd.u32x4.splat(0u32)
+    let max_b4 = std.simd.u32x4.splat(0u32)
     let i: u64 = 0u64
-    while i < 16u64 {
-        let off = i * 4u64
-        let r = rgba16[off].to_u32()
-        let g = rgba16[off + 1u64].to_u32()
-        let b = rgba16[off + 2u64].to_u32()
-        if r < min_r {
-            min_r = r
-        }
-        if r > max_r {
-            max_r = r
-        }
-        if g < min_g {
-            min_g = g
-        }
-        if g > max_g {
-            max_g = g
-        }
-        if b < min_b {
-            min_b = b
-        }
-        if b > max_b {
-            max_b = b
-        }
+    while i < 4u64 {
+        let p = std.simd.u32x4.load(rgba16, i * 16u64)
+        let r = p & mask8
+        let g = (p >> 8u32) & mask8
+        let b = (p >> 16u32) & mask8
+        min_r4 = std.simd.u32x4.min(min_r4, r)
+        min_g4 = std.simd.u32x4.min(min_g4, g)
+        min_b4 = std.simd.u32x4.min(min_b4, b)
+        max_r4 = std.simd.u32x4.max(max_r4, r)
+        max_g4 = std.simd.u32x4.max(max_g4, g)
+        max_b4 = std.simd.u32x4.max(max_b4, b)
         i += 1u64
     }
+    let min_r = std.simd.u32x4.reduce_min(min_r4)
+    let min_g = std.simd.u32x4.reduce_min(min_g4)
+    let min_b = std.simd.u32x4.reduce_min(min_b4)
+    let max_r = std.simd.u32x4.reduce_max(max_r4)
+    let max_g = std.simd.u32x4.reduce_max(max_g4)
+    let max_b = std.simd.u32x4.reduce_max(max_b4)
 
     let inset_r = (max_r - min_r) >> 4u32
     let inset_g = (max_g - min_g) >> 4u32
@@ -143,46 +209,41 @@ pub fn native_rsx_bc1_encode_block(rgba16: [u8], mut out_block: [u8]) -> i32 {
             (b0 + 2u32 * b1 + 1u32) / 3u32,
         ]
 
+        let pal16 = std.simd.u8x16.from_array([
+            pal_r[0].to_u8(), pal_g[0].to_u8(), pal_b[0].to_u8(), 0u8,
+            pal_r[1].to_u8(), pal_g[1].to_u8(), pal_b[1].to_u8(), 0u8,
+            pal_r[2].to_u8(), pal_g[2].to_u8(), pal_b[2].to_u8(), 0u8,
+            pal_r[3].to_u8(), pal_g[3].to_u8(), pal_b[3].to_u8(), 0u8,
+        ])
+        let zero32 = std.simd.u32x4.splat(0u32)
         let k: u64 = 0u64
         while k < 16u64 {
             let off = k * 4u64
-            let pr = rgba16[off].to_u32()
-            let pg = rgba16[off + 1u64].to_u32()
-            let pb = rgba16[off + 2u64].to_u32()
-            let best_d: u32 = 0xFFFFFFFFu32
-            let best_i: u32 = 0u32
-            let j: u64 = 0u64
-            while j < 4u64 {
-                let dr = if pr >= pal_r[j] {
-                    pr - pal_r[j]
-                } else {
-                    pal_r[j] - pr
-                }
-                let dg = if pg >= pal_g[j] {
-                    pg - pal_g[j]
-                } else {
-                    pal_g[j] - pg
-                }
-                let db = if pb >= pal_b[j] {
-                    pb - pal_b[j]
-                } else {
-                    pal_b[j] - pb
-                }
-                let d = dr * dr + dg * dg + db * db
-                if d < best_d {
-                    best_d = d
-                    best_i = j.to_u32()
-                }
-                j += 1u64
-            }
+            let pr = rgba16[off]
+            let pg = rgba16[off + 1u64]
+            let pb = rgba16[off + 2u64]
+            let pix16 = std.simd.u8x16.from_array([
+                pr, pg, pb, 0u8, pr, pg, pb, 0u8,
+                pr, pg, pb, 0u8, pr, pg, pb, 0u8,
+            ])
+            let diff = std.simd.u8x16.wrapping_sub(
+                std.simd.u8x16.max(pal16, pix16),
+                std.simd.u8x16.min(pal16, pix16),
+            )
+            let dists = std.simd.u8x16.udot(zero32, diff, diff)
+            let min_d = std.simd.u32x4.reduce_min(dists)
+            let eq = std.simd.boolx4.bitmask(
+                dists == std.simd.u32x4.splat(min_d),
+            )
+            let best_i = std.u32.trailing_zeros(eq)
             selector_word = selector_word | (best_i << (k.to_u32() * 2u32))
             k += 1u64
         }
     }
 
-    std.bytes.store_u16_le_slice(mut out_block, 0u64, c0)
-    std.bytes.store_u16_le_slice(mut out_block, 2u64, c1)
-    std.bytes.store_u32_le_slice(mut out_block, 4u64, selector_word)
+    let word = c0.to_u64() | (c1.to_u64() << 16u64) |
+        (selector_word.to_u64() << 32u64)
+    std.bytes.store_u64_le_slice(mut out_block, 0u64, word)
     1i32
 }
 
@@ -234,26 +295,49 @@ pub fn native_rsx_bc1_encode_rgba8_rect(
 
     let by: u64 = 0u64
     while by < bh {
+        let y0 = by * 4u64
+        let interior_y = y0 + 4u64 <= h
         let bx: u64 = 0u64
         while bx < bw {
+            let x0 = bx * 4u64
             let pixels: [u8; 64] = [0u8; 64]
-            let py: u64 = 0u64
-            while py < 4u64 {
-                let y = by * 4u64 + py
-                let sy = if y < h { y } else { h - 1u64 }
-                let px: u64 = 0u64
-                while px < 4u64 {
-                    let x = bx * 4u64 + px
-                    let sx = if x < w { x } else { w - 1u64 }
-                    let so = sy * pitch + sx * 4u64
-                    let po = (py * 4u64 + px) * 4u64
-                    pixels[po] = src[so]
-                    pixels[po + 1u64] = src[so + 1u64]
-                    pixels[po + 2u64] = src[so + 2u64]
-                    pixels[po + 3u64] = src[so + 3u64]
-                    px += 1u64
+            if interior_y && x0 + 4u64 <= w {
+                let so = y0 * pitch + x0 * 4u64
+                std.simd.u8x16.store(
+                    std.simd.u8x16.load(src, so), mut pixels, 0u64,
+                )
+                std.simd.u8x16.store(
+                    std.simd.u8x16.load(src, so + pitch), mut pixels, 16u64,
+                )
+                std.simd.u8x16.store(
+                    std.simd.u8x16.load(src, so + pitch * 2u64),
+                    mut pixels,
+                    32u64,
+                )
+                std.simd.u8x16.store(
+                    std.simd.u8x16.load(src, so + pitch * 3u64),
+                    mut pixels,
+                    48u64,
+                )
+            } else {
+                let py: u64 = 0u64
+                while py < 4u64 {
+                    let y = y0 + py
+                    let sy = if y < h { y } else { h - 1u64 }
+                    let px: u64 = 0u64
+                    while px < 4u64 {
+                        let x = x0 + px
+                        let sx = if x < w { x } else { w - 1u64 }
+                        let so = sy * pitch + sx * 4u64
+                        let po = (py * 4u64 + px) * 4u64
+                        pixels[po] = src[so]
+                        pixels[po + 1u64] = src[so + 1u64]
+                        pixels[po + 2u64] = src[so + 2u64]
+                        pixels[po + 3u64] = src[so + 3u64]
+                        px += 1u64
+                    }
+                    py += 1u64
                 }
-                py += 1u64
             }
             let block: [u8; 8] = [0u8; 8]
             let rc = native_rsx_bc1_encode_block(pixels, mut block)
@@ -286,24 +370,13 @@ pub fn native_rsx_bc4_encode_block(vals16: [u8], mut out_block: [u8]) -> i32 {
         return -1i32
     }
 
-    let min_v: u32 = 255u32
-    let max_v: u32 = 0u32
-    let i: u64 = 0u64
-    while i < 16u64 {
-        let v = vals16[i].to_u32()
-        if v < min_v {
-            min_v = v
-        }
-        if v > max_v {
-            max_v = v
-        }
-        i += 1u64
-    }
+    let vals_v = std.simd.u8x16.load(vals16, 0u64)
+    let min_v = bc_enc_reduce_min_u8x16(vals_v).to_u32()
+    let max_v = bc_enc_reduce_max_u8x16(vals_v).to_u32()
+    let vals = std.simd.u8x16.to_array(vals_v)
 
     let a0 = max_v
     let a1 = min_v
-    out_block[0] = a0.to_u8()
-    out_block[1] = a1.to_u8()
 
     let packed: u64 = 0u64
     if a0 != a1 {
@@ -317,32 +390,57 @@ pub fn native_rsx_bc4_encode_block(vals16: [u8], mut out_block: [u8]) -> i32 {
             (2u32 * a0 + 5u32 * a1) / 7u32,
             (a0 + 6u32 * a1) / 7u32,
         ]
+        let pal_a = std.simd.u8x16.from_array([
+            pal[0].to_u8(), 0u8, 0u8, 0u8,
+            pal[1].to_u8(), 0u8, 0u8, 0u8,
+            pal[2].to_u8(), 0u8, 0u8, 0u8,
+            pal[3].to_u8(), 0u8, 0u8, 0u8,
+        ])
+        let pal_b = std.simd.u8x16.from_array([
+            pal[4].to_u8(), 0u8, 0u8, 0u8,
+            pal[5].to_u8(), 0u8, 0u8, 0u8,
+            pal[6].to_u8(), 0u8, 0u8, 0u8,
+            pal[7].to_u8(), 0u8, 0u8, 0u8,
+        ])
+        let lane_mask = std.simd.u8x16.from_array([
+            0xFFu8, 0u8, 0u8, 0u8,
+            0xFFu8, 0u8, 0u8, 0u8,
+            0xFFu8, 0u8, 0u8, 0u8,
+            0xFFu8, 0u8, 0u8, 0u8,
+        ])
+        let zero32 = std.simd.u32x4.splat(0u32)
         let k: u64 = 0u64
         while k < 16u64 {
-            let v = vals16[k].to_u32()
-            let best_d: u32 = 0xFFFFFFFFu32
-            let best_i: u32 = 0u32
-            let j: u64 = 0u64
-            while j < 8u64 {
-                let diff = if v >= pal[j] {
-                    v - pal[j]
-                } else {
-                    pal[j] - v
-                }
-                let d = diff * diff
-                if d < best_d {
-                    best_d = d
-                    best_i = j.to_u32()
-                }
-                j += 1u64
+            let v16 = std.simd.u8x16.splat(vals[k]) & lane_mask
+            let da = std.simd.u8x16.wrapping_sub(
+                std.simd.u8x16.max(pal_a, v16),
+                std.simd.u8x16.min(pal_a, v16),
+            )
+            let db = std.simd.u8x16.wrapping_sub(
+                std.simd.u8x16.max(pal_b, v16),
+                std.simd.u8x16.min(pal_b, v16),
+            )
+            let dist_a = std.simd.u8x16.udot(zero32, da, da)
+            let dist_b = std.simd.u8x16.udot(zero32, db, db)
+            let min_d = std.simd.u32x4.reduce_min(
+                std.simd.u32x4.min(dist_a, dist_b),
+            )
+            let minv = std.simd.u32x4.splat(min_d)
+            let eq_a = std.simd.boolx4.bitmask(dist_a == minv)
+            let best_i = if eq_a != 0u32 {
+                std.u32.trailing_zeros(eq_a)
+            } else {
+                4u32 + std.u32.trailing_zeros(
+                    std.simd.boolx4.bitmask(dist_b == minv),
+                )
             }
             packed = packed | (best_i.to_u64() << (k * 3u64))
             k += 1u64
         }
     }
 
-    std.bytes.store_u32_le_slice(mut out_block, 2u64, (packed & 0xFFFFFFFFu64).to_u32())
-    std.bytes.store_u16_le_slice(mut out_block, 6u64, ((packed >> 32u64) & 0xFFFFu64).to_u16())
+    let word = a0.to_u64() | (a1.to_u64() << 8u64) | (packed << 16u64)
+    std.bytes.store_u64_le_slice(mut out_block, 0u64, word)
     1i32
 }
 
@@ -367,8 +465,27 @@ pub fn native_rsx_rgba8_sse_error(
         return -1i64
     }
 
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let rgb_mask = std.simd.u8x16.from_array([
+        0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+    ])
     let sse: i64 = 0i64
     let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let off = i * 4u64
+        let va = std.simd.u8x16.load(a, off)
+        let vb = std.simd.u8x16.load(b, off)
+        let diff = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(va, vb),
+            std.simd.u8x16.min(va, vb),
+        ) & rgb_mask
+        let scale = std.simd.u8x16.udot(zero32, diff, diff)
+        sse += std.simd.u32x4.reduce_add(scale).to_i64()
+        i += 4u64
+    }
     while i < count {
         let off = i * 4u64
         let dr = a[off].to_i64() - b[off].to_i64()

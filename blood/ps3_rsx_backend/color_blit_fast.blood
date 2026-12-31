@@ -116,6 +116,30 @@ pub fn native_rsx_yuv420_to_rgba8(
         let drow = y.to_u64() * dp
         let uvrow = (y >> 1u32).to_u64() * uvp
         let x: u32 = 0u32
+        while x + 3u32 < width {
+            let uv_off = uvrow + (x >> 1u32).to_u64()
+            let d0 = u_plane[uv_off].to_i32() - 128i32
+            let e0 = v_plane[uv_off].to_i32() - 128i32
+            let d1 = u_plane[uv_off + 1u64].to_i32() - 128i32
+            let e1 = v_plane[uv_off + 1u64].to_i32() - 128i32
+            let yo = srow + x.to_u64()
+            let c0 = y_plane[yo].to_i32() - 16i32
+            let c1 = y_plane[yo + 1u64].to_i32() - 16i32
+            let c2 = y_plane[yo + 2u64].to_i32() - 16i32
+            let c3 = y_plane[yo + 3u64].to_i32() - 16i32
+            let doff = drow + x.to_u64() * 4u64
+            std.simd.u32x4.store(
+                std.simd.u32x4.from_array([
+                    col_blt_yuv_pack(c0, d0, e0),
+                    col_blt_yuv_pack(c1, d0, e0),
+                    col_blt_yuv_pack(c2, d1, e1),
+                    col_blt_yuv_pack(c3, d1, e1),
+                ]),
+                mut dst_rgba,
+                doff,
+            )
+            x += 4u32
+        }
         while x + 1u32 < width {
             let uv_off = uvrow + (x >> 1u32).to_u64()
             let d = u_plane[uv_off].to_i32() - 128i32
@@ -202,12 +226,70 @@ pub fn native_rsx_rgba8_downsample_2x2(
         return -1i32
     }
 
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let ones16 = std.simd.u8x16.splat(1u8)
+    let two_v = std.simd.u32x4.splat(2u32)
+    let shift2 = std.simd.u32x4.splat(2u32)
+    let select_top_lo = std.simd.u8x16.from_array([
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let select_bot_lo = std.simd.u8x16.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    ])
+    let select_top_hi = std.simd.u8x16.from_array([
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let select_bot_hi = std.simd.u8x16.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    ])
+    let transpose4x4 = std.simd.u8x16.from_array([
+        0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8, 3u8, 7u8, 11u8, 15u8,
+    ])
+
     let y: u32 = 0u32
     while y < dst_h {
         let r0 = (y.to_u64() * 2u64) * sp
         let r1 = r0 + sp
         let drow = y.to_u64() * dp
         let x: u32 = 0u32
+        while x + 2u32 <= dst_w {
+            let sx = (x.to_u64() * 2u64) * 4u64
+            let top = std.simd.u8x16.load(src, r0 + sx)
+            let bot = std.simd.u8x16.load(src, r1 + sx)
+            let m0 = std.simd.u8x16.swizzle(top, select_top_lo) |
+                std.simd.u8x16.swizzle(bot, select_bot_lo)
+            let tr0 = std.simd.u8x16.swizzle(m0, transpose4x4)
+            let q0 = std.simd.u32x4.wrapping_add(
+                std.simd.u8x16.udot(zero32, tr0, ones16),
+                two_v,
+            ) >> shift2
+            let qa0 = std.simd.u32x4.to_array(q0)
+            let packed0 = qa0[0] | (qa0[1] << 8u32) |
+                (qa0[2] << 16u32) | (qa0[3] << 24u32)
+            let m1 = std.simd.u8x16.swizzle(top, select_top_hi) |
+                std.simd.u8x16.swizzle(bot, select_bot_hi)
+            let tr1 = std.simd.u8x16.swizzle(m1, transpose4x4)
+            let q1 = std.simd.u32x4.wrapping_add(
+                std.simd.u8x16.udot(zero32, tr1, ones16),
+                two_v,
+            ) >> shift2
+            let qa1 = std.simd.u32x4.to_array(q1)
+            let packed1 = qa1[0] | (qa1[1] << 8u32) |
+                (qa1[2] << 16u32) | (qa1[3] << 24u32)
+            let doff = drow + x.to_u64() * 4u64
+            std.bytes.store_u32_le_slice(mut dst, doff, packed0)
+            std.bytes.store_u32_le_slice(mut dst, doff + 4u64, packed1)
+            x += 2u32
+        }
         while x < dst_w {
             let sx = (x.to_u64() * 2u64) * 4u64
             let o00 = r0 + sx
@@ -271,9 +353,20 @@ pub fn native_rsx_bgra8_to_rgba8_simd(
         return -1i32
     }
 
+    let keep_ag8 = std.simd.u32x8.splat(0xFF00FF00u32)
+    let low_byte8 = std.simd.u32x8.splat(0x000000FFu32)
     let keep_ag = std.simd.u32x4.splat(0xFF00FF00u32)
     let low_byte = std.simd.u32x4.splat(0x000000FFu32)
     let i: u64 = 0u64
+    while i + 8u64 <= count {
+        let off = i * 4u64
+        let p = std.simd.u32x8.load(src, off)
+        let swapped = (p & keep_ag8) |
+            ((p & low_byte8) << 16u32) |
+            ((p >> 16u32) & low_byte8)
+        std.simd.u32x8.store(swapped, mut dst, off)
+        i += 8u64
+    }
     while i + 4u64 <= count {
         let off = i * 4u64
         let p = std.simd.u32x4.load(src, off)

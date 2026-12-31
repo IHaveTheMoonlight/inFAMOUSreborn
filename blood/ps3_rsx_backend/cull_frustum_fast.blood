@@ -289,10 +289,42 @@ pub fn native_rsx_hiz_downsample_max_2x2(
         let src_row1 = y1 * sw
         let dst_row = y * dw
         let x: u64 = 0u64
+        while x + 4u64 <= dw {
+            let x0 = x * 2u64
+            let dst_off = dst_row + x
+            let r0 = std.simd.f32x8.load_slice(src_d32f, src_row0 + x0)
+            let r1 = std.simd.f32x8.load_slice(src_d32f, src_row1 + x0)
+            let nan_bits = std.simd.boolx8.bitmask((r0 != r0) | (r1 != r1))
+            if nan_bits != 0u32 {
+                dst_d32f[dst_off] = cull_fr_hiz_pixel(
+                    src_d32f, src_row0, src_row1, x0, x0 + 1u64,
+                )
+                dst_d32f[dst_off + 1u64] = cull_fr_hiz_pixel(
+                    src_d32f, src_row0, src_row1, x0 + 2u64, x0 + 3u64,
+                )
+                dst_d32f[dst_off + 2u64] = cull_fr_hiz_pixel(
+                    src_d32f, src_row0, src_row1, x0 + 4u64, x0 + 5u64,
+                )
+                dst_d32f[dst_off + 3u64] = cull_fr_hiz_pixel(
+                    src_d32f, src_row0, src_row1, x0 + 6u64, x0 + 7u64,
+                )
+            } else {
+                let m = std.simd.f32x8.select(r0 >= r1, r0, r1)
+                let ma = std.simd.f32x8.to_array(m)
+                dst_d32f[dst_off] = if ma[0] >= ma[1] { ma[0] } else { ma[1] }
+                dst_d32f[dst_off + 1u64] =
+                    if ma[2] >= ma[3] { ma[2] } else { ma[3] }
+                dst_d32f[dst_off + 2u64] =
+                    if ma[4] >= ma[5] { ma[4] } else { ma[5] }
+                dst_d32f[dst_off + 3u64] =
+                    if ma[6] >= ma[7] { ma[6] } else { ma[7] }
+            }
+            x += 4u64
+        }
         while x < dw {
             let x0 = x * 2u64
             let dst_off = dst_row + x
-            if x + 2u64 <= dw && x0 + 4u64 <= sw {
+            if x + 2u64 <= dw {
                 let r0 = std.simd.f32x4.load_slice(src_d32f, src_row0 + x0)
                 let r1 = std.simd.f32x4.load_slice(src_d32f, src_row1 + x0)
                 let nan_bits = std.simd.boolx4.bitmask((r0 != r0) | (r1 != r1))
@@ -383,7 +415,85 @@ pub fn native_rsx_select_lod_batch(
     let v3 = std.simd.f32x4.splat(3.0f32)
     let v4 = std.simd.f32x4.splat(4.0f32)
 
+    let vcam8_x = std.simd.f32x8.splat(cam_x)
+    let vcam8_y = std.simd.f32x8.splat(cam_y)
+    let vcam8_z = std.simd.f32x8.splat(cam_z)
+    let vt8_0 = std.simd.f32x8.splat(t0)
+    let vt8_1 = std.simd.f32x8.splat(t1)
+    let vt8_2 = std.simd.f32x8.splat(t2)
+    let vt8_3 = std.simd.f32x8.splat(t3)
+    let v8_0 = std.simd.f32x8.splat(0.0f32)
+    let v8_1 = std.simd.f32x8.splat(1.0f32)
+    let v8_2 = std.simd.f32x8.splat(2.0f32)
+    let v8_3 = std.simd.f32x8.splat(3.0f32)
+    let v8_4 = std.simd.f32x8.splat(4.0f32)
+
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 3u64
+        let ox = std.simd.f32x8.from_array([
+            obj_xyz[base],
+            obj_xyz[base + 3u64],
+            obj_xyz[base + 6u64],
+            obj_xyz[base + 9u64],
+            obj_xyz[base + 12u64],
+            obj_xyz[base + 15u64],
+            obj_xyz[base + 18u64],
+            obj_xyz[base + 21u64],
+        ])
+        let oy = std.simd.f32x8.from_array([
+            obj_xyz[base + 1u64],
+            obj_xyz[base + 4u64],
+            obj_xyz[base + 7u64],
+            obj_xyz[base + 10u64],
+            obj_xyz[base + 13u64],
+            obj_xyz[base + 16u64],
+            obj_xyz[base + 19u64],
+            obj_xyz[base + 22u64],
+        ])
+        let oz = std.simd.f32x8.from_array([
+            obj_xyz[base + 2u64],
+            obj_xyz[base + 5u64],
+            obj_xyz[base + 8u64],
+            obj_xyz[base + 11u64],
+            obj_xyz[base + 14u64],
+            obj_xyz[base + 17u64],
+            obj_xyz[base + 20u64],
+            obj_xyz[base + 23u64],
+        ])
+        let dx = std.simd.f32x8.sub(ox, vcam8_x)
+        let dy = std.simd.f32x8.sub(oy, vcam8_y)
+        let dz = std.simd.f32x8.sub(oz, vcam8_z)
+        let d2 = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(dx, dx),
+                std.simd.f32x8.mul(dy, dy),
+            ),
+            std.simd.f32x8.mul(dz, dz),
+        )
+        let le0 = d2 <= vt8_0
+        let le1 = d2 <= vt8_1
+        let le2 = d2 <= vt8_2
+        let le3 = d2 <= vt8_3
+        let tier3 = std.simd.f32x8.select(le3, v8_3, v8_4)
+        let tier2 = std.simd.f32x8.select(le2, v8_2, tier3)
+        let tier1 = std.simd.f32x8.select(le1, v8_1, tier2)
+        let tier0 = std.simd.f32x8.select(le0, v8_0, tier1)
+        let lanes = std.simd.u32x8.to_array(
+            std.simd.f32x8.to_u32(tier0),
+        )
+        let packed = (lanes[0] & 0xFFu32).to_u64() |
+            ((lanes[1] & 0xFFu32).to_u64() << 8u64) |
+            ((lanes[2] & 0xFFu32).to_u64() << 16u64) |
+            ((lanes[3] & 0xFFu32).to_u64() << 24u64) |
+            ((lanes[4] & 0xFFu32).to_u64() << 32u64) |
+            ((lanes[5] & 0xFFu32).to_u64() << 40u64) |
+            ((lanes[6] & 0xFFu32).to_u64() << 48u64) |
+            ((lanes[7] & 0xFFu32).to_u64() << 56u64)
+        std.bytes.store_u64_le_slice(mut out_lod, i, packed)
+        i += 8u64
+    }
+
     while i + 4u64 <= n {
         let base = i * 3u64
         let ox = std.simd.f32x4.from_array([

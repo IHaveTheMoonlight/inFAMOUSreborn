@@ -40,57 +40,6 @@ priv fn clut_lut_index(r: u64, g: u64, b: u64, dim: u64) -> u64 {
 }
 
 // ----------------------------------------------------------------------------
-// Linear interpolation between two lattice samples.
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn clut_lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-// ----------------------------------------------------------------------------
-// Exact trilinear interpolation of one LUT channel at a fractional lattice
-// position. `r0/g0/b0` are the lower lattice indices (each <= dim - 2) and
-// `fr/fg/fb` are the [0, 1] fractional offsets along each axis.
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn clut_sample_trilinear(
-    lut: [f32],
-    dim: u64,
-    r0: u64,
-    g0: u64,
-    b0: u64,
-    fr: f32,
-    fg: f32,
-    fb: f32,
-    channel: u64,
-) -> f32 {
-    let r1 = r0 + 1u64
-    let g1 = g0 + 1u64
-    let b1 = b0 + 1u64
-
-    let c000 = lut[clut_lut_index(r0, g0, b0, dim) + channel]
-    let c100 = lut[clut_lut_index(r1, g0, b0, dim) + channel]
-    let c010 = lut[clut_lut_index(r0, g1, b0, dim) + channel]
-    let c110 = lut[clut_lut_index(r1, g1, b0, dim) + channel]
-    let c001 = lut[clut_lut_index(r0, g0, b1, dim) + channel]
-    let c101 = lut[clut_lut_index(r1, g0, b1, dim) + channel]
-    let c011 = lut[clut_lut_index(r0, g1, b1, dim) + channel]
-    let c111 = lut[clut_lut_index(r1, g1, b1, dim) + channel]
-
-    let cr00 = clut_lerp(c000, c100, fr)
-    let cr10 = clut_lerp(c010, c110, fr)
-    let cr01 = clut_lerp(c001, c101, fr)
-    let cr11 = clut_lerp(c011, c111, fr)
-
-    let cg0 = clut_lerp(cr00, cr10, fg)
-    let cg1 = clut_lerp(cr01, cr11, fg)
-
-    clut_lerp(cg0, cg1, fb)
-}
-
-// ----------------------------------------------------------------------------
 // Kernel 1: RGBA8 3D LUT trilinear color grading.
 //
 // `lut_rgb_f32` holds `lut_dim^3` tightly packed RGB triples (3 floats each)
@@ -138,6 +87,9 @@ pub fn native_rsx_apply_3dlut_trilinear_rgba8(
     let inv_255 = 1.0f32 / 255.0f32
     let scale = (lut_dim - 1u32).to_f32()
     let max_lower = (lut_dim - 2u32).to_u64()
+    let stride_r = 3u64
+    let stride_g = dim * 3u64
+    let stride_b = dim * dim * 3u64
 
     let i: u64 = 0u64
     while i < count {
@@ -167,19 +119,78 @@ pub fn native_rsx_apply_3dlut_trilinear_rgba8(
         let fg = pg - g0.to_f32()
         let fb = pb - b0.to_f32()
 
-        let out_r = clut_unit_to_u8(clut_sample_trilinear(
-            lut_rgb_f32, dim, r0, g0, b0, fr, fg, fb, 0u64,
-        ))
-        let out_g = clut_unit_to_u8(clut_sample_trilinear(
-            lut_rgb_f32, dim, r0, g0, b0, fr, fg, fb, 1u64,
-        ))
-        let out_b = clut_unit_to_u8(clut_sample_trilinear(
-            lut_rgb_f32, dim, r0, g0, b0, fr, fg, fb, 2u64,
-        ))
+        let o000 = clut_lut_index(r0, g0, b0, dim)
+        let o100 = o000 + stride_r
+        let o010 = o000 + stride_g
+        let o110 = o010 + stride_r
+        let o001 = o000 + stride_b
+        let o101 = o001 + stride_r
+        let o011 = o001 + stride_g
+        let o111 = o011 + stride_r
 
-        dst_rgba[off] = out_r
-        dst_rgba[off + 1u64] = out_g
-        dst_rgba[off + 2u64] = out_b
+        let c000 = std.simd.f32x4.from_array([
+            lut_rgb_f32[o000], lut_rgb_f32[o000 + 1u64],
+            lut_rgb_f32[o000 + 2u64], 0.0f32,
+        ])
+        let c100 = std.simd.f32x4.from_array([
+            lut_rgb_f32[o100], lut_rgb_f32[o100 + 1u64],
+            lut_rgb_f32[o100 + 2u64], 0.0f32,
+        ])
+        let c010 = std.simd.f32x4.from_array([
+            lut_rgb_f32[o010], lut_rgb_f32[o010 + 1u64],
+            lut_rgb_f32[o010 + 2u64], 0.0f32,
+        ])
+        let c110 = std.simd.f32x4.from_array([
+            lut_rgb_f32[o110], lut_rgb_f32[o110 + 1u64],
+            lut_rgb_f32[o110 + 2u64], 0.0f32,
+        ])
+        let c001 = std.simd.f32x4.from_array([
+            lut_rgb_f32[o001], lut_rgb_f32[o001 + 1u64],
+            lut_rgb_f32[o001 + 2u64], 0.0f32,
+        ])
+        let c101 = std.simd.f32x4.from_array([
+            lut_rgb_f32[o101], lut_rgb_f32[o101 + 1u64],
+            lut_rgb_f32[o101 + 2u64], 0.0f32,
+        ])
+        let c011 = std.simd.f32x4.from_array([
+            lut_rgb_f32[o011], lut_rgb_f32[o011 + 1u64],
+            lut_rgb_f32[o011 + 2u64], 0.0f32,
+        ])
+        let c111 = std.simd.f32x4.from_array([
+            lut_rgb_f32[o111], lut_rgb_f32[o111 + 1u64],
+            lut_rgb_f32[o111 + 2u64], 0.0f32,
+        ])
+
+        let frv = std.simd.f32x4.splat(fr)
+        let fgv = std.simd.f32x4.splat(fg)
+        let fbv = std.simd.f32x4.splat(fb)
+
+        let cr00 = std.simd.f32x4.add(
+            c000, std.simd.f32x4.mul(std.simd.f32x4.sub(c100, c000), frv),
+        )
+        let cr10 = std.simd.f32x4.add(
+            c010, std.simd.f32x4.mul(std.simd.f32x4.sub(c110, c010), frv),
+        )
+        let cr01 = std.simd.f32x4.add(
+            c001, std.simd.f32x4.mul(std.simd.f32x4.sub(c101, c001), frv),
+        )
+        let cr11 = std.simd.f32x4.add(
+            c011, std.simd.f32x4.mul(std.simd.f32x4.sub(c111, c011), frv),
+        )
+        let cg0 = std.simd.f32x4.add(
+            cr00, std.simd.f32x4.mul(std.simd.f32x4.sub(cr10, cr00), fgv),
+        )
+        let cg1 = std.simd.f32x4.add(
+            cr01, std.simd.f32x4.mul(std.simd.f32x4.sub(cr11, cr01), fgv),
+        )
+        let outv = std.simd.f32x4.add(
+            cg0, std.simd.f32x4.mul(std.simd.f32x4.sub(cg1, cg0), fbv),
+        )
+        let outa = std.simd.f32x4.to_array(outv)
+
+        dst_rgba[off] = clut_unit_to_u8(outa[0])
+        dst_rgba[off + 1u64] = clut_unit_to_u8(outa[1])
+        dst_rgba[off + 2u64] = clut_unit_to_u8(outa[2])
         dst_rgba[off + 3u64] = alpha
         i += 1u64
     }
@@ -217,7 +228,69 @@ pub fn native_rsx_rec709_to_rec2020_batch(
         return -1i32
     }
 
+    let rr = std.simd.f32x4.splat(0.6274040f32)
+    let rg = std.simd.f32x4.splat(0.3292820f32)
+    let rb = std.simd.f32x4.splat(0.0433136f32)
+    let gr = std.simd.f32x4.splat(0.0690970f32)
+    let gg = std.simd.f32x4.splat(0.9195400f32)
+    let gb = std.simd.f32x4.splat(0.0113612f32)
+    let br = std.simd.f32x4.splat(0.0163916f32)
+    let bg = std.simd.f32x4.splat(0.0880132f32)
+    let bb = std.simd.f32x4.splat(0.8955950f32)
+
     let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let off = i * 3u64
+        let r = std.simd.f32x4.from_array([
+            src_rgb[off], src_rgb[off + 3u64], src_rgb[off + 6u64],
+            src_rgb[off + 9u64],
+        ])
+        let g = std.simd.f32x4.from_array([
+            src_rgb[off + 1u64], src_rgb[off + 4u64], src_rgb[off + 7u64],
+            src_rgb[off + 10u64],
+        ])
+        let b = std.simd.f32x4.from_array([
+            src_rgb[off + 2u64], src_rgb[off + 5u64], src_rgb[off + 8u64],
+            src_rgb[off + 11u64],
+        ])
+        let out_r = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(rr, r),
+                std.simd.f32x4.mul(rg, g),
+            ),
+            std.simd.f32x4.mul(rb, b),
+        )
+        let out_g = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(gr, r),
+                std.simd.f32x4.mul(gg, g),
+            ),
+            std.simd.f32x4.mul(gb, b),
+        )
+        let out_b = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(br, r),
+                std.simd.f32x4.mul(bg, g),
+            ),
+            std.simd.f32x4.mul(bb, b),
+        )
+        let ra = std.simd.f32x4.to_array(out_r)
+        let ga = std.simd.f32x4.to_array(out_g)
+        let ba = std.simd.f32x4.to_array(out_b)
+        dst_rgb[off] = ra[0]
+        dst_rgb[off + 1u64] = ga[0]
+        dst_rgb[off + 2u64] = ba[0]
+        dst_rgb[off + 3u64] = ra[1]
+        dst_rgb[off + 4u64] = ga[1]
+        dst_rgb[off + 5u64] = ba[1]
+        dst_rgb[off + 6u64] = ra[2]
+        dst_rgb[off + 7u64] = ga[2]
+        dst_rgb[off + 8u64] = ba[2]
+        dst_rgb[off + 9u64] = ra[3]
+        dst_rgb[off + 10u64] = ga[3]
+        dst_rgb[off + 11u64] = ba[3]
+        i += 4u64
+    }
     while i < count {
         let off = i * 3u64
         let r = src_rgb[off]

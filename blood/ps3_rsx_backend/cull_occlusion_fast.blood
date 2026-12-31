@@ -163,11 +163,31 @@ pub fn native_rsx_occ_raster_rect_min_z(
     let ux1 = cx1.to_u64()
     let uy0 = cy0.to_u64()
     let uy1 = cy1.to_u64()
+    let zvec = std.simd.f32x4.splat(occluder_max_z)
     let updated: u64 = 0u64
     let y: u64 = uy0
     while y < uy1 {
         let row = y * w
         let x: u64 = ux0
+        while x + 4u64 <= ux1 {
+            let oldv = std.simd.f32x4.load_slice(depth_buf, row + x)
+            let mask = std.simd.boolx4.bitmask(oldv > zvec)
+            if mask == 0xFu32 {
+                std.simd.f32x4.store_slice(zvec, mut depth_buf, row + x)
+                updated += 4u64
+            } else if mask != 0u32 {
+                let olda = std.simd.f32x4.to_array(oldv)
+                let j: u64 = 0u64
+                while j < 4u64 {
+                    if olda[j] > occluder_max_z {
+                        depth_buf[row + x + j] = occluder_max_z
+                        updated += 1u64
+                    }
+                    j += 1u64
+                }
+            }
+            x += 4u64
+        }
         while x < ux1 {
             let p = row + x
             let old = depth_buf[p]
@@ -244,6 +264,11 @@ pub fn native_rsx_occ_project_aabb_ndc(
     let max_wy = aabb6[4]
     let max_wz = aabb6[5]
 
+    let col0 = std.simd.f32x4.load_slice(mvp16, 0u64)
+    let col1 = std.simd.f32x4.load_slice(mvp16, 4u64)
+    let col2 = std.simd.f32x4.load_slice(mvp16, 8u64)
+    let col3 = std.simd.f32x4.load_slice(mvp16, 12u64)
+
     let min_nx = std.f32.MAX
     let max_nx = std.f32.MIN
     let min_ny = std.f32.MAX
@@ -257,15 +282,21 @@ pub fn native_rsx_occ_project_aabb_ndc(
         let wy = if (c & 2u64) != 0u64 { max_wy } else { min_wy }
         let wz = if (c & 4u64) != 0u64 { max_wz } else { min_wz }
 
-        let clip_x =
-            ((mvp16[0] * wx + mvp16[4] * wy) + mvp16[8] * wz) + mvp16[12]
-        let clip_y =
-            ((mvp16[1] * wx + mvp16[5] * wy) + mvp16[9] * wz) + mvp16[13]
-        let clip_z =
-            ((mvp16[2] * wx + mvp16[6] * wy) + mvp16[10] * wz) + mvp16[14]
-        let clip_w =
-            ((mvp16[3] * wx + mvp16[7] * wy) + mvp16[11] * wz) + mvp16[15]
-
+        let vwx = std.simd.f32x4.splat(wx)
+        let vwy = std.simd.f32x4.splat(wy)
+        let vwz = std.simd.f32x4.splat(wz)
+        let clip = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(col0, vwx),
+                    std.simd.f32x4.mul(col1, vwy),
+                ),
+                std.simd.f32x4.mul(col2, vwz),
+            ),
+            col3,
+        )
+        let clip_lanes = std.simd.f32x4.to_array(clip)
+        let clip_w = clip_lanes[3]
         if !(clip_w > 1e-5f32) {
             out_rect_z[0] = 0.0f32
             out_rect_z[1] = 0.0f32
@@ -275,9 +306,12 @@ pub fn native_rsx_occ_project_aabb_ndc(
             return 2i32
         }
 
-        let ndc_x = clip_x / clip_w
-        let ndc_y = clip_y / clip_w
-        let ndc_z = clip_z / clip_w
+        let vw = std.simd.f32x4.splat(clip_w)
+        let ndc = std.simd.f32x4.div(clip, vw)
+        let ndc_lanes = std.simd.f32x4.to_array(ndc)
+        let ndc_x = ndc_lanes[0]
+        let ndc_y = ndc_lanes[1]
+        let ndc_z = ndc_lanes[2]
         if !std.f32.is_finite(ndc_x) || !std.f32.is_finite(ndc_y) ||
             !std.f32.is_finite(ndc_z) {
             return -1i32
@@ -342,10 +376,18 @@ priv fn occ_scan_rect_visible(
     iy1: u64,
     obj_min_z: f32,
 ) -> bool {
+    let zvec = std.simd.f32x4.splat(obj_min_z)
     let y: u64 = iy0
     while y < iy1 {
         let row = y * w
         let x: u64 = ix0
+        while x + 4u64 <= ix1 {
+            let depths = std.simd.f32x4.load_slice(depth_buf, row + x)
+            if std.simd.boolx4.bitmask(depths < zvec) != 0xFu32 {
+                return true
+            }
+            x += 4u64
+        }
         while x < ix1 {
             if !(depth_buf[row + x] < obj_min_z) {
                 return true

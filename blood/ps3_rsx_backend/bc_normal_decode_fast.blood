@@ -118,12 +118,33 @@ priv fn bc_norm_bc4_block_core(
     let hi = std.bytes.load_u16_le(block, block_off + 6u64).to_u64()
     let bits = lo | (hi << 32u64)
     let pal = bc_norm_alpha_palette(a0, a1)
-    let i: u64 = 0u64
-    while i < 16u64 {
-        let idx = (bits >> (i * 3u64)) & 7u64
-        out_r8[out_off + i] = pal[idx]
-        i += 1u64
-    }
+    let pal16 = std.simd.u8x16.from_array([
+        pal[0], pal[1], pal[2], pal[3], pal[4], pal[5], pal[6], pal[7],
+        pal[0], pal[1], pal[2], pal[3], pal[4], pal[5], pal[6], pal[7],
+    ])
+    let idxv = std.simd.u8x16.from_array([
+        (bits & 7u64).to_u8(),
+        ((bits >> 3u64) & 7u64).to_u8(),
+        ((bits >> 6u64) & 7u64).to_u8(),
+        ((bits >> 9u64) & 7u64).to_u8(),
+        ((bits >> 12u64) & 7u64).to_u8(),
+        ((bits >> 15u64) & 7u64).to_u8(),
+        ((bits >> 18u64) & 7u64).to_u8(),
+        ((bits >> 21u64) & 7u64).to_u8(),
+        ((bits >> 24u64) & 7u64).to_u8(),
+        ((bits >> 27u64) & 7u64).to_u8(),
+        ((bits >> 30u64) & 7u64).to_u8(),
+        ((bits >> 33u64) & 7u64).to_u8(),
+        ((bits >> 36u64) & 7u64).to_u8(),
+        ((bits >> 39u64) & 7u64).to_u8(),
+        ((bits >> 42u64) & 7u64).to_u8(),
+        ((bits >> 45u64) & 7u64).to_u8(),
+    ])
+    std.simd.u8x16.store(
+        std.simd.u8x16.swizzle(pal16, idxv),
+        mut out_r8,
+        out_off,
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -140,31 +161,25 @@ priv fn bc_norm_bc2_block_core(block: [u8], mut out_rgba: [u8]) {
     let cpal = bc_norm_color_palette_4(c0, c1)
     let i: u64 = 0u64
     while i < 16u64 {
-        let a4 = ((alpha_bits >> (i * 4u64)) & 0xFu64).to_u32()
-        let a8 = (a4 << 4u32) | a4
-        let ci = ((color_bits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
-        let px = cpal[ci] | (a8 << 24u32)
-        std.bytes.store_u32_le_slice(mut out_rgba, i * 4u64, px)
-        i += 1u64
+        let a4_0 = ((alpha_bits >> (i * 4u64)) & 0xFu64).to_u32()
+        let a4_1 = ((alpha_bits >> ((i + 1u64) * 4u64)) & 0xFu64).to_u32()
+        let a4_2 = ((alpha_bits >> ((i + 2u64) * 4u64)) & 0xFu64).to_u32()
+        let a4_3 = ((alpha_bits >> ((i + 3u64) * 4u64)) & 0xFu64).to_u32()
+        let ci0 = ((color_bits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
+        let ci1 = ((color_bits >> ((i.to_u32() + 1u32) * 2u32)) & 3u32).to_u64()
+        let ci2 = ((color_bits >> ((i.to_u32() + 2u32) * 2u32)) & 3u32).to_u64()
+        let ci3 = ((color_bits >> ((i.to_u32() + 3u32) * 2u32)) & 3u32).to_u64()
+        let px0 = cpal[ci0] | (((a4_0 << 4u32) | a4_0) << 24u32)
+        let px1 = cpal[ci1] | (((a4_1 << 4u32) | a4_1) << 24u32)
+        let px2 = cpal[ci2] | (((a4_2 << 4u32) | a4_2) << 24u32)
+        let px3 = cpal[ci3] | (((a4_3 << 4u32) | a4_3) << 24u32)
+        std.simd.u32x4.store(
+            std.simd.u32x4.from_array([px0, px1, px2, px3]),
+            mut out_rgba,
+            i * 4u64,
+        )
+        i += 4u64
     }
-}
-
-// ----------------------------------------------------------------------------
-// Reconstruct the tangent-space Z byte from decoded BC5 X/Y texels.
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn bc_norm_reconstruct_z8(x: u32, y: u32) -> u8 {
-    let nx = (x.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
-    let ny = (y.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
-    let nz2 = 1.0f32 - nx * nx - ny * ny
-    let nz = std.f32.sqrt(std.f32.max(0.0f32, nz2))
-    let zf = std.f32.clamp(
-        std.f32.round((nz * 0.5f32 + 0.5f32) * 255.0f32),
-        0.0f32,
-        255.0f32,
-    )
-    zf.to_u32().to_u8()
 }
 
 // ----------------------------------------------------------------------------
@@ -184,14 +199,70 @@ priv fn bc_norm_bc5_block_core(
     let ys: [u8; 16] = [0u8; 16]
     bc_norm_bc4_block_core(block, block_off, mut xs, 0u64)
     bc_norm_bc4_block_core(block, block_off + 8u64, mut ys, 0u64)
-    let i: u64 = 0u64
-    while i < 16u64 {
-        let x = xs[i].to_u32()
-        let y = ys[i].to_u32()
-        let z8 = bc_norm_reconstruct_z8(x, y)
-        let px = x | (y << 8u32) | (z8.to_u32() << 16u32) | 0xFF000000u32
-        std.bytes.store_u32_le_slice(mut out_rgba, out_off + i * 4u64, px)
-        i += 1u64
+    let xa = std.simd.u8x16.to_array(std.simd.u8x16.load(xs, 0u64))
+    let ya = std.simd.u8x16.to_array(std.simd.u8x16.load(ys, 0u64))
+    let c255 = std.simd.f32x4.splat(255.0f32)
+    let c2 = std.simd.f32x4.splat(2.0f32)
+    let c1 = std.simd.f32x4.splat(1.0f32)
+    let c05 = std.simd.f32x4.splat(0.5f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let g: u64 = 0u64
+    while g < 16u64 {
+        let xf = std.simd.f32x4.from_array([
+            xa[g].to_f32(), xa[g + 1u64].to_f32(),
+            xa[g + 2u64].to_f32(), xa[g + 3u64].to_f32(),
+        ])
+        let yf = std.simd.f32x4.from_array([
+            ya[g].to_f32(), ya[g + 1u64].to_f32(),
+            ya[g + 2u64].to_f32(), ya[g + 3u64].to_f32(),
+        ])
+        let nx = std.simd.f32x4.sub(
+            std.simd.f32x4.mul(std.simd.f32x4.div(xf, c255), c2),
+            c1,
+        )
+        let ny = std.simd.f32x4.sub(
+            std.simd.f32x4.mul(std.simd.f32x4.div(yf, c255), c2),
+            c1,
+        )
+        let nz2 = std.simd.f32x4.sub(
+            std.simd.f32x4.sub(c1, std.simd.f32x4.mul(nx, nx)),
+            std.simd.f32x4.mul(ny, ny),
+        )
+        let nz = std.simd.f32x4.sqrt(std.simd.f32x4.max(zero, nz2))
+        let zscaled = std.simd.f32x4.mul(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(nz, c05),
+                c05,
+            ),
+            c255,
+        )
+        let zsa = std.simd.f32x4.to_array(zscaled)
+        let z0 = std.f32.clamp(
+            std.f32.round(zsa[0]), 0.0f32, 255.0f32,
+        ).to_u32()
+        let z1 = std.f32.clamp(
+            std.f32.round(zsa[1]), 0.0f32, 255.0f32,
+        ).to_u32()
+        let z2 = std.f32.clamp(
+            std.f32.round(zsa[2]), 0.0f32, 255.0f32,
+        ).to_u32()
+        let z3 = std.f32.clamp(
+            std.f32.round(zsa[3]), 0.0f32, 255.0f32,
+        ).to_u32()
+        let p0 = xa[g].to_u32() | (ya[g].to_u32() << 8u32) |
+            (z0 << 16u32) | 0xFF000000u32
+        let p1 = xa[g + 1u64].to_u32() | (ya[g + 1u64].to_u32() << 8u32) |
+            (z1 << 16u32) | 0xFF000000u32
+        let p2 = xa[g + 2u64].to_u32() | (ya[g + 2u64].to_u32() << 8u32) |
+            (z2 << 16u32) | 0xFF000000u32
+        let p3 = xa[g + 3u64].to_u32() | (ya[g + 3u64].to_u32() << 8u32) |
+            (z3 << 16u32) | 0xFF000000u32
+        std.simd.u32x4.store(
+            std.simd.u32x4.from_array([p0, p1, p2, p3]),
+            mut out_rgba,
+            out_off + g * 4u64,
+        )
+        g += 4u64
     }
 }
 
@@ -305,10 +376,11 @@ priv fn bc_norm_blit_clipped(
         let srow = py.to_u64() * 16u64
         let drow = dst_off + py.to_u64() * dst_pitch
         if cols == 4u32 {
-            let lo = std.bytes.load_u64_le(px, srow)
-            let hi = std.bytes.load_u64_le(px, srow + 8u64)
-            std.bytes.store_u64_le_slice(mut dst_rgba, drow, lo)
-            std.bytes.store_u64_le_slice(mut dst_rgba, drow + 8u64, hi)
+            std.simd.u8x16.store(
+                std.simd.u8x16.load(px, srow),
+                mut dst_rgba,
+                drow,
+            )
         } else {
             let x: u32 = 0u32
             while x < cols {

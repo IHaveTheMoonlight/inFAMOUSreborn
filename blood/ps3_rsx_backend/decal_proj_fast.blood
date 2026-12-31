@@ -72,8 +72,93 @@ pub fn native_rsx_obb_project_uv_batch(
         return 0i32
     }
 
+    let vm00 = std.simd.f32x4.splat(m00)
+    let vm01 = std.simd.f32x4.splat(m01)
+    let vm02 = std.simd.f32x4.splat(m02)
+    let vtx = std.simd.f32x4.splat(tx)
+    let vm10 = std.simd.f32x4.splat(m10)
+    let vm11 = std.simd.f32x4.splat(m11)
+    let vm12 = std.simd.f32x4.splat(m12)
+    let vty = std.simd.f32x4.splat(ty)
+    let vm20 = std.simd.f32x4.splat(m20)
+    let vm21 = std.simd.f32x4.splat(m21)
+    let vm22 = std.simd.f32x4.splat(m22)
+    let vtz = std.simd.f32x4.splat(tz)
+    let halfv = std.simd.f32x4.splat(0.5f32)
+    let half_up = std.simd.f32x4.splat(0.5f32)
+
     let inside_count: u64 = 0u64
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 3u64
+        let xv = std.simd.f32x4.from_array([
+            pts3[off], pts3[off + 3u64], pts3[off + 6u64], pts3[off + 9u64],
+        ])
+        let yv = std.simd.f32x4.from_array([
+            pts3[off + 1u64], pts3[off + 4u64], pts3[off + 7u64],
+            pts3[off + 10u64],
+        ])
+        let zv = std.simd.f32x4.from_array([
+            pts3[off + 2u64], pts3[off + 5u64], pts3[off + 8u64],
+            pts3[off + 11u64],
+        ])
+        let lx = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(vm00, xv),
+                    std.simd.f32x4.mul(vm01, yv),
+                ),
+                std.simd.f32x4.mul(vm02, zv),
+            ),
+            vtx,
+        )
+        let ly = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(vm10, xv),
+                    std.simd.f32x4.mul(vm11, yv),
+                ),
+                std.simd.f32x4.mul(vm12, zv),
+            ),
+            vty,
+        )
+        let lz = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(vm20, xv),
+                    std.simd.f32x4.mul(vm21, yv),
+                ),
+                std.simd.f32x4.mul(vm22, zv),
+            ),
+            vtz,
+        )
+        let inside_mask = std.simd.boolx4.bitmask(
+            (std.simd.f32x4.abs(lx) <= halfv) &
+            (std.simd.f32x4.abs(ly) <= halfv) &
+            (std.simd.f32x4.abs(lz) <= halfv),
+        )
+        out_inside[i] = (inside_mask & 1u32).to_u8()
+        out_inside[i + 1u64] = ((inside_mask >> 1u32) & 1u32).to_u8()
+        out_inside[i + 2u64] = ((inside_mask >> 2u32) & 1u32).to_u8()
+        out_inside[i + 3u64] = ((inside_mask >> 3u32) & 1u32).to_u8()
+        inside_count += std.u32.popcount(inside_mask).to_u64()
+        let lya = std.simd.f32x4.to_array(
+            std.simd.f32x4.add(ly, half_up),
+        )
+        let lxa_out = std.simd.f32x4.to_array(
+            std.simd.f32x4.add(lx, half_up),
+        )
+        let uv_off = i * 2u64
+        out_uv2[uv_off] = lxa_out[0]
+        out_uv2[uv_off + 1u64] = lya[0]
+        out_uv2[uv_off + 2u64] = lxa_out[1]
+        out_uv2[uv_off + 3u64] = lya[1]
+        out_uv2[uv_off + 4u64] = lxa_out[2]
+        out_uv2[uv_off + 5u64] = lya[2]
+        out_uv2[uv_off + 6u64] = lxa_out[3]
+        out_uv2[uv_off + 7u64] = lya[3]
+        i += 4u64
+    }
     while i < n {
         let off = i * 3u64
         let x = pts3[off]
@@ -231,6 +316,11 @@ pub fn native_rsx_clip_poly_plane_3d(
 
     let total_floats = out_n * 3u64
     let k: u64 = 0u64
+    while k + 4u64 <= total_floats {
+        let v = std.simd.f32x4.load_slice(buf, k)
+        std.simd.f32x4.store_slice(v, mut out_pts3, k)
+        k += 4u64
+    }
     while k < total_floats {
         out_pts3[k] = buf[k]
         k += 1u64
@@ -288,7 +378,48 @@ pub fn native_rsx_decal_angle_fade_batch(
     }
 
     let denom = cos_inner - cos_outer
+    let infv = std.simd.f32x4.splat(std.f32.INFINITY)
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let outer_v = std.simd.f32x4.splat(cos_outer)
+    let denom_v = std.simd.f32x4.splat(denom)
+    let dnx_v = std.simd.f32x4.splat(dn_x)
+    let dny_v = std.simd.f32x4.splat(dn_y)
+    let dnz_v = std.simd.f32x4.splat(dn_z)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 3u64
+        let sx = std.simd.f32x4.from_array([
+            surf_n3[off], surf_n3[off + 3u64], surf_n3[off + 6u64],
+            surf_n3[off + 9u64],
+        ])
+        let sy = std.simd.f32x4.from_array([
+            surf_n3[off + 1u64], surf_n3[off + 4u64], surf_n3[off + 7u64],
+            surf_n3[off + 10u64],
+        ])
+        let sz = std.simd.f32x4.from_array([
+            surf_n3[off + 2u64], surf_n3[off + 5u64], surf_n3[off + 8u64],
+            surf_n3[off + 11u64],
+        ])
+        let finite_mask = (std.simd.f32x4.abs(sx) < infv) &
+            (std.simd.f32x4.abs(sy) < infv) &
+            (std.simd.f32x4.abs(sz) < infv)
+        let d = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(sx, dnx_v),
+                std.simd.f32x4.mul(sy, dny_v),
+            ),
+            std.simd.f32x4.mul(sz, dnz_v),
+        )
+        let raw = std.simd.f32x4.div(
+            std.simd.f32x4.sub(d, outer_v),
+            denom_v,
+        )
+        let safe = std.simd.f32x4.select(raw != raw, zero_v, raw)
+        let clamped = std.simd.f32x4.clamp(safe, 0.0f32, 1.0f32)
+        let fade = std.simd.f32x4.select(finite_mask, clamped, zero_v)
+        std.simd.f32x4.store_slice(fade, mut out_fade, i)
+        i += 4u64
+    }
     while i < n {
         let off = i * 3u64
         let sx = surf_n3[off]

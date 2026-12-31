@@ -111,6 +111,36 @@ SPU__VI(rotmhi, int, _mm_srl_epi16(A, _mm_cvtsi32_si128((0 - imm) & 0x1F)))
 SPU__VI(rotmahi,int, _mm_sra_epi16(A, _mm_cvtsi32_si128((0 - imm) & 0x1F)))
 SPU__VI(roti,   int, _mm_or_si128(_mm_sll_epi32(A, _mm_cvtsi32_si128(imm & 31)), _mm_srl_epi32(A, _mm_cvtsi32_si128(32 - (imm & 31)))))
 SPU__VI(rothi,  int, _mm_or_si128(_mm_sll_epi16(A, _mm_cvtsi32_si128(imm & 15)), _mm_srl_epi16(A, _mm_cvtsi32_si128(16 - (imm & 15)))))
+/* Variable halfword shifts/rotates and rotate-and-mask (whole-register forms). */
+static inline __attribute__((always_inline)) u128 spu__v_shlh(u128 a_, u128 b_) {
+    const __m128i A = spu__vi(a_), B = spu__vi(b_);
+    return spu__vo(_mm_mullo_epi16(A, spu__pow2_h16(_mm_and_si128(B, _mm_set1_epi16(0x1F)))));
+}
+static inline __attribute__((always_inline)) u128 spu__v_roth(u128 a_, u128 b_) {
+    const __m128i A = spu__vi(a_), B = spu__vi(b_);
+    const __m128i p = spu__pow2_h16(_mm_and_si128(B, _mm_set1_epi16(0x0F)));
+    return spu__vo(_mm_or_si128(_mm_mullo_epi16(A, p), _mm_mulhi_epu16(A, p)));
+}
+static inline __attribute__((always_inline)) u128 spu__v_rothm(u128 a_, u128 b_) {
+    const __m128i A = spu__vi(a_), B = spu__vi(b_);
+    const __m128i sh = _mm_and_si128(_mm_sub_epi16(_mm_setzero_si128(), B), _mm_set1_epi16(0x1F));
+    const __m128i p = spu__pow2_h16(_mm_sub_epi16(_mm_set1_epi16(16), sh));
+    __m128i r = _mm_mulhi_epu16(A, p);
+    const __m128i z = _mm_cmpeq_epi16(sh, _mm_setzero_si128());
+    return spu__vo(_mm_blendv_epi8(r, A, z));
+}
+static inline __attribute__((always_inline)) u128 spu__v_rothma(u128 a_, u128 b_) {
+    const __m128i A = spu__vi(a_), B = spu__vi(b_);
+    const __m128i sh = _mm_and_si128(_mm_sub_epi16(_mm_setzero_si128(), B), _mm_set1_epi16(0x1F));
+    const __m128i p = spu__pow2_h16(_mm_sub_epi16(_mm_set1_epi16(16), sh));
+    const __m128i sgn = _mm_srai_epi16(A, 15);
+    __m128i r = _mm_sub_epi16(_mm_mulhi_epu16(A, p), _mm_and_si128(sgn, p));
+    const __m128i gt = _mm_cmpgt_epi16(sh, _mm_set1_epi16(15));
+    const __m128i z = _mm_cmpeq_epi16(sh, _mm_setzero_si128());
+    r = _mm_blendv_epi8(r, sgn, gt);
+    r = _mm_blendv_epi8(r, A, z);
+    return spu__vo(r);
+}
 #if defined(__AVX2__)
 /* per-lane counts: vpsllv/vpsrlv give 0 and vpsrav the sign for counts >= 32, as the reference */
 SPU__V2(shl,  _mm_sllv_epi32(A, _mm_and_si128(B, _mm_set1_epi32(0x3F))))
@@ -118,11 +148,33 @@ SPU__V2(rotm, _mm_srlv_epi32(A, _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(),
 SPU__V2(rotma,_mm_srav_epi32(A, _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), B), _mm_set1_epi32(0x3F))))
 SPU__V2(rot,  _mm_or_si128(_mm_sllv_epi32(A, _mm_and_si128(B, _mm_set1_epi32(31))),
                            _mm_srlv_epi32(A, _mm_sub_epi32(_mm_set1_epi32(32), _mm_and_si128(B, _mm_set1_epi32(31))))))
+#else
+/* SSE4.1 (no per-lane shift): same whole-register SSSE3 lowering as the reference,
+ * kept in-register for rc u128 locals. */
+static inline __attribute__((always_inline)) u128 spu__v_shl(u128 a_, u128 b_) {
+    return spu__vo(spu__vshl32_sse(spu__vi(a_), spu__vi(b_)));
+}
+static inline __attribute__((always_inline)) u128 spu__v_rotm(u128 a_, u128 b_) {
+    const __m128i A = spu__vi(a_), B = spu__vi(b_);
+    const __m128i n = _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), B), _mm_set1_epi32(0x3F));
+    return spu__vo(spu__vshr32_sse(A, n));
+}
+static inline __attribute__((always_inline)) u128 spu__v_rotma(u128 a_, u128 b_) {
+    const __m128i A = spu__vi(a_), B = spu__vi(b_);
+    const __m128i n = _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), B), _mm_set1_epi32(0x3F));
+    return spu__vo(spu__vsra32_sse(A, n));
+}
+static inline __attribute__((always_inline)) u128 spu__v_rot(u128 a_, u128 b_) {
+    const __m128i A = spu__vi(a_), B = spu__vi(b_);
+    const __m128i s = _mm_and_si128(B, _mm_set1_epi32(31));
+    const __m128i c = _mm_sub_epi32(_mm_set1_epi32(32), s);
+    return spu__vo(_mm_or_si128(spu__vshl32_sse(A, s), spu__vshr32_sse(A, c)));
+}
+#endif
 #define spu_shl   spu__v_shl
 #define spu_rotm  spu__v_rotm
 #define spu_rotma spu__v_rotma
 #define spu_rot   spu__v_rot
-#endif
 
 /* sign extension */
 SPU__V1(xsbh, _mm_srai_epi16(_mm_slli_epi16(A, 8), 8))
@@ -460,6 +512,10 @@ static inline __attribute__((always_inline)) u128 spu__v_splat_w3(u128 a_) { ret
 #define spu_rotmahi spu__v_rotmahi
 #define spu_roti   spu__v_roti
 #define spu_rothi  spu__v_rothi
+#define spu_shlh   spu__v_shlh
+#define spu_roth   spu__v_roth
+#define spu_rothm  spu__v_rothm
+#define spu_rothma spu__v_rothma
 #define spu_xsbh   spu__v_xsbh
 #define spu_xshw   spu__v_xshw
 #define spu_mpy    spu__v_mpy

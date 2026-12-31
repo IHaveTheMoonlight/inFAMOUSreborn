@@ -11,6 +11,9 @@
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
 #include <stdio.h>
 #include <string.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#  include <intrin.h>
+#endif
 
 /* Internal state */
 
@@ -22,7 +25,6 @@ typedef struct {
      * immediately, so the remembered IDs are always the contiguous range
      * [completedMaxId - completedCount + 1, completedMaxId]. */
     _Alignas(64) u32 maxJobs;
-    u32 jobCount;       /* number of pending (not-yet-completed) jobs */
     u32 nextJobId;
     u32 completedCount; /* retained completion window size (0..MAX_JOBS) */
     u32 completedMaxId; /* highest job ID completed */
@@ -57,7 +59,7 @@ static inline int jq_is_completed(const JqState* q, CellSpursJobId id)
 }
 
 /* Record a job as completed. Callers mark jobs complete immediately, so the
- * pending jobCount stays zero (the queue is only full for maxJobs == 0). */
+ * pending count stays zero (the queue is only full for maxJobs == 0). */
 static inline void jq_mark_completed(JqState* q, CellSpursJobId id)
 {
     /* Saturating increment to MAX_JOBS, branchless. */
@@ -77,16 +79,26 @@ static PPU_MEM_NOINLINE void jq_trace_destroy(u32 slot)
     printf("[cellSpursJq] DestroyJobQueue(%u)\n", slot);
 }
 
+static inline int jq_ctz32(u32 v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(v);
+#elif defined(_MSC_VER)
+    unsigned long idx;
+    _BitScanForward(&idx, v);
+    return (int)idx;
+#else
+    int n = 0;
+    while ((v & 1u) == 0u) { v >>= 1; n++; }
+    return n;
+#endif
+}
+
 static int jq_alloc(void)
 {
     u32 free_mask = ~s_queues_used & ((1u << CELL_SPURS_JQ_MAX_QUEUES) - 1u);
     if (PPU_MEM_UNLIKELY(free_mask == 0u)) return -1;
-    int slot = 0;
-    while ((free_mask & 1u) == 0u) {
-        free_mask >>= 1;
-        slot++;
-    }
-    return slot;
+    return jq_ctz32(free_mask);
 }
 
 /* API */
@@ -153,6 +165,15 @@ s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
     return CELL_OK;
 }
 
+/* Rare id-store path: a hook/reservation/coherence gate is active. Finish the
+ * whole push here and tail-return so the common path needs no stack frame. */
+static PPU_MEM_NOINLINE s32 jq_push_id_slow(JqState* q, u32 id_ea, CellSpursJobId jobId)
+{
+    vm_write32(id_ea, jobId);
+    jq_mark_completed(q, jobId);
+    return CELL_OK;
+}
+
 /* Host-pointer core. cellSpursJobQueuePort2PushSync reads the queue id out of
  * the port into a LOCAL and pushes with its address, so it cannot go through
  * the entry point -- that translates its argument as a guest EA and would
@@ -167,12 +188,21 @@ static inline s32 jq_push_host(const u32* jq, const void* job,
     if (PPU_MEM_UNLIKELY(!q))
         return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
-    if (PPU_MEM_UNLIKELY(q->jobCount >= q->maxJobs))
+    /* Pending count is always zero (the job completes immediately); a queue
+     * with maxJobs == 0 is the only full case. */
+    if (PPU_MEM_UNLIKELY(q->maxJobs == 0u))
         return (s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL;
 
     u32 jobId = q->nextJobId++;
 
-    if (id_ea) vm_write32((u32)(uintptr_t)id_ea, jobId);
+    if (id_ea) {
+        u32 ea = (u32)(uintptr_t)id_ea;
+        if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                             ppu_mem_coh_maybe_(ea)))
+            return jq_push_id_slow(q, ea, jobId);
+        uint32_t raw = ps3_bswap32(jobId);
+        memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+    }
 
     /*
      * Job is immediately "complete" since we don't execute SPU code,
@@ -264,7 +294,7 @@ s32 cellSpursJobQueueGetCount(CellSpursJobQueue* jq, u32* count)
     const JqState* q = jq_lookup_host(jq);
     if (PPU_MEM_UNLIKELY(!q)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
-    vm_write32((u32)(uintptr_t)count, q->jobCount);
+    vm_write32((u32)(uintptr_t)count, 0u);
     return CELL_OK;
 }
 

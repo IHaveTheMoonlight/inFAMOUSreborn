@@ -17,20 +17,20 @@
 #  include <intrin.h>
 #endif
 
-/* Count leading zero bits of a non-zero 32-bit value. Task bit (n % 32) lives
- * at bit (31 - n % 32) of its big-endian bitset word, so the leading-zero
- * count is directly the bit offset of the first matching task in the word. */
-static inline int pm_clz32(uint32_t v)
+/* Count leading zero bits of a non-zero 64-bit value. Task bit n lives at
+ * bit (63 - n) of its big-endian 64-bit half-bitset, so the leading-zero
+ * count is directly the task offset of the first matching task. */
+static inline int pm_clz64(uint64_t v)
 {
 #if defined(__GNUC__) || defined(__clang__)
-    return __builtin_clz(v);
+    return __builtin_clzll(v);
 #elif defined(_MSC_VER)
     unsigned long idx;
-    _BitScanReverse(&idx, v);
-    return 31 - (int)idx;
+    _BitScanReverse64(&idx, v);
+    return 63 - (int)idx;
 #else
     int n = 0;
-    while ((v & 0x80000000u) == 0u) { v <<= 1; n++; }
+    while ((v & 0x8000000000000000ull) == 0ull) { v <<= 1; n++; }
     return n;
 #endif
 }
@@ -69,56 +69,117 @@ static inline void pm_store_be64(uint8_t* p, uint64_t v)
  * round-robin from (last_scheduled_task + 1). Returns the taskId (0..127) or -1 if none
  * is runnable. (The wkl_flag_wait_task exclusion is a refinement we add when needed.)
  *
- * Works a whole 32-task bitset word at a time: at most 8 guest reads instead
- * of up to 256 bit tests, with the same MSB-first round-robin order. */
+ * Works two 64-bit big-endian half-bitsets at a time: each 64-bit load packs
+ * two adjacent 32-bit bitset words, so a full scan takes at most four guest
+ * loads and the same MSB-first round-robin order, with no loop overhead. */
 int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
 {
     const uint8_t* const ready   = vm_ptr8(taskset_ea + CSTS_READY);
     const uint8_t* const running = vm_ptr8(taskset_ea + CSTS_RUNNING);
     const uint32_t start      = (last_scheduled_task + 1u) & 127u;
-    const uint32_t start_w    = start >> 5;
-    const uint32_t start_b    = start & 31u;
-    const uint32_t start_off  = start_w << 2;
-    /* Bits at offsets start_b..31 of the starting word (MSB-first). */
-    const uint32_t head_mask  = 0xFFFFFFFFu >> start_b;
-    uint32_t rdy0             = pm_load_be32(ready + start_off);
-    uint32_t run0             = 0;
-    int have_run0             = 0;
 
-    /* Starting word: check offsets start_b..31. Only fetch the running word
-     * when the starting word actually has ready bits in the scanned half. */
-    if (rdy0 & head_mask) {
-        run0 = pm_load_be32(running + start_off);
-        have_run0 = 1;
-        uint32_t c = rdy0 & ~run0 & head_mask;
-        if (c != 0u)
-            return (int)((start_w << 5) | (uint32_t)pm_clz32(c));
+    if (start < 64u) {
+        /* First half: tasks start..63 (MSB-first), then 64..127, then wrap. */
+        const uint64_t head_mask = ~0ull >> start;
+        const uint64_t rdy0      = pm_load_be64(ready);
+        uint64_t run0            = 0;
+        int have_run0            = 0;
+        if (rdy0 & head_mask) {
+            run0 = pm_load_be64(running);
+            have_run0 = 1;
+            uint64_t c = rdy0 & ~run0 & head_mask;
+            if (c != 0ull)
+                return (int)pm_clz64(c);
+        }
+        uint64_t rdy1 = pm_load_be64(ready + 8);
+        if (rdy1 != 0ull) {
+            uint64_t c = rdy1 & ~pm_load_be64(running + 8);
+            if (c != 0ull)
+                return 64 + (int)pm_clz64(c);
+        }
+        if (start != 0u) {
+            uint64_t rdy_tail = rdy0 & ~head_mask;
+            if (rdy_tail != 0ull) {
+                if (!have_run0)
+                    run0 = pm_load_be64(running);
+                uint64_t c = rdy_tail & ~run0;
+                if (c != 0ull)
+                    return (int)pm_clz64(c);
+            }
+        }
+        return -1;
     }
 
-    /* Remaining three words in wraparound order. */
-    for (uint32_t k = 1u; k < 4u; k++) {
-        uint32_t w = (start_w + k) & 3u;
-        uint32_t off = w << 2;
-        uint32_t rdy = pm_load_be32(ready + off);
-        if (rdy == 0u) continue;
-        uint32_t avail = rdy & ~pm_load_be32(running + off);
-        if (avail != 0u)
-            return (int)((w << 5) | (uint32_t)pm_clz32(avail));
+    /* Second half: tasks start..127 (MSB-first), then 0..63, then wrap. */
+    const uint32_t start1    = start - 64u;
+    const uint64_t head_mask = ~0ull >> start1;
+    const uint64_t rdy1      = pm_load_be64(ready + 8);
+    uint64_t run1            = 0;
+    int have_run1            = 0;
+    if (rdy1 & head_mask) {
+        run1 = pm_load_be64(running + 8);
+        have_run1 = 1;
+        uint64_t c = rdy1 & ~run1 & head_mask;
+        if (c != 0ull)
+            return 64 + (int)pm_clz64(c);
     }
-
-    /* Wrap back to offsets 0..start_b-1 of the starting word (cached ready
-     * word; the running word is read now only if it was not needed above). */
-    if (start_b != 0u) {
-        uint32_t rdy_tail = rdy0 & ~head_mask;
-        if (rdy_tail != 0u) {
-            if (!have_run0)
-                run0 = pm_load_be32(running + start_off);
-            uint32_t c = rdy_tail & ~run0;
-            if (c != 0u)
-                return (int)((start_w << 5) | (uint32_t)pm_clz32(c));
+    uint64_t rdy0 = pm_load_be64(ready);
+    if (rdy0 != 0ull) {
+        uint64_t c = rdy0 & ~pm_load_be64(running);
+        if (c != 0ull)
+            return (int)pm_clz64(c);
+    }
+    if (start1 != 0u) {
+        uint64_t rdy_tail = rdy1 & ~head_mask;
+        if (rdy_tail != 0ull) {
+            if (!have_run1)
+                run1 = pm_load_be64(running + 8);
+            uint64_t c = rdy_tail & ~run1;
+            if (c != 0ull)
+                return 64 + (int)pm_clz64(c);
         }
     }
     return -1;
+}
+
+/* Rare path of mark_running: hooks/reservations active on the taskset header. */
+static PPU_MEM_NOINLINE void pm_mark_running_slow(uint32_t taskset_ea, uint32_t taskId)
+{
+    uint32_t word_off = (taskId >> 5) << 2;
+    uint32_t mask = 0x80000000u >> (taskId & 31u);
+    uint32_t ready_ea   = taskset_ea + CSTS_READY + word_off;
+    uint32_t running_ea = taskset_ea + CSTS_RUNNING + word_off;
+    uint32_t last_ea    = taskset_ea + CSTS_LAST_SCHEDULED;
+    vm_write32(ready_ea, vm_read32(ready_ea) & ~mask);
+    vm_write32(running_ea, vm_read32(running_ea) | mask);
+    /* 0x70..0x72 are unrelated header bytes; only byte 0x73 changes. */
+    vm_write8(last_ea, (uint8_t)(taskId & 0xFFu));
+}
+
+/* Inline reservation probe for the taskset header; weak-symbol-absent builds
+ * return 1 so the slow vm_write path handles them via spu_coh_is_reserved. */
+static inline int pm_block_reserved(uint32_t guest_dst, size_t len)
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
+    if (PPU_MEM_UNLIKELY((uintptr_t)(const void*)&s_coh_armed == 0))
+        return 1;
+    if (len == 0) return 0;
+    uint32_t first = guest_dst & ~127u;
+    uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
+    for (uint32_t line = first; ; line += 128u) {
+        if (PPU_MEM_UNLIKELY(__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED) != 0)) {
+            uint32_t idx = line >> 7;
+            if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
+                                                   __ATOMIC_RELAXED)
+                                   >> (idx & 7u)) & 1u) != 0u))
+                return 1;
+        }
+        if (line == last) break;
+    }
+    return 0;
+#else
+    return vm_block_first_reserved(guest_dst, len, NULL);
+#endif
 }
 
 /* Mark a task as the running one: clear ready, set running, record last_scheduled_task.
@@ -126,31 +187,24 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
  * CSTS_LAST_SCHEDULED (0x73) = the low byte of the big-endian word at 0x70. */
 void spurs_pm_mark_running(uint32_t taskset_ea, uint32_t taskId)
 {
-    uint32_t word_off = (taskId >> 5) << 2;
-    uint32_t mask = 0x80000000u >> (taskId & 31u);
-    uint32_t ready_ea   = taskset_ea + CSTS_READY + word_off;
-    uint32_t running_ea = taskset_ea + CSTS_RUNNING + word_off;
-    uint32_t last_ea    = taskset_ea + CSTS_LAST_SCHEDULED;
-
     /* All three touched bytes are in the first 0x74 bytes of the taskset.
      * On the common path (no diagnostics/reservation/coherence hook) do the
      * two RMWs and the byte store directly under one hook check. */
     if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
-                         vm_block_first_reserved(taskset_ea,
-                                                 CSTS_LAST_SCHEDULED + 1u, NULL))) {
-        vm_write32(ready_ea, vm_read32(ready_ea) & ~mask);
-        vm_write32(running_ea, vm_read32(running_ea) | mask);
-        /* 0x70..0x72 are unrelated header bytes; only byte 0x73 changes. */
-        vm_write8(last_ea, (uint8_t)(taskId & 0xFFu));
+                         pm_block_reserved(taskset_ea,
+                                           CSTS_LAST_SCHEDULED + 1u))) {
+        pm_mark_running_slow(taskset_ea, taskId);
         return;
     }
 
+    uint32_t word_off = (taskId >> 5) << 2;
+    uint32_t mask = 0x80000000u >> (taskId & 31u);
     uint8_t* const vb = vm_base;
-    uint8_t* const ready_p   = vb + ready_ea;
-    uint8_t* const running_p = vb + running_ea;
+    uint8_t* const ready_p   = vb + (uint32_t)(taskset_ea + CSTS_READY + word_off);
+    uint8_t* const running_p = vb + (uint32_t)(taskset_ea + CSTS_RUNNING + word_off);
     pm_store_be32(ready_p, pm_load_be32(ready_p) & ~mask);
     pm_store_be32(running_p, pm_load_be32(running_p) | mask);
-    *(vb + last_ea) = (uint8_t)(taskId & 0xFFu);
+    *(vb + (uint32_t)(taskset_ea + CSTS_LAST_SCHEDULED)) = (uint8_t)(taskId & 0xFFu);
 }
 
 /* Build the SpursTasksetContext at LS 0x2700 for the selected task, and DMA its TaskInfo
@@ -200,9 +254,11 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
      * (@0x1C0, read from the taskset header) + spuNum/dmaTagId, which the
      * library reads next to the moduleId. */
     {
-        /* Low 32 bits of the be64 spurs pointer copied at LS 0x2760..0x2767. */
-        uint32_t spurs_lo = pm_load_be32(ls + STC_BASE + 0x64);
-        LS_BE64(0x1C0, (uint64_t)spurs_lo);
+        /* Low 32 bits of the be64 spurs pointer copied at LS 0x2760..0x2767.
+         * Both LS and guest memory are big-endian, so zero the high half and
+         * copy the surviving low word verbatim. */
+        LS_BE32(0x1C0, 0);
+        memcpy(ls + 0x1C4, ls + STC_BASE + 0x64, 4u);
         /* spuNum @0x1C8 + dmaTagId @0x1CC are adjacent. */
         LS_BE64(0x1C8, ((uint64_t)spuNum << 32) | (uint64_t)dmaTagId);
         /* The task library's fast-path check FSMs on the halfword at 0x1E8

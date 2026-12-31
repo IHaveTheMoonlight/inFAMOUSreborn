@@ -425,6 +425,7 @@ priv fn sc_fast_equeue_geometry_ok(ring: [u64], cap: u32, htc: [u32]) -> bool {
     tail == expected_tail
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_lv2_equeue_ring_push(
@@ -454,6 +455,7 @@ pub fn native_lv2_equeue_ring_push(
     0i32
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_lv2_equeue_ring_pop(
@@ -518,6 +520,7 @@ priv fn sc_fast_lwmutex_emit(mut out_state: [u32], owner: u32, rec_count: u32, s
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_lv2_lwmutex_state_step(

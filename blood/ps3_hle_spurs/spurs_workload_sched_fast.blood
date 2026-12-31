@@ -107,7 +107,7 @@ pub fn native_spurs_wl_assign_spus(
 // Returns the new count (0..=255), or -1 when `wid >= 16` or either slice is
 // too short; on -1 all slices are left untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_wl_ready_count_step(
@@ -157,7 +157,7 @@ pub fn native_spurs_wl_ready_count_step(
 // Returns the popcount of `out_ready_mask[0]` (0..=16), or -1 when any slice
 // is too short; on -1 all slices are left untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_wl_apply_signals(

@@ -223,7 +223,7 @@ pub const SPURS_JOB_HDR_SIZE_STACK: u32 = 7u32
 pub const SPURS_JOB_HDR_SIZE_SCRATCH: u32 = 8u32
 pub const SPURS_JOB_HDR_SIZE_CACHE_DMA: u32 = 9u32
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_parse_job_header(
@@ -316,6 +316,31 @@ pub fn native_spurs_sum_dma_list_bytes(
     let end = base + bytes
     let off: u64 = base
     let total: u64 = 0u64
+    while off + 32u64 <= end {
+        let r0 = std.bytes.load_u64_be(vm, off)
+        let r1 = std.bytes.load_u64_be(vm, off + 8u64)
+        let r2 = std.bytes.load_u64_be(vm, off + 16u64)
+        let r3 = std.bytes.load_u64_be(vm, off + 24u64)
+        let s0 = (r0 >> 32u64) & 0x7FFFu64
+        let s1 = (r1 >> 32u64) & 0x7FFFu64
+        let s2 = (r2 >> 32u64) & 0x7FFFu64
+        let s3 = (r3 >> 32u64) & 0x7FFFu64
+        if s0 == 0u64 || s1 == 0u64 || s2 == 0u64 || s3 == 0u64 {
+            return -1i32
+        }
+        if r0.to_u32().to_u64() + s0 > vm_len
+            || r1.to_u32().to_u64() + s1 > vm_len
+            || r2.to_u32().to_u64() + s2 > vm_len
+            || r3.to_u32().to_u64() + s3 > vm_len
+        {
+            return -1i32
+        }
+        total += s0 + s1 + s2 + s3
+        if total > 0x7FFFFFFFu64 {
+            return -1i32
+        }
+        off += 32u64
+    }
     while off < end {
         let raw = std.bytes.load_u64_be(vm, off)
         let size = (raw >> 32u64) & 0x7FFFu64
@@ -354,7 +379,7 @@ pub fn native_spurs_sum_dma_list_bytes(
 pub const SPURS_WORKLOAD_SLOTS: u32 = 16u32
 pub const SPURS_WORKLOAD_PRIO_INVALID: u32 = 16u32
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_select_highest_prio_workload(

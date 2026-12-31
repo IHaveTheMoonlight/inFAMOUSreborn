@@ -24,19 +24,47 @@ priv fn thread_priority(kernel: Lv2Kernel, tid: u64) -> i32 {
 @inline(always)
 @budget(max_heap_allocs: 0)
 priv fn remove_waiter_at(mut waiters: Vec<u64>, idx: u64) {
-    let i = idx
     let last = waiters.len() - 1u64
-    while i < last {
-        waiters[i] = waiters[i + 1u64]
-        i = i + 1u64
+    let i: u64 = idx
+    let pos = i
+    while pos + 4u64 <= last {
+        let v = std.simd.u64x4.load_slice(waiters, pos + 1u64)
+        std.simd.u64x4.store_slice(v, mut waiters, pos)
+        pos += 4u64
+    }
+    let tail = pos
+    while tail < last {
+        waiters[tail] = waiters[tail + 1u64]
+        tail += 1u64
     }
     waiters.truncate(last)
 }
 
-priv fn insert_mutex_waiter(mut kernel: Lv2Kernel, idx: u64, protocol: u32, tid: u64) {
-    for i in 0u64..kernel.mutexes[idx].waiters.len() {
-        if kernel.mutexes[idx].waiters[i] == tid { return }
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn waiter_index(waiters: Vec<u64>, tid: u64) -> Option<u64> {
+    let n = waiters.len()
+    let target = std.simd.u64x4.splat(tid)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let mask = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(waiters, i) == target)
+        if mask != 0u32 {
+            return .Some(i + std.u32.trailing_zeros(mask).to_u64())
+        }
+        i += 4u64
     }
+    let j = i
+    while j < n {
+        if waiters[j] == tid {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn insert_mutex_waiter(mut kernel: Lv2Kernel, idx: u64, protocol: u32, tid: u64) {
+    if waiter_index(kernel.mutexes[idx].waiters, tid) is .Some(_) { return }
     if protocol == SYS_SYNC_FIFO {
         kernel.mutexes[idx].waiters.push(tid)
         return
@@ -61,21 +89,8 @@ priv fn insert_mutex_waiter(mut kernel: Lv2Kernel, idx: u64, protocol: u32, tid:
 @inline(always)
 @budget(max_heap_allocs: 0)
 priv fn remove_waiter(mut waiters: Vec<u64>, tid: u64) {
-    let found: Option<u64> = .None
-    for i in 0u64..waiters.len() {
-        if waiters[i] == tid {
-            found = .Some(i)
-            break
-        }
-    }
-    let .Some(idx) = found else { return }
-    let i = idx
-    let last = waiters.len() - 1u64
-    while i < last {
-        waiters[i] = waiters[i + 1u64]
-        i = i + 1u64
-    }
-    waiters.truncate(last)
+    let .Some(idx) = waiter_index(waiters, tid) else { return }
+    remove_waiter_at(mut waiters, idx)
 }
 
 // ============================================================================
@@ -392,8 +407,8 @@ pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) 
 @inline(always)
 @budget(max_heap_allocs: 0)
 priv fn remove_cond_waiter_at(mut waiters: Vec<CondWaiter>, idx: u64) {
-    let i = idx
     let last = waiters.len() - 1u64
+    let i = idx
     while i < last {
         waiters[i] = waiters[i + 1u64]
         i = i + 1u64
@@ -882,17 +897,10 @@ pub fn sys_rwlock_runlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
         return set_ret(mut ctx, ps3_core.CELL_ESRCH)
     }
     let tid = ctx.thread_id
-    let found = for i in 0u64..kernel.rwlocks[idx].readers.len() {
-        if kernel.rwlocks[idx].readers[i] == tid {
-            break true
-        }
-    } else {
-        false
-    }
-    if !found {
+    let .Some(ridx) = waiter_index(kernel.rwlocks[idx].readers, tid) else {
         return set_ret(mut ctx, ps3_core.CELL_EPERM)
     }
-    remove_waiter(mut kernel.rwlocks[idx].readers, tid)
+    remove_waiter_at(mut kernel.rwlocks[idx].readers, ridx)
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 

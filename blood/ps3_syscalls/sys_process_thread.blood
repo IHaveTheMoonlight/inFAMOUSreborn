@@ -4,19 +4,19 @@ namespace ps3_syscalls
 // Process Management Syscalls (1..30)
 // ============================================================================
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_process_getpid(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, kernel.pid.to_i32())
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_process_getppid(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, kernel.ppid.to_i32())
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_process_wait_for_child(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_ESRCH)
@@ -40,7 +40,7 @@ pub fn sys_process_get_status(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
     set_ret(mut ctx, 1i32)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_process_detach_child(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_ESRCH)
@@ -165,7 +165,7 @@ pub fn sys_process_is_spu_lock_line_reservation_address(mut ctx: ps3_cpu_state.P
 }
 
 // r3 = pid (ignored), r4 = u32* version_out
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_process_get_sdk_version(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let ver_ea = ctx.arg(1u64).to_u32()
@@ -208,7 +208,7 @@ pub fn Lv2Kernel.set_paramsfo(mut kernel: Lv2Kernel, data: [u8]) {
 // Wave 36: PPU thread handles are allocated as slot+1, so the hot lookup
 // validates the direct slot in O(1) and only scans if an out-of-band id was
 // injected into the table.
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn find_thread_slot(kernel: Lv2Kernel, tid: u64) -> Option<u64> {
     if tid == 0u64 { return .None }
@@ -317,7 +317,7 @@ pub fn sys_ppu_thread_exit(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_yield(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     kernel.yield_count = kernel.yield_count + 1u64
@@ -416,12 +416,18 @@ pub fn sys_ppu_thread_get_stack_information(kernel: Lv2Kernel, mut ctx: ps3_cpu_
     if out_ea != 0u32 {
         match find_thread_slot(kernel, ctx.thread_id) {
             .Some(slot) => {
-                vm.write_u32(out_ea, kernel.threads[slot].stack_addr)
-                vm.write_u32(out_ea + 4u32, kernel.threads[slot].stack_size)
+                vm.write_u64(
+                    out_ea,
+                    (kernel.threads[slot].stack_addr.to_u64() << 32u64)
+                        | kernel.threads[slot].stack_size.to_u64(),
+                )
             },
             .None => {
-                vm.write_u32(out_ea, ps3_vm.VM_STACK_BASE)
-                vm.write_u32(out_ea + 4u32, ps3_vm.VM_PPU_STACK_SIZE)
+                vm.write_u64(
+                    out_ea,
+                    (ps3_vm.VM_STACK_BASE.to_u64() << 32u64)
+                        | ps3_vm.VM_PPU_STACK_SIZE.to_u64(),
+                )
             },
         }
     }

@@ -45,7 +45,7 @@ priv const SP_SYNC_FAST_FLAG_SHIFT: u32 = 24u32
 // Returns 1 and writes out_next[0] on success, 0 when contended (out_next
 // untouched), or -1 when out_next has no slot.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_sync_mutex_try_lock_word(cur_word: u32, mut out_next: [u32]) -> i32 {
@@ -72,7 +72,7 @@ pub fn native_sync_mutex_try_lock_word(cur_word: u32, mut out_next: [u32]) -> i3
 //   0  invalid zero total    (out_next untouched)
 //  -1  out_next has no slot
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_sync_barrier_step_word(cur_word: u32, mut out_next: [u32]) -> i32 {
@@ -103,7 +103,7 @@ pub fn native_sync_barrier_step_word(cur_word: u32, mut out_next: [u32]) -> i32 
 // 0 when the queue is full/busy, or -1 for an invalid depth/header or OOB
 // output slices (outputs are left untouched on 0 and -1).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_sync_queue_push_step(
@@ -152,7 +152,7 @@ pub fn native_sync_queue_push_step(
 // out_next[0] = updated header, 0 when the queue is empty/busy, or -1 for an
 // invalid depth/header or OOB output slices (outputs untouched on 0 and -1).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_sync_queue_pop_step(

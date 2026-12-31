@@ -145,7 +145,7 @@ pub fn native_spurs_taskset_signal_batch(
 // Returns -1 for an invalid op (> 1), max_depth == 0, meta.len() < 4, or a
 // corrupted head/tail/count. On -1 and -2, `meta` is left untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_lfqueue_step(
@@ -196,7 +196,7 @@ pub fn native_spurs_lfqueue_step(
 // When not triggered: returns 0 without modifying events[0] or out_matched.
 // Returns -1 for mode > 1 or out-of-bounds slices (nothing modified).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_eventflag_eval(

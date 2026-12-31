@@ -267,7 +267,7 @@ pub fn sys_mmapper_allocate_address(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_stat
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_mmapper_free_address(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_OK)
@@ -396,6 +396,7 @@ pub fn sys_mmapper_allocate_memory(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state
 }
 
 // LV2 342
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_mmapper_allocate_memory_from_container(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_OK)
@@ -518,6 +519,7 @@ pub fn sys_vm_return_memory(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCon
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_vm_advisory_nop(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_OK)

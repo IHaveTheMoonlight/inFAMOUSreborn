@@ -168,7 +168,7 @@ pub fn native_spurs_dag_complete_job(
 // arrived, resets `arrived_mask` to 0, increments `generation` (wrapping u32)
 // and returns 1. Otherwise stores the updated mask and returns 0.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_barrier_arrive(
@@ -204,7 +204,7 @@ pub fn native_spurs_barrier_arrive(
 // `active = pending_mask & enabled_mask`. Returns the lowest set bit index
 // (0..31), or -2 when no pending event is enabled.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_pm_select_event(pending_mask: u32, enabled_mask: u32) -> i32 {

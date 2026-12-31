@@ -44,6 +44,7 @@ pub const LV2_SEM_STATE_WORDS: u64 = 2u64
 pub const LV2_SEM_OP_TRYWAIT: u32 = 0u32
 pub const LV2_SEM_OP_POST: u32 = 1u32
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_lv2_sem_step(mut state2: [i32], op: u32, post_val: i32) -> i32 {
@@ -97,6 +98,7 @@ pub const LV2_RWLOCK_OP_RUNLOCK: u32 = 1u32
 pub const LV2_RWLOCK_OP_WLOCK: u32 = 2u32
 pub const LV2_RWLOCK_OP_WUNLOCK: u32 = 3u32
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_lv2_rwlock_step(mut state2: [u64], op: u32, tid: u64) -> i32 {
@@ -170,6 +172,7 @@ pub const LV2_EVFLAG_FLAGS_INDEX: u64 = 0u64
 pub const LV2_EVFLAG_RESULT_INDEX: u64 = 0u64
 pub const LV2_EVFLAG_MIN_WORDS: u64 = 1u64
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_lv2_evflag_eval64(

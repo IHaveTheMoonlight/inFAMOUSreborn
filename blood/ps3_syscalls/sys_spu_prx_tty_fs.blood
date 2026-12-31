@@ -22,12 +22,11 @@ priv fn find_spu_thread(kernel: Lv2Kernel, tid: u32) -> Option<u64> {
     .None
 }
 
+@inline(always)
 priv fn ensure_spu_ls(mut kernel: Lv2Kernel, idx: u64) {
     if kernel.spu_threads[idx].ls_allocated { return }
     let ls = Vec.with_capacity<u8>(ps3_cpu_state.SPU_LS_SIZE)
-    for _i in 0u64..ps3_cpu_state.SPU_LS_SIZE {
-        ls.push(0u8)
-    }
+    ls.resize_u8(ps3_cpu_state.SPU_LS_SIZE, 0u8)
     kernel.spu_threads[idx].ls = move ls
     kernel.spu_threads[idx].ls_allocated = true
 }
@@ -499,30 +498,13 @@ pub fn sys_spu_thread_write_ls(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.Ppu
     }
     ensure_spu_ls(mut kernel, idx)
     let base = off.to_u64()
+    let len = ty.to_u64()
+    let dst = kernel.spu_threads[idx].ls.items.slice_mut(base, base + len)
     match ty {
-        1u32 => {
-            kernel.spu_threads[idx].ls[base] = val.to_u8()
-        },
-        2u32 => {
-            kernel.spu_threads[idx].ls[base] = (val >> 8u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 1u64] = val.to_u8()
-        },
-        4u32 => {
-            kernel.spu_threads[idx].ls[base] = (val >> 24u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 1u64] = (val >> 16u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 2u64] = (val >> 8u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 3u64] = val.to_u8()
-        },
-        _ => {
-            kernel.spu_threads[idx].ls[base] = (val >> 56u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 1u64] = (val >> 48u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 2u64] = (val >> 40u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 3u64] = (val >> 32u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 4u64] = (val >> 24u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 5u64] = (val >> 16u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 6u64] = (val >> 8u64).to_u8()
-            kernel.spu_threads[idx].ls[base + 7u64] = val.to_u8()
-        },
+        1u32 => dst[0] = val.to_u8(),
+        2u32 => std.bytes.store_u16_be_slice(mut dst, 0u64, val.to_u16()),
+        4u32 => std.bytes.store_u32_be_slice(mut dst, 0u64, val.to_u32()),
+        _ => std.bytes.store_u64_be_slice(mut dst, 0u64, val),
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
@@ -548,16 +530,13 @@ pub fn sys_spu_thread_read_ls(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuC
     }
     ensure_spu_ls(mut kernel, idx)
     let base = off.to_u64()
-    let ls = kernel.spu_threads[idx].ls
+    let ls = kernel.spu_threads[idx].ls.view_of()
+    let bytes = ls[base..(base + ty.to_u64())]
     let val: u64 = match ty {
-        1u32 => ls[base].to_u64(),
-        2u32 => (ls[base].to_u64() << 8u64) | ls[base + 1u64].to_u64(),
-        4u32 => (ls[base].to_u64() << 24u64) | (ls[base + 1u64].to_u64() << 16u64)
-            | (ls[base + 2u64].to_u64() << 8u64) | ls[base + 3u64].to_u64(),
-        _ => (ls[base].to_u64() << 56u64) | (ls[base + 1u64].to_u64() << 48u64)
-            | (ls[base + 2u64].to_u64() << 40u64) | (ls[base + 3u64].to_u64() << 32u64)
-            | (ls[base + 4u64].to_u64() << 24u64) | (ls[base + 5u64].to_u64() << 16u64)
-            | (ls[base + 6u64].to_u64() << 8u64) | ls[base + 7u64].to_u64(),
+        1u32 => bytes[0].to_u64(),
+        2u32 => std.bytes.load_u16_be(bytes, 0u64).to_u64(),
+        4u32 => std.bytes.load_u32_be(bytes, 0u64).to_u64(),
+        _ => std.bytes.load_u64_be(bytes, 0u64),
     }
     vm.write_u64(out_ea, val)
     set_ret(mut ctx, ps3_core.CELL_OK)
@@ -1079,10 +1058,14 @@ pub fn sys_prx_get_module_info(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
     if n > 0u64 {
         vm.write_bytes(out_ea + 4u32, raw[0u64..n])
     }
-    vm.write_u8(out_ea + 34u32, kernel.prx_modules[idx].version_major)
-    vm.write_u8(out_ea + 35u32, kernel.prx_modules[idx].version_minor)
-    vm.write_u32(out_ea + 36u32, kernel.prx_modules[idx].base_addr)
-    vm.write_u32(out_ea + 40u32, kernel.prx_modules[idx].seg_size)
+    let ver = (kernel.prx_modules[idx].version_major.to_u16() << 8u16)
+        | kernel.prx_modules[idx].version_minor.to_u16()
+    vm.write_u16(out_ea + 34u32, ver)
+    vm.write_u64(
+        out_ea + 36u32,
+        (kernel.prx_modules[idx].base_addr.to_u64() << 32u64)
+            | kernel.prx_modules[idx].seg_size.to_u64(),
+    )
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
@@ -1367,13 +1350,9 @@ priv fn write_cell_fs_stat(mut vm: ps3_vm.GuestVm, stat_ea: u32, is_dir: bool, s
     let base_mode = CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH | CELL_FS_S_IWUSR
     let mode = if is_dir { base_mode | CELL_FS_S_IFDIR | CELL_FS_S_IXUSR } else { base_mode | CELL_FS_S_IFREG }
     // Exact 52-byte CellFsStat layout (RPCS3 verified, no pad after gid)
-    vm.write_u32(stat_ea + 0x00u32, mode)
-    vm.write_u32(stat_ea + 0x04u32, 0u32)
-    vm.write_u32(stat_ea + 0x08u32, 0u32)
-    vm.write_u64(stat_ea + 0x0Cu32, mtime)
-    vm.write_u64(stat_ea + 0x14u32, mtime)
-    vm.write_u64(stat_ea + 0x1Cu32, mtime)
-    vm.write_u64(stat_ea + 0x24u32, size)
+    vm.write_u128(stat_ea, ps3_core.U128.from_u32s(mode, 0u32, 0u32, 0u32))
+    vm.write_u128(stat_ea + 0x0Cu32, ps3_core.U128.from_u64s(mtime, mtime))
+    vm.write_u128(stat_ea + 0x1Cu32, ps3_core.U128.from_u64s(mtime, size))
     vm.write_u64(stat_ea + 0x2Cu32, 4096u64)
 }
 

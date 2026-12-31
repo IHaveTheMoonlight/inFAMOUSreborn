@@ -327,26 +327,25 @@ pub fn job_chain_attribute_initialize(
     max_contention: u32,
 ) -> i32 {
     if attr_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
-    vm.write_u32(attr_ea + JCATTR_REVISION, jm_revision)
-    vm.write_u32(attr_ea + JCATTR_SDKVERSION, sdk_revision)
-    vm.write_u32(attr_ea + JCATTR_ENTRY, entry_ea)
-    vm.write_u32(
-        attr_ea + JCATTR_SIZE_DESC,
-        ((size_job_descriptor & 0xFFFFu32) << 16u32) | (max_grabbed_job & 0xFFFFu32),
+    vm.write_u128(
+        attr_ea,
+        ps3_core.U128.from_u32s(
+            jm_revision,
+            sdk_revision,
+            entry_ea,
+            ((size_job_descriptor & 0xFFFFu32) << 16u32) | (max_grabbed_job & 0xFFFFu32),
+        ),
     )
     if prio_ea != 0u32 {
         vm.memcpy(attr_ea + JCATTR_PRIORITY, prio_ea, 8u64)
     } else {
         vm.write_u64(attr_ea + JCATTR_PRIORITY, 0u64)
     }
-    vm.write_u32(attr_ea + JCATTR_MAX_CONT, max_contention)
-    vm.write_u32(attr_ea + JCATTR_AUTO_RDY, 0u32)
-    vm.write_u32(attr_ea + JCATTR_TAG1, 0u32)
-    vm.write_u32(attr_ea + JCATTR_TAG2, 0u32)
-    vm.write_u32(attr_ea + JCATTR_FIXED_MEM, 0u32)
-    vm.write_u32(attr_ea + JCATTR_MAX_SIZE_D, 0u32)
-    vm.write_u32(attr_ea + JCATTR_INIT_SPU, 0u32)
-    vm.write_u32(attr_ea + JCATTR_NAME, 0u32)
+    vm.write_u128(
+        attr_ea + JCATTR_MAX_CONT,
+        ps3_core.U128.from_u32s(max_contention, 0u32, 0u32, 0u32),
+    )
+    vm.write_u128(attr_ea + JCATTR_FIXED_MEM, ps3_core.U128.zero())
     ps3_core.CELL_OK
 }
 
@@ -777,8 +776,7 @@ pub fn SpursJobQueueManager.new() -> SpursJobQueueManager {
 pub fn job_queue_attribute_initialize(mut vm: ps3_vm.GuestVm, attr_ea: u32) -> i32 {
     if attr_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
     vm.memset(attr_ea, 0u8, 0x24u64)
-    vm.write_u32(attr_ea + JQATTR_MAX_JOBS, 64u32)
-    vm.write_u32(attr_ea + JQATTR_MAX_GRAB, 1u32)
+    vm.write_u64(attr_ea, (64u64 << 32u64) | 1u64)
     vm.memset(attr_ea + JQATTR_PRIORITIES, CELL_SPURS_JQ_PRIORITY_NORMAL, 8u64)
     ps3_core.CELL_OK
 }
@@ -804,8 +802,9 @@ pub fn SpursJobQueueManager.create(
     if free == 0u32 { return CELL_SPURS_JQ_ERROR_OUT_OF_MEMORY }
     let slot = std.u32.trailing_zeros(free)
     let si = slot.to_u64()
-    let raw_max_jobs = vm.read_u32(attr_ea + JQATTR_MAX_JOBS)
-    let raw_max_grab = vm.read_u32(attr_ea + JQATTR_MAX_GRAB)
+    let raw_cfg = vm.read_u64(attr_ea + JQATTR_MAX_JOBS)
+    let raw_max_jobs = (raw_cfg >> 32u64).to_u32()
+    let raw_max_grab = raw_cfg.to_u32()
     let max_jobs = if raw_max_jobs > 0u32 { raw_max_jobs } else { 64u32 }
     let max_grab = if raw_max_grab > 0u32 { raw_max_grab } else { 1u32 }
 
@@ -1209,6 +1208,13 @@ pub fn DaisyManager.destroy_pipe(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe
 @budget(max_heap_allocs: 0)
 priv fn daisy_copy_entry_in(mut dst: [u8], vm: ps3_vm.GuestVm, src_ea: u32, es: u32) {
     let o: u32 = 0u32
+    while o + 32u32 <= es {
+        std.bytes.store_u64_be_slice(mut dst, o.to_u64(), vm.read_u64(src_ea + o))
+        std.bytes.store_u64_be_slice(mut dst, (o + 8u32).to_u64(), vm.read_u64(src_ea + o + 8u32))
+        std.bytes.store_u64_be_slice(mut dst, (o + 16u32).to_u64(), vm.read_u64(src_ea + o + 16u32))
+        std.bytes.store_u64_be_slice(mut dst, (o + 24u32).to_u64(), vm.read_u64(src_ea + o + 24u32))
+        o = o + 32u32
+    }
     while o + 8u32 <= es {
         std.bytes.store_u64_be_slice(mut dst, o.to_u64(), vm.read_u64(src_ea + o))
         o = o + 8u32

@@ -122,10 +122,14 @@ pub fn sys_timer_get_information(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
     }
     if out_ea != 0u32 {
         let state = if kernel.timers[idx].running { SYS_TIMER_STATE_RUN } else { SYS_TIMER_STATE_STOP }
-        vm.write_u64(out_ea + 0x00u32, kernel.timers[idx].next_exp_usec)
-        vm.write_u64(out_ea + 0x08u32, kernel.timers[idx].period_usec)
-        vm.write_u32(out_ea + 0x10u32, state)
-        vm.write_u32(out_ea + 0x14u32, 0u32)
+        vm.write_u128(
+            out_ea,
+            ps3_core.U128.from_u64s(
+                kernel.timers[idx].next_exp_usec,
+                kernel.timers[idx].period_usec,
+            ),
+        )
+        vm.write_u64(out_ea + 0x10u32, state.to_u64() << 32u64)
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
@@ -264,14 +268,14 @@ pub fn sys_time_get_current_time(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
 }
 
 // Returns microseconds in r3 (and 0 if querying via return register)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_time_get_system_time(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret_u64(mut ctx, kernel.now_usec)
 }
 
 // Returns 79800000 Hz in r3
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_time_get_timebase_frequency(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret_u64(mut ctx, PS3_TIMEBASE_FREQ)

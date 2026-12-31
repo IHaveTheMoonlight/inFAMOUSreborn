@@ -227,12 +227,17 @@ pub fn sys_event_queue_tryreceive(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.
     }
     let max_count: u64 = if max_count_in <= 0i32 { 1u64 } else { max_count_in.to_u64() }
     let received: u64 = 0u64
-    while received < max_count {
-        let .Some(evt) = kernel.event_queue_pop_by_id(qid) else { break }
-        if event_ea != 0u32 {
+    if event_ea != 0u32 {
+        while received < max_count {
+            let .Some(evt) = kernel.event_queue_pop_by_id(qid) else { break }
             write_event_to_guest(mut vm, event_ea + (received * 32u64).to_u32(), evt)
+            received = received + 1u64
         }
-        received = received + 1u64
+    } else {
+        while received < max_count {
+            let .Some(_evt) = kernel.event_queue_pop_by_id(qid) else { break }
+            received = received + 1u64
+        }
     }
     if count_ea != 0u32 {
         vm.write_u32(count_ea, received.to_u32())

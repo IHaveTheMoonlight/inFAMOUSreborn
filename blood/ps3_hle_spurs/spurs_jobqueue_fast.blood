@@ -32,7 +32,7 @@ priv const SPURS_JQ_FAST_PRIO_QUEUES: u32 = 8u32
 // `count`, and returns the pushed slot index. Returns -1 on invalid input
 // with `ring_be` and `meta` untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_jq_push_desc_be(
@@ -65,8 +65,11 @@ pub fn native_spurs_jq_push_desc_be(
 
     let off = tail.to_u64() * SPURS_JQ_FAST_DESC_BYTES
     std.bytes.store_u64_be_slice(mut ring_be, off, job_ea)
-    std.bytes.store_u32_be_slice(mut ring_be, off + 8u64, job_size)
-    std.bytes.store_u32_be_slice(mut ring_be, off + 12u64, tag)
+    std.bytes.store_u64_be_slice(
+        mut ring_be,
+        off + 8u64,
+        (job_size.to_u64() << 32u64) | tag.to_u64(),
+    )
 
     let next_tail = if tail + 1u32 == depth { 0u32 } else { tail + 1u32 }
     meta[1] = next_tail
@@ -85,7 +88,7 @@ pub fn native_spurs_jq_push_desc_be(
 // Returns -1 on invalid input with all slices untouched. Returns -2 when the
 // ring is empty (`count == 0`) with meta and outputs untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_jq_pop_desc_be(
@@ -117,8 +120,9 @@ pub fn native_spurs_jq_pop_desc_be(
 
     let off = head.to_u64() * SPURS_JQ_FAST_DESC_BYTES
     let job_ea = std.bytes.load_u64_be(ring_be, off)
-    let job_size = std.bytes.load_u32_be(ring_be, off + 8u64)
-    let tag = std.bytes.load_u32_be(ring_be, off + 12u64)
+    let size_tag = std.bytes.load_u64_be(ring_be, off + 8u64)
+    let job_size = (size_tag >> 32u64).to_u32()
+    let tag = size_tag.to_u32()
 
     out_ea[0] = job_ea
     out_size_tag[0] = job_size
@@ -141,7 +145,7 @@ pub fn native_spurs_jq_pop_desc_be(
 // Returns the winning queue index 0..7, -2 when no queue is runnable, or -1
 // when `prio_weights` has fewer than 8 bytes.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_jq_select_priority(non_empty_mask: u32, prio_weights: [u8]) -> i32 {
@@ -177,7 +181,7 @@ pub fn native_spurs_jq_select_priority(non_empty_mask: u32, prio_weights: [u8]) 
 // delta that would underflow the counter returns -2. On -1 and -2 the counters
 // are left untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_jq_update_tag_counters(

@@ -500,7 +500,10 @@ __attribute__((noinline)) static int spu_nk_e9D68_80B8_args(
 #endif
 
     const __m128 ones = _mm_set1_ps(1.0f);
+    const int ss_pf_end = (K >= 128) ? (K - 4) : 0;
     for (; i < K; i++) {
+        if (__builtin_expect(i < ss_pf_end, 0))
+            _mm_prefetch((const char*)(sp + (uint32_t)(i + 4) * 64u), _MM_HINT_T0);
         const uint8_t* si = sp + (uint32_t)i * 64u;
         uint8_t* di = dp + (uint32_t)i * 64u;
 
@@ -676,7 +679,12 @@ __attribute__((noinline)) static int spu_nk_e9D68_8248_args(
     const __m128 p1w    = _mm_and_ps(p1, z_mask);
     const __m128 p2w    = _mm_and_ps(p2, z_mask);
 
+    const int ss_pf_end = (K >= 128) ? (K - 4) : 0;
     for (; i < K; i++) {
+        if (__builtin_expect(i < ss_pf_end, 0)) {
+            _mm_prefetch((const char*)(sp1 + (uint32_t)(i + 4) * 64u), _MM_HINT_T0);
+            _mm_prefetch((const char*)(sp2 + (uint32_t)(i + 4) * 48u), _MM_HINT_T0);
+        }
         const uint8_t* s1 = sp1 + (uint32_t)i * 64u;
         const uint8_t* s2 = sp2 + (uint32_t)i * 48u;
         uint8_t* di = dp + (uint32_t)i * 64u;
@@ -2911,6 +2919,25 @@ static inline int spu_nk_e9D68_9978(spu_context* ctx) {
  *   Native Edge-Anim bytecode dispatcher + super-dispatch loop.
  *   Hot-path layout (removed inverted unlikely hint) + PGO-ordered dispatch.
  * ============================================================================ */
+/* Load the 16-byte payload at r83m (masked to 18 bits).  In the rare wrap case
+ * bytes come from the end of LS followed by LS[0..], assembled from two LS
+ * quads with a per-byte pshufb/blend (no scalar byte loop). */
+static inline __attribute__((always_inline)) __m128i e9_d674_payload(
+    const uint8_t* __restrict ls, uint32_t r83m, __m128i bswap)
+{
+    if (__builtin_expect(r83m <= 0x3FFF0u, 1))
+        return _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + r83m)), bswap);
+    const __m128i lo = _mm_loadu_si128((const __m128i*)(ls + 0x3FFF0u));
+    const __m128i hi = _mm_loadu_si128((const __m128i*)ls);
+    const __m128i idx = _mm_add_epi8(
+        _mm_setr_epi8(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15),
+        _mm_set1_epi8((char)(r83m & 15u)));
+    const __m128i wrap = _mm_cmpgt_epi8(idx, _mm_set1_epi8(15));
+    const __m128i raw = _mm_blendv_epi8(
+        _mm_shuffle_epi8(lo, idx), _mm_shuffle_epi8(hi, idx), wrap);
+    return _mm_shuffle_epi8(raw, bswap);
+}
+
 static inline int spu_nk_e9D68_D674(spu_context* ctx) {
     uint8_t* __restrict ls = ctx->ls;
     uint32_t pc = ctx->gpr[81]._u32[0];
@@ -2946,15 +2973,7 @@ static inline int spu_nk_e9D68_D674(spu_context* ctx) {
                 ctx->steps++;
                 continue;
             }
-            uint32_t r83m = r83 & 0x3FFFFu;
-            __m128i pay_v;
-            if (__builtin_expect(r83m <= 0x3FFF0u, 1)) {
-                pay_v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + r83m)), bswap);
-            } else {
-                uint8_t tmp[16];
-                for (uint32_t i = 0; i < 16u; i++) tmp[i] = ls[(r83m + i) & 0x3FFFFu];
-                pay_v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)tmp), bswap);
-            }
+            __m128i pay_v = e9_d674_payload(ls, r83 & 0x3FFFFu, bswap);
             u128 payload; memcpy(&payload, &pay_v, 16);
             u128 r4; memcpy(&r4, &r4_v, 16);
             int done = 0;
@@ -2977,15 +2996,7 @@ static inline int spu_nk_e9D68_D674(spu_context* ctx) {
             }
         }
 
-        uint32_t r83m = r83 & 0x3FFFFu;
-        __m128i pay_v;
-        if (__builtin_expect(r83m <= 0x3FFF0u, 1)) {
-            pay_v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + r83m)), bswap);
-        } else {
-            uint8_t tmp[16];
-            for (uint32_t i = 0; i < 16u; i++) tmp[i] = ls[(r83m + i) & 0x3FFFFu];
-            pay_v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)tmp), bswap);
-        }
+        __m128i pay_v = e9_d674_payload(ls, r83 & 0x3FFFFu, bswap);
 
         const uint32_t bad_b0 = (b0 > 8u) ? 0xFFFFFFFFu : 0u;
         const uint32_t bad_b1 = (b1 > 61u) ? 0xFFFFFFFFu : 0u;

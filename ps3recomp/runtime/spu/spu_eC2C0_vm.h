@@ -11,8 +11,8 @@
  *     no-special fast path selected when no control byte has bit 7 set,
  *   - uses shufb(A, B, rotqby(C, s)) == rotqby(shufb(A, B, C), s) to turn the
  *     4 dynamic-control shufb calls into precomputed shufb + byte rotate,
- *   - pairs independent same-control shufb calls into one 256-bit AVX2 pass
- *     when __AVX2__ is available (SSE4.1-only builds use two 128-bit passes),
+ *   - pairs independent same-control shufb calls via two 128-bit passes (faster
+ *     than YMM insert/broadcast/extract pairing on Zen 2 and compact elsewhere),
  *   - replaces the generic SPU byte-rotate/shift table lookups with direct
  *     pshufd / pslldq / psrldq / pshufb sequences,
  *   - pre-clamps loop-invariant float operands and caches repeated xfq
@@ -68,34 +68,13 @@ static inline __attribute__((always_inline)) __m128i ec_shufb_pre_apply(
     return r;
 }
 
-#if defined(__AVX2__)
-/* Process two independent shufb calls with the same control in one 256-bit
- * AVX2 pass: [A0,A1] and [B0,B1] are shuffled with the broadcast control,
- * blended, and split back into the two 128-bit results. */
-static inline __attribute__((always_inline)) void ec_shufb_pair(
-    __m128i a0, __m128i b0, __m128i a1, __m128i b1,
-    const ec_shufb_pre* p, int has_special,
-    __m128i* out0, __m128i* out1)
-{
-    const __m256i a = _mm256_inserti128_si256(_mm256_castsi128_si256(a0), a1, 1);
-    const __m256i b = _mm256_inserti128_si256(_mm256_castsi128_si256(b0), b1, 1);
-    const __m256i idx = _mm256_broadcastsi128_si256(p->idx);
-    const __m256i blend = _mm256_broadcastsi128_si256(p->blend);
-    __m256i r = _mm256_blendv_epi8(_mm256_shuffle_epi8(a, idx),
-                                   _mm256_shuffle_epi8(b, idx), blend);
-    if (__builtin_expect(has_special, 0))
-        r = _mm256_or_si256(r, _mm256_broadcastsi128_si256(p->special));
-    *out0 = _mm256_castsi256_si128(r);
-    *out1 = _mm256_extracti128_si256(r, 1);
-}
-#define EC_SHUFB_PAIR(a0, b0, a1, b1, p, out0, out1) \
-    ec_shufb_pair((a0), (b0), (a1), (b1), &(p), has_special, &(out0), &(out1))
-#else
+/* Two independent shufb calls with the same control.  A 256-bit YMM pair costs
+ * more in insert/broadcast/extract than two 128-bit applies on Zen 2 and is no
+ * better elsewhere, so keep both halves in XMM. */
 #define EC_SHUFB_PAIR(a0, b0, a1, b1, p, out0, out1) do { \
     (out0) = ec_shufb_pre_apply((a0), (b0), &(p), has_special); \
     (out1) = ec_shufb_pre_apply((a1), (b1), &(p), has_special); \
 } while (0)
-#endif
 
 /* Exact bitwise spu_selb (works for arbitrary masks). */
 static inline __attribute__((always_inline)) __m128i ec_selb(
@@ -150,15 +129,15 @@ static inline __attribute__((always_inline)) __m128i ec_cflts172_clamped(__m128 
 static inline __attribute__((always_inline)) __m128i ec_ls_read(
     const uint8_t* __restrict ls, uint32_t addr, __m128i bswap)
 {
-    const __m128i x = _mm_loadu_si128(
+    const __m128i x = _mm_load_si128(
         (const __m128i*)(ls + (addr & (SPU_LS_MASK & ~0xFu))));
     return _mm_shuffle_epi8(x, bswap);
 }
 static inline __attribute__((always_inline)) void ec_ls_write(
     uint8_t* __restrict ls, uint32_t addr, __m128i val, __m128i bswap)
 {
-    _mm_storeu_si128((__m128i*)(ls + (addr & (SPU_LS_MASK & ~0xFu))),
-                     _mm_shuffle_epi8(val, bswap));
+    _mm_store_si128((__m128i*)(ls + (addr & (SPU_LS_MASK & ~0xFu))),
+                    _mm_shuffle_epi8(val, bswap));
 }
 
 static inline __attribute__((always_inline)) int ec_f8c0_run(
@@ -549,17 +528,11 @@ static __attribute__((noinline)) int spu_nk_eC2C0_F8C0(spu_context* ctx) {
          _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[40])) |
          _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[57])) |
          _mm_movemask_epi8(r29)) != 0;
-#if defined(__clang__)
-    /* Clang does not unswitch the loop on has_special; instantiate the
-     * constant-folded no-special and rare-special loops explicitly. */
+    /* Instantiate the constant-folded no-special and rare-special loops
+     * explicitly so neither compiler relies on loop unswitching. */
     if (__builtin_expect(!has_special, 1))
         return ec_f8c0_run(ctx, ls, 0);
     return ec_f8c0_run(ctx, ls, 1);
-#else
-    /* GCC already loop-unswitches on has_special; a single inlined call
-     * keeps the code size compact and the register allocation unchanged. */
-    return ec_f8c0_run(ctx, ls, has_special);
-#endif
 }
 
 #else /* !(__SSE4_1__ && __FMA__ && SPU__FSIMD) */

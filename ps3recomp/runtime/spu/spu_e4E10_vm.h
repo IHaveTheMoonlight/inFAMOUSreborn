@@ -24,6 +24,7 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__SSE4_1__)
 static inline __attribute__((always_inline)) float e4_rd_f32(const uint8_t* ls, uint32_t addr) {
     uint32_t v = spu_nk_rd32_be(ls, addr);
     float f; memcpy(&f, &v, 4);
@@ -421,6 +422,14 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
             (ptr_x + 256u <= ptr_y     || ptr_y + 256u <= ptr_x);
         if (__builtin_expect(row_fast, 1)) {
             const __m256 v_ky = _mm256_set1_ps(ky);
+            _mm_prefetch((const char*)(ls + ptr_x + 0u),   _MM_HINT_T0);
+            _mm_prefetch((const char*)(ls + ptr_x + 64u),  _MM_HINT_T0);
+            _mm_prefetch((const char*)(ls + ptr_x + 128u), _MM_HINT_T0);
+            _mm_prefetch((const char*)(ls + ptr_x + 192u), _MM_HINT_T0);
+            _mm_prefetch((const char*)(ls + ptr_y + 0u),   _MM_HINT_T0);
+            _mm_prefetch((const char*)(ls + ptr_y + 64u),  _MM_HINT_T0);
+            _mm_prefetch((const char*)(ls + ptr_y + 128u), _MM_HINT_T0);
+            _mm_prefetch((const char*)(ls + ptr_y + 192u), _MM_HINT_T0);
             for (uint32_t col = 0; col < 32u; col += 8u) {
                 const uint32_t p_off = phase_row + (col << 2);
                 const uint32_t a_off = amp_row   + (col << 2);
@@ -1241,14 +1250,71 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     if (__builtin_expect(r_w + (uint32_t)(nw + nc) * 4u > SPU_LS_SIZE, 0)) return 0;
 
     __attribute__((aligned(32))) float w[256];
-    uint32_t row_off[64];
+    __attribute__((aligned(32))) uint32_t row_off[64];
 
-    for (int i = 0; i < nw + nc; i++) w[i] = e4_rd_f32(ls, r_w + (uint32_t)i * 4u);
+    const int wn = nw + nc;
+#if defined(__AVX2__) && defined(__FMA__)
+    {
+        const __m256i bsw = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        int i = 0;
+        for (; i + 8 <= wn; i += 8) {
+            const __m256i v = _mm256_shuffle_epi8(
+                _mm256_loadu_si256((const __m256i*)(ls + r_w + (uint32_t)i * 4u)), bsw);
+            _mm256_store_ps(&w[i], _mm256_castsi256_ps(v));
+        }
+        for (; i + 4 <= wn; i += 4) {
+            const __m128i v = _mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)(ls + r_w + (uint32_t)i * 4u)),
+                _mm256_castsi256_si128(bsw));
+            _mm_store_ps(&w[i], _mm_castsi128_ps(v));
+        }
+        for (; i < wn; i++) w[i] = e4_rd_f32(ls, r_w + (uint32_t)i * 4u);
+        const __m256i lsm = _mm256_set1_epi32((int)SPU_LS_MASK);
+        const __m256i alignm = _mm256_set1_epi32(3);
+        const __m256i maxm = _mm256_set1_epi32((int)(SPU_LS_SIZE - 256u));
+        __m256i bad = _mm256_setzero_si256();
+        for (int r = 0; r < 64; r += 8) {
+            const __m256i v = _mm256_and_si256(_mm256_shuffle_epi8(
+                _mm256_loadu_si256((const __m256i*)(ls + r_a + (uint32_t)r * 4u)), bsw), lsm);
+            _mm256_store_si256((__m256i*)&row_off[r], v);
+            bad = _mm256_or_si256(bad, _mm256_and_si256(v, alignm));
+            bad = _mm256_or_si256(bad, _mm256_cmpgt_epi32(v, maxm));
+        }
+        if (__builtin_expect(!_mm256_testz_si256(bad, bad), 0)) return 0;
+    }
+#elif defined(__SSE4_1__)
+    {
+        const __m128i bsw = spu_nk_bswap32_mask();
+        int i = 0;
+        for (; i + 4 <= wn; i += 4) {
+            const __m128i v = _mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)(ls + r_w + (uint32_t)i * 4u)), bsw);
+            _mm_store_ps(&w[i], _mm_castsi128_ps(v));
+        }
+        for (; i < wn; i++) w[i] = e4_rd_f32(ls, r_w + (uint32_t)i * 4u);
+        const __m128i lsm = _mm_set1_epi32((int)SPU_LS_MASK);
+        const __m128i alignm = _mm_set1_epi32(3);
+        const __m128i maxm = _mm_set1_epi32((int)(SPU_LS_SIZE - 256u));
+        __m128i bad = _mm_setzero_si128();
+        for (int r = 0; r < 64; r += 4) {
+            const __m128i v = _mm_and_si128(_mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)(ls + r_a + (uint32_t)r * 4u)), bsw), lsm);
+            _mm_store_si128((__m128i*)&row_off[r], v);
+            bad = _mm_or_si128(bad, _mm_and_si128(v, alignm));
+            bad = _mm_or_si128(bad, _mm_cmpgt_epi32(v, maxm));
+        }
+        if (__builtin_expect(!_mm_testz_si128(bad, bad), 0)) return 0;
+    }
+#else
+    for (int i = 0; i < wn; i++) w[i] = e4_rd_f32(ls, r_w + (uint32_t)i * 4u);
     for (int r = 0; r < 64; r++) {
         const uint32_t ro = spu_nk_rd32_be(ls, r_a + (uint32_t)r * 4u) & SPU_LS_MASK;
         if (__builtin_expect((ro & 3u) != 0u || ro + 256u > SPU_LS_SIZE, 0)) return 0;
         row_off[r] = ro;
     }
+#endif
 
 #if defined(__AVX2__) && defined(__FMA__)
     /* Batched 8-column layout: bre[b][row]/bim[b][row] hold the 8 complex
@@ -1515,5 +1581,10 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     return 1;
 #endif
 }
+#else /* !__SSE4_1__ */
+static inline int spu_nk_e4E10_4498(spu_context* ctx) { (void)ctx; return 0; }
+static inline int spu_nk_e4E10_4810(spu_context* ctx) { (void)ctx; return 0; }
+static inline int spu_nk_e4E10_8670(spu_context* ctx) { (void)ctx; return 0; }
+#endif /* __SSE4_1__ */
 
 #endif /* SPU_E4E10_VM_H */

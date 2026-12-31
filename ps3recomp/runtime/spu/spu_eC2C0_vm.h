@@ -369,14 +369,15 @@ static inline __attribute__((always_inline)) int ec_f8c0_run(
                  r91 = _mm_castps_si128(_mm_sub_ps(
                      spu__xfq(_mm_castsi128_ps(r81)), r23_cl));
         /* 62 */ r36 = ec_shufb_pre_apply(r47, r36, &p7, has_special);
-        /* 63 */ r47 = _mm_add_epi32(r93, _mm_set1_epi32(-1));
+        /* 63+67: ((x - 1) ^ sign) signed> 0x7FFFFFFD iff x is 0 or -1. */
+        r47 = _mm_or_si128(
+            _mm_cmpeq_epi32(r93, zero),
+            _mm_cmpeq_epi32(r93, ones));
         /* 64 */ r52 = ec_rotqbyi2(r69);
         /* 65 */ r93 = _mm_castps_si128(_mm_sub_ps(r82_cl, r23_cl));
         /* 66 */ r23 = ec_ls_read(ls,
                      (uint32_t)_mm_cvtsi128_si32(r54) + r8_w0, bswap);
-        /* 67 */ r47 = _mm_cmpgt_epi32(
-                     _mm_xor_si128(r47, _mm_set1_epi32((int)0x80000000u)),
-                     _mm_set1_epi32(0x7FFFFFFD));
+        /* 67 */ /* folded into step 63 above */
         /* 68 */ r53 = ec_rotqbyi2(r89);
         /* 69 */ r81 = _mm_andnot_si128(r22, r90);
         /* 70 */ r82 = ec_rotqbyi2(r95);

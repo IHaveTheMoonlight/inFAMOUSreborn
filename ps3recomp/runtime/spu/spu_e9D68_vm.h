@@ -1885,9 +1885,11 @@ __attribute__((noinline)) static void e9_d170_slow_dup(
     }
 }
 
-/* One 8-lane mask-table group.  Called with so == k_base in the hot loop so the
- * source offsets constant-fold; the single clamped tail group uses sh_off. */
-static inline __attribute__((always_inline)) void e9_d170_process_impl(
+/* One 8-lane mask-table group.  Called with so == k_base in the hot loop and
+ * sh_off for the single clamped tail group; noinline isolates its register
+ * allocation from the outer loop so the unique-destination lane state stays in
+ * registers. */
+static __attribute__((noinline)) void e9_d170_process_impl(
     uint8_t* __restrict ls, uint32_t r7, uint32_t dst_base,
     const uint16_t* so, __m128i h14)
 {
@@ -1923,29 +1925,63 @@ static inline __attribute__((always_inline)) void e9_d170_process_impl(
         return;
     }
 
-    uint32_t sa[8], da[8], nb[8];
-    __m128i sv[8];
-    for (int i = 0; i < 8; i++) {
-        nb[i] = ws[i] & 0xFu;
-        sa[i] = (r7 + so[i]) & 0x3FFF0u;
-        da[i] = (dst_base + (ws[i] & 0xFFF0u)) & 0x3FFF0u;
-        if (nb[i] != 0u) sv[i] = _mm_load_si128((const __m128i*)(ls + sa[i]));
-    }
-
     if (__builtin_expect(unique_da, 1)) {
-        /* All 8 da[i] are pairwise distinct, so load-dv/blend/store per lane is exact
-         * once all 8 sv[i] have been loaded, avoiding the dv[8] array & stack spills. */
-        for (int i = 0; i < 8; i++) {
-            uint32_t n = nb[i];
-            if (n == 0u) continue;
-            if (n == 0xFu) {
-                _mm_store_si128((__m128i*)(ls + da[i]), sv[i]);
-            } else {
-                __m128i dv = _mm_load_si128((const __m128i*)(ls + da[i]));
-                _mm_store_si128((__m128i*)(ls + da[i]), e9_selb_v(dv, sv[i], e9_fsm_nibble(n)));
-            }
-        }
+        /* All 8 da[i] are pairwise distinct: keep lane state in scalars and unroll
+         * both passes so the compiler can scalarize the arrays into registers and
+         * constant-fold the k_base source offsets in the hot loop. */
+        uint32_t da0, da1, da2, da3, da4, da5, da6, da7;
+        uint32_t nb0, nb1, nb2, nb3, nb4, nb5, nb6, nb7;
+        __m128i sv0, sv1, sv2, sv3, sv4, sv5, sv6, sv7;
+        #define E9_D170_LOAD_LANE(I, DAV, NBV, SVV) do { \
+            const uint32_t _w = ws[(I)]; \
+            (NBV) = _w & 0xFu; \
+            (DAV) = (dst_base + (_w & 0xFFF0u)) & 0x3FFF0u; \
+            (SVV) = _mm_undefined_si128(); \
+            if ((NBV) != 0u) { \
+                const uint32_t _sa = (r7 + so[(I)]) & 0x3FFF0u; \
+                (SVV) = _mm_load_si128((const __m128i*)(ls + _sa)); \
+            } \
+        } while (0)
+        E9_D170_LOAD_LANE(0, da0, nb0, sv0);
+        E9_D170_LOAD_LANE(1, da1, nb1, sv1);
+        E9_D170_LOAD_LANE(2, da2, nb2, sv2);
+        E9_D170_LOAD_LANE(3, da3, nb3, sv3);
+        E9_D170_LOAD_LANE(4, da4, nb4, sv4);
+        E9_D170_LOAD_LANE(5, da5, nb5, sv5);
+        E9_D170_LOAD_LANE(6, da6, nb6, sv6);
+        E9_D170_LOAD_LANE(7, da7, nb7, sv7);
+        #undef E9_D170_LOAD_LANE
+        #define E9_D170_STORE_LANE(DAV, NBV, SVV) do { \
+            const uint32_t _n = (NBV); \
+            if (_n != 0u) { \
+                const uint32_t _da = (DAV); \
+                if (_n == 0xFu) { \
+                    _mm_store_si128((__m128i*)(ls + _da), (SVV)); \
+                } else { \
+                    __m128i _dv = _mm_load_si128((const __m128i*)(ls + _da)); \
+                    _mm_store_si128((__m128i*)(ls + _da), \
+                                    e9_selb_v(_dv, (SVV), e9_fsm_nibble(_n))); \
+                } \
+            } \
+        } while (0)
+        E9_D170_STORE_LANE(da0, nb0, sv0);
+        E9_D170_STORE_LANE(da1, nb1, sv1);
+        E9_D170_STORE_LANE(da2, nb2, sv2);
+        E9_D170_STORE_LANE(da3, nb3, sv3);
+        E9_D170_STORE_LANE(da4, nb4, sv4);
+        E9_D170_STORE_LANE(da5, nb5, sv5);
+        E9_D170_STORE_LANE(da6, nb6, sv6);
+        E9_D170_STORE_LANE(da7, nb7, sv7);
+        #undef E9_D170_STORE_LANE
     } else {
+        uint32_t da[8], nb[8];
+        __m128i sv[8];
+        for (int i = 0; i < 8; i++) {
+            nb[i] = ws[i] & 0xFu;
+            const uint32_t sa = (r7 + so[i]) & 0x3FFF0u;
+            da[i] = (dst_base + (ws[i] & 0xFFF0u)) & 0x3FFF0u;
+            if (nb[i] != 0u) sv[i] = _mm_load_si128((const __m128i*)(ls + sa));
+        }
         e9_d170_slow_dup(ls, da, nb, sv);
     }
 }
@@ -2849,11 +2885,12 @@ __attribute__((noinline)) static int spu_nk_e9D68_9978_args(
     __m128 r55 = _mm_castsi128_ps(e9_u128_ld(ctx->gpr[55]));
     __m128 r56 = _mm_castsi128_ps(e9_u128_ld(ctx->gpr[56]));
     uint32_t iters = 0u;
+    const int do_pf = (r2_step >= 8192u);
 
     for (;;) {
         iters++;
         int keep_going = ((int32_t)r2_end > (int32_t)r3_ptr0);
-        if (__builtin_expect(r2_step >= 8192u, 0) && keep_going)
+        if (__builtin_expect(do_pf, 0) && keep_going)
             _mm_prefetch((const char*)(ls + ((r3_ptr0 + 256u) & 0x3FFF0u)), _MM_HINT_T0);
 
         __m128 m57 = _mm_cmpgt_ps(r33, r34);
@@ -2944,9 +2981,8 @@ __attribute__((noinline)) static int spu_nk_e9D68_9978_args(
         __m128 next_r32_a = _mm_blendv_ps(nr33, r32, m57);
         __m128 next_r32   = _mm_fmadd_ps(nr34, next_r32_a, t67);
 
-        __m128i r64_raw = keep_going
-            ? _mm_load_si128((const __m128i*)(ls + (r3_ptr1 & 0x3FFF0u)))
-            : _mm_setzero_si128();
+        const __m128i r64_raw = _mm_load_si128(
+            (const __m128i*)(ls + (r3_ptr1 & 0x3FFF0u)));
 
         __m128 out0, out1, out2, out3;
         e9_transpose4(o_x, o_y, o_z, o_w, &out0, &out1, &out2, &out3);

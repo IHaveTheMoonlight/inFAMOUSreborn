@@ -1039,6 +1039,65 @@ static inline __attribute__((always_inline)) void e4_cftbsub_soa_avx(
     int l = 1;
     while ((l << 1) < ncplx) {
         const int m = l << 2;
+        if (l == 1) {
+            /* First stage (l == 1, m == 4) has single-iteration j and k inner
+             * loops; emit it straight-line so the two rcplx=64/32 calls do not
+             * carry loop-control overhead for the 14/6 twiddle groups. */
+            {
+                const int j1 = 1, j2 = 2, j3 = 3;
+                const __m256 x0r = _mm256_add_ps(ar[0], ar[j1]), x0i = _mm256_add_ps(ai[0], ai[j1]);
+                const __m256 x1r = _mm256_sub_ps(ar[0], ar[j1]), x1i = _mm256_sub_ps(ai[0], ai[j1]);
+                const __m256 x2r = _mm256_add_ps(ar[j2], ar[j3]), x2i = _mm256_add_ps(ai[j2], ai[j3]);
+                const __m256 x3r = _mm256_sub_ps(ar[j2], ar[j3]), x3i = _mm256_sub_ps(ai[j2], ai[j3]);
+                ar[0]  = _mm256_add_ps(x0r, x2r); ai[0]  = _mm256_add_ps(x0i, x2i);
+                ar[j2] = _mm256_sub_ps(x0r, x2r); ai[j2] = _mm256_sub_ps(x0i, x2i);
+                ar[j1] = _mm256_add_ps(x1r, x3i); ai[j1] = _mm256_sub_ps(x1i, x3r);
+                ar[j3] = _mm256_sub_ps(x1r, x3i); ai[j3] = _mm256_add_ps(x1i, x3r);
+            }
+            const __m256 wk1r_v = _mm256_broadcast_ss(&pw[1].wk1r);
+            {
+                const int j = 4, j1 = 5, j2 = 6, j3 = 7;
+                const __m256 x0r = _mm256_add_ps(ar[j], ar[j1]), x0i = _mm256_add_ps(ai[j], ai[j1]);
+                const __m256 x1r = _mm256_sub_ps(ar[j], ar[j1]), x1i = _mm256_sub_ps(ai[j], ai[j1]);
+                const __m256 x2r = _mm256_add_ps(ar[j2], ar[j3]), x2i = _mm256_add_ps(ai[j2], ai[j3]);
+                const __m256 x3r = _mm256_sub_ps(ar[j2], ar[j3]), x3i = _mm256_sub_ps(ai[j2], ai[j3]);
+                ar[j]  = _mm256_add_ps(x0r, x2r); ai[j]  = _mm256_add_ps(x0i, x2i);
+                ar[j2] = _mm256_sub_ps(x0i, x2i); ai[j2] = _mm256_sub_ps(x2r, x0r);
+                const __m256 r68 = _mm256_add_ps(x1r, x3i), r67 = _mm256_sub_ps(x1i, x3r);
+                ar[j1] = _mm256_mul_ps(wk1r_v, _mm256_add_ps(r68, r67));
+                ai[j1] = _mm256_mul_ps(wk1r_v, _mm256_sub_ps(r67, r68));
+                const __m256 r62 = _mm256_sub_ps(x3i, x1r), r63 = _mm256_add_ps(x1i, x3r);
+                ar[j3] = _mm256_mul_ps(wk1r_v, _mm256_add_ps(r62, r63));
+                ai[j3] = _mm256_mul_ps(wk1r_v, _mm256_sub_ps(r62, r63));
+            }
+            int k1 = 1;
+            for (int k = 8; k < ncplx; k += 4) {
+                k1++;
+                const e4_cft_w* g = &pw[k1];
+                const __m256 v_wk1r = _mm256_broadcast_ss(&g->wk1r), v_wk1i = _mm256_broadcast_ss(&g->wk1i);
+                const __m256 v_wk2r = _mm256_broadcast_ss(&g->wk2r), v_wk2i = _mm256_broadcast_ss(&g->wk2i);
+                const __m256 v_wk3r = _mm256_broadcast_ss(&g->wk3r), v_wk3i = _mm256_broadcast_ss(&g->wk3i);
+                {
+                    const int j = k, j1 = k + 1, j2 = k + 2, j3 = k + 3;
+                    const __m256 x0r = _mm256_add_ps(ar[j], ar[j1]), x0i = _mm256_add_ps(ai[j], ai[j1]);
+                    const __m256 x1r = _mm256_sub_ps(ar[j], ar[j1]), x1i = _mm256_sub_ps(ai[j], ai[j1]);
+                    const __m256 x2r = _mm256_add_ps(ar[j2], ar[j3]), x2i = _mm256_add_ps(ai[j2], ai[j3]);
+                    const __m256 x3r = _mm256_sub_ps(ar[j2], ar[j3]), x3i = _mm256_sub_ps(ai[j2], ai[j3]);
+                    ar[j] = _mm256_add_ps(x0r, x2r); ai[j] = _mm256_add_ps(x0i, x2i);
+                    const __m256 d0r = _mm256_sub_ps(x0r, x2r), d0i = _mm256_sub_ps(x0i, x2i);
+                    ar[j2] = _mm256_fmadd_ps(v_wk2r, d0r, _mm256_mul_ps(v_wk2i, d0i));
+                    ai[j2] = _mm256_fmsub_ps(v_wk2r, d0i, _mm256_mul_ps(v_wk2i, d0r));
+                    const __m256 u1r = _mm256_add_ps(x1r, x3i), u1i = _mm256_sub_ps(x1i, x3r);
+                    ar[j1] = _mm256_fmadd_ps(v_wk1r, u1r, _mm256_mul_ps(v_wk1i, u1i));
+                    ai[j1] = _mm256_fmsub_ps(v_wk1r, u1i, _mm256_mul_ps(v_wk1i, u1r));
+                    const __m256 u3r = _mm256_sub_ps(x1r, x3i), u3i = _mm256_add_ps(x1i, x3r);
+                    ar[j3] = _mm256_fmadd_ps(v_wk3r, u3r, _mm256_mul_ps(v_wk3i, u3i));
+                    ai[j3] = _mm256_fmsub_ps(v_wk3r, u3i, _mm256_mul_ps(v_wk3i, u3r));
+                }
+            }
+            l = 4;
+            continue;
+        }
         for (int j = 0; j < l; j++) {
             const int j1 = j + l, j2 = j1 + l, j3 = j2 + l;
             const __m256 x0r = _mm256_add_ps(ar[j], ar[j1]), x0i = _mm256_add_ps(ai[j], ai[j1]);
@@ -1112,6 +1171,62 @@ static inline __attribute__((always_inline)) void e4_cftbsub_soa_sse(
     int l = 1;
     while ((l << 1) < ncplx) {
         const int m = l << 2;
+        if (l == 1) {
+            {
+                const int j1 = 1, j2 = 2, j3 = 3;
+                const __m128 x0r = _mm_add_ps(ar[0], ar[j1]), x0i = _mm_add_ps(ai[0], ai[j1]);
+                const __m128 x1r = _mm_sub_ps(ar[0], ar[j1]), x1i = _mm_sub_ps(ai[0], ai[j1]);
+                const __m128 x2r = _mm_add_ps(ar[j2], ar[j3]), x2i = _mm_add_ps(ai[j2], ai[j3]);
+                const __m128 x3r = _mm_sub_ps(ar[j2], ar[j3]), x3i = _mm_sub_ps(ai[j2], ai[j3]);
+                ar[0]  = _mm_add_ps(x0r, x2r); ai[0]  = _mm_add_ps(x0i, x2i);
+                ar[j2] = _mm_sub_ps(x0r, x2r); ai[j2] = _mm_sub_ps(x0i, x2i);
+                ar[j1] = _mm_add_ps(x1r, x3i); ai[j1] = _mm_sub_ps(x1i, x3r);
+                ar[j3] = _mm_sub_ps(x1r, x3i); ai[j3] = _mm_add_ps(x1i, x3r);
+            }
+            const __m128 wk1r_v = _mm_set1_ps(pw[1].wk1r);
+            {
+                const int j = 4, j1 = 5, j2 = 6, j3 = 7;
+                const __m128 x0r = _mm_add_ps(ar[j], ar[j1]), x0i = _mm_add_ps(ai[j], ai[j1]);
+                const __m128 x1r = _mm_sub_ps(ar[j], ar[j1]), x1i = _mm_sub_ps(ai[j], ai[j1]);
+                const __m128 x2r = _mm_add_ps(ar[j2], ar[j3]), x2i = _mm_add_ps(ai[j2], ai[j3]);
+                const __m128 x3r = _mm_sub_ps(ar[j2], ar[j3]), x3i = _mm_sub_ps(ai[j2], ai[j3]);
+                ar[j]  = _mm_add_ps(x0r, x2r); ai[j]  = _mm_add_ps(x0i, x2i);
+                ar[j2] = _mm_sub_ps(x0i, x2i); ai[j2] = _mm_sub_ps(x2r, x0r);
+                const __m128 r68 = _mm_add_ps(x1r, x3i), r67 = _mm_sub_ps(x1i, x3r);
+                ar[j1] = _mm_mul_ps(wk1r_v, _mm_add_ps(r68, r67));
+                ai[j1] = _mm_mul_ps(wk1r_v, _mm_sub_ps(r67, r68));
+                const __m128 r62 = _mm_sub_ps(x3i, x1r), r63 = _mm_add_ps(x1i, x3r);
+                ar[j3] = _mm_mul_ps(wk1r_v, _mm_add_ps(r62, r63));
+                ai[j3] = _mm_mul_ps(wk1r_v, _mm_sub_ps(r62, r63));
+            }
+            int k1 = 1;
+            for (int k = 8; k < ncplx; k += 4) {
+                k1++;
+                const e4_cft_w* g = &pw[k1];
+                const __m128 v_wk1r = _mm_set1_ps(g->wk1r), v_wk1i = _mm_set1_ps(g->wk1i);
+                const __m128 v_wk2r = _mm_set1_ps(g->wk2r), v_wk2i = _mm_set1_ps(g->wk2i);
+                const __m128 v_wk3r = _mm_set1_ps(g->wk3r), v_wk3i = _mm_set1_ps(g->wk3i);
+                {
+                    const int j = k, j1 = k + 1, j2 = k + 2, j3 = k + 3;
+                    const __m128 x0r = _mm_add_ps(ar[j], ar[j1]), x0i = _mm_add_ps(ai[j], ai[j1]);
+                    const __m128 x1r = _mm_sub_ps(ar[j], ar[j1]), x1i = _mm_sub_ps(ai[j], ai[j1]);
+                    const __m128 x2r = _mm_add_ps(ar[j2], ar[j3]), x2i = _mm_add_ps(ai[j2], ai[j3]);
+                    const __m128 x3r = _mm_sub_ps(ar[j2], ar[j3]), x3i = _mm_sub_ps(ai[j2], ai[j3]);
+                    ar[j] = _mm_add_ps(x0r, x2r); ai[j] = _mm_add_ps(x0i, x2i);
+                    const __m128 d0r = _mm_sub_ps(x0r, x2r), d0i = _mm_sub_ps(x0i, x2i);
+                    ar[j2] = e4_fma4(v_wk2r, d0r, _mm_mul_ps(v_wk2i, d0i));
+                    ai[j2] = e4_fms4(v_wk2r, d0i, _mm_mul_ps(v_wk2i, d0r));
+                    const __m128 u1r = _mm_add_ps(x1r, x3i), u1i = _mm_sub_ps(x1i, x3r);
+                    ar[j1] = e4_fma4(v_wk1r, u1r, _mm_mul_ps(v_wk1i, u1i));
+                    ai[j1] = e4_fms4(v_wk1r, u1i, _mm_mul_ps(v_wk1i, u1r));
+                    const __m128 u3r = _mm_sub_ps(x1r, x3i), u3i = _mm_add_ps(x1i, x3r);
+                    ar[j3] = e4_fma4(v_wk3r, u3r, _mm_mul_ps(v_wk3i, u3i));
+                    ai[j3] = e4_fms4(v_wk3r, u3i, _mm_mul_ps(v_wk3i, u3r));
+                }
+            }
+            l = 4;
+            continue;
+        }
         for (int j = 0; j < l; j++) {
             const int j1 = j + l, j2 = j1 + l, j3 = j2 + l;
             const __m128 x0r = _mm_add_ps(ar[j], ar[j1]), x0i = _mm_add_ps(ai[j], ai[j1]);

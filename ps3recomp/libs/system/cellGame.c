@@ -63,10 +63,10 @@ static inline int game_log_verbose(void)
     return v;
 }
 
-static size_t game_copy_path(char* dst, size_t cap,
-                             const char* p0, size_t l0,
-                             const char* p1, size_t l1,
-                             const char* p2, size_t l2)
+static inline size_t game_copy_path(char* dst, size_t cap,
+                                    const char* p0, size_t l0,
+                                    const char* p1, size_t l1,
+                                    const char* p2, size_t l2)
 {
     if (!cap) return 0;
     size_t pos = 0;
@@ -81,12 +81,13 @@ static size_t game_copy_path(char* dst, size_t cap,
     return pos;
 }
 
-static inline void game_copy_str(char* dst, size_t cap, const char* src)
+static inline size_t game_copy_str(char* dst, size_t cap, const char* src)
 {
-    if (!cap) return;
+    if (!cap) return 0;
     size_t n = strnlen(src, cap - 1);
     memcpy(dst, src, n);
     dst[n] = '\0';
+    return n;
 }
 
 #ifdef _WIN32
@@ -120,6 +121,7 @@ static inline int game_cas32(int32_t* p, int32_t expected, int32_t desired)
  * -----------------------------------------------------------------------*/
 
 static char s_title_id[64]  = "BLES00000";
+static size_t s_title_id_len = sizeof("BLES00000") - 1;
 static char s_title[256]    = "Unknown Title";
 static char s_version[16]   = "01.00";
 static char s_system_ver[16] = "00.0000";
@@ -202,6 +204,7 @@ static u32  s_game_type = CELL_GAME_GAMETYPE_DISC;
  * semaphore forever. */
 static int  s_check_is_disc = 1;
 static char s_check_dir[64] = "";
+static size_t s_check_dir_len = 0;
 
 static int dir_exists(const char* path);
 
@@ -313,17 +316,13 @@ static s32 content_free_kb(void)
 void cellGame_set_title_id(const char* title_id)
 {
     if (!title_id) return;
-    size_t n = strnlen(title_id, sizeof(s_title_id) - 1);
-    memcpy(s_title_id, title_id, n);
-    s_title_id[n] = '\0';
+    s_title_id_len = game_copy_str(s_title_id, sizeof(s_title_id), title_id);
 }
 
 void cellGame_set_title(const char* title)
 {
     if (!title) return;
-    size_t n = strnlen(title, sizeof(s_title) - 1);
-    memcpy(s_title, title, n);
-    s_title[n] = '\0';
+    game_copy_str(s_title, sizeof(s_title), title);
 }
 
 /* The game's display name, straight from PARAM.SFO's TITLE. The boot harness
@@ -458,7 +457,7 @@ void cellGame_init_from_paramsfo(const char* sfo_path)
     };
     unsigned mask = sfo_read_multi(sfo_path, reqs, 5u);
     if ((mask & (1u << 0)) && tid[0]) {
-        game_copy_str(s_title_id, sizeof(s_title_id), tid);
+        s_title_id_len = game_copy_str(s_title_id, sizeof(s_title_id), tid);
         game_log_sfo_title(sfo_path, s_title_id);
     } else {
         game_log_sfo_missing(sfo_path, s_title_id);
@@ -495,7 +494,7 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
     /* Build paths based on title ID */
     const char* root = content_root();
     size_t rlen = s_content_path_len;
-    size_t tlen = strlen(s_title_id);
+    size_t tlen = s_title_id_len;
     size_t base_len = game_copy_path(s_content_info_path, sizeof(s_content_info_path),
                                      root, rlen, "/", 1, s_title_id, tlen);
     game_copy_path(s_usrdir_path, sizeof(s_usrdir_path),
@@ -538,11 +537,7 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
     /* Open a check session for the BOOT content (disc titles boot from
      * /dev_bdvd, not from the game-data dir). */
     s_check_is_disc = (s_game_type == CELL_GAME_GAMETYPE_DISC);
-    {
-        size_t n = strnlen(s_title_id, sizeof(s_check_dir) - 1);
-        memcpy(s_check_dir, s_title_id, n);
-        s_check_dir[n] = '\0';
-    }
+    s_check_dir_len = game_copy_str(s_check_dir, sizeof(s_check_dir), s_title_id);
     game_log_boot_check_result(s_game_type, s_title_id);
     return CELL_OK;
 }
@@ -558,7 +553,7 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
     if (GAME_UNLIKELY(game_log_verbose()))
         game_log_content_permit(s_check_is_disc);
 
-    size_t clen = 0;
+    size_t clen = s_check_dir_len;
     if (!s_check_is_disc) {
         /* Ensure directories exist. IMPORTANT: also create them at the SAME host
          * location the VFS (ppu_fs.cpp host_path) maps /dev_hdd0/game/<title>/ to,
@@ -566,7 +561,6 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
          * ./gamedata/dev_hdd0/game/... which cellFs never looks at, so a game that
          * polls cellFsStat for its game-data USRDIR (LBP's boot bringup stage) stalls
          * forever and exits. Create it where cellFs will actually find it. */
-        clen = strlen(s_check_dir);
         ensure_dirs(s_content_info_path);
         ensure_dirs(s_usrdir_path);
         {
@@ -626,10 +620,10 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
 
     /* Open a check session for this content; the next ContentPermit reports
      * its paths (disc -> /dev_bdvd/PS3_GAME, else the game-data dir). */
-    s_check_is_disc = (type == CELL_GAME_GAMETYPE_DISC);
-    size_t dlen = strnlen(check_dir, sizeof(s_check_dir) - 1);
-    memcpy(s_check_dir, check_dir, dlen);
-    s_check_dir[dlen] = '\0';
+    const int is_disc = (type == CELL_GAME_GAMETYPE_DISC);
+    s_check_is_disc = is_disc;
+    s_check_dir_len = game_copy_str(s_check_dir, sizeof(s_check_dir), check_dir);
+    const size_t dlen = s_check_dir_len;
 
     uint32_t size_ea = (uint32_t)(uintptr_t)size;
     if (size_ea) {
@@ -641,7 +635,7 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
     /* Disc-content check (type 1 = CELL_GAME_GAMETYPE_DISC): the disc is
      * inherently present (mounted via the VFS root); a NOTFOUND here makes
      * disc titles bail out of boot. */
-    if (type == 1)
+    if (is_disc)
         return CELL_OK;
 
     const char* root = content_root();
@@ -852,7 +846,9 @@ s32 cellGameSetParamString(s32 id, const char* buf)
             return CELL_OK;
         }
     }
-    game_copy_str(dst, cap, src);
+    size_t n = game_copy_str(dst, cap, src);
+    if (dst == s_title_id)
+        s_title_id_len = n;
     game_log_set_param(id, dst);
     return CELL_OK;
 }
@@ -965,7 +961,7 @@ s32 cellGameCreateGameData(CellGameSetInitParams* init, char* tmp_contentInfoPat
      * s_check_dir is the dirName from the check session that immediately
      * precedes this call, which is exactly what firmware creates. */
     const char* create_dir = s_check_dir[0] ? s_check_dir : s_title_id;
-    size_t dlen = strlen(create_dir);
+    size_t dlen = s_check_dir[0] ? s_check_dir_len : s_title_id_len;
     const char* root = content_root();
 
     char path[CELL_GAME_PATH_MAX];
@@ -1057,7 +1053,7 @@ s32 cellGameGetLocalWebContentPath(char* path)
     if (!vm_base)
         return CELL_GAME_ERROR_PARAM;
     game_copy_path((char*)(vm_base + path_ea), CELL_GAME_PATH_MAX,
-                   "/dev_hdd0/game/", 15, s_title_id, strlen(s_title_id),
+                   "/dev_hdd0/game/", 15, s_title_id, s_title_id_len,
                    "/USRDIR/web", 11);
 
     return CELL_OK;
@@ -1091,7 +1087,7 @@ s32 cellGameContentErrorDialog(s32 type, s32 errNeedSizeKB, const char* dirName)
 {
     /* dirName is a GUEST address; translate before use (same as DataCheck). */
     uint32_t dir_ea = (uint32_t)(uintptr_t)dirName;
-    const char* dir = dir_ea ? (const char*)(vm_base + dir_ea) : "<null>";
+    const char* dir = (dir_ea && vm_base) ? (const char*)(vm_base + dir_ea) : "<null>";
 
     const char* what;
     switch (type) {

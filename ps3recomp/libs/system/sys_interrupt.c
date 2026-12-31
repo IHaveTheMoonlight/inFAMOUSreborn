@@ -21,11 +21,6 @@
 #  define INTR_ALIGN64 __declspec(align(64))
 static __forceinline u32 intr_load_rlx32(const volatile u32* p) { return *p; }
 static __forceinline void intr_store_rlx32(volatile u32* p, u32 v) { *p = v; }
-static __forceinline u32 intr_load_acq32(const volatile u32* p) {
-    u32 v = *p;
-    _ReadBarrier();
-    return v;
-}
 static __forceinline u32 intr_fetch_and32(volatile u32* p, u32 v) {
     return (u32)InterlockedAnd((volatile LONG*)p, (LONG)v);
 }
@@ -45,9 +40,6 @@ static inline u32 intr_load_rlx32(const volatile u32* p) {
 }
 static inline void intr_store_rlx32(volatile u32* p, u32 v) {
     __atomic_store_n(p, v, __ATOMIC_RELAXED);
-}
-static inline u32 intr_load_acq32(const volatile u32* p) {
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
 static inline u32 intr_fetch_and32(volatile u32* p, u32 v) {
     return __atomic_fetch_and(p, v, __ATOMIC_ACQ_REL);
@@ -154,7 +146,7 @@ s32 sys_interrupt_tag_create(sys_interrupt_tag_t* tag, u32 intrtag, u32 classId)
         const int i = intr_first_free_bit(free_mask);
         const u32 bit = 1u << i;
         u32 prev;
-        if (intr_cas32(&s_tag_inuse, mask, mask | bit, &prev)) {
+        if (INTR_LIKELY(intr_cas32(&s_tag_inuse, mask, mask | bit, &prev))) {
             s_tags[i].classId = classId;
             vm_write32((u32)(uintptr_t)tag, (u32)i);
             return CELL_OK;
@@ -187,8 +179,9 @@ s32 sys_interrupt_thread_establish(sys_interrupt_thread_handle_t* handle,
         intr_log_thread_establish(tag);
 
     if (!handle) return (s32)CELL_INTERRUPT_ERROR_INVAL;
+    /* The tag bit is the whole tag state; relaxed coherence is enough. */
     if (tag >= SYS_INTERRUPT_TAG_MAX ||
-        !(intr_load_acq32(&s_tag_inuse) & (1u << tag)))
+        !(intr_load_rlx32(&s_tag_inuse) & (1u << tag)))
         return (s32)CELL_INTERRUPT_ERROR_NOT_FOUND;
 
     u32 mask = intr_load_rlx32(&s_thread_inuse);
@@ -199,7 +192,7 @@ s32 sys_interrupt_thread_establish(sys_interrupt_thread_handle_t* handle,
         const int i = intr_first_free_bit(free_mask);
         const u32 bit = 1u << i;
         u32 prev;
-        if (intr_cas32(&s_thread_inuse, mask, mask | bit, &prev)) {
+        if (INTR_LIKELY(intr_cas32(&s_thread_inuse, mask, mask | bit, &prev))) {
             s_threads[i].tag = tag;
             s_threads[i].intrthread = intrthread;
             s_threads[i].arg = arg;

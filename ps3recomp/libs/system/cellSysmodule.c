@@ -15,11 +15,6 @@
 #  define SYSMOD_ALIGN64 __declspec(align(64))
 static __forceinline u32 sysmodule_load_rlx32(const volatile u32* p) { return *p; }
 static __forceinline void sysmodule_store_rlx32(volatile u32* p, u32 v) { *p = v; }
-static __forceinline u32 sysmodule_load_acq32(const volatile u32* p) {
-    u32 v = *p;
-    _ReadBarrier();
-    return v;
-}
 static __forceinline u32 sysmodule_fetch_or32(volatile u32* p, u32 v) {
     return (u32)InterlockedOr((volatile LONG*)p, (LONG)v);
 }
@@ -36,9 +31,6 @@ static inline u32 sysmodule_load_rlx32(const volatile u32* p) {
 }
 static inline void sysmodule_store_rlx32(volatile u32* p, u32 v) {
     __atomic_store_n(p, v, __ATOMIC_RELAXED);
-}
-static inline u32 sysmodule_load_acq32(const volatile u32* p) {
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
 static inline u32 sysmodule_fetch_or32(volatile u32* p, u32 v) {
     return __atomic_fetch_or(p, v, __ATOMIC_RELEASE);
@@ -216,6 +208,8 @@ s32 cellSysmoduleIsLoaded(u16 id)
     if (SYSMOD_UNLIKELY(!bit))
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 
-    return (sysmodule_load_acq32(&s_module_loaded_bits[word]) & bit)
+    /* The loaded bit is the whole state: a relaxed atomic load already gives
+     * coherence without paying an acquire barrier on ARM. */
+    return (sysmodule_load_rlx32(&s_module_loaded_bits[word]) & bit)
          ? CELL_OK : CELL_SYSMODULE_ERROR_UNLOADED;
 }

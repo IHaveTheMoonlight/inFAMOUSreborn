@@ -74,12 +74,6 @@ static inline const char* guest_cstr(const void* p)
     return (ea && vm_base) ? (const char*)(vm_base + ea) : NULL;
 }
 
-static const char* guest_str(const void* p)
-{
-    const char* s = guest_cstr(p);
-    return s ? s : "<null>";
-}
-
 static inline void dialog_copy_str(char* dst, size_t cap, const char* src)
 {
     if (!cap) return;
@@ -90,8 +84,8 @@ static inline void dialog_copy_str(char* dst, size_t cap, const char* src)
 
 /* Do not run a completion before Open2 returns: games establish their
  * dialog wait state after opening, then consume the result on a sysutil poll. */
-static s32 queue_dialog_callback(CellMsgDialogCallback cb, int32_t result,
-                                 void* userdata)
+static inline s32 queue_dialog_callback(CellMsgDialogCallback cb, int32_t result,
+                                        void* userdata)
 {
     return cellSysutilQueueGuestCallback((u32)(uintptr_t)cb,
         (u64)(int64_t)result, (u64)(uintptr_t)userdata);
@@ -543,7 +537,8 @@ s32 cellMsgDialogProgressBarSetMsg(u32 progressBarIndex, const char* msgString)
         if (gmsg)
             dialog_copy_str(s_progress[progressBarIndex].message,
                             sizeof(s_progress[progressBarIndex].message), gmsg);
-        printf("[cellMsgDialog] ProgressBar[%u] msg='%s'\n", progressBarIndex, guest_str(msgString));
+        printf("[cellMsgDialog] ProgressBar[%u] msg='%s'\n",
+               progressBarIndex, gmsg ? gmsg : "<null>");
     }
 
     return CELL_OK;
@@ -557,7 +552,8 @@ s32 cellMsgDialogProgressBarReset(u32 progressBarIndex)
     if (!dialog_is_open())
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
 
-    s_progress[progressBarIndex].value = 0;
+    ProgressBarState* pb = &s_progress[progressBarIndex];
+    pb->value = 0;
     printf("[cellMsgDialog] ProgressBar[%u] reset to 0%%\n", progressBarIndex);
 
     return CELL_OK;
@@ -571,12 +567,14 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
     if (!dialog_is_open())
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
 
-    s_progress[progressBarIndex].value += delta;
-    if (s_progress[progressBarIndex].value > 100)
-        s_progress[progressBarIndex].value = 100;
+    ProgressBarState* pb = &s_progress[progressBarIndex];
+    if (delta >= 100u - pb->value)
+        pb->value = 100;
+    else
+        pb->value += delta;
 
     printf("[cellMsgDialog] ProgressBar[%u] = %u%%\n",
-           progressBarIndex, s_progress[progressBarIndex].value);
+           progressBarIndex, pb->value);
 
     return CELL_OK;
 }
@@ -595,7 +593,6 @@ static DIALOG_NOINLINE void cellMsgDialog_tick_slow(void)
          * dimmed backdrop. */
         uiov_dialog_poll();
         int r = uiov_dialog_result();
-        const u32 bt = s_type & 0x00000030;
         if (!r && !uiov_dialog_was_drawn() &&
             GetTickCount64() - s_overlay_open_ms > 2000) {
             /* The overlay never rendered (no font/renderer): auto-answer rather
@@ -614,6 +611,7 @@ static DIALOG_NOINLINE void cellMsgDialog_tick_slow(void)
         if (!r) return;
         uiov_dialog_close();
         s_overlay = 0; dialog_set_open(0);
+        const u32 bt = s_type & 0x00000030;
         s32 result = (bt == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO)
                    ? (r == 2 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES)
                    : CELL_MSGDIALOG_BUTTON_OK;

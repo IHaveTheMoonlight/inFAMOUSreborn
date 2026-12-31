@@ -40,6 +40,7 @@ priv const SKY_EXTINCTION_SCALE: f32 = 0.45f32
 // without intermediate overflow/underflow.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sky_normalize_dir3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
     if !std.f32.is_finite(x) || !std.f32.is_finite(y) ||
         !std.f32.is_finite(z) {
@@ -67,6 +68,7 @@ priv fn sky_normalize_dir3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
 // non-finite component, zero length, or non-finite length) yield (0, 0, 0).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sky_normalize_dir3_x8(
     x: simd<f32, 8>,
     y: simd<f32, 8>,
@@ -126,6 +128,7 @@ priv fn sky_normalize_dir3_x8(
 // sky_sanitize_radiance.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sky_sanitize_radiance_x8(v: simd<f32, 8>) -> simd<f32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)
     let max_v = std.simd.f32x8.splat(std.f32.MAX)
@@ -137,6 +140,7 @@ priv fn sky_sanitize_radiance_x8(v: simd<f32, 8>) -> simd<f32, 8> {
 // Clamp a radiance channel to a non-negative finite value.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sky_sanitize_radiance(v: f32) -> f32 {
     if std.f32.is_nan(v) || v <= 0.0f32 {
         0.0f32
@@ -150,6 +154,7 @@ priv fn sky_sanitize_radiance(v: f32) -> f32 {
 // Unnormalized cubemap face direction for a, b in [-1, 1].
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sky_cubemap_raw_dir(
     face: u32,
     a: f32,
@@ -181,6 +186,7 @@ priv fn sky_cubemap_raw_dir(
 // Vectorized cubemap raw direction for eight (a, b) pairs.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sky_cubemap_raw_dir_x8(
     face: u32,
     a: simd<f32, 8>,

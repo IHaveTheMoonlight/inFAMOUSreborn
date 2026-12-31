@@ -19,6 +19,7 @@ namespace ps3_rsx_backend
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlt_k_match_block(
     uniq: [u16],
     off: u64,
@@ -39,6 +40,7 @@ priv fn mlt_k_match_block(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlt_k_highest_bit(mask: u32) -> i32 {
     if mask == 0u32 {
         return -1i32
@@ -48,6 +50,7 @@ priv fn mlt_k_highest_bit(mask: u32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlt_k_copy_uniq(
     uniq: [u16],
     mut dst: [u16],
@@ -69,6 +72,7 @@ priv fn mlt_k_copy_uniq(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlt_k_load_xyz8(
     xyz: [f32],
     base: u64,
@@ -99,6 +103,7 @@ priv fn mlt_k_load_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlt_k_gather_verts8(
     positions_xyz: [f32],
     unique_verts: [u16],
@@ -128,7 +133,7 @@ priv fn mlt_k_gather_verts8(
 // that validates max_meshlets / out_unique_verts capacity without touching any
 // output slice, so capacity failures return -2 with outputs untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn mlt_build_pass(
@@ -434,6 +439,7 @@ pub fn native_rsx_build_meshlets_u16(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlt_face_normal(
     positions_xyz: [f32],
     unique_verts: [u16],

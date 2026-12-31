@@ -29,6 +29,7 @@ namespace ps3_rsx_backend
 // `base`.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn csm_fast_store_vis4(
     mut out_vis: [u8],
     base: u64,
@@ -43,6 +44,7 @@ priv fn csm_fast_store_vis4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn csm_fast_store_vis8(
     mut out_vis: [u8],
     base: u64,

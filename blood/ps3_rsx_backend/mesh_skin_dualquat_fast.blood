@@ -33,6 +33,7 @@ priv const dqs_k_SLERP_DOT_THRESHOLD: f32 = 0.9995f32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dqs_k_load_xyzw8(
     xyzw: [f32],
     base: u64,
@@ -70,6 +71,7 @@ priv fn dqs_k_load_xyzw8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dqs_k_store_xyzw8(
     x: simd<f32, 8>,
     y: simd<f32, 8>,

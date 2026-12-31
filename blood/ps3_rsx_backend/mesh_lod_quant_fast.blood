@@ -87,6 +87,7 @@ priv fn mlod_k_dequant_axis(q: u16, min_v: f32, extent: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlod_k_quant8(
     v: simd<f32, 8>,
     min_v: f32,
@@ -111,6 +112,7 @@ priv fn mlod_k_quant8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlod_k_dequant8(
     q: simd<u32, 8>,
     min_v: f32,
@@ -128,6 +130,7 @@ priv fn mlod_k_dequant8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlod_k_load_xyz8(
     xyz: [f32],
     base: u64,
@@ -158,6 +161,7 @@ priv fn mlod_k_load_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlod_k_store_xyz8(
     x: simd<f32, 8>,
     y: simd<f32, 8>,
@@ -202,6 +206,7 @@ priv fn mlod_k_store_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mlod_k_gather_pos8(
     pos_xyz: [f32],
     offs: [u64; 8],

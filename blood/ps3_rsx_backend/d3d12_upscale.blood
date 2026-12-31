@@ -100,6 +100,7 @@ pub struct D3d12AllocInfo {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn align_up_u64(v: u64, align: u64) -> u64 {
     if align <= 1u64 { return v }
     (v + align - 1u64) & ((align - 1u64) ^ 0xFFFFFFFFFFFFFFFFu64)
@@ -691,6 +692,7 @@ pub fn cam_planes(m: [f32; 16]) -> (f32, f32, f32) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mul_mat4_vec4(m: [f32; 16], v: [f32; 4]) -> [f32; 4] {
     [
         m[0]*v[0] + m[1]*v[1] + m[2]*v[2] + m[3]*v[3],
@@ -873,6 +875,7 @@ pub fn UpscaleState.note_draw<Q: UpscaleFlag, F: UpscaleFlag>(
 // Pack four RGB float pixels into four little-endian RGBA8 texels (alpha 255).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn upscale_pack_rgba4(
     r: simd<f32, 4>,
     g: simd<f32, 4>,
@@ -902,6 +905,7 @@ priv fn upscale_pack_rgba4(
 // Pack eight RGB float pixels into eight little-endian RGBA8 texels (alpha 255).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn upscale_pack_rgba8(
     r: simd<f32, 8>,
     g: simd<f32, 8>,

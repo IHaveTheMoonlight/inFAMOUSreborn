@@ -18,6 +18,7 @@ namespace ps3_rsx_backend
 // Clamp one angle cosine into [-1, 1]; NaN is treated as 0 (isotropic).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vfog_clamp_cos(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32
@@ -29,6 +30,7 @@ priv fn vfog_clamp_cos(v: f32) -> f32 {
 // Sanitize a transmittance value into [0, 1]; NaN degrades to fully fogged.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vfog_clamp_trans(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32

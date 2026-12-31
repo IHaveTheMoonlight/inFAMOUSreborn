@@ -23,18 +23,21 @@ namespace ps3_rsx_backend
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssnr_nan_to_zero(v: f32) -> f32 {
     if std.f32.is_nan(v) { 0.0f32 } else { v }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssnr_idx_minus(v: u64) -> u64 {
     if v == 0u64 { 0u64 } else { v - 1u64 }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssnr_idx_plus(v: u64, last: u64) -> u64 {
     if v < last { v + 1u64 } else { last }
 }
@@ -42,6 +45,7 @@ priv fn ssnr_idx_plus(v: u64, last: u64) -> u64 {
 // Scalar reference for one view-space normal pixel (edges and vector tails).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssnr_normals_pixel(
     lin_depth: [f32],
     row: u64,
@@ -72,6 +76,7 @@ priv fn ssnr_normals_pixel(
 // Scalar reference for one Sobel magnitude pixel (edges and vector tails).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssnr_sobel_pixel(
     src: [f32],
     row: u64,
@@ -97,6 +102,7 @@ priv fn ssnr_sobel_pixel(
 // Scalar reference for one dilated min-depth pixel (edges and vector tails).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssnr_dilate_pixel(
     src: [f32],
     row: u64,
@@ -144,7 +150,7 @@ priv fn ssnr_dilate_pixel(
 // `width * height * 3` normal components. Returns `width * height`, or -1 on
 // invalid/OOB input (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_depth_to_normals_2d(
@@ -328,7 +334,7 @@ pub fn native_rsx_depth_to_normals_2d(
 // `width * height` elements long. Returns `width * height`, or -1 on
 // invalid/OOB input (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_sobel_mag_2d_f32(
@@ -472,7 +478,7 @@ pub fn native_rsx_sobel_mag_2d_f32(
 // `width * height` elements long. Returns `width * height`, or -1 on
 // invalid/OOB input (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_depth_dilate_min_3x3(

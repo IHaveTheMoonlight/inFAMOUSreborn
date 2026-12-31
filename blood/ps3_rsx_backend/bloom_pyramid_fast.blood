@@ -20,6 +20,7 @@ namespace ps3_rsx_backend
 // above `max_clamp` (including +Inf) saturate to `max_clamp`.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bloom_prefilter_component(v: f32, max_clamp: f32) -> f32 {
     if std.f32.is_nan(v) || v <= 0.0f32 {
         0.0f32
@@ -33,6 +34,7 @@ priv fn bloom_prefilter_component(v: f32, max_clamp: f32) -> f32 {
 // Rec.709 luminance clamped to be non-negative and NaN-safe.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bloom_karis_luma(r: f32, g: f32, b: f32) -> f32 {
     let l = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
     if std.f32.is_nan(l) || l < 0.0f32 {
@@ -45,6 +47,7 @@ priv fn bloom_karis_luma(r: f32, g: f32, b: f32) -> f32 {
 // Karis firefly-suppression weight 1 / (1 + luma).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bloom_karis_weight(r: f32, g: f32, b: f32) -> f32 {
     1.0f32 / (1.0f32 + bloom_karis_luma(r, g, b))
 }
@@ -52,6 +55,7 @@ priv fn bloom_karis_weight(r: f32, g: f32, b: f32) -> f32 {
 // Clamp a signed coordinate to [0, max_index].
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bloom_clamp_index(raw: i64, max_index: i64) -> u64 {
     let c = if raw < 0i64 {
         0i64
@@ -799,6 +803,7 @@ pub fn native_rsx_bloom_upsample_tent_add_rgb32f(
 // One scalar chromatic-aberration output pixel (edges and vector tails).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bloom_k_chroma_pixel(
     src_row: [u8],
     x: u64,

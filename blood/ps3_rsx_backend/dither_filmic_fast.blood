@@ -21,6 +21,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_bayer2(by: u32, bx: u32) -> u32 {
     if by == 0u32 {
         if bx == 0u32 {
@@ -68,6 +69,7 @@ pub fn native_rsx_bayer4x4_threshold(x: u32, y: u32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_fract(v: f32) -> f32 {
     let f = v - std.f32.floor(v)
     if !(f >= 0.0f32) {
@@ -108,6 +110,7 @@ pub fn native_rsx_ign_noise_2d(x: u32, y: u32, frame_idx: u32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_sanitize_hdr(v: f32) -> f32 {
     if std.f32.is_nan(v) || v <= 0.0f32 {
         return 0.0f32
@@ -124,6 +127,7 @@ priv fn dth_sanitize_hdr(v: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_sanitize_ldr(v: f32) -> f32 {
     if std.f32.is_nan(v) || v <= 0.0f32 {
         return 0.0f32
@@ -137,6 +141,7 @@ priv fn dth_sanitize_ldr(v: f32) -> f32 {
 // Vector [0, 1] clamp matching dth_clamp01/dth_sanitize_ldr bit-for-bit.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_clamp01_v(v: simd<f32, 4>) -> simd<f32, 4> {
     let zero = std.simd.f32x4.splat(0.0f32)
     let one = std.simd.f32x4.splat(1.0f32)
@@ -148,6 +153,7 @@ priv fn dth_clamp01_v(v: simd<f32, 4>) -> simd<f32, 4> {
 // Vector HDR sanitize matching dth_sanitize_hdr.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_sanitize_hdr_v(v: simd<f32, 4>) -> simd<f32, 4> {
     let zero = std.simd.f32x4.splat(0.0f32)
     let max_hdr = std.simd.f32x4.splat(1.0e30f32)
@@ -159,6 +165,7 @@ priv fn dth_sanitize_hdr_v(v: simd<f32, 4>) -> simd<f32, 4> {
 // Vector [0, 1] clamp matching dth_clamp01/dth_sanitize_ldr bit-for-bit (8-wide).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_clamp01_v8(v: simd<f32, 8>) -> simd<f32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)
     let one = std.simd.f32x8.splat(1.0f32)
@@ -170,6 +177,7 @@ priv fn dth_clamp01_v8(v: simd<f32, 8>) -> simd<f32, 8> {
 // Vector HDR sanitize matching dth_sanitize_hdr (8-wide).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_sanitize_hdr_v8(v: simd<f32, 8>) -> simd<f32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)
     let max_hdr = std.simd.f32x8.splat(1.0e30f32)
@@ -397,6 +405,7 @@ pub fn native_rsx_reinhard_luma_tonemap_batch(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_clamp01(v: f32) -> f32 {
     if std.f32.is_nan(v) || v <= 0.0f32 {
         return 0.0f32
@@ -418,6 +427,7 @@ priv fn dth_clamp01(v: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_quantize_channel(v: f32, dither: f32) -> u8 {
     let x = dth_clamp01(v) + dither
     let xc = dth_clamp01(x)
@@ -428,6 +438,7 @@ priv fn dth_quantize_channel(v: f32, dither: f32) -> u8 {
 // Quantize four dithered channels at once into 0..255 integers.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_quantize4_ch(
     v: simd<f32, 4>,
     dither: simd<f32, 4>,
@@ -447,6 +458,7 @@ priv fn dth_quantize4_ch(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_bayer_dither4(x: u32, y: u32) -> simd<f32, 4> {
     let noises = std.simd.f32x4.from_array([
         native_rsx_bayer4x4_threshold(x, y),
@@ -464,6 +476,7 @@ priv fn dth_bayer_dither4(x: u32, y: u32) -> simd<f32, 4> {
 // f32 is integral, so the fractional part is exactly 0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_fract_unit_v(v: simd<f32, 4>) -> simd<f32, 4> {
     let zero = std.simd.f32x4.splat(0.0f32)
     let big = std.simd.f32x4.splat(8388608.0f32)
@@ -474,6 +487,7 @@ priv fn dth_fract_unit_v(v: simd<f32, 4>) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_ign_dither4(x: u32, y: u32, frame_idx: u32) -> simd<f32, 4> {
     let frame_f = std.simd.f32x4.splat(frame_idx.to_f32())
     let xv = std.simd.u32x4.to_f32(std.simd.u32x4.from_array([
@@ -516,6 +530,7 @@ priv fn dth_ign_dither4(x: u32, y: u32, frame_idx: u32) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_quantize_store4(
     src_rgb32f: [f32],
     mut dst_rgba8: [u8],
@@ -556,6 +571,7 @@ priv fn dth_quantize_store4(
 // Quantize eight dithered channels at once into 0..255 integers.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_quantize8_ch(
     v: simd<f32, 8>,
     dither: simd<f32, 8>,
@@ -576,6 +592,7 @@ priv fn dth_quantize8_ch(
 // Vectorized 4x4 Bayer threshold for eight horizontal pixels.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_bayer_dither8(x: u32, y: u32) -> simd<f32, 8> {
     let xv = std.simd.u32x8.from_array([
         x, x + 1u32, x + 2u32, x + 3u32,
@@ -606,6 +623,7 @@ priv fn dth_bayer_dither8(x: u32, y: u32) -> simd<f32, 8> {
 // Non-negative finite fractional part matching dth_fract (8-wide).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_fract_unit_v8(v: simd<f32, 8>) -> simd<f32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)
     let big = std.simd.f32x8.splat(8388608.0f32)
@@ -617,6 +635,7 @@ priv fn dth_fract_unit_v8(v: simd<f32, 8>) -> simd<f32, 8> {
 // Vectorized Interleaved Gradient Noise dither for eight horizontal pixels.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_ign_dither8(x: u32, y: u32, frame_idx: u32) -> simd<f32, 8> {
     let frame_f = std.simd.f32x8.splat(frame_idx.to_f32())
     let xv = std.simd.u32x8.to_f32(std.simd.u32x8.from_array([
@@ -660,6 +679,7 @@ priv fn dth_ign_dither8(x: u32, y: u32, frame_idx: u32) -> simd<f32, 8> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dth_quantize_store8(
     src_rgb32f: [f32],
     mut dst_rgba8: [u8],

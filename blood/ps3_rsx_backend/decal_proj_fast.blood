@@ -14,6 +14,7 @@ namespace ps3_rsx_backend
 // Pack eight 0/1 inside bits into little-endian bytes for a u64 store.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dec_pack_mask8(mask: u32) -> u64 {
     let b0 = (mask & 1u32).to_u64()
     let b1 = ((mask >> 1u32) & 1u32).to_u64()

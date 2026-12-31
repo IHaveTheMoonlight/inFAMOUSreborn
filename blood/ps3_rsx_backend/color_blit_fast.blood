@@ -57,6 +57,26 @@ priv fn col_blt_yuv_pack(c: i32, d: i32, e: i32) -> u32 {
         0xFF000000u32
 }
 
+// Arithmetic right shift by 8 on four exact small integers held in f32.
+// Matches `x >> 8` (floor division by 256, including negatives) bit-exactly.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn col_blt_shift8_f32x4(num: simd<f32, 4>) -> simd<i32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let q = std.simd.f32x4.mul(num, std.simd.f32x4.splat(1.0f32 / 256.0f32))
+    let t = std.simd.f32x4.to_i32(q)
+    let tf = std.simd.i32x4.to_f32(t)
+    let frac = std.simd.f32x4.sub(q, tf)
+    let neg_nonint = (q < zero) & (frac != zero)
+    let dec = std.simd.i32x4.splat(1i32)
+    std.simd.i32x4.select(
+        neg_nonint,
+        std.simd.i32x4.wrapping_sub(t, dec),
+        t,
+    )
+}
+
 // Arithmetic right shift by 8 on eight exact small integers held in f32.
 // Matches `x >> 8` (floor division by 256, including negatives) bit-exactly.
 @inline(always)
@@ -139,6 +159,13 @@ pub fn native_rsx_yuv420_to_rgba8(
     let s100 = std.simd.f32x8.splat(100.0f32)
     let s208 = std.simd.f32x8.splat(208.0f32)
     let s516 = std.simd.f32x8.splat(516.0f32)
+    let s16_4 = std.simd.f32x4.splat(16.0f32)
+    let s128_4 = std.simd.f32x4.splat(128.0f32)
+    let s298_4 = std.simd.f32x4.splat(298.0f32)
+    let s409_4 = std.simd.f32x4.splat(409.0f32)
+    let s100_4 = std.simd.f32x4.splat(100.0f32)
+    let s208_4 = std.simd.f32x4.splat(208.0f32)
+    let s516_4 = std.simd.f32x4.splat(516.0f32)
     let y: u32 = 0u32
     while y < height {
         let srow = y.to_u64() * yp
@@ -224,6 +251,66 @@ pub fn native_rsx_yuv420_to_rgba8(
                 doff,
             )
             x += 8u32
+        }
+        while x + 3u32 < width {
+            let uv_off = uvrow + (x >> 1u32).to_u64()
+            let u0_4 = u_plane[uv_off].to_f32()
+            let u1_4 = u_plane[uv_off + 1u64].to_f32()
+            let v0_4 = v_plane[uv_off].to_f32()
+            let v1_4 = v_plane[uv_off + 1u64].to_f32()
+            let yo = srow + x.to_u64()
+            let y4 = std.simd.f32x4.from_array([
+                y_plane[yo].to_f32(),
+                y_plane[yo + 1u64].to_f32(),
+                y_plane[yo + 2u64].to_f32(),
+                y_plane[yo + 3u64].to_f32(),
+            ])
+            let u4 = std.simd.f32x4.from_array([u0_4, u0_4, u1_4, u1_4])
+            let v4 = std.simd.f32x4.from_array([v0_4, v0_4, v1_4, v1_4])
+            let c = std.simd.f32x4.sub(y4, s16_4)
+            let d = std.simd.f32x4.sub(u4, s128_4)
+            let e = std.simd.f32x4.sub(v4, s128_4)
+            let yv = std.simd.f32x4.mul(s298_4, c)
+            let rnum = std.simd.f32x4.add(
+                std.simd.f32x4.add(yv, std.simd.f32x4.mul(s409_4, e)),
+                s128_4,
+            )
+            let gnum = std.simd.f32x4.add(
+                std.simd.f32x4.sub(
+                    std.simd.f32x4.sub(yv, std.simd.f32x4.mul(s100_4, d)),
+                    std.simd.f32x4.mul(s208_4, e),
+                ),
+                s128_4,
+            )
+            let bnum = std.simd.f32x4.add(
+                std.simd.f32x4.add(yv, std.simd.f32x4.mul(s516_4, d)),
+                s128_4,
+            )
+            let ra = std.simd.i32x4.to_array(
+                std.simd.i32x4.clamp(col_blt_shift8_f32x4(rnum), 0i32, 255i32),
+            )
+            let ga = std.simd.i32x4.to_array(
+                std.simd.i32x4.clamp(col_blt_shift8_f32x4(gnum), 0i32, 255i32),
+            )
+            let ba = std.simd.i32x4.to_array(
+                std.simd.i32x4.clamp(col_blt_shift8_f32x4(bnum), 0i32, 255i32),
+            )
+            let doff = drow + x.to_u64() * 4u64
+            std.simd.u32x4.store(
+                std.simd.u32x4.from_array([
+                    ra[0].to_u32() | (ga[0].to_u32() << 8u32) |
+                        (ba[0].to_u32() << 16u32) | 0xFF000000u32,
+                    ra[1].to_u32() | (ga[1].to_u32() << 8u32) |
+                        (ba[1].to_u32() << 16u32) | 0xFF000000u32,
+                    ra[2].to_u32() | (ga[2].to_u32() << 8u32) |
+                        (ba[2].to_u32() << 16u32) | 0xFF000000u32,
+                    ra[3].to_u32() | (ga[3].to_u32() << 8u32) |
+                        (ba[3].to_u32() << 16u32) | 0xFF000000u32,
+                ]),
+                mut dst_rgba,
+                doff,
+            )
+            x += 4u32
         }
         while x + 1u32 < width {
             let uv_off = uvrow + (x >> 1u32).to_u64()

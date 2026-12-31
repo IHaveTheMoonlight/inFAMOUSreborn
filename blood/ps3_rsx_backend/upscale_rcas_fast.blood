@@ -19,6 +19,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ups_u32_to_f32x4(packed: u32) -> simd<f32, 4> {
     std.simd.f32x4.from_array([
         (packed & 0xFFu32).to_f32(),
@@ -31,6 +32,7 @@ priv fn ups_u32_to_f32x4(packed: u32) -> simd<f32, 4> {
 // Load one RGBA8 texel from `src` at `at` as four f32 channels.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ups_load_pixel_f32x4(src: [u8], at: u64) -> simd<f32, 4> {
     ups_u32_to_f32x4(std.bytes.load_u32_le(src, at))
 }
@@ -39,6 +41,7 @@ priv fn ups_load_pixel_f32x4(src: [u8], at: u64) -> simd<f32, 4> {
 // matching ups_f32_to_u8 lane for lane.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ups_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
     let clamped = std.simd.f32x4.clamp(v, 0.0f32, 255.0f32)
     let rounded = std.simd.f32x4.add(
@@ -51,6 +54,7 @@ priv fn ups_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
 // Round eight f32 channels to [0..255] u32 lanes.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ups_f32x8_to_u32x8(v: simd<f32, 8>) -> simd<u32, 8> {
     let clamped = std.simd.f32x8.clamp(v, 0.0f32, 255.0f32)
     let rounded = std.simd.f32x8.add(
@@ -63,6 +67,7 @@ priv fn ups_f32x8_to_u32x8(v: simd<f32, 8>) -> simd<u32, 8> {
 // Unpack two little-endian RGBA8 texels into eight f32 channels.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ups_u32_pair_to_f32x8(p0: u32, p1: u32) -> simd<f32, 8> {
     std.simd.f32x8.from_array([
         (p0 & 0xFFu32).to_f32(),
@@ -79,6 +84,7 @@ priv fn ups_u32_pair_to_f32x8(p0: u32, p1: u32) -> simd<f32, 8> {
 // Pack four rounded channels into one little-endian RGBA8 word.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ups_pack_rgba8(
     r: u32,
     g: u32,

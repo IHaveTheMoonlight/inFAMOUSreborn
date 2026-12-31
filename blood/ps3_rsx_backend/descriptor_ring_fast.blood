@@ -206,6 +206,7 @@ pub fn native_rsx_pack_sampler_key_u64(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn desc_rg_next_span(
     offsets: [u32],
     sizes: [u32],

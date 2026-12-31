@@ -75,6 +75,7 @@ pub fn native_rsx_gaussian_weights_1d(
 // One clamp-to-edge blur output tap sequence; shared by scalar edges/tails.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pcf_k_blur_tap_scalar(
     src: [f32],
     x: u64,

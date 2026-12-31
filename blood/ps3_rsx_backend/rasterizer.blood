@@ -157,11 +157,13 @@ pub fn SoftTexture.solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) ->
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn wrap_coord(v: i32, dim: i32, wrap_mode: u8) -> i32 {
     if dim <= 0i32 { return 0i32 }
     if wrap_mode == RSX_WRAP_REPEAT {
@@ -178,6 +180,7 @@ priv fn wrap_coord(v: i32, dim: i32, wrap_mode: u8) -> i32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn load_f4_slice(pixels: [u8], w: u32, h: u32, x: i32, y: i32, wrap_mode: u8) -> [f32; 4] {
     let sx = wrap_coord(x, w.to_i32(), wrap_mode).to_u64()
     let sy = wrap_coord(y, h.to_i32(), wrap_mode).to_u64()
@@ -554,6 +557,7 @@ pub fn SoftwareFramebuffer.new(width: u32, height: u32) -> SoftwareFramebuffer {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn u8_from_unit(v: f32) -> u8 {
     let c = std.f32.clamp(v, 0.0f32, 1.0f32)
     (c * 255.0f32 + 0.5f32).to_u32().to_u8()
@@ -781,6 +785,7 @@ pub fn SoftwareFramebuffer.readback_center_argb(fb: SoftwareFramebuffer) -> u32 
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn apply_stencil_op(op: u32, cur: u8, r: u8) -> u8 {
     match op {
         RSX_STENCIL_ZERO => 0u8,
@@ -795,6 +800,7 @@ priv fn apply_stencil_op(op: u32, cur: u8, r: u8) -> u8 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn blend_factor_rgb(factor: u32, src: [f32; 4], dst: [f32; 4]) -> [f32; 3] {
     match factor {
         RSX_BLEND_ZERO => [0.0f32, 0.0f32, 0.0f32],
@@ -816,6 +822,7 @@ priv fn blend_factor_rgb(factor: u32, src: [f32; 4], dst: [f32; 4]) -> [f32; 3] 
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn blend_factor_a(factor: u32, src: [f32; 4], dst: [f32; 4]) -> f32 {
     match factor {
         RSX_BLEND_ZERO => 0.0f32,
@@ -830,6 +837,7 @@ priv fn blend_factor_a(factor: u32, src: [f32; 4], dst: [f32; 4]) -> f32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn blend_eq(eq: u32, s: f32, d: f32) -> f32 {
     match eq {
         RSX_BLEND_EQ_SUBTRACT => s - d,
@@ -845,6 +853,7 @@ priv fn blend_eq(eq: u32, s: f32, d: f32) -> f32 {
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (bx - ax) * (py - ay) - (by - ay) * (px - ax)
 }

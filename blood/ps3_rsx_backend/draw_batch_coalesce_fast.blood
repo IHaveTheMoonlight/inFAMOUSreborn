@@ -54,6 +54,7 @@ pub const RSX_RASTER_KEY_BITS: u32 = 19u32
 // Normalize any nonzero enable value to bit 0 without branching.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_bool_bit(value: u32) -> u32 {
     (value | (0u32 - value)) >> 31u32
 }
@@ -61,6 +62,7 @@ priv fn rsx_bool_bit(value: u32) -> u32 {
 // Load and byte-swap eight big-endian u32 words into host order.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn db_coalesce_load_words8(words_be: [u8], off: u64) -> [u32; 8] {
     let raw = std.simd.u32x8.load(words_be, off)
     let r = std.simd.u32x8.rotate_left(raw, 16u32)

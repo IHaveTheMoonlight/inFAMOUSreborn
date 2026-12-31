@@ -21,6 +21,7 @@ priv const pcss_k_min_avg_blocker_z: f32 = 1.0e-6f32
 // float finiteness / sign constraints and slice bounds.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pcss_k_sample_params_valid(
     depth_map: [f32],
     w: u32,
@@ -60,6 +61,7 @@ priv fn pcss_k_sample_params_valid(
 // Dimension conversions and clamp bounds are hoisted by the caller.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pcss_k_sample_depth_2d(
     depth_map: [f32],
     w: u64,
@@ -85,6 +87,7 @@ priv fn pcss_k_sample_depth_2d(
 // Fetch one nearest-texel depth from already clamped texel coordinates.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pcss_k_texel_depth(
     depth_map: [f32],
     w: u64,
@@ -106,6 +109,7 @@ priv fn pcss_k_texel_depth(
 // rotation / coordinate math, preserving per-sample formulas and tie order.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pcss_k_sample_depths_x8(
     depth_map: [f32],
     w: u64,

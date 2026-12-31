@@ -25,6 +25,7 @@ priv const hlum_k_LUMA_EPS: f32 = 1.0e-5f32
 // Map one finite positive luminance to its clamped [0, 63] histogram bin.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hlum_k_lum_bin(
     lum: f32,
     min_log_lum: f32,

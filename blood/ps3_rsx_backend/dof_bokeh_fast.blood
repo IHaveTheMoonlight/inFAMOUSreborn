@@ -21,6 +21,7 @@ priv const dof_k_MAX_RADIUS: u32 = 16u32
 // Sanitize a CoC sample: NaN degrades to 0.0 (in-focus / no blur).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dof_k_sanitize_coc(c: f32) -> f32 {
     if std.f32.is_nan(c) {
         0.0f32
@@ -33,6 +34,7 @@ priv fn dof_k_sanitize_coc(c: f32) -> f32 {
 // [0, max_radius]: r = clamp(floor(|c|), 0, max_radius).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dof_k_coc_radius(c: f32, max_radius: u32) -> u32 {
     let mag = std.f32.floor(std.f32.abs(dof_k_sanitize_coc(c)))
     let hi = max_radius.to_f32()
@@ -46,6 +48,7 @@ priv fn dof_k_coc_radius(c: f32, max_radius: u32) -> u32 {
 // Otherwise the sample is fully accepted (weight 1.0).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dof_k_depth_weight(c0: f32, cs: f32) -> f32 {
     if c0 > 0.0f32 && cs < c0 {
         if cs <= 0.0f32 {
@@ -61,6 +64,7 @@ priv fn dof_k_depth_weight(c0: f32, cs: f32) -> f32 {
 // Vector clamp matching std.f32.clamp: NaN / signed-zero ties pass through.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dof_k_clamp_v(
     v: simd<f32, 4>,
     lo: simd<f32, 4>,
@@ -73,6 +77,7 @@ priv fn dof_k_clamp_v(
 // Vector clamp matching std.f32.clamp (8-wide): NaN / signed-zero ties pass through.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dof_k_clamp_v8(
     v: simd<f32, 8>,
     lo: simd<f32, 8>,

@@ -22,6 +22,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lflr_k_texel_index(
     coord: f32,
     dim_f: f32,
@@ -38,6 +39,7 @@ priv fn lflr_k_texel_index(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lflr_k_nan_zero(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32

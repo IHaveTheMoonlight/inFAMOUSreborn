@@ -24,6 +24,7 @@ namespace ps3_rsx_backend
 // (never drops it, independent of host max instruction semantics).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cull_fr_max2_nan(a: f32, b: f32) -> f32 {
     if std.f32.is_nan(a) {
         return a
@@ -41,6 +42,7 @@ priv fn cull_fr_max2_nan(a: f32, b: f32) -> f32 {
 // Pack eight 0/1 visibility bits into little-endian bytes for a u64 store.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cull_fr_pack_mask8(mask: u32) -> u64 {
     let b0 = (mask & 1u32).to_u64()
     let b1 = ((mask >> 1u32) & 1u32).to_u64()
@@ -388,6 +390,7 @@ pub fn native_rsx_frustum_cull_sphere_batch(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cull_fr_hiz_pixel(
     src_d32f: [f32],
     row0: u64,

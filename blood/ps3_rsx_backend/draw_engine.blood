@@ -680,6 +680,7 @@ pub fn RsxDrawEngine.bind_target(mut eng: RsxDrawEngine, location: u32, offset: 
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tex_cache_key_hash(
     location: u32,
     offset: u32,
@@ -698,6 +699,7 @@ priv fn tex_cache_key_hash(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn tex_entry_matches(
     e: TextureCacheEntry,
     location: u32,
@@ -818,6 +820,7 @@ pub fn RsxDrawEngine.texture_get_or_upload(
 // ---- PSO Cache (positive + negative caching + 1-entry structural L1) ------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn render_state_structural_eq(a: RsxRenderState, b: RsxRenderState) -> bool {
     a.alpha_test_enable == b.alpha_test_enable &&
     a.alpha_func == b.alpha_func &&
@@ -851,6 +854,7 @@ priv fn render_state_structural_eq(a: RsxRenderState, b: RsxRenderState) -> bool
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn pso_key_structural_eq(a: PsoKey, b: PsoKey) -> bool {
     a.vp_hash == b.vp_hash &&
     a.fp_structural_hash == b.fp_structural_hash &&
@@ -912,11 +916,13 @@ pub fn RsxDrawEngine.cache_failed_pso(mut eng: RsxDrawEngine, key: PsoKey) {
 // ---- State-change deduplication -------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn viewport_eq(a: Viewport, b: Viewport) -> bool {
     a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h && a.min_z == b.min_z && a.max_z == b.max_z
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn targets_eq(a: [u32; 4], ac: u32, ad: u32, b: [u32; 4], bc: u32, bd: u32) -> bool {
     ac == bc && ad == bd && a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
 }

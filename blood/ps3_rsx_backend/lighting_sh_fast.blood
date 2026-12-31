@@ -45,6 +45,7 @@ priv const LSH_TANGENT_EPS: f32 = 1e-12f32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_k_load_xyz8(
     xyz: [f32],
     base: u64,
@@ -87,6 +88,7 @@ priv fn lsh_k_load_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_k_load_xyzw8(
     xyzw: [f32],
     base: u64,
@@ -124,6 +126,7 @@ priv fn lsh_k_load_xyzw8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_k_store_xyz8(
     x: simd<f32, 8>,
     y: simd<f32, 8>,
@@ -168,6 +171,7 @@ priv fn lsh_k_store_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_k_store_rgb8(
     r: simd<f32, 8>,
     g: simd<f32, 8>,
@@ -212,6 +216,7 @@ priv fn lsh_k_store_rgb8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_k_store_xyzw8(
     x: simd<f32, 8>,
     y: simd<f32, 8>,
@@ -271,6 +276,7 @@ priv fn lsh_k_store_xyzw8(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_sh9_eval_one(
     sh_rgb27: [f32],
     nx: f32,
@@ -463,6 +469,7 @@ pub fn native_rsx_sh9_eval_irradiance_batch(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_oct_sign_not_zero(v: f32) -> f32 {
     if v >= 0.0f32 {
         1.0f32
@@ -473,6 +480,7 @@ priv fn lsh_oct_sign_not_zero(v: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_oct_encode_one(nx: f32, ny: f32, nz: f32) -> (i16, i16) {
     let len2 = nx * nx + ny * ny + nz * nz
     let inv_len: f32 = if len2 > 0.0f32 {
@@ -504,6 +512,7 @@ priv fn lsh_oct_encode_one(nx: f32, ny: f32, nz: f32) -> (i16, i16) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_oct_decode_one(qx: i16, qy: i16) -> (f32, f32, f32) {
     let x0 = std.f32.clamp(qx.to_f32() / LSH_SNORM16_MAX, -1.0f32, 1.0f32)
     let y0 = std.f32.clamp(qy.to_f32() / LSH_SNORM16_MAX, -1.0f32, 1.0f32)
@@ -767,6 +776,7 @@ pub fn native_rsx_oct_decode_normals_sn16(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsh_orthonormalize_one(
     nx: f32,
     ny: f32,

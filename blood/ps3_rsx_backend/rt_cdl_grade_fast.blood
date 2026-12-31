@@ -20,6 +20,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cdl_k_sanitize(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32
@@ -33,6 +34,7 @@ priv fn cdl_k_sanitize(v: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cdl_k_clamp_nonneg(v: f32) -> f32 {
     if v > 0.0f32 {
         v
@@ -46,6 +48,7 @@ priv fn cdl_k_clamp_nonneg(v: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cdl_k_clamp01(v: f32) -> f32 {
     if !(v > 0.0f32) {
         0.0f32
@@ -64,6 +67,7 @@ priv fn cdl_k_clamp01(v: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cdl_k_mix32(x: u32) -> u32 {
     let z0 = x + 0x9E3779B9u32
     let z1 = (z0 ^ (z0 >> 16u32)) * 0x85EBCA6Bu32
@@ -79,9 +83,31 @@ priv fn cdl_k_mix32(x: u32) -> u32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cdl_k_unit_f32(h: u32) -> f32 {
     let top = (h >> 8u32).to_f32()
     top * (1.0f32 / 16777216.0f32)
+}
+
+// Zero-mean triangular film-grain noise for one pixel column.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cdl_k_grain_tri(x: u32, y_term: u32, seed_mix: u32) -> f32 {
+    let base = cdl_k_mix32((x * 0x9E3779B1u32) ^ y_term ^ seed_mix)
+    let u1 = cdl_k_unit_f32(cdl_k_mix32(base ^ 0x68E31DA4u32))
+    let u2 = cdl_k_unit_f32(cdl_k_mix32(base ^ 0xB5297A4Du32))
+    u1 - u2
+}
+
+// Apply one triangular grain value to a packed RGB32F pixel.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cdl_k_grain_apply_px(mut rgb: [f32], off: u64, noise: f32) {
+    rgb[off] = cdl_k_clamp_nonneg(rgb[off] + noise)
+    rgb[off + 1u64] = cdl_k_clamp_nonneg(rgb[off + 1u64] + noise)
+    rgb[off + 2u64] = cdl_k_clamp_nonneg(rgb[off + 2u64] + noise)
 }
 
 // ----------------------------------------------------------------------------
@@ -758,17 +784,22 @@ pub fn native_rsx_film_grain_apply_rgb32f(
         let row = y.to_u64() * w64
         let y_term = y * 0x85EBCA77u32
         let x: u32 = 0u32
-        while x < w {
-            let base = cdl_k_mix32(
-                (x * 0x9E3779B1u32) ^ y_term ^ seed_mix,
-            )
-            let u1 = cdl_k_unit_f32(cdl_k_mix32(base ^ 0x68E31DA4u32))
-            let u2 = cdl_k_unit_f32(cdl_k_mix32(base ^ 0xB5297A4Du32))
-            let noise = (u1 - u2) * amount
+        while x + 4u32 <= w {
+            let n0 = cdl_k_grain_tri(x, y_term, seed_mix) * amount
+            let n1 = cdl_k_grain_tri(x + 1u32, y_term, seed_mix) * amount
+            let n2 = cdl_k_grain_tri(x + 2u32, y_term, seed_mix) * amount
+            let n3 = cdl_k_grain_tri(x + 3u32, y_term, seed_mix) * amount
             let off = (row + x.to_u64()) * 3u64
-            rgb[off] = cdl_k_clamp_nonneg(rgb[off] + noise)
-            rgb[off + 1u64] = cdl_k_clamp_nonneg(rgb[off + 1u64] + noise)
-            rgb[off + 2u64] = cdl_k_clamp_nonneg(rgb[off + 2u64] + noise)
+            cdl_k_grain_apply_px(mut rgb, off, n0)
+            cdl_k_grain_apply_px(mut rgb, off + 3u64, n1)
+            cdl_k_grain_apply_px(mut rgb, off + 6u64, n2)
+            cdl_k_grain_apply_px(mut rgb, off + 9u64, n3)
+            x += 4u32
+        }
+        while x < w {
+            let noise = cdl_k_grain_tri(x, y_term, seed_mix) * amount
+            let off = (row + x.to_u64()) * 3u64
+            cdl_k_grain_apply_px(mut rgb, off, noise)
             x += 1u32
         }
         y += 1u32

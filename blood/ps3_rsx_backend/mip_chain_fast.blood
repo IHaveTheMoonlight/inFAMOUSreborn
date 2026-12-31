@@ -87,6 +87,7 @@ priv const MIP_SRGB_INV_STEP: f32 = 33.9006653f32
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_rgba8_dims(
     src: [u8],
     src_w: u32,
@@ -127,18 +128,21 @@ priv fn mip_chain_rgba8_dims(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_box4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_box4_u16(a: u16, b: u16, c: u16, d: u16) -> u32 {
     (a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_srgb_to_lin16(c: u8) -> u16 {
     MIP_SRGB_TO_LINEAR[c.to_u64()]
 }
@@ -147,6 +151,7 @@ priv fn mip_chain_srgb_to_lin16(c: u8) -> u16 {
 // piecewise-linear interpolation in sqrt(linear) for the IEC power segment.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_srgb_encode_u16(lin16: u32) -> u32 {
     let lin = lin16.to_f32() / 65535.0f32
     let encoded: f32 = if lin16 <= 205u32 {
@@ -169,12 +174,14 @@ priv fn mip_chain_srgb_encode_u16(lin16: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_unpack_normal(c: u8) -> f32 {
     (c.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_pack_normal_channel(n: f32) -> u32 {
     let v = std.f32.clamp(n * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
     std.f32.to_u32_sat(std.f32.round(v * 255.0f32))
@@ -184,6 +191,7 @@ priv fn mip_chain_pack_normal_channel(n: f32) -> u32 {
 // pixel vectors: lane k holds the packed rounded average for output pixel k.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_box4_rgba8x4(
     p00: simd<u32, 4>,
     p01: simd<u32, 4>,
@@ -204,6 +212,7 @@ priv fn mip_chain_box4_rgba8x4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_box4_rgba8x8(
     p00: simd<u32, 8>,
     p01: simd<u32, 8>,
@@ -226,6 +235,7 @@ priv fn mip_chain_box4_rgba8x8(
 // pixels per row) from two rows of an RGBA8 image.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_load_pair8(
     src: [u8],
     r0: u64,
@@ -265,6 +275,7 @@ priv fn mip_chain_load_pair8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_srgb_lane(
     lin16: u32,
     lin: f32,
@@ -291,6 +302,7 @@ priv fn mip_chain_srgb_lane(
 // f32x4 divide + sqrt for all three lanes.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mip_chain_srgb_encode_rgb3(
     r16: u32,
     g16: u32,

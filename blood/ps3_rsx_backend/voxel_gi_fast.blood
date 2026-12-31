@@ -21,6 +21,7 @@ namespace ps3_rsx_backend
 // Treat NaN as 0.0, leaving all other values unchanged.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vgi_sanitize(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32
@@ -32,6 +33,7 @@ priv fn vgi_sanitize(v: f32) -> f32 {
 // NaN -> 0.0 per lane, matching vgi_sanitize.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vgi_sanitize_x4(v: simd<f32, 4>) -> simd<f32, 4> {
     let zero = std.simd.f32x4.splat(0.0f32)
     std.simd.f32x4.select(v != v, zero, v)
@@ -40,6 +42,7 @@ priv fn vgi_sanitize_x4(v: simd<f32, 4>) -> simd<f32, 4> {
 // RGBA32F voxel offset: ((z * dim_y + y) * dim_x + x) * 4.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vgi_voxel_index(
     x: u64,
     y: u64,
@@ -54,6 +57,7 @@ priv fn vgi_voxel_index(
 // dimension is zero or the product cannot be represented in u64.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vgi_grid_elem_count(dx: u32, dy: u32, dz: u32) -> u64 {
     if dx == 0u32 || dy == 0u32 || dz == 0u32 {
         return 0u64
@@ -213,6 +217,7 @@ pub fn native_rsx_voxel_downsample_2x2x2_rgba32f(
 // bounds [0, dim-1] and returns the four interpolated channels.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vgi_trilinear_sample(
     grid: [f32],
     dx: u32,

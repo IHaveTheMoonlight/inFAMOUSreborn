@@ -39,6 +39,7 @@ priv const rnm_k_SHARPNESS_MAX: f32 = 32.0f32
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rnm_k_load_xyz8(
     xyz: [f32],
     base: u64,
@@ -81,6 +82,7 @@ priv fn rnm_k_load_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rnm_k_store_xyz8(
     x: simd<f32, 8>,
     y: simd<f32, 8>,
@@ -125,6 +127,7 @@ priv fn rnm_k_store_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rnm_k_normalize3_v(
     x: simd<f32, 8>,
     y: simd<f32, 8>,
@@ -162,6 +165,7 @@ priv fn rnm_k_normalize3_v(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rnm_k_sanitize_nan(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32
@@ -176,6 +180,7 @@ priv fn rnm_k_sanitize_nan(v: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rnm_k_normalize3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
     let len = std.f32.sqrt(x * x + y * y + z * z)
     if std.f32.is_finite(len) && len >= rnm_k_EPSILON {

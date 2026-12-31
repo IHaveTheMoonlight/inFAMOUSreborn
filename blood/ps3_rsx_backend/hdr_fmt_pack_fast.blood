@@ -20,6 +20,7 @@ namespace ps3_rsx_backend
 // Clamp to [0.0, 1.0] with NaN sanitized to 0.0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hdr_fmt_sat_unorm(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32
@@ -34,12 +35,14 @@ priv fn hdr_fmt_sat_unorm(v: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hdr_fmt_pack_unorm10(v: f32) -> u32 {
     std.f32.round(hdr_fmt_sat_unorm(v) * 1023.0f32).to_u32()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hdr_fmt_pack_unorm2(v: f32) -> u32 {
     std.f32.round(hdr_fmt_sat_unorm(v) * 3.0f32).to_u32()
 }
@@ -411,6 +414,7 @@ pub fn native_rsx_unpack_r10g10b10a2_unorm_batch(
 // finite encoding, +Inf maps to Inf. Round-to-nearest-even is used.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hdr_fmt_pack_ufield11(v: f32) -> u32 {
     if std.f32.is_nan(v) {
         return 0u32
@@ -476,6 +480,7 @@ priv fn hdr_fmt_pack_ufield11(v: f32) -> u32 {
 // Pack one f32 into a 10-bit unsigned reduced-float field (5 mantissa bits).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hdr_fmt_pack_ufield10(v: f32) -> u32 {
     if std.f32.is_nan(v) {
         return 0u32
@@ -541,6 +546,7 @@ priv fn hdr_fmt_pack_ufield10(v: f32) -> u32 {
 // Unpack one unsigned reduced-float field into f32.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hdr_fmt_unpack_ufield(bits: u32, mant_bits: u32) -> f32 {
     let mant_mask = (1u32 << mant_bits) - 1u32
     let exp = (bits >> mant_bits) & 0x1Fu32
@@ -567,6 +573,7 @@ priv fn hdr_fmt_unpack_ufield(bits: u32, mant_bits: u32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hdr_fmt_unpack_ufield_vec4(
     bits: simd<u32, 4>,
     mant_bits: u32,
@@ -616,6 +623,7 @@ priv fn hdr_fmt_unpack_ufield_vec4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hdr_fmt_unpack_ufield_vec8(
     bits: simd<u32, 8>,
     mant_bits: u32,

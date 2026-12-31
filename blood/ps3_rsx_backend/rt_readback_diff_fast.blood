@@ -20,6 +20,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rbd_abs_diff_channel(a: u32, b: u32) -> u32 {
     if a >= b {
         a - b
@@ -34,6 +35,7 @@ priv fn rbd_abs_diff_channel(a: u32, b: u32) -> u32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rbd_pixel_differs(a_word: u32, b_word: u32, tolerance: u32) -> bool {
     if a_word == b_word {
         return false

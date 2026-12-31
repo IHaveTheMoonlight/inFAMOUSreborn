@@ -38,6 +38,7 @@ priv const TNG_SNORM10_MAX: f32 = 511.0f32
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tng_sanitize_snorm(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32
@@ -51,6 +52,7 @@ priv fn tng_sanitize_snorm(v: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tng_quantize_snorm10(v: f32) -> u32 {
     let s = tng_sanitize_snorm(v)
     let q = std.f32.round(s * TNG_SNORM10_MAX).to_i32()
@@ -69,6 +71,7 @@ priv fn tng_quantize_snorm10(v: f32) -> u32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tng_quantize_snorm2(v: f32) -> u32 {
     let s = tng_sanitize_snorm(v)
     let q = std.f32.round(s).to_i32()
@@ -85,6 +88,7 @@ priv fn tng_quantize_snorm2(v: f32) -> u32 {
 // Eight-lane tng_sanitize_snorm: NaN -> 0, otherwise clamp to [-1, 1].
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tng_sanitize_snorm_x8(v: simd<f32, 8>) -> simd<f32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)
     let clamped = std.simd.f32x8.clamp(v, -1.0f32, 1.0f32)
@@ -95,6 +99,7 @@ priv fn tng_sanitize_snorm_x8(v: simd<f32, 8>) -> simd<f32, 8> {
 // truncate with f32->i32, then bump by +/-1 on a half-or-larger fraction.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tng_round_to_i32_x8(v: simd<f32, 8>) -> simd<i32, 8> {
     let w_i = std.simd.f32x8.to_i32(v)
     let w_f = std.simd.i32x8.to_f32(w_i)
@@ -122,6 +127,7 @@ priv fn tng_round_to_i32_x8(v: simd<f32, 8>) -> simd<i32, 8> {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tng_orthogonal_fallback(nx: f32, ny: f32, nz: f32) -> (f32, f32, f32) {
     let ax = std.f32.abs(nx)
     let ay = std.f32.abs(ny)

@@ -23,6 +23,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn clut_unit_to_u8(v: f32) -> u8 {
     let safe = if std.f32.is_nan(v) { 0.0f32 } else { v }
     let clamped = std.f32.clamp(safe, 0.0f32, 1.0f32)
@@ -35,6 +36,7 @@ priv fn clut_unit_to_u8(v: f32) -> u8 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn clut_lut_index(r: u64, g: u64, b: u64, dim: u64) -> u64 {
     ((b * dim + g) * dim + r) * 3u64
 }
@@ -44,6 +46,7 @@ priv fn clut_lut_index(r: u64, g: u64, b: u64, dim: u64) -> u64 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn clut_sample_cell(
     src_rgba: [u8],
     off: u64,
@@ -95,6 +98,7 @@ priv fn clut_sample_cell(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn clut_load_corner_pair(
     lut_rgb_f32: [f32],
     oa: u64,
@@ -512,6 +516,7 @@ pub fn native_rsx_rec709_to_rec2020_batch(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn clut_pq_oetf_from_y(y: f32) -> f32 {
     if y <= 0.0f32 {
         return 0.0f32
@@ -530,6 +535,7 @@ priv fn clut_pq_oetf_from_y(y: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn clut_pq_oetf_nits(nits: f32) -> f32 {
     if std.f32.is_nan(nits) {
         return 0.0f32

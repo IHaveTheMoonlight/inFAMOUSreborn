@@ -29,6 +29,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pso_cf_mix64(v: u64) -> u64 {
     let x = v ^ (v >> 33u64)
     let y = x.wrapping_mul(0xFF51AFD7ED558CCDu64)
@@ -42,6 +43,7 @@ priv fn pso_cf_mix64(v: u64) -> u64 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pso_cf_absorb(h_in: u64, word: u32) -> u64 {
     let k = word.to_u64().wrapping_mul(0x87C37B91114253D5u64)
     let kr = std.u64.rotate_left(k, 31u64)
@@ -57,6 +59,7 @@ priv fn pso_cf_absorb(h_in: u64, word: u32) -> u64 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pso_cf_valid_table(
     keys: [u64],
     vals: [u32],

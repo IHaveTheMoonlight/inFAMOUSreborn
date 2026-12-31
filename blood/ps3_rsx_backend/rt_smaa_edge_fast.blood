@@ -26,6 +26,7 @@ priv const smaa_k_WSUM_EPS: f32 = 1.0e-6f32
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn smaa_k_sanitize_f32(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32
@@ -37,6 +38,7 @@ priv fn smaa_k_sanitize_f32(v: f32) -> f32 {
 // Compute one luma-edge bitmask (scalar boundary / tail path).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn smaa_k_edge_mask_scalar(
     luma: [f32],
     row: u64,

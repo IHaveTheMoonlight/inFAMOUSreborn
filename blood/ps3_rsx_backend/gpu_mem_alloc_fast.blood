@@ -30,6 +30,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vma_cf_valid_state(
     offs: [u64],
     lens: [u64],

@@ -21,6 +21,7 @@ priv const SSAO_HEMISPHERE_SCALE_RANGE: f32 = 0.9f32
 // Van der Corput radical inverse in `base` for a positive 1-based index.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssao_radical_inverse(index: u32, base: u32) -> f32 {
     let i = index
     let inv_base = 1.0f32 / base.to_f32()
@@ -37,8 +38,9 @@ priv fn ssao_radical_inverse(index: u32, base: u32) -> f32 {
 
 // Cosine-weighted tangent-space hemisphere direction for (u1, u2) in [0, 1).
 // The returned direction is unit length with z >= 0.
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssao_cosine_hemisphere(u1: f32, u2: f32) -> (f32, f32, f32) {
     let r = std.f32.sqrt(u1)
     let phi = 2.0f32 * std.f32.PI * u2

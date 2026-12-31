@@ -28,6 +28,7 @@ namespace ps3_rsx_backend
 // max(1, d >> 1)
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tlcf_half_dim(d: u32) -> u32 {
     let half = d >> 1u32
     if half == 0u32 {
@@ -41,6 +42,7 @@ priv fn tlcf_half_dim(d: u32) -> u32 {
 // the farthest value 1.0, and a missing/invalid max depth becomes 0.0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tlcf_min_sample(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         1.0f32
@@ -51,6 +53,7 @@ priv fn tlcf_min_sample(v: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tlcf_max_sample(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32
@@ -61,6 +64,7 @@ priv fn tlcf_max_sample(v: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tlcf_min2(a: f32, b: f32) -> f32 {
     if a < b {
         a
@@ -71,6 +75,7 @@ priv fn tlcf_min2(a: f32, b: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tlcf_max2(a: f32, b: f32) -> f32 {
     if a > b {
         a
@@ -84,6 +89,7 @@ priv fn tlcf_max2(a: f32, b: f32) -> f32 {
 // NaN coordinates propagate to NaN dist_sq and therefore fail the comparison.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tlcf_sphere_aabb_hit(
     min_x: f32,
     min_y: f32,

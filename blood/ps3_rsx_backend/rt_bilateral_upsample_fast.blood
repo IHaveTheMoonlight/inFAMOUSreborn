@@ -19,6 +19,7 @@ namespace ps3_rsx_backend
 // Sanitize a scalar sample: NaN degrades to 0.0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bup_k_nan_to_zero(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         0.0f32
@@ -30,6 +31,7 @@ priv fn bup_k_nan_to_zero(v: f32) -> f32 {
 // Clamp a signed index into [0, max_idx].
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bup_k_clamp_i64(v: i64, max_idx: i64) -> i64 {
     if v < 0i64 {
         0i64

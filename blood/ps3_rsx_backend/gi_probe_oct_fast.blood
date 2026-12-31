@@ -32,6 +32,7 @@ priv const oct_k_SNORM16_MAX: f32 = 32767.0f32
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_sign_not_zero(v: f32) -> f32 {
     if v >= 0.0f32 {
         1.0f32
@@ -48,6 +49,7 @@ priv fn oct_k_sign_not_zero(v: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_encode_one(x: f32, y: f32, z: f32) -> (f32, f32) {
     if std.f32.is_nan(x) || std.f32.is_nan(y) || std.f32.is_nan(z) {
         return (0.0f32, 0.0f32)
@@ -77,6 +79,7 @@ priv fn oct_k_encode_one(x: f32, y: f32, z: f32) -> (f32, f32) {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_decode_one(u: f32, v: f32) -> (f32, f32, f32) {
     let uu: f32 = if std.f32.is_nan(u) {
         0.0f32
@@ -108,6 +111,7 @@ priv fn oct_k_decode_one(u: f32, v: f32) -> (f32, f32, f32) {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_quantize_snorm16(v: f32) -> i32 {
     let c: f32 = if std.f32.is_nan(v) {
         0.0f32
@@ -129,6 +133,7 @@ priv fn oct_k_quantize_snorm16(v: f32) -> i32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_load_xyz4(
     norm_xyz: [f32],
     base: u64,
@@ -159,6 +164,7 @@ priv fn oct_k_load_xyz4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_encode_vec4(
     x: simd<f32, 4>,
     y: simd<f32, 4>,
@@ -206,6 +212,7 @@ priv fn oct_k_encode_vec4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_decode_vec4(
     u: simd<f32, 4>,
     v: simd<f32, 4>,
@@ -258,6 +265,7 @@ priv fn oct_k_decode_vec4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_store_xyz4(
     nx: simd<f32, 4>,
     ny: simd<f32, 4>,
@@ -290,6 +298,7 @@ priv fn oct_k_store_xyz4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_load_xyz8(
     norm_xyz: [f32],
     base: u64,
@@ -332,6 +341,7 @@ priv fn oct_k_load_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_encode_vec8(
     x: simd<f32, 8>,
     y: simd<f32, 8>,
@@ -379,6 +389,7 @@ priv fn oct_k_encode_vec8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_decode_vec8(
     u: simd<f32, 8>,
     v: simd<f32, 8>,
@@ -431,6 +442,7 @@ priv fn oct_k_decode_vec8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_store_xyz8(
     nx: simd<f32, 8>,
     ny: simd<f32, 8>,
@@ -475,6 +487,7 @@ priv fn oct_k_store_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_unpack_component(raw: u32) -> f32 {
     let sx: i32 = if raw >= 32768u32 {
         raw.to_i32() - 65536i32
@@ -486,6 +499,7 @@ priv fn oct_k_unpack_component(raw: u32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_unpack_word_pack8(
     wv: simd<u32, 8>,
     mask16: simd<u32, 8>,
@@ -686,6 +700,7 @@ pub fn native_rsx_oct_decode_f32_batch(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn oct_k_pack_snorm16_pair(ox: f32, oy: f32) -> u32 {
     let qx = oct_k_quantize_snorm16(ox)
     let qy = oct_k_quantize_snorm16(oy)

@@ -19,6 +19,7 @@ namespace ps3_rsx_backend
 // infinities saturate to the nearest endpoint.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn evsm_k_clamp01_nan_far(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         1.0f32
@@ -34,6 +35,7 @@ priv fn evsm_k_clamp01_nan_far(v: f32) -> f32 {
 // Clamp a signed tap offset `x + offset` to the inclusive range [0, max_x].
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn evsm_k_clamp_tap(x: u64, offset: i64, max_x: u64) -> u64 {
     let raw = x.to_i64() + offset
     if raw < 0i64 {
@@ -48,6 +50,7 @@ priv fn evsm_k_clamp_tap(x: u64, offset: i64, max_x: u64) -> u64 {
 // Clamped 5-tap blur for one output pixel (used at edges and short tails).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn evsm_k_blur5_tap_vec(
     src_rgba: [f32],
     x: u64,
@@ -89,6 +92,7 @@ priv fn evsm_k_blur5_tap_vec(
 //   p_vis = clamp((p - bleed_reduce) / (1 - bleed_reduce), 0, 1)
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn evsm_k_chebyshev(
     m1: f32,
     m2: f32,
@@ -116,6 +120,7 @@ priv fn evsm_k_chebyshev(
 // t <= m1 (or NaN t/m1) yields full visibility.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn evsm_k_chebyshev_x4(
     m1: simd<f32, 4>,
     m2: simd<f32, 4>,
@@ -147,6 +152,7 @@ priv fn evsm_k_chebyshev_x4(
 // Eight-lane Chebyshev upper-bound visibility matching evsm_k_chebyshev.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn evsm_k_chebyshev_x8(
     m1: simd<f32, 8>,
     m2: simd<f32, 8>,
@@ -334,6 +340,7 @@ pub fn native_rsx_evsm_warp_depth_batch(
 // Clamp-to-edge 5-tap blur for one RGBA texel (row edges and vector tails).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn evsm_k_blur5_pixel(
     src_rgba: [f32],
     x: u64,

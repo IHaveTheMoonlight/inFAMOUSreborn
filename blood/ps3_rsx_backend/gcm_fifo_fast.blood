@@ -39,6 +39,7 @@ priv const GCM_HDR_NON_INCR: u32 = 0x40000000u32
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gcm_read_be32(bytes: [u8], at: u64) -> u32 {
     std.bytes.load_u32_be(bytes, at)
 }
@@ -49,6 +50,7 @@ priv fn gcm_read_be32(bytes: [u8], at: u64) -> u32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gcm_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
     let r = std.simd.u32x8.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
@@ -56,6 +58,7 @@ priv fn gcm_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gcm_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
     let r = std.simd.u32x4.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)

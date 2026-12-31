@@ -422,8 +422,9 @@ pub fn native_rsx_occ_project_aabb_ndc(
 // (equivalent to depth_buf[p] >= obj_min_z for ordered values, and treats a
 // NaN depth sample conservatively as visible).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn occ_scan_rect_visible(
     depth_buf: [f32],
     w: u64,

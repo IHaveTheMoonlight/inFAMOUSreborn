@@ -18,6 +18,7 @@ priv const ssr_k_min_dir_len: f32 = 1.0e-6f32
 // non-finite, NaN or shorter than 1e-6.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssr_k_normalize3(
     x: f32,
     y: f32,
@@ -38,6 +39,7 @@ priv fn ssr_k_normalize3(
 // Four-lane normalize with per-lane fallback matching ssr_k_normalize3.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssr_k_normalize3_x4(
     x: simd<f32, 4>,
     y: simd<f32, 4>,
@@ -74,6 +76,7 @@ priv fn ssr_k_normalize3_x4(
 // Eight-lane normalize with per-lane fallback matching ssr_k_normalize3.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ssr_k_normalize3_x8(
     x: simd<f32, 8>,
     y: simd<f32, 8>,

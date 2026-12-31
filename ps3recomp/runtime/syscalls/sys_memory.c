@@ -10,7 +10,7 @@
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
-#  define MEM_ALIGN64 __declspec(align(64))
+#  define MEM_ALIGN128 __declspec(align(128))
 #  define MEM_NOINLINE __declspec(noinline)
 #  define MEM_ALWAYS_INLINE __forceinline
 #  define MEM_LIKELY(x)   (x)
@@ -19,31 +19,49 @@
 #  define MEM_STORE_RLX32(p, v)  (*(volatile int32_t*)(p) = (int32_t)(v))
 #  define MEM_LOAD_RLX_U32(p)    (*(const volatile uint32_t*)(p))
 #  define MEM_STORE_RLX_U32(p,v) (*(volatile uint32_t*)(p) = (uint32_t)(v))
+/* Volatile access + compiler barrier matches the POSIX acquire/release
+ * lowering (plain mov on x86-64, ldar/stlr on ARM64) without paying a locked
+ * InterlockedCompareExchange/Exchange RMW on every lock-free query. */
 static __forceinline uint32_t mem_load_acq_u32(const volatile uint32_t* p) {
-    return (uint32_t)InterlockedCompareExchange((volatile LONG*)p, 0, 0);
+    uint32_t v = *p;
+    _ReadBarrier();
+    return v;
 }
 static __forceinline void mem_store_rel_u32(volatile uint32_t* p, uint32_t v) {
-    InterlockedExchange((volatile LONG*)p, (LONG)v);
+    _WriteBarrier();
+    *p = v;
 }
 static __forceinline uint64_t mem_load_acq_u64(const volatile uint64_t* p) {
-    return (uint64_t)_InterlockedCompareExchange64((volatile LONG64*)p, 0, 0);
+    uint64_t v = *p;
+    _ReadBarrier();
+    return v;
 }
 static __forceinline void mem_store_rel_u64(volatile uint64_t* p, uint64_t v) {
-    (void)_InterlockedExchange64((volatile LONG64*)p, (LONG64)v);
+    _WriteBarrier();
+    *p = v;
+}
+static __forceinline uint8_t mem_load_acq_u8(const volatile uint8_t* p) {
+    uint8_t v = *p;
+    _ReadBarrier();
+    return v;
+}
+static __forceinline void mem_store_rel_u8(volatile uint8_t* p, uint8_t v) {
+    _WriteBarrier();
+    *p = v;
 }
 #  define MEM_LOAD_ACQ_U32(p)     mem_load_acq_u32((const volatile uint32_t*)(p))
 #  define MEM_STORE_REL_U32(p,v)  mem_store_rel_u32((volatile uint32_t*)(p), (uint32_t)(v))
 #  define MEM_LOAD_ACQ_U64(p)     mem_load_acq_u64((const volatile uint64_t*)(p))
 #  define MEM_STORE_REL_U64(p,v)  mem_store_rel_u64((volatile uint64_t*)(p), (uint64_t)(v))
-#  define MEM_LOAD_ACQ_U8(p)      ((uint8_t)_InterlockedCompareExchange8((volatile char*)(p), 0, 0))
-#  define MEM_STORE_REL_U8(p,v)   ((void)_InterlockedExchange8((volatile char*)(p), (char)(v)))
+#  define MEM_LOAD_ACQ_U8(p)      mem_load_acq_u8((const volatile uint8_t*)(p))
+#  define MEM_STORE_REL_U8(p,v)   mem_store_rel_u8((volatile uint8_t*)(p), (uint8_t)(v))
 #  define MEM_FADD_RLX_U32(p,v)   ((void)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
 #  define MEM_FSUB_RLX_U32(p,v)   ((void)InterlockedExchangeAdd((volatile LONG*)(p), -(LONG)(v)))
 #  define MEM_FADD_RET_RLX_U32(p,v) ((uint32_t)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
 #  define MEM_FENCE_ACQ()         do { _ReadWriteBarrier(); MemoryBarrier(); } while (0)
 #  define MEM_FENCE_REL()         do { _ReadWriteBarrier(); MemoryBarrier(); } while (0)
 #else
-#  define MEM_ALIGN64 __attribute__((aligned(64)))
+#  define MEM_ALIGN128 __attribute__((aligned(128)))
 #  define MEM_NOINLINE __attribute__((noinline))
 #  define MEM_ALWAYS_INLINE inline __attribute__((always_inline))
 #  define MEM_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -66,7 +84,7 @@ static __forceinline void mem_store_rel_u64(volatile uint64_t* p, uint64_t v) {
 #endif
 
 /* Cached mirror of ps3_log_verbose() (one-time env resolution, TSan-clean). */
-static MEM_ALIGN64 int s_mem_verbose = -1;
+static MEM_ALIGN128 int s_mem_verbose = -1;
 static MEM_NOINLINE int mem_log_verbose_slow(void)
 {
     const char* e = getenv("PS3_VERBOSE");
@@ -108,13 +126,13 @@ static MEM_NOINLINE void mem_trace_mmapper_alloc(uint32_t size, uint32_t addr)
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
-MEM_ALIGN64 sys_mem_alloc_info       g_sys_mem_allocs[SYS_MEMORY_ALLOC_MAX];
-MEM_ALIGN64 sys_mem_container_info   g_sys_mem_containers[SYS_MEMORY_CONTAINER_MAX];
-MEM_ALIGN64 sys_mmapper_shared_info  g_sys_mmapper_shared[SYS_MMAPPER_SHARED_MAX];
+MEM_ALIGN128 sys_mem_alloc_info       g_sys_mem_allocs[SYS_MEMORY_ALLOC_MAX];
+MEM_ALIGN128 sys_mem_container_info   g_sys_mem_containers[SYS_MEMORY_CONTAINER_MAX];
+MEM_ALIGN128 sys_mmapper_shared_info  g_sys_mmapper_shared[SYS_MMAPPER_SHARED_MAX];
 
 /* Bump allocator for main memory pool.
  * Starts after a reasonable offset to avoid the low addresses used by ELF. */
-MEM_ALIGN64 uint32_t g_sys_mem_bump_ptr = 0;
+MEM_ALIGN128 uint32_t g_sys_mem_bump_ptr = 0;
 
 /* Total user memory size (default 213 MB, after kernel reservation) */
 #define SYS_MEM_USER_TOTAL  (213 * 1024 * 1024)
@@ -126,7 +144,7 @@ MEM_ALIGN64 uint32_t g_sys_mem_bump_ptr = 0;
 #define SYS_MEM_ALLOC_BASE  0x40000000u
 #define SYS_MEM_ALLOC_END   0x50000000u
 
-static MEM_ALIGN64 uint32_t s_total_allocated = 0;
+static MEM_ALIGN128 uint32_t s_total_allocated = 0;
 
 /* O(1) allocation lookup hash map + high-water mark + MRU slot cache.
  * Protected by bump_lock() so free/get_page_attribute/allocate are TSan-clean. */
@@ -141,7 +159,7 @@ typedef struct mem_hash_entry {
     uint32_t addr;
     uint32_t slot_plus1;  /* 0 = empty, else 1..MAX */
 } mem_hash_entry;
-static MEM_ALIGN64 mem_hash_entry s_alloc_hash[MEM_HASH_SIZE];
+static MEM_ALIGN128 mem_hash_entry s_alloc_hash[MEM_HASH_SIZE];
 
 /* Slot-search cursors share one aligned line, isolated from the lock-free MRU
  * snapshot and page map that readers load without bump_lock. */
@@ -150,7 +168,7 @@ typedef struct mem_alloc_cursor {
     int hint;
     int last_slot;
 } mem_alloc_cursor;
-static MEM_ALIGN64 mem_alloc_cursor s_alloc_cursor = { 0, 0, -1 };
+static MEM_ALIGN128 mem_alloc_cursor s_alloc_cursor = { 0, 0, -1 };
 
 /* Single 64-bit snapshot of the MRU allocation so the common get_page_attribute
  * query (page size of the last-used allocation) is answered without taking
@@ -161,7 +179,7 @@ static MEM_ALIGN64 mem_alloc_cursor s_alloc_cursor = { 0, 0, -1 };
  * 0 means "no usable snapshot" and queries fall back to the page map / locked
  * table, which also covers directly-populated records. Writers are serialized
  * by bump_lock; readers take one aligned acquire load. */
-static MEM_ALIGN64 uint64_t s_mru_snap = 0;
+static MEM_ALIGN128 uint64_t s_mru_snap = 0;
 
 static inline void mem_mru_publish(uint32_t addr, uint32_t size, uint32_t page_size)
 {
@@ -192,7 +210,7 @@ static inline int mem_mru_lookup(uint32_t addr, uint32_t* page_size)
  * Updated under bump_lock; each entry is published/released atomically so
  * lock-free queries stay TSan-clean. */
 #define MEM_PAGE_MAP_N  ((SYS_MEM_ALLOC_END - SYS_MEM_ALLOC_BASE) >> 16)
-static MEM_ALIGN64 uint8_t s_page_map[MEM_PAGE_MAP_N];
+static MEM_ALIGN128 uint8_t s_page_map[MEM_PAGE_MAP_N];
 
 static void mem_page_map_set_locked(uint32_t addr, uint32_t size, uint32_t page_size)
 {
@@ -280,24 +298,30 @@ static void mem_hash_insert(uint32_t addr, int slot)
     }
 }
 
-static int mem_hash_find_pos(uint32_t addr, uint32_t* out_pos)
+typedef struct mem_hash_match {
+    int slot;
+    uint32_t pos;
+} mem_hash_match;
+
+static mem_hash_match mem_hash_find_match(uint32_t addr)
 {
     uint32_t h = mem_hash_addr(addr);
     for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
         uint32_t s = (h + i) & MEM_HASH_MASK;
         mem_hash_entry e = mem_hash_get(s);
-        if (e.slot_plus1 == 0) return -1;
+        if (e.slot_plus1 == 0) break;
         if (e.addr == addr) {
-            if (out_pos) *out_pos = s;
-            return (int)(e.slot_plus1 - 1);
+            mem_hash_match m = { (int)(e.slot_plus1 - 1), s };
+            return m;
         }
     }
-    return -1;
+    mem_hash_match miss = { -1, 0 };
+    return miss;
 }
 
 static inline int mem_hash_find(uint32_t addr)
 {
-    return mem_hash_find_pos(addr, NULL);
+    return mem_hash_find_match(addr).slot;
 }
 
 /* Backward-shift erase keeps every probe chain contiguous, so repeated
@@ -320,19 +344,19 @@ static void mem_hash_erase_pos(uint32_t pos)
 
 static void mem_hash_remove(uint32_t addr, int slot)
 {
-    uint32_t pos = 0;
-    if (mem_hash_find_pos(addr, &pos) == slot)
-        mem_hash_erase_pos(pos);
+    mem_hash_match m = mem_hash_find_match(addr);
+    if (m.slot == slot)
+        mem_hash_erase_pos(m.pos);
 }
 
 /* Guest threads are real host threads; serialize the bump allocator. */
 #ifdef _WIN32
-static MEM_ALIGN64 SRWLOCK s_bump_lock = SRWLOCK_INIT;
+static MEM_ALIGN128 SRWLOCK s_bump_lock = SRWLOCK_INIT;
 static void bump_lock(void)   { AcquireSRWLockExclusive(&s_bump_lock); }
 static void bump_unlock(void) { ReleaseSRWLockExclusive(&s_bump_lock); }
 #else
 #include <pthread.h>
-static MEM_ALIGN64 pthread_mutex_t s_bump_mtx = PTHREAD_MUTEX_INITIALIZER;
+static MEM_ALIGN128 pthread_mutex_t s_bump_mtx = PTHREAD_MUTEX_INITIALIZER;
 static void bump_lock(void)   { pthread_mutex_lock(&s_bump_mtx); }
 static void bump_unlock(void) { pthread_mutex_unlock(&s_bump_mtx); }
 #endif
@@ -379,12 +403,14 @@ static inline void write_be32(uint32_t addr, uint32_t val)
 
 static inline void write_be32x2(uint32_t addr, uint32_t v0, uint32_t v1)
 {
-    uint32_t out[2] = { v0, v1 };
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    out[0] = MEM_BSWAP32(out[0]);
-    out[1] = MEM_BSWAP32(out[1]);
-#endif
+    uint64_t out = (uint64_t)MEM_BSWAP32(v0) |
+                   ((uint64_t)MEM_BSWAP32(v1) << 32);
+    memcpy(vm_to_host(addr), &out, sizeof(out));
+#else
+    uint32_t out[2] = { v0, v1 };
     memcpy(vm_to_host(addr), out, sizeof(out));
+#endif
 }
 
 /* get_page_attribute's 24-byte output has only one variable word, so write it
@@ -507,13 +533,13 @@ int64_t sys_memory_free(ppu_context* ctx)
     uint32_t addr = LV2_ARG_U32(ctx, 0);
 
     bump_lock();
-    uint32_t hash_pos = 0;
-    int slot = mem_hash_find_pos(addr, &hash_pos);
+    mem_hash_match match = mem_hash_find_match(addr);
+    int slot = match.slot;
     if (slot >= 0) {
         sys_mem_alloc_info* m = &g_sys_mem_allocs[slot];
         if (m->active && m->addr == addr) {
-            mem_hash_erase_pos(hash_pos);
             if (s_alloc_cursor.last_slot == slot) mem_set_mru_locked(-1);
+            mem_hash_erase_pos(match.pos);
             mem_page_map_clear_locked(m->addr, m->size);
             MEM_FSUB_RLX_U32(&s_total_allocated, m->size);
             m->active = 0;

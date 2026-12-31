@@ -32,13 +32,13 @@
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
-#  define VM_ALIGN64 __declspec(align(64))
+#  define VM_ALIGN128 __declspec(align(128))
 #  define VM_NOINLINE __declspec(noinline)
 #  define VM_BSWAP32(x) _byteswap_ulong((unsigned long)(x))
 #  define VM_LOAD_RLX32(p)      (*(const volatile int32_t*)(p))
 #  define VM_STORE_RLX32(p, v)  (*(volatile int32_t*)(p) = (int32_t)(v))
 #else
-#  define VM_ALIGN64 __attribute__((aligned(64)))
+#  define VM_ALIGN128 __attribute__((aligned(128)))
 #  define VM_NOINLINE __attribute__((noinline))
 #  define VM_BSWAP32(x) __builtin_bswap32((uint32_t)(x))
 #  define VM_LOAD_RLX32(p)      __atomic_load_n((p), __ATOMIC_RELAXED)
@@ -46,7 +46,7 @@
 #endif
 
 /* Cached mirror of ps3_log_verbose() (one-time env resolution, TSan-clean). */
-static VM_ALIGN64 int s_vm_verbose = -1;
+static VM_ALIGN128 int s_vm_verbose = -1;
 static VM_NOINLINE int vm_log_verbose_slow(void)
 {
     const char* e = getenv("PS3_VERBOSE");
@@ -77,31 +77,32 @@ static VM_NOINLINE void vm_trace_unmap(uint32_t addr)
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
-VM_ALIGN64 sys_vm_map_info g_sys_vm_maps[SYS_VM_MAX];
+VM_ALIGN128 sys_vm_map_info g_sys_vm_maps[SYS_VM_MAX];
 
-/* Mutable VM bookkeeping grouped on one aligned line, isolated from the
- * direct-bucket table and the lock. */
+/* Mutable VM bookkeeping grouped on one 128B-isolated line, away from the
+ * direct-bucket table, the verbose cache and the lock (avoids 128B
+ * adjacent-line prefetch false sharing between lock-free readers and writers). */
 typedef struct vm_state {
     uint32_t bump_ptr;   /* next free byte in the sys_vm window */
     int active_count;
     int slot_hint;
 } vm_state;
-static VM_ALIGN64 vm_state s_vm_state = { SYS_VM_REGION_BASE, 0, 0 };
+static VM_ALIGN128 vm_state s_vm_state = { SYS_VM_REGION_BASE, 0, 0 };
 
 /* Direct bucket -> slot+1 lookup. Every mapping base is 32 MB aligned (the
  * bump pointer starts aligned and advances by validated vsize multiples), so
- * an exact-base query lands in one bucket. Own cache line, away from the
+ * an exact-base query lands in one bucket. Own 128B line, away from the
  * mutable state above and the lock below. */
 #define SYS_VM_BUCKETS ((SYS_VM_REGION_END - SYS_VM_REGION_BASE) / SYS_VM_VSIZE_ALIGN)
-static VM_ALIGN64 uint8_t s_vm_lookup[SYS_VM_BUCKETS];
+static VM_ALIGN128 uint8_t s_vm_lookup[SYS_VM_BUCKETS];
 
 #ifdef _WIN32
-static VM_ALIGN64 SRWLOCK s_vm_lock = SRWLOCK_INIT;
+static VM_ALIGN128 SRWLOCK s_vm_lock = SRWLOCK_INIT;
 static void vm_lock(void)   { AcquireSRWLockExclusive(&s_vm_lock); }
 static void vm_unlock(void) { ReleaseSRWLockExclusive(&s_vm_lock); }
 #else
 #  include <pthread.h>
-static VM_ALIGN64 pthread_mutex_t s_vm_lock = PTHREAD_MUTEX_INITIALIZER;
+static VM_ALIGN128 pthread_mutex_t s_vm_lock = PTHREAD_MUTEX_INITIALIZER;
 static void vm_lock(void)   { pthread_mutex_lock(&s_vm_lock); }
 static void vm_unlock(void) { pthread_mutex_unlock(&s_vm_lock); }
 #endif

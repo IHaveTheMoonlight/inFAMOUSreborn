@@ -33,7 +33,7 @@ static PPU_TLS int     s_exit_armed = 0;
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
-#  define THR_ALIGN64 __declspec(align(64))
+#  define THR_ALIGN128 __declspec(align(128))
 #  define THR_NOINLINE __declspec(noinline)
 #  define THR_LIKELY(x)   (x)
 #  define THR_UNLIKELY(x) (x)
@@ -52,7 +52,7 @@ static __forceinline void thr_store_rlx64(volatile uint64_t* p, uint64_t v) { *p
 #  define THR_LOAD_RLX64(p)      thr_load_rlx64((const volatile uint64_t*)(p))
 #  define THR_STORE_RLX64(p, v)  thr_store_rlx64((volatile uint64_t*)(p), (uint64_t)(v))
 #else
-#  define THR_ALIGN64 __attribute__((aligned(64)))
+#  define THR_ALIGN128 __attribute__((aligned(128)))
 #  define THR_NOINLINE __attribute__((noinline))
 #  define THR_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define THR_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -79,12 +79,14 @@ static inline void thr_write_be32(uint32_t addr, int32_t val)
 
 static inline void thr_write_be32x2(uint32_t addr, uint32_t v0, uint32_t v1)
 {
-    uint32_t out[2] = { v0, v1 };
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    out[0] = THR_BSWAP32(out[0]);
-    out[1] = THR_BSWAP32(out[1]);
-#endif
+    uint64_t out = (uint64_t)THR_BSWAP32(v0) |
+                   ((uint64_t)THR_BSWAP32(v1) << 32);
+    memcpy(vm_to_host(addr), &out, sizeof(out));
+#else
+    uint32_t out[2] = { v0, v1 };
     memcpy(vm_to_host(addr), out, sizeof(out));
+#endif
 }
 
 /* One-time cached environment / trace helpers. All caches start at -1 and are
@@ -176,16 +178,27 @@ static uint64_t s_fz_qpc_freq   = 0;
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
-THR_ALIGN64 ppu_thread_info       g_ppu_threads[PPU_THREAD_MAX];
-THR_ALIGN64 vm_stack_alloc        g_vm_stack_alloc;
+THR_ALIGN128 ppu_thread_info       g_ppu_threads[PPU_THREAD_MAX];
+THR_ALIGN128 vm_stack_alloc        g_vm_stack_alloc;
 ppu_thread_entry_fn   g_ppu_thread_entry_trampoline = NULL;
 
-/* Simple mutex for thread table access */
+/* Simple mutex for thread table access. Reserve a full 128B line so the
+ * contended lock is not pulled into adjacent-line prefetches of neighboring
+ * thread-table bookkeeping. */
 #ifdef _WIN32
-static THR_ALIGN64 CRITICAL_SECTION s_table_lock;
-static int              s_table_lock_init = 0;
+typedef CRITICAL_SECTION thr_lock_native_t;
 #else
-static THR_ALIGN64 pthread_mutex_t  s_table_lock = PTHREAD_MUTEX_INITIALIZER;
+typedef pthread_mutex_t thr_lock_native_t;
+#endif
+typedef struct thr_lock_line {
+    thr_lock_native_t lock;
+    uint8_t pad[128 - sizeof(thr_lock_native_t)];
+} thr_lock_line;
+#ifdef _WIN32
+static THR_ALIGN128 thr_lock_line s_table_lock = { {0}, {0} };
+static int                  s_table_lock_init = 0;
+#else
+static THR_ALIGN128 thr_lock_line s_table_lock = { PTHREAD_MUTEX_INITIALIZER, {0} };
 #endif
 
 /* Bit per slot with a joiner currently waiting on that thread. Only touched
@@ -199,26 +212,26 @@ static void table_lock(void)
 {
 #ifdef _WIN32
     if (!s_table_lock_init) {
-        InitializeCriticalSection(&s_table_lock);
+        InitializeCriticalSection(&s_table_lock.lock);
         s_table_lock_init = 1;
     }
-    EnterCriticalSection(&s_table_lock);
+    EnterCriticalSection(&s_table_lock.lock);
 #else
-    pthread_mutex_lock(&s_table_lock);
+    pthread_mutex_lock(&s_table_lock.lock);
 #endif
 }
 
 static void table_unlock(void)
 {
 #ifdef _WIN32
-    LeaveCriticalSection(&s_table_lock);
+    LeaveCriticalSection(&s_table_lock.lock);
 #else
-    pthread_mutex_unlock(&s_table_lock);
+    pthread_mutex_unlock(&s_table_lock.lock);
 #endif
 }
 
 /* Find a free slot. Returns index or -1. Must be called under lock. */
-static THR_ALIGN64 int s_thread_alloc_hint = 0;
+static THR_ALIGN128 int s_thread_alloc_hint = 0;
 static int find_free_slot(void)
 {
     int start = s_thread_alloc_hint;
@@ -542,7 +555,11 @@ unsigned ppu_thread_prof_pc(unsigned tid)
 /* Profiler accessor: snapshot slot idx (0-based). Returns 1 if the slot holds
  * a live thread, filling tid/cia/name. Lets a host-side sampling profiler
  * iterate guest threads without depending on ppu_thread_info's layout. */
-static uint32_t s_prof_main_pc = 0;   /* main guest thread: ctx lives outside the table */
+typedef struct thr_line_u32 {
+    uint32_t v;
+    uint8_t pad[128 - sizeof(uint32_t)];
+} thr_line_u32;
+static THR_ALIGN128 thr_line_u32 s_prof_main_pc = { 0, {0} };   /* main guest thread: ctx lives outside the table */
 
 int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
 {
@@ -552,7 +569,7 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
     if (idx == 0 && st == PPU_THREAD_STATE_FREE) {
         /* slot 0 stays FREE (the main thread never registers) -- serve its
          * dispatcher breadcrumb here so the profiler sees tid 1. */
-        uint32_t mpc = THR_LOAD_RLX_U32(&s_prof_main_pc);
+        uint32_t mpc = THR_LOAD_RLX_U32(&s_prof_main_pc.v);
         *tid = 1; *cia = mpc; *name = "main";
         return mpc != 0;
     }
@@ -573,7 +590,7 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
     uintptr_t base = (uintptr_t)g_ppu_threads;
     uintptr_t addr = (uintptr_t)vctx - offsetof(ppu_thread_info, ctx);
     if (THR_UNLIKELY(addr - base >= sizeof(g_ppu_threads))) {
-        THR_STORE_RLX_U32(&s_prof_main_pc, (uint32_t)lr);
+        THR_STORE_RLX_U32(&s_prof_main_pc.v, (uint32_t)lr);
         return;
     }
     ppu_thread_info* t = (ppu_thread_info*)addr;
@@ -656,6 +673,32 @@ static THR_NOINLINE int thr_create_diag(ppu_thread_info* t, uint64_t thread_id)
     }
     return 0;
 }
+
+#ifndef _WIN32
+/* Keep pthread_attr_t and the fallback path out of sys_ppu_thread_create's
+ * frame: the descriptor already carries everything the host thread needs. */
+static THR_NOINLINE int thr_spawn_host_thread(ppu_thread_info* t)
+{
+    int rc;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    if (pthread_attr_setstacksize(&attr, PPU_HOST_STACK_BYTES) == 0) {
+        rc = pthread_create(&t->host_thread, &attr, ppu_host_thread_proc, t);
+    } else {
+        rc = EINVAL;
+    }
+    pthread_attr_destroy(&attr);
+    /* A host that will not hand out that much address space (a strict
+     * overcommit policy, a low RLIMIT_AS) gets the thread anyway on the
+     * default stack. A shallow guest thread runs fine there, and a deep
+     * one crashing beats not starting at all. */
+    if (rc != 0) {
+        thr_trace_stack_fallback((uint64_t)(thread_index(t) + 1u), rc);
+        rc = pthread_create(&t->host_thread, NULL, ppu_host_thread_proc, t);
+    }
+    return rc;
+}
+#endif
 
 int64_t sys_ppu_thread_create(ppu_context* ctx)
 {
@@ -792,25 +835,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      * where a recompiled call chain that spills a whole ppu_context per frame
      * overflows in a few hundred frames. Like the Win32 branch it is a
      * reservation, not a commitment -- the pages are mapped lazily. */
-    int rc;
-    {
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        if (pthread_attr_setstacksize(&attr, PPU_HOST_STACK_BYTES) == 0) {
-            rc = pthread_create(&t->host_thread, &attr, ppu_host_thread_proc, t);
-        } else {
-            rc = EINVAL;
-        }
-        pthread_attr_destroy(&attr);
-        /* A host that will not hand out that much address space (a strict
-         * overcommit policy, a low RLIMIT_AS) gets the thread anyway on the
-         * default stack. A shallow guest thread runs fine there, and a deep
-         * one crashing beats not starting at all. */
-        if (rc != 0) {
-            thr_trace_stack_fallback(thread_id, rc);
-            rc = pthread_create(&t->host_thread, NULL, ppu_host_thread_proc, t);
-        }
-    }
+    int rc = thr_spawn_host_thread(t);
     if (rc != 0) {
         THR_STORE_REL32(&t->state, PPU_THREAD_STATE_FREE);
         pthread_mutex_destroy(&t->finish_mutex);
@@ -1010,7 +1035,11 @@ static uint32_t g_cdl_v0, g_cdl_s0, g_cdl_s1, g_cdl_s6;
 /* Combined one-time cache of the PS1 yield-diagnostic env knobs:
  * bit0 PS1_SPINWAIT, bit1 PS1_R3000_PC, bit2 PS1_LOOPWATCH,
  * bit3 PS1_PC_CENSUS. Resolved together on the first yield. */
-static THR_ALIGN64 int s_yield_diag = -1;
+typedef struct thr_line_int {
+    int v;
+    uint8_t pad[128 - sizeof(int)];
+} thr_line_int;
+static THR_ALIGN128 thr_line_int s_yield_diag = { -1, {0} };
 static uint32_t s_yield_lw_base = 0;
 
 static THR_NOINLINE int ppu_yield_diag_init(void)
@@ -1023,7 +1052,7 @@ static THR_NOINLINE int ppu_yield_diag_init(void)
         if (lw) { v |= 4; s_yield_lw_base = (uint32_t)strtoul(lw, 0, 16); }
         if (getenv("PS1_PC_CENSUS")) v |= 8;
     }
-    THR_STORE_RLX32(&s_yield_diag, v);
+    THR_STORE_RLX32(&s_yield_diag.v, v);
     return v;
 }
 
@@ -1415,7 +1444,7 @@ static THR_NOINLINE void ppu_yield_diag(ppu_context* ctx, int diag)
 
 static THR_NOINLINE void ppu_yield_diag_check(ppu_context* ctx)
 {
-    int diag = THR_LOAD_RLX32(&s_yield_diag);
+    int diag = THR_LOAD_RLX32(&s_yield_diag.v);
     if (diag < 0) diag = ppu_yield_diag_init();
     if (diag) ppu_yield_diag(ctx, diag);
 }
@@ -1454,7 +1483,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
 {
     /* One relaxed load on the common path; env resolution and the PS1
      * instrumentation are both out of line on the cold branch. */
-    if (THR_UNLIKELY(THR_LOAD_RLX32(&s_yield_diag) != 0))
+    if (THR_UNLIKELY(THR_LOAD_RLX32(&s_yield_diag.v) != 0))
         return ppu_yield_diag_and_yield(ctx);
     thr_yield_now();
     return CELL_OK;
@@ -1590,7 +1619,7 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
 
 #ifdef _WIN32
     if (!s_table_lock_init) {
-        InitializeCriticalSection(&s_table_lock);
+        InitializeCriticalSection(&s_table_lock.lock);
         s_table_lock_init = 1;
     }
 #endif
@@ -1628,7 +1657,7 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
  *   - "[FREEZE-SLOW] 10s": every call that took >= 30 ms in the last 10 s, grouped by
  *     call (count, total, max) -- shows e.g. slow cellFsRead (streaming starvation)
  *     or a convoy on one lwmutex next to the normal idle waits.
- * Cost: two 48-byte record copies + one GetTickCount64 per syscall/HLE call.
+ * Cost: one 48-byte record save + one timestamp per syscall/HLE call.
  * =========================================================================*/
 #include "sys_mutex.h"
 #include "sys_cond.h"
@@ -1644,13 +1673,14 @@ typedef struct ps3_fz_rec {
     uint64_t t0;            /* fz_now_ms() at entry */
 } ps3_fz_rec;
 /* Keep ps3_fz_rec strictly 48 bytes (callers pass uint64_t sv[6]), while
- * giving every thread its own 64-byte Zen 2 cache line in s_fz[]. */
+ * giving every thread its own 128-byte cache line/pair in s_fz[] so adjacent
+ * threads' per-syscall writes never share a line or a prefetch pair. */
 typedef struct ps3_fz_slot {
     ps3_fz_rec rec;
-    uint8_t    cl_pad[64 - sizeof(ps3_fz_rec)];
+    uint8_t    cl_pad[128 - sizeof(ps3_fz_rec)];
 } ps3_fz_slot;
 #define FZ_MAXT 64
-static THR_ALIGN64 ps3_fz_slot s_fz[FZ_MAXT];
+static THR_ALIGN128 ps3_fz_slot s_fz[FZ_MAXT];
 static uint32_t s_fz_rep_seq[FZ_MAXT];
 static volatile LONG s_fz_on = -1;
 static volatile LONG s_fz_spurs_req = 0;
@@ -1669,17 +1699,6 @@ static inline ps3_fz_rec fz_read_slot(int tid)
     return out;
 }
 
-static inline void fz_write_slot(int tid, const ps3_fz_rec* n, uint32_t kind)
-{
-    ps3_fz_rec* r = &s_fz[tid].rec;
-    THR_STORE_RLX_U32(&r->num, n->num);
-    THR_STORE_RLX_U32(&r->lr,  n->lr);
-    THR_STORE_RLX_U32(&r->seq, n->seq);
-    for (int i = 0; i < 5; i++) THR_STORE_RLX_U32(&r->a[i], n->a[i]);
-    THR_STORE_RLX_U32(&r->pad, n->pad);
-    THR_STORE_RLX64(&r->t0, n->t0);
-    THR_STORE_REL32((int32_t*)&r->kind, (int32_t)kind);
-}
 extern const char* g_hle_inflight[64];       /* ppu_hle.cpp */
 const char* ps3_hle_ctx_name(uint32_t nid);  /* ppu_hle.cpp (v98b) */
 extern uint32_t vm_read32(uint64_t);
@@ -1722,7 +1741,7 @@ double ps3_fz_t(void) { return fz_t(); }
 /* ---- slow-call table (written by exits, printed by the watchdog) ---- */
 #define FZ_SLOW_N 64
 static struct { volatile long key; volatile long n; volatile long long tot, mx; uint32_t kind, num; } s_fz_slow[FZ_SLOW_N];
-static void fz_slow_add(uint32_t kind, uint32_t num, uint64_t ms)
+static THR_NOINLINE void fz_slow_add(uint32_t kind, uint32_t num, uint64_t ms)
 {
     long key = (long)(((kind & 3u) << 30) | (num & 0x3FFFFFFFu));
     if (kind == 2) key = (long)(0x80000000u | (num >> 1));   /* NIDs: keep 31 bits */
@@ -1755,7 +1774,7 @@ static void fz_slow_add(uint32_t kind, uint32_t num, uint64_t ms)
 static struct { volatile long key_hi; volatile uint32_t obj; volatile long n; volatile long long tot, mx;
                 volatile unsigned long long tids; volatile uint32_t lr, cls; } s_fz_obj[FZ_OBJ_N];
 static const char* const s_fz_cls_name[] = { "?", "lwmutex_lock", "lwcond_wait(relock)", "mutex_lock", "cond_wait", "event_queue_receive", "semaphore_wait", "event_flag_wait" };
-static uint32_t fz_obj_class(uint32_t kind, uint32_t num)
+static THR_NOINLINE uint32_t fz_obj_class(uint32_t kind, uint32_t num)
 {
     if (kind == 1) {
         switch (num) { case 102: return 3; case 107: return 4; case 130: return 5; case 92: return 6; case 85: return 7; default: return 0; }
@@ -1768,7 +1787,7 @@ static uint32_t fz_obj_class(uint32_t kind, uint32_t num)
     }
     return 0;
 }
-static void fz_obj_add(uint32_t cls, uint32_t obj, int tid, uint32_t lr, uint64_t ms)
+static THR_NOINLINE void fz_obj_add(uint32_t cls, uint32_t obj, int tid, uint32_t lr, uint64_t ms)
 {
     if (!cls) return;
     long key = (long)((cls << 24) | 1u);
@@ -1883,17 +1902,20 @@ static void fz_convoy_report(void)
 void (*volatile g_ps3_fz_spurs_dump)(const char* why) = 0;
 void (*volatile g_ps3_fz_title_dump)(const char* why) = 0;
 
-static int fz_on(void)
+static THR_NOINLINE int fz_on_slow(void)
 {
-    int v = THR_LOAD_RLX32((const int32_t*)&s_fz_on);
-    if (THR_UNLIKELY(v < 0)) {
-        const char* e = getenv("FREEZE_DUMP");
-        v = (e && *e == '0') ? 0 : 1;
-        THR_STORE_RLX32((int32_t*)&s_fz_on, v);
-    }
+    const char* e = getenv("FREEZE_DUMP");
+    int v = (e && *e == '0') ? 0 : 1;
+    THR_STORE_RLX32((int32_t*)&s_fz_on, v);
     return v;
 }
-static void fz_start_watch(void);
+static inline int fz_on(void)
+{
+    int v = THR_LOAD_RLX32((const int32_t*)&s_fz_on);
+    if (THR_UNLIKELY(v < 0)) return fz_on_slow();
+    return v;
+}
+static THR_NOINLINE void fz_start_watch(void);
 static const char* fz_tname(int tid);
 static void fz_call_str(const ps3_fz_rec* r, int tid, char* b, size_t cap);
 
@@ -1914,7 +1936,7 @@ static volatile long s_tr_head;
 static int s_tr_on = -1;
 static uint8_t s_tr_skip[FZ_MAXT];   /* 0 unknown, 1 record, 2 skip */
 static volatile long s_tr_io_tick;   /* cellFsRead completions since the last watchdog tick */
-static uint64_t fz_now_us(void)
+static THR_NOINLINE uint64_t fz_now_us(void)
 {
 #ifdef _WIN32
     static LONGLONG s_f = 0;
@@ -1939,7 +1961,7 @@ static int fz_tr_on(void)
     }
     return v;
 }
-static void fz_tr_add(int tid, const ps3_fz_rec* r, uint64_t now_us)
+static THR_NOINLINE void fz_tr_add(int tid, const ps3_fz_rec* r, uint64_t now_us)
 {
     if (s_tr_skip[tid] == 0) {
         const char* nm = fz_tname(tid);
@@ -1982,25 +2004,36 @@ void ps3_fz_enter(ppu_context* ctx, uint32_t kind, uint32_t num, void* vsave)
     if (THR_UNLIKELY(tid >= FZ_MAXT || !fz_on())) { save->kind = 0xFFFFFFFFu; return; }
     if (THR_UNLIKELY(!THR_LOAD_RLX64(&s_fz_t0_ms))) fz_start_watch();
     ps3_fz_rec* r = &s_fz[tid].rec;
-    save->kind = r->kind;
-    save->num  = r->num;
-    save->lr   = r->lr;
-    save->seq  = r->seq;
-    for (int i = 0; i < 5; i++) save->a[i] = r->a[i];
-    save->pad  = r->pad;
-    save->t0   = r->t0;
+    /* Snapshot the outgoing record with one 48-byte copy instead of a field
+     * loop (the old 20-byte array loop became an out-of-line memcpy call). */
+    memcpy(save, r, sizeof(*save));
 
-    ps3_fz_rec n;
-    n.kind = 0;
-    n.num  = num;
-    n.lr   = (uint32_t)ctx->lr;
-    n.seq  = save->seq + 1;
-    for (int i = 0; i < 5; i++) n.a[i] = (uint32_t)ctx->gpr[3 + i];
-    n.pad  = THR_UNLIKELY(THR_LOAD_RLX32(&s_tr_on) > 0) ? (uint32_t)fz_now_us() : 0;
-    n.t0   = fz_now_ms();
-    /* Clear kind first? No, fz_write_slot publishes fields then release-stores kind. */
+    /* Resolve the clock before pulling ctx registers into registers so the
+     * clock call cannot clobber them and no 48-byte temporary is built. */
+    const uint32_t pad = THR_UNLIKELY(THR_LOAD_RLX32(&s_tr_on) > 0)
+                       ? (uint32_t)fz_now_us() : 0;
+    const uint64_t t0  = fz_now_ms();
+    const uint32_t seq = save->seq + 1;
+    const uint32_t lr  = (uint32_t)ctx->lr;
+    const uint32_t a0  = (uint32_t)ctx->gpr[3];
+    const uint32_t a1  = (uint32_t)ctx->gpr[4];
+    const uint32_t a2  = (uint32_t)ctx->gpr[5];
+    const uint32_t a3  = (uint32_t)ctx->gpr[6];
+    const uint32_t a4  = (uint32_t)ctx->gpr[7];
+
+    /* Clear kind, publish all fields, then release-store the new kind. */
     THR_STORE_RLX32((int32_t*)&r->kind, 0);
-    fz_write_slot((int)tid, &n, kind);
+    THR_STORE_RLX_U32(&r->num, num);
+    THR_STORE_RLX_U32(&r->lr,  lr);
+    THR_STORE_RLX_U32(&r->seq, seq);
+    THR_STORE_RLX_U32(&r->a[0], a0);
+    THR_STORE_RLX_U32(&r->a[1], a1);
+    THR_STORE_RLX_U32(&r->a[2], a2);
+    THR_STORE_RLX_U32(&r->a[3], a3);
+    THR_STORE_RLX_U32(&r->a[4], a4);
+    THR_STORE_RLX_U32(&r->pad, pad);
+    THR_STORE_RLX64(&r->t0, t0);
+    THR_STORE_REL32((int32_t*)&r->kind, (int32_t)kind);
 }
 /* [FREEZE-IO]: cellFsRead (NID 0x4D5FF8E2) calls, bytes asked, slowest, per second. */
 static volatile long s_io_n[10], s_io_kb[10]; static volatile long long s_io_mx;
@@ -2022,11 +2055,32 @@ void ps3_fz_exit(ppu_context* ctx, const void* vsave)
         { extern volatile long long g_fr_reads; g_fr_reads++; }   /* v113 FRAMEREC */
         if ((long long)d > s_io_mx) s_io_mx = (long long)d;
     }
-    uint32_t seq = r->seq;
-    ps3_fz_rec prev = *save;
-    prev.seq = seq;   /* keep the sequence moving so "long block" reports stay once per call */
+    /* Restore the caller's saved record directly instead of copying it into a
+     * 48-byte stack temporary; seq advances so "long block" reports stay once
+     * per call. */
+    const uint32_t seq  = r->seq;
+    const uint32_t kind = save->kind;
+    const uint32_t num  = save->num;
+    const uint32_t lr   = save->lr;
+    const uint32_t a0   = save->a[0];
+    const uint32_t a1   = save->a[1];
+    const uint32_t a2   = save->a[2];
+    const uint32_t a3   = save->a[3];
+    const uint32_t a4   = save->a[4];
+    const uint32_t pad  = save->pad;
+    const uint64_t t0   = save->t0;
     THR_STORE_RLX32((int32_t*)&r->kind, 0);
-    fz_write_slot((int)tid, &prev, prev.kind);
+    THR_STORE_RLX_U32(&r->num, num);
+    THR_STORE_RLX_U32(&r->lr,  lr);
+    THR_STORE_RLX_U32(&r->seq, seq);
+    THR_STORE_RLX_U32(&r->a[0], a0);
+    THR_STORE_RLX_U32(&r->a[1], a1);
+    THR_STORE_RLX_U32(&r->a[2], a2);
+    THR_STORE_RLX_U32(&r->a[3], a3);
+    THR_STORE_RLX_U32(&r->a[4], a4);
+    THR_STORE_RLX_U32(&r->pad, pad);
+    THR_STORE_RLX64(&r->t0, t0);
+    THR_STORE_REL32((int32_t*)&r->kind, (int32_t)kind);
 }
 
 /* ---- names ---- */
@@ -2315,7 +2369,7 @@ static void* fz_watch_thread(void* p)
     return 0;
 #endif
 }
-static void fz_start_watch(void)
+static THR_NOINLINE void fz_start_watch(void)
 {
     static volatile LONG s_once = 0;
     if (InterlockedExchange(&s_once, 1)) { while (!THR_LOAD_RLX64(&s_fz_t0_ms)) { YieldProcessor(); } return; }

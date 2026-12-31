@@ -240,8 +240,10 @@ static __attribute__((noinline)) void e3_load_cache(
     if (wc->bsp_aligned) {
         uint64_t np;
         memcpy(&np, ls + wc->plane_qw[5], 8);
-        wc->bsp_p0_neg_off = __builtin_bswap32((uint32_t)np) << 5;
-        wc->bsp_p0_pos_off = __builtin_bswap32((uint32_t)(np >> 32)) << 5;
+        /* One 64-bit bswap yields both BE child offsets (high->neg, low->pos). */
+        const uint64_t nps = __builtin_bswap64(np);
+        wc->bsp_p0_pos_off = (uint32_t)nps << 5;
+        wc->bsp_p0_neg_off = (uint32_t)(nps >> 32) << 5;
     } else {
         wc->bsp_p0_neg_off = 0u;
         wc->bsp_p0_pos_off = 0u;
@@ -249,6 +251,15 @@ static __attribute__((noinline)) void e3_load_cache(
 
     const uint32_t lod_lo = r87_72 & SPU_LS_MASK;
     if (__builtin_expect(lod_lo <= SPU_LS_SIZE - 32u, 1)) {
+#if defined(__AVX2__)
+        /* One 256-bit batch: load, byte-swap and square all 8 thresholds. */
+        const __m256i bs = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256 t = _mm256_castsi256_ps(_mm256_shuffle_epi8(
+            _mm256_loadu_si256((const __m256i*)(ls + lod_lo)), bs));
+        _mm256_storeu_ps(&wc->lod_th_sq[0], _mm256_mul_ps(t, t));
+#else
         const __m128i bs = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
         const __m128 t0 = _mm_castsi128_ps(_mm_shuffle_epi8(
             _mm_loadu_si128((const __m128i*)(ls + lod_lo)), bs));
@@ -256,6 +267,7 @@ static __attribute__((noinline)) void e3_load_cache(
             _mm_loadu_si128((const __m128i*)(ls + lod_lo + 16u)), bs));
         _mm_storeu_ps(&wc->lod_th_sq[0], _mm_mul_ps(t0, t0));
         _mm_storeu_ps(&wc->lod_th_sq[4], _mm_mul_ps(t1, t1));
+#endif
     } else {
         for (uint32_t i = 0u; i < 8u; i++) {
             const float th = e3_rdf32(ls, (r87_72 + (i << 2)) & SPU_LS_MASK);
@@ -348,10 +360,13 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
         uint64_t np;
         memcpy(&np, ls + ((node + 16u) & (SPU_LS_MASK & ~0xFu)), 8);
 
-        const uint32_t pos_raw = (uint32_t)(np >> 32);
-        const uint32_t neg_raw = (uint32_t)np;
-        const uint32_t pos_off = __builtin_bswap32(pos_raw) << 5;
-        const uint32_t neg_off = __builtin_bswap32(neg_raw) << 5;
+        /* One 64-bit bswap replaces two 32-bit swaps: high word is the
+         * remove/negative child offset, low word is the added/positive one. */
+        const uint64_t nps = __builtin_bswap64(np);
+        const uint32_t pos_be = (uint32_t)nps;
+        const uint32_t neg_be = (uint32_t)(nps >> 32);
+        const uint32_t pos_off = pos_be << 5;
+        const uint32_t neg_off = neg_be << 5;
         /* Branchless child prefetch: offset 0 just re-prefetches the current
          * (L1-hot) node, while removing two branches from the hot BSP loop. */
         _mm_prefetch((const char*)(ls + ((node + pos_off) & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
@@ -369,7 +384,7 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
         const float min_dot = _mm_cvtss_f32(_mm_sub_ss(lo_sum, pd));
 
         if (min_dot > 0.0f) {
-            if (pos_raw == 0u) return 1;
+            if (pos_be == 0u) return 1;
             node += pos_off;
         } else {
             __m128 hi;
@@ -382,7 +397,7 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
                 _mm_add_ss(hi, _mm_shuffle_ps(hi, hi, 0x55)), _mm_shuffle_ps(hi, hi, 0xAA));
             const float max_dot = _mm_cvtss_f32(_mm_sub_ss(hi_sum, pd));
             if (0.0f > max_dot) {
-                if (neg_raw != 0u) {
+                if (neg_be != 0u) {
                     node += neg_off;
                 } else if (sp == 0u) {
                     return 0;
@@ -390,8 +405,8 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
                     node = stk[--sp];
                 }
             } else {
-                if (pos_raw == 0u) return 1;
-                if (neg_raw != 0u && sp < 256u) {
+                if (pos_be == 0u) return 1;
+                if (neg_be != 0u && sp < 256u) {
                     stk[sp++] = node + neg_off;
                 }
                 node += pos_off;
@@ -868,6 +883,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                     break;
                 }
                 /* fallthrough to case 5 */
+                __attribute__((fallthrough));
             }
             case 5: { /* 5088 / 6358 / 6A90: LOD test -> primary(12,8) or alt(16,20) */
                 const uint8_t nlod = cur[1];
@@ -1045,6 +1061,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                     break;
                 }
                 /* fallthrough to case 13 */
+                __attribute__((fallthrough));
             }
             case 13: { /* 51F0 / 61A8 / 69D4: float3 LOD -> primary(4,2) or alt(20,24) */
                 const uint8_t nlod = cur[1];

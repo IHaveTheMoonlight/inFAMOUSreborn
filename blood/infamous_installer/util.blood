@@ -69,6 +69,7 @@ pub fn warn(s: str) needs { std.sys.Stdio } {
 // Text, byte, and number helpers
 // ============================================================================
 
+@inline(always)
 pub fn eq_ascii_ci(a: str, b: str) -> bool {
     std.text.eq_ignore_ascii_case(a, b)
 }
@@ -82,26 +83,33 @@ pub fn upper_ascii(s: str) -> str {
 }
 
 pub fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.len() > hay.len() { return false }
     lower_ascii(hay).contains(lower_ascii(needle))
 }
 
 pub fn starts_with_ci(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
     lower_ascii(s).starts_with(lower_ascii(prefix))
 }
 
 pub fn ends_with_ci(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() { return false }
     lower_ascii(s).ends_with(lower_ascii(suffix))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
     std.bytes.eq(a, b)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
-    if data.len() < prefix.len() {
+    let plen = prefix.len()
+    if data.len() < plen {
         return false
     }
-    for i in 0u64..prefix.len() {
+    for i in 0u64..plen {
         if data[i] != prefix[i] {
             return false
         }
@@ -109,22 +117,21 @@ pub fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
     true
 }
 
+@budget(max_heap_allocs: 0)
 pub fn bytes_contains_sub(hay: [u8], needle: [u8]) -> bool {
-    if needle.len() == 0 {
+    let nlen = needle.len()
+    if nlen == 0 {
         return true
     }
-    if hay.len() < needle.len() {
+    let hlen = hay.len()
+    if hlen < nlen {
         return false
     }
-    let last = hay.len() - needle.len()
+    let last = hlen - nlen
     for i in 0u64..(last + 1) {
-        let ok = true
-        for j in 0u64..needle.len() {
-            if hay[i + j] != needle[j] {
-                ok = false
-                break
-            }
-        }
+        let ok = for j in 0u64..nlen {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
         if ok {
             return true
         }
@@ -148,11 +155,12 @@ pub fn str_to_vec(s: str) -> Vec<u8> {
 
 pub fn trim_quotes(s: str) -> str {
     let t = s.trim()
-    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
-        let mid: str = t[1..(t.len() - 1)]
+    let n = t.len()
+    if n >= 2 && t.byte(0) == '"' && t.byte(n - 1) == '"' {
+        let mid: str = t[1..(n - 1)]
         mid.clone()
-    } else if t.len() >= 2 && t.byte(0) == '\'' && t.byte(t.len() - 1) == '\'' {
-        let mid: str = t[1..(t.len() - 1)]
+    } else if n >= 2 && t.byte(0) == '\'' && t.byte(n - 1) == '\'' {
+        let mid: str = t[1..(n - 1)]
         mid.clone()
     } else {
         t.clone()
@@ -185,7 +193,8 @@ pub fn trim_leading_char(s: str, ch: u8) -> str {
 }
 
 pub fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
-    for i in 0u64..xs.len() {
+    let n = xs.len()
+    for i in 0u64..n {
         if xs[i] == target {
             return true
         }
@@ -194,7 +203,8 @@ pub fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
 }
 
 pub fn vec_contains_str_ci(xs: Vec<str>, target: str) -> bool {
-    for i in 0u64..xs.len() {
+    let n = xs.len()
+    for i in 0u64..n {
         if eq_ascii_ci(xs[i], target) {
             return true
         }
@@ -203,8 +213,13 @@ pub fn vec_contains_str_ci(xs: Vec<str>, target: str) -> bool {
 }
 
 pub fn join_strs(xs: Vec<str>, sep: str) -> str {
-    let b = std.bytes.Bytes.new()
-    for i in 0u64..xs.len() {
+    let n = xs.len()
+    let cap: u64 = if n == 0u64 { 0u64 } else { sep.len() * (n - 1u64) }
+    for i in 0u64..n {
+        cap += xs[i].len()
+    }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    for i in 0u64..n {
         if i > 0 {
             b.push_str(sep)
         }
@@ -218,9 +233,7 @@ pub fn parse_u64_radix(s: str, radix: u8) -> u64 fails { InstallError } {
     if t.len() == 0 {
         fail err("empty integer")
     }
-    let b = std.bytes.Bytes.with_capacity(t.len())
-    b.push_str(t)
-    let raw = b.view_of()
+    let raw: [u8] = t
     let at: u64 = 0
     let val = std.bytes.parse_u64(raw, radix, mut at) catch {
         std.Malformed => fail err("invalid integer '$t'"),
@@ -246,9 +259,7 @@ pub fn parse_i64_radix(s: str, radix: u8) -> i64 fails { InstallError } {
     if t.len() == 0 {
         fail err("empty integer")
     }
-    let b = std.bytes.Bytes.with_capacity(t.len())
-    b.push_str(t)
-    let raw = b.view_of()
+    let raw: [u8] = t
     let at: u64 = 0
     let val = std.bytes.parse_i64(raw, radix, mut at) catch {
         std.Malformed => fail err("invalid integer '$t'"),
@@ -297,6 +308,8 @@ pub fn sort_strs(mut xs: Vec<str>) {
 // Path helpers (portable between Linux and Windows)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_sep(b: u8) -> bool {
     b == '/' || b == '\\'
 }
@@ -327,13 +340,15 @@ pub fn strip_win_verbatim(p: str) -> str {
 }
 
 pub fn is_abs_path(p: str) -> bool {
-    if p.len() == 0 {
+    let n = p.len()
+    if n == 0 {
         return false
     }
-    if p.byte(0) == '/' || p.byte(0) == '\\' {
+    let b0 = p.byte(0)
+    if b0 == '/' || b0 == '\\' {
         return true
     }
-    p.len() >= 3 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' && is_sep(p.byte(2))
+    n >= 3 && std.text.is_ascii_alpha(b0) && p.byte(1) == ':' && is_sep(p.byte(2))
 }
 
 pub fn join_slash(root: str, rel: str) -> str {
@@ -615,28 +630,28 @@ pub fn may_match_below(pattern: str, dir: str) -> bool {
 // ============================================================================
 
 pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
     if st.kind is .File { return true }
     if st.kind is .Symlink {
-        let resolved = std.sys.Fs.resolve(path) catch { _ => return false }
-        let rst = std.sys.Fs.stat(resolved) catch { _ => return false }
+        let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+        let rst = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
         return rst.kind is .File
     }
     false
 }
 
 pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
     st.kind is .Dir
 }
 
 pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch { _ => return false }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     st.kind is .Symlink
 }
 
 pub fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { _ => return .None }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
     .Some(st.len)
 }
 
@@ -693,7 +708,7 @@ priv fn move_aside_existing(p: str) -> Option<str> needs { std.sys.Fs } {
             std.sys.Fs.rename(p, cand)?
             true
         } catch {
-            _ => false,
+            std.sys.IoError { .. } => false,
         }
         if ok {
             return .Some(cand)
@@ -707,7 +722,7 @@ priv fn file_bytes_equal(p: str, data: [u8]) -> bool needs { std.sys.Fs } {
     if sz != data.len() {
         return false
     }
-    let existing = std.sys.Fs.read(p) catch { _ => return false }
+    let existing = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => return false }
     bytes_eq(existing.view_of(), data)
 }
 
@@ -825,7 +840,7 @@ pub fn walk_files(root: str, skip_dirs: Vec<str>, include_prune: Vec<str>) -> Ve
     let out: Vec<str> = []
     let stack: Vec<str> = [root.clone()]
     while stack.len() > 0 {
-        let dir = stack.pop() catch { _ => break }
+        let dir = stack.pop() catch { std.NotFound => break }
         let entries = std.sys.Fs.list(dir) catch {
             e => match e.kind {
                 .NotFound => continue,
@@ -851,13 +866,9 @@ pub fn walk_files(root: str, skip_dirs: Vec<str>, include_prune: Vec<str>) -> Ve
                     continue
                 }
                 if include_prune.len() > 0 {
-                    let keep = false
-                    for j in 0u64..include_prune.len() {
-                        if may_match_below(include_prune[j], rel) {
-                            keep = true
-                            break
-                        }
-                    }
+                    let keep = for j in 0u64..include_prune.len() {
+                        if may_match_below(include_prune[j], rel) { break true }
+                    } else { false }
                     if !keep {
                         continue
                     }
@@ -1040,7 +1051,7 @@ pub fn capture_cmd_raw(program: str, args: Vec<str>, cwd: str, raw_win_args: Opt
         timeout_ns: 0u64,
         raw_win_args: raw_win_args.clone(),
     }
-    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
     match out.status {
         .Code { code } if code == 0 => .Some(out.stdout),
         _ => .None,
@@ -1193,7 +1204,7 @@ pub fn run_cmd_logged(
         .Code { code } if code == 0 => "",
         .Code { code } => {
             let log_txt = if log_path.len() > 0 {
-                read_text(log_path) catch { _ => "" }
+                read_text(log_path) catch { InstallError { .. } => "(see full build log for details)" }
             } else {
                 ""
             }
@@ -1257,7 +1268,7 @@ pub fn total_ram_bytes_from_meminfo(meminfo: str) -> Option<u64> {
         if l.starts_with("MemTotal:") {
             let parts = std.text.split_whitespace(l)
             if parts.len() >= 2 {
-                let kb = parse_u64_radix(parts[1], 10u8) catch { _ => return .None }
+                let kb = parse_u64_radix(parts[1], 10u8) catch { InstallError { .. } => return .None }
                 return .Some(kb * 1024)
             }
         }
@@ -1267,7 +1278,7 @@ pub fn total_ram_bytes_from_meminfo(meminfo: str) -> Option<u64> {
 
 pub fn total_ram_bytes() -> Option<u64> needs { std.sys.Fs } {
     if std.os.target() is .Linux {
-        let s = std.sys.Fs.read_text("/proc/meminfo") catch { _ => return .None }
+        let s = std.sys.Fs.read_text("/proc/meminfo") catch { std.sys.IoError { .. } => return .None, std.Malformed => return .None }
         total_ram_bytes_from_meminfo(s)
     } else {
         .None
@@ -1285,7 +1296,7 @@ pub fn free_space(p: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
         let .Some(out) = capture_cmd("powershell", ["-NoProfile", "-Command", ps], "") else { return .None }
         let t = out.trim()
         if t.len() == 0 { return .None }
-        let b = parse_u64_radix(t, 10u8) catch { _ => return .None }
+        let b = parse_u64_radix(t, 10u8) catch { InstallError { .. } => return .None }
         return .Some(b)
     }
     let probe = p.clone()
@@ -1307,7 +1318,7 @@ pub fn free_space(p: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
     if parts.len() < 4 {
         return .None
     }
-    let kb = parse_u64_radix(parts[3], 10u8) catch { _ => return .None }
+    let kb = parse_u64_radix(parts[3], 10u8) catch { InstallError { .. } => return .None }
     .Some(kb * 1024)
 }
 

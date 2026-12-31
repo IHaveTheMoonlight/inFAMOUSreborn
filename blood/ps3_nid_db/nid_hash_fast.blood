@@ -57,6 +57,7 @@ pub fn native_nid_bsearch_u32(sorted_nids: [u32], count: u32, needle: u32) -> i3
 // marked by key `0`; hash slot is `(key * 2654435761) & mask`.
 // ----------------------------------------------------------------------------
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn nid_fast_valid_mask(mask: u32) -> bool {
     (mask & (mask + 1u32)) == 0u32
@@ -152,6 +153,7 @@ pub fn native_nid_hash_insert_u32(
 // Pure scalar arithmetic + std.bytes big-endian loads; no hardware SHA code.
 // ----------------------------------------------------------------------------
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn nid_fast_sha1_compress(h: [u32; 5], block: [u8], base: u64) -> [u32; 5] {
     let w: [u32; 16] = [0u32; 16]

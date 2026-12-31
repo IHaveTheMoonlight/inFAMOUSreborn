@@ -92,7 +92,8 @@ pub fn HleModule.register_var(mut m: HleModule, name: str, handler_id: u32) -> u
 }
 
 /// Borrow a function export by NID.
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HleModule.find_func(m: HleModule, nid: u32) -> Option<view HleExportEntry> {
     if m.func_by_nid.get_view(nid) is .Some(idx_v) {
         let idx = idx_v
@@ -102,7 +103,8 @@ pub fn HleModule.find_func(m: HleModule, nid: u32) -> Option<view HleExportEntry
 }
 
 /// Borrow a variable export by NID.
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HleModule.find_var(m: HleModule, nid: u32) -> Option<view HleExportEntry> {
     if m.var_by_nid.get_view(nid) is .Some(idx_v) {
         let idx = idx_v
@@ -190,12 +192,14 @@ pub fn HleModuleRegistry.register_module(mut reg: HleModuleRegistry, move m: Hle
 pub fn HleModuleRegistry.register_all_from_db(mut reg: HleModuleRegistry) -> u64 {
     let next_id: u32 = 1u32
     let count: u64 = 0u64
-    for i in 0u64..reg.db.module_names.len() {
+    let nmod = reg.db.module_names.len()
+    for i in 0u64..nmod {
         let mod_name = reg.db.module_names[i].clone()
         let m = HleModule.new(mod_name)
         m.loaded = true
         if reg.db.by_module.get_view_str(mod_name) is .Some(idxs) {
-            for j in 0u64..idxs.len() {
+            let cnt = idxs.len()
+            for j in 0u64..cnt {
                 let idx = idxs[j]
                 let e = reg.db.entries[idx]
                 m.register_fnid(e.nid, e.name, next_id, false)
@@ -209,6 +213,8 @@ pub fn HleModuleRegistry.register_all_from_db(mut reg: HleModuleRegistry) -> u64
 }
 
 /// Find a registered module by name.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HleModuleRegistry.find_module(reg: HleModuleRegistry, name: str) -> Option<view HleModule> {
     if reg.module_index.get_view_str(name) is .Some(idx_v) {
         let idx = idx_v
@@ -268,7 +274,8 @@ pub fn HleModuleRegistry.resolve_func(reg: HleModuleRegistry, nid: u32) -> Optio
             ctx_aware: ov.ctx_aware,
         })
     }
-    for i in 0u64..reg.modules.len() {
+    let nmod = reg.modules.len()
+    for i in 0u64..nmod {
         let m = reg.modules[i]
         if !m.loaded { continue }
         if m.find_func(nid) is .Some(e) {
@@ -287,7 +294,8 @@ pub fn HleModuleRegistry.resolve_func(reg: HleModuleRegistry, nid: u32) -> Optio
 
 /// Resolve a variable NID across all loaded modules.
 pub fn HleModuleRegistry.resolve_var(reg: HleModuleRegistry, nid: u32) -> Option<ResolvedExport> {
-    for i in 0u64..reg.modules.len() {
+    let nmod = reg.modules.len()
+    for i in 0u64..nmod {
         let m = reg.modules[i]
         if !m.loaded { continue }
         if m.find_var(nid) is .Some(e) {
@@ -373,12 +381,15 @@ pub fn HleModuleRegistry.record_unknown_nid(
 }
 
 /// Number of distinct unresolved NIDs recorded.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HleModuleRegistry.unknown_nid_count(reg: HleModuleRegistry) -> u64 {
     reg.unknown_nids.len()
 }
 
 /// Hit count for a specific unresolved NID (0 if never seen).
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HleModuleRegistry.unknown_nid_hits(reg: HleModuleRegistry, nid: u32) -> u64 {
     if reg.unknown_index.get_view(nid) is .Some(idx_v) {
         let idx = idx_v

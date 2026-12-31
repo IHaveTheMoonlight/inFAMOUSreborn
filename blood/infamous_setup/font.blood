@@ -150,6 +150,7 @@ const LFONT_META_5: [u32; 190] = [
 
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 fn lfont_meta_pair(style: u32, gi: u64) -> (u32, u32) {
     let idx = gi * 2u64
     if style == 0u32 { return (LFONT_META_0[idx], LFONT_META_0[idx + 1u64]) }
@@ -161,6 +162,7 @@ fn lfont_meta_pair(style: u32, gi: u64) -> (u32, u32) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 fn lfont_pix_str(style: u32) -> str {
     if style == 0u32 { return LFONT_PIX_0 }
     if style == 1u32 { return LFONT_PIX_1 }
@@ -170,6 +172,8 @@ fn lfont_pix_str(style: u32) -> str {
     LFONT_PIX_5
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn lfont_line_height(style: u32) -> i32 {
     if style == 0u32 { return 27i32 }
     if style == 1u32 { return 22i32 }
@@ -179,6 +183,7 @@ pub fn lfont_line_height(style: u32) -> i32 {
     14i32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
     let n = text.len()
     if n == 0u64 { return 0i32 }
@@ -187,17 +192,18 @@ pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
         let ch = text.byte(i)
         let gi: u64 = if ch >= 32u8 && ch <= 126u8 { (ch - 32u8).to_u64() } else { 0u64 }
         let (_, m) = lfont_meta_pair(style, gi)
-        let adv = ((m >> 24u32) & 63u32).to_i32()
-        w = w + adv
-        if i + 1u64 < n { w = w + tracking }
+        w = w + ((m >> 24u32) & 63u32).to_i32()
     }
+    if n > 1u64 { w = w + tracking * (n - 1u64).to_i32() }
     w
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 fn lfont_blend_px(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, r: u32, g: u32, b: u32, a: u32) {
-    if a == 0u32 || x < 0i32 || y < 0i32 || x >= fb.width.to_i32() || y >= fb.height.to_i32() { return }
-    let idx = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    let fw = fb.width.to_u64()
+    if a == 0u32 || x < 0i32 || y < 0i32 || x >= fw.to_i32() || y >= fb.height.to_i32() { return }
+    let idx = (y.to_u64() * fw + x.to_u64()) * 4u64
     if a >= 255u32 {
         fb.color[idx] = r.to_u8()
         fb.color[idx + 1u64] = g.to_u8()

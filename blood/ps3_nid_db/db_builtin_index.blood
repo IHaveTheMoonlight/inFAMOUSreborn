@@ -1033,6 +1033,7 @@ pub const BUILTIN_NID_HT: [u64; 4096] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn builtin_nid_index(nid: u32) -> Option<u64> {
     let slot: u32 = (nid.wrapping_mul(0x9E3779B1u32) >> 20u32) & BUILTIN_NID_HT_MASK

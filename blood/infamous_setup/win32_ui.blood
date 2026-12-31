@@ -145,6 +145,8 @@ pub const CF_TEXT: u32            = 1u32
 pub const CREATE_NO_WINDOW: u32   = 0x08000000u32
 pub const STILL_ACTIVE: u32       = 259u32
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn write_le_u32(mut buf: [u8], off: u64, v: u32) {
     buf[off] = (v & 0xFFu32).to_u8()
     buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
@@ -152,11 +154,15 @@ pub fn write_le_u32(mut buf: [u8], off: u64, v: u32) {
     buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn write_le_u16(mut buf: [u8], off: u64, v: u16) {
     buf[off] = (v & 0xFFu16).to_u8()
     buf[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn write_le_u64(mut buf: [u8], off: u64, v: u64) {
     write_le_u32(mut buf, off, (v & 0xFFFFFFFFu64).to_u32())
     write_le_u32(mut buf, off + 4u64, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
@@ -204,6 +210,7 @@ priv fn heap_read_cstr(addr: u64, max_len: u64) -> str needs { std.Unsafe } {
     out.into_str_lossy()
 }
 
+@budget(max_heap_allocs: 0)
 pub fn make_bmi_topdown(w: i32, h: i32) -> [u8; 40] {
     let bmi: [u8; 40] = [0u8; 40]
     write_le_u32(mut bmi, 0u64, 40u32)
@@ -214,6 +221,7 @@ pub fn make_bmi_topdown(w: i32, h: i32) -> [u8; 40] {
     bmi
 }
 
+@budget(max_heap_allocs: 0)
 pub fn rgba_to_bgra(src: [u8], mut dst: Vec<u8>) {
     let n = src.len()
     let i: u64 = 0u64

@@ -28,6 +28,8 @@ pub struct Sha256 {
     priv total: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Sha256.new() -> Sha256 {
     Sha256 {
         h: [
@@ -41,6 +43,7 @@ pub fn Sha256.new() -> Sha256 {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn compress_block(mut h: [u32; 8], b: [u8], at: u64) {
     let w: [u32; 64] = [0u32; 64]
     for i in 0u64..16 {
@@ -88,6 +91,7 @@ priv fn compress_block(mut h: [u32; 8], b: [u8], at: u64) {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn Sha256.update(mut st: Sha256, data: [u8]) {
     let n = data.len()
     st.total += n
@@ -95,9 +99,7 @@ pub fn Sha256.update(mut st: Sha256, data: [u8]) {
     if st.buf_len > 0 {
         let space = 64 - st.buf_len
         let take = if n < space { n } else { space }
-        for i in 0u64..take {
-            st.buf[st.buf_len + i] = data[i]
-        }
+        let _ = std.slice.copy_bytes(mut st.buf[st.buf_len..st.buf_len + take], data[0u64..take])
         st.buf_len += take
         pos = take
         if st.buf_len == 64 {
@@ -109,17 +111,16 @@ pub fn Sha256.update(mut st: Sha256, data: [u8]) {
         compress_block(mut st.h, data, pos)
         pos += 64
     }
-    while pos < n {
-        st.buf[st.buf_len] = data[pos]
-        st.buf_len += 1
-        pos += 1
+    if pos < n {
+        let rem = n - pos
+        let _ = std.slice.copy_bytes(mut st.buf[st.buf_len..st.buf_len + rem], data[pos..n])
+        st.buf_len += rem
     }
 }
 
 pub fn Sha256.update_str(mut st: Sha256, s: str) {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    b.push_str(s)
-    st.update(b.view_of())
+    let b: [u8] = s
+    st.update(b)
 }
 
 @overflow(wrap)
@@ -141,6 +142,7 @@ pub fn Sha256.finish(mut st: Sha256) -> [u8; 32] {
     out
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sha256_bytes(data: [u8]) -> [u8; 32] {
     let st = Sha256.new()
     st.update(data)
@@ -153,9 +155,8 @@ pub fn sha256_hex(data: [u8]) -> str {
 }
 
 pub fn sha256_str_hex(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    b.push_str(s)
-    sha256_hex(b.view_of())
+    let b: [u8] = s
+    sha256_hex(b)
 }
 
 pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
@@ -195,11 +196,13 @@ pub fn hex_upper(data: [u8]) -> str {
     std.enc.hex_str_in(data, .Upper)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn is_hex_string(s: str) -> bool {
-    if s.len() == 0 {
+    let n = s.len()
+    if n == 0 {
         return false
     }
-    for i in 0u64..s.len() {
+    for i in 0u64..n {
         if !std.text.is_ascii_hexdigit(s.byte(i)) {
             return false
         }
@@ -207,10 +210,14 @@ pub fn is_hex_string(s: str) -> bool {
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_sha256_hex(s: str) -> bool {
     s.len() == 64 && is_hex_string(s)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_sha1_hex(s: str) -> bool {
     s.len() == 40 && is_hex_string(s)
 }
@@ -226,6 +233,6 @@ pub fn git_blob_sha_bytes(data: [u8]) -> str {
 }
 
 pub fn git_blob_sha_file(path: str) -> Option<str> needs { std.sys.Fs } {
-    let d = std.sys.Fs.read(path) catch { _ => return .None }
+    let d = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
     .Some(git_blob_sha_bytes(d.view_of()))
 }

@@ -35,6 +35,8 @@ pub enum ModuleCategory {
 }
 
 /// Human-readable name for a ModuleCategory.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ModuleCategory.name(cat: ModuleCategory) -> str {
     match cat {
         .System => "system",
@@ -53,6 +55,7 @@ pub fn ModuleCategory.name(cat: ModuleCategory) -> str {
 }
 
 /// Classify a PS3 PRX module name into its subsystem category.
+@budget(max_heap_allocs: 0)
 pub fn classify_module(module: str) -> ModuleCategory {
     match module {
         "cellGcmSys" | "cellVideoOut" | "cellResc" | "cellAvconfExt" | "sys_rsx" => .Graphics,
@@ -225,11 +228,15 @@ pub fn NidDatabase.add(mut db: NidDatabase, module: str, name: str) -> u32 {
 }
 
 /// Number of unique NID entries in the database.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn NidDatabase.len(db: NidDatabase) -> u64 {
     db.entries.len()
 }
 
 /// Number of distinct modules present in the database.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn NidDatabase.module_count(db: NidDatabase) -> u64 {
     db.module_names.len()
 }
@@ -254,6 +261,7 @@ pub fn NidDatabase.lookup_nid(db: NidDatabase, nid: u32) -> Option<view NidEntry
 }
 
 /// Lookup a 32-bit NID by symbol name.
+@budget(max_heap_allocs: 0)
 pub fn NidDatabase.lookup_name(db: NidDatabase, name: str) -> Option<u32> {
     if db.by_name.get_view_str(name) is .Some(idx_v) {
         let idx = idx_v
@@ -282,6 +290,7 @@ pub fn NidDatabase.lookup_mod_name(db: NidDatabase, module: str, name: str) -> O
 }
 
 /// Check whether a module exists in the database (including PRX umbrella aliases).
+@budget(max_heap_allocs: 0)
 pub fn NidDatabase.has_module(db: NidDatabase, module: str) -> bool {
     if db.module_seen.contains_str(module) {
         return true
@@ -301,7 +310,8 @@ pub fn NidDatabase.module_entries(db: NidDatabase, module: str) -> Vec<NidEntry>
     let sub_mods = expand_module_alias(module)
     for m in sub_mods {
         if db.by_module.get_view_str(m) is .Some(idxs) {
-            for i in 0u64..idxs.len() {
+            let cnt = idxs.len()
+            for i in 0u64..cnt {
                 let idx = idxs[i]
                 let e = db.entries[idx]
                 out.push(NidEntry {
@@ -327,7 +337,8 @@ priv fn expand_module_alias(module: str) -> Vec<str> {
 /// Return all entries in a given ModuleCategory.
 pub fn NidDatabase.entries_in_category(db: NidDatabase, cat: ModuleCategory) -> Vec<NidEntry> {
     let out = Vec.new<NidEntry>()
-    for i in 0u64..db.entries.len() {
+    let nent = db.entries.len()
+    for i in 0u64..nent {
         let e = db.entries[i]
         if e.category == cat {
             out.push(NidEntry {
@@ -358,7 +369,8 @@ pub fn NidDatabase.resolve_batch(db: NidDatabase, nids: [u32]) -> Vec<Option<str
 /// Returns the count of mismatched entries (0 means 100% SHA-1 parity).
 pub fn NidDatabase.verify_all_nids(db: NidDatabase) -> u64 {
     let mismatches: u64 = 0u64
-    for i in 0u64..db.entries.len() {
+    let nent = db.entries.len()
+    for i in 0u64..nent {
         let e = db.entries[i]
         if compute_nid(e.name) != e.nid {
             mismatches = mismatches + 1u64
@@ -369,7 +381,7 @@ pub fn NidDatabase.verify_all_nids(db: NidDatabase) -> u64 {
 
 /// Generate a human-readable summary of module entry counts.
 pub fn NidDatabase.format_summary(db: NidDatabase) -> str {
-    let b = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.with_capacity(64u64 + db.module_names.len() * 32u64)
     b.push_str("PS3 NID Database: ")
     b.push_u64(db.entries.len())
     b.push_str(" entries across ")
@@ -388,6 +400,7 @@ pub fn NidDatabase.format_summary(db: NidDatabase) -> str {
 }
 
 /// Fast-path insertion helper used by generated `populate_*` data modules.
+@inline(always)
 priv fn db_add_pair(mut db: NidDatabase, module: str, nid: u32, name: str) {
     let _ = db.add_with_nid(module, name, nid)
 }

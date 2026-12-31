@@ -104,8 +104,9 @@ priv fn opt_list(t: infamous_installer.toml.TomlTable, sect: str, key: str) -> V
     match t.get_view(key) {
         .None => [],
         .Some(.Arr(a)) => {
-            let out: Vec<str> = Vec.with_capacity(a.len())
-            for i in 0u64..a.len() {
+            let n = a.len()
+            let out: Vec<str> = Vec.with_capacity(n)
+            for i in 0u64..n {
                 match a[i] {
                     .Str(s) => out.push(s.clone()),
                     .Int(n) => out.push("$n"),
@@ -122,8 +123,9 @@ priv fn opt_env(t: infamous_installer.toml.TomlTable, sect: str) -> Vec<KvPair> 
     match t.get_view("env") {
         .None => [],
         .Some(.Table(e)) => {
-            let out: Vec<KvPair> = Vec.with_capacity(e.entries.len())
-            for i in 0u64..e.entries.len() {
+            let n = e.entries.len()
+            let out: Vec<KvPair> = Vec.with_capacity(n)
+            for i in 0u64..n {
                 let k = e.entries[i].key.clone()
                 let v = match e.entries[i].value {
                     .Str(s) => s.clone(),
@@ -147,6 +149,7 @@ priv fn opt_bool(t: infamous_installer.toml.TomlTable, sect: str, key: str) -> b
     }
 }
 
+@inline(always)
 priv fn is_valid_step_key(k: str) -> bool {
     k == "id" || k == "title" || k == "run" || k == "builtin" || k == "args"
         || k == "for_each" || k == "cwd" || k == "env" || k == "mkdirs"
@@ -169,12 +172,12 @@ pub fn Manifest.parse(src: str) -> Manifest fails { infamous_installer.util.Inst
     let py_min_s = opt_str(python, "python", "min_version")? ?? "3.10"
     let py_parts = std.text.split(py_min_s, ".")
     let py_min_major: u32 = if py_parts.len() > 0 {
-        (infamous_installer.util.parse_u64_radix(py_parts[0], 10u8) catch { _ => 3 }).to_u32()
+        (infamous_installer.util.parse_u64_radix(py_parts[0], 10u8) catch { infamous_installer.util.InstallError { .. } => 3 }).to_u32()
     } else {
         3u32
     }
     let py_min_minor: u32 = if py_parts.len() > 1 {
-        (infamous_installer.util.parse_u64_radix(py_parts[1], 10u8) catch { _ => 10 }).to_u32()
+        (infamous_installer.util.parse_u64_radix(py_parts[1], 10u8) catch { infamous_installer.util.InstallError { .. } => 10 }).to_u32()
     } else {
         10u32
     }
@@ -311,7 +314,8 @@ pub fn Manifest.is_generated(m: Manifest, rel: str) -> bool {
 }
 
 pub fn Manifest.find_step(m: Manifest, id: str) -> Option<Step> {
-    for i in 0u64..m.steps.len() {
+    let n = m.steps.len()
+    for i in 0u64..n {
         if m.steps[i].id == id {
             return .Some(m.steps[i].clone())
         }

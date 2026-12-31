@@ -369,10 +369,10 @@ priv fn wz_start_bg_proc(mut st: WizardState, prog: str, args: Vec<str>, cwd: st
 priv fn wz_parse_ninja_line(mut st: WizardState, line: str) {
     let t = line.trim()
     if t.starts_with("[") {
-        let pair = std.text.split_once(t[1u64..], "]") catch { _ => return }
-        let nm = std.text.split_once(pair.before, "/") catch { _ => return }
-        let n = infamous_installer.util.parse_u64_radix(nm.before.trim(), 10u8) catch { _ => return }
-        let m = infamous_installer.util.parse_u64_radix(nm.after.trim(), 10u8) catch { _ => return }
+        let pair = std.text.split_once(t[1u64..], "]") catch { std.NotFound => return }
+        let nm = std.text.split_once(pair.before, "/") catch { std.NotFound => return }
+        let n = infamous_installer.util.parse_u64_radix(nm.before.trim(), 10u8) catch { infamous_installer.util.InstallError { .. } => return }
+        let m = infamous_installer.util.parse_u64_radix(nm.after.trim(), 10u8) catch { infamous_installer.util.InstallError { .. } => return }
         if m > 0u64 && n <= m {
             st.progress = 0.58f32 + 0.40f32 * (n.to_f32() / m.to_f32())
             st.phase_title = "Compiling the game (part $n of $m)"
@@ -383,20 +383,21 @@ priv fn wz_parse_ninja_line(mut st: WizardState, line: str) {
 
 priv fn wz_pump_log_file(mut st: WizardState) needs { std.sys.Fs } {
     if st.log_file.len() == 0u64 { return }
-    let data = std.sys.Fs.read(st.log_file) catch { _ => return }
+    let data = std.sys.Fs.read(st.log_file) catch { std.sys.IoError { .. } => return }
     if data.len() <= st.log_byte_pos { return }
     let slice_b = std.bytes.Bytes.with_capacity(data.len() - st.log_byte_pos)
-    for i in st.log_byte_pos..data.len() {
-        slice_b.push_byte(data[i])
-    }
+    slice_b.push_bytes(data[st.log_byte_pos..data.len()])
     let text = slice_b.into_str_lossy()
     // Only consume up to the last newline so partial lines aren't split.
     let last_nl: u64 = 0u64
     let has_nl = false
-    for i in 0u64..text.len() {
-        if text.byte(i) == '\n' {
-            last_nl = i + 1u64
+    let ti = text.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        if text.byte(ti) == '\n' {
+            last_nl = ti + 1u64
             has_nl = true
+            break
         }
     }
     if !has_nl { return }
@@ -425,12 +426,10 @@ priv fn wz_pump_log_file(mut st: WizardState) needs { std.sys.Fs } {
 
 priv fn wz_flush_remaining_log(mut st: WizardState) needs { std.sys.Fs } {
     if st.log_file.len() == 0u64 { return }
-    let data = std.sys.Fs.read(st.log_file) catch { _ => return }
+    let data = std.sys.Fs.read(st.log_file) catch { std.sys.IoError { .. } => return }
     if data.len() <= st.log_byte_pos { return }
     let slice_b = std.bytes.Bytes.with_capacity(data.len() - st.log_byte_pos)
-    for i in st.log_byte_pos..data.len() {
-        slice_b.push_byte(data[i])
-    }
+    slice_b.push_bytes(data[st.log_byte_pos..data.len()])
     st.log_byte_pos = data.len()
     let lines = std.text.lines(slice_b.into_str_lossy())
     for i in 0u64..lines.len() {
@@ -489,8 +488,8 @@ priv fn wz_step_jobs(mut st: WizardState) needs { std.sys.Env, std.sys.Fs, std.s
         let _ = try std.sys.Fs.make_dir_all(dest)
         if st.has_payload {
             let res: Result<u64, str> = try {
-                let placed = infamous_installer.setup.place_files(.Embedded(st.self_exe.clone()), dest.clone())?
-                let _ = infamous_installer.setup.remove_internal_documents(dest.clone())
+                let placed = infamous_installer.setup.place_files(.Embedded(st.self_exe.clone()), dest)?
+                let _ = infamous_installer.setup.remove_internal_documents(dest)
                 .Ok(placed.len())
             } catch {
                 infamous_installer.util.InstallError { msg } => .Err(msg),
@@ -513,7 +512,7 @@ priv fn wz_step_jobs(mut st: WizardState) needs { std.sys.Env, std.sys.Fs, std.s
                 let src_m = infamous_installer.util.join_slash(st.self_dir, "installer/infamous.toml")
                 if infamous_installer.util.is_file(src_m) {
                     let exp_res: Result<u64, str> = try {
-                        let sum = infamous_installer.cli.cmd_export(st.self_dir.clone(), dest.clone())?
+                        let sum = infamous_installer.cli.cmd_export(st.self_dir.clone(), dest)?
                         .Ok(sum.files)
                     } catch {
                         infamous_installer.util.InstallError { msg } => .Err(msg),

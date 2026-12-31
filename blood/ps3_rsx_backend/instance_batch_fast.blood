@@ -62,19 +62,30 @@ pub fn native_rsx_pack_instances_4x3_filtered(
         return -1i32
     }
 
-    // Pass 1: count visible instances before validating output capacity so
-    // the caller's output buffer is never partially written on rejection.
+    // Pass 1: count visible instances with 16-lane byte masks before
+    // validating output capacity so the caller's buffer is never touched.
+    let out_cap = out_mats12.len() / 12u64
+    let max_cap = max_out.to_u64()
+    let capacity = if out_cap < max_cap { out_cap } else { max_cap }
+    let zero16 = std.simd.u8x16.splat(0u8)
     let visible: u64 = 0u64
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let mask = std.simd.u8x16.load_slice(vis_mask, i) != zero16
+        visible += std.u32.popcount(
+            std.simd.boolx16.bitmask(mask),
+        ).to_u64()
+        if visible > capacity {
+            return -1i32
+        }
+        i += 16u64
+    }
     while i < n {
         if vis_mask[i] != 0u8 {
             visible = visible + 1u64
         }
         i = i + 1u64
     }
-    let out_cap = out_mats12.len() / 12u64
-    let max_cap = max_out.to_u64()
-    let capacity = if out_cap < max_cap { out_cap } else { max_cap }
     if visible > capacity {
         return -1i32
     }
@@ -182,7 +193,12 @@ pub fn native_rsx_group_instances_by_mesh(
     }
 
     // Pass 2: clear per-mesh counts.
+    let zero4 = std.simd.u32x4.splat(0u32)
     let m: u64 = 0u64
+    while m + 4u64 <= nm {
+        std.simd.u32x4.store_slice(zero4, mut mesh_counts, m)
+        m = m + 4u64
+    }
     while m < nm {
         mesh_counts[m] = 0u32
         m = m + 1u64
@@ -221,6 +237,13 @@ pub fn native_rsx_group_instances_by_mesh(
 
     // Pass 6: rewind cursors back to each mesh's range start.
     m = 0u64
+    while m + 4u64 <= nm {
+        let cur = std.simd.u32x4.load_slice(mesh_offsets, m)
+        let cnt = std.simd.u32x4.load_slice(mesh_counts, m)
+        let start = std.simd.u32x4.wrapping_sub(cur, cnt)
+        std.simd.u32x4.store_slice(start, mut mesh_offsets, m)
+        m = m + 4u64
+    }
     while m < nm {
         mesh_offsets[m] = mesh_offsets[m] - mesh_counts[m]
         m = m + 1u64
@@ -261,17 +284,27 @@ pub fn native_rsx_build_instanced_indirect_cmds(
     }
 
     // Pass 1: count non-empty meshes before writing any output.
+    let out_cap = out_args5.len() / INST_B_INDIRECT_WORDS
+    let max_cap = max_cmds.to_u64()
+    let capacity = if out_cap < max_cap { out_cap } else { max_cap }
+    let zero4 = std.simd.u32x4.splat(0u32)
     let nonempty: u64 = 0u64
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let cv = std.simd.u32x4.load_slice(mesh_counts, i)
+        let mask = std.simd.boolx4.bitmask(cv != zero4)
+        nonempty += std.u32.popcount(mask).to_u64()
+        if nonempty > capacity || nonempty > 0x7FFFFFFFu64 {
+            return -1i32
+        }
+        i += 4u64
+    }
     while i < n {
         if mesh_counts[i] != 0u32 {
             nonempty = nonempty + 1u64
         }
         i = i + 1u64
     }
-    let out_cap = out_args5.len() / INST_B_INDIRECT_WORDS
-    let max_cap = max_cmds.to_u64()
-    let capacity = if out_cap < max_cap { out_cap } else { max_cap }
     if nonempty > capacity || nonempty > 0x7FFFFFFFu64 {
         return -1i32
     }

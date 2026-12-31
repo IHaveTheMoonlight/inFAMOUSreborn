@@ -41,6 +41,34 @@ pub fn native_rsx_quads_to_trilist_u32(
 
     let q: u64 = 0u64
     let o: u64 = 0u64
+    while q + 2u64 <= quads {
+        let b = q * 4u64
+        let a = std.simd.u32x4.load_slice(src_idx, b)
+        let c = std.simd.u32x4.load_slice(src_idx, b + 4u64)
+        let v0 = std.simd.u32x4.from_array([
+            std.simd.u32x4.lane(a, 0u64),
+            std.simd.u32x4.lane(a, 1u64),
+            std.simd.u32x4.lane(a, 2u64),
+            std.simd.u32x4.lane(a, 0u64),
+        ])
+        let v1 = std.simd.u32x4.from_array([
+            std.simd.u32x4.lane(a, 2u64),
+            std.simd.u32x4.lane(a, 3u64),
+            std.simd.u32x4.lane(c, 0u64),
+            std.simd.u32x4.lane(c, 1u64),
+        ])
+        let v2 = std.simd.u32x4.from_array([
+            std.simd.u32x4.lane(c, 2u64),
+            std.simd.u32x4.lane(c, 0u64),
+            std.simd.u32x4.lane(c, 2u64),
+            std.simd.u32x4.lane(c, 3u64),
+        ])
+        std.simd.u32x4.store_slice(v0, mut dst_idx, o)
+        std.simd.u32x4.store_slice(v1, mut dst_idx, o + 4u64)
+        std.simd.u32x4.store_slice(v2, mut dst_idx, o + 8u64)
+        o += 12u64
+        q += 2u64
+    }
     while q < quads {
         let b = q * 4u64
         let q0 = src_idx[b]
@@ -90,20 +118,24 @@ pub fn native_rsx_trifan_to_trilist_u32(
     let tris: u64 = 0u64
     let seg_len: u64 = 0u64
     let i: u64 = 0u64
-    while i < n {
-        let v = src_idx[i]
-        if use_restart && v == restart_idx {
-            if seg_len >= 3u64 {
-                tris += seg_len - 2u64
+    if use_restart {
+        while i < n {
+            let v = src_idx[i]
+            if v == restart_idx {
+                if seg_len >= 3u64 {
+                    tris += seg_len - 2u64
+                }
+                seg_len = 0u64
+            } else {
+                seg_len += 1u64
             }
-            seg_len = 0u64
-        } else {
-            seg_len += 1u64
+            i += 1u64
         }
-        i += 1u64
-    }
-    if seg_len >= 3u64 {
-        tris += seg_len - 2u64
+        if seg_len >= 3u64 {
+            tris += seg_len - 2u64
+        }
+    } else if n >= 3u64 {
+        tris = n - 2u64
     }
     let emitted = tris * 3u64
     if emitted > dst_idx.len() || emitted > 0x7FFFFFFFu64 {
@@ -112,28 +144,45 @@ pub fn native_rsx_trifan_to_trilist_u32(
 
     // Pass 2: emit (anchor, prev, cur) for each fan segment.
     let o: u64 = 0u64
-    let anchor: u32 = 0u32
-    let prev: u32 = 0u32
-    let have: u32 = 0u32
-    i = 0u64
-    while i < n {
-        let v = src_idx[i]
-        if use_restart && v == restart_idx {
-            have = 0u32
-        } else if have == 0u32 {
-            anchor = v
-            have = 1u32
-        } else if have == 1u32 {
-            prev = v
-            have = 2u32
-        } else {
-            dst_idx[o] = anchor
-            dst_idx[o + 1u64] = prev
-            dst_idx[o + 2u64] = v
-            o += 3u64
-            prev = v
+    if !use_restart {
+        if n >= 3u64 {
+            let anchor = src_idx[0u64]
+            let prev = src_idx[1u64]
+            let j: u64 = 2u64
+            while j < n {
+                let v = src_idx[j]
+                dst_idx[o] = anchor
+                dst_idx[o + 1u64] = prev
+                dst_idx[o + 2u64] = v
+                o += 3u64
+                prev = v
+                j += 1u64
+            }
         }
-        i += 1u64
+    } else {
+        let anchor: u32 = 0u32
+        let prev: u32 = 0u32
+        let have: u32 = 0u32
+        i = 0u64
+        while i < n {
+            let v = src_idx[i]
+            if v == restart_idx {
+                have = 0u32
+            } else if have == 0u32 {
+                anchor = v
+                have = 1u32
+            } else if have == 1u32 {
+                prev = v
+                have = 2u32
+            } else {
+                dst_idx[o] = anchor
+                dst_idx[o + 1u64] = prev
+                dst_idx[o + 2u64] = v
+                o += 3u64
+                prev = v
+            }
+            i += 1u64
+        }
     }
     emitted.to_i32()
 }
@@ -176,25 +225,42 @@ pub fn native_rsx_tristrip_to_trilist_u32(
     let a: u32 = 0u32
     let b: u32 = 0u32
     let i: u64 = 0u64
-    while i < n {
-        let c = src_idx[i]
-        if use_restart && c == restart_idx {
-            seg_pos = 0u64
-        } else if seg_pos == 0u64 {
-            a = c
-            seg_pos = 1u64
-        } else if seg_pos == 1u64 {
-            b = c
-            seg_pos = 2u64
-        } else {
+    if use_restart {
+        while i < n {
+            let c = src_idx[i]
+            if c == restart_idx {
+                seg_pos = 0u64
+            } else if seg_pos == 0u64 {
+                a = c
+                seg_pos = 1u64
+            } else if seg_pos == 1u64 {
+                b = c
+                seg_pos = 2u64
+            } else {
+                if a != b && b != c && a != c {
+                    tris += 1u64
+                }
+                a = b
+                b = c
+                seg_pos += 1u64
+            }
+            i += 1u64
+        }
+    } else if n >= 3u64 {
+        a = src_idx[0u64]
+        b = src_idx[1u64]
+        seg_pos = 2u64
+        i = 2u64
+        while i < n {
+            let c = src_idx[i]
             if a != b && b != c && a != c {
                 tris += 1u64
             }
             a = b
             b = c
             seg_pos += 1u64
+            i += 1u64
         }
-        i += 1u64
     }
     let emitted = tris * 3u64
     if emitted > dst_idx.len() || emitted > 0x7FFFFFFFu64 {
@@ -206,35 +272,63 @@ pub fn native_rsx_tristrip_to_trilist_u32(
     seg_pos = 0u64
     a = 0u32
     b = 0u32
-    i = 0u64
-    while i < n {
-        let c = src_idx[i]
-        if use_restart && c == restart_idx {
-            seg_pos = 0u64
-        } else if seg_pos == 0u64 {
-            a = c
-            seg_pos = 1u64
-        } else if seg_pos == 1u64 {
-            b = c
+    if !use_restart {
+        if n >= 3u64 {
+            a = src_idx[0u64]
+            b = src_idx[1u64]
             seg_pos = 2u64
-        } else {
-            if a != b && b != c && a != c {
-                if (seg_pos & 1u64) == 0u64 {
-                    dst_idx[o] = a
-                    dst_idx[o + 1u64] = b
-                    dst_idx[o + 2u64] = c
-                } else {
-                    dst_idx[o] = b
-                    dst_idx[o + 1u64] = a
-                    dst_idx[o + 2u64] = c
+            i = 2u64
+            while i < n {
+                let c = src_idx[i]
+                if a != b && b != c && a != c {
+                    if (seg_pos & 1u64) == 0u64 {
+                        dst_idx[o] = a
+                        dst_idx[o + 1u64] = b
+                        dst_idx[o + 2u64] = c
+                    } else {
+                        dst_idx[o] = b
+                        dst_idx[o + 1u64] = a
+                        dst_idx[o + 2u64] = c
+                    }
+                    o += 3u64
                 }
-                o += 3u64
+                a = b
+                b = c
+                seg_pos += 1u64
+                i += 1u64
             }
-            a = b
-            b = c
-            seg_pos += 1u64
         }
-        i += 1u64
+    } else {
+        i = 0u64
+        while i < n {
+            let c = src_idx[i]
+            if c == restart_idx {
+                seg_pos = 0u64
+            } else if seg_pos == 0u64 {
+                a = c
+                seg_pos = 1u64
+            } else if seg_pos == 1u64 {
+                b = c
+                seg_pos = 2u64
+            } else {
+                if a != b && b != c && a != c {
+                    if (seg_pos & 1u64) == 0u64 {
+                        dst_idx[o] = a
+                        dst_idx[o + 1u64] = b
+                        dst_idx[o + 2u64] = c
+                    } else {
+                        dst_idx[o] = b
+                        dst_idx[o + 1u64] = a
+                        dst_idx[o + 2u64] = c
+                    }
+                    o += 3u64
+                }
+                a = b
+                b = c
+                seg_pos += 1u64
+            }
+            i += 1u64
+        }
     }
     emitted.to_i32()
 }
@@ -267,7 +361,34 @@ pub fn native_rsx_widen_u16_to_u32_batch(
     }
     let use_restart = restart_en != 0u32
 
+    let restart_in = std.simd.u32x8.splat(restart_u16.to_u32())
+    let restart_out = std.simd.u32x8.splat(restart_u32)
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v16 = std.simd.u16x16.load_slice(src_u16, i)
+        let va = std.simd.u16x16.to_array(v16)
+        let lo = std.simd.u32x8.from_array([
+            va[0].to_u32(), va[1].to_u32(), va[2].to_u32(), va[3].to_u32(),
+            va[4].to_u32(), va[5].to_u32(), va[6].to_u32(), va[7].to_u32(),
+        ])
+        let hi = std.simd.u32x8.from_array([
+            va[8].to_u32(), va[9].to_u32(), va[10].to_u32(), va[11].to_u32(),
+            va[12].to_u32(), va[13].to_u32(), va[14].to_u32(), va[15].to_u32(),
+        ])
+        let out_lo = if use_restart {
+            std.simd.u32x8.select(lo == restart_in, restart_out, lo)
+        } else {
+            lo
+        }
+        let out_hi = if use_restart {
+            std.simd.u32x8.select(hi == restart_in, restart_out, hi)
+        } else {
+            hi
+        }
+        std.simd.u32x8.store_slice(out_lo, mut dst_u32, i)
+        std.simd.u32x8.store_slice(out_hi, mut dst_u32, i + 8u64)
+        i += 16u64
+    }
     while i < n {
         let v = src_u16[i]
         if use_restart && v == restart_u16 {

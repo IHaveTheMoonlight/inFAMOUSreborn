@@ -179,9 +179,22 @@ pub fn native_rsx_parallax_box_reflect_batch(
     }
 
     // Validate all per-sample inputs upfront so a bad sample never leaves a
-    // partially modified output slice.
+    // partially modified output slice. Four floats are checked per f32x4.
     let total = n * 3u64
+    let inf4 = std.simd.f32x4.splat(std.f32.INFINITY)
     let scan: u64 = 0u64
+    while scan + 4u64 <= total {
+        let pv = std.simd.f32x4.load_slice(pos3, scan)
+        let rv = std.simd.f32x4.load_slice(refl3, scan)
+        let pfinite = (pv == pv) &
+            (std.simd.f32x4.abs(pv) < inf4)
+        let rfinite = (rv == rv) &
+            (std.simd.f32x4.abs(rv) < inf4)
+        if !std.simd.boolx4.all(pfinite & rfinite) {
+            return -1i32
+        }
+        scan += 4u64
+    }
     while scan < total {
         if !std.f32.is_finite(pos3[scan]) ||
             !std.f32.is_finite(refl3[scan]) {
@@ -193,7 +206,170 @@ pub fn native_rsx_parallax_box_reflect_batch(
         return 0i32
     }
 
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let minx4 = std.simd.f32x4.splat(min_x)
+    let miny4 = std.simd.f32x4.splat(min_y)
+    let minz4 = std.simd.f32x4.splat(min_z)
+    let maxx4 = std.simd.f32x4.splat(max_x)
+    let maxy4 = std.simd.f32x4.splat(max_y)
+    let maxz4 = std.simd.f32x4.splat(max_z)
+    let probex4 = std.simd.f32x4.splat(probe_x)
+    let probey4 = std.simd.f32x4.splat(probe_y)
+    let probez4 = std.simd.f32x4.splat(probe_z)
+    let eps4 = std.simd.f32x4.splat(1.0e-12f32)
+
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 3u64
+        let p0 = std.simd.f32x4.load_slice(pos3, off)
+        let p1 = std.simd.f32x4.load_slice(pos3, off + 4u64)
+        let p2 = std.simd.f32x4.load_slice(pos3, off + 8u64)
+        let px = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(p0, 0u64),
+            std.simd.f32x4.lane(p0, 3u64),
+            std.simd.f32x4.lane(p1, 2u64),
+            std.simd.f32x4.lane(p2, 1u64),
+        ])
+        let py = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(p0, 1u64),
+            std.simd.f32x4.lane(p1, 0u64),
+            std.simd.f32x4.lane(p1, 3u64),
+            std.simd.f32x4.lane(p2, 2u64),
+        ])
+        let pz = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(p0, 2u64),
+            std.simd.f32x4.lane(p1, 1u64),
+            std.simd.f32x4.lane(p2, 0u64),
+            std.simd.f32x4.lane(p2, 3u64),
+        ])
+        let d0 = std.simd.f32x4.load_slice(refl3, off)
+        let d1 = std.simd.f32x4.load_slice(refl3, off + 4u64)
+        let d2 = std.simd.f32x4.load_slice(refl3, off + 8u64)
+        let dx = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(d0, 0u64),
+            std.simd.f32x4.lane(d0, 3u64),
+            std.simd.f32x4.lane(d1, 2u64),
+            std.simd.f32x4.lane(d2, 1u64),
+        ])
+        let dy = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(d0, 1u64),
+            std.simd.f32x4.lane(d1, 0u64),
+            std.simd.f32x4.lane(d1, 3u64),
+            std.simd.f32x4.lane(d2, 2u64),
+        ])
+        let dz = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(d0, 2u64),
+            std.simd.f32x4.lane(d1, 1u64),
+            std.simd.f32x4.lane(d2, 0u64),
+            std.simd.f32x4.lane(d2, 3u64),
+        ])
+
+        let tx = std.simd.f32x4.select(
+            dx > zero4,
+            std.simd.f32x4.div(std.simd.f32x4.sub(maxx4, px), dx),
+            std.simd.f32x4.select(
+                dx < zero4,
+                std.simd.f32x4.div(std.simd.f32x4.sub(minx4, px), dx),
+                inf4,
+            ),
+        )
+        let ty = std.simd.f32x4.select(
+            dy > zero4,
+            std.simd.f32x4.div(std.simd.f32x4.sub(maxy4, py), dy),
+            std.simd.f32x4.select(
+                dy < zero4,
+                std.simd.f32x4.div(std.simd.f32x4.sub(miny4, py), dy),
+                inf4,
+            ),
+        )
+        let tz = std.simd.f32x4.select(
+            dz > zero4,
+            std.simd.f32x4.div(std.simd.f32x4.sub(maxz4, pz), dz),
+            std.simd.f32x4.select(
+                dz < zero4,
+                std.simd.f32x4.div(std.simd.f32x4.sub(minz4, pz), dz),
+                inf4,
+            ),
+        )
+        let t = std.simd.f32x4.min(
+            tx,
+            std.simd.f32x4.min(ty, tz),
+        )
+        let t_finite = std.simd.f32x4.abs(t) < inf4
+
+        let vx = std.simd.f32x4.sub(
+            std.simd.f32x4.add(px, std.simd.f32x4.mul(dx, t)),
+            probex4,
+        )
+        let vy = std.simd.f32x4.sub(
+            std.simd.f32x4.add(py, std.simd.f32x4.mul(dy, t)),
+            probey4,
+        )
+        let vz = std.simd.f32x4.sub(
+            std.simd.f32x4.add(pz, std.simd.f32x4.mul(dz, t)),
+            probez4,
+        )
+        let len = std.simd.f32x4.sqrt(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(vx, vx),
+                    std.simd.f32x4.mul(vy, vy),
+                ),
+                std.simd.f32x4.mul(vz, vz),
+            ),
+        )
+        let len_ok = (len > eps4) &
+            (std.simd.f32x4.abs(len) < inf4)
+        let ox = std.simd.f32x4.select(
+            t_finite,
+            std.simd.f32x4.select(
+                len_ok,
+                std.simd.f32x4.div(vx, len),
+                dx,
+            ),
+            dx,
+        )
+        let oy = std.simd.f32x4.select(
+            t_finite,
+            std.simd.f32x4.select(
+                len_ok,
+                std.simd.f32x4.div(vy, len),
+                dy,
+            ),
+            dy,
+        )
+        let oz = std.simd.f32x4.select(
+            t_finite,
+            std.simd.f32x4.select(
+                len_ok,
+                std.simd.f32x4.div(vz, len),
+                dz,
+            ),
+            dz,
+        )
+        let s0 = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(ox, 0u64),
+            std.simd.f32x4.lane(oy, 0u64),
+            std.simd.f32x4.lane(oz, 0u64),
+            std.simd.f32x4.lane(ox, 1u64),
+        ])
+        let s1 = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(oy, 1u64),
+            std.simd.f32x4.lane(oz, 1u64),
+            std.simd.f32x4.lane(ox, 2u64),
+            std.simd.f32x4.lane(oy, 2u64),
+        ])
+        let s2 = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(oz, 2u64),
+            std.simd.f32x4.lane(ox, 3u64),
+            std.simd.f32x4.lane(oy, 3u64),
+            std.simd.f32x4.lane(oz, 3u64),
+        ])
+        std.simd.f32x4.store_slice(s0, mut out_dir3, off)
+        std.simd.f32x4.store_slice(s1, mut out_dir3, off + 4u64)
+        std.simd.f32x4.store_slice(s2, mut out_dir3, off + 8u64)
+        i += 4u64
+    }
     while i < n {
         let off = i * 3u64
         let px = pos3[off]
@@ -290,7 +466,29 @@ pub fn native_rsx_sh9_probe_blend4(
         return -1i32
     }
 
+    let w0v = std.simd.f32x4.splat(w0)
+    let w1v = std.simd.f32x4.splat(w1)
+    let w2v = std.simd.f32x4.splat(w2)
+    let w3v = std.simd.f32x4.splat(w3)
     let k: u64 = 0u64
+    while k + 4u64 <= 27u64 {
+        let a = std.simd.f32x4.load_slice(p0_27, k)
+        let b = std.simd.f32x4.load_slice(p1_27, k)
+        let c = std.simd.f32x4.load_slice(p2_27, k)
+        let d = std.simd.f32x4.load_slice(p3_27, k)
+        let v = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(w0v, a),
+                    std.simd.f32x4.mul(w1v, b),
+                ),
+                std.simd.f32x4.mul(w2v, c),
+            ),
+            std.simd.f32x4.mul(w3v, d),
+        )
+        std.simd.f32x4.store_slice(v, mut out_27, k)
+        k += 4u64
+    }
     while k < 27u64 {
         out_27[k] = w0 * p0_27[k] + w1 * p1_27[k] +
             w2 * p2_27[k] + w3 * p3_27[k]

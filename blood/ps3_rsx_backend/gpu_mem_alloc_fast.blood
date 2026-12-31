@@ -28,7 +28,7 @@ namespace ps3_rsx_backend
 // Shared state validation: meta has two words, max_blocks >= 1, block_count
 // within capacity, and offs/lens both cover max_blocks entries.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vma_cf_valid_state(
     offs: [u64],
@@ -127,6 +127,7 @@ pub fn native_rsx_vram_fl_alloc(
     let max_blocks = meta[1].to_u64()
     let align_mask = align - 1u64
     let align_inv = 0u64 - align
+    let can_split = block_count < max_blocks
     let best_found = false
     let best_idx: u64 = 0u64
     let best_len: u64 = 0u64
@@ -145,7 +146,7 @@ pub fn native_rsx_vram_fl_alloc(
                     let prefix_len = aligned - b_off
                     let suffix_len = b_end - aligned - size
                     let needs_slot = prefix_len > 0u64 && suffix_len > 0u64
-                    if !needs_slot || block_count < max_blocks {
+                    if !needs_slot || can_split {
                         if !best_found || b_len < best_len {
                             best_found = true
                             best_idx = i
@@ -347,6 +348,21 @@ pub fn native_rsx_vram_fl_stats(
     let total_free: u64 = 0u64
     let largest: u64 = 0u64
     let i: u64 = 0u64
+    if block_count >= 4u64 {
+        let zero4 = std.simd.u64x4.splat(0u64)
+        let sum4 = std.simd.u64x4.splat(0u64)
+        let max4 = zero4
+        let vi: u64 = 0u64
+        while vi + 4u64 <= block_count {
+            let lv = std.simd.u64x4.load_slice(lens, vi)
+            sum4 = std.simd.u64x4.wrapping_add(sum4, lv)
+            max4 = std.simd.u64x4.max(max4, lv)
+            vi += 4u64
+        }
+        total_free = std.simd.u64x4.reduce_add(sum4)
+        largest = std.simd.u64x4.reduce_max(max4)
+        i = vi
+    }
     while i < block_count {
         let l = lens[i]
         total_free = total_free + l

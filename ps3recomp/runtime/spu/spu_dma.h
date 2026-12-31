@@ -236,15 +236,47 @@ static inline __attribute__((always_inline)) void v246c_pf_range(const uint8_t* 
  * vcruntime140.dll (perf183: 6.5 % of the audio SPU thread in that DLL). Sizes here are already validated (1/2/4/8 or
  * a multiple of 16); the small cases become fixed-size moves (no loop -> clang cannot turn it back into a memcpy call).
  * Source and destination never overlap (LS vs guest memory). -DSPU_DMA_COPY_OLD = plain memcpy. */
-static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const uint8_t* s, uint32_t n)
+static inline __attribute__((always_inline)) void spu_dma_copy(
+    uint8_t* __restrict d, const uint8_t* __restrict s, uint32_t n)
 {
 #if !defined(SPU_DMA_COPY_OLD)
     /* Wave 40A (Zen 2): overlapping head+tail vector moves eliminate the 12-case
      * jump-table/branch-tree indirect mispredict on unpredictable 16..128B DMA sizes
      * (2.81x faster on clang AVX2, 1.93x faster on gcc AVX2) and shrink L1i footprint.
-     * All loads complete before any store; src/dst never overlap. */
+     * All loads complete before any store; src/dst never overlap.
+     * Pass 2: the four standard aligned DMA sizes (16/32/64/128 B) get exact
+     * straight-line guarded SIMD moves with no redundant overlapping reloads and no
+     * libc memcpy call; other sizes keep the overlap path. */
     if (__builtin_expect(n <= 128u, 1)) {
 #if defined(__AVX2__)
+        if (n == 16u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)s);
+            _mm_storeu_si128((__m128i*)(void*)d, v0);
+            return;
+        }
+        if (n == 32u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)s);
+            _mm256_storeu_si256((__m256i*)(void*)d, v0);
+            return;
+        }
+        if (n == 64u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)s);
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            _mm256_storeu_si256((__m256i*)(void*)d, v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            return;
+        }
+        if (n == 128u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 64u));
+            __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 96u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 96u), v3);
+            return;
+        }
         if (n >= 64u) {
             __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
             __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
@@ -276,6 +308,48 @@ static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const
         if (n == 1u) { *d = *s; }
         return;
 #elif defined(__SSE2__)
+        if (n == 16u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)s);
+            _mm_storeu_si128((__m128i*)(void*)d, v0);
+            return;
+        }
+        if (n == 32u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            return;
+        }
+        if (n == 64u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 48u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + 48u), v3);
+            return;
+        }
+        if (n == 128u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +   0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s +  16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s +  32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s +  48u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s +  64u));
+            __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s +  80u));
+            __m128i v6 = _mm_loadu_si128((const __m128i*)(const void*)(s +  96u));
+            __m128i v7 = _mm_loadu_si128((const __m128i*)(const void*)(s + 112u));
+            _mm_storeu_si128((__m128i*)(void*)(d +   0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d +  16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d +  32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d +  48u), v3);
+            _mm_storeu_si128((__m128i*)(void*)(d +  64u), v4);
+            _mm_storeu_si128((__m128i*)(void*)(d +  80u), v5);
+            _mm_storeu_si128((__m128i*)(void*)(d +  96u), v6);
+            _mm_storeu_si128((__m128i*)(void*)(d + 112u), v7);
+            return;
+        }
         if (n >= 64u) {
             __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
             __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
@@ -339,7 +413,7 @@ static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const
 #if defined(__AVX2__)
     /* Fast inline AVX2 path for all 16-byte-aligned SPU DMAs up to MFC_MAX_DMA_SIZE (16 KB):
      * 128-byte unrolled loop eliminates vcruntime140.dll!memcpy calls on large mesh/audio DMAs. */
-    if (__builtin_expect(n > 128u && (n & 15u) == 0u, 1)) {
+    if (__builtin_expect((n & 15u) == 0u, 1)) {
         uint32_t off = 0u;
         for (; off + 128u <= n; off += 128u) {
             __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  0u));
@@ -361,6 +435,33 @@ static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const
         }
         return;
     }
+#elif defined(__SSE2__)
+    /* The same aligned large-transfer path for baseline SSE2 targets (64-byte
+     * unrolled, then 16-byte chunks), so non-AVX2 builds avoid the libc call too. */
+    if (__builtin_expect((n & 15u) == 0u, 1)) {
+        uint32_t off = 0u;
+        for (; off + 64u <= n; off += 64u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + off + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + off + 32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + off + 48u));
+            _mm_storeu_si128((__m128i*)(void*)(d + off +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + off + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + off + 32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + off + 48u), v3);
+        }
+        for (; off + 16u <= n; off += 16u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off));
+            _mm_storeu_si128((__m128i*)(void*)(d + off), v0);
+        }
+        return;
+    }
+#else
+    if (__builtin_expect(n > 128u && (n & 15u) == 0u, 1)) {
+        for (uint32_t off = 0u; off < n; off += 16u)
+            __builtin_memcpy(d + off, s + off, 16);
+        return;
+    }
 #endif
 #endif
     memcpy(d, s, n);
@@ -376,6 +477,27 @@ static inline __attribute__((always_inline)) int mfc_pg_range_ok(
     if (__builtin_expect(((b0 >> (pg0 & 7u)) & 1u) == 0u, 0)) return 0;
     if (__builtin_expect(pg1 == pg0, 1)) return 1;
     return (int)((__atomic_load_n(&pg_bm[pg1 >> 3], __ATOMIC_ACQUIRE) >> (pg1 & 7u)) & 1u);
+}
+
+/* List-element page check with a one-page cache: sequential list elements
+ * usually target the same 64 KB guest page. A cached bit was observed set with
+ * acquire semantics, and page commitment is monotonic, so skipping the re-load
+ * is exact. (*cached_pg == ~0u initially; failure leaves it for the slow path.) */
+static inline __attribute__((always_inline)) int mfc_pg_range_ok_cached(
+    const uint8_t* pg_bm, uint32_t eal, uint32_t size, uint32_t* cached_pg)
+{
+    const uint32_t pg0 = eal >> 16;
+    const uint32_t pg1 = (eal + size - 1u) >> 16;
+    if (pg0 != *cached_pg) {
+        const uint32_t b0 = __atomic_load_n(&pg_bm[pg0 >> 3], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(((b0 >> (pg0 & 7u)) & 1u) == 0u, 0)) return 0;
+        *cached_pg = pg0;
+    }
+    if (__builtin_expect(pg1 == pg0, 1)) return 1;
+    const uint32_t b1 = __atomic_load_n(&pg_bm[pg1 >> 3], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(((b1 >> (pg1 & 7u)) & 1u) == 0u, 0)) return 0;
+    *cached_pg = pg1;
+    return 1;
 }
 
 /* Out-of-line cold slow path for notifying SPU reservations over [a0, a1]. */
@@ -1328,6 +1450,31 @@ static inline __attribute__((always_inline)) uint64_t mfc_list_load_elem(const u
     return __builtin_bswap64(raw);
 }
 
+/* Prefetch the next list element's guest source/destination while the current
+ * element copies. Hints never fault, and the bounds mirror the fast-loop
+ * validation; an uncommitted/VRAM/out-of-range next EA is simply skipped. */
+static inline __attribute__((always_inline)) void mfc_list_prefetch_next(
+    const uint8_t* ep, uint32_t i, uint32_t num_left, const uint8_t* vm, int for_write)
+{
+    if (i + 1u < num_left) {
+        const uint64_t nel = mfc_list_load_elem(ep + 8u);
+        const uint32_t nsf = (uint32_t)(nel >> 32);
+        const uint32_t neal = (uint32_t)nel;
+        const uint32_t nsz = nsf & 0x7FFFu;
+        if (__builtin_expect(nsz != 0u && nsz <= 16384u &&
+                             (uint32_t)(neal - 0x10000u) <= (0xFFFF0000u - nsz) &&
+                             (neal >> 28) != 0xCu, 1)) {
+            if (for_write) {
+                __builtin_prefetch((const void*)(vm + neal), 1, 3);
+                if (nsz > 64u) __builtin_prefetch((const void*)(vm + neal + 64u), 1, 3);
+            } else {
+                __builtin_prefetch((const void*)(vm + neal), 0, 3);
+                if (nsz > 64u) __builtin_prefetch((const void*)(vm + neal + 64u), 0, 3);
+            }
+        }
+    }
+}
+
 /* Specialized zero-stack-frame GETL fast loop: returns number of elements completed
  * (caller falls through to general loop for remaining elements on stall/fallback). */
 static inline __attribute__((always_inline)) uint32_t mfc_run_list_get_fast(
@@ -1335,8 +1482,10 @@ static inline __attribute__((always_inline)) uint32_t mfc_run_list_get_fast(
     const uint8_t* ep, uint32_t num_left, uint32_t* dest_lsa_io, uint32_t img2_block)
 {
     uint32_t dest_lsa = *dest_lsa_io;
+    uint32_t cached_pg = ~0u;
     uint32_t i = 0u;
     for (; i < num_left; i++, ep += 8u) {
+        mfc_list_prefetch_next(ep, i, num_left, vm, 0);
         const uint64_t el = mfc_list_load_elem(ep);
         const uint32_t size_and_flags = (uint32_t)(el >> 32);
         if (__builtin_expect((size_and_flags >> 31) != 0u, 0)) break;
@@ -1350,7 +1499,7 @@ static inline __attribute__((always_inline)) uint32_t mfc_run_list_get_fast(
                              (uint32_t)(eal - 0x10000u) > (0xFFFF0000u - xfer_size) ||
                              (eal >> 28) == 0xCu ||
                              transfer_lsa == img2_block ||
-                             !mfc_pg_range_ok(pg_bm, eal, xfer_size), 0)) break;
+                             !mfc_pg_range_ok_cached(pg_bm, eal, xfer_size, &cached_pg), 0)) break;
         spu_dma_copy(ls_base + transfer_lsa, vm + eal, xfer_size);
         dest_lsa = (dest_lsa + ((xfer_size + 15u) & ~15u)) & SPU_LS_MASK;
     }
@@ -1368,12 +1517,14 @@ static __attribute__((noinline)) uint32_t mfc_run_list_put_fast(
     mfc_put_span pending_put[64];
     uint32_t pending_n = 0u;
     uint32_t dest_lsa = *dest_lsa_io;
+    uint32_t cached_pg = ~0u;
     uint32_t i = 0u;
     /* Once no SPU has ever reserved a line, none of this list's elements can hit
      * one; the end-of-list Dekker flush still re-checks s_coh_armed in case a peer
      * reserves while the copies run. */
     const int coh_armed = spu_coh_armed_fast();
     for (; i < num_left; i++, ep += 8u) {
+        mfc_list_prefetch_next(ep, i, num_left, vm, 1);
         const uint64_t el = mfc_list_load_elem(ep);
         const uint32_t size_and_flags = (uint32_t)(el >> 32);
         if (__builtin_expect((size_and_flags >> 31) != 0u, 0)) break;
@@ -1388,7 +1539,7 @@ static __attribute__((noinline)) uint32_t mfc_run_list_put_fast(
                              (uint32_t)(eal - 0x10000u) > (0xFFFF0000u - xfer_size) ||
                              (eal >> 28) == 0xCu ||
                              (coh_armed && spu_coh_range_reserved_armed_fast(a0, a1)) ||
-                             !mfc_pg_range_ok(pg_bm, eal, xfer_size), 0)) break;
+                             !mfc_pg_range_ok_cached(pg_bm, eal, xfer_size, &cached_pg), 0)) break;
         spu_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
         if (pending_n > 0u && pending_put[pending_n - 1u].a1 < 0xFFFFFF80u &&
             a0 <= pending_put[pending_n - 1u].a1 + 128u &&
@@ -1605,16 +1756,10 @@ static inline int mfc_enqueue(mfc_engine* mfc, spu_context* spu)
     if (mfc->queue_count >= MFC_QUEUE_DEPTH)
         return -1; /* queue full */
 
-    uint32_t lsa  = spu->mfc_lsa;
-    uint64_t ea   = ((uint64_t)spu->mfc_eah << 32) | spu->mfc_eal;
-    uint32_t size = spu->mfc_size;
-    uint32_t tag  = spu->mfc_tag;
-    uint32_t cmd  = spu->ls[0]; /* overridden below */
-
     /* The cmd was just written to the MFC_Cmd channel -- we receive it
      * as a parameter to the channel write handler.  For this inline API,
      * the caller should pass it.  We use a wrapper below. */
-    (void)cmd;
+    (void)spu;
     return 0;
 }
 
@@ -2074,7 +2219,8 @@ static __attribute__((noinline, cold)) void mfc_submit_trace_legacy(
              * or freezes on the same window (truly stuck). */
             static uint32_t fd_lo=0xFFFFFFFFu, fd_hi=0;
             if (!is_put && (ea32 & 0xFFF00000u)==0x49B00000u) {
-                if (ea32<fd_lo) fd_lo=ea32; if (ea32>fd_hi) fd_hi=ea32;
+                if (ea32 < fd_lo) fd_lo = ea32;
+                if (ea32 > fd_hi) fd_hi = ea32;
             }
             if ((++ticks % 2000)==0)
                 fprintf(stderr, "[bink-dmahist] GET n=%llu bytes=%llu maxsz=0x%X | PUT n=%llu bytes=%llu maxsz=0x%X @0x%08X | sites=%d | framedata 0x%08X..0x%08X (span=0x%X)\n",
@@ -2393,6 +2539,7 @@ static inline void mfc_channel_write(mfc_engine* mfc, spu_context* spu,
 static inline uint32_t mfc_channel_read(mfc_engine* mfc, spu_context* spu,
                                          uint32_t channel)
 {
+    (void)mfc;
     switch (channel) {
     case MFC_RdTagStat:
         return spu->mfc_tag_status;

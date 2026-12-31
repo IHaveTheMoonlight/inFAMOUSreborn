@@ -82,9 +82,16 @@ static unsigned long long  s_pass_count = 0;
 static int                 s_watchdog_prints = 0;
 
 static atomic_flag  s_init_claimed = ATOMIC_FLAG_INIT;
-static volatile int s_init_complete = 0;
+static int          s_init_complete = 0;
 
-static void ls_arm_now(void)
+static __attribute__((noinline, cold)) void ls_warn_armed(uint64_t q)
+{
+    fprintf(stderr, "[lockstep] ARMED quantum=%llu (SPU_LOCKSTEP=1; unset to disable)\n",
+            (unsigned long long)q);
+    fflush(stderr);
+}
+
+static __attribute__((noinline, cold)) void ls_arm_now(void)
 {
     const char* e = getenv("SPU_LOCKSTEP");
     int on = (e && *e && *e != '0') ? 1 : 0;
@@ -93,31 +100,51 @@ static void ls_arm_now(void)
         uint64_t q = (qs && *qs) ? strtoull(qs, NULL, 10) : YZ_LOCKSTEP_DEFAULT_QUANTUM;
         if (q < 1) q = 1;
         s_quantum = q;
-        fprintf(stderr, "[lockstep] ARMED quantum=%llu (SPU_LOCKSTEP=1; unset to disable)\n",
-                (unsigned long long)q);
-        fflush(stderr);
+        ls_warn_armed(q);
     }
-    g_yz_lockstep_on = on;
+    __atomic_store_n(&g_yz_lockstep_on, on, __ATOMIC_RELEASE);
     spu_xfer_fast_refresh();
 }
 
 int yz_lockstep_enabled(void)
 {
-    if (s_init_complete) return g_yz_lockstep_on;
+    if (__builtin_expect(__atomic_load_n(&s_init_complete, __ATOMIC_ACQUIRE) != 0, 1))
+        return __atomic_load_n(&g_yz_lockstep_on, __ATOMIC_RELAXED);
     if (!atomic_flag_test_and_set_explicit(&s_init_claimed, memory_order_acq_rel)) {
         ls_arm_now();
-        s_init_complete = 1;
+        __atomic_store_n(&s_init_complete, 1, __ATOMIC_RELEASE);
     } else {
-        while (!s_init_complete) LS_RELAX();
+        while (!__atomic_load_n(&s_init_complete, __ATOMIC_ACQUIRE)) LS_RELAX();
     }
-    return g_yz_lockstep_on;
+    return __atomic_load_n(&g_yz_lockstep_on, __ATOMIC_RELAXED);
 }
 
-static int ls_hot(void)
+/* Disabled lockstep is the default: one relaxed atomic load and a predicted
+ * branch, with no second volatile re-read or out-of-line call. */
+static inline __attribute__((always_inline)) int ls_hot(void)
 {
-    if (g_yz_lockstep_on == 0) return 0;
-    if (g_yz_lockstep_on < 0) return yz_lockstep_enabled();
+    const int on = __atomic_load_n(&g_yz_lockstep_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(on == 0, 1)) return 0;
+    if (__builtin_expect(on < 0, 0)) return yz_lockstep_enabled();
     return 1;
+}
+
+static __attribute__((noinline, cold)) void ls_warn_starvation(spu_context* ctx)
+{
+    s_watchdog_prints++;
+    fprintf(stderr, "[lockstep] STARVATION token held >5s by spu=%X pc=0x%05X (pass #%llu)\n",
+            ctx->spu_id, ctx->pc & SPU_LS_MASK, (unsigned long long)s_pass_count);
+    fflush(stderr);
+}
+
+static __attribute__((noinline, cold)) void ls_warn_ring_full(spu_context* ctx)
+{
+    static int wn = 0;
+    if (wn < 4) {
+        wn++;
+        fprintf(stderr, "[lockstep] WARNING ring full -- spu=%X runs UNGATED\n", ctx->spu_id);
+        fflush(stderr);
+    }
 }
 
 /* --- ring helpers; all callers hold s_ls_lock --- */
@@ -160,12 +187,9 @@ static int ls_release_locked(spu_context* ctx, int keep_runnable)
 
     if (s_holder == ctx && idx >= 0 && ls_any_other_active(idx)) {
         uint64_t held = now - s_holder_acquired_ns;
-        if (held > YZ_LOCKSTEP_STARVE_NS && s_watchdog_prints < YZ_LOCKSTEP_STARVE_PRINTS) {
-            s_watchdog_prints++;
-            fprintf(stderr, "[lockstep] STARVATION token held >5s by spu=%X pc=0x%05X (pass #%llu)\n",
-                    ctx->spu_id, ctx->pc & SPU_LS_MASK, (unsigned long long)s_pass_count);
-            fflush(stderr);
-        }
+        if (__builtin_expect(held > YZ_LOCKSTEP_STARVE_NS &&
+                             s_watchdog_prints < YZ_LOCKSTEP_STARVE_PRINTS, 0))
+            ls_warn_starvation(ctx);
     }
 
     if (idx >= 0) s_ring[idx].runnable = keep_runnable;
@@ -196,9 +220,7 @@ void yz_lockstep_register(spu_context* ctx)
     for (int i = 0; i < s_ring_count; i++) if (!s_ring[i].active) { idx = i; break; }
     if (idx < 0) {
         if (s_ring_count >= YZ_LOCKSTEP_MAX_SPUS) {
-            static int wn = 0; if (wn < 4) { wn++;
-                fprintf(stderr, "[lockstep] WARNING ring full -- spu=%X runs UNGATED\n", ctx->spu_id);
-                fflush(stderr); }
+            ls_warn_ring_full(ctx);
             LS_UNLOCK();
             return;   /* fail-open */
         }
@@ -217,7 +239,7 @@ void yz_lockstep_register(spu_context* ctx)
 
 void yz_lockstep_unregister(spu_context* ctx)
 {
-    if (g_yz_lockstep_on != 1) return;
+    if (__atomic_load_n(&g_yz_lockstep_on, __ATOMIC_RELAXED) != 1) return;
     LS_LOCK();
     int idx = ls_find_slot(ctx);
     if (idx >= 0) {

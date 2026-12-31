@@ -20,15 +20,19 @@
 extern int spu_fastjmp_ok(void);
 #if SPU_HAVE_FASTJMP
 static int s_fast_irqjmp = -1;
+static __attribute__((noinline, cold)) void spu_log_fast_irqjmp(int v)
+{
+    fprintf(stderr, "[spu] v157 fast irq-frame jump (no SEH unwind per deep iret): %s (SPU_FAST_IRQJMP=0 off)\n",
+            v ? "ON" : "off");
+}
 static int spu_fast_irqjmp(void)
 {
     int v = __atomic_load_n(&s_fast_irqjmp, __ATOMIC_RELAXED);
-    if (v >= 0) return v;
+    if (__builtin_expect(v >= 0, 1)) return v;
     const char* e = getenv("SPU_FAST_IRQJMP");
     v = (e && *e == '0') ? 0 : 1;
     if (v && !spu_fastjmp_ok()) v = 0;
-    fprintf(stderr, "[spu] v157 fast irq-frame jump (no SEH unwind per deep iret): %s (SPU_FAST_IRQJMP=0 off)\n",
-            v ? "ON" : "off");
+    spu_log_fast_irqjmp(v);
     __atomic_store_n(&s_fast_irqjmp, v, __ATOMIC_RELAXED);
     return v;
 }
@@ -87,15 +91,20 @@ static void spu_irq_live_drop(spu_irq_frame* f)     /* f and everything newer */
     int i = spu_irq_live_find(f);
     if (i >= 0) g_irq_live_n = i;
 }
+static __attribute__((noinline, cold)) void spu_irq_log_stale_frame(void* f, const spu_context* ctx)
+{
+    static int _n = 0;
+    if ((_n < 16 && _n++ < 16))
+        fprintf(stderr, "[irq] STALE irq_frame %p dropped (img=%d depth=%u) -- its drain loop was left by longjmp\n",
+                f, ctx->image_id, ctx->host_depth);
+}
+
 /* Strip dead frames off the head of ctx->irq_frame. */
 static spu_irq_frame* spu_irq_frame_live_head(spu_context* ctx)
 {
     spu_irq_frame* f = (spu_irq_frame*)ctx->irq_frame;
     if (f && spu_irq_live_find(f) < 0) {
-        static int _n = 0;
-        if ((_n < 16 && _n++ < 16))
-            fprintf(stderr, "[irq] STALE irq_frame %p dropped (img=%d depth=%u) -- its drain loop was left by longjmp\n",
-                    (void*)f, ctx->image_id, ctx->host_depth);
+        spu_irq_log_stale_frame((void*)f, ctx);
         ctx->irq_frame = 0;
         f = 0;
     }
@@ -145,13 +154,18 @@ unsigned spu_recent_pcs(uint32_t* out, unsigned max)
     return k;
 }
 
-/* v30: the inline spu_tlc's LS-0 branch (same message + halt as below). */
-void spu_ls0_job_end(spu_context* ctx)
+static __attribute__((noinline, cold)) void spu_ls0_job_end_log(const spu_context* ctx)
 {
     static int _n = 0;
     if ((_n < 8 && _n++ < 8))
         fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete\n",
                 ctx->image_id);
+}
+
+/* v30: the inline spu_tlc's LS-0 branch (same message + halt as below). */
+void spu_ls0_job_end(spu_context* ctx)
+{
+    spu_ls0_job_end_log(ctx);
     spu_halt(ctx);
 }
 
@@ -167,6 +181,17 @@ int spu_tlc_cold(spu_context* ctx, void* fn)
     return 0;
 }
 
+static __attribute__((noinline, cold)) void spu_log_drain_hook(int slow)
+{
+    fprintf(stderr, "[spu] drain hook: %s\n", slow ? "full (diagnostic env set)" : "inline fast path (v30)");
+}
+
+static __attribute__((noinline, cold)) void spu_log_direct_tail(int on)
+{
+    fprintf(stderr, "[spu] v153 direct tail transfers: %s\n", on ? "ON" : "off");
+}
+
+__attribute__((noinline, cold))
 void spu_task_launch_check(spu_context* ctx, void* fn)
 {
     /* v30: decide once whether the inline fast hook (spu_tlc) may be used: only
@@ -175,12 +200,12 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
         g_spu_tlc_slow = (getenv("SPU_DRAIN_SLOW") || getenv("SPU_NO_LS0_END") ||
                           getenv("SPU_EXITTRACE") || getenv("SPU_STEPTRACE") ||
                           getenv("SPU_JOBDRAIN") || getenv("SPURS_PM_FLOW")) ? 1 : 0;
-        fprintf(stderr, "[spu] drain hook: %s\n", g_spu_tlc_slow ? "full (diagnostic env set)" : "inline fast path (v30)");
+        spu_log_drain_hook(g_spu_tlc_slow);
         { const char* e = getenv("SPU_DIRECT_TAIL");
           int on = e ? (e[0] == 0x31) : 1;
           if (on && spu_tailret_enabled()) on = 0;   /* SPU_TAILRET needs every hop in the drain */
           g_spu_dtail = on;
-          fprintf(stderr, "[spu] v153 direct tail transfers: %s\n", on ? "ON" : "off"); }
+          spu_log_direct_tail(on); }
         spu_xfer_fast_refresh();
     }
     t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
@@ -339,14 +364,20 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
 void* volatile   g_sn_defer_ctx = 0;
 volatile unsigned g_sn_defer     = 0;
 
+static __attribute__((noinline, cold)) int spu_sn_defer_init(void)
+{
+    const char* e = getenv("SPU_SN_DEFER");
+    int n = e ? atoi(e) : 0;
+    if (n < 0) n = 0;
+    return n;
+}
+
 unsigned spu_sn_defer_ticks(void)
 {
     static int s_n = -1;
     int n = __atomic_load_n(&s_n, __ATOMIC_RELAXED);
     if (__builtin_expect(n < 0, 0)) {
-        const char* e = getenv("SPU_SN_DEFER");
-        n = e ? atoi(e) : 0;
-        if (n < 0) n = 0;
+        n = spu_sn_defer_init();
         __atomic_store_n(&s_n, n, __ATOMIC_RELAXED);
     }
     return (unsigned)n;
@@ -387,6 +418,22 @@ void spu_irq_regs_forget(spu_context* ctx)
     ctx->irq_saved = 0;
 }
 
+static __attribute__((noinline, cold)) void spu_irq_log_iret_frame(const spu_context* ctx, uint32_t fdepth)
+{
+    static int _n = 0;
+    if ((_n < 200 && _n++ < 200))
+        fprintf(stderr, "[irq] IRET at depth %u unwinds to taking frame depth %u (srr0=0x%05X)\n",
+                ctx->host_depth, fdepth, ctx->pc & SPU_LS_MASK);
+}
+
+static __attribute__((noinline, cold)) void spu_irq_log_iret_driver(const spu_context* ctx)
+{
+    static int _n = 0;
+    if ((_n < 200 && _n++ < 200))
+        fprintf(stderr, "[irq] IRET at depth %u unwinds to the driver (srr0=0x%05X)\n",
+                ctx->host_depth, ctx->pc & SPU_LS_MASK);
+}
+
 int spu_irq_regs_maybe_restore(spu_context* ctx)
 {
     if (__builtin_expect(!ctx->irq_saved, 1))
@@ -401,10 +448,7 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
         if (f && ctx->host_depth <= f->depth)
             ctx->irq_frame = f->prev;      /* returned to its loop the ordinary way */
         if (f && ctx->host_depth > f->depth) {
-            { static int _n = 0;
-              if (spu_irqtrace_on() && (_n < 200 && _n++ < 200))
-                  fprintf(stderr, "[irq] IRET at depth %u unwinds to taking frame depth %u (srr0=0x%05X)\n",
-                          ctx->host_depth, f->depth, ctx->pc & SPU_LS_MASK); }
+            if (spu_irqtrace_on()) spu_irq_log_iret_frame(ctx, f->depth);
 #if SPU_HAVE_FASTJMP
             if (f->fast) spu_fj_jump(&f->fj, 1);   /* v157 */
 #endif
@@ -414,16 +458,50 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
             /* Taken by the top-level driver loop (depth 0), which
              * keeps no frame: the driver's own restart re-enters at
              * srr0 with the host stack empty, which is that frame. */
-            { static int _n = 0;
-              if (spu_irqtrace_on() && (_n < 200 && _n++ < 200))
-                  fprintf(stderr, "[irq] IRET at depth %u unwinds to the driver (srr0=0x%05X)\n",
-                          ctx->host_depth, ctx->pc & SPU_LS_MASK); }
+            if (spu_irqtrace_on()) spu_irq_log_iret_driver(ctx);
             extern void spu_restart_dispatch(spu_context*);
             spu_restart_dispatch(ctx);
         }
         return 1;
     }
     return 0;
+}
+
+static __attribute__((noinline, cold)) void spu_irq_log_not_taken(const spu_context* ctx, uint32_t w)
+{
+    static int _w = 0;
+    if ((_w < 4 && _w++ < 4))
+        fprintf(stderr, "[spu-int] pending (st=0x%X mask=0x%X) but LS0 word "
+                "0x%08X is no branch -- not taken\n",
+                ctx->event_status, ctx->event_mask, w);
+}
+
+static int s_irq_log_take_n = 0;
+static __attribute__((noinline, cold)) void spu_irq_log_take(const spu_context* ctx)
+{
+    s_irq_log_take_n++;
+    fprintf(stderr, "[irq] TAKE srr0=0x%05X depth=%d r13=%08X r15=%08X\n",
+            ctx->srr0 & SPU_LS_MASK, ctx->host_depth,
+            ctx->gpr[13]._u32[0], ctx->gpr[15]._u32[0]);
+}
+
+static int s_irq_take_diag_n = 0;
+static __attribute__((noinline, cold)) void spu_irq_take_diag(const spu_context* ctx)
+{
+    s_irq_take_diag_n++;
+    /* WWS Load->Run diagnosis: the job-manager interrupt handler advances
+     * g_WwsJob_loadJobState kReadCommands(1)->kExecuteCommands(2) only if
+     * (a) the ch25 stall mask has tag 0 (kLoadJob_readCommands) AND
+     * (b) loadJobState's HALFWORDS compare equal to 1 (ceqhi).
+     * Log both at interrupt entry so we can see which test fails. */
+    const uint8_t* js = ctx->ls + 0x12A0;   /* g_WwsJob_loadJobState quadword */
+    fprintf(stderr, "[spu-int] TAKEN img=%d events=0x%X&0x%X vector->0x%05X "
+            "(srr0=0x%05X) stallstat=0x%X parked=0x%X loadJobState@12A0=%02X%02X%02X%02X "
+            "%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n", ctx->image_id,
+            ctx->event_status, ctx->event_mask, ctx->pc, ctx->srr0,
+            ctx->list_stall_stat, ctx->list_stall_mask,
+            js[0],js[1],js[2],js[3], js[4],js[5],js[6],js[7],
+            js[8],js[9],js[10],js[11], js[12],js[13],js[14],js[15]);
 }
 
 void (*spu_take_interrupt(spu_context* ctx,
@@ -444,37 +522,38 @@ void (*spu_take_interrupt(spu_context* ctx,
     } else if (op9 == 0x064) {       /* br i16 (relative to LS 0) */
         target = (((w >> 7) & 0xFFFF) << 2) & SPU_LS_MASK;
     } else {
-        static int _w = 0;
-        if ((_w < 4 && _w++ < 4))
-            fprintf(stderr, "[spu-int] pending (st=0x%X mask=0x%X) but LS0 word "
-                    "0x%08X is no branch -- not taken\n",
-                    ctx->event_status, ctx->event_mask, w);
+        spu_irq_log_not_taken(ctx, w);
         return tf;
     }
     ctx->srr0 = ctx->pc;             /* resume point for iret */
     ctx->int_enable = 0;
     spu_irq_regs_save(ctx);          /* hardware contract: handler preserves regs */
-    if (spu_irqtrace_on()) { static int _n = 0; if ((_n < 200 && _n++ < 200))
-        fprintf(stderr, "[irq] TAKE srr0=0x%05X depth=%d r13=%08X r15=%08X\n",
-                ctx->srr0 & SPU_LS_MASK, ctx->host_depth,
-                ctx->gpr[13]._u32[0], ctx->gpr[15]._u32[0]); }
+    if (spu_irqtrace_on() && s_irq_log_take_n < 200) spu_irq_log_take(ctx);
     ctx->pc = target & SPU_LS_MASK;
-    { static int _n = 0;
-      if ((_n < 200 && _n++ < 200)) {
-          /* WWS Load->Run diagnosis: the job-manager interrupt handler advances
-           * g_WwsJob_loadJobState kReadCommands(1)->kExecuteCommands(2) only if
-           * (a) the ch25 stall mask has tag 0 (kLoadJob_readCommands) AND
-           * (b) loadJobState's HALFWORDS compare equal to 1 (ceqhi).
-           * Log both at interrupt entry so we can see which test fails. */
-          const uint8_t* js = ctx->ls + 0x12A0;   /* g_WwsJob_loadJobState quadword */
-          fprintf(stderr, "[spu-int] TAKEN img=%d events=0x%X&0x%X vector->0x%05X "
-                  "(srr0=0x%05X) stallstat=0x%X parked=0x%X loadJobState@12A0=%02X%02X%02X%02X "
-                  "%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n", ctx->image_id,
-                  ctx->event_status, ctx->event_mask, ctx->pc, ctx->srr0,
-                  ctx->list_stall_stat, ctx->list_stall_mask,
-                  js[0],js[1],js[2],js[3], js[4],js[5],js[6],js[7],
-                  js[8],js[9],js[10],js[11], js[12],js[13],js[14],js[15]); } }
+    if (__builtin_expect(s_irq_take_diag_n < 200, 0)) spu_irq_take_diag(ctx);
     return spu_indirect_branch;
+}
+
+enum { SPU_DEPTH_RING = 24 };
+
+static __attribute__((noinline, cold)) void spu_depth_guard_report(
+    const spu_context* ctx, const uint32_t* ring, uint32_t n)
+{
+    static int s_reported = 0;
+    /* one report: five SPU threads all trip together */
+    int report = __atomic_load_n(&s_reported, __ATOMIC_RELAXED) < 1 &&
+                 __atomic_exchange_n(&s_reported, 1, __ATOMIC_RELAXED) == 0;
+    if (!report) return;
+    fprintf(stderr, "[spu-depth] img=%d pc=0x%05X lr=0x%05X host_depth=%u"
+                    " -- lifted call recursion, halting the SPU\n",
+            ctx->image_id, (uint32_t)ctx->pc & SPU_LS_MASK,
+            ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->host_depth);
+    fprintf(stderr, "[spu-depth] recent drain sites (oldest first):");
+    uint32_t start = (n > SPU_DEPTH_RING) ? (n - SPU_DEPTH_RING) : 0;
+    for (uint32_t k = start; k < n; k++)
+        fprintf(stderr, " %05X", ring[k % SPU_DEPTH_RING]);
+    fprintf(stderr, "\n");
+    fflush(stderr);
 }
 
 /* See the declaration in spu_context.h. */
@@ -496,31 +575,15 @@ void spu_depth_guard(spu_context* ctx)
      * (spu_depth_guard was 3-6% of each SPU thread in the profile). Thread-local
      * now, and only filled once the depth is within 64 of the limit (the report
      * only needs the steps leading into the trip). */
-    enum { RING = 24 };
-    static _Thread_local uint32_t s_ring[RING];
+    static _Thread_local uint32_t s_ring[SPU_DEPTH_RING];
     static _Thread_local uint32_t s_n;
     if (__builtin_expect(g_spu_depth_lim == 0, 0)) g_spu_depth_lim = max;   /* v30: arms the inline gate */
     if (ctx->host_depth + 64 < max) return;
-    s_ring[s_n % RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
+    s_ring[s_n % SPU_DEPTH_RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
     s_n++;
 
     if (ctx->host_depth < max) return;
-    static int s_reported = 0;
-    /* one report: five SPU threads all trip together */
-    int report = __atomic_load_n(&s_reported, __ATOMIC_RELAXED) < 1 &&
-                 __atomic_exchange_n(&s_reported, 1, __ATOMIC_RELAXED) == 0;
-    if (__builtin_expect(report, 0)) {
-        fprintf(stderr, "[spu-depth] img=%d pc=0x%05X lr=0x%05X host_depth=%u"
-                        " -- lifted call recursion, halting the SPU\n",
-                ctx->image_id, (uint32_t)ctx->pc & SPU_LS_MASK,
-                ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->host_depth);
-        fprintf(stderr, "[spu-depth] recent drain sites (oldest first):");
-        uint32_t start = (s_n > RING) ? (s_n - RING) : 0;
-        for (uint32_t k = start; k < s_n; k++)
-            fprintf(stderr, " %05X", s_ring[k % RING]);
-        fprintf(stderr, "\n");
-        fflush(stderr);
-    }
+    spu_depth_guard_report(ctx, s_ring, s_n);
     { extern void spu_halt(spu_context*); spu_halt(ctx); }
 }
 
@@ -563,15 +626,41 @@ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
  * clears drain_ret_pc. With no irq frame armed on the context and none registered on this thread
  * (spu_irq_live_drop would find nothing) that is exactly: clear drain_ret_pc and return. */
 static int s_drain_fastret = -1;
-static __attribute__((noinline)) int spu_drain_fastret_init(void)
+static __attribute__((noinline, cold)) void spu_log_drain_fastret(int on)
+{
+    fprintf(stderr, "[spu] v156 drain fast return: %s (SPU_DRAIN_FASTRET=0 off)\n", on ? "ON" : "off");
+}
+static __attribute__((noinline, cold)) int spu_drain_fastret_init(void)
 {
     const char* e = getenv("SPU_DRAIN_FASTRET");
     int on = (e && *e == '0') ? 0 : 1;
-    fprintf(stderr, "[spu] v156 drain fast return: %s (SPU_DRAIN_FASTRET=0 off)\n", on ? "ON" : "off");
-    __atomic_store_n(&s_drain_fastret, on, __ATOMIC_RELAXED);
+    spu_log_drain_fastret(on);
+    __atomic_store_n(&s_drain_fastret, on, __ATOMIC_RELEASE);
     __atomic_store_n(&g_spu_drain_fastret_pub, on, __ATOMIC_RELAXED);   /* v176 */
     return on;
 }
+
+static int s_drain_resume_diag_direct_n = 0;
+static int s_drain_resume_diag_lookup_n = 0;
+
+static __attribute__((noinline, cold)) void spu_drain_resume_diag_direct(
+    const spu_context* ctx, uint32_t ret_pc, uint32_t pc)
+{
+    s_drain_resume_diag_direct_n++;
+    fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d (v184 direct)\n",
+            (unsigned)ret_pc, pc, ctx->image_id, ctx->host_depth,
+            (int)ctx->resident_ovl);
+}
+
+static __attribute__((noinline, cold)) void spu_drain_resume_diag_lookup(
+    const spu_context* ctx, uint32_t ret_pc, uint32_t pc)
+{
+    s_drain_resume_diag_lookup_n++;
+    fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
+            (unsigned)ret_pc, pc, ctx->image_id, ctx->host_depth,
+            (int)ctx->resident_ovl);
+}
+
 static __attribute__((noinline)) void spu_drain_call_slow(spu_context* ctx, uint32_t ret_pc, void (*fn)(spu_context*))
 {
     /* The frame an interrupt taken in THIS loop returns to. Lazily initialized
@@ -597,7 +686,8 @@ static __attribute__((noinline)) void spu_drain_call_slow(spu_context* ctx, uint
             g_spu_trampoline_fn = 0;
 run_fn:
             ctx->drain_ret_pc = ret_pc;   /* re-set: a nested drain changed it */
-            if (__builtin_expect(g_yz_lockstep_on != 0, 0)) yz_lockstep_tick(ctx);
+            if (__builtin_expect(__atomic_load_n(&g_yz_lockstep_on, __ATOMIC_RELAXED) != 0, 0))
+                yz_lockstep_tick(ctx);
             spu_tlc(ctx, (void*)fn);
             if (__builtin_expect(ctx->int_enable && (ctx->event_status & ctx->event_mask), 0)) {
                 void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
@@ -650,10 +740,8 @@ run_fn:
             { extern spu_drain_fn spu_ib_lean_resolve(spu_context*);
               spu_drain_fn lf = spu_ib_lean_resolve(ctx);
               if (__builtin_expect(lf != 0, 1)) {
-                  { static int _n = 0; if (__builtin_expect(_n < 8, 0) && _n++ < 8)
-                      fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d (v184 direct)\n",
-                              (unsigned)ret_pc, pc, ctx->image_id, ctx->host_depth,
-                              (int)ctx->resident_ovl); }
+                  if (__builtin_expect(s_drain_resume_diag_direct_n < 8, 0))
+                      spu_drain_resume_diag_direct(ctx, ret_pc, pc);
                   fn = lf;
                   goto run_fn;
               } }
@@ -663,10 +751,8 @@ run_fn:
             spu_drain_fn rfn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
             if (!rfn) rfn = spu_lookup(pc, ctx->image_id);
             if (rfn) {
-                { static int _n = 0; if (__builtin_expect(_n < 8, 0) && _n++ < 8)
-                    fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
-                            (unsigned)ret_pc, pc, ctx->image_id, ctx->host_depth,
-                            (int)ctx->resident_ovl); }
+                if (__builtin_expect(s_drain_resume_diag_lookup_n < 8, 0))
+                    spu_drain_resume_diag_lookup(ctx, ret_pc, pc);
                 fn = spu_indirect_branch;
                 g_spu_trampoline_fn = fn;
                 continue;

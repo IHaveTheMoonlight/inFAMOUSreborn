@@ -40,6 +40,7 @@ static __forceinline int32_t cond_add_sc32(volatile int32_t* p, int32_t v) { ret
 #  define COND_STORE_REL32(p, v) cond_store_rel32((volatile int32_t*)(p), (int32_t)(v))
 #  define COND_LOAD_SC32(p)      cond_load_sc32((const volatile int32_t*)(p))
 #  define COND_ADD_SC32(p, v)    cond_add_sc32((volatile int32_t*)(p), (int32_t)(v))
+#  define COND_ADD_RLX32(p, v)   cond_add_sc32((volatile int32_t*)(p), (int32_t)(v))
 #else
 #  define COND_ALIGN64 __attribute__((aligned(64)))
 #  define COND_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -50,12 +51,15 @@ static __forceinline int32_t cond_add_sc32(volatile int32_t* p, int32_t v) { ret
 #  define COND_STORE_REL32(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #  define COND_LOAD_SC32(p)      __atomic_load_n((p), __ATOMIC_SEQ_CST)
 #  define COND_ADD_SC32(p, v)    __atomic_add_fetch((p), (v), __ATOMIC_SEQ_CST)
+#  define COND_ADD_RLX32(p, v)   __atomic_add_fetch((p), (v), __ATOMIC_RELAXED)
 #endif
 
 #if defined(_MSC_VER)
 #  define COND_NOINLINE __declspec(noinline)
+#  define COND_COLD     __declspec(noinline)
 #else
 #  define COND_NOINLINE __attribute__((noinline))
+#  define COND_COLD     __attribute__((noinline, cold))
 #endif
 
 /* Keep `next` as the first field (sys_ppu_thread.c diagnostic walker casts
@@ -154,7 +158,7 @@ static COND_NOINLINE void cond_init_env_impl(void)
 }
 
 /* Cold wait diagnostics kept out of sys_cond_wait's hot path. */
-static COND_NOINLINE void cond_peek_log(uint32_t cond_id)
+static COND_COLD void cond_peek_log(uint32_t cond_id)
 {
     const uint8_t* p = vm_to_host(s_cond_peek_ea);
     uint32_t value = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -163,7 +167,7 @@ static COND_NOINLINE void cond_peek_log(uint32_t cond_id)
             s_cond_peek_ea, value, value, cond_id);
 }
 
-static COND_NOINLINE void cond_create_synclog(uint32_t id, uint64_t name64,
+static COND_COLD void cond_create_synclog(uint32_t id, uint64_t name64,
                                                uint32_t mid, uint32_t out,
                                                uint32_t lr)
 {
@@ -210,7 +214,7 @@ static void cond_wake(cond_fast_slot* fs) { pthread_cond_broadcast(&fs->cv_line.
 static void cond_wake_one(cond_fast_slot* fs) { pthread_cond_signal(&fs->cv_line.cv); }
 #endif
 
-static COND_NOINLINE int cond_init_native(cond_fast_slot* fs)
+static COND_COLD int cond_init_native(cond_fast_slot* fs)
 {
 #ifdef _WIN32
     InitializeCriticalSection(&fs->lock_line.lock);
@@ -384,7 +388,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
     int prep_rc = sys_mutex_fast_cond_prepare(mid, ctx->thread_id, &depth);
     if (COND_UNLIKELY(prep_rc != CELL_OK)) {
         cond_unlink_waiter(c, fs, &waiter);
-        COND_ADD_SC32(&fs->waiters, -1);
+        COND_ADD_RLX32(&fs->waiters, -1);
         cond_unlock(fs);
         return prep_rc;
     }
@@ -430,7 +434,9 @@ int64_t sys_cond_wait(ppu_context* ctx)
     }
 #endif
     cond_unlink_waiter(c, fs, &waiter);
-    COND_ADD_SC32(&fs->waiters, -1);
+    /* Decrement is protected by fs->lock; a stale >0 only sends a signaller
+     * down the locked path, which is safe. Increment stays seq_cst. */
+    COND_ADD_RLX32(&fs->waiters, -1);
     cond_unlock(fs);
 
     sys_mutex_fast_cond_reacquire(mid, ctx->thread_id, depth);
@@ -462,12 +468,14 @@ static int64_t signal_cond(uint32_t id, int all)
     /* A single registered waiter can take a targeted signal. With more than
      * one waiter the shared host CV must broadcast because only selected
      * records return to the guest; waking an arbitrary host waiter could
-     * leave the selected one asleep. */
-    if (selected) {
-        if (COND_LOAD_RLX32(&fs->waiters) <= 1) cond_wake_one(fs);
-        else cond_wake(fs);
-    }
+     * leave the selected one asleep. Wake after releasing the signal lock so
+     * the woken waiter does not immediately block on it. */
+    int wake_all = selected && COND_LOAD_RLX32(&fs->waiters) > 1;
     cond_unlock(fs);
+    if (selected) {
+        if (wake_all) cond_wake(fs);
+        else cond_wake_one(fs);
+    }
     return CELL_OK;
 }
 

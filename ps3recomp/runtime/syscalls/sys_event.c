@@ -59,7 +59,7 @@ static __forceinline int evt_cas64(volatile uint64_t* p, uint64_t* exp, uint64_t
 #  define EVT_FADD_I32(p, v)       __atomic_fetch_add((p), (v), __ATOMIC_RELAXED)
 #  define EVT_LOAD_SC32(p)         __atomic_load_n((p), __ATOMIC_SEQ_CST)
 #  define EVT_FADD_SC32(p, v)      __atomic_fetch_add((p), (v), __ATOMIC_SEQ_CST)
-#  define EVT_CAS64(p, e, d)       __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+#  define EVT_CAS64(p, e, d)       __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)
 #endif
 
 #if defined(_MSC_VER)
@@ -651,17 +651,13 @@ void sys_event_queue_cancel_by_id(uint32_t queue_id)
         return;
     }
     q->cancelled = 1;
-    if (ws->waiters > 0) {
-#ifdef _WIN32
-        WakeAllConditionVariable(evt_cond(ws));   /* every waiter, not one */
-#else
-        pthread_cond_broadcast(evt_cond(ws));
-#endif
-    }
+    int wake = (ws->waiters > 0);
 #ifdef _WIN32
     LeaveCriticalSection(evt_lock(ws));
+    if (wake) WakeAllConditionVariable(evt_cond(ws));   /* every waiter, not one */
 #else
     pthread_mutex_unlock(evt_lock(ws));
+    if (wake) pthread_cond_broadcast(evt_cond(ws));
 #endif
     fprintf(stderr, "[evt] queue %u cancelled (producer gone) -- waiters released\n",
             queue_id);
@@ -1062,8 +1058,10 @@ int64_t sys_event_queue_tryreceive(ppu_context* ctx)
     if (max_count > SYS_EVENT_QUEUE_BUF_MAX) max_count = SYS_EVENT_QUEUE_BUF_MAX;
 
     /* Lock-free empty fast path: a polling consumer never contends on the
-     * queue lock when there is nothing to pop. */
-    if (EVT_LOAD_ACQ32(&q->count) == 0) {
+     * queue lock when there is nothing to pop. Relaxed is enough here: a
+     * concurrent push may linearize after this load, and any non-empty path
+     * re-checks under the queue mutex. */
+    if (EVT_LOAD_RLX32(&q->count) == 0) {
         if (count_addr != 0) write_be32(count_addr, 0);
         return CELL_OK;
     }
@@ -1144,12 +1142,14 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt, uin
     EVT_STORE_RLX32(&q->count, q->count + 1);
     int wake = (ws->waiters > 0);
 
+    /* Release the queue lock before waking so the woken receiver can acquire
+     * it without contending on us; the count update is published by unlock. */
 #ifdef _WIN32
-    if (wake) WakeConditionVariable(evt_cond(ws));
     LeaveCriticalSection(evt_lock(ws));
+    if (wake) WakeConditionVariable(evt_cond(ws));
 #else
-    if (wake) pthread_cond_signal(evt_cond(ws));
     pthread_mutex_unlock(evt_lock(ws));
+    if (wake) pthread_cond_signal(evt_cond(ws));
 #endif
 
     return 0;
@@ -1403,6 +1403,31 @@ static EVT_COLD void evt_port_send_connected_log(uint32_t port_id, int32_t qidx,
             port_id, qidx, (unsigned long long)name);
 }
 
+static EVT_COLD void evt_port_send_not_active_log(uint32_t port_id)
+{
+    fprintf(stderr, "[evt] port_send(port=%u): port NOT ACTIVE\n", port_id);
+}
+
+static EVT_COLD void evt_port_send_not_connected_log(uint32_t port_id)
+{
+    fprintf(stderr, "[evt] port_send(port=%u): NOT CONNECTED to any queue\n", port_id);
+}
+
+static EVT_COLD void evt_port_send_full_log(uint32_t port_id, int32_t qidx)
+{
+    fprintf(stderr, "[evt] port_send(port=%u): queue %d FULL -> EBUSY%c",
+            port_id, qidx, 10);
+}
+
+static EVT_COLD void evt_port_send_routed_log(uint32_t port_id, uint64_t data1,
+                                               uint64_t data2, uint64_t data3,
+                                               int rc)
+{
+    fprintf(stderr, "[evt] port_send(port=%u): port inactive -> ROUTED real event to queue id=%u (data=0x%llX/0x%llX/0x%llX) rc=%d\n",
+            port_id, port_id, (unsigned long long)data1, (unsigned long long)data2,
+            (unsigned long long)data3, rc);
+}
+
 int64_t sys_event_port_send(ppu_context* ctx)
 {
     uint32_t port_id = LV2_ARG_U32(ctx, 0);
@@ -1423,17 +1448,16 @@ int64_t sys_event_port_send(ppu_context* ctx)
             sys_event_queue_info* rq = &g_sys_event_queues[port_id - 1];
             sys_event_t revt; revt.source = 0; revt.data1 = data1; revt.data2 = data2; revt.data3 = data3;
             int rc = event_queue_push(rq, &revt, env);
-            fprintf(stderr, "[evt] port_send(port=%u): port inactive -> ROUTED real event to queue id=%u (data=0x%llX/0x%llX/0x%llX) rc=%d\n",
-                    port_id, port_id, (unsigned long long)data1, (unsigned long long)data2, (unsigned long long)data3, rc);
+            evt_port_send_routed_log(port_id, data1, data2, data3, rc);
             return (rc < 0) ? (int64_t)(int32_t)CELL_EBUSY : CELL_OK;
         }
-        fprintf(stderr, "[evt] port_send(port=%u): port NOT ACTIVE\n", port_id);
+        evt_port_send_not_active_log(port_id);
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
     int32_t qidx = EVT_LOAD_RLX32(&p->connected_queue);
     if (EVT_UNLIKELY(qidx == 0)) {
-        fprintf(stderr, "[evt] port_send(port=%u): NOT CONNECTED to any queue\n", port_id);
+        evt_port_send_not_connected_log(port_id);
         return (int64_t)(int32_t)CELL_ENOTCONN;
     }
     if (EVT_UNLIKELY(env & EVT_ENV_VERBOSE))
@@ -1461,9 +1485,8 @@ int64_t sys_event_port_send(ppu_context* ctx)
           return CELL_OK;
       spu_interp_clear_pending_event(); }
 
-    if (event_queue_push(q, &evt, env) < 0) {
-        fprintf(stderr, "[evt] port_send(port=%u): queue %d FULL -> EBUSY%c",
-                port_id, qidx, 10);
+    if (EVT_UNLIKELY(event_queue_push(q, &evt, env) < 0)) {
+        evt_port_send_full_log(port_id, qidx);
         return (int64_t)(int32_t)CELL_EBUSY;
     }
 
@@ -1581,33 +1604,37 @@ static inline int flag_check(uint64_t pattern, uint64_t bitpat, uint32_t mode)
     }
 }
 
-static void evt_flag_wake_locked(evt_fast_slot* ws)
-{
-#ifdef _WIN32
-    if (EVT_LOAD_RLX32(&ws->waiters) == 1) WakeConditionVariable(evt_cond(ws));
-    else WakeAllConditionVariable(evt_cond(ws));
-#else
-    if (EVT_LOAD_RLX32(&ws->waiters) == 1) pthread_cond_signal(evt_cond(ws));
-    else pthread_cond_broadcast(evt_cond(ws));
-#endif
-}
-
 static EVT_NOINLINE void evt_flag_wake_slow(evt_fast_slot* ws)
 {
+    int wake = 0;
+    int wake_one = 0;
+    /* Taking the flag lock closes the race with a waiter that is about to
+     * sleep; releasing it before signalling avoids waking into contention. */
 #ifdef _WIN32
     EnterCriticalSection(evt_lock(ws));
-    if (EVT_LOAD_RLX32(&ws->waiters) > 0) evt_flag_wake_locked(ws);
+    int32_t waiters = EVT_LOAD_RLX32(&ws->waiters);
+    if (waiters > 0) { wake = 1; wake_one = (waiters == 1); }
     LeaveCriticalSection(evt_lock(ws));
+    if (wake) {
+        if (wake_one) WakeConditionVariable(evt_cond(ws));
+        else WakeAllConditionVariable(evt_cond(ws));
+    }
 #else
     pthread_mutex_lock(evt_lock(ws));
-    if (EVT_LOAD_RLX32(&ws->waiters) > 0) evt_flag_wake_locked(ws);
+    int32_t waiters = EVT_LOAD_RLX32(&ws->waiters);
+    if (waiters > 0) { wake = 1; wake_one = (waiters == 1); }
     pthread_mutex_unlock(evt_lock(ws));
+    if (wake) {
+        if (wake_one) pthread_cond_signal(evt_cond(ws));
+        else pthread_cond_broadcast(evt_cond(ws));
+    }
 #endif
 }
 
 /* Cold event-flag diagnostics kept out of the wait/set fast paths. */
 static int s_flag_wait_trace_head = 0;
 static int s_flag_wait_trace_bits = 0;
+static int s_flag_wait_trace_armed = 1;
 static int s_flag_wait_trace_zero = 0;
 static int s_flag_wait_trace_range = 0;
 static int s_flag_wait_trace_missing = 0;
@@ -1616,18 +1643,20 @@ static int s_flag_wait_trace_active = 0;
 static int s_flag_wait_trace_force = 0;
 static int s_flag_set_trace = 0;
 
-static EVT_COLD void evt_flag_wait_trace_head_log(uint32_t flag_id, uint64_t bitpat, uint32_t mode)
+static EVT_COLD void evt_flag_wait_trace(uint32_t flag_id, uint64_t bitpat,
+                                          uint32_t mode, uint64_t timeout_us)
 {
-    if (EVT_FADD_I32(&s_flag_wait_trace_head, 1) < 30)
+    if (EVT_LOAD_RLX32(&s_flag_wait_trace_head) < 30 &&
+        EVT_FADD_I32(&s_flag_wait_trace_head, 1) < 30)
         fprintf(stderr, "[WAIT] event_flag_wait(flag=%u pat=0x%llX mode=%u)\n",
                 flag_id, (unsigned long long)bitpat, mode);
-}
-
-static EVT_COLD void evt_flag_wait_trace_bits_log(uint32_t flag_id, uint64_t bitpat, uint64_t timeout_us)
-{
-    if (EVT_FADD_I32(&s_flag_wait_trace_bits, 1) < 40)
+    if (EVT_LOAD_RLX32(&s_flag_wait_trace_bits) < 40 &&
+        EVT_FADD_I32(&s_flag_wait_trace_bits, 1) < 40)
         fprintf(stderr, "[WAIT] event_flag_wait(flag=%u bits=0x%llX timeout=%llu)\n",
                 flag_id, (unsigned long long)bitpat, (unsigned long long)timeout_us);
+    if (EVT_LOAD_RLX32(&s_flag_wait_trace_head) >= 30 &&
+        EVT_LOAD_RLX32(&s_flag_wait_trace_bits) >= 40)
+        EVT_STORE_REL32(&s_flag_wait_trace_armed, 0);
 }
 
 static EVT_COLD void evt_flag_zero_bitpat_shim(ppu_context* ctx, uint32_t flag_id)
@@ -1710,11 +1739,9 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     uint64_t bitpat     = LV2_ARG_U64(ctx, 1);
     uint32_t mode       = LV2_ARG_U32(ctx, 2);
     uint32_t result_addr = LV2_ARG_PTR(ctx, 3);
-    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&s_flag_wait_trace_head) < 30))
-        evt_flag_wait_trace_head_log(flag_id, bitpat, mode);
     uint64_t timeout_us = LV2_ARG_U64(ctx, 4);
-    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&s_flag_wait_trace_bits) < 40))
-        evt_flag_wait_trace_bits_log(flag_id, bitpat, timeout_us);
+    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&s_flag_wait_trace_armed) != 0))
+        evt_flag_wait_trace(flag_id, bitpat, mode, timeout_us);
     if (EVT_UNLIKELY(bitpat == 0)) {
         evt_flag_zero_bitpat_shim(ctx, flag_id);
         return CELL_OK;

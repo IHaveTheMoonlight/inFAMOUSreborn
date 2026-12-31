@@ -82,8 +82,8 @@ static __forceinline int32_t mtx_xchg_acq32(volatile int32_t* p, int32_t v) {
 #  define MTX_STORE_REL64(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #  define MTX_CAS_ACQ32(p, e, d) __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)
 #  define MTX_CAS_REL32(p, e, d) __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)
-#  define MTX_XCHG_ACQ32(p, v)   __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
-#  define MTX_XCHG_REL32(p, v)   __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
+#  define MTX_XCHG_ACQ32(p, v)   __atomic_exchange_n((p), (v), __ATOMIC_ACQUIRE)
+#  define MTX_XCHG_REL32(p, v)   __atomic_exchange_n((p), (v), __ATOMIC_RELEASE)
 #endif
 
 #if defined(_MSC_VER)
@@ -206,12 +206,14 @@ static MTX_NOINLINE void mtx_wake_waiters(mtx_fast_slot* s)
 {
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s->wait_lock_line.lock);
-    if (s->waiters > 0) WakeConditionVariable(&s->wait_cv_line.cv);
+    int wake = (s->waiters > 0);
     ReleaseSRWLockExclusive(&s->wait_lock_line.lock);
+    if (wake) WakeConditionVariable(&s->wait_cv_line.cv);
 #else
     pthread_mutex_lock(&s->wait_lock_line.lock);
-    if (s->waiters > 0) pthread_cond_signal(&s->wait_cv_line.cv);
+    int wake = (s->waiters > 0);
     pthread_mutex_unlock(&s->wait_lock_line.lock);
+    if (wake) pthread_cond_signal(&s->wait_cv_line.cv);
 #endif
 }
 
@@ -325,7 +327,8 @@ int sys_mutex_fast_cond_prepare(uint32_t mutex_id, uint64_t caller_tid, int* out
     MTX_STORE_RLX64(&m->owner_tid, 0);
     MTX_STORE_RLX32(&m->lock_count, 0);
     MTX_STORE_RLX32(&s->lock_count, 0);
-    MTX_STORE_REL64(&s->owner_tid, 0);
+    /* State release below publishes owner_tid=0 to the next owner. */
+    MTX_STORE_RLX64(&s->owner_tid, 0);
     int32_t prev = MTX_XCHG_REL32(&s->state, 0);
     if (MTX_UNLIKELY(prev == 2)) {
         mtx_wake_waiters(s);
@@ -544,7 +547,8 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
     }
 
     MTX_STORE_RLX32(&s->lock_count, 0);
-    MTX_STORE_REL64(&s->owner_tid, 0);
+    /* Ordered by the state release exchange immediately below. */
+    MTX_STORE_RLX64(&s->owner_tid, 0);
 
     /* Single RMW replaces CAS+store slow path; old==2 means waiters parked or
      * about to park, so wake one after releasing the word. */

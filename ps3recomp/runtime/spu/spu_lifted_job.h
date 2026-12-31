@@ -76,6 +76,17 @@ static inline uint64_t spu_job_arg_pair(const uint8_t* p)
 #endif
 }
 
+/* Load the four u64 sys_spu_thread_argument entries into r3..r6 lane pairs.
+ * Unrolled: four independent 64-bit load+bswaps and low-doubleword stores
+ * beat a counted loop on every raw-thread launch. */
+static inline void spu_job_load_args(u128* r3, const uint8_t* p)
+{
+    r3[0]._u64[0] = spu_job_arg_pair(p);
+    r3[1]._u64[0] = spu_job_arg_pair(p + 8);
+    r3[2]._u64[0] = spu_job_arg_pair(p + 16);
+    r3[3]._u64[0] = spu_job_arg_pair(p + 24);
+}
+
 /* Place two word lanes in a fresh GPR's low doubleword (lanes 2/3 stay zero). */
 static inline void spu_job_set_pair(u128* r, uint32_t w0, uint32_t w1)
 {
@@ -240,9 +251,7 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
      * word1 -- NOT the plain big-endian doubleword order (which would put the EA
      * in word1 and trip the assert on any real pointer arg). */
     if (args_ea && vm_base) {
-        const uint8_t* p = vm_base + args_ea;
-        for (int i = 0; i < 4; i++, p += 8)
-            ctx.gpr[3 + i]._u64[0] = spu_job_arg_pair(p);
+        spu_job_load_args(ctx.gpr + 3, vm_base + args_ea);
     } else {
         ctx.gpr[3]._u32[0] = args_ea;
     }
@@ -424,9 +433,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
          * mixer ran ~12 hops of CRT, touched no channels at all, and returned
          * (branch to LS 0) without ever reaching its service loop. */
         if (opts && args_ea && vm_base) {
-            const uint8_t* p_ = vm_base + args_ea;
-            for (int i = 0; i < 4; i++, p_ += 8)
-                ctx.gpr[3 + i]._u64[0] = spu_job_arg_pair(p_);
+            spu_job_load_args(ctx.gpr + 3, vm_base + args_ea);
         } else {
             ctx.gpr[3]._u32[0] = args_ea;                       /* simple-job arg -> r3 */
         }

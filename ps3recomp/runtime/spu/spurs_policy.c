@@ -691,6 +691,164 @@ static __attribute__((noinline, cold)) void pm_log_end(const spu_context* ctx, u
     fflush(stderr);
 }
 
+/* Per-run diagnostic state lives in one small block filled/consumed by cold
+ * out-of-line helpers, so a normal dispatch never carries the trace variables
+ * in registers or inline the SPURS_PM_* probe logic. */
+typedef struct {
+    int      log_this, tracing, pipe_this, late_this, runwatched;
+    uint32_t putllc_before, batch_before, claim_before, st_before;
+    uint8_t  late_row_before[32];
+} PmDiagState;
+
+static __attribute__((noinline, cold)) void pm_diag_begin(
+    PmDiagState* d, uint32_t pm_cfg, spu_context* ctx, uint32_t wid,
+    uint64_t wkl_data, uint32_t spurs_ea, int image_id, uint32_t pm_size,
+    uint32_t spu_num)
+{
+    d->log_this = d->tracing = d->pipe_this = d->late_this = d->runwatched = 0;
+    d->putllc_before = d->st_before = 0;
+    /* RUN/END tracing: thousands of policy dispatches per second made these
+     * unconditional fprintf+fflush pairs a real fraction of movie playback.
+     * Default off; SPURS_PM_TRACE=1 restores them (first 64 + every 4096th
+     * so an enabled trace can't flood either). */
+    static unsigned long s_runs = 0;
+    if ((pm_cfg & PM_CFG_TRACE) != 0) {
+        const unsigned long runno = ++s_runs;
+        d->log_this = (runno <= 64 || (runno & 0xFFF) == 0);
+        if (d->log_this)
+            pm_log_run(runno, wid, wkl_data, spurs_ea, image_id, pm_size);
+    }
+
+    /* SPURS_PM_FLOW=1: capture this run's cross-function transfer trail
+     * (drain hook in spu_drain.c) and dump it IF the run performed a PUTLLC
+     * (= a queue claim). Only spu_num 0 is traced (concurrent lanes would
+     * interleave the buffer). Trace ONLY the stalled queue's own runs:
+     * wkl_data == the sync EA the PPU barrier/ticket probes armed, unless
+     * SPURS_PM_FLOW_ALL=1 traces every spu_num-0 run unconditionally. */
+    const int s_flow = (pm_cfg & PM_CFG_FLOW) != 0;
+    if (s_flow) d->putllc_before = g_spu_putllc_sync_hit;
+    const int s_flow_all = (pm_cfg & PM_CFG_FLOW_ALL) != 0;
+    d->tracing = (s_flow && spu_num == 0 && g_pm_flow_ctx == 0 &&
+                  (s_flow_all ||
+                   (g_barrier_sync_watch &&
+                    (uint32_t)wkl_data == g_barrier_sync_watch)));
+    if (d->tracing)
+        pm_flow_arm(ctx, wid, spu_num);
+
+    /* SPURS_PM_PIPE=1: trace how the WWS job PIPELINE state evolves across
+     * kernel dispatches (jobmanager is wid=12). */
+    const int s_pipe = (pm_cfg & PM_CFG_PIPE) != 0;
+    d->pipe_this = s_pipe && spu_num == 0;
+    if (d->pipe_this)
+        d->st_before = pm_pipe_before(ctx);
+
+    /* SPURS_PM_CLAIMLOG=1: per-run claim-vs-stage summary for BOTH lanes. */
+    d->batch_before = g_wws_batch_gets;
+    d->claim_before = g_spu_putllc_sync_hit;
+
+    /* WWS_LATE=<sec>[:<wid>]: after <sec> seconds, log interesting runs
+     * with the workload's job-list sync row before/after and LS pipeline
+     * state. For hangs that only start late (inFamous ~30 s in). */
+    if ((pm_cfg & PM_CFG_LATE) != 0)
+        d->late_this = pm_late_begin(wid, wkl_data, d->late_row_before);
+
+    /* WWS_RUNWATCH=<ms>: sample a PM run that has not returned. */
+    if ((pm_cfg & PM_CFG_RUNWATCH) != 0)
+        d->runwatched = spurs_runwatch_begin(ctx, wid, spu_num);
+}
+
+static __attribute__((noinline, cold)) void pm_diag_after_run(
+    const PmDiagState* d, spu_context* ctx, uint32_t wid, uint32_t spu_num,
+    int first, int pm_halted, uint64_t wkl_data)
+{
+    if (d->runwatched) spurs_runwatch_end(ctx);
+    if (d->late_this)
+        pm_late_post(ctx, wkl_data, d->late_row_before, first, pm_halted, wid, spu_num,
+                     d->claim_before, d->batch_before);
+}
+
+static __attribute__((noinline, cold)) void pm_diag_finish(
+    const PmDiagState* d, uint32_t pm_cfg, const spu_context* ctx, uint32_t wid,
+    uint32_t spu_num, int first)
+{
+    if ((pm_cfg & PM_CFG_CLAIMLOG) != 0)
+        pm_log_claim(ctx, wid, spu_num, first, d->claim_before, d->batch_before);
+    if (d->pipe_this)
+        pm_log_pipe(ctx, wid, first, d->st_before);
+    if (d->tracing)
+        pm_flow_dump(ctx, wid, d->putllc_before);
+    if (d->log_this)
+        pm_log_end(ctx, wid);
+}
+
+/* LANEPROF/LANECONC/LANECPU per-run bookkeeping state and cold helpers.
+ * The opt-in profiler is off by default; keeping its TLS save slot in one
+ * block and all setup/teardown out of line leaves the normal dispatch lean. */
+typedef struct {
+    spu_laneprof_tls   saved;
+    unsigned long long t0;
+    unsigned long long lcpu_c0, lcpu_t0;
+    int                lcpu_cpu0;
+    int                w;
+    int                nested;
+    int                tw;
+    int                lc_tracked;
+    unsigned char      lc_prev;
+} PmProfState;
+
+static __attribute__((noinline, cold)) void pm_prof_begin(
+    PmProfState* st, const spu_context* ctx, uint32_t wid, SpursPmLaneSlot* pms)
+{
+    extern volatile long g_spurs_ppu_tw;   /* cellSpurs.c: > 0 while the PPU spins in a CTaskMgr wait */
+    st->tw = g_spurs_ppu_tw > 0;
+    st->lcpu_c0 = 0; st->lcpu_t0 = 0; st->lcpu_cpu0 = -1;
+    st->lc_prev = 0; st->lc_tracked = 0;
+    st->nested = g_spu_lp.on != 0;
+    if (__builtin_expect(st->nested, 0)) st->saved = g_spu_lp;
+    st->w = spu_lp_detail_this_run();
+    if (st->w) {
+        memset(&g_spu_lp, 0, sizeof g_spu_lp);
+        g_spu_lp.on = 1;
+        st->t0 = __rdtsc();
+        g_spu_lp.ovl_cur = ctx->resident_ovl;
+        g_spu_lp.ovl_t0 = st->t0;
+    } else {
+        g_spu_lp.on = 0;
+        g_spu_lp.last_interp_pc = 0;
+        st->t0 = __rdtsc();
+    }
+    lc_start();
+    if (__builtin_expect(__atomic_load_n(&s_lc_on, __ATOMIC_RELAXED) == 1, 1)) {
+        const long wbit = 1L << (wid & 15);
+        if (__builtin_expect(!(__atomic_load_n(&s_lc_seen, __ATOMIC_RELAXED) & wbit), 0))
+            __atomic_fetch_or(&s_lc_seen, wbit, __ATOMIC_RELAXED);
+        st->lc_prev = pms->lc_active;
+        __atomic_store_n(&pms->lc_active, (unsigned char)1u, __ATOMIC_RELAXED);
+        st->lc_tracked = 1;
+    }
+}
+
+static __attribute__((noinline, cold)) void pm_prof_lcpu_begin(PmProfState* st)
+{
+    if (lcpu_on()) lcpu_begin(&st->lcpu_c0, &st->lcpu_t0, &st->lcpu_cpu0);
+}
+
+static __attribute__((noinline, cold)) void pm_prof_lcpu_end(PmProfState* st, uint32_t wid)
+{
+    if (st->lcpu_t0)
+        lcpu_end(wid, g_spurs_pm_polls != 0, st->lcpu_c0, st->lcpu_t0, st->lcpu_cpu0);
+}
+
+static __attribute__((noinline, cold)) void pm_prof_end(
+    PmProfState* st, spu_context* ctx, uint32_t wid, SpursPmLaneSlot* pms)
+{
+    if (st->lc_tracked) __atomic_store_n(&pms->lc_active, st->lc_prev, __ATOMIC_RELAXED);
+    g_spu_lp.on = 0;
+    t_lp_w = st->w;
+    lp_run_done(wid, st->t0, g_spurs_pm_polls != 0, st->tw, ctx->resident_ovl);
+    if (__builtin_expect(st->nested, 0)) g_spu_lp = st->saved;
+}
+
 int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
                           const uint8_t* pm_host, uint32_t pm_size,
                           uint64_t wkl_data, uint32_t wid, uint32_t spurs_ea,
@@ -784,24 +942,26 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
 
     /* Entry registers per cellSpursModuleEntry. */
     ctx->gpr[0]._u32[0] = SPURS_PM_EXIT_TO_KERNEL_LS;  /* return-to-kernel link */
-    ctx->gpr[1]._u32[0] = 0x3FFB0;                     /* stack (PM reloads its own) */
-    /* ...except it does NOT: the PM's real entry is LS 0xA00, whose prologue
-     * is `lqa $1,<stack slot>; ai $2,$1,32; il $5,0; stqd $2,0($1);
-     * stqd $5,0x10($1); stqd $5,0x20($1); br <main>`. The lifted entry is
-     * <main> (0x2BF0), so that prologue never ran and the PM -- and every job
-     * it calls -- ran on 0x3FFB0, i.e. INSIDE the interrupt handler's register
-     * save area (0x3FA00..0x3FFF0: stub at 0x3FEC0, r76-r79 at 0x3FE80). Each
-     * stall-notify interrupt taken while a job ran overwrote the job's stack
-     * frames (inFamous BatchJobList: garbage buffer pointers, output written
-     * over its own command stream, `stop 0` trap). Emulate the prologue: find
-     * `lqa $1,X` in the first 8 words of the PM and take its stack from LS X
-     * (inFamous: 0x1540 -> 0x3F990). SPURS_PM_STACK=0 restores 0x3FFB0. */
+    /* ...the PM prologue normally establishes r1, not the kernel. Its real
+     * entry is LS 0xA00, whose prologue is `lqa $1,<stack slot>; ai $2,$1,32;
+     * il $5,0; stqd $2,0($1); stqd $5,0x10($1); stqd $5,0x20($1); br <main>`.
+     * The lifted entry is <main> (0x2BF0), so that prologue never ran and the
+     * PM -- and every job it calls -- ran on 0x3FFB0, i.e. INSIDE the interrupt
+     * handler's register save area (0x3FA00..0x3FFF0: stub at 0x3FEC0, r76-r79
+     * at 0x3FE80). Each stall-notify interrupt taken while a job ran overwrote
+     * the job's stack frames (inFamous BatchJobList: garbage buffer pointers,
+     * output written over its own command stream, `stop 0` trap). Emulate the
+     * prologue: find `lqa $1,X` in the first 8 words of the PM and take its
+     * stack from LS X (inFamous: 0x1540 -> 0x3F990). SPURS_PM_STACK=0 restores
+     * 0x3FFB0. */
     {   const uint32_t slot = pms->stack_slot;
         const uint32_t prologue = pms->stack_prologue;
+        int have_stack = 0;
         if ((pm_cfg & PM_CFG_STACK) && slot != 0xFFFFFFFFu) {
             const u128 quad = spu_ls_read128(ctx, slot);
             const uint32_t sp = quad._u32[0] & 0x3FFF0u;
             if (sp >= 0x10000u && sp < 0x3FFF0u) {
+                have_stack = 1;
                 ctx->gpr[1] = quad;                     /* BE LS quad -> host register layout */
                 /* The prologue's three stqd stores: backchain quad at sp
                  * (each word + 32), then two zero quads. Write them straight
@@ -820,6 +980,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
                     pm_log_stack(slot, sp, ctx->gpr[1]._u32[0], prologue);
             }
         }
+        if (!have_stack)
+            ctx->gpr[1]._u32[0] = 0x3FFB0;              /* stack (PM reloads its own) */
     }
     ctx->gpr[3]._u32[0] = 0x100;                       /* context */
     /* r4 layout is LO-WORD-IN-PREFERRED, not a big-endian u64: verified
@@ -866,65 +1028,13 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
 
     /* Every env-driven run probe (trace, flow, pipe, claimlog, late, runwatch)
      * is cold. One gate keeps a normal dispatch down to a single not-taken
-     * branch instead of a chain of bit tests and zeroed diagnostic locals. */
+     * branch; the probe setup/teardown lives in out-of-line helpers. */
     const int s_any_diag =
         (pm_cfg & (PM_CFG_DIAG_MASK | PM_CFG_RUNWATCH)) != 0;
-    int log_this, tracing, pipe_this, late_this, runwatched;
-    unsigned putllc_before, batch_before, claim_before;
-    uint32_t st_before;
-    uint8_t late_row_before[32];
-    if (__builtin_expect(s_any_diag, 0)) {
-        log_this = tracing = pipe_this = late_this = runwatched = 0;
-        putllc_before = st_before = 0;
-        /* RUN/END tracing: thousands of policy dispatches per second made these
-         * unconditional fprintf+fflush pairs a real fraction of movie playback.
-         * Default off; SPURS_PM_TRACE=1 restores them (first 64 + every 4096th
-         * so an enabled trace can't flood either). */
-        static unsigned long s_runs = 0;
-        if ((pm_cfg & PM_CFG_TRACE) != 0) {
-            const unsigned long runno = ++s_runs;
-            log_this = (runno <= 64 || (runno & 0xFFF) == 0);
-            if (log_this)
-                pm_log_run(runno, wid, wkl_data, spurs_ea, image_id, pm_size);
-        }
-
-        /* SPURS_PM_FLOW=1: capture this run's cross-function transfer trail
-         * (drain hook in spu_drain.c) and dump it IF the run performed a PUTLLC
-         * (= a queue claim). Only spu_num 0 is traced (concurrent lanes would
-         * interleave the buffer). Trace ONLY the stalled queue's own runs:
-         * wkl_data == the sync EA the PPU barrier/ticket probes armed, unless
-         * SPURS_PM_FLOW_ALL=1 traces every spu_num-0 run unconditionally. */
-        const int s_flow = (pm_cfg & PM_CFG_FLOW) != 0;
-        if (s_flow) putllc_before = g_spu_putllc_sync_hit;
-        const int s_flow_all = (pm_cfg & PM_CFG_FLOW_ALL) != 0;
-        tracing = (s_flow && spu_num == 0 && g_pm_flow_ctx == 0 &&
-                   (s_flow_all ||
-                    (g_barrier_sync_watch &&
-                     (uint32_t)wkl_data == g_barrier_sync_watch)));
-        if (tracing)
-            pm_flow_arm(ctx, wid, spu_num);
-
-        /* SPURS_PM_PIPE=1: trace how the WWS job PIPELINE state evolves across
-         * kernel dispatches (jobmanager is wid=12). */
-        const int s_pipe = (pm_cfg & PM_CFG_PIPE) != 0;
-        pipe_this = s_pipe && spu_num == 0;
-        if (pipe_this)
-            st_before = pm_pipe_before(ctx);
-
-        /* SPURS_PM_CLAIMLOG=1: per-run claim-vs-stage summary for BOTH lanes. */
-        batch_before = g_wws_batch_gets;
-        claim_before = g_spu_putllc_sync_hit;
-
-        /* WWS_LATE=<sec>[:<wid>]: after <sec> seconds, log interesting runs
-         * with the workload's job-list sync row before/after and LS pipeline
-         * state. For hangs that only start late (inFamous ~30 s in). */
-        if ((pm_cfg & PM_CFG_LATE) != 0)
-            late_this = pm_late_begin(wid, wkl_data, late_row_before);
-
-        /* WWS_RUNWATCH=<ms>: sample a PM run that has not returned. */
-        if ((pm_cfg & PM_CFG_RUNWATCH) != 0)
-            runwatched = spurs_runwatch_begin(ctx, wid, spu_num);
-    }
+    PmDiagState diag;
+    if (__builtin_expect(s_any_diag, 0))
+        pm_diag_begin(&diag, pm_cfg, ctx, wid, wkl_data, spurs_ea, image_id,
+                      pm_size, spu_num);
     { extern spu_lifted_entry_fn spu_rc_select(spu_lifted_entry_fn f);   /* v95: register-cached twin */
       extern volatile int g_ab_mask;
       const int rc_bit = g_ab_mask & 1;
@@ -936,75 +1046,31 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
       entry = pms->rc_entry_sel; }
     /* v96a [LANEPROF]: time this run and the helpers inside it (nest-safe).
      * Only save/restore the ~432B TLS struct when nested, and only zero it on sampled runs. */
-    spu_laneprof_tls lp_saved; unsigned long long lp_t0 = 0; int lp_w = 0, lp_nested = 0;
+    PmProfState lp_state;
     const int lp_on = (pm_cfg & PM_CFG_LANEPROF) != 0;
-    extern volatile long g_spurs_ppu_tw;   /* cellSpurs.c: > 0 while the PPU spins in a CTaskMgr wait */
-    const int lp_tw = lp_on && g_spurs_ppu_tw > 0;
-    unsigned char lc_prev;
-    int lc_tracked;
-    if (lp_on) {
-        lp_nested = g_spu_lp.on != 0;
-        if (__builtin_expect(lp_nested, 0)) lp_saved = g_spu_lp;
-        lp_w = spu_lp_detail_this_run();
-        if (lp_w) {
-            memset(&g_spu_lp, 0, sizeof g_spu_lp);
-            g_spu_lp.on = 1;
-            lp_t0 = __rdtsc();
-            g_spu_lp.ovl_cur = ctx->resident_ovl;
-            g_spu_lp.ovl_t0 = lp_t0;
-        } else {
-            g_spu_lp.on = 0;
-            g_spu_lp.last_interp_pc = 0;
-            lp_t0 = __rdtsc();
-        }
-        lc_start();
-        lc_prev = 0; lc_tracked = 0;
-        if (__builtin_expect(__atomic_load_n(&s_lc_on, __ATOMIC_RELAXED) == 1, 1)) {
-            const long wbit = 1L << (wid & 15);
-            if (__builtin_expect(!(__atomic_load_n(&s_lc_seen, __ATOMIC_RELAXED) & wbit), 0))
-                __atomic_fetch_or(&s_lc_seen, wbit, __ATOMIC_RELAXED);
-            lc_prev = pms->lc_active;
-            __atomic_store_n(&pms->lc_active, (unsigned char)1u, __ATOMIC_RELAXED);
-            lc_tracked = 1;
-        }
-    }   /* v147 [LANECONC] */
+    if (__builtin_expect(lp_on, 0))
+        pm_prof_begin(&lp_state, ctx, wid, pms);
     void (*const prof_ph)(int) = g_prof_spu_wid_hook;                               /* v147 PS3_PROF_WID: loaded once per run */
     if (prof_ph) prof_ph((int)wid);
-    unsigned long long lcpu_c0 = 0, lcpu_t0 = 0; int lcpu_cpu0 = -1;                  /* v221A [LANECPU] */
-    if (lp_on && lcpu_on()) lcpu_begin(&lcpu_c0, &lcpu_t0, &lcpu_cpu0);
+    if (__builtin_expect(lp_on, 0))
+        pm_prof_lcpu_begin(&lp_state);
     /* v246 W6TL diagnostic */
     const unsigned long long w6tl_t0 = ((int)wid == w6tl_wid) ? w6tl_qpc() : 0;
     const int pm_halted = spu_run_with_halt(entry, ctx);
     if (w6tl_t0) w6tl_run((int)spu_num, w6tl_t0, g_spurs_pm_polls != 0);
-    if (lcpu_t0) lcpu_end(wid, g_spurs_pm_polls != 0, lcpu_c0, lcpu_t0, lcpu_cpu0);
+    if (__builtin_expect(lp_on, 0))
+        pm_prof_lcpu_end(&lp_state, wid);
     if (prof_ph) prof_ph(-1);
-    if (lp_on && lc_tracked) __atomic_store_n(&pms->lc_active, lc_prev, __ATOMIC_RELAXED);
-    if (lp_on) {
-        g_spu_lp.on = 0;
-        t_lp_w = lp_w;
-        lp_run_done(wid, lp_t0, g_spurs_pm_polls != 0, lp_tw, ctx->resident_ovl);
-        if (__builtin_expect(lp_nested, 0)) g_spu_lp = lp_saved;
-    }
-    if (__builtin_expect(s_any_diag, 0)) {
-        if (runwatched) spurs_runwatch_end(ctx);
-        if (late_this)
-            pm_late_post(ctx, wkl_data, late_row_before, first, pm_halted, wid, spu_num,
-                         claim_before, batch_before);
-    }
+    if (__builtin_expect(lp_on, 0))
+        pm_prof_end(&lp_state, ctx, wid, pms);
+    if (__builtin_expect(s_any_diag, 0))
+        pm_diag_after_run(&diag, ctx, wid, spu_num, first, pm_halted, wkl_data);
     /* A lane's run should only end through exitToKernel. Anything else strands
      * the jobs it had claimed (GH3's once-per-~10-songs freeze): say how. */
     if (__builtin_expect(((uint32_t)ctx->pc & SPU_LS_MASK) != SPURS_PM_EXIT_TO_KERNEL_LS, 0))
         pm_diag_bad_end(ctx, pm_halted, spu_num);
-    if (__builtin_expect(s_any_diag, 0)) {
-        if ((pm_cfg & PM_CFG_CLAIMLOG) != 0)
-            pm_log_claim(ctx, wid, spu_num, first, claim_before, batch_before);
-        if (pipe_this)
-            pm_log_pipe(ctx, wid, first, st_before);
-        if (tracing)
-            pm_flow_dump(ctx, wid, putllc_before);
-        if (log_this)
-            pm_log_end(ctx, wid);
-    }
+    if (__builtin_expect(s_any_diag, 0))
+        pm_diag_finish(&diag, pm_cfg, ctx, wid, spu_num, first);
 
     return g_spurs_pm_exited ? 0 : -2;
 }
@@ -1093,7 +1159,9 @@ int spurs_run_taskset_policy_probe(uint32_t taskset_ea, uint32_t taskid,
                                    uint32_t spurs_ea, uint64_t wkl_data,
                                    uint32_t wid, uint8_t* out_2700, uint32_t out_len)
 {
-    spu_context* ctx = (spu_context*)calloc(1, sizeof(spu_context));
+    /* spu_context_init() memsets the whole context, so malloc avoids a
+     * redundant full-size zero before the init. */
+    spu_context* ctx = (spu_context*)malloc(sizeof(spu_context));
     if (!ctx) return -1;
     spu_context_init(ctx, 0);
     ctx->image_id    = 100;      /* policy's own indirect-branch table */
@@ -1108,18 +1176,16 @@ int spurs_run_taskset_policy_probe(uint32_t taskset_ea, uint32_t taskid,
 
     /* SpursKernelContext at LS 0x100 (same layout as spu_run_policy_module). */
     uint8_t* ls = ctx->ls;
-#define KBE32(off, v) do { uint32_t _v = (v); ls[(off)] = (uint8_t)(_v >> 24); \
-        ls[(off)+1] = (uint8_t)(_v >> 16); ls[(off)+2] = (uint8_t)(_v >> 8);   \
-        ls[(off)+3] = (uint8_t)_v; } while (0)
-    KBE32(0x1C0, 0);                    KBE32(0x1C4, spurs_ea);
-    KBE32(0x1C8, 0);                    KBE32(0x1CC, 8);
-    KBE32(0x1D0, 0);                    KBE32(0x1D4, 0xA00);
-    KBE32(0x1D8, wid);                  KBE32(0x1DC, wid);
-    KBE32(0x1E0, SPURS_PM_EXIT_TO_KERNEL_LS);
-    KBE32(0x1E4, SPURS_PM_SELECT_WORKLOAD_LS);
+    { uint8_t* const kc = ls + 0x1C0;
+      ls_wr_be64(kc + 0x00, spurs_ea);          /* spurs EA u64 ptr        */
+      ls_wr_be64(kc + 0x08, 8u);                /* spuNum=0 | dmaTagId=8   */
+      ls_wr_be64(kc + 0x10, 0xA00u);            /* wklCurrentAddr hi=0, lo=0xA00 */
+      ls_wr_be64(kc + 0x18, ((uint64_t)wid << 32) | wid);     /* wklCurrentUniqueId | Id */
+      ls_wr_be64(kc + 0x20, ((uint64_t)SPURS_PM_EXIT_TO_KERNEL_LS << 32) |
+                            (uint64_t)SPURS_PM_SELECT_WORKLOAD_LS);
+    }
     /* taskset EA also planted at the SpursKernelContext taskset slot the policy
      * reads for its taskset DMA (mirrors the cri-r4 injection at LS 0x27B8). */
-#undef KBE32
 
     ctx->gpr[0]._u32[0] = SPURS_PM_EXIT_TO_KERNEL_LS;
     ctx->gpr[1]._u32[0] = 0x3FFB0;

@@ -234,23 +234,28 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
     int32_t exit_status = 0;
     int     group_exit = 0;
     int32_t group_status = 0;
-    int     faulted = 0;
+    int     faulted = 1;
     { const uint32_t status = ctx->status, stop_code = ctx->stop_code;
-      const uint32_t mbox = ctx->ch_out_mbox.value, mbox_n = ctx->ch_out_mbox.count;
-    if (status == SPU_STATUS_STOPPED_BY_STOP && stop_code == 0x102u && mbox_n) {
-        exit_status = (int32_t)mbox;
-        ctx->ch_out_mbox.count = 0;
-    } else if (status == SPU_STATUS_STOPPED_BY_STOP && stop_code == 0x101u && mbox_n) {
-        group_exit   = 1;
-        group_status = (int32_t)mbox;
-        ctx->ch_out_mbox.count = 0;
-    } else {
-        /* Anything else -- a halt from the dispatcher's unresolved-branch
-         * unwind, or a stop code outside the exit protocol -- is a fault. The
-         * thread still exits with 0, as it does on the fallback path, but the
-         * caller is told so it can report or raise an exception event. */
-        faulted = 1;
-    } }
+      if (status == SPU_STATUS_STOPPED_BY_STOP &&
+          (stop_code == 0x102u || stop_code == 0x101u)) {
+          const uint32_t mbox_n = ctx->ch_out_mbox.count;
+          if (mbox_n) {
+              const uint32_t mbox = ctx->ch_out_mbox.value;
+              if (stop_code == 0x102u) {
+                  exit_status = (int32_t)mbox;
+              } else {
+                  group_exit   = 1;
+                  group_status = (int32_t)mbox;
+              }
+              ctx->ch_out_mbox.count = 0;
+              faulted = 0;
+          }
+      }
+      /* Anything else -- a halt from the dispatcher's unresolved-branch
+       * unwind, or a stop code outside the exit protocol -- is a fault. The
+       * thread still exits with 0, as it does on the fallback path, but the
+       * caller is told so it can report or raise an exception event. */
+    }
 
     if (__builtin_expect((cfg & LIFTED_CFG_TRACE) != 0, 0))
         spu_lifted_log_stop(ctx, exit_status, group_exit, faulted);

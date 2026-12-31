@@ -358,9 +358,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
            sizeof(ctx) - ls_off - SPU_LS_SIZE);
     ctx.ls = ctx.ls_store;
     uint8_t* const ls = ctx.ls;
-    /* One first-4 gate for both capped logs below (layout + enter), taken
-     * here so io_used can skip its steady-state accumulation: it is only
-     * ever read by the layout log. */
+    /* One first-4 gate for both capped logs below (layout + enter). */
     static int s_first4;
     const int first4 = s_first4 < 4;
     if (first4) s_first4++;
@@ -409,7 +407,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
-    uint32_t io_cur = io_ls, io_used = 0;
+    uint32_t io_cur = io_ls;
     const uint8_t* dep = vm + dma_base;
     for (uint32_t i = 0; i < n_dma; i++, dep += 8) {
         uint64_t e   = rd_be64p(dep);
@@ -419,9 +417,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         /* io_ls is ALIGN1024(size_bin) with size_bin != 0, so it is never 0. */
         if (io_cur > SPU_LS_SIZE || sz > SPU_LS_SIZE - io_cur) break;
         memcpy(ls + io_cur, vm + eal, sz);
-        const uint32_t al = (sz + 15u) & ~15u;
-        io_cur  += al;
-        if (first4) io_used += al;
+        io_cur += (sz + 15u) & ~15u;
     }
 
     /* ---- context + descriptor, parked above the job's memory region ------
@@ -477,9 +473,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     uint32_t dump_cmd = 0;
     if (__builtin_expect(first4 || (cfg & (JOB_CFG_DESCDUMP | JOB_CFG_DUMP)) != 0, 0)) {
         if (first4)
-            job_log_layout(job_ea, ea_bin, size_bin, io_ls, size_io, n_dma, io_used,
-                           out_ls, size_out, s_ls, size_scr, stack_top, size_stk,
-                           n_cache, ctx_ls, desc_ls, dsz);
+            job_log_layout(job_ea, ea_bin, size_bin, io_ls, size_io, n_dma,
+                           io_cur - io_ls, out_ls, size_out, s_ls, size_scr,
+                           stack_top, size_stk, n_cache, ctx_ls, desc_ls, dsz);
         if ((cfg & JOB_CFG_DESCDUMP) != 0)
             job_dump_descriptor(job_ea, dsz, cfg);
         /* LBP job protocol probe (SPURS_JOB_DUMP): the game's one shared job

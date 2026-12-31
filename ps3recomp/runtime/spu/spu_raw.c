@@ -169,6 +169,13 @@ RAW_INLINE int raw_dbg_mbox(void)
     return raw_env_flag_once(&v, "SPU_DBG_MBOX");
 }
 
+/* File-scope cached counters: the hot paths test `!= 0` (resolved-disabled is
+ * exactly 0; -1 means "resolve once" or "enabled") with no lazy-init call in
+ * the hot function body, then tail-call a cold resolver+worker on first use
+ * or when the diagnostic is on. */
+static int s_mbox_chain_cap = -1;
+static int s_sigstat_n = -1;
+
 RAW_COLD int raw_mbox_chain_cap_slow(int* slot)
 {
     const char* e = getenv("SPU_MBOX_CHAIN");
@@ -179,9 +186,8 @@ RAW_COLD int raw_mbox_chain_cap_slow(int* slot)
 
 RAW_INLINE int raw_mbox_chain_cap(void)
 {
-    static int cap = -1;
-    int cur = __atomic_load_n(&cap, __ATOMIC_RELAXED);
-    if (__builtin_expect(cur < 0, 0)) return raw_mbox_chain_cap_slow(&cap);
+    int cur = __atomic_load_n(&s_mbox_chain_cap, __ATOMIC_RELAXED);
+    if (__builtin_expect(cur < 0, 0)) return raw_mbox_chain_cap_slow(&s_mbox_chain_cap);
     return cur;
 }
 
@@ -199,9 +205,8 @@ RAW_COLD int raw_sigstat_n_slow(int* slot)
 
 RAW_INLINE int raw_sigstat_n(void)
 {
-    static int n = -1;
-    int cur = __atomic_load_n(&n, __ATOMIC_RELAXED);
-    if (__builtin_expect(cur < 0, 0)) return raw_sigstat_n_slow(&n);
+    int cur = __atomic_load_n(&s_sigstat_n, __ATOMIC_RELAXED);
+    if (__builtin_expect(cur < 0, 0)) return raw_sigstat_n_slow(&s_sigstat_n);
     return cur;
 }
 
@@ -361,18 +366,20 @@ RAW_COLD void raw_trace_sigstat(raw_spu* s, int wh, uint32_t val)
 RAW_INLINE void publish_c_vm(raw_spu* s, spu_context* c, uint8_t* vm)
 {
     if (!c) return;
-    /* Snapshot the fields once: the guest-window stores may alias anything as
-     * far as the compiler knows, so a second c->ch_out_mbox.count read would
-     * reload it from memory. */
+    /* Snapshot the fields and window base once: the guest-window stores may
+     * alias anything as far as the compiler knows, so a second read of s->base
+     * or a channel field would reload it from memory. The mailbox word is
+     * assembled before the stores so the individual counts die early. */
     const uint32_t status = c->status;
     const uint32_t out_n  = c->ch_out_mbox.count;
     const uint32_t in_n   = c->ch_in_mbox.count;
     const uint32_t intr_n = c->ch_out_intr_mbox.count;
-    be32_store_p(vm, s->base + SPU_RAW_STATUS, status);
-    be32_store_p(vm, s->base + SPU_RAW_MBOX_STATUS,
-                 MBOX_STATUS(out_n, SPU_IN_MBOX_FREE(in_n), intr_n));
+    const uint32_t base   = s->base;
+    const uint32_t mbox   = MBOX_STATUS(out_n, SPU_IN_MBOX_FREE(in_n), intr_n);
+    be32_store_p(vm, base + SPU_RAW_STATUS, status);
+    be32_store_p(vm, base + SPU_RAW_MBOX_STATUS, mbox);
     if (out_n)
-        be32_store_p(vm, s->base + SPU_RAW_OUT_MBOX, c->ch_out_mbox.value);
+        be32_store_p(vm, base + SPU_RAW_OUT_MBOX, c->ch_out_mbox.value);
 }
 
 RAW_INLINE void publish_c(raw_spu* s, spu_context* c)
@@ -631,6 +638,56 @@ RAW_NOINLINE void raw_spu_start(raw_spu* s)
 /* ---------------------------------------------------------------------------
  * MMIO
  * -----------------------------------------------------------------------*/
+/* Split GET/PUT bodies: each keeps only the state it needs live across the
+ * memcpy (GET: spu, lsa, size, status; PUT: status), instead of one shared
+ * frame that held every DMA argument in callee-saved registers. */
+RAW_NOINLINE void raw_store_mfc_get(raw_spu* s, uint8_t* ls, const uint8_t* src,
+                                    uint32_t size, uint32_t lsa, uint8_t* status)
+{
+    memcpy(ls, src, size);
+    int r = 0;
+    while (r < s->get_runs && s->get_hi[r] != lsa) r++;
+    if (r < s->get_runs)   s->get_hi[r] += size;
+    else if (r < 8)      { s->get_lo[r] = lsa; s->get_hi[r] = lsa + size; s->get_runs++; }
+    be32_store_p(status, 0, 0);
+}
+
+RAW_NOINLINE void raw_store_mfc_put(uint8_t* dst, const uint8_t* ls, uint32_t size,
+                                    uint8_t* status)
+{
+    memcpy(dst, ls, size);
+    be32_store_p(status, 0, 0);
+}
+
+RAW_INLINE void raw_store_mfc_cmd_do(raw_spu* s, uint8_t* vm, uint32_t base,
+                                     uint32_t lsa, uint32_t dma_ea,
+                                     uint32_t size, uint32_t cmd)
+{
+    uint8_t* const ls = vm + base + lsa;
+    uint8_t* const status = vm + base + SPU_RAW_MFC_CLASS_CMD;
+    if (cmd & 0x40u)                                        /* GET: EA -> LS */
+        raw_store_mfc_get(s, ls, vm + dma_ea, size, lsa, status);
+    else if (cmd & 0x20u)                                   /* PUT: LS -> EA */
+        raw_store_mfc_put(vm + dma_ea, ls, size, status);
+    else
+        be32_store_p(status, 0, 0);                            /* CMDStatus: success */
+}
+
+/* Cold SPU_RAW_DBG path for proxy commands: resolves the flag once, traces
+ * when enabled, then runs the exact same body. Kept out of raw_store_mfc_cmd
+ * so the hot function has no lazy getenv() call or merged call/return shape
+ * that forces the DMA arguments into callee-saved registers. */
+RAW_COLD void raw_store_mfc_cmd_slow(raw_spu* s, uint8_t* vm, uint32_t base,
+                                     uint32_t lsa, uint32_t dma_ea,
+                                     uint32_t size, uint32_t cmd)
+{
+    int d = __atomic_load_n(&s_raw_dbg, __ATOMIC_RELAXED);
+    if (d < 0) d = raw_env_flag_slow(&s_raw_dbg, "SPU_RAW_DBG");
+    if (d != 0)
+        raw_trace_proxy_cmd((unsigned)(s - s_spu), cmd, lsa, dma_ea, size);
+    raw_store_mfc_cmd_do(s, vm, base, lsa, dma_ea, size, cmd);
+}
+
 RAW_NOINLINE void raw_store_mfc_cmd(raw_spu* s, uint32_t val)
 {
     /* MFC proxy command: the PPU DMAs to/from this SPU's local store. The
@@ -647,44 +704,83 @@ RAW_NOINLINE void raw_store_mfc_cmd(raw_spu* s, uint32_t val)
     uint32_t size = be32_load_p(vm, base + SPU_RAW_MFC_SIZE_TAG) >> 16;
     uint32_t cmd  = val & 0xFFFFu;
     if (lsa + size > SPU_LS_SIZE) size = SPU_LS_SIZE - lsa;
-    uint8_t* const ls = vm + base + lsa;
-    if (cmd & 0x40u) {                                      /* GET: EA -> LS */
-        memcpy(ls, vm + dma_ea, size);
-        int r = 0;
-        while (r < s->get_runs && s->get_hi[r] != lsa) r++;
-        if (r < s->get_runs)   s->get_hi[r] += size;
-        else if (r < 8)      { s->get_lo[r] = lsa; s->get_hi[r] = lsa + size; s->get_runs++; }
+    if (__builtin_expect(__atomic_load_n(&s_raw_dbg, __ATOMIC_RELAXED) != 0, 0)) {
+        raw_store_mfc_cmd_slow(s, vm, base, lsa, dma_ea, size, cmd);
+        return;
     }
-    else if (cmd & 0x20u) memcpy(vm + dma_ea, ls, size);    /* PUT: LS -> EA */
-    if (__builtin_expect(dbg() != 0, 0))
-        raw_trace_proxy_cmd((unsigned)(s - s_spu), cmd, lsa, dma_ea, size);
-    be32_store_p(vm, base + SPU_RAW_MFC_CLASS_CMD, 0);      /* CMDStatus: success */
+    raw_store_mfc_cmd_do(s, vm, base, lsa, dma_ea, size, cmd);
 }
 
-RAW_NOINLINE void raw_store_in_mbox(raw_spu* s, uint32_t val)
+RAW_NOINLINE void raw_store_in_mbox_woken(raw_spu* s, spu_context* c);
+
+/* Common mailbox write body; hot path is call-free when no SPU thread is
+ * parked on the wait CV (the usual case), so raw_store_in_mbox needs no frame. */
+RAW_INLINE void raw_store_in_mbox_impl(raw_spu* s, uint32_t val)
 {
     spu_context* const c = s->ctx;
     if (!c) return;
-    /* SPU_MBOX_CHAIN=<n>: the guest call chain behind the first n inbound
-     * mailbox writes, per SPU (cold diagnostic, outlined so its 1200-byte
-     * buffer stays off the MMIO dispatch frame). */
-    if (__builtin_expect(raw_mbox_chain_cap() != 0, 0))
-        raw_trace_mbox_chain(s, val);
     spu_channel_write(&c->ch_in_mbox, val);
+    if (__builtin_expect(__atomic_load_n(&c->ch_wait_cv, __ATOMIC_ACQUIRE) != NULL, 0)) {
+        /* Rare blocking-mode path: wake then publish (tail-called helper keeps
+         * the hot path free of a callee-saved frame). */
+        raw_store_in_mbox_woken(s, c);
+        return;
+    }
+    publish_c(s, c);
+}
+
+RAW_NOINLINE void raw_store_in_mbox_woken(raw_spu* s, spu_context* c)
+{
     spu_ch_wake(c);
     publish_c(s, c);
 }
 
-RAW_NOINLINE void raw_store_sig_notify(raw_spu* s, int i, uint32_t val)
+RAW_COLD void raw_store_in_mbox_slow(raw_spu* s, uint32_t val)
 {
-    /* SPU_SIGSTAT=<n>: every n signal writes, tally per SPU and last value
-     * written. Outlined cold; disabled case is a cached load+branch. */
-    if (__builtin_expect(raw_sigstat_n() != 0, 0))
-        raw_trace_sigstat(s, i, val);
+    int cap = __atomic_load_n(&s_mbox_chain_cap, __ATOMIC_RELAXED);
+    if (cap < 0) cap = raw_mbox_chain_cap_slow(&s_mbox_chain_cap);
+    if (cap != 0 && s->ctx) raw_trace_mbox_chain(s, val);
+    raw_store_in_mbox_impl(s, val);
+}
+
+RAW_NOINLINE void raw_store_in_mbox(raw_spu* s, uint32_t val)
+{
+    /* SPU_MBOX_CHAIN=<n>: the guest call chain behind the first n inbound
+     * mailbox writes, per SPU (cold diagnostic, outlined so its 1200-byte
+     * buffer stays off the MMIO dispatch frame). */
+    if (__builtin_expect(__atomic_load_n(&s_mbox_chain_cap, __ATOMIC_RELAXED) != 0, 0)) {
+        raw_store_in_mbox_slow(s, val);
+        return;
+    }
+    raw_store_in_mbox_impl(s, val);
+}
+
+RAW_INLINE void raw_store_sig_notify_impl(raw_spu* s, int i, uint32_t val)
+{
     spu_context* const c = s->ctx;
     if (!c) return;
     spu_channel_write(&c->ch_sig_notify[i], val);
-    spu_ch_wake(c);
+    if (__builtin_expect(__atomic_load_n(&c->ch_wait_cv, __ATOMIC_ACQUIRE) != NULL, 0))
+        spu_ch_wake(c);
+}
+
+RAW_COLD void raw_store_sig_notify_slow(raw_spu* s, int i, uint32_t val)
+{
+    int n = __atomic_load_n(&s_sigstat_n, __ATOMIC_RELAXED);
+    if (n < 0) n = raw_sigstat_n_slow(&s_sigstat_n);
+    /* SPU_SIGSTAT=<n>: every n signal writes, tally per SPU and last value
+     * written; enabled path stays entirely out of line. */
+    if (n != 0) raw_trace_sigstat(s, i, val);
+    raw_store_sig_notify_impl(s, i, val);
+}
+
+RAW_NOINLINE void raw_store_sig_notify(raw_spu* s, int i, uint32_t val)
+{
+    if (__builtin_expect(__atomic_load_n(&s_sigstat_n, __ATOMIC_RELAXED) != 0, 0)) {
+        raw_store_sig_notify_slow(s, i, val);
+        return;
+    }
+    raw_store_sig_notify_impl(s, i, val);
 }
 
 /* Dispatch a problem-state store. Takes the SPU index rather than a raw_spu*
@@ -746,6 +842,31 @@ void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
     raw_store_exec(n, off, val);
 }
 
+/* Cold debug tail for the OUT_MBOX read: resolves SPU_RAW_DBG once, traces
+ * when enabled, still stores the value and returns 1 (tail call keeps
+ * raw_reg_load_other call-free on the common path). */
+RAW_COLD int raw_reg_load_out_traced(raw_spu* s, uint32_t* out, uint32_t v)
+{
+    int d = __atomic_load_n(&s_raw_dbg, __ATOMIC_RELAXED);
+    if (d < 0) d = raw_env_flag_slow(&s_raw_dbg, "SPU_RAW_DBG");
+    if (d != 0) raw_trace_out_read((unsigned)(s - s_spu), v);
+    *out = v;
+    return 1;
+}
+
+/* OUT_MBOX read pops a channel and republishes the window, so it is kept
+ * separate from the plain register cases: QSTATUS/TAGSTATUS/STATUS stay a
+ * leaf with no callee-saved frame in either compiler. */
+RAW_NOINLINE int raw_reg_load_out_mbox(raw_spu* s, spu_context* c, uint32_t* out)
+{
+    uint32_t v = spu_channel_read(&c->ch_out_mbox);
+    publish_c(s, c);
+    if (__builtin_expect(__atomic_load_n(&s_raw_dbg, __ATOMIC_RELAXED) != 0, 0))
+        return raw_reg_load_out_traced(s, out, v);
+    *out = v;
+    return 1;
+}
+
 /* Out-of-line register cases: keeping QSTATUS/TAGSTATUS/STATUS/OUT_MBOX off
  * the mailbox-status poll frame leaves spu_raw_reg_load's hot path tiny. */
 RAW_NOINLINE int raw_reg_load_other(raw_spu* s, uint32_t off, uint32_t* out)
@@ -766,12 +887,7 @@ RAW_NOINLINE int raw_reg_load_other(raw_spu* s, uint32_t off, uint32_t* out)
     case SPU_RAW_OUT_MBOX: {
         spu_context* const c = __atomic_load_n(&s->ctx, __ATOMIC_ACQUIRE);
         if (__builtin_expect(!c, 0)) return 0;
-        uint32_t v = spu_channel_read(&c->ch_out_mbox);
-        publish_c(s, c);
-        if (__builtin_expect(dbg() != 0, 0))
-            raw_trace_out_read((unsigned)(s - s_spu), v);
-        *out = v;
-        return 1;
+        return raw_reg_load_out_mbox(s, c, out);
     }
     default:
         return 0;

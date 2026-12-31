@@ -49,27 +49,35 @@ SPU__XFK_INLINE __m128 spu__xfk_clamp_m(unsigned m, int i, __m128 v)
     return (((m & (1u << i)) != 0u) ? spu__xfk_clamp(v) : v);
 #endif
 }
+/* SSE2 has no extractps: broadcast a constant lane to lane 0 with one
+ * shufps + register move (the immediate folds at every call site). */
+#define SPU__XFK_LANE(v, i) \
+    _mm_cvtss_f32(_mm_shuffle_ps((v), (v), _MM_SHUFFLE((i), (i), (i), (i))))
+SPU__XFK_INLINE __m128 spu__xfk_pack4(float x0, float x1, float x2, float x3)
+{
+    const __m128 lo = _mm_unpacklo_ps(_mm_set_ss(x0), _mm_set_ss(x1));
+    const __m128 hi = _mm_unpacklo_ps(_mm_set_ss(x2), _mm_set_ss(x3));
+    return _mm_movelh_ps(lo, hi);
+}
 SPU__XFK_INLINE u128 spu__xfk_scalar_fma(u128 a, u128 b, u128 c, unsigned m, int neg_b, int neg_c)
 {
-    /* Store each clamped vector to its lane array once; the previous u128
-     * round-trip made the compiler shuf/spill lanes individually around the
-     * four fmaf calls. */
-    const __m128 va = spu__xfk_clamp_m(m, 0, spu__xfk_ld(a));
-    const __m128 vb = spu__xfk_clamp_m(m, 1, spu__xfk_ld(b));
-    const __m128 vc = spu__xfk_clamp_m(m, 2, spu__xfk_ld(c));
-    float fa[4], fb[4], fc[4], fr[4];
-    _mm_storeu_ps(fa, va);
-    _mm_storeu_ps(fb, vb);
-    _mm_storeu_ps(fc, vc);
-    for (int i = 0; i < 4; i++) {
-        const float y = neg_b ? -fb[i] : fb[i];
-        const float z = neg_c ? -fc[i] : fc[i];
-        fr[i] = fmaf(fa[i], y, z);
-    }
-    u128 r;
-    memcpy(&r, fr, sizeof r);
-    return r;
+    /* Scalar lanes, no stack arrays: the old float[4] buffers made GCC emit a
+     * stack-protector canary and a 4-iteration call loop around fmaf, and the
+     * u128 round-trip before that spilled each lane individually. Negating the
+     * clamped vector flips the sign bit once, matching unary minus per lane. */
+    __m128 va = spu__xfk_clamp_m(m, 0, spu__xfk_ld(a));
+    __m128 vb = spu__xfk_clamp_m(m, 1, spu__xfk_ld(b));
+    __m128 vc = spu__xfk_clamp_m(m, 2, spu__xfk_ld(c));
+    const __m128 sign = _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u));
+    if (neg_b) vb = _mm_xor_ps(vb, sign);
+    if (neg_c) vc = _mm_xor_ps(vc, sign);
+    const float r0 = fmaf(SPU__XFK_LANE(va, 0), SPU__XFK_LANE(vb, 0), SPU__XFK_LANE(vc, 0));
+    const float r1 = fmaf(SPU__XFK_LANE(va, 1), SPU__XFK_LANE(vb, 1), SPU__XFK_LANE(vc, 1));
+    const float r2 = fmaf(SPU__XFK_LANE(va, 2), SPU__XFK_LANE(vb, 2), SPU__XFK_LANE(vc, 2));
+    const float r3 = fmaf(SPU__XFK_LANE(va, 3), SPU__XFK_LANE(vb, 3), SPU__XFK_LANE(vc, 3));
+    return spu__xfk_st(spu__xfk_pack4(r0, r1, r2, r3));
 }
+#undef SPU__XFK_LANE
 #define spu_fma_k(a, b, c, m)  spu__xfk_scalar_fma((a), (b), (c), (m), 0, 0)
 #define spu_fms_k(a, b, c, m)  spu__xfk_scalar_fma((a), (b), (c), (m), 0, 1)
 #define spu_fnms_k(a, b, c, m) spu__xfk_scalar_fma((a), (b), (c), (m), 1, 0)

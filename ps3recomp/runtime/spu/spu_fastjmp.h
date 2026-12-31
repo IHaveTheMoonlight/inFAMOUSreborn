@@ -74,8 +74,10 @@ SPU_FJ_HIDDEN __attribute__((noreturn))      SPU_FJ_ABI void spu_fj_jump(spu_fjb
 #  define SPU_FJ_MOVX "movups"
 #endif
 /* Layout: 0 rbx, 8 rbp, 16 rdi, 24 rsi, 32 r12, 40 r13, 48 r14, 56 r15, 64 rsp-after-return,
- * 72 return rip, 80 mxcsr (4), 84 x87 cw (2), 96..255 xmm6..xmm15. */
-SPU_FJ_HIDDEN __attribute__((naked, aligned(16))) SPU_FJ_ABI int spu_fj_set(spu_fjbuf* b)
+ * 72 return rip, 80 mxcsr (4), 84 x87 cw (2), 96..255 xmm6..xmm15.
+ * Cache-line-align the two entry points: both sit on the per-policy-run halt/
+ * restart path and no longer share a fetch line with the previous function. */
+SPU_FJ_HIDDEN __attribute__((naked, aligned(64))) SPU_FJ_ABI int spu_fj_set(spu_fjbuf* b)
 {
     __asm__ volatile(
         "movq %rbx,   0(%rcx)\n\t"
@@ -106,7 +108,7 @@ SPU_FJ_HIDDEN __attribute__((naked, aligned(16))) SPU_FJ_ABI int spu_fj_set(spu_
         "ret\n\t");
 }
 
-SPU_FJ_HIDDEN __attribute__((naked, noreturn, aligned(16))) SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v)
+SPU_FJ_HIDDEN __attribute__((naked, noreturn, aligned(64))) SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v)
 {
     __asm__ volatile(
         /* Normalize 0 -> 1 without a branch: longjmp callers pass either the

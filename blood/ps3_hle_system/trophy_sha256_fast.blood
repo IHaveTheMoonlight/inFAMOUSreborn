@@ -29,20 +29,30 @@ priv const TRP_SHA256_K: [u32; 64] = [
     0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
 ]
 
+// Portable 256-bit byte swap for eight u32 lanes.
+@inline(always)
+@overflow(wrap)
+priv fn trp_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
+    let r = std.simd.u32x8.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
 // `w` is the caller-provided 64-word stack message schedule.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn trp_sha256_compress(
     mut h: [u32; 8],
     block: [u8],
     at: u64,
     mut w: [u32; 64],
 ) {
-    let i: u64 = 0u64
-    while i < 16u64 {
-        w[i] = std.bytes.load_u32_be(block, at + i * 4u64)
-        i += 1u64
-    }
+    let bmask = std.simd.u32x8.splat(0x00FF00FFu32)
+    let w0 = trp_bswap_u32x8(std.simd.u32x8.load(block, at), bmask)
+    let w1 = trp_bswap_u32x8(std.simd.u32x8.load(block, at + 32u64), bmask)
+    std.simd.u32x8.store_slice(w0, mut w, 0u64)
+    std.simd.u32x8.store_slice(w1, mut w, 8u64)
+    let i: u64 = 16u64
     while i < 64u64 {
         let x15 = w[i - 15u64]
         let s0 = std.u32.rotate_right(x15, 7u32)
@@ -131,6 +141,11 @@ pub fn native_sys_sha256_hash(data: [u8], len: u32, mut out_digest32: [u8]) -> i
     // Build the final padded block (or first of two when rem >= 56).
     let rem = n - pos
     let i: u64 = 0u64
+    while i + 32u64 <= rem {
+        let chunk = std.simd.u8x32.load_slice(data, pos + i)
+        std.simd.u8x32.store(chunk, mut tail, i)
+        i += 32u64
+    }
     while i < rem {
         tail[i] = data[pos + i]
         i += 1u64
@@ -138,11 +153,9 @@ pub fn native_sys_sha256_hash(data: [u8], len: u32, mut out_digest32: [u8]) -> i
     tail[rem] = 0x80u8
     if rem >= 56u64 {
         trp_sha256_compress(mut h, tail, 0u64, mut w)
-        let z: u64 = 0u64
-        while z < 64u64 {
-            tail[z] = 0u8
-            z += 1u64
-        }
+        let z8 = std.simd.u8x32.splat(0u8)
+        std.simd.u8x32.store(z8, mut tail, 0u64)
+        std.simd.u8x32.store(z8, mut tail, 32u64)
     }
 
     // Append the 64-bit big-endian bit length.
@@ -151,11 +164,9 @@ pub fn native_sys_sha256_hash(data: [u8], len: u32, mut out_digest32: [u8]) -> i
     trp_sha256_compress(mut h, tail, 0u64, mut w)
 
     // Emit the state as 32 big-endian bytes.
-    let k: u64 = 0u64
-    while k < 8u64 {
-        std.bytes.store_u32_be_slice(mut out_digest32, k * 4u64, h[k])
-        k += 1u64
-    }
+    let omask = std.simd.u32x8.splat(0x00FF00FFu32)
+    let digest = trp_bswap_u32x8(std.simd.u32x8.load_slice(h, 0u64), omask)
+    std.simd.u32x8.store(digest, mut out_digest32, 0u64)
     1i32
 }
 

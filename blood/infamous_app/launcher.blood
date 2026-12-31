@@ -805,6 +805,12 @@ priv fn ui_clear_progress(mut ui: InfamousUi) {
 // ---- Low-Level Conduit Alpha-Blending & Drawing Primitives ----
 
 @inline(always)
+@overflow(wrap)
+priv fn lc_div255_round(x: u32) -> u32 {
+    (x + 1u32 + (x >> 8u32)) >> 8u32
+}
+
+@inline(always)
 fn lc_blend_px_idx(mut fb: ps3_rsx_backend.SoftwareFramebuffer, idx: u64, argb: u32) {
     let a = (argb >> 24u32) & 0xFFu32
     if a == 0u32 { return }
@@ -822,9 +828,9 @@ fn lc_blend_px_idx(mut fb: ps3_rsx_backend.SoftwareFramebuffer, idx: u64, argb: 
     let dg = fb.color[idx + 1u64].to_u32()
     let db = fb.color[idx + 2u64].to_u32()
     let inv = 255u32 - a
-    fb.color[idx] = ((sr * a + dr * inv + 127u32) / 255u32).to_u8()
-    fb.color[idx + 1u64] = ((sg * a + dg * inv + 127u32) / 255u32).to_u8()
-    fb.color[idx + 2u64] = ((sb * a + db * inv + 127u32) / 255u32).to_u8()
+    fb.color[idx] = lc_div255_round(sr * a + dr * inv + 127u32).to_u8()
+    fb.color[idx + 1u64] = lc_div255_round(sg * a + dg * inv + 127u32).to_u8()
+    fb.color[idx + 2u64] = lc_div255_round(sb * a + db * inv + 127u32).to_u8()
     fb.color[idx + 3u64] = 255u8
 }
 
@@ -863,20 +869,72 @@ fn lc_fill_span_opaque(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1:
     let dst = fb.color.items.slice_mut(0u64, fb.color.len())
     let start: u64 = (y.to_u64() * fb.width.to_u64() + x0.to_u64()) * 4u64
     let nbytes: u64 = (x1 - x0).to_u64() * 4u64
-    let pat = std.simd.u8x16.from_array([
+    let pat = std.simd.u8x32.from_array([
+        r, g, b, 255u8, r, g, b, 255u8,
+        r, g, b, 255u8, r, g, b, 255u8,
         r, g, b, 255u8, r, g, b, 255u8,
         r, g, b, 255u8, r, g, b, 255u8,
     ])
     let i: u64 = 0u64
-    while i + 16u64 <= nbytes {
-        std.simd.u8x16.store(pat, mut dst, start + i)
-        i += 16u64
+    while i + 32u64 <= nbytes {
+        std.simd.u8x32.store(pat, mut dst, start + i)
+        i += 32u64
     }
     while i + 4u64 <= nbytes {
         dst[start + i] = r
         dst[start + i + 1u64] = g
         dst[start + i + 2u64] = b
         dst[start + i + 3u64] = 255u8
+        i += 4u64
+    }
+}
+
+// Constant-alpha span blend: packs eight [R,G,B,A] pixels per u32x8 lane
+// group and performs the exact /255 rounding with SWAR 16-bit lanes.
+@inline(always)
+@overflow(wrap)
+fn lc_blend_span_semi(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    x0: i32,
+    x1: i32,
+    y: i32,
+    argb: u32,
+) {
+    let a = (argb >> 24u32) & 0xFFu32
+    let inv = 255u32 - a
+    let sr = (argb >> 16u32) & 0xFFu32
+    let sg = (argb >> 8u32) & 0xFFu32
+    let sb = argb & 0xFFu32
+    let src_px = sr | (sg << 8u32) | (sb << 16u32)
+    let src8 = std.simd.u32x8.splat(src_px)
+    let a8 = std.simd.u32x8.splat(a)
+    let inv8 = std.simd.u32x8.splat(inv)
+    let mask_ev = std.simd.u32x8.splat(0x00FF00FFu32)
+    let ones = std.simd.u32x8.splat(0x00010001u32)
+    let r127 = std.simd.u32x8.splat(0x007F007Fu32)
+    let alpha_ff = std.simd.u32x8.splat(0xFF000000u32)
+    let dst = fb.color.items.slice_mut(0u64, fb.color.len())
+    let base = (y.to_u64() * fb.width.to_u64() + x0.to_u64()) * 4u64
+    let nbytes = (x1 - x0).to_u64() * 4u64
+    let i: u64 = 0u64
+    while i + 32u64 <= nbytes {
+        let dv = std.simd.u32x8.load(dst, base + i)
+        let ev_t = (src8 & mask_ev) * a8 + (dv & mask_ev) * inv8 + r127
+        let ev_q = ((ev_t + ones + ((ev_t >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t = ((src8 >> 8u32) & mask_ev) * a8 + ((dv >> 8u32) & mask_ev) * inv8 + r127
+        let od_q = ((od_t + ones + ((od_t >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q | (od_q << 8u32) | alpha_ff, mut dst, base + i)
+        i += 32u64
+    }
+    while i + 4u64 <= nbytes {
+        let off = base + i
+        let dr = dst[off].to_u32()
+        let dg = dst[off + 1u64].to_u32()
+        let db = dst[off + 2u64].to_u32()
+        dst[off] = lc_div255_round(sr * a + dr * inv + 127u32).to_u8()
+        dst[off + 1u64] = lc_div255_round(sg * a + dg * inv + 127u32).to_u8()
+        dst[off + 2u64] = lc_div255_round(sb * a + db * inv + 127u32).to_u8()
+        dst[off + 3u64] = 255u8
         i += 4u64
     }
 }
@@ -889,15 +947,10 @@ fn lc_fill_span(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i32, y
         lc_fill_span_opaque(mut fb, x0, x1, y, argb)
         return
     }
-    let idx = (y.to_u64() * fb.width.to_u64() + x0.to_u64()) * 4u64
-    let px = x0
-    while px < x1 {
-        lc_blend_px_idx(mut fb, idx, argb)
-        idx = idx + 4u64
-        px += 1i32
-    }
+    lc_blend_span_semi(mut fb, x0, x1, y, argb)
 }
 
+@inline
 fn lc_fill_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, argb: u32) {
     if w <= 0i32 || h <= 0i32 { return }
     let a = (argb >> 24u32) & 0xFFu32
@@ -915,17 +968,9 @@ fn lc_fill_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: 
         }
         return
     }
-    let row_step = fb.width.to_u64() * 4u64
-    let row_base = (y0.to_u64() * fb.width.to_u64() + x0.to_u64()) * 4u64
     let py = y0
     while py < y1 {
-        let idx = row_base + ((py - y0).to_u64() * row_step)
-        let px = x0
-        while px < x1 {
-            lc_blend_px_idx(mut fb, idx, argb)
-            idx = idx + 4u64
-            px += 1i32
-        }
+        lc_blend_span_semi(mut fb, x0, x1, py, argb)
         py += 1i32
     }
 }
@@ -1263,6 +1308,7 @@ fn lc_blit_rgba_bilinear(
     let sy_q = y_num0 / dh_i
     let sy_rem = y_num0 % dh_i
     let use_alpha_direct = alpha_scale >= 255u32
+    let fb_u64_w = fb.width.to_u64()
     let py = y0
     while py < y1 {
         let sy_fp = sy_q
@@ -1275,6 +1321,7 @@ fn lc_blit_rgba_bilinear(
         let sx_q = sx_q0
         let sx_rem = sx_rem0
         let px = x0
+        let fb_idx = (py.to_u64() * fb_u64_w + x0.to_u64()) * 4u64
         while px < x1 {
             let sx_fp = sx_q
             let sx0 = std.num.clamp((sx_fp >> 8i64).to_i32(), 0i32, sw - 1i32)
@@ -1300,10 +1347,11 @@ fn lc_blit_rgba_bilinear(
                     let r = (rgba[o00 + 0u64].to_u32() * w00 + rgba[o10 + 0u64].to_u32() * w10 + rgba[o01 + 0u64].to_u32() * w01 + rgba[o11 + 0u64].to_u32() * w11 + 32768u32) >> 16u32
                     let g = (rgba[o00 + 1u64].to_u32() * w00 + rgba[o10 + 1u64].to_u32() * w10 + rgba[o01 + 1u64].to_u32() * w01 + rgba[o11 + 1u64].to_u32() * w11 + 32768u32) >> 16u32
                     let b = (rgba[o00 + 2u64].to_u32() * w00 + rgba[o10 + 2u64].to_u32() * w10 + rgba[o01 + 2u64].to_u32() * w01 + rgba[o11 + 2u64].to_u32() * w11 + 32768u32) >> 16u32
-                    lc_blend_px(mut fb, px, py, (a << 24u32) | (r << 16u32) | (g << 8u32) | b)
+                    lc_blend_px_idx(mut fb, fb_idx, (a << 24u32) | (r << 16u32) | (g << 8u32) | b)
                 }
             }
             px += 1i32
+            fb_idx = fb_idx + 4u64
             sx_q = sx_q + x_dq
             sx_rem = sx_rem + x_dr
             if sx_rem >= dw_i {
@@ -1352,8 +1400,10 @@ priv fn bake_pic1_backdrop(src: RgbaImage, tw: i32, th: i32) -> Vec<u8> {
     let sw = src.width.to_i32()
     let sh = src.height.to_i32()
     let px = src.pixels.view_of()
-    let out = Vec.with_capacity<u8>((tw * th * 4i32).to_u64())
-    if sw <= 0i32 || sh <= 0i32 || tw <= 0i32 || th <= 0i32 { return out }
+    if sw <= 0i32 || sh <= 0i32 || tw <= 0i32 || th <= 0i32 { return Vec.zeroed_u8(0u64) }
+    let total = (tw * th * 4i32).to_u64()
+    let out = Vec.zeroed_u8(total)
+    let out_v = out.items.slice_mut(0u64, total)
 
     // Cover-crop: maintain aspect ratio, filling both width and height
     let scaled_w_by_h = (sw * th) / std.num.max(1i32, sh)
@@ -1383,6 +1433,7 @@ priv fn bake_pic1_backdrop(src: RgbaImage, tw: i32, th: i32) -> Vec<u8> {
     let sy_rem = y_num0 % uh_i
 
     let y = 0i32
+    let out_i: u64 = 0u64
     while y < th {
         let sy_fp = sy_q
         let sy0 = std.num.clamp((sy_fp >> 8i64).to_i32(), 0i32, sh - 1i32)
@@ -1414,10 +1465,11 @@ priv fn bake_pic1_backdrop(src: RgbaImage, tw: i32, th: i32) -> Vec<u8> {
             let rr = std.num.min(255u32, (r * 96u32) / 100u32)
             let gg = std.num.min(255u32, (g * 97u32) / 100u32 + 2u32)
             let bb = std.num.min(255u32, (b * 102u32) / 100u32 + 6u32)
-            out.push(rr.to_u8())
-            out.push(gg.to_u8())
-            out.push(bb.to_u8())
-            out.push(255u8)
+            out_v[out_i] = rr.to_u8()
+            out_v[out_i + 1u64] = gg.to_u8()
+            out_v[out_i + 2u64] = bb.to_u8()
+            out_v[out_i + 3u64] = 255u8
+            out_i += 4u64
             x += 1i32
             sx_q = sx_q + x_dq
             sx_rem = sx_rem + x_dr
@@ -1494,10 +1546,17 @@ fn lc_draw_backdrop(mut fb: ps3_rsx_backend.SoftwareFramebuffer, lay: LauncherLa
         let src = assets.backdrop.view_of()
         let dst = fb.color.items.slice_mut(0u64, n)
         let i: u64 = 0u64
-        while i + 16u64 <= n {
-            let v = std.simd.u8x16.load(src, i)
-            std.simd.u8x16.store(v, mut dst, i)
-            i += 16u64
+        while i + 64u64 <= n {
+            let v0 = std.simd.u8x32.load(src, i)
+            let v1 = std.simd.u8x32.load(src, i + 32u64)
+            std.simd.u8x32.store(v0, mut dst, i)
+            std.simd.u8x32.store(v1, mut dst, i + 32u64)
+            i += 64u64
+        }
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load(src, i)
+            std.simd.u8x32.store(v, mut dst, i)
+            i += 32u64
         }
         while i < n {
             dst[i] = src[i]

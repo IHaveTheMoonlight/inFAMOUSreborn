@@ -232,6 +232,12 @@ priv fn sd_slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
     let n = a.len()
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let av = std.simd.u8x32.load_slice(a, i)
+        let bv = std.simd.u8x32.load_slice(b, i)
+        if std.simd.boolx32.bitmask(av != bv) != 0u32 { return false }
+        i = i + 32u64
+    }
     while i + 16u64 <= n {
         let av = std.simd.u8x16.load_slice(a, i)
         let bv = std.simd.u8x16.load_slice(b, i)
@@ -248,13 +254,23 @@ priv fn sd_slice_eq(a: [u8], b: [u8]) -> bool {
 @inline(always)
 @overflow(wrap)
 priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
-    let lf_v = std.simd.u8x16.splat(10u8)
-    let cr_v = std.simd.u8x16.splat(13u8)
+    let lf_v = std.simd.u8x32.splat(10u8)
+    let cr_v = std.simd.u8x32.splat(13u8)
+    let lf16 = std.simd.u8x16.splat(10u8)
+    let cr16 = std.simd.u8x16.splat(13u8)
     let n = data.len()
     let i = start
-    while i + 16u64 <= n {
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(data, i)
+        let mask = std.simd.boolx32.bitmask(v == lf_v) | std.simd.boolx32.bitmask(v == cr_v)
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i = i + 32u64
+    }
+    if i + 16u64 <= n {
         let v = std.simd.u8x16.load_slice(data, i)
-        let mask = std.simd.boolx16.bitmask(v == lf_v) | std.simd.boolx16.bitmask(v == cr_v)
+        let mask = std.simd.boolx16.bitmask(v == lf16) | std.simd.boolx16.bitmask(v == cr16)
         if mask != 0u32 {
             return i + std.u32.trailing_zeros(mask).to_u64()
         }
@@ -614,8 +630,8 @@ pub fn CellSaveDataRuntime.file_op(
             } else {
                 0u64
             }
-            for i in 0u64..overlap {
-                buf.set(offset + i, data[i])
+            if overlap > 0u64 {
+                buf.copy_from_slice(offset, data, 0u64, overlap)
             }
             if write_len > overlap {
                 buf.push_bytes(data[overlap..write_len])
@@ -653,8 +669,8 @@ pub fn CellSaveDataRuntime.file_op(
             } else {
                 0u64
             }
-            for i in 0u64..overlap {
-                buf.set(offset + i, data[i])
+            if overlap > 0u64 {
+                buf.copy_from_slice(offset, data, 0u64, overlap)
             }
             if write_len > overlap {
                 buf.push_bytes(data[overlap..write_len])

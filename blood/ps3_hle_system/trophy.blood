@@ -61,12 +61,8 @@ pub struct TrophyContext {
 }
 
 priv fn TrophyContext.empty() -> TrophyContext {
-    let unlocked = Vec.with_capacity<bool>(SCE_NP_TROPHY_MAX_NUM_TROPHIES)
-    let unlock_time = Vec.with_capacity<u64>(SCE_NP_TROPHY_MAX_NUM_TROPHIES)
-    for _i in 0u64..SCE_NP_TROPHY_MAX_NUM_TROPHIES {
-        unlocked.push(false)
-        unlock_time.push(0u64)
-    }
+    let unlocked = Vec.filled<bool>(SCE_NP_TROPHY_MAX_NUM_TROPHIES, false)
+    let unlock_time = Vec.filled<u64>(SCE_NP_TROPHY_MAX_NUM_TROPHIES, 0u64)
     TrophyContext {
         in_use: false,
         registered: false,
@@ -119,11 +115,20 @@ priv fn trophy_encode_json(ctx: TrophyContext) -> Vec<u8> {
 @inline(always)
 @overflow(wrap)
 priv fn trophy_find_byte_range(data: [u8], start: u64, end: u64, needle: u8) -> i64 {
-    let needle_v = std.simd.u8x16.splat(needle)
+    let needle_v = std.simd.u8x32.splat(needle)
+    let needle16 = std.simd.u8x16.splat(needle)
     let i = start
-    while i + 16u64 <= end {
+    while i + 32u64 <= end {
+        let v = std.simd.u8x32.load_slice(data, i)
+        let mask = std.simd.boolx32.bitmask(v == needle_v)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_i64()
+        }
+        i = i + 32u64
+    }
+    if i + 16u64 <= end {
         let v = std.simd.u8x16.load_slice(data, i)
-        let mask = std.simd.boolx16.bitmask(v == needle_v)
+        let mask = std.simd.boolx16.bitmask(v == needle16)
         if mask != 0u32 {
             return (i + std.u32.trailing_zeros(mask).to_u64()).to_i64()
         }
@@ -142,6 +147,12 @@ priv fn trophy_slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
     let n = a.len()
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let av = std.simd.u8x32.load_slice(a, i)
+        let bv = std.simd.u8x32.load_slice(b, i)
+        if std.simd.boolx32.bitmask(av != bv) != 0u32 { return false }
+        i = i + 32u64
+    }
     while i + 16u64 <= n {
         let av = std.simd.u8x16.load_slice(a, i)
         let bv = std.simd.u8x16.load_slice(b, i)

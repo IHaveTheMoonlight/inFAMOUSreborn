@@ -233,10 +233,7 @@ pub struct CellSysmoduleRuntime {
 
 pub fn CellSysmoduleRuntime.new() -> CellSysmoduleRuntime {
     let total = CELL_SYSMODULE_MAX_ID * 2u64
-    let loaded = Vec.with_capacity<bool>(total)
-    for _i in 0u64..total {
-        loaded.push(false)
-    }
+    let loaded = Vec.filled<bool>(total, false)
     CellSysmoduleRuntime {
         initialized: false,
         strict_duplicate: false,
@@ -256,9 +253,8 @@ pub fn CellSysmoduleRuntime.finalize(mut rt: CellSysmoduleRuntime) -> i32 {
 }
 
 pub fn CellSysmoduleRuntime.reset(mut rt: CellSysmoduleRuntime) {
-    for i in 0u64..rt.loaded.len() {
-        rt.loaded[i] = false
-    }
+    let n = rt.loaded.len()
+    std.slice.fill(mut rt.loaded.items.slice_mut(0u64, n), false)
     rt.initialized = false
 }
 

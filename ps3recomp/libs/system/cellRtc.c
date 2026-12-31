@@ -243,7 +243,7 @@ static void rtc_civil_from_unix_utc(s64 unix_sec, u32 usec,
     dt->microsecond = usec;
 }
 
-static RTC_NOINLINE RTC_COLD s64 rtc_unix_from_civil_utc_slow(const CellRtcDateTime* dt)
+static RTC_NOINLINE RTC_COLD RTC_NOSTACKPROTECTOR s64 rtc_unix_from_civil_utc_slow(const CellRtcDateTime* dt)
 {
     struct tm t = datetime_to_tm(dt);
 #ifdef _WIN32
@@ -267,7 +267,9 @@ static s64 rtc_unix_from_civil_utc(const CellRtcDateTime* dt)
             max_d = 29u;
         if (RTC_LIKELY(d <= max_d)) {
             y -= (mo <= 2u);
-            s64 era  = (y >= 0 ? y : y - 399) / 400;
+            s64 era;
+            if (RTC_LIKELY(y >= 0)) era = (s64)((u64)y / 400u);
+            else                    era = (y - 399) / 400;
             u32 yoe  = (u32)(y - era * 400);
             u32 doy  = (153u * (mo > 2u ? mo - 3u : mo + 9u) + 2u) / 5u + d - 1u;
             u32 doe  = yoe * 365u + yoe / 4u - yoe / 100u + doy;
@@ -283,7 +285,7 @@ static s64 rtc_unix_from_civil_utc(const CellRtcDateTime* dt)
  * align on minute boundaries; eliminates 2x mktime + gmtime_r + localtime_r). */
 static RTC_ALIGN64 uint64_t s_tz_offset_cache = 0;
 
-static RTC_NOINLINE RTC_COLD s64 rtc_local_utc_offset_slow(s64 now_sec, uint64_t key)
+static RTC_NOINLINE RTC_COLD RTC_NOSTACKPROTECTOR s64 rtc_local_utc_offset_slow(s64 now_sec, uint64_t key)
 {
     time_t now = (time_t)now_sec;
     struct tm local_tm;
@@ -401,6 +403,16 @@ static inline void rtc_tick_add(CellRtcTick* pOut, const CellRtcTick* pIn, u64 d
     }
     rtc_tick_write(pOut, rtc_tick_read(pIn) + delta);
 }
+static RTC_NOINLINE RTC_COLD void rtc_dt_write_split(u32 ea, const CellRtcDateTime* v)
+{
+    const uint32_t w0 = ((uint32_t)v->year   << 16) | (uint32_t)v->month;
+    const uint32_t w1 = ((uint32_t)v->day    << 16) | (uint32_t)v->hour;
+    const uint32_t w2 = ((uint32_t)v->minute << 16) | (uint32_t)v->second;
+    vm_write32(ea + 0,  w0);
+    vm_write32(ea + 4,  w1);
+    vm_write32(ea + 8,  w2);
+    vm_write32(ea + 12, v->microsecond);
+}
 static void rtc_dt_write(CellRtcDateTime* p, const CellRtcDateTime* v)
 {
     if (rtc_is_guest(p)) {
@@ -416,13 +428,7 @@ static void rtc_dt_write(CellRtcDateTime* p, const CellRtcDateTime* v)
             vm_write64(ea + 0, q0);
             vm_write64(ea + 8, q1);
         } else {
-            const uint32_t w0 = ((uint32_t)v->year   << 16) | (uint32_t)v->month;
-            const uint32_t w1 = ((uint32_t)v->day    << 16) | (uint32_t)v->hour;
-            const uint32_t w2 = ((uint32_t)v->minute << 16) | (uint32_t)v->second;
-            vm_write32(ea + 0,  w0);
-            vm_write32(ea + 4,  w1);
-            vm_write32(ea + 8,  w2);
-            vm_write32(ea + 12, v->microsecond);
+            rtc_dt_write_split(ea, v);
         }
     } else {
         *p = *v;

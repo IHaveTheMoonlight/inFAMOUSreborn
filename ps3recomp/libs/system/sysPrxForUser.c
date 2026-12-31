@@ -47,6 +47,23 @@
 #endif
 #endif
 
+/* Keep ps3_log_verbose's lazy getenv/isatty init out of every hot entry point.
+ * The header's function-local cache is still used, but only through this one
+ * cold initializer instead of being re-inlined at each call site. */
+static int32_t s_hle_verbose = -1;
+static HLE_SYS_NOINLINE HLE_SYS_COLD int hle_verbose_init(void)
+{
+    int v = ps3_log_verbose();
+    __atomic_store_n(&s_hle_verbose, v, __ATOMIC_RELAXED);
+    return v;
+}
+static inline int hle_verbose(void)
+{
+    int32_t v = __atomic_load_n(&s_hle_verbose, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) return hle_verbose_init();
+    return v;
+}
+
 /* ---------------------------------------------------------------------------
  * Internal: Lightweight mutex table
  * -----------------------------------------------------------------------*/
@@ -377,29 +394,24 @@ extern unsigned char g_rsx_watch_pg[];
 extern void rsx_watch_on_write(uint32_t, uint32_t);
 
 static int s_hle_dep_on = -1;
+static HLE_SYS_NOINLINE HLE_SYS_COLD int hle_dep_trace_init(void)
+{
+    int v = dep_trace_on();
+    __atomic_store_n(&s_hle_dep_on, v, __ATOMIC_RELAXED);
+    return v;
+}
 static inline int hle_dep_trace_on(void)
 {
     int v = __atomic_load_n(&s_hle_dep_on, __ATOMIC_RELAXED);
-    if (__builtin_expect(v < 0, 0)) {
-        v = dep_trace_on();
-        __atomic_store_n(&s_hle_dep_on, v, __ATOMIC_RELAXED);
-    }
+    if (__builtin_expect(v < 0, 0)) return hle_dep_trace_init();
     return v;
 }
 
-static inline int hle_span_any_reserved(uint32_t ea, uint32_t size)
+/* Multi-byte bitmap scans stay out of the copy/memset fast path so the common
+ * one-byte (8-line / 1 KiB) case needs no extra callee-saved registers. */
+static HLE_SYS_NOINLINE HLE_SYS_COLD int hle_span_reserved_wide(uint32_t b0, uint32_t b1,
+                                                               uint32_t l0, uint32_t l1)
 {
-    if (__builtin_expect(!s_coh_armed, 0)) return 0;
-    uint32_t l0 = ea >> 7;
-    uint64_t end_ea = (uint64_t)ea + size - 1u;
-    uint32_t l1 = (end_ea < 0x100000000ULL) ? (uint32_t)(end_ea >> 7) : ((1u << 25) - 1u);
-    uint32_t b0 = l0 >> 3, b1 = l1 >> 3;
-    if (__builtin_expect(b0 == b1, 1)) {
-        uint8_t byte = s_coh_bitmap[b0];
-        if (!byte) return 0;
-        uint32_t mask = ((1u << (l1 - l0 + 1u)) - 1u) << (l0 & 7u);
-        return (byte & mask) != 0;
-    }
     if (s_coh_bitmap[b0] & (0xFFu << (l0 & 7u))) return 1;
     uint32_t b = b0 + 1u;
     while (b + 8u <= b1) {
@@ -415,17 +427,27 @@ static inline int hle_span_any_reserved(uint32_t ea, uint32_t size)
     return 0;
 }
 
-/* Strictly post-store RSX page-watch hook with Dekker StoreLoad fence. */
-static inline void hle_rsx_watch_span(uint32_t ea, uint32_t size)
+static inline int hle_span_any_reserved(uint32_t ea, uint32_t size)
 {
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    const u32 p0 = ea >> 12;
-    const u32 p1_raw = (u32)(((u64)ea + size - 1u) >> 12);
-    if (__builtin_expect(p0 == p1_raw, 1)) {
-        if (__builtin_expect(g_rsx_watch_pg[p0] == 1u, 0))
-            rsx_watch_on_write(ea, size);
-        return;
+    if (__builtin_expect(!s_coh_armed, 0)) return 0;
+    uint32_t l0 = ea >> 7;
+    uint64_t end_ea = (uint64_t)ea + size - 1u;
+    uint32_t l1 = (end_ea < 0x100000000ULL) ? (uint32_t)(end_ea >> 7) : ((1u << 25) - 1u);
+    uint32_t b0 = l0 >> 3, b1 = l1 >> 3;
+    if (__builtin_expect(b0 == b1, 1)) {
+        uint8_t byte = s_coh_bitmap[b0];
+        if (!byte) return 0;
+        uint32_t mask = ((1u << (l1 - l0 + 1u)) - 1u) << (l0 & 7u);
+        return (byte & mask) != 0;
     }
+    return hle_span_reserved_wide(b0, b1, l0, l1);
+}
+
+/* Wide (multi-page) scan is cold: small copies usually stay within one 4 KiB
+ * page, where the single byte test below is the whole hook. */
+static HLE_SYS_NOINLINE HLE_SYS_COLD void hle_rsx_watch_span_wide(uint32_t ea, uint32_t size,
+                                                                 uint32_t p0, uint32_t p1_raw)
+{
     const u32 p_lim = (1u << 20);
     if (p0 >= p_lim) return;
     const u32 p_hi = (p1_raw < p_lim) ? p1_raw : (p_lim - 1u);
@@ -446,6 +468,20 @@ static inline void hle_rsx_watch_span(uint32_t ea, uint32_t size)
             return;
         }
     }
+}
+
+/* Strictly post-store RSX page-watch hook with Dekker StoreLoad fence. */
+static inline void hle_rsx_watch_span(uint32_t ea, uint32_t size)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const u32 p0 = ea >> 12;
+    const u32 p1_raw = (u32)(((u64)ea + size - 1u) >> 12);
+    if (__builtin_expect(p0 == p1_raw, 1)) {
+        if (__builtin_expect(g_rsx_watch_pg[p0] == 1u, 0))
+            rsx_watch_on_write(ea, size);
+        return;
+    }
+    hle_rsx_watch_span_wide(ea, size, p0, p1_raw);
 }
 
 /* Overlap-safe inline copy for small sizes (all loads complete before any store). */
@@ -805,12 +841,12 @@ s32 sys_lwmutex_lock(sys_lwmutex_t_hle* lwmutex, u64 timeout)
 
 #ifdef _WIN32
     if (!TryEnterCriticalSection(&m->cs)) {
-        if (__builtin_expect(ps3_log_verbose(), 0)) {
+        if (__builtin_expect(hle_verbose(), 0)) {
             fprintf(stderr, "[LWMTX] tid %lu BLOCKING on lwmutex slot %u (guest 0x%08X)\n",
                     GetCurrentThreadId(), slot, YZ_GUEST_ADDR(lwmutex));
         }
         EnterCriticalSection(&m->cs);
-        if (__builtin_expect(ps3_log_verbose(), 0)) {
+        if (__builtin_expect(hle_verbose(), 0)) {
             fprintf(stderr, "[LWMTX] tid %lu acquired slot %u\n", GetCurrentThreadId(), slot);
         }
     }
@@ -875,14 +911,14 @@ s32 sys_lwmutex_unlock(sys_lwmutex_t_hle* lwmutex)
 s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
 {
     YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
-    if (__builtin_expect(ps3_log_verbose(), 0))
+    if (__builtin_expect(hle_verbose(), 0))
         lwmutex_destroy_log_entry(lwmutex);
 
     if (!lwmutex) return CELL_EFAULT;
 
     u32 slot = lwmutex->sleep_queue - 1;
     if (slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use) {
-        if (__builtin_expect(ps3_log_verbose(), 0))
+        if (__builtin_expect(hle_verbose(), 0))
             lwmutex_destroy_log("ESRCH");
         return CELL_ESRCH;   /* already destroyed / never created */
     }
@@ -892,7 +928,7 @@ s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
      * from: the EBUSY keeps the lock (and the heap) alive. */
 #ifdef _WIN32
     if (!TryEnterCriticalSection(&s_lwmutex[slot].cs)) {
-        if (__builtin_expect(ps3_log_verbose(), 0))
+        if (__builtin_expect(hle_verbose(), 0))
             lwmutex_destroy_log("EBUSY");
         return CELL_EBUSY;
     }
@@ -907,7 +943,7 @@ s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
     s_lwmutex[slot].in_use = 0;
 
     memset(lwmutex, 0, sizeof(*lwmutex));
-    if (__builtin_expect(ps3_log_verbose(), 0))
+    if (__builtin_expect(hle_verbose(), 0))
         lwmutex_destroy_log("OK");
     return CELL_OK;
 }
@@ -938,7 +974,7 @@ s32 sys_lwcond_create(sys_lwcond_t_hle* lwcond, sys_lwmutex_t_hle* lwmutex,
     YZ_XLAT(lwcond, sys_lwcond_t_hle*);
     YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
     YZ_XLAT(attr, const sys_lwcond_attribute_t*);
-    if (__builtin_expect(ps3_log_verbose(), 0))
+    if (__builtin_expect(hle_verbose(), 0))
         lwcond_create_log(attr ? attr->name : "???");
 
     if (!lwcond || !lwmutex)
@@ -1006,7 +1042,7 @@ s32 sys_lwcond_signal_all(sys_lwcond_t_hle* lwcond)
 HLE_SYS_NOSTACKPROTECTOR s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeout)
 {
     YZ_XLAT(lwcond, sys_lwcond_t_hle*);
-    if (__builtin_expect(ps3_log_verbose(), 0))
+    if (__builtin_expect(hle_verbose(), 0))
         lwcond_wait_log(timeout);
     if (!lwcond) return CELL_EFAULT;
 
@@ -1058,7 +1094,7 @@ HLE_SYS_NOSTACKPROTECTOR s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeo
 s32 sys_lwcond_destroy(sys_lwcond_t_hle* lwcond)
 {
     YZ_XLAT(lwcond, sys_lwcond_t_hle*);
-    if (__builtin_expect(ps3_log_verbose(), 0))
+    if (__builtin_expect(hle_verbose(), 0))
         lwcond_destroy_log();
 
     if (!lwcond) return CELL_EFAULT;
@@ -1081,7 +1117,7 @@ s32 sys_lwcond_destroy(sys_lwcond_t_hle* lwcond)
 
 static HLE_SYS_NOINLINE HLE_SYS_COLD void heap_create_log(u32 size)
 {
-    if (ps3_log_verbose())
+    if (hle_verbose())
         printf("[sysPrxForUser] sys_heap_create_heap(size=%u)\n", size);
 }
 
@@ -1108,7 +1144,7 @@ s32 sys_heap_create_heap(sys_heap_t* heap, u32 start_addr, u32 size,
 
 static HLE_SYS_NOINLINE HLE_SYS_COLD void heap_destroy_log(u32 heap)
 {
-    if (ps3_log_verbose())
+    if (hle_verbose())
         printf("[sysPrxForUser] sys_heap_destroy_heap(id=%u)\n", heap);
 }
 

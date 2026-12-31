@@ -17,6 +17,7 @@
 extern void vm_write8(uint64_t addr, uint8_t v);
 extern void vm_write16(uint64_t addr, uint16_t v);
 extern void vm_write32(uint64_t addr, uint32_t v);
+extern void vm_write64(uint64_t addr, uint64_t v);
 extern uint8_t* vm_base;
 
 /* ---------------------------------------------------------------------------
@@ -34,6 +35,7 @@ static SRWLOCK s_completion_lock = SRWLOCK_INIT;
 #define SYSUTIL_ALIGN64 __declspec(align(64))
 #define SYSUTIL_NOINLINE __declspec(noinline)
 #define SYSUTIL_COLD
+#define SYSUTIL_NOSTACKPROTECTOR
 #define SYSUTIL_LIKELY(x)   (x)
 #define SYSUTIL_UNLIKELY(x) (x)
 static __forceinline int32_t sysutil_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
@@ -61,6 +63,14 @@ static pthread_mutex_t s_completion_lock = PTHREAD_MUTEX_INITIALIZER;
 #define SYSUTIL_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #define SYSUTIL_FETCH_OR32(p,v)  __atomic_fetch_or((p), (v), __ATOMIC_RELEASE)
 #define SYSUTIL_FETCH_AND32(p,v) __atomic_fetch_and((p), (v), __ATOMIC_ACQ_REL)
+#  if defined(__has_attribute)
+#    if __has_attribute(no_stack_protector)
+#      define SYSUTIL_NOSTACKPROTECTOR __attribute__((no_stack_protector))
+#    endif
+#  endif
+#  ifndef SYSUTIL_NOSTACKPROTECTOR
+#    define SYSUTIL_NOSTACKPROTECTOR
+#  endif
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -382,7 +392,7 @@ static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_log_lang(s32 resolved, const c
 }
 
 static int32_t s_sysutil_lang = -1;
-static SYSUTIL_NOINLINE SYSUTIL_COLD s32 sysutil_lang_resolve(void)
+static SYSUTIL_NOINLINE SYSUTIL_COLD SYSUTIL_NOSTACKPROTECTOR s32 sysutil_lang_resolve(void)
 {
     static const struct { const char* n; s32 v; } k[] = {
         { "japanese", 0 }, { "english", 1 }, { "english_us", 1 }, { "french", 2 }, { "spanish", 3 }, { "german", 4 },
@@ -491,9 +501,8 @@ s32 cellSysutilGetSystemParamString(s32 id, u32 buf_ea, u32 bufsize)
 
     switch (id) {
     case CELL_SYSUTIL_SYSTEMPARAM_ID_NICKNAME:
-        if (SYSUTIL_LIKELY(bufsize >= 15u)) {
-            vm_write32(buf_ea + 0u, 0x70733372u);   /* "ps3r" */
-            vm_write32(buf_ea + 4u, 0x65636f6du);   /* "ecom" */
+        if (SYSUTIL_LIKELY(bufsize >= 15u && (buf_ea & 7u) == 0u)) {
+            vm_write64(buf_ea + 0u, 0x7073337265636f6du); /* "ps3recom" */
             vm_write32(buf_ea + 8u, 0x705f7573u);   /* "p_us" */
             vm_write16(buf_ea + 12u, 0x6572u);      /* "er" */
             vm_write8(buf_ea + 14u, 0u);
@@ -539,6 +548,13 @@ s32 cellSysutilDisableBgmPlayback(void)
     return CELL_OK;
 }
 
+static SYSUTIL_NOINLINE void sysutil_bgm_status_unaligned(u32 ea, u32 status)
+{
+    vm_write32(ea, (uint32_t)(uint8_t)status << 24);
+    for (uint32_t o = 4; o < 0x28; o += 4)
+        vm_write32(ea + o, 0);
+}
+
 s32 cellSysutilGetBgmPlaybackStatus(s32* status)
 {
     /* `status` is a GUEST address (YDKJ's "FMOD BGM status query thread" passes its
@@ -555,9 +571,13 @@ s32 cellSysutilGetBgmPlaybackStatus(s32* status)
         return CELL_SYSUTIL_ERROR_VALUE;
 
     /* playerState is byte 0 (the MSB of the big-endian word at +0). */
-    vm_write32(out_ea, (uint32_t)(uint8_t)s_bgm_status << 24);
-    for (uint32_t o = 4; o < 0x28; o += 4)
-        vm_write32(out_ea + o, 0);
+    if (SYSUTIL_LIKELY((out_ea & 7u) == 0u)) {
+        vm_write64(out_ea, (uint64_t)(uint8_t)s_bgm_status << 56);
+        for (uint32_t o = 8; o < 0x28; o += 8)
+            vm_write64(out_ea + o, 0);
+    } else {
+        sysutil_bgm_status_unaligned(out_ea, (u32)(uint8_t)s_bgm_status);
+    }
     return CELL_OK;
 }
 
@@ -588,7 +608,7 @@ s32 cellSysutilDisableBgmPlaybackEx(void)
  * System cache
  * -----------------------------------------------------------------------*/
 
-s32 cellSysCacheMount(char* param)
+SYSUTIL_NOSTACKPROTECTOR s32 cellSysCacheMount(char* param)
 {
     /* The argument is a GUEST EA of CellSysCacheParam:
      *   +0x00 char cacheId[32]       (IN)

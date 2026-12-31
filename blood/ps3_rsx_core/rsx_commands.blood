@@ -216,6 +216,7 @@ pub struct RsxTextureState {
     pub dirty: bool = false
 }
 
+@budget(max_heap_allocs: 0)
 pub fn RsxTextureState.new() -> RsxTextureState {
     RsxTextureState {
         offset: 0u32, format: 0u32, address: 0u32, control0: 0u32,
@@ -235,6 +236,7 @@ pub struct RsxVertexAttrib {
     pub enabled: bool = false
 }
 
+@budget(max_heap_allocs: 0)
 pub fn RsxVertexAttrib.new() -> RsxVertexAttrib {
     RsxVertexAttrib {
         format: 0u32, offset: 0u32, stride: 0u32, size: 0u32,
@@ -640,6 +642,7 @@ pub fn rsx_state_init(mut state: RsxState) {
     state = RsxState.new()
 }
 
+@budget(max_heap_allocs: 0)
 pub fn RsxState.clear_events(mut state: RsxState) {
     state.events.clear()
 }
@@ -653,6 +656,7 @@ priv fn push_event(mut state: RsxState, ev: RsxEvent) {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn RsxState.imm_get(state: RsxState, vert: u32, attr: u64, lane: u64) -> f32 {
     let idx = vert.to_u64() * 64u64 + (attr & 15u64) * 4u64 + (lane & 3u64)
     state.imm_verts[idx]
@@ -676,6 +680,7 @@ priv fn imm_capture_vertex(mut state: RsxState) {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn RsxState.get_constant(state: RsxState, slot: u64) -> [f32; 4] {
     if slot >= RSX_MAX_VERTEX_CONSTANTS {
         return [0.0f32; 4]
@@ -1291,8 +1296,48 @@ pub fn rsx_process_method(mut state: RsxState, mut vm: ps3_vm.GuestVm, method: u
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn swizzle_be_u32x4(src_be: [u8], off: u64, sw32: simd<u8, 16>) -> simd<u8, 16> {
     std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, off), sw32)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn swizzle_be_u32x8(src_be: [u8], off: u64, sw32: simd<u8, 32>) -> [u32; 8] {
+    let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off), sw32))
+    std.simd.u32x8.to_array(std.simd.u32x8.load(b, 0u64))
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn apply_vertex_attrib_format(mut state: RsxState, idx: u64, d: u32) {
+    let size = (d >> 4u32) & 0xFu32
+    state.vertex_attribs[idx].vtype = d & 0xFu32
+    state.vertex_attribs[idx].size = size
+    state.vertex_attribs[idx].stride = (d >> 8u32) & 0xFFu32
+    state.vertex_attribs[idx].frequency = (d >> 16u32) & 0xFFFFu32
+    state.vertex_attribs[idx].enabled = size != 0u32
+    state.vertex_attribs[idx].format = d
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn apply_texture_reg(mut state: RsxState, unit: u64, reg: u32, d: u32) {
+    match reg {
+        0x00 => { state.textures[unit].offset = d },
+        0x04 => { state.textures[unit].format = d },
+        0x08 => { state.textures[unit].address = d },
+        0x0C => { state.textures[unit].control0 = d },
+        0x10 => { state.textures[unit].control1 = d },
+        0x14 => { state.textures[unit].filter = d },
+        0x18 => { state.textures[unit].image_rect = d },
+        0x1C => { state.textures[unit].border_color = d },
+        _ => {},
+    }
+    state.textures[unit].dirty = true
 }
 
 // Fast incrementing transform-constant packet upload (0x1EFC..0x1F7C).
@@ -1301,6 +1346,7 @@ priv fn swizzle_be_u32x4(src_be: [u8], off: u64, sw32: simd<u8, 16>) -> simd<u8,
 // Returns true if the packet was wholly consumed, false to fall back per-word.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn process_transform_constants_packet(mut state: RsxState, method: u32, count: u32, src_be: [u8], src_off: u64) -> bool {
     if count == 0u32 || (method & 3u32) != 0u32 {
         return false
@@ -1422,6 +1468,7 @@ pub fn process_transform_constants_packet(mut state: RsxState, method: u32, coun
 // per-word vp_gen bump semantics 100% bit-exact.
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, src_be: [u8], src_off: u64) -> bool {
     if count == 0u32 || (method & 3u32) != 0u32 {
         return false
@@ -1439,9 +1486,24 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
             return false
         }
         let idx0 = ((method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2u32).to_u64()
-        for i in 0u32..count {
+        let sw32_32 = std.simd.u8x32.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let i: u32 = 0u32
+        while i + 8u32 <= count {
+            let vals = swizzle_be_u32x8(src_be, src_off + i.to_u64() * 4u64, sw32_32)
+            for j in 0u64..8u64 {
+                state.vertex_attribs[idx0 + i.to_u64() + j].offset = vals[j]
+            }
+            i = i + 8u32
+        }
+        while i < count {
             let d = ps3_core.read_be_u32(src_be, src_off + i.to_u64() * 4u64)
             state.vertex_attribs[idx0 + i.to_u64()].offset = d
+            i = i + 1u32
         }
         state.vertex_dirty = true
         return true
@@ -1455,16 +1517,24 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
             return false
         }
         let idx0 = ((method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2u32).to_u64()
-        for i in 0u32..count {
+        let sw32_32 = std.simd.u8x32.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let i: u32 = 0u32
+        while i + 8u32 <= count {
+            let vals = swizzle_be_u32x8(src_be, src_off + i.to_u64() * 4u64, sw32_32)
+            for j in 0u64..8u64 {
+                apply_vertex_attrib_format(mut state, idx0 + i.to_u64() + j, vals[j])
+            }
+            i = i + 8u32
+        }
+        while i < count {
             let d = ps3_core.read_be_u32(src_be, src_off + i.to_u64() * 4u64)
-            let idx = idx0 + i.to_u64()
-            let size = (d >> 4u32) & 0xFu32
-            state.vertex_attribs[idx].vtype = d & 0xFu32
-            state.vertex_attribs[idx].size = size
-            state.vertex_attribs[idx].stride = (d >> 8u32) & 0xFFu32
-            state.vertex_attribs[idx].frequency = (d >> 16u32) & 0xFFFFu32
-            state.vertex_attribs[idx].enabled = size != 0u32
-            state.vertex_attribs[idx].format = d
+            apply_vertex_attrib_format(mut state, idx0 + i.to_u64(), d)
+            i = i + 1u32
         }
         state.vertex_dirty = true
         return true
@@ -1478,23 +1548,28 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
             return false
         }
         let base0 = method - NV4097_SET_TEXTURE_OFFSET
-        for i in 0u32..count {
+        let sw32_32 = std.simd.u8x32.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let i: u32 = 0u32
+        while i + 8u32 <= count {
+            let vals = swizzle_be_u32x8(src_be, src_off + i.to_u64() * 4u64, sw32_32)
+            for j in 0u64..8u64 {
+                let b = base0 + (i + j.to_u32()) * 4u32
+                apply_texture_reg(mut state, (b >> 5u32).to_u64(), b & 0x1Fu32, vals[j])
+            }
+            i = i + 8u32
+        }
+        while i < count {
             let b = base0 + i * 4u32
             let unit = (b >> 5u32).to_u64()
             let reg = b & 0x1Fu32
             let d = ps3_core.read_be_u32(src_be, src_off + i.to_u64() * 4u64)
-            match reg {
-                0x00 => { state.textures[unit].offset = d },
-                0x04 => { state.textures[unit].format = d },
-                0x08 => { state.textures[unit].address = d },
-                0x0C => { state.textures[unit].control0 = d },
-                0x10 => { state.textures[unit].control1 = d },
-                0x14 => { state.textures[unit].filter = d },
-                0x18 => { state.textures[unit].image_rect = d },
-                0x1C => { state.textures[unit].border_color = d },
-                _ => {},
-            }
-            state.textures[unit].dirty = true
+            apply_texture_reg(mut state, unit, reg, d)
+            i = i + 1u32
         }
         state.texture_dirty = true
         return true
@@ -1508,10 +1583,27 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
             return false
         }
         let unit0 = ((method - NV4097_SET_TEXTURE_CONTROL3) >> 2u32).to_u64()
-        for i in 0u32..count {
+        let sw32_32 = std.simd.u8x32.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let i: u32 = 0u32
+        while i + 8u32 <= count {
+            let vals = swizzle_be_u32x8(src_be, src_off + i.to_u64() * 4u64, sw32_32)
+            for j in 0u64..8u64 {
+                let unit = unit0 + i.to_u64() + j
+                state.textures[unit].control3 = vals[j]
+                state.textures[unit].dirty = true
+            }
+            i = i + 8u32
+        }
+        while i < count {
             let unit = unit0 + i.to_u64()
             state.textures[unit].control3 = ps3_core.read_be_u32(src_be, src_off + i.to_u64() * 4u64)
             state.textures[unit].dirty = true
+            i = i + 1u32
         }
         state.texture_dirty = true
         return true

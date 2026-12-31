@@ -374,6 +374,7 @@ priv const SC_FAST_SYSCALL_TABLE: [u32; 1024] = [
     SC_FAST_C_OTHER, SC_FAST_C_OTHER, SC_FAST_C_OTHER, SC_FAST_C_OTHER,
 ]
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn native_lv2_classify_syscall(sc_num: u32) -> u32 {
     if sc_num >= SC_FAST_TABLE_LEN {
@@ -508,6 +509,7 @@ pub const LV2_LWMUTEX_STEP_DEADLOCK: u32 = 4u32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sc_fast_lwmutex_emit(mut out_state: [u32], owner: u32, rec_count: u32, step: u32) {
     out_state[LV2_LWMUTEX_OUT_OWNER] = owner
     out_state[LV2_LWMUTEX_OUT_REC_COUNT] = rec_count

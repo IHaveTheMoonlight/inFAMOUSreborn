@@ -4,18 +4,25 @@ namespace ps3_syscalls
 // Process Management Syscalls (1..30)
 // ============================================================================
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn sys_process_getpid(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, kernel.pid.to_i32())
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn sys_process_getppid(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, kernel.ppid.to_i32())
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn sys_process_wait_for_child(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_ESRCH)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_process_exit(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let code = ctx.arg(0u64).to_i32()
     kernel.process_exited = true
@@ -25,6 +32,7 @@ pub fn sys_process_exit(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_process_get_status(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     if kernel.process_exited {
         return set_ret(mut ctx, 2i32)
@@ -32,10 +40,13 @@ pub fn sys_process_get_status(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
     set_ret(mut ctx, 1i32)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn sys_process_detach_child(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_ESRCH)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_process_get_number_of_object(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let obj_type = ctx.arg(0u64).to_u32()
     let out_ea = ctx.arg(1u64).to_u32()
@@ -104,6 +115,7 @@ pub fn sys_process_get_number_of_object(kernel: Lv2Kernel, mut ctx: ps3_cpu_stat
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_process_get_id(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let obj_type = ctx.arg(0u64).to_u32()
     let out_ea = ctx.arg(1u64).to_u32()
@@ -127,10 +139,11 @@ pub fn sys_process_get_id(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, 
 
 // r3 = effective address, r4 = flags (RAW_SPU=0x1, SPU_THR=0x2)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sys_process_is_spu_lock_line_reservation_address(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let addr = ctx.arg(0u64).to_u32()
     let flags = ctx.arg(1u64)
-    if flags == 0u64 || (flags & (0x3u64 ^ 0xFFFFFFFFFFFFFFFFu64)) != 0u64 {
+    if flags == 0u64 || (flags & 0xFFFFFFFFFFFFFFFCu64) != 0u64 {
         return set_ret(mut ctx, ps3_core.CELL_EINVAL)
     }
     if addr >= ps3_vm.VM_MAIN_MEM_BASE && addr < (ps3_vm.VM_MAIN_MEM_BASE + ps3_vm.VM_MAIN_MEM_SIZE) {
@@ -152,6 +165,8 @@ pub fn sys_process_is_spu_lock_line_reservation_address(mut ctx: ps3_cpu_state.P
 }
 
 // r3 = pid (ignored), r4 = u32* version_out
+@inline
+@budget(max_heap_allocs: 0)
 pub fn sys_process_get_sdk_version(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let ver_ea = ctx.arg(1u64).to_u32()
     if ver_ea == 0u32 {
@@ -162,6 +177,7 @@ pub fn sys_process_get_sdk_version(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.Ppu
 }
 
 // r3 = void* buf (writes 256-byte PARAM.SFO snapshot)
+@budget(max_heap_allocs: 0)
 pub fn sys_process_get_paramsfo(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let buf_ea = ctx.arg(0u64).to_u32()
     if buf_ea == 0u32 {
@@ -169,8 +185,9 @@ pub fn sys_process_get_paramsfo(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCon
     }
     let n = if kernel.paramsfo.len() < 256u64 { kernel.paramsfo.len() } else { 256u64 }
     vm.memset(buf_ea, 0u8, 256u64)
-    for i in 0u64..n {
-        vm.write_u8(buf_ea + i.to_u32(), kernel.paramsfo[i])
+    if n > 0u64 {
+        let raw = kernel.paramsfo.view_of()
+        vm.write_bytes(buf_ea, raw[0u64..n])
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
@@ -192,6 +209,7 @@ pub fn Lv2Kernel.set_paramsfo(mut kernel: Lv2Kernel, data: [u8]) {
 // validates the direct slot in O(1) and only scans if an out-of-band id was
 // injected into the table.
 @inline
+@budget(max_heap_allocs: 0)
 priv fn find_thread_slot(kernel: Lv2Kernel, tid: u64) -> Option<u64> {
     if tid == 0u64 { return .None }
     let direct = tid - 1u64
@@ -270,6 +288,7 @@ pub fn sys_ppu_thread_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
 }
 
 // r3 = thread_id (LV2 _sys_ppu_thread_start: marks a created thread running)
+@budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_start(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let tid = ctx.arg(0u64)
     let .Some(slot) = find_thread_slot(kernel, tid) else {
@@ -281,6 +300,7 @@ pub fn sys_ppu_thread_start(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCon
 }
 
 // r3 = exit_status
+@budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_exit(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let status = ctx.arg(0u64).to_i64()
     let tid = ctx.thread_id
@@ -297,12 +317,15 @@ pub fn sys_ppu_thread_exit(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_yield(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     kernel.yield_count = kernel.yield_count + 1u64
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
 // r3 = thread_id, r4 = s64* exit_status_out
+@budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_join(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let tid = ctx.arg(0u64)
     let status_out_ea = ctx.arg(1u64).to_u32()
@@ -324,6 +347,7 @@ pub fn sys_ppu_thread_join(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
 }
 
 // r3 = thread_id
+@budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_detach(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let tid = ctx.arg(0u64)
     let .Some(slot) = find_thread_slot(kernel, tid) else {
@@ -343,6 +367,7 @@ pub fn sys_ppu_thread_detach(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
 }
 
 // r3 = s32* join_state_out
+@budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_get_join_state(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let out_ea = ctx.arg(0u64).to_u32()
     let joinable: u32 = match find_thread_slot(kernel, ctx.thread_id) {
@@ -356,6 +381,7 @@ pub fn sys_ppu_thread_get_join_state(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.P
 }
 
 // r3 = thread_id, r4 = priority
+@budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_set_priority(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let tid = ctx.arg(0u64)
     let prio = ctx.arg(1u64).to_i32()
@@ -370,6 +396,7 @@ pub fn sys_ppu_thread_set_priority(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state
 }
 
 // r3 = thread_id, r4 = s32* prio_out
+@budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_get_priority(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let tid = ctx.arg(0u64)
     let out_ea = ctx.arg(1u64).to_u32()
@@ -383,6 +410,7 @@ pub fn sys_ppu_thread_get_priority(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.Ppu
 }
 
 // r3 = struct { u32 addr, u32 size }* out
+@budget(max_heap_allocs: 0)
 pub fn sys_ppu_thread_get_stack_information(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let out_ea = ctx.arg(0u64).to_u32()
     if out_ea != 0u32 {
@@ -417,6 +445,7 @@ pub fn sys_ppu_thread_rename(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
 // Misc Kernel Calls (usbd / dbg / ss)
 // ============================================================================
 
+@budget(max_heap_allocs: 0)
 pub fn sys_usbd_receive_event(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let a1 = ctx.arg(1u64).to_u32()
     let a2 = ctx.arg(2u64).to_u32()
@@ -427,6 +456,7 @@ pub fn sys_usbd_receive_event(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_dbg_get_thread_list(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let num_ea = ctx.arg(1u64).to_u32()
     let ids_ea = ctx.arg(2u64).to_u32()
@@ -447,6 +477,7 @@ pub fn sys_dbg_get_thread_list(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_ss_get_open_psid(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let ptr = ctx.arg(0u64).to_u32()
     if ptr != 0u32 {

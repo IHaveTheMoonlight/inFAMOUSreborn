@@ -46,6 +46,8 @@ pub fn Lv2Kernel.event_queue_create_direct(mut kernel: Lv2Kernel, key: u64, size
     (slot + 1u64).to_u32()
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.event_queue_find_by_key(kernel: Lv2Kernel, key: u64) -> u32 {
     if key == 0u64 { return 0u32 }
     for i in 0u64..kernel.event_queues.len() {
@@ -95,6 +97,8 @@ pub fn Lv2Kernel.event_queue_pop_by_id(mut kernel: Lv2Kernel, queue_id: u32) -> 
     .Some(evt)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.event_queue_cancel_by_id(mut kernel: Lv2Kernel, queue_id: u32) {
     if queue_id == 0u32 || queue_id.to_u64() > kernel.event_queues.len() { return }
     let idx = (queue_id - 1u32).to_u64()
@@ -103,6 +107,8 @@ pub fn Lv2Kernel.event_queue_cancel_by_id(mut kernel: Lv2Kernel, queue_id: u32) 
     }
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.event_queue_uncancel_by_id(mut kernel: Lv2Kernel, queue_id: u32) {
     if queue_id == 0u32 || queue_id.to_u64() > kernel.event_queues.len() { return }
     let idx = (queue_id - 1u32).to_u64()
@@ -141,6 +147,7 @@ pub fn sys_event_queue_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuC
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_event_queue_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let qid = ctx.arg(0u64).to_u32()
     if qid == 0u32 || qid.to_u64() > kernel.event_queues.len() {
@@ -169,6 +176,7 @@ priv fn write_event_to_guest(mut vm: ps3_vm.GuestVm, addr: u32, evt: SysEvent) {
 
 // r3 = queue_id, r4 = sys_event_t* event_out, r5 = timeout_usec
 // Real LV2 ABI returns event in BOTH r4..r7 AND memory buffer at r4 (if non-zero)
+@budget(max_heap_allocs: 0)
 pub fn sys_event_queue_receive(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let qid = ctx.arg(0u64).to_u32()
     let event_ea = ctx.arg(1u64).to_u32()
@@ -204,6 +212,7 @@ pub fn sys_event_queue_receive(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.Ppu
 }
 
 // r3 = queue_id, r4 = sys_event_t* event_array, r5 = max_count, r6 = u32* received_out
+@budget(max_heap_allocs: 0)
 pub fn sys_event_queue_tryreceive(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let qid = ctx.arg(0u64).to_u32()
     let event_ea = ctx.arg(1u64).to_u32()
@@ -232,6 +241,7 @@ pub fn sys_event_queue_tryreceive(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_event_queue_drain(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let qid = ctx.arg(0u64).to_u32()
     if qid == 0u32 || qid.to_u64() > kernel.event_queues.len() {
@@ -285,6 +295,7 @@ pub fn sys_event_port_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_event_port_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let pid = ctx.arg(0u64).to_u32()
     if pid == 0u32 || pid.to_u64() > kernel.event_ports.len() {
@@ -301,6 +312,7 @@ pub fn sys_event_port_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuC
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_event_port_connect_local(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let pid = ctx.arg(0u64).to_u32()
     let qid = ctx.arg(1u64).to_u32()
@@ -322,6 +334,7 @@ pub fn sys_event_port_connect_local(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_stat
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_event_port_disconnect(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let pid = ctx.arg(0u64).to_u32()
     if pid == 0u32 || pid.to_u64() > kernel.event_ports.len() {
@@ -338,6 +351,7 @@ pub fn sys_event_port_disconnect(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.P
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_event_port_send(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let pid = ctx.arg(0u64).to_u32()
     let data1 = ctx.arg(1u64)
@@ -434,6 +448,7 @@ pub fn sys_event_flag_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_event_flag_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let fid = ctx.arg(0u64).to_u32()
     if fid == 0u32 || fid.to_u64() > kernel.event_flags.len() {
@@ -449,6 +464,7 @@ pub fn sys_event_flag_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuC
 }
 
 // r3 = flag_id, r4 = bitpat, r5 = mode, r6 = u64* result_out, r7 = timeout_us
+@budget(max_heap_allocs: 0)
 pub fn sys_event_flag_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let fid = ctx.arg(0u64).to_u32()
     let bitpat = ctx.arg(1u64)
@@ -488,6 +504,7 @@ pub fn sys_event_flag_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
 }
 
 // r3 = flag_id, r4 = bitpat, r5 = mode, r6 = u64* result_out
+@budget(max_heap_allocs: 0)
 pub fn sys_event_flag_trywait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let fid = ctx.arg(0u64).to_u32()
     let bitpat = ctx.arg(1u64)
@@ -552,6 +569,7 @@ pub fn sys_event_flag_clear(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCon
 }
 
 // r3 = flag_id, r4 = u32* num_cancelled_out
+@budget(max_heap_allocs: 0)
 pub fn sys_event_flag_cancel(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let fid = ctx.arg(0u64).to_u32()
     let num_ea = ctx.arg(1u64).to_u32()
@@ -573,6 +591,7 @@ pub fn sys_event_flag_cancel(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
 }
 
 // r3 = flag_id, r4 = u64* pattern_out
+@budget(max_heap_allocs: 0)
 pub fn sys_event_flag_get(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let fid = ctx.arg(0u64).to_u32()
     let out_ea = ctx.arg(1u64).to_u32()

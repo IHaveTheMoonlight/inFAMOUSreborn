@@ -135,10 +135,13 @@ pub fn sys_spu_image_import(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCon
     set_ret(mut ctx, rc)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn sys_spu_image_close(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_spu_image_get_segments(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
     let img_ea = ctx.arg(0u64).to_u32()
     if img_ea == 0u32 {
@@ -514,16 +517,20 @@ pub fn sys_spu_thread_write_ls(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.Ppu
             kernel.spu_threads[idx].ls[base + 1u64] = val.to_u8()
         },
         4u32 => {
-            for k in 0u64..4u64 {
-                let sh = (3u64 - k) * 8u64
-                kernel.spu_threads[idx].ls[base + k] = (val >> sh).to_u8()
-            }
+            kernel.spu_threads[idx].ls[base] = (val >> 24u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 1u64] = (val >> 16u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 2u64] = (val >> 8u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 3u64] = val.to_u8()
         },
         _ => {
-            for k in 0u64..8u64 {
-                let sh = (7u64 - k) * 8u64
-                kernel.spu_threads[idx].ls[base + k] = (val >> sh).to_u8()
-            }
+            kernel.spu_threads[idx].ls[base] = (val >> 56u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 1u64] = (val >> 48u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 2u64] = (val >> 40u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 3u64] = (val >> 32u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 4u64] = (val >> 24u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 5u64] = (val >> 16u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 6u64] = (val >> 8u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 7u64] = val.to_u8()
         },
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
@@ -550,9 +557,16 @@ pub fn sys_spu_thread_read_ls(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuC
     }
     ensure_spu_ls(mut kernel, idx)
     let base = off.to_u64()
-    let val: u64 = 0u64
-    for k in 0u64..ty.to_u64() {
-        val = (val << 8u64) | kernel.spu_threads[idx].ls[base + k].to_u64()
+    let ls = kernel.spu_threads[idx].ls
+    let val: u64 = match ty {
+        1u32 => ls[base].to_u64(),
+        2u32 => (ls[base].to_u64() << 8u64) | ls[base + 1u64].to_u64(),
+        4u32 => (ls[base].to_u64() << 24u64) | (ls[base + 1u64].to_u64() << 16u64)
+            | (ls[base + 2u64].to_u64() << 8u64) | ls[base + 3u64].to_u64(),
+        _ => (ls[base].to_u64() << 56u64) | (ls[base + 1u64].to_u64() << 48u64)
+            | (ls[base + 2u64].to_u64() << 40u64) | (ls[base + 3u64].to_u64() << 32u64)
+            | (ls[base + 4u64].to_u64() << 24u64) | (ls[base + 5u64].to_u64() << 16u64)
+            | (ls[base + 6u64].to_u64() << 8u64) | ls[base + 7u64].to_u64(),
     }
     vm.write_u64(out_ea, val)
     set_ret(mut ctx, ps3_core.CELL_OK)
@@ -1125,6 +1139,7 @@ pub fn Lv2Kernel.tty_stderr_str(kernel: Lv2Kernel) -> str {
     (try kernel.tty_stderr.to_str()).ok() ?? ""
 }
 
+@budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.tty_clear(mut kernel: Lv2Kernel) {
     kernel.tty_out.clear()
     kernel.tty_stdout.clear()
@@ -1186,6 +1201,8 @@ pub fn sys_tty_write(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, m
 // sys_fs Virtual Bridge & Host Helpers (801..841)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn str_starts_with(s: str, prefix: str) -> bool {
     let sb: [u8] = s
     let pb: [u8] = prefix
@@ -1208,6 +1225,8 @@ priv fn str_slice(s: str, from: u64, to: u64) -> str {
     (try out.to_str()).ok() ?? ""
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 priv fn str_find_sub(s: str, needle: str) -> Option<u64> {
     let sb: [u8] = s
     let nb: [u8] = needle
@@ -1273,6 +1292,8 @@ pub fn sys_fs_translate_path(kernel: Lv2Kernel, ps3_path: str) -> str {
     (try b.to_str()).ok() ?? ps3_path
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 priv fn find_vfs_file(kernel: Lv2Kernel, path: str) -> Option<u64> {
     for i in 0u64..kernel.vfs_files.len() {
         if kernel.vfs_files[i].active && kernel.vfs_files[i].path == path {
@@ -1327,6 +1348,8 @@ pub fn Lv2Kernel.mount_host_file(mut kernel: Lv2Kernel, vfs_path: str, host_path
     }
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 priv fn write_cell_fs_stat(mut vm: ps3_vm.GuestVm, stat_ea: u32, is_dir: bool, size: u64, mtime: u64) {
     let base_mode = CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH | CELL_FS_S_IWUSR
     let mode = if is_dir { base_mode | CELL_FS_S_IFDIR | CELL_FS_S_IXUSR } else { base_mode | CELL_FS_S_IFREG }

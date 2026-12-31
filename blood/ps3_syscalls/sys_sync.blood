@@ -5,6 +5,7 @@ namespace ps3_syscalls
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn thread_priority(kernel: Lv2Kernel, tid: u64) -> i32 {
     if tid != 0u64 {
         let direct = tid - 1u64
@@ -21,6 +22,7 @@ priv fn thread_priority(kernel: Lv2Kernel, tid: u64) -> i32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn remove_waiter_at(mut waiters: Vec<u64>, idx: u64) {
     let i = idx
     let last = waiters.len() - 1u64
@@ -58,6 +60,7 @@ priv fn insert_mutex_waiter(mut kernel: Lv2Kernel, idx: u64, protocol: u32, tid:
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn remove_waiter(mut waiters: Vec<u64>, tid: u64) {
     let found: Option<u64> = .None
     for i in 0u64..waiters.len() {
@@ -148,6 +151,7 @@ pub fn sys_mutex_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_mutex_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let mutex_id = ctx.arg(0u64).to_u32()
     if mutex_id == 0u32 || mutex_id.to_u64() > kernel.mutexes.len() {
@@ -202,6 +206,7 @@ pub fn sys_mutex_lock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) 
     set_ret(mut ctx, ps3_core.CELL_EBUSY)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_mutex_trylock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let mutex_id = ctx.arg(0u64).to_u32()
     if mutex_id == 0u32 || mutex_id.to_u64() > kernel.mutexes.len() {
@@ -227,6 +232,7 @@ pub fn sys_mutex_trylock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContex
     set_ret(mut ctx, ps3_core.CELL_EBUSY)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_mutex_unlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let mutex_id = ctx.arg(0u64).to_u32()
     if mutex_id == 0u32 || mutex_id.to_u64() > kernel.mutexes.len() {
@@ -309,6 +315,7 @@ pub fn sys_cond_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext,
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_cond_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let cond_id = ctx.arg(0u64).to_u32()
     if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {
@@ -385,6 +392,7 @@ pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) 
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn remove_cond_waiter_at(mut waiters: Vec<CondWaiter>, idx: u64) {
     let i = idx
     let last = waiters.len() - 1u64
@@ -395,6 +403,7 @@ priv fn remove_cond_waiter_at(mut waiters: Vec<CondWaiter>, idx: u64) {
     waiters.truncate(last)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.cond_complete_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) -> i32 {
     if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {
         return ps3_core.CELL_ESRCH
@@ -424,6 +433,7 @@ pub fn Lv2Kernel.cond_complete_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u6
 }
 
 // r3 = cond_id, r4 = timeout_usec
+@budget(max_heap_allocs: 0)
 pub fn sys_cond_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let cond_id = ctx.arg(0u64).to_u32()
     let timeout_us = ctx.arg(1u64)
@@ -459,6 +469,7 @@ pub fn sys_cond_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -
     set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
 }
 
+@budget(max_heap_allocs: 0)
 priv fn cond_signal_impl(mut kernel: Lv2Kernel, cond_id: u32, all: bool, target_tid: Option<u64>) -> i32 {
     if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {
         return ps3_core.CELL_ESRCH
@@ -488,16 +499,19 @@ priv fn cond_signal_impl(mut kernel: Lv2Kernel, cond_id: u32, all: bool, target_
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_cond_signal(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let rc = cond_signal_impl(mut kernel, ctx.arg(0u64).to_u32(), false, .None)
     set_ret(mut ctx, rc)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_cond_signal_all(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let rc = cond_signal_impl(mut kernel, ctx.arg(0u64).to_u32(), true, .None)
     set_ret(mut ctx, rc)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_cond_signal_to(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let rc = cond_signal_impl(mut kernel, ctx.arg(0u64).to_u32(), false, .Some(ctx.arg(1u64)))
     set_ret(mut ctx, rc)
@@ -549,6 +563,7 @@ pub fn sys_lwmutex_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_lwmutex_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.lwmutexes.len() {
@@ -564,6 +579,7 @@ pub fn sys_lwmutex_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_lwmutex_lock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     let timeout_us = ctx.arg(1u64)
@@ -593,6 +609,7 @@ pub fn sys_lwmutex_lock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
     set_ret(mut ctx, ps3_core.CELL_EBUSY)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_lwmutex_trylock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.lwmutexes.len() {
@@ -614,6 +631,7 @@ pub fn sys_lwmutex_trylock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
     set_ret(mut ctx, ps3_core.CELL_EBUSY)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_lwmutex_unlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.lwmutexes.len() {
@@ -665,6 +683,7 @@ pub fn sys_lwcond_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContex
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_lwcond_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.lwconds.len() {
@@ -678,6 +697,7 @@ pub fn sys_lwcond_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_lwcond_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     let timeout_us = ctx.arg(1u64)
@@ -693,6 +713,7 @@ pub fn sys_lwcond_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext)
     set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_lwcond_signal(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.lwconds.len() {
@@ -711,6 +732,7 @@ pub fn sys_lwcond_signal(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContex
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_lwcond_signal_all(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.lwconds.len() {
@@ -726,6 +748,7 @@ pub fn sys_lwcond_signal_all(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_lwcond_signal_to(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     let target = ctx.arg(1u64)
@@ -792,6 +815,7 @@ pub fn sys_rwlock_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContex
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_rwlock_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
@@ -832,6 +856,7 @@ pub fn sys_rwlock_rlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_rwlock_tryrlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
@@ -848,6 +873,7 @@ pub fn sys_rwlock_tryrlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_rwlock_runlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
@@ -872,6 +898,7 @@ pub fn sys_rwlock_runlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_rwlock_wlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     let timeout_us = ctx.arg(1u64)
@@ -896,6 +923,7 @@ pub fn sys_rwlock_wlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_rwlock_trywlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
@@ -915,6 +943,7 @@ pub fn sys_rwlock_trywlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_rwlock_wunlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let id = ctx.arg(0u64).to_u32()
     if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
@@ -986,6 +1015,7 @@ pub fn sys_semaphore_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCon
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_semaphore_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let sem_id = ctx.arg(0u64).to_u32()
     if sem_id == 0u32 || sem_id.to_u64() > kernel.semaphores.len() {
@@ -1002,6 +1032,7 @@ pub fn sys_semaphore_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_semaphore_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let sem_id = ctx.arg(0u64).to_u32()
     let timeout_us = ctx.arg(1u64)
@@ -1022,6 +1053,7 @@ pub fn sys_semaphore_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
     set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_semaphore_trywait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let sem_id = ctx.arg(0u64).to_u32()
     if sem_id == 0u32 || sem_id.to_u64() > kernel.semaphores.len() {
@@ -1038,6 +1070,7 @@ pub fn sys_semaphore_trywait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_semaphore_post(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let sem_id = ctx.arg(0u64).to_u32()
     let count = ctx.arg(1u64).to_i32()
@@ -1058,6 +1091,7 @@ pub fn sys_semaphore_post(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_semaphore_get_value(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let sem_id = ctx.arg(0u64).to_u32()
     let out_ea = ctx.arg(1u64).to_u32()

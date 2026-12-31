@@ -396,18 +396,29 @@ priv fn next_timestamp_ns(mut gcm: GcmState) -> u64 {
 // Valid Tiled Pitches
 // ============================================================================
 
+priv const GCM_TILED_PITCHES: [u32; 32] = [
+    0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32, 0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
+    0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32, 0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
+    0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32, 0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
+    0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32, 0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
+]
+
+@inline
+@budget(max_heap_allocs: 0)
 priv fn lookup_tiled_pitch(size: u32) -> u32 {
     if size == 0u32 { return 0u32 }
-    let pitches: [u32; 32] = [
-        0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32, 0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
-        0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32, 0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
-        0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32, 0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
-        0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32, 0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
-    ]
-    for i in 0u64..32u64 {
-        if pitches[i] >= size {
-            return pitches[i]
+    let lo: u64 = 0u64
+    let hi: u64 = 32u64
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if GCM_TILED_PITCHES[mid] < size {
+            lo = mid + 1u64
+        } else {
+            hi = mid
         }
+    }
+    if lo < 32u64 {
+        return GCM_TILED_PITCHES[lo]
     }
     0u32
 }
@@ -446,6 +457,8 @@ priv fn clear_offset_table(mut gcm: GcmState, ea: u32, io: u32, size: u32) {
     }
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 priv fn find_mapping_by_ea(gcm: GcmState, ea: u32) -> Option<u64> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
         if gcm.io_mappings[i].active && gcm.io_mappings[i].ea == ea {
@@ -455,6 +468,8 @@ priv fn find_mapping_by_ea(gcm: GcmState, ea: u32) -> Option<u64> {
     .None
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 priv fn find_mapping_by_io(gcm: GcmState, io: u32) -> Option<u64> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
         if gcm.io_mappings[i].active && gcm.io_mappings[i].io == io {
@@ -464,6 +479,8 @@ priv fn find_mapping_by_io(gcm: GcmState, io: u32) -> Option<u64> {
     .None
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 priv fn find_free_mapping(gcm: GcmState) -> Option<u64> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
         if !gcm.io_mappings[i].active {
@@ -506,25 +523,33 @@ pub fn GcmState.ea_to_io(gcm: GcmState, ea: u32) -> u32 {
     (io_page.to_u32() << 20u32) | (ea & 0xFFFFFu32)
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GcmState.control_guest_addr(gcm: GcmState, vm: ps3_vm.GuestVm) -> u32 {
     let _ = gcm
     vm.hle_inject_base + GCM_CONTROL_OFF
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GcmState.label_guest_base(gcm: GcmState, vm: ps3_vm.GuestVm) -> u32 {
     let _ = gcm
     vm.hle_inject_base + GCM_LABEL_BASE_OFF
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GcmState.offset_table_io_addr(gcm: GcmState, vm: ps3_vm.GuestVm) -> u32 {
     let _ = gcm
     vm.hle_inject_base + GCM_OFFSET_TABLE_IO_OFF
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GcmState.offset_table_ea_addr(gcm: GcmState, vm: ps3_vm.GuestVm) -> u32 {
     let _ = gcm
     vm.hle_inject_base + GCM_OFFSET_TABLE_EA_OFF
@@ -982,31 +1007,45 @@ pub fn GcmState.unreserve_io_map_size(mut gcm: GcmState, size: u32) -> i32 {
 // Display Buffers, Flip Control & VBlank/Flip Handlers
 // ============================================================================
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.get_current_field(gcm: GcmState) -> u32 {
     let _ = gcm
     0u32
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.set_flip_mode(mut gcm: GcmState, mode: u32) {
     gcm.flip_mode = mode
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.reset_flip_status(mut gcm: GcmState) {
     gcm.flip_status = CELL_GCM_FLIP_STATUS_WAITING
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.get_flip_status(gcm: GcmState) -> u32 {
     gcm.flip_status
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.set_flip_status(mut gcm: GcmState, status: u32) {
     gcm.flip_status = status
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.set_wait_flip(mut gcm: GcmState) {
     gcm.flip_status = CELL_GCM_FLIP_STATUS_DONE
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.set_wait_flip_unsafe(mut gcm: GcmState) {
     gcm.flip_status = CELL_GCM_FLIP_STATUS_DONE
 }
@@ -1021,6 +1060,8 @@ pub fn GcmState.set_display_buffer(mut gcm: GcmState, buffer_id: u32, offset: u3
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.display_buffer_count(gcm: GcmState) -> u32 {
     let n: u32 = 0u32
     for i in 0u64..CELL_GCM_MAX_DISPLAY_BUFFER_NUM {
@@ -1031,6 +1072,8 @@ pub fn GcmState.display_buffer_count(gcm: GcmState) -> u32 {
     n
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.offset_is_display(gcm: GcmState, offset: u32) -> bool {
     for i in 0u64..CELL_GCM_MAX_DISPLAY_BUFFER_NUM {
         if gcm.display_buffer_set[i] && gcm.display_buffers[i].offset == offset {
@@ -1040,6 +1083,9 @@ pub fn GcmState.offset_is_display(gcm: GcmState, offset: u32) -> bool {
     false
 }
 
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GcmState.get_display_buffer_by_flip_index(gcm: GcmState, index: u32) -> CellGcmDisplayInfo {
     let id = index.to_u64() % CELL_GCM_MAX_DISPLAY_BUFFER_NUM
     gcm.display_buffers[id]
@@ -1053,10 +1099,14 @@ pub fn GcmState.get_display_info(gcm: GcmState, index: u32) -> Option<CellGcmDis
     .Some(gcm.display_buffers[id])
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.get_current_display_buffer_id(gcm: GcmState) -> u32 {
     gcm.current_display_buffer_id
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.take_flip_pending(mut gcm: GcmState) -> bool {
     let v = gcm.flip_pending
     gcm.flip_pending = false
@@ -1154,7 +1204,6 @@ pub fn GcmState.set_flip_command_internal(mut gcm: GcmState, mut vm: ps3_vm.Gues
     gcm.set_flip(mut vm, ctx_ea, buffer_id)
 }
 
-@overflow(wrap)
 pub fn GcmState.set_flip_command_with_wait_label(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, buffer_id: u32, label_index: u32, label_value: u32) -> i32 {
     if label_index.to_u64() >= CELL_GCM_MAX_LABEL_COUNT {
         return CELL_GCM_ERROR_INVALID_VALUE
@@ -1295,7 +1344,9 @@ pub fn GcmState.pump_pending(mut gcm: GcmState) -> GcmPendingHandlers {
 // Labels, Reports, Timestamps, Tiles & Zcull
 // ============================================================================
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GcmState.get_label_address(gcm: GcmState, vm: ps3_vm.GuestVm, index: u32) -> u32 {
     let _ = gcm
     if index.to_u64() >= CELL_GCM_MAX_LABEL_COUNT {
@@ -1304,7 +1355,9 @@ pub fn GcmState.get_label_address(gcm: GcmState, vm: ps3_vm.GuestVm, index: u32)
     vm.hle_inject_base + GCM_LABEL_BASE_OFF + index * GCM_LABEL_STRIDE
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GcmState.read_label(gcm: GcmState, vm: ps3_vm.GuestVm, index: u32) -> u32 {
     let addr = gcm.get_label_address(vm, index)
     if addr == 0u32 { return 0u32 }
@@ -1319,6 +1372,8 @@ pub fn GcmState.write_label(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, index: u3
     vm.write_u32(addr, value)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.get_report(gcm: GcmState, report_type: u32, index: u32) -> u32 {
     let _ = report_type
     if index.to_u64() >= CELL_GCM_MAX_REPORT_COUNT {
@@ -1327,6 +1382,8 @@ pub fn GcmState.get_report(gcm: GcmState, report_type: u32, index: u32) -> u32 {
     gcm.report_data[index.to_u64()].value
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.get_report_data(gcm: GcmState, index: u32) -> Option<CellGcmReportData> {
     if index.to_u64() >= CELL_GCM_MAX_REPORT_COUNT {
         return .None
@@ -1334,6 +1391,8 @@ pub fn GcmState.get_report_data(gcm: GcmState, index: u32) -> Option<CellGcmRepo
     .Some(gcm.report_data[index.to_u64()])
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.get_report_data_location(gcm: GcmState, index: u32, location: u32) -> u32 {
     let _ = location
     gcm.get_report(0u32, index)
@@ -1434,6 +1493,8 @@ pub fn GcmState.get_zcull_info(gcm: GcmState, index: u8) -> Option<CellGcmZcullI
     .Some(gcm.zcull[idx])
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn GcmState.get_tiled_pitch_size(gcm: GcmState, size: u32) -> u32 {
     let _ = gcm
     lookup_tiled_pitch(size)
@@ -1986,7 +2047,6 @@ pub fn GcmState.fifo_recycle(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ctx_ea: 
 // sys_rsx_* Syscall Bridge
 // ============================================================================
 
-@overflow(wrap)
 pub fn GcmState.syscall_bringup(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, local_size: u32) -> u32 {
     if !gcm.initialized {
         let _ = gcm.init(mut vm, 0x10000u32, 0u32, 0u32)

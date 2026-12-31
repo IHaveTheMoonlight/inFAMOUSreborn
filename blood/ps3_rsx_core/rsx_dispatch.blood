@@ -48,7 +48,7 @@ pub enum RsxDispatchEvent {
     Flip { arg: u32 }
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct RsxDspSurface {
     pub color_format: u32
     pub depth_format: u32
@@ -66,6 +66,7 @@ pub struct RsxDspSurface {
     pub zeta_location: u32
 }
 
+@derive(Copy)
 pub struct RsxDspViewport {
     pub x: u32
     pub y: u32
@@ -156,6 +157,7 @@ priv fn dsp_dma_to_location(handle: u32) -> u32 {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mark_class(mut rsx: RsxDispatch, method: u32, count: u64, klass: u8) {
     let base = (method >> 2u32).to_u64()
     for i in 0u64..count {
@@ -253,25 +255,67 @@ pub fn RsxDispatch.new() -> RsxDispatch {
     d
 }
 
+@budget(max_heap_allocs: 0)
 pub fn rsx_dispatch_seed_registers(mut rsx: RsxDispatch, regs: [u32]) {
     let n = if regs.len() > RSX_DSP_NUM_REGS { RSX_DSP_NUM_REGS } else { regs.len() }
-    for i in 0u64..n {
-        rsx.regs[i] = regs[i]
+    let dst = rsx.regs.items.slice_mut(0u64, RSX_DSP_NUM_REGS)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(regs, i)
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        i = i + 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.u32x4.load_slice(regs, i)
+        std.simd.u32x4.store_slice(v, mut dst, i)
+        i = i + 4u64
+    }
+    while i < n {
+        dst[i] = regs[i]
+        i = i + 1u64
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn rsx_dispatch_seed_transform_program(mut rsx: RsxDispatch, words: [u32]) {
     let n = if words.len() > RSX_DSP_VP_WORDS { RSX_DSP_VP_WORDS } else { words.len() }
-    for i in 0u64..n {
-        rsx.vp[i] = words[i]
+    let dst = rsx.vp.items.slice_mut(0u64, RSX_DSP_VP_WORDS)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(words, i)
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        i = i + 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.u32x4.load_slice(words, i)
+        std.simd.u32x4.store_slice(v, mut dst, i)
+        i = i + 4u64
+    }
+    while i < n {
+        dst[i] = words[i]
+        i = i + 1u64
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn rsx_dispatch_seed_transform_constants(mut rsx: RsxDispatch, words: [u32]) {
     let max_w = RSX_DSP_NUM_CONSTANTS * 4u64
     let n = if words.len() > max_w { max_w } else { words.len() }
-    for i in 0u64..n {
-        rsx.constants[i] = words[i]
+    let dst = rsx.constants.items.slice_mut(0u64, max_w)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(words, i)
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        i = i + 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.u32x4.load_slice(words, i)
+        std.simd.u32x4.store_slice(v, mut dst, i)
+        i = i + 4u64
+    }
+    while i < n {
+        dst[i] = words[i]
+        i = i + 1u64
     }
 }
 
@@ -285,6 +329,7 @@ priv fn vtx_const_set(mut rsx: RsxDispatch, attr: u32, c: u32, v: f32) {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vtx_const_fold(mut rsx: RsxDispatch, m: u32, arg: u32) {
     if m >= 0x1E40u32 && m < 0x1E80u32 {
         let attr = (m - 0x1E40u32) >> 2u32
@@ -455,6 +500,7 @@ pub fn rsx_dispatch_method(mut rsx: RsxDispatch, method_in: u32, arg: u32) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn dsp_process_transform_constants_packet(mut rsx: RsxDispatch, method: u32, count: u32, src_be: [u8], src_off: u64) -> bool {
     if count == 0u32 || (method & 3u32) != 0u32 {
         return false
@@ -513,19 +559,15 @@ pub fn dsp_process_transform_constants_packet(mut rsx: RsxDispatch, method: u32,
     let s_off = sp
     let d_off = base_u
     let r_off = reg_base
+    let one8 = std.simd.u32x8.splat(1u32)
+    let one4 = std.simd.u32x4.splat(1u32)
     while k + 8u32 <= n {
         let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, s_off), sw32_32))
         let v = std.simd.u32x8.load(b, 0u64)
         std.simd.u32x8.store_slice(v, mut consts, d_off)
         std.simd.u32x8.store_slice(v, mut regs, r_off)
-        seen[r_off] = seen[r_off] + 1u32
-        seen[r_off + 1u64] = seen[r_off + 1u64] + 1u32
-        seen[r_off + 2u64] = seen[r_off + 2u64] + 1u32
-        seen[r_off + 3u64] = seen[r_off + 3u64] + 1u32
-        seen[r_off + 4u64] = seen[r_off + 4u64] + 1u32
-        seen[r_off + 5u64] = seen[r_off + 5u64] + 1u32
-        seen[r_off + 6u64] = seen[r_off + 6u64] + 1u32
-        seen[r_off + 7u64] = seen[r_off + 7u64] + 1u32
+        let seen_v = std.simd.u32x8.load_slice(seen, r_off)
+        std.simd.u32x8.store_slice(std.simd.u32x8.wrapping_add(seen_v, one8), mut seen, r_off)
         s_off = s_off + 32u64
         d_off = d_off + 8u64
         r_off = r_off + 8u64
@@ -536,10 +578,8 @@ pub fn dsp_process_transform_constants_packet(mut rsx: RsxDispatch, method: u32,
         let v = std.simd.u32x4.load(b, 0u64)
         std.simd.u32x4.store_slice(v, mut consts, d_off)
         std.simd.u32x4.store_slice(v, mut regs, r_off)
-        seen[r_off] = seen[r_off] + 1u32
-        seen[r_off + 1u64] = seen[r_off + 1u64] + 1u32
-        seen[r_off + 2u64] = seen[r_off + 2u64] + 1u32
-        seen[r_off + 3u64] = seen[r_off + 3u64] + 1u32
+        let seen_v = std.simd.u32x4.load_slice(seen, r_off)
+        std.simd.u32x4.store_slice(std.simd.u32x4.wrapping_add(seen_v, one4), mut seen, r_off)
         s_off = s_off + 16u64
         d_off = d_off + 4u64
         r_off = r_off + 4u64
@@ -562,6 +602,7 @@ pub fn dsp_process_transform_constants_packet(mut rsx: RsxDispatch, method: u32,
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u32, src_be: [u8], src_off: u64) -> bool {
     if count == 0u32 || (method & 3u32) != 0u32 {
         return false
@@ -587,10 +628,48 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
         let reg_base = (method >> 2u32).to_u64()
         let regs = rsx.regs.items.slice_mut(0u64, RSX_DSP_NUM_REGS)
         let seen = rsx.seen.items.slice_mut(0u64, RSX_DSP_NUM_REGS)
-        for i in 0u32..count {
-            let iu = i.to_u64()
-            regs[reg_base + iu] = ps3_core.read_be_u32(src_be, src_off + iu * 4u64)
-            seen[reg_base + iu] = seen[reg_base + iu] + 1u32
+        let sw32_32 = std.simd.u8x32.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let sw32_16 = std.simd.u8x16.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let one8 = std.simd.u32x8.splat(1u32)
+        let one4 = std.simd.u32x4.splat(1u32)
+        let n = count.to_u64()
+        let k: u64 = 0u64
+        let s_off = src_off
+        let r_off = reg_base
+        while k + 8u64 <= n {
+            let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, s_off), sw32_32))
+            let v = std.simd.u32x8.load(b, 0u64)
+            std.simd.u32x8.store_slice(v, mut regs, r_off)
+            let seen_v = std.simd.u32x8.load_slice(seen, r_off)
+            std.simd.u32x8.store_slice(std.simd.u32x8.wrapping_add(seen_v, one8), mut seen, r_off)
+            s_off = s_off + 32u64
+            r_off = r_off + 8u64
+            k = k + 8u64
+        }
+        while k + 4u64 <= n {
+            let b = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, s_off), sw32_16))
+            let v = std.simd.u32x4.load(b, 0u64)
+            std.simd.u32x4.store_slice(v, mut regs, r_off)
+            let seen_v = std.simd.u32x4.load_slice(seen, r_off)
+            std.simd.u32x4.store_slice(std.simd.u32x4.wrapping_add(seen_v, one4), mut seen, r_off)
+            s_off = s_off + 16u64
+            r_off = r_off + 4u64
+            k = k + 4u64
+        }
+        while k < n {
+            regs[r_off] = ps3_core.read_be_u32(src_be, s_off)
+            seen[r_off] = seen[r_off] + 1u32
+            s_off = s_off + 4u64
+            r_off = r_off + 1u64
+            k = k + 1u64
         }
         return true
     }
@@ -673,21 +752,25 @@ pub fn dsp_coalesce_draw_index_packet(mut rsx: RsxDispatch, count: u32, start_id
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_reg(rsx: RsxDispatch, method: u32) -> u32 {
     rsx.regs[((method & 0xFFFFCu32) >> 2u32).to_u64()]
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_clear_color(rsx: RsxDispatch) -> u32 {
     rsx_dsp_reg(rsx, NV4097_SET_COLOR_CLEAR_VALUE)
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_clear_zstencil(rsx: RsxDispatch) -> u32 {
     rsx_dsp_reg(rsx, NV4097_SET_ZSTENCIL_CLEAR_VALUE)
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_get_surface(rsx: RsxDispatch) -> RsxDspSurface {
     let fmt = rsx_dsp_reg(rsx, NV4097_SET_SURFACE_FORMAT)
     let h = rsx_dsp_reg(rsx, NV4097_SET_SURFACE_CLIP_HORIZONTAL)
@@ -726,6 +809,7 @@ pub fn rsx_dsp_get_surface(rsx: RsxDispatch) -> RsxDspSurface {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_get_viewport(rsx: RsxDispatch) -> RsxDspViewport {
     let h = rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_HORIZONTAL)
     let v = rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_VERTICAL)
@@ -748,6 +832,7 @@ pub fn rsx_dsp_get_viewport(rsx: RsxDispatch) -> RsxDspViewport {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_get_vertex_attr(rsx: RsxDispatch, index: u32) -> RsxDspVertexAttr {
     if index.to_u64() >= RSX_DSP_NUM_VERTEX_ATTR {
         return RsxDspVertexAttr { vtype: 0u32, size: 0u32, stride: 0u32, frequency: 0u32, offset: 0u32, location: 0u32 }
@@ -765,22 +850,26 @@ pub fn rsx_dsp_get_vertex_attr(rsx: RsxDispatch, index: u32) -> RsxDspVertexAttr
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_vertex_data_base_offset(rsx: RsxDispatch) -> u32 {
     rsx_dsp_reg(rsx, NV4097_SET_VERTEX_DATA_BASE_OFFSET)
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_vertex_data_base_index(rsx: RsxDispatch) -> u32 {
     rsx_dsp_reg(rsx, NV4097_SET_VERTEX_DATA_BASE_INDEX)
 }
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_resolve_vertex_index(index: u32, base_index: u32) -> u32 {
     (index + base_index) & 0x000FFFFFu32
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_get_index_array(rsx: RsxDispatch) -> RsxDspIndexArray {
     let offset = rsx_dsp_reg(rsx, NV4097_SET_INDEX_ARRAY_ADDRESS)
     let fmt = rsx_dsp_reg(rsx, NV4097_SET_INDEX_ARRAY_DMA)
@@ -792,6 +881,7 @@ pub fn rsx_dsp_get_index_array(rsx: RsxDispatch) -> RsxDspIndexArray {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_get_texture(rsx: RsxDispatch, unit: u32) -> RsxDspTexture {
     if unit.to_u64() >= RSX_DSP_NUM_TEXTURES {
         return RsxDspTexture {
@@ -826,6 +916,7 @@ pub fn rsx_dsp_get_texture(rsx: RsxDispatch, unit: u32) -> RsxDspTexture {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_get_vertex_texture(rsx: RsxDispatch, unit: u32) -> RsxDspVertexTexture {
     if unit.to_u64() >= RSX_DSP_NUM_VERTEX_TEXTURES {
         return RsxDspVertexTexture {
@@ -858,6 +949,8 @@ pub fn rsx_dsp_get_vertex_texture(rsx: RsxDispatch, unit: u32) -> RsxDspVertexTe
     }
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_constant(rsx: RsxDispatch, slot: u32) -> [u32; 4] {
     let s = if slot.to_u64() < RSX_DSP_NUM_CONSTANTS { slot.to_u64() } else { 0u64 }
     let base = s * 4u64
@@ -869,21 +962,29 @@ pub fn rsx_dsp_constant(rsx: RsxDispatch, slot: u32) -> [u32; 4] {
     ]
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_fragment_program(rsx: RsxDispatch) -> (u32, u32) {
     let v = rsx_dsp_reg(rsx, NV4097_SET_SHADER_PROGRAM)
     let loc = if (v & 3u32) == 2u32 { RSX_LOCATION_MAIN } else { RSX_LOCATION_LOCAL }
     (v & 0xFFFFFFFCu32, loc)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_shader_control(rsx: RsxDispatch) -> u32 {
     rsx_dsp_reg(rsx, NV4097_SET_SHADER_CONTROL)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_vp_start(rsx: RsxDispatch) -> u32 {
     rsx_dsp_reg(rsx, NV4097_SET_TRANSFORM_PROGRAM_START)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_restart_index_enabled(rsx: RsxDispatch, index_is_u32: bool) -> bool {
     if rsx_dsp_reg(rsx, NV4097_SET_RESTART_INDEX_ENABLE) == 0u32 {
         return false
@@ -894,11 +995,14 @@ pub fn rsx_dsp_restart_index_enabled(rsx: RsxDispatch, index_is_u32: bool) -> bo
     true
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_restart_index(rsx: RsxDispatch) -> u32 {
     rsx_dsp_reg(rsx, NV4097_SET_RESTART_INDEX)
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_dsp_vertex_default(rsx: RsxDispatch, index: u32) -> [f32; 4] {
     if index.to_u64() >= RSX_DSP_NUM_VERTEX_ATTR {
         return [0.0f32, 0.0f32, 0.0f32, 1.0f32]

@@ -39,6 +39,7 @@ pub const CELL_VIDEO_OUT_DISPLAY_MODE_1920_1080_59_94HZ: u32 = 0x00000008u32
 pub const CELL_VIDEO_OUT_DISPLAY_MODE_1280_720_50HZ: u32 = 0x00000040u32
 pub const CELL_VIDEO_OUT_DISPLAY_MODE_1920_1080_50HZ: u32 = 0x00000080u32
 
+@derive(Copy)
 pub struct VideoOutState {
     pub resolution_id: u8
     pub color_format: u8
@@ -46,6 +47,8 @@ pub struct VideoOutState {
     pub pitch: u32
 }
 
+@budget(max_heap_allocs: 0)
+@inline
 pub fn VideoOutState.new() -> VideoOutState {
     VideoOutState {
         resolution_id: CELL_VIDEO_OUT_RESOLUTION_720.to_u8(),
@@ -55,6 +58,8 @@ pub fn VideoOutState.new() -> VideoOutState {
     }
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn video_out_resolution_wh(res_id: u32) -> (u16, u16) {
     match res_id {
         1 => (1920u16, 1080u16),
@@ -69,6 +74,8 @@ pub fn video_out_resolution_wh(res_id: u32) -> (u16, u16) {
     }
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn VideoOutState.set_resolution(mut vo: VideoOutState, res_id: u8) {
     vo.resolution_id = res_id
     let (w, _h) = video_out_resolution_wh(res_id.to_u32())
@@ -76,6 +83,7 @@ pub fn VideoOutState.set_resolution(mut vo: VideoOutState, res_id: u8) {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn VideoOutState.get_state(vo: VideoOutState, mut vm: ps3_vm.GuestVm, video_out: u32, device_index: u32, state_ea: u32) -> i32 {
     let _ = device_index
     if state_ea == 0u32 {
@@ -99,6 +107,7 @@ pub fn VideoOutState.get_state(vo: VideoOutState, mut vm: ps3_vm.GuestVm, video_
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn VideoOutState.get_resolution(vo: VideoOutState, mut vm: ps3_vm.GuestVm, res_id: u32, res_ea: u32) -> i32 {
     let _ = vo
     if res_ea == 0u32 {
@@ -111,6 +120,7 @@ pub fn VideoOutState.get_resolution(vo: VideoOutState, mut vm: ps3_vm.GuestVm, r
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn VideoOutState.configure(mut vo: VideoOutState, vm: ps3_vm.GuestVm, video_out: u32, cfg_ea: u32) -> i32 {
     if cfg_ea == 0u32 {
         return CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER
@@ -132,6 +142,7 @@ pub fn VideoOutState.configure(mut vo: VideoOutState, vm: ps3_vm.GuestVm, video_
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn VideoOutState.get_configuration(vo: VideoOutState, mut vm: ps3_vm.GuestVm, video_out: u32, cfg_ea: u32) -> i32 {
     if cfg_ea == 0u32 {
         return CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER
@@ -148,6 +159,7 @@ pub fn VideoOutState.get_configuration(vo: VideoOutState, mut vm: ps3_vm.GuestVm
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn VideoOutState.get_device_info(vo: VideoOutState, mut vm: ps3_vm.GuestVm, video_out: u32, device_index: u32, info_ea: u32) -> i32 {
     let _ = vo
     let _ = device_index
@@ -182,11 +194,15 @@ pub fn VideoOutState.get_device_info(vo: VideoOutState, mut vm: ps3_vm.GuestVm, 
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn VideoOutState.get_number_of_device(vo: VideoOutState, video_out: u32) -> i32 {
     let _ = vo
     if video_out == CELL_VIDEO_OUT_PRIMARY { 1i32 } else { 0i32 }
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn VideoOutState.get_resolution_availability(vo: VideoOutState, video_out: u32, res_id: u32, aspect: u32, option: u32) -> i32 {
     let _ = vo
     let _ = res_id
@@ -263,6 +279,7 @@ pub struct RescState {
     pub pending_vblank_cb: bool
 }
 
+@budget(max_heap_allocs: 0)
 pub fn RescState.new() -> RescState {
     RescState {
         initialized: false,
@@ -322,10 +339,14 @@ pub fn RescState.init(mut resc: RescState, vm: ps3_vm.GuestVm, init_cfg_ea: u32)
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn RescState.exit(mut resc: RescState) {
     resc.initialized = false
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn RescState.set_display_mode(mut resc: RescState, display_mode: u32) -> i32 {
     if !resc.initialized {
         return CELL_RESC_ERROR_NOT_INITIALIZED
@@ -360,6 +381,7 @@ pub fn RescState.get_buffer_size(resc: RescState, mut vm: ps3_vm.GuestVm, color_
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn RescState.set_buffer_address(resc: RescState, color_buf: u32, vtx_buf: u32, frag_buf: u32) -> i32 {
     let _ = color_buf
     let _ = vtx_buf
@@ -432,11 +454,15 @@ pub fn RescState.set_convert_and_flip(mut resc: RescState, mut gcm: GcmState, mu
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn RescState.set_flip_handler(mut resc: RescState, opd: u32) -> i32 {
     resc.flip_handler_opd = opd
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn RescState.set_vblank_handler(mut resc: RescState, opd: u32) -> i32 {
     resc.vblank_handler_opd = opd
     ps3_core.CELL_OK
@@ -458,10 +484,13 @@ pub fn RescState.get_last_flip_time(resc: RescState, mut vm: ps3_vm.GuestVm, tim
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn RescState.reset_flip_status(mut resc: RescState) {
     resc.flip_status = 1i32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn RescState.get_flip_status(mut resc: RescState) -> i32 {
     if resc.flip_status == 1i32 {
         resc.flip_status = 0i32
@@ -476,6 +505,8 @@ pub fn RescState.get_flip_status(mut resc: RescState) -> i32 {
     resc.flip_status
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn RescState.set_pal_interpolate_drop_flex_ratio(mut resc: RescState, ratio: f32) -> i32 {
     resc.pal_ratio = ratio
     ps3_core.CELL_OK
@@ -496,6 +527,8 @@ pub fn RescState.create_interlace_table(resc: RescState, mut vm: ps3_vm.GuestVm,
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn RescState.adjust_aspect_ratio(mut resc: RescState, horizontal: f32, vertical: f32) -> i32 {
     if !resc.initialized {
         return CELL_RESC_ERROR_NOT_INITIALIZED

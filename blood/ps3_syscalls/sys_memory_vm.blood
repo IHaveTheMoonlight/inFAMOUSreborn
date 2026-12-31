@@ -131,6 +131,7 @@ pub fn sys_memory_free(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext)
 }
 
 // r3 = struct { u32 total, u32 available }* out
+@budget(max_heap_allocs: 0)
 pub fn sys_memory_get_user_memory_size(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let out_ea = ctx.arg(0u64).to_u32()
     if out_ea != 0u32 {
@@ -144,6 +145,7 @@ pub fn sys_memory_get_user_memory_size(kernel: Lv2Kernel, mut ctx: ps3_cpu_state
 
 // r3 = addr, r4 = sys_page_attribute_t* out (0x18 bytes BE)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sys_memory_get_page_attribute(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let addr = ctx.arg(0u64).to_u32()
     let attr_ea = ctx.arg(1u64).to_u32()
@@ -220,6 +222,7 @@ pub fn sys_memory_container_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_stat
 }
 
 // r3 = container_id, r4 = struct { u32 total, u32 used }* out
+@budget(max_heap_allocs: 0)
 pub fn sys_memory_container_get_size(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let cid = ctx.arg(0u64).to_u32()
     let out_ea = ctx.arg(1u64).to_u32()
@@ -270,6 +273,7 @@ pub fn sys_mmapper_allocate_address(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_stat
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@inline
 @budget(max_heap_allocs: 0)
 pub fn sys_mmapper_free_address(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret(mut ctx, ps3_core.CELL_OK)
@@ -529,6 +533,7 @@ pub fn sys_vm_advisory_nop(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
 //   +0x00 u64 page_fault_ppu, +0x08 u64 page_fault_spu,
 //   +0x10 u64 page_in, +0x18 u64 page_out,
 //   +0x20 u64 pmem_total, +0x28 u64 pmem_used, +0x30 u64 timestamp)
+@budget(max_heap_allocs: 0)
 pub fn sys_vm_get_statistics(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let addr = ctx.arg(0u64).to_u32()
     let out_ea = ctx.arg(1u64).to_u32()

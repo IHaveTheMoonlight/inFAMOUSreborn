@@ -4,6 +4,7 @@ namespace ps3_syscalls
 // Deterministic Timer Progression & Optional Host Clock Sync
 // ============================================================================
 
+@inline
 @budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.timebase_now(kernel: Lv2Kernel) -> u64 {
     let secs = kernel.now_usec / 1000000u64
@@ -90,6 +91,7 @@ pub fn sys_timer_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_timer_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let tid = ctx.arg(0u64).to_u32()
     if tid == 0u32 || tid.to_u64() > kernel.timers.len() {
@@ -106,6 +108,7 @@ pub fn sys_timer_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContex
 
 // r3 = timer_id, r4 = sys_timer_information_t* out
 // Layout (BE): +0x00 u64 next_expiration_time, +0x08 u64 period, +0x10 u32 timer_state, +0x14 u32 pad
+@budget(max_heap_allocs: 0)
 pub fn sys_timer_get_information(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let tid = ctx.arg(0u64).to_u32()
     let out_ea = ctx.arg(1u64).to_u32()
@@ -127,6 +130,7 @@ pub fn sys_timer_get_information(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
 }
 
 // r3 = timer_id, r4 = base_time, r5 = period_usec
+@budget(max_heap_allocs: 0)
 pub fn sys_timer_start(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let tid = ctx.arg(0u64).to_u32()
     let base_time = ctx.arg(1u64)
@@ -152,6 +156,7 @@ pub fn sys_timer_start(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext)
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_timer_stop(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let tid = ctx.arg(0u64).to_u32()
     if tid == 0u32 || tid.to_u64() > kernel.timers.len() {
@@ -166,6 +171,7 @@ pub fn sys_timer_stop(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) 
 }
 
 // r3 = timer_id, r4 = queue_id, r5 = source, r6 = data1
+@budget(max_heap_allocs: 0)
 pub fn sys_timer_connect_event_queue(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let tid = ctx.arg(0u64).to_u32()
     let qid = ctx.arg(1u64).to_u32()
@@ -190,6 +196,7 @@ pub fn sys_timer_connect_event_queue(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_sta
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_timer_disconnect_event_queue(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let tid = ctx.arg(0u64).to_u32()
     if tid == 0u32 || tid.to_u64() > kernel.timers.len() {
@@ -203,6 +210,7 @@ pub fn sys_timer_disconnect_event_queue(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_timer_usleep(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let usec = ctx.arg(0u64)
     if usec > 0u64 {
@@ -211,6 +219,7 @@ pub fn sys_timer_usleep(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sys_timer_sleep(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let sec = ctx.arg(0u64).to_u32()
     if sec > 0u32 {
@@ -224,6 +233,7 @@ pub fn sys_timer_sleep(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext)
 // ============================================================================
 
 // r3 = s32* timezone_out, r4 = s32* summertime_out
+@budget(max_heap_allocs: 0)
 pub fn sys_time_get_timezone(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let tz_ea = ctx.arg(0u64).to_u32()
     let dst_ea = ctx.arg(1u64).to_u32()
@@ -237,6 +247,7 @@ pub fn sys_time_get_timezone(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContex
 }
 
 // r3 = u64* sec_out, r4 = u64* nsec_out
+@budget(max_heap_allocs: 0)
 pub fn sys_time_get_current_time(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let sec_ea = ctx.arg(0u64).to_u32()
     let nsec_ea = ctx.arg(1u64).to_u32()
@@ -252,11 +263,15 @@ pub fn sys_time_get_current_time(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
 }
 
 // Returns microseconds in r3 (and 0 if querying via return register)
+@inline
+@budget(max_heap_allocs: 0)
 pub fn sys_time_get_system_time(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret_u64(mut ctx, kernel.now_usec)
 }
 
 // Returns 79800000 Hz in r3
+@inline
+@budget(max_heap_allocs: 0)
 pub fn sys_time_get_timebase_frequency(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     set_ret_u64(mut ctx, PS3_TIMEBASE_FREQ)
 }

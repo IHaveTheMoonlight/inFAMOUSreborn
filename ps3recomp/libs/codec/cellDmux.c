@@ -281,14 +281,15 @@ s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
      * is sufficient for games that simply shuttle data through the
      * demux -> vdec/adec pipeline.
      */
-    u32 done_mask = 0;
+    u32 next_es = 0;
     for (;;) {
-        /* Reload per iteration: a callback may disable/re-enable an ES. */
-        const u32 active = dmux->esMask & ~done_mask;
+        /* Reload per iteration: a callback may disable/re-enable an ES. The
+         * cursor excludes lower indices already visited this call, exactly
+         * like the old loop counter, without maintaining a seen bitmask. */
+        const u32 active = dmux->esMask & (~0u << next_es);
         if (!active)
             break;
         const u32 i = (u32)dmux_ctz32(active);
-        done_mask |= (1u << (i + 1u)) - 1u;   /* bits 0..i are now seen */
 
         DmuxEsSlot* es = &s_es[i];
         const u32 seq = dmux->auSeqNo;
@@ -313,6 +314,7 @@ s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
             es->esCbFunc(handle, i,
                          CELL_DMUX_ES_MSG_TYPE_AU_FOUND,
                          0, es->esCbArg);
+        next_es = i + 1u;
     }
 
     dmux->auSeqNo++;

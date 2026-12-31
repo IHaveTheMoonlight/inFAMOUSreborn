@@ -44,6 +44,17 @@
   #define ATRAC_SIMD_NEON 1
 #endif
 
+/* Keep the large pack loops and the frame decoder out of cellAtracDecode's
+ * hot frame: inlining all of them made both GCC and Clang spill layout state
+ * around the calls and forced a stack canary on every Decode call. */
+#if defined(__clang__) || defined(__GNUC__)
+  #define ATRAC_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+  #define ATRAC_NOINLINE __declspec(noinline)
+#else
+  #define ATRAC_NOINLINE
+#endif
+
 #define AT3P_SAMPLES   2048
 #define AT3P_DELAY     0x170
 #define ATRAC_MAX_SLOTS 16
@@ -188,7 +199,7 @@ static PPU_MEM_NOINLINE void atrac_log_setdata(u32 handle, u32 channels, u32 fra
             handle, channels, frames, first, end, loop_start, loop_end);
 }
 
-static int decode_frame(AtracSlot* s, s32 k)
+static ATRAC_NOINLINE int decode_frame(AtracSlot* s, s32 k)
 {
     if (s->pcm_frame == k) return 0;
     if (s->next_frame > k) {
@@ -289,14 +300,17 @@ static inline void atrac_store_be32(u8* dst, u32 bits)
 static inline __m128i atrac_bswap32x4_sse2(__m128i v)
 {
     v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
-    return _mm_or_si128(_mm_slli_epi32(v, 16), _mm_srli_epi32(v, 16));
+    /* Swap the 16-bit halves of all four lanes with two shuffles instead of
+     * a shift/or pair (saves one uop per 4 samples on SSE2-only targets). */
+    v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2,3,0,1));
+    return _mm_shufflehi_epi16(v, _MM_SHUFFLE(2,3,0,1));
 }
 #endif
 
 /* Pack host float PCM as interleaved big-endian float words (same byte order
  * ps3_bswap32 + memcpy produces). The vector loops are unrolled to fill
  * 128-byte / 64-byte output lines per iteration; the scalar tail is exact. */
-static void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, const float* p1, s32 n)
+static ATRAC_NOINLINE void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, const float* p1, s32 n)
 {
     s32 i = 0;
 #if defined(ATRAC_SIMD_AVX2)
@@ -406,6 +420,33 @@ static void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, const float* p1, 
                          _mm_unpackhi_epi32(l, r));
     }
 #elif defined(ATRAC_SIMD_SSE2)
+    for (; i + 16 <= n; i += 16) {
+        const __m128i l0 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i)));
+        const __m128i r0 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i)));
+        const __m128i l1 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 4)));
+        const __m128i r1 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i + 4)));
+        const __m128i l2 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 8)));
+        const __m128i r2 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i + 8)));
+        const __m128i l3 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 12)));
+        const __m128i r3 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i + 12)));
+        u8* d = dst + (size_t)i * 8u;
+        _mm_storeu_si128((__m128i*)(void*)d,         _mm_unpacklo_epi32(l0, r0));
+        _mm_storeu_si128((__m128i*)(void*)(d + 16),  _mm_unpackhi_epi32(l0, r0));
+        _mm_storeu_si128((__m128i*)(void*)(d + 32),  _mm_unpacklo_epi32(l1, r1));
+        _mm_storeu_si128((__m128i*)(void*)(d + 48),  _mm_unpackhi_epi32(l1, r1));
+        _mm_storeu_si128((__m128i*)(void*)(d + 64),  _mm_unpacklo_epi32(l2, r2));
+        _mm_storeu_si128((__m128i*)(void*)(d + 80),  _mm_unpackhi_epi32(l2, r2));
+        _mm_storeu_si128((__m128i*)(void*)(d + 96),  _mm_unpacklo_epi32(l3, r3));
+        _mm_storeu_si128((__m128i*)(void*)(d + 112), _mm_unpackhi_epi32(l3, r3));
+    }
     for (; i + 8 <= n; i += 8) {
         const __m128i l0 = atrac_bswap32x4_sse2(
             _mm_castps_si128(_mm_loadu_ps(p0 + i)));
@@ -492,7 +533,7 @@ static void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, const float* p1, 
     }
 }
 
-static void atrac_pack_pcm_mono_be(u8* dst, const float* p0, s32 n)
+static ATRAC_NOINLINE void atrac_pack_pcm_mono_be(u8* dst, const float* p0, s32 n)
 {
     s32 i = 0;
 #if defined(ATRAC_SIMD_AVX2)

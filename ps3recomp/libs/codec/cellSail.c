@@ -15,6 +15,16 @@
 #include <stdlib.h>   /* getenv -- Clang errors on the implicit declaration MSVC allows */
 #include "../guest_struct.h"   /* GUEST_EA, guest_struct_load/store */
 
+/* Hot helper outliner: keeps the three-notify playback sequence out of every
+ * player entry frame (Clang otherwise inlines it and spills four registers). */
+#if defined(__clang__) || defined(__GNUC__)
+  #define SAIL_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+  #define SAIL_NOINLINE __declspec(noinline)
+#else
+  #define SAIL_NOINLINE
+#endif
+
 /* Internal state */
 
 static int s_initialized = 0;
@@ -315,7 +325,7 @@ s32 cellSailPlayerDestroy(CellSailPlayerHandle handle)
 enum { SAIL_CALL_BOOT = 1, SAIL_CALL_OPEN_STREAM = 2, SAIL_CALL_CLOSE_STREAM = 3,
        SAIL_CALL_START = 10, SAIL_CALL_STOP = 11 };
 
-static inline void sail_notify(int slot, u32 major, u32 minor, u64 arg0)
+static SAIL_NOINLINE void sail_notify(int slot, u32 major, u32 minor, u64 arg0)
 {
     if (slot < 0 || !g_ps3_guest_caller) return;
     const u32 cb = s_sail_players[slot].callback_ea;
@@ -337,7 +347,7 @@ enum { SAIL_ST_BOOT_TRANSITION = 1, SAIL_ST_CLOSED = 2, SAIL_ST_OPEN_TRANSITION 
        SAIL_ST_STOP_TRANSITION = 7, SAIL_ST_CLOSE_TRANSITION = 8 };
 
 /* One synchronous call: transition state, completion, settled state. */
-static void sail_call(int slot, u32 call, u32 via, u32 to)
+static SAIL_NOINLINE void sail_call(int slot, u32 call, u32 via, u32 to)
 {
     sail_notify(slot, SAIL_EV_STATE_CHANGED, 0, via);
     sail_notify(slot, SAIL_EV_CALL_COMPLETED, call, 0);
@@ -755,6 +765,40 @@ static PPU_MEM_NOINLINE void sail_copy8_reserved(u32 dst_ea, const u8* src,
     spu_lockline_unlock();
 }
 
+/* Reserved fast-path copy: read the source before taking the lock line, like
+ * the original inlined sequence. Kept out of line with no caller stack array. */
+static PPU_MEM_NOINLINE void sail_copy8_reserved_from(u32 dst_ea, u32 src_ea,
+                                                      u32 first_hit)
+{
+    u8 raw8[8];
+    memcpy(raw8, vm_ptr8(src_ea), 8u);
+    sail_copy8_reserved(dst_ea, raw8, first_hit);
+}
+
+/* Watched/reserved/coherent copy path, kept out of line so the common entry
+ * has no local buffer / stack canary and just the gate + one 8-byte copy. */
+static PPU_MEM_NOINLINE void sail_mem_allocator_copy_slow(u32 alloc_ea, u32 funcs_ea)
+{
+    u8 raw8[8];
+    memcpy(raw8, vm_ptr8(funcs_ea), 8u);
+    if (g_ww_hi && alloc_ea < g_ww_hi && (u64)alloc_ea + 8u > g_ww_lo) {
+        u32 p0, p1;
+        memcpy(&p0, raw8 + 0, 4); memcpy(&p1, raw8 + 4, 4);
+        PS3_WW_CHECK(alloc_ea + 0, ps3_bswap32(p0), 4);
+        PS3_WW_CHECK(alloc_ea + 4, ps3_bswap32(p1), 4);
+    }
+    uint32_t first_hit = 0;
+    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(alloc_ea, 8u, &first_hit))) {
+        sail_copy8_reserved(alloc_ea, raw8, first_hit);
+    } else {
+        memcpy(vm_ptr8(alloc_ea), raw8, 8u);
+    }
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        ppu_resv_break_store(alloc_ea + 0);
+        ppu_resv_break_store(alloc_ea + 4);
+    }
+}
+
 s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
                                      CellSailMemAllocatorFuncs* pFuncs)
 {
@@ -768,33 +812,14 @@ s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
     sail_log_mem_allocator_init(alloc_ea, funcs_ea);
     if (!alloc_ea) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     if (funcs_ea) {
-        if (!PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u)) {
+        if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u)) {
+            sail_mem_allocator_copy_slow(alloc_ea, funcs_ea);
+        } else {
             uint32_t first_hit = 0;
             if (PPU_MEM_UNLIKELY(vm_block_first_reserved(alloc_ea, 8u, &first_hit))) {
-                u8 raw8[8];
-                memcpy(raw8, vm_ptr8(funcs_ea), 8u);
-                sail_copy8_reserved(alloc_ea, raw8, first_hit);
+                sail_copy8_reserved_from(alloc_ea, funcs_ea, first_hit);
             } else {
                 memcpy(vm_ptr8(alloc_ea), vm_ptr8(funcs_ea), 8u);
-            }
-        } else {
-            u8 raw8[8];
-            memcpy(raw8, vm_ptr8(funcs_ea), 8u);
-            if (g_ww_hi && alloc_ea < g_ww_hi && (u64)alloc_ea + 8u > g_ww_lo) {
-                u32 p0, p1;
-                memcpy(&p0, raw8 + 0, 4); memcpy(&p1, raw8 + 4, 4);
-                PS3_WW_CHECK(alloc_ea + 0, ps3_bswap32(p0), 4);
-                PS3_WW_CHECK(alloc_ea + 4, ps3_bswap32(p1), 4);
-            }
-            uint32_t first_hit = 0;
-            if (PPU_MEM_UNLIKELY(vm_block_first_reserved(alloc_ea, 8u, &first_hit))) {
-                sail_copy8_reserved(alloc_ea, raw8, first_hit);
-            } else {
-                memcpy(vm_ptr8(alloc_ea), raw8, 8u);
-            }
-            if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
-                ppu_resv_break_store(alloc_ea + 0);
-                ppu_resv_break_store(alloc_ea + 4);
             }
         }
     }

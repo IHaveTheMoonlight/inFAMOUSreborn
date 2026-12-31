@@ -72,8 +72,20 @@ static inline int atrac3p_alloc(void)
     return free_mask ? atrac3p_ctz32(free_mask) : -1;
 }
 
-static PPU_MEM_NOINLINE void atrac3p_write_pcm_info_slow(u32 ea, const u32* words)
+#if !defined(ATRAC3P_SIMD_SSSE3) && !defined(ATRAC3P_SIMD_SSE2) && \
+    !defined(ATRAC3P_SIMD_NEON)
+static inline void atrac3p_put_be32(u8* dst, u32 v)
 {
+    const u32 raw = ps3_bswap32(v);
+    memcpy(dst, &raw, 4);
+}
+#endif
+
+/* Cold per-word path: build the four words here instead of in the caller's
+ * frame so the hot entry points need no local array / stack canary. */
+static PPU_MEM_NOINLINE void atrac3p_write_pcm_info_slow(u32 ea, u32 ch, u32 sr)
+{
+    const u32 words[4] = { ch, sr, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
     for (u32 i = 0; i < 4u; i++)
         vm_write32(ea + i * 4u, words[i]);
 }
@@ -87,8 +99,7 @@ static inline void atrac3p_write_pcm_info(u32 ea, const Atrac3pSlot* s)
     const u32 sr = s->sampleRate;
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, 16u, NULL))) {
-        const u32 words[4] = { ch, sr, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
-        atrac3p_write_pcm_info_slow(ea, words);
+        atrac3p_write_pcm_info_slow(ea, ch, sr);
         return;
     }
     u8* dst = vm_ptr8(ea);
@@ -102,19 +113,21 @@ static inline void atrac3p_write_pcm_info(u32 ea, const Atrac3pSlot* s)
     __m128i v = _mm_setr_epi32((int)ch, (int)sr,
                                CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16);
     v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
-    v = _mm_or_si128(_mm_slli_epi32(v, 16), _mm_srli_epi32(v, 16));
+    v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2,3,0,1));
+    v = _mm_shufflehi_epi16(v, _MM_SHUFFLE(2,3,0,1));
     _mm_storeu_si128((__m128i*)(void*)dst, v);
 #elif defined(ATRAC3P_SIMD_NEON)
-    const u32 words[4] = { ch, sr, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
-    const uint32x4_t v = vld1q_u32((const uint32_t*)(const void*)words);
-    const uint8x16_t b = vrev32q_u8(vreinterpretq_u8_u32(v));
-    vst1q_u32((uint32_t*)(void*)dst, vreinterpretq_u32_u8(b));
+    uint32x4_t v = vdupq_n_u32(0);
+    v = vsetq_lane_u32(ch, v, 0);
+    v = vsetq_lane_u32(sr, v, 1);
+    v = vsetq_lane_u32(CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, v, 2);
+    v = vsetq_lane_u32(16u, v, 3);
+    vst1q_u8(dst, vrev32q_u8(vreinterpretq_u8_u32(v)));
 #else
-    const u32 words[4] = { ch, sr, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
-    for (u32 i = 0; i < 4u; i++) {
-        const u32 raw = ps3_bswap32(words[i]);
-        memcpy(dst + i * 4u, &raw, 4);
-    }
+    atrac3p_put_be32(dst + 0,  ch);
+    atrac3p_put_be32(dst + 4,  sr);
+    atrac3p_put_be32(dst + 8,  CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME);
+    atrac3p_put_be32(dst + 12, 16u);
 #endif
 }
 

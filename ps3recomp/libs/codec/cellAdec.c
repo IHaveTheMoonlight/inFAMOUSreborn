@@ -70,7 +70,8 @@
 #define ADEC_PCM_EA(h)      (ADEC_ITEM_EA(h) + 0x100u)
 /* The codec info block the PcmItem's bsiInfo points to, in the gap between
  * the 0x30-byte item and the PCM buffer. */
-#define ADEC_BSI_EA(h)      (ADEC_ITEM_EA(h) + 0x40u)
+#define ADEC_BSI_OFFSET     0x40u
+#define ADEC_BSI_EA(h)      (ADEC_ITEM_EA(h) + ADEC_BSI_OFFSET)
 #define ADEC_BSI_BYTES      0x40u
 
 /* ---------------------------------------------------------------------------
@@ -194,43 +195,41 @@ static inline void adec_zero_guest(u32 ea, u32 n)
 }
 
 /* Write host-order words as big-endian guest bytes. Called only after the
- * fast-path gate has ruled out write-watch, reservations and lock-line hits. */
-static inline void adec_bswap32_to_buf(u8* dst, const u32* src, u32 count)
+ * fast-path gate has ruled out write-watch, reservations and lock-line hits.
+ * Scalar/scalar-vector forms build the value directly in registers instead of
+ * round-tripping a stack array, so the entry points carry no stack canary. */
+static inline void adec_put_be32(u8* dst, u32 v)
 {
-    u32 i = 0;
+    const u32 raw = ps3_bswap32(v);
+    memcpy(dst, &raw, 4);
+}
+
+static inline void adec_put_be32x4(u8* dst, u32 w0, u32 w1, u32 w2, u32 w3)
+{
 #if defined(ADEC_SIMD_SSSE3)
     const __m128i shuf = _mm_setr_epi8(
         3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12);
-    for (; i + 4u <= count; i += 4u) {
-        const __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
-        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u),
-                         _mm_shuffle_epi8(v, shuf));
-    }
-    if (i + 2u <= count) {
-        const __m128i v = _mm_loadl_epi64((const __m128i*)(const void*)(src + i));
-        _mm_storel_epi64((__m128i*)(void*)(dst + (size_t)i * 4u),
-                         _mm_shuffle_epi8(v, shuf));
-        i += 2u;
-    }
+    const __m128i v = _mm_setr_epi32((int)w0, (int)w1, (int)w2, (int)w3);
+    _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(v, shuf));
 #elif defined(ADEC_SIMD_SSE2)
-    for (; i + 4u <= count; i += 4u) {
-        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
-        v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
-        v = _mm_or_si128(_mm_slli_epi32(v, 16), _mm_srli_epi32(v, 16));
-        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u), v);
-    }
+    __m128i v = _mm_setr_epi32((int)w0, (int)w1, (int)w2, (int)w3);
+    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+    v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2,3,0,1));
+    v = _mm_shufflehi_epi16(v, _MM_SHUFFLE(2,3,0,1));
+    _mm_storeu_si128((__m128i*)(void*)dst, v);
 #elif defined(ADEC_SIMD_NEON)
-    for (; i + 4u <= count; i += 4u) {
-        const uint32x4_t v = vld1q_u32((const uint32_t*)(const void*)(src + i));
-        const uint8x16_t b = vrev32q_u8(vreinterpretq_u8_u32(v));
-        vst1q_u32((uint32_t*)(void*)(dst + (size_t)i * 4u),
-                  vreinterpretq_u32_u8(b));
-    }
+    uint32x4_t v = vdupq_n_u32(0);
+    v = vsetq_lane_u32(w0, v, 0);
+    v = vsetq_lane_u32(w1, v, 1);
+    v = vsetq_lane_u32(w2, v, 2);
+    v = vsetq_lane_u32(w3, v, 3);
+    vst1q_u8(dst, vrev32q_u8(vreinterpretq_u8_u32(v)));
+#else
+    adec_put_be32(dst + 0, w0);
+    adec_put_be32(dst + 4, w1);
+    adec_put_be32(dst + 8, w2);
+    adec_put_be32(dst + 12, w3);
 #endif
-    for (; i < count; i++) {
-        const u32 raw = ps3_bswap32(src[i]);
-        memcpy(dst + (size_t)i * 4u, &raw, 4);
-    }
 }
 
 /* Slow path for DecodeAu's PcmItem/PCM/BSI writes, kept out of line so the
@@ -259,6 +258,14 @@ static PPU_MEM_NOINLINE void adec_write_pcm_slow(CellAdecHandle handle, u32 it,
     vm_write32(it + PCMITEM_AU_USERDATA + 4, vm_read32(au + 0x14));
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+  #define ADEC_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+  #define ADEC_NOINLINE __declspec(noinline)
+#else
+  #define ADEC_NOINLINE
+#endif
+
 /* Fire one guest callback.
  *
  * The guest's cbFunc is a guest EA naming an OPD, so it goes through the
@@ -274,7 +281,7 @@ static PPU_MEM_NOINLINE void adec_write_pcm_slow(CellAdecHandle handle, u32 it,
  * decoder thread as lv2 does. The ceiling is a guest callback that blocks
  * waiting on the thread that called DecodeAu -- give this its own thread if a
  * title ever deadlocks here. */
-static void adec_notify(CellAdecHandle handle, u32 msg_type, s32 msg_data)
+static ADEC_NOINLINE void adec_notify(CellAdecHandle handle, u32 msg_type, s32 msg_data)
 {
     if (handle >= MAX_ADEC || !s_adec[handle].in_use) return;
     const AdecSlot* a = &s_adec[handle];
@@ -298,14 +305,16 @@ s32 cellAdecQueryAttr(const CellAdecType* type, void* attr)
     u32 ea = (u32)(uintptr_t)attr;
     if (!type || !ea)
         return (s32)CELL_ADEC_ERROR_ARG;
-    const u32 attr_words[3] = { 0x40000u, 0x00010000u, 0u };
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, 12u, NULL))) {
-        vm_write32(ea + 0x0, attr_words[0]); /* workMemSize: 256 KB */
-        vm_write32(ea + 0x4, attr_words[1]); /* adecVerUpper */
-        vm_write32(ea + 0x8, attr_words[2]); /* adecVerLower */
+        vm_write32(ea + 0x0, 0x40000u);    /* workMemSize: 256 KB */
+        vm_write32(ea + 0x4, 0x00010000u); /* adecVerUpper */
+        vm_write32(ea + 0x8, 0u);          /* adecVerLower */
     } else {
-        adec_bswap32_to_buf(vm_ptr8(ea), attr_words, 3u);
+        u8* const dst = vm_ptr8(ea);
+        adec_put_be32(dst + 0x0, 0x40000u);
+        adec_put_be32(dst + 0x4, 0x00010000u);
+        adec_put_be32(dst + 0x8, 0u);
     }
     return CELL_OK;
 }
@@ -422,9 +431,10 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
     {
         const u32 it = a->itemEa;
         const u32 pcm = a->pcmEa;
-        const u32 bsi = ADEC_BSI_EA(handle);
-        /* item[0..0x10] + gap + bsi[0..0x3f]; check the whole span once. */
-        const u32 head_bytes = (bsi - it) + ADEC_BSI_BYTES;
+        /* itemEa is always ADEC_ITEM_EA(handle), so bsi is a fixed offset from
+         * it and the whole item+bsi span is the constant 0x80 bytes. */
+        const u32 bsi = it + ADEC_BSI_OFFSET;
+        const u32 head_bytes = ADEC_BSI_OFFSET + ADEC_BSI_BYTES;
         if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                              vm_block_first_reserved(it, head_bytes, NULL) ||
                              vm_block_first_reserved(pcm, ADEC_PCM_BYTES, NULL))) {
@@ -436,18 +446,17 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
              * rest of the block is zero until a title reads another field. */
             adec_write_pcm_slow(handle, it, pcm, bsi, au);
         } else {
+            u8* const itp = vm_ptr8(it);
+            u8* const bsip = vm_ptr8(bsi);
             memset(vm_ptr8(pcm), 0, ADEC_PCM_BYTES);
-            { const u32 head[4] = { (u32)handle, 0u, pcm, ADEC_PCM_BYTES };
-              adec_bswap32_to_buf(vm_ptr8(it), head, 4u); }
-            memset(vm_ptr8(bsi), 0, ADEC_BSI_BYTES);
-            { const u32 raw = ps3_bswap32(ADEC_PCM_BYTES);
-              memcpy(vm_ptr8(bsi) + 0x14, &raw, 4); }
-            { const u32 raw = ps3_bswap32(bsi);
-              memcpy(vm_ptr8(it) + PCMITEM_BSI_INFO, &raw, 4); }
+            adec_put_be32x4(itp, (u32)handle, 0u, pcm, ADEC_PCM_BYTES);
+            memset(bsip, 0, ADEC_BSI_BYTES);
+            adec_put_be32(bsip + 0x14, ADEC_PCM_BYTES);
+            adec_put_be32(itp + PCMITEM_BSI_INFO, bsi);
             /* The AU echo is already big-endian guest memory: copying the
              * six raw words is a byte-for-byte match for the read/swap/write
              * slow path, without six swaps on the hot path. */
-            memcpy(vm_ptr8(it) + PCMITEM_AU_START, vm_ptr8(au), 24u);
+            memcpy(itp + PCMITEM_AU_START, vm_ptr8(au), 24u);
         }
     }
     a->hasPcm = 1;

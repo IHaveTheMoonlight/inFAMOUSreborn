@@ -1780,6 +1780,10 @@ static int g_vm_fast = -1;
  * instead of an add/lea plus compare. ldlim/stlim are the width-1 bounds. */
 static uint64_t g_vm_ldlim = 0, g_vm_ld16lim = 0, g_vm_ld32lim = 0, g_vm_ld8lim = 0;
 static uint64_t g_vm_stlim = 0, g_vm_st16lim = 0, g_vm_st32lim = 0, g_vm_st64lim = 0;
+/* Cached inject-window words (base is fixed before guest code; refreshed here
+ * with the inline gates so the 32-bit accessors compare one live word instead
+ * of reloading ppu_hle_inject_base and adding the offset on every access). */
+static uint32_t g_vm_inject_rd = 0, g_vm_inject_put = 0;
 /* Convert an inclusive end bound `limit` (ea + w <= limit) into the exclusive
  * bound for `ea < adjusted`. A limit smaller than the width permits nothing. */
 static inline uint64_t vm_lim_width(uint64_t limit, unsigned w)
@@ -1818,8 +1822,11 @@ extern "C" void ppu_vm_gate_update(void)
     g_ppu_st32_lim2 = st < 0xDFFFF000ull ? st : 0xDFFFF000ull;
     /* v156: the inline 32-bit paths of ppu_recomp.h compare the GCM ref-poll / FIFO-put words
      * against the compile-time PPU_INJECT_BASE_C. If a port moved ppu_hle_inject_base, every
-     * 32-bit access goes out of line instead (vm_read32/vm_write32 use the live variable). */
+     * 32-bit inline access goes out of line instead (vm_read32/vm_write32 use the
+     * cached inject words refreshed just below). */
     if (ppu_hle_inject_base != (uint32_t)PPU_INJECT_BASE_C) { g_ppu_ld32_lim = 0; g_ppu_st32_lim2 = 0; }
+    g_vm_inject_rd  = ppu_hle_inject_base + 0x2008u;
+    g_vm_inject_put = ppu_hle_inject_base + 0x2000u;
     g_ppu_ld_lim = ld; g_ppu_st_lim2 = st; g_ppu_vst_lim2 = s_dep ? 0 : st;
     /* v264: fold the out-of-line accessors' bounds and diagnostic gates into one
      * precomputed limit each, so a leaf load/store no longer reloads five flags
@@ -2157,7 +2164,7 @@ static PS3L_NOINLINE PS3L_COLD uint32_t vm_read32_cold(uint64_t a, void* ra)
 uint32_t vm_read32(uint64_t a) {
     const uint32_t ea = (uint32_t)a;
     if (__builtin_expect((uint64_t)ea < g_vm_ld32lim, 1)) {
-        if (__builtin_expect(ea != (VM_HLE_INJECT_BASE + 0x2008u), 1)) {
+        if (__builtin_expect(ea != g_vm_inject_rd, 1)) {
             uint32_t fv; memcpy(&fv, vm_base + ea, 4);
             return __builtin_bswap32(fv);
         }
@@ -2469,7 +2476,7 @@ void vm_write32(uint64_t a, uint32_t v) {
     }
     if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) < g_vm_st32lim &&
                          !vm_coh_reserved(ea), 1)) {
-        if (__builtin_expect(ea != (VM_HLE_INJECT_BASE + 0x2000u), 1)) {
+        if (__builtin_expect(ea != g_vm_inject_put, 1)) {
             const uint32_t rv = __builtin_bswap32(v);
             __builtin_memcpy(vm_base + ea, &rv, 4);
             return;
@@ -2538,6 +2545,18 @@ extern "C" void ppu_dcbz128(uint32_t ea)
  * the lock-line lock, which every SPU PUTLLC commit also holds, so it is atomic against
  * them; a reserving SPU is notified (its PUTLLC then fails and retries).
  * Called from the generated code (tools/patch_atomic16.py rewrites the sites). */
+/* Cold half of ppu_atomic_add16 (lock already held). Keeping the DEP call out
+ * of the hot leaf lets the common add/store/unlock path keep its state in
+ * registers instead of spilling it across the rare trace path. */
+static PS3L_NOINLINE PS3L_COLD void ppu_atomic_add16_dep(uint32_t ea, uint16_t v)
+{
+    vm_dep_note_small_u16(ea, __builtin_bswap16(v));
+    uint8_t* const p = vm_base + ea;
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+    if (vm_coh_reserved(ea)) spu_coh_notify_write(ea);
+    spu_lockline_unlock_ea(ea);
+}
 extern "C" uint64_t ppu_atomic_add16(uint32_t ea, int32_t delta)
 {
     if (__builtin_expect(vm_oob(ea, 2), 0)) return 0;
@@ -2547,8 +2566,10 @@ extern "C" uint64_t ppu_atomic_add16(uint32_t ea, int32_t delta)
     const uint16_t v = (uint16_t)(cur + delta);
     /* No address-taken locals here: a local buffer/canary in this hot leaf
      * cost a frame and stack-protector check on every atomic halfword add. */
-    if (__builtin_expect(g_dep_trace_enabled != 0, 0))
-        vm_dep_note_small_u16(ea, __builtin_bswap16(v));
+    if (__builtin_expect(g_dep_trace_enabled != 0, 0)) {
+        ppu_atomic_add16_dep(ea, v);
+        return v;
+    }
     p[0] = (uint8_t)(v >> 8);
     p[1] = (uint8_t)v;
     if (__builtin_expect(vm_coh_reserved(ea), 0)) spu_coh_notify_write(ea);
@@ -5585,6 +5606,12 @@ extern "C" uint32_t ppu_load_elf(const char* path)
     const uint16_t phnum = be16(eh + 56);
     uint8_t* const vm = vm_base;
     const uint32_t vm_size = ppu_vm_size;
+    /* One user-space staging buffer reused across all PT_LOAD segments. It
+     * MUST stay a user buffer: on Windows/Wine vm_base is MEM_RESERVE + VEH
+     * demand-commit, and kernel reads into uncommitted pages do not invoke the
+     * user-mode VEH. */
+    const size_t kChunk = 262144;
+    uint8_t* const stage = (uint8_t*)malloc(kChunk);
 
     int loaded = 0;
     uint64_t ph_off = phoff;
@@ -5625,18 +5652,17 @@ extern "C" uint32_t ppu_load_elf(const char* path)
             continue;
         }
         uint8_t* const dst = vm + (uint32_t)p_vaddr;
-        /* Stream each PT_LOAD through a 64 KiB staging buffer and copy into
-         * guest memory in user space. On Windows/Wine, vm_base uses MEM_RESERVE
-         * + VEH demand-commit; passing dst straight to fread/NtReadFile fails
-         * because kernel reads do not invoke user-mode VEH on uncommitted pages. */
+        /* Stream each PT_LOAD through the user-space staging buffer and copy
+         * into guest memory in user space. On Windows/Wine, vm_base uses
+         * MEM_RESERVE + VEH demand-commit; passing dst straight to
+         * fread/NtReadFile fails because kernel reads do not invoke user-mode
+         * VEH on uncommitted pages. */
         if (p_filesz) {
             if (fseek(f, (long)p_offset, SEEK_SET) != 0) {
                 fprintf(stderr, "[ppu] segment %u seek failed at 0x%llX+0x%llX, skipped\n",
                         i, (unsigned long long)p_offset, (unsigned long long)p_filesz);
                 continue;
             }
-            const size_t kChunk = 65536;
-            uint8_t* stage = (uint8_t*)malloc(kChunk);
             size_t rem = (size_t)p_filesz;
             size_t off = 0;
             int read_ok = (stage != NULL);
@@ -5650,7 +5676,6 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                 off += n;
                 rem -= n;
             }
-            free(stage);
             if (!read_ok) {
                 fprintf(stderr, "[ppu] segment %u read failed at 0x%llX+0x%llX, skipped\n",
                         i, (unsigned long long)p_offset, (unsigned long long)p_filesz);
@@ -5661,6 +5686,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
             memset(dst + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
         loaded++;
     }
+    free(stage);
     fclose(f);
     fprintf(stderr, "[ppu] loaded %d PT_LOAD segments, entry OPD 0x%08X\n", loaded, entry);
 

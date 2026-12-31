@@ -324,16 +324,17 @@ static V242B_NOINL double v242b__fma_special(double a, double b, double c)
     return _mm_cvtsd_f64(_mm_add_sd(p, _mm_set_sd(c)));
 }
 
-/* Outlined exact-zero-product and zero-addend cases: one rounding, but rare
- * enough in normal data that keeping them out of the main frame helps. */
-static V242B_NOINL double v242b__fma_zero_prod(double a, double b, double c)
+/* Outlined exact-zero-product / zero-addend cases: one rounding, but rare
+ * enough in normal data that keeping them out of the main frame helps. One
+ * handler and one combined hot-path test replace two branches. */
+static V242B_NOINL double v242b__fma_zero(double a, double b, double c)
 {
+    uint64_t ua, ub;
+    memcpy(&ua, &a, 8); memcpy(&ub, &b, 8);
     const __m128d p = _mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b));
-    return _mm_cvtsd_f64(_mm_add_sd(p, _mm_set_sd(c)));
-}
-static V242B_NOINL double v242b__fma_zero_c(double a, double b)
-{
-    return _mm_cvtsd_f64(_mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b)));
+    if (!(ua << 1) || !(ub << 1))
+        return _mm_cvtsd_f64(_mm_add_sd(p, _mm_set_sd(c)));
+    return _mm_cvtsd_f64(p);
 }
 #endif
 
@@ -361,10 +362,9 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
     if (V242B_UNLIKELY((unsigned)(ea_f == 0x7FFu) | (unsigned)(eb_f == 0x7FFu) |
                        (unsigned)(ec_f == 0x7FFu)))
         return v242b__fma_special(a, b, c);
-    if (V242B_UNLIKELY((unsigned)(!(ua << 1)) | (unsigned)(!(ub << 1))))   /* exact (signed) zero product */
-        return v242b__fma_zero_prod(a, b, c);
-    if (V242B_UNLIKELY(!(uc << 1)))   /* fma(a,b,+-0) = round(a*b) for a nonzero product */
-        return v242b__fma_zero_c(a, b);
+    /* Exact (signed) zero product or zero addend: one rounding, outlined. */
+    if (V242B_UNLIKELY(!(ua << 1) || !(ub << 1) || !(uc << 1)))
+        return v242b__fma_zero(a, b, c);
     const uint64_t ma = (ua & 0x000FFFFFFFFFFFFFull) | ((uint64_t)(ea_f != 0) << 52);
     const uint64_t mb = (ub & 0x000FFFFFFFFFFFFFull) | ((uint64_t)(eb_f != 0) << 52);
     const uint64_t mc = (uc & 0x000FFFFFFFFFFFFFull) | ((uint64_t)(ec_f != 0) << 52);
@@ -432,14 +432,14 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
     if (V242B_LIKELY(rhi != 0)) {
         const int sh2 = 65 - v242b__clz64(rhi);   /* t - 62; t = 127 - clz */
         /* sh2 is 2..64; when it is 64 (result top bit 126) the shift is
-         * exactly one limb. Fold both cases into masks so the common
-         * same-sign carry path does not take a data-dependent branch. */
-        const unsigned sh = (unsigned)sh2 & 63u;
-        const uint64_t is64 = (uint64_t)0 - (uint64_t)((unsigned)sh2 >> 6);
-        const uint64_t lt = ~is64;
-        M = (((rlo >> sh) | (rhi << ((64u - sh) & 63u))) & lt) | (rhi & is64);
-        const uint64_t lost = ((rlo & ((1ull << sh) - 1u)) & lt) | (rlo & is64);
-        M |= (uint64_t)(lost != 0);
+         * exactly one limb: M = rhi with all of rlo as sticky. */
+        if (V242B_UNLIKELY(sh2 == 64)) {
+            M = rhi | (uint64_t)(rlo != 0);
+        } else {
+            const unsigned sh = (unsigned)sh2;
+            M = (rhi << (64u - sh)) | (rlo >> sh)
+              | (uint64_t)((rlo & ((1ull << sh) - 1u)) != 0);
+        }
         E = xl + sh2;
     } else if (rlo >> 63) {                       /* t == 63 */
         M = (rlo >> 1) | (rlo & 1u);

@@ -249,8 +249,8 @@ s32 cellSyncMutexLock(CellSyncMutex* mutex)
         uint32_t ng = (g & 0xFFFF0000u) | (uint16_t)(ticket + 1u);
         if (SYNC_LIKELY(sync_cas(mutex, _ea, &raw, sync_bswap32(ng))))
             break;
+        /* Failed CAS already wrote the observed word back into raw. */
         sync_backoff(&pause_cnt, &rounds);
-        raw = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
     }
     /* Fast path: mutex was free when our acq_rel CAS took the ticket. */
     if (SYNC_LIKELY(freed == ticket)) {
@@ -267,7 +267,7 @@ s32 cellSyncMutexLock(CellSyncMutex* mutex)
     for (;;) {
         uint32_t raw_w = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
         if ((uint16_t)raw_w == ticket_be) {
-            (void)atomic_load_explicit(&mutex->lock, memory_order_acquire);
+            atomic_thread_fence(memory_order_acquire);
             if (SYNC_UNLIKELY(sync_trace()))
                 sync_trace_lock_log(_ea, ticket);
             return CELL_OK;
@@ -290,9 +290,8 @@ s32 cellSyncMutexTryLock(CellSyncMutex* mutex)
     if ((uint16_t)(raw >> 16) != (uint16_t)raw)      /* someone holds it */
         return CELL_SYNC_ERROR_BUSY;
 
-    uint32_t g   = sync_bswap32(raw);
-    uint16_t freed = (uint16_t)(g >> 16), order = (uint16_t)g;
-    uint32_t ng = ((uint32_t)freed << 16) | (uint16_t)(order + 1u);
+    uint32_t g  = sync_bswap32(raw);
+    uint32_t ng = (g & 0xFFFF0000u) | (uint16_t)(g + 1u);
     if (sync_cas(mutex, _ea, &raw, sync_bswap32(ng))) {
         if (SYNC_UNLIKELY(sync_trace()))
             sync_trace_trylock_log(_ea);
@@ -319,8 +318,8 @@ s32 cellSyncMutexUnlock(CellSyncMutex* mutex)
         uint32_t ng = ((uint32_t)(uint16_t)((g >> 16) + 1u) << 16) | (uint16_t)g;
         if (SYNC_LIKELY(sync_cas_release(mutex, _ea, &raw, sync_bswap32(ng))))
             return CELL_OK;
+        /* Failed CAS already wrote the observed word back into raw. */
         sync_backoff(&pause_cnt, &rounds);
-        raw = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
     }
 }
 
@@ -353,7 +352,7 @@ s32 cellSyncBarrierNotify(CellSyncBarrier* barrier)
     const u32 total = barrier->total;
     /* A one-participant barrier never has an arrival to record: phase++
      * alone releases and resets it (arrived is already 0). */
-    if (total == 1u) {
+    if (SYNC_UNLIKELY(total == 1u)) {
         atomic_fetch_add_explicit(&barrier->phase, 1u, memory_order_acq_rel);
         return CELL_OK;
     }
@@ -361,7 +360,7 @@ s32 cellSyncBarrierNotify(CellSyncBarrier* barrier)
     unsigned int old_arrived = atomic_fetch_add_explicit(&barrier->arrived, 1u, memory_order_acq_rel);
 
     /* If we're the last to arrive, reset and advance the phase */
-    if (old_arrived + 1u >= total) {
+    if (SYNC_UNLIKELY(old_arrived + 1u >= total)) {
         atomic_store_explicit(&barrier->arrived, 0u, memory_order_release);
         atomic_fetch_add_explicit(&barrier->phase, 1u, memory_order_acq_rel);
     }
@@ -389,7 +388,7 @@ s32 cellSyncBarrierWait(CellSyncBarrier* barrier)
     /* Wait until the phase changes (all have arrived); acquire once it does. */
     while (atomic_load_explicit(&barrier->phase, memory_order_relaxed) == phase)
         sync_backoff(&pause_cnt, &rounds);
-    (void)atomic_load_explicit(&barrier->phase, memory_order_acquire);
+    atomic_thread_fence(memory_order_acquire);
 
     return CELL_OK;
 }
@@ -466,7 +465,7 @@ s32 cellSyncRwmTryRead(CellSyncRwm* rwm, void* dst)
     if (!rwm || !dst)
         return CELL_SYNC_ERROR_NULL_POINTER;
 
-    if (atomic_load_explicit(&rwm->writer, memory_order_relaxed) != 0u)
+    if (SYNC_UNLIKELY(atomic_load_explicit(&rwm->writer, memory_order_relaxed) != 0u))
         return CELL_SYNC_ERROR_BUSY;
 
     atomic_fetch_add_explicit(&rwm->readers, 1, memory_order_seq_cst);
@@ -512,7 +511,7 @@ s32 cellSyncRwmWrite(CellSyncRwm* rwm, const void* src)
         rounds = 0u;
         while (atomic_load_explicit(&rwm->readers, memory_order_relaxed) > 0)
             sync_backoff(&pause_cnt, &rounds);
-        (void)atomic_load_explicit(&rwm->readers, memory_order_acquire);
+        atomic_thread_fence(memory_order_acquire);
     }
 
     const u32 sz = rwm->size;
@@ -529,7 +528,7 @@ s32 cellSyncRwmTryWrite(CellSyncRwm* rwm, const void* src)
     if (!rwm || !src)
         return CELL_SYNC_ERROR_NULL_POINTER;
 
-    if (atomic_load_explicit(&rwm->writer, memory_order_relaxed) != 0u)
+    if (SYNC_UNLIKELY(atomic_load_explicit(&rwm->writer, memory_order_relaxed) != 0u))
         return CELL_SYNC_ERROR_BUSY;
 
     unsigned int expected = 0u;
@@ -618,16 +617,6 @@ static inline int sq_trace(void)
     return SYNC_UNLIKELY(v < 0) ? sq_trace_init() : v;
 }
 
-static inline uint32_t sq_load_be32(uint32_t ea, memory_order ord)
-{
-    return sync_bswap32(atomic_load_explicit((_Atomic(uint32_t)*)vm_ptr32(ea), ord));
-}
-
-static inline void sq_store_be32(uint32_t ea, uint32_t val, memory_order ord)
-{
-    atomic_store_explicit((_Atomic(uint32_t)*)vm_ptr32(ea), sync_bswap32(val), ord);
-}
-
 /* The two control words are adjacent in one guest line; load/store them as
  * one big-endian u64: (x0 << 32) | x4. Saves a load, a bswap and (for the
  * write side) a store on every queue operation. */
@@ -684,6 +673,24 @@ static SYNC_NOINLINE void sq_trace_take_log(const char* op, uint32_t q, uint32_t
 
 static inline int sq_apply_depth(uint32_t q, uint32_t depth, sq_op op, uint32_t* pos)
 {
+    /* PPU-only queue control line: an atomic 64-bit CAS is enough; the
+     * stripe lock is only needed to serialize against an SPU PUTLLC. */
+    if (SYNC_LIKELY(!ppu_mem_coh_is_(q))) {
+        _Atomic(uint64_t)* ctrlp = (_Atomic(uint64_t)*)vm_ptr64(q);
+        uint64_t raw = atomic_load_explicit(ctrlp, memory_order_acquire);
+        for (;;) {
+            uint64_t ctrl = sync_bswap64(raw);
+            uint32_t x0 = (uint32_t)(ctrl >> 32), x4 = (uint32_t)ctrl;
+            if (!op(&x0, &x4, depth, pos))
+                return 0;
+            uint64_t nraw = sync_bswap64(((uint64_t)x0 << 32) | x4);
+            if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
+                    ctrlp, &raw, nraw,
+                    memory_order_acq_rel, memory_order_acquire)))
+                return 1;
+            SYNC_PAUSE();
+        }
+    }
     spu_lockline_lock_ea(q);
     uint64_t ctrl = sq_load_be64(q, memory_order_acquire);
     uint32_t x0 = (uint32_t)(ctrl >> 32), x4 = (uint32_t)ctrl;
@@ -697,12 +704,23 @@ static inline int sq_apply_depth(uint32_t q, uint32_t depth, sq_op op, uint32_t*
     return ok;
 }
 
-/* Clear _push (off=4) or _pop (off=0) flag word under this line's stripe lock. */
+/* Clear _push (off=4) or _pop (off=0) flag word. The guest flag is the high
+ * byte of its big-endian u32, i.e. the low byte of the host word, so no
+ * byteswap is needed. PPU-only lines clear it with one 64-bit RMW that cannot
+ * race the 64-bit CAS above. */
 static inline void sq_clear_flag_word(uint32_t q, uint32_t off)
 {
+    if (SYNC_LIKELY(!ppu_mem_coh_is_(q))) {
+        uint64_t mask = (off == 0u) ? 0xFFFFFFFFFFFFFF00ull
+                                    : 0xFFFFFF00FFFFFFFFull;
+        atomic_fetch_and_explicit((_Atomic(uint64_t)*)vm_ptr64(q), mask,
+                                  memory_order_release);
+        return;
+    }
     spu_lockline_lock_ea(q);
-    uint32_t w = sq_load_be32(q + off, memory_order_relaxed);
-    sq_store_be32(q + off, w & 0x00FFFFFFu, memory_order_release);
+    _Atomic(uint32_t)* p = (_Atomic(uint32_t)*)vm_ptr32(q + off);
+    uint32_t w = atomic_load_explicit(p, memory_order_relaxed);
+    atomic_store_explicit(p, w & 0xFFFFFF00u, memory_order_release);
     if (SYNC_UNLIKELY(ppu_mem_coh_is_(q)))
         spu_coh_notify_write(q);
     spu_lockline_unlock_ea(q);
@@ -710,6 +728,11 @@ static inline void sq_clear_flag_word(uint32_t q, uint32_t off)
 
 static inline void sq_clear_both(uint32_t q)
 {
+    if (SYNC_LIKELY(!ppu_mem_coh_is_(q))) {
+        atomic_store_explicit((_Atomic(uint64_t)*)vm_ptr64(q), 0ull,
+                              memory_order_release);
+        return;
+    }
     spu_lockline_lock_ea(q);
     sq_store_be64(q, 0ull, memory_order_release);
     if (SYNC_UNLIKELY(ppu_mem_coh_is_(q)))

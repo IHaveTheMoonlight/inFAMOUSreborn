@@ -412,6 +412,12 @@ s32 cellSync2SemaphoreAcquire(CellSync2Semaphore* sem, u32 count,
 
 #ifdef _WIN32
     DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
+    if (SYNC2_LIKELY(count == 1u)) {
+        DWORD rc = WaitForSingleObject(s->sem, ms);
+        if (rc == WAIT_TIMEOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
+        if (rc != WAIT_OBJECT_0) return CELL_SYNC2_ERROR_STAT;
+        return CELL_OK;
+    }
     for (u32 i = 0; i < count; i++) {
         DWORD rc = WaitForSingleObject(s->sem, ms);
         if (rc == WAIT_TIMEOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
@@ -419,8 +425,22 @@ s32 cellSync2SemaphoreAcquire(CellSync2Semaphore* sem, u32 count,
     }
 #else
     if (timeoutUsec == 0) {
+        if (SYNC2_LIKELY(count == 1u)) {
+            ps3_sem_wait(&s->sem);
+            return CELL_OK;
+        }
         for (u32 i = 0; i < count; i++)
             ps3_sem_wait(&s->sem);
+        return CELL_OK;
+    }
+    if (SYNC2_LIKELY(count == 1u)) {
+        if (SYNC2_LIKELY(ps3_sem_trywait(&s->sem) == 0))
+            return CELL_OK;
+        struct timespec ts = sync2_deadline_usec(CLOCK_REALTIME, timeoutUsec);
+        if (ps3_sem_timedwait(&s->sem, &ts) != 0) {
+            if (errno == ETIMEDOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
+            return CELL_SYNC2_ERROR_STAT;
+        }
         return CELL_OK;
     }
     int have_dl = 0;
@@ -466,11 +486,20 @@ s32 cellSync2SemaphoreTryAcquire(CellSync2Semaphore* sem, u32 count)
     for (u32 i = 0; i < count; i++) {
 #ifdef _WIN32
         DWORD rc = WaitForSingleObject(s->sem, 0);
-        if (rc == WAIT_TIMEOUT) return CELL_SYNC2_ERROR_BUSY;
-        if (rc != WAIT_OBJECT_0) return CELL_SYNC2_ERROR_STAT;
+        if (rc == WAIT_TIMEOUT) {
+            if (i > 0u) ReleaseSemaphore(s->sem, (LONG)i, NULL);
+            return CELL_SYNC2_ERROR_BUSY;
+        }
+        if (rc != WAIT_OBJECT_0) {
+            if (i > 0u) ReleaseSemaphore(s->sem, (LONG)i, NULL);
+            return CELL_SYNC2_ERROR_STAT;
+        }
 #else
         if (ps3_sem_trywait(&s->sem) != 0) {
-            if (errno == EAGAIN) return CELL_SYNC2_ERROR_BUSY;
+            int err = errno;
+            for (u32 j = 0; j < i; j++)
+                ps3_sem_post(&s->sem);
+            if (err == EAGAIN) return CELL_SYNC2_ERROR_BUSY;
             return CELL_SYNC2_ERROR_STAT;
         }
 #endif
@@ -596,7 +625,7 @@ s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
     DWORD ms = INFINITE;
     int have_ms = 0;
     u32 c = SYNC2_LOAD_REL(&q->count);
-    while (c >= depth) {
+    while (SYNC2_UNLIKELY(c >= depth)) {
         q->pushWaiters++;
         if (!have_ms) {
             if (timeoutUsec != 0)
@@ -618,14 +647,14 @@ s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
     q->tail = tail;
     SYNC2_STORE_REL(&q->count, c + 1u);
 
-    if (q->popWaiters) WakeConditionVariable(&q->notEmpty);
+    if (SYNC2_UNLIKELY(q->popWaiters)) WakeConditionVariable(&q->notEmpty);
     LeaveCriticalSection(&q->cs);
 #else
     pthread_mutex_lock(&q->mtx);
     int have_dl = 0;
     struct timespec ts;
     u32 c = SYNC2_LOAD_REL(&q->count);
-    while (c >= depth) {
+    while (SYNC2_UNLIKELY(c >= depth)) {
         q->pushWaiters++;
         int rc;
         if (timeoutUsec == 0) {
@@ -651,7 +680,7 @@ s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
     q->tail = tail;
     SYNC2_STORE_REL(&q->count, c + 1u);
 
-    if (q->popWaiters) pthread_cond_signal(&q->notEmpty);
+    if (SYNC2_UNLIKELY(q->popWaiters)) pthread_cond_signal(&q->notEmpty);
     pthread_mutex_unlock(&q->mtx);
 #endif
 
@@ -688,7 +717,7 @@ s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
     q->tail = tail;
     SYNC2_STORE_REL(&q->count, c + 1u);
 
-    if (q->popWaiters) WakeConditionVariable(&q->notEmpty);
+    if (SYNC2_UNLIKELY(q->popWaiters)) WakeConditionVariable(&q->notEmpty);
     LeaveCriticalSection(&q->cs);
 #else
     if (SYNC2_UNLIKELY(pthread_mutex_trylock(&q->mtx) != 0))
@@ -706,7 +735,7 @@ s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
     q->tail = tail;
     SYNC2_STORE_REL(&q->count, c + 1u);
 
-    if (q->popWaiters) pthread_cond_signal(&q->notEmpty);
+    if (SYNC2_UNLIKELY(q->popWaiters)) pthread_cond_signal(&q->notEmpty);
     pthread_mutex_unlock(&q->mtx);
 #endif
 
@@ -730,7 +759,7 @@ s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
     DWORD ms = INFINITE;
     int have_ms = 0;
     u32 c = SYNC2_LOAD_REL(&q->count);
-    while (c == 0u) {
+    while (SYNC2_UNLIKELY(c == 0u)) {
         q->popWaiters++;
         if (!have_ms) {
             if (timeoutUsec != 0)
@@ -752,14 +781,14 @@ s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
     q->head = head;
     SYNC2_STORE_REL(&q->count, c - 1u);
 
-    if (q->pushWaiters) WakeConditionVariable(&q->notFull);
+    if (SYNC2_UNLIKELY(q->pushWaiters)) WakeConditionVariable(&q->notFull);
     LeaveCriticalSection(&q->cs);
 #else
     pthread_mutex_lock(&q->mtx);
     int have_dl = 0;
     struct timespec ts;
     u32 c = SYNC2_LOAD_REL(&q->count);
-    while (c == 0u) {
+    while (SYNC2_UNLIKELY(c == 0u)) {
         q->popWaiters++;
         int rc;
         if (timeoutUsec == 0) {
@@ -785,7 +814,7 @@ s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
     q->head = head;
     SYNC2_STORE_REL(&q->count, c - 1u);
 
-    if (q->pushWaiters) pthread_cond_signal(&q->notFull);
+    if (SYNC2_UNLIKELY(q->pushWaiters)) pthread_cond_signal(&q->notFull);
     pthread_mutex_unlock(&q->mtx);
 #endif
 
@@ -822,7 +851,7 @@ s32 cellSync2QueueTryPop(CellSync2Queue* queue, void* data)
     q->head = head;
     SYNC2_STORE_REL(&q->count, c - 1u);
 
-    if (q->pushWaiters) WakeConditionVariable(&q->notFull);
+    if (SYNC2_UNLIKELY(q->pushWaiters)) WakeConditionVariable(&q->notFull);
     LeaveCriticalSection(&q->cs);
 #else
     if (SYNC2_UNLIKELY(pthread_mutex_trylock(&q->mtx) != 0))
@@ -840,7 +869,7 @@ s32 cellSync2QueueTryPop(CellSync2Queue* queue, void* data)
     q->head = head;
     SYNC2_STORE_REL(&q->count, c - 1u);
 
-    if (q->pushWaiters) pthread_cond_signal(&q->notFull);
+    if (SYNC2_UNLIKELY(q->pushWaiters)) pthread_cond_signal(&q->notFull);
     pthread_mutex_unlock(&q->mtx);
 #endif
 

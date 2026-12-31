@@ -112,7 +112,9 @@ static inline int ps3_sem_post(ps3_sem_t* s)
 static inline void ps3_sem_wait_slow(ps3_sem_impl* p)
 {
     pthread_mutex_lock(&p->m);
-    if (ps3_sem_try_dec(p)) {
+    /* A plain load gates the CAS: the slow path is usually entered with the
+     * count already at zero, where a failing locked CAS is pure overhead. */
+    if (__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) != 0u && ps3_sem_try_dec(p)) {
         pthread_mutex_unlock(&p->m);
         return;
     }
@@ -160,7 +162,8 @@ static inline int ps3_sem_timedwait(ps3_sem_t* s, const struct timespec* abs_dea
         return 0;
 
     pthread_mutex_lock(&p->m);
-    if (ps3_sem_try_dec_seq(p)) {
+    /* As in wait_slow: avoid a failing locked CAS when count is still zero. */
+    if (__atomic_load_n(&p->count, __ATOMIC_SEQ_CST) != 0u && ps3_sem_try_dec_seq(p)) {
         pthread_mutex_unlock(&p->m);
         return 0;
     }

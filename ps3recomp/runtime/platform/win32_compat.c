@@ -228,6 +228,10 @@ unsigned long long ps3_mono_ns_fast(void)
 __thread DWORD ps3__last_error_tls;
 DWORD GetLastError(void)     { return ps3__last_error_tls; }
 void  SetLastError(DWORD e)  { ps3__last_error_tls = e; }
+/* Internal callers use the same direct TLS access the header inlines for
+ * every other translation unit instead of calling the exported pair. */
+#define GetLastError()     (ps3__last_error_tls)
+#define SetLastError(err)  (ps3__last_error_tls = (err))
 
 /* ---------------------------------------------------------------------------
  * Waitable objects
@@ -303,7 +307,8 @@ static ps3_obj* obj_new(int kind)
 
 static ps3_obj* obj_of(HANDLE h)
 {
-    if (!h || h == INVALID_HANDLE_VALUE || h == GetCurrentThread() || h == GetCurrentProcess())
+    /* INVALID_HANDLE_VALUE and the current-process pseudo handle are both -1. */
+    if (!h || h == INVALID_HANDLE_VALUE || h == GetCurrentThread())
         return NULL;
     ps3_obj* o = (ps3_obj*)h;
     return o->magic == OBJ_MAGIC ? o : NULL;
@@ -441,7 +446,14 @@ static int wait_until_locked(pthread_cond_t* cv, unsigned long long deadline_ns,
     int rc = pthread_cond_timedwait(cv, &s_lock, &ts);
     /* Only the caller's own deadline is a timeout. Waking at a timer's due
      * time, or early through REALTIME/MONOTONIC jitter, means "look again". */
+#if defined(__linux__)
+    /* The condvar runs on CLOCK_MONOTONIC and target is the exact abs time it
+     * was given, so ETIMEDOUT needs no second clock read: it is the caller's
+     * deadline only when the deadline (not an earlier timer due) set target. */
+    if (rc == ETIMEDOUT && (!deadline_ns || target != deadline_ns)) rc = 0;
+#else
     if (rc == ETIMEDOUT && (!deadline_ns || mono_ns() < deadline_ns)) rc = 0;
+#endif
     return rc;
 }
 
@@ -574,6 +586,7 @@ BOOL CancelWaitableTimer(HANDLE h)
     if (!o || o->kind != OBJ_TIMER) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
     pthread_mutex_lock(&s_lock);
     o->timer_set = 0;
+    obj_changed_locked(o);       /* wake waiters so they re-arm without a due time */
     pthread_mutex_unlock(&s_lock);
     return TRUE;
 }
@@ -1461,14 +1474,18 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
         return result;
     }
 
-    unsigned long long deadline = (ms == INFINITE) ? 0ull : deadline_from_ms(ms);
+    /* Defer the clock read until the wait actually has to sleep, so an
+     * already-signaled object never pays for it. */
+    unsigned long long deadline = 0ull;
+    int deadline_set = (ms == INFINITE);
     pthread_mutex_lock(&s_lock);
     o->refs++;                   /* the object must outlive the wait even if closed meanwhile */
     for (;;) {
         unsigned long long now = is_timer ? mono_ns() : 0ull;
         if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; break; }
+        if (!deadline_set) { deadline = deadline_from_ms(ms); deadline_set = 1; }
         o->waiters++;
-        int wrc = wait_until_locked(&o->cv, deadline, obj_next_due_locked(o));
+        int wrc = wait_until_locked(&o->cv, deadline, is_timer ? obj_next_due_locked(o) : 0ull);
         o->waiters--;
         if (wrc == ETIMEDOUT) {
             /* One last look: the state may have changed exactly at the deadline. */
@@ -1529,7 +1546,8 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
         return result;
     }
 
-    unsigned long long deadline = (ms == INFINITE) ? 0ull : deadline_from_ms(ms);
+    unsigned long long deadline = 0ull;
+    int deadline_set = (ms == INFINITE);
     pthread_once(&s_wait_once, wait_conds_init);
 
     pthread_mutex_lock(&s_lock);
@@ -1538,6 +1556,7 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
     for (;;) {
         unsigned long long now = has_timer ? mono_ns() : 0ull;
         if (wait_check_locked(objs, count, wait_all, now, &result)) break;
+        if (!deadline_set) { deadline = deadline_from_ms(ms); deadline_set = 1; }
         unsigned long long due = 0;
         if (has_timer) {
             for (DWORD i = 0; i < count; i++) {
@@ -1672,32 +1691,36 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
     }
 #endif
 
+    /* Fast paths for the generic sizes: once the value differs there is
+     * nothing to wait for, and a zero timeout is a pure compare. Neither needs
+     * the bucket hash, one-time init or the bucket mutex. */
+    if (__builtin_expect(!pl_equal(address, compare, size), 0))
+        return TRUE;
+    if (ms == 0) {
+        SetLastError(ERROR_TIMEOUT);
+        return FALSE;
+    }
+
     unsigned b = pl_bucket(address);
     pthread_once(&s_pl_once, pl_init);
     pthread_mutex_lock(&s_pl[b].m);
     BOOL ok = TRUE;
+    __atomic_fetch_add(&s_pl_w[b].packed, (1ull << 32), __ATOMIC_SEQ_CST);
     if (pl_equal(address, compare, size)) {
-        if (ms == 0) {
-            ok = FALSE;
+        int rc;
+        if (ms == INFINITE) {
+            rc = pthread_cond_wait(&s_pl[b].c, &s_pl[b].m);
         } else {
-            __atomic_fetch_add(&s_pl_w[b].packed, (1ull << 32), __ATOMIC_SEQ_CST);
-            if (pl_equal(address, compare, size)) {
-                int rc;
-                if (ms == INFINITE) {
-                    rc = pthread_cond_wait(&s_pl[b].c, &s_pl[b].m);
-                } else {
 #if defined(__linux__)
-                    struct timespec ts = ps3__deadline_mono_ms(ms);
+            struct timespec ts = ps3__deadline_mono_ms(ms);
 #else
-                    struct timespec ts = ps3__deadline_ms(ms);
+            struct timespec ts = ps3__deadline_ms(ms);
 #endif
-                    rc = pthread_cond_timedwait(&s_pl[b].c, &s_pl[b].m, &ts);
-                }
-                if (rc == ETIMEDOUT && pl_equal(address, compare, size)) ok = FALSE;
-            }
-            __atomic_fetch_sub(&s_pl_w[b].packed, (1ull << 32), __ATOMIC_RELEASE);
+            rc = pthread_cond_timedwait(&s_pl[b].c, &s_pl[b].m, &ts);
         }
+        if (rc == ETIMEDOUT && pl_equal(address, compare, size)) ok = FALSE;
     }
+    __atomic_fetch_sub(&s_pl_w[b].packed, (1ull << 32), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s_pl[b].m);
     if (!ok) SetLastError(ERROR_TIMEOUT);
     return ok;

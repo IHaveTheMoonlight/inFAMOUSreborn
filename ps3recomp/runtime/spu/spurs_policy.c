@@ -346,7 +346,9 @@ volatile unsigned g_wws_batch_gets = 0;   /* loadCommands (LS 0xC00) fetch count
  * does (zeroed LS, PM image reloaded, full attach->claim cycle; SPURS_PM_FRESH=1 ran
  * every dispatch that way). */
 /* Cache-line isolated per (wid, lane) persistent PM slot: eliminates cross-lane and
- * cross-workload false sharing and avoids dirtying the line on steady-state re-entry. */
+ * cross-workload false sharing and avoids dirtying the line on steady-state re-entry.
+ * Eight slots per workload (six valid lanes) make the per-dispatch slot lookup a
+ * shift/mask instead of a multiply by 6. */
 typedef struct {
     _Alignas(64) spu_context* volatile ctx;
     volatile uint64_t data;
@@ -361,7 +363,7 @@ typedef struct {
     spu_lifted_entry_fn rc_entry_sel;
     int rc_entry_bit;
 } SpursPmLaneSlot;
-static SpursPmLaneSlot s_pm_lanes[16][6];
+static SpursPmLaneSlot s_pm_lanes[16][8];
 
 void spurs_pm_force_fresh(uint32_t wid)
 {
@@ -1009,17 +1011,17 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * the ~30 s loading-screen/black-screen stall. The claim path reads
      * word 1 (shlqbyi r4,4 -> LS 0x13F0) and is unaffected.
      * SPURS_PM_R4_LEGACY=1 restores the old {lo,lo,hi,hi} layout (it was
-     * introduced for LBP; re-test LBP with the real layout before relying on it). */
-    if (__builtin_expect((pm_cfg & PM_CFG_R4_LEGACY) != 0, 0)) {
-        ctx->gpr[4]._u32[0] = (uint32_t)wkl_data;          /* attach reads word0  */
-        ctx->gpr[4]._u32[1] = (uint32_t)wkl_data;          /* claim reads word1   */
-        ctx->gpr[4]._u32[2] = (uint32_t)(wkl_data >> 32);
-        ctx->gpr[4]._u32[3] = (uint32_t)(wkl_data >> 32);
-    } else {
-        ctx->gpr[4]._u32[0] = (uint32_t)(wkl_data >> 32);  /* attach: 0 -> skipped */
-        ctx->gpr[4]._u32[1] = (uint32_t)wkl_data;          /* claim reads word1   */
-        ctx->gpr[4]._u32[2] = 0;
-        ctx->gpr[4]._u32[3] = 0;
+     * introduced for LBP; re-test LBP with the real layout before relying on it).
+     * Both layouts share word1 == lo; word0/2/3 are selected branchlessly so the
+     * disabled (default) path has no unpredictable cold branch. */
+    {   const int legacy = (pm_cfg & PM_CFG_R4_LEGACY) != 0;
+        const uint32_t lo = (uint32_t)wkl_data;
+        const uint32_t hi = (uint32_t)(wkl_data >> 32);
+        const uint32_t w03 = legacy ? hi : 0u;
+        ctx->gpr[4]._u32[0] = legacy ? lo : hi;        /* attach reads word0  */
+        ctx->gpr[4]._u32[1] = lo;                      /* claim reads word1   */
+        ctx->gpr[4]._u32[2] = w03;
+        ctx->gpr[4]._u32[3] = w03;
     }
     ctx->gpr[5]._u32[0] = 0;                           /* poll status */
 

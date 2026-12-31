@@ -82,6 +82,27 @@ static inline uint64_t rd_be64p(const uint8_t* p)
     return ((uint64_t)rd_be32p(p) << 32) | (uint64_t)rd_be32p(p + 4);
 #endif
 }
+/* Big-endian 64-bit local-store/guest store: one host store (and one byte
+ * swap on little-endian) for a pair of adjacent SPU words. */
+static inline void wr_be64p(uint8_t* p, uint64_t v)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    memcpy(p, &v, 8);
+#elif defined(__GNUC__) || defined(__clang__)
+    v = __builtin_bswap64(v);
+    memcpy(p, &v, 8);
+#elif defined(_MSC_VER)
+    v = _byteswap_uint64(v);
+    memcpy(p, &v, 8);
+#else
+    const uint32_t hi = (uint32_t)(v >> 32), lo = (uint32_t)v;
+    p[0] = (uint8_t)(hi >> 24); p[1] = (uint8_t)(hi >> 16);
+    p[2] = (uint8_t)(hi >> 8);  p[3] = (uint8_t)hi;
+    p[4] = (uint8_t)(lo >> 24); p[5] = (uint8_t)(lo >> 16);
+    p[6] = (uint8_t)(lo >> 8);  p[7] = (uint8_t)lo;
+#endif
+}
 static inline uint64_t va64(const uint8_t* vm, uint32_t ea) { return rd_be64p(vm + ea); }
 
 static uint32_t g32(uint32_t ea)
@@ -432,31 +453,21 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     memcpy(ls + desc_ls, jd, dsz);
 
     /* CellSpursJobContext2's fields tile the full 48 B (0x00..0x2F) with no
-     * gaps. Pack them into three big-endian quads and write those straight to
-     * LS: three quad stores replace thirteen word/halfword byte-swapped stores
-     * (and one pshufb per quad on SSSE3 builds). */
+     * gaps. Write them as six big-endian 64-bit pairs straight to LS: one
+     * byte swap + store per word pair, with no quad staging union or stack
+     * temporaries (which GCC otherwise materialises for the three quads). */
     { uint8_t* const jc = ls + ctx_ls;
       /* sizeJobDescriptor:4 is the first bitfield of a big-endian u32, so it
        * occupies the TOP 4 bits. 0 means 64 bytes, otherwise n*128. */
       const uint32_t szdesc = (dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28;
       const uint32_t counts = ((uint32_t)(uint16_t)n_dma << 16) |
                               (uint32_t)(uint16_t)n_cache;
-      u128 q;
-      q._u32[0] = io_ls;
-      q._u32[1] = cache_ls[0];
-      q._u32[2] = cache_ls[1];
-      q._u32[3] = cache_ls[2];
-      spu__ls_st128(jc + 0, q);
-      q._u32[0] = cache_ls[3];
-      q._u32[1] = szdesc;
-      q._u32[2] = counts;
-      q._u32[3] = out_ls;
-      spu__ls_st128(jc + 16, q);
-      q._u32[0] = s_ls;
-      q._u32[1] = JOB_DMA_TAG;
-      q._u32[2] = 0;
-      q._u32[3] = job_ea;
-      spu__ls_st128(jc + 32, q);
+      wr_be64p(jc + 0x00, ((uint64_t)io_ls << 32) | cache_ls[0]);
+      wr_be64p(jc + 0x08, ((uint64_t)cache_ls[1] << 32) | cache_ls[2]);
+      wr_be64p(jc + 0x10, ((uint64_t)cache_ls[3] << 32) | szdesc);
+      wr_be64p(jc + 0x18, ((uint64_t)counts << 32) | out_ls);
+      wr_be64p(jc + 0x20, ((uint64_t)s_ls << 32) | JOB_DMA_TAG);
+      wr_be64p(jc + 0x28, (uint64_t)job_ea);
     }
 
     /* ---- enter the job -------------------------------------------------- */

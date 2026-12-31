@@ -166,8 +166,13 @@ static inline void spu_job_context_init_ls(spu_context* ctx,
  * value/count pair is written together. */
 static inline void spu_job_channel_seed(spu_channel* ch, uint32_t val)
 {
-    ch->value = val;
-    ch->count = 1;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    const uint64_t vc = ((uint64_t)val << 32) | 1u;
+#else
+    const uint64_t vc = (uint64_t)val | ((uint64_t)1u << 32);
+#endif
+    memcpy(&ch->value, &vc, 8);   /* {value, count} in one host store */
     ch->q[0]  = val;
 }
 

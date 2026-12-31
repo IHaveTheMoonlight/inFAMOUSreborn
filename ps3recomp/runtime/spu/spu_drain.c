@@ -154,18 +154,25 @@ unsigned spu_recent_pcs(uint32_t* out, unsigned max)
     return k;
 }
 
-static __attribute__((noinline, cold)) void spu_ls0_job_end_log(const spu_context* ctx)
+static inline __attribute__((always_inline)) int spu_ls0_job_end_log_gate(void)
 {
     static int _n = 0;
-    if ((_n < 8 && _n++ < 8))
-        fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete\n",
-                ctx->image_id);
+    if (__builtin_expect(_n >= 8, 1)) return 0;
+    _n++;
+    return 1;
+}
+
+static __attribute__((noinline, cold)) void spu_ls0_job_end_log(const spu_context* ctx)
+{
+    fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete\n",
+            ctx->image_id);
 }
 
 /* v30: the inline spu_tlc's LS-0 branch (same message + halt as below). */
 void spu_ls0_job_end(spu_context* ctx)
 {
-    spu_ls0_job_end_log(ctx);
+    if (__builtin_expect(spu_ls0_job_end_log_gate(), 0))
+        spu_ls0_job_end_log(ctx);
     spu_halt(ctx);
 }
 
@@ -467,13 +474,19 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
     return 0;
 }
 
-static __attribute__((noinline, cold)) void spu_irq_log_not_taken(const spu_context* ctx, uint32_t w)
+static inline __attribute__((always_inline)) int spu_irq_not_taken_log_gate(void)
 {
     static int _w = 0;
-    if ((_w < 4 && _w++ < 4))
-        fprintf(stderr, "[spu-int] pending (st=0x%X mask=0x%X) but LS0 word "
-                "0x%08X is no branch -- not taken\n",
-                ctx->event_status, ctx->event_mask, w);
+    if (__builtin_expect(_w >= 4, 1)) return 0;
+    _w++;
+    return 1;
+}
+
+static __attribute__((noinline, cold)) void spu_irq_log_not_taken(const spu_context* ctx, uint32_t w)
+{
+    fprintf(stderr, "[spu-int] pending (st=0x%X mask=0x%X) but LS0 word "
+            "0x%08X is no branch -- not taken\n",
+            ctx->event_status, ctx->event_mask, w);
 }
 
 static int s_irq_log_take_n = 0;
@@ -508,7 +521,7 @@ void (*spu_take_interrupt(spu_context* ctx,
                           void (*tf)(spu_context*)))(spu_context*)
 {
     /* Stall-and-notify still settling: let the SPU run on (see above). */
-    if (g_sn_defer && g_sn_defer_ctx == (void*)ctx) {
+    if (__builtin_expect(g_sn_defer != 0 && g_sn_defer_ctx == (void*)ctx, 0)) {
         if (--g_sn_defer == 0) g_sn_defer_ctx = 0;
         return tf;
     }
@@ -527,7 +540,8 @@ void (*spu_take_interrupt(spu_context* ctx,
     } else if (op9 == 0x064) {       /* br i16 (relative to LS 0) */
         target = (((w >> 7) & 0xFFFF) << 2) & SPU_LS_MASK;
     } else {
-        spu_irq_log_not_taken(ctx, w);
+        if (__builtin_expect(spu_irq_not_taken_log_gate(), 0))
+            spu_irq_log_not_taken(ctx, w);
         return tf;
     }
     ctx->srr0 = ctx->pc;             /* resume point for iret */
@@ -686,8 +700,9 @@ static __attribute__((noinline, cold)) void spu_drain_call_slow(spu_context* ctx
     ctx->drain_ret_pc = 0; \
 } while (0)
     for (;;) {
-        while (fn) {
-            if (fn == spu_indirect_branch && ((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0) {
+        while (__builtin_expect(fn != 0, 1)) {
+            if (__builtin_expect(fn == spu_indirect_branch, 0) &&
+                ((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0) {
                 g_spu_trampoline_fn = 0;
                 SPU_DRAIN_POP_IRQ();
                 return;
@@ -737,7 +752,7 @@ run_fn:
             fn(ctx);
             fn = g_spu_trampoline_fn;
         }
-        if (((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0) {
+        if (__builtin_expect(((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0, 1)) {
             SPU_DRAIN_POP_IRQ();
             return;
         }

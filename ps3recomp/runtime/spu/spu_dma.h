@@ -354,6 +354,31 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             _mm256_storeu_si256((__m256i*)(void*)(d + 96u), v3);
             return;
         }
+        if (n == 48u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)s);
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            _mm256_storeu_si256((__m256i*)(void*)d, v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v1);
+            return;
+        }
+        if (n == 80u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 64u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 64u), v2);
+            return;
+        }
+        if (n == 96u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 64u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
+            return;
+        }
         if (n >= 64u) {
             __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
             __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
@@ -430,6 +455,43 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             _mm_storeu_si128((__m128i*)(void*)(d + 112u), v7);
             return;
         }
+        if (n == 48u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v2);
+            return;
+        }
+        if (n == 80u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 48u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s + 64u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + 48u), v3);
+            _mm_storeu_si128((__m128i*)(void*)(d + 64u), v4);
+            return;
+        }
+        if (n == 96u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 48u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s + 64u));
+            __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s + 80u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + 48u), v3);
+            _mm_storeu_si128((__m128i*)(void*)(d + 64u), v4);
+            _mm_storeu_si128((__m128i*)(void*)(d + 80u), v5);
+            return;
+        }
         if (n >= 64u) {
             __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
             __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
@@ -498,6 +560,24 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
      * 64-byte unrolled q-register loop plus a 16-byte tail. */
     if (__builtin_expect((n & 15u) == 0u, 1)) {
         uint32_t off = 0u;
+        for (; off + 128u <= n; off += 128u) {
+            uint8x16_t v0 = vld1q_u8(s + off +   0u);
+            uint8x16_t v1 = vld1q_u8(s + off +  16u);
+            uint8x16_t v2 = vld1q_u8(s + off +  32u);
+            uint8x16_t v3 = vld1q_u8(s + off +  48u);
+            uint8x16_t v4 = vld1q_u8(s + off +  64u);
+            uint8x16_t v5 = vld1q_u8(s + off +  80u);
+            uint8x16_t v6 = vld1q_u8(s + off +  96u);
+            uint8x16_t v7 = vld1q_u8(s + off + 112u);
+            vst1q_u8(d + off +   0u, v0);
+            vst1q_u8(d + off +  16u, v1);
+            vst1q_u8(d + off +  32u, v2);
+            vst1q_u8(d + off +  48u, v3);
+            vst1q_u8(d + off +  64u, v4);
+            vst1q_u8(d + off +  80u, v5);
+            vst1q_u8(d + off +  96u, v6);
+            vst1q_u8(d + off + 112u, v7);
+        }
         for (; off + 64u <= n; off += 64u) {
             uint8x16_t v0 = vld1q_u8(s + off +  0u);
             uint8x16_t v1 = vld1q_u8(s + off + 16u);
@@ -519,6 +599,24 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
      * 128-byte unrolled loop eliminates vcruntime140.dll!memcpy calls on large mesh/audio DMAs. */
     if (__builtin_expect((n & 15u) == 0u, 1)) {
         uint32_t off = 0u;
+        for (; off + 256u <= n; off += 256u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +   0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  64u));
+            __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  96u));
+            __m256i v4 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 128u));
+            __m256i v5 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 160u));
+            __m256i v6 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 192u));
+            __m256i v7 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 224u));
+            _mm256_storeu_si256((__m256i*)(void*)(d + off +   0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off +  32u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off +  64u), v2);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off +  96u), v3);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off + 128u), v4);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off + 160u), v5);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off + 192u), v6);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off + 224u), v7);
+        }
         for (; off + 128u <= n; off += 128u) {
             __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  0u));
             __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 32u));
@@ -544,6 +642,24 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
      * unrolled, then 16-byte chunks), so non-AVX2 builds avoid the libc call too. */
     if (__builtin_expect((n & 15u) == 0u, 1)) {
         uint32_t off = 0u;
+        for (; off + 128u <= n; off += 128u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +   0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  48u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  64u));
+            __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  80u));
+            __m128i v6 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  96u));
+            __m128i v7 = _mm_loadu_si128((const __m128i*)(const void*)(s + off + 112u));
+            _mm_storeu_si128((__m128i*)(void*)(d + off +   0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + off +  16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + off +  32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + off +  48u), v3);
+            _mm_storeu_si128((__m128i*)(void*)(d + off +  64u), v4);
+            _mm_storeu_si128((__m128i*)(void*)(d + off +  80u), v5);
+            _mm_storeu_si128((__m128i*)(void*)(d + off +  96u), v6);
+            _mm_storeu_si128((__m128i*)(void*)(d + off + 112u), v7);
+        }
         for (; off + 64u <= n; off += 64u) {
             __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  0u));
             __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + off + 16u));
@@ -1544,20 +1660,26 @@ static inline __attribute__((always_inline)) int mfc_span_any_reserved_fast(uint
 
 typedef struct mfc_put_span { uint32_t a0, a1; } mfc_put_span;
 
+static inline __attribute__((always_inline)) int mfc_list_stall_log_gate(void)
+{
+    static int _n = 0;
+    if (__builtin_expect(_n >= 200, 1)) return 0;
+    _n++;
+    return 1;
+}
+
 static __attribute__((noinline, cold)) void mfc_list_stall_log(
     const spu_context* spu, uint32_t t, uint32_t el, uint32_t left, uint32_t dest_lsa)
 {
-    static int _n = 0;
-    if (_n < 200 && _n++ < 200)
-        fprintf(stderr, "[mfc-list] STALL img=%d tag=%u elem@0x%05X "
-                "left=%u dest=0x%05X (SN raised, parked mask=0x%X) "
-                "loadJobState@12A0=%02X%02X%02X%02X %02X%02X%02X%02X\n",
-                spu->image_id, t, el, left, dest_lsa,
-                spu->list_stall_mask,
-                spu->ls[0x12A0], spu->ls[0x12A1],
-                spu->ls[0x12A2], spu->ls[0x12A3],
-                spu->ls[0x12A4], spu->ls[0x12A5],
-                spu->ls[0x12A6], spu->ls[0x12A7]);
+    fprintf(stderr, "[mfc-list] STALL img=%d tag=%u elem@0x%05X "
+            "left=%u dest=0x%05X (SN raised, parked mask=0x%X) "
+            "loadJobState@12A0=%02X%02X%02X%02X %02X%02X%02X%02X\n",
+            spu->image_id, t, el, left, dest_lsa,
+            spu->list_stall_mask,
+            spu->ls[0x12A0], spu->ls[0x12A1],
+            spu->ls[0x12A2], spu->ls[0x12A3],
+            spu->ls[0x12A4], spu->ls[0x12A5],
+            spu->ls[0x12A6], spu->ls[0x12A7]);
 }
 
 static inline __attribute__((always_inline)) void mfc_putl_flush_dekker(
@@ -1852,31 +1974,35 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
               unsigned d = spu_sn_defer_ticks();
               if (d) { g_sn_defer_ctx = (void*)spu; g_sn_defer = d; } }
             spu_ch_wake(spu);
-            mfc_list_stall_log(spu, t, el, num_left - i - 1, dest_lsa);
+            if (__builtin_expect(mfc_list_stall_log_gate(), 0))
+                mfc_list_stall_log(spu, t, el, num_left - i - 1, dest_lsa);
             return 0;
         }
     }
     return 0;
 }
 
+static inline __attribute__((always_inline)) int mfc_list_resume_log_gate(void)
+{
+    static int _n = 0;
+    if (__builtin_expect(_n >= 200, 1)) return 0;
+    _n++;
+    return 1;
+}
+
 static __attribute__((noinline, cold)) void mfc_list_resume_log(
     const spu_context* spu, uint32_t t)
 {
-    static int _n = 0;
-    if (_n < 200 && _n++ < 200)
-        fprintf(stderr, "[mfc-list] RESUME img=%d tag=%u elem@0x%05X left=%u\n",
-                spu->image_id, t, spu->list_stall_elem_lsa[t],
-                spu->list_stall_remaining[t]);
-    static int _nre = 0;
-    if (_nre < 200 && _nre++ < 200) {
-        uint32_t _e = spu->list_stall_elem_lsa[t] & SPU_LS_MASK;
-        fprintf(stderr, "[mfc-list] RESUME-ELEMS dest=0x%05X elems\n0x%05X:",
-                spu->list_stall_dest_lsa[t], _e);
-        for (uint32_t _o = 0; _o < 16 && (_e + _o) + 3 < SPU_LS_SIZE; _o += 4)
-            fprintf(stderr, " %02X%02X%02X%02X", spu->ls[_e+_o], spu->ls[_e+_o+1],
-                    spu->ls[_e+_o+2], spu->ls[_e+_o+3]);
-        fprintf(stderr, "\n");
-    }
+    fprintf(stderr, "[mfc-list] RESUME img=%d tag=%u elem@0x%05X left=%u\n",
+            spu->image_id, t, spu->list_stall_elem_lsa[t],
+            spu->list_stall_remaining[t]);
+    uint32_t _e = spu->list_stall_elem_lsa[t] & SPU_LS_MASK;
+    fprintf(stderr, "[mfc-list] RESUME-ELEMS dest=0x%05X elems\n0x%05X:",
+            spu->list_stall_dest_lsa[t], _e);
+    for (uint32_t _o = 0; _o < 16 && (_e + _o) + 3 < SPU_LS_SIZE; _o += 4)
+        fprintf(stderr, " %02X%02X%02X%02X", spu->ls[_e+_o], spu->ls[_e+_o+1],
+                spu->ls[_e+_o+2], spu->ls[_e+_o+3]);
+    fprintf(stderr, "\n");
 }
 
 /* Resume a parked list after MFC_WrListStallAck names its tag group. May park
@@ -1898,7 +2024,8 @@ static inline int mfc_list_stall_ack(struct mfc_engine* mfc, spu_context* spu,
      * EA and did not, the elements read back empty and the transfer is a no-op
      * -- which looks identical to "the pipeline never ran" from the PPU side.
      * Logging is capped (200) and kept out of line. */
-    mfc_list_resume_log(spu, t);
+    if (__builtin_expect(mfc_list_resume_log_gate(), 0))
+        mfc_list_resume_log(spu, t);
     int rc = mfc_run_list(spu, spu->list_stall_elem_lsa[t], spu->list_stall_remaining[t],
                           spu->list_stall_dest_lsa[t], spu->list_stall_ea_base[t],
                           spu->list_stall_cmd[t], t);
@@ -2402,32 +2529,43 @@ static __attribute__((noinline, cold)) void mfc_submit_trace_legacy(
 
 }
 
+/* Cold diagnostic gate kept inline so the hot submit path never calls out
+ * once the boot flood is closed (or during the 256-entry post-barrier window).
+ * Returns 0 = nothing to print, 1 = normal line, 2 = suppression notice. */
+static inline __attribute__((always_inline)) int mfc_policy_trace_gate(uint32_t barrier)
+{
+    static int _pn = 0;
+    static int _post = 0;
+    if (!(_pn <= 96 || barrier)) return 0;
+    if (_pn < 96) { _pn++; return 1; }
+    if (barrier && _post < 256) { _post++; _pn++; return 1; }
+    if (_pn == 96) { _pn++; return 2; }
+    _pn++;
+    return 0;
+}
+
 static __attribute__((noinline, cold)) void mfc_policy_trace_legacy(
-    spu_context* spu, uint32_t cmd, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t tag)
+    spu_context* spu, uint32_t cmd, uint32_t lsa, uint64_t ea, uint32_t size,
+    uint32_t tag, int mode)
 {
     (void)spu;
     /* Policy-module observation trace: every SPURS PM run's first transfers,
      * always on (policy runs are rare and their DMA pattern is the primary
      * bring-up signal: joblist fetch, job-module loads, output stores). */
-       /* v102: counter frozen once the log is closed (it was a shared RMW per DMA) */
-        static int _pn = 0;
-        extern uint32_t g_barrier_sync_watch;
-        if (_pn <= 96 || g_barrier_sync_watch) {
-        /* Cap the boot-time flood, but reopen the trace once the PPU is at the
-         * job barrier (g_barrier_sync_watch armed): the post-ticket DMA
-         * sequence is exactly what the pipeline diagnosis needs. */
-        extern uint32_t g_barrier_sync_watch;
-        static int _post = 0;
-        int open = (_pn < 96) || (g_barrier_sync_watch && _post < 256);
-        if (open) {
-            if (_pn >= 96) _post++;
-            fprintf(stderr, "[spurs-pm] DMA cmd=0x%02X lsa=0x%05X ea=0x%09llX size=0x%X tag=%u\n",
-                    cmd, lsa, (unsigned long long)ea, size, tag);
-        } else if (_pn == 96)
-            fprintf(stderr, "[spurs-pm] DMA trace suppressed from here\n");
-        _pn++;
-        }
+    if (mode == 2) {
+        fprintf(stderr, "[spurs-pm] DMA trace suppressed from here\n");
+        return;
+    }
+    fprintf(stderr, "[spurs-pm] DMA cmd=0x%02X lsa=0x%05X ea=0x%09llX size=0x%X tag=%u\n",
+            cmd, lsa, (unsigned long long)ea, size, tag);
+}
 
+static inline __attribute__((always_inline)) int mfc_wws_batch_log_gate(void)
+{
+    static int _n = 0;
+    if (__builtin_expect(_n >= 8, 1)) return 0;
+    _n++;
+    return 1;
 }
 
 static __attribute__((noinline, cold)) void mfc_wws_batch_probe_legacy(
@@ -2436,13 +2574,7 @@ static __attribute__((noinline, cold)) void mfc_wws_batch_probe_legacy(
     /* wwsjob batch-fetch probe: the claim path GETs the batch's command data
      * to LS 0xC00; if this arrives empty/garbage the interrupt handler has
      * nothing to stage and the pipeline idles forever. Dump the first words. */
-
-        /* Global count of loadCommands fetches: the per-run claim-vs-stage
-         * summary in spurs_policy.c diffs this across a PM run to catch the
-         * dispatch that CLAIMS a ticket but never stages its job. */
-        { extern volatile unsigned g_wws_batch_gets; g_wws_batch_gets++; }
-        static int _n = 0;
-        if (_n++ < 8) {
+        {
             const uint8_t* p = spu->ls + 0xC00;
             fprintf(stderr, "[wws-batch] GET 0xC00 ea=0x%09llX size=0x%X:",
                     (unsigned long long)ea, size);
@@ -2504,15 +2636,21 @@ static __attribute__((noinline, cold)) void mfc_repeat_halt_slow(
     spu_halt(spu);
 }
 
+static inline __attribute__((always_inline)) int mfc_submit_list_issue_gate(void)
+{
+    static int _l = 0;
+    if (__builtin_expect(_l >= 32, 1)) return 0;
+    _l++;
+    return 1;
+}
+
 static __attribute__((noinline, cold)) void mfc_submit_log_list_issue(
     const spu_context* spu, uint32_t cmd, uint32_t lsa, uint32_t list_lsa,
     uint32_t size, uint32_t tag)
 {
-    static int _l = 0;
-    if (_l < 32 && _l++ < 32)
-        fprintf(stderr, "[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
-                "list\n0x%05X size=0x%X (%u elems) tag=%u\n",
-                spu->image_id, cmd, lsa, list_lsa, size, size / 8, tag);
+    fprintf(stderr, "[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
+            "list\n0x%05X size=0x%X (%u elems) tag=%u\n",
+            spu->image_id, cmd, lsa, list_lsa, size, size / 8, tag);
 }
 
 /*
@@ -2521,10 +2659,19 @@ static __attribute__((noinline, cold)) void mfc_submit_log_list_issue(
  */
 typedef struct spu_dma_rep_tls {
     const void* ctx;
-    uint32_t    last_ea;
-    uint32_t    last_lsa;
+    uint64_t    key;    /* (uint64_t)lsa << 32 | (uint32_t)ea */
     uint32_t    rep;
 } spu_dma_rep_tls;
+
+static inline __attribute__((always_inline)) int mfc_repeat_pm_too(void)
+{
+    static int s_pm_too = -1;
+    if (__builtin_expect(s_pm_too < 0, 0)) {
+        const char* e = getenv("SPU_DMA_REPEAT_PM");
+        s_pm_too = (e && *e == '1') ? 1 : 0;
+    }
+    return s_pm_too;
+}
 
 static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 {
@@ -2561,20 +2708,23 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
      * design). SPU_DMA_REPEAT_PM=1 restores the PM check. */
     { static SPU_THREAD_LOCAL spu_dma_rep_tls s_rep_tls;
       static uint32_t s_limit = 0;
-      static int s_pm_too = -1;
-      if (__builtin_expect(!s_limit, 0)) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
-                      s_limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u; }
-      if (__builtin_expect(s_pm_too < 0, 0)) { const char* e = getenv("SPU_DMA_REPEAT_PM"); s_pm_too = (e && *e == '1') ? 1 : 0; }
       spu_dma_rep_tls* const rt = &s_rep_tls;
-      if (spu->policy_mode && !s_pm_too) { rt->rep = 0; }
-      else if ((uint32_t)ea == rt->last_ea && lsa == rt->last_lsa &&
-               rt->ctx == (const void*)spu) {
-          if (__builtin_expect(++rt->rep >= s_limit, 0)) {
-              rt->rep = 0;   /* re-arm: the chain may run this job again */
-              mfc_repeat_halt_slow(spu, ea, s_limit);
+      const uint64_t rep_key = ((uint64_t)lsa << 32) | (uint64_t)(uint32_t)ea;
+      if (__builtin_expect(spu->policy_mode != 0, 0) && !mfc_repeat_pm_too()) {
+          rt->rep = 0;
+      } else if (__builtin_expect(rt->ctx == (const void*)spu &&
+                                  rt->key == rep_key, 0)) {
+          uint32_t limit = s_limit;
+          if (__builtin_expect(limit == 0u, 0)) {
+              const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
+              limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
+              s_limit = limit;
           }
-      } else { rt->last_ea = (uint32_t)ea; rt->last_lsa = lsa;
-               rt->ctx = (const void*)spu; rt->rep = 0; } }
+          if (__builtin_expect(++rt->rep >= limit, 0)) {
+              rt->rep = 0;   /* re-arm: the chain may run this job again */
+              mfc_repeat_halt_slow(spu, ea, limit);
+          }
+      } else { rt->key = rep_key; rt->ctx = (const void*)spu; rt->rep = 0; } }
 
     /* Mark tag as in-progress */
     mfc->tag_completed &= ~(1u << tag);
@@ -2590,8 +2740,12 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
     if (__builtin_expect(!dma_fast, 0))
         mfc_submit_trace_legacy(spu, cmd, lsa, ea, size, tag);
 
-    if (__builtin_expect(spu->policy_mode != 0, 0))
-        mfc_policy_trace_legacy(spu, cmd, lsa, ea, size, tag);
+    if (__builtin_expect(spu->policy_mode != 0, 0)) {
+        extern uint32_t g_barrier_sync_watch;
+        int pt = mfc_policy_trace_gate(g_barrier_sync_watch);
+        if (__builtin_expect(pt != 0, 0))
+            mfc_policy_trace_legacy(spu, cmd, lsa, ea, size, tag, pt);
+    }
 
     /* Execute the transfer.
      * List commands (GETL/PUTL...): per CBEA the LIST's local-store address is
@@ -2604,15 +2758,20 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
          * never fills. Always report the issue: the DESTINATION lsa is the
          * value the whole transfer hangs on. */
         if (__builtin_expect(g_spu_dmastat_enabled, 0)) g_spu_dmastat.n_list++;   /* v102 [DMASTAT] */
-        mfc_submit_log_list_issue(spu, cmd, lsa, (uint32_t)ea & SPU_LS_MASK, size, tag);
+        if (__builtin_expect(mfc_submit_list_issue_gate(), 0))
+            mfc_submit_log_list_issue(spu, cmd, lsa, (uint32_t)ea & SPU_LS_MASK, size, tag);
         rc = mfc_do_list_transfer(spu, (uint32_t)ea & SPU_LS_MASK,
                                   ea & 0xFFFFFFFF00000000ull, size, cmd);
     } else {
         rc = mfc_do_transfer_impl(spu, lsa, ea, size, cmd, dma_fast);
     }
 
-    if (__builtin_expect(spu->image_id == 2 && lsa == 0xC00 && cmd == 0x40 && rc == 0, 0))
-        mfc_wws_batch_probe_legacy(spu, ea, size);
+    if (__builtin_expect(spu->image_id == 2 && lsa == 0xC00 && cmd == 0x40 && rc == 0, 0)) {
+        extern volatile unsigned g_wws_batch_gets;
+        g_wws_batch_gets++;
+        if (__builtin_expect(mfc_wws_batch_log_gate(), 0))
+            mfc_wws_batch_probe_legacy(spu, ea, size);
+    }
 
     if (__builtin_expect(!dma_fast, 0))
         mfc_submit_trace_post_legacy(spu, cmd, lsa, ea, size);

@@ -148,10 +148,14 @@ static __attribute__((noinline, cold)) void ls_warn_ring_full(spu_context* ctx)
 }
 
 /* --- ring helpers; all callers hold s_ls_lock --- */
+static SPU_THREAD_LOCAL int s_slot_hint = -1;
 static int ls_find_slot(spu_context* ctx)
 {
+    const int h = s_slot_hint;
+    if (h >= 0 && h < s_ring_count && s_ring[h].active && s_ring[h].ctx == ctx)
+        return h;
     for (int i = 0; i < s_ring_count; i++)
-        if (s_ring[i].active && s_ring[i].ctx == ctx) return i;
+        if (s_ring[i].active && s_ring[i].ctx == ctx) { s_slot_hint = i; return i; }
     return -1;
 }
 
@@ -260,7 +264,7 @@ void yz_lockstep_unregister(spu_context* ctx)
 void yz_lockstep_tick(spu_context* ctx)
 {
     if (!ls_hot()) return;
-    if (++ctx->lockstep_quantum_ctr < s_quantum) return;
+    if (__builtin_expect(++ctx->lockstep_quantum_ctr < s_quantum, 1)) return;
     ctx->lockstep_quantum_ctr = 0;
 
     LS_LOCK();

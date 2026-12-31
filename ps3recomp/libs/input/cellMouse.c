@@ -14,6 +14,17 @@
 #include <stdint.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* inline vm_write* / vm_memcpy_to: cellPad.c idiom */
 
+#if defined(_MSC_VER)
+#define MOUSE_NOINLINE __declspec(noinline)
+#define MOUSE_FORCEINLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define MOUSE_NOINLINE __attribute__((noinline))
+#define MOUSE_FORCEINLINE inline __attribute__((always_inline))
+#else
+#define MOUSE_NOINLINE
+#define MOUSE_FORCEINLINE inline
+#endif
+
 /* HLE struct args are GUEST EAs -- write through the vm accessors. */
 static inline void mouse_put_be16(u8* p, u16 v)
 {
@@ -54,8 +65,30 @@ static inline void mouse_vm_write_packed(u32 ea, const u8* buf, u32 n)
     }
 }
 
-/* Fast 4-byte zero store for the disconnected/idle list poll paths. */
-static inline void mouse_write_zero4(u32 ea)
+/* Fast reservation probe for a small guest store: exact when the SPU bitmap
+ * is armed, and route-to-slow on the weak-sentinel standalone build without
+ * pulling a cross-TU call into the hot paths. */
+static MOUSE_FORCEINLINE int mouse_block_maybe_reserved(u32 ea, u32 n)
+{
+    const u32 last = (ea + (n - 1u)) & ~127u;
+    for (u32 line = ea & ~127u; ; line += 128u) {
+        if (PPU_MEM_UNLIKELY(ppu_mem_coh_maybe_(line))) return 1;
+        if (line == last) return 0;
+    }
+}
+
+/* Cold gate shared by the direct guest writers: PPU_WWATCH overlap, an active
+ * reservation-break regime and SPU-reserved lines all take the exact slow path. */
+static MOUSE_FORCEINLINE int mouse_write_needs_slow(u32 ea, u32 n)
+{
+    return PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi && (u64)ea + n > g_ww_lo) ||
+                            g_resv_store_active > 0 ||
+                            mouse_block_maybe_reserved(ea, n));
+}
+
+/* Slow 4-byte zero store: watched ranges keep the 32-bit watch width, and
+ * reserved lines serialize through the lock-line lock. */
+static MOUSE_NOINLINE void mouse_write_zero4_slow(u32 ea)
 {
     if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + 4u > g_ww_lo)) {
         vm_write32(ea, 0);
@@ -72,6 +105,12 @@ static inline void mouse_write_zero4(u32 ea)
         spu_lockline_unlock();
     }
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
+}
+
+static MOUSE_FORCEINLINE void mouse_write_zero4_fast(u32 ea)
+{
+    const u32 raw = 0;
+    memcpy(vm_ptr8(ea), &raw, 4u);
 }
 
 /* ---------------------------------------------------------------------------
@@ -97,13 +136,6 @@ static int            s_mouse_initialized = 0;
 static u32            s_mouse_max_connect = 0;
 static MousePortState s_mouse_ports[CELL_MOUSE_MAX_MICE];
 
-#if defined(_MSC_VER)
-#define MOUSE_NOINLINE __declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-#define MOUSE_NOINLINE __attribute__((noinline))
-#else
-#define MOUSE_NOINLINE
-#endif
 
 static MOUSE_NOINLINE void log_mouse_init(u32 max_connect)
 {
@@ -234,7 +266,7 @@ s32 cellMouseEnd(void)
  * dereferencing it as a host pointer is an instant AV. */
 /* Pack the two big-endian host words straight into the guest 8-byte sample
  * (no stack bounce); PPU_WWATCH keeps its two word stores. */
-static MOUSE_NOINLINE void mouse_write_words(u32 dst_ea, u32 w0, u32 w1)
+static MOUSE_NOINLINE void mouse_write_words_slow(u32 dst_ea, u32 w0, u32 w1)
 {
     if (PPU_MEM_UNLIKELY(g_ww_hi && dst_ea < g_ww_hi && (u64)dst_ea + 8u > g_ww_lo)) {
         vm_write32(dst_ea, w0);
@@ -259,6 +291,28 @@ static MOUSE_NOINLINE void mouse_write_words(u32 dst_ea, u32 w0, u32 w1)
     }
 }
 
+static MOUSE_FORCEINLINE void mouse_write_words_fast(u32 dst_ea, u32 w0, u32 w1)
+{
+    u8* const dst = vm_ptr8(dst_ea);
+    const u32 raw0 = ps3_bswap32(w0);
+    const u32 raw1 = ps3_bswap32(w1);
+    memcpy(dst, &raw0, 4u);
+    memcpy(dst + 4u, &raw1, 4u);
+}
+
+static MOUSE_NOINLINE s32 mouse_getdata_slow(MousePortState* ms, u32 dst_ea,
+                                             u32 w0, u32 w1, s32 ret, int reset)
+{
+    mouse_write_words_slow(dst_ea, w0, w1);
+    if (reset) {
+        ms->acc_dx = 0;
+        ms->acc_dy = 0;
+        ms->acc_wheel = 0;
+        ms->updated = 0;
+    }
+    return ret;
+}
+
 s32 cellMouseGetData(u32 port_no, CellMouseData* data)
 {
     unsigned long long ea = (unsigned int)(uintptr_t)data;
@@ -271,34 +325,66 @@ s32 cellMouseGetData(u32 port_no, CellMouseData* data)
 
     MousePortState* ms = &s_mouse_ports[port_no];
     const u32 dst_ea = (u32)ea;
+    u32 w0 = 0, w1 = 0;
+    s32 ret = CELL_OK;
+    int reset = 0;
 
     if (PPU_MEM_UNLIKELY(!ms->connected)) {
-        mouse_write_words(dst_ea, 0, 0);
-        return CELL_MOUSE_ERROR_NO_DEVICE;
-    }
-
-    if (!ms->updated) {
+        ret = CELL_MOUSE_ERROR_NO_DEVICE;
+    } else if (ms->updated) {
+        /* Clamp accumulated deltas to s8 range */
+        const s8 dx = (s8)mouse_clamp_s8(ms->acc_dx);
+        const s8 dy = (s8)mouse_clamp_s8(ms->acc_dy);
+        const s8 wh = (s8)mouse_clamp_s8(ms->acc_wheel);
+        w0 = ((u32)1 << 24) | ((u32)ms->buttons << 16) |
+             ((u32)(u8)dx << 8) | (u32)(u8)dy;
+        w1 = (u32)(u8)wh << 24;
+        reset = 1;
+    } else {
         /* Idle poll: no accumulated motion, only the retained button state. */
-        mouse_write_words(dst_ea, (u32)ms->buttons << 16, 0);
-        return CELL_OK;
+        w0 = (u32)ms->buttons << 16;
     }
 
-    /* Clamp accumulated deltas to s8 range */
-    const s8 dx = (s8)mouse_clamp_s8(ms->acc_dx);
-    const s8 dy = (s8)mouse_clamp_s8(ms->acc_dy);
-    const s8 wh = (s8)mouse_clamp_s8(ms->acc_wheel);
+    if (PPU_MEM_UNLIKELY(mouse_write_needs_slow(dst_ea, 8u)))
+        return mouse_getdata_slow(ms, dst_ea, w0, w1, ret, reset);
 
-    mouse_write_words(dst_ea,
-                      ((u32)1 << 24) | ((u32)ms->buttons << 16) |
-                      ((u32)(u8)dx << 8) | (u32)(u8)dy,
-                      (u32)(u8)wh << 24);
+    mouse_write_words_fast(dst_ea, w0, w1);
+    if (reset) {
+        /* Reset accumulated state after the guest sample lands. */
+        ms->acc_dx = 0;
+        ms->acc_dy = 0;
+        ms->acc_wheel = 0;
+        ms->updated = 0;
+    }
+    return ret;
+}
 
-    /* Reset accumulated state */
-    ms->acc_dx = 0;
-    ms->acc_dy = 0;
-    ms->acc_wheel = 0;
-    ms->updated = 0;
+static MOUSE_NOINLINE s32 mouse_write_zero4_slow_ret(u32 ea, MousePortState* ms,
+                                                      int clear_ring_write, s32 ret)
+{
+    mouse_write_zero4_slow(ea);
+    if (clear_ring_write) ms->ring_write = 0;
+    return ret;
+}
 
+/* Cold DataList writer: builds the packet in a stack buffer and routes it
+ * through the generic watch/lock-line/reservation writer, then clears the ring
+ * exactly as the fast path does. */
+static MOUSE_NOINLINE s32 mouse_datalist_write_slow(MousePortState* ms, u32 ea,
+                                                     u32 start, u32 count)
+{
+    u8 out[4 + CELL_MOUSE_MAX_DATA_LIST_NUM * 8];
+    mouse_put_be32(out, count);
+    for (u32 i = 0; i < count; i++) {
+        const u32 idx = (start + i) & (CELL_MOUSE_MAX_DATA_LIST_NUM - 1);
+        const CellMouseData* d = &ms->ring[idx];
+        u8* p = out + 4 + i * 8;
+        p[0] = d->update; p[1] = d->buttons; p[2] = (u8)d->x_axis;
+        p[3] = (u8)d->y_axis; p[4] = (u8)d->wheel; p[5] = 0; p[6] = 0; p[7] = 0;
+    }
+    mouse_vm_write_packed(ea, out, 4u + count * 8u);
+    ms->ring_count = 0;
+    ms->ring_write = 0;
     return CELL_OK;
 }
 
@@ -315,8 +401,10 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
 
     MousePortState* ms = &s_mouse_ports[port_no];
 
-    if (!ms->connected) {
-        mouse_write_zero4(ea);
+    if (PPU_MEM_UNLIKELY(!ms->connected)) {
+        if (PPU_MEM_UNLIKELY(mouse_write_needs_slow(ea, 4u)))
+            return mouse_write_zero4_slow_ret(ea, ms, 0, CELL_MOUSE_ERROR_NO_DEVICE);
+        mouse_write_zero4_fast(ea);
         return CELL_MOUSE_ERROR_NO_DEVICE;
     }
 
@@ -330,26 +418,37 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
     }
 
     if (ms->ring_count == 0) {
-        mouse_write_zero4(ea);
+        if (PPU_MEM_UNLIKELY(mouse_write_needs_slow(ea, 4u)))
+            return mouse_write_zero4_slow_ret(ea, ms, 1, CELL_OK);
+        mouse_write_zero4_fast(ea);
         ms->ring_write = 0;
         return CELL_OK;   /* idle poll: empty queue already written */
     }
 
-    u8 out[4 + CELL_MOUSE_MAX_DATA_LIST_NUM * 8];
-    mouse_put_be32(out, ms->ring_count);
-
+    const u32 count = ms->ring_count;
     u32 start = 0;
     if (ms->ring_write > CELL_MOUSE_MAX_DATA_LIST_NUM)
         start = ms->ring_write - CELL_MOUSE_MAX_DATA_LIST_NUM;
+    const u32 total = 4u + count * 8u;
 
-    for (u32 i = 0; i < ms->ring_count; i++) {
-        u32 idx = (start + i) & (CELL_MOUSE_MAX_DATA_LIST_NUM - 1);
+    if (PPU_MEM_UNLIKELY(mouse_write_needs_slow(ea, total)))
+        return mouse_datalist_write_slow(ms, ea, start, count);
+
+    /* Write the header and big-endian samples directly into guest memory. */
+    u8* const dst = vm_ptr8(ea);
+    const u32 be_count = ps3_bswap32(count);
+    memcpy(dst, &be_count, 4u);
+    for (u32 i = 0; i < count; i++) {
+        const u32 idx = (start + i) & (CELL_MOUSE_MAX_DATA_LIST_NUM - 1);
         const CellMouseData* d = &ms->ring[idx];
-        u8* p = out + 4 + i * 8;
-        p[0] = d->update; p[1] = d->buttons; p[2] = (u8)d->x_axis;
-        p[3] = (u8)d->y_axis; p[4] = (u8)d->wheel; p[5] = 0; p[6] = 0; p[7] = 0;
+        const u32 raw0 = ps3_bswap32(((u32)d->update << 24) |
+                                     ((u32)d->buttons << 16) |
+                                     ((u32)(u8)d->x_axis << 8) |
+                                     (u32)(u8)d->y_axis);
+        const u32 raw1 = ps3_bswap32((u32)(u8)d->wheel << 24);
+        memcpy(dst + 4u + i * 8u, &raw0, 4u);
+        memcpy(dst + 8u + i * 8u, &raw1, 4u);
     }
-    mouse_vm_write_packed(ea, out, 4 + ms->ring_count * 8);
 
     /* Clear ring */
     ms->ring_count = 0;
@@ -382,16 +481,9 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
 #define MOUSE_INFO_SIZE      0x287u
 #define MOUSE_INFO_MAX_MICE  127u
 
-s32 cellMouseGetInfo(u32 info_ea)
+static MOUSE_FORCEINLINE void mouse_build_info(u8* out)
 {
-    if (!s_mouse_initialized)
-        return CELL_MOUSE_ERROR_UNINITIALIZED;
-
-    if (!info_ea)
-        return CELL_MOUSE_ERROR_INVALID_PARAMETER;
-
-    u8 out[MOUSE_INFO_SIZE];
-    memset(out, 0, sizeof out);
+    memset(out, 0, MOUSE_INFO_SIZE);
     mouse_put_be32(out + 0, s_mouse_max_connect);
 
     u32 connected = 0;
@@ -405,9 +497,27 @@ s32 cellMouseGetInfo(u32 info_ea)
         connected++;
     }
     mouse_put_be32(out + 4, connected);
+}
 
-    mouse_vm_write_packed((u32)info_ea, out, MOUSE_INFO_SIZE);
+static MOUSE_NOINLINE s32 mouse_write_info_slow(u32 info_ea)
+{
+    u8 out[MOUSE_INFO_SIZE];
+    mouse_build_info(out);
+    mouse_vm_write_packed(info_ea, out, MOUSE_INFO_SIZE);
+    return CELL_OK;
+}
 
+s32 cellMouseGetInfo(u32 info_ea)
+{
+    if (!s_mouse_initialized)
+        return CELL_MOUSE_ERROR_UNINITIALIZED;
+
+    if (!info_ea)
+        return CELL_MOUSE_ERROR_INVALID_PARAMETER;
+
+    if (PPU_MEM_UNLIKELY(mouse_write_needs_slow(info_ea, MOUSE_INFO_SIZE)))
+        return mouse_write_info_slow(info_ea);
+    mouse_build_info(vm_ptr8(info_ea));
     return CELL_OK;
 }
 

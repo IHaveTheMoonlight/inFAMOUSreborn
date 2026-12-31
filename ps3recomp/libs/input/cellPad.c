@@ -1982,11 +1982,21 @@ static inline void pad_bswap32_to_buf(u8* dst, const u32* src, u32 count)
     }
 }
 
-/* Batch-write a host-prepared big-endian struct directly into guest memory
- * with one coherence check and one lock-line notification instead of a staging
- * buffer plus a second copy, while preserving PPU_WWATCH and reservation-break
- * behavior when active. */
-static inline void pad_vm_write_be32_struct(u32 ea, const u32* host_words, u32 nwords)
+/* Fast reservation probe for a small guest store: exact when the SPU bitmap
+ * is armed, and route-to-slow on the weak-sentinel standalone build without
+ * pulling cross-TU calls into the hot writers. */
+static PAD_FORCEINLINE int pad_block_maybe_reserved(u32 ea, u32 n)
+{
+    const u32 last = (ea + (n - 1u)) & ~127u;
+    for (u32 line = ea & ~127u; ; line += 128u) {
+        if (PPU_MEM_UNLIKELY(ppu_mem_coh_maybe_(line))) return 1;
+        if (line == last) return 0;
+    }
+}
+
+/* Cold half of the batched big-endian struct writer: watched ranges, active
+ * reservation-break mode and SPU-reserved lines keep their exact semantics. */
+static PAD_NOINLINE void pad_vm_write_be32_struct_slow(u32 ea, const u32* host_words, u32 nwords)
 {
     const size_t nbytes = (size_t)nwords * 4u;
     if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + nbytes > g_ww_lo)) {
@@ -2006,6 +2016,22 @@ static inline void pad_vm_write_be32_struct(u32 ea, const u32* host_words, u32 n
         for (u32 i = 0; i < nwords; i++)
             ppu_resv_break_store(ea + i * 4u);
     }
+}
+
+/* Batch-write a host-prepared big-endian struct directly into guest memory
+ * with one coherence check and one lock-line notification instead of a staging
+ * buffer plus a second copy, while preserving PPU_WWATCH and reservation-break
+ * behavior when active. */
+static PAD_FORCEINLINE void pad_vm_write_be32_struct(u32 ea, const u32* host_words, u32 nwords)
+{
+    const size_t nbytes = (size_t)nwords * 4u;
+    if (PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi && (u64)ea + nbytes > g_ww_lo) ||
+                         g_resv_store_active > 0 ||
+                         pad_block_maybe_reserved(ea, (u32)nbytes))) {
+        pad_vm_write_be32_struct_slow(ea, host_words, nwords);
+        return;
+    }
+    pad_bswap32_to_buf(vm_ptr8(ea), host_words, nwords);
 }
 
 /* Zero an even byte count (<= 132) with fixed-size blocks so the compiler
@@ -2079,23 +2105,29 @@ static PAD_FORCEINLINE void pad_vm_write_pad_packet(u32 ea, s32 len, const u16* 
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
 }
 
-/* Fast default-setting packet writer: writes the fixed 132-byte packet
- * straight from scalar values with no btn[] stack bounce. Only called from
- * the common path after the PPU_WWATCH overlap check has already passed. */
-static PAD_NOINLINE void pad_vm_write_pad_packet_default_reserved(
-    u32 ea, u8* dst, u32 first_hit, u32 be_len,
-    u32 w0, u32 w1, u32 w2, u32 w3)
+/* Cold half of the fast default-setting packet writer: SPU-reserved lines
+ * serialize via the lock-line lock, and active reservation-break mode breaks
+ * the packet's first word exactly as the common path does. */
+static PAD_NOINLINE void pad_vm_write_pad_packet_default_slow(u32 ea, s32 len,
+                                                              u32 w1, u32 w2, u32 w3)
 {
     const size_t total = 4u + (size_t)CELL_PAD_MAX_CODES * 2u;
-    spu_lockline_lock();
+    const u32 be_len = ps3_bswap32((u32)len);
+    const u32 w0 = ps3_bswap32(0x00000074u);
+    u8* const dst = vm_ptr8(ea);
+    uint32_t first_hit = 0;
+    const int reserved = PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, total, &first_hit));
+    if (reserved) spu_lockline_lock();
     memcpy(dst, &be_len, 4u);
     memcpy(dst + 4u, &w0, 4u);
     memcpy(dst + 8u, &w1, 4u);
     memcpy(dst + 12u, &w2, 4u);
     memcpy(dst + 16u, &w3, 4u);
     pad_zero_tail(dst + 20u, (CELL_PAD_MAX_CODES - 8u) * 2u);
-    vm_block_notify_from(first_hit, ea, total);
-    spu_lockline_unlock();
+    if (reserved) {
+        vm_block_notify_from(first_hit, ea, total);
+        spu_lockline_unlock();
+    }
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
 }
 
@@ -2104,25 +2136,23 @@ static PAD_FORCEINLINE void pad_vm_write_pad_packet_default(u32 ea, s32 len,
                                                             u8 rx, u8 ry, u8 lx, u8 ly)
 {
     const size_t total = 4u + (size_t)CELL_PAD_MAX_CODES * 2u;
-    const u32 be_len = ps3_bswap32((u32)len);
-    const u32 w0 = ps3_bswap32(0x00000074u);
     const u32 w1 = ps3_bswap32(((u32)d1 << 16) | (u32)d2);
     const u32 w2 = ps3_bswap32(((u32)rx << 16) | (u32)ry);
     const u32 w3 = ps3_bswap32(((u32)lx << 16) | (u32)ly);
-    u8* dst = vm_ptr8(ea);
-    uint32_t first_hit = 0;
-    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, total, &first_hit))) {
-        pad_vm_write_pad_packet_default_reserved(ea, dst, first_hit, be_len,
-                                                 w0, w1, w2, w3);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0 ||
+                         pad_block_maybe_reserved(ea, (u32)total))) {
+        pad_vm_write_pad_packet_default_slow(ea, len, w1, w2, w3);
         return;
     }
+    const u32 be_len = ps3_bswap32((u32)len);
+    const u32 w0 = ps3_bswap32(0x00000074u);
+    u8* const dst = vm_ptr8(ea);
     memcpy(dst, &be_len, 4u);
     memcpy(dst + 4u, &w0, 4u);
     memcpy(dst + 8u, &w1, 4u);
     memcpy(dst + 12u, &w2, 4u);
     memcpy(dst + 16u, &w3, 4u);
     pad_zero_tail(dst + 20u, (CELL_PAD_MAX_CODES - 8u) * 2u);
-    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
 }
 
 static inline void pad_vm_zero_pad_packet(u32 ea)
@@ -2706,6 +2736,67 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
  *   (CELL_MAX_PADS / PSL1GHT MAX_PADS = 127 -- NOT 7; see below)
  * Leaving this unimplemented let the guest read stack garbage as pad state and
  * run off into the weeds before ever reaching gcm init. */
+/* Present a virtual pad on port 0 when nothing physical is attached, the
+ * same as cellPadGetInfo2 does.
+ *
+ * The two entry points disagreed: GetInfo2 carried the fallback and GetInfo
+ * did not, so which one a title imports decided whether it believed a
+ * controller existed. The Orange Box's chooser imports GetInfo (v1) and
+ * never GetInfo2, so it saw zero pads, opened "SIXAXIS wireless controller
+ * not detected", took the auto-OK, and opened it again -- forever, before
+ * it ever finished booting. Both entry points describe the same hardware
+ * and have to answer the same way. */
+static PAD_FORCEINLINE u32 pad_info_connected(void)
+{
+    u32 connected = 0;
+    for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++)
+        if (s_host_state[i].connected || i == 0) connected++;
+    return connected;
+}
+
+static PAD_FORCEINLINE int pad_info_port_on(u32 i)
+{
+    return (i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
+            (s_host_state[i].connected || i == 0));
+}
+
+static PAD_NOINLINE s32 pad_getinfo_slow(u32 gaddr)
+{
+    vm_write32(gaddr + 0x00, s_max_connect);
+    vm_write32(gaddr + 0x04, pad_info_connected());
+    vm_write32(gaddr + 0x08, 0);                       /* system_info */
+    /* CellPadInfo (v1) sizes its arrays by CELL_MAX_PADS = 127, not by the 7
+     * ports: vendor_id[127] @0x0C, product_id[127] @0x10A, status[127] @0x208.
+     * Packed for 7 ports, status landed at 0x28 and GH3 -- which reads
+     * info+0x208+port -- saw port 0 disconnected and never polled the pad. */
+    for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
+        const int on = pad_info_port_on(i);
+        vm_write16(gaddr + 0x00C + i * 2, on ? 0x054C : 0);   /* vendor: Sony  */
+        vm_write16(gaddr + 0x10A + i * 2, on ? 0x0268 : 0);   /* product: DS3  */
+        vm_write8(gaddr + 0x208 + i, on ? CELL_PAD_STATUS_CONNECTED : 0);
+    }
+    return CELL_OK;
+}
+
+static PAD_FORCEINLINE void pad_getinfo_fast(u32 gaddr)
+{
+    u8* const dst = vm_ptr8(gaddr);
+    const u32 w0 = ps3_bswap32(s_max_connect);
+    const u32 w1 = ps3_bswap32(pad_info_connected());
+    const u32 w2 = 0;
+    memcpy(dst + 0x00, &w0, 4u);
+    memcpy(dst + 0x04, &w1, 4u);
+    memcpy(dst + 0x08, &w2, 4u);
+    for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
+        const int on = pad_info_port_on(i);
+        const u16 vendor = ps3_bswap16(on ? 0x054C : 0);
+        const u16 product = ps3_bswap16(on ? 0x0268 : 0);
+        memcpy(dst + 0x00C + i * 2, &vendor, 2u);
+        memcpy(dst + 0x10A + i * 2, &product, 2u);
+        dst[0x208 + i] = (u8)(on ? CELL_PAD_STATUS_CONNECTED : 0);
+    }
+}
+
 s32 cellPadGetInfo(CellPadInfo2* info)
 {
     uint32_t gaddr = (uint32_t)(uintptr_t)info;
@@ -2716,34 +2807,11 @@ s32 cellPadGetInfo(CellPadInfo2* info)
 
     pad_poll_backend();
 
-    /* Present a virtual pad on port 0 when nothing physical is attached, the
-     * same as cellPadGetInfo2 does.
-     *
-     * The two entry points disagreed: GetInfo2 carried the fallback and GetInfo
-     * did not, so which one a title imports decided whether it believed a
-     * controller existed. The Orange Box's chooser imports GetInfo (v1) and
-     * never GetInfo2, so it saw zero pads, opened "SIXAXIS wireless controller
-     * not detected", took the auto-OK, and opened it again -- forever, before
-     * it ever finished booting. Both entry points describe the same hardware
-     * and have to answer the same way. */
-    u32 connected = 0;
-    for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++)
-        if (s_host_state[i].connected || i == 0) connected++;
-
-    vm_write32(gaddr + 0x00, s_max_connect);
-    vm_write32(gaddr + 0x04, connected);
-    vm_write32(gaddr + 0x08, 0);                       /* system_info */
-    /* CellPadInfo (v1) sizes its arrays by CELL_MAX_PADS = 127, not by the 7
-     * ports: vendor_id[127] @0x0C, product_id[127] @0x10A, status[127] @0x208.
-     * Packed for 7 ports, status landed at 0x28 and GH3 -- which reads
-     * info+0x208+port -- saw port 0 disconnected and never polled the pad. */
-    for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
-        int on = (i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
-                  (s_host_state[i].connected || i == 0));
-        vm_write16(gaddr + 0x00C + i * 2, on ? 0x054C : 0);   /* vendor: Sony  */
-        vm_write16(gaddr + 0x10A + i * 2, on ? 0x0268 : 0);   /* product: DS3  */
-        vm_write8(gaddr + 0x208 + i, on ? CELL_PAD_STATUS_CONNECTED : 0);
-    }
+    if (PPU_MEM_UNLIKELY((g_ww_hi && gaddr < g_ww_hi && (u64)gaddr + 0x287u > g_ww_lo) ||
+                         g_resv_store_active > 0 ||
+                         pad_block_maybe_reserved(gaddr, 0x287u)))
+        return pad_getinfo_slow(gaddr);
+    pad_getinfo_fast(gaddr);
     return CELL_OK;
 }
 

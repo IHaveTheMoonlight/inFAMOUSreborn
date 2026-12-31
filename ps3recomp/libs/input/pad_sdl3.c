@@ -182,25 +182,21 @@ static uint8_t axis8(float v)
     return (uint8_t)(i < 0 ? 0 : i > 255 ? 255 : i);
 }
 
-/* radial deadzone, rescaled so the stick still reaches full deflection */
-static void stick(Sint16 x, Sint16 y, uint8_t* ox, uint8_t* oy)
+/* radial deadzone, rescaled so the stick still reaches full deflection.
+ * Returns (x | y << 8) and stays out of line so the poll loop needs no XMM
+ * spills across the two lrintf rounding calls. */
+static PAD_NOINLINE uint16_t stick(Sint16 x, Sint16 y)
 {
-    if (x == 0 && y == 0) {          /* centred sticks are the steady-state common case */
-        *ox = 128;
-        *oy = 128;
-        return;
-    }
+    if (x == 0 && y == 0)          /* centred sticks are the steady-state common case */
+        return 0x8080u;
     float fx = x / 32767.0f, fy = y / 32767.0f;
     const float m = sqrtf(fx * fx + fy * fy);
     const float dz = s_deadzone;
-    if (m <= dz) fx = fy = 0.0f;
-    else {
-        float k = (m - dz) / (1.0f - dz) / m;
-        if (k * m > 1.0f) k = 1.0f / m;
-        fx *= k; fy *= k;
-    }
-    *ox = axis8(fx);
-    *oy = axis8(fy);   /* SDL: down is positive, as on the PS3 */
+    if (m <= dz) return 0x8080u;
+    float k = (m - dz) / (1.0f - dz) / m;
+    if (k * m > 1.0f) k = 1.0f / m;
+    fx *= k; fy *= k;
+    return (uint16_t)((uint16_t)axis8(fx) | ((uint16_t)axis8(fy) << 8));
 }
 
 static PAD_NOINLINE void log_live_input(SDL_Gamepad* g, uint16_t b, const PadSdlPad* o)
@@ -211,11 +207,11 @@ static PAD_NOINLINE void log_live_input(SDL_Gamepad* g, uint16_t b, const PadSdl
     fflush(stdout);
 }
 
-static void read_pad(SDL_Gamepad* g, const OpenPad* op, PadSdlPad* o,
-                     __typeof__(SDL_GetGamepadButton)* get_btn,
-                     __typeof__(SDL_GetGamepadAxis)* get_axis)
+static PAD_NOINLINE void read_pad(SDL_Gamepad* g, const OpenPad* op, PadSdlPad* o)
 {
     uint16_t b = 0;
+    __typeof__(SDL_GetGamepadButton)* const get_btn = p_SDL_GetGamepadButton;
+    __typeof__(SDL_GetGamepadAxis)* const get_axis = p_SDL_GetGamepadAxis;
 #define B(sdl, ps3) if (get_btn(g, sdl)) b |= ps3;
     B(SDL_GAMEPAD_BUTTON_SOUTH, CELL_PAD_CTRL_CROSS)  B(SDL_GAMEPAD_BUTTON_EAST, CELL_PAD_CTRL_CIRCLE)
     B(SDL_GAMEPAD_BUTTON_WEST, CELL_PAD_CTRL_SQUARE)  B(SDL_GAMEPAD_BUTTON_NORTH, CELL_PAD_CTRL_TRIANGLE)
@@ -237,8 +233,16 @@ static void read_pad(SDL_Gamepad* g, const OpenPad* op, PadSdlPad* o,
     o->r2 = (uint8_t)(rt <= 0 ? 0 : (rt * 255 + 16383) / 32767);
     if (o->l2 > 30) b |= CELL_PAD_CTRL_L2;   /* the XInput path's trigger threshold */
     if (o->r2 > 30) b |= CELL_PAD_CTRL_R2;
-    stick(get_axis(g, SDL_GAMEPAD_AXIS_LEFTX), get_axis(g, SDL_GAMEPAD_AXIS_LEFTY), &o->lx, &o->ly);
-    stick(get_axis(g, SDL_GAMEPAD_AXIS_RIGHTX), get_axis(g, SDL_GAMEPAD_AXIS_RIGHTY), &o->rx, &o->ry);
+    const Sint16 lx = get_axis(g, SDL_GAMEPAD_AXIS_LEFTX);
+    const Sint16 ly = get_axis(g, SDL_GAMEPAD_AXIS_LEFTY);
+    const uint16_t l = stick(lx, ly);
+    o->lx = (uint8_t)l;
+    o->ly = (uint8_t)(l >> 8);
+    const Sint16 rx = get_axis(g, SDL_GAMEPAD_AXIS_RIGHTX);
+    const Sint16 ry = get_axis(g, SDL_GAMEPAD_AXIS_RIGHTY);
+    const uint16_t r = stick(rx, ry);
+    o->rx = (uint8_t)r;
+    o->ry = (uint8_t)(r >> 8);
     o->buttons = b;
     o->connected = 1;
     if (!s_logged_input && (b || o->lx < 80 || o->lx > 176 || o->ly < 80 || o->ly > 176)) {
@@ -332,11 +336,9 @@ void pad_sdl3_update(void)
     PadSdlPad* const snap = s_buf[s_work].pads;
     const uint32_t led = g_pad_lightbar_rgb;
     const int rumble_on = s_rumble;
-    __typeof__(SDL_GetGamepadButton)* const get_btn = p_SDL_GetGamepadButton;
-    __typeof__(SDL_GetGamepadAxis)* const get_axis = p_SDL_GetGamepadAxis;
     for (int i = 0; i < s_nopen; i++) {
         OpenPad* o = &s_open[i];
-        read_pad(o->gp, o, &snap[i], get_btn, get_axis);
+        read_pad(o->gp, o, &snap[i]);
         /* PS3 motors hold their setting until the next SetActDirect; SDL rumble runs for a duration -> refresh it */
         const uint16_t r = rumble_on ? (uint16_t)s_rumble_req[i] : 0;
         if (r != o->rumble_sent || (r && now >= o->rumble_at)) {

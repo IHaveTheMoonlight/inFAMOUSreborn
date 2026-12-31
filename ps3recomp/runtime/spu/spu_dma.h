@@ -26,6 +26,12 @@
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#include <arm_neon.h>
+#define SPU_DMA_NEON 1
+#else
+#define SPU_DMA_NEON 0
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -246,9 +252,77 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
      * All loads complete before any store; src/dst never overlap.
      * Pass 2: the four standard aligned DMA sizes (16/32/64/128 B) get exact
      * straight-line guarded SIMD moves with no redundant overlapping reloads and no
-     * libc memcpy call; other sizes keep the overlap path. */
+     * libc memcpy call; other sizes keep the overlap path.
+     * Pass 3: guarded ARM64 NEON equivalents (16B q-register moves, 64B unrolled
+     * large-copy loop) preserve the same source/destination bounds. */
     if (__builtin_expect(n <= 128u, 1)) {
-#if defined(__AVX2__)
+#if SPU_DMA_NEON
+        if (n == 16u) {
+            uint8x16_t v0 = vld1q_u8(s);
+            vst1q_u8(d, v0);
+            return;
+        }
+        if (n == 32u) {
+            uint8x16_t v0 = vld1q_u8(s +  0u);
+            uint8x16_t v1 = vld1q_u8(s + 16u);
+            vst1q_u8(d +  0u, v0);
+            vst1q_u8(d + 16u, v1);
+            return;
+        }
+        if (n == 64u) {
+            uint8x16_t v0 = vld1q_u8(s +  0u);
+            uint8x16_t v1 = vld1q_u8(s + 16u);
+            uint8x16_t v2 = vld1q_u8(s + 32u);
+            uint8x16_t v3 = vld1q_u8(s + 48u);
+            vst1q_u8(d +  0u, v0);
+            vst1q_u8(d + 16u, v1);
+            vst1q_u8(d + 32u, v2);
+            vst1q_u8(d + 48u, v3);
+            return;
+        }
+        if (n >= 64u) {
+            uint8x16_t v0 = vld1q_u8(s +   0u);
+            uint8x16_t v1 = vld1q_u8(s +  16u);
+            uint8x16_t v2 = vld1q_u8(s +  32u);
+            uint8x16_t v3 = vld1q_u8(s +  48u);
+            uint8x16_t v4 = vld1q_u8(s + n - 64u);
+            uint8x16_t v5 = vld1q_u8(s + n - 48u);
+            uint8x16_t v6 = vld1q_u8(s + n - 32u);
+            uint8x16_t v7 = vld1q_u8(s + n - 16u);
+            vst1q_u8(d +   0u, v0);
+            vst1q_u8(d +  16u, v1);
+            vst1q_u8(d +  32u, v2);
+            vst1q_u8(d +  48u, v3);
+            vst1q_u8(d + n - 64u, v4);
+            vst1q_u8(d + n - 48u, v5);
+            vst1q_u8(d + n - 32u, v6);
+            vst1q_u8(d + n - 16u, v7);
+            return;
+        }
+        if (n >= 32u) {
+            uint8x16_t v0 = vld1q_u8(s + 0u);
+            uint8x16_t v1 = vld1q_u8(s + 16u);
+            uint8x16_t v2 = vld1q_u8(s + n - 32u);
+            uint8x16_t v3 = vld1q_u8(s + n - 16u);
+            vst1q_u8(d + 0u, v0);
+            vst1q_u8(d + 16u, v1);
+            vst1q_u8(d + n - 32u, v2);
+            vst1q_u8(d + n - 16u, v3);
+            return;
+        }
+        if (n >= 16u) {
+            uint8x16_t v0 = vld1q_u8(s + 0u);
+            uint8x16_t v1 = vld1q_u8(s + n - 16u);
+            vst1q_u8(d + 0u, v0);
+            vst1q_u8(d + n - 16u, v1);
+            return;
+        }
+        if (n >= 8u) { uint64_t a, b; __builtin_memcpy(&a, s, 8); __builtin_memcpy(&b, s + n - 8u, 8); __builtin_memcpy(d, &a, 8); __builtin_memcpy(d + n - 8u, &b, 8); return; }
+        if (n >= 4u) { uint32_t a, b; __builtin_memcpy(&a, s, 4); __builtin_memcpy(&b, s + n - 4u, 4); __builtin_memcpy(d, &a, 4); __builtin_memcpy(d + n - 4u, &b, 4); return; }
+        if (n >= 2u) { uint16_t a, b; __builtin_memcpy(&a, s, 2); __builtin_memcpy(&b, s + n - 2u, 2); __builtin_memcpy(d, &a, 2); __builtin_memcpy(d + n - 2u, &b, 2); return; }
+        if (n == 1u) { *d = *s; }
+        return;
+#elif defined(__AVX2__)
         if (n == 16u) {
             __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)s);
             _mm_storeu_si128((__m128i*)(void*)d, v0);
@@ -410,7 +484,28 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
         }
 #endif
     }
-#if defined(__AVX2__)
+#if SPU_DMA_NEON
+    /* Guarded ARM64 NEON path for 16-byte-aligned SPU DMAs up to 16 KB:
+     * 64-byte unrolled q-register loop plus a 16-byte tail. */
+    if (__builtin_expect((n & 15u) == 0u, 1)) {
+        uint32_t off = 0u;
+        for (; off + 64u <= n; off += 64u) {
+            uint8x16_t v0 = vld1q_u8(s + off +  0u);
+            uint8x16_t v1 = vld1q_u8(s + off + 16u);
+            uint8x16_t v2 = vld1q_u8(s + off + 32u);
+            uint8x16_t v3 = vld1q_u8(s + off + 48u);
+            vst1q_u8(d + off +  0u, v0);
+            vst1q_u8(d + off + 16u, v1);
+            vst1q_u8(d + off + 32u, v2);
+            vst1q_u8(d + off + 48u, v3);
+        }
+        for (; off + 16u <= n; off += 16u) {
+            uint8x16_t v0 = vld1q_u8(s + off);
+            vst1q_u8(d + off, v0);
+        }
+        return;
+    }
+#elif defined(__AVX2__)
     /* Fast inline AVX2 path for all 16-byte-aligned SPU DMAs up to MFC_MAX_DMA_SIZE (16 KB):
      * 128-byte unrolled loop eliminates vcruntime140.dll!memcpy calls on large mesh/audio DMAs. */
     if (__builtin_expect((n & 15u) == 0u, 1)) {
@@ -624,6 +719,11 @@ static __attribute__((noinline, cold)) int mfc_do_transfer_uncommitted_fast(
 static __attribute__((noinline)) void mfc_do_transfer_get_extras(
     spu_context* spu, const uint8_t* ls_ptr, uint32_t eal, uint32_t size, uint32_t flags)
 {
+    if (flags == 8u) {
+        extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+        spu_overlay_note_get(spu, eal, ls_ptr, size);
+        return;
+    }
     if (flags & 4u) gcm_note_spu_vram_dma(0, eal, size, spu->image_id);
     if (flags & 2u) { extern int g_cri_video_dma; g_cri_video_dma = 1; }
     if (flags & 8u) {
@@ -644,6 +744,11 @@ static __attribute__((noinline)) void mfc_do_transfer_get_extras(
 static __attribute__((noinline)) void mfc_do_transfer_put_extras(
     spu_context* spu, const uint8_t* ls_ptr, uint32_t eal, uint32_t size, uint32_t flags)
 {
+    if (flags == 4u) {
+        extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+        if (g_spu_put_hook != NULL) g_spu_put_hook(eal, size);
+        return;
+    }
     if (flags & 4u) {
         extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
         if (g_spu_put_hook != NULL) g_spu_put_hook(eal, size);
@@ -723,15 +828,17 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
         {
             extern int g_spu_ovl_fast_skip;
             extern volatile int g_occ_live;
-            const uint32_t res_any =
-                (uint32_t)(spu->resident_code[0].image_id | spu->resident_code[1].image_id |
-                           spu->resident_code[2].image_id | spu->resident_code[3].image_id);
+            uint32_t ovl = (uint32_t)(size >= 512u) |
+                           (uint32_t)(g_spu_ovl_fast_skip == 0) |
+                           (uint32_t)(g_occ_live > 0);
+            if (__builtin_expect(ovl == 0u, 1)) {
+                ovl = (uint32_t)((spu->resident_code[0].image_id | spu->resident_code[1].image_id |
+                                  spu->resident_code[2].image_id | spu->resident_code[3].image_id) != 0);
+            }
             const uint32_t flags =
                 (uint32_t)dmastat |
                 (((uint32_t)(spu->image_id == 22) & (uint32_t)(size > 0x100u)) << 1) |
-                (vram << 2) |
-                (((uint32_t)(size >= 512u) | (uint32_t)(g_spu_ovl_fast_skip == 0) |
-                  (uint32_t)(g_occ_live > 0) | (uint32_t)(res_any != 0u)) << 3);
+                (vram << 2) | (ovl << 3);
             if (__builtin_expect(flags != 0u, 0))
                 mfc_do_transfer_get_extras(spu, ls_ptr, eal, size, flags);
         }
@@ -1450,27 +1557,26 @@ static inline __attribute__((always_inline)) uint64_t mfc_list_load_elem(const u
     return __builtin_bswap64(raw);
 }
 
-/* Prefetch the next list element's guest source/destination while the current
- * element copies. Hints never fault, and the bounds mirror the fast-loop
- * validation; an uncommitted/VRAM/out-of-range next EA is simply skipped. */
-static inline __attribute__((always_inline)) void mfc_list_prefetch_next(
-    const uint8_t* ep, uint32_t i, uint32_t num_left, const uint8_t* vm, int for_write)
+/* Prefetch an already-loaded next list element's guest source/destination while
+ * the current element copies. The fast loops preload that one 64-bit element
+ * once (used as "current" on the next iteration) instead of loading+bswapping
+ * it twice. Hints never fault, and the bounds mirror the fast-loop validation;
+ * an uncommitted/VRAM/out-of-range next EA is simply skipped. */
+static inline __attribute__((always_inline)) void mfc_list_prefetch_elem(
+    uint64_t nel, const uint8_t* vm, int for_write)
 {
-    if (i + 1u < num_left) {
-        const uint64_t nel = mfc_list_load_elem(ep + 8u);
-        const uint32_t nsf = (uint32_t)(nel >> 32);
-        const uint32_t neal = (uint32_t)nel;
-        const uint32_t nsz = nsf & 0x7FFFu;
-        if (__builtin_expect(nsz != 0u && nsz <= 16384u &&
-                             (uint32_t)(neal - 0x10000u) <= (0xFFFF0000u - nsz) &&
-                             (neal >> 28) != 0xCu, 1)) {
-            if (for_write) {
-                __builtin_prefetch((const void*)(vm + neal), 1, 3);
-                if (nsz > 64u) __builtin_prefetch((const void*)(vm + neal + 64u), 1, 3);
-            } else {
-                __builtin_prefetch((const void*)(vm + neal), 0, 3);
-                if (nsz > 64u) __builtin_prefetch((const void*)(vm + neal + 64u), 0, 3);
-            }
+    const uint32_t nsf = (uint32_t)(nel >> 32);
+    const uint32_t neal = (uint32_t)nel;
+    const uint32_t nsz = nsf & 0x7FFFu;
+    if (__builtin_expect(nsz != 0u && nsz <= 16384u &&
+                         (uint32_t)(neal - 0x10000u) <= (0xFFFF0000u - nsz) &&
+                         (neal >> 28) != 0xCu, 1)) {
+        if (for_write) {
+            __builtin_prefetch((const void*)(vm + neal), 1, 3);
+            if (nsz > 64u) __builtin_prefetch((const void*)(vm + neal + 64u), 1, 3);
+        } else {
+            __builtin_prefetch((const void*)(vm + neal), 0, 3);
+            if (nsz > 64u) __builtin_prefetch((const void*)(vm + neal + 64u), 0, 3);
         }
     }
 }
@@ -1484,24 +1590,41 @@ static inline __attribute__((always_inline)) uint32_t mfc_run_list_get_fast(
     uint32_t dest_lsa = *dest_lsa_io;
     uint32_t cached_pg = ~0u;
     uint32_t i = 0u;
+    const uint8_t* const list_end = ep + (size_t)num_left * 8u;
+    uint64_t el = 0u;
+    if (__builtin_expect(num_left != 0u, 1)) el = mfc_list_load_elem(ep);
     for (; i < num_left; i++, ep += 8u) {
-        mfc_list_prefetch_next(ep, i, num_left, vm, 0);
-        const uint64_t el = mfc_list_load_elem(ep);
+        const int has_next = (i + 1u < num_left);
+        uint64_t nel = 0u;
+        if (__builtin_expect(has_next, 1)) {
+            nel = mfc_list_load_elem(ep + 8u);
+            mfc_list_prefetch_elem(nel, vm, 0);
+        }
         const uint32_t size_and_flags = (uint32_t)(el >> 32);
         if (__builtin_expect((size_and_flags >> 31) != 0u, 0)) break;
         const uint32_t xfer_size = size_and_flags & 0x7FFFu;
-        if (__builtin_expect(xfer_size == 0u, 0)) continue;
+        if (__builtin_expect(xfer_size == 0u, 0)) { el = nel; continue; }
         const uint32_t eal = (uint32_t)el;
         const uint32_t transfer_lsa = dest_lsa | (eal & 15u);
-        if (__builtin_expect(xfer_size > 16384u ||
-                             (xfer_size >= 512u && transfer_lsa < 0x8000u) ||
-                             transfer_lsa + xfer_size > SPU_LS_SIZE ||
-                             (uint32_t)(eal - 0x10000u) > (0xFFFF0000u - xfer_size) ||
-                             (eal >> 28) == 0xCu ||
-                             transfer_lsa == img2_block ||
-                             !mfc_pg_range_ok_cached(pg_bm, eal, xfer_size, &cached_pg), 0)) break;
-        spu_dma_copy(ls_base + transfer_lsa, vm + eal, xfer_size);
+        const uint32_t bad =
+            (uint32_t)(xfer_size > 16384u) |
+            ((uint32_t)(xfer_size >= 512u) & (uint32_t)(transfer_lsa < 0x8000u)) |
+            (uint32_t)(transfer_lsa + xfer_size > SPU_LS_SIZE) |
+            (uint32_t)((uint32_t)(eal - 0x10000u) > (0xFFFF0000u - xfer_size)) |
+            (uint32_t)((eal >> 28) == 0xCu) |
+            (uint32_t)(transfer_lsa == img2_block);
+        if (__builtin_expect(bad != 0u, 0)) break;
+        if (__builtin_expect(!mfc_pg_range_ok_cached(pg_bm, eal, xfer_size, &cached_pg), 0)) break;
+        const uint8_t* const dstp = ls_base + transfer_lsa;
+        spu_dma_copy((uint8_t*)dstp, vm + eal, xfer_size);
         dest_lsa = (dest_lsa + ((xfer_size + 15u) & ~15u)) & SPU_LS_MASK;
+        /* A GET can overwrite the local-store list itself; reload the next
+         * element after the copy in that rare case so sequential semantics
+         * stay exact. Otherwise reuse the one preloaded element. */
+        if (__builtin_expect((dstp < list_end) & (dstp + xfer_size > ep), 0))
+            el = has_next ? mfc_list_load_elem(ep + 8u) : 0u;
+        else
+            el = nel;
     }
     *dest_lsa_io = dest_lsa;
     return i;
@@ -1523,23 +1646,36 @@ static __attribute__((noinline)) uint32_t mfc_run_list_put_fast(
      * one; the end-of-list Dekker flush still re-checks s_coh_armed in case a peer
      * reserves while the copies run. */
     const int coh_armed = spu_coh_armed_fast();
+    const uintptr_t ls_addr = (uintptr_t)ls_base;
+    const uintptr_t vm_addr = (uintptr_t)vm;
+    const int ls_in_vm = ls_addr >= vm_addr && (ls_addr - vm_addr) < 0x100000000ull;
+    const uint64_t list_vm_lo = ls_in_vm ? (uint64_t)((uintptr_t)ep - vm_addr) : 0u;
+    const uint64_t list_vm_hi = list_vm_lo + (uint64_t)num_left * 8u;
+    uint64_t el = 0u;
+    if (__builtin_expect(num_left != 0u, 1)) el = mfc_list_load_elem(ep);
     for (; i < num_left; i++, ep += 8u) {
-        mfc_list_prefetch_next(ep, i, num_left, vm, 1);
-        const uint64_t el = mfc_list_load_elem(ep);
+        const int has_next = (i + 1u < num_left);
+        uint64_t nel = 0u;
+        if (__builtin_expect(has_next, 1)) {
+            nel = mfc_list_load_elem(ep + 8u);
+            mfc_list_prefetch_elem(nel, vm, 1);
+        }
         const uint32_t size_and_flags = (uint32_t)(el >> 32);
         if (__builtin_expect((size_and_flags >> 31) != 0u, 0)) break;
         const uint32_t xfer_size = size_and_flags & 0x7FFFu;
-        if (__builtin_expect(xfer_size == 0u, 0)) continue;
+        if (__builtin_expect(xfer_size == 0u, 0)) { el = nel; continue; }
         const uint32_t eal = (uint32_t)el;
         const uint32_t transfer_lsa = dest_lsa | (eal & 15u);
+        const uint32_t bad =
+            (uint32_t)(xfer_size > 16384u) |
+            (uint32_t)(transfer_lsa + xfer_size > SPU_LS_SIZE) |
+            (uint32_t)((uint32_t)(eal - 0x10000u) > (0xFFFF0000u - xfer_size)) |
+            (uint32_t)((eal >> 28) == 0xCu);
+        if (__builtin_expect(bad != 0u, 0)) break;
         const uint32_t a0 = eal & ~127u;
         const uint32_t a1 = (eal + xfer_size - 1u) & ~127u;
-        if (__builtin_expect(xfer_size > 16384u ||
-                             transfer_lsa + xfer_size > SPU_LS_SIZE ||
-                             (uint32_t)(eal - 0x10000u) > (0xFFFF0000u - xfer_size) ||
-                             (eal >> 28) == 0xCu ||
-                             (coh_armed && spu_coh_range_reserved_armed_fast(a0, a1)) ||
-                             !mfc_pg_range_ok_cached(pg_bm, eal, xfer_size, &cached_pg), 0)) break;
+        if (__builtin_expect(coh_armed && spu_coh_range_reserved_armed_fast(a0, a1), 0)) break;
+        if (__builtin_expect(!mfc_pg_range_ok_cached(pg_bm, eal, xfer_size, &cached_pg), 0)) break;
         spu_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
         if (pending_n > 0u && pending_put[pending_n - 1u].a1 < 0xFFFFFF80u &&
             a0 <= pending_put[pending_n - 1u].a1 + 128u &&
@@ -1559,6 +1695,13 @@ static __attribute__((noinline)) uint32_t mfc_run_list_put_fast(
             put_hook(eal, xfer_size);
         }
         dest_lsa = (dest_lsa + ((xfer_size + 15u) & ~15u)) & SPU_LS_MASK;
+        /* Raw-SPU local store can alias guest memory: if this PUT overwrote
+         * the list itself, reload the next element (exact sequential view). */
+        if (__builtin_expect((uint64_t)eal < list_vm_hi &&
+                             (uint64_t)eal + xfer_size > list_vm_lo, 0))
+            el = has_next ? mfc_list_load_elem(ep + 8u) : 0u;
+        else
+            el = nel;
     }
     if (pending_n) mfc_putl_flush_dekker(spu, pending_put, &pending_n);
     *dest_lsa_io = dest_lsa;
@@ -2337,6 +2480,13 @@ static __attribute__((noinline, cold)) void mfc_repeat_halt_slow(
  * Submit and immediately execute an MFC command.
  * This is the main entry point called when the SPU writes to MFC_Cmd.
  */
+typedef struct spu_dma_rep_tls {
+    const void* ctx;
+    uint32_t    last_ea;
+    uint32_t    last_lsa;
+    uint32_t    rep;
+} spu_dma_rep_tls;
+
 static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 {
     /* SPU_CMDHIST=1: every MFC command that reaches the engine, by opcode and
@@ -2370,20 +2520,22 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
      * zero, and the main thread waited on that job list forever. Now: per host
      * thread, and never for a policy-module context (a persistent PM polls by
      * design). SPU_DMA_REPEAT_PM=1 restores the PM check. */
-    { static SPU_THREAD_LOCAL uint32_t s_last_ea, s_last_lsa, s_rep;
-      static SPU_THREAD_LOCAL const void* s_last_ctx;
+    { static SPU_THREAD_LOCAL spu_dma_rep_tls s_rep_tls;
       static uint32_t s_limit = 0;
       static int s_pm_too = -1;
       if (__builtin_expect(!s_limit, 0)) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
                       s_limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u; }
       if (__builtin_expect(s_pm_too < 0, 0)) { const char* e = getenv("SPU_DMA_REPEAT_PM"); s_pm_too = (e && *e == '1') ? 1 : 0; }
-      if (spu->policy_mode && !s_pm_too) { s_rep = 0; }
-      else if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa && s_last_ctx == (const void*)spu) {
-          if (__builtin_expect(++s_rep >= s_limit, 0)) {
-              s_rep = 0;   /* re-arm: the chain may run this job again */
+      spu_dma_rep_tls* const rt = &s_rep_tls;
+      if (spu->policy_mode && !s_pm_too) { rt->rep = 0; }
+      else if ((uint32_t)ea == rt->last_ea && lsa == rt->last_lsa &&
+               rt->ctx == (const void*)spu) {
+          if (__builtin_expect(++rt->rep >= s_limit, 0)) {
+              rt->rep = 0;   /* re-arm: the chain may run this job again */
               mfc_repeat_halt_slow(spu, ea, s_limit);
           }
-      } else { s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_last_ctx = (const void*)spu; s_rep = 0; } }
+      } else { rt->last_ea = (uint32_t)ea; rt->last_lsa = lsa;
+               rt->ctx = (const void*)spu; rt->rep = 0; } }
 
     /* Mark tag as in-progress */
     mfc->tag_completed &= ~(1u << tag);

@@ -513,8 +513,13 @@ void (*spu_take_interrupt(spu_context* ctx,
         return tf;
     }
     const uint8_t* v = ctx->ls;      /* vector word at LS 0, big-endian */
-    uint32_t w = ((uint32_t)v[0] << 24) | ((uint32_t)v[1] << 16) |
-                 ((uint32_t)v[2] << 8) | v[3];
+    uint32_t raw;
+    memcpy(&raw, v, 4);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    uint32_t w = raw;
+#else
+    uint32_t w = SPU_BSWAP32(raw);
+#endif
     uint32_t op9 = w >> 23;          /* top 9 opcode bits */
     uint32_t target;
     if (op9 == 0x060) {              /* bra i16 (absolute) */
@@ -575,15 +580,17 @@ void spu_depth_guard(spu_context* ctx)
      * (spu_depth_guard was 3-6% of each SPU thread in the profile). Thread-local
      * now, and only filled once the depth is within 64 of the limit (the report
      * only needs the steps leading into the trip). */
-    static _Thread_local uint32_t s_ring[SPU_DEPTH_RING];
-    static _Thread_local uint32_t s_n;
+    static _Thread_local struct {
+        uint32_t ring[SPU_DEPTH_RING];
+        uint32_t n;
+    } s_ring;
     if (__builtin_expect(g_spu_depth_lim == 0, 0)) g_spu_depth_lim = max;   /* v30: arms the inline gate */
     if (ctx->host_depth + 64 < max) return;
-    s_ring[s_n % SPU_DEPTH_RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
-    s_n++;
+    s_ring.ring[s_ring.n % SPU_DEPTH_RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
+    s_ring.n++;
 
     if (ctx->host_depth < max) return;
-    spu_depth_guard_report(ctx, s_ring, s_n);
+    spu_depth_guard_report(ctx, s_ring.ring, s_ring.n);
     { extern void spu_halt(spu_context*); spu_halt(ctx); }
 }
 
@@ -661,7 +668,7 @@ static __attribute__((noinline, cold)) void spu_drain_resume_diag_lookup(
             (int)ctx->resident_ovl);
 }
 
-static __attribute__((noinline)) void spu_drain_call_slow(spu_context* ctx, uint32_t ret_pc, void (*fn)(spu_context*))
+static __attribute__((noinline, cold)) void spu_drain_call_slow(spu_context* ctx, uint32_t ret_pc, void (*fn)(spu_context*))
 {
     /* The frame an interrupt taken in THIS loop returns to. Lazily initialized
      * and registered only if an interrupt is actually taken here, avoiding

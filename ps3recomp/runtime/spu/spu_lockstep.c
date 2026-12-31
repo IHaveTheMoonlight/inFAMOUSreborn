@@ -158,8 +158,9 @@ static int ls_find_slot(spu_context* ctx)
 static spu_context* ls_next_runnable_after(int after)
 {
     if (s_ring_count <= 0 || after < 0) return 0;
+    int i = after;
     for (int step = 1; step < s_ring_count; step++) {
-        int i = (after + step) % s_ring_count;
+        if (++i >= s_ring_count) i = 0;   /* clockwise ring walk without integer divide */
         if (s_ring[i].active && s_ring[i].runnable) return s_ring[i].ctx;
     }
     return 0;

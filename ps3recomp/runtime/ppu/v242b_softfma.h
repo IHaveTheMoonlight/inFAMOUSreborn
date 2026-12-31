@@ -237,19 +237,24 @@ static V242B_ALWAYS_INLINE float v242b_fmaf(float a, float b, float c)
      * except when the double sum lands exactly on a float midpoint (RN only)
      * or in the float-subnormal range, where the midpoint grid shifts. Those
      * rare cases take the outlined exact path above; no MXCSR switch on the
-     * common path. */
-    __m128d p  = _mm_mul_sd(_mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(a)),
-                            _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(b)));
-    __m128d cd = _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(c));
-    __m128d s  = _mm_add_sd(p, cd);
+     * common path. Plain scalar arithmetic avoids GCC's movd round-trip through
+     * the intrinsic _mm_set_ss/_mm_cvtss_sd pair; the barrier keeps the product
+     * and add from being contracted on any target that happens to offer FMA. */
+    double prod = (double)a * (double)b;
+#if defined(_MSC_VER) || defined(__FMA4__) || defined(__FP_FAST_FMA) || defined(__FP_FAST_FMAF)
+    V242B_BARRIER(prod);
+#endif
+    const double s = prod + (double)c;
     uint64_t bits; memcpy(&bits, &s, sizeof(bits));
     const uint64_t abits = bits & 0x7FFFFFFFFFFFFFFFull;
-    const unsigned exp = (unsigned)(abits >> 52);
-    if (V242B_UNLIKELY(abits != 0 &&
-                       (exp < 897u ||
-                        (exp < 2047u && (abits & 0x1FFFFFFFull) == 0x10000000ull))))
+    /* Subnormal/small or exact float-midpoint double sum: one range test catches
+     * exp < 897 (and excludes abits == 0), then the midpoint test only runs on
+     * the rare low-mantissa pattern. */
+    if (V242B_UNLIKELY((abits - 1ull) < 0x380FFFFFFFFFFFFFull ||
+                       ((abits & 0x1FFFFFFFull) == 0x10000000ull &&
+                        abits < 0x7FF0000000000000ull)))
         return v242b__fmaf_slow(a, b, c);
-    return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), s));
+    return (float)s;
 #endif
 }
 
@@ -265,21 +270,15 @@ static V242B_ALWAYS_INLINE int v242b__clz64(uint64_t x)
 #endif
 }
 
-static V242B_ALWAYS_INLINE int v242b__clz128(unsigned __int128 x)
-{
-    const uint64_t hi = (uint64_t)(x >> 64);
-    if (V242B_LIKELY(hi != 0)) return v242b__clz64(hi);
-    return 64 + v242b__clz64((uint64_t)x);
-}
-
-/* Branchless final rounding step shared by the normal and subnormal paths. */
+/* Final rounding step shared by the normal and subnormal paths. */
 static V242B_ALWAYS_INLINE uint64_t v242b__round_inc(unsigned rc, unsigned sign,
                                                      uint64_t rem, uint64_t half, uint64_t q)
 {
-    const int is_rn = (rc == 0u);
-    const int rn_up = (rem > half) | ((rem == half) & (int)(q & 1u));
-    const int directed_up = (rem != 0u) & (int)((rc != 3u) & ((rc == 2u) ^ (sign != 0u)));
-    return (uint64_t)(is_rn ? rn_up : directed_up);
+    if (rc == 0u)   /* RN: nearest, ties to even */
+        return (uint64_t)(rem > half || (rem == half && (q & 1u)));
+    /* Directed: away from zero only for RD-negative (rc 1) / RU-positive (rc 2);
+     * RZ (rc 3) never increments. rc == 2 - sign selects exactly those two. */
+    return (uint64_t)(rem != 0u && rc == 2u - sign);
 }
 
 /* Cold half of the double FMA: subnormal / underflow (and FTZ) result encoding.
@@ -359,14 +358,13 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
     const uint32_t eb_f = (uint32_t)(ub >> 52) & 0x7FFu;
     const uint32_t ec_f = (uint32_t)(uc >> 52) & 0x7FFu;
     /* NaN / Inf anywhere: outlined so the hot path stays small. */
-    if (V242B_UNLIKELY(ea_f == 0x7FFu || eb_f == 0x7FFu || ec_f == 0x7FFu))
+    if (V242B_UNLIKELY((unsigned)(ea_f == 0x7FFu) | (unsigned)(eb_f == 0x7FFu) |
+                       (unsigned)(ec_f == 0x7FFu)))
         return v242b__fma_special(a, b, c);
-    const int a0 = !(ua << 1), b0 = !(ub << 1), c0 = !(uc << 1);
-    if (V242B_UNLIKELY(a0 || b0))   /* exact (signed) zero product: one rounding */
+    if (V242B_UNLIKELY((unsigned)(!(ua << 1)) | (unsigned)(!(ub << 1))))   /* exact (signed) zero product */
         return v242b__fma_zero_prod(a, b, c);
-    if (V242B_UNLIKELY(c0))   /* fma(a,b,+-0) = round(a*b) for a nonzero product */
+    if (V242B_UNLIKELY(!(uc << 1)))   /* fma(a,b,+-0) = round(a*b) for a nonzero product */
         return v242b__fma_zero_c(a, b);
-    /* Normalise subnormals branchlessly: value = m * 2^e. */
     const uint64_t ma = (ua & 0x000FFFFFFFFFFFFFull) | ((uint64_t)(ea_f != 0) << 52);
     const uint64_t mb = (ub & 0x000FFFFFFFFFFFFFull) | ((uint64_t)(eb_f != 0) << 52);
     const uint64_t mc = (uc & 0x000FFFFFFFFFFFFFull) | ((uint64_t)(ec_f != 0) << 52);
@@ -374,68 +372,100 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
     const int eb = (int)eb_f - 1075 + (eb_f == 0);
     const int ec = (int)ec_f - 1075 + (ec_f == 0);
     const unsigned sp = (unsigned)((ua ^ ub) >> 63), sc = (unsigned)(uc >> 63);
-    unsigned __int128 P = (unsigned __int128)ma * mb;
-    int xp = ea + eb, xc = ec;                 /* value = P * 2^xp, C * 2^xc */
-    { const int sh = v242b__clz128(P) - 2; P <<= sh; xp -= sh; }   /* top bit at 125 */
-    { const int sh = v242b__clz64(mc) + 62;
-      const unsigned __int128 C = (unsigned __int128)mc << sh;
-      xc -= sh;
-      /* Pick the larger magnitude and the signs branchlessly. Keep the 128-bit
-       * magnitude compare out of short-circuit control flow too: exponents are
-       * data-dependent and a mispredict here costs more than the setcc chain. */
-      const uint64_t ph = (uint64_t)(P >> 64), pl = (uint64_t)P;
-      const uint64_t ch = (uint64_t)(C >> 64), cl = (uint64_t)C;
-      const unsigned p_ge_c = (unsigned)(((xp > xc) ? 1u : 0u) |
-          (((xp == xc) ? 1u : 0u) &
-           (((ph > ch) ? 1u : 0u) |
-            (((ph == ch) ? 1u : 0u) & ((pl >= cl) ? 1u : 0u)))));
-      const unsigned __int128 mask = (unsigned __int128)0 - (unsigned __int128)p_ge_c;
-      const unsigned __int128 diff = (P ^ C) & mask;
-      const unsigned __int128 L = C ^ diff;
-      const unsigned __int128 S = P ^ diff;
-      const int xl = p_ge_c ? xp : xc;
-      const int xs = p_ge_c ? xc : xp;
-      const unsigned sl = p_ge_c ? sp : sc;
-      const unsigned ss = p_ge_c ? sc : sp;
-      const int d = xl - xs;   /* >= 0; d == 0 leaves S unchanged below */
-      unsigned __int128 Ss = S;
-      if (V242B_UNLIKELY(d >= 127)) Ss = 1;
-      else {
-          const unsigned __int128 lost = S & (((unsigned __int128)1 << d) - 1);
-          Ss = (S >> d) | (lost ? 1 : 0);
-      }
-      const unsigned __int128 smask = (unsigned __int128)0 - (unsigned __int128)(sl == ss);
-      const unsigned __int128 addS = (Ss & smask) | ((0 - Ss) & ~smask);
-      const unsigned __int128 R = L + addS;
-      const unsigned rc = (csr >> 13) & 3u;   /* 0 RN, 1 RD, 2 RU, 3 RZ */
-      if (V242B_UNLIKELY(!R)) return (rc == 1) ? -0.0 : 0.0;   /* exact cancellation */
-      const unsigned sign = sl;
-      /* round-to-odd to a 63-bit significand: value = M * 2^E */
-      const int t = 127 - v242b__clz128(R);
-      uint64_t M; int E;
-      if (V242B_LIKELY(t > 62)) {
-          const int sh2 = t - 62;
-          const unsigned __int128 lost = R & (((unsigned __int128)1 << sh2) - 1);
-          M = (uint64_t)(R >> sh2) | (lost ? 1 : 0); E = xl + sh2;
-      } else { M = (uint64_t)R << (62 - t); E = xl - (62 - t); }
-      const int x = E + 62;                      /* unbiased exponent of the top bit */
-      if (V242B_UNLIKELY(x < -1022))
-          return v242b__fma_subnormal(M, x, rc, sign, csr);
-      /* Normal result: fixed 10-bit drop, constant shifts. */
-      uint64_t Q = M >> 10, rem = M & 0x3FFu;
-      const uint64_t half = 0x200u;
-      Q += v242b__round_inc(rc, sign, rem, half, Q);
-      int xe = x;
-      if (V242B_UNLIKELY(Q >> 53)) { Q >>= 1; xe++; }
-      uint64_t bits;
-      if (V242B_UNLIKELY(xe > 1023)) {   /* overflow */
-          const int to_inf = (rc == 0) || (rc == 2 && !sign) || (rc == 1 && sign);
-          bits = to_inf ? 0x7FF0000000000000ull : 0x7FEFFFFFFFFFFFFFull;
-      } else bits = ((uint64_t)(xe + 1023) << 52) | (Q & 0xFFFFFFFFFFFFFull);
-      bits |= (uint64_t)sign << 63;
-      double r; memcpy(&r, &bits, 8);
-      return r;
+    const unsigned __int128 prod = (unsigned __int128)ma * mb;
+    uint64_t ph = (uint64_t)(prod >> 64), pl = (uint64_t)prod;
+    int xp = ea + eb;
+    {   /* Top bit of P at 125. Product < 2^106 => ph < 2^42; when ph != 0,
+         * the shift is < 64 and needs no 128-bit variable-shift sequence. */
+        if (V242B_LIKELY(ph != 0)) {
+            const int sh = v242b__clz64(ph) - 2;
+            ph = (ph << sh) | (pl >> (64 - sh));
+            pl <<= sh;
+            xp -= sh;
+        } else {
+            const int lz = v242b__clz64(pl);
+            const int sh = lz + 62;
+            if (sh >= 64) { ph = pl << (sh - 64); pl = 0; }
+            else          { ph = pl >> (64 - sh); pl <<= sh; }
+            xp -= sh;
+        }
     }
+    /* C = mc << shc with shc = clz64(mc) + 62 >= 73: low 64 bits are always
+     * zero, so the alignment is one 64-bit shift (works for subnormal mc too). */
+    const int shc = v242b__clz64(mc) + 62;
+    const uint64_t ch = mc << (shc - 64);
+    const int xc = ec - shc;
+    const int dx = xp - xc;
+    /* Branchless magnitude order: C's low 64 bits are zero, so when xp == xc
+     * P >= C is exactly ph >= ch. Work on the two 64-bit limbs directly so the
+     * swap/add stay integer operations without 128-bit compare/shift trees. */
+    const unsigned p_ge_c = (unsigned)(dx > 0) |
+                            ((unsigned)(dx == 0) & (unsigned)(ph >= ch));
+    const uint64_t pmask = (uint64_t)0 - (uint64_t)p_ge_c;
+    const uint64_t hx = ph ^ ch;
+    const uint64_t lhi = ch ^ (hx & pmask);
+    const uint64_t shi = ph ^ (hx & pmask);
+    const uint64_t llo = pl & pmask;
+    const uint64_t slo = pl & ~pmask;
+    const int xl = p_ge_c ? xp : xc;
+    const unsigned sign = p_ge_c ? sp : sc;
+    const int d = dx < 0 ? -dx : dx;   /* >= 0; d == 0 leaves S unchanged below */
+    const unsigned __int128 S = ((unsigned __int128)shi << 64) | slo;
+    unsigned __int128 Ss = S;
+    if (V242B_UNLIKELY(d >= 127)) Ss = 1;
+    else {
+        const unsigned __int128 lost = S & (((unsigned __int128)1 << d) - 1);
+        Ss = (S >> d) | (unsigned)(lost != 0);
+    }
+    const uint64_t sslo = (uint64_t)Ss, sshi = (uint64_t)(Ss >> 64);
+    const uint64_t neglo = (uint64_t)0 - sslo;
+    const uint64_t neghi = (uint64_t)0 - sshi - (uint64_t)(sslo != 0);
+    const uint64_t same_mask = (uint64_t)0 - (uint64_t)(sp == sc);
+    const uint64_t addlo = (sslo & same_mask) | (neglo & ~same_mask);
+    const uint64_t addhi = (sshi & same_mask) | (neghi & ~same_mask);
+    const uint64_t rlo = llo + addlo;
+    const uint64_t rhi = lhi + addhi + (uint64_t)(rlo < llo);
+    const unsigned rc = (csr >> 13) & 3u;   /* 0 RN, 1 RD, 2 RU, 3 RZ */
+    if (V242B_UNLIKELY(!(rlo | rhi))) return (rc == 1) ? -0.0 : 0.0;   /* exact cancellation */
+    /* round-to-odd to a 63-bit significand: value = M * 2^E */
+    uint64_t M; int E;
+    if (V242B_LIKELY(rhi != 0)) {
+        const int sh2 = 65 - v242b__clz64(rhi);   /* t - 62; t = 127 - clz */
+        /* sh2 is 2..64; when it is 64 (result top bit 126) the shift is
+         * exactly one limb. Fold both cases into masks so the common
+         * same-sign carry path does not take a data-dependent branch. */
+        const unsigned sh = (unsigned)sh2 & 63u;
+        const uint64_t is64 = (uint64_t)0 - (uint64_t)((unsigned)sh2 >> 6);
+        const uint64_t lt = ~is64;
+        M = (((rlo >> sh) | (rhi << ((64u - sh) & 63u))) & lt) | (rhi & is64);
+        const uint64_t lost = ((rlo & ((1ull << sh) - 1u)) & lt) | (rlo & is64);
+        M |= (uint64_t)(lost != 0);
+        E = xl + sh2;
+    } else if (rlo >> 63) {                       /* t == 63 */
+        M = (rlo >> 1) | (rlo & 1u);
+        E = xl + 1;
+    } else {
+        const int shl = v242b__clz64(rlo) - 1;    /* top bit to position 62 */
+        M = rlo << shl;
+        E = xl - shl;
+    }
+    const int x = E + 62;                      /* unbiased exponent of the top bit */
+    if (V242B_UNLIKELY(x < -1022))
+        return v242b__fma_subnormal(M, x, rc, sign, csr);
+    /* Normal result: fixed 10-bit drop, constant shifts. */
+    uint64_t Q = M >> 10, rem = M & 0x3FFu;
+    const uint64_t half = 0x200u;
+    Q += v242b__round_inc(rc, sign, rem, half, Q);
+    int xe = x;
+    if (V242B_UNLIKELY(Q >> 53)) { Q >>= 1; xe++; }
+    uint64_t bits;
+    if (V242B_UNLIKELY(xe > 1023)) {   /* overflow */
+        const int to_inf = (rc == 0) || (rc == 2 && !sign) || (rc == 1 && sign);
+        bits = to_inf ? 0x7FF0000000000000ull : 0x7FEFFFFFFFFFFFFFull;
+    } else bits = ((uint64_t)(xe + 1023) << 52) | (Q & 0xFFFFFFFFFFFFFull);
+    bits |= (uint64_t)sign << 63;
+    double r; memcpy(&r, &bits, 8);
+    return r;
 }
 #endif
 #endif

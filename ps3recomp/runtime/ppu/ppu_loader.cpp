@@ -1683,8 +1683,10 @@ static inline int vm_coh_reserved(uint32_t ea)
 extern "C" void dep_note_span(uint32_t, const uint8_t*, const uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
 /* v32: 8/16-bit stores were invisible to DEP_TRACE -- the WWS dependency
  * counter is the HIGH HALFWORD of its word (`CCCC wid05`), so a PPU `sth` that
- * bumps it never showed up. Note the containing word's old/new value. */
-static inline void vm_dep_note_small(uint32_t a, const uint8_t* src, uint32_t n)
+ * bumps it never showed up. Note the containing word's old/new value.
+ * Outlined/cold: inlining the tiny-write bookkeeping (and its byte arrays)
+ * put a stack canary and a large frame in front of every ppu_atomic_add16. */
+static PS3L_NOINLINE PS3L_COLD void vm_dep_note_small(uint32_t a, const uint8_t* src, uint32_t n)
 {
     if (__builtin_expect(g_dep_trace_enabled == 0, 1)) return;
     uint32_t w = a & ~3u;
@@ -1696,6 +1698,13 @@ static inline void vm_dep_note_small(uint32_t a, const uint8_t* src, uint32_t n)
     ppu_context* const c = g_active_ctx;
     dep_note_span(w, ow, nw, 4, 7, c ? (uint32_t)c->lr : 0u,
                   c ? (uint32_t)c->thread_id : 0u);
+}
+/* Same bytes as vm_dep_note_small(a, (const uint8_t*)&raw, 2) without taking
+ * the address of a local in the caller (which triggers -fstack-protector). */
+static PS3L_NOINLINE PS3L_COLD void vm_dep_note_small_u16(uint32_t a, uint16_t raw)
+{
+    if (__builtin_expect(g_dep_trace_enabled == 0, 1)) return;
+    vm_dep_note_small(a, (const uint8_t*)&raw, 2);
 }
 static PS3L_NOINLINE PS3L_COLD void vm_coh_write_slow(uint32_t ea, const void* src, uint32_t n)
 {
@@ -1715,7 +1724,8 @@ static PS3L_NOINLINE PS3L_COLD void vm_coh_write_slow(uint32_t ea, const void* s
                     _dc ? (uint32_t)_dc->lr : 0u,                             \
                     _dc ? (uint32_t)_dc->thread_id : 0u);                     \
             }                                                                 \
-        } else vm_dep_note_small((uint32_t)(a), (const uint8_t*)(src), (n));  \
+        } else if (__builtin_expect(g_dep_trace_enabled != 0, 0))              \
+            vm_dep_note_small((uint32_t)(a), (const uint8_t*)(src), (n));     \
         if (__builtin_expect(vm_coh_reserved((uint32_t)(a)), 0))               \
             vm_coh_write_slow((uint32_t)(a), (const void*)(src), (n));        \
         else                                                                  \
@@ -1765,7 +1775,17 @@ static void gcm_putstat(uint32_t put)
     }
 }
 static int g_vm_fast = -1;
-static uint64_t g_vm_ldlim = 0, g_vm_ld32lim = 0, g_vm_stlim = 0, g_vm_st32lim = 0;
+/* Width-adjusted fast-path limits: each is the largest exclusive address bound
+ * for that exact access width, so the accessor is a single unsigned compare
+ * instead of an add/lea plus compare. ldlim/stlim are the width-1 bounds. */
+static uint64_t g_vm_ldlim = 0, g_vm_ld16lim = 0, g_vm_ld32lim = 0, g_vm_ld8lim = 0;
+static uint64_t g_vm_stlim = 0, g_vm_st16lim = 0, g_vm_st32lim = 0, g_vm_st64lim = 0;
+/* Convert an inclusive end bound `limit` (ea + w <= limit) into the exclusive
+ * bound for `ea < adjusted`. A limit smaller than the width permits nothing. */
+static inline uint64_t vm_lim_width(uint64_t limit, unsigned w)
+{
+    return limit >= w ? limit - (w - 1u) : 0ull;
+}
 /* v30c: gate for the INLINE loads in the lifted PPU code (recompiled/ppu_recomp.h).
  * 0 until the first out-of-line accessor runs vm_fast_init; then 1 only on the
  * fast path and unless PPU_INLINE_LOADS=0. */
@@ -1809,12 +1829,19 @@ extern "C" void ppu_vm_gate_update(void)
     uint64_t vst = ppu_vm_size
                  ? (ppu_vm_size > 0x1000u ? (uint64_t)ppu_vm_size - 0x1000u : 0ull)
                  : 0xFFFFF000ull;
-    g_vm_ldlim = vfast ? vld : 0;
-    g_vm_ld32lim = vfast ? (vld < 0xE0000000ull ? vld : 0xE0000000ull) : 0;
+    const uint64_t ldlim = vfast ? vld : 0ull;
+    const uint64_t ld32lim = vfast ? (vld < 0xE0000000ull ? vld : 0xE0000000ull) : 0ull;
+    g_vm_ldlim = ldlim;
+    g_vm_ld16lim = vm_lim_width(ldlim, 2);
+    g_vm_ld32lim = vm_lim_width(ld32lim, 4);
+    g_vm_ld8lim = vm_lim_width(ldlim, 8);
     if (!vfast || g_null_sweep_hi || g_barrier_sync_watch || s_atom || s_dep || g_dep_trace_enabled)
         vst = 0;
+    const uint64_t st32lim = vst < 0xDFFFF000ull ? vst : 0xDFFFF000ull;
     g_vm_stlim = vst;
-    g_vm_st32lim = vst < 0xDFFFF000ull ? vst : 0xDFFFF000ull;
+    g_vm_st16lim = vm_lim_width(vst, 2);
+    g_vm_st32lim = vm_lim_width(st32lim, 4);
+    g_vm_st64lim = vm_lim_width(vst, 8);
 }
 static int vm_fast_init(void)
 {
@@ -1984,7 +2011,7 @@ static PS3L_NOINLINE PS3L_COLD uint16_t vm_read16_cold(uint64_t a, void* ra)
 }
 uint16_t vm_read16(uint64_t a) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect((uint64_t)ea + 2u <= g_vm_ldlim, 1)) {
+    if (__builtin_expect((uint64_t)ea < g_vm_ld16lim, 1)) {
         uint16_t fv; memcpy(&fv, vm_base + ea, 2);
         return __builtin_bswap16(fv);
     }
@@ -2129,7 +2156,7 @@ static PS3L_NOINLINE PS3L_COLD uint32_t vm_read32_cold(uint64_t a, void* ra)
 }
 uint32_t vm_read32(uint64_t a) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect((uint64_t)ea + 4u <= g_vm_ld32lim, 1)) {
+    if (__builtin_expect((uint64_t)ea < g_vm_ld32lim, 1)) {
         if (__builtin_expect(ea != (VM_HLE_INJECT_BASE + 0x2008u), 1)) {
             uint32_t fv; memcpy(&fv, vm_base + ea, 4);
             return __builtin_bswap32(fv);
@@ -2181,7 +2208,7 @@ static PS3L_NOINLINE PS3L_COLD uint64_t vm_read64_cold(uint64_t a, void* ra)
 }
 uint64_t vm_read64(uint64_t a) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect((uint64_t)ea + 8u <= g_vm_ldlim, 1)) {
+    if (__builtin_expect((uint64_t)ea < g_vm_ld8lim, 1)) {
         uint64_t fv; memcpy(&fv, vm_base + ea, 8);
         return __builtin_bswap64(fv);
     }
@@ -2389,7 +2416,7 @@ static PS3L_NOINLINE PS3L_COLD void vm_write16_cold(uint64_t a, uint16_t v, void
 }
 void vm_write16(uint64_t a, uint16_t v) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) + 2u <= g_vm_stlim &&
+    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) < g_vm_st16lim &&
                          !vm_coh_reserved(ea), 1)) {
         const uint16_t rv = __builtin_bswap16(v);
         __builtin_memcpy(vm_base + ea, &rv, 2);
@@ -2436,12 +2463,11 @@ static PS3L_NOINLINE PS3L_COLD void vm_write32_observed(uint64_t a, uint32_t v, 
 }
 void vm_write32(uint64_t a, uint32_t v) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect(g_ppu_store_observer.size != 0u &&
-                         ea - g_ppu_store_observer.begin < g_ppu_store_observer.size, 0)) {
+    if (__builtin_expect(ea - g_ppu_store_observer.begin < g_ppu_store_observer.size, 0)) {
         vm_write32_observed(a, v, __builtin_return_address(0));
         return;
     }
-    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) + 4u <= g_vm_st32lim &&
+    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) < g_vm_st32lim &&
                          !vm_coh_reserved(ea), 1)) {
         if (__builtin_expect(ea != (VM_HLE_INJECT_BASE + 0x2000u), 1)) {
             const uint32_t rv = __builtin_bswap32(v);
@@ -2457,20 +2483,31 @@ void vm_write32(uint64_t a, uint32_t v) {
  * such an untraced write AFTER jobs of the batch had already decremented it. Route both
  * through VM_WRITE_COH like every other PPU store. (Generated code calls these; see
  * Re-apply the sed after a PPU re-lift.) */
-extern "C" void ppu_stvx16(uint32_t ea, const void* src)
+static PS3L_NOINLINE PS3L_COLD void ppu_stvx16_slow(uint32_t ea, const void* src, void* ra)
 {
-    ea &= ~0xFu;
-    if (vm_oob(ea, 16)) return;
     /* trainer session 3: PPU_WWATCH was blind to vector stores (Cole's velocity is written with stvx).  With the
      * watch on, the inline stvx gate is closed (g_ppu_vst_lim2 follows the scalar gate), so every stvx lands here. */
     if (!VM_FAST() || g_barrier_sync_watch) {   /* PPU_WWATCH set -> slow accessors -> inline stvx closed too */
         const uint8_t* b = (const uint8_t*)src;
         for (int i = 0; i < 4; ++i) {
             const uint32_t w = ((uint32_t)b[4*i] << 24) | ((uint32_t)b[4*i+1] << 16) | ((uint32_t)b[4*i+2] << 8) | b[4*i+3];
-            barrier_watch_hit(ea + 4u * (uint32_t)i, w, 4, __builtin_return_address(0));
+            barrier_watch_hit(ea + 4u * (uint32_t)i, w, 4, ra);
         }
     }
     VM_WRITE_COH(ea, src, 16);
+}
+extern "C" void ppu_stvx16(uint32_t ea, const void* src)
+{
+    ea &= ~0xFu;
+    if (__builtin_expect(vm_oob(ea, 16), 0)) return;
+    /* Cold watch/dep/coherence path is outlined so the everyday 16-byte store
+     * is a leaf copy with no spill frame in either compiler. */
+    if (__builtin_expect(g_vm_fast <= 0 || g_barrier_sync_watch != 0 ||
+                         g_dep_trace_enabled != 0 || vm_coh_reserved(ea), 0)) {
+        ppu_stvx16_slow(ea, src, __builtin_return_address(0));
+        return;
+    }
+    __builtin_memcpy(vm_base + ea, src, 16);
 }
 extern "C" unsigned char g_rsx_watch_pg[];
 extern "C" void rsx_watch_on_write(uint32_t ea, uint32_t size);
@@ -2503,14 +2540,18 @@ extern "C" void ppu_dcbz128(uint32_t ea)
  * Called from the generated code (tools/patch_atomic16.py rewrites the sites). */
 extern "C" uint64_t ppu_atomic_add16(uint32_t ea, int32_t delta)
 {
-    if (vm_oob(ea, 2)) return 0;
+    if (__builtin_expect(vm_oob(ea, 2), 0)) return 0;
     spu_lockline_lock_ea(ea);
-    uint16_t raw; memcpy(&raw, vm_base + ea, 2);
-    uint16_t v = (uint16_t)(__builtin_bswap16(raw) + delta);
-    uint16_t nraw = __builtin_bswap16(v);
-    vm_dep_note_small(ea, (const uint8_t*)&nraw, 2);
-    memcpy(vm_base + ea, &nraw, 2);
-    if (vm_coh_reserved(ea)) spu_coh_notify_write(ea);
+    uint8_t* const p = vm_base + ea;
+    const uint16_t cur = (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+    const uint16_t v = (uint16_t)(cur + delta);
+    /* No address-taken locals here: a local buffer/canary in this hot leaf
+     * cost a frame and stack-protector check on every atomic halfword add. */
+    if (__builtin_expect(g_dep_trace_enabled != 0, 0))
+        vm_dep_note_small_u16(ea, __builtin_bswap16(v));
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+    if (__builtin_expect(vm_coh_reserved(ea), 0)) spu_coh_notify_write(ea);
     spu_lockline_unlock_ea(ea);
     return v;
 }
@@ -2532,7 +2573,7 @@ static PS3L_NOINLINE PS3L_COLD void vm_write64_cold(uint64_t a, uint64_t v, void
 }
 void vm_write64(uint64_t a, uint64_t v) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) + 8u <= g_vm_stlim &&
+    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) < g_vm_st64lim &&
                          !vm_coh_reserved(ea), 1)) {
         const uint64_t rv = __builtin_bswap64(v);
         __builtin_memcpy(vm_base + ea, &rv, 8);
@@ -5718,7 +5759,7 @@ static PS3L_NOINLINE PS3L_COLD int ppu_opd_resolve_slow(uint32_t opd, uint32_t* 
 }
 extern "C" int ppu_opd_resolve(uint32_t opd, uint32_t* code, uint32_t* toc)
 {
-    if (__builtin_expect((uint64_t)opd + 8u <= g_vm_ldlim, 1)) {
+    if (__builtin_expect((uint64_t)opd < g_vm_ld8lim, 1)) {
         uint64_t raw; memcpy(&raw, vm_base + opd, 8);
         const uint64_t v = __builtin_bswap64(raw);
         const uint32_t c = (uint32_t)(v >> 32);

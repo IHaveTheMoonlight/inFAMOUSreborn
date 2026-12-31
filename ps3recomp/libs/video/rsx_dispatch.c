@@ -365,11 +365,10 @@ static RSX_DSP_FORCEINLINE void vtx_const_fold_data4ub(rsx_dispatch* rsx, u32 m,
     const __m128 fv = _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f));
     _mm_storeu_ps((float*)dst, fv);
 #elif defined(RSX_DSP_SSE2)
-    const __m128i iv = _mm_setr_epi32(
-        (int)( arg        & 0xFFu),
-        (int)((arg >>  8) & 0xFFu),
-        (int)((arg >> 16) & 0xFFu),
-        (int)((arg >> 24) & 0xFFu));
+    /* SSE2 zero-extend 4 bytes -> 4 dwords in two unpacks (no SSE4.1). */
+    const __m128i bytes = _mm_cvtsi32_si128((int)arg);
+    const __m128i words = _mm_unpacklo_epi8(bytes, _mm_setzero_si128());
+    const __m128i iv = _mm_unpacklo_epi16(words, _mm_setzero_si128());
     const __m128 fv = _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f));
     _mm_storeu_ps((float*)dst, fv);
 #else
@@ -469,7 +468,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     /* Draw/attribute state block: only the four execution methods in
      * 0x1800..0x183C do anything beyond the plain register store. */
     if (method >= 0x1600u && method < 0x1880u) {
-        if (method >= 0x1800u) {
+        if (method >= 0x1800u && method < 0x1840u) {
             switch (method) {
             case M_VERTEX_BEGIN_END:
                 if (arg) {

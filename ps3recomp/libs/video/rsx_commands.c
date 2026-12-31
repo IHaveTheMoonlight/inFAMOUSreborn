@@ -49,15 +49,21 @@ u32 rsx_get_tiled_pitch_size(u32 size)
 }
 
 /* Portable SIMD guards (cross-vendor: AMD / Intel / compatible / ARM64).
- * AVX2 is strictly gated by __AVX2__, SSE4.1 by __SSE4_1__, NEON by an
- * ARM64 target, with pure scalar fallbacks everywhere else. */
+ * AVX2 is strictly gated by __AVX2__, SSE4.1 by __SSE4_1__, SSE2 by
+ * __SSE2__ (baseline x86-64), NEON by an ARM64 target, with pure scalar
+ * fallbacks everywhere else. */
 #if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
 #include <immintrin.h>
 #define RSX_CMD_AVX2  1
 #define RSX_CMD_SSE41 1
+#define RSX_CMD_SSE2  1
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
 #include <smmintrin.h>
 #define RSX_CMD_SSE41 1
+#define RSX_CMD_SSE2  1
+#elif (defined(_M_X64) || defined(__x86_64__)) && (defined(__SSE2__) || defined(_M_X64))
+#include <emmintrin.h>
+#define RSX_CMD_SSE2  1
 #endif
 
 #if defined(_M_ARM64) || (defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
@@ -225,8 +231,17 @@ static int s_rtt_dump_on = -1;
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RSX_COLD_NOINLINE __attribute__((noinline, cold))
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+#define RSX_CMD_NOAVX_COLD_NOINLINE __attribute__((noinline, cold, target("sse4.1,no-avx")))
+#else
+#define RSX_CMD_NOAVX_COLD_NOINLINE __attribute__((noinline, cold))
+#endif
+#elif defined(_MSC_VER)
+#define RSX_COLD_NOINLINE __declspec(noinline)
+#define RSX_CMD_NOAVX_COLD_NOINLINE __declspec(noinline)
 #else
 #define RSX_COLD_NOINLINE
+#define RSX_CMD_NOAVX_COLD_NOINLINE
 #endif
 
 static RSX_COLD_NOINLINE void rsx_log_surf_aoff(u32 data)
@@ -343,10 +358,10 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX int process_surface_method(rsx_state* state
 }
 
 /* ---------------------------------------------------------------------------
- * Portable SIMD state-diff helpers (AVX2 / SSE4.1 / NEON / scalar)
+ * Portable SIMD state-diff helpers (AVX2 / SSE4.1 / SSE2 / NEON / scalar)
  * -----------------------------------------------------------------------*/
 
-#if defined(RSX_CMD_SSE41) || defined(RSX_CMD_NEON)
+#if defined(RSX_CMD_SSE2) || defined(RSX_CMD_NEON)
 static const u8 s_rsx_pop4[16] = { 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4 };
 static RSX_FORCEINLINE RSX_CMD_NOAVX u32 rsx_popcount4(u32 x)
 {
@@ -354,7 +369,7 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX u32 rsx_popcount4(u32 x)
 }
 #endif
 
-#if defined(RSX_CMD_SSE41) || defined(RSX_CMD_NEON)
+#if defined(RSX_CMD_SSE2) || defined(RSX_CMD_NEON)
 static RSX_FORCEINLINE RSX_CMD_NOAVX u32 rsx_ctz32(u32 x)
 {
 #if defined(__GNUC__) || defined(__clang__)
@@ -437,6 +452,22 @@ static RSX_FORCEINLINE RSX_CMD_AVX2_FN int rsx_diff_copy_bytes_u32_avx2_body(u8*
 {
     int chg = 0;
     u32 k = 0;
+    for (; k + 16u <= n; k += 16u) {
+        const __m256i nv0 = _mm256_loadu_si256((const __m256i*)(src + k));
+        const __m256i ov0 = _mm256_loadu_si256((const __m256i*)(dst + k * 4u));
+        const u32 bm0 = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(nv0, ov0));
+        if (bm0 != 0xFFFFFFFFu) {
+            _mm256_storeu_si256((__m256i*)(dst + k * 4u), nv0);
+            chg += (int)(8u - rsx_eq_words8_from_bytemask(bm0));
+        }
+        const __m256i nv1 = _mm256_loadu_si256((const __m256i*)(src + k + 8u));
+        const __m256i ov1 = _mm256_loadu_si256((const __m256i*)(dst + (k + 8u) * 4u));
+        const u32 bm1 = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(nv1, ov1));
+        if (bm1 != 0xFFFFFFFFu) {
+            _mm256_storeu_si256((__m256i*)(dst + (k + 8u) * 4u), nv1);
+            chg += (int)(8u - rsx_eq_words8_from_bytemask(bm1));
+        }
+    }
     for (; k + 8u <= n; k += 8u) {
         const __m256i nv = _mm256_loadu_si256((const __m256i*)(src + k));
         const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k * 4u));
@@ -476,6 +507,10 @@ static RSX_FORCEINLINE RSX_CMD_AVX2_FN void rsx_diff_copy_tconst_avx2_body(rsx_s
     if (state->vertex_constants_dirty &&
         s_first >= state->vertex_constants_lo && s_last <= state->vertex_constants_hi) {
         u32 k = 0;
+        for (; k + 16u <= n; k += 16u) {
+            _mm256_storeu_si256((__m256i*)(dst + k * 4u), _mm256_loadu_si256((const __m256i*)(src + k)));
+            _mm256_storeu_si256((__m256i*)(dst + (k + 8u) * 4u), _mm256_loadu_si256((const __m256i*)(src + k + 8u)));
+        }
         for (; k + 8u <= n; k += 8u)
             _mm256_storeu_si256((__m256i*)(dst + k * 4u), _mm256_loadu_si256((const __m256i*)(src + k)));
         for (; k + 4u <= n; k += 4u)
@@ -500,10 +535,8 @@ static RSX_FORCEINLINE RSX_CMD_AVX2_FN void rsx_diff_copy_tconst_avx2_body(rsx_s
         if (bm != 0xFFFFFFFFu) {
             const u32 neq = ~bm;
             _mm256_storeu_si256((__m256i*)(dst + k * 4u), nv);
-            const u32 fw = k + (rsx_ctz32(neq) >> 2);
-            const u32 lw = k + ((31u - rsx_clz32(neq)) >> 2);
-            if (first_w == n) first_w = fw;
-            last_w = lw;
+            if (first_w == n) first_w = k + (rsx_ctz32(neq) >> 2);
+            last_w = k + ((31u - rsx_clz32(neq)) >> 2);
         }
     }
     for (; k + 4u <= n; k += 4u) {
@@ -569,7 +602,7 @@ static RSX_FORCEINLINE int rsx_diff_copy_bytes_u32(u8* dst, const u32* src, u32 
 #else
     int chg = 0;
     u32 k = 0;
-#ifdef RSX_CMD_SSE41
+#ifdef RSX_CMD_SSE2
     for (; k + 4u <= n; k += 4u) {
         const __m128i nv = _mm_loadu_si128((const __m128i*)(src + k));
         const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k * 4u));
@@ -626,6 +659,17 @@ static RSX_FORCEINLINE int rsx_diff_copy_tex8(rsx_texture_state* tex, const u32*
     _mm_storeu_si128((__m128i*)dst, nv0);
     _mm_storeu_si128((__m128i*)(dst + 4), nv1);
     return 1;
+#elif defined(RSX_CMD_SSE2)
+    const __m128i nv0 = _mm_loadu_si128((const __m128i*)src);
+    const __m128i nv1 = _mm_loadu_si128((const __m128i*)(src + 4));
+    const __m128i ov0 = _mm_loadu_si128((const __m128i*)dst);
+    const __m128i ov1 = _mm_loadu_si128((const __m128i*)(dst + 4));
+    const __m128i diff = _mm_or_si128(_mm_xor_si128(nv0, ov0), _mm_xor_si128(nv1, ov1));
+    if (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(diff, _mm_setzero_si128()))) == 0xF)
+        return 0;
+    _mm_storeu_si128((__m128i*)dst, nv0);
+    _mm_storeu_si128((__m128i*)(dst + 4), nv1);
+    return 1;
 #elif defined(RSX_CMD_NEON)
     const uint32x4_t nv0 = vld1q_u32(src);
     const uint32x4_t nv1 = vld1q_u32(src + 4);
@@ -656,7 +700,7 @@ static RSX_FORCEINLINE void rsx_store_tex8(rsx_texture_state* tex, const u32* sr
     u32* const dst = &tex->offset;
 #ifdef RSX_CMD_AVX2
     _mm256_storeu_si256((__m256i*)dst, _mm256_loadu_si256((const __m256i*)src));
-#elif defined(RSX_CMD_SSE41)
+#elif defined(RSX_CMD_SSE2)
     _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)src));
     _mm_storeu_si128((__m128i*)(dst + 4), _mm_loadu_si128((const __m128i*)(src + 4)));
 #elif defined(RSX_CMD_NEON)
@@ -681,7 +725,7 @@ static RSX_FORCEINLINE void rsx_diff_copy_tconst(rsx_state* state, u32 base, con
     if (state->vertex_constants_dirty &&
         s_first >= state->vertex_constants_lo && s_last <= state->vertex_constants_hi) {
         u32 k = 0;
-#ifdef RSX_CMD_SSE41
+#ifdef RSX_CMD_SSE2
         for (; k + 4u <= n; k += 4u)
             _mm_storeu_si128((__m128i*)(dst + k * 4u), _mm_loadu_si128((const __m128i*)(src + k)));
 #elif defined(RSX_CMD_NEON)
@@ -704,7 +748,7 @@ static RSX_FORCEINLINE void rsx_diff_copy_tconst(rsx_state* state, u32 base, con
     }
     u32 k = 0;
     u32 first_w = n, last_w = 0;
-#ifdef RSX_CMD_SSE41
+#ifdef RSX_CMD_SSE2
     for (; k + 4u <= n; k += 4u) {
         const __m128i nv = _mm_loadu_si128((const __m128i*)(src + k));
         const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k * 4u));
@@ -779,7 +823,7 @@ static RSX_FORCEINLINE void rsx_diff_copy_tconst(rsx_state* state, u32 base, con
 
 static inline int rsx_diff_copy_vtx4ub(float dst[4], u32 data)
 {
-#ifdef RSX_CMD_SSE41
+#ifdef RSX_CMD_SSE2
     const __m128i iv = _mm_setr_epi32(
         (int)((data >> 24) & 0xFFu),
         (int)((data >> 16) & 0xFFu),
@@ -789,8 +833,13 @@ static inline int rsx_diff_copy_vtx4ub(float dst[4], u32 data)
     const __m128i nv = _mm_castps_si128(_mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f)));
     const __m128i ov = _mm_loadu_si128((const __m128i*)dst);
     const __m128i diff = _mm_xor_si128(nv, ov);
+#ifdef RSX_CMD_SSE41
     if (_mm_testz_si128(diff, diff))
         return 0;
+#else
+    if (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(diff, _mm_setzero_si128()))) == 0xF)
+        return 0;
+#endif
     _mm_storeu_si128((__m128i*)dst, nv);
     return 1;
 #else
@@ -2169,13 +2218,48 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_state1_fast(rsx_state* state, u32 m
         process_texture_method(state, method, data);
         return 1;
     }
-    if ((method - NV4097_SET_SURFACE_CLIP_HORIZONTAL) <= 0x2Cu ||
-        (method - NV4097_SET_SURFACE_PITCH_C) <= 0x0Cu) {
+    /* One span covers the 0x200..0x22C and 0x280..0x28C surface clusters;
+     * the holes between them return -1 from process_surface_method and
+     * fall through unchanged. */
+    if ((method - NV4097_SET_SURFACE_CLIP_HORIZONTAL) <=
+        (NV4097_SET_SURFACE_COLOR_DOFFSET - NV4097_SET_SURFACE_CLIP_HORIZONTAL)) {
         if (process_surface_method(state, method, data) == 0)
             return 1;
     }
 
     switch (method) {
+    case NV4097_SET_BEGIN_END:
+        if (data != 0u) {
+            if (RSX_UNLIKELY(s_fp_dump_on != 0)) rsx_fp_dump_check(state);
+            rsx_begin_draw_fast(state, data);
+        } else {
+            state->in_begin_end = 0;
+            if (RSX_UNLIKELY(state->imm_count != 0 && s_backend && s_backend->draw_arrays))
+                rsx_imm_draw(state);
+            state->imm_count = 0;
+        }
+        return 1;
+    case NV4097_DRAW_INDEX_ARRAY: {
+        const u32 first = data & 0xFFFFFFu;
+        const u32 count_v = (data >> 24) + 1u;
+        if (RSX_UNLIKELY(s_draw_idx_log_n < 8)) rsx_log_draw_indexed(state, first, count_v);
+        rsx_draw_index_run(state, first, count_v);
+        return 1;
+    }
+    case NV4097_DRAW_ARRAYS: {
+        const u32 first = data & 0xFFFFFFu;
+        const u32 count_v = (data >> 24) + 1u;
+        if (RSX_UNLIKELY(s_draw_arr_log_n < 32 || s_seq_dbg_on != 0 || s_mvp_dbg_on != 0))
+            rsx_log_draw_arrays(state, first, count_v);
+        frame_vert_account(state, count_v);
+        ps3_ms_fast("rsx:draw_arrays");
+        rsx_backend* const bk = s_backend;
+        if (RSX_LIKELY(bk != NULL && bk->draw_arrays != NULL)) {
+            rsx_stencil_log(state);
+            bk->draw_arrays(bk->userdata, state->primitive_type, first, count_v);
+        }
+        return 1;
+    }
     case NV4097_SET_INDEX_ARRAY_ADDRESS:
         if (state->index_array_offset != data) state->index_array_offset = data;
         return 1;
@@ -2489,6 +2573,22 @@ static RSX_COLD_NOINLINE void rsx_log_cmdbuf(u32 count, u32 first_hdr)
     }
 }
 
+/* Cold fallback loops for packets that miss the structured fast paths. Kept
+ * out of rsx_process_command_buffer so its hot frame stays compact. */
+static RSX_CMD_NOAVX_COLD_NOINLINE void rsx_cmd_slow_increasing(
+    rsx_state* state, u32 method, const u32* args, u32 n)
+{
+    for (u32 i = 0; i < n; i++)
+        rsx_process_method(state, method + i * 4u, args[i]);
+}
+
+static RSX_CMD_NOAVX_COLD_NOINLINE void rsx_cmd_slow_non_increasing(
+    rsx_state* state, u32 method, const u32* args, u32 n)
+{
+    for (u32 i = 0; i < n; i++)
+        rsx_process_method(state, method, args[i]);
+}
+
 RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size)
 {
     int methods_processed = 0;
@@ -2499,11 +2599,12 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
         rsx_log_cmdbuf(count, buf[0]);
     while (pos < count) {
         const u32 header = buf[pos++];
-        const u32 type = (header >> 29) & 0x7u;
+        const u32 type = header >> 29;
 
         if (RSX_LIKELY(type == 0u || type == 2u)) {
-            /* Increasing or non-increasing method */
-            const u32 method = ((header >> 2) & 0x7FFu) << 2;
+            /* Increasing or non-increasing method: header[12:2] is the word
+             * index, already in method-byte units. */
+            const u32 method = header & 0x1FFCu;
             const u32 num_data = (header >> 18) & 0x7FFu;
             const u32 avail = count - pos;
             const u32 n = (num_data < avail) ? num_data : avail;
@@ -2571,39 +2672,6 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                 /* Increasing (type == 0): check multi-word block packets first, then hot single-word methods. */
                 if (n == 1u) {
                     const u32 d = args[0];
-                    if (method == NV4097_SET_BEGIN_END) {
-                        if (d != 0u) {
-                            if (RSX_UNLIKELY(s_fp_dump_on != 0)) rsx_fp_dump_check(state);
-                            rsx_begin_draw_fast(state, d);
-                        } else {
-                            state->in_begin_end = 0;
-                            if (RSX_UNLIKELY(state->imm_count != 0 && s_backend && s_backend->draw_arrays))
-                                rsx_imm_draw(state);
-                            state->imm_count = 0;
-                        }
-                        continue;
-                    }
-                    if (method == NV4097_DRAW_INDEX_ARRAY) {
-                        const u32 first = d & 0xFFFFFFu;
-                        const u32 count_v = (d >> 24) + 1u;
-                        if (RSX_UNLIKELY(s_draw_idx_log_n < 8)) rsx_log_draw_indexed(state, first, count_v);
-                        rsx_draw_index_run(state, first, count_v);
-                        continue;
-                    }
-                    if (method == NV4097_DRAW_ARRAYS) {
-                        const u32 first = d & 0xFFFFFFu;
-                        const u32 count_v = (d >> 24) + 1u;
-                        if (RSX_UNLIKELY(s_draw_arr_log_n < 32 || s_seq_dbg_on != 0 || s_mvp_dbg_on != 0))
-                            rsx_log_draw_arrays(state, first, count_v);
-                        frame_vert_account(state, count_v);
-                        ps3_ms_fast("rsx:draw_arrays");
-                        rsx_backend* const bk = s_backend;
-                        if (RSX_LIKELY(bk != NULL && bk->draw_arrays != NULL)) {
-                            rsx_stencil_log(state);
-                            bk->draw_arrays(bk->userdata, state->primitive_type, first, count_v);
-                        }
-                        continue;
-                    }
                     /* Transform-constant single-word uploads are the hottest
                      * method class; check that window before the sparse state
                      * switch. 0x1FC0 / 0x1FF4 are single-address state methods
@@ -2624,6 +2692,8 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                             rsx_tconst_store_word(state, slot, lane, d);
                         continue;
                     }
+                    /* Plain state, surface/texture windows and the execution
+                     * methods resolve in one inlined call. */
                     if (rsx_state1_fast(state, method, d))
                         continue;
 
@@ -3114,12 +3184,10 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
 
             if (type == 0u) {
             slow_increasing:
-                for (u32 i = 0; i < n; i++)
-                    rsx_process_method(state, method + i * 4u, args[i]);
+                rsx_cmd_slow_increasing(state, method, args, n);
             } else {
             slow_non_increasing:
-                for (u32 i = 0; i < n; i++)
-                    rsx_process_method(state, method, args[i]);
+                rsx_cmd_slow_non_increasing(state, method, args, n);
             }
         } else if (type == 1u) {
             /* Jump — change command buffer read position */

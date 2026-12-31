@@ -6,6 +6,9 @@ namespace ps3_hle_fs
 // cellFsUtility.{h,c}, edat.{h,c}, sdata_decrypt.h, and infamous-recomp psarc.py
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn package_ready() -> bool {
     true
 }
@@ -375,12 +378,18 @@ priv fn slice_eq_ci(a: [u8], b: [u8]) -> bool {
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
     let ra: [u8] = a
     let rb: [u8] = b
     slice_eq_ci(ra, rb)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn str_contains(haystack: str, needle: str) -> bool {
     let h: [u8] = haystack
     let n: [u8] = needle
@@ -455,6 +464,9 @@ priv fn starts_with_bytes(s: str, prefix: str) -> bool {
     slice_eq(rs[0u64..rp.len()], rp)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn str_contains_ci(haystack: str, needle: str) -> bool {
     let h: [u8] = haystack
     let n: [u8] = needle

@@ -46,12 +46,14 @@ priv fn psrc_k_load_u32_be(buf: [u8], off: u64) -> u32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn psrc_k_load_u64_be(buf: [u8], off: u64) -> u64 {
     std.bytes.load_u64_be(buf, off)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn psrc_k_load_u40_be(buf: [u8], off: u64) -> u64 {
     let hi = std.bytes.load_u32_be(buf, off).to_u64()

@@ -23,10 +23,16 @@ pub struct PsarcHeader {
     pub archive_flags: u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn PsarcHeader.version_major(h: PsarcHeader) -> u16 {
     (h.version >> 16u32).to_u16()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn PsarcHeader.version_minor(h: PsarcHeader) -> u16 {
     (h.version & 0xFFFFu32).to_u16()
 }
@@ -80,6 +86,7 @@ pub struct PsarcArchive {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn read_be_u40(b: [u8], at: u64) -> u64 {
     (std.bytes.load_u32_be(b, at).to_u64() << 8u64) | b[at + 4u64].to_u64()

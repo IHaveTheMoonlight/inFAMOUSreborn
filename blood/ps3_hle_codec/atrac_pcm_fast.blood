@@ -183,6 +183,24 @@ pub fn native_codec_interleave_stereo_f32x4(
     }
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let i: u64 = 0u64
+    while i + 16u64 <= end8 {
+        let l = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(left, i))
+        let r = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(right, i))
+        let lo = std.simd.f32x8.from_array([l[0], r[0], l[1], r[1], l[2], r[2], l[3], r[3]])
+        let hi = std.simd.f32x8.from_array([l[4], r[4], l[5], r[5], l[6], r[6], l[7], r[7]])
+        let out_off = i * 2u64
+        std.simd.f32x8.store_slice(lo, mut dst_interleaved, out_off)
+        std.simd.f32x8.store_slice(hi, mut dst_interleaved, out_off + 8u64)
+        let i1 = i + 8u64
+        let l1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(left, i1))
+        let r1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(right, i1))
+        let lo1 = std.simd.f32x8.from_array([l1[0], r1[0], l1[1], r1[1], l1[2], r1[2], l1[3], r1[3]])
+        let hi1 = std.simd.f32x8.from_array([l1[4], r1[4], l1[5], r1[5], l1[6], r1[6], l1[7], r1[7]])
+        let out_off1 = i1 * 2u64
+        std.simd.f32x8.store_slice(lo1, mut dst_interleaved, out_off1)
+        std.simd.f32x8.store_slice(hi1, mut dst_interleaved, out_off1 + 8u64)
+        i = i + 16u64
+    }
     while i < end8 {
         let l = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(left, i))
         let r = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(right, i))
@@ -230,6 +248,24 @@ pub fn native_codec_deinterleave_stereo_f32x4(
     }
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let i: u64 = 0u64
+    while i + 16u64 <= end8 {
+        let src_off = i * 2u64
+        let s0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(src_interleaved, src_off))
+        let s1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(src_interleaved, src_off + 8u64))
+        let l = std.simd.f32x8.from_array([s0[0], s0[2], s0[4], s0[6], s1[0], s1[2], s1[4], s1[6]])
+        let r = std.simd.f32x8.from_array([s0[1], s0[3], s0[5], s0[7], s1[1], s1[3], s1[5], s1[7]])
+        std.simd.f32x8.store_slice(l, mut left, i)
+        std.simd.f32x8.store_slice(r, mut right, i)
+        let i1 = i + 8u64
+        let src_off1 = i1 * 2u64
+        let t0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(src_interleaved, src_off1))
+        let t1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(src_interleaved, src_off1 + 8u64))
+        let l1 = std.simd.f32x8.from_array([t0[0], t0[2], t0[4], t0[6], t1[0], t1[2], t1[4], t1[6]])
+        let r1 = std.simd.f32x8.from_array([t0[1], t0[3], t0[5], t0[7], t1[1], t1[3], t1[5], t1[7]])
+        std.simd.f32x8.store_slice(l1, mut left, i1)
+        std.simd.f32x8.store_slice(r1, mut right, i1)
+        i = i + 16u64
+    }
     while i < end8 {
         let src_off = i * 2u64
         let s0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(src_interleaved, src_off))

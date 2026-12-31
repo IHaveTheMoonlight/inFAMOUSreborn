@@ -48,6 +48,105 @@ pub fn native_fs_path_hash64_ci(path: [u8], len: u32) -> u64 {
     let pending_sep = false
     let emitted = false
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let raw0 = path[i]
+        let folded0 = if raw0 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw0) }
+        if folded0 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = (h ^ folded0.to_u64()) * VFSC_FNV64_PRIME
+            emitted = true
+        }
+        let raw1 = path[i + 1u64]
+        let folded1 = if raw1 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw1) }
+        if folded1 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = (h ^ folded1.to_u64()) * VFSC_FNV64_PRIME
+            emitted = true
+        }
+        let raw2 = path[i + 2u64]
+        let folded2 = if raw2 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw2) }
+        if folded2 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = (h ^ folded2.to_u64()) * VFSC_FNV64_PRIME
+            emitted = true
+        }
+        let raw3 = path[i + 3u64]
+        let folded3 = if raw3 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw3) }
+        if folded3 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = (h ^ folded3.to_u64()) * VFSC_FNV64_PRIME
+            emitted = true
+        }
+        let raw4 = path[i + 4u64]
+        let folded4 = if raw4 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw4) }
+        if folded4 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = (h ^ folded4.to_u64()) * VFSC_FNV64_PRIME
+            emitted = true
+        }
+        let raw5 = path[i + 5u64]
+        let folded5 = if raw5 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw5) }
+        if folded5 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = (h ^ folded5.to_u64()) * VFSC_FNV64_PRIME
+            emitted = true
+        }
+        let raw6 = path[i + 6u64]
+        let folded6 = if raw6 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw6) }
+        if folded6 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = (h ^ folded6.to_u64()) * VFSC_FNV64_PRIME
+            emitted = true
+        }
+        let raw7 = path[i + 7u64]
+        let folded7 = if raw7 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw7) }
+        if folded7 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = (h ^ folded7.to_u64()) * VFSC_FNV64_PRIME
+            emitted = true
+        }
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let raw0 = path[i]
         let folded0 = if raw0 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw0) }

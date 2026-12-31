@@ -19,6 +19,9 @@ namespace ps3_hle_codec
 //                   scaling), cellSail (player state machine)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn package_ready() -> bool {
     true
 }

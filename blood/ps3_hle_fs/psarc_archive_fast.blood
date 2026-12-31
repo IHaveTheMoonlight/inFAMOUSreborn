@@ -35,6 +35,7 @@ priv const PSARC_FAST_TOC_ENTRY_SIZE: u32 = 30u32
 priv const PSARC_FAST_U40_OOB: u64 = 0xFFFFFFFFFFFFFFFFu64
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn psarc_fast_read_u40(buf: [u8], at: u64) -> u64 {
     let hi = std.bytes.load_u32_be(buf, at).to_u64()
@@ -207,6 +208,49 @@ pub fn native_fs_psarc_find_md5_entry(
     let needle_v = std.simd.u8x16.load_slice(needle_md5_16, 0u64)
     let i: u64 = 0u64
     let base: u64 = 0u64
+    while i + 8u64 <= count {
+        let m0 = std.simd.u8x16.load_slice(toc_buf, base)
+        if std.simd.boolx16.all(m0 == needle_v) {
+            return i.to_i32()
+        }
+        let base1 = base + es
+        let m1 = std.simd.u8x16.load_slice(toc_buf, base1)
+        if std.simd.boolx16.all(m1 == needle_v) {
+            return (i + 1u64).to_i32()
+        }
+        let base2 = base1 + es
+        let m2 = std.simd.u8x16.load_slice(toc_buf, base2)
+        if std.simd.boolx16.all(m2 == needle_v) {
+            return (i + 2u64).to_i32()
+        }
+        let base3 = base2 + es
+        let m3 = std.simd.u8x16.load_slice(toc_buf, base3)
+        if std.simd.boolx16.all(m3 == needle_v) {
+            return (i + 3u64).to_i32()
+        }
+        let base4 = base3 + es
+        let m4 = std.simd.u8x16.load_slice(toc_buf, base4)
+        if std.simd.boolx16.all(m4 == needle_v) {
+            return (i + 4u64).to_i32()
+        }
+        let base5 = base4 + es
+        let m5 = std.simd.u8x16.load_slice(toc_buf, base5)
+        if std.simd.boolx16.all(m5 == needle_v) {
+            return (i + 5u64).to_i32()
+        }
+        let base6 = base5 + es
+        let m6 = std.simd.u8x16.load_slice(toc_buf, base6)
+        if std.simd.boolx16.all(m6 == needle_v) {
+            return (i + 6u64).to_i32()
+        }
+        let base7 = base6 + es
+        let m7 = std.simd.u8x16.load_slice(toc_buf, base7)
+        if std.simd.boolx16.all(m7 == needle_v) {
+            return (i + 7u64).to_i32()
+        }
+        base += es * 8u64
+        i += 8u64
+    }
     while i + 4u64 <= count {
         let m0 = std.simd.u8x16.load_slice(toc_buf, base)
         if std.simd.boolx16.all(m0 == needle_v) {

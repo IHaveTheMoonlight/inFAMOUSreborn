@@ -42,6 +42,9 @@ pub const ATRAC_CODEC_AT3: u32 = 0x0270u32
 pub const ATRAC_CODEC_AT3P: u32 = 0xFFFEu32
 
 // Canonical ATRAC3plus subformat GUID inside WAVEFORMATEXTENSIBLE
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn at3p_subformat_guid() -> [u8; 16] {
     [
         0xBFu8, 0xAAu8, 0x23u8, 0xE9u8, 0x58u8, 0xCBu8, 0x71u8, 0x44u8,
@@ -76,6 +79,7 @@ pub struct AtracTrackInfo {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn fourcc_eq(b: [u8], at: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
     b[at] == c0 && b[at + 1u64] == c1 && b[at + 2u64] == c2 && b[at + 3u64] == c3
@@ -197,14 +201,32 @@ pub struct AtracBitReader {
     pub total_bits: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn AtracBitReader.new(byte_len: u64) -> AtracBitReader {
     AtracBitReader { bit_pos: 0u64, total_bits: byte_len * 8u64 }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn AtracBitReader.read_bits(mut br: AtracBitReader, buf: [u8], n: u32) -> u32 {
     if n == 0u32 { return 0u32 }
+    if n <= 16u32 && br.bit_pos + n.to_u64() <= br.total_bits {
+        let sh = (br.bit_pos & 7u64).to_u32()
+        if sh + n <= 16u32 {
+            let byte_i = br.bit_pos >> 3u64
+            let hi = buf[byte_i].to_u32()
+            let lo: u32 = if sh + n > 8u32 { buf[byte_i + 1u64].to_u32() } else { 0u32 }
+            let window = (hi << 8u32) | lo
+            let left = 16u32 - (sh + n)
+            let mask = (1u32 << n) - 1u32
+            let val = (window >> left) & mask
+            br.bit_pos = br.bit_pos + n.to_u64()
+            return val
+        }
+    }
     let acc: u32 = 0u32
     for _i in 0u32..n {
         if br.bit_pos >= br.total_bits { break }
@@ -217,6 +239,9 @@ pub fn AtracBitReader.read_bits(mut br: AtracBitReader, buf: [u8], n: u32) -> u3
     acc
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn AtracBitReader.bits_left(br: AtracBitReader) -> u64 {
     if br.bit_pos >= br.total_bits { 0u64 } else { br.total_bits - br.bit_pos }
 }
@@ -569,6 +594,28 @@ priv fn zero_f32_slice(mut out: [f32], n: u64) {
 priv fn clamp_pcm_into(src: [f32], mut dst: [f32], n: u64) {
     let zero = std.simd.f32x8.splat(0.0f32)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let nf0 = std.simd.f32x8.sub(v0, v0) != zero
+        let cl0 = std.simd.f32x8.clamp(v0, -1.999f32, 1.999f32)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(nf0, zero, cl0), mut dst, i)
+        let i1 = i + 8u64
+        let v1 = std.simd.f32x8.load_slice(src, i1)
+        let nf1 = std.simd.f32x8.sub(v1, v1) != zero
+        let cl1 = std.simd.f32x8.clamp(v1, -1.999f32, 1.999f32)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(nf1, zero, cl1), mut dst, i1)
+        let i2 = i + 16u64
+        let v2 = std.simd.f32x8.load_slice(src, i2)
+        let nf2 = std.simd.f32x8.sub(v2, v2) != zero
+        let cl2 = std.simd.f32x8.clamp(v2, -1.999f32, 1.999f32)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(nf2, zero, cl2), mut dst, i2)
+        let i3 = i + 24u64
+        let v3 = std.simd.f32x8.load_slice(src, i3)
+        let nf3 = std.simd.f32x8.sub(v3, v3) != zero
+        let cl3 = std.simd.f32x8.clamp(v3, -1.999f32, 1.999f32)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(nf3, zero, cl3), mut dst, i3)
+        i = i + 32u64
+    }
     while i + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(src, i)
         // NaN and +/-inf both fail v - v == 0; clamp_pcm maps them to 0.
@@ -804,6 +851,9 @@ pub fn AtracState.new() -> AtracState {
     AtracState { slots, next_id: 1u32 }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn atrac_find_slot(st: AtracState, handle_ea: u32) -> i32 {
     for i in 0u64..ATRAC_MAX_SLOTS {
         if st.slots[i].handle_ea == handle_ea {
@@ -813,6 +863,9 @@ priv fn atrac_find_slot(st: AtracState, handle_ea: u32) -> i32 {
     -1i32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn atrac_is_looping(s: AtracSlot) -> bool {
     s.info.loop_start >= 0i32 && s.loop_num != 0i32
 }
@@ -832,16 +885,12 @@ priv fn atrac_decode_frame(mut s: AtracSlot, k: i32) {
         if at + ba <= fview.len() {
             let got = s.dec.decode_packet(fview[at..at + ba], mut s.pcm0.slice_mut(0u64, spf), mut s.pcm1.slice_mut(0u64, spf))
             if got != s.info.samples_per_frame {
-                for j in 0u64..spf {
-                    s.pcm0[j] = 0.0f32
-                    s.pcm1[j] = 0.0f32
-                }
+                zero_f32_slice(mut s.pcm0.slice_mut(0u64, spf), spf)
+                zero_f32_slice(mut s.pcm1.slice_mut(0u64, spf), spf)
             }
         } else {
-            for j in 0u64..spf {
-                s.pcm0[j] = 0.0f32
-                s.pcm1[j] = 0.0f32
-            }
+            zero_f32_slice(mut s.pcm0.slice_mut(0u64, spf), spf)
+            zero_f32_slice(mut s.pcm1.slice_mut(0u64, spf), spf)
         }
         s.next_frame = s.next_frame + 1i32
     }

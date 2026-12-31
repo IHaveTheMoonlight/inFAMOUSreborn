@@ -172,6 +172,30 @@ pub fn native_fs_hash_path_ci_fnv64(path: [u8], len: u32) -> u64 {
     let n = if requested > avail { avail } else { requested }
     let h: u64 = FS_FAST_FNV64_OFFSET
     let i: u64 = 0u64
+    let bs64 = std.simd.u8x64.splat(92u8)
+    let slash64 = std.simd.u8x64.splat(47u8)
+    while i + 64u64 <= n {
+        let v = std.simd.u8x64.load_slice(path, i)
+        let folded = std.simd.u8x64.select(
+            v == bs64,
+            slash64,
+            std.simd.u8x64.to_ascii_lower(v),
+        )
+        let bytes = std.simd.u8x64.to_array(folded)
+        let k: u64 = 0u64
+        while k < 64u64 {
+            h = (h ^ bytes[k].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 1u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 2u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 3u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 4u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 5u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 6u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 7u64].to_u64()) * FS_FAST_FNV64_PRIME
+            k = k + 8u64
+        }
+        i += 64u64
+    }
     let bs32 = std.simd.u8x32.splat(92u8)
     let slash32 = std.simd.u8x32.splat(47u8)
     while i + 32u64 <= n {
@@ -185,9 +209,35 @@ pub fn native_fs_hash_path_ci_fnv64(path: [u8], len: u32) -> u64 {
         let k: u64 = 0u64
         while k < 32u64 {
             h = (h ^ bytes[k].to_u64()) * FS_FAST_FNV64_PRIME
-            k = k + 1u64
+            h = (h ^ bytes[k + 1u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 2u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 3u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 4u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 5u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 6u64].to_u64()) * FS_FAST_FNV64_PRIME
+            h = (h ^ bytes[k + 7u64].to_u64()) * FS_FAST_FNV64_PRIME
+            k = k + 8u64
         }
         i += 32u64
+    }
+    while i + 8u64 <= n {
+        let f0 = if path[i] == 92u8 { 47u8 } else { fs_fast_ascii_lower(path[i]) }
+        let f1 = if path[i + 1u64] == 92u8 { 47u8 } else { fs_fast_ascii_lower(path[i + 1u64]) }
+        let f2 = if path[i + 2u64] == 92u8 { 47u8 } else { fs_fast_ascii_lower(path[i + 2u64]) }
+        let f3 = if path[i + 3u64] == 92u8 { 47u8 } else { fs_fast_ascii_lower(path[i + 3u64]) }
+        let f4 = if path[i + 4u64] == 92u8 { 47u8 } else { fs_fast_ascii_lower(path[i + 4u64]) }
+        let f5 = if path[i + 5u64] == 92u8 { 47u8 } else { fs_fast_ascii_lower(path[i + 5u64]) }
+        let f6 = if path[i + 6u64] == 92u8 { 47u8 } else { fs_fast_ascii_lower(path[i + 6u64]) }
+        let f7 = if path[i + 7u64] == 92u8 { 47u8 } else { fs_fast_ascii_lower(path[i + 7u64]) }
+        h = (h ^ f0.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f1.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f2.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f3.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f4.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f5.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f6.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f7.to_u64()) * FS_FAST_FNV64_PRIME
+        i += 8u64
     }
     while i + 4u64 <= n {
         let f0 = if path[i] == 92u8 { 47u8 } else { fs_fast_ascii_lower(path[i]) }

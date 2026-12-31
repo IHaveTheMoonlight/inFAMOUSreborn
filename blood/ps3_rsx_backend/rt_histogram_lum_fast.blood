@@ -96,12 +96,11 @@ pub fn native_rsx_hdr_lum_histogram64(
         return -1i32
     }
 
-    let zero8 = std.simd.u32x8.splat(0u32)
-    let z: u64 = 0u64
-    while z < hlum_k_HIST_BINS {
-        std.simd.u32x8.store_slice(zero8, mut out_bins64, z)
-        z += 8u64
-    }
+    let zero16 = std.simd.u32x16.splat(0u32)
+    std.simd.u32x16.store_slice(zero16, mut out_bins64, 0u64)
+    std.simd.u32x16.store_slice(zero16, mut out_bins64, 16u64)
+    std.simd.u32x16.store_slice(zero16, mut out_bins64, 32u64)
+    std.simd.u32x16.store_slice(zero16, mut out_bins64, 48u64)
 
     let log_range = max_log_lum - min_log_lum
     let lr8 = std.simd.f32x8.splat(0.2126f32)
@@ -259,6 +258,12 @@ pub fn native_rsx_hdr_hist_avg_lum(
 
     let total: u64 = 0u64
     let b: u64 = 1u64
+    while b + 16u64 <= hlum_k_HIST_BINS {
+        total += std.simd.u32x16.reduce_add(
+            std.simd.u32x16.load_slice(bins64, b),
+        ).to_u64()
+        b += 16u64
+    }
     while b + 8u64 <= hlum_k_HIST_BINS {
         total += std.simd.u32x8.reduce_add(
             std.simd.u32x8.load_slice(bins64, b),

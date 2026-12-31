@@ -51,6 +51,14 @@ priv fn gcm_read_be32(bytes: [u8], at: u64) -> u32 {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn gcm_bswap_u32x16(v: simd<u32, 16>, mask: simd<u32, 16>) -> simd<u32, 16> {
+    let r = std.simd.u32x16.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gcm_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
     let r = std.simd.u32x8.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
@@ -90,21 +98,28 @@ pub fn native_gcm_bswap_u32_batch(
         return -1i32
     }
 
+    let mask16 = std.simd.u32x16.splat(0x00FF00FFu32)
     let mask8 = std.simd.u32x8.splat(0x00FF00FFu32)
     let mask4 = std.simd.u32x4.splat(0x00FF00FFu32)
 
     let i: u64 = 0u64
-    while i + 32u64 <= count {
+    while i + 64u64 <= count {
         let off = i * 4u64
-        let v0 = gcm_bswap_u32x8(std.simd.u32x8.load(src_be, off), mask8)
-        let v1 = gcm_bswap_u32x8(std.simd.u32x8.load(src_be, off + 32u64), mask8)
-        let v2 = gcm_bswap_u32x8(std.simd.u32x8.load(src_be, off + 64u64), mask8)
-        let v3 = gcm_bswap_u32x8(std.simd.u32x8.load(src_be, off + 96u64), mask8)
-        std.simd.u32x8.store_slice(v0, mut dst_le, i)
-        std.simd.u32x8.store_slice(v1, mut dst_le, i + 8u64)
-        std.simd.u32x8.store_slice(v2, mut dst_le, i + 16u64)
-        std.simd.u32x8.store_slice(v3, mut dst_le, i + 24u64)
-        i += 32u64
+        let v0 = gcm_bswap_u32x16(std.simd.u32x16.load(src_be, off), mask16)
+        let v1 = gcm_bswap_u32x16(std.simd.u32x16.load(src_be, off + 64u64), mask16)
+        let v2 = gcm_bswap_u32x16(std.simd.u32x16.load(src_be, off + 128u64), mask16)
+        let v3 = gcm_bswap_u32x16(std.simd.u32x16.load(src_be, off + 192u64), mask16)
+        std.simd.u32x16.store_slice(v0, mut dst_le, i)
+        std.simd.u32x16.store_slice(v1, mut dst_le, i + 16u64)
+        std.simd.u32x16.store_slice(v2, mut dst_le, i + 32u64)
+        std.simd.u32x16.store_slice(v3, mut dst_le, i + 48u64)
+        i += 64u64
+    }
+    while i + 16u64 <= count {
+        let off = i * 4u64
+        let v0 = gcm_bswap_u32x16(std.simd.u32x16.load(src_be, off), mask16)
+        std.simd.u32x16.store_slice(v0, mut dst_le, i)
+        i += 16u64
     }
     while i + 8u64 <= count {
         let v = gcm_bswap_u32x8(std.simd.u32x8.load(src_be, i * 4u64), mask8)
@@ -158,18 +173,33 @@ pub fn native_gcm_upload_transform_consts_be(
         return 0u32
     }
 
+    let mask16 = std.simd.u32x16.splat(0x00FF00FFu32)
     let mask8 = std.simd.u32x8.splat(0x00FF00FFu32)
     let mask4 = std.simd.u32x4.splat(0x00FF00FFu32)
     let scratch: [u8; 64] = [0u8; 64]
 
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let raw0 = std.simd.u32x16.load(src_be, i * 4u64)
+        let raw1 = std.simd.u32x16.load(src_be, (i + 16u64) * 4u64)
+        let sw0 = gcm_bswap_u32x16(raw0, mask16)
+        let sw1 = gcm_bswap_u32x16(raw1, mask16)
+        std.simd.u32x16.store(sw0, mut scratch, 0u64)
+        let f0 = std.simd.f32x8.load(scratch, 0u64)
+        let f1 = std.simd.f32x8.load(scratch, 32u64)
+        std.simd.f32x8.store_slice(f0, mut dst_f32, base + i)
+        std.simd.f32x8.store_slice(f1, mut dst_f32, base + i + 8u64)
+        std.simd.u32x16.store(sw1, mut scratch, 0u64)
+        let f2 = std.simd.f32x8.load(scratch, 0u64)
+        let f3 = std.simd.f32x8.load(scratch, 32u64)
+        std.simd.f32x8.store_slice(f2, mut dst_f32, base + i + 16u64)
+        std.simd.f32x8.store_slice(f3, mut dst_f32, base + i + 24u64)
+        i += 32u64
+    }
     while i + 16u64 <= n {
-        let raw0 = std.simd.u32x8.load(src_be, i * 4u64)
-        let raw1 = std.simd.u32x8.load(src_be, (i + 8u64) * 4u64)
-        let sw0 = gcm_bswap_u32x8(raw0, mask8)
-        let sw1 = gcm_bswap_u32x8(raw1, mask8)
-        std.simd.u32x8.store(sw0, mut scratch, 0u64)
-        std.simd.u32x8.store(sw1, mut scratch, 32u64)
+        let raw = std.simd.u32x16.load(src_be, i * 4u64)
+        let sw = gcm_bswap_u32x16(raw, mask16)
+        std.simd.u32x16.store(sw, mut scratch, 0u64)
         let f0 = std.simd.f32x8.load(scratch, 0u64)
         let f1 = std.simd.f32x8.load(scratch, 32u64)
         std.simd.f32x8.store_slice(f0, mut dst_f32, base + i)
@@ -242,24 +272,35 @@ pub fn native_gcm_prescan_packets(
 
     let zero4 = std.simd.u32x4.splat(0u32)
     let zero8 = std.simd.u32x8.splat(0u32)
+    let zero16 = std.simd.u32x16.splat(0u32)
     let off = start
     let emitted: u64 = 0u64
     while off + 4u64 <= end && emitted < cap {
-        // Bulk NOP skip: 8 zero words (32 bytes) per u32x8 load, then a
-        // 16-byte u32x4 tail when the range ends before a full 32 bytes.
+        // Bulk NOP skip: 16 zero words (64 bytes) per u32x16 load, then
+        // 32-byte / 16-byte tails when the range ends before a full chunk.
         let skipping = true
-        while off + 64u64 <= end {
-            let va = std.simd.u32x8.load(fifo_be, off)
-            let nza = std.simd.boolx8.bitmask(va != zero8)
+        while off + 128u64 <= end {
+            let va = std.simd.u32x16.load(fifo_be, off)
+            let nza = std.simd.boolx16.bitmask(va != zero16)
             if nza != 0u32 {
                 off += std.u32.trailing_zeros(nza).to_u64() * 4u64
                 skipping = false
                 break
             }
-            let vb = std.simd.u32x8.load(fifo_be, off + 32u64)
-            let nzb = std.simd.boolx8.bitmask(vb != zero8)
+            let vb = std.simd.u32x16.load(fifo_be, off + 64u64)
+            let nzb = std.simd.boolx16.bitmask(vb != zero16)
             if nzb != 0u32 {
-                off += 32u64 + std.u32.trailing_zeros(nzb).to_u64() * 4u64
+                off += 64u64 + std.u32.trailing_zeros(nzb).to_u64() * 4u64
+                skipping = false
+                break
+            }
+            off += 128u64
+        }
+        while skipping && off + 64u64 <= end {
+            let va = std.simd.u32x16.load(fifo_be, off)
+            let nza = std.simd.boolx16.bitmask(va != zero16)
+            if nza != 0u32 {
+                off += std.u32.trailing_zeros(nza).to_u64() * 4u64
                 skipping = false
                 break
             }

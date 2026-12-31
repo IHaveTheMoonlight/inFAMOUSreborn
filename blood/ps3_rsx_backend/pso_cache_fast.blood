@@ -316,9 +316,28 @@ pub fn native_rsx_pso_table_evict_stale(
     }
     let c = cap.to_u64()
     let evicted: u64 = 0u64
+    let tick_v16 = std.simd.u32x16.splat(frame_tick)
+    let age_v16 = std.simd.u32x16.splat(max_age)
     let tick_v = std.simd.u32x8.splat(frame_tick)
     let age_v = std.simd.u32x8.splat(max_age)
     let i: u64 = 0u64
+    while i + 16u64 <= c {
+        let st = std.simd.u32x16.load_slice(stamps, i)
+        let ages = std.simd.u32x16.wrapping_sub(tick_v16, st)
+        let hits = std.simd.boolx16.bitmask(ages > age_v16)
+        while hits != 0u32 {
+            let bit = std.u32.trailing_zeros(hits)
+            let slot = i + bit.to_u64()
+            if keys[slot] != 0u64 {
+                keys[slot] = 0u64
+                vals[slot] = 0u32
+                stamps[slot] = 0u32
+                evicted += 1u64
+            }
+            hits = hits & (hits - 1u32)
+        }
+        i += 16u64
+    }
     while i + 8u64 <= c {
         let st = std.simd.u32x8.load_slice(stamps, i)
         let ages = std.simd.u32x8.wrapping_sub(tick_v, st)

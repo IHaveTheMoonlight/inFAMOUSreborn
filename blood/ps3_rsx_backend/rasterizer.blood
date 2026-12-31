@@ -614,10 +614,17 @@ pub fn SoftwareFramebuffer.clear_stencil(mut fb: SoftwareFramebuffer, s: u8) {
     let count = fb.width.to_u64() * fb.height.to_u64()
     let sv = fb.stencil.items.slice_mut(0u64, count)
     let pat32 = std.simd.u8x32.splat(s)
+    let pat64 = std.simd.u8x64.splat(s)
     let i: u64 = 0u64
+    while i + 256u64 <= count {
+        std.simd.u8x64.store_slice(pat64, mut sv, i)
+        std.simd.u8x64.store_slice(pat64, mut sv, i + 64u64)
+        std.simd.u8x64.store_slice(pat64, mut sv, i + 128u64)
+        std.simd.u8x64.store_slice(pat64, mut sv, i + 192u64)
+        i = i + 256u64
+    }
     while i + 64u64 <= count {
-        std.simd.u8x32.store_slice(pat32, mut sv, i)
-        std.simd.u8x32.store_slice(pat32, mut sv, i + 32u64)
+        std.simd.u8x64.store_slice(pat64, mut sv, i)
         i = i + 64u64
     }
     while i + 32u64 <= count {

@@ -131,6 +131,34 @@ priv fn msaa_r_resolve_pair_px(
 }
 
 // ----------------------------------------------------------------------------
+// Resolve four adjacent 16-byte 4-sample RGBA8 pixels with one u8x64 usdot.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_resolve_quad_px(
+    v: simd<u8, 64>,
+    gather64: simd<u8, 64>,
+    ones64: simd<i8, 64>,
+    zero_i32x16: simd<i32, 16>,
+    round_bias16: simd<i32, 16>,
+) -> (u32, u32, u32, u32) {
+    let grouped = std.simd.u8x64.swizzle(v, gather64)
+    let sums = std.simd.u8x64.usdot(zero_i32x16, grouped, ones64)
+    let avg = std.simd.i32x16.wrapping_add(sums, round_bias16) >> 2i32
+    let lanes = std.simd.i32x16.to_array(avg)
+    let p0 = lanes[0].to_u32() | (lanes[1].to_u32() << 8u32) |
+        (lanes[2].to_u32() << 16u32) | (lanes[3].to_u32() << 24u32)
+    let p1 = lanes[4].to_u32() | (lanes[5].to_u32() << 8u32) |
+        (lanes[6].to_u32() << 16u32) | (lanes[7].to_u32() << 24u32)
+    let p2 = lanes[8].to_u32() | (lanes[9].to_u32() << 8u32) |
+        (lanes[10].to_u32() << 16u32) | (lanes[11].to_u32() << 24u32)
+    let p3 = lanes[12].to_u32() | (lanes[13].to_u32() << 8u32) |
+        (lanes[14].to_u32() << 16u32) | (lanes[15].to_u32() << 24u32)
+    (p0, p1, p2, p3)
+}
+
+// ----------------------------------------------------------------------------
 // Kernel 2: 4x MSAA RGBA8 -> 1x RGBA8 resolve.
 //
 // Source layout is 16 bytes per pixel: four contiguous RGBA8 samples
@@ -185,24 +213,29 @@ pub fn native_rsx_msaa4x_resolve_rgba8(
     let ones32 = std.simd.i8x32.splat(1i8)
     let zero_i32x8 = std.simd.i32x8.splat(0i32)
     let round_bias8 = std.simd.i32x8.splat(2i32)
+    let gather64 = std.simd.u8x64.from_array([
+        0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8, 3u8, 7u8, 11u8, 15u8,
+        0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8, 3u8, 7u8, 11u8, 15u8,
+        0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8, 3u8, 7u8, 11u8, 15u8,
+        0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8, 3u8, 7u8, 11u8, 15u8,
+    ])
+    let ones64 = std.simd.i8x64.splat(1i8)
+    let zero_i32x16 = std.simd.i32x16.splat(0i32)
+    let round_bias16 = std.simd.i32x16.splat(2i32)
     let p: u64 = 0u64
     while p + 8u64 <= count {
         let s = p * 16u64
-        let (a0, a1) = msaa_r_resolve_pair_px(
-            std.simd.u8x32.load(src_4x, s), gather32, ones32,
-            zero_i32x8, round_bias8,
+        let (a0, a1, a2, a3) = msaa_r_resolve_quad_px(
+            std.simd.u8x64.load(src_4x, s), gather64, ones64,
+            zero_i32x16, round_bias16,
         )
-        let (a2, a3) = msaa_r_resolve_pair_px(
-            std.simd.u8x32.load(src_4x, s + 32u64), gather32, ones32,
-            zero_i32x8, round_bias8,
-        )
-        let (a4, a5) = msaa_r_resolve_pair_px(
-            std.simd.u8x32.load(src_4x, s + 64u64), gather32, ones32,
-            zero_i32x8, round_bias8,
-        )
-        let (a6, a7) = msaa_r_resolve_pair_px(
-            std.simd.u8x32.load(src_4x, s + 96u64), gather32, ones32,
-            zero_i32x8, round_bias8,
+        let (a4, a5, a6, a7) = msaa_r_resolve_quad_px(
+            std.simd.u8x64.load(src_4x, s + 64u64), gather64, ones64,
+            zero_i32x16, round_bias16,
         )
         let packed8 = std.simd.u32x8.from_array([
             a0, a1, a2, a3, a4, a5, a6, a7,
@@ -212,13 +245,9 @@ pub fn native_rsx_msaa4x_resolve_rgba8(
     }
     if p + 4u64 <= count {
         let s = p * 16u64
-        let (a0, a1) = msaa_r_resolve_pair_px(
-            std.simd.u8x32.load(src_4x, s), gather32, ones32,
-            zero_i32x8, round_bias8,
-        )
-        let (a2, a3) = msaa_r_resolve_pair_px(
-            std.simd.u8x32.load(src_4x, s + 32u64), gather32, ones32,
-            zero_i32x8, round_bias8,
+        let (a0, a1, a2, a3) = msaa_r_resolve_quad_px(
+            std.simd.u8x64.load(src_4x, s), gather64, ones64,
+            zero_i32x16, round_bias16,
         )
         std.simd.u32x4.store(
             std.simd.u32x4.from_array([a0, a1, a2, a3]),

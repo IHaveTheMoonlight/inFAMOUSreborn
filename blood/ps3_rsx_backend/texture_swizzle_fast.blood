@@ -585,6 +585,18 @@ pub fn native_rsx_argb8_be_to_rgba8(
     }
 
     let i: u64 = 0u64
+    while i + 64u64 <= count {
+        let off = i * 4u64
+        let v0 = std.simd.u32x16.load(src, off)
+        let v1 = std.simd.u32x16.load(src, off + 64u64)
+        let v2 = std.simd.u32x16.load(src, off + 128u64)
+        let v3 = std.simd.u32x16.load(src, off + 192u64)
+        std.simd.u32x16.store(std.simd.u32x16.rotate_right(v0, 8u32), mut dst, off)
+        std.simd.u32x16.store(std.simd.u32x16.rotate_right(v1, 8u32), mut dst, off + 64u64)
+        std.simd.u32x16.store(std.simd.u32x16.rotate_right(v2, 8u32), mut dst, off + 128u64)
+        std.simd.u32x16.store(std.simd.u32x16.rotate_right(v3, 8u32), mut dst, off + 192u64)
+        i += 64u64
+    }
     while i + 32u64 <= count {
         let off = i * 4u64
         let v0 = std.simd.u32x16.load(src, off)
@@ -676,22 +688,20 @@ pub fn native_rsx_dxt_pitch_copy(
     let drow: u64 = 0u64
     while y < by {
         let off: u64 = 0u64
-        while off + 128u64 <= row_bytes {
-            let b0 = std.simd.u8x32.load(src, srow + off)
-            let b1 = std.simd.u8x32.load(src, srow + off + 32u64)
-            let b2 = std.simd.u8x32.load(src, srow + off + 64u64)
-            let b3 = std.simd.u8x32.load(src, srow + off + 96u64)
-            std.simd.u8x32.store(b0, mut dst, drow + off)
-            std.simd.u8x32.store(b1, mut dst, drow + off + 32u64)
-            std.simd.u8x32.store(b2, mut dst, drow + off + 64u64)
-            std.simd.u8x32.store(b3, mut dst, drow + off + 96u64)
-            off += 128u64
+        while off + 256u64 <= row_bytes {
+            let b0 = std.simd.u8x64.load(src, srow + off)
+            let b1 = std.simd.u8x64.load(src, srow + off + 64u64)
+            let b2 = std.simd.u8x64.load(src, srow + off + 128u64)
+            let b3 = std.simd.u8x64.load(src, srow + off + 192u64)
+            std.simd.u8x64.store(b0, mut dst, drow + off)
+            std.simd.u8x64.store(b1, mut dst, drow + off + 64u64)
+            std.simd.u8x64.store(b2, mut dst, drow + off + 128u64)
+            std.simd.u8x64.store(b3, mut dst, drow + off + 192u64)
+            off += 256u64
         }
         while off + 64u64 <= row_bytes {
-            let b0 = std.simd.u8x32.load(src, srow + off)
-            let b1 = std.simd.u8x32.load(src, srow + off + 32u64)
-            std.simd.u8x32.store(b0, mut dst, drow + off)
-            std.simd.u8x32.store(b1, mut dst, drow + off + 32u64)
+            let b0 = std.simd.u8x64.load(src, srow + off)
+            std.simd.u8x64.store(b0, mut dst, drow + off)
             off += 64u64
         }
         if off + 32u64 <= row_bytes {

@@ -352,8 +352,16 @@ pub fn native_rsx_compact_u32_by_mask(
 
     // Pass 1: count visible entries so capacity failure leaves dst untouched.
     let zero32 = std.simd.u8x32.splat(0u8)
+    let zero64 = std.simd.u8x64.splat(0u8)
     let visible: u64 = 0u64
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let m = std.simd.u8x64.load(vis_mask, i) != zero64
+        visible += std.u64.popcount(
+            std.simd.boolx64.bitmask(m),
+        )
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let m = std.simd.u8x32.load(vis_mask, i) != zero32
         visible += std.u32.popcount(
@@ -377,6 +385,22 @@ pub fn native_rsx_compact_u32_by_mask(
     // Fast path: all entries visible => contiguous vector copy.
     if visible == n {
         i = 0u64
+        while i + 64u64 <= n {
+            let v0 = std.simd.u32x16.load_slice(src, i)
+            let v1 = std.simd.u32x16.load_slice(src, i + 16u64)
+            let v2 = std.simd.u32x16.load_slice(src, i + 32u64)
+            let v3 = std.simd.u32x16.load_slice(src, i + 48u64)
+            std.simd.u32x16.store_slice(v0, mut dst, i)
+            std.simd.u32x16.store_slice(v1, mut dst, i + 16u64)
+            std.simd.u32x16.store_slice(v2, mut dst, i + 32u64)
+            std.simd.u32x16.store_slice(v3, mut dst, i + 48u64)
+            i += 64u64
+        }
+        while i + 16u64 <= n {
+            let v = std.simd.u32x16.load_slice(src, i)
+            std.simd.u32x16.store_slice(v, mut dst, i)
+            i += 16u64
+        }
         while i + 8u64 <= n {
             let v = std.simd.u32x8.load_slice(src, i)
             std.simd.u32x8.store_slice(v, mut dst, i)
@@ -389,9 +413,33 @@ pub fn native_rsx_compact_u32_by_mask(
         return n.to_i32()
     }
 
-    // Pass 2: stable compaction into dst, skipping empty 32-entry chunks.
+    // Pass 2: stable compaction into dst, skipping empty chunks.
     let out: u64 = 0u64
     i = 0u64
+    while i + 64u64 <= n {
+        let chunk = std.simd.u8x64.load(vis_mask, i)
+        let bits: u64 = std.simd.boolx64.bitmask(chunk != zero64)
+        if bits == 0xFFFFFFFFFFFFFFFFu64 {
+            let v0 = std.simd.u32x16.load_slice(src, i)
+            let v1 = std.simd.u32x16.load_slice(src, i + 16u64)
+            let v2 = std.simd.u32x16.load_slice(src, i + 32u64)
+            let v3 = std.simd.u32x16.load_slice(src, i + 48u64)
+            std.simd.u32x16.store_slice(v0, mut dst, out)
+            std.simd.u32x16.store_slice(v1, mut dst, out + 16u64)
+            std.simd.u32x16.store_slice(v2, mut dst, out + 32u64)
+            std.simd.u32x16.store_slice(v3, mut dst, out + 48u64)
+            out += 64u64
+        } else if bits != 0u64 {
+            let remaining = bits
+            while remaining != 0u64 {
+                let tz = std.u64.trailing_zeros(remaining)
+                dst[out] = src[i + tz]
+                out += 1u64
+                remaining = remaining & (remaining - 1u64)
+            }
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let chunk = std.simd.u8x32.load(vis_mask, i)
         let bits: u32 = std.simd.boolx32.bitmask(chunk != zero32)

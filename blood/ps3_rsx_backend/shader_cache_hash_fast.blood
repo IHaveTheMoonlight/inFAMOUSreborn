@@ -262,35 +262,29 @@ pub fn native_rsx_ucode_eq_simd(a: [u8], b: [u8], byte_len: u32) -> i32 {
     }
     let zero16 = std.simd.u8x16.splat(0u8)
     let zero32 = std.simd.u8x32.splat(0u8)
+    let zero64 = std.simd.u8x64.splat(0u8)
     let i: u64 = 0u64
     while i + 256u64 <= n {
-        let d0 = std.simd.u8x32.load(a, i) ^ std.simd.u8x32.load(b, i)
-        let d1 = std.simd.u8x32.load(a, i + 32u64) ^ std.simd.u8x32.load(b, i + 32u64)
-        let d2 = std.simd.u8x32.load(a, i + 64u64) ^ std.simd.u8x32.load(b, i + 64u64)
-        let d3 = std.simd.u8x32.load(a, i + 96u64) ^ std.simd.u8x32.load(b, i + 96u64)
-        let d4 = std.simd.u8x32.load(a, i + 128u64) ^ std.simd.u8x32.load(b, i + 128u64)
-        let d5 = std.simd.u8x32.load(a, i + 160u64) ^ std.simd.u8x32.load(b, i + 160u64)
-        let d6 = std.simd.u8x32.load(a, i + 192u64) ^ std.simd.u8x32.load(b, i + 192u64)
-        let d7 = std.simd.u8x32.load(a, i + 224u64) ^ std.simd.u8x32.load(b, i + 224u64)
-        if std.simd.boolx32.bitmask((((d0 | d1) | (d2 | d3)) | ((d4 | d5) | (d6 | d7))) != zero32) != 0u32 {
+        let d0 = std.simd.u8x64.load(a, i) ^ std.simd.u8x64.load(b, i)
+        let d1 = std.simd.u8x64.load(a, i + 64u64) ^ std.simd.u8x64.load(b, i + 64u64)
+        let d2 = std.simd.u8x64.load(a, i + 128u64) ^ std.simd.u8x64.load(b, i + 128u64)
+        let d3 = std.simd.u8x64.load(a, i + 192u64) ^ std.simd.u8x64.load(b, i + 192u64)
+        if std.simd.boolx64.bitmask((d0 | d1 | d2 | d3) != zero64) != 0u64 {
             return 0i32
         }
         i += 256u64
     }
     while i + 128u64 <= n {
-        let d0 = std.simd.u8x32.load(a, i) ^ std.simd.u8x32.load(b, i)
-        let d1 = std.simd.u8x32.load(a, i + 32u64) ^ std.simd.u8x32.load(b, i + 32u64)
-        let d2 = std.simd.u8x32.load(a, i + 64u64) ^ std.simd.u8x32.load(b, i + 64u64)
-        let d3 = std.simd.u8x32.load(a, i + 96u64) ^ std.simd.u8x32.load(b, i + 96u64)
-        if std.simd.boolx32.bitmask(((d0 | d1) | (d2 | d3)) != zero32) != 0u32 {
+        let d0 = std.simd.u8x64.load(a, i) ^ std.simd.u8x64.load(b, i)
+        let d1 = std.simd.u8x64.load(a, i + 64u64) ^ std.simd.u8x64.load(b, i + 64u64)
+        if std.simd.boolx64.bitmask((d0 | d1) != zero64) != 0u64 {
             return 0i32
         }
         i += 128u64
     }
     while i + 64u64 <= n {
-        let d0 = std.simd.u8x32.load(a, i) ^ std.simd.u8x32.load(b, i)
-        let d1 = std.simd.u8x32.load(a, i + 32u64) ^ std.simd.u8x32.load(b, i + 32u64)
-        if std.simd.boolx32.bitmask((d0 | d1) != zero32) != 0u32 {
+        let d0 = std.simd.u8x64.load(a, i) ^ std.simd.u8x64.load(b, i)
+        if std.simd.boolx64.bitmask(d0 != zero64) != 0u64 {
             return 0i32
         }
         i += 64u64

@@ -84,7 +84,9 @@ pub fn native_rsx_clear_rgba8_rect_simd(
         r, g, b, a, r, g, b, a,
         r, g, b, a, r, g, b, a,
     ])
-    let fill32 = std.simd.u8x32.from_array([
+    let fill64 = std.simd.u8x64.from_array([
+        r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a,
+        r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a,
         r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a,
         r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a,
     ])
@@ -92,12 +94,18 @@ pub fn native_rsx_clear_rgba8_rect_simd(
     while y < rh64 {
         let row = (ry64 + y) * pitch + rx64 * 4u64
         let x: u64 = 0u64
+        while x + 64u64 <= rw64 {
+            let off = row + x * 4u64
+            std.simd.u8x64.store(fill64, mut dst, off)
+            std.simd.u8x64.store(fill64, mut dst, off + 64u64)
+            std.simd.u8x64.store(fill64, mut dst, off + 128u64)
+            std.simd.u8x64.store(fill64, mut dst, off + 192u64)
+            x += 64u64
+        }
         while x + 32u64 <= rw64 {
             let off = row + x * 4u64
-            std.simd.u8x32.store(fill32, mut dst, off)
-            std.simd.u8x32.store(fill32, mut dst, off + 32u64)
-            std.simd.u8x32.store(fill32, mut dst, off + 64u64)
-            std.simd.u8x32.store(fill32, mut dst, off + 96u64)
+            std.simd.u8x64.store(fill64, mut dst, off)
+            std.simd.u8x64.store(fill64, mut dst, off + 64u64)
             x += 32u64
         }
         while x + 16u64 <= rw64 {

@@ -365,12 +365,20 @@ pub fn native_rsx_fxaa_detect_edges_2d(
     let zero32 = std.simd.u8x32.splat(0u8)
     let ones32 = std.simd.u8x32.splat(1u8)
     let twos32 = std.simd.u8x32.splat(2u8)
+    let th64 = std.simd.u8x64.splat(min_contrast)
+    let zero64 = std.simd.u8x64.splat(0u8)
+    let ones64 = std.simd.u8x64.splat(1u8)
+    let twos64 = std.simd.u8x64.splat(2u8)
     let edges: u64 = 0u64
     let y: u32 = 0u32
     while y < height {
         let row = y.to_u64() * w
         if y == 0u32 || y == height - 1u32 {
             let xz: u64 = 0u64
+            while xz + 64u64 <= w {
+                std.simd.u8x64.store(zero64, mut out_edge_dir, row + xz)
+                xz += 64u64
+            }
             while xz + 32u64 <= w {
                 std.simd.u8x32.store(zero32, mut out_edge_dir, row + xz)
                 xz += 32u64
@@ -386,6 +394,52 @@ pub fn native_rsx_fxaa_detect_edges_2d(
         } else {
             out_edge_dir[row] = 0u8
             let x: u64 = 1u64
+            while x + 64u64 <= w - 1u64 {
+                let idx = row + x
+                let c = std.simd.u8x64.load(luma, idx)
+                let n = std.simd.u8x64.load(luma, idx - w)
+                let s = std.simd.u8x64.load(luma, idx + w)
+                let west = std.simd.u8x64.load(luma, idx - 1u64)
+                let east = std.simd.u8x64.load(luma, idx + 1u64)
+                let mx = std.simd.u8x64.max(
+                    std.simd.u8x64.max(
+                        std.simd.u8x64.max(c, n),
+                        std.simd.u8x64.max(s, west),
+                    ),
+                    east,
+                )
+                let mn = std.simd.u8x64.min(
+                    std.simd.u8x64.min(
+                        std.simd.u8x64.min(c, n),
+                        std.simd.u8x64.min(s, west),
+                    ),
+                    east,
+                )
+                let range = std.simd.u8x64.wrapping_sub(mx, mn)
+                let vgrad = std.simd.u8x64.wrapping_sub(
+                    std.simd.u8x64.max(n, s),
+                    std.simd.u8x64.min(n, s),
+                )
+                let hgrad = std.simd.u8x64.wrapping_sub(
+                    std.simd.u8x64.max(west, east),
+                    std.simd.u8x64.min(west, east),
+                )
+                let is_low = range < th64
+                let dirs = std.simd.u8x64.select(
+                    is_low,
+                    zero64,
+                    std.simd.u8x64.select(
+                        vgrad >= hgrad,
+                        ones64,
+                        twos64,
+                    ),
+                )
+                std.simd.u8x64.store(dirs, mut out_edge_dir, idx)
+                edges += std.u64.popcount(
+                    std.simd.boolx64.bitmask(dirs != zero64),
+                )
+                x += 64u64
+            }
             while x + 32u64 <= w - 1u64 {
                 let idx = row + x
                 let c = std.simd.u8x32.load(luma, idx)
@@ -567,6 +621,18 @@ pub fn native_rsx_fxaa_blend_2d_rgba8(
         let row_off = row * 4u64
         if y == 0u32 || y == height - 1u32 {
             let b: u64 = 0u64
+            while b + 128u64 <= row_bytes {
+                let v0 = std.simd.u8x64.load(src_rgba, row_off + b)
+                let v1 = std.simd.u8x64.load(src_rgba, row_off + b + 64u64)
+                std.simd.u8x64.store(v0, mut dst_rgba, row_off + b)
+                std.simd.u8x64.store(v1, mut dst_rgba, row_off + b + 64u64)
+                b += 128u64
+            }
+            while b + 64u64 <= row_bytes {
+                let v = std.simd.u8x64.load(src_rgba, row_off + b)
+                std.simd.u8x64.store(v, mut dst_rgba, row_off + b)
+                b += 64u64
+            }
             while b + 32u64 <= row_bytes {
                 let v = std.simd.u8x32.load(src_rgba, row_off + b)
                 std.simd.u8x32.store(v, mut dst_rgba, row_off + b)

@@ -49,15 +49,20 @@ pub fn native_vcb_mark_dirty_range(
 
     // Invalid range: all 16 words of every history entry become 0xFFFFFFFF.
     if rlo > rhi || rhi >= VCB_SLOTS {
+        let all_ones16 = std.simd.u32x16.splat(0xFFFFFFFFu32)
         let all_ones = std.simd.u32x8.splat(0xFFFFFFFFu32)
         let total_words = entries.to_u64() * VCB_WORDS.to_u64()
         let w: u64 = 0u64
-        while w + 32u64 <= total_words {
-            std.simd.u32x8.store_slice(all_ones, mut hist_masks, w)
-            std.simd.u32x8.store_slice(all_ones, mut hist_masks, w + 8u64)
-            std.simd.u32x8.store_slice(all_ones, mut hist_masks, w + 16u64)
-            std.simd.u32x8.store_slice(all_ones, mut hist_masks, w + 24u64)
-            w += 32u64
+        while w + 64u64 <= total_words {
+            std.simd.u32x16.store_slice(all_ones16, mut hist_masks, w)
+            std.simd.u32x16.store_slice(all_ones16, mut hist_masks, w + 16u64)
+            std.simd.u32x16.store_slice(all_ones16, mut hist_masks, w + 32u64)
+            std.simd.u32x16.store_slice(all_ones16, mut hist_masks, w + 48u64)
+            w += 64u64
+        }
+        while w + 16u64 <= total_words {
+            std.simd.u32x16.store_slice(all_ones16, mut hist_masks, w)
+            w += 16u64
         }
         while w + 8u64 <= total_words {
             std.simd.u32x8.store_slice(all_ones, mut hist_masks, w)
@@ -154,12 +159,9 @@ pub fn native_vcb_diff_and_copy_masked(
     let full_words = slot_limit >> 5u32
     let wi: u32 = 0u32
     while wi + 16u32 <= full_words {
-        let d0 = std.simd.u32x8.load_slice(dirty_mask16, wi.to_u64())
-        let u0 = std.simd.u32x8.load_slice(used_mask16, wi.to_u64())
-        let d1 = std.simd.u32x8.load_slice(dirty_mask16, wi.to_u64() + 8u64)
-        let u1 = std.simd.u32x8.load_slice(used_mask16, wi.to_u64() + 8u64)
-        std.simd.u32x8.store_slice(d0 & u0, mut active, wi.to_u64())
-        std.simd.u32x8.store_slice(d1 & u1, mut active, wi.to_u64() + 8u64)
+        let v16 = std.simd.u32x16.load_slice(dirty_mask16, wi.to_u64()) &
+            std.simd.u32x16.load_slice(used_mask16, wi.to_u64())
+        std.simd.u32x16.store_slice(v16, mut active, wi.to_u64())
         wi += 16u32
     }
     while wi + 8u32 <= full_words {
@@ -360,70 +362,42 @@ pub fn native_vcb_copy_used_consts(
         let s = run_start
         while s + 32u32 <= run_end {
             let off = s.to_u64() << 4u64
-            let v0 = std.simd.u32x8.load(src, off)
-            let v1 = std.simd.u32x8.load(src, off + 32u64)
-            let v2 = std.simd.u32x8.load(src, off + 64u64)
-            let v3 = std.simd.u32x8.load(src, off + 96u64)
-            let v4 = std.simd.u32x8.load(src, off + 128u64)
-            let v5 = std.simd.u32x8.load(src, off + 160u64)
-            let v6 = std.simd.u32x8.load(src, off + 192u64)
-            let v7 = std.simd.u32x8.load(src, off + 224u64)
-            let v8 = std.simd.u32x8.load(src, off + 256u64)
-            let v9 = std.simd.u32x8.load(src, off + 288u64)
-            let v10 = std.simd.u32x8.load(src, off + 320u64)
-            let v11 = std.simd.u32x8.load(src, off + 352u64)
-            let v12 = std.simd.u32x8.load(src, off + 384u64)
-            let v13 = std.simd.u32x8.load(src, off + 416u64)
-            let v14 = std.simd.u32x8.load(src, off + 448u64)
-            let v15 = std.simd.u32x8.load(src, off + 480u64)
-            std.simd.u32x8.store(v0, mut dst, off)
-            std.simd.u32x8.store(v1, mut dst, off + 32u64)
-            std.simd.u32x8.store(v2, mut dst, off + 64u64)
-            std.simd.u32x8.store(v3, mut dst, off + 96u64)
-            std.simd.u32x8.store(v4, mut dst, off + 128u64)
-            std.simd.u32x8.store(v5, mut dst, off + 160u64)
-            std.simd.u32x8.store(v6, mut dst, off + 192u64)
-            std.simd.u32x8.store(v7, mut dst, off + 224u64)
-            std.simd.u32x8.store(v8, mut dst, off + 256u64)
-            std.simd.u32x8.store(v9, mut dst, off + 288u64)
-            std.simd.u32x8.store(v10, mut dst, off + 320u64)
-            std.simd.u32x8.store(v11, mut dst, off + 352u64)
-            std.simd.u32x8.store(v12, mut dst, off + 384u64)
-            std.simd.u32x8.store(v13, mut dst, off + 416u64)
-            std.simd.u32x8.store(v14, mut dst, off + 448u64)
-            std.simd.u32x8.store(v15, mut dst, off + 480u64)
+            let v0 = std.simd.u32x16.load(src, off)
+            let v1 = std.simd.u32x16.load(src, off + 64u64)
+            let v2 = std.simd.u32x16.load(src, off + 128u64)
+            let v3 = std.simd.u32x16.load(src, off + 192u64)
+            let v4 = std.simd.u32x16.load(src, off + 256u64)
+            let v5 = std.simd.u32x16.load(src, off + 320u64)
+            let v6 = std.simd.u32x16.load(src, off + 384u64)
+            let v7 = std.simd.u32x16.load(src, off + 448u64)
+            std.simd.u32x16.store(v0, mut dst, off)
+            std.simd.u32x16.store(v1, mut dst, off + 64u64)
+            std.simd.u32x16.store(v2, mut dst, off + 128u64)
+            std.simd.u32x16.store(v3, mut dst, off + 192u64)
+            std.simd.u32x16.store(v4, mut dst, off + 256u64)
+            std.simd.u32x16.store(v5, mut dst, off + 320u64)
+            std.simd.u32x16.store(v6, mut dst, off + 384u64)
+            std.simd.u32x16.store(v7, mut dst, off + 448u64)
             s += 32u32
         }
         while s + 16u32 <= run_end {
             let off = s.to_u64() << 4u64
-            let v0 = std.simd.u32x8.load(src, off)
-            let v1 = std.simd.u32x8.load(src, off + 32u64)
-            let v2 = std.simd.u32x8.load(src, off + 64u64)
-            let v3 = std.simd.u32x8.load(src, off + 96u64)
-            let v4 = std.simd.u32x8.load(src, off + 128u64)
-            let v5 = std.simd.u32x8.load(src, off + 160u64)
-            let v6 = std.simd.u32x8.load(src, off + 192u64)
-            let v7 = std.simd.u32x8.load(src, off + 224u64)
-            std.simd.u32x8.store(v0, mut dst, off)
-            std.simd.u32x8.store(v1, mut dst, off + 32u64)
-            std.simd.u32x8.store(v2, mut dst, off + 64u64)
-            std.simd.u32x8.store(v3, mut dst, off + 96u64)
-            std.simd.u32x8.store(v4, mut dst, off + 128u64)
-            std.simd.u32x8.store(v5, mut dst, off + 160u64)
-            std.simd.u32x8.store(v6, mut dst, off + 192u64)
-            std.simd.u32x8.store(v7, mut dst, off + 224u64)
+            let v0 = std.simd.u32x16.load(src, off)
+            let v1 = std.simd.u32x16.load(src, off + 64u64)
+            let v2 = std.simd.u32x16.load(src, off + 128u64)
+            let v3 = std.simd.u32x16.load(src, off + 192u64)
+            std.simd.u32x16.store(v0, mut dst, off)
+            std.simd.u32x16.store(v1, mut dst, off + 64u64)
+            std.simd.u32x16.store(v2, mut dst, off + 128u64)
+            std.simd.u32x16.store(v3, mut dst, off + 192u64)
             s += 16u32
         }
         while s + 8u32 <= run_end {
             let off = s.to_u64() << 4u64
-            let v0 = std.simd.u32x8.load(src, off)
-            let v1 = std.simd.u32x8.load(src, off + 32u64)
-            let v2 = std.simd.u32x8.load(src, off + 64u64)
-            let v3 = std.simd.u32x8.load(src, off + 96u64)
-            std.simd.u32x8.store(v0, mut dst, off)
-            std.simd.u32x8.store(v1, mut dst, off + 32u64)
-            std.simd.u32x8.store(v2, mut dst, off + 64u64)
-            std.simd.u32x8.store(v3, mut dst, off + 96u64)
+            let v0 = std.simd.u32x16.load(src, off)
+            let v1 = std.simd.u32x16.load(src, off + 64u64)
+            std.simd.u32x16.store(v0, mut dst, off)
+            std.simd.u32x16.store(v1, mut dst, off + 64u64)
             s += 8u32
         }
         while s + 2u32 <= run_end {

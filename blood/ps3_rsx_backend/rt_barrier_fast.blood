@@ -78,10 +78,19 @@ pub fn native_rsx_plan_barriers_batch(
     }
 
     // Pass 1: validate every requested resource id before mutating state.
-    // Fold 8 ids at a time into a running maximum (all ids must be < res_cap).
+    // Fold 16/8/4 ids at a time into a running maximum (all ids must be < res_cap).
+    let max_ids16 = std.simd.u32x16.splat(0u32)
     let max_ids8 = std.simd.u32x8.splat(0u32)
     let max_ids = std.simd.u32x4.splat(0u32)
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let ids = std.simd.u32x16.load_slice(req_res_ids, i)
+        max_ids16 = std.simd.u32x16.max(max_ids16, ids)
+        i += 16u64
+    }
+    if std.simd.u32x16.reduce_max(max_ids16).to_u64() >= cap {
+        return -1i32
+    }
     while i + 8u64 <= n {
         let ids = std.simd.u32x8.load_slice(req_res_ids, i)
         max_ids8 = std.simd.u32x8.max(max_ids8, ids)
@@ -119,11 +128,22 @@ pub fn native_rsx_plan_barriers_batch(
             let new_state = req_states[r]
             let before = cur_states[rid]
             // Resolve the state produced by earlier requests to this resource.
-            // Scan backward eight ids at a time with portable u32x8 equality.
+            // Scan backward sixteen/ eight ids at a time with portable SIMD equality.
             let rid32 = rid.to_u32()
+            let rid_v16 = std.simd.u32x16.splat(rid32)
             let rid_v8 = std.simd.u32x8.splat(rid32)
             let k: u64 = r
             let scanning = true
+            while scanning && k >= 16u64 {
+                k -= 16u64
+                let ids = std.simd.u32x16.load_slice(req_res_ids, k)
+                let hits = std.simd.boolx16.bitmask(ids == rid_v16)
+                if hits != 0u32 {
+                    let lane = (31u32 - std.u32.leading_zeros(hits)).to_u64()
+                    before = req_states[k + lane]
+                    scanning = false
+                }
+            }
             while scanning && k >= 8u64 {
                 k -= 8u64
                 let ids = std.simd.u32x8.load_slice(req_res_ids, k)
@@ -216,6 +236,19 @@ pub fn native_rsx_detect_rt_tex_hazards(
 
     let hazards: u32 = 0u32
     let t: u64 = 0u64
+    if tex_n >= 16u64 {
+        let tv16 = std.simd.u32x16.load_slice(tex_offsets16, 0u64)
+        let match_mask16: u32 = 0u32
+        let r16: u64 = 0u64
+        while r16 < rt_n {
+            let rv16 = std.simd.u32x16.splat(rt_offsets4[r16])
+            match_mask16 = match_mask16 |
+                std.simd.boolx16.bitmask(tv16 == rv16)
+            r16 += 1u64
+        }
+        hazards = match_mask16 & active
+        t = 16u64
+    }
     while t + 8u64 <= tex_n {
         let tv = std.simd.u32x8.load_slice(tex_offsets16, t)
         let match_mask: u32 = 0u32

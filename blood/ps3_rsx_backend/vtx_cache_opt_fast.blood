@@ -310,6 +310,18 @@ pub fn native_rsx_apply_vertex_remap_bytes(
             let src_base = old * stride
             let dst_base = r.to_u64() * stride
             let off: u64 = 0u64
+            while off + 128u64 <= stride {
+                let b0 = std.simd.u8x64.load(src_vtx, src_base + off)
+                let b1 = std.simd.u8x64.load(src_vtx, src_base + off + 64u64)
+                std.simd.u8x64.store(b0, mut dst_vtx, dst_base + off)
+                std.simd.u8x64.store(b1, mut dst_vtx, dst_base + off + 64u64)
+                off += 128u64
+            }
+            while off + 64u64 <= stride {
+                let block = std.simd.u8x64.load(src_vtx, src_base + off)
+                std.simd.u8x64.store(block, mut dst_vtx, dst_base + off)
+                off += 64u64
+            }
             while off + 32u64 <= stride {
                 let block = std.simd.u8x32.load(src_vtx, src_base + off)
                 std.simd.u8x32.store(block, mut dst_vtx, dst_base + off)

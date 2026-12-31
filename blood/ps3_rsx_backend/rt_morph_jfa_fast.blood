@@ -228,7 +228,37 @@ pub fn native_rsx_morph_erode_3x3_u8(
             src, row, row_m, row_p, 0u64, 0u64, xp0,
         )
         let x: u64 = 1u64
-        // Interior: 32 output bytes at a time with 9 aligned u8x32 taps.
+        // Interior: 64 output bytes at a time with 9 aligned u8x64 taps.
+        while x + 64u64 < w64 {
+            let top = std.simd.u8x64.min(
+                std.simd.u8x64.min(
+                    std.simd.u8x64.load(src, row_m + x - 1u64),
+                    std.simd.u8x64.load(src, row_m + x),
+                ),
+                std.simd.u8x64.load(src, row_m + x + 1u64),
+            )
+            let mid = std.simd.u8x64.min(
+                std.simd.u8x64.min(
+                    std.simd.u8x64.load(src, row + x - 1u64),
+                    std.simd.u8x64.load(src, row + x),
+                ),
+                std.simd.u8x64.load(src, row + x + 1u64),
+            )
+            let bot = std.simd.u8x64.min(
+                std.simd.u8x64.min(
+                    std.simd.u8x64.load(src, row_p + x - 1u64),
+                    std.simd.u8x64.load(src, row_p + x),
+                ),
+                std.simd.u8x64.load(src, row_p + x + 1u64),
+            )
+            let res = std.simd.u8x64.min(
+                std.simd.u8x64.min(top, mid),
+                bot,
+            )
+            std.simd.u8x64.store(res, mut dst, row + x)
+            x += 64u64
+        }
+        // Remaining interior: 32 output bytes with 9 aligned u8x32 taps.
         while x + 32u64 < w64 {
             let top = std.simd.u8x32.min(
                 std.simd.u8x32.min(
@@ -341,7 +371,37 @@ pub fn native_rsx_morph_dilate_3x3_u8(
             src, row, row_m, row_p, 0u64, 0u64, xp0,
         )
         let x: u64 = 1u64
-        // Interior: 32 output bytes at a time with 9 aligned u8x32 taps.
+        // Interior: 64 output bytes at a time with 9 aligned u8x64 taps.
+        while x + 64u64 < w64 {
+            let top = std.simd.u8x64.max(
+                std.simd.u8x64.max(
+                    std.simd.u8x64.load(src, row_m + x - 1u64),
+                    std.simd.u8x64.load(src, row_m + x),
+                ),
+                std.simd.u8x64.load(src, row_m + x + 1u64),
+            )
+            let mid = std.simd.u8x64.max(
+                std.simd.u8x64.max(
+                    std.simd.u8x64.load(src, row + x - 1u64),
+                    std.simd.u8x64.load(src, row + x),
+                ),
+                std.simd.u8x64.load(src, row + x + 1u64),
+            )
+            let bot = std.simd.u8x64.max(
+                std.simd.u8x64.max(
+                    std.simd.u8x64.load(src, row_p + x - 1u64),
+                    std.simd.u8x64.load(src, row_p + x),
+                ),
+                std.simd.u8x64.load(src, row_p + x + 1u64),
+            )
+            let res = std.simd.u8x64.max(
+                std.simd.u8x64.max(top, mid),
+                bot,
+            )
+            std.simd.u8x64.store(res, mut dst, row + x)
+            x += 64u64
+        }
+        // Remaining interior: 32 output bytes with 9 aligned u8x32 taps.
         while x + 32u64 < w64 {
             let top = std.simd.u8x32.max(
                 std.simd.u8x32.max(

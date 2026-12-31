@@ -382,6 +382,22 @@ pub fn native_rsx_deinterleave_vtx_attrib(
     let i: u64 = 0u64
     if stride == ab && off == 0u64 {
         // Tight source and destination: bulk copy with wide unaligned moves.
+        while i + 256u64 <= total {
+            let v0 = std.simd.u8x64.load(src, i)
+            let v1 = std.simd.u8x64.load(src, i + 64u64)
+            let v2 = std.simd.u8x64.load(src, i + 128u64)
+            let v3 = std.simd.u8x64.load(src, i + 192u64)
+            std.simd.u8x64.store(v0, mut dst, i)
+            std.simd.u8x64.store(v1, mut dst, i + 64u64)
+            std.simd.u8x64.store(v2, mut dst, i + 128u64)
+            std.simd.u8x64.store(v3, mut dst, i + 192u64)
+            i += 256u64
+        }
+        while i + 64u64 <= total {
+            let v = std.simd.u8x64.load(src, i)
+            std.simd.u8x64.store(v, mut dst, i)
+            i += 64u64
+        }
         while i + 32u64 <= total {
             let v = std.simd.u8x32.load(src, i)
             std.simd.u8x32.store(v, mut dst, i)

@@ -1011,11 +1011,76 @@ pub fn native_rsx_chromatic_aberration_row_rgba8(
         false, false, true, false,
         false, false, true, false,
     ])
+    let pat64_c = std.simd.u8x64.from_array([
+        0u8, 1u8, 0u8, 3u8, 4u8, 5u8, 4u8, 7u8,
+        8u8, 9u8, 8u8, 11u8, 12u8, 13u8, 12u8, 15u8,
+        0u8, 1u8, 0u8, 3u8, 4u8, 5u8, 4u8, 7u8,
+        8u8, 9u8, 8u8, 11u8, 12u8, 13u8, 12u8, 15u8,
+        0u8, 1u8, 0u8, 3u8, 4u8, 5u8, 4u8, 7u8,
+        8u8, 9u8, 8u8, 11u8, 12u8, 13u8, 12u8, 15u8,
+        0u8, 1u8, 0u8, 3u8, 4u8, 5u8, 4u8, 7u8,
+        8u8, 9u8, 8u8, 11u8, 12u8, 13u8, 12u8, 15u8,
+    ])
+    let pat64_r = std.simd.u8x64.from_array([
+        0u8, 0u8, 0u8, 0u8, 4u8, 4u8, 4u8, 4u8,
+        8u8, 8u8, 8u8, 8u8, 12u8, 12u8, 12u8, 12u8,
+        0u8, 0u8, 0u8, 0u8, 4u8, 4u8, 4u8, 4u8,
+        8u8, 8u8, 8u8, 8u8, 12u8, 12u8, 12u8, 12u8,
+        0u8, 0u8, 0u8, 0u8, 4u8, 4u8, 4u8, 4u8,
+        8u8, 8u8, 8u8, 8u8, 12u8, 12u8, 12u8, 12u8,
+        0u8, 0u8, 0u8, 0u8, 4u8, 4u8, 4u8, 4u8,
+        8u8, 8u8, 8u8, 8u8, 12u8, 12u8, 12u8, 12u8,
+    ])
+    let pat64_b = std.simd.u8x64.from_array([
+        2u8, 2u8, 2u8, 2u8, 6u8, 6u8, 6u8, 6u8,
+        10u8, 10u8, 10u8, 10u8, 14u8, 14u8, 14u8, 14u8,
+        2u8, 2u8, 2u8, 2u8, 6u8, 6u8, 6u8, 6u8,
+        10u8, 10u8, 10u8, 10u8, 14u8, 14u8, 14u8, 14u8,
+        2u8, 2u8, 2u8, 2u8, 6u8, 6u8, 6u8, 6u8,
+        10u8, 10u8, 10u8, 10u8, 14u8, 14u8, 14u8, 14u8,
+        2u8, 2u8, 2u8, 2u8, 6u8, 6u8, 6u8, 6u8,
+        10u8, 10u8, 10u8, 10u8, 14u8, 14u8, 14u8, 14u8,
+    ])
+    let mask_r64 = std.simd.boolx64.from_array([
+        true, false, false, false, true, false, false, false,
+        true, false, false, false, true, false, false, false,
+        true, false, false, false, true, false, false, false,
+        true, false, false, false, true, false, false, false,
+        true, false, false, false, true, false, false, false,
+        true, false, false, false, true, false, false, false,
+        true, false, false, false, true, false, false, false,
+        true, false, false, false, true, false, false, false,
+    ])
+    let mask_b64 = std.simd.boolx64.from_array([
+        false, false, true, false, false, false, true, false,
+        false, false, true, false, false, false, true, false,
+        false, false, true, false, false, false, true, false,
+        false, false, true, false, false, false, true, false,
+        false, false, true, false, false, false, true, false,
+        false, false, true, false, false, false, true, false,
+        false, false, true, false, false, false, true, false,
+        false, false, true, false, false, false, true, false,
+    ])
 
     let x: u64 = 0u64
     while x < start {
         bloom_k_chroma_pixel(src_row, x, max_x, shift, mut dst_row)
         x += 1u64
+    }
+    while x + 16u64 <= end {
+        let out_off = x * 4u64
+        let roff = (x.to_i64() + shift).to_u64() * 4u64
+        let boff = (x.to_i64() - shift).to_u64() * 4u64
+        let c = std.simd.u8x64.load(src_row, out_off)
+        let rv = std.simd.u8x64.load(src_row, roff)
+        let bv = std.simd.u8x64.load(src_row, boff)
+        let csw = std.simd.u8x64.swizzle(c, pat64_c)
+        let rsw = std.simd.u8x64.swizzle(rv, pat64_r)
+        let bsw = std.simd.u8x64.swizzle(bv, pat64_b)
+        let with_r = std.simd.u8x64.select(mask_r64, rsw, csw)
+        let out = std.simd.u8x64.select(mask_b64, bsw, with_r)
+        std.simd.u8x64.store(out, mut dst_row, out_off)
+        x += 16u64
     }
     while x + 8u64 <= end {
         let out_off = x * 4u64

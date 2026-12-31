@@ -323,6 +323,7 @@ static volatile int s_tr_need_clear = 0;
 
 /* In-game Save/Load slot picker & HUD toast state (protected by s_cs). */
 #define UIOV_SD_MAX 64
+typedef struct { float x0, y0, x1, y1; } BtnRect;
 static struct {
     int active;
     int is_save;
@@ -619,7 +620,7 @@ static int wrap(const char* msg, float size, float maxw, int st[12], int ln[12])
     return n;
 }
 
-typedef struct { float x0, y0, x1, y1; } BtnRect;
+/* BtnRect declared above */
 static BtnRect s_br[2];          /* last drawn button rects (mouse hit test), render thread only */
 static int s_nb;
 
@@ -1442,7 +1443,8 @@ static void toast_build(ULONGLONG now)
     rgba(bg, 0.05f, 0.08f, 0.13f, 0.86f * alpha);
     rgba(bd, 0.28f, 0.72f, 1.0f, 0.85f * alpha);
     rgba(fg, 0.94f, 0.97f, 1.0f, alpha);
-    rect(x0, y0, x0 + bw, y0 + bh, bg, bd, 1.5f);
+    rect(x0 - 1.5f, y0 - 1.5f, x0 + bw + 1.5f, y0 + bh + 1.5f, bd, bd, 0);
+    rect(x0, y0, x0 + bw, y0 + bh, bg, bg, 0);
     text_draw(msg, len, x0 + 22.0f, y0 + bh * 0.5f - sz * 0.60f, sz, fg);
 }
 
@@ -1525,7 +1527,8 @@ static void build_savedata_picker(int is_save, int count, int sel, int scroll,
     rgba(row_sel, 0.14f, 0.34f, 0.54f, 0.92f * alpha);
     rgba(row_bd, 0.44f, 0.84f, 1.0f, 0.95f * alpha);
 
-    rect(px, py, px + pw, py + ph, bg, bd, 2.0f);
+    rect(px - 2.0f, py - 2.0f, px + pw + 2.0f, py + ph + 2.0f, bd, bd, 0);
+    rect(px, py, px + pw, py + ph, bg, bg, 0);
     const char* heading = is_save ? "SAVE GAME" : "LOAD GAME";
     text_draw(heading, (int)strlen(heading), px + 26.0f, py + 24.0f, 26.0f, hdr);
     const char* subh = is_save ? "Select a slot to save or create a new save" : "Select a saved game to load";
@@ -1537,7 +1540,8 @@ static void build_savedata_picker(int is_save, int count, int sel, int scroll,
         const int idx = scroll + i;
         const int is_cur = (idx == sel);
         const float rx0 = px + 22.0f, rx1 = px + pw - 22.0f;
-        rect(rx0, ry, rx1, ry + row_h, is_cur ? row_sel : row_bg, is_cur ? row_bd : row_bg, is_cur ? 1.8f : 0.0f);
+        if (is_cur) rect(rx0 - 1.5f, ry - 1.5f, rx1 + 1.5f, ry + row_h + 1.5f, row_bd, row_bd, 0);
+        rect(rx0, ry, rx1, ry + row_h, is_cur ? row_sel : row_bg, is_cur ? row_sel : row_bg, 0);
         out_br[nb].x0 = rx0; out_br[nb].y0 = ry; out_br[nb].x1 = rx1; out_br[nb].y1 = ry + row_h;
         nb++;
 

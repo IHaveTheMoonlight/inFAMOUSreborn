@@ -108,6 +108,12 @@ static PPU_MEM_NOINLINE void k2c_trace_close(CellKey2CharHandle handle)
     printf("[cellKey2char] Close(handle=%u)\n", handle);
 }
 
+static PPU_MEM_NOINLINE s32 k2c_arg_error(int handle_ok)
+{
+    return (s32)(handle_ok ? CELL_K2C_ERROR_INVALID_PARAMETER
+                           : CELL_K2C_ERROR_INVALID_HANDLE);
+}
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
@@ -147,12 +153,10 @@ s32 cellKey2CharKeyCodeToChar(CellKey2CharHandle handle,
                                u32 mkey, u32 led, u16 rawcode,
                                u16* charCode, u32* charNum)
 {
-    if (PPU_MEM_UNLIKELY(handle >= MAX_K2C_HANDLES ||
-                         !s_contexts[handle].in_use ||
-                         !charCode || !charNum))
-        return (s32)((handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
-                     ? CELL_K2C_ERROR_INVALID_HANDLE
-                     : CELL_K2C_ERROR_INVALID_PARAMETER);
+    const int handle_ok = handle < MAX_K2C_HANDLES &&
+                          s_contexts[handle].in_use;
+    if (PPU_MEM_UNLIKELY(!handle_ok || !charCode || !charNum))
+        return k2c_arg_error(handle_ok);
 
     const u32 idx = (u32)rawcode - HID_KEY_A;
     if (PPU_MEM_UNLIKELY(idx > (HID_KEY_SLASH - HID_KEY_A))) {
@@ -178,11 +182,10 @@ s32 cellKey2CharSetMode(CellKey2CharHandle handle, s32 mode)
 
 s32 cellKey2CharGetMode(CellKey2CharHandle handle, s32* mode)
 {
-    if (PPU_MEM_UNLIKELY(handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use))
-        return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
-
-    if (PPU_MEM_UNLIKELY(!mode))
-        return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
+    const int handle_ok = handle < MAX_K2C_HANDLES &&
+                          s_contexts[handle].in_use;
+    if (PPU_MEM_UNLIKELY(!handle_ok || !mode))
+        return k2c_arg_error(handle_ok);
 
     vm_write32((u32)(uintptr_t)mode, (u32)s_contexts[handle].mode);
     return CELL_OK;

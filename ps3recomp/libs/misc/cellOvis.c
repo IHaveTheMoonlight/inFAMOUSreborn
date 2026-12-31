@@ -26,6 +26,12 @@ static PPU_MEM_NOINLINE void ovis_trace_term(void)
     puts("[cellOvis] Term()");
 }
 
+static PPU_MEM_NOINLINE s32 ovis_arg_error(int initialized)
+{
+    return (s32)(initialized ? CELL_OVIS_ERROR_INVALID_ARGUMENT
+                             : CELL_OVIS_ERROR_NOT_INITIALIZED);
+}
+
 /* API */
 
 s32 cellOvisInit(void)
@@ -49,8 +55,7 @@ s32 cellOvisGetOverlayTableSize(const char* filePath, u32* tableSize)
 {
     (void)filePath;
     if (PPU_MEM_UNLIKELY(!s_ovis.initialized | !tableSize))
-        return (s32)(!s_ovis.initialized ? CELL_OVIS_ERROR_NOT_INITIALIZED
-                                         : CELL_OVIS_ERROR_INVALID_ARGUMENT);
+        return ovis_arg_error(s_ovis.initialized);
     vm_write32((u32)(uintptr_t)tableSize, (u32)0);
     return CELL_OK;
 }
@@ -59,8 +64,7 @@ s32 cellOvisCreateOverlay(const void* table, u32 tableSize, CellOvisHandle* hand
 {
     (void)table; (void)tableSize;
     if (PPU_MEM_UNLIKELY(!s_ovis.initialized | !handle))
-        return (s32)(!s_ovis.initialized ? CELL_OVIS_ERROR_NOT_INITIALIZED
-                                         : CELL_OVIS_ERROR_INVALID_ARGUMENT);
+        return ovis_arg_error(s_ovis.initialized);
     vm_write32((u32)(uintptr_t)handle, (u32)s_ovis.next_handle++);
     return CELL_OK;
 }

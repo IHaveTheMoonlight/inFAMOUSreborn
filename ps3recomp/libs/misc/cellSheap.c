@@ -120,23 +120,11 @@ void* cellSheapAllocate(CellSheapHandle handle, u32 size)
     return ptr;
 }
 
-s32 cellSheapFree(CellSheapHandle handle, void* ptr)
+/* Out-of-order frees are rare; keep the binary search, memmove and their
+ * register/stack setup out of the LIFO fast path. */
+static PPU_MEM_NOINLINE s32 sheap_free_slow(SheapState* h, uintptr_t* blocks,
+                                            u32 count, uintptr_t target)
 {
-    if (PPU_MEM_UNLIKELY(handle >= CELL_SHEAP_MAX || !s_heaps[handle].in_use ||
-                         !ptr))
-        return (s32)CELL_SHEAP_ERROR_INVAL;
-
-    SheapState* h = &s_heaps[handle];
-    uintptr_t* const blocks = s_blockPtrs[handle];
-    const u32 count = h->blockCount;
-    const uintptr_t target = (uintptr_t)ptr;
-
-    /* LIFO free is the common case: last table entry, no shifting needed. */
-    if (count > 0 && blocks[count - 1u] == target) {
-        h->blockCount = count - 1u;
-        return CELL_OK;
-    }
-
     u32 lo = 0;
     u32 hi = count;
 
@@ -159,6 +147,25 @@ s32 cellSheapFree(CellSheapHandle handle, void* ptr)
         return CELL_OK;
     }
     return (s32)CELL_SHEAP_ERROR_INVAL;
+}
+
+s32 cellSheapFree(CellSheapHandle handle, void* ptr)
+{
+    if (PPU_MEM_UNLIKELY(handle >= CELL_SHEAP_MAX || !s_heaps[handle].in_use ||
+                         !ptr))
+        return (s32)CELL_SHEAP_ERROR_INVAL;
+
+    SheapState* const h = &s_heaps[handle];
+    uintptr_t* const blocks = s_blockPtrs[handle];
+    const u32 count = h->blockCount;
+    const uintptr_t target = (uintptr_t)ptr;
+
+    /* LIFO free is the common case: last table entry, no shifting needed. */
+    if (count > 0 && blocks[count - 1u] == target) {
+        h->blockCount = count - 1u;
+        return CELL_OK;
+    }
+    return sheap_free_slow(h, blocks, count, target);
 }
 
 static inline s32 sheap_query_max_impl(CellSheapHandle handle, u32* maxFree)

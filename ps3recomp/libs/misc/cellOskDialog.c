@@ -13,6 +13,14 @@
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
 #include "../guest_struct.h"   /* GUEST_EA, vm_read/vm_write: guest EA -> host */
 
+#if defined(__GNUC__) || defined(__clang__)
+#define OSK_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define OSK_NOINLINE __declspec(noinline)
+#else
+#define OSK_NOINLINE
+#endif
+
 /* ---------------------------------------------------------------------------
  * Internal state
  * -----------------------------------------------------------------------*/
@@ -176,25 +184,12 @@ static PPU_MEM_NOINLINE void osk_trace_default_response(const char* response)
     printf("[cellOskDialog] Returning default response: \"%s\"\n", response);
 }
 
-/* Bulk-store big-endian UTF-16 while preserving WWATCH and SPU coherency. */
-static void osk_store_guest_utf16(u32 ea, const CellOskDialogChar* src, u32 count)
+/* Swap bytes within each 16-bit lane, four units per 64-bit store. */
+static PPU_FORCEINLINE void osk_put_guest_utf16(u8* dst,
+                                                const CellOskDialogChar* src,
+                                                u32 count)
 {
-    const size_t nbytes = (size_t)count * sizeof(CellOskDialogChar);
-    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
-                         (u64)ea + (u64)nbytes > g_ww_lo)) {
-        for (u32 i = 0; i < count; i++)
-            PS3_WW_CHECK(ea + i * 2u, src[i], 2);
-    }
-
-    u32 first_hit = 0;
-    const int reserved = PPU_MEM_UNLIKELY(
-        vm_block_first_reserved(ea, nbytes, &first_hit));
-    if (reserved)
-        spu_lockline_lock();
-
-    u8* const dst = vm_ptr8(ea);
     u32 i = 0;
-    /* Swap bytes within each 16-bit lane, four units per 64-bit store. */
     for (; i + 4u <= count; i += 4u) {
         uint64_t raw;
         memcpy(&raw, src + i, sizeof(raw));
@@ -206,11 +201,43 @@ static void osk_store_guest_utf16(u32 ea, const CellOskDialogChar* src, u32 coun
         const u16 be = ps3_bswap16(src[i]);
         memcpy(dst + (size_t)i * 2u, &be, sizeof(be));
     }
+}
 
-    if (reserved) {
-        vm_block_notify_from(first_hit, ea, nbytes);
-        spu_lockline_unlock();
+static PPU_MEM_NOINLINE void osk_store_guest_utf16_watch(
+    u32 ea, const CellOskDialogChar* src, u32 count)
+{
+    for (u32 i = 0; i < count; i++)
+        PS3_WW_CHECK(ea + i * 2u, src[i], 2);
+}
+
+static PPU_MEM_NOINLINE void osk_store_guest_utf16_reserved(
+    u32 ea, const CellOskDialogChar* src, u32 count, uint32_t first_hit)
+{
+    spu_lockline_lock();
+    osk_put_guest_utf16(vm_ptr8(ea), src, count);
+    vm_block_notify_from(first_hit, ea,
+                         (size_t)count * sizeof(CellOskDialogChar));
+    spu_lockline_unlock();
+}
+
+/* Bulk-store big-endian UTF-16 while preserving WWATCH and SPU coherency. */
+static OSK_NOINLINE void osk_store_guest_utf16(u32 ea,
+                                               const CellOskDialogChar* src,
+                                               u32 count)
+{
+    const size_t nbytes = (size_t)count * sizeof(CellOskDialogChar);
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
+                         (u64)ea + (u64)nbytes > g_ww_lo)) {
+        osk_store_guest_utf16_watch(ea, src, count);
     }
+
+    u32 first_hit = 0;
+    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, nbytes, &first_hit))) {
+        osk_store_guest_utf16_reserved(ea, src, count, first_hit);
+        return;
+    }
+
+    osk_put_guest_utf16(vm_ptr8(ea), src, count);
 }
 
 /* Push the stored UTF-16 result into the guest callback struct. */
@@ -232,11 +259,8 @@ void cellOskDialogSetDefaultResponse(const char* text)
     if (!text)
         return;
     const char* src = GUEST_PTR(text, const char*);
-    u32 i = 0;
-    for (; i < CELL_OSK_MAX_TEXT_LENGTH && src[i] != '\0'; i++)
-        s_default_response[i] = src[i];
-    memset(s_default_response + i, 0,
-           (size_t)(CELL_OSK_MAX_TEXT_LENGTH + 1u - i));
+    strncpy(s_default_response, src, CELL_OSK_MAX_TEXT_LENGTH);
+    s_default_response[CELL_OSK_MAX_TEXT_LENGTH] = '\0';
 }
 
 /* ---------------------------------------------------------------------------

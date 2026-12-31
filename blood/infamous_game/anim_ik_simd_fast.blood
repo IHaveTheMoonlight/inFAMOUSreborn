@@ -25,12 +25,14 @@ namespace infamous_game
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn anik_finite3(x: f32, y: f32, z: f32) -> bool {
     std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn anik_fk_mul_col(
     w0: simd<f32, 4>,
     w1: simd<f32, 4>,
@@ -194,6 +196,42 @@ pub fn native_game_skeleton_fk_world_mats(
 
     // Pre-validate every parent link before touching the output buffer.
     let i: u64 = 0u64
+    let neg1_8 = std.simd.i32x8.splat(-1i32)
+    let zero_8 = std.simd.i32x8.splat(0i32)
+    while i + 8u64 <= n {
+        let pv = std.simd.i32x8.load_slice(parent_idx, i)
+        let iv = std.simd.i32x8.from_array([
+            i.to_i32(),
+            (i + 1u64).to_i32(),
+            (i + 2u64).to_i32(),
+            (i + 3u64).to_i32(),
+            (i + 4u64).to_i32(),
+            (i + 5u64).to_i32(),
+            (i + 6u64).to_i32(),
+            (i + 7u64).to_i32(),
+        ])
+        let ok = (pv == neg1_8) | ((pv >= zero_8) & (pv < iv))
+        if !std.simd.boolx8.all(ok) {
+            return -1i32
+        }
+        i += 8u64
+    }
+    let neg1_4 = std.simd.i32x4.splat(-1i32)
+    let zero_4 = std.simd.i32x4.splat(0i32)
+    while i + 4u64 <= n {
+        let pv = std.simd.i32x4.load_slice(parent_idx, i)
+        let iv = std.simd.i32x4.from_array([
+            i.to_i32(),
+            (i + 1u64).to_i32(),
+            (i + 2u64).to_i32(),
+            (i + 3u64).to_i32(),
+        ])
+        let ok = (pv == neg1_4) | ((pv >= zero_4) & (pv < iv))
+        if !std.simd.boolx4.all(ok) {
+            return -1i32
+        }
+        i += 4u64
+    }
     while i < n {
         let p = parent_idx[i]
         if p != -1i32 {
@@ -542,22 +580,22 @@ pub fn native_game_quat_trans_to_mat4_batch(
         let k: u64 = 0u64
         while k < 8u64 {
             let out_base = (i + k) * 16u64
-            let c0 = std.simd.f32x4.from_array([
-                r00a[k], r10a[k], r20a[k], 0.0f32,
-            ])
-            let c1 = std.simd.f32x4.from_array([
-                r01a[k], r11a[k], r21a[k], 0.0f32,
-            ])
-            let c2 = std.simd.f32x4.from_array([
-                r02a[k], r12a[k], r22a[k], 0.0f32,
-            ])
-            let c3 = std.simd.f32x4.from_array([
-                txa[k], tya[k], tza[k], 1.0f32,
-            ])
-            std.simd.f32x4.store_slice(c0, mut out_mats16, out_base)
-            std.simd.f32x4.store_slice(c1, mut out_mats16, out_base + 4u64)
-            std.simd.f32x4.store_slice(c2, mut out_mats16, out_base + 8u64)
-            std.simd.f32x4.store_slice(c3, mut out_mats16, out_base + 12u64)
+            std.simd.f32x8.store_slice(
+                std.simd.f32x8.from_array([
+                    r00a[k], r10a[k], r20a[k], 0.0f32,
+                    r01a[k], r11a[k], r21a[k], 0.0f32,
+                ]),
+                mut out_mats16,
+                out_base,
+            )
+            std.simd.f32x8.store_slice(
+                std.simd.f32x8.from_array([
+                    r02a[k], r12a[k], r22a[k], 0.0f32,
+                    txa[k], tya[k], tza[k], 1.0f32,
+                ]),
+                mut out_mats16,
+                out_base + 8u64,
+            )
             k += 1u64
         }
         i += 8u64

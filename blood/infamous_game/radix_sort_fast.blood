@@ -40,6 +40,7 @@ pub fn native_game_f32_to_sortable_u32(v: f32) -> u32 {
 // converted from counts to write offsets, then pairs are scattered stably.
 // ----------------------------------------------------------------------------
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rdx_sort_scatter_u32(
     mut hist: [u32],
     hist_base: u64,
@@ -218,6 +219,7 @@ pub fn native_game_radix_sort_u32_pairs(
 // a flat multi-pass histogram buffer.
 // ----------------------------------------------------------------------------
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rdx_sort_scatter_u64(
     mut hist: [u32],
     hist_base: u64,

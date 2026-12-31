@@ -26,6 +26,7 @@ namespace infamous_game
 // vectors (lane j = record j of the block).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn blst_k_load4_aos3(
     s: [f32],
     base: u64,
@@ -43,6 +44,7 @@ priv fn blst_k_load4_aos3(
 // Store three lane vectors as four contiguous 3-float records.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn blst_k_store4_aos3(
     x: simd<f32, 4>,
     y: simd<f32, 4>,
@@ -74,6 +76,7 @@ priv fn blst_k_store4_aos3(
 // vectors (lane j = record j of the block).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn blst_k_load8_aos3(
     s: [f32],
     base: u64,
@@ -97,6 +100,7 @@ priv fn blst_k_load8_aos3(
 // Store eight lane vectors as eight contiguous 3-float records.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn blst_k_store8_aos3(
     x: simd<f32, 8>,
     y: simd<f32, 8>,
@@ -666,6 +670,34 @@ pub fn native_game_ballistic_arc_sample(
         blst_k_store8_aos3(xv, yv, zv, mut out_pts3, q)
         s += 8u64
         q += 24u64
+    }
+    let px4 = std.simd.f32x4.splat(px)
+    let py4 = std.simd.f32x4.splat(py)
+    let pz4 = std.simd.f32x4.splat(pz)
+    let vx4 = std.simd.f32x4.splat(vx)
+    let vy4 = std.simd.f32x4.splat(vy)
+    let vz4 = std.simd.f32x4.splat(vz)
+    let half_g4 = std.simd.f32x4.splat(half_g)
+    let dt4 = std.simd.f32x4.splat(dt_step)
+    while s + 4u64 <= steps {
+        let tv = std.simd.f32x4.mul(
+            std.simd.f32x4.from_array([
+                s.to_f32(),
+                (s + 1u64).to_f32(),
+                (s + 2u64).to_f32(),
+                (s + 3u64).to_f32(),
+            ]),
+            dt4,
+        )
+        let xv = std.simd.f32x4.add(px4, std.simd.f32x4.mul(vx4, tv))
+        let yv = std.simd.f32x4.add(
+            std.simd.f32x4.add(py4, std.simd.f32x4.mul(vy4, tv)),
+            std.simd.f32x4.mul(std.simd.f32x4.mul(half_g4, tv), tv),
+        )
+        let zv = std.simd.f32x4.add(pz4, std.simd.f32x4.mul(vz4, tv))
+        blst_k_store4_aos3(xv, yv, zv, mut out_pts3, q)
+        s += 4u64
+        q += 12u64
     }
     while s < steps {
         let t = s.to_f32() * dt_step

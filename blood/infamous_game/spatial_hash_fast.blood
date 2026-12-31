@@ -42,6 +42,7 @@ pub fn native_game_spatial_cell_hash(cx: i32, cy: i32, cz: i32, table_mask: u32)
 // cover every bucket index 0..table_mask inclusive.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sp_hash_mask_ok(table_mask: u32, heads_len: u64) -> bool {
     let m = table_mask.to_u64()
     if (m & (m + 1u64)) != 0u64 {
@@ -54,6 +55,7 @@ priv fn sp_hash_mask_ok(table_mask: u32, heads_len: u64) -> bool {
 // after floor (the upper bound is exclusive so floor never reaches 2^31).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sp_hash_scaled_ok(s: f32) -> bool {
     if !std.f32.is_finite(s) {
         return false
@@ -67,6 +69,7 @@ priv fn sp_hash_scaled_ok(s: f32) -> bool {
 // Floor a validated scaled coordinate to its integer cell index.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sp_hash_cell_of_scaled(s: f32) -> i32 {
     std.f32.to_i32_sat(std.f32.floor(s))
 }
@@ -75,6 +78,7 @@ priv fn sp_hash_cell_of_scaled(s: f32) -> i32 {
 // exceeds the fixed on-stack visited cache. Scans cells earlier in the
 // deterministic x/y/z iteration order and compares their hash bucket.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sp_hash_bucket_seen_prior(
     x0: i32,
     y0: i32,
@@ -255,6 +259,36 @@ pub fn native_game_spatial_grid_build(
     count.to_i32()
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn sp_hash_visited_contains(visited: [u32], count: u64, bucket: u32) -> bool {
+    let bv8 = std.simd.u32x8.splat(bucket)
+    let i: u64 = 0u64
+    while i + 8u64 <= count {
+        let v = std.simd.u32x8.load_slice(visited, i)
+        if std.simd.boolx8.bitmask(v == bv8) != 0u32 {
+            return true
+        }
+        i += 8u64
+    }
+    let bv4 = std.simd.u32x4.splat(bucket)
+    while i + 4u64 <= count {
+        let v = std.simd.u32x4.load_slice(visited, i)
+        if std.simd.boolx4.bitmask(v == bv4) != 0u32 {
+            return true
+        }
+        i += 4u64
+    }
+    while i < count {
+        if visited[i] == bucket {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 // ----------------------------------------------------------------------------
 // 3. O(1) expected-time 3D cell-neighborhood sphere query.
 //
@@ -379,15 +413,7 @@ pub fn native_game_spatial_query_sphere(
                 let cz = (cz0.to_i64() + iz).to_i32()
                 let bucket = native_game_spatial_cell_hash(cx, cy, cz, table_mask)
 
-                let seen: bool = false
-                let vi: u64 = 0u64
-                while vi < visited_count {
-                    if visited[vi] == bucket {
-                        seen = true
-                        break
-                    }
-                    vi += 1u64
-                }
+                let seen = sp_hash_visited_contains(visited, visited_count, bucket)
                 if !seen && visited_count >= SP_HASH_VISITED_CAP {
                     if sp_hash_bucket_seen_prior(
                         cx0, cy0, cz0, cy1, cz1, cx, cy, cz, table_mask, bucket,
@@ -466,6 +492,7 @@ pub fn native_game_spatial_query_sphere(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sp_hash_quantize_u10(v: f32) -> u32 {
     if std.f32.is_nan(v) {
         return 0u32
@@ -477,6 +504,7 @@ priv fn sp_hash_quantize_u10(v: f32) -> u32 {
 // Spread the low 10 bits of v into every third bit (bits 0, 3, ..., 27).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sp_hash_spread10(v: u32) -> u32 {
     let x = v & 0x3FFu32
     let a = (x | (x << 16u32)) & 0x030000FFu32

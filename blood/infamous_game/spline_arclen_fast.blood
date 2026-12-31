@@ -24,17 +24,30 @@ namespace infamous_game
 priv const spl_k_max_segments: u32 = 1024u32
 priv const spl_k_tan_eps: f32 = 1.0e-6f32
 
-// Validate that ctrl12 has at least 12 elements and that all 12 control-point
-// coordinates are finite.
+// Allocation-free all-finite check for a float slice prefix.
 @inline(always)
 @overflow(wrap)
-priv fn spl_k_ctrl12_finite(ctrl12: [f32]) -> bool {
-    if ctrl12.len() < 12u64 {
-        return false
-    }
+@budget(max_heap_allocs: 0)
+priv fn spl_k_all_finite(s: [f32], n: u64) -> bool {
+    let lim8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F7FFFFFu32))
     let i: u64 = 0u64
-    while i < 12u64 {
-        if !std.f32.is_finite(ctrl12[i]) {
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(s, i)
+        if !std.simd.boolx8.all(std.simd.f32x8.abs(v) <= lim8) {
+            return false
+        }
+        i += 8u64
+    }
+    let lim4 = std.simd.f32x4.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(s, i)
+        if !std.simd.boolx4.all(std.simd.f32x4.abs(v) <= lim4) {
+            return false
+        }
+        i += 4u64
+    }
+    while i < n {
+        if !std.f32.is_finite(s[i]) {
             return false
         }
         i += 1u64
@@ -42,9 +55,22 @@ priv fn spl_k_ctrl12_finite(ctrl12: [f32]) -> bool {
     true
 }
 
+// Validate that ctrl12 has at least 12 elements and that all 12 control-point
+// coordinates are finite.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn spl_k_ctrl12_finite(ctrl12: [f32]) -> bool {
+    if ctrl12.len() < 12u64 {
+        return false
+    }
+    spl_k_all_finite(ctrl12, 12u64)
+}
+
 // Bernstein-basis position B(t) for a 3D cubic Bezier.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spl_k_cubic_pos(ctrl12: [f32], t: f32) -> (f32, f32, f32) {
     let u = 1.0f32 - t
     let b0 = u * u * u
@@ -63,6 +89,7 @@ priv fn spl_k_cubic_pos(ctrl12: [f32], t: f32) -> (f32, f32, f32) {
 // Bernstein-basis first derivative B'(t) for a 3D cubic Bezier.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spl_k_cubic_deriv(ctrl12: [f32], t: f32) -> (f32, f32, f32) {
     let u = 1.0f32 - t
     let d0 = 3.0f32 * u * u
@@ -392,12 +419,8 @@ pub fn native_game_bezier_sample_by_dist(
         return -1i32
     }
 
-    let li: u64 = 0u64
-    while li < lut_need {
-        if !std.f32.is_finite(lut[li]) {
-            return -1i32
-        }
-        li += 1u64
+    if !spl_k_all_finite(lut, lut_need) {
+        return -1i32
     }
 
     let max_dist = lut[seg_u64]

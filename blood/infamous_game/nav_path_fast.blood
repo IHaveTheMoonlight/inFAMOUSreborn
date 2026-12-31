@@ -23,6 +23,7 @@ namespace infamous_game
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn nav_p_heap_swap(mut keys: [f32], mut vals: [u32], a: u64, b: u64) {
     if a == b {
         return
@@ -37,6 +38,7 @@ priv fn nav_p_heap_swap(mut keys: [f32], mut vals: [u32], a: u64, b: u64) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn nav_p_heap_sift_up(mut keys: [f32], mut vals: [u32], idx: u64) {
     let cur: u64 = idx
     while cur > 0u64 {
@@ -52,6 +54,7 @@ priv fn nav_p_heap_sift_up(mut keys: [f32], mut vals: [u32], idx: u64) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn nav_p_heap_sift_down(mut keys: [f32], mut vals: [u32], len: u32, idx: u32) {
     let n = len.to_u64()
     let cur: u64 = idx.to_u64()
@@ -73,6 +76,7 @@ priv fn nav_p_heap_sift_down(mut keys: [f32], mut vals: [u32], len: u32, idx: u3
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn nav_p_heap_push(
     mut keys: [f32],
     mut vals: [u32],
@@ -89,6 +93,7 @@ priv fn nav_p_heap_push(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn nav_p_heap_pop(mut keys: [f32], mut vals: [u32], len: u32) -> (f32, u32) {
     let top_k = keys[0u64]
     let top_v = vals[0u64]
@@ -104,9 +109,28 @@ priv fn nav_p_heap_pop(mut keys: [f32], mut vals: [u32], len: u32) -> (f32, u32)
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn nav_p_heap_find(vals: [u32], len: u32, val: u32) -> u32 {
-    let i: u64 = 0u64
     let n = len.to_u64()
+    let vv8 = std.simd.u32x8.splat(val)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let cur = std.simd.u32x8.load_slice(vals, i)
+        let mask = std.simd.boolx8.bitmask(cur == vv8)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_u32()
+        }
+        i += 8u64
+    }
+    let vv4 = std.simd.u32x4.splat(val)
+    while i + 4u64 <= n {
+        let cur = std.simd.u32x4.load_slice(vals, i)
+        let mask = std.simd.boolx4.bitmask(cur == vv4)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_u32()
+        }
+        i += 4u64
+    }
     while i < n {
         if vals[i] == val {
             return i.to_u32()
@@ -211,6 +235,7 @@ pub fn native_game_minheap_pop(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn nav_p_heuristic(
     node_pos_xyz: [f32],
     node: u32,
@@ -313,6 +338,7 @@ pub fn native_game_astar_graph(
     let inf8 = std.simd.f32x8.splat(inf)
     let neg1_8 = std.simd.i32x8.splat(-1i32)
     let zero8u = std.simd.u8x32.splat(0u8)
+    let zero8u16 = std.simd.u8x16.splat(0u8)
     let i: u64 = 0u64
     while i + 32u64 <= n {
         std.simd.f32x8.store_slice(inf8, mut g_score, i)
@@ -326,14 +352,25 @@ pub fn native_game_astar_graph(
         std.simd.u8x32.store_slice(zero8u, mut closed, i)
         i += 32u64
     }
+    while i + 16u64 <= n {
+        std.simd.f32x8.store_slice(inf8, mut g_score, i)
+        std.simd.f32x8.store_slice(inf8, mut g_score, i + 8u64)
+        std.simd.i32x8.store_slice(neg1_8, mut parent, i)
+        std.simd.i32x8.store_slice(neg1_8, mut parent, i + 8u64)
+        std.simd.u8x16.store_slice(zero8u16, mut closed, i)
+        i += 16u64
+    }
     while i + 8u64 <= n {
         std.simd.f32x8.store_slice(inf8, mut g_score, i)
         std.simd.i32x8.store_slice(neg1_8, mut parent, i)
-        let k: u64 = 0u64
-        while k < 8u64 {
-            closed[i + k] = 0u8
-            k += 1u64
-        }
+        closed[i] = 0u8
+        closed[i + 1u64] = 0u8
+        closed[i + 2u64] = 0u8
+        closed[i + 3u64] = 0u8
+        closed[i + 4u64] = 0u8
+        closed[i + 5u64] = 0u8
+        closed[i + 6u64] = 0u8
+        closed[i + 7u64] = 0u8
         i += 8u64
     }
     while i < n {
@@ -458,6 +495,46 @@ pub fn native_game_astar_graph(
     0i32
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn nav_p_load4_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let v0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base))
+    let v1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 4u64))
+    let v2 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 8u64))
+    (
+        std.simd.f32x4.from_array([v0[0], v0[3], v1[2], v2[1]]),
+        std.simd.f32x4.from_array([v0[1], v1[0], v1[3], v2[2]]),
+        std.simd.f32x4.from_array([v0[2], v1[1], v2[0], v2[3]]),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn nav_p_load8_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let v0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base))
+    let v1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 8u64))
+    let v2 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 16u64))
+    (
+        std.simd.f32x8.from_array([
+            v0[0], v0[3], v0[6], v1[1], v1[4], v1[7], v2[2], v2[5],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[1], v0[4], v0[7], v1[2], v1[5], v2[0], v2[3], v2[6],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[2], v0[5], v1[0], v1[3], v1[6], v2[1], v2[4], v2[7],
+        ]),
+    )
+}
+
 // ----------------------------------------------------------------------------
 // 3. 3D polyline length
 //
@@ -480,36 +557,8 @@ pub fn native_game_polyline_len_3d(pts_xyz: [f32], count: u32) -> f32 {
     let i: u64 = 1u64
     while i + 8u64 <= n {
         let b = (i - 1u64) * 3u64
-        let xv = std.simd.f32x8.from_array([
-            pts_xyz[b + 3u64], pts_xyz[b + 6u64], pts_xyz[b + 9u64],
-            pts_xyz[b + 12u64], pts_xyz[b + 15u64], pts_xyz[b + 18u64],
-            pts_xyz[b + 21u64], pts_xyz[b + 24u64],
-        ])
-        let yv = std.simd.f32x8.from_array([
-            pts_xyz[b + 4u64], pts_xyz[b + 7u64], pts_xyz[b + 10u64],
-            pts_xyz[b + 13u64], pts_xyz[b + 16u64], pts_xyz[b + 19u64],
-            pts_xyz[b + 22u64], pts_xyz[b + 25u64],
-        ])
-        let zv = std.simd.f32x8.from_array([
-            pts_xyz[b + 5u64], pts_xyz[b + 8u64], pts_xyz[b + 11u64],
-            pts_xyz[b + 14u64], pts_xyz[b + 17u64], pts_xyz[b + 20u64],
-            pts_xyz[b + 23u64], pts_xyz[b + 26u64],
-        ])
-        let pxv = std.simd.f32x8.from_array([
-            pts_xyz[b], pts_xyz[b + 3u64], pts_xyz[b + 6u64],
-            pts_xyz[b + 9u64], pts_xyz[b + 12u64], pts_xyz[b + 15u64],
-            pts_xyz[b + 18u64], pts_xyz[b + 21u64],
-        ])
-        let pyv = std.simd.f32x8.from_array([
-            pts_xyz[b + 1u64], pts_xyz[b + 4u64], pts_xyz[b + 7u64],
-            pts_xyz[b + 10u64], pts_xyz[b + 13u64], pts_xyz[b + 16u64],
-            pts_xyz[b + 19u64], pts_xyz[b + 22u64],
-        ])
-        let pzv = std.simd.f32x8.from_array([
-            pts_xyz[b + 2u64], pts_xyz[b + 5u64], pts_xyz[b + 8u64],
-            pts_xyz[b + 11u64], pts_xyz[b + 14u64], pts_xyz[b + 17u64],
-            pts_xyz[b + 20u64], pts_xyz[b + 23u64],
-        ])
+        let (pxv, pyv, pzv) = nav_p_load8_aos3(pts_xyz, b)
+        let (xv, yv, zv) = nav_p_load8_aos3(pts_xyz, b + 3u64)
         let dx = std.simd.f32x8.sub(xv, pxv)
         let dy = std.simd.f32x8.sub(yv, pyv)
         let dz = std.simd.f32x8.sub(zv, pzv)
@@ -524,12 +573,39 @@ pub fn native_game_polyline_len_3d(pts_xyz: [f32], count: u32) -> f32 {
                 ),
             ),
         )
-        let k: u64 = 0u64
-        while k < 8u64 {
-            total = total + ds[k]
-            k += 1u64
-        }
+        total = total + ds[0]
+        total = total + ds[1]
+        total = total + ds[2]
+        total = total + ds[3]
+        total = total + ds[4]
+        total = total + ds[5]
+        total = total + ds[6]
+        total = total + ds[7]
         i += 8u64
+    }
+    while i + 4u64 <= n {
+        let b = (i - 1u64) * 3u64
+        let (pxv, pyv, pzv) = nav_p_load4_aos3(pts_xyz, b)
+        let (xv, yv, zv) = nav_p_load4_aos3(pts_xyz, b + 3u64)
+        let dx = std.simd.f32x4.sub(xv, pxv)
+        let dy = std.simd.f32x4.sub(yv, pyv)
+        let dz = std.simd.f32x4.sub(zv, pzv)
+        let ds = std.simd.f32x4.to_array(
+            std.simd.f32x4.sqrt(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(dx, dx),
+                        std.simd.f32x4.mul(dy, dy),
+                    ),
+                    std.simd.f32x4.mul(dz, dz),
+                ),
+            ),
+        )
+        total = total + ds[0]
+        total = total + ds[1]
+        total = total + ds[2]
+        total = total + ds[3]
+        i += 4u64
     }
     let prev_x = pts_xyz[(i - 1u64) * 3u64]
     let prev_y = pts_xyz[(i - 1u64) * 3u64 + 1u64]

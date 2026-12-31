@@ -627,6 +627,40 @@ pub fn AnimLodState.should_skip(
     true
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn find_comma_byte(text: str, start: u64) -> u64 {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let comma32 = std.simd.u8x32.splat(44u8)
+    let comma16 = std.simd.u8x16.splat(44u8)
+    let pos = start
+    while pos + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(bytes, pos)
+        let mask = std.simd.boolx32.bitmask(v == comma32)
+        if mask != 0u32 {
+            return pos + std.u32.trailing_zeros(mask).to_u64()
+        }
+        pos += 32u64
+    }
+    while pos + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(bytes, pos)
+        let mask = std.simd.boolx16.bitmask(v == comma16)
+        if mask != 0u32 {
+            return pos + std.u32.trailing_zeros(mask).to_u64()
+        }
+        pos += 16u64
+    }
+    while pos < n {
+        if bytes[pos] == 44u8 {
+            return pos
+        }
+        pos += 1u64
+    }
+    n
+}
+
 /// Parses INFAMOUS_HANGDUMP="<sec>[,<sec>...]" schedule timestamps.
 pub fn parse_hangdump_times(spec: str) -> Vec<u32> {
     let out: Vec<u32> = []
@@ -634,9 +668,7 @@ pub fn parse_hangdump_times(spec: str) -> Vec<u32> {
     let n = spec.len()
     while pos < n {
         let start = pos
-        while pos < n && std.text.byte(spec, pos) != 44u8 {
-            pos = pos + 1u64
-        }
+        pos = find_comma_byte(spec, pos)
         let tok_v: view str = spec[start..pos]
         let trimmed: str = std.text.trim_view(tok_v).to_owned()
         if (try std.num.parse_u32(trimmed)).ok() is .Some(secs) {

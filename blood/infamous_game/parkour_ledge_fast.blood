@@ -23,6 +23,7 @@ namespace infamous_game
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn prk_k_vec3_finite(v: [f32], base: u64) -> bool {
     std.f32.is_finite(v[base])
         && std.f32.is_finite(v[base + 1u64])
@@ -33,6 +34,7 @@ priv fn prk_k_vec3_finite(v: [f32], base: u64) -> bool {
 // vectors (lane j = record j of the block).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn prk_k_load4_aos6(
     s: [f32],
     base: u64,
@@ -63,6 +65,7 @@ priv fn prk_k_load4_aos6(
 // Load four contiguous 3-float records as three lane vectors.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn prk_k_load4_aos3(
     s: [f32],
     base: u64,
@@ -80,6 +83,7 @@ priv fn prk_k_load4_aos3(
 // Store three lane vectors as four contiguous 3-float records.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn prk_k_store4_aos3(
     x: simd<f32, 4>,
     y: simd<f32, 4>,
@@ -111,6 +115,7 @@ priv fn prk_k_store4_aos3(
 // vectors (lane j = record j of the block).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn prk_k_load8_aos6(
     s: [f32],
     base: u64,
@@ -153,6 +158,7 @@ priv fn prk_k_load8_aos6(
 // Load eight contiguous 3-float records as three lane vectors.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn prk_k_load8_aos3(
     s: [f32],
     base: u64,
@@ -176,6 +182,7 @@ priv fn prk_k_load8_aos3(
 // Store eight lane vectors as eight contiguous 3-float records.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn prk_k_store8_aos3(
     x: simd<f32, 8>,
     y: simd<f32, 8>,

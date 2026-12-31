@@ -72,6 +72,37 @@ pub fn native_game_acoustic_occl_params(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn aco_all_finite(s: [f32], n: u64) -> bool {
+    let lim8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(s, i)
+        if !std.simd.boolx8.all(std.simd.f32x8.abs(v) <= lim8) {
+            return false
+        }
+        i += 8u64
+    }
+    let lim4 = std.simd.f32x4.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(s, i)
+        if !std.simd.boolx4.all(std.simd.f32x4.abs(v) <= lim4) {
+            return false
+        }
+        i += 4u64
+    }
+    while i < n {
+        if !std.f32.is_finite(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aco_point_aabb_dist3(
     px: f32,
     py: f32,
@@ -149,27 +180,17 @@ pub fn native_game_reverb_zone_weights(
     }
 
     // Validate every zone up front so no output is written on bad input.
+    if !aco_all_finite(zones7, n * 7u64) {
+        return -1i32
+    }
     let vi: u64 = 0u64
     while vi < n {
         let base = vi * 7u64
-        let minx = zones7[base]
-        let miny = zones7[base + 1u64]
-        let minz = zones7[base + 2u64]
-        let maxx = zones7[base + 3u64]
-        let maxy = zones7[base + 4u64]
-        let maxz = zones7[base + 5u64]
         let fade = zones7[base + 6u64]
-        if !std.f32.is_finite(minx)
-            || !std.f32.is_finite(miny)
-            || !std.f32.is_finite(minz)
-            || !std.f32.is_finite(maxx)
-            || !std.f32.is_finite(maxy)
-            || !std.f32.is_finite(maxz)
-            || !std.f32.is_finite(fade)
-            || !(fade >= 0.0f32)
-            || minx > maxx
-            || miny > maxy
-            || minz > maxz
+        if fade < 0.0f32
+            || zones7[base] > zones7[base + 3u64]
+            || zones7[base + 1u64] > zones7[base + 4u64]
+            || zones7[base + 2u64] > zones7[base + 5u64]
         {
             return -1i32
         }
@@ -271,6 +292,89 @@ pub fn native_game_reverb_zone_weights(
             k += 1u64
         }
         wi += 8u64
+    }
+
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let eps4 = std.simd.f32x4.splat(1.0e-5f32)
+    let lx4 = std.simd.f32x4.splat(lx)
+    let ly4 = std.simd.f32x4.splat(ly)
+    let lz4 = std.simd.f32x4.splat(lz)
+    while wi + 4u64 <= n {
+        let b = wi * 7u64
+        let minx = std.simd.f32x4.from_array([
+            zones7[b], zones7[b + 7u64], zones7[b + 14u64], zones7[b + 21u64],
+        ])
+        let miny = std.simd.f32x4.from_array([
+            zones7[b + 1u64], zones7[b + 8u64], zones7[b + 15u64], zones7[b + 22u64],
+        ])
+        let minz = std.simd.f32x4.from_array([
+            zones7[b + 2u64], zones7[b + 9u64], zones7[b + 16u64], zones7[b + 23u64],
+        ])
+        let maxx = std.simd.f32x4.from_array([
+            zones7[b + 3u64], zones7[b + 10u64], zones7[b + 17u64], zones7[b + 24u64],
+        ])
+        let maxy = std.simd.f32x4.from_array([
+            zones7[b + 4u64], zones7[b + 11u64], zones7[b + 18u64], zones7[b + 25u64],
+        ])
+        let maxz = std.simd.f32x4.from_array([
+            zones7[b + 5u64], zones7[b + 12u64], zones7[b + 19u64], zones7[b + 26u64],
+        ])
+        let fade = std.simd.f32x4.from_array([
+            zones7[b + 6u64], zones7[b + 13u64], zones7[b + 20u64], zones7[b + 27u64],
+        ])
+        let dx = std.simd.f32x4.select(
+            lx4 < minx,
+            std.simd.f32x4.sub(minx, lx4),
+            std.simd.f32x4.select(
+                lx4 > maxx,
+                std.simd.f32x4.sub(lx4, maxx),
+                zero4,
+            ),
+        )
+        let dy = std.simd.f32x4.select(
+            ly4 < miny,
+            std.simd.f32x4.sub(miny, ly4),
+            std.simd.f32x4.select(
+                ly4 > maxy,
+                std.simd.f32x4.sub(ly4, maxy),
+                zero4,
+            ),
+        )
+        let dz = std.simd.f32x4.select(
+            lz4 < minz,
+            std.simd.f32x4.sub(minz, lz4),
+            std.simd.f32x4.select(
+                lz4 > maxz,
+                std.simd.f32x4.sub(lz4, maxz),
+                zero4,
+            ),
+        )
+        let d = std.simd.f32x4.sqrt(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(dx, dx),
+                    std.simd.f32x4.mul(dy, dy),
+                ),
+                std.simd.f32x4.mul(dz, dz),
+            ),
+        )
+        let is_zero = d == zero4
+        let fade_pos = (fade > eps4) & (d < fade)
+        let safe_fade = std.simd.f32x4.select(fade_pos, fade, one4)
+        let fade_w = std.simd.f32x4.sub(one4, std.simd.f32x4.div(d, safe_fade))
+        let w = std.simd.f32x4.select(
+            is_zero,
+            one4,
+            std.simd.f32x4.select(fade_pos, fade_w, zero4),
+        )
+        std.simd.f32x4.store_slice(w, mut out_weights, wi)
+        let wa = std.simd.f32x4.to_array(w)
+        total = total + wa[0]
+        total = total + wa[1]
+        total = total + wa[2]
+        total = total + wa[3]
+        wi += 4u64
     }
     while wi < n {
         let base = wi * 7u64

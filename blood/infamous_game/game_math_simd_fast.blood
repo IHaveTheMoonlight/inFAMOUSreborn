@@ -21,6 +21,7 @@ namespace infamous_game
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_transpose_f32x4(
     r0: simd<f32, 4>,
     r1: simd<f32, 4>,
@@ -41,6 +42,7 @@ priv fn gm_simd_transpose_f32x4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_transpose_f32x8(
     s0: simd<f32, 8>,
     s1: simd<f32, 8>,
@@ -59,6 +61,17 @@ priv fn gm_simd_transpose_f32x8(
     )
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gm_simd_dup_f32x4(v: simd<f32, 4>) -> simd<f32, 8> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x8.from_array([
+        a[0], a[1], a[2], a[3],
+        a[0], a[1], a[2], a[3],
+    ])
+}
+
 // ----------------------------------------------------------------------------
 // 1. Kay-Kajiya slab ray/AABB intersection batch
 //
@@ -74,6 +87,7 @@ priv fn gm_simd_transpose_f32x8(
 // de-interleaves them into x/y/z lane vectors.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_load_xyz4(
     xyz: [f32],
     base: u64,
@@ -92,6 +106,7 @@ priv fn gm_simd_load_xyz4(
 // loads and de-interleaves them into x/y/z lane vectors.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_load_xyz8(
     xyz: [f32],
     base: u64,
@@ -114,6 +129,7 @@ priv fn gm_simd_load_xyz8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_slab_axis8(
     dmin: simd<f32, 8>,
     dmax: simd<f32, 8>,
@@ -137,6 +153,7 @@ priv fn gm_simd_slab_axis8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_slab_axis4(
     dmin: simd<f32, 4>,
     dmax: simd<f32, 4>,
@@ -160,6 +177,7 @@ priv fn gm_simd_slab_axis4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_slab_axis1(dmin: f32, dmax: f32, inv: f32) -> (f32, f32) {
     let t1 = dmin * inv
     let t2 = dmax * inv
@@ -191,6 +209,7 @@ priv fn gm_simd_slab_axis1(dmin: f32, dmax: f32, inv: f32) -> (f32, f32) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_ray_aabb_one(
     ox: f32,
     oy: f32,
@@ -395,6 +414,7 @@ pub fn native_game_ray_aabb_batch_f32x4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_ray_sphere_one(
     ox: f32,
     oy: f32,
@@ -584,6 +604,7 @@ pub fn native_game_ray_sphere_batch_f32x4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gm_simd_skin_xform(
     px: simd<f32, 4>,
     py: simd<f32, 4>,
@@ -787,7 +808,56 @@ pub fn native_game_catmull_rom_batch_f32x4(
         std.simd.f32x4.mul(p2, three),
     )
 
+    let a8 = gm_simd_dup_f32x4(a)
+    let b8 = gm_simd_dup_f32x4(b)
+    let c8 = gm_simd_dup_f32x4(c)
+    let d8 = gm_simd_dup_f32x4(d)
+    let half8 = std.simd.f32x8.splat(0.5f32)
+
     let i: u64 = 0u64
+    while i + 2u64 <= n {
+        let t0 = ts[i]
+        let t1 = ts[i + 1u64]
+        let off = i * 4u64
+        if t0 != 0.0f32 && t0 != 1.0f32 && t1 != 0.0f32 && t1 != 1.0f32 {
+            let tv = std.simd.f32x8.from_array([
+                t0, t0, t0, t0,
+                t1, t1, t1, t1,
+            ])
+            let poly = std.simd.f32x8.fma(
+                std.simd.f32x8.fma(
+                    std.simd.f32x8.fma(d8, tv, c8),
+                    tv,
+                    b8,
+                ),
+                tv,
+                a8,
+            )
+            let res = std.simd.f32x8.mul(poly, half8)
+            std.simd.f32x8.store_slice(res, mut out_4, off)
+            i += 2u64
+        } else {
+            if t0 == 0.0f32 {
+                std.simd.f32x4.store_slice(p1, mut out_4, off)
+            } else if t0 == 1.0f32 {
+                std.simd.f32x4.store_slice(p2, mut out_4, off)
+            } else {
+                let tv = std.simd.f32x4.splat(t0)
+                let poly = std.simd.f32x4.fma(
+                    std.simd.f32x4.fma(
+                        std.simd.f32x4.fma(d, tv, c),
+                        tv,
+                        b,
+                    ),
+                    tv,
+                    a,
+                )
+                let res = std.simd.f32x4.mul(poly, half)
+                std.simd.f32x4.store_slice(res, mut out_4, off)
+            }
+            i += 1u64
+        }
+    }
     while i < n {
         let t = ts[i]
         let off = i * 4u64

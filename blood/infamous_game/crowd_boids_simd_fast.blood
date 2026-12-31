@@ -30,6 +30,7 @@ namespace infamous_game
 // and therefore maps to 0.0; +inf clamps to max_coord and -inf to 0.0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn crowd_fast_clamp_grid_coord(raw: f32, max_coord: f32) -> f32 {
     if raw >= 0.0f32 {
         if raw > max_coord {
@@ -40,6 +41,36 @@ priv fn crowd_fast_clamp_grid_coord(raw: f32, max_coord: f32) -> f32 {
     } else {
         0.0f32
     }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn crowd_fast_all_finite(s: [f32], n: u64) -> bool {
+    let lim8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(s, i)
+        if !std.simd.boolx8.all(std.simd.f32x8.abs(v) <= lim8) {
+            return false
+        }
+        i += 8u64
+    }
+    let lim4 = std.simd.f32x4.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(s, i)
+        if !std.simd.boolx4.all(std.simd.f32x4.abs(v) <= lim4) {
+            return false
+        }
+        i += 4u64
+    }
+    while i < n {
+        if !std.f32.is_finite(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 // ----------------------------------------------------------------------------
@@ -201,25 +232,16 @@ pub fn native_game_crowd_avoid_circles_2d(
     }
 
     // Validate every geometric input before mutating any steering output.
-    let vi: u64 = 0u64
-    while vi < n {
-        if !std.f32.is_finite(pos_x[vi]) || !std.f32.is_finite(pos_z[vi]) {
-            return -1i32
-        }
-        vi += 1u64
+    if !crowd_fast_all_finite(pos_x, n) || !crowd_fast_all_finite(pos_z, n) {
+        return -1i32
+    }
+    if !crowd_fast_all_finite(obs3, m * 3u64) {
+        return -1i32
     }
     let vj: u64 = 0u64
     while vj < m {
-        let base = vj * 3u64
-        let ox = obs3[base]
-        let oz = obs3[base + 1u64]
-        let radius = obs3[base + 2u64]
-        if !std.f32.is_finite(ox)
-            || !std.f32.is_finite(oz)
-            || !std.f32.is_finite(radius)
-            || radius < 0.0f32
-            || !std.f32.is_finite(agent_radius + radius)
-        {
+        let radius = obs3[vj * 3u64 + 2u64]
+        if radius < 0.0f32 || !std.f32.is_finite(agent_radius + radius) {
             return -1i32
         }
         vj += 1u64
@@ -458,18 +480,14 @@ pub fn native_game_crowd_integrate_2d_f32x4(
     }
 
     // Reject non-finite state before touching any output.
-    let vi: u64 = 0u64
-    while vi < n {
-        if !std.f32.is_finite(pos_x[vi])
-            || !std.f32.is_finite(pos_z[vi])
-            || !std.f32.is_finite(vel_x[vi])
-            || !std.f32.is_finite(vel_z[vi])
-            || !std.f32.is_finite(steer_x[vi])
-            || !std.f32.is_finite(steer_z[vi])
-        {
-            return -1i32
-        }
-        vi += 1u64
+    if !crowd_fast_all_finite(pos_x, n)
+        || !crowd_fast_all_finite(pos_z, n)
+        || !crowd_fast_all_finite(vel_x, n)
+        || !crowd_fast_all_finite(vel_z, n)
+        || !crowd_fast_all_finite(steer_x, n)
+        || !crowd_fast_all_finite(steer_z, n)
+    {
+        return -1i32
     }
     if agent_count == 0u32 {
         return 0i32

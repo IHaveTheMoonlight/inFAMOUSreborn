@@ -23,6 +23,7 @@ namespace infamous_game
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aip_k_all_finite(s: [f32], n: u64) -> bool {
     let inf_v8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F800000u32))
     let i: u64 = 0u64
@@ -56,6 +57,7 @@ priv fn aip_k_all_finite(s: [f32], n: u64) -> bool {
 // vectors (lane j = record j of the block).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aip_k_load4_aos4(
     s: [f32],
     base: u64,
@@ -81,6 +83,7 @@ priv fn aip_k_load4_aos4(
 // vectors (lane j = record j of the block).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aip_k_load8_aos4(
     s: [f32],
     base: u64,
@@ -365,7 +368,23 @@ pub fn native_game_ai_alertness_step_batch(
     if !aip_k_all_finite(alert, n) {
         return -1i32
     }
+    let two_state = std.simd.u8x32.splat(2u8)
     let vi: u64 = 0u64
+    while vi + 32u64 <= n {
+        let sv = std.simd.u8x32.load_slice(state, vi)
+        if std.simd.boolx32.bitmask(sv > two_state) != 0u32 {
+            return -1i32
+        }
+        vi += 32u64
+    }
+    let two_state16 = std.simd.u8x16.splat(2u8)
+    while vi + 16u64 <= n {
+        let sv = std.simd.u8x16.load_slice(state, vi)
+        if std.simd.boolx16.bitmask(sv > two_state16) != 0u32 {
+            return -1i32
+        }
+        vi += 16u64
+    }
     while vi < n {
         if state[vi] > 2u8 {
             return -1i32
@@ -420,44 +439,51 @@ pub fn native_game_ai_alertness_step_batch(
         let c0 = std.simd.f32x8.select(next_v < zero8, zero8, next_v)
         let clamped_v = std.simd.f32x8.select(c0 > one8, one8, c0)
         std.simd.f32x8.store_slice(clamped_v, mut alert, i)
-        let cl8 = std.simd.f32x8.to_array(clamped_v)
 
-        let k8: u64 = 0u64
-        while k8 < 8u64 {
-            let idx = i + k8
-            let cur = state[idx]
-            let cv = cl8[k8]
-            let new_state: u8 = if cur == 2u8 {
-                if cv < 0.15f32 {
-                    0u8
-                } else if cv < 0.60f32 {
-                    1u8
-                } else {
-                    2u8
-                }
-            } else if cur == 1u8 {
-                if cv >= 0.85f32 {
-                    2u8
-                } else if cv < 0.15f32 {
-                    0u8
-                } else {
-                    1u8
-                }
-            } else {
-                if cv >= 0.85f32 {
-                    2u8
-                } else if cv >= 0.35f32 {
-                    1u8
-                } else {
-                    0u8
-                }
-            }
-            state[idx] = new_state
-            if new_state == 2u8 {
-                alert_count = alert_count + 1u32
-            }
-            k8 += 1u64
-        }
+        let cur_v = std.simd.u32x8.from_array([
+            state[i].to_u32(),
+            state[i + 1u64].to_u32(),
+            state[i + 2u64].to_u32(),
+            state[i + 3u64].to_u32(),
+            state[i + 4u64].to_u32(),
+            state[i + 5u64].to_u32(),
+            state[i + 6u64].to_u32(),
+            state[i + 7u64].to_u32(),
+        ])
+        let lt_low = clamped_v < std.simd.f32x8.splat(0.15f32)
+        let lt_mid = clamped_v < std.simd.f32x8.splat(0.60f32)
+        let ge_high = clamped_v >= std.simd.f32x8.splat(0.85f32)
+        let ge_susp = clamped_v >= std.simd.f32x8.splat(0.35f32)
+        let ns_alert = std.simd.u32x8.select(
+            lt_low,
+            std.simd.u32x8.splat(0u32),
+            std.simd.u32x8.select(lt_mid, one_u8, two_u8),
+        )
+        let ns_susp = std.simd.u32x8.select(
+            ge_high,
+            two_u8,
+            std.simd.u32x8.select(lt_low, std.simd.u32x8.splat(0u32), one_u8),
+        )
+        let ns_idle = std.simd.u32x8.select(
+            ge_high,
+            two_u8,
+            std.simd.u32x8.select(ge_susp, one_u8, std.simd.u32x8.splat(0u32)),
+        )
+        let next_state = std.simd.u32x8.select(
+            cur_v == two_u8,
+            ns_alert,
+            std.simd.u32x8.select(cur_v == one_u8, ns_susp, ns_idle),
+        )
+        let ns_a = std.simd.u32x8.to_array(next_state)
+        state[i] = ns_a[0].to_u8()
+        state[i + 1u64] = ns_a[1].to_u8()
+        state[i + 2u64] = ns_a[2].to_u8()
+        state[i + 3u64] = ns_a[3].to_u8()
+        state[i + 4u64] = ns_a[4].to_u8()
+        state[i + 5u64] = ns_a[5].to_u8()
+        state[i + 6u64] = ns_a[6].to_u8()
+        state[i + 7u64] = ns_a[7].to_u8()
+        alert_count += std.u32.popcount(std.simd.boolx8.bitmask(next_state == two_u8))
         i += 8u64
     }
 
@@ -483,44 +509,44 @@ pub fn native_game_ai_alertness_step_batch(
         let c0 = std.simd.f32x4.select(next_v < zero_v, zero_v, next_v)
         let clamped_v = std.simd.f32x4.select(c0 > one_v, one_v, c0)
         std.simd.f32x4.store_slice(clamped_v, mut alert, i)
-        let cl = std.simd.f32x4.to_array(clamped_v)
 
-        let j: u64 = 0u64
-        while j < 4u64 {
-            let idx = i + j
-            let cur = state[idx]
-            let cv = cl[j]
-            let new_state: u8 = if cur == 2u8 {
-                if cv < 0.15f32 {
-                    0u8
-                } else if cv < 0.60f32 {
-                    1u8
-                } else {
-                    2u8
-                }
-            } else if cur == 1u8 {
-                if cv >= 0.85f32 {
-                    2u8
-                } else if cv < 0.15f32 {
-                    0u8
-                } else {
-                    1u8
-                }
-            } else {
-                if cv >= 0.85f32 {
-                    2u8
-                } else if cv >= 0.35f32 {
-                    1u8
-                } else {
-                    0u8
-                }
-            }
-            state[idx] = new_state
-            if new_state == 2u8 {
-                alert_count = alert_count + 1u32
-            }
-            j += 1u64
-        }
+        let cur_v = std.simd.u32x4.from_array([
+            state[i].to_u32(),
+            state[i + 1u64].to_u32(),
+            state[i + 2u64].to_u32(),
+            state[i + 3u64].to_u32(),
+        ])
+        let lt_low = clamped_v < std.simd.f32x4.splat(0.15f32)
+        let lt_mid = clamped_v < std.simd.f32x4.splat(0.60f32)
+        let ge_high = clamped_v >= std.simd.f32x4.splat(0.85f32)
+        let ge_susp = clamped_v >= std.simd.f32x4.splat(0.35f32)
+        let zero_u = std.simd.u32x4.splat(0u32)
+        let ns_alert = std.simd.u32x4.select(
+            lt_low,
+            zero_u,
+            std.simd.u32x4.select(lt_mid, one_u, two_u),
+        )
+        let ns_susp = std.simd.u32x4.select(
+            ge_high,
+            two_u,
+            std.simd.u32x4.select(lt_low, zero_u, one_u),
+        )
+        let ns_idle = std.simd.u32x4.select(
+            ge_high,
+            two_u,
+            std.simd.u32x4.select(ge_susp, one_u, zero_u),
+        )
+        let next_state = std.simd.u32x4.select(
+            cur_v == two_u,
+            ns_alert,
+            std.simd.u32x4.select(cur_v == one_u, ns_susp, ns_idle),
+        )
+        let ns_a = std.simd.u32x4.to_array(next_state)
+        state[i] = ns_a[0].to_u8()
+        state[i + 1u64] = ns_a[1].to_u8()
+        state[i + 2u64] = ns_a[2].to_u8()
+        state[i + 3u64] = ns_a[3].to_u8()
+        alert_count += std.u32.popcount(std.simd.boolx4.bitmask(next_state == two_u))
         i += 4u64
     }
 

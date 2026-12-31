@@ -20,6 +20,7 @@ namespace infamous_game
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn veh_k_finite_mask8(v: simd<f32, 8>) -> simd<bool, 8> {
     let lim = std.simd.f32x8.splat(std.f32.from_bits(0x7F7FFFFFu32))
     std.simd.f32x8.abs(v) <= lim
@@ -27,6 +28,37 @@ priv fn veh_k_finite_mask8(v: simd<f32, 8>) -> simd<bool, 8> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn veh_k_all_finite(s: [f32], n: u64) -> bool {
+    let lim8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(s, i)
+        if !std.simd.boolx8.all(std.simd.f32x8.abs(v) <= lim8) {
+            return false
+        }
+        i += 8u64
+    }
+    let lim4 = std.simd.f32x4.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(s, i)
+        if !std.simd.boolx4.all(std.simd.f32x4.abs(v) <= lim4) {
+            return false
+        }
+        i += 4u64
+    }
+    while i < n {
+        if !std.f32.is_finite(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn veh_k_suspension_one(
     hd: f32,
     mut prev_comp: [f32],
@@ -126,12 +158,8 @@ pub fn native_game_wheel_suspension_batch(
     }
 
     // Validate all previous compression state before modifying any output.
-    let v: u64 = 0u64
-    while v < count {
-        if !std.f32.is_finite(prev_comp[v]) {
-            return -1i32
-        }
-        v += 1u64
+    if !veh_k_all_finite(prev_comp, count) {
+        return -1i32
     }
 
     let grounded: u32 = 0u32
@@ -357,28 +385,13 @@ pub fn native_game_rigid_integrate_batch(
     }
 
     // Validate every body's state before modifying any output.
-    let v: u64 = 0u64
-    while v < count {
-        let p = v * 3u64
-        let q = v * 4u64
-        if !std.f32.is_finite(inv_mass[v])
-            || !std.f32.is_finite(pos3[p])
-            || !std.f32.is_finite(pos3[p + 1u64])
-            || !std.f32.is_finite(pos3[p + 2u64])
-            || !std.f32.is_finite(quat4[q])
-            || !std.f32.is_finite(quat4[q + 1u64])
-            || !std.f32.is_finite(quat4[q + 2u64])
-            || !std.f32.is_finite(quat4[q + 3u64])
-            || !std.f32.is_finite(lin_vel3[p])
-            || !std.f32.is_finite(lin_vel3[p + 1u64])
-            || !std.f32.is_finite(lin_vel3[p + 2u64])
-            || !std.f32.is_finite(ang_vel3[p])
-            || !std.f32.is_finite(ang_vel3[p + 1u64])
-            || !std.f32.is_finite(ang_vel3[p + 2u64])
-        {
-            return -1i32
-        }
-        v += 1u64
+    if !veh_k_all_finite(inv_mass, count)
+        || !veh_k_all_finite(pos3, count3)
+        || !veh_k_all_finite(quat4, count4)
+        || !veh_k_all_finite(lin_vel3, count3)
+        || !veh_k_all_finite(ang_vel3, count3)
+    {
+        return -1i32
     }
 
     let lin_factor_raw = 1.0f32 - lin_damp * dt
@@ -620,6 +633,196 @@ pub fn native_game_rigid_integrate_batch(
             k += 1u64
         }
         i += 8u64
+    }
+
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let half4 = std.simd.f32x4.splat(0.5f32)
+    let gx_dt4 = std.simd.f32x4.splat(gx_dt)
+    let gy_dt4 = std.simd.f32x4.splat(gy_dt)
+    let gz_dt4 = std.simd.f32x4.splat(gz_dt)
+    let dt4 = std.simd.f32x4.splat(dt)
+    let lin_factor4 = std.simd.f32x4.splat(lin_factor)
+    let ang_factor4 = std.simd.f32x4.splat(ang_factor)
+    let eps4 = std.simd.f32x4.splat(1.0e-12f32)
+    while i + 4u64 <= count {
+        let p3 = i * 3u64
+        let q4 = i * 4u64
+        let pos_x4 = std.simd.f32x4.from_array([
+            pos3[p3], pos3[p3 + 3u64], pos3[p3 + 6u64], pos3[p3 + 9u64],
+        ])
+        let pos_y4 = std.simd.f32x4.from_array([
+            pos3[p3 + 1u64], pos3[p3 + 4u64], pos3[p3 + 7u64], pos3[p3 + 10u64],
+        ])
+        let pos_z4 = std.simd.f32x4.from_array([
+            pos3[p3 + 2u64], pos3[p3 + 5u64], pos3[p3 + 8u64], pos3[p3 + 11u64],
+        ])
+        let lv_x4 = std.simd.f32x4.from_array([
+            lin_vel3[p3], lin_vel3[p3 + 3u64], lin_vel3[p3 + 6u64], lin_vel3[p3 + 9u64],
+        ])
+        let lv_y4 = std.simd.f32x4.from_array([
+            lin_vel3[p3 + 1u64], lin_vel3[p3 + 4u64], lin_vel3[p3 + 7u64], lin_vel3[p3 + 10u64],
+        ])
+        let lv_z4 = std.simd.f32x4.from_array([
+            lin_vel3[p3 + 2u64], lin_vel3[p3 + 5u64], lin_vel3[p3 + 8u64], lin_vel3[p3 + 11u64],
+        ])
+        let av_x4 = std.simd.f32x4.from_array([
+            ang_vel3[p3], ang_vel3[p3 + 3u64], ang_vel3[p3 + 6u64], ang_vel3[p3 + 9u64],
+        ])
+        let av_y4 = std.simd.f32x4.from_array([
+            ang_vel3[p3 + 1u64], ang_vel3[p3 + 4u64], ang_vel3[p3 + 7u64], ang_vel3[p3 + 10u64],
+        ])
+        let av_z4 = std.simd.f32x4.from_array([
+            ang_vel3[p3 + 2u64], ang_vel3[p3 + 5u64], ang_vel3[p3 + 8u64], ang_vel3[p3 + 11u64],
+        ])
+        let q_x4 = std.simd.f32x4.from_array([
+            quat4[q4], quat4[q4 + 4u64], quat4[q4 + 8u64], quat4[q4 + 12u64],
+        ])
+        let q_y4 = std.simd.f32x4.from_array([
+            quat4[q4 + 1u64], quat4[q4 + 5u64], quat4[q4 + 9u64], quat4[q4 + 13u64],
+        ])
+        let q_z4 = std.simd.f32x4.from_array([
+            quat4[q4 + 2u64], quat4[q4 + 6u64], quat4[q4 + 10u64], quat4[q4 + 14u64],
+        ])
+        let q_w4 = std.simd.f32x4.from_array([
+            quat4[q4 + 3u64], quat4[q4 + 7u64], quat4[q4 + 11u64], quat4[q4 + 15u64],
+        ])
+        let m4 = std.simd.f32x4.load_slice(inv_mass, i)
+
+        let nv_x = std.simd.f32x4.mul(
+            std.simd.f32x4.add(lv_x4, gx_dt4),
+            lin_factor4,
+        )
+        let nv_y = std.simd.f32x4.mul(
+            std.simd.f32x4.add(lv_y4, gy_dt4),
+            lin_factor4,
+        )
+        let nv_z = std.simd.f32x4.mul(
+            std.simd.f32x4.add(lv_z4, gz_dt4),
+            lin_factor4,
+        )
+        let new_px4 = std.simd.f32x4.add(pos_x4, std.simd.f32x4.mul(nv_x, dt4))
+        let new_py4 = std.simd.f32x4.add(pos_y4, std.simd.f32x4.mul(nv_y, dt4))
+        let new_pz4 = std.simd.f32x4.add(pos_z4, std.simd.f32x4.mul(nv_z, dt4))
+        let w_x = std.simd.f32x4.mul(av_x4, ang_factor4)
+        let w_y = std.simd.f32x4.mul(av_y4, ang_factor4)
+        let w_z = std.simd.f32x4.mul(av_z4, ang_factor4)
+
+        let dqx = std.simd.f32x4.mul(
+            half4,
+            std.simd.f32x4.sub(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(w_x, q_w4),
+                    std.simd.f32x4.mul(w_y, q_z4),
+                ),
+                std.simd.f32x4.mul(w_z, q_y4),
+            ),
+        )
+        let dqy = std.simd.f32x4.mul(
+            half4,
+            std.simd.f32x4.sub(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(w_y, q_w4),
+                    std.simd.f32x4.mul(w_z, q_x4),
+                ),
+                std.simd.f32x4.mul(w_x, q_z4),
+            ),
+        )
+        let dqz = std.simd.f32x4.mul(
+            half4,
+            std.simd.f32x4.sub(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(w_z, q_w4),
+                    std.simd.f32x4.mul(w_x, q_y4),
+                ),
+                std.simd.f32x4.mul(w_y, q_x4),
+            ),
+        )
+        let dqw = std.simd.f32x4.neg(
+            std.simd.f32x4.mul(
+                half4,
+                std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(w_x, q_x4),
+                        std.simd.f32x4.mul(w_y, q_y4),
+                    ),
+                    std.simd.f32x4.mul(w_z, q_z4),
+                ),
+            ),
+        )
+        let nqx = std.simd.f32x4.add(q_x4, std.simd.f32x4.mul(dqx, dt4))
+        let nqy = std.simd.f32x4.add(q_y4, std.simd.f32x4.mul(dqy, dt4))
+        let nqz = std.simd.f32x4.add(q_z4, std.simd.f32x4.mul(dqz, dt4))
+        let nqw = std.simd.f32x4.add(q_w4, std.simd.f32x4.mul(dqw, dt4))
+        let len2 = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(nqx, nqx),
+                    std.simd.f32x4.mul(nqy, nqy),
+                ),
+                std.simd.f32x4.mul(nqz, nqz),
+            ),
+            std.simd.f32x4.mul(nqw, nqw),
+        )
+        let q_valid = (std.simd.f32x4.abs(len2) <= std.simd.f32x4.splat(std.f32.from_bits(0x7F7FFFFFu32)))
+            & (len2 > eps4)
+        let safe_len2 = std.simd.f32x4.select(q_valid, len2, one4)
+        let inv_len = std.simd.f32x4.div(
+            one4,
+            std.simd.f32x4.sqrt(safe_len2),
+        )
+        let rx = std.simd.f32x4.mul(nqx, inv_len)
+        let ry = std.simd.f32x4.mul(nqy, inv_len)
+        let rz = std.simd.f32x4.mul(nqz, inv_len)
+        let rw = std.simd.f32x4.mul(nqw, inv_len)
+        let rlim4 = std.simd.f32x4.splat(std.f32.from_bits(0x7F7FFFFFu32))
+        let norm_ok = q_valid
+            & (std.simd.f32x4.abs(rx) <= rlim4)
+            & (std.simd.f32x4.abs(ry) <= rlim4)
+            & (std.simd.f32x4.abs(rz) <= rlim4)
+            & (std.simd.f32x4.abs(rw) <= rlim4)
+        let out_qx = std.simd.f32x4.select(norm_ok, rx, zero4)
+        let out_qy = std.simd.f32x4.select(norm_ok, ry, zero4)
+        let out_qz = std.simd.f32x4.select(norm_ok, rz, zero4)
+        let out_qw = std.simd.f32x4.select(norm_ok, rw, one4)
+
+        let active_a = std.simd.boolx4.to_array(m4 > zero4)
+        let nvx_a = std.simd.f32x4.to_array(nv_x)
+        let nvy_a = std.simd.f32x4.to_array(nv_y)
+        let nvz_a = std.simd.f32x4.to_array(nv_z)
+        let px_a = std.simd.f32x4.to_array(new_px4)
+        let py_a = std.simd.f32x4.to_array(new_py4)
+        let pz_a = std.simd.f32x4.to_array(new_pz4)
+        let wx_a = std.simd.f32x4.to_array(w_x)
+        let wy_a = std.simd.f32x4.to_array(w_y)
+        let wz_a = std.simd.f32x4.to_array(w_z)
+        let qxa = std.simd.f32x4.to_array(out_qx)
+        let qya = std.simd.f32x4.to_array(out_qy)
+        let qza = std.simd.f32x4.to_array(out_qz)
+        let qwa = std.simd.f32x4.to_array(out_qw)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            if active_a[k] {
+                let bi = i + k
+                let bp = bi * 3u64
+                let bq = bi * 4u64
+                lin_vel3[bp] = nvx_a[k]
+                lin_vel3[bp + 1u64] = nvy_a[k]
+                lin_vel3[bp + 2u64] = nvz_a[k]
+                pos3[bp] = px_a[k]
+                pos3[bp + 1u64] = py_a[k]
+                pos3[bp + 2u64] = pz_a[k]
+                ang_vel3[bp] = wx_a[k]
+                ang_vel3[bp + 1u64] = wy_a[k]
+                ang_vel3[bp + 2u64] = wz_a[k]
+                quat4[bq] = qxa[k]
+                quat4[bq + 1u64] = qya[k]
+                quat4[bq + 2u64] = qza[k]
+                quat4[bq + 3u64] = qwa[k]
+            }
+            k += 1u64
+        }
+        i += 4u64
     }
 
     while i < count {

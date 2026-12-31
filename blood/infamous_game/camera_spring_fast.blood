@@ -20,8 +20,17 @@ namespace infamous_game
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cam_fast_plane_len(a: f32, b: f32, c: f32) -> f32 {
     std.f32.sqrt(a * a + b * b + c * c)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cam_fast_finite_mask8(v: simd<f32, 8>) -> simd<bool, 8> {
+    let lim = std.simd.f32x8.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    std.simd.f32x8.abs(v) <= lim
 }
 
 // ----------------------------------------------------------------------------
@@ -240,12 +249,12 @@ pub fn native_game_extract_frustum_planes_zo(
         return -1i32
     }
 
-    let i: u64 = 0u64
-    while i < 16u64 {
-        if !std.f32.is_finite(vp16[i]) {
-            return -1i32
-        }
-        i += 1u64
+    let vp_lo = std.simd.f32x8.load_slice(vp16, 0u64)
+    let vp_hi = std.simd.f32x8.load_slice(vp16, 8u64)
+    if !std.simd.boolx8.all(cam_fast_finite_mask8(vp_lo))
+        || !std.simd.boolx8.all(cam_fast_finite_mask8(vp_hi))
+    {
+        return -1i32
     }
 
     let r0a = vp16[0u64]
@@ -296,25 +305,15 @@ pub fn native_game_extract_frustum_planes_zo(
             std.simd.f32x8.mul(cv, cv),
         ),
     )
-    let a_chk = std.simd.f32x8.to_array(av)
-    let b_chk = std.simd.f32x8.to_array(bv)
-    let c_chk = std.simd.f32x8.to_array(cv)
-    let d_chk = std.simd.f32x8.to_array(dv)
-    let l_chk = std.simd.f32x8.to_array(len8)
-    let p: u32 = 0u32
-    while p < 6u32 {
-        let a = a_chk[p.to_u64()]
-        let b = b_chk[p.to_u64()]
-        let c = c_chk[p.to_u64()]
-        let d = d_chk[p.to_u64()]
-        let len = l_chk[p.to_u64()]
-        if !std.f32.is_finite(a) || !std.f32.is_finite(b)
-            || !std.f32.is_finite(c) || !std.f32.is_finite(d)
-            || !std.f32.is_finite(len) || len <= 1.0e-8f32
-        {
-            return -1i32
-        }
-        p += 1u32
+    let eps8 = std.simd.f32x8.splat(1.0e-8f32)
+    let valid_planes = cam_fast_finite_mask8(av)
+        & cam_fast_finite_mask8(bv)
+        & cam_fast_finite_mask8(cv)
+        & cam_fast_finite_mask8(dv)
+        & cam_fast_finite_mask8(len8)
+        & (len8 > eps8)
+    if (std.simd.boolx8.bitmask(valid_planes) & 0x3Fu32) != 0x3Fu32 {
+        return -1i32
     }
 
     let inv_len = std.simd.f32x8.div(
@@ -325,18 +324,29 @@ pub fn native_game_extract_frustum_planes_zo(
     let b_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(bv, inv_len))
     let c_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(cv, inv_len))
     let d_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(dv, inv_len))
-    let q: u32 = 0u32
-    while q < 6u32 {
-        let qi = q.to_u64()
-        let base = qi * 4u64
-        let pv = std.simd.f32x4.from_array([
-            a_out[qi],
-            b_out[qi],
-            c_out[qi],
-            d_out[qi],
-        ])
-        std.simd.f32x4.store_slice(pv, mut out_planes24, base)
-        q += 1u32
-    }
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            a_out[0], b_out[0], c_out[0], d_out[0],
+            a_out[1], b_out[1], c_out[1], d_out[1],
+        ]),
+        mut out_planes24,
+        0u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            a_out[2], b_out[2], c_out[2], d_out[2],
+            a_out[3], b_out[3], c_out[3], d_out[3],
+        ]),
+        mut out_planes24,
+        8u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            a_out[4], b_out[4], c_out[4], d_out[4],
+            a_out[5], b_out[5], c_out[5], d_out[5],
+        ]),
+        mut out_planes24,
+        16u64,
+    )
     1i32
 }

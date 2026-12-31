@@ -91,6 +91,7 @@ pub fn CarInst.empty() -> CarInst {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn car_va(a: u32) -> bool {
     a >= 0x10000u32 && a < 0xF0000000u32 && (a & 3u32) == 0u32
 }

@@ -97,11 +97,13 @@ pub fn SpuWorkloadRegistry.new() -> SpuWorkloadRegistry {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn workload_hash_slot(hash: u64) -> u64 {
     (hash >> 25u64) & 63u64
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn workload_static_name(image_id: i32, is_text: bool) -> str {
     if is_text {
         match image_id {
@@ -183,6 +185,7 @@ pub fn SpuWorkloadRegistry.register_all_workloads(mut r: SpuWorkloadRegistry) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn jobmod_hash_slot(lo: u64) -> u64 {
     ((lo >> 14u64) ^ (lo >> 40u64)) & 63u64
 }
@@ -353,6 +356,7 @@ pub fn SpuWorkloadRegistry.lookup_workload(r: SpuWorkloadRegistry, image_bytes: 
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn jobmod_static_name(image_id: i32) -> str {
     match image_id {
         200 => "jobmod_0308a0f1346d_e4E10",

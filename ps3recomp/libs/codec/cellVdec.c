@@ -40,6 +40,12 @@ typedef struct {
 
 static VdecSlot s_vdec[MAX_VDEC];
 
+/* Per-handle 16 KiB store scratch (pattern fill / odd-width UYVY row / pic
+ * item). Keeping it in BSS instead of on the helper stacks removes 16 KiB
+ * stack frames, stack-clash probes and stack-protector canaries from the
+ * picture and pic-item paths while keeping concurrent handles independent. */
+static u32 s_vdec_scratch[MAX_VDEC][4096];
+
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs.
  * Resolving the env var is outlined so hot entry frames only test one int. */
 static int s_vdec_verbose = -1;
@@ -147,9 +153,11 @@ static void vdec_store_fill(u32 ea, u8 val, size_t nbytes)
 /* Fill a 4-byte-aligned guest range with a repeated big-endian 32-bit word.
  * Streams a pre-repeated scratch block so a whole contiguous plane is one
  * sequence of large block stores instead of per-row stores; WWATCH and
- * reservation breaks are still reported word-for-word in byte order.
- * The scratch block lives here so the GetPicture entry frame stays tiny. */
-static VDEC_NOINLINE void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes)
+ * reservation breaks are still reported word-for-word in byte order. The
+ * caller supplies the handle's scratch block so this helper carries no 16 KiB
+ * stack frame. */
+static VDEC_NOINLINE void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes,
+                                                u8* scratch)
 {
     if (!nbytes)
         return;
@@ -157,8 +165,7 @@ static VDEC_NOINLINE void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes)
         for (size_t off = 0; off < nbytes; off += 4u)
             PS3_WW_CHECK(ea + (u32)off, word, 4);
     }
-    u8 scratch[16384];
-    size_t chunk = nbytes < sizeof(scratch) ? nbytes : sizeof(scratch);
+    size_t chunk = nbytes < 16384u ? nbytes : 16384u;
     chunk &= ~(size_t)3u;
     if (!chunk)
         return;
@@ -189,11 +196,11 @@ static VDEC_NOINLINE void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes)
 }
 
 /* Outlined odd-width UYVY fallback: builds one repeated row once and stores
- * it per scanline, keeping the 16 KiB row scratch out of GetPicture. */
+ * it per scanline in the handle's scratch block. */
 static VDEC_NOINLINE void vdec_store_uyvy_rows(u32 dst, u32 rowlen, u32 nwords,
-                                                 u32 h, u32 be_pattern)
+                                                 u32 h, u32 be_pattern,
+                                                 u32* row_words)
 {
-    u32 row_words[4096];
     for (u32 x = 0; x < nwords; x++)
         row_words[x] = be_pattern;
     const u8* row = (const u8*)row_words;
@@ -326,19 +333,17 @@ s32 cellVdecDecodeAu(CellVdecHandle handle, s32 mode, const CellVdecAuInfo* auIn
 
     VdecSlot* v = &s_vdec[handle];
 
-    /* CellVdecAuInfo mixes u32 and u64, so it comes across field by field: a
-     * big-endian u64 is high word first, and a word-at-a-time copy would put
-     * the two halves the wrong way round on a little-endian host. */
-    u32 au_ea = GUEST_EA(auInfo);
-    u32 raw[8];
-    vm_memcpy_from(raw, au_ea, sizeof(raw));
+    /* CellVdecAuInfo mixes u32 and u64, so read each guest field directly:
+     * big-endian u64s are high word first, and vm_read64 swaps the halves as
+     * one load. Reading in place avoids the temporary 32-byte word array (and
+     * the stack canary it pulled into this hot entry frame). */
+    const u32 au_ea = GUEST_EA(auInfo);
     CellVdecAuInfo au;
-    u64 raw64;
-    au.startAddr = ps3_bswap32(raw[0]);
-    au.size      = ps3_bswap32(raw[1]);
-    memcpy(&raw64, raw + 2, sizeof(raw64)); au.pts      = ps3_bswap64(raw64);
-    memcpy(&raw64, raw + 4, sizeof(raw64)); au.dts      = ps3_bswap64(raw64);
-    memcpy(&raw64, raw + 6, sizeof(raw64)); au.userData = ps3_bswap64(raw64);
+    au.startAddr = vm_read32(au_ea + 0u);
+    au.size      = vm_read32(au_ea + 4u);
+    au.pts       = vm_read64(au_ea + 8u);
+    au.dts       = vm_read64(au_ea + 16u);
+    au.userData  = vm_read64(au_ea + 24u);
 
     if (PPU_MEM_UNLIKELY(vdec_trace_on()))
         vdec_trace_decode_au(handle, au.startAddr, au.size, au.pts);
@@ -391,8 +396,8 @@ static void vdec_write_item(CellVdecHandle handle)
     const VdecSlot* v = &s_vdec[handle];
     const CellVdecPicItem* p = &v->lastPic;
     const u32 it = VDEC_ITEM_EA(handle), info = VDEC_INFO_EA(handle);
-    u8 be[0x100];
-    memset(be, 0, sizeof(be));
+    u8* be = (u8*)s_vdec_scratch[handle];
+    memset(be, 0, 0x100);
     /* Adjacent BE u32 fields pack into one 64-bit swap+store. */
     vdec_put_be64(be, 0x00, ((u64)v->codecType << 32) | (u64)p->startAddr);
     vdec_put_be64(be, 0x08, ((u64)p->size << 32) | 0x01000000ULL); /* u8 auNum = 1 */
@@ -403,7 +408,7 @@ static void vdec_write_item(CellVdecHandle handle)
     vdec_put_be64(be, 0x30, p->userData);              /* auUserData[0] */
     vdec_put_be32(be, 0x48, info);                     /* picInfo */
     vdec_put_be32(be, 0x80, ((u32)p->width << 16) | (u32)p->height);
-    vdec_store_be(it, be, sizeof(be));
+    vdec_store_be(it, be, 0x100u);
 }
 
 /* cellVdecGetPicItem(handle, &item): the NEXT picture's item, without
@@ -442,6 +447,7 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
     u32 type  = vm_read32(fmt_ea + 0);
     u8  alpha = vm_read8(fmt_ea + 8);
     u32 w = v->lastPic.width, h = v->lastPic.height;
+    u8* const scratch = (u8*)s_vdec_scratch[handle];
     switch (type) {
     case 0: case 1: {                                  /* ARGB32 / RGBA32 */
         const u32 rowlen = w * 4u;
@@ -450,7 +456,8 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
             vdec_store_fill(dst, 0, (size_t)rowlen * (size_t)h);
             return CELL_OK;
         }
-        vdec_store_pattern32(dst, pattern, (size_t)rowlen * (size_t)h);
+        vdec_store_pattern32(dst, pattern, (size_t)rowlen * (size_t)h,
+                             scratch);
         return CELL_OK; }
     case 2: {                                          /* UYVY: U Y V Y */
         const u32 rowlen = w * 2u;
@@ -458,10 +465,11 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
         const size_t store_bytes = (size_t)nwords * 4u;
         if (store_bytes == (size_t)rowlen) {
             vdec_store_pattern32(dst, 0x10801080u,
-                                 store_bytes * (size_t)h);
+                                 store_bytes * (size_t)h, scratch);
             return CELL_OK;
         }
-        vdec_store_uyvy_rows(dst, rowlen, nwords, h, ps3_bswap32(0x10801080u));
+        vdec_store_uyvy_rows(dst, rowlen, nwords, h, ps3_bswap32(0x10801080u),
+                             s_vdec_scratch[handle]);
         return CELL_OK; }
     default: {                                         /* YUV420 planar */
         const u32 lwords = w >> 2;

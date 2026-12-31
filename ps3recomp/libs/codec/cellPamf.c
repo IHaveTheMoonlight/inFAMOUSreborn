@@ -12,6 +12,13 @@
 #include <stdlib.h>   /* getenv */
 #include <string.h>
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+  #define PAMF_BIG_ENDIAN 1
+#else
+  #define PAMF_BIG_ENDIAN 0
+#endif
+
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs.
  * Resolving the env var is outlined so hot entry frames only test one int. */
 static int s_pamf_verbose = -1;
@@ -87,18 +94,30 @@ static inline int pamf_trace_on(void)
 #define PAMF_RAW_TYPE_USERDATA    6
 
 /* ---------------------------------------------------------------------------
- * Endian helpers (PAMF is big-endian)
+ * Endian helpers (PAMF is big-endian). A fixed-size memcpy compiles to one
+ * unaligned load plus a byte swap on little-endian hosts (and to a plain load
+ * on big-endian hosts) instead of four byte loads and shifts per field.
  * -----------------------------------------------------------------------*/
 static inline u32 be32(const void* p)
 {
-    const u8* b = (const u8*)p;
-    return ((u32)b[0] << 24) | ((u32)b[1] << 16) | ((u32)b[2] << 8) | b[3];
+    u32 v;
+    memcpy(&v, p, sizeof(v));
+#if PAMF_BIG_ENDIAN
+    return v;
+#else
+    return ps3_bswap32(v);
+#endif
 }
 
 static inline u16 be16(const void* p)
 {
-    const u8* b = (const u8*)p;
-    return (u16)(((u16)b[0] << 8) | b[1]);
+    u16 v;
+    memcpy(&v, p, sizeof(v));
+#if PAMF_BIG_ENDIAN
+    return v;
+#else
+    return ps3_bswap16(v);
+#endif
 }
 
 /* ---------------------------------------------------------------------------
@@ -121,23 +140,19 @@ static inline s32 raw_type_to_sdk(u8 rawType)
     return v ? (s32)(v - 1u) : -1;
 }
 
-static inline u8 sdk_type_code(u8 streamType)
-{
-    return streamType <= CELL_PAMF_STREAM_TYPE_USER_DATA
-         ? (u8)(streamType + 1u) : 0u;
-}
-
-/* Inverse of the nonzero entries in s_pamf_raw_type_map. The two tables are
- * one-to-one above zero, so scan loops can compare the raw descriptor byte
- * directly instead of chasing a dependent table load per descriptor. */
-static inline u8 sdk_code_to_raw_type(u8 code)
-{
-    if (code == (u8)(CELL_PAMF_STREAM_TYPE_PAMF_LPCM + 1u))
-        return PAMF_RAW_TYPE_LPCM;
-    if (code == (u8)(CELL_PAMF_STREAM_TYPE_AC3 + 1u))
-        return PAMF_RAW_TYPE_AC3;
-    return code;
-}
+/* Inverse of the nonzero entries in s_pamf_raw_type_map, indexed directly by
+ * SDK stream type (0 means invalid). A single table load replaces the
+ * range check plus LPCM/AC3 remap branches in the descriptor scans. The two
+ * tables are one-to-one above zero, so scan loops can compare the raw
+ * descriptor byte directly instead of chasing a dependent table load. */
+static const u8 s_pamf_sdk_raw_want[256] = {
+    [CELL_PAMF_STREAM_TYPE_AVC]        = PAMF_RAW_TYPE_AVC,
+    [CELL_PAMF_STREAM_TYPE_M2V]        = PAMF_RAW_TYPE_M2V,
+    [CELL_PAMF_STREAM_TYPE_ATRAC3PLUS] = PAMF_RAW_TYPE_ATRAC3PLUS,
+    [CELL_PAMF_STREAM_TYPE_PAMF_LPCM]  = PAMF_RAW_TYPE_LPCM,
+    [CELL_PAMF_STREAM_TYPE_AC3]        = PAMF_RAW_TYPE_AC3,
+    [CELL_PAMF_STREAM_TYPE_USER_DATA]  = PAMF_RAW_TYPE_USERDATA,
+};
 
 /* ---------------------------------------------------------------------------
  * Reader state lives HOST-side, keyed by the guest EA.
@@ -333,27 +348,16 @@ s32 cellPamfReaderGetNumberOfSpecificStreams(CellPamfReader* reader, u8 streamTy
     if (!reader)
         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
 
-    const u8 want_code = sdk_type_code(streamType);
-    if (!want_code)
+    const u8 raw_want = s_pamf_sdk_raw_want[streamType];
+    if (!raw_want)
         return 0;
-    const u8 raw_want = sdk_code_to_raw_type(want_code);
     const u8* desc = (const u8*)reader->pamfAddr + reader->streamTableOffset;
-    u32 count_streams = reader->numStreams;
+    const u32 count_streams = reader->numStreams;
     s32 count = 0;
-    /* Stream descriptors are 24 bytes apart; peel four to cut loop control. */
-    while (count_streams >= 4u) {
+    /* Stream tables hold a handful of 24-byte descriptors; a compact loop
+     * beats the peeled form for typical counts and shrinks the query code. */
+    for (u32 i = 0; i < count_streams; i++, desc += PAMF_STREAM_DESC_SIZE)
         count += (desc[0] == raw_want);
-        count += (desc[24] == raw_want);
-        count += (desc[48] == raw_want);
-        count += (desc[72] == raw_want);
-        desc += 4u * PAMF_STREAM_DESC_SIZE;
-        count_streams -= 4u;
-    }
-    while (count_streams) {
-        count += (desc[0] == raw_want);
-        desc += PAMF_STREAM_DESC_SIZE;
-        count_streams--;
-    }
     return count;
 }
 
@@ -363,48 +367,13 @@ s32 cellPamfReaderSetStreamWithType(CellPamfReader* reader, u8 streamType, u32 s
     if (!reader)
         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
 
-    const u8 want_code = sdk_type_code(streamType);
     const u32 count_streams = reader->numStreams;
-    if (!want_code || streamIndex >= count_streams)
+    const u8 raw_want = s_pamf_sdk_raw_want[streamType];
+    if (!raw_want || streamIndex >= count_streams)
         return (s32)CELL_PAMF_ERROR_STREAM_NOT_FOUND;
-    const u8 raw_want = sdk_code_to_raw_type(want_code);
     const u8* desc = (const u8*)reader->pamfAddr + reader->streamTableOffset;
     u32 found = 0;
-    u32 i = 0;
-    /* Peel four descriptors to cut loop control in the stream lookup. */
-    while (i + 4u <= count_streams) {
-        if (desc[0] == raw_want) {
-            if (found == streamIndex) {
-                reader->currentStream = (u8)i;
-                return CELL_OK;
-            }
-            found++;
-        }
-        if (desc[24] == raw_want) {
-            if (found == streamIndex) {
-                reader->currentStream = (u8)(i + 1u);
-                return CELL_OK;
-            }
-            found++;
-        }
-        if (desc[48] == raw_want) {
-            if (found == streamIndex) {
-                reader->currentStream = (u8)(i + 2u);
-                return CELL_OK;
-            }
-            found++;
-        }
-        if (desc[72] == raw_want) {
-            if (found == streamIndex) {
-                reader->currentStream = (u8)(i + 3u);
-                return CELL_OK;
-            }
-            found++;
-        }
-        desc += 4u * PAMF_STREAM_DESC_SIZE;
-        i += 4u;
-    }
-    for (; i < count_streams; i++, desc += PAMF_STREAM_DESC_SIZE) {
+    for (u32 i = 0; i < count_streams; i++, desc += PAMF_STREAM_DESC_SIZE) {
         if (desc[0] == raw_want) {
             if (found == streamIndex) {
                 reader->currentStream = (u8)i;

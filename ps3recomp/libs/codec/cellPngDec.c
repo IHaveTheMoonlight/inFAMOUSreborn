@@ -780,6 +780,8 @@ typedef struct {
     u8*               src_data;
     u32               src_size;
     int               src_allocated; /* 1 if we malloc'd src_data */
+    u32               scratch[4];    /* decoder info outputs (no stack canary) */
+    u8                pad_buf[1024]; /* pitched decode padding scratch */
     char              filename[CELL_PNGDEC_MAX_PATH]; /* host copy of guest path */
 } PngDecSubState;
 
@@ -1076,34 +1078,45 @@ s32 cellPngDecOpen(CellPngDecMainHandle mainHandle,
     return CELL_PNGDEC_ERROR_BUSY;
 }
 
-static void pngdec_write_be32_words(u32 addr, const u32* words, u32 nwords)
+static PNGDEC_ALWAYS_INLINE void pngdec_put_be32(u8* p, u32 v)
 {
-    u8 be_buf[36]; /* max 9 words */
-    const size_t nbytes = (size_t)nwords * 4u;
-    if (PPU_MEM_UNLIKELY(g_ww_hi && addr < g_ww_hi && (u64)addr + nbytes > g_ww_lo)) {
-        for (u32 i = 0; i < nwords; i++)
-            PS3_WW_CHECK(addr + i * 4u, words[i], 4);
-    }
-    for (u32 i = 0; i < nwords; i++) {
-        u32 w = ps3_bswap32(words[i]);
-        memcpy(be_buf + (size_t)i * 4u, &w, 4);
-    }
-    vm_memcpy_to(addr, be_buf, nbytes);
-    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
-        for (u32 i = 0; i < nwords; i++)
-            ppu_resv_break_store(addr + i * 4u);
-    }
+    const u32 w = ps3_bswap32(v);
+    memcpy(p, &w, 4);
 }
 
 /* CellPngDecInfo guest layout (7 x u32): imageWidth, imageHeight,
- * numComponents, colorSpace, bitDepth, interlaceMethod, chunkInformation. */
-static void pngdec_write_info(u32 addr, const CellPngDecInfo* in)
+ * numComponents, colorSpace, bitDepth, interlaceMethod, chunkInformation.
+ * Outlined with unrolled field stores: one guest block store, one local
+ * buffer frame and no per-call word-array loop in ReadHeader. */
+static PNGDEC_NOINLINE void pngdec_write_info(u32 addr, const CellPngDecInfo* in)
 {
-    const u32 words[7] = {
-        in->imageWidth, in->imageHeight, in->numComponents, in->colorSpace,
-        in->bitDepth, in->interlaceMethod, in->chunkInformation
-    };
-    pngdec_write_be32_words(addr, words, 7);
+    u8 be_buf[28];
+    if (PPU_MEM_UNLIKELY(g_ww_hi && addr < g_ww_hi && (u64)addr + 28u > g_ww_lo)) {
+        PS3_WW_CHECK(addr + 0u,  in->imageWidth, 4);
+        PS3_WW_CHECK(addr + 4u,  in->imageHeight, 4);
+        PS3_WW_CHECK(addr + 8u,  in->numComponents, 4);
+        PS3_WW_CHECK(addr + 12u, in->colorSpace, 4);
+        PS3_WW_CHECK(addr + 16u, in->bitDepth, 4);
+        PS3_WW_CHECK(addr + 20u, in->interlaceMethod, 4);
+        PS3_WW_CHECK(addr + 24u, in->chunkInformation, 4);
+    }
+    pngdec_put_be32(be_buf + 0u,  in->imageWidth);
+    pngdec_put_be32(be_buf + 4u,  in->imageHeight);
+    pngdec_put_be32(be_buf + 8u,  in->numComponents);
+    pngdec_put_be32(be_buf + 12u, in->colorSpace);
+    pngdec_put_be32(be_buf + 16u, in->bitDepth);
+    pngdec_put_be32(be_buf + 20u, in->interlaceMethod);
+    pngdec_put_be32(be_buf + 24u, in->chunkInformation);
+    vm_memcpy_to(addr, be_buf, sizeof(be_buf));
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        ppu_resv_break_store(addr + 0u);
+        ppu_resv_break_store(addr + 4u);
+        ppu_resv_break_store(addr + 8u);
+        ppu_resv_break_store(addr + 12u);
+        ppu_resv_break_store(addr + 16u);
+        ppu_resv_break_store(addr + 20u);
+        ppu_resv_break_store(addr + 24u);
+    }
 }
 
 #if PNGDEC_HAS_STB
@@ -1111,20 +1124,22 @@ static void pngdec_write_info(u32 addr, const CellPngDecInfo* in)
  * stack-protector frame out of the native-Block ReadHeader path. */
 static PNGDEC_NOINLINE s32 pngdec_header_stbi(PngDecSubState* sub, u32 info_addr)
 {
-    int w, h, comp;
-    if (!stbi_info_from_memory(sub->src_data, (int)sub->src_size, &w, &h, &comp)) {
+    int* const w = (int*)&sub->scratch[0];
+    int* const h = (int*)&sub->scratch[1];
+    int* const comp = (int*)&sub->scratch[2];
+    if (!stbi_info_from_memory(sub->src_data, (int)sub->src_size, w, h, comp)) {
         pngdec_log_stbi_info_fail();
         return CELL_PNGDEC_ERROR_HEADER;
     }
 
-    sub->info.imageWidth    = (u32)w;
-    sub->info.imageHeight   = (u32)h;
-    sub->info.numComponents = (u32)comp;
+    sub->info.imageWidth    = (u32)*w;
+    sub->info.imageHeight   = (u32)*h;
+    sub->info.numComponents = (u32)*comp;
     sub->info.bitDepth      = 8;
     sub->info.interlaceMethod = 0;
     sub->info.chunkInformation = 0;
 
-    switch (comp) {
+    switch (*comp) {
         case 1: sub->info.colorSpace = CELL_PNGDEC_GRAYSCALE; break;
         case 2: sub->info.colorSpace = CELL_PNGDEC_GRAYSCALE_ALPHA; break;
         case 3: sub->info.colorSpace = CELL_PNGDEC_RGB; break;
@@ -1133,7 +1148,7 @@ static PNGDEC_NOINLINE s32 pngdec_header_stbi(PngDecSubState* sub, u32 info_addr
     }
 
     if (PPU_MEM_UNLIKELY(pngdec_trace_on()))
-        pngdec_log_trace_info_stbi((u32)w, (u32)h, (u32)comp);
+        pngdec_log_trace_info_stbi((u32)*w, (u32)*h, (u32)*comp);
 
     sub->header_read = 1;
     pngdec_write_info(info_addr, &sub->info);
@@ -1160,10 +1175,15 @@ s32 cellPngDecReadHeader(CellPngDecMainHandle mainHandle,
     if (pngdec_load_source(sub) < 0)
         return CELL_PNGDEC_ERROR_OPEN_FILE;
 
-    /* Native Blood v5 PNG header parser (ps3_hle_codec, Module #16, zero shims) */
+    /* Native Blood v5 PNG header parser (ps3_hle_codec, Module #16, zero shims).
+     * Outputs land in the handle state so no address-taken stack locals pull a
+     * stack-protector canary into this entry frame. */
     {
-        u32 bw = 0, bh = 0, bct = 0, bbd = 0;
-        if (blood_hybrid_png_decode_info(sub->src_data, sub->src_size, &bw, &bh, &bct, &bbd)) {
+        u32* const out = sub->scratch;
+        out[0] = out[1] = out[2] = out[3] = 0;
+        if (blood_hybrid_png_decode_info(sub->src_data, sub->src_size,
+                                         &out[0], &out[1], &out[2], &out[3])) {
+            const u32 bw = out[0], bh = out[1], bct = out[2], bbd = out[3];
             sub->info.imageWidth = bw;
             sub->info.imageHeight = bh;
             sub->info.bitDepth = bbd ? bbd : 8u;
@@ -1233,7 +1253,38 @@ s32 cellPngDecReadHeader(CellPngDecMainHandle mainHandle,
  * outputColorAlpha.
  * CellPngDecOutParam guest layout: outputWidthByte(u64 @0), then u32s at
  * +8 width, +12 height, +16 components, +20 bitDepth, +24 mode, +28 colorSpace,
- * +32 useMemorySpace. */
+ * +32 useMemorySpace. Outlined so SetParameter keeps no 36-byte pack buffer
+ * or stack canary in its entry frame. */
+static PNGDEC_NOINLINE void pngdec_store_out_param(u32 addr, u64 widthByte,
+                                                   u32 width, u32 height,
+                                                   u32 comp, u32 out_cs)
+{
+    u8 be_out[36];
+    u32 out_words[7];
+    out_words[0] = width;
+    out_words[1] = height;
+    out_words[2] = comp;
+    out_words[3] = 8u;
+    out_words[4] = 0u;
+    out_words[5] = out_cs;
+    out_words[6] = (u32)(widthByte * height);
+    const u64 be_wb = ps3_bswap64(widthByte);
+    memcpy(be_out, &be_wb, 8);
+    for (u32 i = 0; i < 7; i++)
+        pngdec_put_be32(be_out + 8u + (size_t)i * 4u, out_words[i]);
+    if (PPU_MEM_UNLIKELY(g_ww_hi && addr < g_ww_hi && (u64)addr + 36u > g_ww_lo)) {
+        PS3_WW_CHECK(addr + 0u, widthByte, 8);
+        for (u32 i = 0; i < 7; i++)
+            PS3_WW_CHECK(addr + 8u + i * 4u, out_words[i], 4);
+    }
+    vm_memcpy_to(addr, be_out, sizeof(be_out));
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        ppu_resv_break_store(addr + 0u);
+        for (u32 i = 0; i < 7; i++)
+            ppu_resv_break_store(addr + 8u + i * 4u);
+    }
+}
+
 s32 cellPngDecSetParameter(CellPngDecMainHandle mainHandle,
                            CellPngDecSubHandle subHandle,
                            u32 inParam_addr, u32 outParam_addr)
@@ -1250,15 +1301,13 @@ s32 cellPngDecSetParameter(CellPngDecMainHandle mainHandle,
     if (!sub->header_read)
         return CELL_PNGDEC_ERROR_SEQ;
 
-    u32 raw_in[7];
-    vm_memcpy_from(raw_in, inParam_addr, sizeof(raw_in));
-    sub->in_param.commandPtr        = ps3_bswap32(raw_in[0]);
-    sub->in_param.outputMode        = ps3_bswap32(raw_in[1]);
-    sub->in_param.outputColorSpace  = ps3_bswap32(raw_in[2]);
-    sub->in_param.outputBitDepth    = ps3_bswap32(raw_in[3]);
-    sub->in_param.outputPackFlag    = ps3_bswap32(raw_in[4]);
-    sub->in_param.outputAlphaSelect = ps3_bswap32(raw_in[5]);
-    sub->in_param.outputColorAlpha  = ps3_bswap32(raw_in[6]);
+    sub->in_param.commandPtr        = vm_read32(inParam_addr + 0u);
+    sub->in_param.outputMode        = vm_read32(inParam_addr + 4u);
+    sub->in_param.outputColorSpace  = vm_read32(inParam_addr + 8u);
+    sub->in_param.outputBitDepth    = vm_read32(inParam_addr + 12u);
+    sub->in_param.outputPackFlag    = vm_read32(inParam_addr + 16u);
+    sub->in_param.outputAlphaSelect = vm_read32(inParam_addr + 20u);
+    sub->in_param.outputColorAlpha  = vm_read32(inParam_addr + 24u);
     sub->param_set = 1;
 
     if (PPU_MEM_UNLIKELY(pngdec_trace_on()))
@@ -1273,47 +1322,62 @@ s32 cellPngDecSetParameter(CellPngDecMainHandle mainHandle,
         out_cs != CELL_PNGDEC_COLOR_SPACE_ARGB)
         out_cs = CELL_PNGDEC_COLOR_SPACE_RGBA;
 
-    u64 widthByte = (u64)(sub->info.imageWidth * out_comp);
-    {
-        u64 be_wb = ps3_bswap64(widthByte);
-        u32 out_words[7] = {
-            sub->info.imageWidth,                      /* +8  outputWidth */
-            sub->info.imageHeight,                     /* +12 outputHeight */
-            out_comp,                                  /* +16 outputComponents */
-            8u,                                        /* +20 outputBitDepth */
-            0u,                                        /* +24 outputMode (top-to-bottom) */
-            out_cs,                                    /* +28 outputColorSpace */
-            (u32)(widthByte * sub->info.imageHeight)   /* +32 useMemorySpace */
-        };
-        u8 be_out[36];
-        memcpy(be_out, &be_wb, 8);
-        for (u32 i = 0; i < 7; i++) {
-            u32 w = ps3_bswap32(out_words[i]);
-            memcpy(be_out + 8 + (size_t)i * 4u, &w, 4);
-        }
-        if (PPU_MEM_UNLIKELY(g_ww_hi && outParam_addr < g_ww_hi && (u64)outParam_addr + 36u > g_ww_lo)) {
-            PS3_WW_CHECK(outParam_addr + 0, widthByte, 8);
-            for (u32 i = 0; i < 7; i++)
-                PS3_WW_CHECK(outParam_addr + 8 + i * 4u, out_words[i], 4);
-        }
-        vm_memcpy_to(outParam_addr, be_out, sizeof(be_out));
-        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
-            ppu_resv_break_store(outParam_addr + 0);
-            for (u32 i = 0; i < 7; i++)
-                ppu_resv_break_store(outParam_addr + 8 + i * 4u);
-        }
-    }
-
+    const u64 widthByte = (u64)(sub->info.imageWidth * out_comp);
+    pngdec_store_out_param(outParam_addr, widthByte, sub->info.imageWidth,
+                           sub->info.imageHeight, out_comp, out_cs);
     return CELL_OK;
 }
 
+/* Fallback for an unexpected status value (the codec only produces FINISH/STOP). */
+static PNGDEC_NOINLINE void pngdec_write_outinfo_other(u32 addr, u32 status)
+{
+    u8 be[16] = {0};
+    pngdec_put_be32(be + 12u, status);
+    if (PPU_MEM_UNLIKELY(g_ww_hi && addr < g_ww_hi && (u64)addr + 16u > g_ww_lo)) {
+        PS3_WW_CHECK(addr + 0u, 0u, 4);
+        PS3_WW_CHECK(addr + 4u, 0u, 4);
+        PS3_WW_CHECK(addr + 8u, 0u, 4);
+        PS3_WW_CHECK(addr + 12u, status, 4);
+    }
+    vm_memcpy_to(addr, be, sizeof(be));
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        ppu_resv_break_store(addr + 0u);
+        ppu_resv_break_store(addr + 4u);
+        ppu_resv_break_store(addr + 8u);
+        ppu_resv_break_store(addr + 12u);
+    }
+}
+
 /* CellPngDecDataOutInfo guest layout (4 x u32): chunkInformation, numText,
- * numUnknownChunk, status. */
-static void pngdec_write_outinfo(u32 addr, u32 status)
+ * numUnknownChunk, status. FINISH (0) and STOP (1) are the only statuses the
+ * codec produces, so build them from static big-endian templates without a
+ * stack buffer or per-word swap loop; the helper stays out of line to keep
+ * the coherence/reservation scan in one place. */
+static PNGDEC_NOINLINE void pngdec_write_outinfo(u32 addr, u32 status)
 {
     if (!addr) return;
-    const u32 words[4] = { 0u, 0u, 0u, status };
-    pngdec_write_be32_words(addr, words, 4);
+    if (PPU_MEM_UNLIKELY(status > 1u)) {
+        pngdec_write_outinfo_other(addr, status);
+        return;
+    }
+    static const u8 be_zero16[16] = {0};
+    static const u8 be_stop16[16] = {
+        0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 1
+    };
+    const u8* src = status ? be_stop16 : be_zero16;
+    if (PPU_MEM_UNLIKELY(g_ww_hi && addr < g_ww_hi && (u64)addr + 16u > g_ww_lo)) {
+        PS3_WW_CHECK(addr + 0u, 0u, 4);
+        PS3_WW_CHECK(addr + 4u, 0u, 4);
+        PS3_WW_CHECK(addr + 8u, 0u, 4);
+        PS3_WW_CHECK(addr + 12u, status, 4);
+    }
+    vm_memcpy_to(addr, src, 16u);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        ppu_resv_break_store(addr + 0u);
+        ppu_resv_break_store(addr + 4u);
+        ppu_resv_break_store(addr + 8u);
+        ppu_resv_break_store(addr + 12u);
+    }
 }
 
 #if PNGDEC_HAS_STB
@@ -1323,25 +1387,27 @@ static PNGDEC_NOINLINE s32 pngdec_decode_stbi(PngDecSubState* sub, u32 data_addr
                                                u32 desired_comp, int swizzle_argb,
                                                u64 dst_pitch, u32 dataOutInfo_addr)
 {
-    int w, h, comp;
+    int* const w = (int*)&sub->scratch[0];
+    int* const h = (int*)&sub->scratch[1];
+    int* const comp = (int*)&sub->scratch[2];
     u8* pixels = stbi_load_from_memory(sub->src_data, (int)sub->src_size,
-                                       &w, &h, &comp, (int)desired_comp);
+                                       w, h, comp, (int)desired_comp);
     if (!pixels) {
         pngdec_log_stbi_load_fail();
         pngdec_write_outinfo(dataOutInfo_addr, CELL_PNGDEC_DEC_STATUS_STOP);
         return CELL_PNGDEC_ERROR_STREAM_FORMAT;
     }
 
-    u32 row_bytes = (u32)w * desired_comp;
+    u32 row_bytes = (u32)*w * desired_comp;
     u64 eff_pitch = (dst_pitch < row_bytes) ? row_bytes : dst_pitch;
 
     /* Single-pass fused RGBA->ARGB swizzle + row copy into guest buffer. */
-    pngdec_write_pixels(data_addr, pixels, (u32)w, (u32)h, desired_comp,
+    pngdec_write_pixels(data_addr, pixels, (u32)*w, (u32)*h, desired_comp,
                         swizzle_argb, eff_pitch);
     stbi_image_free(pixels);
 
     if (PPU_MEM_UNLIKELY(pngdec_trace_on()))
-        pngdec_log_trace_decoded_stbi((u32)w, (u32)h, data_addr, eff_pitch, row_bytes);
+        pngdec_log_trace_decoded_stbi((u32)*w, (u32)*h, data_addr, eff_pitch, row_bytes);
 
     pngdec_write_outinfo(dataOutInfo_addr, CELL_PNGDEC_DEC_STATUS_FINISH);
     return CELL_OK;
@@ -1356,9 +1422,11 @@ static PNGDEC_NOINLINE int pngdec_decode_temp(PngDecSubState* sub, u32 data_addr
 {
     u8* pixels = (u8*)malloc((size_t)total_cap);
     if (pixels) {
-        u32 bw = 0, bh = 0;
+        u32* const out = sub->scratch;
+        out[0] = out[1] = 0;
         if (blood_hybrid_png_decode_rgba(sub->src_data, sub->src_size, desired_comp,
-                                         pixels, (u32)total_cap, &bw, &bh)) {
+                                         pixels, (u32)total_cap, &out[0], &out[1])) {
+            const u32 bw = out[0], bh = out[1];
             pngdec_write_pixels(data_addr, pixels, bw, bh, desired_comp,
                                 swizzle_argb, dst_pitch);
             free(pixels);
@@ -1384,7 +1452,6 @@ static PNGDEC_NOINLINE int pngdec_decode_pitched(PngDecSubState* sub, u8* data_h
 {
     const u32 bh_total = sub->info.imageHeight;
     const size_t pad_total = pngdec_padded_bytes(tight_row, bh_total, dst_pitch);
-    u8 pad_stack[1024];
     u8* pad_save = NULL;
     int pad_heap = 0;
     int have_pad = 1;
@@ -1393,8 +1460,8 @@ static PNGDEC_NOINLINE int pngdec_decode_pitched(PngDecSubState* sub, u8* data_h
     if (pad_total > 4096u && (u64)pad_total * 16u > total_cap)
         have_pad = 0;
     if (have_pad && pad_total) {
-        if (pad_total <= sizeof(pad_stack)) {
-            pad_save = pad_stack;
+        if (pad_total <= sizeof(sub->pad_buf)) {
+            pad_save = sub->pad_buf;
         } else {
             pad_save = (u8*)malloc(pad_total);
             if (!pad_save)
@@ -1404,12 +1471,14 @@ static PNGDEC_NOINLINE int pngdec_decode_pitched(PngDecSubState* sub, u8* data_h
         }
     }
     if (have_pad) {
-        u32 bw = 0, bh = 0;
+        u32* const out = sub->scratch;
+        out[0] = out[1] = 0;
         if (pad_save)
             pngdec_padded_copy(data_host, tight_row, bh_total, dst_pitch, pad_save, 1);
         const int ok = blood_hybrid_png_decode_rgba(sub->src_data, sub->src_size,
                                                     desired_comp, data_host,
-                                                    (u32)total_cap, &bw, &bh);
+                                                    (u32)total_cap, &out[0], &out[1]);
+        const u32 bw = out[0], bh = out[1];
         if (ok)
             pngdec_expand_pitched(data_host, bw, bh, desired_comp, swizzle_argb, dst_pitch);
         if (pad_save) {
@@ -1449,9 +1518,11 @@ static PNGDEC_NOINLINE int pngdec_decode_native(PngDecSubState* sub, u32 data_ad
     if (src_disjoint) {
         if (dst_pitch <= expected_row) {
             /* Zero-copy direct decode into guest buffer (avoids malloc/mmap + memcpy). */
-            u32 bw = 0, bh = 0;
+            u32* const out = sub->scratch;
+            out[0] = out[1] = 0;
             if (blood_hybrid_png_decode_rgba(sub->src_data, sub->src_size, desired_comp,
-                                             data_host, (u32)total_cap, &bw, &bh)) {
+                                             data_host, (u32)total_cap, &out[0], &out[1])) {
+                const u32 bw = out[0], bh = out[1];
                 if (swizzle_argb)
                     pngdec_rgba_to_argb_inplace(data_host, (size_t)bw * (size_t)bh * 4u);
                 if (PPU_MEM_UNLIKELY(pngdec_trace_on()))

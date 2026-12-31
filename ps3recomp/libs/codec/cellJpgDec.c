@@ -411,6 +411,7 @@ typedef struct {
     u8*               src_data;
     u32               src_size;
     int               src_allocated;
+    u32               scratch[3]; /* decoder info outputs (no stack canary) */
 } JpgDecSubState;
 
 static JpgDecMainState s_jpg_main[JPGDEC_MAX_HANDLES];
@@ -640,63 +641,78 @@ static void jpgdec_in_param_load(CellJpgDecInParam* h,
         memset(h, 0, sizeof(*h));
         return;
     }
-    const u32 n = (u32)(sizeof(*h) / 4);   /* all u32 */
-    u32 raw[8];
-    vm_memcpy_from(raw, ea, (size_t)n * 4u);
-    u32* w = (u32*)h;
-    for (u32 i = 0; i < n; i++)
-        w[i] = ps3_bswap32(raw[i]);
+    /* Field reads avoid the temporary word array (and its stack canary). */
+    h->commandPtr       = vm_read32(ea + (u32)offsetof(CellJpgDecInParam, commandPtr));
+    h->outputMode       = vm_read32(ea + (u32)offsetof(CellJpgDecInParam, outputMode));
+    h->outputColorSpace = vm_read32(ea + (u32)offsetof(CellJpgDecInParam, outputColorSpace));
+    h->downScale        = vm_read32(ea + (u32)offsetof(CellJpgDecInParam, downScale));
+    h->outputBitDepth   = vm_read32(ea + (u32)offsetof(CellJpgDecInParam, outputBitDepth));
+}
+
+static JPGDEC_ALWAYS_INLINE void jpgdec_put_be32(u8* p, u32 v)
+{
+    const u32 w = ps3_bswap32(v);
+    memcpy(p, &w, 4);
 }
 
 /* CellJpgDecInfo is four consecutive u32. */
-static void jpgdec_info_store(u32 ea, const CellJpgDecInfo* h)
+static JPGDEC_NOINLINE void jpgdec_info_store(u32 ea, const CellJpgDecInfo* h)
 {
     if (!ea)
         return;
-    const u32 n = (u32)(sizeof(*h) / 4);
-    const u32* w = (const u32*)h;
-    u8 be_buf[32];
-    const size_t nbytes = (size_t)n * 4u;
-    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + nbytes > g_ww_lo)) {
-        for (u32 i = 0; i < n; i++)
-            PS3_WW_CHECK(ea + i * 4u, w[i], 4);
+    u8 be_buf[16];
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + 16u > g_ww_lo)) {
+        PS3_WW_CHECK(ea + 0u, h->imageWidth, 4);
+        PS3_WW_CHECK(ea + 4u, h->imageHeight, 4);
+        PS3_WW_CHECK(ea + 8u, h->numComponents, 4);
+        PS3_WW_CHECK(ea + 12u, h->colorSpace, 4);
     }
-    for (u32 i = 0; i < n; i++) {
-        u32 v = ps3_bswap32(w[i]);
-        memcpy(be_buf + (size_t)i * 4u, &v, 4);
-    }
-    vm_memcpy_to(ea, be_buf, nbytes);
+    jpgdec_put_be32(be_buf + 0u, h->imageWidth);
+    jpgdec_put_be32(be_buf + 4u, h->imageHeight);
+    jpgdec_put_be32(be_buf + 8u, h->numComponents);
+    jpgdec_put_be32(be_buf + 12u, h->colorSpace);
+    vm_memcpy_to(ea, be_buf, sizeof(be_buf));
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
-        for (u32 i = 0; i < n; i++)
-            ppu_resv_break_store(ea + i * 4u);
+        ppu_resv_break_store(ea + 0u);
+        ppu_resv_break_store(ea + 4u);
+        ppu_resv_break_store(ea + 8u);
+        ppu_resv_break_store(ea + 12u);
     }
 }
 
-static void jpgdec_out_param_store(u32 ea, const CellJpgDecOutParam* h)
+/* Outlined scalar serialisation keeps host_out and its canary out of
+ * cellJpgDecSetParameter. */
+static JPGDEC_NOINLINE void jpgdec_out_param_store(u32 ea, u64 outputWidthByte,
+                                                    u32 outputWidth, u32 outputHeight,
+                                                    u32 outputComponents, u32 outputMode,
+                                                    u32 outputColorSpace, u32 downScale,
+                                                    u32 useMemorySpace)
 {
     if (!ea)
         return;
-    const u64 be_wb = ps3_bswap64(h->outputWidthByte);
-    const u32 words[7] = {
-        h->outputWidth, h->outputHeight, h->outputComponents, h->outputMode,
-        h->outputColorSpace, h->downScale, h->useMemorySpace
-    };
+    const u64 be_wb = ps3_bswap64(outputWidthByte);
+    u32 words[7];
+    words[0] = outputWidth;
+    words[1] = outputHeight;
+    words[2] = outputComponents;
+    words[3] = outputMode;
+    words[4] = outputColorSpace;
+    words[5] = downScale;
+    words[6] = useMemorySpace;
     u8 be_buf[36];
     memcpy(be_buf, &be_wb, 8);
-    for (u32 i = 0; i < 7; i++) {
-        u32 v = ps3_bswap32(words[i]);
-        memcpy(be_buf + 8 + (size_t)i * 4u, &v, 4);
-    }
+    for (u32 i = 0; i < 7; i++)
+        jpgdec_put_be32(be_buf + 8u + (size_t)i * 4u, words[i]);
     if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + sizeof(be_buf) > g_ww_lo)) {
-        PS3_WW_CHECK(ea + 0, h->outputWidthByte, 8);
+        PS3_WW_CHECK(ea + 0u, outputWidthByte, 8);
         for (u32 i = 0; i < 7; i++)
-            PS3_WW_CHECK(ea + 8 + i * 4u, words[i], 4);
+            PS3_WW_CHECK(ea + 8u + i * 4u, words[i], 4);
     }
     vm_memcpy_to(ea, be_buf, sizeof(be_buf));
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
-        ppu_resv_break_store(ea + 0);
+        ppu_resv_break_store(ea + 0u);
         for (u32 i = 0; i < 7; i++)
-            ppu_resv_break_store(ea + 8 + i * 4u);
+            ppu_resv_break_store(ea + 8u + i * 4u);
     }
 }
 
@@ -705,24 +721,26 @@ static void jpgdec_out_param_store(u32 ea, const CellJpgDecOutParam* h)
  * native-Block entry frames. */
 static JPGDEC_NOINLINE s32 jpgdec_header_stbi(JpgDecSubState* sub, u32 info_ea)
 {
-    int w, h, comp;
-    if (!stbi_info_from_memory(sub->src_data, (int)sub->src_size, &w, &h, &comp)) {
+    int* const w = (int*)&sub->scratch[0];
+    int* const h = (int*)&sub->scratch[1];
+    int* const comp = (int*)&sub->scratch[2];
+    if (!stbi_info_from_memory(sub->src_data, (int)sub->src_size, w, h, comp)) {
         jpgdec_log_stbi_info_fail();
         return CELL_JPGDEC_ERROR_HEADER;
     }
 
-    sub->info.imageWidth    = (u32)w;
-    sub->info.imageHeight   = (u32)h;
-    sub->info.numComponents = (u32)comp;
+    sub->info.imageWidth    = (u32)*w;
+    sub->info.imageHeight   = (u32)*h;
+    sub->info.numComponents = (u32)*comp;
 
-    switch (comp) {
+    switch (*comp) {
         case 1: sub->info.colorSpace = CELL_JPGDEC_GRAYSCALE; break;
         case 3: sub->info.colorSpace = CELL_JPGDEC_RGB;       break;
         default: sub->info.colorSpace = CELL_JPGDEC_RGB;      break;
     }
 
     if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-        jpgdec_log_trace_info_stbi((u32)w, (u32)h, (u32)comp);
+        jpgdec_log_trace_info_stbi((u32)*w, (u32)*h, (u32)*comp);
 
     sub->header_read = 1;
     jpgdec_info_store(info_ea, &sub->info);
@@ -733,17 +751,19 @@ static JPGDEC_NOINLINE s32 jpgdec_decode_stbi(JpgDecSubState* sub, u32 data_addr
                                                u32 desired_comp, int swizzle_argb,
                                                u32 datainfo_addr)
 {
-    int w, h, comp;
+    int* const w = (int*)&sub->scratch[0];
+    int* const h = (int*)&sub->scratch[1];
+    int* const comp = (int*)&sub->scratch[2];
 
     u8* pixels = stbi_load_from_memory(sub->src_data, (int)sub->src_size,
-                                        &w, &h, &comp, (int)desired_comp);
+                                        w, h, comp, (int)desired_comp);
     if (!pixels) {
         jpgdec_log_stbi_load_fail();
         if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_STOP);
         return CELL_JPGDEC_ERROR_STREAM_FORMAT;
     }
 
-    u32 total = (u32)w * (u32)h * desired_comp;
+    u32 total = (u32)*w * (u32)*h * desired_comp;
     u8* data_host = vm_base + data_addr;
 
     /* Single-pass fused RGBA->ARGB swizzle + copy (PS3 native ARGB order). */
@@ -754,7 +774,7 @@ static JPGDEC_NOINLINE s32 jpgdec_decode_stbi(JpgDecSubState* sub, u32 data_addr
     stbi_image_free(pixels);
 
     if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-        jpgdec_log_trace_decoded_stbi((u32)w, (u32)h, total, data_addr);
+        jpgdec_log_trace_decoded_stbi((u32)*w, (u32)*h, total, data_addr);
 
     if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
     return CELL_OK;
@@ -782,9 +802,11 @@ static JPGDEC_NOINLINE int jpgdec_decode_native(JpgDecSubState* sub, u32 data_ad
                              (sub->src_data + sub->src_size <= data_host);
     if (src_disjoint) {
         /* Zero-copy direct decode into guest buffer (avoids malloc/mmap + memcpy). */
-        u32 bw = 0, bh = 0;
+        u32* const out = sub->scratch;
+        out[0] = out[1] = 0;
         if (blood_hybrid_jpg_decode_rgba(sub->src_data, sub->src_size, desired_comp,
-                                         data_host, (u32)total_cap, &bw, &bh)) {
+                                         data_host, (u32)total_cap, &out[0], &out[1])) {
+            const u32 bw = out[0], bh = out[1];
             u32 total = bw * bh * desired_comp;
             if (swizzle_argb)
                 jpgdec_rgba_to_argb_inplace(data_host, total);
@@ -799,9 +821,11 @@ static JPGDEC_NOINLINE int jpgdec_decode_native(JpgDecSubState* sub, u32 data_ad
 
     u8* pixels = (u8*)malloc((size_t)total_cap);
     if (pixels) {
-        u32 bw = 0, bh = 0;
+        u32* const out = sub->scratch;
+        out[0] = out[1] = 0;
         if (blood_hybrid_jpg_decode_rgba(sub->src_data, sub->src_size, desired_comp,
-                                         pixels, (u32)total_cap, &bw, &bh)) {
+                                         pixels, (u32)total_cap, &out[0], &out[1])) {
+            const u32 bw = out[0], bh = out[1];
             u32 total = bw * bh * desired_comp;
             if (swizzle_argb)
                 jpgdec_copy_rgba_to_argb(data_host, pixels, total);
@@ -923,10 +947,14 @@ s32 cellJpgDecReadHeader(CellJpgDecMainHandle mainHandle,
     if (jpgdec_load_source(sub) < 0)
         return CELL_JPGDEC_ERROR_OPEN_FILE;
 
-    /* Native Blood v5 JPEG header parser (ps3_hle_codec, Module #16, zero shims) */
+    /* Native Blood v5 JPEG header parser (ps3_hle_codec, Module #16, zero shims).
+     * Outputs land in handle state so the entry frame needs no canary. */
     {
-        u32 bw = 0, bh = 0, bc = 0;
-        if (blood_hybrid_jpg_decode_info(sub->src_data, sub->src_size, &bw, &bh, &bc)) {
+        u32* const out = sub->scratch;
+        out[0] = out[1] = out[2] = 0;
+        if (blood_hybrid_jpg_decode_info(sub->src_data, sub->src_size,
+                                         &out[0], &out[1], &out[2])) {
+            const u32 bw = out[0], bh = out[1], bc = out[2];
             sub->info.imageWidth    = bw;
             sub->info.imageHeight   = bh;
             sub->info.numComponents = bc;
@@ -997,41 +1025,27 @@ s32 cellJpgDecSetParameter(CellJpgDecMainHandle mainHandle,
     if (!sub->header_read)
         return CELL_JPGDEC_ERROR_SEQ;
 
-    CellJpgDecInParam host_in;
-    jpgdec_in_param_load(&host_in, inParam);
-    inParam = &host_in;
-
-    u32 out_ea = JPG_EA(outParam);
-    CellJpgDecOutParam host_out;
-    memset(&host_out, 0, sizeof(host_out));
-    outParam = &host_out;
-
-    sub->in_param = *inParam;
+    const u32 out_ea = JPG_EA(outParam);
+    jpgdec_in_param_load(&sub->in_param, inParam);
     sub->param_set = 1;
 
-    u32 out_cs = inParam->outputColorSpace;
-    u32 out_comp = (u32)jpgdec_output_components(out_cs);
+    u32 out_cs = sub->in_param.outputColorSpace;
+    const u32 out_comp = (u32)jpgdec_output_components(out_cs);
     if (out_cs != CELL_JPGDEC_GRAYSCALE &&
         out_cs != CELL_JPGDEC_RGB &&
         out_cs != CELL_JPGDEC_RGBA &&
         out_cs != CELL_JPGDEC_ARGB)
         out_cs = CELL_JPGDEC_RGB;
 
-    u32 ds = (inParam->downScale > 0) ? inParam->downScale : 1;
+    const u32 ds = (sub->in_param.downScale > 0) ? sub->in_param.downScale : 1;
     u32 out_w = sub->info.imageWidth / ds;
     u32 out_h = sub->info.imageHeight / ds;
     if (out_w == 0) out_w = 1;
     if (out_h == 0) out_h = 1;
 
-    outParam->outputWidth      = out_w;
-    outParam->outputHeight     = out_h;
-    outParam->outputComponents = out_comp;
-    outParam->outputColorSpace = out_cs;
-    outParam->outputWidthByte  = (u64)(out_w * out_comp);
-    outParam->outputMode       = 0;
-    outParam->downScale        = ds;
-    outParam->useMemorySpace   = (u32)(outParam->outputWidthByte * out_h);
-    jpgdec_out_param_store(out_ea, outParam);
+    const u64 width_byte = (u64)(out_w * out_comp);
+    jpgdec_out_param_store(out_ea, width_byte, out_w, out_h, out_comp,
+                           0u, out_cs, ds, (u32)(width_byte * out_h));
 
     return CELL_OK;
 }

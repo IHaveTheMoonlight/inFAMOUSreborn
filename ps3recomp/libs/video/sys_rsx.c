@@ -202,6 +202,50 @@ static inline void rsx_store64_at(u8* base, u32 ea, u64 val)
     memcpy(base + ea, &raw, sizeof(raw));
 }
 
+/* Single-armed-load coherence gates shared by the multi-store syscall fast
+ * paths. Hoist the armed/weak-sentinel check out of the per-address probes. */
+static inline int rsx_coh_maybe_any2(u32 a, u32 b)
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (SYS_RSX_UNLIKELY(armed <= 0)) {
+#if !defined(SPU_COHERENCY_H)
+        if (SYS_RSX_UNLIKELY(armed < 0))
+            return 1;
+#endif
+        return 0;
+    }
+    /* Branchless: a NULL output address probes line 0 harmlessly and the slow
+     * arm still skips NULL, so the fast path keeps one branchless gate. */
+    return ppu_mem_coh_bit_(a) | ppu_mem_coh_bit_(b);
+#else
+    return ppu_mem_coh_maybe_(a) | ppu_mem_coh_maybe_(b);
+#endif
+}
+
+static inline int rsx_coh_maybe_any4(u32 a, u32 b, u32 c, u32 d)
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (SYS_RSX_UNLIKELY(armed <= 0)) {
+#if !defined(SPU_COHERENCY_H)
+        if (SYS_RSX_UNLIKELY(armed < 0))
+            return 1;
+#endif
+        return 0;
+    }
+    return ppu_mem_coh_bit_(a) |
+           ppu_mem_coh_bit_(b) |
+           ppu_mem_coh_bit_(c) |
+           ppu_mem_coh_bit_(d);
+#else
+    return ppu_mem_coh_maybe_(a) |
+           ppu_mem_coh_maybe_(b) |
+           ppu_mem_coh_maybe_(c) |
+           ppu_mem_coh_maybe_(d);
+#endif
+}
+
 static SYS_RSX_COLD void rsx_log_memory_allocate(u32 size, u32 flags,
                                                  u32 local)
 {
@@ -285,15 +329,15 @@ static void rsx_zero_region(u32 ea, u32 size)
  * -----------------------------------------------------------------------*/
 
 /* Slow path for the driver info header when write-watch or PPU reservations
- * are active: each field goes through vm_write32 so those hooks see it. */
+ * are active: each field goes through the slow writer so those hooks see it. */
 static SYS_RSX_COLD void rsx_driver_info_header_slow(u32 local_size)
 {
-    vm_write32(RSX_DRIVER_INFO_EA + 0x00, RSX_DRIVER_VERSION);
-    vm_write32(RSX_DRIVER_INFO_EA + 0x04, RSX_GPU_VERSION);
-    vm_write32(RSX_DRIVER_INFO_EA + 0x08, local_size);
-    vm_write32(RSX_DRIVER_INFO_EA + 0x0C, 0);              /* hardware channel */
-    vm_write32(RSX_DRIVER_INFO_EA + 0x10, 500000000u);     /* nvcore frequency */
-    vm_write32(RSX_DRIVER_INFO_EA + 0x14, 650000000u);     /* memory frequency */
+    vm_write32_slow_(RSX_DRIVER_INFO_EA + 0x00, RSX_DRIVER_VERSION);
+    vm_write32_slow_(RSX_DRIVER_INFO_EA + 0x04, RSX_GPU_VERSION);
+    vm_write32_slow_(RSX_DRIVER_INFO_EA + 0x08, local_size);
+    vm_write32_slow_(RSX_DRIVER_INFO_EA + 0x0C, 0);              /* hardware channel */
+    vm_write32_slow_(RSX_DRIVER_INFO_EA + 0x10, 500000000u);     /* nvcore frequency */
+    vm_write32_slow_(RSX_DRIVER_INFO_EA + 0x14, 650000000u);     /* memory frequency */
 }
 
 /* Only the fields whose offsets are confirmed. The version at +0 is read by
@@ -395,7 +439,7 @@ static SYS_RSX_COLD void rsx_raise_user_cmd_logged(uint32_t arg,
  * frame or live register spills. */
 static SYS_RSX_COLD void rsx_raise_user_cmd_slow(uint32_t arg, u32 di)
 {
-    vm_write32(di + RSX_DI_USER_CMD_PARAM, arg);
+    vm_write32_slow_(di + RSX_DI_USER_CMD_PARAM, arg);
     rsx_send_event_at(di, SYS_RSX_EVENT_USER_CMD);
 }
 
@@ -460,8 +504,8 @@ static SYS_RSX_COLD int64_t rsx_memory_allocate_slow(u32 h_ea, u32 addr_ea,
                                                      u32 local, u32 size,
                                                      u32 flags)
 {
-    if (h_ea)    vm_write32(h_ea, RSX_MEM_HANDLE);
-    if (addr_ea) vm_write64(addr_ea, (uint64_t)local);
+    if (h_ea)    vm_write32_slow_(h_ea, RSX_MEM_HANDLE);
+    if (addr_ea) vm_write64_slow_(addr_ea, (uint64_t)local);
     if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
         rsx_log_memory_allocate(size, flags, local);
     return CELL_OK;
@@ -491,10 +535,8 @@ static int64_t sc_rsx_memory_allocate(ppu_context* ctx)
     const u32 h_ea    = (u32)ctx->gpr[3];
     const u32 addr_ea = (u32)ctx->gpr[4];
 
-    if (SYS_RSX_UNLIKELY((h_ea | addr_ea) != 0u &&
-                         ((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                          (h_ea && ppu_mem_coh_maybe_(h_ea)) ||
-                          (addr_ea && ppu_mem_coh_maybe_(addr_ea)))))
+    if (SYS_RSX_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         rsx_coh_maybe_any2(h_ea, addr_ea)))
         return rsx_memory_allocate_slow(h_ea, addr_ea, local, size,
                                         (u32)ctx->gpr[6]);
 
@@ -538,10 +580,7 @@ static SYS_RSX_NOINLINE int rsx_context_allocate_needs_slow(ppu_context* ctx)
         return 0;
     if (SYS_RSX_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u))
         return 1;
-    return (id_ea && ppu_mem_coh_maybe_(id_ea)) ||
-           (dma_ea && ppu_mem_coh_maybe_(dma_ea)) ||
-           (di_ea && ppu_mem_coh_maybe_(di_ea)) ||
-           (rep_ea && ppu_mem_coh_maybe_(rep_ea));
+    return rsx_coh_maybe_any4(id_ea, dma_ea, di_ea, rep_ea);
 }
 
 /* Slow arm of context_allocate: route every output through the full slow
@@ -708,27 +747,23 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
     return rsx_context_attribute_other(ctx, pkt);
 }
 
-/* Cold arms for device_map: keeping the slow vm_write hooks and logging out
- * of the hot function lets the map fast path stay a leaf with no frame. */
-static SYS_RSX_COLD int64_t rsx_device_map_missing(u64 dev)
+/* Single cold arm for device_map: unknown-device, slow-store and debug-log
+ * modes all funnel through one tail call so the hot map path stays a frame-free
+ * leaf on both GCC and Clang. */
+static SYS_RSX_COLD int64_t rsx_device_map_fallback(u32 a_ea, u32 b_ea,
+                                                    uint64_t dev, u32 mode)
 {
-    if (rsx_dbg_maybe())
-        rsx_log_device_map_missing(dev);
-    return CELL_EINVAL;
-}
-
-static SYS_RSX_COLD int64_t rsx_device_map_slow(u32 a_ea, u32 b_ea)
-{
-    if (a_ea) vm_write64(a_ea, (uint64_t)RSX_DEVICE_EA);
-    if (b_ea) vm_write64(b_ea, 0);
+    if (mode == 0u) {
+        if (rsx_dbg_maybe())
+            rsx_log_device_map_missing(dev);
+        return CELL_EINVAL;
+    }
+    if (mode == 1u) {
+        if (a_ea) vm_write64_slow_(a_ea, (uint64_t)RSX_DEVICE_EA);
+        if (b_ea) vm_write64_slow_(b_ea, 0);
+    }
     if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
         rsx_log_device_map_ok();
-    return CELL_OK;
-}
-
-static SYS_RSX_COLD int64_t rsx_device_map_logged_ok(void)
-{
-    rsx_log_device_map_ok();
     return CELL_OK;
 }
 
@@ -742,20 +777,18 @@ static int64_t sc_rsx_device_map(ppu_context* ctx)
     const uint64_t dev = ctx->gpr[5];
 
     if (SYS_RSX_UNLIKELY(dev != 8))
-        return rsx_device_map_missing(dev);
+        return rsx_device_map_fallback(a_ea, b_ea, dev, 0u);
 
-    if (SYS_RSX_UNLIKELY((a_ea | b_ea) != 0u &&
-                         ((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                          (a_ea && ppu_mem_coh_maybe_(a_ea)) ||
-                          (b_ea && ppu_mem_coh_maybe_(b_ea)))))
-        return rsx_device_map_slow(a_ea, b_ea);
+    if (SYS_RSX_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         rsx_coh_maybe_any2(a_ea, b_ea)))
+        return rsx_device_map_fallback(a_ea, b_ea, dev, 1u);
 
     u8* const base = vm_base;
     if (a_ea) rsx_store64_at(base, a_ea, (uint64_t)RSX_DEVICE_EA);
     if (b_ea) rsx_store64_at(base, b_ea, 0);
 
     if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
-        return rsx_device_map_logged_ok();
+        return rsx_device_map_fallback(a_ea, b_ea, dev, 2u);
     return CELL_OK;
 }
 

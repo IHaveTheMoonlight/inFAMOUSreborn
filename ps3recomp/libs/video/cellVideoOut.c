@@ -117,9 +117,13 @@ static VOUT_NOINLINE s32 vout_log_resolution_availability(u32 videoOut,
  * Internal state
  * -----------------------------------------------------------------------*/
 
-static u32 s_resolution_id  = CELL_VIDEO_OUT_RESOLUTION_720;
-static u32 s_color_format   = CELL_VIDEO_OUT_BUFFER_COLOR_FORMAT_X8R8G8B8;
-static u32 s_aspect         = CELL_VIDEO_OUT_ASPECT_16_9;
+/* Packed display-config bytes in guest order: resolutionId | format<<8 |
+ * aspect<<16. GetConfiguration/GetState read all three with one relaxed load
+ * and Configure updates them with one store instead of three. */
+static u32 s_display_fields =
+    (u32)CELL_VIDEO_OUT_RESOLUTION_720 |
+    ((u32)CELL_VIDEO_OUT_BUFFER_COLOR_FORMAT_X8R8G8B8 << 8) |
+    ((u32)CELL_VIDEO_OUT_ASPECT_16_9 << 16);
 static u32 s_pitch          = 1280 * 4;
 
 static void get_resolution_wh(u32 resId, u16* w, u16* h);
@@ -130,7 +134,9 @@ static void get_resolution_wh(u32 resId, u16* w, u16* h);
 
 void cellVideoOut_set_resolution(u8 resolutionId)
 {
-    VOUT_STORE_RLX_U32(&s_resolution_id, resolutionId);
+    const u32 fields = (VOUT_LOAD_RLX_U32(&s_display_fields) & ~0xFFu) |
+                        (u32)resolutionId;
+    VOUT_STORE_RLX_U32(&s_display_fields, fields);
 
     /* Update pitch based on resolution (host-endian helper; the public
      * cellVideoOutGetResolution writes guest big-endian now) */
@@ -217,6 +223,7 @@ static inline s32 vout_configure_apply(u32 videoOut,
     const u32 resolutionId = config->resolutionId;
     const u32 colorFormat  = config->format;
     const u32 aspect       = config->aspect;
+    const u32 fields       = resolutionId | (colorFormat << 8) | (aspect << 16);
     const u32 pitch_raw    = config->pitch;
 #else
     /* config is a guest BE struct: on little-endian hosts read the three
@@ -227,14 +234,13 @@ static inline s32 vout_configure_apply(u32 videoOut,
     u32 pitch_raw;
     memcpy(&head, cfgp, sizeof(head));          /* resolutionId, format, aspect, reserved */
     memcpy(&pitch_raw, cfgp + 12, sizeof(pitch_raw));
-    const u32 resolutionId = (u32)(head & 0xFFu);
-    const u32 colorFormat  = (u32)((head >> 8) & 0xFFu);
-    const u32 aspect       = (u32)((head >> 16) & 0xFFu);
+    const u32 fields       = head & 0x00FFFFFFu;
+    const u32 resolutionId = fields & 0xFFu;
+    const u32 colorFormat  = (fields >> 8) & 0xFFu;
+    const u32 aspect       = (fields >> 16) & 0xFFu;
 #endif
 
-    VOUT_STORE_RLX_U32(&s_resolution_id, resolutionId);
-    VOUT_STORE_RLX_U32(&s_color_format, colorFormat);
-    VOUT_STORE_RLX_U32(&s_aspect, aspect);
+    VOUT_STORE_RLX_U32(&s_display_fields, fields);
 
     u32 pitch = ps3_bswap32(pitch_raw);
     if (VOUT_UNLIKELY(pitch == 0)) {
@@ -291,7 +297,7 @@ s32 cellVideoOutGetState(u32 videoOut, u32 deviceIndex, CellVideoOutState* state
     __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         static const u8 hdr[8] = { 0, CELL_VIDEO_OUT_COLOR_SPACE_RGB, 0, 0, 0, 0, 0, 0 };
         u8 dm[8];
-        dm[0] = (u8)VOUT_LOAD_RLX_U32(&s_resolution_id);
+        dm[0] = (u8)VOUT_LOAD_RLX_U32(&s_display_fields);
         dm[1] = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
         dm[2] = 0;
         dm[3] = CELL_VIDEO_OUT_ASPECT_16_9;
@@ -303,7 +309,7 @@ s32 cellVideoOutGetState(u32 videoOut, u32 deviceIndex, CellVideoOutState* state
         memcpy(dst + 8, dm, sizeof(dm));
 #else
         const u64 hdr = (u64)(u32)CELL_VIDEO_OUT_COLOR_SPACE_RGB << 8;
-        const u64 dm = (u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id)
+        const u64 dm = (u64)(u8)VOUT_LOAD_RLX_U32(&s_display_fields)
                      | ((u64)CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE << 8)
                      | ((u64)CELL_VIDEO_OUT_ASPECT_16_9 << 24)
                      | (1ull << 56);
@@ -369,16 +375,15 @@ s32 cellVideoOutGetConfiguration(u32 videoOut, CellVideoOutConfiguration* config
         /* Guest config is 16 bytes: three u8 fields, nine zero reserved bytes,
          * and a big-endian pitch. Pack into two words so it stores without a
          * local aggregate/stack-protector frame. */
+        const u32 fields = VOUT_LOAD_RLX_U32(&s_display_fields);
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
     __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-        const u64 lo = ((u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id) << 56)
-                     | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_color_format) << 48)
-                     | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_aspect) << 40);
+        const u64 lo = ((u64)(u8)fields << 56)
+                     | ((u64)(u8)(fields >> 8) << 48)
+                     | ((u64)(u8)(fields >> 16) << 40);
         const u64 hi = (u64)VOUT_LOAD_RLX_U32(&s_pitch);
 #else
-        const u64 lo = (u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id)
-                     | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_color_format) << 8)
-                     | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_aspect) << 16);
+        const u64 lo = (u64)(fields & 0x00FFFFFFu);
         const u64 hi = (u64)ps3_bswap32(VOUT_LOAD_RLX_U32(&s_pitch)) << 32;
 #endif
         u8* dst = vm_base + (uint32_t)(uintptr_t)config;
@@ -408,25 +413,32 @@ s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
          * Clang still fully unrolls. */
         u8* dst = vm_base + (uint32_t)(uintptr_t)info;
         const u8* src = (const u8*)&s_default_device_info;
-        for (u32 off = 0; off < 256u; off += 64u) {
-            u64 lo, hi;
-            memcpy(&lo, src + off + 0, sizeof(lo));
-            memcpy(&hi, src + off + 8, sizeof(hi));
-            memcpy(dst + off + 0, &lo, sizeof(lo));
-            memcpy(dst + off + 8, &hi, sizeof(hi));
-            memcpy(&lo, src + off + 16, sizeof(lo));
-            memcpy(&hi, src + off + 24, sizeof(hi));
-            memcpy(dst + off + 16, &lo, sizeof(lo));
-            memcpy(dst + off + 24, &hi, sizeof(hi));
-            memcpy(&lo, src + off + 32, sizeof(lo));
-            memcpy(&hi, src + off + 40, sizeof(hi));
-            memcpy(dst + off + 32, &lo, sizeof(lo));
-            memcpy(dst + off + 40, &hi, sizeof(hi));
-            memcpy(&lo, src + off + 48, sizeof(lo));
-            memcpy(&hi, src + off + 56, sizeof(hi));
-            memcpy(dst + off + 48, &lo, sizeof(lo));
-            memcpy(dst + off + 56, &hi, sizeof(hi));
-        }
+        /* Fully unrolled 16-byte guest stores: no loop counter/branch in the
+         * hot path, and GCC/Clang still widen to 32-byte AVX2 stores when the
+         * translation unit targets AVX2. */
+        u64 lo, hi;
+#define VOUT_COPY16(off) \
+        memcpy(&lo, src + (off) + 0, sizeof(lo)); \
+        memcpy(&hi, src + (off) + 8, sizeof(hi)); \
+        memcpy(dst + (off) + 0, &lo, sizeof(lo)); \
+        memcpy(dst + (off) + 8, &hi, sizeof(hi))
+        VOUT_COPY16(0);
+        VOUT_COPY16(16);
+        VOUT_COPY16(32);
+        VOUT_COPY16(48);
+        VOUT_COPY16(64);
+        VOUT_COPY16(80);
+        VOUT_COPY16(96);
+        VOUT_COPY16(112);
+        VOUT_COPY16(128);
+        VOUT_COPY16(144);
+        VOUT_COPY16(160);
+        VOUT_COPY16(176);
+        VOUT_COPY16(192);
+        VOUT_COPY16(208);
+        VOUT_COPY16(224);
+        VOUT_COPY16(240);
+#undef VOUT_COPY16
         u64 tail8;
         memcpy(&tail8, src + 256, sizeof(tail8));
         memcpy(dst + 256, &tail8, sizeof(tail8));

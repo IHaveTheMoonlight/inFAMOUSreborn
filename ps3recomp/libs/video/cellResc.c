@@ -239,7 +239,7 @@ static RESC_NOINLINE_ONLY s32 resc_flip_status_callbacks(void)
  * write-watch, reservations or SPU coherence actually need it. */
 static RESC_NOINLINE s32 resc_store32_slow_ok(u32 ea, u32 val)
 {
-    vm_write32(ea, val);
+    vm_write32_slow_(ea, val);
     return CELL_OK;
 }
 
@@ -260,7 +260,7 @@ static inline s32 resc_store32_ok(u32 ea, u32 val)
 
 static RESC_NOINLINE s32 resc_store64_slow_ok(u32 ea, u64 val)
 {
-    vm_write64(ea, val);
+    vm_write64_slow_(ea, val);
     return CELL_OK;
 }
 
@@ -274,6 +274,33 @@ static inline s32 resc_store64_ok(u32 ea, u64 val)
     return CELL_OK;
 }
 
+/* Single-armed-load coherence probe for multi-store fast paths: hoists the
+ * armed/weak-sentinel decision out of the per-pointer probes so the hot path
+ * carries one coherence gate instead of three duplicated expansions. */
+static inline int resc_coh_maybe_any3(u32 a, u32 b, u32 c)
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (RESC_UNLIKELY(armed <= 0)) {
+#if !defined(SPU_COHERENCY_H)
+        if (RESC_UNLIKELY(armed < 0))
+            return 1;
+#endif
+        return 0;
+    }
+    /* Branchless OR: keeps GCC from tail-duplicating the three guest stores
+     * down each pointer's coherence arm. Probing address 0 for a NULL out
+     * pointer is harmless (the slow arm still skips NULL). */
+    return ppu_mem_coh_bit_(a) |
+           ppu_mem_coh_bit_(b) |
+           ppu_mem_coh_bit_(c);
+#else
+    return ppu_mem_coh_maybe_(a) |
+           ppu_mem_coh_maybe_(b) |
+           ppu_mem_coh_maybe_(c);
+#endif
+}
+
 /* Out-of-line slow arm for the three independent buffer-size outputs: the
  * common no-watch/no-reservation/no-coherence case stores all three directly
  * without a stack frame. */
@@ -281,12 +308,14 @@ static RESC_NOINLINE s32 resc_get_buffer_size_slow(u32* colorBufSize,
                                                     u32* vertexBufSize,
                                                     u32* fragmentBufSize)
 {
+    /* Entry gate already proved at least one hook/coherence condition; the
+     * slow writer rechecks per address and skips syncing when none is needed. */
     if (colorBufSize)
-        vm_write32((uint32_t)(uintptr_t)colorBufSize, 1920 * 1080 * 4);
+        vm_write32_slow_((uint32_t)(uintptr_t)colorBufSize, 1920 * 1080 * 4);
     if (vertexBufSize)
-        vm_write32((uint32_t)(uintptr_t)vertexBufSize, 64 * 1024);
+        vm_write32_slow_((uint32_t)(uintptr_t)vertexBufSize, 64 * 1024);
     if (fragmentBufSize)
-        vm_write32((uint32_t)(uintptr_t)fragmentBufSize, 256 * 1024);
+        vm_write32_slow_((uint32_t)(uintptr_t)fragmentBufSize, 256 * 1024);
     return CELL_OK;
 }
 
@@ -358,11 +387,8 @@ s32 cellRescGetBufferSize(u32* colorBufSize, u32* vertexBufSize, u32* fragmentBu
     const u32 color_ea = (u32)(uintptr_t)colorBufSize;
     const u32 vertex_ea = (u32)(uintptr_t)vertexBufSize;
     const u32 fragment_ea = (u32)(uintptr_t)fragmentBufSize;
-    if (RESC_UNLIKELY((color_ea | vertex_ea | fragment_ea) != 0u &&
-                      ((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                       (color_ea && ppu_mem_coh_maybe_(color_ea)) ||
-                       (vertex_ea && ppu_mem_coh_maybe_(vertex_ea)) ||
-                       (fragment_ea && ppu_mem_coh_maybe_(fragment_ea)))))
+    if (RESC_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                      resc_coh_maybe_any3(color_ea, vertex_ea, fragment_ea)))
         return resc_get_buffer_size_slow(colorBufSize, vertexBufSize,
                                          fragmentBufSize);
 

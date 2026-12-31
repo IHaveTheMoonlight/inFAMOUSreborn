@@ -65,10 +65,11 @@ static RSX_VTX_FORCE_INLINE u32 rsx_vertex_type_size(u32 type)
 static RSX_VTX_FORCE_INLINE u32 rsx_vertex_attrib_size(u32 type,
                                                        u32 num_components)
 {
-    /* CMP is always 4 bytes packed, independent of components. Keeping both
-     * paths as expressions lets the compiler use a conditional move. */
-    const u32 size = rsx_vertex_type_size(type);
-    return type == RSX_VERTEX_TYPE_CMP ? 4u : size * num_components;
+    /* CMP is always 4 bytes packed, independent of components. Fold the
+     * component product into a branchless 4-or-scaled select. */
+    const u32 scaled = rsx_vertex_type_size(type) * num_components;
+    const u32 select = (u32)(type != RSX_VERTEX_TYPE_CMP);
+    return 4u + (scaled - 4u) * select;
 }
 
 static RSX_VTX_FORCE_INLINE u32 rsx_vertex_ctz32(u32 v)
@@ -100,9 +101,12 @@ static RSX_VTX_FORCE_INLINE u32 rsx_vertex_element_index(u32 vertex_id,
             return vertex_id & (frequency - 1u);
         return vertex_id >> rsx_vertex_ctz32(frequency);
     }
-    if (modulo)
-        return vertex_id % frequency;
-    return vertex_id / frequency;
+    /* Compute the quotient and remainder together: one divide feeds both and
+     * the modulo flag becomes a branchless mask instead of two div paths. */
+    const u32 quotient = vertex_id / frequency;
+    const u32 remainder = vertex_id % frequency;
+    const u32 mask = 0u - (u32)(modulo != 0u);
+    return (quotient & ~mask) | (remainder & mask);
 }
 
 /* DXGI format values for D3D12 input layout */

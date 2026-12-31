@@ -117,13 +117,14 @@ static RSX_TEX_FORCE_INLINE int rsx_texture_is_compressed(u32 format)
 
 /* Bytes in one 4x4 compressed block (8 for DXT1, 16 for DXT3/5, else 0).
  * Only the three contiguous DXT codes have blocks and DXT3/5 share the same
- * size, so one range test plus a branchless add avoids a table load. */
+ * size, so one range test plus a branchless mask avoids a table load and a
+ * branch on every format query. */
 static RSX_TEX_FORCE_INLINE u32 rsx_texture_block_size(u32 format)
 {
     const u32 dxt = format - (u32)RSX_TEXTURE_COMPRESSED_DXT1;
-    if (dxt > (u32)(RSX_TEXTURE_COMPRESSED_DXT45 - RSX_TEXTURE_COMPRESSED_DXT1))
-        return 0u;
-    return 8u + ((u32)(dxt != 0u) << 3);
+    const u32 valid = (u32)(dxt <=
+        (u32)(RSX_TEXTURE_COMPRESSED_DXT45 - RSX_TEXTURE_COMPRESSED_DXT1));
+    return (0u - valid) & (8u + ((u32)(dxt != 0u) << 3));
 }
 
 /* DXGI format constants (subset needed for texture mapping) */

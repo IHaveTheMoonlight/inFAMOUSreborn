@@ -66,7 +66,10 @@ static volatile int s_kbm_enter_down = 0;       /* VK_RETURN currently held in f
   #define PAD_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
-#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+  #include <arm_neon.h>
+  #define PAD_NEON 1
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
   #include <immintrin.h>
   #define PAD_AVX2  1
   #define PAD_SSSE3 1
@@ -1320,8 +1323,9 @@ static inline void pad_poll_backend(void)
 {
     static int gp = -1;
     if (PAD_UNLIKELY(gp < 0)) gp = pad_guest_poll_init();
-    if (PAD_LIKELY(s_pad_thread_live && !gp)) return;
-    pad_poll_backend_do();
+    /* Common case (host poll thread owns the backend): return with a
+     * not-taken branch instead of a taken one out of this inline fast path. */
+    if (PAD_UNLIKELY(gp || !s_pad_thread_live)) pad_poll_backend_do();
 }
 #ifdef _WIN32
 static PAD_NOINLINE void pad_cost_log(unsigned long long c_n, unsigned long long c_xi,
@@ -1858,6 +1862,16 @@ volatile unsigned g_pad_title_digital = 0;
 static inline void pad_bswap16_to_buf(u8* dst, const u16* src, u32 count)
 {
     u32 i = 0;
+#if defined(PAD_NEON)
+    for (; i + 8u <= count; i += 8u) {
+        uint16x8_t v = vld1q_u16(src + i);
+        vst1q_u8(dst + (size_t)i * 2u, vrev16q_u8(vreinterpretq_u8_u16(v)));
+    }
+    for (; i + 4u <= count; i += 4u) {
+        uint16x4_t v = vld1_u16(src + i);
+        vst1_u8(dst + (size_t)i * 2u, vrev16_u8(vreinterpret_u8_u16(v)));
+    }
+#endif
 #if defined(PAD_AVX2)
     const __m256i shuf16 = _mm256_setr_epi8(
         1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14,
@@ -1874,6 +1888,19 @@ static inline void pad_bswap16_to_buf(u8* dst, const u16* src, u32 count)
         _mm_storeu_si128((__m128i*)(dst + (size_t)i * 2u), _mm_shuffle_epi8(v, shuf16_128));
     }
 #endif
+#if defined(PAD_SSE2)
+    for (; i + 8u <= count; i += 8u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(src + i));
+        v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+        _mm_storeu_si128((__m128i*)(dst + (size_t)i * 2u), v);
+    }
+#endif
+    for (; i + 4u <= count; i += 4u) {
+        uint64_t v;
+        memcpy(&v, src + i, sizeof(v));
+        v = ((v & 0x00FF00FF00FF00FFULL) << 8) | ((v & 0xFF00FF00FF00FF00ULL) >> 8);
+        memcpy(dst + (size_t)i * 2u, &v, sizeof(v));
+    }
     for (; i < count; i++) {
         u16 w = ps3_bswap16(src[i]);
         memcpy(dst + (size_t)i * 2u, &w, 2);
@@ -1883,6 +1910,12 @@ static inline void pad_bswap16_to_buf(u8* dst, const u16* src, u32 count)
 static inline void pad_bswap32_to_buf(u8* dst, const u32* src, u32 count)
 {
     u32 i = 0;
+#if defined(PAD_NEON)
+    for (; i + 4u <= count; i += 4u) {
+        uint32x4_t v = vld1q_u32(src + i);
+        vst1q_u8(dst + (size_t)i * 4u, vrev32q_u8(vreinterpretq_u8_u32(v)));
+    }
+#endif
 #if defined(PAD_AVX2)
     const __m256i shuf32 = _mm256_setr_epi8(
         3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
@@ -1927,13 +1960,12 @@ static inline void pad_vm_write_be32_struct(u32 ea, const u32* host_words, u32 n
     }
     u8* dst = vm_ptr8(ea);
     uint32_t first_hit = 0;
-    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, nbytes, &first_hit))) {
-        spu_lockline_lock();
-        pad_bswap32_to_buf(dst, host_words, nwords);
+    const int reserved = PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, nbytes, &first_hit));
+    if (reserved) spu_lockline_lock();
+    pad_bswap32_to_buf(dst, host_words, nwords);
+    if (reserved) {
         vm_block_notify_from(first_hit, ea, nbytes);
         spu_lockline_unlock();
-    } else {
-        pad_bswap32_to_buf(dst, host_words, nwords);
     }
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
         for (u32 i = 0; i < nwords; i++)
@@ -1976,6 +2008,9 @@ static PAD_NOINLINE void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* but
         pad_bswap16_to_buf(dst + 4u, buttons, 24u);
         pad_zero_tail(dst + 4u + 48u, (CELL_PAD_MAX_CODES - 24u) * 2u);
         break;
+    case CELL_PAD_MAX_CODES:  /* title filter expanded the packet to all slots */
+        pad_bswap16_to_buf(dst + 4u, buttons, CELL_PAD_MAX_CODES);
+        break;
     default:
         if (active_codes)
             pad_bswap16_to_buf(dst + 4u, buttons, active_codes);
@@ -1992,13 +2027,12 @@ static inline void pad_vm_write_pad_packet(u32 ea, s32 len, const u16* buttons, 
     const u32 be_len = ps3_bswap32((u32)len);
     u8* dst = vm_ptr8(ea);
     uint32_t first_hit = 0;
-    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, total, &first_hit))) {
-        spu_lockline_lock();
-        pad_pack_pad_packet(dst, be_len, buttons, active_codes);
+    const int reserved = PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, total, &first_hit));
+    if (reserved) spu_lockline_lock();
+    pad_pack_pad_packet(dst, be_len, buttons, active_codes);
+    if (reserved) {
         vm_block_notify_from(first_hit, ea, total);
         spu_lockline_unlock();
-    } else {
-        pad_pack_pad_packet(dst, be_len, buttons, active_codes);
     }
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
 }
@@ -2008,13 +2042,12 @@ static inline void pad_vm_zero_pad_packet(u32 ea)
     const size_t total = 4u + (size_t)CELL_PAD_MAX_CODES * 2u;
     u8* dst = vm_ptr8(ea);
     uint32_t first_hit = 0;
-    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, total, &first_hit))) {
-        spu_lockline_lock();
-        pad_zero_tail(dst, (u32)total);
+    const int reserved = PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, total, &first_hit));
+    if (reserved) spu_lockline_lock();
+    pad_zero_tail(dst, (u32)total);
+    if (reserved) {
         vm_block_notify_from(first_hit, ea, total);
         spu_lockline_unlock();
-    } else {
-        pad_zero_tail(dst, (u32)total);
     }
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
 }
@@ -2030,7 +2063,12 @@ enum {
     PAD_ENV_SWEEP         = 1u << 5,
     PAD_ENV_ALWAYS_CHANGE = 1u << 6,
     PAD_ENV_MEMCMD        = 1u << 7,
-    PAD_ENV_INITED        = 1u << 31
+    PAD_ENV_INITED        = 1u << 31,
+    /* Scripted/bench overrides handled by pad_apply_env_overrides (YDKJ is
+     * handled separately before the connected-port check). */
+    PAD_ENV_OVERRIDE_MASK = PAD_ENV_AUTOPRESS | PAD_ENV_SCRIPT |
+                            PAD_ENV_FILE | PAD_ENV_STICK |
+                            PAD_ENV_SWEEP | PAD_ENV_MEMCMD
 };
 static u32 s_pad_env_flags = 0;
 
@@ -2086,6 +2124,30 @@ static PAD_NOINLINE void pad_ydkj_inject(u32 port_no)
     }
 }
 
+static PAD_NOINLINE void pad_script_log_summary(int n_ev)
+{
+    printf("[cellPad] PAD_SCRIPT: %d event(s)\n", n_ev);
+}
+static PAD_NOINLINE void pad_script_log_press(double t, unsigned mask)
+{
+    printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X\n", t, mask);
+}
+static PAD_NOINLINE void pad_file_log_sticks(const int sv[4])
+{
+    printf("[cellPad] PAD_FILE sticks %d %d %d %d\n", sv[0], sv[1], sv[2], sv[3]);
+    fflush(stdout);
+}
+static PAD_NOINLINE void pad_file_log_press(unsigned m)
+{
+    printf("[cellPad] PAD_FILE press 0x%04X\n", m);
+    fflush(stdout);
+}
+static PAD_NOINLINE void pad_sweep_log(int k, const unsigned char s[4])
+{
+    fprintf(stderr, "[PADSWEEP] step %d: l=(%u,%u) r=(%u,%u)\n",
+            k, s[0], s[1], s[2], s[3]);
+}
+
 static PAD_NOINLINE void pad_apply_env_overrides(u32 port_no, u32 env_flags,
                                                  PadHostState* hs, CellPadData* data)
 {
@@ -2116,7 +2178,7 @@ static PAD_NOINLINE void pad_apply_env_overrides(u32 port_no, u32 env_flags,
                 ev[n_ev].t = t; ev[n_ev].mask = m; n_ev++;
                 while (*p == ',' || *p == ' ') p++;
             }
-            printf("[cellPad] PAD_SCRIPT: %d event(s)\n", n_ev);
+            pad_script_log_summary(n_ev);
         }
         if (port_no == 0) {
             double now = (double)(GetTickCount64() - t0) / 1000.0;
@@ -2129,7 +2191,7 @@ static PAD_NOINLINE void pad_apply_env_overrides(u32 port_no, u32 env_flags,
                     data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((ev[i].mask >> 8) & 0xFF);
                     static int said[32];
                     if (!said[i]) { said[i] = 1;
-                        printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X\n", ev[i].t, ev[i].mask); }
+                        pad_script_log_press(ev[i].t, ev[i].mask); }
                 }
             }
         }
@@ -2157,9 +2219,9 @@ static PAD_NOINLINE void pad_apply_env_overrides(u32 port_no, u32 env_flags,
                     int sv[4], ns = sscanf(rest, "%d %d %d %d", &sv[0], &sv[1], &sv[2], &sv[3]);
                     if (ns == 4) { for (int k = 0; k < 4; k++) g_pf_stick[k] = (unsigned char)(sv[k] < 0 ? 0 : sv[k] > 255 ? 255 : sv[k]);
                                    g_pf_stick_on = 1; took = 1;
-                                   printf("[cellPad] PAD_FILE sticks %d %d %d %d\n", sv[0], sv[1], sv[2], sv[3]); fflush(stdout); }
+                                   pad_file_log_sticks(sv); }
                     if (m) { held_mask = m; held_n = n > 0 ? n : 40; took = 1;
-                             printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
+                             pad_file_log_press(m); }
                 }
                 fclose(f);
                 if (took) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
@@ -2212,8 +2274,7 @@ static PAD_NOINLINE void pad_apply_env_overrides(u32 port_no, u32 env_flags,
             hs->connected = 1;
             { static int lastk = -1;
               if (k != lastk) { lastk = k;
-                fprintf(stderr, "[PADSWEEP] step %d: l=(%u,%u) r=(%u,%u)%c", k,
-                        steps[k][0], steps[k][1], steps[k][2], steps[k][3], 10); } }
+                pad_sweep_log(k, steps[k]); } }
         }
     }
 }
@@ -2292,9 +2353,6 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
     u32 env_flags = s_pad_env_flags;
     if (PAD_UNLIKELY(!env_flags))
         env_flags = pad_init_env_flags();
-    const u32 env_test_mask = env_flags & (PAD_ENV_YDKJ_INJECT | PAD_ENV_AUTOPRESS |
-                                           PAD_ENV_SCRIPT | PAD_ENV_FILE |
-                                           PAD_ENV_STICK | PAD_ENV_SWEEP | PAD_ENV_MEMCMD);
 
     /* Sample the clock only every 1024 polls for the 10 s heartbeat log. */
     if (PAD_UNLIKELY(((++s_pad_hb_n & 0x3FFu) == 0) || !s_pad_hb_t))
@@ -2302,7 +2360,6 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 
     /* Build only the populated prefix in _d; tail bytes of be_buf are zeroed once. */
     CellPadData _d; CellPadData* data = &_d;
-    data->len = 0;
     u32 active_codes = 0;
     u16 latched_used = 0;
 
@@ -2313,6 +2370,7 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
         pad_ydkj_inject(port_no);
 
     if (port_no >= PAD_MAX_HOST_PORTS || (!s_host_state[port_no].connected && port_no != 0)) {
+        data->len = 0;
         goto emit;   /* len=0, active_codes=0 -> full zeroed packet */
     }
     /* port 0 is always a valid (virtual) pad; s_host_state[0] is neutral if no
@@ -2374,7 +2432,7 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
     if (PAD_UNLIKELY(eff_btns && !hs->buttons))
         pad_latched_press_log(eff_btns);
 
-    if (PAD_UNLIKELY(env_test_mask != 0))
+    if (PAD_UNLIKELY(env_flags & PAD_ENV_OVERRIDE_MASK))
         pad_apply_env_overrides(port_no, env_flags, hs, data);
 
     /* Title per-frame hook (rsx_ui_trainer.h): the game's main PPU thread inside an HLE call, between frames. */
@@ -2557,34 +2615,35 @@ s32 cellPadGetInfo2(CellPadInfo2* info_guest)
     /* Poll to get latest connection state */
     pad_poll_backend();
 
-    /* Build in a local host struct, then copy to guest memory big-endian. */
-    CellPadInfo2 _in; CellPadInfo2* info = &_in;
-    memset(info, 0, sizeof(CellPadInfo2));
-    info->max_connect = s_max_connect;
-
+    /* Build in a local host struct, then copy to guest memory big-endian.
+     * Fill every port slot exactly once (no memset + reconnect overwrite):
+     * slots past max_connect or past the host port table are all-zero. */
+    CellPadInfo2 _in;
+    _in.max_connect = s_max_connect;
+    _in.system_info = 0;
     u32 connected = 0;
-    for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++) {
+    for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
         /* Always present a virtual pad on port 0 (standard emulator behavior) so
          * boot flows that block until a controller is connected can proceed even
          * with no physical device attached. */
-        if (s_host_state[i].connected || i == 0) {
-            info->port_status[i]       = CELL_PAD_STATUS_CONNECTED;
-            info->port_setting[i]      = s_port_setting[i];
-            info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
-                                       | CELL_PAD_CAPABILITY_PRESS_MODE
-                                       | CELL_PAD_CAPABILITY_SENSOR_MODE
-                                       | CELL_PAD_CAPABILITY_HP_ANALOG_STICK
-                                       | CELL_PAD_CAPABILITY_ACTUATOR;
-            info->device_type[i]       = CELL_PAD_DEV_TYPE_STANDARD;
-            connected++;
-        } else {
-            info->port_status[i] = CELL_PAD_STATUS_DISCONNECTED;
-        }
+        const int present = (i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
+                             (s_host_state[i].connected || i == 0));
+        _in.port_status[i]       = present ? CELL_PAD_STATUS_CONNECTED
+                                           : CELL_PAD_STATUS_DISCONNECTED;
+        _in.port_setting[i]      = present ? s_port_setting[i] : 0u;
+        _in.device_capability[i] = present ? (CELL_PAD_CAPABILITY_PS3_CONFORMITY
+                                             | CELL_PAD_CAPABILITY_PRESS_MODE
+                                             | CELL_PAD_CAPABILITY_SENSOR_MODE
+                                             | CELL_PAD_CAPABILITY_HP_ANALOG_STICK
+                                             | CELL_PAD_CAPABILITY_ACTUATOR)
+                                           : 0u;
+        _in.device_type[i]       = present ? CELL_PAD_DEV_TYPE_STANDARD : 0u;
+        connected += (u32)present;
     }
-    info->now_connect = connected;
+    _in.now_connect = connected;
 
     /* copy to guest big-endian (CellPadInfo2 is all u32 fields) */
-    pad_vm_write_be32_struct((u32)(uintptr_t)info_guest, (const u32*)info,
+    pad_vm_write_be32_struct((u32)(uintptr_t)info_guest, (const u32*)&_in,
                              (u32)(sizeof(CellPadInfo2) / 4));
     return CELL_OK;
 }

@@ -171,11 +171,33 @@ typedef struct {
     union { int32_t imm; uint32_t tgt; } u;
     uint16_t tag_flags; /* bits 0..2: SPU_DCF_*, bit 3: valid, bits 4..15: pc >> (2+SPU_DC_SHIFT) */
     uint8_t  op;
-    uint8_t  rt, ra, rb, rc;
+    uint8_t  rt, ra, rb, rc; /* register index * 2: lets x86 address gpr[reg] as [base + idx*8] */
     uint8_t  pad;
 } spu_dc_ent;
 typedef char spu_dc_ent_is_16[sizeof(spu_dc_ent) == 16 ? 1 : -1];
+/* Byte offset of the direct-mapped entry: ((pc >> 2) & (SPU_DC_N-1)) * 16,
+ * expressed as one mask + scaled index so x86 emits [base + idx*4]. */
+#define SPU_DC_PTR(base, pc) ((spu_dc_ent*)((char*)(base) + (((pc) & ((SPU_DC_N - 1u) << 2)) << 2)))
 typedef char spu_op_fits_u8[SPU_OP_COUNT <= 255 ? 1 : -1];
+/* Synthetic decode-cache dispatch op for shufb with ra == rb (single-source
+ * shuffle): predecoded once at refill so the fast loop dispatches straight to the
+ * cheaper one-source pshufb sequence without a per-execution source compare. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_INTERP_NO_CGOTO) && \
+    (defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__))
+#define SPU_DC_SHUFB_SAME 1
+#define SPU_DC_OP_SHUFB_SAME ((uint8_t)SPU_OP_COUNT)
+#else
+#define SPU_DC_SHUFB_SAME 0
+#endif
+/* Fast-loop quadword byte-shift immediate pre-masking: refill stores the already
+ * masked table index in ce->u.imm so the hot op does not re-mask / negate it. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_INTERP_NO_CGOTO) && \
+    !defined(SPU_INTERP_NO_VEC) && \
+    (defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__))
+#define SPU_DC_ROT_FAST 1
+#else
+#define SPU_DC_ROT_FAST 0
+#endif
 static SPU_INTERP_TLS spu_dc_ent t_spu_dc[SPU_DC_N];
 static SPU_INTERP_TLS uint32_t   t_spu_dc_gen;
 /* v98f differential test (SPU_INTERP_DIFF): dry runs stop BEFORE any instruction with an effect
@@ -610,13 +632,22 @@ static __attribute__((noinline)) spu_dc_ent* spu_dc_refill(spu_context* ctx, uin
         memset(t_spu_dc, 0, sizeof(t_spu_dc));
         t_spu_dc_gen = gen;
     }
-    spu_dc_ent* ce = &t_spu_dc[(pc >> 2) & (SPU_DC_N - 1u)];
+    spu_dc_ent* ce = SPU_DC_PTR(t_spu_dc, pc);
     spu_ins d;
     spu_decode1(insn, pc, &d);
     ce->insn = insn;
     ce->u.tgt = d.u.tgt;
     ce->op = d.op;
-    ce->rt = d.rt; ce->ra = d.ra; ce->rb = d.rb; ce->rc = d.rc;
+#if SPU_DC_SHUFB_SAME
+    if (d.op == SPU_shufb && d.ra == d.rb) ce->op = SPU_DC_OP_SHUFB_SAME;
+#endif
+#if SPU_DC_ROT_FAST
+    if (d.op == SPU_rotqbyi) ce->u.imm = d.u.imm & 0x0F;
+    else if (d.op == SPU_shlqbyi) ce->u.imm = d.u.imm & 0x1F;
+    else if (d.op == SPU_rotqmbyi) ce->u.imm = (int32_t)((0 - d.u.imm) & 0x1F);
+#endif
+    ce->rt = (uint8_t)(d.rt << 1); ce->ra = (uint8_t)(d.ra << 1);
+    ce->rb = (uint8_t)(d.rb << 1); ce->rc = (uint8_t)(d.rc << 1);
     const uint32_t lif = (pc >= 0x40000u || (g_spu_fn_bitmap[pc >> 5] & (1u << ((pc >> 2) & 7)))) ? SPU_DCF_LIFTED : 0u;
     const uint32_t fl = lif | (pc == 0xA70u ? SPU_DCF_A70 : 0u)
                       | ((!lif && (g_abx & 0x10) && spu_plug_lookup(ctx, pc)) ? SPU_DCF_PLUG : 0u);
@@ -684,15 +715,64 @@ static inline __attribute__((always_inline)) void spu_fast_ls_wr(uint8_t* ls, ui
 }
 #endif
 
+/* Resolve the lazily-initialised LS diagnostic probe gates once (same defaults as
+ * spu_context.h / spu_channels.c) so the fast loop can skip the per-access probe test
+ * when none is enabled, and fall back to the slow loop (which services all probes)
+ * when any of them is armed. */
+static void spu_interp_probe_init(void) {
+    if (__builtin_expect((g_spu_ls_watch_n | g_spu_ls_probe | g_spu_smc_watch) < 0, 0)) {
+        if (g_spu_ls_watch_n < 0) { int n; (void)spu_ls_watch_list(&n); }
+        if (g_spu_ls_probe < 0) g_spu_ls_probe = getenv("SPU_LS_LOWREAD") ? 1 : 0;
+        if (g_spu_smc_watch < 0) g_spu_smc_watch = getenv("SPU_SMC_WATCH") ? 1 : 0;
+        g_spu_ls_rd_diag = ((g_spu_ls_probe | g_spu_ls_watch_n) != 0);
+        g_spu_ls_wr_diag = ((g_spu_ls_watch_n | g_spu_smc_watch) != 0);
+    }
+}
+
+#if SPU_DC_SHUFB_SAME
+/* shufb(a, a, c): bit 4 of the selector (a vs b) is redundant. Same pshufb/LUT
+ * result as spu_shufb(a, a, c), without the second pshufb/blend/shift. */
+static inline __attribute__((always_inline)) u128 spu_interp_shufb_same(u128 a, u128 c) {
+    __m128i va, vc; memcpy(&va, &a, 16); memcpy(&vc, &c, 16);
+    const __m128i idx = _mm_xor_si128(vc, _mm_set1_epi8(0x03));
+    __m128i r = _mm_shuffle_epi8(va, idx);
+    const __m128i lut = _mm_setr_epi8(0,0,0,0, 0,0,0,0, 0,0,0,0, (char)0xFF,(char)0xFF,(char)0x80,(char)0x80);
+    r = _mm_or_si128(r, _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(vc, 4), _mm_set1_epi8(0x0F))));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#endif
+
+#if SPU_DC_ROT_FAST
+/* Runtime-immediate quadword byte shifts/rotates for the interpreter: one pshufb from
+ * the existing shuffle tables using the pre-masked index stored at refill. The
+ * lifted-code spu__v_* wrappers switch on the immediate to pick a free pshufd when it
+ * is a compile-time constant; here the immediate is a runtime decode-cache field, so
+ * that switch became a jump table + indirect branch. */
+static inline __attribute__((always_inline)) u128 spu_interp_rotqbyi(u128 a, uint32_t sh) {
+    return spu__pshufb(a, spu__t_rot[sh]);
+}
+static inline __attribute__((always_inline)) u128 spu_interp_shlqbyi(u128 a, uint32_t sh) {
+    return sh >= 16u ? spu_zero() : spu__pshufb(a, spu__t_shl[sh]);
+}
+static inline __attribute__((always_inline)) u128 spu_interp_rotqmbyi(u128 a, uint32_t sh) {
+    return sh >= 16u ? spu_zero() : spu__pshufb(a, spu__t_shr[sh]);
+}
+#else
+#define spu_interp_rotqbyi(a, sh)  spu_rotqbyi((a), (sh))
+#define spu_interp_shlqbyi(a, sh)  spu_shlqbyi((a), (sh))
+#define spu_interp_rotqmbyi(a, i7) spu_rotqmbyi((a), (i7))
+#endif
+
 static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
+    spu_interp_probe_init();
+    if (__builtin_expect((g_spu_ls_watch_n | g_spu_ls_probe | g_spu_smc_watch) != 0, 0))
+        return spu_interp_run_until_impl(ctx, start_lsa, stop_lsa);
     uint32_t pc = start_lsa & 0x3FFFCu;
     const uint32_t stop_cmp = stop_lsa ? stop_lsa : 0xFFFFFFFFu;
     ctx->pc = pc;
     ctx->status = SPU_STATUS_RUNNING;
     uint64_t steps = 0;
     uint8_t* const ls = ctx->ls;
-    u128* const gpr = ctx->gpr;
-    const int ls_wr_probe = (ctx->image_id == 2 && ctx->policy_mode);
     uint32_t gen = __atomic_load_n(&g_spu_fn_reg_gen, __ATOMIC_RELAXED);
     if (__builtin_expect(t_spu_dc_gen != gen, 0)) {
         memset(t_spu_dc, 0, sizeof(t_spu_dc));
@@ -701,11 +781,7 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
     spu_dc_ent* const dc = t_spu_dc;
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_INTERP_NO_CGOTO)
-    /* The LS diagnostic probes only ever move -1 -> 0/armed (first use), so if
-     * they read zero here they stay zero for this whole run: hoist the check
-     * out of every fast-loop load/store instead of loading two globals each. */
-    const int ls_rd_slow = (g_spu_ls_watch_n | g_spu_ls_probe) != 0;
-    const int ls_wr_slow = ls_rd_slow | ls_wr_probe;
+    char* const gprb = (char*)ctx->gpr;
     /* Wave 45A: compact computed-goto threaded dispatch (each hot opcode predicts its
      * own successor in Zen 2's BTB/ITTAGE; cold/rare ops fall through to op_cold). */
 #if defined(__clang__)
@@ -715,7 +791,7 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Woverride-init"
 #endif
-    static const void* const s_disp[SPU_OP_COUNT] = {
+    static const void* const s_disp[SPU_OP_COUNT + SPU_DC_SHUFB_SAME] = {
         [0 ... SPU_OP_COUNT - 1] = &&op_cold,
         [SPU_il] = &&op_il, [SPU_ilh] = &&op_ilh, [SPU_ilhu] = &&op_ilhu, [SPU_ila] = &&op_ila,
         [SPU_iohl] = &&op_iohl, [SPU_fsmbi] = &&op_fsmbi,
@@ -745,6 +821,9 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
         [SPU_brz] = &&op_brz, [SPU_brnz] = &&op_brnz, [SPU_brhz] = &&op_brhz, [SPU_brhnz] = &&op_brhnz,
         [SPU_bi] = &&op_bi, [SPU_bisl] = &&op_bisl, [SPU_biz] = &&op_biz, [SPU_binz] = &&op_binz,
         [SPU_wrch] = &&op_wrch, [SPU_rdch] = &&op_rdch, [SPU_rchcnt] = &&op_rchcnt,
+#if SPU_DC_SHUFB_SAME
+        [SPU_DC_OP_SHUFB_SAME] = &&op_shufb_same,
+#endif
     };
 #if defined(__clang__)
 #pragma clang diagnostic pop
@@ -753,133 +832,148 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
 #endif
     const spu_dc_ent* ce;
     uint32_t insn;
-    uint32_t next;
+#define CG_LBL2(p, l) p##l
+#define CG_LBL(p, l) CG_LBL2(p, l)
 #define CG_FETCH() do { \
         insn = spu_fetch_be32(ls, pc); \
-        ce = &dc[(pc >> 2) & (SPU_DC_N - 1u)]; \
-        const uint32_t _tok = ((pc >> (2u + SPU_DC_SHIFT)) << 4) | SPU_DC_VALID; \
+        ce = SPU_DC_PTR(dc, pc); \
+        const uint32_t _tok = (pc >> (SPU_DC_SHIFT - 2u)) | SPU_DC_VALID; \
         if (__builtin_expect(((ce->tag_flags ^ _tok) > 7u) | (ce->insn != insn), 0)) { \
             gen = __atomic_load_n(&g_spu_fn_reg_gen, __ATOMIC_RELAXED); \
             ce = spu_dc_refill(ctx, pc, insn, gen); \
         } \
         const uint32_t _fl = ce->tag_flags & 7u; \
-        if (__builtin_expect(_fl != 0u || pc == stop_cmp, 0)) { \
+        if (__builtin_expect(_fl != 0u, 0)) goto CG_LBL(_cg_slow_, __LINE__); \
+        if (__builtin_expect(pc == stop_cmp, 0)) goto CG_LBL(_cg_slow_, __LINE__); \
+        CG_LBL(_cg_disp_, __LINE__): ; \
+        steps++; \
+        goto *s_disp[ce->op]; \
+        CG_LBL(_cg_slow_, __LINE__): { \
             uint32_t _pc = pc, _ret = 0; \
             int _frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, _fl, steps, &_ret); \
             pc = _pc; \
             if (_frc == 1) return _ret; \
             if (_frc == 2) goto cg_top; \
+            goto CG_LBL(_cg_disp_, __LINE__); \
         } \
-        steps++; \
-        goto *s_disp[ce->op]; \
     } while (0)
-#define CG_NEXT() do { pc = next; CG_FETCH(); } while (0)
-#define CG_A  (gpr[ce->ra])
-#define CG_B  (gpr[ce->rb])
-#define CG_T  (gpr[ce->rt])
-#define CG_RC (gpr[ce->rc])
+#define CG_NEXT() do { pc += 4; CG_FETCH(); } while (0)
+#define CG_JUMP(x) do { pc = (x); CG_FETCH(); } while (0)
+#define CG_REG(k) (*(u128*)(gprb + (size_t)(k) * 8u))
+#define CG_A  CG_REG(ce->ra)
+#define CG_B  CG_REG(ce->rb)
+#define CG_T  CG_REG(ce->rt)
+#define CG_RC CG_REG(ce->rc)
 #define CG_I  (ce->u.imm)
 #define CG_TG (ce->u.tgt)
 
 cg_top:
     CG_FETCH();
-op_il:      next = pc + 4; CG_T = spu_splat_u32((uint32_t)(int32_t)CG_I); CG_NEXT();
-op_ilh:     next = pc + 4; CG_T = spu_ilh((uint16_t)CG_I); CG_NEXT();
-op_ilhu:    next = pc + 4; CG_T = spu_splat_u32((uint32_t)CG_I << 16); CG_NEXT();
-op_ila:     next = pc + 4; CG_T = spu_splat_u32((uint32_t)CG_I & 0x3FFFFu); CG_NEXT();
-op_iohl:    next = pc + 4; CG_T = spu_ori(CG_T, (int32_t)((uint32_t)CG_I & 0xFFFFu)); CG_NEXT();
-op_fsmbi:   next = pc + 4; CG_T = spu_fsmbi(CG_I); CG_NEXT();
+op_il:      CG_T = spu_splat_u32((uint32_t)(int32_t)CG_I); CG_NEXT();
+op_ilh:     CG_T = spu_ilh((uint16_t)CG_I); CG_NEXT();
+op_ilhu:    CG_T = spu_splat_u32((uint32_t)CG_I << 16); CG_NEXT();
+op_ila:     CG_T = spu_splat_u32((uint32_t)CG_I & 0x3FFFFu); CG_NEXT();
+op_iohl:    CG_T = spu_ori(CG_T, (int32_t)((uint32_t)CG_I & 0xFFFFu)); CG_NEXT();
+op_fsmbi:   CG_T = spu_fsmbi(CG_I); CG_NEXT();
 #if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__)
-#define CG_LS_RD(addr) ((__builtin_expect(!ls_rd_slow, 1)) \
-    ? spu_fast_ls_rd(ls, (addr)) : (ctx->pc = pc, spu_ls_read128(ctx, (addr))))
+/* LS diagnostic probes (watch/lowread/smc) are serviced by the slow loop; this loop
+ * only runs probe-free. The one per-access check kept is the image-2 WWS code-buffer
+ * write probe at aligned LS 0x1320: one masked compare, no global load. */
+#define CG_LS_RD(addr) spu_fast_ls_rd(ls, (addr))
 #define CG_LS_WR(addr, val) do { \
-    if (__builtin_expect(!ls_wr_slow, 1)) \
-        spu_fast_ls_wr(ls, (addr), (val)); \
-    else { ctx->pc = pc; spu_ls_write128(ctx, (addr), (val)); } \
+    const uint32_t _lsa = (addr); \
+    if (__builtin_expect((_lsa & (SPU_LS_MASK & ~0xFu)) == 0x1320u, 0)) { \
+        ctx->pc = pc; spu_ls_write128(ctx, _lsa, (val)); \
+    } else { \
+        spu_fast_ls_wr(ls, _lsa, (val)); \
+    } \
 } while (0)
 #else
 #define CG_LS_RD(addr) (ctx->pc = pc, spu_ls_read128(ctx, (addr)))
 #define CG_LS_WR(addr, val) do { ctx->pc = pc; spu_ls_write128(ctx, (addr), (val)); } while (0)
 #endif
-op_lqd:     next = pc + 4; CG_T = CG_LS_RD(CG_A._u32[0] + (uint32_t)CG_I); CG_NEXT();
-op_lqx:     next = pc + 4; CG_T = CG_LS_RD(CG_A._u32[0] + CG_B._u32[0]); CG_NEXT();
+op_lqd:     CG_T = CG_LS_RD(CG_A._u32[0] + (uint32_t)CG_I); CG_NEXT();
+op_lqx:     CG_T = CG_LS_RD(CG_A._u32[0] + CG_B._u32[0]); CG_NEXT();
 op_lqa:
-op_lqr:     next = pc + 4; CG_T = CG_LS_RD(CG_TG); CG_NEXT();
-op_stqd:    next = pc + 4; CG_LS_WR(CG_A._u32[0] + (uint32_t)CG_I, CG_T); CG_NEXT();
-op_stqx:    next = pc + 4; CG_LS_WR(CG_A._u32[0] + CG_B._u32[0], CG_T); CG_NEXT();
+op_lqr:     CG_T = CG_LS_RD(CG_TG); CG_NEXT();
+op_stqd:    CG_LS_WR(CG_A._u32[0] + (uint32_t)CG_I, CG_T); CG_NEXT();
+op_stqx:    CG_LS_WR(CG_A._u32[0] + CG_B._u32[0], CG_T); CG_NEXT();
 op_stqa:
-op_stqr:    next = pc + 4; CG_LS_WR(CG_TG, CG_T); CG_NEXT();
+op_stqr:    CG_LS_WR(CG_TG, CG_T); CG_NEXT();
 #undef CG_LS_RD
 #undef CG_LS_WR
-op_a:       next = pc + 4; CG_T = spu_a(CG_A, CG_B); CG_NEXT();
-op_ai:      next = pc + 4; CG_T = spu_ai(CG_A, CG_I); CG_NEXT();
-op_sf:      next = pc + 4; CG_T = spu_sf(CG_A, CG_B); CG_NEXT();
-op_sfi:     next = pc + 4; CG_T = spu_sfi(CG_A, CG_I); CG_NEXT();
-op_ah:      next = pc + 4; CG_T = spu_ah(CG_A, CG_B); CG_NEXT();
-op_ahi:     next = pc + 4; CG_T = spu_ahi(CG_A, CG_I); CG_NEXT();
-op_sfh:     next = pc + 4; CG_T = spu_sfh(CG_A, CG_B); CG_NEXT();
-op_sfhi:    next = pc + 4; CG_T = spu_sfhi(CG_A, CG_I); CG_NEXT();
-op_mpyi:    next = pc + 4; CG_T = spu_mpyi(CG_A, CG_I); CG_NEXT();
-op_mpy:     next = pc + 4; CG_T = spu_mpy(CG_A, CG_B); CG_NEXT();
-op_mpyu:    next = pc + 4; CG_T = spu_mpyu(CG_A, CG_B); CG_NEXT();
-op_mpya:    next = pc + 4; CG_RC = spu_mpya(CG_A, CG_B, CG_T); CG_NEXT();
-op_and:     next = pc + 4; CG_T = spu_and(CG_A, CG_B); CG_NEXT();
-op_or:      next = pc + 4; CG_T = spu_or(CG_A, CG_B); CG_NEXT();
-op_xor:     next = pc + 4; CG_T = spu_xor(CG_A, CG_B); CG_NEXT();
-op_andc:    next = pc + 4; CG_T = spu_andc(CG_A, CG_B); CG_NEXT();
-op_andi:    next = pc + 4; CG_T = spu_andi(CG_A, CG_I); CG_NEXT();
-op_ori:     next = pc + 4; CG_T = spu_ori(CG_A, CG_I); CG_NEXT();
-op_xori:    next = pc + 4; CG_T = spu_xori(CG_A, CG_I); CG_NEXT();
-op_ceq:     next = pc + 4; CG_T = spu_ceq(CG_A, CG_B); CG_NEXT();
-op_ceqi:    next = pc + 4; CG_T = spu_ceqi(CG_A, CG_I); CG_NEXT();
-op_cgt:     next = pc + 4; CG_T = spu_cgt(CG_A, CG_B); CG_NEXT();
-op_cgti:    next = pc + 4; CG_T = spu_cgti(CG_A, CG_I); CG_NEXT();
-op_clgt:    next = pc + 4; CG_T = spu_clgt(CG_A, CG_B); CG_NEXT();
-op_clgti:   next = pc + 4; CG_T = spu_clgti(CG_A, CG_I); CG_NEXT();
-op_shl:     next = pc + 4; CG_T = spu_shl(CG_A, CG_B); CG_NEXT();
-op_shli:    next = pc + 4; CG_T = spu_shli(CG_A, CG_I); CG_NEXT();
-op_rot:     next = pc + 4; CG_T = spu_rot(CG_A, CG_B); CG_NEXT();
-op_roti:    next = pc + 4; CG_T = spu_roti(CG_A, CG_I); CG_NEXT();
-op_rotm:    next = pc + 4; CG_T = spu_rotm(CG_A, CG_B); CG_NEXT();
-op_rotmi:   next = pc + 4; CG_T = spu_rotmi(CG_A, CG_I); CG_NEXT();
-op_rotma:   next = pc + 4; CG_T = spu_rotma(CG_A, CG_B); CG_NEXT();
-op_rotmai:  next = pc + 4; CG_T = spu_rotmai(CG_A, CG_I); CG_NEXT();
-op_shlqby:  next = pc + 4; CG_T = spu_shlqby(CG_A, CG_B); CG_NEXT();
-op_shlqbyi: next = pc + 4; CG_T = spu_shlqbyi(CG_A, CG_I); CG_NEXT();
-op_rotqby:  next = pc + 4; CG_T = spu_rotqby(CG_A, CG_B); CG_NEXT();
-op_rotqbyi: next = pc + 4; CG_T = spu_rotqbyi(CG_A, CG_I); CG_NEXT();
-op_rotqmbyi:next = pc + 4; CG_T = spu_rotqmbyi(CG_A, CG_I); CG_NEXT();
-op_selb:    next = pc + 4; CG_RC = spu_selb(CG_A, CG_B, CG_T); CG_NEXT();
-op_shufb:   next = pc + 4; CG_RC = spu_shufb(CG_A, CG_B, CG_T); CG_NEXT();
-op_cbd:     next = pc + 4; CG_T = spu_cbd(CG_A, CG_I); CG_NEXT();
-op_chd:     next = pc + 4; CG_T = spu_chd(CG_A, CG_I); CG_NEXT();
-op_cwd:     next = pc + 4; CG_T = spu_cwd(CG_A, CG_I); CG_NEXT();
-op_cdd:     next = pc + 4; CG_T = spu_cdd(CG_A, CG_I); CG_NEXT();
-op_fa:      next = pc + 4; CG_T = spu_fa(CG_A, CG_B); CG_NEXT();
-op_fs:      next = pc + 4; CG_T = spu_fs(CG_A, CG_B); CG_NEXT();
-op_fm:      next = pc + 4; CG_T = spu_fm(CG_A, CG_B); CG_NEXT();
-op_fma:     next = pc + 4; CG_RC = spu_fma(CG_A, CG_B, CG_T); CG_NEXT();
-op_fms:     next = pc + 4; CG_RC = spu_fms(CG_A, CG_B, CG_T); CG_NEXT();
-op_fnms:    next = pc + 4; CG_RC = spu_fnms(CG_A, CG_B, CG_T); CG_NEXT();
-op_fcgt:    next = pc + 4; CG_T = spu_fcgt(CG_A, CG_B); CG_NEXT();
-op_fceq:    next = pc + 4; CG_T = spu_fceq(CG_A, CG_B); CG_NEXT();
-op_fcmgt:   next = pc + 4; CG_T = spu_fcmgt(CG_A, CG_B); CG_NEXT();
-op_fcmeq:   next = pc + 4; CG_T = spu_fcmeq(CG_A, CG_B); CG_NEXT();
-op_cflts:   next = pc + 4; CG_T = spu_cflts(CG_A, CG_I); CG_NEXT();
-op_cfltu:   next = pc + 4; CG_T = spu_cfltu(CG_A, CG_I); CG_NEXT();
-op_csflt:   next = pc + 4; CG_T = spu_csflt(CG_A, CG_I); CG_NEXT();
-op_cuflt:   next = pc + 4; CG_T = spu_cuflt(CG_A, CG_I); CG_NEXT();
-op_nop:     next = pc + 4; CG_NEXT();
-op_br:      next = CG_TG; CG_NEXT();
-op_brsl:    CG_T = spu_link(pc + 4); next = CG_TG; CG_NEXT();
-op_brz:     next = (CG_T._u32[0] == 0u) ? CG_TG : (pc + 4); CG_NEXT();
-op_brnz:    next = (CG_T._u32[0] != 0u) ? CG_TG : (pc + 4); CG_NEXT();
-op_brhz:    next = ((CG_T._u32[0] & 0xFFFFu) == 0u) ? CG_TG : (pc + 4); CG_NEXT();
-op_brhnz:   next = ((CG_T._u32[0] & 0xFFFFu) != 0u) ? CG_TG : (pc + 4); CG_NEXT();
-op_bi:      next = CG_A._u32[0] & 0x3FFFCu; CG_NEXT();
-op_bisl:    next = CG_A._u32[0] & 0x3FFFCu; CG_T = spu_link(pc + 4); CG_NEXT();
-op_biz:     next = (CG_T._u32[0] == 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4); CG_NEXT();
-op_binz:    next = (CG_T._u32[0] != 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4); CG_NEXT();
+op_a:       CG_T = spu_a(CG_A, CG_B); CG_NEXT();
+op_ai:      CG_T = spu_ai(CG_A, CG_I); CG_NEXT();
+op_sf:      CG_T = spu_sf(CG_A, CG_B); CG_NEXT();
+op_sfi:     CG_T = spu_sfi(CG_A, CG_I); CG_NEXT();
+op_ah:      CG_T = spu_ah(CG_A, CG_B); CG_NEXT();
+op_ahi:     CG_T = spu_ahi(CG_A, CG_I); CG_NEXT();
+op_sfh:     CG_T = spu_sfh(CG_A, CG_B); CG_NEXT();
+op_sfhi:    CG_T = spu_sfhi(CG_A, CG_I); CG_NEXT();
+op_mpyi:    CG_T = spu_mpyi(CG_A, CG_I); CG_NEXT();
+op_mpy:     CG_T = spu_mpy(CG_A, CG_B); CG_NEXT();
+op_mpyu:    CG_T = spu_mpyu(CG_A, CG_B); CG_NEXT();
+op_mpya:    CG_RC = spu_mpya(CG_A, CG_B, CG_T); CG_NEXT();
+op_and:     CG_T = spu_and(CG_A, CG_B); CG_NEXT();
+op_or:      CG_T = spu_or(CG_A, CG_B); CG_NEXT();
+op_xor:     CG_T = spu_xor(CG_A, CG_B); CG_NEXT();
+op_andc:    CG_T = spu_andc(CG_A, CG_B); CG_NEXT();
+op_andi:    CG_T = spu_andi(CG_A, CG_I); CG_NEXT();
+op_ori:     CG_T = spu_ori(CG_A, CG_I); CG_NEXT();
+op_xori:    CG_T = spu_xori(CG_A, CG_I); CG_NEXT();
+op_ceq:     CG_T = spu_ceq(CG_A, CG_B); CG_NEXT();
+op_ceqi:    CG_T = spu_ceqi(CG_A, CG_I); CG_NEXT();
+op_cgt:     CG_T = spu_cgt(CG_A, CG_B); CG_NEXT();
+op_cgti:    CG_T = spu_cgti(CG_A, CG_I); CG_NEXT();
+op_clgt:    CG_T = spu_clgt(CG_A, CG_B); CG_NEXT();
+op_clgti:   CG_T = spu_clgti(CG_A, CG_I); CG_NEXT();
+op_shl:     CG_T = spu_shl(CG_A, CG_B); CG_NEXT();
+op_shli:    CG_T = spu_shli(CG_A, CG_I); CG_NEXT();
+op_rot:     CG_T = spu_rot(CG_A, CG_B); CG_NEXT();
+op_roti:    CG_T = spu_roti(CG_A, CG_I); CG_NEXT();
+op_rotm:    CG_T = spu_rotm(CG_A, CG_B); CG_NEXT();
+op_rotmi:   CG_T = spu_rotmi(CG_A, CG_I); CG_NEXT();
+op_rotma:   CG_T = spu_rotma(CG_A, CG_B); CG_NEXT();
+op_rotmai:  CG_T = spu_rotmai(CG_A, CG_I); CG_NEXT();
+op_shlqby:  CG_T = spu_shlqby(CG_A, CG_B); CG_NEXT();
+op_shlqbyi: CG_T = spu_interp_shlqbyi(CG_A, CG_I); CG_NEXT();
+op_rotqby:  CG_T = spu_rotqby(CG_A, CG_B); CG_NEXT();
+op_rotqbyi: CG_T = spu_interp_rotqbyi(CG_A, CG_I); CG_NEXT();
+op_rotqmbyi:CG_T = spu_interp_rotqmbyi(CG_A, CG_I); CG_NEXT();
+op_selb:    CG_RC = spu_selb(CG_A, CG_B, CG_T); CG_NEXT();
+op_shufb:   CG_RC = spu_shufb(CG_A, CG_B, CG_T); CG_NEXT();
+#if SPU_DC_SHUFB_SAME
+op_shufb_same: CG_RC = spu_interp_shufb_same(CG_A, CG_T); CG_NEXT();
+#endif
+op_cbd:     CG_T = spu_cbd(CG_A, CG_I); CG_NEXT();
+op_chd:     CG_T = spu_chd(CG_A, CG_I); CG_NEXT();
+op_cwd:     CG_T = spu_cwd(CG_A, CG_I); CG_NEXT();
+op_cdd:     CG_T = spu_cdd(CG_A, CG_I); CG_NEXT();
+op_fa:      CG_T = spu_fa(CG_A, CG_B); CG_NEXT();
+op_fs:      CG_T = spu_fs(CG_A, CG_B); CG_NEXT();
+op_fm:      CG_T = spu_fm(CG_A, CG_B); CG_NEXT();
+op_fma:     CG_RC = spu_fma(CG_A, CG_B, CG_T); CG_NEXT();
+op_fms:     CG_RC = spu_fms(CG_A, CG_B, CG_T); CG_NEXT();
+op_fnms:    CG_RC = spu_fnms(CG_A, CG_B, CG_T); CG_NEXT();
+op_fcgt:    CG_T = spu_fcgt(CG_A, CG_B); CG_NEXT();
+op_fceq:    CG_T = spu_fceq(CG_A, CG_B); CG_NEXT();
+op_fcmgt:   CG_T = spu_fcmgt(CG_A, CG_B); CG_NEXT();
+op_fcmeq:   CG_T = spu_fcmeq(CG_A, CG_B); CG_NEXT();
+op_cflts:   CG_T = spu_cflts(CG_A, CG_I); CG_NEXT();
+op_cfltu:   CG_T = spu_cfltu(CG_A, CG_I); CG_NEXT();
+op_csflt:   CG_T = spu_csflt(CG_A, CG_I); CG_NEXT();
+op_cuflt:   CG_T = spu_cuflt(CG_A, CG_I); CG_NEXT();
+op_nop:     CG_NEXT();
+op_br:      CG_JUMP(CG_TG);
+op_brsl:    CG_T = spu_link(pc + 4); CG_JUMP(CG_TG);
+op_brz:     CG_JUMP((CG_T._u32[0] == 0u) ? CG_TG : (pc + 4));
+op_brnz:    CG_JUMP((CG_T._u32[0] != 0u) ? CG_TG : (pc + 4));
+op_brhz:    CG_JUMP(((CG_T._u32[0] & 0xFFFFu) == 0u) ? CG_TG : (pc + 4));
+op_brhnz:   CG_JUMP(((CG_T._u32[0] & 0xFFFFu) != 0u) ? CG_TG : (pc + 4));
+op_bi:      CG_JUMP(CG_A._u32[0] & 0x3FFFCu);
+op_bisl:    { const uint32_t _t = CG_A._u32[0] & 0x3FFFCu; CG_T = spu_link(pc + 4); CG_JUMP(_t); }
+op_biz:     CG_JUMP((CG_T._u32[0] == 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4));
+op_binz:    CG_JUMP((CG_T._u32[0] != 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4));
 /* Channel ops keep ctx->pc current across the out-of-line helper (probes/logs
  * read it) and reproduce the dry-run abort the cold path took. */
 #define CG_DRY_STOP() do { \
@@ -888,25 +982,23 @@ op_binz:    next = (CG_T._u32[0] != 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4); 
         g_spu_interp_steps = steps; g_spu_interp_last_pc = pc; return 0; \
     } while (0)
 op_wrch: {
-    next = pc + 4;
     if (__builtin_expect(t_spu_dry, 0)) CG_DRY_STOP();
-    ctx->pc = pc; spu_wrch(ctx, ce->ra, CG_T); ctx->pc = next; CG_NEXT();
+    ctx->pc = pc; spu_wrch(ctx, ce->ra >> 1, CG_T); pc += 4; ctx->pc = pc; CG_FETCH();
 }
 op_rdch: {
-    next = pc + 4;
     if (__builtin_expect(t_spu_dry, 0)) CG_DRY_STOP();
-    ctx->pc = pc; CG_T = spu_rdch(ctx, ce->ra); ctx->pc = next; CG_NEXT();
+    ctx->pc = pc; CG_T = spu_rdch(ctx, ce->ra >> 1); pc += 4; ctx->pc = pc; CG_FETCH();
 }
 op_rchcnt: {
-    next = pc + 4;
     if (__builtin_expect(t_spu_dry, 0)) CG_DRY_STOP();
-    ctx->pc = pc; CG_T = spu_splat_u32(spu_rchcnt(ctx, ce->ra)); ctx->pc = next; CG_NEXT();
+    ctx->pc = pc; CG_T = spu_splat_u32(spu_rchcnt(ctx, ce->ra >> 1)); pc += 4; ctx->pc = pc; CG_FETCH();
 }
 #undef CG_DRY_STOP
 op_cold: {
     spu_ins d;
     uint32_t _pc = pc;
-    d.op = ce->op; d.rt = ce->rt; d.ra = ce->ra; d.rb = ce->rb; d.rc = ce->rc;
+    d.op = ce->op;
+    d.rt = ce->rt >> 1; d.ra = ce->ra >> 1; d.rb = ce->rb >> 1; d.rc = ce->rc >> 1;
     d.u.tgt = ce->u.tgt;
     if (__builtin_expect(spu_step_cold_fast(ctx, &_pc, insn, d) != 0, 0)) {
         pc = _pc;
@@ -929,6 +1021,10 @@ op_cold: {
 }
 #undef CG_FETCH
 #undef CG_NEXT
+#undef CG_JUMP
+#undef CG_LBL
+#undef CG_LBL2
+#undef CG_REG
 #undef CG_A
 #undef CG_B
 #undef CG_T
@@ -938,8 +1034,8 @@ op_cold: {
 #else
     for (;;) {
         uint32_t insn = spu_fetch_be32(ls, pc);
-        const spu_dc_ent* ce = &dc[(pc >> 2) & (SPU_DC_N - 1u)];
-        const uint32_t tok = ((pc >> (2u + SPU_DC_SHIFT)) << 4) | SPU_DC_VALID;
+        const spu_dc_ent* ce = SPU_DC_PTR(dc, pc);
+        const uint32_t tok = (pc >> (SPU_DC_SHIFT - 2u)) | SPU_DC_VALID;
         if (__builtin_expect(((ce->tag_flags ^ tok) > 7u) | (ce->insn != insn), 0)) {
             gen = __atomic_load_n(&g_spu_fn_reg_gen, __ATOMIC_RELAXED);
             ce = spu_dc_refill(ctx, pc, insn, gen);
@@ -954,7 +1050,8 @@ op_cold: {
         }
         steps++;
         spu_ins d;
-        d.op = ce->op; d.rt = ce->rt; d.ra = ce->ra; d.rb = ce->rb; d.rc = ce->rc;
+        d.op = ce->op;
+        d.rt = ce->rt >> 1; d.ra = ce->ra >> 1; d.rb = ce->rb >> 1; d.rc = ce->rc >> 1;
         d.u.tgt = ce->u.tgt;
         if (spu_step_impl(ctx, pc, insn, d, 1)) {
             if (ctx->stop_code == 0x110 && s_spu_pending_evt_valid && !t_spu_dry_abort) {

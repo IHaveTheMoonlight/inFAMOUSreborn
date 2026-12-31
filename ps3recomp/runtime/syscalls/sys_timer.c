@@ -50,6 +50,15 @@ static inline uint64_t timer_ns_to_tb(uint64_t ns)
 }
 #endif
 
+/* Keep cold helper return values opaque to IPO. Clang otherwise proves a
+ * helper always returns CELL_OK, rewrites it to void, and turns the hot
+ * syscall's tail jump into a call that forces a stack-frame prologue. */
+static volatile int64_t s_timer_cold_zero = 0;
+static inline int64_t timer_cold_rc(int64_t rc)
+{
+    return rc + s_timer_cold_zero;
+}
+
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
@@ -325,8 +334,8 @@ static TMR_COLD_NOINLINE uint64_t ppu_timebase_now_cold(void)
         timer_tsc_sample smp = timer_tsc_sample_dt();
         const timer_cpu_anchor* a = smp.anchor;
         uint64_t tb = a->tb0 + (uint64_t)(((__uint128_t)smp.dtsc * s_tsc_to_tb_q64) >> 64);
-        if (tb < t_last_tb) tb = t_last_tb;
-        else                t_last_tb = tb;
+        if (TMR_UNLIKELY(tb < t_last_tb)) return t_last_tb;
+        t_last_tb = tb;
         return tb;
     }
     return timer_timebase_now_clock();
@@ -380,8 +389,8 @@ uint64_t ppu_timebase_now(void)
          * conversion (and its two divide-by-constants) on every mftb. */
         uint64_t tb = a->tb0 + (uint64_t)(((__uint128_t)dtsc * s_tsc_to_tb_q64) >> 64);
         /* Guarantee strict per-thread monotonicity across CPU migrations. */
-        if (tb < t_last_tb) tb = t_last_tb;
-        else                t_last_tb = tb;
+        if (TMR_UNLIKELY(tb < t_last_tb)) return t_last_tb;
+        t_last_tb = tb;
         return tb;
     }
     if (m == 0)
@@ -668,7 +677,7 @@ static TMR_NOINLINE TMR_NOIPA int64_t usleep_slow(ppu_context* ctx, uint64_t use
     if (TMR_UNLIKELY((flags & USLEEP_DIAG_MASK) != 0))
         usec = usleep_diag_slow(ctx, usec, flags, &capped);
     if (TMR_UNLIKELY(usec == 0))
-        return CELL_OK;
+        return timer_cold_rc(CELL_OK);
     (void)capped;
 
 #ifdef _WIN32
@@ -725,7 +734,7 @@ static TMR_NOINLINE TMR_NOIPA int64_t usleep_slow(ppu_context* ctx, uint64_t use
     }
 #endif
 
-    return CELL_OK;
+    return timer_cold_rc(CELL_OK);
 }
 
 /* First callable entry: resolve the env-var bitmask once, then preserve the
@@ -735,7 +744,7 @@ static TMR_COLD_NOINLINE TMR_NOIPA int64_t usleep_init_dispatch(ppu_context* ctx
     uint32_t flags = usleep_init_flags_once();
     if (usec <= 10u && (flags & USLEEP_FLAG_U1_FAST)) {
         if (usec != 0) usleep_pause_yield();
-        return CELL_OK;
+        return timer_cold_rc(CELL_OK);
     }
     return usleep_slow(ctx, usec, flags);
 }
@@ -744,16 +753,19 @@ int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
     const uint32_t flags = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
-    if (TMR_UNLIKELY(!(flags & USLEEP_FLAG_INIT)))
-        return usleep_init_dispatch(ctx, usec);
+    const uint32_t fast_bits = USLEEP_FLAG_INIT | USLEEP_FLAG_U1_FAST;
 
     /* Ultra-fast cooperative poll yield for usleep(1..10) (e.g. CTaskMgr job wait at lr 0x002D0054).
      * Issue 4 SMT-friendly PAUSE instructions (~100 ns) and return immediately so completed SPU jobs
      * are noticed up to 10x sooner. PS3_USLEEP1_FAST=0 restores the OS/RDTSC wait. */
-    if (TMR_LIKELY(usec <= 10u && (flags & USLEEP_FLAG_U1_FAST))) {
-        if (usec != 0) usleep_pause_yield();
-        return CELL_OK;
+    if (TMR_LIKELY(usec <= 10u)) {
+        if (TMR_LIKELY((flags & fast_bits) == fast_bits)) {
+            if (TMR_LIKELY(usec != 0)) usleep_pause_yield();
+            return CELL_OK;
+        }
     }
+    if (TMR_UNLIKELY(!(flags & USLEEP_FLAG_INIT)))
+        return usleep_init_dispatch(ctx, usec);
     return usleep_slow(ctx, usec, flags);
 }
 
@@ -803,7 +815,7 @@ static TMR_NOINLINE TMR_NOIPA int64_t timer_current_time_wallclock(uint32_t sec_
     timer_wallclock wc = timer_wallclock_now();
     if (sec_addr != 0) write_be64(sec_addr, wc.sec);
     if (nsec_addr != 0) write_be64(nsec_addr, wc.nsec);
-    return CELL_OK;
+    return timer_cold_rc(CELL_OK);
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -818,7 +830,7 @@ static TMR_COLD_NOINLINE TMR_NOIPA int64_t timer_current_time_slow(uint32_t sec_
         uint64_t nsec = total_ns - sec * 1000000000ULL;
         if (sec_addr != 0) write_be64(sec_addr, sec);
         if (nsec_addr != 0) write_be64(nsec_addr, nsec);
-        return CELL_OK;
+        return timer_cold_rc(CELL_OK);
     }
     return timer_current_time_wallclock(sec_addr, nsec_addr);
 }
@@ -867,6 +879,11 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
         uint64_t total_ns = a->rt0_ns + dns;
         uint64_t sec  = total_ns / 1000000000ULL;
         uint64_t nsec = total_ns - sec * 1000000000ULL;
+#if defined(__GNUC__) || defined(__clang__)
+        /* Keep the quotient shared across both stores; GCC otherwise sinks
+         * and duplicates the magic-multiply division into each write branch. */
+        __asm__ __volatile__("" : "+r"(sec), "+r"(nsec));
+#endif
         if (sec_addr != 0) write_be64(sec_addr, sec);
         if (nsec_addr != 0) write_be64(nsec_addr, nsec);
         return CELL_OK;

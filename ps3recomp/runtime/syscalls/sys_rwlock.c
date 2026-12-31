@@ -74,6 +74,14 @@ static __forceinline void rwl_store_rel64(volatile uint64_t* p, uint64_t v) { _W
 RWL_ALIGN64 sys_rwlock_info g_sys_rwlocks[SYS_RWLOCK_MAX];
 static int s_rwl_alloc_hint = 0;
 
+/* Keep cold helper return values opaque to IPO so clang keeps cold branches
+ * as tail jumps instead of emitting call/return frames in hot syscalls. */
+static volatile int64_t s_rwl_cold_zero = 0;
+static inline int64_t rwl_cold_rc(int64_t rc)
+{
+    return rc + s_rwl_cold_zero;
+}
+
 #ifdef _WIN32
 static SRWLOCK s_rwl_table_lock = SRWLOCK_INIT;
 static void rwl_table_lock(void)   { AcquireSRWLockExclusive(&s_rwl_table_lock); }
@@ -144,21 +152,30 @@ static inline int rwl_has_readers(const rwl_fast_slot* s)
            RWL_LOAD_RLX32(&s->stripes[3].count) > 0;
 }
 
-static RWL_COLD_NOINLINE void rwl_notify_writer(rwl_fast_slot* s)
+static RWL_COLD_NOINLINE RWL_NOIPA int64_t rwl_notify_writer(rwl_fast_slot* s)
 {
     pthread_mutex_lock(&s->wait_lock);
     /* Broadcast (not signal): both a draining writer and queued writers share
      * writer_cv; signaling a queued writer would leave the drainer asleep. */
     if (s->writer_waiters > 0) pthread_cond_broadcast(&s->writer_cv);
     pthread_mutex_unlock(&s->wait_lock);
+    return rwl_cold_rc(CELL_OK);
 }
 
-static RWL_COLD_NOINLINE void rwl_wake_waiters(rwl_fast_slot* s)
+static RWL_COLD_NOINLINE RWL_NOIPA int64_t rwl_wake_waiters(rwl_fast_slot* s)
 {
     pthread_mutex_lock(&s->wait_lock);
     if (s->writer_waiters > 0)      pthread_cond_signal(&s->writer_cv);
     else if (s->reader_waiters > 0) pthread_cond_broadcast(&s->reader_cv);
     pthread_mutex_unlock(&s->wait_lock);
+    return rwl_cold_rc(CELL_OK);
+}
+
+static RWL_COLD_NOINLINE RWL_NOIPA int64_t rwl_trywlock_readers_fail(rwl_fast_slot* s)
+{
+    uint32_t prev = RWL_FAND_REL32(&s->writer_flag, ~RWL_WRITER_HELD);
+    if (prev & (RWL_WRITER_WAIT | RWL_READER_WAIT)) (void)rwl_wake_waiters(s);
+    return rwl_cold_rc((int64_t)(int32_t)CELL_EBUSY);
 }
 
 static RWL_COLD_NOINLINE int64_t rwl_rlock_slow(rwl_fast_slot* s, uint32_t stripe)
@@ -176,11 +193,11 @@ static RWL_COLD_NOINLINE int64_t rwl_rlock_slow(rwl_fast_slot* s, uint32_t strip
 
         RWL_ADD_SC32(&s->stripes[stripe].count, 1);
         if (RWL_LIKELY(!(RWL_LOAD_SC32(&s->writer_flag) & (RWL_WRITER_HELD | RWL_WRITER_WAIT)))) {
-            return CELL_OK;
+            return rwl_cold_rc(CELL_OK);
         }
         if (RWL_FSUB_SC32(&s->stripes[stripe].count, 1) == 1 &&
             (RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD)) {
-            rwl_notify_writer(s);
+            (void)rwl_notify_writer(s);
         }
     }
 }
@@ -193,19 +210,19 @@ static RWL_COLD_NOINLINE RWL_NOIPA int64_t rwl_rlock_slowpath(rwl_fast_slot* s, 
     if (undo) {
         if (RWL_FSUB_SC32(&s->stripes[stripe].count, 1) == 1 &&
             (RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD)) {
-            rwl_notify_writer(s);
+            (void)rwl_notify_writer(s);
         }
     }
     return rwl_rlock_slow(s, stripe);
 }
 
-static RWL_NOINLINE int64_t rwl_tryrlock_rollback(rwl_fast_slot* s, uint32_t stripe)
+static RWL_COLD_NOINLINE RWL_NOIPA int64_t rwl_tryrlock_rollback(rwl_fast_slot* s, uint32_t stripe)
 {
     if (RWL_FSUB_SC32(&s->stripes[stripe].count, 1) == 1 &&
         (RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD)) {
-        rwl_notify_writer(s);
+        (void)rwl_notify_writer(s);
     }
-    return (int64_t)(int32_t)CELL_EBUSY;
+    return rwl_cold_rc((int64_t)(int32_t)CELL_EBUSY);
 }
 
 static RWL_COLD_NOINLINE RWL_NOIPA int64_t rwl_wlock_drain(rwl_fast_slot* s, uint64_t caller_tid)
@@ -219,7 +236,7 @@ static RWL_COLD_NOINLINE RWL_NOIPA int64_t rwl_wlock_drain(rwl_fast_slot* s, uin
     if (s->writer_waiters == 0) RWL_FAND_RLX32(&s->writer_flag, ~RWL_WRITER_WAIT);
     pthread_mutex_unlock(&s->wait_lock);
     RWL_STORE_RLX64(&s->writer_tid, caller_tid);
-    return CELL_OK;
+    return rwl_cold_rc(CELL_OK);
 }
 
 static RWL_COLD_NOINLINE int64_t rwl_wlock_slow(rwl_fast_slot* s, uint64_t caller_tid)
@@ -245,7 +262,7 @@ static RWL_COLD_NOINLINE int64_t rwl_wlock_slow(rwl_fast_slot* s, uint64_t calle
     if (s->writer_waiters == 0) RWL_FAND_RLX32(&s->writer_flag, ~RWL_WRITER_WAIT);
     pthread_mutex_unlock(&s->wait_lock);
     RWL_STORE_RLX64(&s->writer_tid, caller_tid);
-    return CELL_OK;
+    return rwl_cold_rc(CELL_OK);
 }
 
 static RWL_COLD_NOINLINE int64_t rwl_wlock_slowpath(rwl_fast_slot* s, uint64_t caller_tid)
@@ -466,7 +483,7 @@ int64_t sys_rwlock_runlock(ppu_context* ctx)
     uint32_t stripe = rwl_stripe_idx(ctx->thread_id);
     int32_t prev = RWL_FSUB_SC32(&s->stripes[stripe].count, 1);
     if (RWL_UNLIKELY(prev == 1 && (RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD))) {
-        rwl_notify_writer(s);
+        return rwl_notify_writer(s);
     }
     return CELL_OK;
 #endif
@@ -536,11 +553,8 @@ int64_t sys_rwlock_trywlock(ppu_context* ctx)
             return (int64_t)(int32_t)CELL_EDEADLK;
         return (int64_t)(int32_t)CELL_EBUSY;
     }
-    if (RWL_UNLIKELY(rwl_has_readers(s))) {
-        uint32_t prev = RWL_FAND_REL32(&s->writer_flag, ~RWL_WRITER_HELD);
-        if (prev & (RWL_WRITER_WAIT | RWL_READER_WAIT)) rwl_wake_waiters(s);
-        return (int64_t)(int32_t)CELL_EBUSY;
-    }
+    if (RWL_UNLIKELY(rwl_has_readers(s)))
+        return rwl_trywlock_readers_fail(s);
     RWL_STORE_RLX64(&s->writer_tid, caller_tid);
     return CELL_OK;
 #endif
@@ -571,7 +585,7 @@ int64_t sys_rwlock_wunlock(ppu_context* ctx)
     RWL_STORE_RLX64(&s->writer_tid, 0);
     uint32_t prev = RWL_FAND_REL32(&s->writer_flag, ~RWL_WRITER_HELD);
     if (RWL_UNLIKELY(prev & (RWL_WRITER_WAIT | RWL_READER_WAIT))) {
-        rwl_wake_waiters(s);
+        return rwl_wake_waiters(s);
     }
     return CELL_OK;
 #endif

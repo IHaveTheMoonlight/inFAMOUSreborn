@@ -79,31 +79,152 @@ pub fn spurs_br_decode_chain_batch(
 }
 
 @c_fn("blood_spurs_parse_job_header_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_parse_job_header(
     vm: [u8],
     job_ea: u32,
     mut out_hdr: [u32],
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_parse_job_header(vm, job_ea, mut out_hdr)
+    if out_hdr.len() < 10u64 {
+        return -1i32
+    }
+    let base = job_ea.to_u64()
+    if base + 0x30u64 > vm.len() {
+        return -1i32
+    }
+    let ea_raw = std.bytes.load_u64_be(vm, base)
+    let hdr_hi = std.bytes.load_u64_be(vm, base + 8u64)
+    let hdr_mid = std.bytes.load_u64_be(vm, base + 16u64)
+    let size_cache_dma = std.bytes.load_u32_be(vm, base + 0x18u64)
+    let ea_binary = (ea_raw & 0xFFFFFFF8u64).to_u32()
+    let size_binary = ((hdr_hi >> 48u64) & 0xFFFFu64).to_u32()
+    let size_dma_list = ((hdr_hi >> 32u64) & 0xFFFFu64).to_u32()
+    let ea_high_input = ((hdr_hi >> 16u64) & 0xFFFFu64).to_u32()
+    let use_inout = ((hdr_hi >> 8u64) & 0xFFu64).to_u32()
+    let size_in_or_inout = (hdr_hi & 0xFFu64).to_u32()
+    let size_out = (hdr_mid >> 32u64).to_u32()
+    let size_stack = ((hdr_mid >> 16u64) & 0xFFFFu64).to_u32()
+    let size_scratch = (hdr_mid & 0xFFFFu64).to_u32()
+    let first8 = std.simd.u32x8.from_array([
+        ea_binary,
+        size_binary,
+        size_dma_list,
+        ea_high_input,
+        use_inout,
+        size_in_or_inout,
+        size_out,
+        size_stack,
+    ])
+    std.simd.u32x8.store_slice(first8, mut out_hdr, 0u64)
+    out_hdr[8u64] = size_scratch
+    out_hdr[9u64] = size_cache_dma
+    10i32
 }
 
 @c_fn("blood_spurs_sum_dma_list_bytes_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_sum_dma_list_bytes(
     vm: [u8],
     list_ea: u32,
     list_bytes: u32,
     mut out_count: [u32],
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_sum_dma_list_bytes(vm, list_ea, list_bytes, mut out_count)
+    if out_count.len() < 1u64 {
+        return -1i32
+    }
+    let bytes = list_bytes.to_u64()
+    if (bytes & 7u64) != 0u64 {
+        return -1i32
+    }
+    let base = list_ea.to_u64()
+    let vm_len = vm.len()
+    if base > vm_len || bytes > vm_len - base {
+        return -1i32
+    }
+    let entries = bytes >> 3u64
+    let end = base + bytes
+    let off: u64 = base
+    let total: u64 = 0u64
+    while off + 32u64 <= end {
+        let r0 = std.bytes.load_u64_be(vm, off)
+        let r1 = std.bytes.load_u64_be(vm, off + 8u64)
+        let r2 = std.bytes.load_u64_be(vm, off + 16u64)
+        let r3 = std.bytes.load_u64_be(vm, off + 24u64)
+        let s0 = (r0 >> 32u64) & 0x7FFFu64
+        let s1 = (r1 >> 32u64) & 0x7FFFu64
+        let s2 = (r2 >> 32u64) & 0x7FFFu64
+        let s3 = (r3 >> 32u64) & 0x7FFFu64
+        if s0 == 0u64 || s1 == 0u64 || s2 == 0u64 || s3 == 0u64 {
+            return -1i32
+        }
+        if r0.to_u32().to_u64() + s0 > vm_len
+            || r1.to_u32().to_u64() + s1 > vm_len
+            || r2.to_u32().to_u64() + s2 > vm_len
+            || r3.to_u32().to_u64() + s3 > vm_len
+        {
+            return -1i32
+        }
+        total += s0 + s1 + s2 + s3
+        if total > 0x7FFFFFFFu64 {
+            return -1i32
+        }
+        off += 32u64
+    }
+    while off < end {
+        let raw = std.bytes.load_u64_be(vm, off)
+        let size = (raw >> 32u64) & 0x7FFFu64
+        if size == 0u64 {
+            return -1i32
+        }
+        let eal = raw.to_u32().to_u64()
+        if eal + size > vm_len {
+            return -1i32
+        }
+        total += size
+        if total > 0x7FFFFFFFu64 {
+            return -1i32
+        }
+        off += 8u64
+    }
+    out_count[0] = entries.to_u32()
+    total.to_i32()
 }
 
 @c_fn("blood_spurs_select_highest_prio_workload_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_select_highest_prio_workload(
     ready_mask: u32,
     prios_16: [u8],
     mut out_best: [u32],
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_select_highest_prio_workload(ready_mask, prios_16, mut out_best)
+    if prios_16.len() < 16u64 || out_best.len() < 2u64 {
+        return 0i32
+    }
+    let ready = ready_mask & 0xFFFFu32
+    if ready == 0u32 {
+        return 0i32
+    }
+    let prio_vec = std.simd.u8x16.load(prios_16, 0u64)
+    let valid_mask = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(prio_vec, 1u8, 15u8))
+    let eligible = ready & valid_mask
+    if eligible == 0u32 {
+        return 0i32
+    }
+    let best_prio: u32 = 16u32
+    let best_wid: u32 = 0u32
+    let bits = eligible
+    while bits != 0u32 {
+        let wid = std.u32.trailing_zeros(bits)
+        let p = prios_16[wid.to_u64()].to_u32()
+        if p < best_prio {
+            best_prio = p
+            best_wid = wid
+        }
+        bits = bits & (bits - 1u32)
+    }
+    out_best[0] = best_wid
+    out_best[1] = best_prio
+    1i32
 }
 
 // ----------------------------------------------------------------------------
@@ -111,6 +232,7 @@ pub fn spurs_br_select_highest_prio_workload(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_spurs_taskset_select_ready_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_taskset_select_ready(
     ready_lo: u64,
     ready_hi: u64,
@@ -120,33 +242,114 @@ pub fn spurs_br_taskset_select_ready(
     enabled_hi: u64,
     last_task_id: u32,
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_taskset_select_ready(
-        ready_lo,
-        ready_hi,
-        waiting_lo,
-        waiting_hi,
-        enabled_lo,
-        enabled_hi,
-        last_task_id,
-    )
+    let run_lo = ready_lo & (waiting_lo ^ 0xFFFFFFFFFFFFFFFFu64) & enabled_lo
+    let run_hi = ready_hi & (waiting_hi ^ 0xFFFFFFFFFFFFFFFFu64) & enabled_hi
+    if (run_lo | run_hi) == 0u64 {
+        return -1i32
+    }
+    let last = last_task_id & 127u32
+    let start = (last + 1u32) & 127u32
+    if start < 64u32 {
+        let s_lo = start.to_u64()
+        let lo_after = run_lo & (0xFFFFFFFFFFFFFFFFu64 << s_lo)
+        if lo_after != 0u64 {
+            return std.u64.trailing_zeros(lo_after).to_i32()
+        }
+        if run_hi != 0u64 {
+            return (64u64 + std.u64.trailing_zeros(run_hi)).to_i32()
+        }
+        let lo_wrap = run_lo & ((1u64 << s_lo) - 1u64)
+        if lo_wrap != 0u64 {
+            return std.u64.trailing_zeros(lo_wrap).to_i32()
+        }
+        return -1i32
+    }
+    let s_hi = (start - 64u32).to_u64()
+    let hi_after = run_hi & (0xFFFFFFFFFFFFFFFFu64 << s_hi)
+    if hi_after != 0u64 {
+        return (64u64 + std.u64.trailing_zeros(hi_after)).to_i32()
+    }
+    if run_lo != 0u64 {
+        return std.u64.trailing_zeros(run_lo).to_i32()
+    }
+    let hi_wrap = run_hi & ((1u64 << s_hi) - 1u64)
+    if hi_wrap != 0u64 {
+        return (64u64 + std.u64.trailing_zeros(hi_wrap)).to_i32()
+    }
+    -1i32
 }
 
 @c_fn("blood_spurs_taskset_signal_batch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_taskset_signal_batch(
     mut state: [u64],
     sig_lo: u64,
     sig_hi: u64,
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_taskset_signal_batch(mut state, sig_lo, sig_hi)
+    if state.len() < 6u64 {
+        return -1i32
+    }
+    let head4_in = std.simd.u64x4.load_slice(state, 0u64)
+    let ready_lo = std.simd.u64x4.lane(head4_in, 0u64)
+    let ready_hi = std.simd.u64x4.lane(head4_in, 1u64)
+    let waiting_lo = std.simd.u64x4.lane(head4_in, 2u64)
+    let waiting_hi = std.simd.u64x4.lane(head4_in, 3u64)
+    let tail2_in = std.simd.u64x2.load_slice(state, 4u64)
+    let pending_lo = std.simd.u64x2.lane(tail2_in, 0u64)
+    let pending_hi = std.simd.u64x2.lane(tail2_in, 1u64)
+    let woken_lo = sig_lo & waiting_lo
+    let woken_hi = sig_hi & waiting_hi
+    let latched_lo = sig_lo & (waiting_lo ^ 0xFFFFFFFFFFFFFFFFu64)
+    let latched_hi = sig_hi & (waiting_hi ^ 0xFFFFFFFFFFFFFFFFu64)
+    let head4 = std.simd.u64x4.from_array([
+        ready_lo | woken_lo,
+        ready_hi | woken_hi,
+        waiting_lo ^ woken_lo,
+        waiting_hi ^ woken_hi,
+    ])
+    std.simd.u64x4.store_slice(head4, mut state, 0u64)
+    let tail2_out = std.simd.u64x2.from_array([
+        pending_lo | latched_lo,
+        pending_hi | latched_hi,
+    ])
+    std.simd.u64x2.store_slice(tail2_out, mut state, 4u64)
+    (std.u64.popcount(woken_lo) + std.u64.popcount(woken_hi)).to_i32()
 }
 
 @c_fn("blood_spurs_lfqueue_step_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_lfqueue_step(
     mut meta: [u32],
     op: u32,
     max_depth: u32,
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_lfqueue_step(mut meta, op, max_depth)
+    if meta.len() < 4u64 || max_depth == 0u32 || op > 1u32 {
+        return -1i32
+    }
+    let head = meta[0]
+    let tail = meta[1]
+    let count = meta[2]
+    if head >= max_depth || tail >= max_depth || count > max_depth {
+        return -1i32
+    }
+    if op == 0u32 {
+        if count >= max_depth {
+            return -2i32
+        }
+        let slot = tail
+        let next_tail = if tail + 1u32 == max_depth { 0u32 } else { tail + 1u32 }
+        meta[1] = next_tail
+        meta[2] = count + 1u32
+        return slot.to_i32()
+    }
+    if count == 0u32 {
+        return -2i32
+    }
+    let slot = head
+    let next_head = if head + 1u32 == max_depth { 0u32 } else { head + 1u32 }
+    meta[0] = next_head
+    meta[2] = count - 1u32
+    slot.to_i32()
 }
 
 @c_fn("blood_spurs_eventflag_eval_fast", signal_safe: true)
@@ -157,13 +360,24 @@ pub fn spurs_br_eventflag_eval(
     clear_auto: u32,
     mut out_matched: [u16],
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_eventflag_eval(
-        mut events,
-        mask,
-        mode,
-        clear_auto,
-        mut out_matched,
-    )
+    if mode > 1u32 || events.len() < 1u64 || out_matched.len() < 1u64 {
+        return -1i32
+    }
+    let bits = events[0]
+    let matched = bits & mask
+    let triggered = if mode == 0u32 {
+        matched != 0u16
+    } else {
+        mask != 0u16 && matched == mask
+    }
+    if !triggered {
+        return 0i32
+    }
+    out_matched[0] = matched
+    if clear_auto != 0u32 {
+        events[0] = bits & (matched ^ 0xFFFFu16)
+    }
+    1i32
 }
 
 // ----------------------------------------------------------------------------
@@ -171,6 +385,7 @@ pub fn spurs_br_eventflag_eval(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_spurs_jq_push_desc_be_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_jq_push_desc_be(
     mut ring_be: [u8],
     mut meta: [u32],
@@ -179,17 +394,39 @@ pub fn spurs_br_jq_push_desc_be(
     job_size: u32,
     tag: u32,
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_jq_push_desc_be(
+    if depth == 0u32 || meta.len() < 3u64 {
+        return -1i32
+    }
+    if ring_be.len() < depth.to_u64() * 16u64 {
+        return -1i32
+    }
+    if tag >= 16u32 {
+        return -1i32
+    }
+    let head = meta[0]
+    let tail = meta[1]
+    let count = meta[2]
+    if head >= depth || tail >= depth || count > depth {
+        return -1i32
+    }
+    if count == depth {
+        return -2i32
+    }
+    let off = tail.to_u64() * 16u64
+    std.bytes.store_u64_be_slice(mut ring_be, off, job_ea)
+    std.bytes.store_u64_be_slice(
         mut ring_be,
-        mut meta,
-        depth,
-        job_ea,
-        job_size,
-        tag,
+        off + 8u64,
+        (job_size.to_u64() << 32u64) | tag.to_u64(),
     )
+    let next_tail = if tail + 1u32 == depth { 0u32 } else { tail + 1u32 }
+    meta[1] = next_tail
+    meta[2] = count + 1u32
+    tail.to_i32()
 }
 
 @c_fn("blood_spurs_jq_pop_desc_be_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_jq_pop_desc_be(
     ring_be: [u8],
     mut meta: [u32],
@@ -197,30 +434,88 @@ pub fn spurs_br_jq_pop_desc_be(
     mut out_ea: [u64],
     mut out_size_tag: [u32],
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_jq_pop_desc_be(
-        ring_be,
-        mut meta,
-        depth,
-        mut out_ea,
-        mut out_size_tag,
-    )
+    if depth == 0u32 || meta.len() < 3u64 {
+        return -1i32
+    }
+    if ring_be.len() < depth.to_u64() * 16u64 {
+        return -1i32
+    }
+    if out_ea.len() < 1u64 || out_size_tag.len() < 2u64 {
+        return -1i32
+    }
+    let head = meta[0]
+    let tail = meta[1]
+    let count = meta[2]
+    if head >= depth || tail >= depth || count > depth {
+        return -1i32
+    }
+    if count == 0u32 {
+        return -2i32
+    }
+    let off = head.to_u64() * 16u64
+    let job_ea = std.bytes.load_u64_be(ring_be, off)
+    let size_tag = std.bytes.load_u64_be(ring_be, off + 8u64)
+    let job_size = (size_tag >> 32u64).to_u32()
+    let tag = size_tag.to_u32()
+    out_ea[0] = job_ea
+    out_size_tag[0] = job_size
+    out_size_tag[1] = tag
+    let next_head = if head + 1u32 == depth { 0u32 } else { head + 1u32 }
+    meta[0] = next_head
+    meta[2] = count - 1u32
+    head.to_i32()
 }
 
 @c_fn("blood_spurs_jq_select_priority_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_jq_select_priority(
     non_empty_mask: u32,
     prio_weights: [u8],
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_jq_select_priority(non_empty_mask, prio_weights)
+    if prio_weights.len() < 8u64 {
+        return -1i32
+    }
+    let bits = non_empty_mask & 0xFFu32
+    let best_prio: u8 = 0xFFu8
+    let best_idx: i32 = -2i32
+    while bits != 0u32 {
+        let q = std.u32.trailing_zeros(bits)
+        let weight = prio_weights[q.to_u64()]
+        if weight < best_prio {
+            best_prio = weight
+            best_idx = q.to_i32()
+        }
+        bits = bits & (bits - 1u32)
+    }
+    best_idx
 }
 
 @c_fn("blood_spurs_jq_update_tag_counters_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_jq_update_tag_counters(
     mut tag_counts: [u32],
     tag: u32,
     delta: i32,
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_jq_update_tag_counters(mut tag_counts, tag, delta)
+    if tag >= 16u32 || tag_counts.len() < 16u64 {
+        return -1i32
+    }
+    let idx = tag.to_u64()
+    let current = tag_counts[idx]
+    if delta < 0i32 {
+        let magnitude = (-delta).to_u32()
+        if current < magnitude {
+            return -2i32
+        }
+        tag_counts[idx] = current - magnitude
+    } else {
+        tag_counts[idx] = current + delta.to_u32()
+    }
+    let zero = std.simd.u32x8.splat(0u32)
+    let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(tag_counts, 0u64) == zero)
+    let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(tag_counts, 8u64) == zero)
+    let mask = m0 | (m1 << 8u32)
+    mask.to_i32()
 }
 
 // ----------------------------------------------------------------------------
@@ -228,6 +523,7 @@ pub fn spurs_br_jq_update_tag_counters(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_spurs_wl_assign_spus_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_wl_assign_spus(
     num_spus: u32,
     ready_mask: u32,
@@ -235,16 +531,58 @@ pub fn spurs_br_wl_assign_spus(
     prio_16x8: [u8],
     mut out_spu_wl: [i32],
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_wl_assign_spus(
-        num_spus,
-        ready_mask,
-        max_contention,
-        prio_16x8,
-        mut out_spu_wl,
-    )
+    if num_spus == 0u32 || num_spus > 8u32 {
+        return -1i32
+    }
+    if max_contention.len() < 16u64 {
+        return -1i32
+    }
+    if prio_16x8.len() < 128u64 {
+        return -1i32
+    }
+    if out_spu_wl.len() < num_spus.to_u64() {
+        return -1i32
+    }
+    let cap_vec = std.simd.u8x16.load(max_contention, 0u64)
+    let cap_mask = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(cap_vec, 1u8, 255u8))
+    let eligible_initial = ready_mask & cap_mask & 0xFFFFu32
+    let running: [u8; 16] = [0u8; 16]
+    let assigned: i32 = 0i32
+    let eligible = eligible_initial
+    let s: u32 = 0u32
+    while s < num_spus {
+        let best_w: i32 = -1i32
+        let best_prio: u8 = 0xFFu8
+        let bits = eligible
+        while bits != 0u32 {
+            let w = std.u32.trailing_zeros(bits)
+            let prio = prio_16x8[((w << 3u32) | s).to_u64()]
+            if prio > 0u8 && (best_w < 0i32 || prio < best_prio) {
+                best_w = w.to_i32()
+                best_prio = prio
+            }
+            bits = bits & (bits - 1u32)
+        }
+        let su = s.to_u64()
+        if best_w >= 0i32 {
+            out_spu_wl[su] = best_w
+            let bw = best_w.to_u64()
+            let used = running[bw] + 1u8
+            running[bw] = used
+            if used >= max_contention[bw] {
+                eligible = eligible & ((1u32 << best_w.to_u32()) ^ 0xFFFFFFFFu32)
+            }
+            assigned += 1i32
+        } else {
+            out_spu_wl[su] = -1i32
+        }
+        s += 1u32
+    }
+    assigned
 }
 
 @c_fn("blood_spurs_dag_complete_job_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_dag_complete_job(
     job_id: u32,
     num_jobs: u32,
@@ -254,24 +592,141 @@ pub fn spurs_br_dag_complete_job(
     mut out_ready: [u32],
     max_ready: u32,
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_dag_complete_job(
-        job_id,
-        num_jobs,
-        edge_offs,
-        edge_targets,
-        mut in_degree,
-        mut out_ready,
-        max_ready,
-    )
+    if job_id >= num_jobs {
+        return -1i32
+    }
+    if edge_offs.len() < num_jobs.to_u64() + 1u64 {
+        return -1i32
+    }
+    let ji = job_id.to_u64()
+    let start = edge_offs[ji]
+    let end = edge_offs[ji + 1u64]
+    if start > end || end.to_u64() > edge_targets.len() {
+        return -1i32
+    }
+    if in_degree.len() < num_jobs.to_u64() {
+        return -1i32
+    }
+    if out_ready.len() < max_ready.to_u64() {
+        return -1i32
+    }
+    let start_idx = start.to_u64()
+    let end_idx = end.to_u64()
+    let edge_count = end_idx - start_idx
+    let v: u64 = start_idx
+    let limit_v = std.simd.u32x8.splat(num_jobs)
+    while v + 8u64 <= end_idx {
+        let targets = std.simd.u32x8.load_slice(edge_targets, v)
+        if !std.simd.boolx8.all(targets < limit_v) {
+            return -1i32
+        }
+        v += 8u64
+    }
+    while v < end_idx {
+        if edge_targets[v] >= num_jobs {
+            return -1i32
+        }
+        v += 1u64
+    }
+    let ready_count: u32 = 0u32
+    if num_jobs <= 128u32 && edge_count >= 16u64 {
+        let rem: [u16; 128] = [0u16; 128]
+        let d: u32 = 0u32
+        while d + 16u32 <= num_jobs {
+            let du = d.to_u64()
+            let degv = std.simd.u16x16.load_slice(in_degree, du)
+            std.simd.u16x16.store_slice(degv, mut rem, du)
+            d += 16u32
+        }
+        let tail_d = d.to_u64()
+        let n_d = num_jobs.to_u64()
+        for k in tail_d..n_d {
+            rem[k] = in_degree[k]
+        }
+        let i: u64 = start_idx
+        while i < end_idx {
+            let dep = edge_targets[i].to_u64()
+            let cur = rem[dep].to_u32()
+            if cur > 0u32 {
+                let next_deg = cur - 1u32
+                rem[dep] = next_deg.to_u16()
+                if next_deg == 0u32 {
+                    ready_count += 1u32
+                }
+            }
+            i += 1u64
+        }
+    } else {
+        let i1: u64 = start_idx
+        while i1 < end_idx {
+            let dep = edge_targets[i1]
+            let degree = in_degree[dep.to_u64()].to_u32()
+            if degree > 0u32 {
+                let prior: u32 = 0u32
+                let j: u64 = start_idx
+                while j < i1 {
+                    if edge_targets[j] == dep {
+                        prior += 1u32
+                        if prior >= degree {
+                            break
+                        }
+                    }
+                    j += 1u64
+                }
+                if degree == prior + 1u32 {
+                    ready_count += 1u32
+                }
+            }
+            i1 += 1u64
+        }
+    }
+    if ready_count > max_ready {
+        return -2i32
+    }
+    let ready_count2: u32 = 0u32
+    let i2: u64 = start_idx
+    while i2 < end_idx {
+        let dep = edge_targets[i2]
+        let idx = dep.to_u64()
+        let cur = in_degree[idx]
+        if cur > 0u16 {
+            let next_deg = cur - 1u16
+            in_degree[idx] = next_deg
+            if next_deg == 0u16 {
+                out_ready[ready_count2.to_u64()] = dep
+                ready_count2 += 1u32
+            }
+        }
+        i2 += 1u64
+    }
+    ready_count2.to_i32()
 }
 
 @c_fn("blood_spurs_barrier_arrive_fast", signal_safe: true)
+@overflow(wrap)
 pub fn spurs_br_barrier_arrive(
     mut state2: [u32],
     spu_bit: u32,
     expected_mask: u32,
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_barrier_arrive(mut state2, spu_bit, expected_mask)
+    if state2.len() < 2u64 {
+        return -1i32
+    }
+    if expected_mask == 0u32 || spu_bit >= 32u32 {
+        return -1i32
+    }
+    let bit = 1u32 << spu_bit
+    if (expected_mask & bit) == 0u32 {
+        return -1i32
+    }
+    let arrived = state2[0] | bit
+    if (arrived & expected_mask) == expected_mask {
+        state2[0] = 0u32
+        state2[1] = state2[1].wrapping_add(1u32)
+        return 1i32
+    }
+    state2[0] = arrived
+    0i32
 }
 
 @c_fn("blood_spurs_pm_select_event_fast", signal_safe: true)

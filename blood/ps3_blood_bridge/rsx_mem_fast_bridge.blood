@@ -55,6 +55,42 @@ extern service RsxMemFastKernels {
 // ps3_rsx_backend: VRAM sorted free-list init / alloc / free / stats
 // ----------------------------------------------------------------------------
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rmem_vma_valid_state(
+    offs: [u64],
+    lens: [u64],
+    meta: [u32],
+) -> bool {
+    if meta.len() < 2u64 {
+        return false
+    }
+    let max_blocks = meta[1]
+    if max_blocks < 1u32 {
+        return false
+    }
+    let block_count = meta[0]
+    if block_count > max_blocks {
+        return false
+    }
+    let cap = max_blocks.to_u64()
+    if offs.len() < cap || lens.len() < cap {
+        return false
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rmem_first_bit(m: u32) -> i32 {
+    if (m & 1u32) != 0u32 { return 0i32 }
+    if (m & 2u32) != 0u32 { return 1i32 }
+    if (m & 4u32) != 0u32 { return 2i32 }
+    3i32
+}
+
 @c_fn("blood_rsxmem_vram_fl_init_fast", signal_safe: true)
 pub fn rmem_br_vram_fl_init_fast(
     mut offs: [u64],
@@ -63,13 +99,18 @@ pub fn rmem_br_vram_fl_init_fast(
     max_blocks: u32,
     total_bytes: u64,
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_vram_fl_init(
-        mut offs,
-        mut lens,
-        mut meta,
-        max_blocks,
-        total_bytes,
-    )
+    if max_blocks < 1u32 || total_bytes < 1u64 {
+        return -1i32
+    }
+    let cap = max_blocks.to_u64()
+    if offs.len() < cap || lens.len() < cap || meta.len() < 2u64 {
+        return -1i32
+    }
+    offs[0] = 0u64
+    lens[0] = total_bytes
+    meta[0] = 1u32
+    meta[1] = max_blocks
+    1i32
 }
 
 @c_fn("blood_rsxmem_vram_fl_alloc_fast", signal_safe: true)
@@ -103,6 +144,7 @@ pub fn rmem_br_vram_fl_free_fast(
 }
 
 @c_fn("blood_rsxmem_vram_fl_stats_fast", signal_safe: true)
+@overflow(wrap)
 pub fn rmem_br_vram_fl_stats_fast(
     offs: [u64],
     lens: [u64],
@@ -110,13 +152,53 @@ pub fn rmem_br_vram_fl_stats_fast(
     total_bytes: u64,
     mut out_stats: [u64],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_vram_fl_stats(
-        offs,
-        lens,
-        meta,
-        total_bytes,
-        mut out_stats,
-    )
+    if !rmem_vma_valid_state(offs, lens, meta) {
+        return -1i32
+    }
+    if out_stats.len() < 4u64 {
+        return -1i32
+    }
+    let block_count = meta[0].to_u64()
+    let total_free: u64 = 0u64
+    let largest: u64 = 0u64
+    let i: u64 = 0u64
+    if block_count >= 8u64 {
+        let zero8 = std.simd.u64x8.splat(0u64)
+        let sum8 = std.simd.u64x8.splat(0u64)
+        let max8 = zero8
+        let vi: u64 = 0u64
+        while vi + 8u64 <= block_count {
+            let lv = std.simd.u64x8.load_slice(lens, vi)
+            sum8 = std.simd.u64x8.wrapping_add(sum8, lv)
+            max8 = std.simd.u64x8.max(max8, lv)
+            vi += 8u64
+        }
+        total_free = std.simd.u64x8.reduce_add(sum8)
+        largest = std.simd.u64x8.reduce_max(max8)
+        i = vi
+    }
+    while i + 4u64 <= block_count {
+        let lv = std.simd.u64x4.load_slice(lens, i)
+        total_free = total_free + std.simd.u64x4.reduce_add(lv)
+        let block_max = std.simd.u64x4.reduce_max(lv)
+        if block_max > largest {
+            largest = block_max
+        }
+        i += 4u64
+    }
+    while i < block_count {
+        let l = lens[i]
+        total_free = total_free + l
+        if l > largest {
+            largest = l
+        }
+        i += 1u64
+    }
+    out_stats[0] = total_free
+    out_stats[1] = largest
+    out_stats[2] = block_count
+    out_stats[3] = total_bytes - total_free
+    1i32
 }
 
 // ----------------------------------------------------------------------------
@@ -160,6 +242,7 @@ pub fn rmem_br_rebase_indices_u16_fast(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_rsxmem_ring_bump_alloc_fast", signal_safe: true)
+@overflow(wrap)
 pub fn rmem_br_ring_bump_alloc_fast(
     mut cursor: [u32],
     cap_bytes: u32,
@@ -167,22 +250,64 @@ pub fn rmem_br_ring_bump_alloc_fast(
     align_pow2: u32,
     mut out_off: [u32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_ring_bump_alloc(
-        mut cursor,
-        cap_bytes,
-        req_bytes,
-        align_pow2,
-        mut out_off,
-    )
+    if cursor.len() < 1u64 || out_off.len() < 1u64 {
+        return -1i32
+    }
+    if align_pow2 == 0u32 || (align_pow2 & (align_pow2 - 1u32)) != 0u32 {
+        return -1i32
+    }
+    let align = align_pow2.to_u64()
+    let cur = cursor[0].to_u64()
+    let cap = cap_bytes.to_u64()
+    let aligned = (cur + (align - 1u64)) & (0u64 - align)
+    if aligned > cap {
+        return 0i32
+    }
+    let req = req_bytes.to_u64()
+    if req > cap - aligned {
+        return 0i32
+    }
+    let end = aligned + req
+    cursor[0] = end.to_u32()
+    out_off[0] = aligned.to_u32()
+    1i32
 }
 
 @c_fn("blood_rsxmem_cbv_slot_dedup_lru8_fast", signal_safe: true)
+@overflow(wrap)
 pub fn rmem_br_cbv_slot_dedup_lru8_fast(
     hashes_8: [u64],
     valid_mask: u32,
     key_hash: u64,
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_cbv_slot_dedup_lru8(hashes_8, valid_mask, key_hash)
+    let len = hashes_8.len()
+    let mask = valid_mask & 0xFFu32
+    if len >= 8u64 {
+        let key_v = std.simd.u64x4.splat(key_hash)
+        let eq0 = std.simd.u64x4.load_slice(hashes_8, 0u64) == key_v
+        let m0 = std.simd.boolx4.bitmask(eq0) & (mask & 0xFu32)
+        if m0 != 0u32 {
+            return rmem_first_bit(m0)
+        }
+        let eq1 = std.simd.u64x4.load_slice(hashes_8, 4u64) == key_v
+        let m1 = std.simd.boolx4.bitmask(eq1) & ((mask >> 4u32) & 0xFu32)
+        if m1 != 0u32 {
+            return 4i32 + rmem_first_bit(m1)
+        }
+        return -1i32
+    }
+    let avail = if len < 8u64 { len } else { 8u64 }
+    let hs = hashes_8[0u64..avail]
+    let bits = mask
+    let i: u64 = 0u64
+    while i < avail {
+        if (bits & 1u32) != 0u32 && hs[i] == key_hash {
+            return i.to_i32()
+        }
+        bits = bits >> 1u32
+        i += 1u64
+    }
+    -1i32
 }
 
 // ----------------------------------------------------------------------------
@@ -212,10 +337,35 @@ pub fn rmem_br_addr_to_ea_fast(
 
 @c_fn("blood_rsxmem_video_mode_dims_fast", signal_safe: true)
 pub fn rmem_br_video_mode_dims_fast(res_id: u32, mut out_wh: [u32]) -> i32 {
-    ps3_rsx_core.native_rsx_video_mode_dims(res_id, mut out_wh)
+    if out_wh.len() < 2u64 {
+        return -1i32
+    }
+    let (w, h) = if res_id == 1u32 {
+        (1920u32, 1080u32)
+    } else if res_id == 2u32 {
+        (1280u32, 720u32)
+    } else if res_id == 4u32 {
+        (720u32, 480u32)
+    } else if res_id == 5u32 {
+        (720u32, 576u32)
+    } else if res_id == 10u32 {
+        (1600u32, 1080u32)
+    } else if res_id == 11u32 {
+        (1440u32, 1080u32)
+    } else if res_id == 12u32 {
+        (1280u32, 1080u32)
+    } else if res_id == 13u32 {
+        (960u32, 1080u32)
+    } else {
+        return 0i32
+    }
+    out_wh[0u64] = w
+    out_wh[1u64] = h
+    1i32
 }
 
 @c_fn("blood_rsxmem_compute_present_rect_fast", signal_safe: true)
+@overflow(wrap)
 pub fn rmem_br_compute_present_rect_fast(
     src_w: u32,
     src_h: u32,
@@ -224,17 +374,59 @@ pub fn rmem_br_compute_present_rect_fast(
     scale_mode: u32,
     mut out_rect4: [u32],
 ) -> i32 {
-    ps3_rsx_core.native_rsx_compute_present_rect(
-        src_w,
-        src_h,
-        dst_w,
-        dst_h,
-        scale_mode,
-        mut out_rect4,
-    )
+    if out_rect4.len() < 4u64 {
+        return -1i32
+    }
+    if src_w == 0u32 || src_h == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return -1i32
+    }
+    if scale_mode == 2u32 {
+        out_rect4[0u64] = 0u32
+        out_rect4[1u64] = 0u32
+        out_rect4[2u64] = dst_w
+        out_rect4[3u64] = dst_h
+        return 0i32
+    }
+    if scale_mode == 1u32 {
+        let kx = dst_w / src_w
+        let ky = dst_h / src_h
+        let k = if kx < ky { kx } else { ky }
+        if k >= 1u32 {
+            let w = src_w * k
+            let h = src_h * k
+            out_rect4[0u64] = (dst_w - w) / 2u32
+            out_rect4[1u64] = (dst_h - h) / 2u32
+            out_rect4[2u64] = w
+            out_rect4[3u64] = h
+            return 0i32
+        }
+    } else if scale_mode != 0u32 {
+        return -1i32
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    if sw * dh <= dw * sh {
+        let w64 = (sw * dh) / sh
+        let w = (if w64 == 0u64 { 1u64 } else { w64 }).to_u32()
+        out_rect4[0u64] = (dst_w - w) / 2u32
+        out_rect4[1u64] = 0u32
+        out_rect4[2u64] = w
+        out_rect4[3u64] = dst_h
+    } else {
+        let h64 = (sh * dw) / sw
+        let h = (if h64 == 0u64 { 1u64 } else { h64 }).to_u32()
+        out_rect4[0u64] = 0u32
+        out_rect4[1u64] = (dst_h - h) / 2u32
+        out_rect4[2u64] = dst_w
+        out_rect4[3u64] = h
+    }
+    0i32
 }
 
 @c_fn("blood_rsxmem_compute_render_scale_fast", signal_safe: true)
+@overflow(wrap)
 pub fn rmem_br_compute_render_scale_fast(
     base_w: u32,
     base_h: u32,
@@ -242,13 +434,40 @@ pub fn rmem_br_compute_render_scale_fast(
     max_dim: u32,
     mut out_wh: [u32],
 ) -> i32 {
-    ps3_rsx_core.native_rsx_compute_render_scale(
-        base_w,
-        base_h,
-        scale_pct,
-        max_dim,
-        mut out_wh,
-    )
+    if out_wh.len() < 2u64 {
+        return -1i32
+    }
+    if base_w == 0u32 || base_h == 0u32 {
+        return -1i32
+    }
+    if scale_pct < 50u32 || scale_pct > 400u32 {
+        return -1i32
+    }
+    let align = 16u64
+    let eff_max = (max_dim.to_u64() / align) * align
+    if eff_max == 0u64 {
+        return -1i32
+    }
+    let pct = scale_pct.to_u64()
+    let raw_w = (base_w.to_u64() * pct) / 100u64
+    let raw_h = (base_h.to_u64() * pct) / 100u64
+    let w = ((raw_w + align - 1u64) / align) * align
+    let h = ((raw_h + align - 1u64) / align) * align
+    if w == 0u64 {
+        w = align
+    }
+    if h == 0u64 {
+        h = align
+    }
+    if w > eff_max {
+        w = eff_max
+    }
+    if h > eff_max {
+        h = eff_max
+    }
+    out_wh[0u64] = w.to_u32()
+    out_wh[1u64] = h.to_u32()
+    0i32
 }
 
 // ----------------------------------------------------------------------------

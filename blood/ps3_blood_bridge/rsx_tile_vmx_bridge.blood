@@ -55,30 +55,112 @@ extern service TileVmxFastKernels {
 // ps3_rsx_core: cellGcm Tile/ZCull region lookup, pitch alignment, surface size
 // ----------------------------------------------------------------------------
 
+priv const TVMX_TILED_PITCHES: [u32; 32] = [
+    0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32,
+    0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
+    0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32,
+    0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
+    0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32,
+    0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
+    0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32,
+    0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
+]
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tvmx_align_tiled_pitch(raw_pitch: u32) -> i32 {
+    if raw_pitch == 0u32 || raw_pitch > 0x10000u32 {
+        return -1i32
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = 32u64
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let pitch = TVMX_TILED_PITCHES[mid]
+        if pitch < raw_pitch {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < 32u64 {
+        return TVMX_TILED_PITCHES[lo].to_i32()
+    }
+    -1i32
+}
+
 @c_fn("blood_tvmx_tile_find_region_fast", signal_safe: true)
+@overflow(wrap)
 pub fn tvmx_br_tile_find_region_fast(
     tile_table90: [u32],
     vram_offset: u32,
     mut out_info4: [u32],
 ) -> i32 {
-    ps3_rsx_core.native_rsx_tile_find_region(tile_table90, vram_offset, mut out_info4)
+    if tile_table90.len() < 90u64 || out_info4.len() < 4u64 {
+        return -1i32
+    }
+    let off = vram_offset.to_u64()
+    let slot: u64 = 0u64
+    while slot < 15u64 {
+        let base = slot * 6u64
+        if tile_table90[base] != 0u32 {
+            let start = tile_table90[base + 1u64].to_u64()
+            let size = tile_table90[base + 2u64].to_u64()
+            if size > 0u64 && off >= start && off - start < size {
+                out_info4[0u64] = slot.to_u32()
+                out_info4[1u64] = tile_table90[base + 3u64]
+                out_info4[2u64] = tile_table90[base + 4u64]
+                out_info4[3u64] = tile_table90[base + 5u64]
+                return slot.to_i32()
+            }
+        }
+        slot += 1u64
+    }
+    -2i32
 }
 
 @c_fn("blood_tvmx_zcull_find_region_fast", signal_safe: true)
+@overflow(wrap)
 pub fn tvmx_br_zcull_find_region_fast(
     zcull_table48: [u32],
     vram_offset: u32,
     mut out_info4: [u32],
 ) -> i32 {
-    ps3_rsx_core.native_rsx_zcull_find_region(zcull_table48, vram_offset, mut out_info4)
+    if zcull_table48.len() < 48u64 || out_info4.len() < 4u64 {
+        return -1i32
+    }
+    let slot: u64 = 0u64
+    while slot < 8u64 {
+        let base = slot * 6u64
+        let width = zcull_table48[base + 2u64]
+        let height = zcull_table48[base + 3u64]
+        if zcull_table48[base] != 0u32
+            && width > 0u32
+            && height > 0u32
+            && zcull_table48[base + 1u64] == vram_offset
+        {
+            let zformat = zcull_table48[base + 4u64]
+            let aaformat = zcull_table48[base + 5u64]
+            out_info4[0u64] = slot.to_u32()
+            out_info4[1u64] = width
+            out_info4[2u64] = height
+            out_info4[3u64] = zformat | (aaformat << 16u32)
+            return slot.to_i32()
+        }
+        slot += 1u64
+    }
+    -2i32
 }
 
 @c_fn("blood_tvmx_gcm_align_tiled_pitch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn tvmx_br_gcm_align_tiled_pitch_fast(raw_pitch: u32) -> i32 {
-    ps3_rsx_core.native_rsx_gcm_align_tiled_pitch(raw_pitch)
+    tvmx_align_tiled_pitch(raw_pitch)
 }
 
 @c_fn("blood_tvmx_gcm_surface_byte_size_fast", signal_safe: true)
+@overflow(wrap)
 pub fn tvmx_br_gcm_surface_byte_size_fast(
     width: u32,
     height: u32,
@@ -86,13 +168,35 @@ pub fn tvmx_br_gcm_surface_byte_size_fast(
     tiled: u32,
     mut out_pitch_size2: [u64],
 ) -> i32 {
-    ps3_rsx_core.native_rsx_gcm_surface_byte_size(
-        width,
-        height,
-        bpp,
-        tiled,
-        mut out_pitch_size2,
-    )
+    if width == 0u32 || height == 0u32 || out_pitch_size2.len() < 2u64 {
+        return -1i32
+    }
+    if bpp != 1u32 && bpp != 2u32 && bpp != 4u32
+        && bpp != 8u32 && bpp != 16u32
+    {
+        return -1i32
+    }
+    let raw_pitch = width.to_u64() * bpp.to_u64()
+    let h = height.to_u64()
+    if tiled != 0u32 {
+        if raw_pitch > 0x10000u64 {
+            return -1i32
+        }
+        let aligned = tvmx_align_tiled_pitch(raw_pitch.to_u32())
+        if aligned < 0i32 {
+            return -1i32
+        }
+        let pitch = aligned.to_u32().to_u64()
+        let aligned_h = (h + 63u64) & 0xFFFFFFFFFFFFFFC0u64
+        let size = (pitch * aligned_h + 0xFFFFu64) & 0xFFFFFFFFFFFF0000u64
+        out_pitch_size2[0u64] = pitch
+        out_pitch_size2[1u64] = size
+        return 1i32
+    }
+    let pitch = (raw_pitch + 63u64) & 0xFFFFFFFFFFFFFFC0u64
+    out_pitch_size2[0u64] = pitch
+    out_pitch_size2[1u64] = pitch * h
+    1i32
 }
 
 // ----------------------------------------------------------------------------
@@ -146,12 +250,29 @@ pub fn tvmx_br_ppu_vsldoi_batch_fast(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_tvmx_sys_trophy_unlock_set_fast", signal_safe: true)
+@overflow(wrap)
 pub fn tvmx_br_sys_trophy_unlock_set_fast(
     mut bitmap2: [u64],
     trophy_id: u32,
     total_trophies: u32,
 ) -> i32 {
-    ps3_hle_system.native_sys_trophy_unlock_set(mut bitmap2, trophy_id, total_trophies)
+    if bitmap2.len() < 2u64 {
+        return -1i32
+    }
+    if total_trophies < 1u32 || total_trophies > 128u32 {
+        return -1i32
+    }
+    if trophy_id >= total_trophies {
+        return -1i32
+    }
+    let word = (trophy_id >> 6u32).to_u64()
+    let bit = (trophy_id & 63u32).to_u64()
+    let mask = 1u64 << bit
+    if (bitmap2[word] & mask) != 0u64 {
+        return 0i32
+    }
+    bitmap2[word] = bitmap2[word] | mask
+    1i32
 }
 
 @c_fn("blood_tvmx_sys_trophy_bitmap_stats_fast", signal_safe: true)
@@ -170,12 +291,41 @@ pub fn tvmx_br_sys_trophy_bitmap_stats_fast(
 }
 
 @c_fn("blood_tvmx_sys_sfo_validate_header_fast", signal_safe: true)
+@overflow(wrap)
 pub fn tvmx_br_sys_sfo_validate_header_fast(
     buf: [u8],
     len: u32,
     mut out_hdr: [u32],
 ) -> i32 {
-    ps3_hle_system.native_sys_sfo_validate_header(buf, len, mut out_hdr)
+    let n = len.to_u64()
+    if n > buf.len() || n < 20u64 {
+        return 0i32
+    }
+    if out_hdr.len() < 4u64 {
+        return 0i32
+    }
+    if std.bytes.load_u32_le(buf, 0u64) != 0x46535000u32 {
+        return 0i32
+    }
+    let version = std.bytes.load_u32_le(buf, 4u64)
+    let key_off = std.bytes.load_u32_le(buf, 8u64).to_u64()
+    let data_off = std.bytes.load_u32_le(buf, 12u64).to_u64()
+    let count = std.bytes.load_u32_le(buf, 16u64).to_u64()
+    if count > (n - 20u64) / 16u64 {
+        return 0i32
+    }
+    let entries_end = 20u64 + count * 16u64
+    if key_off < entries_end || key_off > n {
+        return 0i32
+    }
+    if data_off < key_off || data_off > n {
+        return 0i32
+    }
+    out_hdr[0u64] = version
+    out_hdr[1u64] = key_off.to_u32()
+    out_hdr[2u64] = data_off.to_u32()
+    out_hdr[3u64] = count.to_u32()
+    1i32
 }
 
 @c_fn("blood_tvmx_sys_crc32_ieee_fast", signal_safe: true)

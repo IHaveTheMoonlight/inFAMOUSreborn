@@ -68,12 +68,97 @@ extern service FsSysPlatFastKernels {
 // ps3_hle_fs: VFS cache and read-span coalescing
 // ----------------------------------------------------------------------------
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn fsys_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
 @c_fn("blood_fsys_path_hash64_ci_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_path_hash64_ci(path: [u8], len: u32) -> u64 {
-    ps3_hle_fs.native_fs_path_hash64_ci(path, len)
+    let avail = path.len()
+    let requested = len.to_u64()
+    let n = if requested > avail { avail } else { requested }
+    let h: u64 = 0xcbf29ce484222325u64
+    let pending_sep = false
+    let emitted = false
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let raw0 = path[i]
+        let folded0 = if raw0 == 92u8 { 47u8 } else { fsys_ascii_lower(raw0) }
+        if folded0 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * 0x100000001b3u64
+                pending_sep = false
+            }
+            h = (h ^ folded0.to_u64()) * 0x100000001b3u64
+            emitted = true
+        }
+        let raw1 = path[i + 1u64]
+        let folded1 = if raw1 == 92u8 { 47u8 } else { fsys_ascii_lower(raw1) }
+        if folded1 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * 0x100000001b3u64
+                pending_sep = false
+            }
+            h = (h ^ folded1.to_u64()) * 0x100000001b3u64
+            emitted = true
+        }
+        let raw2 = path[i + 2u64]
+        let folded2 = if raw2 == 92u8 { 47u8 } else { fsys_ascii_lower(raw2) }
+        if folded2 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * 0x100000001b3u64
+                pending_sep = false
+            }
+            h = (h ^ folded2.to_u64()) * 0x100000001b3u64
+            emitted = true
+        }
+        let raw3 = path[i + 3u64]
+        let folded3 = if raw3 == 92u8 { 47u8 } else { fsys_ascii_lower(raw3) }
+        if folded3 == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * 0x100000001b3u64
+                pending_sep = false
+            }
+            h = (h ^ folded3.to_u64()) * 0x100000001b3u64
+            emitted = true
+        }
+        i += 4u64
+    }
+    while i < n {
+        let raw = path[i]
+        let folded = if raw == 92u8 { 47u8 } else { fsys_ascii_lower(raw) }
+        if folded == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * 0x100000001b3u64
+                pending_sep = false
+            }
+            h = (h ^ folded.to_u64()) * 0x100000001b3u64
+            emitted = true
+        }
+        i += 1u64
+    }
+    if pending_sep && !emitted {
+        h = (h ^ 47u64) * 0x100000001b3u64
+    }
+    if h == 0u64 { 1u64 } else { h }
 }
 
 @c_fn("blood_fsys_lru4_lookup_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_lru4_lookup(
     tags: [u64],
     mut stamps: [u32],
@@ -81,10 +166,48 @@ pub fn fsys_br_lru4_lookup(
     tag: u64,
     tick: u32,
 ) -> i32 {
-    ps3_hle_fs.native_fs_lru4_lookup(tags, mut stamps, num_sets, tag, tick)
+    if num_sets == 0u32 {
+        return -1i32
+    }
+    if (num_sets & (num_sets - 1u32)) != 0u32 {
+        return -1i32
+    }
+    if tag == 0u64 {
+        return -1i32
+    }
+    let total = num_sets.to_u64() * 4u64
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if tags.len() < total || stamps.len() < total {
+        return -1i32
+    }
+    let set_idx = tag.to_u32() & (num_sets - 1u32)
+    let base = set_idx.to_u64() * 4u64
+    if tags[base] == tag {
+        stamps[base] = tick
+        return base.to_i32()
+    }
+    let slot1 = base + 1u64
+    if tags[slot1] == tag {
+        stamps[slot1] = tick
+        return slot1.to_i32()
+    }
+    let slot2 = base + 2u64
+    if tags[slot2] == tag {
+        stamps[slot2] = tick
+        return slot2.to_i32()
+    }
+    let slot3 = base + 3u64
+    if tags[slot3] == tag {
+        stamps[slot3] = tick
+        return slot3.to_i32()
+    }
+    -2i32
 }
 
 @c_fn("blood_fsys_lru4_insert_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_lru4_insert(
     mut tags: [u64],
     mut stamps: [u32],
@@ -92,7 +215,73 @@ pub fn fsys_br_lru4_insert(
     tag: u64,
     tick: u32,
 ) -> i32 {
-    ps3_hle_fs.native_fs_lru4_insert(mut tags, mut stamps, num_sets, tag, tick)
+    if num_sets == 0u32 {
+        return -1i32
+    }
+    if (num_sets & (num_sets - 1u32)) != 0u32 {
+        return -1i32
+    }
+    if tag == 0u64 {
+        return -1i32
+    }
+    let total = num_sets.to_u64() * 4u64
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if tags.len() < total || stamps.len() < total {
+        return -1i32
+    }
+    let set_idx = tag.to_u32() & (num_sets - 1u32)
+    let base = set_idx.to_u64() * 4u64
+    let slot1 = base + 1u64
+    let slot2 = base + 2u64
+    let slot3 = base + 3u64
+    let t0 = tags[base]
+    let t1 = tags[slot1]
+    let t2 = tags[slot2]
+    let t3 = tags[slot3]
+    if t0 == tag {
+        stamps[base] = tick
+        return base.to_i32()
+    }
+    if t1 == tag {
+        stamps[slot1] = tick
+        return slot1.to_i32()
+    }
+    if t2 == tag {
+        stamps[slot2] = tick
+        return slot2.to_i32()
+    }
+    if t3 == tag {
+        stamps[slot3] = tick
+        return slot3.to_i32()
+    }
+    let victim: u64 = if t0 == 0u64 {
+        base
+    } else if t1 == 0u64 {
+        slot1
+    } else if t2 == 0u64 {
+        slot2
+    } else if t3 == 0u64 {
+        slot3
+    } else {
+        let a0 = tick.wrapping_sub(stamps[base])
+        let a1 = tick.wrapping_sub(stamps[slot1])
+        let a2 = tick.wrapping_sub(stamps[slot2])
+        let a3 = tick.wrapping_sub(stamps[slot3])
+        if a0 >= a1 && a0 >= a2 && a0 >= a3 {
+            base
+        } else if a1 >= a2 && a1 >= a3 {
+            slot1
+        } else if a2 >= a3 {
+            slot2
+        } else {
+            slot3
+        }
+    }
+    tags[victim] = tag
+    stamps[victim] = tick
+    victim.to_i32()
 }
 
 @c_fn("blood_fsys_coalesce_read_spans_fast", signal_safe: true)
@@ -131,18 +320,71 @@ pub fn fsys_br_glob_match_ci(
 }
 
 @c_fn("blood_fsys_bsearch_u64_sorted_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_bsearch_u64_sorted(table: [u64], count: u32, needle: u64) -> i32 {
-    ps3_hle_fs.native_fs_bsearch_u64_sorted(table, count, needle)
+    let n = count.to_u64()
+    if n > table.len() {
+        return -1i32
+    }
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let v = table[mid]
+        if v == needle {
+            return mid.to_i32()
+        }
+        if v < needle {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    -2i32
 }
 
 @c_fn("blood_fsys_plan_aligned_io_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_plan_aligned_io(
     offset: u64,
     byte_len: u64,
     sector_size: u32,
     mut out_plan3: [u64],
 ) -> i32 {
-    ps3_hle_fs.native_fs_plan_aligned_io(offset, byte_len, sector_size, mut out_plan3)
+    let sec = sector_size.to_u64()
+    if sec < 1u64 || (sec & (sec - 1u64)) != 0u64 {
+        return -1i32
+    }
+    if out_plan3.len() < 3u64 {
+        return -1i32
+    }
+    if byte_len > 0xFFFFFFFFFFFFFFFFu64 - offset {
+        return -1i32
+    }
+    let mask = sec - 1u64
+    let aligned_off = offset & (~mask)
+    if byte_len == 0u64 {
+        out_plan3[0u64] = aligned_off
+        out_plan3[1u64] = 0u64
+        out_plan3[2u64] = 0u64
+        return 0i32
+    }
+    let head_skip = offset - aligned_off
+    let end_raw = offset + byte_len
+    if end_raw > 0xFFFFFFFFFFFFFFFFu64 - mask {
+        return -1i32
+    }
+    let end_aligned = (end_raw + mask) & (~mask)
+    if end_aligned < aligned_off {
+        return -1i32
+    }
+    out_plan3[0u64] = aligned_off
+    out_plan3[1u64] = end_aligned - aligned_off
+    out_plan3[2u64] = head_skip
+    1i32
 }
 
 // ----------------------------------------------------------------------------
@@ -150,16 +392,87 @@ pub fn fsys_br_plan_aligned_io(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_fsys_lv2_sem_step_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_lv2_sem_step(mut state2: [i32], op: u32, post_val: i32) -> i32 {
-    ps3_syscalls.native_lv2_sem_step(mut state2, op, post_val)
+    if state2.len() < 2u64 {
+        return -1i32
+    }
+    if op > 1u32 {
+        return -1i32
+    }
+    let count = state2[0u64]
+    let max_count = state2[1u64]
+    if max_count < 1i32 || count < 0i32 || count > max_count {
+        return -1i32
+    }
+    if op == 0u32 {
+        if count > 0i32 {
+            state2[0u64] = count - 1i32
+            return 0i32
+        }
+        return -2i32
+    }
+    if post_val <= 0i32 {
+        return -1i32
+    }
+    let sum = count.to_i64() + post_val.to_i64()
+    if sum > max_count.to_i64() {
+        return -4i32
+    }
+    state2[0u64] = sum.to_i32()
+    0i32
 }
 
 @c_fn("blood_fsys_lv2_rwlock_step_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_lv2_rwlock_step(mut state2: [u64], op: u32, tid: u64) -> i32 {
-    ps3_syscalls.native_lv2_rwlock_step(mut state2, op, tid)
+    if state2.len() < 2u64 {
+        return -1i32
+    }
+    if tid == 0u64 || op > 3u32 {
+        return -1i32
+    }
+    let readers = state2[0u64]
+    let writer = state2[1u64]
+    if readers > 0u64 && writer != 0u64 {
+        return -1i32
+    }
+    if op == 0u32 {
+        if writer == tid {
+            return -3i32
+        }
+        if writer != 0u64 {
+            return -2i32
+        }
+        state2[0u64] = readers + 1u64
+        return 0i32
+    }
+    if op == 1u32 {
+        if readers == 0u64 {
+            return -3i32
+        }
+        state2[0u64] = readers - 1u64
+        return 0i32
+    }
+    if op == 2u32 {
+        if writer == tid {
+            return -3i32
+        }
+        if writer != 0u64 || readers != 0u64 {
+            return -2i32
+        }
+        state2[1u64] = tid
+        return 0i32
+    }
+    if writer != tid {
+        return -3i32
+    }
+    state2[1u64] = 0u64
+    0i32
 }
 
 @c_fn("blood_fsys_lv2_evflag_eval64_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_lv2_evflag_eval64(
     mut flags_io: [u64],
     bitptn: u64,
@@ -167,13 +480,28 @@ pub fn fsys_br_lv2_evflag_eval64(
     clear_mode: u32,
     mut out_result: [u64],
 ) -> i32 {
-    ps3_syscalls.native_lv2_evflag_eval64(
-        mut flags_io,
-        bitptn,
-        wait_mode,
-        clear_mode,
-        mut out_result,
-    )
+    if flags_io.len() < 1u64 || out_result.len() < 1u64 {
+        return -1i32
+    }
+    if wait_mode > 1u32 || clear_mode > 2u32 {
+        return -1i32
+    }
+    let flags = flags_io[0u64]
+    let matched = if wait_mode == 1u32 {
+        bitptn != 0u64 && (flags & bitptn) == bitptn
+    } else {
+        (flags & bitptn) != 0u64
+    }
+    if !matched {
+        return -2i32
+    }
+    out_result[0u64] = flags
+    if clear_mode == 1u32 {
+        flags_io[0u64] = 0u64
+    } else if clear_mode == 2u32 {
+        flags_io[0u64] = flags - (flags & bitptn)
+    }
+    0i32
 }
 
 // ----------------------------------------------------------------------------
@@ -181,52 +509,149 @@ pub fn fsys_br_lv2_evflag_eval64(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_fsys_plat_wsdeque_push_step_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_plat_wsdeque_push_step(
     mut state: [u64],
     cap: u32,
     mut out_slot: [u32],
 ) -> i32 {
-    ps3_platform.native_plat_wsdeque_push_step(mut state, cap, mut out_slot)
+    if state.len() < 2u64 || out_slot.len() < 1u64 {
+        return -1i32
+    }
+    if cap < 2u32 || (cap & (cap - 1u32)) != 0u32 {
+        return -1i32
+    }
+    let top = state[0u64]
+    let bottom = state[1u64]
+    let size = bottom.wrapping_sub(top).to_i64()
+    if size < 0i64 || size >= cap.to_i64() {
+        return 0i32
+    }
+    out_slot[0u64] = bottom.to_u32() & (cap - 1u32)
+    state[1u64] = bottom.wrapping_add(1u64)
+    1i32
 }
 
 @c_fn("blood_fsys_plat_wsdeque_pop_or_steal_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_plat_wsdeque_pop_or_steal(
     mut state: [u64],
     cap: u32,
     is_steal: u32,
     mut out_slot: [u32],
 ) -> i32 {
-    ps3_platform.native_plat_wsdeque_pop_or_steal(mut state, cap, is_steal, mut out_slot)
+    if state.len() < 2u64 || out_slot.len() < 1u64 {
+        return -1i32
+    }
+    if cap < 2u32 || (cap & (cap - 1u32)) != 0u32 {
+        return -1i32
+    }
+    let top = state[0u64]
+    let bottom = state[1u64]
+    let size = bottom.wrapping_sub(top).to_i64()
+    if size <= 0i64 {
+        return 0i32
+    }
+    if is_steal == 0u32 {
+        let new_bottom = bottom.wrapping_sub(1u64)
+        out_slot[0u64] = new_bottom.to_u32() & (cap - 1u32)
+        state[1u64] = new_bottom
+        return 1i32
+    }
+    out_slot[0u64] = top.to_u32() & (cap - 1u32)
+    state[0u64] = top.wrapping_add(1u64)
+    1i32
 }
 
 @c_fn("blood_fsys_plat_adaptive_backoff_plan_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_plat_adaptive_backoff_plan(
     spin_iter: u32,
     contended_waiters: u32,
     latency_sensitive: u32,
     mut out_plan: [u32],
 ) -> i32 {
-    ps3_platform.native_plat_adaptive_backoff_plan(
-        spin_iter,
-        contended_waiters,
-        latency_sensitive,
-        mut out_plan,
-    )
+    if out_plan.len() < 2u64 {
+        return -1i32
+    }
+    let is_latency = latency_sensitive != 0u32
+    let base_limit: u32 = if is_latency { 16u32 } else { 8u32 }
+    let pause_limit: u32 = if contended_waiters >= 4u32 {
+        base_limit / 2u32
+    } else {
+        base_limit
+    }
+    if spin_iter < pause_limit {
+        let shift = if spin_iter < 4u32 { spin_iter } else { 4u32 }
+        let param = 1u32 << shift
+        out_plan[0u64] = 0u32
+        out_plan[1u64] = param
+        return 1i32
+    }
+    let yield_limit = pause_limit + 8u32
+    if spin_iter < yield_limit {
+        out_plan[0u64] = 1u32
+        out_plan[1u64] = 1u32
+        return 1i32
+    }
+    let over = spin_iter - yield_limit
+    let shift = if over < 4u32 { over } else { 4u32 }
+    let park = 50u32 << shift
+    let park_capped = if park > 1000u32 { 1000u32 } else { park }
+    let park2 = if is_latency && park_capped > 250u32 { 250u32 } else { park_capped }
+    out_plan[0u64] = 2u32
+    out_plan[1u64] = park2
+    1i32
 }
 
 @c_fn("blood_fsys_plat_affinity_distribute_fast", signal_safe: true)
+@overflow(wrap)
 pub fn fsys_br_plat_affinity_distribute(
     avail_mask: u64,
     worker_count: u32,
     reserve_lowest_core: u32,
     mut out_cores: [u32],
 ) -> i32 {
-    ps3_platform.native_plat_affinity_distribute(
-        avail_mask,
-        worker_count,
-        reserve_lowest_core,
-        mut out_cores,
-    )
+    if out_cores.len() < worker_count.to_u64() {
+        return -1i32
+    }
+    if worker_count == 0u32 {
+        return 0i32
+    }
+    if avail_mask == 0u64 {
+        return -1i32
+    }
+    let mask = avail_mask
+    if reserve_lowest_core != 0u32 {
+        let remaining = mask & mask.wrapping_sub(1u64)
+        if remaining != 0u64 {
+            mask = remaining
+        }
+    }
+    let cores: [u32; 64] = [0u32; 64]
+    let ncores: u32 = 0u32
+    let remaining_bits = mask
+    while remaining_bits != 0u64 {
+        let bit = std.u64.trailing_zeros(remaining_bits).to_u32()
+        cores[ncores.to_u64()] = bit
+        ncores += 1u32
+        remaining_bits = remaining_bits & (remaining_bits - 1u64)
+    }
+    if ncores == 1u32 {
+        std.slice.fill(mut out_cores[0u64..worker_count.to_u64()], cores[0u64])
+        return worker_count.to_i32()
+    }
+    let i: u32 = 0u32
+    let ci: u32 = 0u32
+    while i < worker_count {
+        out_cores[i.to_u64()] = cores[ci.to_u64()]
+        ci += 1u32
+        if ci == ncores {
+            ci = 0u32
+        }
+        i += 1u32
+    }
+    worker_count.to_i32()
 }
 
 // ----------------------------------------------------------------------------

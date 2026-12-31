@@ -85,30 +85,90 @@ pub fn shs_br_shader_liveness_dce_fast(
 }
 
 @c_fn("blood_shsys_shbuf_append_u32_dec_fast", signal_safe: true)
+@overflow(wrap)
 pub fn shs_br_shbuf_append_u32_dec_fast(
     mut buf: [u8],
     cursor: u32,
     val: u32,
 ) -> i32 {
-    ps3_rsx_shaders.native_rsx_shbuf_append_u32_dec(mut buf, cursor, val)
+    let start: u64 = cursor.to_u64()
+    let digits: u64 = if val < 10u32 {
+        1u64
+    } else if val < 100u32 {
+        2u64
+    } else if val < 1000u32 {
+        3u64
+    } else if val < 10000u32 {
+        4u64
+    } else if val < 100000u32 {
+        5u64
+    } else if val < 1000000u32 {
+        6u64
+    } else if val < 10000000u32 {
+        7u64
+    } else if val < 100000000u32 {
+        8u64
+    } else if val < 1000000000u32 {
+        9u64
+    } else {
+        10u64
+    }
+    let end: u64 = start + digits
+    if end > buf.len() || end > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let pos: u64 = end
+    let v: u32 = val
+    while pos > start {
+        pos -= 1u64
+        buf[pos] = (48u32 + (v % 10u32)).to_u8()
+        v = v / 10u32
+    }
+    end.to_i32()
 }
 
 @c_fn("blood_shsys_shbuf_append_swizzle_fast", signal_safe: true)
+@overflow(wrap)
 pub fn shs_br_shbuf_append_swizzle_fast(
     mut buf: [u8],
     cursor: u32,
     swizzle8: u32,
     writemask4: u32,
 ) -> i32 {
-    ps3_rsx_shaders.native_rsx_shbuf_append_swizzle(
-        mut buf,
-        cursor,
-        swizzle8,
-        writemask4,
-    )
+    let mask: u32 = writemask4 & 0xFu32
+    if mask == 0u32 {
+        return cursor.to_i32()
+    }
+    let start: u64 = cursor.to_u64()
+    let count: u64 = 1u64 + std.u32.popcount(mask).to_u64()
+    let end: u64 = start + count
+    if end > buf.len() || end > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    buf[start] = 46u8
+    let pos: u64 = start + 1u64
+    let lane: u32 = 0u32
+    while lane < 4u32 {
+        if (mask & (1u32 << lane)) != 0u32 {
+            let sel = (swizzle8 >> (lane * 2u32)) & 3u32
+            buf[pos] = if sel == 0u32 {
+                120u8
+            } else if sel == 1u32 {
+                121u8
+            } else if sel == 2u32 {
+                122u8
+            } else {
+                119u8
+            }
+            pos += 1u64
+        }
+        lane += 1u32
+    }
+    end.to_i32()
 }
 
 @c_fn("blood_shsys_shader_pack_bindings_fast", signal_safe: true)
+@overflow(wrap)
 pub fn shs_br_shader_pack_bindings_fast(
     tex_mask16: u32,
     vp_const_count: u32,
@@ -116,16 +176,79 @@ pub fn shs_br_shader_pack_bindings_fast(
     mrt_mask4: u32,
     mut out_slots: [u32],
 ) -> i32 {
-    ps3_rsx_shaders.native_rsx_shader_pack_bindings(
-        tex_mask16,
-        vp_const_count,
-        fp_const_count,
-        mrt_mask4,
+    if out_slots.len() < 20u64 {
+        return -1i32
+    }
+    let num_cbvs: u32 = 0u32
+    if vp_const_count > 0u32 {
+        num_cbvs += 1u32
+    }
+    if fp_const_count > 0u32 {
+        num_cbvs += 1u32
+    }
+    let tex_bits: u32 = tex_mask16 & 0xFFFFu32
+    let num_textures: u32 = std.u32.popcount(tex_bits)
+    let num_mrt: u32 = std.u32.popcount(mrt_mask4 & 0xFu32)
+    let total_bindings: u32 = num_cbvs + num_textures * 2u32
+    std.simd.u32x4.store_slice(
+        std.simd.u32x4.from_array([num_cbvs, num_textures, num_mrt, total_bindings]),
         mut out_slots,
+        0u64,
     )
+    let bits8 = std.simd.u32x8.splat(tex_bits)
+    let zero8 = std.simd.u32x8.splat(0u32)
+    let inactive8 = std.simd.u32x8.splat(0xFFFFFFFFu32)
+    let lo_bits = std.simd.u32x8.from_array([
+        1u32, 2u32, 4u32, 8u32, 16u32, 32u32, 64u32, 128u32,
+    ])
+    let lo_prior = std.simd.u32x8.from_array([
+        0u32, 1u32, 3u32, 7u32, 15u32, 31u32, 63u32, 127u32,
+    ])
+    let hi_bits = std.simd.u32x8.from_array([
+        256u32, 512u32, 1024u32, 2048u32, 4096u32, 8192u32, 16384u32, 32768u32,
+    ])
+    let hi_prior = std.simd.u32x8.from_array([
+        255u32, 511u32, 1023u32, 2047u32, 4095u32, 8191u32, 16383u32, 32767u32,
+    ])
+    let lo_slots = std.simd.u32x8.select(
+        (bits8 & lo_bits) != zero8,
+        std.simd.u32x8.popcount(bits8 & lo_prior),
+        inactive8,
+    )
+    std.simd.u32x8.store_slice(lo_slots, mut out_slots, 4u64)
+    let hi_slots = std.simd.u32x8.select(
+        (bits8 & hi_bits) != zero8,
+        std.simd.u32x8.popcount(bits8 & hi_prior),
+        inactive8,
+    )
+    std.simd.u32x8.store_slice(hi_slots, mut out_slots, 12u64)
+    1i32
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn shs_pso_valid_table(
+    keys: [u64],
+    vals: [u32],
+    stamps: [u32],
+    cap: u32,
+) -> bool {
+    if cap < 8u32 {
+        return false
+    }
+    if (cap & (cap - 1u32)) != 0u32 {
+        return false
+    }
+    let c = cap.to_u64()
+    if keys.len() < c || vals.len() < c || stamps.len() < c {
+        return false
+    }
+    true
 }
 
 @c_fn("blood_shsys_pso_table_lookup_fast", signal_safe: true)
+@overflow(wrap)
 pub fn shs_br_pso_table_lookup_fast(
     keys: [u64],
     vals: [u32],
@@ -136,19 +259,39 @@ pub fn shs_br_pso_table_lookup_fast(
     max_probe: u32,
     mut out_val: [u32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_pso_table_lookup(
-        keys,
-        vals,
-        mut stamps,
-        cap,
-        key,
-        frame_tick,
-        max_probe,
-        mut out_val,
-    )
+    if !shs_pso_valid_table(keys, vals, stamps, cap) {
+        return -1i32
+    }
+    if key == 0u64 || max_probe == 0u32 || out_val.len() == 0u64 {
+        return -1i32
+    }
+    let mask_u32 = cap - 1u32
+    let mask = mask_u32.to_u64()
+    let start = (key.to_u32() & mask_u32).to_u64()
+    let probes = if max_probe < cap {
+        max_probe.to_u64()
+    } else {
+        cap.to_u64()
+    }
+    let step: u64 = 0u64
+    while step < probes {
+        let slot = (start + step) & mask
+        let k = keys[slot]
+        if k == 0u64 {
+            return -2i32
+        }
+        if k == key {
+            stamps[slot] = frame_tick
+            out_val[0] = vals[slot]
+            return slot.to_i32()
+        }
+        step += 1u64
+    }
+    -2i32
 }
 
 @c_fn("blood_shsys_pso_table_insert_fast", signal_safe: true)
+@overflow(wrap)
 pub fn shs_br_pso_table_insert_fast(
     mut keys: [u64],
     mut vals: [u32],
@@ -159,19 +302,58 @@ pub fn shs_br_pso_table_insert_fast(
     frame_tick: u32,
     max_probe: u32,
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_pso_table_insert(
-        mut keys,
-        mut vals,
-        mut stamps,
-        cap,
-        key,
-        val,
-        frame_tick,
-        max_probe,
-    )
+    if !shs_pso_valid_table(keys, vals, stamps, cap) {
+        return -1i32
+    }
+    if key == 0u64 || max_probe == 0u32 {
+        return -1i32
+    }
+    let mask_u32 = cap - 1u32
+    let mask = mask_u32.to_u64()
+    let start = (key.to_u32() & mask_u32).to_u64()
+    let probes = if max_probe < cap {
+        max_probe.to_u64()
+    } else {
+        cap.to_u64()
+    }
+    let has_empty = false
+    let empty_slot: u64 = 0u64
+    let has_oldest = false
+    let oldest_slot: u64 = 0u64
+    let oldest_age: u32 = 0u32
+    let step: u64 = 0u64
+    while step < probes {
+        let slot = (start + step) & mask
+        let k = keys[slot]
+        if k == key {
+            vals[slot] = val
+            stamps[slot] = frame_tick
+            return slot.to_i32()
+        }
+        if k == 0u64 {
+            if !has_empty {
+                has_empty = true
+                empty_slot = slot
+            }
+        } else {
+            let age = frame_tick.wrapping_sub(stamps[slot])
+            if !has_oldest || age > oldest_age {
+                has_oldest = true
+                oldest_age = age
+                oldest_slot = slot
+            }
+        }
+        step += 1u64
+    }
+    let target = if has_empty { empty_slot } else { oldest_slot }
+    keys[target] = key
+    vals[target] = val
+    stamps[target] = frame_tick
+    target.to_i32()
 }
 
 @c_fn("blood_shsys_pso_table_evict_stale_fast", signal_safe: true)
+@overflow(wrap)
 pub fn shs_br_pso_table_evict_stale_fast(
     mut keys: [u64],
     mut vals: [u32],
@@ -180,14 +362,45 @@ pub fn shs_br_pso_table_evict_stale_fast(
     frame_tick: u32,
     max_age: u32,
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_pso_table_evict_stale(
-        mut keys,
-        mut vals,
-        mut stamps,
-        cap,
-        frame_tick,
-        max_age,
-    )
+    if !shs_pso_valid_table(keys, vals, stamps, cap) {
+        return -1i32
+    }
+    let c = cap.to_u64()
+    let evicted: u64 = 0u64
+    let tick_v = std.simd.u32x8.splat(frame_tick)
+    let age_v = std.simd.u32x8.splat(max_age)
+    let i: u64 = 0u64
+    while i + 8u64 <= c {
+        let st = std.simd.u32x8.load_slice(stamps, i)
+        let ages = std.simd.u32x8.wrapping_sub(tick_v, st)
+        let hits = std.simd.boolx8.bitmask(ages > age_v)
+        while hits != 0u32 {
+            let bit = std.u32.trailing_zeros(hits)
+            let slot = i + bit.to_u64()
+            if keys[slot] != 0u64 {
+                keys[slot] = 0u64
+                vals[slot] = 0u32
+                stamps[slot] = 0u32
+                evicted += 1u64
+            }
+            hits = hits & (hits - 1u32)
+        }
+        i += 8u64
+    }
+    while i < c {
+        let k = keys[i]
+        if k != 0u64 {
+            let age = frame_tick.wrapping_sub(stamps[i])
+            if age > max_age {
+                keys[i] = 0u64
+                vals[i] = 0u32
+                stamps[i] = 0u32
+                evicted += 1u64
+            }
+        }
+        i += 1u64
+    }
+    evicted.to_i32()
 }
 
 @c_fn("blood_shsys_core_find_byte_simd_fast", signal_safe: true)

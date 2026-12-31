@@ -63,10 +63,21 @@ pub fn blood_ataud_atlas_shelf_init_fast(
     atlas_w: u32,
     atlas_h: u32,
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_atlas_shelf_init(mut meta4, atlas_w, atlas_h)
+    if atlas_w < 1u32 || atlas_h < 1u32 {
+        return -1i32
+    }
+    if meta4.len() < 4u64 {
+        return -1i32
+    }
+    meta4[0] = atlas_w
+    meta4[1] = atlas_h
+    meta4[2] = 0u32
+    meta4[3] = 0u32
+    1i32
 }
 
 @c_fn("blood_ataud_atlas_shelf_alloc_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_ataud_atlas_shelf_alloc_fast(
     mut meta4: [u32],
     mut shelves3: [u32],
@@ -76,15 +87,72 @@ pub fn blood_ataud_atlas_shelf_alloc_fast(
     pad: u32,
     mut out_xy2: [u32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_atlas_shelf_alloc(
-        mut meta4,
-        mut shelves3,
-        max_shelves,
-        rect_w,
-        rect_h,
-        pad,
-        mut out_xy2,
-    )
+    if rect_w < 1u32 || rect_h < 1u32 {
+        return -1i32
+    }
+    if meta4.len() < 4u64 || out_xy2.len() < 2u64 {
+        return -1i32
+    }
+    let shelf_cap = max_shelves.to_u64() * 3u64
+    if shelves3.len() < shelf_cap {
+        return -1i32
+    }
+    let atlas_w = meta4[0]
+    let atlas_h = meta4[1]
+    let shelf_count = meta4[2]
+    let next_y = meta4[3]
+    if atlas_w < 1u32 || atlas_h < 1u32 || shelf_count > max_shelves {
+        return -1i32
+    }
+    let ew = rect_w.to_u64() + pad.to_u64()
+    let eh = rect_h.to_u64() + pad.to_u64()
+    let atlas_w64 = atlas_w.to_u64()
+    let atlas_h64 = atlas_h.to_u64()
+    if ew > atlas_w64 || eh > atlas_h64 {
+        return 0i32
+    }
+    let no_fit: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let best_idx: u64 = 0u64
+    let best_h: u64 = no_fit
+    let shelf_count64 = shelf_count.to_u64()
+    let base: u64 = 0u64
+    let i: u64 = 0u64
+    while i < shelf_count64 {
+        let sh_h = shelves3[base + 1u64].to_u64()
+        let cur_x = shelves3[base + 2u64].to_u64()
+        if sh_h >= eh && cur_x + ew <= atlas_w64 && sh_h < best_h {
+            best_idx = i
+            best_h = sh_h
+        }
+        base += 3u64
+        i += 1u64
+    }
+    if best_h != no_fit {
+        let b = best_idx * 3u64
+        let alloc_x = shelves3[b + 2u64]
+        let alloc_y = shelves3[b]
+        let new_cur_x = alloc_x.to_u64() + ew
+        shelves3[b + 2u64] = new_cur_x.to_u32()
+        out_xy2[0] = alloc_x
+        out_xy2[1] = alloc_y
+        return 1i32
+    }
+    if shelf_count < max_shelves &&
+        next_y.to_u64() + eh <= atlas_h64 &&
+        ew <= atlas_w64
+    {
+        let b = shelf_count.to_u64() * 3u64
+        let new_y = next_y.to_u64() + eh
+        shelves3[b] = next_y
+        shelves3[b + 1u64] = eh.to_u32()
+        shelves3[b + 2u64] = ew.to_u32()
+        meta4[2] = shelf_count + 1u32
+        meta4[3] = new_y.to_u32()
+        out_xy2[0] = 0u32
+        out_xy2[1] = next_y
+        return 1i32
+    }
+    0i32
 }
 
 @c_fn("blood_ataud_atlas_uv_scale_bias_fast", signal_safe: true)
@@ -98,25 +166,122 @@ pub fn blood_ataud_atlas_uv_scale_bias_fast(
     half_texel_inset: u32,
     mut out_uv4: [f32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_atlas_uv_scale_bias(
-        x,
-        y,
-        w,
-        h,
-        atlas_w,
-        atlas_h,
-        half_texel_inset,
-        mut out_uv4,
-    )
+    if w < 1u32 || h < 1u32 || atlas_w < 1u32 || atlas_h < 1u32 {
+        return -1i32
+    }
+    if out_uv4.len() < 4u64 {
+        return -1i32
+    }
+    if x.to_u64() + w.to_u64() > atlas_w.to_u64() ||
+        y.to_u64() + h.to_u64() > atlas_h.to_u64() {
+        return -1i32
+    }
+    let aw = atlas_w.to_f32()
+    let ah = atlas_h.to_f32()
+    let xf = x.to_f32()
+    let yf = y.to_f32()
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let inset = half_texel_inset != 0u32
+    let u_bias = if inset { (xf + 0.5f32) / aw } else { xf / aw }
+    let v_bias = if inset { (yf + 0.5f32) / ah } else { yf / ah }
+    let u_scale = if inset {
+        std.f32.max(0.0f32, ((xf + wf - 0.5f32) / aw) - u_bias)
+    } else {
+        wf / aw
+    }
+    let v_scale = if inset {
+        std.f32.max(0.0f32, ((yf + hf - 0.5f32) / ah) - v_bias)
+    } else {
+        hf / ah
+    }
+    out_uv4[0] = u_scale
+    out_uv4[1] = v_scale
+    out_uv4[2] = u_bias
+    out_uv4[3] = v_bias
+    1i32
 }
 
 @c_fn("blood_ataud_dirty_rects_union_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_ataud_dirty_rects_union_fast(
     rects4: [u32],
     count: u32,
     mut out_bbox4: [u32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_dirty_rects_union(rects4, count, mut out_bbox4)
+    if out_bbox4.len() < 4u64 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if rects4.len() < n * 4u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let min_x0: u32 = 0xFFFFFFFFu32
+    let min_y0: u32 = 0xFFFFFFFFu32
+    let max_x1: u32 = 0u32
+    let max_y1: u32 = 0u32
+    let merged: u32 = 0u32
+    let vmin_x0 = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let vmin_y0 = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let vmax_x1 = std.simd.u32x4.splat(0u32)
+    let vmax_y1 = std.simd.u32x4.splat(0u32)
+    let inf4 = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let zero4 = std.simd.u32x4.splat(0u32)
+    let base: u64 = 0u64
+    let end = n * 4u64
+    while base + 16u64 <= end {
+        let r0 = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(rects4, base))
+        let r1 = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(rects4, base + 4u64))
+        let r2 = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(rects4, base + 8u64))
+        let r3 = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(rects4, base + 12u64))
+        let x0v = std.simd.u32x4.from_array([r0[0], r1[0], r2[0], r3[0]])
+        let y0v = std.simd.u32x4.from_array([r0[1], r1[1], r2[1], r3[1]])
+        let x1v = std.simd.u32x4.from_array([r0[2], r1[2], r2[2], r3[2]])
+        let y1v = std.simd.u32x4.from_array([r0[3], r1[3], r2[3], r3[3]])
+        let valid = (x0v < x1v) & (y0v < y1v)
+        vmin_x0 = std.simd.u32x4.min(vmin_x0, std.simd.u32x4.select(valid, x0v, inf4))
+        vmin_y0 = std.simd.u32x4.min(vmin_y0, std.simd.u32x4.select(valid, y0v, inf4))
+        vmax_x1 = std.simd.u32x4.max(vmax_x1, std.simd.u32x4.select(valid, x1v, zero4))
+        vmax_y1 = std.simd.u32x4.max(vmax_y1, std.simd.u32x4.select(valid, y1v, zero4))
+        merged += std.u32.popcount(std.simd.boolx4.bitmask(valid))
+        base += 16u64
+    }
+    let vrx0 = std.simd.u32x4.reduce_min(vmin_x0)
+    let vry0 = std.simd.u32x4.reduce_min(vmin_y0)
+    let vrx1 = std.simd.u32x4.reduce_max(vmax_x1)
+    let vry1 = std.simd.u32x4.reduce_max(vmax_y1)
+    if vrx0 < min_x0 { min_x0 = vrx0 }
+    if vry0 < min_y0 { min_y0 = vry0 }
+    if vrx1 > max_x1 { max_x1 = vrx1 }
+    if vry1 > max_y1 { max_y1 = vry1 }
+    while base < end {
+        let x0 = rects4[base]
+        let y0 = rects4[base + 1u64]
+        let x1 = rects4[base + 2u64]
+        let y1 = rects4[base + 3u64]
+        if x0 < x1 && y0 < y1 {
+            if x0 < min_x0 { min_x0 = x0 }
+            if y0 < min_y0 { min_y0 = y0 }
+            if x1 > max_x1 { max_x1 = x1 }
+            if y1 > max_y1 { max_y1 = y1 }
+            merged += 1u32
+        }
+        base += 4u64
+    }
+    if merged == 0u32 {
+        return 0i32
+    }
+    out_bbox4[0] = min_x0
+    out_bbox4[1] = min_y0
+    out_bbox4[2] = max_x1
+    out_bbox4[3] = max_y1
+    merged.to_i32()
 }
 
 // ----------------------------------------------------------------------------
@@ -176,7 +341,41 @@ pub fn blood_ataud_meter_peak_rms_clip_fast(
 // ps3_rsx_core: viewport rect & surface format/pitch classifiers
 // ----------------------------------------------------------------------------
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ataud_finite_or_zero(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ataud_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ataud_clamp01(x: f32) -> f32 {
+    if x < 0.0f32 {
+        0.0f32
+    } else if x > 1.0f32 {
+        1.0f32
+    } else {
+        x
+    }
+}
+
 @c_fn("blood_ataud_compute_viewport_rect_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_ataud_compute_viewport_rect_fast(
     scale4: [f32],
     offset4: [f32],
@@ -184,13 +383,42 @@ pub fn blood_ataud_compute_viewport_rect_fast(
     clip_wh: u32,
     mut out_vp6: [f32],
 ) -> i32 {
-    ps3_rsx_core.native_rsx_compute_viewport_rect(
-        scale4,
-        offset4,
-        clip_xy,
-        clip_wh,
-        mut out_vp6,
-    )
+    if scale4.len() < 4u64 || offset4.len() < 4u64 || out_vp6.len() < 6u64 {
+        return -1i32
+    }
+    let sx = std.f32.abs(ataud_finite_or_zero(scale4[0]))
+    let sy = std.f32.abs(ataud_finite_or_zero(scale4[1]))
+    let sz = std.f32.abs(ataud_finite_or_zero(scale4[2]))
+    let ox = ataud_finite_or_zero(offset4[0])
+    let oy = ataud_finite_or_zero(offset4[1])
+    let oz = ataud_finite_or_zero(offset4[2])
+    let vx0 = ox - sx
+    let vx1 = ox + sx
+    let vy0 = oy - sy
+    let vy1 = oy + sy
+    let cx = (clip_xy & 0xFFFFu32).to_f32()
+    let cy = (clip_xy >> 16u32).to_f32()
+    let cw = (clip_wh & 0xFFFFu32).to_f32()
+    let ch = (clip_wh >> 16u32).to_f32()
+    let cx1 = cx + cw
+    let cy1 = cy + ch
+    let x0 = ataud_clamp_f32(vx0, cx, cx1)
+    let x1 = ataud_clamp_f32(vx1, cx, cx1)
+    let y0 = ataud_clamp_f32(vy0, cy, cy1)
+    let y1 = ataud_clamp_f32(vy1, cy, cy1)
+    let width = if x1 > x0 { x1 - x0 } else { 0.0f32 }
+    let height = if y1 > y0 { y1 - y0 } else { 0.0f32 }
+    let za = ataud_clamp01(oz - sz)
+    let zb = ataud_clamp01(oz + sz)
+    let min_depth = if za <= zb { za } else { zb }
+    let max_depth = if za <= zb { zb } else { za }
+    out_vp6[0] = x0
+    out_vp6[1] = y0
+    out_vp6[2] = width
+    out_vp6[3] = height
+    out_vp6[4] = min_depth
+    out_vp6[5] = max_depth
+    0i32
 }
 
 @c_fn("blood_ataud_surface_bpp_and_pitch_fast", signal_safe: true)
@@ -200,12 +428,37 @@ pub fn blood_ataud_surface_bpp_and_pitch_fast(
     raw_pitch: u32,
     mut out_info: [u32],
 ) -> i32 {
-    ps3_rsx_core.native_rsx_surface_bpp_and_pitch(
-        color_fmt,
-        width,
-        raw_pitch,
-        mut out_info,
-    )
+    if out_info.len() < 4u64 {
+        return -1i32
+    }
+    let fmt = color_fmt & 0x1Fu32
+    let bpp: u32 = if fmt == 9u32 {
+        1u32
+    } else if fmt == 1u32 || fmt == 2u32 || fmt == 3u32 || fmt == 10u32 {
+        2u32
+    } else if fmt == 11u32 {
+        8u32
+    } else if fmt == 12u32 {
+        16u32
+    } else {
+        4u32
+    }
+    let is_float: u32 = if fmt == 11u32 || fmt == 12u32 || fmt == 13u32 {
+        1u32
+    } else {
+        0u32
+    }
+    let min_pitch_u64 = width.to_u64() * bpp.to_u64()
+    if min_pitch_u64 > 0xFFFFFFFFu64 {
+        return -1i32
+    }
+    let min_pitch = min_pitch_u64.to_u32()
+    let effective_pitch = if raw_pitch >= min_pitch { raw_pitch } else { min_pitch }
+    out_info[0] = bpp
+    out_info[1] = effective_pitch
+    out_info[2] = is_float
+    out_info[3] = 0u32
+    0i32
 }
 
 // ----------------------------------------------------------------------------

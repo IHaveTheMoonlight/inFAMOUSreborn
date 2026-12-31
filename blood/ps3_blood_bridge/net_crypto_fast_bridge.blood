@@ -268,8 +268,51 @@ pub fn ncry_br_hkdf_sha256_extract(
 }
 
 @c_fn("blood_ncry_ct_memeq_fast", signal_safe: true)
+@overflow(wrap)
 pub fn ncry_br_ct_memeq(a: [u8], b: [u8], len: u32) -> i32 {
-    ps3_hle_net_misc.native_misc_ct_memeq(a, b, len)
+    let n = len.to_u64()
+    if n > a.len() || n > b.len() {
+        return -1i32
+    }
+    let diff32 = std.simd.u32x8.splat(0u32)
+    let diff32b = std.simd.u32x8.splat(0u32)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let a0 = std.simd.u32x8.load(a, i)
+        let b0 = std.simd.u32x8.load(b, i)
+        diff32 = diff32 | (a0 ^ b0)
+        let a1 = std.simd.u32x8.load(a, i + 32u64)
+        let b1 = std.simd.u32x8.load(b, i + 32u64)
+        diff32b = diff32b | (a1 ^ b1)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let av = std.simd.u32x8.load(a, i)
+        let bv = std.simd.u32x8.load(b, i)
+        diff32 = diff32 | (av ^ bv)
+        i += 32u64
+    }
+    let tail16 = std.simd.u32x4.splat(0u32)
+    while i + 16u64 <= n {
+        let av = std.simd.u32x4.load(a, i)
+        let bv = std.simd.u32x4.load(b, i)
+        tail16 = tail16 | (av ^ bv)
+        i += 16u64
+    }
+    let lanes32 = std.simd.u32x8.to_array(diff32)
+    let diff: u32 = lanes32[0] | lanes32[1] | lanes32[2] | lanes32[3]
+        | lanes32[4] | lanes32[5] | lanes32[6] | lanes32[7]
+    let lanes32b = std.simd.u32x8.to_array(diff32b)
+    let diffb: u32 = lanes32b[0] | lanes32b[1] | lanes32b[2] | lanes32b[3]
+        | lanes32b[4] | lanes32b[5] | lanes32b[6] | lanes32b[7]
+    diff = diff | diffb
+    let lanes16 = std.simd.u32x4.to_array(tail16)
+    diff = diff | lanes16[0] | lanes16[1] | lanes16[2] | lanes16[3]
+    while i < n {
+        diff = diff | (a[i] ^ b[i]).to_u32()
+        i += 1u64
+    }
+    if diff == 0u32 { 1i32 } else { 0i32 }
 }
 
 // ----------------------------------------------------------------------------

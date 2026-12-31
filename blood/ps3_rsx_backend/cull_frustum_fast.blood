@@ -38,6 +38,22 @@ priv fn cull_fr_max2_nan(a: f32, b: f32) -> f32 {
     }
 }
 
+// Pack eight 0/1 visibility bits into little-endian bytes for a u64 store.
+@inline(always)
+@overflow(wrap)
+priv fn cull_fr_pack_mask8(mask: u32) -> u64 {
+    let b0 = (mask & 1u32).to_u64()
+    let b1 = ((mask >> 1u32) & 1u32).to_u64()
+    let b2 = ((mask >> 2u32) & 1u32).to_u64()
+    let b3 = ((mask >> 3u32) & 1u32).to_u64()
+    let b4 = ((mask >> 4u32) & 1u32).to_u64()
+    let b5 = ((mask >> 5u32) & 1u32).to_u64()
+    let b6 = ((mask >> 6u32) & 1u32).to_u64()
+    let b7 = ((mask >> 7u32) & 1u32).to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) |
+        (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: 6-plane frustum AABB batch culling.
 //
@@ -103,6 +119,82 @@ pub fn native_rsx_frustum_cull_aabb_batch(
 
     let visible: u64 = 0u64
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 3u64
+        let cx8 = std.simd.f32x8.from_array([
+            centers_xyz[base], centers_xyz[base + 3u64],
+            centers_xyz[base + 6u64], centers_xyz[base + 9u64],
+            centers_xyz[base + 12u64], centers_xyz[base + 15u64],
+            centers_xyz[base + 18u64], centers_xyz[base + 21u64],
+        ])
+        let cy8 = std.simd.f32x8.from_array([
+            centers_xyz[base + 1u64], centers_xyz[base + 4u64],
+            centers_xyz[base + 7u64], centers_xyz[base + 10u64],
+            centers_xyz[base + 13u64], centers_xyz[base + 16u64],
+            centers_xyz[base + 19u64], centers_xyz[base + 22u64],
+        ])
+        let cz8 = std.simd.f32x8.from_array([
+            centers_xyz[base + 2u64], centers_xyz[base + 5u64],
+            centers_xyz[base + 8u64], centers_xyz[base + 11u64],
+            centers_xyz[base + 14u64], centers_xyz[base + 17u64],
+            centers_xyz[base + 20u64], centers_xyz[base + 23u64],
+        ])
+        let ex8 = std.simd.f32x8.from_array([
+            extents_xyz[base], extents_xyz[base + 3u64],
+            extents_xyz[base + 6u64], extents_xyz[base + 9u64],
+            extents_xyz[base + 12u64], extents_xyz[base + 15u64],
+            extents_xyz[base + 18u64], extents_xyz[base + 21u64],
+        ])
+        let ey8 = std.simd.f32x8.from_array([
+            extents_xyz[base + 1u64], extents_xyz[base + 4u64],
+            extents_xyz[base + 7u64], extents_xyz[base + 10u64],
+            extents_xyz[base + 13u64], extents_xyz[base + 16u64],
+            extents_xyz[base + 19u64], extents_xyz[base + 22u64],
+        ])
+        let ez8 = std.simd.f32x8.from_array([
+            extents_xyz[base + 2u64], extents_xyz[base + 5u64],
+            extents_xyz[base + 8u64], extents_xyz[base + 11u64],
+            extents_xyz[base + 14u64], extents_xyz[base + 17u64],
+            extents_xyz[base + 20u64], extents_xyz[base + 23u64],
+        ])
+        let vis_all: u32 = 0xFFu32
+        let p: u64 = 0u64
+        while p < 6u64 {
+            let po = p * 4u64
+            let nx = std.simd.f32x8.splat(planes_24[po])
+            let ny = std.simd.f32x8.splat(planes_24[po + 1u64])
+            let nz = std.simd.f32x8.splat(planes_24[po + 2u64])
+            let d = std.simd.f32x8.splat(planes_24[po + 3u64])
+            let ax = std.simd.f32x8.abs(nx)
+            let ay = std.simd.f32x8.abs(ny)
+            let az = std.simd.f32x8.abs(nz)
+            let dot_c = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(nx, cx8),
+                    std.simd.f32x8.mul(ny, cy8),
+                ),
+                std.simd.f32x8.mul(nz, cz8),
+            )
+            let dot_e = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(ax, ex8),
+                    std.simd.f32x8.mul(ay, ey8),
+                ),
+                std.simd.f32x8.mul(az, ez8),
+            )
+            let sd = std.simd.f32x8.add(
+                std.simd.f32x8.add(dot_c, dot_e),
+                d,
+            )
+            vis_all = vis_all & std.simd.boolx8.bitmask(sd >= zero8)
+            p += 1u64
+        }
+        std.bytes.store_u64_le_slice(
+            mut out_vis_mask, i, cull_fr_pack_mask8(vis_all),
+        )
+        visible += std.u32.popcount(vis_all).to_u64()
+        i += 8u64
+    }
     while i < n {
         let off = i * 3u64
         let cx = std.simd.f32x8.splat(centers_xyz[off])
@@ -197,6 +289,60 @@ pub fn native_rsx_frustum_cull_sphere_batch(
 
     let visible: u64 = 0u64
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 4u64
+        let cx8 = std.simd.f32x8.from_array([
+            spheres_xyzw[base], spheres_xyzw[base + 4u64],
+            spheres_xyzw[base + 8u64], spheres_xyzw[base + 12u64],
+            spheres_xyzw[base + 16u64], spheres_xyzw[base + 20u64],
+            spheres_xyzw[base + 24u64], spheres_xyzw[base + 28u64],
+        ])
+        let cy8 = std.simd.f32x8.from_array([
+            spheres_xyzw[base + 1u64], spheres_xyzw[base + 5u64],
+            spheres_xyzw[base + 9u64], spheres_xyzw[base + 13u64],
+            spheres_xyzw[base + 17u64], spheres_xyzw[base + 21u64],
+            spheres_xyzw[base + 25u64], spheres_xyzw[base + 29u64],
+        ])
+        let cz8 = std.simd.f32x8.from_array([
+            spheres_xyzw[base + 2u64], spheres_xyzw[base + 6u64],
+            spheres_xyzw[base + 10u64], spheres_xyzw[base + 14u64],
+            spheres_xyzw[base + 18u64], spheres_xyzw[base + 22u64],
+            spheres_xyzw[base + 26u64], spheres_xyzw[base + 30u64],
+        ])
+        let rad8 = std.simd.f32x8.from_array([
+            spheres_xyzw[base + 3u64], spheres_xyzw[base + 7u64],
+            spheres_xyzw[base + 11u64], spheres_xyzw[base + 15u64],
+            spheres_xyzw[base + 19u64], spheres_xyzw[base + 23u64],
+            spheres_xyzw[base + 27u64], spheres_xyzw[base + 31u64],
+        ])
+        let vis_all: u32 = 0xFFu32
+        let p: u64 = 0u64
+        while p < 6u64 {
+            let po = p * 4u64
+            let nx = std.simd.f32x8.splat(planes_24[po])
+            let ny = std.simd.f32x8.splat(planes_24[po + 1u64])
+            let nz = std.simd.f32x8.splat(planes_24[po + 2u64])
+            let d = std.simd.f32x8.splat(planes_24[po + 3u64])
+            let dot_c = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(nx, cx8),
+                    std.simd.f32x8.mul(ny, cy8),
+                ),
+                std.simd.f32x8.mul(nz, cz8),
+            )
+            let sd = std.simd.f32x8.add(
+                std.simd.f32x8.add(dot_c, d),
+                rad8,
+            )
+            vis_all = vis_all & std.simd.boolx8.bitmask(sd >= zero8)
+            p += 1u64
+        }
+        std.bytes.store_u64_le_slice(
+            mut out_vis_mask, i, cull_fr_pack_mask8(vis_all),
+        )
+        visible += std.u32.popcount(vis_all).to_u64()
+        i += 8u64
+    }
     while i < n {
         let off = i * 4u64
         let cx = std.simd.f32x8.splat(spheres_xyzw[off])
@@ -240,7 +386,7 @@ pub fn native_rsx_frustum_cull_sphere_batch(
 // NaN destination texel). Returns dst_w * dst_h, or -1 on invalid zero
 // dimensions / OOB / i32 count overflow (dst_d32f is untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn cull_fr_hiz_pixel(
     src_d32f: [f32],

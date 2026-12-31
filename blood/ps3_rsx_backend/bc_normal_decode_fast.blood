@@ -201,42 +201,46 @@ priv fn bc_norm_bc5_block_core(
     bc_norm_bc4_block_core(block, block_off + 8u64, mut ys, 0u64)
     let xa = std.simd.u8x16.to_array(std.simd.u8x16.load(xs, 0u64))
     let ya = std.simd.u8x16.to_array(std.simd.u8x16.load(ys, 0u64))
-    let c255 = std.simd.f32x4.splat(255.0f32)
-    let c2 = std.simd.f32x4.splat(2.0f32)
-    let c1 = std.simd.f32x4.splat(1.0f32)
-    let c05 = std.simd.f32x4.splat(0.5f32)
-    let zero = std.simd.f32x4.splat(0.0f32)
+    let c255 = std.simd.f32x8.splat(255.0f32)
+    let c2 = std.simd.f32x8.splat(2.0f32)
+    let c1 = std.simd.f32x8.splat(1.0f32)
+    let c05 = std.simd.f32x8.splat(0.5f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
     let g: u64 = 0u64
     while g < 16u64 {
-        let xf = std.simd.f32x4.from_array([
+        let xf = std.simd.f32x8.from_array([
             xa[g].to_f32(), xa[g + 1u64].to_f32(),
             xa[g + 2u64].to_f32(), xa[g + 3u64].to_f32(),
+            xa[g + 4u64].to_f32(), xa[g + 5u64].to_f32(),
+            xa[g + 6u64].to_f32(), xa[g + 7u64].to_f32(),
         ])
-        let yf = std.simd.f32x4.from_array([
+        let yf = std.simd.f32x8.from_array([
             ya[g].to_f32(), ya[g + 1u64].to_f32(),
             ya[g + 2u64].to_f32(), ya[g + 3u64].to_f32(),
+            ya[g + 4u64].to_f32(), ya[g + 5u64].to_f32(),
+            ya[g + 6u64].to_f32(), ya[g + 7u64].to_f32(),
         ])
-        let nx = std.simd.f32x4.sub(
-            std.simd.f32x4.mul(std.simd.f32x4.div(xf, c255), c2),
+        let nx = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(std.simd.f32x8.div(xf, c255), c2),
             c1,
         )
-        let ny = std.simd.f32x4.sub(
-            std.simd.f32x4.mul(std.simd.f32x4.div(yf, c255), c2),
+        let ny = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(std.simd.f32x8.div(yf, c255), c2),
             c1,
         )
-        let nz2 = std.simd.f32x4.sub(
-            std.simd.f32x4.sub(c1, std.simd.f32x4.mul(nx, nx)),
-            std.simd.f32x4.mul(ny, ny),
+        let nz2 = std.simd.f32x8.sub(
+            std.simd.f32x8.sub(c1, std.simd.f32x8.mul(nx, nx)),
+            std.simd.f32x8.mul(ny, ny),
         )
-        let nz = std.simd.f32x4.sqrt(std.simd.f32x4.max(zero, nz2))
-        let zscaled = std.simd.f32x4.mul(
-            std.simd.f32x4.add(
-                std.simd.f32x4.mul(nz, c05),
+        let nz = std.simd.f32x8.sqrt(std.simd.f32x8.max(zero, nz2))
+        let zscaled = std.simd.f32x8.mul(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(nz, c05),
                 c05,
             ),
             c255,
         )
-        let zsa = std.simd.f32x4.to_array(zscaled)
+        let zsa = std.simd.f32x8.to_array(zscaled)
         let z0 = std.f32.clamp(
             std.f32.round(zsa[0]), 0.0f32, 255.0f32,
         ).to_u32()
@@ -249,6 +253,18 @@ priv fn bc_norm_bc5_block_core(
         let z3 = std.f32.clamp(
             std.f32.round(zsa[3]), 0.0f32, 255.0f32,
         ).to_u32()
+        let z4 = std.f32.clamp(
+            std.f32.round(zsa[4]), 0.0f32, 255.0f32,
+        ).to_u32()
+        let z5 = std.f32.clamp(
+            std.f32.round(zsa[5]), 0.0f32, 255.0f32,
+        ).to_u32()
+        let z6 = std.f32.clamp(
+            std.f32.round(zsa[6]), 0.0f32, 255.0f32,
+        ).to_u32()
+        let z7 = std.f32.clamp(
+            std.f32.round(zsa[7]), 0.0f32, 255.0f32,
+        ).to_u32()
         let p0 = xa[g].to_u32() | (ya[g].to_u32() << 8u32) |
             (z0 << 16u32) | 0xFF000000u32
         let p1 = xa[g + 1u64].to_u32() | (ya[g + 1u64].to_u32() << 8u32) |
@@ -257,12 +273,20 @@ priv fn bc_norm_bc5_block_core(
             (z2 << 16u32) | 0xFF000000u32
         let p3 = xa[g + 3u64].to_u32() | (ya[g + 3u64].to_u32() << 8u32) |
             (z3 << 16u32) | 0xFF000000u32
-        std.simd.u32x4.store(
-            std.simd.u32x4.from_array([p0, p1, p2, p3]),
+        let p4 = xa[g + 4u64].to_u32() | (ya[g + 4u64].to_u32() << 8u32) |
+            (z4 << 16u32) | 0xFF000000u32
+        let p5 = xa[g + 5u64].to_u32() | (ya[g + 5u64].to_u32() << 8u32) |
+            (z5 << 16u32) | 0xFF000000u32
+        let p6 = xa[g + 6u64].to_u32() | (ya[g + 6u64].to_u32() << 8u32) |
+            (z6 << 16u32) | 0xFF000000u32
+        let p7 = xa[g + 7u64].to_u32() | (ya[g + 7u64].to_u32() << 8u32) |
+            (z7 << 16u32) | 0xFF000000u32
+        std.simd.u32x8.store(
+            std.simd.u32x8.from_array([p0, p1, p2, p3, p4, p5, p6, p7]),
             mut out_rgba,
             out_off + g * 4u64,
         )
-        g += 4u64
+        g += 8u64
     }
 }
 

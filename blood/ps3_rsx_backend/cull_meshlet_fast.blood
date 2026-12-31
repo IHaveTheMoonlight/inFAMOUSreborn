@@ -97,7 +97,89 @@ pub fn native_rsx_cull_meshlets_batch(
     ])
     let cone_on = enable_cone_cull != 0u32
     let written: u64 = 0u64
-    let m: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 8u64
+        let cx8 = std.simd.f32x8.from_array([
+            bounds8[base], bounds8[base + 8u64],
+            bounds8[base + 16u64], bounds8[base + 24u64],
+            bounds8[base + 32u64], bounds8[base + 40u64],
+            bounds8[base + 48u64], bounds8[base + 56u64],
+        ])
+        let cy8 = std.simd.f32x8.from_array([
+            bounds8[base + 1u64], bounds8[base + 9u64],
+            bounds8[base + 17u64], bounds8[base + 25u64],
+            bounds8[base + 33u64], bounds8[base + 41u64],
+            bounds8[base + 49u64], bounds8[base + 57u64],
+        ])
+        let cz8 = std.simd.f32x8.from_array([
+            bounds8[base + 2u64], bounds8[base + 10u64],
+            bounds8[base + 18u64], bounds8[base + 26u64],
+            bounds8[base + 34u64], bounds8[base + 42u64],
+            bounds8[base + 50u64], bounds8[base + 58u64],
+        ])
+        let rad8 = std.simd.f32x8.from_array([
+            bounds8[base + 3u64], bounds8[base + 11u64],
+            bounds8[base + 19u64], bounds8[base + 27u64],
+            bounds8[base + 35u64], bounds8[base + 43u64],
+            bounds8[base + 51u64], bounds8[base + 59u64],
+        ])
+        let neg_rad8 = std.simd.f32x8.neg(rad8)
+        let vis_all: u32 = 0xFFu32
+        let p: u64 = 0u64
+        while p < 6u64 {
+            let po = p * 4u64
+            let nx = std.simd.f32x8.splat(frustum_planes24[po])
+            let ny = std.simd.f32x8.splat(frustum_planes24[po + 1u64])
+            let nz = std.simd.f32x8.splat(frustum_planes24[po + 2u64])
+            let d = std.simd.f32x8.splat(frustum_planes24[po + 3u64])
+            let dot_c = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(nx, cx8),
+                    std.simd.f32x8.mul(ny, cy8),
+                ),
+                std.simd.f32x8.mul(nz, cz8),
+            )
+            let sd = std.simd.f32x8.add(dot_c, d)
+            vis_all = vis_all & std.simd.boolx8.bitmask(sd >= neg_rad8)
+            p += 1u64
+        }
+        let j: u64 = 0u64
+        while j < 8u64 {
+            if ((vis_all >> j.to_u32()) & 1u32) != 0u32 {
+                let m = i + j
+                let visible = true
+                if cone_on {
+                    let o = m * 8u64
+                    let cutoff = bounds8[o + 7u64]
+                    if cutoff < 1.0f32 {
+                        let cx = bounds8[o]
+                        let cy = bounds8[o + 1u64]
+                        let cz = bounds8[o + 2u64]
+                        let radius = bounds8[o + 3u64]
+                        let ax = bounds8[o + 4u64]
+                        let ay = bounds8[o + 5u64]
+                        let az = bounds8[o + 6u64]
+                        let vx = cx - eye_x
+                        let vy = cy - eye_y
+                        let vz = cz - eye_z
+                        let dist = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+                        let dot_v = vx * ax + vy * ay + vz * az
+                        if dist > radius && dot_v >= cutoff * dist + radius {
+                            visible = false
+                        }
+                    }
+                }
+                if visible && written < cap {
+                    out_vis_ids[written] = m.to_u32()
+                    written += 1u64
+                }
+            }
+            j += 1u64
+        }
+        i += 8u64
+    }
+    let m: u64 = i
     while m < n {
         let o = m * 8u64
         let cx = bounds8[o]
@@ -187,19 +269,23 @@ pub fn native_rsx_meshlets_to_indirect_cmds(
 
     // Pass 1: validate every visible meshlet id before writing any output.
     let k: u64 = 0u64
-    let max_ids = std.simd.u32x4.splat(0u32)
-    while k + 4u64 <= n {
-        let ids = std.simd.u32x4.from_array([
+    let max_ids = std.simd.u32x8.splat(0u32)
+    while k + 8u64 <= n {
+        let ids = std.simd.u32x8.from_array([
             vis_ids[k],
             vis_ids[k + 1u64],
             vis_ids[k + 2u64],
             vis_ids[k + 3u64],
+            vis_ids[k + 4u64],
+            vis_ids[k + 5u64],
+            vis_ids[k + 6u64],
+            vis_ids[k + 7u64],
         ])
-        max_ids = std.simd.u32x4.max(max_ids, ids)
-        k += 4u64
+        max_ids = std.simd.u32x8.max(max_ids, ids)
+        k += 8u64
     }
     if n > 0u64 &&
-        std.simd.u32x4.reduce_max(max_ids).to_u64() >= tm {
+        std.simd.u32x8.reduce_max(max_ids).to_u64() >= tm {
         return -1i32
     }
     while k < n {
@@ -265,15 +351,15 @@ pub fn native_rsx_compact_u32_by_mask(
     }
 
     // Pass 1: count visible entries so capacity failure leaves dst untouched.
-    let zero16 = std.simd.u8x16.splat(0u8)
+    let zero32 = std.simd.u8x32.splat(0u8)
     let visible: u64 = 0u64
     let i: u64 = 0u64
-    while i + 16u64 <= n {
-        let m = std.simd.u8x16.load(vis_mask, i) != zero16
+    while i + 32u64 <= n {
+        let m = std.simd.u8x32.load(vis_mask, i) != zero32
         visible += std.u32.popcount(
-            std.simd.boolx16.bitmask(m),
+            std.simd.boolx32.bitmask(m),
         ).to_u64()
-        i += 16u64
+        i += 32u64
     }
     while i < n {
         if vis_mask[i] != 0u8 {
@@ -303,9 +389,39 @@ pub fn native_rsx_compact_u32_by_mask(
         return n.to_i32()
     }
 
-    // Pass 2: stable compaction into dst.
+    // Pass 2: stable compaction into dst, skipping empty 32-entry chunks.
     let out: u64 = 0u64
     i = 0u64
+    while i + 32u64 <= n {
+        let chunk = std.simd.u8x32.load(vis_mask, i)
+        let bits: u32 = std.simd.boolx32.bitmask(chunk != zero32)
+        if bits == 0xFFFFFFFFu32 {
+            std.simd.u32x8.store_slice(
+                std.simd.u32x8.load_slice(src, i), mut dst, out,
+            )
+            std.simd.u32x8.store_slice(
+                std.simd.u32x8.load_slice(src, i + 8u64), mut dst, out + 8u64,
+            )
+            std.simd.u32x8.store_slice(
+                std.simd.u32x8.load_slice(src, i + 16u64), mut dst, out + 16u64,
+            )
+            std.simd.u32x8.store_slice(
+                std.simd.u32x8.load_slice(src, i + 24u64), mut dst, out + 24u64,
+            )
+            out += 32u64
+        } else if bits != 0u32 {
+            // Output stays in ascending source order because bits are consumed
+            // from the least-significant set bit upward.
+            let remaining = bits
+            while remaining != 0u32 {
+                let tz = std.u32.trailing_zeros(remaining)
+                dst[out] = src[i + tz.to_u64()]
+                out += 1u64
+                remaining = remaining & (remaining - 1u32)
+            }
+        }
+        i += 32u64
+    }
     while i < n {
         if vis_mask[i] != 0u8 {
             dst[out] = src[i]

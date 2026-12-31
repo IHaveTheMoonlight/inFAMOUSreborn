@@ -40,6 +40,75 @@ priv fn clut_lut_index(r: u64, g: u64, b: u64, dim: u64) -> u64 {
 }
 
 // ----------------------------------------------------------------------------
+// Compute one pixel's 8 LUT corner offsets and fractional trilinear weights.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn clut_sample_cell(
+    src_rgba: [u8],
+    off: u64,
+    inv_255: f32,
+    scale: f32,
+    max_lower: u64,
+    dim: u64,
+    stride_r: u64,
+    stride_g: u64,
+    stride_b: u64,
+) -> (u64, u64, u64, u64, u64, u64, u64, u64, f32, f32, f32) {
+    let sr = src_rgba[off].to_f32() * inv_255
+    let sg = src_rgba[off + 1u64].to_f32() * inv_255
+    let sb = src_rgba[off + 2u64].to_f32() * inv_255
+
+    let pr = sr * scale
+    let pg = sg * scale
+    let pb = sb * scale
+
+    let fr_floor = std.f32.floor(pr)
+    let fg_floor = std.f32.floor(pg)
+    let fb_floor = std.f32.floor(pb)
+
+    let r_base = std.f32.to_u32_sat(fr_floor).to_u64()
+    let g_base = std.f32.to_u32_sat(fg_floor).to_u64()
+    let b_base = std.f32.to_u32_sat(fb_floor).to_u64()
+
+    let r0 = if r_base > max_lower { max_lower } else { r_base }
+    let g0 = if g_base > max_lower { max_lower } else { g_base }
+    let b0 = if b_base > max_lower { max_lower } else { b_base }
+
+    let fr = pr - r0.to_f32()
+    let fg = pg - g0.to_f32()
+    let fb = pb - b0.to_f32()
+
+    let o000 = clut_lut_index(r0, g0, b0, dim)
+    let o100 = o000 + stride_r
+    let o010 = o000 + stride_g
+    let o110 = o010 + stride_r
+    let o001 = o000 + stride_b
+    let o101 = o001 + stride_r
+    let o011 = o001 + stride_g
+    let o111 = o011 + stride_r
+    (o000, o100, o010, o110, o001, o101, o011, o111, fr, fg, fb)
+}
+
+// ----------------------------------------------------------------------------
+// Load an RGB LUT corner for two pixels into f32x8 lanes 0..2 and 4..6.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn clut_load_corner_pair(
+    lut_rgb_f32: [f32],
+    oa: u64,
+    ob: u64,
+) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        lut_rgb_f32[oa], lut_rgb_f32[oa + 1u64],
+        lut_rgb_f32[oa + 2u64], 0.0f32,
+        lut_rgb_f32[ob], lut_rgb_f32[ob + 1u64],
+        lut_rgb_f32[ob + 2u64], 0.0f32,
+    ])
+}
+
+// ----------------------------------------------------------------------------
 // Kernel 1: RGBA8 3D LUT trilinear color grading.
 //
 // `lut_rgb_f32` holds `lut_dim^3` tightly packed RGB triples (3 floats each)
@@ -92,41 +161,85 @@ pub fn native_rsx_apply_3dlut_trilinear_rgba8(
     let stride_b = dim * dim * 3u64
 
     let i: u64 = 0u64
+    while i + 2u64 <= count {
+        let off_a = i * 4u64
+        let off_b = off_a + 4u64
+        let (
+            o000a, o100a, o010a, o110a, o001a, o101a, o011a, o111a,
+            fra, fga, fba,
+        ) = clut_sample_cell(
+            src_rgba, off_a, inv_255, scale, max_lower, dim,
+            stride_r, stride_g, stride_b,
+        )
+        let (
+            o000b, o100b, o010b, o110b, o001b, o101b, o011b, o111b,
+            frb, fgb, fbb,
+        ) = clut_sample_cell(
+            src_rgba, off_b, inv_255, scale, max_lower, dim,
+            stride_r, stride_g, stride_b,
+        )
+        let c000 = clut_load_corner_pair(lut_rgb_f32, o000a, o000b)
+        let c100 = clut_load_corner_pair(lut_rgb_f32, o100a, o100b)
+        let c010 = clut_load_corner_pair(lut_rgb_f32, o010a, o010b)
+        let c110 = clut_load_corner_pair(lut_rgb_f32, o110a, o110b)
+        let c001 = clut_load_corner_pair(lut_rgb_f32, o001a, o001b)
+        let c101 = clut_load_corner_pair(lut_rgb_f32, o101a, o101b)
+        let c011 = clut_load_corner_pair(lut_rgb_f32, o011a, o011b)
+        let c111 = clut_load_corner_pair(lut_rgb_f32, o111a, o111b)
+
+        let frv = std.simd.f32x8.from_array([
+            fra, fra, fra, 0.0f32, frb, frb, frb, 0.0f32,
+        ])
+        let fgv = std.simd.f32x8.from_array([
+            fga, fga, fga, 0.0f32, fgb, fgb, fgb, 0.0f32,
+        ])
+        let fbv = std.simd.f32x8.from_array([
+            fba, fba, fba, 0.0f32, fbb, fbb, fbb, 0.0f32,
+        ])
+
+        let cr00 = std.simd.f32x8.add(
+            c000, std.simd.f32x8.mul(std.simd.f32x8.sub(c100, c000), frv),
+        )
+        let cr10 = std.simd.f32x8.add(
+            c010, std.simd.f32x8.mul(std.simd.f32x8.sub(c110, c010), frv),
+        )
+        let cr01 = std.simd.f32x8.add(
+            c001, std.simd.f32x8.mul(std.simd.f32x8.sub(c101, c001), frv),
+        )
+        let cr11 = std.simd.f32x8.add(
+            c011, std.simd.f32x8.mul(std.simd.f32x8.sub(c111, c011), frv),
+        )
+        let cg0 = std.simd.f32x8.add(
+            cr00, std.simd.f32x8.mul(std.simd.f32x8.sub(cr10, cr00), fgv),
+        )
+        let cg1 = std.simd.f32x8.add(
+            cr01, std.simd.f32x8.mul(std.simd.f32x8.sub(cr11, cr01), fgv),
+        )
+        let outv = std.simd.f32x8.add(
+            cg0, std.simd.f32x8.mul(std.simd.f32x8.sub(cg1, cg0), fbv),
+        )
+        let outa = std.simd.f32x8.to_array(outv)
+
+        dst_rgba[off_a] = clut_unit_to_u8(outa[0])
+        dst_rgba[off_a + 1u64] = clut_unit_to_u8(outa[1])
+        dst_rgba[off_a + 2u64] = clut_unit_to_u8(outa[2])
+        dst_rgba[off_a + 3u64] = src_rgba[off_a + 3u64]
+        dst_rgba[off_b] = clut_unit_to_u8(outa[4])
+        dst_rgba[off_b + 1u64] = clut_unit_to_u8(outa[5])
+        dst_rgba[off_b + 2u64] = clut_unit_to_u8(outa[6])
+        dst_rgba[off_b + 3u64] = src_rgba[off_b + 3u64]
+        i += 2u64
+    }
     while i < count {
         let off = i * 4u64
-        let sr = src_rgba[off].to_f32() * inv_255
-        let sg = src_rgba[off + 1u64].to_f32() * inv_255
-        let sb = src_rgba[off + 2u64].to_f32() * inv_255
+        let (
+            o000, o100, o010, o110, o001, o101, o011, o111,
+            fr, fg, fb,
+        ) = clut_sample_cell(
+            src_rgba, off, inv_255, scale, max_lower, dim,
+            stride_r, stride_g, stride_b,
+        )
         let alpha = src_rgba[off + 3u64]
-
-        let pr = sr * scale
-        let pg = sg * scale
-        let pb = sb * scale
-
-        let fr_floor = std.f32.floor(pr)
-        let fg_floor = std.f32.floor(pg)
-        let fb_floor = std.f32.floor(pb)
-
-        let r_base = std.f32.to_u32_sat(fr_floor).to_u64()
-        let g_base = std.f32.to_u32_sat(fg_floor).to_u64()
-        let b_base = std.f32.to_u32_sat(fb_floor).to_u64()
-
-        let r0 = if r_base > max_lower { max_lower } else { r_base }
-        let g0 = if g_base > max_lower { max_lower } else { g_base }
-        let b0 = if b_base > max_lower { max_lower } else { b_base }
-
-        let fr = pr - r0.to_f32()
-        let fg = pg - g0.to_f32()
-        let fb = pb - b0.to_f32()
-
-        let o000 = clut_lut_index(r0, g0, b0, dim)
-        let o100 = o000 + stride_r
-        let o010 = o000 + stride_g
-        let o110 = o010 + stride_r
-        let o001 = o000 + stride_b
-        let o101 = o001 + stride_r
-        let o011 = o001 + stride_g
-        let o111 = o011 + stride_r
 
         let c000 = std.simd.f32x4.from_array([
             lut_rgb_f32[o000], lut_rgb_f32[o000 + 1u64],
@@ -238,7 +351,87 @@ pub fn native_rsx_rec709_to_rec2020_batch(
     let bg = std.simd.f32x4.splat(0.0880132f32)
     let bb = std.simd.f32x4.splat(0.8955950f32)
 
+    let rr8 = std.simd.f32x8.splat(0.6274040f32)
+    let rg8 = std.simd.f32x8.splat(0.3292820f32)
+    let rb8 = std.simd.f32x8.splat(0.0433136f32)
+    let gr8 = std.simd.f32x8.splat(0.0690970f32)
+    let gg8 = std.simd.f32x8.splat(0.9195400f32)
+    let gb8 = std.simd.f32x8.splat(0.0113612f32)
+    let br8 = std.simd.f32x8.splat(0.0163916f32)
+    let bg8 = std.simd.f32x8.splat(0.0880132f32)
+    let bb8 = std.simd.f32x8.splat(0.8955950f32)
+
     let i: u64 = 0u64
+    while i + 8u64 <= count {
+        let off = i * 3u64
+        let r = std.simd.f32x8.from_array([
+            src_rgb[off], src_rgb[off + 3u64], src_rgb[off + 6u64],
+            src_rgb[off + 9u64], src_rgb[off + 12u64],
+            src_rgb[off + 15u64], src_rgb[off + 18u64],
+            src_rgb[off + 21u64],
+        ])
+        let g = std.simd.f32x8.from_array([
+            src_rgb[off + 1u64], src_rgb[off + 4u64], src_rgb[off + 7u64],
+            src_rgb[off + 10u64], src_rgb[off + 13u64],
+            src_rgb[off + 16u64], src_rgb[off + 19u64],
+            src_rgb[off + 22u64],
+        ])
+        let b = std.simd.f32x8.from_array([
+            src_rgb[off + 2u64], src_rgb[off + 5u64], src_rgb[off + 8u64],
+            src_rgb[off + 11u64], src_rgb[off + 14u64],
+            src_rgb[off + 17u64], src_rgb[off + 20u64],
+            src_rgb[off + 23u64],
+        ])
+        let out_r = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(rr8, r),
+                std.simd.f32x8.mul(rg8, g),
+            ),
+            std.simd.f32x8.mul(rb8, b),
+        )
+        let out_g = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(gr8, r),
+                std.simd.f32x8.mul(gg8, g),
+            ),
+            std.simd.f32x8.mul(gb8, b),
+        )
+        let out_b = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(br8, r),
+                std.simd.f32x8.mul(bg8, g),
+            ),
+            std.simd.f32x8.mul(bb8, b),
+        )
+        let ra = std.simd.f32x8.to_array(out_r)
+        let ga = std.simd.f32x8.to_array(out_g)
+        let ba = std.simd.f32x8.to_array(out_b)
+        dst_rgb[off] = ra[0]
+        dst_rgb[off + 1u64] = ga[0]
+        dst_rgb[off + 2u64] = ba[0]
+        dst_rgb[off + 3u64] = ra[1]
+        dst_rgb[off + 4u64] = ga[1]
+        dst_rgb[off + 5u64] = ba[1]
+        dst_rgb[off + 6u64] = ra[2]
+        dst_rgb[off + 7u64] = ga[2]
+        dst_rgb[off + 8u64] = ba[2]
+        dst_rgb[off + 9u64] = ra[3]
+        dst_rgb[off + 10u64] = ga[3]
+        dst_rgb[off + 11u64] = ba[3]
+        dst_rgb[off + 12u64] = ra[4]
+        dst_rgb[off + 13u64] = ga[4]
+        dst_rgb[off + 14u64] = ba[4]
+        dst_rgb[off + 15u64] = ra[5]
+        dst_rgb[off + 16u64] = ga[5]
+        dst_rgb[off + 17u64] = ba[5]
+        dst_rgb[off + 18u64] = ra[6]
+        dst_rgb[off + 19u64] = ga[6]
+        dst_rgb[off + 20u64] = ba[6]
+        dst_rgb[off + 21u64] = ra[7]
+        dst_rgb[off + 22u64] = ga[7]
+        dst_rgb[off + 23u64] = ba[7]
+        i += 8u64
+    }
     while i + 4u64 <= count {
         let off = i * 3u64
         let r = std.simd.f32x4.from_array([

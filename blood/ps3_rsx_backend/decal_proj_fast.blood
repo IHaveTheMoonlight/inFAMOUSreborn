@@ -11,6 +11,22 @@ namespace ps3_rsx_backend
 // outputs untouched.
 // ============================================================================
 
+// Pack eight 0/1 inside bits into little-endian bytes for a u64 store.
+@inline(always)
+@overflow(wrap)
+priv fn dec_pack_mask8(mask: u32) -> u64 {
+    let b0 = (mask & 1u32).to_u64()
+    let b1 = ((mask >> 1u32) & 1u32).to_u64()
+    let b2 = ((mask >> 2u32) & 1u32).to_u64()
+    let b3 = ((mask >> 3u32) & 1u32).to_u64()
+    let b4 = ((mask >> 4u32) & 1u32).to_u64()
+    let b5 = ((mask >> 5u32) & 1u32).to_u64()
+    let b6 = ((mask >> 6u32) & 1u32).to_u64()
+    let b7 = ((mask >> 7u32) & 1u32).to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) |
+        (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: OBB decal UV projection batch.
 //
@@ -87,8 +103,104 @@ pub fn native_rsx_obb_project_uv_batch(
     let halfv = std.simd.f32x4.splat(0.5f32)
     let half_up = std.simd.f32x4.splat(0.5f32)
 
+    let vm00_8 = std.simd.f32x8.splat(m00)
+    let vm01_8 = std.simd.f32x8.splat(m01)
+    let vm02_8 = std.simd.f32x8.splat(m02)
+    let vtx_8 = std.simd.f32x8.splat(tx)
+    let vm10_8 = std.simd.f32x8.splat(m10)
+    let vm11_8 = std.simd.f32x8.splat(m11)
+    let vm12_8 = std.simd.f32x8.splat(m12)
+    let vty_8 = std.simd.f32x8.splat(ty)
+    let vm20_8 = std.simd.f32x8.splat(m20)
+    let vm21_8 = std.simd.f32x8.splat(m21)
+    let vm22_8 = std.simd.f32x8.splat(m22)
+    let vtz_8 = std.simd.f32x8.splat(tz)
+    let halfv8 = std.simd.f32x8.splat(0.5f32)
+    let half_up8 = std.simd.f32x8.splat(0.5f32)
+
     let inside_count: u64 = 0u64
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let off = i * 3u64
+        let xv = std.simd.f32x8.from_array([
+            pts3[off], pts3[off + 3u64], pts3[off + 6u64],
+            pts3[off + 9u64], pts3[off + 12u64], pts3[off + 15u64],
+            pts3[off + 18u64], pts3[off + 21u64],
+        ])
+        let yv = std.simd.f32x8.from_array([
+            pts3[off + 1u64], pts3[off + 4u64], pts3[off + 7u64],
+            pts3[off + 10u64], pts3[off + 13u64], pts3[off + 16u64],
+            pts3[off + 19u64], pts3[off + 22u64],
+        ])
+        let zv = std.simd.f32x8.from_array([
+            pts3[off + 2u64], pts3[off + 5u64], pts3[off + 8u64],
+            pts3[off + 11u64], pts3[off + 14u64], pts3[off + 17u64],
+            pts3[off + 20u64], pts3[off + 23u64],
+        ])
+        let lx = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(vm00_8, xv),
+                    std.simd.f32x8.mul(vm01_8, yv),
+                ),
+                std.simd.f32x8.mul(vm02_8, zv),
+            ),
+            vtx_8,
+        )
+        let ly = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(vm10_8, xv),
+                    std.simd.f32x8.mul(vm11_8, yv),
+                ),
+                std.simd.f32x8.mul(vm12_8, zv),
+            ),
+            vty_8,
+        )
+        let lz = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(vm20_8, xv),
+                    std.simd.f32x8.mul(vm21_8, yv),
+                ),
+                std.simd.f32x8.mul(vm22_8, zv),
+            ),
+            vtz_8,
+        )
+        let inside_mask = std.simd.boolx8.bitmask(
+            (std.simd.f32x8.abs(lx) <= halfv8) &
+            (std.simd.f32x8.abs(ly) <= halfv8) &
+            (std.simd.f32x8.abs(lz) <= halfv8),
+        )
+        std.bytes.store_u64_le_slice(
+            mut out_inside, i, dec_pack_mask8(inside_mask),
+        )
+        inside_count += std.u32.popcount(inside_mask).to_u64()
+        let lxa_out = std.simd.f32x8.to_array(
+            std.simd.f32x8.add(lx, half_up8),
+        )
+        let lya_out = std.simd.f32x8.to_array(
+            std.simd.f32x8.add(ly, half_up8),
+        )
+        let uv_off = i * 2u64
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                lxa_out[0], lya_out[0], lxa_out[1], lya_out[1],
+                lxa_out[2], lya_out[2], lxa_out[3], lya_out[3],
+            ]),
+            mut out_uv2,
+            uv_off,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                lxa_out[4], lya_out[4], lxa_out[5], lya_out[5],
+                lxa_out[6], lya_out[6], lxa_out[7], lya_out[7],
+            ]),
+            mut out_uv2,
+            uv_off + 8u64,
+        )
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let off = i * 3u64
         let xv = std.simd.f32x4.from_array([
@@ -316,6 +428,11 @@ pub fn native_rsx_clip_poly_plane_3d(
 
     let total_floats = out_n * 3u64
     let k: u64 = 0u64
+    while k + 8u64 <= total_floats {
+        let v = std.simd.f32x8.load_slice(buf, k)
+        std.simd.f32x8.store_slice(v, mut out_pts3, k)
+        k += 8u64
+    }
     while k + 4u64 <= total_floats {
         let v = std.simd.f32x4.load_slice(buf, k)
         std.simd.f32x4.store_slice(v, mut out_pts3, k)
@@ -385,7 +502,54 @@ pub fn native_rsx_decal_angle_fade_batch(
     let dnx_v = std.simd.f32x4.splat(dn_x)
     let dny_v = std.simd.f32x4.splat(dn_y)
     let dnz_v = std.simd.f32x4.splat(dn_z)
+    let infv8 = std.simd.f32x8.splat(std.f32.INFINITY)
+    let zero_v8 = std.simd.f32x8.splat(0.0f32)
+    let outer_v8 = std.simd.f32x8.splat(cos_outer)
+    let denom_v8 = std.simd.f32x8.splat(denom)
+    let dnx_v8 = std.simd.f32x8.splat(dn_x)
+    let dny_v8 = std.simd.f32x8.splat(dn_y)
+    let dnz_v8 = std.simd.f32x8.splat(dn_z)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let off = i * 3u64
+        let sx = std.simd.f32x8.from_array([
+            surf_n3[off], surf_n3[off + 3u64], surf_n3[off + 6u64],
+            surf_n3[off + 9u64], surf_n3[off + 12u64],
+            surf_n3[off + 15u64], surf_n3[off + 18u64],
+            surf_n3[off + 21u64],
+        ])
+        let sy = std.simd.f32x8.from_array([
+            surf_n3[off + 1u64], surf_n3[off + 4u64],
+            surf_n3[off + 7u64], surf_n3[off + 10u64],
+            surf_n3[off + 13u64], surf_n3[off + 16u64],
+            surf_n3[off + 19u64], surf_n3[off + 22u64],
+        ])
+        let sz = std.simd.f32x8.from_array([
+            surf_n3[off + 2u64], surf_n3[off + 5u64],
+            surf_n3[off + 8u64], surf_n3[off + 11u64],
+            surf_n3[off + 14u64], surf_n3[off + 17u64],
+            surf_n3[off + 20u64], surf_n3[off + 23u64],
+        ])
+        let finite_mask = (std.simd.f32x8.abs(sx) < infv8) &
+            (std.simd.f32x8.abs(sy) < infv8) &
+            (std.simd.f32x8.abs(sz) < infv8)
+        let d = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(sx, dnx_v8),
+                std.simd.f32x8.mul(sy, dny_v8),
+            ),
+            std.simd.f32x8.mul(sz, dnz_v8),
+        )
+        let raw = std.simd.f32x8.div(
+            std.simd.f32x8.sub(d, outer_v8),
+            denom_v8,
+        )
+        let safe = std.simd.f32x8.select(raw != raw, zero_v8, raw)
+        let clamped = std.simd.f32x8.clamp(safe, 0.0f32, 1.0f32)
+        let fade = std.simd.f32x8.select(finite_mask, clamped, zero_v8)
+        std.simd.f32x8.store_slice(fade, mut out_fade, i)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let off = i * 3u64
         let sx = std.simd.f32x4.from_array([

@@ -15,10 +15,20 @@
 #endif
 
 #if defined(SPU__FSIMD) && SPU__FSIMD && (defined(__SSE2__) || defined(_M_X64))
-/* Bitcasts are forced inline through the same memcpy idiom as spu__fld/spu__fst:
- * the compiler lowers them to register moves, never a stack copy or a call. */
-SPU__XFK_INLINE __m128 spu__xfk_ld(u128 a) { __m128 v; memcpy(&v, &a, sizeof v); return v; }
-SPU__XFK_INLINE u128   spu__xfk_st(__m128 v) { u128 r; memcpy(&r, &v, sizeof r); return r; }
+/* Bitcasts are forced inline through the same width-aware SSE load/store idiom
+ * as spu__fld/spu__fst: the compiler folds them into register moves in lifted
+ * chains, but unlike a memcpy local it also avoids GCC spilling a u128 GPR
+ * pair to the red zone at a float-op boundary. */
+SPU__XFK_INLINE __m128 spu__xfk_ld(u128 a)
+{
+    return _mm_castsi128_ps(_mm_loadu_si128((const __m128i*)&a));
+}
+SPU__XFK_INLINE u128 spu__xfk_st(__m128 v)
+{
+    u128 r;
+    _mm_storeu_si128((__m128i*)&r, _mm_castps_si128(v));
+    return r;
+}
 #if defined(__SSE4_1__)
 SPU__XFK_INLINE __m128 spu__xfk_clamp(__m128 v) { return spu__xfq(v); }
 #else

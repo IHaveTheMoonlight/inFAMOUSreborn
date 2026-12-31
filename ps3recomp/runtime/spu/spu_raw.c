@@ -257,15 +257,6 @@ RAW_INLINE void be32_store(uint32_t ea, uint32_t v)
     be32_store_p(vm_base, ea, v);
 }
 
-static inline raw_spu* spu_for(uint32_t ea, uint32_t* off_out)
-{
-    uint32_t off = ea - SPU_RAW_BASE;
-    uint32_t n   = off >> 20;
-    if (__builtin_expect(n >= SPU_RAW_COUNT, 0)) return NULL;
-    *off_out = off & (SPU_RAW_STRIDE - 1u);
-    return &s_spu[n];
-}
-
 RAW_COLD void raw_trace_store(unsigned spu, uint32_t off, uint32_t val, int width)
 {
     fprintf(stderr, "[spu-raw] W spu%u +0x%05X = 0x%08X (w%d) from lr=0x%08X\n",
@@ -894,8 +885,9 @@ RAW_NOINLINE int raw_reg_load_out_mbox(raw_spu* s, spu_context* c, uint32_t* out
 
 /* Out-of-line register cases: keeping QSTATUS/TAGSTATUS/STATUS/OUT_MBOX off
  * the mailbox-status poll frame leaves spu_raw_reg_load's hot path tiny. */
-RAW_NOINLINE int raw_reg_load_other(uint32_t off, uint32_t* out, raw_spu* s)
+RAW_NOINLINE int raw_reg_load_other(uint32_t off, uint32_t* out, uint32_t n)
 {
+    raw_spu* const s = &s_spu[n];
     switch (off) {
     case SPU_RAW_MFC_QSTATUS:
         *out = 0x80000010u;
@@ -921,14 +913,17 @@ RAW_NOINLINE int raw_reg_load_other(uint32_t off, uint32_t* out, raw_spu* s)
 
 int spu_raw_reg_load(uint32_t ea, uint32_t* out)
 {
-    uint32_t off;
-    raw_spu* s = spu_for(ea, &off);
-    if (__builtin_expect(!s, 0)) return 0;
+    const uint32_t span_off = ea - SPU_RAW_BASE;
+    if (__builtin_expect(span_off >= SPU_RAW_SPAN, 0)) return 0;
+    const uint32_t off = span_off & (SPU_RAW_STRIDE - 1u);
+    const uint32_t n   = span_off >> 20;
 
     /* PPU mailbox-status polling is by far the hottest raw-SPU load (the
      * guest spins on this field waiting for the SPU); test it before any
-     * multi-way register switch. */
+     * multi-way register switch. Passing n (not a precomputed raw_spu*) to the
+     * other-register tail call keeps the poll path to one indexed ctx load. */
     if (__builtin_expect(off == SPU_RAW_MBOX_STATUS, 1)) {
+        raw_spu* const s = &s_spu[n];
         spu_context* const c = __atomic_load_n(&s->ctx, __ATOMIC_ACQUIRE);
         if (__builtin_expect(!c, 0)) return 0;
         *out = MBOX_STATUS(__atomic_load_n(&c->ch_out_mbox.count, __ATOMIC_ACQUIRE),
@@ -940,7 +935,7 @@ int spu_raw_reg_load(uint32_t ea, uint32_t* out)
         return 1;
     }
 
-    return raw_reg_load_other(off, out, s);
+    return raw_reg_load_other(off, out, n);
 }
 
 /* ---------------------------------------------------------------------------

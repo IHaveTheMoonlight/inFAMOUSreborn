@@ -8,6 +8,16 @@ namespace ps3_rsx_backend
 //   - ps3recomp/libs/video/rsx_dlss.h / .cpp
 // ============================================================================
 
+// Boolean-flag conversion trait keeps public flag arguments type-inferable
+// without exposing raw bool parameter pairs.
+pub trait UpscaleFlag {
+    fn upscale_flag_true(a: Self) -> bool
+}
+
+impl UpscaleFlag for bool {
+    fn upscale_flag_true(a: bool) -> bool { a }
+}
+
 // ---- D3D12 SRV heap layout constants (rsx_d3d12_backend.c:364-376) --------
 pub const D3D12_RT_SRV_BASE: u32 = 8u32
 pub const D3D12_MAX_OFF_RTS: u32 = 32u32
@@ -17,19 +27,23 @@ pub const D3D12_MAX_SRV_HEAP_LIMIT: u32 = 1000000u32
 pub const D3D12_CBV_ALIGNMENT: u64 = 256u64
 pub const D3D12_TEX_PLACEMENT_ALIGNMENT: u64 = 65536u64
 
+@inline(always)
 pub fn d3d12_vptex_srv_base() -> u32 {
     D3D12_RT_SRV_BASE + D3D12_MAX_OFF_RTS
 }
 
+@inline(always)
 pub fn d3d12_draw_srv_base() -> u32 {
     d3d12_vptex_srv_base() + D3D12_VP_TEX_SLOTS
 }
 
+@inline(always)
 pub fn d3d12_zs_srv_base(rf_early: bool) -> u32 {
     let halves: u32 = if rf_early { 2u32 } else { 1u32 }
     d3d12_draw_srv_base() + halves * MAX_DRAWS * RSX_D3D_TEX_UNITS
 }
 
+@inline(always)
 pub fn d3d12_srv_heap_size(rf_early: bool) -> u32 {
     d3d12_zs_srv_base(rf_early) + D3D12_MAX_ZS * RSX_D3D_TEX_UNITS
 }
@@ -84,6 +98,7 @@ pub struct D3d12AllocInfo {
     pub alignment: u64 = 0u64
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn align_up_u64(v: u64, align: u64) -> u64 {
     if align <= 1u64 { return v }
@@ -113,6 +128,7 @@ pub fn d3d12_get_resource_allocation_info(desc: D3d12ResourceDesc) -> D3d12Alloc
     }
 }
 
+@derive(Copy)
 pub struct D3d12DescriptorHeap {
     pub heap_type: D3d12HeapType
     pub capacity: u32
@@ -148,10 +164,12 @@ pub fn D3d12DescriptorHeap.new(
 }
 
 // Mirrors RSX_D3D12_CPU_HEAP_START / RSX_D3D12_GPU_HEAP_START hidden-return ABI calls
+@inline(always)
 pub fn D3d12DescriptorHeap.cpu_heap_start(h: D3d12DescriptorHeap) -> u64 {
     h.cpu_base
 }
 
+@inline(always)
 pub fn D3d12DescriptorHeap.gpu_heap_start(h: D3d12DescriptorHeap) -> u64 {
     h.gpu_base
 }
@@ -318,6 +336,7 @@ pub fn D3d12CommandList.close(mut cl: D3d12CommandList) {
 
 // ---- D3D12 Command Queue & Fence ------------------------------------------
 
+@derive(Copy)
 pub struct D3d12CommandQueue {
     pub submitted_lists: u64
     pub total_commands_executed: u64
@@ -670,6 +689,8 @@ pub fn cam_planes(m: [f32; 16]) -> (f32, f32, f32) {
     (nearp, farp, fov)
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn mul_mat4_vec4(m: [f32; 16], v: [f32; 4]) -> [f32; 4] {
     [
         m[0]*v[0] + m[1]*v[1] + m[2]*v[2] + m[3]*v[3],
@@ -834,14 +855,49 @@ pub fn UpscaleState.handoff(mut st: UpscaleState, present: bool) {
     }
 }
 
-pub fn UpscaleState.note_draw(mut st: UpscaleState, rec_index: u32, qualifies: bool, is_display_fullscreen: bool) {
-    if qualifies {
+pub fn UpscaleState.note_draw<Q: UpscaleFlag, F: UpscaleFlag>(
+    mut st: UpscaleState,
+    rec_index: u32,
+    qualifies: Q,
+    is_display_fullscreen: F,
+) {
+    if qualifies.upscale_flag_true() {
         st.qualifying_draws = st.qualifying_draws + 1u32
         st.last_scene_draw = rec_index
         st.composite_draw = ENG_INVALID
-    } else if st.qualifying_draws > 0u32 && st.composite_draw == ENG_INVALID && is_display_fullscreen {
+    } else if st.qualifying_draws > 0u32 && st.composite_draw == ENG_INVALID && is_display_fullscreen.upscale_flag_true() {
         st.composite_draw = rec_index
     }
+}
+
+// Pack four RGB float pixels into four little-endian RGBA8 texels (alpha 255).
+@inline(always)
+@overflow(wrap)
+priv fn upscale_pack_rgba4(
+    r: simd<f32, 4>,
+    g: simd<f32, 4>,
+    b: simd<f32, 4>,
+    mut dst: [u8],
+    doff: u64,
+) {
+    let c255 = std.simd.f32x4.splat(255.0f32)
+    let chalf = std.simd.f32x4.splat(0.5f32)
+    let ra = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(
+        std.simd.f32x4.add(std.simd.f32x4.mul(r, c255), chalf),
+    ))
+    let ga = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(
+        std.simd.f32x4.add(std.simd.f32x4.mul(g, c255), chalf),
+    ))
+    let ba = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(
+        std.simd.f32x4.add(std.simd.f32x4.mul(b, c255), chalf),
+    ))
+    let px = std.simd.u8x16.from_array([
+        ra[0].to_u8(), ga[0].to_u8(), ba[0].to_u8(), 255u8,
+        ra[1].to_u8(), ga[1].to_u8(), ba[1].to_u8(), 255u8,
+        ra[2].to_u8(), ga[2].to_u8(), ba[2].to_u8(), 255u8,
+        ra[3].to_u8(), ga[3].to_u8(), ba[3].to_u8(), 255u8,
+    ])
+    std.simd.u8x16.store(px, mut dst, doff)
 }
 
 // Pure-Blood software upscale fallback (bilinear + optional RCAS-style unsharp mask)
@@ -857,12 +913,59 @@ pub fn upscale_software_frame(src: SoftwareFramebuffer, out_w: u32, out_h: u32, 
     let sharp = std.f32.clamp(sharpness, 0.0f32, 1.0f32)
     let inv_ow = 1.0f32 / dw.to_f32()
     let inv_oh = 1.0f32 / dh.to_f32()
+    let full_w = dw - (dw & 3u32)
     let doff: u64 = 0u64
     if sharp > 0.0f32 {
+        let sharp_v = std.simd.f32x4.splat(sharp)
         for y in 0u32..dh {
             let v = (y.to_f32() + 0.5f32) * inv_oh
             let u = 0.5f32 * inv_ow
-            for _x in 0u32..dw {
+            let x: u32 = 0u32
+            while x < full_w {
+                let u0 = u
+                let u1 = u0 + inv_ow
+                let u2 = u1 + inv_ow
+                let u3 = u2 + inv_ow
+                u = u3 + inv_ow
+                let (c0, a0) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u0, v)
+                let (c1, a1) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u1, v)
+                let (c2, a2) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u2, v)
+                let (c3, a3) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u3, v)
+                let cr = std.simd.f32x4.from_array([c0[0], c1[0], c2[0], c3[0]])
+                let cg = std.simd.f32x4.from_array([c0[1], c1[1], c2[1], c3[1]])
+                let cb = std.simd.f32x4.from_array([c0[2], c1[2], c2[2], c3[2]])
+                let ar = std.simd.f32x4.from_array([a0[0], a1[0], a2[0], a3[0]])
+                let ag = std.simd.f32x4.from_array([a0[1], a1[1], a2[1], a3[1]])
+                let ab = std.simd.f32x4.from_array([a0[2], a1[2], a2[2], a3[2]])
+                let rr = std.simd.f32x4.clamp(
+                    std.simd.f32x4.add(
+                        cr,
+                        std.simd.f32x4.mul(std.simd.f32x4.sub(cr, ar), sharp_v),
+                    ),
+                    0.0f32,
+                    1.0f32,
+                )
+                let rg = std.simd.f32x4.clamp(
+                    std.simd.f32x4.add(
+                        cg,
+                        std.simd.f32x4.mul(std.simd.f32x4.sub(cg, ag), sharp_v),
+                    ),
+                    0.0f32,
+                    1.0f32,
+                )
+                let rb = std.simd.f32x4.clamp(
+                    std.simd.f32x4.add(
+                        cb,
+                        std.simd.f32x4.mul(std.simd.f32x4.sub(cb, ab), sharp_v),
+                    ),
+                    0.0f32,
+                    1.0f32,
+                )
+                upscale_pack_rgba4(rr, rg, rb, mut dst_m, doff)
+                doff = doff + 16u64
+                x += 4u32
+            }
+            while x < dw {
                 let (c, avg) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u, v)
                 let r = std.f32.clamp(c[0] + (c[0] - avg[0]) * sharp, 0.0f32, 1.0f32)
                 let g = std.f32.clamp(c[1] + (c[1] - avg[1]) * sharp, 0.0f32, 1.0f32)
@@ -874,13 +977,32 @@ pub fn upscale_software_frame(src: SoftwareFramebuffer, out_w: u32, out_h: u32, 
                 ps3_core.write_le_u32(mut dst_m, doff, packed)
                 u = u + inv_ow
                 doff = doff + 4u64
+                x += 1u32
             }
         }
     } else {
         for y in 0u32..dh {
             let v = (y.to_f32() + 0.5f32) * inv_oh
             let u = 0.5f32 * inv_ow
-            for _x in 0u32..dw {
+            let x: u32 = 0u32
+            while x < full_w {
+                let u0 = u
+                let u1 = u0 + inv_ow
+                let u2 = u1 + inv_ow
+                let u3 = u2 + inv_ow
+                u = u3 + inv_ow
+                let c0 = sample_bilinear_rgb_clamp(src_v, sw, sh, u0, v)
+                let c1 = sample_bilinear_rgb_clamp(src_v, sw, sh, u1, v)
+                let c2 = sample_bilinear_rgb_clamp(src_v, sw, sh, u2, v)
+                let c3 = sample_bilinear_rgb_clamp(src_v, sw, sh, u3, v)
+                let cr = std.simd.f32x4.from_array([c0[0], c1[0], c2[0], c3[0]])
+                let cg = std.simd.f32x4.from_array([c0[1], c1[1], c2[1], c3[1]])
+                let cb = std.simd.f32x4.from_array([c0[2], c1[2], c2[2], c3[2]])
+                upscale_pack_rgba4(cr, cg, cb, mut dst_m, doff)
+                doff = doff + 16u64
+                x += 4u32
+            }
+            while x < dw {
                 let c = sample_bilinear_rgb_clamp(src_v, sw, sh, u, v)
                 let packed = (c[0] * 255.0f32 + 0.5f32).to_u32()
                     | ((c[1] * 255.0f32 + 0.5f32).to_u32() << 8u32)
@@ -889,6 +1011,7 @@ pub fn upscale_software_frame(src: SoftwareFramebuffer, out_w: u32, out_h: u32, 
                 ps3_core.write_le_u32(mut dst_m, doff, packed)
                 u = u + inv_ow
                 doff = doff + 4u64
+                x += 1u32
             }
         }
     }

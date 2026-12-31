@@ -50,11 +50,34 @@ pub const RSX_DS_KEY_BITS: u32 = 37u32
 // Private helpers: portable 128-bit lane byte swap, branchless bool/op
 // canonicalization.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ds_fast_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
     let r = std.simd.u32x4.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
+// Unpack four big-endian Z24S8 words at `i` into f32 depth + packed u8 stencil.
+@inline(always)
+@overflow(wrap)
+priv fn ds_fast_unpack_z24s8_4(
+    src_be: [u8],
+    mut dst_d32f: [f32],
+    mut dst_s8: [u8],
+    i: u64,
+    mask: simd<u32, 4>,
+    s8_mask: simd<u32, 4>,
+    denom: simd<f32, 4>,
+) {
+    let raw = std.simd.u32x4.load(src_be, i * 4u64)
+    let sw = ds_fast_bswap_u32x4(raw, mask)
+    let d24 = sw >> 8u32
+    let df = std.simd.f32x4.div(std.simd.u32x4.to_f32(d24), denom)
+    std.simd.f32x4.store_slice(df, mut dst_d32f, i)
+
+    let s8 = std.simd.u32x4.to_array(sw & s8_mask)
+    let packed = s8[0] | (s8[1] << 8u32) | (s8[2] << 16u32) | (s8[3] << 24u32)
+    std.bytes.store_u32_le_slice(mut dst_s8, i, packed)
 }
 
 @inline(always)
@@ -112,18 +135,13 @@ pub fn native_rsx_unpack_z24s8_be_to_f32_u8(
     let denom_scalar = RSX_Z24_MAX.to_f32()
 
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let raw = std.simd.u32x4.load(src_be, i * 4u64)
-        let sw = ds_fast_bswap_u32x4(raw, mask)
-        let d24 = sw >> 8u32
-        let df = std.simd.f32x4.div(std.simd.u32x4.to_f32(d24), denom)
-        std.simd.f32x4.store_slice(df, mut dst_d32f, i)
-
-        let s8 = std.simd.u32x4.to_array(sw & s8_mask)
-        dst_s8[i] = s8[0].to_u8()
-        dst_s8[i + 1u64] = s8[1].to_u8()
-        dst_s8[i + 2u64] = s8[2].to_u8()
-        dst_s8[i + 3u64] = s8[3].to_u8()
+    while i + 8u64 <= n {
+        ds_fast_unpack_z24s8_4(src_be, mut dst_d32f, mut dst_s8, i, mask, s8_mask, denom)
+        ds_fast_unpack_z24s8_4(src_be, mut dst_d32f, mut dst_s8, i + 4u64, mask, s8_mask, denom)
+        i += 8u64
+    }
+    if i + 4u64 <= n {
+        ds_fast_unpack_z24s8_4(src_be, mut dst_d32f, mut dst_s8, i, mask, s8_mask, denom)
         i += 4u64
     }
     while i < n {
@@ -183,14 +201,10 @@ pub fn native_rsx_unpack_d16_be_to_f32(
         )
         let e = std.simd.f32x4.to_array(even)
         let o = std.simd.f32x4.to_array(odd)
-        dst_d32f[i] = e[0]
-        dst_d32f[i + 1u64] = o[0]
-        dst_d32f[i + 2u64] = e[1]
-        dst_d32f[i + 3u64] = o[1]
-        dst_d32f[i + 4u64] = e[2]
-        dst_d32f[i + 5u64] = o[2]
-        dst_d32f[i + 6u64] = e[3]
-        dst_d32f[i + 7u64] = o[3]
+        let packed = std.simd.f32x8.from_array([
+            e[0], o[0], e[1], o[1], e[2], o[2], e[3], o[3],
+        ])
+        std.simd.f32x8.store_slice(packed, mut dst_d32f, i)
         i += 8u64
     }
     if i + 4u64 <= n {
@@ -271,26 +285,33 @@ pub fn native_rsx_clear_rect_u32_simd(
         return -1i32
     }
 
-    let pat = std.simd.u32x4.splat(clear_word)
+    let pat8 = std.simd.u32x8.splat(clear_word)
+    let pat4 = std.simd.u32x4.splat(clear_word)
     let row: u64 = 0u64
+    let row_base = y64 * pitch + x_off
     while row < h64 {
-        let base = (y64 + row) * pitch + x_off
+        let base = row_base
         let off: u64 = 0u64
-        while off + 64u64 <= row_bytes {
-            std.simd.u32x4.store(pat, mut dst, base + off)
-            std.simd.u32x4.store(pat, mut dst, base + off + 16u64)
-            std.simd.u32x4.store(pat, mut dst, base + off + 32u64)
-            std.simd.u32x4.store(pat, mut dst, base + off + 48u64)
-            off += 64u64
+        while off + 128u64 <= row_bytes {
+            std.simd.u32x8.store(pat8, mut dst, base + off)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 32u64)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 64u64)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 96u64)
+            off += 128u64
         }
-        while off + 16u64 <= row_bytes {
-            std.simd.u32x4.store(pat, mut dst, base + off)
+        while off + 32u64 <= row_bytes {
+            std.simd.u32x8.store(pat8, mut dst, base + off)
+            off += 32u64
+        }
+        if off + 16u64 <= row_bytes {
+            std.simd.u32x4.store(pat4, mut dst, base + off)
             off += 16u64
         }
         while off < row_bytes {
             std.bytes.store_u32_le_slice(mut dst, base + off, clear_word)
             off += 4u64
         }
+        row_base += pitch
         row += 1u64
     }
     total_pixels.to_i32()

@@ -101,8 +101,9 @@ pub fn native_rsx_coalesce_draw_index_runs(
     let prev_first = w0 & RSX_DRAW_INDEX_FIRST_MASK
     let prev_count = (w0 >> 24u32) + 1u32
     let i: u64 = 1u64
+    let off: u64 = 4u64
     while i < count {
-        let w = std.bytes.load_u32_be(words_be, i * 4u64)
+        let w = std.bytes.load_u32_be(words_be, off)
         let first = w & RSX_DRAW_INDEX_FIRST_MASK
         let index_count = (w >> 24u32) + 1u32
         if prev_first + prev_count == first {
@@ -112,6 +113,7 @@ pub fn native_rsx_coalesce_draw_index_runs(
             prev_first = first
             prev_count = index_count
         }
+        off += 4u64
         i = i + 1u64
     }
     if run_count > capacity || run_count > 0x7FFFFFFFu64 {
@@ -120,12 +122,12 @@ pub fn native_rsx_coalesce_draw_index_runs(
 
     // Pass 2: emit the validated coalesced runs.
     let out_idx: u64 = 0u64
-    let f0 = std.bytes.load_u32_be(words_be, 0u64)
-    let cur_first = f0 & RSX_DRAW_INDEX_FIRST_MASK
-    let cur_count = (f0 >> 24u32) + 1u32
+    let cur_first = w0 & RSX_DRAW_INDEX_FIRST_MASK
+    let cur_count = (w0 >> 24u32) + 1u32
     let j: u64 = 1u64
+    let off2: u64 = 4u64
     while j < count {
-        let w = std.bytes.load_u32_be(words_be, j * 4u64)
+        let w = std.bytes.load_u32_be(words_be, off2)
         let next_first = w & RSX_DRAW_INDEX_FIRST_MASK
         let next_count = (w >> 24u32) + 1u32
         if cur_first + cur_count == next_first {
@@ -137,6 +139,7 @@ pub fn native_rsx_coalesce_draw_index_runs(
             cur_first = next_first
             cur_count = next_count
         }
+        off2 += 4u64
         j = j + 1u64
     }
     out_runs[out_idx] = cur_first
@@ -151,7 +154,7 @@ pub fn native_rsx_coalesce_draw_index_runs(
 // folded to their low distinguishing bits (see layout above), so the key is
 // stable across backends and requires no lookup tables.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pack_cull_raster_key(
@@ -217,12 +220,24 @@ pub fn native_rsx_diff_state_keys_u64(
     }
 
     // Pass 1: count transitions so output bounds are validated first.
+    let ks = keys[0u64..n]
     let transitions: u64 = 0u64
     let i: u64 = 1u64
+    while i + 4u64 <= n {
+        let eq = std.simd.u64x4.load_slice(ks, i) ==
+            std.simd.u64x4.load_slice(ks, i - 1u64)
+        let eq_mask = std.simd.boolx4.bitmask(eq) & 0xFu32
+        transitions = transitions +
+            (4u32 - std.u32.popcount(eq_mask)).to_u64()
+        i += 4u64
+    }
+    let prev: u64 = ks[i - 1u64]
     while i < n {
-        if keys[i] != keys[i - 1u64] {
+        let cur = ks[i]
+        if cur != prev {
             transitions = transitions + 1u64
         }
+        prev = cur
         i = i + 1u64
     }
     if transitions > capacity || transitions > 0x7FFFFFFFu64 {
@@ -232,11 +247,14 @@ pub fn native_rsx_diff_state_keys_u64(
     // Pass 2: emit the validated boundary indices.
     let out_idx: u64 = 0u64
     let j: u64 = 1u64
+    let prev_j = ks[0]
     while j < n {
-        if keys[j] != keys[j - 1u64] {
+        let cur = ks[j]
+        if cur != prev_j {
             out_boundaries[out_idx] = j.to_u32()
             out_idx = out_idx + 1u64
         }
+        prev_j = cur
         j = j + 1u64
     }
     transitions.to_i32()
@@ -281,10 +299,10 @@ pub fn native_rsx_compute_draw_indirect_args(
         let out_idx = i * record_words
         let first = runs[in_idx]
         let index_count = runs[in_idx + 1u64]
-        out_args[out_idx] = index_count
-        out_args[out_idx + 1u64] = 1u32
-        out_args[out_idx + 2u64] = first
-        out_args[out_idx + 3u64] = base_bits
+        let rec4 = std.simd.u32x4.from_array([
+            index_count, 1u32, first, base_bits,
+        ])
+        std.simd.u32x4.store_slice(rec4, mut out_args, out_idx)
         out_args[out_idx + 4u64] = 0u32
         i = i + 1u64
     }

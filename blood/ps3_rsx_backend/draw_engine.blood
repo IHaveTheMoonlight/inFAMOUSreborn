@@ -9,6 +9,16 @@ namespace ps3_rsx_backend
 //   - ps3recomp/libs/video/rsx_null_backend.c
 // ============================================================================
 
+// Boolean-flag conversion trait keeps public flag arguments type-inferable
+// without exposing raw bool parameter pairs.
+pub trait RsxDrawFlag {
+    fn draw_flag_true(a: Self) -> bool
+}
+
+impl RsxDrawFlag for bool {
+    fn draw_flag_true(a: bool) -> bool { a }
+}
+
 @derive(Copy, Eq)
 pub struct SurfaceEntry {
     pub location: u32 = 0u32
@@ -77,7 +87,7 @@ pub enum DrawCommandKind {
     ClearDepthStencil,
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct DrawRecord {
     pub kind: DrawCommandKind = .DrawArrays
     pub primitive: u32 = RSX_PRIMITIVE_TRIANGLES
@@ -360,7 +370,8 @@ pub fn RsxDrawEngine.set_fifo_position(mut eng: RsxDrawEngine, get_ptr: u32, put
 }
 
 pub fn RsxDrawEngine.note_inline_transfer(mut eng: RsxDrawEngine, _dma: u32, offset: u32, _val: u32) {
-    for i in 0u64..eng.surfaces.len() {
+    let n = eng.surfaces.len()
+    for i in 0u64..n {
         if eng.surfaces[i].valid && eng.surfaces[i].offset == offset {
             eng.inline_transfers_noted = eng.inline_transfers_noted + 1u64
             return
@@ -369,12 +380,13 @@ pub fn RsxDrawEngine.note_inline_transfer(mut eng: RsxDrawEngine, _dma: u32, off
 }
 
 pub fn RsxDrawEngine.note_blit(mut eng: RsxDrawEngine, src_loc: u32, src_off: u32, dst_loc: u32, dst_off: u32) -> bool {
-    let src_live = false
-    for i in 0u64..eng.surfaces.len() {
+    let n = eng.surfaces.len()
+    let src_live = for i in 0u64..n {
         if eng.surfaces[i].valid && eng.surfaces[i].location == src_loc && eng.surfaces[i].offset == src_off {
-            src_live = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if src_live {
         eng.gpu_blits = eng.gpu_blits + 1u64
@@ -426,16 +438,21 @@ pub fn RsxDrawEngine.set_blend_state(
     eng.render_state.eq_a = eq_a
 }
 
-pub fn RsxDrawEngine.set_depth_state(mut eng: RsxDrawEngine, test_enable: bool, write_enable: bool, func: u32) {
-    eng.render_state.depth_test = if test_enable { 1u32 } else { 0u32 }
-    eng.render_state.depth_write = if write_enable { 1u32 } else { 0u32 }
+pub fn RsxDrawEngine.set_depth_state<D: RsxDrawFlag, W: RsxDrawFlag>(
+    mut eng: RsxDrawEngine,
+    test_enable: D,
+    write_enable: W,
+    func: u32,
+) {
+    eng.render_state.depth_test = if test_enable.draw_flag_true() { 1u32 } else { 0u32 }
+    eng.render_state.depth_write = if write_enable.draw_flag_true() { 1u32 } else { 0u32 }
     eng.render_state.depth_func = func
 }
 
-pub fn RsxDrawEngine.set_stencil_state(
+pub fn RsxDrawEngine.set_stencil_state<E: RsxDrawFlag, T: RsxDrawFlag>(
     mut eng: RsxDrawEngine,
-    enable: bool,
-    two_sided: bool,
+    enable: E,
+    two_sided: T,
     func: u32,
     func_mask: u32,
     write_mask: u32,
@@ -443,8 +460,8 @@ pub fn RsxDrawEngine.set_stencil_state(
     zfail: u32,
     zpass: u32,
 ) {
-    eng.render_state.stencil_enable = if enable { 1u32 } else { 0u32 }
-    eng.render_state.stencil_two_sided = if two_sided { 1u32 } else { 0u32 }
+    eng.render_state.stencil_enable = if enable.draw_flag_true() { 1u32 } else { 0u32 }
+    eng.render_state.stencil_two_sided = if two_sided.draw_flag_true() { 1u32 } else { 0u32 }
     eng.render_state.s_func = func
     eng.render_state.s_func_mask = func_mask & 0xFFu32
     eng.render_state.s_write_mask = write_mask & 0xFFu32
@@ -500,8 +517,9 @@ pub fn RsxDrawEngine.surface_get(
     let h = if want_h == 0u32 { eng.height } else { want_h }
     let (pw, ph) = rsx_particle_size(w, h, eng.config.particle_res_scale, eng.width, eng.height)
 
-    let found_idx: u64 = eng.surfaces.len()
-    for i in 0u64..eng.surfaces.len() {
+    let surf_len = eng.surfaces.len()
+    let found_idx: u64 = surf_len
+    for i in 0u64..surf_len {
         let s = eng.surfaces[i]
         if s.valid && s.location == location && s.offset == offset {
             if s.width == pw && s.height == ph && s.fmt == want_fmt {
@@ -514,7 +532,7 @@ pub fn RsxDrawEngine.surface_get(
 
     // Reject implausible surface declarations (rsx_draw_engine.c ENG_MAX_SURFACE_DIM)
     if pw > ENG_MAX_SURFACE_DIM || ph > ENG_MAX_SURFACE_DIM {
-        if found_idx < eng.surfaces.len() {
+        if found_idx < surf_len {
             return eng.surfaces[found_idx].handle
         }
         return ENG_INVALID
@@ -531,7 +549,7 @@ pub fn RsxDrawEngine.surface_get(
         cwritten: false,
         valid: true,
     }
-    if found_idx < eng.surfaces.len() {
+    if found_idx < surf_len {
         eng.surfaces[found_idx] = entry
         return handle
     }
@@ -549,8 +567,9 @@ pub fn RsxDrawEngine.zdepth_get(mut eng: RsxDrawEngine, location: u32, offset: u
         return ENG_INVALID
     }
 
-    let found_idx: u64 = eng.zdepths.len()
-    for i in 0u64..eng.zdepths.len() {
+    let z_len = eng.zdepths.len()
+    let found_idx: u64 = z_len
+    for i in 0u64..z_len {
         let z = eng.zdepths[i]
         if z.valid && z.location == location && z.offset == offset {
             if z.width >= want_w && z.height >= want_h {
@@ -574,7 +593,7 @@ pub fn RsxDrawEngine.zdepth_get(mut eng: RsxDrawEngine, location: u32, offset: u
         snapshot_valid: false,
         valid: true,
     }
-    if found_idx < eng.zdepths.len() {
+    if found_idx < z_len {
         let old = eng.zdepths[found_idx]
         let gw = if want_w > old.width { want_w } else { old.width }
         let gh = if want_h > old.height { want_h } else { old.height }
@@ -589,13 +608,14 @@ pub fn RsxDrawEngine.zdepth_get(mut eng: RsxDrawEngine, location: u32, offset: u
 }
 
 pub fn RsxDrawEngine.zdepth_mark_write(mut eng: RsxDrawEngine, depth_handle: u32) {
+    let z_len = eng.zdepths.len()
     let hi = eng.last_zdepth_idx
-    if hi < eng.zdepths.len() && eng.zdepths[hi].handle == depth_handle {
+    if hi < z_len && eng.zdepths[hi].handle == depth_handle {
         eng.zdepths[hi].had_write = true
         eng.zdepths[hi].snapshot_valid = false
         return
     }
-    for i in 0u64..eng.zdepths.len() {
+    for i in 0u64..z_len {
         if eng.zdepths[i].handle == depth_handle {
             eng.last_zdepth_idx = i
             eng.zdepths[i].had_write = true
@@ -607,8 +627,9 @@ pub fn RsxDrawEngine.zdepth_mark_write(mut eng: RsxDrawEngine, depth_handle: u32
 
 // Depth target can only be snapshotted as a texture after a depth-writing draw
 pub fn RsxDrawEngine.zdepth_snapshot(mut eng: RsxDrawEngine, depth_handle: u32) -> u32 {
+    let z_len = eng.zdepths.len()
     let hi = eng.last_zdepth_idx
-    if hi < eng.zdepths.len() && eng.zdepths[hi].handle == depth_handle {
+    if hi < z_len && eng.zdepths[hi].handle == depth_handle {
         if !eng.zdepths[hi].had_write {
             return 0u32
         }
@@ -620,7 +641,7 @@ pub fn RsxDrawEngine.zdepth_snapshot(mut eng: RsxDrawEngine, depth_handle: u32) 
         eng.zdepths[hi].snapshot_valid = true
         return snap
     }
-    for i in 0u64..eng.zdepths.len() {
+    for i in 0u64..z_len {
         if eng.zdepths[i].handle == depth_handle {
             eng.last_zdepth_idx = i
             if !eng.zdepths[i].had_write {
@@ -712,9 +733,10 @@ pub fn RsxDrawEngine.texture_get_or_upload(
     }
 
     let tk = tex_cache_key_hash(location, offset, format, width, height, pitch, remap, cubemap)
+    let tex_len = eng.textures.len()
     if eng.tex_index_map.get_view(tk) is .Some(idx_v) {
         let i = idx_v
-        if i < eng.textures.len() {
+        if i < tex_len {
             let e = eng.textures[i]
             if tex_entry_matches(e, location, offset, format, width, height, pitch, remap, cubemap) {
                 if e.last_hash_frame != eng.frame_no {
@@ -735,7 +757,7 @@ pub fn RsxDrawEngine.texture_get_or_upload(
     }
 
     // Fallback scan preserves exact behavior on hash collision or post-eviction lookup
-    for i in 0u64..eng.textures.len() {
+    for i in 0u64..tex_len {
         let e = eng.textures[i]
         if tex_entry_matches(e, location, offset, format, width, height, pitch, remap, cubemap) {
             if e.last_hash_frame != eng.frame_no {
@@ -772,15 +794,15 @@ pub fn RsxDrawEngine.texture_get_or_upload(
         last_use_serial: eng.texture_use_serial,
         uploads: 1u32,
     }
-    if eng.textures.len() < RSX_DRAW_ENGINE_TEXTURE_CACHE {
-        let idx = eng.textures.len()
+    if tex_len < RSX_DRAW_ENGINE_TEXTURE_CACHE {
+        let idx = tex_len
         eng.textures.push(entry)
         eng.tex_index_map.insert(tk, idx)
     } else {
         // Evict least recently used entry
         let victim: u64 = 0u64
         let best_serial = eng.textures[0].last_use_serial
-        for i in 1u64..eng.textures.len() {
+        for i in 1u64..tex_len {
             if eng.textures[i].last_use_serial < best_serial {
                 best_serial = eng.textures[i].last_use_serial
                 victim = i
@@ -1026,15 +1048,15 @@ pub fn RsxDrawEngine.frame_split_check(mut eng: RsxDrawEngine) -> bool {
 
 // ---- Command recording API ------------------------------------------------
 
-pub fn RsxDrawEngine.record_draw(
+pub fn RsxDrawEngine.record_draw<I: RsxDrawFlag, G: RsxDrawFlag>(
     mut eng: RsxDrawEngine,
     primitive: u32,
     first: u32,
     count: u32,
-    indexed: bool,
+    indexed: I,
     vp_hash: u64,
     fp_hash: u64,
-    is_guest_program: bool,
+    is_guest_program: G,
 ) -> bool {
     if eng.config.movie_mode { return false }
     let _ = eng.frame_split_check()
@@ -1042,6 +1064,8 @@ pub fn RsxDrawEngine.record_draw(
     if !eng.config.frame_split_enabled && eng.active_records.len().to_u32() >= cap {
         return false
     }
+    let indexed_b = indexed.draw_flag_true()
+    let guest_b = is_guest_program.draw_flag_true()
 
     let pso_key = PsoKey {
         vp_hash,
@@ -1063,7 +1087,7 @@ pub fn RsxDrawEngine.record_draw(
         pso_key_hash = eng.last_pso_key_hash
     } else {
         pso_key_hash = pso_key.hash_key()
-        pso_handle = get_or_create_pso_hashed(mut eng, pso_key_hash, !is_guest_program)
+        pso_handle = get_or_create_pso_hashed(mut eng, pso_key_hash, !guest_b)
         if pso_handle != 0u32 {
             eng.last_pso_valid = true
             eng.last_pso_key = pso_key
@@ -1079,23 +1103,23 @@ pub fn RsxDrawEngine.record_draw(
     if eng.render_state.depth_test != 0u32 && eng.render_state.depth_write != 0u32 && eng.current_depth != 0u32 {
         eng.zdepth_mark_write(eng.current_depth)
     }
-    if is_guest_program {
+    if guest_b {
         eng.guest_draws = eng.guest_draws + 1u32
     }
 
     let slot_idx = eng.active_records.len().to_u32()
     let rec = DrawRecord {
-        kind: if indexed { .DrawIndexed } else { .DrawArrays },
+        kind: if indexed_b { .DrawIndexed } else { .DrawArrays },
         primitive,
         first,
         count,
-        vertex_count: if indexed { 0u32 } else { count },
-        index_count: if indexed { count } else { 0u32 },
+        vertex_count: if indexed_b { 0u32 } else { count },
+        index_count: if indexed_b { count } else { 0u32 },
         pso_handle,
         pso_key: pso_key_hash,
         is_clear: false,
         is_display,
-        is_guest_program,
+        is_guest_program: guest_b,
         rt_location: eng.current_rt_loc,
         rt_offset: eng.current_rt_off,
         rt_count: eng.current_rt_count,
@@ -1193,22 +1217,32 @@ pub fn RsxDrawEngine.debug_color(eng: RsxDrawEngine) -> u32 {
 
 pub fn RsxDrawEngine.total_completed_records(eng: RsxDrawEngine) -> u64 {
     let total: u64 = 0u64
-    for i in 0u64..eng.completed_batches.len() {
+    let n = eng.completed_batches.len()
+    for i in 0u64..n {
         total = total + eng.completed_batches[i].draw_count.to_u64()
     }
     total
 }
 
 /// Counts exact adjacent transitions across a 64-bit key stream (PSO or SRV keys)
-/// starting from `init_prev`. Uses branchless reduction so LLVM auto-vectorizes
-/// to 256-bit AVX2 `vpcmpeqq` + `vpaddq` with zero loop-carried branches.
+/// starting from `init_prev` using u64x4 compares with scalar tail.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn count_u64_key_transitions(keys: [u64], init_prev: u64) -> u64 {
     let n = keys.len()
     if n == 0u64 { return 0u64 }
     let eq: u64 = if keys[0] == init_prev { 1u64 } else { 0u64 }
-    for i in 1u64..n {
-        eq = eq + (if keys[i] == keys[i - 1u64] { 1u64 } else { 0u64 })
+    let i: u64 = 1u64
+    while i + 4u64 <= n {
+        let cmp = std.simd.u64x4.load_slice(keys, i) ==
+            std.simd.u64x4.load_slice(keys, i - 1u64)
+        let mask = std.simd.boolx4.bitmask(cmp) & 0xFu32
+        eq = eq + std.u32.popcount(mask).to_u64()
+        i += 4u64
+    }
+    while i < n {
+        if keys[i] == keys[i - 1u64] { eq = eq + 1u64 }
+        i += 1u64
     }
     n - eq
 }
@@ -1218,6 +1252,7 @@ pub fn count_u64_key_transitions(keys: [u64], init_prev: u64) -> u64 {
 /// with branchless `wrapping_sub` lane accumulation and 64-draw unrolling
 /// (zero `vmovmskps` / `popcnt` stalls in the hot loop).
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn count_split_key_transitions_simd(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
     let n = lo.len()
     if n == 0u64 || hi.len() < n { return 0u64 }
@@ -1280,6 +1315,7 @@ pub fn count_split_key_transitions_simd(lo: [u32], hi: [u32], init_prev: u64) ->
 /// 256-bit AVX2 `std.simd.u32x8` equality + `select` + `wrapping_add` with low
 /// register pressure (zero YMM stack spills on Zen 2).
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn count_split_key_transitions_avx2(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
     let n = lo.len()
     if n == 0u64 || hi.len() < n { return 0u64 }

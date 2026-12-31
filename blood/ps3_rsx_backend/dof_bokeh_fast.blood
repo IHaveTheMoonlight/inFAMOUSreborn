@@ -58,6 +58,18 @@ priv fn dof_k_depth_weight(c0: f32, cs: f32) -> f32 {
     }
 }
 
+// Vector clamp matching std.f32.clamp: NaN / signed-zero ties pass through.
+@inline(always)
+@overflow(wrap)
+priv fn dof_k_clamp_v(
+    v: simd<f32, 4>,
+    lo: simd<f32, 4>,
+    hi: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let a = std.simd.f32x4.select(v < lo, lo, v)
+    std.simd.f32x4.select(v > hi, hi, a)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: linear-depth circle-of-confusion batch generation.
 //
@@ -101,10 +113,43 @@ pub fn native_rsx_dof_coc_batch(
         return -1i32
     }
 
+    let zero = std.simd.f32x4.splat(0.0f32)
     let i: u64 = 0u64
+    if max_coc_px == 0.0f32 {
+        while i + 4u64 <= n {
+            std.simd.f32x4.store_slice(zero, mut out_coc, i)
+            i += 4u64
+        }
+        while i < n {
+            out_coc[i] = 0.0f32
+            i += 1u64
+        }
+        return count.to_i32()
+    }
+
+    let focus_v = std.simd.f32x4.splat(focus_dist)
+    let range_v = std.simd.f32x4.splat(focus_range)
+    let max_v = std.simd.f32x4.splat(max_coc_px)
+    let neg_max_v = std.simd.f32x4.splat(-max_coc_px)
+    while i + 4u64 <= n {
+        let d = std.simd.f32x4.load_slice(lin_depth, i)
+        let ds = std.simd.f32x4.select(d != d, zero, d)
+        let dpos = std.simd.f32x4.select(ds <= zero, zero, ds)
+        let raw = std.simd.f32x4.mul(
+            std.simd.f32x4.div(
+                std.simd.f32x4.sub(dpos, focus_v),
+                range_v,
+            ),
+            max_v,
+        )
+        let clamped = dof_k_clamp_v(raw, neg_max_v, max_v)
+        let out = std.simd.f32x4.select(dpos > zero, clamped, zero)
+        std.simd.f32x4.store_slice(out, mut out_coc, i)
+        i += 4u64
+    }
     while i < n {
         let d = lin_depth[i]
-        if std.f32.is_nan(d) || d <= 0.0f32 || max_coc_px == 0.0f32 {
+        if std.f32.is_nan(d) || d <= 0.0f32 {
             out_coc[i] = 0.0f32
         } else {
             let raw = ((d - focus_dist) / focus_range) * max_coc_px
@@ -159,25 +204,21 @@ pub fn native_rsx_dof_bokeh_gather_row(
     }
 
     let max_x = width.to_i64() - 1i64
+    let zero4 = std.simd.f32x4.splat(0.0f32)
     let x: u64 = 0u64
     while x < w {
         let out_off = x * 4u64
         let c0 = dof_k_sanitize_coc(coc[x])
         let r = dof_k_coc_radius(c0, max_radius)
         if r == 0u32 {
-            dst_rgba[out_off] = src_rgba[out_off]
-            dst_rgba[out_off + 1u64] = src_rgba[out_off + 1u64]
-            dst_rgba[out_off + 2u64] = src_rgba[out_off + 2u64]
-            dst_rgba[out_off + 3u64] = src_rgba[out_off + 3u64]
+            let px = std.simd.f32x4.load_slice(src_rgba, out_off)
+            std.simd.f32x4.store_slice(px, mut dst_rgba, out_off)
         } else {
             let ri = r.to_i64()
             let r_f = r.to_f32()
             let denom = r_f + 1.0f32
             let xi = x.to_i64()
-            let sum_r: f32 = 0.0f32
-            let sum_g: f32 = 0.0f32
-            let sum_b: f32 = 0.0f32
-            let sum_a: f32 = 0.0f32
+            let sum4 = zero4
             let sum_w: f32 = 0.0f32
             let dx: i64 = -ri
             while dx <= ri {
@@ -200,18 +241,23 @@ pub fn native_rsx_dof_bokeh_gather_row(
                     dw * tent
                 }
                 let src_off = sx * 4u64
-                sum_r += src_rgba[src_off] * weight
-                sum_g += src_rgba[src_off + 1u64] * weight
-                sum_b += src_rgba[src_off + 2u64] * weight
-                sum_a += src_rgba[src_off + 3u64] * weight
+                let spx = std.simd.f32x4.load_slice(src_rgba, src_off)
+                sum4 = std.simd.f32x4.add(
+                    sum4,
+                    std.simd.f32x4.mul(
+                        spx,
+                        std.simd.f32x4.splat(weight),
+                    ),
+                )
                 sum_w += weight
                 dx += 1i64
             }
             let inv_w = 1.0f32 / sum_w
-            dst_rgba[out_off] = sum_r * inv_w
-            dst_rgba[out_off + 1u64] = sum_g * inv_w
-            dst_rgba[out_off + 2u64] = sum_b * inv_w
-            dst_rgba[out_off + 3u64] = sum_a * inv_w
+            let out4 = std.simd.f32x4.mul(
+                sum4,
+                std.simd.f32x4.splat(inv_w),
+            )
+            std.simd.f32x4.store_slice(out4, mut dst_rgba, out_off)
         }
         x += 1u64
     }
@@ -260,7 +306,43 @@ pub fn native_rsx_dof_composite_near_far_batch(
         return -1i32
     }
 
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let max_v = std.simd.f32x4.splat(max_coc_px)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let cr = std.simd.f32x4.load_slice(coc, i)
+        let c = std.simd.f32x4.select(cr != cr, zero, cr)
+        let q = std.simd.f32x4.div(c, max_v)
+        let far_v = dof_k_clamp_v(q, zero, one)
+        let near_v = dof_k_clamp_v(std.simd.f32x4.neg(q), zero, one)
+        let fw = std.simd.f32x4.to_array(far_v)
+        let nw = std.simd.f32x4.to_array(near_v)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let base = (i + k) * 3u64
+            let far_w = fw[k]
+            let near_w = nw[k]
+            let r0 = std.f32.lerp(
+                sharp_rgb[base], far_rgb[base], far_w,
+            )
+            let g0 = std.f32.lerp(
+                sharp_rgb[base + 1u64], far_rgb[base + 1u64], far_w,
+            )
+            let b0 = std.f32.lerp(
+                sharp_rgb[base + 2u64], far_rgb[base + 2u64], far_w,
+            )
+            out_rgb[base] = std.f32.lerp(r0, near_rgb[base], near_w)
+            out_rgb[base + 1u64] = std.f32.lerp(
+                g0, near_rgb[base + 1u64], near_w,
+            )
+            out_rgb[base + 2u64] = std.f32.lerp(
+                b0, near_rgb[base + 2u64], near_w,
+            )
+            k += 1u64
+        }
+        i += 4u64
+    }
     while i < n {
         let c = dof_k_sanitize_coc(coc[i])
         let far_w = std.f32.clamp(c / max_coc_px, 0.0f32, 1.0f32)

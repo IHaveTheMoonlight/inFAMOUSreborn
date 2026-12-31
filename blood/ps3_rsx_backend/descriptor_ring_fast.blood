@@ -113,15 +113,16 @@ pub fn native_rsx_cbv_slot_dedup_lru8(
     valid_mask: u32,
     key_hash: u64,
 ) -> i32 {
-    let mask = valid_mask & 0xFFu32
     let len = hashes_8.len()
     let avail = if len < 8u64 { len } else { 8u64 }
+    let hs = hashes_8[0u64..avail]
+    let mask = valid_mask & 0xFFu32
     let i: u64 = 0u64
     while i < avail {
-        let bit = 1u32 << i.to_u32()
-        if (mask & bit) != 0u32 && hashes_8[i] == key_hash {
+        if (mask & 1u32) != 0u32 && hs[i] == key_hash {
             return i.to_i32()
         }
+        mask = mask >> 1u32
         i += 1u64
     }
     -1i32
@@ -135,7 +136,7 @@ pub fn native_rsx_cbv_slot_dedup_lru8(
 // sampler states therefore always produce the same key across D3D12, Vulkan,
 // Metal and software backends.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pack_sampler_key_u64(
@@ -188,13 +189,15 @@ priv fn desc_rg_next_span(
     prev_limit: u64,
     has_prev: bool,
 ) -> (bool, u64, u64) {
+    let offs = offsets[0u64..count]
+    let szs = sizes[0u64..count]
     let found = false
     let min_start: u64 = 0u64
     let min_end: u64 = 0u64
     let i: u64 = 0u64
     while i < count {
-        let s = offsets[i].to_u64()
-        let e = s + sizes[i].to_u64()
+        let s = offs[i].to_u64()
+        let e = s + szs[i].to_u64()
         let eligible = if has_prev { s > prev_limit } else { true }
         if eligible {
             if !found || s < min_start {
@@ -212,15 +215,17 @@ priv fn desc_rg_next_span(
     }
 
     let comp_end = min_end
+    let limit = comp_end + gap_tol
     let changed = true
     while changed {
         changed = false
         let j: u64 = 0u64
         while j < count {
-            let s = offsets[j].to_u64()
-            let e = s + sizes[j].to_u64()
-            if s <= comp_end + gap_tol && e > comp_end {
+            let s = offs[j].to_u64()
+            let e = s + szs[j].to_u64()
+            if s <= limit && e > comp_end {
                 comp_end = e
+                limit = e + gap_tol
                 changed = true
             }
             j += 1u64

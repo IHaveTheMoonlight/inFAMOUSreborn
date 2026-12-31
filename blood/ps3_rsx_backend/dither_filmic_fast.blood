@@ -47,7 +47,7 @@ priv fn dth_bayer2(by: u32, bx: u32) -> u32 {
 // and returned as (M4[y & 3][x & 3] + 0.5) / 16.0. All 16 values lie strictly
 // inside (0.0, 1.0), are equally spaced, and have mean 0.5.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bayer4x4_threshold(x: u32, y: u32) -> f32 {
@@ -134,6 +134,28 @@ priv fn dth_sanitize_ldr(v: f32) -> f32 {
     v
 }
 
+// Vector [0, 1] clamp matching dth_clamp01/dth_sanitize_ldr bit-for-bit.
+@inline(always)
+@overflow(wrap)
+priv fn dth_clamp01_v(v: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let a = std.simd.f32x4.select(v != v, zero, v)
+    let b = std.simd.f32x4.select(a <= zero, zero, a)
+    std.simd.f32x4.select(b >= one, one, b)
+}
+
+// Vector HDR sanitize matching dth_sanitize_hdr.
+@inline(always)
+@overflow(wrap)
+priv fn dth_sanitize_hdr_v(v: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let max_hdr = std.simd.f32x4.splat(1.0e30f32)
+    let a = std.simd.f32x4.select(v != v, zero, v)
+    let b = std.simd.f32x4.select(a <= zero, zero, a)
+    std.simd.f32x4.select(b > max_hdr, max_hdr, b)
+}
+
 // ----------------------------------------------------------------------------
 // Extended Reinhard luminance-preserving tonemapping over RGB triples.
 //
@@ -172,6 +194,73 @@ pub fn native_rsx_reinhard_luma_tonemap_batch(
 
     let wp2 = white_point * white_point
     let i: u64 = 0u64
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let wp2_v = std.simd.f32x4.splat(wp2)
+    let eps_v = std.simd.f32x4.splat(1.0e-6f32)
+    let lr_v = std.simd.f32x4.splat(0.2126f32)
+    let lg_v = std.simd.f32x4.splat(0.7152f32)
+    let lb_v = std.simd.f32x4.splat(0.0722f32)
+    while i + 4u64 <= n {
+        let base = i * 3u64
+        let r = dth_sanitize_hdr_v(std.simd.f32x4.from_array([
+            hdr_rgb[base],
+            hdr_rgb[base + 3u64],
+            hdr_rgb[base + 6u64],
+            hdr_rgb[base + 9u64],
+        ]))
+        let g = dth_sanitize_hdr_v(std.simd.f32x4.from_array([
+            hdr_rgb[base + 1u64],
+            hdr_rgb[base + 4u64],
+            hdr_rgb[base + 7u64],
+            hdr_rgb[base + 10u64],
+        ]))
+        let b = dth_sanitize_hdr_v(std.simd.f32x4.from_array([
+            hdr_rgb[base + 2u64],
+            hdr_rgb[base + 5u64],
+            hdr_rgb[base + 8u64],
+            hdr_rgb[base + 11u64],
+        ]))
+        let l_raw = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(lr_v, r),
+                std.simd.f32x4.mul(lg_v, g),
+            ),
+            std.simd.f32x4.mul(lb_v, b),
+        )
+        let l = std.simd.f32x4.select(l_raw > zero, l_raw, zero)
+        let l_out = std.simd.f32x4.div(
+            std.simd.f32x4.mul(
+                l,
+                std.simd.f32x4.add(
+                    one,
+                    std.simd.f32x4.div(l, wp2_v),
+                ),
+            ),
+            std.simd.f32x4.add(one, l),
+        )
+        let denom_l = std.simd.f32x4.select(l > eps_v, l, eps_v)
+        let scale = std.simd.f32x4.div(l_out, denom_l)
+        let out_r = dth_clamp01_v(std.simd.f32x4.mul(r, scale))
+        let out_g = dth_clamp01_v(std.simd.f32x4.mul(g, scale))
+        let out_b = dth_clamp01_v(std.simd.f32x4.mul(b, scale))
+        let ra = std.simd.f32x4.to_array(out_r)
+        let ga = std.simd.f32x4.to_array(out_g)
+        let ba = std.simd.f32x4.to_array(out_b)
+        ldr_rgb[base] = ra[0]
+        ldr_rgb[base + 3u64] = ra[1]
+        ldr_rgb[base + 6u64] = ra[2]
+        ldr_rgb[base + 9u64] = ra[3]
+        ldr_rgb[base + 1u64] = ga[0]
+        ldr_rgb[base + 4u64] = ga[1]
+        ldr_rgb[base + 7u64] = ga[2]
+        ldr_rgb[base + 10u64] = ga[3]
+        ldr_rgb[base + 2u64] = ba[0]
+        ldr_rgb[base + 5u64] = ba[1]
+        ldr_rgb[base + 8u64] = ba[2]
+        ldr_rgb[base + 11u64] = ba[3]
+        i += 4u64
+    }
     while i < n {
         let base = i * 3u64
         let r = dth_sanitize_hdr(hdr_rgb[base])
@@ -223,6 +312,134 @@ priv fn dth_quantize_channel(v: f32, dither: f32) -> u8 {
     std.f32.to_u32_sat(scaled).to_u8()
 }
 
+// Quantize four dithered channels at once into 0..255 integers.
+@inline(always)
+@overflow(wrap)
+priv fn dth_quantize4_ch(
+    v: simd<f32, 4>,
+    dither: simd<f32, 4>,
+) -> simd<u32, 4> {
+    let x = std.simd.f32x4.add(dth_clamp01_v(v), dither)
+    let xc = dth_clamp01_v(x)
+    let scaled = std.simd.f32x4.clamp(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(xc, std.simd.f32x4.splat(255.0f32)),
+            std.simd.f32x4.splat(0.5f32),
+        ),
+        0.0f32,
+        255.0f32,
+    )
+    std.simd.f32x4.to_u32(scaled)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dth_bayer_dither4(x: u32, y: u32) -> simd<f32, 4> {
+    let noises = std.simd.f32x4.from_array([
+        native_rsx_bayer4x4_threshold(x, y),
+        native_rsx_bayer4x4_threshold(x + 1u32, y),
+        native_rsx_bayer4x4_threshold(x + 2u32, y),
+        native_rsx_bayer4x4_threshold(x + 3u32, y),
+    ])
+    std.simd.f32x4.div(
+        std.simd.f32x4.sub(noises, std.simd.f32x4.splat(0.5f32)),
+        std.simd.f32x4.splat(255.0f32),
+    )
+}
+
+// Non-negative finite fractional part matching dth_fract. For v >= 2^23 every
+// f32 is integral, so the fractional part is exactly 0.
+@inline(always)
+@overflow(wrap)
+priv fn dth_fract_unit_v(v: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let big = std.simd.f32x4.splat(8388608.0f32)
+    let safe = std.simd.f32x4.select(v >= big, zero, v)
+    let ti = std.simd.f32x4.to_i32(safe)
+    std.simd.f32x4.sub(safe, std.simd.i32x4.to_f32(ti))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dth_ign_dither4(x: u32, y: u32, frame_idx: u32) -> simd<f32, 4> {
+    let frame_f = std.simd.f32x4.splat(frame_idx.to_f32())
+    let xv = std.simd.u32x4.to_f32(std.simd.u32x4.from_array([
+        x, x + 1u32, x + 2u32, x + 3u32,
+    ]))
+    let yv = std.simd.f32x4.splat(y.to_f32())
+    let fx = std.simd.f32x4.add(
+        xv,
+        std.simd.f32x4.mul(
+            std.simd.f32x4.splat(0.7548776662466927f32),
+            frame_f,
+        ),
+    )
+    let fy = std.simd.f32x4.add(
+        yv,
+        std.simd.f32x4.mul(
+            std.simd.f32x4.splat(0.5698402909980532f32),
+            frame_f,
+        ),
+    )
+    let inner = dth_fract_unit_v(std.simd.f32x4.add(
+        std.simd.f32x4.mul(
+            std.simd.f32x4.splat(0.06711056f32),
+            fx,
+        ),
+        std.simd.f32x4.mul(
+            std.simd.f32x4.splat(0.00583715f32),
+            fy,
+        ),
+    ))
+    let noise = dth_fract_unit_v(std.simd.f32x4.mul(
+        std.simd.f32x4.splat(52.9829189f32),
+        inner,
+    ))
+    std.simd.f32x4.div(
+        std.simd.f32x4.sub(noise, std.simd.f32x4.splat(0.5f32)),
+        std.simd.f32x4.splat(255.0f32),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dth_quantize_store4(
+    src_rgb32f: [f32],
+    mut dst_rgba8: [u8],
+    so: u64,
+    doff: u64,
+    dither: simd<f32, 4>,
+) {
+    let r = std.simd.f32x4.from_array([
+        src_rgb32f[so],
+        src_rgb32f[so + 3u64],
+        src_rgb32f[so + 6u64],
+        src_rgb32f[so + 9u64],
+    ])
+    let g = std.simd.f32x4.from_array([
+        src_rgb32f[so + 1u64],
+        src_rgb32f[so + 4u64],
+        src_rgb32f[so + 7u64],
+        src_rgb32f[so + 10u64],
+    ])
+    let b = std.simd.f32x4.from_array([
+        src_rgb32f[so + 2u64],
+        src_rgb32f[so + 5u64],
+        src_rgb32f[so + 8u64],
+        src_rgb32f[so + 11u64],
+    ])
+    let rq = std.simd.u32x4.to_array(dth_quantize4_ch(r, dither))
+    let gq = std.simd.u32x4.to_array(dth_quantize4_ch(g, dither))
+    let bq = std.simd.u32x4.to_array(dth_quantize4_ch(b, dither))
+    let px = std.simd.u8x16.from_array([
+        rq[0].to_u8(), gq[0].to_u8(), bq[0].to_u8(), 255u8,
+        rq[1].to_u8(), gq[1].to_u8(), bq[1].to_u8(), 255u8,
+        rq[2].to_u8(), gq[2].to_u8(), bq[2].to_u8(), 255u8,
+        rq[3].to_u8(), gq[3].to_u8(), bq[3].to_u8(), 255u8,
+    ])
+    std.simd.u8x16.store(px, mut dst_rgba8, doff)
+}
+
 // ----------------------------------------------------------------------------
 // Dithered RGB32F -> RGBA8 quantizer with alpha fixed at 255.
 //
@@ -267,26 +484,62 @@ pub fn native_rsx_quantize_dither_rgba8_2d(
         return -1i32
     }
 
+    let full_w = w - (w & 3u64)
     let y: u64 = 0u64
-    while y < h {
-        let x: u64 = 0u64
-        while x < w {
-            let p = y * w + x
-            let so = p * 3u64
-            let doff = p * 4u64
-            let noise = if use_ign == 0u32 {
-                native_rsx_bayer4x4_threshold(x.to_u32(), y.to_u32())
-            } else {
-                native_rsx_ign_noise_2d(x.to_u32(), y.to_u32(), frame_idx)
+    if use_ign == 0u32 {
+        while y < h {
+            let y32 = y.to_u32()
+            let row_p = y * w
+            let so = row_p * 3u64
+            let doff = row_p * 4u64
+            let x: u64 = 0u64
+            while x < full_w {
+                let dither = dth_bayer_dither4(x.to_u32(), y32)
+                dth_quantize_store4(src_rgb32f, mut dst_rgba8, so, doff, dither)
+                so += 12u64
+                doff += 16u64
+                x += 4u64
             }
-            let dither = (noise - 0.5f32) / 255.0f32
-            dst_rgba8[doff] = dth_quantize_channel(src_rgb32f[so], dither)
-            dst_rgba8[doff + 1u64] = dth_quantize_channel(src_rgb32f[so + 1u64], dither)
-            dst_rgba8[doff + 2u64] = dth_quantize_channel(src_rgb32f[so + 2u64], dither)
-            dst_rgba8[doff + 3u64] = 255u8
-            x += 1u64
+            while x < w {
+                let noise = native_rsx_bayer4x4_threshold(x.to_u32(), y32)
+                let dither = (noise - 0.5f32) / 255.0f32
+                dst_rgba8[doff] = dth_quantize_channel(src_rgb32f[so], dither)
+                dst_rgba8[doff + 1u64] = dth_quantize_channel(src_rgb32f[so + 1u64], dither)
+                dst_rgba8[doff + 2u64] = dth_quantize_channel(src_rgb32f[so + 2u64], dither)
+                dst_rgba8[doff + 3u64] = 255u8
+                so += 3u64
+                doff += 4u64
+                x += 1u64
+            }
+            y += 1u64
         }
-        y += 1u64
+    } else {
+        while y < h {
+            let y32 = y.to_u32()
+            let row_p = y * w
+            let so = row_p * 3u64
+            let doff = row_p * 4u64
+            let x: u64 = 0u64
+            while x < full_w {
+                let dither = dth_ign_dither4(x.to_u32(), y32, frame_idx)
+                dth_quantize_store4(src_rgb32f, mut dst_rgba8, so, doff, dither)
+                so += 12u64
+                doff += 16u64
+                x += 4u64
+            }
+            while x < w {
+                let noise = native_rsx_ign_noise_2d(x.to_u32(), y32, frame_idx)
+                let dither = (noise - 0.5f32) / 255.0f32
+                dst_rgba8[doff] = dth_quantize_channel(src_rgb32f[so], dither)
+                dst_rgba8[doff + 1u64] = dth_quantize_channel(src_rgb32f[so + 1u64], dither)
+                dst_rgba8[doff + 2u64] = dth_quantize_channel(src_rgb32f[so + 2u64], dither)
+                dst_rgba8[doff + 3u64] = 255u8
+                so += 3u64
+                doff += 4u64
+                x += 1u64
+            }
+            y += 1u64
+        }
     }
     pixels.to_i32()
 }

@@ -40,15 +40,22 @@
 
 namespace {
 
+/* Length of `s` capped at `limit`: a long compiler diagnostic is truncated to
+ * the caller's log buffer anyway, so there is no need to walk past its end. */
+size_t bounded_len(const char* s, size_t limit)
+{
+    const char* end = (const char*)memchr(s, '\0', limit);
+    return end ? (size_t)(end - s) : limit;
+}
+
 void put_log(char* log, u32 log_size, const char* what, const char* detail)
 {
     if (!log || log_size == 0) return;
     const size_t cap = (size_t)log_size - 1u;
     size_t pos = 0;
     if (what) {
-        size_t n = strlen(what);
-        if (n > cap) n = cap;
-        memcpy(log, what, n);
+        const size_t n = bounded_len(what, cap);
+        if (n) memcpy(log, what, n);
         pos = n;
     }
     if (what && detail && *detail) {
@@ -56,8 +63,7 @@ void put_log(char* log, u32 log_size, const char* what, const char* detail)
         if (pos < cap) log[pos++] = ' ';
     }
     if (detail) {
-        size_t n = strlen(detail);
-        if (n > cap - pos) n = cap - pos;
+        const size_t n = bounded_len(detail, cap - pos);
         if (n) memcpy(log + pos, detail, n);
         pos += n;
     }
@@ -79,6 +85,9 @@ bool hlsl_to_spirv(const char* hlsl, EShLanguage lang, std::vector<unsigned int>
                    char* log, u32 log_size)
 {
     const EShMessages msgs = (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl);
+    /* The built-in resource table is immutable and process-global; fetch it
+     * once rather than through the API on every shader parse. */
+    static const TBuiltInResource* const resources = GetDefaultResources();
 
     glslang::TShader shader(lang);
     const char* strings[1] = { hlsl };
@@ -89,7 +98,7 @@ bool hlsl_to_spirv(const char* hlsl, EShLanguage lang, std::vector<unsigned int>
     shader.setEntryPoint("main");
     shader.setAutoMapBindings(true);
     shader.setAutoMapLocations(true);
-    if (!shader.parse(GetDefaultResources(), 100, false, msgs)) {
+    if (!shader.parse(resources, 100, false, msgs)) {
         put_log(log, log_size, "HLSL parse", shader.getInfoLog());
         return false;
     }

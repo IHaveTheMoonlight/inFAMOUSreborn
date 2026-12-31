@@ -250,6 +250,13 @@ static MtlVpEntry  s_vp_cache[MTL_VP_CACHE];
 static MtlFpEntry  s_fp_cache[MTL_FP_CACHE];
 static MtlPsoEntry s_pso_cache[MTL_PSO_CACHE];
 static u32 s_vp_count, s_fp_count, s_pso_count;
+/* Open-addressed slot indices (stored +1, 0 = empty) beside the linear slot
+ * arrays: records keep pointing at the same slots, while a lookup touches one
+ * or two buckets instead of scanning up to the whole cache per draw. */
+#define MTL_HT_CAP(n) ((n) * 2u)
+static u32 s_vp_ht[MTL_HT_CAP(MTL_VP_CACHE)];
+static u32 s_fp_ht[MTL_HT_CAP(MTL_FP_CACHE)];
+static u32 s_pso_ht[MTL_HT_CAP(MTL_PSO_CACHE)];
 static int s_caches_full;
 static int s_guest_shaders;            /* translator present and not disabled */
 static rsx_fp_constant_block s_fp_consts;
@@ -291,6 +298,8 @@ typedef struct { u64 key; id<MTLSamplerState> samp; } MtlSampEntry;
 static MtlTexEntry  s_tex_cache[MTL_TEX_CACHE];
 static MtlSampEntry s_samp_cache[MTL_SAMP_CACHE];
 static u32 s_tex_count, s_samp_count;
+static u32 s_tex_ht[MTL_HT_CAP(MTL_TEX_CACHE)];
+static u32 s_samp_ht[MTL_HT_CAP(MTL_SAMP_CACHE)];
 static u8* s_tex_staging;
 static u32 s_tex_staging_cap;
 
@@ -422,6 +431,20 @@ static u64 fnv1a64(const void* data, u32 n, u64 h)
     const u8* p = (const u8*)data;
     for (u32 i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
     return h;
+}
+
+static inline u32 mtl_mix32(u32 x)
+{
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+static inline u32 mtl_mix64(u64 x)
+{
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull;
+    return (u32)(x ^ (x >> 33));
 }
 
 /* One depth/stencil texture for the display target, sized like the colour
@@ -605,22 +628,30 @@ static u32 emit_vertices(const rsx_state* st, u32 prim, u32 count,
     return wrote;
 }
 
+typedef struct {
+    u32 base;
+    u32 ea_base;
+    u32 scale;
+    int u16type;
+} MtlResolveCtx;
+
 static u32 resolve_linear(const rsx_state* st, u32 seq, void* ctx)
 {
-    (void)st; return *(u32*)ctx + seq;
+    (void)st; return ((const MtlResolveCtx*)ctx)->base + seq;
 }
 
 static u32 resolve_indexed(const rsx_state* st, u32 seq, void* ctx)
 {
-    u32 base = *(u32*)ctx;
-    /* index_array_offset bits [7:4] select the type: 0 = u32, 1 = u16. */
-    int u16type = ((st->index_array_offset >> 4) & 0xFu) == 1;
-    u32 off = st->index_array_offset & ~0xFFu;
-    u32 ea  = cellGcmResolveOffset(off) + (base + seq) * (u16type ? 2u : 4u);
+    (void)st;
+    const MtlResolveCtx* rc = (const MtlResolveCtx*)ctx;
+    /* index_array_offset bits [7:4] select the type: 0 = u32, 1 = u16. The
+     * context DMA and type are constant for the whole draw, so record_draw
+     * resolves them once instead of on every index. */
     if (!vm_base) return 0;
+    const u32 ea = rc->ea_base + (rc->base + seq) * rc->scale;
     const u8* p = vm_base + ea;
-    return u16type ? (u32)((p[0] << 8) | p[1])
-                   : (u32)((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
+    return rc->u16type ? (u32)((p[0] << 8) | p[1])
+                       : (u32)((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
 }
 
 /* ---- guest shader translation -------------------------------------------- */
@@ -707,8 +738,15 @@ static int vp_slot_for(const rsx_state* st, u32 vtex_mask)
      * same microcode with a different mask is a different program. */
     const u32 hash = fnv1a32(uc, len) ^ (vtex_mask * 0x9E3779B9u);
 
-    for (u32 i = 0; i < s_vp_count; i++)
+    const u32 ht_mask = MTL_HT_CAP(MTL_VP_CACHE) - 1u;
+    u32 ht_pos = mtl_mix32(hash) & ht_mask;
+    for (u32 n = 0; n < MTL_HT_CAP(MTL_VP_CACHE); n++) {
+        const u32 v = s_vp_ht[ht_pos];
+        if (!v) break;
+        const u32 i = v - 1u;
         if (s_vp_cache[i].hash == hash) return s_vp_cache[i].fn ? (int)i : -1;
+        ht_pos = (ht_pos + 1u) & ht_mask;
+    }
     if (s_vp_count >= MTL_VP_CACHE) { s_caches_full = 1; return -1; }
 
     char name[64];
@@ -730,10 +768,14 @@ static int vp_slot_for(const rsx_state* st, u32 vtex_mask)
     }
     log_vp_trace(hash, ni, fn != nil);
 
-    const int slot = (int)s_vp_count++;
+    const u32 slot = s_vp_count++;
     s_vp_cache[slot].hash = hash;
     s_vp_cache[slot].fn   = fn;
-    return fn ? slot : -1;
+    const u32 probe_mask = MTL_HT_CAP(MTL_VP_CACHE) - 1u;
+    u32 probe = mtl_mix32(hash) & probe_mask;
+    while (s_vp_ht[probe]) probe = (probe + 1u) & probe_mask;
+    s_vp_ht[probe] = slot + 1u;
+    return fn ? (int)slot : -1;
 }
 
 /* Which texture units are cube maps, and which vertex-texture units are
@@ -781,8 +823,15 @@ static int fp_slot_for(const rsx_state* st, const u8** uc, u32 cube_mask)
     key = fnv1a64(&alpha_fn, sizeof alpha_fn, key);
     key = fnv1a64(&cube_mask, sizeof cube_mask, key);
 
-    for (u32 i = 0; i < s_fp_count; i++)
+    const u32 ht_mask = MTL_HT_CAP(MTL_FP_CACHE) - 1u;
+    u32 ht_pos = mtl_mix64(key) & ht_mask;
+    for (u32 n = 0; n < MTL_HT_CAP(MTL_FP_CACHE); n++) {
+        const u32 v = s_fp_ht[ht_pos];
+        if (!v) break;
+        const u32 i = v - 1u;
         if (s_fp_cache[i].key == key) return s_fp_cache[i].fn ? (int)i : -1;
+        ht_pos = (ht_pos + 1u) & ht_mask;
+    }
     if (s_fp_count >= MTL_FP_CACHE) { s_caches_full = 1; return -1; }
 
     char name[64];
@@ -812,11 +861,15 @@ static int fp_slot_for(const rsx_state* st, const u8** uc, u32 cube_mask)
     }
     log_fp_trace(key, ni, nconst, fn != nil);
 
-    const int slot = (int)s_fp_count++;
+    const u32 slot = s_fp_count++;
     s_fp_cache[slot].key    = key;
     s_fp_cache[slot].fn     = fn;
     s_fp_cache[slot].nconst = nconst;
-    return fn ? slot : -1;
+    const u32 probe_mask = MTL_HT_CAP(MTL_FP_CACHE) - 1u;
+    u32 probe = mtl_mix64(key) & probe_mask;
+    while (s_fp_ht[probe]) probe = (probe + 1u) & probe_mask;
+    s_fp_ht[probe] = slot + 1u;
+    return fn ? (int)slot : -1;
 }
 
 /* Reserve `bytes` of constant staging at a 256-byte boundary. */
@@ -1089,35 +1142,59 @@ static int tex_slot_for(const rsx_texture_state* t)
     const int cube   = texture_is_cube(t);
     const u32 span   = texture_source_span(fmt, w, h, levels, pitch, cube);
     if (!span) return -1;
-    const u32 csum = tex_csum(vm_base + ea, span);
+    /* `format` carries the level count and the cube bit as well as the
+     * format byte, so the key covers both; the pitch has its own register and
+     * has to be compared on its own. */
+    u32 key_h = mtl_mix32(ea);
+    key_h = mtl_mix32(key_h ^ w);
+    key_h = mtl_mix32(key_h ^ h);
+    key_h = mtl_mix32(key_h ^ t->format);
+    key_h = mtl_mix32(key_h ^ t->control1);
+    key_h = mtl_mix32(key_h ^ t->control3);
+    const u32 ht_mask = MTL_HT_CAP(MTL_TEX_CACHE) - 1u;
+    u32 ht_pos = key_h & ht_mask;
+    int found = -1;
+    for (u32 n = 0; n < MTL_HT_CAP(MTL_TEX_CACHE); n++) {
+        const u32 v = s_tex_ht[ht_pos];
+        if (!v) break;
+        const u32 i = v - 1u;
+        const MtlTexEntry* e = &s_tex_cache[i];
+        if (e->ea == ea && e->w == w && e->h == h && e->format == t->format &&
+            e->control1 == t->control1 && e->control3 == t->control3) {
+            found = (int)i;
+            break;
+        }
+        ht_pos = (ht_pos + 1u) & ht_mask;
+    }
+    if (found < 0 && s_tex_count >= MTL_TEX_CACHE) { s_caches_full = 1; return -1; }
 
-    for (u32 i = 0; i < s_tex_count; i++) {
-        MtlTexEntry* e = &s_tex_cache[i];
-        /* `format` carries the level count and the cube bit as well as the
-         * format byte, so the key covers both; the pitch has its own
-         * register and has to be compared on its own. */
-        if (e->ea != ea || e->w != w || e->h != h || e->format != t->format ||
-            e->control1 != t->control1 || e->control3 != t->control3)
-            continue;
+    /* A full cache can reject a miss before hashing the guest bytes; an
+     * existing entry needs the checksum to notice in-place animation. */
+    const u32 csum = tex_csum(vm_base + ea, span);
+    if (found >= 0) {
+        MtlTexEntry* e = &s_tex_cache[found];
         if (e->csum != csum) {
             id<MTLTexture> fresh = upload_texture(vm_base + ea, w, h, fmt,
                                                   t->control1, levels, pitch, cube);
             if (!fresh) return -1;
             e->tex = fresh; e->csum = csum;
         }
-        return e->tex ? (int)i : -1;
+        return e->tex ? found : -1;
     }
-    if (s_tex_count >= MTL_TEX_CACHE) { s_caches_full = 1; return -1; }
 
     id<MTLTexture> tex = upload_texture(vm_base + ea, w, h, fmt, t->control1,
                                         levels, pitch, cube);
     log_texture_trace(w, h, fmt, levels, cube, ea, (t->format & 3u) == 1u,
                       tex != nil);
-    const int slot = (int)s_tex_count++;
+    const u32 slot = s_tex_count++;
     MtlTexEntry* e = &s_tex_cache[slot];
     e->ea = ea; e->w = w; e->h = h; e->format = t->format; e->control1 = t->control1;
     e->control3 = t->control3; e->csum = csum; e->tex = tex;
-    return tex ? slot : -1;
+    const u32 probe_mask = MTL_HT_CAP(MTL_TEX_CACHE) - 1u;
+    u32 probe = key_h & probe_mask;
+    while (s_tex_ht[probe]) probe = (probe + 1u) & probe_mask;
+    s_tex_ht[probe] = slot + 1u;
+    return tex ? (int)slot : -1;
 }
 
 /* NV4097_SET_TEXTURE_ADDRESS wrap field (one per axis): 1 = WRAP, 2 =
@@ -1153,8 +1230,15 @@ static int samp_slot_for(const rsx_texture_state* t)
     const u64 key = (u64)minf | ((u64)magf << 3)
                   | ((u64)(t->address & 0x000F0F0Fu) << 6)
                   | ((u64)lod << 26);
-    for (u32 i = 0; i < s_samp_count; i++)
+    const u32 ht_mask = MTL_HT_CAP(MTL_SAMP_CACHE) - 1u;
+    u32 ht_pos = mtl_mix64(key) & ht_mask;
+    for (u32 n = 0; n < MTL_HT_CAP(MTL_SAMP_CACHE); n++) {
+        const u32 v = s_samp_ht[ht_pos];
+        if (!v) break;
+        const u32 i = v - 1u;
         if (s_samp_cache[i].key == key) return (int)i;
+        ht_pos = (ht_pos + 1u) & ht_mask;
+    }
     if (s_samp_count >= MTL_SAMP_CACHE) return -1;
 
     const int mip_present = (minf >= 3);
@@ -1180,10 +1264,14 @@ static int samp_slot_for(const rsx_texture_state* t)
     sd.borderColor  = MTLSamplerBorderColorTransparentBlack;
     id<MTLSamplerState> samp = [s_dev newSamplerStateWithDescriptor:sd];
     if (!samp) return -1;
-    const int slot = (int)s_samp_count++;
+    const u32 slot = s_samp_count++;
     s_samp_cache[slot].key  = key;
     s_samp_cache[slot].samp = samp;
-    return slot;
+    const u32 probe_mask = MTL_HT_CAP(MTL_SAMP_CACHE) - 1u;
+    u32 probe = mtl_mix64(key) & probe_mask;
+    while (s_samp_ht[probe]) probe = (probe + 1u) & probe_mask;
+    s_samp_ht[probe] = slot + 1u;
+    return (int)slot;
 }
 
 /* ---- guest surfaces ---------------------------------------------------------
@@ -1222,6 +1310,7 @@ static MtlSurface s_surf[MTL_MAX_SURFACES];
 static MtlZeta    s_zeta[MTL_MAX_ZETA];
 static MtlRtView  s_rtview[MTL_RTVIEW_CACHE];
 static u32 s_surf_count, s_zeta_count, s_rtview_count;
+static u32 s_rtview_ht[MTL_HT_CAP(MTL_RTVIEW_CACHE)];
 
 /* RSX surface colour format (SET_SURFACE_FORMAT bits [4:0]) -> Metal, as the
  * D3D12 backend's rsx_surface_dxgi maps it. The float targets are the reason
@@ -1355,11 +1444,21 @@ static int rtview_for(int surf, u32 control1, u32 format)
 {
     MtlSurface* s = &s_surf[surf];
     if (!s->tex) return -1;
-    for (u32 i = 0; i < s_rtview_count; i++) {
+    u32 key_h = mtl_mix32((u32)surf);
+    key_h = mtl_mix32(key_h ^ s->gen);
+    key_h = mtl_mix32(key_h ^ control1);
+    key_h = mtl_mix32(key_h ^ format);
+    const u32 ht_mask = MTL_HT_CAP(MTL_RTVIEW_CACHE) - 1u;
+    u32 ht_pos = key_h & ht_mask;
+    for (u32 n = 0; n < MTL_HT_CAP(MTL_RTVIEW_CACHE); n++) {
+        const u32 b = s_rtview_ht[ht_pos];
+        if (!b) break;
+        const u32 i = b - 1u;
         const MtlRtView* v = &s_rtview[i];
         if (v->surf == surf && v->gen == s->gen &&
             v->control1 == control1 && v->format == format)
             return v->view ? (int)i : -1;
+        ht_pos = (ht_pos + 1u) & ht_mask;
     }
     if (s_rtview_count >= MTL_RTVIEW_CACHE) { s_caches_full = 1; return -1; }
 
@@ -1377,13 +1476,17 @@ static int rtview_for(int surf, u32 control1, u32 format)
                                       swizzle:MTLTextureSwizzleChannelsMake(
                                                   swizzle_sel(remap[1]), swizzle_sel(remap[2]),
                                                   swizzle_sel(remap[3]), swizzle_sel(remap[0]))];
-    const int slot = (int)s_rtview_count++;
+    const u32 slot = s_rtview_count++;
     s_rtview[slot].surf     = surf;
     s_rtview[slot].gen      = s->gen;
     s_rtview[slot].control1 = control1;
     s_rtview[slot].format   = format;
     s_rtview[slot].view     = view;
-    return view ? slot : -1;
+    const u32 probe_mask = MTL_HT_CAP(MTL_RTVIEW_CACHE) - 1u;
+    u32 probe = key_h & probe_mask;
+    while (s_rtview_ht[probe]) probe = (probe + 1u) & probe_mask;
+    s_rtview_ht[probe] = slot + 1u;
+    return view ? (int)slot : -1;
 }
 
 /* Is this offset one of the colour targets the record itself renders into?
@@ -1535,6 +1638,7 @@ typedef struct { MtlDsKey key; id<MTLDepthStencilState> state; } MtlDsEntry;
 
 static MtlDsEntry s_ds_cache[MTL_DS_CACHE];
 static u32        s_ds_count;
+static u32        s_ds_ht[MTL_HT_CAP(MTL_DS_CACHE)];
 
 static int ds_slot_for(const rsx_state* st)
 {
@@ -1550,8 +1654,23 @@ static int ds_slot_for(const rsx_state* st)
     key.op_zfail     = st->stencil_op_zfail;
     key.op_zpass     = st->stencil_op_zpass;
 
-    for (u32 i = 0; i < s_ds_count; i++)
+    u32 key_h = mtl_mix32(((u32)key.depth_test << 16) |
+                          ((u32)key.depth_mask << 8) | key.stencil_test);
+    key_h = mtl_mix32(key_h ^ key.depth_func);
+    key_h = mtl_mix32(key_h ^ key.stencil_func);
+    key_h = mtl_mix32(key_h ^ key.stencil_mask);
+    key_h = mtl_mix32(key_h ^ key.op_fail);
+    key_h = mtl_mix32(key_h ^ key.op_zfail);
+    key_h = mtl_mix32(key_h ^ key.op_zpass);
+    const u32 ht_mask = MTL_HT_CAP(MTL_DS_CACHE) - 1u;
+    u32 ht_pos = key_h & ht_mask;
+    for (u32 n = 0; n < MTL_HT_CAP(MTL_DS_CACHE); n++) {
+        const u32 v = s_ds_ht[ht_pos];
+        if (!v) break;
+        const u32 i = v - 1u;
         if (memcmp(&s_ds_cache[i].key, &key, sizeof key) == 0) return (int)i;
+        ht_pos = (ht_pos + 1u) & ht_mask;
+    }
     if (s_ds_count >= MTL_DS_CACHE) { s_caches_full = 1; return -1; }
 
     MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
@@ -1586,10 +1705,14 @@ static int ds_slot_for(const rsx_state* st)
 
     id<MTLDepthStencilState> state = [s_dev newDepthStencilStateWithDescriptor:dd];
     if (!state) return -1;
-    const int slot = (int)s_ds_count++;
+    const u32 slot = s_ds_count++;
     s_ds_cache[slot].key   = key;
     s_ds_cache[slot].state = state;
-    return slot;
+    const u32 probe_mask = MTL_HT_CAP(MTL_DS_CACHE) - 1u;
+    u32 probe = key_h & probe_mask;
+    while (s_ds_ht[probe]) probe = (probe + 1u) & probe_mask;
+    s_ds_ht[probe] = slot + 1u;
+    return (int)slot;
 }
 
 /* ---- draw recording ------------------------------------------------------ */
@@ -1620,8 +1743,20 @@ static void record_draw(const rsx_state* st, u32 prim, u32 base, u32 count,
     const int guest = s_guest_shaders && guest_programs_for(st, d);
     if (guest) textures_for(st, d);
 
+    MtlResolveCtx rctx;
+    rctx.base = base;
+    rctx.ea_base = 0;
+    rctx.scale = 0;
+    rctx.u16type = 0;
+    if (resolve == resolve_indexed) {
+        const int u16type = ((st->index_array_offset >> 4) & 0xFu) == 1;
+        const u32 off = st->index_array_offset & ~0xFFu;
+        rctx.ea_base = cellGcmResolveOffset(off);
+        rctx.scale = u16type ? 2u : 4u;
+        rctx.u16type = u16type;
+    }
     u32 first_vert = s_vert_count;
-    u32 wrote = emit_vertices(st, prim, count, resolve, &base);
+    u32 wrote = emit_vertices(st, prim, count, resolve, &rctx);
     if (wrote == 0) { s_dropped_records++; return; }
     s_rec_count++;
     if (guest) s_guest_draws++;
@@ -1762,8 +1897,21 @@ static id<MTLRenderPipelineState> pso_for(const MtlDraw* d, MTLPixelFormat color
     key.vs = d->vs_idx; key.fs = d->fs_idx;
     key.blend = blend_key(d); key.cmask = d->color_mask;
     key.color_pf = (u32)color_pf; key.nrt = nrt;
-    for (u32 i = 0; i < s_pso_count; i++)
-        if (memcmp(&s_pso_cache[i].key, &key, sizeof key) == 0) return s_pso_cache[i].pso;
+    u32 key_h = mtl_mix32(((u32)key.vs << 16) ^ (u32)key.fs);
+    key_h = mtl_mix32(key_h ^ key.blend);
+    key_h = mtl_mix32(key_h ^ key.cmask);
+    key_h = mtl_mix32(key_h ^ key.color_pf);
+    key_h = mtl_mix32(key_h ^ key.nrt);
+    const u32 ht_mask = MTL_HT_CAP(MTL_PSO_CACHE) - 1u;
+    u32 ht_pos = key_h & ht_mask;
+    for (u32 n = 0; n < MTL_HT_CAP(MTL_PSO_CACHE); n++) {
+        const u32 v = s_pso_ht[ht_pos];
+        if (!v) break;
+        const u32 i = v - 1u;
+        if (memcmp(&s_pso_cache[i].key, &key, sizeof key) == 0)
+            return s_pso_cache[i].pso;
+        ht_pos = (ht_pos + 1u) & ht_mask;
+    }
     if (s_pso_count >= MTL_PSO_CACHE) { s_caches_full = 1; return nil; }
 
     MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
@@ -1815,7 +1963,11 @@ static id<MTLRenderPipelineState> pso_for(const MtlDraw* d, MTLPixelFormat color
     }
     s_pso_cache[s_pso_count].key = key;
     s_pso_cache[s_pso_count].pso = pso;
-    s_pso_count++;
+    const u32 slot = s_pso_count++;
+    const u32 probe_mask = MTL_HT_CAP(MTL_PSO_CACHE) - 1u;
+    u32 probe = key_h & probe_mask;
+    while (s_pso_ht[probe]) probe = (probe + 1u) & probe_mask;
+    s_pso_ht[probe] = slot + 1u;
     return pso;
 }
 
@@ -2056,17 +2208,23 @@ static void encode_draw(id<MTLRenderCommandEncoder> enc, const MtlDraw* d,
         vp.originX = (double)d->rt.vp_x; vp.originY = (double)d->rt.vp_y;
         vp.width   = (double)d->rt.vp_w; vp.height  = (double)d->rt.vp_h;
     }
-    if (!viewport_same(&vp, &ps->vp)) {
+    const int vp_changed = !viewport_same(&vp, &ps->vp);
+    if (vp_changed) {
         [enc setViewport:vp];
         ps->vp = vp;
     }
-    MTLScissorRect sc = {
-        (NSUInteger)vp.originX, (NSUInteger)vp.originY,
-        (NSUInteger)vp.width,   (NSUInteger)vp.height };
-    if (!ps->have_scissor || !scissor_same(&sc, &ps->scissor)) {
-        [enc setScissorRect:sc];
-        ps->scissor = sc;
-        ps->have_scissor = 1;
+    /* The scissor is derived from the viewport, so an unchanged viewport
+     * whose scissor is already set needs neither the conversion nor the
+     * redundant comparison. */
+    if (vp_changed || !ps->have_scissor) {
+        MTLScissorRect sc = {
+            (NSUInteger)vp.originX, (NSUInteger)vp.originY,
+            (NSUInteger)vp.width,   (NSUInteger)vp.height };
+        if (!ps->have_scissor || !scissor_same(&sc, &ps->scissor)) {
+            [enc setScissorRect:sc];
+            ps->scissor = sc;
+            ps->have_scissor = 1;
+        }
     }
     if (d->vs_idx >= 0 && ps->cbuf) {
         if (ps->vb0_kind != 1 || ps->vb0_off != d->vp_cb_off) {
@@ -2126,6 +2284,13 @@ static void clear_caches(void)
     for (u32 i = 0; i < s_samp_count; i++) s_samp_cache[i].samp = nil;
     for (u32 i = 0; i < s_ds_count;   i++) s_ds_cache[i].state  = nil;
     for (u32 i = 0; i < s_rtview_count; i++) s_rtview[i].view   = nil;
+    memset(s_vp_ht, 0, sizeof s_vp_ht);
+    memset(s_fp_ht, 0, sizeof s_fp_ht);
+    memset(s_pso_ht, 0, sizeof s_pso_ht);
+    memset(s_tex_ht, 0, sizeof s_tex_ht);
+    memset(s_samp_ht, 0, sizeof s_samp_ht);
+    memset(s_ds_ht, 0, sizeof s_ds_ht);
+    memset(s_rtview_ht, 0, sizeof s_rtview_ht);
     s_vp_count = s_fp_count = s_pso_count = s_tex_count = s_samp_count = 0;
     s_ds_count = s_rtview_count = 0;
     s_caches_full = 0;
@@ -2197,10 +2362,12 @@ static u32 s_eng_pipe_count;
 typedef struct { u64 hash; id<MTLFunction> fn; } EngFunc;
 static EngFunc s_eng_func[ENG_MAX_FUNCS];
 static u32 s_eng_func_count;
+static u32 s_eng_func_ht[ENG_MAX_FUNCS * 2];
 
 typedef struct { u64 key; id<MTLSamplerState> samp; } EngSampler;
 static EngSampler s_eng_samp[ENG_MAX_SAMPLERS];
 static u32 s_eng_samp_count;
+static u32 s_eng_samp_ht[ENG_MAX_SAMPLERS * 2];
 
 typedef struct { u32 surface, remap, format, view; } EngView;
 static EngView s_eng_view[ENG_MAX_VIEWS];
@@ -2411,6 +2578,8 @@ static void eng_shutdown(void* user)
     for (u32 i = 0; i < s_eng_samp_count; i++) s_eng_samp[i].samp = nil;
     s_eng_obj_count = s_eng_obj_free_count = 0;
     memset(s_eng_obj_retired, 0, sizeof s_eng_obj_retired);
+    memset(s_eng_func_ht, 0, sizeof s_eng_func_ht);
+    memset(s_eng_samp_ht, 0, sizeof s_eng_samp_ht);
     s_eng_pipe_count = s_eng_func_count = s_eng_samp_count = s_eng_view_count = 0;
     s_eng_rec_count = 0;
     free(s_eng_stage); s_eng_stage = NULL;
@@ -2576,8 +2745,15 @@ static id<MTLFunction> eng_function(const char* hlsl, int stage,
                                     const char* what)
 {
     const u64 hash = fnv1a64(hlsl, (u32)strlen(hlsl), 1469598103934665603ull);
-    for (u32 i = 0; i < s_eng_func_count; i++)
+    const u32 ht_mask = (u32)(ENG_MAX_FUNCS * 2 - 1);
+    u32 ht_pos = mtl_mix64(hash) & ht_mask;
+    for (u32 n = 0; n < (u32)(ENG_MAX_FUNCS * 2); n++) {
+        const u32 v = s_eng_func_ht[ht_pos];
+        if (!v) break;
+        const u32 i = v - 1u;
         if (s_eng_func[i].hash == hash) return s_eng_func[i].fn;
+        ht_pos = (ht_pos + 1u) & ht_mask;
+    }
     if (s_eng_func_count >= ENG_MAX_FUNCS) return nil;
 
     id<MTLFunction> fn = nil;
@@ -2593,9 +2769,12 @@ static id<MTLFunction> eng_function(const char* hlsl, int stage,
         snprintf(name, sizeof name, "%s %016llx", what, (unsigned long long)hash);
         fn = compile_guest_function(s_msl, name);
     }
-    s_eng_func[s_eng_func_count].hash = hash;
-    s_eng_func[s_eng_func_count].fn   = fn;
-    s_eng_func_count++;
+    const u32 slot = s_eng_func_count++;
+    s_eng_func[slot].hash = hash;
+    s_eng_func[slot].fn   = fn;
+    u32 probe = mtl_mix64(hash) & ht_mask;
+    while (s_eng_func_ht[probe]) probe = (probe + 1u) & ht_mask;
+    s_eng_func_ht[probe] = slot + 1u;
     return fn;
 }
 
@@ -2740,8 +2919,15 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d)
                   | ((u64)d->wrap_r << 12)
                   | ((u64)(u32)(d->min_lod * 256.0f) << 16)
                   | ((u64)(u32)(d->max_lod * 256.0f) << 32);
-    for (u32 i = 0; i < s_eng_samp_count; i++)
+    const u32 ht_mask = (u32)(ENG_MAX_SAMPLERS * 2 - 1);
+    u32 ht_pos = mtl_mix64(key) & ht_mask;
+    for (u32 n = 0; n < (u32)(ENG_MAX_SAMPLERS * 2); n++) {
+        const u32 v = s_eng_samp_ht[ht_pos];
+        if (!v) break;
+        const u32 i = v - 1u;
         if (s_eng_samp[i].key == key) return (int)i;
+        ht_pos = (ht_pos + 1u) & ht_mask;
+    }
     if (s_eng_samp_count >= ENG_MAX_SAMPLERS) return -1;
     MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
     sd.minFilter = d->min_linear ? MTLSamplerMinMagFilterLinear
@@ -2759,10 +2945,13 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d)
     sd.borderColor  = MTLSamplerBorderColorTransparentBlack;
     id<MTLSamplerState> s = [s_dev newSamplerStateWithDescriptor:sd];
     if (!s) return -1;
-    const int slot = (int)s_eng_samp_count++;
+    const u32 slot = s_eng_samp_count++;
     s_eng_samp[slot].key  = key;
     s_eng_samp[slot].samp = s;
-    return slot;
+    u32 probe = mtl_mix64(key) & ht_mask;
+    while (s_eng_samp_ht[probe]) probe = (probe + 1u) & ht_mask;
+    s_eng_samp_ht[probe] = slot + 1u;
+    return (int)slot;
 }
 
 static void eng_bind_targets(void* user, const u32* surfaces, u32 count,

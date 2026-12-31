@@ -2485,6 +2485,15 @@ SPU__AI __m128i spu__tbl64_byte_sse(const uint8_t* t, __m128i ib, __m128i m4, __
     const __m128i r3 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(t + 48)), lo);
     return spu__vsel(spu__vsel(r0, r1, m4), spu__vsel(r2, r3, m4), m5);
 }
+#if defined(__SSE4_1__)
+SPU__AI __m128i spu__lut4_u32_sse(const uint32_t* t, __m128i idx) {
+    __m128i r = _mm_cvtsi32_si128((int)t[(uint32_t)_mm_cvtsi128_si32(idx)]);
+    r = _mm_insert_epi32(r, (int)t[(uint32_t)_mm_extract_epi32(idx, 1)], 1);
+    r = _mm_insert_epi32(r, (int)t[(uint32_t)_mm_extract_epi32(idx, 2)], 2);
+    r = _mm_insert_epi32(r, (int)t[(uint32_t)_mm_extract_epi32(idx, 3)], 3);
+    return r;
+}
+#endif
 SPU__AI __m128i spu__bytes_to_u32_sse(__m128i b0, __m128i b1, __m128i b2) {
     __m128i r = _mm_and_si128(b0, _mm_set1_epi32(0x000000FF));
     r = _mm_or_si128(r, _mm_and_si128(b1, _mm_set1_epi32(0x0000FF00)));
@@ -2493,22 +2502,38 @@ SPU__AI __m128i spu__bytes_to_u32_sse(__m128i b0, __m128i b1, __m128i b2) {
 }
 SPU__AI __m128i spu__frest_sse(__m128i A) {
     const __m128i idx = _mm_and_si128(_mm_srli_epi32(A, 18), _mm_set1_epi32(0x1F));
+#if defined(__AVX2__)
+    const __m128i fr = _mm_i32gather_epi32((const int*)spu_frest_fraction_lut, idx, 4);
+#elif defined(__SSE4_1__)
+    const __m128i fr = spu__lut4_u32_sse(spu_frest_fraction_lut, idx);
+#else
     const __m128i ib = _mm_shuffle_epi8(idx, _mm_load_si128((const __m128i*)spu__t_idx_bcast));
     const __m128i sel = _mm_cmpeq_epi8(_mm_and_si128(ib, _mm_set1_epi8(0x10)), _mm_set1_epi8(0x10));
     const __m128i fr = spu__bytes_to_u32_sse(
         spu__tbl32_byte_sse(spu__t_frest_b0, ib, sel),
         spu__tbl32_byte_sse(spu__t_frest_b1, ib, sel),
         spu__tbl32_byte_sse(spu__t_frest_b2, ib, sel));
+#endif
     const __m128i sign = _mm_and_si128(A, _mm_set1_epi32((int)0x80000000u));
     const __m128i ex = _mm_and_si128(_mm_srli_epi32(A, 23), _mm_set1_epi32(0xFF));
+#if defined(__SSE4_1__)
+    /* max(253, ex) - ex = 253-ex for ex<=253 and 0 for ex=254/255. */
+    const __m128i rexp = _mm_sub_epi32(_mm_max_epu32(ex, _mm_set1_epi32(253)), ex);
+#else
     const __m128i big = _mm_cmpgt_epi32(ex, _mm_set1_epi32(252));
     const __m128i rexp = _mm_andnot_si128(big, _mm_sub_epi32(_mm_set1_epi32(253), ex));
+#endif
     const __m128i norm = _mm_or_si128(sign, _mm_or_si128(_mm_slli_epi32(rexp, 23), fr));
     const __m128i z = _mm_cmpeq_epi32(ex, _mm_setzero_si128());
     return spu__vsel(norm, _mm_or_si128(sign, _mm_set1_epi32(0x7FFFFFFF)), z);
 }
 SPU__AI __m128i spu__frsqest_sse(__m128i A) {
     const __m128i idx = _mm_and_si128(_mm_srli_epi32(A, 18), _mm_set1_epi32(0x3F));
+#if defined(__AVX2__)
+    const __m128i fr = _mm_i32gather_epi32((const int*)spu_frsqest_fraction_lut, idx, 4);
+#elif defined(__SSE4_1__)
+    const __m128i fr = spu__lut4_u32_sse(spu_frsqest_fraction_lut, idx);
+#else
     const __m128i ib = _mm_shuffle_epi8(idx, _mm_load_si128((const __m128i*)spu__t_idx_bcast));
     const __m128i m4 = _mm_cmpeq_epi8(_mm_and_si128(ib, _mm_set1_epi8(0x10)), _mm_set1_epi8(0x10));
     const __m128i m5 = _mm_cmpeq_epi8(_mm_and_si128(ib, _mm_set1_epi8(0x20)), _mm_set1_epi8(0x20));
@@ -2516,6 +2541,7 @@ SPU__AI __m128i spu__frsqest_sse(__m128i A) {
         spu__tbl64_byte_sse(spu__t_frsqest_b0, ib, m4, m5),
         spu__tbl64_byte_sse(spu__t_frsqest_b1, ib, m4, m5),
         spu__tbl64_byte_sse(spu__t_frsqest_b2, ib, m4, m5));
+#endif
     const __m128i ex = _mm_and_si128(_mm_srli_epi32(A, 23), _mm_set1_epi32(0xFF));
     __m128i rexp = _mm_sub_epi32(_mm_set1_epi32(190),
         _mm_srli_epi32(_mm_add_epi32(ex, _mm_set1_epi32(1)), 1));
@@ -2592,11 +2618,13 @@ SPU__AI u128 spu_frest(u128 a) {
         const uint32_t sign = bits & 0x80000000u;
         const uint32_t exp  = (bits >> 23) & 0xFFu;
         const uint32_t frac_idx = (bits >> 18) & 0x1Fu;
-        const uint32_t rexp = (exp >= 253u) ? 0u : (253u - exp);
+        const uint32_t big = (uint32_t)-(int32_t)(exp >= 253u);
+        const uint32_t rexp = (~big) & (253u - exp);
         const uint32_t fraction = spu_frest_fraction_lut[frac_idx];
+        const uint32_t norm = sign | (rexp << 23) | (fraction & 0x7FFFFFu);
         /* exp == 0: zero or denormal operand -> sign|0x7FFFFFFF (ISA p.215). */
-        r._u32[i] = (exp == 0u) ? (sign | 0x7FFFFFFFu)
-                                : (sign | (rexp << 23) | (fraction & 0x7FFFFFu));
+        const uint32_t z = (uint32_t)-(int32_t)(exp == 0u);
+        r._u32[i] = (norm & ~z) | ((sign | 0x7FFFFFFFu) & z);
     }
     return r;
 #endif
@@ -2663,12 +2691,9 @@ SPU__AI u128 spu_orx(u128 a) {
     const __m128i A = spu__ld128(a);
     __m128i t = _mm_or_si128(A, _mm_shuffle_epi32(A, _MM_SHUFFLE(1, 0, 3, 2)));
     t = _mm_or_si128(t, _mm_shuffle_epi32(t, _MM_SHUFFLE(2, 3, 0, 1)));
-    /* Keep lane 0 in the vector domain (preferred word only, rest zero). */
-#if defined(__SSE4_1__)
-    return spu__st128(_mm_blend_epi16(_mm_setzero_si128(), t, 0x03));
-#else
+    /* Keep lane 0 in the vector domain (preferred word only, rest zero).
+     * A memory-operand pand beats pxor+pblendw on SSE4.1 (one uop, no zero reg). */
     return spu__st128(_mm_and_si128(t, _mm_set_epi32(0, 0, 0, -1)));
-#endif
 }
 #else
 SPU__AI u128 spu_orx(u128 a) {

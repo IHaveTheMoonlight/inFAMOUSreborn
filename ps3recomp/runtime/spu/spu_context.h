@@ -769,7 +769,10 @@ static __attribute__((noinline, cold)) void spu_ls_write128_diag(spu_context* ct
 static inline __attribute__((always_inline)) void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
 {
     lsa &= SPU_LS_MASK & ~0xFu;
-    if (__builtin_expect(g_spu_ls_wr_diag != 0 || lsa == 0x1320, 0)) {
+    /* One hot-path test: bitwise OR keeps both conditions evaluated and lets
+     * the compiler emit a single predicted-not-taken branch for the two
+     * out-of-line probes instead of two back-to-back branches. */
+    if (__builtin_expect(((unsigned)g_spu_ls_wr_diag | (unsigned)(lsa == 0x1320u)) != 0u, 0)) {
         spu_ls_write128_diag(ctx, lsa, val);
         return;
     }

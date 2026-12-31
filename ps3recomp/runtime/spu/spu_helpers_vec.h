@@ -299,8 +299,9 @@ static inline __attribute__((always_inline)) u128 spu__v_orx(u128 a_) {
     const __m128i A = spu__vi(a_);
     __m128i t = _mm_or_si128(A, _mm_shuffle_epi32(A, _MM_SHUFFLE(1, 0, 3, 2)));
     t = _mm_or_si128(t, _mm_shuffle_epi32(t, _MM_SHUFFLE(2, 3, 0, 1)));
-    /* Keep lane 0 in the vector domain (preferred word only, rest zero). */
-    return spu__vo(_mm_blend_epi16(_mm_setzero_si128(), t, 0x03));
+    /* Keep lane 0 in the vector domain (preferred word only, rest zero):
+     * one memory-operand pand instead of pxor+pblendw. */
+    return spu__vo(_mm_and_si128(t, _mm_set_epi32(0, 0, 0, -1)));
 }
 static inline __attribute__((always_inline)) u128 spu__v_xswd(u128 a_) {
     const __m128i A = spu__vi(a_);

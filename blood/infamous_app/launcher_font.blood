@@ -237,6 +237,7 @@ priv fn lfont_measure_meta(meta: [u32], raw: [u8], tracking: i32) -> i32 {
     w
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
     let raw: [u8] = text
@@ -254,6 +255,38 @@ pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
 @budget(max_heap_allocs: 0)
 priv fn lfont_div255_round(x: u32) -> u32 {
     (x + 1u32 + (x >> 8u32)) >> 8u32
+}
+
+// Blend eight contiguous [R,G,B,A] glyph pixels with independent coverage
+// alphas using SWAR 16-bit lanes and the same /255 rounding as
+// lfont_blend_idx. Zero-alpha lanes leave destination pixels untouched.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn lfont_blend_rgba_u32x8(mut fb: ps3_rsx_backend.SoftwareFramebuffer, idx: u64, src8: simd<u32, 8>) {
+    let a8 = (src8 >> 24u32) & std.simd.u32x8.splat(0xFFu32)
+    let inv8 = std.simd.u32x8.splat(255u32) - a8
+    let mask_ev = std.simd.u32x8.splat(0x00FF00FFu32)
+    let ones = std.simd.u32x8.splat(0x00010001u32)
+    let r127 = std.simd.u32x8.splat(0x007F007Fu32)
+    let alpha_ff = std.simd.u32x8.splat(0xFF000000u32)
+    let dst = fb.color.items.slice_mut(0u64, fb.color.len())
+    let dv = std.simd.u32x8.load(dst, idx)
+    let ev_t = (src8 & mask_ev) * a8 + (dv & mask_ev) * inv8 + r127
+    let ev_q = ((ev_t + ones + ((ev_t >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+    let od_t = ((src8 >> 8u32) & mask_ev) * a8 + ((dv >> 8u32) & mask_ev) * inv8 + r127
+    let od_q = ((od_t + ones + ((od_t >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+    let blended = ev_q | (od_q << 8u32) | alpha_ff
+    let out = std.simd.u32x8.select(a8 == std.simd.u32x8.splat(0u32), dv, blended)
+    std.simd.u32x8.store(out, mut dst, idx)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn lfont_coverage_px(bch: u8, a_lut: [u32; 16], r: u32, g: u32, b: u32) -> u32 {
+    let q: u32 = if bch <= 57u8 { (bch - 48u8).to_u32() } else { (bch - 87u8).to_u32() }
+    let a = a_lut[q.to_u64()]
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
 }
 
 @inline(always)
@@ -346,6 +379,22 @@ fn lfont_draw_pass(
                 let idx: u64 = (dy_u64 * fb_w + gx0.to_u64() + gx_start.to_u64()) * 4u64
                 let p: u64 = off.to_u64() + gy.to_u64() * gw_u64 + gx_start.to_u64()
                 let gx = gx_start
+                while gx + 8i32 <= gx_end {
+                    let cols: [u32; 8] = [
+                        lfont_coverage_px(pix_raw[p], a_lut, cr, cg, cb),
+                        lfont_coverage_px(pix_raw[p + 1u64], a_lut, cr, cg, cb),
+                        lfont_coverage_px(pix_raw[p + 2u64], a_lut, cr, cg, cb),
+                        lfont_coverage_px(pix_raw[p + 3u64], a_lut, cr, cg, cb),
+                        lfont_coverage_px(pix_raw[p + 4u64], a_lut, cr, cg, cb),
+                        lfont_coverage_px(pix_raw[p + 5u64], a_lut, cr, cg, cb),
+                        lfont_coverage_px(pix_raw[p + 6u64], a_lut, cr, cg, cb),
+                        lfont_coverage_px(pix_raw[p + 7u64], a_lut, cr, cg, cb),
+                    ]
+                    lfont_blend_rgba_u32x8(mut fb, idx, std.simd.u32x8.from_array(cols))
+                    idx = idx + 32u64
+                    p = p + 8u64
+                    gx += 8i32
+                }
                 while gx < gx_end {
                     let bch = pix_raw[p]
                     if bch != 48u8 {

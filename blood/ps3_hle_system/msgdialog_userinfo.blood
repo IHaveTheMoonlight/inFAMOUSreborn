@@ -312,6 +312,8 @@ pub fn CellUserInfoRuntime.new() -> CellUserInfoRuntime {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn find_user(rt: CellUserInfoRuntime, id: u32) -> i64 {
     for i in 0u64..rt.users.len() {
         if rt.users[i].id == id {

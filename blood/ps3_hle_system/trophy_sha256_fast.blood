@@ -332,6 +332,26 @@ pub fn native_sys_trophy_bitmap_stats(
     let g4 = std.simd.u8x32.splat(4u8)
     let total_non_plat_pts: u32 = 0u32
     let gi: u64 = 0u64
+    while gi + 128u64 <= total {
+        let ga = std.simd.u8x32.load_slice(grades, gi)
+        let gb = std.simd.u8x32.load_slice(grades, gi + 32u64)
+        let gc = std.simd.u8x32.load_slice(grades, gi + 64u64)
+        let gd = std.simd.u8x32.load_slice(grades, gi + 96u64)
+        let c2 = std.u32.popcount(std.simd.boolx32.bitmask(ga == g2))
+            + std.u32.popcount(std.simd.boolx32.bitmask(gb == g2))
+            + std.u32.popcount(std.simd.boolx32.bitmask(gc == g2))
+            + std.u32.popcount(std.simd.boolx32.bitmask(gd == g2))
+        let c3 = std.u32.popcount(std.simd.boolx32.bitmask(ga == g3))
+            + std.u32.popcount(std.simd.boolx32.bitmask(gb == g3))
+            + std.u32.popcount(std.simd.boolx32.bitmask(gc == g3))
+            + std.u32.popcount(std.simd.boolx32.bitmask(gd == g3))
+        let c4 = std.u32.popcount(std.simd.boolx32.bitmask(ga == g4))
+            + std.u32.popcount(std.simd.boolx32.bitmask(gb == g4))
+            + std.u32.popcount(std.simd.boolx32.bitmask(gc == g4))
+            + std.u32.popcount(std.simd.boolx32.bitmask(gd == g4))
+        total_non_plat_pts += c2 * 90u32 + c3 * 30u32 + c4 * 15u32
+        gi += 128u64
+    }
     while gi + 64u64 <= total {
         let ga = std.simd.u8x32.load_slice(grades, gi)
         let gb = std.simd.u8x32.load_slice(grades, gi + 32u64)

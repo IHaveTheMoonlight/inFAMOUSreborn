@@ -1219,6 +1219,7 @@ fn lc_fit_left(text: str, style: u32, max_w: i32) -> str {
 }
 
 // Draw a crisp electric line (Bresenham + soft halo) for Conduit bolts
+@budget(max_heap_allocs: 0)
 fn lc_draw_bolt_seg(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, y0: i32, x1: i32, y1: i32, core: u32, glow: u32) {
     let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
     let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
@@ -1279,7 +1280,58 @@ fn lc_conduit_rule_h(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i
     }
 }
 
+// lc_blend_u32x8 consumes framebuffer memory order [R,G,B,A] in each lane's
+// low bytes; swizzle ARGB palette constants to preserve exact scalar colors.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn lc_argb_to_fb_lane(c: u32) -> u32 {
+    ((c >> 16u32) & 0xFFu32) | (c & 0x0000FF00u32) | ((c & 0xFFu32) << 16u32) | (c & 0xFF000000u32)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn lc_crest_chunk8(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    idx: u64,
+    dx: i32,
+    dy2: i32,
+    r2: i32,
+    r_ring_in2: i32,
+    r_in2: i32,
+    r_in_outer2: i32,
+    col_ring: u32,
+    col_in: u32,
+    col_fill: u32,
+) {
+    let dxv = std.simd.i32x8.from_array([
+        dx, dx + 1i32, dx + 2i32, dx + 3i32,
+        dx + 4i32, dx + 5i32, dx + 6i32, dx + 7i32,
+    ])
+    let d2 = dxv * dxv + std.simd.i32x8.splat(dy2)
+    let r2v = std.simd.i32x8.splat(r2)
+    let ring_in2v = std.simd.i32x8.splat(r_ring_in2)
+    let in2v = std.simd.i32x8.splat(r_in2)
+    let in_outer2v = std.simd.i32x8.splat(r_in_outer2)
+    let in_circle = d2 <= r2v
+    let ring = in_circle & (d2 >= ring_in2v)
+    let inner = in_circle & (d2 < ring_in2v) & (d2 <= in2v) & (d2 >= in_outer2v)
+    let fill = in_circle & (d2 < ring_in2v) & ((d2 > in2v) | (d2 < in_outer2v))
+    let zero_v = std.simd.u32x8.splat(0u32)
+    let ring_v = std.simd.u32x8.splat(lc_argb_to_fb_lane(col_ring))
+    let in_v = std.simd.u32x8.splat(lc_argb_to_fb_lane(col_in))
+    let fill_v = std.simd.u32x8.splat(lc_argb_to_fb_lane(col_fill))
+    let src = std.simd.u32x8.select(
+        ring,
+        ring_v,
+        std.simd.u32x8.select(inner, in_v, std.simd.u32x8.select(fill, fill_v, zero_v)),
+    )
+    lc_blend_u32x8(mut fb, idx, src)
+}
+
 // Procedural inFAMOUS Conduit Lightning Crest Watermark
+@budget(max_heap_allocs: 0)
 fn lc_draw_conduit_crest(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, size: i32, alpha: u32) {
     let cx = x + size / 2i32
     let cy = y + size / 2i32
@@ -1307,6 +1359,16 @@ fn lc_draw_conduit_crest(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y:
         let dx = start_x - cx
         let d2 = dx * dx + dy2
         let idx = row + start_x.to_u64() * 4u64
+        while px + 8i32 <= end_x + 1i32 {
+            lc_crest_chunk8(
+                mut fb, idx, dx, dy2, r2, r_ring_in2, r_in2, r_in_outer2,
+                col_ring, col_in, col_fill,
+            )
+            px += 8i32
+            d2 = d2 + dx * 16i32 + 64i32
+            dx = dx + 8i32
+            idx = idx + 32u64
+        }
         while px <= end_x {
             if d2 <= r2 {
                 if d2 >= r_ring_in2 {
@@ -1338,6 +1400,7 @@ fn lc_draw_conduit_crest(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y:
 }
 
 // Signature inFAMOUS Frosted Storm-Glass Panel with Conduit L-Brackets & Electric Nodes
+@budget(max_heap_allocs: 0)
 fn lc_draw_conduit_panel(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, fill: u32, ornate_corners: bool) {
     lc_fill_rect(mut fb, x + 4i32, y + 5i32, w, h, 0x62000000u32)
     let bot_c = (fill & 0xFF000000u32) | 0x050911u32
@@ -1440,6 +1503,7 @@ fn ui_draw_progress_bar(
 }
 
 // Subtle bottom-right resize grip so users can see the window is resizable
+@budget(max_heap_allocs: 0)
 fn lc_draw_resize_grip(mut fb: ps3_rsx_backend.SoftwareFramebuffer, win_w: i32, win_h: i32) {
     let col = 0x7238C6FFu32
     let hi = 0x90AEEBFFu32
@@ -1456,6 +1520,7 @@ fn lc_draw_resize_grip(mut fb: ps3_rsx_backend.SoftwareFramebuffer, win_w: i32, 
 }
 
 // Bilinear RGBA8 image blit with optional drop shadow
+@budget(max_heap_allocs: 0)
 fn lc_blit_rgba_bilinear(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     img: RgbaImage,
@@ -1730,6 +1795,7 @@ priv fn load_infamous_assets(self_dir: str, init_w: i32, init_h: i32) -> Infamou
 
 // ---- Backdrop, Logo & Procedural Storm-City Fallbacks ----
 
+@budget(max_heap_allocs: 0)
 fn lc_draw_backdrop(mut fb: ps3_rsx_backend.SoftwareFramebuffer, lay: LauncherLayout, assets: InfamousAssets) {
     if assets.has_backdrop && assets.backdrop_w == lay.win_w && assets.backdrop_h == lay.win_h && assets.backdrop.len() >= fb.color.len() {
         let n = fb.color.len()
@@ -1824,6 +1890,7 @@ fn lc_draw_backdrop(mut fb: ps3_rsx_backend.SoftwareFramebuffer, lay: LauncherLa
     lc_draw_bolt_seg(mut fb, cx + 12i32, (lay.win_h * 24i32) / 100i32, cx - 28i32, (lay.win_h * 48i32) / 100i32, 0xE0E6F8FFu32, 0x6038C6FFu32)
 }
 
+@budget(max_heap_allocs: 0)
 fn lc_draw_logo(mut fb: ps3_rsx_backend.SoftwareFramebuffer, lay: LauncherLayout, assets: InfamousAssets) {
     let box_x = 14i32
     let box_y = 14i32

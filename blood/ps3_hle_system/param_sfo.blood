@@ -115,6 +115,8 @@ priv fn align_up_u64(v: u64, align: u64) -> u64 {
     if rem == 0u64 { v } else { v + (align - rem) }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn sfo_find_index(sfo: ParamSfo, key: str) -> i64 {
     for i in 0u64..sfo.entries.len() {
         if sfo.entries[i].key == key {
@@ -128,6 +130,8 @@ pub fn ParamSfo.len(sfo: ParamSfo) -> u64 {
     sfo.entries.len()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ParamSfo.contains(sfo: ParamSfo, key: str) -> bool {
     sfo_find_index(sfo, key) >= 0i64
 }

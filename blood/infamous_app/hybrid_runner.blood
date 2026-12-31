@@ -422,6 +422,8 @@ pub fn launcher_self_dir() -> str needs { std.sys.Process } {
     host_path_parent(p)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn windows_game_program() -> str {
     // Explicit relative separator path: Blood's Windows SystemProcess (`win_resolve_in_fs`)
     // rejects bare filenames unless found on PATH (zero CWD hijacking), and rebases

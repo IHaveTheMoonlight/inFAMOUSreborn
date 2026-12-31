@@ -172,6 +172,11 @@ priv fn hash_shader_ucode(data: [u8]) -> u64 {
              (lanes[4].to_u64() | (lanes[5].to_u64() << 32u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
     let s1 = (lanes[2].to_u64() | (lanes[3].to_u64() << 32u64)) ^
              (lanes[6].to_u64() | (lanes[7].to_u64() << 32u64)).wrapping_mul(0x94D049BB133111EBu64)
+    while i + 16u64 <= n {
+        s0 = (s0 ^ std.bytes.load_u64_le(data, i)).wrapping_mul(0x9E3779B97F4A7C15u64)
+        s0 = (s0 ^ std.bytes.load_u64_le(data, i + 8u64)).wrapping_mul(0x9E3779B97F4A7C15u64)
+        i += 16u64
+    }
     while i + 8u64 <= n {
         s0 = (s0 ^ std.bytes.load_u64_le(data, i)).wrapping_mul(0x9E3779B97F4A7C15u64)
         i += 8u64

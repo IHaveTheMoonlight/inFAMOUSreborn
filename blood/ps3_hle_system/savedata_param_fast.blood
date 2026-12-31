@@ -199,6 +199,7 @@ pub fn native_sys_sfo_validate_header(buf: [u8], len: u32, mut out_hdr: [u32]) -
 // and returns 1. Returns 0 when the key is absent, or -1 when the SFO is
 // malformed/OOB or the key/out slices are invalid.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_sys_sfo_find_key(
@@ -572,6 +573,7 @@ priv fn sfo_crc32_step8(data: [u8], off: u64, crc: u32) -> u32 {
         ^ SYS_SFO_CRC32_T0[(d >> 24u32).to_u64()]
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_sys_crc32_ieee(data: [u8], len: u32, seed: u32) -> u32 {
@@ -581,6 +583,13 @@ pub fn native_sys_crc32_ieee(data: [u8], len: u32, seed: u32) -> u32 {
 
     let crc = seed ^ 0xFFFFFFFFu32
     let i: u64 = 0u64
+    while i + 32u64 <= limit {
+        crc = sfo_crc32_step8(data, i, crc)
+        crc = sfo_crc32_step8(data, i + 8u64, crc)
+        crc = sfo_crc32_step8(data, i + 16u64, crc)
+        crc = sfo_crc32_step8(data, i + 24u64, crc)
+        i += 32u64
+    }
     while i + 16u64 <= limit {
         crc = sfo_crc32_step8(data, i, crc)
         crc = sfo_crc32_step8(data, i + 8u64, crc)
@@ -615,6 +624,7 @@ pub fn native_sys_crc32_ieee(data: [u8], len: u32, seed: u32) -> u32 {
 // out of range (`count > mtimes.len()`). Slots beyond bit 31 of valid_mask
 // cannot be marked valid and are ignored.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_sys_select_newest_save_slot(mtimes: [u64], valid_mask: u32, count: u32) -> i32 {

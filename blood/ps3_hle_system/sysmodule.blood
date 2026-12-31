@@ -242,22 +242,30 @@ pub fn CellSysmoduleRuntime.new() -> CellSysmoduleRuntime {
 }
 
 // NID: 0x26A6E12B / 0x63FF6FF9
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysmoduleRuntime.initialize(mut rt: CellSysmoduleRuntime) -> i32 {
     rt.initialized = true
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysmoduleRuntime.finalize(mut rt: CellSysmoduleRuntime) -> i32 {
     rt.initialized = false
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysmoduleRuntime.reset(mut rt: CellSysmoduleRuntime) {
     let n = rt.loaded.len()
     std.slice.fill(mut rt.loaded.items.slice_mut(0u64, n), false)
     rt.initialized = false
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysmoduleRuntime.load_module(mut rt: CellSysmoduleRuntime, id: u16) -> i32 {
     let slot = sysmodule_slot(id)
     if slot < 0i32 {
@@ -277,6 +285,8 @@ pub fn CellSysmoduleRuntime.load_module(mut rt: CellSysmoduleRuntime, id: u16) -
 }
 
 // NID: 0x112A5EE9
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysmoduleRuntime.unload_module(mut rt: CellSysmoduleRuntime, id: u16) -> i32 {
     let slot = sysmodule_slot(id)
     if slot < 0i32 {
@@ -291,6 +301,8 @@ pub fn CellSysmoduleRuntime.unload_module(mut rt: CellSysmoduleRuntime, id: u16)
 }
 
 // NID: 0x5A59E258
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysmoduleRuntime.is_loaded(rt: CellSysmoduleRuntime, id: u16) -> i32 {
     let slot = sysmodule_slot(id)
     if slot < 0i32 {
@@ -303,10 +315,26 @@ pub fn CellSysmoduleRuntime.is_loaded(rt: CellSysmoduleRuntime, id: u16) -> i32 
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysmoduleRuntime.loaded_count(rt: CellSysmoduleRuntime) -> u64 {
     let n: u64 = 0u64
-    for i in 0u64..rt.loaded.len() {
-        if rt.loaded[i] { n = n + 1u64 }
+    let total = rt.loaded.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= total {
+        if rt.loaded[i] { n += 1u64 }
+        if rt.loaded[i + 1u64] { n += 1u64 }
+        if rt.loaded[i + 2u64] { n += 1u64 }
+        if rt.loaded[i + 3u64] { n += 1u64 }
+        if rt.loaded[i + 4u64] { n += 1u64 }
+        if rt.loaded[i + 5u64] { n += 1u64 }
+        if rt.loaded[i + 6u64] { n += 1u64 }
+        if rt.loaded[i + 7u64] { n += 1u64 }
+        i += 8u64
+    }
+    while i < total {
+        if rt.loaded[i] { n += 1u64 }
+        i += 1u64
     }
     n
 }

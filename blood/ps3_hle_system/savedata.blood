@@ -210,11 +210,15 @@ pub fn CellSaveDataRuntime.set_scratch_region(mut rt: CellSaveDataRuntime, base:
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn scratch_reset(mut rt: CellSaveDataRuntime) {
     rt.scratch_next = rt.scratch_base
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn scratch_alloc(mut rt: CellSaveDataRuntime, mut vm: ps3_vm.GuestVm, size: u32) -> u32 {
     let aligned = (size + 0xFu32) & 0xFFFFFFF0u32
     if rt.scratch_next.to_u64() + aligned.to_u64() > rt.scratch_base.to_u64() + rt.scratch_size.to_u64() {
@@ -808,6 +812,7 @@ priv fn process_guest_file_op(rt: CellSaveDataRuntime, mut vm: ps3_vm.GuestVm, d
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn marshal_cbresult_init(mut vm: ps3_vm.GuestVm, addr: u32, result: i32, userdata_ea: u32) {
     let buf: [u8; 20] = [0u8; 20]
     std.bytes.store_u32_be_slice(mut buf, 0u64, result.to_u32())
@@ -1459,6 +1464,8 @@ pub fn CellSaveDataRuntime.delete2(_rt: CellSaveDataRuntime, _container: u32) ->
 }
 
 // Nine-argument PPC64 ELFv1 helper reading userdata from SP + 112
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn savedata_read_arg9(vm: ps3_vm.GuestVm, ctx: ps3_cpu_state.PpuContext) -> u32 {
     let sp = ctx.gpr[1].to_u32()
     vm.read_u64(sp + SAVEDATA_ARG9_SP_OFF).to_u32()

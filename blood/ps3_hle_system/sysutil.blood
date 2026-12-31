@@ -214,6 +214,7 @@ pub fn CellSysutilRuntime.new() -> CellSysutilRuntime {
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn parse_sysutil_lang(s: str) -> Option<i32> {
     if parse_i32_ascii(s) is .Some(n) {
         if n >= 0i32 && n <= 19i32 {
@@ -257,6 +258,8 @@ pub fn CellSysutilRuntime.init_from_env(mut rt: CellSysutilRuntime) needs { std.
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.register_callback(mut rt: CellSysutilRuntime, slot: i32, func_opd: u32, userdata: u32) -> i32 {
     if slot < 0i32 || slot.to_u64() >= CELL_SYSUTIL_MAX_CALLBACKS {
         return CELL_SYSUTIL_ERROR_NUM
@@ -271,6 +274,8 @@ pub fn CellSysutilRuntime.register_callback(mut rt: CellSysutilRuntime, slot: i3
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.unregister_callback(mut rt: CellSysutilRuntime, slot: i32) -> i32 {
     if slot < 0i32 || slot.to_u64() >= CELL_SYSUTIL_MAX_CALLBACKS {
         return CELL_SYSUTIL_ERROR_NUM

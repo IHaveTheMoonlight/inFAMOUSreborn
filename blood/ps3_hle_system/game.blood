@@ -226,6 +226,8 @@ pub fn CellGameRuntime.set_content_path(mut rt: CellGameRuntime, path: str) {
     rt.content_path_resolved = true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellGameRuntime.set_callback_scratch(mut rt: CellGameRuntime, base: u32) {
     rt.cb_scratch_base = base
 }

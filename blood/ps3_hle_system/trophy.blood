@@ -78,10 +78,23 @@ priv fn TrophyContext.empty() -> TrophyContext {
 priv fn trophy_count_unlocked(ctx: TrophyContext) -> u32 {
     let count: u32 = 0u32
     let limit = ctx.total_trophies.to_u64()
-    for i in 0u64..limit {
+    let i: u64 = 0u64
+    while i + 8u64 <= limit {
+        if ctx.unlocked[i] { count += 1u32 }
+        if ctx.unlocked[i + 1u64] { count += 1u32 }
+        if ctx.unlocked[i + 2u64] { count += 1u32 }
+        if ctx.unlocked[i + 3u64] { count += 1u32 }
+        if ctx.unlocked[i + 4u64] { count += 1u32 }
+        if ctx.unlocked[i + 5u64] { count += 1u32 }
+        if ctx.unlocked[i + 6u64] { count += 1u32 }
+        if ctx.unlocked[i + 7u64] { count += 1u32 }
+        i += 8u64
+    }
+    while i < limit {
         if ctx.unlocked[i] {
             count = count + 1u32
         }
+        i += 1u64
     }
     count
 }
@@ -213,6 +226,7 @@ priv fn trophy_slice_eq(a: [u8], b: [u8]) -> bool {
     true
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn find_substr_after(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
     if needle.len() == 0u64 || start + needle.len() > hay.len() {
@@ -556,11 +570,13 @@ pub fn CellTrophyRuntime.get_trophy_unlock_state(rt: CellTrophyRuntime, mut vm: 
     vm.memset(flags_ea, 0u8, 16u64)
     let bits: [u32; 4] = [0u32; 4]
     let limit = rt.contexts[idx].total_trophies.to_u64()
-    for i in 0u64..limit {
+    let i: u64 = 0u64
+    while i < limit {
         if rt.contexts[idx].unlocked[i] {
-            let word = i / 32u64
-            bits[word] = bits[word] | (1u32 << (i % 32u64).to_u32())
+            let word = i >> 5u64
+            bits[word] = bits[word] | (1u32 << (i & 31u64).to_u32())
         }
+        i += 1u64
     }
     vm.write_u32(flags_ea, bits[0u64])
     vm.write_u32(flags_ea + 4u32, bits[1u64])

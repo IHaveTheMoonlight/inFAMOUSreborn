@@ -259,6 +259,7 @@ pub fn rtc_tick_add_days(tick: u64, add: i32) -> u64 {
     rtc_tick_add_seconds(tick, add.to_i64() * CELL_RTC_SEC_PER_DAY)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn rtc_tick_add_years(tick: u64, add: i32) -> u64 {
     let dt = rtc_tick_to_datetime(tick)
@@ -280,6 +281,7 @@ pub fn rtc_tick_add_years(tick: u64, add: i32) -> u64 {
     })
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn rtc_tick_add_months(tick: u64, add: i32) -> u64 {
     let dt = rtc_tick_to_datetime(tick)
@@ -403,14 +405,20 @@ pub fn CellRtcRuntime.new() -> CellRtcRuntime {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellRtcRuntime.set_timezone_offset(mut rt: CellRtcRuntime, minutes: i32) {
     rt.tz_offset_minutes = minutes
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellRtcRuntime.set_fixed_unix_usec(mut rt: CellRtcRuntime, usec: u64) {
     rt.fixed_unix_usec = .Some(usec)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellRtcRuntime.clear_fixed_time(mut rt: CellRtcRuntime) {
     rt.fixed_unix_usec = .None
 }

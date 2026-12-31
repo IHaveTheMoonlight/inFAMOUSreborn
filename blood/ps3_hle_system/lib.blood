@@ -573,6 +573,8 @@ pub fn bytes_to_str_nul(b: [u8]) -> str {
     (try out.into_str()).ok() ?? ""
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn write_guest_fixed_str(mut vm: ps3_vm.GuestVm, addr: u32, s: str, cap: u64) {
     if cap == 0u64 { return }
     let raw: [u8] = s

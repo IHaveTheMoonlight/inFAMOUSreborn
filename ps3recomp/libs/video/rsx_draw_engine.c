@@ -27,10 +27,33 @@
 #define RSX_DE_AVX2  1
 #define RSX_DE_SSE41 1
 #define RSX_DE_SSSE3 1
+#define RSX_DE_SSE2  1
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
 #include <smmintrin.h>
 #define RSX_DE_SSE41 1
 #define RSX_DE_SSSE3 1
+#define RSX_DE_SSE2  1
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSSE3__)
+#include <tmmintrin.h>
+#define RSX_DE_SSSE3 1
+#define RSX_DE_SSE2  1
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE2__)
+#include <emmintrin.h>
+#define RSX_DE_SSE2  1
+#endif
+
+#if defined(_M_ARM64) || (defined(__aarch64__) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__)))
+#include <arm_neon.h>
+#define RSX_DE_NEON 1
+static inline uint32x4_t rsx_de_neon_u32x4(u32 a, u32 b, u32 c, u32 d)
+{
+    uint32x4_t v = vdupq_n_u32(a);
+    v = vsetq_lane_u32(b, v, 1);
+    v = vsetq_lane_u32(c, v, 2);
+    v = vsetq_lane_u32(d, v, 3);
+    return v;
+}
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -69,24 +92,57 @@ static inline u16 rsx_de_rd_be16(const u8* p)
 }
 
 /* Expand a contiguous big-endian index run into compact draw references.
- * The SSSE3 path byte-swaps and interleaves `base_index` four references at
- * a time; the scalar tail is the exact portable fallback. */
+ * The AVX2 path byte-swaps and interleaves eight references (32-byte load)
+ * per iteration, the SSSE3/NEON paths do four, and the scalar tail is the
+ * exact portable fallback.  Reference order is always 0..count-1. */
 static inline void eng_expand_refs_u32(const u8* p, rsx_vertex_ref* dst,
                                        u32 count, u32 base_index)
 {
     u32 i = 0;
+#ifdef RSX_DE_AVX2
+    {
+        const __m256i bs = _mm256_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12,
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        const __m256i base = _mm256_set1_epi32((int)base_index);
+        for (; i + 8u <= count; i += 8u) {
+            const __m256i v = _mm256_shuffle_epi8(
+                _mm256_loadu_si256(
+                    (const __m256i*)(const void*)(p + (size_t)i * 4u)),
+                bs);
+            const __m256i lo = _mm256_unpacklo_epi32(v, base);
+            const __m256i hi = _mm256_unpackhi_epi32(v, base);
+            _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+                                _mm256_permute2x128_si256(lo, hi, 0x20));
+            _mm256_storeu_si256((__m256i*)(void*)(dst + i + 4u),
+                                _mm256_permute2x128_si256(lo, hi, 0x31));
+        }
+    }
+#elif defined(RSX_DE_NEON)
+    {
+        const uint32x4_t base = vdupq_n_u32(base_index);
+        for (; i + 4u <= count; i += 4u) {
+            const uint8x16_t raw = vld1q_u8(p + (size_t)i * 4u);
+            const uint32x4_t v = vreinterpretq_u32_u8(vrev32q_u8(raw));
+            vst1q_u32((u32*)(void*)(dst + i), vzip1q_u32(v, base));
+            vst1q_u32((u32*)(void*)(dst + i + 2u), vzip2q_u32(v, base));
+        }
+    }
+#endif
 #ifdef RSX_DE_SSSE3
-    const __m128i bs = _mm_setr_epi8(
-        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
-    const __m128i base = _mm_set1_epi32((int)base_index);
-    for (; i + 4u <= count; i += 4u) {
-        const __m128i v = _mm_shuffle_epi8(
-            _mm_loadu_si128((const __m128i*)(const void*)(p + (size_t)i * 4u)),
-            bs);
-        _mm_storeu_si128((__m128i*)(void*)(dst + i),
-                         _mm_unpacklo_epi32(v, base));
-        _mm_storeu_si128((__m128i*)(void*)(dst + i + 2u),
-                         _mm_unpackhi_epi32(v, base));
+    {
+        const __m128i bs = _mm_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        const __m128i base = _mm_set1_epi32((int)base_index);
+        for (; i + 4u <= count; i += 4u) {
+            const __m128i v = _mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)(const void*)(p + (size_t)i * 4u)),
+                bs);
+            _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                             _mm_unpacklo_epi32(v, base));
+            _mm_storeu_si128((__m128i*)(void*)(dst + i + 2u),
+                             _mm_unpackhi_epi32(v, base));
+        }
     }
 #endif
     for (; i < count; i++) {
@@ -99,18 +155,50 @@ static inline void eng_expand_refs_u16(const u8* p, rsx_vertex_ref* dst,
                                        u32 count, u32 base_index)
 {
     u32 i = 0;
+#ifdef RSX_DE_AVX2
+    {
+        const __m128i bs16 = _mm_setr_epi8(
+            1, 0,  3, 2,  5, 4,  7, 6,  9, 8,  11, 10,  13, 12,  15, 14);
+        const __m256i base = _mm256_set1_epi32((int)base_index);
+        for (; i + 8u <= count; i += 8u) {
+            const __m128i raw = _mm_loadu_si128(
+                (const __m128i*)(const void*)(p + (size_t)i * 2u));
+            const __m256i v = _mm256_cvtepu16_epi32(
+                _mm_shuffle_epi8(raw, bs16));
+            const __m256i lo = _mm256_unpacklo_epi32(v, base);
+            const __m256i hi = _mm256_unpackhi_epi32(v, base);
+            _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+                                _mm256_permute2x128_si256(lo, hi, 0x20));
+            _mm256_storeu_si256((__m256i*)(void*)(dst + i + 4u),
+                                _mm256_permute2x128_si256(lo, hi, 0x31));
+        }
+    }
+#elif defined(RSX_DE_NEON)
+    {
+        const uint32x4_t base = vdupq_n_u32(base_index);
+        for (; i + 4u <= count; i += 4u) {
+            const uint8x8_t raw = vld1_u8(p + (size_t)i * 2u);
+            const uint16x4_t h = vreinterpret_u16_u8(vrev16_u8(raw));
+            const uint32x4_t v = vmovl_u16(h);
+            vst1q_u32((u32*)(void*)(dst + i), vzip1q_u32(v, base));
+            vst1q_u32((u32*)(void*)(dst + i + 2u), vzip2q_u32(v, base));
+        }
+    }
+#endif
 #ifdef RSX_DE_SSSE3
-    const __m128i bs = _mm_setr_epi8(
-        1, 0, -1, -1,  3, 2, -1, -1,  5, 4, -1, -1,  7, 6, -1, -1);
-    const __m128i base = _mm_set1_epi32((int)base_index);
-    for (; i + 4u <= count; i += 4u) {
-        const __m128i raw = _mm_loadl_epi64(
-            (const __m128i*)(const void*)(p + (size_t)i * 2u));
-        const __m128i v = _mm_shuffle_epi8(raw, bs);
-        _mm_storeu_si128((__m128i*)(void*)(dst + i),
-                         _mm_unpacklo_epi32(v, base));
-        _mm_storeu_si128((__m128i*)(void*)(dst + i + 2u),
-                         _mm_unpackhi_epi32(v, base));
+    {
+        const __m128i bs = _mm_setr_epi8(
+            1, 0, -1, -1,  3, 2, -1, -1,  5, 4, -1, -1,  7, 6, -1, -1);
+        const __m128i base = _mm_set1_epi32((int)base_index);
+        for (; i + 4u <= count; i += 4u) {
+            const __m128i raw = _mm_loadl_epi64(
+                (const __m128i*)(const void*)(p + (size_t)i * 2u));
+            const __m128i v = _mm_shuffle_epi8(raw, bs);
+            _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                             _mm_unpacklo_epi32(v, base));
+            _mm_storeu_si128((__m128i*)(void*)(dst + i + 2u),
+                             _mm_unpackhi_epi32(v, base));
+        }
     }
 #endif
     for (; i < count; i++) {
@@ -610,6 +698,48 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
                     write += 24u;
                 }
 #endif
+#if defined(RSX_DE_SSE2)
+                {
+                    __m128i sv0 = _mm_add_epi32(
+                        _mm_set1_epi32((int)(begin + i)),
+                        _mm_setr_epi32(0, 1, 2, 2));
+                    __m128i sv1 = _mm_add_epi32(
+                        _mm_set1_epi32((int)(begin + i)),
+                        _mm_setr_epi32(1, 3, 2, 3));
+                    __m128i sv2 = _mm_add_epi32(
+                        _mm_set1_epi32((int)(begin + i)),
+                        _mm_setr_epi32(4, 4, 3, 5));
+                    const __m128i step4 = _mm_set1_epi32(4);
+                    for (; i + 4u <= tris; i += 4u) {
+                        u32* out = indices + write;
+                        _mm_storeu_si128((__m128i*)(void*)out, sv0);
+                        _mm_storeu_si128((__m128i*)(void*)(out + 4u), sv1);
+                        _mm_storeu_si128((__m128i*)(void*)(out + 8u), sv2);
+                        sv0 = _mm_add_epi32(sv0, step4);
+                        sv1 = _mm_add_epi32(sv1, step4);
+                        sv2 = _mm_add_epi32(sv2, step4);
+                        write += 12u;
+                    }
+                }
+#elif defined(RSX_DE_NEON)
+                {
+                    const uint32x4_t vb = vdupq_n_u32(begin + i);
+                    uint32x4_t nv0 = vaddq_u32(vb, rsx_de_neon_u32x4(0,1,2,2));
+                    uint32x4_t nv1 = vaddq_u32(vb, rsx_de_neon_u32x4(1,3,2,3));
+                    uint32x4_t nv2 = vaddq_u32(vb, rsx_de_neon_u32x4(4,4,3,5));
+                    const uint32x4_t step4 = vdupq_n_u32(4);
+                    for (; i + 4u <= tris; i += 4u) {
+                        u32* out = indices + write;
+                        vst1q_u32(out, nv0);
+                        vst1q_u32(out + 4u, nv1);
+                        vst1q_u32(out + 8u, nv2);
+                        nv0 = vaddq_u32(nv0, step4);
+                        nv1 = vaddq_u32(nv1, step4);
+                        nv2 = vaddq_u32(nv2, step4);
+                        write += 12u;
+                    }
+                }
+#endif
                 for (; i + 2u <= tris; i += 2u) {
                     const u32 b = begin + i;
                     u32* out = indices + write;
@@ -684,6 +814,57 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
                     write += 24u;
                 }
 #endif
+#if defined(RSX_DE_SSE2)
+                {
+                    const int bi = (int)begin;
+                    const int ti = (int)i;
+                    __m128i fv0 = _mm_add_epi32(
+                        _mm_set1_epi32(bi),
+                        _mm_setr_epi32(0, ti + 1, ti + 2, 0));
+                    __m128i fv1 = _mm_add_epi32(
+                        _mm_set1_epi32(bi),
+                        _mm_setr_epi32(ti + 2, ti + 3, 0, ti + 3));
+                    __m128i fv2 = _mm_add_epi32(
+                        _mm_set1_epi32(bi),
+                        _mm_setr_epi32(ti + 4, 0, ti + 4, ti + 5));
+                    const __m128i fs0 = _mm_setr_epi32(0, 4, 4, 0);
+                    const __m128i fs1 = _mm_setr_epi32(4, 4, 0, 4);
+                    const __m128i fs2 = _mm_setr_epi32(4, 0, 4, 4);
+                    for (; i + 4u <= tris; i += 4u) {
+                        u32* out = indices + write;
+                        _mm_storeu_si128((__m128i*)(void*)out, fv0);
+                        _mm_storeu_si128((__m128i*)(void*)(out + 4u), fv1);
+                        _mm_storeu_si128((__m128i*)(void*)(out + 8u), fv2);
+                        fv0 = _mm_add_epi32(fv0, fs0);
+                        fv1 = _mm_add_epi32(fv1, fs1);
+                        fv2 = _mm_add_epi32(fv2, fs2);
+                        write += 12u;
+                    }
+                }
+#elif defined(RSX_DE_NEON)
+                {
+                    const uint32x4_t vb = vdupq_n_u32(begin);
+                    uint32x4_t fv0 = vaddq_u32(vb,
+                        rsx_de_neon_u32x4(0u, i + 1u, i + 2u, 0u));
+                    uint32x4_t fv1 = vaddq_u32(vb,
+                        rsx_de_neon_u32x4(i + 2u, i + 3u, 0u, i + 3u));
+                    uint32x4_t fv2 = vaddq_u32(vb,
+                        rsx_de_neon_u32x4(i + 4u, 0u, i + 4u, i + 5u));
+                    const uint32x4_t fs0 = rsx_de_neon_u32x4(0,4,4,0);
+                    const uint32x4_t fs1 = rsx_de_neon_u32x4(4,4,0,4);
+                    const uint32x4_t fs2 = rsx_de_neon_u32x4(4,0,4,4);
+                    for (; i + 4u <= tris; i += 4u) {
+                        u32* out = indices + write;
+                        vst1q_u32(out, fv0);
+                        vst1q_u32(out + 4u, fv1);
+                        vst1q_u32(out + 8u, fv2);
+                        fv0 = vaddq_u32(fv0, fs0);
+                        fv1 = vaddq_u32(fv1, fs1);
+                        fv2 = vaddq_u32(fv2, fs2);
+                        write += 12u;
+                    }
+                }
+#endif
                 for (; i < tris; i++) {
                     u32* out = indices + write;
                     const u32 v = begin + 1u + i;
@@ -738,6 +919,47 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
                     write += 24u;
                 }
 #endif
+#if defined(RSX_DE_SSE2)
+                {
+                    const __m128i qb = _mm_set1_epi32(
+                        (int)(begin + q * 2u));
+                    __m128i qv0 = _mm_add_epi32(
+                        qb, _mm_setr_epi32(0, 1, 2, 1));
+                    __m128i qv1 = _mm_add_epi32(
+                        qb, _mm_setr_epi32(3, 2, 2, 3));
+                    __m128i qv2 = _mm_add_epi32(
+                        qb, _mm_setr_epi32(4, 3, 5, 4));
+                    const __m128i qstep = _mm_set1_epi32(4);
+                    for (; q + 2u <= nquads; q += 2u) {
+                        u32* out = indices + write;
+                        _mm_storeu_si128((__m128i*)(void*)out, qv0);
+                        _mm_storeu_si128((__m128i*)(void*)(out + 4u), qv1);
+                        _mm_storeu_si128((__m128i*)(void*)(out + 8u), qv2);
+                        qv0 = _mm_add_epi32(qv0, qstep);
+                        qv1 = _mm_add_epi32(qv1, qstep);
+                        qv2 = _mm_add_epi32(qv2, qstep);
+                        write += 12u;
+                    }
+                }
+#elif defined(RSX_DE_NEON)
+                {
+                    const uint32x4_t qb = vdupq_n_u32(begin + q * 2u);
+                    uint32x4_t qv0 = vaddq_u32(qb, rsx_de_neon_u32x4(0,1,2,1));
+                    uint32x4_t qv1 = vaddq_u32(qb, rsx_de_neon_u32x4(3,2,2,3));
+                    uint32x4_t qv2 = vaddq_u32(qb, rsx_de_neon_u32x4(4,3,5,4));
+                    const uint32x4_t qstep = vdupq_n_u32(4);
+                    for (; q + 2u <= nquads; q += 2u) {
+                        u32* out = indices + write;
+                        vst1q_u32(out, qv0);
+                        vst1q_u32(out + 4u, qv1);
+                        vst1q_u32(out + 8u, qv2);
+                        qv0 = vaddq_u32(qv0, qstep);
+                        qv1 = vaddq_u32(qv1, qstep);
+                        qv2 = vaddq_u32(qv2, qstep);
+                        write += 12u;
+                    }
+                }
+#endif
                 for (; q < nquads; q++) {
                     u32* out = indices + write;
                     const u32 b = begin + q * 2u;
@@ -779,6 +1001,43 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
                 v1 = _mm256_add_epi32(v1, step16);
                 v2 = _mm256_add_epi32(v2, step16);
                 write += 24u;
+            }
+#endif
+#if defined(RSX_DE_SSE2)
+            {
+                const __m128i qb = _mm_set1_epi32((int)(q * 4u));
+                __m128i qv0 = _mm_add_epi32(qb, _mm_setr_epi32(0, 1, 2, 2));
+                __m128i qv1 = _mm_add_epi32(qb, _mm_setr_epi32(3, 0, 4, 5));
+                __m128i qv2 = _mm_add_epi32(qb, _mm_setr_epi32(6, 6, 7, 4));
+                const __m128i qstep = _mm_set1_epi32(8);
+                for (; q + 2u <= nquads; q += 2u) {
+                    u32* out = indices + write;
+                    _mm_storeu_si128((__m128i*)(void*)out, qv0);
+                    _mm_storeu_si128((__m128i*)(void*)(out + 4u), qv1);
+                    _mm_storeu_si128((__m128i*)(void*)(out + 8u), qv2);
+                    qv0 = _mm_add_epi32(qv0, qstep);
+                    qv1 = _mm_add_epi32(qv1, qstep);
+                    qv2 = _mm_add_epi32(qv2, qstep);
+                    write += 12u;
+                }
+            }
+#elif defined(RSX_DE_NEON)
+            {
+                const uint32x4_t qb = vdupq_n_u32(q * 4u);
+                uint32x4_t qv0 = vaddq_u32(qb, rsx_de_neon_u32x4(0,1,2,2));
+                uint32x4_t qv1 = vaddq_u32(qb, rsx_de_neon_u32x4(3,0,4,5));
+                uint32x4_t qv2 = vaddq_u32(qb, rsx_de_neon_u32x4(6,6,7,4));
+                const uint32x4_t qstep = vdupq_n_u32(8);
+                for (; q + 2u <= nquads; q += 2u) {
+                    u32* out = indices + write;
+                    vst1q_u32(out, qv0);
+                    vst1q_u32(out + 4u, qv1);
+                    vst1q_u32(out + 8u, qv2);
+                    qv0 = vaddq_u32(qv0, qstep);
+                    qv1 = vaddq_u32(qv1, qstep);
+                    qv2 = vaddq_u32(qv2, qstep);
+                    write += 12u;
+                }
             }
 #endif
             for (; q < nquads; q++) {

@@ -67,6 +67,20 @@ pub struct FiberRuntime {
     pub rr_cursor: u32
     pub total_switches: u64
     pub fibers: Vec<FiberDescriptor>
+    // Bit i set iff fibers[i] is in_use and ready to run (INITIALIZED/SUSPENDED).
+    priv ready_mask: u64
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn fiber_mark_ready(mut rt: FiberRuntime, idx: u64) {
+    rt.ready_mask = rt.ready_mask | (1u64 << idx)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn fiber_clear_ready(mut rt: FiberRuntime, idx: u64) {
+    rt.ready_mask = rt.ready_mask & ((1u64 << idx) ^ 0xFFFFFFFFFFFFFFFFu64)
 }
 
 pub fn FiberRuntime.new() -> FiberRuntime {
@@ -81,6 +95,7 @@ pub fn FiberRuntime.new() -> FiberRuntime {
         rr_cursor: 0u32,
         total_switches: 0u64,
         fibers,
+        ready_mask: 0u64,
     }
 }
 
@@ -93,6 +108,7 @@ pub fn FiberRuntime.initialize(mut rt: FiberRuntime) -> i32 {
     rt.scheduler_ctx = ps3_cpu_state.PpuContext.new()
     rt.rr_cursor = 0u32
     rt.total_switches = 0u64
+    rt.ready_mask = 0u64
     rt.initialized = true
     ps3_core.CELL_OK
 }
@@ -102,6 +118,7 @@ pub fn FiberRuntime.finalize(mut rt: FiberRuntime) -> i32 {
     for i in 0u64..CELL_FIBER_MAX_FIBERS {
         rt.fibers[i].in_use = false
     }
+    rt.ready_mask = 0u64
     rt.current_fiber = -1i32
     rt.initialized = false
     ps3_core.CELL_OK
@@ -156,6 +173,7 @@ pub fn FiberRuntime.create_fiber_desc(
         saved_ctx: init_ctx,
         has_saved_ctx: true,
     }
+    fiber_mark_ready(mut rt, idx.to_u64())
     .Ok(id)
 }
 
@@ -204,6 +222,7 @@ pub fn FiberRuntime.delete_fiber(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
         return CELL_FIBER_ERROR_BUSY
     }
     rt.fibers[idx].in_use = false
+    fiber_clear_ready(mut rt, idx)
     ps3_core.CELL_OK
 }
 
@@ -245,10 +264,13 @@ pub fn FiberRuntime.switch_fiber(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
     }
     let prev = rt.current_fiber
     if prev >= 0i32 && prev != fiber_id.to_i32() {
-        rt.fibers[prev.to_u64()].state = CELL_FIBER_STATE_SUSPENDED
+        let p = prev.to_u64()
+        rt.fibers[p].state = CELL_FIBER_STATE_SUSPENDED
+        fiber_mark_ready(mut rt, p)
     }
     rt.current_fiber = fiber_id.to_i32()
     rt.fibers[idx].state = CELL_FIBER_STATE_RUNNING
+    fiber_clear_ready(mut rt, idx)
     rt.fibers[idx].switch_count = rt.fibers[idx].switch_count + 1u64
     rt.total_switches = rt.total_switches + 1u64
     ps3_core.CELL_OK
@@ -274,12 +296,14 @@ pub fn FiberRuntime.switch_fiber_with_ctx(
         rt.fibers[p].saved_ctx = copy_ppu_ctx(ppu)
         rt.fibers[p].has_saved_ctx = true
         rt.fibers[p].state = CELL_FIBER_STATE_SUSPENDED
+        fiber_mark_ready(mut rt, p)
     } else if prev < 0i32 {
         rt.scheduler_ctx = copy_ppu_ctx(ppu)
     }
 
     rt.current_fiber = fiber_id.to_i32()
     rt.fibers[idx].state = CELL_FIBER_STATE_RUNNING
+    fiber_clear_ready(mut rt, idx)
     rt.fibers[idx].switch_count = rt.fibers[idx].switch_count + 1u64
     rt.total_switches = rt.total_switches + 1u64
     if rt.fibers[idx].has_saved_ctx {
@@ -295,6 +319,7 @@ pub fn FiberRuntime.yield_fiber(mut rt: FiberRuntime) -> i32 {
     }
     let prev = rt.current_fiber.to_u64()
     rt.fibers[prev].state = CELL_FIBER_STATE_SUSPENDED
+    fiber_mark_ready(mut rt, prev)
     rt.fibers[prev].yield_count = rt.fibers[prev].yield_count + 1u64
     rt.current_fiber = -1i32
     ps3_core.CELL_OK
@@ -312,6 +337,7 @@ pub fn FiberRuntime.yield_fiber_with_ctx(
     rt.fibers[prev].saved_ctx = copy_ppu_ctx(ppu)
     rt.fibers[prev].has_saved_ctx = true
     rt.fibers[prev].state = CELL_FIBER_STATE_SUSPENDED
+    fiber_mark_ready(mut rt, prev)
     rt.fibers[prev].yield_count = rt.fibers[prev].yield_count + 1u64
     rt.current_fiber = -1i32
     ppu = copy_ppu_ctx(rt.scheduler_ctx)
@@ -325,11 +351,13 @@ pub fn FiberRuntime.exit_fiber_with_code(mut rt: FiberRuntime, exit_code: i32) -
     }
     let prev = rt.current_fiber.to_u64()
     rt.fibers[prev].state = CELL_FIBER_STATE_TERMINATED
+    fiber_clear_ready(mut rt, prev)
     rt.fibers[prev].exit_code = exit_code
     if rt.fibers[prev].joined_by is .Some(waiter_id) {
         let w = waiter_id.to_u64()
         if w < CELL_FIBER_MAX_FIBERS && rt.fibers[w].in_use && rt.fibers[w].state == CELL_FIBER_STATE_SLEEPING {
             rt.fibers[w].state = CELL_FIBER_STATE_INITIALIZED
+            fiber_mark_ready(mut rt, w)
         }
         rt.fibers[prev].joined_by = .None
     }
@@ -369,8 +397,10 @@ pub fn FiberRuntime.join_fiber(mut rt: FiberRuntime, fiber_id: u32) -> Result<i3
         return .Ok(rt.fibers[idx].exit_code)
     }
     if rt.current_fiber >= 0i32 {
+        let cur = rt.current_fiber.to_u64()
         rt.fibers[idx].joined_by = .Some(rt.current_fiber.to_u32())
-        rt.fibers[rt.current_fiber.to_u64()].state = CELL_FIBER_STATE_SLEEPING
+        rt.fibers[cur].state = CELL_FIBER_STATE_SLEEPING
+        fiber_clear_ready(mut rt, cur)
         rt.current_fiber = -1i32
     }
     .Err(CELL_FIBER_ERROR_AGAIN)
@@ -435,6 +465,7 @@ pub fn FiberRuntime.sleep(mut rt: FiberRuntime) -> i32 {
     }
     let prev = rt.current_fiber.to_u64()
     rt.fibers[prev].state = CELL_FIBER_STATE_SLEEPING
+    fiber_clear_ready(mut rt, prev)
     rt.current_fiber = -1i32
     ps3_core.CELL_OK
 }
@@ -451,6 +482,7 @@ pub fn FiberRuntime.sleep_with_ctx(
     rt.fibers[prev].saved_ctx = copy_ppu_ctx(ppu)
     rt.fibers[prev].has_saved_ctx = true
     rt.fibers[prev].state = CELL_FIBER_STATE_SLEEPING
+    fiber_clear_ready(mut rt, prev)
     rt.current_fiber = -1i32
     ppu = copy_ppu_ctx(rt.scheduler_ctx)
     ps3_core.CELL_OK
@@ -467,6 +499,7 @@ pub fn FiberRuntime.wakeup(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
         return CELL_FIBER_ERROR_STAT
     }
     rt.fibers[idx].state = CELL_FIBER_STATE_INITIALIZED
+    fiber_mark_ready(mut rt, idx)
     ps3_core.CELL_OK
 }
 
@@ -496,18 +529,41 @@ pub fn FiberRuntime.get_step_pc(rt: FiberRuntime, fiber_id: u32) -> Result<u32, 
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn FiberRuntime.pick_next_ready(mut rt: FiberRuntime) -> Option<u32> {
+    let mask = rt.ready_mask
+    if mask == 0u64 {
+        return .None
+    }
     let best_id: i32 = -1i32
     let best_prio: u32 = 0xFFFFFFFFu32
-    let start = rt.rr_cursor
-    for offset in 0u32..CELL_FIBER_MAX_FIBERS.to_u32() {
-        let idx = ((start + offset) & 63u32).to_u64()
-        let st = rt.fibers[idx].state
-        if rt.fibers[idx].in_use && (st == CELL_FIBER_STATE_INITIALIZED || st == CELL_FIBER_STATE_SUSPENDED) {
-            if rt.fibers[idx].priority < best_prio {
-                best_prio = rt.fibers[idx].priority
-                best_id = idx.to_i32()
-            }
+    let start = rt.rr_cursor & 63u32
+    let start_u64 = start.to_u64()
+    // Scan set bits in round-robin order [start..63] then [0..start), keeping
+    // the first (lowest-id relative to cursor) entry on priority ties.
+    let hi = mask & (0xFFFFFFFFFFFFFFFFu64 << start_u64)
+    let hi_bits = hi
+    while hi_bits != 0u64 {
+        let idx = std.u64.trailing_zeros(hi_bits)
+        let prio = rt.fibers[idx].priority
+        if prio < best_prio {
+            best_prio = prio
+            best_id = idx.to_i32()
         }
+        hi_bits = std.u64.clear_lowest(hi_bits)
+    }
+    let lo = if start_u64 == 0u64 {
+        0u64
+    } else {
+        mask & ((1u64 << start_u64) - 1u64)
+    }
+    let lo_bits = lo
+    while lo_bits != 0u64 {
+        let idx = std.u64.trailing_zeros(lo_bits)
+        let prio = rt.fibers[idx].priority
+        if prio < best_prio {
+            best_prio = prio
+            best_id = idx.to_i32()
+        }
+        lo_bits = std.u64.clear_lowest(lo_bits)
     }
     if best_id < 0i32 {
         return .None

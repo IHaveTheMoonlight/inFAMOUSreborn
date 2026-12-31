@@ -91,13 +91,12 @@ pub fn native_spurs_dag_complete_job(
         v += 1u64
     }
 
-    // Count newly ready jobs without mutating. For typical SPURS task counts use
-    // a local remaining-degree copy (O(num_jobs + edges), exact for duplicate
-    // edges); larger job counts keep the zero-scratch prior-occurrence count,
-    // bounded as soon as a dependent's threshold is reached.
-    let ready_count: u32 = 0u32
+    // For typical SPURS task counts, apply the decrements to a local copy while
+    // counting ready dependents, validate capacity, then commit the copy and the
+    // ready queue in one pass (exact for duplicate edges, no second edge walk).
     if num_jobs <= 128u32 && edge_count >= 16u64 {
         let rem: [u16; 128] = [0u16; 128]
+        let ready_tmp: [u32; 128] = [0u32; 128]
         let d: u32 = 0u32
         while d + 16u32 <= num_jobs {
             let du = d.to_u64()
@@ -110,42 +109,76 @@ pub fn native_spurs_dag_complete_job(
         for k in tail_d..n_d {
             rem[k] = in_degree[k]
         }
+        let ready_count: u32 = 0u32
         let i: u64 = start_idx
         while i < end_idx {
-            let dep = edge_targets[i].to_u64()
+            let dep_u = edge_targets[i]
+            let dep = dep_u.to_u64()
             let cur = rem[dep].to_u32()
             if cur > 0u32 {
                 let next_deg = cur - 1u32
                 rem[dep] = next_deg.to_u16()
                 if next_deg == 0u32 {
+                    ready_tmp[ready_count.to_u64()] = dep_u
                     ready_count += 1u32
                 }
             }
             i += 1u64
         }
-    } else {
-        let i1: u64 = start_idx
-        while i1 < end_idx {
-            let dep = edge_targets[i1]
-            let degree = in_degree[dep.to_u64()].to_u32()
-            if degree > 0u32 {
-                let prior: u32 = 0u32
-                let j: u64 = start_idx
-                while j < i1 {
-                    if edge_targets[j] == dep {
-                        prior += 1u32
-                        if prior >= degree {
-                            break
-                        }
-                    }
-                    j += 1u64
-                }
-                if degree == prior + 1u32 {
-                    ready_count += 1u32
-                }
-            }
-            i1 += 1u64
+        if ready_count > max_ready {
+            return -2i32
         }
+
+        // Capacity is sufficient: write back degrees and fill out_ready.
+        let d2: u32 = 0u32
+        while d2 + 16u32 <= num_jobs {
+            let du2 = d2.to_u64()
+            let degv2 = std.simd.u16x16.load_slice(rem, du2)
+            std.simd.u16x16.store_slice(degv2, mut in_degree, du2)
+            d2 += 16u32
+        }
+        let tail_d2 = d2.to_u64()
+        for k2 in tail_d2..n_d {
+            in_degree[k2] = rem[k2]
+        }
+        let rc_u64 = ready_count.to_u64()
+        let r: u64 = 0u64
+        while r + 8u64 <= rc_u64 {
+            let rv = std.simd.u32x8.load_slice(ready_tmp, r)
+            std.simd.u32x8.store_slice(rv, mut out_ready, r)
+            r += 8u64
+        }
+        while r < rc_u64 {
+            out_ready[r] = ready_tmp[r]
+            r += 1u64
+        }
+        return ready_count.to_i32()
+    }
+
+    // Larger job counts: zero-scratch prior-occurrence count, bounded as soon
+    // as a dependent's threshold is reached.
+    let ready_count: u32 = 0u32
+    let i1: u64 = start_idx
+    while i1 < end_idx {
+        let dep = edge_targets[i1]
+        let degree = in_degree[dep.to_u64()].to_u32()
+        if degree > 0u32 {
+            let prior: u32 = 0u32
+            let j: u64 = start_idx
+            while j < i1 {
+                if edge_targets[j] == dep {
+                    prior += 1u32
+                    if prior >= degree {
+                        break
+                    }
+                }
+                j += 1u64
+            }
+            if degree == prior + 1u32 {
+                ready_count += 1u32
+            }
+        }
+        i1 += 1u64
     }
     if ready_count > max_ready {
         return -2i32

@@ -850,20 +850,32 @@ priv fn extract_basename(path: str) -> str {
     let n = raw.len()
     let slash_vec = std.simd.u8x32.splat(0x2Fu8)
     let backslash_vec = std.simd.u8x32.splat(0x5Cu8)
+    let slash64 = std.simd.u8x64.splat(0x2Fu8)
+    let backslash64 = std.simd.u8x64.splat(0x5Cu8)
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x64.load_slice(raw, i)
+        let v1 = std.simd.u8x64.load_slice(raw, i + 64u64)
+        let m0 = std.simd.boolx64.bitmask(v0 == slash64)
+            | std.simd.boolx64.bitmask(v0 == backslash64)
+        let m1 = std.simd.boolx64.bitmask(v1 == slash64)
+            | std.simd.boolx64.bitmask(v1 == backslash64)
+        if m1 != 0u64 {
+            let high = 63u64 - std.u64.leading_zeros(m1)
+            start = i + 64u64 + high + 1u64
+        } else if m0 != 0u64 {
+            let high = 63u64 - std.u64.leading_zeros(m0)
+            start = i + high + 1u64
+        }
+        i += 128u64
+    }
     while i + 64u64 <= n {
-        let v0 = std.simd.u8x32.load_slice(raw, i)
-        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
-        let m0 = std.simd.boolx32.bitmask(v0 == slash_vec)
-            | std.simd.boolx32.bitmask(v0 == backslash_vec)
-        let m1 = std.simd.boolx32.bitmask(v1 == slash_vec)
-            | std.simd.boolx32.bitmask(v1 == backslash_vec)
-        if m1 != 0u32 {
-            let high = 31u32 - std.u32.leading_zeros(m1)
-            start = i + 32u64 + high.to_u64() + 1u64
-        } else if m0 != 0u32 {
-            let high = 31u32 - std.u32.leading_zeros(m0)
-            start = i + high.to_u64() + 1u64
+        let v = std.simd.u8x64.load_slice(raw, i)
+        let mask = std.simd.boolx64.bitmask(v == slash64)
+            | std.simd.boolx64.bitmask(v == backslash64)
+        if mask != 0u64 {
+            let high = 63u64 - std.u64.leading_zeros(mask)
+            start = i + high + 1u64
         }
         i += 64u64
     }
@@ -1228,6 +1240,14 @@ priv fn str_starts_with(s: str, prefix: str) -> bool {
     let plen = pb.len()
     if plen > sb.len() { return false }
     let i: u64 = 0u64
+    while i + 64u64 <= plen {
+        let a = std.simd.u8x64.load_slice(sb, i)
+        let b = std.simd.u8x64.load_slice(pb, i)
+        if std.simd.boolx64.bitmask(a != b) != 0u64 {
+            return false
+        }
+        i += 64u64
+    }
     while i + 32u64 <= plen {
         let a = std.simd.u8x32.load_slice(sb, i)
         let b = std.simd.u8x32.load_slice(pb, i)
@@ -1263,6 +1283,34 @@ priv fn str_slice(s: str, from: u64, to: u64) -> str {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
+priv fn str_match_sub(sb: [u8], nb: [u8], pos: u64) -> bool {
+    let nlen = nb.len()
+    let j: u64 = 1u64
+    while j + 64u64 <= nlen {
+        let av = std.simd.u8x64.load_slice(sb, pos + j)
+        let bv = std.simd.u8x64.load_slice(nb, j)
+        if std.simd.boolx64.bitmask(av != bv) != 0u64 {
+            return false
+        }
+        j += 64u64
+    }
+    while j + 32u64 <= nlen {
+        let av = std.simd.u8x32.load_slice(sb, pos + j)
+        let bv = std.simd.u8x32.load_slice(nb, j)
+        if std.simd.boolx32.bitmask(av != bv) != 0u32 {
+            return false
+        }
+        j += 32u64
+    }
+    while j < nlen {
+        if sb[pos + j] != nb[j] { return false }
+        j += 1u64
+    }
+    true
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn str_find_sub(s: str, needle: str) -> Option<u64> {
     let sb: [u8] = s
     let nb: [u8] = needle
@@ -1272,55 +1320,32 @@ priv fn str_find_sub(s: str, needle: str) -> Option<u64> {
     if nlen > slen { return .None }
     let limit = slen - nlen + 1u64
     let first = nb[0]
+    let first64 = std.simd.u8x64.splat(first)
     let first_vec = std.simd.u8x32.splat(first)
     let i: u64 = 0u64
+    while i + 64u64 <= limit {
+        let mask = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(sb, i) == first64)
+        let m = mask
+        while m != 0u64 {
+            let pos = i + std.u64.trailing_zeros(m)
+            if str_match_sub(sb, nb, pos) { return .Some(pos) }
+            m = std.u64.clear_lowest(m)
+        }
+        i += 64u64
+    }
     while i + 32u64 <= limit {
         let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(sb, i) == first_vec)
         let m = mask
         while m != 0u32 {
             let pos = i + std.u32.trailing_zeros(m).to_u64()
-            let ok = true
-            let j: u64 = 1u64
-            while j + 32u64 <= nlen {
-                let av = std.simd.u8x32.load_slice(sb, pos + j)
-                let bv = std.simd.u8x32.load_slice(nb, j)
-                if std.simd.boolx32.bitmask(av != bv) != 0u32 {
-                    ok = false
-                    break
-                }
-                j += 32u64
-            }
-            if ok {
-                while j < nlen {
-                    if sb[pos + j] != nb[j] { ok = false; break }
-                    j += 1u64
-                }
-            }
-            if ok { return .Some(pos) }
+            if str_match_sub(sb, nb, pos) { return .Some(pos) }
             m = m & (m - 1u32)
         }
         i += 32u64
     }
     while i < limit {
-        if sb[i] == first {
-            let ok = true
-            let j: u64 = 1u64
-            while j + 32u64 <= nlen {
-                let av = std.simd.u8x32.load_slice(sb, i + j)
-                let bv = std.simd.u8x32.load_slice(nb, j)
-                if std.simd.boolx32.bitmask(av != bv) != 0u32 {
-                    ok = false
-                    break
-                }
-                j += 32u64
-            }
-            if ok {
-                while j < nlen {
-                    if sb[i + j] != nb[j] { ok = false; break }
-                    j += 1u64
-                }
-            }
-            if ok { return .Some(i) }
+        if sb[i] == first && str_match_sub(sb, nb, i) {
+            return .Some(i)
         }
         i += 1u64
     }

@@ -467,12 +467,26 @@ pub fn sys_cond_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -
         return set_ret(mut ctx, ps3_core.CELL_ESRCH)
     }
     let tid = ctx.thread_id
-    // If a cooperative waiter was already signalled, complete the wait now
-    for i in 0u64..kernel.conds[cidx].waiters.len() {
-        if kernel.conds[cidx].waiters[i].tid == tid && kernel.conds[cidx].waiters[i].signalled {
-            let rc = kernel.cond_complete_wait(cond_id, tid)
-            return set_ret(mut ctx, rc)
+    // If a cooperative waiter was already signalled, complete the wait now.
+    let wcount = kernel.conds[cidx].waiters.len()
+    let widx_opt: Option<u64> = .None
+    let wi: u64 = 0u64
+    while wi < wcount {
+        let w = kernel.conds[cidx].waiters[wi]
+        if w.tid == tid && w.signalled {
+            widx_opt = .Some(wi)
+            break
         }
+        wi += 1u64
+    }
+    if widx_opt is .Some(widx) {
+        let saved_depth = kernel.conds[cidx].waiters[widx].saved_lock_count
+        let mid = kernel.conds[cidx].mutex_id
+        remove_cond_waiter_at(mut kernel.conds[cidx].waiters, widx)
+        let midx = (mid - 1u32).to_u64()
+        kernel.mutexes[midx].owner_tid = tid
+        kernel.mutexes[midx].lock_count = saved_depth
+        return set_ret(mut ctx, ps3_core.CELL_OK)
     }
     let mid = kernel.conds[cidx].mutex_id
     if mid == 0u32 || mid.to_u64() > kernel.mutexes.len() {

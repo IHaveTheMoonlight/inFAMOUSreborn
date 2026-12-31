@@ -318,6 +318,76 @@ pub fn native_spurs_sum_dma_list_bytes(
     let total: u64 = 0u64
     let zero8 = std.simd.u64x8.splat(0u64)
     let vm_len8 = std.simd.u64x8.splat(vm_len)
+    while off + 128u64 <= end {
+        let a0 = std.bytes.load_u64_be(vm, off)
+        let a1 = std.bytes.load_u64_be(vm, off + 8u64)
+        let a2 = std.bytes.load_u64_be(vm, off + 16u64)
+        let a3 = std.bytes.load_u64_be(vm, off + 24u64)
+        let a4 = std.bytes.load_u64_be(vm, off + 32u64)
+        let a5 = std.bytes.load_u64_be(vm, off + 40u64)
+        let a6 = std.bytes.load_u64_be(vm, off + 48u64)
+        let a7 = std.bytes.load_u64_be(vm, off + 56u64)
+        let b0 = std.bytes.load_u64_be(vm, off + 64u64)
+        let b1 = std.bytes.load_u64_be(vm, off + 72u64)
+        let b2 = std.bytes.load_u64_be(vm, off + 80u64)
+        let b3 = std.bytes.load_u64_be(vm, off + 88u64)
+        let b4 = std.bytes.load_u64_be(vm, off + 96u64)
+        let b5 = std.bytes.load_u64_be(vm, off + 104u64)
+        let b6 = std.bytes.load_u64_be(vm, off + 112u64)
+        let b7 = std.bytes.load_u64_be(vm, off + 120u64)
+        let sizes_a = std.simd.u64x8.from_array([
+            (a0 >> 32u64) & 0x7FFFu64,
+            (a1 >> 32u64) & 0x7FFFu64,
+            (a2 >> 32u64) & 0x7FFFu64,
+            (a3 >> 32u64) & 0x7FFFu64,
+            (a4 >> 32u64) & 0x7FFFu64,
+            (a5 >> 32u64) & 0x7FFFu64,
+            (a6 >> 32u64) & 0x7FFFu64,
+            (a7 >> 32u64) & 0x7FFFu64,
+        ])
+        let sizes_b = std.simd.u64x8.from_array([
+            (b0 >> 32u64) & 0x7FFFu64,
+            (b1 >> 32u64) & 0x7FFFu64,
+            (b2 >> 32u64) & 0x7FFFu64,
+            (b3 >> 32u64) & 0x7FFFu64,
+            (b4 >> 32u64) & 0x7FFFu64,
+            (b5 >> 32u64) & 0x7FFFu64,
+            (b6 >> 32u64) & 0x7FFFu64,
+            (b7 >> 32u64) & 0x7FFFu64,
+        ])
+        let eals_a = std.simd.u64x8.from_array([
+            a0.to_u32().to_u64(),
+            a1.to_u32().to_u64(),
+            a2.to_u32().to_u64(),
+            a3.to_u32().to_u64(),
+            a4.to_u32().to_u64(),
+            a5.to_u32().to_u64(),
+            a6.to_u32().to_u64(),
+            a7.to_u32().to_u64(),
+        ])
+        let eals_b = std.simd.u64x8.from_array([
+            b0.to_u32().to_u64(),
+            b1.to_u32().to_u64(),
+            b2.to_u32().to_u64(),
+            b3.to_u32().to_u64(),
+            b4.to_u32().to_u64(),
+            b5.to_u32().to_u64(),
+            b6.to_u32().to_u64(),
+            b7.to_u32().to_u64(),
+        ])
+        if !std.simd.boolx8.all(sizes_a != zero8)
+            || !std.simd.boolx8.all(sizes_b != zero8)
+            || !std.simd.boolx8.all(eals_a + sizes_a <= vm_len8)
+            || !std.simd.boolx8.all(eals_b + sizes_b <= vm_len8)
+        {
+            return -1i32
+        }
+        total += std.simd.u64x8.reduce_add(sizes_a) + std.simd.u64x8.reduce_add(sizes_b)
+        if total > 0x7FFFFFFFu64 {
+            return -1i32
+        }
+        off += 128u64
+    }
     while off + 64u64 <= end {
         let r0 = std.bytes.load_u64_be(vm, off)
         let r1 = std.bytes.load_u64_be(vm, off + 8u64)

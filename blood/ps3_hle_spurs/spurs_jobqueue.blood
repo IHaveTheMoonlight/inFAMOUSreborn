@@ -166,6 +166,34 @@ pub fn read_dma_list_from_guest(vm: ps3_vm.GuestVm, list_ea: u32, byte_size: u32
     let count = (byte_size / 8u32).to_u64()
     let out = Vec.with_capacity<DmaListEntry>(count)
     let i: u64 = 0u64
+    while i + 16u64 <= count {
+        let off = i.to_u32() * 8u32
+        let q0 = vm.read_u128(list_ea + off)
+        let q1 = vm.read_u128(list_ea + off + 16u32)
+        let q2 = vm.read_u128(list_ea + off + 32u32)
+        let q3 = vm.read_u128(list_ea + off + 48u32)
+        let q4 = vm.read_u128(list_ea + off + 64u32)
+        let q5 = vm.read_u128(list_ea + off + 80u32)
+        let q6 = vm.read_u128(list_ea + off + 96u32)
+        let q7 = vm.read_u128(list_ea + off + 112u32)
+        out.push(decode_dma_list_element(q0.hi_u64()))
+        out.push(decode_dma_list_element(q0.lo_u64()))
+        out.push(decode_dma_list_element(q1.hi_u64()))
+        out.push(decode_dma_list_element(q1.lo_u64()))
+        out.push(decode_dma_list_element(q2.hi_u64()))
+        out.push(decode_dma_list_element(q2.lo_u64()))
+        out.push(decode_dma_list_element(q3.hi_u64()))
+        out.push(decode_dma_list_element(q3.lo_u64()))
+        out.push(decode_dma_list_element(q4.hi_u64()))
+        out.push(decode_dma_list_element(q4.lo_u64()))
+        out.push(decode_dma_list_element(q5.hi_u64()))
+        out.push(decode_dma_list_element(q5.lo_u64()))
+        out.push(decode_dma_list_element(q6.hi_u64()))
+        out.push(decode_dma_list_element(q6.lo_u64()))
+        out.push(decode_dma_list_element(q7.hi_u64()))
+        out.push(decode_dma_list_element(q7.lo_u64()))
+        i = i + 16u64
+    }
     while i + 8u64 <= count {
         let off = i.to_u32() * 8u32
         let q0 = vm.read_u128(list_ea + off)
@@ -970,46 +998,48 @@ priv fn jq_is_completed(q: SpursJobQueueSlot, id: u32) -> bool {
     if q.last_completed_id == id {
         return true
     }
-    let ring_mask = (CELL_SPURS_JQ_MAX_JOBS - 1u64).to_u32()
     let head = q.completed_head
     let cnt = q.completed_count
     let ring_cap = CELL_SPURS_JQ_MAX_JOBS.to_u32()
     let span0 = if cnt < ring_cap - head { cnt } else { ring_cap - head }
     let target = std.simd.u32x16.splat(id)
-    let k: u32 = 0u32
-    while k + 16u32 <= span0 {
-        let pos = head + k
-        let mask = std.simd.boolx16.bitmask(
-            std.simd.u32x16.load_slice(q.completed_ids, pos.to_u64()) == target,
-        )
-        if mask != 0u32 {
-            return true
-        }
-        k += 16u32
-    }
-    while k < span0 {
-        let pos = (head + k) & ring_mask
-        if q.completed_ids[pos.to_u64()] == id {
-            return true
-        }
-        k += 1u32
-    }
     let rem = cnt - span0
-    let k2: u32 = 0u32
-    while k2 + 16u32 <= rem {
+
+    // Scan newest-to-oldest: wrapped tail [0..rem) first, then [head..head+span0).
+    let k2 = rem
+    while k2 >= 16u32 {
+        let start = k2 - 16u32
         let mask = std.simd.boolx16.bitmask(
-            std.simd.u32x16.load_slice(q.completed_ids, k2.to_u64()) == target,
+            std.simd.u32x16.load_slice(q.completed_ids, start.to_u64()) == target,
         )
         if mask != 0u32 {
             return true
         }
-        k2 += 16u32
+        k2 = start
     }
-    while k2 < rem {
+    while k2 > 0u32 {
+        k2 = k2 - 1u32
         if q.completed_ids[k2.to_u64()] == id {
             return true
         }
-        k2 += 1u32
+    }
+
+    let k: u32 = span0
+    while k >= 16u32 {
+        let start = k - 16u32
+        let mask = std.simd.boolx16.bitmask(
+            std.simd.u32x16.load_slice(q.completed_ids, (head + start).to_u64()) == target,
+        )
+        if mask != 0u32 {
+            return true
+        }
+        k = start
+    }
+    while k > 0u32 {
+        k = k - 1u32
+        if q.completed_ids[(head + k).to_u64()] == id {
+            return true
+        }
     }
     false
 }

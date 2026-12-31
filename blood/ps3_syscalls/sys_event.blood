@@ -28,10 +28,7 @@ pub fn Lv2Kernel.event_queue_create_direct(mut kernel: Lv2Kernel, key: u64, size
             idx
         },
     }
-    let buf: Vec<SysEvent> = []
-    for _i in 0u64..cap {
-        buf.push(SysEvent {})
-    }
+    let buf = Vec.filled<SysEvent>(cap, SysEvent {})
     kernel.event_queues[slot].active = true
     kernel.event_queues[slot].protocol = SYS_SYNC_PRIORITY
     kernel.event_queues[slot].queue_type = SYS_PPU_QUEUE
@@ -231,18 +228,21 @@ pub fn sys_event_queue_tryreceive(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.
     }
     let max_count: u64 = if max_count_in <= 0i32 { 1u64 } else { max_count_in.to_u64() }
     let received: u64 = 0u64
-    if event_ea != 0u32 {
-        while received < max_count {
-            let .Some(evt) = kernel.event_queue_pop_by_id(qid) else { break }
+    let head = kernel.event_queues[idx].head
+    let cap = kernel.event_queues[idx].capacity
+    let available = kernel.event_queues[idx].count
+    let n_pop = if max_count < available { max_count } else { available }
+    let cur_head = head
+    while received < n_pop {
+        let evt = kernel.event_queues[idx].buffer[cur_head]
+        cur_head = if cur_head + 1u64 == cap { 0u64 } else { cur_head + 1u64 }
+        if event_ea != 0u32 {
             write_event_to_guest(mut vm, event_ea + (received * 32u64).to_u32(), evt)
-            received = received + 1u64
         }
-    } else {
-        while received < max_count {
-            let .Some(_evt) = kernel.event_queue_pop_by_id(qid) else { break }
-            received = received + 1u64
-        }
+        received = received + 1u64
     }
+    kernel.event_queues[idx].head = cur_head
+    kernel.event_queues[idx].count = available - received
     if count_ea != 0u32 {
         vm.write_u32(count_ea, received.to_u32())
     }

@@ -306,9 +306,9 @@ pub fn SpursRuntime.select_ready_workload(rt: SpursRuntime, spurs_ea: u32, spu_n
     let best_prio: u32 = 256u32
     while mask != 0u32 {
         let wid = std.u32.trailing_zeros(mask)
-        let wi = wid.to_u64()
-        if rt.workloads[wi].spurs_ea == spurs_ea && rt.workloads[wi].ready_count != 0u32 {
-            let p = rt.workloads[wi].priority[spu_idx].to_u32()
+        let w = rt.workloads[wid.to_u64()]
+        if w.spurs_ea == spurs_ea && w.ready_count != 0u32 {
+            let p = w.priority[spu_idx].to_u32()
             if p < best_prio {
                 best_prio = p
                 best_wid = wid.to_i32()

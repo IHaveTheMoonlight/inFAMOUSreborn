@@ -400,32 +400,6 @@ pub const LV2_EQUEUE_HT_WORDS: u64 = 3u64
 pub const LV2_EQUEUE_OUT_WORDS: u64 = 4u64
 
 @inline(always)
-@overflow(wrap)
-@budget(max_heap_allocs: 0)
-priv fn sc_fast_equeue_geometry_ok(ring: [u64], cap: u32, htc: [u32]) -> bool {
-    if cap == 0u32 || htc.len() < LV2_EQUEUE_HT_WORDS {
-        return false
-    }
-    if ring.len() < cap.to_u64() * LV2_EQUEUE_EVENT_WORDS {
-        return false
-    }
-    let head = htc[LV2_EQUEUE_HT_HEAD]
-    let tail = htc[LV2_EQUEUE_HT_TAIL]
-    let count = htc[LV2_EQUEUE_HT_COUNT]
-    if head >= cap || tail >= cap || count > cap {
-        return false
-    }
-    let cap_u64 = cap.to_u64()
-    let sum = head.to_u64() + count.to_u64()
-    let expected_tail = if sum >= cap_u64 {
-        (sum - cap_u64).to_u32()
-    } else {
-        sum.to_u32()
-    }
-    tail == expected_tail
-}
-
-@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_lv2_equeue_ring_push(
@@ -437,14 +411,27 @@ pub fn native_lv2_equeue_ring_push(
     d2: u64,
     d3: u64,
 ) -> i32 {
-    if !sc_fast_equeue_geometry_ok(ring, cap, head_tail_cnt) {
+    if cap == 0u32 || head_tail_cnt.len() < LV2_EQUEUE_HT_WORDS {
         return -1i32
     }
-    let count = head_tail_cnt[LV2_EQUEUE_HT_COUNT]
-    if count >= cap {
+    if ring.len() < cap.to_u64() * LV2_EQUEUE_EVENT_WORDS {
         return -1i32
     }
+    let head = head_tail_cnt[LV2_EQUEUE_HT_HEAD]
     let tail = head_tail_cnt[LV2_EQUEUE_HT_TAIL]
+    let count = head_tail_cnt[LV2_EQUEUE_HT_COUNT]
+    if head >= cap || tail >= cap || count >= cap {
+        return -1i32
+    }
+    let sum = head.to_u64() + count.to_u64()
+    let expected_tail = if sum >= cap.to_u64() {
+        (sum - cap.to_u64()).to_u32()
+    } else {
+        sum.to_u32()
+    }
+    if tail != expected_tail {
+        return -1i32
+    }
     let off = tail.to_u64() * LV2_EQUEUE_EVENT_WORDS
     let evt = std.simd.u64x4.from_array([src, d1, d2, d3])
     std.simd.u64x4.store_slice(evt, mut ring, off)
@@ -467,14 +454,30 @@ pub fn native_lv2_equeue_ring_pop(
     if out4.len() < LV2_EQUEUE_OUT_WORDS {
         return -1i32
     }
-    if !sc_fast_equeue_geometry_ok(ring, cap, head_tail_cnt) {
+    if cap == 0u32 || head_tail_cnt.len() < LV2_EQUEUE_HT_WORDS {
         return -1i32
     }
+    if ring.len() < cap.to_u64() * LV2_EQUEUE_EVENT_WORDS {
+        return -1i32
+    }
+    let head = head_tail_cnt[LV2_EQUEUE_HT_HEAD]
+    let tail = head_tail_cnt[LV2_EQUEUE_HT_TAIL]
     let count = head_tail_cnt[LV2_EQUEUE_HT_COUNT]
+    if head >= cap || tail >= cap || count > cap {
+        return -1i32
+    }
+    let sum = head.to_u64() + count.to_u64()
+    let expected_tail = if sum >= cap.to_u64() {
+        (sum - cap.to_u64()).to_u32()
+    } else {
+        sum.to_u32()
+    }
+    if tail != expected_tail {
+        return -1i32
+    }
     if count == 0u32 {
         return 0i32
     }
-    let head = head_tail_cnt[LV2_EQUEUE_HT_HEAD]
     let off = head.to_u64() * LV2_EQUEUE_EVENT_WORDS
     let evt = std.simd.u64x4.load_slice(ring, off)
     std.simd.u64x4.store_slice(evt, mut out4, 0u64)

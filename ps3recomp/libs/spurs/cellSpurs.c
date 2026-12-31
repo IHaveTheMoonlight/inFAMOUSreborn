@@ -325,17 +325,18 @@ static EventFlagSync* ef_sync_get(uint32_t ea)
 
 /* Per-thread last-hit slot in front of the bucket lookup. Slots are never
  * moved, and re-initialization leaves initialized=0 until the slot is rebuilt,
- * so validating initialized+ea makes the cached pointer safe across churn. */
+ * so validating initialized+ea makes the cached pointer safe across churn.
+ * (The slot's own ea is the key: a separate TLS copy of the last ea was
+ * redundant and made every hit load two TLS words instead of one.) */
 static SPU_PM_TLS EventFlagSync* s_ef_last_sync;
-static SPU_PM_TLS uint32_t       s_ef_last_ea;
 static SPURS_ALWAYS_INLINE EventFlagSync* ef_sync_get_fast(uint32_t ea)
 {
     EventFlagSync* s = s_ef_last_sync;
-    if (__builtin_expect(s && s_ef_last_ea == ea &&
+    if (__builtin_expect(s &&
                          __atomic_load_n(&s->initialized, __ATOMIC_ACQUIRE) && s->ea == ea, 1))
         return s;
     s = ef_sync_get(ea);
-    if (s) { s_ef_last_sync = s; s_ef_last_ea = ea; }
+    if (s) s_ef_last_sync = s;
     return s;
 }
 
@@ -2642,7 +2643,10 @@ static void v242a_lean_bit_init(void)
     s_lean_bit_lite = li; s_lean_bit_lb = lb;
     fprintf(stderr, "[LEAN] v242A lean components 0x%02X, lite components 0x%02X (V241A_LEAN_BITS / V242A_LITE_BITS)\n", lb, li);
 }
-static SPURS_ALWAYS_INLINE int v242a_lean_bit_ex(int bit, int lean_on)
+/* Slow/init body of the v242A lean component switch. Kept out of line so the
+ * hot policy checks (EventFlagWait, lane chain, prewake, taskwait) do not
+ * inline the env parse / lite-feature resolution and spill around them. */
+static SPURS_NOINLINE int v242a_lean_bit_ex_slow(int bit, int lean_on)
 {
     if (__builtin_expect(s_lean_bit_lb < 0, 0)) v242a_lean_bit_init();
     if (lean_on) {
@@ -2661,7 +2665,48 @@ static SPURS_ALWAYS_INLINE int v242a_lean_bit_ex(int bit, int lean_on)
     if (s_v242a_lite.mode == 0) return 0;
     return (s_lean_bit_lite & bit) && v242a_feat(&s_v242a_lite, 0);
 }
-static SPURS_ALWAYS_INLINE int v242a_lean_bit(int bit) { return v242a_lean_bit_ex(bit, v241a_lean()); }
+static SPURS_NOINLINE int v242a_lean_bit_slow(int bit)
+{
+    return v242a_lean_bit_ex_slow(bit, v241a_lean());
+}
+/* Fast resolved-state path; any one-time init or the audkeep feature falls
+ * back to the out-of-line body above. Exact same result in every state. */
+static SPURS_ALWAYS_INLINE int v242a_lean_bit_with_lean(int bit, int lean_on)
+{
+    if (__builtin_expect(s_lean_bit_lb < 0, 0)) return v242a_lean_bit_ex_slow(bit, lean_on);
+    if (lean_on) {
+        if (bit == 0x02 && (s_lean_bit_lb & 0x02)) return v242a_lean_bit_ex_slow(bit, lean_on);
+        return (s_lean_bit_lb & bit) != 0;
+    }
+    const int lm = s_v242a_lite.mode;
+    if (__builtin_expect(lm == -2, 0)) return v242a_lean_bit_ex_slow(bit, lean_on);
+    if (lm <= 0) return 0;   /* lm==0 off; lm<0 follows the (off) lean state */
+    if (s_v242a_lite.phase >= 0) {
+        extern volatile int g_ab_phase;
+        const int ph = s_v242a_lite.phase;
+        if (!(ph < 2 ? ((g_ab_phase & 1) == ph) : (((g_ab_phase >> 1) & 1) == (ph & 1))))
+            return 0;
+    }
+    return (s_lean_bit_lite & bit) != 0;
+}
+static SPURS_ALWAYS_INLINE int v242a_lean_bit(int bit)
+{
+    extern volatile int g_ab_phase;
+    if (__builtin_expect(s_lean_bit_lb < 0 || s_lean_mode == -2, 0))
+        return v242a_lean_bit_slow(bit);
+#ifdef _WIN32
+    int on;
+    if (s_lean_mode < 0) {
+        const unsigned c = s_lean_chk_calls++;
+        if (__builtin_expect(c == 0u || (c & 0x3FFFu) == 0u, 0)) v241a_lean_probe_auto();
+        on = s_lean_auto;
+    } else on = s_lean_mode;
+#else
+    int on = s_lean_mode > 0;
+#endif
+    if (on && s_lean_phase >= 0 && ((g_ab_phase & 1) != (s_lean_phase & 1))) on = 0;
+    return v242a_lean_bit_with_lean(bit, on);
+}
 static int s_tw_event_cfg_on = -1, s_tw_event_cfg_phase = -2;
 static void taskwait_event_init_cfg(void)
 {
@@ -4607,7 +4652,7 @@ static SPU_PM_TLS unsigned long long t_tws_last, t_tws_t0, t_tws_idle;
 static unsigned long long s_tws_lim;
 static long long s_tws_hn[17][9], s_tws_ht[17][9];   /* v241A: spin-to-spin gap histogram per wid (<2,4,8,16,32,64,128,256,>=256 us) */
 static SPU_PM_TLS int t_tws_w;
-static inline void tws_gap(unsigned long long g)
+static SPURS_ALWAYS_INLINE void tws_gap(unsigned long long g)
 {
     const int w = t_tws_w; if (w < 0 || w > 16) return;
     const unsigned long long us6 = s_tws_lim;   /* ticks per 6 us */
@@ -4800,7 +4845,6 @@ static SPU_PM_TLS int t_tw_adapt_on = -1;   /* v228 cached per wait (avoids a ca
 /* Wave 35E: per-wait hot-spin statistics stay thread-local during the spin
  * loop and are folded into the shared 10 s counters once in _end(). Keeps
  * the event-wait path free of locked RMW traffic on shared cache lines. */
-static SPU_PM_TLS long t_tw_spins;
 static SPU_PM_TLS LONG t_tw_event_waits, t_tw_event_wakes, t_tw_event_timeouts;
 /* v202 BJDIAG=1: what the main thread waits on in the unmatched (w16) waits -- BatchJobList (wid 2) structure and
  * which SPU lanes advance during each wait. data = wid 2 arg; per-lane progress u16 at data+0x40+slot*16+2..0xE
@@ -5044,7 +5088,7 @@ void ps3_taskwait_begin_obj(u32 obj)
     g_spurs_tw_open_us = t_tw_t0;
     t_tw_marked = 0; t_tw_k = 0; t_tw_adapt_scans = t_tw_adapt_pauses = 0;
     t_tw_adapt_on = -1;
-    t_tw_spins = 0; t_tw_event_waits = t_tw_event_wakes = t_tw_event_timeouts = 0;
+    t_tw_event_waits = t_tw_event_wakes = t_tw_event_timeouts = 0;
     t_tw_event_wid = -1;
     t_tw_wid = spurs_laneprof_on_cached() ? tw_wid_of_obj(obj) : -1;   /* v97f [TWCUR] */
     if (__builtin_expect(twf != 0, 0)) tw_begin_diag_slow(twf, obj, t_tw_wid);   /* v241A W16PROF / v202 */
@@ -5139,11 +5183,11 @@ static SPURS_NOINLINE void taskwait_spin_slow(unsigned k)
 }
 void ps3_taskwait_spin(void)
 {
-    t_tw_spins++;
-    if (t_tws_t0) {   /* v241A [TWSPLIT] */
+    if (__builtin_expect(t_tws_t0 != 0, 0)) {   /* v241A [TWSPLIT] */
         const unsigned long long n = __rdtsc();
-        if (n - t_tws_last <= s_tws_lim) t_tws_idle += n - t_tws_last;
-        tws_gap(n - t_tws_last);
+        const unsigned long long d = n - t_tws_last;
+        if (d <= s_tws_lim) t_tws_idle += d;
+        tws_gap(d);
         t_tws_last = n;
     }
     YieldProcessor();   /* the SMT sibling may be the lane we wait for */
@@ -5212,7 +5256,7 @@ static SPURS_NOINLINE void taskwait_report_slow(long long now)
 }
 void ps3_taskwait_end(void)
 {
-    if (t_tw_spins) { s_tw_spins += t_tw_spins; t_tw_spins = 0; }
+    if (t_tw_k) { s_tw_spins += t_tw_k; t_tw_k = 0; }   /* t_tw_k == spins this wait */
     if (t_tw_event_waits) {
         InterlockedExchangeAdd(&s_tw_event_waits, t_tw_event_waits); t_tw_event_waits = 0;
         InterlockedExchangeAdd(&s_tw_event_wakes, t_tw_event_wakes); t_tw_event_wakes = 0;
@@ -5744,7 +5788,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             else {
                 static const int ab_spin[5] = { -1, -1, -1, 2000, -1 }, ab_wait[5] = { -1, -1, -1, 50, -1 };   /* v93: phase 3 = boost owner + 2 ms spin / 50 us naps */   /* v83: PS3_AB phases select TASKWAIT_BOOST modes, idle policy fixed */
                 const int k_lean = v241a_lean();   /* v241A */
-                const int k_lean_spin = v242a_lean_bit_ex(0x01, k_lean);   /* v242A component 01 */
+                const int k_lean_spin = v242a_lean_bit_with_lean(0x01, k_lean);   /* v242A component 01 */
                 static LONGLONG s_wait_us = -1;
                 if (s_wait_us < 0) { const char* e = getenv("SPURS_IDLE_WAIT_US"); s_wait_us = e ? atol(e) : 250; }
                 const int ph = g_ab_mask; /* phase index 0..4 under PS3_AB, else 0 */
@@ -6520,6 +6564,16 @@ static SPURS_NOINLINE uint64_t ef_wait_events_slow(uint32_t ea, u16 pattern,
     return (uint64_t)current | ((uint64_t)waits << 16);
 }
 
+/* Cold FTL/FIOS wake bookkeeping for EventFlagWait; keeps the two diagnostic
+ * calls (and their spills) out of the wait frame. */
+static SPURS_NOINLINE void ef_wait_ftl_woke(uint32_t ea, u16 current, uint32_t fl)
+{
+    if ((ea & ~127u) == fl) {
+        ps3_ftl(9, ea, current);
+        ps3_fiosreq_woke(ea, current);
+    }
+}
+
 s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
                            u32 mode)
 {
@@ -6588,7 +6642,9 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
         }
     }
 
-    if (g_ftl_line && g_ftl_line != 0xFFFFFFFFu && (ea & ~127u) == g_ftl_line) { ps3_ftl(9, ea, current); ps3_fiosreq_woke(ea, current); }   /* v115/v118 */
+    { const uint32_t fl = g_ftl_line;
+      if (__builtin_expect(fl && fl != 0xFFFFFFFFu && (ea & ~127u) == fl, 0))
+          ef_wait_ftl_woke(ea, current, fl); }   /* v115/v118 */
     if (ef_stats) ef_wait_stats(ea, ef_t0);
     if (__builtin_expect(fr_on, 0)) ef_framerec_account(ef_t0);
     /* Hand back the observed bits (AUTO-clear was already applied above). */

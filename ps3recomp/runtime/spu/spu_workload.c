@@ -232,11 +232,23 @@ int g_cri_video_dma = 0;
 uint64_t spu_workload_fingerprint(const void* data, size_t n)
 {
     const uint8_t* p = (const uint8_t*)data;
-    uint64_t h = 1469598103934665603ULL;          /* FNV offset basis */
-    for (size_t i = 0; i < n; i++) {
-        h ^= p[i];
-        h *= 1099511628211ULL;                     /* FNV prime */
+    const uint64_t prime = 1099511628211ULL;       /* FNV prime */
+    uint64_t h = 1469598103934665603ULL;           /* FNV offset basis */
+    size_t i = 0;
+    /* Unroll 4x (same serial FNV-1a sequence): cuts loop-control uops on
+     * compilers that do not unroll the byte loop at -O2. */
+#if defined(_MSC_VER) && !defined(__clang__)
+    for (; i + 4u <= n; i += 4u) {
+        h = (h ^ p[i])      * prime;
+        h = (h ^ p[i + 1u]) * prime;
+        h = (h ^ p[i + 2u]) * prime;
+        h = (h ^ p[i + 3u]) * prime;
     }
+#elif defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+    for (; i < n; i++)
+        h = (h ^ p[i]) * prime;
     return h;
 }
 
@@ -1865,11 +1877,16 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
     if (s_sig_waiters > 0) pthread_cond_broadcast(&s_sig_cv);
     pthread_mutex_unlock(&s_sig_lock.v);
 #endif
-    if (__builtin_expect(!spu_wl_fast_runtime(wl_cfg), 0) &&
-        __builtin_expect(spu_wl_load_int(&s_sig_log_n.v) < 24, 0))
-        spu_sig_log_slow(taskset_ea, taskId);
-    if (__builtin_expect(wl_cfg & SPU_WL_CFG_SIG_STATS, 0))
-        spu_sig_stats_slow(taskset_ea, taskId, (uintptr_t)__builtin_return_address(0));
+    /* Fast runtime without signal stats is the production case: one combined
+     * test skips both cold diagnostics (was two separate tests per signal). */
+    if (__builtin_expect((wl_cfg & (SPU_WL_CFG_SIG_STATS | SPU_WL_CFG_FAST_RUNTIME)) !=
+                         SPU_WL_CFG_FAST_RUNTIME, 0)) {
+        if (!spu_wl_fast_runtime(wl_cfg) &&
+            __builtin_expect(spu_wl_load_int(&s_sig_log_n.v) < 24, 0))
+            spu_sig_log_slow(taskset_ea, taskId);
+        if (wl_cfg & SPU_WL_CFG_SIG_STATS)
+            spu_sig_stats_slow(taskset_ea, taskId, (uintptr_t)__builtin_return_address(0));
+    }
 }
 
 /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
@@ -2130,12 +2147,15 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     if (!taskset_ea || taskId >= 128) return 0;
     const int wl_cfg = spu_wl_cfg_get();
     { extern void ps3_ftl(int, uint32_t, uint32_t); extern volatile uint32_t g_ftl_line;
-      if (__builtin_expect(g_ftl_line != 0u, 1)) ps3_ftl(6, taskset_ea, taskId); }   /* v115 */
-    if (wl_cfg & SPU_WL_CFG_TASK_STATS) wait_signal_tstat_entry(taskset_ea, taskId);
-    if (__builtin_expect(!spu_wl_fast_runtime(wl_cfg), 0))
-        wait_signal_entry_diag(taskset_ea, taskId);
-    if (__builtin_expect(wl_cfg & SPU_WL_CFG_SYNC_ACK, 0))
-        wait_signal_sync_ack();
+      if (__builtin_expect(g_ftl_line != 0u, 0)) ps3_ftl(6, taskset_ea, taskId); }   /* v115 */
+    if (__builtin_expect((wl_cfg & (SPU_WL_CFG_TASK_STATS | SPU_WL_CFG_SYNC_ACK |
+                                    SPU_WL_CFG_FAST_RUNTIME)) != SPU_WL_CFG_FAST_RUNTIME, 0)) {
+        if (wl_cfg & SPU_WL_CFG_TASK_STATS) wait_signal_tstat_entry(taskset_ea, taskId);
+        if (!spu_wl_fast_runtime(wl_cfg))
+            wait_signal_entry_diag(taskset_ea, taskId);
+        if (wl_cfg & SPU_WL_CFG_SYNC_ACK)
+            wait_signal_sync_ack();
+    }
     /* LBP_WS_DRAIN=<secs>: EXPERIMENT (general work-drained approximation).
      * A task ENTERING WAIT_SIGNAL has drained the work dispatched to it. In our
      * one-shot SPU model the producer task ran to completion already, so the
@@ -2184,12 +2204,15 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     if (drained) wait_signal_drain_log(taskId, taskset_ea, secs);
     if (wl_cfg & SPU_WL_CFG_SERIAL) spu_serial_lock_raw();   /* resume: re-take the serial lock */
     { extern void ps3_ftl(int, uint32_t, uint32_t); extern volatile uint32_t g_ftl_line;
-      if (__builtin_expect(g_ftl_line != 0u, 1)) ps3_ftl(7, taskset_ea, taskId); }   /* v115 */
-    if (!spu_wl_fast_runtime(wl_cfg)) {
-        extern unsigned long long ps3_ms_now(void);
-        s_wait_exit_ms = ps3_ms_now();   /* stamp for the next entry's ran= */
+      if (__builtin_expect(g_ftl_line != 0u, 0)) ps3_ftl(7, taskset_ea, taskId); }   /* v115 */
+    if (__builtin_expect((wl_cfg & (SPU_WL_CFG_TASK_STATS | SPU_WL_CFG_FAST_RUNTIME)) !=
+                         SPU_WL_CFG_FAST_RUNTIME, 0)) {
+        if (!spu_wl_fast_runtime(wl_cfg)) {
+            extern unsigned long long ps3_ms_now(void);
+            s_wait_exit_ms = ps3_ms_now();   /* stamp for the next entry's ran= */
+        }
+        if (wl_cfg & SPU_WL_CFG_TASK_STATS) wait_signal_tstat_exit(taskset_ea, taskId);
     }
-    if (wl_cfg & SPU_WL_CFG_TASK_STATS) wait_signal_tstat_exit(taskset_ea, taskId);
     return 0;
 }
 

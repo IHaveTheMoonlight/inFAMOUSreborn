@@ -748,16 +748,24 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * selectWorkload -- so it called our exit intercept for every poll and
      * branched to 0 for every select. It also tests wklCurrentId (0x1DC) against
      * 1, which only reads sensibly at the correct offset. */
-    KBE32(0x1C0, 0);                    /* spurs EA hi32 (u64 ptr)  */
-    KBE32(0x1C4, spurs_ea);             /* spurs EA lo32            */
-    KBE32(0x1C8, spu_num);              /* spuNum (virtual SPU / lane row) */
-    KBE32(0x1CC, 8);                    /* dmaTagId (kernel's tag)  */
-    KBE32(0x1D0, 0);                    /* wklCurrentAddr hi32 (u64 ptr) */
-    KBE32(0x1D4, 0xA00);                /* wklCurrentAddr lo32 = PM load base */
-    KBE32(0x1D8, wid);                  /* wklCurrentUniqueId       */
-    KBE32(0x1DC, wid);                  /* wklCurrentId             */
-    KBE32(0x1E0, SPURS_PM_EXIT_TO_KERNEL_LS);
-    KBE32(0x1E4, SPURS_PM_SELECT_WORKLOAD_LS);
+    /* The ten fields are contiguous (0x1C0..0x1E7): build them in one local
+     * block and publish with a single copy instead of ten scattered stores
+     * on every dispatch. Same bytes, same order of observable writes. */
+    { uint8_t kc[40];
+#undef KBE32
+#define KBE32(off, v) spu__ls_wr32(kc + (off), (uint32_t)(v))
+      KBE32(0x00, 0);                    /* spurs EA hi32 (u64 ptr)  */
+      KBE32(0x04, spurs_ea);             /* spurs EA lo32            */
+      KBE32(0x08, spu_num);              /* spuNum (virtual SPU / lane row) */
+      KBE32(0x0C, 8);                    /* dmaTagId (kernel's tag)  */
+      KBE32(0x10, 0);                    /* wklCurrentAddr hi32 (u64 ptr) */
+      KBE32(0x14, 0xA00);                /* wklCurrentAddr lo32 = PM load base */
+      KBE32(0x18, wid);                  /* wklCurrentUniqueId       */
+      KBE32(0x1C, wid);                  /* wklCurrentId             */
+      KBE32(0x20, SPURS_PM_EXIT_TO_KERNEL_LS);
+      KBE32(0x24, SPURS_PM_SELECT_WORKLOAD_LS);
+      memcpy(ls + 0x1C0, kc, sizeof kc);
+    }
 #undef KBE32
 
     /* Entry registers per cellSpursModuleEntry. */
@@ -781,10 +789,14 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
             const uint32_t sp = quad._u32[0] & 0x3FFF0u;
             if (sp >= 0x10000u && sp < 0x3FFF0u) {
                 ctx->gpr[1] = quad;                     /* BE LS quad -> host register layout */
-                /* the backchain stores the prologue makes (bytes 0..15 overwritten below) */
-                memset(ls + sp + 16, 0, 32);
-                for (int k = 0; k < 4; k++)             /* stqd ($1 + 32) */
-                    spu__ls_wr32(ls + sp + 4u * (uint32_t)k, quad._u32[k] + 32u);
+                /* The prologue's three stqd stores (backchain quad at sp,
+                 * then two zero quads) as one 48-byte publish. */
+                { uint8_t stk[48];
+                  memset(stk, 0, sizeof stk);
+                  for (int k = 0; k < 4; k++)         /* stqd ($1 + 32) */
+                      spu__ls_wr32(stk + 4u * (uint32_t)k, quad._u32[k] + 32u);
+                  memcpy(ls + sp, stk, sizeof stk);
+                }
                 static int s_stack_log_n = 0;
                 if (__builtin_expect(s_stack_log_n < 2, 0) && s_stack_log_n++ < 2)
                     pm_log_stack(slot, sp, ctx->gpr[1]._u32[0], prologue);
@@ -948,7 +960,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
             lc_tracked = 1;
         }
     }   /* v147 [LANECONC] */
-    { void (*ph)(int) = g_prof_spu_wid_hook; if (ph) ph((int)wid); }                  /* v147 PS3_PROF_WID */
+    void (*const prof_ph)(int) = g_prof_spu_wid_hook;                               /* v147 PS3_PROF_WID: loaded once per run */
+    if (prof_ph) prof_ph((int)wid);
     unsigned long long lcpu_c0 = 0, lcpu_t0 = 0; int lcpu_cpu0 = -1;                  /* v221A [LANECPU] */
     if (lp_on && lcpu_on()) lcpu_begin(&lcpu_c0, &lcpu_t0, &lcpu_cpu0);
     /* v246 W6TL diagnostic */
@@ -956,7 +969,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     const int pm_halted = spu_run_with_halt(entry, ctx);
     if (w6tl_t0) w6tl_run((int)spu_num, w6tl_t0, g_spurs_pm_polls != 0);
     if (lcpu_t0) lcpu_end(wid, g_spurs_pm_polls != 0, lcpu_c0, lcpu_t0, lcpu_cpu0);
-    { void (*ph)(int) = g_prof_spu_wid_hook; if (ph) ph(-1); }
+    if (prof_ph) prof_ph(-1);
     if (lc_tracked) __atomic_store_n(&pms->lc_active, lc_prev, __ATOMIC_RELAXED);
     if (lp_on) {
         g_spu_lp.on = 0;

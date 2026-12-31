@@ -62,21 +62,6 @@ static inline uint32_t rd_be32p(const uint8_t* p)
     return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
 #endif
 }
-static inline uint16_t rd_be16p(const uint8_t* p)
-{
-    uint16_t v;
-    memcpy(&v, p, 2);
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-    return v;
-#elif defined(__GNUC__) || defined(__clang__)
-    return __builtin_bswap16(v);
-#elif defined(_MSC_VER)
-    return _byteswap_ushort(v);
-#else
-    return (uint16_t)(((uint32_t)v >> 8) | ((uint32_t)v << 8));
-#endif
-}
 static inline uint64_t rd_be64p(const uint8_t* p)
 {
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
@@ -97,7 +82,6 @@ static inline uint64_t rd_be64p(const uint8_t* p)
 #endif
 }
 static inline uint32_t va32(const uint8_t* vm, uint32_t ea) { return rd_be32p(vm + ea); }
-static inline uint16_t va16(const uint8_t* vm, uint32_t ea) { return rd_be16p(vm + ea); }
 static inline uint64_t va64(const uint8_t* vm, uint32_t ea) { return rd_be64p(vm + ea); }
 
 static uint32_t g32(uint32_t ea)
@@ -374,13 +358,17 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
 
     /* ---- descriptor ---------------------------------------------------- */
     uint32_t ea_bin   = (uint32_t)(va64(vm, job_ea + JH_EA_BINARY) & ~1ull);
-    uint32_t size_bin = (uint32_t)va16(vm, job_ea + JH_SIZE_BINARY) << 4;
-    uint32_t n_dma    = (uint32_t)va16(vm, job_ea + JH_SIZE_DMA_LIST) >> 3;
+    /* sizeBinary/sizeDmaList (and stack/scratch) are adjacent be16 pairs:
+     * one be32 read each instead of two be16 reads. */
+    uint32_t bin_dma  = va32(vm, job_ea + JH_SIZE_BINARY);
+    uint32_t size_bin = (bin_dma >> 16) << 4;
+    uint32_t n_dma    = (bin_dma & 0xFFFFu) >> 3;
     uint32_t use_io   = va32(vm, job_ea + JH_USE_INOUT_BUFFER);
     uint32_t size_io  = va32(vm, job_ea + JH_SIZE_IN_OR_INOUT);
     uint32_t size_out = va32(vm, job_ea + JH_SIZE_OUT);
-    uint32_t size_stk = (uint32_t)va16(vm, job_ea + JH_SIZE_STACK) << 4;
-    uint32_t size_scr = (uint32_t)va16(vm, job_ea + JH_SIZE_SCRATCH) << 4;
+    uint32_t stk_scr  = va32(vm, job_ea + JH_SIZE_STACK);
+    uint32_t size_stk = (stk_scr >> 16) << 4;
+    uint32_t size_scr = (stk_scr & 0xFFFFu) << 4;
     uint32_t n_cache  = va32(vm, job_ea + JH_SIZE_CACHE_DMA_LIST) >> 3;
 
     if (n_cache > 4) n_cache = 4;                    /* jm2 caps at 4 */
@@ -397,6 +385,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     spu_context ctx;
     spu_context_init(&ctx, 0);
     uint8_t* const ls = ctx.ls;
+    /* One first-4 gate for both capped logs below (layout + enter), taken
+     * here so io_used can skip its steady-state accumulation: it is only
+     * ever read by the layout log. */
+    static int s_first4;
+    const int first4 = s_first4 < 4;
+    if (first4) s_first4++;
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm + ea_bin, size_bin);
@@ -428,9 +422,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     uint32_t dma_base   = job_ea + JH_SIZE;          /* input list ... */
     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
     uint32_t cache_ls[4] = { 0, 0, 0, 0 };
-    uint32_t cea = cache_base;
-    for (uint32_t i = 0; i < n_cache; i++, cea += 8u) {
-        uint64_t e   = va64(vm, cea);
+    const uint8_t* cep = vm + cache_base;
+    for (uint32_t i = 0; i < n_cache; i++, cep += 8) {
+        uint64_t e   = rd_be64p(cep);
         uint32_t sz  = (uint32_t)(e >> 32);
         uint32_t eal = (uint32_t)e;
         if (!sz || !eal) continue;
@@ -442,16 +436,17 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
 
     /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
     uint32_t io_cur = io_ls, io_used = 0;
-    uint32_t dea = dma_base;
-    for (uint32_t i = 0; i < n_dma; i++, dea += 8u) {
-        uint64_t e   = va64(vm, dea);
+    const uint8_t* dep = vm + dma_base;
+    for (uint32_t i = 0; i < n_dma; i++, dep += 8) {
+        uint64_t e   = rd_be64p(dep);
         uint32_t sz  = (uint32_t)((e >> 32) & 0x7FFFu);
         uint32_t eal = (uint32_t)e;
         if (!sz || !eal) continue;
         if (!io_ls || io_cur > SPU_LS_SIZE || sz > SPU_LS_SIZE - io_cur) break;
         memcpy(ls + io_cur, vm + eal, sz);
-        io_cur  += (sz + 15u) & ~15u;
-        io_used += (sz + 15u) & ~15u;
+        const uint32_t al = (sz + 15u) & ~15u;
+        io_cur  += al;
+        if (first4) io_used += al;
     }
 
     /* ---- context + descriptor, parked above the job's memory region ------
@@ -465,26 +460,33 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         job_log_regions_warn(job_ea, p, ctx_ls);
     memcpy(ls + desc_ls, vm + job_ea, dsz);
 
-    ls32(ls, ctx_ls + JC_IO_BUFFER, io_ls);
-    for (int i = 0; i < 4; i++)
-        ls32(ls, ctx_ls + JC_CACHE_BUFFER + (uint32_t)i * 4u, cache_ls[i]);
-    /* sizeJobDescriptor:4 is the first bitfield of a big-endian u32, so it
-     * occupies the TOP 4 bits. 0 means 64 bytes, otherwise n*128. */
-    ls32(ls, ctx_ls + JC_SIZE_JOB_DESC,
-         (dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28);
-    ls16(ls, ctx_ls + JC_NUM_IO_BUFFER,    (uint16_t)n_dma);
-    ls16(ls, ctx_ls + JC_NUM_CACHE_BUFFER, (uint16_t)n_cache);
-    ls32(ls, ctx_ls + JC_O_BUFFER, out_ls);
-    ls32(ls, ctx_ls + JC_S_BUFFER, s_ls);
-    ls32(ls, ctx_ls + JC_DMA_TAG,  JOB_DMA_TAG);
-    ls32(ls, ctx_ls + JC_EA_JOB_DESCRIPTOR,     0);
-    ls32(ls, ctx_ls + JC_EA_JOB_DESCRIPTOR + 4, job_ea);
+    /* CellSpursJobContext2's fields tile the full 48 B (0x00..0x2F) with no
+     * gaps, so build it in one stack block and publish with a single copy
+     * instead of thirteen scattered LS stores. The memset keeps any byte
+     * not listed below at the zero the context init already left there. */
+    { uint8_t jc[JC_SIZE];
+      memset(jc, 0, sizeof jc);
+      ls32(jc, JC_IO_BUFFER, io_ls);
+      for (int i = 0; i < 4; i++)
+          ls32(jc, JC_CACHE_BUFFER + (uint32_t)i * 4u, cache_ls[i]);
+      /* sizeJobDescriptor:4 is the first bitfield of a big-endian u32, so it
+       * occupies the TOP 4 bits. 0 means 64 bytes, otherwise n*128. */
+      ls32(jc, JC_SIZE_JOB_DESC,
+           (dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28);
+      ls16(jc, JC_NUM_IO_BUFFER,    (uint16_t)n_dma);
+      ls16(jc, JC_NUM_CACHE_BUFFER, (uint16_t)n_cache);
+      ls32(jc, JC_O_BUFFER, out_ls);
+      ls32(jc, JC_S_BUFFER, s_ls);
+      ls32(jc, JC_DMA_TAG,  JOB_DMA_TAG);
+      ls32(jc, JC_EA_JOB_DESCRIPTOR,     0);
+      ls32(jc, JC_EA_JOB_DESCRIPTOR + 4, job_ea);
+      memcpy(ls + ctx_ls, jc, JC_SIZE);
+    }
 
-    { static int _n = 0;
-      if (__builtin_expect(_n < 4, 0) && _n++ < 4)
-          job_log_layout(job_ea, ea_bin, size_bin, io_ls, size_io, n_dma, io_used,
-                         out_ls, size_out, s_ls, size_scr, stack_top, size_stk,
-                         n_cache, ctx_ls, desc_ls, dsz); }
+    if (__builtin_expect(first4, 0))
+        job_log_layout(job_ea, ea_bin, size_bin, io_ls, size_io, n_dma, io_used,
+                       out_ls, size_out, s_ls, size_scr, stack_top, size_stk,
+                       n_cache, ctx_ls, desc_ls, dsz);
 
     if (__builtin_expect((cfg & JOB_CFG_DESCDUMP) != 0, 0))
         job_dump_descriptor(job_ea, dsz, cfg);
@@ -509,9 +511,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     ctx.gpr[3]._u32[0] = ctx_ls;                     /* CellSpursJobContext2* */
     ctx.gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
 
-    { static int _n = 0;
-      if (__builtin_expect(_n < 4, 0) && _n++ < 4)
-          job_log_enter(&ctx, image_id); }
+    if (__builtin_expect(first4, 0))
+        job_log_enter(&ctx, image_id);
     /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
      * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
      * job at 0). That second lap re-enters the job's crt with dead registers

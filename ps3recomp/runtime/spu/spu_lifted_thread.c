@@ -58,9 +58,8 @@ static void spu_deploy_image(spu_context* ctx, uint32_t img_ea)
     if (!segs_ea) return;
 
     uint8_t* const ls = ctx->ls;
-    uint32_t s = segs_ea;
-    for (int32_t i = 0; i < nsegs; i++, s += 0x18u) {
-        const uint8_t* const sp = vm + s;
+    const uint8_t* sp = vm + segs_ea;
+    for (int32_t i = 0; i < nsegs; i++, sp += 0x18u) {
         uint32_t type = rd_be32_at(sp + 0x00);
         if (type != 1 && type != 2) continue;   /* INFO and unknown are metadata */
         uint32_t ls_off = rd_be32_at(sp + 0x04) & SPU_LS_MASK;
@@ -205,14 +204,14 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
      * that mailbox value as the thread's exit status. The 14-bit stop code is
      * the selector, not the status (CBEA p97, SPU_Status.StopCode): 0x102
      * THREAD_EXIT carries this thread's status, 0x101 GROUP_EXIT the group's. */
-    if (ctx->status == SPU_STATUS_STOPPED_BY_STOP &&
-        ctx->stop_code == 0x102u && ctx->ch_out_mbox.count) {
-        r.exit_status = (int32_t)ctx->ch_out_mbox.value;
+    { const uint32_t status = ctx->status, stop_code = ctx->stop_code;
+      const uint32_t mbox = ctx->ch_out_mbox.value, mbox_n = ctx->ch_out_mbox.count;
+    if (status == SPU_STATUS_STOPPED_BY_STOP && stop_code == 0x102u && mbox_n) {
+        r.exit_status = (int32_t)mbox;
         ctx->ch_out_mbox.count = 0;
-    } else if (ctx->status == SPU_STATUS_STOPPED_BY_STOP &&
-               ctx->stop_code == 0x101u && ctx->ch_out_mbox.count) {
+    } else if (status == SPU_STATUS_STOPPED_BY_STOP && stop_code == 0x101u && mbox_n) {
         r.group_exit   = 1;
-        r.group_status = (int32_t)ctx->ch_out_mbox.value;
+        r.group_status = (int32_t)mbox;
         ctx->ch_out_mbox.count = 0;
     } else {
         /* Anything else -- a halt from the dispatcher's unresolved-branch
@@ -220,7 +219,7 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
          * thread still exits with 0, as it does on the fallback path, but the
          * caller is told so it can report or raise an exception event. */
         r.faulted = 1;
-    }
+    } }
 
     if (__builtin_expect((cfg & LIFTED_CFG_TRACE) != 0, 0))
         spu_lifted_log_stop(ctx, r.exit_status, r.group_exit, r.faulted);

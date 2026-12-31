@@ -155,15 +155,14 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
                                          uint32_t inmbox_val)
 {
     spu_context ctx;
-    spu_job_context_init_ls(&ctx, local_store, 0);
+    spu_job_context_init_ls(&ctx, local_store, spu_id);
     if (inmbox_val) spu_job_channel_seed(&ctx.ch_in_mbox, inmbox_val);
     /* Identify the context as the real thread so a WrOutMbox/WrOutIntrMbox the
      * SPU issues reaches the RIGHT connected event queue: g_spu_out_mbox_hook ->
      * ydkj_spu_out_mbox_deliver looks the thread up by spu_id. Left at 0 (the
      * spu_context_init default), delivery finds no thread and silently drops the
      * event -- which is why the sim SPUs' natural completion signals never woke
-     * the waiting PPU. */
-    ctx.spu_id       = spu_id;
+     * the waiting PPU. (spu_id was already installed by the init above.) */
     ctx.spu_group_id = group_id;
     /* SPU_CTX_LOG=1: one line per job context, with its address. "Three
      * contexts for one dispatch" is otherwise unanswerable -- every other
@@ -181,8 +180,8 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
      * in word1 and trip the assert on any real pointer arg). */
     if (args_ea && vm_base) {
         const uint8_t* const vm = vm_base;
-        for (int i = 0; i < 4; i++) {
-            const uint8_t* p = vm + args_ea + i * 8;
+        const uint8_t* p = vm + args_ea;
+        for (int i = 0; i < 4; i++, p += 8) {
             uint32_t hi = spu_job_be32(p);
             uint32_t lo = spu_job_be32(p + 4);
             ctx.gpr[3 + i]._u32[0] = lo;
@@ -309,7 +308,10 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
      * a generic SPURS taskset task" (LBP's audio SPEEX/MultiStream tasks) -- flOw
      * jobs never plant it, so keying off it cannot change their behaviour. */
     #define _LB(o) spu_job_be32(L + (o))
-    int taskset_ctx = (_LB(0x27C4) == 0xA70u);
+    /* The sentinel is only consulted on the SPURS-task path (r3/r4 setup) and
+     * by the taskset trace below, so don't read LS on plain-job/raw runs. */
+    int taskset_ctx = (spurs_task_abi || (jcfg & SPU_JOB_CFG_TASKSET_TRACE)) &&
+                      (_LB(0x27C4) == 0xA70u);
     if (spurs_task_abi) {
         if (r3_override) {
             /* Pass the game's own CellSpursTaskArgument through UNCHANGED.
@@ -372,8 +374,8 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
          * (branch to LS 0) without ever reaching its service loop. */
         if (opts && args_ea && vm_base) {
             const uint8_t* const vm = vm_base;
-            for (int i = 0; i < 4; i++) {
-                const uint8_t* p_ = vm + args_ea + i * 8;
+            const uint8_t* p_ = vm + args_ea;
+            for (int i = 0; i < 4; i++, p_ += 8) {
                 uint32_t hi = spu_job_be32(p_);
                 uint32_t lo = spu_job_be32(p_ + 4);
                 ctx.gpr[3 + i]._u32[0] = lo;

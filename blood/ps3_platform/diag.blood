@@ -20,6 +20,8 @@ pub enum LogLevel {
     Trace
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn LogLevel.rank(lvl: LogLevel) -> u8 {
     match lvl {
         .Off => 0u8,
@@ -226,10 +228,15 @@ pub fn HeartbeatTracker.new(interval_ms: u64) -> HeartbeatTracker {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HeartbeatTracker.enabled(hb: HeartbeatTracker) -> bool {
     hb.interval_ns > 0u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn HeartbeatTracker.should_emit(hb: HeartbeatTracker, now_ns: u64) -> bool {
     if hb.interval_ns == 0u64 { return false }
     if hb.last_beat_ns == 0u64 { return true }
@@ -567,6 +574,8 @@ pub fn frontier_event_name(event_type: u32) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_parity_event(event_type: u32) -> bool {
     event_type >= YZ_FT_PARITY_FLIP && event_type <= YZ_FT_PARITY_CB_RECYCLE
 }
@@ -680,12 +689,14 @@ pub fn FrontierTrace.from_config(cfg: PlatformConfig, capacity: u64) -> Frontier
     )
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FrontierTrace.arm(mut ft: FrontierTrace, actor: u32, pc: u32, source_ea: u32, ls: u32, image: u32, descriptor: u32, now_qpc: u64) {
     if !ft.enabled || ft.armed { return }
     ft.armed = true
     ft.emit(YZ_FT_ARM, actor, pc, source_ea, ls, image, descriptor, 0u32, 0u32, now_qpc)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FrontierTrace.progress(mut ft: FrontierTrace, frame: u32, now_qpc: u64) {
     if frame > ft.progress_frame {
         ft.progress_frame = frame
@@ -695,6 +706,7 @@ pub fn FrontierTrace.progress(mut ft: FrontierTrace, frame: u32, now_qpc: u64) {
     }
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn FrontierTrace.emit(
     mut ft: FrontierTrace,
@@ -734,18 +746,29 @@ pub fn FrontierTrace.emit(
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn FrontierTrace.emit_fifo_state(mut ft: FrontierTrace, get_ptr: u32, put_ptr: u32, now_qpc: u64) {
     ft.emit(YZ_FT_FIFO_STATE, 0u32, 0u32, get_ptr, put_ptr, 0u32, 0u32, 0u32, 0u32, now_qpc)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn FrontierTrace.emit_spu_state(mut ft: FrontierTrace, spu_id: u32, pc: u32, status: u32, stop_code: u32, now_qpc: u64) {
     ft.emit(YZ_FT_SPU_STATE, spu_id, pc, status, stop_code, 0u32, 0u32, 0u32, 0u32, now_qpc)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn FrontierTrace.emit_sync_state(mut ft: FrontierTrace, obj_id: u32, kind: u32, actual: u32, limit: u32, waiters: u32, owner: u32, now_qpc: u64) {
     ft.emit(YZ_FT_SYNC_STATE, obj_id, kind, actual, limit, waiters, owner, 0u32, 0u32, now_qpc)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FrontierTrace.retained_begin(ft: FrontierTrace) -> u64 {
     if ft.write_count > ft.capacity { ft.write_count - ft.capacity } else { 0u64 }
 }

@@ -27,6 +27,7 @@ namespace ps3_platform
 // Returns the bucket index (0..=63), or -1 without touching the slice when
 // `buckets64` has fewer than 64 entries.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_log_hist_record(mut buckets64: [u64], val: u64) -> i32 {
@@ -47,6 +48,7 @@ pub fn native_plat_log_hist_record(mut buckets64: [u64], val: u64) -> i32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn plat_hist_bucket_upper(b: u64) -> u64 {
     if b == 0u64 {
         0u64
@@ -102,18 +104,10 @@ pub fn native_plat_log_hist_percentile(
         total_acc3 = total_acc3.wrapping_add(std.simd.u64x4.load_slice(buckets64, i + 12u64))
         i += 16u64
     }
-    let total_a0 = std.simd.u64x4.to_array(total_acc0)
-    let total_a1 = std.simd.u64x4.to_array(total_acc1)
-    let total_a2 = std.simd.u64x4.to_array(total_acc2)
-    let total_a3 = std.simd.u64x4.to_array(total_acc3)
-    let total = total_a0[0].wrapping_add(total_a0[1])
-        .wrapping_add(total_a0[2]).wrapping_add(total_a0[3])
-        .wrapping_add(total_a1[0]).wrapping_add(total_a1[1])
-        .wrapping_add(total_a1[2]).wrapping_add(total_a1[3])
-        .wrapping_add(total_a2[0]).wrapping_add(total_a2[1])
-        .wrapping_add(total_a2[2]).wrapping_add(total_a2[3])
-        .wrapping_add(total_a3[0]).wrapping_add(total_a3[1])
-        .wrapping_add(total_a3[2]).wrapping_add(total_a3[3])
+    let total = std.simd.u64x4.reduce_add(total_acc0)
+        .wrapping_add(std.simd.u64x4.reduce_add(total_acc1))
+        .wrapping_add(std.simd.u64x4.reduce_add(total_acc2))
+        .wrapping_add(std.simd.u64x4.reduce_add(total_acc3))
 
     if total == 0u64 {
         out_upper_val[0u64] = 0u64
@@ -186,6 +180,7 @@ pub fn native_plat_log_hist_percentile(
 // has fewer than 4 slots, alpha is outside (0, 1], or sample/alpha/state
 // contains a non-finite value (NaN or infinity).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_ema_var_step(mut state4: [f32], sample: f32, alpha: f32) -> i32 {
@@ -270,6 +265,53 @@ pub fn native_plat_stutter_summary(
     let max_v0 = std.simd.u32x8.splat(0u32)
     let max_v1 = std.simd.u32x8.splat(0u32)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(frame_us, i)
+        let v1 = std.simd.u32x8.load_slice(frame_us, i + 8u64)
+        let v2 = std.simd.u32x8.load_slice(frame_us, i + 16u64)
+        let v3 = std.simd.u32x8.load_slice(frame_us, i + 24u64)
+        max_v0 = std.simd.u32x8.max(max_v0, v0)
+        max_v1 = std.simd.u32x8.max(max_v1, v1)
+        max_v0 = std.simd.u32x8.max(max_v0, v2)
+        max_v1 = std.simd.u32x8.max(max_v1, v3)
+        let a0 = std.simd.u32x8.to_array(v0)
+        let a1 = std.simd.u32x8.to_array(v1)
+        let a2 = std.simd.u32x8.to_array(v2)
+        let a3 = std.simd.u32x8.to_array(v3)
+        sum = sum.wrapping_add(a0[0].to_u64())
+        sum = sum.wrapping_add(a0[1].to_u64())
+        sum = sum.wrapping_add(a0[2].to_u64())
+        sum = sum.wrapping_add(a0[3].to_u64())
+        sum = sum.wrapping_add(a0[4].to_u64())
+        sum = sum.wrapping_add(a0[5].to_u64())
+        sum = sum.wrapping_add(a0[6].to_u64())
+        sum = sum.wrapping_add(a0[7].to_u64())
+        sum = sum.wrapping_add(a1[0].to_u64())
+        sum = sum.wrapping_add(a1[1].to_u64())
+        sum = sum.wrapping_add(a1[2].to_u64())
+        sum = sum.wrapping_add(a1[3].to_u64())
+        sum = sum.wrapping_add(a1[4].to_u64())
+        sum = sum.wrapping_add(a1[5].to_u64())
+        sum = sum.wrapping_add(a1[6].to_u64())
+        sum = sum.wrapping_add(a1[7].to_u64())
+        sum = sum.wrapping_add(a2[0].to_u64())
+        sum = sum.wrapping_add(a2[1].to_u64())
+        sum = sum.wrapping_add(a2[2].to_u64())
+        sum = sum.wrapping_add(a2[3].to_u64())
+        sum = sum.wrapping_add(a2[4].to_u64())
+        sum = sum.wrapping_add(a2[5].to_u64())
+        sum = sum.wrapping_add(a2[6].to_u64())
+        sum = sum.wrapping_add(a2[7].to_u64())
+        sum = sum.wrapping_add(a3[0].to_u64())
+        sum = sum.wrapping_add(a3[1].to_u64())
+        sum = sum.wrapping_add(a3[2].to_u64())
+        sum = sum.wrapping_add(a3[3].to_u64())
+        sum = sum.wrapping_add(a3[4].to_u64())
+        sum = sum.wrapping_add(a3[5].to_u64())
+        sum = sum.wrapping_add(a3[6].to_u64())
+        sum = sum.wrapping_add(a3[7].to_u64())
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let v0 = std.simd.u32x8.load_slice(frame_us, i)
         let v1 = std.simd.u32x8.load_slice(frame_us, i + 8u64)

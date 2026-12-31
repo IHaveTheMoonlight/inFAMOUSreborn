@@ -11,6 +11,67 @@ namespace ps3_core
 // OOB input, and runs with `@budget(max_heap_allocs: 0)` / `@overflow(wrap)`.
 // ============================================================================
 
+// Per-lane shuffle compacting even bytes of each 128-bit lane into its low 8 bytes.
+priv const UTF_K_PACK16_IDX: [u8; 32] = [
+    0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn utf_k_i16x16_to_u16x16(v: simd<i16, 16>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.i16x16.store(v, mut t, 0u64)
+    std.simd.u16x16.load(t, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn utf_k_widen_ascii16(v: simd<u8, 16>) -> simd<u16, 16> {
+    utf_k_i16x16_to_u16x16(std.simd.i16x16.widen_u8(v))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn utf_k_u16x16_to_u8x32(v: simd<u16, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u16x16.store(v, mut t, 0u64)
+    std.simd.u8x32.load(t, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn utf_k_u8x32_to_u32x8(v: simd<u8, 32>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(v, mut t, 0u64)
+    std.simd.u32x8.load(t, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn utf_k_pack_ascii16(v: simd<u16, 16>) -> simd<u8, 16> {
+    let p: simd<u32, 8> = utf_k_u8x32_to_u32x8(
+        std.simd.u8x32.swizzle(
+            utf_k_u16x16_to_u8x32(v),
+            std.simd.u8x32.from_array(UTF_K_PACK16_IDX),
+        ),
+    )
+    let t: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(
+        std.simd.u32x4.from_array([
+            p.lane(0u64),
+            p.lane(1u64),
+            p.lane(4u64),
+            p.lane(5u64),
+        ]),
+        mut t,
+        0u64,
+    )
+    std.simd.u8x16.load(t, 0u64)
+}
+
 // Decode and strictly validate one RFC 3629 UTF-8 scalar value starting at
 // `pos` within `src[0..n]`. Returns (codepoint, next_pos) on success, or
 // (-1i32, pos) when the sequence is malformed, overlong, a surrogate, above
@@ -240,17 +301,23 @@ pub fn native_core_utf8_to_utf16(src: [u8], len: u32, mut dst: [u16], dst_cap: u
     while pos < n {
         let (ascii_end, ascii) = utf_k_skip_ascii32(src, n, pos)
         if ascii > 0u32 {
-            while pos + 8u64 <= ascii_end {
-                dst[out_pos] = src[pos].to_u16()
-                dst[out_pos + 1u64] = src[pos + 1u64].to_u16()
-                dst[out_pos + 2u64] = src[pos + 2u64].to_u16()
-                dst[out_pos + 3u64] = src[pos + 3u64].to_u16()
-                dst[out_pos + 4u64] = src[pos + 4u64].to_u16()
-                dst[out_pos + 5u64] = src[pos + 5u64].to_u16()
-                dst[out_pos + 6u64] = src[pos + 6u64].to_u16()
-                dst[out_pos + 7u64] = src[pos + 7u64].to_u16()
-                out_pos += 8u64
-                pos += 8u64
+            while pos + 64u64 <= ascii_end {
+                let o0 = std.simd.u8x16.load(src, pos)
+                let o1 = std.simd.u8x16.load(src, pos + 16u64)
+                let o2 = std.simd.u8x16.load(src, pos + 32u64)
+                let o3 = std.simd.u8x16.load(src, pos + 48u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o0), mut dst, out_pos)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o1), mut dst, out_pos + 16u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o2), mut dst, out_pos + 32u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o3), mut dst, out_pos + 48u64)
+                out_pos += 64u64
+                pos += 64u64
+            }
+            while pos + 16u64 <= ascii_end {
+                let o = std.simd.u8x16.load(src, pos)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o), mut dst, out_pos)
+                out_pos += 16u64
+                pos += 16u64
             }
             while pos < ascii_end {
                 dst[out_pos] = src[pos].to_u16()
@@ -296,7 +363,59 @@ pub fn native_core_utf16_to_utf8(src: [u16], len: u32, mut dst: [u8], dst_cap: u
     let required: u64 = 0u64
     let ascii16 = std.simd.u16x16.splat(0x7Fu16)
     while scan < n {
-        if scan + 32u64 <= n {
+        if scan + 64u64 <= n {
+            let v0 = std.simd.u16x16.load_slice(src, scan)
+            let v1 = std.simd.u16x16.load_slice(src, scan + 16u64)
+            let v2 = std.simd.u16x16.load_slice(src, scan + 32u64)
+            let v3 = std.simd.u16x16.load_slice(src, scan + 48u64)
+            let m0 = std.simd.boolx16.bitmask(v0 <= ascii16)
+            let m1 = std.simd.boolx16.bitmask(v1 <= ascii16)
+            let m2 = std.simd.boolx16.bitmask(v2 <= ascii16)
+            let m3 = std.simd.boolx16.bitmask(v3 <= ascii16)
+            if m0 == 0xFFFFu32 && m1 == 0xFFFFu32 && m2 == 0xFFFFu32 && m3 == 0xFFFFu32 {
+                required += 64u64
+                scan += 64u64
+                continue
+            }
+            if m0 != 0xFFFFu32 {
+                let k = std.u32.trailing_zeros((~m0) & 0xFFFFu32).to_u64()
+                if k > 0u64 {
+                    required += k
+                    scan += k
+                    continue
+                }
+            } else if m1 != 0xFFFFu32 {
+                let k = std.u32.trailing_zeros((~m1) & 0xFFFFu32).to_u64()
+                if k > 0u64 {
+                    required += 16u64 + k
+                    scan += 16u64 + k
+                    continue
+                }
+                required += 16u64
+                scan += 16u64
+                continue
+            } else if m2 != 0xFFFFu32 {
+                let k = std.u32.trailing_zeros((~m2) & 0xFFFFu32).to_u64()
+                if k > 0u64 {
+                    required += 32u64 + k
+                    scan += 32u64 + k
+                    continue
+                }
+                required += 32u64
+                scan += 32u64
+                continue
+            } else {
+                let k = std.u32.trailing_zeros((~m3) & 0xFFFFu32).to_u64()
+                if k > 0u64 {
+                    required += 48u64 + k
+                    scan += 48u64 + k
+                    continue
+                }
+                required += 48u64
+                scan += 48u64
+                continue
+            }
+        } else if scan + 32u64 <= n {
             let v0 = std.simd.u16x16.load_slice(src, scan)
             let m0 = std.simd.boolx16.bitmask(v0 <= ascii16)
             if m0 == 0xFFFFu32 {
@@ -372,27 +491,24 @@ pub fn native_core_utf16_to_utf8(src: [u16], len: u32, mut dst: [u8], dst_cap: u
     let i: u64 = 0u64
     let out_pos: u64 = 0u64
     while i < n {
+        if i + 32u64 <= n {
+            let v0 = std.simd.u16x16.load_slice(src, i)
+            let v1 = std.simd.u16x16.load_slice(src, i + 16u64)
+            let m0 = std.simd.boolx16.bitmask(v0 <= ascii16)
+            let m1 = std.simd.boolx16.bitmask(v1 <= ascii16)
+            if m0 == 0xFFFFu32 && m1 == 0xFFFFu32 {
+                std.simd.u8x16.store(utf_k_pack_ascii16(v0), mut dst, out_pos)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v1), mut dst, out_pos + 16u64)
+                out_pos += 32u64
+                i += 32u64
+                continue
+            }
+        }
         if i + 16u64 <= n {
             let v = std.simd.u16x16.load_slice(src, i)
             let mask = std.simd.boolx16.bitmask(v <= ascii16)
             if mask == 0xFFFFu32 {
-                let a = std.simd.u16x16.to_array(v)
-                dst[out_pos] = a[0].to_u8()
-                dst[out_pos + 1u64] = a[1].to_u8()
-                dst[out_pos + 2u64] = a[2].to_u8()
-                dst[out_pos + 3u64] = a[3].to_u8()
-                dst[out_pos + 4u64] = a[4].to_u8()
-                dst[out_pos + 5u64] = a[5].to_u8()
-                dst[out_pos + 6u64] = a[6].to_u8()
-                dst[out_pos + 7u64] = a[7].to_u8()
-                dst[out_pos + 8u64] = a[8].to_u8()
-                dst[out_pos + 9u64] = a[9].to_u8()
-                dst[out_pos + 10u64] = a[10].to_u8()
-                dst[out_pos + 11u64] = a[11].to_u8()
-                dst[out_pos + 12u64] = a[12].to_u8()
-                dst[out_pos + 13u64] = a[13].to_u8()
-                dst[out_pos + 14u64] = a[14].to_u8()
-                dst[out_pos + 15u64] = a[15].to_u8()
+                std.simd.u8x16.store(utf_k_pack_ascii16(v), mut dst, out_pos)
                 out_pos += 16u64
                 i += 16u64
                 continue

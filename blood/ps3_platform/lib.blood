@@ -55,7 +55,8 @@ pub fn HostDrawMode.flag_name(mode: HostDrawMode) -> str {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HostDrawMode.needs_translator(mode: HostDrawMode) -> bool {
     match mode {
         .GuestShader => true,
@@ -68,7 +69,8 @@ pub fn HostDrawMode.needs_translator(mode: HostDrawMode) -> bool {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HostDrawMode.runs_guest_programs(mode: HostDrawMode) -> bool {
     match mode {
         .Textured => true,
@@ -140,17 +142,20 @@ pub fn GuestStubState.new() -> GuestStubState {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GuestStubState.set_write_watch(mut s: GuestStubState, lo: u32, hi: u32) {
     s.ww_lo = lo
     s.ww_hi = hi
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GuestStubState.in_write_watch(s: GuestStubState, addr: u32) -> bool {
     s.ww_hi > s.ww_lo && addr >= s.ww_lo && addr < s.ww_hi
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GuestStubState.record_write_watch(mut s: GuestStubState, addr: u32, val: u64, width: i32) {
     s.ww_report_calls = s.ww_report_calls + 1u64
     s.last_ww_addr = addr
@@ -159,21 +164,25 @@ pub fn GuestStubState.record_write_watch(mut s: GuestStubState, addr: u32, val: 
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GuestStubState.break_reservation(mut s: GuestStubState) {
     s.resv_break_calls = s.resv_break_calls + 1u64
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GuestStubState.spu_image_source_ea(s: GuestStubState, img_ea: u32) -> u32 {
     if s.spu_image_src_ea != 0u32 { s.spu_image_src_ea } else { img_ea }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn package_ready() -> bool {
     true
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn host_os_name() -> str {
     ps3_core.target_name()
 }

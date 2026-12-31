@@ -74,6 +74,7 @@ priv fn core_fxm_isqrt_u64(n: u64) -> u64 {
 }
 
 // Exact saturating Q16.16 multiply: ((a * b) >> 16), clamped to i32 range.
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_q16_mul_sat(a: i32, b: i32) -> i32 {
@@ -90,6 +91,7 @@ pub fn native_core_q16_mul_sat(a: i32, b: i32) -> i32 {
 
 // Exact saturating Q16.16 divide: ((a << 16) / b), clamped to i32 range.
 // Division by zero saturates to i32::MAX for a >= 0 and i32::MIN for a < 0.
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_q16_div_sat(a: i32, b: i32) -> i32 {
@@ -112,6 +114,7 @@ pub fn native_core_q16_div_sat(a: i32, b: i32) -> i32 {
 
 // Exact integer Q16.16 square root: isqrt((x as u64) << 16), zero floats.
 // Non-positive inputs return 0.
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_q16_sqrt(x: i32) -> i32 {
@@ -169,6 +172,94 @@ priv fn core_fxm_sincos_scalar(x: f32) -> (f32, f32) {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn core_fxm_f32x8_to_u32x8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.f32x8.store(v, mut t, 0u64)
+    std.simd.u32x8.load(t, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn core_fxm_i32x8_to_u32x8(v: simd<i32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store(v, mut t, 0u64)
+    std.simd.u32x8.load(t, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn core_fxm_u32x8_to_f32x8(v: simd<u32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(v, mut t, 0u64)
+    std.simd.f32x8.load(t, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn core_fxm_sincos_vec8(x: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let qf = std.simd.f32x8.mul(x, std.simd.f32x8.splat(CORE_FXM_INV_PIO2))
+    let rounded = std.simd.f32x8.select(
+        qf >= zero,
+        std.simd.f32x8.add(qf, half),
+        std.simd.f32x8.sub(qf, half),
+    )
+    let n = std.simd.f32x8.to_i32(rounded)
+    let nf = std.simd.i32x8.to_f32(n)
+
+    let r_hi = std.simd.f32x8.mul(nf, std.simd.f32x8.splat(CORE_FXM_PIO2_HI))
+    let r0 = std.simd.f32x8.sub(x, r_hi)
+    let r_mid = std.simd.f32x8.mul(nf, std.simd.f32x8.splat(CORE_FXM_PIO2_MID))
+    let r1 = std.simd.f32x8.sub(r0, r_mid)
+    let r_lo = std.simd.f32x8.mul(nf, std.simd.f32x8.splat(CORE_FXM_PIO2_LO))
+    let r = std.simd.f32x8.sub(r1, r_lo)
+
+    let r2 = std.simd.f32x8.mul(r, r)
+    let r3 = std.simd.f32x8.mul(r, r2)
+    let s_inner = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_SIN_S2),
+        std.simd.f32x8.mul(r2, std.simd.f32x8.splat(CORE_FXM_SIN_S3)),
+    )
+    let s_poly = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_SIN_S1),
+        std.simd.f32x8.mul(r2, s_inner),
+    )
+    let sin_r = std.simd.f32x8.add(r, std.simd.f32x8.mul(r3, s_poly))
+    let c_inner = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_COS_C2),
+        std.simd.f32x8.mul(r2, std.simd.f32x8.splat(CORE_FXM_COS_C3)),
+    )
+    let c_poly = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_COS_C1),
+        std.simd.f32x8.mul(r2, c_inner),
+    )
+    let cos_r = std.simd.f32x8.add(
+        std.simd.f32x8.splat(1.0f32),
+        std.simd.f32x8.mul(r2, c_poly),
+    )
+
+    let q = n & std.simd.i32x8.splat(3i32)
+    let q0 = q == std.simd.i32x8.splat(0i32)
+    let q1 = q == std.simd.i32x8.splat(1i32)
+    let q2 = q == std.simd.i32x8.splat(2i32)
+    let neg_sin = std.simd.f32x8.neg(sin_r)
+    let neg_cos = std.simd.f32x8.neg(cos_r)
+    let sin_out = std.simd.f32x8.select(
+        q0,
+        sin_r,
+        std.simd.f32x8.select(q1, cos_r, std.simd.f32x8.select(q2, neg_sin, neg_cos)),
+    )
+    let cos_out = std.simd.f32x8.select(
+        q0,
+        cos_r,
+        std.simd.f32x8.select(q1, neg_sin, std.simd.f32x8.select(q2, neg_cos, sin_r)),
+    )
+    (sin_out, cos_out)
+}
+
 // Pure polynomial range-reduced sin/cos batch kernel.
 // Writes out_sin[i] and out_cos[i] for i in 0..count. Returns count as i32,
 // or -1 without touching outputs when any slice is shorter than count.
@@ -189,6 +280,24 @@ pub fn native_core_fast_sincos_batch(
     }
 
     let i: u64 = 0u64
+    let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
+    while i + 8u64 <= n {
+        let xv = std.simd.f32x8.load_slice(angles_rad, i)
+        if std.simd.boolx8.bitmask(std.simd.f32x8.abs(xv) < inf_v) == 0xFFu32 {
+            let (sv, cv) = core_fxm_sincos_vec8(xv)
+            std.simd.f32x8.store_slice(sv, mut out_sin, i)
+            std.simd.f32x8.store_slice(cv, mut out_cos, i)
+        } else {
+            let j: u64 = 0u64
+            while j < 8u64 {
+                let (s, c) = core_fxm_sincos_scalar(angles_rad[i + j])
+                out_sin[i + j] = s
+                out_cos[i + j] = c
+                j += 1u64
+            }
+        }
+        i += 8u64
+    }
     while i < n {
         let (s, c) = core_fxm_sincos_scalar(angles_rad[i])
         out_sin[i] = s
@@ -233,6 +342,48 @@ priv fn core_fxm_exp2_scalar(x: f32) -> f32 {
     scale * poly
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn core_fxm_exp2_vec8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let lo = std.simd.f32x8.splat(-126.0f32)
+    let hi = std.simd.f32x8.splat(127.0f32)
+    let clamped = std.simd.f32x8.select(
+        x < lo,
+        lo,
+        std.simd.f32x8.select(x > hi, hi, x),
+    )
+    let ti = std.simd.f32x8.to_i32(clamped)
+    let tf = std.simd.i32x8.to_f32(ti)
+    let n = std.simd.i32x8.select(
+        tf > clamped,
+        std.simd.i32x8.wrapping_sub(ti, std.simd.i32x8.splat(1i32)),
+        ti,
+    )
+    let nf = std.simd.i32x8.to_f32(n)
+    let f = std.simd.f32x8.sub(clamped, nf)
+
+    let p1 = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_EXP_C3),
+        std.simd.f32x8.mul(f, std.simd.f32x8.splat(CORE_FXM_EXP_C4)),
+    )
+    let p2 = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_EXP_C2),
+        std.simd.f32x8.mul(f, p1),
+    )
+    let p3 = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_EXP_C1),
+        std.simd.f32x8.mul(f, p2),
+    )
+    let poly = std.simd.f32x8.add(
+        std.simd.f32x8.splat(1.0f32),
+        std.simd.f32x8.mul(f, p3),
+    )
+    let bias = std.simd.i32x8.wrapping_add(n, std.simd.i32x8.splat(127i32))
+    let exp_u = core_fxm_i32x8_to_u32x8(bias) << std.simd.u32x8.splat(23u32)
+    let scale = core_fxm_u32x8_to_f32x8(exp_u)
+    std.simd.f32x8.mul(scale, poly)
+}
+
 // Pure IEEE-754 bit-manipulation + degree-4 minimax exp2 batch kernel.
 // Writes out_exp2[i] = 2^x_in[i] for i in 0..count. Returns count as i32,
 // or -1 without touching outputs when any slice is shorter than count.
@@ -252,6 +403,20 @@ pub fn native_core_fast_exp2_batch(
     }
 
     let i: u64 = 0u64
+    let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
+    while i + 8u64 <= n {
+        let xv = std.simd.f32x8.load_slice(x_in, i)
+        if std.simd.boolx8.bitmask(std.simd.f32x8.abs(xv) < inf_v) == 0xFFu32 {
+            std.simd.f32x8.store_slice(core_fxm_exp2_vec8(xv), mut out_exp2, i)
+        } else {
+            let j: u64 = 0u64
+            while j < 8u64 {
+                out_exp2[i + j] = core_fxm_exp2_scalar(x_in[i + j])
+                j += 1u64
+            }
+        }
+        i += 8u64
+    }
     while i < n {
         out_exp2[i] = core_fxm_exp2_scalar(x_in[i])
         i += 1u64
@@ -314,6 +479,55 @@ priv fn core_fxm_log2_scalar(x: f32) -> f32 {
     e.to_f32() + poly
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn core_fxm_log2_vec8(x: simd<f32, 8>, xb: simd<u32, 8>) -> simd<f32, 8> {
+    let exp_u = (xb >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)
+    let mant_u = xb & std.simd.u32x8.splat(0x007FFFFFu32)
+    let m = core_fxm_u32x8_to_f32x8(mant_u | std.simd.u32x8.splat(0x3F800000u32))
+    let e = std.simd.f32x8.sub(
+        std.simd.u32x8.to_f32(exp_u),
+        std.simd.f32x8.splat(127.0f32),
+    )
+    let need = m > std.simd.f32x8.splat(CORE_FXM_SQRT2)
+    let m2 = std.simd.f32x8.select(
+        need,
+        std.simd.f32x8.mul(m, std.simd.f32x8.splat(0.5f32)),
+        m,
+    )
+    let e2 = std.simd.f32x8.select(
+        need,
+        std.simd.f32x8.add(e, std.simd.f32x8.splat(1.0f32)),
+        e,
+    )
+    let u = std.simd.f32x8.div(
+        std.simd.f32x8.sub(m2, std.simd.f32x8.splat(1.0f32)),
+        std.simd.f32x8.add(m2, std.simd.f32x8.splat(1.0f32)),
+    )
+    let u2 = std.simd.f32x8.mul(u, u)
+    let p1 = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_LOG_C7),
+        std.simd.f32x8.mul(u2, std.simd.f32x8.splat(CORE_FXM_LOG_C9)),
+    )
+    let p2 = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_LOG_C5),
+        std.simd.f32x8.mul(u2, p1),
+    )
+    let p3 = std.simd.f32x8.add(
+        std.simd.f32x8.splat(CORE_FXM_LOG_C3),
+        std.simd.f32x8.mul(u2, p2),
+    )
+    let p4 = std.simd.f32x8.add(
+        std.simd.f32x8.splat(1.0f32),
+        std.simd.f32x8.mul(u2, p3),
+    )
+    let poly = std.simd.f32x8.mul(
+        std.simd.f32x8.splat(CORE_FXM_TWO_OVER_LN2),
+        std.simd.f32x8.mul(u, p4),
+    )
+    std.simd.f32x8.add(e2, poly)
+}
+
 // Pure IEEE-754 bit-manipulation + polynomial log2 batch kernel.
 // Writes out_log2[i] = log2(x_in[i]) for i in 0..count. Returns count as i32,
 // or -1 without touching outputs when any slice is shorter than count.
@@ -333,6 +547,27 @@ pub fn native_core_fast_log2_batch(
     }
 
     let i: u64 = 0u64
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let exp_zero = std.simd.u32x8.splat(0u32)
+    let exp_max = std.simd.u32x8.splat(255u32)
+    while i + 8u64 <= n {
+        let xv = std.simd.f32x8.load_slice(x_in, i)
+        let xb = core_fxm_f32x8_to_u32x8(xv)
+        let exps = (xb >> std.simd.u32x8.splat(23u32)) & exp_max
+        let normal = std.simd.boolx8.bitmask(exps > exp_zero) == 0xFFu32
+            && std.simd.boolx8.bitmask(exps < exp_max) == 0xFFu32
+            && std.simd.boolx8.bitmask(xv > zero_v) == 0xFFu32
+        if normal {
+            std.simd.f32x8.store_slice(core_fxm_log2_vec8(xv, xb), mut out_log2, i)
+        } else {
+            let j: u64 = 0u64
+            while j < 8u64 {
+                out_log2[i + j] = core_fxm_log2_scalar(x_in[i + j])
+                j += 1u64
+            }
+        }
+        i += 8u64
+    }
     while i < n {
         out_log2[i] = core_fxm_log2_scalar(x_in[i])
         i += 1u64

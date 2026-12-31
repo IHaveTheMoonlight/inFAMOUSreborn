@@ -37,6 +37,7 @@ pub const PLAT_BACKOFF_PARK_US: u32 = 2u32
 // `(bottom as u32) & (cap - 1)` into `out_slot[0]`, advances `bottom` by one
 // (wrapping), and returns 1.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_wsdeque_push_step(
@@ -79,6 +80,7 @@ pub fn native_plat_wsdeque_push_step(
 // Returns 0 (without writing anything) when empty or inconsistent
 // (`size <= 0`).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_wsdeque_pop_or_steal(
@@ -130,6 +132,7 @@ pub fn native_plat_wsdeque_pop_or_steal(
 // Returns 1 on success, or -1 without writing output when `out_plan` has
 // fewer than 2 slots.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_adaptive_backoff_plan(

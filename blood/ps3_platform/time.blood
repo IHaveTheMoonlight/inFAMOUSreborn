@@ -107,6 +107,7 @@ pub struct FramePacer {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn frame_interval_ns(target_fps: u32) -> u64 {
     if target_fps == 0u32 { return 0u64 }
     NS_PER_SEC / target_fps.to_u64()
@@ -130,6 +131,7 @@ pub fn FramePacer.set_target_fps(mut p: FramePacer, target_fps: u32) {
     p.next_deadline_ns = 0u64
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn FramePacer.compute_sleep_ns(p: FramePacer, now_ns: u64) -> u64 {
     if p.target_frame_ns == 0u64 || p.next_deadline_ns == 0u64 {
@@ -537,6 +539,7 @@ priv const FRAME_HIST_UPPER_US: [u64; 31] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn frame_hist_bucket_index(dt_ns: u64) -> u64 {
     let us = dt_ns / NS_PER_US
@@ -629,6 +632,7 @@ pub fn FrameTimeTracker.reset(mut t: FrameTimeTracker) {
     t.last_timestamp_ns = 0u64
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.record_ns(mut t: FrameTimeTracker, dt_ns: u64) {
@@ -661,6 +665,7 @@ pub fn FrameTimeTracker.mark_frame(mut t: FrameTimeTracker, now_ns: u64) -> Opti
     .Some(dt)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.mean_ns(t: FrameTimeTracker) -> u64 {
     if t.total_frames == 0u64 { return 0u64 }
@@ -673,6 +678,7 @@ pub fn FrameTimeTracker.fps(t: FrameTimeTracker) -> f64 {
     NS_PER_SEC.to_f64() / avg.to_f64()
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.histogram_bucket(t: FrameTimeTracker, idx: u64) -> u64 {
     if idx >= FRAME_HIST_BUCKETS { return 0u64 }
@@ -715,6 +721,17 @@ pub fn FrameTimeTracker.spike_count(t: FrameTimeTracker, threshold_ns: u64) -> u
     let threshold_v = std.simd.u64x8.splat(threshold_ns)
     let c: u64 = 0u64
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v0 = std.simd.u64x8.load_slice(s, i)
+        let v1 = std.simd.u64x8.load_slice(s, i + 8u64)
+        let v2 = std.simd.u64x8.load_slice(s, i + 16u64)
+        let v3 = std.simd.u64x8.load_slice(s, i + 24u64)
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v0 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v1 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v2 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v3 > threshold_v)).to_u64()
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let v0 = std.simd.u64x8.load_slice(s, i)
         let v1 = std.simd.u64x8.load_slice(s, i + 8u64)

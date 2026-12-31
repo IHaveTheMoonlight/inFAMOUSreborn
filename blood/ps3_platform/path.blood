@@ -14,6 +14,7 @@ pub enum PathTarget {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn host_path_target() -> PathTarget {
     if std.os.target() is .Windows {
         .Windows
@@ -64,13 +65,39 @@ pub fn MountTable.from_config(cfg: PlatformConfig) -> MountTable {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ascii_upper(b: u8) -> u8 {
     if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn find_first_byte_or_len(b: [u8], target: u8) -> u64 {
+    let n = b.len()
+    if n <= 0x7FFFFFFFu64 {
+        let r = ps3_core.native_core_find_byte_simd(b, n.to_u32(), target)
+        if r >= 0i32 {
+            return r.to_u64()
+        }
+        if r == -2i32 {
+            return n
+        }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == target {
+            return i
+        }
+        i += 1u64
+    }
+    n
 }
 
 priv fn split_slashes_clean(raw: str) -> Vec<str> {
@@ -176,6 +203,7 @@ priv fn join_posix(root: str, rel_parts: [str]) -> str {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn has_win_drive_prefix(s: str) -> bool {
     let b: [u8] = s
     b.len() >= 2u64 && is_ascii_alpha(b[0]) && b[1] == 58u8
@@ -185,13 +213,7 @@ priv fn has_win_drive_prefix(s: str) -> bool {
 pub fn posix_to_windows_path(p: str) -> str {
     let b: [u8] = p
     let n = b.len()
-    let first_slash = n
-    for i in 0u64..n {
-        if b[i] == 47u8 {
-            first_slash = i
-            break
-        }
-    }
+    let first_slash = find_first_byte_or_len(b, 47u8)
     if first_slash == n {
         return p.clone()
     }
@@ -240,13 +262,7 @@ pub fn wine_to_posix_path(p: str) -> str {
     let pb: [u8] = p
     if !has_win_drive_prefix(p) {
         let n = pb.len()
-        let first_bs = n
-        for i in 0u64..n {
-            if pb[i] == 92u8 {
-                first_bs = i
-                break
-            }
-        }
+        let first_bs = find_first_byte_or_len(pb, 92u8)
         if first_bs == n {
             return p.clone()
         }
@@ -516,6 +532,8 @@ pub struct FileTime {
     pub high_date_time: u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn filetime_from_unix_ns(unix_ns: u64) -> FileTime {
     let ticks_100ns = (unix_ns / 100u64) + FILETIME_UNIX_EPOCH_100NS
@@ -525,6 +543,8 @@ pub fn filetime_from_unix_ns(unix_ns: u64) -> FileTime {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn unix_ns_from_filetime(ft: FileTime) -> u64 {
     let ticks_100ns = (ft.high_date_time.to_u64() << 32u64) | ft.low_date_time.to_u64()
@@ -534,6 +554,8 @@ pub fn unix_ns_from_filetime(ft: FileTime) -> u64 {
     (ticks_100ns - FILETIME_UNIX_EPOCH_100NS) * 100u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn prot_to_win_page(prot: u8) -> u32 {
     let r = (prot & ps3_vm.PROT_READ) != 0u8
     let w = (prot & ps3_vm.PROT_WRITE) != 0u8
@@ -546,6 +568,8 @@ pub fn prot_to_win_page(prot: u8) -> u32 {
     PAGE_NOACCESS
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn win_page_to_prot(page: u32) -> u8 {
     let base = page & 0xFFu32
     match base {
@@ -560,6 +584,8 @@ pub fn win_page_to_prot(page: u32) -> u8 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn win_error_to_cell(err: u32) -> i32 {
     match err {
         0 => ps3_core.CELL_OK,

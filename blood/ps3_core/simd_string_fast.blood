@@ -174,6 +174,18 @@ pub fn native_core_u64_to_hex_upper(val: u64, min_digits: u32, mut out_ascii: [u
     let remaining = val
     let pos: u32 = out_len
     let written: u32 = 0u32
+    while written + 4u32 <= digits {
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[remaining & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 4u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 8u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 12u64) & 0xFu64]
+        remaining >>= 16u64
+        written += 4u32
+    }
     while written < digits {
         pos -= 1u32
         out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[remaining & 0xFu64]
@@ -185,6 +197,19 @@ pub fn native_core_u64_to_hex_upper(val: u64, min_digits: u32, mut out_ascii: [u
         out_ascii[pos.to_u64()] = 48u8
     }
     out_len.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn core_ss_hex_nibble(c: u8) -> i32 {
+    let lower = c | 32u8
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8).to_i32()
+    }
+    if lower >= 97u8 && lower <= 102u8 {
+        return (lower - 87u8).to_i32()
+    }
+    -1i32
 }
 
 // Parse an optional `0x`/`0X` prefix plus 1..=16 ASCII hex digits from
@@ -213,15 +238,30 @@ pub fn native_core_parse_u64_hex(ascii: [u8], len: u32, mut out_val: [u64]) -> i
 
     let acc: u64 = 0u64
     let i: u64 = start
-    while i < n {
-        let c = ascii[i]
-        let lower = c | 32u8
-        let is_digit = c >= 48u8 && c <= 57u8
-        let is_alpha = lower >= 97u8 && lower <= 102u8
-        if !is_digit && !is_alpha {
+    while i + 4u64 <= n {
+        let c0 = ascii[i]
+        let c1 = ascii[i + 1u64]
+        let c2 = ascii[i + 2u64]
+        let c3 = ascii[i + 3u64]
+        let d0 = core_ss_hex_nibble(c0)
+        let d1 = core_ss_hex_nibble(c1)
+        let d2 = core_ss_hex_nibble(c2)
+        let d3 = core_ss_hex_nibble(c3)
+        if d0 < 0i32 || d1 < 0i32 || d2 < 0i32 || d3 < 0i32 {
             return 0i32
         }
-        let d: u8 = if is_digit { c - 48u8 } else { lower - 87u8 }
+        acc = (acc << 16u64)
+            | (d0.to_u64() << 12u64)
+            | (d1.to_u64() << 8u64)
+            | (d2.to_u64() << 4u64)
+            | d3.to_u64()
+        i += 4u64
+    }
+    while i < n {
+        let d = core_ss_hex_nibble(ascii[i])
+        if d < 0i32 {
+            return 0i32
+        }
         acc = (acc << 4u64) | d.to_u64()
         i += 1u64
     }

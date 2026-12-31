@@ -33,10 +33,14 @@ pub fn Ps3Semaphore.new(initial: u64, max_permits: u64) -> Ps3Semaphore {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Semaphore.value(s: Ps3Semaphore) -> u64 {
     s.sem.available_permits()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Semaphore.waiter_count(s: Ps3Semaphore) -> u64 {
     s.waiters.load(.Acquire)
 }
@@ -108,6 +112,8 @@ pub fn Ps3WaitFlag.set(w: Ps3WaitFlag) {
     w.flag.notify_all()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3WaitFlag.is_set(w: Ps3WaitFlag) -> bool {
     w.flag.is_set()
 }
@@ -142,10 +148,14 @@ pub fn Ps3Condvar.new() -> Ps3Condvar {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Condvar.snapshot_seq(cv: Ps3Condvar) -> u64 {
     cv.seq.load(.Acquire)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Condvar.waiter_count(cv: Ps3Condvar) -> u64 {
     cv.waiters.load(.Acquire)
 }
@@ -224,6 +234,8 @@ pub fn Ps3Event.new(reset: Ps3EventReset, initial_state: bool) -> Ps3Event {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Event.is_signaled(ev: Ps3Event) -> bool {
     ev.signaled.load(.Acquire) != 0u32
 }
@@ -237,6 +249,8 @@ pub fn Ps3Event.set(ev: Ps3Event) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Event.reset(ev: Ps3Event) {
     ev.signaled.store(0u32, .Release)
 }
@@ -251,6 +265,9 @@ pub fn Ps3Event.pulse(ev: Ps3Event) {
     ev.signaled.store(0u32, .Release)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn try_consume_event(ev: Ps3Event) -> bool {
     if ev.manual_reset {
         return ev.signaled.load(.Acquire) != 0u32
@@ -301,6 +318,8 @@ pub fn Ps3EventFlag.new(initial_pattern: u64) -> Ps3EventFlag {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3EventFlag.get(ef: Ps3EventFlag) -> u64 {
     ef.pattern.load(.Acquire)
 }
@@ -332,6 +351,8 @@ pub fn Ps3EventFlag.reset_cancel(ef: Ps3EventFlag) {
     ef.canceled.store(0u32, .Release)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn event_flag_matches(pat: u64, bitptn: u64, mode: u32) -> bool {
     let wait_mode = mode & SYS_EVENT_FLAG_WAIT_MODE_MASK
     if wait_mode == SYS_EVENT_FLAG_WAIT_AND {
@@ -419,15 +440,21 @@ pub fn Ps3RwLock.new() -> Ps3RwLock {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3RwLock.reader_count(rw: Ps3RwLock) -> u64 {
     let s = rw.state.load(.Acquire)
     if s > 0i64 { s.to_u64() } else { 0u64 }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3RwLock.is_write_locked(rw: Ps3RwLock) -> bool {
     rw.state.load(.Acquire) < 0i64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3RwLock.is_locked(rw: Ps3RwLock) -> bool {
     rw.state.load(.Acquire) != 0i64
 }
@@ -473,6 +500,9 @@ pub fn Ps3RwLock.read_unlock(rw: Ps3RwLock) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn Ps3RwLock.try_write_lock(rw: Ps3RwLock) -> bool {
     let (_actual, ok) = rw.state.compare_exchange(0i64, -1i64, .AcqRel, .Acquire)
     ok
@@ -526,14 +556,21 @@ pub fn Ps3SpinLock.new() -> Ps3SpinLock {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3SpinLock.is_locked(sl: Ps3SpinLock) -> bool {
     sl.locked.load(.Acquire) != 0u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3SpinLock.contention_count(sl: Ps3SpinLock) -> u64 {
     sl.contention.load(.Relaxed)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn Ps3SpinLock.try_lock(sl: Ps3SpinLock) -> bool {
     let (_actual, ok) = sl.locked.compare_exchange(0u32, 1u32, .AcqRel, .Acquire)
     ok
@@ -550,6 +587,8 @@ pub fn Ps3SpinLock.lock(sl: Ps3SpinLock) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3SpinLock.unlock(sl: Ps3SpinLock) {
     sl.locked.store(0u32, .Release)
 }
@@ -589,6 +628,8 @@ pub fn WaitableTimer.cancel(mut t: WaitableTimer) {
     t.period_ns = 0u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn WaitableTimer.is_signaled(t: WaitableTimer, now_ns: u64) -> bool {
     if t.signaled { return true }
     t.active && now_ns >= t.due_ns
@@ -659,6 +700,8 @@ pub struct ThreadMeta {
 }
 
 // Maps PS3 PPU priority (0 = highest .. 3071 = lowest) to Win32 priority band (-15..15)
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn map_ps3_to_win32_priority(ps3_prio: i32) -> i32 {
     if ps3_prio <= 100i32 { return THREAD_PRIORITY_TIME_CRITICAL }
     if ps3_prio <= 500i32 { return THREAD_PRIORITY_HIGHEST }
@@ -669,6 +712,8 @@ pub fn map_ps3_to_win32_priority(ps3_prio: i32) -> i32 {
     THREAD_PRIORITY_IDLE
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn map_win32_to_ps3_priority(win_prio: i32) -> i32 {
     if win_prio >= THREAD_PRIORITY_TIME_CRITICAL { return 50i32 }
     if win_prio >= THREAD_PRIORITY_HIGHEST { return 400i32 }
@@ -679,6 +724,8 @@ pub fn map_win32_to_ps3_priority(win_prio: i32) -> i32 {
     3000i32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn host_stack_meets_floor(host_stack_bytes: u64) -> bool {
     host_stack_bytes >= HOST_STACK_FLOOR_BYTES
 }

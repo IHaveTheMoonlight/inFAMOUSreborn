@@ -73,6 +73,53 @@ pub fn native_plat_frame_stats_us(
 
     let sum: u64 = 0u64
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(samples_us, i)
+        let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
+        let v2 = std.simd.u32x8.load_slice(samples_us, i + 16u64)
+        let v3 = std.simd.u32x8.load_slice(samples_us, i + 24u64)
+        std.simd.u32x8.store_slice(v0, mut scratch, i)
+        std.simd.u32x8.store_slice(v1, mut scratch, i + 8u64)
+        std.simd.u32x8.store_slice(v2, mut scratch, i + 16u64)
+        std.simd.u32x8.store_slice(v3, mut scratch, i + 24u64)
+        let a0 = std.simd.u32x8.to_array(v0)
+        let a1 = std.simd.u32x8.to_array(v1)
+        let a2 = std.simd.u32x8.to_array(v2)
+        let a3 = std.simd.u32x8.to_array(v3)
+        sum += a0[0].to_u64()
+        sum += a0[1].to_u64()
+        sum += a0[2].to_u64()
+        sum += a0[3].to_u64()
+        sum += a0[4].to_u64()
+        sum += a0[5].to_u64()
+        sum += a0[6].to_u64()
+        sum += a0[7].to_u64()
+        sum += a1[0].to_u64()
+        sum += a1[1].to_u64()
+        sum += a1[2].to_u64()
+        sum += a1[3].to_u64()
+        sum += a1[4].to_u64()
+        sum += a1[5].to_u64()
+        sum += a1[6].to_u64()
+        sum += a1[7].to_u64()
+        sum += a2[0].to_u64()
+        sum += a2[1].to_u64()
+        sum += a2[2].to_u64()
+        sum += a2[3].to_u64()
+        sum += a2[4].to_u64()
+        sum += a2[5].to_u64()
+        sum += a2[6].to_u64()
+        sum += a2[7].to_u64()
+        sum += a3[0].to_u64()
+        sum += a3[1].to_u64()
+        sum += a3[2].to_u64()
+        sum += a3[3].to_u64()
+        sum += a3[4].to_u64()
+        sum += a3[5].to_u64()
+        sum += a3[6].to_u64()
+        sum += a3[7].to_u64()
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let v0 = std.simd.u32x8.load_slice(samples_us, i)
         let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
@@ -130,6 +177,45 @@ pub fn native_plat_frame_stats_us(
     let low_count = (n + 99u64) / 100u64
     let low_sum: u64 = 0u64
     let low_idx = n - low_count
+    while low_idx + 32u64 <= n {
+        let a0 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx))
+        let a1 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx + 8u64))
+        let a2 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx + 16u64))
+        let a3 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx + 24u64))
+        low_sum += a0[0].to_u64()
+        low_sum += a0[1].to_u64()
+        low_sum += a0[2].to_u64()
+        low_sum += a0[3].to_u64()
+        low_sum += a0[4].to_u64()
+        low_sum += a0[5].to_u64()
+        low_sum += a0[6].to_u64()
+        low_sum += a0[7].to_u64()
+        low_sum += a1[0].to_u64()
+        low_sum += a1[1].to_u64()
+        low_sum += a1[2].to_u64()
+        low_sum += a1[3].to_u64()
+        low_sum += a1[4].to_u64()
+        low_sum += a1[5].to_u64()
+        low_sum += a1[6].to_u64()
+        low_sum += a1[7].to_u64()
+        low_sum += a2[0].to_u64()
+        low_sum += a2[1].to_u64()
+        low_sum += a2[2].to_u64()
+        low_sum += a2[3].to_u64()
+        low_sum += a2[4].to_u64()
+        low_sum += a2[5].to_u64()
+        low_sum += a2[6].to_u64()
+        low_sum += a2[7].to_u64()
+        low_sum += a3[0].to_u64()
+        low_sum += a3[1].to_u64()
+        low_sum += a3[2].to_u64()
+        low_sum += a3[3].to_u64()
+        low_sum += a3[4].to_u64()
+        low_sum += a3[5].to_u64()
+        low_sum += a3[6].to_u64()
+        low_sum += a3[7].to_u64()
+        low_idx += 32u64
+    }
     while low_idx + 16u64 <= n {
         let a0 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx))
         let a1 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx + 8u64))
@@ -193,6 +279,7 @@ pub fn native_plat_frame_stats_us(
 // [0, 0]. Returns 0 on success, or -1 without writing output when `out_plan`
 // has fewer than 2 slots.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_pace_sleep_us(

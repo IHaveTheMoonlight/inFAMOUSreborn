@@ -430,29 +430,52 @@ pub fn write_le_u64(mut b: [u8], at: u64, v: u64) {
 // Hashing & PS3 NID Utilities (Pure Blood SHA-1 + PS3 Suffix + FNV-1a)
 // ============================================================================
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn fnv1a_32(data: [u8]) -> u32 {
     let h: u32 = 2166136261u32
     let n = data.len()
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let w0 = std.bytes.load_u64_le(data, i)
+        let w1 = std.bytes.load_u64_le(data, i + 8u64)
+        h = (h ^ (w0 & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w0 >> 8u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w0 >> 16u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w0 >> 24u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w0 >> 32u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w0 >> 40u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w0 >> 48u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ (w0 >> 56u64).to_u32()) * 16777619u32
+        h = (h ^ (w1 & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w1 >> 8u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w1 >> 16u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w1 >> 24u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w1 >> 32u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w1 >> 40u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w1 >> 48u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ (w1 >> 56u64).to_u32()) * 16777619u32
+        i += 16u64
+    }
     while i + 8u64 <= n {
-        h = (h ^ data[i].to_u32()) * 16777619u32
-        h = (h ^ data[i + 1u64].to_u32()) * 16777619u32
-        h = (h ^ data[i + 2u64].to_u32()) * 16777619u32
-        h = (h ^ data[i + 3u64].to_u32()) * 16777619u32
-        h = (h ^ data[i + 4u64].to_u32()) * 16777619u32
-        h = (h ^ data[i + 5u64].to_u32()) * 16777619u32
-        h = (h ^ data[i + 6u64].to_u32()) * 16777619u32
-        h = (h ^ data[i + 7u64].to_u32()) * 16777619u32
+        let w = std.bytes.load_u64_le(data, i)
+        h = (h ^ (w & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w >> 8u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w >> 16u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w >> 24u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w >> 32u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w >> 40u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ ((w >> 48u64) & 0xFFu64).to_u32()) * 16777619u32
+        h = (h ^ (w >> 56u64).to_u32()) * 16777619u32
         i += 8u64
     }
     while i + 4u64 <= n {
-        h = (h ^ data[i].to_u32()) * 16777619u32
-        h = (h ^ data[i + 1u64].to_u32()) * 16777619u32
-        h = (h ^ data[i + 2u64].to_u32()) * 16777619u32
-        h = (h ^ data[i + 3u64].to_u32()) * 16777619u32
+        let w = std.bytes.load_u32_le(data, i)
+        h = (h ^ (w & 0xFFu32)) * 16777619u32
+        h = (h ^ ((w >> 8u32) & 0xFFu32)) * 16777619u32
+        h = (h ^ ((w >> 16u32) & 0xFFu32)) * 16777619u32
+        h = (h ^ (w >> 24u32)) * 16777619u32
         i += 4u64
     }
     while i < n {
@@ -462,29 +485,52 @@ pub fn fnv1a_32(data: [u8]) -> u32 {
     h
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn fnv1a_64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
     let n = data.len()
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let w0 = std.bytes.load_u64_le(data, i)
+        let w1 = std.bytes.load_u64_le(data, i + 8u64)
+        h = (h ^ (w0 & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w0 >> 8u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w0 >> 16u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w0 >> 24u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w0 >> 32u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w0 >> 40u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w0 >> 48u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ (w0 >> 56u64)) * 1099511628211u64
+        h = (h ^ (w1 & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w1 >> 8u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w1 >> 16u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w1 >> 24u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w1 >> 32u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w1 >> 40u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w1 >> 48u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ (w1 >> 56u64)) * 1099511628211u64
+        i += 16u64
+    }
     while i + 8u64 <= n {
-        h = (h ^ data[i].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 1u64].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 2u64].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 3u64].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 4u64].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 5u64].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 6u64].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 7u64].to_u64()) * 1099511628211u64
+        let w = std.bytes.load_u64_le(data, i)
+        h = (h ^ (w & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 8u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 16u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 24u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 32u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 40u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 48u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ (w >> 56u64)) * 1099511628211u64
         i += 8u64
     }
     while i + 4u64 <= n {
-        h = (h ^ data[i].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 1u64].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 2u64].to_u64()) * 1099511628211u64
-        h = (h ^ data[i + 3u64].to_u64()) * 1099511628211u64
+        let w = std.bytes.load_u32_le(data, i).to_u64()
+        h = (h ^ (w & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 8u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 16u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ (w >> 24u64)) * 1099511628211u64
         i += 4u64
     }
     while i < n {
@@ -547,7 +593,7 @@ priv fn sha1_compress_ring(h: [u32; 5], block: [u8], base: u64) -> [u32; 5] {
 
 // Zero-allocation SHA-1 (RFC 3174) writing 20 bytes into `out20`.
 // Delegates to `std.crypto.sha1_into` (hardware SHA-NI on Zen 2+).
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn sha1_digest_into(data: [u8], mut out20: [u8]) {
@@ -626,7 +672,7 @@ pub fn sha1_digest_with_suffix_into(data: [u8], suffix: [u8], mut out20: [u8]) {
 }
 
 // Pure Blood SHA-1 (RFC 3174) for PS3 NID computation (zero heap allocations)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn sha1_digest(data: [u8]) -> [u8; 20] {

@@ -821,14 +821,21 @@ static inline __attribute__((always_inline)) u128 spu_make_preferred_u32(uint32_
 #define SPU_CH_LOCK(ch)   while (_InterlockedExchange(&(ch)->lock, 1)) _mm_pause()
 #define SPU_CH_UNLOCK(ch) _InterlockedExchange(&(ch)->lock, 0)
 #else
-#define SPU_CH_LOCK(ch)   while (__atomic_exchange_n(&(ch)->lock, 1, __ATOMIC_ACQUIRE)) {}
+#if defined(__x86_64__) || defined(__i386__)
+#  define SPU_CH_SPIN() __builtin_ia32_pause()
+#elif defined(__aarch64__) || defined(__arm__)
+#  define SPU_CH_SPIN() __asm__ __volatile__("yield" ::: "memory")
+#else
+#  define SPU_CH_SPIN() ((void)0)
+#endif
+#define SPU_CH_LOCK(ch)   while (__atomic_exchange_n(&(ch)->lock, 1, __ATOMIC_ACQUIRE)) { SPU_CH_SPIN(); }
 #define SPU_CH_UNLOCK(ch) __atomic_store_n(&(ch)->lock, 0, __ATOMIC_RELEASE)
 #endif
 
 static inline __attribute__((always_inline)) void spu_channel_write(spu_channel* ch, uint32_t val)
 {
     SPU_CH_LOCK(ch);
-    if (ch->count >= SPU_CHANNEL_CAP) {
+    if (__builtin_expect(ch->count >= SPU_CHANNEL_CAP, 0)) {
         /* Full. Hardware does not accept the write at all -- the sender polls
          * the free-slot count first -- so the NEW word is what is lost.
          *
@@ -843,7 +850,8 @@ static inline __attribute__((always_inline)) void spu_channel_write(spu_channel*
         return;
     }
     ch->q[(ch->head + ch->count) % SPU_CHANNEL_CAP] = val;
-    ch->value = ch->q[ch->head];
+    /* value mirrors q[head]; only a write into an empty queue changes it. */
+    if (ch->count == 0) ch->value = val;
     ch->count++;
     SPU_CH_UNLOCK(ch);
 }
@@ -852,7 +860,7 @@ static inline __attribute__((always_inline)) uint32_t spu_channel_read(spu_chann
 {
     SPU_CH_LOCK(ch);
     uint32_t val = ch->value;
-    if (ch->count) {
+    if (__builtin_expect(ch->count != 0, 1)) {
         ch->head = (ch->head + 1u) % SPU_CHANNEL_CAP;
         if (ch->count > 1) ch->value = ch->q[ch->head];
         ch->count--;

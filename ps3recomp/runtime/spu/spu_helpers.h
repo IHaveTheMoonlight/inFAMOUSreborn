@@ -327,7 +327,9 @@ SPU__AI __m128i spu__ld128(u128 a) { return _mm_loadu_si128((const __m128i*)&a);
 SPU__AI u128 spu__st128(__m128i v) { u128 r; _mm_storeu_si128((__m128i*)&r, v); return r; }
 #endif
 SPU__AI u128 spu__ldtbl(const uint8_t* t) {
-#if SPU__SSE2
+#if SPU__NEON
+    return spu__nvst(vld1q_u8(t));
+#elif SPU__SSE2
     return spu__st128(_mm_load_si128((const __m128i*)t));
 #else
     u128 o; memcpy(&o, t, 16); return o;
@@ -1436,7 +1438,8 @@ SPU__AI u128 spu_dfm(u128 a, u128 b) {
     u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(a,i)*spu__dget(b,i)); SPU__DP_END return r;
 #endif
 }
-/* double FMA family: c = rt (accumulator, 3-register). */
+/* double FMA family: c = rt (accumulator, 3-register). Kept scalar so mixed
+ * NaN payloads and double-FMA contraction match the original reference. */
 SPU__AI u128 spu_dfma(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(a,i)*spu__dget(b,i)+spu__dget(t,i)); SPU__DP_END return r; }
 SPU__AI u128 spu_dfms(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(a,i)*spu__dget(b,i)-spu__dget(t,i)); SPU__DP_END return r; }
 SPU__AI u128 spu_dfnms(u128 a, u128 b, u128 t) { u128 r; SPU__DP_BEGIN for(int i=0;i<2;i++) spu__dset(&r,i, spu__dget(t,i)-spu__dget(a,i)*spu__dget(b,i)); SPU__DP_END return r; }
@@ -1613,8 +1616,87 @@ SPU__AI u128 spu_avgb(u128 a, u128 b)   { u128 r; for(int i=0;i<16;i++) r._u8[i]
 SPU__AI u128 spu_mpyhha(u128 a, u128 b, u128 t)  { u128 r; for(int i=0;i<4;i++) r._s32[i]=t._s32[i]+(int32_t)a._s16[2*i+1]*(int32_t)b._s16[2*i+1]; return r; }
 SPU__AI u128 spu_mpyhhau(u128 a, u128 b, u128 t) { u128 r; for(int i=0;i<4;i++) r._u32[i]=t._u32[i]+(uint32_t)a._u16[2*i+1]*(uint32_t)b._u16[2*i+1]; return r; }
 #endif
-/* dftsv: double test special value -- RPCS3 stubs (fatal); 0 = no special. */
-SPU__AI u128 spu_dftsv(u128 a, int32_t imm){ u128 r; for(int i=0;i<2;i++){ uint64_t v=((uint64_t)a._u32[i*2]<<32)|a._u32[i*2+1]; int neg=(int)(v>>63); uint64_t e=(v>>52)&0x7FF, f=v&0xFFFFFFFFFFFFFull; int hit=0; if(e==0x7FF&&f) hit=(imm&0x40)!=0; else if(e==0x7FF) hit=(imm&(neg?0x10:0x20))!=0; else if(e==0&&!f) hit=(imm&(neg?0x04:0x08))!=0; else if(e==0) hit=(imm&(neg?0x01:0x02))!=0; uint32_t m=hit?~0u:0u; r._u32[i*2]=m; r._u32[i*2+1]=m; } return r; }
+/* dftsv: double test special value -- RPCS3 stubs (fatal); 0 = no special.
+ * Both words of each doubleword receive the same all-ones/all-zeros result;
+ * the four exponent/fraction classes are mutually exclusive so they can be
+ * ORed in parallel across the two lanes. */
+#if SPU__NEON
+SPU__AI uint32x4_t spu__dftsv_neon(uint32x4_t A, int32_t imm) {
+    /* Duplicate each doubleword's high/low word across its 32-bit lane pair. */
+    const uint32x4_t hi = vtrn1q_u32(A, A);   /* [hi0,hi0,hi1,hi1] */
+    const uint32x4_t lo = vtrn2q_u32(A, A);   /* [lo0,lo0,lo1,lo1] */
+    const uint32x4_t zero = vdupq_n_u32(0);
+    const uint32x4_t e = vandq_u32(vshrq_n_u32(hi, 20), vdupq_n_u32(0x7FF));
+    const uint32x4_t frac = vorrq_u32(vandq_u32(hi, vdupq_n_u32(0xFFFFF)), lo);
+    const uint32x4_t frac_ne = vmvnq_u32(vceqq_u32(frac, zero));
+    const uint32x4_t e_max = vceqq_u32(e, vdupq_n_u32(0x7FF));
+    const uint32x4_t e_zero = vceqq_u32(e, zero);
+    const uint32x4_t neg = vcltq_s32(vreinterpretq_s32_u32(hi), vdupq_n_s32(0));
+    const uint32x4_t b_nan  = vandq_u32(e_max, frac_ne);
+    const uint32x4_t b_inf  = vbicq_u32(e_max, frac_ne);
+    const uint32x4_t b_den  = vandq_u32(e_zero, frac_ne);
+    const uint32x4_t b_zero = vbicq_u32(e_zero, frac_ne);
+    uint32x4_t hit = vandq_u32(b_nan, vdupq_n_u32((uint32_t)imm & 0x40u));
+    hit = vorrq_u32(hit, vandq_u32(b_inf,
+        vbslq_u32(neg, vdupq_n_u32((uint32_t)imm & 0x10u), vdupq_n_u32((uint32_t)imm & 0x20u))));
+    hit = vorrq_u32(hit, vandq_u32(b_zero,
+        vbslq_u32(neg, vdupq_n_u32((uint32_t)imm & 0x04u), vdupq_n_u32((uint32_t)imm & 0x08u))));
+    hit = vorrq_u32(hit, vandq_u32(b_den,
+        vbslq_u32(neg, vdupq_n_u32((uint32_t)imm & 0x01u), vdupq_n_u32((uint32_t)imm & 0x02u))));
+    return vmvnq_u32(vceqq_u32(hit, zero));
+}
+#elif SPU__SSE2
+SPU__AI __m128i spu__dftsv_sse(__m128i A, int32_t imm) {
+    const __m128i hi = _mm_shuffle_epi32(A, _MM_SHUFFLE(2, 2, 0, 0));
+    const __m128i lo = _mm_shuffle_epi32(A, _MM_SHUFFLE(3, 3, 1, 1));
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i ones = _mm_set1_epi32(-1);
+    const __m128i e = _mm_and_si128(_mm_srli_epi32(hi, 20), _mm_set1_epi32(0x7FF));
+    const __m128i frac = _mm_or_si128(_mm_and_si128(hi, _mm_set1_epi32(0xFFFFF)), lo);
+    const __m128i frac_ne = _mm_xor_si128(_mm_cmpeq_epi32(frac, zero), ones);
+    const __m128i e_max = _mm_cmpeq_epi32(e, _mm_set1_epi32(0x7FF));
+    const __m128i e_zero = _mm_cmpeq_epi32(e, zero);
+    const __m128i neg = _mm_srai_epi32(hi, 31);
+    const __m128i b_nan  = _mm_and_si128(e_max, frac_ne);
+    const __m128i b_inf  = _mm_andnot_si128(frac_ne, e_max);
+    const __m128i b_den  = _mm_and_si128(e_zero, frac_ne);
+    const __m128i b_zero = _mm_andnot_si128(frac_ne, e_zero);
+    const __m128i nan_sel = _mm_set1_epi32(imm & 0x40);
+    const __m128i inf_sel = _mm_or_si128(_mm_and_si128(neg, _mm_set1_epi32(imm & 0x10)),
+                                         _mm_andnot_si128(neg, _mm_set1_epi32(imm & 0x20)));
+    const __m128i zero_sel = _mm_or_si128(_mm_and_si128(neg, _mm_set1_epi32(imm & 0x04)),
+                                          _mm_andnot_si128(neg, _mm_set1_epi32(imm & 0x08)));
+    const __m128i den_sel = _mm_or_si128(_mm_and_si128(neg, _mm_set1_epi32(imm & 0x01)),
+                                         _mm_andnot_si128(neg, _mm_set1_epi32(imm & 0x02)));
+    const __m128i hit = _mm_or_si128(
+        _mm_or_si128(_mm_and_si128(b_nan, nan_sel), _mm_and_si128(b_inf, inf_sel)),
+        _mm_or_si128(_mm_and_si128(b_zero, zero_sel), _mm_and_si128(b_den, den_sel)));
+    return _mm_xor_si128(_mm_cmpeq_epi32(hit, zero), ones);
+}
+#endif
+SPU__AI u128 spu_dftsv(u128 a, int32_t imm) {
+#if SPU__NEON
+    return spu__nst_u32(spu__dftsv_neon(spu__nld_u32(a), imm));
+#elif SPU__SSE2
+    return spu__st128(spu__dftsv_sse(spu__ld128(a), imm));
+#else
+    u128 r;
+    for (int i = 0; i < 2; i++) {
+        const uint64_t v = ((uint64_t)a._u32[i*2] << 32) | a._u32[i*2 + 1];
+        const int neg = (int)(v >> 63);
+        const uint64_t e = (v >> 52) & 0x7FFu;
+        const uint64_t f = v & 0xFFFFFFFFFFFFFull;
+        int hit = 0;
+        if (e == 0x7FF && f)      hit = (imm & 0x40) != 0;
+        else if (e == 0x7FF)      hit = (imm & (neg ? 0x10 : 0x20)) != 0;
+        else if (e == 0 && !f)    hit = (imm & (neg ? 0x04 : 0x08)) != 0;
+        else if (e == 0)          hit = (imm & (neg ? 0x01 : 0x02)) != 0;
+        const uint32_t m = hit ? ~0u : 0u;
+        r._u32[i*2] = m; r._u32[i*2 + 1] = m;
+    }
+    return r;
+#endif
+}
 
 /* ---- Phase 2: register-variable shifts/rotates ---- */
 /* Branchless scalar shift/rotate lane primitives (no shift-by-width UB). */
@@ -1759,6 +1841,17 @@ SPU__AI u128 spu_rot(u128 a, u128 b) {
     const uint32x4_t c = vandq_u32(vsubq_u32(vdupq_n_u32(32), s), vdupq_n_u32(31));
     return spu__nst_u32(vorrq_u32(vshlq_u32(A, vreinterpretq_s32_u32(s)),
                                   vshlq_u32(A, vreinterpretq_s32_u32(vsubq_u32(vdupq_n_u32(0), c)))));
+}
+#elif defined(__AVX2__)
+SPU__AI u128 spu_shl(u128 a, u128 b) {
+    return spu__st128(_mm_sllv_epi32(spu__ld128(a),
+        _mm_and_si128(spu__ld128(b), _mm_set1_epi32(0x3F))));
+}
+SPU__AI u128 spu_rot(u128 a, u128 b) {
+    const __m128i A = spu__ld128(a), B = spu__ld128(b);
+    const __m128i s = _mm_and_si128(B, _mm_set1_epi32(31));
+    const __m128i c = _mm_sub_epi32(_mm_set1_epi32(32), s);
+    return spu__st128(_mm_or_si128(_mm_sllv_epi32(A, s), _mm_srlv_epi32(A, c)));
 }
 #elif SPU__SIMD
 SPU__AI u128 spu_shl(u128 a, u128 b) {
@@ -2481,6 +2574,17 @@ SPU__AI u128 spu_rotma(u128 a, u128 b) {
     const uint32x4_t B = spu__nld_u32(b);
     const uint32x4_t n = vandq_u32(vsubq_u32(vdupq_n_u32(0), B), vdupq_n_u32(0x3F));
     return spu__nst_s32(vshlq_s32(A, vreinterpretq_s32_u32(vsubq_u32(vdupq_n_u32(0), n))));
+}
+#elif defined(__AVX2__)
+SPU__AI u128 spu_rotm(u128 a, u128 b) {
+    const __m128i A = spu__ld128(a), B = spu__ld128(b);
+    const __m128i n = _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), B), _mm_set1_epi32(0x3F));
+    return spu__st128(_mm_srlv_epi32(A, n));
+}
+SPU__AI u128 spu_rotma(u128 a, u128 b) {
+    const __m128i A = spu__ld128(a), B = spu__ld128(b);
+    const __m128i n = _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), B), _mm_set1_epi32(0x3F));
+    return spu__st128(_mm_srav_epi32(A, n));
 }
 #elif SPU__SIMD
 SPU__AI u128 spu_rotm(u128 a, u128 b) {

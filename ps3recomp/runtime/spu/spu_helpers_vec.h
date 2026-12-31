@@ -756,5 +756,125 @@ static inline __attribute__((always_inline)) u128 spu__v_rotqmbi(u128 a, u128 b)
 #endif
 #endif /* v130 */
 
+/* ---- pass-4: remaining whole-register forms (float/double/dftsv/misc) ----
+ * The scalar-reference header already uses packed SSE for these, but going
+ * through spu__ld128/spu__st128 (a pointer to a u128 local) can still leave
+ * insert/extract chains around rc locals. These forms operate directly on the
+ * memcpy'd __m128i/__m128/__m128d value, matching the integer forms above. */
+static inline __attribute__((always_inline)) __m128 spu__v_ps(u128 a_) { return _mm_castsi128_ps(spu__vi(a_)); }
+static inline __attribute__((always_inline)) u128 spu__v_pso(__m128 v) { return spu__vo(_mm_castps_si128(v)); }
+static inline __attribute__((always_inline)) __m128d spu__v_dld(u128 a_) {
+    return _mm_castsi128_pd(_mm_shuffle_epi32(spu__vi(a_), _MM_SHUFFLE(2, 3, 0, 1)));
+}
+static inline __attribute__((always_inline)) u128 spu__v_dst(__m128d d) {
+    return spu__vo(_mm_shuffle_epi32(_mm_castpd_si128(d), _MM_SHUFFLE(2, 3, 0, 1)));
+}
+#if defined(SPU__FSIMD) && SPU__FSIMD
+static inline __attribute__((always_inline)) u128 spu__v_xfv(u128 a_) {
+    if (!spu__xfloat_on()) return a_;
+    return spu__v_pso(spu__xfvq(spu__v_ps(a_)));
+}
+static inline __attribute__((always_inline)) u128 spu__v_fa(u128 a_, u128 b_) {
+    return spu__v_pso(_mm_add_ps(spu__xfq(spu__v_ps(a_)), spu__xfq(spu__v_ps(b_))));
+}
+static inline __attribute__((always_inline)) u128 spu__v_fs(u128 a_, u128 b_) {
+    return spu__v_pso(_mm_sub_ps(spu__xfq(spu__v_ps(a_)), spu__xfq(spu__v_ps(b_))));
+}
+static inline __attribute__((always_inline)) u128 spu__v_fm(u128 a_, u128 b_) {
+    return spu__v_pso(_mm_mul_ps(spu__xfq(spu__v_ps(a_)), spu__xfq(spu__v_ps(b_))));
+}
+static inline __attribute__((always_inline)) u128 spu__v_fma(u128 a_, u128 b_, u128 c_) {
+#if defined(__FMA__)
+    return spu__v_pso(_mm_fmadd_ps(spu__xfq(spu__v_ps(a_)), spu__xfq(spu__v_ps(b_)),
+                                   spu__xfq(spu__v_ps(c_))));
+#else
+    return spu_fma(a_, b_, c_);
+#endif
+}
+static inline __attribute__((always_inline)) u128 spu__v_fms(u128 a_, u128 b_, u128 c_) {
+#if defined(__FMA__)
+    return spu__v_pso(_mm_fmsub_ps(spu__xfq(spu__v_ps(a_)), spu__xfq(spu__v_ps(b_)),
+                                   spu__xfq(spu__v_ps(c_))));
+#else
+    return spu_fms(a_, b_, c_);
+#endif
+}
+static inline __attribute__((always_inline)) u128 spu__v_fnms(u128 a_, u128 b_, u128 c_) {
+#if defined(__FMA__)
+    return spu__v_pso(_mm_fnmadd_ps(spu__xfq(spu__v_ps(a_)), spu__xfq(spu__v_ps(b_)),
+                                    spu__xfq(spu__v_ps(c_))));
+#else
+    return spu_fnms(a_, b_, c_);
+#endif
+}
+static inline __attribute__((always_inline)) u128 spu__v_dfa(u128 a_, u128 b_) {
+    u128 r; SPU__DP_BEGIN r = spu__v_dst(_mm_add_pd(spu__v_dld(a_), spu__v_dld(b_))); SPU__DP_END return r;
+}
+static inline __attribute__((always_inline)) u128 spu__v_dfs(u128 a_, u128 b_) {
+    u128 r; SPU__DP_BEGIN r = spu__v_dst(_mm_sub_pd(spu__v_dld(a_), spu__v_dld(b_))); SPU__DP_END return r;
+}
+static inline __attribute__((always_inline)) u128 spu__v_dfm(u128 a_, u128 b_) {
+    u128 r; SPU__DP_BEGIN r = spu__v_dst(_mm_mul_pd(spu__v_dld(a_), spu__v_dld(b_))); SPU__DP_END return r;
+}
+static inline __attribute__((always_inline)) u128 spu__v_dfceq(u128 a_, u128 b_) {
+    return spu__v_dst(_mm_cmpeq_pd(spu__v_dld(a_), spu__v_dld(b_)));
+}
+static inline __attribute__((always_inline)) u128 spu__v_dfcmeq(u128 a_, u128 b_) {
+    const __m128d am = _mm_castsi128_pd(_mm_set_epi32(0x7FFFFFFF, -1, 0x7FFFFFFF, -1));
+    return spu__v_dst(_mm_cmpeq_pd(_mm_and_pd(spu__v_dld(a_), am), _mm_and_pd(spu__v_dld(b_), am)));
+}
+static inline __attribute__((always_inline)) u128 spu__v_dfcgt(u128 a_, u128 b_) {
+    return spu__v_dst(_mm_cmpgt_pd(spu__v_dld(a_), spu__v_dld(b_)));
+}
+static inline __attribute__((always_inline)) u128 spu__v_dfcmgt(u128 a_, u128 b_) {
+    const __m128d am = _mm_castsi128_pd(_mm_set_epi32(0x7FFFFFFF, -1, 0x7FFFFFFF, -1));
+    return spu__v_dst(_mm_cmpgt_pd(_mm_and_pd(spu__v_dld(a_), am), _mm_and_pd(spu__v_dld(b_), am)));
+}
+static inline __attribute__((always_inline)) u128 spu__v_fesd(u128 a_) {
+    const __m128i A = spu__vi(a_);
+    const __m128 f = _mm_castsi128_ps(_mm_shuffle_epi32(A, _MM_SHUFFLE(3, 1, 2, 0)));
+    return spu__v_dst(_mm_cvtps_pd(f));
+}
+static inline __attribute__((always_inline)) u128 spu__v_frds(u128 a_) {
+    const __m128 f = _mm_cvtpd_ps(spu__v_dld(a_));
+    return spu__vo(_mm_castps_si128(_mm_unpacklo_ps(f, _mm_setzero_ps())));
+}
+#endif /* SPU__FSIMD */
+static inline __attribute__((always_inline)) u128 spu__v_dftsv(u128 a_, int32_t imm) {
+    return spu__vo(spu__dftsv_sse(spu__vi(a_), imm));
+}
+static inline __attribute__((always_inline)) u128 spu__v_cbd_pos(int pos) { return spu__vo(_mm_load_si128((const __m128i*)spu__t_cbd[pos & 0xF])); }
+static inline __attribute__((always_inline)) u128 spu__v_chd_pos(int pos) { return spu__vo(_mm_load_si128((const __m128i*)spu__t_chd[pos & 0xF])); }
+static inline __attribute__((always_inline)) u128 spu__v_cwd_pos(int pos) { return spu__vo(_mm_load_si128((const __m128i*)spu__t_cwd[pos & 0xF])); }
+static inline __attribute__((always_inline)) u128 spu__v_cdd_pos(int pos) { return spu__vo(_mm_load_si128((const __m128i*)spu__t_cdd[pos & 0xF])); }
+static inline __attribute__((always_inline)) u128 spu__v_fscrrd(u128 a_) { (void)a_; return spu__v_zero(); }
+static inline __attribute__((always_inline)) u128 spu__v_mfspr(u128 a_) { (void)a_; return spu__v_zero(); }
+
+#if defined(SPU__FSIMD) && SPU__FSIMD
+#define spu_xfv      spu__v_xfv
+#define spu_fa       spu__v_fa
+#define spu_fs       spu__v_fs
+#define spu_fm       spu__v_fm
+#define spu_fma      spu__v_fma
+#define spu_fms      spu__v_fms
+#define spu_fnms     spu__v_fnms
+#define spu_dfa      spu__v_dfa
+#define spu_dfs      spu__v_dfs
+#define spu_dfm      spu__v_dfm
+#define spu_dfceq    spu__v_dfceq
+#define spu_dfcmeq   spu__v_dfcmeq
+#define spu_dfcgt    spu__v_dfcgt
+#define spu_dfcmgt   spu__v_dfcmgt
+#define spu_fesd     spu__v_fesd
+#define spu_frds     spu__v_frds
+#endif
+#define spu_dftsv    spu__v_dftsv
+#define spu_cbd_pos  spu__v_cbd_pos
+#define spu_chd_pos  spu__v_chd_pos
+#define spu_cwd_pos  spu__v_cwd_pos
+#define spu_cdd_pos  spu__v_cdd_pos
+#define spu_fscrrd   spu__v_fscrrd
+#define spu_mfspr    spu__v_mfspr
+
 #endif /* __SSE4_1__ */
 #endif /* SPU_HELPERS_VEC_H */

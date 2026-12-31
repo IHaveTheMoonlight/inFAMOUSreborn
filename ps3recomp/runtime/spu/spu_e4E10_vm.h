@@ -1392,7 +1392,20 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
 
     /* Load + byte-swap + deinterleave straight into bit-reversed column
-     * batches.  Paired 128-bit half loads (0,32)/(16,48) avoid all vpermpd. */
+     * batches.  Paired 128-bit half loads (0,32)/(16,48) avoid all vpermpd.
+     * The fixed 4-step column loops are unrolled so the bre/bim batch index
+     * and row offsets are immediates (constant row table / stack slots). */
+#define E4_8670_LOAD_COL8(C, PTR, RB) do { \
+        const uint8_t* _pc = (PTR) + (uint32_t)(C) * 8u; \
+        const __m256i l256 = _mm256_loadu_si256((const __m256i*)(_pc + 0)); \
+        const __m256i h256 = _mm256_loadu_si256((const __m256i*)(_pc + 32)); \
+        const __m256i v0 = _mm256_shuffle_epi8( \
+            _mm256_permute2x128_si256(l256, h256, 0x20), bswap8); \
+        const __m256i v1 = _mm256_shuffle_epi8( \
+            _mm256_permute2x128_si256(l256, h256, 0x31), bswap8); \
+        bre[(C) >> 3][(RB)] = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(2, 0, 2, 0)); \
+        bim[(C) >> 3][(RB)] = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(3, 1, 3, 1)); \
+    } while (0)
     for (int r = 0; r < 64; r++) {
         if (r + 2 < 64) {
             const uint8_t* pf = ls + row_off[r + 2];
@@ -1403,18 +1416,12 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
         }
         const uint8_t* p = ls + row_off[r];
         const int rb = e4_k_rev6[r];
-        for (int c = 0; c < 32; c += 8) {
-            const uint8_t* pc = p + c * 8;
-            const __m256i l256 = _mm256_loadu_si256((const __m256i*)(pc + 0));
-            const __m256i h256 = _mm256_loadu_si256((const __m256i*)(pc + 32));
-            const __m256i v0 = _mm256_shuffle_epi8(
-                _mm256_permute2x128_si256(l256, h256, 0x20), bswap8);
-            const __m256i v1 = _mm256_shuffle_epi8(
-                _mm256_permute2x128_si256(l256, h256, 0x31), bswap8);
-            bre[c >> 3][rb] = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(2, 0, 2, 0));
-            bim[c >> 3][rb] = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(3, 1, 3, 1));
-        }
+        E4_8670_LOAD_COL8(0,  p, rb);
+        E4_8670_LOAD_COL8(8,  p, rb);
+        E4_8670_LOAD_COL8(16, p, rb);
+        E4_8670_LOAD_COL8(24, p, rb);
     }
+#undef E4_8670_LOAD_COL8
 
     /* 1. Conjugate-symmetry pre-pass on complex column 0 (lane 0 only). */
     for (int j = 1; j < 32; j++) {
@@ -1464,31 +1471,58 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             row_wki[jc] = wc[nc - kk];
         }
     }
+#define E4_8670_LOAD_TRANSPOSE(CB) do { \
+        const int _b = (CB) >> 3; \
+        __m256 tr0 = bre[_b][r + 0], tr1 = bre[_b][r + 1]; \
+        __m256 tr2 = bre[_b][r + 2], tr3 = bre[_b][r + 3]; \
+        __m256 tr4 = bre[_b][r + 4], tr5 = bre[_b][r + 5]; \
+        __m256 tr6 = bre[_b][r + 6], tr7 = bre[_b][r + 7]; \
+        E4_TRANSPOSE8_AVX(tr0, tr1, tr2, tr3, tr4, tr5, tr6, tr7); \
+        /* Store directly in bit-reversed column order so the following \
+         * rftbsub and 32-pt cftbsub avoid the separate bitrev swap pass. */ \
+        rr[e4_k_rev5[(CB) + 0]] = tr0; rr[e4_k_rev5[(CB) + 1]] = tr1; \
+        rr[e4_k_rev5[(CB) + 2]] = tr2; rr[e4_k_rev5[(CB) + 3]] = tr3; \
+        rr[e4_k_rev5[(CB) + 4]] = tr4; rr[e4_k_rev5[(CB) + 5]] = tr5; \
+        rr[e4_k_rev5[(CB) + 6]] = tr6; rr[e4_k_rev5[(CB) + 7]] = tr7; \
+        __m256 ti0 = bim[_b][r + 0], ti1 = bim[_b][r + 1]; \
+        __m256 ti2 = bim[_b][r + 2], ti3 = bim[_b][r + 3]; \
+        __m256 ti4 = bim[_b][r + 4], ti5 = bim[_b][r + 5]; \
+        __m256 ti6 = bim[_b][r + 6], ti7 = bim[_b][r + 7]; \
+        E4_TRANSPOSE8_AVX(ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7); \
+        ri[e4_k_rev5[(CB) + 0]] = ti0; ri[e4_k_rev5[(CB) + 1]] = ti1; \
+        ri[e4_k_rev5[(CB) + 2]] = ti2; ri[e4_k_rev5[(CB) + 3]] = ti3; \
+        ri[e4_k_rev5[(CB) + 4]] = ti4; ri[e4_k_rev5[(CB) + 5]] = ti5; \
+        ri[e4_k_rev5[(CB) + 6]] = ti6; ri[e4_k_rev5[(CB) + 7]] = ti7; \
+    } while (0)
+#define E4_8670_STORE_ROW(K, TRV, TIV, CB) do { \
+        const __m256i _b0 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpacklo_ps((TRV), (TIV))), bswap8); \
+        const __m256i _b1 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpackhi_ps((TRV), (TIV))), bswap8); \
+        uint8_t* _dst = ls + row_off[r + (K)] + (uint32_t)((CB) * 8); \
+        _mm256_storeu_si256((__m256i*)(_dst + 0),  _mm256_permute2x128_si256(_b0, _b1, 0x20)); \
+        _mm256_storeu_si256((__m256i*)(_dst + 32), _mm256_permute2x128_si256(_b0, _b1, 0x31)); \
+    } while (0)
+#define E4_8670_STORE_TRANSPOSE(CB) do { \
+        __m256 tr0 = rr[(CB) + 0], tr1 = rr[(CB) + 1]; \
+        __m256 tr2 = rr[(CB) + 2], tr3 = rr[(CB) + 3]; \
+        __m256 tr4 = rr[(CB) + 4], tr5 = rr[(CB) + 5]; \
+        __m256 tr6 = rr[(CB) + 6], tr7 = rr[(CB) + 7]; \
+        E4_TRANSPOSE8_AVX(tr0, tr1, tr2, tr3, tr4, tr5, tr6, tr7); \
+        __m256 ti0 = ri[(CB) + 0], ti1 = ri[(CB) + 1]; \
+        __m256 ti2 = ri[(CB) + 2], ti3 = ri[(CB) + 3]; \
+        __m256 ti4 = ri[(CB) + 4], ti5 = ri[(CB) + 5]; \
+        __m256 ti6 = ri[(CB) + 6], ti7 = ri[(CB) + 7]; \
+        E4_TRANSPOSE8_AVX(ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7); \
+        E4_8670_STORE_ROW(0, tr0, ti0, (CB)); E4_8670_STORE_ROW(1, tr1, ti1, (CB)); \
+        E4_8670_STORE_ROW(2, tr2, ti2, (CB)); E4_8670_STORE_ROW(3, tr3, ti3, (CB)); \
+        E4_8670_STORE_ROW(4, tr4, ti4, (CB)); E4_8670_STORE_ROW(5, tr5, ti5, (CB)); \
+        E4_8670_STORE_ROW(6, tr6, ti6, (CB)); E4_8670_STORE_ROW(7, tr7, ti7, (CB)); \
+    } while (0)
     for (int r = 0; r < 64; r += 8) {
         __m256 rr[32], ri[32];
-        for (int cb = 0; cb < 32; cb += 8) {
-            const int b = cb >> 3;
-            __m256 tr0 = bre[b][r + 0], tr1 = bre[b][r + 1];
-            __m256 tr2 = bre[b][r + 2], tr3 = bre[b][r + 3];
-            __m256 tr4 = bre[b][r + 4], tr5 = bre[b][r + 5];
-            __m256 tr6 = bre[b][r + 6], tr7 = bre[b][r + 7];
-            E4_TRANSPOSE8_AVX(tr0, tr1, tr2, tr3, tr4, tr5, tr6, tr7);
-            /* Store directly in bit-reversed column order so the following
-             * rftbsub and 32-pt cftbsub avoid the separate bitrev swap pass. */
-            rr[e4_k_rev5[cb + 0]] = tr0; rr[e4_k_rev5[cb + 1]] = tr1;
-            rr[e4_k_rev5[cb + 2]] = tr2; rr[e4_k_rev5[cb + 3]] = tr3;
-            rr[e4_k_rev5[cb + 4]] = tr4; rr[e4_k_rev5[cb + 5]] = tr5;
-            rr[e4_k_rev5[cb + 6]] = tr6; rr[e4_k_rev5[cb + 7]] = tr7;
-            __m256 ti0 = bim[b][r + 0], ti1 = bim[b][r + 1];
-            __m256 ti2 = bim[b][r + 2], ti3 = bim[b][r + 3];
-            __m256 ti4 = bim[b][r + 4], ti5 = bim[b][r + 5];
-            __m256 ti6 = bim[b][r + 6], ti7 = bim[b][r + 7];
-            E4_TRANSPOSE8_AVX(ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7);
-            ri[e4_k_rev5[cb + 0]] = ti0; ri[e4_k_rev5[cb + 1]] = ti1;
-            ri[e4_k_rev5[cb + 2]] = ti2; ri[e4_k_rev5[cb + 3]] = ti3;
-            ri[e4_k_rev5[cb + 4]] = ti4; ri[e4_k_rev5[cb + 5]] = ti5;
-            ri[e4_k_rev5[cb + 6]] = ti6; ri[e4_k_rev5[cb + 7]] = ti7;
-        }
+        E4_8670_LOAD_TRANSPOSE(0);
+        E4_8670_LOAD_TRANSPOSE(8);
+        E4_8670_LOAD_TRANSPOSE(16);
+        E4_8670_LOAD_TRANSPOSE(24);
         for (int jc = 15; jc >= 1; jc--) {
             const int kc = 32 - jc;
             const int ij = e4_k_rev5[jc], ik = e4_k_rev5[kc];
@@ -1504,31 +1538,14 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             ri[ik] = _mm256_sub_ps(ri[ik], yi);
         }
         e4_cftbsub_soa_avx(32, rr, ri, cftw);
-        for (int cb = 0; cb < 32; cb += 8) {
-            __m256 tr0 = rr[cb + 0], tr1 = rr[cb + 1];
-            __m256 tr2 = rr[cb + 2], tr3 = rr[cb + 3];
-            __m256 tr4 = rr[cb + 4], tr5 = rr[cb + 5];
-            __m256 tr6 = rr[cb + 6], tr7 = rr[cb + 7];
-            E4_TRANSPOSE8_AVX(tr0, tr1, tr2, tr3, tr4, tr5, tr6, tr7);
-            __m256 ti0 = ri[cb + 0], ti1 = ri[cb + 1];
-            __m256 ti2 = ri[cb + 2], ti3 = ri[cb + 3];
-            __m256 ti4 = ri[cb + 4], ti5 = ri[cb + 5];
-            __m256 ti6 = ri[cb + 6], ti7 = ri[cb + 7];
-            E4_TRANSPOSE8_AVX(ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7);
-#define E4_8670_STORE_ROW(K, TRV, TIV) do { \
-                const __m256i _b0 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpacklo_ps((TRV), (TIV))), bswap8); \
-                const __m256i _b1 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpackhi_ps((TRV), (TIV))), bswap8); \
-                uint8_t* _dst = ls + row_off[r + (K)] + (uint32_t)(cb * 8); \
-                _mm256_storeu_si256((__m256i*)(_dst + 0),  _mm256_permute2x128_si256(_b0, _b1, 0x20)); \
-                _mm256_storeu_si256((__m256i*)(_dst + 32), _mm256_permute2x128_si256(_b0, _b1, 0x31)); \
-            } while (0)
-            E4_8670_STORE_ROW(0, tr0, ti0); E4_8670_STORE_ROW(1, tr1, ti1);
-            E4_8670_STORE_ROW(2, tr2, ti2); E4_8670_STORE_ROW(3, tr3, ti3);
-            E4_8670_STORE_ROW(4, tr4, ti4); E4_8670_STORE_ROW(5, tr5, ti5);
-            E4_8670_STORE_ROW(6, tr6, ti6); E4_8670_STORE_ROW(7, tr7, ti7);
-#undef E4_8670_STORE_ROW
-        }
+        E4_8670_STORE_TRANSPOSE(0);
+        E4_8670_STORE_TRANSPOSE(8);
+        E4_8670_STORE_TRANSPOSE(16);
+        E4_8670_STORE_TRANSPOSE(24);
     }
+#undef E4_8670_LOAD_TRANSPOSE
+#undef E4_8670_STORE_ROW
+#undef E4_8670_STORE_TRANSPOSE
     return 1;
 #elif defined(__SSE4_1__)
     /* Batched 4-column layout; same direct bit-reversed store + in-place
@@ -1537,6 +1554,13 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     __attribute__((aligned(16))) __m128 bim[8][64];
     const __m128i bswap4 = spu_nk_bswap32_mask();
 
+#define E4_8670_LOAD_COL4(C, PTR, RB) do { \
+        const uint8_t* _pc = (PTR) + (uint32_t)(C) * 8u; \
+        const __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(_pc)), bswap4)); \
+        const __m128 v1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(_pc + 16)), bswap4)); \
+        bre[(C) >> 2][(RB)] = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0)); \
+        bim[(C) >> 2][(RB)] = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1)); \
+    } while (0)
     for (int r = 0; r < 64; r++) {
         if (r + 2 < 64) {
             const uint8_t* pf = ls + row_off[r + 2];
@@ -1547,13 +1571,16 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
         }
         const uint8_t* p = ls + row_off[r];
         const int rb = e4_k_rev6[r];
-        for (int c = 0; c < 32; c += 4) {
-            const __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + c * 8)), bswap4));
-            const __m128 v1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + c * 8 + 16)), bswap4));
-            bre[c >> 2][rb] = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0));
-            bim[c >> 2][rb] = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1));
-        }
+        E4_8670_LOAD_COL4(0,  p, rb);
+        E4_8670_LOAD_COL4(4,  p, rb);
+        E4_8670_LOAD_COL4(8,  p, rb);
+        E4_8670_LOAD_COL4(12, p, rb);
+        E4_8670_LOAD_COL4(16, p, rb);
+        E4_8670_LOAD_COL4(20, p, rb);
+        E4_8670_LOAD_COL4(24, p, rb);
+        E4_8670_LOAD_COL4(28, p, rb);
     }
+#undef E4_8670_LOAD_COL4
     for (int j = 1; j < 32; j++) {
         const int jr = 64 - j;
         const int ij = e4_k_rev6[j], ijr = e4_k_rev6[jr];
@@ -1595,21 +1622,44 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             row_wki[jc] = wc[nc - kk];
         }
     }
+#define E4_8670_LOAD_TRANSPOSE4(CB) do { \
+        const int _b = (CB) >> 2; \
+        __m128 r0 = bre[_b][r + 0], r1 = bre[_b][r + 1]; \
+        __m128 r2 = bre[_b][r + 2], r3 = bre[_b][r + 3]; \
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3); \
+        __m128 i0 = bim[_b][r + 0], i1 = bim[_b][r + 1]; \
+        __m128 i2 = bim[_b][r + 2], i3 = bim[_b][r + 3]; \
+        _MM_TRANSPOSE4_PS(i0, i1, i2, i3); \
+        const int rb0 = e4_k_rev5[(CB) + 0], rb1 = e4_k_rev5[(CB) + 1]; \
+        const int rb2 = e4_k_rev5[(CB) + 2], rb3 = e4_k_rev5[(CB) + 3]; \
+        rr[rb0] = r0; rr[rb1] = r1; rr[rb2] = r2; rr[rb3] = r3; \
+        ri[rb0] = i0; ri[rb1] = i1; ri[rb2] = i2; ri[rb3] = i3; \
+    } while (0)
+#define E4_8670_STORE_ROW4(K, TRV, TIV, CB) do { \
+        uint8_t* dst = ls + row_off[r + (K)] + (uint32_t)((CB) * 8); \
+        _mm_storeu_si128((__m128i*)(dst + 0),  _mm_shuffle_epi8(_mm_castps_si128(_mm_unpacklo_ps((TRV), (TIV))), bswap4)); \
+        _mm_storeu_si128((__m128i*)(dst + 16), _mm_shuffle_epi8(_mm_castps_si128(_mm_unpackhi_ps((TRV), (TIV))), bswap4)); \
+    } while (0)
+#define E4_8670_STORE_TRANSPOSE4(CB) do { \
+        __m128 r0 = rr[(CB) + 0], r1 = rr[(CB) + 1], r2 = rr[(CB) + 2], r3 = rr[(CB) + 3]; \
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3); \
+        __m128 i0 = ri[(CB) + 0], i1 = ri[(CB) + 1], i2 = ri[(CB) + 2], i3 = ri[(CB) + 3]; \
+        _MM_TRANSPOSE4_PS(i0, i1, i2, i3); \
+        E4_8670_STORE_ROW4(0, r0, i0, (CB)); \
+        E4_8670_STORE_ROW4(1, r1, i1, (CB)); \
+        E4_8670_STORE_ROW4(2, r2, i2, (CB)); \
+        E4_8670_STORE_ROW4(3, r3, i3, (CB)); \
+    } while (0)
     for (int r = 0; r < 64; r += 4) {
         __m128 rr[32], ri[32];
-        for (int cb = 0; cb < 32; cb += 4) {
-            const int b = cb >> 2;
-            __m128 r0 = bre[b][r + 0], r1 = bre[b][r + 1];
-            __m128 r2 = bre[b][r + 2], r3 = bre[b][r + 3];
-            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-            __m128 i0 = bim[b][r + 0], i1 = bim[b][r + 1];
-            __m128 i2 = bim[b][r + 2], i3 = bim[b][r + 3];
-            _MM_TRANSPOSE4_PS(i0, i1, i2, i3);
-            const int rb0 = e4_k_rev5[cb + 0], rb1 = e4_k_rev5[cb + 1];
-            const int rb2 = e4_k_rev5[cb + 2], rb3 = e4_k_rev5[cb + 3];
-            rr[rb0] = r0; rr[rb1] = r1; rr[rb2] = r2; rr[rb3] = r3;
-            ri[rb0] = i0; ri[rb1] = i1; ri[rb2] = i2; ri[rb3] = i3;
-        }
+        E4_8670_LOAD_TRANSPOSE4(0);
+        E4_8670_LOAD_TRANSPOSE4(4);
+        E4_8670_LOAD_TRANSPOSE4(8);
+        E4_8670_LOAD_TRANSPOSE4(12);
+        E4_8670_LOAD_TRANSPOSE4(16);
+        E4_8670_LOAD_TRANSPOSE4(20);
+        E4_8670_LOAD_TRANSPOSE4(24);
+        E4_8670_LOAD_TRANSPOSE4(28);
         for (int jc = 15; jc >= 1; jc--) {
             const int kc = 32 - jc;
             const int ij = e4_k_rev5[jc], ik = e4_k_rev5[kc];
@@ -1623,23 +1673,18 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             rr[ik] = _mm_add_ps(rr[ik], yr); ri[ik] = _mm_sub_ps(ri[ik], yi);
         }
         e4_cftbsub_soa_sse(32, rr, ri, cftw);
-        for (int cb = 0; cb < 32; cb += 4) {
-            __m128 r0 = rr[cb + 0], r1 = rr[cb + 1], r2 = rr[cb + 2], r3 = rr[cb + 3];
-            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-            __m128 i0 = ri[cb + 0], i1 = ri[cb + 1], i2 = ri[cb + 2], i3 = ri[cb + 3];
-            _MM_TRANSPOSE4_PS(i0, i1, i2, i3);
-#define E4_8670_STORE_ROW4(K, TRV, TIV) do { \
-                uint8_t* dst = ls + row_off[r + (K)] + (uint32_t)(cb * 8); \
-                _mm_storeu_si128((__m128i*)(dst + 0),  _mm_shuffle_epi8(_mm_castps_si128(_mm_unpacklo_ps((TRV), (TIV))), bswap4)); \
-                _mm_storeu_si128((__m128i*)(dst + 16), _mm_shuffle_epi8(_mm_castps_si128(_mm_unpackhi_ps((TRV), (TIV))), bswap4)); \
-            } while (0)
-            E4_8670_STORE_ROW4(0, r0, i0);
-            E4_8670_STORE_ROW4(1, r1, i1);
-            E4_8670_STORE_ROW4(2, r2, i2);
-            E4_8670_STORE_ROW4(3, r3, i3);
-#undef E4_8670_STORE_ROW4
-        }
+        E4_8670_STORE_TRANSPOSE4(0);
+        E4_8670_STORE_TRANSPOSE4(4);
+        E4_8670_STORE_TRANSPOSE4(8);
+        E4_8670_STORE_TRANSPOSE4(12);
+        E4_8670_STORE_TRANSPOSE4(16);
+        E4_8670_STORE_TRANSPOSE4(20);
+        E4_8670_STORE_TRANSPOSE4(24);
+        E4_8670_STORE_TRANSPOSE4(28);
     }
+#undef E4_8670_LOAD_TRANSPOSE4
+#undef E4_8670_STORE_ROW4
+#undef E4_8670_STORE_TRANSPOSE4
     return 1;
 #else
     __attribute__((aligned(32))) float a[64][64];

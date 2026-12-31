@@ -41,18 +41,23 @@
 #include <immintrin.h>
 
 /* Precomputed SSSE3 shufb control pieces (exact match to spu_shufb in
- * spu_helpers.h for every control byte, including 0x80/0xC0/0xE0 specials). */
+ * spu_helpers.h for every control byte, including 0x80/0xC0/0xE0 specials).
+ * pshufb ignores control bits 5..6, so bit 4 (the a/b blend select) is packed
+ * into bit 5 of idx and recovered with one 16-bit shift when blending.  This
+ * keeps one control vector per shufb instead of a live idx/blend pair (halves
+ * the control stack footprint and per-iteration control loads). */
 typedef struct {
-    __m128i idx;      /* control ^ 0x03 */
-    __m128i blend;    /* control << 3 (bit 4 -> bit 7 per byte) */
+    __m128i idx;      /* (control ^ 3) low 4 bits | control.bit4 << 5 | control.bit7 */
     __m128i special;  /* LUT result for special selectors */
 } ec_shufb_pre;
 
 static inline __attribute__((always_inline)) ec_shufb_pre ec_make_pre(
     __m128i c, int need_special) {
     ec_shufb_pre p;
-    p.idx = _mm_xor_si128(c, _mm_set1_epi8(0x03));
-    p.blend = _mm_slli_epi16(c, 3);
+    p.idx = _mm_or_si128(
+        _mm_and_si128(_mm_xor_si128(c, _mm_set1_epi8(0x03)),
+                      _mm_set1_epi8((char)0x8F)),
+        _mm_and_si128(_mm_slli_epi16(c, 1), _mm_set1_epi8(0x20)));
     if (need_special) {
         const __m128i lut = _mm_setr_epi8(0,0,0,0, 0,0,0,0, 0,0,0,0,
                                           (char)0xFF,(char)0xFF,(char)0x80,(char)0x80);
@@ -67,10 +72,11 @@ static inline __attribute__((always_inline)) ec_shufb_pre ec_make_pre(
 static inline __attribute__((always_inline)) __m128i ec_shufb_pre_apply(
     __m128i a, __m128i b, const ec_shufb_pre* p, int has_special)
 {
-    /* Load idx once: both pshufb feeds use the same control lane. */
+    /* Load idx once: both pshufb feeds and the blend mask derive from it. */
     const __m128i idx = p->idx;
+    const __m128i blend = _mm_slli_epi16(idx, 2);
     __m128i r = _mm_blendv_epi8(_mm_shuffle_epi8(a, idx),
-                                _mm_shuffle_epi8(b, idx), p->blend);
+                                _mm_shuffle_epi8(b, idx), blend);
     if (__builtin_expect(has_special, 0)) r = _mm_or_si128(r, p->special);
     return r;
 }
@@ -80,7 +86,7 @@ static inline __attribute__((always_inline)) __m128i ec_shufb_pre_apply(
  * better elsewhere, so keep both halves in XMM while sharing the control loads. */
 #define EC_SHUFB_PAIR(a0, b0, a1, b1, p, out0, out1) do { \
     const __m128i _ec_idx = (p).idx; \
-    const __m128i _ec_bl  = (p).blend; \
+    const __m128i _ec_bl  = _mm_slli_epi16(_ec_idx, 2); \
     __m128i _ec_r0 = _mm_blendv_epi8(_mm_shuffle_epi8((a0), _ec_idx), \
                                      _mm_shuffle_epi8((b0), _ec_idx), _ec_bl); \
     __m128i _ec_r1 = _mm_blendv_epi8(_mm_shuffle_epi8((a1), _ec_idx), \

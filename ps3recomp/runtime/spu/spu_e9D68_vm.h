@@ -2082,7 +2082,9 @@ __attribute__((noinline)) static int spu_nk_e9D68_7F18_args(
             if (n3 != 0xFu) d3 = _mm_load_si128((const __m128i*)(ls + ((r2 + 0x30u) & 0x3FFF0u)));
         }
 
-        uint32_t lz = gbb ? (uint32_t)__builtin_clz(gbb) : 32u;
+        /* Branchless lz (gbb is 14-bit): clz((gbb<<1)|1)+1 equals clz(gbb)
+         * for nonzero and 32 for zero, so the gbb==0 path needs no branch. */
+        uint32_t lz = (uint32_t)__builtin_clz((gbb << 1) | 1u) + 1u;
         uint32_t step = lz << 5;
         uint32_t sh = lz - 16u; /* strictly in 2..16 */
         uint32_t r2_old = r2;

@@ -497,8 +497,10 @@ static COND_NOINLINE COND_NOIPA int64_t cond_wait_impl(ppu_context* ctx,
     return result;
 }
 
-static COND_COLD COND_NOIPA int64_t signal_cond_slow(uint32_t id, cond_fast_slot* fs, int all)
+static COND_COLD COND_NOIPA int64_t signal_cond_slow(ppu_context* ctx,
+                                                      cond_fast_slot* fs, int all)
 {
+    uint32_t id = LV2_ARG_U32(ctx, 0);
     sys_cond_info* c = &g_sys_conds[id - 1];
     cond_lock(fs);
     if (COND_UNLIKELY(!COND_LOAD_RLX32(&fs->active))) {
@@ -526,22 +528,23 @@ static COND_COLD COND_NOIPA int64_t signal_cond_slow(uint32_t id, cond_fast_slot
     return cond_cold_rc(CELL_OK);
 }
 
-static inline int64_t signal_cond(uint32_t id, int all)
+static inline int64_t signal_cond(ppu_context* ctx, int all)
 {
+    uint32_t id = LV2_ARG_U32(ctx, 0);
     if (COND_UNLIKELY(!id || id > SYS_COND_MAX)) return (int32_t)CELL_ESRCH;
     cond_fast_slot* fs = &s_cond_fast[id - 1];
     if (COND_UNLIKELY(!COND_LOAD_ACQ32(&fs->active))) return (int32_t)CELL_ESRCH;
     /* Lock-free fast path: skip global lock, per-cond lock, and condvar wake
      * syscall when no waiters are registered. */
     if (COND_LIKELY(COND_LOAD_SC32(&fs->waiters) == 0)) return CELL_OK;
-    return signal_cond_slow(id, fs, all);
+    return signal_cond_slow(ctx, fs, all);
 }
 
-int64_t sys_cond_signal(ppu_context* ctx) { return signal_cond(LV2_ARG_U32(ctx, 0), 0); }
-int64_t sys_cond_signal_all(ppu_context* ctx) { return signal_cond(LV2_ARG_U32(ctx, 0), 1); }
+int64_t sys_cond_signal(ppu_context* ctx) { return signal_cond(ctx, 0); }
+int64_t sys_cond_signal_all(ppu_context* ctx) { return signal_cond(ctx, 1); }
 
 /* Preserve upstream's current broadcast fallback for signal_to. */
-int64_t sys_cond_signal_to(ppu_context* ctx) { return signal_cond(LV2_ARG_U32(ctx, 0), 1); }
+int64_t sys_cond_signal_to(ppu_context* ctx) { return signal_cond(ctx, 1); }
 
 void sys_cond_init(lv2_syscall_table* tbl)
 {

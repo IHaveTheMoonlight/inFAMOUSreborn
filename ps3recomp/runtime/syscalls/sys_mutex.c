@@ -241,6 +241,12 @@ static MTX_COLD_NOINLINE MTX_NOIPA int64_t mtx_wake_waiters(mtx_fast_slot* s)
     return mtx_cold_rc(CELL_OK);
 }
 
+static MTX_COLD_NOINLINE MTX_NOIPA int mtx_cond_prepare_wake(mtx_fast_slot* s)
+{
+    (void)mtx_wake_waiters(s);
+    return (int)mtx_cold_rc(CELL_OK);
+}
+
 static MTX_NOINLINE MTX_NOIPA int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t caller_tid, uint64_t timeout_us)
 {
     /* Bounded read-only spin on Zen 2 before sleeping: avoids OS park/wake
@@ -355,7 +361,7 @@ int sys_mutex_fast_cond_prepare(uint32_t mutex_id, uint64_t caller_tid, int* out
     MTX_STORE_RLX64(&s->owner_tid, 0);
     int32_t prev = MTX_XCHG_REL32(&s->state, 0);
     if (MTX_UNLIKELY(prev == 2))
-        return (int)mtx_wake_waiters(s);
+        return mtx_cond_prepare_wake(s);
     return CELL_OK;
 }
 

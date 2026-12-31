@@ -710,9 +710,11 @@ void sys_event_queue_cancel_by_id(uint32_t queue_id)
             queue_id);
 }
 
-static EVT_COLD void evt_queue_recv_diag(ppu_context* ctx, uint32_t queue_id,
-                                          uint64_t timeout_us, uint32_t env)
+static EVT_COLD void evt_queue_recv_diag(ppu_context* ctx)
 {
+    uint32_t queue_id = LV2_ARG_U32(ctx, 0);
+    uint64_t timeout_us = LV2_ARG_U64(ctx, 2);
+    uint32_t env = (uint32_t)EVT_LOAD_RLX32((int32_t*)&s_evt_env_mask);
     if (EVT_UNLIKELY(env & EVT_ENV_VERBOSE))
         fprintf(stderr, "[WAIT] event_queue_receive(q=%u timeout=%llu) tid=%llu cia=0x%08X lr=0x%08X\n",
                 queue_id, (unsigned long long)timeout_us,
@@ -732,8 +734,9 @@ static EVT_COLD void evt_queue_recv_diag(ppu_context* ctx, uint32_t queue_id,
     }
 }
 
-static EVT_COLD void evt_queue_invalid_id_yield(ppu_context* ctx, uint32_t queue_id)
+static EVT_COLD void evt_queue_invalid_id_yield(ppu_context* ctx)
 {
+    uint32_t queue_id = LV2_ARG_U32(ctx, 0);
 #ifdef _WIN32
     SwitchToThread();
 #else
@@ -759,10 +762,14 @@ static EVT_COLD void evt_queue_invalid_id_yield(ppu_context* ctx, uint32_t queue
     }
 }
 
-static EVT_COLD int evt_queue_recv_ydkj_shim(uint32_t queue_id, uint32_t event_addr,
-                                             uint64_t timeout_us, uint32_t env,
-                                             sys_event_queue_info* q)
+static EVT_COLD int evt_queue_recv_ydkj_shim(ppu_context* ctx)
 {
+    uint32_t queue_id   = LV2_ARG_U32(ctx, 0);
+    uint32_t event_addr = LV2_ARG_PTR(ctx, 1);
+    uint64_t timeout_us = LV2_ARG_U64(ctx, 2);
+    uint32_t env = (uint32_t)EVT_LOAD_RLX32((int32_t*)&s_evt_env_mask);
+    sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
+    if (!EVT_LOAD_ACQ32(&q->active)) return 0;
     if (EVT_UNLIKELY(env & EVT_ENV_YDKJ_SPUTASK) && timeout_us == 0 && g_ydkj_spurs_ctx_ea) {
         static int s_fired = 0;
         if (!s_fired) {
@@ -908,7 +915,6 @@ static EVT_COLD EVT_NOIPA int64_t evt_queue_receive_init_dispatch(ppu_context* c
 static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_receive_slow(ppu_context* ctx,
                                                              sys_event_queue_info* q,
                                                              evt_fast_slot* ws,
-                                                             uint32_t env,
                                                              int flags)
 {
     uint32_t queue_id   = LV2_ARG_U32(ctx, 0);
@@ -1034,8 +1040,20 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_receive_slow(ppu_context* ctx,
     pthread_mutex_unlock(evt_lock(ws));
 #endif
 
-    evt_queue_recv_trace_check(ctx, queue_id, env, q_count_after);
+    evt_queue_recv_trace_check(ctx, queue_id,
+                               (uint32_t)EVT_LOAD_RLX32((int32_t*)&s_evt_env_mask),
+                               q_count_after);
     return evt_cold_rc(CELL_OK);
+}
+
+/* Rare race: the queue emptied between the unlocked count check and taking
+ * the queue lock. Recompute the queue/sidecar pointers here so the hot receive
+ * path does not have to spill them across pthread_mutex_lock. */
+static EVT_COLD EVT_NOIPA int64_t evt_queue_receive_locked_dispatch(ppu_context* ctx)
+{
+    uint32_t queue_id = LV2_ARG_U32(ctx, 0);
+    return evt_queue_receive_slow(ctx, &g_sys_event_queues[queue_id - 1],
+                                  &s_queue_fast[queue_id - 1], 2);
 }
 
 int64_t sys_event_queue_receive(ppu_context* ctx)
@@ -1044,6 +1062,10 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     if (EVT_UNLIKELY((env & EVT_ENV_READY) == 0))
         return evt_queue_receive_init_dispatch(ctx);
 
+#ifndef _WIN32
+    if (EVT_UNLIKELY(env & EVT_ENV_RECV_DIAG))
+        evt_queue_recv_diag(ctx);
+#endif
     uint32_t queue_id = LV2_ARG_U32(ctx, 0);
     /* v59 audio: the thread that waits on a cellAudio notify queue is the game's audio loop
      * (it refills the block just ahead of the read index every 5.33 ms). At normal host
@@ -1060,9 +1082,9 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
               fprintf(stderr, "[cellAudio] audio loop thread (guest tid %llu, queue %u) boosted to HIGHEST\n",
                       (unsigned long long)ctx->thread_id, queue_id);
           } } }
-#endif
     if (EVT_UNLIKELY(env & EVT_ENV_RECV_DIAG))
-        evt_queue_recv_diag(ctx, queue_id, LV2_ARG_U64(ctx, 2), env);
+        evt_queue_recv_diag(ctx);
+#endif
 
     /* A guest that receives on a queue id it never initialised gets ESRCH
      * straight back and, if it does not check, spins on it. That is the
@@ -1073,12 +1095,21 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
      * nothing it was entitled to, and stops one bad loop deciding how much
      * CPU every other thread gets. */
     if (EVT_UNLIKELY(queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX)) {
-        evt_queue_invalid_id_yield(ctx, queue_id);
+        evt_queue_invalid_id_yield(ctx);
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
-    sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
-    if (EVT_UNLIKELY(!EVT_LOAD_ACQ32(&q->active))) {
+    if (EVT_UNLIKELY(env & (EVT_ENV_YDKJ_SPUTASK | EVT_ENV_YDKJ_SPURS_READY |
+                            EVT_ENV_YDKJ_FAKECOMPLETE | EVT_ENV_YDKJ_HLE_DRAW |
+                            EVT_ENV_YDKJ_Q23STACK))) {
+        /* Shim rechecks q->active internally so the hot path can run this
+         * cold branch before materializing the queue pointer. */
+        if (evt_queue_recv_ydkj_shim(ctx))
+            return CELL_OK;
+        queue_id = LV2_ARG_U32(ctx, 0);
+    }
+
+    if (EVT_UNLIKELY(!EVT_LOAD_ACQ32(&g_sys_event_queues[queue_id - 1].active))) {
 #ifdef _WIN32
         SwitchToThread();
 #else
@@ -1087,17 +1118,10 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
-    if (EVT_UNLIKELY(env & (EVT_ENV_YDKJ_SPUTASK | EVT_ENV_YDKJ_SPURS_READY |
-                            EVT_ENV_YDKJ_FAKECOMPLETE | EVT_ENV_YDKJ_HLE_DRAW |
-                            EVT_ENV_YDKJ_Q23STACK))) {
-        if (evt_queue_recv_ydkj_shim(queue_id, LV2_ARG_PTR(ctx, 1),
-                                     LV2_ARG_U64(ctx, 2), env, q))
-            return CELL_OK;
-    }
-
+    sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
     evt_fast_slot* ws = &s_queue_fast[queue_id - 1];
     if (EVT_UNLIKELY(EVT_LOAD_RLX32(&q->count) == 0))
-        return evt_queue_receive_slow(ctx, q, ws, env, 1);
+        return evt_queue_receive_slow(ctx, q, ws, 1);
 
     /* Windows uses the same nonblocking fast path as POSIX here: if the
      * queue empties before the lock is taken, flag 2 hands a locked queue to
@@ -1109,7 +1133,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
 #endif
     int32_t count = EVT_LOAD_RLX32(&q->count);
     if (EVT_UNLIKELY(count == 0))
-        return evt_queue_receive_slow(ctx, q, ws, env, 2);
+        return evt_queue_receive_locked_dispatch(ctx);
     if (EVT_UNLIKELY(!q->active)) {
 #ifdef _WIN32
         LeaveCriticalSection(evt_lock(ws));
@@ -1150,10 +1174,10 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_tryreceive_slow(sys_event_queue_
                                                                  int32_t max_count,
                                                                  uint32_t count_addr)
 {
-    /* Pop in small chunks so every call avoids a ~4 KiB stack frame (a stack
-     * probe on Windows) while still keeping guest-memory writes outside the
-     * queue lock. Common calls (max_count <= 16) stay one lock acquisition. */
-    sys_event_t local[EVT_TRYRECV_CHUNK];
+    /* Pop in small chunks to bound lock hold time while writing guest memory
+     * directly under the lock (matching the blocking receive fast path). This
+     * avoids the 512 B stack staging array, its stack-probe/canary frame, and
+     * the second copy pass. Common calls (max_count <= 16) stay one lock. */
     int32_t total = 0;
     uint8_t* out = (event_addr != 0) ? (uint8_t*)vm_to_host(event_addr) : NULL;
 
@@ -1173,14 +1197,26 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_tryreceive_slow(sys_event_queue_
             int32_t head = q->head;
             int32_t cap  = q->capacity;
             if (out) {
-                /* Copy the at-most-two contiguous ring segments without a
+                /* Emit the at-most-two contiguous ring segments without a
                  * per-element wrap branch. */
                 int32_t first = cap - head;
                 if (first > want) first = want;
-                for (int32_t i = 0; i < first; i++)
-                    local[i] = q->buffer[head + i];
-                for (int32_t i = first; i < want; i++)
-                    local[i] = q->buffer[i - first];
+                for (int32_t i = 0; i < first; i++) {
+                    const sys_event_t* ev = &q->buffer[head + i];
+                    uint8_t* dst = out + (uint32_t)((total + i) * 32);
+                    evt_write_be64_ptr(dst + 0,  ev->source);
+                    evt_write_be64_ptr(dst + 8,  ev->data1);
+                    evt_write_be64_ptr(dst + 16, ev->data2);
+                    evt_write_be64_ptr(dst + 24, ev->data3);
+                }
+                for (int32_t i = first; i < want; i++) {
+                    const sys_event_t* ev = &q->buffer[i - first];
+                    uint8_t* dst = out + (uint32_t)((total + i) * 32);
+                    evt_write_be64_ptr(dst + 0,  ev->source);
+                    evt_write_be64_ptr(dst + 8,  ev->data1);
+                    evt_write_be64_ptr(dst + 16, ev->data2);
+                    evt_write_be64_ptr(dst + 24, ev->data3);
+                }
             }
             int32_t next = head + want;
             if (next >= cap) next -= cap;
@@ -1195,15 +1231,6 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_tryreceive_slow(sys_event_queue_
 #endif
 
         if (want == 0) break;
-        if (out) {
-            for (int32_t i = 0; i < want; i++) {
-                uint8_t* dst = out + (uint32_t)((total + i) * 32);
-                evt_write_be64_ptr(dst + 0,  local[i].source);
-                evt_write_be64_ptr(dst + 8,  local[i].data1);
-                evt_write_be64_ptr(dst + 16, local[i].data2);
-                evt_write_be64_ptr(dst + 24, local[i].data3);
-            }
-        }
         total += want;
         /* A short batch drained the queue snapshot: stop like the original
          * single-lock walk instead of re-locking to catch concurrent pushes. */
@@ -1300,11 +1327,8 @@ static EVT_COLD void evt_queue_push_stat(uint32_t qi)
  * and takes the payload in registers so callers need no stack event struct. */
 static EVT_NOINLINE int event_queue_push(unsigned qi, uint64_t source,
                                          uint64_t data1, uint64_t data2,
-                                         uint64_t data3, uint32_t env)
+                                         uint64_t data3)
 {
-    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVQSTAT))
-        evt_queue_push_stat(qi);
-
     evt_fast_slot* ws = &s_queue_fast[qi];
 #ifdef _WIN32
     EnterCriticalSection(evt_lock(ws));
@@ -1346,6 +1370,24 @@ static EVT_NOINLINE int event_queue_push(unsigned qi, uint64_t source,
 #endif
 
     return 0;
+}
+
+/* Keep EVQSTAT logging out of event_queue_push's hot path/frame. */
+static EVT_COLD EVT_NOIPA int event_queue_push_stat_wrap(unsigned qi, uint64_t source,
+                                                         uint64_t data1, uint64_t data2,
+                                                         uint64_t data3)
+{
+    evt_queue_push_stat(qi);
+    return event_queue_push(qi, source, data1, data2, data3);
+}
+
+static EVT_NOINLINE int event_queue_push_env(unsigned qi, uint64_t source,
+                                             uint64_t data1, uint64_t data2,
+                                             uint64_t data3, uint32_t env)
+{
+    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVQSTAT))
+        return event_queue_push_stat_wrap(qi, source, data1, data2, data3);
+    return event_queue_push(qi, source, data1, data2, data3);
 }
 
 /* Host-side blocking receive (no ppu_context): used by lv2's real
@@ -1408,7 +1450,7 @@ int sys_event_queue_inject(uint32_t qid, uint64_t source,
     if (qid == 0 || qid > SYS_EVENT_QUEUE_MAX) return -1;
     sys_event_queue_info* q = &g_sys_event_queues[qid - 1];
     if (!EVT_LOAD_ACQ32(&q->active)) return -1;
-    return event_queue_push(qid - 1, source, d1, d2, d3, evt_env_mask());
+    return event_queue_push_env(qid - 1, source, d1, d2, d3, evt_env_mask());
 }
 
 int64_t sys_event_port_create(ppu_context* ctx)
@@ -1546,7 +1588,7 @@ int sys_event_queue_push_by_id(uint32_t queue_id,
     if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX) return -1;
     sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
     if (!EVT_LOAD_ACQ32(&q->active)) return -1;
-    return event_queue_push(queue_id - 1, source, data1, data2, data3, evt_env_mask());
+    return event_queue_push_env(queue_id - 1, source, data1, data2, data3, evt_env_mask());
 }
 
 /* Public helper: resolve an event queue by its ipc_key (as registered at
@@ -1635,7 +1677,7 @@ int64_t sys_event_port_send(ppu_context* ctx)
     if (EVT_UNLIKELY(!EVT_LOAD_ACQ32(&p->active))) {
         if (port_id <= SYS_EVENT_QUEUE_MAX && EVT_LOAD_ACQ32(&g_sys_event_queues[port_id - 1].active)
                 && !(env & EVT_ENV_YDKJ_NO_PORTROUTE)) {
-            int rc = event_queue_push(port_id - 1, 0, data1, data2, data3, env);
+            int rc = event_queue_push_env(port_id - 1, 0, data1, data2, data3, env);
             evt_port_send_routed_log(port_id, data1, data2, data3, rc);
             return (rc < 0) ? (int64_t)(int32_t)CELL_EBUSY : CELL_OK;
         }
@@ -1668,8 +1710,8 @@ int64_t sys_event_port_send(ppu_context* ctx)
           return CELL_OK;
       spu_interp_clear_pending_event(); }
 
-    if (EVT_UNLIKELY(event_queue_push((unsigned)(qidx - 1), source,
-                                      data1, data2, data3, env) < 0)) {
+    if (EVT_UNLIKELY(event_queue_push_env((unsigned)(qidx - 1), source,
+                                          data1, data2, data3, env) < 0)) {
         evt_port_send_full_log(port_id, qidx);
         return (int64_t)(int32_t)CELL_EBUSY;
     }

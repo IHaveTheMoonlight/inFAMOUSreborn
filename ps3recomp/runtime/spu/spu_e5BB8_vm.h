@@ -389,6 +389,14 @@ static __attribute__((noinline)) int e5_visible_exit(
 }
 
 #if defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
+/* Pack q0 (updated pos.xyz + birth_t lane3) at its store sites so the
+ * deferred paired store does not extend q0/q_pos_raw register lifetimes. */
+static inline __attribute__((always_inline)) __m128i e5_pack_q0(
+    __m128 v_newpos, int32_t birth_t, __m128i bswap4) {
+    return _mm_shuffle_epi8(
+        _mm_insert_epi32(_mm_castps_si128(v_newpos), birth_t, 3), bswap4);
+}
+
 /* Store the updated q0/q1 quadwords for one particle: GCC AVX2 emits one
  * 32B store on the usual non-wrapping path, with the exact wrapped fallback. */
 static inline __attribute__((always_inline)) void e5_st_q01(
@@ -537,12 +545,12 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
         const __m128 v_vel    = _mm_add_ps(e5_fma4(m2, svz, e5_fma4(m1, svy, _mm_mul_ps(m0, svx))), m3);
         const __m128 v_newpos = e5_fma4(v_vel, v_dt, v_pos);
 
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
+        /* q0 is packed from v_newpos + birth_t at the paired store points below. */
+#else
         /* q0 holds updated pos.xyz + original birth_t in lane 3. */
         const __m128 v_out_q0 = _mm_blend_ps(v_newpos, q_pos_raw, 0x8);
         const __m128i q0_be = _mm_shuffle_epi8(_mm_castps_si128(v_out_q0), bswap4);
-#if defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
-        /* Deferred into the paired q0/q1 store below. */
-#else
         (void)q0_be;
         _mm_storeu_si128((__m128i*)(ls + r86), q0_be);
 #endif
@@ -568,6 +576,7 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
 
         if (birth_t > r108_time) {
 #if defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
+            const __m128i q0_be = e5_pack_q0(v_newpos, birth_t, bswap4);
             e5_st_q01(ls, r86, r86_1, q0_be, q1_out);
 #else
             _mm_storeu_si128((__m128i*)(ls + r86_1), q1_out);
@@ -610,7 +619,10 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
             cull_size = size_f;
         }
 #if defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
-        e5_st_q01(ls, r86, r86_1, q0_be, q1_out);
+        {
+            const __m128i q0_be = e5_pack_q0(v_newpos, birth_t, bswap4);
+            e5_st_q01(ls, r86, r86_1, q0_be, q1_out);
+        }
 #else
         _mm_storeu_si128((__m128i*)(ls + r86_1), q1_out);
 #endif

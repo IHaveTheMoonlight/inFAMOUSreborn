@@ -329,14 +329,14 @@ static inline __attribute__((always_inline)) float e2_dot3_exact(__m128 a, __m12
 }
 
 /* Exact SPU 5AE0 vector length clamp: if dot3(v,v) > max_spd^2, scale v to max_spd.
- * Note 5AE0 uses 0x3F800001 (1.0f + 1 ulp) in its sqrt NR step! */
+ * Note 5AE0 uses 0x3F800001 (1.0f + 1 ulp) in its sqrt NR step!
+ * v_max_x is the already-xfq-clamped body header; lane 0 is max_spd (shared
+ * with the dt clamp in phase 5040 so each header is clamped only once). */
 static inline __attribute__((always_inline)) __m128 e2_5AE0_clamp(
-    __m128 v, __m128 v_max_raw, __m128* out_xfq) {
+    __m128 v, __m128 v_max_x, __m128* out_xfq) {
     const __m128 vx = e2_xfq_v(v);
     const float d2 = e2_dot3_exact(vx, vx);
-    /* Only lane 0 (max_spd) of v_max is consumed by 5AE0; keep the runtime
-     * clamp path under SPU_XFLOAT_RUNTIME identical to the old broadcast. */
-    const float m0 = _mm_cvtss_f32(e2_xfq_v(e2_ss(_mm_cvtss_f32(v_max_raw))));
+    const float m0 = _mm_cvtss_f32(v_max_x);
     const float m2 = m0 * m0;
     if (__builtin_expect(!(d2 > m2), 1)) {
         *out_xfq = vx;
@@ -694,13 +694,14 @@ static inline __attribute__((always_inline)) void e2_phase_5040(
             /* One 32B BE load covers the header (max_spd/dt) and the z word. */
             const __m256 hz = _mm256_castsi256_ps(_mm256_shuffle_epi8(
                 _mm256_loadu_si256((const __m256i*)(p + 0x10u)), bswap8));
-            const __m128 hdr  = _mm256_castps256_ps128(hz); /* word0 = max_spd, word2 = dt */
-            const __m128 zval = _mm256_extractf128_ps(hz, 1);
+            /* Clamp the header once: lane0 = max_spd, lane2 = dt (both shared). */
+            const __m128 hdr_x = e2_xfq_v(_mm256_castps256_ps128(hz));
+            const __m128 zval  = _mm256_extractf128_ps(hz, 1);
             __m128 clamped_x;
-            const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), hdr, &clamped_x);
+            const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), hdr_x, &clamped_x);
             e2_st_f4_raw(p, 0x80u, clamped);
 
-            const __m128 v_dt = e2_xfq_v(_mm_shuffle_ps(hdr, hdr, 0xAA));
+            const __m128 v_dt = _mm_shuffle_ps(hdr_x, hdr_x, 0xAA);
             const __m128 p0   = e2_xfq_v(e2_ld_f4_raw(p, 0x30u));
             const __m128 p1   = e2_fma(v_dt, clamped_x, p0);
             /* p0 and xfq-clamped r87x are finite: max/min match the strict blend. */
@@ -717,12 +718,13 @@ static inline __attribute__((always_inline)) void e2_phase_5040(
             e2_prefetch_ls(ls, pf_off);
             const __m128 v80  = e2_xfq_v(e2_ld_f4_raw(p, 0x80u));
             const __m128 v90  = e2_xfq_v(e2_ld_f4_raw(p, 0x90u));
-            const __m128 hdr  = e2_ld_f4_raw(p, 0x10u); /* word0 = max_spd, word2 = dt */
+            /* Clamp the header once: word0 = max_spd, word2 = dt (both shared). */
+            const __m128 hdr_x = e2_xfq_v(e2_ld_f4_raw(p, 0x10u));
             __m128 clamped_x;
-            const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), hdr, &clamped_x);
+            const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), hdr_x, &clamped_x);
             e2_st_f4_raw(p, 0x80u, clamped);
 
-            const __m128 v_dt = e2_xfq_v(_mm_shuffle_ps(hdr, hdr, 0xAA));
+            const __m128 v_dt = _mm_shuffle_ps(hdr_x, hdr_x, 0xAA);
             const __m128 p0   = e2_xfq_v(e2_ld_f4_raw(p, 0x30u));
             const __m128 zval = e2_ss(e2_rd_f32_raw(p, 0x20u));
             const __m128 p1   = e2_fma(v_dt, clamped_x, p0);
@@ -741,7 +743,7 @@ static inline __attribute__((always_inline)) void e2_phase_5040(
             const __m128 v80 = e2_xfq_v(spu_nk_ld_f4(ls, b + 0x80u));
             const __m128 v90 = e2_xfq_v(spu_nk_ld_f4(ls, b + 0x90u));
             const __m128 sum = _mm_add_ps(v80, v90);
-            const __m128 v_max = e2_ss(e2_rd_f32(ls, b + 0x10u));
+            const __m128 v_max = e2_xfq_v(e2_ss(e2_rd_f32(ls, b + 0x10u)));
             __m128 clamped_x;
             const __m128 clamped = e2_5AE0_clamp(sum, v_max, &clamped_x);
             spu_nk_st_f4(ls, b + 0x80u, clamped);
@@ -972,19 +974,19 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
                 const __m128 v90  = _mm256_extractf128_ps(x, 1);
                 const __m256 hz = _mm256_castsi256_ps(_mm256_shuffle_epi8(
                     _mm256_loadu_si256((const __m256i*)(p5040 + 0x10u)), bswap8));
-                const __m128 hdr  = _mm256_castps256_ps128(hz);
-                const __m128 zval = _mm256_extractf128_ps(hz, 1);
+                const __m128 hdr_x = e2_xfq_v(_mm256_castps256_ps128(hz));
+                const __m128 zval  = _mm256_extractf128_ps(hz, 1);
 #else
                 const __m128 v80  = e2_xfq_v(e2_ld_f4_raw(p5040, 0x80u));
                 const __m128 v90  = e2_xfq_v(e2_ld_f4_raw(p5040, 0x90u));
-                const __m128 hdr  = e2_ld_f4_raw(p5040, 0x10u);
+                const __m128 hdr_x = e2_xfq_v(e2_ld_f4_raw(p5040, 0x10u));
                 const __m128 zval = e2_ss(e2_rd_f32_raw(p5040, 0x20u));
 #endif
                 __m128 clamped_x;
-                const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), hdr, &clamped_x);
+                const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), hdr_x, &clamped_x);
                 e2_st_f4_raw(p5040, 0x80u, clamped);
 
-                const __m128 v_dt = e2_xfq_v(_mm_shuffle_ps(hdr, hdr, 0xAA));
+                const __m128 v_dt = _mm_shuffle_ps(hdr_x, hdr_x, 0xAA);
                 const __m128 p0   = e2_xfq_v(e2_ld_f4_raw(p5040, 0x30u));
                 const __m128 p1   = e2_fma(v_dt, clamped_x, p0);
                 /* p0 and xfq-clamped r87x are finite: max/min match the strict blend. */

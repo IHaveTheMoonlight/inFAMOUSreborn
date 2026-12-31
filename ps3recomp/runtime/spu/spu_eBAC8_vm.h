@@ -409,6 +409,7 @@ static inline __attribute__((always_inline)) __m256 eB_xfq8(__m256 v) {
 #if defined(__AVX2__) && defined(__FMA__)
 
 static inline __attribute__((always_inline)) __m256i eB_frsqest_lut8(__m256i idx) {
+#if defined(__clang__)
     const eB_consts_t* k = eB_kp();
     const __m256i idx2 = _mm256_srli_epi32(idx, 1);
     const __m256 r0 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k->lut_even[0]),  idx2);
@@ -430,6 +431,40 @@ static inline __attribute__((always_inline)) __m256i eB_frsqest_lut8(__m256i idx
         _mm256_cmpeq_epi32(idx, _mm256_load_si256((const __m256i*)k->c35)),
         _mm256_load_si256((const __m256i*)k->fix35)));
     return res;
+#else
+    /* GCC's 8-table lookup avoids the 4-table path's compare/mask/xor delta
+     * chain; pair-folding keeps its live range small enough to avoid spills. */
+    static const __attribute__((aligned(32))) uint32_t k_lut[64] = {
+        0x350160, 0x34E954, 0x2F993D, 0x2F993D, 0x2AA523, 0x2AA523, 0x26190D, 0x26190D,
+        0x21E4F9, 0x21E4F9, 0x1E00E9, 0x1E00E9, 0x1A5CD9, 0x1A5CD9, 0x16F8CB, 0x16F8CB,
+        0x13CCC0, 0x13CCC0, 0x10CCB3, 0x10CCB3, 0x0E00AA, 0x0E00AA, 0x0B58A1, 0x0B58A1,
+        0x08D498, 0x08D498, 0x067491, 0x067491, 0x043089, 0x043089, 0x020C83, 0x020C83,
+        0x7FFDF4, 0x7FD1DE, 0x7859C8, 0x783DBA, 0x71559C, 0x71559C, 0x6AE57C, 0x6AE57C,
+        0x64F561, 0x64F561, 0x5F7149, 0x5F7149, 0x5A4D33, 0x5A4D33, 0x55811F, 0x55811F,
+        0x51050F, 0x51050F, 0x4CC8FE, 0x4CC8FE, 0x48D0F0, 0x48D0F0, 0x4510E4, 0x4510E4,
+        0x4180D7, 0x4180D7, 0x3E24CC, 0x3E24CC, 0x3AF4C3, 0x3AF4C3, 0x37E8BA, 0x37E8BA
+    };
+    const __m256 m3 = _mm256_castsi256_ps(_mm256_slli_epi32(idx, 28));
+    const __m256 m4 = _mm256_castsi256_ps(_mm256_slli_epi32(idx, 27));
+    const __m256 m5 = _mm256_castsi256_ps(_mm256_slli_epi32(idx, 26));
+    /* Fold each pair as soon as its two table permutes finish so GCC keeps
+     * the fused loop's loop-carried scalars in registers instead of spilling. */
+    const __m256 a0 = _mm256_blendv_ps(
+        _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[0]), idx),
+        _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[8]), idx), m3);
+    const __m256 a1 = _mm256_blendv_ps(
+        _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[16]), idx),
+        _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[24]), idx), m3);
+    const __m256 b0 = _mm256_blendv_ps(a0, a1, m4);
+    const __m256 a2 = _mm256_blendv_ps(
+        _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[32]), idx),
+        _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[40]), idx), m3);
+    const __m256 a3 = _mm256_blendv_ps(
+        _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[48]), idx),
+        _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[56]), idx), m3);
+    const __m256 b1 = _mm256_blendv_ps(a2, a3, m4);
+    return _mm256_castps_si256(_mm256_blendv_ps(b0, b1, m5));
+#endif
 }
 
 /* Branchless 8-lane exact SPU sqrt(d2) matching eB_sqrt_exact for ALL float32 values. */

@@ -316,6 +316,18 @@ priv fn elf_rel_emit_nids_core(
     let room = cap - written_start
     let count = if total < room { total } else { room }
     let k: u64 = 0u64
+    while k + 8u64 <= count {
+        let off = nid_start + k * 4u64
+        out_nids[written_start + k] = std.bytes.load_u32_be(vm, off)
+        out_nids[written_start + k + 1u64] = std.bytes.load_u32_be(vm, off + 4u64)
+        out_nids[written_start + k + 2u64] = std.bytes.load_u32_be(vm, off + 8u64)
+        out_nids[written_start + k + 3u64] = std.bytes.load_u32_be(vm, off + 12u64)
+        out_nids[written_start + k + 4u64] = std.bytes.load_u32_be(vm, off + 16u64)
+        out_nids[written_start + k + 5u64] = std.bytes.load_u32_be(vm, off + 20u64)
+        out_nids[written_start + k + 6u64] = std.bytes.load_u32_be(vm, off + 24u64)
+        out_nids[written_start + k + 7u64] = std.bytes.load_u32_be(vm, off + 28u64)
+        k += 8u64
+    }
     while k + 4u64 <= count {
         let off = nid_start + k * 4u64
         out_nids[written_start + k] = std.bytes.load_u32_be(vm, off)

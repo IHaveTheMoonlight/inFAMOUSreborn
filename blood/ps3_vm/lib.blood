@@ -128,6 +128,17 @@ priv fn fill_u8_slice(mut dst: [u8], val: u8) {
     let n = dst.len()
     let fill32 = std.simd.u8x32.splat(val)
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        std.simd.u8x32.store(fill32, mut dst, i)
+        std.simd.u8x32.store(fill32, mut dst, i + 32u64)
+        std.simd.u8x32.store(fill32, mut dst, i + 64u64)
+        std.simd.u8x32.store(fill32, mut dst, i + 96u64)
+        std.simd.u8x32.store(fill32, mut dst, i + 128u64)
+        std.simd.u8x32.store(fill32, mut dst, i + 160u64)
+        std.simd.u8x32.store(fill32, mut dst, i + 192u64)
+        std.simd.u8x32.store(fill32, mut dst, i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
         std.simd.u8x32.store(fill32, mut dst, i)
         std.simd.u8x32.store(fill32, mut dst, i + 32u64)
@@ -468,6 +479,25 @@ priv fn copy_bytes_simd(
 ) requires dst_off <= dst.len() && dst.len() - dst_off >= n
     requires src_off <= src.len() && src.len() - src_off >= n {
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let v0 = std.simd.u8x32.load(src, src_off + i)
+        let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+        let v2 = std.simd.u8x32.load(src, src_off + i + 64u64)
+        let v3 = std.simd.u8x32.load(src, src_off + i + 96u64)
+        let v4 = std.simd.u8x32.load(src, src_off + i + 128u64)
+        let v5 = std.simd.u8x32.load(src, src_off + i + 160u64)
+        let v6 = std.simd.u8x32.load(src, src_off + i + 192u64)
+        let v7 = std.simd.u8x32.load(src, src_off + i + 224u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + i)
+        std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
+        std.simd.u8x32.store(v2, mut dst, dst_off + i + 64u64)
+        std.simd.u8x32.store(v3, mut dst, dst_off + i + 96u64)
+        std.simd.u8x32.store(v4, mut dst, dst_off + i + 128u64)
+        std.simd.u8x32.store(v5, mut dst, dst_off + i + 160u64)
+        std.simd.u8x32.store(v6, mut dst, dst_off + i + 192u64)
+        std.simd.u8x32.store(v7, mut dst, dst_off + i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
         let v0 = std.simd.u8x32.load(src, src_off + i)
         let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
@@ -555,11 +585,33 @@ priv fn copy_chunks_simd(
     n: u64,
 ) {
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let src = vm.chunks[sslot].view_of()
+        let v0 = std.simd.u8x32.load(src, soff + i)
+        let v1 = std.simd.u8x32.load(src, soff + i + 32u64)
+        let v2 = std.simd.u8x32.load(src, soff + i + 64u64)
+        let v3 = std.simd.u8x32.load(src, soff + i + 96u64)
+        let v4 = std.simd.u8x32.load(src, soff + i + 128u64)
+        let v5 = std.simd.u8x32.load(src, soff + i + 160u64)
+        let v6 = std.simd.u8x32.load(src, soff + i + 192u64)
+        let v7 = std.simd.u8x32.load(src, soff + i + 224u64)
+        let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 256u64)
+        std.simd.u8x32.store(v0, mut dst, 0u64)
+        std.simd.u8x32.store(v1, mut dst, 32u64)
+        std.simd.u8x32.store(v2, mut dst, 64u64)
+        std.simd.u8x32.store(v3, mut dst, 96u64)
+        std.simd.u8x32.store(v4, mut dst, 128u64)
+        std.simd.u8x32.store(v5, mut dst, 160u64)
+        std.simd.u8x32.store(v6, mut dst, 192u64)
+        std.simd.u8x32.store(v7, mut dst, 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
-        let v0 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i)
-        let v1 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i + 32u64)
-        let v2 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i + 64u64)
-        let v3 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i + 96u64)
+        let src = vm.chunks[sslot].view_of()
+        let v0 = std.simd.u8x32.load(src, soff + i)
+        let v1 = std.simd.u8x32.load(src, soff + i + 32u64)
+        let v2 = std.simd.u8x32.load(src, soff + i + 64u64)
+        let v3 = std.simd.u8x32.load(src, soff + i + 96u64)
         let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 128u64)
         std.simd.u8x32.store(v0, mut dst, 0u64)
         std.simd.u8x32.store(v1, mut dst, 32u64)
@@ -568,21 +620,24 @@ priv fn copy_chunks_simd(
         i += 128u64
     }
     while i + 64u64 <= n {
-        let v0 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i)
-        let v1 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i + 32u64)
+        let src = vm.chunks[sslot].view_of()
+        let v0 = std.simd.u8x32.load(src, soff + i)
+        let v1 = std.simd.u8x32.load(src, soff + i + 32u64)
         let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 64u64)
         std.simd.u8x32.store(v0, mut dst, 0u64)
         std.simd.u8x32.store(v1, mut dst, 32u64)
         i += 64u64
     }
     if i + 32u64 <= n {
-        let v = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i)
+        let src = vm.chunks[sslot].view_of()
+        let v = std.simd.u8x32.load(src, soff + i)
         let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 32u64)
         std.simd.u8x32.store(v, mut dst, 0u64)
         i += 32u64
     }
     if i + 16u64 <= n {
-        let v = std.simd.u8x16.load(vm.chunks[sslot].view_of(), soff + i)
+        let src = vm.chunks[sslot].view_of()
+        let v = std.simd.u8x16.load(src, soff + i)
         let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 16u64)
         std.simd.u8x16.store(v, mut dst, 0u64)
         i += 16u64

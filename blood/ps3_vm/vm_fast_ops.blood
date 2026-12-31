@@ -522,8 +522,29 @@ priv fn vm_dirty_page_scan_core(
         }
         w += 1u64
     }
-    // Fully covered words need no mask construction.
+    // Fully covered words need no mask construction. Skip four empty words per
+    // vector compare so sparse bitsets walk memory at 32 bytes per step.
     let full_end = end >> 6u64
+    let zero_v = std.simd.u64x4.splat(0u64)
+    while w + 4u64 <= full_end && emitted < cap {
+        let words_v = std.simd.u64x4.load_slice(dirty_bits, w)
+        if std.simd.boolx4.bitmask(words_v != zero_v) == 0u32 {
+            w += 4u64
+            continue
+        }
+        let group_end = w + 4u64
+        while w < group_end && emitted < cap {
+            let word_base = w << 6u64
+            let pending = dirty_bits[w]
+            while pending != 0u64 && emitted < cap {
+                let bit = std.u64.trailing_zeros(pending)
+                out_pages[emitted] = (word_base + bit).to_u32()
+                emitted += 1u64
+                pending = pending & (pending - 1u64)
+            }
+            w += 1u64
+        }
+    }
     while w < full_end && emitted < cap {
         let word_base = w << 6u64
         let pending = dirty_bits[w]

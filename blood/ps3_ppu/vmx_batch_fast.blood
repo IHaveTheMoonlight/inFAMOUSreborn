@@ -263,11 +263,12 @@ priv fn vmx_batch_mat4_batch_mul_core(
     requires worlds_base <= vm.len() && vm.len() - worlds_base >= bytes {
     let parent = vmx_batch_prep_parent(vmx_batch_load_mat4_be(vm, parent_off))
     let i: u32 = 0u32
+    let off: u64 = 0u64
     while i < count {
-        let off = i.to_u64() * 64u64
         let local = vmx_batch_load_mat4_be(vm, locals_base + off)
         let world = vmx_batch_mul_prepped(local, parent)
         vmx_batch_store_pair_be(mut vm, worlds_base + off, world)
+        off += 64u64
         i += 1u32
     }
 }
@@ -291,8 +292,8 @@ priv fn vmx_batch_vec4_transform_core(
     let m2 = vmx_batch_dup_f32x4(m.r2)
     let m3 = vmx_batch_dup_f32x4(m.r3)
     let i: u32 = 0u32
+    let off: u64 = 0u64
     while i < count && count - i >= 2u32 {
-        let off = i.to_u64() * 16u64
         let v8 = vmx_batch_load_f32x8_be(vm, in_base + off)
         let a0 = std.simd.f32x8.lane(v8, 0u64)
         let a1 = std.simd.f32x8.lane(v8, 1u64)
@@ -311,10 +312,10 @@ priv fn vmx_batch_vec4_transform_core(
             std.simd.f32x8.fma(c2, m2, std.simd.f32x8.fma(c1, m1, std.simd.f32x8.mul(c0, m0))),
         )
         vmx_batch_store_f32x8_be(mut out_vm, out_base + off, out)
+        off += 32u64
         i += 2u32
     }
     if i < count {
-        let off = i.to_u64() * 16u64
         let v = vmx_batch_load_f32x4_be(vm, in_base + off)
         let out = vmx_batch_mul_row(v, m)
         vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
@@ -338,8 +339,8 @@ priv fn vmx_batch_quat_slerp_core(
     let wa = std.simd.f32x4.splat(1.0f32 - t)
     let wb = std.simd.f32x4.splat(t)
     let i: u32 = 0u32
+    let off: u64 = 0u64
     while i < count {
-        let off = i.to_u64() * 16u64
         let qa = vmx_batch_load_f32x4_be(vm, qa_base + off)
         let qb_raw = vmx_batch_load_f32x4_be(vm, qb_base + off)
         let dot = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(qa, qb_raw))
@@ -352,6 +353,7 @@ priv fn vmx_batch_quat_slerp_core(
             blended
         }
         vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
+        off += 16u64
         i += 1u32
     }
 }

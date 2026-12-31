@@ -333,6 +333,33 @@ priv fn vmxp_vsldoi_core(
     requires vd.len() >= bytes
     requires shift <= 16u32 {
     let off: u64 = 0u64
+    while off + 128u64 <= bytes {
+        let av0 = std.simd.u8x16.load(va, off)
+        let bv0 = std.simd.u8x16.load(vb, off)
+        let av1 = std.simd.u8x16.load(va, off + 16u64)
+        let bv1 = std.simd.u8x16.load(vb, off + 16u64)
+        let av2 = std.simd.u8x16.load(va, off + 32u64)
+        let bv2 = std.simd.u8x16.load(vb, off + 32u64)
+        let av3 = std.simd.u8x16.load(va, off + 48u64)
+        let bv3 = std.simd.u8x16.load(vb, off + 48u64)
+        let av4 = std.simd.u8x16.load(va, off + 64u64)
+        let bv4 = std.simd.u8x16.load(vb, off + 64u64)
+        let av5 = std.simd.u8x16.load(va, off + 80u64)
+        let bv5 = std.simd.u8x16.load(vb, off + 80u64)
+        let av6 = std.simd.u8x16.load(va, off + 96u64)
+        let bv6 = std.simd.u8x16.load(vb, off + 96u64)
+        let av7 = std.simd.u8x16.load(va, off + 112u64)
+        let bv7 = std.simd.u8x16.load(vb, off + 112u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av0, bv0, shift), mut vd, off)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av1, bv1, shift), mut vd, off + 16u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av2, bv2, shift), mut vd, off + 32u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av3, bv3, shift), mut vd, off + 48u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av4, bv4, shift), mut vd, off + 64u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av5, bv5, shift), mut vd, off + 80u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av6, bv6, shift), mut vd, off + 96u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av7, bv7, shift), mut vd, off + 112u64)
+        off += 128u64
+    }
     while off + 64u64 <= bytes {
         let av0 = std.simd.u8x16.load(va, off)
         let bv0 = std.simd.u8x16.load(vb, off)

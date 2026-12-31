@@ -82,6 +82,17 @@ priv fn vm_pt_apply_range(
     let fill_word = if mark_used { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
     let fill_v = std.simd.u64x4.splat(fill_word)
     let w = first_word + 1u64
+    while w + 32u64 <= last_word {
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 4u64)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 8u64)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 12u64)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 16u64)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 20u64)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 24u64)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 28u64)
+        w += 32u64
+    }
     while w + 16u64 <= last_word {
         std.simd.u64x4.store_slice(fill_v, mut bitmap, w)
         std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 4u64)
@@ -141,15 +152,21 @@ priv fn vm_pt_alloc_core(
     let w: u64 = 0u64
     let full_words = total >> 6u64
     let allones_v = std.simd.u64x4.splat(0xFFFFFFFFFFFFFFFFu64)
+    // The vector scan marks the next 4-word boundary it already inspected so
+    // mixed groups are not reloaded once per scalar word.
+    let checked_until: u64 = 0u64
     while w < need_words {
-        // Skip four fully-allocated words in one vector compare.
-        while w + 4u64 <= full_words {
+        // Skip fully-allocated groups in one vector compare.
+        if w >= checked_until && w + 4u64 <= full_words {
             let words_v = std.simd.u64x4.load_slice(bitmap, w)
             if std.simd.boolx4.bitmask(words_v != allones_v) != 0u32 {
-                break
+                checked_until = w + 4u64
+            } else {
+                run_len = 0u64
+                w += 4u64
+                checked_until = w
+                continue
             }
-            run_len = 0u64
-            w += 4u64
         }
         if w >= need_words {
             break

@@ -188,6 +188,39 @@ priv fn vm_tlb_invalidate_core(
     let hi_v = std.simd.u32x8.splat(vpn_hi)
     let ff_v = std.simd.u32x8.splat(0xFFFFFFFFu32)
     let i: u64 = 0u64
+    while i + 32u64 <= cap64 {
+        let t0 = std.simd.u32x8.load_slice(tags, i)
+        let t1 = std.simd.u32x8.load_slice(tags, i + 8u64)
+        let t2 = std.simd.u32x8.load_slice(tags, i + 16u64)
+        let t3 = std.simd.u32x8.load_slice(tags, i + 24u64)
+        let m0 = (t0 >= lo_v) & (t0 <= hi_v)
+        let m1 = (t1 >= lo_v) & (t1 <= hi_v)
+        let m2 = (t2 >= lo_v) & (t2 <= hi_v)
+        let m3 = (t3 >= lo_v) & (t3 <= hi_v)
+        let bits0 = std.simd.boolx8.bitmask(m0)
+        let bits1 = std.simd.boolx8.bitmask(m1)
+        let bits2 = std.simd.boolx8.bitmask(m2)
+        let bits3 = std.simd.boolx8.bitmask(m3)
+        if (bits0 | bits1 | bits2 | bits3) != 0u32 {
+            if bits0 != 0u32 {
+                std.simd.u32x8.store_slice(std.simd.u32x8.select(m0, ff_v, t0), mut tags, i)
+                invalidated += std.u32.popcount(bits0).to_i32()
+            }
+            if bits1 != 0u32 {
+                std.simd.u32x8.store_slice(std.simd.u32x8.select(m1, ff_v, t1), mut tags, i + 8u64)
+                invalidated += std.u32.popcount(bits1).to_i32()
+            }
+            if bits2 != 0u32 {
+                std.simd.u32x8.store_slice(std.simd.u32x8.select(m2, ff_v, t2), mut tags, i + 16u64)
+                invalidated += std.u32.popcount(bits2).to_i32()
+            }
+            if bits3 != 0u32 {
+                std.simd.u32x8.store_slice(std.simd.u32x8.select(m3, ff_v, t3), mut tags, i + 24u64)
+                invalidated += std.u32.popcount(bits3).to_i32()
+            }
+        }
+        i += 32u64
+    }
     while i + 16u64 <= cap64 {
         let t0 = std.simd.u32x8.load_slice(tags, i)
         let t1 = std.simd.u32x8.load_slice(tags, i + 8u64)
@@ -195,10 +228,12 @@ priv fn vm_tlb_invalidate_core(
         let m1 = (t1 >= lo_v) & (t1 <= hi_v)
         let bits0 = std.simd.boolx8.bitmask(m0)
         let bits1 = std.simd.boolx8.bitmask(m1)
-        if (bits0 | bits1) != 0u32 {
+        if bits0 != 0u32 {
             std.simd.u32x8.store_slice(std.simd.u32x8.select(m0, ff_v, t0), mut tags, i)
-            std.simd.u32x8.store_slice(std.simd.u32x8.select(m1, ff_v, t1), mut tags, i + 8u64)
             invalidated += std.u32.popcount(bits0).to_i32()
+        }
+        if bits1 != 0u32 {
+            std.simd.u32x8.store_slice(std.simd.u32x8.select(m1, ff_v, t1), mut tags, i + 8u64)
             invalidated += std.u32.popcount(bits1).to_i32()
         }
         i += 16u64
@@ -303,19 +338,20 @@ priv fn vm_dirty_mark_core(
         w += 1u64
     }
     // Fully covered words: mark 32 bytes at a time using vector popcount.
+    // The compare first skips already-dirty groups before popcounting them.
     let full_end = end_excl >> 6u64
     let allones_v = std.simd.u64x4.splat(allones)
+    let zero_v = std.simd.u64x4.splat(0u64)
     while w + 8u64 <= full_end {
         let old0 = std.simd.u64x4.load_slice(bitset, w)
         let old1 = std.simd.u64x4.load_slice(bitset, w + 4u64)
-        let added0 = std.simd.u64x4.reduce_add(
-            std.simd.u64x4.popcount(old0 ^ allones_v),
-        )
-        let added1 = std.simd.u64x4.reduce_add(
-            std.simd.u64x4.popcount(old1 ^ allones_v),
-        )
-        let added = added0 + added1
-        if added != 0u64 {
+        let diff0 = old0 ^ allones_v
+        let diff1 = old1 ^ allones_v
+        let dirty = std.simd.boolx4.bitmask(diff0 != zero_v)
+            | std.simd.boolx4.bitmask(diff1 != zero_v)
+        if dirty != 0u32 {
+            let added = std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff0))
+                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff1))
             std.simd.u64x4.store_slice(allones_v, mut bitset, w)
             std.simd.u64x4.store_slice(allones_v, mut bitset, w + 4u64)
             newly_dirtied += added.to_i32()
@@ -324,10 +360,9 @@ priv fn vm_dirty_mark_core(
     }
     while w + 4u64 <= full_end {
         let old = std.simd.u64x4.load_slice(bitset, w)
-        let added = std.simd.u64x4.reduce_add(
-            std.simd.u64x4.popcount(old ^ allones_v),
-        )
-        if added != 0u64 {
+        let diff = old ^ allones_v
+        if std.simd.boolx4.bitmask(diff != zero_v) != 0u32 {
+            let added = std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff))
             std.simd.u64x4.store_slice(allones_v, mut bitset, w)
             newly_dirtied += added.to_i32()
         }
@@ -413,6 +448,32 @@ priv fn vm_dirty_drain_core(
     let full_words = total >> 6u64
     let tail_bits = total & 63u64
     let w: u64 = 0u64
+    let zero_v = std.simd.u64x4.splat(0u64)
+    while w + 4u64 <= full_words && drained < cap {
+        let words_v = std.simd.u64x4.load_slice(bitset, w)
+        if std.simd.boolx4.bitmask(words_v != zero_v) == 0u32 {
+            w += 4u64
+            continue
+        }
+        let group_end = w + 4u64
+        while w < group_end && drained < cap {
+            let old = bitset[w]
+            if old != 0u64 {
+                let word_base = w << 6u64
+                let pending = old
+                while pending != 0u64 && drained < cap {
+                    let bit = std.u64.trailing_zeros(pending)
+                    out_vpns[drained] = (word_base + bit).to_u32()
+                    drained += 1u64
+                    pending = pending & (pending - 1u64)
+                }
+                if pending != old {
+                    bitset[w] = pending
+                }
+            }
+            w += 1u64
+        }
+    }
     while w < full_words && drained < cap {
         let old = bitset[w]
         if old != 0u64 {

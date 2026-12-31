@@ -50,6 +50,7 @@ static u32 s_gcm_context_ea = 0;
 #define GCM_FORCEINLINE     __attribute__((always_inline)) inline
 #define GCM_NOINLINE        __attribute__((noinline))
 #define GCM_COLD            __attribute__((cold))
+#define GCM_MAYBE_UNUSED    __attribute__((unused))
 #define GCM_RESTRICT        __restrict__
 #define GCM_ATOMIC_LOAD_RELX_U32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #define GCM_ATOMIC_LOAD_ACQ_U32(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
@@ -62,6 +63,7 @@ static u32 s_gcm_context_ea = 0;
 #define GCM_FORCEINLINE     __forceinline
 #define GCM_NOINLINE        __declspec(noinline)
 #define GCM_COLD
+#define GCM_MAYBE_UNUSED
 #define GCM_RESTRICT        __restrict
 static inline u32 gcm_msvc_load_acq_u32(volatile u32* p) { u32 v = *p; _ReadBarrier(); return v; }
 static inline void gcm_msvc_store_rel_u32(volatile u32* p, u32 v) { _WriteBarrier(); *p = v; }
@@ -228,6 +230,9 @@ static GCM_FORCEINLINE u32 gcm_diag_mask(void)
 /* Display buffers */
 static CellGcmDisplayInfo s_display_buffers[CELL_GCM_MAX_DISPLAY_BUFFER_NUM];
 static int s_display_buffer_set[CELL_GCM_MAX_DISPLAY_BUFFER_NUM];
+/* Bit i mirrors s_display_buffer_set[i]; lets the per-draw display query
+ * iterate only registered buffers instead of probing all eight slots. */
+static u32 s_display_buffer_mask = 0;
 static u32 s_current_display_buffer_id = 0;
 /* Set by the flip (guest thread, at a get==put frame boundary); consumed by
  * the ticker, which presents the accumulated batch BEFORE draining further --
@@ -563,6 +568,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
 
     memset(s_display_buffers, 0, sizeof(s_display_buffers));
     memset(s_display_buffer_set, 0, sizeof(s_display_buffer_set));
+    s_display_buffer_mask = 0;
     memset(&s_config, 0, sizeof(s_config));
     memset(&s_control, 0, sizeof(s_control));
     memset(s_io_mappings, 0, sizeof(s_io_mappings));
@@ -2470,17 +2476,17 @@ static GCM_FORCEINLINE GCM_WALK_TARGET gcm_v16b gcm_or16(gcm_v16b a, gcm_v16b b)
 static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_zero16(const void* p) {
     return gcm_diff_zero16(gcm_loadu16(p));
 }
-static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_zero32(const void* p) {
+static GCM_FORCEINLINE GCM_WALK_TARGET GCM_MAYBE_UNUSED int gcm_zero32(const void* p) {
     const u8* const q = (const u8*)p;
     return gcm_diff_zero16(gcm_or16(gcm_loadu16(q), gcm_loadu16(q + 16)));
 }
-static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_zero64(const void* p) {
+static GCM_FORCEINLINE GCM_WALK_TARGET GCM_MAYBE_UNUSED int gcm_zero64(const void* p) {
     const u8* const q = (const u8*)p;
     const gcm_v16b a = gcm_or16(gcm_loadu16(q),      gcm_loadu16(q + 16));
     const gcm_v16b b = gcm_or16(gcm_loadu16(q + 32), gcm_loadu16(q + 48));
     return gcm_diff_zero16(gcm_or16(a, b));
 }
-static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_zero128(const void* p) {
+static GCM_FORCEINLINE GCM_WALK_TARGET GCM_MAYBE_UNUSED int gcm_zero128(const void* p) {
     const u8* const q = (const u8*)p;
     const gcm_v16b a = gcm_or16(gcm_loadu16(q),       gcm_loadu16(q + 16));
     const gcm_v16b b = gcm_or16(gcm_loadu16(q + 32),  gcm_loadu16(q + 48));
@@ -2672,8 +2678,24 @@ static GCM_FORCEINLINE int gcm_zero128(const void* p) {
 }
 #endif
 
+/* The walker stays SSE4.1/no-AVX (see GCM_WALK_TARGET), but bulk transform
+ * constant blocks / zero-run scans are leaf helpers where 32-byte AVX2 halves
+ * the copy and compare traffic on AVX2 builds. GCC/Clang get an explicit AVX2
+ * target so these helpers may be called from the no-AVX walker; MSVC already
+ * compiles this file for /arch:AVX2 when GCM_TC_VEC_X86 is defined. */
+#if defined(GCM_TC_VEC_X86)
+#  define GCM_TC_BURST_AVX2 1
+#  if defined(__GNUC__) || defined(__clang__)
+#    define GCM_TC_BURST_TARGET __attribute__((target("avx2")))
+#  else
+#    define GCM_TC_BURST_TARGET
+#  endif
+#else
+#  define GCM_TC_BURST_TARGET GCM_WALK_TARGET
+#endif
+
 #ifdef GCM_HAS_WALK_V16
-static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_copy_tconst_burst_w(
+static GCM_NOINLINE GCM_TC_BURST_TARGET void gcm_fifo_copy_tconst_burst_w(
     rsx_state* GCM_RESTRICT const st, u32 method, u32 count, const u8* const p)
 {
     u32 ld, base, n;
@@ -2706,10 +2728,20 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_copy_tconst_burst_w(
             return;
         }
         u32 k = 0;
+#ifdef GCM_TC_BURST_AVX2
+        if (n >= 8u) {
+            const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            for (; k + 8u <= n; k += 8u)
+                _mm256_storeu_si256((__m256i*)(dst + k),
+                    _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw));
+        }
+#else
         for (; k + 8u <= n; k += 8u) {
             gcm_storeu16(dst + k, gcm_bswap16(gcm_loadu16(sp + 4u * k)));
             gcm_storeu16(dst + k + 4u, gcm_bswap16(gcm_loadu16(sp + 4u * (k + 4u))));
         }
+#endif
         for (; k + 4u <= n; k += 4u)
             gcm_storeu16(dst + k, gcm_bswap16(gcm_loadu16(sp + 4u * k)));
         const u32 rem = n - k;
@@ -2725,6 +2757,32 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_copy_tconst_burst_w(
     u32 k = 0;
     u32 first_k = n, last_k = 0;
     u32 first_mask = 0u, last_mask = 0u;
+#ifdef GCM_TC_BURST_AVX2
+    if (n >= 8u) {
+        const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                            3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        for (; k + 8u <= n; k += 8u) {
+            const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw);
+            const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
+            const u32 eqm = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(nv, ov)));
+            if (__builtin_expect(eqm != 0xFFu, 0)) {
+                const u32 neq = eqm ^ 0xFFu;
+                const u32 neq0 = neq & 0xFu;
+                if (neq0) {
+                    _mm_storeu_si128((__m128i*)(dst + k), _mm256_castsi256_si128(nv));
+                    if (first_k == n) { first_k = k; first_mask = neq0; }
+                    last_k = k; last_mask = neq0;
+                }
+                const u32 neq1 = (neq >> 4) & 0xFu;
+                if (neq1) {
+                    _mm_storeu_si128((__m128i*)(dst + k + 4u), _mm256_extracti128_si256(nv, 1));
+                    if (first_k == n) { first_k = k + 4u; first_mask = neq1; }
+                    last_k = k + 4u; last_mask = neq1;
+                }
+            }
+        }
+    }
+#else
     for (; k + 8u <= n; k += 8u) {
         const gcm_v16b nv0 = gcm_bswap16(gcm_loadu16(sp + 4u * k));
         const gcm_v16b nv1 = gcm_bswap16(gcm_loadu16(sp + 4u * (k + 4u)));
@@ -2747,6 +2805,7 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_copy_tconst_burst_w(
             }
         }
     }
+#endif
     for (; k + 4u <= n; k += 4u) {
         const gcm_v16b nv = gcm_bswap16(gcm_loadu16(sp + 4u * k));
         const gcm_v16b ov = gcm_loadu16(dst + k);
@@ -2900,64 +2959,7 @@ static GCM_NOINLINE int gcm_fifo_handle_mblk_cold(rsx_state* GCM_RESTRICT const 
     u32 blk, u32 method, u32 count, const u8* const args,
     u32 last_method, u32 getoff)
 {
-    extern volatile u32 g_rsx_vp_gen;
-    const u32 bytes = count << 2;
     switch (blk) {
-    case GCM_MBLK_VP: {
-        if (__builtin_expect(last_method >= NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u, 0)) break;
-        u32 wp = st->vp_ucode_write;
-        if (__builtin_expect(wp + bytes <= sizeof(st->vp_ucode), 1)) {
-            const int grew = (wp + bytes > st->vp_ucode_bytes);
-            u8* const dst = &st->vp_ucode[wp];
-            u32 k = 0;
-            int changed = grew;
-#ifdef GCM_TC_SSE41_X86
-            const __m128i sw128 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
-            if (!grew) {
-                for (; k + 4u <= count; k += 4u) {
-                    const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                    const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
-                    const __m128i x = _mm_xor_si128(nv, ov);
-                    if (__builtin_expect(!_mm_testz_si128(x, x), 0)) { _mm_storeu_si128((__m128i*)(dst + 4u * k), nv); changed = 1; }
-                }
-            } else {
-                for (; k + 4u <= count; k += 4u) {
-                    const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
-                }
-            }
-#endif
-            for (; k < count; k++) {
-                const u32 d = gcm_read_be32_direct(args + 4u * k);
-                if (!grew) {
-                    u32 old; memcpy(&old, dst + 4u * k, 4);
-                    if (old != d) { memcpy(dst + 4u * k, &d, 4); changed = 1; }
-                } else { memcpy(dst + 4u * k, &d, 4); }
-            }
-            wp += bytes;
-            st->vp_ucode_write = wp;
-            if (grew) st->vp_ucode_bytes = wp;
-            if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
-        } else {
-            int changed = 0;
-            for (u32 i = 0; i < count; i++) {
-                const u32 d = gcm_read_be32_direct(args + 4u * i);
-                if (wp + 4u <= sizeof(st->vp_ucode)) {
-                    u32 old; memcpy(&old, &st->vp_ucode[wp], 4);
-                    const int grew = (wp + 4u > st->vp_ucode_bytes);
-                    if (old != d || grew) {
-                        memcpy(&st->vp_ucode[wp], &d, 4);
-                        if (grew) st->vp_ucode_bytes = wp + 4u;
-                        changed = 1;
-                    }
-                    wp += 4u;
-                }
-            }
-            st->vp_ucode_write = wp;
-            if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
-        }
-        return 0;
-    }
     case GCM_MBLK_300:
         if (method >= 0x0328u && last_method <= 0x0364u) {
             int chg = 0;
@@ -3113,9 +3115,52 @@ static GCM_NOINLINE GCM_WALK_TARGET int gcm_fifo_handle_state1_cold(rsx_state* G
  * byte count consumed (multiple of 4). Outlined so the hot walker only keeps a
  * four-byte peek inline instead of carrying the SIMD run-scan register
  * pressure across every non-zero packet. */
-static GCM_NOINLINE GCM_WALK_TARGET u32 gcm_fifo_zero_run(const u8* zp, u32 avail, int budget)
+#ifdef GCM_TC_BURST_AVX2
+static GCM_FORCEINLINE GCM_TC_BURST_TARGET int gcm_zero256(const void* p) {
+    const __m256i v = _mm256_loadu_si256((const __m256i*)p);
+    return _mm256_testz_si256(v, v);
+}
+static GCM_FORCEINLINE GCM_TC_BURST_TARGET int gcm_zero512(const void* p) {
+    const u8* const q = (const u8*)p;
+    const __m256i a = _mm256_loadu_si256((const __m256i*)q);
+    const __m256i b = _mm256_loadu_si256((const __m256i*)(q + 32));
+    const __m256i o = _mm256_or_si256(a, b);
+    return _mm256_testz_si256(o, o);
+}
+static GCM_FORCEINLINE GCM_TC_BURST_TARGET int gcm_zero1024(const void* p) {
+    const u8* const q = (const u8*)p;
+    const __m256i a = _mm256_or_si256(_mm256_loadu_si256((const __m256i*)q),
+                                      _mm256_loadu_si256((const __m256i*)(q + 32)));
+    const __m256i b = _mm256_or_si256(_mm256_loadu_si256((const __m256i*)(q + 64)),
+                                      _mm256_loadu_si256((const __m256i*)(q + 96)));
+    const __m256i o = _mm256_or_si256(a, b);
+    return _mm256_testz_si256(o, o);
+}
+#endif
+
+static GCM_NOINLINE GCM_TC_BURST_TARGET u32 gcm_fifo_zero_run(const u8* zp, u32 avail, int budget)
 {
     const u8* const z0 = zp;
+#ifdef GCM_TC_BURST_AVX2
+    if (avail >= 32u && budget >= 8 && gcm_zero256(zp)) {
+        zp += 32u; avail -= 32u; budget -= 8;
+        if (avail >= 64u && budget >= 16 && gcm_zero512(zp)) {
+            zp += 64u; avail -= 64u; budget -= 16;
+            while (avail >= 128u && budget >= 32 && gcm_zero1024(zp)) {
+                zp += 128u; avail -= 128u; budget -= 32;
+            }
+            while (avail >= 64u && budget >= 16 && gcm_zero512(zp)) {
+                zp += 64u; avail -= 64u; budget -= 16;
+            }
+        }
+        while (avail >= 32u && budget >= 8 && gcm_zero256(zp)) {
+            zp += 32u; avail -= 32u; budget -= 8;
+        }
+    }
+    while (avail >= 16u && budget >= 4 && gcm_zero16(zp)) {
+        zp += 16u; avail -= 16u; budget -= 4;
+    }
+#else
     if (avail >= 16u && budget >= 4 && gcm_zero16(zp)) {
         zp += 16u; avail -= 16u; budget -= 4;
         if (avail >= 32u && budget >= 8 && gcm_zero32(zp)) {
@@ -3137,6 +3182,7 @@ static GCM_NOINLINE GCM_WALK_TARGET u32 gcm_fifo_zero_run(const u8* zp, u32 avai
             zp += 16u; avail -= 16u; budget -= 4;
         }
     }
+#endif
     while (avail >= 4u && budget > 0) {
         u32 raw32;
         __builtin_memcpy(&raw32, zp, 4);
@@ -3145,6 +3191,44 @@ static GCM_NOINLINE GCM_WALK_TARGET u32 gcm_fifo_zero_run(const u8* zp, u32 avai
     }
     return (u32)(zp - z0);
 }
+
+#if defined(GCM_TC_VEC_X86)
+/* VD4F blocks arrive as 4-byte-per-lane attribute tuples; 32-byte compares on
+ * AVX2 builds halve the loop count for the common multi-word blocks. */
+static GCM_NOINLINE GCM_TC_BURST_TARGET int gcm_fifo_vd4f_merge_avx2(
+    u32* const dst, const u8* const args, u32 count)
+{
+    const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m128i sw128 = _mm256_castsi256_si128(sw);
+    int chg = 0;
+    u32 k = 0;
+    for (; k + 8u <= count; k += 8u) {
+        const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw);
+        const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
+        const __m256i d = _mm256_xor_si256(nv, ov);
+        if (__builtin_expect(!_mm256_testz_si256(d, d), 0)) {
+            _mm256_storeu_si256((__m256i*)(dst + k), nv);
+            chg = 1;
+        }
+    }
+    if (k + 4u <= count) {
+        const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+        const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+        const __m128i x = _mm_xor_si128(nv, ov);
+        if (!_mm_testz_si128(x, x)) {
+            _mm_storeu_si128((__m128i*)(dst + k), nv);
+            chg = 1;
+        }
+        k += 4u;
+    }
+    for (; k < count; k++) {
+        const u32 d = gcm_read_be32_direct(args + 4u * k);
+        if (dst[k] != d) { dst[k] = d; chg = 1; }
+    }
+    return chg;
+}
+#endif
 
 static GCM_NOINLINE GCM_WALK_TARGET int gcm_fifo_handle_mblk_fast(
     rsx_state* GCM_RESTRICT const st, u32 method, u32 count, const u8* const args,
@@ -3159,6 +3243,63 @@ static GCM_NOINLINE GCM_WALK_TARGET int gcm_fifo_handle_mblk_fast(
     (void)drain_tv;
 #endif
     switch (mblk) {
+                    case GCM_MBLK_VP: {
+                        if (__builtin_expect(last_method >= NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u, 0)) goto mblk_unhandled;
+                        extern volatile u32 g_rsx_vp_gen;
+                        u32 wp = st->vp_ucode_write;
+                        if (__builtin_expect(wp + bytes <= sizeof(st->vp_ucode), 1)) {
+                            const int grew = (wp + bytes > st->vp_ucode_bytes);
+                            u8* const dst = &st->vp_ucode[wp];
+                            u32 k = 0;
+                            int changed = grew;
+#ifdef GCM_HAS_WALK_V16
+                            if (!grew) {
+                                for (; k + 4u <= count; k += 4u) {
+                                    const gcm_v16b nv = gcm_bswap16(gcm_loadu16(args + 4u * k));
+                                    const gcm_v16b ov = gcm_loadu16(dst + 4u * k);
+                                    if (!gcm_eq16_zero(nv, ov)) {
+                                        gcm_storeu16(dst + 4u * k, nv);
+                                        changed = 1;
+                                    }
+                                }
+                            } else {
+                                for (; k + 4u <= count; k += 4u)
+                                    gcm_storeu16(dst + 4u * k, gcm_bswap16(gcm_loadu16(args + 4u * k)));
+                            }
+#endif
+                            for (; k < count; k++) {
+                                const u32 d = gcm_be32_w(args + 4u * k);
+                                if (!grew) {
+                                    u32 old; __builtin_memcpy(&old, dst + 4u * k, 4);
+                                    if (old != d) { __builtin_memcpy(dst + 4u * k, &d, 4); changed = 1; }
+                                } else {
+                                    __builtin_memcpy(dst + 4u * k, &d, 4);
+                                }
+                            }
+                            wp += bytes;
+                            st->vp_ucode_write = wp;
+                            if (grew) st->vp_ucode_bytes = wp;
+                            if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
+                        } else {
+                            int changed = 0;
+                            for (u32 i = 0; i < count; i++) {
+                                const u32 d = gcm_be32_w(args + 4u * i);
+                                if (wp + 4u <= sizeof(st->vp_ucode)) {
+                                    u32 old; __builtin_memcpy(&old, &st->vp_ucode[wp], 4);
+                                    const int grew = (wp + 4u > st->vp_ucode_bytes);
+                                    if (old != d || grew) {
+                                        __builtin_memcpy(&st->vp_ucode[wp], &d, 4);
+                                        if (grew) st->vp_ucode_bytes = wp + 4u;
+                                        changed = 1;
+                                    }
+                                    wp += 4u;
+                                }
+                            }
+                            st->vp_ucode_write = wp;
+                            if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
+                        }
+                        return 0;
+                    }
                     case GCM_MBLK_TEX: {
                         if (__builtin_expect(last_method >= NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u, 0)) goto mblk_unhandled;
                         const u32 base0 = method - NV4097_SET_TEXTURE_OFFSET;
@@ -3295,6 +3436,12 @@ static GCM_NOINLINE GCM_WALK_TARGET int gcm_fifo_handle_mblk_fast(
                         if (__builtin_expect(last_method >= 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u || st->in_begin_end, 0)) goto mblk_unhandled;
                         u32* const dst = (u32*)&st->vertex_data4f[0][0] + ((method - 0x1C00u) >> 2);
                         u32 chg = 0, k = 0;
+#if defined(GCM_TC_VEC_X86)
+                        if (__builtin_expect(drain_tv && count >= 8u, 0)) {
+                            if (gcm_fifo_vd4f_merge_avx2(dst, args, count)) g_rsx_vattr_gen++;
+                            return 0;
+                        }
+#endif
 #ifdef GCM_HAS_WALK_V16
                         if (__builtin_expect(drain_tv, 1)) {
                             for (; k + 4u <= count; k += 4u) {
@@ -3461,18 +3608,11 @@ static GCM_NOINLINE GCM_WALK_TARGET u64 gcm_fifo_walk_fast(
             const size_t get_off = (size_t)(getoff & 0xFFFFFu);
             budget--;
             const u8* const pword = cur_page_ptr + get_off;
-            /* Wave 53D: prefetch the next two cache lines within the valid FIFO span.
-             * The old block issued 3-4 prefetches and two range tests on every
-             * 4/8-byte packet; the hardware stream prefetcher handles the rest. */
-            {
-                const u32 pf_rem = seg_end - getoff;
-                if (__builtin_expect(pf_rem > 128u, 1)) {
-                    GCM_PREFETCH_T0(pword + 64);
-                    GCM_PREFETCH_R(pword + 128);
-                } else if (pf_rem > 64u) {
-                    GCM_PREFETCH_T0(pword + 64);
-                }
-            }
+            /* Wave 53D: prefetch the next two cache lines. Prefetches never fault
+             * and the tail past `put` is still mapped page memory, so issue them
+             * unconditionally instead of paying two range tests per packet. */
+            GCM_PREFETCH_T0(pword + 64);
+            GCM_PREFETCH_R(pword + 128);
             const u32 w = gcm_be32_w(pword);
             /* Bulk-skip runs of empty (all-zero) NOP words. A zero word is a
              * valid zero-count packet and padding between packets often spans
@@ -3631,6 +3771,30 @@ static GCM_NOINLINE GCM_WALK_TARGET u64 gcm_fifo_walk_fast(
                             if (g_rsx_vtx_sync) g_rsx_vtx_sync();
                             g_rsx_last_reference = d;
                             gcm_ref_push_at(d, getoff);
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                        if (__builtin_expect((method - NV4097_SET_TRANSFORM_PROGRAM) < 32u * 4u, 0)) {
+                            extern volatile u32 g_rsx_vp_gen;
+                            u32 wp = st->vp_ucode_write;
+                            if (__builtin_expect(wp + 4u <= sizeof(st->vp_ucode), 1)) {
+                                const int grew = (wp + 4u > st->vp_ucode_bytes);
+                                int changed = grew;
+                                if (!grew) {
+                                    u32 old; __builtin_memcpy(&old, &st->vp_ucode[wp], 4);
+                                    if (old != d) { __builtin_memcpy(&st->vp_ucode[wp], &d, 4); changed = 1; }
+                                } else {
+                                    __builtin_memcpy(&st->vp_ucode[wp], &d, 4);
+                                }
+                                wp += 4u;
+                                st->vp_ucode_write = wp;
+                                if (grew) st->vp_ucode_bytes = wp;
+                                if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
+                            }
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                        if (__builtin_expect((method - 0x1C00u) < RSX_MAX_VERTEX_ATTRIBS * 16u && !st->in_begin_end, 0)) {
+                            u32* const dst = (u32*)&st->vertex_data4f[0][0] + ((method - 0x1C00u) >> 2);
+                            if (*dst != d) { *dst = d; g_rsx_vattr_gen++; }
                             getoff = next_off; goto next_pkt_n;
                         }
                         const int sr = gcm_fifo_handle_state1_cold(st, method, d, getoff);
@@ -5186,6 +5350,7 @@ s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
     s_display_buffers[bufferId].width  = width;
     s_display_buffers[bufferId].height = height;
     s_display_buffer_set[bufferId] = 1;
+    s_display_buffer_mask |= 1u << bufferId;
 
     /* Tell the live engine too, or it has no registered scanout to present and
      * falls back to whatever surface happens to be current. Display buffers are
@@ -5203,9 +5368,13 @@ s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
  * offscreen render-to-texture passes. */
 int cellGcmOffsetIsDisplay(u32 offset)
 {
-    for (int i = 0; i < CELL_GCM_MAX_DISPLAY_BUFFER_NUM; i++)
-        if (s_display_buffer_set[i] && s_display_buffers[i].offset == offset)
+    u32 mask = s_display_buffer_mask;
+    while (mask) {
+        const u32 i = (u32)__builtin_ctz(mask);
+        if (s_display_buffers[i].offset == offset)
             return 1;
+        mask &= mask - 1u;
+    }
     return 0;
 }
 
@@ -5215,10 +5384,7 @@ int cellGcmOffsetIsDisplay(u32 offset)
  * anyone else's business, so this stays a count rather than exposing the array. */
 u32 cellGcm_display_buffer_count(void)
 {
-    u32 n = 0;
-    for (u32 i = 0; i < CELL_GCM_MAX_DISPLAY_BUFFER_NUM; i++)
-        if (s_display_buffer_set[i]) n++;
-    return n;
+    return (u32)__builtin_popcount(s_display_buffer_mask);
 }
 
 /* 2026-10-04: VRAM offset of the display buffer most recently flipped (DISPLAY_AS_RT
@@ -6269,6 +6435,7 @@ void cellGcmTerminate(void)
 
     memset(s_display_buffers, 0, sizeof(s_display_buffers));
     memset(s_display_buffer_set, 0, sizeof(s_display_buffer_set));
+    s_display_buffer_mask = 0;
     memset(&s_config, 0, sizeof(s_config));
     memset(&s_control, 0, sizeof(s_control));
     memset(s_io_mappings, 0, sizeof(s_io_mappings));
@@ -6588,10 +6755,11 @@ void rsx_note_vram_upload(u32 dst_ea, u32 size)
  * the order a title loads and then draws its materials in. Returns 0 if none. */
 u32 rsx_find_vram_upload(u32 want)
 {
-    u32 n = s_upload_n < RSX_UPLOAD_LOG ? s_upload_n : RSX_UPLOAD_LOG;
-    u32 first = s_upload_n > RSX_UPLOAD_LOG ? s_upload_n - RSX_UPLOAD_LOG : 0;
+    const u32 total = s_upload_n;
+    const u32 n = total < RSX_UPLOAD_LOG ? total : RSX_UPLOAD_LOG;
+    const u32 first = total > RSX_UPLOAD_LOG ? total - RSX_UPLOAD_LOG : 0u;
     for (u32 i = 0; i < n; i++) {
-        u32 idx = (first + i) % RSX_UPLOAD_LOG;
+        const u32 idx = (first + i) & (RSX_UPLOAD_LOG - 1u);
         if (s_uploads[idx].size == want && !s_uploads[idx].claimed) {
             s_uploads[idx].claimed = 1;
             return s_uploads[idx].dst;

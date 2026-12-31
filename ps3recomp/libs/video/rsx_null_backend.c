@@ -377,6 +377,7 @@ typedef struct {
     u32* fb;                /* width * height, 0x00RRGGBB          */
     float* depth;           /* width * height, window z in [0,1]   */
     u32  width, height;
+    size_t pixel_count;     /* width * height, fixed at init           */
     size_t center_idx;      /* (height/2)*width + width/2, fixed at init */
     u32  clear_argb;        /* last NV4097_SET_COLOR_CLEAR_VALUE   */
     u32  last_present;      /* centre pixel of the last presented frame */
@@ -405,7 +406,8 @@ static void nullsw_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil
 {
     (void)ud; (void)stencil;                      /* no stencil buffer here */
     s_soft.clear_argb = color;
-    const size_t n = (size_t)s_soft.width * (size_t)s_soft.height;
+    if (!(flags & (0x01u | 0xF0u))) return;       /* no depth or colour bits */
+    const size_t n = s_soft.pixel_count;
     /* CLEAR_SURFACE bits: 0x01 depth, 0x02 stencil, 0xF0 the four colour
      * channels. rsx_commands.c decoded `depth` out of ZSTENCIL_CLEAR_VALUE's
      * top 24 bits, so it is already the [0,1] value to store. */
@@ -554,6 +556,16 @@ static inline u32 sample_tex_fast(const u8* tex, u32 tw, u32 th, u32 tp, float u
     return ((u32)px[0] << 16) | ((u32)px[1] << 8) | (u32)px[2];
 }
 
+/* Power-of-two fast path: both axes wrap with a single mask, and the caller
+ * has hoisted the size checks out of the pixel loop. */
+static inline u32 sample_tex_pot(const u8* tex, u32 tw, u32 th, u32 tp, float u, float v)
+{
+    const u32 sx = (u32)(long)(u * (float)tw) & (tw - 1u);
+    const u32 sy = (u32)(long)(v * (float)th) & (th - 1u);
+    const u8* px = tex + (size_t)sy * tp + (size_t)sx * 4u;
+    return ((u32)px[0] << 16) | ((u32)px[1] << 8) | (u32)px[2];
+}
+
 /* Bounding-box scan with incremental edge functions; fills when a pixel centre
  * is on the same side of all three edges, so winding does not matter. */
 static void fill_triangle(const float a[4], const float b[4], const float c[4],
@@ -630,42 +642,41 @@ static void fill_triangle(const float a[4], const float b[4], const float c[4],
      * covered pixel: the inner loop then has a plain float compare instead of
      * a switch, while every comparison keeps the exact C operator (and NaN
      * behaviour) the NV4097 GL enum decoding used (0x200 NEVER .. 0x207 ALWAYS,
-     * anything unrecognised ALWAYS). NEVER rejects every pixel up front. */
-    #define RASTER_DISPATCH(PASS_MACRO) do {                               \
-        if (!ztest) {                                                      \
-            PASS_MACRO(1);                                                 \
-        } else {                                                           \
-            switch (zfunc) {                                               \
-            case 0x0200u: return;                                          \
-            case 0x0201u: PASS_MACRO(z <  z_ptr_row[x]); break;            \
-            case 0x0202u: PASS_MACRO(z == z_ptr_row[x]); break;            \
-            case 0x0203u: PASS_MACRO(z <= z_ptr_row[x]); break;            \
-            case 0x0204u: PASS_MACRO(z >  z_ptr_row[x]); break;            \
-            case 0x0205u: PASS_MACRO(z != z_ptr_row[x]); break;            \
-            case 0x0206u: PASS_MACRO(z >= z_ptr_row[x]); break;            \
-            default:      PASS_MACRO(1);                   break;          \
-            }                                                              \
+     * anything unrecognised ALWAYS). NEVER rejects every pixel up front.
+     * ZT is a compile-time literal so a no-depth draw never advances z, and a
+     * textured power-of-two draw samples without the wrap branches. */
+    #define RASTER_DISPATCH(RUN) do {                                      \
+        if (!ztest) { RUN(1, 0); }                                         \
+        else switch (zfunc) {                                              \
+        case 0x0200u: return;                                              \
+        case 0x0201u: RUN(z <  z_ptr_row[x], 1); break;                    \
+        case 0x0202u: RUN(z == z_ptr_row[x], 1); break;                    \
+        case 0x0203u: RUN(z <= z_ptr_row[x], 1); break;                    \
+        case 0x0204u: RUN(z >  z_ptr_row[x], 1); break;                    \
+        case 0x0205u: RUN(z != z_ptr_row[x], 1); break;                    \
+        case 0x0206u: RUN(z >= z_ptr_row[x], 1); break;                    \
+        default:      RUN(1, 1);                 break;                    \
         }                                                                  \
     } while (0)
 
     if (!use_tex) {
-        #define RASTER_UNTEXT(COND) do {                                   \
+        #define RASTER_UNTEXT(COND, ZT) do {                               \
             for (long y = y0; y < y1; y++) {                               \
                 u32* const fb_row = fb + (size_t)y * width;                \
-                float* const z_ptr_row =                                   \
-                    ztest ? (depth_buf + (size_t)y * width) : NULL;        \
+                float* const z_ptr_row = (ZT)                              \
+                    ? (depth_buf + (size_t)y * width) : NULL;              \
                 float w0 = w0_row, w1 = w1_row, w2 = w2_row;               \
                 float z = z_row;                                           \
                 for (long x = x0; x < x1; x++) {                           \
                     if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && (COND)) {\
-                        if (zwrite) z_ptr_row[x] = z;                      \
+                        if ((ZT) && zwrite) z_ptr_row[x] = z;              \
                         fb_row[x] = rgb;                                   \
                     }                                                      \
                     w0 += dw0_dx; w1 += dw1_dx; w2 += dw2_dx;              \
-                    z += dz_dx;                                            \
+                    if (ZT) z += dz_dx;                                    \
                 }                                                          \
                 w0_row += dw0_dy; w1_row += dw1_dy; w2_row += dw2_dy;      \
-                z_row += dz_dy;                                            \
+                if (ZT) z_row += dz_dy;                                    \
             }                                                              \
         } while (0)
         RASTER_DISPATCH(RASTER_UNTEXT);
@@ -682,30 +693,52 @@ static void fill_triangle(const float a[4], const float b[4], const float c[4],
     float u_row = w1_row * u0s + w2_row * u1s + w0_row * u2s;
     float v_row = w1_row * v0s + w2_row * v1s + w0_row * v2s;
 
-    #define RASTER_TEXTURED(COND) do {                                     \
+    #define SAMPLE_ANY(uu, vv) sample_tex_fast(tex, tw, th, tp, (uu), (vv), pot_w, pot_h)
+    #define SAMPLE_POT(uu, vv) sample_tex_pot(tex, tw, th, tp, (uu), (vv))
+    #define RASTER_TEXTURED(COND, ZT, SAMPLE) do {                         \
         for (long y = y0; y < y1; y++) {                                   \
             u32* const fb_row = fb + (size_t)y * width;                    \
-            float* const z_ptr_row =                                       \
-                ztest ? (depth_buf + (size_t)y * width) : NULL;            \
+            float* const z_ptr_row = (ZT)                                  \
+                ? (depth_buf + (size_t)y * width) : NULL;                  \
             float w0 = w0_row, w1 = w1_row, w2 = w2_row;                   \
             float z = z_row, u = u_row, v = v_row;                         \
             for (long x = x0; x < x1; x++) {                               \
                 if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f && (COND)) {    \
-                    if (zwrite) z_ptr_row[x] = z;                          \
-                    fb_row[x] = sample_tex_fast(tex, tw, th, tp, u, v,     \
-                                                pot_w, pot_h);             \
+                    if ((ZT) && zwrite) z_ptr_row[x] = z;                  \
+                    fb_row[x] = SAMPLE(u, v);                              \
                 }                                                          \
                 w0 += dw0_dx; w1 += dw1_dx; w2 += dw2_dx;                  \
-                z += dz_dx;                                                \
+                if (ZT) z += dz_dx;                                        \
                 u += du_dx; v += dv_dx;                                    \
             }                                                              \
             w0_row += dw0_dy; w1_row += dw1_dy; w2_row += dw2_dy;          \
-            z_row += dz_dy;                                                \
+            if (ZT) z_row += dz_dy;                                        \
             u_row += du_dy; v_row += dv_dy;                                \
         }                                                                  \
     } while (0)
-    RASTER_DISPATCH(RASTER_TEXTURED);
+    #define RASTER_TEX_RUN(SAMPLE) do {                                    \
+        RASTER_DISPATCH_SAMPLE(RASTER_TEXTURED, SAMPLE);                   \
+    } while (0)
+    #define RASTER_DISPATCH_SAMPLE(RUN, SAMPLE) do {                       \
+        if (!ztest) { RUN(1, 0, SAMPLE); }                                 \
+        else switch (zfunc) {                                              \
+        case 0x0200u: return;                                              \
+        case 0x0201u: RUN(z <  z_ptr_row[x], 1, SAMPLE); break;            \
+        case 0x0202u: RUN(z == z_ptr_row[x], 1, SAMPLE); break;            \
+        case 0x0203u: RUN(z <= z_ptr_row[x], 1, SAMPLE); break;            \
+        case 0x0204u: RUN(z >  z_ptr_row[x], 1, SAMPLE); break;            \
+        case 0x0205u: RUN(z != z_ptr_row[x], 1, SAMPLE); break;            \
+        case 0x0206u: RUN(z >= z_ptr_row[x], 1, SAMPLE); break;            \
+        default:      RUN(1, 1, SAMPLE);                 break;            \
+        }                                                                  \
+    } while (0)
+    if (pot_w && pot_h) RASTER_TEX_RUN(SAMPLE_POT);
+    else                RASTER_TEX_RUN(SAMPLE_ANY);
+    #undef RASTER_TEX_RUN
+    #undef RASTER_DISPATCH_SAMPLE
     #undef RASTER_TEXTURED
+    #undef SAMPLE_POT
+    #undef SAMPLE_ANY
     #undef RASTER_DISPATCH
 }
 
@@ -853,6 +886,7 @@ int rsx_null_backend_init(u32 width, u32 height, const char* title)
     const char* dump_env = getenv("NULLSW_DUMP");
     s_soft.dump_every = dump_env ? atoi(dump_env) : 0;
     const size_t n = (size_t)s_soft.width * (size_t)s_soft.height;
+    s_soft.pixel_count = n;
     s_soft.center_idx = (size_t)(s_soft.height / 2u) * s_soft.width +
                         s_soft.width / 2u;
     s_soft.fb = (u32*)calloc(n, sizeof(u32));

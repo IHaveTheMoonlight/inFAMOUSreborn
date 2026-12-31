@@ -125,15 +125,28 @@ bool hlsl_to_spirv(const char* hlsl, EShLanguage lang, std::vector<unsigned int>
     return true;
 }
 
+/* spirv-cross owns one allocator per context. Keeping the context on the
+ * translating thread and releasing only its allocations after each shader
+ * reuses the arena rather than rebuilding a context for every translation. */
+struct SpvcContext {
+    spvc_context ctx = nullptr;
+    ~SpvcContext() { if (ctx) spvc_context_destroy(ctx); }
+};
+
 /* SPIR-V -> MSL into `out`. Returns false with the reason in `log`. */
 bool spirv_to_msl(const std::vector<unsigned int>& spirv, char* out, u32 out_size,
                   char* log, u32 log_size)
 {
-    spvc_context ctx = nullptr;
-    if (spvc_context_create(&ctx) != SPVC_SUCCESS || !ctx) {
-        put_log(log, log_size, "spvc_context_create failed", nullptr);
-        return false;
+    thread_local SpvcContext reuse;
+    if (!reuse.ctx) {
+        spvc_context fresh = nullptr;
+        if (spvc_context_create(&fresh) != SPVC_SUCCESS || !fresh) {
+            put_log(log, log_size, "spvc_context_create failed", nullptr);
+            return false;
+        }
+        reuse.ctx = fresh;
     }
+    spvc_context ctx = reuse.ctx;
     bool ok = false;
     spvc_parsed_ir ir = nullptr;
     spvc_compiler comp = nullptr;
@@ -176,8 +189,9 @@ bool spirv_to_msl(const std::vector<unsigned int>& spirv, char* out, u32 out_siz
     }
     ok = true;
 done:
-    /* The MSL string belongs to the context; it was copied out above. */
-    spvc_context_destroy(ctx);
+    /* The MSL string belongs to the context's arena; it was copied out above.
+     * Free the arena's allocations but keep the context for the next shader. */
+    spvc_context_release_allocations(ctx);
     return ok;
 }
 

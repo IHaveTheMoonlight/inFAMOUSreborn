@@ -1993,6 +1993,7 @@ typedef struct {
     /* Encoder state dedup for the pass. A new encoder resets every one of
      * these, so each pass binds its first draw's state and then skips repeats. */
     id<MTLRenderPipelineState> pso;
+    u32 pso_vs, pso_fs, pso_blend, pso_cmask; /* draw state behind ps->pso */
     id<MTLDepthStencilState> ds;
     int have_ds;
     MTLCullMode cull;
@@ -2001,8 +2002,10 @@ typedef struct {
     u32 stencil_ref;
     int have_stencil_ref;
     MTLViewport vp;
+    int have_vp;
     int have_scissor;
     MTLScissorRect scissor;
+    int vb_bound;
     int vb0_kind;                 /* 0 unset, 1 guest cbuf, 2 built-in mvp */
     u32 vb0_off;
     float vb0_mvp[16];
@@ -2063,11 +2066,14 @@ static id<MTLRenderCommandEncoder> begin_pass(id<MTLCommandBuffer> cb,
     if (!color) return nil;
 
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    const int clear_color = (clear->flags & MTL_CLEAR_COLOR) != 0;
+    const MTLClearColor clear_rgba =
+        clear_color ? clear_color_from_argb(clear->color) : MTLClearColorMake(0, 0, 0, 0);
     rp.colorAttachments[0].texture     = color;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    if (clear->flags & MTL_CLEAR_COLOR) {
+    if (clear_color) {
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rp.colorAttachments[0].clearColor = clear_color_from_argb(clear->color);
+        rp.colorAttachments[0].clearColor = clear_rgba;
     } else {
         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
     }
@@ -2083,9 +2089,9 @@ static id<MTLRenderCommandEncoder> begin_pass(id<MTLCommandBuffer> cb,
                    || [s_surf[ms].tex height] != [color height]) break;
         rp.colorAttachments[ps->nrt].texture     = s_surf[ms].tex;
         rp.colorAttachments[ps->nrt].storeAction = MTLStoreActionStore;
-        if (clear->flags & MTL_CLEAR_COLOR) {
+        if (clear_color) {
             rp.colorAttachments[ps->nrt].loadAction = MTLLoadActionClear;
-            rp.colorAttachments[ps->nrt].clearColor = clear_color_from_argb(clear->color);
+            rp.colorAttachments[ps->nrt].clearColor = clear_rgba;
         } else {
             rp.colorAttachments[ps->nrt].loadAction = MTLLoadActionLoad;
         }
@@ -2123,33 +2129,24 @@ static id<MTLRenderCommandEncoder> begin_pass(id<MTLCommandBuffer> cb,
     ps->have_cull = ps->have_winding = 0;
     ps->have_stencil_ref = 0;
     ps->stencil_ref = 0;
+    ps->have_vp = 0;
     ps->have_scissor = 0;
+    ps->vb_bound = 0;
     ps->vb0_kind = 0;
     ps->vb0_off = 0;
     ps->fbuf_valid = 0;
     ps->fbuf_off = 0;
 
-    if (ps->vb) [enc setVertexBuffer:ps->vb offset:0 atIndex:MTL_VB_INDEX];
-    /* Every fragment texture unit starts on the zero texture -- a guest
-     * program may sample a unit nothing was bound to, and Metal validation
-     * rejects a nil texture on use. Units are then rebound per draw only where
-     * the draw's slot differs. */
-    for (int u = 0; u < RSX_MAX_TEXTURES; u++) {
-        [enc setFragmentTexture:s_null_tex atIndex:(NSUInteger)u];
-        [enc setFragmentSamplerState:s_default_sampler atIndex:(NSUInteger)u];
-        ps->tex[u] = ps->samp[u] = -1;
-    }
-    /* The vertex stage's units get the same treatment, for the same reason. */
-    for (int u = 0; u < RSX_MAX_VERTEX_TEXTURES; u++) {
-        [enc setVertexTexture:s_null_tex atIndex:MTL_VTEX_INDEX(u)];
-        [enc setVertexSamplerState:s_default_sampler atIndex:MTL_VSAMP_INDEX(u)];
-        ps->vtex[u] = ps->vsamp[u] = -1;
-    }
-    /* The target's own size, which is not the window's once a title renders
-     * into a surface of its own. Each draw narrows it to the guest rect. */
-    MTLViewport vp = { 0.0, 0.0, ps->w, ps->h, 0.0, 1.0 };
-    [enc setViewport:vp];
-    ps->vp = vp;
+    /* Texture and sampler bindings are filled lazily by the first draw that
+     * needs them (the sentinel -2 differs from the real "zero texture" -1).
+     * That keeps a built-in or clear-only pass from issuing 40 bind calls for
+     * units nothing will sample, while a guest draw still binds every unit,
+     * including the zero texture a disabled unit may read. The vertex buffer
+     * and viewport are deferred the same way. */
+    for (int u = 0; u < RSX_MAX_TEXTURES; u++)
+        ps->tex[u] = ps->samp[u] = -2;
+    for (int u = 0; u < RSX_MAX_VERTEX_TEXTURES; u++)
+        ps->vtex[u] = ps->vsamp[u] = -2;
     return enc;
 }
 
@@ -2169,11 +2166,26 @@ static int scissor_same(const MTLScissorRect* a, const MTLScissorRect* b)
 static void encode_draw(id<MTLRenderCommandEncoder> enc, const MtlDraw* d,
                         MtlPassState* ps)
 {
-    id<MTLRenderPipelineState> pso = pso_for(d, ps->color_pf, ps->nrt);
-    if (!pso) return;
+    const u32 blend = blend_key(d);
+    id<MTLRenderPipelineState> pso;
+    if (ps->pso && ps->pso_vs == (u32)d->vs_idx && ps->pso_fs == (u32)d->fs_idx &&
+        ps->pso_blend == blend && ps->pso_cmask == d->color_mask) {
+        pso = ps->pso;              /* same pipeline as the previous draw */
+    } else {
+        pso = pso_for(d, ps->color_pf, ps->nrt);
+        if (!pso) return;
+        ps->pso_vs = (u32)d->vs_idx;
+        ps->pso_fs = (u32)d->fs_idx;
+        ps->pso_blend = blend;
+        ps->pso_cmask = d->color_mask;
+    }
     if (pso != ps->pso) {
         [enc setRenderPipelineState:pso];
         ps->pso = pso;
+    }
+    if (!ps->vb_bound) {
+        if (ps->vb) [enc setVertexBuffer:ps->vb offset:0 atIndex:MTL_VB_INDEX];
+        ps->vb_bound = 1;
     }
     if (!ps->have_cull || d->cull != ps->cull) {
         [enc setCullMode:d->cull];
@@ -2208,10 +2220,11 @@ static void encode_draw(id<MTLRenderCommandEncoder> enc, const MtlDraw* d,
         vp.originX = (double)d->rt.vp_x; vp.originY = (double)d->rt.vp_y;
         vp.width   = (double)d->rt.vp_w; vp.height  = (double)d->rt.vp_h;
     }
-    const int vp_changed = !viewport_same(&vp, &ps->vp);
+    const int vp_changed = !ps->have_vp || !viewport_same(&vp, &ps->vp);
     if (vp_changed) {
         [enc setViewport:vp];
         ps->vp = vp;
+        ps->have_vp = 1;
     }
     /* The scissor is derived from the viewport, so an unchanged viewport
      * whose scissor is already set needs neither the conversion nor the

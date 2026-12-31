@@ -16,13 +16,15 @@ pub const DEFAULT_SPURS_PCORE_WIDS: str = "6,10"
 pub const DEFAULT_SPURS_HOT_WIDS: str = "2,6,10"
 pub const DEFAULT_TEX_RWATCH: str = "1"
 
-pub fn build_perf_defaults(
-    spurs_pcore_wids: str,
-    spurs_hot_wids: str,
-    tex_rwatch_env: str,
-    rsx_icache_env: str,
-    spu_tsc_clock_env: str,
-) -> Vec<(str, str)> {
+pub struct PerfEnvInputs {
+    pub spurs_pcore_wids: str
+    pub spurs_hot_wids: str
+    pub tex_rwatch_env: str
+    pub rsx_icache_env: str
+    pub spu_tsc_clock_env: str
+}
+
+pub fn build_perf_defaults(inputs: PerfEnvInputs) -> Vec<(str, str)> {
     [
         // Production ship performance tuning aligned with installer/infamous.toml
         // (proven >60 FPS on Windows + Linux without core starvation or extra worker oversubscription).
@@ -94,7 +96,7 @@ pub fn build_perf_defaults(
         ("SPURS_SOLO_AB", "8,9"),
         ("SPURS_LANE_CHAIN", "1"),
         ("SPURS_LANE_CHAIN_US", "2000"),
-        ("SPURS_PCORE_WIDS", spurs_pcore_wids.clone()),
+        ("SPURS_PCORE_WIDS", inputs.spurs_pcore_wids.clone()),
         ("SPU_INTERP_FAST", "1"),
         ("SPU_WRCH_FAST", "1"),
         ("LANEPROF_SAMPLE", "8"),
@@ -110,7 +112,7 @@ pub fn build_perf_defaults(
         ("SPURS_STALL_HARD_MS", "10000"),
         ("SPU_LL_SLEEP_MS", "4"),
         ("TASKWAIT_W16_WID", "2"),
-        ("SPURS_HOT_WIDS", spurs_hot_wids.clone()),
+        ("SPURS_HOT_WIDS", inputs.spurs_hot_wids.clone()),
         ("SPURS_HOT_POLL_US", "40"),
         ("PAD_KBM", "1"),
         ("PAD_MOUSE_SENS", "6"),
@@ -184,33 +186,67 @@ pub fn build_perf_defaults(
         ("LANEPROF", "0"),
         ("LANECONC", "0"),
         ("RSX_RWATCH", "1"),
-        ("TEX_RWATCH", tex_rwatch_env.clone()),
-        ("RSX_ICACHE", rsx_icache_env.clone()),
-        ("SPU_TSC_CLOCK", spu_tsc_clock_env.clone()),
+        ("TEX_RWATCH", inputs.tex_rwatch_env.clone()),
+        ("RSX_ICACHE", inputs.rsx_icache_env.clone()),
+        ("SPU_TSC_CLOCK", inputs.spu_tsc_clock_env.clone()),
         ("PS3_TELEM", "0"),
         ("GPUPROF", "0"),
         ("PERF", "0"),
     ]
 }
 
+@overflow(wrap)
 priv fn ascii_lower_str(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let ch = s.byte(i)
-        if ch >= 65u8 && ch <= 90u8 {
-            b.push_byte(ch + 32u8)
-        } else {
-            b.push_byte(ch)
-        }
+    let raw: [u8] = s
+    let n = raw.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(raw, i))
+        let v1 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(raw, i + 32u64))
+        b.push_bytes(std.simd.u8x32.to_array(v0))
+        b.push_bytes(std.simd.u8x32.to_array(v1))
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(raw, i))
+        b.push_bytes(std.simd.u8x32.to_array(v))
+        i += 32u64
+    }
+    while i < n {
+        let ch = raw[i]
+        b.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+        i += 1u64
     }
     (try b.to_str()).ok() ?? s.clone()
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn str_has_byte(s: str, target: u8) -> bool {
-    for i in 0u64..s.len() {
-        if s.byte(i) == target {
-            return true
-        }
+    let raw: [u8] = s
+    let n = raw.len()
+    let tv = std.simd.u8x32.splat(target)
+    let tv16 = std.simd.u8x16.splat(target)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i) == tv)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i + 32u64) == tv)
+        if (m0 | m1) != 0u32 { return true }
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        if std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i) == tv) != 0u32 { return true }
+        i += 32u64
+    }
+    if i + 16u64 <= n {
+        if std.simd.boolx16.bitmask(std.simd.u8x16.load_slice(raw, i) == tv16) != 0u32 { return true }
+        i += 16u64
+    }
+    while i < n {
+        if raw[i] == target { return true }
+        i += 1u64
     }
     false
 }
@@ -556,10 +592,7 @@ priv fn resolve_windows_elf_arg(elf_path: str, exe_dir: str, self_dir: str) -> O
 }
 
 priv fn sync_text_file(path: str, content: str) needs { std.sys.Fs } {
-    let raw: [u8] = content
-    let v = Vec.with_capacity<u8>(raw.len())
-    for i in 0u64..raw.len() { v.push(raw[i]) }
-    let _ = try std.sys.Fs.write(path, v)
+    let _ = (try std.sys.Fs.write(path, std.bytes.of_str(content))).ok()
 }
 
 priv fn write_launch_error_log(dir_hint: str, self_dir: str, msg: str) needs { std.sys.Fs } {
@@ -578,7 +611,7 @@ pub fn launch_hybrid_game(
     settings: LauncherSettings,
     mod_cfg: BloodModuleConfig,
     timeout_sec: u64,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let win = ps3_core.is_windows()
     let self_dir = launcher_self_dir()
     let repo_dir = std.sys.Env.var("INFAMOUS_REPO_DIR") ?? (if win { "" } else { "/home/cammie/Documents/coding/inFAMOUSreborn" })
@@ -649,14 +682,12 @@ pub fn launch_hybrid_game(
     let exe_mods_ini = host_path_join(run_cwd, "blood_modules.ini", win)
     sync_text_file(exe_mods_ini, mods_ini)
 
-    let blood_cnt = mod_cfg.blood_count().to_u32()
-    let total_cnt = mod_cfg.modules.len().to_u32()
     let env_spec = mod_cfg.format_env_spec()
 
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let pfx_dir = std.sys.Env.var("INFAMOUS_PROTON_PREFIX") ?? "$home/.local/share/infamous-blood/pfx-00220"
     if !win {
-        let _ = try std.sys.Fs.make_dir_all(pfx_dir)
+        let _ = (try std.sys.Fs.make_dir_all(pfx_dir)).ok()
     }
 
     let (runner_prog, runner_args, is_proton) = find_proton_or_wine()
@@ -747,13 +778,13 @@ pub fn launch_hybrid_game(
     let rsx_icache_env = std.sys.Env.var("RSX_ICACHE") ?? "1"
     let spu_tsc_clock_env = std.sys.Env.var("SPU_TSC_CLOCK") ?? "1"
     let ps3_telem_env = std.sys.Env.var("PS3_TELEM") ?? "0"
-    let perf_defaults_raw = build_perf_defaults(
-        spurs_pcore_wids,
-        spurs_hot_wids,
-        tex_rwatch_env,
-        rsx_icache_env,
-        spu_tsc_clock_env,
-    )
+    let perf_defaults_raw = build_perf_defaults(PerfEnvInputs {
+        spurs_pcore_wids: spurs_pcore_wids.clone(),
+        spurs_hot_wids: spurs_hot_wids.clone(),
+        tex_rwatch_env: tex_rwatch_env.clone(),
+        rsx_icache_env: rsx_icache_env.clone(),
+        spu_tsc_clock_env: spu_tsc_clock_env.clone(),
+    })
     // On Windows with installer/launch.txt, honor launch.txt's proven env defaults first
     // (preserving SPURS_PCORE_WIDS, RES_SCALE, audio, KBM, etc.) and fill any missing keys.
     let perf_defaults: Vec<(str, str)> = Vec.with_capacity<(str, str)>(launch_txt_env.len() + perf_defaults_raw.len())
@@ -852,7 +883,7 @@ pub fn launch_hybrid_game(
             timeout_ns: 5_000_000_000u64,
             raw_win_args: .None,
         }
-        let _ = try std.sys.Process.run_status(ws_cmd)
+        let _ = (try std.sys.Process.run_status(ws_cmd)).ok()
     }
 
     write_stdout("[inFAMOUS] Session finished (exit=$exit_code) | In-Process Native DLL active\n")

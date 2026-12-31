@@ -187,28 +187,44 @@ pub fn lfont_char_advance(style: u32, ch: u8) -> i32 {
     ((m >> 24u32) & 63u32).to_i32()
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
-pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
-    let raw: [u8] = text
+priv fn lfont_measure_meta(meta: [u32], raw: [u8], tracking: i32) -> i32 {
     let n = raw.len()
-    if n == 0u64 { return 0i32 }
     let w = 0i32
     let i: u64 = 0u64
     while i < n {
-        w = w + lfont_char_advance(style, raw[i])
+        let ch = raw[i]
+        let gi: u64 = if ch >= 32u8 && ch <= 126u8 { (ch - 32u8).to_u64() } else { 0u64 }
+        let m = meta[gi * 2u64 + 1u64]
+        w = w + ((m >> 24u32) & 63u32).to_i32()
         if i + 1u64 < n { w = w + tracking }
         i += 1u64
     }
     w
 }
 
+@budget(max_heap_allocs: 0)
+pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
+    let raw: [u8] = text
+    if raw.len() == 0u64 { return 0i32 }
+    if style == 0u32 { return lfont_measure_meta(LFONT_META_0, raw, tracking) }
+    if style == 1u32 { return lfont_measure_meta(LFONT_META_1, raw, tracking) }
+    if style == 2u32 { return lfont_measure_meta(LFONT_META_2, raw, tracking) }
+    if style == 3u32 { return lfont_measure_meta(LFONT_META_3, raw, tracking) }
+    if style == 4u32 { return lfont_measure_meta(LFONT_META_4, raw, tracking) }
+    lfont_measure_meta(LFONT_META_5, raw, tracking)
+}
+
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lfont_div255_round(x: u32) -> u32 {
     (x + 1u32 + (x >> 8u32)) >> 8u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 fn lfont_blend_idx(mut fb: ps3_rsx_backend.SoftwareFramebuffer, idx: u64, r: u32, g: u32, b: u32, a: u32) {
     if a == 0u32 { return }
     if a >= 255u32 {
@@ -244,6 +260,19 @@ fn lfont_draw_pass(
     let cg = (argb >> 8u32) & 0xFFu32
     let cb = argb & 0xFFu32
     let pix = lfont_pix_str(style)
+    let meta: [u32] = if style == 0u32 {
+        LFONT_META_0
+    } else if style == 1u32 {
+        LFONT_META_1
+    } else if style == 2u32 {
+        LFONT_META_2
+    } else if style == 3u32 {
+        LFONT_META_3
+    } else if style == 4u32 {
+        LFONT_META_4
+    } else {
+        LFONT_META_5
+    }
     let pix_raw: [u8] = pix
     let text_raw: [u8] = text
     let fb_w = fb.width.to_u64()
@@ -262,7 +291,9 @@ fn lfont_draw_pass(
     while i < n {
         let ch = text_raw[i]
         let gi: u64 = if ch >= 32u8 && ch <= 126u8 { (ch - 32u8).to_u64() } else { 0u64 }
-        let (off, m) = lfont_meta_pair(style, gi)
+        let midx = gi * 2u64
+        let off = meta[midx]
+        let m = meta[midx + 1u64]
         let gw = (m & 63u32).to_i32()
         let gh = ((m >> 6u32) & 63u32).to_i32()
         let xoff = ((m >> 12u32) & 63u32).to_i32() - 32i32

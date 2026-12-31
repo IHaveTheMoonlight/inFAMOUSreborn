@@ -50,11 +50,13 @@ pub struct ProgressBarState {
     pub message: str
 }
 
+@budget(max_heap_allocs: 0)
 pub fn msg_offers_to_abort(msg: str) -> bool {
     if msg.len() == 0u64 { return false }
     str_contains_ci(msg, "cancel") || str_contains_ci(msg, "quit") || str_contains_ci(msg, "abort")
 }
 
+@budget(max_heap_allocs: 0)
 pub fn msg_offers_save_before_load(msg: str) -> bool {
     if msg.len() == 0u64 { return false }
     str_contains_ci(msg, "save before loading")
@@ -417,14 +419,11 @@ pub struct SysInterruptRuntime {
 }
 
 pub fn SysInterruptRuntime.new() -> SysInterruptRuntime {
-    let tags = Vec.with_capacity<InterruptTag>(SYS_INTERRUPT_TAG_MAX)
-    let threads = Vec.with_capacity<InterruptThread>(SYS_INTERRUPT_THREAD_MAX)
-    for _i in 0u64..SYS_INTERRUPT_TAG_MAX {
-        tags.push(InterruptTag { in_use: false, class_id: 0u32 })
-    }
-    for _i in 0u64..SYS_INTERRUPT_THREAD_MAX {
-        threads.push(InterruptThread { in_use: false, tag: 0u32, intr_thread: 0u64, arg: 0u64 })
-    }
+    let tags = Vec.filled<InterruptTag>(SYS_INTERRUPT_TAG_MAX, InterruptTag { in_use: false, class_id: 0u32 })
+    let threads = Vec.filled<InterruptThread>(
+        SYS_INTERRUPT_THREAD_MAX,
+        InterruptThread { in_use: false, tag: 0u32, intr_thread: 0u64, arg: 0u64 },
+    )
     SysInterruptRuntime { tags, threads }
 }
 

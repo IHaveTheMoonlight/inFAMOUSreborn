@@ -271,7 +271,7 @@ priv fn cmd_install_desktop(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.F
     }
 }
 
-priv fn cmd_launcher(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Sdl3 } {
+priv fn cmd_launcher(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Sdl3 } {
     let elf_path: str = ""
     let auto_play_frames: u64 = 0u64
     let max_game_frames: u64 = 0u64
@@ -352,7 +352,7 @@ priv fn cmd_modules() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let timeout_sec: u64 = 0u64
     let fps_cap_override: i32 = -1i32
     let mute_override = false

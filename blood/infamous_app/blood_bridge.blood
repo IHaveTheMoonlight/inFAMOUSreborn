@@ -99,6 +99,7 @@ priv fn str_to_vec_u8(s: str) -> Vec<u8> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mix64(x: u64) -> u64 {
     let z = (x ^ (x >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
     let z = (z ^ (z >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
@@ -107,6 +108,7 @@ priv fn mix64(x: u64) -> u64 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hash_shader_ucode(data: [u8]) -> u64 {
     let n = data.len()
     let i: u64 = 0u64
@@ -172,6 +174,7 @@ priv fn hash_shader_ucode(data: [u8]) -> u64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn shader_cache_key_h(op: u32, arg0: u32, arg1: u32, payload_hash: u64) -> u64 {
     payload_hash ^ (op.to_u64() << 56u64) ^ (arg0.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64)) ^ (arg1.to_u64().wrapping_mul(0x517CC1B727220A95u64))
 }
@@ -208,6 +211,7 @@ priv fn write_frame_hdr16(mut frame_out: std.bytes.Bytes, status: i32, out0: u32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn l1_shader_idx(ckey: u64) -> u64 {
     (ckey ^ (ckey >> 16u64)) & 63u64
 }
@@ -419,6 +423,7 @@ priv const VP_VEC_USE_LUT: [u8; 32] = [
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_analyze_inputs_fast(ucode: [u8]) -> (i32, u32, u32) {
     // VP_VEC_USE_LUT encodes ps3_rsx_shaders.vp_vec_source_use:
     //   bits 0..2 = s0/s1/s2 used, bit 3 = unsupported/inexact opcode.
@@ -651,6 +656,7 @@ priv fn dispatch_into_vp_miss(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_texture_mask_fast(ucode: [u8]) -> u32 {
     let mask: u32 = 0u32
     let off: u64 = 0u64

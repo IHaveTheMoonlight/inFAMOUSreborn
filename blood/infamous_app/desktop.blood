@@ -25,7 +25,14 @@ pub fn infamous_icon_svg() -> str {
     (try b.to_str()).ok() ?? ""
 }
 
-pub fn render_desktop_entry(repo_dir: str, bin_path: str, elf_path: str, icon_path: str) -> str {
+pub struct DesktopPaths {
+    pub repo_dir: str
+    pub bin_path: str
+    pub elf_path: str
+    pub icon_path: str
+}
+
+pub fn render_desktop_entry(paths: DesktopPaths) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("[Desktop Entry]\n")
     b.push_str("Version=1.0\n")
@@ -34,15 +41,15 @@ pub fn render_desktop_entry(repo_dir: str, bin_path: str, elf_path: str, icon_pa
     b.push_str("GenericName=inFAMOUS PC\n")
     b.push_str("Comment=inFAMOUS (BCES00220) PC Port\n")
     b.push_str("Exec=\"")
-    b.push_str(bin_path)
+    b.push_str(paths.bin_path)
     b.push_str("\" launcher --elf \"")
-    b.push_str(elf_path)
+    b.push_str(paths.elf_path)
     b.push_str("\"\n")
     b.push_str("Path=")
-    b.push_str(repo_dir)
+    b.push_str(paths.repo_dir)
     b.push_str("\n")
     b.push_str("Icon=")
-    b.push_str(icon_path)
+    b.push_str(paths.icon_path)
     b.push_str("\n")
     b.push_str("Terminal=false\n")
     b.push_str("Categories=Game;ActionGame;\n")
@@ -53,37 +60,34 @@ pub fn render_desktop_entry(repo_dir: str, bin_path: str, elf_path: str, icon_pa
     b.push_str("[Desktop Action DirectPlay]\n")
     b.push_str("Name=Play inFamous Directly (Skip Launcher)\n")
     b.push_str("Exec=\"")
-    b.push_str(bin_path)
+    b.push_str(paths.bin_path)
     b.push_str("\" play\n\n")
     b.push_str("[Desktop Action Bench]\n")
     b.push_str("Name=Run Headless Performance Benchmark (No Game Boot)\n")
     b.push_str("Exec=konsole --hold -e \"")
-    b.push_str(bin_path)
+    b.push_str(paths.bin_path)
     b.push_str("\" bench\n\n")
     b.push_str("[Desktop Action UncappedFPS]\n")
     b.push_str("Name=Play inFamous (Unlimited FPS)\n")
     b.push_str("Exec=\"")
-    b.push_str(bin_path)
+    b.push_str(paths.bin_path)
     b.push_str("\" play --unlimited\n\n")
     b.push_str("[Desktop Action Selftest]\n")
     b.push_str("Name=Run Full 25-Package Selftest (Terminal)\n")
     b.push_str("Exec=konsole --hold -e \"")
-    b.push_str(bin_path)
+    b.push_str(paths.bin_path)
     b.push_str("\" selftest\n\n")
     b.push_str("[Desktop Action Doctor]\n")
     b.push_str("Name=Check Compatibility Toolchain (Terminal)\n")
     b.push_str("Exec=konsole --hold -e \"")
-    b.push_str(bin_path)
+    b.push_str(paths.bin_path)
     b.push_str("\" doctor\n")
     (try b.to_str()).ok() ?? ""
 }
 
 priv fn write_text_file(path: str, content: str) -> bool needs { std.sys.Fs } {
-    let raw: [u8] = content
-    let vec = Vec.with_capacity<u8>(raw.len())
-    for i in 0u64..raw.len() { vec.push(raw[i]) }
     try {
-        std.sys.Fs.write(path, vec)?
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -110,7 +114,12 @@ pub fn install_start_menu_entry(repo_dir: str) -> Result<str, str> needs { std.s
     let bin_path = "$repo_dir/infamous-blood"
     let elf_path = "$repo_dir/Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf"
     let desktop_path = "$apps_dir/infamous-blood.desktop"
-    let desktop = render_desktop_entry(repo_dir, bin_path, elf_path, icon_path)
+    let desktop = render_desktop_entry(DesktopPaths {
+        repo_dir: repo_dir.clone(),
+        bin_path: bin_path.clone(),
+        elf_path: elf_path.clone(),
+        icon_path: icon_path.clone(),
+    })
     if !write_text_file(desktop_path, desktop) {
         return .Err("failed to write $desktop_path")
     }

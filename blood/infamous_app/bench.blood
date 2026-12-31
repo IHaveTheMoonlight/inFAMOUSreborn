@@ -228,6 +228,7 @@ priv fn smoke_f32_close(a: f32, b: f32, eps: f32) -> bool {
     d <= eps
 }
 
+@derive(Copy)
 priv struct SmokeTally {
     checks: u64
     failures: u64
@@ -243,6 +244,7 @@ priv fn SmokeTally.check(mut t: SmokeTally, cond: bool) -> bool {
     cond
 }
 
+@derive(Copy)
 pub struct BenchSmokeResult {
     pub bridge_checks: u64
     pub bridge_failures: u64
@@ -1003,7 +1005,7 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
                         let a0 = std.perf.heap_allocs()
                         let t0 = std.perf.now_ns()
                         for _k in 0u64..iters {
-                            let _ = try std.sys.Net.send(cfd, req.view_of())
+                            let _ = (try std.sys.Net.send(cfd, req.view_of())).ok()
                             rhdr.clear()
                             while rhdr.len() < 16u64 {
                                 let rem = 16u64 - rhdr.len()

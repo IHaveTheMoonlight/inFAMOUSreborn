@@ -14,7 +14,12 @@ test "desktop entry and SVG icon generation" {
     let svg = infamous_icon_svg()
     assert svg.contains("<svg")
     assert svg.contains("</svg>")
-    let entry = render_desktop_entry("/repo", "/repo/infamous-blood", "/repo/EBOOT.elf", "/icons/infamous-blood.svg")
+    let entry = render_desktop_entry(DesktopPaths {
+        repo_dir: "/repo",
+        bin_path: "/repo/infamous-blood",
+        elf_path: "/repo/EBOOT.elf",
+        icon_path: "/icons/infamous-blood.svg",
+    })
     assert entry.contains("Name=inFAMOUS")
     assert entry.contains("launcher --elf")
     assert entry.contains("Actions=DirectPlay;Bench;UncappedFPS;Selftest;Doctor;")
@@ -162,18 +167,24 @@ test "hybrid_runner Wave 30 SPURS and TEX_RWATCH defaults" {
     assert DEFAULT_SPURS_HOT_WIDS == "2,6,10"
     assert DEFAULT_TEX_RWATCH == "1"
 
-    let defaults = build_perf_defaults(
-        DEFAULT_SPURS_PCORE_WIDS,
-        DEFAULT_SPURS_HOT_WIDS,
-        DEFAULT_TEX_RWATCH,
-        "1",
-        "1",
-    )
+    let defaults = build_perf_defaults(PerfEnvInputs {
+        spurs_pcore_wids: DEFAULT_SPURS_PCORE_WIDS,
+        spurs_hot_wids: DEFAULT_SPURS_HOT_WIDS,
+        tex_rwatch_env: DEFAULT_TEX_RWATCH,
+        rsx_icache_env: "1",
+        spu_tsc_clock_env: "1",
+    })
     assert find_env_pair(defaults.view_of(), "SPURS_PCORE_WIDS") == "6,10"
     assert find_env_pair(defaults.view_of(), "SPURS_HOT_WIDS") == "2,6,10"
     assert find_env_pair(defaults.view_of(), "TEX_RWATCH") == "1"
 
-    let custom = build_perf_defaults("1,6", "2,6,9", "0", "0", "0")
+    let custom = build_perf_defaults(PerfEnvInputs {
+        spurs_pcore_wids: "1,6",
+        spurs_hot_wids: "2,6,9",
+        tex_rwatch_env: "0",
+        rsx_icache_env: "0",
+        spu_tsc_clock_env: "0",
+    })
     assert find_env_pair(custom.view_of(), "SPURS_PCORE_WIDS") == "1,6"
     assert find_env_pair(custom.view_of(), "SPURS_HOT_WIDS") == "2,6,9"
     assert find_env_pair(custom.view_of(), "TEX_RWATCH") == "0"

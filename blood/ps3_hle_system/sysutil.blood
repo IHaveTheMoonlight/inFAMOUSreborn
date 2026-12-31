@@ -171,10 +171,10 @@ pub struct CellSysutilRuntime {
 }
 
 pub fn CellSysutilRuntime.new() -> CellSysutilRuntime {
-    let slots = Vec.with_capacity<SysutilCallbackSlot>(CELL_SYSUTIL_MAX_CALLBACKS)
-    for _i in 0u64..CELL_SYSUTIL_MAX_CALLBACKS {
-        slots.push(SysutilCallbackSlot { guest_opd: 0u32, userdata: 0u32, registered: false })
-    }
+    let slots = Vec.filled<SysutilCallbackSlot>(
+        CELL_SYSUTIL_MAX_CALLBACKS,
+        SysutilCallbackSlot { guest_opd: 0u32, userdata: 0u32, registered: false },
+    )
     let events = Vec.with_capacity<SysutilEvent>(SYSUTIL_EVENT_QUEUE_SIZE)
     let completions = Vec.with_capacity<GuestCompletion>(8u64)
     CellSysutilRuntime {

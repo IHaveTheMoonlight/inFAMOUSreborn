@@ -806,11 +806,13 @@ priv fn ui_clear_progress(mut ui: InfamousUi) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lc_div255_round(x: u32) -> u32 {
     (x + 1u32 + (x >> 8u32)) >> 8u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 fn lc_blend_px_idx(mut fb: ps3_rsx_backend.SoftwareFramebuffer, idx: u64, argb: u32) {
     let a = (argb >> 24u32) & 0xFFu32
     if a == 0u32 { return }
@@ -835,12 +837,14 @@ fn lc_blend_px_idx(mut fb: ps3_rsx_backend.SoftwareFramebuffer, idx: u64, argb: 
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 fn lc_blend_px(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, argb: u32) {
     if x < 0i32 || y < 0i32 || x >= fb.width.to_i32() || y >= fb.height.to_i32() { return }
     lc_blend_px_idx(mut fb, (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64, argb)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 fn lc_lerp_argb(c0: u32, c1: u32, num: i32, den: i32) -> u32 {
     if den <= 0i32 { return c0 }
     let t = std.num.clamp(num, 0i32, den).to_u32()
@@ -855,6 +859,7 @@ fn lc_lerp_argb(c0: u32, c1: u32, num: i32, den: i32) -> u32 {
 
 // Smooth 0..100 triangular pulse used for subtle electric border breathing
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn lc_pulse_amount(tick: u64) -> i32 {
     let t = (tick % 120u64).to_i32()
     let tri = if t < 60i32 { t } else { 120i32 - t }
@@ -862,6 +867,7 @@ priv fn lc_pulse_amount(tick: u64) -> i32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 fn lc_fill_span_opaque(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i32, y: i32, argb: u32) {
     let r = ((argb >> 16u32) & 0xFFu32).to_u8()
     let g = ((argb >> 8u32) & 0xFFu32).to_u8()
@@ -876,6 +882,11 @@ fn lc_fill_span_opaque(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1:
         r, g, b, 255u8, r, g, b, 255u8,
     ])
     let i: u64 = 0u64
+    while i + 64u64 <= nbytes {
+        std.simd.u8x32.store(pat, mut dst, start + i)
+        std.simd.u8x32.store(pat, mut dst, start + i + 32u64)
+        i += 64u64
+    }
     while i + 32u64 <= nbytes {
         std.simd.u8x32.store(pat, mut dst, start + i)
         i += 32u64
@@ -893,6 +904,7 @@ fn lc_fill_span_opaque(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1:
 // group and performs the exact /255 rounding with SWAR 16-bit lanes.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 fn lc_blend_span_semi(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     x0: i32,
@@ -917,6 +929,21 @@ fn lc_blend_span_semi(
     let base = (y.to_u64() * fb.width.to_u64() + x0.to_u64()) * 4u64
     let nbytes = (x1 - x0).to_u64() * 4u64
     let i: u64 = 0u64
+    while i + 64u64 <= nbytes {
+        let dv0 = std.simd.u32x8.load(dst, base + i)
+        let ev_t0 = (src8 & mask_ev) * a8 + (dv0 & mask_ev) * inv8 + r127
+        let ev_q0 = ((ev_t0 + ones + ((ev_t0 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t0 = ((src8 >> 8u32) & mask_ev) * a8 + ((dv0 >> 8u32) & mask_ev) * inv8 + r127
+        let od_q0 = ((od_t0 + ones + ((od_t0 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q0 | (od_q0 << 8u32) | alpha_ff, mut dst, base + i)
+        let dv1 = std.simd.u32x8.load(dst, base + i + 32u64)
+        let ev_t1 = (src8 & mask_ev) * a8 + (dv1 & mask_ev) * inv8 + r127
+        let ev_q1 = ((ev_t1 + ones + ((ev_t1 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t1 = ((src8 >> 8u32) & mask_ev) * a8 + ((dv1 >> 8u32) & mask_ev) * inv8 + r127
+        let od_q1 = ((od_t1 + ones + ((od_t1 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q1 | (od_q1 << 8u32) | alpha_ff, mut dst, base + i + 32u64)
+        i += 64u64
+    }
     while i + 32u64 <= nbytes {
         let dv = std.simd.u32x8.load(dst, base + i)
         let ev_t = (src8 & mask_ev) * a8 + (dv & mask_ev) * inv8 + r127
@@ -940,6 +967,7 @@ fn lc_blend_span_semi(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 fn lc_fill_span(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i32, y: i32, argb: u32) {
     let a = (argb >> 24u32) & 0xFFu32
     if a == 0u32 { return }
@@ -950,7 +978,8 @@ fn lc_fill_span(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i32, y
     lc_blend_span_semi(mut fb, x0, x1, y, argb)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 fn lc_fill_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, argb: u32) {
     if w <= 0i32 || h <= 0i32 { return }
     let a = (argb >> 24u32) & 0xFFu32
@@ -975,6 +1004,7 @@ fn lc_fill_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: 
     }
 }
 
+@budget(max_heap_allocs: 0)
 fn lc_fill_grad_v(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, top: u32, bot: u32) {
     if w <= 0i32 || h <= 0i32 { return }
     let x0 = std.num.max(0i32, x)
@@ -989,6 +1019,7 @@ fn lc_fill_grad_v(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w
     }
 }
 
+@budget(max_heap_allocs: 0)
 fn lc_fill_grad_h(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, left: u32, right: u32) {
     if w <= 0i32 || h <= 0i32 { return }
     let x0 = std.num.max(0i32, x)
@@ -1016,6 +1047,7 @@ fn lc_fill_grad_h(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w
     }
 }
 
+@budget(max_heap_allocs: 0)
 fn lc_stroke_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, argb: u32) {
     if w <= 0i32 || h <= 0i32 { return }
     lc_fill_rect(mut fb, x, y, w, 1i32, argb)
@@ -1024,6 +1056,7 @@ fn lc_stroke_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w
     lc_fill_rect(mut fb, x + w - 1i32, y + 1i32, 1i32, h - 2i32, argb)
 }
 
+@budget(max_heap_allocs: 0)
 fn lc_diamond(mut fb: ps3_rsx_backend.SoftwareFramebuffer, cx: i32, cy: i32, rad: i32, argb: u32) {
     for dy in (0i32 - rad)..=rad {
         let span = rad - (if dy < 0i32 { 0i32 - dy } else { dy })
@@ -1546,6 +1579,17 @@ fn lc_draw_backdrop(mut fb: ps3_rsx_backend.SoftwareFramebuffer, lay: LauncherLa
         let src = assets.backdrop.view_of()
         let dst = fb.color.items.slice_mut(0u64, n)
         let i: u64 = 0u64
+        while i + 128u64 <= n {
+            let v0 = std.simd.u8x32.load(src, i)
+            let v1 = std.simd.u8x32.load(src, i + 32u64)
+            let v2 = std.simd.u8x32.load(src, i + 64u64)
+            let v3 = std.simd.u8x32.load(src, i + 96u64)
+            std.simd.u8x32.store(v0, mut dst, i)
+            std.simd.u8x32.store(v1, mut dst, i + 32u64)
+            std.simd.u8x32.store(v2, mut dst, i + 64u64)
+            std.simd.u8x32.store(v3, mut dst, i + 96u64)
+            i += 128u64
+        }
         while i + 64u64 <= n {
             let v0 = std.simd.u8x32.load(src, i)
             let v1 = std.simd.u8x32.load(src, i + 32u64)

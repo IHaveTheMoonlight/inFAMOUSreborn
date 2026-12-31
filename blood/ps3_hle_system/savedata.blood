@@ -228,10 +228,17 @@ priv fn scratch_alloc(mut rt: CellSaveDataRuntime, mut vm: ps3_vm.GuestVm, size:
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sd_slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
     let n = a.len()
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i) != std.simd.u8x32.load_slice(b, i))
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 32u64) != std.simd.u8x32.load_slice(b, i + 32u64))
+        if (m0 | m1) != 0u32 { return false }
+        i = i + 64u64
+    }
     while i + 32u64 <= n {
         let av = std.simd.u8x32.load_slice(a, i)
         let bv = std.simd.u8x32.load_slice(b, i)
@@ -253,6 +260,7 @@ priv fn sd_slice_eq(a: [u8], b: [u8]) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
     let lf_v = std.simd.u8x32.splat(10u8)
     let cr_v = std.simd.u8x32.splat(13u8)
@@ -260,6 +268,19 @@ priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
     let cr16 = std.simd.u8x16.splat(13u8)
     let n = data.len()
     let i = start
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(data, i)
+        let m0 = std.simd.boolx32.bitmask(v0 == lf_v) | std.simd.boolx32.bitmask(v0 == cr_v)
+        if m0 != 0u32 {
+            return i + std.u32.trailing_zeros(m0).to_u64()
+        }
+        let v1 = std.simd.u8x32.load_slice(data, i + 32u64)
+        let m1 = std.simd.boolx32.bitmask(v1 == lf_v) | std.simd.boolx32.bitmask(v1 == cr_v)
+        if m1 != 0u32 {
+            return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        i = i + 64u64
+    }
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load_slice(data, i)
         let mask = std.simd.boolx32.bitmask(v == lf_v) | std.simd.boolx32.bitmask(v == cr_v)
@@ -285,6 +306,7 @@ priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sd_line_has_prefix(data: [u8], start: u64, end: u64, prefix: [u8]) -> bool {
     if end - start < prefix.len() { return false }
     sd_slice_eq(data[start..start + prefix.len()], prefix)
@@ -292,6 +314,7 @@ priv fn sd_line_has_prefix(data: [u8], start: u64, end: u64, prefix: [u8]) -> bo
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sd_has_line(b: [u8], name: [u8]) -> bool {
     let start: u64 = 0u64
     while true {

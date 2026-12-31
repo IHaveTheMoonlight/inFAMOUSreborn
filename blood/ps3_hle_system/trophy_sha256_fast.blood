@@ -55,56 +55,143 @@ priv fn trp_sha256_compress(
     let i: u64 = 16u64
     while i < 64u64 {
         let x15 = w[i - 15u64]
-        let s0 = std.u32.rotate_right(x15, 7u32)
-            ^ std.u32.rotate_right(x15, 18u32)
-            ^ (x15 >> 3u32)
+        let s0a = std.u32.rotate_right(x15, 7u32) ^ std.u32.rotate_right(x15, 18u32) ^ (x15 >> 3u32)
         let x2 = w[i - 2u64]
-        let s1 = std.u32.rotate_right(x2, 17u32)
-            ^ std.u32.rotate_right(x2, 19u32)
-            ^ (x2 >> 10u32)
-        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
-        i += 1u64
+        let s1a = std.u32.rotate_right(x2, 17u32) ^ std.u32.rotate_right(x2, 19u32) ^ (x2 >> 10u32)
+        w[i] = w[i - 16u64] + s0a + w[i - 7u64] + s1a
+
+        let x15b = w[i - 14u64]
+        let s0b = std.u32.rotate_right(x15b, 7u32) ^ std.u32.rotate_right(x15b, 18u32) ^ (x15b >> 3u32)
+        let x2b = w[i - 1u64]
+        let s1b = std.u32.rotate_right(x2b, 17u32) ^ std.u32.rotate_right(x2b, 19u32) ^ (x2b >> 10u32)
+        w[i + 1u64] = w[i - 15u64] + s0b + w[i - 6u64] + s1b
+
+        let x15c = w[i - 13u64]
+        let s0c = std.u32.rotate_right(x15c, 7u32) ^ std.u32.rotate_right(x15c, 18u32) ^ (x15c >> 3u32)
+        let x2c = w[i]
+        let s1c = std.u32.rotate_right(x2c, 17u32) ^ std.u32.rotate_right(x2c, 19u32) ^ (x2c >> 10u32)
+        w[i + 2u64] = w[i - 14u64] + s0c + w[i - 5u64] + s1c
+
+        let x15d = w[i - 12u64]
+        let s0d = std.u32.rotate_right(x15d, 7u32) ^ std.u32.rotate_right(x15d, 18u32) ^ (x15d >> 3u32)
+        let x2d = w[i + 1u64]
+        let s1d = std.u32.rotate_right(x2d, 17u32) ^ std.u32.rotate_right(x2d, 19u32) ^ (x2d >> 10u32)
+        w[i + 3u64] = w[i - 13u64] + s0d + w[i - 4u64] + s1d
+        i += 4u64
     }
 
-    let a = h[0]
-    let bv = h[1]
-    let c = h[2]
-    let d = h[3]
-    let e = h[4]
-    let f = h[5]
-    let g = h[6]
-    let hh = h[7]
-    let r: u64 = 0u64
-    while r < 64u64 {
-        let s1 = std.u32.rotate_right(e, 6u32)
-            ^ std.u32.rotate_right(e, 11u32)
-            ^ std.u32.rotate_right(e, 25u32)
-        let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
-        let t1 = hh + s1 + ch + TRP_SHA256_K[r] + w[r]
-        let s0 = std.u32.rotate_right(a, 2u32)
-            ^ std.u32.rotate_right(a, 13u32)
-            ^ std.u32.rotate_right(a, 22u32)
-        let maj = (a & bv) ^ (a & c) ^ (bv & c)
-        let t2 = s0 + maj
-        hh = g
-        g = f
-        f = e
-        e = d + t1
-        d = c
-        c = bv
-        bv = a
-        a = t1 + t2
-        r += 1u64
+    // Eight rounds per block with register-name rotation: no per-round
+    // state-shuffle copies, and the 8-round block restores the initial map.
+    let v0 = h[0]
+    let v1 = h[1]
+    let v2 = h[2]
+    let v3 = h[3]
+    let v4 = h[4]
+    let v5 = h[5]
+    let v6 = h[6]
+    let v7 = h[7]
+    let blk: u64 = 0u64
+    while blk < 8u64 {
+        let kb = blk * 8u64
+        // round 0: a=v0 b=v1 c=v2 d=v3 e=v4 f=v5 g=v6 h=v7
+        let e0 = v4
+        let t1_0 = v7
+            + (std.u32.rotate_right(e0, 6u32) ^ std.u32.rotate_right(e0, 11u32) ^ std.u32.rotate_right(e0, 25u32))
+            + ((e0 & v5) ^ ((e0 ^ 0xFFFFFFFFu32) & v6))
+            + TRP_SHA256_K[kb] + w[kb]
+        let a0 = v0
+        let t2_0 = (std.u32.rotate_right(a0, 2u32) ^ std.u32.rotate_right(a0, 13u32) ^ std.u32.rotate_right(a0, 22u32))
+            + ((a0 & v1) ^ (a0 & v2) ^ (v1 & v2))
+        v7 = t1_0 + t2_0
+        v3 = v3 + t1_0
+        // round 1: a=v7 b=v0 c=v1 d=v2 e=v3 f=v4 g=v5 h=v6
+        let e1 = v3
+        let t1_1 = v6
+            + (std.u32.rotate_right(e1, 6u32) ^ std.u32.rotate_right(e1, 11u32) ^ std.u32.rotate_right(e1, 25u32))
+            + ((e1 & v4) ^ ((e1 ^ 0xFFFFFFFFu32) & v5))
+            + TRP_SHA256_K[kb + 1u64] + w[kb + 1u64]
+        let a1 = v7
+        let t2_1 = (std.u32.rotate_right(a1, 2u32) ^ std.u32.rotate_right(a1, 13u32) ^ std.u32.rotate_right(a1, 22u32))
+            + ((a1 & v0) ^ (a1 & v1) ^ (v0 & v1))
+        v6 = t1_1 + t2_1
+        v2 = v2 + t1_1
+        // round 2: a=v6 b=v7 c=v0 d=v1 e=v2 f=v3 g=v4 h=v5
+        let e2 = v2
+        let t1_2 = v5
+            + (std.u32.rotate_right(e2, 6u32) ^ std.u32.rotate_right(e2, 11u32) ^ std.u32.rotate_right(e2, 25u32))
+            + ((e2 & v3) ^ ((e2 ^ 0xFFFFFFFFu32) & v4))
+            + TRP_SHA256_K[kb + 2u64] + w[kb + 2u64]
+        let a2 = v6
+        let t2_2 = (std.u32.rotate_right(a2, 2u32) ^ std.u32.rotate_right(a2, 13u32) ^ std.u32.rotate_right(a2, 22u32))
+            + ((a2 & v7) ^ (a2 & v0) ^ (v7 & v0))
+        v5 = t1_2 + t2_2
+        v1 = v1 + t1_2
+        // round 3: a=v5 b=v6 c=v7 d=v0 e=v1 f=v2 g=v3 h=v4
+        let e3 = v1
+        let t1_3 = v4
+            + (std.u32.rotate_right(e3, 6u32) ^ std.u32.rotate_right(e3, 11u32) ^ std.u32.rotate_right(e3, 25u32))
+            + ((e3 & v2) ^ ((e3 ^ 0xFFFFFFFFu32) & v3))
+            + TRP_SHA256_K[kb + 3u64] + w[kb + 3u64]
+        let a3 = v5
+        let t2_3 = (std.u32.rotate_right(a3, 2u32) ^ std.u32.rotate_right(a3, 13u32) ^ std.u32.rotate_right(a3, 22u32))
+            + ((a3 & v6) ^ (a3 & v7) ^ (v6 & v7))
+        v4 = t1_3 + t2_3
+        v0 = v0 + t1_3
+        // round 4: a=v4 b=v5 c=v6 d=v7 e=v0 f=v1 g=v2 h=v3
+        let e4 = v0
+        let t1_4 = v3
+            + (std.u32.rotate_right(e4, 6u32) ^ std.u32.rotate_right(e4, 11u32) ^ std.u32.rotate_right(e4, 25u32))
+            + ((e4 & v1) ^ ((e4 ^ 0xFFFFFFFFu32) & v2))
+            + TRP_SHA256_K[kb + 4u64] + w[kb + 4u64]
+        let a4 = v4
+        let t2_4 = (std.u32.rotate_right(a4, 2u32) ^ std.u32.rotate_right(a4, 13u32) ^ std.u32.rotate_right(a4, 22u32))
+            + ((a4 & v5) ^ (a4 & v6) ^ (v5 & v6))
+        v3 = t1_4 + t2_4
+        v7 = v7 + t1_4
+        // round 5: a=v3 b=v4 c=v5 d=v6 e=v7 f=v0 g=v1 h=v2
+        let e5 = v7
+        let t1_5 = v2
+            + (std.u32.rotate_right(e5, 6u32) ^ std.u32.rotate_right(e5, 11u32) ^ std.u32.rotate_right(e5, 25u32))
+            + ((e5 & v0) ^ ((e5 ^ 0xFFFFFFFFu32) & v1))
+            + TRP_SHA256_K[kb + 5u64] + w[kb + 5u64]
+        let a5 = v3
+        let t2_5 = (std.u32.rotate_right(a5, 2u32) ^ std.u32.rotate_right(a5, 13u32) ^ std.u32.rotate_right(a5, 22u32))
+            + ((a5 & v4) ^ (a5 & v5) ^ (v4 & v5))
+        v2 = t1_5 + t2_5
+        v6 = v6 + t1_5
+        // round 6: a=v2 b=v3 c=v4 d=v5 e=v6 f=v7 g=v0 h=v1
+        let e6 = v6
+        let t1_6 = v1
+            + (std.u32.rotate_right(e6, 6u32) ^ std.u32.rotate_right(e6, 11u32) ^ std.u32.rotate_right(e6, 25u32))
+            + ((e6 & v7) ^ ((e6 ^ 0xFFFFFFFFu32) & v0))
+            + TRP_SHA256_K[kb + 6u64] + w[kb + 6u64]
+        let a6 = v2
+        let t2_6 = (std.u32.rotate_right(a6, 2u32) ^ std.u32.rotate_right(a6, 13u32) ^ std.u32.rotate_right(a6, 22u32))
+            + ((a6 & v3) ^ (a6 & v4) ^ (v3 & v4))
+        v1 = t1_6 + t2_6
+        v5 = v5 + t1_6
+        // round 7: a=v1 b=v2 c=v3 d=v4 e=v5 f=v6 g=v7 h=v0
+        let e7 = v5
+        let t1_7 = v0
+            + (std.u32.rotate_right(e7, 6u32) ^ std.u32.rotate_right(e7, 11u32) ^ std.u32.rotate_right(e7, 25u32))
+            + ((e7 & v6) ^ ((e7 ^ 0xFFFFFFFFu32) & v7))
+            + TRP_SHA256_K[kb + 7u64] + w[kb + 7u64]
+        let a7 = v1
+        let t2_7 = (std.u32.rotate_right(a7, 2u32) ^ std.u32.rotate_right(a7, 13u32) ^ std.u32.rotate_right(a7, 22u32))
+            + ((a7 & v2) ^ (a7 & v3) ^ (v2 & v3))
+        v0 = t1_7 + t2_7
+        v4 = v4 + t1_7
+        blk += 1u64
     }
 
-    h[0] += a
-    h[1] += bv
-    h[2] += c
-    h[3] += d
-    h[4] += e
-    h[5] += f
-    h[6] += g
-    h[7] += hh
+    h[0] += v0
+    h[1] += v1
+    h[2] += v2
+    h[3] += v3
+    h[4] += v4
+    h[5] += v5
+    h[6] += v6
+    h[7] += v7
 }
 
 // ----------------------------------------------------------------------------
@@ -237,17 +324,22 @@ pub fn native_sys_trophy_bitmap_stats(
         return -1i32
     }
 
-    let unlocked_total: u32 = 0u32
-    let unlocked_bronze: u32 = 0u32
-    let unlocked_silver: u32 = 0u32
-    let unlocked_gold: u32 = 0u32
-    let unlocked_platinum: u32 = 0u32
-    let earned_pts: u32 = 0u32
+    // Denominator: count grades with u8x32 comparisons and popcount the masks.
+    let g2 = std.simd.u8x32.splat(2u8)
+    let g3 = std.simd.u8x32.splat(3u8)
+    let g4 = std.simd.u8x32.splat(4u8)
     let total_non_plat_pts: u32 = 0u32
-
-    let i: u64 = 0u64
-    while i < total {
-        let grade = grades[i]
+    let gi: u64 = 0u64
+    while gi + 32u64 <= total {
+        let gv = std.simd.u8x32.load_slice(grades, gi)
+        let c2 = std.u32.popcount(std.simd.boolx32.bitmask(gv == g2))
+        let c3 = std.u32.popcount(std.simd.boolx32.bitmask(gv == g3))
+        let c4 = std.u32.popcount(std.simd.boolx32.bitmask(gv == g4))
+        total_non_plat_pts += c2 * 90u32 + c3 * 30u32 + c4 * 15u32
+        gi += 32u64
+    }
+    while gi < total {
+        let grade = grades[gi]
         if grade == 2u8 {
             total_non_plat_pts += 90u32
         } else if grade == 3u8 {
@@ -255,26 +347,64 @@ pub fn native_sys_trophy_bitmap_stats(
         } else if grade == 4u8 {
             total_non_plat_pts += 15u32
         }
+        gi += 1u64
+    }
 
-        let word = i >> 6u64
-        let bit = i & 63u64
-        let mask = 1u64 << bit
-        if (bitmap2[word] & mask) != 0u64 {
-            unlocked_total += 1u32
-            if grade == 1u8 {
-                unlocked_platinum += 1u32
-            } else if grade == 2u8 {
-                unlocked_gold += 1u32
-                earned_pts += 90u32
-            } else if grade == 3u8 {
-                unlocked_silver += 1u32
-                earned_pts += 30u32
-            } else if grade == 4u8 {
-                unlocked_bronze += 1u32
-                earned_pts += 15u32
-            }
+    // Numerator: walk only the set unlock bits via ctz over the two masked words.
+    let m0 = if total < 64u64 {
+        bitmap2[0u64] & ((1u64 << total) - 1u64)
+    } else {
+        bitmap2[0u64]
+    }
+    let m1 = if total <= 64u64 {
+        0u64
+    } else if total < 128u64 {
+        bitmap2[1u64] & ((1u64 << (total - 64u64)) - 1u64)
+    } else {
+        bitmap2[1u64]
+    }
+    let unlocked_total: u32 = (std.u64.popcount(m0) + std.u64.popcount(m1)).to_u32()
+    let unlocked_bronze: u32 = 0u32
+    let unlocked_silver: u32 = 0u32
+    let unlocked_gold: u32 = 0u32
+    let unlocked_platinum: u32 = 0u32
+    let earned_pts: u32 = 0u32
+
+    let rem0: u64 = m0
+    while rem0 != 0u64 {
+        let bit = std.u64.trailing_zeros(rem0)
+        let grade = grades[bit]
+        if grade == 1u8 {
+            unlocked_platinum += 1u32
+        } else if grade == 2u8 {
+            unlocked_gold += 1u32
+            earned_pts += 90u32
+        } else if grade == 3u8 {
+            unlocked_silver += 1u32
+            earned_pts += 30u32
+        } else if grade == 4u8 {
+            unlocked_bronze += 1u32
+            earned_pts += 15u32
         }
-        i += 1u64
+        rem0 = rem0 & (rem0 - 1u64)
+    }
+    let rem1: u64 = m1
+    while rem1 != 0u64 {
+        let bit = 64u64 + std.u64.trailing_zeros(rem1)
+        let grade = grades[bit]
+        if grade == 1u8 {
+            unlocked_platinum += 1u32
+        } else if grade == 2u8 {
+            unlocked_gold += 1u32
+            earned_pts += 90u32
+        } else if grade == 3u8 {
+            unlocked_silver += 1u32
+            earned_pts += 30u32
+        } else if grade == 4u8 {
+            unlocked_bronze += 1u32
+            earned_pts += 15u32
+        }
+        rem1 = rem1 & (rem1 - 1u64)
     }
 
     let progress_pct = if total_non_plat_pts == 0u32 {

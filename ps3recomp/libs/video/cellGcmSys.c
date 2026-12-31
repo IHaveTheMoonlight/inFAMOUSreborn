@@ -134,7 +134,7 @@ static void ensure_qpc_init(void)
     }
 }
 
-static u64 get_timestamp_ns(void)
+static GCM_NOINLINE u64 get_timestamp_ns(void)
 {
     LARGE_INTEGER now;
     ensure_qpc_init();
@@ -143,7 +143,9 @@ static u64 get_timestamp_ns(void)
     return (u64)((double)now.QuadPart * 1000000000.0 / (double)s_qpc_freq.QuadPart);
 }
 #else
-static u64 get_timestamp_ns(void)
+/* Outlined so the timespec/stack-canary frame lives in one helper instead of
+ * being duplicated into every report/flip/timestamp caller. */
+static GCM_NOINLINE u64 get_timestamp_ns(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -2098,12 +2100,72 @@ static __attribute__((noinline)) int gcm_fifo_handle_flip_word(u32 w, u32* p_get
     return 0;
 }
 
-static GCM_NOINLINE int gcm_fifo_handle_sema(u32 getoff, u32 type, u32 method, u32 count)
+/* Blocking NV406E acquire wait: the common path below only reads the label
+ * and checks it already matches, so keep the clock/QPC/yield loop and its
+ * static configuration out of gcm_fifo_handle_sema's frame and registers.
+ * Returns 1 if the caller must stop draining (label still behind and the
+ * timeout has not expired), 0 to continue with the next method. */
+static GCM_NOINLINE GCM_COLD int gcm_fifo_handle_sema_wait(u32 getoff, u32 la, u32 v, u32 cur_val)
 {
     static LARGE_INTEGER s_sema_freq;
     static LONGLONG s_sema_wait_ticks = 0;
     static LONGLONG s_sema_rf_thr = 0;
-    int sem_blocked = 0;
+    static int blk = -1; static long tmo = 50;
+    static u32 w_get = 0xFFFFFFFFu; static clock_t w_t0 = 0;
+    static unsigned long n_wait = 0, n_tmo = 0;
+    if (__builtin_expect(blk < 0, 0)) {
+        const char* e = getenv("GCM_SEMA_ACQUIRE"); blk = e ? atoi(e) : 1;
+        const char* t = getenv("GCM_SEMA_TIMEOUT"); if (t && *t) tmo = atol(t);
+        fprintf(stderr, "[SEMA] v50 acquire waits %s (timeout %ld ms)%c", blk ? "ON" : "OFF", tmo, 10);
+    }
+    if (!blk) return 0;
+    const clock_t now = clock();
+    if (w_get != getoff) {
+        w_get = getoff; w_t0 = now; n_wait++;
+        if (n_wait <= 6 || (n_wait % 20000) == 0)
+            fprintf(stderr, "[SEMA] acquire #%lu waits: label 0x%X has 0x%08X, want 0x%08X (%lu timeouts)%c",
+                    n_wait, la, cur_val, v, n_tmo, 10);
+    }
+    for (int _p = 0; _p < 64; _p++) {
+        cur_val = vm_read32(la);
+        if (cur_val == v) break;
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+    }
+    if (cur_val != v) {
+        if (__builtin_expect(!s_sema_freq.QuadPart, 0)) {
+            QueryPerformanceFrequency(&s_sema_freq);
+            s_sema_wait_ticks = (s_sema_freq.QuadPart * 1500LL) / 1000000LL;
+            s_sema_rf_thr = s_sema_freq.QuadPart / 5000LL;
+        }
+        LARGE_INTEGER a, b;
+        QueryPerformanceCounter(&a);
+        const LONGLONG limit = a.QuadPart + s_sema_wait_ticks;
+        do {
+            cur_val = vm_read32(la);
+            if (cur_val == v) break;
+            SwitchToThread();
+            QueryPerformanceCounter(&b);
+        } while (b.QuadPart < limit);
+        if (__builtin_expect(v243c_rfbound_on_fast(), 0)) {
+            QueryPerformanceCounter(&b);
+            const long long d = b.QuadPart - a.QuadPart;
+            g_v243c_st[4] += d; g_v243c_st[6]++;
+            if (a.QuadPart - g_v243c_st[7] < s_sema_rf_thr) g_v243c_st[5] += d;
+        }
+    }
+    if (cur_val == v) { w_get = 0xFFFFFFFFu; return 0; }
+    if ((long)(now - w_t0) * 1000L / (long)CLOCKS_PER_SEC < tmo) return 1;
+    n_tmo++;
+    if (n_tmo <= 8) fprintf(stderr, "[SEMA] acquire timed out after %ld ms: label 0x%X has 0x%08X, want 0x%08X -- skipped%c",
+                            tmo, la, cur_val, v, 10);
+    w_get = 0xFFFFFFFFu;
+    return 0;
+}
+
+static GCM_NOINLINE int gcm_fifo_handle_sema(u32 getoff, u32 type, u32 method, u32 count)
+{
     const int recdbg = (gcm_diag_mask() & GCM_DIAG_RECDBG) ? 1 : 0;
     u32 cur_page = 0xFFFFFFFFu, cur_ea_base = 0;
     for (u32 i = 0; i < count; i++) {
@@ -2137,63 +2199,12 @@ static GCM_NOINLINE int gcm_fifo_handle_sema(u32 getoff, u32 type, u32 method, u
             if (__builtin_expect(((++s_acq) & 0x3FFFu) == 1, 0))
                 fprintf(stderr, "[SEMA] NV406E acquire #%lu: label 0x%X = 0x%08X, want 0x%08X%c", s_acq, la, cur_val, v, 10);
             rsx_ww_bump();
-            if (__builtin_expect(cur_val != v, 0)) {
-                static int blk = -1; static long tmo = 50;
-                static u32 w_get = 0xFFFFFFFFu; static clock_t w_t0 = 0;
-                static unsigned long n_wait = 0, n_tmo = 0;
-                if (__builtin_expect(blk < 0, 0)) {
-                    const char* e = getenv("GCM_SEMA_ACQUIRE"); blk = e ? atoi(e) : 1;
-                    const char* t = getenv("GCM_SEMA_TIMEOUT"); if (t && *t) tmo = atol(t);
-                    fprintf(stderr, "[SEMA] v50 acquire waits %s (timeout %ld ms)%c", blk ? "ON" : "OFF", tmo, 10);
-                }
-                if (blk) {
-                    const clock_t now = clock();
-                    if (w_get != getoff) {
-                        w_get = getoff; w_t0 = now; n_wait++;
-                        if (n_wait <= 6 || (n_wait % 20000) == 0)
-                            fprintf(stderr, "[SEMA] acquire #%lu waits: label 0x%X has 0x%08X, want 0x%08X (%lu timeouts)%c",
-                                    n_wait, la, cur_val, v, n_tmo, 10);
-                    }
-                    for (int _p = 0; _p < 64; _p++) {
-                        cur_val = vm_read32(la);
-                        if (cur_val == v) break;
-#if defined(__x86_64__) || defined(_M_X64)
-                        __builtin_ia32_pause();
-#endif
-                    }
-                    if (cur_val != v) {
-                        if (__builtin_expect(!s_sema_freq.QuadPart, 0)) {
-                            QueryPerformanceFrequency(&s_sema_freq);
-                            s_sema_wait_ticks = (s_sema_freq.QuadPart * 1500LL) / 1000000LL;
-                            s_sema_rf_thr = s_sema_freq.QuadPart / 5000LL;
-                        }
-                        LARGE_INTEGER a, b;
-                        QueryPerformanceCounter(&a);
-                        const LONGLONG limit = a.QuadPart + s_sema_wait_ticks;
-                        do {
-                            cur_val = vm_read32(la);
-                            if (cur_val == v) break;
-                            SwitchToThread();
-                            QueryPerformanceCounter(&b);
-                        } while (b.QuadPart < limit);
-                        if (__builtin_expect(v243c_rfbound_on_fast(), 0)) {
-                            QueryPerformanceCounter(&b);
-                            const long long d = b.QuadPart - a.QuadPart;
-                            g_v243c_st[4] += d; g_v243c_st[6]++;
-                            if (a.QuadPart - g_v243c_st[7] < s_sema_rf_thr) g_v243c_st[5] += d;
-                        }
-                    }
-                    if (cur_val == v) { w_get = 0xFFFFFFFFu; continue; }
-                    if ((long)(now - w_t0) * 1000L / (long)CLOCKS_PER_SEC < tmo) { sem_blocked = 1; break; }
-                    n_tmo++;
-                    if (n_tmo <= 8) fprintf(stderr, "[SEMA] acquire timed out after %ld ms: label 0x%X = 0x%08X, want 0x%08X -- skipped%c",
-                                            tmo, la, cur_val, v, 10);
-                    w_get = 0xFFFFFFFFu;
-                }
-            }
+            if (__builtin_expect(cur_val != v, 0) &&
+                gcm_fifo_handle_sema_wait(getoff, la, v, cur_val))
+                return 1;
         }
     }
-    return sem_blocked;
+    return 0;
 }
 
 extern u32 g_rsx_last_reference;
@@ -5657,6 +5668,7 @@ static GCM_FORCEINLINE s32 gcm_a2o_write(u32 off_ea, u32 val)
  * callee-saved spills on the hot local/IO translation path. */
 static GCM_FORCEINLINE s32 gcm_a2o_core(u32 address, u32 off_ea)
 {
+    u32 out;
     /* Local memory: offset = address - localBase. Record the offset page as
      * LOCAL-derived so cellGcmResolveOffset can disambiguate it from an IO
      * (main-memory) offset with the same page number -- the two offset spaces
@@ -5670,17 +5682,18 @@ static GCM_FORCEINLINE s32 gcm_a2o_core(u32 address, u32 off_ea)
             s_local_offset_page[lpage] = 1;
             g_gcm_iomap_gen++;
         }
-        return gcm_a2o_write(off_ea, loff);
+        out = loff;
+    } else {
+        /* IO-mapped main memory: consult offset table */
+        const u32 page = address >> 20;
+        const u16 io_page = s_io_address_table[page];
+        if (__builtin_expect(io_page == 0xFFFFu, 0))
+            return gcm_a2o_slow(address, off_ea);
+        out = ((u32)io_page << 20) | (address & 0xFFFFF);
     }
-
-    /* IO-mapped main memory: consult offset table */
-    const u32 page = address >> 20;
-    const u16 io_page = s_io_address_table[page];
-    if (__builtin_expect(io_page != 0xFFFFu, 1)) {
-        return gcm_a2o_write(off_ea, ((u32)io_page << 20) | (address & 0xFFFFF));
-    }
-
-    return gcm_a2o_slow(address, off_ea);
+    /* Single shared write path: both translations above used to inline their
+     * own coherence check and big-endian store, doubling the hot body. */
+    return gcm_a2o_write(off_ea, out);
 }
 
 static GCM_NOINLINE GCM_COLD s32 gcm_a2o_dbg_cold(u32 address, u32 off_ea)
@@ -5839,23 +5852,26 @@ s32 cellGcmUnmapIoAddress(u32 io)
     return CELL_OK;
 }
 
+static GCM_NOINLINE GCM_COLD s32 gcm_io_offset_to_address_fail(u32 ea_ea, u32 ioOffset)
+{
+    printf("[cellGcmSys] WARNING: IoOffsetToAddress failed for 0x%08X\n", ioOffset);
+    vm_write32(ea_ea, 0);
+    return CELL_GCM_ERROR_FAILURE;
+}
+
 /* NID: 0xC47D0812 */
 s32 cellGcmIoOffsetToAddress(u32 ioOffset, u32* ea)
 {
     uint32_t ea_ea = (uint32_t)(uintptr_t)ea;   /* guest out-param */
-    if (!ea_ea)
+    if (__builtin_expect(!ea_ea, 0))
         return CELL_GCM_ERROR_INVALID_VALUE;
 
     const u32 page = ioOffset >> 20;
     const u16 ea_page = s_ea_address_table[page];
-    if (ea_page != 0xFFFFu) {
-        vm_write32(ea_ea, ((u32)ea_page << 20) | (ioOffset & 0xFFFFF));
-        return CELL_OK;
-    }
+    if (__builtin_expect(ea_page != 0xFFFFu, 1))
+        return gcm_a2o_write(ea_ea, ((u32)ea_page << 20) | (ioOffset & 0xFFFFF));
 
-    printf("[cellGcmSys] WARNING: IoOffsetToAddress failed for 0x%08X\n", ioOffset);
-    vm_write32(ea_ea, 0);
-    return CELL_GCM_ERROR_FAILURE;
+    return gcm_io_offset_to_address_fail(ea_ea, ioOffset);
 }
 
 /* Resolve an RSX FIFO offset (from a vertex-array / texture / surface method)
@@ -5926,14 +5942,28 @@ u32* cellGcmGetLabelAddress(u8 index)
     return (u32*)(uintptr_t)(GCM_LABEL_GUEST_BASE + ((u32)index * GCM_LABEL_STRIDE));
 }
 
+static GCM_NOINLINE GCM_COLD CellGcmReportData* gcm_report_data_range_warn(u32 index)
+{
+    printf("[cellGcmSys] WARNING: GetReportDataAddress index %u out of range\n", index);
+    return NULL;
+}
+
 /* NID: 0x8572ADE4 */
 CellGcmReportData* cellGcmGetReportDataAddress(u32 index)
 {
-    if (index >= CELL_GCM_MAX_REPORT_COUNT) {
-        printf("[cellGcmSys] WARNING: GetReportDataAddress index %u out of range\n", index);
-        return NULL;
-    }
+    if (__builtin_expect(index >= CELL_GCM_MAX_REPORT_COUNT, 0))
+        return gcm_report_data_range_warn(index);
     return &s_report_data[index];
+}
+
+static int s_gcm_report_log_n = 0;
+static GCM_NOINLINE GCM_COLD u32 gcm_get_report_cold(u32 type, u32 index)
+{
+    s_gcm_report_log_n++;
+    printf("[cellGcmSys] GetReport(type=%u, index=%u) -> %u%c", type, index,
+           index < CELL_GCM_MAX_REPORT_COUNT ? s_report_data[index].value : 0u, 10);
+    if (index >= CELL_GCM_MAX_REPORT_COUNT) return 0;
+    return s_report_data[index].value;
 }
 
 /* NID: 0x97FC4B73 */
@@ -5941,10 +5971,9 @@ CellGcmReportData* cellGcmGetReportDataAddress(u32 index)
  * walker fills it). Unregistered, every call returned a faked 0. */
 u32 cellGcmGetReport(u32 type, u32 index)
 {
-    { static int n = 0;
-      if (n < 8 && n++ < 8) printf("[cellGcmSys] GetReport(type=%u, index=%u) -> %u%c", type, index,
-                          index < CELL_GCM_MAX_REPORT_COUNT ? s_report_data[index].value : 0u, 10); }
-    if (index >= CELL_GCM_MAX_REPORT_COUNT) return 0;
+    if (__builtin_expect(s_gcm_report_log_n < 8, 0))
+        return gcm_get_report_cold(type, index);
+    if (__builtin_expect(index >= CELL_GCM_MAX_REPORT_COUNT, 0)) return 0;
     return s_report_data[index].value;
 }
 
@@ -6305,33 +6334,45 @@ u32 cellGcmGetVBlankCount(void)
     return s_vblank_count++;
 }
 
+static GCM_NOINLINE GCM_COLD CellGcmTileInfo* gcm_tile_get_range_warn(u8 index)
+{
+    printf("[cellGcmSys] WARNING: GetTileInfo index %u out of range\n", index);
+    return NULL;
+}
+
+static GCM_NOINLINE GCM_COLD CellGcmZcullInfo* gcm_zcull_get_range_warn(u8 index)
+{
+    printf("[cellGcmSys] WARNING: GetZcullInfo index %u out of range\n", index);
+    return NULL;
+}
+
+static GCM_NOINLINE GCM_COLD CellGcmDisplayInfo* gcm_display_get_range_warn(u32 index)
+{
+    printf("[cellGcmSys] WARNING: GetDisplayInfo index %u out of range\n", index);
+    return NULL;
+}
+
 /* Return tile info for a given index */
 CellGcmTileInfo* cellGcmGetTileInfo(u8 index)
 {
-    if (index >= CELL_GCM_MAX_TILE_COUNT) {
-        printf("[cellGcmSys] WARNING: GetTileInfo index %u out of range\n", index);
-        return NULL;
-    }
+    if (__builtin_expect(index >= CELL_GCM_MAX_TILE_COUNT, 0))
+        return gcm_tile_get_range_warn(index);
     return &s_tiles[index];
 }
 
 /* Return zcull info for a given index */
 CellGcmZcullInfo* cellGcmGetZcullInfo(u8 index)
 {
-    if (index >= CELL_GCM_MAX_ZCULL_COUNT) {
-        printf("[cellGcmSys] WARNING: GetZcullInfo index %u out of range\n", index);
-        return NULL;
-    }
+    if (__builtin_expect(index >= CELL_GCM_MAX_ZCULL_COUNT, 0))
+        return gcm_zcull_get_range_warn(index);
     return &s_zcull[index];
 }
 
 /* Return display buffer info by index */
 CellGcmDisplayInfo* cellGcmGetDisplayInfo(u32 index)
 {
-    if (index >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM) {
-        printf("[cellGcmSys] WARNING: GetDisplayInfo index %u out of range\n", index);
-        return NULL;
-    }
+    if (__builtin_expect(index >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM, 0))
+        return gcm_display_get_range_warn(index);
     return &s_display_buffers[index];
 }
 
@@ -6477,15 +6518,19 @@ void cellGcmSortRemapEaIoAddress(void)
     /* No-op: IO address remapping not required for recomp */
 }
 
+static GCM_NOINLINE GCM_COLD CellGcmReportData* gcm_report_data_loc_range_warn(u32 index)
+{
+    printf("[cellGcmSys] WARNING: GetReportDataAddressLocation index %u out of range\n", index);
+    return NULL;
+}
+
 /* Report data with location parameter */
 CellGcmReportData* cellGcmGetReportDataAddressLocation(u32 index, u32 location)
 {
     (void)location;  /* We only have one report area */
 
-    if (index >= CELL_GCM_MAX_REPORT_COUNT) {
-        printf("[cellGcmSys] WARNING: GetReportDataAddressLocation index %u out of range\n", index);
-        return NULL;
-    }
+    if (__builtin_expect(index >= CELL_GCM_MAX_REPORT_COUNT, 0))
+        return gcm_report_data_loc_range_warn(index);
     return &s_report_data[index];
 }
 

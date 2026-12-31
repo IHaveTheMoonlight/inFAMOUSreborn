@@ -425,8 +425,20 @@ pub fn native_misc_packbits_encode(
     let dp: u64 = 0u64
     while sp < n {
         let b = src[sp]
+        let bv = std.simd.u8x32.splat(b)
         let run: u64 = 1u64
-        while run < 128u64 && sp + run < n && src[sp + run] == b {
+        let run_done = false
+        while !run_done && run + 32u64 <= 128u64 && sp + run + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, sp + run)
+            let mask = std.simd.boolx32.bitmask(v == bv)
+            if mask == 0xFFFFFFFFu32 {
+                run += 32u64
+            } else {
+                run += std.u32.trailing_zeros(mask ^ 0xFFFFFFFFu32).to_u64()
+                run_done = true
+            }
+        }
+        while !run_done && run < 128u64 && sp + run < n && src[sp + run] == b {
             run += 1u64
         }
 
@@ -440,18 +452,29 @@ pub fn native_misc_packbits_encode(
             sp += run
         } else {
             // Collect up to 128 literal bytes, stopping before a new run of 3.
-            let lit_len: u64 = 0u64
+            // run < 3 guarantees sp is not itself a triple start, so start at 1.
+            let lit_len: u64 = 1u64
             let scanning = true
             while scanning && sp + lit_len < n && lit_len < 128u64 {
-                if lit_len > 0u64 {
+                if lit_len + 32u64 <= 128u64 && sp + lit_len + 34u64 <= n {
+                    let a0 = std.simd.u8x32.load_slice(src, sp + lit_len)
+                    let a1 = std.simd.u8x32.load_slice(src, sp + lit_len + 1u64)
+                    let a2 = std.simd.u8x32.load_slice(src, sp + lit_len + 2u64)
+                    let mask = std.simd.boolx32.bitmask((a0 == a1) & (a1 == a2))
+                    if mask == 0u32 {
+                        lit_len += 32u64
+                    } else {
+                        lit_len += std.u32.trailing_zeros(mask).to_u64()
+                        scanning = false
+                    }
+                } else {
                     let at = sp + lit_len
                     let c = src[at]
                     if at + 2u64 < n && src[at + 1u64] == c && src[at + 2u64] == c {
                         scanning = false
+                    } else {
+                        lit_len += 1u64
                     }
-                }
-                if scanning {
-                    lit_len += 1u64
                 }
             }
             if cap - dp < 1u64 + lit_len {

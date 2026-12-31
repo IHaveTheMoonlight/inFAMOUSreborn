@@ -627,7 +627,6 @@ pub fn NetRuntime.sys_net_bnet_listen(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm
     ps3_core.CELL_OK
 }
 
-@overflow(wrap)
 pub fn NetRuntime.sys_net_bnet_accept(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, _addr_ea: u32, _addrlen_ea: u32) -> i32 {
     if !sys_net_valid_fd(rt, s) {
         return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)

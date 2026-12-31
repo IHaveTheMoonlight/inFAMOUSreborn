@@ -20,15 +20,28 @@ priv const NET_PKT_ADLER_W: [u8; 16] = [
     8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8,
 ]
 
-// Masks selecting even (high) and odd (low) bytes of big-endian u16 words.
-priv const NET_PKT_CSUM_HI: [u8; 16] = [
-    1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
-    1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+// Position weights for the wider 32-byte Adler-32 dot product: a byte at
+// lane k contributes (32 - k) * byte to the s2 update.
+priv const NET_PKT_ADLER_W32: [i8; 32] = [
+    32i8, 31i8, 30i8, 29i8, 28i8, 27i8, 26i8, 25i8,
+    24i8, 23i8, 22i8, 21i8, 20i8, 19i8, 18i8, 17i8,
+    16i8, 15i8, 14i8, 13i8, 12i8, 11i8, 10i8, 9i8,
+    8i8, 7i8, 6i8, 5i8, 4i8, 3i8, 2i8, 1i8,
 ]
 
-priv const NET_PKT_CSUM_LO: [u8; 16] = [
-    0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8,
-    0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8,
+// Masks selecting even (high) and odd (low) bytes of big-endian u16 words.
+priv const NET_PKT_CSUM_HI: [i8; 32] = [
+    1i8, 0i8, 1i8, 0i8, 1i8, 0i8, 1i8, 0i8,
+    1i8, 0i8, 1i8, 0i8, 1i8, 0i8, 1i8, 0i8,
+    1i8, 0i8, 1i8, 0i8, 1i8, 0i8, 1i8, 0i8,
+    1i8, 0i8, 1i8, 0i8, 1i8, 0i8, 1i8, 0i8,
+]
+
+priv const NET_PKT_CSUM_LO: [i8; 32] = [
+    0i8, 1i8, 0i8, 1i8, 0i8, 1i8, 0i8, 1i8,
+    0i8, 1i8, 0i8, 1i8, 0i8, 1i8, 0i8, 1i8,
+    0i8, 1i8, 0i8, 1i8, 0i8, 1i8, 0i8, 1i8,
+    0i8, 1i8, 0i8, 1i8, 0i8, 1i8, 0i8, 1i8,
 ]
 
 priv const NET_PKT_B64_ALPHABET: [u8; 64] = [
@@ -60,9 +73,12 @@ pub fn native_misc_adler32(data: [u8], len: u32, seed: u32) -> u32 {
     let n = if requested > avail { avail } else { requested }
     let s1 = seed & 0xFFFFu32
     let s2 = (seed >> 16u32) & 0xFFFFu32
-    let ones = std.simd.u8x16.splat(1u8)
-    let weights = std.simd.u8x16.from_array(NET_PKT_ADLER_W)
+    let ones16 = std.simd.u8x16.splat(1u8)
+    let weights16 = std.simd.u8x16.from_array(NET_PKT_ADLER_W)
     let zero_u32x4 = std.simd.u32x4.splat(0u32)
+    let ones32 = std.simd.i8x32.splat(1i8)
+    let weights32 = std.simd.i8x32.from_array(NET_PKT_ADLER_W32)
+    let zero_i32x8 = std.simd.i32x8.splat(0i32)
     let i: u64 = 0u64
     while i < n {
         let block_end = if n - i > NET_PKT_ADLER_NMAX {
@@ -70,32 +86,46 @@ pub fn native_misc_adler32(data: [u8], len: u32, seed: u32) -> u32 {
         } else {
             n
         }
-        while i + 32u64 <= block_end {
-            let v0 = std.simd.u8x16.load_slice(data, i)
-            let v1 = std.simd.u8x16.load_slice(data, i + 16u64)
-            let sum0 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v0, ones),
-            )
-            let sum1 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v1, ones),
-            )
-            let w0 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v0, weights),
-            )
-            let w1 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v1, weights),
-            )
-            s2 += (s1 << 5u32) + (sum0 << 4u32) + w0 + w1
+        // 64 bytes per iteration: two 32-byte usdot weighted sums, where the
+        // first vector's weights get +32 from the extra position offset.
+        while i + 64u64 <= block_end {
+            let v0 = std.simd.u8x32.load_slice(data, i)
+            let v1 = std.simd.u8x32.load_slice(data, i + 32u64)
+            let sum0 = std.simd.i32x8.reduce_add(
+                std.simd.u8x32.usdot(zero_i32x8, v0, ones32),
+            ).to_u32()
+            let sum1 = std.simd.i32x8.reduce_add(
+                std.simd.u8x32.usdot(zero_i32x8, v1, ones32),
+            ).to_u32()
+            let w0 = std.simd.i32x8.reduce_add(
+                std.simd.u8x32.usdot(zero_i32x8, v0, weights32),
+            ).to_u32()
+            let w1 = std.simd.i32x8.reduce_add(
+                std.simd.u8x32.usdot(zero_i32x8, v1, weights32),
+            ).to_u32()
+            s2 += (s1 << 6u32) + w0 + (sum0 << 5u32) + w1
             s1 += sum0 + sum1
+            i += 64u64
+        }
+        while i + 32u64 <= block_end {
+            let v0 = std.simd.u8x32.load_slice(data, i)
+            let sum0 = std.simd.i32x8.reduce_add(
+                std.simd.u8x32.usdot(zero_i32x8, v0, ones32),
+            ).to_u32()
+            let w0 = std.simd.i32x8.reduce_add(
+                std.simd.u8x32.usdot(zero_i32x8, v0, weights32),
+            ).to_u32()
+            s2 += (s1 << 5u32) + w0
+            s1 += sum0
             i += 32u64
         }
         while i + 16u64 <= block_end {
             let v0 = std.simd.u8x16.load_slice(data, i)
             let sum0 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v0, ones),
+                std.simd.u8x16.udot(zero_u32x4, v0, ones16),
             )
             let w0 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v0, weights),
+                std.simd.u8x16.udot(zero_u32x4, v0, weights16),
             )
             s2 += (s1 << 4u32) + w0
             s1 += sum0
@@ -152,9 +182,9 @@ pub fn native_misc_inet_checksum16(data: [u8], len: u32) -> u16 {
     let requested = len.to_u64()
     let n = if requested > avail { avail } else { requested }
     let sum: u32 = 0u32
-    let hi_mask = std.simd.u8x16.from_array(NET_PKT_CSUM_HI)
-    let lo_mask = std.simd.u8x16.from_array(NET_PKT_CSUM_LO)
-    let zero_u32x4 = std.simd.u32x4.splat(0u32)
+    let hi_mask = std.simd.i8x32.from_array(NET_PKT_CSUM_HI)
+    let lo_mask = std.simd.i8x32.from_array(NET_PKT_CSUM_LO)
+    let zero_i32x8 = std.simd.i32x8.splat(0i32)
     let i: u64 = 0u64
     while i + 1u64 < n {
         let block_end = if n - i > 65536u64 {
@@ -162,35 +192,17 @@ pub fn native_misc_inet_checksum16(data: [u8], len: u32) -> u16 {
         } else {
             i + ((n - i) & 0xFFFFFFFFFFFFFFFEu64)
         }
+        let hi_acc = zero_i32x8
+        let lo_acc = zero_i32x8
         while i + 32u64 <= block_end {
-            let v0 = std.simd.u8x16.load_slice(data, i)
-            let v1 = std.simd.u8x16.load_slice(data, i + 16u64)
-            let hi0 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v0, hi_mask),
-            )
-            let lo0 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v0, lo_mask),
-            )
-            let hi1 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v1, hi_mask),
-            )
-            let lo1 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v1, lo_mask),
-            )
-            sum += ((hi0 + hi1) << 8u32) + lo0 + lo1
+            let v = std.simd.u8x32.load_slice(data, i)
+            hi_acc = std.simd.u8x32.usdot(hi_acc, v, hi_mask)
+            lo_acc = std.simd.u8x32.usdot(lo_acc, v, lo_mask)
             i += 32u64
         }
-        while i + 16u64 <= block_end {
-            let v0 = std.simd.u8x16.load_slice(data, i)
-            let hi0 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v0, hi_mask),
-            )
-            let lo0 = std.simd.u32x4.reduce_add(
-                std.simd.u8x16.udot(zero_u32x4, v0, lo_mask),
-            )
-            sum += (hi0 << 8u32) + lo0
-            i += 16u64
-        }
+        let hi0 = std.simd.i32x8.reduce_add(hi_acc).to_u32()
+        let lo0 = std.simd.i32x8.reduce_add(lo_acc).to_u32()
+        sum += (hi0 << 8u32) + lo0
         while i + 8u64 <= block_end {
             sum += std.bytes.load_u16_be(data, i).to_u32()
                 + std.bytes.load_u16_be(data, i + 2u64).to_u32()
@@ -248,11 +260,17 @@ pub fn native_misc_lz_copy_match(
 
     if d == 1u64 {
         let fill = dst[pos - 1u64]
-        let fill_vec = std.simd.u8x16.splat(fill)
+        let fill_vec32 = std.simd.u8x32.splat(fill)
+        let fill_vec16 = std.simd.u8x16.splat(fill)
         let write_pos = pos
         let remaining = n
+        while remaining >= 32u64 {
+            std.simd.u8x32.store_slice(fill_vec32, mut dst, write_pos)
+            write_pos += 32u64
+            remaining -= 32u64
+        }
         while remaining >= 16u64 {
-            std.simd.u8x16.store_slice(fill_vec, mut dst, write_pos)
+            std.simd.u8x16.store_slice(fill_vec16, mut dst, write_pos)
             write_pos += 16u64
             remaining -= 16u64
         }

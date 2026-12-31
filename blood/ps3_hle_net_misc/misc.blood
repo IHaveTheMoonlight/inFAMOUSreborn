@@ -492,13 +492,13 @@ pub fn MiscRuntime.cell_sheap_free(mut rt: MiscRuntime, handle: u32, ptr_ea: u32
     if idx >= CELL_SHEAP_MAX || !rt.sheaps[idx].in_use || ptr_ea == 0u32 {
         return CELL_SHEAP_ERROR_INVAL
     }
-    let freed = false
-    for bi in 0u64..rt.sheaps[idx].blocks.len() {
+    let freed = for bi in 0u64..rt.sheaps[idx].blocks.len() {
         if rt.sheaps[idx].blocks[bi].used && rt.sheaps[idx].blocks[bi].addr == ptr_ea {
             rt.sheaps[idx].blocks[bi].used = false
-            freed = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !freed { return CELL_SHEAP_ERROR_INVAL }
     sheap_coalesce(mut rt.sheaps[idx])

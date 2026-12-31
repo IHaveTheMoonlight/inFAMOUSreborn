@@ -2,12 +2,10 @@ namespace ps3_hle_net_misc
 
 // Shared pure-Blood byte, string, UTF-16, IPv4, PRNG, and guest-memory helpers.
 
-@overflow(wrap)
 pub fn u32_to_i32_bits(v: u32) -> i32 {
     v.to_i32()
 }
 
-@overflow(wrap)
 pub fn i32_to_u32_bits(v: i32) -> u32 {
     v.to_u32()
 }

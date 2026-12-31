@@ -41,6 +41,14 @@ priv const hmac_sha256_k: [u32; 64] = [
 // Private FIPS 180-4 SHA-256 helpers (prefixed hmac_sha256_).
 // ----------------------------------------------------------------------------
 
+// Portable 256-bit byte swap for eight u32 lanes (SHA-256 big-endian words).
+@inline(always)
+@overflow(wrap)
+priv fn hmac_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
+    let r = std.simd.u32x8.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn hmac_sha256_copy(
@@ -103,11 +111,12 @@ priv fn hmac_sha256_compress(
     at: u64,
     mut w: [u32; 64],
 ) {
-    let i: u64 = 0u64
-    while i < 16u64 {
-        w[i] = std.bytes.load_u32_be(block, at + i * 4u64)
-        i += 1u64
-    }
+    let bmask = std.simd.u32x8.splat(0x00FF00FFu32)
+    let w0 = hmac_bswap_u32x8(std.simd.u32x8.load(block, at), bmask)
+    let w1 = hmac_bswap_u32x8(std.simd.u32x8.load(block, at + 32u64), bmask)
+    std.simd.u32x8.store_slice(w0, mut w, 0u64)
+    std.simd.u32x8.store_slice(w1, mut w, 8u64)
+    let i: u64 = 16u64
     while i < 64u64 {
         let x15 = w[i - 15u64]
         let s0 = std.u32.rotate_right(x15, 7u32)
@@ -291,14 +300,9 @@ priv fn hmac_sha256_hash_parts(
     blk[63u64] = bit_len.to_u8()
     hmac_sha256_compress(mut h, blk, 0u64, mut w)
 
-    std.bytes.store_u32_be_slice(mut out32, 0u64, h[0])
-    std.bytes.store_u32_be_slice(mut out32, 4u64, h[1])
-    std.bytes.store_u32_be_slice(mut out32, 8u64, h[2])
-    std.bytes.store_u32_be_slice(mut out32, 12u64, h[3])
-    std.bytes.store_u32_be_slice(mut out32, 16u64, h[4])
-    std.bytes.store_u32_be_slice(mut out32, 20u64, h[5])
-    std.bytes.store_u32_be_slice(mut out32, 24u64, h[6])
-    std.bytes.store_u32_be_slice(mut out32, 28u64, h[7])
+    let omask = std.simd.u32x8.splat(0x00FF00FFu32)
+    let digest = hmac_bswap_u32x8(std.simd.u32x8.load_slice(h, 0u64), omask)
+    std.simd.u32x8.store(digest, mut out32, 0u64)
 }
 
 // Core RFC 2104 HMAC-SHA256 over key || message where the message is the
@@ -331,14 +335,14 @@ priv fn hmac_sha256_core(
 
     let ipad: [u8; 64] = [0u8; 64]
     let opad: [u8; 64] = [0u8; 64]
-    let ipad_v = std.simd.u8x16.splat(0x36u8)
-    let opad_v = std.simd.u8x16.splat(0x5Cu8)
+    let ipad_v = std.simd.u8x32.splat(0x36u8)
+    let opad_v = std.simd.u8x32.splat(0x5Cu8)
     let j: u64 = 0u64
     while j < 64u64 {
-        let kv = std.simd.u8x16.load_slice(kblock, j)
-        std.simd.u8x16.store_slice(kv ^ ipad_v, mut ipad, j)
-        std.simd.u8x16.store_slice(kv ^ opad_v, mut opad, j)
-        j += 16u64
+        let kv = std.simd.u8x32.load_slice(kblock, j)
+        std.simd.u8x32.store_slice(kv ^ ipad_v, mut ipad, j)
+        std.simd.u8x32.store_slice(kv ^ opad_v, mut opad, j)
+        j += 32u64
     }
 
     let inner: [u8; 32] = [0u8; 32]
@@ -488,44 +492,26 @@ pub fn native_misc_ct_memeq(a: [u8], b: [u8], len: u32) -> i32 {
     if n > a.len() || n > b.len() {
         return -1i32
     }
-    let diff32 = std.simd.u8x32.splat(0u8)
+    let diff32 = std.simd.u32x8.splat(0u32)
     let i: u64 = 0u64
     while i + 32u64 <= n {
-        let av = std.simd.u8x32.load_slice(a, i)
-        let bv = std.simd.u8x32.load_slice(b, i)
+        let av = std.simd.u32x8.load(a, i)
+        let bv = std.simd.u32x8.load(b, i)
         diff32 = diff32 | (av ^ bv)
         i += 32u64
     }
-    let tail16 = std.simd.u8x16.splat(0u8)
+    let tail16 = std.simd.u32x4.splat(0u32)
     while i + 16u64 <= n {
-        let av = std.simd.u8x16.load_slice(a, i)
-        let bv = std.simd.u8x16.load_slice(b, i)
+        let av = std.simd.u32x4.load(a, i)
+        let bv = std.simd.u32x4.load(b, i)
         tail16 = tail16 | (av ^ bv)
         i += 16u64
     }
-    let lanes32 = std.simd.u8x32.to_array(diff32)
-    let diff: u32 = lanes32[0].to_u32() | lanes32[1].to_u32()
-        | lanes32[2].to_u32() | lanes32[3].to_u32()
-        | lanes32[4].to_u32() | lanes32[5].to_u32()
-        | lanes32[6].to_u32() | lanes32[7].to_u32()
-        | lanes32[8].to_u32() | lanes32[9].to_u32()
-        | lanes32[10].to_u32() | lanes32[11].to_u32()
-        | lanes32[12].to_u32() | lanes32[13].to_u32()
-        | lanes32[14].to_u32() | lanes32[15].to_u32()
-        | lanes32[16].to_u32() | lanes32[17].to_u32()
-        | lanes32[18].to_u32() | lanes32[19].to_u32()
-        | lanes32[20].to_u32() | lanes32[21].to_u32()
-        | lanes32[22].to_u32() | lanes32[23].to_u32()
-        | lanes32[24].to_u32() | lanes32[25].to_u32()
-        | lanes32[26].to_u32() | lanes32[27].to_u32()
-        | lanes32[28].to_u32() | lanes32[29].to_u32()
-        | lanes32[30].to_u32() | lanes32[31].to_u32()
-    let lanes16 = std.simd.u8x16.to_array(tail16)
-    let li: u64 = 0u64
-    while li < 16u64 {
-        diff = diff | lanes16[li].to_u32()
-        li += 1u64
-    }
+    let lanes32 = std.simd.u32x8.to_array(diff32)
+    let diff: u32 = lanes32[0] | lanes32[1] | lanes32[2] | lanes32[3]
+        | lanes32[4] | lanes32[5] | lanes32[6] | lanes32[7]
+    let lanes16 = std.simd.u32x4.to_array(tail16)
+    diff = diff | lanes16[0] | lanes16[1] | lanes16[2] | lanes16[3]
     while i < n {
         diff = diff | (a[i] ^ b[i]).to_u32()
         i += 1u64

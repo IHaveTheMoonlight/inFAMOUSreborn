@@ -282,7 +282,7 @@ pub fn native_net_dgram_ring_pop(
 // Splits the quotient and remainder of rate * elapsed / 1_000_000 so the
 // 65536 scaling never overflows an intermediate u64.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn nring_refill_q16(rate_per_sec: u64, elapsed_us: u64) -> u64 {

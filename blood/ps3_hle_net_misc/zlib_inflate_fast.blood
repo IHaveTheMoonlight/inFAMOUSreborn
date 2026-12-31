@@ -231,9 +231,13 @@ priv fn zinf_read_bits_hot(
     let work_pos = pos
     let work_buf = buf
     let work_cnt = cnt
-    // Prefetch 4 bytes at a time when the buffered bits are insufficient;
-    // fall back to single bytes near the end of the source slice.
-    if work_cnt < need && work_pos + 4u64 <= src_len {
+    // Prefetch 8 bytes into an empty buffer, otherwise 4 bytes when the
+    // buffered bits are insufficient; fall back to single bytes near EOF.
+    if work_cnt == 0u64 && work_pos + 8u64 <= src_len {
+        work_buf = std.bytes.load_u64_le(src, work_pos)
+        work_pos += 8u64
+        work_cnt = 64u64
+    } else if work_cnt < need && work_pos + 4u64 <= src_len {
         work_buf |= std.bytes.load_u32_le(src, work_pos).to_u64() << work_cnt
         work_pos += 4u64
         work_cnt += 32u64
@@ -383,7 +387,11 @@ priv fn zinf_decode_huff_hot(
             if work_pos >= src_len {
                 return -2i32
             }
-            if work_pos + 4u64 <= src_len {
+            if work_pos + 8u64 <= src_len {
+                work_buf = std.bytes.load_u64_le(src, work_pos)
+                work_pos += 8u64
+                work_cnt = 64u64
+            } else if work_pos + 4u64 <= src_len {
                 work_buf = std.bytes.load_u32_le(src, work_pos).to_u64()
                 work_pos += 4u64
                 work_cnt = 32u64

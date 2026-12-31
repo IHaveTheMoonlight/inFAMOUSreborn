@@ -820,9 +820,10 @@ pub fn NpRuntime.import_trophy_json(mut rt: NpRuntime, ctx: i32, json: str) -> u
     let pat_id: [u8] = "\"id\":"
     let pat_ts: [u8] = "\"timestamp\":"
     while i + pat_id.len() <= raw.len() {
-        let hit = true
-        for j in 0u64..pat_id.len() {
-            if raw[i + j] != pat_id[j] { hit = false; break }
+        let hit = for j in 0u64..pat_id.len() {
+            if raw[i + j] != pat_id[j] { break false }
+        } else {
+            true
         }
         if hit {
             let p = i + pat_id.len()
@@ -833,9 +834,10 @@ pub fn NpRuntime.import_trophy_json(mut rt: NpRuntime, ctx: i32, json: str) -> u
                 let ts: u64 = 0u64
                 let q = p
                 while q + pat_ts.len() <= raw.len() && raw[q] != 125u8 {
-                    let thit = true
-                    for j in 0u64..pat_ts.len() {
-                        if raw[q + j] != pat_ts[j] { thit = false; break }
+                    let thit = for j in 0u64..pat_ts.len() {
+                        if raw[q + j] != pat_ts[j] { break false }
+                    } else {
+                        true
                     }
                     if thit {
                         let tp = q + pat_ts.len()

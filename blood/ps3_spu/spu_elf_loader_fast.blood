@@ -199,6 +199,7 @@ priv fn spu_elf_f_zero_bytes(mut dst: [u8], dst_off: u64, len: u64) {
 // and returns 1. Returns 0 for invalid headers, OOB lengths or a too-small
 // out_hdr slice (out_hdr is left untouched).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_elf32_validate_be(
@@ -246,6 +247,7 @@ pub fn native_spu_elf32_validate_be(
 //  -1  out-of-bounds file range, Local Store range, or entry point (or a
 //      missing out_entry slot)
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_elf32_load_to_ls(
@@ -347,6 +349,7 @@ pub fn native_spu_elf32_load_to_ls(
 // The range must fit within both `ls` and the 256 KiB Local Store limit; an
 // out-of-bounds range returns 0.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_ls_code_hash64(ls: [u8], start_lsa: u32, byte_len: u32) -> u64 {
@@ -357,6 +360,25 @@ pub fn native_spu_ls_code_hash64(ls: [u8], start_lsa: u32, byte_len: u32) -> u64
     let n = byte_len.to_u64()
     let h: u64 = SPU_ELF_F_FNV_OFFSET
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        h = (h ^ ls[off + i].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 1u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 2u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 3u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 4u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 5u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 6u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 7u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 8u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 9u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 10u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 11u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 12u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 13u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 14u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 15u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        i += 16u64
+    }
     while i + 8u64 <= n {
         h = (h ^ ls[off + i].to_u64()) * SPU_ELF_F_FNV_PRIME
         h = (h ^ ls[off + i + 1u64].to_u64()) * SPU_ELF_F_FNV_PRIME
@@ -383,6 +405,7 @@ pub fn native_spu_ls_code_hash64(ls: [u8], start_lsa: u32, byte_len: u32) -> u64
 // number of bytes zeroed, or -1 when the range is out of bounds or `byte_len`
 // exceeds the signed 32-bit return range (ls is left untouched on error).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_ls_zero_range_simd(mut ls: [u8], start_lsa: u32, byte_len: u32) -> i32 {

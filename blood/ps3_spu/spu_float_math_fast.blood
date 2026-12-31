@@ -309,6 +309,7 @@ priv fn spu_fm_rcp_x8(v: simd<f32, 8>) -> simd<f32, 8> {
     spu_fm_u32x8_to_f32x8(final_bits)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_spu_rcp_nr_batch_f32x4(
@@ -324,12 +325,16 @@ pub fn native_spu_rcp_nr_batch_f32x4(
         return -1i32
     }
     let i: u64 = 0u64
-    while i + 16u64 <= n {
+    while i + 32u64 <= n {
         let v0 = std.simd.f32x8.load_slice(src, i)
         let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
         std.simd.f32x8.store_slice(spu_fm_rcp_x8(v0), mut dst, i)
         std.simd.f32x8.store_slice(spu_fm_rcp_x8(v1), mut dst, i + 8u64)
-        i += 16u64
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v2), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v3), mut dst, i + 24u64)
+        i += 32u64
     }
     while i + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(src, i)
@@ -523,6 +528,7 @@ priv fn spu_fm_rsqrt_x8(v: simd<f32, 8>) -> simd<f32, 8> {
     spu_fm_u32x8_to_f32x8(final_bits)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_spu_rsqrt_nr_batch_f32x4(
@@ -538,12 +544,16 @@ pub fn native_spu_rsqrt_nr_batch_f32x4(
         return -1i32
     }
     let i: u64 = 0u64
-    while i + 16u64 <= n {
+    while i + 32u64 <= n {
         let v0 = std.simd.f32x8.load_slice(src, i)
         let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
         std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v0), mut dst, i)
         std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v1), mut dst, i + 8u64)
-        i += 16u64
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v2), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v3), mut dst, i + 24u64)
+        i += 32u64
     }
     while i + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(src, i)
@@ -587,17 +597,8 @@ priv fn spu_fm_cflts_saturate_x4(v: simd<f32, 4>) -> simd<i32, 4> {
     let bits = spu_fm_f32x4_to_u32x4(v)
     let exp = (bits >> 23u32) & std.simd.u32x4.splat(0xFFu32)
     let mant = bits & std.simd.u32x4.splat(0x007FFFFFu32)
-    let nan_exp = exp == std.simd.u32x4.splat(0xFFu32)
-    let nan_mask = std.simd.u32x4.select(
-        nan_exp,
-        std.simd.u32x4.select(
-            mant != std.simd.u32x4.splat(0u32),
-            std.simd.u32x4.splat(0xFFFFFFFFu32),
-            std.simd.u32x4.splat(0u32),
-        ),
-        std.simd.u32x4.splat(0u32),
-    )
-    let is_nan = nan_mask != std.simd.u32x4.splat(0u32)
+    let is_nan = (exp == std.simd.u32x4.splat(0xFFu32))
+        & (mant != std.simd.u32x4.splat(0u32))
     let is_zero = (bits & std.simd.u32x4.splat(0x7FFFFFFFu32)) == std.simd.u32x4.splat(0u32)
     let is_neg = (bits & std.simd.u32x4.splat(0x80000000u32)) != std.simd.u32x4.splat(0u32)
     let sat = std.simd.u32x4.select(
@@ -619,17 +620,8 @@ priv fn spu_fm_cflts_saturate_x8(v: simd<f32, 8>) -> simd<i32, 8> {
     let bits = spu_fm_f32x8_to_u32x8(v)
     let exp = (bits >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)
     let mant = bits & std.simd.u32x8.splat(0x007FFFFFu32)
-    let nan_exp = exp == std.simd.u32x8.splat(0xFFu32)
-    let nan_mask = std.simd.u32x8.select(
-        nan_exp,
-        std.simd.u32x8.select(
-            mant != std.simd.u32x8.splat(0u32),
-            std.simd.u32x8.splat(0xFFFFFFFFu32),
-            std.simd.u32x8.splat(0u32),
-        ),
-        std.simd.u32x8.splat(0u32),
-    )
-    let is_nan = nan_mask != std.simd.u32x8.splat(0u32)
+    let is_nan = (exp == std.simd.u32x8.splat(0xFFu32))
+        & (mant != std.simd.u32x8.splat(0u32))
     let is_zero = (bits & std.simd.u32x8.splat(0x7FFFFFFFu32)) == std.simd.u32x8.splat(0u32)
     let is_neg = (bits & std.simd.u32x8.splat(0x80000000u32)) != std.simd.u32x8.splat(0u32)
     let sat = std.simd.u32x8.select(
@@ -659,6 +651,7 @@ priv fn spu_fm_cflts_scaled_x8(v: simd<f32, 8>, lo: simd<f32, 8>, hi: simd<f32, 
     std.simd.f32x8.to_i32(scaled)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_spu_cflts_batch(
@@ -676,12 +669,16 @@ pub fn native_spu_cflts_batch(
     }
     let i: u64 = 0u64
     if scale_exp >= 180u32 {
-        while i + 16u64 <= n {
+        while i + 32u64 <= n {
             let v0 = std.simd.f32x8.load_slice(src, i)
             let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+            let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+            let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
             std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v0), mut dst_i32, i)
             std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v1), mut dst_i32, i + 8u64)
-            i += 16u64
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v2), mut dst_i32, i + 16u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v3), mut dst_i32, i + 24u64)
+            i += 32u64
         }
         while i + 8u64 <= n {
             let v = std.simd.f32x8.load_slice(src, i)
@@ -725,12 +722,16 @@ pub fn native_spu_cflts_batch(
     }
     let lo = std.simd.f32x8.splat(std.f32.from_bits(lo_bits))
     let hi = std.simd.f32x8.splat(std.f32.from_bits(hi_bits))
-    while i + 16u64 <= n {
+    while i + 32u64 <= n {
         let v0 = std.simd.f32x8.load_slice(src, i)
         let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
         std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v0, lo, hi), mut dst_i32, i)
         std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v1, lo, hi), mut dst_i32, i + 8u64)
-        i += 16u64
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v2, lo, hi), mut dst_i32, i + 16u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v3, lo, hi), mut dst_i32, i + 24u64)
+        i += 32u64
     }
     while i + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(src, i)
@@ -849,6 +850,7 @@ priv fn spu_fm_csflt_underflow_x8(v: simd<i32, 8>) -> simd<f32, 8> {
     spu_fm_u32x8_to_f32x8(sign_bits)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_spu_csflt_batch(
@@ -866,12 +868,16 @@ pub fn native_spu_csflt_batch(
     }
     if scale_exp >= 181u32 {
         let i: u64 = 0u64
-        while i + 16u64 <= n {
+        while i + 32u64 <= n {
             let v0 = std.simd.i32x8.load_slice(src_i32, i)
             let v1 = std.simd.i32x8.load_slice(src_i32, i + 8u64)
+            let v2 = std.simd.i32x8.load_slice(src_i32, i + 16u64)
+            let v3 = std.simd.i32x8.load_slice(src_i32, i + 24u64)
             std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v0), mut dst, i)
             std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v1), mut dst, i + 8u64)
-            i += 16u64
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v2), mut dst, i + 16u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v3), mut dst, i + 24u64)
+            i += 32u64
         }
         while i + 8u64 <= n {
             let v = std.simd.i32x8.load_slice(src_i32, i)
@@ -905,12 +911,16 @@ pub fn native_spu_csflt_batch(
 
     let scale = std.f64.from_bits(((1023u32 - scale_exp).to_u64()) << 52u64)
     let i: u64 = 0u64
-    while i + 16u64 <= n {
+    while i + 32u64 <= n {
         let v0 = std.simd.i32x8.load_slice(src_i32, i)
         let v1 = std.simd.i32x8.load_slice(src_i32, i + 8u64)
+        let v2 = std.simd.i32x8.load_slice(src_i32, i + 16u64)
+        let v3 = std.simd.i32x8.load_slice(src_i32, i + 24u64)
         std.simd.f32x8.store_slice(spu_fm_csflt_x8(v0, scale), mut dst, i)
         std.simd.f32x8.store_slice(spu_fm_csflt_x8(v1, scale), mut dst, i + 8u64)
-        i += 16u64
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v2, scale), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v3, scale), mut dst, i + 24u64)
+        i += 32u64
     }
     while i + 8u64 <= n {
         let v = std.simd.i32x8.load_slice(src_i32, i)

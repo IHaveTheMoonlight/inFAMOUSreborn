@@ -205,6 +205,7 @@ priv fn raw_vm_write_from_ls(
 
 // Compute the true on-disk span of a 32-bit big-endian SPU ELF image.
 // Returns 0 if `bytes` is not a valid 32-bit BE ELF header.
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_elf_image_size(bytes: [u8]) -> u64 {
@@ -250,6 +251,7 @@ pub fn spu_elf_image_size(bytes: [u8]) -> u64 {
 // Load a 32-bit Big-Endian SPU ELF directly into `spu.ls`.
 // Copies each PT_LOAD segment to its p_vaddr, zero-fills BSS (p_memsz - p_filesz),
 // sets `spu.pc = e_entry`, and returns `.Ok(e_entry)` on success.
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn load_spu_elf_bytes(mut spu: ps3_cpu_state.SpuContext, bytes: [u8]) -> Result<u32, i32> {
@@ -305,6 +307,7 @@ pub fn load_spu_elf_bytes(mut spu: ps3_cpu_state.SpuContext, bytes: [u8]) -> Res
 // Workload Fingerprint & Registry (port of spu_workload.c)
 // ============================================================================
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn spu_workload_fingerprint(bytes: [u8]) -> u64 {
     ps3_core.fnv1a_64(bytes)
@@ -326,7 +329,7 @@ pub fn SpuWorkloadRegistry.new() -> SpuWorkloadRegistry {
     SpuWorkloadRegistry { entries: [], hash: [0u32; 512] }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn wl_hash_slot(fp: u64) -> u64 {
     let h0 = fp ^ (fp >> 33u64)
@@ -437,6 +440,7 @@ pub const SPU_STOP_THREAD_EXIT: u32 = 0x0102u32
 pub const SPU_STOP_GROUP_EXIT: u32 = 0x0101u32
 pub const SPU_STOP_RECEIVE_EVENT: u32 = 0x0110u32
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_lifted_thread_setup(
@@ -451,12 +455,13 @@ pub fn spu_lifted_thread_setup(
     spu.status = ps3_cpu_state.SPU_STATUS_RUNNING
     spu.stop_code = 0u32
     // lv2 ABI: r3..r6 hold the four 64-bit thread arguments in the high doubleword (w0:w1)
-    for i in 0u64..4u64 {
-        let arg = desc.args[i]
-        spu.gpr[3u64 + i] = ps3_core.U128.from_u64s(arg, 0u64)
-    }
+    spu.gpr[3] = ps3_core.U128.from_u64s(desc.args[0], 0u64)
+    spu.gpr[4] = ps3_core.U128.from_u64s(desc.args[1], 0u64)
+    spu.gpr[5] = ps3_core.U128.from_u64s(desc.args[2], 0u64)
+    spu.gpr[6] = ps3_core.U128.from_u64s(desc.args[3], 0u64)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn spu_classify_stop(spu: ps3_cpu_state.SpuContext) -> SpuLiftedThreadResult {
     let exit_code = spu.gpr[3].w0.to_i32()
@@ -506,12 +511,14 @@ priv fn spu_in_mbox_free(count: u32) -> u32 {
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_mbox_status_word(out_n: u32, in_n: u32, intr_n: u32) -> u32 {
     (out_n & 0xFFu32) | ((spu_in_mbox_free(in_n) & 0xFFu32) << 8u32) | ((intr_n & 0xFFu32) << 16u32)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_raw_is_reg(ea: u32) -> bool {

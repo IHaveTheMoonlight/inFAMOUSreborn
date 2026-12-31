@@ -122,7 +122,7 @@ priv fn nk_shl32_bits(v: u32, sh: u32) -> u32 {
 
 // Fill `byte_len` bytes (a multiple of 16) of a validated slice using 256/128-byte
 // eight/four-way unrolled u8x32 stores, then u8x32/u8x16 tails.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn nk_fill_bytes_simd(
     mut dst: [u8],
@@ -167,6 +167,7 @@ priv fn nk_fill_bytes_simd(
 // 1. eC2C0::0000F620 — local-store quadword fill
 // ----------------------------------------------------------------------------
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_eC2C0_F620(mut ctx: ps3_cpu_state.SpuContext) -> bool {
@@ -281,6 +282,7 @@ priv fn nk_unpack_qaabb_simd(ls: [u8], src_m: u32) -> (simd<f32, 4>, simd<f32, 4
     (fc, fe)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_e3D90_7AE0(mut ctx: ps3_cpu_state.SpuContext) {
@@ -348,6 +350,7 @@ priv fn nk_xform_7598_simd(
     )
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_e3D90_7598(mut ctx: ps3_cpu_state.SpuContext) {
@@ -376,6 +379,7 @@ priv fn nk_sse_min(pmin: simd<f32, 4>, pmax: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(pmin < pmax, pmin, pmax)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_e3D90_4778(mut ctx: ps3_cpu_state.SpuContext) {
@@ -459,6 +463,7 @@ pub fn spu_nk_e3D90_4778(mut ctx: ps3_cpu_state.SpuContext) {
 // 5. e3D90::00004210 — 120-bucket counting sort
 // ----------------------------------------------------------------------------
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_e3D90_4210(mut ctx: ps3_cpu_state.SpuContext) -> bool {
@@ -518,6 +523,21 @@ pub fn spu_nk_e3D90_4210(mut ctx: ps3_cpu_state.SpuContext) -> bool {
     let cnt: [u16; 120] = [0u16; 120]
     let i = 0u32
     let in_off = in_base
+    while i + 4u32 <= count {
+        let k0 = ls[in_off].to_u32()
+        let k1 = ls[in_off + 16u64].to_u32()
+        let k2 = ls[in_off + 32u64].to_u32()
+        let k3 = ls[in_off + 48u64].to_u32()
+        if k0 >= 120u32 || k1 >= 120u32 || k2 >= 120u32 || k3 >= 120u32 {
+            return false
+        }
+        cnt[k0.to_u64()] = cnt[k0.to_u64()] + 1u16
+        cnt[k1.to_u64()] = cnt[k1.to_u64()] + 1u16
+        cnt[k2.to_u64()] = cnt[k2.to_u64()] + 1u16
+        cnt[k3.to_u64()] = cnt[k3.to_u64()] + 1u16
+        in_off += 64u64
+        i = i + 4u32
+    }
     while i < count {
         let k = ls[in_off].to_u32()
         if k >= 120u32 { return false }
@@ -606,6 +626,7 @@ priv fn nk_fi_lane_exact(ra: u32, rb: u32) -> u32 {
     std.f32.to_bits(base - prod)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_fi_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -666,33 +687,26 @@ priv fn nk_cflts_trunc(v: f64) -> u32 {
     v.to_i32().to_u32()
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_cflts_simd(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
     let scale = nk_f64_p2(173i32 - i8_val)
-    let vscale = std.simd.f64x2.splat(scale)
-    let p0 = std.simd.f64x2.mul(
-        std.simd.f64x2.from_array([
+    let scaled = std.simd.f64x4.mul(
+        std.simd.f64x4.from_array([
             std.f32.from_bits(nk_xf_bits(a.w0)).to_f64(),
             std.f32.from_bits(nk_xf_bits(a.w1)).to_f64(),
-        ]),
-        vscale,
-    )
-    let p1 = std.simd.f64x2.mul(
-        std.simd.f64x2.from_array([
             std.f32.from_bits(nk_xf_bits(a.w2)).to_f64(),
             std.f32.from_bits(nk_xf_bits(a.w3)).to_f64(),
         ]),
-        vscale,
+        std.simd.f64x4.splat(scale),
     )
-    let q0 = std.simd.f64x2.to_array(p0)
-    let q1 = std.simd.f64x2.to_array(p1)
+    let q = std.simd.f64x4.to_array(scaled)
     ps3_core.U128.from_u32s(
-        nk_cflts_trunc(q0[0]),
-        nk_cflts_trunc(q0[1]),
-        nk_cflts_trunc(q1[0]),
-        nk_cflts_trunc(q1[1]),
+        nk_cflts_trunc(q[0]),
+        nk_cflts_trunc(q[1]),
+        nk_cflts_trunc(q[2]),
+        nk_cflts_trunc(q[3]),
     )
 }
 

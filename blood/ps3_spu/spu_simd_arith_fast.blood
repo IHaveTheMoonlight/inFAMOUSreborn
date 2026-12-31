@@ -107,6 +107,7 @@ priv fn spu_arith_i32x8_to_u32x8(v: simd<i32, 8>) -> simd<u32, 8> {
     std.simd.u32x8.load(tmp, 0u64)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_spu_mpya_be_batch(
@@ -130,6 +131,30 @@ pub fn native_spu_mpya_be_batch(
 
     let q: u64 = 0u64
     let off: u64 = 0u64
+    while q + 8u64 <= n {
+        let aw0 = spu_arith_load_be_u32x8(a_be, off)
+        let bw0 = spu_arith_load_be_u32x8(b_be, off)
+        let cw0 = spu_arith_load_be_u32x8(c_be, off)
+        let aw1 = spu_arith_load_be_u32x8(a_be, off + 32u64)
+        let bw1 = spu_arith_load_be_u32x8(b_be, off + 32u64)
+        let cw1 = spu_arith_load_be_u32x8(c_be, off + 32u64)
+        let aw2 = spu_arith_load_be_u32x8(a_be, off + 64u64)
+        let bw2 = spu_arith_load_be_u32x8(b_be, off + 64u64)
+        let cw2 = spu_arith_load_be_u32x8(c_be, off + 64u64)
+        let aw3 = spu_arith_load_be_u32x8(a_be, off + 96u64)
+        let bw3 = spu_arith_load_be_u32x8(b_be, off + 96u64)
+        let cw3 = spu_arith_load_be_u32x8(c_be, off + 96u64)
+        let p0 = spu_arith_sx16_x8(aw0) * spu_arith_sx16_x8(bw0)
+        let p1 = spu_arith_sx16_x8(aw1) * spu_arith_sx16_x8(bw1)
+        let p2 = spu_arith_sx16_x8(aw2) * spu_arith_sx16_x8(bw2)
+        let p3 = spu_arith_sx16_x8(aw3) * spu_arith_sx16_x8(bw3)
+        spu_arith_store_be_u32x8(mut out_be, off, std.simd.u32x8.wrapping_add(p0, cw0))
+        spu_arith_store_be_u32x8(mut out_be, off + 32u64, std.simd.u32x8.wrapping_add(p1, cw1))
+        spu_arith_store_be_u32x8(mut out_be, off + 64u64, std.simd.u32x8.wrapping_add(p2, cw2))
+        spu_arith_store_be_u32x8(mut out_be, off + 96u64, std.simd.u32x8.wrapping_add(p3, cw3))
+        off += 128u64
+        q += 8u64
+    }
     while q + 4u64 <= n {
         let aw0 = spu_arith_load_be_u32x8(a_be, off)
         let bw0 = spu_arith_load_be_u32x8(b_be, off)
@@ -174,6 +199,7 @@ pub fn native_spu_mpya_be_batch(
 // identity `(a | b) - ((a ^ b) >> 1)` equals `(a + b + 1) >> 1` for all u8
 // inputs and never widens, so there is no 16-bit overflow.
 // ----------------------------------------------------------------------------
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_spu_avgb_batch(
@@ -252,6 +278,7 @@ pub fn native_spu_avgb_batch(
 // Cell SPU `cntb rt, ra`: exact 8-bit population count of every byte of each
 // quadword using the portable `std.simd.u8x32.popcount` intrinsic.
 // ----------------------------------------------------------------------------
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_spu_cntb_batch(
@@ -306,6 +333,7 @@ pub fn native_spu_cntb_batch(
 // 4-byte sums per u8x32 (two quadwords), and the two halfword sums are packed
 // into each output word before big-endian storage.
 // ----------------------------------------------------------------------------
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_spu_sumb_be_batch(
@@ -328,6 +356,30 @@ pub fn native_spu_sumb_be_batch(
     let shift16 = std.simd.u32x8.splat(16u32)
     let q: u64 = 0u64
     let off: u64 = 0u64
+    while q + 8u64 <= n {
+        let av0 = std.simd.u8x32.load(a_be, off)
+        let bv0 = std.simd.u8x32.load(b_be, off)
+        let av1 = std.simd.u8x32.load(a_be, off + 32u64)
+        let bv1 = std.simd.u8x32.load(b_be, off + 32u64)
+        let av2 = std.simd.u8x32.load(a_be, off + 64u64)
+        let bv2 = std.simd.u8x32.load(b_be, off + 64u64)
+        let av3 = std.simd.u8x32.load(a_be, off + 96u64)
+        let bv3 = std.simd.u8x32.load(b_be, off + 96u64)
+        let pa0 = spu_arith_i32x8_to_u32x8(std.simd.u8x32.usdot(zero8, av0, ones8))
+        let pb0 = spu_arith_i32x8_to_u32x8(std.simd.u8x32.usdot(zero8, bv0, ones8))
+        let pa1 = spu_arith_i32x8_to_u32x8(std.simd.u8x32.usdot(zero8, av1, ones8))
+        let pb1 = spu_arith_i32x8_to_u32x8(std.simd.u8x32.usdot(zero8, bv1, ones8))
+        let pa2 = spu_arith_i32x8_to_u32x8(std.simd.u8x32.usdot(zero8, av2, ones8))
+        let pb2 = spu_arith_i32x8_to_u32x8(std.simd.u8x32.usdot(zero8, bv2, ones8))
+        let pa3 = spu_arith_i32x8_to_u32x8(std.simd.u8x32.usdot(zero8, av3, ones8))
+        let pb3 = spu_arith_i32x8_to_u32x8(std.simd.u8x32.usdot(zero8, bv3, ones8))
+        spu_arith_store_be_u32x8(mut out_be, off, (pb0 << shift16) | pa0)
+        spu_arith_store_be_u32x8(mut out_be, off + 32u64, (pb1 << shift16) | pa1)
+        spu_arith_store_be_u32x8(mut out_be, off + 64u64, (pb2 << shift16) | pa2)
+        spu_arith_store_be_u32x8(mut out_be, off + 96u64, (pb3 << shift16) | pa3)
+        q += 8u64
+        off += 128u64
+    }
     while q + 4u64 <= n {
         let av0 = std.simd.u8x32.load(a_be, off)
         let bv0 = std.simd.u8x32.load(b_be, off)

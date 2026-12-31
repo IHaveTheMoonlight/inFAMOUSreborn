@@ -96,7 +96,7 @@ priv fn mfc_fast_copy_bytes(
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_mfc_copy_aligned16(
@@ -180,7 +180,7 @@ priv fn mfc_fast_check_transfer(
 // `(lsa & ~15) | (eal & 15)` and `lsa` advances by `align_up(size, 16)`.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_mfc_exec_get_list(
@@ -260,7 +260,7 @@ pub fn native_spu_mfc_exec_get_list(
 // byte is written, and MMIO/OOB/stall entries stop the list cleanly.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_mfc_exec_put_list(
@@ -349,7 +349,7 @@ priv fn mfc_fast_eq_mask(a: u32, b: u32) -> u32 {
     0u32.wrapping_sub(nonzero ^ 1u32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_mfc_tag_status_update(

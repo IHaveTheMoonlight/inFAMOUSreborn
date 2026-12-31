@@ -66,18 +66,24 @@ static inline int ps3_sem_destroy(ps3_sem_t* s)
     return 0;
 }
 
-/* Try to take one unit without blocking. ACQ_REL on success publishes the
- * take and acquires the poster's release; failure legs acquire the value
- * they observed. */
-static inline int ps3_sem_try_dec(ps3_sem_impl* p)
+/* Take one unit from a count value the caller already read. A RELAXED gate
+ * load is enough to notice a non-zero count; the successful CAS's ACQ_REL
+ * supplies the acquire for the take and publishes it, while failure legs
+ * acquire the value they observed. */
+static inline int ps3_sem_try_dec_val(ps3_sem_impl* p, unsigned c)
 {
-    unsigned c = __atomic_load_n(&p->count, __ATOMIC_ACQUIRE);
     while (c != 0u) {
         if (__atomic_compare_exchange_n(&p->count, &c, c - 1u, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return 1;
     }
     return 0;
+}
+
+/* Try to take one unit without blocking. */
+static inline int ps3_sem_try_dec(ps3_sem_impl* p)
+{
+    return ps3_sem_try_dec_val(p, __atomic_load_n(&p->count, __ATOMIC_RELAXED));
 }
 
 /* Same take, but the load participates in the SEQ_CST waiters/count
@@ -112,9 +118,10 @@ static inline int ps3_sem_post(ps3_sem_t* s)
 static inline void ps3_sem_wait_slow(ps3_sem_impl* p)
 {
     pthread_mutex_lock(&p->m);
-    /* A plain load gates the CAS: the slow path is usually entered with the
+    /* A relaxed load gates the CAS: the slow path is usually entered with the
      * count already at zero, where a failing locked CAS is pure overhead. */
-    if (__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) != 0u && ps3_sem_try_dec(p)) {
+    unsigned c = __atomic_load_n(&p->count, __ATOMIC_RELAXED);
+    if (c != 0u && ps3_sem_try_dec_val(p, c)) {
         pthread_mutex_unlock(&p->m);
         return;
     }
@@ -162,8 +169,10 @@ static inline int ps3_sem_timedwait(ps3_sem_t* s, const struct timespec* abs_dea
         return 0;
 
     pthread_mutex_lock(&p->m);
-    /* As in wait_slow: avoid a failing locked CAS when count is still zero. */
-    if (__atomic_load_n(&p->count, __ATOMIC_SEQ_CST) != 0u && ps3_sem_try_dec_seq(p)) {
+    /* As in wait_slow: avoid a failing locked CAS when count is still zero.
+     * No waiter is published yet, so the non-SEQ_CST take is safe here. */
+    unsigned c = __atomic_load_n(&p->count, __ATOMIC_RELAXED);
+    if (c != 0u && ps3_sem_try_dec_val(p, c)) {
         pthread_mutex_unlock(&p->m);
         return 0;
     }

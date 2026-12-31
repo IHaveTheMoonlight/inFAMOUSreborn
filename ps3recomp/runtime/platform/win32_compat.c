@@ -415,16 +415,16 @@ static unsigned long long obj_next_due_locked(const ps3_obj* o)
 }
 
 /* Wait on `cv` (with s_lock) until `deadline_ns` (monotonic; 0 = forever),
- * capped by `due_ns` when non-zero. Returns 0 on wake, ETIMEDOUT past the
- * deadline. Call with s_lock held. */
+ * capped by `due_ns` when non-zero. `now` is the caller's current monotonic
+ * reading whenever the wait is bounded; only an unbounded wait ignores it.
+ * Returns 0 on wake, ETIMEDOUT past the deadline. Call with s_lock held. */
 static int wait_until_locked(pthread_cond_t* cv, unsigned long long deadline_ns,
-                             unsigned long long due_ns)
+                             unsigned long long due_ns, unsigned long long now)
 {
     unsigned long long target = deadline_ns;
     if (due_ns && (!target || due_ns < target)) target = due_ns;
     if (!target) return pthread_cond_wait(cv, &s_lock);
 
-    unsigned long long now = mono_ns();
     if (deadline_ns && now >= deadline_ns) return ETIMEDOUT;
     if (now >= target) return 0;               /* a timer came due: re-check */
 
@@ -455,11 +455,6 @@ static int wait_until_locked(pthread_cond_t* cv, unsigned long long deadline_ns,
     if (rc == ETIMEDOUT && (!deadline_ns || mono_ns() < deadline_ns)) rc = 0;
 #endif
     return rc;
-}
-
-static unsigned long long deadline_from_ms(DWORD ms)
-{
-    return ms == INFINITE ? 0ull : mono_ns() + (unsigned long long)ms * 1000000ull;
 }
 
 /* --- events ---------------------------------------------------------------- */
@@ -1475,17 +1470,28 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
     }
 
     /* Defer the clock read until the wait actually has to sleep, so an
-     * already-signaled object never pays for it. */
+     * already-signaled object never pays for it, and take the reference only
+     * once the wait can drop s_lock: CloseHandle cannot free the object while
+     * s_lock is held, so an immediate consume needs no refcount churn. */
     unsigned long long deadline = 0ull;
     int deadline_set = (ms == INFINITE);
+    int timed = (ms != INFINITE);
+    int ref_held = 0;
     pthread_mutex_lock(&s_lock);
-    o->refs++;                   /* the object must outlive the wait even if closed meanwhile */
     for (;;) {
         unsigned long long now = is_timer ? mono_ns() : 0ull;
         if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; break; }
-        if (!deadline_set) { deadline = deadline_from_ms(ms); deadline_set = 1; }
+        if (!ref_held) { o->refs++; ref_held = 1; }
+        if (timed) {
+            if (!is_timer) now = mono_ns();
+            if (!deadline_set) {
+                deadline = now + (unsigned long long)ms * 1000000ull;
+                deadline_set = 1;
+            }
+        }
         o->waiters++;
-        int wrc = wait_until_locked(&o->cv, deadline, is_timer ? obj_next_due_locked(o) : 0ull);
+        int wrc = wait_until_locked(&o->cv, deadline,
+                                    is_timer ? obj_next_due_locked(o) : 0ull, now);
         o->waiters--;
         if (wrc == ETIMEDOUT) {
             /* One last look: the state may have changed exactly at the deadline. */
@@ -1494,7 +1500,7 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
             break;
         }
     }
-    obj_release_locked(o);
+    if (ref_held) obj_release_locked(o);
     pthread_mutex_unlock(&s_lock);
     if (result == WAIT_TIMEOUT) SetLastError(ERROR_TIMEOUT);
     return result;
@@ -1548,15 +1554,28 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
 
     unsigned long long deadline = 0ull;
     int deadline_set = (ms == INFINITE);
-    pthread_once(&s_wait_once, wait_conds_init);
+    int timed = (ms != INFINITE);
+    int registered = 0;          /* refs taken and s_multi_waiters incremented */
 
     pthread_mutex_lock(&s_lock);
-    for (DWORD i = 0; i < count; i++) objs[i]->refs++;
-    s_multi_waiters++;
     for (;;) {
         unsigned long long now = has_timer ? mono_ns() : 0ull;
         if (wait_check_locked(objs, count, wait_all, now, &result)) break;
-        if (!deadline_set) { deadline = deadline_from_ms(ms); deadline_set = 1; }
+        if (!registered) {
+            /* Only a wait that can sleep needs the condvar, the references
+             * and the multi-object waiter count; a ready set pays none. */
+            pthread_once(&s_wait_once, wait_conds_init);
+            for (DWORD i = 0; i < count; i++) objs[i]->refs++;
+            s_multi_waiters++;
+            registered = 1;
+        }
+        if (timed) {
+            if (!has_timer) now = mono_ns();
+            if (!deadline_set) {
+                deadline = now + (unsigned long long)ms * 1000000ull;
+                deadline_set = 1;
+            }
+        }
         unsigned long long due = 0;
         if (has_timer) {
             for (DWORD i = 0; i < count; i++) {
@@ -1564,10 +1583,12 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
                 if (d && (!due || d < due)) due = d;
             }
         }
-        if (wait_until_locked(&s_multi, deadline, due) == ETIMEDOUT) break;
+        if (wait_until_locked(&s_multi, deadline, due, now) == ETIMEDOUT) break;
     }
-    s_multi_waiters--;
-    for (DWORD i = 0; i < count; i++) obj_release_locked(objs[i]);
+    if (registered) {
+        s_multi_waiters--;
+        for (DWORD i = 0; i < count; i++) obj_release_locked(objs[i]);
+    }
     pthread_mutex_unlock(&s_lock);
     if (result == WAIT_TIMEOUT) SetLastError(ERROR_TIMEOUT);
     return result;
@@ -1652,7 +1673,7 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
             return FALSE;
         }
         unsigned b = pl_bucket(address);
-        unsigned long long deadline = (ms == INFINITE) ? 0ull : deadline_from_ms(ms);
+        unsigned long long deadline = 0ull;
         __atomic_fetch_add(&s_pl_w[b].packed, 1ull, __ATOMIC_SEQ_CST);
         BOOL ok = TRUE;
         for (;;) {
@@ -1660,9 +1681,14 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
                 break;
             struct timespec rel;
             struct timespec* ptimeout = NULL;
-            if (deadline) {
+            if (ms != INFINITE) {
                 unsigned long long now = mono_ns();
-                if (now >= deadline) { ok = FALSE; break; }
+                if (!deadline) {
+                    deadline = now + (unsigned long long)ms * 1000000ull;
+                } else if (now >= deadline) {
+                    ok = FALSE;
+                    break;
+                }
                 unsigned long long rem = deadline - now;
                 rel.tv_sec  = (time_t)(rem / 1000000000ull);
                 rel.tv_nsec = (long)(rem % 1000000000ull);
@@ -1731,7 +1757,7 @@ static inline void ps3__wake_addr(PVOID address, int wake_all)
     if (__builtin_expect(!address, 0)) return;
     unsigned b = pl_bucket(address);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    uint64_t w = __atomic_load_n(&s_pl_w[b].packed, __ATOMIC_RELAXED);
+    uint64_t w = __atomic_load_n(&s_pl_w[b].packed, __ATOMIC_ACQUIRE);
     if (__builtin_expect(w == 0ull, 1)) return;
 #if defined(__linux__)
     if (((uint32_t)w != 0u) && (((uintptr_t)address & 3u) == 0))
@@ -1741,7 +1767,8 @@ static inline void ps3__wake_addr(PVOID address, int wake_all)
     (void)wake_all;
 #endif
     if ((w >> 32) != 0ull) {
-        pthread_once(&s_pl_once, pl_init);
+        /* A parking-lot waiter registers only after pl_init(), so the buckets
+         * are already initialised whenever the high word is non-zero. */
         pthread_mutex_lock(&s_pl[b].m);
         pthread_cond_broadcast(&s_pl[b].c);
         pthread_mutex_unlock(&s_pl[b].m);

@@ -377,17 +377,17 @@ PS3__ILK_DEFINE(ll, long long)   /* LONG64 */
 /* Overloads cannot carry C linkage, and this section sits inside extern "C". */
 extern "C++" {
 #define PS3__ILK_OVERLOADS(NAME, OP) \
-static inline int       NAME(volatile int* t)       { return ps3__ilk_##OP##_i(t); } \
-static inline long      NAME(volatile long* t)      { return ps3__ilk_##OP##_l(t); } \
-static inline long long NAME(volatile long long* t) { return ps3__ilk_##OP##_ll(t); }
+static PS3__ALWAYS_INLINE int       NAME(volatile int* t)       { return ps3__ilk_##OP##_i(t); } \
+static PS3__ALWAYS_INLINE long      NAME(volatile long* t)      { return ps3__ilk_##OP##_l(t); } \
+static PS3__ALWAYS_INLINE long long NAME(volatile long long* t) { return ps3__ilk_##OP##_ll(t); }
 #define PS3__ILK_OVERLOADS2(NAME, OP) \
-static inline int       NAME(volatile int* t, int v)             { return ps3__ilk_##OP##_i(t, v); } \
-static inline long      NAME(volatile long* t, long v)           { return ps3__ilk_##OP##_l(t, v); } \
-static inline long long NAME(volatile long long* t, long long v) { return ps3__ilk_##OP##_ll(t, v); }
+static PS3__ALWAYS_INLINE int       NAME(volatile int* t, int v)             { return ps3__ilk_##OP##_i(t, v); } \
+static PS3__ALWAYS_INLINE long      NAME(volatile long* t, long v)           { return ps3__ilk_##OP##_l(t, v); } \
+static PS3__ALWAYS_INLINE long long NAME(volatile long long* t, long long v) { return ps3__ilk_##OP##_ll(t, v); }
 #define PS3__ILK_OVERLOADS3(NAME) \
-static inline int       NAME(volatile int* t, int x, int c)                        { return ps3__ilk_cas_i(t, x, c); } \
-static inline long      NAME(volatile long* t, long x, long c)                     { return ps3__ilk_cas_l(t, x, c); } \
-static inline long long NAME(volatile long long* t, long long x, long long c)      { return ps3__ilk_cas_ll(t, x, c); }
+static PS3__ALWAYS_INLINE int       NAME(volatile int* t, int x, int c)                        { return ps3__ilk_cas_i(t, x, c); } \
+static PS3__ALWAYS_INLINE long      NAME(volatile long* t, long x, long c)                     { return ps3__ilk_cas_l(t, x, c); } \
+static PS3__ALWAYS_INLINE long long NAME(volatile long long* t, long long x, long long c)      { return ps3__ilk_cas_ll(t, x, c); }
 PS3__ILK_OVERLOADS(InterlockedIncrement, inc)
 PS3__ILK_OVERLOADS(InterlockedDecrement, dec)
 PS3__ILK_OVERLOADS2(InterlockedExchange, xchg)

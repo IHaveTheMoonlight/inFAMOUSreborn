@@ -182,6 +182,44 @@ static inline __attribute__((always_inline)) __m256 e9_ptr_ld_f256(const uint8_t
     return e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(raw, e9_bswap_mask256())));
 }
 
+/* Load two consecutive 64-byte LS records at p (128 contiguous bytes) as four
+ * {record0.qN, record1.qN} YMM pairs using four 256-bit loads + lane permutes,
+ * instead of eight 128-bit loads + inserts.  p is 16-byte aligned. */
+static inline __attribute__((always_inline)) void e9_ld_2x64_f(
+    const uint8_t* __restrict p, __m256i bs,
+    __m256* q0, __m256* q1, __m256* q2, __m256* q3)
+{
+    const __m256i a0 = _mm256_loadu_si256((const __m256i*)(p + 0u));
+    const __m256i a1 = _mm256_loadu_si256((const __m256i*)(p + 32u));
+    const __m256i b0 = _mm256_loadu_si256((const __m256i*)(p + 64u));
+    const __m256i b1 = _mm256_loadu_si256((const __m256i*)(p + 96u));
+    const __m256i r0 = _mm256_permute2x128_si256(a0, b0, 0x20);
+    const __m256i r1 = _mm256_permute2x128_si256(a0, b0, 0x31);
+    const __m256i r2 = _mm256_permute2x128_si256(a1, b1, 0x20);
+    const __m256i r3 = _mm256_permute2x128_si256(a1, b1, 0x31);
+    *q0 = e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(r0, bs)));
+    *q1 = e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(r1, bs)));
+    *q2 = e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(r2, bs)));
+    *q3 = e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(r3, bs)));
+}
+
+/* Load two consecutive 48-byte LS records at p (96 contiguous bytes) as three
+ * {record0.qN, record1.qN} YMM pairs with three 256-bit loads + lane permutes. */
+static inline __attribute__((always_inline)) void e9_ld_2x48_f(
+    const uint8_t* __restrict p, __m256i bs,
+    __m256* q0, __m256* q1, __m256* q2)
+{
+    const __m256i a = _mm256_loadu_si256((const __m256i*)(p + 0u));  /* r0.q0 | r0.q1 */
+    const __m256i b = _mm256_loadu_si256((const __m256i*)(p + 32u)); /* r0.q2 | r1.q0 */
+    const __m256i c = _mm256_loadu_si256((const __m256i*)(p + 64u)); /* r1.q1 | r1.q2 */
+    const __m256i r0 = _mm256_permute2x128_si256(a, b, 0x30); /* r0.q0 | r1.q0 */
+    const __m256i r1 = _mm256_permute2x128_si256(a, c, 0x21); /* r0.q1 | r1.q1 */
+    const __m256i r2 = _mm256_permute2x128_si256(b, c, 0x30); /* r0.q2 | r1.q2 */
+    *q0 = e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(r0, bs)));
+    *q1 = e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(r1, bs)));
+    *q2 = e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(r2, bs)));
+}
+
 static inline __attribute__((always_inline)) void e9_st_pair_f(uint8_t* __restrict p0, uint8_t* __restrict p1, __m256 v) {
     __m256i be = _mm256_shuffle_epi8(_mm256_castps_si256(v), e9_bswap_mask256());
     _mm_store_si128((__m128i*)p0, _mm256_castsi256_si128(be));
@@ -238,22 +276,23 @@ static inline __attribute__((always_inline)) __m128i e9_selb_v(__m128i a, __m128
     return _mm_or_si128(_mm_and_si128(b, m), _mm_andnot_si128(m, a));
 }
 
-/* Direct __m128i branchless spu_frsqest (avoids u128 marshaling and vpgatherdd penalties
- * across AMD/Intel/NVIDIA). Bit-exact with spu_helpers.h spu_frsqest for all 2^32 inputs. */
-static inline __attribute__((always_inline)) uint32_t e9_frsqest_lane(uint32_t bits) {
-    uint32_t exp  = (bits >> 23) & 0xFFu;
-    uint32_t rexp = exp ? (190u - ((exp + 1u) >> 1)) : 0xFFu;
-    return (rexp << 23) | (spu_frsqest_fraction_lut[(bits >> 18) & 0x3Fu] & 0x7FFFFFu);
-}
-
 static inline __attribute__((always_inline)) __m128i e9_frsqest_m(__m128i a) {
-    uint32_t w0 = (uint32_t)_mm_cvtsi128_si32(a);
-    uint32_t w1 = (uint32_t)_mm_extract_epi32(a, 1);
-    uint32_t w2 = (uint32_t)_mm_extract_epi32(a, 2);
-    uint32_t w3 = (uint32_t)_mm_extract_epi32(a, 3);
-    return _mm_setr_epi32(
-        (int)e9_frsqest_lane(w0), (int)e9_frsqest_lane(w1),
-        (int)e9_frsqest_lane(w2), (int)e9_frsqest_lane(w3));
+    /* Exponent/rexp are pure SIMD; only the 64-entry fraction LUT gather stays scalar. */
+    const __m128i ex = _mm_and_si128(_mm_srli_epi32(a, 23), _mm_set1_epi32(0xFF));
+    __m128i rexp = _mm_sub_epi32(_mm_set1_epi32(190),
+                                 _mm_srli_epi32(_mm_add_epi32(ex, _mm_set1_epi32(1)), 1));
+    rexp = _mm_blendv_epi8(rexp, _mm_set1_epi32(0xFF),
+                           _mm_cmpeq_epi32(ex, _mm_setzero_si128()));
+    const uint32_t w0 = (uint32_t)_mm_cvtsi128_si32(a);
+    const uint32_t w1 = (uint32_t)_mm_extract_epi32(a, 1);
+    const uint32_t w2 = (uint32_t)_mm_extract_epi32(a, 2);
+    const uint32_t w3 = (uint32_t)_mm_extract_epi32(a, 3);
+    const __m128i fr = _mm_setr_epi32(
+        (int)(spu_frsqest_fraction_lut[(w0 >> 18) & 0x3Fu] & 0x7FFFFFu),
+        (int)(spu_frsqest_fraction_lut[(w1 >> 18) & 0x3Fu] & 0x7FFFFFu),
+        (int)(spu_frsqest_fraction_lut[(w2 >> 18) & 0x3Fu] & 0x7FFFFFu),
+        (int)(spu_frsqest_fraction_lut[(w3 >> 18) & 0x3Fu] & 0x7FFFFFu));
+    return _mm_or_si128(_mm_slli_epi32(rexp, 23), fr);
 }
 
 static __attribute__((noinline)) __m128i e9_fi_m_slow(__m128i A, __m128i B) {
@@ -305,8 +344,13 @@ static inline __attribute__((always_inline)) __m128i e9_fi_from_frsqest(__m128i 
 }
 
 #ifdef __AVX2__
-/* Branchless 8-lane pure-YMM spu_frsqest fraction LUT (zero GPR crossings / pinsrd). */
+/* Branchless 8-lane pure-YMM spu_frsqest fraction LUT (zero GPR crossings / pinsrd).
+ * Clang's memory-folded broadcasts make the 4-table even-lookup + 3 deltas cheaper;
+ * GCC rematerializes each scalar delta broadcast (3 uops each), so the 8-table full
+ * lookup (7 blends, no corrections/constant broadcasts) is faster there.  Both
+ * produce the identical 64-entry table. */
 static inline __attribute__((always_inline)) __m256i e9_frsqest_lut8(__m256i idx) {
+#if defined(__clang__)
     static const __attribute__((aligned(32))) uint32_t k_even[32] = {
         0x350160, 0x2F993D, 0x2AA523, 0x26190D, 0x21E4F9, 0x1E00E9, 0x1A5CD9, 0x16F8CB,
         0x13CCC0, 0x10CCB3, 0x0E00AA, 0x0B58A1, 0x08D498, 0x067491, 0x043089, 0x020C83,
@@ -327,6 +371,36 @@ static inline __attribute__((always_inline)) __m256i e9_frsqest_lut8(__m256i idx
     res = _mm256_xor_si256(res, _mm256_and_si256(_mm256_cmpeq_epi32(idx, _mm256_set1_epi32(33)), _mm256_set1_epi32(0x7FFDF4 ^ 0x7FD1DE)));
     res = _mm256_xor_si256(res, _mm256_and_si256(_mm256_cmpeq_epi32(idx, _mm256_set1_epi32(35)), _mm256_set1_epi32(0x7859C8 ^ 0x783DBA)));
     return res;
+#else
+    static const __attribute__((aligned(32))) uint32_t k_lut[64] = {
+        0x350160, 0x34E954, 0x2F993D, 0x2F993D, 0x2AA523, 0x2AA523, 0x26190D, 0x26190D,
+        0x21E4F9, 0x21E4F9, 0x1E00E9, 0x1E00E9, 0x1A5CD9, 0x1A5CD9, 0x16F8CB, 0x16F8CB,
+        0x13CCC0, 0x13CCC0, 0x10CCB3, 0x10CCB3, 0x0E00AA, 0x0E00AA, 0x0B58A1, 0x0B58A1,
+        0x08D498, 0x08D498, 0x067491, 0x067491, 0x043089, 0x043089, 0x020C83, 0x020C83,
+        0x7FFDF4, 0x7FD1DE, 0x7859C8, 0x783DBA, 0x71559C, 0x71559C, 0x6AE57C, 0x6AE57C,
+        0x64F561, 0x64F561, 0x5F7149, 0x5F7149, 0x5A4D33, 0x5A4D33, 0x55811F, 0x55811F,
+        0x51050F, 0x51050F, 0x4CC8FE, 0x4CC8FE, 0x48D0F0, 0x48D0F0, 0x4510E4, 0x4510E4,
+        0x4180D7, 0x4180D7, 0x3E24CC, 0x3E24CC, 0x3AF4C3, 0x3AF4C3, 0x37E8BA, 0x37E8BA
+    };
+    const __m256 r0 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[0]),  idx);
+    const __m256 r1 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[8]),  idx);
+    const __m256 r2 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[16]), idx);
+    const __m256 r3 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[24]), idx);
+    const __m256 r4 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[32]), idx);
+    const __m256 r5 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[40]), idx);
+    const __m256 r6 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[48]), idx);
+    const __m256 r7 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[56]), idx);
+    const __m256 m3 = _mm256_castsi256_ps(_mm256_slli_epi32(idx, 28));
+    const __m256 m4 = _mm256_castsi256_ps(_mm256_slli_epi32(idx, 27));
+    const __m256 m5 = _mm256_castsi256_ps(_mm256_slli_epi32(idx, 26));
+    const __m256 a0 = _mm256_blendv_ps(r0, r1, m3);
+    const __m256 a1 = _mm256_blendv_ps(r2, r3, m3);
+    const __m256 a2 = _mm256_blendv_ps(r4, r5, m3);
+    const __m256 a3 = _mm256_blendv_ps(r6, r7, m3);
+    const __m256 b0 = _mm256_blendv_ps(a0, a1, m4);
+    const __m256 b1 = _mm256_blendv_ps(a2, a3, m4);
+    return _mm256_castps_si256(_mm256_blendv_ps(b0, b1, m5));
+#endif
 }
 
 static inline __attribute__((always_inline)) __m256i e9_frsqest8_m(__m256i a) {
@@ -460,14 +534,11 @@ __attribute__((noinline)) static int spu_nk_e9D68_80B8_args(
                 _mm_prefetch((const char*)(sp + (uint32_t)(i + 5) * 64u), _MM_HINT_T0);
             }
             const uint8_t* s0 = sp + (uint32_t)i * 64u;
-            const uint8_t* s1 = s0 + 64u;
             uint8_t* d0 = dp + (uint32_t)i * 64u;
             uint8_t* d1 = d0 + 64u;
 
-            __m256 v0 = e9_ld_pair_f(s0 + 0u,  s1 + 0u);
-            __m256 v1 = e9_ld_pair_f(s0 + 16u, s1 + 16u);
-            __m256 v2 = e9_ld_pair_f(s0 + 32u, s1 + 32u);
-            __m256 v3 = e9_ld_pair_f(s0 + 48u, s1 + 48u);
+            __m256 v0, v1, v2, v3;
+            e9_ld_2x64_f(s0, bs256, &v0, &v1, &v2, &v3);
 
             __m256 s = _mm256_blend_ps(v3, yones, 0x88);
             __m256 a = _mm256_mul_ps(v0, s);
@@ -616,32 +687,32 @@ __attribute__((noinline)) static int spu_nk_e9D68_8248_args(
                 _mm_prefetch((const char*)(sp2 + (uint32_t)(i + 4) * 48u), _MM_HINT_T0);
             }
             const uint8_t* s10 = sp1 + (uint32_t)i * 64u;
-            const uint8_t* s11 = s10 + 64u;
             const uint8_t* s20 = sp2 + (uint32_t)i * 48u;
-            const uint8_t* s21 = s20 + 48u;
             uint8_t* d0 = dp + (uint32_t)i * 64u;
             uint8_t* d1 = d0 + 64u;
 
-            __m256 s  = _mm256_blend_ps(e9_ld_pair_f(s10 + 48u, s11 + 48u), yones, 0x88);
-            __m256 j0 = e9_ld_pair_f(s20 + 0u,  s21 + 0u);
-            __m256 j1 = e9_ld_pair_f(s20 + 16u, s21 + 16u);
-            __m256 j2 = e9_ld_pair_f(s20 + 32u, s21 + 32u);
+            __m256 s1q0, s1q1, s1q2, s1q3;
+            e9_ld_2x64_f(s10, bs256, &s1q0, &s1q1, &s1q2, &s1q3);
+            __m256 j0, j1, j2;
+            e9_ld_2x48_f(s20, bs256, &j0, &j1, &j2);
+
+            __m256 s  = _mm256_blend_ps(s1q3, yones, 0x88);
 
             __m256 q0, q1, q2;
             {
-                __m256 a = _mm256_mul_ps(e9_ld_pair_f(s10 + 0u, s11 + 0u), s);
+                __m256 a = _mm256_mul_ps(s1q0, s);
                 q0 = _mm256_fmadd_ps(j2, _mm256_permute_ps(a, 0xAA),
                      _mm256_fmadd_ps(j1, _mm256_permute_ps(a, 0x55),
                      _mm256_fmadd_ps(j0, _mm256_permute_ps(a, 0x00), _mm256_and_ps(a, yz_mask))));
             }
             {
-                __m256 b = _mm256_mul_ps(s, e9_ld_pair_f(s10 + 16u, s11 + 16u));
+                __m256 b = _mm256_mul_ps(s, s1q1);
                 q1 = _mm256_fmadd_ps(j2, _mm256_permute_ps(b, 0xAA),
                      _mm256_fmadd_ps(j1, _mm256_permute_ps(b, 0x55),
                      _mm256_fmadd_ps(j0, _mm256_permute_ps(b, 0x00), _mm256_and_ps(b, yz_mask))));
             }
             {
-                __m256 c = _mm256_mul_ps(s, e9_ld_pair_f(s10 + 32u, s11 + 32u));
+                __m256 c = _mm256_mul_ps(s, s1q2);
                 q2 = _mm256_fmadd_ps(j2, _mm256_permute_ps(c, 0xAA),
                      _mm256_fmadd_ps(j1, _mm256_permute_ps(c, 0x55),
                      _mm256_fmadd_ps(j0, _mm256_permute_ps(c, 0x00), _mm256_and_ps(c, yz_mask))));

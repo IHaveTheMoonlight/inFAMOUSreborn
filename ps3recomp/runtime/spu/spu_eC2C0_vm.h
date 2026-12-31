@@ -67,18 +67,30 @@ static inline __attribute__((always_inline)) ec_shufb_pre ec_make_pre(
 static inline __attribute__((always_inline)) __m128i ec_shufb_pre_apply(
     __m128i a, __m128i b, const ec_shufb_pre* p, int has_special)
 {
-    __m128i r = _mm_blendv_epi8(_mm_shuffle_epi8(a, p->idx),
-                                _mm_shuffle_epi8(b, p->idx), p->blend);
+    /* Load idx once: both pshufb feeds use the same control lane. */
+    const __m128i idx = p->idx;
+    __m128i r = _mm_blendv_epi8(_mm_shuffle_epi8(a, idx),
+                                _mm_shuffle_epi8(b, idx), p->blend);
     if (__builtin_expect(has_special, 0)) r = _mm_or_si128(r, p->special);
     return r;
 }
 
 /* Two independent shufb calls with the same control.  A 256-bit YMM pair costs
  * more in insert/broadcast/extract than two 128-bit applies on Zen 2 and is no
- * better elsewhere, so keep both halves in XMM. */
+ * better elsewhere, so keep both halves in XMM while sharing the control loads. */
 #define EC_SHUFB_PAIR(a0, b0, a1, b1, p, out0, out1) do { \
-    (out0) = ec_shufb_pre_apply((a0), (b0), &(p), has_special); \
-    (out1) = ec_shufb_pre_apply((a1), (b1), &(p), has_special); \
+    const __m128i _ec_idx = (p).idx; \
+    const __m128i _ec_bl  = (p).blend; \
+    __m128i _ec_r0 = _mm_blendv_epi8(_mm_shuffle_epi8((a0), _ec_idx), \
+                                     _mm_shuffle_epi8((b0), _ec_idx), _ec_bl); \
+    __m128i _ec_r1 = _mm_blendv_epi8(_mm_shuffle_epi8((a1), _ec_idx), \
+                                     _mm_shuffle_epi8((b1), _ec_idx), _ec_bl); \
+    if (__builtin_expect(has_special, 0)) { \
+        _ec_r0 = _mm_or_si128(_ec_r0, (p).special); \
+        _ec_r1 = _mm_or_si128(_ec_r1, (p).special); \
+    } \
+    (out0) = _ec_r0; \
+    (out1) = _ec_r1; \
 } while (0)
 
 /* Exact bitwise spu_selb (works for arbitrary masks). */

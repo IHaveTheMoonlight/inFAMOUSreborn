@@ -1519,10 +1519,8 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
                 const __m256i _b0 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpacklo_ps((TRV), (TIV))), bswap8); \
                 const __m256i _b1 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpackhi_ps((TRV), (TIV))), bswap8); \
                 uint8_t* _dst = ls + row_off[r + (K)] + (uint32_t)(cb * 8); \
-                _mm_storeu_si128((__m128i*)(_dst + 0),  _mm256_castsi256_si128(_b0)); \
-                _mm_storeu_si128((__m128i*)(_dst + 16), _mm256_castsi256_si128(_b1)); \
-                _mm_storeu_si128((__m128i*)(_dst + 32), _mm256_extracti128_si256(_b0, 1)); \
-                _mm_storeu_si128((__m128i*)(_dst + 48), _mm256_extracti128_si256(_b1, 1)); \
+                _mm256_storeu_si256((__m256i*)(_dst + 0),  _mm256_permute2x128_si256(_b0, _b1, 0x20)); \
+                _mm256_storeu_si256((__m256i*)(_dst + 32), _mm256_permute2x128_si256(_b0, _b1, 0x31)); \
             } while (0)
             E4_8670_STORE_ROW(0, tr0, ti0); E4_8670_STORE_ROW(1, tr1, ti1);
             E4_8670_STORE_ROW(2, tr2, ti2); E4_8670_STORE_ROW(3, tr3, ti3);
@@ -1630,12 +1628,16 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
             __m128 i0 = ri[cb + 0], i1 = ri[cb + 1], i2 = ri[cb + 2], i3 = ri[cb + 3];
             _MM_TRANSPOSE4_PS(i0, i1, i2, i3);
-            __m128 tr[4] = {r0, r1, r2, r3}, ti[4] = {i0, i1, i2, i3};
-            for (int k = 0; k < 4; k++) {
-                uint8_t* dst = ls + row_off[r + k] + (uint32_t)(cb * 8);
-                _mm_storeu_si128((__m128i*)(dst + 0),  _mm_shuffle_epi8(_mm_castps_si128(_mm_unpacklo_ps(tr[k], ti[k])), bswap4));
-                _mm_storeu_si128((__m128i*)(dst + 16), _mm_shuffle_epi8(_mm_castps_si128(_mm_unpackhi_ps(tr[k], ti[k])), bswap4));
-            }
+#define E4_8670_STORE_ROW4(K, TRV, TIV) do { \
+                uint8_t* dst = ls + row_off[r + (K)] + (uint32_t)(cb * 8); \
+                _mm_storeu_si128((__m128i*)(dst + 0),  _mm_shuffle_epi8(_mm_castps_si128(_mm_unpacklo_ps((TRV), (TIV))), bswap4)); \
+                _mm_storeu_si128((__m128i*)(dst + 16), _mm_shuffle_epi8(_mm_castps_si128(_mm_unpackhi_ps((TRV), (TIV))), bswap4)); \
+            } while (0)
+            E4_8670_STORE_ROW4(0, r0, i0);
+            E4_8670_STORE_ROW4(1, r1, i1);
+            E4_8670_STORE_ROW4(2, r2, i2);
+            E4_8670_STORE_ROW4(3, r3, i3);
+#undef E4_8670_STORE_ROW4
         }
     }
     return 1;

@@ -352,13 +352,18 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
 {
     uint32_t stk[256];
     uint32_t sp = sp0;
-    if (sp0 != 0u) stk[0] = stk0;
+    if (sp0 != 0u) stk[0] = stk0 & SPU_LS_MASK;
     const __m128i bswap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+    /* This loop is only entered when the root node is 16B aligned and every
+     * child offset is a multiple of 32, so the node low nibble is always 0.
+     * Keeping node/LS-masked lets the raw load drop its address mask; every
+     * address and branch only depends on the low 18 bits. */
+    node &= SPU_LS_MASK;
     for (;;) {
-        const __m128i raw = _mm_loadu_si128((const __m128i*)(ls + (node & (SPU_LS_MASK & ~0xFu))));
+        const __m128i raw = _mm_loadu_si128((const __m128i*)(ls + node));
         const __m128 pl = spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(raw, bswap)));
         uint64_t np;
-        memcpy(&np, ls + ((node + 16u) & (SPU_LS_MASK & ~0xFu)), 8);
+        memcpy(&np, ls + ((node + 16u) & SPU_LS_MASK), 8);
 
         /* One 64-bit bswap replaces two 32-bit swaps: high word is the
          * remove/negative child offset, low word is the added/positive one. */
@@ -369,8 +374,8 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
         const uint32_t neg_off = neg_be << 5;
         /* Branchless child prefetch: offset 0 just re-prefetches the current
          * (L1-hot) node, while removing two branches from the hot BSP loop. */
-        _mm_prefetch((const char*)(ls + ((node + pos_off) & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
-        _mm_prefetch((const char*)(ls + ((node + neg_off) & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
+        _mm_prefetch((const char*)(ls + ((node + pos_off) & SPU_LS_MASK)), _MM_HINT_T0);
+        _mm_prefetch((const char*)(ls + ((node + neg_off) & SPU_LS_MASK)), _MM_HINT_T0);
 
         const __m128 pd = _mm_shuffle_ps(pl, pl, 0xFF);
         __m128 lo;
@@ -385,7 +390,7 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
 
         if (min_dot > 0.0f) {
             if (pos_be == 0u) return 1;
-            node += pos_off;
+            node = (node + pos_off) & SPU_LS_MASK;
         } else {
             __m128 hi;
             if (__builtin_expect(ordered, 1)) {
@@ -398,7 +403,7 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
             const float max_dot = _mm_cvtss_f32(_mm_sub_ss(hi_sum, pd));
             if (0.0f > max_dot) {
                 if (neg_be != 0u) {
-                    node += neg_off;
+                    node = (node + neg_off) & SPU_LS_MASK;
                 } else if (sp == 0u) {
                     return 0;
                 } else {
@@ -407,9 +412,9 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
             } else {
                 if (pos_be == 0u) return 1;
                 if (neg_be != 0u && sp < 256u) {
-                    stk[sp++] = node + neg_off;
+                    stk[sp++] = (node + neg_off) & SPU_LS_MASK;
                 }
-                node += pos_off;
+                node = (node + pos_off) & SPU_LS_MASK;
             }
         }
     }

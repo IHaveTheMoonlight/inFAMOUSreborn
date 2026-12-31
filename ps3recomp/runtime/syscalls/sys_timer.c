@@ -7,6 +7,7 @@
 #include "ps3emu/blood_hybrid.h"
 #include "../memory/vm.h"
 #include <errno.h>
+#include <stddef.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
 #ifdef _WIN32
@@ -21,11 +22,30 @@
 #  define TMR_ALIGN128 __declspec(align(128))
 #  define TMR_LIKELY(x)   (x)
 #  define TMR_UNLIKELY(x) (x)
+#  define TMR_BSWAP32(x)  _byteswap_ulong((unsigned long)(x))
+#  define TMR_BSWAP64(x)  _byteswap_uint64((unsigned __int64)(x))
 #else
 #  define TMR_ALIGN64 __attribute__((aligned(64)))
 #  define TMR_ALIGN128 __attribute__((aligned(128)))
 #  define TMR_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define TMR_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  if defined(__GNUC__) || defined(__clang__)
+#    define TMR_BSWAP32(x) __builtin_bswap32((uint32_t)(x))
+#    define TMR_BSWAP64(x) __builtin_bswap64((uint64_t)(x))
+#  else
+#    define TMR_BSWAP32(x) ((((uint32_t)(x) >> 24) & 0xFFu) | \
+                            (((uint32_t)(x) >> 8) & 0xFF00u) | \
+                            (((uint32_t)(x) << 8) & 0xFF0000u) | \
+                            (((uint32_t)(x) << 24) & 0xFF000000u))
+#    define TMR_BSWAP64(x) ((((uint64_t)(x) >> 56) & 0xFFULL) | \
+                            (((uint64_t)(x) >> 40) & 0xFF00ULL) | \
+                            (((uint64_t)(x) >> 24) & 0xFF0000ULL) | \
+                            (((uint64_t)(x) >> 8) & 0xFF000000ULL) | \
+                            (((uint64_t)(x) << 8) & 0xFF00000000ULL) | \
+                            (((uint64_t)(x) << 24) & 0xFF0000000000ULL) | \
+                            (((uint64_t)(x) << 40) & 0xFF000000000000ULL) | \
+                            (((uint64_t)(x) << 56) & 0xFF00000000000000ULL))
+#  endif
 #endif
 
 #if defined(_MSC_VER)
@@ -190,6 +210,14 @@ typedef struct timer_tsc_sample {
     uint64_t dtsc;
 } timer_tsc_sample;
 
+/* Unsigned saturating delta: avoids a branch for the (never observed after
+ * anchor init) TSC < tsc0 wrap case and folds to cmov/conditional-select. */
+static inline uint64_t timer_tsc_delta(uint64_t now, uint64_t base)
+{
+    uint64_t d = now - base;
+    return (d <= now) ? d : 0;
+}
+
 /* RDTSCP with the aux CPU id returned in a register: avoids the address-taken
  * stack local (and stack-protector frame) and the dead TLS store the compiler
  * keeps for __rdtscp(&tls_var). */
@@ -316,7 +344,7 @@ static TMR_COLD_NOINLINE timer_tsc_sample timer_anchor_init_cpu(unsigned int cpu
     pthread_mutex_unlock(&s_cpu_anchor_lock);
     timer_tsc_sample out;
     out.anchor = a;
-    out.dtsc = (c >= a->tsc0) ? (c - a->tsc0) : 0;
+    out.dtsc = timer_tsc_delta(c, a->tsc0);
     return out;
 }
 
@@ -330,7 +358,7 @@ static inline timer_tsc_sample timer_tsc_sample_dt(void)
         return timer_anchor_init_cpu(cpu);
     timer_tsc_sample out;
     out.anchor = a;
-    out.dtsc = (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0;
+    out.dtsc = timer_tsc_delta(now_tsc, a->tsc0);
     return out;
 }
 #endif
@@ -401,7 +429,7 @@ uint64_t ppu_timebase_now(void)
         const timer_cpu_anchor* a = &s_cpu_anchors[aux & (TIMER_CPU_ANCHOR_MAX - 1u)];
         if (TMR_UNLIKELY(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE)))
             return ppu_timebase_now_cold();
-        uint64_t dtsc = (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0;
+        uint64_t dtsc = timer_tsc_delta(now_tsc, a->tsc0);
         /* Direct TSC -> PS3 timebase scaling avoids the intermediate ns
          * conversion (and its two divide-by-constants) on every mftb. */
         uint64_t tb = a->tb0 + (uint64_t)(((__uint128_t)dtsc * s_tsc_state.to_tb_q64) >> 64);
@@ -420,12 +448,7 @@ uint64_t ppu_timebase_now(void)
 static inline void write_be32(uint32_t addr, uint32_t val)
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-#if defined(__GNUC__) || defined(__clang__)
-    val = __builtin_bswap32(val);
-#else
-    val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-          ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
-#endif
+    val = TMR_BSWAP32(val);
 #endif
     memcpy(vm_to_host(addr), &val, sizeof(val));
 }
@@ -433,18 +456,7 @@ static inline void write_be32(uint32_t addr, uint32_t val)
 static inline void write_be64_base(uint8_t* base, uint32_t addr, uint64_t val)
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-#if defined(__GNUC__) || defined(__clang__)
-    val = __builtin_bswap64(val);
-#else
-    val = ((val >> 56) & 0xFFULL) |
-          ((val >> 40) & 0xFF00ULL) |
-          ((val >> 24) & 0xFF0000ULL) |
-          ((val >>  8) & 0xFF000000ULL) |
-          ((val <<  8) & 0xFF00000000ULL) |
-          ((val << 24) & 0xFF0000000000ULL) |
-          ((val << 40) & 0xFF000000000000ULL) |
-          ((val << 56) & 0xFF00000000000000ULL);
-#endif
+    val = TMR_BSWAP64(val);
 #endif
     memcpy(base + addr, &val, sizeof(val));
 }
@@ -889,7 +901,7 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
         const timer_cpu_anchor* a = &s_cpu_anchors[aux & (TIMER_CPU_ANCHOR_MAX - 1u)];
         if (TMR_UNLIKELY(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE)))
             return timer_current_time_slow(sec_addr, nsec_addr);
-        uint64_t dtsc = (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0;
+        uint64_t dtsc = timer_tsc_delta(now_tsc, a->tsc0);
         uint64_t dns = (uint64_t)(((__uint128_t)dtsc * s_tsc_state.to_ns_q32) >> 32);
         uint64_t total_ns = a->rt0_ns + dns;
         uint64_t sec  = total_ns / 1000000000ULL;
@@ -1051,6 +1063,26 @@ static TMR_NOINLINE TMR_NOIPA int64_t timer_stop_thread(sys_timer_info* t,
     return timer_cold_rc(CELL_OK);
 }
 
+#ifndef _WIN32
+/* One-time pthread primitive setup kept out of sys_timer_create so the common
+ * recycle path stays free of the condattr temporary and its stack frame. */
+static TMR_COLD_NOINLINE void timer_init_slot_primitives(int slot)
+{
+    sys_timer_info* t = &g_sys_timers[slot];
+    pthread_mutex_init(&t->mtx, NULL);
+#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&t->cv, &cattr);
+    pthread_condattr_destroy(&cattr);
+#else
+    pthread_cond_init(&t->cv, NULL);
+#endif
+    s_timer_initialized[slot] = 1;
+}
+#endif
+
 /* ---------------------------------------------------------------------------
  * sys_timer_create
  *
@@ -1064,9 +1096,10 @@ int64_t sys_timer_create(ppu_context* ctx)
     int slot = -1;
     int start = s_timer_alloc_hint;
     if (start < 0 || start >= SYS_TIMER_MAX) start = 0;
+    /* SYS_TIMER_MAX is 64 (power of two): mask the wrapped scan index instead
+     * of the per-slot compare + conditional subtract. */
     for (int k = 0; k < SYS_TIMER_MAX; k++) {
-        int i = start + k;
-        if (i >= SYS_TIMER_MAX) i -= SYS_TIMER_MAX;
+        int i = (start + k) & (SYS_TIMER_MAX - 1);
         if (!__atomic_load_n(&s_timer_fast[i].active, __ATOMIC_RELAXED)) {
             slot = i;
             break;
@@ -1076,41 +1109,24 @@ int64_t sys_timer_create(ppu_context* ctx)
         timer_table_unlock();
         return (int64_t)(int32_t)CELL_EAGAIN;
     }
-    s_timer_alloc_hint = (slot + 1 < SYS_TIMER_MAX) ? (slot + 1) : 0;
+    s_timer_alloc_hint = (slot + 1) & (SYS_TIMER_MAX - 1);
 
     sys_timer_info* t = &g_sys_timers[slot];
     timer_fast_slot* fs = &s_timer_fast[slot];
-    __atomic_store_n(&fs->active, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&fs->running, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&fs->stop_flag, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&fs->event_queue_id, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&fs->source, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&fs->data1, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&fs->period_usec, 0, __ATOMIC_RELAXED);
-    t->running = 0;
-    __atomic_store_n(&t->event_queue_id, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&t->source, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&t->data1, 0, __ATOMIC_RELAXED);
-    t->period_usec = 0;
+    /* Zero the hot scalar fields as contiguous runs so the compiler can emit
+     * wide stores instead of one store per field; pad bytes are harmless. */
+    memset(fs, 0, offsetof(timer_fast_slot, pad));
+    memset((uint8_t*)t + offsetof(sys_timer_info, running), 0,
+           offsetof(sys_timer_info, data1) + sizeof(t->data1) -
+           offsetof(sys_timer_info, running));
 
 #ifdef _WIN32
     t->stop_event    = NULL;
     t->thread_handle = NULL;
     t->timer_handle  = NULL;
 #else
-    if (!s_timer_initialized[slot]) {
-        pthread_mutex_init(&t->mtx, NULL);
-#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
-        pthread_condattr_t cattr;
-        pthread_condattr_init(&cattr);
-        pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-        pthread_cond_init(&t->cv, &cattr);
-        pthread_condattr_destroy(&cattr);
-#else
-        pthread_cond_init(&t->cv, NULL);
-#endif
-        s_timer_initialized[slot] = 1;
-    }
+    if (TMR_UNLIKELY(!s_timer_initialized[slot]))
+        timer_init_slot_primitives(slot);
     t->stop_flag = 0;
 #endif
     __atomic_store_n(&fs->active, 1, __ATOMIC_RELEASE);

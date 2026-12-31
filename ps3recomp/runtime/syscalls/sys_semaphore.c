@@ -568,13 +568,15 @@ static SEM_COLD_NOINLINE void sem_diag_wait_enter(ppu_context* ctx, uint32_t sem
     }
 }
 
-static SEM_COLD_NOINLINE int64_t sem_diag_trywait_inactive(uint32_t sem_id, int32_t value, int32_t max_value)
+static SEM_COLD_NOINLINE int64_t sem_diag_trywait_inactive(uint32_t sem_id,
+                                                           const sem_fast_slot* fs)
 {
     static int _n = 0;
     if (SEM_LOAD_RLX32(&_n) < 6 && SEM_FADD_RLX32(&_n, 1) < 6)
         fprintf(stderr, "[sem] post(id=%u) -> ESRCH: slot inactive"
                         " (value=%d max=%d)%c",
-                sem_id, value, max_value, 10);
+                sem_id, SEM_LOAD_RLX32(&fs->value),
+                SEM_LOAD_RLX32(&fs->max_value), 10);
     return sem_cold_rc((int64_t)(int32_t)CELL_ESRCH);
 }
 
@@ -862,8 +864,7 @@ int64_t sys_semaphore_trywait(ppu_context* ctx)
 
     sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
     if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active)))
-        return sem_diag_trywait_inactive(sem_id, SEM_LOAD_RLX32(&fs->value),
-                                         SEM_LOAD_RLX32(&fs->max_value));
+        return sem_diag_trywait_inactive(sem_id, fs);
 
     /* Fully lock-free trywait: single CAS when token available, zero lock on empty. */
     int32_t v = SEM_LOAD_RLX32(&fs->value);

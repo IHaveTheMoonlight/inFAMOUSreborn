@@ -293,6 +293,16 @@ static RWL_COLD_NOINLINE int64_t rwl_wlock_slowpath(rwl_fast_slot* s, uint64_t c
         return (int64_t)(int32_t)CELL_EDEADLK;
     return rwl_wlock_slow(s, caller_tid);
 }
+
+/* One-time pthread primitive setup kept out of sys_rwlock_create so the common
+ * slot-recycle path has no inline init calls or spills around the cold block. */
+static RWL_COLD_NOINLINE void rwl_init_slot_primitives(rwl_fast_slot* s)
+{
+    pthread_mutex_init(&s->wait_lock, NULL);
+    pthread_cond_init(&s->writer_cv, NULL);
+    pthread_cond_init(&s->reader_cv, NULL);
+    s->initialized = 1;
+}
 #endif
 
 static inline uint32_t read_be32_raw(const uint8_t* p)
@@ -338,9 +348,10 @@ int64_t sys_rwlock_create(ppu_context* ctx)
     int slot = -1;
     int start = s_rwl_alloc_hint;
     if (start < 0 || start >= SYS_RWLOCK_MAX) start = 0;
+    /* SYS_RWLOCK_MAX is a power of two (256): mask the wrapped scan index
+     * instead of a compare/conditional subtract per slot. */
     for (int k = 0; k < SYS_RWLOCK_MAX; k++) {
-        int i = start + k;
-        if (i >= SYS_RWLOCK_MAX) i -= SYS_RWLOCK_MAX;
+        int i = (start + k) & (SYS_RWLOCK_MAX - 1);
 #ifdef _WIN32
         if (!RWL_LOAD_ACQ32(&s_rwl_win_fast[i].active)) { slot = i; break; }
 #else
@@ -351,7 +362,7 @@ int64_t sys_rwlock_create(ppu_context* ctx)
         rwl_table_unlock();
         return (int64_t)(int32_t)CELL_EAGAIN;
     }
-    s_rwl_alloc_hint = (slot + 1 < SYS_RWLOCK_MAX) ? (slot + 1) : 0;
+    s_rwl_alloc_hint = (slot + 1) & (SYS_RWLOCK_MAX - 1);
 
     sys_rwlock_info* r = &g_sys_rwlocks[slot];
     r->protocol = proto;
@@ -369,12 +380,8 @@ int64_t sys_rwlock_create(ppu_context* ctx)
     RWL_STORE_REL32(&r->active, 1);
 #else
     rwl_fast_slot* s = &s_rwl_fast[slot];
-    if (!s->initialized) {
-        pthread_mutex_init(&s->wait_lock, NULL);
-        pthread_cond_init(&s->writer_cv, NULL);
-        pthread_cond_init(&s->reader_cv, NULL);
-        s->initialized = 1;
-    }
+    if (RWL_UNLIKELY(!s->initialized))
+        rwl_init_slot_primitives(s);
     RWL_STORE_RLX32(&s->writer_flag, 0);
     RWL_STORE_RLX64(&s->writer_tid, 0);
     s->writer_waiters = 0;

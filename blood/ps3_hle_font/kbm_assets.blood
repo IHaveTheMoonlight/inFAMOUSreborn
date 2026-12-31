@@ -59,6 +59,13 @@ pub fn RgbaImage.new(width: i32, height: i32, fill: [u8; 4]) -> RgbaImage {
             fill[0], fill[1], fill[2], fill[3],
         ])
         let off: u64 = 0u64
+        while off + 128u64 <= bytes {
+            std.simd.u8x32.store(block32, mut pixels[off..(off + 32u64)], 0u64)
+            std.simd.u8x32.store(block32, mut pixels[off + 32u64..(off + 64u64)], 0u64)
+            std.simd.u8x32.store(block32, mut pixels[off + 64u64..(off + 96u64)], 0u64)
+            std.simd.u8x32.store(block32, mut pixels[off + 96u64..(off + 128u64)], 0u64)
+            off += 128u64
+        }
         while off + 32u64 <= bytes {
             std.simd.u8x32.store(block32, mut pixels[off..(off + 32u64)], 0u64)
             off += 32u64
@@ -742,15 +749,44 @@ priv fn draw_spacebar_glyph(mut img: RgbaImage, x0: f32, y0: f32, x1: f32, y1: f
     img.draw_line(cx + hw, cy + hh, cx + hw, cy - hh, col, w8)
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn opaque_bbox(rgba: [u8], w: i32, h: i32, alpha_thresh: u8) -> (f32, f32, f32, f32) {
     let xmin = w
     let ymin = h
     let xmax = 0i32
     let ymax = 0i32
     let found = false
+    let alpha_idx = std.simd.u8x32.from_array([
+        3u8, 7u8, 11u8, 15u8, 19u8, 23u8, 27u8, 31u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ])
+    let thresh_v = std.simd.u8x32.splat(alpha_thresh)
+    let w64 = w.to_u64()
     for y in 0i32..h {
-        for x in 0i32..w {
-            let a = rgba[(y.to_u64() * w.to_u64() + x.to_u64()) * 4u64 + 3u64]
+        let row_base = y.to_u64() * w64
+        let x: i32 = 0i32
+        while x + 8i32 <= w {
+            let off = (row_base + x.to_u64()) * 4u64
+            let raw = std.simd.u8x32.load(rgba, off)
+            let av = std.simd.u8x32.swizzle(raw, alpha_idx)
+            let mask = std.simd.boolx32.bitmask(av > thresh_v) & 0xFFu32
+            if mask != 0u32 {
+                found = true
+                let lo = x + std.u32.trailing_zeros(mask).to_i32()
+                let hi = x + (31u32 - std.u32.leading_zeros(mask)).to_i32()
+                if lo < xmin { xmin = lo }
+                if hi > xmax { xmax = hi }
+                if y < ymin { ymin = y }
+                if y > ymax { ymax = y }
+            }
+            x += 8i32
+        }
+        while x < w {
+            let a = rgba[(row_base + x.to_u64()) * 4u64 + 3u64]
             if a > alpha_thresh {
                 found = true
                 if x < xmin { xmin = x }
@@ -758,6 +794,7 @@ priv fn opaque_bbox(rgba: [u8], w: i32, h: i32, alpha_thresh: u8) -> (f32, f32, 
                 if y < ymin { ymin = y }
                 if y > ymax { ymax = y }
             }
+            x += 1i32
         }
     }
     if !found {

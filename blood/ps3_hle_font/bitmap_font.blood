@@ -271,7 +271,7 @@ pub fn bitmap_glyph_bounds(code: u32) -> (i32, i32, i32, i32) {
 }
 
 /// Decode one UTF-8 codepoint from a string slice starting at byte offset `pos`.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn utf8_next_codepoint(s: [u8], pos: u64) -> (u32, u64) {

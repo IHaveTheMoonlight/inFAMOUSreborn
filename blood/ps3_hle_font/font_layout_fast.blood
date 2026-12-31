@@ -91,15 +91,19 @@ priv fn flay_sdf_curve8(
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn flay_sdf_pack8(scaled: simd<f32, 8>, mut block: [u8; 32], at: u64) {
-    let lanes = std.simd.f32x8.to_array(scaled)
-    block[at] = std.f32.to_u32_sat(std.f32.round(lanes[0])).to_u8()
-    block[at + 1u64] = std.f32.to_u32_sat(std.f32.round(lanes[1])).to_u8()
-    block[at + 2u64] = std.f32.to_u32_sat(std.f32.round(lanes[2])).to_u8()
-    block[at + 3u64] = std.f32.to_u32_sat(std.f32.round(lanes[3])).to_u8()
-    block[at + 4u64] = std.f32.to_u32_sat(std.f32.round(lanes[4])).to_u8()
-    block[at + 5u64] = std.f32.to_u32_sat(std.f32.round(lanes[5])).to_u8()
-    block[at + 6u64] = std.f32.to_u32_sat(std.f32.round(lanes[6])).to_u8()
-    block[at + 7u64] = std.f32.to_u32_sat(std.f32.round(lanes[7])).to_u8()
+    let lanes = std.simd.u32x8.to_array(
+        std.simd.f32x8.to_u32(
+            std.simd.f32x8.add(scaled, std.simd.f32x8.splat(0.5f32)),
+        ),
+    )
+    block[at] = lanes[0].to_u8()
+    block[at + 1u64] = lanes[1].to_u8()
+    block[at + 2u64] = lanes[2].to_u8()
+    block[at + 3u64] = lanes[3].to_u8()
+    block[at + 4u64] = lanes[4].to_u8()
+    block[at + 5u64] = lanes[5].to_u8()
+    block[at + 6u64] = lanes[6].to_u8()
+    block[at + 7u64] = lanes[7].to_u8()
 }
 
 @inline(always)
@@ -116,11 +120,11 @@ priv fn flay_pack_unit_channel(v: f32) -> u32 {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn flay_pack_scaled_abgr(a: [f32; 8], off: u64) -> u32 {
-    (std.f32.to_u32_sat(std.f32.round(a[off + 3u64])) << 24u32)
-        | (std.f32.to_u32_sat(std.f32.round(a[off + 2u64])) << 16u32)
-        | (std.f32.to_u32_sat(std.f32.round(a[off + 1u64])) << 8u32)
-        | std.f32.to_u32_sat(std.f32.round(a[off]))
+priv fn flay_pack_abgr_u32(a: [u32; 8], off: u64) -> u32 {
+    (a[off + 3u64] << 24u32)
+        | (a[off + 2u64] << 16u32)
+        | (a[off + 1u64] << 8u32)
+        | a[off]
 }
 
 // ----------------------------------------------------------------------------
@@ -360,31 +364,50 @@ pub fn native_font_emit_glyph_quads_f32(
 
     let pen_x = start_x
     let i: u64 = 0u64
-    while i < count {
+    // Two glyphs per iteration: the second metrics load and quad build
+    // overlap with the first while preserving the exact pen advance chain.
+    while i + 2u64 <= count {
+        let mb0 = i * 9u64
+        let mb1 = mb0 + 9u64
+        let m0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(glyph_metrics9, mb0))
+        let m1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(glyph_metrics9, mb1))
+
+        let x0a = pen_x + m0[0] * scale
+        let y0a = baseline_y - m0[1] * scale
+        let x1a = x0a + m0[2] * scale
+        let y1a = y0a + m0[3] * scale
+        let pen_x1 = pen_x + m0[4] * scale
+        let quad_a = std.simd.f32x8.from_array([
+            x0a, y0a, x1a, y1a,
+            m0[5], m0[6], m0[7], glyph_metrics9[mb0 + 8u64],
+        ])
+        std.simd.f32x8.store_slice(quad_a, mut out_quads8, i * 8u64)
+
+        let x0b = pen_x1 + m1[0] * scale
+        let y0b = baseline_y - m1[1] * scale
+        let x1b = x0b + m1[2] * scale
+        let y1b = y0b + m1[3] * scale
+        let quad_b = std.simd.f32x8.from_array([
+            x0b, y0b, x1b, y1b,
+            m1[5], m1[6], m1[7], glyph_metrics9[mb1 + 8u64],
+        ])
+        std.simd.f32x8.store_slice(quad_b, mut out_quads8, (i + 1u64) * 8u64)
+
+        pen_x = pen_x1 + m1[4] * scale
+        i += 2u64
+    }
+    if i < count {
         let mb = i * 9u64
-        let mv = std.simd.f32x8.load_slice(glyph_metrics9, mb)
-        let m = std.simd.f32x8.to_array(mv)
-        let bearing_x = m[0]
-        let bearing_y = m[1]
-        let width = m[2]
-        let height = m[3]
-        let advance_x = m[4]
-        let u0 = m[5]
-        let v0 = m[6]
-        let u1 = m[7]
-        let v1 = glyph_metrics9[mb + 8u64]
-
-        let x0 = pen_x + bearing_x * scale
-        let y0 = baseline_y - bearing_y * scale
-        let x1 = x0 + width * scale
-        let y1 = y0 + height * scale
-
-        let ob = i * 8u64
-        let quad = std.simd.f32x8.from_array([x0, y0, x1, y1, u0, v0, u1, v1])
-        std.simd.f32x8.store_slice(quad, mut out_quads8, ob)
-
-        pen_x += advance_x * scale
-        i += 1u64
+        let m = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(glyph_metrics9, mb))
+        let x0 = pen_x + m[0] * scale
+        let y0 = baseline_y - m[1] * scale
+        let x1 = x0 + m[2] * scale
+        let y1 = y0 + m[3] * scale
+        let quad = std.simd.f32x8.from_array([
+            x0, y0, x1, y1,
+            m[5], m[6], m[7], glyph_metrics9[mb + 8u64],
+        ])
+        std.simd.f32x8.store_slice(quad, mut out_quads8, i * 8u64)
     }
     glyph_count.to_i32()
 }
@@ -420,6 +443,7 @@ pub fn native_font_pack_rgba_f32_to_abgr8(
 
     let vzero = std.simd.f32x8.splat(0.0f32)
     let v255 = std.simd.f32x8.splat(255.0f32)
+    let vhalf = std.simd.f32x8.splat(0.5f32)
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let base = i * 4u64
@@ -447,19 +471,27 @@ pub fn native_font_pack_rgba_f32_to_abgr8(
             std.simd.f32x8.clamp(safe3, 0.0f32, 1.0f32),
             v255,
         )
-        let a0 = std.simd.f32x8.to_array(scaled0)
-        let a1 = std.simd.f32x8.to_array(scaled1)
-        let a2 = std.simd.f32x8.to_array(scaled2)
-        let a3 = std.simd.f32x8.to_array(scaled3)
+        let a0 = std.simd.u32x8.to_array(
+            std.simd.f32x8.to_u32(std.simd.f32x8.add(scaled0, vhalf)),
+        )
+        let a1 = std.simd.u32x8.to_array(
+            std.simd.f32x8.to_u32(std.simd.f32x8.add(scaled1, vhalf)),
+        )
+        let a2 = std.simd.u32x8.to_array(
+            std.simd.f32x8.to_u32(std.simd.f32x8.add(scaled2, vhalf)),
+        )
+        let a3 = std.simd.u32x8.to_array(
+            std.simd.f32x8.to_u32(std.simd.f32x8.add(scaled3, vhalf)),
+        )
         let packed = std.simd.u32x8.from_array([
-            flay_pack_scaled_abgr(a0, 0u64),
-            flay_pack_scaled_abgr(a0, 4u64),
-            flay_pack_scaled_abgr(a1, 0u64),
-            flay_pack_scaled_abgr(a1, 4u64),
-            flay_pack_scaled_abgr(a2, 0u64),
-            flay_pack_scaled_abgr(a2, 4u64),
-            flay_pack_scaled_abgr(a3, 0u64),
-            flay_pack_scaled_abgr(a3, 4u64),
+            flay_pack_abgr_u32(a0, 0u64),
+            flay_pack_abgr_u32(a0, 4u64),
+            flay_pack_abgr_u32(a1, 0u64),
+            flay_pack_abgr_u32(a1, 4u64),
+            flay_pack_abgr_u32(a2, 0u64),
+            flay_pack_abgr_u32(a2, 4u64),
+            flay_pack_abgr_u32(a3, 0u64),
+            flay_pack_abgr_u32(a3, 4u64),
         ])
         std.simd.u32x8.store_slice(packed, mut out_abgr8, i)
         i += 8u64
@@ -478,13 +510,17 @@ pub fn native_font_pack_rgba_f32_to_abgr8(
             std.simd.f32x8.clamp(safe1, 0.0f32, 1.0f32),
             v255,
         )
-        let a0 = std.simd.f32x8.to_array(scaled0)
-        let a1 = std.simd.f32x8.to_array(scaled1)
+        let a0 = std.simd.u32x8.to_array(
+            std.simd.f32x8.to_u32(std.simd.f32x8.add(scaled0, vhalf)),
+        )
+        let a1 = std.simd.u32x8.to_array(
+            std.simd.f32x8.to_u32(std.simd.f32x8.add(scaled1, vhalf)),
+        )
         let packed = std.simd.u32x4.from_array([
-            flay_pack_scaled_abgr(a0, 0u64),
-            flay_pack_scaled_abgr(a0, 4u64),
-            flay_pack_scaled_abgr(a1, 0u64),
-            flay_pack_scaled_abgr(a1, 4u64),
+            flay_pack_abgr_u32(a0, 0u64),
+            flay_pack_abgr_u32(a0, 4u64),
+            flay_pack_abgr_u32(a1, 0u64),
+            flay_pack_abgr_u32(a1, 4u64),
         ])
         std.simd.u32x4.store_slice(packed, mut out_abgr8, i)
         i += 4u64
@@ -582,6 +618,7 @@ pub fn native_font_sdf_smoothstep_u8(
         std.simd.u8x32.store(std.simd.u8x32.from_array(block), mut alpha_out, i)
         i += 32u64
     }
+    let vhalf = std.simd.f32x8.splat(0.5f32)
     while i + 8u64 <= n {
         let bytes = std.simd.f32x8.from_array([
             sdf_in[i].to_f32(),
@@ -593,19 +630,15 @@ pub fn native_font_sdf_smoothstep_u8(
             sdf_in[i + 6u64].to_f32(),
             sdf_in[i + 7u64].to_f32(),
         ])
-        let d = std.simd.f32x8.div(bytes, v255)
-        let t = std.simd.f32x8.clamp(
-            std.simd.f32x8.div(std.simd.f32x8.sub(d, v_edge0), v_range),
-            0.0f32,
-            1.0f32,
+        let scaled = flay_sdf_curve8(
+            bytes, v255, v_edge0, v_range, v_three, v_two,
         )
-        let t2 = std.simd.f32x8.mul(t, t)
-        let curve = std.simd.f32x8.sub(v_three, std.simd.f32x8.mul(v_two, t))
-        let scaled = std.simd.f32x8.mul(std.simd.f32x8.mul(t2, curve), v255)
-        let lanes = std.simd.f32x8.to_array(scaled)
+        let lanes = std.simd.u32x8.to_array(
+            std.simd.f32x8.to_u32(std.simd.f32x8.add(scaled, vhalf)),
+        )
         let j: u64 = 0u64
         while j < 8u64 {
-            alpha_out[i + j] = std.f32.to_u32_sat(std.f32.round(lanes[j])).to_u8()
+            alpha_out[i + j] = lanes[j].to_u8()
             j += 1u64
         }
         i += 8u64

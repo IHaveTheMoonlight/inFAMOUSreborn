@@ -538,6 +538,20 @@ pub fn tex_csum(data: [u8], n: u64) -> u32 {
     let h: u32 = 2166136261u32
     let step: u64 = if lim > 4096u64 { lim / 1024u64 } else { 4u64 }
     let i: u64 = 0u64
+    if step == 4u64 {
+        // Unrolled four sequential FNV steps for the common dense checksum.
+        while i + 16u64 <= lim {
+            let w0 = ps3_core.read_le_u32(data, i)
+            let w1 = ps3_core.read_le_u32(data, i + 4u64)
+            let w2 = ps3_core.read_le_u32(data, i + 8u64)
+            let w3 = ps3_core.read_le_u32(data, i + 12u64)
+            h = (h ^ w0) * 16777619u32
+            h = (h ^ w1) * 16777619u32
+            h = (h ^ w2) * 16777619u32
+            h = (h ^ w3) * 16777619u32
+            i = i + 16u64
+        }
+    }
     while i < lim - 3u64 {
         let word = ps3_core.read_le_u32(data, i)
         h = (h ^ word) * 16777619u32

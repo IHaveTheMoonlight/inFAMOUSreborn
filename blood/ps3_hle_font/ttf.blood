@@ -858,6 +858,8 @@ pub fn rasterize_vertices_aa(
     let row_cov = Vec.filled<f32>(rw, 0.0f32)
     let crossings: Vec<Crossing> = []
     let w_f = w.to_f32()
+    let v255 = std.simd.f32x8.splat(255.0f32)
+    let vhalf = std.simd.f32x8.splat(0.5f32)
 
     for py in 0i32..h {
         std.slice.fill(mut row_cov.items.slice_mut(0u64, rw), 0.0f32)
@@ -919,9 +921,30 @@ pub fn rasterize_vertices_aa(
         }
 
         let row_base = py.to_u64() * w.to_u64()
-        for px in 0i32..w {
+        let px: i32 = 0i32
+        while px + 8i32 <= w {
+            let v = std.simd.f32x8.load_slice(row_cov, px.to_u64())
+            let scaled = std.simd.f32x8.clamp(
+                std.simd.f32x8.mul(v, v255),
+                0.0f32,
+                255.0f32,
+            )
+            let lanes = std.simd.u32x8.to_array(
+                std.simd.f32x8.to_u32(
+                    std.simd.f32x8.add(scaled, vhalf),
+                ),
+            )
+            let k: u64 = 0u64
+            while k < 8u64 {
+                out[row_base + (px + k.to_i32()).to_u64()] = lanes[k].to_u8()
+                k += 1u64
+            }
+            px += 8i32
+        }
+        while px < w {
             let cov = std.f32.clamp(row_cov[px.to_u64()] * 255.0f32, 0.0f32, 255.0f32)
             out[row_base + px.to_u64()] = std.f32.round(cov).to_i32().to_u8()
+            px += 1i32
         }
     }
 }

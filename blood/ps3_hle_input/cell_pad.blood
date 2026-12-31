@@ -217,16 +217,49 @@ pub fn CellPadData.zero() -> CellPadData {
     }
 }
 
+priv const PAD_SWAP16: [u8; 16] = [
+    1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+    9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+]
+priv const PAD_SWAP_U32_16: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pad_store_u32x4_be(
+    mut buf: [u8],
+    at: u64,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+) {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(
+        std.simd.u32x4.from_array([a, b, c, d]),
+        mut tmp,
+        0u64,
+    )
+    std.simd.u8x16.store(
+        std.simd.u8x16.swizzle(
+            std.simd.u8x16.load(tmp, 0u64),
+            std.simd.u8x16.from_array(PAD_SWAP_U32_16),
+        ),
+        mut buf,
+        at,
+    )
+}
+
 @overflow(wrap)
 pub fn CellPadData.write_guest(data: CellPadData, mut vm: ps3_vm.GuestVm, ea: u32) {
     // Pack the contiguous 132-byte guest CellPadData into a stack buffer and
     // issue a single range copy instead of 65 individual guest writes.
     let buf: [u8; 132] = [0u8; 132]
     std.bytes.store_u32_be_slice(mut buf, 0u64, data.len.to_u32())
-    let swap16 = std.simd.u8x16.from_array([
-        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
-        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
-    ])
+    let swap16 = std.simd.u8x16.from_array(PAD_SWAP16)
     let i: u64 = 0u64
     while i < 64u64 {
         let tmp: [u8; 32] = [0u8; 32]
@@ -261,10 +294,7 @@ pub fn CellPadData.read_guest(vm: ps3_vm.GuestVm, ea: u32) -> CellPadData {
         if slot >= 0i32 {
             let view = vm.chunks[slot.to_u64()].view_of()
             out.len = ps3_core.read_be_u32(view, off0).to_i32()
-            let swap16 = std.simd.u8x16.from_array([
-                1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
-                9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
-            ])
+            let swap16 = std.simd.u8x16.from_array(PAD_SWAP16)
             let blk: u64 = 0u64
             while blk < 4u64 {
                 let raw_off = off0 + 4u64 + blk * 32u64
@@ -325,20 +355,20 @@ pub fn CellPadInfo2.zero() -> CellPadInfo2 {
 
 @overflow(wrap)
 pub fn CellPadInfo2.write_guest(info: CellPadInfo2, mut vm: ps3_vm.GuestVm, ea: u32) {
-    let buf: [u8; 124] = [0u8; 124]
+    // 128-byte scratch lets the 7-entry arrays use two 4-word BE vector stores.
+    let buf: [u8; 128] = [0u8; 128]
     std.bytes.store_u32_be_slice(mut buf, 0u64, info.max_connect)
     std.bytes.store_u32_be_slice(mut buf, 4u64, info.now_connect)
     std.bytes.store_u32_be_slice(mut buf, 8u64, info.system_info)
-    let i: u64 = 0u64
-    while i < 7u64 {
-        let off = i * 4u64
-        std.bytes.store_u32_be_slice(mut buf, 12u64 + off, info.port_status[i])
-        std.bytes.store_u32_be_slice(mut buf, 40u64 + off, info.port_setting[i])
-        std.bytes.store_u32_be_slice(mut buf, 68u64 + off, info.device_capability[i])
-        std.bytes.store_u32_be_slice(mut buf, 96u64 + off, info.device_type[i])
-        i += 1u64
-    }
-    vm.write_bytes(ea, buf)
+    pad_store_u32x4_be(mut buf, 12u64, info.port_status[0], info.port_status[1], info.port_status[2], info.port_status[3])
+    pad_store_u32x4_be(mut buf, 28u64, info.port_status[4], info.port_status[5], info.port_status[6], 0u32)
+    pad_store_u32x4_be(mut buf, 40u64, info.port_setting[0], info.port_setting[1], info.port_setting[2], info.port_setting[3])
+    pad_store_u32x4_be(mut buf, 56u64, info.port_setting[4], info.port_setting[5], info.port_setting[6], 0u32)
+    pad_store_u32x4_be(mut buf, 68u64, info.device_capability[0], info.device_capability[1], info.device_capability[2], info.device_capability[3])
+    pad_store_u32x4_be(mut buf, 84u64, info.device_capability[4], info.device_capability[5], info.device_capability[6], 0u32)
+    pad_store_u32x4_be(mut buf, 96u64, info.device_type[0], info.device_type[1], info.device_type[2], info.device_type[3])
+    pad_store_u32x4_be(mut buf, 112u64, info.device_type[4], info.device_type[5], info.device_type[6], 0u32)
+    vm.write_bytes(ea, buf[0u64..124u64])
 }
 
 @overflow(wrap)
@@ -372,22 +402,23 @@ pub struct CellPadPeriphInfo {
 
 @overflow(wrap)
 pub fn CellPadPeriphInfo.write_guest(info: CellPadPeriphInfo, mut vm: ps3_vm.GuestVm, ea: u32) {
-    let buf: [u8; 180] = [0u8; 180]
+    let buf: [u8; 184] = [0u8; 184]
     std.bytes.store_u32_be_slice(mut buf, 0u64, info.max_connect)
     std.bytes.store_u32_be_slice(mut buf, 4u64, info.now_connect)
     std.bytes.store_u32_be_slice(mut buf, 8u64, info.system_info)
-    let i: u64 = 0u64
-    while i < 7u64 {
-        let off = i * 4u64
-        std.bytes.store_u32_be_slice(mut buf, 12u64 + off, info.port_status[i])
-        std.bytes.store_u32_be_slice(mut buf, 40u64 + off, info.port_setting[i])
-        std.bytes.store_u32_be_slice(mut buf, 68u64 + off, info.device_capability[i])
-        std.bytes.store_u32_be_slice(mut buf, 96u64 + off, info.device_type[i])
-        std.bytes.store_u32_be_slice(mut buf, 124u64 + off, info.pclass_type[i])
-        std.bytes.store_u32_be_slice(mut buf, 152u64 + off, info.pclass_profile[i])
-        i += 1u64
-    }
-    vm.write_bytes(ea, buf)
+    pad_store_u32x4_be(mut buf, 12u64, info.port_status[0], info.port_status[1], info.port_status[2], info.port_status[3])
+    pad_store_u32x4_be(mut buf, 28u64, info.port_status[4], info.port_status[5], info.port_status[6], 0u32)
+    pad_store_u32x4_be(mut buf, 40u64, info.port_setting[0], info.port_setting[1], info.port_setting[2], info.port_setting[3])
+    pad_store_u32x4_be(mut buf, 56u64, info.port_setting[4], info.port_setting[5], info.port_setting[6], 0u32)
+    pad_store_u32x4_be(mut buf, 68u64, info.device_capability[0], info.device_capability[1], info.device_capability[2], info.device_capability[3])
+    pad_store_u32x4_be(mut buf, 84u64, info.device_capability[4], info.device_capability[5], info.device_capability[6], 0u32)
+    pad_store_u32x4_be(mut buf, 96u64, info.device_type[0], info.device_type[1], info.device_type[2], info.device_type[3])
+    pad_store_u32x4_be(mut buf, 112u64, info.device_type[4], info.device_type[5], info.device_type[6], 0u32)
+    pad_store_u32x4_be(mut buf, 124u64, info.pclass_type[0], info.pclass_type[1], info.pclass_type[2], info.pclass_type[3])
+    pad_store_u32x4_be(mut buf, 140u64, info.pclass_type[4], info.pclass_type[5], info.pclass_type[6], 0u32)
+    pad_store_u32x4_be(mut buf, 152u64, info.pclass_profile[0], info.pclass_profile[1], info.pclass_profile[2], info.pclass_profile[3])
+    pad_store_u32x4_be(mut buf, 168u64, info.pclass_profile[4], info.pclass_profile[5], info.pclass_profile[6], 0u32)
+    vm.write_bytes(ea, buf[0u64..180u64])
 }
 
 @derive(Copy, Eq)
@@ -801,20 +832,20 @@ pub fn CellPadRuntime.get_info(rt: CellPadRuntime, mut vm: ps3_vm.GuestVm, info_
     if info_ea == 0u32 {
         return CELL_PAD_ERROR_INVALID_PARAMETER
     }
-    vm.memset(info_ea, 0u8, CELL_PAD_INFO1_SIZE.to_u64())
+    let buf: [u8; 647] = [0u8; 647]
     let connected: u32 = 0u32
     for i in 0u32..CELL_PAD_MAX_PORT_NUM {
-        let on = rt.is_port_present(i)
-        if on {
+        if rt.is_port_present(i) {
             connected = connected + 1u32
-            vm.write_u16(info_ea + CELL_PAD_INFO1_VENDOR_OFF + i * 2u32, SONY_VENDOR_ID)
-            vm.write_u16(info_ea + CELL_PAD_INFO1_PRODUCT_OFF + i * 2u32, DS3_PRODUCT_ID)
-            vm.write_u8(info_ea + CELL_PAD_INFO1_STATUS_OFF + i, CELL_PAD_STATUS_CONNECTED.to_u8())
+            std.bytes.store_u16_be_slice(mut buf, (CELL_PAD_INFO1_VENDOR_OFF + i * 2u32).to_u64(), SONY_VENDOR_ID)
+            std.bytes.store_u16_be_slice(mut buf, (CELL_PAD_INFO1_PRODUCT_OFF + i * 2u32).to_u64(), DS3_PRODUCT_ID)
+            buf[(CELL_PAD_INFO1_STATUS_OFF + i).to_u64()] = CELL_PAD_STATUS_CONNECTED.to_u8()
         }
     }
-    vm.write_u32(info_ea + 0u32, rt.max_connect)
-    vm.write_u32(info_ea + 4u32, connected)
-    vm.write_u32(info_ea + 8u32, 0u32)
+    std.bytes.store_u32_be_slice(mut buf, 0u64, rt.max_connect)
+    std.bytes.store_u32_be_slice(mut buf, 4u64, connected)
+    std.bytes.store_u32_be_slice(mut buf, 8u64, 0u32)
+    vm.write_bytes(info_ea, buf)
     ps3_core.CELL_OK
 }
 

@@ -147,6 +147,8 @@ pub struct CellFontRuntime {
     pub freetype_lib: u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_font_slot() -> FontSlot {
     FontSlot {
         in_use: false,
@@ -163,6 +165,8 @@ priv fn empty_font_slot() -> FontSlot {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_ft_slot() -> FtFontSlot {
     FtFontSlot {
         in_use: false,
@@ -223,6 +227,8 @@ priv fn alloc_font_slot(mut rt: CellFontRuntime) -> Option<u64> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn read_font_handle(rt: CellFontRuntime, vm: ps3_vm.GuestVm, font_ea: u32) -> Option<u64> {
     if font_ea == 0u32 { return .None }
     let h = vm.read_u32(font_ea + FONT_O_HANDLE).to_u64()
@@ -641,6 +647,8 @@ pub fn CellFontRuntime.cell_font_get_vertical_layout(
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn compute_glyph_metrics_slot(slot: FontSlot, code: u32) -> CellFontGlyphMetrics {
     let sx_px = if slot.scale_x <= 0.0f32 { 16.0f32 } else { slot.scale_x }
     let sy_px = if slot.scale_y <= 0.0f32 { 16.0f32 } else { slot.scale_y }

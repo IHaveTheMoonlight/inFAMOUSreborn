@@ -455,7 +455,9 @@ pub fn encode_utf16_one(cp: u32, mut out: Vec<u16>) -> bool {
 // Single-codepoint length queries
 // ============================================================================
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn utf8_len(utf8: [u8]) -> i32 {
     if utf8.len() == 0u64 { return 0i32 }
     let lead = utf8[0] - 0x80u8
@@ -467,6 +469,9 @@ pub fn utf8_len(utf8: [u8]) -> i32 {
     0i32
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn utf16_len(utf16: [u16]) -> i32 {
     if utf16.len() == 0u64 { return 0i32 }
     let w = utf16[0]
@@ -702,21 +707,44 @@ pub fn utf16_to_utf32(utf16: [u16]) -> Result<Vec<u32>, i32> {
     .Ok(out)
 }
 
+@overflow(wrap)
 pub fn utf32_to_utf16(utf32: [u32]) -> Result<Vec<u16>, i32> {
     let n = utf32.len()
     let out = Vec.with_capacity<u16>(n * 2u64)
-    for i in 0u64..n {
+    let max16 = std.simd.u32x8.splat(0xFFFFu32)
+    let sur_lo = std.simd.u32x8.splat(0xD800u32)
+    let sur_hi = std.simd.u32x8.splat(0xDFFFu32)
+    let i: u64 = 0u64
+    while i < n {
+        // Validate eight BMP non-surrogate codepoints at once, then emit them
+        // without per-codepoint branches. Surrogate pairs fall through scalar.
+        while i + 8u64 <= n {
+            let v = std.simd.u32x8.load_slice(utf32, i)
+            let bad = std.simd.boolx8.bitmask(v > max16)
+                | std.simd.boolx8.bitmask((v >= sur_lo) & (v <= sur_hi))
+            if bad != 0u32 { break }
+            let a = std.simd.u32x8.to_array(v)
+            out.push(a[0].to_u16())
+            out.push(a[1].to_u16())
+            out.push(a[2].to_u16())
+            out.push(a[3].to_u16())
+            out.push(a[4].to_u16())
+            out.push(a[5].to_u16())
+            out.push(a[6].to_u16())
+            out.push(a[7].to_u16())
+            i += 8u64
+        }
+        if i >= n { break }
         let cp = utf32[i]
         if cp < 0x10000u32 {
             if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
                 return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
             }
             out.push(cp.to_u16())
-            continue
-        }
-        if !encode_utf16_one(cp, mut out) {
+        } else if !encode_utf16_one(cp, mut out) {
             return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
         }
+        i += 1u64
     }
     .Ok(out)
 }
@@ -868,6 +896,8 @@ priv fn is_supported_encoding(enc: u32) -> bool {
         || enc == L10N_SHIFT_JIS
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn l10n_get_converter(src_encoding: u32, dst_encoding: u32) -> i32 {
     if is_supported_encoding(src_encoding) && is_supported_encoding(dst_encoding) {
         return ps3_core.CELL_OK

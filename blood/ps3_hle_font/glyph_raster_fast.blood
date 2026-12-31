@@ -171,6 +171,149 @@ pub fn native_font_utf8_to_utf32_batch(
     written.to_i32()
 }
 
+priv const GR_IDX_A: [u8; 32] = [
+    0u8, 4u8, 8u8, 12u8, 16u8, 20u8, 24u8, 28u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const GR_IDX_R: [u8; 32] = [
+    1u8, 5u8, 9u8, 13u8, 17u8, 21u8, 25u8, 29u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const GR_IDX_G: [u8; 32] = [
+    2u8, 6u8, 10u8, 14u8, 18u8, 22u8, 26u8, 30u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const GR_IDX_B: [u8; 32] = [
+    3u8, 7u8, 11u8, 15u8, 19u8, 23u8, 27u8, 31u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gr_swizzle_widen_f32x8(
+    raw: simd<u8, 32>,
+    idx: simd<u8, 32>,
+) -> simd<f32, 8> {
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(std.simd.u8x32.swizzle(raw, idx), mut tmp, 0u64)
+    let w = std.simd.i16x16.widen_u8(std.simd.u8x16.load(tmp, 0u64))
+    let tmp2: [u8; 32] = [0u8; 32]
+    std.simd.i16x16.store(w, mut tmp2, 0u64)
+    std.simd.i32x8.to_f32(
+        std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp2, 0u64)),
+    )
+}
+
+// Blend eight consecutive big-endian ARGB8 destination pixels in one f32x8
+// pass. Coverage 0/255 lanes reproduce the scalar skip/opaque results exactly.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gr_blit_mixed8(
+    mut dst_be: [u8],
+    doff: u64,
+    cov: [u8],
+    coff: u64,
+    fg_r: f32,
+    fg_g: f32,
+    fg_b: f32,
+) {
+    let raw = std.simd.u8x32.load(dst_be, doff)
+    let da = gr_swizzle_widen_f32x8(raw, std.simd.u8x32.from_array(GR_IDX_A))
+    let dr = gr_swizzle_widen_f32x8(raw, std.simd.u8x32.from_array(GR_IDX_R))
+    let dg = gr_swizzle_widen_f32x8(raw, std.simd.u8x32.from_array(GR_IDX_G))
+    let db = gr_swizzle_widen_f32x8(raw, std.simd.u8x32.from_array(GR_IDX_B))
+    let a_f = std.simd.f32x8.from_array([
+        cov[coff].to_f32(),
+        cov[coff + 1u64].to_f32(),
+        cov[coff + 2u64].to_f32(),
+        cov[coff + 3u64].to_f32(),
+        cov[coff + 4u64].to_f32(),
+        cov[coff + 5u64].to_f32(),
+        cov[coff + 6u64].to_f32(),
+        cov[coff + 7u64].to_f32(),
+    ])
+    let v255 = std.simd.f32x8.splat(255.0f32)
+    let v127 = std.simd.f32x8.splat(127.0f32)
+    let inv = std.simd.f32x8.sub(v255, a_f)
+    let oa = std.simd.u32x8.to_array(
+        std.simd.f32x8.to_u32(
+            std.simd.f32x8.div(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(v255, a_f),
+                        std.simd.f32x8.mul(da, inv),
+                    ),
+                    v127,
+                ),
+                v255,
+            ),
+        ),
+    )
+    let orr = std.simd.u32x8.to_array(
+        std.simd.f32x8.to_u32(
+            std.simd.f32x8.div(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(std.simd.f32x8.splat(fg_r), a_f),
+                        std.simd.f32x8.mul(dr, inv),
+                    ),
+                    v127,
+                ),
+                v255,
+            ),
+        ),
+    )
+    let og = std.simd.u32x8.to_array(
+        std.simd.f32x8.to_u32(
+            std.simd.f32x8.div(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(std.simd.f32x8.splat(fg_g), a_f),
+                        std.simd.f32x8.mul(dg, inv),
+                    ),
+                    v127,
+                ),
+                v255,
+            ),
+        ),
+    )
+    let ob = std.simd.u32x8.to_array(
+        std.simd.f32x8.to_u32(
+            std.simd.f32x8.div(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(std.simd.f32x8.splat(fg_b), a_f),
+                        std.simd.f32x8.mul(db, inv),
+                    ),
+                    v127,
+                ),
+                v255,
+            ),
+        ),
+    )
+    let block: [u8; 32] = [0u8; 32]
+    let j: u64 = 0u64
+    while j < 8u64 {
+        let o = j * 4u64
+        block[o] = oa[j].to_u8()
+        block[o + 1u64] = orr[j].to_u8()
+        block[o + 2u64] = og[j].to_u8()
+        block[o + 3u64] = ob[j].to_u8()
+        j += 1u64
+    }
+    std.simd.u8x32.store(std.simd.u8x32.from_array(block), mut dst_be, doff)
+}
+
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -328,13 +471,16 @@ pub fn native_font_blit_a8_to_argb8_be(
                     touched += 32i32
                 } else {
                     let aa = std.simd.u8x32.to_array(av)
+                    touched += std.u32.popcount(
+                        std.simd.boolx32.bitmask(av != zero32),
+                    ).to_i32()
                     let j: u64 = 0u64
                     while j < 32u64 {
-                        touched += gr_blit_pixel(
-                            mut dst_be, doff + j * 4u64, aa[j],
-                            fg_r, fg_g, fg_b, fg_r8, fg_g8, fg_b8,
+                        gr_blit_mixed8(
+                            mut dst_be, doff + j * 4u64, aa, j,
+                            fg_r.to_f32(), fg_g.to_f32(), fg_b.to_f32(),
                         )
-                        j += 1u64
+                        j += 8u64
                     }
                 }
             }
@@ -353,13 +499,16 @@ pub fn native_font_blit_a8_to_argb8_be(
                     touched += 16i32
                 } else {
                     let aa = std.simd.u8x16.to_array(av)
+                    touched += std.u32.popcount(
+                        std.simd.boolx16.bitmask(av != zero16),
+                    ).to_i32()
                     let j: u64 = 0u64
                     while j < 16u64 {
-                        touched += gr_blit_pixel(
-                            mut dst_be, doff + j * 4u64, aa[j],
-                            fg_r, fg_g, fg_b, fg_r8, fg_g8, fg_b8,
+                        gr_blit_mixed8(
+                            mut dst_be, doff + j * 4u64, aa, j,
+                            fg_r.to_f32(), fg_g.to_f32(), fg_b.to_f32(),
                         )
-                        j += 1u64
+                        j += 8u64
                     }
                 }
             }

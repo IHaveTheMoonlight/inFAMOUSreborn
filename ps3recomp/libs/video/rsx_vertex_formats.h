@@ -65,11 +65,11 @@ static RSX_VTX_FORCE_INLINE u32 rsx_vertex_type_size(u32 type)
 static RSX_VTX_FORCE_INLINE u32 rsx_vertex_attrib_size(u32 type,
                                                        u32 num_components)
 {
-    /* CMP is always 4 bytes packed, independent of components. Fold the
-     * component product into a branchless 4-or-scaled select. */
+    /* CMP is always 4 bytes packed, independent of components. A bitmask
+     * select avoids the add/sub pair GCC emitted around the cmov. */
     const u32 scaled = rsx_vertex_type_size(type) * num_components;
-    const u32 select = (u32)(type != RSX_VERTEX_TYPE_CMP);
-    return 4u + (scaled - 4u) * select;
+    const u32 mask = 0u - (u32)(type != RSX_VERTEX_TYPE_CMP);
+    return (scaled & mask) | (4u & ~mask);
 }
 
 static RSX_VTX_FORCE_INLINE u32 rsx_vertex_ctz32(u32 v)

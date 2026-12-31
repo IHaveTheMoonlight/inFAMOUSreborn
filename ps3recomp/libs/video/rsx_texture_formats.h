@@ -99,11 +99,14 @@ static RSX_TEX_FORCE_INLINE int rsx_texture_is_swizzled(u32 format_word)
     return (format_word & 0x20) != 0;
 }
 
-/* Get bits per pixel for an RSX texture format */
+/* Get bits per pixel for an RSX texture format. Out-of-range formats fold to
+ * index 0, whose entry is the 32-bpp default, so the query becomes one
+ * branchless masked load. */
 static RSX_TEX_FORCE_INLINE u32 rsx_texture_bpp(u32 format)
 {
     const u32 off = format - 0x80u;
-    return off < 32u ? (u32)rsx_texture_bpp_lut[off] : 32u;
+    const u32 idx = off & (0u - (u32)(off < 32u));
+    return (u32)rsx_texture_bpp_lut[idx];
 }
 
 /* Check if an RSX texture format is 4x4 block-compressed (DXT1/3/5).
@@ -146,11 +149,14 @@ static RSX_TEX_FORCE_INLINE u32 rsx_texture_block_size(u32 format)
 #define DXGI_FORMAT_D16_UNORM            55
 
 /* Map RSX texture format to DXGI format.
- * Returns 0 (DXGI_FORMAT_UNKNOWN) for unsupported formats. */
+ * Returns 0 (DXGI_FORMAT_UNKNOWN) for unsupported formats. Index 0 holds that
+ * unknown-format default, so an invalid format becomes a branchless masked
+ * load like rsx_texture_bpp. */
 static RSX_TEX_FORCE_INLINE u32 rsx_to_dxgi_texture_format(u32 rsx_format)
 {
     const u32 off = rsx_format - 0x80u;
-    return off < 32u ? (u32)rsx_texture_dxgi_lut[off] : 0u;
+    const u32 idx = off & (0u - (u32)(off < 32u));
+    return (u32)rsx_texture_dxgi_lut[idx];
 }
 
 #ifdef __cplusplus

@@ -72,7 +72,7 @@ priv fn vm_memset_core(
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_memset_simd(mut vm: [u8], ea: u32, val: u8, len: u32) -> i32 {
@@ -223,7 +223,7 @@ priv fn vm_copy_backward_core(
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_memmove_simd(
@@ -413,7 +413,7 @@ priv fn vm_memcmp_core(
     0i32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_memcmp_simd(
@@ -552,7 +552,7 @@ priv fn vm_strlen_core(
     n
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_strlen_simd(vm: [u8], ea: u32, max_len: u32) -> i32 {
@@ -576,6 +576,30 @@ pub fn native_vm_strlen_simd(vm: [u8], ea: u32, max_len: u32) -> i32 {
 // dirty pages.  Returns the number of pages emitted (capped at `max_out`) or
 // -1 when the bitmap/window/output bounds are invalid.
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vm_emit_dirty_word(
+    dirty_bits: [u64],
+    w: u64,
+    mut out_pages: [u32],
+    emitted_in: u64,
+    cap: u64,
+) -> u64 requires w < dirty_bits.len()
+    requires out_pages.len() >= cap
+    requires emitted_in <= cap {
+    let emitted = emitted_in
+    let word_base = w << 6u64
+    let pending = dirty_bits[w]
+    while pending != 0u64 && emitted < cap {
+        let bit = std.u64.trailing_zeros(pending)
+        out_pages[emitted] = (word_base + bit).to_u32()
+        emitted += 1u64
+        pending = pending & (pending - 1u64)
+    }
+    emitted
+}
+
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -609,29 +633,72 @@ priv fn vm_dirty_page_scan_core(
         }
         w += 1u64
     }
-    // Fully covered words need no mask construction. Skip eight empty words per
-    // pair of vector compares so sparse bitsets walk memory at 64 bytes per step.
+    // Fully covered words need no mask construction. Skip groups of empty words
+    // with vector compares (32 words / 256 bytes per step, then 16, 8 and 4) so
+    // sparse bitsets walk memory with minimal loop overhead.
     let full_end = end >> 6u64
     let zero_v = std.simd.u64x4.splat(0u64)
+    while w + 32u64 <= full_end && emitted < cap {
+        let nz = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 4u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 8u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 12u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 16u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 20u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 24u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 28u64) != zero_v,
+        )
+        if nz == 0u32 {
+            w += 32u64
+            continue
+        }
+        let group_end = w + 32u64
+        while w < group_end && emitted < cap {
+            emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
+            w += 1u64
+        }
+    }
+    while w + 16u64 <= full_end && emitted < cap {
+        let nz = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 4u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 8u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 12u64) != zero_v,
+        )
+        if nz == 0u32 {
+            w += 16u64
+            continue
+        }
+        let group_end = w + 16u64
+        while w < group_end && emitted < cap {
+            emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
+            w += 1u64
+        }
+    }
     while w + 8u64 <= full_end && emitted < cap {
-        let low_v = std.simd.u64x4.load_slice(dirty_bits, w)
-        let high_v = std.simd.u64x4.load_slice(dirty_bits, w + 4u64)
-        let low_nz = std.simd.boolx4.bitmask(low_v != zero_v)
-        let high_nz = std.simd.boolx4.bitmask(high_v != zero_v)
-        if (low_nz | high_nz) == 0u32 {
+        let nz = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, w + 4u64) != zero_v,
+        )
+        if nz == 0u32 {
             w += 8u64
             continue
         }
         let group_end = w + 8u64
         while w < group_end && emitted < cap {
-            let word_base = w << 6u64
-            let pending = dirty_bits[w]
-            while pending != 0u64 && emitted < cap {
-                let bit = std.u64.trailing_zeros(pending)
-                out_pages[emitted] = (word_base + bit).to_u32()
-                emitted += 1u64
-                pending = pending & (pending - 1u64)
-            }
+            emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
             w += 1u64
         }
     }
@@ -643,26 +710,12 @@ priv fn vm_dirty_page_scan_core(
         }
         let group_end = w + 4u64
         while w < group_end && emitted < cap {
-            let word_base = w << 6u64
-            let pending = dirty_bits[w]
-            while pending != 0u64 && emitted < cap {
-                let bit = std.u64.trailing_zeros(pending)
-                out_pages[emitted] = (word_base + bit).to_u32()
-                emitted += 1u64
-                pending = pending & (pending - 1u64)
-            }
+            emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
             w += 1u64
         }
     }
     while w < full_end && emitted < cap {
-        let word_base = w << 6u64
-        let pending = dirty_bits[w]
-        while pending != 0u64 && emitted < cap {
-            let bit = std.u64.trailing_zeros(pending)
-            out_pages[emitted] = (word_base + bit).to_u32()
-            emitted += 1u64
-            pending = pending & (pending - 1u64)
-        }
+        emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
         w += 1u64
     }
     // Possibly partial final word.
@@ -681,7 +734,7 @@ priv fn vm_dirty_page_scan_core(
     emitted
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_dirty_page_scan(

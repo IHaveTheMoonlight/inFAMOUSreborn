@@ -345,6 +345,34 @@ priv fn vmx_batch_vec4_transform_core(
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn vmx_batch_quat_slerp_one(
+    vm: [u8],
+    qa_off: u64,
+    qb_off: u64,
+    wa: simd<f32, 4>,
+    wb: simd<f32, 4>,
+    mut out_vm: [u8],
+    out_off: u64,
+) requires qa_off <= vm.len() && vm.len() - qa_off >= 16u64
+    requires qb_off <= vm.len() && vm.len() - qb_off >= 16u64
+    requires out_off <= out_vm.len() && out_vm.len() - out_off >= 16u64 {
+    let qa = vmx_batch_load_f32x4_be(vm, qa_off)
+    let qb_raw = vmx_batch_load_f32x4_be(vm, qb_off)
+    let dot = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(qa, qb_raw))
+    let qb = if dot < 0.0f32 { std.simd.f32x4.neg(qb_raw) } else { qb_raw }
+    let blended = std.simd.f32x4.fma(qb, wb, std.simd.f32x4.mul(qa, wa))
+    let len_sq = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(blended, blended))
+    let out = if len_sq > 0.0f32 {
+        std.simd.f32x4.div(blended, std.simd.f32x4.splat(std.f32.sqrt(len_sq)))
+    } else {
+        blended
+    }
+    vmx_batch_store_f32x4_be(mut out_vm, out_off, out)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_quat_slerp_core(
     vm: [u8],
     qa_base: u64,
@@ -361,21 +389,38 @@ priv fn vmx_batch_quat_slerp_core(
     let wb = std.simd.f32x4.splat(t)
     let i: u32 = 0u32
     let off: u64 = 0u64
-    while i < count {
-        let qa = vmx_batch_load_f32x4_be(vm, qa_base + off)
-        let qb_raw = vmx_batch_load_f32x4_be(vm, qb_base + off)
-        let dot = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(qa, qb_raw))
-        let qb = if dot < 0.0f32 { std.simd.f32x4.neg(qb_raw) } else { qb_raw }
-        let blended = std.simd.f32x4.fma(qb, wb, std.simd.f32x4.mul(qa, wa))
-        let len_sq = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(blended, blended))
-        let out = if len_sq > 0.0f32 {
-            std.simd.f32x4.div(blended, std.simd.f32x4.splat(std.f32.sqrt(len_sq)))
-        } else {
-            blended
-        }
-        vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
-        off += 16u64
-        i += 1u32
+    while i + 2u32 <= count {
+        vmx_batch_quat_slerp_one(
+            vm,
+            qa_base + off,
+            qb_base + off,
+            wa,
+            wb,
+            mut out_vm,
+            out_base + off,
+        )
+        vmx_batch_quat_slerp_one(
+            vm,
+            qa_base + off + 16u64,
+            qb_base + off + 16u64,
+            wa,
+            wb,
+            mut out_vm,
+            out_base + off + 16u64,
+        )
+        off += 32u64
+        i += 2u32
+    }
+    if i < count {
+        vmx_batch_quat_slerp_one(
+            vm,
+            qa_base + off,
+            qb_base + off,
+            wa,
+            wb,
+            mut out_vm,
+            out_base + off,
+        )
     }
 }
 

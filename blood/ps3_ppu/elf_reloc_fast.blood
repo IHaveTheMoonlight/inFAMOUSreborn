@@ -324,6 +324,30 @@ pub fn native_ppu_opd_resolve_be(vm: [u8], opd_ea: u32, mut out_pair: [u32]) -> 
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn elf_rel_emit_nid8(
+    vm: [u8],
+    nid_start: u64,
+    k: u64,
+    mut out_nids: [u32],
+    written_start: u64,
+    swizzle32: simd<u8, 32>,
+) requires nid_start + k * 4u64 <= vm.len()
+    requires vm.len() - (nid_start + k * 4u64) >= 32u64
+    requires written_start + k <= out_nids.len()
+    requires out_nids.len() - (written_start + k) >= 8u64 {
+    let off = nid_start + k * 4u64
+    let swapped = std.simd.u8x32.swizzle(std.simd.u8x32.load(vm, off), swizzle32)
+    let host_bytes = std.simd.u8x32.to_array(swapped)
+    std.simd.u32x8.store_slice(
+        std.simd.u32x8.load(host_bytes, 0u64),
+        mut out_nids,
+        written_start + k,
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_emit_nids_core(
     vm: [u8],
     nid_start: u64,
@@ -342,15 +366,15 @@ priv fn elf_rel_emit_nids_core(
     let swizzle32 = std.simd.u8x32.from_array(ELF_REL_BSWAP32_SWIZZLE32)
     let swizzle16 = std.simd.u8x16.from_array(ELF_REL_BSWAP32_SWIZZLE16)
     let k: u64 = 0u64
+    while k + 32u64 <= count {
+        elf_rel_emit_nid8(vm, nid_start, k, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 8u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 16u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 24u64, mut out_nids, written_start, swizzle32)
+        k += 32u64
+    }
     while k + 8u64 <= count {
-        let off = nid_start + k * 4u64
-        let swapped = std.simd.u8x32.swizzle(std.simd.u8x32.load(vm, off), swizzle32)
-        let host_bytes = std.simd.u8x32.to_array(swapped)
-        std.simd.u32x8.store_slice(
-            std.simd.u32x8.load(host_bytes, 0u64),
-            mut out_nids,
-            written_start + k,
-        )
+        elf_rel_emit_nid8(vm, nid_start, k, mut out_nids, written_start, swizzle32)
         k += 8u64
     }
     while k + 4u64 <= count {

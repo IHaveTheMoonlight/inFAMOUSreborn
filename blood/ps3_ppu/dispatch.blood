@@ -69,7 +69,7 @@ pub fn PpuDispatchTable.register_opd_fixup(mut dt: PpuDispatchTable, opd: u32, c
 }
 
 // Resolve OPD descriptor {u32 code, u32 toc} with optional fixup fallback
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn PpuDispatchTable.resolve_opd(dt: PpuDispatchTable, vm: ps3_vm.GuestVm, opd: u32) -> (u32, u32, bool) {

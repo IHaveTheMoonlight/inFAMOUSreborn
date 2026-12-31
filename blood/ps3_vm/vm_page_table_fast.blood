@@ -154,11 +154,57 @@ priv fn vm_pt_alloc_core(
     let w: u64 = 0u64
     let full_words = total >> 6u64
     let allones_v = std.simd.u64x4.splat(0xFFFFFFFFFFFFFFFFu64)
-    // The vector scan marks the next 4-word boundary it already inspected so
-    // mixed groups are not reloaded once per scalar word.
+    // The vector scan marks the end of the group it already inspected so mixed
+    // groups are not reloaded once per scalar word.
     let checked_until: u64 = 0u64
     while w < need_words {
-        // Skip fully-allocated groups in vector compares (8 words, then 4).
+        // Skip fully-allocated groups in vector compares (32/256B, 16, 8, 4).
+        if w >= checked_until && w + 32u64 <= full_words {
+            let nz = std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 4u64) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 8u64) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 12u64) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 16u64) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 20u64) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 24u64) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 28u64) != allones_v,
+            )
+            if nz != 0u32 {
+                checked_until = w + 32u64
+            } else {
+                run_len = 0u64
+                w += 32u64
+                checked_until = w
+                continue
+            }
+        }
+        if w >= checked_until && w + 16u64 <= full_words {
+            let nz = std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 4u64) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 8u64) != allones_v,
+            ) | std.simd.boolx4.bitmask(
+                std.simd.u64x4.load_slice(bitmap, w + 12u64) != allones_v,
+            )
+            if nz != 0u32 {
+                checked_until = w + 16u64
+            } else {
+                run_len = 0u64
+                w += 16u64
+                checked_until = w
+                continue
+            }
+        }
         if w >= checked_until && w + 8u64 <= full_words {
             let low_v = std.simd.u64x4.load_slice(bitmap, w)
             let high_v = std.simd.u64x4.load_slice(bitmap, w + 4u64)
@@ -238,7 +284,7 @@ priv fn vm_pt_alloc_core(
     0i32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_bitmap_alloc_pages(
@@ -271,7 +317,7 @@ pub fn native_vm_bitmap_alloc_pages(
 // for `total_pages`.  A zero-length range inside `[0, total_pages]` is a no-op
 // and returns 1.  Bits beyond `total_pages` are never touched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_bitmap_free_pages(
@@ -385,7 +431,7 @@ priv fn vm_pt_prot_core(
     1i32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_page_prot_check_range(

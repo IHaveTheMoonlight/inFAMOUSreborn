@@ -1,5 +1,27 @@
 namespace ps3_ppu
 
+// Byte-lane permutations used to load big-endian pack inputs into host SIMD
+// lanes and to emit packed big-endian results with portable u8x16 swizzles.
+priv const VMXP_BSWAP32_SWIZZLE16: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
+priv const VMXP_BSWAP16_SWIZZLE16: [u8; 16] = [
+    1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+    9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+]
+
+priv const VMXP_PACK_LO16_BE_SWIZZLE16: [u8; 16] = [
+    1u8, 0u8, 5u8, 4u8, 9u8, 8u8, 13u8, 12u8,
+    1u8, 0u8, 5u8, 4u8, 9u8, 8u8, 13u8, 12u8,
+]
+
+priv const VMXP_PACK_LO8_SWIZZLE16: [u8; 16] = [
+    0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8,
+    0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8,
+]
+
 // ============================================================================
 // Portable PPU VMX/AltiVec Permute, Saturating Pack & Shift-Double Kernels
 //
@@ -18,27 +40,29 @@ priv fn vmxp_bytes_ok(buf: [u8], bytes: u64) -> bool {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn vmxp_sat_i32_to_i16(v: i32) -> i16 {
-    if v < -32768i32 {
-        -32768i16
-    } else if v > 32767i32 {
-        32767i16
-    } else {
-        v.to_i16()
-    }
+priv fn vmxp_pack_i32_to_i16_be(v: simd<i32, 4>) -> simd<u8, 16> {
+    let clamped = std.simd.i32x4.min(
+        std.simd.i32x4.max(v, std.simd.i32x4.splat(-32768i32)),
+        std.simd.i32x4.splat(32767i32),
+    )
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.i32x4.store(clamped, mut tmp, 0u64)
+    let swizzle = std.simd.u8x16.from_array(VMXP_PACK_LO16_BE_SWIZZLE16)
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0u64), swizzle)
 }
 
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn vmxp_sat_i16_to_u8(v: i16) -> u8 {
-    if v < 0i16 {
-        0u8
-    } else if v > 255i16 {
-        255u8
-    } else {
-        v.to_u8()
-    }
+priv fn vmxp_pack_i16_to_u8(v: simd<i16, 8>) -> simd<u8, 16> {
+    let clamped = std.simd.i16x8.min(
+        std.simd.i16x8.max(v, std.simd.i16x8.splat(0i16)),
+        std.simd.i16x8.splat(255i16),
+    )
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.i16x8.store(clamped, mut tmp, 0u64)
+    let swizzle = std.simd.u8x16.from_array(VMXP_PACK_LO8_SWIZZLE16)
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0u64), swizzle)
 }
 
 @inline(always)
@@ -293,18 +317,25 @@ priv fn vmxp_vpkswss_vec(
 ) requires off <= va_be.len() && va_be.len() - off >= 16u64
     requires off <= vb_be.len() && vb_be.len() - off >= 16u64
     requires off <= vd_be.len() && vd_be.len() - off >= 16u64 {
-    let a0 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off)).to_u16().to_u32()
-    let a1 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 4u64)).to_u16().to_u32()
-    let a2 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 8u64)).to_u16().to_u32()
-    let a3 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 12u64)).to_u16().to_u32()
-    let b0 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off)).to_u16().to_u32()
-    let b1 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 4u64)).to_u16().to_u32()
-    let b2 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 8u64)).to_u16().to_u32()
-    let b3 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 12u64)).to_u16().to_u32()
-    std.bytes.store_u32_be_slice(mut vd_be, off, (a0 << 16u32) | a1)
-    std.bytes.store_u32_be_slice(mut vd_be, off + 4u64, (a2 << 16u32) | a3)
-    std.bytes.store_u32_be_slice(mut vd_be, off + 8u64, (b0 << 16u32) | b1)
-    std.bytes.store_u32_be_slice(mut vd_be, off + 12u64, (b2 << 16u32) | b3)
+    let swizzle32 = std.simd.u8x16.from_array(VMXP_BSWAP32_SWIZZLE16)
+    let a_host = std.simd.u8x16.to_array(
+        std.simd.u8x16.swizzle(std.simd.u8x16.load(va_be, off), swizzle32),
+    )
+    let b_host = std.simd.u8x16.to_array(
+        std.simd.u8x16.swizzle(std.simd.u8x16.load(vb_be, off), swizzle32),
+    )
+    let a_packed = vmxp_pack_i32_to_i16_be(
+        std.simd.i32x4.load(a_host, 0u64),
+    )
+    let b_packed = vmxp_pack_i32_to_i16_be(
+        std.simd.i32x4.load(b_host, 0u64),
+    )
+    let lo_half = std.simd.boolx16.from_array([
+        true, true, true, true, true, true, true, true,
+        false, false, false, false, false, false, false, false,
+    ])
+    let out = std.simd.u8x16.select(lo_half, a_packed, b_packed)
+    std.simd.u8x16.store(out, mut vd_be, off)
 }
 
 @inline(always)
@@ -363,42 +394,25 @@ priv fn vmxp_vpkshus_vec(
 ) requires off <= va_be.len() && va_be.len() - off >= 16u64
     requires off <= vb_be.len() && vb_be.len() - off >= 16u64
     requires off <= vd_be.len() && vd_be.len() - off >= 16u64 {
-    let a0 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off)).to_u32()
-    let a1 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 2u64)).to_u32()
-    let a2 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 4u64)).to_u32()
-    let a3 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 6u64)).to_u32()
-    let a4 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 8u64)).to_u32()
-    let a5 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 10u64)).to_u32()
-    let a6 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 12u64)).to_u32()
-    let a7 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 14u64)).to_u32()
-    let b0 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off)).to_u32()
-    let b1 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 2u64)).to_u32()
-    let b2 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 4u64)).to_u32()
-    let b3 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 6u64)).to_u32()
-    let b4 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 8u64)).to_u32()
-    let b5 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 10u64)).to_u32()
-    let b6 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 12u64)).to_u32()
-    let b7 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 14u64)).to_u32()
-    std.bytes.store_u32_be_slice(
-        mut vd_be,
-        off,
-        (a0 << 24u32) | (a1 << 16u32) | (a2 << 8u32) | a3,
+    let swizzle16 = std.simd.u8x16.from_array(VMXP_BSWAP16_SWIZZLE16)
+    let a_host = std.simd.u8x16.to_array(
+        std.simd.u8x16.swizzle(std.simd.u8x16.load(va_be, off), swizzle16),
     )
-    std.bytes.store_u32_be_slice(
-        mut vd_be,
-        off + 4u64,
-        (a4 << 24u32) | (a5 << 16u32) | (a6 << 8u32) | a7,
+    let b_host = std.simd.u8x16.to_array(
+        std.simd.u8x16.swizzle(std.simd.u8x16.load(vb_be, off), swizzle16),
     )
-    std.bytes.store_u32_be_slice(
-        mut vd_be,
-        off + 8u64,
-        (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3,
+    let a_packed = vmxp_pack_i16_to_u8(
+        std.simd.i16x8.load(a_host, 0u64),
     )
-    std.bytes.store_u32_be_slice(
-        mut vd_be,
-        off + 12u64,
-        (b4 << 24u32) | (b5 << 16u32) | (b6 << 8u32) | b7,
+    let b_packed = vmxp_pack_i16_to_u8(
+        std.simd.i16x8.load(b_host, 0u64),
     )
+    let lo_half = std.simd.boolx16.from_array([
+        true, true, true, true, true, true, true, true,
+        false, false, false, false, false, false, false, false,
+    ])
+    let out = std.simd.u8x16.select(lo_half, a_packed, b_packed)
+    std.simd.u8x16.store(out, mut vd_be, off)
 }
 
 @inline(always)

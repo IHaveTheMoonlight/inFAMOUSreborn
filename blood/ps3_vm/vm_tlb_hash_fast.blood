@@ -406,10 +406,57 @@ priv fn vm_dirty_mark_core(
         w += 1u64
     }
     // Fully covered words: mark 32 bytes at a time using vector popcount.
-    // The compare first skips already-dirty groups before popcounting them.
+    // The compare first skips already-dirty groups (32 words / 256 bytes per
+    // step, then 16, 8, 4) before popcounting them.
     let full_end = end_excl >> 6u64
     let allones_v = std.simd.u64x4.splat(allones)
     let zero_v = std.simd.u64x4.splat(0u64)
+    while w + 32u64 <= full_end {
+        let old0 = std.simd.u64x4.load_slice(bitset, w)
+        let old1 = std.simd.u64x4.load_slice(bitset, w + 4u64)
+        let old2 = std.simd.u64x4.load_slice(bitset, w + 8u64)
+        let old3 = std.simd.u64x4.load_slice(bitset, w + 12u64)
+        let old4 = std.simd.u64x4.load_slice(bitset, w + 16u64)
+        let old5 = std.simd.u64x4.load_slice(bitset, w + 20u64)
+        let old6 = std.simd.u64x4.load_slice(bitset, w + 24u64)
+        let old7 = std.simd.u64x4.load_slice(bitset, w + 28u64)
+        let diff0 = old0 ^ allones_v
+        let diff1 = old1 ^ allones_v
+        let diff2 = old2 ^ allones_v
+        let diff3 = old3 ^ allones_v
+        let diff4 = old4 ^ allones_v
+        let diff5 = old5 ^ allones_v
+        let diff6 = old6 ^ allones_v
+        let diff7 = old7 ^ allones_v
+        let dirty = std.simd.boolx4.bitmask(diff0 != zero_v)
+            | std.simd.boolx4.bitmask(diff1 != zero_v)
+            | std.simd.boolx4.bitmask(diff2 != zero_v)
+            | std.simd.boolx4.bitmask(diff3 != zero_v)
+            | std.simd.boolx4.bitmask(diff4 != zero_v)
+            | std.simd.boolx4.bitmask(diff5 != zero_v)
+            | std.simd.boolx4.bitmask(diff6 != zero_v)
+            | std.simd.boolx4.bitmask(diff7 != zero_v)
+        if dirty != 0u32 {
+            let added = std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff0))
+                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff1))
+                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff2))
+                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff3))
+                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff4))
+                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff5))
+                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff6))
+                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff7))
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w)
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w + 4u64)
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w + 8u64)
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w + 12u64)
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w + 16u64)
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w + 20u64)
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w + 24u64)
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w + 28u64)
+            newly_dirtied += added.to_i32()
+        }
+        w += 32u64
+    }
     while w + 16u64 <= full_end {
         let old0 = std.simd.u64x4.load_slice(bitset, w)
         let old1 = std.simd.u64x4.load_slice(bitset, w + 4u64)
@@ -530,6 +577,36 @@ pub fn native_vm_dirty_bitset_mark_range(
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn vm_dirty_drain_word(
+    mut bitset: [u64],
+    w: u64,
+    mut out_vpns: [u32],
+    drained_in: u64,
+    cap: u64,
+) -> u64 requires w < bitset.len()
+    requires out_vpns.len() >= cap
+    requires drained_in <= cap {
+    let drained = drained_in
+    let old = bitset[w]
+    if old != 0u64 {
+        let word_base = w << 6u64
+        let pending = old
+        while pending != 0u64 && drained < cap {
+            let bit = std.u64.trailing_zeros(pending)
+            out_vpns[drained] = (word_base + bit).to_u32()
+            drained += 1u64
+            pending = pending & (pending - 1u64)
+        }
+        if pending != old {
+            bitset[w] = pending
+        }
+    }
+    drained
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vm_dirty_drain_core(
     mut bitset: [u64],
     total: u64,
@@ -544,31 +621,67 @@ priv fn vm_dirty_drain_core(
     let tail_bits = total & 63u64
     let w: u64 = 0u64
     let zero_v = std.simd.u64x4.splat(0u64)
+    while w + 32u64 <= full_words && drained < cap {
+        let nz = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 4u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 8u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 12u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 16u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 20u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 24u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 28u64) != zero_v,
+        )
+        if nz == 0u32 {
+            w += 32u64
+            continue
+        }
+        let group_end = w + 32u64
+        while w < group_end && drained < cap {
+            drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
+            w += 1u64
+        }
+    }
+    while w + 16u64 <= full_words && drained < cap {
+        let nz = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 4u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 8u64) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 12u64) != zero_v,
+        )
+        if nz == 0u32 {
+            w += 16u64
+            continue
+        }
+        let group_end = w + 16u64
+        while w < group_end && drained < cap {
+            drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
+            w += 1u64
+        }
+    }
     while w + 8u64 <= full_words && drained < cap {
-        let low_v = std.simd.u64x4.load_slice(bitset, w)
-        let high_v = std.simd.u64x4.load_slice(bitset, w + 4u64)
-        let low_nz = std.simd.boolx4.bitmask(low_v != zero_v)
-        let high_nz = std.simd.boolx4.bitmask(high_v != zero_v)
-        if (low_nz | high_nz) == 0u32 {
+        let nz = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w) != zero_v,
+        ) | std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, w + 4u64) != zero_v,
+        )
+        if nz == 0u32 {
             w += 8u64
             continue
         }
         let group_end = w + 8u64
         while w < group_end && drained < cap {
-            let old = bitset[w]
-            if old != 0u64 {
-                let word_base = w << 6u64
-                let pending = old
-                while pending != 0u64 && drained < cap {
-                    let bit = std.u64.trailing_zeros(pending)
-                    out_vpns[drained] = (word_base + bit).to_u32()
-                    drained += 1u64
-                    pending = pending & (pending - 1u64)
-                }
-                if pending != old {
-                    bitset[w] = pending
-                }
-            }
+            drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
             w += 1u64
         }
     }
@@ -580,38 +693,12 @@ priv fn vm_dirty_drain_core(
         }
         let group_end = w + 4u64
         while w < group_end && drained < cap {
-            let old = bitset[w]
-            if old != 0u64 {
-                let word_base = w << 6u64
-                let pending = old
-                while pending != 0u64 && drained < cap {
-                    let bit = std.u64.trailing_zeros(pending)
-                    out_vpns[drained] = (word_base + bit).to_u32()
-                    drained += 1u64
-                    pending = pending & (pending - 1u64)
-                }
-                if pending != old {
-                    bitset[w] = pending
-                }
-            }
+            drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
             w += 1u64
         }
     }
     while w < full_words && drained < cap {
-        let old = bitset[w]
-        if old != 0u64 {
-            let word_base = w << 6u64
-            let pending = old
-            while pending != 0u64 && drained < cap {
-                let bit = std.u64.trailing_zeros(pending)
-                out_vpns[drained] = (word_base + bit).to_u32()
-                drained += 1u64
-                pending = pending & (pending - 1u64)
-            }
-            if pending != old {
-                bitset[w] = pending
-            }
-        }
+        drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
         w += 1u64
     }
     if tail_bits != 0u64 && drained < cap {

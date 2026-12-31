@@ -1,5 +1,18 @@
 namespace ps3_ppu
 
+// Big-endian 32-bit byte-swap permutations for vectorized PRX table loads.
+priv const ELF_BSWAP32_SWIZZLE16: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
+priv const ELF_BSWAP32_SWIZZLE32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 // ============================================================================
 // PS3 ELF64 Big-Endian Loader & PRX Relocation Engine
 // Ports ps3recomp/runtime/ppu/ppu_loader.cpp (ELF64 loader),
@@ -151,12 +164,14 @@ pub fn ha16(v: u32) -> u16 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ha16_wrap(v: u32) -> u16 {
     (((v >> 16u32) + ((v >> 15u32) & 1u32)) & 0xFFFFu32).to_u16()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn is_elf64_be(bytes: [u8]) -> bool {
     bytes.len() >= 64u64
         && bytes[0] == 0x7Fu8
@@ -167,7 +182,59 @@ priv fn is_elf64_be(bytes: [u8]) -> bool {
         && bytes[5] == ELFDATA2MSB
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn elf_append_be_u32s(
+    mut out: Vec<u32>,
+    bytes: [u8],
+    off: u64,
+    count: u64,
+) requires off <= bytes.len() && count * 4u64 <= bytes.len() - off {
+    let swizzle32 = std.simd.u8x32.from_array(ELF_BSWAP32_SWIZZLE32)
+    let swizzle16 = std.simd.u8x16.from_array(ELF_BSWAP32_SWIZZLE16)
+    let k: u64 = 0u64
+    while k + 8u64 <= count {
+        let src_off = off + k * 4u64
+        let swapped = std.simd.u8x32.swizzle(
+            std.simd.u8x32.load(bytes, src_off),
+            swizzle32,
+        )
+        let host = std.simd.u8x32.to_array(swapped)
+        let vals = std.simd.u32x8.to_array(std.simd.u32x8.load(host, 0u64))
+        out.push(vals[0])
+        out.push(vals[1])
+        out.push(vals[2])
+        out.push(vals[3])
+        out.push(vals[4])
+        out.push(vals[5])
+        out.push(vals[6])
+        out.push(vals[7])
+        k += 8u64
+    }
+    while k + 4u64 <= count {
+        let src_off = off + k * 4u64
+        let swapped = std.simd.u8x16.swizzle(
+            std.simd.u8x16.load(bytes, src_off),
+            swizzle16,
+        )
+        let host = std.simd.u8x16.to_array(swapped)
+        let vals = std.simd.u32x4.to_array(std.simd.u32x4.load(host, 0u64))
+        out.push(vals[0])
+        out.push(vals[1])
+        out.push(vals[2])
+        out.push(vals[3])
+        k += 4u64
+    }
+    while k < count {
+        out.push(std.bytes.load_u32_be(bytes, off + k * 4u64))
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vaddr_to_file_off(phdrs: [Elf64Phdr], vaddr: u32) -> Option<u64> {
     let va = vaddr.to_u64()
     for i in 0u64..phdrs.len() {
@@ -239,11 +306,7 @@ priv fn parse_lib_tables(
                     let avail = (fsz - nid_off) >> 2u64
                     let n_nids = if total < avail { total } else { avail }
                     nids.reserve(n_nids)
-                    let j: u64 = 0u64
-                    while j < n_nids {
-                        nids.push(ps3_core.read_be_u32(bytes, nid_off + j * 4u64))
-                        j += 1u64
-                    }
+                    elf_append_be_u32s(mut nids, bytes, nid_off, n_nids)
                 }
                 if stub_ptr != 0u32 {
                     if vaddr_to_file_off(phdrs, stub_ptr) is .Some(soff) {
@@ -251,11 +314,7 @@ priv fn parse_lib_tables(
                             let avail_a = (fsz - soff) >> 2u64
                             let n_addrs = if total < avail_a { total } else { avail_a }
                             addrs.reserve(n_addrs)
-                            let j: u64 = 0u64
-                            while j < n_addrs {
-                                addrs.push(ps3_core.read_be_u32(bytes, soff + j * 4u64))
-                                j += 1u64
-                            }
+                            elf_append_be_u32s(mut addrs, bytes, soff, n_addrs)
                         }
                     }
                 }

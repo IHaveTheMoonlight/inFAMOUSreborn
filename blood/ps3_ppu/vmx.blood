@@ -683,42 +683,38 @@ pub fn vmx_vsubsbs(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) 
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vaddsws(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) {
-    let out: [u32; 4] = [0u32; 4]
-    let sat = false
-    for i in 0u64..4u64 {
-        let s = a.word(i).to_i32().to_i64() + b.word(i).to_i32().to_i64()
-        if s > 2147483647i64 {
-            out[i] = 0x7FFFFFFFu32
-            sat = true
-        } else if s < -2147483648i64 {
-            out[i] = 0x80000000u32
-            sat = true
-        } else {
-            out[i] = s.to_i32().to_u32()
-        }
-    }
-    (ps3_core.U128.from_u32s(out[0], out[1], out[2], out[3]), sat)
+    let av = a.to_simd_u32x4()
+    let bv = b.to_simd_u32x4()
+    let sum = std.simd.u32x4.wrapping_add(av, bv)
+    let zero = std.simd.u32x4.splat(0u32)
+    let sign = std.simd.u32x4.splat(0x80000000u32)
+    let ovf = (((av ^ sum) & (bv ^ sum)) & sign) != zero
+    let sat = std.simd.u32x4.select(
+        (av & sign) != zero,
+        sign,
+        std.simd.u32x4.splat(0x7FFFFFFFu32),
+    )
+    let out = std.simd.u32x4.select(ovf, sat, sum)
+    (ps3_core.U128.from_simd_u32x4(out), std.simd.boolx4.bitmask(ovf) != 0u32)
 }
 
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsubsws(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) {
-    let out: [u32; 4] = [0u32; 4]
-    let sat = false
-    for i in 0u64..4u64 {
-        let s = a.word(i).to_i32().to_i64() - b.word(i).to_i32().to_i64()
-        if s > 2147483647i64 {
-            out[i] = 0x7FFFFFFFu32
-            sat = true
-        } else if s < -2147483648i64 {
-            out[i] = 0x80000000u32
-            sat = true
-        } else {
-            out[i] = s.to_i32().to_u32()
-        }
-    }
-    (ps3_core.U128.from_u32s(out[0], out[1], out[2], out[3]), sat)
+    let av = a.to_simd_u32x4()
+    let bv = b.to_simd_u32x4()
+    let diff = std.simd.u32x4.wrapping_sub(av, bv)
+    let zero = std.simd.u32x4.splat(0u32)
+    let sign = std.simd.u32x4.splat(0x80000000u32)
+    let ovf = (((av ^ bv) & (av ^ diff)) & sign) != zero
+    let sat = std.simd.u32x4.select(
+        (av & sign) != zero,
+        sign,
+        std.simd.u32x4.splat(0x7FFFFFFFu32),
+    )
+    let out = std.simd.u32x4.select(ovf, sat, diff)
+    (ps3_core.U128.from_simd_u32x4(out), std.simd.boolx4.bitmask(ovf) != 0u32)
 }
 
 // Shifts / rotates / integer min-max
@@ -804,7 +800,7 @@ pub fn ppu_lvx(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm, vd: u64, e
     ctx.vr[vd] = vm.read_u128(ea & 0xFFFFFFF0u32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ppu_stvx(ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, vs: u64, ea: u32) {
     vm.write_u128(ea & 0xFFFFFFF0u32, ctx.vr[vs])

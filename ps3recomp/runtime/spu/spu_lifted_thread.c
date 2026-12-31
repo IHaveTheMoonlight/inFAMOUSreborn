@@ -174,9 +174,13 @@ void spu_lifted_thread_setup(spu_context* ctx, const spu_lifted_thread_desc* d)
 
 void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
 {
-    spu_lifted_thread_result r;
-    memset(&r, 0, sizeof(r));
-    if (!ctx) { if (out) *out = r; return; }
+    if (!ctx) {
+        if (out) {
+            spu_lifted_thread_result z = { 0, 0, 0, 0 };
+            *out = z;
+        }
+        return;
+    }
 
     const unsigned cfg = spu_lifted_cfg();
     if (__builtin_expect((cfg & LIFTED_CFG_TRACE) != 0, 0))
@@ -204,25 +208,29 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
      * that mailbox value as the thread's exit status. The 14-bit stop code is
      * the selector, not the status (CBEA p97, SPU_Status.StopCode): 0x102
      * THREAD_EXIT carries this thread's status, 0x101 GROUP_EXIT the group's. */
+    int32_t exit_status = 0;
+    int     group_exit = 0;
+    int32_t group_status = 0;
+    int     faulted = 0;
     { const uint32_t status = ctx->status, stop_code = ctx->stop_code;
       const uint32_t mbox = ctx->ch_out_mbox.value, mbox_n = ctx->ch_out_mbox.count;
     if (status == SPU_STATUS_STOPPED_BY_STOP && stop_code == 0x102u && mbox_n) {
-        r.exit_status = (int32_t)mbox;
+        exit_status = (int32_t)mbox;
         ctx->ch_out_mbox.count = 0;
     } else if (status == SPU_STATUS_STOPPED_BY_STOP && stop_code == 0x101u && mbox_n) {
-        r.group_exit   = 1;
-        r.group_status = (int32_t)mbox;
+        group_exit   = 1;
+        group_status = (int32_t)mbox;
         ctx->ch_out_mbox.count = 0;
     } else {
         /* Anything else -- a halt from the dispatcher's unresolved-branch
          * unwind, or a stop code outside the exit protocol -- is a fault. The
          * thread still exits with 0, as it does on the fallback path, but the
          * caller is told so it can report or raise an exception event. */
-        r.faulted = 1;
+        faulted = 1;
     } }
 
     if (__builtin_expect((cfg & LIFTED_CFG_TRACE) != 0, 0))
-        spu_lifted_log_stop(ctx, r.exit_status, r.group_exit, r.faulted);
+        spu_lifted_log_stop(ctx, exit_status, group_exit, faulted);
 
     /* The SPU has stopped, so its MFC engine is idle and the slot it holds in
      * the per-context table can go back. There are eight of those and they used
@@ -238,5 +246,8 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
      * it. */
     spu_mfc_release(ctx);
 
-    if (out) *out = r;
+    if (out) {
+        spu_lifted_thread_result r = { exit_status, group_exit, group_status, faulted };
+        *out = r;
+    }
 }

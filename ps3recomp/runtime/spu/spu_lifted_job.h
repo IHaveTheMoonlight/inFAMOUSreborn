@@ -350,11 +350,9 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
         } else if (taskset_ctx) {
             /* Generic SPURS task (RPCS3 spursTasksetStartTask): r3 = the task's
              * 16-byte CellSpursTaskArgument (TaskInfo.args, DMA'd to LS 0x2780 by
-             * spurs_pm_build_context), passed by value -- NOT the cri 0x40 marker. */
-            ctx.gpr[3]._u32[0] = _LB(0x2780);
-            ctx.gpr[3]._u32[1] = _LB(0x2784);
-            ctx.gpr[3]._u32[2] = _LB(0x2788);
-            ctx.gpr[3]._u32[3] = _LB(0x278C);
+             * spurs_pm_build_context), passed by value -- NOT the cri 0x40 marker.
+             * The quad is 16B-aligned in LS and maps word-for-word onto r3. */
+            ctx.gpr[3] = spu__ls_ld128(L + 0x2780);
         } else {
             ctx.gpr[3]._u32[0] = 0x00400000u;   /* 0x40 marker (>>16==64), DMA tag 0 */
             ctx.gpr[3]._u32[1] = args_ea;       /* eaContext -> r3.word1 */
@@ -395,12 +393,13 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
      * and DMAs from a bad address / bails at init. Set for image 22 (cri) when the context
      * carries a non-zero spurs ptr. */
     if (spurs_task_abi && (image_id == 22 || taskset_ctx)) {
-        uint32_t spurs_lo = _LB(0x2764);
-        if (spurs_lo) {
-            ctx.gpr[4]._u32[0] = _LB(0x2768);  /* args hi (d0) */
-            ctx.gpr[4]._u32[1] = _LB(0x276C);  /* args lo      */
-            ctx.gpr[4]._u32[2] = _LB(0x2760);  /* spurs hi (d1)*/
-            ctx.gpr[4]._u32[3] = spurs_lo;     /* spurs lo = CellSpurs EA */
+        /* LS 0x2760: {spurs hi, spurs lo(ea), args hi, args lo}; r4 wants the
+         * two doublewords swapped: {args (d0), spurs (d1)}. One LS quad load
+         * and a pair swap replaces four big-endian word loads. */
+        const u128 q4 = spu__ls_ld128(L + 0x2760);
+        if (q4._u32[1]) {
+            ctx.gpr[4]._u64[0] = q4._u64[1];  /* args hi/lo -> d0 */
+            ctx.gpr[4]._u64[1] = q4._u64[0];  /* spurs hi/lo -> d1 */
         }
     }
     #undef _LB

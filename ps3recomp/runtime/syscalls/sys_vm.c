@@ -89,6 +89,7 @@ static int s_vm_active_count = 0;
  * bump pointer. */
 #define SYS_VM_BUCKETS ((SYS_VM_REGION_END - SYS_VM_REGION_BASE) / SYS_VM_VSIZE_ALIGN)
 static VM_ALIGN64 uint8_t s_vm_lookup[SYS_VM_BUCKETS];
+static int s_vm_slot_hint = 0;
 
 #ifdef _WIN32
 static VM_ALIGN64 SRWLOCK s_vm_lock = SRWLOCK_INIT;
@@ -109,6 +110,20 @@ static inline void write_be32(uint32_t addr, uint32_t val)
     memcpy(vm_to_host(addr), &val, sizeof(val));
 }
 
+/* Validate a slot's active flag and base address in one 64-bit load; the
+ * first two fields are adjacent, so this avoids touching the record twice on
+ * the direct-bucket hot path. */
+static inline int vm_map_matches_locked(int slot, uint32_t addr)
+{
+    uint64_t head;
+    memcpy(&head, &g_sys_vm_maps[slot], sizeof(head));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    return head == (((uint64_t)addr << 32) | 1u);
+#else
+    return head == (((uint64_t)1u << 32) | addr);
+#endif
+}
+
 /* Returns the map slot index, or -1. If the direct bucket answered the query,
  * *out_bucket receives its index; otherwise it is set to UINT32_MAX. */
 static inline int find_map_slot_locked(uint32_t addr, uint32_t* out_bucket)
@@ -122,8 +137,7 @@ static inline int find_map_slot_locked(uint32_t addr, uint32_t* out_bucket)
             uint8_t v = s_vm_lookup[b];
             if (VM_LIKELY(v != 0)) {
                 int slot = (int)v - 1;
-                const sys_vm_map_info* m = &g_sys_vm_maps[slot];
-                if (VM_LIKELY(m->active == 1 && m->addr == addr)) {
+                if (VM_LIKELY(vm_map_matches_locked(slot, addr))) {
                     *out_bucket = b;
                     return slot;
                 }
@@ -171,13 +185,16 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
     }
 
     int slot = -1;
-    for (int i = 0; i < SYS_VM_MAX; i++) {
+    int start = s_vm_slot_hint;
+    for (int n = 0; n < SYS_VM_MAX; n++) {
+        int i = (start + n) & (SYS_VM_MAX - 1);
         if (!g_sys_vm_maps[i].active) { slot = i; break; }
     }
     if (VM_UNLIKELY(slot < 0)) {
         vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
+    s_vm_slot_hint = (slot + 1) & (SYS_VM_MAX - 1);
 
     uint32_t base = s_vm_bump_ptr;
     s_vm_bump_ptr += vsize;
@@ -237,11 +254,14 @@ int64_t sys_vm_unmap(ppu_context* ctx)
 
     /* Keep the pages committed: stale guest pointers into the region then
      * read zeros/old data instead of faulting the whole process. The window
-     * is bump-allocated, so the range is never handed out again. */
-    if (bucket != UINT32_MAX && s_vm_lookup[bucket] == (uint8_t)(slot + 1))
+     * is bump-allocated, so the range is never handed out again. The lookup
+     * that produced this slot already validated bucket -> slot+1, so the
+     * direct-bucket case needs only the clear. */
+    if (bucket != UINT32_MAX)
         s_vm_lookup[bucket] = 0;
     m->active = 0;
     s_vm_active_count--;
+    s_vm_slot_hint = slot;
     vm_unlock();
 
     if (VM_UNLIKELY(vm_log_verbose()))
@@ -317,6 +337,7 @@ void sys_vm_init(lv2_syscall_table* tbl)
     memset(s_vm_lookup, 0, sizeof(s_vm_lookup));
     s_vm_bump_ptr = SYS_VM_REGION_BASE;
     s_vm_active_count = 0;
+    s_vm_slot_hint = 0;
     vm_unlock();
 
     lv2_syscall_register(tbl, SYS_VM_MEMORY_MAP,           sys_vm_memory_map);

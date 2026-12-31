@@ -27,6 +27,9 @@ static PPU_TLS int     s_exit_armed = 0;
 #ifndef _WIN32
 #include <errno.h>
 #endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
@@ -185,6 +188,13 @@ static int              s_table_lock_init = 0;
 static THR_ALIGN64 pthread_mutex_t  s_table_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
+/* Bit per slot with a joiner currently waiting on that thread. Only touched
+ * under table_lock. Lets thread_finish_locked skip the finish mutex/cond (or
+ * SetEvent) when nobody is waiting, and lets the joiner wake without racing
+ * the waiter check because finish cannot publish FINISHED under this lock
+ * before the bit is recorded. */
+static uint64_t s_join_waiters = 0;
+
 static void table_lock(void)
 {
 #ifdef _WIN32
@@ -248,6 +258,40 @@ static inline ppu_thread_info* find_thread_fast(uint64_t thread_id)
     return NULL;
 }
 
+/* Every host-spawned PPU thread's syscall ctx is embedded in its table slot,
+ * so self-accessors can recover the descriptor from the ctx pointer with a
+ * range check instead of re-indexing the 1344-byte-stride array. Callers
+ * whose ctx lives elsewhere (main thread ctx, external harnesses) fall back
+ * to the id lookup. */
+static inline ppu_thread_info* thread_self_fast(ppu_context* ctx)
+{
+    uintptr_t base = (uintptr_t)g_ppu_threads;
+    uintptr_t addr = (uintptr_t)ctx - offsetof(ppu_thread_info, ctx);
+    if (THR_LIKELY(addr - base < sizeof(g_ppu_threads))) {
+        ppu_thread_info* t = (ppu_thread_info*)addr;
+        if (THR_LIKELY(THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE))
+            return t;
+        return NULL;
+    }
+    return find_thread_fast(ctx->thread_id);
+}
+
+static inline ppu_thread_info* thread_self_locked(ppu_context* ctx)
+{
+    uintptr_t base = (uintptr_t)g_ppu_threads;
+    uintptr_t addr = (uintptr_t)ctx - offsetof(ppu_thread_info, ctx);
+    if (THR_LIKELY(addr - base < sizeof(g_ppu_threads))) {
+        ppu_thread_info* t = (ppu_thread_info*)addr;
+        return t->state != PPU_THREAD_STATE_FREE ? t : NULL;
+    }
+    return find_thread(ctx->thread_id);
+}
+
+static inline unsigned thread_index(const ppu_thread_info* t)
+{
+    return (unsigned)(t - g_ppu_threads);
+}
+
 /* Clear every descriptor field except `state`, which is already FREE and is
  * read concurrently by lock-free accessors. */
 static inline void thread_clear_fields(ppu_thread_info* t)
@@ -261,20 +305,33 @@ static inline void thread_clear_fields(ppu_thread_info* t)
  * its sync objects destroyed by detach/join. */
 static void thread_finish_locked(ppu_thread_info* info)
 {
-    if (info->state == PPU_THREAD_STATE_DETACHED) {
-        /* Detached threads self-clean */
-        THR_STORE_REL32(&info->state, PPU_THREAD_STATE_FREE);
-    } else {
-        THR_STORE_REL32(&info->state, PPU_THREAD_STATE_FINISHED);
-    }
-#ifdef _WIN32
-    SetEvent(info->finish_event);
-#else
-    pthread_mutex_lock(&info->finish_mutex);
+    const int st = info->state;
+    /* sys_ppu_thread_exit may finish a thread and then the host proc epilogue
+     * calls this again; a detached thread may already have self-cleaned to
+     * FREE. Never republish either state. */
+    if (st != PPU_THREAD_STATE_RUNNING && st != PPU_THREAD_STATE_DETACHED)
+        return;
+
+    const uint64_t waiter_bit = 1ull << thread_index(info);
+    const int detached = (st == PPU_THREAD_STATE_DETACHED);
+    THR_STORE_REL32(&info->state,
+                    detached ? PPU_THREAD_STATE_FREE : PPU_THREAD_STATE_FINISHED);
+    const int has_joiner = (s_join_waiters & waiter_bit) != 0;
+#ifndef _WIN32
     THR_STORE_REL32(&info->finished, 1);
-    pthread_cond_signal(&info->finish_cond);
-    pthread_mutex_unlock(&info->finish_mutex);
+    if (has_joiner) {
+        pthread_mutex_lock(&info->finish_mutex);
+        pthread_cond_signal(&info->finish_cond);
+        pthread_mutex_unlock(&info->finish_mutex);
+    }
+#else
+    if (has_joiner)
+        SetEvent(info->finish_event);
 #endif
+    /* A detached thread self-cleans and cannot be joined; clear any stale
+     * waiter bit (a detach racing an in-flight joiner is still woken above). */
+    if (detached)
+        s_join_waiters &= ~waiter_bit;
 }
 
 /* ---------------------------------------------------------------------------
@@ -360,10 +417,16 @@ static void* ppu_host_thread_proc(void* param)
                 (unsigned long long)info->ctx.thread_id);
     }
 
-    /* Mark as finished (and wake joiners while the slot is still pinned) */
+    /* Mark as finished (and wake joiners while the slot is still pinned).
+     * sys_ppu_thread_exit already stamped FINISHED and exit_status under this
+     * lock when unwind is disabled (it returns there instead of longjmping),
+     * so do not overwrite either field from the epilogue. */
     table_lock();
-    info->exit_status = (int64_t)info->ctx.gpr[3];
-    thread_finish_locked(info);
+    if (info->state == PPU_THREAD_STATE_RUNNING ||
+        info->state == PPU_THREAD_STATE_DETACHED) {
+        info->exit_status = (int64_t)info->ctx.gpr[3];
+        thread_finish_locked(info);
+    }
     table_unlock();
 #ifdef _WIN32
     return 0;
@@ -413,6 +476,7 @@ uint64_t ppu_thread_register_main(void)
     ppu_thread_info* t = &g_ppu_threads[0];
     if (t->state == PPU_THREAD_STATE_FREE) {
         thread_clear_fields(t);
+        s_join_waiters &= ~1ull;
         t->ctx.thread_id = 1;
         THR_STORE_RLX32(&t->joinable, 0);   /* nobody joins the main thread */
         strncpy(t->name, "main", sizeof(t->name) - 1);
@@ -588,6 +652,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     }
 
     ppu_thread_info* t = &g_ppu_threads[slot];
+    s_join_waiters &= ~(1ull << (unsigned)slot);
     thread_clear_fields(t);   /* state stays FREE until all fields are published */
 
     /* Allocate guest stack */
@@ -757,7 +822,7 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
         thr_trace_exit(tid, status);
 
     table_lock();
-    ppu_thread_info* t = find_thread(tid);
+    ppu_thread_info* t = thread_self_locked(ctx);
     if (t) {
         t->exit_status = (int64_t)status;
         thread_finish_locked(t);
@@ -798,26 +863,35 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
     }
 
     /* A finished thread has already published exit_status and wakeup under
-     * this lock, so the common join-after-exit case needs no wait at all. */
+     * this lock, so the common join-after-exit case needs no wait at all.
+     * If it is still running, record a waiter bit under this lock so
+     * thread_finish_locked knows to signal (otherwise it only publishes
+     * `finished`), and finish cannot race the waiter check. */
     const int already_finished = (t->state == PPU_THREAD_STATE_FINISHED);
+    const uint64_t waiter_bit = 1ull << thread_index(t);
+    int need_wait = 0;
 #ifdef _WIN32
     if (!already_finished) {
+        need_wait = 1;
+        s_join_waiters |= waiter_bit;
         table_unlock();
         WaitForSingleObject(t->finish_event, INFINITE);
+        table_lock();
     }
 #else
-    table_unlock();
-    /* Joining an already-finished thread is the common case: the acquire
-     * load of the released `finished` flag avoids bouncing the finish mutex.
-     * exit_status is written before that release store. */
     if (THR_LIKELY(!already_finished)) {
         if (!THR_LOAD_ACQ32(&t->finished)) {
-            pthread_mutex_lock(&t->finish_mutex);
-            while (!t->finished) {
-                pthread_cond_wait(&t->finish_cond, &t->finish_mutex);
-            }
-            pthread_mutex_unlock(&t->finish_mutex);
+            need_wait = 1;
+            s_join_waiters |= waiter_bit;
         }
+    }
+    table_unlock();
+    if (need_wait) {
+        pthread_mutex_lock(&t->finish_mutex);
+        while (!THR_LOAD_ACQ32(&t->finished)) {
+            pthread_cond_wait(&t->finish_cond, &t->finish_mutex);
+        }
+        pthread_mutex_unlock(&t->finish_mutex);
     }
 #endif
 
@@ -834,8 +908,9 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
 
     /* Clean up */
 #ifdef _WIN32
-    if (!already_finished)
-        table_lock();
+    /* Either the already-finished path kept the initial table lock or the
+     * waiting path reacquired it above. */
+    if (need_wait) s_join_waiters &= ~waiter_bit;
     CloseHandle(t->host_thread);
     CloseHandle(t->finish_event);
     t->host_thread = NULL;
@@ -859,6 +934,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
      * FINISHED rather than FREE until the line below. */
     pthread_join(t->host_thread, NULL);
     table_lock();
+    if (need_wait) s_join_waiters &= ~waiter_bit;
     pthread_mutex_destroy(&t->finish_mutex);
     pthread_cond_destroy(&t->finish_cond);
 #endif
@@ -1330,17 +1406,34 @@ static THR_NOINLINE void ppu_yield_diag_check(ppu_context* ctx)
     if (diag) ppu_yield_diag(ctx, diag);
 }
 
+static inline void thr_yield_now(void)
+{
+#if defined(__linux__) && defined(__x86_64__)
+    long ret;
+    __asm__ __volatile__("syscall"
+                         : "=a"(ret)
+                         : "a"((long)__NR_sched_yield)
+                         : "rcx", "r11", "memory");
+    (void)ret;
+#elif defined(__linux__) && defined(__aarch64__)
+    register long x8 __asm__("x8") = (long)__NR_sched_yield;
+    register long x0 __asm__("x0");
+    __asm__ __volatile__("svc #0" : "=r"(x0) : "r"(x8) : "memory");
+    (void)x0;
+#elif defined(_WIN32)
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
 int64_t sys_ppu_thread_yield(ppu_context* ctx)
 {
     /* One relaxed load on the common path; env resolution and the PS1
      * instrumentation are both out of line. */
     if (THR_UNLIKELY(THR_LOAD_RLX32(&s_yield_diag) != 0))
         ppu_yield_diag_check(ctx);
-#ifdef _WIN32
-    SwitchToThread();
-#else
-    sched_yield();
-#endif
+    thr_yield_now();
     return CELL_OK;
 }
 
@@ -1424,10 +1517,9 @@ int64_t sys_ppu_thread_rename(ppu_context* ctx)
 int64_t sys_ppu_thread_get_join_state(ppu_context* ctx)
 {
     uint32_t out_addr = LV2_ARG_PTR(ctx, 0);
-    uint64_t tid = ctx->thread_id;
 
     int32_t joinable = 0;
-    ppu_thread_info* t = find_thread_fast(tid);
+    ppu_thread_info* t = thread_self_fast(ctx);
     if (THR_LIKELY(t != NULL))
         joinable = THR_LOAD_RLX32(&t->joinable);
 
@@ -1446,11 +1538,10 @@ int64_t sys_ppu_thread_get_join_state(ppu_context* ctx)
 int64_t sys_ppu_thread_get_stack_information(ppu_context* ctx)
 {
     uint32_t out_addr = LV2_ARG_PTR(ctx, 0);
-    uint64_t tid = ctx->thread_id;
 
     uint32_t sa = VM_STACK_BASE;
     uint32_t ss = VM_PPU_STACK_SIZE;
-    ppu_thread_info* t = find_thread_fast(tid);
+    ppu_thread_info* t = thread_self_fast(ctx);
     if (THR_LIKELY(t != NULL)) {
         sa = THR_LOAD_RLX_U32(&t->stack_addr);
         ss = THR_LOAD_RLX_U32(&t->stack_size);
@@ -1472,6 +1563,7 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
 
     /* Clear thread table */
     memset(g_ppu_threads, 0, sizeof(g_ppu_threads));
+    s_join_waiters = 0;
 
 #ifdef _WIN32
     if (!s_table_lock_init) {

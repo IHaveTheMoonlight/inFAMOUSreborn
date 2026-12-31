@@ -24,8 +24,18 @@ static __forceinline uint32_t mem_load_acq_u32(const volatile uint32_t* p) {
 static __forceinline void mem_store_rel_u32(volatile uint32_t* p, uint32_t v) {
     InterlockedExchange((volatile LONG*)p, (LONG)v);
 }
+static __forceinline uint64_t mem_load_acq_u64(const volatile uint64_t* p) {
+    return (uint64_t)_InterlockedCompareExchange64((volatile LONG64*)p, 0, 0);
+}
+static __forceinline void mem_store_rel_u64(volatile uint64_t* p, uint64_t v) {
+    (void)_InterlockedExchange64((volatile LONG64*)p, (LONG64)v);
+}
 #  define MEM_LOAD_ACQ_U32(p)     mem_load_acq_u32((const volatile uint32_t*)(p))
 #  define MEM_STORE_REL_U32(p,v)  mem_store_rel_u32((volatile uint32_t*)(p), (uint32_t)(v))
+#  define MEM_LOAD_ACQ_U64(p)     mem_load_acq_u64((const volatile uint64_t*)(p))
+#  define MEM_STORE_REL_U64(p,v)  mem_store_rel_u64((volatile uint64_t*)(p), (uint64_t)(v))
+#  define MEM_LOAD_ACQ_U8(p)      ((uint8_t)_InterlockedCompareExchange8((volatile char*)(p), 0, 0))
+#  define MEM_STORE_REL_U8(p,v)   ((void)_InterlockedExchange8((volatile char*)(p), (char)(v)))
 #  define MEM_FADD_RLX_U32(p,v)   ((void)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
 #  define MEM_FSUB_RLX_U32(p,v)   ((void)InterlockedExchangeAdd((volatile LONG*)(p), -(LONG)(v)))
 #  define MEM_FADD_RET_RLX_U32(p,v) ((uint32_t)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
@@ -42,6 +52,10 @@ static __forceinline void mem_store_rel_u32(volatile uint32_t* p, uint32_t v) {
 #  define MEM_STORE_RLX_U32(p,v)  __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #  define MEM_LOAD_ACQ_U32(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #  define MEM_STORE_REL_U32(p,v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#  define MEM_LOAD_ACQ_U64(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#  define MEM_STORE_REL_U64(p,v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#  define MEM_LOAD_ACQ_U8(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#  define MEM_STORE_REL_U8(p,v)   __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #  define MEM_FADD_RLX_U32(p,v)   ((void)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
 #  define MEM_FSUB_RLX_U32(p,v)   ((void)__atomic_fetch_sub((p), (v), __ATOMIC_RELAXED))
 #  define MEM_FADD_RET_RLX_U32(p,v) ((uint32_t)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
@@ -130,42 +144,83 @@ static int s_alloc_hwm = 0;
 static int s_alloc_hint = 0;
 static int s_last_alloc_slot = -1;
 
-/* Single-word snapshot of the MRU allocation so the common get_page_attribute
- * query (page size of the last-used allocation) can be answered without taking
- * bump_lock. All allocator addresses/sizes are 64 KB aligned inside the 256 MB
- * guest window, so the whole snapshot packs into one 32-bit atomic word:
- *   bits  0..11  (addr - SYS_MEM_ALLOC_BASE) >> 16
- *   bits 12..24  size >> 16 (0..4096)
- *   bit  25      1 for 1 MB pages, 0 for 64 KB pages
- * 0 means "no usable snapshot" and queries fall back to the locked table, which
- * also covers directly-populated records that do not follow those invariants.
- * Writers are serialized by bump_lock; readers need one acquire load and never
- * contend on the allocator mutex. */
-static MEM_ALIGN64 uint32_t s_mru_snap = 0;
+/* Single 64-bit snapshot of the MRU allocation so the common get_page_attribute
+ * query (page size of the last-used allocation) is answered without taking
+ * bump_lock or packing/unpacking address and size fields:
+ *   bit  0       1 for 1 MB pages, 0 for 64 KB pages
+ *   bits 1..31   allocation base address (all bases are at least 64 KB aligned)
+ *   bits 32..63  allocation size
+ * 0 means "no usable snapshot" and queries fall back to the page map / locked
+ * table, which also covers directly-populated records. Writers are serialized
+ * by bump_lock; readers take one aligned acquire load. */
+static MEM_ALIGN64 uint64_t s_mru_snap = 0;
 
 static inline void mem_mru_publish(uint32_t addr, uint32_t size, uint32_t page_size)
 {
-    uint32_t packed = 0;
-    if (size != 0 &&
-        addr >= SYS_MEM_ALLOC_BASE && addr < SYS_MEM_ALLOC_END &&
-        ((addr | size) & 0xFFFFu) == 0 &&
+    uint64_t packed = 0;
+    if (size != 0 && (addr & 1u) == 0 &&
         (page_size == 0x10000u || page_size == 0x100000u)) {
-        uint32_t ai = (addr - SYS_MEM_ALLOC_BASE) >> 16;
-        uint32_t si = size >> 16;
-        if (ai < 0x1000u && si <= 0x1000u)
-            packed = ai | (si << 12) | ((page_size == 0x100000u) ? (1u << 25) : 0u);
+        packed = (uint64_t)addr | ((uint64_t)size << 32) |
+                 ((page_size == 0x100000u) ? 1ull : 0ull);
     }
-    MEM_STORE_REL_U32(&s_mru_snap, packed);
+    MEM_STORE_REL_U64(&s_mru_snap, packed);
 }
 
 static inline int mem_mru_lookup(uint32_t addr, uint32_t* page_size)
 {
-    uint32_t v = MEM_LOAD_ACQ_U32(&s_mru_snap);
+    uint64_t v = MEM_LOAD_ACQ_U64(&s_mru_snap);
     if (MEM_UNLIKELY(v == 0)) return 0;
-    uint32_t size = ((v >> 12) & 0x1FFFu) << 16;
-    uint32_t base = SYS_MEM_ALLOC_BASE + ((v & 0xFFFu) << 16);
+    uint32_t base = (uint32_t)v & ~1u;
+    uint32_t size = (uint32_t)(v >> 32);
     if (addr - base >= size) return 0;
-    *page_size = (v & (1u << 25)) ? 0x100000u : 0x10000u;
+    *page_size = ((uint32_t)v & 1u) ? 0x100000u : 0x10000u;
+    return 1;
+}
+
+/* Direct one-byte-per-64KB map of allocation page sizes. Any address inside
+ * a tracked allocation is resolved with a single indexed load and no lock,
+ * instead of probing the hash at up to three base candidates when the query
+ * is not for the most recent allocation. 0 = untracked, 1 = 64 KB, 2 = 1 MB.
+ * Updated under bump_lock; each entry is published/released atomically so
+ * lock-free queries stay TSan-clean. */
+#define MEM_PAGE_MAP_N  ((SYS_MEM_ALLOC_END - SYS_MEM_ALLOC_BASE) >> 16)
+static MEM_ALIGN64 uint8_t s_page_map[MEM_PAGE_MAP_N];
+
+static void mem_page_map_set_locked(uint32_t addr, uint32_t size, uint32_t page_size)
+{
+    if (size == 0 || (addr & 0xFFFFu) != 0 || (size & 0xFFFFu) != 0 ||
+        addr < SYS_MEM_ALLOC_BASE || addr >= SYS_MEM_ALLOC_END ||
+        (page_size != 0x10000u && page_size != 0x100000u))
+        return;
+    uint32_t count = size >> 16;
+    uint32_t max   = (SYS_MEM_ALLOC_END - addr) >> 16;
+    if (count > max) count = max;
+    uint32_t idx = (addr - SYS_MEM_ALLOC_BASE) >> 16;
+    uint8_t kind = (page_size == 0x100000u) ? 2u : 1u;
+    for (uint32_t i = 0; i < count; i++)
+        MEM_STORE_REL_U8(&s_page_map[idx + i], kind);
+}
+
+static void mem_page_map_clear_locked(uint32_t addr, uint32_t size)
+{
+    if (size == 0 || (addr & 0xFFFFu) != 0 || (size & 0xFFFFu) != 0 ||
+        addr < SYS_MEM_ALLOC_BASE || addr >= SYS_MEM_ALLOC_END)
+        return;
+    uint32_t count = size >> 16;
+    uint32_t max   = (SYS_MEM_ALLOC_END - addr) >> 16;
+    if (count > max) count = max;
+    uint32_t idx = (addr - SYS_MEM_ALLOC_BASE) >> 16;
+    for (uint32_t i = 0; i < count; i++)
+        MEM_STORE_REL_U8(&s_page_map[idx + i], 0);
+}
+
+static inline int mem_page_map_lookup(uint32_t addr, uint32_t* page_size)
+{
+    uint32_t off = addr - SYS_MEM_ALLOC_BASE;
+    if (off >= (SYS_MEM_ALLOC_END - SYS_MEM_ALLOC_BASE)) return 0;
+    uint8_t kind = MEM_LOAD_ACQ_U8(&s_page_map[off >> 16]);
+    if (MEM_UNLIKELY(kind == 0)) return 0;
+    *page_size = (kind == 2u) ? 0x100000u : 0x10000u;
     return 1;
 }
 
@@ -292,6 +347,25 @@ static inline void write_be32x2(uint32_t addr, uint32_t v0, uint32_t v1)
     memcpy(vm_to_host(addr), out, sizeof(out));
 }
 
+/* get_page_attribute's 24-byte output has only one variable word, so write it
+ * as three fixed 64-bit stores instead of building/bswapping a stack array. */
+static inline void mem_write_page_attr(uint32_t addr, uint32_t page_size)
+{
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    const uint64_t w0 = 0x0000040000000000ull;
+    const uint64_t w1 = 0x0800000000000000ull;
+    const uint64_t w2 = (uint64_t)MEM_BSWAP32(page_size);
+#else
+    const uint64_t w0 = 0x0000000000040000ull;
+    const uint64_t w1 = 0x0000000000000008ull;
+    const uint64_t w2 = (uint64_t)page_size << 32;
+#endif
+    uint8_t* p = (uint8_t*)vm_to_host(addr);
+    memcpy(p,      &w0, sizeof(w0));
+    memcpy(p + 8,  &w1, sizeof(w1));
+    memcpy(p + 16, &w2, sizeof(w2));
+}
+
 /* ---------------------------------------------------------------------------
  * sys_memory_allocate
  *
@@ -363,6 +437,7 @@ int64_t sys_memory_allocate(ppu_context* ctx)
     a->page_size    = alignment;  /* 0x100000 (1M) or 0x10000 (64K) */
     mem_hash_insert(alloc_addr, slot);
     mem_set_mru_locked(slot);
+    mem_page_map_set_locked(alloc_addr, size, alignment);
 
     bump_unlock();
 
@@ -372,6 +447,7 @@ int64_t sys_memory_allocate(ppu_context* ctx)
         bump_lock();
         mem_hash_remove(alloc_addr, slot);
         if (s_last_alloc_slot == slot) mem_set_mru_locked(-1);
+        mem_page_map_clear_locked(alloc_addr, size);
         MEM_FSUB_RLX_U32(&s_total_allocated, size);
         a->active = 0;
         bump_unlock();
@@ -405,6 +481,7 @@ int64_t sys_memory_free(ppu_context* ctx)
         if (m->active && m->addr == addr) {
             mem_hash_erase_pos(hash_pos);
             if (s_last_alloc_slot == slot) mem_set_mru_locked(-1);
+            mem_page_map_clear_locked(m->addr, m->size);
             MEM_FSUB_RLX_U32(&s_total_allocated, m->size);
             m->active = 0;
             bump_unlock();
@@ -415,6 +492,7 @@ int64_t sys_memory_free(ppu_context* ctx)
     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
         if (g_sys_mem_allocs[i].active && g_sys_mem_allocs[i].addr == addr) {
             if (s_last_alloc_slot == i) mem_set_mru_locked(-1);
+            mem_page_map_clear_locked(g_sys_mem_allocs[i].addr, g_sys_mem_allocs[i].size);
             MEM_FSUB_RLX_U32(&s_total_allocated, g_sys_mem_allocs[i].size);
             g_sys_mem_allocs[i].active = 0;
             bump_unlock();
@@ -471,10 +549,12 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
     uint32_t attr_out = LV2_ARG_PTR(ctx, 1);
 
     /* Report the page size of the allocation containing addr.
-     * Fast path: MRU slot cache -> O(1) hash at exact addr / 1MB base / 64KB base ->
-     * bounded scan up to s_alloc_hwm (falling back to full table only when empty). */
+     * Fast path: MRU snapshot -> direct page map -> locked hash at exact addr /
+     * 1MB base / 64KB base -> bounded scan up to s_alloc_hwm (falling back to
+     * the full table only when empty). */
     uint32_t page_size = 0x10000;  /* default 64K */
-    if (!mem_mru_lookup(addr, &page_size)) {
+    if (!mem_mru_lookup(addr, &page_size) &&
+        !mem_page_map_lookup(addr, &page_size)) {
         bump_lock();
         int hit = 0;
         if (s_last_alloc_slot >= 0) {
@@ -514,18 +594,8 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
     }
 
     if (attr_out != 0) {
-        uint32_t out[6] = {
-            0,          /* attribute    (hi) */
-            0x00040000, /* attribute    (lo) PROT_READ_WRITE-ish */
-            0,          /* access_right (hi) */
-            0x00000008, /* access_right (lo) PPU_THREAD-ish */
-            page_size,  /* page_size */
-            0           /* pad */
-        };
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        for (int i = 0; i < 6; i++) out[i] = MEM_BSWAP32(out[i]);
-#endif
-        memcpy(vm_to_host(attr_out), out, sizeof(out));
+        /* layout: attribute (u64), access_right (u64), page_size (u32), pad (u32) */
+        mem_write_page_attr(attr_out, page_size);
     }
     return CELL_OK;
 }
@@ -808,6 +878,7 @@ void sys_memory_init(lv2_syscall_table* tbl)
     memset(g_sys_mem_containers, 0, sizeof(g_sys_mem_containers));
     memset(g_sys_mmapper_shared, 0, sizeof(g_sys_mmapper_shared));
     memset(s_alloc_hash,         0, sizeof(s_alloc_hash));
+    memset(s_page_map,           0, sizeof(s_page_map));
     g_sys_mem_bump_ptr = 0;
     MEM_STORE_RLX_U32(&s_total_allocated, 0);
     s_alloc_hwm        = 0;

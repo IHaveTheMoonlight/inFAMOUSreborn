@@ -168,7 +168,7 @@ static int      s_cond_synclog = 0;
 static uint32_t s_cond_peek_ea = 0;
 static uint64_t s_cond_spurious_us = 0;
 
-static COND_NOINLINE void cond_init_env_impl(void)
+static COND_COLD void cond_init_env_impl(void)
 {
     s_cond_synclog = (getenv("PS3_SYNCLOG") || getenv("YDKJ_SYNCLOG")) ? 1 : 0;
     const char* peek = getenv("PS3_COND_PEEK");

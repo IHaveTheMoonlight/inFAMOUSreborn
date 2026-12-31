@@ -148,7 +148,7 @@ static uint32_t s_evt_env_mask = 0;
 static int      s_ps3_evqstat = 0;
 static int      s_ps3_evt_recv_sel = 0;
 
-static void evt_env_init_slow(void)
+static EVT_COLD void evt_env_init_slow(void)
 {
     uint32_t m = 0;
     if (getenv("PS3_WAITBT"))             m |= EVT_ENV_PS3_WAITBT;
@@ -410,7 +410,7 @@ static inline void evt_deadline_from_usec(uint64_t usec, struct timespec* ts)
 }
 #endif
 
-static EVT_NOINLINE void evt_init_queue_locks(evt_fast_slot* ws)
+static EVT_COLD void evt_init_queue_locks(evt_fast_slot* ws)
 {
 #ifdef _WIN32
     InitializeCriticalSection(evt_lock(ws));
@@ -429,7 +429,7 @@ static EVT_NOINLINE void evt_init_queue_locks(evt_fast_slot* ws)
 #endif
 }
 
-static EVT_NOINLINE void evt_init_flag_locks(evt_fast_slot* ws)
+static EVT_COLD void evt_init_flag_locks(evt_fast_slot* ws)
 {
 #ifdef _WIN32
     InitializeCriticalSection(evt_lock(ws));
@@ -855,18 +855,17 @@ static EVT_COLD void evt_queue_recv_sel_trace(ppu_context* ctx, uint32_t queue_i
     }
 }
 
-static inline void evt_queue_recv_emit(ppu_context* ctx, uint32_t queue_id,
-                                       uint32_t event_addr, uint32_t env,
-                                       uint64_t source, uint64_t data1,
-                                       uint64_t data2, uint64_t data3,
-                                       int32_t q_count_after)
+/* Store the dequeued event into the guest frame while still holding the
+ * queue lock: the payload never has to survive the unlock call, shrinking
+ * the blocking receive hot path's frame and spill traffic. */
+static inline void evt_queue_recv_store(ppu_context* ctx, uint32_t event_addr,
+                                        uint64_t source, uint64_t data1,
+                                        uint64_t data2, uint64_t data3)
 {
     ctx->gpr[4] = source;
     ctx->gpr[5] = data1;
     ctx->gpr[6] = data2;
     ctx->gpr[7] = data3;
-    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVT_RECV_TRACE))
-        evt_queue_recv_trace(queue_id, source, data1, data2);
     if (event_addr != 0) {
         uint8_t* out = (uint8_t*)vm_to_host(event_addr);
         evt_write_be64_ptr(out + 0,  source);
@@ -874,11 +873,27 @@ static inline void evt_queue_recv_emit(ppu_context* ctx, uint32_t queue_id,
         evt_write_be64_ptr(out + 16, data2);
         evt_write_be64_ptr(out + 24, data3);
     }
-    {
-        int sel = EVT_LOAD_RLX32(&s_ps3_evt_recv_sel);
-        if (EVT_UNLIKELY(sel == -1 || (int)queue_id == sel))
-            evt_queue_recv_sel_trace(ctx, queue_id, q_count_after);
-    }
+}
+
+static EVT_COLD EVT_NOIPA void evt_queue_recv_trace_after(ppu_context* ctx,
+                                                          uint32_t queue_id,
+                                                          uint32_t env,
+                                                          int32_t q_count_after)
+{
+    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVT_RECV_TRACE))
+        evt_queue_recv_trace(queue_id, ctx->gpr[4], ctx->gpr[5], ctx->gpr[6]);
+    int sel = EVT_LOAD_RLX32(&s_ps3_evt_recv_sel);
+    if (EVT_UNLIKELY(sel == -1 || (int)queue_id == sel))
+        evt_queue_recv_sel_trace(ctx, queue_id, q_count_after);
+}
+
+static inline void evt_queue_recv_trace_check(ppu_context* ctx, uint32_t queue_id,
+                                               uint32_t env, int32_t q_count_after)
+{
+    int sel = EVT_LOAD_RLX32(&s_ps3_evt_recv_sel);
+    if (EVT_UNLIKELY((env & EVT_ENV_PS3_EVT_RECV_TRACE) || sel == -1 ||
+                     (int)queue_id == sel))
+        evt_queue_recv_trace_after(ctx, queue_id, env, q_count_after);
 }
 
 static EVT_COLD EVT_NOIPA int64_t evt_queue_receive_init_dispatch(ppu_context* ctx)
@@ -970,6 +985,7 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_receive_slow(ppu_context* ctx,
     q->head = evt_ring_next(head, q->capacity);
     q_count_after = q->count - 1;
     EVT_STORE_RLX32(&q->count, q_count_after);
+    evt_queue_recv_store(ctx, event_addr, source, data1, data2, data3);
     LeaveCriticalSection(evt_lock(ws));
 #else
     if (timeout_us == 0) {
@@ -1014,10 +1030,11 @@ static EVT_NOINLINE EVT_NOIPA int64_t evt_queue_receive_slow(ppu_context* ctx,
     q->head = evt_ring_next(head, q->capacity);
     q_count_after = q->count - 1;
     EVT_STORE_RLX32(&q->count, q_count_after);
+    evt_queue_recv_store(ctx, event_addr, source, data1, data2, data3);
     pthread_mutex_unlock(evt_lock(ws));
 #endif
 
-    evt_queue_recv_emit(ctx, queue_id, event_addr, env, source, data1, data2, data3, q_count_after);
+    evt_queue_recv_trace_check(ctx, queue_id, env, q_count_after);
     return evt_cold_rc(CELL_OK);
 }
 
@@ -1110,6 +1127,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     q->head = evt_ring_next(head, q->capacity);
     int32_t q_count_after = count - 1;
     EVT_STORE_RLX32(&q->count, q_count_after);
+    evt_queue_recv_store(ctx, LV2_ARG_PTR(ctx, 1), source, data1, data2, data3);
 
 #ifdef _WIN32
     LeaveCriticalSection(evt_lock(ws));
@@ -1117,11 +1135,11 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     pthread_mutex_unlock(evt_lock(ws));
 #endif
 
-    /* Reload trace-only context after unlocking so queue_id/env/event_addr do
-     * not occupy callee-saved registers across the lock calls. */
-    evt_queue_recv_emit(ctx, LV2_ARG_U32(ctx, 0), LV2_ARG_PTR(ctx, 1),
-                        (uint32_t)EVT_LOAD_RLX32((int32_t*)&s_evt_env_mask),
-                        source, data1, data2, data3, q_count_after);
+    /* Reload trace-only context after unlocking so queue_id/env do not occupy
+     * callee-saved registers across the lock calls. */
+    evt_queue_recv_trace_check(ctx, LV2_ARG_U32(ctx, 0),
+                               (uint32_t)EVT_LOAD_RLX32((int32_t*)&s_evt_env_mask),
+                               q_count_after);
     return CELL_OK;
 }
 
@@ -1809,6 +1827,20 @@ static int s_flag_wait_trace_notactive = 0;
 static int s_flag_wait_trace_active = 0;
 static int s_flag_wait_trace_force = 0;
 static int s_flag_set_trace = 0;
+/* Single acquire gate for sys_event_flag_wait's steady-state leaf path:
+ * 1 once env setup is done, no force/missing lever is armed, and the
+ * one-shot wait diagnostics have drained. */
+static int s_flag_wait_fast = 0;
+
+static void evt_flag_wait_update_fast(void)
+{
+    const uint32_t env = (uint32_t)EVT_LOAD_ACQ32((int32_t*)&s_evt_env_mask);
+    const int fast = (env & EVT_ENV_READY) != 0 &&
+                     (env & (EVT_ENV_PS3_EVF_OK_IF_MISSING | EVT_ENV_PS3_EVF_FORCE)) == 0 &&
+                     EVT_LOAD_RLX32(&s_flag_wait_trace_armed) == 0 &&
+                     EVT_LOAD_RLX32(&s_flag_wait_trace_active) >= 8;
+    EVT_STORE_REL32((int32_t*)&s_flag_wait_fast, fast);
+}
 
 static EVT_COLD void evt_flag_wait_trace(uint32_t flag_id, uint64_t bitpat,
                                           uint32_t mode, uint64_t timeout_us)
@@ -2050,6 +2082,13 @@ static EVT_COLD EVT_NOIPA int64_t evt_flag_wait_slowpath(ppu_context* ctx)
     return evt_cold_rc((int64_t)ret);
 }
 
+static EVT_COLD EVT_NOIPA int64_t evt_flag_wait_slow_dispatch(ppu_context* ctx)
+{
+    int64_t rc = evt_flag_wait_slowpath(ctx);
+    evt_flag_wait_update_fast();
+    return rc;
+}
+
 /* ---------------------------------------------------------------------------
  * sys_event_flag_wait
  *
@@ -2061,12 +2100,8 @@ static EVT_COLD EVT_NOIPA int64_t evt_flag_wait_slowpath(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 int64_t sys_event_flag_wait(ppu_context* ctx)
 {
-    const uint32_t env = (uint32_t)EVT_LOAD_ACQ32((int32_t*)&s_evt_env_mask);
-    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&s_flag_wait_trace_armed) != 0 ||
-                     EVT_LOAD_RLX32(&s_flag_wait_trace_active) < 8 ||
-                     (env & EVT_ENV_READY) == 0 ||
-                     (env & (EVT_ENV_PS3_EVF_OK_IF_MISSING | EVT_ENV_PS3_EVF_FORCE)) != 0))
-        return evt_flag_wait_slowpath(ctx);
+    if (EVT_UNLIKELY(EVT_LOAD_ACQ32((int32_t*)&s_flag_wait_fast) == 0))
+        return evt_flag_wait_slow_dispatch(ctx);
 
     uint32_t flag_id    = LV2_ARG_U32(ctx, 0);
     uint64_t bitpat     = LV2_ARG_U64(ctx, 1);

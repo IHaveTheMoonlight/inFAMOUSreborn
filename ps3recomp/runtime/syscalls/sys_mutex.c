@@ -201,7 +201,7 @@ static inline void write_be32(uint32_t addr, uint32_t val)
     memcpy(vm_to_host(addr), &val, sizeof(val));
 }
 
-static MTX_NOINLINE void mtx_init_slot_sync(mtx_fast_slot* s)
+static MTX_COLD_NOINLINE void mtx_init_slot_sync(mtx_fast_slot* s)
 {
     if (s->initialized) return;
 #ifdef _WIN32
@@ -420,7 +420,7 @@ int64_t sys_mutex_create(ppu_context* ctx)
     sys_mutex_info* m = &g_sys_mutexes[slot];
     mtx_fast_slot*  s = &s_mtx_fast[slot];
 
-    mtx_init_slot_sync(s);
+    if (!s->initialized) mtx_init_slot_sync(s);
 
     m->protocol = proto;
     m->recursive = rec;

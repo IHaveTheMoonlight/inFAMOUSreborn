@@ -2733,17 +2733,30 @@ static inline float ld_fp16_to_f32_clamped01(u16 hbits)
     return f > 1.0f ? 1.0f : f;
 }
 
-static u8 remap_comp(const u8 s[4], u32 remap, u32 comp)
+static const u8 g_ld_expand5[32] = {
+    0, 8, 16, 24, 32, 41, 49, 57, 65, 74, 82, 90, 98, 106, 115, 123,
+    131, 139, 148, 156, 164, 172, 180, 189, 197, 205, 213, 222, 230, 238,
+    246, 255
+};
+static const u8 g_ld_expand6[64] = {
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60,
+    64, 68, 72, 76, 80, 85, 89, 93, 97, 101, 105, 109, 113, 117, 121, 125,
+    129, 133, 137, 141, 145, 149, 153, 157, 161, 165, 170, 174, 178, 182,
+    186, 190, 194, 198, 202, 206, 210, 214, 218, 222, 226, 230, 234, 238,
+    242, 246, 250, 255
+};
+
+static LD_ALWAYS_INLINE u8 ld_remap_comp(u32 s, u32 remap, u32 comp)
 {
-    const u32 op  = (remap >> (8 + comp * 2)) & 3;
-    const u32 sel = (remap >> (comp * 2)) & 3;
-    if (op == 0) return 0;
-    if (op == 1) return 255;
-    return s[sel];
+    const u32 op = (remap >> (8u + comp * 2u)) & 3u;
+    const u32 sel = (remap >> (comp * 2u)) & 3u;
+    const u32 v = (s >> (sel * 8u)) & 0xFFu;
+    return (u8)(op == 0u ? 0u : (op == 1u ? 255u : v));
 }
+
 static void decode_texel(u32 base_fmt, const u8* p, u32 remap, u8 d[4])
 {
-    u8 s[4];
+    u32 s;
     switch (base_fmt) {
     /* B8 is one channel. Broadcasting it to alpha as well is arguably more
      * faithful (the YUV movie combine shader samples each plane's .w), but
@@ -2751,14 +2764,20 @@ static void decode_texel(u32 base_fmt, const u8* p, u32 remap, u8 d[4])
      * they are empty it only makes the garbage VISIBLE, putting green noise
      * behind the title screen and every other movie-backed UI. Tried
      * 2026-09-01, reverted the same session. See ydkj-live-draw-rebuild. */
-    case TEX_FMT_B8: s[0] = 255; s[1] = s[2] = s[3] = p[0]; break;
+    case TEX_FMT_B8:
+        s = 0xFFu | (u32)p[0] * 0x01010100u;
+        break;
     case TEX_FMT_A4R4G4B4: {
-        const u16 v = (u16)((p[0] << 8) | p[1]);
-        s[0] = (u8)(((v >> 12) & 0xF) * 17); s[1] = (u8)(((v >> 8) & 0xF) * 17);
-        s[2] = (u8)(((v >> 4) & 0xF) * 17);  s[3] = (u8)((v & 0xF) * 17); break;
+        const u32 v = ((u32)p[0] << 8) | p[1];
+        const u32 a = ((v >> 12) & 0xFu) * 17u;
+        const u32 r = ((v >> 8) & 0xFu) * 17u;
+        const u32 gg = ((v >> 4) & 0xFu) * 17u;
+        const u32 b = (v & 0xFu) * 17u;
+        s = a | (r << 8) | (gg << 16) | (b << 24);
+        break;
     }
     case TEX_FMT_A1R5G5B5: {
-        const u16 v = (u16)((p[0] << 8) | p[1]);
+        const u32 v = ((u32)p[0] << 8) | p[1];
         /* LD_FORCE_A1_OPAQUE=1: experiment, not a fix. A PS1 15-bit pixel uses
          * the top bit as a semi-transparency FLAG, and it is clear for ordinary
          * opaque pixels -- so decoding it as A1R5G5B5 alpha gives alpha=0 for
@@ -2767,43 +2786,105 @@ static void decode_texel(u32 base_fmt, const u8* p, u32 remap, u8 d[4])
          * which is exactly what LD_SURF_DUMP reports for all nine surfaces.
          * This flips alpha to opaque so that theory can be tested in one run
          * instead of argued about. */
-        s[0] = ld_force_a1_opaque() ? 255 : ((v & 0x8000) ? 255 : 0);
-        s[1] = (u8)(((v >> 10) & 0x1F) * 255 / 31);
-        s[2] = (u8)(((v >> 5) & 0x1F) * 255 / 31);
-        s[3] = (u8)((v & 0x1F) * 255 / 31); break;
+        const u32 a = (u32)(ld_force_a1_opaque() ||
+                            (v & 0x8000u) != 0u) ? 255u : 0u;
+        const u32 r = g_ld_expand5[(v >> 10) & 0x1Fu];
+        const u32 gg = g_ld_expand5[(v >> 5) & 0x1Fu];
+        const u32 b = g_ld_expand5[v & 0x1Fu];
+        s = a | (r << 8) | (gg << 16) | (b << 24);
+        break;
     }
     case TEX_FMT_R5G6B5: {
-        const u16 v = (u16)((p[0] << 8) | p[1]);
-        s[0] = 255;
-        s[1] = (u8)(((v >> 11) & 0x1F) * 255 / 31);
-        s[2] = (u8)(((v >> 5) & 0x3F) * 255 / 63);
-        s[3] = (u8)((v & 0x1F) * 255 / 31); break;
+        const u32 v = ((u32)p[0] << 8) | p[1];
+        const u32 r = g_ld_expand5[(v >> 11) & 0x1Fu];
+        const u32 gg = g_ld_expand6[(v >> 5) & 0x3Fu];
+        const u32 b = g_ld_expand5[v & 0x1Fu];
+        s = 255u | (r << 8) | (gg << 16) | (b << 24);
+        break;
     }
     case TEX_FMT_G8B8:
-        s[0] = 255;
-        s[1] = s[2] = p[0];
-        s[3] = p[1];
+        s = 255u | ((u32)p[0] << 8) | ((u32)p[0] << 16) |
+            ((u32)p[1] << 24);
         break;
     case RSX_TEX_FMT_W16Z16Y16X16_FLOAT: {
         /* Four big-endian halves, X Y Z W -> R G B A. Values are linear and
          * may exceed 1.0 (these are render targets), so clamp rather than
          * wrap. Decoded to 8-bit because the cache is RGBA8 throughout. */
-        for (int c = 0; c < 4; c++) {
-            const u16 hbits = (u16)((p[c * 2] << 8) | p[c * 2 + 1]);
+        u32 c[4];
+        for (u32 i = 0; i < 4u; i++) {
+            const u16 hbits = (u16)(((u32)p[i * 2] << 8) | p[i * 2 + 1]);
             const float f = ld_fp16_to_f32_clamped01(hbits);
-            /* s[] is A,R,G,B; the halves arrive X,Y,Z,W = R,G,B,A. */
-            const u8 v = (u8)(f * 255.0f + 0.5f);
-            if (c == 3) s[0] = v; else s[c + 1] = v;
+            c[i] = (u32)(f * 255.0f + 0.5f);
         }
+        s = c[3] | (c[0] << 8) | (c[1] << 16) | (c[2] << 24);
         break;
     }
-    case TEX_FMT_DEPTH24_D8: s[0] = 255; s[1] = s[2] = s[3] = p[0]; break;
-    default: s[0] = p[0]; s[1] = p[1]; s[2] = p[2]; s[3] = p[3]; break;
+    case TEX_FMT_DEPTH24_D8:
+        s = 0xFFu | (u32)p[0] * 0x01010100u;
+        break;
+    default:
+        s = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
+            ((u32)p[3] << 24);
+        break;
     }
-    d[0] = remap_comp(s, remap, 1);
-    d[1] = remap_comp(s, remap, 2);
-    d[2] = remap_comp(s, remap, 3);
-    d[3] = remap_comp(s, remap, 0);
+    d[0] = ld_remap_comp(s, remap, 1u);
+    d[1] = ld_remap_comp(s, remap, 2u);
+    d[2] = ld_remap_comp(s, remap, 3u);
+    d[3] = ld_remap_comp(s, remap, 0u);
+}
+
+/* Swizzled (Morton) texel decode with the common ARGB8 path specialized out
+ * of the per-pixel format switch.  Other formats retain the exact generic
+ * decode_texel behavior. */
+static LD_NOINLINE void ld_decode_swizzled_argb(
+    const u8* src, u8* dst, u32 w, u32 h, u32 remap,
+    u32 texel_size, u32 lw, u32 lh, int fast_sq)
+{
+    const u32* const lut = g_ld_morton_lut;
+    for (u32 y = 0; y < h; y++) {
+        const u32 my = fast_sq ? (lut[y] << 1) : 0u;
+        u8* drow = dst + (size_t)y * w * 4u;
+        for (u32 x = 0; x < w; x++) {
+            const u32 off = fast_sq ? (lut[x] | my)
+                                    : morton_index(x, y, lw, lh);
+            u32 v;
+            memcpy(&v, src + (size_t)off * texel_size, 4);
+            u8* d = drow + (size_t)x * 4u;
+            d[0] = ld_remap_comp(v, remap, 1u);
+            d[1] = ld_remap_comp(v, remap, 2u);
+            d[2] = ld_remap_comp(v, remap, 3u);
+            d[3] = ld_remap_comp(v, remap, 0u);
+        }
+    }
+}
+
+static LD_NOINLINE void ld_decode_swizzled_generic(
+    u32 base_fmt, const u8* src, u8* dst, u32 w, u32 h,
+    u32 remap, u32 texel_size, u32 lw, u32 lh, int fast_sq)
+{
+    const u32* const lut = g_ld_morton_lut;
+    for (u32 y = 0; y < h; y++) {
+        const u32 my = fast_sq ? (lut[y] << 1) : 0u;
+        u8* drow = dst + (size_t)y * w * 4u;
+        for (u32 x = 0; x < w; x++) {
+            const u32 off = fast_sq ? (lut[x] | my)
+                                    : morton_index(x, y, lw, lh);
+            decode_texel(base_fmt, src + (size_t)off * texel_size, remap,
+                         drow + (size_t)x * 4u);
+        }
+    }
+}
+
+static void ld_decode_texels_swizzled(
+    u32 base_fmt, const u8* src, u8* dst, u32 w, u32 h,
+    u32 remap, u32 texel_size, u32 lw, u32 lh, int fast_sq)
+{
+    if (base_fmt == TEX_FMT_A8R8G8B8)
+        ld_decode_swizzled_argb(src, dst, w, h, remap, texel_size, lw, lh,
+                                fast_sq);
+    else
+        ld_decode_swizzled_generic(base_fmt, src, dst, w, h, remap,
+                                   texel_size, lw, lh, fast_sq);
 }
 
 typedef struct { u32 w, h; const u8* data; u32 row_bytes, rows; } tex_level_t;
@@ -3193,6 +3274,81 @@ static void ld_decode_linear_b8_id(
 #endif
 }
 
+/* LD_PLANE_DUMP=1: write the first few big single-channel (B8) planes
+ * straight out as PGM, exactly as the guest laid them down. Settles
+ * "is the video decode producing an image?" without guessing from the
+ * composited frame. ponytail: one-shot debug, costs nothing when off. */
+static LD_NOINLINE void ld_tex_plane_dump(
+    const u8* level_src, u32 mw, u32 mh, u32 pitch, u32 base_fmt,
+    int linear, int m)
+{
+    static int pd = -1; static int pdn = 0;
+    if (pd < 0) { const char* e = getenv("LD_PLANE_DUMP"); pd = e ? atoi(e) : 0; }
+    if (pd && (int)g_ld_frames >= pd && m == 0 && base_fmt == TEX_FMT_B8 &&
+        mw >= 320 && pdn < 6) {
+        char fn[128];
+        snprintf(fn, sizeof fn, "scratch/plane_%02d_%ux%u_p%u.pgm",
+                 pdn, mw, mh, pitch);
+        FILE* pf = fopen(fn, "wb");
+        if (pf) {
+            fprintf(pf, "P5\n%u %u\n255\n", mw, mh);
+            for (u32 yy = 0; yy < mh; yy++)
+                fwrite(level_src + (size_t)yy * pitch, 1, mw, pf);
+            fclose(pf);
+            fprintf(stderr, "[plane-dump] %s linear=%d\n", fn, linear);
+        }
+        pdn++;
+    }
+}
+
+/* LD_TEXRGBA_DUMP=1: the DECODED level-0 RGBA, with a non-black count
+ * and the remap that produced it.
+ *
+ * Forcing the fragment shader to green fills every surface completely
+ * (368,640 = 720x512 and 921,600 = 1280x720), so the draws reach the
+ * GPU and write every pixel -- the only thing left is that the sampled
+ * texture comes back black. The guest MEMORY has content (PS1 VRAM
+ * carries the BIOS boot screen), so the question is whether decode
+ * preserves it. remap is applied here, and a remap that zeroes channels
+ * would produce exactly this. */
+static LD_NOINLINE void ld_tex_rgba_dump(
+    const u8* rgba, u32 mw, u32 mh, u32 base_fmt, u32 remap,
+    int linear, u32 pitch, int m)
+{
+    static int td = -1; static int tdn = 0; static u32 tdf = 0;
+    /* LD_TEXRGBA_DUMP=<hex fmt>: only that base format -- the 12-dump
+     * cap otherwise fills with whatever decodes first. */
+    if (td < 0) { const char* e = getenv("LD_TEXRGBA_DUMP");
+                  td = e ? 1 : 0; tdf = e ? (u32)strtoul(e, 0, 16) : 0; }
+    const int td_this = td && !(tdf > 1 && base_fmt != tdf);
+    /* No size floor: the floor was picked for one title's full-screen
+     * textures and silently skipped every UI atlas, which is the size
+     * a 2D layer is made of. The dump is opt-in; dump what was asked. */
+    if (td_this && m == 0 && tdn < 12 && mw && mh) {
+        u64 nb = 0, na = 0;
+        for (u32 q = 0; q < mw * mh; q++) {
+            const u8* px = rgba + (size_t)q * 4;
+            if (px[0] || px[1] || px[2]) nb++;
+            if (px[3] > 0x1A) na++;
+        }
+        char fn[160];
+        snprintf(fn, sizeof fn, "scratch/tex_%02d_%ux%u_f%02X.ppm",
+                 tdn, mw, mh, base_fmt);
+        FILE* tf = fopen(fn, "wb");
+        if (tf) {
+            fprintf(tf, "P6\n%u %u\n255\n", mw, mh);
+            for (u32 q = 0; q < mw * mh; q++)
+                fwrite(rgba + (size_t)q * 4, 1, 3, tf);
+            fclose(tf);
+        }
+        fprintf(stderr, "[tex-rgba] %s fmt=0x%02X remap=0x%04X linear=%d"
+                        " pitch=%u nonblack=%llu/%u alpha>0x1A=%llu\n",
+                fn, base_fmt, remap, linear, pitch,
+                (unsigned long long)nb, mw * mh, (unsigned long long)na);
+        tdn++;
+    }
+}
+
 static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
 {
     ld_morton_lut_init();
@@ -3313,18 +3469,21 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
                 const u32 lw = log2_u32(mw), lh = log2_u32(mh);
                 const u8* level_src =
                     src + (size_t)face * face_span + off;
-                for (u32 y = 0; y < mh; y++)
-                    for (u32 x = 0; x < mw; x++) {
-                        const u8* pixel = linear
-                            ? level_src + (size_t)y * pitch +
-                                (size_t)x * texel_size
-                            : level_src +
-                                (size_t)morton_index(x, y, lw, lh) *
-                                    texel_size;
-                        decode_texel(
-                            base_fmt, pixel, remap,
-                            rgba[level] + ((size_t)y * mw + x) * 4);
-                    }
+                if (!linear) {
+                    ld_decode_texels_swizzled(
+                        base_fmt, level_src, rgba[level], mw, mh, remap,
+                        texel_size, lw, lh, lw == lh && lw <= 8u);
+                } else {
+                    for (u32 y = 0; y < mh; y++)
+                        for (u32 x = 0; x < mw; x++) {
+                            const u8* pixel = level_src +
+                                (size_t)y * pitch +
+                                (size_t)x * texel_size;
+                            decode_texel(
+                                base_fmt, pixel, remap,
+                                rgba[level] + ((size_t)y * mw + x) * 4);
+                        }
+                }
                 cube_levels[level].w = mw;
                 cube_levels[level].h = mh;
                 cube_levels[level].data = rgba[level];
@@ -3356,92 +3515,25 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
         if (!rgba[n]) { oom = 1; break; }
         const u32 lw = log2_u32(mw), lh = log2_u32(mh);
         const u8* level_src = src + off;
-        /* LD_PLANE_DUMP=1: write the first few big single-channel (B8) planes
-         * straight out as PGM, exactly as the guest laid them down. Settles
-         * "is the video decode producing an image?" without guessing from the
-         * composited frame. ponytail: one-shot debug, costs nothing when off. */
-        { static int pd = -1; static int pdn = 0;
-          if (pd < 0) { const char* e = getenv("LD_PLANE_DUMP"); pd = e ? atoi(e) : 0; }
-          if (pd && (int)g_ld_frames >= pd && m == 0 && base_fmt == TEX_FMT_B8 && mw >= 320 && pdn < 6) {
-              char fn[128];
-              snprintf(fn, sizeof fn, "scratch/plane_%02d_%ux%u_p%u.pgm", pdn, mw, mh, pitch);
-              FILE* pf = fopen(fn, "wb");
-              if (pf) {
-                  fprintf(pf, "P5\n%u %u\n255\n", mw, mh);
-                  for (u32 yy = 0; yy < mh; yy++)
-                      fwrite(level_src + (size_t)yy * pitch, 1, mw, pf);
-                  fclose(pf);
-                  fprintf(stderr, "[plane-dump] %s linear=%d\n", fn, linear);
-              }
-              pdn++;
-          } }
+        ld_tex_plane_dump(level_src, mw, mh, pitch, base_fmt, linear, (int)m);
         if (linear && (remap & 0xFFFFu) == 0xAAE4u && base_fmt == TEX_FMT_A8R8G8B8) {
             ld_decode_linear_argb_id(level_src, rgba[n], mw, mh, pitch);
         } else if (linear && (remap & 0xFFFFu) == 0xAAE4u && base_fmt == TEX_FMT_B8) {
             ld_decode_linear_b8_id(level_src, rgba[n], mw, mh, pitch);
-        } else if (!linear && lw == lh && lw <= 8u) {
-            for (u32 y = 0; y < mh; y++) {
-                const u32 my = g_ld_morton_lut[y] << 1;
-                u8* drow = rgba[n] + (size_t)y * mw * 4u;
-                for (u32 x = 0; x < mw; x++) {
-                    decode_texel(
-                        base_fmt,
-                        level_src + (size_t)(g_ld_morton_lut[x] | my) * texel_size,
-                        remap, drow + (size_t)x * 4u);
-                }
-            }
+        } else if (!linear) {
+            ld_decode_texels_swizzled(
+                base_fmt, level_src, rgba[n], mw, mh, remap, texel_size,
+                lw, lh, lw == lh && lw <= 8u);
         } else {
             for (u32 y = 0; y < mh; y++)
                 for (u32 x = 0; x < mw; x++) {
-                    const u8* pixel = linear
-                        ? level_src + (size_t)y * pitch + (size_t)x * texel_size
-                        : level_src + (size_t)morton_index(x, y, lw, lh) * texel_size;
+                    const u8* pixel = level_src +
+                        (size_t)y * pitch + (size_t)x * texel_size;
                     decode_texel(base_fmt, pixel, remap,
                                  rgba[n] + ((size_t)y * mw + x) * 4);
                 }
         }
-        /* LD_TEXRGBA_DUMP=1: the DECODED level-0 RGBA, with a non-black count
-         * and the remap that produced it.
-         *
-         * Forcing the fragment shader to green fills every surface completely
-         * (368,640 = 720x512 and 921,600 = 1280x720), so the draws reach the
-         * GPU and write every pixel -- the only thing left is that the sampled
-         * texture comes back black. The guest MEMORY has content (PS1 VRAM
-         * carries the BIOS boot screen), so the question is whether decode
-         * preserves it. remap is applied here, and a remap that zeroes channels
-         * would produce exactly this. */
-        { static int td = -1; static int tdn = 0; static u32 tdf = 0;
-          /* LD_TEXRGBA_DUMP=<hex fmt>: only that base format -- the 12-dump
-           * cap otherwise fills with whatever decodes first. */
-          if (td < 0) { const char* e = getenv("LD_TEXRGBA_DUMP");
-                        td = e ? 1 : 0; tdf = e ? (u32)strtoul(e, 0, 16) : 0; }
-          const int td_this = td && !(tdf > 1 && base_fmt != tdf);
-          /* No size floor: the floor was picked for one title's full-screen
-           * textures and silently skipped every UI atlas, which is the size
-           * a 2D layer is made of. The dump is opt-in; dump what was asked. */
-          if (td_this && m == 0 && tdn < 12 && mw && mh) {
-              u64 nb = 0, na = 0;
-              for (u32 q = 0; q < mw * mh; q++) {
-                  const u8* px = rgba[n] + (size_t)q * 4;
-                  if (px[0] || px[1] || px[2]) nb++;
-                  if (px[3] > 0x1A) na++;
-              }
-              char fn[160];
-              snprintf(fn, sizeof fn, "scratch/tex_%02d_%ux%u_f%02X.ppm",
-                       tdn, mw, mh, base_fmt);
-              FILE* tf = fopen(fn, "wb");
-              if (tf) {
-                  fprintf(tf, "P6\n%u %u\n255\n", mw, mh);
-                  for (u32 q = 0; q < mw * mh; q++)
-                      fwrite(rgba[n] + (size_t)q * 4, 1, 3, tf);
-                  fclose(tf);
-              }
-              fprintf(stderr, "[tex-rgba] %s fmt=0x%02X remap=0x%04X linear=%d"
-                              " pitch=%u nonblack=%llu/%u alpha>0x1A=%llu\n",
-                      fn, base_fmt, remap, linear, pitch,
-                      (unsigned long long)nb, mw * mh, (unsigned long long)na);
-              tdn++;
-          } }
+        ld_tex_rgba_dump(rgba[n], mw, mh, base_fmt, remap, linear, pitch, (int)m);
         levels[n].w = mw;
         levels[n].h = mh;
         levels[n].data = rgba[n];
@@ -3571,106 +3663,91 @@ static void ld_tex_ht_insert(u32 index)
 /* Decode a guest texture descriptor into a cached SRV slot.  Unlike the old
  * descriptor-only cache, re-hash the source once per frame and refresh the
  * D3D resource when the game rewrites the same guest address. */
-static LD_NOINLINE u32 texture_srv_slot(const rsx_dsp_texture* t, u32* out_index)
+/* Hash a bound texture once per presented frame and refresh its D3D resource
+ * when the guest rewrites the source bytes. Kept out of line so the cached
+ * descriptor lookup loop stays compact. */
+static LD_NOINLINE void ld_tex_refresh_entry(
+    const rsx_dsp_texture* t, texcache_t* entry, u32 i, u32 remap)
 {
-    if (out_index)
-        *out_index = UINT32_MAX;
-    const u32 remap = t->remap & 0xFFFF;
-    static int refresh_enabled = -1;
-    if (LD_UNLIKELY(refresh_enabled < 0))
-        refresh_enabled = getenv("RSX_NO_TEX_REFRESH") ? 0 : 1;
-
-    const u32 ht_mask = LD_TEX_HT_CAP - 1u;
-    u32 hslot = ld_tex_key_hash_slot(
-        t->location, t->offset, t->format, t->width, t->height,
-        t->pitch, remap, t->cubemap, ht_mask);
-    for (;;) {
-        const u32 idx1 = g.tex_ht[hslot];
-        if (!idx1) break;
-        const u32 i = idx1 - 1u;
-        texcache_t* entry = &g.textures[i];
-        if (entry->location != t->location || entry->offset != t->offset ||
-            entry->format != t->format || entry->width != t->width ||
-            entry->height != t->height || entry->pitch != t->pitch ||
-            entry->remap != remap || entry->cubemap != t->cubemap) {
-            hslot = (hslot + 1u) & ht_mask;
-            continue;
+    int readable = 0;
+    const u64 hash = texture_content_hash(t, &readable);
+    /* LD_TEX_RACE=1: hash the SAME source twice, back to back. The two
+     * reads are microseconds apart, so they can only disagree if a
+     * guest thread is writing this texture right now -- i.e. we are
+     * decoding a half-written image. Pure observation; it changes
+     * nothing. Counts per source so one torn texture is attributable. */
+    { static int race = -1;
+      if (race < 0) race = getenv("LD_TEX_RACE") ? 1 : 0;
+      if (race && readable) {
+          int r2 = 0;
+          const u64 again = texture_content_hash(t, &r2);
+          static unsigned long long checks = 0, torn = 0;
+          checks++;
+          if (r2 && again != hash) torn++;
+          if ((checks % 256) == 0)
+              fprintf(stderr,
+                      "[tex-race] src=%u:0x%08X %ux%u  torn %llu/%llu reads"
+                      " (%.1f%%)\n",
+                      t->location, t->offset, t->width, t->height,
+                      (unsigned long long)torn,
+                      (unsigned long long)checks,
+                      100.0 * (double)torn / (double)checks);
+      } }
+    /* LD_FBDBG=1: account for the PS1 framebuffer specifically
+     * (location 1, offset 0x400000, the 1024x512 fmt 0xE2 texture the
+     * PS3 side composites). Its guest memory demonstrably fills up --
+     * PS1 VRAM goes from 0 to 75,527 non-zero words -- yet
+     * [tex-refresh] fires only 6 times in 90 seconds. Three different
+     * things produce that, and they need different fixes: the texture
+     * is rarely BOUND, the span is unreadable so `readable` is 0, or
+     * the hash genuinely does not change. Count all three. */
+    { static int fbd = -1;
+      if (fbd < 0) fbd = getenv("LD_FBDBG") ? 1 : 0;
+      if (fbd && t->location == 1u && t->offset == 0x400000u) {
+          static unsigned long long checks = 0, unread = 0, changed = 0;
+          checks++;
+          if (!readable) unread++;
+          if (readable && hash != entry->content_hash) changed++;
+          if ((checks % 64) == 0 || checks < 4)
+              fprintf(stderr, "[fbdbg] ps1fb checks=%llu unreadable=%llu"
+                              " changed=%llu span=%u %ux%u pitch=%u\n",
+                      checks, unread, changed,
+                      texture_source_span(t), t->width, t->height,
+                      t->pitch);
+      } }
+    entry->last_hash_frame = g_ld_frames;
+    if (readable && hash != entry->content_hash) {
+        ID3D12Resource* replacement =
+            decode_guest_texture_profiled(t, remap);
+        if (replacement) {
+            ID3D12Resource* old = entry->tex;
+            entry->tex = replacement;
+            entry->content_hash = hash;
+            write_texture_srv(i, entry);
+            retire_texture(old);
+            static u32 refresh_count = 0;
+            refresh_count++;
+            if (refresh_count <= 64 || (refresh_count & 255) == 0)
+                fprintf(stderr,
+                        "[tex-refresh] n=%u frame=%u unit-src=%u:0x%08X "
+                        "fmt=0x%02X %ux%u\n",
+                        refresh_count, g_ld_frames, t->location, t->offset,
+                        t->format, t->width, t->height);
         }
-        if (refresh_enabled && entry->tex &&
-            entry->last_hash_frame != g_ld_frames) {
-            int readable = 0;
-            const u64 hash = texture_content_hash(t, &readable);
-            /* LD_TEX_RACE=1: hash the SAME source twice, back to back. The two
-             * reads are microseconds apart, so they can only disagree if a
-             * guest thread is writing this texture right now -- i.e. we are
-             * decoding a half-written image. Pure observation; it changes
-             * nothing. Counts per source so one torn texture is attributable. */
-            { static int race = -1;
-              if (race < 0) race = getenv("LD_TEX_RACE") ? 1 : 0;
-              if (race && readable) {
-                  int r2 = 0;
-                  const u64 again = texture_content_hash(t, &r2);
-                  static unsigned long long checks = 0, torn = 0;
-                  checks++;
-                  if (r2 && again != hash) torn++;
-                  if ((checks % 256) == 0)
-                      fprintf(stderr,
-                              "[tex-race] src=%u:0x%08X %ux%u  torn %llu/%llu reads"
-                              " (%.1f%%)\n",
-                              t->location, t->offset, t->width, t->height,
-                              (unsigned long long)torn,
-                              (unsigned long long)checks,
-                              100.0 * (double)torn / (double)checks);
-              } }
-            /* LD_FBDBG=1: account for the PS1 framebuffer specifically
-             * (location 1, offset 0x400000, the 1024x512 fmt 0xE2 texture the
-             * PS3 side composites). Its guest memory demonstrably fills up --
-             * PS1 VRAM goes from 0 to 75,527 non-zero words -- yet
-             * [tex-refresh] fires only 6 times in 90 seconds. Three different
-             * things produce that, and they need different fixes: the texture
-             * is rarely BOUND, the span is unreadable so `readable` is 0, or
-             * the hash genuinely does not change. Count all three. */
-            { static int fbd = -1;
-              if (fbd < 0) fbd = getenv("LD_FBDBG") ? 1 : 0;
-              if (fbd && t->location == 1u && t->offset == 0x400000u) {
-                  static unsigned long long checks = 0, unread = 0, changed = 0;
-                  checks++;
-                  if (!readable) unread++;
-                  if (readable && hash != entry->content_hash) changed++;
-                  if ((checks % 64) == 0 || checks < 4)
-                      fprintf(stderr, "[fbdbg] ps1fb checks=%llu unreadable=%llu"
-                                      " changed=%llu span=%u %ux%u pitch=%u\n",
-                              checks, unread, changed,
-                              texture_source_span(t), t->width, t->height,
-                              t->pitch);
-              } }
-            entry->last_hash_frame = g_ld_frames;
-            if (readable && hash != entry->content_hash) {
-                ID3D12Resource* replacement =
-                    decode_guest_texture_profiled(t, remap);
-                if (replacement) {
-                    ID3D12Resource* old = entry->tex;
-                    entry->tex = replacement;
-                    entry->content_hash = hash;
-                    write_texture_srv(i, entry);
-                    retire_texture(old);
-                    static u32 refresh_count = 0;
-                    refresh_count++;
-                    if (refresh_count <= 64 || (refresh_count & 255) == 0)
-                        fprintf(stderr,
-                                "[tex-refresh] n=%u frame=%u unit-src=%u:0x%08X "
-                                "fmt=0x%02X %ux%u\n",
-                                refresh_count, g_ld_frames, t->location, t->offset,
-                                t->format, t->width, t->height);
-                }
-            }
-        }
-        entry->last_use_serial = ++g_ld_texture_use_serial;
-        if (out_index)
-            *out_index = i;
-        return entry->tex ? SRV_TEXTURE_BASE + i : SRV_WHITE;
     }
+}
 
+typedef struct {
+    u32 srv;
+    u32 index;
+} ld_tex_miss_result;
+
+/* Cache miss / full-table LRU replacement. Cold relative to the descriptor
+ * lookup loop, so the whole allocate/decode/insert path lives out of line. */
+static LD_NOINLINE ld_tex_miss_result ld_tex_cache_miss(
+    const rsx_dsp_texture* t, u32 remap, u32 ht_mask)
+{
+    ld_tex_miss_result res = { SRV_WHITE, UINT32_MAX };
     u32 index;
     ID3D12Resource* evicted = NULL;
     const int cache_was_full = g.n_textures >= MAX_TEXTURES;
@@ -3741,15 +3818,13 @@ static LD_NOINLINE u32 texture_srv_slot(const rsx_dsp_texture* t, u32* out_index
         ld_tex_ht_insert(index);
         write_texture_srv(index, entry);
         g_ld_tex_cache_gen++;
-        if (out_index)
-            *out_index = index;
+        res.index = index;
     } else {
         if (!cache_was_full) {
             g.textures[index] = replacement;
             ld_tex_ht_insert(index);
             g_ld_tex_cache_gen++;
-            if (out_index)
-                *out_index = index;
+            res.index = index;
         }
         g_ld_texture_decode_fail++;
         if (g_ld_texture_decode_fail <= 16 ||
@@ -3761,7 +3836,52 @@ static LD_NOINLINE u32 texture_srv_slot(const rsx_dsp_texture* t, u32* out_index
                     t->location, t->offset, t->format, t->width, t->height,
                     t->pitch);
     }
-    return replacement.tex ? SRV_TEXTURE_BASE + index : SRV_WHITE;
+    if (replacement.tex)
+        res.srv = SRV_TEXTURE_BASE + index;
+    return res;
+}
+
+/* Decode a guest texture descriptor into a cached SRV slot.  Unlike the old
+ * descriptor-only cache, re-hash the source once per frame and refresh the
+ * D3D resource when the game rewrites the same guest address. */
+static LD_NOINLINE u32 texture_srv_slot(const rsx_dsp_texture* t, u32* out_index)
+{
+    if (out_index)
+        *out_index = UINT32_MAX;
+    const u32 remap = t->remap & 0xFFFF;
+    static int refresh_enabled = -1;
+    if (LD_UNLIKELY(refresh_enabled < 0))
+        refresh_enabled = getenv("RSX_NO_TEX_REFRESH") ? 0 : 1;
+
+    const u32 ht_mask = LD_TEX_HT_CAP - 1u;
+    u32 hslot = ld_tex_key_hash_slot(
+        t->location, t->offset, t->format, t->width, t->height,
+        t->pitch, remap, t->cubemap, ht_mask);
+    for (;;) {
+        const u32 idx1 = g.tex_ht[hslot];
+        if (!idx1) break;
+        const u32 i = idx1 - 1u;
+        texcache_t* entry = &g.textures[i];
+        if (entry->location != t->location || entry->offset != t->offset ||
+            entry->format != t->format || entry->width != t->width ||
+            entry->height != t->height || entry->pitch != t->pitch ||
+            entry->remap != remap || entry->cubemap != t->cubemap) {
+            hslot = (hslot + 1u) & ht_mask;
+            continue;
+        }
+        if (refresh_enabled && entry->tex &&
+            entry->last_hash_frame != g_ld_frames)
+            ld_tex_refresh_entry(t, entry, i, remap);
+        entry->last_use_serial = ++g_ld_texture_use_serial;
+        if (out_index)
+            *out_index = i;
+        return entry->tex ? SRV_TEXTURE_BASE + i : SRV_WHITE;
+    }
+
+    const ld_tex_miss_result res = ld_tex_cache_miss(t, remap, ht_mask);
+    if (out_index)
+        *out_index = res.index;
+    return res.srv;
 }
 
 typedef struct {
@@ -5599,6 +5719,223 @@ static void ld_pso_fast_record(
     fast->pso = pso;
 }
 
+static LD_NOINLINE void ld_pso_diag_fp_size_zero(
+    u32 fp_loc, u32 fp_off, const u8* fp_probe)
+{
+    static int said = 0;
+    if (said || !getenv("LD_PSO_DBG"))
+        return;
+    said = 1;
+    fprintf(stderr,
+            "[pso-bail] fragment program size reads as zero: "
+            "reg=0x%08X -> loc=%u off=0x%08X, first words "
+            "%08X %08X %08X %08X\n",
+            rsx_dsp_reg(&g.rsx, 0x08E4 /* M_FP_ACTIVE_PROGRAM */), fp_loc, fp_off,
+            rsx_fp_read_word(fp_probe + 0), rsx_fp_read_word(fp_probe + 4),
+            rsx_fp_read_word(fp_probe + 8), rsx_fp_read_word(fp_probe + 12));
+    /* All-zero here has two very different causes: the offset resolved
+     * into the wrong memory, or nothing ever wrote the buffer. Scan
+     * forward for the first non-zero byte -- a hit a few hundred bytes
+     * on means the region IS populated and the offset is wrong; no hit
+     * across 64 KB means the producer never ran. */
+    const u8* q = guest_ptr(fp_loc, fp_off, 0x10000);
+    u32 i = 0;
+    if (q) { while (i < 0x10000u && !q[i]) i++; }
+    if (!q)
+        fprintf(stderr, "[pso-bail]   (64 KB window not mapped)\n");
+    else if (i == 0x10000u)
+        fprintf(stderr, "[pso-bail]   64 KB from here is entirely "
+                        "zero -- nothing ever wrote this buffer\n");
+    else
+        fprintf(stderr, "[pso-bail]   first non-zero byte at "
+                        "+0x%X -- the region is populated, the "
+                        "offset is wrong\n", i);
+    fflush(stderr);
+}
+
+static LD_NOINLINE void ld_pso_txl_warn(
+    u32 txl_mask, u32 vtex_mask, u32 start, u32 vp_instrs)
+{
+    g_ld_vtex_missing_for_txl++;
+    static u32 warned = 0;
+    if ((warned < 32 && warned++ < 32) && vertex_texture_trace_enabled()) {
+        fprintf(stderr,
+                "[vtex] TXL shader has no supported binding txl=0x%X "
+                "bound=0x%X start=%u instrs=%u\n",
+                txl_mask, vtex_mask, start, vp_instrs);
+        for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
+            if (!((txl_mask >> u) & 1u)) continue;
+            const u32 base = 0x0900 + u * 0x20;
+            fprintf(stderr,
+                    "[vtex] raw u%u off=%08X fmt=%08X wrap=%08X "
+                    "ctl0=%08X ctl3=%08X filter=%08X rect=%08X\n",
+                    u, rsx_dsp_reg(&g.rsx, base),
+                    rsx_dsp_reg(&g.rsx, base + 4),
+                    rsx_dsp_reg(&g.rsx, base + 8),
+                    rsx_dsp_reg(&g.rsx, base + 12),
+                    rsx_dsp_reg(&g.rsx, base + 16),
+                    rsx_dsp_reg(&g.rsx, base + 20),
+                    rsx_dsp_reg(&g.rsx, base + 24));
+        }
+    }
+}
+
+static LD_NOINLINE void ld_pso_log_unnorm(
+    u32 unnorm_mask, u32 cube_mask, const u32 (*unnorm_dim)[2], int np)
+{
+    static int n = 0;
+    if (n < 8 && n++ < 8)
+        fprintf(stderr, "[unnorm] mask=0x%X cube=0x%X dim0=%ux%u"
+                        " patched=%d\n",
+                unnorm_mask, cube_mask, unnorm_dim[0][0],
+                unnorm_dim[0][1], np);
+}
+
+/* LD_FORCE_GREEN=1: make every fragment program return solid green.
+ *
+ * The same trick as LD_CLEAR_TEST, applied one stage later. Clears are
+ * visible on these surfaces and draws are not, while the engine reports
+ * 18,452 groups executed with zero drops and the GPU state cannot discard
+ * anything (viewport 0,0 720x512, scissor full, depth test off, colour mask
+ * all channels, blend off, cull off). Two possibilities remain and they need
+ * opposite fixes: the draws reach the GPU and the SAMPLED DATA is black, or
+ * they never reach it and the accounting is wrong. Green separates them. */
+static LD_NOINLINE void ld_pso_force_green(char* ps_hlsl, int fi)
+{
+    static int fg = -1;
+    /* LD_FORCE_GREEN=<pso key hex> limits it to one PSO. */
+    static u64 gk = 0;
+    if (fg < 0) { const char* e = getenv("LD_FORCE_GREEN"); fg = e ? 1 : 0;
+                  gk = e ? _strtoui64(e, 0, 16) : 0; if (gk == 1) gk = 0; }
+    if (fg && fi > 0 && (!gk || gk == live_legacy_pso_key())) {
+        /* The emulated alpha test discards before the return, so replacing
+         * only the return still showed nothing for a failing alpha. */
+        for (char* d = strstr(ps_hlsl, "discard;"); d; d = strstr(d, "discard;"))
+            memcpy(d, "        ", 8);
+        char* r = strstr(ps_hlsl, "    return ");
+        if (r) {
+            char* semi = strchr(r, ';');
+            if (semi) {
+                const char rep[] = "    return float4(0,1,0,1);";
+                const size_t rl = sizeof(rep) - 1;
+                const size_t old = (size_t)(semi + 1 - r);
+                const size_t used = strlen(ps_hlsl);
+                if (used - old + rl + 1 <= 256u * 1024u) {
+                    memmove(r + rl, semi + 1,
+                            used - (size_t)(semi + 1 - ps_hlsl) + 1);
+                    memcpy(r, rep, rl);
+                }
+            }
+        }
+    }
+}
+
+/* LD_FORCE_COL0=1: every vertex program outputs white COLOR0 -- separates
+ * "the VS computes a wrong colour" from everything downstream of it. */
+/* LD_FORCE_COL0=<pso key hex> limits it to one PSO. */
+static LD_NOINLINE void ld_pso_force_col0(char* vs_hlsl, int vi)
+{
+    static int fc = -1; static u64 fk = 0;
+    if (fc < 0) { const char* e = getenv("LD_FORCE_COL0"); fc = e ? 1 : 0;
+                  fk = e ? _strtoui64(e, 0, 16) : 0; if (fk == 1) fk = 0; }
+    char* c0 = fc && vi > 0 && (!fk || fk == live_legacy_pso_key())
+               ? strstr(vs_hlsl, "Out.col0 = o[1];") : NULL;
+    if (c0) memcpy(c0, "Out.col0=1+0*_p;", 16);   /* same length, in place */
+}
+
+/* LD_HLSL_DUMP=<dir>: files named by the PSO key the draw CSV prints. */
+static LD_NOINLINE void ld_pso_dump_hlsl(
+    const char* vs_hlsl, const char* ps_hlsl, int vi, int fi)
+{
+    static const char* hd = (const char*)-1;
+    if (hd == (const char*)-1) hd = getenv("LD_HLSL_DUMP");
+    if (hd) {
+        char fn[MAX_PATH]; FILE* f;
+        snprintf(fn, sizeof fn, "%s/hlsl_%016llx.vs.txt", hd,
+                 (unsigned long long)live_legacy_pso_key());
+        f = fopen(fn, "wb");
+        if (f) { fputs(vi > 0 ? vs_hlsl : "<vp fail>", f); fclose(f); }
+        snprintf(fn, sizeof fn, "%s/hlsl_%016llx.ps.txt", hd,
+                 (unsigned long long)live_legacy_pso_key());
+        f = fopen(fn, "wb");
+        if (f) { fputs(fi > 0 ? ps_hlsl : "<fp fail>", f); fclose(f); }
+    }
+}
+
+static LD_NOINLINE ID3D12PipelineState* ld_pso_build_miss(
+    u64 key, u32 pso_slot,
+    const rsx_vertex_layout_plan* masked_layout, int packed_payload,
+    const u8* vp_uc, u32 vp_instrs, u32 vtex_mask,
+    const u8* fp_uc, u32 fp_size, u32 fp_ctrl, u32 cube_mask,
+    u32 unnorm_mask, const u32 (*unnorm_dim)[2],
+    const render_state_t* rs)
+{
+    static char vs_hlsl[256 * 1024];
+    static char ps_hlsl[256 * 1024];
+    ID3D12PipelineState* pso = NULL;
+#if defined(YZ_PERF_PROFILE)
+    const LONGLONG decompile_begin = ld_profile_qpc();
+#endif
+    rsx_vp_set_branch_base(rsx_dsp_vp_start(&g.rsx));
+    const int vi = masked_layout
+        ? rsx_vp_decompile_compact_ex(
+            vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
+            vs_hlsl, sizeof(vs_hlsl))
+        : rsx_vp_decompile_ex(
+            vp_uc, vp_instrs * 16, vtex_mask, vs_hlsl, sizeof(vs_hlsl));
+    u32 decompiled_constant_count = 0;
+    int fi;
+    if (ld_fp_constants_buffered()) {
+        fi = rsx_fp_decompile_buffered_ex(
+            fp_uc, fp_size, fp_ctrl, cube_mask, ps_hlsl,
+            sizeof(ps_hlsl), &decompiled_constant_count);
+        if (fi > 0 &&
+            decompiled_constant_count != g.fp_constants.count)
+            fi = -1;
+        if (fi > 0 && rs->alpha_test_enable &&
+            rsx_fp_apply_alpha_test_buffered(
+                ps_hlsl, sizeof(ps_hlsl), rs->alpha_func) < 0)
+            fi = -1;
+        if (fi > 0) {
+            const int np = rsx_fp_apply_unnorm_scale(
+                ps_hlsl, sizeof(ps_hlsl), unnorm_mask, unnorm_dim, cube_mask);
+            ld_pso_log_unnorm(unnorm_mask, cube_mask, unnorm_dim, np);
+            if (np < 0) fi = -1;
+        }
+    } else {
+        fi = rsx_fp_decompile_ex(
+            fp_uc, fp_size, fp_ctrl, cube_mask,
+            ps_hlsl, sizeof(ps_hlsl));
+        if (fi > 0 && rs->alpha_test_enable &&
+            rsx_fp_apply_alpha_test(
+                ps_hlsl, sizeof(ps_hlsl), rs->alpha_func,
+                g.fp_alpha_ref) < 0)
+            fi = -1;
+        if (fi > 0 && rsx_fp_apply_unnorm_scale(
+                ps_hlsl, sizeof(ps_hlsl), unnorm_mask,
+                unnorm_dim, cube_mask) < 0)
+            fi = -1;
+    }
+#if defined(YZ_PERF_PROFILE)
+    g_ld_profile.total.decompile_qpc +=
+        (u64)(ld_profile_qpc() - decompile_begin);
+#endif
+    ld_pso_force_green(ps_hlsl, fi);
+    ld_pso_force_col0(vs_hlsl, vi);
+    ld_pso_dump_hlsl(vs_hlsl, ps_hlsl, vi, fi);
+    if (vi > 0 && fi > 0)
+        pso = build_pso(
+            vs_hlsl, ps_hlsl, rs, masked_layout, packed_payload);
+
+    const u32 pso_idx = g.n_psos++;
+    g.psos[pso_idx].key = key;
+    g.psos[pso_idx].pso = pso;
+    g.pso_ht[pso_slot] = pso_idx + 1u;
+    ld_pso_fast_record(pso, masked_layout, packed_payload);
+    return pso;
+}
+
+
 static LD_NOINLINE ID3D12PipelineState* get_pso_slow(
     const ld_vp_snapshot* vps,
     const rsx_vertex_layout_plan* masked_layout, int packed_payload,
@@ -5622,37 +5959,7 @@ static LD_NOINLINE ID3D12PipelineState* get_pso_slow(
              * offset -- the same class of bug caner hit in Yakuza with textures --
              * so report the register the guest actually wrote and the head of what
              * we read, which is what says local-vs-main. */
-            static int said = 0;
-            if (!said && getenv("LD_PSO_DBG")) {
-                said = 1;
-                fprintf(stderr,
-                        "[pso-bail] fragment program size reads as zero: "
-                        "reg=0x%08X -> loc=%u off=0x%08X, first words "
-                        "%08X %08X %08X %08X\n",
-                        rsx_dsp_reg(&g.rsx, 0x08E4 /* M_FP_ACTIVE_PROGRAM */), fp_loc, fp_off,
-                        rsx_fp_read_word(fp_probe + 0), rsx_fp_read_word(fp_probe + 4),
-                        rsx_fp_read_word(fp_probe + 8), rsx_fp_read_word(fp_probe + 12));
-                /* All-zero here has two very different causes: the offset resolved
-                 * into the wrong memory, or nothing ever wrote the buffer. Scan
-                 * forward for the first non-zero byte -- a hit a few hundred bytes
-                 * on means the region IS populated and the offset is wrong; no hit
-                 * across 64 KB means the producer never ran. */
-                {
-                    const u8* q = guest_ptr(fp_loc, fp_off, 0x10000);
-                    u32 i = 0;
-                    if (q) { while (i < 0x10000u && !q[i]) i++; }
-                    if (!q)
-                        fprintf(stderr, "[pso-bail]   (64 KB window not mapped)\n");
-                    else if (i == 0x10000u)
-                        fprintf(stderr, "[pso-bail]   64 KB from here is entirely "
-                                        "zero -- nothing ever wrote this buffer\n");
-                    else
-                        fprintf(stderr, "[pso-bail]   first non-zero byte at "
-                                        "+0x%X -- the region is populated, the "
-                                        "offset is wrong\n", i);
-                }
-                fflush(stderr);
-            }
+            ld_pso_diag_fp_size_zero(fp_loc, fp_off, fp_probe);
             memset(&g_ld_current_pso, 0, sizeof(g_ld_current_pso));
             return NULL;
         }
@@ -5717,30 +6024,8 @@ static LD_NOINLINE ID3D12PipelineState* get_pso_slow(
     const u32 cube_mask = tex_cache->cube_mask;
     const u32 unnorm_mask = tex_cache->unnorm_mask;
     const u32 (*unnorm_dim)[2] = tex_cache->unnorm_dim;
-    if (txl_mask && !(txl_mask & vtex_mask)) {
-        g_ld_vtex_missing_for_txl++;
-        static u32 warned = 0;
-        if ((warned < 32 && warned++ < 32) && vertex_texture_trace_enabled()) {
-            fprintf(stderr,
-                    "[vtex] TXL shader has no supported binding txl=0x%X "
-                    "bound=0x%X start=%u instrs=%u\n",
-                    txl_mask, vtex_mask, start, vp_instrs);
-            for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
-                if (!((txl_mask >> u) & 1u)) continue;
-                const u32 base = 0x0900 + u * 0x20;
-                fprintf(stderr,
-                        "[vtex] raw u%u off=%08X fmt=%08X wrap=%08X "
-                        "ctl0=%08X ctl3=%08X filter=%08X rect=%08X\n",
-                        u, rsx_dsp_reg(&g.rsx, base),
-                        rsx_dsp_reg(&g.rsx, base + 4),
-                        rsx_dsp_reg(&g.rsx, base + 8),
-                        rsx_dsp_reg(&g.rsx, base + 12),
-                        rsx_dsp_reg(&g.rsx, base + 16),
-                        rsx_dsp_reg(&g.rsx, base + 20),
-                        rsx_dsp_reg(&g.rsx, base + 24));
-            }
-        }
-    }
+    if (txl_mask && !(txl_mask & vtex_mask))
+        ld_pso_txl_warn(txl_mask, vtex_mask, start, vp_instrs);
 
     render_state_t rs;
     decode_render_state(&rs);
@@ -5861,124 +6146,10 @@ static LD_NOINLINE ID3D12PipelineState* get_pso_slow(
         return NULL;
     }
 
-    static char vs_hlsl[256 * 1024];
-    static char ps_hlsl[256 * 1024];
-    ID3D12PipelineState* pso = NULL;
-#if defined(YZ_PERF_PROFILE)
-    const LONGLONG decompile_begin = ld_profile_qpc();
-#endif
-    rsx_vp_set_branch_base(rsx_dsp_vp_start(&g.rsx));
-    const int vi = masked_layout
-        ? rsx_vp_decompile_compact_ex(
-            vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
-            vs_hlsl, sizeof(vs_hlsl))
-        : rsx_vp_decompile_ex(
-            vp_uc, vp_instrs * 16, vtex_mask, vs_hlsl, sizeof(vs_hlsl));
-    u32 decompiled_constant_count = 0;
-    int fi;
-    if (ld_fp_constants_buffered()) {
-        fi = rsx_fp_decompile_buffered_ex(
-            fp_uc, fp_size, fp_ctrl, cube_mask, ps_hlsl,
-            sizeof(ps_hlsl), &decompiled_constant_count);
-        if (fi > 0 &&
-            decompiled_constant_count != g.fp_constants.count)
-            fi = -1;
-        if (fi > 0 && rs.alpha_test_enable &&
-            rsx_fp_apply_alpha_test_buffered(
-                ps_hlsl, sizeof(ps_hlsl), rs.alpha_func) < 0)
-            fi = -1;
-        if (fi > 0) {
-            const int np = rsx_fp_apply_unnorm_scale(
-                ps_hlsl, sizeof(ps_hlsl), unnorm_mask, unnorm_dim, cube_mask);
-            { static int n = 0;
-              if ((n < 8 && n++ < 8))
-                  fprintf(stderr, "[unnorm] mask=0x%X cube=0x%X dim0=%ux%u"
-                                  " patched=%d\n",
-                          unnorm_mask, cube_mask, unnorm_dim[0][0],
-                          unnorm_dim[0][1], np); }
-            if (np < 0) fi = -1;
-        }
-    } else {
-        fi = rsx_fp_decompile_ex(
-            fp_uc, fp_size, fp_ctrl, cube_mask,
-            ps_hlsl, sizeof(ps_hlsl));
-        if (fi > 0 && rs.alpha_test_enable &&
-            rsx_fp_apply_alpha_test(
-                ps_hlsl, sizeof(ps_hlsl), rs.alpha_func,
-                g.fp_alpha_ref) < 0)
-            fi = -1;
-        if (fi > 0 && rsx_fp_apply_unnorm_scale(
-                ps_hlsl, sizeof(ps_hlsl), unnorm_mask,
-                unnorm_dim, cube_mask) < 0)
-            fi = -1;
-    }
-#if defined(YZ_PERF_PROFILE)
-    g_ld_profile.total.decompile_qpc +=
-        (u64)(ld_profile_qpc() - decompile_begin);
-#endif
-    /* LD_FORCE_GREEN=1: make every fragment program return solid green.
-     *
-     * The same trick as LD_CLEAR_TEST, applied one stage later. Clears are
-     * visible on these surfaces and draws are not, while the engine reports
-     * 18,452 groups executed with zero drops and the GPU state cannot discard
-     * anything (viewport 0,0 720x512, scissor full, depth test off, colour mask
-     * all channels, blend off, cull off). Two possibilities remain and they need
-     * opposite fixes: the draws reach the GPU and the SAMPLED DATA is black, or
-     * they never reach it and the accounting is wrong. Green separates them. */
-    { static int fg = -1;
-      /* LD_FORCE_GREEN=<pso key hex> limits it to one PSO. */
-      static u64 gk = 0;
-      if (fg < 0) { const char* e = getenv("LD_FORCE_GREEN"); fg = e ? 1 : 0;
-                    gk = e ? _strtoui64(e, 0, 16) : 0; if (gk == 1) gk = 0; }
-      if (fg && fi > 0 && (!gk || gk == live_legacy_pso_key())) {
-          /* The emulated alpha test discards before the return, so replacing
-           * only the return still showed nothing for a failing alpha. */
-          for (char* d = strstr(ps_hlsl, "discard;"); d; d = strstr(d, "discard;"))
-              memcpy(d, "        ", 8);
-          char* r = strstr(ps_hlsl, "    return ");
-          if (r) {
-              char* semi = strchr(r, ';');
-              if (semi) {
-                  const char rep[] = "    return float4(0,1,0,1);";
-                  const size_t rl = sizeof(rep) - 1;
-                  const size_t old = (size_t)(semi + 1 - r);
-                  const size_t used = strlen(ps_hlsl);
-                  if (used - old + rl + 1 <= sizeof(ps_hlsl)) {
-                      memmove(r + rl, semi + 1, used - (size_t)(semi + 1 - ps_hlsl) + 1);
-                      memcpy(r, rep, rl);
-                  }
-              }
-          }
-      } }
-    /* LD_FORCE_COL0=1: every vertex program outputs white COLOR0 -- separates
-     * "the VS computes a wrong colour" from everything downstream of it. */
-    /* LD_FORCE_COL0=<pso key hex> limits it to one PSO. */
-    { static int fc = -1; static u64 fk = 0;
-      if (fc < 0) { const char* e = getenv("LD_FORCE_COL0"); fc = e ? 1 : 0;
-                    fk = e ? _strtoui64(e, 0, 16) : 0; if (fk == 1) fk = 0; }
-      char* c0 = fc && vi > 0 && (!fk || fk == live_legacy_pso_key())
-                 ? strstr(vs_hlsl, "Out.col0 = o[1];") : NULL;
-      if (c0) memcpy(c0, "Out.col0=1+0*_p;", 16); }   /* same length, in place */
-    /* LD_HLSL_DUMP=<dir>: files named by the PSO key the draw CSV prints. */
-    { static const char* hd = (const char*)-1;
-      if (hd == (const char*)-1) hd = getenv("LD_HLSL_DUMP");
-      if (hd) {
-        char fn[MAX_PATH]; FILE* f;
-        snprintf(fn, sizeof fn, "%s/hlsl_%016llx.vs.txt", hd, (unsigned long long)live_legacy_pso_key());
-        f = fopen(fn, "wb"); if (f) { fputs(vi > 0 ? vs_hlsl : "<vp fail>", f); fclose(f); }
-        snprintf(fn, sizeof fn, "%s/hlsl_%016llx.ps.txt", hd, (unsigned long long)live_legacy_pso_key());
-        f = fopen(fn, "wb"); if (f) { fputs(fi > 0 ? ps_hlsl : "<fp fail>", f); fclose(f); }
-      } }
-    if (vi > 0 && fi > 0)
-        pso = build_pso(
-            vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload);
-
-    const u32 pso_idx = g.n_psos++;
-    g.psos[pso_idx].key = key;
-    g.psos[pso_idx].pso = pso;
-    g.pso_ht[pso_slot] = pso_idx + 1u;
-    ld_pso_fast_record(pso, masked_layout, packed_payload);
-    return pso;
+    return ld_pso_build_miss(
+        key, pso_slot, masked_layout, packed_payload, vp_uc, vp_instrs,
+        vtex_mask, fp_uc, fp_size, fp_ctrl, cube_mask, unnorm_mask,
+        unnorm_dim, &rs);
 }
 
 static ID3D12PipelineState* get_pso(
@@ -8949,6 +9120,25 @@ static LD_ALWAYS_INLINE u32 topology_emit_strip_remapped(
     const u32 triangles = count - 2u;
     u32* p = out;
     u32 i = 0u;
+#if defined(LD_SIMD_AVX2)
+    {
+        const __m256i idx_a = _mm256_setr_epi32(0, 1, 2, 2, 1, 3, 2, 3);
+        const __m256i idx_b = _mm256_setr_epi32(4, 4, 3, 5, 4, 5, 6, 6);
+        const __m256i idx_c = _mm256_setr_epi32(3, 5, 4, 5, 6, 6, 5, 7);
+        for (; i + 7u < triangles; i += 8u, p += 24u) {
+            const __m256i m0 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(map + first + i));
+            const __m256i m1 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(map + first + i + 2u));
+            _mm256_storeu_si256((__m256i*)(void*)p,
+                _mm256_permutevar8x32_epi32(m0, idx_a));
+            _mm256_storeu_si256((__m256i*)(void*)(p + 8),
+                _mm256_permutevar8x32_epi32(m0, idx_b));
+            _mm256_storeu_si256((__m256i*)(void*)(p + 16),
+                _mm256_permutevar8x32_epi32(m1, idx_c));
+        }
+    }
+#endif
 #if defined(LD_SIMD_SSE2)
     for (; i + 3u < triangles; i += 4u, p += 12u) {
         const __m128i m0 = _mm_loadu_si128(
@@ -9935,9 +10125,10 @@ static LD_NOINLINE int ld_resolve_surface_alias_slow(
     tcache->alias_nsurf = g.n_surfaces;
     tcache->alias_target = target;
     tcache->alias_offset = tp->offset;
-    /* Exact-size hits are stable until a new surface is created; the
-     * recency fallback is re-evaluated on the next draw. */
-    tcache->alias_index = exact ? (u32)sampled : LD_INVALID_SURFACE;
+    /* Exact-size hits and definite misses are stable until a new surface is
+     * created; only a recency fallback is re-evaluated on the next draw. */
+    tcache->alias_index = sampled < 0 ? LD_INVALID_SURFACE - 1u
+                        : exact ? (u32)sampled : LD_INVALID_SURFACE;
     return sampled;
 }
 
@@ -9956,7 +10147,6 @@ static LD_NOINLINE void ld_resolve_texture_units(
     ld_surf_used* used)
 {
     u64 surf_used_mask = 0;
-    u8 surf_used_order[SRV_TABLE_SIZE];
     u32 n_surf_used = 0;
     u32* const slots = g_ld_pixel_slots;
     u32* const smp_slots = g_ld_smp_slots;
@@ -10039,7 +10229,8 @@ static LD_NOINLINE void ld_resolve_texture_units(
             (tcache->alias_offset ^ tp->offset);
         if (LD_LIKELY(alias_diff == 0u &&
                       tcache->alias_index != LD_INVALID_SURFACE)) {
-            sampled = (int)tcache->alias_index;
+            sampled = tcache->alias_index == LD_INVALID_SURFACE - 1u
+                ? -1 : (int)tcache->alias_index;
         } else {
             sampled = ld_resolve_surface_alias_slow(
                 tcache, tp, target, draw_tex_epoch);
@@ -10075,8 +10266,9 @@ static LD_NOINLINE void ld_resolve_texture_units(
             const u64 surf_bit = 1ull << (u32)sampled;
             if (!(surf_used_mask & surf_bit)) {
                 surf_used_mask |= surf_bit;
-                if (n_surf_used < SRV_TABLE_SIZE)
-                    surf_used_order[n_surf_used++] = (u8)sampled;
+                if (n_surf_used < SRV_TABLE_SIZE) {
+                    used->order[n_surf_used++] = (u8)sampled;
+                }
             }
         } else {
             int sampled_depth = -1;
@@ -10120,8 +10312,6 @@ static LD_NOINLINE void ld_resolve_texture_units(
     }
     used->mask = surf_used_mask;
     used->n = (u8)n_surf_used;
-    if (n_surf_used)
-        memcpy(used->order, surf_used_order, n_surf_used);
 }
 
 /* Cold upload-ring rollover paths stay out of the draw submission body. */
@@ -10164,6 +10354,27 @@ static LD_NOINLINE int ld_recycle_vertex_constant_ring(u32* out_offset)
     g_ld_cb_cache_valid = 0;
     return ld_vertex_constant_ring_plan(
         g.cb_used, CB_RING_BYTES, CB_BLOCK_ALIGNED, out_offset);
+}
+
+/* MRT B..D are rare in the live stream; keep their lookup out of the main
+ * submission body while preserving the exact shared format/clip resolution. */
+static LD_NOINLINE u32 ld_resolve_mrt_targets(
+    u32 want, u32 target, const rsx_dsp_surface* sf, u32 mrt[4])
+{
+    const DXGI_FORMAT fmt =
+        sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+            ? DXGI_FORMAT_R16G16B16A16_FLOAT
+            : DXGI_FORMAT_R8G8B8A8_UNORM;
+    u32 n_mrt = 1u;
+    for (u32 r = 1u; r < want; r++) {
+        const u32 s = surface_get(
+            sf->color_location[r], sf->color_offset[r], sf->clip_w,
+            sf->clip_h, fmt);
+        if (s == LD_INVALID_SURFACE || s == target)
+            break;
+        mrt[n_mrt++] = s;
+    }
+    return n_mrt;
 }
 
 static void sink_end_impl(void* user, const rsx_dispatch* dispatch)
@@ -10333,19 +10544,13 @@ static void sink_end_impl(void* user, const rsx_dispatch* dispatch)
     const rsx_dsp_viewport* vp = &draw_snap->vp;
     /* MRT: colour targets B..D, resolved (and created) here, before any of
      * this draw's commands are recorded. They share A's format and clip. */
-    u32 mrt[4] = { target, 0, 0, 0 };
-    u32 n_mrt = 1;
+    u32 mrt[4];
+    mrt[0] = target;
+    u32 n_mrt = 1u;
     {
         const u32 want = ld_rt_count(sf->color_target);
-        for (u32 r = 1; r < want; r++) {
-            const u32 s = surface_get(sf->color_location[r], sf->color_offset[r],
-                                      sf->clip_w, sf->clip_h,
-                                      sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
-                                          ? DXGI_FORMAT_R16G16B16A16_FLOAT
-                                          : DXGI_FORMAT_R8G8B8A8_UNORM);
-            if (s == LD_INVALID_SURFACE || s == target) break;
-            mrt[n_mrt++] = s;
-        }
+        if (LD_UNLIKELY(want > 1u))
+            n_mrt = ld_resolve_mrt_targets(want, target, sf, mrt);
     }
     LD_DRAW_CSV_EMIT(modes, prim, n_tri, "execute");
     if (LD_UNLIKELY(ld_atomic_load_acquire(&g_ld_a010_probe_active) != 0) &&
@@ -12660,6 +12865,309 @@ static LD_NOINLINE void ld_present_log_frame_tick(void)
                 g_ld_bind_white, g_ld_bind_real, g_ld_bind_surf);
 }
 
+static LD_NOINLINE void ld_present_ps1_trace_tick(void)
+{
+  { static int pc_on = -1;
+    if (pc_on < 0) pc_on = getenv("PS1_PC") ? 1 : 0;
+    if (pc_on) {
+        extern uint32_t vm_read32(uint64_t);
+        /* One read of +0x108 cannot tell a reset loop from a field that
+         * is simply not live between interpreter entries -- both look
+         * like a constant 0xBFC00000. So sample it hard: 20000 reads,
+         * and report how many DISTINCT values appear plus the lowest
+         * and highest. A live PC sweeps; a dead field does not. */
+        uint32_t lo = 0xFFFFFFFFu, hi = 0, prev = 0, chg = 0;
+        for (int k = 0; k < 20000; k++) {
+            uint32_t v = vm_read32(0x76C080u + 0x108u);
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            if (k && v != prev) chg++;
+            prev = v;
+        }
+        /* The PS1 GPU command ring. func_0010F658 pushes one 0x100-byte
+         * packet per GP0 batch (header 3 at +0, payload from +0x10) and
+         * advances a write offset; the four GPU SPUs consume it. If this
+         * offset never moves, the R3000 is not producing draw commands
+         * at all, and no amount of SPU-side work will help.
+         *
+         *   ring_off_ptr = *(TOC-0x794C)   (TOC = 0x1C3D30)
+         *   ring_base    = *(TOC-0x7918)
+         * from func_0010F658's first two instructions. */
+        uint32_t roff_p = vm_read32(0x1BC3E4u);
+        uint32_t rbase  = vm_read32(0x1BC418u);
+        uint32_t roff   = roff_p ? vm_read32(roff_p) : 0xFFFFFFFFu;
+        /* Each GPU SPU polls its OWN local store at 0x15010 for that
+         * offset (it reports that address to the PPU through its
+         * outbound mailbox during init), and a raw SPU's local store is
+         * aliased into guest memory at 0xE0000000 + n*0x100000 -- so
+         * these four reads see exactly what the SPU sees. If they match
+         * `off`, the kick landed and the SPUs are simply not reacting;
+         * if they do not, the kick is being lost. Opposite problems. */
+        /* +0x15010 is the offset the PPU publishes to this SPU;
+         * +0x15020 is how far the SPU has actually CONSUMED (its work
+         * loop at 0x3158 advances it by 0x100 per packet under the same
+         * 0x007FFFFF mask the PPU uses, and stores it back). The pair
+         * separates "the SPUs are not being told" from "the SPUs are
+         * told and not working" from "both are fine and the problem is
+         * downstream in compositing". */
+        uint32_t ls[4], cons[4];
+        for (int n = 0; n < 4; n++) {
+            uint32_t w = 0xE0000000u + (uint32_t)n * 0x100000u;
+            ls[n]   = vm_read32(w + 0x15010u);
+            cons[n] = vm_read32(w + 0x15020u);
+        }
+        /* The scheduler's own state. func_00105FA8 hands the
+         * interpreter a budget at +0x120; when that is permanently zero
+         * the interpreter spins without executing. These are the fields
+         * it works from, so a frozen run says WHICH state it froze in
+         * rather than just that it froze. */
+        fprintf(stderr, "[ps1] pc=0x%08X(chg=%u) exited=%u total=%u"
+                        " cost=%u budget=%d reason=%d evhead=0x%08X"
+                        " ring[off=0x%08X] pub[%06X %06X %06X %06X]"
+                        " done[%06X %06X %06X %06X]\n",
+
+                lo, chg,
+                vm_read32(0x76C080u + 0x110u),
+                vm_read32(0x76C080u + 0x124u),
+                vm_read32(0x76C080u + 0x114u),
+                (int32_t)vm_read32(0x76C080u + 0x120u),
+                (int32_t)vm_read32(0x76C080u + 0x138u),
+                vm_read32(0x76C080u + 0x540u),
+                roff, ls[0], ls[1], ls[2], ls[3],
+                cons[0], cons[1], cons[2], cons[3]);
+        /* Does PS1 VRAM actually have pixels in it?
+         *
+         * The texture the PS3 side binds for the PS1 framebuffer is
+         * location 1 (RSX local), offset 0x400000, 1024x512 fmt 0xE2 --
+         * exactly PS1 VRAM. Everything upstream of here is now known
+         * good (the four GPU SPUs consume every packet the R3000
+         * produces), so this is the first place the picture can go
+         * missing: either the SPUs are not writing pixels, or they are
+         * and our compositing drops them. Count non-zero words rather
+         * than guessing from a window capture -- PrintWindow on a D3D12
+         * swapchain cannot tell "black" from "capture failed". */
+        { const u8* fb = guest_ptr(1u, 0x400000u, 1024u * 512u * 2u);
+          /* The guest EA of PS1 VRAM, once. Watching 0xC0400000 --
+           * derived from cellGcmSys's localAddress -- caught no writes
+           * at all from either the PPU store path or SPU DMA, which is
+           * either a real finding or a wrong address. This says which,
+           * instead of assuming. */
+          { static int shown = 0;
+            extern uint8_t* vm_base;
+            if (!shown && fb && vm_base) { shown = 1;
+                fprintf(stderr, "[ps1] VRAM guest EA = 0x%08X\n",
+                        (u32)(size_t)(fb - vm_base)); } }
+          if (!fb) fprintf(stderr, "[ps1] vram: not mapped\n");
+          else {
+              u32 nz = 0, first = 0xFFFFFFFFu, n = 1024u * 512u / 2u;
+              const u32* w32 = (const u32*)fb;
+              for (u32 i = 0; i < n; i++)
+                  if (w32[i]) { nz++; if (first == 0xFFFFFFFFu) first = i * 4u; }
+              fprintf(stderr, "[ps1] vram nonzero=%u/%u first=+0x%X\n",
+                      nz, n, first == 0xFFFFFFFFu ? 0u : first);
+              /* PS1_EVENTS=1: the three kernel events the BIOS polls.
+               *
+               * The BIOS parks at 0xBFC53840 calling TestEvent
+               * (B-table 0x0B, trampoline 0xBFC58B60) on three
+               * descriptors loaded from PS1 kernel RAM 0x0000B21C,
+               * 0x0000B224 and 0x0000B228. Reading their event CLASS
+               * says what it is waiting for; the PS1 CD class is
+               * 0xF0000003.
+               *
+               * PS1 RAM base is *(TOC-0x79D4) = 0x00770780, and the
+               * interpreter reads PS1 memory with lwbrx -- PS1 RAM is
+               * stored LITTLE-endian in guest memory, so every read
+               * here has to be byte-swapped. Reading it big-endian
+               * would produce plausible-looking nonsense. */
+              { static int ev = -1; static int ev_done = 0;
+                if (ev < 0) ev = getenv("PS1_EVENTS") ? 1 : 0;
+                static int ev_beats = 0;
+                if (ev && !ev_done && ++ev_beats >= 3) {
+                    ev_done = 1;
+                    const u32 ram = vm_read32(0x001BC35Cu);
+                    #define PS1LE(a) __builtin_bswap32(vm_read32((ram) + (u32)(a)))
+                    const u32 tot_evcb = PS1LE(0x0120);
+                    const u32 tot_size = PS1LE(0x0124);
+                    fprintf(stderr, "[ps1ev] ram=0x%08X  EvCB tbl=0x%08X size=%u\n",
+                            ram, tot_evcb, tot_size);
+                    /* All FIVE slots CdInit fills, not just the three
+                     * the poll loop reads: -0x4de8/-0x4de4/-0x4de0/
+                     * -0x4ddc/-0x4dd8 = 0xB218..0xB228. All zero means
+                     * CdInit never ran; a mix means it ran partway. */
+                    static const u32 slot[5] = { 0xB218u, 0xB21Cu, 0xB220u,
+                                                 0xB224u, 0xB228u };
+                    for (int k = 0; k < 5; k++) {
+                        const u32 h = PS1LE(slot[k]);
+                        fprintf(stderr, "[ps1ev]   slot 0x%04X handle=0x%08X",
+                                slot[k], h);
+                        if ((h >> 24) == 0xF1u && tot_evcb) {
+                            const u32 idx = h & 0xFFFFu;
+                            const u32 cb  = (tot_evcb & 0x1FFFFFu) + idx * 0x1Cu;
+                            fprintf(stderr, "  idx=%u class=0x%08X status=0x%08X"
+                                            " spec=0x%08X mode=0x%08X",
+                                    idx, PS1LE(cb + 0), PS1LE(cb + 4),
+                                    PS1LE(cb + 8), PS1LE(cb + 12));
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                    /* Dump the whole EvCB table. The table pointer
+                     * itself is valid (0xA000E028, 448 bytes = 16
+                     * entries of 0x1C), so the PS1 kernel IS up and
+                     * events CAN be opened. Whether any ARE distinguishes
+                     * "CdInit specifically never ran" from "nothing ever
+                     * opens an event", which are very different faults.
+                     * EvCB layout: class +0, status +4, spec +8,
+                     * mode +0xC, func +0x10. */
+                    { const u32 tb = tot_evcb & 0x1FFFFFu;
+                      const u32 ev_count = tot_size / 0x1Cu;
+                      u32 live = 0;
+                      for (u32 i = 0; i < ev_count && i < 32; i++) {
+                          const u32 cb = tb + i * 0x1Cu;
+                          const u32 cls = PS1LE(cb + 0);
+                          const u32 st  = PS1LE(cb + 4);
+                          if (!cls && !st) continue;
+                          live++;
+                          fprintf(stderr, "[ps1ev]   EvCB[%2u] class=0x%08X"
+                                          " status=0x%08X spec=0x%08X"
+                                          " mode=0x%08X func=0x%08X\n",
+                                  i, cls, st, PS1LE(cb + 8),
+                                  PS1LE(cb + 12), PS1LE(cb + 16));
+                      }
+                      fprintf(stderr, "[ps1ev]   %u of %u EvCB entries in use\n",
+                              live, n); }
+                    #undef PS1LE
+                } }
+              /* PS1_GP0HIST=1: which GP0 PRIMITIVES the ring actually
+               * carries, as a histogram over the last 64 packets.
+               *
+               * "The menu draws but nothing 3D does" is a statement
+               * about primitive TYPES, and no counter here reported
+               * those -- packets, groups and VRAM pixels all count the
+               * same whether the PS1 is drawing a textured rectangle or
+               * a gouraud triangle. GP0 opcodes: 0x20-0x3F polygons,
+               * 0x40-0x5F lines, 0x60-0x7F rectangles, 0x80+ transfers,
+               * 0x00-0x1F misc/state. If the 3D is missing because the
+               * polygons never reach the ring, that is upstream in the
+               * R3000; if they reach it, it is the rasteriser or the
+               * composite. Opposite halves of the pipeline. */
+              { static int gh = -1;
+                if (gh < 0) gh = getenv("PS1_GP0HIST") ? 1 : 0;
+                if (gh && rbase && roff >= 0x4000u) {
+                    unsigned cls[8] = {0}; unsigned pk_types[8] = {0};
+                    for (u32 k = 1; k <= 64u; k++) {
+                        const u32 pk = rbase + ((roff - k * 0x100u) & 0x007FFFFFu);
+                        pk_types[vm_read32(pk) & 7u]++;
+                        for (u32 q = 0; q < 60u; q++) {
+                            const u32 w = vm_read32(pk + 0x10u + q * 4u);
+                            if (!w) continue;
+                            cls[(w >> 24) >> 5]++;   /* opcode/0x20 */
+                        }
+                    }
+                    /* PS1 VRAM comes out solid 0x83E0 -- R=0, G=31,
+                     * B=0, mask bit set -- across the full 640-pixel
+                     * display width, fully written (207 DMA writes per
+                     * 64-byte block). Something paints the screen
+                     * green. GP0 0x02 is Fill Rectangle and its colour
+                     * word is right here in the ring, so print the
+                     * fills: if the guest asks for green, the bug is
+                     * upstream in the R3000; if it asks for something
+                     * else, our SPU rasteriser is packing the colour
+                     * wrong. Opposite halves of the pipeline. */
+                    for (u32 k = 1; k <= 64u; k++) {
+                        const u32 pk = rbase + ((roff - k * 0x100u) & 0x007FFFFFu);
+                        for (u32 q = 0; q < 58u; q++) {
+                            const u32 w = vm_read32(pk + 0x10u + q * 4u);
+                            if ((w >> 24) != 0x02u) continue;
+                            fprintf(stderr, "[gp0fill] pkt+0x%X"
+                                            " cmd=%08X xy=%08X wh=%08X\n",
+                                    0x10u + q * 4u, w,
+                                    vm_read32(pk + 0x14u + q * 4u),
+                                    vm_read32(pk + 0x18u + q * 4u));
+                            break;
+                        }
+                    }
+                    fprintf(stderr, "[gp0hist] last 64 pkts types[");
+                    for (int q = 0; q < 8; q++) fprintf(stderr, "%u ", pk_types[q]);
+                    fprintf(stderr, "] words: misc=%u POLY=%u line=%u"
+                                    " rect=%u xfer=%u %u %u %u\n",
+                            cls[0], cls[1], cls[2], cls[3],
+                            cls[4], cls[5], cls[6], cls[7]);
+                } }
+              /* PS1_RINGDUMP=1: the last few GP0 command packets.
+               *
+               * func_0010F658 writes one 0x100-byte packet per batch:
+               * a type word at +0 (it writes 3 in one variant and 2 in
+               * another) and the payload from +0x10. The four GPU SPUs
+               * consume every packet and never DMA a pixel to VRAM, so
+               * the question is what these packets actually contain --
+               * PS1 GP0 drawing commands, or only state and sync. */
+              { static int rd2 = -1; static int shown = 0;
+                if (rd2 < 0) rd2 = getenv("PS1_RINGDUMP") ? 1 : 0;
+                if (rd2 && shown < 3 && rbase && roff >= 0x300u) {
+                    shown++;
+                    for (int k = 3; k >= 1; k--) {
+                        const u32 pk = rbase + ((roff - (u32)k * 0x100u) & 0x007FFFFFu);
+                        fprintf(stderr, "[ring] pkt@0x%08X type=%u:", pk,
+                                vm_read32(pk));
+                        for (u32 q = 0; q < 12; q++)
+                            fprintf(stderr, " %08X", vm_read32(pk + 0x10u + q * 4u));
+                        fprintf(stderr, "\n");
+                    }
+                } }
+              { static u32 rdy = 0;
+                if (!rdy) { const char* re = getenv("PS1_VRAM_READY");
+                            rdy = re ? (u32)strtoul(re, 0, 0) : 20000u; }
+                if (nz >= rdy) g_ld_ps1_vram_ready = 1; }
+              /* PS1_FBDUMP=<path>: write PS1 VRAM out as a PPM.
+               *
+               * This exists because "the window is black" was an
+               * ASSUMPTION for a long stretch of this port: PrintWindow
+               * on a D3D12 swapchain returns black whether the page is
+               * black or the capture simply failed, so every screenshot
+               * was unfalsifiable. This reads the pixels the PS1 itself
+               * produced, straight out of guest memory, with no D3D and
+               * no window involved. 1024x512, 16-bit 1-5-5-5, pitch
+               * 2048 -- the format the [tex-refresh] line reports. */
+              /* ONE dump, taken once the framebuffer has at least
+               * PS1_FBDUMP_MIN non-zero words (default 20000).
+               *
+               * It used to write a 1.5 MB PPM on every heartbeat, and
+               * that instrumentation was itself most of the
+               * "nondeterminism" this port was chasing: runs carrying
+               * the periodic dump reached 0-7,127 non-zero words, while
+               * clean runs reach 75,527 every time. Measuring the thing
+               * was changing it. One dump, gated on content. */
+              { const char* dp = getenv("PS1_FBDUMP");
+                static int dumped = 0;
+                u32 want = 20000;
+                { const char* mn = getenv("PS1_FBDUMP_MIN");
+                  if (mn) want = (u32)strtoul(mn, 0, 0); }
+                if (dp && !dumped && nz >= want) {
+                    dumped = 1;
+                    char path[512];
+                    snprintf(path, sizeof path, "%s", dp);
+                    FILE* f = fopen(path, "wb");
+                    if (f) {
+                        fprintf(f, "P6\n1024 512\n255\n");
+                        for (u32 y = 0; y < 512; y++) {
+                            const u8* row = fb + (size_t)y * 2048u;
+                            for (u32 x = 0; x < 1024; x++) {
+                                u16 p = (u16)(row[x * 2] | (row[x * 2 + 1] << 8));
+                                u8 rgb[3];
+                                rgb[0] = (u8)(((p >> 10) & 0x1F) * 255 / 31);
+                                rgb[1] = (u8)(((p >> 5)  & 0x1F) * 255 / 31);
+                                rgb[2] = (u8)(( p        & 0x1F) * 255 / 31);
+                                fwrite(rgb, 1, 3, f);
+                            }
+                        }
+                        fclose(f);
+                    }
+                } }
+          } }
+        (void)hi; (void)rbase;
+    } }
+}
+
 static LD_NOINLINE void ld_present_heartbeat_tick(void)
 {
     { static ULONGLONG fps_t0 = 0; static u32 fps_f0 = 0;
@@ -12681,305 +13189,7 @@ static LD_NOINLINE void ld_present_heartbeat_tick(void)
            * +0x124 is updated from inside the loop and is the honest progress
            * signal. Finding the LIVE pc needs the interpreter's register, not
            * this field. */
-          { static int pc_on = -1;
-            if (pc_on < 0) pc_on = getenv("PS1_PC") ? 1 : 0;
-            if (pc_on) {
-                extern uint32_t vm_read32(uint64_t);
-                /* One read of +0x108 cannot tell a reset loop from a field that
-                 * is simply not live between interpreter entries -- both look
-                 * like a constant 0xBFC00000. So sample it hard: 20000 reads,
-                 * and report how many DISTINCT values appear plus the lowest
-                 * and highest. A live PC sweeps; a dead field does not. */
-                uint32_t lo = 0xFFFFFFFFu, hi = 0, prev = 0, chg = 0;
-                for (int k = 0; k < 20000; k++) {
-                    uint32_t v = vm_read32(0x76C080u + 0x108u);
-                    if (v < lo) lo = v;
-                    if (v > hi) hi = v;
-                    if (k && v != prev) chg++;
-                    prev = v;
-                }
-                /* The PS1 GPU command ring. func_0010F658 pushes one 0x100-byte
-                 * packet per GP0 batch (header 3 at +0, payload from +0x10) and
-                 * advances a write offset; the four GPU SPUs consume it. If this
-                 * offset never moves, the R3000 is not producing draw commands
-                 * at all, and no amount of SPU-side work will help.
-                 *
-                 *   ring_off_ptr = *(TOC-0x794C)   (TOC = 0x1C3D30)
-                 *   ring_base    = *(TOC-0x7918)
-                 * from func_0010F658's first two instructions. */
-                uint32_t roff_p = vm_read32(0x1BC3E4u);
-                uint32_t rbase  = vm_read32(0x1BC418u);
-                uint32_t roff   = roff_p ? vm_read32(roff_p) : 0xFFFFFFFFu;
-                /* Each GPU SPU polls its OWN local store at 0x15010 for that
-                 * offset (it reports that address to the PPU through its
-                 * outbound mailbox during init), and a raw SPU's local store is
-                 * aliased into guest memory at 0xE0000000 + n*0x100000 -- so
-                 * these four reads see exactly what the SPU sees. If they match
-                 * `off`, the kick landed and the SPUs are simply not reacting;
-                 * if they do not, the kick is being lost. Opposite problems. */
-                /* +0x15010 is the offset the PPU publishes to this SPU;
-                 * +0x15020 is how far the SPU has actually CONSUMED (its work
-                 * loop at 0x3158 advances it by 0x100 per packet under the same
-                 * 0x007FFFFF mask the PPU uses, and stores it back). The pair
-                 * separates "the SPUs are not being told" from "the SPUs are
-                 * told and not working" from "both are fine and the problem is
-                 * downstream in compositing". */
-                uint32_t ls[4], cons[4];
-                for (int n = 0; n < 4; n++) {
-                    uint32_t w = 0xE0000000u + (uint32_t)n * 0x100000u;
-                    ls[n]   = vm_read32(w + 0x15010u);
-                    cons[n] = vm_read32(w + 0x15020u);
-                }
-                /* The scheduler's own state. func_00105FA8 hands the
-                 * interpreter a budget at +0x120; when that is permanently zero
-                 * the interpreter spins without executing. These are the fields
-                 * it works from, so a frozen run says WHICH state it froze in
-                 * rather than just that it froze. */
-                fprintf(stderr, "[ps1] pc=0x%08X(chg=%u) exited=%u total=%u"
-                                " cost=%u budget=%d reason=%d evhead=0x%08X"
-                                " ring[off=0x%08X] pub[%06X %06X %06X %06X]"
-                                " done[%06X %06X %06X %06X]\n",
-
-                        lo, chg,
-                        vm_read32(0x76C080u + 0x110u),
-                        vm_read32(0x76C080u + 0x124u),
-                        vm_read32(0x76C080u + 0x114u),
-                        (int32_t)vm_read32(0x76C080u + 0x120u),
-                        (int32_t)vm_read32(0x76C080u + 0x138u),
-                        vm_read32(0x76C080u + 0x540u),
-                        roff, ls[0], ls[1], ls[2], ls[3],
-                        cons[0], cons[1], cons[2], cons[3]);
-                /* Does PS1 VRAM actually have pixels in it?
-                 *
-                 * The texture the PS3 side binds for the PS1 framebuffer is
-                 * location 1 (RSX local), offset 0x400000, 1024x512 fmt 0xE2 --
-                 * exactly PS1 VRAM. Everything upstream of here is now known
-                 * good (the four GPU SPUs consume every packet the R3000
-                 * produces), so this is the first place the picture can go
-                 * missing: either the SPUs are not writing pixels, or they are
-                 * and our compositing drops them. Count non-zero words rather
-                 * than guessing from a window capture -- PrintWindow on a D3D12
-                 * swapchain cannot tell "black" from "capture failed". */
-                { const u8* fb = guest_ptr(1u, 0x400000u, 1024u * 512u * 2u);
-                  /* The guest EA of PS1 VRAM, once. Watching 0xC0400000 --
-                   * derived from cellGcmSys's localAddress -- caught no writes
-                   * at all from either the PPU store path or SPU DMA, which is
-                   * either a real finding or a wrong address. This says which,
-                   * instead of assuming. */
-                  { static int shown = 0;
-                    extern uint8_t* vm_base;
-                    if (!shown && fb && vm_base) { shown = 1;
-                        fprintf(stderr, "[ps1] VRAM guest EA = 0x%08X\n",
-                                (u32)(size_t)(fb - vm_base)); } }
-                  if (!fb) fprintf(stderr, "[ps1] vram: not mapped\n");
-                  else {
-                      u32 nz = 0, first = 0xFFFFFFFFu, n = 1024u * 512u / 2u;
-                      const u32* w32 = (const u32*)fb;
-                      for (u32 i = 0; i < n; i++)
-                          if (w32[i]) { nz++; if (first == 0xFFFFFFFFu) first = i * 4u; }
-                      fprintf(stderr, "[ps1] vram nonzero=%u/%u first=+0x%X\n",
-                              nz, n, first == 0xFFFFFFFFu ? 0u : first);
-                      /* PS1_EVENTS=1: the three kernel events the BIOS polls.
-                       *
-                       * The BIOS parks at 0xBFC53840 calling TestEvent
-                       * (B-table 0x0B, trampoline 0xBFC58B60) on three
-                       * descriptors loaded from PS1 kernel RAM 0x0000B21C,
-                       * 0x0000B224 and 0x0000B228. Reading their event CLASS
-                       * says what it is waiting for; the PS1 CD class is
-                       * 0xF0000003.
-                       *
-                       * PS1 RAM base is *(TOC-0x79D4) = 0x00770780, and the
-                       * interpreter reads PS1 memory with lwbrx -- PS1 RAM is
-                       * stored LITTLE-endian in guest memory, so every read
-                       * here has to be byte-swapped. Reading it big-endian
-                       * would produce plausible-looking nonsense. */
-                      { static int ev = -1; static int ev_done = 0;
-                        if (ev < 0) ev = getenv("PS1_EVENTS") ? 1 : 0;
-                        static int ev_beats = 0;
-                        if (ev && !ev_done && ++ev_beats >= 3) {
-                            ev_done = 1;
-                            const u32 ram = vm_read32(0x001BC35Cu);
-                            #define PS1LE(a) __builtin_bswap32(vm_read32((ram) + (u32)(a)))
-                            const u32 tot_evcb = PS1LE(0x0120);
-                            const u32 tot_size = PS1LE(0x0124);
-                            fprintf(stderr, "[ps1ev] ram=0x%08X  EvCB tbl=0x%08X size=%u\n",
-                                    ram, tot_evcb, tot_size);
-                            /* All FIVE slots CdInit fills, not just the three
-                             * the poll loop reads: -0x4de8/-0x4de4/-0x4de0/
-                             * -0x4ddc/-0x4dd8 = 0xB218..0xB228. All zero means
-                             * CdInit never ran; a mix means it ran partway. */
-                            static const u32 slot[5] = { 0xB218u, 0xB21Cu, 0xB220u,
-                                                         0xB224u, 0xB228u };
-                            for (int k = 0; k < 5; k++) {
-                                const u32 h = PS1LE(slot[k]);
-                                fprintf(stderr, "[ps1ev]   slot 0x%04X handle=0x%08X",
-                                        slot[k], h);
-                                if ((h >> 24) == 0xF1u && tot_evcb) {
-                                    const u32 idx = h & 0xFFFFu;
-                                    const u32 cb  = (tot_evcb & 0x1FFFFFu) + idx * 0x1Cu;
-                                    fprintf(stderr, "  idx=%u class=0x%08X status=0x%08X"
-                                                    " spec=0x%08X mode=0x%08X",
-                                            idx, PS1LE(cb + 0), PS1LE(cb + 4),
-                                            PS1LE(cb + 8), PS1LE(cb + 12));
-                                }
-                                fprintf(stderr, "\n");
-                            }
-                            /* Dump the whole EvCB table. The table pointer
-                             * itself is valid (0xA000E028, 448 bytes = 16
-                             * entries of 0x1C), so the PS1 kernel IS up and
-                             * events CAN be opened. Whether any ARE distinguishes
-                             * "CdInit specifically never ran" from "nothing ever
-                             * opens an event", which are very different faults.
-                             * EvCB layout: class +0, status +4, spec +8,
-                             * mode +0xC, func +0x10. */
-                            { const u32 tb = tot_evcb & 0x1FFFFFu;
-                              const u32 ev_count = tot_size / 0x1Cu;
-                              u32 live = 0;
-                              for (u32 i = 0; i < ev_count && i < 32; i++) {
-                                  const u32 cb = tb + i * 0x1Cu;
-                                  const u32 cls = PS1LE(cb + 0);
-                                  const u32 st  = PS1LE(cb + 4);
-                                  if (!cls && !st) continue;
-                                  live++;
-                                  fprintf(stderr, "[ps1ev]   EvCB[%2u] class=0x%08X"
-                                                  " status=0x%08X spec=0x%08X"
-                                                  " mode=0x%08X func=0x%08X\n",
-                                          i, cls, st, PS1LE(cb + 8),
-                                          PS1LE(cb + 12), PS1LE(cb + 16));
-                              }
-                              fprintf(stderr, "[ps1ev]   %u of %u EvCB entries in use\n",
-                                      live, n); }
-                            #undef PS1LE
-                        } }
-                      /* PS1_GP0HIST=1: which GP0 PRIMITIVES the ring actually
-                       * carries, as a histogram over the last 64 packets.
-                       *
-                       * "The menu draws but nothing 3D does" is a statement
-                       * about primitive TYPES, and no counter here reported
-                       * those -- packets, groups and VRAM pixels all count the
-                       * same whether the PS1 is drawing a textured rectangle or
-                       * a gouraud triangle. GP0 opcodes: 0x20-0x3F polygons,
-                       * 0x40-0x5F lines, 0x60-0x7F rectangles, 0x80+ transfers,
-                       * 0x00-0x1F misc/state. If the 3D is missing because the
-                       * polygons never reach the ring, that is upstream in the
-                       * R3000; if they reach it, it is the rasteriser or the
-                       * composite. Opposite halves of the pipeline. */
-                      { static int gh = -1;
-                        if (gh < 0) gh = getenv("PS1_GP0HIST") ? 1 : 0;
-                        if (gh && rbase && roff >= 0x4000u) {
-                            unsigned cls[8] = {0}; unsigned pk_types[8] = {0};
-                            for (u32 k = 1; k <= 64u; k++) {
-                                const u32 pk = rbase + ((roff - k * 0x100u) & 0x007FFFFFu);
-                                pk_types[vm_read32(pk) & 7u]++;
-                                for (u32 q = 0; q < 60u; q++) {
-                                    const u32 w = vm_read32(pk + 0x10u + q * 4u);
-                                    if (!w) continue;
-                                    cls[(w >> 24) >> 5]++;   /* opcode/0x20 */
-                                }
-                            }
-                            /* PS1 VRAM comes out solid 0x83E0 -- R=0, G=31,
-                             * B=0, mask bit set -- across the full 640-pixel
-                             * display width, fully written (207 DMA writes per
-                             * 64-byte block). Something paints the screen
-                             * green. GP0 0x02 is Fill Rectangle and its colour
-                             * word is right here in the ring, so print the
-                             * fills: if the guest asks for green, the bug is
-                             * upstream in the R3000; if it asks for something
-                             * else, our SPU rasteriser is packing the colour
-                             * wrong. Opposite halves of the pipeline. */
-                            for (u32 k = 1; k <= 64u; k++) {
-                                const u32 pk = rbase + ((roff - k * 0x100u) & 0x007FFFFFu);
-                                for (u32 q = 0; q < 58u; q++) {
-                                    const u32 w = vm_read32(pk + 0x10u + q * 4u);
-                                    if ((w >> 24) != 0x02u) continue;
-                                    fprintf(stderr, "[gp0fill] pkt+0x%X"
-                                                    " cmd=%08X xy=%08X wh=%08X\n",
-                                            0x10u + q * 4u, w,
-                                            vm_read32(pk + 0x14u + q * 4u),
-                                            vm_read32(pk + 0x18u + q * 4u));
-                                    break;
-                                }
-                            }
-                            fprintf(stderr, "[gp0hist] last 64 pkts types[");
-                            for (int q = 0; q < 8; q++) fprintf(stderr, "%u ", pk_types[q]);
-                            fprintf(stderr, "] words: misc=%u POLY=%u line=%u"
-                                            " rect=%u xfer=%u %u %u %u\n",
-                                    cls[0], cls[1], cls[2], cls[3],
-                                    cls[4], cls[5], cls[6], cls[7]);
-                        } }
-                      /* PS1_RINGDUMP=1: the last few GP0 command packets.
-                       *
-                       * func_0010F658 writes one 0x100-byte packet per batch:
-                       * a type word at +0 (it writes 3 in one variant and 2 in
-                       * another) and the payload from +0x10. The four GPU SPUs
-                       * consume every packet and never DMA a pixel to VRAM, so
-                       * the question is what these packets actually contain --
-                       * PS1 GP0 drawing commands, or only state and sync. */
-                      { static int rd2 = -1; static int shown = 0;
-                        if (rd2 < 0) rd2 = getenv("PS1_RINGDUMP") ? 1 : 0;
-                        if (rd2 && shown < 3 && rbase && roff >= 0x300u) {
-                            shown++;
-                            for (int k = 3; k >= 1; k--) {
-                                const u32 pk = rbase + ((roff - (u32)k * 0x100u) & 0x007FFFFFu);
-                                fprintf(stderr, "[ring] pkt@0x%08X type=%u:", pk,
-                                        vm_read32(pk));
-                                for (u32 q = 0; q < 12; q++)
-                                    fprintf(stderr, " %08X", vm_read32(pk + 0x10u + q * 4u));
-                                fprintf(stderr, "\n");
-                            }
-                        } }
-                      { static u32 rdy = 0;
-                        if (!rdy) { const char* re = getenv("PS1_VRAM_READY");
-                                    rdy = re ? (u32)strtoul(re, 0, 0) : 20000u; }
-                        if (nz >= rdy) g_ld_ps1_vram_ready = 1; }
-                      /* PS1_FBDUMP=<path>: write PS1 VRAM out as a PPM.
-                       *
-                       * This exists because "the window is black" was an
-                       * ASSUMPTION for a long stretch of this port: PrintWindow
-                       * on a D3D12 swapchain returns black whether the page is
-                       * black or the capture simply failed, so every screenshot
-                       * was unfalsifiable. This reads the pixels the PS1 itself
-                       * produced, straight out of guest memory, with no D3D and
-                       * no window involved. 1024x512, 16-bit 1-5-5-5, pitch
-                       * 2048 -- the format the [tex-refresh] line reports. */
-                      /* ONE dump, taken once the framebuffer has at least
-                       * PS1_FBDUMP_MIN non-zero words (default 20000).
-                       *
-                       * It used to write a 1.5 MB PPM on every heartbeat, and
-                       * that instrumentation was itself most of the
-                       * "nondeterminism" this port was chasing: runs carrying
-                       * the periodic dump reached 0-7,127 non-zero words, while
-                       * clean runs reach 75,527 every time. Measuring the thing
-                       * was changing it. One dump, gated on content. */
-                      { const char* dp = getenv("PS1_FBDUMP");
-                        static int dumped = 0;
-                        u32 want = 20000;
-                        { const char* mn = getenv("PS1_FBDUMP_MIN");
-                          if (mn) want = (u32)strtoul(mn, 0, 0); }
-                        if (dp && !dumped && nz >= want) {
-                            dumped = 1;
-                            char path[512];
-                            snprintf(path, sizeof path, "%s", dp);
-                            FILE* f = fopen(path, "wb");
-                            if (f) {
-                                fprintf(f, "P6\n1024 512\n255\n");
-                                for (u32 y = 0; y < 512; y++) {
-                                    const u8* row = fb + (size_t)y * 2048u;
-                                    for (u32 x = 0; x < 1024; x++) {
-                                        u16 p = (u16)(row[x * 2] | (row[x * 2 + 1] << 8));
-                                        u8 rgb[3];
-                                        rgb[0] = (u8)(((p >> 10) & 0x1F) * 255 / 31);
-                                        rgb[1] = (u8)(((p >> 5)  & 0x1F) * 255 / 31);
-                                        rgb[2] = (u8)(( p        & 0x1F) * 255 / 31);
-                                        fwrite(rgb, 1, 3, f);
-                                    }
-                                }
-                                fclose(f);
-                            }
-                        } }
-                  } }
-                (void)hi; (void)rbase;
-            } }
+          ld_present_ps1_trace_tick();
           fprintf(stderr, "[fps] %.1f (frames %u..%u over %.1fs)\n",
                   (g_ld_frames - fps_f0) * 1000.0 / (double)(now - fps_t0),
                   fps_f0, g_ld_frames, (now - fps_t0) / 1000.0);

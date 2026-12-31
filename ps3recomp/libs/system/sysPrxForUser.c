@@ -742,12 +742,18 @@ static HLE_SYS_NOINLINE s32 lwmutex_ensure_registered_slow(sys_lwmutex_t_hle* lw
 
 /* Match the existing game runtime's static-initializer support. Such a
  * mutex has flags in attribute but has never called the create import.
- * Serialize the first use so competing threads share one host mutex. */
-static inline s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
+ * Serialize the first use so competing threads share one host mutex.
+ * Returns the validated sleep_queue in *out_queue to avoid a second read. */
+static inline s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex, u32* out_queue)
 {
-    if (__builtin_expect(__atomic_load_n(&lwmutex->sleep_queue, __ATOMIC_ACQUIRE) != 0u, 1))
-        return CELL_OK;
-    return lwmutex_ensure_registered_slow(lwmutex);
+    u32 sq = __atomic_load_n(&lwmutex->sleep_queue, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(sq == 0u, 0)) {
+        s32 rc = lwmutex_ensure_registered_slow(lwmutex);
+        if (rc != CELL_OK) return rc;
+        sq = __atomic_load_n(&lwmutex->sleep_queue, __ATOMIC_ACQUIRE);
+    }
+    *out_queue = sq;
+    return CELL_OK;
 }
 
 static HLE_SYS_NOINLINE void lwmutex_destroy_log_entry(sys_lwmutex_t_hle* lwmutex)
@@ -772,10 +778,11 @@ s32 sys_lwmutex_lock(sys_lwmutex_t_hle* lwmutex, u64 timeout)
     YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
     if (!lwmutex) return CELL_EFAULT;
 
-    s32 rc = lwmutex_ensure_registered(lwmutex);
+    u32 queue = 0;
+    s32 rc = lwmutex_ensure_registered(lwmutex, &queue);
     if (rc != CELL_OK) return rc;
 
-    u32 slot = lwmutex->sleep_queue - 1;
+    u32 slot = queue - 1;
     if (__builtin_expect(slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use, 0))
         return lwmutex_lock_invalid(lwmutex, slot);
     LwMutexSlot* m = &s_lwmutex[slot];
@@ -805,10 +812,11 @@ s32 sys_lwmutex_trylock(sys_lwmutex_t_hle* lwmutex)
     YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
     if (!lwmutex) return CELL_EFAULT;
 
-    s32 rc = lwmutex_ensure_registered(lwmutex);
+    u32 queue = 0;
+    s32 rc = lwmutex_ensure_registered(lwmutex, &queue);
     if (rc != CELL_OK) return rc;
 
-    u32 slot = lwmutex->sleep_queue - 1;
+    u32 slot = queue - 1;
     if (__builtin_expect(slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use, 0))
         return CELL_ESRCH;
     LwMutexSlot* m = &s_lwmutex[slot];
@@ -1299,14 +1307,20 @@ s32 _sys_free(void* ptr)
 void* _sys_realloc(void* ptr, u32 size)
 {
     /* Bump-allocated blocks carry their bin in the header, so an in-place grow is
-     * only safe within the same power-of-two bin. Anything larger moves, and the
-     * old block goes back on its free list. The copy length is the SMALLER of the
-     * two sizes -- reading the full new size off a short block would walk past it. */
+     * safe within the same power-of-two bin: keep the pointer and skip the copy
+     * entirely. Anything larger moves, and the old block goes back on its free
+     * list. The copy length is the SMALLER of the two sizes -- reading the full
+     * new size off a short block would walk past it. */
     if (!ptr) return (void*)(uintptr_t)yz_heap_alloc(size, 16);
     u32 old = (u32)(uintptr_t)ptr;
     if (!size) { yz_heap_free(old); return NULL; }
     u32 b_old = (old >= YZ_HEAP_BASE && old < YZ_HEAP_END &&
                  vm_read32(old - 12) == YZ_HEAP_MAGIC) ? vm_read32(old - 8) : 0;
+    if (b_old && b_old < YZ_BINS) {
+        u32 need = size + 32u;   /* 16-byte alignment + block header */
+        if (need >= size && yz_bin_for(need) <= b_old)
+            return ptr;
+    }
     u32 fresh = yz_heap_alloc(size, 16);
     if (!fresh) return NULL;
     u32 copy = size;
@@ -1342,6 +1356,12 @@ s32 sys_prx_exitspawn_with_level(void)
     return CELL_OK;
 }
 
+static HLE_SYS_NOINLINE void sys_prx_module_lookup_log(const char* name)
+{
+    printf("[sysPrxForUser] sys_prx_get_module_id_by_name('%s')\n",
+           name ? name : "(null)");
+}
+
 s32 sys_prx_get_module_id_by_name(const char* name, u64 flags, u32* id)
 {
     (void)flags;
@@ -1352,8 +1372,7 @@ s32 sys_prx_get_module_id_by_name(const char* name, u64 flags, u32* id)
      * image at 0x3000xxxx). Same bug class as the _sys_memset fix above. */
     const char* hname = (const char*)yz_g2h(name);
     u32* hid = (u32*)yz_g2h(id);
-    printf("[sysPrxForUser] sys_prx_get_module_id_by_name('%s')\n",
-           hname ? hname : "(null)");
+    sys_prx_module_lookup_log(hname);
 
     /* A null id is not an error. The caller that only wants to know whether a
      * module is present passes one -- libsre's tuner probe does exactly that,

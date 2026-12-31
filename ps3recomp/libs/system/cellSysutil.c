@@ -307,9 +307,8 @@ static SYSUTIL_NOINLINE void dispatch_events_slow(void)
     }
 }
 
-static SYSUTIL_NOINLINE void sysutil_check_slow(void)
+static SYSUTIL_NOINLINE void sysutil_check_slow(int32_t pending)
 {
-    int32_t pending = SYSUTIL_LOAD_ACQ32(&s_pending_mask);
     if (pending & SYSUTIL_PENDING_COMPLETION)
         drain_guest_completions_slow();
     /* No cellMsgDialog_pump() here: #155 replaced that mechanism with
@@ -333,8 +332,9 @@ s32 cellSysutilCheckCallback(void)
      * its dismissal. Done before the drain so the callback it queues is
      * delivered on this same poll. */
     { extern void cellMsgDialog_tick(void); cellMsgDialog_tick(); }
-    if (SYSUTIL_UNLIKELY(SYSUTIL_LOAD_ACQ32(&s_pending_mask) != 0))
-        sysutil_check_slow();
+    int32_t pending = SYSUTIL_LOAD_ACQ32(&s_pending_mask);
+    if (SYSUTIL_UNLIKELY(pending != 0))
+        sysutil_check_slow(pending);
     return CELL_OK;
 }
 
@@ -431,26 +431,30 @@ s32 cellSysutilGetSystemParamInt(s32 id, u32 value_ea)
 /* buf_ea is a GUEST address, for the same reason and with the same history as
  * the Int form above: the body always treated it as one, and only the
  * declaration said otherwise. */
+static inline void sysutil_write_param_string(u32 buf_ea, u32 bufsize,
+                                              const char* s, u32 len)
+{
+    const u32 limit = bufsize - 1u;
+    const u32 n = (len < limit) ? len : limit;
+    for (u32 i = 0; i < n; i++)
+        vm_write8(buf_ea + i, (uint8_t)s[i]);
+    vm_write8(buf_ea + n, 0);
+}
+
 s32 cellSysutilGetSystemParamString(s32 id, u32 buf_ea, u32 bufsize)
 {
     if (!buf_ea || bufsize == 0)
         return CELL_SYSUTIL_ERROR_VALUE;
 
     switch (id) {
-    case CELL_SYSUTIL_SYSTEMPARAM_ID_NICKNAME: {
-        const char* s = "ps3recomp_user";
-        u32 i;
-        for (i = 0; s[i] && i < bufsize - 1; i++) vm_write8(buf_ea + i, (uint8_t)s[i]);
-        vm_write8(buf_ea + i, 0);
+    case CELL_SYSUTIL_SYSTEMPARAM_ID_NICKNAME:
+        sysutil_write_param_string(buf_ea, bufsize, "ps3recomp_user",
+                                   (u32)(sizeof("ps3recomp_user") - 1));
         break;
-    }
-    case CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME: {
-        const char* s = "User";
-        u32 i;
-        for (i = 0; s[i] && i < bufsize - 1; i++) vm_write8(buf_ea + i, (uint8_t)s[i]);
-        vm_write8(buf_ea + i, 0);
+    case CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME:
+        sysutil_write_param_string(buf_ea, bufsize, "User",
+                                   (u32)(sizeof("User") - 1));
         break;
-    }
     default:
         sysutil_log_unknown_param_str(id);
         vm_write8(buf_ea, 0);
@@ -494,9 +498,10 @@ s32 cellSysutilGetBgmPlaybackStatus(s32* status)
     if (!out_ea)
         return CELL_SYSUTIL_ERROR_VALUE;
 
-    for (uint32_t o = 0; o < 0x28; o += 4)
+    /* playerState is byte 0 (the MSB of the big-endian word at +0). */
+    vm_write32(out_ea, (uint32_t)(uint8_t)s_bgm_status << 24);
+    for (uint32_t o = 4; o < 0x28; o += 4)
         vm_write32(out_ea + o, 0);
-    vm_write8(out_ea + 0x00, (uint8_t)s_bgm_status);   /* playerState */
     return CELL_OK;
 }
 

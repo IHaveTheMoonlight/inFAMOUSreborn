@@ -25,6 +25,7 @@
 #  include <intrin.h>
 #  define RTC_LIKELY(x)   (x)
 #  define RTC_UNLIKELY(x) (x)
+#  define RTC_NOINLINE    __declspec(noinline)
 #  if defined(_M_X64) || defined(_M_ARM64)
 #    define RTC_ALIGN64 __declspec(align(64))
 #  else
@@ -35,6 +36,7 @@ static __forceinline void rtc_store_rlx64(volatile uint64_t* p, uint64_t v) { *p
 #else
 #  define RTC_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define RTC_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define RTC_NOINLINE    __attribute__((noinline))
 #  define RTC_ALIGN64      __attribute__((aligned(64)))
 #  define rtc_load_rlx64(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define rtc_store_rlx64(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
@@ -221,6 +223,16 @@ static void rtc_civil_from_unix_utc(s64 unix_sec, u32 usec,
     dt->microsecond = usec;
 }
 
+static RTC_NOINLINE s64 rtc_unix_from_civil_utc_slow(const CellRtcDateTime* dt)
+{
+    struct tm t = datetime_to_tm(dt);
+#ifdef _WIN32
+    return (s64)_mkgmtime(&t);
+#else
+    return (s64)timegm(&t);
+#endif
+}
+
 /* Lock-free proleptic Gregorian UTC inverse (Howard Hinnant's days_from_civil).
  * Out-of-range / unnormalized dates fall back to timegm/_mkgmtime for exact CRT parity. */
 static s64 rtc_unix_from_civil_utc(const CellRtcDateTime* dt)
@@ -243,12 +255,7 @@ static s64 rtc_unix_from_civil_utc(const CellRtcDateTime* dt)
             return days * 86400 + (s64)dt->hour * 3600 + (s64)dt->minute * 60 + (s64)dt->second;
         }
     }
-    struct tm t = datetime_to_tm(dt);
-#ifdef _WIN32
-    return (s64)_mkgmtime(&t);
-#else
-    return (s64)timegm(&t);
-#endif
+    return rtc_unix_from_civil_utc_slow(dt);
 }
 
 /* Compute local-minus-UTC offset in seconds for Unix timestamp `now_sec`.
@@ -256,15 +263,8 @@ static s64 rtc_unix_from_civil_utc(const CellRtcDateTime* dt)
  * align on minute boundaries; eliminates 2x mktime + gmtime_r + localtime_r). */
 static RTC_ALIGN64 uint64_t s_tz_offset_cache = 0;
 
-static s64 rtc_local_utc_offset_for(s64 now_sec)
+static RTC_NOINLINE s64 rtc_local_utc_offset_slow(s64 now_sec, uint64_t key)
 {
-    s64 bucket = (now_sec >= 0) ? (now_sec / 60) : ((now_sec - 59) / 60);
-    /* Bias bucket by +2^31 and offset by +0x40000 (19 bits covers +/-262143s > +/-14h). */
-    uint64_t key = (uint64_t)(bucket + (s64)0x80000000LL);
-    uint64_t packed = rtc_load_rlx64(&s_tz_offset_cache);
-    if (RTC_LIKELY(packed != 0 && (packed >> 19) == key))
-        return (s64)(packed & 0x7FFFFULL) - (s64)0x40000LL;
-
     time_t now = (time_t)now_sec;
     struct tm local_tm;
 #ifdef _WIN32
@@ -284,6 +284,17 @@ static s64 rtc_local_utc_offset_for(s64 now_sec)
     return offset_sec;
 }
 
+static s64 rtc_local_utc_offset_for(s64 now_sec)
+{
+    s64 bucket = (now_sec >= 0) ? (now_sec / 60) : ((now_sec - 59) / 60);
+    /* Bias bucket by +2^31 and offset by +0x40000 (19 bits covers +/-262143s > +/-14h). */
+    uint64_t key = (uint64_t)(bucket + (s64)0x80000000LL);
+    uint64_t packed = rtc_load_rlx64(&s_tz_offset_cache);
+    if (RTC_LIKELY(packed != 0 && (packed >> 19) == key))
+        return (s64)(packed & 0x7FFFFULL) - (s64)0x40000LL;
+    return rtc_local_utc_offset_slow(now_sec, key);
+}
+
 /* Day of week names for RFC formatting */
 static const char* s_dow_names[] = {
     "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
@@ -292,6 +303,46 @@ static const char* s_month_names[] = {
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
 };
+
+static RTC_NOINLINE void rtc_format_rfc2822_slow(char* dst, const CellRtcDateTime* dt,
+                                                 int wday, s32 tz_minutes,
+                                                 s32 tz_h, s32 tz_m)
+{
+    sprintf(dst, "%s, %02d %s %04d %02d:%02d:%02d %c%02d%02d",
+            s_dow_names[wday],
+            (int)dt->day,
+            s_month_names[dt->month - 1u],
+            (int)dt->year,
+            (int)dt->hour,
+            (int)dt->minute,
+            (int)dt->second,
+            tz_minutes >= 0 ? '+' : '-',
+            tz_h, tz_m);
+}
+
+static RTC_NOINLINE void rtc_format_rfc3339_slow(char* dst, const CellRtcDateTime* dt,
+                                                 s32 tz_minutes, s32 tz_h, s32 tz_m)
+{
+    if (tz_minutes == 0) {
+        sprintf(dst, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                (int)dt->year,
+                (int)dt->month,
+                (int)dt->day,
+                (int)dt->hour,
+                (int)dt->minute,
+                (int)dt->second);
+    } else {
+        sprintf(dst, "%04d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d",
+                (int)dt->year,
+                (int)dt->month,
+                (int)dt->day,
+                (int)dt->hour,
+                (int)dt->minute,
+                (int)dt->second,
+                tz_minutes >= 0 ? '+' : '-',
+                tz_h, tz_m);
+    }
+}
 
 /* ---------------------------------------------------------------------------
  * Guest/host dual-mode accessors.
@@ -339,12 +390,15 @@ static void rtc_dt_read(const CellRtcDateTime* p, CellRtcDateTime* v)
 {
     if (rtc_is_guest(p)) {
         uint32_t ea = (uint32_t)(uintptr_t)p;
-        v->year        = vm_read16(ea + 0);
-        v->month       = vm_read16(ea + 2);
-        v->day         = vm_read16(ea + 4);
-        v->hour        = vm_read16(ea + 6);
-        v->minute      = vm_read16(ea + 8);
-        v->second      = vm_read16(ea + 10);
+        uint32_t w0 = vm_read32(ea + 0);
+        uint32_t w1 = vm_read32(ea + 4);
+        uint32_t w2 = vm_read32(ea + 8);
+        v->year        = (u16)(w0 >> 16);
+        v->month       = (u16)w0;
+        v->day         = (u16)(w1 >> 16);
+        v->hour        = (u16)w1;
+        v->minute      = (u16)(w2 >> 16);
+        v->second      = (u16)w2;
         v->microsecond = vm_read32(ea + 12);
     } else {
         *v = *p;
@@ -585,16 +639,7 @@ s32 cellRtcFormatRfc2822(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZ
         return CELL_OK;
     }
 
-    sprintf(dst, "%s, %02d %s %04d %02d:%02d:%02d %c%02d%02d",
-            s_dow_names[wday],
-            (int)dt.day,
-            s_month_names[dt.month - 1u],
-            (int)dt.year,
-            (int)dt.hour,
-            (int)dt.minute,
-            (int)dt.second,
-            iTimeZoneMinutes >= 0 ? '+' : '-',
-            tz_h, tz_m);
+    rtc_format_rfc2822_slow(dst, &dt, wday, iTimeZoneMinutes, tz_h, tz_m);
 
     return CELL_OK;
 }
@@ -640,25 +685,7 @@ s32 cellRtcFormatRfc3339(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZ
         return CELL_OK;
     }
 
-    if (iTimeZoneMinutes == 0) {
-        sprintf(dst, "%04d-%02d-%02dT%02d:%02d:%02dZ",
-                (int)dt.year,
-                (int)dt.month,
-                (int)dt.day,
-                (int)dt.hour,
-                (int)dt.minute,
-                (int)dt.second);
-    } else {
-        sprintf(dst, "%04d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d",
-                (int)dt.year,
-                (int)dt.month,
-                (int)dt.day,
-                (int)dt.hour,
-                (int)dt.minute,
-                (int)dt.second,
-                iTimeZoneMinutes >= 0 ? '+' : '-',
-                tz_h, tz_m);
-    }
+    rtc_format_rfc3339_slow(dst, &dt, iTimeZoneMinutes, tz_h, tz_m);
 
     return CELL_OK;
 }

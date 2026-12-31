@@ -375,13 +375,11 @@ priv const SC_FAST_SYSCALL_TABLE: [u32; 1024] = [
 ]
 
 @budget(max_heap_allocs: 0)
-@overflow(wrap)
 pub fn native_lv2_classify_syscall(sc_num: u32) -> u32 {
     if sc_num >= SC_FAST_TABLE_LEN {
         return LV2_SC_CAT_OTHER
     }
-    let idx = (sc_num + 0u32).to_u64()
-    SC_FAST_SYSCALL_TABLE[idx]
+    SC_FAST_SYSCALL_TABLE[sc_num.to_u64()]
 }
 
 // ----------------------------------------------------------------------------
@@ -402,6 +400,7 @@ pub const LV2_EQUEUE_OUT_WORDS: u64 = 4u64
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sc_fast_equeue_geometry_ok(ring: [u64], cap: u32, htc: [u32]) -> bool {
     if cap == 0u32 || htc.len() < LV2_EQUEUE_HT_WORDS {
         return false

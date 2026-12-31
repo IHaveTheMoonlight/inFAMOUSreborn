@@ -187,7 +187,9 @@ pub fn PadHostState.neutral(connected: bool) -> PadHostState {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PadHostState.sync_digital_pressures(mut st: PadHostState) {
     let b = st.buttons
     st.press_up = if (b & CELL_PAD_CTRL_UP) != 0u16 { 255u8 } else { 0u8 }
@@ -202,7 +204,7 @@ pub fn PadHostState.sync_digital_pressures(mut st: PadHostState) {
     st.press_r1 = if (b & CELL_PAD_CTRL_R1) != 0u16 { 255u8 } else { 0u8 }
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct CellPadData {
     pub len: i32 = 0i32
     pub button: [u16; 64] = [0u16; 64]
@@ -217,23 +219,34 @@ pub fn CellPadData.zero() -> CellPadData {
 
 @overflow(wrap)
 pub fn CellPadData.write_guest(data: CellPadData, mut vm: ps3_vm.GuestVm, ea: u32) {
-    vm.write_u32(ea, data.len.to_u32())
-    for i in 0u64..64u64 {
-        vm.write_u16(ea + 4u32 + (i * 2u64).to_u32(), data.button[i])
+    // Pack the contiguous 132-byte guest CellPadData into a stack buffer and
+    // issue a single range copy instead of 65 individual guest writes.
+    let buf: [u8; 132] = [0u8; 132]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, data.len.to_u32())
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let w = (data.button[i].to_u32() << 16u32) | data.button[i + 1u64].to_u32()
+        std.bytes.store_u32_be_slice(mut buf, 4u64 + i * 2u64, w)
+        i += 2u64
     }
+    vm.write_bytes(ea, buf)
 }
 
 @overflow(wrap)
 pub fn CellPadData.read_guest(vm: ps3_vm.GuestVm, ea: u32) -> CellPadData {
     let out = CellPadData.zero()
     out.len = vm.read_u32(ea).to_i32()
-    for i in 0u64..64u64 {
-        out.button[i] = vm.read_u16(ea + 4u32 + (i * 2u64).to_u32())
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let w = vm.read_u32(ea + 4u32 + (i * 4u64).to_u32())
+        out.button[i * 2u64] = (w >> 16u32).to_u16()
+        out.button[i * 2u64 + 1u64] = (w & 0xFFFFu32).to_u16()
+        i += 1u64
     }
     out
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct CellPadInfo2 {
     pub max_connect: u32 = 0u32
     pub now_connect: u32 = 0u32
@@ -258,16 +271,20 @@ pub fn CellPadInfo2.zero() -> CellPadInfo2 {
 
 @overflow(wrap)
 pub fn CellPadInfo2.write_guest(info: CellPadInfo2, mut vm: ps3_vm.GuestVm, ea: u32) {
-    vm.write_u32(ea + 0u32, info.max_connect)
-    vm.write_u32(ea + 4u32, info.now_connect)
-    vm.write_u32(ea + 8u32, info.system_info)
-    for i in 0u64..7u64 {
-        let off = (i * 4u64).to_u32()
-        vm.write_u32(ea + 12u32 + off, info.port_status[i])
-        vm.write_u32(ea + 40u32 + off, info.port_setting[i])
-        vm.write_u32(ea + 68u32 + off, info.device_capability[i])
-        vm.write_u32(ea + 96u32 + off, info.device_type[i])
+    let buf: [u8; 124] = [0u8; 124]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, info.max_connect)
+    std.bytes.store_u32_be_slice(mut buf, 4u64, info.now_connect)
+    std.bytes.store_u32_be_slice(mut buf, 8u64, info.system_info)
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let off = i * 4u64
+        std.bytes.store_u32_be_slice(mut buf, 12u64 + off, info.port_status[i])
+        std.bytes.store_u32_be_slice(mut buf, 40u64 + off, info.port_setting[i])
+        std.bytes.store_u32_be_slice(mut buf, 68u64 + off, info.device_capability[i])
+        std.bytes.store_u32_be_slice(mut buf, 96u64 + off, info.device_type[i])
+        i += 1u64
     }
+    vm.write_bytes(ea, buf)
 }
 
 @overflow(wrap)
@@ -286,7 +303,7 @@ pub fn CellPadInfo2.read_guest(vm: ps3_vm.GuestVm, ea: u32) -> CellPadInfo2 {
     info
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct CellPadPeriphInfo {
     pub max_connect: u32 = 0u32
     pub now_connect: u32 = 0u32
@@ -301,18 +318,22 @@ pub struct CellPadPeriphInfo {
 
 @overflow(wrap)
 pub fn CellPadPeriphInfo.write_guest(info: CellPadPeriphInfo, mut vm: ps3_vm.GuestVm, ea: u32) {
-    vm.write_u32(ea + 0u32, info.max_connect)
-    vm.write_u32(ea + 4u32, info.now_connect)
-    vm.write_u32(ea + 8u32, info.system_info)
-    for i in 0u64..7u64 {
-        let off = (i * 4u64).to_u32()
-        vm.write_u32(ea + 12u32 + off, info.port_status[i])
-        vm.write_u32(ea + 40u32 + off, info.port_setting[i])
-        vm.write_u32(ea + 68u32 + off, info.device_capability[i])
-        vm.write_u32(ea + 96u32 + off, info.device_type[i])
-        vm.write_u32(ea + 124u32 + off, info.pclass_type[i])
-        vm.write_u32(ea + 152u32 + off, info.pclass_profile[i])
+    let buf: [u8; 180] = [0u8; 180]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, info.max_connect)
+    std.bytes.store_u32_be_slice(mut buf, 4u64, info.now_connect)
+    std.bytes.store_u32_be_slice(mut buf, 8u64, info.system_info)
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let off = i * 4u64
+        std.bytes.store_u32_be_slice(mut buf, 12u64 + off, info.port_status[i])
+        std.bytes.store_u32_be_slice(mut buf, 40u64 + off, info.port_setting[i])
+        std.bytes.store_u32_be_slice(mut buf, 68u64 + off, info.device_capability[i])
+        std.bytes.store_u32_be_slice(mut buf, 96u64 + off, info.device_type[i])
+        std.bytes.store_u32_be_slice(mut buf, 124u64 + off, info.pclass_type[i])
+        std.bytes.store_u32_be_slice(mut buf, 152u64 + off, info.pclass_profile[i])
+        i += 1u64
     }
+    vm.write_bytes(ea, buf)
 }
 
 @derive(Copy, Eq)
@@ -344,6 +365,7 @@ pub struct RumbleState {
 // XInput / SDL3 Analog & Rumble Conversion Helpers
 // ============================================================================
 
+@inline(always)
 pub fn pad_axis_from_float(v: f32) -> u8 {
     let clamped = if v > 127.0f32 { 127.0f32 } else if v < -127.0f32 { -127.0f32 } else { v }
     let rounded = if clamped >= 0.0f32 { (clamped + 0.5f32).to_i32() } else { (clamped - 0.5f32).to_i32() }
@@ -351,7 +373,7 @@ pub fn pad_axis_from_float(v: f32) -> u8 {
     if r < 0i32 { 0u8 } else if r > 255i32 { 255u8 } else { r.to_u8() }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn xinput_stick_to_u8(raw: i16, deadzone: i16) -> u8 {
     let r = raw.to_i32()
@@ -369,7 +391,7 @@ pub fn xinput_stick_to_u8(raw: i16, deadzone: i16) -> u8 {
 }
 
 // Reflect about 128 (256 - x), NOT 255 - x: avoids aliasing center 128 -> 127.
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn xinput_stick_y_to_u8(raw: i16, deadzone: i16) -> u8 {
     let u = xinput_stick_to_u8(raw, deadzone).to_i32()
@@ -399,7 +421,7 @@ pub fn sdl_radial_stick_to_u8(x: i16, y: i16, deadzone: f32) -> (u8, u8) {
     (ox, oy)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn sdl_trigger_to_u8(raw: i16) -> u8 {
     if raw <= 0i16 { return 0u8 }
@@ -407,7 +429,7 @@ pub fn sdl_trigger_to_u8(raw: i16) -> u8 {
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn rumble_motor_to_u16(motor: u8) -> u16 {
     motor.to_u16() * 257u16
@@ -468,6 +490,7 @@ pub fn CellPadRuntime.new() -> CellPadRuntime {
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.init(mut rt: CellPadRuntime, max_connect: u32) -> i32 {
     if rt.initialized {
         return CELL_PAD_ERROR_ALREADY_OPENED
@@ -494,6 +517,7 @@ pub fn CellPadRuntime.init(mut rt: CellPadRuntime, max_connect: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.end(mut rt: CellPadRuntime) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -503,6 +527,7 @@ pub fn CellPadRuntime.end(mut rt: CellPadRuntime) -> i32 {
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.clear_buf(mut rt: CellPadRuntime, port_no: u32) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -516,7 +541,9 @@ pub fn CellPadRuntime.clear_buf(mut rt: CellPadRuntime, port_no: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.push_host_state(mut rt: CellPadRuntime, port_no: u32, state: PadHostState, now_ms: u64) {
     if port_no >= CELL_PAD_MAX_PORT_NUM { return }
     let idx = port_no.to_u64()
@@ -536,6 +563,7 @@ pub fn CellPadRuntime.push_host_state(mut rt: CellPadRuntime, port_no: u32, stat
     rt.last_poll_ms = now_ms
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.mark_all_fresh(mut rt: CellPadRuntime, now_ms: u64) {
     for i in 0u64..7u64 {
         rt.data_fresh[i] = true
@@ -543,6 +571,8 @@ pub fn CellPadRuntime.mark_all_fresh(mut rt: CellPadRuntime, now_ms: u64) {
     rt.last_poll_ms = now_ms
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn CellPadRuntime.is_port_present(rt: CellPadRuntime, port_no: u32) -> bool {
     if port_no >= rt.max_connect || port_no >= CELL_PAD_MAX_PORT_NUM {
         return false
@@ -552,6 +582,8 @@ priv fn CellPadRuntime.is_port_present(rt: CellPadRuntime, port_no: u32) -> bool
     rt.host_state[idx].connected || rt.ldd_registered[idx] || port_no == 0u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn apply_pressure_floor(mut data: CellPadData) {
     let d1 = data.button[CELL_PAD_BTN_OFFSET_DIGITAL1]
     let d2 = data.button[CELL_PAD_BTN_OFFSET_DIGITAL2]
@@ -570,6 +602,7 @@ priv fn apply_pressure_floor(mut data: CellPadData) {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.build_pad_data(mut rt: CellPadRuntime, port_no: u32) -> CellPadData {
     let data = CellPadData.zero()
     let idx = port_no.to_u64()
@@ -600,7 +633,7 @@ pub fn CellPadRuntime.build_pad_data(mut rt: CellPadRuntime, port_no: u32) -> Ce
     // button[0] MUST remain 0 (GH3 drops packets with non-zero button[0]).
     // button[1] encodes DS3 mode nibble (0x7) in high nibble and len/2 in low nibble.
     data.button[0] = 0u16
-    data.button[1] = (0x70u32 | ((len.to_u32() / 2u32) & 0xFu32)).to_u16()
+    data.button[1] = (0x70u32 | ((len.to_u32() >> 1u32) & 0xFu32)).to_u16()
 
     let latched: u16 = if gate_blocked { 0u16 } else { rt.latch[idx] }
     let eff_btns: u16 = hs.buttons | latched | (if port_no == 0u32 && !gate_blocked { rt.override_state.buttons_or } else { 0u16 })
@@ -687,7 +720,7 @@ pub fn CellPadRuntime.get_data_extra(mut rt: CellPadRuntime, mut vm: ps3_vm.Gues
         if device_type_ea != 0u32 {
             vm.write_u32(device_type_ea, 0u32)
         }
-        CellPadData.zero().write_guest(mut vm, data_ea)
+        vm.memset(data_ea, 0u8, 132u64)
         return CELL_PAD_ERROR_NO_DEVICE
     }
     let idx = port_no.to_u64()
@@ -789,6 +822,7 @@ pub fn CellPadRuntime.periph_get_info(rt: CellPadRuntime, mut vm: ps3_vm.GuestVm
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.set_port_setting(mut rt: CellPadRuntime, port_no: u32, setting: u32) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -800,6 +834,7 @@ pub fn CellPadRuntime.set_port_setting(mut rt: CellPadRuntime, port_no: u32, set
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.info_press_mode(rt: CellPadRuntime, port_no: u32) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -810,7 +845,7 @@ pub fn CellPadRuntime.info_press_mode(rt: CellPadRuntime, port_no: u32) -> i32 {
     1i32
 }
 
-@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.set_press_mode(mut rt: CellPadRuntime, port_no: u32, mode: u32) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -827,6 +862,7 @@ pub fn CellPadRuntime.set_press_mode(mut rt: CellPadRuntime, port_no: u32, mode:
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.info_sensor_mode(rt: CellPadRuntime, port_no: u32) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -837,7 +873,7 @@ pub fn CellPadRuntime.info_sensor_mode(rt: CellPadRuntime, port_no: u32) -> i32 
     1i32
 }
 
-@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.set_sensor_mode(mut rt: CellPadRuntime, port_no: u32, mode: u32) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -867,6 +903,7 @@ pub fn CellPadRuntime.get_capability_info(rt: CellPadRuntime, mut vm: ps3_vm.Gue
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.set_act_direct(mut rt: CellPadRuntime, vm: ps3_vm.GuestVm, port_no: u32, param_ea: u32) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -895,6 +932,7 @@ pub fn CellPadRuntime.set_act_direct(mut rt: CellPadRuntime, vm: ps3_vm.GuestVm,
 
 // Registers a virtual Logical Device Driver (LDD) controller on the first free slot.
 // Returns the assigned port number (>= 0) on success, or a negative CELL_PAD_ERROR_*.
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.ldd_register_controller(mut rt: CellPadRuntime) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -918,6 +956,7 @@ pub fn CellPadRuntime.ldd_register_controller(mut rt: CellPadRuntime) -> i32 {
     CELL_PAD_ERROR_NO_DEVICE
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.ldd_unregister_controller(mut rt: CellPadRuntime, handle: i32) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED
@@ -939,6 +978,7 @@ pub fn CellPadRuntime.ldd_unregister_controller(mut rt: CellPadRuntime, handle: 
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.ldd_data_insert(mut rt: CellPadRuntime, vm: ps3_vm.GuestVm, handle: i32, data_ea: u32) -> i32 {
     if !rt.initialized {
         return CELL_PAD_ERROR_NOT_OPENED

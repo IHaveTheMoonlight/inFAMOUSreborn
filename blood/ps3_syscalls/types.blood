@@ -106,6 +106,7 @@ pub struct EventQueueInfo {
     pub cancelled: bool = false
 }
 
+@derive(Copy)
 pub struct EventPortInfo {
     pub active: bool = false
     pub port_type: i32 = SYS_EVENT_PORT_LOCAL
@@ -465,17 +466,18 @@ pub fn Lv2Kernel.new() -> Lv2Kernel {
 // Shared Kernel Utilities
 // ============================================================================
 
-@overflow(wrap)
 pub fn read_guest_name8(vm: ps3_vm.GuestVm, addr: u32) -> str {
     if addr == 0u32 { return "" }
     vm.read_cstr(addr, 8u64)
 }
 
+@inline(always)
 pub fn set_ret(mut ctx: ps3_cpu_state.PpuContext, code: i32) -> i32 {
     ctx.set_ret_i32(code)
     code
 }
 
+@inline(always)
 pub fn set_ret_u64(mut ctx: ps3_cpu_state.PpuContext, val: u64) -> i32 {
     ctx.set_ret(val)
     val.to_i32()

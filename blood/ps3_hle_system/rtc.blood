@@ -39,11 +39,13 @@ priv const RTC_DOW_OFFSETS: [i32; 12] = [
 ]
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn rtc_is_leap_year(year: i32) -> bool {
     ((year & 3i32) == 0i32 && (year % 100i32) != 0i32) || (year % 400i32) == 0i32
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn rtc_get_days_in_month(year: i32, month: i32) -> i32 {
     if month < 1i32 || month > 12i32 { return 0i32 }
     if month == 2i32 && rtc_is_leap_year(year) { return 29i32 }
@@ -53,6 +55,7 @@ pub fn rtc_get_days_in_month(year: i32, month: i32) -> i32 {
 // Tomohiko Sakamoto's algorithm: 0=Sun, 1=Mon, ..., 6=Sat
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rtc_get_day_of_week(year: i32, month: i32, day: i32) -> i32 {
     if month < 1i32 || month > 12i32 { return 0i32 }
     let y = if month < 3i32 { year - 1i32 } else { year }
@@ -74,6 +77,7 @@ pub fn rtc_get_day_of_week(year: i32, month: i32, day: i32) -> i32 {
 // Howard Hinnant's proleptic Gregorian days_from_civil (1970-01-01 -> 0)
 // Division-free unsigned fast path for years 0..65535 (covers all PS3 CellRtcDateTime values).
 @inline
+@budget(max_heap_allocs: 0)
 pub fn rtc_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     // Wave 36: unsigned constant-division fast path for valid PS3 dates.
     if year >= 1i64 && year <= 65535i64 && month >= 1i64 && month <= 12i64 && day >= 1i64 && day <= 31i64 {
@@ -99,6 +103,7 @@ pub fn rtc_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 // (exhaustively verified across all 146,097 days of the 400-year Gregorian cycle).
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rtc_civil_from_days(z: i64) -> (i32, u16, u16) {
     let zz = z + 719468i64
     if zz >= 0i64 && zz <= 14317505i64 {
@@ -131,6 +136,7 @@ pub fn rtc_civil_from_days(z: i64) -> (i32, u16, u16) {
     (year.to_i32(), m.to_u16(), d.to_u16())
 }
 
+@budget(max_heap_allocs: 0)
 pub fn rtc_unix_to_tick(unix_sec: i64) -> u64 {
     let sec_since_ps3 = unix_sec + CELL_RTC_UNIX_EPOCH_OFFSET.to_i64()
     if sec_since_ps3 <= 0i64 {
@@ -140,10 +146,12 @@ pub fn rtc_unix_to_tick(unix_sec: i64) -> u64 {
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn rtc_tick_to_unix(tick: u64) -> i64 {
     (tick / CELL_RTC_USEC_PER_SEC).to_i64() - CELL_RTC_UNIX_EPOCH_OFFSET.to_i64()
 }
 
+@budget(max_heap_allocs: 0)
 pub fn rtc_datetime_to_tick(dt: CellRtcDateTime) -> u64 {
     let days_from_unix = rtc_days_from_civil(dt.year.to_i64(), dt.month.to_i64(), dt.day.to_i64())
     let days_from_ps3 = days_from_unix + CELL_RTC_DAYS_0001_TO_1970
@@ -156,6 +164,7 @@ pub fn rtc_datetime_to_tick(dt: CellRtcDateTime) -> u64 {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rtc_tick_to_datetime(tick: u64) -> CellRtcDateTime {
     let total_sec = tick / CELL_RTC_USEC_PER_SEC
     let usec = (tick - total_sec * CELL_RTC_USEC_PER_SEC).to_u32()
@@ -180,6 +189,7 @@ pub fn rtc_tick_to_datetime(tick: u64) -> CellRtcDateTime {
     }
 }
 
+@inline(always)
 priv fn dow_name(dow: i32) -> str {
     match dow {
         0i32 => "Sun",
@@ -193,6 +203,7 @@ priv fn dow_name(dow: i32) -> str {
     }
 }
 
+@inline(always)
 priv fn month_name(m: u16) -> str {
     match m {
         1u16 => "Jan",
@@ -211,27 +222,38 @@ priv fn month_name(m: u16) -> str {
     }
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rtc_tick_add_microseconds(tick: u64, add: i64) -> u64 {
     (tick.to_i64() + add).to_u64()
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn rtc_tick_add_seconds(tick: u64, add: i64) -> u64 {
     rtc_tick_add_microseconds(tick, add * CELL_RTC_USEC_PER_SEC.to_i64())
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn rtc_tick_add_minutes(tick: u64, add: i32) -> u64 {
     rtc_tick_add_seconds(tick, add.to_i64() * 60i64)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn rtc_tick_add_hours(tick: u64, add: i32) -> u64 {
     rtc_tick_add_seconds(tick, add.to_i64() * 3600i64)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn rtc_tick_add_days(tick: u64, add: i32) -> u64 {
     rtc_tick_add_seconds(tick, add.to_i64() * CELL_RTC_SEC_PER_DAY)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn rtc_tick_add_years(tick: u64, add: i32) -> u64 {
     let dt = rtc_tick_to_datetime(tick)
     let new_year = dt.year.to_i32() + add
@@ -252,6 +274,7 @@ pub fn rtc_tick_add_years(tick: u64, add: i32) -> u64 {
     })
 }
 
+@budget(max_heap_allocs: 0)
 pub fn rtc_tick_add_months(tick: u64, add: i32) -> u64 {
     let dt = rtc_tick_to_datetime(tick)
     let total_months = (dt.year.to_i32() - 1i32) * 12i32 + (dt.month.to_i32() - 1i32) + add
@@ -328,28 +351,39 @@ pub fn rtc_format_rfc3339(tick: u64, tz_minutes: i32) -> str {
     out.into_str_lossy()
 }
 
+@inline(always)
 priv fn write_guest_dt(mut vm: ps3_vm.GuestVm, ea: u32, dt: CellRtcDateTime) {
-    vm.write_u16(ea, dt.year)
-    vm.write_u16(ea + 2u32, dt.month)
-    vm.write_u16(ea + 4u32, dt.day)
-    vm.write_u16(ea + 6u32, dt.hour)
-    vm.write_u16(ea + 8u32, dt.minute)
-    vm.write_u16(ea + 10u32, dt.second)
-    vm.write_u32(ea + 12u32, dt.microsecond)
+    // Pack the 16-byte big-endian CellRtcDateTime once and copy it as a range
+    // instead of issuing seven individual guest writes.
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u16_be_slice(mut buf, 0u64, dt.year)
+    std.bytes.store_u16_be_slice(mut buf, 2u64, dt.month)
+    std.bytes.store_u16_be_slice(mut buf, 4u64, dt.day)
+    std.bytes.store_u16_be_slice(mut buf, 6u64, dt.hour)
+    std.bytes.store_u16_be_slice(mut buf, 8u64, dt.minute)
+    std.bytes.store_u16_be_slice(mut buf, 10u64, dt.second)
+    std.bytes.store_u32_be_slice(mut buf, 12u64, dt.microsecond)
+    vm.write_bytes(ea, buf)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn read_guest_dt(vm: ps3_vm.GuestVm, ea: u32) -> CellRtcDateTime {
+    // Two big-endian u64 reads cover all seven fields.
+    let w0 = vm.read_u64(ea)
+    let w1 = vm.read_u64(ea + 8u32)
     CellRtcDateTime {
-        year: vm.read_u16(ea),
-        month: vm.read_u16(ea + 2u32),
-        day: vm.read_u16(ea + 4u32),
-        hour: vm.read_u16(ea + 6u32),
-        minute: vm.read_u16(ea + 8u32),
-        second: vm.read_u16(ea + 10u32),
-        microsecond: vm.read_u32(ea + 12u32),
+        year: (w0 >> 48u64).to_u16(),
+        month: ((w0 >> 32u64) & 0xFFFFu64).to_u16(),
+        day: ((w0 >> 16u64) & 0xFFFFu64).to_u16(),
+        hour: (w0 & 0xFFFFu64).to_u16(),
+        minute: (w1 >> 48u64).to_u16(),
+        second: ((w1 >> 32u64) & 0xFFFFu64).to_u16(),
+        microsecond: (w1 & 0xFFFFFFFFu64).to_u32(),
     }
 }
 
+@derive(Copy)
 pub struct CellRtcRuntime {
     pub tz_offset_minutes: i32
     pub fixed_unix_usec: Option<u64>

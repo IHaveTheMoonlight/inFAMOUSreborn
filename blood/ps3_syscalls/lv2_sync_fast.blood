@@ -50,7 +50,7 @@ pub fn native_lv2_sem_step(mut state2: [i32], op: u32, post_val: i32) -> i32 {
     if state2.len() < LV2_SEM_STATE_WORDS {
         return LV2_SYNC_EINVAL
     }
-    if op != LV2_SEM_OP_TRYWAIT && op != LV2_SEM_OP_POST {
+    if op > LV2_SEM_OP_POST {
         return LV2_SYNC_EINVAL
     }
     let count = state2[LV2_SEM_STATE_COUNT]

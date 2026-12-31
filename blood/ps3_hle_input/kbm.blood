@@ -134,7 +134,7 @@ pub fn KbmKeybinds.infamous_default() -> KbmKeybinds {
     }
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct KbmConfig {
     pub enabled: bool = true
     pub legacy_mode: bool = false
@@ -210,7 +210,7 @@ pub fn KbmInputFrame.empty() -> KbmInputFrame {
     }
 }
 
-@inline
+@inline(always)
 pub fn KbmInputFrame.set_key(mut f: KbmInputFrame, key: HostKey, down: bool) {
     let idx = key.id()
     if idx < HOST_KEY_COUNT {
@@ -218,7 +218,7 @@ pub fn KbmInputFrame.set_key(mut f: KbmInputFrame, key: HostKey, down: bool) {
     }
 }
 
-@inline
+@inline(always)
 pub fn KbmInputFrame.is_down(f: KbmInputFrame, key: HostKey) -> bool {
     let idx = key.id()
     if idx < HOST_KEY_COUNT { f.keys[idx] } else { false }
@@ -311,7 +311,28 @@ pub struct KbmTranslator {
 
 pub fn KbmTranslator.new(config: KbmConfig) -> KbmTranslator {
     KbmTranslator {
-        config,
+        config: KbmConfig {
+            enabled: config.enabled,
+            legacy_mode: config.legacy_mode,
+            mouse_sens: config.mouse_sens,
+            mouse_speed: config.mouse_speed,
+            mouse_max: config.mouse_max,
+            mouse_deadzone: config.mouse_deadzone,
+            mouse_smoothing: config.mouse_smoothing,
+            mouse_curve_exp: config.mouse_curve_exp,
+            mouse_linear_precomp: config.mouse_linear_precomp,
+            mouse_direct: config.mouse_direct,
+            mouse_raw_turn: config.mouse_raw_turn,
+            mouse_nospring: config.mouse_nospring,
+            invert_y: config.invert_y,
+            walk_deflection: config.walk_deflection,
+            mouse_lstick_enabled: config.mouse_lstick_enabled,
+            mouse_lstick_frames: config.mouse_lstick_frames,
+            mouse_lstick_gain: config.mouse_lstick_gain,
+            device_jitter_threshold: config.device_jitter_threshold,
+            stick_switch_threshold: config.stick_switch_threshold,
+            keybinds: config.keybinds,
+        },
         capture: MouseCaptureState.new(),
         active_device: ActiveInputDevice.Unknown,
         device_switch_count: 0u64,
@@ -334,6 +355,7 @@ pub fn KbmTranslator.new(config: KbmConfig) -> KbmTranslator {
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn KbmTranslator.note_device(mut tr: KbmTranslator, dev: ActiveInputDevice) {
     if tr.active_device != dev {
         tr.active_device = dev
@@ -341,6 +363,7 @@ pub fn KbmTranslator.note_device(mut tr: KbmTranslator, dev: ActiveInputDevice) 
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn KbmTranslator.note_gamepad_raw(mut tr: KbmTranslator, buttons: u16, lx: i16, ly: i16, rx: i16, ry: i16) {
     let th = tr.config.stick_switch_threshold.to_i32()
     let moved = lx.to_i32() > th || lx.to_i32() < -th
@@ -354,6 +377,7 @@ pub fn KbmTranslator.note_gamepad_raw(mut tr: KbmTranslator, buttons: u16, lx: i
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn KbmTranslator.note_gamepad_u8(mut tr: KbmTranslator, buttons: u16, lx: u8, ly: u8, rx: u8, ry: u8) {
     let moved = lx < 80u8 || lx > 176u8 || ly < 80u8 || ly > 176u8 || rx < 80u8 || rx > 176u8 || ry < 80u8 || ry > 176u8
     if buttons != 0u16 || moved {
@@ -363,7 +387,7 @@ pub fn KbmTranslator.note_gamepad_u8(mut tr: KbmTranslator, buttons: u16, lx: u8
     }
 }
 
-@inline
+@inline(always)
 priv fn apply_response_curve(val: f32, exp: f32) -> f32 {
     if val == 0.0f32 { return 0.0f32 }
     let mag = std.f32.abs(val)
@@ -375,7 +399,7 @@ priv fn apply_response_curve(val: f32, exp: f32) -> f32 {
     if val >= 0.0f32 { shaped } else { -shaped }
 }
 
-@inline
+@inline(always)
 priv fn apply_deadzone_offset(val: f32, dz: f32) -> f32 {
     if val > 0.5f32 {
         dz + val
@@ -386,6 +410,7 @@ priv fn apply_deadzone_offset(val: f32, dz: f32) -> f32 {
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn KbmTranslator.release_capture(mut tr: KbmTranslator) {
     tr.capture.captured = false
     tr.capture.map_active = false
@@ -393,6 +418,7 @@ pub fn KbmTranslator.release_capture(mut tr: KbmTranslator) {
     tr.smooth_my = 0.0f32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn KbmTranslator.set_menu_free(mut tr: KbmTranslator, free: bool) {
     tr.capture.menu_free = free
     if free {
@@ -401,6 +427,7 @@ pub fn KbmTranslator.set_menu_free(mut tr: KbmTranslator, free: bool) {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn KbmTranslator.translate_frame(mut tr: KbmTranslator, frame: KbmInputFrame, now_ms: u64, merge: bool, base: PadHostState) -> PadHostState {
     let hs = if merge { base } else { PadHostState.neutral(true) }
     if !tr.config.enabled {
@@ -458,21 +485,44 @@ pub fn KbmTranslator.translate_frame(mut tr: KbmTranslator, frame: KbmInputFrame
     tr.capture.map_active = map_now
 
     // Per-key menu mode latching for W, A, S, D, Enter (prevents held run key from scrolling menu).
-    let mk_keys: [HostKey; 5] = [kb.move_forward, kb.move_left, kb.move_back, kb.move_right, kb.confirm_start]
-    for i in 0u64..5u64 {
-        if !frame.is_down(mk_keys[i]) {
-            tr.capture.mk_mode[i] = 0u8
-        } else if tr.capture.mk_mode[i] == 0u8 {
-            tr.capture.mk_mode[i] = if frame.paused_now && !map_now { 2u8 } else { 1u8 }
-        }
+    let menu_latch: u8 = if frame.paused_now && !map_now { 2u8 } else { 1u8 }
+    if !frame.is_down(kb.move_forward) {
+        tr.capture.mk_mode[0] = 0u8
+    } else if tr.capture.mk_mode[0] == 0u8 {
+        tr.capture.mk_mode[0] = menu_latch
     }
+    if !frame.is_down(kb.move_left) {
+        tr.capture.mk_mode[1] = 0u8
+    } else if tr.capture.mk_mode[1] == 0u8 {
+        tr.capture.mk_mode[1] = menu_latch
+    }
+    if !frame.is_down(kb.move_back) {
+        tr.capture.mk_mode[2] = 0u8
+    } else if tr.capture.mk_mode[2] == 0u8 {
+        tr.capture.mk_mode[2] = menu_latch
+    }
+    if !frame.is_down(kb.move_right) {
+        tr.capture.mk_mode[3] = 0u8
+    } else if tr.capture.mk_mode[3] == 0u8 {
+        tr.capture.mk_mode[3] = menu_latch
+    }
+    if !frame.is_down(kb.confirm_start) {
+        tr.capture.mk_mode[4] = 0u8
+    } else if tr.capture.mk_mode[4] == 0u8 {
+        tr.capture.mk_mode[4] = menu_latch
+    }
+    let mk0 = tr.capture.mk_mode[0]
+    let mk1 = tr.capture.mk_mode[1]
+    let mk2 = tr.capture.mk_mode[2]
+    let mk3 = tr.capture.mk_mode[3]
+    let mk4 = tr.capture.mk_mode[4]
 
     let btns: u16 = 0u16
-    if tr.capture.mk_mode[0] == 2u8 { btns = btns | CELL_PAD_CTRL_UP }
-    if tr.capture.mk_mode[1] == 2u8 { btns = btns | CELL_PAD_CTRL_LEFT }
-    if tr.capture.mk_mode[2] == 2u8 { btns = btns | CELL_PAD_CTRL_DOWN }
-    if tr.capture.mk_mode[3] == 2u8 { btns = btns | CELL_PAD_CTRL_RIGHT }
-    if tr.capture.mk_mode[4] == 2u8 { btns = btns | CELL_PAD_CTRL_CROSS }
+    if mk0 == 2u8 { btns = btns | CELL_PAD_CTRL_UP }
+    if mk1 == 2u8 { btns = btns | CELL_PAD_CTRL_LEFT }
+    if mk2 == 2u8 { btns = btns | CELL_PAD_CTRL_DOWN }
+    if mk3 == 2u8 { btns = btns | CELL_PAD_CTRL_RIGHT }
+    if mk4 == 2u8 { btns = btns | CELL_PAD_CTRL_CROSS }
     if frame.paused_now && frame.is_down(kb.menu_back) { btns = btns | CELL_PAD_CTRL_CIRCLE }
     if frame.is_down(kb.precision_up) { btns = btns | CELL_PAD_CTRL_UP }
     if frame.paused_now && !map_now && frame.is_down(HostKey.Up) { btns = btns | CELL_PAD_CTRL_UP }
@@ -489,16 +539,16 @@ pub fn KbmTranslator.translate_frame(mut tr: KbmTranslator, frame: KbmInputFrame
     if frame.is_down(kb.power_r2) { btns = btns | CELL_PAD_CTRL_R2 }
     if frame.is_down(kb.l3_action) { btns = btns | CELL_PAD_CTRL_L3 }
     if !tr.capture.menu_free && frame.is_down(kb.r3_action) { btns = btns | CELL_PAD_CTRL_R3 }
-    if tr.capture.mk_mode[4] == 1u8 || esc_now { btns = btns | CELL_PAD_CTRL_START }
+    if mk4 == 1u8 || esc_now { btns = btns | CELL_PAD_CTRL_START }
     if tab_now { btns = btns | CELL_PAD_CTRL_SELECT }
 
     // Left stick from WASD (walk deflection or full 127 with Shift, diagonal normalized)
     let lx: f32 = 0.0f32
     let ly: f32 = 0.0f32
-    if tr.capture.mk_mode[1] == 1u8 { lx = lx - 1.0f32 }
-    if tr.capture.mk_mode[3] == 1u8 { lx = lx + 1.0f32 }
-    if tr.capture.mk_mode[0] == 1u8 { ly = ly - 1.0f32 } // PS3: up = 0
-    if tr.capture.mk_mode[2] == 1u8 { ly = ly + 1.0f32 }
+    if mk1 == 1u8 { lx = lx - 1.0f32 }
+    if mk3 == 1u8 { lx = lx + 1.0f32 }
+    if mk0 == 1u8 { ly = ly - 1.0f32 } // PS3: up = 0
+    if mk2 == 1u8 { ly = ly + 1.0f32 }
 
     let keyboard_moving = lx != 0.0f32 || ly != 0.0f32
     tr.kbm_lstick_keys_active = keyboard_moving
@@ -600,6 +650,7 @@ pub fn KbmTranslator.translate_frame(mut tr: KbmTranslator, frame: KbmInputFrame
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn KbmTranslator.translate_legacy(tr: KbmTranslator, frame: KbmInputFrame, merge: bool, base: PadHostState) -> PadHostState {
     let hs = if merge { base } else { PadHostState.neutral(true) }
     let btns: u16 = 0u16
@@ -635,6 +686,7 @@ priv fn KbmTranslator.translate_legacy(tr: KbmTranslator, frame: KbmInputFrame, 
 }
 
 // v151/v152 direct velocity-based mouse look with sqrt pre-compensation for v*|v| getter.
+@budget(max_heap_allocs: 0)
 pub fn KbmTranslator.consume_direct_mouse(mut tr: KbmTranslator, dt_sec: f32, now_ms: u64) -> DirectMouseOutput {
     let dx = tr.raw_acc_dx
     let dy = tr.raw_acc_dy
@@ -674,6 +726,7 @@ pub fn KbmTranslator.consume_direct_mouse(mut tr: KbmTranslator, dt_sec: f32, no
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn KbmTranslator.note_rstick_read(mut tr: KbmTranslator, site: u32, which: u32, kind: u32) {
     if which == 0u32 { return }
     tr.rs_reads = tr.rs_reads + 1u64
@@ -781,6 +834,7 @@ pub fn KbmTranslator.inject_mouse_to_guest(mut tr: KbmTranslator, mut vm: ps3_vm
     true
 }
 
+@budget(max_heap_allocs: 0)
 pub fn KbmTranslator.mouse_raw_turn_active(tr: KbmTranslator, now_ms: u64) -> bool {
     if !tr.config.mouse_raw_turn || !tr.capture.captured || !tr.config.enabled || !tr.config.mouse_direct {
         return false

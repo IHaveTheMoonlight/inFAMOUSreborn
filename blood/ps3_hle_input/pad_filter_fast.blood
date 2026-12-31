@@ -39,24 +39,20 @@ pub fn native_input_stick_radial_deadzone(
     if out_xy2.len() < 2u64 {
         return -1i32
     }
-    if !std.f32.is_finite(inner_dz) || !std.f32.is_finite(outer_dz) {
+    // Range checks also reject NaN and +/-Inf without separate is_finite calls.
+    if !(inner_dz >= 0.0f32 && inner_dz < 1.0f32) {
         return -1i32
     }
-    if !std.f32.is_finite(gamma) {
+    if !(outer_dz > inner_dz && outer_dz <= 1.0f32) {
         return -1i32
     }
-    if inner_dz < 0.0f32 || inner_dz >= 1.0f32 {
-        return -1i32
-    }
-    if outer_dz <= inner_dz || outer_dz > 1.0f32 {
-        return -1i32
-    }
-    if gamma <= 0.0f32 || gamma > 8.0f32 {
+    if !(gamma > 0.0f32 && gamma <= 8.0f32) {
         return -1i32
     }
 
-    let nx = (raw_x.to_f32() - 127.5f32) / 127.5f32
-    let ny = (raw_y.to_f32() - 127.5f32) / 127.5f32
+    let inv_half_range = 1.0f32 / 127.5f32
+    let nx = (raw_x.to_f32() - 127.5f32) * inv_half_range
+    let ny = (raw_y.to_f32() - 127.5f32) * inv_half_range
     let mag = std.f32.sqrt(nx * nx + ny * ny)
     if mag <= inner_dz {
         out_xy2[0] = 0.0f32
@@ -64,13 +60,15 @@ pub fn native_input_stick_radial_deadzone(
         return 0i32
     }
 
-    let norm_mag = std.f32.clamp(
-        (mag - inner_dz) / (outer_dz - inner_dz),
-        0.0f32,
-        1.0f32,
-    )
-    let curved = std.f32.pow(norm_mag, gamma)
-    let scale = curved / mag
+    let inv_span = 1.0f32 / (outer_dz - inner_dz)
+    let norm_mag = std.f32.clamp((mag - inner_dz) * inv_span, 0.0f32, 1.0f32)
+    let curved = if gamma == 1.0f32 {
+        norm_mag
+    } else {
+        std.f32.pow(norm_mag, gamma)
+    }
+    let inv_mag = 1.0f32 / mag
+    let scale = curved * inv_mag
     out_xy2[0] = nx * scale
     out_xy2[1] = ny * scale
     1i32
@@ -117,25 +115,41 @@ pub fn native_input_trigger_hysteresis_batch(
     }
 
     let dz_f = deadzone.to_f32()
-    let span_f = 255.0f32 - dz_f
-    let i: u32 = 0u32
-    while i < count {
-        let idx = i.to_u64()
+    let inv_span = 1.0f32 / (255.0f32 - dz_f)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let v0 = raw_vals[i]
+        let v1 = raw_vals[i + 1u64]
+        let v2 = raw_vals[i + 2u64]
+        let v3 = raw_vals[i + 3u64]
+        let a0 = if v0 <= deadzone { 0.0f32 } else { (v0.to_f32() - dz_f) * inv_span }
+        let a1 = if v1 <= deadzone { 0.0f32 } else { (v1.to_f32() - dz_f) * inv_span }
+        let a2 = if v2 <= deadzone { 0.0f32 } else { (v2.to_f32() - dz_f) * inv_span }
+        let a3 = if v3 <= deadzone { 0.0f32 } else { (v3.to_f32() - dz_f) * inv_span }
+        let analog_v = std.simd.f32x4.from_array([a0, a1, a2, a3])
+        std.simd.f32x4.store_slice(analog_v, mut out_analog, i)
+
+        let th0 = if prev_pressed[i] != 0u8 { release_thresh } else { press_thresh }
+        let th1 = if prev_pressed[i + 1u64] != 0u8 { release_thresh } else { press_thresh }
+        let th2 = if prev_pressed[i + 2u64] != 0u8 { release_thresh } else { press_thresh }
+        let th3 = if prev_pressed[i + 3u64] != 0u8 { release_thresh } else { press_thresh }
+        out_pressed[i] = if v0 >= th0 { 1u8 } else { 0u8 }
+        out_pressed[i + 1u64] = if v1 >= th1 { 1u8 } else { 0u8 }
+        out_pressed[i + 2u64] = if v2 >= th2 { 1u8 } else { 0u8 }
+        out_pressed[i + 3u64] = if v3 >= th3 { 1u8 } else { 0u8 }
+        i += 4u64
+    }
+    while i < n {
         let v = raw_vals[i]
         let analog = if v <= deadzone {
             0.0f32
         } else {
-            (v.to_f32() - dz_f) / span_f
+            (v.to_f32() - dz_f) * inv_span
         }
-        out_analog[idx] = analog
-
-        let pressed = if prev_pressed[i] != 0u8 {
-            if v >= release_thresh { 1u8 } else { 0u8 }
-        } else {
-            if v >= press_thresh { 1u8 } else { 0u8 }
-        }
-        out_pressed[idx] = pressed
-        i += 1u32
+        out_analog[i] = analog
+        let threshold = if prev_pressed[i] != 0u8 { release_thresh } else { press_thresh }
+        out_pressed[i] = if v >= threshold { 1u8 } else { 0u8 }
+        i += 1u64
     }
     count.to_i32()
 }
@@ -171,22 +185,26 @@ pub fn native_input_rumble_mix_motors(
 
     let sum_s = 0.0f32
     let sum_l = 0.0f32
-    let i: u32 = 0u32
-    while i < count {
-        let base = i.to_u64() * 4u64
+    let limit = n * 4u64
+    let base: u64 = 0u64
+    while base < limit {
         let amp_small = events_4f[base]
         let amp_large = events_4f[base + 1u64]
         let rem_ms = events_4f[base + 2u64]
         let dur_ms = events_4f[base + 3u64]
-        let skip = !std.f32.is_finite(amp_small) || !std.f32.is_finite(amp_large) || !std.f32.is_finite(rem_ms) || !std.f32.is_finite(dur_ms) || dur_ms <= 0.0f32 || rem_ms <= 0.0f32
-        if !skip {
+        if dur_ms > 0.0f32 && rem_ms > 0.0f32
+            && std.f32.is_finite(amp_small)
+            && std.f32.is_finite(amp_large)
+            && std.f32.is_finite(rem_ms)
+            && std.f32.is_finite(dur_ms)
+        {
             let env = std.f32.clamp(rem_ms / dur_ms, 0.0f32, 1.0f32)
             let small = std.f32.clamp(amp_small, 0.0f32, 1.0f32)
             let large = std.f32.clamp(amp_large, 0.0f32, 1.0f32)
             sum_s = sum_s + small * env
             sum_l = sum_l + large * env
         }
-        i += 1u32
+        base += 4u64
     }
 
     let clamped_s = std.f32.clamp(sum_s, 0.0f32, 1.0f32)

@@ -68,12 +68,10 @@ pub fn native_input_sixaxis_complementary_step(
         return -1i32
     }
 
+    // sqrt() of a sum of squares is +0.0 when horizontal acceleration is zero,
+    // so atan2(ay, horiz) already matches the degenerate atan2(ay, 0.0) case.
     let horiz = std.f32.sqrt(ax * ax + az * az)
-    let acc_pitch = if horiz > 0.0f32 {
-        std.f32.atan2(ay, horiz)
-    } else {
-        std.f32.atan2(ay, 0.0f32)
-    }
+    let acc_pitch = std.f32.atan2(ay, horiz)
     let acc_roll = std.f32.atan2(-ax, az)
 
     let gyro_weight = alpha
@@ -127,26 +125,35 @@ pub fn native_input_button_edges_debounce(
     }
 
     let old_stable = stable_mask[0]
-    let new_stable = old_stable
     let threshold = debounce_frames.to_u32()
-    let b: u32 = 0u32
-    while b < 32u32 {
+    let diff = raw_mask ^ old_stable
+    // Unchanged bits always reset to zero; start from an all-zero scratch table
+    // and only touch the (usually few) bits whose raw state changed.
+    let next_counts: [u8; 32] = [0u8; 32]
+    let flip_mask: u32 = 0u32
+    let pending = diff
+    while pending != 0u32 {
+        let b = std.u32.trailing_zeros(pending)
         let idx = b.to_u64()
-        let raw_bit = (raw_mask >> b) & 1u32
-        let stable_bit = (old_stable >> b) & 1u32
-        if raw_bit != stable_bit {
-            let next = counters[idx].to_u32() + 1u32
-            if next >= threshold {
-                new_stable = new_stable ^ (1u32 << b)
-                counters[idx] = 0u8
-            } else {
-                counters[idx] = next.to_u8()
-            }
+        let next = counters[idx].to_u32() + 1u32
+        if next >= threshold {
+            flip_mask = flip_mask | (1u32 << b)
         } else {
-            counters[idx] = 0u8
+            next_counts[idx] = next.to_u8()
         }
-        b += 1u32
+        pending = pending & (pending - 1u32)
     }
+    std.simd.u8x16.store_slice(
+        std.simd.u8x16.load_slice(next_counts, 0u64),
+        mut counters,
+        0u64,
+    )
+    std.simd.u8x16.store_slice(
+        std.simd.u8x16.load_slice(next_counts, 16u64),
+        mut counters,
+        16u64,
+    )
+    let new_stable = old_stable ^ flip_mask
 
     out_edges[0] = new_stable & (old_stable ^ 0xFFFFFFFFu32)
     out_edges[1] = old_stable & (new_stable ^ 0xFFFFFFFFu32)
@@ -255,13 +262,12 @@ pub fn native_input_stick_curve_remap(
     if out_xy.len() < 2u64 {
         return -1i32
     }
-    if !std.f32.is_finite(x_in) || !std.f32.is_finite(y_in) {
-        return -1i32
-    }
-    if !std.f32.is_finite(inner_dz) || !std.f32.is_finite(outer_dz) {
-        return -1i32
-    }
-    if !std.f32.is_finite(exponent) {
+    if !(std.f32.is_finite(x_in)
+        && std.f32.is_finite(y_in)
+        && std.f32.is_finite(inner_dz)
+        && std.f32.is_finite(outer_dz)
+        && std.f32.is_finite(exponent))
+    {
         return -1i32
     }
     if inner_dz < 0.0f32 || outer_dz > 1.0f32 {

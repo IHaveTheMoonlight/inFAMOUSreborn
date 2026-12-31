@@ -73,6 +73,7 @@ static SRWLOCK s_completion_lock = SRWLOCK_INIT;
 #define COMPLETION_TLS __declspec(thread)
 #define SYSUTIL_ALIGN64 __declspec(align(64))
 #define SYSUTIL_NOINLINE __declspec(noinline)
+#define SYSUTIL_COLD
 #define SYSUTIL_LIKELY(x)   (x)
 #define SYSUTIL_UNLIKELY(x) (x)
 static __forceinline int32_t sysutil_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
@@ -91,6 +92,7 @@ static pthread_mutex_t s_completion_lock = PTHREAD_MUTEX_INITIALIZER;
 #define COMPLETION_TLS _Thread_local
 #define SYSUTIL_ALIGN64 __attribute__((aligned(64)))
 #define SYSUTIL_NOINLINE __attribute__((noinline))
+#define SYSUTIL_COLD    __attribute__((cold))
 #define SYSUTIL_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define SYSUTIL_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define SYSUTIL_LOAD_ACQ32(p)    __atomic_load_n((p), __ATOMIC_ACQUIRE)
@@ -110,7 +112,7 @@ static pthread_mutex_t s_completion_lock = PTHREAD_MUTEX_INITIALIZER;
  * the consumer that owns the associated queue. */
 static SYSUTIL_ALIGN64 int32_t s_pending_mask = SYSUTIL_PENDING_FIRST_POLL;
 
-static SYSUTIL_NOINLINE void sysutil_log_queue_full(uint32_t status)
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_log_queue_full(uint32_t status)
 {
     printf("[cellSysutil] event queue full — dropping status=0x%X\n", status);
 }
@@ -191,23 +193,23 @@ static void* s_disc_change_arg = NULL;
  * Core callbacks & params
  * -----------------------------------------------------------------------*/
 
-static SYSUTIL_NOINLINE void sysutil_log_register(s32 slot, uint32_t func_addr)
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_log_register(s32 slot, uint32_t func_addr)
 {
     printf("[cellSysutil] RegisterCallback(slot=%d, func=0x%08X)\n",
            slot, func_addr);
 }
 
-static SYSUTIL_NOINLINE void sysutil_log_unregister(s32 slot)
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_log_unregister(s32 slot)
 {
     printf("[cellSysutil] UnregisterCallback(slot=%d)\n", slot);
 }
 
-static SYSUTIL_NOINLINE void sysutil_log_unknown_param_int(s32 id)
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_log_unknown_param_int(s32 id)
 {
     printf("[cellSysutil] GetSystemParamInt: unknown id 0x%04X\n", id);
 }
 
-static SYSUTIL_NOINLINE void sysutil_log_unknown_param_str(s32 id)
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_log_unknown_param_str(s32 id)
 {
     printf("[cellSysutil] GetSystemParamString: unknown id 0x%04X\n", id);
 }
@@ -260,7 +262,7 @@ s32 cellSysutilUnregisterCallback(s32 slot)
 static int s_pump_seen = 0;
 int cellSysutil_pump_seen(void) { return s_pump_seen; }
 
-static SYSUTIL_NOINLINE void sysutil_log_first_pump(void)
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_log_first_pump(void)
 {
     printf("[cellSysutil] CheckCallback: the title pumps sysutil%c", 10);
 }
@@ -298,7 +300,7 @@ static SYSUTIL_NOINLINE void dispatch_events_slow(void)
             }
             tail = SYSUTIL_LOAD_ACQ32(&s_event_tail);
         }
-        SYSUTIL_STORE_REL32(&s_event_head, head);
+        /* Each consumed event already published head with release semantics. */
         if (SYSUTIL_LOAD_ACQ32(&s_event_tail) == head) {
             event_draining = 0;
             return;
@@ -354,7 +356,7 @@ static int sysutil_lang_eq(const char* a, const char* b)
     for (; *a && *b; a++, b++) { char x = *a, y = *b; if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; if (x != y) return 0; }
     return *a == *b;
 }
-static SYSUTIL_NOINLINE void sysutil_log_lang(s32 resolved, const char* env)
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_log_lang(s32 resolved, const char* env)
 {
     printf("[cellSysutil] system language %d (PS3_LANG=%s)\n",
            (int)resolved, (env && *env) ? env : "not set");
@@ -572,7 +574,7 @@ s32 cellSysCacheClear(void)
  * -----------------------------------------------------------------------*/
 
 static int32_t s_disc_boot = -1;
-static SYSUTIL_NOINLINE int sysutil_disc_boot_init(void)
+static SYSUTIL_NOINLINE SYSUTIL_COLD int sysutil_disc_boot_init(void)
 {
     const char* e = getenv("PS3_DISCGAME_BOOT");
     int v = e ? atoi(e) : 1;

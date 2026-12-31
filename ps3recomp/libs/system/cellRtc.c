@@ -26,6 +26,7 @@
 #  define RTC_LIKELY(x)   (x)
 #  define RTC_UNLIKELY(x) (x)
 #  define RTC_NOINLINE    __declspec(noinline)
+#  define RTC_COLD
 #  if defined(_M_X64) || defined(_M_ARM64)
 #    define RTC_ALIGN64 __declspec(align(64))
 #  else
@@ -37,6 +38,7 @@ static __forceinline void rtc_store_rlx64(volatile uint64_t* p, uint64_t v) { *p
 #  define RTC_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define RTC_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define RTC_NOINLINE    __attribute__((noinline))
+#  define RTC_COLD        __attribute__((cold))
 #  define RTC_ALIGN64      __attribute__((aligned(64)))
 #  define rtc_load_rlx64(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define rtc_store_rlx64(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
@@ -223,7 +225,7 @@ static void rtc_civil_from_unix_utc(s64 unix_sec, u32 usec,
     dt->microsecond = usec;
 }
 
-static RTC_NOINLINE s64 rtc_unix_from_civil_utc_slow(const CellRtcDateTime* dt)
+static RTC_NOINLINE RTC_COLD s64 rtc_unix_from_civil_utc_slow(const CellRtcDateTime* dt)
 {
     struct tm t = datetime_to_tm(dt);
 #ifdef _WIN32
@@ -263,7 +265,7 @@ static s64 rtc_unix_from_civil_utc(const CellRtcDateTime* dt)
  * align on minute boundaries; eliminates 2x mktime + gmtime_r + localtime_r). */
 static RTC_ALIGN64 uint64_t s_tz_offset_cache = 0;
 
-static RTC_NOINLINE s64 rtc_local_utc_offset_slow(s64 now_sec, uint64_t key)
+static RTC_NOINLINE RTC_COLD s64 rtc_local_utc_offset_slow(s64 now_sec, uint64_t key)
 {
     time_t now = (time_t)now_sec;
     struct tm local_tm;
@@ -304,7 +306,7 @@ static const char* s_month_names[] = {
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
 };
 
-static RTC_NOINLINE void rtc_format_rfc2822_slow(char* dst, const CellRtcDateTime* dt,
+static RTC_NOINLINE RTC_COLD void rtc_format_rfc2822_slow(char* dst, const CellRtcDateTime* dt,
                                                  int wday, s32 tz_minutes,
                                                  s32 tz_h, s32 tz_m)
 {
@@ -320,7 +322,7 @@ static RTC_NOINLINE void rtc_format_rfc2822_slow(char* dst, const CellRtcDateTim
             tz_h, tz_m);
 }
 
-static RTC_NOINLINE void rtc_format_rfc3339_slow(char* dst, const CellRtcDateTime* dt,
+static RTC_NOINLINE RTC_COLD void rtc_format_rfc3339_slow(char* dst, const CellRtcDateTime* dt,
                                                  s32 tz_minutes, s32 tz_h, s32 tz_m)
 {
     if (tz_minutes == 0) {
@@ -375,12 +377,13 @@ static void rtc_dt_write(CellRtcDateTime* p, const CellRtcDateTime* v)
 {
     if (rtc_is_guest(p)) {
         uint32_t ea = (uint32_t)(uintptr_t)p;
-        vm_write16(ea + 0,  v->year);
-        vm_write16(ea + 2,  v->month);
-        vm_write16(ea + 4,  v->day);
-        vm_write16(ea + 6,  v->hour);
-        vm_write16(ea + 8,  v->minute);
-        vm_write16(ea + 10, v->second);
+        /* Pair the 16-bit fields into big-endian 32-bit guest stores. */
+        const uint32_t w0 = ((uint32_t)v->year   << 16) | (uint32_t)v->month;
+        const uint32_t w1 = ((uint32_t)v->day    << 16) | (uint32_t)v->hour;
+        const uint32_t w2 = ((uint32_t)v->minute << 16) | (uint32_t)v->second;
+        vm_write32(ea + 0,  w0);
+        vm_write32(ea + 4,  w1);
+        vm_write32(ea + 8,  w2);
         vm_write32(ea + 12, v->microsecond);
     } else {
         *p = *v;

@@ -29,9 +29,11 @@
 #ifdef _MSC_VER
 #define HLE_SYS_NOINLINE    __declspec(noinline)
 #define HLE_SYS_FORCEINLINE __forceinline
+#define HLE_SYS_COLD
 #else
 #define HLE_SYS_NOINLINE    __attribute__((noinline))
 #define HLE_SYS_FORCEINLINE __attribute__((always_inline)) inline
+#define HLE_SYS_COLD        __attribute__((cold))
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -703,7 +705,7 @@ s32 sys_lwmutex_create(sys_lwmutex_t_hle* lwmutex, const sys_lwmutex_attribute_t
 }
 
 static int32_t s_flow_lockok = -1;
-static HLE_SYS_NOINLINE s32 lwmutex_lock_invalid(sys_lwmutex_t_hle* lwmutex, u32 slot)
+static HLE_SYS_NOINLINE HLE_SYS_COLD s32 lwmutex_lock_invalid(sys_lwmutex_t_hle* lwmutex, u32 slot)
 {
 #ifdef _WIN32
     printf("[sysPrxForUser] sys_lwmutex_lock FAIL guest=0x%08X "
@@ -727,7 +729,7 @@ static HLE_SYS_NOINLINE s32 lwmutex_lock_invalid(sys_lwmutex_t_hle* lwmutex, u32
     return CELL_ESRCH;
 }
 
-static HLE_SYS_NOINLINE s32 lwmutex_ensure_registered_slow(sys_lwmutex_t_hle* lwmutex)
+static HLE_SYS_NOINLINE HLE_SYS_COLD s32 lwmutex_ensure_registered_slow(sys_lwmutex_t_hle* lwmutex)
 {
     slot_lock();
     s32 rc = CELL_OK;
@@ -756,7 +758,7 @@ static inline s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex, u32* out
     return CELL_OK;
 }
 
-static HLE_SYS_NOINLINE void lwmutex_destroy_log_entry(sys_lwmutex_t_hle* lwmutex)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void lwmutex_destroy_log_entry(sys_lwmutex_t_hle* lwmutex)
 {
 #ifdef _WIN32
     printf("[sysPrxForUser] sys_lwmutex_destroy(guest=0x%08X) [host tid %lu]\n",
@@ -767,7 +769,7 @@ static HLE_SYS_NOINLINE void lwmutex_destroy_log_entry(sys_lwmutex_t_hle* lwmute
 #endif
 }
 
-static HLE_SYS_NOINLINE void lwmutex_destroy_log(const char* msg)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void lwmutex_destroy_log(const char* msg)
 {
     printf("[sysPrxForUser] sys_lwmutex_destroy -> %s\n", msg);
 }
@@ -900,18 +902,18 @@ s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
  * Lightweight condition variable
  * -----------------------------------------------------------------------*/
 
-static HLE_SYS_NOINLINE void lwcond_create_log(const char* name)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void lwcond_create_log(const char* name)
 {
     printf("[sysPrxForUser] sys_lwcond_create(name='%.8s')\n",
            name ? name : "???");
 }
 
-static HLE_SYS_NOINLINE void lwcond_wait_log(u64 timeout)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void lwcond_wait_log(u64 timeout)
 {
     fprintf(stderr, "[WAIT] lwcond_wait(timeout=%llu)\n", (unsigned long long)timeout);
 }
 
-static HLE_SYS_NOINLINE void lwcond_destroy_log(void)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void lwcond_destroy_log(void)
 {
     printf("[sysPrxForUser] sys_lwcond_destroy()\n");
 }
@@ -1063,7 +1065,7 @@ s32 sys_lwcond_destroy(sys_lwcond_t_hle* lwcond)
  * Heap management (wraps malloc)
  * -----------------------------------------------------------------------*/
 
-static HLE_SYS_NOINLINE void heap_create_log(u32 size)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void heap_create_log(u32 size)
 {
     if (ps3_log_verbose())
         printf("[sysPrxForUser] sys_heap_create_heap(size=%u)\n", size);
@@ -1090,7 +1092,7 @@ s32 sys_heap_create_heap(sys_heap_t* heap, u32 start_addr, u32 size,
     return CELL_ENOMEM;
 }
 
-static HLE_SYS_NOINLINE void heap_destroy_log(u32 heap)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void heap_destroy_log(u32 heap)
 {
     if (ps3_log_verbose())
         printf("[sysPrxForUser] sys_heap_destroy_heap(id=%u)\n", heap);
@@ -1142,7 +1144,7 @@ static u32 s_heap_bump = 0;
 static u32 s_heap_bin[YZ_BINS];          /* guest EA of each free list head */
 
 static int32_t s_heap_dbg = -1;
-static HLE_SYS_NOINLINE int heap_dbg_init(void)
+static HLE_SYS_NOINLINE HLE_SYS_COLD int heap_dbg_init(void)
 {
     int v = getenv("SYS_HEAP_DBG") ? 1 : 0;
     __atomic_store_n(&s_heap_dbg, v, __ATOMIC_RELAXED);
@@ -1154,7 +1156,7 @@ static inline int heap_dbg_enabled(void)
     if (__builtin_expect(v < 0, 0)) v = heap_dbg_init();
     return v;
 }
-static HLE_SYS_NOINLINE void heap_dbg_alloc_log(u32 size, u32 align,
+static HLE_SYS_NOINLINE HLE_SYS_COLD void heap_dbg_alloc_log(u32 size, u32 align,
                                                 u32 user, u32 raw, u32 b)
 {
     static int n = 0;
@@ -1162,7 +1164,7 @@ static HLE_SYS_NOINLINE void heap_dbg_alloc_log(u32 size, u32 align,
         fprintf(stderr, "[heap] alloc size=%u align=%u -> 0x%08X (raw 0x%08X, bin %u)%c",
                 size, align, user, raw, b, 10);
 }
-static HLE_SYS_NOINLINE void heap_dbg_free_log(u32 user, u32 b)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void heap_dbg_free_log(u32 user, u32 b)
 {
     static int n = 0;
     if (n < 400 && n++ < 400)
@@ -1210,14 +1212,10 @@ static u32 yz_heap_alloc(u32 size, u32 align)
     return user;                          /* guest EA; the flat VM is already backed */
 }
 
-static void yz_heap_free(u32 user)
+/* Header already validated by the caller. */
+static inline void yz_heap_free_ready(u32 user, u32 b, u32 off)
 {
-    if (!user || user < YZ_HEAP_BASE || user >= YZ_HEAP_END) return;
-    if (vm_read32(user - 12) != YZ_HEAP_MAGIC) return;   /* not one of ours */
-    u32 b   = vm_read32(user - 8);
-    u32 off = vm_read32(user - 4);
-    if (b >= YZ_BINS || off > (1u << b)) return;         /* corrupt header */
-    u32 raw = user - off;
+    const u32 raw = user - off;
     if (__builtin_expect(heap_dbg_enabled(), 0))
         heap_dbg_free_log(user, b);
     vm_write32(user - 12, 0);                            /* poison: catch double free */
@@ -1225,6 +1223,16 @@ static void yz_heap_free(u32 user)
     vm_write32(raw, s_heap_bin[b]);
     s_heap_bin[b] = raw;
     slot_unlock();
+}
+
+static void yz_heap_free(u32 user)
+{
+    if (!user || user < YZ_HEAP_BASE || user >= YZ_HEAP_END) return;
+    if (vm_read32(user - 12) != YZ_HEAP_MAGIC) return;   /* not one of ours */
+    u32 b   = vm_read32(user - 8);
+    u32 off = vm_read32(user - 4);
+    if (b >= YZ_BINS || off > (1u << b)) return;         /* corrupt header */
+    yz_heap_free_ready(user, b, off);
 }
 
 void* sys_heap_malloc(sys_heap_t heap, u32 size)
@@ -1304,6 +1312,27 @@ s32 _sys_free(void* ptr)
     return CELL_OK;
 }
 
+static HLE_SYS_NOINLINE HLE_SYS_COLD void* yz_heap_realloc_move(u32 old, u32 size, u32 b_old)
+{
+    u32 fresh = yz_heap_alloc(size, 16);
+    if (!fresh) return NULL;
+    u32 copy = size;
+    if (b_old && b_old < YZ_BINS && (1u << b_old) < copy) copy = (1u << b_old);
+    u32 ncopy = copy & ~3u;   /* preserve the original dword-granular copy length */
+    if (ncopy) vm_memcpy_to(fresh, vm_base + old, ncopy);
+    if (b_old && b_old < YZ_BINS) {
+        /* Caller verified range, magic and bin; reuse that header read for free. */
+        const u32 off = vm_read32(old - 4);
+        if (__builtin_expect(off <= (1u << b_old), 1))
+            yz_heap_free_ready(old, b_old, off);
+        else
+            yz_heap_free(old);
+    } else {
+        yz_heap_free(old);
+    }
+    return (void*)(uintptr_t)fresh;
+}
+
 void* _sys_realloc(void* ptr, u32 size)
 {
     /* Bump-allocated blocks carry their bin in the header, so an in-place grow is
@@ -1321,14 +1350,7 @@ void* _sys_realloc(void* ptr, u32 size)
         if (need >= size && yz_bin_for(need) <= b_old)
             return ptr;
     }
-    u32 fresh = yz_heap_alloc(size, 16);
-    if (!fresh) return NULL;
-    u32 copy = size;
-    if (b_old && b_old < YZ_BINS && (1u << b_old) < copy) copy = (1u << b_old);
-    u32 ncopy = copy & ~3u;   /* preserve the original dword-granular copy length */
-    if (ncopy) vm_memcpy_to(fresh, vm_base + old, ncopy);
-    yz_heap_free(old);
-    return (void*)(uintptr_t)fresh;
+    return yz_heap_realloc_move(old, size, b_old);
 }
 
 void* _sys_heap_malloc(sys_heap_t heap, u32 size)
@@ -1356,7 +1378,7 @@ s32 sys_prx_exitspawn_with_level(void)
     return CELL_OK;
 }
 
-static HLE_SYS_NOINLINE void sys_prx_module_lookup_log(const char* name)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void sys_prx_module_lookup_log(const char* name)
 {
     printf("[sysPrxForUser] sys_prx_get_module_id_by_name('%s')\n",
            name ? name : "(null)");

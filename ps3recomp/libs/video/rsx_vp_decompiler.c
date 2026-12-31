@@ -49,8 +49,10 @@
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
+#define VP_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define VP_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
+#define VP_LIKELY(x)   (x)
 #define VP_UNLIKELY(x) (x)
 #endif
 
@@ -94,12 +96,14 @@ u32 rsx_vp_program_size_instrs(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;
     u32 off = 0, instrs = 0;
-    /* Scan two instruction slots per iteration; only each D3.end bit matters. */
-    while (off + 32u <= max_bytes) {
+    /* Scan four instruction slots per iteration; only each D3.end bit matters. */
+    while (off + 64u <= max_bytes) {
         if (rd_le(ucode + off + 12) & 1u) return instrs + 1u;
         if (rd_le(ucode + off + 28) & 1u) return instrs + 2u;
-        instrs += 2u;
-        off += 32u;
+        if (rd_le(ucode + off + 44) & 1u) return instrs + 3u;
+        if (rd_le(ucode + off + 60) & 1u) return instrs + 4u;
+        instrs += 4u;
+        off += 64u;
     }
     while (off + 16u <= max_bytes) {
         instrs++;
@@ -149,6 +153,38 @@ VP_INLINE void out_bytes(Out* o, const char* s, u32 n)
     } else {
         out_long(o, s, n);
     }
+}
+
+/* Append one formatted source/operand expression from a fixed 96-byte
+ * scratch buffer. Head/tail overlapping copies handle short lengths with one
+ * or two unaligned moves and never read or write past the logical length, so
+ * partial output on buffer overflow stays byte-identical as well. */
+VP_INLINE void out_expr(Out* o, const char* s, u32 n)
+{
+    if (VP_UNLIKELY(o->len + n >= o->cap)) { o->overflow = 1; return; }
+    char* d = o->p + o->len;
+    if (n >= 8u && n <= 16u) {
+        memcpy(d, s, 8u);
+        memcpy(d + n - 8u, s + n - 8u, 8u);
+    } else if (n > 16u && n <= 32u) {
+        memcpy(d, s, 16u);
+        memcpy(d + n - 16u, s + n - 16u, 16u);
+    } else if (n > 32u && n <= 48u) {
+        memcpy(d, s, 16u);
+        memcpy(d + 16u, s + 16u, 16u);
+        memcpy(d + n - 16u, s + n - 16u, 16u);
+    } else if (n > 48u) {
+        memcpy(d, s, n);
+    } else if (n >= 4u) {
+        memcpy(d, s, 4u);
+        memcpy(d + n - 4u, s + n - 4u, 4u);
+    } else if (n >= 2u) {
+        memcpy(d, s, 2u);
+        memcpy(d + n - 2u, s + n - 2u, 2u);
+    } else if (n) {
+        d[0] = s[0];
+    }
+    o->len += n;
 }
 
 #define out_lit(o, lit) out_bytes((o), "" lit "", (u32)(sizeof("" lit "") - 1u))
@@ -326,11 +362,10 @@ static const char VP_MASK_STR[16][5] = {
 };
 static const u8 VP_MASK_LEN[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
 
-/* Emit "        dst[idx].mask = _v.mask;\n" (skips when mask empty). */
-VP_INLINE void emit_store_fast(Out* b, const char* dst_prefix, u32 prefix_len,
-                               u32 idx, const char* m, u32 mlen)
+VP_COLD_NOINLINE static void emit_store_fast_slow(Out* b, const char* dst_prefix,
+                                                 u32 prefix_len, u32 idx,
+                                                 const char* m, u32 mlen)
 {
-    if (!mlen) return;
     out_lit(b, "        ");
     out_bytes(b, dst_prefix, prefix_len);
     out_ch(b, '[');
@@ -340,6 +375,60 @@ VP_INLINE void emit_store_fast(Out* b, const char* dst_prefix, u32 prefix_len,
     out_lit(b, " = _v.");
     out_bytes(b, m, mlen);
     out_lit(b, ";\n");
+}
+
+/* Emit "        dst[idx].mask = _v.mask;\n" (skips when mask empty). The
+ * common case formats the whole store through one capacity check; a near-full
+ * buffer falls back to the piecewise path to keep exact overflow behavior. */
+VP_INLINE void emit_store_fast(Out* b, const char* dst_prefix, u32 prefix_len,
+                               u32 idx, const char* m, u32 mlen)
+{
+    if (!mlen) return;
+    const u32 idx_len = idx < 10u ? 1u : 2u;
+    const u32 total = 8u + prefix_len + 1u + idx_len + 2u + mlen + 6u +
+                      mlen + 2u;
+    if (VP_UNLIKELY(b->len + total >= b->cap)) {
+        emit_store_fast_slow(b, dst_prefix, prefix_len, idx, m, mlen);
+        return;
+    }
+    char* d = b->p + b->len;
+    memcpy(d, "        ", 8u); d += 8;
+    memcpy(d, dst_prefix, prefix_len); d += prefix_len;
+    *d++ = '[';
+    if (idx_len == 1u) *d++ = (char)('0' + idx);
+    else {
+        const char* ds = VP_DIG2 + (idx << 1);
+        d[0] = ds[0]; d[1] = ds[1]; d += 2;
+    }
+    d[0] = ']'; d[1] = '.'; d += 2;
+    memcpy(d, m, mlen); d += mlen;
+    memcpy(d, " = _v.", 6u); d += 6;
+    memcpy(d, m, mlen); d += mlen;
+    d[0] = ';'; d[1] = '\n';
+    b->len += total;
+}
+
+/* Close an ALU statement: ");" + optional saturate + newline. A near-full
+ * buffer falls back to the original piecewise appends so partial output on
+ * overflow stays identical. */
+VP_INLINE void vp_close_alu(Out* b, int saturate)
+{
+    if (saturate) {
+        if (VP_UNLIKELY(b->len + (u32)(sizeof("); _v = saturate(_v);\n") - 1u) >= b->cap)) {
+            out_lit(b, ");");
+            out_lit(b, " _v = saturate(_v);");
+            out_ch(b, '\n');
+            return;
+        }
+        out_lit(b, "); _v = saturate(_v);\n");
+    } else {
+        if (VP_UNLIKELY(b->len + 3u >= b->cap)) {
+            out_lit(b, ");");
+            out_ch(b, '\n');
+            return;
+        }
+        out_lit(b, ");\n");
+    }
 }
 
 /* ---- flow control -------------------------------------------------------- */
@@ -551,12 +640,12 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
         if (use) {
             const u32 d2 = rd_le(p + 8);
             const u32 input_src = (d1 >> 8) & 0xF;
-            const u32 src0 = ((d2 >> 23) & 0x1FF) | ((d1 & 0xFF) << 9);
-            const u32 src1 = (d2 >> 6) & 0x1FFFF;
-            const u32 src2 = ((d3 >> 21) & 0x7FF) | ((d2 & 0x3F) << 11);
-            const u32 hit = ((u32)((src0 & 3u) == 2u) & (use & 1u)) |
-                            ((u32)((src1 & 3u) == 2u) & ((use >> 1) & 1u)) |
-                            ((u32)((src2 & 3u) == 2u) & ((use >> 2) & 1u));
+            /* Only the low two bits (the register type) of each assembled
+             * source field are consulted; they come straight from the top bits
+             * of D2/D3 without materialising the 17-bit source fields. */
+            const u32 hit = ((u32)(((d2 >> 23) & 3u) == 2u) & (use & 1u)) |
+                            ((u32)(((d2 >> 6) & 3u) == 2u) & ((use >> 1) & 1u)) |
+                            ((u32)(((d3 >> 21) & 3u) == 2u) & ((use >> 2) & 1u));
             input_mask |= hit << input_src;
         }
         if (d3 & 1u) {
@@ -868,89 +957,89 @@ vp_scan_done: ;
             switch (vec_op) {
             case 0x01:
                 out_lit(&b, "    { float4 _v = (float4)(");
-                out_bytes(&b, A, Alen);
+                out_expr(&b, A, Alen);
                 break;
             case 0x02:
                 out_lit(&b, "    { float4 _v = (float4)(vp_mul((");
-                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x03:
                 out_lit(&b, "    { float4 _v = (float4)((");
-                out_bytes(&b, A, Alen); out_lit(&b, ")+("); out_bytes(&b, C, Clen); out_ch(&b, ')');
+                out_expr(&b, A, Alen); out_lit(&b, ")+("); out_expr(&b, C, Clen); out_ch(&b, ')');
                 break;
             case 0x04:
                 out_lit(&b, "    { float4 _v = (float4)(vp_mul((");
-                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen);
-                out_lit(&b, "))+("); out_bytes(&b, C, Clen); out_ch(&b, ')');
+                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen);
+                out_lit(&b, "))+("); out_expr(&b, C, Clen); out_ch(&b, ')');
                 break;
             case 0x05:
                 out_lit(&b, "    { float4 _v = (float4)(vp_dot3((");
-                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x06:
                 out_lit(&b, "    { float4 _v = (float4)((vp_dot3((");
-                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen);
-                out_lit(&b, "))+("); out_bytes(&b, B, Blen); out_lit(&b, ").w)");
+                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen);
+                out_lit(&b, "))+("); out_expr(&b, B, Blen); out_lit(&b, ").w)");
                 break;
             case 0x07:
                 out_lit(&b, "    { float4 _v = (float4)(vp_dot4((");
-                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x08:
                 out_lit(&b, "    { float4 _v = (float4)(float4(1,(");
-                out_bytes(&b, A, Alen); out_lit(&b, ").y*("); out_bytes(&b, B, Blen);
-                out_lit(&b, ").y,("); out_bytes(&b, A, Alen); out_lit(&b, ").z,(");
-                out_bytes(&b, B, Blen); out_lit(&b, ").w)");
+                out_expr(&b, A, Alen); out_lit(&b, ").y*("); out_expr(&b, B, Blen);
+                out_lit(&b, ").y,("); out_expr(&b, A, Alen); out_lit(&b, ").z,(");
+                out_expr(&b, B, Blen); out_lit(&b, ").w)");
                 break;
             case 0x09:
                 out_lit(&b, "    { float4 _v = (float4)(min((");
-                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x0A:
                 out_lit(&b, "    { float4 _v = (float4)(max((");
-                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x0B:
                 out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_bytes(&b, A, Alen); out_lit(&b, ")<("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, ")<("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x0C:
                 out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_bytes(&b, A, Alen); out_lit(&b, ")>=("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, ")>=("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x0E:
                 out_lit(&b, "    { float4 _v = (float4)(frac(");
-                out_bytes(&b, A, Alen); out_ch(&b, ')');
+                out_expr(&b, A, Alen); out_ch(&b, ')');
                 break;
             case 0x0F:
                 out_lit(&b, "    { float4 _v = (float4)(floor(");
-                out_bytes(&b, A, Alen); out_ch(&b, ')');
+                out_expr(&b, A, Alen); out_ch(&b, ')');
                 break;
             case 0x10:
                 out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_bytes(&b, A, Alen); out_lit(&b, ")==("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, ")==("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x11:
                 out_lit(&b, "    { float4 _v = (float4)((float4)0");
                 break;
             case 0x12:
                 out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_bytes(&b, A, Alen); out_lit(&b, ")>("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, ")>("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x13:
                 out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_bytes(&b, A, Alen); out_lit(&b, ")<=("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, ")<=("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x14:
                 out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_bytes(&b, A, Alen); out_lit(&b, ")!=("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                out_expr(&b, A, Alen); out_lit(&b, ")!=("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x15:
                 out_lit(&b, "    { float4 _v = (float4)(float4(1,1,1,1)");
                 break;
             case 0x16:
                 out_lit(&b, "    { float4 _v = (float4)(sign(");
-                out_bytes(&b, A, Alen); out_ch(&b, ')');
+                out_expr(&b, A, Alen); out_ch(&b, ')');
                 break;
             case 0x19: {
                 const u32 tex_unit = (d2 >> 8) & 3u;
@@ -961,7 +1050,7 @@ vp_scan_done: ;
                     out_lit(&b, ".SampleLevel(rsx_vsamp");
                     out_ch(&b, (char)('0' + tex_unit));
                     out_lit(&b, ", (");
-                    out_bytes(&b, A, Alen);
+                    out_expr(&b, A, Alen);
                     out_lit(&b, ").xy, 0.0)");
                 } else {
                     out_lit(&b, "float4(0,0,0,0)");
@@ -970,7 +1059,7 @@ vp_scan_done: ;
             }
             case 0x0D: /* ARL: address register load, rounds down */
                 out_lit(&b, "    { int4 _a = (int4)floor(");
-                out_bytes(&b, A, Alen);
+                out_expr(&b, A, Alen);
                 out_lit(&b, "); a");
                 out_ch(&b, (char)('0' + (addr_sel & 1u)));
                 out_ch(&b, '.');
@@ -987,9 +1076,7 @@ vp_scan_done: ;
             }
 
             if (handled) {
-                out_lit(&b, ");");
-                if (saturate) out_lit(&b, " _v = saturate(_v);");
-                out_ch(&b, '\n');
+                vp_close_alu(&b, saturate);
                 if (vec_result && dst_out != 0x1F)
                     emit_store_cc_fast(&b, "o", 1u, dst_out & 15u, vmask_str, vmask_len, &cc);
                 if (dst_tmp != 0x3F)
@@ -1017,44 +1104,44 @@ vp_scan_done: ;
             switch (sca_op) {
             case 0x01:
                 out_lit(&b, "    { float4 _v = (float4)(");
-                out_bytes(&b, C, Clen);
+                out_expr(&b, C, Clen);
                 break;
             case 0x02:
                 out_lit(&b, "    { float4 _v = (float4)((1.0/(");
-                out_bytes(&b, C, Clen); out_lit(&b, ").x)");
+                out_expr(&b, C, Clen); out_lit(&b, ").x)");
                 break;
             case 0x03:
                 out_lit(&b, "    { float4 _v = (float4)(clamp(1.0/(");
-                out_bytes(&b, C, Clen); out_lit(&b, ").x, 5.42101e-20, 1.884467e19)");
+                out_expr(&b, C, Clen); out_lit(&b, ").x, 5.42101e-20, 1.884467e19)");
                 break;
             case 0x04:
                 out_lit(&b, "    { float4 _v = (float4)(rsqrt(max(abs((");
-                out_bytes(&b, C, Clen); out_lit(&b, ").x), 1e-10))");
+                out_expr(&b, C, Clen); out_lit(&b, ").x), 1e-10))");
                 break;
             case 0x05:
             case 0x0E:
                 out_lit(&b, "    { float4 _v = (float4)(exp2((");
-                out_bytes(&b, C, Clen); out_lit(&b, ").x)");
+                out_expr(&b, C, Clen); out_lit(&b, ").x)");
                 break;
             case 0x06:
             case 0x0D:
                 out_lit(&b, "    { float4 _v = (float4)(log2(max(abs((");
-                out_bytes(&b, C, Clen); out_lit(&b, ").x), 1e-10))");
+                out_expr(&b, C, Clen); out_lit(&b, ").x), 1e-10))");
                 break;
             case 0x0F:
                 out_lit(&b, "    { float4 _v = (float4)(sin((");
-                out_bytes(&b, C, Clen); out_lit(&b, ").x)");
+                out_expr(&b, C, Clen); out_lit(&b, ").x)");
                 break;
             case 0x10:
                 out_lit(&b, "    { float4 _v = (float4)(cos((");
-                out_bytes(&b, C, Clen); out_lit(&b, ").x)");
+                out_expr(&b, C, Clen); out_lit(&b, ").x)");
                 break;
             case 0x07: /* LIT: (1, max(s.x,0), s.x>0 ? 2^(s.w*log2(max(s.y,eps))) : 0, 1) */
                 out_lit(&b, "    { float4 _v = (float4)(float4(1.0, max((");
-                out_bytes(&b, C, Clen); out_lit(&b, ").x, 0.0), ((");
-                out_bytes(&b, C, Clen); out_lit(&b, ").x > 0.0) ? exp2(clamp((");
-                out_bytes(&b, C, Clen); out_lit(&b, ").w, -127.996, 127.996) * log2(max((");
-                out_bytes(&b, C, Clen); out_lit(&b, ").y, 1e-10))) : 0.0, 1.0)");
+                out_expr(&b, C, Clen); out_lit(&b, ").x, 0.0), ((");
+                out_expr(&b, C, Clen); out_lit(&b, ").x > 0.0) ? exp2(clamp((");
+                out_expr(&b, C, Clen); out_lit(&b, ").w, -127.996, 127.996) * log2(max((");
+                out_expr(&b, C, Clen); out_lit(&b, ").y, 1e-10))) : 0.0, 1.0)");
                 break;
             default:
                 out_lit(&b, "    /* TODO: VP flow-control op skipped */\n");
@@ -1062,9 +1149,7 @@ vp_scan_done: ;
                 break;
             }
             if (sca_handled) {
-                out_lit(&b, ");");
-                if (saturate) out_lit(&b, " _v = saturate(_v);");
-                out_ch(&b, '\n');
+                vp_close_alu(&b, saturate);
                 /* SCA writes the output register when the VEC unit does not
                  * own it; otherwise it targets its own temp. */
                 if (!vec_result && dst_out != 0x1F)

@@ -107,7 +107,7 @@ pub fn is_npd_file(host_path: str) -> bool needs { std.sys.Fs } {
     let .Ok(fd) = (try std.sys.Fs.open(host_path, .Read)) else { return false }
     let buf = std.bytes.Bytes.with_capacity(4u64)
     let got = (try std.sys.Fs.read_at(fd, 0u64, 4u64, mut buf)).ok() ?? 0u64
-    let _ = try std.sys.Fs.close(move fd)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
     got == 4u64 && is_npd_bytes(buf.view_of())
 }
 
@@ -119,17 +119,15 @@ pub fn parse_npd_header(data: [u8]) -> NpdHeader fails { EdatError } {
         fail .BadMagic
     }
     let content_id: [u8; 48] = [0u8; 48]
-    for i in 0u64..48u64 {
-        content_id[i] = data[0x10u64 + i]
+    let ci: u64 = 0u64
+    while ci < 48u64 {
+        let cv = std.simd.u8x16.load_slice(data, 0x10u64 + ci)
+        std.simd.u8x16.store_slice(cv, mut content_id, ci)
+        ci = ci + 16u64
     }
-    let digest: [u8; 16] = [0u8; 16]
-    let title_hash: [u8; 16] = [0u8; 16]
-    let dev_hash: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        digest[i] = data[0x40u64 + i]
-        title_hash[i] = data[0x50u64 + i]
-        dev_hash[i] = data[0x60u64 + i]
-    }
+    let digest: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(data, 0x40u64))
+    let title_hash: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(data, 0x50u64))
+    let dev_hash: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(data, 0x60u64))
     NpdHeader {
         version: ps3_core.read_be_u32(data, 0x04u64),
         license: ps3_core.read_be_u32(data, 0x08u64),
@@ -246,13 +244,14 @@ priv fn derive_block_keys(
 
 @overflow(wrap)
 priv fn edat_hash_alg(flags: u32) -> i32 {
-    if (flags & EDAT_FLAG_0x10) == 0u32 {
+    let alg = if (flags & EDAT_FLAG_0x10) == 0u32 {
         2i32 // AES-CMAC (16-byte key)
     } else if (flags & EDAT_FLAG_0x20) == 0u32 {
         4i32 // HMAC-SHA1 (16-byte key)
     } else {
         1i32 // HMAC-SHA1 (20-byte key, last 4 bytes zero)
     }
+    alg.wrapping_add(0i32)
 }
 
 @overflow(wrap)
@@ -299,7 +298,7 @@ pub fn decrypt_sdata_bytes(data: [u8]) -> Vec<u8> fails { EdatError } {
     let rk_file = aes128_expand_key(crypt_key)
     let bsz = hdr.block_size.to_u64()
     let total_blocks = (hdr.file_size + bsz - 1u64) / bsz
-    let out = Vec.with_capacity<u8>(hdr.file_size)
+    let out = std.bytes.Bytes.with_capacity(hdr.file_size)
     let zero_iv: [u8; 16] = [0u8; 16]
     let iv: [u8; 16] = if hdr.version <= 1u32 { zero_iv } else { hdr.digest }
 
@@ -320,12 +319,9 @@ pub fn decrypt_sdata_bytes(data: [u8]) -> Vec<u8> fails { EdatError } {
         }
         let (ckey, _hkey) = derive_block_keys(rk_file, hdr.version, hdr.flags, hdr.dev_hash, bn.to_u32())
         let dec = aes128_cbc_decrypt(ckey, iv, data[off..off + padlen])
-        let dv = dec.view_of()
-        for i in 0u64..len {
-            out.push(dv[i])
-        }
+        out.push_bytes(dec.view_of()[0u64..len])
     }
-    out
+    out.into_vec()
 }
 
 // Full EDAT/SDATA decryptor with per-block hash verification (faithful port of edat.c)
@@ -374,7 +370,7 @@ pub fn decrypt_edat_bytes(data: [u8], rif_key: Option<[u8; 16]>) -> Vec<u8> fail
     let rk_file = aes128_expand_key(key)
     let zero_iv: [u8; 16] = [0u8; 16]
     let iv: [u8; 16] = if hdr.version <= 1u32 { zero_iv } else { hdr.digest }
-    let out = Vec.with_capacity<u8>(hdr.file_size)
+    let out = std.bytes.Bytes.with_capacity(hdr.file_size)
 
     for b in 0u64..total_blocks {
         let meta_off = if meta_leads {
@@ -420,12 +416,9 @@ pub fn decrypt_edat_bytes(data: [u8], rif_key: Option<[u8; 16]>) -> Vec<u8> fail
         }
 
         let dec = aes128_cbc_decrypt(ckey, iv, enc_view)
-        let dv = dec.view_of()
-        for i in 0u64..len {
-            out.push(dv[i])
-        }
+        out.push_bytes(dec.view_of()[0u64..len])
     }
-    out
+    out.into_vec()
 }
 
 // Helper to build a valid encrypted NPD/EDAT/SDAT container in pure Blood

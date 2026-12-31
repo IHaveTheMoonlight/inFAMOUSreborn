@@ -50,6 +50,7 @@ pub struct GifImage {
     pub pixels: Vec<u8> // RGBA8888
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn gif_decode_info(data: [u8]) -> Result<GifHeader, i32> {
     if data.len() < 13u64 {
@@ -81,6 +82,7 @@ pub fn gif_decode_info(data: [u8]) -> Result<GifHeader, i32> {
     })
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn gif_skip_subblocks(data: [u8], start: u64) -> u64 {
     let pos = start
@@ -243,9 +245,7 @@ pub fn gif_decode(data: [u8]) -> Result<GifImage, i32> {
         if pos + gct_bytes > data.len() {
             return .Err(CELL_GIFDEC_ERROR_STREAM_FORMAT)
         }
-        for i in 0u64..gct_bytes {
-            gct.push(data[pos + i])
-        }
+        gct.push_bytes(data[pos..pos + gct_bytes])
         pos = pos + gct_bytes
     }
 
@@ -317,9 +317,7 @@ pub fn gif_decode(data: [u8]) -> Result<GifImage, i32> {
                 if pos + lct_bytes > data.len() {
                     return .Err(CELL_GIFDEC_ERROR_STREAM_FORMAT)
                 }
-                for j in 0u64..lct_bytes {
-                    lct.push(data[pos + j])
-                }
+                lct.push_bytes(data[pos..pos + lct_bytes])
                 pos = pos + lct_bytes
             }
             if pos >= data.len() {
@@ -573,11 +571,9 @@ priv fn gifdec_ensure_loaded(mut st: GifDecState, si: u64, vm: ps3_vm.GuestVm) -
         let avail = bytes.len() - off
         let req = st.subs[si].file_size.to_u64()
         let take = if req > 0u64 && req < avail { req } else { avail }
-        let out = Vec.with_capacity<u8>(take)
-        for i in 0u64..take {
-            out.push(bytes[off + i])
-        }
-        st.subs[si].src_data = move out
+        let out = std.bytes.Bytes.with_capacity(take)
+        out.push_bytes(bytes[off..off + take])
+        st.subs[si].src_data = out.into_vec()
         return true
     }
     false
@@ -676,17 +672,8 @@ pub fn cell_gif_dec_decode_data(
     let pixels = img.pixels.clone()
     if st.subs[si].output_color_space == CELL_GIFDEC_ARGB {
         let count = pixels.len() / 4u64
-        for i in 0u64..count {
-            let b = i * 4u64
-            let r = pixels[b]
-            let g = pixels[b + 1u64]
-            let bl = pixels[b + 2u64]
-            let a = pixels[b + 3u64]
-            pixels[b] = a
-            pixels[b + 1u64] = r
-            pixels[b + 2u64] = g
-            pixels[b + 3u64] = bl
-        }
+        let pm = pixels.items.slice_mut(0u64, count * 4u64)
+        codec_swap_rgba_to_argb(mut pm)
     }
     vm.write_bytes(data_addr, pixels.view_of())
     vm.write_u32(data_info_addr + 0u32, 0u32)

@@ -127,6 +127,7 @@ pub struct JpgImage {
     pub pixels: Vec<u8>
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn jpg_decode_info(data: [u8]) -> Result<JpgHeader, i32> {
     if data.len() < 4u64 || data[0] != 0xFFu8 || data[1] != 0xD8u8 {
@@ -434,6 +435,7 @@ priv fn JpgHuffTable.build(mut t: JpgHuffTable) {
     t.valid = true
 }
 
+@derive(Copy)
 struct JpgBitReader {
     pub pos: u64
     pub bit_buf: u64
@@ -1518,11 +1520,9 @@ priv fn jpgdec_ensure_loaded(mut st: JpgDecState, si: u64, vm: ps3_vm.GuestVm) -
         let avail = bytes.len() - off
         let req = st.subs[si].file_size.to_u64()
         let take = if req > 0u64 && req < avail { req } else { avail }
-        let out = Vec.with_capacity<u8>(take)
-        for i in 0u64..take {
-            out.push(bytes[off + i])
-        }
-        st.subs[si].src_data = move out
+        let out = std.bytes.Bytes.with_capacity(take)
+        out.push_bytes(bytes[off..off + take])
+        st.subs[si].src_data = out.into_vec()
         return true
     }
     false
@@ -1638,17 +1638,8 @@ pub fn cell_jpg_dec_decode_data(
     let pixels = img.pixels.clone()
     if out_cs == CELL_JPGDEC_ARGB && desired == 4u32 {
         let count = pixels.len() / 4u64
-        for i in 0u64..count {
-            let b = i * 4u64
-            let r = pixels[b]
-            let g = pixels[b + 1u64]
-            let bl = pixels[b + 2u64]
-            let a = pixels[b + 3u64]
-            pixels[b] = a
-            pixels[b + 1u64] = r
-            pixels[b + 2u64] = g
-            pixels[b + 3u64] = bl
-        }
+        let pm = pixels.items.slice_mut(0u64, count * 4u64)
+        codec_swap_rgba_to_argb(mut pm)
     }
     // Simple nearest-neighbor downscale if requested
     let ds = st.subs[si].down_scale

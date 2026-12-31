@@ -11,6 +11,7 @@ pub const PSARC_HEADER_SIZE: u64 = 32u64
 pub const PSARC_DEFAULT_BLOCK_SIZE: u32 = 65536u32
 pub const PSARC_DEFAULT_ENTRY_SIZE: u32 = 30u32
 
+@derive(Copy)
 pub struct PsarcHeader {
     pub magic: u32
     pub version: u32
@@ -30,6 +31,7 @@ pub fn PsarcHeader.version_minor(h: PsarcHeader) -> u16 {
     (h.version & 0xFFFFu32).to_u16()
 }
 
+@derive(Copy)
 pub struct PsarcEntry {
     pub md5: [u8; 16]
     pub start_block_idx: u32
@@ -172,14 +174,17 @@ priv fn is_zlib_header_strict(b: [u8]) -> bool {
     cmf == 0xDAu8 || cmf == 0x9Cu8
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn md5_cmp_16(a: [u8; 16], b: [u8; 16]) -> i32 {
-    for i in 0u64..16u64 {
-        let ai = a[i]
-        let bi = b[i]
-        if ai < bi { return -1i32 }
-        if ai > bi { return 1i32 }
-    }
+    let a_lo = std.bytes.load_u64_be(a, 0u64)
+    let b_lo = std.bytes.load_u64_be(b, 0u64)
+    if a_lo < b_lo { return -1i32 }
+    if a_lo > b_lo { return 1i32 }
+    let a_hi = std.bytes.load_u64_be(a, 8u64)
+    let b_hi = std.bytes.load_u64_be(b, 8u64)
+    if a_hi < b_hi { return -1i32 }
+    if a_hi > b_hi { return 1i32 }
     0i32
 }
 
@@ -264,12 +269,9 @@ pub fn PsarcArchive.parse(raw: [u8]) -> PsarcArchive fails { PsarcError } {
     let entries = Vec.with_capacity<PsarcEntry>(ent_cnt_u64)
     for i in 0u64..ent_cnt_u64 {
         let base = PSARC_HEADER_SIZE + i * ent_sz_u64
-        let md5: [u8; 16] = [
-            raw[base], raw[base + 1u64], raw[base + 2u64], raw[base + 3u64],
-            raw[base + 4u64], raw[base + 5u64], raw[base + 6u64], raw[base + 7u64],
-            raw[base + 8u64], raw[base + 9u64], raw[base + 10u64], raw[base + 11u64],
-            raw[base + 12u64], raw[base + 13u64], raw[base + 14u64], raw[base + 15u64],
-        ]
+        let md5: [u8; 16] = [0u8; 16]
+        let md5_v = std.simd.u8x16.load_slice(raw, base)
+        std.simd.u8x16.store_slice(md5_v, mut md5, 0u64)
         let start_block_idx = ps3_core.read_be_u32(raw, base + 16u64)
         let uncompressed_size = read_be_u40(raw, base + 20u64)
         let offset = read_be_u40(raw, base + 25u64)
@@ -408,6 +410,8 @@ pub fn PsarcArchive.entry_name(ar: PsarcArchive, index: u64) -> str {
     }
 }
 
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn PsarcArchive.find_entry(ar: PsarcArchive, name: str) -> Option<u64> {
     let limit = if ar.names.len() < ar.entries.len() { ar.names.len() } else { ar.entries.len() }
     let nraw: [u8] = name
@@ -417,14 +421,7 @@ pub fn PsarcArchive.find_entry(ar: PsarcArchive, name: str) -> Option<u64> {
         if cur.len() != nlen {
             continue
         }
-        let matched = true
-        for k in 0u64..nlen {
-            if ascii_lower_byte(cur[k]) != ascii_lower_byte(nraw[k]) {
-                matched = false
-                break
-            }
-        }
-        if matched {
+        if slice_eq_ci(cur, nraw) {
             return .Some(i)
         }
     }
@@ -432,6 +429,8 @@ pub fn PsarcArchive.find_entry(ar: PsarcArchive, name: str) -> Option<u64> {
 }
 
 // Check if TOC entries[1..] are sorted in ascending MD5 order (standard PS3 PSARC invariant).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn PsarcArchive.is_md5_sorted(ar: PsarcArchive) -> bool {
     let n = ar.entries.len()
     if n <= 2u64 {
@@ -446,6 +445,7 @@ pub fn PsarcArchive.is_md5_sorted(ar: PsarcArchive) -> bool {
 }
 
 // O(log N) binary search for MD5 digest in a sorted PSARC TOC (entries[1..]).
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn PsarcArchive.find_by_md5_binary(ar: PsarcArchive, digest: [u8; 16]) -> Option<u64> {
     let n = ar.entries.len()
@@ -468,6 +468,8 @@ pub fn PsarcArchive.find_by_md5_binary(ar: PsarcArchive, digest: [u8; 16]) -> Op
     .None
 }
 
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn PsarcArchive.find_by_md5(ar: PsarcArchive, digest: [u8; 16]) -> Option<u64> {
     let n = ar.entries.len()
     if n <= 1u64 {
@@ -504,13 +506,13 @@ priv fn sanitize_extract_name(name: str) -> str {
     while start < n && (raw[start] == 47u8 || raw[start] == 92u8) {
         start = start + 1u64
     }
-    let has_sep = false
-    for i in start..n {
+    let has_sep = for i in start..n {
         let ch = raw[i]
         if ch == 47u8 || ch == 92u8 {
-            has_sep = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if start == 0u64 && !has_sep {
         return name.clone()

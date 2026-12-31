@@ -177,44 +177,39 @@ pub fn aes128_decrypt_block(rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
 pub fn aes128_cbc_encrypt(key: [u8; 16], iv: [u8; 16], data: [u8]) -> Vec<u8> {
     let rk = aes128_expand_key(key)
     let blocks = data.len() / 16u64
-    let out = Vec.with_capacity<u8>(blocks * 16u64)
+    let out = std.bytes.Bytes.with_capacity(blocks * 16u64)
     let prev = iv
     for b in 0u64..blocks {
         let base = b * 16u64
-        let blk: [u8; 16] = [0u8; 16]
-        for i in 0u64..16u64 {
-            blk[i] = data[base + i] ^ prev[i]
-        }
+        let dv = std.simd.u8x16.load_slice(data, base)
+        let pv = std.simd.u8x16.load_slice(prev, 0u64)
+        let blk: [u8; 16] = std.simd.u8x16.to_array(dv ^ pv)
         let enc = aes128_encrypt_block(rk, blk)
-        for i in 0u64..16u64 {
-            out.push(enc[i])
-        }
+        out.push_bytes(enc)
         prev = enc
     }
-    out
+    out.into_vec()
 }
 
 @overflow(wrap)
 pub fn aes128_cbc_decrypt(key: [u8; 16], iv: [u8; 16], data: [u8]) -> Vec<u8> {
     let rk = aes128_expand_key(key)
     let blocks = data.len() / 16u64
-    let out = Vec.with_capacity<u8>(blocks * 16u64)
+    let out = std.bytes.Bytes.with_capacity(blocks * 16u64)
     let prev = iv
     for b in 0u64..blocks {
         let base = b * 16u64
-        let cur: [u8; 16] = [0u8; 16]
-        for i in 0u64..16u64 {
-            cur[i] = data[base + i]
-        }
+        let cur: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(data, base))
         let dec = aes128_decrypt_block(rk, cur)
-        for i in 0u64..16u64 {
-            out.push(dec[i] ^ prev[i])
-        }
+        let dv = std.simd.u8x16.load_slice(dec, 0u64)
+        let pv = std.simd.u8x16.load_slice(prev, 0u64)
+        out.push_bytes(std.simd.u8x16.to_array(dv ^ pv))
         prev = cur
     }
-    out
+    out.into_vec()
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn aes_ctr_inc(mut ctr: [u8; 16]) {
     let i: u64 = 15u64
@@ -233,20 +228,31 @@ priv fn aes_ctr_inc(mut ctr: [u8; 16]) {
 pub fn aes128_ctr_apply(key: [u8; 16], nonce_counter: [u8; 16], data: [u8]) -> Vec<u8> {
     let rk = aes128_expand_key(key)
     let ctr = nonce_counter
-    let out = Vec.with_capacity<u8>(data.len())
+    let out = std.bytes.Bytes.with_capacity(data.len())
     let ks: [u8; 16] = [0u8; 16]
-    for i in 0u64..data.len() {
-        let lane = i & 15u64
-        if lane == 0u64 {
-            ks = aes128_encrypt_block(rk, ctr)
-            aes_ctr_inc(mut ctr)
-        }
-        out.push(data[i] ^ ks[lane])
+    let i: u64 = 0u64
+    while i + 16u64 <= data.len() {
+        ks = aes128_encrypt_block(rk, ctr)
+        aes_ctr_inc(mut ctr)
+        let dv = std.simd.u8x16.load_slice(data, i)
+        let kv = std.simd.u8x16.load_slice(ks, 0u64)
+        out.push_bytes(std.simd.u8x16.to_array(dv ^ kv))
+        i = i + 16u64
     }
-    out
+    if i < data.len() {
+        ks = aes128_encrypt_block(rk, ctr)
+        aes_ctr_inc(mut ctr)
+        while i < data.len() {
+            let lane = i & 15u64
+            out.push_byte(data[i] ^ ks[lane])
+            i = i + 1u64
+        }
+    }
+    out.into_vec()
 }
 
 // AES-CMAC (RFC 4493)
+@inline(always)
 @overflow(wrap)
 priv fn cmac_shift_left(input: [u8; 16]) -> [u8; 16] {
     let out: [u8; 16] = [0u8; 16]

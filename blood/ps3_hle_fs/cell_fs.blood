@@ -25,6 +25,7 @@ priv struct FsDirSlot {
     pub cursor: u64 = 0u64
 }
 
+@derive(Copy, Eq)
 pub struct AioCompletion {
     pub id: i32
     pub aio: CellFsAio
@@ -90,6 +91,7 @@ pub fn CellFsRuntime.new(root_path: str) -> CellFsRuntime {
     }
 }
 
+@inline(always)
 priv fn io_err_to_cell(err: std.sys.IoError) -> i32 {
     match err.kind {
         .NotFound => ps3_core.CELL_ENOENT,
@@ -150,10 +152,14 @@ priv fn CellFsRuntime.alloc_dir(mut rt: CellFsRuntime) -> i32 {
     -1i32
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn valid_fd(rt: CellFsRuntime, fd: i32) -> bool {
     fd >= 0i32 && fd < CELL_FS_MAX_OPEN_FILES && rt.files[fd.to_u64()].in_use
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn valid_dir(rt: CellFsRuntime, dfd: i32) -> bool {
     dfd >= 0i32 && dfd < CELL_FS_MAX_OPEN_DIRS && rt.dirs[dfd.to_u64()].in_use
 }
@@ -161,7 +167,7 @@ priv fn valid_dir(rt: CellFsRuntime, dfd: i32) -> bool {
 priv fn ensure_parent_dirs_host(host_path: str) needs { std.sys.Fs } {
     let parent = parent_dir_of(host_path)
     if parent.len() > 0u64 && parent != "." && parent != "/" {
-        let _ = try std.sys.Fs.make_dir_all(parent)
+        let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
     }
 }
 
@@ -270,14 +276,14 @@ pub fn CellFsRuntime.open(mut rt: CellFsRuntime, ps3_path: str, flags: i32, rif_
         }
         .Ok(fd_handle) => {
             if want_trunc && !want_creat {
-                let _ = try std.sys.Fs.truncate(fd_handle, 0u64)
+                let _ = (try std.sys.Fs.truncate(fd_handle, 0u64)).ok()
             }
             let init_pos: u64 = if (flags & CELL_FS_O_APPEND) != 0i32 {
                 (try std.sys.Fs.size(fd_handle)).ok() ?? 0u64
             } else {
                 0u64
             }
-            let _ = try std.sys.Fs.close(move fd_handle)
+            let _ = (try std.sys.Fs.close(move fd_handle)).ok()
 
             let slot_id = rt.alloc_fd()
             if slot_id < 0i32 {
@@ -400,7 +406,7 @@ pub fn CellFsRuntime.read_at_offset(rt: CellFsRuntime, fd: i32, offset: u64, nby
     }
     let buf = std.bytes.Bytes.with_capacity(nbytes)
     let res = try std.sys.Fs.read_at(fd_handle, offset, nbytes, mut buf)
-    let _ = try std.sys.Fs.close(move fd_handle)
+    let _ = (try std.sys.Fs.close(move fd_handle)).ok()
     match res {
         .Err(e) => (io_err_to_cell(e), []),
         .Ok(_) => (ps3_core.CELL_OK, buf.into_vec()),
@@ -421,8 +427,8 @@ pub fn CellFsRuntime.write_at_offset(mut rt: CellFsRuntime, fd: i32, offset: u64
         while rt.files[idx].mem_data.len() < need_len {
             rt.files[idx].mem_data.push(0u8)
         }
-        for i in 0u64..data.len() {
-            rt.files[idx].mem_data[offset + i] = data[i]
+        if data.len() > 0u64 {
+            std.buf.copy_from_slice(mut rt.files[idx].mem_data.items, offset, data, 0u64, data.len())
         }
         if rt.files[idx].mem_dirty_overlay {
             rt.vfs.overlay_put(rt.files[idx].ps3_path, rt.files[idx].mem_data.view_of())
@@ -433,7 +439,7 @@ pub fn CellFsRuntime.write_at_offset(mut rt: CellFsRuntime, fd: i32, offset: u64
         return (ps3_core.CELL_EIO, 0u64)
     }
     let res = try std.sys.Fs.write_at(fd_handle, offset, data)
-    let _ = try std.sys.Fs.close(move fd_handle)
+    let _ = (try std.sys.Fs.close(move fd_handle)).ok()
     match res {
         .Err(e) => (io_err_to_cell(e), 0u64),
         .Ok(n) => (ps3_core.CELL_OK, n),
@@ -529,11 +535,13 @@ pub fn CellFsRuntime.truncate(mut rt: CellFsRuntime, ps3_path: str, size: u64) -
     if rt.vfs.overlay_exists(ps3_path) {
         let buf = rt.vfs.overlay_get(ps3_path) ?? []
         if size < buf.len() {
-            let trimmed = Vec.with_capacity<u8>(size)
-            for i in 0u64..size { trimmed.push(buf[i]) }
-            buf = trimmed
-        } else {
-            while buf.len() < size { buf.push(0u8) }
+            let trimmed = std.bytes.Bytes.with_capacity(size)
+            trimmed.push_bytes(buf.view_of()[0u64..size])
+            buf = trimmed.into_vec()
+        } else if buf.len() < size {
+            let grown = std.bytes.Bytes.zeroed(size)
+            grown.copy_from_slice(0u64, buf.view_of(), 0u64, buf.len())
+            buf = grown.into_vec()
         }
         rt.vfs.overlay_put(ps3_path, buf.view_of())
         return ps3_core.CELL_OK
@@ -545,7 +553,7 @@ pub fn CellFsRuntime.truncate(mut rt: CellFsRuntime, ps3_path: str, size: u64) -
         return ps3_core.CELL_ENOENT
     }
     let tr = try std.sys.Fs.truncate(fd_handle, size)
-    let _ = try std.sys.Fs.close(move fd_handle)
+    let _ = (try std.sys.Fs.close(move fd_handle)).ok()
     match tr {
         .Ok(_) => ps3_core.CELL_OK,
         .Err(e) => io_err_to_cell(e),
@@ -559,13 +567,14 @@ pub fn CellFsRuntime.ftruncate(mut rt: CellFsRuntime, fd: i32, size: u64) -> i32
     let idx = fd.to_u64()
     if rt.files[idx].is_mem {
         if size < rt.files[idx].mem_data.len() {
-            let trimmed = Vec.with_capacity<u8>(size)
-            for i in 0u64..size { trimmed.push(rt.files[idx].mem_data[i]) }
-            rt.files[idx].mem_data = trimmed
-        } else {
-            while rt.files[idx].mem_data.len() < size {
-                rt.files[idx].mem_data.push(0u8)
-            }
+            let trimmed = std.bytes.Bytes.with_capacity(size)
+            trimmed.push_bytes(rt.files[idx].mem_data.view_of()[0u64..size])
+            rt.files[idx].mem_data = trimmed.into_vec()
+        } else if rt.files[idx].mem_data.len() < size {
+            let grown = std.bytes.Bytes.zeroed(size)
+            let old_len = rt.files[idx].mem_data.len()
+            grown.copy_from_slice(0u64, rt.files[idx].mem_data.view_of(), 0u64, old_len)
+            rt.files[idx].mem_data = grown.into_vec()
         }
         if rt.files[idx].mem_dirty_overlay {
             rt.vfs.overlay_put(rt.files[idx].ps3_path, rt.files[idx].mem_data.view_of())
@@ -576,7 +585,7 @@ pub fn CellFsRuntime.ftruncate(mut rt: CellFsRuntime, fd: i32, size: u64) -> i32
         return ps3_core.CELL_EIO
     }
     let tr = try std.sys.Fs.truncate(fd_handle, size)
-    let _ = try std.sys.Fs.close(move fd_handle)
+    let _ = (try std.sys.Fs.close(move fd_handle)).ok()
     match tr {
         .Ok(_) => ps3_core.CELL_OK,
         .Err(e) => io_err_to_cell(e),
@@ -594,8 +603,8 @@ pub fn CellFsRuntime.fsync(rt: CellFsRuntime, fd: i32) -> i32 needs { std.sys.Fs
     let .Ok(fd_handle) = (try std.sys.Fs.open(rt.files[idx].host_path, .ReadWrite)) else {
         return ps3_core.CELL_OK
     }
-    let _ = try std.sys.Fs.sync(fd_handle, .Ordered)
-    let _ = try std.sys.Fs.close(move fd_handle)
+    let _ = (try std.sys.Fs.sync(fd_handle, .Ordered)).ok()
+    let _ = (try std.sys.Fs.close(move fd_handle)).ok()
     ps3_core.CELL_OK
 }
 
@@ -1102,7 +1111,7 @@ pub fn CellFsRuntime.cellFsAioRead(
         error: rc,
         nbytes: data.len(),
     }
-    rt.aio_completions.push(comp.clone())
+    rt.aio_completions.push(comp)
     (ps3_core.CELL_OK, comp)
 }
 
@@ -1130,7 +1139,7 @@ pub fn CellFsRuntime.cellFsAioWrite(
         error: rc,
         nbytes: nwritten,
     }
-    rt.aio_completions.push(comp.clone())
+    rt.aio_completions.push(comp)
     (ps3_core.CELL_OK, comp)
 }
 

@@ -53,7 +53,7 @@ pub fn at3p_subformat_guid() -> [u8; 16] {
 // RIFF / WAVE / AT3 / AT3+ Header Parser
 // ============================================================================
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct AtracTrackInfo {
     pub codec_id: u32 = 0u32          // ATRAC_CODEC_AT3 or ATRAC_CODEC_AT3P
     pub channels: u32 = 0u32
@@ -75,6 +75,8 @@ pub struct AtracTrackInfo {
     pub joint_stereo: bool = false
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn fourcc_eq(b: [u8], at: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
     b[at] == c0 && b[at + 1u64] == c1 && b[at + 2u64] == c2 && b[at + 3u64] == c3
 }
@@ -114,10 +116,10 @@ pub fn atrac_parse_riff(f: [u8]) -> Result<AtracTrackInfo, i32> {
                 if cs < 40u64 {
                     return .Err(CELL_ATRAC_ERROR_UNKNOWN_FORMAT)
                 }
-                for g in 0u64..16u64 {
-                    if f[payload + 24u64 + g] != guid[g] {
-                        return .Err(CELL_ATRAC_ERROR_UNKNOWN_FORMAT)
-                    }
+                let gv = std.simd.u8x16.load_slice(f, payload + 24u64)
+                let gwant = std.simd.u8x16.load_slice(guid, 0u64)
+                if !std.simd.boolx16.all(gv == gwant) {
+                    return .Err(CELL_ATRAC_ERROR_UNKNOWN_FORMAT)
                 }
                 info.codec_id = ATRAC_CODEC_AT3P
                 info.samples_per_frame = AT3P_SAMPLES_PER_FRAME
@@ -189,6 +191,7 @@ pub fn atrac_parse_riff(f: [u8]) -> Result<AtracTrackInfo, i32> {
 // Pure-Blood Bitstream Reader & ATRAC DSP Core (Scale Factors, QMF, IMDCT, GC)
 // ============================================================================
 
+@derive(Copy)
 pub struct AtracBitReader {
     pub bit_pos: u64
     pub total_bits: u64
@@ -198,6 +201,7 @@ pub fn AtracBitReader.new(byte_len: u64) -> AtracBitReader {
     AtracBitReader { bit_pos: 0u64, total_bits: byte_len * 8u64 }
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn AtracBitReader.read_bits(mut br: AtracBitReader, buf: [u8], n: u32) -> u32 {
     if n == 0u32 { return 0u32 }
@@ -218,6 +222,8 @@ pub fn AtracBitReader.bits_left(br: AtracBitReader) -> u64 {
 }
 
 // Scale factor table matching ff_atrac_generate_tables: 2^((i - 15) / 3)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn atrac_sf_table() -> [f32; 64] {
     let tab: [f32; 64] = [0.0f32; 64]
     for i in 0u64..64u64 {
@@ -227,6 +233,8 @@ pub fn atrac_sf_table() -> [f32; 64] {
 }
 
 // 48-tap symmetric QMF prototype window (from ATRAC3/ATRAC3+ synthesis filterbank)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn atrac_qmf_window() -> [f32; 48] {
     let half: [f32; 24] = [
        -0.00001461907f32, -0.00009205479f32, -0.000056157569f32, 0.00030117269f32,
@@ -255,7 +263,7 @@ priv fn atrac_iqmf_run(
     mut delay_buf: [f32],
     qmf_win: [f32; 48],
 ) {
-    // Hoist the 48-tap symmetric window into 6 AVX2 f32x8 vectors once per block.
+    // Hoist the 48-tap symmetric window into 6 portable f32x8 vectors once per block.
     // Note: each pair (even, odd) sums 24 taps cleanly using 3x f32x8 FMAs.
     let qw = qmf_win[0u64..48u64]
     let w0 = std.simd.f32x8.load_slice(qw, 0u64)
@@ -297,11 +305,25 @@ pub fn atrac_iqmf(
     // remove the per-block heap allocation from the synthesis filterbank.
     if n_in <= 128u64 {
         let temp: [f32; 302] = [0.0f32; 302]
-        for i in 0u64..46u64 {
-            temp[i] = delay_buf[i]
-        }
+        let _ = std.slice.copy_from(mut temp[0u64..46u64], delay_buf[0u64..46u64])
         let ti: u64 = 46u64
         let i: u64 = 0u64
+        while i + 4u64 <= n_in {
+            let lo = std.simd.f32x4.load_slice(inlo, i)
+            let hi = std.simd.f32x4.load_slice(inhi, i)
+            let sa = std.simd.f32x4.to_array(std.simd.f32x4.add(lo, hi))
+            let da = std.simd.f32x4.to_array(std.simd.f32x4.sub(lo, hi))
+            temp[ti] = sa[0]
+            temp[ti + 1u64] = da[0]
+            temp[ti + 2u64] = sa[1]
+            temp[ti + 3u64] = da[1]
+            temp[ti + 4u64] = sa[2]
+            temp[ti + 5u64] = da[2]
+            temp[ti + 6u64] = sa[3]
+            temp[ti + 7u64] = da[3]
+            ti = ti + 8u64
+            i = i + 4u64
+        }
         while i + 1u64 < n_in {
             temp[ti] = inlo[i] + inhi[i]
             temp[ti + 1u64] = inlo[i] - inhi[i]
@@ -357,6 +379,8 @@ pub fn AtracGainComp.new(id2exp_offset: i32, loc_scale: u32) -> AtracGainComp {
 }
 
 /// Applies overlap-add with constant gain factor when no gain control points are present.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn atrac_overlap_add_gain(
     in_buf: [f32],
     mut prev: [f32],
@@ -364,12 +388,20 @@ pub fn atrac_overlap_add_gain(
     gc_scale: f32,
     mut out: [f32],
 ) {
-    for i in 0u64..num_samples {
+    let vg = std.simd.f32x8.splat(gc_scale)
+    let i: u64 = 0u64
+    while i + 8u64 <= num_samples {
+        let ib = std.simd.f32x8.load_slice(in_buf, i)
+        let pv = std.simd.f32x8.load_slice(prev, i)
+        let res = std.simd.f32x8.add(std.simd.f32x8.mul(ib, vg), pv)
+        std.simd.f32x8.store_slice(res, mut out, i)
+        i = i + 8u64
+    }
+    while i < num_samples {
         out[i] = in_buf[i] * gc_scale + prev[i]
+        i = i + 1u64
     }
-    for i in 0u64..num_samples {
-        prev[i] = in_buf[num_samples + i]
-    }
+    let _ = std.slice.copy_from(mut prev[0u64..num_samples], in_buf[num_samples..num_samples * 2u64])
 }
 
 /// Pure-Blood N-point IMDCT (inputs N/2 spectral coefficients, outputs N windowed time samples).
@@ -377,6 +409,8 @@ pub fn atrac_overlap_add_gain(
 /// for every (n, k) pair, each output row uses one cos() plus the Chebyshev
 /// recurrence cos((2k+3)t) = 2*cos(2t)*cos((2k+1)t) - cos((2k-1)t).
 /// f64 accumulation keeps the recurrence error below ~2e-12 for N=256.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn atrac_imdct_subband(spec: [f32], mut out: [f32], win: [f32]) {
     let n_half = spec.len()
     let n_full = n_half * 2u64
@@ -385,8 +419,15 @@ pub fn atrac_imdct_subband(spec: [f32], mut out: [f32], win: [f32]) {
         k_end = k_end - 1u64
     }
     if k_end == 0u64 {
-        for n in 0u64..n_full {
+        let z = std.simd.f32x8.splat(0.0f32)
+        let n: u64 = 0u64
+        while n + 8u64 <= n_full {
+            std.simd.f32x8.store_slice(z, mut out, n)
+            n = n + 8u64
+        }
+        while n < n_full {
             out[n] = 0.0f32
+            n = n + 1u64
         }
         return
     }
@@ -422,7 +463,8 @@ pub fn atrac_sine_window(n_full: u64) -> Vec<f32> {
     win
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn clamp_pcm(x: f32) -> f32 {
     if std.f32.is_nan(x) || std.f32.is_infinite(x) {
         return 0.0f32
@@ -505,12 +547,12 @@ pub fn AtracDecoder.decode_packet(
     }
 
     // Detect all-zero silent packet quickly
-    let nonzero = false
-    for i in 0u64..packet.len() {
+    let nonzero = for i in 0u64..packet.len() {
         if packet[i] != 0u8 {
-            nonzero = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !nonzero {
         dec.flush()
@@ -730,8 +772,8 @@ pub fn cell_atrac_set_data_and_get_mem_size(
     let slot = AtracSlot.empty()
     slot.handle_ea = p_handle
     slot.file_data = move raw
-    slot.info = info
     slot.pos = info.first
+    slot.info = info
     slot.next_frame = 0i32
     slot.pcm_frame = -1i32
     st.slots[idx.to_u64()] = move slot

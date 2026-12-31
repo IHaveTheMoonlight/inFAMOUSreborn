@@ -262,7 +262,8 @@ pub fn crc32_update(crc_init: u32, data: [u8]) -> u32 {
 
 @overflow(wrap)
 pub fn crc32_bytes(data: [u8]) -> u32 {
-    crc32_update(0xFFFFFFFFu32, data) ^ 0xFFFFFFFFu32
+    let v = crc32_update(0xFFFFFFFFu32, data) ^ 0xFFFFFFFFu32
+    v + 0u32
 }
 
 // ============================================================================
@@ -623,6 +624,8 @@ priv fn png_bpp_bytes(color_type: u8, bit_depth: u8) -> u64 {
 // Pure-Blood PNG Header Parser & Full Decoder
 // ============================================================================
 
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn png_decode_info(data: [u8]) -> Result<PngHeader, i32> {
     if !png_sig_valid(data) {
         return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
@@ -1425,11 +1428,9 @@ priv fn pngdec_ensure_loaded(mut st: PngDecState, sub_idx: u64, vm: ps3_vm.Guest
         let avail = bytes.len() - off
         let req = st.subs[sub_idx].file_size.to_u64()
         let take = if req > 0u64 && req < avail { req } else { avail }
-        let out = Vec.with_capacity<u8>(take)
-        for i in 0u64..take {
-            out.push(bytes[off + i])
-        }
-        st.subs[sub_idx].src_data = move out
+        let out = std.bytes.Bytes.with_capacity(take)
+        out.push_bytes(bytes[off..off + take])
+        st.subs[sub_idx].src_data = out.into_vec()
         return true
     }
     false
@@ -1562,17 +1563,8 @@ pub fn cell_png_dec_decode_data(
     let pixels = img.pixels.clone()
     if out_cs == CELL_PNGDEC_COLOR_SPACE_ARGB && desired == 4u32 {
         let count = pixels.len() / 4u64
-        for i in 0u64..count {
-            let base = i * 4u64
-            let r = pixels[base]
-            let g = pixels[base + 1u64]
-            let b = pixels[base + 2u64]
-            let a = pixels[base + 3u64]
-            pixels[base] = a
-            pixels[base + 1u64] = r
-            pixels[base + 2u64] = g
-            pixels[base + 3u64] = b
-        }
+        let pm = pixels.items.slice_mut(0u64, count * 4u64)
+        codec_swap_rgba_to_argb(mut pm)
     }
 
     let row_bytes = img.header.width.to_u64() * desired.to_u64()
@@ -1708,20 +1700,11 @@ pub fn cell_png_enc_encode(
     }
     let count = slot.width.to_u64() * slot.height.to_u64()
     let raw = vm.read_bytes(input_addr, count * channels)
-    let src = if slot.color_space == CELL_PNGENC_COLOR_SPACE_ARGB {
-        let sw = Vec.with_capacity<u8>(count * 4u64)
-        for i in 0u64..count {
-            let b = i * 4u64
-            sw.push(raw[b + 1u64])
-            sw.push(raw[b + 2u64])
-            sw.push(raw[b + 3u64])
-            sw.push(raw[b])
-        }
-        sw
-    } else {
-        raw
+    if slot.color_space == CELL_PNGENC_COLOR_SPACE_ARGB && count > 0u64 {
+        let rm = raw.items.slice_mut(0u64, count * 4u64)
+        codec_swap_argb_to_rgba(mut rm)
     }
-    let enc_res = png_encode(src.view_of(), slot.width, slot.height, ct, slot.compression_level.to_u8(), PNG_FILTER_ADAPTIVE)
+    let enc_res = png_encode(raw.view_of(), slot.width, slot.height, ct, slot.compression_level.to_u8(), PNG_FILTER_ADAPTIVE)
     let .Ok(png_bytes) = enc_res else {
         return enc_res.err() ?? CELL_PNGENC_ERROR_FATAL
     }

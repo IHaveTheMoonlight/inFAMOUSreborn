@@ -24,21 +24,36 @@ pub struct VfsManager {
     pub overlay_files: Map<str, Vec<u8>>
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn norm_slash_byte(b: u8) -> u8 {
     if b == 92u8 { 47u8 } else { b }
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn is_slash_byte(b: u8) -> bool {
     b == 47u8 || b == 92u8
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn has_backslash(raw: [u8]) -> bool {
-    for i in 0u64..raw.len() {
+    let n = raw.len()
+    let needle = std.simd.u8x16.splat(92u8)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(raw, i)
+        if std.simd.boolx16.bitmask(v == needle) != 0u32 {
+            return true
+        }
+        i = i + 16u64
+    }
+    while i < n {
         if raw[i] == 92u8 {
             return true
         }
+        i = i + 1u64
     }
     false
 }
@@ -99,6 +114,8 @@ priv fn normalize_slashes(p: str) -> str {
 }
 
 // Fast check: true if `raw` has no '\', no leading/trailing '/', no '//', and no '.'/'..' segments.
+@inline(always)
+@overflow(wrap)
 priv fn is_clean_rel_bytes(raw: [u8]) -> bool {
     let n = raw.len()
     if n == 0u64 {
@@ -138,6 +155,8 @@ priv fn is_clean_rel_bytes(raw: [u8]) -> bool {
 }
 
 // Fast check: true if `raw` is already a canonical lowercase PS3 key ("/a/b/c", no '\', no '//', no '.'/'..', no A-Z).
+@inline(always)
+@overflow(wrap)
 priv fn is_clean_lower_ps3_key(raw: [u8]) -> bool {
     let n = raw.len()
     if n == 0u64 || raw[0] != 47u8 {
@@ -226,8 +245,8 @@ priv fn push_normalized_rel_bytes(mut out: std.bytes.Bytes, raw: [u8], lowercase
         }
         if slen == 2u64 && raw[start] == 46u8 && raw[start + 1u64] == 46u8 {
             if spilled && spill_starts.len() > 0u64 {
-                let _ = try spill_starts.pop()
-                let _ = try spill_ends.pop()
+                let _ = (try spill_starts.pop()).ok()
+                let _ = (try spill_ends.pop()).ok()
             } else if depth > 0u64 {
                 depth = depth - 1u64
             }
@@ -323,6 +342,8 @@ priv fn normalize_ps3_key(ps3_path: str) -> str {
     out.into_str_lossy()
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn push_slash_norm_slice(mut out: std.bytes.Bytes, s: [u8]) {
     if !has_backslash(s) {
         out.push_bytes(s)
@@ -456,7 +477,8 @@ priv fn base_name_of(path: str) -> str {
     std.text.from_utf8_lossy(raw[start..end])
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn is_windows_drive_prefix(s: str) -> bool {
     let raw: [u8] = s
     raw.len() == 2u64 && raw[1] == 58u8 // e.g. "C:"
@@ -734,14 +756,7 @@ priv fn strip_segment(path: str, target_seg: str) -> str {
         }
         let slen = i - start
         if slen == t_len {
-            let is_match = true
-            for k in 0u64..t_len {
-                if ascii_lower_byte(raw[start + k]) != ascii_lower_byte(t_raw[k]) {
-                    is_match = false
-                    break
-                }
-            }
-            if is_match {
+            if slice_eq_ci(raw[start..i], t_raw) {
                 continue
             }
         }

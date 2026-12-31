@@ -210,8 +210,8 @@ pub fn write_cell_fs_dirent(mut vm: ps3_vm.GuestVm, addr: u32, entry: CellFsDire
     let n = if raw.len() > 255u64 { 255u64 } else { raw.len() }
     vm.write_u8(addr + 0u32, entry.d_type)
     vm.write_u8(addr + 1u32, n.to_u8())
-    for i in 0u64..n {
-        vm.write_u8(addr + 2u32 + i.to_u32(), raw[i])
+    if n > 0u64 {
+        vm.write_bytes(addr + 2u32, raw[0u64..n])
     }
     vm.write_u8(addr + 2u32 + n.to_u32(), 0u8)
 }
@@ -273,6 +273,7 @@ pub fn read_cell_fs_aio(vm: ps3_vm.GuestVm, addr: u32) -> CellFsAio {
 // Shared ASCII / byte helpers (package-internal)
 // ----------------------------------------------------------------------------
 
+@inline(always)
 @overflow(wrap)
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
@@ -287,16 +288,69 @@ priv fn ascii_to_lower(s: str) -> str {
     out.into_str_lossy()
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn find_byte_range(data: [u8], start: u64, end: u64, needle: u8) -> i64 {
+    let needle_v = std.simd.u8x16.splat(needle)
+    let i = start
+    while i + 16u64 <= end {
+        let v = std.simd.u8x16.load_slice(data, i)
+        let mask = std.simd.boolx16.bitmask(v == needle_v)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_i64()
+        }
+        i = i + 16u64
+    }
+    while i < end {
+        if data[i] == needle { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn find_byte_ci_range(data: [u8], start: u64, end: u64, needle_lower: u8) -> i64 {
+    let needle_v = std.simd.u8x16.splat(needle_lower)
+    let i = start
+    while i + 16u64 <= end {
+        let v = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(data, i))
+        let mask = std.simd.boolx16.bitmask(v == needle_v)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_i64()
+        }
+        i = i + 16u64
+    }
+    while i < end {
+        if ascii_lower_byte(data[i]) == needle_lower { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slice_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let n = a.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(a, i))
+        let bv = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(b, i))
+        if !std.simd.boolx16.all(av == bv) { return false }
+        i = i + 16u64
+    }
+    while i < n {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
 priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
     let ra: [u8] = a
     let rb: [u8] = b
-    if ra.len() != rb.len() { return false }
-    for i in 0u64..ra.len() {
-        if ascii_lower_byte(ra[i]) != ascii_lower_byte(rb[i]) {
-            return false
-        }
-    }
-    true
+    slice_eq_ci(ra, rb)
 }
 
 priv fn str_contains(haystack: str, needle: str) -> bool {
@@ -305,49 +359,62 @@ priv fn str_contains(haystack: str, needle: str) -> bool {
     if n.len() == 0u64 { return true }
     if n.len() > h.len() { return false }
     let limit = h.len() - n.len()
-    for i in 0u64..=limit {
-        let matched = true
-        for j in 0u64..n.len() {
-            if h[i + j] != n[j] {
-                matched = false
-                break
-            }
-        }
-        if matched { return true }
+    let i: u64 = 0u64
+    while i <= limit {
+        let found = find_byte_range(h, i, limit + 1u64, n[0])
+        if found < 0i64 { return false }
+        let at = found.to_u64()
+        if slice_eq(h[at..at + n.len()], n) { return true }
+        i = at + 1u64
     }
     false
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn bytes_eq_16(a: [u8; 16], b: [u8; 16]) -> bool {
-    for i in 0u64..16u64 {
-        if a[i] != b[i] { return false }
-    }
-    true
+    let av = std.simd.u8x16.load_slice(a, 0u64)
+    let bv = std.simd.u8x16.load_slice(b, 0u64)
+    std.simd.boolx16.all(av == bv)
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn bytes_eq_20(a: [u8; 20], b: [u8; 20]) -> bool {
-    for i in 0u64..20u64 {
-        if a[i] != b[i] { return false }
-    }
-    true
+    let a0 = std.simd.u8x16.load_slice(a, 0u64)
+    let b0 = std.simd.u8x16.load_slice(b, 0u64)
+    if !std.simd.boolx16.all(a0 == b0) { return false }
+    let a1 = std.simd.u8x16.load_slice(a, 4u64)
+    let b1 = std.simd.u8x16.load_slice(b, 4u64)
+    std.simd.boolx16.all(a1 == b1)
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
+    let n = a.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.load_slice(a, i)
+        let bv = std.simd.u8x16.load_slice(b, i)
+        if !std.simd.boolx16.all(av == bv) { return false }
+        i = i + 16u64
+    }
+    while i < n {
         if a[i] != b[i] { return false }
+        i = i + 1u64
     }
     true
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn starts_with_bytes(s: str, prefix: str) -> bool {
     let rs: [u8] = s
     let rp: [u8] = prefix
     if rp.len() > rs.len() { return false }
-    for i in 0u64..rp.len() {
-        if rs[i] != rp[i] { return false }
-    }
-    true
+    slice_eq(rs[0u64..rp.len()], rp)
 }
 
 priv fn str_contains_ci(haystack: str, needle: str) -> bool {
@@ -357,18 +424,13 @@ priv fn str_contains_ci(haystack: str, needle: str) -> bool {
     if n.len() > h.len() { return false }
     let limit = h.len() - n.len()
     let first = ascii_lower_byte(n[0])
-    for i in 0u64..=limit {
-        if ascii_lower_byte(h[i]) != first {
-            continue
-        }
-        let matched = true
-        for j in 1u64..n.len() {
-            if ascii_lower_byte(h[i + j]) != ascii_lower_byte(n[j]) {
-                matched = false
-                break
-            }
-        }
-        if matched { return true }
+    let i: u64 = 0u64
+    while i <= limit {
+        let found = find_byte_ci_range(h, i, limit + 1u64, first)
+        if found < 0i64 { return false }
+        let at = found.to_u64()
+        if slice_eq_ci(h[at..at + n.len()], n) { return true }
+        i = at + 1u64
     }
     false
 }

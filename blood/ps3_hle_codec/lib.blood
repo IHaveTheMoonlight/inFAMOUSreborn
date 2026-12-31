@@ -23,6 +23,63 @@ pub fn package_ready() -> bool {
     true
 }
 
+// Portable 4-byte pixel channel swizzles shared by PNG/JPEG/GIF decode output.
+// `codec_swap_rgba_to_argb` turns [r,g,b,a] into [a,r,g,b] in place;
+// `codec_swap_argb_to_rgba` is its inverse. Processes 4 pixels per u8x16.
+@inline(always)
+@overflow(wrap)
+priv fn codec_swap_rgba_to_argb(mut px: [u8]) {
+    let n = px.len() & 0xFFFFFFFFFFFFFFFCu64
+    let sw = std.simd.u8x16.from_array([
+        3u8, 0u8, 1u8, 2u8, 7u8, 4u8, 5u8, 6u8,
+        11u8, 8u8, 9u8, 10u8, 15u8, 12u8, 13u8, 14u8,
+    ])
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(px, i)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v, sw), mut px, i)
+        i = i + 16u64
+    }
+    while i < n {
+        let r = px[i]
+        let g = px[i + 1u64]
+        let b = px[i + 2u64]
+        let a = px[i + 3u64]
+        px[i] = a
+        px[i + 1u64] = r
+        px[i + 2u64] = g
+        px[i + 3u64] = b
+        i = i + 4u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn codec_swap_argb_to_rgba(mut px: [u8]) {
+    let n = px.len() & 0xFFFFFFFFFFFFFFFCu64
+    let sw = std.simd.u8x16.from_array([
+        1u8, 2u8, 3u8, 0u8, 5u8, 6u8, 7u8, 4u8,
+        9u8, 10u8, 11u8, 8u8, 13u8, 14u8, 15u8, 12u8,
+    ])
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(px, i)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v, sw), mut px, i)
+        i = i + 16u64
+    }
+    while i < n {
+        let a = px[i]
+        let r = px[i + 1u64]
+        let g = px[i + 2u64]
+        let b = px[i + 3u64]
+        px[i] = r
+        px[i + 1u64] = g
+        px[i + 2u64] = b
+        px[i + 3u64] = a
+        i = i + 4u64
+    }
+}
+
 pub struct CodecSubsystem {
     pub atrac: AtracState
     pub adec: AdecState

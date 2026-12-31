@@ -402,6 +402,7 @@ pub struct DmuxEvent {
     pub msg_data: u32 = 0u32
 }
 
+@derive(Copy)
 pub struct DmuxSlot {
     pub in_use: bool
     pub stream_type: u32
@@ -459,6 +460,7 @@ pub fn DmuxState.new() -> DmuxState {
 }
 
 // Decodes a 33-bit 90 kHz MPEG-PS PTS or DTS timestamp from 5 bytes
+@inline(always)
 @overflow(wrap)
 priv fn parse_mpeg_ts(b: [u8], at: u64) -> u64 {
     let p0 = ((b[at] >> 1u8) & 0x07u8).to_u64() << 30u64
@@ -1027,6 +1029,26 @@ pub fn cell_vdec_get_pic_item(st: VdecState, mut vm: ps3_vm.GuestVm, handle: u32
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn vdec_fill_pattern(mut dst: [u8], byte_len: u64, pat16: [u8; 16]) {
+    let pv = std.simd.u8x16.from_array(pat16)
+    let i: u64 = 0u64
+    while i + 16u64 <= byte_len {
+        std.simd.u8x16.store_slice(pv, mut dst, i)
+        i = i + 16u64
+    }
+    if i < byte_len {
+        let pa = std.simd.u8x16.to_array(pv)
+        let k: u64 = 0u64
+        while i < byte_len {
+            dst[i] = pa[k]
+            i = i + 1u64
+            k = k + 1u64
+        }
+    }
+}
+
 @overflow(wrap)
 pub fn cell_vdec_get_picture(mut st: VdecState, mut vm: ps3_vm.GuestVm, handle: u32, fmt_addr: u32, out_buf_addr: u32) -> i32 {
     let hi = handle.to_u64()
@@ -1042,33 +1064,31 @@ pub fn cell_vdec_get_picture(mut st: VdecState, mut vm: ps3_vm.GuestVm, handle: 
     let w = st.slots[hi].width.to_u64()
     let h = st.slots[hi].height.to_u64()
     if fmt_type == 0u32 || fmt_type == 1u32 {
-        let row = Vec.with_capacity<u8>(w * 4u64)
-        for _x in 0u64..w {
-            if fmt_type == 0u32 {
-                row.push(alpha)
-                row.push(0u8)
-                row.push(0u8)
-                row.push(0u8)
-            } else {
-                row.push(0u8)
-                row.push(0u8)
-                row.push(0u8)
-                row.push(alpha)
-            }
+        let rb_u64 = w * 4u64
+        let row = std.bytes.Bytes.zeroed(rb_u64).into_vec()
+        let pat: [u8; 16] = if fmt_type == 0u32 {
+            [alpha, 0u8, 0u8, 0u8, alpha, 0u8, 0u8, 0u8, alpha, 0u8, 0u8, 0u8, alpha, 0u8, 0u8, 0u8]
+        } else {
+            [0u8, 0u8, 0u8, alpha, 0u8, 0u8, 0u8, alpha, 0u8, 0u8, 0u8, alpha, 0u8, 0u8, 0u8, alpha]
         }
+        let rm = row.items.slice_mut(0u64, rb_u64)
+        vdec_fill_pattern(mut rm, rb_u64, pat)
         let rv = row.view_of()
-        let rb = (w * 4u64).to_u32()
+        let rb = rb_u64.to_u32()
         for y in 0u32..h.to_u32() {
             vm.write_bytes(out_buf_addr + y * rb, rv)
         }
     } else if fmt_type == 2u32 {
-        let row = Vec.with_capacity<u8>(w * 2u64)
-        for _x in 0u64..w {
-            row.push(0x80u8)
-            row.push(0x10u8)
-        }
+        let rb_u64 = w * 2u64
+        let row = std.bytes.Bytes.zeroed(rb_u64).into_vec()
+        let pat: [u8; 16] = [
+            0x80u8, 0x10u8, 0x80u8, 0x10u8, 0x80u8, 0x10u8, 0x80u8, 0x10u8,
+            0x80u8, 0x10u8, 0x80u8, 0x10u8, 0x80u8, 0x10u8, 0x80u8, 0x10u8,
+        ]
+        let rm = row.items.slice_mut(0u64, rb_u64)
+        vdec_fill_pattern(mut rm, rb_u64, pat)
         let rv = row.view_of()
-        let rb = (w * 2u64).to_u32()
+        let rb = rb_u64.to_u32()
         for y in 0u32..h.to_u32() {
             vm.write_bytes(out_buf_addr + y * rb, rv)
         }
@@ -1101,6 +1121,7 @@ pub struct DivxSlot {
     pub max_height: u32 = 1080u32
 }
 
+@derive(Copy)
 pub struct VdecDivxState {
     pub slots: [DivxSlot; 4]
 }
@@ -1181,11 +1202,16 @@ pub const CELL_VPOST_PIC_FMT_YUV422P: u32 = 1u32
 pub const CELL_VPOST_PIC_FMT_RGBA8888: u32 = 2u32
 pub const CELL_VPOST_PIC_FMT_ARGB8888: u32 = 3u32
 
+@inline(always)
+@overflow(wrap)
 priv fn vpost_clamp_u8(v: i32) -> u8 {
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
 }
 
 /// Converts one BT.601 studio-swing (Y 16..235, U/V 16..240) pixel to (R, G, B).
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn vpost_yuv_to_rgb(y_b: u8, u_b: u8, v_b: u8) -> (u8, u8, u8) {
     let c = y_b.to_i32() - 16i32
     let d = u_b.to_i32() - 128i32
@@ -1196,6 +1222,8 @@ pub fn vpost_yuv_to_rgb(y_b: u8, u_b: u8, v_b: u8) -> (u8, u8, u8) {
     (vpost_clamp_u8(r), vpost_clamp_u8(g), vpost_clamp_u8(b))
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn vpost_sample_plane(src: [u8], base: u64, w: u32, h: u32, x: u32, y: u32) -> u8 {
     let cx = if x >= w { w - 1u32 } else { x }
     let cy = if y >= h { h - 1u32 } else { y }
@@ -1203,6 +1231,8 @@ priv fn vpost_sample_plane(src: [u8], base: u64, w: u32, h: u32, x: u32, y: u32)
     if idx < src.len() { src[idx] } else { 0u8 }
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn vpost_bilinear_plane(src: [u8], base: u64, sw: u32, sh: u32, fx: f64, fy: f64) -> u8 {
     let x0 = std.f64.floor(fx).to_i32()
     let y0 = std.f64.floor(fy).to_i32()
@@ -1244,6 +1274,7 @@ pub fn vpost_convert_and_scale(
     let v_base = y_sz + cw.to_u64() * ch.to_u64()
     let cx_scale = cw.to_f64() / in_w.to_f64()
     let cy_scale = ch.to_f64() / in_h.to_f64()
+    let direct_luma = in_w == out_w && in_h == out_h
 
     for dy in 0u32..out_h {
         let fy = dy.to_f64() * sy_scale
@@ -1255,7 +1286,11 @@ pub fn vpost_convert_and_scale(
             let b: u8 = 0u8
             let a: u8 = 255u8
             if in_fmt == CELL_VPOST_PIC_FMT_YUV420P || in_fmt == CELL_VPOST_PIC_FMT_YUV422P {
-                let yv = vpost_bilinear_plane(src, 0u64, in_w, in_h, fx, fy)
+                let yv = if direct_luma {
+                    vpost_sample_plane(src, 0u64, in_w, in_h, dx, dy)
+                } else {
+                    vpost_bilinear_plane(src, 0u64, in_w, in_h, fx, fy)
+                }
                 let cfx = fx * cx_scale
                 let uv = vpost_bilinear_plane(src, u_base, cw, ch, cfx, cfy)
                 let vv = vpost_bilinear_plane(src, v_base, cw, ch, cfx, cfy)

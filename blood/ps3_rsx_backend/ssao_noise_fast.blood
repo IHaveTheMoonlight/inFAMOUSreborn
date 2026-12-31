@@ -61,7 +61,7 @@ priv fn ssao_cosine_hemisphere(u1: f32, u2: f32) -> (f32, f32, f32) {
 // Returns count, or -1 when count is outside 1..64 or `out_xyz` has fewer
 // than count * 3 elements. Output is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_gen_ssao_hemisphere(
@@ -111,7 +111,7 @@ pub fn native_rsx_gen_ssao_hemisphere(
 // finite, or `out_uv` has fewer than count * 2 elements. Output is untouched
 // on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_gen_vogel_disk(
@@ -131,7 +131,44 @@ pub fn native_rsx_gen_vogel_disk(
     }
 
     let count_f = count.to_f32()
+    let count_v = std.simd.f32x8.splat(count_f)
+    let half_v = std.simd.f32x8.splat(0.5f32)
+    let golden_v = std.simd.f32x8.splat(SSAO_GOLDEN_ANGLE)
+    let offset_v = std.simd.f32x8.splat(angle_offset)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let fi = std.simd.f32x8.from_array([
+            i.to_f32(),
+            (i + 1u64).to_f32(),
+            (i + 2u64).to_f32(),
+            (i + 3u64).to_f32(),
+            (i + 4u64).to_f32(),
+            (i + 5u64).to_f32(),
+            (i + 6u64).to_f32(),
+            (i + 7u64).to_f32(),
+        ])
+        let r_v = std.simd.f32x8.sqrt(
+            std.simd.f32x8.div(
+                std.simd.f32x8.add(fi, half_v),
+                count_v,
+            ),
+        )
+        let theta_v = std.simd.f32x8.add(
+            std.simd.f32x8.mul(fi, golden_v),
+            offset_v,
+        )
+        let ra = std.simd.f32x8.to_array(r_v)
+        let ta = std.simd.f32x8.to_array(theta_v)
+        let base = i * 2u64
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let (sin_theta, cos_theta) = std.f32.sin_cos(ta[j])
+            out_uv[base + j * 2u64] = ra[j] * cos_theta
+            out_uv[base + j * 2u64 + 1u64] = ra[j] * sin_theta
+            j += 1u64
+        }
+        i += 8u64
+    }
     while i < n {
         let fi = i.to_f32()
         let r = std.f32.sqrt((fi + 0.5f32) / count_f)
@@ -160,7 +197,7 @@ pub fn native_rsx_gen_vogel_disk(
 // 1..8, either sigma is non-finite / non-positive, or any slice has fewer
 // than `width` elements. Output is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_joint_bilateral_depth_row(
@@ -202,8 +239,62 @@ pub fn native_rsx_joint_bilateral_depth_row(
         spatial[sj] = -0.5f32 * (ws * ws)
         sj += 1u64
     }
+    let zero_v8 = std.simd.f32x8.splat(0.0f32)
+    let half_v8 = std.simd.f32x8.splat(0.5f32)
+    let depth_v8 = std.simd.f32x8.splat(sigma_depth)
     let x: u64 = 0u64
     while x < w {
+        if x >= ru && x + ru + 8u64 <= w {
+            // Interior block of eight pixels: every tap is in bounds, so all
+            // eight lanes share the same unclamped neighbour offsets.
+            let xi = x.to_i64()
+            let dc_v = std.simd.f32x8.load_slice(depth_in, x)
+            let acc_v = zero_v8
+            let wsum_v = zero_v8
+            let j: u64 = 0u64
+            let k: i64 = -r
+            while j < span {
+                let nx = (xi + k).to_u64()
+                let nd_v = std.simd.f32x8.load_slice(depth_in, nx)
+                let wd_v = std.simd.f32x8.div(
+                    std.simd.f32x8.sub(nd_v, dc_v),
+                    depth_v8,
+                )
+                let e_arg = std.simd.f32x8.sub(
+                    std.simd.f32x8.splat(spatial[j]),
+                    std.simd.f32x8.mul(
+                        half_v8,
+                        std.simd.f32x8.mul(wd_v, wd_v),
+                    ),
+                )
+                let ea = std.simd.f32x8.to_array(e_arg)
+                let wt_v = std.simd.f32x8.from_array([
+                    std.f32.exp(ea[0]),
+                    std.f32.exp(ea[1]),
+                    std.f32.exp(ea[2]),
+                    std.f32.exp(ea[3]),
+                    std.f32.exp(ea[4]),
+                    std.f32.exp(ea[5]),
+                    std.f32.exp(ea[6]),
+                    std.f32.exp(ea[7]),
+                ])
+                let ao_v = std.simd.f32x8.load_slice(ao_in, nx)
+                acc_v = std.simd.f32x8.add(
+                    acc_v,
+                    std.simd.f32x8.mul(ao_v, wt_v),
+                )
+                wsum_v = std.simd.f32x8.add(wsum_v, wt_v)
+                j += 1u64
+                k += 1i64
+            }
+            std.simd.f32x8.store_slice(
+                std.simd.f32x8.div(acc_v, wsum_v),
+                mut ao_out,
+                x,
+            )
+            x += 8u64
+            continue
+        }
         let xi = x.to_i64()
         let dc = depth_in[x]
         let acc: f32 = 0.0f32
@@ -264,7 +355,7 @@ pub fn native_rsx_joint_bilateral_depth_row(
 // non-finite, count overflows i32, or any slice has fewer than `count`
 // elements. Output is untouched on error; count == 0 writes nothing.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_linearize_depth_batch(

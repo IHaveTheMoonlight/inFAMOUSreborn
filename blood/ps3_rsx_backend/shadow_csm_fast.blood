@@ -41,6 +41,29 @@ priv fn csm_fast_store_vis4(
     std.u32.popcount(m)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn csm_fast_store_vis8(
+    mut out_vis: [u8],
+    base: u64,
+    mask: u32,
+) -> u32 {
+    let lo = mask & 0xFu32
+    let hi = (mask >> 4u32) & 0xFu32
+    // Bit k of each nibble lands on bit 8*k; other product bits are discarded.
+    std.bytes.store_u32_le_slice(
+        mut out_vis,
+        base,
+        (lo * 0x00204081u32) & 0x01010101u32,
+    )
+    std.bytes.store_u32_le_slice(
+        mut out_vis,
+        base + 4u64,
+        (hi * 0x00204081u32) & 0x01010101u32,
+    )
+    std.u32.popcount(lo) + std.u32.popcount(hi)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: Practical Split Scheme cascade splits.
 //
@@ -59,7 +82,7 @@ priv fn csm_fast_store_vis4(
 // range, NaN lambda, or insufficient output capacity. Output is untouched on
 // error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_csm_compute_splits(
@@ -125,7 +148,7 @@ pub fn native_rsx_csm_compute_splits(
 // Returns 0 on success, or -1 on OOB / zero resolution / non-finite or
 // non-positive / inverted bounds. Output is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_ortho_texel_snap_mat4(
@@ -227,7 +250,7 @@ pub fn native_rsx_ortho_texel_snap_mat4(
 //
 // Returns 0 on success, or -1 on OOB. Outputs are untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_transform_aabb_mat4_f32x4(
@@ -316,7 +339,7 @@ pub fn native_rsx_transform_aabb_mat4_f32x4(
 // Returns the visible caster count, or -1 on OOB / i32 count overflow.
 // `out_vis` is untouched on error; count == 0 returns 0 without writing.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_cull_shadow_casters_batch(
@@ -357,9 +380,86 @@ pub fn native_rsx_cull_shadow_casters_batch(
     let vlmax_x = std.simd.f32x4.splat(lmax_x)
     let vlmax_y = std.simd.f32x4.splat(lmax_y)
     let vlmax_z = std.simd.f32x4.splat(lmax_z)
+    let wlmin_x = std.simd.f32x8.splat(lmin_x)
+    let wlmin_y = std.simd.f32x8.splat(lmin_y)
+    let wlmin_z = std.simd.f32x8.splat(lmin_z)
+    let wlmax_x = std.simd.f32x8.splat(lmax_x)
+    let wlmax_y = std.simd.f32x8.splat(lmax_y)
+    let wlmax_z = std.simd.f32x8.splat(lmax_z)
 
     let visible: u64 = 0u64
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let b = i * 3u64
+        let min_x = std.simd.f32x8.from_array([
+            caster_min_xyz[b],
+            caster_min_xyz[b + 3u64],
+            caster_min_xyz[b + 6u64],
+            caster_min_xyz[b + 9u64],
+            caster_min_xyz[b + 12u64],
+            caster_min_xyz[b + 15u64],
+            caster_min_xyz[b + 18u64],
+            caster_min_xyz[b + 21u64],
+        ])
+        let min_y = std.simd.f32x8.from_array([
+            caster_min_xyz[b + 1u64],
+            caster_min_xyz[b + 4u64],
+            caster_min_xyz[b + 7u64],
+            caster_min_xyz[b + 10u64],
+            caster_min_xyz[b + 13u64],
+            caster_min_xyz[b + 16u64],
+            caster_min_xyz[b + 19u64],
+            caster_min_xyz[b + 22u64],
+        ])
+        let min_z = std.simd.f32x8.from_array([
+            caster_min_xyz[b + 2u64],
+            caster_min_xyz[b + 5u64],
+            caster_min_xyz[b + 8u64],
+            caster_min_xyz[b + 11u64],
+            caster_min_xyz[b + 14u64],
+            caster_min_xyz[b + 17u64],
+            caster_min_xyz[b + 20u64],
+            caster_min_xyz[b + 23u64],
+        ])
+        let max_x = std.simd.f32x8.from_array([
+            caster_max_xyz[b],
+            caster_max_xyz[b + 3u64],
+            caster_max_xyz[b + 6u64],
+            caster_max_xyz[b + 9u64],
+            caster_max_xyz[b + 12u64],
+            caster_max_xyz[b + 15u64],
+            caster_max_xyz[b + 18u64],
+            caster_max_xyz[b + 21u64],
+        ])
+        let max_y = std.simd.f32x8.from_array([
+            caster_max_xyz[b + 1u64],
+            caster_max_xyz[b + 4u64],
+            caster_max_xyz[b + 7u64],
+            caster_max_xyz[b + 10u64],
+            caster_max_xyz[b + 13u64],
+            caster_max_xyz[b + 16u64],
+            caster_max_xyz[b + 19u64],
+            caster_max_xyz[b + 22u64],
+        ])
+        let max_z = std.simd.f32x8.from_array([
+            caster_max_xyz[b + 2u64],
+            caster_max_xyz[b + 5u64],
+            caster_max_xyz[b + 8u64],
+            caster_max_xyz[b + 11u64],
+            caster_max_xyz[b + 14u64],
+            caster_max_xyz[b + 17u64],
+            caster_max_xyz[b + 20u64],
+            caster_max_xyz[b + 23u64],
+        ])
+
+        let vis_x = (min_x <= wlmax_x) & (max_x >= wlmin_x)
+        let vis_y = (min_y <= wlmax_y) & (max_y >= wlmin_y)
+        let vis_z = (min_z <= wlmax_z) & (max_z >= wlmin_z)
+        let vis = vis_x & vis_y & vis_z
+        let mask = std.simd.boolx8.bitmask(vis)
+        visible += csm_fast_store_vis8(mut out_vis, i, mask).to_u64()
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let b = i * 3u64
         let min_x = std.simd.f32x4.from_array([

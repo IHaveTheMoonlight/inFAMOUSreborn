@@ -40,7 +40,7 @@ priv const VCO_MAX_VTX_STRIDE: u16 = 255u16
 // Returns -1.0f32 on invalid `fifo_size`, short `out_misses`, index-buffer
 // OOB, or a miss count that cannot fit in u32 (out_misses untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_acmr_u16(
@@ -131,7 +131,7 @@ pub fn native_rsx_compute_acmr_u16(
 // Returns the unique vertex count, 0 when `idx_count == 0`, or -1 on OOB /
 // out-of-range index / i32 overflow.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_remap_vertex_fetch_order_u16(
@@ -174,12 +174,12 @@ pub fn native_rsx_remap_vertex_fetch_order_u16(
         }
     }
 
-    // Initialize the remap table to "unused" with u32x4 stores.
-    let neg1 = std.simd.i32x4.splat(-1i32)
+    // Initialize the remap table to "unused" with i32x8 stores.
+    let neg1 = std.simd.i32x8.splat(-1i32)
     i = 0u64
-    while i + 4u64 <= v {
-        std.simd.i32x4.store_slice(neg1, mut remap_tbl, i)
-        i += 4u64
+    while i + 8u64 <= v {
+        std.simd.i32x8.store_slice(neg1, mut remap_tbl, i)
+        i += 8u64
     }
     while i < v {
         remap_tbl[i] = -1i32
@@ -220,7 +220,7 @@ pub fn native_rsx_remap_vertex_fetch_order_u16(
 // tables produced by kernel 2), 0 when nothing is remapped, or -1 on invalid
 // stride / OOB / invalid remap entry (nothing written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_apply_vertex_remap_bytes(
@@ -247,30 +247,30 @@ pub fn native_rsx_apply_vertex_remap_bytes(
     }
 
     // Pass 1: validate remap entries and find the highest destination slot.
-    let neg1v = std.simd.i32x4.splat(-1i32)
-    let zerov = std.simd.i32x4.splat(0i32)
-    let nv = std.simd.i32x4.splat(n.to_i32())
+    let neg1v = std.simd.i32x8.splat(-1i32)
+    let zerov = std.simd.i32x8.splat(0i32)
+    let nv = std.simd.i32x8.splat(n.to_i32())
     let maxv = neg1v
     let copied: u64 = 0u64
     let old: u64 = 0u64
-    while old + 4u64 <= n {
-        let rv = std.simd.i32x4.load_slice(remap_tbl, old)
+    while old + 8u64 <= n {
+        let rv = std.simd.i32x8.load_slice(remap_tbl, old)
         let unused = rv == neg1v
         let used_ok = (rv >= zerov) & (rv < nv)
-        if std.simd.boolx4.bitmask(unused | used_ok) != 0xFu32 {
+        if std.simd.boolx8.bitmask(unused | used_ok) != 0xFFu32 {
             return -1i32
         }
-        copied += std.u32.popcount(std.simd.boolx4.bitmask(used_ok)).to_u64()
-        maxv = std.simd.i32x4.max(
+        copied += std.u32.popcount(std.simd.boolx8.bitmask(used_ok)).to_u64()
+        maxv = std.simd.i32x8.max(
             maxv,
-            std.simd.i32x4.select(used_ok, rv, neg1v),
+            std.simd.i32x8.select(used_ok, rv, neg1v),
         )
-        old += 4u64
+        old += 8u64
     }
-    let max_lanes = std.simd.i32x4.to_array(maxv)
+    let max_lanes = std.simd.i32x8.to_array(maxv)
     let max_new = max_lanes[0]
     let mi: u64 = 1u64
-    while mi < 4u64 {
+    while mi < 8u64 {
         if max_lanes[mi] > max_new {
             max_new = max_lanes[mi]
         }
@@ -354,7 +354,7 @@ pub fn native_rsx_apply_vertex_remap_bytes(
 // Returns the enabled attribute count, or -1 on slice OOB or any invalid
 // descriptor.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_validate_vtx_attrib_layout(

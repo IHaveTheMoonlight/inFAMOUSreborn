@@ -49,7 +49,7 @@ priv fn vfog_clamp_trans(v: f32) -> f32 {
 // overflows i32, or either slice has fewer than `count` elements.
 // `out_phase` is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_henyey_greenstein_batch(
@@ -128,7 +128,7 @@ pub fn native_rsx_henyey_greenstein_batch(
 // any slice is shorter than `count`, or an active segment input is
 // non-finite. `out_trans` is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_height_fog_transmittance_batch(
@@ -176,6 +176,21 @@ pub fn native_rsx_height_fog_transmittance_batch(
         check += 1u64
     }
 
+    // Zero base density makes every segment perfectly transmissive.
+    if base_density == 0.0f32 {
+        let one_v = std.simd.f32x8.splat(1.0f32)
+        let i: u64 = 0u64
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(one_v, mut out_trans, i)
+            i += 8u64
+        }
+        while i < n {
+            out_trans[i] = 1.0f32
+            i += 1u64
+        }
+        return count.to_i32()
+    }
+
     let exp_cam = std.f32.exp(-height_falloff * cam_y)
     let base_exp_cam = base_density * exp_cam
     let i: u64 = 0u64
@@ -220,7 +235,7 @@ pub fn native_rsx_height_fog_transmittance_batch(
 // any slice is too short, or an active input element is non-finite.
 // `out_accum_trans4` is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_froxel_integrate_column(

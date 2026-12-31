@@ -82,35 +82,35 @@ priv fn tng_quantize_snorm2(v: f32) -> u32 {
     (c & 0x3i32).to_u32()
 }
 
-// Four-lane tng_sanitize_snorm: NaN -> 0, otherwise clamp to [-1, 1].
+// Eight-lane tng_sanitize_snorm: NaN -> 0, otherwise clamp to [-1, 1].
 @inline(always)
 @overflow(wrap)
-priv fn tng_sanitize_snorm_x4(v: simd<f32, 4>) -> simd<f32, 4> {
-    let zero = std.simd.f32x4.splat(0.0f32)
-    let clamped = std.simd.f32x4.clamp(v, -1.0f32, 1.0f32)
-    std.simd.f32x4.select(v != v, zero, clamped)
+priv fn tng_sanitize_snorm_x8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let clamped = std.simd.f32x8.clamp(v, -1.0f32, 1.0f32)
+    std.simd.f32x8.select(v != v, zero, clamped)
 }
 
-// Four-lane rounding matching std.f32.round for values with |v| < 2^23:
+// Eight-lane rounding matching std.f32.round for values with |v| < 2^23:
 // truncate with f32->i32, then bump by +/-1 on a half-or-larger fraction.
 @inline(always)
 @overflow(wrap)
-priv fn tng_round_to_i32_x4(v: simd<f32, 4>) -> simd<i32, 4> {
-    let w_i = std.simd.f32x4.to_i32(v)
-    let w_f = std.simd.i32x4.to_f32(w_i)
-    let frac = std.simd.f32x4.sub(v, w_f)
-    let up = frac >= std.simd.f32x4.splat(0.5f32)
-    let down = frac <= std.simd.f32x4.splat(-0.5f32)
-    let plus = std.simd.i32x4.wrapping_add(
+priv fn tng_round_to_i32_x8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let w_i = std.simd.f32x8.to_i32(v)
+    let w_f = std.simd.i32x8.to_f32(w_i)
+    let frac = std.simd.f32x8.sub(v, w_f)
+    let up = frac >= std.simd.f32x8.splat(0.5f32)
+    let down = frac <= std.simd.f32x8.splat(-0.5f32)
+    let plus = std.simd.i32x8.wrapping_add(
         w_i,
-        std.simd.i32x4.splat(1i32),
+        std.simd.i32x8.splat(1i32),
     )
-    let minus = std.simd.i32x4.wrapping_sub(
+    let minus = std.simd.i32x8.wrapping_sub(
         w_i,
-        std.simd.i32x4.splat(1i32),
+        std.simd.i32x8.splat(1i32),
     )
-    let rounded_up = std.simd.i32x4.select(up, plus, w_i)
-    std.simd.i32x4.select(down, minus, rounded_up)
+    let rounded_up = std.simd.i32x8.select(up, plus, w_i)
+    std.simd.i32x8.select(down, minus, rounded_up)
 }
 
 // ----------------------------------------------------------------------------
@@ -156,7 +156,7 @@ priv fn tng_orthogonal_fallback(nx: f32, ny: f32, nz: f32) -> (f32, f32, f32) {
 // exceeds the i32 range, any slice is too short, or any index in
 // `indices[0..tri_count * 3]` is >= `vertex_count` (nothing written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_smooth_normals_u16(
@@ -204,11 +204,11 @@ pub fn native_rsx_compute_smooth_normals_u16(
     }
 
     // Zero the accumulation buffer.
-    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let zero_v = std.simd.f32x8.splat(0.0f32)
     i = 0u64
-    while i + 4u64 <= n3 {
-        std.simd.f32x4.store_slice(zero_v, mut out_norm3, i)
-        i += 4u64
+    while i + 8u64 <= n3 {
+        std.simd.f32x8.store_slice(zero_v, mut out_norm3, i)
+        i += 8u64
     }
     while i < n3 {
         out_norm3[i] = 0.0f32
@@ -255,71 +255,79 @@ pub fn native_rsx_compute_smooth_normals_u16(
         k += 1u64
     }
 
-    // Normalize each accumulated vertex normal, four vertices per step.
-    let one_v = std.simd.f32x4.splat(1.0f32)
-    let eps_v = std.simd.f32x4.splat(TNG_EPSILON)
+    // Normalize each accumulated vertex normal, eight vertices per step.
+    let one_v = std.simd.f32x8.splat(1.0f32)
+    let eps_v = std.simd.f32x8.splat(TNG_EPSILON)
     let v: u64 = 0u64
-    while v + 4u64 <= n {
+    while v + 8u64 <= n {
         let o = v * 3u64
-        let nx_v = std.simd.f32x4.from_array([
+        let nx_v = std.simd.f32x8.from_array([
             out_norm3[o],
             out_norm3[o + 3u64],
             out_norm3[o + 6u64],
             out_norm3[o + 9u64],
+            out_norm3[o + 12u64],
+            out_norm3[o + 15u64],
+            out_norm3[o + 18u64],
+            out_norm3[o + 21u64],
         ])
-        let ny_v = std.simd.f32x4.from_array([
+        let ny_v = std.simd.f32x8.from_array([
             out_norm3[o + 1u64],
             out_norm3[o + 4u64],
             out_norm3[o + 7u64],
             out_norm3[o + 10u64],
+            out_norm3[o + 13u64],
+            out_norm3[o + 16u64],
+            out_norm3[o + 19u64],
+            out_norm3[o + 22u64],
         ])
-        let nz_v = std.simd.f32x4.from_array([
+        let nz_v = std.simd.f32x8.from_array([
             out_norm3[o + 2u64],
             out_norm3[o + 5u64],
             out_norm3[o + 8u64],
             out_norm3[o + 11u64],
+            out_norm3[o + 14u64],
+            out_norm3[o + 17u64],
+            out_norm3[o + 20u64],
+            out_norm3[o + 23u64],
         ])
-        let len2 = std.simd.f32x4.add(
-            std.simd.f32x4.add(
-                std.simd.f32x4.mul(nx_v, nx_v),
-                std.simd.f32x4.mul(ny_v, ny_v),
+        let len2 = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(nx_v, nx_v),
+                std.simd.f32x8.mul(ny_v, ny_v),
             ),
-            std.simd.f32x4.mul(nz_v, nz_v),
+            std.simd.f32x8.mul(nz_v, nz_v),
         )
-        let len = std.simd.f32x4.sqrt(len2)
+        let len = std.simd.f32x8.sqrt(len2)
         let good = len >= eps_v
-        let safe_len = std.simd.f32x4.select(good, len, one_v)
-        let rx = std.simd.f32x4.select(
+        let safe_len = std.simd.f32x8.select(good, len, one_v)
+        let rx = std.simd.f32x8.select(
             good,
-            std.simd.f32x4.div(nx_v, safe_len),
+            std.simd.f32x8.div(nx_v, safe_len),
             zero_v,
         )
-        let ry = std.simd.f32x4.select(
+        let ry = std.simd.f32x8.select(
             good,
-            std.simd.f32x4.div(ny_v, safe_len),
+            std.simd.f32x8.div(ny_v, safe_len),
             zero_v,
         )
-        let rz = std.simd.f32x4.select(
+        let rz = std.simd.f32x8.select(
             good,
-            std.simd.f32x4.div(nz_v, safe_len),
+            std.simd.f32x8.div(nz_v, safe_len),
             one_v,
         )
-        let rxa = std.simd.f32x4.to_array(rx)
-        let rya = std.simd.f32x4.to_array(ry)
-        let rza = std.simd.f32x4.to_array(rz)
-        out_norm3[o] = rxa[0]
-        out_norm3[o + 1u64] = rya[0]
-        out_norm3[o + 2u64] = rza[0]
-        out_norm3[o + 3u64] = rxa[1]
-        out_norm3[o + 4u64] = rya[1]
-        out_norm3[o + 5u64] = rza[1]
-        out_norm3[o + 6u64] = rxa[2]
-        out_norm3[o + 7u64] = rya[2]
-        out_norm3[o + 8u64] = rza[2]
-        out_norm3[o + 9u64] = rxa[3]
-        out_norm3[o + 10u64] = rya[3]
-        out_norm3[o + 11u64] = rza[3]
-        v += 4u64
+        let rxa = std.simd.f32x8.to_array(rx)
+        let rya = std.simd.f32x8.to_array(ry)
+        let rza = std.simd.f32x8.to_array(rz)
+        let lane: u64 = 0u64
+        while lane < 8u64 {
+            let oo = o + lane * 3u64
+            out_norm3[oo] = rxa[lane]
+            out_norm3[oo + 1u64] = rya[lane]
+            out_norm3[oo + 2u64] = rza[lane]
+            lane += 1u64
+        }
+        v += 8u64
     }
     while v < n {
         let o = v * 3u64
@@ -359,7 +367,7 @@ pub fn native_rsx_compute_smooth_normals_u16(
 // `vertex_count * 3`, `out_tan4` needs `vertex_count * 4`), or any index in
 // `indices[0..tri_count * 3]` is >= `vertex_count` (nothing written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_tangents_u16(
@@ -415,20 +423,20 @@ pub fn native_rsx_compute_tangents_u16(
     }
 
     // Zero tangent and bitangent accumulators.
-    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let zero_v = std.simd.f32x8.splat(0.0f32)
     i = 0u64
-    while i + 4u64 <= n4 {
-        std.simd.f32x4.store_slice(zero_v, mut out_tan4, i)
-        i += 4u64
+    while i + 8u64 <= n4 {
+        std.simd.f32x8.store_slice(zero_v, mut out_tan4, i)
+        i += 8u64
     }
     while i < n4 {
         out_tan4[i] = 0.0f32
         i += 1u64
     }
     i = 0u64
-    while i + 4u64 <= n3 {
-        std.simd.f32x4.store_slice(zero_v, mut scratch_b3, i)
-        i += 4u64
+    while i + 8u64 <= n3 {
+        std.simd.f32x8.store_slice(zero_v, mut scratch_b3, i)
+        i += 8u64
     }
     while i < n3 {
         scratch_b3[i] = 0.0f32
@@ -497,7 +505,208 @@ pub fn native_rsx_compute_tangents_u16(
     }
 
     // Gram-Schmidt orthogonalize, normalize and compute handedness per vertex.
+    let one_v = std.simd.f32x8.splat(1.0f32)
+    let neg_one_v = std.simd.f32x8.splat(-1.0f32)
+    let eps_v = std.simd.f32x8.splat(TNG_EPSILON)
     let v: u64 = 0u64
+    while v + 8u64 <= n {
+        let po = v * 3u64
+        let to = v * 4u64
+        let nx_v = std.simd.f32x8.from_array([
+            norm3[po],
+            norm3[po + 3u64],
+            norm3[po + 6u64],
+            norm3[po + 9u64],
+            norm3[po + 12u64],
+            norm3[po + 15u64],
+            norm3[po + 18u64],
+            norm3[po + 21u64],
+        ])
+        let ny_v = std.simd.f32x8.from_array([
+            norm3[po + 1u64],
+            norm3[po + 4u64],
+            norm3[po + 7u64],
+            norm3[po + 10u64],
+            norm3[po + 13u64],
+            norm3[po + 16u64],
+            norm3[po + 19u64],
+            norm3[po + 22u64],
+        ])
+        let nz_v = std.simd.f32x8.from_array([
+            norm3[po + 2u64],
+            norm3[po + 5u64],
+            norm3[po + 8u64],
+            norm3[po + 11u64],
+            norm3[po + 14u64],
+            norm3[po + 17u64],
+            norm3[po + 20u64],
+            norm3[po + 23u64],
+        ])
+        let tx0_v = std.simd.f32x8.from_array([
+            out_tan4[to],
+            out_tan4[to + 4u64],
+            out_tan4[to + 8u64],
+            out_tan4[to + 12u64],
+            out_tan4[to + 16u64],
+            out_tan4[to + 20u64],
+            out_tan4[to + 24u64],
+            out_tan4[to + 28u64],
+        ])
+        let ty0_v = std.simd.f32x8.from_array([
+            out_tan4[to + 1u64],
+            out_tan4[to + 5u64],
+            out_tan4[to + 9u64],
+            out_tan4[to + 13u64],
+            out_tan4[to + 17u64],
+            out_tan4[to + 21u64],
+            out_tan4[to + 25u64],
+            out_tan4[to + 29u64],
+        ])
+        let tz0_v = std.simd.f32x8.from_array([
+            out_tan4[to + 2u64],
+            out_tan4[to + 6u64],
+            out_tan4[to + 10u64],
+            out_tan4[to + 14u64],
+            out_tan4[to + 18u64],
+            out_tan4[to + 22u64],
+            out_tan4[to + 26u64],
+            out_tan4[to + 30u64],
+        ])
+        let ndt = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(nx_v, tx0_v),
+                std.simd.f32x8.mul(ny_v, ty0_v),
+            ),
+            std.simd.f32x8.mul(nz_v, tz0_v),
+        )
+        let px = std.simd.f32x8.sub(
+            tx0_v,
+            std.simd.f32x8.mul(nx_v, ndt),
+        )
+        let py = std.simd.f32x8.sub(
+            ty0_v,
+            std.simd.f32x8.mul(ny_v, ndt),
+        )
+        let pz = std.simd.f32x8.sub(
+            tz0_v,
+            std.simd.f32x8.mul(nz_v, ndt),
+        )
+        let plen = std.simd.f32x8.sqrt(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(px, px),
+                    std.simd.f32x8.mul(py, py),
+                ),
+                std.simd.f32x8.mul(pz, pz),
+            ),
+        )
+        let good = plen >= eps_v
+        let safe_plen = std.simd.f32x8.select(good, plen, one_v)
+        let tx_v = std.simd.f32x8.select(
+            good,
+            std.simd.f32x8.div(px, safe_plen),
+            zero_v,
+        )
+        let ty_v = std.simd.f32x8.select(
+            good,
+            std.simd.f32x8.div(py, safe_plen),
+            zero_v,
+        )
+        let tz_v = std.simd.f32x8.select(
+            good,
+            std.simd.f32x8.div(pz, safe_plen),
+            zero_v,
+        )
+        let txa = std.simd.f32x8.to_array(tx_v)
+        let tya = std.simd.f32x8.to_array(ty_v)
+        let tza = std.simd.f32x8.to_array(tz_v)
+        if std.simd.boolx8.bitmask(good) != 0xFFu32 {
+            let nxa = std.simd.f32x8.to_array(nx_v)
+            let nya = std.simd.f32x8.to_array(ny_v)
+            let nza = std.simd.f32x8.to_array(nz_v)
+            let gooda = std.simd.boolx8.to_array(good)
+            let lane: u64 = 0u64
+            while lane < 8u64 {
+                if !gooda[lane] {
+                    let (fx, fy, fz) = tng_orthogonal_fallback(
+                        nxa[lane], nya[lane], nza[lane],
+                    )
+                    txa[lane] = fx
+                    tya[lane] = fy
+                    tza[lane] = fz
+                }
+                lane += 1u64
+            }
+        }
+        let bx_v = std.simd.f32x8.from_array([
+            scratch_b3[po],
+            scratch_b3[po + 3u64],
+            scratch_b3[po + 6u64],
+            scratch_b3[po + 9u64],
+            scratch_b3[po + 12u64],
+            scratch_b3[po + 15u64],
+            scratch_b3[po + 18u64],
+            scratch_b3[po + 21u64],
+        ])
+        let by_v = std.simd.f32x8.from_array([
+            scratch_b3[po + 1u64],
+            scratch_b3[po + 4u64],
+            scratch_b3[po + 7u64],
+            scratch_b3[po + 10u64],
+            scratch_b3[po + 13u64],
+            scratch_b3[po + 16u64],
+            scratch_b3[po + 19u64],
+            scratch_b3[po + 22u64],
+        ])
+        let bz_v = std.simd.f32x8.from_array([
+            scratch_b3[po + 2u64],
+            scratch_b3[po + 5u64],
+            scratch_b3[po + 8u64],
+            scratch_b3[po + 11u64],
+            scratch_b3[po + 14u64],
+            scratch_b3[po + 17u64],
+            scratch_b3[po + 20u64],
+            scratch_b3[po + 23u64],
+        ])
+        let tx2_v = std.simd.f32x8.from_array(txa)
+        let ty2_v = std.simd.f32x8.from_array(tya)
+        let tz2_v = std.simd.f32x8.from_array(tza)
+        let cx = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(ny_v, tz2_v),
+            std.simd.f32x8.mul(nz_v, ty2_v),
+        )
+        let cy = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(nz_v, tx2_v),
+            std.simd.f32x8.mul(nx_v, tz2_v),
+        )
+        let cz = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(nx_v, ty2_v),
+            std.simd.f32x8.mul(ny_v, tx2_v),
+        )
+        let bdot = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(cx, bx_v),
+                std.simd.f32x8.mul(cy, by_v),
+            ),
+            std.simd.f32x8.mul(cz, bz_v),
+        )
+        let w_v = std.simd.f32x8.select(
+            bdot < zero_v,
+            neg_one_v,
+            one_v,
+        )
+        let wa = std.simd.f32x8.to_array(w_v)
+        let lane: u64 = 0u64
+        while lane < 8u64 {
+            let oo = to + lane * 4u64
+            out_tan4[oo] = txa[lane]
+            out_tan4[oo + 1u64] = tya[lane]
+            out_tan4[oo + 2u64] = tza[lane]
+            out_tan4[oo + 3u64] = wa[lane]
+            lane += 1u64
+        }
+        v += 8u64
+    }
     while v < n {
         let po = v * 3u64
         let to = v * 4u64
@@ -547,7 +756,7 @@ pub fn native_rsx_compute_tangents_u16(
 // range, `xyzw.len() < count * 4`, or `out_packed.len() < count` (nothing
 // written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pack_snorm_10_10_10_2_batch(
@@ -562,92 +771,100 @@ pub fn native_rsx_pack_snorm_10_10_10_2_batch(
     if n * 4u64 > xyzw.len() || n > out_packed.len() {
         return -1i32
     }
-    let snorm10_v = std.simd.f32x4.splat(TNG_SNORM10_MAX)
+    let snorm10_v = std.simd.f32x8.splat(TNG_SNORM10_MAX)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
+    while i + 8u64 <= n {
         let base = i * 4u64
-        let xv = std.simd.f32x4.from_array([
+        let xv = std.simd.f32x8.from_array([
             xyzw[base],
             xyzw[base + 4u64],
             xyzw[base + 8u64],
             xyzw[base + 12u64],
+            xyzw[base + 16u64],
+            xyzw[base + 20u64],
+            xyzw[base + 24u64],
+            xyzw[base + 28u64],
         ])
-        let yv = std.simd.f32x4.from_array([
+        let yv = std.simd.f32x8.from_array([
             xyzw[base + 1u64],
             xyzw[base + 5u64],
             xyzw[base + 9u64],
             xyzw[base + 13u64],
+            xyzw[base + 17u64],
+            xyzw[base + 21u64],
+            xyzw[base + 25u64],
+            xyzw[base + 29u64],
         ])
-        let zv = std.simd.f32x4.from_array([
+        let zv = std.simd.f32x8.from_array([
             xyzw[base + 2u64],
             xyzw[base + 6u64],
             xyzw[base + 10u64],
             xyzw[base + 14u64],
+            xyzw[base + 18u64],
+            xyzw[base + 22u64],
+            xyzw[base + 26u64],
+            xyzw[base + 30u64],
         ])
-        let wv = std.simd.f32x4.from_array([
+        let wv = std.simd.f32x8.from_array([
             xyzw[base + 3u64],
             xyzw[base + 7u64],
             xyzw[base + 11u64],
             xyzw[base + 15u64],
+            xyzw[base + 19u64],
+            xyzw[base + 23u64],
+            xyzw[base + 27u64],
+            xyzw[base + 31u64],
         ])
-        let xq = std.simd.i32x4.clamp(
-            tng_round_to_i32_x4(std.simd.f32x4.mul(
-                tng_sanitize_snorm_x4(xv),
+        let xq = std.simd.i32x8.clamp(
+            tng_round_to_i32_x8(std.simd.f32x8.mul(
+                tng_sanitize_snorm_x8(xv),
                 snorm10_v,
             )),
             -511i32,
             511i32,
         )
-        let yq = std.simd.i32x4.clamp(
-            tng_round_to_i32_x4(std.simd.f32x4.mul(
-                tng_sanitize_snorm_x4(yv),
+        let yq = std.simd.i32x8.clamp(
+            tng_round_to_i32_x8(std.simd.f32x8.mul(
+                tng_sanitize_snorm_x8(yv),
                 snorm10_v,
             )),
             -511i32,
             511i32,
         )
-        let zq = std.simd.i32x4.clamp(
-            tng_round_to_i32_x4(std.simd.f32x4.mul(
-                tng_sanitize_snorm_x4(zv),
+        let zq = std.simd.i32x8.clamp(
+            tng_round_to_i32_x8(std.simd.f32x8.mul(
+                tng_sanitize_snorm_x8(zv),
                 snorm10_v,
             )),
             -511i32,
             511i32,
         )
-        let wq = std.simd.i32x4.clamp(
-            tng_round_to_i32_x4(tng_sanitize_snorm_x4(wv)),
+        let wq = std.simd.i32x8.clamp(
+            tng_round_to_i32_x8(tng_sanitize_snorm_x8(wv)),
             -1i32,
             1i32,
         )
-        let xa = std.simd.i32x4.to_array(xq)
-        let ya = std.simd.i32x4.to_array(yq)
-        let za = std.simd.i32x4.to_array(zq)
-        let wa = std.simd.i32x4.to_array(wq)
-        let x0 = (xa[0] & 0x3FFi32).to_u32()
-        let y0 = (ya[0] & 0x3FFi32).to_u32()
-        let z0 = (za[0] & 0x3FFi32).to_u32()
-        let w0 = (wa[0] & 0x3i32).to_u32()
-        out_packed[i] = (w0 << 30u32) | (z0 << 20u32) |
-            (y0 << 10u32) | x0
-        let x1 = (xa[1] & 0x3FFi32).to_u32()
-        let y1 = (ya[1] & 0x3FFi32).to_u32()
-        let z1 = (za[1] & 0x3FFi32).to_u32()
-        let w1 = (wa[1] & 0x3i32).to_u32()
-        out_packed[i + 1u64] = (w1 << 30u32) | (z1 << 20u32) |
-            (y1 << 10u32) | x1
-        let x2 = (xa[2] & 0x3FFi32).to_u32()
-        let y2 = (ya[2] & 0x3FFi32).to_u32()
-        let z2 = (za[2] & 0x3FFi32).to_u32()
-        let w2 = (wa[2] & 0x3i32).to_u32()
-        out_packed[i + 2u64] = (w2 << 30u32) | (z2 << 20u32) |
-            (y2 << 10u32) | x2
-        let x3 = (xa[3] & 0x3FFi32).to_u32()
-        let y3 = (ya[3] & 0x3FFi32).to_u32()
-        let z3 = (za[3] & 0x3FFi32).to_u32()
-        let w3 = (wa[3] & 0x3i32).to_u32()
-        out_packed[i + 3u64] = (w3 << 30u32) | (z3 << 20u32) |
-            (y3 << 10u32) | x3
-        i += 4u64
+        let xa = std.simd.i32x8.to_array(xq)
+        let ya = std.simd.i32x8.to_array(yq)
+        let za = std.simd.i32x8.to_array(zq)
+        let wa = std.simd.i32x8.to_array(wq)
+        let words: [u32; 8] = [0u32; 8]
+        let lane: u64 = 0u64
+        while lane < 8u64 {
+            let xl = (xa[lane] & 0x3FFi32).to_u32()
+            let yl = (ya[lane] & 0x3FFi32).to_u32()
+            let zl = (za[lane] & 0x3FFi32).to_u32()
+            let wl = (wa[lane] & 0x3i32).to_u32()
+            words[lane] = (wl << 30u32) | (zl << 20u32) |
+                (yl << 10u32) | xl
+            lane += 1u64
+        }
+        std.simd.u32x8.store_slice(
+            std.simd.u32x8.from_array(words),
+            mut out_packed,
+            i,
+        )
+        i += 8u64
     }
     while i < n {
         let base = i * 4u64

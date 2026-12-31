@@ -35,7 +35,7 @@ namespace ps3_rsx_backend
 // Returns `pt_count` (>= 0), or -1 on invalid/OOB/non-finite input.
 // `out_pos3` and `out_norm3` are untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_gerstner_wave_batch(
@@ -106,35 +106,43 @@ pub fn native_rsx_gerstner_wave_batch(
         vi += 1u64
     }
 
-    let zero4 = std.simd.f32x4.splat(0.0f32)
-    let one4 = std.simd.f32x4.splat(1.0f32)
-    let inf4 = std.simd.f32x4.splat(std.f32.INFINITY)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let inf8v = std.simd.f32x8.splat(std.f32.INFINITY)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
+    while i + 8u64 <= n {
         let io = i * 2u64
-        let px_v = std.simd.f32x4.from_array([
+        let px_v = std.simd.f32x8.from_array([
             xz2[io],
             xz2[io + 2u64],
             xz2[io + 4u64],
             xz2[io + 6u64],
+            xz2[io + 8u64],
+            xz2[io + 10u64],
+            xz2[io + 12u64],
+            xz2[io + 14u64],
         ])
-        let pz_v = std.simd.f32x4.from_array([
+        let pz_v = std.simd.f32x8.from_array([
             xz2[io + 1u64],
             xz2[io + 3u64],
             xz2[io + 5u64],
             xz2[io + 7u64],
+            xz2[io + 9u64],
+            xz2[io + 11u64],
+            xz2[io + 13u64],
+            xz2[io + 15u64],
         ])
 
         let pos_x = px_v
-        let pos_y = zero4
+        let pos_y = zero8
         let pos_z = pz_v
         // T = dP/dpx, B = dP/dpz.
-        let t_x = one4
-        let t_y = zero4
-        let t_z = zero4
-        let b_x = zero4
-        let b_y = zero4
-        let b_z = one4
+        let t_x = one8
+        let t_y = zero8
+        let t_z = zero8
+        let b_x = zero8
+        let b_y = zero8
+        let b_z = one8
 
         let wi: u64 = 0u64
         while wi < wn {
@@ -148,114 +156,125 @@ pub fn native_rsx_gerstner_wave_batch(
             let k = 6.283185307179586f32 / wavelength
             let a = steepness / k
             let time_term = speed * time_sec
-            let f = std.simd.f32x4.mul(
-                std.simd.f32x4.splat(k),
-                std.simd.f32x4.sub(
-                    std.simd.f32x4.add(
-                        std.simd.f32x4.mul(std.simd.f32x4.splat(dx), px_v),
-                        std.simd.f32x4.mul(std.simd.f32x4.splat(dz), pz_v),
+            let f = std.simd.f32x8.mul(
+                std.simd.f32x8.splat(k),
+                std.simd.f32x8.sub(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(std.simd.f32x8.splat(dx), px_v),
+                        std.simd.f32x8.mul(std.simd.f32x8.splat(dz), pz_v),
                     ),
-                    std.simd.f32x4.splat(time_term),
+                    std.simd.f32x8.splat(time_term),
                 ),
             )
-            let fa = std.simd.f32x4.to_array(f)
-            let c = std.simd.f32x4.from_array([
+            let fa = std.simd.f32x8.to_array(f)
+            let c = std.simd.f32x8.from_array([
                 std.f32.cos(fa[0]),
                 std.f32.cos(fa[1]),
                 std.f32.cos(fa[2]),
                 std.f32.cos(fa[3]),
+                std.f32.cos(fa[4]),
+                std.f32.cos(fa[5]),
+                std.f32.cos(fa[6]),
+                std.f32.cos(fa[7]),
             ])
-            let s = std.simd.f32x4.from_array([
+            let s = std.simd.f32x8.from_array([
                 std.f32.sin(fa[0]),
                 std.f32.sin(fa[1]),
                 std.f32.sin(fa[2]),
                 std.f32.sin(fa[3]),
+                std.f32.sin(fa[4]),
+                std.f32.sin(fa[5]),
+                std.f32.sin(fa[6]),
+                std.f32.sin(fa[7]),
             ])
 
-            pos_x = std.simd.f32x4.add(
+            pos_x = std.simd.f32x8.add(
                 pos_x,
-                std.simd.f32x4.mul(std.simd.f32x4.splat(dx * a), c),
+                std.simd.f32x8.mul(std.simd.f32x8.splat(dx * a), c),
             )
-            pos_y = std.simd.f32x4.add(
+            pos_y = std.simd.f32x8.add(
                 pos_y,
-                std.simd.f32x4.mul(std.simd.f32x4.splat(a), s),
+                std.simd.f32x8.mul(std.simd.f32x8.splat(a), s),
             )
-            pos_z = std.simd.f32x4.add(
+            pos_z = std.simd.f32x8.add(
                 pos_z,
-                std.simd.f32x4.mul(std.simd.f32x4.splat(dz * a), c),
+                std.simd.f32x8.mul(std.simd.f32x8.splat(dz * a), c),
             )
 
             // Analytical partial derivatives (a * k == steepness).
-            let dx_dx_s = std.simd.f32x4.splat(dx * dx * steepness)
-            let dx_dz_s = std.simd.f32x4.splat(dx * dz * steepness)
-            let dz_dz_s = std.simd.f32x4.splat(dz * dz * steepness)
-            let dx_s = std.simd.f32x4.splat(dx * steepness)
-            let dz_s = std.simd.f32x4.splat(dz * steepness)
-            t_x = std.simd.f32x4.sub(t_x, std.simd.f32x4.mul(dx_dx_s, s))
-            t_y = std.simd.f32x4.add(t_y, std.simd.f32x4.mul(dx_s, c))
-            t_z = std.simd.f32x4.sub(t_z, std.simd.f32x4.mul(dx_dz_s, s))
-            b_x = std.simd.f32x4.sub(b_x, std.simd.f32x4.mul(dx_dz_s, s))
-            b_y = std.simd.f32x4.add(b_y, std.simd.f32x4.mul(dz_s, c))
-            b_z = std.simd.f32x4.sub(b_z, std.simd.f32x4.mul(dz_dz_s, s))
+            let dx_dx_s = std.simd.f32x8.splat(dx * dx * steepness)
+            let dx_dz_s = std.simd.f32x8.splat(dx * dz * steepness)
+            let dz_dz_s = std.simd.f32x8.splat(dz * dz * steepness)
+            let dx_s = std.simd.f32x8.splat(dx * steepness)
+            let dz_s = std.simd.f32x8.splat(dz * steepness)
+            t_x = std.simd.f32x8.sub(t_x, std.simd.f32x8.mul(dx_dx_s, s))
+            t_y = std.simd.f32x8.add(t_y, std.simd.f32x8.mul(dx_s, c))
+            t_z = std.simd.f32x8.sub(t_z, std.simd.f32x8.mul(dx_dz_s, s))
+            b_x = std.simd.f32x8.sub(b_x, std.simd.f32x8.mul(dx_dz_s, s))
+            b_y = std.simd.f32x8.add(b_y, std.simd.f32x8.mul(dz_s, c))
+            b_z = std.simd.f32x8.sub(b_z, std.simd.f32x8.mul(dz_dz_s, s))
 
             wi += 1u64
         }
 
         // norm = normalize(cross(B, T)), ensuring norm.y >= 0.
-        let cx = std.simd.f32x4.sub(
-            std.simd.f32x4.mul(b_y, t_z),
-            std.simd.f32x4.mul(b_z, t_y),
+        let cx = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(b_y, t_z),
+            std.simd.f32x8.mul(b_z, t_y),
         )
-        let cy = std.simd.f32x4.sub(
-            std.simd.f32x4.mul(b_z, t_x),
-            std.simd.f32x4.mul(b_x, t_z),
+        let cy = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(b_z, t_x),
+            std.simd.f32x8.mul(b_x, t_z),
         )
-        let cz = std.simd.f32x4.sub(
-            std.simd.f32x4.mul(b_x, t_y),
-            std.simd.f32x4.mul(b_y, t_x),
+        let cz = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(b_x, t_y),
+            std.simd.f32x8.mul(b_y, t_x),
         )
-        let len2 = std.simd.f32x4.add(
-            std.simd.f32x4.add(
-                std.simd.f32x4.mul(cx, cx),
-                std.simd.f32x4.mul(cy, cy),
+        let len2 = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(cx, cx),
+                std.simd.f32x8.mul(cy, cy),
             ),
-            std.simd.f32x4.mul(cz, cz),
+            std.simd.f32x8.mul(cz, cz),
         )
-        let ok2 = (len2 > zero4) & (std.simd.f32x4.abs(len2) < inf4)
-        let len_safe = std.simd.f32x4.select(ok2, len2, one4)
-        let inv_len = std.simd.f32x4.div(one4, std.simd.f32x4.sqrt(len_safe))
-        let ux = std.simd.f32x4.mul(cx, inv_len)
-        let uy = std.simd.f32x4.mul(cy, inv_len)
-        let uz = std.simd.f32x4.mul(cz, inv_len)
+        let ok2 = (len2 > zero8) & (std.simd.f32x8.abs(len2) < inf8v)
+        let len_safe = std.simd.f32x8.select(ok2, len2, one8)
+        let inv_len = std.simd.f32x8.div(
+            one8,
+            std.simd.f32x8.sqrt(len_safe),
+        )
+        let ux = std.simd.f32x8.mul(cx, inv_len)
+        let uy = std.simd.f32x8.mul(cy, inv_len)
+        let uz = std.simd.f32x8.mul(cz, inv_len)
         let finite_ok = ok2 &
-            (std.simd.f32x4.abs(ux) < inf4) &
-            (std.simd.f32x4.abs(uy) < inf4) &
-            (std.simd.f32x4.abs(uz) < inf4)
-        let flip = uy < zero4
-        let n_x = std.simd.f32x4.select(
+            (std.simd.f32x8.abs(ux) < inf8v) &
+            (std.simd.f32x8.abs(uy) < inf8v) &
+            (std.simd.f32x8.abs(uz) < inf8v)
+        let flip = uy < zero8
+        let n_x = std.simd.f32x8.select(
             finite_ok,
-            std.simd.f32x4.select(flip, std.simd.f32x4.neg(ux), ux),
-            zero4,
+            std.simd.f32x8.select(flip, std.simd.f32x8.neg(ux), ux),
+            zero8,
         )
-        let n_y = std.simd.f32x4.select(
+        let n_y = std.simd.f32x8.select(
             finite_ok,
-            std.simd.f32x4.select(flip, std.simd.f32x4.neg(uy), uy),
-            one4,
+            std.simd.f32x8.select(flip, std.simd.f32x8.neg(uy), uy),
+            one8,
         )
-        let n_z = std.simd.f32x4.select(
+        let n_z = std.simd.f32x8.select(
             finite_ok,
-            std.simd.f32x4.select(flip, std.simd.f32x4.neg(uz), uz),
-            zero4,
+            std.simd.f32x8.select(flip, std.simd.f32x8.neg(uz), uz),
+            zero8,
         )
 
-        let pxa = std.simd.f32x4.to_array(pos_x)
-        let pya = std.simd.f32x4.to_array(pos_y)
-        let pza = std.simd.f32x4.to_array(pos_z)
-        let nxa = std.simd.f32x4.to_array(n_x)
-        let nya = std.simd.f32x4.to_array(n_y)
-        let nza = std.simd.f32x4.to_array(n_z)
+        let pxa = std.simd.f32x8.to_array(pos_x)
+        let pya = std.simd.f32x8.to_array(pos_y)
+        let pza = std.simd.f32x8.to_array(pos_z)
+        let nxa = std.simd.f32x8.to_array(n_x)
+        let nya = std.simd.f32x8.to_array(n_y)
+        let nza = std.simd.f32x8.to_array(n_z)
         let lane: u64 = 0u64
-        while lane < 4u64 {
+        while lane < 8u64 {
             let oo = (i + lane) * 3u64
             out_pos3[oo] = pxa[lane]
             out_pos3[oo + 1u64] = pya[lane]
@@ -265,7 +284,7 @@ pub fn native_rsx_gerstner_wave_batch(
             out_norm3[oo + 2u64] = nza[lane]
             lane += 1u64
         }
-        i += 4u64
+        i += 8u64
     }
 
     while i < n {
@@ -372,7 +391,7 @@ pub fn native_rsx_gerstner_wave_batch(
 // Returns 1 on success, or -1 on invalid/OOB/non-finite/degenerate input.
 // `out_mat16` is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_planar_reflection_mat4(

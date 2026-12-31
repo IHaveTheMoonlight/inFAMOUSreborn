@@ -146,7 +146,7 @@ priv fn tlcf_sphere_aabb_hit(
 // Returns dst_w * dst_h, or -1 on zero dimensions, short slices or output
 // count overflow (both destinations are untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_hiz_minmax_downsample_2x2(
@@ -178,6 +178,8 @@ pub fn native_rsx_hiz_minmax_downsample_2x2(
 
     let one_v = std.simd.f32x4.splat(1.0f32)
     let zero_v = std.simd.f32x4.splat(0.0f32)
+    let one_v8 = std.simd.f32x8.splat(1.0f32)
+    let zero_v8 = std.simd.f32x8.splat(0.0f32)
 
     let y: u64 = 0u64
     while y < dh {
@@ -191,7 +193,49 @@ pub fn native_rsx_hiz_minmax_downsample_2x2(
         while x < dw {
             let x0 = x * 2u64
             let dst_off = dst_row + x
-            if x + 2u64 <= dw && x0 + 4u64 <= sw {
+            if x + 4u64 <= dw && x0 + 8u64 <= sw {
+                // Four destination texels: eight contiguous samples per row.
+                let r0_min = std.simd.f32x8.load_slice(src_min, row0 + x0)
+                let r1_min = std.simd.f32x8.load_slice(src_min, row1 + x0)
+                let r0m = std.simd.f32x8.select(
+                    r0_min != r0_min,
+                    one_v8,
+                    r0_min,
+                )
+                let r1m = std.simd.f32x8.select(
+                    r1_min != r1_min,
+                    one_v8,
+                    r1_min,
+                )
+                let vmin = std.simd.f32x8.to_array(
+                    std.simd.f32x8.min(r0m, r1m),
+                )
+                dst_min[dst_off] = tlcf_min2(vmin[0], vmin[1])
+                dst_min[dst_off + 1u64] = tlcf_min2(vmin[2], vmin[3])
+                dst_min[dst_off + 2u64] = tlcf_min2(vmin[4], vmin[5])
+                dst_min[dst_off + 3u64] = tlcf_min2(vmin[6], vmin[7])
+
+                let r0_max = std.simd.f32x8.load_slice(src_max, row0 + x0)
+                let r1_max = std.simd.f32x8.load_slice(src_max, row1 + x0)
+                let r0x = std.simd.f32x8.select(
+                    r0_max != r0_max,
+                    zero_v8,
+                    r0_max,
+                )
+                let r1x = std.simd.f32x8.select(
+                    r1_max != r1_max,
+                    zero_v8,
+                    r1_max,
+                )
+                let vmax = std.simd.f32x8.to_array(
+                    std.simd.f32x8.max(r0x, r1x),
+                )
+                dst_max[dst_off] = tlcf_max2(vmax[0], vmax[1])
+                dst_max[dst_off + 1u64] = tlcf_max2(vmax[2], vmax[3])
+                dst_max[dst_off + 2u64] = tlcf_max2(vmax[4], vmax[5])
+                dst_max[dst_off + 3u64] = tlcf_max2(vmax[6], vmax[7])
+                x += 4u64
+            } else if x + 2u64 <= dw && x0 + 4u64 <= sw {
                 // Two destination texels: four contiguous samples per row.
                 let r0_min = std.simd.f32x4.load_slice(src_min, row0 + x0)
                 let r1_min = std.simd.f32x4.load_slice(src_min, row1 + x0)
@@ -266,7 +310,7 @@ pub fn native_rsx_hiz_minmax_downsample_2x2(
 // Returns total_tiles, or -1 on zero dimensions, short slices or output count
 // overflow (out_tile_min and out_tile_max are untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_tile_depth_bounds_16x16(
@@ -296,6 +340,8 @@ pub fn native_rsx_tile_depth_bounds_16x16(
 
     let inf_v = std.simd.f32x4.splat(std.f32.INFINITY)
     let neg_inf_v = std.simd.f32x4.neg(inf_v)
+    let inf_v8 = std.simd.f32x8.splat(std.f32.INFINITY)
+    let neg_inf_v8 = std.simd.f32x8.neg(inf_v8)
     let ty: u64 = 0u64
     while ty < tiles_y {
         let y0 = ty * 16u64
@@ -314,6 +360,40 @@ pub fn native_rsx_tile_depth_bounds_16x16(
             while y < y1 {
                 let row = y * w
                 let x = x0
+                while x + 8u64 <= x1 {
+                    let vv = std.simd.f32x8.load_slice(
+                        depth_buf,
+                        row + x,
+                    )
+                    let nan_mask = vv != vv
+                    if std.simd.boolx8.bitmask(nan_mask) != 0xFFu32 {
+                        let min_cand = std.simd.f32x8.select(
+                            nan_mask,
+                            inf_v8,
+                            vv,
+                        )
+                        let max_cand = std.simd.f32x8.select(
+                            nan_mask,
+                            neg_inf_v8,
+                            vv,
+                        )
+                        let cmin = std.simd.f32x8.reduce_min(min_cand)
+                        let cmax = std.simd.f32x8.reduce_max(max_cand)
+                        if !seen {
+                            min_z = cmin
+                            max_z = cmax
+                            seen = true
+                        } else {
+                            if cmin < min_z {
+                                min_z = cmin
+                            }
+                            if cmax > max_z {
+                                max_z = cmax
+                            }
+                        }
+                    }
+                    x += 8u64
+                }
                 while x + 4u64 <= x1 {
                     let vv = std.simd.f32x4.load_slice(
                         depth_buf,
@@ -397,7 +477,7 @@ pub fn native_rsx_tile_depth_bounds_16x16(
 // light_count > 65535, the output index capacity overflows i32, or any slice
 // is too short (out_counts and out_indices are untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_tile_cull_point_lights(
@@ -432,6 +512,7 @@ pub fn native_rsx_tile_cull_point_lights(
     }
 
     let zero_v = std.simd.f32x4.splat(0.0f32)
+    let zero_v8 = std.simd.f32x8.splat(0.0f32)
     let total: u64 = 0u64
     let t: u64 = 0u64
     while t < tc {
@@ -448,9 +529,90 @@ pub fn native_rsx_tile_cull_point_lights(
         let hi_x_v = std.simd.f32x4.splat(max_x)
         let hi_y_v = std.simd.f32x4.splat(max_y)
         let hi_z_v = std.simd.f32x4.splat(max_z)
+        let lo_x_v8 = std.simd.f32x8.splat(min_x)
+        let lo_y_v8 = std.simd.f32x8.splat(min_y)
+        let lo_z_v8 = std.simd.f32x8.splat(min_z)
+        let hi_x_v8 = std.simd.f32x8.splat(max_x)
+        let hi_y_v8 = std.simd.f32x8.splat(max_y)
+        let hi_z_v8 = std.simd.f32x8.splat(max_z)
         let base_out = t * cap
         let count: u64 = 0u64
         let li: u64 = 0u64
+        while li + 8u64 <= lc && count < cap {
+            let lbase = li * 4u64
+            let l0 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase),
+            )
+            let l1 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 4u64),
+            )
+            let l2 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 8u64),
+            )
+            let l3 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 12u64),
+            )
+            let l4 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 16u64),
+            )
+            let l5 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 20u64),
+            )
+            let l6 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 24u64),
+            )
+            let l7 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 28u64),
+            )
+            let lx = std.simd.f32x8.from_array([
+                l0[0], l1[0], l2[0], l3[0],
+                l4[0], l5[0], l6[0], l7[0],
+            ])
+            let ly = std.simd.f32x8.from_array([
+                l0[1], l1[1], l2[1], l3[1],
+                l4[1], l5[1], l6[1], l7[1],
+            ])
+            let lz = std.simd.f32x8.from_array([
+                l0[2], l1[2], l2[2], l3[2],
+                l4[2], l5[2], l6[2], l7[2],
+            ])
+            let rad = std.simd.f32x8.from_array([
+                l0[3], l1[3], l2[3], l3[3],
+                l4[3], l5[3], l6[3], l7[3],
+            ])
+            let cx = std.simd.f32x8.min(
+                std.simd.f32x8.max(lx, lo_x_v8),
+                hi_x_v8,
+            )
+            let cy = std.simd.f32x8.min(
+                std.simd.f32x8.max(ly, lo_y_v8),
+                hi_y_v8,
+            )
+            let cz = std.simd.f32x8.min(
+                std.simd.f32x8.max(lz, lo_z_v8),
+                hi_z_v8,
+            )
+            let dx = std.simd.f32x8.sub(lx, cx)
+            let dy = std.simd.f32x8.sub(ly, cy)
+            let dz = std.simd.f32x8.sub(lz, cz)
+            let dist_sq = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(dx, dx),
+                    std.simd.f32x8.mul(dy, dy),
+                ),
+                std.simd.f32x8.mul(dz, dz),
+            )
+            let rad_sq = std.simd.f32x8.mul(rad, rad)
+            let hit = (dist_sq <= rad_sq) & (rad >= zero_v8)
+            let bits = std.simd.boolx8.bitmask(hit)
+            while bits != 0u32 && count < cap {
+                let j = bits.trailing_zeros().to_u64()
+                out_indices[base_out + count] = (li + j).to_u16()
+                count += 1u64
+                bits = bits & (bits - 1u32)
+            }
+            li += 8u64
+        }
         while li + 4u64 <= lc && count < cap {
             let lbase = li * 4u64
             let l0 = std.simd.f32x4.to_array(

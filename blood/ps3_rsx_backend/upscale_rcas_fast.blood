@@ -48,6 +48,34 @@ priv fn ups_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
     std.simd.f32x4.to_u32(rounded)
 }
 
+// Round eight f32 channels to [0..255] u32 lanes.
+@inline(always)
+@overflow(wrap)
+priv fn ups_f32x8_to_u32x8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let clamped = std.simd.f32x8.clamp(v, 0.0f32, 255.0f32)
+    let rounded = std.simd.f32x8.add(
+        clamped,
+        std.simd.f32x8.splat(0.5f32),
+    )
+    std.simd.f32x8.to_u32(rounded)
+}
+
+// Unpack two little-endian RGBA8 texels into eight f32 channels.
+@inline(always)
+@overflow(wrap)
+priv fn ups_u32_pair_to_f32x8(p0: u32, p1: u32) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        (p0 & 0xFFu32).to_f32(),
+        ((p0 >> 8u32) & 0xFFu32).to_f32(),
+        ((p0 >> 16u32) & 0xFFu32).to_f32(),
+        ((p0 >> 24u32) & 0xFFu32).to_f32(),
+        (p1 & 0xFFu32).to_f32(),
+        ((p1 >> 8u32) & 0xFFu32).to_f32(),
+        ((p1 >> 16u32) & 0xFFu32).to_f32(),
+        ((p1 >> 24u32) & 0xFFu32).to_f32(),
+    ])
+}
+
 // Pack four rounded channels into one little-endian RGBA8 word.
 @inline(always)
 @overflow(wrap)
@@ -73,7 +101,7 @@ priv fn ups_pack_rgba8(
 // is zero, the destination pixel count overflows i32, or either slice is too
 // short. Destination is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bilinear_scale_rgba8(
@@ -188,7 +216,7 @@ pub fn native_rsx_bilinear_scale_rgba8(
 // Returns dst_w, or -1 when either width is zero, dst_w overflows i32, or
 // either slice is too short. Destination is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bicubic_row_rgba8(
@@ -211,9 +239,10 @@ pub fn native_rsx_bicubic_row_rgba8(
 
     let scale_x = src_w.to_f32() / dst_w.to_f32()
     let max_x = (src_w - 1u32).to_f32()
-    let max_xi = src_w.to_u64() - 1u64
+    let max_xi_u32 = src_w - 1u32
+    let dw = dst_w.to_u64()
     let dx: u64 = 0u64
-    while dx < dst_w.to_u64() {
+    while dx < dw {
         let sx = std.f32.clamp(
             (dx.to_f32() + 0.5f32) * scale_x - 0.5f32,
             0.0f32,
@@ -223,13 +252,13 @@ pub fn native_rsx_bicubic_row_rgba8(
         let t = sx - ix0f
         let ix = ix0f.to_i32().to_u32()
         let xm1 = if ix == 0u32 { 0u32 } else { ix - 1u32 }
-        let xp1 = if ix + 1u32 > src_w - 1u32 {
-            max_xi.to_u32()
+        let xp1 = if ix + 1u32 > max_xi_u32 {
+            max_xi_u32
         } else {
             ix + 1u32
         }
-        let xp2 = if ix + 2u32 > src_w - 1u32 {
-            max_xi.to_u32()
+        let xp2 = if ix + 2u32 > max_xi_u32 {
+            max_xi_u32
         } else {
             ix + 2u32
         }
@@ -278,7 +307,7 @@ pub fn native_rsx_bicubic_row_rgba8(
 // sharpness is out of range / non-finite, the pixel count overflows i32, or
 // either slice is too short. Destination is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rcas_sharpen_2d_rgba8(
@@ -310,6 +339,10 @@ pub fn native_rsx_rcas_sharpen_2d_rgba8(
     let c255_v = std.simd.f32x4.splat(255.0f32)
     let one_v = std.simd.f32x4.splat(1.0f32)
     let four_v = std.simd.f32x4.splat(4.0f32)
+    let neg_sharp_v8 = std.simd.f32x8.splat(-0.18f32 * sharpness)
+    let c255_v8 = std.simd.f32x8.splat(255.0f32)
+    let one_v8 = std.simd.f32x8.splat(1.0f32)
+    let four_v8 = std.simd.f32x8.splat(4.0f32)
     let y: u64 = 0u64
     while y < h64 {
         let yn = if y == 0u64 { 0u64 } else { y - 1u64 }
@@ -319,6 +352,87 @@ pub fn native_rsx_rcas_sharpen_2d_rgba8(
         let row_s = ys * w64 * 4u64
         let x: u64 = 0u64
         while x < w64 {
+            if x >= 1u64 && x + 2u64 < w64 {
+                // Two interior pixels at once with f32x8, no edge clamping.
+                let x4 = x * 4u64
+                let coff = row_c + x4
+                let cp0 = std.bytes.load_u32_le(src, coff)
+                let cp1 = std.bytes.load_u32_le(src, coff + 4u64)
+                let cv = ups_u32_pair_to_f32x8(cp0, cp1)
+                let nv = ups_u32_pair_to_f32x8(
+                    std.bytes.load_u32_le(src, row_n + x4),
+                    std.bytes.load_u32_le(src, row_n + x4 + 4u64),
+                )
+                let sv = ups_u32_pair_to_f32x8(
+                    std.bytes.load_u32_le(src, row_s + x4),
+                    std.bytes.load_u32_le(src, row_s + x4 + 4u64),
+                )
+                let wv = ups_u32_pair_to_f32x8(
+                    std.bytes.load_u32_le(src, row_c + x4 - 4u64),
+                    std.bytes.load_u32_le(src, row_c + x4),
+                )
+                let ev = ups_u32_pair_to_f32x8(
+                    std.bytes.load_u32_le(src, row_c + x4 + 4u64),
+                    std.bytes.load_u32_le(src, row_c + x4 + 8u64),
+                )
+                let min4 = std.simd.f32x8.min(
+                    std.simd.f32x8.min(nv, sv),
+                    std.simd.f32x8.min(wv, ev),
+                )
+                let max4 = std.simd.f32x8.max(
+                    std.simd.f32x8.max(nv, sv),
+                    std.simd.f32x8.max(wv, ev),
+                )
+                let lobe_raw = std.simd.f32x8.div(
+                    std.simd.f32x8.mul(
+                        neg_sharp_v8,
+                        std.simd.f32x8.min(
+                            min4,
+                            std.simd.f32x8.sub(c255_v8, max4),
+                        ),
+                    ),
+                    std.simd.f32x8.max(max4, one_v8),
+                )
+                let lobe = std.simd.f32x8.clamp(
+                    lobe_raw,
+                    -0.18f32,
+                    0.0f32,
+                )
+                let neigh = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.add(nv, sv),
+                        wv,
+                    ),
+                    ev,
+                )
+                let out = std.simd.f32x8.div(
+                    std.simd.f32x8.add(
+                        cv,
+                        std.simd.f32x8.mul(lobe, neigh),
+                    ),
+                    std.simd.f32x8.add(
+                        one_v8,
+                        std.simd.f32x8.mul(four_v8, lobe),
+                    ),
+                )
+                let ch = std.simd.u32x8.to_array(
+                    ups_f32x8_to_u32x8(out),
+                )
+                let a0 = (cp0 >> 24u32) & 0xFFu32
+                let a1 = (cp1 >> 24u32) & 0xFFu32
+                std.bytes.store_u32_le_slice(
+                    mut dst,
+                    coff,
+                    ups_pack_rgba8(ch[0], ch[1], ch[2], a0),
+                )
+                std.bytes.store_u32_le_slice(
+                    mut dst,
+                    coff + 4u64,
+                    ups_pack_rgba8(ch[4], ch[5], ch[6], a1),
+                )
+                x += 2u64
+                continue
+            }
             let xw = if x == 0u64 { 0u64 } else { x - 1u64 }
             let xe = if x + 1u64 >= w64 { w64 - 1u64 } else { x + 1u64 }
             let x4 = x * 4u64

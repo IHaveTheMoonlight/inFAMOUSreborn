@@ -114,7 +114,9 @@ static inline struct timespec sync2_deadline_usec(clockid_t clk, u64 timeoutUsec
     return ts;
 }
 
-static inline void sync2_cond_init(pthread_cond_t* cv)
+/* Out of line: the condattr/mutexattr locals otherwise force a stack canary
+ * and duplicate init sequences into every caller. */
+static SYNC2_NOINLINE void sync2_cond_init(pthread_cond_t* cv)
 {
 #if defined(__linux__)
     pthread_condattr_t cattr;
@@ -125,6 +127,15 @@ static inline void sync2_cond_init(pthread_cond_t* cv)
 #else
     pthread_cond_init(cv, NULL);
 #endif
+}
+
+static SYNC2_NOINLINE void sync2_mutex_init_recursive(pthread_mutex_t* mtx)
+{
+    pthread_mutexattr_t mattr;
+    pthread_mutexattr_init(&mattr);
+    pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(mtx, &mattr);
+    pthread_mutexattr_destroy(&mattr);
 }
 
 #if defined(__linux__)
@@ -222,7 +233,9 @@ s32 cellSync2MutexInit(CellSync2Mutex* mutex, const CellSync2MutexAttribute* att
     if (!mutex) return CELL_SYNC2_ERROR_NULL_POINTER;
 
     Sync2MutexInternal* m = (Sync2MutexInternal*)mutex;
-    memset(m, 0, sizeof(Sync2MutexInternal));
+    m->initialized = 0u;
+    m->lockCount = 0u;
+    m->ownerThread = 0u;
     m->recursive = attr_ea
         ? ((const CellSync2MutexAttribute*)sync2_guest_ptr(attr_ea))->recursive
         : 0;
@@ -230,15 +243,10 @@ s32 cellSync2MutexInit(CellSync2Mutex* mutex, const CellSync2MutexAttribute* att
 #ifdef _WIN32
     InitializeCriticalSection(&m->cs);
 #else
-    if (m->recursive) {
-        pthread_mutexattr_t mattr;
-        pthread_mutexattr_init(&mattr);
-        pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&m->mtx, &mattr);
-        pthread_mutexattr_destroy(&mattr);
-    } else {
+    if (m->recursive)
+        sync2_mutex_init_recursive(&m->mtx);
+    else
         pthread_mutex_init(&m->mtx, NULL);
-    }
 #endif
     SYNC2_STORE_REL(&m->initialized, 1u);
 
@@ -362,7 +370,7 @@ s32 cellSync2CondInit(CellSync2Cond* cond, CellSync2Mutex* mutex,
     if (!cond || !mutex) return CELL_SYNC2_ERROR_NULL_POINTER;
 
     Sync2CondInternal* c = (Sync2CondInternal*)cond;
-    memset(c, 0, sizeof(Sync2CondInternal));
+    c->initialized = 0u;
     c->mutex = (Sync2MutexInternal*)mutex;
 
 #ifdef _WIN32
@@ -741,9 +749,14 @@ s32 cellSync2QueueInit(CellSync2Queue* queue, void* buffer,
     if (elemSize == 0 || depth == 0) return CELL_SYNC2_ERROR_INVAL;
 
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
-    memset(q, 0, sizeof(Sync2QueueInternal));
+    q->initialized = 0u;
+    q->head = 0u;
+    q->tail = 0u;
+    q->count = 0u;
     q->depth = depth;
     q->elemSize = elemSize;
+    q->pushWaiters = 0u;
+    q->popWaiters = 0u;
     q->buffer = (u8*)buffer;
 
     memset(buffer, 0, (size_t)elemSize * depth);

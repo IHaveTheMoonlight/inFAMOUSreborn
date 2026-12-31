@@ -242,12 +242,18 @@ pub fn CellPadData.read_guest(vm: ps3_vm.GuestVm, ea: u32) -> CellPadData {
         if slot >= 0i32 {
             let view = vm.chunks[slot.to_u64()].view_of()
             out.len = ps3_core.read_be_u32(view, off0).to_i32()
-            let i: u64 = 0u64
-            while i < 32u64 {
-                let at = off0 + 4u64 + i * 4u64
-                out.button[i * 2u64] = ps3_core.read_be_u16(view, at)
-                out.button[i * 2u64 + 1u64] = ps3_core.read_be_u16(view, at + 2u64)
-                i += 1u64
+            let blk: u64 = 0u64
+            while blk < 4u64 {
+                let raw = std.simd.u8x32.load(view, off0 + 4u64 + blk * 32u64)
+                let bb = std.simd.u8x32.to_array(raw)
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    let b = j * 2u64
+                    out.button[blk * 16u64 + j] = (bb[b].to_u16() << 8u16)
+                        | bb[b + 1u64].to_u16()
+                    j += 1u64
+                }
+                blk += 1u64
             }
             return out
         }

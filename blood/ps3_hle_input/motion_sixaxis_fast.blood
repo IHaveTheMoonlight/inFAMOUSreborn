@@ -127,30 +127,28 @@ pub fn native_input_button_edges_debounce(
     let old_stable = stable_mask[0]
     let threshold = debounce_frames.to_u32()
     let diff = raw_mask ^ old_stable
-    // Unchanged bits always reset to zero; start from an all-zero scratch table
-    // and only touch the (usually few) bits whose raw state changed.
+    // Unchanged bits always reset to zero; snapshot the 32 counters once,
+    // clear them with one u8x32 store, then update only changed bits.
     let flip_mask: u32 = 0u32
     if diff == 0u32 {
         std.simd.u8x32.store_slice(std.simd.u8x32.splat(0u8), mut counters, 0u64)
     } else {
-        let next_counts: [u8; 32] = [0u8; 32]
+        let old_counts = std.simd.u8x32.to_array(
+            std.simd.u8x32.load_slice(counters, 0u64),
+        )
+        std.simd.u8x32.store_slice(std.simd.u8x32.splat(0u8), mut counters, 0u64)
         let pending = diff
         while pending != 0u32 {
             let b = std.u32.trailing_zeros(pending)
             let idx = b.to_u64()
-            let next = counters[idx].to_u32() + 1u32
+            let next = old_counts[idx].to_u32() + 1u32
             if next >= threshold {
                 flip_mask = flip_mask | (1u32 << b)
             } else {
-                next_counts[idx] = next.to_u8()
+                counters[idx] = next.to_u8()
             }
             pending = pending & (pending - 1u32)
         }
-        std.simd.u8x32.store_slice(
-            std.simd.u8x32.load_slice(next_counts, 0u64),
-            mut counters,
-            0u64,
-        )
     }
     let new_stable = old_stable ^ flip_mask
 
@@ -212,20 +210,34 @@ pub fn native_input_rumble_envelope_eval(
         1.0f32 - (e - hold_end).to_f32() / release.to_f32()
     }
 
-    out_motors[0] = sixaxis_fast_motor_u8(peak_large, scale)
-    out_motors[1] = sixaxis_fast_motor_u8(peak_small, scale)
+    if std.f32.is_nan(scale) {
+        out_motors[0] = 0u8
+        out_motors[1] = 0u8
+        return 1i32
+    }
+    let s = std.f32.clamp(scale, 0.0f32, 1.0f32)
+    let sv = std.simd.f32x8.splat(s)
+    let peak_v = std.simd.f32x8.from_array([
+        peak_large.to_f32(),
+        peak_small.to_f32(),
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+    ])
+    let vv = std.simd.f32x8.to_array(std.simd.f32x8.mul(peak_v, sv))
+    out_motors[0] = sixaxis_fast_motor_scaled_u8(peak_large, vv[0])
+    out_motors[1] = sixaxis_fast_motor_scaled_u8(peak_small, vv[1])
     1i32
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn sixaxis_fast_motor_u8(peak: u8, scale: f32) -> u8 {
-    if std.f32.is_nan(scale) {
-        return 0u8
-    }
-    let s = std.f32.clamp(scale, 0.0f32, 1.0f32)
+priv fn sixaxis_fast_motor_scaled_u8(peak: u8, scaled: f32) -> u8 {
     let peak_f = peak.to_f32()
-    let v = std.f32.round_ties_even(peak_f * s)
+    let v = std.f32.round_ties_even(scaled)
     if v <= 0.0f32 {
         return 0u8
     }

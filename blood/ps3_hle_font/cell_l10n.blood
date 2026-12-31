@@ -459,6 +459,44 @@ pub fn utf16_to_utf8(utf16: [u16]) -> Result<Vec<u8>, i32> {
     let pos: u64 = 0u64
     while pos < n {
         if utf16[pos] < 0x80u16 {
+            while pos + 32u64 <= n {
+                let ascii = true
+                let k: u64 = 0u64
+                while k < 32u64 {
+                    if utf16[pos + k] >= 0x80u16 {
+                        ascii = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if !ascii { break }
+                let block: [u8; 32] = [0u8; 32]
+                k = 0u64
+                while k < 32u64 {
+                    block[k] = utf16[pos + k].to_u8()
+                    k += 1u64
+                }
+                out.push_bytes(block)
+                pos += 32u64
+            }
+            while pos + 8u64 <= n {
+                if utf16[pos] >= 0x80u16 || utf16[pos + 1u64] >= 0x80u16
+                    || utf16[pos + 2u64] >= 0x80u16 || utf16[pos + 3u64] >= 0x80u16
+                    || utf16[pos + 4u64] >= 0x80u16 || utf16[pos + 5u64] >= 0x80u16
+                    || utf16[pos + 6u64] >= 0x80u16 || utf16[pos + 7u64] >= 0x80u16
+                {
+                    break
+                }
+                out.push(utf16[pos].to_u8())
+                out.push(utf16[pos + 1u64].to_u8())
+                out.push(utf16[pos + 2u64].to_u8())
+                out.push(utf16[pos + 3u64].to_u8())
+                out.push(utf16[pos + 4u64].to_u8())
+                out.push(utf16[pos + 5u64].to_u8())
+                out.push(utf16[pos + 6u64].to_u8())
+                out.push(utf16[pos + 7u64].to_u8())
+                pos += 8u64
+            }
             while pos < n && utf16[pos] < 0x80u16 {
                 out.push(utf16[pos].to_u8())
                 pos += 1u64
@@ -522,6 +560,35 @@ pub fn utf16_to_utf32(utf16: [u16]) -> Result<Vec<u32>, i32> {
     let pos: u64 = 0u64
     while pos < n {
         if utf16[pos] < 0x80u16 {
+            while pos + 8u64 <= n {
+                if utf16[pos] >= 0x80u16 || utf16[pos + 1u64] >= 0x80u16
+                    || utf16[pos + 2u64] >= 0x80u16 || utf16[pos + 3u64] >= 0x80u16
+                    || utf16[pos + 4u64] >= 0x80u16 || utf16[pos + 5u64] >= 0x80u16
+                    || utf16[pos + 6u64] >= 0x80u16 || utf16[pos + 7u64] >= 0x80u16
+                {
+                    break
+                }
+                let w = std.simd.u32x8.from_array([
+                    utf16[pos].to_u32(),
+                    utf16[pos + 1u64].to_u32(),
+                    utf16[pos + 2u64].to_u32(),
+                    utf16[pos + 3u64].to_u32(),
+                    utf16[pos + 4u64].to_u32(),
+                    utf16[pos + 5u64].to_u32(),
+                    utf16[pos + 6u64].to_u32(),
+                    utf16[pos + 7u64].to_u32(),
+                ])
+                let wa = std.simd.u32x8.to_array(w)
+                out.push(wa[0])
+                out.push(wa[1])
+                out.push(wa[2])
+                out.push(wa[3])
+                out.push(wa[4])
+                out.push(wa[5])
+                out.push(wa[6])
+                out.push(wa[7])
+                pos += 8u64
+            }
             while pos < n && utf16[pos] < 0x80u16 {
                 out.push(utf16[pos].to_u32())
                 pos += 1u64
@@ -629,6 +696,31 @@ pub fn utf16_to_utf8_size(utf16: [u16]) -> Result<u32, i32> {
     let pos: u64 = 0u64
     while pos < n {
         if utf16[pos] < 0x80u16 {
+            while pos + 32u64 <= n {
+                let ascii = true
+                let k: u64 = 0u64
+                while k < 32u64 {
+                    if utf16[pos + k] >= 0x80u16 {
+                        ascii = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if !ascii { break }
+                count += 32u32
+                pos += 32u64
+            }
+            while pos + 8u64 <= n {
+                if utf16[pos] >= 0x80u16 || utf16[pos + 1u64] >= 0x80u16
+                    || utf16[pos + 2u64] >= 0x80u16 || utf16[pos + 3u64] >= 0x80u16
+                    || utf16[pos + 4u64] >= 0x80u16 || utf16[pos + 5u64] >= 0x80u16
+                    || utf16[pos + 6u64] >= 0x80u16 || utf16[pos + 7u64] >= 0x80u16
+                {
+                    break
+                }
+                count += 8u32
+                pos += 8u64
+            }
             while pos < n && utf16[pos] < 0x80u16 {
                 count += 1u32
                 pos += 1u64
@@ -713,6 +805,30 @@ priv fn decode_to_utf32(src_encoding: u32, src: [u8]) -> Result<Vec<u32>, i32> {
         let count = src.len() >> 1u64
         let out = Vec.with_capacity<u32>(count)
         let i: u64 = 0u64
+        let zero8 = std.simd.u8x32.splat(0u8)
+        let ascii8 = std.simd.u8x32.splat(0x80u8)
+        let high_zero_mask: u32 = if be { 0x55555555u32 } else { 0xAAAAAAAAu32 }
+        while i + 16u64 <= count {
+            let chunk = std.simd.u8x32.load(src, i * 2u64)
+            if std.simd.boolx32.bitmask(chunk < ascii8) != 0xFFFFFFFFu32 {
+                break
+            }
+            let zbits = std.simd.boolx32.bitmask(chunk == zero8)
+            if (zbits & high_zero_mask) != high_zero_mask {
+                break
+            }
+            let j: u64 = 0u64
+            while j < 16u64 {
+                let word = if be {
+                    ps3_core.read_be_u16(src, (i + j) * 2u64)
+                } else {
+                    ps3_core.read_le_u16(src, (i + j) * 2u64)
+                }
+                out.push(word.to_u32())
+                j += 1u64
+            }
+            i += 16u64
+        }
         while i < count {
             let w = if be {
                 ps3_core.read_be_u16(src, i * 2u64)
@@ -828,7 +944,34 @@ priv fn encode_from_utf32(dst_encoding: u32, cps: [u32]) -> Result<Vec<u8>, i32>
     if dst_encoding == L10N_UTF16BE || dst_encoding == L10N_UTF16LE {
         let be = dst_encoding == L10N_UTF16BE
         let out = Vec.with_capacity<u8>(cps.len() * 2u64)
-        for i in 0u64..cps.len() {
+        let fast: u64 = 0u64
+        while fast + 16u64 <= cps.len() {
+            let ascii = true
+            let k: u64 = 0u64
+            while k < 16u64 {
+                if cps[fast + k] >= 0x80u32 {
+                    ascii = false
+                    break
+                }
+                k += 1u64
+            }
+            if !ascii { break }
+            let block: [u8; 32] = [0u8; 32]
+            k = 0u64
+            while k < 16u64 {
+                let c = cps[fast + k].to_u8()
+                if be {
+                    block[k * 2u64 + 1u64] = c
+                } else {
+                    block[k * 2u64] = c
+                }
+                k += 1u64
+            }
+            out.push_bytes(block)
+            fast += 16u64
+        }
+        let i = fast
+        while i < cps.len() {
             let cp = cps[i]
             if cp < 0x10000u32 {
                 if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
@@ -860,6 +1003,7 @@ priv fn encode_from_utf32(dst_encoding: u32, cps: [u32]) -> Result<Vec<u8>, i32>
             } else {
                 return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
             }
+            i += 1u64
         }
         return .Ok(out)
     }

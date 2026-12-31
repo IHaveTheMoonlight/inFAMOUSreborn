@@ -58,6 +58,15 @@ priv fn flay_pack_unit_channel(v: f32) -> u32 {
     std.f32.to_u32_sat(std.f32.round(clamped * 255.0f32))
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn flay_pack_scaled_abgr(a: [f32; 8], off: u64) -> u32 {
+    (std.f32.to_u32_sat(std.f32.round(a[off + 3u64])) << 24u32)
+        | (std.f32.to_u32_sat(std.f32.round(a[off + 2u64])) << 16u32)
+        | (std.f32.to_u32_sat(std.f32.round(a[off + 1u64])) << 8u32)
+        | std.f32.to_u32_sat(std.f32.round(a[off]))
+}
+
 // ----------------------------------------------------------------------------
 // 1. Greedy ASCII word-wrap into [start_idx, byte_len, width_px] line records.
 //
@@ -297,14 +306,16 @@ pub fn native_font_emit_glyph_quads_f32(
     let i: u64 = 0u64
     while i < count {
         let mb = i * 9u64
-        let bearing_x = glyph_metrics9[mb]
-        let bearing_y = glyph_metrics9[mb + 1u64]
-        let width = glyph_metrics9[mb + 2u64]
-        let height = glyph_metrics9[mb + 3u64]
-        let advance_x = glyph_metrics9[mb + 4u64]
-        let u0 = glyph_metrics9[mb + 5u64]
-        let v0 = glyph_metrics9[mb + 6u64]
-        let u1 = glyph_metrics9[mb + 7u64]
+        let mv = std.simd.f32x8.load_slice(glyph_metrics9, mb)
+        let m = std.simd.f32x8.to_array(mv)
+        let bearing_x = m[0]
+        let bearing_y = m[1]
+        let width = m[2]
+        let height = m[3]
+        let advance_x = m[4]
+        let u0 = m[5]
+        let v0 = m[6]
+        let u1 = m[7]
         let v1 = glyph_metrics9[mb + 8u64]
 
         let x0 = pen_x + bearing_x * scale
@@ -313,14 +324,8 @@ pub fn native_font_emit_glyph_quads_f32(
         let y1 = y0 + height * scale
 
         let ob = i * 8u64
-        out_quads8[ob] = x0
-        out_quads8[ob + 1u64] = y0
-        out_quads8[ob + 2u64] = x1
-        out_quads8[ob + 3u64] = y1
-        out_quads8[ob + 4u64] = u0
-        out_quads8[ob + 5u64] = v0
-        out_quads8[ob + 6u64] = u1
-        out_quads8[ob + 7u64] = v1
+        let quad = std.simd.f32x8.from_array([x0, y0, x1, y1, u0, v0, u1, v1])
+        std.simd.f32x8.store_slice(quad, mut out_quads8, ob)
 
         pen_x += advance_x * scale
         i += 1u64
@@ -360,6 +365,49 @@ pub fn native_font_pack_rgba_f32_to_abgr8(
     let vzero = std.simd.f32x8.splat(0.0f32)
     let v255 = std.simd.f32x8.splat(255.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 4u64
+        let raw0 = std.simd.f32x8.load_slice(rgba_f32, base)
+        let raw1 = std.simd.f32x8.load_slice(rgba_f32, base + 8u64)
+        let raw2 = std.simd.f32x8.load_slice(rgba_f32, base + 16u64)
+        let raw3 = std.simd.f32x8.load_slice(rgba_f32, base + 24u64)
+        let safe0 = std.simd.f32x8.select(raw0 != raw0, vzero, raw0)
+        let safe1 = std.simd.f32x8.select(raw1 != raw1, vzero, raw1)
+        let safe2 = std.simd.f32x8.select(raw2 != raw2, vzero, raw2)
+        let safe3 = std.simd.f32x8.select(raw3 != raw3, vzero, raw3)
+        let scaled0 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(safe0, 0.0f32, 1.0f32),
+            v255,
+        )
+        let scaled1 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(safe1, 0.0f32, 1.0f32),
+            v255,
+        )
+        let scaled2 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(safe2, 0.0f32, 1.0f32),
+            v255,
+        )
+        let scaled3 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(safe3, 0.0f32, 1.0f32),
+            v255,
+        )
+        let a0 = std.simd.f32x8.to_array(scaled0)
+        let a1 = std.simd.f32x8.to_array(scaled1)
+        let a2 = std.simd.f32x8.to_array(scaled2)
+        let a3 = std.simd.f32x8.to_array(scaled3)
+        let packed = std.simd.u32x8.from_array([
+            flay_pack_scaled_abgr(a0, 0u64),
+            flay_pack_scaled_abgr(a0, 4u64),
+            flay_pack_scaled_abgr(a1, 0u64),
+            flay_pack_scaled_abgr(a1, 4u64),
+            flay_pack_scaled_abgr(a2, 0u64),
+            flay_pack_scaled_abgr(a2, 4u64),
+            flay_pack_scaled_abgr(a3, 0u64),
+            flay_pack_scaled_abgr(a3, 4u64),
+        ])
+        std.simd.u32x8.store_slice(packed, mut out_abgr8, i)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let base = i * 4u64
         let raw0 = std.simd.f32x8.load_slice(rgba_f32, base)
@@ -376,23 +424,12 @@ pub fn native_font_pack_rgba_f32_to_abgr8(
         )
         let a0 = std.simd.f32x8.to_array(scaled0)
         let a1 = std.simd.f32x8.to_array(scaled1)
-        let p0 = (std.f32.to_u32_sat(std.f32.round(a0[3])) << 24u32)
-            | (std.f32.to_u32_sat(std.f32.round(a0[2])) << 16u32)
-            | (std.f32.to_u32_sat(std.f32.round(a0[1])) << 8u32)
-            | std.f32.to_u32_sat(std.f32.round(a0[0]))
-        let p1 = (std.f32.to_u32_sat(std.f32.round(a0[7])) << 24u32)
-            | (std.f32.to_u32_sat(std.f32.round(a0[6])) << 16u32)
-            | (std.f32.to_u32_sat(std.f32.round(a0[5])) << 8u32)
-            | std.f32.to_u32_sat(std.f32.round(a0[4]))
-        let p2 = (std.f32.to_u32_sat(std.f32.round(a1[3])) << 24u32)
-            | (std.f32.to_u32_sat(std.f32.round(a1[2])) << 16u32)
-            | (std.f32.to_u32_sat(std.f32.round(a1[1])) << 8u32)
-            | std.f32.to_u32_sat(std.f32.round(a1[0]))
-        let p3 = (std.f32.to_u32_sat(std.f32.round(a1[7])) << 24u32)
-            | (std.f32.to_u32_sat(std.f32.round(a1[6])) << 16u32)
-            | (std.f32.to_u32_sat(std.f32.round(a1[5])) << 8u32)
-            | std.f32.to_u32_sat(std.f32.round(a1[4]))
-        let packed = std.simd.u32x4.from_array([p0, p1, p2, p3])
+        let packed = std.simd.u32x4.from_array([
+            flay_pack_scaled_abgr(a0, 0u64),
+            flay_pack_scaled_abgr(a0, 4u64),
+            flay_pack_scaled_abgr(a1, 0u64),
+            flay_pack_scaled_abgr(a1, 4u64),
+        ])
         std.simd.u32x4.store_slice(packed, mut out_abgr8, i)
         i += 4u64
     }

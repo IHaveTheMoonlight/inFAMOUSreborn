@@ -480,8 +480,14 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     }
     if (c221 && !(g_abx & 0x200000)) {   /* v221A: no store when nothing changes */
         const unsigned char bit = (unsigned char)(1u << (line & 7));
-        if (!(__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) & bit))
+        if (!(__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) & bit)) {
             __atomic_fetch_or(&s_coh_bitmap[line >> 3], bit, __ATOMIC_SEQ_CST);
+            /* Mirror bit0 only when the line's reservation bit is new: bit0 is
+             * never cleared and v243a_lean_try's enable scan copies every bit set
+             * before the mirror flag turns on (Dekker covers a concurrent first
+             * reserve), so an existing reservation bit already has bit0 set. */
+            v243a_mirror(line);
+        }
         if (!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED))
             __atomic_store_n(&s_coh_armed, 1, __ATOMIC_RELEASE);
     } else {
@@ -490,8 +496,8 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
         __atomic_fetch_or(&s_coh_bitmap[line >> 3], (unsigned char)(1u << (line & 7)), __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED))
             __atomic_store_n(&s_coh_armed, 1, __ATOMIC_RELEASE);
+        v243a_mirror(line);
     }
-    v243a_mirror(line);   /* v243A: before the reservation becomes observable, like the bitmap bit (no-op while off) */
 
     if (!ctx) return;
     if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
@@ -759,9 +765,7 @@ static inline __attribute__((always_inline)) void coh_notify_write_entry(
 {
     const unsigned s = (ea >> SPU_COH_LINE_SHIFT) & __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED);
     const uint64_t* const rm = g_ll[s].resv_mask;
-    if (__builtin_expect(rm[0] == 0ull, 1)) {
-        if (rm[1] == 0ull && rm[2] == 0ull && rm[3] == 0ull) return;
-    }
+    if (__builtin_expect((rm[0] | rm[1] | rm[2] | rm[3]) == 0ull, 1)) return;
     coh_notify_write_slow(ea, self, log_why);
 }
 

@@ -58,27 +58,44 @@ typedef struct {
 
 static K2CContext s_contexts[MAX_K2C_HANDLES];
 
-/* US-101 layout tables */
-static const char s_unshifted_symbols[] = {
-    /* 0x2D - 0x38: - = [ ] \ # ; ' ` , . / */
-    '-', '=', '[', ']', '\\', '#', ';', '\'', '`', ',', '.', '/'
-};
+/* US-101 layout tables, indexed by HID usage - HID_KEY_A (0x04..0x38).
+ * Bit 15 marks A-Z so Caps Lock can toggle bit 5 without a range branch. */
+#define K2C_ALPHA 0x8000u
+#define K2C_LETTER(c) ((u16)(K2C_ALPHA | (u8)(c)))
 
-static const char s_shifted_symbols[] = {
-    '_', '+', '{', '}', '|', '~', ':', '"', '~', '<', '>', '?'
-};
-
-static const char s_shifted_numbers[] = {
-    '!', '@', '#', '$', '%', '^', '&', '*', '(', ')'
-};
-
-static const char s_unshifted_numbers[] = {
-    '1', '2', '3', '4', '5', '6', '7', '8', '9', '0'
-};
-
-/* HID 0x28 - 0x2C: Enter, Escape, Backspace, Tab, Space */
-static const u16 s_special_chars[] = {
-    '\n', 0x1B, 0x08, '\t', ' '
+static const u16 s_k2c_map[2][HID_KEY_SLASH - HID_KEY_A + 1] = {
+    {
+        /* 0x04 - 0x1D: a-z */
+        K2C_LETTER('a'), K2C_LETTER('b'), K2C_LETTER('c'), K2C_LETTER('d'),
+        K2C_LETTER('e'), K2C_LETTER('f'), K2C_LETTER('g'), K2C_LETTER('h'),
+        K2C_LETTER('i'), K2C_LETTER('j'), K2C_LETTER('k'), K2C_LETTER('l'),
+        K2C_LETTER('m'), K2C_LETTER('n'), K2C_LETTER('o'), K2C_LETTER('p'),
+        K2C_LETTER('q'), K2C_LETTER('r'), K2C_LETTER('s'), K2C_LETTER('t'),
+        K2C_LETTER('u'), K2C_LETTER('v'), K2C_LETTER('w'), K2C_LETTER('x'),
+        K2C_LETTER('y'), K2C_LETTER('z'),
+        /* 0x1E - 0x27: 1-9, 0 */
+        '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',
+        /* 0x28 - 0x2C: Enter, Escape, Backspace, Tab, Space */
+        '\n', 0x1B, 0x08, '\t', ' ',
+        /* 0x2D - 0x38: - = [ ] \ # ; ' ` , . / */
+        '-', '=', '[', ']', '\\', '#', ';', '\'', '`', ',', '.', '/'
+    },
+    {
+        /* 0x04 - 0x1D: A-Z */
+        K2C_LETTER('A'), K2C_LETTER('B'), K2C_LETTER('C'), K2C_LETTER('D'),
+        K2C_LETTER('E'), K2C_LETTER('F'), K2C_LETTER('G'), K2C_LETTER('H'),
+        K2C_LETTER('I'), K2C_LETTER('J'), K2C_LETTER('K'), K2C_LETTER('L'),
+        K2C_LETTER('M'), K2C_LETTER('N'), K2C_LETTER('O'), K2C_LETTER('P'),
+        K2C_LETTER('Q'), K2C_LETTER('R'), K2C_LETTER('S'), K2C_LETTER('T'),
+        K2C_LETTER('U'), K2C_LETTER('V'), K2C_LETTER('W'), K2C_LETTER('X'),
+        K2C_LETTER('Y'), K2C_LETTER('Z'),
+        /* 0x1E - 0x27: ! @ # $ % ^ & * ( ) */
+        '!', '@', '#', '$', '%', '^', '&', '*', '(', ')',
+        /* 0x28 - 0x2C: Enter, Escape, Backspace, Tab, Space */
+        '\n', 0x1B, 0x08, '\t', ' ',
+        /* 0x2D - 0x38: _ + { } | ~ : " ~ < > ? */
+        '_', '+', '{', '}', '|', '~', ':', '"', '~', '<', '>', '?'
+    }
 };
 
 static PPU_MEM_NOINLINE void k2c_trace_open(u32 arrangement)
@@ -131,46 +148,28 @@ s32 cellKey2CharKeyCodeToChar(CellKey2CharHandle handle,
                                u32 mkey, u32 led, u16 rawcode,
                                u16* charCode, u32* charNum)
 {
-    if (PPU_MEM_UNLIKELY(handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use))
-        return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
+    if (PPU_MEM_UNLIKELY(handle >= MAX_K2C_HANDLES ||
+                         !s_contexts[handle].in_use ||
+                         !charCode || !charNum))
+        return (s32)((handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
+                     ? CELL_K2C_ERROR_INVALID_HANDLE
+                     : CELL_K2C_ERROR_INVALID_PARAMETER);
 
-    if (PPU_MEM_UNLIKELY(!charCode || !charNum))
-        return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
-
-    const int shift = (mkey & MKEY_SHIFT) != 0;
-    const int caps  = (led & LED_CAPS_LOCK) != 0;
-    const u32 code = rawcode;
-    u32 out = 0;
-    u32 count = 0;
-
-    if (code >= HID_KEY_A && code <= HID_KEY_Z) {
-        /* Letters A-Z (HID 0x04 - 0x1D) */
-        char base = (char)('a' + (code - HID_KEY_A));
-        if (shift ^ caps) /* XOR: shift or caps but not both */
-            base = (char)(base - 32); /* to uppercase */
-        out = (u16)base;
-        count = 1;
-    } else if (code >= HID_KEY_1 && code <= HID_KEY_0) {
-        /* Numbers 1-9, 0 (HID 0x1E - 0x27) */
-        const u32 idx = code - HID_KEY_1;
-        out = (u16)(shift ? s_shifted_numbers[idx] : s_unshifted_numbers[idx]);
-        count = 1;
-    } else if (code >= HID_KEY_ENTER && code <= HID_KEY_SPACE) {
-        out = s_special_chars[code - HID_KEY_ENTER];
-        count = 1;
-    } else if (code >= HID_KEY_MINUS && code <= HID_KEY_SLASH) {
-        /* Symbol keys (0x2D - 0x38) */
-        const u32 idx = code - HID_KEY_MINUS;
-        if (idx < sizeof(s_unshifted_symbols)) {
-            out = shift ? (u16)s_shifted_symbols[idx]
-                        : (u16)s_unshifted_symbols[idx];
-            count = 1;
-        }
+    const u32 idx = (u32)rawcode - HID_KEY_A;
+    if (PPU_MEM_UNLIKELY(idx > (HID_KEY_SLASH - HID_KEY_A))) {
+        vm_write32((u32)(uintptr_t)charNum, 0);
+        return CELL_OK;
     }
 
-    if (count)
+    const u32 shift = (mkey & MKEY_SHIFT) != 0;
+    const u32 caps  = (led & LED_CAPS_LOCK) != 0;
+    const u32 entry = s_k2c_map[shift][idx];
+    /* Caps Lock flips A-Z case (bit 5), never symbols/digits. */
+    const u32 out = (entry & 0x7FFFu) ^ (((entry >> 15) & caps) << 5);
+
+    if (out)
         charCode[0] = (u16)out;
-    vm_write32((u32)(uintptr_t)charNum, count);
+    vm_write32((u32)(uintptr_t)charNum, out != 0);
     return CELL_OK;
 }
 

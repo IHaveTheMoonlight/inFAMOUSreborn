@@ -1024,7 +1024,6 @@ static EVT_NOINLINE int64_t evt_queue_tryreceive_slow(sys_event_queue_info* q,
     uint8_t* out = (event_addr != 0) ? (uint8_t*)vm_to_host(event_addr) : NULL;
 
     while (total < max_count) {
-        int batch = 0;
         int32_t req = max_count - total;
         if (req > EVT_TRYRECV_CHUNK) req = EVT_TRYRECV_CHUNK;
 
@@ -1036,12 +1035,23 @@ static EVT_NOINLINE int64_t evt_queue_tryreceive_slow(sys_event_queue_info* q,
 
         int32_t avail = q->count;
         int32_t want = (avail < req) ? avail : req;
-        while (batch < want) {
-            local[batch++] = q->buffer[q->head];
-            q->head = evt_ring_next(q->head, q->capacity);
-        }
-        if (batch > 0) {
-            EVT_STORE_RLX32(&q->count, avail - batch);
+        if (want > 0) {
+            int32_t head = q->head;
+            int32_t cap  = q->capacity;
+            if (out) {
+                /* Copy the at-most-two contiguous ring segments without a
+                 * per-element wrap branch. */
+                int32_t first = cap - head;
+                if (first > want) first = want;
+                for (int32_t i = 0; i < first; i++)
+                    local[i] = q->buffer[head + i];
+                for (int32_t i = first; i < want; i++)
+                    local[i] = q->buffer[i - first];
+            }
+            int32_t next = head + want;
+            if (next >= cap) next -= cap;
+            q->head = next;
+            EVT_STORE_RLX32(&q->count, avail - want);
         }
 
 #ifdef _WIN32
@@ -1050,9 +1060,9 @@ static EVT_NOINLINE int64_t evt_queue_tryreceive_slow(sys_event_queue_info* q,
         pthread_mutex_unlock(evt_lock(ws));
 #endif
 
-        if (batch == 0) break;
+        if (want == 0) break;
         if (out) {
-            for (int i = 0; i < batch; i++) {
+            for (int32_t i = 0; i < want; i++) {
                 uint8_t* dst = out + (uint32_t)((total + i) * 32);
                 evt_write_be64_ptr(dst + 0,  local[i].source);
                 evt_write_be64_ptr(dst + 8,  local[i].data1);
@@ -1060,10 +1070,10 @@ static EVT_NOINLINE int64_t evt_queue_tryreceive_slow(sys_event_queue_info* q,
                 evt_write_be64_ptr(dst + 24, local[i].data3);
             }
         }
-        total += batch;
+        total += want;
         /* A short batch drained the queue snapshot: stop like the original
          * single-lock walk instead of re-locking to catch concurrent pushes. */
-        if (batch < req) break;
+        if (want < req) break;
     }
 
     if (count_addr != 0) {
@@ -1135,10 +1145,11 @@ int64_t sys_event_queue_drain(ppu_context* ctx)
  * EVENT PORTS
  * ========================================================================= */
 
-/* Helper to enqueue an event into a queue */
-static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt, uint32_t env)
+/* Helper to enqueue an event into a queue. Takes the slot index directly so
+ * the hot path never divides a pointer difference by sizeof(sys_event_queue_info). */
+static int event_queue_push(unsigned qi, const sys_event_t* evt, uint32_t env)
 {
-    const unsigned qi = (unsigned)(q - g_sys_event_queues);
+    sys_event_queue_info* q = &g_sys_event_queues[qi];
     if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVQSTAT)) {
         int es = s_ps3_evqstat;
         if (EVT_UNLIKELY(es <= 0)) es = 1;
@@ -1248,7 +1259,7 @@ int sys_event_queue_inject(uint32_t qid, uint64_t source,
     sys_event_queue_info* q = &g_sys_event_queues[qid - 1];
     if (!EVT_LOAD_ACQ32(&q->active)) return -1;
     sys_event_t evt; evt.source = source; evt.data1 = d1; evt.data2 = d2; evt.data3 = d3;
-    return event_queue_push(q, &evt, evt_env_mask());
+    return event_queue_push(qid - 1, &evt, evt_env_mask());
 }
 
 int64_t sys_event_port_create(ppu_context* ctx)
@@ -1391,7 +1402,7 @@ int sys_event_queue_push_by_id(uint32_t queue_id,
     evt.data1  = data1;
     evt.data2  = data2;
     evt.data3  = data3;
-    return event_queue_push(q, &evt, evt_env_mask());
+    return event_queue_push(queue_id - 1, &evt, evt_env_mask());
 }
 
 /* Public helper: resolve an event queue by its ipc_key (as registered at
@@ -1477,9 +1488,8 @@ int64_t sys_event_port_send(ppu_context* ctx)
     if (EVT_UNLIKELY(!EVT_LOAD_ACQ32(&p->active))) {
         if (port_id <= SYS_EVENT_QUEUE_MAX && EVT_LOAD_ACQ32(&g_sys_event_queues[port_id - 1].active)
                 && !(env & EVT_ENV_YDKJ_NO_PORTROUTE)) {
-            sys_event_queue_info* rq = &g_sys_event_queues[port_id - 1];
             sys_event_t revt; revt.source = 0; revt.data1 = data1; revt.data2 = data2; revt.data3 = data3;
-            int rc = event_queue_push(rq, &revt, env);
+            int rc = event_queue_push(port_id - 1, &revt, env);
             evt_port_send_routed_log(port_id, data1, data2, data3, rc);
             return (rc < 0) ? (int64_t)(int32_t)CELL_EBUSY : CELL_OK;
         }
@@ -1517,7 +1527,7 @@ int64_t sys_event_port_send(ppu_context* ctx)
           return CELL_OK;
       spu_interp_clear_pending_event(); }
 
-    if (EVT_UNLIKELY(event_queue_push(q, &evt, env) < 0)) {
+    if (EVT_UNLIKELY(event_queue_push((unsigned)(qidx - 1), &evt, env) < 0)) {
         evt_port_send_full_log(port_id, qidx);
         return (int64_t)(int32_t)CELL_EBUSY;
     }

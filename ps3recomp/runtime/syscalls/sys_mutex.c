@@ -466,8 +466,12 @@ int64_t sys_mutex_lock(ppu_context* ctx)
 
     uint64_t caller_tid = ctx->thread_id;
 
+    /* Test-and-test-and-set before the acquire CAS: a blocked lock call
+     * only reads the shared state line instead of bouncing it with an RMW
+     * before entering the bounded slow-path spin. */
     int32_t exp = 0;
-    if (MTX_LIKELY(MTX_CAS_ACQ32(&s->state, &exp, 1))) {
+    if (MTX_LIKELY(MTX_LOAD_RLX32(&s->state) == 0) &&
+        MTX_LIKELY(MTX_CAS_ACQ32(&s->state, &exp, 1))) {
         MTX_STORE_RLX64(&s->owner_tid, caller_tid);
         MTX_STORE_RLX32(&s->lock_count, 1);
         return CELL_OK;
@@ -512,7 +516,8 @@ int64_t sys_mutex_trylock(ppu_context* ctx)
         return CELL_OK;
     }
 
-    if (MTX_LOAD_RLX32(&s->recursive) && MTX_LOAD_RLX64(&s->owner_tid) == caller_tid) {
+    if (MTX_UNLIKELY(MTX_LOAD_RLX64(&s->owner_tid) == caller_tid) &&
+        MTX_LOAD_RLX32(&s->recursive)) {
         MTX_STORE_RLX32(&s->lock_count, MTX_LOAD_RLX32(&s->lock_count) + 1);
         return CELL_OK;
     }
@@ -543,9 +548,9 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EPERM;
     }
 
-    int32_t cnt = MTX_LOAD_RLX32(&s->lock_count) - 1;
-    if (MTX_UNLIKELY(cnt > 0)) {
-        MTX_STORE_RLX32(&s->lock_count, cnt);
+    int32_t cnt = MTX_LOAD_RLX32(&s->lock_count);
+    if (MTX_UNLIKELY(cnt > 1)) {
+        MTX_STORE_RLX32(&s->lock_count, cnt - 1);
         return CELL_OK;
     }
 

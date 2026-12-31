@@ -109,12 +109,12 @@ static inline void cond_enqueue_waiter(sys_cond_info* c, cond_fast_slot* fs,
                                        struct sys_cond_waiter* w)
 {
     w->next = NULL;
-    w->prev = NULL;
     w->signalled = 0;
     if (c->waiters) {
         w->prev = fs->tail;
         fs->tail->next = w;
     } else {
+        w->prev = NULL;
         c->waiters = w;
     }
     fs->tail = w;
@@ -127,8 +127,7 @@ static inline void cond_unlink_waiter(sys_cond_info* c, cond_fast_slot* fs,
     else         c->waiters = w->next;
     if (w->next) w->next->prev = w->prev;
     else         fs->tail = w->prev;
-    w->next = NULL;
-    w->prev = NULL;
+    /* Waiter nodes are stack-local and unreachable once unlinked. */
 }
 
 /* Fast mutex hooks from sys_mutex.c */

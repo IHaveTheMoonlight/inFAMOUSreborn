@@ -60,7 +60,7 @@ priv fn vm_tlb_insert_core(
     perms[slot64] = perm_bits
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_tlb_insert(
@@ -133,7 +133,7 @@ priv fn vm_tlb_lookup_core(
     1i32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_tlb_lookup(
@@ -325,7 +325,7 @@ priv fn vm_tlb_invalidate_core(
     invalidated
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_tlb_invalidate_range(
@@ -526,7 +526,7 @@ priv fn vm_dirty_mark_core(
     newly_dirtied
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_dirty_bitset_mark_range(
@@ -723,7 +723,7 @@ priv fn vm_dirty_drain_core(
     drained.to_i32()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_dirty_bitset_drain(

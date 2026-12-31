@@ -101,6 +101,11 @@ priv fn vm_pt_apply_range(
         std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 12u64)
         w += 16u64
     }
+    while w + 8u64 <= last_word {
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 4u64)
+        w += 8u64
+    }
     while w + 4u64 <= last_word {
         std.simd.u64x4.store_slice(fill_v, mut bitmap, w)
         w += 4u64

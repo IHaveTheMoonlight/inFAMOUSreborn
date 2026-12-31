@@ -230,12 +230,28 @@ priv fn pbit_cntlzd_popcntd_core(
     n: u64,
 ) requires src.len() >= n && out_clz.len() >= n && out_pop.len() >= n {
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 8u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 16u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 24u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 32u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 40u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 48u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 56u64)
+        i += 64u64
+    }
     while i + 32u64 <= n {
         pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
         pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 8u64)
         pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 16u64)
         pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 24u64)
         i += 32u64
+    }
+    while i + 16u64 <= n {
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 8u64)
+        i += 16u64
     }
     while i + 8u64 <= n {
         pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)

@@ -71,6 +71,11 @@ priv fn vslab_k_clear_range(
         std.simd.u64x4.store_slice(zero_v, mut free_bits, w + 12u64)
         w += 16u64
     }
+    while w + 8u64 <= last_word {
+        std.simd.u64x4.store_slice(zero_v, mut free_bits, w)
+        std.simd.u64x4.store_slice(zero_v, mut free_bits, w + 4u64)
+        w += 8u64
+    }
     while w + 4u64 <= last_word {
         std.simd.u64x4.store_slice(zero_v, mut free_bits, w)
         w += 4u64

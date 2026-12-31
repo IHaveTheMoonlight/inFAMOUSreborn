@@ -283,6 +283,22 @@ priv fn vmx_batch_mat4_batch_mul_core(
     let parent = vmx_batch_prep_parent(vmx_batch_load_mat4_be(vm, parent_off))
     let i: u32 = 0u32
     let off: u64 = 0u64
+    while i + 4u32 <= count {
+        let local0 = vmx_batch_load_mat4_be(vm, locals_base + off)
+        let local1 = vmx_batch_load_mat4_be(vm, locals_base + off + 64u64)
+        let local2 = vmx_batch_load_mat4_be(vm, locals_base + off + 128u64)
+        let local3 = vmx_batch_load_mat4_be(vm, locals_base + off + 192u64)
+        let world0 = vmx_batch_mul_prepped(local0, parent)
+        let world1 = vmx_batch_mul_prepped(local1, parent)
+        let world2 = vmx_batch_mul_prepped(local2, parent)
+        let world3 = vmx_batch_mul_prepped(local3, parent)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off, world0)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 64u64, world1)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 128u64, world2)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off + 192u64, world3)
+        off += 256u64
+        i += 4u32
+    }
     while i < count {
         let local = vmx_batch_load_mat4_be(vm, locals_base + off)
         let world = vmx_batch_mul_prepped(local, parent)
@@ -290,6 +306,34 @@ priv fn vmx_batch_mat4_batch_mul_core(
         off += 64u64
         i += 1u32
     }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vmx_batch_transform_f32x8(
+    v8: simd<f32, 8>,
+    m0: simd<f32, 8>,
+    m1: simd<f32, 8>,
+    m2: simd<f32, 8>,
+    m3: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let a0 = std.simd.f32x8.lane(v8, 0u64)
+    let a1 = std.simd.f32x8.lane(v8, 1u64)
+    let a2 = std.simd.f32x8.lane(v8, 2u64)
+    let a3 = std.simd.f32x8.lane(v8, 3u64)
+    let b0 = std.simd.f32x8.lane(v8, 4u64)
+    let b1 = std.simd.f32x8.lane(v8, 5u64)
+    let b2 = std.simd.f32x8.lane(v8, 6u64)
+    let b3 = std.simd.f32x8.lane(v8, 7u64)
+    let c0 = std.simd.f32x8.from_array([a0, a0, a0, a0, b0, b0, b0, b0])
+    let c1 = std.simd.f32x8.from_array([a1, a1, a1, a1, b1, b1, b1, b1])
+    let c2 = std.simd.f32x8.from_array([a2, a2, a2, a2, b2, b2, b2, b2])
+    let c3 = std.simd.f32x8.from_array([a3, a3, a3, a3, b3, b3, b3, b3])
+    std.simd.f32x8.fma(
+        c3, m3,
+        std.simd.f32x8.fma(c2, m2, std.simd.f32x8.fma(c1, m1, std.simd.f32x8.mul(c0, m0))),
+    )
 }
 
 @inline(always)
@@ -313,24 +357,19 @@ priv fn vmx_batch_vec4_transform_core(
     let m3 = vmx_batch_dup_f32x4(m.r3)
     let i: u32 = 0u32
     let off: u64 = 0u64
-    while i < count && count - i >= 2u32 {
+    while i + 4u32 <= count {
+        let v8_0 = vmx_batch_load_f32x8_be(vm, in_base + off)
+        let v8_1 = vmx_batch_load_f32x8_be(vm, in_base + off + 32u64)
+        let out0 = vmx_batch_transform_f32x8(v8_0, m0, m1, m2, m3)
+        let out1 = vmx_batch_transform_f32x8(v8_1, m0, m1, m2, m3)
+        vmx_batch_store_f32x8_be(mut out_vm, out_base + off, out0)
+        vmx_batch_store_f32x8_be(mut out_vm, out_base + off + 32u64, out1)
+        off += 64u64
+        i += 4u32
+    }
+    while i + 2u32 <= count {
         let v8 = vmx_batch_load_f32x8_be(vm, in_base + off)
-        let a0 = std.simd.f32x8.lane(v8, 0u64)
-        let a1 = std.simd.f32x8.lane(v8, 1u64)
-        let a2 = std.simd.f32x8.lane(v8, 2u64)
-        let a3 = std.simd.f32x8.lane(v8, 3u64)
-        let b0 = std.simd.f32x8.lane(v8, 4u64)
-        let b1 = std.simd.f32x8.lane(v8, 5u64)
-        let b2 = std.simd.f32x8.lane(v8, 6u64)
-        let b3 = std.simd.f32x8.lane(v8, 7u64)
-        let c0 = std.simd.f32x8.from_array([a0, a0, a0, a0, b0, b0, b0, b0])
-        let c1 = std.simd.f32x8.from_array([a1, a1, a1, a1, b1, b1, b1, b1])
-        let c2 = std.simd.f32x8.from_array([a2, a2, a2, a2, b2, b2, b2, b2])
-        let c3 = std.simd.f32x8.from_array([a3, a3, a3, a3, b3, b3, b3, b3])
-        let out = std.simd.f32x8.fma(
-            c3, m3,
-            std.simd.f32x8.fma(c2, m2, std.simd.f32x8.fma(c1, m1, std.simd.f32x8.mul(c0, m0))),
-        )
+        let out = vmx_batch_transform_f32x8(v8, m0, m1, m2, m3)
         vmx_batch_store_f32x8_be(mut out_vm, out_base + off, out)
         off += 32u64
         i += 2u32
@@ -389,37 +428,39 @@ priv fn vmx_batch_quat_slerp_core(
     let wb = std.simd.f32x4.splat(t)
     let i: u32 = 0u32
     let off: u64 = 0u64
-    while i + 2u32 <= count {
+    while i + 4u32 <= count {
         vmx_batch_quat_slerp_one(
-            vm,
-            qa_base + off,
-            qb_base + off,
-            wa,
-            wb,
-            mut out_vm,
-            out_base + off,
+            vm, qa_base + off, qb_base + off, wa, wb, mut out_vm, out_base + off,
         )
         vmx_batch_quat_slerp_one(
-            vm,
-            qa_base + off + 16u64,
-            qb_base + off + 16u64,
-            wa,
-            wb,
-            mut out_vm,
-            out_base + off + 16u64,
+            vm, qa_base + off + 16u64, qb_base + off + 16u64, wa, wb,
+            mut out_vm, out_base + off + 16u64,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 32u64, qb_base + off + 32u64, wa, wb,
+            mut out_vm, out_base + off + 32u64,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 48u64, qb_base + off + 48u64, wa, wb,
+            mut out_vm, out_base + off + 48u64,
+        )
+        off += 64u64
+        i += 4u32
+    }
+    while i + 2u32 <= count {
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off, qb_base + off, wa, wb, mut out_vm, out_base + off,
+        )
+        vmx_batch_quat_slerp_one(
+            vm, qa_base + off + 16u64, qb_base + off + 16u64, wa, wb,
+            mut out_vm, out_base + off + 16u64,
         )
         off += 32u64
         i += 2u32
     }
     if i < count {
         vmx_batch_quat_slerp_one(
-            vm,
-            qa_base + off,
-            qb_base + off,
-            wa,
-            wb,
-            mut out_vm,
-            out_base + off,
+            vm, qa_base + off, qb_base + off, wa, wb, mut out_vm, out_base + off,
         )
     }
 }

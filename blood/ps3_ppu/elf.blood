@@ -248,16 +248,44 @@ priv fn vaddr_to_file_off(phdrs: [Elf64Phdr], vaddr: u32) -> Option<u64> {
     .None
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn elf_cstr_len(bytes: [u8], off: u64, max_len: u64) -> u64 {
+    let len = bytes.len()
+    if off >= len || max_len == 0u64 {
+        return 0u64
+    }
+    let avail = len - off
+    let n = if max_len < avail { max_len } else { avail }
+    let zero32 = std.simd.u8x32.splat(0u8)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let mask = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(bytes, off + i) == zero32,
+        ).to_u64()
+        if mask != 0u64 {
+            return i + std.u64.trailing_zeros(mask)
+        }
+        i += 32u64
+    }
+    while i < n {
+        if bytes[off + i] == 0u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
 @overflow(wrap)
 priv fn read_elf_cstr(bytes: [u8], off: u64, max_len: u64) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0u64..max_len {
-        let pos = off + i
-        if pos >= bytes.len() { break }
-        let c = bytes[pos]
-        if c == 0u8 { break }
-        out.push_byte(c)
+    let n = elf_cstr_len(bytes, off, max_len)
+    if n == 0u64 {
+        return ""
     }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes[off..off + n])
     (try out.to_str()).ok() ?? ""
 }
 

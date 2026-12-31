@@ -366,12 +366,28 @@ priv fn elf_rel_emit_nids_core(
     let swizzle32 = std.simd.u8x32.from_array(ELF_REL_BSWAP32_SWIZZLE32)
     let swizzle16 = std.simd.u8x16.from_array(ELF_REL_BSWAP32_SWIZZLE16)
     let k: u64 = 0u64
+    while k + 64u64 <= count {
+        elf_rel_emit_nid8(vm, nid_start, k, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 8u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 16u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 24u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 32u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 40u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 48u64, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 56u64, mut out_nids, written_start, swizzle32)
+        k += 64u64
+    }
     while k + 32u64 <= count {
         elf_rel_emit_nid8(vm, nid_start, k, mut out_nids, written_start, swizzle32)
         elf_rel_emit_nid8(vm, nid_start, k + 8u64, mut out_nids, written_start, swizzle32)
         elf_rel_emit_nid8(vm, nid_start, k + 16u64, mut out_nids, written_start, swizzle32)
         elf_rel_emit_nid8(vm, nid_start, k + 24u64, mut out_nids, written_start, swizzle32)
         k += 32u64
+    }
+    while k + 16u64 <= count {
+        elf_rel_emit_nid8(vm, nid_start, k, mut out_nids, written_start, swizzle32)
+        elf_rel_emit_nid8(vm, nid_start, k + 8u64, mut out_nids, written_start, swizzle32)
+        k += 16u64
     }
     while k + 8u64 <= count {
         elf_rel_emit_nid8(vm, nid_start, k, mut out_nids, written_start, swizzle32)

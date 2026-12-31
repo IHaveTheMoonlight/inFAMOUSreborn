@@ -350,6 +350,17 @@ priv fn vmxp_vpkswss_core(
     requires vb_be.len() >= bytes
     requires vd_be.len() >= bytes {
     let off: u64 = 0u64
+    while off + 128u64 <= bytes {
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 16u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 32u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 48u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 64u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 80u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 96u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 112u64)
+        off += 128u64
+    }
     while off + 64u64 <= bytes {
         vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off)
         vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 16u64)
@@ -427,6 +438,17 @@ priv fn vmxp_vpkshus_core(
     requires vb_be.len() >= bytes
     requires vd_be.len() >= bytes {
     let off: u64 = 0u64
+    while off + 128u64 <= bytes {
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 16u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 32u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 48u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 64u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 80u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 96u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 112u64)
+        off += 128u64
+    }
     while off + 64u64 <= bytes {
         vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off)
         vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 16u64)

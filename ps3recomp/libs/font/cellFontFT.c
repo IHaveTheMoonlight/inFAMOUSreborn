@@ -111,14 +111,18 @@ static u32 ft_handle(const CellFontFT* font)
     return ea ? vm_read32(ea + FT_O_HANDLE) : 0xFFFFFFFFu;
 }
 
+static const u32 ft_zero_words[7] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+
 static void ft_font_store(CellFontFT* font, u32 handle, u32 type, float scale)
 {
     u32 ea = FT_EA(font);
     if (!ea) return;
-    u32 words[7] = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    words[FT_O_HANDLE / 4u] = handle;
-    words[FT_O_TYPE / 4u] = type;
-    words[FT_O_SCALE / 4u] = ft_float_bits(scale);
+    u32 words[7] = {
+        handle,
+        type,
+        ft_float_bits(scale),
+        0u, 0u, 0u, 0u
+    };
     ft_store_words(ea, words, 7u);
 }
 
@@ -126,8 +130,7 @@ static void ft_font_clear(CellFontFT* font)
 {
     u32 ea = FT_EA(font);
     if (!ea) return;
-    u32 words[7] = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    ft_store_words(ea, words, 7u);
+    ft_store_words(ea, ft_zero_words, 7u);
 }
 
 /* Internal state */
@@ -296,10 +299,11 @@ s32 cellFontFTGetGlyphMetrics(const CellFontFT* font, u32 charCode,
 
     /* Fallback glyph metrics */
     u32 words[8];
+    const float height = size * 0.8f;
     words[0] = ft_float_bits(size * 0.5f);    /* width     */
-    words[1] = ft_float_bits(size * 0.8f);    /* height    */
+    words[1] = ft_float_bits(height);         /* height    */
     words[2] = 0u;                            /* hBearingX */
-    words[3] = ft_float_bits(size * 0.8f);    /* hBearingY */
+    words[3] = ft_float_bits(height);         /* hBearingY */
     words[4] = ft_float_bits(size * 0.6f);    /* hAdvance  */
     words[5] = ft_float_bits(size * -0.25f);  /* vBearingX */
     words[6] = ft_float_bits(size * 0.1f);    /* vBearingY */

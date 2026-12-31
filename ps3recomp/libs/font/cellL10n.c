@@ -26,6 +26,32 @@
 #  define L10N_NOINLINE
 #endif
 
+/* Portable SIMD guards for ASCII-span scanning and widening/narrowing copies.
+ * AVX2 is strictly gated by __AVX2__, SSE2 by the x86 baseline, NEON by an
+ * ARM64 target; SWAR/scalar tails cover every other host. */
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#  define L10N_HAS_SSE2 1
+#  include <emmintrin.h>
+#else
+#  define L10N_HAS_SSE2 0
+#endif
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+#  include <immintrin.h>
+#  define L10N_HAS_AVX2 1
+#else
+#  define L10N_HAS_AVX2 0
+#endif
+#if defined(_M_ARM64) || (defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
+#  if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#    define L10N_HAS_NEON 1
+#    include <arm_neon.h>
+#  endif
+#endif
+#ifndef L10N_HAS_NEON
+#  define L10N_HAS_NEON 0
+#endif
+
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables the diagnostics. */
 static int s_l10n_verbose = -1;
 static inline int l10n_trace_on(void)
@@ -164,6 +190,385 @@ static inline int encode_utf16(u32 cp, u16* out, u32 max)
 }
 
 /* ---------------------------------------------------------------------------
+ * Portable ASCII-span helpers (AVX2 / SSE2 / NEON / SWAR / scalar)
+ *
+ * Each span helper returns the number of leading values < 0x80 within
+ * limit units, never reading past s[limit - 1].  The copy helpers then
+ * convert only values already proven to be ASCII.
+ * -----------------------------------------------------------------------*/
+
+static inline u32 l10n_ascii_span_u8(const u8* s, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    for (; i + 32u <= limit; i += 32u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
+        if (_mm256_movemask_epi8(v) != 0) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#endif
+#if L10N_HAS_SSE2
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        if (_mm_movemask_epi8(v) != 0) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 16u <= limit; i += 16u) {
+        uint8x16_t v = vld1q_u8(s + i);
+        if (vmaxvq_u8(v) >= 0x80u) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#endif
+    for (; i + 8u <= limit; i += 8u) {
+        u64 w;
+        memcpy(&w, s + i, sizeof(w));
+        if (w & 0x8080808080808080ULL) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+    while (i < limit && s[i] < 0x80u) i++;
+    return i;
+}
+
+static inline u32 l10n_ascii_span_u16(const u16* s, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    const __m256i mask256 = _mm256_set1_epi16((short)0xFF80);
+    const __m256i zero256 = _mm256_setzero_si256();
+    for (; i + 16u <= limit; i += 16u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
+        __m256i m = _mm256_cmpeq_epi16(_mm256_and_si256(v, mask256), zero256);
+        if (_mm256_movemask_epi8(m) != -1) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i mask128 = _mm_set1_epi16((short)0xFF80);
+    const __m128i zero128 = _mm_setzero_si128();
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        __m128i m = _mm_cmpeq_epi16(_mm_and_si128(v, mask128), zero128);
+        if (_mm_movemask_epi8(m) != 0xFFFF) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 8u <= limit; i += 8u) {
+        uint16x8_t v = vld1q_u16(s + i);
+        if (vmaxvq_u16(v) >= 0x80u) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#endif
+    for (; i + 4u <= limit; i += 4u) {
+        u64 w;
+        memcpy(&w, s + i, sizeof(w));
+        if (w & 0xFF80FF80FF80FF80ULL) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+    while (i < limit && s[i] < 0x80u) i++;
+    return i;
+}
+
+static inline u32 l10n_ascii_span_u32(const u32* s, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    const __m256i mask256 = _mm256_set1_epi32((int)0xFFFFFF80u);
+    const __m256i zero256 = _mm256_setzero_si256();
+    for (; i + 8u <= limit; i += 8u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
+        __m256i m = _mm256_cmpeq_epi32(_mm256_and_si256(v, mask256), zero256);
+        if (_mm256_movemask_epi8(m) != -1) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i mask128 = _mm_set1_epi32((int)0xFFFFFF80u);
+    const __m128i zero128 = _mm_setzero_si128();
+    for (; i + 4u <= limit; i += 4u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        __m128i m = _mm_cmpeq_epi32(_mm_and_si128(v, mask128), zero128);
+        if (_mm_movemask_epi8(m) != 0xFFFF) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 4u <= limit; i += 4u) {
+        uint32x4_t v = vld1q_u32(s + i);
+        if (vmaxvq_u32(v) >= 0x80u) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#endif
+    for (; i + 2u <= limit; i += 2u) {
+        u64 w;
+        memcpy(&w, s + i, sizeof(w));
+        if (w & 0xFFFFFF80FFFFFF80ULL) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+    while (i < limit && s[i] < 0x80u) i++;
+    return i;
+}
+
+static inline void l10n_copy_u8(u8* dst, const u8* src, u32 n)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    for (; i + 32u <= n; i += 32u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i), v);
+    }
+#endif
+#if L10N_HAS_SSE2
+    for (; i + 16u <= n; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), v);
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 16u <= n; i += 16u) {
+        vst1q_u8(dst + i, vld1q_u8(src + i));
+    }
+#endif
+    for (; i + 8u <= n; i += 8u) {
+        u64 v;
+        memcpy(&v, src + i, sizeof(v));
+        memcpy(dst + i, &v, sizeof(v));
+    }
+    for (; i < n; i++) dst[i] = src[i];
+}
+
+static inline void l10n_widen_u8_u16(u16* dst, const u8* src, u32 n)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    for (; i + 16u <= n; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+                            _mm256_cvtepu8_epi16(v));
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 16u <= n; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi8(v, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u),
+                         _mm_unpackhi_epi8(v, zero));
+    }
+    for (; i + 8u <= n; i += 8u) {
+        __m128i v = _mm_loadl_epi64((const __m128i*)(const void*)(src + i));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi8(v, zero));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 16u <= n; i += 16u) {
+        uint8x16_t v = vld1q_u8(src + i);
+        vst1q_u16(dst + i, vmovl_u8(vget_low_u8(v)));
+        vst1q_u16(dst + i + 8u, vmovl_u8(vget_high_u8(v)));
+    }
+    for (; i + 8u <= n; i += 8u) {
+        vst1q_u16(dst + i, vmovl_u8(vld1_u8(src + i)));
+    }
+#endif
+    for (; i < n; i++) dst[i] = (u16)src[i];
+}
+
+static inline void l10n_widen_u8_u32(u32* dst, const u8* src, u32 n)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    for (; i + 8u <= n; i += 8u) {
+        __m128i v = _mm_loadl_epi64((const __m128i*)(const void*)(src + i));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+                            _mm256_cvtepu8_epi32(v));
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 16u <= n; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i lo = _mm_unpacklo_epi8(v, zero);
+        __m128i hi = _mm_unpackhi_epi8(v, zero);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi16(lo, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u),
+                         _mm_unpackhi_epi16(lo, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u),
+                         _mm_unpacklo_epi16(hi, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 12u),
+                         _mm_unpackhi_epi16(hi, zero));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        u32 sv;
+        memcpy(&sv, src + i, sizeof(sv));
+        __m128i v = _mm_cvtsi32_si128((int)sv);
+        __m128i w = _mm_unpacklo_epi8(v, zero);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi16(w, zero));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 16u <= n; i += 16u) {
+        uint8x16_t v = vld1q_u8(src + i);
+        uint16x8_t lo = vmovl_u8(vget_low_u8(v));
+        uint16x8_t hi = vmovl_u8(vget_high_u8(v));
+        vst1q_u32(dst + i,       vmovl_u16(vget_low_u16(lo)));
+        vst1q_u32(dst + i + 4u,  vmovl_u16(vget_high_u16(lo)));
+        vst1q_u32(dst + i + 8u,  vmovl_u16(vget_low_u16(hi)));
+        vst1q_u32(dst + i + 12u, vmovl_u16(vget_high_u16(hi)));
+    }
+#endif
+    for (; i < n; i++) dst[i] = (u32)src[i];
+}
+
+static inline void l10n_widen_u16_u32(u32* dst, const u16* src, u32 n)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    for (; i + 16u <= n; i += 16u) {
+        __m128i lo = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i hi = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 8u));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+                            _mm256_cvtepu16_epi32(lo));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 8u),
+                            _mm256_cvtepu16_epi32(hi));
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 8u <= n; i += 8u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi16(v, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u),
+                         _mm_unpackhi_epi16(v, zero));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 8u <= n; i += 8u) {
+        uint16x8_t v = vld1q_u16(src + i);
+        vst1q_u32(dst + i,      vmovl_u16(vget_low_u16(v)));
+        vst1q_u32(dst + i + 4u, vmovl_u16(vget_high_u16(v)));
+    }
+#endif
+    for (; i < n; i++) dst[i] = src[i];
+}
+
+static inline void l10n_narrow_u16_u8(u8* dst, const u16* src, u32 n)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    for (; i + 16u <= n; i += 16u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m128i lo = _mm256_castsi256_si128(v);
+        __m128i hi = _mm256_extracti128_si256(v, 1);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_packus_epi16(lo, hi));
+    }
+#endif
+#if L10N_HAS_SSE2
+    for (; i + 16u <= n; i += 16u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 8u));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_packus_epi16(a, b));
+    }
+    for (; i + 8u <= n; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_setzero_si128();
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packus_epi16(a, b));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 16u <= n; i += 16u) {
+        uint16x8_t a = vld1q_u16(src + i);
+        uint16x8_t b = vld1q_u16(src + i + 8u);
+        vst1q_u8(dst + i, vcombine_u8(vqmovn_u16(a), vqmovn_u16(b)));
+    }
+    for (; i + 8u <= n; i += 8u) {
+        vst1_u8(dst + i, vqmovn_u16(vld1q_u16(src + i)));
+    }
+#endif
+    for (; i < n; i++) dst[i] = (u8)src[i];
+}
+
+static inline void l10n_narrow_u32_u8(u8* dst, const u32* src, u32 n)
+{
+    u32 i = 0;
+#if L10N_HAS_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 4u <= n; i += 4u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i p16 = _mm_packs_epi32(v, zero);
+        __m128i p8 = _mm_packus_epi16(p16, zero);
+        u32 bits = (u32)_mm_cvtsi128_si32(p8);
+        memcpy(dst + i, &bits, sizeof(bits));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 4u <= n; i += 4u) {
+        uint32x4_t v = vld1q_u32(src + i);
+        uint16x4_t h = vqmovn_u32(v);
+        uint8x8_t b = vqmovn_u16(vcombine_u16(h, vdup_n_u16(0u)));
+        u32 bits = vget_lane_u32(vreinterpret_u32_u8(b), 0);
+        memcpy(dst + i, &bits, sizeof(bits));
+    }
+#endif
+    for (; i < n; i++) dst[i] = (u8)src[i];
+}
+
+static inline void l10n_narrow_u32_u16(u16* dst, const u32* src, u32 n)
+{
+    u32 i = 0;
+#if L10N_HAS_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 8u <= n; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 4u));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_packs_epi32(a, b));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packs_epi32(a, zero));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 8u <= n; i += 8u) {
+        uint32x4_t a = vld1q_u32(src + i);
+        uint32x4_t b = vld1q_u32(src + i + 4u);
+        vst1q_u16(dst + i, vcombine_u16(vqmovn_u32(a), vqmovn_u32(b)));
+    }
+#endif
+    for (; i < n; i++) dst[i] = (u16)src[i];
+}
+
+/* ---------------------------------------------------------------------------
  * UTF-8 <-> UTF-16
  * -----------------------------------------------------------------------*/
 
@@ -185,13 +590,10 @@ s32 UTF8toUTF16(const u8* utf8, u32 utf8_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf8_len - in_pos;
             if (run > avail) run = avail;
-            u32 i = 0;
-            while (i < run && utf8[in_pos + i] < 0x80) {
-                utf16[out_pos + i] = (u16)utf8[in_pos + i];
-                i++;
-            }
-            in_pos += i;
-            out_pos += i;
+            u32 n = l10n_ascii_span_u8(utf8 + in_pos, run);
+            l10n_widen_u8_u16(utf16 + out_pos, utf8 + in_pos, n);
+            in_pos += n;
+            out_pos += n;
             continue;
         }
 
@@ -230,13 +632,10 @@ s32 UTF16toUTF8(const u16* utf16, u32 utf16_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf16_len - in_pos;
             if (run > avail) run = avail;
-            u32 i = 0;
-            while (i < run && utf16[in_pos + i] < 0x80) {
-                utf8[out_pos + i] = (u8)utf16[in_pos + i];
-                i++;
-            }
-            in_pos += i;
-            out_pos += i;
+            u32 n = l10n_ascii_span_u16(utf16 + in_pos, run);
+            l10n_narrow_u16_u8(utf8 + out_pos, utf16 + in_pos, n);
+            in_pos += n;
+            out_pos += n;
             continue;
         }
 
@@ -279,13 +678,10 @@ s32 UTF8toUTF32(const u8* utf8, u32 utf8_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf8_len - in_pos;
             if (run > avail) run = avail;
-            u32 i = 0;
-            while (i < run && utf8[in_pos + i] < 0x80) {
-                utf32[out_pos + i] = utf8[in_pos + i];
-                i++;
-            }
-            in_pos += i;
-            out_pos += i;
+            u32 n = l10n_ascii_span_u8(utf8 + in_pos, run);
+            l10n_widen_u8_u32(utf32 + out_pos, utf8 + in_pos, n);
+            in_pos += n;
+            out_pos += n;
             continue;
         }
 
@@ -323,13 +719,10 @@ s32 UTF32toUTF8(const u32* utf32, u32 utf32_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf32_len - i;
             if (run > avail) run = avail;
-            u32 j = 0;
-            while (j < run && utf32[i + j] < 0x80) {
-                utf8[out_pos + j] = (u8)utf32[i + j];
-                j++;
-            }
-            out_pos += j;
-            i += j;
+            u32 n = l10n_ascii_span_u32(utf32 + i, run);
+            l10n_narrow_u32_u8(utf8 + out_pos, utf32 + i, n);
+            out_pos += n;
+            i += n;
             continue;
         }
 
@@ -366,13 +759,10 @@ s32 UTF16toUTF32(const u16* utf16, u32 utf16_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf16_len - in_pos;
             if (run > avail) run = avail;
-            u32 i = 0;
-            while (i < run && utf16[in_pos + i] < 0x80) {
-                utf32[out_pos + i] = utf16[in_pos + i];
-                i++;
-            }
-            in_pos += i;
-            out_pos += i;
+            u32 n = l10n_ascii_span_u16(utf16 + in_pos, run);
+            l10n_widen_u16_u32(utf32 + out_pos, utf16 + in_pos, n);
+            in_pos += n;
+            out_pos += n;
             continue;
         }
 
@@ -410,13 +800,10 @@ s32 UTF32toUTF16(const u32* utf32, u32 utf32_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf32_len - i;
             if (run > avail) run = avail;
-            u32 j = 0;
-            while (j < run && utf32[i + j] < 0x80) {
-                utf16[out_pos + j] = (u16)utf32[i + j];
-                j++;
-            }
-            out_pos += j;
-            i += j;
+            u32 n = l10n_ascii_span_u32(utf32 + i, run);
+            l10n_narrow_u32_u16(utf16 + out_pos, utf32 + i, n);
+            out_pos += n;
+            i += n;
             continue;
         }
 
@@ -453,13 +840,10 @@ s32 UTF8toUCS2(const u8* utf8, u32 utf8_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf8_len - in_pos;
             if (run > avail) run = avail;
-            u32 i = 0;
-            while (i < run && utf8[in_pos + i] < 0x80) {
-                ucs2[out_pos + i] = (u16)utf8[in_pos + i];
-                i++;
-            }
-            in_pos += i;
-            out_pos += i;
+            u32 n = l10n_ascii_span_u8(utf8 + in_pos, run);
+            l10n_widen_u8_u16(ucs2 + out_pos, utf8 + in_pos, n);
+            in_pos += n;
+            out_pos += n;
             continue;
         }
 
@@ -554,11 +938,9 @@ s32 UTF8toUTF16Size(const u8* utf8, u32 utf8_len, u32* out_size)
 
     while (pos < utf8_len) {
         if (L10N_LIKELY(utf8[pos] < 0x80)) {
-            u32 run_start = pos;
-            do {
-                pos++;
-            } while (pos < utf8_len && utf8[pos] < 0x80);
-            count += pos - run_start;
+            u32 n = l10n_ascii_span_u8(utf8 + pos, utf8_len - pos);
+            pos += n;
+            count += n;
             continue;
         }
 
@@ -584,11 +966,9 @@ s32 UTF16toUTF8Size(const u16* utf16, u32 utf16_len, u32* out_size)
 
     while (pos < utf16_len) {
         if (L10N_LIKELY(utf16[pos] < 0x80)) {
-            u32 run_start = pos;
-            do {
-                pos++;
-            } while (pos < utf16_len && utf16[pos] < 0x80);
-            count += pos - run_start;
+            u32 n = l10n_ascii_span_u16(utf16 + pos, utf16_len - pos);
+            pos += n;
+            count += n;
             continue;
         }
 
@@ -713,13 +1093,10 @@ s32 l10n_convert(u32 src_encoding, const void* src, u32 src_len,
                     return (s32)CELL_L10N_ERROR_INSUFFICIENT;
                 u32 run = src_len - i;
                 if (run > avail) run = avail;
-                u32 j = 0;
-                while (j < run && s[i + j] < 0x80) {
-                    d[out_pos + j] = s[i + j];
-                    j++;
-                }
-                out_pos += j;
-                i += j;
+                u32 n = l10n_ascii_span_u8(s + i, run);
+                l10n_copy_u8(d + out_pos, s + i, n);
+                out_pos += n;
+                i += n;
                 continue;
             }
             int w = encode_utf8(c, d + out_pos, dst_max - out_pos);
@@ -738,8 +1115,8 @@ s32 l10n_convert(u32 src_encoding, const void* src, u32 src_len,
         u16* d = (u16*)dst;
         u32 max_units = dst_max / sizeof(u16);
         u32 count = src_len < max_units ? src_len : max_units;
-        for (u32 i = 0; i < count; i++)
-            d[i] = s[i]; /* ISO-8859-1 codepoints = Unicode codepoints */
+        /* ISO-8859-1 codepoints = Unicode codepoints */
+        l10n_widen_u8_u16(d, s, count);
         *dst_len = count * sizeof(u16);
         return CELL_OK;
     }

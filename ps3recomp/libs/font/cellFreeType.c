@@ -44,6 +44,34 @@ static PPU_MEM_NOINLINE void freetype_trace_end(void)
     printf("[cellFreeType] End()\n");
 }
 
+/* Batch-store big-endian guest words (nwords <= 8 per chunk), preserving
+ * WWATCH, SPU coherence and PPU reservation semantics. */
+static void freetype_store_words(u32 ea, const u32* words, u32 nwords)
+{
+    if (!ea || !nwords) return;
+    while (nwords > 0u) {
+        u32 chunk = nwords > 8u ? 8u : nwords;
+        u8 be[32];
+        for (u32 i = 0; i < chunk; i++) {
+            u32 raw = ps3_bswap32(words[i]);
+            memcpy(be + (size_t)i * 4u, &raw, 4u);
+        }
+        if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
+                             (u64)ea + (u64)chunk * 4u > g_ww_lo)) {
+            for (u32 i = 0; i < chunk; i++)
+                PS3_WW_CHECK(ea + i * 4u, words[i], 4);
+        }
+        vm_memcpy_to(ea, be, (size_t)chunk * 4u);
+        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+            for (u32 i = 0; i < chunk; i++)
+                ppu_resv_break_store(ea + i * 4u);
+        }
+        ea += chunk * 4u;
+        words += chunk;
+        nwords -= chunk;
+    }
+}
+
 /* Internal state */
 
 static int s_initialized = 0;
@@ -81,9 +109,8 @@ s32 cellFreeTypeGetVersion(CellFreeTypeVersion* version)
     if (!version) return (s32)CELL_FREETYPE_ERROR_INVALID_ARGUMENT;
 
     /* PS3 firmware 4.x ships FreeType 2.4.12 */
-    vm_write32((u32)(uintptr_t)version + 0, 2);    /* major */
-    vm_write32((u32)(uintptr_t)version + 4, 4);    /* minor */
-    vm_write32((u32)(uintptr_t)version + 8, 12);   /* patch */
+    u32 words[3] = { 2u, 4u, 12u }; /* major, minor, patch */
+    freetype_store_words((u32)(uintptr_t)version, words, 3u);
     return CELL_OK;
 }
 

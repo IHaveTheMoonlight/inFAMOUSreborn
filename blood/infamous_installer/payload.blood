@@ -25,16 +25,15 @@ pub struct Payload {
     pub count: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn has_magic_at(data: [u8], at: u64) -> bool {
-    if at + 8 > data.len() {
+    let magic: [u8] = MAGIC
+    let n = data.len()
+    if at > n || n - at < 8u64 {
         return false
     }
-    for i in 0u64..8 {
-        if data[at + i] != MAGIC.byte(i) {
-            return false
-        }
-    }
-    true
+    std.bytes.eq(data[at..(at + 8u64)], magic)
 }
 
 pub fn find_trailer(data: [u8]) -> Option<TrailerInfo> {
@@ -128,6 +127,8 @@ pub fn Payload.open(exe_path: str) -> Option<Payload> needs { std.sys.Fs } fails
     .Some(Payload { exe: exe_path.clone(), start: size - 24 - len, len, count })
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Payload.bytes(p: Payload) -> u64 {
     p.len
 }
@@ -137,11 +138,13 @@ pub fn Payload.names(p: Payload) -> Vec<str> needs { std.sys.Fs } fails { infamo
         e => fail infamous_installer.util.err("opening ${p.exe}: ${infamous_installer.util.io_err_msg(e)}")
     }
     defer std.sys.Fs.close_quiet(move fd)
-    let out: Vec<str> = []
+    let out: Vec<str> = Vec.with_capacity(p.count)
     let pos = p.start
     let end = p.start + p.len
+    let l4 = std.bytes.Bytes.with_capacity(4)
+    let l8 = std.bytes.Bytes.with_capacity(8)
     while pos < end {
-        let l4 = std.bytes.Bytes.with_capacity(4)
+        l4.clear()
         let n4 = std.sys.Fs.read_at(fd, pos, 4, mut l4) catch {
             e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
         }
@@ -156,7 +159,7 @@ pub fn Payload.names(p: Payload) -> Vec<str> needs { std.sys.Fs } fails { infamo
         let _ = std.sys.Fs.read_at(fd, pos + 4, pl, mut pb) catch {
             e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
         }
-        let l8 = std.bytes.Bytes.with_capacity(8)
+        l8.clear()
         let _ = std.sys.Fs.read_at(fd, pos + 4 + pl, 8, mut l8) catch {
             e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
         }
@@ -177,8 +180,10 @@ pub fn Payload.read(p: Payload, want: str) -> Option<Vec<u8>> needs { std.sys.Fs
     defer std.sys.Fs.close_quiet(move fd)
     let pos = p.start
     let end = p.start + p.len
+    let l4 = std.bytes.Bytes.with_capacity(4)
+    let l8 = std.bytes.Bytes.with_capacity(8)
     while pos < end {
-        let l4 = std.bytes.Bytes.with_capacity(4)
+        l4.clear()
         let _ = std.sys.Fs.read_at(fd, pos, 4, mut l4) catch {
             e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
         }
@@ -190,7 +195,7 @@ pub fn Payload.read(p: Payload, want: str) -> Option<Vec<u8>> needs { std.sys.Fs
         let _ = std.sys.Fs.read_at(fd, pos + 4, pl, mut pb) catch {
             e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
         }
-        let l8 = std.bytes.Bytes.with_capacity(8)
+        l8.clear()
         let _ = std.sys.Fs.read_at(fd, pos + 4 + pl, 8, mut l8) catch {
             e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
         }
@@ -224,8 +229,10 @@ pub fn Payload.extract(p: Payload, dest_dir: str) -> u64 needs { std.sys.Fs } fa
     let pos = p.start
     let end = p.start + p.len
     let count: u64 = 0
+    let l4 = std.bytes.Bytes.with_capacity(4)
+    let l8 = std.bytes.Bytes.with_capacity(8)
     while pos < end {
-        let l4 = std.bytes.Bytes.with_capacity(4)
+        l4.clear()
         let _ = std.sys.Fs.read_at(fd, pos, 4, mut l4) catch {
             e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
         }
@@ -243,7 +250,7 @@ pub fn Payload.extract(p: Payload, dest_dir: str) -> u64 needs { std.sys.Fs } fa
         if !validate_rel_path(rel) {
             fail infamous_installer.util.err("damaged payload (bad path $rel)")
         }
-        let l8 = std.bytes.Bytes.with_capacity(8)
+        l8.clear()
         let _ = std.sys.Fs.read_at(fd, pos + 4 + pl, 8, mut l8) catch {
             e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
         }

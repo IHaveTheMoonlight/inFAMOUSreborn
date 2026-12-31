@@ -15,7 +15,8 @@ pub struct Game {
 }
 
 pub fn Game.sfo_get(g: Game, key: str) -> Option<str> {
-    for i in 0u64..g.sfo.len() {
+    let n = g.sfo.len()
+    for i in 0u64..n {
         if g.sfo[i].key == key {
             return .Some(g.sfo[i].value.clone())
         }
@@ -40,7 +41,8 @@ pub fn Game.eboot_elf(g: Game) -> str {
 }
 
 pub fn sfo_get_list(entries: Vec<SfoEntry>, key: str) -> Option<str> {
-    for i in 0u64..entries.len() {
+    let n = entries.len()
+    for i in 0u64..n {
         if entries[i].key == key {
             return .Some(entries[i].value.clone())
         }
@@ -58,11 +60,12 @@ pub fn parse_sfo(d: [u8]) -> Option<Vec<SfoEntry>> {
     let key_tab = ps3_core.read_le_u32(d, 8).to_u64()
     let data_tab = ps3_core.read_le_u32(d, 12).to_u64()
     let n_raw = ps3_core.read_le_u32(d, 16).to_u64()
+    let dlen = d.len()
     let n = if n_raw < 1024 { n_raw } else { 1024 }
-    let out: Vec<SfoEntry> = []
+    let out: Vec<SfoEntry> = Vec.with_capacity(n)
     for i in 0u64..n {
         let e = 20 + i * 16
-        if e + 16 > d.len() {
+        if e + 16 > dlen {
             return .None
         }
         let key_off = ps3_core.read_le_u16(d, e).to_u64()
@@ -70,20 +73,20 @@ pub fn parse_sfo(d: [u8]) -> Option<Vec<SfoEntry>> {
         let len = ps3_core.read_le_u32(d, e + 4).to_u64()
         let data_off = ps3_core.read_le_u32(d, e + 12).to_u64()
         let ks = key_tab + key_off
-        if ks >= d.len() {
+        if ks >= dlen {
             return .None
         }
         let kend = ks
-        while kend < d.len() && d[kend] != 0u8 {
+        while kend < dlen && d[kend] != 0u8 {
             kend += 1
         }
-        if kend >= d.len() {
+        if kend >= dlen {
             return .None
         }
         let key = std.text.from_utf8_lossy(d[ks..kend])
         let vs = data_tab + data_off
         let ve = vs + len
-        if ve > d.len() {
+        if ve > dlen {
             return .None
         }
         let val = if fmt == 0x0404u16 && len >= 4 {
@@ -169,6 +172,8 @@ pub enum ExecKind {
     Unknown
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ExecKind.name(k: ExecKind) -> str {
     match k {
         .Elf => "Elf",
@@ -178,6 +183,8 @@ pub fn ExecKind.name(k: ExecKind) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn classify_bytes(h: [u8]) -> ExecKind {
     if h.len() >= 4 && h[0] == 0x7Fu8 && h[1] == 'E' && h[2] == 'L' && h[3] == 'F' {
         if h.len() >= 0x14 && h[4] == 2u8 && h[5] == 2u8 && ps3_core.read_be_u16(h, 0x12) == 21u16 {
@@ -224,22 +231,19 @@ pub struct JobMod {
 pub fn extract_jobmods_bytes(d: [u8]) -> Vec<JobMod> fails { infamous_installer.util.InstallError } {
     let out: Vec<JobMod> = []
     let names: Vec<str> = []
+    let dlen = d.len()
     let i: u64 = 0x20
-    while i + 4 <= d.len() {
-        if d[i] == 0xC0u8 && d[i + 1] == 0xDEu8 && d[i + 2] == 0xC0u8 && d[i + 3] == 0xDEu8 && ((i - 0x20) % 4) == 0 {
-            let start = i - 0x20
-            if start + 0x18 <= d.len() {
-                let entry = ps3_core.read_be_u32(d, start + 0x10)
-                let size = ps3_core.read_be_u32(d, start + 0x14).to_u64()
-                let ila = true
-                for k in 0u64..4 {
-                    let w = ps3_core.read_be_u32(d, start + 4 * k)
-                    if (w >> 25u32) != 0x21u32 {
-                        ila = false
-                        break
-                    }
-                }
-                if ila && size >= 0x24 && size <= 0x40000 && start + size <= d.len() && entry.to_u64() < size {
+    while i + 4u64 <= dlen {
+        if ((i - 0x20u64) % 4u64) == 0u64 && ps3_core.read_be_u32(d, i) == 0xC0DEC0DEu32 {
+            let start = i - 0x20u64
+            if start + 0x18u64 <= dlen {
+                let entry = ps3_core.read_be_u32(d, start + 0x10u64)
+                let size = ps3_core.read_be_u32(d, start + 0x14u64).to_u64()
+                let ila = for k in 0u64..4u64 {
+                    let w = ps3_core.read_be_u32(d, start + 4u64 * k)
+                    if (w >> 25u32) != 0x21u32 { break false }
+                } else { true }
+                if ila && size >= 0x24u64 && size <= 0x40000u64 && start + size <= dlen && entry.to_u64() < size {
                     let mod_slice = d[start..(start + size)]
                     let h = infamous_installer.hash.sha1_hex(mod_slice)
                     let h12: view str = h[0..12]
@@ -463,9 +467,9 @@ pub fn SettingRow.find_value(row: SettingRow, v: str) -> Option<u64> {
         }
     }
     if row.key == "RES_SCALE" || row.key == "LOD_CLASS_SCALE" || row.key == "CAR_PARK_SCALE" {
-        let f = std.num.parse_f64(t) catch { _ => return .None }
+        let f = std.num.parse_f64(t) catch { std.Malformed => return .None }
         for i in 0u64..row.vals.len() {
-            let rv = std.num.parse_f64(row.vals[i]) catch { _ => continue }
+            let rv = std.num.parse_f64(row.vals[i]) catch { std.Malformed => continue }
             if std.f64.abs(rv - f) < 0.01 {
                 return .Some(i)
             }
@@ -524,25 +528,25 @@ pub fn GameSettings.defaults() -> GameSettings {
 pub fn parse_ini_pairs(text: str) -> Vec<IniEntry> {
     let out: Vec<IniEntry> = []
     let lines = std.text.lines(text)
-    for i in 0u64..lines.len() {
+    let nlines = lines.len()
+    for i in 0u64..nlines {
         let l = infamous_installer.util.trim_trailing_cr(lines[i]).trim()
         if l.len() == 0 || l.starts_with(";") || l.starts_with("#") {
             continue
         }
-        let pair = std.text.split_once(l, "=") catch { _ => continue }
+        let pair = std.text.split_once(l, "=") catch { std.NotFound => continue }
         let k = pair.before.trim()
         let v = pair.after.trim()
         if k.len() == 0 {
             continue
         }
-        let replaced = false
-        for j in 0u64..out.len() {
+        let no = out.len()
+        let replaced = for j in 0u64..no {
             if out[j].key == k {
                 out[j] = IniEntry { key: k.clone(), value: v.clone() }
-                replaced = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !replaced {
             out.push(IniEntry { key: k.clone(), value: v.clone() })
         }
@@ -560,7 +564,7 @@ pub fn GameSettings.from_ini(text: str) -> GameSettings {
             "FULLSCREEN" => s.fullscreen = v == "1",
             "RES_SCALE" => s.res_scale = v,
             "PRESENT_VSYNC" => s.vsync = v == "1",
-            "UI_FPS_CAP" => s.fps_cap = (infamous_installer.util.parse_u64_radix(v, 10u8) catch { _ => 0 }).to_u32(),
+            "UI_FPS_CAP" => s.fps_cap = (infamous_installer.util.parse_u64_radix(v, 10u8) catch { infamous_installer.util.InstallError { .. } => 0 }).to_u32(),
             "PS3_LANG" => s.language = v,
             "DEPTH_BLUR" => s.depth_blur = v != "0",
             "CAR_PARK_SCALE" => s.car_park_scale = v,
@@ -569,10 +573,10 @@ pub fn GameSettings.from_ini(text: str) -> GameSettings {
             "FSR_FG" => s.frame_gen = v == "1",
             "TRAINER" => s.trainer = v != "0",
             "SHADOWS" => s.shadows = v != "0",
-            "TEX_ANISO" => s.tex_aniso = (infamous_installer.util.parse_i64_radix(v, 10u8) catch { _ => -1 }).to_i32(),
+            "TEX_ANISO" => s.tex_aniso = (infamous_installer.util.parse_i64_radix(v, 10u8) catch { infamous_installer.util.InstallError { .. } => -1 }).to_i32(),
             "TEX_MIPS" => s.tex_mips = v != "0",
-            "KBM_GLYPHS" => s.kbm_glyphs = (infamous_installer.util.parse_u64_radix(v, 10u8) catch { _ => 1 }).to_u32(),
-            "PAD_MOUSE_SPEED" => s.mouse_speed = (infamous_installer.util.parse_u64_radix(v, 10u8) catch { _ => 450 }).to_u32(),
+            "KBM_GLYPHS" => s.kbm_glyphs = (infamous_installer.util.parse_u64_radix(v, 10u8) catch { infamous_installer.util.InstallError { .. } => 1 }).to_u32(),
+            "PAD_MOUSE_SPEED" => s.mouse_speed = (infamous_installer.util.parse_u64_radix(v, 10u8) catch { infamous_installer.util.InstallError { .. } => 450 }).to_u32(),
             _ => s.extra.push(IniEntry { key: k, value: v }),
         }
     }
@@ -611,7 +615,10 @@ pub fn GameSettings.to_ini(s: GameSettings) -> str {
 }
 
 pub fn GameSettings.load(path: str) -> GameSettings needs { std.sys.Fs } {
-    let txt = std.sys.Fs.read_text(path) catch { _ => return GameSettings.defaults() }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return GameSettings.defaults(),
+        std.Malformed => return GameSettings.defaults(),
+    }
     GameSettings.from_ini(txt)
 }
 

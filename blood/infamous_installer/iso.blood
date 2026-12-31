@@ -14,6 +14,8 @@ pub const SECTOR: u64 = 2048u64
 // FIPS 197 AES-128 (decrypt + encrypt for round-trip verification)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn gmul(a_in: u8, b_in: u8) -> u8 {
     let a = a_in
@@ -142,6 +144,8 @@ pub fn Aes128Dec.new(key: [u8; 16]) -> Aes128Dec {
     Aes128Dec { rk, inv, td0, td1, td2, td3 }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn Aes128Dec.decrypt_block_at(aes: Aes128Dec, mut data: [u8], at: u64) {
     let s0 = ps3_core.read_be_u32(data, at) ^ aes.rk[0]
@@ -201,20 +205,20 @@ pub fn Aes128Dec.decrypt_block(aes: Aes128Dec, mut block: [u8; 16]) {
     aes.decrypt_block_at(mut block[..], 0)
 }
 
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn Aes128Dec.decrypt_cbc(aes: Aes128Dec, iv: [u8; 16], mut data: [u8]) {
-    let prev: [u8; 16] = iv
-    let nblocks = data.len() / 16
-    for bi in 0u64..nblocks {
-        let off = bi * 16
-        let ct: [u8; 16] = [0u8; 16]
-        for i in 0u64..16 {
-            ct[i] = data[off + i]
-        }
+    let prev_v = std.simd.u8x16.from_array(iv)
+    let nblocks = data.len() / 16u64
+    let bi: u64 = 0u64
+    while bi < nblocks {
+        let off = bi * 16u64
+        let ct_v = std.simd.u8x16.load(data, off)
         aes.decrypt_block_at(mut data, off)
-        for i in 0u64..16 {
-            data[off + i] = data[off + i] ^ prev[i]
-        }
-        prev = ct
+        let plain_v = std.simd.u8x16.load(data, off) ^ prev_v
+        std.simd.u8x16.store(plain_v, mut data, off)
+        prev_v = ct_v
+        bi += 1u64
     }
 }
 
@@ -304,21 +308,24 @@ pub fn Aes128Enc.encrypt_block_at(aes: Aes128Enc, mut data: [u8], at: u64) {
     }
 }
 
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn Aes128Enc.encrypt_cbc(aes: Aes128Enc, iv: [u8; 16], mut data: [u8]) {
-    let prev: [u8; 16] = iv
-    let nblocks = data.len() / 16
-    for bi in 0u64..nblocks {
-        let off = bi * 16
-        for i in 0u64..16 {
-            data[off + i] = data[off + i] ^ prev[i]
-        }
+    let prev_v = std.simd.u8x16.from_array(iv)
+    let nblocks = data.len() / 16u64
+    let bi: u64 = 0u64
+    while bi < nblocks {
+        let off = bi * 16u64
+        let xv = std.simd.u8x16.load(data, off) ^ prev_v
+        std.simd.u8x16.store(xv, mut data, off)
         aes.encrypt_block_at(mut data, off)
-        for i in 0u64..16 {
-            prev[i] = data[off + i]
-        }
+        prev_v = std.simd.u8x16.load(data, off)
+        bi += 1u64
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sector_iv(sector: u64) -> [u8; 16] {
     let iv: [u8; 16] = [0u8; 16]
     ps3_core.write_be_u64(mut iv[..], 8, sector)
@@ -332,13 +339,9 @@ pub fn sector_iv(sector: u64) -> [u8; 16] {
 @overflow(wrap)
 pub fn parse_key(data: [u8]) -> [u8; 16] fails { infamous_installer.util.InstallError } {
     if data.len() == 16 {
-        let all_hex = true
-        for i in 0u64..16 {
-            if !std.text.is_ascii_hexdigit(data[i]) {
-                all_hex = false
-                break
-            }
-        }
+        let all_hex = for i in 0u64..16 {
+            if !std.text.is_ascii_hexdigit(data[i]) { break false }
+        } else { true }
         if !all_hex {
             let k: [u8; 16] = [0u8; 16]
             for i in 0u64..16 {
@@ -458,30 +461,27 @@ priv fn known_signature(path: str) -> Option<Vec<u8>> {
 
 priv fn parse_plain_regions(s0: [u8], sectors: u64) -> Vec<PlainRange> {
     let plain: Vec<PlainRange> = []
-    if s0.len() < 8 {
+    let s0len = s0.len()
+    if s0len < 8 {
         return plain
     }
     let n = ps3_core.read_be_u32(s0, 0).to_u64()
-    if n >= 1 && n <= 200 && 8 + 8 * n <= s0.len() {
-        let ok = true
-        for k in 0u64..n {
+    if n >= 1 && n <= 200 && 8 + 8 * n <= s0len {
+        let max_s = if sectors > 0 { sectors } else { 1 }
+        let ok = for k in 0u64..n {
             let a = ps3_core.read_be_u32(s0, 8 + 8 * k)
             let b = ps3_core.read_be_u32(s0, 12 + 8 * k)
-            let max_s = if sectors > 0 { sectors } else { 1 }
-            if a > b || b.to_u64() >= max_s + 1 {
-                ok = false
-                break
+            if a > b || b.to_u64() >= max_s + 1u64 {
+                break false
             }
             if k == 0 && a != 0u32 {
-                ok = false
-                break
+                break false
             }
             if k > 0 && a <= plain[k - 1].last {
-                ok = false
-                break
+                break false
             }
             plain.push(PlainRange { first: a, last: b })
-        }
+        } else { true }
         if !ok {
             return []
         }
@@ -525,6 +525,8 @@ priv fn clean_iso_name(raw_name: str) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn div_ceil_sector(len: u64) -> u64 {
     if len == 0 {
         0
@@ -562,26 +564,32 @@ priv fn read_raw_sectors_file(path: str, first: u64, count: u64) -> Vec<u8> need
 }
 
 priv fn decrypt_sectors_inplace(aes: Aes128Dec, plain: Vec<PlainRange>, first: u64, count: u64, mut buf: [u8]) {
-    for i in 0u64..count {
+    let i: u64 = 0u64
+    while i < count {
         let s = first + i
-        if is_plain_in(plain, s) {
-            continue
+        if !is_plain_in(plain, s) {
+            let iv = sector_iv(s)
+            let off = i * SECTOR
+            aes.decrypt_cbc(iv, mut buf[off..(off + SECTOR)])
         }
-        let iv = sector_iv(s)
-        let off = i * SECTOR
-        aes.decrypt_cbc(iv, mut buf[off..(off + SECTOR)])
+        i += 1u64
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_plain_in(plain: Vec<PlainRange>, s: u64) -> bool {
-    if plain.len() == 0 {
+    let n = plain.len()
+    if n == 0 {
         return true
     }
-    for i in 0u64..plain.len() {
+    let i: u64 = 0u64
+    while i < n {
         let r = plain[i]
         if s >= r.first.to_u64() && s <= r.last.to_u64() {
             return true
         }
+        i += 1u64
     }
     false
 }
@@ -626,7 +634,7 @@ priv fn parse_directory_tree_mem(iso: Iso) -> Vec<IsoEntry> fails { infamous_ins
     let out: Vec<IsoEntry> = []
     let stack: Vec<DirTask> = [DirTask { prefix: "", lba: root_lba, len: root_len, depth: 0 }]
     while stack.len() > 0 {
-        let task = stack.pop() catch { _ => break }
+        let task = stack.pop() catch { std.NotFound => break }
         if task.depth > 32 {
             fail infamous_installer.util.err("directory tree too deep")
         }
@@ -677,7 +685,7 @@ priv fn parse_directory_tree_file(iso: Iso) -> Vec<IsoEntry> needs { std.sys.Fs 
     let out: Vec<IsoEntry> = []
     let stack: Vec<DirTask> = [DirTask { prefix: "", lba: root_lba, len: root_len, depth: 0 }]
     while stack.len() > 0 {
-        let task = stack.pop() catch { _ => break }
+        let task = stack.pop() catch { std.NotFound => break }
         if task.depth > 32 {
             fail infamous_installer.util.err("directory tree too deep")
         }
@@ -698,15 +706,16 @@ priv fn walk_dir_buffer(
 ) {
     let pos: u64 = 0
     let pending: Option<IsoEntry> = .None
+    let dlen = data.len()
     let limit = task.len.to_u64()
-    let max_pos = if limit < data.len() { limit } else { data.len() }
+    let max_pos = if limit < dlen { limit } else { dlen }
     while pos < max_pos {
         let rl = data[pos].to_u64()
         if rl == 0 {
             pos = (pos / SECTOR + 1) * SECTOR
             continue
         }
-        if pos + rl > data.len() || rl < 34 {
+        if pos + rl > dlen || rl < 34 {
             break
         }
         let nl = data[pos + 32].to_u64()
@@ -864,7 +873,8 @@ pub fn Iso.read_sectors(iso: Iso, first: u64, count: u64) -> Vec<u8> needs { std
 }
 
 pub fn Iso.find(iso: Iso, path: str) -> Option<IsoEntry> {
-    for i in 0u64..iso.files.len() {
+    let n = iso.files.len()
+    for i in 0u64..n {
         if infamous_installer.util.eq_ascii_ci(iso.files[i].path, path) {
             return .Some(iso.files[i].clone())
         }
@@ -873,8 +883,10 @@ pub fn Iso.find(iso: Iso, path: str) -> Option<IsoEntry> {
 }
 
 pub fn Iso.read_head_mem(iso: Iso, e: IsoEntry, max_bytes: u64) -> Vec<u8> fails { infamous_installer.util.InstallError } {
-    let out = std.bytes.Bytes.new()
-    for i in 0u64..e.extents.len() {
+    let cap = if e.size < max_bytes { e.size } else { max_bytes }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let nexts = e.extents.len()
+    for i in 0u64..nexts {
         if out.len() >= max_bytes {
             break
         }
@@ -891,8 +903,10 @@ pub fn Iso.read_head_mem(iso: Iso, e: IsoEntry, max_bytes: u64) -> Vec<u8> fails
 }
 
 pub fn Iso.read_head(iso: Iso, e: IsoEntry, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
-    let out = std.bytes.Bytes.new()
-    for i in 0u64..e.extents.len() {
+    let cap = if e.size < max_bytes { e.size } else { max_bytes }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let nexts = e.extents.len()
+    for i in 0u64..nexts {
         if out.len() >= max_bytes {
             break
         }
@@ -924,7 +938,8 @@ pub fn Iso.detect_encryption_mem(mut iso: Iso) -> Option<bool> fails { infamous_
     let saved = iso.decrypting
     iso.decrypting = false
     let verdict: Option<bool> = .None
-    for i in 0u64..iso.files.len() {
+    let nfiles = iso.files.len()
+    for i in 0u64..nfiles {
         let e = iso.files[i]
         if e.size < 4 || e.extents.len() == 0 {
             continue
@@ -952,7 +967,8 @@ pub fn Iso.detect_encryption(mut iso: Iso) -> Option<bool> needs { std.sys.Fs } 
     let saved = iso.decrypting
     iso.decrypting = false
     let verdict: Option<bool> = .None
-    for i in 0u64..iso.files.len() {
+    let nfiles = iso.files.len()
+    for i in 0u64..nfiles {
         let e = iso.files[i]
         if e.size < 4 || e.extents.len() == 0 {
             continue
@@ -974,7 +990,8 @@ pub fn Iso.key_works_mem(mut iso: Iso) -> bool {
     let saved = iso.decrypting
     iso.decrypting = true
     let res: Option<bool> = .None
-    for i in 0u64..iso.files.len() {
+    let nfiles = iso.files.len()
+    for i in 0u64..nfiles {
         let e = iso.files[i]
         if e.size < 4 || e.extents.len() == 0 {
             continue
@@ -985,7 +1002,7 @@ pub fn Iso.key_works_mem(mut iso: Iso) -> bool {
         }
         let .Some(expect) = known_signature(e.path) else { continue }
         let buf = iso.read_sectors_mem(lba, 1) catch {
-            _ => {
+            infamous_installer.util.InstallError { .. } => {
                 res = .Some(false)
                 break
             }
@@ -1004,7 +1021,8 @@ pub fn Iso.key_works(mut iso: Iso) -> bool needs { std.sys.Fs } {
     let saved = iso.decrypting
     iso.decrypting = true
     let res: Option<bool> = .None
-    for i in 0u64..iso.files.len() {
+    let nfiles = iso.files.len()
+    for i in 0u64..nfiles {
         let e = iso.files[i]
         if e.size < 4 || e.extents.len() == 0 {
             continue
@@ -1015,7 +1033,7 @@ pub fn Iso.key_works(mut iso: Iso) -> bool needs { std.sys.Fs } {
         }
         let .Some(expect) = known_signature(e.path) else { continue }
         let buf = iso.read_sectors(lba, 1) catch {
-            _ => {
+            infamous_installer.util.InstallError { .. } => {
                 res = .Some(false)
                 break
             }
@@ -1029,7 +1047,8 @@ pub fn Iso.key_works(mut iso: Iso) -> bool needs { std.sys.Fs } {
 
 pub fn Iso.total_size(iso: Iso) -> u64 {
     let sum: u64 = 0
-    for i in 0u64..iso.files.len() {
+    let n = iso.files.len()
+    for i in 0u64..n {
         sum += iso.files[i].size
     }
     sum
@@ -1037,7 +1056,8 @@ pub fn Iso.total_size(iso: Iso) -> u64 {
 
 pub fn Iso.filter_out_update(mut iso: Iso) {
     let kept: Vec<IsoEntry> = []
-    for i in 0u64..iso.files.len() {
+    let n = iso.files.len()
+    for i in 0u64..n {
         let p = infamous_installer.util.upper_ascii(iso.files[i].path)
         if !p.starts_with("PS3_UPDATE/") {
             kept.push(iso.files[i].clone())
@@ -1049,12 +1069,14 @@ pub fn Iso.filter_out_update(mut iso: Iso) {
 pub fn Iso.extract(iso: Iso, out_dir: str) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
     let written_files: u64 = 0
     let chunk_sectors: u64 = 512
-    for fi in 0u64..iso.files.len() {
+    let nfiles = iso.files.len()
+    for fi in 0u64..nfiles {
         let e = iso.files[fi]
         let dst = infamous_installer.util.join_slash(out_dir, e.path)
         infamous_installer.util.ensure_parent(dst)?
         let out_bytes = std.bytes.Bytes.with_capacity(e.size)
-        for ei in 0u64..e.extents.len() {
+        let nexts = e.extents.len()
+        for ei in 0u64..nexts {
             let ex = e.extents[ei]
             let left = ex.len
             let s = ex.lba.to_u64()
@@ -1078,7 +1100,8 @@ pub fn Iso.extract(iso: Iso, out_dir: str) -> u64 needs { std.sys.Fs } fails { i
 /// Extracts only files under `PS3_GAME/USRDIR/` into `out_dir/PS3_GAME/USRDIR/...`.
 pub fn Iso.extract_usrdir(iso: Iso, out_dir: str) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
     let written_files: u64 = 0
-    for fi in 0u64..iso.files.len() {
+    let nfiles = iso.files.len()
+    for fi in 0u64..nfiles {
         let e = iso.files[fi]
         if !infamous_installer.util.starts_with_ci(e.path, "PS3_GAME/USRDIR/") {
             continue

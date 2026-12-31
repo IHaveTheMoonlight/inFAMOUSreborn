@@ -185,17 +185,26 @@ pub fn lfont_line_height(style: u32) -> i32 {
 
 @budget(max_heap_allocs: 0)
 pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
-    let n = text.len()
+    let raw: [u8] = text
+    let n = raw.len()
     if n == 0u64 { return 0i32 }
     let w = 0i32
-    for i in 0u64..n {
-        let ch = text.byte(i)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = raw[i]
         let gi: u64 = if ch >= 32u8 && ch <= 126u8 { (ch - 32u8).to_u64() } else { 0u64 }
         let (_, m) = lfont_meta_pair(style, gi)
         w = w + ((m >> 24u32) & 63u32).to_i32()
+        i += 1u64
     }
     if n > 1u64 { w = w + tracking * (n - 1u64).to_i32() }
     w
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lfont_div255_round(x: u32) -> u32 {
+    (x + 1u32 + (x >> 8u32)) >> 8u32
 }
 
 @inline(always)
@@ -215,12 +224,13 @@ fn lfont_blend_px(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, r
     let dg = fb.color[idx + 1u64].to_u32()
     let db = fb.color[idx + 2u64].to_u32()
     let inv = 255u32 - a
-    fb.color[idx] = ((r * a + dr * inv + 127u32) / 255u32).to_u8()
-    fb.color[idx + 1u64] = ((g * a + dg * inv + 127u32) / 255u32).to_u8()
-    fb.color[idx + 2u64] = ((b * a + db * inv + 127u32) / 255u32).to_u8()
+    fb.color[idx] = lfont_div255_round(r * a + dr * inv + 127u32).to_u8()
+    fb.color[idx + 1u64] = lfont_div255_round(g * a + dg * inv + 127u32).to_u8()
+    fb.color[idx + 2u64] = lfont_div255_round(b * a + db * inv + 127u32).to_u8()
     fb.color[idx + 3u64] = 255u8
 }
 
+@budget(max_heap_allocs: 0)
 fn lfont_draw_pass(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     x: i32,
@@ -236,10 +246,13 @@ fn lfont_draw_pass(
     let cg = (argb >> 8u32) & 0xFFu32
     let cb = argb & 0xFFu32
     let pix = lfont_pix_str(style)
+    let pix_raw: [u8] = pix
+    let text_raw: [u8] = text
     let cx = x
-    let n = text.len()
-    for i in 0u64..n {
-        let ch = text.byte(i)
+    let n = text_raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch = text_raw[i]
         let gi: u64 = if ch >= 32u8 && ch <= 126u8 { (ch - 32u8).to_u64() } else { 0u64 }
         let (off, m) = lfont_meta_pair(style, gi)
         let gw = (m & 63u32).to_i32()
@@ -248,24 +261,30 @@ fn lfont_draw_pass(
         let yoff = ((m >> 18u32) & 63u32).to_i32() - 32i32
         let adv = ((m >> 24u32) & 63u32).to_i32()
         let p = off.to_u64()
-        for gy in 0i32..gh {
+        let gy = 0i32
+        while gy < gh {
             let dy = y + yoff + gy
-            for gx in 0i32..gw {
-                let bch = pix.byte(p)
+            let gx = 0i32
+            while gx < gw {
+                let bch = pix_raw[p]
                 p = p + 1u64
                 if bch != 48u8 {
                     let q: u32 = if bch <= 57u8 { (bch - 48u8).to_u32() } else { (bch - 87u8).to_u32() }
-                    let a = (q * 17u32 * base_a + 127u32) / 255u32
+                    let a = lfont_div255_round(q * 17u32 * base_a + 127u32)
                     lfont_blend_px(mut fb, cx + xoff + gx, dy, cr, cg, cb, a)
                 }
+                gx += 1i32
             }
+            gy += 1i32
         }
         cx = cx + adv + tracking
+        i += 1u64
     }
 }
 
 // Draw crisp antialiased text onto SoftwareFramebuffer.
 // align: -1 = left, 0 = center, 1 = right.
+@budget(max_heap_allocs: 0)
 pub fn lfont_draw(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     x: i32,

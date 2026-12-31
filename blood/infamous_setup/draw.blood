@@ -44,6 +44,12 @@ pub struct HitBox {
 }
 
 @inline(always)
+@overflow(wrap)
+priv fn sw_div255_round(x: u32) -> u32 {
+    (x + 1u32 + (x >> 8u32)) >> 8u32
+}
+
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sw_blend_px(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, argb: u32) {
     let fw = fb.width.to_u64()
@@ -67,10 +73,80 @@ pub fn sw_blend_px(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, 
     let dr = fb.color[idx].to_u32()
     let dg = fb.color[idx + 1u64].to_u32()
     let db = fb.color[idx + 2u64].to_u32()
-    fb.color[idx] = ((r * a + dr * inv + 127u32) / 255u32).to_u8()
-    fb.color[idx + 1u64] = ((g * a + dg * inv + 127u32) / 255u32).to_u8()
-    fb.color[idx + 2u64] = ((b * a + db * inv + 127u32) / 255u32).to_u8()
+    fb.color[idx] = sw_div255_round(r * a + dr * inv + 127u32).to_u8()
+    fb.color[idx + 1u64] = sw_div255_round(g * a + dg * inv + 127u32).to_u8()
+    fb.color[idx + 2u64] = sw_div255_round(b * a + db * inv + 127u32).to_u8()
     fb.color[idx + 3u64] = 255u8
+}
+
+// Fill a clipped horizontal span on one scanline using 32-byte stores for
+// opaque colors and SWAR 16-bit lane blending for constant-alpha spans.
+@inline(always)
+@overflow(wrap)
+priv fn sw_fill_row(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i32, py: i32, argb: u32) {
+    let a = (argb >> 24u32) & 0xFFu32
+    let sr = (argb >> 16u32) & 0xFFu32
+    let sg = (argb >> 8u32) & 0xFFu32
+    let sb = argb & 0xFFu32
+    let fw = fb.width.to_u64()
+    let base = (py.to_u64() * fw + x0.to_u64()) * 4u64
+    let nbytes = (x1 - x0).to_u64() * 4u64
+    let dst = fb.color.items.slice_mut(0u64, fb.color.len())
+    if a == 255u32 {
+        let r = sr.to_u8()
+        let g = sg.to_u8()
+        let b = sb.to_u8()
+        let pat = std.simd.u8x32.from_array([
+            r, g, b, 255u8, r, g, b, 255u8,
+            r, g, b, 255u8, r, g, b, 255u8,
+            r, g, b, 255u8, r, g, b, 255u8,
+            r, g, b, 255u8, r, g, b, 255u8,
+        ])
+        let i: u64 = 0u64
+        while i + 32u64 <= nbytes {
+            std.simd.u8x32.store(pat, mut dst, base + i)
+            i += 32u64
+        }
+        while i + 4u64 <= nbytes {
+            let off = base + i
+            dst[off] = r
+            dst[off + 1u64] = g
+            dst[off + 2u64] = b
+            dst[off + 3u64] = 255u8
+            i += 4u64
+        }
+        return
+    }
+    let inv = 255u32 - a
+    let src_px = sr | (sg << 8u32) | (sb << 16u32)
+    let src8 = std.simd.u32x8.splat(src_px)
+    let a8 = std.simd.u32x8.splat(a)
+    let inv8 = std.simd.u32x8.splat(inv)
+    let mask_ev = std.simd.u32x8.splat(0x00FF00FFu32)
+    let ones = std.simd.u32x8.splat(0x00010001u32)
+    let r127 = std.simd.u32x8.splat(0x007F007Fu32)
+    let alpha_ff = std.simd.u32x8.splat(0xFF000000u32)
+    let i: u64 = 0u64
+    while i + 32u64 <= nbytes {
+        let dv = std.simd.u32x8.load(dst, base + i)
+        let ev_t = (src8 & mask_ev) * a8 + (dv & mask_ev) * inv8 + r127
+        let ev_q = ((ev_t + ones + ((ev_t >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t = ((src8 >> 8u32) & mask_ev) * a8 + ((dv >> 8u32) & mask_ev) * inv8 + r127
+        let od_q = ((od_t + ones + ((od_t >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q | (od_q << 8u32) | alpha_ff, mut dst, base + i)
+        i += 32u64
+    }
+    while i + 4u64 <= nbytes {
+        let off = base + i
+        let dr = dst[off].to_u32()
+        let dg = dst[off + 1u64].to_u32()
+        let db = dst[off + 2u64].to_u32()
+        dst[off] = sw_div255_round(sr * a + dr * inv + 127u32).to_u8()
+        dst[off + 1u64] = sw_div255_round(sg * a + dg * inv + 127u32).to_u8()
+        dst[off + 2u64] = sw_div255_round(sb * a + db * inv + 127u32).to_u8()
+        dst[off + 3u64] = 255u8
+        i += 4u64
+    }
 }
 
 pub fn sw_fill_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, argb: u32) {
@@ -84,31 +160,10 @@ pub fn sw_fill_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32,
     if x0 >= x1 || y0 >= y1 { return }
     let a = (argb >> 24u32) & 0xFFu32
     if a == 0u32 { return }
-    let r = ((argb >> 16u32) & 0xFFu32).to_u8()
-    let g = ((argb >> 8u32) & 0xFFu32).to_u8()
-    let b = (argb & 0xFFu32).to_u8()
-    let fw = fb.width.to_u64()
-    if a == 255u32 {
-        let py = y0
-        while py < y1 {
-            let idx = (py.to_u64() * fw + x0.to_u64()) * 4u64
-            let px = x0
-            while px < x1 {
-                fb.color[idx] = r
-                fb.color[idx + 1u64] = g
-                fb.color[idx + 2u64] = b
-                fb.color[idx + 3u64] = 255u8
-                idx += 4u64
-                px += 1i32
-            }
-            py += 1i32
-        }
-    } else {
-        for py in y0..y1 {
-            for px in x0..x1 {
-                sw_blend_px(mut fb, px, py, argb)
-            }
-        }
+    let py = y0
+    while py < y1 {
+        sw_fill_row(mut fb, x0, x1, py, argb)
+        py += 1i32
     }
 }
 
@@ -173,7 +228,7 @@ pub fn sw_hit_find(hits: [HitBox], mx: i32, my: i32) -> Option<(i32, i32)> {
     .None
 }
 
-pub fn sw_button(
+priv fn sw_button(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     mut hits: Vec<HitBox>,
     mx: i32,
@@ -260,7 +315,7 @@ pub fn sw_fit_tail(text: str, style: u32, max_w: i32) -> str {
     text.clone()
 }
 
-pub fn sw_text_input(
+priv fn sw_text_input(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     mut hits: Vec<HitBox>,
     mx: i32,

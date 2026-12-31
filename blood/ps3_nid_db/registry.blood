@@ -484,6 +484,8 @@ pub fn HleModuleRegistry.bind_import_stub(
 }
 
 /// Recover the 32-bit NID encoded inside a synthesized import stub in guest VM memory.
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn decode_import_stub(vm: ps3_vm.GuestVm, stub_addr: u32) -> Option<u32> {
     if stub_addr == 0u32 || (stub_addr & 3u32) != 0u32 {
@@ -500,7 +502,8 @@ pub fn decode_import_stub(vm: ps3_vm.GuestVm, stub_addr: u32) -> Option<u32> {
 }
 
 /// Lookup a previously bound import stub record by guest address.
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HleModuleRegistry.lookup_stub(reg: HleModuleRegistry, stub_addr: u32) -> Option<view StubBinding> {
     reg.stubs.get_view(stub_addr)
 }
@@ -542,9 +545,11 @@ pub fn HleModuleRegistry.generate_blood_nid_table(
 ) -> str {
     let seen = Set.new<u32>()
     let items = Vec.new<GenItem>()
-    for i in 0u64..reg.modules.len() {
+    let nmod = reg.modules.len()
+    for i in 0u64..nmod {
         let m = reg.modules[i]
-        for j in 0u64..m.funcs.len() {
+        let nfn = m.funcs.len()
+        for j in 0u64..nfn {
             let f = m.funcs[j]
             if seen.insert(f.nid) {
                 items.push(GenItem {
@@ -571,11 +576,14 @@ pub fn NidDatabase.generate_blood_nid_table(
     let seen = Set.new<u32>()
     let items = Vec.new<GenItem>()
     let next_id: u32 = 1u32
-    for mi in 0u64..modules.len() {
+    let nmods = modules.len()
+    for mi in 0u64..nmods {
         let expanded = expand_module_alias(modules[mi])
-        for ei in 0u64..expanded.len() {
+        let nexp = expanded.len()
+        for ei in 0u64..nexp {
             if db.by_module.get_view_str(expanded[ei]) is .Some(idxs) {
-                for j in 0u64..idxs.len() {
+                let cnt = idxs.len()
+                for j in 0u64..cnt {
                     let e = db.entries[idxs[j]]
                     if seen.insert(e.nid) {
                         items.push(GenItem {

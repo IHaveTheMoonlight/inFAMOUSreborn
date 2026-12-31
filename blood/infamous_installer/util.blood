@@ -46,7 +46,13 @@ pub fn println_str(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(s.len() + 1)
     b.push_str(s)
     b.push_byte('\n')
-    let _ = try std.sys.Stdio.write_out(b.view_of())
+    let wrote = try {
+        std.sys.Stdio.write_out(b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = wrote
 }
 
 pub fn eprintln_str(s: str) needs { std.sys.Stdio } {
@@ -109,10 +115,28 @@ pub fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
     if data.len() < plen {
         return false
     }
-    for i in 0u64..plen {
+    let i: u64 = 0u64
+    while i + 32u64 <= plen {
+        let dv = std.simd.u8x32.load_slice(data, i)
+        let pv = std.simd.u8x32.load_slice(prefix, i)
+        if std.simd.boolx32.bitmask(dv != pv) != 0u32 {
+            return false
+        }
+        i += 32u64
+    }
+    while i + 16u64 <= plen {
+        let dv = std.simd.u8x16.load_slice(data, i)
+        let pv = std.simd.u8x16.load_slice(prefix, i)
+        if std.simd.boolx16.bitmask(dv != pv) != 0u32 {
+            return false
+        }
+        i += 16u64
+    }
+    while i < plen {
         if data[i] != prefix[i] {
             return false
         }
+        i += 1u64
     }
     true
 }
@@ -128,23 +152,40 @@ pub fn bytes_contains_sub(hay: [u8], needle: [u8]) -> bool {
         return false
     }
     let last = hlen - nlen
-    for i in 0u64..(last + 1) {
-        let ok = for j in 0u64..nlen {
-            if hay[i + j] != needle[j] { break false }
-        } else { true }
-        if ok {
-            return true
+    let b0 = needle[0]
+    let b0v = std.simd.u8x32.splat(b0)
+    let limit = last + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        if i + 32u64 <= limit {
+            let v = std.simd.u8x32.load_slice(hay, i)
+            let bits = std.simd.boolx32.bitmask(v == b0v)
+            if bits != 0u32 {
+                let base = i
+                let m = bits
+                while m != 0u32 {
+                    let pos = base + std.u32.trailing_zeros(m).to_u64()
+                    if nlen == 1u64 || std.bytes.eq(hay[pos..(pos + nlen)], needle) {
+                        return true
+                    }
+                    m = m & (m - 1u32)
+                }
+            }
+            i += 32u64
+        } else {
+            if hay[i] == b0 && (nlen == 1u64 || std.bytes.eq(hay[i..(i + nlen)], needle)) {
+                return true
+            }
+            i += 1u64
         }
     }
     false
 }
 
 pub fn slice_to_vec(xs: [u8]) -> Vec<u8> {
-    let v: Vec<u8> = Vec.with_capacity(xs.len())
-    for i in 0u64..xs.len() {
-        v.push(xs[i])
-    }
-    v
+    let b = std.bytes.Bytes.with_capacity(xs.len())
+    b.push_bytes(xs)
+    b.into_vec()
 }
 
 pub fn str_to_vec(s: str) -> Vec<u8> {
@@ -272,12 +313,16 @@ pub fn parse_i64_radix(s: str, radix: u8) -> i64 fails { InstallError } {
 }
 
 pub fn strip_underscores(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let c = s.byte(i)
+    let raw: [u8] = s
+    let n = raw.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = raw[i]
         if c != '_' {
             b.push_byte(c)
         }
+        i += 1u64
     }
     b.into_str_lossy()
 }
@@ -315,14 +360,18 @@ pub fn is_sep(b: u8) -> bool {
 }
 
 pub fn to_forward_slashes(p: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(p.len())
-    for i in 0u64..p.len() {
-        let c = p.byte(i)
+    let raw: [u8] = p
+    let n = raw.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = raw[i]
         if c == '\\' {
             b.push_byte('/')
         } else {
             b.push_byte(c)
         }
+        i += 1u64
     }
     b.into_str_lossy()
 }
@@ -761,7 +810,13 @@ pub fn write_file(p: str, data: [u8]) needs { std.sys.Fs } fails { InstallError 
                     e2 => .Some(e2),
                 }
                 let .Some(e2) = retry_err else { return }
-                let _ = try std.sys.Fs.rename(old_p, p)
+                let renamed = try {
+                    std.sys.Fs.rename(old_p, p)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = renamed
                 fail err("writing $p: ${io_err_msg(e2)}")
             }
         } else {
@@ -809,7 +864,13 @@ pub fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { InstallError }
                     e2 => .Some(e2),
                 }
                 let .Some(e2) = retry_err else { return }
-                let _ = try std.sys.Fs.rename(old_p, dst)
+                let renamed = try {
+                    std.sys.Fs.rename(old_p, dst)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = renamed
                 fail err("copying $src -> $dst: ${io_err_msg(e2)}")
             }
         } else {
@@ -829,11 +890,23 @@ pub fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { InstallError }
 }
 
 pub fn remove_file_quiet(p: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove(p)
+    let removed = try {
+        std.sys.Fs.remove(p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = removed
 }
 
 pub fn remove_tree_quiet(p: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove_tree(p)
+    let removed = try {
+        std.sys.Fs.remove_tree(p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = removed
 }
 
 pub fn walk_files(root: str, skip_dirs: Vec<str>, include_prune: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { InstallError } {
@@ -905,9 +978,11 @@ pub fn select_files(
 // ============================================================================
 
 pub fn show_cmd(program: str, args: Vec<str>) -> str {
-    let b = std.bytes.Bytes.new()
+    let n = args.len()
+    let cap: u64 = program.len() + 1u64 + n * 3u64
+    let b = std.bytes.Bytes.with_capacity(cap)
     b.push_str(program)
-    for i in 0u64..args.len() {
+    for i in 0u64..n {
         let a = args[i]
         b.push_byte(' ')
         if a.len() == 0 || a.contains(" ") {
@@ -978,17 +1053,38 @@ pub fn env_list_get(env_list: [(str, str)], name: str) -> Option<str> {
 }
 
 pub fn env_entry_ok(k: str, v: str) -> bool {
-    if k.len() == 0 {
+    let kb: [u8] = k
+    let vb: [u8] = v
+    let kn = kb.len()
+    if kn == 0 {
         return false
     }
     if k.contains("=") {
         return false
     }
-    for i in 0u64..k.len() {
-        if k.byte(i) == 0u8 { return false }
+    let zero32 = std.simd.u8x32.splat(0u8)
+    let ki: u64 = 0u64
+    while ki + 32u64 <= kn {
+        if std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(kb, ki) == zero32) != 0u32 {
+            return false
+        }
+        ki += 32u64
     }
-    for i in 0u64..v.len() {
-        if v.byte(i) == 0u8 { return false }
+    while ki < kn {
+        if kb[ki] == 0u8 { return false }
+        ki += 1u64
+    }
+    let vn = vb.len()
+    let vi: u64 = 0u64
+    while vi + 32u64 <= vn {
+        if std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(vb, vi) == zero32) != 0u32 {
+            return false
+        }
+        vi += 32u64
+    }
+    while vi < vn {
+        if vb[vi] == 0u8 { return false }
+        vi += 1u64
     }
     true
 }
@@ -1146,7 +1242,13 @@ pub fn run_cmd_logged(
     // Stream stdout+stderr directly to log_path at the OS level instead of .Capture,
     // so multi-megabyte compiler logs never exceed std.sys.Process's in-memory capture limit (EFBIG).
     let cmd = if log_path.len() > 0 {
-        let _ = try write_text(log_path, "$ $shown\n")
+        let log_ok = try {
+            write_text(log_path, "$ $shown\n")?
+            true
+        } catch {
+            InstallError { .. } => false,
+        }
+        let _ = log_ok
         if ps3_core.is_windows() {
             let b = std.bytes.Bytes.with_capacity(shown.len() + log_path.len() + 64)
             b.push_str("/d /s /c \"")

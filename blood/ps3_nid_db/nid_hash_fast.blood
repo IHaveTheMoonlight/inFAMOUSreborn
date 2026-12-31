@@ -28,6 +28,7 @@ priv const NID_FAST_PS3_SUFFIX: [u8; 16] = [
 // The search halves the interval each iteration and updates the candidate
 // index with a single comparison-driven increment (no early-exit branch).
 // ----------------------------------------------------------------------------
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_nid_bsearch_u32(sorted_nids: [u32], count: u32, needle: u32) -> i32 {
@@ -153,10 +154,23 @@ pub fn native_nid_hash_insert_u32(
 // Pure scalar arithmetic + std.bytes big-endian loads; no hardware SHA code.
 // ----------------------------------------------------------------------------
 @inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn nid_fast_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
+    let r = std.simd.u32x8.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn nid_fast_sha1_compress(h: [u32; 5], block: [u8], base: u64) -> [u32; 5] {
     let w: [u32; 16] = [0u32; 16]
+    let bmask = std.simd.u32x8.splat(0x00FF00FFu32)
+    let w0 = nid_fast_bswap_u32x8(std.simd.u32x8.load(block, base), bmask)
+    let w1 = nid_fast_bswap_u32x8(std.simd.u32x8.load(block, base + 32u64), bmask)
+    std.simd.u32x8.store_slice(w0, mut w, 0u64)
+    std.simd.u32x8.store_slice(w1, mut w, 8u64)
     let a = h[0]
     let b = h[1]
     let c = h[2]
@@ -165,8 +179,7 @@ priv fn nid_fast_sha1_compress(h: [u32; 5], block: [u8], base: u64) -> [u32; 5] 
 
     let i: u64 = 0u64
     while i < 16u64 {
-        let wi = std.bytes.load_u32_be(block, base + i * 4u64)
-        w[i] = wi
+        let wi = w[i]
         let t = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + wi
         e = d
         d = c

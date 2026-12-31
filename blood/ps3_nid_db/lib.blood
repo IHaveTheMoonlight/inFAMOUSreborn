@@ -103,7 +103,7 @@ pub struct NidEntry {
 
 /// Compute the canonical 32-bit PS3 NID for a function or variable name.
 /// NID = first 4 bytes of SHA-1(name || PS3_NID_SUFFIX), interpreted little-endian.
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn compute_nid(name: str) -> u32 {
@@ -354,8 +354,9 @@ pub fn NidDatabase.entries_in_category(db: NidDatabase, cat: ModuleCategory) -> 
 
 /// Batch-resolve a slice of NIDs into `(module, name)` descriptions (`Option.None` if missing).
 pub fn NidDatabase.resolve_batch(db: NidDatabase, nids: [u32]) -> Vec<Option<str>> {
-    let out = Vec.with_capacity<Option<str>>(nids.len())
-    for i in 0u64..nids.len() {
+    let nnids = nids.len()
+    let out = Vec.with_capacity<Option<str>>(nnids)
+    for i in 0u64..nnids {
         if db.lookup_nid(nids[i]) is .Some(e) {
             out.push(.Some(make_mod_name_key(e.module, e.name)))
         } else {

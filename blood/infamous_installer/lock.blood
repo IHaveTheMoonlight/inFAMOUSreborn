@@ -22,6 +22,7 @@ pub fn Lock.new() -> Lock {
     Lock { eboot: .None, files: [] }
 }
 
+@inline(always)
 priv fn parse_opt_hash(s: str) -> Option<str> {
     if s == "-" {
         .None
@@ -33,7 +34,8 @@ priv fn parse_opt_hash(s: str) -> Option<str> {
 pub fn Lock.parse(txt: str, label: str) -> Lock fails { infamous_installer.util.InstallError } {
     let lock = Lock.new()
     let lines = std.text.lines(txt)
-    for i in 0u64..lines.len() {
+    let nlines = lines.len()
+    for i in 0u64..nlines {
         let line = std.text.trim_end(infamous_installer.util.trim_trailing_cr(lines[i]))
         if line.len() == 0 || line.starts_with("#") {
             continue
@@ -64,7 +66,9 @@ pub fn Lock.parse(txt: str, label: str) -> Lock fails { infamous_installer.util.
 }
 
 pub fn Lock.serialize(lock: Lock) -> str {
-    let out = std.bytes.Bytes.new()
+    let n = lock.files.len()
+    let cap: u64 = 160u64 + n * 96u64
+    let out = std.bytes.Bytes.with_capacity(cap)
     out.push_str("# Written by `infamous-installer make-patches`. Do not edit by hand.\n")
     out.push_str("# file <hash the pipeline produces> <hash after the port's patches> <path>\n")
     if lock.eboot is .Some(e) {
@@ -72,7 +76,7 @@ pub fn Lock.serialize(lock: Lock) -> str {
         out.push_str(e)
         out.push_byte('\n')
     }
-    for i in 0u64..lock.files.len() {
+    for i in 0u64..n {
         let f = lock.files[i]
         out.push_str("file ")
         out.push_str(f.base ?? "-")
@@ -101,7 +105,8 @@ pub fn Lock.save(lock: Lock, path: str) needs { std.sys.Fs } fails { infamous_in
 /// Returns a list of problem descriptions (empty = verified clean).
 pub fn Lock.verify_dir(lock: Lock, root: str) -> Vec<str> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
     let problems: Vec<str> = []
-    for i in 0u64..lock.files.len() {
+    let n = lock.files.len()
+    for i in 0u64..n {
         let e = lock.files[i]
         let p = infamous_installer.util.join_slash(root, e.path)
         match e.fin {
@@ -136,6 +141,8 @@ pub fn InstallState.new() -> InstallState {
     InstallState { eboot: .None, done: [], applied: false }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn InstallState.is_done(st: InstallState, step_id: str) -> bool {
     infamous_installer.util.vec_contains_str(st.done, step_id)
 }
@@ -183,7 +190,10 @@ pub fn InstallState.serialize(st: InstallState) -> str {
 }
 
 pub fn InstallState.load(path: str) -> InstallState needs { std.sys.Fs } {
-    let txt = std.sys.Fs.read_text(path) catch { _ => return InstallState.new() }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return InstallState.new(),
+        std.Malformed => return InstallState.new(),
+    }
     InstallState.parse(txt)
 }
 

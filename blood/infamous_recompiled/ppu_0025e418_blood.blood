@@ -265,7 +265,7 @@ pub fn native_ppu_0025E418_header_tag(sum: u32) -> u32 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_0025E418_patch_packet_header(
@@ -308,7 +308,7 @@ pub fn native_ppu_0025E418_patch_packet_header(
 // single-precision rounding and fused multiply-add semantics.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_0025E418_build_constant_vectors(
@@ -378,7 +378,7 @@ pub fn native_ppu_0025E418_build_constant_vectors(
 // 0x18-byte packet fits in both dst.limit and vm; otherwise no bytes change.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_0025E418_emit_const_packet(
@@ -407,12 +407,18 @@ pub fn native_ppu_0025E418_emit_const_packet(
 
     let dst = ptr.to_u64()
     let a = std.simd.f32x4.to_array(vec)
-    ppu25_store_be32(mut vm, dst, PPU0025E418_GCM_CONST_LOAD_HDR)
-    ppu25_store_be32(mut vm, dst + 4u64, const_id)
-    ppu25_store_be32(mut vm, dst + 8u64, std.f32.to_bits(a[0]))
-    ppu25_store_be32(mut vm, dst + 12u64, std.f32.to_bits(a[1]))
-    ppu25_store_be32(mut vm, dst + 16u64, std.f32.to_bits(a[2]))
-    ppu25_store_be32(mut vm, dst + 20u64, std.f32.to_bits(a[3]))
+    std.bytes.store_u64_be_slice(
+        mut vm, dst,
+        (PPU0025E418_GCM_CONST_LOAD_HDR.to_u64() << 32u64) | const_id.to_u64(),
+    )
+    std.bytes.store_u64_be_slice(
+        mut vm, dst + 8u64,
+        (std.f32.to_bits(a[0]).to_u64() << 32u64) | std.f32.to_bits(a[1]).to_u64(),
+    )
+    std.bytes.store_u64_be_slice(
+        mut vm, dst + 16u64,
+        (std.f32.to_bits(a[2]).to_u64() << 32u64) | std.f32.to_bits(a[3]).to_u64(),
+    )
     ppu25_store_be32(
         mut vm,
         sink_off + PPU0025E418_SINK_PTR_OFF.to_u64(),
@@ -445,8 +451,9 @@ pub fn native_ppu_0025E418_emit_const_packet(
 // vm and dst untouched.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu25_plan_packet_copy(
     vm: [u8],
     sink_ea: u32,
@@ -547,6 +554,15 @@ pub fn native_ppu_0025E418_copy_program_packet(
     let d = dst_base + 8u64
     let full = plan.full_blocks
     let i: u32 = 0u32
+    while i + 2u32 <= full {
+        ppu25_store_be32(mut vm, d, PPU0025E418_GCM_PROGRAM_BLOCK_HDR)
+        std.slice.copy_within(mut vm, d + 4u64, s, 0x80u64)
+        ppu25_store_be32(mut vm, d + 0x84u64, PPU0025E418_GCM_PROGRAM_BLOCK_HDR)
+        std.slice.copy_within(mut vm, d + 0x88u64, s + 0x80u64, 0x80u64)
+        s += 0x100u64
+        d += 0x108u64
+        i += 2u32
+    }
     while i < full {
         ppu25_store_be32(mut vm, d, PPU0025E418_GCM_PROGRAM_BLOCK_HDR)
         std.slice.copy_within(mut vm, d + 4u64, s, 0x80u64)

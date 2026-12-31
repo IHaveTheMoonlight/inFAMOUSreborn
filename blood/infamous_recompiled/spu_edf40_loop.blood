@@ -221,6 +221,25 @@ priv fn edf40_dma_get(
         return false
     }
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let v0 = std.simd.u8x32.load(vm, vm_off + i)
+        let v1 = std.simd.u8x32.load(vm, vm_off + i + 32u64)
+        let v2 = std.simd.u8x32.load(vm, vm_off + i + 64u64)
+        let v3 = std.simd.u8x32.load(vm, vm_off + i + 96u64)
+        let v4 = std.simd.u8x32.load(vm, vm_off + i + 128u64)
+        let v5 = std.simd.u8x32.load(vm, vm_off + i + 160u64)
+        let v6 = std.simd.u8x32.load(vm, vm_off + i + 192u64)
+        let v7 = std.simd.u8x32.load(vm, vm_off + i + 224u64)
+        std.simd.u8x32.store(v0, mut ls, ls_off + i)
+        std.simd.u8x32.store(v1, mut ls, ls_off + i + 32u64)
+        std.simd.u8x32.store(v2, mut ls, ls_off + i + 64u64)
+        std.simd.u8x32.store(v3, mut ls, ls_off + i + 96u64)
+        std.simd.u8x32.store(v4, mut ls, ls_off + i + 128u64)
+        std.simd.u8x32.store(v5, mut ls, ls_off + i + 160u64)
+        std.simd.u8x32.store(v6, mut ls, ls_off + i + 192u64)
+        std.simd.u8x32.store(v7, mut ls, ls_off + i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
         let v0 = std.simd.u8x32.load(vm, vm_off + i)
         let v1 = std.simd.u8x32.load(vm, vm_off + i + 32u64)

@@ -152,23 +152,6 @@ priv fn ppu0037f258_store_f32x8_be(
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-priv fn ppu0037f258_madd(
-    a: simd<f32, 4>,
-    b: simd<f32, 4>,
-    c: simd<f32, 4>,
-) -> simd<f32, 4> {
-    // Unfused multiply-then-add, matching _mm_add_ps(_mm_mul_ps(a, b), c).
-    std.simd.f32x4.add(std.simd.f32x4.mul(a, b), c)
-}
-
-@inline(always)
-@budget(max_heap_allocs: 0)
-priv fn ppu0037f258_splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
-    std.simd.f32x4.splat(std.simd.f32x4.lane(v, lane))
-}
-
-@inline(always)
-@budget(max_heap_allocs: 0)
 priv fn ppu0037f258_column(
     r0: simd<f32, 4>,
     r1: simd<f32, 4>,
@@ -184,22 +167,58 @@ priv fn ppu0037f258_column(
     ])
 }
 
+// 256-bit pair form: computes two Gram rows in one f32x8 chain. Exact lifted
+// accumulation order per lane: k = 0 product is added to +0.0f, then k = 1,
+// 2, 3 are added one at a time with no FMA contraction.
 @inline(always)
 @budget(max_heap_allocs: 0)
-priv fn ppu0037f258_gram_row(
+priv fn ppu0037f258_join_pair(v: simd<f32, 4>) -> simd<f32, 8> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x8.from_array([
+        a[0], a[1], a[2], a[3], a[0], a[1], a[2], a[3],
+    ])
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn ppu0037f258_gram_row_pair(
     col0: simd<f32, 4>,
     col1: simd<f32, 4>,
     col2: simd<f32, 4>,
     col3: simd<f32, 4>,
-    row: simd<f32, 4>,
-) -> simd<f32, 4> {
-    // Exact lifted accumulation order: k = 0 product is added to +0.0f,
-    // then k = 1, 2, 3 are added one at a time with no FMA contraction.
-    let zero = std.simd.f32x4.splat(0.0f32)
-    let acc0 = ppu0037f258_madd(col0, ppu0037f258_splat_lane(row, 0u64), zero)
-    let acc1 = ppu0037f258_madd(col1, ppu0037f258_splat_lane(row, 1u64), acc0)
-    let acc2 = ppu0037f258_madd(col2, ppu0037f258_splat_lane(row, 2u64), acc1)
-    ppu0037f258_madd(col3, ppu0037f258_splat_lane(row, 3u64), acc2)
+    row_a: simd<f32, 4>,
+    row_b: simd<f32, 4>,
+) -> (simd<f32, 4>, simd<f32, 4>) {
+    let c0 = ppu0037f258_join_pair(col0)
+    let c1 = ppu0037f258_join_pair(col1)
+    let c2 = ppu0037f258_join_pair(col2)
+    let c3 = ppu0037f258_join_pair(col3)
+    let ra = std.simd.f32x4.to_array(row_a)
+    let rb = std.simd.f32x4.to_array(row_b)
+    let zero = std.simd.f32x8.splat(0.0f32)
+
+    let s0 = std.simd.f32x8.from_array([
+        ra[0], ra[0], ra[0], ra[0], rb[0], rb[0], rb[0], rb[0],
+    ])
+    let s1 = std.simd.f32x8.from_array([
+        ra[1], ra[1], ra[1], ra[1], rb[1], rb[1], rb[1], rb[1],
+    ])
+    let s2 = std.simd.f32x8.from_array([
+        ra[2], ra[2], ra[2], ra[2], rb[2], rb[2], rb[2], rb[2],
+    ])
+    let s3 = std.simd.f32x8.from_array([
+        ra[3], ra[3], ra[3], ra[3], rb[3], rb[3], rb[3], rb[3],
+    ])
+
+    let acc0 = std.simd.f32x8.add(std.simd.f32x8.mul(c0, s0), zero)
+    let acc1 = std.simd.f32x8.add(std.simd.f32x8.mul(c1, s1), acc0)
+    let acc2 = std.simd.f32x8.add(std.simd.f32x8.mul(c2, s2), acc1)
+    let acc3 = std.simd.f32x8.add(std.simd.f32x8.mul(c3, s3), acc2)
+    let o = std.simd.f32x8.to_array(acc3)
+    (
+        std.simd.f32x4.from_array([o[0], o[1], o[2], o[3]]),
+        std.simd.f32x4.from_array([o[4], o[5], o[6], o[7]]),
+    )
 }
 
 // ============================================================================
@@ -368,10 +387,12 @@ pub fn native_ppu_0037f258_gram_matrix(
     let col2 = ppu0037f258_column(row0, row1, row2, row3, 2u64)
     let col3 = ppu0037f258_column(row0, row1, row2, row3, 3u64)
 
-    let out0 = ppu0037f258_gram_row(col0, col1, col2, col3, row0)
-    let out1 = ppu0037f258_gram_row(col0, col1, col2, col3, row1)
-    let out2 = ppu0037f258_gram_row(col0, col1, col2, col3, row2)
-    let out3 = ppu0037f258_gram_row(col0, col1, col2, col3, row3)
+    let (out0, out1) = ppu0037f258_gram_row_pair(
+        col0, col1, col2, col3, row0, row1,
+    )
+    let (out2, out3) = ppu0037f258_gram_row_pair(
+        col0, col1, col2, col3, row2, row3,
+    )
 
     let dst_off = dst_base.to_u64()
     ppu0037f258_store_f32x8_be(mut vm, dst_off, out0, out1)

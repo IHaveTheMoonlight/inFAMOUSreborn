@@ -255,10 +255,12 @@ priv fn emit_draw_rec(
     d2v: u32,
     w2: u32,
 ) requires rec.len() >= 16u64 {
-    rec[0] = marker
-    std.bytes.store_u32_be_slice(mut rec, 4u64, raw4)
-    std.bytes.store_u32_be_slice(mut rec, 8u64, d2v)
-    std.bytes.store_u32_be_slice(mut rec, 12u64, w2)
+    // Two 64-bit big-endian stores: [marker,0,0,0 | raw4] and [d2v | w2].
+    let w0 = (marker.to_u32() << 24u32).to_u64()
+    std.bytes.store_u64_be_slice(mut rec, 0u64, (w0 << 32u64) | raw4.to_u64())
+    std.bytes.store_u64_be_slice(
+        mut rec, 8u64, (d2v.to_u64() << 32u64) | w2.to_u64(),
+    )
 }
 
 @inline(always)

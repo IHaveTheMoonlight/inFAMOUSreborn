@@ -157,13 +157,57 @@ pub fn native_scene_bucket_drain_0020a930(
         let entries_bytes = count_u64 * 4u64
         if entries_off + entries_bytes > vm_len { break }
 
-        // Copy all active entry pointers (guest BE u32 -> host u32), 32-lane
-        // unrolled u8x32 swizzle byte-swap (4x 32B loads = 128B / iter).
+        // Copy all active entry pointers (guest BE u32 -> host u32), 64-lane
+        // unrolled u8x32 swizzle byte-swap (8x 32B loads = 256B / iter).
         let k: u64 = 0u64
         let bswap32 = std.simd.u8x32.from_array(SCENE_BSWAP32_32)
         let bswap16 = std.simd.u8x16.from_array(SCENE_BSWAP32_16)
         let tmp32: [u8; 32] = [0u8; 32]
         let tmp16: [u8; 16] = [0u8; 16]
+        while k + 64u64 <= count_u64 {
+            let wo = k * 4u64
+            let r0 = std.simd.u8x32.swizzle(
+                std.simd.u8x32.load(vm, entries_off + wo), bswap32,
+            )
+            let r1 = std.simd.u8x32.swizzle(
+                std.simd.u8x32.load(vm, entries_off + wo + 32u64), bswap32,
+            )
+            let r2 = std.simd.u8x32.swizzle(
+                std.simd.u8x32.load(vm, entries_off + wo + 64u64), bswap32,
+            )
+            let r3 = std.simd.u8x32.swizzle(
+                std.simd.u8x32.load(vm, entries_off + wo + 96u64), bswap32,
+            )
+            let r4 = std.simd.u8x32.swizzle(
+                std.simd.u8x32.load(vm, entries_off + wo + 128u64), bswap32,
+            )
+            let r5 = std.simd.u8x32.swizzle(
+                std.simd.u8x32.load(vm, entries_off + wo + 160u64), bswap32,
+            )
+            let r6 = std.simd.u8x32.swizzle(
+                std.simd.u8x32.load(vm, entries_off + wo + 192u64), bswap32,
+            )
+            let r7 = std.simd.u8x32.swizzle(
+                std.simd.u8x32.load(vm, entries_off + wo + 224u64), bswap32,
+            )
+            std.simd.u8x32.store(r0, mut tmp32, 0u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp32, 0u64), mut out_ptrs, drained + k)
+            std.simd.u8x32.store(r1, mut tmp32, 0u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp32, 0u64), mut out_ptrs, drained + k + 8u64)
+            std.simd.u8x32.store(r2, mut tmp32, 0u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp32, 0u64), mut out_ptrs, drained + k + 16u64)
+            std.simd.u8x32.store(r3, mut tmp32, 0u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp32, 0u64), mut out_ptrs, drained + k + 24u64)
+            std.simd.u8x32.store(r4, mut tmp32, 0u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp32, 0u64), mut out_ptrs, drained + k + 32u64)
+            std.simd.u8x32.store(r5, mut tmp32, 0u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp32, 0u64), mut out_ptrs, drained + k + 40u64)
+            std.simd.u8x32.store(r6, mut tmp32, 0u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp32, 0u64), mut out_ptrs, drained + k + 48u64)
+            std.simd.u8x32.store(r7, mut tmp32, 0u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp32, 0u64), mut out_ptrs, drained + k + 56u64)
+            k += 64u64
+        }
         while k + 32u64 <= count_u64 {
             let wo = k * 4u64
             let r0 = std.simd.u8x32.swizzle(
@@ -264,6 +308,18 @@ pub fn native_scene_bucket_drain_0020a930(
 priv fn scene_node_seen(nodes: [u32], count: u64, ea: u32) -> bool {
     let i: u64 = 0u64
     let target = std.simd.u32x8.splat(ea)
+    while i + 64u64 <= count {
+        let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i) == target)
+        let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i + 8u64) == target)
+        let m2 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i + 16u64) == target)
+        let m3 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i + 24u64) == target)
+        let m4 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i + 32u64) == target)
+        let m5 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i + 40u64) == target)
+        let m6 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i + 48u64) == target)
+        let m7 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i + 56u64) == target)
+        if (m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7) != 0u32 { return true }
+        i += 64u64
+    }
     while i + 32u64 <= count {
         let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i) == target)
         let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(nodes, i + 8u64) == target)

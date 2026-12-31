@@ -30,6 +30,13 @@ namespace infamous_recompiled
 // store so overflow/OOB returns 0 without mutating `vm`.
 // ============================================================================
 
+priv const PPU003D_BSWAP32_32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -80,6 +87,33 @@ pub fn native_ppu_003d6130_emit(
     // exact number of 8-byte commands to emit before touching guest memory.
     let mask: u32 = 0u32
     let i: u64 = 0u64
+    let bswap32 = std.simd.u8x32.from_array(PPU003D_BSWAP32_32)
+    let tmp32: [u8; 32] = [0u8; 32]
+    // 8 records (32 bytes) per 256-bit BE-swizzle load.
+    while i + 8u64 <= count {
+        let sw = std.simd.u8x32.swizzle(
+            std.simd.u8x32.load(vm, src_off + i * 4u64), bswap32,
+        )
+        std.simd.u8x32.store(sw, mut tmp32, 0u64)
+        let recs = std.simd.u32x8.to_array(std.simd.u32x8.load(tmp32, 0u64))
+        let s0 = recs[0] >> 16u32
+        let s1 = recs[1] >> 16u32
+        let s2 = recs[2] >> 16u32
+        let s3 = recs[3] >> 16u32
+        let s4 = recs[4] >> 16u32
+        let s5 = recs[5] >> 16u32
+        let s6 = recs[6] >> 16u32
+        let s7 = recs[7] >> 16u32
+        if (s0 & 0x20u32) == 0u32 { mask = mask | (1u32 << (s0 & 0x1Fu32)) }
+        if (s1 & 0x20u32) == 0u32 { mask = mask | (1u32 << (s1 & 0x1Fu32)) }
+        if (s2 & 0x20u32) == 0u32 { mask = mask | (1u32 << (s2 & 0x1Fu32)) }
+        if (s3 & 0x20u32) == 0u32 { mask = mask | (1u32 << (s3 & 0x1Fu32)) }
+        if (s4 & 0x20u32) == 0u32 { mask = mask | (1u32 << (s4 & 0x1Fu32)) }
+        if (s5 & 0x20u32) == 0u32 { mask = mask | (1u32 << (s5 & 0x1Fu32)) }
+        if (s6 & 0x20u32) == 0u32 { mask = mask | (1u32 << (s6 & 0x1Fu32)) }
+        if (s7 & 0x20u32) == 0u32 { mask = mask | (1u32 << (s7 & 0x1Fu32)) }
+        i += 8u64
+    }
     // 4 records (16 bytes) per unrolled pair of big-endian loads.
     while i + 4u64 <= count {
         let q0 = std.bytes.load_u64_be(vm, src_off + i * 4u64)
@@ -141,6 +175,63 @@ pub fn native_ppu_003d6130_emit(
 
     // First loop: one 8-byte command per source record, in source order.
     let j: u64 = 0u64
+    // 8 records (32 bytes) per 256-bit BE-swizzle load.
+    while j + 8u64 <= count {
+        let sw = std.simd.u8x32.swizzle(
+            std.simd.u8x32.load(vm, src_off + j * 4u64), bswap32,
+        )
+        std.simd.u8x32.store(sw, mut tmp32, 0u64)
+        let recs = std.simd.u32x8.to_array(std.simd.u32x8.load(tmp32, 0u64))
+        let r0 = recs[0]
+        let r1 = recs[1]
+        let r2 = recs[2]
+        let r3 = recs[3]
+        let r4 = recs[4]
+        let r5 = recs[5]
+        let r6 = recs[6]
+        let r7 = recs[7]
+        let w0 = emit_word0_for_selector((r0 >> 16u32).to_u16()).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (w0 << 32u64) | (r0 & 0xFFFFu32).to_u64(),
+        )
+        cursor = cursor + 8u32
+        let w1 = emit_word0_for_selector((r1 >> 16u32).to_u16()).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (w1 << 32u64) | (r1 & 0xFFFFu32).to_u64(),
+        )
+        cursor = cursor + 8u32
+        let w2 = emit_word0_for_selector((r2 >> 16u32).to_u16()).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (w2 << 32u64) | (r2 & 0xFFFFu32).to_u64(),
+        )
+        cursor = cursor + 8u32
+        let w3 = emit_word0_for_selector((r3 >> 16u32).to_u16()).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (w3 << 32u64) | (r3 & 0xFFFFu32).to_u64(),
+        )
+        cursor = cursor + 8u32
+        let w4 = emit_word0_for_selector((r4 >> 16u32).to_u16()).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (w4 << 32u64) | (r4 & 0xFFFFu32).to_u64(),
+        )
+        cursor = cursor + 8u32
+        let w5 = emit_word0_for_selector((r5 >> 16u32).to_u16()).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (w5 << 32u64) | (r5 & 0xFFFFu32).to_u64(),
+        )
+        cursor = cursor + 8u32
+        let w6 = emit_word0_for_selector((r6 >> 16u32).to_u16()).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (w6 << 32u64) | (r6 & 0xFFFFu32).to_u64(),
+        )
+        cursor = cursor + 8u32
+        let w7 = emit_word0_for_selector((r7 >> 16u32).to_u16()).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (w7 << 32u64) | (r7 & 0xFFFFu32).to_u64(),
+        )
+        cursor = cursor + 8u32
+        j += 8u64
+    }
     while j + 4u64 <= count {
         let q0 = std.bytes.load_u64_be(vm, src_off + j * 4u64)
         let q1 = std.bytes.load_u64_be(vm, src_off + j * 4u64 + 8u64)

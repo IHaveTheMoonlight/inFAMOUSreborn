@@ -36,6 +36,11 @@ const E5_LS_MASK: u32 = 0x3FFFFu32
 const E5_LS_ALIGN4: u32 = 0x3FFFCu32
 const E5_LS_ALIGN16: u32 = 0x3FFF0u32
 
+priv const E5_BSWAP32_16: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 const E5_FREST_FRAC: [u32; 32] = [
     0x7FFBE0u32, 0x7F87A6u32, 0x70EF72u32, 0x708B40u32,
     0x638B12u32, 0x633AEAu32, 0x5792C4u32, 0x574AA0u32,
@@ -154,10 +159,7 @@ priv fn e5_wr_f32(mut ls: [u8], addr: u32, v: f32) {
 @budget(max_heap_allocs: 0)
 priv fn e5_ld_f4(ls: [u8], addr: u32) -> simd<f32, 4> {
     let off = (addr & E5_LS_ALIGN16).to_u64()
-    let bswap = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
+    let bswap = std.simd.u8x16.from_array(E5_BSWAP32_16)
     let raw = std.simd.u8x16.load(ls, off)
     let sw = std.simd.u8x16.swizzle(raw, bswap)
     let tmp: [u8; 16] = [0u8; 16]
@@ -170,10 +172,7 @@ priv fn e5_ld_f4(ls: [u8], addr: u32) -> simd<f32, 4> {
 @budget(max_heap_allocs: 0)
 priv fn e5_st_f4(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
     let off = (addr & E5_LS_ALIGN16).to_u64()
-    let bswap = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
+    let bswap = std.simd.u8x16.from_array(E5_BSWAP32_16)
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.f32x4.store(v, mut tmp, 0u64)
     let raw = std.simd.u8x16.load(tmp, 0u64)

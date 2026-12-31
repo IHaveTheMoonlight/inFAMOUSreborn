@@ -408,6 +408,27 @@ pub fn native_ppu_table_find_u32(table: [u32], needle: u32) -> i32 {
     let n = table.len()
     let i: u64 = 0u64
     let needle8 = std.simd.u32x8.splat(needle)
+    while i + 64u64 <= n {
+        let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i) == needle8)
+        let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 8u64) == needle8)
+        let m2 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 16u64) == needle8)
+        let m3 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 24u64) == needle8)
+        let m4 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 32u64) == needle8)
+        let m5 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 40u64) == needle8)
+        let m6 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 48u64) == needle8)
+        let m7 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 56u64) == needle8)
+        if (m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7) != 0u32 {
+            if m0 != 0u32 { return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32() }
+            if m1 != 0u32 { return (i + 8u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32() }
+            if m2 != 0u32 { return (i + 16u64 + std.u32.trailing_zeros(m2).to_u64()).to_i32() }
+            if m3 != 0u32 { return (i + 24u64 + std.u32.trailing_zeros(m3).to_u64()).to_i32() }
+            if m4 != 0u32 { return (i + 32u64 + std.u32.trailing_zeros(m4).to_u64()).to_i32() }
+            if m5 != 0u32 { return (i + 40u64 + std.u32.trailing_zeros(m5).to_u64()).to_i32() }
+            if m6 != 0u32 { return (i + 48u64 + std.u32.trailing_zeros(m6).to_u64()).to_i32() }
+            return (i + 56u64 + std.u32.trailing_zeros(m7).to_u64()).to_i32()
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i) == needle8)
         let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 8u64) == needle8)
@@ -487,6 +508,51 @@ pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
             let i: u64 = 0u64
             let n64 = n.to_u64()
             let off: u64 = 0u64
+            // 64-wide (8x u32x8 = 256B) SIMD scan on pre-sliced chunk bytes.
+            while i + 64u64 <= n64 {
+                let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off) == needle_v8)
+                let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 32u64) == needle_v8)
+                let m2 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 64u64) == needle_v8)
+                let m3 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 96u64) == needle_v8)
+                let m4 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 128u64) == needle_v8)
+                let m5 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 160u64) == needle_v8)
+                let m6 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 192u64) == needle_v8)
+                let m7 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 224u64) == needle_v8)
+                if (m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7) != 0u32 {
+                    if m0 != 0u32 {
+                        ctx.gpr[3] = i + std.u32.trailing_zeros(m0).to_u64()
+                        return
+                    }
+                    if m1 != 0u32 {
+                        ctx.gpr[3] = i + 8u64 + std.u32.trailing_zeros(m1).to_u64()
+                        return
+                    }
+                    if m2 != 0u32 {
+                        ctx.gpr[3] = i + 16u64 + std.u32.trailing_zeros(m2).to_u64()
+                        return
+                    }
+                    if m3 != 0u32 {
+                        ctx.gpr[3] = i + 24u64 + std.u32.trailing_zeros(m3).to_u64()
+                        return
+                    }
+                    if m4 != 0u32 {
+                        ctx.gpr[3] = i + 32u64 + std.u32.trailing_zeros(m4).to_u64()
+                        return
+                    }
+                    if m5 != 0u32 {
+                        ctx.gpr[3] = i + 40u64 + std.u32.trailing_zeros(m5).to_u64()
+                        return
+                    }
+                    if m6 != 0u32 {
+                        ctx.gpr[3] = i + 48u64 + std.u32.trailing_zeros(m6).to_u64()
+                        return
+                    }
+                    ctx.gpr[3] = i + 56u64 + std.u32.trailing_zeros(m7).to_u64()
+                    return
+                }
+                i += 64u64
+                off += 256u64
+            }
             // 32-wide (4x u32x8 = 128B) SIMD scan on pre-sliced chunk bytes.
             while i + 32u64 <= n64 {
                 let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off) == needle_v8)
@@ -1010,6 +1076,26 @@ pub fn native_rsx_vtx_bswap_unpack_simd(src_be: [u8], mut dst_le: [u8], vec4_cou
         11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
     ])
     let off: u64 = 0u64
+    // 8x unrolled 256-bit vpshufb (256B = 4 cache lines / iter), zero per-iter bounds checks.
+    while off + 256u64 <= end {
+        let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), sw32_256)
+        let v1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 32u64), sw32_256)
+        let v2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 64u64), sw32_256)
+        let v3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 96u64), sw32_256)
+        let v4 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 128u64), sw32_256)
+        let v5 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 160u64), sw32_256)
+        let v6 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 192u64), sw32_256)
+        let v7 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 224u64), sw32_256)
+        std.simd.u8x32.store(v0, mut dst_le, off)
+        std.simd.u8x32.store(v1, mut dst_le, off + 32u64)
+        std.simd.u8x32.store(v2, mut dst_le, off + 64u64)
+        std.simd.u8x32.store(v3, mut dst_le, off + 96u64)
+        std.simd.u8x32.store(v4, mut dst_le, off + 128u64)
+        std.simd.u8x32.store(v5, mut dst_le, off + 160u64)
+        std.simd.u8x32.store(v6, mut dst_le, off + 192u64)
+        std.simd.u8x32.store(v7, mut dst_le, off + 224u64)
+        off += 256u64
+    }
     // 4x unrolled 256-bit vpshufb (128B = 2 cache lines / iter), zero per-iter bounds checks.
     while off + 128u64 <= end {
         let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), sw32_256)
@@ -1074,6 +1160,18 @@ pub fn native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], count: u6
         9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
     ])
     let i: u64 = 0u64
+    // 64 indices (128B) per iteration with four independent 256-bit shuffles.
+    while i + 64u64 <= count {
+        let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, i * 2u64), sw32)
+        let v1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, i * 2u64 + 32u64), sw32)
+        let v2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, i * 2u64 + 64u64), sw32)
+        let v3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, i * 2u64 + 96u64), sw32)
+        rsx_index16_store16(v0, mut dst_u32, i)
+        rsx_index16_store16(v1, mut dst_u32, i + 16u64)
+        rsx_index16_store16(v2, mut dst_u32, i + 32u64)
+        rsx_index16_store16(v3, mut dst_u32, i + 48u64)
+        i += 64u64
+    }
     // 32 indices (64B) per iteration with two independent 256-bit shuffles.
     while i + 32u64 <= count {
         let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, i * 2u64), sw32)

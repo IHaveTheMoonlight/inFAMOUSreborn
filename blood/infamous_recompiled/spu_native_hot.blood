@@ -283,6 +283,14 @@ pub fn native_jobmod_69f0_f16_to_f32_batch_simd(
     count: u64,
 ) {
     let i: u64 = 0u64
+    // 64-wide (4x u16x16) unrolled fast path feeding eight u32x8/f32x8 conversions.
+    while i + 64u64 <= count {
+        jobmod69f0_f16_to_f32_16(src_h, mut dst_f32, i)
+        jobmod69f0_f16_to_f32_16(src_h, mut dst_f32, i + 16u64)
+        jobmod69f0_f16_to_f32_16(src_h, mut dst_f32, i + 32u64)
+        jobmod69f0_f16_to_f32_16(src_h, mut dst_f32, i + 48u64)
+        i += 64u64
+    }
     // 32-wide (2x u16x16) unrolled fast path feeding four u32x8/f32x8 conversions.
     while i + 32u64 <= count {
         jobmod69f0_f16_to_f32_16(src_h, mut dst_f32, i)

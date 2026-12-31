@@ -360,6 +360,42 @@ pub fn native_core_utf8_to_utf16(src: [u8], len: u32, mut dst: [u16], dst_cap: u
     while pos < n {
         let (ascii_end, ascii) = utf_k_skip_ascii32(src, n, pos)
         if ascii > 0u32 {
+            while pos + 256u64 <= ascii_end {
+                let o0 = std.simd.u8x16.load(src, pos)
+                let o1 = std.simd.u8x16.load(src, pos + 16u64)
+                let o2 = std.simd.u8x16.load(src, pos + 32u64)
+                let o3 = std.simd.u8x16.load(src, pos + 48u64)
+                let o4 = std.simd.u8x16.load(src, pos + 64u64)
+                let o5 = std.simd.u8x16.load(src, pos + 80u64)
+                let o6 = std.simd.u8x16.load(src, pos + 96u64)
+                let o7 = std.simd.u8x16.load(src, pos + 112u64)
+                let o8 = std.simd.u8x16.load(src, pos + 128u64)
+                let o9 = std.simd.u8x16.load(src, pos + 144u64)
+                let o10 = std.simd.u8x16.load(src, pos + 160u64)
+                let o11 = std.simd.u8x16.load(src, pos + 176u64)
+                let o12 = std.simd.u8x16.load(src, pos + 192u64)
+                let o13 = std.simd.u8x16.load(src, pos + 208u64)
+                let o14 = std.simd.u8x16.load(src, pos + 224u64)
+                let o15 = std.simd.u8x16.load(src, pos + 240u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o0), mut dst, out_pos)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o1), mut dst, out_pos + 16u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o2), mut dst, out_pos + 32u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o3), mut dst, out_pos + 48u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o4), mut dst, out_pos + 64u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o5), mut dst, out_pos + 80u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o6), mut dst, out_pos + 96u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o7), mut dst, out_pos + 112u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o8), mut dst, out_pos + 128u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o9), mut dst, out_pos + 144u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o10), mut dst, out_pos + 160u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o11), mut dst, out_pos + 176u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o12), mut dst, out_pos + 192u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o13), mut dst, out_pos + 208u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o14), mut dst, out_pos + 224u64)
+                std.simd.u16x16.store_slice(utf_k_widen_ascii16(o15), mut dst, out_pos + 240u64)
+                out_pos += 256u64
+                pos += 256u64
+            }
             while pos + 128u64 <= ascii_end {
                 let o0 = std.simd.u8x16.load(src, pos)
                 let o1 = std.simd.u8x16.load(src, pos + 16u64)
@@ -442,6 +478,33 @@ pub fn native_core_utf16_to_utf8(src: [u16], len: u32, mut dst: [u8], dst_cap: u
     let required: u64 = 0u64
     let ascii16 = std.simd.u16x16.splat(0x7Fu16)
     while scan < n {
+        if scan + 256u64 <= n {
+            let m0 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan) <= ascii16)
+            let m1 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 16u64) <= ascii16)
+            let m2 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 32u64) <= ascii16)
+            let m3 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 48u64) <= ascii16)
+            let m4 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 64u64) <= ascii16)
+            let m5 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 80u64) <= ascii16)
+            let m6 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 96u64) <= ascii16)
+            let m7 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 112u64) <= ascii16)
+            let m8 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 128u64) <= ascii16)
+            let m9 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 144u64) <= ascii16)
+            let m10 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 160u64) <= ascii16)
+            let m11 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 176u64) <= ascii16)
+            let m12 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 192u64) <= ascii16)
+            let m13 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 208u64) <= ascii16)
+            let m14 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 224u64) <= ascii16)
+            let m15 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 240u64) <= ascii16)
+            if m0 == 0xFFFFu32 && m1 == 0xFFFFu32 && m2 == 0xFFFFu32 && m3 == 0xFFFFu32
+                && m4 == 0xFFFFu32 && m5 == 0xFFFFu32 && m6 == 0xFFFFu32 && m7 == 0xFFFFu32
+                && m8 == 0xFFFFu32 && m9 == 0xFFFFu32 && m10 == 0xFFFFu32 && m11 == 0xFFFFu32
+                && m12 == 0xFFFFu32 && m13 == 0xFFFFu32 && m14 == 0xFFFFu32 && m15 == 0xFFFFu32
+            {
+                required += 256u64
+                scan += 256u64
+                continue
+            }
+        }
         if scan + 128u64 <= n {
             let m0 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan) <= ascii16)
             let m1 = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(src, scan + 16u64) <= ascii16)
@@ -587,6 +650,65 @@ pub fn native_core_utf16_to_utf8(src: [u16], len: u32, mut dst: [u8], dst_cap: u
     let i: u64 = 0u64
     let out_pos: u64 = 0u64
     while i < n {
+        if i + 256u64 <= n {
+            let v0 = std.simd.u16x16.load_slice(src, i)
+            let v1 = std.simd.u16x16.load_slice(src, i + 16u64)
+            let v2 = std.simd.u16x16.load_slice(src, i + 32u64)
+            let v3 = std.simd.u16x16.load_slice(src, i + 48u64)
+            let v4 = std.simd.u16x16.load_slice(src, i + 64u64)
+            let v5 = std.simd.u16x16.load_slice(src, i + 80u64)
+            let v6 = std.simd.u16x16.load_slice(src, i + 96u64)
+            let v7 = std.simd.u16x16.load_slice(src, i + 112u64)
+            let v8 = std.simd.u16x16.load_slice(src, i + 128u64)
+            let v9 = std.simd.u16x16.load_slice(src, i + 144u64)
+            let v10 = std.simd.u16x16.load_slice(src, i + 160u64)
+            let v11 = std.simd.u16x16.load_slice(src, i + 176u64)
+            let v12 = std.simd.u16x16.load_slice(src, i + 192u64)
+            let v13 = std.simd.u16x16.load_slice(src, i + 208u64)
+            let v14 = std.simd.u16x16.load_slice(src, i + 224u64)
+            let v15 = std.simd.u16x16.load_slice(src, i + 240u64)
+            let m0 = std.simd.boolx16.bitmask(v0 <= ascii16)
+            let m1 = std.simd.boolx16.bitmask(v1 <= ascii16)
+            let m2 = std.simd.boolx16.bitmask(v2 <= ascii16)
+            let m3 = std.simd.boolx16.bitmask(v3 <= ascii16)
+            let m4 = std.simd.boolx16.bitmask(v4 <= ascii16)
+            let m5 = std.simd.boolx16.bitmask(v5 <= ascii16)
+            let m6 = std.simd.boolx16.bitmask(v6 <= ascii16)
+            let m7 = std.simd.boolx16.bitmask(v7 <= ascii16)
+            let m8 = std.simd.boolx16.bitmask(v8 <= ascii16)
+            let m9 = std.simd.boolx16.bitmask(v9 <= ascii16)
+            let m10 = std.simd.boolx16.bitmask(v10 <= ascii16)
+            let m11 = std.simd.boolx16.bitmask(v11 <= ascii16)
+            let m12 = std.simd.boolx16.bitmask(v12 <= ascii16)
+            let m13 = std.simd.boolx16.bitmask(v13 <= ascii16)
+            let m14 = std.simd.boolx16.bitmask(v14 <= ascii16)
+            let m15 = std.simd.boolx16.bitmask(v15 <= ascii16)
+            if m0 == 0xFFFFu32 && m1 == 0xFFFFu32 && m2 == 0xFFFFu32 && m3 == 0xFFFFu32
+                && m4 == 0xFFFFu32 && m5 == 0xFFFFu32 && m6 == 0xFFFFu32 && m7 == 0xFFFFu32
+                && m8 == 0xFFFFu32 && m9 == 0xFFFFu32 && m10 == 0xFFFFu32 && m11 == 0xFFFFu32
+                && m12 == 0xFFFFu32 && m13 == 0xFFFFu32 && m14 == 0xFFFFu32 && m15 == 0xFFFFu32
+            {
+                std.simd.u8x16.store(utf_k_pack_ascii16(v0), mut dst, out_pos)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v1), mut dst, out_pos + 16u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v2), mut dst, out_pos + 32u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v3), mut dst, out_pos + 48u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v4), mut dst, out_pos + 64u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v5), mut dst, out_pos + 80u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v6), mut dst, out_pos + 96u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v7), mut dst, out_pos + 112u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v8), mut dst, out_pos + 128u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v9), mut dst, out_pos + 144u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v10), mut dst, out_pos + 160u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v11), mut dst, out_pos + 176u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v12), mut dst, out_pos + 192u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v13), mut dst, out_pos + 208u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v14), mut dst, out_pos + 224u64)
+                std.simd.u8x16.store(utf_k_pack_ascii16(v15), mut dst, out_pos + 240u64)
+                out_pos += 256u64
+                i += 256u64
+                continue
+            }
+        }
         if i + 128u64 <= n {
             let v0 = std.simd.u16x16.load_slice(src, i)
             let v1 = std.simd.u16x16.load_slice(src, i + 16u64)

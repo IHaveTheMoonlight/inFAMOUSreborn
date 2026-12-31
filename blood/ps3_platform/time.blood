@@ -156,6 +156,7 @@ pub fn FramePacer.compute_sleep_ns(p: FramePacer, now_ns: u64) -> u64 {
 
 // Advances frame state using caller-supplied timestamp (deterministic for tests).
 // Returns the sleep duration (ns) that should be applied before next present.
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn FramePacer.mark_presented(mut p: FramePacer, now_ns: u64) -> u64 {
     if p.frame_count > 0u64 && now_ns >= p.last_present_ns {
@@ -282,19 +283,69 @@ pub fn HzSnapshot.zero() -> HzSnapshot {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn hz_diff_u64x4(
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    b0: i64,
+    b1: i64,
+    b2: i64,
+    b3: i64,
+) -> simd<u64, 4> {
+    let av = std.simd.u64x4.from_array([a0.to_u64(), a1.to_u64(), a2.to_u64(), a3.to_u64()])
+    let bv = std.simd.u64x4.from_array([b0.to_u64(), b1.to_u64(), b2.to_u64(), b3.to_u64()])
+    av.wrapping_sub(bv)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzSnapshot.diff(curr: HzSnapshot, prev: HzSnapshot) -> HzSnapshot {
     let out: [i64; 32] = [0i64; 32]
     let i: u64 = 0u64
-    while i + 8u64 <= HZ_COUNT {
-        out[i] = curr.counters[i] - prev.counters[i]
-        out[i + 1u64] = curr.counters[i + 1u64] - prev.counters[i + 1u64]
-        out[i + 2u64] = curr.counters[i + 2u64] - prev.counters[i + 2u64]
-        out[i + 3u64] = curr.counters[i + 3u64] - prev.counters[i + 3u64]
-        out[i + 4u64] = curr.counters[i + 4u64] - prev.counters[i + 4u64]
-        out[i + 5u64] = curr.counters[i + 5u64] - prev.counters[i + 5u64]
-        out[i + 6u64] = curr.counters[i + 6u64] - prev.counters[i + 6u64]
-        out[i + 7u64] = curr.counters[i + 7u64] - prev.counters[i + 7u64]
-        i += 8u64
+    while i + 16u64 <= HZ_COUNT {
+        let d0 = std.simd.u64x4.to_array(hz_diff_u64x4(
+            curr.counters[i], curr.counters[i + 1u64],
+            curr.counters[i + 2u64], curr.counters[i + 3u64],
+            prev.counters[i], prev.counters[i + 1u64],
+            prev.counters[i + 2u64], prev.counters[i + 3u64],
+        ))
+        let d1 = std.simd.u64x4.to_array(hz_diff_u64x4(
+            curr.counters[i + 4u64], curr.counters[i + 5u64],
+            curr.counters[i + 6u64], curr.counters[i + 7u64],
+            prev.counters[i + 4u64], prev.counters[i + 5u64],
+            prev.counters[i + 6u64], prev.counters[i + 7u64],
+        ))
+        let d2 = std.simd.u64x4.to_array(hz_diff_u64x4(
+            curr.counters[i + 8u64], curr.counters[i + 9u64],
+            curr.counters[i + 10u64], curr.counters[i + 11u64],
+            prev.counters[i + 8u64], prev.counters[i + 9u64],
+            prev.counters[i + 10u64], prev.counters[i + 11u64],
+        ))
+        let d3 = std.simd.u64x4.to_array(hz_diff_u64x4(
+            curr.counters[i + 12u64], curr.counters[i + 13u64],
+            curr.counters[i + 14u64], curr.counters[i + 15u64],
+            prev.counters[i + 12u64], prev.counters[i + 13u64],
+            prev.counters[i + 14u64], prev.counters[i + 15u64],
+        ))
+        out[i] = d0[0].to_i64()
+        out[i + 1u64] = d0[1].to_i64()
+        out[i + 2u64] = d0[2].to_i64()
+        out[i + 3u64] = d0[3].to_i64()
+        out[i + 4u64] = d1[0].to_i64()
+        out[i + 5u64] = d1[1].to_i64()
+        out[i + 6u64] = d1[2].to_i64()
+        out[i + 7u64] = d1[3].to_i64()
+        out[i + 8u64] = d2[0].to_i64()
+        out[i + 9u64] = d2[1].to_i64()
+        out[i + 10u64] = d2[2].to_i64()
+        out[i + 11u64] = d2[3].to_i64()
+        out[i + 12u64] = d3[0].to_i64()
+        out[i + 13u64] = d3[1].to_i64()
+        out[i + 14u64] = d3[2].to_i64()
+        out[i + 15u64] = d3[3].to_i64()
+        i += 16u64
     }
     while i < HZ_COUNT {
         out[i] = curr.counters[i] - prev.counters[i]
@@ -345,6 +396,8 @@ pub struct HzStats {
     pub ticks_per_sec: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzStats.new() -> HzStats {
     HzStats {
         c0: std.sync.Atomic.new(0u64), c1: std.sync.Atomic.new(0u64),
@@ -497,6 +550,8 @@ pub fn HzStats.take_max_flip_gap(h: HzStats) -> u64 {
 }
 
 // Mirrors hz_guest_flip() in hz_stats.h: updates last timestamp, max gap, and flip count.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzStats.guest_flip(h: HzStats, now_ticks: u64) {
     let last = h.c19.swap(now_ticks, .AcqRel)
     if last != 0u64 && now_ticks > last {
@@ -511,6 +566,8 @@ pub fn HzStats.guest_flip(h: HzStats, now_ticks: u64) {
     let _ = h.c18.fetch_add(1u64, .Relaxed)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzStats.snapshot(h: HzStats, captured_ns: u64) -> HzSnapshot {
     // Load every counter directly to avoid a 32-way dispatch per slot.
     let out: [i64; 32] = [
@@ -650,6 +707,8 @@ pub fn FrameTimeTracker.new() -> FrameTimeTracker {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.reset(mut t: FrameTimeTracker) {
     std.slice.fill(mut t.samples.view_of_mut(), 0u64)
     std.slice.fill(mut t.histogram, 0u64)
@@ -680,6 +739,8 @@ pub fn FrameTimeTracker.record_ns(mut t: FrameTimeTracker, dt_ns: u64) {
     t.histogram[b] = t.histogram[b] + 1u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.mark_frame(mut t: FrameTimeTracker, now_ns: u64) -> Option<u64> {
     if t.last_timestamp_ns == 0u64 {
         t.last_timestamp_ns = now_ns
@@ -702,6 +763,8 @@ pub fn FrameTimeTracker.mean_ns(t: FrameTimeTracker) -> u64 {
     t.sum_ns / t.total_frames
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.fps(t: FrameTimeTracker) -> f64 {
     let avg = t.mean_ns()
     if avg == 0u64 { return 0.0f64 }
@@ -751,6 +814,25 @@ pub fn FrameTimeTracker.spike_count(t: FrameTimeTracker, threshold_ns: u64) -> u
     let threshold_v = std.simd.u64x8.splat(threshold_ns)
     let c: u64 = 0u64
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u64x8.load_slice(s, i)
+        let v1 = std.simd.u64x8.load_slice(s, i + 8u64)
+        let v2 = std.simd.u64x8.load_slice(s, i + 16u64)
+        let v3 = std.simd.u64x8.load_slice(s, i + 24u64)
+        let v4 = std.simd.u64x8.load_slice(s, i + 32u64)
+        let v5 = std.simd.u64x8.load_slice(s, i + 40u64)
+        let v6 = std.simd.u64x8.load_slice(s, i + 48u64)
+        let v7 = std.simd.u64x8.load_slice(s, i + 56u64)
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v0 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v1 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v2 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v3 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v4 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v5 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v6 > threshold_v)).to_u64()
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v7 > threshold_v)).to_u64()
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v0 = std.simd.u64x8.load_slice(s, i)
         let v1 = std.simd.u64x8.load_slice(s, i + 8u64)

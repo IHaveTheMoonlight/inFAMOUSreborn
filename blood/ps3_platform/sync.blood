@@ -638,6 +638,8 @@ pub struct WaitableTimer {
     pub period_ns: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn WaitableTimer.new(manual_reset: bool) -> WaitableTimer {
     WaitableTimer {
         manual_reset,
@@ -671,6 +673,8 @@ pub fn WaitableTimer.is_signaled(t: WaitableTimer, now_ns: u64) -> bool {
     t.active && now_ns >= t.due_ns
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn WaitableTimer.poll_consume(mut t: WaitableTimer, now_ns: u64) -> bool {
     if !t.is_signaled(now_ns) { return false }
     if t.manual_reset {
@@ -837,6 +841,8 @@ priv fn find_thread_index(reg: ThreadRegistry, tid: u64) -> Option<u64> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.find_view(reg: ThreadRegistry, tid: u64) -> Option<view ThreadMeta> from { reg } {
     let .Some(i) = find_thread_index(reg, tid) else { return .None }
     .Some(reg.threads[i])
@@ -921,6 +927,7 @@ pub fn ThreadRegistry.unregister(mut reg: ThreadRegistry, tid: u64) -> bool {
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.active_count(reg: ThreadRegistry) -> u64 {
     let n: u64 = 0u64

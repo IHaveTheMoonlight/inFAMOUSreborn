@@ -70,6 +70,42 @@ pub fn native_core_bswap_u16_slice(src: [u8], mut dst: [u8], count: u32) -> i32 
     let swizzle = std.simd.u8x32.from_array(CORE_ES_BSWAP16_SWIZZLE32)
     let swizzle16 = std.simd.u8x16.from_array(CORE_ES_BSWAP16_SWIZZLE)
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let off = i * 2u64
+        let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
+        let v1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 32u64), swizzle)
+        let v2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 64u64), swizzle)
+        let v3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 96u64), swizzle)
+        let v4 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 128u64), swizzle)
+        let v5 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 160u64), swizzle)
+        let v6 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 192u64), swizzle)
+        let v7 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 224u64), swizzle)
+        let v8 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 256u64), swizzle)
+        let v9 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 288u64), swizzle)
+        let v10 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 320u64), swizzle)
+        let v11 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 352u64), swizzle)
+        let v12 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 384u64), swizzle)
+        let v13 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 416u64), swizzle)
+        let v14 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 448u64), swizzle)
+        let v15 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 480u64), swizzle)
+        std.simd.u8x32.store(v0, mut dst, off)
+        std.simd.u8x32.store(v1, mut dst, off + 32u64)
+        std.simd.u8x32.store(v2, mut dst, off + 64u64)
+        std.simd.u8x32.store(v3, mut dst, off + 96u64)
+        std.simd.u8x32.store(v4, mut dst, off + 128u64)
+        std.simd.u8x32.store(v5, mut dst, off + 160u64)
+        std.simd.u8x32.store(v6, mut dst, off + 192u64)
+        std.simd.u8x32.store(v7, mut dst, off + 224u64)
+        std.simd.u8x32.store(v8, mut dst, off + 256u64)
+        std.simd.u8x32.store(v9, mut dst, off + 288u64)
+        std.simd.u8x32.store(v10, mut dst, off + 320u64)
+        std.simd.u8x32.store(v11, mut dst, off + 352u64)
+        std.simd.u8x32.store(v12, mut dst, off + 384u64)
+        std.simd.u8x32.store(v13, mut dst, off + 416u64)
+        std.simd.u8x32.store(v14, mut dst, off + 448u64)
+        std.simd.u8x32.store(v15, mut dst, off + 480u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
         let off = i * 2u64
         let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
@@ -148,6 +184,42 @@ pub fn native_core_bswap_u32_slice(src: [u8], mut dst: [u8], count: u32) -> i32 
     let swizzle = std.simd.u8x32.from_array(CORE_ES_BSWAP32_SWIZZLE32)
     let swizzle16 = std.simd.u8x16.from_array(CORE_ES_BSWAP32_SWIZZLE)
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let off = i * 4u64
+        let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
+        let v1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 32u64), swizzle)
+        let v2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 64u64), swizzle)
+        let v3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 96u64), swizzle)
+        let v4 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 128u64), swizzle)
+        let v5 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 160u64), swizzle)
+        let v6 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 192u64), swizzle)
+        let v7 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 224u64), swizzle)
+        let v8 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 256u64), swizzle)
+        let v9 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 288u64), swizzle)
+        let v10 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 320u64), swizzle)
+        let v11 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 352u64), swizzle)
+        let v12 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 384u64), swizzle)
+        let v13 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 416u64), swizzle)
+        let v14 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 448u64), swizzle)
+        let v15 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 480u64), swizzle)
+        std.simd.u8x32.store(v0, mut dst, off)
+        std.simd.u8x32.store(v1, mut dst, off + 32u64)
+        std.simd.u8x32.store(v2, mut dst, off + 64u64)
+        std.simd.u8x32.store(v3, mut dst, off + 96u64)
+        std.simd.u8x32.store(v4, mut dst, off + 128u64)
+        std.simd.u8x32.store(v5, mut dst, off + 160u64)
+        std.simd.u8x32.store(v6, mut dst, off + 192u64)
+        std.simd.u8x32.store(v7, mut dst, off + 224u64)
+        std.simd.u8x32.store(v8, mut dst, off + 256u64)
+        std.simd.u8x32.store(v9, mut dst, off + 288u64)
+        std.simd.u8x32.store(v10, mut dst, off + 320u64)
+        std.simd.u8x32.store(v11, mut dst, off + 352u64)
+        std.simd.u8x32.store(v12, mut dst, off + 384u64)
+        std.simd.u8x32.store(v13, mut dst, off + 416u64)
+        std.simd.u8x32.store(v14, mut dst, off + 448u64)
+        std.simd.u8x32.store(v15, mut dst, off + 480u64)
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let off = i * 4u64
         let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
@@ -226,6 +298,42 @@ pub fn native_core_bswap_u64_slice(src: [u8], mut dst: [u8], count: u32) -> i32 
     let swizzle = std.simd.u8x32.from_array(CORE_ES_BSWAP64_SWIZZLE32)
     let swizzle16 = std.simd.u8x16.from_array(CORE_ES_BSWAP64_SWIZZLE)
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let off = i * 8u64
+        let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
+        let v1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 32u64), swizzle)
+        let v2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 64u64), swizzle)
+        let v3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 96u64), swizzle)
+        let v4 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 128u64), swizzle)
+        let v5 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 160u64), swizzle)
+        let v6 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 192u64), swizzle)
+        let v7 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 224u64), swizzle)
+        let v8 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 256u64), swizzle)
+        let v9 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 288u64), swizzle)
+        let v10 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 320u64), swizzle)
+        let v11 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 352u64), swizzle)
+        let v12 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 384u64), swizzle)
+        let v13 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 416u64), swizzle)
+        let v14 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 448u64), swizzle)
+        let v15 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 480u64), swizzle)
+        std.simd.u8x32.store(v0, mut dst, off)
+        std.simd.u8x32.store(v1, mut dst, off + 32u64)
+        std.simd.u8x32.store(v2, mut dst, off + 64u64)
+        std.simd.u8x32.store(v3, mut dst, off + 96u64)
+        std.simd.u8x32.store(v4, mut dst, off + 128u64)
+        std.simd.u8x32.store(v5, mut dst, off + 160u64)
+        std.simd.u8x32.store(v6, mut dst, off + 192u64)
+        std.simd.u8x32.store(v7, mut dst, off + 224u64)
+        std.simd.u8x32.store(v8, mut dst, off + 256u64)
+        std.simd.u8x32.store(v9, mut dst, off + 288u64)
+        std.simd.u8x32.store(v10, mut dst, off + 320u64)
+        std.simd.u8x32.store(v11, mut dst, off + 352u64)
+        std.simd.u8x32.store(v12, mut dst, off + 384u64)
+        std.simd.u8x32.store(v13, mut dst, off + 416u64)
+        std.simd.u8x32.store(v14, mut dst, off + 448u64)
+        std.simd.u8x32.store(v15, mut dst, off + 480u64)
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let off = i * 8u64
         let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
@@ -337,10 +445,47 @@ pub fn native_core_f16_be_to_f32_batch(
 
     let swizzle32 = std.simd.u8x32.from_array(CORE_ES_BSWAP16_SWIZZLE32)
     let swizzle16 = std.simd.u8x16.from_array(CORE_ES_BSWAP16_SWIZZLE)
+    let tmp128: [u8; 256] = [0u8; 256]
     let tmp64: [u8; 128] = [0u8; 128]
     let tmp32: [u8; 32] = [0u8; 32]
     let tmp16: [u8; 16] = [0u8; 16]
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let off = i * 2u64
+        let s0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off), swizzle32)
+        let s1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off + 32u64), swizzle32)
+        let s2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off + 64u64), swizzle32)
+        let s3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off + 96u64), swizzle32)
+        let s4 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off + 128u64), swizzle32)
+        let s5 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off + 160u64), swizzle32)
+        let s6 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off + 192u64), swizzle32)
+        let s7 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off + 224u64), swizzle32)
+        std.simd.u8x32.store(s0, mut tmp128, 0u64)
+        std.simd.u8x32.store(s1, mut tmp128, 32u64)
+        std.simd.u8x32.store(s2, mut tmp128, 64u64)
+        std.simd.u8x32.store(s3, mut tmp128, 96u64)
+        std.simd.u8x32.store(s4, mut tmp128, 128u64)
+        std.simd.u8x32.store(s5, mut tmp128, 160u64)
+        std.simd.u8x32.store(s6, mut tmp128, 192u64)
+        std.simd.u8x32.store(s7, mut tmp128, 224u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 0u64)), mut dst_f32, i)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 16u64)), mut dst_f32, i + 8u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 32u64)), mut dst_f32, i + 16u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 48u64)), mut dst_f32, i + 24u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 64u64)), mut dst_f32, i + 32u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 80u64)), mut dst_f32, i + 40u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 96u64)), mut dst_f32, i + 48u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 112u64)), mut dst_f32, i + 56u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 128u64)), mut dst_f32, i + 64u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 144u64)), mut dst_f32, i + 72u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 160u64)), mut dst_f32, i + 80u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 176u64)), mut dst_f32, i + 88u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 192u64)), mut dst_f32, i + 96u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 208u64)), mut dst_f32, i + 104u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 224u64)), mut dst_f32, i + 112u64)
+        std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(tmp128, 240u64)), mut dst_f32, i + 120u64)
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let off = i * 2u64
         let s0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off), swizzle32)

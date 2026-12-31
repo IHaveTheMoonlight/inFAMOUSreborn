@@ -513,6 +513,25 @@ pub fn fnv1a_32(data: [u8]) -> u32 {
     let h: u32 = 2166136261u32
     let n = data.len()
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 16u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 24u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 32u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 40u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 48u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 56u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 64u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 72u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 80u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 88u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 96u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 104u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 112u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 120u64))
+        i += 128u64
+    }
     while i + 64u64 <= n {
         h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i))
         h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
@@ -562,6 +581,25 @@ pub fn fnv1a_64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
     let n = data.len()
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 16u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 24u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 32u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 40u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 48u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 56u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 64u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 72u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 80u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 88u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 96u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 104u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 112u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 120u64))
+        i += 128u64
+    }
     while i + 64u64 <= n {
         h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i))
         h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
@@ -609,6 +647,7 @@ pub const PS3_NID_SUFFIX: [u8; 16] = [
     0x56u8, 0x64u8, 0x27u8, 0x49u8, 0x94u8, 0x89u8, 0x74u8, 0x1Au8,
 ]
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn sha1_compress_ring(h: [u32; 5], block: [u8], base: u64) -> [u32; 5] {

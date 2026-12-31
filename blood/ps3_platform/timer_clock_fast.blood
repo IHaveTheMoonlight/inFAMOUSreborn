@@ -135,6 +135,54 @@ pub fn native_plat_frametime_stats_f32(
     let min_vec = std.simd.f32x8.splat(samples_ms[0])
     let max_vec = min_vec
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(samples_ms, i)
+        let v1 = std.simd.f32x8.load_slice(samples_ms, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(samples_ms, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(samples_ms, i + 24u64)
+        let v4 = std.simd.f32x8.load_slice(samples_ms, i + 32u64)
+        let v5 = std.simd.f32x8.load_slice(samples_ms, i + 40u64)
+        let v6 = std.simd.f32x8.load_slice(samples_ms, i + 48u64)
+        let v7 = std.simd.f32x8.load_slice(samples_ms, i + 56u64)
+        let m0 = std.simd.boolx8.bitmask(v0 >= zero_v) & std.simd.boolx8.bitmask(v0 < inf_v)
+        let m1 = std.simd.boolx8.bitmask(v1 >= zero_v) & std.simd.boolx8.bitmask(v1 < inf_v)
+        let m2 = std.simd.boolx8.bitmask(v2 >= zero_v) & std.simd.boolx8.bitmask(v2 < inf_v)
+        let m3 = std.simd.boolx8.bitmask(v3 >= zero_v) & std.simd.boolx8.bitmask(v3 < inf_v)
+        let m4 = std.simd.boolx8.bitmask(v4 >= zero_v) & std.simd.boolx8.bitmask(v4 < inf_v)
+        let m5 = std.simd.boolx8.bitmask(v5 >= zero_v) & std.simd.boolx8.bitmask(v5 < inf_v)
+        let m6 = std.simd.boolx8.bitmask(v6 >= zero_v) & std.simd.boolx8.bitmask(v6 < inf_v)
+        let m7 = std.simd.boolx8.bitmask(v7 >= zero_v) & std.simd.boolx8.bitmask(v7 < inf_v)
+        if m0 != 0xFFu32 || m1 != 0xFFu32 || m2 != 0xFFu32 || m3 != 0xFFu32
+            || m4 != 0xFFu32 || m5 != 0xFFu32 || m6 != 0xFFu32 || m7 != 0xFFu32
+        {
+            return -1i32
+        }
+        min_vec = std.simd.f32x8.select(v0 < min_vec, v0, min_vec)
+        min_vec = std.simd.f32x8.select(v1 < min_vec, v1, min_vec)
+        min_vec = std.simd.f32x8.select(v2 < min_vec, v2, min_vec)
+        min_vec = std.simd.f32x8.select(v3 < min_vec, v3, min_vec)
+        min_vec = std.simd.f32x8.select(v4 < min_vec, v4, min_vec)
+        min_vec = std.simd.f32x8.select(v5 < min_vec, v5, min_vec)
+        min_vec = std.simd.f32x8.select(v6 < min_vec, v6, min_vec)
+        min_vec = std.simd.f32x8.select(v7 < min_vec, v7, min_vec)
+        max_vec = std.simd.f32x8.select(v0 > max_vec, v0, max_vec)
+        max_vec = std.simd.f32x8.select(v1 > max_vec, v1, max_vec)
+        max_vec = std.simd.f32x8.select(v2 > max_vec, v2, max_vec)
+        max_vec = std.simd.f32x8.select(v3 > max_vec, v3, max_vec)
+        max_vec = std.simd.f32x8.select(v4 > max_vec, v4, max_vec)
+        max_vec = std.simd.f32x8.select(v5 > max_vec, v5, max_vec)
+        max_vec = std.simd.f32x8.select(v6 > max_vec, v6, max_vec)
+        max_vec = std.simd.f32x8.select(v7 > max_vec, v7, max_vec)
+        sum = sum + std.simd.f32x8.reduce_add(v0)
+        sum = sum + std.simd.f32x8.reduce_add(v1)
+        sum = sum + std.simd.f32x8.reduce_add(v2)
+        sum = sum + std.simd.f32x8.reduce_add(v3)
+        sum = sum + std.simd.f32x8.reduce_add(v4)
+        sum = sum + std.simd.f32x8.reduce_add(v5)
+        sum = sum + std.simd.f32x8.reduce_add(v6)
+        sum = sum + std.simd.f32x8.reduce_add(v7)
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v0 = std.simd.f32x8.load_slice(samples_ms, i)
         let v1 = std.simd.f32x8.load_slice(samples_ms, i + 8u64)
@@ -226,6 +274,33 @@ pub fn native_plat_frametime_stats_f32(
     let mean_v = std.simd.f32x8.splat(mean)
     let var_sum: f32 = 0.0f32
     let j: u64 = 0u64
+    while j + 64u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(samples_ms, j)
+        let v1 = std.simd.f32x8.load_slice(samples_ms, j + 8u64)
+        let v2 = std.simd.f32x8.load_slice(samples_ms, j + 16u64)
+        let v3 = std.simd.f32x8.load_slice(samples_ms, j + 24u64)
+        let v4 = std.simd.f32x8.load_slice(samples_ms, j + 32u64)
+        let v5 = std.simd.f32x8.load_slice(samples_ms, j + 40u64)
+        let v6 = std.simd.f32x8.load_slice(samples_ms, j + 48u64)
+        let v7 = std.simd.f32x8.load_slice(samples_ms, j + 56u64)
+        let d0 = v0 - mean_v
+        let d1 = v1 - mean_v
+        let d2 = v2 - mean_v
+        let d3 = v3 - mean_v
+        let d4 = v4 - mean_v
+        let d5 = v5 - mean_v
+        let d6 = v6 - mean_v
+        let d7 = v7 - mean_v
+        var_sum = var_sum + std.simd.f32x8.reduce_add(d0 * d0)
+        var_sum = var_sum + std.simd.f32x8.reduce_add(d1 * d1)
+        var_sum = var_sum + std.simd.f32x8.reduce_add(d2 * d2)
+        var_sum = var_sum + std.simd.f32x8.reduce_add(d3 * d3)
+        var_sum = var_sum + std.simd.f32x8.reduce_add(d4 * d4)
+        var_sum = var_sum + std.simd.f32x8.reduce_add(d5 * d5)
+        var_sum = var_sum + std.simd.f32x8.reduce_add(d6 * d6)
+        var_sum = var_sum + std.simd.f32x8.reduce_add(d7 * d7)
+        j += 64u64
+    }
     while j + 32u64 <= n {
         let v0 = std.simd.f32x8.load_slice(samples_ms, j)
         let v1 = std.simd.f32x8.load_slice(samples_ms, j + 8u64)

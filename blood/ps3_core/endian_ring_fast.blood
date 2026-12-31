@@ -16,6 +16,7 @@ namespace ps3_core
 // [1] = monotonic tail (consumer counter). Counters wrap modulo 2^64.
 // Returns `len as i32` on success, -1i32 on invalid/corrupt state,
 // -2i32 if the ring lacks room (outputs untouched).
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_spsc_ring_write(
@@ -66,6 +67,7 @@ pub fn native_core_spsc_ring_write(
 // Copies at most `max_len` bytes from the ring into `dst[0..n]`, where
 // `n = min(max_len, used)`, and advances the tail counter. Returns `n as i32`
 // on success, -1i32 on invalid/corrupt state.
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_spsc_ring_read(

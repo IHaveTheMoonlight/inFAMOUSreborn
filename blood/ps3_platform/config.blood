@@ -343,6 +343,8 @@ pub struct PlatformConfig {
     pub runtime: RuntimeConfig
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn detect_wine_from_map(m: Map<str, str>) -> bool {
     if env_lookup_flag(m, "PS3_WINE") != 0i32 { return true }
     if env_lookup_nonempty(m, "WINEPREFIX") { return true }

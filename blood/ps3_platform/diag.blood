@@ -46,6 +46,8 @@ pub fn LogLevel.name(lvl: LogLevel) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn parse_log_level(s: str) -> LogLevel {
     let t = std.text.trim_view(s)
     if std.text.eq_ignore_ascii_case(t, "off") || t == "0" || std.text.eq_ignore_ascii_case(t, "none") {
@@ -227,6 +229,8 @@ pub struct HeartbeatTracker {
     pub last_syscalls: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HeartbeatTracker.new(interval_ms: u64) -> HeartbeatTracker {
     HeartbeatTracker {
         interval_ns: interval_ms * NS_PER_MS,
@@ -410,11 +414,15 @@ pub fn MilestoneTracker.unique_count(mt: MilestoneTracker) -> u64 {
     mt.entries.len()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn MilestoneTracker.count_for(mt: MilestoneTracker, key: str) -> u64 {
     let .Some(idx) = mt.index.get_view_str(key) else { return 0u64 }
     mt.entries[idx].count
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn MilestoneTracker.ordinal_for(mt: MilestoneTracker, key: str) -> Option<u32> {
     let .Some(idx) = mt.index.get_view_str(key) else { return .None }
     .Some(mt.entries[idx].ordinal)

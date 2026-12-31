@@ -84,6 +84,33 @@ pub fn native_plat_frame_stats_us(
 
     let sum: u64 = 0u64
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(samples_us, i)
+        let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
+        let v2 = std.simd.u32x8.load_slice(samples_us, i + 16u64)
+        let v3 = std.simd.u32x8.load_slice(samples_us, i + 24u64)
+        let v4 = std.simd.u32x8.load_slice(samples_us, i + 32u64)
+        let v5 = std.simd.u32x8.load_slice(samples_us, i + 40u64)
+        let v6 = std.simd.u32x8.load_slice(samples_us, i + 48u64)
+        let v7 = std.simd.u32x8.load_slice(samples_us, i + 56u64)
+        std.simd.u32x8.store_slice(v0, mut scratch, i)
+        std.simd.u32x8.store_slice(v1, mut scratch, i + 8u64)
+        std.simd.u32x8.store_slice(v2, mut scratch, i + 16u64)
+        std.simd.u32x8.store_slice(v3, mut scratch, i + 24u64)
+        std.simd.u32x8.store_slice(v4, mut scratch, i + 32u64)
+        std.simd.u32x8.store_slice(v5, mut scratch, i + 40u64)
+        std.simd.u32x8.store_slice(v6, mut scratch, i + 48u64)
+        std.simd.u32x8.store_slice(v7, mut scratch, i + 56u64)
+        sum += plat_tr_u32x8_sum64(v0)
+        sum += plat_tr_u32x8_sum64(v1)
+        sum += plat_tr_u32x8_sum64(v2)
+        sum += plat_tr_u32x8_sum64(v3)
+        sum += plat_tr_u32x8_sum64(v4)
+        sum += plat_tr_u32x8_sum64(v5)
+        sum += plat_tr_u32x8_sum64(v6)
+        sum += plat_tr_u32x8_sum64(v7)
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v0 = std.simd.u32x8.load_slice(samples_us, i)
         let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
@@ -132,6 +159,17 @@ pub fn native_plat_frame_stats_us(
     let low_count = (n + 99u64) / 100u64
     let low_sum: u64 = 0u64
     let low_idx = n - low_count
+    while low_idx + 64u64 <= n {
+        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx))
+        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 8u64))
+        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 16u64))
+        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 24u64))
+        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 32u64))
+        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 40u64))
+        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 48u64))
+        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 56u64))
+        low_idx += 64u64
+    }
     while low_idx + 32u64 <= n {
         low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx))
         low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 8u64))

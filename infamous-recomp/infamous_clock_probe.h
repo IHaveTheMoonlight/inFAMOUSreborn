@@ -212,7 +212,7 @@ static ICP_NOINLINE void cap_report_10s(const Clock::time_point& after_sleep)
     cap_win = after_sleep; cap_frames = cap_slept_frames = cap_work_n = 0;
     cap_slept_ms = 0; cap_work_sum_ms = 0;
 }
-static void cap_pace_inner()
+static Clock::time_point cap_pace_inner(bool want_end)
 {
     {   // v194: the settings menu's Frame Rate Limit wins over F7 / the launcher,
         // unless INFAMOUS_FPS_CAP=<fps> was explicitly forced for a capped test run
@@ -220,6 +220,12 @@ static void cap_pace_inner()
         const int uc = g_ui_fps_cap;
         static int cur = -3;
         if (uc >= 0) {
+            /* Steady setting: the menu value matches the active cap, the forced
+             * env override is absent and the UI has already been sampled. */
+            if (ICP_LIKELY(!cap_env_forced && uc == cap_ui_seen && uc == cur)) {
+                if (cur == 0) return want_end ? Clock::now() : Clock::time_point{};
+                goto paced;
+            }
             if (cap_ui_seen == -3) cap_ui_seen = uc;
             const bool user_changed = (uc != cap_ui_seen);
             if (user_changed) { cap_env_forced = false; cap_ui_seen = uc; }
@@ -230,7 +236,7 @@ static void cap_pace_inner()
                         cap_work_start = Clock::time_point{};
                         cap_log_settings_unlimited();
                     }
-                    return;
+                    return want_end ? Clock::now() : Clock::time_point{};
                 }
                 if (uc != cur) {
                     cur = uc;
@@ -251,7 +257,7 @@ static void cap_pace_inner()
             cap_log_f7(cap_active);
         }
         was = down;
-        if (!cap_active) return;
+        if (!cap_active) return want_end ? Clock::now() : Clock::time_point{};
     }
 paced:
     const Clock::time_point now = Clock::now();
@@ -280,7 +286,13 @@ paced:
     cap_work_start = after_sleep;
     cap_next += cap_period;
     cap_frames++;
-    if (ICP_UNLIKELY(after_sleep - cap_win >= std::chrono::seconds(10))) cap_report_10s(after_sleep);
+    if (ICP_UNLIKELY(after_sleep - cap_win >= std::chrono::seconds(10))) {
+        cap_report_10s(after_sleep);
+        /* The report formats/logs after after_sleep; sample the real end time
+         * on that rare frame so its work is not charged to the next frame. */
+        return want_end ? Clock::now() : Clock::time_point{};
+    }
+    return want_end ? after_sleep : Clock::time_point{};
 }
 // v237B ADAPT_LOD (default 0 = off): ADAPTIVE draw distance. Measures the game's frame WORK time at the per-frame clock
 // update (interval from the end of the previous cap_pace to the start of this one = frame interval minus any frame-cap
@@ -349,7 +361,7 @@ static ICP_NOINLINE void begin()
     }
     if (ICP_UNLIKELY(now - win >= std::chrono::seconds(10) && st_n)) report(now);
 }
-static void end() { last_end = Clock::now(); }
+static void end(const Clock::time_point& t) { last_end = t; }
 static inline bool active()
 {
     int v = on;
@@ -361,8 +373,8 @@ static ICP_NOINLINE void cap_pace()
 {
     const bool lod_on = lodadapt::active();
     if (ICP_UNLIKELY(lod_on)) lodadapt::begin();
-    cap_pace_inner();
-    if (ICP_UNLIKELY(lod_on)) lodadapt::end();
+    const Clock::time_point end = cap_pace_inner(lod_on);
+    if (ICP_UNLIKELY(lod_on)) lodadapt::end(end);
 }
 /* Cap-only observer: the observer range is narrowed to the raw-dt word, so
  * clock-field stores never pay for the SIM factor probe. */

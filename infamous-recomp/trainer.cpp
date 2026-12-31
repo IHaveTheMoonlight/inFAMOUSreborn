@@ -29,15 +29,18 @@
 #if defined(__GNUC__) || defined(__clang__)
 #  define TR_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define TR_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define TR_NOINLINE    __attribute__((noinline))
 #  define tr_bswap32(x)  __builtin_bswap32(x)
 #elif defined(_MSC_VER)
 #  include <stdlib.h>
 #  define TR_LIKELY(x)   (x)
 #  define TR_UNLIKELY(x) (x)
+#  define TR_NOINLINE    __declspec(noinline)
 #  define tr_bswap32(x)  _byteswap_ulong(x)
 #else
 #  define TR_LIKELY(x)   (x)
 #  define TR_UNLIKELY(x) (x)
+#  define TR_NOINLINE
 static inline uint32_t tr_bswap32(uint32_t x) { return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | (x >> 24); }
 #endif
 
@@ -889,21 +892,17 @@ int kill_matching(int which)
     return killed;
 }
 
-void trainer_tick(void)
+static TR_NOINLINE void trainer_tick_active(uint32_t flags)
 {
-    if (TR_UNLIKELY(!vm_base)) return;
+    const uint32_t req_bits = flags & kReqMask;
+    if (req_bits) g_tick_flags.fetch_and(~req_bits, std::memory_order_acq_rel);
+
     /* Max health multiplier.  s_base = the game's own max.  If the game changes max while we hold it: a LOWER value
      * means it set max outright (respawn / recompute) -> that is the new base; a HIGHER value means it added to ours
      * (upgrade) -> add the same amount to the base, so the multiplier does not compound. */
     static uint32_t s_obj = 0, s_hidden = 0;
     static float s_base = 0.0f, s_written = 0.0f;
     static bool s_runtime_bit = false;
-
-    /* Idle fast path: one cached flag load, zero guest VM reads or formatting. */
-    const uint32_t flags = g_tick_flags.load(std::memory_order_acquire);
-    if (TR_LIKELY((flags & kTickMask) == 0u)) return;
-    const uint32_t req_bits = flags & kReqMask;
-    if (req_bits) g_tick_flags.fetch_and(~req_bits, std::memory_order_acq_rel);
 
     const int maxhp_idx = g_maxhp.load(std::memory_order_relaxed);
     const int god_on = g_god.load(std::memory_order_relaxed);
@@ -1032,6 +1031,14 @@ void trainer_tick(void)
         if (busy) g_tick_flags.fetch_or(TF_RUNTIME, std::memory_order_release);
         else      g_tick_flags.fetch_and(~TF_RUNTIME, std::memory_order_release);
     }
+}
+void trainer_tick(void)
+{
+    /* Idle fast path: one cached flag load, zero guest VM reads or formatting. */
+    if (TR_UNLIKELY(!vm_base)) return;
+    const uint32_t flags = g_tick_flags.load(std::memory_order_acquire);
+    if (TR_LIKELY((flags & kTickMask) == 0u)) return;
+    trainer_tick_active(flags);
 }
 
 /* ---- rows ----------------------------------------------------------------------------------------------------- */
@@ -1186,9 +1193,8 @@ int api_status(char* t, size_t cap)
     return 1;
 }
 
-int api_hud(char* t, size_t cap)
+static TR_NOINLINE int api_hud_active(char* t, size_t cap)
 {
-    if (TR_LIKELY(g_tick_flags.load(std::memory_order_acquire) == 0u)) return 0;
     const int god = g_god.load(std::memory_order_relaxed);
     const int k = g_maxhp.load(std::memory_order_relaxed);
     const int en = g_energy.load(std::memory_order_relaxed);
@@ -1203,6 +1209,12 @@ int api_hud(char* t, size_t cap)
                   k ? "  Max Health " : "", k ? kMaxHpName[k] : "", sp ? "  Speed " : "", sp ? kSpeedName[sp] : "",
                   hc ? "  Cole hidden" : "", mdl);
     return 1;
+}
+int api_hud(char* t, size_t cap)
+{
+    /* Idle fast path: no formatting/stack frame while every cheat is off. */
+    if (TR_LIKELY(g_tick_flags.load(std::memory_order_acquire) == 0u)) return 0;
+    return api_hud_active(t, cap);
 }
 
 const uiov_trainer_api kApi = { "TRAINER", api_count, api_row, api_change, api_status, api_hud };

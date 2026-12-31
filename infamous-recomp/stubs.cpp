@@ -631,6 +631,13 @@ static unsigned long s_cell_q = 0, s_cell_nr = 0, s_cell_done = 0;
 static double s_cell_sum_ms = 0, s_cell_max_ms = 0;
 static uint32_t s_cell_last_g = 0;
 
+static int s_cell_probe_on = -1;
+static STUBS_NOINLINE int inf_cell_probe_init(void)
+{
+    const char* e = std::getenv("CELL_PROBE");
+    s_cell_probe_on = (e && *e == '0') ? 0 : 1;
+    return s_cell_probe_on;
+}
 /* Cold bookkeeping (state transition, clock sample, periodic summary); the per-query hot path is inline below. */
 static STUBS_NOINLINE void inf_cell_probe_slow(int32_t idx, int ready)
 {
@@ -652,19 +659,22 @@ static STUBS_NOINLINE void inf_cell_probe_slow(int32_t idx, int ready)
         s_cell_win0 = now; s_cell_q = s_cell_nr = s_cell_done = 0; s_cell_sum_ms = s_cell_max_ms = 0;
     }
 }
-extern "C" void inf_cell_probe(uint32_t g, int32_t idx, int ready)
+static STUBS_NOINLINE void inf_cell_probe_active(uint32_t g, int32_t idx, int ready)
 {
-    static int on = -1;
-    if (STUBS_UNLIKELY(on <= 0)) {
-        if (on < 0) { const char* e = std::getenv("CELL_PROBE"); on = (e && *e == '0') ? 0 : 1; }
-        if (!on) return;
-    }
     if (STUBS_UNLIKELY((uint32_t)idx >= 128u)) return;
     s_cell_q++; s_cell_last_g = g;
     if (!ready) s_cell_nr++;
     const bool transition = (s_cell_waiting[idx] == (ready != 0));
     if (STUBS_LIKELY(s_cell_win0_init && !transition && (s_cell_q & 255u) != 0u)) return;
     inf_cell_probe_slow(idx, ready);
+}
+extern "C" void inf_cell_probe(uint32_t g, int32_t idx, int ready)
+{
+    if (STUBS_UNLIKELY(s_cell_probe_on <= 0)) {
+        if (s_cell_probe_on < 0) inf_cell_probe_init();
+        if (!s_cell_probe_on) return;
+    }
+    inf_cell_probe_active(g, idx, ready);
 }
 
 /* ============================================================================================================
@@ -678,7 +688,7 @@ extern "C" void inf_cell_probe(uint32_t g, int32_t idx, int ready)
  * only BatchJobList jobs of the animation module 0x61D000 are counted). [ANIMLOD] every ~10 s.
  * ============================================================================================================ */
 extern "C" volatile int g_abx;
-extern "C" unsigned ppu_boot_frames_presented(void);
+extern std::atomic<uint32_t> g_frames_presented;
 namespace {
 struct AlEnt { uint32_t obj; uint16_t sz; uint16_t player; uint32_t chk; };   /* v219: player = Cole's object (never skipped) */
 static AlEnt s_al[8192];
@@ -823,8 +833,10 @@ static inline bool al_unnoted_insert_if_new(uint32_t obj)
 }
 static inline bool al_enabled(void)
 {
-    if (STUBS_UNLIKELY(s_al_env < 0)) al_init_cfg();
-    return STUBS_UNLIKELY(s_al_env != 0 || (g_abx & 0x800000) != 0);
+    int v = s_al_env;
+    if (STUBS_UNLIKELY(v < 0)) { al_init_cfg(); v = s_al_env; }
+    if (STUBS_UNLIKELY(v != 0)) return true;
+    return STUBS_UNLIKELY((g_abx & 0x800000) != 0);
 }
 static AlEnt* al_find(uint32_t obj, bool add)
 {
@@ -857,14 +869,8 @@ static STUBS_NOINLINE void al_report(unsigned frame)
     s_al_skip = 0; s_al_frames0 = frame;
 }
 }
-extern "C" void infamous_anim_lod_note(ppu_context* ctx)
+static STUBS_NOINLINE void anim_lod_note_active(ppu_context* ctx)
 {
-    /* The shipping launcher disables animation LOD. Keep its experimental
-     * bookkeeping out of the always-hot AddJob path in that configuration:
-     * besides hashing every animation job, it periodically scans several KB
-     * of guest memory per object to identify the player. The live ABX bit can
-     * still enable the experiment without restarting. */
-    if (STUBS_LIKELY(!al_enabled())) return;
     const uint32_t jo = (uint32_t)ctx->gpr[3];
     if (jo < 0x10000u || jo >= 0xF0000000u) return;
     /* v218: [0] = the job's parameter block (per-frame 0x48CFxxxx command stream), [4] = its size in 16-byte units
@@ -876,7 +882,7 @@ extern "C" void infamous_anim_lod_note(ppu_context* ctx)
         e->sz = (uint16_t)szc;
         if (e->player) s_al_player_sz = (uint16_t)szc;
         else {
-            const unsigned fr = ppu_boot_frames_presented();
+            const unsigned fr = g_frames_presented.load(std::memory_order_relaxed);
             if (!e->chk || fr - e->chk >= 120) { e->chk = fr ? fr : 1; unsigned off = 0;
                 if (al_is_player(e->obj, &off)) { e->player = 1; s_al_player = e->obj; s_al_player_sz = (uint16_t)szc; s_al_player_off = off;
                     std::fprintf(stderr, "[ANIMLOD] v219 Cole's animation object = 0x%08X (%s +0x%X, entity 0x%08X), job size class 0x%X -> never skipped\n",
@@ -886,17 +892,22 @@ extern "C" void infamous_anim_lod_note(ppu_context* ctx)
     }
     s_al_kick[szc >= 0x100u ? 15 : (szc >> 4) & 15]++;
 }
+extern "C" void infamous_anim_lod_note(ppu_context* ctx)
+{
+    /* The shipping launcher disables animation LOD. Keep its experimental
+     * bookkeeping out of the always-hot AddJob path in that configuration:
+     * besides hashing every animation job, it periodically scans several KB
+     * of guest memory per object to identify the player. The live ABX bit can
+     * still enable the experiment without restarting. */
+    if (STUBS_LIKELY(!al_enabled())) return;
+    anim_lod_note_active(ctx);
+}
 /* trainer.cpp: the Player Model stand-in's animation job is replaced by Cole's bones (1 = skip, report done) */
 extern "C" uint32_t g_trainer_anim_ea;   /* 0 when no stand-in is live */
 extern "C" int infamous_trainer_anim_hook(uint32_t anim_obj);
-extern "C" int infamous_anim_lod_skip(ppu_context* ctx)
+static STUBS_NOINLINE int anim_lod_skip_active(ppu_context* ctx)
 {
-    if (STUBS_UNLIKELY(g_trainer_anim_ea != 0u)) {
-        const uint32_t anim = (uint32_t)ctx->gpr[3];
-        if (anim == g_trainer_anim_ea && infamous_trainer_anim_hook(anim)) return 1;
-    }
-    if (STUBS_LIKELY(!al_enabled())) return 0;
-    const unsigned frame = ppu_boot_frames_presented();
+    const unsigned frame = g_frames_presented.load(std::memory_order_relaxed);
     if (STUBS_UNLIKELY(frame != s_al_last_frame)) { s_al_last_frame = frame; al_report(frame); }
     const uint32_t obj = (uint32_t)ctx->gpr[3];
     if (STUBS_UNLIKELY(obj < 0x10000u || obj >= 0xF0000000u)) return 0;
@@ -916,6 +927,21 @@ extern "C" int infamous_anim_lod_skip(ppu_context* ctx)
     if (((frame + (obj >> 9)) & 1u) != 0) return 0;      /* this object's update frame */
     s_al_skip++;
     return 1;
+}
+static STUBS_NOINLINE int anim_lod_skip_slow(ppu_context* ctx, uint32_t trainer_anim)
+{
+    if (trainer_anim != 0u) {
+        const uint32_t anim = (uint32_t)ctx->gpr[3];
+        if (anim == trainer_anim && infamous_trainer_anim_hook(anim)) return 1;
+    }
+    if (STUBS_LIKELY(!al_enabled())) return 0;
+    return anim_lod_skip_active(ctx);
+}
+extern "C" int infamous_anim_lod_skip(ppu_context* ctx)
+{
+    const uint32_t trainer_anim = g_trainer_anim_ea;
+    if (STUBS_LIKELY(trainer_anim == 0u && s_al_env == 0 && (g_abx & 0x800000) == 0)) return 0;
+    return anim_lod_skip_slow(ctx, trainer_anim);
 }
 
 /* v233: car pop-in probe + CAR_DIST_SCALE / CAR_TRAFFIC_RADIUS knobs (inert unless set; see car_v233.h) */

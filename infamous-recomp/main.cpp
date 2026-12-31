@@ -42,6 +42,7 @@
 #include "win32_compat.h"
 #include "ps3emu/blood_hybrid.h"
 
+#include <atomic>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,7 +179,7 @@ extern "C" int  rsx_null_backend_pump_messages(void);
  * The ticks are driven off real elapsed time rather than off how long present()
  * took. A hidden or occluded window makes present block hard, and pacing the
  * ticks behind it paces the whole game behind it. */
-static volatile LONG g_frames_presented = 0;
+std::atomic<uint32_t> g_frames_presented{0};
 
 /* Frames handed to the backend at a guest FLIP boundary -- one per frame the
  * guest actually finished. The presents made before the guest's first flip, so
@@ -186,7 +187,7 @@ static volatile LONG g_frames_presented = 0;
  * and are deliberately not counted. */
 extern "C" unsigned ppu_boot_frames_presented(void)
 {
-    return (unsigned)g_frames_presented;
+    return g_frames_presented.load(std::memory_order_relaxed);
 }
 
 extern "C" volatile int g_fifo_where;   /* v207 [REFPOLL] FIFO-thread state at dry fence polls (cellGcmSys.c) */
@@ -196,18 +197,17 @@ static MAIN_NOINLINE int present_resolve_uncapped_flip(void)
     const char* e = getenv("PRESENT_VSYNC");
     return (e && *e == '1') ? 0 : 1;
 }
-static void present_guest_frame(void)
+static void present_guest_frame(int uncapped_flip)
 {
     const int fw0 = g_fifo_where; g_fifo_where = 3;
     rsx_backend_present();
     g_fifo_where = fw0;
     /* When uncapped (PRESENT_VSYNC=0), release pending flip status immediately
      * instead of forcing the guest to wait up to 16 ms for the next vblank tick. */
-    if (MAIN_UNLIKELY(s_uncapped_flip < 0)) s_uncapped_flip = present_resolve_uncapped_flip();
-    if (MAIN_LIKELY(s_uncapped_flip)) cellGcmTickFlip();
+    if (MAIN_LIKELY(uncapped_flip)) cellGcmTickFlip();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
-    InterlockedIncrement(&g_frames_presented);
+    g_frames_presented.fetch_add(1u, std::memory_order_seq_cst);
 }
 
 #ifdef PORT_PGO_GEN
@@ -243,6 +243,7 @@ static DWORD WINAPI frame_clock(LPVOID)
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
     if (MAIN_UNLIKELY(s_uncapped_flip < 0)) s_uncapped_flip = present_resolve_uncapped_flip();
+    const int uncapped_flip = s_uncapped_flip;
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "inFamous (BCES00220)";
 
@@ -300,7 +301,7 @@ static DWORD WINAPI frame_clock(LPVOID)
                      * after the drain races the guest's next-frame writes and shows a
                      * mixed one. */
                     if (MAIN_UNLIKELY(cellGcm_take_flip_pending())) {
-                        present_guest_frame();
+                        present_guest_frame(uncapped_flip);
                         last_flip = cellGcm_flip_request_count();
                     }
                     /* Drain the FIFO every tick. This is what writes the RSX sync-fence
@@ -327,7 +328,7 @@ static DWORD WINAPI frame_clock(LPVOID)
          * The real RSX writes them in microseconds. */
         if (MAIN_LIKELY(rsx_ok)) {
             if (MAIN_UNLIKELY(cellGcm_take_flip_pending())) {
-                present_guest_frame();
+                present_guest_frame(uncapped_flip);
                 last_flip = cellGcm_flip_request_count();
             }
             g_fifo_where = 2; cellGcm_rsx_process_fifo(); g_fifo_where = 4;
@@ -343,7 +344,7 @@ static DWORD WINAPI frame_clock(LPVOID)
             g_fifo_where = 0;
             unsigned fc = cellGcm_flip_request_count();
             if (MAIN_UNLIKELY(fc != last_flip)) {
-                present_guest_frame();
+                present_guest_frame(uncapped_flip);
                 last_flip = fc;
             } else if (MAIN_UNLIKELY(fc == 0)) {
                 rsx_backend_present();

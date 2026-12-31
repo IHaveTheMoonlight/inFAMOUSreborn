@@ -135,8 +135,8 @@ static inline __attribute__((always_inline)) int spu_line_eq_and_copy_128_if_eq(
 }
 /* Fused PUTLLC check: verify mem == snap, and on match compute changed-word mask(ls, snap)
  * reusing the already-loaded snap YMM registers (saves 4x 256-bit loads per PUTLLC). */
-static inline __attribute__((always_inline)) int spu_line_eq_and_diff32_128(
-    const uint8_t* mem, const uint8_t* ls, const uint8_t* snap, uint32_t* diff_out)
+static inline __attribute__((always_inline)) uint64_t spu_line_eq_diff32_128(
+    const uint8_t* mem, const uint8_t* ls, const uint8_t* snap)
 {
     __m256i r0 = _mm256_loadu_si256((const __m256i*)(const void*)(snap +  0));
     __m256i r1 = _mm256_loadu_si256((const __m256i*)(const void*)(snap + 32));
@@ -147,7 +147,7 @@ static inline __attribute__((always_inline)) int spu_line_eq_and_diff32_128(
     __m256i d2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(const void*)(mem + 64)), r2);
     __m256i d3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(const void*)(mem + 96)), r3);
     __m256i any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
-    if (!_mm256_testz_si256(any, any)) return 0;
+    if (!_mm256_testz_si256(any, any)) return 0u;
     uint32_t m0 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(
         _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i*)(const void*)(ls +  0)), r0)));
     uint32_t m1 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(
@@ -156,8 +156,8 @@ static inline __attribute__((always_inline)) int spu_line_eq_and_diff32_128(
         _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i*)(const void*)(ls + 64)), r2)));
     uint32_t m3 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(
         _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i*)(const void*)(ls + 96)), r3)));
-    *diff_out = ~(m0 | (m1 << 8) | (m2 << 16) | (m3 << 24));
-    return 1;
+    const uint32_t diff = ~(m0 | (m1 << 8) | (m2 << 16) | (m3 << 24));
+    return 1ull | ((uint64_t)diff << 1);
 }
 #elif defined(__SSE2__)
 #include <emmintrin.h>
@@ -273,8 +273,8 @@ static inline __attribute__((always_inline)) int spu_line_eq_and_copy_128_if_eq(
     _mm_storeu_si128((__m128i*)(void*)(dst + 112), r7);
     return 1;
 }
-static inline __attribute__((always_inline)) int spu_line_eq_and_diff32_128(
-    const uint8_t* mem, const uint8_t* ls, const uint8_t* snap, uint32_t* diff_out)
+static inline __attribute__((always_inline)) uint64_t spu_line_eq_diff32_128(
+    const uint8_t* mem, const uint8_t* ls, const uint8_t* snap)
 {
     __m128i r0 = _mm_loadu_si128((const __m128i*)(const void*)(snap +   0));
     __m128i r1 = _mm_loadu_si128((const __m128i*)(const void*)(snap +  16));
@@ -296,9 +296,9 @@ static inline __attribute__((always_inline)) int spu_line_eq_and_diff32_128(
         _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3)),
         _mm_or_si128(_mm_or_si128(x4, x5), _mm_or_si128(x6, x7)));
 #if defined(__SSE4_1__)
-    if (!_mm_testz_si128(any, any)) return 0;
+    if (!_mm_testz_si128(any, any)) return 0u;
 #else
-    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) != 0xFFFF) return 0;
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) != 0xFFFF) return 0u;
 #endif
     uint32_t m0 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(const void*)(ls +   0)), r0)));
     uint32_t m1 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(const void*)(ls +  16)), r1)));
@@ -308,8 +308,146 @@ static inline __attribute__((always_inline)) int spu_line_eq_and_diff32_128(
     uint32_t m5 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(const void*)(ls +  80)), r5)));
     uint32_t m6 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(const void*)(ls +  96)), r6)));
     uint32_t m7 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(const void*)(ls + 112)), r7)));
-    *diff_out = ~(m0 | (m1 << 4) | (m2 << 8) | (m3 << 12) | (m4 << 16) | (m5 << 20) | (m6 << 24) | (m7 << 28));
+    const uint32_t diff = ~(m0 | (m1 << 4) | (m2 << 8) | (m3 << 12) | (m4 << 16) | (m5 << 20) | (m6 << 24) | (m7 << 28));
+    return 1ull | ((uint64_t)diff << 1);
+}
+#elif defined(__aarch64__) && !defined(__AARCH64EB__) && \
+      (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#include <arm_neon.h>
+static inline int spu_line_eq_128(const uint8_t* a, const uint8_t* b)
+{
+    uint8x16_t x0 = veorq_u8(vld1q_u8(a +  0), vld1q_u8(b +  0));
+    uint8x16_t x1 = veorq_u8(vld1q_u8(a + 16), vld1q_u8(b + 16));
+    uint8x16_t x2 = veorq_u8(vld1q_u8(a + 32), vld1q_u8(b + 32));
+    uint8x16_t x3 = veorq_u8(vld1q_u8(a + 48), vld1q_u8(b + 48));
+    uint8x16_t x4 = veorq_u8(vld1q_u8(a + 64), vld1q_u8(b + 64));
+    uint8x16_t x5 = veorq_u8(vld1q_u8(a + 80), vld1q_u8(b + 80));
+    uint8x16_t x6 = veorq_u8(vld1q_u8(a + 96), vld1q_u8(b + 96));
+    uint8x16_t x7 = veorq_u8(vld1q_u8(a + 112), vld1q_u8(b + 112));
+    uint8x16_t any = vorrq_u8(
+        vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3)),
+        vorrq_u8(vorrq_u8(x4, x5), vorrq_u8(x6, x7)));
+    return vmaxvq_u8(any) == 0;
+}
+static inline void spu_line_copy_128(uint8_t* dst, const uint8_t* src)
+{
+    uint8x16_t v0 = vld1q_u8(src +   0);
+    uint8x16_t v1 = vld1q_u8(src +  16);
+    uint8x16_t v2 = vld1q_u8(src +  32);
+    uint8x16_t v3 = vld1q_u8(src +  48);
+    uint8x16_t v4 = vld1q_u8(src +  64);
+    uint8x16_t v5 = vld1q_u8(src +  80);
+    uint8x16_t v6 = vld1q_u8(src +  96);
+    uint8x16_t v7 = vld1q_u8(src + 112);
+    vst1q_u8(dst +   0, v0);
+    vst1q_u8(dst +  16, v1);
+    vst1q_u8(dst +  32, v2);
+    vst1q_u8(dst +  48, v3);
+    vst1q_u8(dst +  64, v4);
+    vst1q_u8(dst +  80, v5);
+    vst1q_u8(dst +  96, v6);
+    vst1q_u8(dst + 112, v7);
+}
+static inline void spu_line_copy_128_x2(uint8_t* dst1, uint8_t* dst2, const uint8_t* src)
+{
+    uint8x16_t v0 = vld1q_u8(src +   0);
+    uint8x16_t v1 = vld1q_u8(src +  16);
+    uint8x16_t v2 = vld1q_u8(src +  32);
+    uint8x16_t v3 = vld1q_u8(src +  48);
+    uint8x16_t v4 = vld1q_u8(src +  64);
+    uint8x16_t v5 = vld1q_u8(src +  80);
+    uint8x16_t v6 = vld1q_u8(src +  96);
+    uint8x16_t v7 = vld1q_u8(src + 112);
+    vst1q_u8(dst1 +   0, v0);
+    vst1q_u8(dst1 +  16, v1);
+    vst1q_u8(dst1 +  32, v2);
+    vst1q_u8(dst1 +  48, v3);
+    vst1q_u8(dst1 +  64, v4);
+    vst1q_u8(dst1 +  80, v5);
+    vst1q_u8(dst1 +  96, v6);
+    vst1q_u8(dst1 + 112, v7);
+    vst1q_u8(dst2 +   0, v0);
+    vst1q_u8(dst2 +  16, v1);
+    vst1q_u8(dst2 +  32, v2);
+    vst1q_u8(dst2 +  48, v3);
+    vst1q_u8(dst2 +  64, v4);
+    vst1q_u8(dst2 +  80, v5);
+    vst1q_u8(dst2 +  96, v6);
+    vst1q_u8(dst2 + 112, v7);
+}
+static inline __attribute__((always_inline)) int spu_line_eq_and_copy_128_if_eq(uint8_t* dst, const uint8_t* src, const uint8_t* snap)
+{
+    uint8x16_t r0 = vld1q_u8(snap +   0);
+    uint8x16_t r1 = vld1q_u8(snap +  16);
+    uint8x16_t r2 = vld1q_u8(snap +  32);
+    uint8x16_t r3 = vld1q_u8(snap +  48);
+    uint8x16_t r4 = vld1q_u8(snap +  64);
+    uint8x16_t r5 = vld1q_u8(snap +  80);
+    uint8x16_t r6 = vld1q_u8(snap +  96);
+    uint8x16_t r7 = vld1q_u8(snap + 112);
+    uint8x16_t x0 = veorq_u8(vld1q_u8(src +   0), r0);
+    uint8x16_t x1 = veorq_u8(vld1q_u8(src +  16), r1);
+    uint8x16_t x2 = veorq_u8(vld1q_u8(src +  32), r2);
+    uint8x16_t x3 = veorq_u8(vld1q_u8(src +  48), r3);
+    uint8x16_t x4 = veorq_u8(vld1q_u8(src +  64), r4);
+    uint8x16_t x5 = veorq_u8(vld1q_u8(src +  80), r5);
+    uint8x16_t x6 = veorq_u8(vld1q_u8(src +  96), r6);
+    uint8x16_t x7 = veorq_u8(vld1q_u8(src + 112), r7);
+    uint8x16_t any = vorrq_u8(
+        vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3)),
+        vorrq_u8(vorrq_u8(x4, x5), vorrq_u8(x6, x7)));
+    if (vmaxvq_u8(any) != 0) return 0;
+    vst1q_u8(dst +   0, r0);
+    vst1q_u8(dst +  16, r1);
+    vst1q_u8(dst +  32, r2);
+    vst1q_u8(dst +  48, r3);
+    vst1q_u8(dst +  64, r4);
+    vst1q_u8(dst +  80, r5);
+    vst1q_u8(dst +  96, r6);
+    vst1q_u8(dst + 112, r7);
     return 1;
+}
+static inline uint32_t spu_neon_eq4_bits(uint32x4_t eq)
+{
+    return (uint32_t)(vgetq_lane_u32(eq, 0) & 1u) |
+           ((uint32_t)(vgetq_lane_u32(eq, 1) & 1u) << 1) |
+           ((uint32_t)(vgetq_lane_u32(eq, 2) & 1u) << 2) |
+           ((uint32_t)(vgetq_lane_u32(eq, 3) & 1u) << 3);
+}
+static inline __attribute__((always_inline)) uint64_t spu_line_eq_diff32_128(
+    const uint8_t* mem, const uint8_t* ls, const uint8_t* snap)
+{
+    uint8x16_t r0 = vld1q_u8(snap +   0);
+    uint8x16_t r1 = vld1q_u8(snap +  16);
+    uint8x16_t r2 = vld1q_u8(snap +  32);
+    uint8x16_t r3 = vld1q_u8(snap +  48);
+    uint8x16_t r4 = vld1q_u8(snap +  64);
+    uint8x16_t r5 = vld1q_u8(snap +  80);
+    uint8x16_t r6 = vld1q_u8(snap +  96);
+    uint8x16_t r7 = vld1q_u8(snap + 112);
+    uint8x16_t x0 = veorq_u8(vld1q_u8(mem +   0), r0);
+    uint8x16_t x1 = veorq_u8(vld1q_u8(mem +  16), r1);
+    uint8x16_t x2 = veorq_u8(vld1q_u8(mem +  32), r2);
+    uint8x16_t x3 = veorq_u8(vld1q_u8(mem +  48), r3);
+    uint8x16_t x4 = veorq_u8(vld1q_u8(mem +  64), r4);
+    uint8x16_t x5 = veorq_u8(vld1q_u8(mem +  80), r5);
+    uint8x16_t x6 = veorq_u8(vld1q_u8(mem +  96), r6);
+    uint8x16_t x7 = veorq_u8(vld1q_u8(mem + 112), r7);
+    uint8x16_t any = vorrq_u8(
+        vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3)),
+        vorrq_u8(vorrq_u8(x4, x5), vorrq_u8(x6, x7)));
+    if (vmaxvq_u8(any) != 0) return 0u;
+    const uint32_t m0 = spu_neon_eq4_bits(vceqq_u32(vld1q_u32((const uint32_t*)(const void*)(ls +   0)), vreinterpretq_u32_u8(r0)));
+    const uint32_t m1 = spu_neon_eq4_bits(vceqq_u32(vld1q_u32((const uint32_t*)(const void*)(ls +  16)), vreinterpretq_u32_u8(r1)));
+    const uint32_t m2 = spu_neon_eq4_bits(vceqq_u32(vld1q_u32((const uint32_t*)(const void*)(ls +  32)), vreinterpretq_u32_u8(r2)));
+    const uint32_t m3 = spu_neon_eq4_bits(vceqq_u32(vld1q_u32((const uint32_t*)(const void*)(ls +  48)), vreinterpretq_u32_u8(r3)));
+    const uint32_t m4 = spu_neon_eq4_bits(vceqq_u32(vld1q_u32((const uint32_t*)(const void*)(ls +  64)), vreinterpretq_u32_u8(r4)));
+    const uint32_t m5 = spu_neon_eq4_bits(vceqq_u32(vld1q_u32((const uint32_t*)(const void*)(ls +  80)), vreinterpretq_u32_u8(r5)));
+    const uint32_t m6 = spu_neon_eq4_bits(vceqq_u32(vld1q_u32((const uint32_t*)(const void*)(ls +  96)), vreinterpretq_u32_u8(r6)));
+    const uint32_t m7 = spu_neon_eq4_bits(vceqq_u32(vld1q_u32((const uint32_t*)(const void*)(ls + 112)), vreinterpretq_u32_u8(r7)));
+    const uint32_t diff = ~(m0 | (m1 << 4) | (m2 << 8) | (m3 << 12) |
+                            (m4 << 16) | (m5 << 20) | (m6 << 24) | (m7 << 28));
+    return 1ull | ((uint64_t)diff << 1);
 }
 #else
 static inline int spu_line_eq_128(const uint8_t* a, const uint8_t* b)
@@ -323,7 +461,7 @@ static inline void spu_line_copy_128(uint8_t* dst, const uint8_t* src)
 static inline void spu_line_copy_128_x2(uint8_t* dst1, uint8_t* dst2, const uint8_t* src)
 {
     memcpy(dst1, src, MFC_ATOMIC_LINE);
-    memcpy(dst2, dst1, MFC_ATOMIC_LINE);
+    memcpy(dst2, src, MFC_ATOMIC_LINE);
 }
 static inline __attribute__((always_inline)) int spu_line_eq_and_copy_128_if_eq(uint8_t* dst, const uint8_t* src, const uint8_t* snap)
 {
@@ -342,12 +480,12 @@ static inline uint32_t spu_line_diff_mask32_128(const uint8_t* a, const uint8_t*
     }
     return mask;
 }
-static inline __attribute__((always_inline)) int spu_line_eq_and_diff32_128(
-    const uint8_t* mem, const uint8_t* ls, const uint8_t* snap, uint32_t* diff_out)
+static inline __attribute__((always_inline)) uint64_t spu_line_eq_diff32_128(
+    const uint8_t* mem, const uint8_t* ls, const uint8_t* snap)
 {
-    if (memcmp(mem, snap, MFC_ATOMIC_LINE) != 0) return 0;
-    *diff_out = spu_line_diff_mask32_128(ls, snap);
-    return 1;
+    if (memcmp(mem, snap, MFC_ATOMIC_LINE) != 0) return 0u;
+    const uint32_t diff = spu_line_diff_mask32_128(ls, snap);
+    return 1ull | ((uint64_t)diff << 1);
 }
 #endif
 /* Inline DMA copy for the validated channel fast paths. spu_dma_copy handles
@@ -1602,7 +1740,7 @@ static inline void spu_getllar_backoff_common(spu_context* ctx, uint32_t ea, int
     else
         same = (t_llb.ea == ea && spu_line_eq_128(t_llb.line, ctx->resv_line));
     if (__builtin_expect(same, 1)) {
-        t_llb.ctx = ctx;
+        if (t_llb.ctx != ctx) t_llb.ctx = ctx;
         if (t_llb.same < 0xFFFFFFF0u) t_llb.same++;
         { extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls; g_spu_spin_polls++; }
         extern
@@ -1613,7 +1751,7 @@ static inline void spu_getllar_backoff_common(spu_context* ctx, uint32_t ea, int
 #endif
         int g_spu_async_task_tls;
         extern volatile int g_v242a_llspin;
-        if (__builtin_expect(!g_spu_async_task_tls && t_llb.same < 2000u && !g_v242a_llspin, 1))
+        if (__builtin_expect(t_llb.same < 2000u && !g_spu_async_task_tls && !g_v242a_llspin, 1))
             return;
         spu_getllar_backoff_thresholds(ctx, ea);
     } else {
@@ -1641,10 +1779,34 @@ static inline void spu_getllar_backoff(spu_context* ctx, uint32_t ea, uint32_t c
     spu_getllar_backoff_common(ctx, ea, 0);
 }
 
+static __attribute__((noinline)) void spu_getllar_backoff_fast_miss(spu_context* ctx, uint32_t ea)
+{
+    spu_getllar_backoff_common(ctx, ea, 1);
+}
+
 static inline __attribute__((always_inline)) void spu_getllar_backoff_fast(spu_context* ctx, uint32_t ea, uint32_t cfg)
 {
     if (!spu_getllar_backoff_on(cfg)) return;
-    spu_getllar_backoff_common(ctx, ea, 1);
+    /* Repeated GETLLAR poll on the same ctx/ea: stay in this leaf path with
+     * no TLS line compare/copy and no out-of-line frame until the spin
+     * thresholds actually trip. Mismatches and threshold trips go out of line. */
+    if (__builtin_expect(!g_spu_bo_reset && t_llb.ctx == ctx && t_llb.ea == ea, 1)) {
+        if (t_llb.same < 0xFFFFFFF0u) t_llb.same++;
+        { extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls; g_spu_spin_polls++; }
+        extern
+#if defined(_MSC_VER)
+        __declspec(thread)
+#else
+        __thread
+#endif
+        int g_spu_async_task_tls;
+        extern volatile int g_v242a_llspin;
+        if (__builtin_expect(t_llb.same < 2000u && !g_spu_async_task_tls && !g_v242a_llspin, 1))
+            return;
+        spu_getllar_backoff_thresholds(ctx, ea);
+        return;
+    }
+    spu_getllar_backoff_fast_miss(ctx, ea);
 }
 
 /* Returns 1 if `ea` (128-byte aligned) lies on an already-committed 64 KB guest page.
@@ -1673,6 +1835,115 @@ static __attribute__((noinline, cold)) void spu_putllc_why_fail(spu_context* ctx
     }
 }
 
+/* Split atomic fast helpers keep the overwhelmingly hot repeated-GETLLAR poll
+ * (SPURS lock-free queue spin) in its own leaf frame, away from the PUTLLC
+ * commit diff/CAS locals and the PUTLLUC diagnostic hooks. */
+static __attribute__((noinline)) void spu_atomic_getllar_reserve_fast(
+    spu_context* ctx, uint32_t ea, uint8_t* ls, uint8_t* mem, uint32_t cfg)
+{
+    if (__builtin_expect(spu_ch_load_int_v(&g_yz_lockstep_on) == 1, 0)) yz_lockstep_tick(ctx);
+    spu_lockline_lock_ea(ea);
+    spu_coh_reserve(ctx, ea);
+    spu_line_copy_128_x2(ls, ctx->resv_line, mem);
+    ctx->resv_ea = ea;
+    __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELEASE);
+    ctx->atomic_stat = 4;
+    spu_lockline_unlock_ea(ea);
+    spu_getllar_backoff(ctx, ea, cfg);
+}
+
+static __attribute__((noinline)) void spu_atomic_getllar_tick_fast(
+    spu_context* ctx, uint32_t ea, uint32_t cfg)
+{
+    yz_lockstep_tick(ctx);
+    ctx->atomic_stat = 4;
+    spu_getllar_backoff_fast(ctx, ea, cfg);
+}
+
+static __attribute__((noinline)) void spu_atomic_getllar_fast(
+    spu_context* ctx, uint32_t ea, uint8_t* ls, uint8_t* mem, uint32_t cfg)
+{
+    if (__builtin_expect(
+            __atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE) &&
+            ctx->resv_ea == ea &&
+            (cfg & SPU_CH_CFG_LLAR_FAST) != 0u &&
+            !(spu_ch_load_int_v(&g_abx) & 0x400000), 1) &&
+        spu_line_eq_and_copy_128_if_eq(ls, mem, ctx->resv_line)) {
+        if (__builtin_expect(spu_ch_load_int_v(&g_yz_lockstep_on) == 1, 0)) {
+            spu_atomic_getllar_tick_fast(ctx, ea, cfg);
+            return;
+        }
+        ctx->atomic_stat = 4;
+        spu_getllar_backoff_fast(ctx, ea, cfg);
+        return;
+    }
+    spu_atomic_getllar_reserve_fast(ctx, ea, ls, mem, cfg);
+}
+
+static __attribute__((noinline)) void spu_atomic_putllc_fast(
+    spu_context* ctx, uint32_t ea, uint8_t* ls, uint8_t* mem, uint32_t cfg)
+{
+    /* If no live reservation exists, no peer notify can be in flight for it:
+     * fail immediately without taking the stripe lock. */
+    if (__builtin_expect(!__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE), 0)) {
+        ctx->atomic_stat = 1;
+        return;
+    }
+    spu_lockline_lock_ea(ea);
+    int ok = 0;
+    if (__builtin_expect(ctx->resv_valid && ctx->resv_ea == ea, 1)) {
+        if (__builtin_expect((cfg & SPU_CH_CFG_PUTLLC_DIFF_OFF) != 0u, 0)) {
+            if (spu_line_eq_128(mem, ctx->resv_line)) {
+                if (__builtin_expect(g_dep_trace_enabled != 0, 0))
+                    dep_note_span(ea, mem, ls, 128, 1, ctx->pc, (uint32_t)ctx->image_id << 16);
+                spu_line_copy_128(mem, ls);
+                ok = 1;
+            }
+        } else {
+            const uint64_t ed = spu_line_eq_diff32_128(mem, ls, ctx->resv_line);
+            if (__builtin_expect(ed != 0u, 1))
+                ok = spu_putllc_commit_diff_fast(mem, ls, ctx->resv_line, (uint32_t)(ed >> 1));
+        }
+    }
+    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+    spu_coh_release_locked(ctx, ea);
+    if (__builtin_expect(ok, 1)) {
+        spu_coh_notify_write(ea);
+        ctx->atomic_stat = 0;
+    } else {
+        ctx->atomic_stat = 1;
+    }
+    spu_lockline_unlock_ea(ea);
+    if (ok) {
+        extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
+        if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u);
+        if (__builtin_expect(g_spu_line_commit_hook != NULL, 0))
+            g_spu_line_commit_hook(ea);
+        extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
+        if (__builtin_expect(g_ftl_line + 1u > 1u && ea == g_ftl_line, 0))
+            ps3_ftl(4, ea, MFC_PUTLLC_CMD);
+    }
+}
+
+static __attribute__((noinline)) void spu_atomic_putlluc_fast(
+    spu_context* ctx, uint32_t ea, uint8_t* ls, uint8_t* mem)
+{
+    spu_lockline_lock_ea(ea);
+    spu_line_copy_128(mem, ls);
+    spu_coh_notify_write(ea);
+    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+    ctx->atomic_stat = 2;
+    spu_coh_release_locked(ctx, ea);
+    spu_lockline_unlock_ea(ea);
+    { extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
+      if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u); }
+    if (__builtin_expect(g_spu_line_commit_hook != NULL, 0))
+        g_spu_line_commit_hook(ea);
+    { extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
+      if (__builtin_expect(g_ftl_line + 1u > 1u && ea == g_ftl_line, 0))
+          ps3_ftl(4, ea, MFC_PUTLLUC_CMD); }
+}
+
 /* Shared lean atomic fast path called directly from spu_wrch_mfc_cmd_fast when no LANEPROF,
  * barrier watch, or atomic diagnostic env var is active. Returns 1 if handled. */
 static __attribute__((noinline)) int spu_mfc_atomic_fast(spu_context* ctx, uint32_t cmd, uint32_t cfg)
@@ -1689,86 +1960,15 @@ static __attribute__((noinline)) int spu_mfc_atomic_fast(spu_context* ctx, uint3
     uint8_t* const ls = ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK);
     uint8_t* const mem = vm + ea;
     if (__builtin_expect(cmd == MFC_GETLLAR_CMD, 1)) {
-        if (__builtin_expect(
-                __atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE) &&
-                ctx->resv_ea == ea &&
-                (cfg & SPU_CH_CFG_LLAR_FAST) != 0u &&
-                !(spu_ch_load_int_v(&g_abx) & 0x400000), 1) &&
-            spu_line_eq_and_copy_128_if_eq(ls, mem, ctx->resv_line)) {
-            if (__builtin_expect(spu_ch_load_int_v(&g_yz_lockstep_on) == 1, 0)) yz_lockstep_tick(ctx);
-            ctx->atomic_stat = 4;
-            spu_getllar_backoff_fast(ctx, ea, cfg);
-            return 1;
-        }
-        if (__builtin_expect(spu_ch_load_int_v(&g_yz_lockstep_on) == 1, 0)) yz_lockstep_tick(ctx);
-        spu_lockline_lock_ea(ea);
-        spu_coh_reserve(ctx, ea);
-        spu_line_copy_128_x2(ls, ctx->resv_line, mem);
-        ctx->resv_ea = ea;
-        __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELEASE);
-        ctx->atomic_stat = 4;
-        spu_lockline_unlock_ea(ea);
-        spu_getllar_backoff(ctx, ea, cfg);
+        spu_atomic_getllar_fast(ctx, ea, ls, mem, cfg);
         return 1;
     }
     if (cmd == MFC_PUTLLC_CMD) {
-        /* If no live reservation exists, no peer notify can be in flight for it:
-         * fail immediately without taking the stripe lock. */
-        if (__builtin_expect(!__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE), 0)) {
-            ctx->atomic_stat = 1;
-            return 1;
-        }
-        spu_lockline_lock_ea(ea);
-        int ok = 0;
-        if (__builtin_expect(ctx->resv_valid && ctx->resv_ea == ea, 1)) {
-            if (__builtin_expect((cfg & SPU_CH_CFG_PUTLLC_DIFF_OFF) != 0u, 0)) {
-                if (spu_line_eq_128(mem, ctx->resv_line)) {
-                    if (__builtin_expect(g_dep_trace_enabled != 0, 0))
-                        dep_note_span(ea, mem, ls, 128, 1, ctx->pc, (uint32_t)ctx->image_id << 16);
-                    spu_line_copy_128(mem, ls);
-                    ok = 1;
-                }
-            } else {
-                uint32_t diff = 0u;
-                if (__builtin_expect(spu_line_eq_and_diff32_128(mem, ls, ctx->resv_line, &diff), 1))
-                    ok = spu_putllc_commit_diff_fast(mem, ls, ctx->resv_line, diff);
-            }
-        }
-        __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
-        spu_coh_release_locked(ctx, ea);
-        if (__builtin_expect(ok, 1)) {
-            spu_coh_notify_write(ea);
-            ctx->atomic_stat = 0;
-        } else {
-            ctx->atomic_stat = 1;
-        }
-        spu_lockline_unlock_ea(ea);
-        if (ok) {
-            extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
-            if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u);
-            if (__builtin_expect(g_spu_line_commit_hook != NULL, 0))
-                g_spu_line_commit_hook(ea);
-            extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
-            if (__builtin_expect(g_ftl_line + 1u > 1u && ea == g_ftl_line, 0))
-                ps3_ftl(4, ea, MFC_PUTLLC_CMD);
-        }
+        spu_atomic_putllc_fast(ctx, ea, ls, mem, cfg);
         return 1;
     }
     if ((cmd & ~0x08u) == MFC_PUTLLUC_CMD) {
-        spu_lockline_lock_ea(ea);
-        spu_line_copy_128(mem, ls);
-        spu_coh_notify_write(ea);
-        __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
-        ctx->atomic_stat = 2;
-        spu_coh_release_locked(ctx, ea);
-        spu_lockline_unlock_ea(ea);
-        { extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
-          if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u); }
-        if (__builtin_expect(g_spu_line_commit_hook != NULL, 0))
-            g_spu_line_commit_hook(ea);
-        { extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
-          if (__builtin_expect(g_ftl_line + 1u > 1u && ea == g_ftl_line, 0))
-              ps3_ftl(4, ea, MFC_PUTLLUC_CMD); }
+        spu_atomic_putlluc_fast(ctx, ea, ls, mem);
         return 1;
     }
     return 0;
@@ -1978,8 +2178,9 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                     committed = 1;
                 }
             } else {
-                uint32_t diff = 0u;
-                if (spu_line_eq_and_diff32_128(mem, ls, ctx->resv_line, &diff)) {
+                const uint64_t ed = spu_line_eq_diff32_128(mem, ls, ctx->resv_line);
+                if (ed != 0u) {
+                    const uint32_t diff = (uint32_t)(ed >> 1);
                     uint32_t put_who = 0u;
                     if (__builtin_expect(!fast, 0)) {
                         extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
@@ -2223,25 +2424,6 @@ static __attribute__((noinline)) void spu_put_post_copy_slow(
     void (*const put_hook)(uint32_t, uint32_t) = g_spu_put_hook;
     if (put_hook != NULL) put_hook(ea, sz);
 }
-static __attribute__((noinline)) void spu_wrch_mfc_atomic_or_slow(
-    spu_context* ctx, uint32_t v, uint32_t cfg)
-{
-    extern uint32_t g_barrier_sync_watch;
-    /* Wave 30: lean atomic line ops bypassing spu_wrch_impl & spu_mfc_atomic diagnostics.
-     * Checked before list ops (single sign-bit test, and SPURS policy loops hammer atomics). */
-    if (__builtin_expect(!(cfg & SPU_CH_CFG_ATOM_DIAG) &&
-                         spu_fast_runtime_cfg(cfg) && g_barrier_sync_watch == 0u, 1)) {
-        if (spu_mfc_atomic_fast(ctx, v, cfg)) return;
-    }
-    spu_wrch_mfc_cmd_slow(ctx, v);
-}
-static __attribute__((noinline)) void spu_wrch_mfc_list_or_slow(
-    spu_context* ctx, uint32_t v, uint32_t cfg)
-{
-    if (spu_wrch_mfc_list_fast(ctx, v, cfg)) return;
-    spu_wrch_mfc_cmd_slow(ctx, v);
-}
-
 /* Wave 45A: lean MFC_Cmd fast path (no redundant wf/ab_mask/channel checks, u32 arg only,
  * GETL/PUTL outlined to keep GET/PUT/atomic tight in Zen 2's 32 KiB L1i).
  * Wave 57C: GET/PUT share one hoisted validation block (bounds, eah/list-stall,
@@ -2301,10 +2483,20 @@ static __attribute__((noinline)) void spu_wrch_mfc_cmd_fast(
                 }
             }
         } else if ((v & 0x80u) != 0u) {
-            spu_wrch_mfc_atomic_or_slow(ctx, v, cfg);
+            /* Wave 30: lean atomic line ops bypassing spu_wrch_impl &
+             * spu_mfc_atomic diagnostics. Direct call avoids an extra wrapper
+             * frame on every GETLLAR/PUTLLC/PUTLLUC in SPURS policy loops. */
+            extern uint32_t g_barrier_sync_watch;
+            if (__builtin_expect(!(cfg & SPU_CH_CFG_ATOM_DIAG) &&
+                                 spu_fast_runtime_cfg(cfg) &&
+                                 g_barrier_sync_watch == 0u, 1)) {
+                if (spu_mfc_atomic_fast(ctx, v, cfg)) return;
+            }
+            spu_wrch_mfc_cmd_slow(ctx, v);
             return;
         } else if (((v - 0x44u) <= 2u) | ((v - 0x24u) <= 2u)) {
-            spu_wrch_mfc_list_or_slow(ctx, v, cfg);
+            if (spu_wrch_mfc_list_fast(ctx, v, cfg)) return;
+            spu_wrch_mfc_cmd_slow(ctx, v);
             return;
         }
     }
@@ -2573,6 +2765,11 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
         }
         if (channel == SPU_WrOutIntrMbox) {
             if (__builtin_expect(!(cfg & SPU_CH_CFG_MBOXTRACE) && !g_spu_lp.on, 1)) {
+                if (__builtin_expect(g_spu_user_event_hook == NULL &&
+                                     g_spu_out_mbox_hook == NULL, 1)) {
+                    spu_channel_write(&ctx->ch_out_intr_mbox, v);
+                    return;
+                }
                 spu_wrch_outintr_fast(ctx, v);
                 return;
             }

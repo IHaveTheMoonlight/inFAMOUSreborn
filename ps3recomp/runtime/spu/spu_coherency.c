@@ -555,7 +555,9 @@ void spu_coh_release_locked(spu_context* ctx, uint32_t ea)
                 __atomic_store_n(&rline->v, 0u, __ATOMIC_RELEASE);
             const unsigned st = (ea >> SPU_COH_LINE_SHIFT) &
                                 __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED);
-            g_ll[st].resv_mask[s >> 6] &= ~(1ull << (s & 63));
+            const uint64_t bit = 1ull << (s & 63);
+            if (g_ll[st].resv_mask[s >> 6] & bit)
+                g_ll[st].resv_mask[s >> 6] &= ~bit;
             return;
         }
     }

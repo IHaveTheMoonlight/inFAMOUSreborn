@@ -28,8 +28,10 @@
 
 #if defined(_MSC_VER)
 #  define TMR_COLD_NOINLINE __declspec(noinline)
+#  define TMR_NOINLINE      __declspec(noinline)
 #else
 #  define TMR_COLD_NOINLINE __attribute__((cold, noinline))
+#  define TMR_NOINLINE      __attribute__((noinline))
 #endif
 
 #ifndef _WIN32
@@ -150,6 +152,12 @@ static uint64_t s_tsc_to_tb_q64 = 0;    /* (PS3_TIMEBASE_FREQ << 64) / tsc_hz */
 static pthread_once_t s_tsc_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t s_cpu_anchor_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local uint64_t t_last_tb = 0;
+static _Thread_local unsigned int t_tsc_aux = 0;
+
+typedef struct timer_tsc_sample {
+    const timer_cpu_anchor* anchor;
+    uint64_t dtsc;
+} timer_tsc_sample;
 
 static int timer_clocksource_is_fast(void)
 {
@@ -215,26 +223,31 @@ static TMR_COLD_NOINLINE void timer_tsc_calibrate_impl(void)
     __atomic_store_n(&s_tsc_mode, 1, __ATOMIC_RELEASE);
 }
 
+static TMR_COLD_NOINLINE int timer_tsc_init_mode(void)
+{
+    pthread_once(&s_tsc_once, timer_tsc_calibrate_impl);
+    return __atomic_load_n(&s_tsc_mode, __ATOMIC_ACQUIRE);
+}
+
 static inline int timer_tsc_ready(void)
 {
     int m = __atomic_load_n(&s_tsc_mode, __ATOMIC_ACQUIRE);
-    if (TMR_UNLIKELY(m == 0)) {
-        pthread_once(&s_tsc_once, timer_tsc_calibrate_impl);
-        m = __atomic_load_n(&s_tsc_mode, __ATOMIC_ACQUIRE);
-    }
+    if (TMR_UNLIKELY(m == 0))
+        m = timer_tsc_init_mode();
     return m > 0;
 }
 
-static TMR_COLD_NOINLINE const timer_cpu_anchor* timer_anchor_init_cpu(unsigned int cpu_slot, uint64_t* out_tsc)
+static TMR_COLD_NOINLINE timer_tsc_sample timer_anchor_init_cpu(unsigned int cpu_slot)
 {
     timer_cpu_anchor* a = &s_cpu_anchors[cpu_slot];
+    uint64_t c;
     pthread_mutex_lock(&s_cpu_anchor_lock);
     if (!__atomic_load_n(&a->inited, __ATOMIC_RELAXED)) {
         struct timespec m, r;
         unsigned int aux0 = 0, aux1 = 0;
-        unsigned long long c = 0;
+        unsigned long long tsc = 0;
         for (int tries = 0; tries < 16; tries++) {
-            c = __rdtscp(&aux0);
+            tsc = __rdtscp(&aux0);
             clock_gettime(CLOCK_MONOTONIC, &m);
             clock_gettime(CLOCK_REALTIME, &r);
             (void)__rdtscp(&aux1);
@@ -246,33 +259,48 @@ static TMR_COLD_NOINLINE const timer_cpu_anchor* timer_anchor_init_cpu(unsigned 
         unsigned int actual = aux0 & (TIMER_CPU_ANCHOR_MAX - 1u);
         timer_cpu_anchor* target = &s_cpu_anchors[actual];
         if (!__atomic_load_n(&target->inited, __ATOMIC_RELAXED)) {
-            target->tsc0     = (uint64_t)c;
+            target->tsc0     = (uint64_t)tsc;
             target->mono0_ns = (uint64_t)m.tv_sec * 1000000000ULL + (uint64_t)m.tv_nsec;
             target->rt0_ns   = (uint64_t)r.tv_sec * 1000000000ULL + (uint64_t)r.tv_nsec;
             target->tb0      = timer_ns_to_tb(target->mono0_ns);
             __atomic_store_n(&target->inited, 1, __ATOMIC_RELEASE);
         }
         a = target;
-        *out_tsc = (uint64_t)c;
+        c = (uint64_t)tsc;
     } else {
         unsigned int aux = 0;
-        *out_tsc = (uint64_t)__rdtscp(&aux);
+        c = (uint64_t)__rdtscp(&aux);
     }
     pthread_mutex_unlock(&s_cpu_anchor_lock);
-    return a;
+    timer_tsc_sample out;
+    out.anchor = a;
+    out.dtsc = (c >= a->tsc0) ? (c - a->tsc0) : 0;
+    return out;
 }
 
-static inline uint64_t timer_tsc_sample_dt(const timer_cpu_anchor** out_anchor)
+static inline timer_tsc_sample timer_tsc_sample_dt(void)
 {
-    unsigned int aux = 0;
-    uint64_t now_tsc = (uint64_t)__rdtscp(&aux);
-    unsigned int cpu = aux & (TIMER_CPU_ANCHOR_MAX - 1u);
+    /* Thread-local scratch for RDTSCP's aux output keeps this hot path free
+     * of an address-taken stack local (and its stack-protector frame). */
+    uint64_t now_tsc = (uint64_t)__rdtscp(&t_tsc_aux);
+    unsigned int cpu = t_tsc_aux & (TIMER_CPU_ANCHOR_MAX - 1u);
     const timer_cpu_anchor* a = &s_cpu_anchors[cpu];
-    if (TMR_UNLIKELY(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE))) {
-        a = timer_anchor_init_cpu(cpu, &now_tsc);
-    }
-    *out_anchor = a;
-    return (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0;
+    if (TMR_UNLIKELY(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE)))
+        return timer_anchor_init_cpu(cpu);
+    timer_tsc_sample out;
+    out.anchor = a;
+    out.dtsc = (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0;
+    return out;
+}
+#endif
+
+#ifndef _WIN32
+static TMR_NOINLINE uint64_t timer_timebase_now_clock(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    return timer_ns_to_tb(ns);
 }
 #endif
 
@@ -311,21 +339,18 @@ uint64_t ppu_timebase_now(void)
 #else
 #if defined(__x86_64__) || defined(_M_X64)
     if (TMR_LIKELY(timer_tsc_ready())) {
-        const timer_cpu_anchor* a = NULL;
-        uint64_t dtsc = timer_tsc_sample_dt(&a);
+        timer_tsc_sample smp = timer_tsc_sample_dt();
+        const timer_cpu_anchor* a = smp.anchor;
         /* Direct TSC -> PS3 timebase scaling avoids the intermediate ns
          * conversion (and its two divide-by-constants) on every mftb. */
-        uint64_t tb = a->tb0 + (uint64_t)(((__uint128_t)dtsc * s_tsc_to_tb_q64) >> 64);
+        uint64_t tb = a->tb0 + (uint64_t)(((__uint128_t)smp.dtsc * s_tsc_to_tb_q64) >> 64);
         /* Guarantee strict per-thread monotonicity across CPU migrations. */
         if (tb < t_last_tb) tb = t_last_tb;
         else                t_last_tb = tb;
         return tb;
     }
 #endif
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-    return timer_ns_to_tb(ns);
+    return timer_timebase_now_clock();
 #endif
 }
 
@@ -459,27 +484,27 @@ static BOOL CALLBACK usleep_init_once_cb(PINIT_ONCE once, PVOID param, PVOID* ct
     usleep_init_flags_impl();
     return TRUE;
 }
-static inline uint32_t usleep_get_flags(void)
+static TMR_COLD_NOINLINE uint32_t usleep_init_flags_once(void)
 {
-    uint32_t f = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!(f & USLEEP_FLAG_INIT), 0)) {
-        InitOnceExecuteOnce(&s_usleep_once, usleep_init_once_cb, NULL, NULL);
-        f = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
-    }
-    return f;
+    InitOnceExecuteOnce(&s_usleep_once, usleep_init_once_cb, NULL, NULL);
+    return __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
 }
 #else
 static pthread_once_t s_usleep_once = PTHREAD_ONCE_INIT;
+static TMR_COLD_NOINLINE uint32_t usleep_init_flags_once(void)
+{
+    pthread_once(&s_usleep_once, usleep_init_flags_impl);
+    return __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
+}
+#endif
+
 static inline uint32_t usleep_get_flags(void)
 {
     uint32_t f = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!(f & USLEEP_FLAG_INIT), 0)) {
-        pthread_once(&s_usleep_once, usleep_init_flags_impl);
-        f = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
-    }
+    if (__builtin_expect(!(f & USLEEP_FLAG_INIT), 0))
+        f = usleep_init_flags_once();
     return f;
 }
-#endif
 
 static inline void usleep_pause_yield(void)
 {
@@ -606,23 +631,14 @@ static TMR_COLD_NOINLINE uint64_t usleep_diag_slow(ppu_context* ctx, uint64_t us
     return usec;
 }
 
-int64_t sys_timer_usleep(ppu_context* ctx)
+/* Out-of-line general sleep path: keeps sys_timer_usleep's cooperative
+ * 1..10us polling fast path free of the sleeping path's canary/timespec frame. */
+static TMR_NOINLINE int64_t usleep_slow(ppu_context* ctx, uint64_t usec, uint32_t flags)
 {
-    uint64_t usec = LV2_ARG_U64(ctx, 0);
-    const uint32_t flags = usleep_get_flags();
-
-    /* Ultra-fast cooperative poll yield for usleep(1..10) (e.g. CTaskMgr job wait at lr 0x002D0054).
-     * Issue 4 SMT-friendly PAUSE instructions (~100 ns) and return immediately so completed SPU jobs
-     * are noticed up to 10x sooner. PS3_USLEEP1_FAST=0 restores the OS/RDTSC wait. */
-    if (__builtin_expect(usec <= 10u && (flags & USLEEP_FLAG_U1_FAST), 0)) {
-        if (usec != 0) usleep_pause_yield();
-        return CELL_OK;
-    }
-
     int capped = 0;
-    if (__builtin_expect((flags & USLEEP_DIAG_MASK) != 0, 0))
+    if (TMR_UNLIKELY((flags & USLEEP_DIAG_MASK) != 0))
         usec = usleep_diag_slow(ctx, usec, flags, &capped);
-    if (__builtin_expect(usec == 0, 0))
+    if (TMR_UNLIKELY(usec == 0))
         return CELL_OK;
     (void)capped;
 
@@ -683,6 +699,21 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     return CELL_OK;
 }
 
+int64_t sys_timer_usleep(ppu_context* ctx)
+{
+    uint64_t usec = LV2_ARG_U64(ctx, 0);
+    const uint32_t flags = usleep_get_flags();
+
+    /* Ultra-fast cooperative poll yield for usleep(1..10) (e.g. CTaskMgr job wait at lr 0x002D0054).
+     * Issue 4 SMT-friendly PAUSE instructions (~100 ns) and return immediately so completed SPU jobs
+     * are noticed up to 10x sooner. PS3_USLEEP1_FAST=0 restores the OS/RDTSC wait. */
+    if (TMR_LIKELY(usec <= 10u && (flags & USLEEP_FLAG_U1_FAST))) {
+        if (usec != 0) usleep_pause_yield();
+        return CELL_OK;
+    }
+    return usleep_slow(ctx, usec, flags);
+}
+
 /* ---------------------------------------------------------------------------
  * sys_timer_sleep
  *
@@ -708,6 +739,23 @@ int64_t sys_timer_sleep(ppu_context* ctx)
  * r3 = pointer to receive seconds (u64*)
  * r4 = pointer to receive nanoseconds (u64*)
  * -----------------------------------------------------------------------*/
+#ifndef _WIN32
+typedef struct timer_wallclock {
+    uint64_t sec;
+    uint64_t nsec;
+} timer_wallclock;
+
+static TMR_NOINLINE timer_wallclock timer_wallclock_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    timer_wallclock w;
+    w.sec  = (uint64_t)ts.tv_sec;
+    w.nsec = (uint64_t)ts.tv_nsec;
+    return w;
+}
+#endif
+
 int64_t sys_time_get_current_time(ppu_context* ctx)
 {
     uint32_t sec_addr  = LV2_ARG_PTR(ctx, 0);
@@ -733,19 +781,18 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
 #else
 #if defined(__x86_64__) || defined(_M_X64)
     if (TMR_LIKELY(timer_tsc_ready())) {
-        const timer_cpu_anchor* a = NULL;
-        uint64_t dtsc = timer_tsc_sample_dt(&a);
-        uint64_t dns = (uint64_t)(((__uint128_t)dtsc * s_tsc_to_ns_q32) >> 32);
+        timer_tsc_sample smp = timer_tsc_sample_dt();
+        const timer_cpu_anchor* a = smp.anchor;
+        uint64_t dns = (uint64_t)(((__uint128_t)smp.dtsc * s_tsc_to_ns_q32) >> 32);
         uint64_t total_ns = a->rt0_ns + dns;
         sec  = total_ns / 1000000000ULL;
         nsec = total_ns - sec * 1000000000ULL;
     } else
 #endif
     {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        sec  = (uint64_t)ts.tv_sec;
-        nsec = (uint64_t)ts.tv_nsec;
+        timer_wallclock wc = timer_wallclock_now();
+        sec  = wc.sec;
+        nsec = wc.nsec;
     }
 #endif
 
@@ -775,7 +822,7 @@ int64_t sys_time_get_timebase_frequency(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 
 /* Forward declaration */
-static void timer_send_event(timer_fast_slot* fs);
+static inline void timer_send_event(timer_fast_slot* fs);
 
 #ifdef _WIN32
 static DWORD WINAPI timer_thread_proc(LPVOID param)
@@ -783,9 +830,9 @@ static DWORD WINAPI timer_thread_proc(LPVOID param)
     sys_timer_info* t = (sys_timer_info*)param;
     int slot = (int)(t - g_sys_timers);
     timer_fast_slot* fs = &s_timer_fast[slot];
+    const uint64_t period = __atomic_load_n(&fs->period_usec, __ATOMIC_RELAXED);
 
     while (__atomic_load_n(&fs->running, __ATOMIC_RELAXED)) {
-        uint64_t period = __atomic_load_n(&fs->period_usec, __ATOMIC_RELAXED);
         DWORD ms = (DWORD)(period / 1000);
         if (ms == 0) ms = 1;
 
@@ -809,6 +856,7 @@ static void* timer_thread_proc(void* param)
     timer_fast_slot* fs = &s_timer_fast[slot];
 
     pthread_mutex_lock(&t->mtx);
+    const uint64_t period = __atomic_load_n(&fs->period_usec, __ATOMIC_RELAXED);
     while (!fs->stop_flag) {
         struct timespec ts;
 #if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
@@ -816,7 +864,6 @@ static void* timer_thread_proc(void* param)
 #else
         clock_gettime(CLOCK_REALTIME, &ts);
 #endif
-        uint64_t period = __atomic_load_n(&fs->period_usec, __ATOMIC_RELAXED);
         ts.tv_sec  += (time_t)(period / 1000000);
         ts.tv_nsec += (long)((period % 1000000) * 1000);
         if (ts.tv_nsec >= 1000000000L) {
@@ -839,7 +886,7 @@ static void* timer_thread_proc(void* param)
 }
 #endif
 
-static void timer_send_event(timer_fast_slot* fs)
+static inline void timer_send_event(timer_fast_slot* fs)
 {
     int32_t qid = __atomic_load_n(&fs->event_queue_id, __ATOMIC_ACQUIRE);
     if (qid <= 0 || qid > SYS_EVENT_QUEUE_MAX)

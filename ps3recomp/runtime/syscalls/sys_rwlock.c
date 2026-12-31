@@ -56,8 +56,10 @@ static __forceinline void rwl_store_rel64(volatile uint64_t* p, uint64_t v) { _W
 
 #if defined(_MSC_VER)
 #  define RWL_COLD_NOINLINE __declspec(noinline)
+#  define RWL_NOINLINE      __declspec(noinline)
 #else
 #  define RWL_COLD_NOINLINE __attribute__((cold, noinline))
+#  define RWL_NOINLINE      __attribute__((noinline))
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -173,6 +175,26 @@ static RWL_COLD_NOINLINE int64_t rwl_rlock_slow(rwl_fast_slot* s, uint32_t strip
             rwl_notify_writer(s);
         }
     }
+}
+
+/* Out-of-line rollback for a reader that raced a writer: keeps the common
+ * rlock/tryrlock paths free of callee-saved prologues. */
+static RWL_NOINLINE int64_t rwl_rlock_rollback(rwl_fast_slot* s, uint32_t stripe)
+{
+    if (RWL_FSUB_SC32(&s->stripes[stripe].count, 1) == 1 &&
+        (RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD)) {
+        rwl_notify_writer(s);
+    }
+    return rwl_rlock_slow(s, stripe);
+}
+
+static RWL_NOINLINE int64_t rwl_tryrlock_rollback(rwl_fast_slot* s, uint32_t stripe)
+{
+    if (RWL_FSUB_SC32(&s->stripes[stripe].count, 1) == 1 &&
+        (RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD)) {
+        rwl_notify_writer(s);
+    }
+    return (int64_t)(int32_t)CELL_EBUSY;
 }
 
 static RWL_COLD_NOINLINE int64_t rwl_wlock_drain(rwl_fast_slot* s, uint64_t caller_tid)
@@ -369,16 +391,11 @@ int64_t sys_rwlock_rlock(ppu_context* ctx)
     if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
     uint32_t stripe = rwl_stripe_idx(ctx->thread_id);
-    if (RWL_UNLIKELY(RWL_LOAD_ACQ32(&s->writer_flag) != 0))
+    if (RWL_UNLIKELY(RWL_LOAD_RLX32(&s->writer_flag) != 0))
         return rwl_rlock_slow(s, stripe);
     RWL_ADD_SC32(&s->stripes[stripe].count, 1);
-    if (RWL_UNLIKELY(RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD)) {
-        if (RWL_FSUB_SC32(&s->stripes[stripe].count, 1) == 1 &&
-            (RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD)) {
-            rwl_notify_writer(s);
-        }
-        return rwl_rlock_slow(s, stripe);
-    }
+    if (RWL_UNLIKELY(RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD))
+        return rwl_rlock_rollback(s, stripe);
     return CELL_OK;
 #endif
 }
@@ -402,16 +419,11 @@ int64_t sys_rwlock_tryrlock(ppu_context* ctx)
     if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
     uint32_t stripe = rwl_stripe_idx(ctx->thread_id);
-    if (RWL_UNLIKELY(RWL_LOAD_ACQ32(&s->writer_flag) & RWL_WRITER_HELD))
+    if (RWL_UNLIKELY(RWL_LOAD_RLX32(&s->writer_flag) & RWL_WRITER_HELD))
         return (int64_t)(int32_t)CELL_EBUSY;
     RWL_ADD_SC32(&s->stripes[stripe].count, 1);
-    if (RWL_UNLIKELY(RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD)) {
-        if (RWL_FSUB_SC32(&s->stripes[stripe].count, 1) == 1 &&
-            (RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD)) {
-            rwl_notify_writer(s);
-        }
-        return (int64_t)(int32_t)CELL_EBUSY;
-    }
+    if (RWL_UNLIKELY(RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD))
+        return rwl_tryrlock_rollback(s, stripe);
     return CELL_OK;
 #endif
 }

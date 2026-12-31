@@ -380,19 +380,20 @@ static char             s_root_path[CELL_FS_MAX_FS_PATH_LENGTH] = ".";
 static size_t           s_root_len = 1;
 static int              s_mappings_initialized = 0;
 static u32              s_cfg_gen  = 1;   /* bumped on root/mapping changes */
-static u32              s_stat_gen = 1;   /* bumped on mutating cellFs calls */
 static FsPathCacheEntry s_path_cache[FS_PATH_CACHE_SIZE];
 static FsStatCacheEntry s_stat_cache[FS_STAT_CACHE_SIZE];
-/* Lock-free fast copies of the generations for the thread-local hot caches. */
+/* Lock-free generations for the thread-local hot caches. Config/mapping
+ * changes stay under fs_lock; the stat generation is a standalone atomic
+ * counter so every mutating FS call invalidates without taking the mapping
+ * lock (writes used to pay a global mutex lock/unlock per fwrite). */
 static u32              s_cfg_gen_pub  = 1;
 static u32              s_stat_gen_pub = 1;
 static CFS_THREAD_LOCAL FsPathCacheEntry s_tls_path_cache[FS_TLS_PATH_SLOTS];
 static CFS_THREAD_LOCAL FsStatCacheEntry s_tls_stat_cache[FS_TLS_STAT_SLOTS];
 
-static inline void fs_publish_gens_locked(void)
+static inline void fs_publish_cfg_gen_locked(void)
 {
     CFS_STORE_REL32(&s_cfg_gen_pub, s_cfg_gen);
-    CFS_STORE_REL32(&s_stat_gen_pub, s_stat_gen);
 }
 
 /* Fast portable length-known 8-byte word hash (avoids byte-by-byte FNV multiply chain). */
@@ -465,10 +466,13 @@ static int fs_host_path_needs_fallback(const char* path)
 
 static inline void fs_bump_stat_gen(void)
 {
-    fs_lock();
-    s_stat_gen++;
-    fs_publish_gens_locked();
-    fs_unlock();
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_add_fetch(&s_stat_gen_pub, 1u, __ATOMIC_ACQ_REL);
+#elif defined(_MSC_VER)
+    _InterlockedIncrement((volatile long*)&s_stat_gen_pub);
+#else
+    s_stat_gen_pub++;
+#endif
 }
 
 static void add_path_mapping_locked(const char* ps3_prefix, const char* host_path)
@@ -486,8 +490,8 @@ static void add_path_mapping_locked(const char* ps3_prefix, const char* host_pat
             s_path_mappings[i].host_path_len = strlen(s_path_mappings[i].host_path);
             s_path_mappings[i].is_readonly = is_ro;
             s_cfg_gen++;
-            s_stat_gen++;
-            fs_publish_gens_locked();
+            fs_bump_stat_gen();
+            fs_publish_cfg_gen_locked();
             return;
         }
     }
@@ -504,8 +508,8 @@ static void add_path_mapping_locked(const char* ps3_prefix, const char* host_pat
             s_path_mappings[i].host_path_len = strlen(s_path_mappings[i].host_path);
             s_path_mappings[i].is_readonly = is_ro;
             s_cfg_gen++;
-            s_stat_gen++;
-            fs_publish_gens_locked();
+            fs_bump_stat_gen();
+            fs_publish_cfg_gen_locked();
             return;
         }
     }
@@ -532,8 +536,8 @@ void cellfs_set_root_path(const char* root)
     s_root_path[sizeof(s_root_path) - 1] = '\0';
     s_root_len = strlen(s_root_path);
     s_cfg_gen++;
-    s_stat_gen++;
-    fs_publish_gens_locked();
+    fs_bump_stat_gen();
+    fs_publish_cfg_gen_locked();
     fs_unlock();
 }
 
@@ -578,7 +582,7 @@ static CFS_NOINLINE int translate_path_slow(const char* ps3_path, char* host_buf
     fs_lock();
     init_default_mappings_locked();
     cfg_gen = s_cfg_gen;
-    stat_gen = s_stat_gen;
+    stat_gen = CFS_LOAD_ACQ32(&s_stat_gen_pub);
 
     if (cacheable) {
         FsPathCacheEntry* e = &s_path_cache[h & (FS_PATH_CACHE_SIZE - 1)];
@@ -1290,10 +1294,6 @@ static CFS_NOINLINE s32 cellfs_fstat_slow_(CellFsFd fd, FsFileSlot* sf,
 {
     const int fd_ro = (flags & CFS_FD_RO) != 0;
     const u32 gen_now = fd_ro ? CFS_LOAD_ACQ32(&s_stat_gen_pub) : 0;
-    if (fd_ro && (flags & CFS_STAT_VALID) && sf->cached_gen == gen_now) {
-        memcpy(sbh, &s_fstat_cache[fd].stat, sizeof(CellFsStat));
-        return CELL_OK;
-    }
 #ifdef _WIN32
     int file_no = _fileno(sf->host_fp);
     HOST_STAT_T hst;
@@ -1380,7 +1380,7 @@ static CFS_NOINLINE s32 cellfs_stat_slow_(const char* gp, CellFsStat* dst,
             fs_lock();
             init_default_mappings_locked();
             cfg_gen  = s_cfg_gen;
-            stat_gen = s_stat_gen;
+            stat_gen = CFS_LOAD_ACQ32(&s_stat_gen_pub);
             FsStatCacheEntry* se = &s_stat_cache[h & (FS_STAT_CACHE_SIZE - 1)];
             if (se->valid && se->cfg_gen == cfg_gen && se->stat_gen == stat_gen &&
                 se->hash == h && se->ps3_len == (u16)plen &&
@@ -1429,7 +1429,8 @@ static CFS_NOINLINE s32 cellfs_stat_slow_(const char* gp, CellFsStat* dst,
     /* Cache positive stats strictly for read-only mounts (/dev_bdvd/, /dev_flash/). */
     if (cacheable && is_ro) {
         fs_lock();
-        if (s_cfg_gen == cfg_gen && s_stat_gen == stat_gen) {
+        if (s_cfg_gen == cfg_gen &&
+            CFS_LOAD_ACQ32(&s_stat_gen_pub) == stat_gen) {
             FsStatCacheEntry* se = &s_stat_cache[h & (FS_STAT_CACHE_SIZE - 1)];
             se->hash     = h;
             se->cfg_gen  = cfg_gen;
@@ -1689,6 +1690,19 @@ static CFS_NOINLINE u8 cellfs_dirent_type_stat_(CellFsDir fd, const char* name,
 }
 #endif
 
+/* d_type and d_namlen are adjacent bytes at offset 0 of the packed ABI
+ * struct; one 16-bit store updates both without assuming host endianness. */
+static inline void cellfs_store_dirent_hdr(CellFsDirent* ent, u8 type, u8 namelen)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    u16 hdr = (u16)(((u16)type << 8) | namelen);
+#else
+    u16 hdr = (u16)(type | ((u16)namelen << 8));
+#endif
+    memcpy(ent, &hdr, sizeof hdr);
+}
+
 /* NID: 0x9F951810 */
 s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
 {
@@ -1717,15 +1731,15 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
     }
     s_dirs[fd].first_read = 0;
 
-    ent->d_type = (s_dirs[fd].find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-        ? CELL_FS_TYPE_DIRECTORY : CELL_FS_TYPE_REGULAR;
     {
+        const u8 dtype = (s_dirs[fd].find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            ? CELL_FS_TYPE_DIRECTORY : CELL_FS_TYPE_REGULAR;
         size_t nl = strlen(s_dirs[fd].find_data.cFileName);
         if (nl > CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1)
             nl = CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1;
         memcpy(ent->d_name, s_dirs[fd].find_data.cFileName, nl);
         memset(ent->d_name + nl, 0, CELL_FS_MAX_FS_FILE_NAME_LENGTH - nl);
-        ent->d_namlen = (u8)nl;
+        cellfs_store_dirent_hdr(ent, dtype, (u8)nl);
     }
 
     *(u64*)gptr(nread) = ps3_bswap64(sizeof(CellFsDirent));
@@ -1738,22 +1752,23 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
 
     size_t nl = strlen(de->d_name);
     const size_t name_len = nl;
+    u8 dtype;
 #if defined(DT_DIR) && defined(DT_REG)
     if (de->d_type == DT_DIR) {
-        ent->d_type = CELL_FS_TYPE_DIRECTORY;
+        dtype = CELL_FS_TYPE_DIRECTORY;
     } else if (de->d_type == DT_REG) {
-        ent->d_type = CELL_FS_TYPE_REGULAR;
+        dtype = CELL_FS_TYPE_REGULAR;
     } else
 #endif
     {
-        ent->d_type = cellfs_dirent_type_stat_(fd, de->d_name, name_len);
+        dtype = cellfs_dirent_type_stat_(fd, de->d_name, name_len);
     }
     {
         if (nl > CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1)
             nl = CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1;
         memcpy(ent->d_name, de->d_name, nl);
         memset(ent->d_name + nl, 0, CELL_FS_MAX_FS_FILE_NAME_LENGTH - nl);
-        ent->d_namlen = (u8)nl;
+        cellfs_store_dirent_hdr(ent, dtype, (u8)nl);
     }
 
     *(u64*)gptr(nread) = ps3_bswap64(sizeof(CellFsDirent));

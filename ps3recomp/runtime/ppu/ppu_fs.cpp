@@ -1121,11 +1121,14 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
 #endif
 }
 
-/* All cold read diagnostics live out of line behind one diag bitmask check. */
-static FS_NOINLINE size_t fs_read_diag_slow_(const FsEnvCfg* env, int fd, uint64_t raw_nbytes,
+/* All cold read diagnostics live out of line behind one diag bitmask check.
+ * Fetching env here (instead of passing it from cellFsRead) keeps that pointer
+ * out of the hot read path's live set across fread(). */
+static FS_NOINLINE size_t fs_read_diag_slow_(int fd, uint64_t raw_nbytes,
                                               uint64_t nbytes, uint32_t buf, size_t n,
                                               long fpos_before, uint8_t fflags, ppu_context* ctx)
 {
+    const FsEnvCfg* env = fs_env();
     const uint32_t diag = env->diag;
     /* v114 FS_READ_DELAY_MS=<ms> (default 0 = off): CAUSAL TEST, not a fix. */
     if ((diag & FS_DIAG_READ_DELAY) && nbytes == 65536)
@@ -1181,14 +1184,11 @@ static void cellFsRead(ppu_context* ctx)
     int fd          = (int)(uint32_t)ctx->gpr[3];
     uint32_t buf    = (uint32_t)ctx->gpr[4];
     uint64_t nbytes = ctx->gpr[5];
-    uint32_t nread_ptr = (uint32_t)ctx->gpr[6];
     FsFdSlot* slot = fs_file_slot(fd);
     if (!slot) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     FILE* f = slot->f;
-    const FsEnvCfg* env = fs_env();
-    const uint32_t diag = env->diag;
+    const uint32_t diag = fs_env()->diag;
     const uint8_t fflags = slot->flags;
-    uint64_t raw_nbytes = nbytes;
     long fpos_before = 0;
     if (FS_UNLIKELY(diag != 0 && ((diag & FS_DIAG_FPOS) ||
                                   ((diag & FS_DIAG_READS_ANY) && (fflags & FD_FLAG_USM)))))
@@ -1204,7 +1204,9 @@ static void cellFsRead(ppu_context* ctx)
       if (ps3_hz_is_main()) { hz_add(HZ_FS_MAIN_TSC, _hzd); hz_add(HZ_FS_MAIN_N, 1); } }
     if (fflags & FD_FLAG_RDONLY) slot->pos += (int64_t)n;
     if (FS_UNLIKELY(diag != 0))
-        n = fs_read_diag_slow_(env, fd, raw_nbytes, nbytes, buf, n, fpos_before, fflags, ctx);
+        n = fs_read_diag_slow_((int)(uint32_t)ctx->gpr[3], ctx->gpr[5], nbytes,
+                               (uint32_t)ctx->gpr[4], n, fpos_before, fflags, ctx);
+    const uint32_t nread_ptr = (uint32_t)ctx->gpr[6];
     if (nread_ptr) vm_write64(nread_ptr, n);
     ctx->gpr[3] = CELL_OK;
 }
@@ -1238,7 +1240,6 @@ static void cellFsWrite(ppu_context* ctx)
     int fd          = (int)(uint32_t)ctx->gpr[3];
     uint32_t buf    = (uint32_t)ctx->gpr[4];
     uint64_t nbytes = ctx->gpr[5];
-    uint32_t nwr_ptr = (uint32_t)ctx->gpr[6];
     FsFdSlot* slot = fs_file_slot(fd);
     if (!slot) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     fs_prefault(buf, nbytes);   /* kernel READS the buffer; same reserved-page trap */
@@ -1247,9 +1248,9 @@ static void cellFsWrite(ppu_context* ctx)
         slot->flags |= FD_FLAG_DIRTY;
         fs_stat_gen_bump_();
     }
-    const FsEnvCfg* env = fs_env();
-    if (FS_UNLIKELY(env->diag & FS_DIAG_LOG_BT))
-        fs_write_cfgbt_diag_(ctx, buf, nbytes);
+    if (FS_UNLIKELY(fs_env()->diag & FS_DIAG_LOG_BT))
+        fs_write_cfgbt_diag_(ctx, (uint32_t)ctx->gpr[4], ctx->gpr[5]);
+    const uint32_t nwr_ptr = (uint32_t)ctx->gpr[6];
     if (nwr_ptr) vm_write64(nwr_ptr, n);
     ctx->gpr[3] = CELL_OK;
 }
@@ -1652,6 +1653,19 @@ static FS_NOINLINE uint8_t fs_dirent_type_stat_(int fd, const char* name, size_t
            ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
 }
 
+/* d_type and d_namlen are adjacent bytes at offset 0 of the packed ABI
+ * struct; one 16-bit store updates both without assuming host endianness. */
+static inline void fs_store_dirent_hdr(uint8_t* dst, uint8_t type, uint8_t namelen)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    uint16_t hdr = (uint16_t)(((uint16_t)type << 8) | namelen);
+#else
+    uint16_t hdr = (uint16_t)(type | ((uint16_t)namelen << 8));
+#endif
+    memcpy(dst, &hdr, sizeof hdr);
+}
+
 /* CellFsDirent: d_type(1) d_namlen(1) d_name[256]; total 0x102. */
 static void cellFsReaddir(ppu_context* ctx)
 {
@@ -1671,12 +1685,17 @@ static void cellFsReaddir(ppu_context* ctx)
     size_t nl = strlen(e->d_name);
     if (FS_UNLIKELY(need_stat))
         type = fs_dirent_type_stat_(fd, e->d_name, nl);
-    if (nl > 255) nl = 255;
     uint8_t* const vb = vm_base;
-    vb[dirent + 0] = type;
-    vb[dirent + 1] = (uint8_t)nl;
-    if (nl) memcpy(vb + dirent + 2, e->d_name, nl);
-    vb[dirent + 2 + nl] = 0;
+    if (FS_LIKELY(nl < 256)) {
+        fs_store_dirent_hdr(vb + dirent, type, (uint8_t)nl);
+        /* Source NUL is inside the 256-byte name array: copy it in the same
+         * move as the name bytes instead of a separate terminator store. */
+        memcpy(vb + dirent + 2, e->d_name, nl + 1);
+    } else {
+        fs_store_dirent_hdr(vb + dirent, type, 255);
+        memcpy(vb + dirent + 2, e->d_name, 255);
+        vb[dirent + 2 + 255] = 0;
+    }
     if (nread_ptr) vm_write64(nread_ptr, 0x102);
     ctx->gpr[3] = CELL_OK;
 }
@@ -1804,7 +1823,6 @@ static void cellFsAioRead(ppu_context* ctx)
     uint32_t aio    = (uint32_t)ctx->gpr[3];
     uint32_t id_ptr = (uint32_t)ctx->gpr[4];
     uint32_t cb_opd = (uint32_t)ctx->gpr[5];
-    const FsEnvCfg* env = fs_env();
 
     int      fd;
     uint64_t offset;
@@ -1874,7 +1892,7 @@ static void cellFsAioRead(ppu_context* ctx)
           if (ps3_hz_is_main()) { hz_add(HZ_FS_MAIN_TSC, _hzd); hz_add(HZ_FS_MAIN_N, 1); } }
         err = CELL_OK;
     }
-    if (FS_UNLIKELY(env->diag & FS_DIAG_LOG))
+    if (FS_UNLIKELY(fs_env()->diag & FS_DIAG_LOG))
         fs_aio_read_diag_(id, fd, offset, size, n);
 
     ctx->gpr[3] = CELL_OK;

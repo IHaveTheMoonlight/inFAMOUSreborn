@@ -85,6 +85,11 @@ static SceNpId s_fake_np_id = {
     { { NP_DEFAULT_USERNAME }, 0, { 0, 0, 0 } }, { 0 }, { 0 }
 };
 static SceNpOnlineName s_fake_online_name = { NP_DEFAULT_USERNAME };
+static SceNpUserInfo s_fake_user_info = {
+    { { { NP_DEFAULT_USERNAME }, 0, { 0, 0, 0 } }, { 0 }, { 0 } },
+    { NP_DEFAULT_USERNAME },
+    { { 0 } }
+};
 
 /* ---------------------------------------------------------------------------
  * Configuration
@@ -105,6 +110,9 @@ void sceNpSetFakeUsername(const char* username)
             memcpy(s_fake_np_id.handle.data, s_fake_username, n);
             memset(&s_fake_online_name, 0, sizeof(s_fake_online_name));
             memcpy(s_fake_online_name.data, s_fake_username, n);
+            memset(&s_fake_user_info, 0, sizeof(s_fake_user_info));
+            memcpy(s_fake_user_info.npId.handle.data, s_fake_username, n);
+            memcpy(s_fake_user_info.onlineName.data, s_fake_username, n);
         }
     }
 }
@@ -210,11 +218,8 @@ s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
     if (PPU_MEM_UNLIKELY(!userInfo))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
-    np_build_fake_id(&userInfo->npId);
-    memcpy(&userInfo->onlineName, &s_fake_online_name,
-           sizeof(userInfo->onlineName));
-    /* Leave avatar URL empty */
-    memset(&userInfo->avatarUrl, 0, sizeof(userInfo->avatarUrl));
+    /* Cached profile template already carries the empty avatar URL. */
+    memcpy(userInfo, &s_fake_user_info, sizeof(*userInfo));
 
     if (PPU_MEM_UNLIKELY(np_trace_on()))
         np_trace_identity("GetUserProfile", userId, s_fake_username);

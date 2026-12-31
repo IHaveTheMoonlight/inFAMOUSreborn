@@ -131,6 +131,13 @@ typedef struct {
 
 static NetCtlHandlerSlot s_handlers[CELL_NET_CTL_HANDLER_MAX];
 
+/* Zero-padded guest response templates so one 16/8-byte copy fills the field. */
+static const u8 k_netctl_mac[8] = { 0x00, 0x04, 0x1F, 0xAB, 0xCD, 0xEF, 0, 0 };
+static const char k_netctl_netmask[16] = "255.255.255.0";
+static const char k_netctl_route[16] = "192.168.1.1";
+static const char k_netctl_dns1[16] = "8.8.8.8";
+static const char k_netctl_dns2[16] = "8.8.4.4";
+
 static char* netctl_put_octet(char* p, unsigned v)
 {
     if (v >= 100u) {
@@ -297,13 +304,10 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         info->device = ps3_bswap32((u32)CELL_NET_CTL_DEVICE_WIRED);
         break;
 
-    case CELL_NET_CTL_INFO_ETHER_ADDR: {
+    case CELL_NET_CTL_INFO_ETHER_ADDR:
         /* Fake PS3-like MAC: 00:04:1F:xx:xx:xx (Sony OUI) */
-        static const u8 k_mac[6] = { 0x00, 0x04, 0x1F, 0xAB, 0xCD, 0xEF };
-        memset(&info->ether_addr, 0, sizeof(info->ether_addr));
-        memcpy(info->ether_addr.data, k_mac, sizeof(k_mac));
+        memcpy(&info->ether_addr, k_netctl_mac, sizeof(info->ether_addr));
         break;
-    }
 
     case CELL_NET_CTL_INFO_MTU:
         info->mtu = ps3_bswap32(1500u);
@@ -324,24 +328,19 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         break;
 
     case CELL_NET_CTL_INFO_NETMASK:
-        memset(info->netmask, 0, sizeof(info->netmask));
-        memcpy(info->netmask, "255.255.255.0", sizeof("255.255.255.0"));
+        memcpy(info->netmask, k_netctl_netmask, sizeof(info->netmask));
         break;
 
     case CELL_NET_CTL_INFO_DEFAULT_ROUTE:
-        memset(info->default_route, 0, sizeof(info->default_route));
-        memcpy(info->default_route, "192.168.1.1",
-               sizeof("192.168.1.1"));
+        memcpy(info->default_route, k_netctl_route, sizeof(info->default_route));
         break;
 
     case CELL_NET_CTL_INFO_PRIMARY_DNS:
-        memset(info->primary_dns, 0, sizeof(info->primary_dns));
-        memcpy(info->primary_dns, "8.8.8.8", sizeof("8.8.8.8"));
+        memcpy(info->primary_dns, k_netctl_dns1, sizeof(info->primary_dns));
         break;
 
     case CELL_NET_CTL_INFO_SECONDARY_DNS:
-        memset(info->secondary_dns, 0, sizeof(info->secondary_dns));
-        memcpy(info->secondary_dns, "8.8.4.4", sizeof("8.8.4.4"));
+        memcpy(info->secondary_dns, k_netctl_dns2, sizeof(info->secondary_dns));
         break;
 
     case CELL_NET_CTL_INFO_IP_CONFIG:

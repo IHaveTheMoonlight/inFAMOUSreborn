@@ -367,11 +367,11 @@ static void sleep_ms(int ms)
 
 /* MSG_DONTWAIT on a blocking socket. Winsock has no such flag, so both
  * platforms ask poll whether the call would block instead of passing it on. */
-static int would_block(int32_t s, int32_t flags, short ev)
+static int would_block(const net_socket_slot* slot, int32_t flags, short ev)
 {
-    if (!(flags & SYS_NET_MSG_DONTWAIT) || s_sockets[s].nonblocking) return 0;
+    if (!(flags & SYS_NET_MSG_DONTWAIT) || slot->nonblocking) return 0;
     host_pollfd p;
-    p.fd = s_sockets[s].host_fd;
+    p.fd = slot->host_fd;
     p.events = ev;
     p.revents = 0;
     return host_poll(&p, 1, 0) == 0;
@@ -531,8 +531,9 @@ static int host_recv_flags(int32_t flags)
 int32_t sys_net_bnet_send(int32_t s, const void* buf, uint32_t len, int32_t flags)
 {
     if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
-    if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
-    int n = send(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0);
+    const net_socket_slot* slot = &s_sockets[s];
+    if (would_block(slot, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+    int n = send(slot->host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0);
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
 
@@ -544,8 +545,9 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
     if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (!to) return sys_net_bnet_send(s, buf, len, flags);   /* connected socket */
     if (read_sockaddr(EA(to), &a)) return fail(SYS_NET_EINVAL);
-    if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
-    int n = sendto(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0,
+    const net_socket_slot* slot = &s_sockets[s];
+    if (would_block(slot, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+    int n = sendto(slot->host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0,
                    (struct sockaddr*)&a, sizeof(a));
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
@@ -553,8 +555,9 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
 int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
 {
     if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
-    if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
-    int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
+    const net_socket_slot* slot = &s_sockets[s];
+    if (would_block(slot, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+    int n = recv(slot->host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
 
@@ -564,10 +567,11 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
     struct sockaddr_in a;
     socklen_t alen = sizeof(a);
     if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
-    if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+    const net_socket_slot* slot = &s_sockets[s];
+    if (would_block(slot, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
 
     memset(&a, 0, sizeof(a));
-    int n = recvfrom(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len,
+    int n = recvfrom(slot->host_fd, GUEST_PTR(EA(buf), char*), (int)len,
                      host_recv_flags(flags), (struct sockaddr*)&a, &alen);
     if (n == HOST_SOCKET_ERROR) return host_fail();
     write_sockaddr(EA(from), EA(fromlen), &a);
@@ -731,13 +735,14 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
     int nh = 0, nval = 0;
 
     for (int i = 0; i < n; i++) {
-        if (PPU_MEM_UNLIKELY(!valid_socket(gfd[i]))) {
+        int32_t gfd_i = gfd[i];
+        if (PPU_MEM_UNLIKELY(!valid_socket(gfd_i))) {
             grev[i] = SYS_NET_POLLNVAL;
             nval++;
             continue;
         }
         short ev = gev[i];
-        hp[nh].fd = s_sockets[gfd[i]].host_fd;
+        hp[nh].fd = s_sockets[gfd_i].host_fd;
         hp[nh].events = (short)(((ev & SYS_NET_POLLIN) ? POLLIN : 0) |
                                 ((ev & SYS_NET_POLLOUT) ? POLLOUT : 0));
         hp[nh].revents = 0;
@@ -786,7 +791,7 @@ int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms
     }
     int r = run_poll(gfd, gev, grev, (int)nfds, timeout_ms);
     if (r < 0) return r;
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_reserved(base, nfds * 8u))) {
         for (uint32_t i = 0; i < nfds; i++)
             vm_write16(base + i * 8u + 6u, (uint16_t)grev[i]);
@@ -802,24 +807,27 @@ int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms
 
 static inline int fdset_range_reserved(uint32_t ea)
 {
-    if (spu_coh_is_reserved(ea)) return 1;
-    if (((ea & 0x7Fu) + 128u) > 0x80u)
-        return spu_coh_is_reserved(ea + 127u);
+    if (ppu_mem_coh_line_direct_(ea)) return 1;
+    if ((ea & 0x7Fu) != 0u)
+        return ppu_mem_coh_line_direct_(ea + 127u);
     return 0;
 }
 
-static void write_fdset(uint32_t ea, const uint32_t* words, int any_set)
+static void write_fdset(uint32_t ea, const uint32_t* words, uint32_t nwords,
+                        int any_set)
 {
-    if (PPU_MEM_UNLIKELY(g_ww_hi || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          fdset_range_reserved(ea))) {
-        for (uint32_t w = 0; w < 32; w++)
-            vm_write32(ea + w * 4, (any_set && words) ? words[w] : 0u);
+        for (uint32_t w = 0; w < 32; w++) {
+            uint32_t v = (w < nwords && any_set && words) ? words[w] : 0u;
+            vm_write32(ea + w * 4, v);
+        }
         return;
     }
     uint8_t* dst = vm_ptr8(ea);
     memset(dst, 0, 128);
     if (any_set && words) {
-        for (uint32_t w = 0; w < 32; w++) {
+        for (uint32_t w = 0; w < nwords; w++) {
             if (words[w]) {
                 uint32_t be = ps3_bswap32(words[w]);
                 memcpy(dst + w * 4, &be, 4);
@@ -879,19 +887,21 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
     if (n == 0) {
         sleep_ms(timeout_ms);
         /* Rewrite the sets to hold only what is ready; nothing can be. */
-        if (ex) write_fdset(ex, NULL, 0);
+        if (ex) write_fdset(ex, NULL, nwords, 0);
         if (rd && rd == wr) {
-            write_fdset(rd, NULL, 0);
+            write_fdset(rd, NULL, nwords, 0);
         } else {
-            if (rd) write_fdset(rd, NULL, 0);
-            if (wr) write_fdset(wr, NULL, 0);
+            if (rd) write_fdset(rd, NULL, nwords, 0);
+            if (wr) write_fdset(wr, NULL, nwords, 0);
         }
         return 0;
     }
     int r = run_poll(gfd, gev, grev, n, timeout_ms);
     if (r < 0) return r;
 
-    uint32_t out_rd[32] = {0}, out_wr[32] = {0};
+    uint32_t out_rd[32], out_wr[32];
+    memset(out_rd, 0, nwords * sizeof(uint32_t));
+    memset(out_wr, 0, nwords * sizeof(uint32_t));
     int any_rd = 0, any_wr = 0, count = 0;
     const short in_ready = SYS_NET_POLLIN | SYS_NET_POLLHUP | SYS_NET_POLLERR;
     for (int i = 0; i < n; i++) {
@@ -906,14 +916,14 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
     }
 
     /* Rewrite the sets to hold only what is ready; the except set never is. */
-    if (ex) write_fdset(ex, out_rd, 0);
+    if (ex) write_fdset(ex, out_rd, nwords, 0);
     if (rd && rd == wr) {
         uint32_t both[32];
-        for (uint32_t w = 0; w < 32; w++) both[w] = out_rd[w] | out_wr[w];
-        write_fdset(rd, both, any_rd | any_wr);
+        for (uint32_t w = 0; w < nwords; w++) both[w] = out_rd[w] | out_wr[w];
+        write_fdset(rd, both, nwords, any_rd | any_wr);
     } else {
-        if (rd) write_fdset(rd, out_rd, any_rd);
-        if (wr) write_fdset(wr, out_wr, any_wr);
+        if (rd) write_fdset(rd, out_rd, nwords, any_rd);
+        if (wr) write_fdset(wr, out_wr, nwords, any_wr);
     }
     return count;
 }

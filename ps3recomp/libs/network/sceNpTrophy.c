@@ -49,9 +49,9 @@
  * calls on the common single-line range. */
 static inline int trophy_range_reserved(u32 ea, u32 len)
 {
-    if (spu_coh_is_reserved(ea)) return 1;
+    if (ppu_mem_coh_line_direct_(ea)) return 1;
     if (((ea & 0x7Fu) + len) > 0x80u)
-        return spu_coh_is_reserved(ea + (len - 1u));
+        return ppu_mem_coh_line_direct_(ea + (len - 1u));
     return 0;
 }
 
@@ -139,16 +139,15 @@ static PPU_MEM_NOINLINE void trophy_trace_progress(s32 ctx, s32 pct)
 static int s_trophy_initialized = 0;
 static char s_storage_path[512] = "gamedata/trophies";
 
-/* Per-context data */
+/* Per-context data: hot bitmap/counters first, timestamps last. */
 typedef struct {
     int                      in_use;
     int                      registered;
-    SceNpCommunicationId     commId;
-    u8                       unlocked[SCE_NP_TROPHY_MAX_NUM_TROPHIES];
-    u64                      unlock_time[SCE_NP_TROPHY_MAX_NUM_TROPHIES];
-    u32                      unlocked_bits[SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32];
     u32                      unlocked_count;
     u32                      total_trophies;
+    u32                      unlocked_bits[SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32];
+    SceNpCommunicationId     commId;
+    u64                      unlock_time[SCE_NP_TROPHY_MAX_NUM_TROPHIES];
 } TrophyContext;
 
 typedef struct {
@@ -169,6 +168,11 @@ static inline int trophy_valid_handle(s32 handle)
 {
     return (u32)handle - 1u < (u32)SCE_NP_TROPHY_MAX_HANDLES &&
            s_handles[handle].in_use;
+}
+
+static inline int trophy_is_unlocked(const TrophyContext* ctx, u32 tid)
+{
+    return (ctx->unlocked_bits[tid >> 5] >> (tid & 31u)) & 1u;
 }
 
 /* ---------------------------------------------------------------------------
@@ -262,7 +266,7 @@ static PPU_MEM_NOINLINE void trophy_save(TrophyContext* ctx)
     pos = sizeof(head) - 1;
 
     for (u32 i = 0; i < ctx->total_trophies; i++) {
-        if (ctx->unlocked[i]) {
+        if (trophy_is_unlocked(ctx, i)) {
             if (pos + 64 > sizeof(outbuf)) {
                 fwrite(outbuf, 1, pos, fp);
                 pos = 0;
@@ -337,9 +341,10 @@ static PPU_MEM_NOINLINE void trophy_load(TrophyContext* ctx)
                         sscanf(ts_pos, "\"timestamp\": %llu",
                                (unsigned long long*)&ts);
                 }
-                if (!ctx->unlocked[tid]) {
-                    ctx->unlocked[tid] = 1;
-                    ctx->unlocked_bits[tid >> 5] |= (1u << (tid & 31u));
+                u32 word = tid >> 5;
+                u32 bit = 1u << (tid & 31u);
+                if (!(ctx->unlocked_bits[word] & bit)) {
+                    ctx->unlocked_bits[word] |= bit;
                     ctx->unlocked_count++;
                 }
                 ctx->unlock_time[tid] = ts;
@@ -580,7 +585,8 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
     if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
-    if (PPU_MEM_UNLIKELY(!s_contexts[context].registered))
+    const TrophyContext* ctx = &s_contexts[context];
+    if (PPU_MEM_UNLIKELY(!ctx->registered))
         return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED;
     details = GUEST_PTR(details, SceNpTrophyGameDetails*);
     data = GUEST_PTR(data, SceNpTrophyGameData*);
@@ -597,7 +603,7 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
     }
 
     if (data) {
-        data->unlockedTrophies = trophy_count_unlocked(&s_contexts[context]);
+        data->unlockedTrophies = trophy_count_unlocked(ctx);
         /* Count by grade would require per-trophy grade data;
          * return conservative estimates */
         data->unlockedPlatinum = 0;
@@ -625,11 +631,12 @@ s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
     if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
-    if (PPU_MEM_UNLIKELY(!s_contexts[context].registered))
+    const TrophyContext* ctx = &s_contexts[context];
+    if (PPU_MEM_UNLIKELY(!ctx->registered))
         return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED;
 
     if (PPU_MEM_UNLIKELY(trophyId < 0 ||
-                         (u32)trophyId >= s_contexts[context].total_trophies))
+                         (u32)trophyId >= ctx->total_trophies))
         return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
     details = GUEST_PTR(details, SceNpTrophyDetails*);
     data = GUEST_PTR(data, SceNpTrophyData*);
@@ -649,8 +656,8 @@ s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
     if (data) {
         memset(data, 0, sizeof(SceNpTrophyData));
         data->trophyId = (u32)trophyId;
-        data->unlocked = s_contexts[context].unlocked[trophyId];
-        data->timestamp = s_contexts[context].unlock_time[trophyId];
+        data->unlocked = (u8)trophy_is_unlocked(ctx, (u32)trophyId);
+        data->timestamp = ctx->unlock_time[trophyId];
     }
 
     return CELL_OK;
@@ -684,7 +691,6 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
         return SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED;
 
     /* Unlock the trophy */
-    ctx->unlocked[trophyId] = 1;
     ctx->unlocked_bits[word] |= bit;
     ctx->unlocked_count++;
     ctx->unlock_time[trophyId] = (u64)time(NULL);
@@ -727,17 +733,17 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
     u32 flags_ea = (u32)(uintptr_t)flags;
     u32 count_ea = (u32)(uintptr_t)count;
     const u32* bits = ctx->unlocked_bits;
-    if (TROPHY_LIKELY(g_ww_hi == 0u && g_resv_store_active <= 0 &&
+    if (TROPHY_LIKELY((g_ww_hi | (u32)g_resv_store_active) == 0u &&
                       !trophy_range_reserved(flags_ea, 16u) &&
-                      !spu_coh_is_reserved(count_ea))) {
+                      !ppu_mem_coh_line_direct_(count_ea))) {
         u8* dst = vm_ptr8(flags_ea);
         if (TROPHY_LIKELY((bits[0] | bits[1] | bits[2] | bits[3]) == 0u)) {
             memset(dst, 0, 16);
         } else {
-            for (u32 w = 0; w < (SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32); w++) {
-                u32 be = ps3_bswap32(bits[w]);
-                memcpy(dst + w * 4u, &be, sizeof(be));
-            }
+            u32 be[SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32];
+            for (u32 w = 0; w < (SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32); w++)
+                be[w] = ps3_bswap32(bits[w]);
+            memcpy(dst, be, sizeof(be));
         }
         u32 total_be = ps3_bswap32(ctx->total_trophies);
         memcpy(vm_ptr8(count_ea), &total_be, sizeof(total_be));

@@ -80,17 +80,23 @@ static VM_NOINLINE void vm_trace_unmap(uint32_t addr)
 VM_ALIGN64 sys_vm_map_info g_sys_vm_maps[SYS_VM_MAX];
 
 /* Bump pointer inside the sys_vm window (mappings are never reused) */
-static uint32_t s_vm_bump_ptr = SYS_VM_REGION_BASE;
-static int      s_vm_active_count = 0;
-static int      s_vm_mru = 0;
+static VM_ALIGN64 uint32_t s_vm_bump_ptr = SYS_VM_REGION_BASE;
+static int s_vm_active_count = 0;
+
+/* Direct bucket -> slot+1 lookup. Every mapping base is 32 MB aligned (the
+ * bump pointer starts aligned and advances by validated vsize multiples), so
+ * an exact-base query lands in one bucket. Own cache line away from the
+ * bump pointer. */
+#define SYS_VM_BUCKETS ((SYS_VM_REGION_END - SYS_VM_REGION_BASE) / SYS_VM_VSIZE_ALIGN)
+static VM_ALIGN64 uint8_t s_vm_lookup[SYS_VM_BUCKETS];
 
 #ifdef _WIN32
-static SRWLOCK s_vm_lock = SRWLOCK_INIT;
+static VM_ALIGN64 SRWLOCK s_vm_lock = SRWLOCK_INIT;
 static void vm_lock(void)   { AcquireSRWLockExclusive(&s_vm_lock); }
 static void vm_unlock(void) { ReleaseSRWLockExclusive(&s_vm_lock); }
 #else
 #  include <pthread.h>
-static pthread_mutex_t s_vm_lock = PTHREAD_MUTEX_INITIALIZER;
+static VM_ALIGN64 pthread_mutex_t s_vm_lock = PTHREAD_MUTEX_INITIALIZER;
 static void vm_lock(void)   { pthread_mutex_lock(&s_vm_lock); }
 static void vm_unlock(void) { pthread_mutex_unlock(&s_vm_lock); }
 #endif
@@ -106,13 +112,21 @@ static inline void write_be32(uint32_t addr, uint32_t val)
 static inline sys_vm_map_info* find_map_locked(uint32_t addr)
 {
     if (VM_UNLIKELY(s_vm_active_count == 0)) return NULL;
-    sys_vm_map_info* mru = &g_sys_vm_maps[s_vm_mru];
-    if (VM_LIKELY(mru->active == 1 && mru->addr == addr)) return mru;
-    for (int i = 0; i < SYS_VM_MAX; i++) {
-        if (g_sys_vm_maps[i].active == 1 && g_sys_vm_maps[i].addr == addr) {
-            s_vm_mru = i;
-            return &g_sys_vm_maps[i];
+    uint32_t off = addr - SYS_VM_REGION_BASE;
+    if (VM_LIKELY((off & (SYS_VM_VSIZE_ALIGN - 1u)) == 0)) {
+        uint32_t b = off / SYS_VM_VSIZE_ALIGN;
+        if (VM_LIKELY(b < SYS_VM_BUCKETS)) {
+            uint8_t v = s_vm_lookup[b];
+            if (VM_LIKELY(v != 0)) {
+                sys_vm_map_info* m = &g_sys_vm_maps[v - 1];
+                if (VM_LIKELY(m->active == 1 && m->addr == addr)) return m;
+            }
         }
+    }
+    /* Fallback keeps directly-populated table entries visible. */
+    for (int i = 0; i < SYS_VM_MAX; i++) {
+        if (g_sys_vm_maps[i].active == 1 && g_sys_vm_maps[i].addr == addr)
+            return &g_sys_vm_maps[i];
     }
     return NULL;
 }
@@ -177,8 +191,8 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
 
     vm_lock();
     m->active = 1;   /* publish: fields are already populated */
+    s_vm_lookup[(base - SYS_VM_REGION_BASE) / SYS_VM_VSIZE_ALIGN] = (uint8_t)(slot + 1);
     s_vm_active_count++;
-    s_vm_mru = slot;
     vm_unlock();
 
     if (addr_out != 0)
@@ -208,6 +222,15 @@ int64_t sys_vm_unmap(ppu_context* ctx)
     /* Keep the pages committed: stale guest pointers into the region then
      * read zeros/old data instead of faulting the whole process. The window
      * is bump-allocated, so the range is never handed out again. */
+    {
+        uint32_t off = m->addr - SYS_VM_REGION_BASE;
+        if ((off & (SYS_VM_VSIZE_ALIGN - 1u)) == 0) {
+            uint32_t b = off / SYS_VM_VSIZE_ALIGN;
+            int slot = (int)(m - g_sys_vm_maps);
+            if (b < SYS_VM_BUCKETS && s_vm_lookup[b] == (uint8_t)(slot + 1))
+                s_vm_lookup[b] = 0;
+        }
+    }
     m->active = 0;
     s_vm_active_count--;
     vm_unlock();
@@ -282,9 +305,9 @@ void sys_vm_init(lv2_syscall_table* tbl)
 {
     vm_lock();
     memset(g_sys_vm_maps, 0, sizeof(g_sys_vm_maps));
+    memset(s_vm_lookup, 0, sizeof(s_vm_lookup));
     s_vm_bump_ptr = SYS_VM_REGION_BASE;
     s_vm_active_count = 0;
-    s_vm_mru = 0;
     vm_unlock();
 
     lv2_syscall_register(tbl, SYS_VM_MEMORY_MAP,           sys_vm_memory_map);

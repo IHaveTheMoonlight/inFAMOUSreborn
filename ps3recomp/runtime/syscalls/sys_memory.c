@@ -10,6 +10,7 @@
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
+#  define MEM_ALIGN64 __declspec(align(64))
 #  define MEM_NOINLINE __declspec(noinline)
 #  define MEM_LIKELY(x)   (x)
 #  define MEM_UNLIKELY(x) (x)
@@ -31,6 +32,7 @@ static __forceinline void mem_store_rel_u32(volatile uint32_t* p, uint32_t v) {
 #  define MEM_FENCE_ACQ()         do { _ReadWriteBarrier(); MemoryBarrier(); } while (0)
 #  define MEM_FENCE_REL()         do { _ReadWriteBarrier(); MemoryBarrier(); } while (0)
 #else
+#  define MEM_ALIGN64 __attribute__((aligned(64)))
 #  define MEM_NOINLINE __attribute__((noinline))
 #  define MEM_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define MEM_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -90,13 +92,13 @@ static MEM_NOINLINE void mem_trace_mmapper_alloc(uint32_t size, uint32_t addr)
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
-sys_mem_alloc_info       g_sys_mem_allocs[SYS_MEMORY_ALLOC_MAX];
-sys_mem_container_info   g_sys_mem_containers[SYS_MEMORY_CONTAINER_MAX];
-sys_mmapper_shared_info  g_sys_mmapper_shared[SYS_MMAPPER_SHARED_MAX];
+MEM_ALIGN64 sys_mem_alloc_info       g_sys_mem_allocs[SYS_MEMORY_ALLOC_MAX];
+MEM_ALIGN64 sys_mem_container_info   g_sys_mem_containers[SYS_MEMORY_CONTAINER_MAX];
+MEM_ALIGN64 sys_mmapper_shared_info  g_sys_mmapper_shared[SYS_MMAPPER_SHARED_MAX];
 
 /* Bump allocator for main memory pool.
  * Starts after a reasonable offset to avoid the low addresses used by ELF. */
-uint32_t g_sys_mem_bump_ptr = 0;
+MEM_ALIGN64 uint32_t g_sys_mem_bump_ptr = 0;
 
 /* Total user memory size (default 213 MB, after kernel reservation) */
 #define SYS_MEM_USER_TOTAL  (213 * 1024 * 1024)
@@ -108,7 +110,7 @@ uint32_t g_sys_mem_bump_ptr = 0;
 #define SYS_MEM_ALLOC_BASE  0x40000000u
 #define SYS_MEM_ALLOC_END   0x50000000u
 
-static uint32_t s_total_allocated = 0;
+static MEM_ALIGN64 uint32_t s_total_allocated = 0;
 
 /* O(1) allocation lookup hash map + high-water mark + MRU slot cache.
  * Protected by bump_lock() so free/get_page_attribute/allocate are TSan-clean. */
@@ -123,7 +125,7 @@ typedef struct mem_hash_entry {
     uint32_t addr;
     uint32_t slot_plus1;  /* 0 = empty, 0xFFFFFFFF = tombstone, else 1..MAX */
 } mem_hash_entry;
-static mem_hash_entry s_alloc_hash[MEM_HASH_SIZE];
+static MEM_ALIGN64 mem_hash_entry s_alloc_hash[MEM_HASH_SIZE];
 static int s_alloc_hwm = 0;
 static int s_alloc_hint = 0;
 static int s_last_alloc_slot = -1;
@@ -138,7 +140,9 @@ typedef struct mem_mru_snapshot {
     uint32_t size;
     uint32_t page_size;
 } mem_mru_snapshot;
-static mem_mru_snapshot s_mru_snap;
+/* Read lock-free by page-attribute queries: keep it off the allocator's
+ * control-variable cache line. */
+static MEM_ALIGN64 mem_mru_snapshot s_mru_snap;
 
 static inline void mem_mru_publish(uint32_t addr, uint32_t size, uint32_t page_size)
 {
@@ -186,22 +190,31 @@ static inline uint32_t mem_hash_addr(uint32_t addr)
     return addr & MEM_HASH_MASK;
 }
 
+/* Entries are 8 bytes; fetch both fields in one 64-bit load instead of
+ * re-reading the slot word on the probe path. */
+static inline mem_hash_entry mem_hash_get(uint32_t pos)
+{
+    mem_hash_entry e;
+    memcpy(&e, &s_alloc_hash[pos], sizeof(e));
+    return e;
+}
+
 static void mem_hash_insert(uint32_t addr, int slot)
 {
     uint32_t h = mem_hash_addr(addr);
     int first_tomb = -1;
     for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
         uint32_t s = (h + i) & MEM_HASH_MASK;
-        uint32_t cur = s_alloc_hash[s].slot_plus1;
-        if (cur == 0) {
+        mem_hash_entry e = mem_hash_get(s);
+        if (e.slot_plus1 == 0) {
             uint32_t dst = (first_tomb >= 0) ? (uint32_t)first_tomb : s;
             s_alloc_hash[dst].addr = addr;
             s_alloc_hash[dst].slot_plus1 = (uint32_t)(slot + 1);
             return;
         }
-        if (cur == 0xFFFFFFFFu) {
+        if (e.slot_plus1 == 0xFFFFFFFFu) {
             if (first_tomb < 0) first_tomb = (int)s;
-        } else if (s_alloc_hash[s].addr == addr) {
+        } else if (e.addr == addr) {
             s_alloc_hash[s].slot_plus1 = (uint32_t)(slot + 1);
             return;
         }
@@ -217,11 +230,11 @@ static int mem_hash_find_pos(uint32_t addr, uint32_t* out_pos)
     uint32_t h = mem_hash_addr(addr);
     for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
         uint32_t s = (h + i) & MEM_HASH_MASK;
-        uint32_t cur = s_alloc_hash[s].slot_plus1;
-        if (cur == 0) return -1;
-        if (cur != 0xFFFFFFFFu && s_alloc_hash[s].addr == addr) {
+        mem_hash_entry e = mem_hash_get(s);
+        if (e.slot_plus1 == 0) return -1;
+        if (e.slot_plus1 != 0xFFFFFFFFu && e.addr == addr) {
             if (out_pos) *out_pos = s;
-            return (int)(cur - 1);
+            return (int)(e.slot_plus1 - 1);
         }
     }
     return -1;
@@ -241,12 +254,12 @@ static void mem_hash_remove(uint32_t addr, int slot)
 
 /* Guest threads are real host threads; serialize the bump allocator. */
 #ifdef _WIN32
-static SRWLOCK s_bump_lock = SRWLOCK_INIT;
+static MEM_ALIGN64 SRWLOCK s_bump_lock = SRWLOCK_INIT;
 static void bump_lock(void)   { AcquireSRWLockExclusive(&s_bump_lock); }
 static void bump_unlock(void) { ReleaseSRWLockExclusive(&s_bump_lock); }
 #else
 #include <pthread.h>
-static pthread_mutex_t s_bump_mtx = PTHREAD_MUTEX_INITIALIZER;
+static MEM_ALIGN64 pthread_mutex_t s_bump_mtx = PTHREAD_MUTEX_INITIALIZER;
 static void bump_lock(void)   { pthread_mutex_lock(&s_bump_mtx); }
 static void bump_unlock(void) { pthread_mutex_unlock(&s_bump_mtx); }
 #endif
@@ -282,7 +295,8 @@ int64_t sys_memory_allocate(ppu_context* ctx)
     uint32_t flags     = LV2_ARG_U32(ctx, 1);
     uint32_t addr_out  = LV2_ARG_PTR(ctx, 2);
 
-    if (MEM_UNLIKELY(mem_log_verbose()))
+    const int verbose = MEM_UNLIKELY(mem_log_verbose());
+    if (verbose)
         mem_trace_alloc(size, flags);
 
     /* Determine alignment based on page size flags */
@@ -354,7 +368,7 @@ int64_t sys_memory_allocate(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
 
-    if (MEM_UNLIKELY(mem_log_verbose()))
+    if (verbose)
         mem_trace_alloc_done(alloc_addr);
 
     if (addr_out != 0) {
@@ -376,13 +390,16 @@ int64_t sys_memory_free(ppu_context* ctx)
     bump_lock();
     uint32_t hash_pos = 0;
     int slot = mem_hash_find_pos(addr, &hash_pos);
-    if (slot >= 0 && g_sys_mem_allocs[slot].active && g_sys_mem_allocs[slot].addr == addr) {
-        s_alloc_hash[hash_pos].slot_plus1 = 0xFFFFFFFFu;
-        if (s_last_alloc_slot == slot) mem_set_mru_locked(-1);
-        MEM_FSUB_RLX_U32(&s_total_allocated, g_sys_mem_allocs[slot].size);
-        g_sys_mem_allocs[slot].active = 0;
-        bump_unlock();
-        return CELL_OK;
+    if (slot >= 0) {
+        sys_mem_alloc_info* m = &g_sys_mem_allocs[slot];
+        if (m->active && m->addr == addr) {
+            s_alloc_hash[hash_pos].slot_plus1 = 0xFFFFFFFFu;
+            if (s_last_alloc_slot == slot) mem_set_mru_locked(-1);
+            MEM_FSUB_RLX_U32(&s_total_allocated, m->size);
+            m->active = 0;
+            bump_unlock();
+            return CELL_OK;
+        }
     }
     /* Fallback scan in case an allocation was inserted directly into g_sys_mem_allocs */
     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {

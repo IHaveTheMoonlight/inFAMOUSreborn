@@ -65,6 +65,11 @@ static inline int game_log_verbose(void)
     return v;
 }
 
+static inline void game_copy_bytes(char* dst, const char* src, size_t n)
+{
+    for (size_t i = 0; i < n; i++) dst[i] = src[i];
+}
+
 static inline size_t game_copy_path(char* dst, size_t cap,
                                     const char* p0, size_t l0,
                                     const char* p1, size_t l1,
@@ -74,11 +79,11 @@ static inline size_t game_copy_path(char* dst, size_t cap,
     size_t pos = 0;
     size_t rem = cap - 1;
     if (l0 > rem) l0 = rem;
-    if (l0) { memcpy(dst + pos, p0, l0); pos += l0; rem -= l0; }
+    if (l0) { game_copy_bytes(dst + pos, p0, l0); pos += l0; rem -= l0; }
     if (l1 > rem) l1 = rem;
-    if (l1) { memcpy(dst + pos, p1, l1); pos += l1; rem -= l1; }
+    if (l1) { game_copy_bytes(dst + pos, p1, l1); pos += l1; rem -= l1; }
     if (l2 > rem) l2 = rem;
-    if (l2) { memcpy(dst + pos, p2, l2); pos += l2; }
+    if (l2) { game_copy_bytes(dst + pos, p2, l2); pos += l2; }
     dst[pos] = '\0';
     return pos;
 }
@@ -86,8 +91,12 @@ static inline size_t game_copy_path(char* dst, size_t cap,
 static inline size_t game_copy_str(char* dst, size_t cap, const char* src)
 {
     if (!cap) return 0;
-    size_t n = strnlen(src, cap - 1);
-    memcpy(dst, src, n);
+    const size_t max = cap - 1;
+    size_t n = 0;
+    while (n < max && src[n]) {
+        dst[n] = src[n];
+        n++;
+    }
     dst[n] = '\0';
     return n;
 }
@@ -97,6 +106,19 @@ static inline size_t game_copy_str(char* dst, size_t cap, const char* src)
  * path.  The slow path still routes each field through vm_write32_slow_ so
  * watch, SPU lock-line and reservation semantics match three vm_write32
  * calls exactly. */
+static inline int game_guest_store_needs_slow(uint32_t ea)
+{
+    return (g_ww_hi | (u32)g_resv_store_active) != 0u ||
+           ppu_mem_coh_maybe_(ea);
+}
+
+static inline void game_guest_store32_fast(uint32_t ea, u32 val)
+{
+    uint8_t* const base = vm_base;
+    const u32 raw = ps3_bswap32(val);
+    memcpy(base + ea, &raw, 4);
+}
+
 static inline void game_write_size_ea(uint32_t ea, u32 free_kb)
 {
     const u32 notcalc = (u32)CELL_GAME_SIZEKB_NOTCALC;
@@ -108,12 +130,13 @@ static inline void game_write_size_ea(uint32_t ea, u32 free_kb)
         vm_write32_slow_(ea + 8u, 0u);
         return;
     }
+    uint8_t* const base = vm_base;
     const u32 w0 = ps3_bswap32(free_kb);
     const u32 w1 = ps3_bswap32(notcalc);
     const u32 w2 = 0u;
-    memcpy(vm_base + ea + 0u, &w0, 4);
-    memcpy(vm_base + ea + 4u, &w1, 4);
-    memcpy(vm_base + ea + 8u, &w2, 4);
+    memcpy(base + ea + 0u, &w0, 4);
+    memcpy(base + ea + 4u, &w1, 4);
+    memcpy(base + ea + 8u, &w2, 4);
 }
 
 #ifdef _WIN32
@@ -602,39 +625,58 @@ static GAME_NOINLINE void content_permit_make_host_dirs(size_t clen)
     }
 }
 
-s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
+/* Non-disc permit: ensure host directories and write the game-data guest
+ * paths.  Out-of-line so the disc permit path (two fixed strings, no syscalls)
+ * stays a leaf with no frame. */
+static GAME_NOINLINE s32 content_permit_nondisc(uint32_t cip_ea, uint32_t usr_ea,
+                                                 size_t clen)
 {
-    if (GAME_UNLIKELY(game_log_verbose()))
-        game_log_content_permit(s_check_is_disc);
+    content_permit_make_host_dirs(clen);
+    if (cip_ea) {
+        game_copy_path((char*)(vm_base + cip_ea), CELL_GAME_PATH_MAX,
+                       "/dev_hdd0/game/", 15, s_check_dir, clen, NULL, 0);
+    }
+    if (usr_ea) {
+        game_copy_path((char*)(vm_base + usr_ea), CELL_GAME_PATH_MAX,
+                       "/dev_hdd0/game/", 15, s_check_dir, clen, "/USRDIR", 7);
+    }
+    return CELL_OK;
+}
 
-    size_t clen = s_check_dir_len;
-    if (!s_check_is_disc)
-        content_permit_make_host_dirs(clen);
-
+static inline void content_permit_write_disc(uint32_t cip_ea, uint32_t usr_ea)
+{
     /* Both paths are GUEST addresses; write directly through vm_base.
      * The paths must match the content the current session checked: the disc
      * for BootCheck/DataCheck(DISC), the game-data dir otherwise. */
-    uint32_t cip_ea = (uint32_t)(uintptr_t)contentInfoPath;
-    uint32_t usr_ea = (uint32_t)(uintptr_t)usrdirPath;
     if (cip_ea) {
-        if (s_check_is_disc) {
-            static const char k_disc_cip[] = "/dev_bdvd/PS3_GAME";
-            memcpy(vm_base + cip_ea, k_disc_cip, sizeof(k_disc_cip));
-        } else {
-            game_copy_path((char*)(vm_base + cip_ea), CELL_GAME_PATH_MAX,
-                           "/dev_hdd0/game/", 15, s_check_dir, clen, NULL, 0);
-        }
+        static const char k_disc_cip[] = "/dev_bdvd/PS3_GAME";
+        memcpy(vm_base + cip_ea, k_disc_cip, sizeof(k_disc_cip));
     }
     if (usr_ea) {
-        if (s_check_is_disc) {
-            static const char k_disc_usr[] = "/dev_bdvd/PS3_GAME/USRDIR";
-            memcpy(vm_base + usr_ea, k_disc_usr, sizeof(k_disc_usr));
-        } else {
-            game_copy_path((char*)(vm_base + usr_ea), CELL_GAME_PATH_MAX,
-                           "/dev_hdd0/game/", 15, s_check_dir, clen, "/USRDIR", 7);
-        }
+        static const char k_disc_usr[] = "/dev_bdvd/PS3_GAME/USRDIR";
+        memcpy(vm_base + usr_ea, k_disc_usr, sizeof(k_disc_usr));
     }
+}
 
+static GAME_COLD s32 content_permit_slow(uint32_t cip_ea, uint32_t usr_ea)
+{
+    if (game_log_verbose())
+        game_log_content_permit(s_check_is_disc);
+    if (s_check_is_disc) {
+        content_permit_write_disc(cip_ea, usr_ea);
+        return CELL_OK;
+    }
+    return content_permit_nondisc(cip_ea, usr_ea, s_check_dir_len);
+}
+
+s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
+{
+    uint32_t cip_ea = (uint32_t)(uintptr_t)contentInfoPath;
+    uint32_t usr_ea = (uint32_t)(uintptr_t)usrdirPath;
+    if (GAME_UNLIKELY(GAME_LOAD_RLX32(&s_game_verbose) != 0 ||
+                      !s_check_is_disc))
+        return content_permit_slow(cip_ea, usr_ea);
+    content_permit_write_disc(cip_ea, usr_ea);
     return CELL_OK;
 }
 
@@ -647,6 +689,8 @@ static GAME_COLD void game_log_data_check(u32 type, const char* dir)
  * disc DataCheck returns without allocating a path scratch buffer. */
 static GAME_NOINLINE s32 datacheck_nondisc(uint32_t size_ea, size_t dlen)
 {
+    if (size_ea)
+        game_write_size_ea(size_ea, (u32)content_free_kb());
     const char* root = content_root();
     char path[CELL_GAME_PATH_MAX];
     game_copy_path(path, sizeof(path), root, s_content_path_len, "/", 1, s_check_dir, dlen);
@@ -663,14 +707,10 @@ static GAME_NOINLINE s32 datacheck_nondisc(uint32_t size_ea, size_t dlen)
     return CELL_GAME_RET_NONE;
 }
 
-s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
+static GAME_NOINLINE s32 datacheck_slow(u32 type, const char* check_dir,
+                                        uint32_t size_ea)
 {
-    /* dirName is a GUEST address -- translate BEFORE any use. The old code
-     * printf'd the raw EA as a host char* and crashed (LBP: read fault at
-     * 0x94AEA0 = the guest EA of its dir string). */
-    uint32_t dir_ea = (uint32_t)(uintptr_t)dirName;   /* guest addr */
-    const char* check_dir = dir_ea ? (const char*)(vm_base + dir_ea) : s_title_id;
-    if (GAME_UNLIKELY(game_log_verbose()))
+    if (game_log_verbose())
         game_log_data_check(type, check_dir);
 
     /* Open a check session for this content; the next ContentPermit reports
@@ -678,19 +718,33 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
     const int is_disc = (type == CELL_GAME_GAMETYPE_DISC);
     s_check_is_disc = is_disc;
     s_check_dir_len = game_copy_str(s_check_dir, sizeof(s_check_dir), check_dir);
-    const size_t dlen = s_check_dir_len;
-
-    uint32_t size_ea = (uint32_t)(uintptr_t)size;
-    if (size_ea)
-        game_write_size_ea(size_ea, (u32)content_free_kb());
 
     /* Disc-content check (type 1 = CELL_GAME_GAMETYPE_DISC): the disc is
      * inherently present (mounted via the VFS root); a NOTFOUND here makes
      * disc titles bail out of boot. */
-    if (is_disc)
+    if (is_disc) {
+        if (size_ea)
+            game_write_size_ea(size_ea, (u32)content_free_kb());
         return CELL_OK;
+    }
+    return datacheck_nondisc(size_ea, s_check_dir_len);
+}
 
-    return datacheck_nondisc(size_ea, dlen);
+s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
+{
+    /* dirName is a GUEST address -- translate BEFORE any use. The old code
+     * printf'd the raw EA as a host char* and crashed (LBP: read fault at
+     * 0x94AEA0 = the guest EA of its dir string). */
+    uint32_t dir_ea = (uint32_t)(uintptr_t)dirName;   /* guest addr */
+    const char* check_dir = dir_ea ? (const char*)(vm_base + dir_ea) : s_title_id;
+    uint32_t size_ea = (uint32_t)(uintptr_t)size;
+    if (GAME_UNLIKELY(GAME_LOAD_RLX32(&s_game_verbose) != 0 ||
+                      type != CELL_GAME_GAMETYPE_DISC || size_ea != 0))
+        return datacheck_slow(type, check_dir, size_ea);
+
+    s_check_is_disc = 1;
+    s_check_dir_len = game_copy_str(s_check_dir, sizeof(s_check_dir), check_dir);
+    return CELL_OK;
 }
 
 /* cellGameDataCheckCreate2 (NID 0xC9645C41) -- check/prepare game data, invoking the
@@ -901,30 +955,48 @@ static GAME_COLD void game_log_unknown_param_int(s32 id)
     printf("[cellGame] WARNING: unknown param int id %d\n", id);
 }
 
-s32 cellGameGetParamInt(s32 id, s32* value)
+static inline int game_param_int_known(s32 id)
 {
-    if (GAME_UNLIKELY(game_log_verbose()))
-        game_log_get_param_int(id);
-
-    /* `value` is a GUEST address; write big-endian via vm_write32. */
-    uint32_t value_ea = (uint32_t)(uintptr_t)value;
-    if (GAME_UNLIKELY(!value_ea))
-        return CELL_GAME_ERROR_PARAM;
-
-    uint32_t v = 0;
     switch (id) {
     case CELL_GAME_PARAMID_PARENTAL_LEVEL:
     case CELL_GAME_PARAMID_RESOLUTION:
     case CELL_GAME_PARAMID_SOUND_FORMAT:
-        v = 0;
-        break;
+        return 1;
     default:
-        game_log_unknown_param_int(id);
-        v = 0;
-        break;
+        return 0;
     }
-    vm_write32(value_ea, v);
+}
 
+static GAME_NOINLINE s32 get_param_int_slow(s32 id, uint32_t value_ea)
+{
+    if (game_log_verbose())
+        game_log_get_param_int(id);
+
+    /* `value` is a GUEST address; write big-endian via vm_write32. */
+    if (!value_ea)
+        return CELL_GAME_ERROR_PARAM;
+
+    if (!game_param_int_known(id)) {
+        game_log_unknown_param_int(id);
+        vm_write32(value_ea, 0);
+        return CELL_OK;
+    }
+    if (game_guest_store_needs_slow(value_ea))
+        vm_write32_slow_(value_ea, 0);
+    else
+        game_guest_store32_fast(value_ea, 0);
+    return CELL_OK;
+}
+
+s32 cellGameGetParamInt(s32 id, s32* value)
+{
+    uint32_t value_ea = (uint32_t)(uintptr_t)value;
+    if (GAME_UNLIKELY(GAME_LOAD_RLX32(&s_game_verbose) != 0 ||
+                      !value_ea || !game_param_int_known(id) ||
+                      game_guest_store_needs_slow(value_ea)))
+        return get_param_int_slow(id, value_ea);
+
+    game_guest_store32_fast(value_ea, 0);
     return CELL_OK;
 }
 
@@ -938,36 +1010,52 @@ static GAME_COLD void game_log_unknown_param_string(s32 id)
     printf("[cellGame] WARNING: unknown param string id %d\n", id);
 }
 
-s32 cellGameGetParamString(s32 id, char* buf, u32 bufsize)
+static inline const char* game_param_string_src(s32 id)
 {
-    if (GAME_UNLIKELY(game_log_verbose()))
+    if (id >= CELL_GAME_PARAMID_TITLE && id <= CELL_GAME_PARAMID_TITLE_TURKISH) {
+        /* Localized TITLE_## fields are not tracked separately yet. */
+        return s_title;
+    }
+    switch (id) {
+    case CELL_GAME_PARAMID_TITLE_ID:       return s_title_id;
+    case CELL_GAME_PARAMID_VERSION:        return s_version;
+    case CELL_GAME_PARAMID_PS3_SYSTEM_VER: return s_system_ver;
+    case CELL_GAME_PARAMID_APP_VER:        return s_app_ver;
+    default:                               return NULL;
+    }
+}
+
+static GAME_NOINLINE s32 get_param_string_slow(s32 id, uint32_t buf_ea, u32 bufsize)
+{
+    if (game_log_verbose())
         game_log_get_param_string(id, bufsize);
 
     /* `buf` is a GUEST address (raw r4); translate through vm_base. Strings are
      * byte data, so no byte-swap -- just write into the guest buffer. A raw
      * strncpy(buf, ...) faulted on the guest stack address. */
-    uint32_t buf_ea = (uint32_t)(uintptr_t)buf;
-    if (GAME_UNLIKELY(!buf_ea || bufsize == 0))
+    if (!buf_ea || bufsize == 0)
         return CELL_GAME_ERROR_PARAM;
     char* hbuf = (char*)(vm_base + buf_ea);
 
-    const char* src;
-    if (id >= CELL_GAME_PARAMID_TITLE && id <= CELL_GAME_PARAMID_TITLE_TURKISH) {
-        /* Localized TITLE_## fields are not tracked separately yet. */
-        src = s_title;
-    } else {
-        switch (id) {
-        case CELL_GAME_PARAMID_TITLE_ID:       src = s_title_id;   break;
-        case CELL_GAME_PARAMID_VERSION:        src = s_version;    break;
-        case CELL_GAME_PARAMID_PS3_SYSTEM_VER: src = s_system_ver; break;
-        case CELL_GAME_PARAMID_APP_VER:        src = s_app_ver;    break;
-        default:
-            game_log_unknown_param_string(id);
-            src = "";
-            break;
-        }
+    const char* src = game_param_string_src(id);
+    if (!src) {
+        game_log_unknown_param_string(id);
+        hbuf[0] = '\0';
+        return CELL_OK;
     }
     game_copy_str(hbuf, (size_t)bufsize, src);
+    return CELL_OK;
+}
+
+s32 cellGameGetParamString(s32 id, char* buf, u32 bufsize)
+{
+    uint32_t buf_ea = (uint32_t)(uintptr_t)buf;
+    const char* src = game_param_string_src(id);
+    if (GAME_UNLIKELY(GAME_LOAD_RLX32(&s_game_verbose) != 0 ||
+                      !buf_ea || bufsize == 0 || !src))
+        return get_param_string_slow(id, buf_ea, bufsize);
+
+    game_copy_str((char*)(vm_base + buf_ea), (size_t)bufsize, src);
     return CELL_OK;
 }
 

@@ -131,23 +131,29 @@ static INTR_COLD void intr_log_thread_disestablish(sys_interrupt_thread_handle_t
 }
 
 /* Guest 32-bit store with a tail-called slow path.  Matches vm_write32's
- * gate condition and delegates the rare slow path to the same helper, but
- * returns the API status directly so callers need no stack frame or spill
- * around the cold call. */
-static INTR_NOINLINE s32 intr_store_guest32_slow(uint32_t ea, u32 val)
+ * gate condition and delegates the rare slow path to the same helper.  The
+ * gate check stays in the caller with a direct cold return so both GCC and
+ * Clang keep the common path a leaf with no prologue spill. */
+static INTR_COLD s32 intr_store_guest32_slow(uint32_t ea, u32 val)
 {
     vm_write32_slow_(ea, val);
-    return CELL_OK;
+    /* Keep the constant status opaque so both compilers tail-call this cold
+     * helper instead of merging its return with the fast path's epilogue
+     * (which would force a stack-alignment frame onto every fast call). */
+    volatile s32 ok = CELL_OK;
+    return ok;
 }
 
-static inline s32 intr_store_guest32(uint32_t ea, u32 val)
+static inline int intr_store_guest32_needs_slow(uint32_t ea)
 {
-    if (INTR_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                      ppu_mem_coh_maybe_(ea)))
-        return intr_store_guest32_slow(ea, val);
+    return (g_ww_hi | (u32)g_resv_store_active) != 0u ||
+           ppu_mem_coh_maybe_(ea);
+}
+
+static inline void intr_store_guest32_fast(uint32_t ea, u32 val)
+{
     const u32 raw = ps3_bswap32(val);
     memcpy(vm_base + ea, &raw, 4);
-    return CELL_OK;
 }
 
 /* Tags */
@@ -166,7 +172,12 @@ static inline s32 intr_tag_create_impl(sys_interrupt_tag_t* tag, u32 classId)
         u32 prev;
         if (INTR_LIKELY(intr_cas32(&s_tag_inuse, mask, mask | bit, &prev))) {
             s_tags[i].classId = classId;
-            return intr_store_guest32((u32)(uintptr_t)tag, (u32)i);
+            const uint32_t ea = (u32)(uintptr_t)tag;
+            if (INTR_LIKELY(!intr_store_guest32_needs_slow(ea))) {
+                intr_store_guest32_fast(ea, (u32)i);
+                return CELL_OK;
+            }
+            return intr_store_guest32_slow(ea, (u32)i);
         }
         mask = prev;
     }
@@ -237,7 +248,12 @@ static inline s32 intr_thread_establish_impl(sys_interrupt_thread_handle_t* hand
             s_threads[i].tag = tag;
             s_threads[i].intrthread = intrthread;
             s_threads[i].arg = arg;
-            return intr_store_guest32((u32)(uintptr_t)handle, (u32)i);
+            const uint32_t ea = (u32)(uintptr_t)handle;
+            if (INTR_LIKELY(!intr_store_guest32_needs_slow(ea))) {
+                intr_store_guest32_fast(ea, (u32)i);
+                return CELL_OK;
+            }
+            return intr_store_guest32_slow(ea, (u32)i);
         }
         mask = prev;
     }

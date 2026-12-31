@@ -87,8 +87,12 @@ static inline const char* guest_cstr(const void* p)
 static inline void dialog_copy_str(char* dst, size_t cap, const char* src)
 {
     if (!cap) return;
-    size_t n = strnlen(src, cap - 1);
-    memcpy(dst, src, n);
+    const size_t max = cap - 1;
+    size_t n = 0;
+    while (n < max && src[n]) {
+        dst[n] = src[n];
+        n++;
+    }
     dst[n] = '\0';
 }
 

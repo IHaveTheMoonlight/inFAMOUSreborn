@@ -132,12 +132,13 @@ static SYSMOD_COLD int sysmodule_verbose_init(void)
     return v;
 }
 
-static inline int sysmodule_log_verbose(void)
+/* Resolve the cached switch value passed by the fast-path caller so the cold
+ * wrappers need no second atomic load on the logging-enabled path. */
+static SYSMOD_COLD int sysmodule_verbose_resolve(u32 raw)
 {
-    u32 v = sysmodule_load_rlx32(&s_sysmodule_verbose);
-    if (SYSMOD_UNLIKELY(v == 0xFFFFFFFFu))
-        v = (u32)sysmodule_verbose_init();
-    return (int)v;
+    if (raw == 0xFFFFFFFFu)
+        return sysmodule_verbose_init();
+    return (int)raw;
 }
 
 static SYSMOD_COLD void sysmodule_log_load(u16 id)
@@ -208,46 +209,49 @@ static inline s32 sysmodule_is_loaded_impl(u16 id)
 /* Verbose logging is off in normal runs.  Keep init/logging in cold
  * tail-called wrappers so the cached-verbose==0 path stays a leaf with no
  * prologue spills. */
-static SYSMOD_COLD s32 sysmodule_load_slow(u16 id)
+static SYSMOD_COLD s32 sysmodule_load_slow(u16 id, u32 raw_verbose)
 {
-    if (sysmodule_log_verbose())
+    if (sysmodule_verbose_resolve(raw_verbose))
         sysmodule_log_load(id);
     return sysmodule_load_impl(id);
 }
 
-static SYSMOD_COLD s32 sysmodule_unload_slow(u16 id)
+static SYSMOD_COLD s32 sysmodule_unload_slow(u16 id, u32 raw_verbose)
 {
-    if (sysmodule_log_verbose())
+    if (sysmodule_verbose_resolve(raw_verbose))
         sysmodule_log_unload(id);
     return sysmodule_unload_impl(id);
 }
 
-static SYSMOD_COLD s32 sysmodule_is_loaded_slow(u16 id)
+static SYSMOD_COLD s32 sysmodule_is_loaded_slow(u16 id, u32 raw_verbose)
 {
-    if (sysmodule_log_verbose())
+    if (sysmodule_verbose_resolve(raw_verbose))
         sysmodule_log_is_loaded(id);
     return sysmodule_is_loaded_impl(id);
 }
 
 s32 cellSysmoduleLoadModule(u16 id)
 {
-    if (SYSMOD_UNLIKELY(sysmodule_load_rlx32(&s_sysmodule_verbose) != 0))
-        return sysmodule_load_slow(id);
+    const u32 verbose = sysmodule_load_rlx32(&s_sysmodule_verbose);
+    if (SYSMOD_UNLIKELY(verbose != 0))
+        return sysmodule_load_slow(id, verbose);
     return sysmodule_load_impl(id);
 }
 
 /* NID: 0x112A5EE9 */
 s32 cellSysmoduleUnloadModule(u16 id)
 {
-    if (SYSMOD_UNLIKELY(sysmodule_load_rlx32(&s_sysmodule_verbose) != 0))
-        return sysmodule_unload_slow(id);
+    const u32 verbose = sysmodule_load_rlx32(&s_sysmodule_verbose);
+    if (SYSMOD_UNLIKELY(verbose != 0))
+        return sysmodule_unload_slow(id, verbose);
     return sysmodule_unload_impl(id);
 }
 
 /* NID: 0x5A59E258 */
 s32 cellSysmoduleIsLoaded(u16 id)
 {
-    if (SYSMOD_UNLIKELY(sysmodule_load_rlx32(&s_sysmodule_verbose) != 0))
-        return sysmodule_is_loaded_slow(id);
+    const u32 verbose = sysmodule_load_rlx32(&s_sysmodule_verbose);
+    if (SYSMOD_UNLIKELY(verbose != 0))
+        return sysmodule_is_loaded_slow(id, verbose);
     return sysmodule_is_loaded_impl(id);
 }

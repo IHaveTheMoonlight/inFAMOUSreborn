@@ -489,11 +489,11 @@ pub fn CellKbRuntime.read(mut rt: CellKbRuntime, mut vm: ps3_vm.GuestVm, port_no
     } else {
         let count: i32 = 0i32
         let max_codes = CELL_KB_MAX_KEYCODES.to_i32()
-        let zero16 = std.simd.u8x16.splat(0u8)
+        let zero32 = std.simd.u8x32.splat(0u8)
         let base: u64 = 0u64
         while base < KB_MAX_TRACKED_KEYS && count < max_codes {
-            let v = std.simd.u8x16.load_slice(rt.ports[idx].key_state, base)
-            let mask = std.simd.boolx16.bitmask(v != zero16)
+            let v = std.simd.u8x32.load_slice(rt.ports[idx].key_state, base)
+            let mask = std.simd.boolx32.bitmask(v != zero32)
             let bits = mask
             while bits != 0u32 && count < max_codes {
                 let bit = std.u32.trailing_zeros(bits).to_u64()
@@ -503,7 +503,7 @@ pub fn CellKbRuntime.read(mut rt: CellKbRuntime, mut vm: ps3_vm.GuestVm, port_no
                 count += 1i32
                 bits = bits & (bits - 1u32)
             }
-            base += 16u64
+            base += 32u64
         }
         std.bytes.store_u32_be_slice(mut buf, 8u64, count.to_u32())
         let write_len = 12u64 + count.to_u64() * 2u64

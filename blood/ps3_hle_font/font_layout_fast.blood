@@ -7,10 +7,11 @@ namespace ps3_hle_font
 // Portable PS3 cellFont text layout kernels
 //
 // Hardware-agnostic, zero-allocation kernels implemented with portable scalar
-// `std.f32`, `std.u32` and `std.u64` operations.  No architecture- or vendor-
-// specific APIs are used.  Every kernel validates all slice bounds and scalar
-// preconditions upfront, returns -1 without modifying outputs on invalid
-// input, and runs with `@budget(max_heap_allocs: 0)` / `@overflow(wrap)`.
+// `std.f32`/`std.u32` and `std.simd.f32x8`/`u32x4` operations.  No
+// architecture- or vendor-specific APIs are used.  Every kernel validates all
+// slice bounds and scalar preconditions upfront, returns -1 without modifying
+// outputs on invalid input, and runs with `@budget(max_heap_allocs: 0)` /
+// `@overflow(wrap)`.
 // ============================================================================
 
 // ----------------------------------------------------------------------------
@@ -356,7 +357,45 @@ pub fn native_font_pack_rgba_f32_to_abgr8(
         return -1i32
     }
 
+    let vzero = std.simd.f32x8.splat(0.0f32)
+    let v255 = std.simd.f32x8.splat(255.0f32)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let base = i * 4u64
+        let raw0 = std.simd.f32x8.load_slice(rgba_f32, base)
+        let raw1 = std.simd.f32x8.load_slice(rgba_f32, base + 8u64)
+        let safe0 = std.simd.f32x8.select(raw0 != raw0, vzero, raw0)
+        let safe1 = std.simd.f32x8.select(raw1 != raw1, vzero, raw1)
+        let scaled0 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(safe0, 0.0f32, 1.0f32),
+            v255,
+        )
+        let scaled1 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(safe1, 0.0f32, 1.0f32),
+            v255,
+        )
+        let a0 = std.simd.f32x8.to_array(scaled0)
+        let a1 = std.simd.f32x8.to_array(scaled1)
+        let p0 = (std.f32.to_u32_sat(std.f32.round(a0[3])) << 24u32)
+            | (std.f32.to_u32_sat(std.f32.round(a0[2])) << 16u32)
+            | (std.f32.to_u32_sat(std.f32.round(a0[1])) << 8u32)
+            | std.f32.to_u32_sat(std.f32.round(a0[0]))
+        let p1 = (std.f32.to_u32_sat(std.f32.round(a0[7])) << 24u32)
+            | (std.f32.to_u32_sat(std.f32.round(a0[6])) << 16u32)
+            | (std.f32.to_u32_sat(std.f32.round(a0[5])) << 8u32)
+            | std.f32.to_u32_sat(std.f32.round(a0[4]))
+        let p2 = (std.f32.to_u32_sat(std.f32.round(a1[3])) << 24u32)
+            | (std.f32.to_u32_sat(std.f32.round(a1[2])) << 16u32)
+            | (std.f32.to_u32_sat(std.f32.round(a1[1])) << 8u32)
+            | std.f32.to_u32_sat(std.f32.round(a1[0]))
+        let p3 = (std.f32.to_u32_sat(std.f32.round(a1[7])) << 24u32)
+            | (std.f32.to_u32_sat(std.f32.round(a1[6])) << 16u32)
+            | (std.f32.to_u32_sat(std.f32.round(a1[5])) << 8u32)
+            | std.f32.to_u32_sat(std.f32.round(a1[4]))
+        let packed = std.simd.u32x4.from_array([p0, p1, p2, p3])
+        std.simd.u32x4.store_slice(packed, mut out_abgr8, i)
+        i += 4u64
+    }
     while i < n {
         let base = i * 4u64
         let r = flay_pack_unit_channel(rgba_f32[base])
@@ -407,7 +446,40 @@ pub fn native_font_sdf_smoothstep_u8(
     }
 
     let inv_range = edge1 - edge0
+    let v255 = std.simd.f32x8.splat(255.0f32)
+    let v_edge0 = std.simd.f32x8.splat(edge0)
+    let v_range = std.simd.f32x8.splat(inv_range)
+    let v_three = std.simd.f32x8.splat(3.0f32)
+    let v_two = std.simd.f32x8.splat(2.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let bytes = std.simd.f32x8.from_array([
+            sdf_in[i].to_f32(),
+            sdf_in[i + 1u64].to_f32(),
+            sdf_in[i + 2u64].to_f32(),
+            sdf_in[i + 3u64].to_f32(),
+            sdf_in[i + 4u64].to_f32(),
+            sdf_in[i + 5u64].to_f32(),
+            sdf_in[i + 6u64].to_f32(),
+            sdf_in[i + 7u64].to_f32(),
+        ])
+        let d = std.simd.f32x8.div(bytes, v255)
+        let t = std.simd.f32x8.clamp(
+            std.simd.f32x8.div(std.simd.f32x8.sub(d, v_edge0), v_range),
+            0.0f32,
+            1.0f32,
+        )
+        let t2 = std.simd.f32x8.mul(t, t)
+        let curve = std.simd.f32x8.sub(v_three, std.simd.f32x8.mul(v_two, t))
+        let scaled = std.simd.f32x8.mul(std.simd.f32x8.mul(t2, curve), v255)
+        let lanes = std.simd.f32x8.to_array(scaled)
+        let j: u64 = 0u64
+        while j < 8u64 {
+            alpha_out[i + j] = std.f32.to_u32_sat(std.f32.round(lanes[j])).to_u8()
+            j += 1u64
+        }
+        i += 8u64
+    }
     while i < n {
         let d = sdf_in[i].to_f32() / 255.0f32
         let t = std.f32.clamp((d - edge0) / inv_range, 0.0f32, 1.0f32)

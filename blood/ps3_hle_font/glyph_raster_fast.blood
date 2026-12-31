@@ -9,8 +9,9 @@ namespace ps3_hle_font
 // Portable PS3 cellFont glyph rasterization kernels
 //
 // Hardware-agnostic, zero-allocation kernels implemented with portable scalar
-// operations and `std.simd.u8x16` vectors.  No architecture- or vendor-specific
-// code is used; every kernel validates slice bounds before touching memory.
+// operations and `std.simd.u8x16`/`u8x32` vectors.  No architecture- or
+// vendor-specific code is used; every kernel validates slice bounds before
+// touching memory.
 //
 // Surface layout: big-endian A8R8G8B8 pixels are stored in memory as four
 // consecutive bytes [A, R, G, B] per pixel, with `dst_pitch` bytes per row.
@@ -51,10 +52,25 @@ pub fn native_font_utf8_to_utf32_batch(
 
     let i: u64 = 0u64
     let written: u64 = 0u64
+    let ascii_hi = std.simd.u8x32.splat(0x80u8)
     while i < n && written < cap {
         let b0 = src[i]
         if b0 < 0x80u8 {
-            // Fast ASCII run: consume consecutive 7-bit bytes directly.
+            // Fast ASCII runs: validate 32-byte chunks with one u8x32 compare
+            // before widening bytes into the UTF-32 output buffer.
+            while i + 32u64 <= n && written + 32u64 <= cap {
+                let chunk = std.simd.u8x32.load(src, i)
+                if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
+                    break
+                }
+                let j: u64 = 0u64
+                while j < 32u64 {
+                    out_cp[written + j] = src[i + j].to_u32()
+                    j += 1u64
+                }
+                written += 32u64
+                i += 32u64
+            }
             while i < n && written < cap {
                 let c = src[i]
                 if c >= 0x80u8 {
@@ -143,6 +159,47 @@ pub fn native_font_utf8_to_utf32_batch(
     written.to_i32()
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn gr_blit_pixel(
+    mut dst_be: [u8],
+    doff: u64,
+    alpha: u8,
+    fg_r: u32,
+    fg_g: u32,
+    fg_b: u32,
+    fg_r8: u8,
+    fg_g8: u8,
+    fg_b8: u8,
+) -> i32 {
+    if alpha == 0u8 {
+        return 0i32
+    }
+    if alpha == 255u8 {
+        // Opaque coverage: direct store of [A, R, G, B].
+        dst_be[doff] = 0xFFu8
+        dst_be[doff + 1u64] = fg_r8
+        dst_be[doff + 2u64] = fg_g8
+        dst_be[doff + 3u64] = fg_b8
+        return 1i32
+    }
+    let a = alpha.to_u32()
+    let inv = 255u32 - a
+    let da = dst_be[doff].to_u32()
+    let dr = dst_be[doff + 1u64].to_u32()
+    let dg = dst_be[doff + 2u64].to_u32()
+    let db = dst_be[doff + 3u64].to_u32()
+    let out_a = (255u32 * a + da * inv + 127u32) / 255u32
+    let out_r = (fg_r * a + dr * inv + 127u32) / 255u32
+    let out_g = (fg_g * a + dg * inv + 127u32) / 255u32
+    let out_b = (fg_b * a + db * inv + 127u32) / 255u32
+    dst_be[doff] = out_a.to_u8()
+    dst_be[doff + 1u64] = out_r.to_u8()
+    dst_be[doff + 2u64] = out_g.to_u8()
+    dst_be[doff + 3u64] = out_b.to_u8()
+    1i32
+}
+
 // ----------------------------------------------------------------------------
 // 2. Clipped A8 glyph blit onto a big-endian A8R8G8B8 surface
 //
@@ -220,6 +277,27 @@ pub fn native_font_blit_a8_to_argb8_be(
     let fg_g8 = fg_g.to_u8()
     let fg_b8 = fg_b.to_u8()
 
+    let opaque32 = std.simd.u8x32.from_array([
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+    ])
+    let opaque16 = std.simd.u8x16.from_array([
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+        0xFFu8, fg_r8, fg_g8, fg_b8,
+    ])
+    let zero32 = std.simd.u8x32.splat(0u8)
+    let full32 = std.simd.u8x32.splat(255u8)
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let full16 = std.simd.u8x16.splat(255u8)
+
     let touched: i32 = 0i32
     let py = dst_y0
     while py < dst_y1 {
@@ -227,36 +305,68 @@ pub fn native_font_blit_a8_to_argb8_be(
         let srow = sy * gp
         let drow = py.to_u64() * dp
         let px = dst_x0
-        while px < dst_x1 {
-            let sx = (px - dx).to_u64()
-            let alpha = glyph_a8[srow + sx]
-            if alpha != 0u8 {
-                let doff = drow + px.to_u64() * 4u64
-                if alpha == 255u8 {
-                    // Opaque coverage: direct store of [A, R, G, B].
-                    dst_be[doff] = 0xFFu8
-                    dst_be[doff + 1u64] = fg_r8
-                    dst_be[doff + 2u64] = fg_g8
-                    dst_be[doff + 3u64] = fg_b8
+        let sx = (px - dx).to_u64()
+        let doff = drow + px.to_u64() * 4u64
+
+        while px + 32i64 <= dst_x1 {
+            let av = std.simd.u8x32.load(glyph_a8, srow + sx)
+            let zbits = std.simd.boolx32.bitmask(av == zero32)
+            if zbits != 0xFFFFFFFFu32 {
+                let fbits = std.simd.boolx32.bitmask(av == full32)
+                if fbits == 0xFFFFFFFFu32 {
+                    std.simd.u8x32.store(opaque32, mut dst_be, doff)
+                    touched += 32i32
                 } else {
-                    let a = alpha.to_u32()
-                    let inv = 255u32 - a
-                    let da = dst_be[doff].to_u32()
-                    let dr = dst_be[doff + 1u64].to_u32()
-                    let dg = dst_be[doff + 2u64].to_u32()
-                    let db = dst_be[doff + 3u64].to_u32()
-                    let out_a = (255u32 * a + da * inv + 127u32) / 255u32
-                    let out_r = (fg_r * a + dr * inv + 127u32) / 255u32
-                    let out_g = (fg_g * a + dg * inv + 127u32) / 255u32
-                    let out_b = (fg_b * a + db * inv + 127u32) / 255u32
-                    dst_be[doff] = out_a.to_u8()
-                    dst_be[doff + 1u64] = out_r.to_u8()
-                    dst_be[doff + 2u64] = out_g.to_u8()
-                    dst_be[doff + 3u64] = out_b.to_u8()
+                    let aa = std.simd.u8x32.to_array(av)
+                    let j: u64 = 0u64
+                    while j < 32u64 {
+                        touched += gr_blit_pixel(
+                            mut dst_be, doff + j * 4u64, aa[j],
+                            fg_r, fg_g, fg_b, fg_r8, fg_g8, fg_b8,
+                        )
+                        j += 1u64
+                    }
                 }
-                touched += 1i32
             }
+            px += 32i64
+            sx += 32u64
+            doff += 128u64
+        }
+
+        while px + 16i64 <= dst_x1 {
+            let av = std.simd.u8x16.load(glyph_a8, srow + sx)
+            let zbits = std.simd.boolx16.bitmask(av == zero16)
+            if zbits != 0xFFFFu32 {
+                let fbits = std.simd.boolx16.bitmask(av == full16)
+                if fbits == 0xFFFFu32 {
+                    std.simd.u8x16.store(opaque16, mut dst_be, doff)
+                    touched += 16i32
+                } else {
+                    let aa = std.simd.u8x16.to_array(av)
+                    let j: u64 = 0u64
+                    while j < 16u64 {
+                        touched += gr_blit_pixel(
+                            mut dst_be, doff + j * 4u64, aa[j],
+                            fg_r, fg_g, fg_b, fg_r8, fg_g8, fg_b8,
+                        )
+                        j += 1u64
+                    }
+                }
+            }
+            px += 16i64
+            sx += 16u64
+            doff += 64u64
+        }
+
+        while px < dst_x1 {
+            let alpha = glyph_a8[srow + sx]
+            touched += gr_blit_pixel(
+                mut dst_be, doff, alpha,
+                fg_r, fg_g, fg_b, fg_r8, fg_g8, fg_b8,
+            )
             px += 1i64
+            sx += 1u64
+            doff += 4u64
         }
         py += 1i64
     }
@@ -267,9 +377,9 @@ pub fn native_font_blit_a8_to_argb8_be(
 // 3. Portable SIMD A8 glyph row copy (font atlas packing)
 //
 // Copies `gh` rows of `gw` bytes from `src_a8` (stride `src_pitch`) into
-// `dst_a8` (stride `dst_pitch`).  Each row uses 16-byte `std.simd.u8x16`
-// loads/stores followed by a scalar tail; row padding in either buffer is
-// left untouched.  Returns the number of bytes copied (`gw * gh`), or -1 on
+// `dst_a8` (stride `dst_pitch`).  Each row uses 32-byte `std.simd.u8x32`
+// loads/stores followed by 16-byte and scalar tails; row padding in either
+// buffer is left untouched.  Returns the number of bytes copied (`gw * gh`), or -1 on
 // invalid pitch, out-of-bounds slices or an i32-overflowing byte count.
 // Zero-width or zero-height copies return 0.
 // ----------------------------------------------------------------------------
@@ -310,6 +420,17 @@ pub fn native_font_blit_a8_copy_rows(
         let s_base = y * sp
         let d_base = y * dp
         let x: u64 = 0u64
+        while x + 128u64 <= w {
+            let v0 = std.simd.u8x32.load(src_a8, s_base + x)
+            let v1 = std.simd.u8x32.load(src_a8, s_base + x + 32u64)
+            let v2 = std.simd.u8x32.load(src_a8, s_base + x + 64u64)
+            let v3 = std.simd.u8x32.load(src_a8, s_base + x + 96u64)
+            std.simd.u8x32.store(v0, mut dst_a8, d_base + x)
+            std.simd.u8x32.store(v1, mut dst_a8, d_base + x + 32u64)
+            std.simd.u8x32.store(v2, mut dst_a8, d_base + x + 64u64)
+            std.simd.u8x32.store(v3, mut dst_a8, d_base + x + 96u64)
+            x += 128u64
+        }
         while x + 64u64 <= w {
             let v0 = std.simd.u8x32.load(src_a8, s_base + x)
             let v1 = std.simd.u8x32.load(src_a8, s_base + x + 32u64)

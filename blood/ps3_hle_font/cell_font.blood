@@ -781,17 +781,20 @@ priv fn blit_alpha_bitmap_to_vm(
     let row = row0
     while row < row1 {
         let sy = dy + row
-        let bmp_row = row.to_u64() * bw.to_u64()
+        let bmp_off = row.to_u64() * bw.to_u64() + col0.to_u64()
         let dst_row = sy * width_byte
+        let dst_off = (dst_row + (dx + col0) * pixel_size).to_u32()
+        let step = pixel_size.to_u32()
         let col = col0
         while col < col1 {
-            let alpha = bmp[bmp_row + col.to_u64()]
+            let alpha = bmp[bmp_off]
             if alpha > 0u8 {
-                let off = (dst_row + (dx + col) * pixel_size).to_u32()
-                let prev = vm.read_u8(buf_ea + off)
+                let prev = vm.read_u8(buf_ea + dst_off)
                 let out_a = if alpha > prev { alpha } else { prev }
-                vm.write_u8(buf_ea + off, out_a)
+                vm.write_u8(buf_ea + dst_off, out_a)
             }
+            bmp_off += 1u64
+            dst_off = dst_off + step
             col = col + 1i32
         }
         row = row + 1i32

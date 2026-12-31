@@ -421,9 +421,30 @@ pub fn utf16_len(utf16: [u16]) -> i32 {
 // ============================================================================
 
 pub fn utf8_to_utf16(utf8: [u8]) -> Result<Vec<u16>, i32> {
-    let out: Vec<u16> = []
+    let n = utf8.len()
+    let out = Vec.with_capacity<u16>(n)
     let pos: u64 = 0u64
-    while pos < utf8.len() {
+    let ascii_hi = std.simd.u8x32.splat(0x80u8)
+    while pos < n {
+        if utf8[pos] < 0x80u8 {
+            while pos + 32u64 <= n {
+                let chunk = std.simd.u8x32.load(utf8, pos)
+                if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
+                    break
+                }
+                let j: u64 = 0u64
+                while j < 32u64 {
+                    out.push(utf8[pos + j].to_u16())
+                    j += 1u64
+                }
+                pos += 32u64
+            }
+            while pos < n && utf8[pos] < 0x80u8 {
+                out.push(utf8[pos].to_u16())
+                pos += 1u64
+            }
+            continue
+        }
         let (cp, step) = decode_utf8_one(utf8, pos)
         if step == 0u64 { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
         if !encode_utf16_one(cp, mut out) { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
@@ -433,9 +454,17 @@ pub fn utf8_to_utf16(utf8: [u8]) -> Result<Vec<u16>, i32> {
 }
 
 pub fn utf16_to_utf8(utf16: [u16]) -> Result<Vec<u8>, i32> {
-    let out: Vec<u8> = []
+    let n = utf16.len()
+    let out = Vec.with_capacity<u8>(n * 3u64)
     let pos: u64 = 0u64
-    while pos < utf16.len() {
+    while pos < n {
+        if utf16[pos] < 0x80u16 {
+            while pos < n && utf16[pos] < 0x80u16 {
+                out.push(utf16[pos].to_u8())
+                pos += 1u64
+            }
+            continue
+        }
         let (cp, step) = decode_utf16_one(utf16, pos)
         if step == 0u64 { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
         if !encode_utf8_one(cp, mut out) { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
@@ -445,9 +474,30 @@ pub fn utf16_to_utf8(utf16: [u16]) -> Result<Vec<u8>, i32> {
 }
 
 pub fn utf8_to_utf32(utf8: [u8]) -> Result<Vec<u32>, i32> {
-    let out: Vec<u32> = []
+    let n = utf8.len()
+    let out = Vec.with_capacity<u32>(n)
     let pos: u64 = 0u64
-    while pos < utf8.len() {
+    let ascii_hi = std.simd.u8x32.splat(0x80u8)
+    while pos < n {
+        if utf8[pos] < 0x80u8 {
+            while pos + 32u64 <= n {
+                let chunk = std.simd.u8x32.load(utf8, pos)
+                if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
+                    break
+                }
+                let j: u64 = 0u64
+                while j < 32u64 {
+                    out.push(utf8[pos + j].to_u32())
+                    j += 1u64
+                }
+                pos += 32u64
+            }
+            while pos < n && utf8[pos] < 0x80u8 {
+                out.push(utf8[pos].to_u32())
+                pos += 1u64
+            }
+            continue
+        }
         let (cp, step) = decode_utf8_one(utf8, pos)
         if step == 0u64 { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
         out.push(cp)
@@ -467,9 +517,17 @@ pub fn utf32_to_utf8(utf32: [u32]) -> Result<Vec<u8>, i32> {
 }
 
 pub fn utf16_to_utf32(utf16: [u16]) -> Result<Vec<u32>, i32> {
-    let out: Vec<u32> = []
+    let n = utf16.len()
+    let out = Vec.with_capacity<u32>(n)
     let pos: u64 = 0u64
-    while pos < utf16.len() {
+    while pos < n {
+        if utf16[pos] < 0x80u16 {
+            while pos < n && utf16[pos] < 0x80u16 {
+                out.push(utf16[pos].to_u32())
+                pos += 1u64
+            }
+            continue
+        }
         let (cp, step) = decode_utf16_one(utf16, pos)
         if step == 0u64 { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
         out.push(cp)
@@ -479,9 +537,18 @@ pub fn utf16_to_utf32(utf16: [u16]) -> Result<Vec<u32>, i32> {
 }
 
 pub fn utf32_to_utf16(utf32: [u32]) -> Result<Vec<u16>, i32> {
-    let out: Vec<u16> = []
-    for i in 0u64..utf32.len() {
-        if !encode_utf16_one(utf32[i], mut out) {
+    let n = utf32.len()
+    let out = Vec.with_capacity<u16>(n * 2u64)
+    for i in 0u64..n {
+        let cp = utf32[i]
+        if cp < 0x10000u32 {
+            if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+                return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
+            }
+            out.push(cp.to_u16())
+            continue
+        }
+        if !encode_utf16_one(cp, mut out) {
             return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
         }
     }
@@ -489,9 +556,30 @@ pub fn utf32_to_utf16(utf32: [u32]) -> Result<Vec<u16>, i32> {
 }
 
 pub fn utf8_to_ucs2(utf8: [u8]) -> Result<Vec<u16>, i32> {
-    let out: Vec<u16> = []
+    let n = utf8.len()
+    let out = Vec.with_capacity<u16>(n)
     let pos: u64 = 0u64
-    while pos < utf8.len() {
+    let ascii_hi = std.simd.u8x32.splat(0x80u8)
+    while pos < n {
+        if utf8[pos] < 0x80u8 {
+            while pos + 32u64 <= n {
+                let chunk = std.simd.u8x32.load(utf8, pos)
+                if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
+                    break
+                }
+                let j: u64 = 0u64
+                while j < 32u64 {
+                    out.push(utf8[pos + j].to_u16())
+                    j += 1u64
+                }
+                pos += 32u64
+            }
+            while pos < n && utf8[pos] < 0x80u8 {
+                out.push(utf8[pos].to_u16())
+                pos += 1u64
+            }
+            continue
+        }
         let (cp, step) = decode_utf8_one(utf8, pos)
         if step == 0u64 || cp > 0xFFFFu32 {
             return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
@@ -507,9 +595,26 @@ pub fn ucs2_to_utf8(ucs2: [u16]) -> Result<Vec<u8>, i32> {
 }
 
 pub fn utf8_to_utf16_size(utf8: [u8]) -> Result<u32, i32> {
+    let n = utf8.len()
     let count: u32 = 0u32
     let pos: u64 = 0u64
-    while pos < utf8.len() {
+    let ascii_hi = std.simd.u8x32.splat(0x80u8)
+    while pos < n {
+        if utf8[pos] < 0x80u8 {
+            while pos + 32u64 <= n {
+                let chunk = std.simd.u8x32.load(utf8, pos)
+                if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
+                    break
+                }
+                count += 32u32
+                pos += 32u64
+            }
+            while pos < n && utf8[pos] < 0x80u8 {
+                count += 1u32
+                pos += 1u64
+            }
+            continue
+        }
         let (cp, step) = decode_utf8_one(utf8, pos)
         if step == 0u64 { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
         pos = pos + step
@@ -519,9 +624,17 @@ pub fn utf8_to_utf16_size(utf8: [u8]) -> Result<u32, i32> {
 }
 
 pub fn utf16_to_utf8_size(utf16: [u16]) -> Result<u32, i32> {
+    let n = utf16.len()
     let count: u32 = 0u32
     let pos: u64 = 0u64
-    while pos < utf16.len() {
+    while pos < n {
+        if utf16[pos] < 0x80u16 {
+            while pos < n && utf16[pos] < 0x80u16 {
+                count += 1u32
+                pos += 1u64
+            }
+            continue
+        }
         let (cp, step) = decode_utf16_one(utf16, pos)
         if step == 0u64 { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
         pos = pos + step
@@ -606,7 +719,10 @@ priv fn decode_to_utf32(src_encoding: u32, src: [u8]) -> Result<Vec<u32>, i32> {
             } else {
                 ps3_core.read_le_u16(src, i * 2u64)
             }
-            if w >= 0xD800u16 && w <= 0xDBFFu16 {
+            if w < 0x80u16 {
+                out.push(w.to_u32())
+                i = i + 1u64
+            } else if w >= 0xD800u16 && w <= 0xDBFFu16 {
                 if i + 1u64 >= count { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
                 let lo = if be {
                     ps3_core.read_be_u16(src, (i + 1u64) * 2u64)

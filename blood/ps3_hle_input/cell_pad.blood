@@ -235,6 +235,23 @@ pub fn CellPadData.write_guest(data: CellPadData, mut vm: ps3_vm.GuestVm, ea: u3
 @overflow(wrap)
 pub fn CellPadData.read_guest(vm: ps3_vm.GuestVm, ea: u32) -> CellPadData {
     let out = CellPadData.zero()
+    let off0 = (ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    if off0 + 132u64 <= ps3_vm.VM_CHUNK_SIZE {
+        let ci = (ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+        let slot = vm.page_dir[ci]
+        if slot >= 0i32 {
+            let view = vm.chunks[slot.to_u64()].view_of()
+            out.len = ps3_core.read_be_u32(view, off0).to_i32()
+            let i: u64 = 0u64
+            while i < 32u64 {
+                let at = off0 + 4u64 + i * 4u64
+                out.button[i * 2u64] = ps3_core.read_be_u16(view, at)
+                out.button[i * 2u64 + 1u64] = ps3_core.read_be_u16(view, at + 2u64)
+                i += 1u64
+            }
+            return out
+        }
+    }
     out.len = vm.read_u32(ea).to_i32()
     let i: u64 = 0u64
     while i < 32u64 {

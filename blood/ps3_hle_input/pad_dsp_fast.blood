@@ -143,7 +143,7 @@ pub fn native_pad_pack_cell_data_be(
     // encoding is simply [0, value]. Words 8..23 are built with the same layout.
     let d1 = (digital_lo & 0xFFu16).to_u8()
     let d2 = (digital_hi & 0xFFu16).to_u8()
-    let header = std.simd.u8x16.from_array([
+    let header_and_press_lo = std.simd.u8x32.from_array([
         0u8, 0u8,
         0u8, 0x7Eu8,
         0u8, d1,
@@ -152,10 +152,6 @@ pub fn native_pad_pack_cell_data_be(
         0u8, ry,
         0u8, lx,
         0u8, ly,
-    ])
-    std.simd.u8x16.store_slice(header, mut dst_be, 0u64)
-
-    let press_lo = std.simd.u8x16.from_array([
         0u8, pressure_12[0],
         0u8, pressure_12[1],
         0u8, pressure_12[2],
@@ -165,7 +161,7 @@ pub fn native_pad_pack_cell_data_be(
         0u8, pressure_12[6],
         0u8, pressure_12[7],
     ])
-    std.simd.u8x16.store_slice(press_lo, mut dst_be, 16u64)
+    std.simd.u8x32.store_slice(header_and_press_lo, mut dst_be, 0u64)
 
     let s0 = sensors_4[0]
     let s1 = sensors_4[1]
@@ -247,27 +243,26 @@ pub fn native_pad_sixaxis_smooth(
         return -1i32
     }
 
-    let r0 = pad_dsp_sensor_raw_clamped(raw_4[0])
-    let r1 = pad_dsp_sensor_raw_clamped(raw_4[1])
-    let r2 = pad_dsp_sensor_raw_clamped(raw_4[2])
-    let r3 = pad_dsp_sensor_raw_clamped(raw_4[3])
-
-    let f0 = r0.to_f32()
-    let f1 = r1.to_f32()
-    let f2 = r2.to_f32()
-    let f3 = r3.to_f32()
-
-    let p0 = pad_dsp_sensor_state_sanitized(state_4[0], f0)
-    let p1 = pad_dsp_sensor_state_sanitized(state_4[1], f1)
-    let p2 = pad_dsp_sensor_state_sanitized(state_4[2], f2)
-    let p3 = pad_dsp_sensor_state_sanitized(state_4[3], f3)
+    let raw_v = std.simd.f32x4.clamp(
+        std.simd.f32x4.from_array([
+            raw_4[0].to_f32(),
+            raw_4[1].to_f32(),
+            raw_4[2].to_f32(),
+            raw_4[3].to_f32(),
+        ]),
+        0.0f32,
+        1023.0f32,
+    )
+    let prev_v = std.simd.f32x4.load_slice(state_4, 0u64)
+    let prev_bad = (prev_v != prev_v)
+        | (prev_v < std.simd.f32x4.splat(0.0f32))
+        | (prev_v > std.simd.f32x4.splat(1023.0f32))
+    let prev_safe = std.simd.f32x4.select(prev_bad, raw_v, prev_v)
 
     let a = pad_dsp_sensor_alpha_sanitized(alpha)
     let alpha_v = std.simd.f32x4.splat(a)
-    let prev_v = std.simd.f32x4.from_array([p0, p1, p2, p3])
-    let raw_v = std.simd.f32x4.from_array([f0, f1, f2, f3])
-    let delta_v = std.simd.f32x4.sub(raw_v, prev_v)
-    let next_v = std.simd.f32x4.fma(alpha_v, delta_v, prev_v)
+    let delta_v = std.simd.f32x4.sub(raw_v, prev_safe)
+    let next_v = std.simd.f32x4.fma(alpha_v, delta_v, prev_safe)
     let clamped_v = std.simd.f32x4.clamp(next_v, 0.0f32, 1023.0f32)
 
     std.simd.f32x4.store_slice(clamped_v, mut state_4, 0u64)
@@ -279,16 +274,6 @@ pub fn native_pad_sixaxis_smooth(
     out_4[2] = std.f32.round_ties_even(out_f32[2]).to_u16()
     out_4[3] = std.f32.round_ties_even(out_f32[3]).to_u16()
     PAD_DSP_SIXAXIS_CHANNELS.to_i32()
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn pad_dsp_sensor_raw_clamped(raw: u16) -> u16 {
-    if raw > PAD_DSP_SIXAXIS_MAX_RAW {
-        PAD_DSP_SIXAXIS_MAX_RAW
-    } else {
-        raw
-    }
 }
 
 @inline(always)

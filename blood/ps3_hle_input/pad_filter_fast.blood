@@ -116,28 +116,49 @@ pub fn native_input_trigger_hysteresis_batch(
 
     let dz_f = deadzone.to_f32()
     let inv_span = 1.0f32 / (255.0f32 - dz_f)
+    let vzero = std.simd.f32x8.splat(0.0f32)
+    let vdz = std.simd.f32x8.splat(dz_f)
+    let vinv = std.simd.f32x8.splat(inv_span)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
+    while i + 8u64 <= n {
         let v0 = raw_vals[i]
         let v1 = raw_vals[i + 1u64]
         let v2 = raw_vals[i + 2u64]
         let v3 = raw_vals[i + 3u64]
-        let a0 = if v0 <= deadzone { 0.0f32 } else { (v0.to_f32() - dz_f) * inv_span }
-        let a1 = if v1 <= deadzone { 0.0f32 } else { (v1.to_f32() - dz_f) * inv_span }
-        let a2 = if v2 <= deadzone { 0.0f32 } else { (v2.to_f32() - dz_f) * inv_span }
-        let a3 = if v3 <= deadzone { 0.0f32 } else { (v3.to_f32() - dz_f) * inv_span }
-        let analog_v = std.simd.f32x4.from_array([a0, a1, a2, a3])
-        std.simd.f32x4.store_slice(analog_v, mut out_analog, i)
+        let v4 = raw_vals[i + 4u64]
+        let v5 = raw_vals[i + 5u64]
+        let v6 = raw_vals[i + 6u64]
+        let v7 = raw_vals[i + 7u64]
+        let raw_v = std.simd.f32x8.from_array([
+            v0.to_f32(), v1.to_f32(), v2.to_f32(), v3.to_f32(),
+            v4.to_f32(), v5.to_f32(), v6.to_f32(), v7.to_f32(),
+        ])
+        let scaled = std.simd.f32x8.mul(
+            std.simd.f32x8.sub(raw_v, vdz),
+            vinv,
+        )
+        let analog_v = std.simd.f32x8.select(raw_v > vdz, scaled, vzero)
+        std.simd.f32x8.store_slice(analog_v, mut out_analog, i)
 
-        let th0 = if prev_pressed[i] != 0u8 { release_thresh } else { press_thresh }
-        let th1 = if prev_pressed[i + 1u64] != 0u8 { release_thresh } else { press_thresh }
-        let th2 = if prev_pressed[i + 2u64] != 0u8 { release_thresh } else { press_thresh }
-        let th3 = if prev_pressed[i + 3u64] != 0u8 { release_thresh } else { press_thresh }
-        out_pressed[i] = if v0 >= th0 { 1u8 } else { 0u8 }
-        out_pressed[i + 1u64] = if v1 >= th1 { 1u8 } else { 0u8 }
-        out_pressed[i + 2u64] = if v2 >= th2 { 1u8 } else { 0u8 }
-        out_pressed[i + 3u64] = if v3 >= th3 { 1u8 } else { 0u8 }
-        i += 4u64
+        let t0 = if prev_pressed[i] != 0u8 { release_thresh } else { press_thresh }
+        let t1 = if prev_pressed[i + 1u64] != 0u8 { release_thresh } else { press_thresh }
+        let t2 = if prev_pressed[i + 2u64] != 0u8 { release_thresh } else { press_thresh }
+        let t3 = if prev_pressed[i + 3u64] != 0u8 { release_thresh } else { press_thresh }
+        let t4 = if prev_pressed[i + 4u64] != 0u8 { release_thresh } else { press_thresh }
+        let t5 = if prev_pressed[i + 5u64] != 0u8 { release_thresh } else { press_thresh }
+        let t6 = if prev_pressed[i + 6u64] != 0u8 { release_thresh } else { press_thresh }
+        let t7 = if prev_pressed[i + 7u64] != 0u8 { release_thresh } else { press_thresh }
+        let th_v = std.simd.f32x8.from_array([
+            t0.to_f32(), t1.to_f32(), t2.to_f32(), t3.to_f32(),
+            t4.to_f32(), t5.to_f32(), t6.to_f32(), t7.to_f32(),
+        ])
+        let mask = std.simd.boolx8.bitmask(raw_v >= th_v)
+        let j: u64 = 0u64
+        while j < 8u64 {
+            out_pressed[i + j] = ((mask >> j.to_u32()) & 1u32).to_u8()
+            j += 1u64
+        }
+        i += 8u64
     }
     while i < n {
         let v = raw_vals[i]

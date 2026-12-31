@@ -42,16 +42,29 @@ pub fn RgbaImage.new(width: i32, height: i32, fill: [u8; 4]) -> RgbaImage {
     let bytes = n * 4u64
     let pixels = Vec.zeroed_u8(bytes)
     if (fill[0] | fill[1] | fill[2] | fill[3]) != 0u8 {
-        let block = std.simd.u8x16.from_array([
+        let block32 = std.simd.u8x32.from_array([
+            fill[0], fill[1], fill[2], fill[3],
+            fill[0], fill[1], fill[2], fill[3],
+            fill[0], fill[1], fill[2], fill[3],
+            fill[0], fill[1], fill[2], fill[3],
             fill[0], fill[1], fill[2], fill[3],
             fill[0], fill[1], fill[2], fill[3],
             fill[0], fill[1], fill[2], fill[3],
             fill[0], fill[1], fill[2], fill[3],
         ])
-        let fill16 = std.simd.u8x16.to_array(block)
+        let block16 = std.simd.u8x16.from_array([
+            fill[0], fill[1], fill[2], fill[3],
+            fill[0], fill[1], fill[2], fill[3],
+            fill[0], fill[1], fill[2], fill[3],
+            fill[0], fill[1], fill[2], fill[3],
+        ])
         let off: u64 = 0u64
-        while off + 16u64 <= bytes {
-            let _ = std.slice.copy_bytes(mut pixels[off..(off + 16u64)], fill16)
+        while off + 32u64 <= bytes {
+            std.simd.u8x32.store(block32, mut pixels[off..(off + 32u64)], 0u64)
+            off += 32u64
+        }
+        if off + 16u64 <= bytes {
+            std.simd.u8x16.store(block16, mut pixels[off..(off + 16u64)], 0u64)
             off += 16u64
         }
         while off < bytes {
@@ -1089,6 +1102,30 @@ pub fn build_ui_font_bin(lang_xpp: [u8], txt_tex_oid: u32, ico_tex_oid: u32) -> 
         let src_row = ty * tw * 4u64
         let dst_row = ty * atlas_w * 4u64
         let tx: u64 = 0u64
+        while tx + 8u64 <= tw_lim {
+            let s = src_row + tx * 4u64
+            let c0 = if use_ch3 { txt[s + 3u64] } else { txt[s] }
+            let c1 = if use_ch3 { txt[s + 7u64] } else { txt[s + 4u64] }
+            let c2 = if use_ch3 { txt[s + 11u64] } else { txt[s + 8u64] }
+            let c3 = if use_ch3 { txt[s + 15u64] } else { txt[s + 12u64] }
+            let c4 = if use_ch3 { txt[s + 19u64] } else { txt[s + 16u64] }
+            let c5 = if use_ch3 { txt[s + 23u64] } else { txt[s + 20u64] }
+            let c6 = if use_ch3 { txt[s + 27u64] } else { txt[s + 24u64] }
+            let c7 = if use_ch3 { txt[s + 31u64] } else { txt[s + 28u64] }
+            let block = std.simd.u8x32.from_array([
+                255u8, 255u8, 255u8, c0,
+                255u8, 255u8, 255u8, c1,
+                255u8, 255u8, 255u8, c2,
+                255u8, 255u8, 255u8, c3,
+                255u8, 255u8, 255u8, c4,
+                255u8, 255u8, 255u8, c5,
+                255u8, 255u8, 255u8, c6,
+                255u8, 255u8, 255u8, c7,
+            ])
+            let dst_o = dst_row + tx * 4u64
+            std.simd.u8x32.store(block, mut atlas[dst_o..(dst_o + 32u64)], 0u64)
+            tx += 8u64
+        }
         while tx + 4u64 <= tw_lim {
             let s = src_row + tx * 4u64
             let c0 = if use_ch3 { txt[s + 3u64] } else { txt[s] }
@@ -1101,9 +1138,8 @@ pub fn build_ui_font_bin(lang_xpp: [u8], txt_tex_oid: u32, ico_tex_oid: u32) -> 
                 255u8, 255u8, 255u8, c2,
                 255u8, 255u8, 255u8, c3,
             ])
-            let block_arr = std.simd.u8x16.to_array(block)
             let dst_o = dst_row + tx * 4u64
-            let _ = std.slice.copy_bytes(mut atlas[dst_o..(dst_o + 16u64)], block_arr)
+            std.simd.u8x16.store(block, mut atlas[dst_o..(dst_o + 16u64)], 0u64)
             tx += 4u64
         }
         while tx < tw_lim {

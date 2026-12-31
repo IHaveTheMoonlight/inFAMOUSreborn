@@ -68,6 +68,34 @@ static __forceinline void thr_store_rlx64(volatile uint64_t* p, uint64_t v) { *p
 #  define THR_STORE_RLX64(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #endif
 
+/* ps3_fz_rec is a 48-byte record of six naturally aligned 32-bit field pairs;
+ * restoring each pair as one relaxed 64-bit atomic store cuts the per-syscall
+ * exit restore traffic while staying TSan-clean and endian-portable. */
+#if defined(_MSC_VER)
+typedef uint64_t thr_u64_alias;
+#else
+typedef uint64_t thr_u64_alias __attribute__((may_alias));
+#endif
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+#  define THR_PAIR_PACK(lo, hi) (((uint64_t)(uint32_t)(lo)) | \
+                                 ((uint64_t)(uint32_t)(hi) << 32))
+#  define THR_PAIR_LO(v) ((uint32_t)(v))
+#  define THR_PAIR_HI(v) ((uint32_t)((v) >> 32))
+#else
+#  define THR_PAIR_PACK(lo, hi) (((uint64_t)(uint32_t)(lo) << 32) | \
+                                 (uint64_t)(uint32_t)(hi))
+#  define THR_PAIR_LO(v) ((uint32_t)((v) >> 32))
+#  define THR_PAIR_HI(v) ((uint32_t)(v))
+#endif
+static inline uint64_t thr_load_pair(const void* p)
+{
+    return THR_LOAD_RLX64((const thr_u64_alias*)p);
+}
+static inline void thr_store_pair(void* p, uint64_t v)
+{
+    THR_STORE_RLX64((thr_u64_alias*)p, v);
+}
+
 static inline void thr_write_be32(uint32_t addr, int32_t val)
 {
     uint32_t u = (uint32_t)val;
@@ -80,8 +108,8 @@ static inline void thr_write_be32(uint32_t addr, int32_t val)
 static inline void thr_write_be32x2(uint32_t addr, uint32_t v0, uint32_t v1)
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    uint64_t out = (uint64_t)THR_BSWAP32(v0) |
-                   ((uint64_t)THR_BSWAP32(v1) << 32);
+    /* One 64-bit byte swap replaces two 32-bit swaps plus the shift/OR. */
+    uint64_t out = THR_BSWAP64(((uint64_t)v0 << 32) | (uint64_t)v1);
     memcpy(vm_to_host(addr), &out, sizeof(out));
 #else
     uint32_t out[2] = { v0, v1 };
@@ -103,7 +131,7 @@ static THR_NOINLINE int thr_log_verbose_slow(void)
     THR_STORE_RLX32(&s_thr_verbose, v);
     return v;
 }
-static inline int thr_log_verbose(void)
+static THR_NOINLINE int thr_log_verbose(void)
 {
     int v = THR_LOAD_RLX32(&s_thr_verbose);
     if (THR_UNLIKELY(v < 0)) return thr_log_verbose_slow();
@@ -650,12 +678,14 @@ static THR_NOINLINE void thr_trace_stack_fallback(uint64_t thread_id, int rc)
 
 static THR_NOINLINE void thr_trace_exit(uint64_t tid, uint64_t status)
 {
+    if (!thr_log_verbose()) return;
     fprintf(stderr, "[SYS] sys_ppu_thread_exit(tid=%llu status=%llu)\n",
             (unsigned long long)tid, (unsigned long long)status);
 }
 
 static THR_NOINLINE void thr_trace_join(uint64_t tid)
 {
+    if (!thr_log_verbose()) return;
     static int n = 0;
     int k = THR_LOAD_RLX32(&n);
     if (k < 30) {
@@ -878,7 +908,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
 int64_t sys_ppu_thread_exit(ppu_context* ctx)
 {
     uint64_t status = LV2_ARG_U64(ctx, 0);
-    if (THR_UNLIKELY(thr_log_verbose()))
+    if (THR_UNLIKELY(THR_LOAD_RLX32(&s_thr_verbose) != 0))
         thr_trace_exit(ctx->thread_id, status);
 
     table_lock();
@@ -921,7 +951,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
 {
     uint64_t tid          = LV2_ARG_U64(ctx, 0);
     uint32_t status_addr  = LV2_ARG_PTR(ctx, 1);
-    if (THR_UNLIKELY(thr_log_verbose()))
+    if (THR_UNLIKELY(THR_LOAD_RLX32(&s_thr_verbose) != 0))
         thr_trace_join(tid);
 
     table_lock();
@@ -2117,29 +2147,23 @@ void ps3_fz_exit(ppu_context* ctx, const void* vsave)
         fz_exit_cold(r, (int)tid, d);
     /* Restore the caller's saved record directly instead of copying it into a
      * 48-byte stack temporary; seq advances so "long block" reports stay once
-     * per call. */
-    const uint32_t seq  = r->seq;
-    const uint32_t kind = save->kind;
-    const uint32_t num  = save->num;
-    const uint32_t lr   = save->lr;
-    const uint32_t a0   = save->a[0];
-    const uint32_t a1   = save->a[1];
-    const uint32_t a2   = save->a[2];
-    const uint32_t a3   = save->a[3];
-    const uint32_t a4   = save->a[4];
-    const uint32_t pad  = save->pad;
-    const uint64_t t0   = save->t0;
-    THR_STORE_RLX32((int32_t*)&r->kind, 0);
-    THR_STORE_RLX_U32(&r->num, num);
-    THR_STORE_RLX_U32(&r->lr,  lr);
-    THR_STORE_RLX_U32(&r->seq, seq);
-    THR_STORE_RLX_U32(&r->a[0], a0);
-    THR_STORE_RLX_U32(&r->a[1], a1);
-    THR_STORE_RLX_U32(&r->a[2], a2);
-    THR_STORE_RLX_U32(&r->a[3], a3);
-    THR_STORE_RLX_U32(&r->a[4], a4);
-    THR_STORE_RLX_U32(&r->pad, pad);
-    THR_STORE_RLX64(&r->t0, t0);
+     * per call. Load/restore field pairs as six 64-bit words; only the lr/seq
+     * word needs its high half refreshed with the current seq. */
+    const uint32_t seq = r->seq;
+    const uint64_t w0  = thr_load_pair(&save->kind);
+    const uint64_t w1  = thr_load_pair(&save->lr);
+    const uint64_t w2  = thr_load_pair(&save->a[0]);
+    const uint64_t w3  = thr_load_pair(&save->a[2]);
+    const uint64_t w4  = thr_load_pair(&save->a[4]);
+    const uint64_t w5  = thr_load_pair(&save->t0);
+    const uint32_t kind = THR_PAIR_LO(w0);
+    const uint32_t num  = THR_PAIR_HI(w0);
+    thr_store_pair(&r->kind, THR_PAIR_PACK(0u, num));
+    thr_store_pair(&r->lr,   THR_PAIR_PACK(THR_PAIR_LO(w1), seq));
+    thr_store_pair(&r->a[0], w2);
+    thr_store_pair(&r->a[2], w3);
+    thr_store_pair(&r->a[4], w4);
+    thr_store_pair(&r->t0,   w5);
     THR_STORE_REL32((int32_t*)&r->kind, (int32_t)kind);
 }
 

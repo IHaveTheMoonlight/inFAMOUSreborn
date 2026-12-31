@@ -56,7 +56,7 @@ static VM_NOINLINE int vm_log_verbose_slow(void)
     VM_STORE_RLX32(&s_vm_verbose, v);
     return v;
 }
-static inline int vm_log_verbose(void)
+static VM_NOINLINE int vm_log_verbose(void)
 {
     int v = VM_LOAD_RLX32(&s_vm_verbose);
     if (VM_UNLIKELY(v < 0)) return vm_log_verbose_slow();
@@ -66,11 +66,13 @@ static inline int vm_log_verbose(void)
 /* Cold trace helpers keep formatting out of the map/unmap frames. */
 static VM_NOINLINE void vm_trace_map(uint32_t vsize, uint32_t psize, uint32_t base)
 {
+    if (!vm_log_verbose()) return;
     fprintf(stderr, "[sys_vm] memory_map(vsize=0x%X, psize=0x%X) -> 0x%08X\n",
             vsize, psize, base);
 }
 static VM_NOINLINE void vm_trace_unmap(uint32_t addr)
 {
+    if (!vm_log_verbose()) return;
     fprintf(stderr, "[sys_vm] unmap(0x%08X)\n", addr);
 }
 
@@ -139,8 +141,9 @@ static inline int vm_map_matches_locked(int slot, uint32_t addr)
  * hot direct-bucket path does not inline an unrolled 8-slot scan. */
 static VM_NOINLINE int vm_scan_map_slot_locked(uint32_t addr)
 {
+    /* One packed active+addr word per slot test instead of two field loads. */
     for (int i = 0; i < SYS_VM_MAX; i++) {
-        if (g_sys_vm_maps[i].active == 1 && g_sys_vm_maps[i].addr == addr)
+        if (vm_map_matches_locked(i, addr))
             return i;
     }
     return -1;
@@ -246,7 +249,7 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
     if (addr_out != 0)
         write_be32(addr_out, base);
 
-    if (VM_UNLIKELY(vm_log_verbose()))
+    if (VM_UNLIKELY(VM_LOAD_RLX32(&s_vm_verbose) != 0))
         vm_trace_map(vsize, psize, base);
     return CELL_OK;
 }
@@ -281,7 +284,7 @@ int64_t sys_vm_unmap(ppu_context* ctx)
     s_vm_state.slot_hint = slot;
     vm_unlock();
 
-    if (VM_UNLIKELY(vm_log_verbose()))
+    if (VM_UNLIKELY(VM_LOAD_RLX32(&s_vm_verbose) != 0))
         vm_trace_unmap(addr);
     return CELL_OK;
 }

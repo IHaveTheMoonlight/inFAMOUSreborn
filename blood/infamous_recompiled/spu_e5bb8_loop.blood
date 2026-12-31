@@ -250,12 +250,12 @@ pub fn native_e5bb8_fp16_to_f32_bits(h: u16) -> u32 {
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn e5_fp16x4_be_to_f32(q: [u8], off: u64) -> simd<f32, 4> {
-    let raw = std.bytes.load_u64_le(q, off)
+    let raw = std.bytes.load_u64_be(q, off)
     let h = std.simd.u32x4.from_array([
-        (((raw & 0xFFu64) << 8u64) | ((raw >> 8u64) & 0xFFu64)).to_u32(),
-        ((((raw >> 16u64) & 0xFFu64) << 8u64) | ((raw >> 24u64) & 0xFFu64)).to_u32(),
-        ((((raw >> 32u64) & 0xFFu64) << 8u64) | ((raw >> 40u64) & 0xFFu64)).to_u32(),
-        ((((raw >> 48u64) & 0xFFu64) << 8u64) | ((raw >> 56u64) & 0xFFu64)).to_u32(),
+        ((raw >> 48u64) & 0xFFFFu64).to_u32(),
+        ((raw >> 32u64) & 0xFFFFu64).to_u32(),
+        ((raw >> 16u64) & 0xFFFFu64).to_u32(),
+        (raw & 0xFFFFu64).to_u32(),
     ])
     let zero = std.simd.u32x4.splat(0u32)
     let sign = (h & std.simd.u32x4.splat(0x8000u32)) << std.simd.u32x4.splat(16u32)
@@ -479,6 +479,7 @@ priv fn e5_csflt_155(bits: u32) -> f32 {
 
 @cold
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_wrap_angle_cold(a: f32) -> f32 {
     let pi = std.f32.from_bits(0x40490FDAu32)
     let two_pi = std.f32.from_bits(0x40C90FDAu32)
@@ -578,6 +579,7 @@ priv fn e5_gpr_set_zero(mut gpr: [u32], r: u64) {
 // ----------------------------------------------------------------------------
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_visible_exit(
     mut ls: [u8],
     mut gpr: [u32],

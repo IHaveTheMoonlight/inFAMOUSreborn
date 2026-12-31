@@ -26,6 +26,8 @@ pub struct Mat4 {
     pub r3: simd<f32, 4>
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Mat4.identity() -> Mat4 {
     Mat4 {
         r0: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]),
@@ -35,6 +37,8 @@ pub fn Mat4.identity() -> Mat4 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Mat4.from_rows(
     r0: [f32; 4],
     r1: [f32; 4],
@@ -314,6 +318,19 @@ pub fn native_pm_wwsjob_ls_fill64(mut ls: [u8], dst_addr: u32, byte_len: u32, va
         rem -= 16u64
     }
     let k: u64 = 0u64
+    if rem >= 8u64 && cur + 8u64 <= cap {
+        std.bytes.store_u64_be_slice(
+            mut ls, cur, (val_hi.to_u64() << 32u64) | val_lo.to_u64(),
+        )
+        cur += 8u64
+        rem -= 8u64
+    }
+    if rem >= 4u64 && cur + 4u64 <= cap {
+        std.bytes.store_u32_be_slice(mut ls, cur, val_hi)
+        cur += 4u64
+        rem -= 4u64
+        k = 4u64
+    }
     while rem > 0u64 && cur < cap {
         ls[cur] = pat_bytes[k & 7u64]
         cur += 1u64
@@ -339,6 +356,32 @@ pub fn native_pm_wwsjob_scan_queue(
 ) -> (u32, u32) {
     let idx = start_idx
     let cap = ls.len()
+    // Four 8-byte ring entries per 32-byte load: the header words occupy u32
+    // lanes 0, 2, 4, 6. A non-zero header is non-zero in any byte order.
+    let hdr_mask = std.simd.u32x8.from_array([
+        0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32, 0u32,
+        0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32, 0u32,
+    ])
+    let zero8 = std.simd.u32x8.splat(0u32)
+    if max_slots >= 4u32 {
+        while idx <= max_slots - 4u32 {
+            let off = ((ring_base + (idx << 3u32)) & ps3_cpu_state.SPU_LS_MASK).to_u64()
+            if off + 32u64 > cap || off + 32u64 > ps3_cpu_state.SPU_LS_SIZE {
+                break
+            }
+            let lanes = std.simd.u32x8.load(ls, off) & hdr_mask
+            let nz = std.simd.boolx8.bitmask(lanes != zero8) & 0x55u32
+            if nz != 0u32 {
+                let lane = std.u32.trailing_zeros(nz) >> 1u32
+                let found = idx + lane
+                let hdr = std.bytes.load_u32_be(
+                    ls, off + (lane << 3u32).to_u64(),
+                )
+                return (found, hdr)
+            }
+            idx += 4u32
+        }
+    }
     while idx < max_slots {
         let off = ((ring_base + (idx << 3u32)) & ps3_cpu_state.SPU_LS_MASK).to_u64()
         if off + 4u64 <= cap {
@@ -418,7 +461,7 @@ pub fn native_ppu_table_find_u32(table: [u32], needle: u32) -> i32 {
 //   r4 = u32* needle_ptr
 //   returns r3 = matching index or -1
 @budget(max_heap_allocs: 0)
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) {
     let hdr_ea = ctx.gpr[3].to_u32()
@@ -531,7 +574,7 @@ pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
 // ----------------------------------------------------------------------------
 
 @budget(max_heap_allocs: 0)
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ppu_native_004D3EC0(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) {
     let head_ea = ctx.gpr[3].to_u32()
@@ -615,7 +658,7 @@ pub fn native_mat4_mul_simd(a: Mat4, b: Mat4) -> Mat4 {
 
 // Batch transform N float4 vertices through MVP matrix (256-bit f32x8 + FMA, zero alloc)
 @budget(max_heap_allocs: 0)
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn native_vec4_transform_batch_simd(mvp: Mat4, src: [f32], mut dst: [f32], count: u64) {
     let total = count * 4u64
@@ -992,6 +1035,29 @@ pub fn native_rsx_vtx_bswap_unpack_simd(src_be: [u8], mut dst_le: [u8], vec4_cou
     }
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsx_index16_store16(v: simd<u8, 32>, mut dst_u32: [u32], at: u64) {
+    let b = std.simd.u8x32.to_array(v)
+    dst_u32[at] = b[0].to_u32() | (b[1].to_u32() << 8u32)
+    dst_u32[at + 1u64] = b[2].to_u32() | (b[3].to_u32() << 8u32)
+    dst_u32[at + 2u64] = b[4].to_u32() | (b[5].to_u32() << 8u32)
+    dst_u32[at + 3u64] = b[6].to_u32() | (b[7].to_u32() << 8u32)
+    dst_u32[at + 4u64] = b[8].to_u32() | (b[9].to_u32() << 8u32)
+    dst_u32[at + 5u64] = b[10].to_u32() | (b[11].to_u32() << 8u32)
+    dst_u32[at + 6u64] = b[12].to_u32() | (b[13].to_u32() << 8u32)
+    dst_u32[at + 7u64] = b[14].to_u32() | (b[15].to_u32() << 8u32)
+    dst_u32[at + 8u64] = b[16].to_u32() | (b[17].to_u32() << 8u32)
+    dst_u32[at + 9u64] = b[18].to_u32() | (b[19].to_u32() << 8u32)
+    dst_u32[at + 10u64] = b[20].to_u32() | (b[21].to_u32() << 8u32)
+    dst_u32[at + 11u64] = b[22].to_u32() | (b[23].to_u32() << 8u32)
+    dst_u32[at + 12u64] = b[24].to_u32() | (b[25].to_u32() << 8u32)
+    dst_u32[at + 13u64] = b[26].to_u32() | (b[27].to_u32() << 8u32)
+    dst_u32[at + 14u64] = b[28].to_u32() | (b[29].to_u32() << 8u32)
+    dst_u32[at + 15u64] = b[30].to_u32() | (b[31].to_u32() << 8u32)
+}
+
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], count: u64)
@@ -1008,25 +1074,17 @@ pub fn native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], count: u6
         9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
     ])
     let i: u64 = 0u64
+    // 32 indices (64B) per iteration with two independent 256-bit shuffles.
+    while i + 32u64 <= count {
+        let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, i * 2u64), sw32)
+        let v1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, i * 2u64 + 32u64), sw32)
+        rsx_index16_store16(v0, mut dst_u32, i)
+        rsx_index16_store16(v1, mut dst_u32, i + 16u64)
+        i += 32u64
+    }
     while i + 16u64 <= count {
         let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, i * 2u64), sw32)
-        let b = std.simd.u8x32.to_array(v)
-        dst_u32[i] = b[0].to_u32() | (b[1].to_u32() << 8u32)
-        dst_u32[i + 1u64] = b[2].to_u32() | (b[3].to_u32() << 8u32)
-        dst_u32[i + 2u64] = b[4].to_u32() | (b[5].to_u32() << 8u32)
-        dst_u32[i + 3u64] = b[6].to_u32() | (b[7].to_u32() << 8u32)
-        dst_u32[i + 4u64] = b[8].to_u32() | (b[9].to_u32() << 8u32)
-        dst_u32[i + 5u64] = b[10].to_u32() | (b[11].to_u32() << 8u32)
-        dst_u32[i + 6u64] = b[12].to_u32() | (b[13].to_u32() << 8u32)
-        dst_u32[i + 7u64] = b[14].to_u32() | (b[15].to_u32() << 8u32)
-        dst_u32[i + 8u64] = b[16].to_u32() | (b[17].to_u32() << 8u32)
-        dst_u32[i + 9u64] = b[18].to_u32() | (b[19].to_u32() << 8u32)
-        dst_u32[i + 10u64] = b[20].to_u32() | (b[21].to_u32() << 8u32)
-        dst_u32[i + 11u64] = b[22].to_u32() | (b[23].to_u32() << 8u32)
-        dst_u32[i + 12u64] = b[24].to_u32() | (b[25].to_u32() << 8u32)
-        dst_u32[i + 13u64] = b[26].to_u32() | (b[27].to_u32() << 8u32)
-        dst_u32[i + 14u64] = b[28].to_u32() | (b[29].to_u32() << 8u32)
-        dst_u32[i + 15u64] = b[30].to_u32() | (b[31].to_u32() << 8u32)
+        rsx_index16_store16(v, mut dst_u32, i)
         i += 16u64
     }
     while i + 8u64 <= count {
@@ -1171,6 +1229,7 @@ pub fn native_mat4_transpose_simd(m: Mat4) -> Mat4 {
 }
 
 // Native Blood rewrite of jobmod_e8de8458194f_eDF40_spu_func_0000FFD0/00010000
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn native_jobmod_ffd0_transpose_xform_batch(
     mats: [Mat4],

@@ -492,6 +492,7 @@ priv fn lod_pass(
 
 @cold
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn test_bsp_unaligned(
     ls: [u8],
     node_in: u32,
@@ -547,7 +548,9 @@ priv fn test_bsp_unaligned(
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn test_bsp_deep(
     ls: [u8],
     mut stk: [u32],
@@ -626,6 +629,7 @@ priv fn test_bsp_deep(
 
 @cold
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn test_frustum_bsp_unordered(
     ls: [u8],
     wc: E3WalkCache,
@@ -763,7 +767,9 @@ priv fn qw_overlaps(lo: u32, hi: u32, qw: u32) -> bool {
     (qw.wrapping_add(16u32) > lo) && (qw < hi)
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn load_cache(
     ls: [u8],
     bsp_root: u32,
@@ -975,6 +981,7 @@ priv fn ea_ok_cached(ea: u32, sz: u32, mut cached_pg: u32, vm_len: u64) -> bool 
 
 @cold
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn op10_visible(
     cmd: [u8],
     cur: u64,

@@ -331,6 +331,8 @@ priv struct BspClipEntry {
     pub plane: ps3_core.U128
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn BspClipEntry.zero() -> BspClipEntry {
     BspClipEntry {
         node: 0u32,
@@ -587,17 +589,17 @@ pub fn ppu_native_00369118(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_002AF2F8_sphere_overlap(s0: simd<f32, 4>, s1: simd<f32, 4>) -> bool {
+    let d = s0 - s1
+    let sq = std.simd.f32x4.mul(d, d)
     let a = std.simd.f32x4.to_array(s0)
     let b = std.simd.f32x4.to_array(s1)
-    let dx = a[0] - b[0]
-    let dy = a[1] - b[1]
-    let dz = a[2] - b[2]
-    let dist_sq = (dx * dx + dy * dy) + dz * dz
+    let p = std.simd.f32x4.to_array(sq)
+    let dist_sq = (p[0] + p[1]) + p[2]
     let r_sum = a[3] + b[3]
     r_sum * r_sum > dist_sq
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn ppu_native_002AF2F8_scan_next(
@@ -698,7 +700,7 @@ pub fn native_ppu_00024A10_step_timer(
 //    Each 12-byte descriptor: { size: u32, payload: u32, flags: u32 }.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_002CF5C8_pack_descriptors(
@@ -775,8 +777,39 @@ pub fn ppu_native_00287058_stamp_indices(mut vm: ps3_vm.GuestVm, ptrs_ea: u32, c
         let slot = vm.page_dir[ci]
         if slot >= 0i32 {
             let bswap32 = std.simd.u8x32.from_array(PPU_HOT_BSWAP32_32)
-            let tmp: [u8; 32] = [0u8; 32]
+            let tmp: [u8; 64] = [0u8; 64]
             let i: u64 = 0u64
+            // Two 32-byte BE swizzles (64B = 16 pointers) per iteration.
+            while i + 16u64 <= n {
+                let view = vm.chunks[slot.to_u64()].view_of()
+                let sw0 = std.simd.u8x32.swizzle(
+                    std.simd.u8x32.load(view, off + i * 4u64), bswap32,
+                )
+                let sw1 = std.simd.u8x32.swizzle(
+                    std.simd.u8x32.load(view, off + i * 4u64 + 32u64), bswap32,
+                )
+                std.simd.u8x32.store(sw0, mut tmp, 0u64)
+                std.simd.u8x32.store(sw1, mut tmp, 32u64)
+                let pa = std.simd.u32x8.to_array(std.simd.u32x8.load(tmp, 0u64))
+                let pb = std.simd.u32x8.to_array(std.simd.u32x8.load(tmp, 32u64))
+                vm.write_u32(pa[0] + 4u32, i.to_u32())
+                vm.write_u32(pa[1] + 4u32, (i + 1u64).to_u32())
+                vm.write_u32(pa[2] + 4u32, (i + 2u64).to_u32())
+                vm.write_u32(pa[3] + 4u32, (i + 3u64).to_u32())
+                vm.write_u32(pa[4] + 4u32, (i + 4u64).to_u32())
+                vm.write_u32(pa[5] + 4u32, (i + 5u64).to_u32())
+                vm.write_u32(pa[6] + 4u32, (i + 6u64).to_u32())
+                vm.write_u32(pa[7] + 4u32, (i + 7u64).to_u32())
+                vm.write_u32(pb[0] + 4u32, (i + 8u64).to_u32())
+                vm.write_u32(pb[1] + 4u32, (i + 9u64).to_u32())
+                vm.write_u32(pb[2] + 4u32, (i + 10u64).to_u32())
+                vm.write_u32(pb[3] + 4u32, (i + 11u64).to_u32())
+                vm.write_u32(pb[4] + 4u32, (i + 12u64).to_u32())
+                vm.write_u32(pb[5] + 4u32, (i + 13u64).to_u32())
+                vm.write_u32(pb[6] + 4u32, (i + 14u64).to_u32())
+                vm.write_u32(pb[7] + 4u32, (i + 15u64).to_u32())
+                i += 16u64
+            }
             while i + 8u64 <= n {
                 let sw = std.simd.u8x32.swizzle(
                     std.simd.u8x32.load(

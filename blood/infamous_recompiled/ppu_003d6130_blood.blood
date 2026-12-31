@@ -80,6 +80,28 @@ pub fn native_ppu_003d6130_emit(
     // exact number of 8-byte commands to emit before touching guest memory.
     let mask: u32 = 0u32
     let i: u64 = 0u64
+    // 4 records (16 bytes) per unrolled pair of big-endian loads.
+    while i + 4u64 <= count {
+        let q0 = std.bytes.load_u64_be(vm, src_off + i * 4u64)
+        let q1 = std.bytes.load_u64_be(vm, src_off + i * 4u64 + 8u64)
+        let s0 = ((q0 >> 48u64) & 0xFFFFu64).to_u32()
+        let s1 = ((q0 >> 16u64) & 0xFFFFu64).to_u32()
+        let s2 = ((q1 >> 48u64) & 0xFFFFu64).to_u32()
+        let s3 = ((q1 >> 16u64) & 0xFFFFu64).to_u32()
+        if (s0 & 0x20u32) == 0u32 {
+            mask = mask | (1u32 << (s0 & 0x1Fu32))
+        }
+        if (s1 & 0x20u32) == 0u32 {
+            mask = mask | (1u32 << (s1 & 0x1Fu32))
+        }
+        if (s2 & 0x20u32) == 0u32 {
+            mask = mask | (1u32 << (s2 & 0x1Fu32))
+        }
+        if (s3 & 0x20u32) == 0u32 {
+            mask = mask | (1u32 << (s3 & 0x1Fu32))
+        }
+        i += 4u64
+    }
     // 2 records (8 bytes) per big-endian load; halves the preflight loads.
     while i + 2u64 <= count {
         let q = std.bytes.load_u64_be(vm, src_off + i * 4u64)
@@ -119,6 +141,39 @@ pub fn native_ppu_003d6130_emit(
 
     // First loop: one 8-byte command per source record, in source order.
     let j: u64 = 0u64
+    while j + 4u64 <= count {
+        let q0 = std.bytes.load_u64_be(vm, src_off + j * 4u64)
+        let q1 = std.bytes.load_u64_be(vm, src_off + j * 4u64 + 8u64)
+        let sel0 = ((q0 >> 48u64) & 0xFFFFu64).to_u16()
+        let pay0 = (q0 >> 32u64) & 0xFFFFu64
+        let sel1 = ((q0 >> 16u64) & 0xFFFFu64).to_u16()
+        let pay1 = q0 & 0xFFFFu64
+        let sel2 = ((q1 >> 48u64) & 0xFFFFu64).to_u16()
+        let pay2 = (q1 >> 32u64) & 0xFFFFu64
+        let sel3 = ((q1 >> 16u64) & 0xFFFFu64).to_u16()
+        let pay3 = q1 & 0xFFFFu64
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(),
+            (emit_word0_for_selector(sel0).to_u64() << 32u64) | pay0,
+        )
+        cursor = cursor + 8u32
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(),
+            (emit_word0_for_selector(sel1).to_u64() << 32u64) | pay1,
+        )
+        cursor = cursor + 8u32
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(),
+            (emit_word0_for_selector(sel2).to_u64() << 32u64) | pay2,
+        )
+        cursor = cursor + 8u32
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(),
+            (emit_word0_for_selector(sel3).to_u64() << 32u64) | pay3,
+        )
+        cursor = cursor + 8u32
+        j += 4u64
+    }
     while j + 2u64 <= count {
         let q = std.bytes.load_u64_be(vm, src_off + j * 4u64)
         let sel0 = ((q >> 48u64) & 0xFFFFu64).to_u16()

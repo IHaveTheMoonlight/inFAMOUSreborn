@@ -704,6 +704,7 @@ pub fn native_jobmod_5334_transform_obb_simd(
 
 @cold
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cull_qaabb_batch8_slow(
     b: [u8],
     c0x_s: f32, c0y_s: f32, c0z_s: f32, d0_s: f32, e0x_s: f32, e0y_s: f32, e0z_s: f32,
@@ -783,6 +784,7 @@ priv fn qaabb_eval_plane(
 
 @cold
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cull_qaabb_batch8_mixed(
     b: [u8],
     q_lo: simd<u8, 32>, q_hi: simd<u8, 32>,

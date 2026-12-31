@@ -121,31 +121,35 @@ priv struct Edf40State {
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn edf40_load_state(regs: [u32]) -> Edf40State {
+    // The 24 words of Edf40State occupy regs[0..24] in field order.
+    let v0 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(regs, 0u64))
+    let v1 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(regs, 8u64))
+    let v2 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(regs, 16u64))
     Edf40State {
-        r1: regs[EDF40_REG_R1],
-        r2: regs[EDF40_REG_R2],
-        r3: regs[EDF40_REG_R3],
-        r5: regs[EDF40_REG_R5],
-        r72: regs[EDF40_REG_R72],
-        r80: regs[EDF40_REG_R80],
-        r81: regs[EDF40_REG_R81],
-        r82: regs[EDF40_REG_R82],
-        r83: regs[EDF40_REG_R83],
-        r84: regs[EDF40_REG_R84],
-        r85: regs[EDF40_REG_R85],
-        r86: regs[EDF40_REG_R86],
-        r87: regs[EDF40_REG_R87],
-        r88: regs[EDF40_REG_R88],
-        r89: regs[EDF40_REG_R89],
-        r90: regs[EDF40_REG_R90],
-        r91: regs[EDF40_REG_R91],
-        r92: regs[EDF40_REG_R92],
-        r93: regs[EDF40_REG_R93],
-        r94: regs[EDF40_REG_R94],
-        r95: regs[EDF40_REG_R95],
-        r96: regs[EDF40_REG_R96],
-        r104: regs[EDF40_REG_R104],
-        r106: regs[EDF40_REG_R106],
+        r1: v0[0],
+        r2: v0[1],
+        r3: v0[2],
+        r5: v0[3],
+        r72: v0[4],
+        r80: v0[5],
+        r81: v0[6],
+        r82: v0[7],
+        r83: v1[0],
+        r84: v1[1],
+        r85: v1[2],
+        r86: v1[3],
+        r87: v1[4],
+        r88: v1[5],
+        r89: v1[6],
+        r90: v1[7],
+        r91: v2[0],
+        r92: v2[1],
+        r93: v2[2],
+        r94: v2[3],
+        r95: v2[4],
+        r96: v2[5],
+        r104: v2[6],
+        r106: v2[7],
     }
 }
 
@@ -153,30 +157,18 @@ priv fn edf40_load_state(regs: [u32]) -> Edf40State {
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn edf40_save_state(mut regs: [u32], s: Edf40State) {
-    regs[EDF40_REG_R1] = s.r1
-    regs[EDF40_REG_R2] = s.r2
-    regs[EDF40_REG_R3] = s.r3
-    regs[EDF40_REG_R5] = s.r5
-    regs[EDF40_REG_R72] = s.r72
-    regs[EDF40_REG_R80] = s.r80
-    regs[EDF40_REG_R81] = s.r81
-    regs[EDF40_REG_R82] = s.r82
-    regs[EDF40_REG_R83] = s.r83
-    regs[EDF40_REG_R84] = s.r84
-    regs[EDF40_REG_R85] = s.r85
-    regs[EDF40_REG_R86] = s.r86
-    regs[EDF40_REG_R87] = s.r87
-    regs[EDF40_REG_R88] = s.r88
-    regs[EDF40_REG_R89] = s.r89
-    regs[EDF40_REG_R90] = s.r90
-    regs[EDF40_REG_R91] = s.r91
-    regs[EDF40_REG_R92] = s.r92
-    regs[EDF40_REG_R93] = s.r93
-    regs[EDF40_REG_R94] = s.r94
-    regs[EDF40_REG_R95] = s.r95
-    regs[EDF40_REG_R96] = s.r96
-    regs[EDF40_REG_R104] = s.r104
-    regs[EDF40_REG_R106] = s.r106
+    let v0 = std.simd.u32x8.from_array([
+        s.r1, s.r2, s.r3, s.r5, s.r72, s.r80, s.r81, s.r82,
+    ])
+    let v1 = std.simd.u32x8.from_array([
+        s.r83, s.r84, s.r85, s.r86, s.r87, s.r88, s.r89, s.r90,
+    ])
+    let v2 = std.simd.u32x8.from_array([
+        s.r91, s.r92, s.r93, s.r94, s.r95, s.r96, s.r104, s.r106,
+    ])
+    std.simd.u32x8.store_slice(v0, mut regs, 0u64)
+    std.simd.u32x8.store_slice(v1, mut regs, 8u64)
+    std.simd.u32x8.store_slice(v2, mut regs, 16u64)
 }
 
 // Big-endian 32-bit LS load with the lifted 4-byte alignment mask.
@@ -256,6 +248,16 @@ priv fn edf40_dma_get(
         let v = std.simd.u8x16.load(vm, vm_off + i)
         std.simd.u8x16.store(v, mut ls, ls_off + i)
         i += 16u64
+    }
+    if i + 8u64 <= n {
+        let v = std.bytes.load_u64_le(vm, vm_off + i)
+        std.bytes.store_u64_le_slice(mut ls, ls_off + i, v)
+        i += 8u64
+    }
+    if i + 4u64 <= n {
+        let v = std.bytes.load_u32_le(vm, vm_off + i)
+        std.bytes.store_u32_le_slice(mut ls, ls_off + i, v)
+        i += 4u64
     }
     while i < n {
         ls[ls_off + i] = vm[vm_off + i]

@@ -55,11 +55,17 @@ priv fn scene_store_be32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
+// Load a big-endian f32 x/y/z triple with one 64-bit load (x in the high
+// word, y in the low word) plus one 32-bit load (z).
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn scene_load_be_f32(vm: [u8], off: u64) -> f32 {
-    std.f32.from_bits(std.bytes.load_u32_be(vm, off))
+priv fn scene_load_be_f32x3(vm: [u8], off: u64) -> (f32, f32, f32) {
+    let xy = std.bytes.load_u64_be(vm, off)
+    let x = std.f32.from_bits((xy >> 32u64).to_u32())
+    let y = std.f32.from_bits(xy.to_u32())
+    let z = std.f32.from_bits(std.bytes.load_u32_be(vm, off + 8u64))
+    (x, y, z)
 }
 
 @inline(always)
@@ -402,9 +408,7 @@ priv fn scene_sphere_test_one(
 ) -> bool {
     if !scene_pos_in_bounds(vm_len, obj_ea, pos_off) { return false }
     let base = obj_ea.to_u64() + pos_off.to_u64()
-    let x = scene_load_be_f32(vm, base)
-    let y = scene_load_be_f32(vm, base + 4u64)
-    let z = scene_load_be_f32(vm, base + 8u64)
+    let (x, y, z) = scene_load_be_f32x3(vm, base)
     let dx = x - ref_x
     let dy = y - ref_y
     let dz = z - ref_z
@@ -470,36 +474,18 @@ pub fn native_scene_sphere_dist_batch_f32x4(
             let b6 = pa[6].to_u64() + pos_off64
             let b7 = pa[7].to_u64() + pos_off64
 
-            let x8 = std.simd.f32x8.from_array([
-                scene_load_be_f32(vm, b0),
-                scene_load_be_f32(vm, b1),
-                scene_load_be_f32(vm, b2),
-                scene_load_be_f32(vm, b3),
-                scene_load_be_f32(vm, b4),
-                scene_load_be_f32(vm, b5),
-                scene_load_be_f32(vm, b6),
-                scene_load_be_f32(vm, b7),
-            ])
-            let y8 = std.simd.f32x8.from_array([
-                scene_load_be_f32(vm, b0 + 4u64),
-                scene_load_be_f32(vm, b1 + 4u64),
-                scene_load_be_f32(vm, b2 + 4u64),
-                scene_load_be_f32(vm, b3 + 4u64),
-                scene_load_be_f32(vm, b4 + 4u64),
-                scene_load_be_f32(vm, b5 + 4u64),
-                scene_load_be_f32(vm, b6 + 4u64),
-                scene_load_be_f32(vm, b7 + 4u64),
-            ])
-            let z8 = std.simd.f32x8.from_array([
-                scene_load_be_f32(vm, b0 + 8u64),
-                scene_load_be_f32(vm, b1 + 8u64),
-                scene_load_be_f32(vm, b2 + 8u64),
-                scene_load_be_f32(vm, b3 + 8u64),
-                scene_load_be_f32(vm, b4 + 8u64),
-                scene_load_be_f32(vm, b5 + 8u64),
-                scene_load_be_f32(vm, b6 + 8u64),
-                scene_load_be_f32(vm, b7 + 8u64),
-            ])
+            let (x0, y0, z0) = scene_load_be_f32x3(vm, b0)
+            let (x1, y1, z1) = scene_load_be_f32x3(vm, b1)
+            let (x2, y2, z2) = scene_load_be_f32x3(vm, b2)
+            let (x3, y3, z3) = scene_load_be_f32x3(vm, b3)
+            let (x4, y4, z4) = scene_load_be_f32x3(vm, b4)
+            let (x5, y5, z5) = scene_load_be_f32x3(vm, b5)
+            let (x6, y6, z6) = scene_load_be_f32x3(vm, b6)
+            let (x7, y7, z7) = scene_load_be_f32x3(vm, b7)
+
+            let x8 = std.simd.f32x8.from_array([x0, x1, x2, x3, x4, x5, x6, x7])
+            let y8 = std.simd.f32x8.from_array([y0, y1, y2, y3, y4, y5, y6, y7])
+            let z8 = std.simd.f32x8.from_array([z0, z1, z2, z3, z4, z5, z6, z7])
 
             let dx = x8 - ref_xv
             let dy = y8 - ref_yv

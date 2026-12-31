@@ -32,7 +32,7 @@ namespace ps3_rsx_backend
 // i32 return overflow, or insufficient buffer capacity (nothing is written
 // on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_occ_clear_depth_f32x4(
@@ -89,7 +89,7 @@ pub fn native_rsx_occ_clear_depth_f32x4(
 // `occluder_max_z`, i32 overflow, or insufficient buffer capacity (nothing
 // is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_occ_raster_rect_min_z(
@@ -245,7 +245,7 @@ pub fn native_rsx_occ_raster_rect_min_z(
 // (empty clamped rect or NDC z entirely outside [0, 1]), 2 on near-plane
 // clipping, or -1 on invalid/OOB inputs (output untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_occ_project_aabb_ndc(
@@ -480,7 +480,7 @@ priv fn occ_scan_rect_visible(
 // (including zero dimensions, non-finite rect values, insufficient slices,
 // or i32 count overflow).  `out_vis` is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_occ_test_rects_batch(

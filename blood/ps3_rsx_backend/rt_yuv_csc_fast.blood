@@ -85,28 +85,70 @@ priv fn ycsc_k_shift8_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
     )
 }
 
-// Finish one full 2x2 chroma block from the four-pixel RGB sums (sum / 4) and
-// write clamped Cb/Cr bytes at `cidx`.
+// Finish four full 2x2 chroma blocks at once from their four-pixel RGB sums
+// (sum / 4) and write clamped Cb/Cr bytes at cidx..cidx+3.
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn ycsc_k_store_chroma_full_block(
-    sum_r: i32,
-    sum_g: i32,
-    sum_b: i32,
+priv fn ycsc_k_store_chroma_full_block4(
+    sum_r: simd<i32, 4>,
+    sum_g: simd<i32, 4>,
+    sum_b: simd<i32, 4>,
     mut out_cb: [u8],
     mut out_cr: [u8],
     cidx: u64,
 ) {
-    let avg_r = sum_r >> 2i32
-    let avg_g = sum_g >> 2i32
-    let avg_b = sum_b >> 2i32
-    let cb_raw = ((-26i32 * avg_r - 87i32 * avg_g + 112i32 * avg_b + 128i32) >> 8i32) + 128i32
-    let cr_raw = ((112i32 * avg_r - 102i32 * avg_g - 10i32 * avg_b + 128i32) >> 8i32) + 128i32
-    let cb_val = ycsc_k_clamp_i32(cb_raw, 16i32, 240i32)
-    let cr_val = ycsc_k_clamp_i32(cr_raw, 16i32, 240i32)
-    out_cb[cidx] = cb_val.to_u32().to_u8()
-    out_cr[cidx] = cr_val.to_u32().to_u8()
+    let avg_r = std.simd.i32x4.to_f32(sum_r >> 2i32)
+    let avg_g = std.simd.i32x4.to_f32(sum_g >> 2i32)
+    let avg_b = std.simd.i32x4.to_f32(sum_b >> 2i32)
+    let bias128 = std.simd.f32x4.splat(128.0f32)
+    let cb_num = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.sub(
+                std.simd.f32x4.mul(std.simd.f32x4.splat(-26.0f32), avg_r),
+                std.simd.f32x4.mul(std.simd.f32x4.splat(87.0f32), avg_g),
+            ),
+            std.simd.f32x4.mul(std.simd.f32x4.splat(112.0f32), avg_b),
+        ),
+        bias128,
+    )
+    let cr_num = std.simd.f32x4.sub(
+        std.simd.f32x4.sub(
+            std.simd.f32x4.mul(std.simd.f32x4.splat(112.0f32), avg_r),
+            std.simd.f32x4.mul(std.simd.f32x4.splat(102.0f32), avg_g),
+        ),
+        std.simd.f32x4.mul(std.simd.f32x4.splat(10.0f32), avg_b),
+    )
+    let cr_num_b = std.simd.f32x4.add(cr_num, bias128)
+    let add128 = std.simd.i32x4.splat(128i32)
+    let cb_val = std.simd.i32x4.clamp(
+        std.simd.i32x4.wrapping_add(
+            ycsc_k_shift8_f32x4(cb_num), add128,
+        ),
+        16i32,
+        240i32,
+    )
+    let cr_val = std.simd.i32x4.clamp(
+        std.simd.i32x4.wrapping_add(
+            ycsc_k_shift8_f32x4(cr_num_b), add128,
+        ),
+        16i32,
+        240i32,
+    )
+    let cba = std.simd.i32x4.to_array(cb_val)
+    let cra = std.simd.i32x4.to_array(cr_val)
+    std.bytes.store_u32_le_slice(
+        mut out_cb,
+        cidx,
+        cba[0].to_u32() | (cba[1].to_u32() << 8u32) |
+            (cba[2].to_u32() << 16u32) | (cba[3].to_u32() << 24u32),
+    )
+    std.bytes.store_u32_le_slice(
+        mut out_cr,
+        cidx,
+        cra[0].to_u32() | (cra[1].to_u32() << 8u32) |
+            (cra[2].to_u32() << 16u32) | (cra[3].to_u32() << 24u32),
+    )
 }
 
 // Squared channel differences for four RGBA8 pixels, grouped as [R, G, B, A].
@@ -324,17 +366,19 @@ pub fn native_rsx_rgba8_to_ycbcr709_420(
                     std.simd.u8x32.usdot(zero_i32x8, comb23, ones32),
                 )
                 let cidx = by * cw + bx
-                ycsc_k_store_chroma_full_block(
-                    s01[0], s01[1], s01[2], mut out_cb, mut out_cr, cidx,
-                )
-                ycsc_k_store_chroma_full_block(
-                    s01[4], s01[5], s01[6], mut out_cb, mut out_cr, cidx + 1u64,
-                )
-                ycsc_k_store_chroma_full_block(
-                    s23[0], s23[1], s23[2], mut out_cb, mut out_cr, cidx + 2u64,
-                )
-                ycsc_k_store_chroma_full_block(
-                    s23[4], s23[5], s23[6], mut out_cb, mut out_cr, cidx + 3u64,
+                ycsc_k_store_chroma_full_block4(
+                    std.simd.i32x4.from_array([
+                        s01[0], s01[4], s23[0], s23[4],
+                    ]),
+                    std.simd.i32x4.from_array([
+                        s01[1], s01[5], s23[1], s23[5],
+                    ]),
+                    std.simd.i32x4.from_array([
+                        s01[2], s01[6], s23[2], s23[6],
+                    ]),
+                    mut out_cb,
+                    mut out_cr,
+                    cidx,
                 )
                 bx += 4u64
             }

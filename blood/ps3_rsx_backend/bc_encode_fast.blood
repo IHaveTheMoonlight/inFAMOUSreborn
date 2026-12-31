@@ -180,6 +180,98 @@ priv fn bc_enc_pick4_selector_byte(
         (lanes[2] << 4u32) | (lanes[3] << 6u32)
 }
 
+// One nearest-palette step for four BC4 texels at once (f32x4 lanes hold one
+// texel each). Strict `<` keeps the lowest palette index on ties, matching the
+// scalar selector loop.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bc_enc_pal_step4(
+    v: simd<f32, 4>,
+    pal_v: simd<f32, 4>,
+    idx_v: simd<u32, 4>,
+    best_d: simd<f32, 4>,
+    best_i: simd<u32, 4>,
+) -> (simd<f32, 4>, simd<u32, 4>) {
+    let diff = std.simd.f32x4.abs(std.simd.f32x4.sub(v, pal_v))
+    let d2 = std.simd.f32x4.mul(diff, diff)
+    let better = d2 < best_d
+    (
+        std.simd.f32x4.select(better, d2, best_d),
+        std.simd.u32x4.select(better, idx_v, best_i),
+    )
+}
+
+// Pick the nearest of eight BC4 palette entries for four texels, returning
+// their four 3-bit selectors packed into 12 bits (texel 0 in bits 0..2).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bc_enc_pick4_palette_chunk(
+    t0: u32,
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    pal: [u32; 8],
+) -> u32 {
+    let v = std.simd.f32x4.from_array([
+        t0.to_f32(), t1.to_f32(), t2.to_f32(), t3.to_f32(),
+    ])
+    let best_d = std.simd.f32x4.splat(1.0e30f32)
+    let best_i = std.simd.u32x4.splat(0u32)
+    let (d0, i0) = bc_enc_pal_step4(
+        v, std.simd.f32x4.splat(pal[0].to_f32()),
+        std.simd.u32x4.splat(0u32), best_d, best_i,
+    )
+    best_d = d0
+    best_i = i0
+    let (d1, i1) = bc_enc_pal_step4(
+        v, std.simd.f32x4.splat(pal[1].to_f32()),
+        std.simd.u32x4.splat(1u32), best_d, best_i,
+    )
+    best_d = d1
+    best_i = i1
+    let (d2, i2) = bc_enc_pal_step4(
+        v, std.simd.f32x4.splat(pal[2].to_f32()),
+        std.simd.u32x4.splat(2u32), best_d, best_i,
+    )
+    best_d = d2
+    best_i = i2
+    let (d3, i3) = bc_enc_pal_step4(
+        v, std.simd.f32x4.splat(pal[3].to_f32()),
+        std.simd.u32x4.splat(3u32), best_d, best_i,
+    )
+    best_d = d3
+    best_i = i3
+    let (d4, i4) = bc_enc_pal_step4(
+        v, std.simd.f32x4.splat(pal[4].to_f32()),
+        std.simd.u32x4.splat(4u32), best_d, best_i,
+    )
+    best_d = d4
+    best_i = i4
+    let (d5, i5) = bc_enc_pal_step4(
+        v, std.simd.f32x4.splat(pal[5].to_f32()),
+        std.simd.u32x4.splat(5u32), best_d, best_i,
+    )
+    best_d = d5
+    best_i = i5
+    let (d6, i6) = bc_enc_pal_step4(
+        v, std.simd.f32x4.splat(pal[6].to_f32()),
+        std.simd.u32x4.splat(6u32), best_d, best_i,
+    )
+    best_d = d6
+    best_i = i6
+    let (d7, i7) = bc_enc_pal_step4(
+        v, std.simd.f32x4.splat(pal[7].to_f32()),
+        std.simd.u32x4.splat(7u32), best_d, best_i,
+    )
+    best_d = d7
+    best_i = i7
+    let lanes = std.simd.u32x4.to_array(best_i)
+    lanes[0] | (lanes[1] << 3u32) |
+        (lanes[2] << 6u32) | (lanes[3] << 9u32)
+}
+
 // ----------------------------------------------------------------------------
 // BC1/DXT1 opaque block encoder (16 RGBA8 pixels, row-major 4x4).
 //
@@ -450,52 +542,17 @@ pub fn native_rsx_bc4_encode_block(vals16: [u8], mut out_block: [u8]) -> i32 {
             (2u32 * a0 + 5u32 * a1) / 7u32,
             (a0 + 6u32 * a1) / 7u32,
         ]
-        let pal_a = std.simd.u8x16.from_array([
-            pal[0].to_u8(), 0u8, 0u8, 0u8,
-            pal[1].to_u8(), 0u8, 0u8, 0u8,
-            pal[2].to_u8(), 0u8, 0u8, 0u8,
-            pal[3].to_u8(), 0u8, 0u8, 0u8,
-        ])
-        let pal_b = std.simd.u8x16.from_array([
-            pal[4].to_u8(), 0u8, 0u8, 0u8,
-            pal[5].to_u8(), 0u8, 0u8, 0u8,
-            pal[6].to_u8(), 0u8, 0u8, 0u8,
-            pal[7].to_u8(), 0u8, 0u8, 0u8,
-        ])
-        let lane_mask = std.simd.u8x16.from_array([
-            0xFFu8, 0u8, 0u8, 0u8,
-            0xFFu8, 0u8, 0u8, 0u8,
-            0xFFu8, 0u8, 0u8, 0u8,
-            0xFFu8, 0u8, 0u8, 0u8,
-        ])
-        let zero32 = std.simd.u32x4.splat(0u32)
         let k: u64 = 0u64
         while k < 16u64 {
-            let v16 = std.simd.u8x16.splat(vals[k]) & lane_mask
-            let da = std.simd.u8x16.wrapping_sub(
-                std.simd.u8x16.max(pal_a, v16),
-                std.simd.u8x16.min(pal_a, v16),
+            let chunk = bc_enc_pick4_palette_chunk(
+                vals[k].to_u32(),
+                vals[k + 1u64].to_u32(),
+                vals[k + 2u64].to_u32(),
+                vals[k + 3u64].to_u32(),
+                pal,
             )
-            let db = std.simd.u8x16.wrapping_sub(
-                std.simd.u8x16.max(pal_b, v16),
-                std.simd.u8x16.min(pal_b, v16),
-            )
-            let dist_a = std.simd.u8x16.udot(zero32, da, da)
-            let dist_b = std.simd.u8x16.udot(zero32, db, db)
-            let min_d = std.simd.u32x4.reduce_min(
-                std.simd.u32x4.min(dist_a, dist_b),
-            )
-            let minv = std.simd.u32x4.splat(min_d)
-            let eq_a = std.simd.boolx4.bitmask(dist_a == minv)
-            let best_i = if eq_a != 0u32 {
-                std.u32.trailing_zeros(eq_a)
-            } else {
-                4u32 + std.u32.trailing_zeros(
-                    std.simd.boolx4.bitmask(dist_b == minv),
-                )
-            }
-            packed = packed | (best_i.to_u64() << (k * 3u64))
-            k += 1u64
+            packed = packed | (chunk.to_u64() << (k * 3u64))
+            k += 4u64
         }
     }
 

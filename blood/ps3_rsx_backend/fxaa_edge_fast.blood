@@ -91,6 +91,58 @@ priv fn fxaa_edge_blend_channel8(
     std.simd.f32x8.to_u32(std.simd.f32x8.add(clamped, half))
 }
 
+// Blend one channel for four pixels, matching fxaa_edge_blend_rgb lane-for-lane.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fxaa_edge_blend_channel4(
+    c: simd<f32, 4>,
+    a: simd<f32, 4>,
+    b: simd<f32, 4>,
+    weight: simd<f32, 4>,
+    zero: simd<f32, 4>,
+    half: simd<f32, 4>,
+) -> simd<u32, 4> {
+    let avg = std.simd.f32x4.mul(std.simd.f32x4.add(a, b), half)
+    let v = std.simd.f32x4.add(
+        c,
+        std.simd.f32x4.mul(std.simd.f32x4.sub(avg, c), weight),
+    )
+    let safe = std.simd.f32x4.select(v != v, zero, v)
+    let clamped = std.simd.f32x4.clamp(safe, 0.0f32, 255.0f32)
+    std.simd.f32x4.to_u32(std.simd.f32x4.add(clamped, half))
+}
+
+// Blend four packed RGBA8 center pixels toward the average of two packed
+// neighbor pixel planes. Alpha is copied through bit-exact.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fxaa_edge_blend_words4(
+    cw: simd<u32, 4>,
+    n0w: simd<u32, 4>,
+    n1w: simd<u32, 4>,
+    weight: simd<f32, 4>,
+    zero: simd<f32, 4>,
+    half: simd<f32, 4>,
+    mask4: simd<u32, 4>,
+    alpha_mask4: simd<u32, 4>,
+) -> simd<u32, 4> {
+    let cr = std.simd.u32x4.to_f32(cw & mask4)
+    let cg = std.simd.u32x4.to_f32((cw >> 8u32) & mask4)
+    let cb = std.simd.u32x4.to_f32((cw >> 16u32) & mask4)
+    let n0r = std.simd.u32x4.to_f32(n0w & mask4)
+    let n0g = std.simd.u32x4.to_f32((n0w >> 8u32) & mask4)
+    let n0b = std.simd.u32x4.to_f32((n0w >> 16u32) & mask4)
+    let n1r = std.simd.u32x4.to_f32(n1w & mask4)
+    let n1g = std.simd.u32x4.to_f32((n1w >> 8u32) & mask4)
+    let n1b = std.simd.u32x4.to_f32((n1w >> 16u32) & mask4)
+    let r = fxaa_edge_blend_channel4(cr, n0r, n1r, weight, zero, half)
+    let g = fxaa_edge_blend_channel4(cg, n0g, n1g, weight, zero, half)
+    let b = fxaa_edge_blend_channel4(cb, n0b, n1b, weight, zero, half)
+    r | (g << 8u32) | (b << 16u32) | (cw & alpha_mask4)
+}
+
 // Blend eight packed RGBA8 center pixels toward the average of two packed
 // neighbor pixel planes. Alpha is copied through bit-exact.
 @inline(always)
@@ -504,6 +556,11 @@ pub fn native_rsx_fxaa_blend_2d_rgba8(
     let zero8 = std.simd.f32x8.splat(0.0f32)
     let half8 = std.simd.f32x8.splat(0.5f32)
     let weight8 = std.simd.f32x8.splat(blend_weight)
+    let mask4 = std.simd.u32x4.splat(0xFFu32)
+    let alpha_mask4 = std.simd.u32x4.splat(0xFF000000u32)
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let half4 = std.simd.f32x4.splat(0.5f32)
+    let weight4 = std.simd.f32x4.splat(blend_weight)
     let y: u32 = 0u32
     while y < height {
         let row = y.to_u64() * w
@@ -577,6 +634,46 @@ pub fn native_rsx_fxaa_blend_2d_rgba8(
                         std.simd.u32x8.store(out, mut dst_rgba, off)
                     }
                     x += 8u64
+                }
+                while x + 4u64 < w {
+                    let idx = row + x
+                    let off = row_off + x * 4u64
+                    let da = std.simd.u8x16.to_array(
+                        std.simd.u8x16.load_tail(edge_dir, idx, 0u8),
+                    )
+                    let is_v = std.simd.boolx4.from_array([
+                        da[0] == 1u8, da[1] == 1u8,
+                        da[2] == 1u8, da[3] == 1u8,
+                    ])
+                    let is_h = std.simd.boolx4.from_array([
+                        da[0] == 2u8, da[1] == 2u8,
+                        da[2] == 2u8, da[3] == 2u8,
+                    ])
+                    let cw = std.simd.u32x4.load(src_rgba, off)
+                    if std.simd.boolx4.bitmask(is_v | is_h) == 0u32 {
+                        std.simd.u32x4.store(cw, mut dst_rgba, off)
+                    } else {
+                        let uw = std.simd.u32x4.load(
+                            src_rgba, up_off + x * 4u64,
+                        )
+                        let dw = std.simd.u32x4.load(
+                            src_rgba, dn_off + x * 4u64,
+                        )
+                        let vert = fxaa_edge_blend_words4(
+                            cw, uw, dw, weight4, zero4, half4,
+                            mask4, alpha_mask4,
+                        )
+                        let lw = std.simd.u32x4.load(src_rgba, off - 4u64)
+                        let rw = std.simd.u32x4.load(src_rgba, off + 4u64)
+                        let horiz = fxaa_edge_blend_words4(
+                            cw, lw, rw, weight4, zero4, half4,
+                            mask4, alpha_mask4,
+                        )
+                        let with_v = std.simd.u32x4.select(is_v, vert, cw)
+                        let out = std.simd.u32x4.select(is_h, horiz, with_v)
+                        std.simd.u32x4.store(out, mut dst_rgba, off)
+                    }
+                    x += 4u64
                 }
                 while x + 1u64 < w {
                     let idx = row + x

@@ -30,7 +30,7 @@ namespace ps3_rsx_backend
 // `out_weights` has fewer than 2 * radius + 1 elements. Output is untouched
 // on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_gaussian_weights_1d(
@@ -111,7 +111,7 @@ priv fn pcf_k_blur_tap_scalar(
 // Returns width, or -1 when width is 0 / overflows i32, radius is outside
 // 1..15, or any slice is too short. Destination is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_separable_blur_r32f_row(
@@ -200,7 +200,7 @@ pub fn native_rsx_separable_blur_r32f_row(
 // `count` elements. Outputs are untouched on error; count == 0 writes nothing
 // and returns 0.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vsm_pack_moments_f32x4(
@@ -284,7 +284,7 @@ pub fn native_rsx_vsm_pack_moments_f32x4(
 // or any slice has fewer than `count` elements. Output is untouched on error;
 // count == 0 writes nothing and returns 0.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_slope_depth_bias_batch(

@@ -196,7 +196,7 @@ priv fn evsm_k_chebyshev_x8(
 // (0, 40], count overflows i32, or either slice is too short. Output is
 // untouched on error; count == 0 writes nothing and returns 0.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_evsm_warp_depth_batch(
@@ -388,7 +388,7 @@ priv fn evsm_k_blur5_pixel(
 // than width * 4 elements. Output is untouched on error; width == 0 writes
 // nothing and returns 0.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_evsm_blur5_row_f32x4(
@@ -481,7 +481,7 @@ pub fn native_rsx_evsm_blur5_row_f32x4(
 // [0, 1), count overflows i32, or any slice is too short. Output is untouched
 // on error; count == 0 writes nothing and returns 0.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_evsm_chebyshev_batch(

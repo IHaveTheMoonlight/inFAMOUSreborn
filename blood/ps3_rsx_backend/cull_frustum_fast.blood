@@ -68,7 +68,7 @@ priv fn cull_fr_pack_mask8(mask: u32) -> u64 {
 // iteration with the same per-plane expression order. Returns the visible box
 // count, or -1 on OOB/capacity failure (out_vis_mask is untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_frustum_cull_aabb_batch(
@@ -245,7 +245,7 @@ pub fn native_rsx_frustum_cull_aabb_batch(
 // iteration. Returns the visible sphere count, or -1 on OOB/capacity failure
 // (output untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_frustum_cull_sphere_batch(
@@ -403,7 +403,7 @@ priv fn cull_fr_hiz_pixel(
     cull_fr_max2_nan(top, bot)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_hiz_downsample_max_2x2(
@@ -517,7 +517,7 @@ pub fn native_rsx_hiz_downsample_max_2x2(
 // expression order. Returns the number of objects classified (`count`), or
 // -1 on OOB/capacity failure (out_lod is untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_select_lod_batch(

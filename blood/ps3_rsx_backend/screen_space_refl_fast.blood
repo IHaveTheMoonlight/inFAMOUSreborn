@@ -124,7 +124,7 @@ priv fn ssr_k_normalize3_x8(
 // Returns count, or -1 when count overflows the non-negative i32 range or any
 // slice has fewer than count * 3 elements. Output is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_ssr_reflect_dirs_batch(
@@ -385,7 +385,7 @@ pub fn native_rsx_ssr_reflect_dirs_batch(
 // max_steps (must be in 1..256), thickness (finite and > 0) or any start/end
 // coordinate (must be finite) is invalid. Output is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_ssr_march_2d_depth(
@@ -493,7 +493,7 @@ pub fn native_rsx_ssr_march_2d_depth(
 // count overflows the non-negative i32 range, or any slice is too short.
 // Output is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_ssr_edge_fade_batch(

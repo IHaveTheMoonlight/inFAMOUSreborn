@@ -75,7 +75,7 @@ priv fn gcm_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
 // Returns the number of words converted (`count`), or -1 when `count` exceeds
 // either slice capacity (no words are written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_gcm_bswap_u32_batch(
@@ -136,7 +136,7 @@ pub fn native_gcm_bswap_u32_batch(
 // empty input or when the source/destination bounds are exceeded (nothing is
 // written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_gcm_upload_transform_consts_be(
@@ -215,7 +215,7 @@ pub fn native_gcm_upload_transform_consts_be(
 // packets, slice end, `max_cmds` descriptors, or `out_cmds` capacity.
 // Returns the number of descriptors emitted.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_gcm_prescan_packets(

@@ -406,6 +406,69 @@ priv fn msaa_r_unsharp_one_channel(
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn msaa_r_channel4(
+    words: simd<u32, 4>,
+    mask: simd<u32, 4>,
+    shift: simd<u32, 4>,
+) -> simd<f32, 4> {
+    std.simd.u32x4.to_f32((words >> shift) & mask)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_round_channel4(
+    v: simd<f32, 4>,
+    half: simd<f32, 4>,
+    mask: simd<u32, 4>,
+) -> simd<u32, 4> {
+    let clamped = std.simd.f32x4.clamp(v, 0.0f32, 255.0f32)
+    std.simd.f32x4.to_u32(std.simd.f32x4.add(clamped, half)) & mask
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_unsharp_one_channel4(
+    c: simd<f32, 4>,
+    l: simd<f32, 4>,
+    r: simd<f32, 4>,
+    u: simd<f32, 4>,
+    d: simd<f32, 4>,
+    s_v4: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let quarter = std.simd.f32x4.splat(0.25f32)
+    let inv255 = std.simd.f32x4.splat(1.0f32 / 255.0f32)
+    let blur = std.simd.f32x4.mul(
+        std.simd.f32x4.add(
+            std.simd.f32x4.add(l, r),
+            std.simd.f32x4.add(u, d),
+        ),
+        quarter,
+    )
+    let mn = std.simd.f32x4.min(
+        std.simd.f32x4.min(
+            std.simd.f32x4.min(c, l),
+            std.simd.f32x4.min(r, u),
+        ),
+        d,
+    )
+    let mx = std.simd.f32x4.max(
+        std.simd.f32x4.max(
+            std.simd.f32x4.max(c, l),
+            std.simd.f32x4.max(r, u),
+        ),
+        d,
+    )
+    let contrast = std.simd.f32x4.mul(std.simd.f32x4.sub(mx, mn), inv255)
+    let boost = std.simd.f32x4.mul(contrast, s_v4)
+    let delta = std.simd.f32x4.sub(c, blur)
+    std.simd.f32x4.add(c, std.simd.f32x4.mul(delta, boost))
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_unsharp_px(
     prev_row: [u8],
     cur_row: [u8],
@@ -525,6 +588,12 @@ pub fn native_rsx_unsharp_mask_rgba8_row(
     let sh8 = std.simd.u32x8.splat(8u32)
     let sh16 = std.simd.u32x8.splat(16u32)
     let half8 = std.simd.f32x8.splat(0.5f32)
+    let mask4 = std.simd.u32x4.splat(0xFFu32)
+    let alpha_mask4 = std.simd.u32x4.splat(0xFF000000u32)
+    let sh0_4 = std.simd.u32x4.splat(0u32)
+    let sh8_4 = std.simd.u32x4.splat(8u32)
+    let sh16_4 = std.simd.u32x4.splat(16u32)
+    let half4 = std.simd.f32x4.splat(0.5f32)
 
     let x: u32 = 0u32
     // Leftmost pixel (edge clamp) in scalar f32x4.
@@ -574,6 +643,48 @@ pub fn native_rsx_unsharp_mask_rgba8_row(
             (cw & alpha_mask8)
         std.simd.u32x8.store(packed, mut out_row, off)
         x += 8u32
+    }
+    // Interior four-pixel chunks: same unclamped neighborhood in f32x4.
+    while x + 4u32 < width {
+        let off = x.to_u64() * 4u64
+        let loff = off - 4u64
+        let roff = off + 4u64
+        let cw = std.simd.u32x4.load(cur_row, off)
+        let lw = std.simd.u32x4.load(cur_row, loff)
+        let rw = std.simd.u32x4.load(cur_row, roff)
+        let uw = std.simd.u32x4.load(prev_row, off)
+        let dw = std.simd.u32x4.load(next_row, off)
+        let cr = msaa_r_unsharp_one_channel4(
+            msaa_r_channel4(cw, mask4, sh0_4),
+            msaa_r_channel4(lw, mask4, sh0_4),
+            msaa_r_channel4(rw, mask4, sh0_4),
+            msaa_r_channel4(uw, mask4, sh0_4),
+            msaa_r_channel4(dw, mask4, sh0_4),
+            s_v,
+        )
+        let cg = msaa_r_unsharp_one_channel4(
+            msaa_r_channel4(cw, mask4, sh8_4),
+            msaa_r_channel4(lw, mask4, sh8_4),
+            msaa_r_channel4(rw, mask4, sh8_4),
+            msaa_r_channel4(uw, mask4, sh8_4),
+            msaa_r_channel4(dw, mask4, sh8_4),
+            s_v,
+        )
+        let cb = msaa_r_unsharp_one_channel4(
+            msaa_r_channel4(cw, mask4, sh16_4),
+            msaa_r_channel4(lw, mask4, sh16_4),
+            msaa_r_channel4(rw, mask4, sh16_4),
+            msaa_r_channel4(uw, mask4, sh16_4),
+            msaa_r_channel4(dw, mask4, sh16_4),
+            s_v,
+        )
+        let rq = msaa_r_round_channel4(cr, half4, mask4)
+        let gq = msaa_r_round_channel4(cg, half4, mask4)
+        let bq = msaa_r_round_channel4(cb, half4, mask4)
+        let packed = rq | (gq << 8u32) | (bq << 16u32) |
+            (cw & alpha_mask4)
+        std.simd.u32x4.store(packed, mut out_row, off)
+        x += 4u32
     }
     while x < width {
         msaa_r_unsharp_px(

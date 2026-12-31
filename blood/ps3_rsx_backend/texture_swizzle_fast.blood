@@ -587,22 +587,16 @@ pub fn native_rsx_argb8_be_to_rgba8(
     let i: u64 = 0u64
     while i + 32u64 <= count {
         let off = i * 4u64
-        let v0 = std.simd.u32x8.load(src, off)
-        let v1 = std.simd.u32x8.load(src, off + 32u64)
-        let v2 = std.simd.u32x8.load(src, off + 64u64)
-        let v3 = std.simd.u32x8.load(src, off + 96u64)
-        std.simd.u32x8.store(std.simd.u32x8.rotate_right(v0, 8u32), mut dst, off)
-        std.simd.u32x8.store(std.simd.u32x8.rotate_right(v1, 8u32), mut dst, off + 32u64)
-        std.simd.u32x8.store(std.simd.u32x8.rotate_right(v2, 8u32), mut dst, off + 64u64)
-        std.simd.u32x8.store(std.simd.u32x8.rotate_right(v3, 8u32), mut dst, off + 96u64)
+        let v0 = std.simd.u32x16.load(src, off)
+        let v1 = std.simd.u32x16.load(src, off + 64u64)
+        std.simd.u32x16.store(std.simd.u32x16.rotate_right(v0, 8u32), mut dst, off)
+        std.simd.u32x16.store(std.simd.u32x16.rotate_right(v1, 8u32), mut dst, off + 64u64)
         i += 32u64
     }
     if i + 16u64 <= count {
         let off = i * 4u64
-        let v0 = std.simd.u32x8.load(src, off)
-        let v1 = std.simd.u32x8.load(src, off + 32u64)
-        std.simd.u32x8.store(std.simd.u32x8.rotate_right(v0, 8u32), mut dst, off)
-        std.simd.u32x8.store(std.simd.u32x8.rotate_right(v1, 8u32), mut dst, off + 32u64)
+        let v0 = std.simd.u32x16.load(src, off)
+        std.simd.u32x16.store(std.simd.u32x16.rotate_right(v0, 8u32), mut dst, off)
         i += 16u64
     }
     if i + 8u64 <= count {

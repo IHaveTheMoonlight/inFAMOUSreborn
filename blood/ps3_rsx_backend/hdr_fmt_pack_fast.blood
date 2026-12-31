@@ -675,6 +675,160 @@ priv fn hdr_fmt_unpack_ufield_vec8(
     std.simd.f32x8.select(sub_mask, sub, normal)
 }
 
+// Vectorized unsigned-reduced-float pack. The normal/sub-normal exponent path
+// is computed for all lanes with bit-exact integer SIMD; exceptional lanes
+// (sign, NaN/Inf, overflow, subnormal-in-f32 or reduced sub-normal range)
+// fall back to the scalar helpers so every encoding stays bit-identical.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn hdr_fmt_pack_ufield_vec8(
+    raw: simd<u32, 8>,
+    mant_bits: u32,
+    max_bits: u32,
+    max_code: u32,
+) -> simd<u32, 8> {
+    let zero = std.simd.u32x8.splat(0u32)
+    let one = std.simd.u32x8.splat(1u32)
+    let sign_bit = std.simd.u32x8.splat(0x80000000u32)
+    let abs_mask = std.simd.u32x8.splat(0x7FFFFFFFu32)
+    let inf_bits = std.simd.u32x8.splat(0x7F800000u32)
+    let mant_mask = std.simd.u32x8.splat(0x007FFFFFu32)
+    let low_exp = std.simd.u32x8.splat(113u32)
+    let max_bits_v = std.simd.u32x8.splat(max_bits)
+    let max_code_v = std.simd.u32x8.splat(max_code)
+    let shift = 23u32 - mant_bits
+    let q_shift = 22u32 - mant_bits
+    let half = std.simd.u32x8.splat(1u32 << q_shift)
+    let rem_mask = std.simd.u32x8.splat((1u32 << shift) - 1u32)
+    let q_limit = std.simd.u32x8.splat(1u32 << mant_bits)
+    let exp_30 = std.simd.u32x8.splat(30u32)
+
+    let sign = raw & sign_bit
+    let abs_raw = raw & abs_mask
+    let exp8 = abs_raw >> 23u32
+    let mant23 = abs_raw & mant_mask
+    let is_special = (sign != zero) |
+        (abs_raw > inf_bits) |
+        (abs_raw == inf_bits) |
+        (raw > max_bits_v) |
+        (exp8 < low_exp)
+
+    let target_exp = std.simd.u32x8.wrapping_sub(
+        exp8, std.simd.u32x8.splat(112u32),
+    )
+    let q0 = mant23 >> shift
+    let rem = mant23 & rem_mask
+    let q0_odd = (q0 & one) != zero
+    let round_up = (rem > half) | ((rem == half) & q0_odd)
+    let q = std.simd.u32x8.wrapping_add(
+        q0,
+        std.simd.u32x8.select(round_up, one, zero),
+    )
+    let carry = q >= q_limit
+    let carry_val = std.simd.u32x8.select(
+        target_exp >= exp_30,
+        max_code_v,
+        std.simd.u32x8.wrapping_add(target_exp, one) << mant_bits,
+    )
+    let normal = std.simd.u32x8.select(
+        carry,
+        carry_val,
+        (target_exp << mant_bits) | q,
+    )
+
+    let out_arr = std.simd.u32x8.to_array(normal)
+    let raw_arr = std.simd.u32x8.to_array(raw)
+    let slow = std.simd.boolx8.bitmask(is_special)
+    let bits = slow
+    while bits != 0u32 {
+        let lane = std.u32.trailing_zeros(bits).to_u64()
+        let v = std.f32.from_bits(raw_arr[lane])
+        out_arr[lane] = if mant_bits == 6u32 {
+            hdr_fmt_pack_ufield11(v)
+        } else {
+            hdr_fmt_pack_ufield10(v)
+        }
+        bits = bits & (bits - 1u32)
+    }
+    std.simd.u32x8.from_array(out_arr)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn hdr_fmt_pack_ufield_vec4(
+    raw: simd<u32, 4>,
+    mant_bits: u32,
+    max_bits: u32,
+    max_code: u32,
+) -> simd<u32, 4> {
+    let zero = std.simd.u32x4.splat(0u32)
+    let one = std.simd.u32x4.splat(1u32)
+    let sign_bit = std.simd.u32x4.splat(0x80000000u32)
+    let abs_mask = std.simd.u32x4.splat(0x7FFFFFFFu32)
+    let inf_bits = std.simd.u32x4.splat(0x7F800000u32)
+    let mant_mask = std.simd.u32x4.splat(0x007FFFFFu32)
+    let low_exp = std.simd.u32x4.splat(113u32)
+    let max_bits_v = std.simd.u32x4.splat(max_bits)
+    let max_code_v = std.simd.u32x4.splat(max_code)
+    let shift = 23u32 - mant_bits
+    let q_shift = 22u32 - mant_bits
+    let half = std.simd.u32x4.splat(1u32 << q_shift)
+    let rem_mask = std.simd.u32x4.splat((1u32 << shift) - 1u32)
+    let q_limit = std.simd.u32x4.splat(1u32 << mant_bits)
+    let exp_30 = std.simd.u32x4.splat(30u32)
+
+    let sign = raw & sign_bit
+    let abs_raw = raw & abs_mask
+    let exp8 = abs_raw >> 23u32
+    let mant23 = abs_raw & mant_mask
+    let is_special = (sign != zero) |
+        (abs_raw > inf_bits) |
+        (abs_raw == inf_bits) |
+        (raw > max_bits_v) |
+        (exp8 < low_exp)
+
+    let target_exp = std.simd.u32x4.wrapping_sub(
+        exp8, std.simd.u32x4.splat(112u32),
+    )
+    let q0 = mant23 >> shift
+    let rem = mant23 & rem_mask
+    let q0_odd = (q0 & one) != zero
+    let round_up = (rem > half) | ((rem == half) & q0_odd)
+    let q = std.simd.u32x4.wrapping_add(
+        q0,
+        std.simd.u32x4.select(round_up, one, zero),
+    )
+    let carry = q >= q_limit
+    let carry_val = std.simd.u32x4.select(
+        target_exp >= exp_30,
+        max_code_v,
+        std.simd.u32x4.wrapping_add(target_exp, one) << mant_bits,
+    )
+    let normal = std.simd.u32x4.select(
+        carry,
+        carry_val,
+        (target_exp << mant_bits) | q,
+    )
+
+    let out_arr = std.simd.u32x4.to_array(normal)
+    let raw_arr = std.simd.u32x4.to_array(raw)
+    let slow = std.simd.boolx4.bitmask(is_special)
+    let bits = slow
+    while bits != 0u32 {
+        let lane = std.u32.trailing_zeros(bits).to_u64()
+        let v = std.f32.from_bits(raw_arr[lane])
+        out_arr[lane] = if mant_bits == 6u32 {
+            hdr_fmt_pack_ufield11(v)
+        } else {
+            hdr_fmt_pack_ufield10(v)
+        }
+        bits = bits & (bits - 1u32)
+    }
+    std.simd.u32x4.from_array(out_arr)
+}
+
 // ----------------------------------------------------------------------------
 // Pack R,G,B f32 values into R11G11B10_FLOAT words.
 //
@@ -702,6 +856,78 @@ pub fn native_rsx_pack_r11g11b10_float_batch(
     }
 
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let s = i * 3u64
+        let rraw = std.simd.u32x8.from_array([
+            std.f32.to_bits(src_rgb[s]),
+            std.f32.to_bits(src_rgb[s + 3u64]),
+            std.f32.to_bits(src_rgb[s + 6u64]),
+            std.f32.to_bits(src_rgb[s + 9u64]),
+            std.f32.to_bits(src_rgb[s + 12u64]),
+            std.f32.to_bits(src_rgb[s + 15u64]),
+            std.f32.to_bits(src_rgb[s + 18u64]),
+            std.f32.to_bits(src_rgb[s + 21u64]),
+        ])
+        let graw = std.simd.u32x8.from_array([
+            std.f32.to_bits(src_rgb[s + 1u64]),
+            std.f32.to_bits(src_rgb[s + 4u64]),
+            std.f32.to_bits(src_rgb[s + 7u64]),
+            std.f32.to_bits(src_rgb[s + 10u64]),
+            std.f32.to_bits(src_rgb[s + 13u64]),
+            std.f32.to_bits(src_rgb[s + 16u64]),
+            std.f32.to_bits(src_rgb[s + 19u64]),
+            std.f32.to_bits(src_rgb[s + 22u64]),
+        ])
+        let braw = std.simd.u32x8.from_array([
+            std.f32.to_bits(src_rgb[s + 2u64]),
+            std.f32.to_bits(src_rgb[s + 5u64]),
+            std.f32.to_bits(src_rgb[s + 8u64]),
+            std.f32.to_bits(src_rgb[s + 11u64]),
+            std.f32.to_bits(src_rgb[s + 14u64]),
+            std.f32.to_bits(src_rgb[s + 17u64]),
+            std.f32.to_bits(src_rgb[s + 20u64]),
+            std.f32.to_bits(src_rgb[s + 23u64]),
+        ])
+        let rv = hdr_fmt_pack_ufield_vec8(rraw, 6u32, 0x477E0000u32, 0x7BFu32)
+        let gv = hdr_fmt_pack_ufield_vec8(graw, 6u32, 0x477E0000u32, 0x7BFu32)
+        let bv = hdr_fmt_pack_ufield_vec8(braw, 5u32, 0x477C0000u32, 0x3DFu32)
+        std.simd.u32x8.store_slice(
+            (bv << 22u32) | (gv << 11u32) | rv,
+            mut dst_u32,
+            i,
+        )
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let s = i * 3u64
+        let rraw = std.simd.u32x4.from_array([
+            std.f32.to_bits(src_rgb[s]),
+            std.f32.to_bits(src_rgb[s + 3u64]),
+            std.f32.to_bits(src_rgb[s + 6u64]),
+            std.f32.to_bits(src_rgb[s + 9u64]),
+        ])
+        let graw = std.simd.u32x4.from_array([
+            std.f32.to_bits(src_rgb[s + 1u64]),
+            std.f32.to_bits(src_rgb[s + 4u64]),
+            std.f32.to_bits(src_rgb[s + 7u64]),
+            std.f32.to_bits(src_rgb[s + 10u64]),
+        ])
+        let braw = std.simd.u32x4.from_array([
+            std.f32.to_bits(src_rgb[s + 2u64]),
+            std.f32.to_bits(src_rgb[s + 5u64]),
+            std.f32.to_bits(src_rgb[s + 8u64]),
+            std.f32.to_bits(src_rgb[s + 11u64]),
+        ])
+        let rv = hdr_fmt_pack_ufield_vec4(rraw, 6u32, 0x477E0000u32, 0x7BFu32)
+        let gv = hdr_fmt_pack_ufield_vec4(graw, 6u32, 0x477E0000u32, 0x7BFu32)
+        let bv = hdr_fmt_pack_ufield_vec4(braw, 5u32, 0x477C0000u32, 0x3DFu32)
+        std.simd.u32x4.store_slice(
+            (bv << 22u32) | (gv << 11u32) | rv,
+            mut dst_u32,
+            i,
+        )
+        i += 4u64
+    }
     while i < n {
         let s = i * 3u64
         let r = hdr_fmt_pack_ufield11(src_rgb[s])

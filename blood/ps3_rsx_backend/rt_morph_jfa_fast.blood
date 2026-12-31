@@ -194,7 +194,7 @@ priv fn mrph_k_jfa_scan_row_interior(
 // Requires w >= 1, h >= 1, and both slices at least w * h elements long.
 // Returns w * h, or -1 on invalid/OOB input (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_morph_erode_3x3_u8(
@@ -307,7 +307,7 @@ pub fn native_rsx_morph_erode_3x3_u8(
 // Requires w >= 1, h >= 1, and both slices at least w * h elements long.
 // Returns w * h, or -1 on invalid/OOB input (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_morph_dilate_3x3_u8(
@@ -429,7 +429,7 @@ pub fn native_rsx_morph_dilate_3x3_u8(
 // least w * h * 2 elements long. Returns the number of pixels with a valid
 // seed in dst_xy2, or -1 on invalid/OOB input (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_jfa_step_2d_i16(

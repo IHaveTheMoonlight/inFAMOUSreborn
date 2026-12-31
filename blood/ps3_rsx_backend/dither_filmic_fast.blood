@@ -90,7 +90,7 @@ priv fn dth_fract(v: f32) -> f32 {
 //     noise = fract(52.9829189 * fract(0.06711056 * fx + 0.00583715 * fy))
 // The result is strictly in [0.0, 1.0).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_ign_noise_2d(x: u32, y: u32, frame_idx: u32) -> f32 {

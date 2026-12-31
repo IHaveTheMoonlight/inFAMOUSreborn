@@ -44,7 +44,7 @@ priv fn dec_pack_mask8(mask: u32) -> u64 {
 // Returns the total inside count (>= 0), or -1 on invalid/OOB input
 // (outputs untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_obb_project_uv_batch(
@@ -310,7 +310,7 @@ pub fn native_rsx_obb_project_uv_batch(
 // untouched), or -2 when the clipped vertex count exceeds `max_out` (output
 // untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_clip_poly_plane_3d(
@@ -458,7 +458,7 @@ pub fn native_rsx_clip_poly_plane_3d(
 // parameters and a finite decal normal. Returns `count`, or -1 on invalid/OOB
 // input (output untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_decal_angle_fade_batch(

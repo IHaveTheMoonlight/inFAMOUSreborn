@@ -645,6 +645,8 @@ pub fn native_rsx_bgra8_to_rgba8_simd(
         return -1i32
     }
 
+    let keep_ag16 = std.simd.u32x16.splat(0xFF00FF00u32)
+    let low_byte16 = std.simd.u32x16.splat(0x000000FFu32)
     let keep_ag8 = std.simd.u32x8.splat(0xFF00FF00u32)
     let low_byte8 = std.simd.u32x8.splat(0x000000FFu32)
     let keep_ag = std.simd.u32x4.splat(0xFF00FF00u32)
@@ -652,51 +654,30 @@ pub fn native_rsx_bgra8_to_rgba8_simd(
     let i: u64 = 0u64
     while i + 32u64 <= count {
         let off = i * 4u64
-        let p0 = std.simd.u32x8.load(src, off)
-        let p1 = std.simd.u32x8.load(src, off + 32u64)
-        let p2 = std.simd.u32x8.load(src, off + 64u64)
-        let p3 = std.simd.u32x8.load(src, off + 96u64)
-        std.simd.u32x8.store(
-            (p0 & keep_ag8) | ((p0 & low_byte8) << 16u32) |
-                ((p0 >> 16u32) & low_byte8),
+        let p0 = std.simd.u32x16.load(src, off)
+        let p1 = std.simd.u32x16.load(src, off + 64u64)
+        std.simd.u32x16.store(
+            (p0 & keep_ag16) | ((p0 & low_byte16) << 16u32) |
+                ((p0 >> 16u32) & low_byte16),
             mut dst,
             off,
         )
-        std.simd.u32x8.store(
-            (p1 & keep_ag8) | ((p1 & low_byte8) << 16u32) |
-                ((p1 >> 16u32) & low_byte8),
-            mut dst,
-            off + 32u64,
-        )
-        std.simd.u32x8.store(
-            (p2 & keep_ag8) | ((p2 & low_byte8) << 16u32) |
-                ((p2 >> 16u32) & low_byte8),
+        std.simd.u32x16.store(
+            (p1 & keep_ag16) | ((p1 & low_byte16) << 16u32) |
+                ((p1 >> 16u32) & low_byte16),
             mut dst,
             off + 64u64,
-        )
-        std.simd.u32x8.store(
-            (p3 & keep_ag8) | ((p3 & low_byte8) << 16u32) |
-                ((p3 >> 16u32) & low_byte8),
-            mut dst,
-            off + 96u64,
         )
         i += 32u64
     }
     if i + 16u64 <= count {
         let off = i * 4u64
-        let p0 = std.simd.u32x8.load(src, off)
-        let p1 = std.simd.u32x8.load(src, off + 32u64)
-        std.simd.u32x8.store(
-            (p0 & keep_ag8) | ((p0 & low_byte8) << 16u32) |
-                ((p0 >> 16u32) & low_byte8),
+        let p0 = std.simd.u32x16.load(src, off)
+        std.simd.u32x16.store(
+            (p0 & keep_ag16) | ((p0 & low_byte16) << 16u32) |
+                ((p0 >> 16u32) & low_byte16),
             mut dst,
             off,
-        )
-        std.simd.u32x8.store(
-            (p1 & keep_ag8) | ((p1 & low_byte8) << 16u32) |
-                ((p1 >> 16u32) & low_byte8),
-            mut dst,
-            off + 32u64,
         )
         i += 16u64
     }

@@ -402,6 +402,7 @@ pub fn native_rsx_clear_rect_u32_simd(
         return -1i32
     }
 
+    let pat16 = std.simd.u32x16.splat(clear_word)
     let pat8 = std.simd.u32x8.splat(clear_word)
     let pat4 = std.simd.u32x4.splat(clear_word)
     let row: u64 = 0u64
@@ -410,24 +411,22 @@ pub fn native_rsx_clear_rect_u32_simd(
         let base = row_base
         let off: u64 = 0u64
         while off + 256u64 <= row_bytes {
-            std.simd.u32x8.store(pat8, mut dst, base + off)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 32u64)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 64u64)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 96u64)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 128u64)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 160u64)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 192u64)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 224u64)
+            std.simd.u32x16.store(pat16, mut dst, base + off)
+            std.simd.u32x16.store(pat16, mut dst, base + off + 64u64)
+            std.simd.u32x16.store(pat16, mut dst, base + off + 128u64)
+            std.simd.u32x16.store(pat16, mut dst, base + off + 192u64)
             off += 256u64
         }
         while off + 128u64 <= row_bytes {
-            std.simd.u32x8.store(pat8, mut dst, base + off)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 32u64)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 64u64)
-            std.simd.u32x8.store(pat8, mut dst, base + off + 96u64)
+            std.simd.u32x16.store(pat16, mut dst, base + off)
+            std.simd.u32x16.store(pat16, mut dst, base + off + 64u64)
             off += 128u64
         }
-        while off + 32u64 <= row_bytes {
+        if off + 64u64 <= row_bytes {
+            std.simd.u32x16.store(pat16, mut dst, base + off)
+            off += 64u64
+        }
+        if off + 32u64 <= row_bytes {
             std.simd.u32x8.store(pat8, mut dst, base + off)
             off += 32u64
         }

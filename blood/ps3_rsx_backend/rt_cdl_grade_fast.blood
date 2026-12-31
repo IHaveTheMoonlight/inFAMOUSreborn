@@ -110,6 +110,127 @@ priv fn cdl_k_grain_apply_px(mut rgb: [f32], off: u64, noise: f32) {
     rgb[off + 2u64] = cdl_k_clamp_nonneg(rgb[off + 2u64] + noise)
 }
 
+// Apply eight per-pixel triangular grain values to packed RGB32F with three
+// interleaved f32x8 load/store vectors and per-channel max(x + noise, 0).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cdl_k_grain_apply8(
+    mut rgb: [f32],
+    off: u64,
+    noise: simd<f32, 8>,
+) {
+    let v0 = std.simd.f32x8.load_slice(rgb, off)
+    let v1 = std.simd.f32x8.load_slice(rgb, off + 8u64)
+    let v2 = std.simd.f32x8.load_slice(rgb, off + 16u64)
+    let r0 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 0u64), std.simd.f32x8.lane(v0, 3u64),
+        std.simd.f32x8.lane(v0, 6u64), std.simd.f32x8.lane(v1, 1u64),
+        std.simd.f32x8.lane(v1, 4u64), std.simd.f32x8.lane(v1, 7u64),
+        std.simd.f32x8.lane(v2, 2u64), std.simd.f32x8.lane(v2, 5u64),
+    ])
+    let g0 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 1u64), std.simd.f32x8.lane(v0, 4u64),
+        std.simd.f32x8.lane(v0, 7u64), std.simd.f32x8.lane(v1, 2u64),
+        std.simd.f32x8.lane(v1, 5u64), std.simd.f32x8.lane(v2, 0u64),
+        std.simd.f32x8.lane(v2, 3u64), std.simd.f32x8.lane(v2, 6u64),
+    ])
+    let b0 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 2u64), std.simd.f32x8.lane(v0, 5u64),
+        std.simd.f32x8.lane(v1, 0u64), std.simd.f32x8.lane(v1, 3u64),
+        std.simd.f32x8.lane(v1, 6u64), std.simd.f32x8.lane(v2, 1u64),
+        std.simd.f32x8.lane(v2, 4u64), std.simd.f32x8.lane(v2, 7u64),
+    ])
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let sr = std.simd.f32x8.add(r0, noise)
+    let sg = std.simd.f32x8.add(g0, noise)
+    let sb = std.simd.f32x8.add(b0, noise)
+    let ro = std.simd.f32x8.select(sr > zero, sr, zero)
+    let go = std.simd.f32x8.select(sg > zero, sg, zero)
+    let bo = std.simd.f32x8.select(sb > zero, sb, zero)
+    let ra = std.simd.f32x8.to_array(ro)
+    let ga = std.simd.f32x8.to_array(go)
+    let ba = std.simd.f32x8.to_array(bo)
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ra[0], ga[0], ba[0], ra[1], ga[1], ba[1], ra[2], ga[2],
+        ]),
+        mut rgb,
+        off,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ba[2], ra[3], ga[3], ba[3], ra[4], ga[4], ba[4], ra[5],
+        ]),
+        mut rgb,
+        off + 8u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ga[5], ba[5], ra[6], ga[6], ba[6], ra[7], ga[7], ba[7],
+        ]),
+        mut rgb,
+        off + 16u64,
+    )
+}
+
+// Four-pixel variant of cdl_k_grain_apply8 for the 4..7 pixel tail.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cdl_k_grain_apply4(
+    mut rgb: [f32],
+    off: u64,
+    noise: simd<f32, 4>,
+) {
+    let v0 = std.simd.f32x4.load_slice(rgb, off)
+    let v1 = std.simd.f32x4.load_slice(rgb, off + 4u64)
+    let v2 = std.simd.f32x4.load_slice(rgb, off + 8u64)
+    let r0 = std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(v0, 0u64),
+        std.simd.f32x4.lane(v0, 3u64),
+        std.simd.f32x4.lane(v1, 2u64),
+        std.simd.f32x4.lane(v2, 1u64),
+    ])
+    let g0 = std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(v0, 1u64),
+        std.simd.f32x4.lane(v1, 0u64),
+        std.simd.f32x4.lane(v1, 3u64),
+        std.simd.f32x4.lane(v2, 2u64),
+    ])
+    let b0 = std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(v0, 2u64),
+        std.simd.f32x4.lane(v1, 1u64),
+        std.simd.f32x4.lane(v2, 0u64),
+        std.simd.f32x4.lane(v2, 3u64),
+    ])
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let sr = std.simd.f32x4.add(r0, noise)
+    let sg = std.simd.f32x4.add(g0, noise)
+    let sb = std.simd.f32x4.add(b0, noise)
+    let ro = std.simd.f32x4.select(sr > zero, sr, zero)
+    let go = std.simd.f32x4.select(sg > zero, sg, zero)
+    let bo = std.simd.f32x4.select(sb > zero, sb, zero)
+    let ra = std.simd.f32x4.to_array(ro)
+    let ga = std.simd.f32x4.to_array(go)
+    let ba = std.simd.f32x4.to_array(bo)
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ra[0], ga[0], ba[0], ra[1]]),
+        mut rgb,
+        off,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ga[1], ba[1], ra[2], ga[2]]),
+        mut rgb,
+        off + 4u64,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ba[2], ra[3], ga[3], ba[3]]),
+        mut rgb,
+        off + 8u64,
+    )
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: ASC-CDL grade batch.
 //
@@ -125,7 +246,7 @@ priv fn cdl_k_grain_apply_px(mut rgb: [f32], off: u64, noise: f32) {
 // non-negative i32 range, and both RGB slices at least count * 3 floats.
 // Returns count on success, or -1 with destination untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_asc_cdl_grade_batch(
@@ -478,7 +599,7 @@ pub fn native_rsx_asc_cdl_grade_batch(
 // outer_r > inner_r and strength in [0.0, 1.0]. Returns w * h on success, or
 // -1 with rgb untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vignette_apply_2d_rgb32f(
@@ -750,7 +871,7 @@ pub fn native_rsx_vignette_apply_2d_rgb32f(
 // rgb.len() >= w * h * 3, and amount finite in [0.0, 1.0]. Returns w * h on
 // success, or -1 with rgb untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_film_grain_apply_rgb32f(
@@ -784,16 +905,30 @@ pub fn native_rsx_film_grain_apply_rgb32f(
         let row = y.to_u64() * w64
         let y_term = y * 0x85EBCA77u32
         let x: u32 = 0u32
+        while x + 8u32 <= w {
+            let n0 = cdl_k_grain_tri(x, y_term, seed_mix) * amount
+            let n1 = cdl_k_grain_tri(x + 1u32, y_term, seed_mix) * amount
+            let n2 = cdl_k_grain_tri(x + 2u32, y_term, seed_mix) * amount
+            let n3 = cdl_k_grain_tri(x + 3u32, y_term, seed_mix) * amount
+            let n4 = cdl_k_grain_tri(x + 4u32, y_term, seed_mix) * amount
+            let n5 = cdl_k_grain_tri(x + 5u32, y_term, seed_mix) * amount
+            let n6 = cdl_k_grain_tri(x + 6u32, y_term, seed_mix) * amount
+            let n7 = cdl_k_grain_tri(x + 7u32, y_term, seed_mix) * amount
+            let noise = std.simd.f32x8.from_array([
+                n0, n1, n2, n3, n4, n5, n6, n7,
+            ])
+            let off = (row + x.to_u64()) * 3u64
+            cdl_k_grain_apply8(mut rgb, off, noise)
+            x += 8u32
+        }
         while x + 4u32 <= w {
             let n0 = cdl_k_grain_tri(x, y_term, seed_mix) * amount
             let n1 = cdl_k_grain_tri(x + 1u32, y_term, seed_mix) * amount
             let n2 = cdl_k_grain_tri(x + 2u32, y_term, seed_mix) * amount
             let n3 = cdl_k_grain_tri(x + 3u32, y_term, seed_mix) * amount
+            let noise = std.simd.f32x4.from_array([n0, n1, n2, n3])
             let off = (row + x.to_u64()) * 3u64
-            cdl_k_grain_apply_px(mut rgb, off, n0)
-            cdl_k_grain_apply_px(mut rgb, off + 3u64, n1)
-            cdl_k_grain_apply_px(mut rgb, off + 6u64, n2)
-            cdl_k_grain_apply_px(mut rgb, off + 9u64, n3)
+            cdl_k_grain_apply4(mut rgb, off, noise)
             x += 4u32
         }
         while x < w {

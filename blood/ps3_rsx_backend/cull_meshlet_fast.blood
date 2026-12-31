@@ -39,7 +39,7 @@ namespace ps3_rsx_backend
 // order up to `max_vis` entries. Returns the number of indices written, or -1
 // on invalid parameters / slice OOB (out_vis_ids is untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_cull_meshlets_batch(
@@ -241,7 +241,7 @@ pub fn native_rsx_cull_meshlets_batch(
 // is written. Returns `vis_count`, or -1 on invalid parameters / slice OOB /
 // out-of-range meshlet id (out_cmds5 is untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_meshlets_to_indirect_cmds(
@@ -325,7 +325,7 @@ pub fn native_rsx_meshlets_to_indirect_cmds(
 // visible count exceeds `dst_cap` (dst untouched), or -1 on invalid parameters
 // / slice OOB (dst untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compact_u32_by_mask(

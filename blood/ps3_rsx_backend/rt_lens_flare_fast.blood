@@ -63,7 +63,7 @@ priv fn lflr_k_nan_zero(v: f32) -> f32 {
 //
 // Returns n_ghosts, or -1 on invalid / OOB input (output untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_lens_ghost_positions(
@@ -234,7 +234,7 @@ pub fn native_rsx_lens_ghost_positions(
 // Writes the accumulated RGB into out_rgb3[0..3] and returns n_steps, or -1
 // on invalid / OOB input (output untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_radial_godray_pixel_rgb32f(
@@ -340,7 +340,7 @@ pub fn native_rsx_radial_godray_pixel_rgb32f(
 //
 // Returns width, or -1 on invalid / OOB input (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_anamorphic_streak_row_rgb32f(

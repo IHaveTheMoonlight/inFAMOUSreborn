@@ -53,6 +53,192 @@ priv fn bloom_karis_weight(r: f32, g: f32, b: f32) -> f32 {
 }
 
 // Clamp a signed coordinate to [0, max_index].
+// Gather eight packed RGB32F pixels with three contiguous f32x8 loads.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bloom_k_load_rgb8(
+    src_rgb: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let v0 = std.simd.f32x8.load_slice(src_rgb, base)
+    let v1 = std.simd.f32x8.load_slice(src_rgb, base + 8u64)
+    let v2 = std.simd.f32x8.load_slice(src_rgb, base + 16u64)
+    let r = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 0u64), std.simd.f32x8.lane(v0, 3u64),
+        std.simd.f32x8.lane(v0, 6u64), std.simd.f32x8.lane(v1, 1u64),
+        std.simd.f32x8.lane(v1, 4u64), std.simd.f32x8.lane(v1, 7u64),
+        std.simd.f32x8.lane(v2, 2u64), std.simd.f32x8.lane(v2, 5u64),
+    ])
+    let g = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 1u64), std.simd.f32x8.lane(v0, 4u64),
+        std.simd.f32x8.lane(v0, 7u64), std.simd.f32x8.lane(v1, 2u64),
+        std.simd.f32x8.lane(v1, 5u64), std.simd.f32x8.lane(v2, 0u64),
+        std.simd.f32x8.lane(v2, 3u64), std.simd.f32x8.lane(v2, 6u64),
+    ])
+    let b = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 2u64), std.simd.f32x8.lane(v0, 5u64),
+        std.simd.f32x8.lane(v1, 0u64), std.simd.f32x8.lane(v1, 3u64),
+        std.simd.f32x8.lane(v1, 6u64), std.simd.f32x8.lane(v2, 1u64),
+        std.simd.f32x8.lane(v2, 4u64), std.simd.f32x8.lane(v2, 7u64),
+    ])
+    (r, g, b)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bloom_k_store_rgb8(
+    mut dst_rgb: [f32],
+    base: u64,
+    r: simd<f32, 8>,
+    g: simd<f32, 8>,
+    b: simd<f32, 8>,
+) {
+    let ra = std.simd.f32x8.to_array(r)
+    let ga = std.simd.f32x8.to_array(g)
+    let ba = std.simd.f32x8.to_array(b)
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ra[0], ga[0], ba[0], ra[1], ga[1], ba[1], ra[2], ga[2],
+        ]),
+        mut dst_rgb,
+        base,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ba[2], ra[3], ga[3], ba[3], ra[4], ga[4], ba[4], ra[5],
+        ]),
+        mut dst_rgb,
+        base + 8u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ga[5], ba[5], ra[6], ga[6], ba[6], ra[7], ga[7], ba[7],
+        ]),
+        mut dst_rgb,
+        base + 16u64,
+    )
+}
+
+// Split 16 consecutive packed RGB32F source texels into the even (x0) and odd
+// (x1) box-filter contributors across six contiguous f32x8 loads.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bloom_k_load_row_evens_odds8(
+    src_rgb: [f32],
+    base: u64,
+) -> (
+    simd<f32, 8>, simd<f32, 8>, simd<f32, 8>,
+    simd<f32, 8>, simd<f32, 8>, simd<f32, 8>,
+) {
+    let v0 = std.simd.f32x8.load_slice(src_rgb, base)
+    let v1 = std.simd.f32x8.load_slice(src_rgb, base + 8u64)
+    let v2 = std.simd.f32x8.load_slice(src_rgb, base + 16u64)
+    let v3 = std.simd.f32x8.load_slice(src_rgb, base + 24u64)
+    let v4 = std.simd.f32x8.load_slice(src_rgb, base + 32u64)
+    let v5 = std.simd.f32x8.load_slice(src_rgb, base + 40u64)
+    let r_even = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 0u64), std.simd.f32x8.lane(v0, 6u64),
+        std.simd.f32x8.lane(v1, 4u64), std.simd.f32x8.lane(v2, 2u64),
+        std.simd.f32x8.lane(v3, 0u64), std.simd.f32x8.lane(v3, 6u64),
+        std.simd.f32x8.lane(v4, 4u64), std.simd.f32x8.lane(v5, 2u64),
+    ])
+    let g_even = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 1u64), std.simd.f32x8.lane(v0, 7u64),
+        std.simd.f32x8.lane(v1, 5u64), std.simd.f32x8.lane(v2, 3u64),
+        std.simd.f32x8.lane(v3, 1u64), std.simd.f32x8.lane(v3, 7u64),
+        std.simd.f32x8.lane(v4, 5u64), std.simd.f32x8.lane(v5, 3u64),
+    ])
+    let b_even = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 2u64), std.simd.f32x8.lane(v1, 0u64),
+        std.simd.f32x8.lane(v1, 6u64), std.simd.f32x8.lane(v2, 4u64),
+        std.simd.f32x8.lane(v3, 2u64), std.simd.f32x8.lane(v4, 0u64),
+        std.simd.f32x8.lane(v4, 6u64), std.simd.f32x8.lane(v5, 4u64),
+    ])
+    let r_odd = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 3u64), std.simd.f32x8.lane(v1, 1u64),
+        std.simd.f32x8.lane(v1, 7u64), std.simd.f32x8.lane(v2, 5u64),
+        std.simd.f32x8.lane(v3, 3u64), std.simd.f32x8.lane(v4, 1u64),
+        std.simd.f32x8.lane(v4, 7u64), std.simd.f32x8.lane(v5, 5u64),
+    ])
+    let g_odd = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 4u64), std.simd.f32x8.lane(v1, 2u64),
+        std.simd.f32x8.lane(v2, 0u64), std.simd.f32x8.lane(v2, 6u64),
+        std.simd.f32x8.lane(v3, 4u64), std.simd.f32x8.lane(v4, 2u64),
+        std.simd.f32x8.lane(v5, 0u64), std.simd.f32x8.lane(v5, 6u64),
+    ])
+    let b_odd = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(v0, 5u64), std.simd.f32x8.lane(v1, 3u64),
+        std.simd.f32x8.lane(v2, 1u64), std.simd.f32x8.lane(v2, 7u64),
+        std.simd.f32x8.lane(v3, 5u64), std.simd.f32x8.lane(v4, 3u64),
+        std.simd.f32x8.lane(v5, 1u64), std.simd.f32x8.lane(v5, 7u64),
+    ])
+    (r_even, g_even, b_even, r_odd, g_odd, b_odd)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bloom_k_load_rgb4(
+    src_rgb: [f32],
+    base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let v0 = std.simd.f32x4.load_slice(src_rgb, base)
+    let v1 = std.simd.f32x4.load_slice(src_rgb, base + 4u64)
+    let v2 = std.simd.f32x4.load_slice(src_rgb, base + 8u64)
+    let r = std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(v0, 0u64),
+        std.simd.f32x4.lane(v0, 3u64),
+        std.simd.f32x4.lane(v1, 2u64),
+        std.simd.f32x4.lane(v2, 1u64),
+    ])
+    let g = std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(v0, 1u64),
+        std.simd.f32x4.lane(v1, 0u64),
+        std.simd.f32x4.lane(v1, 3u64),
+        std.simd.f32x4.lane(v2, 2u64),
+    ])
+    let b = std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(v0, 2u64),
+        std.simd.f32x4.lane(v1, 1u64),
+        std.simd.f32x4.lane(v2, 0u64),
+        std.simd.f32x4.lane(v2, 3u64),
+    ])
+    (r, g, b)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bloom_k_store_rgb4(
+    mut dst_rgb: [f32],
+    base: u64,
+    r: simd<f32, 4>,
+    g: simd<f32, 4>,
+    b: simd<f32, 4>,
+) {
+    let ra = std.simd.f32x4.to_array(r)
+    let ga = std.simd.f32x4.to_array(g)
+    let ba = std.simd.f32x4.to_array(b)
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ra[0], ga[0], ba[0], ra[1]]),
+        mut dst_rgb,
+        base,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ga[1], ba[1], ra[2], ga[2]]),
+        mut dst_rgb,
+        base + 4u64,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ba[2], ra[3], ga[3], ba[3]]),
+        mut dst_rgb,
+        base + 8u64,
+    )
+}
+
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -83,7 +269,7 @@ priv fn bloom_clamp_index(raw: i64, max_index: i64) -> u64 {
 // pixel_count overflows the non-negative i32 range, or either slice has fewer
 // than pixel_count * 3 elements. Destination is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bloom_prefilter_rgb32f(
@@ -123,24 +309,7 @@ pub fn native_rsx_bloom_prefilter_rgb32f(
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let base = i * 3u64
-        let r0 = std.simd.f32x8.from_array([
-            src_rgb[base], src_rgb[base + 3u64],
-            src_rgb[base + 6u64], src_rgb[base + 9u64],
-            src_rgb[base + 12u64], src_rgb[base + 15u64],
-            src_rgb[base + 18u64], src_rgb[base + 21u64],
-        ])
-        let g0 = std.simd.f32x8.from_array([
-            src_rgb[base + 1u64], src_rgb[base + 4u64],
-            src_rgb[base + 7u64], src_rgb[base + 10u64],
-            src_rgb[base + 13u64], src_rgb[base + 16u64],
-            src_rgb[base + 19u64], src_rgb[base + 22u64],
-        ])
-        let b0 = std.simd.f32x8.from_array([
-            src_rgb[base + 2u64], src_rgb[base + 5u64],
-            src_rgb[base + 8u64], src_rgb[base + 11u64],
-            src_rgb[base + 14u64], src_rgb[base + 17u64],
-            src_rgb[base + 20u64], src_rgb[base + 23u64],
-        ])
+        let (r0, g0, b0) = bloom_k_load_rgb8(src_rgb, base)
         let r = std.simd.f32x8.min(
             std.simd.f32x8.select(r0 > zero8, r0, zero8),
             maxv8,
@@ -176,17 +345,13 @@ pub fn native_rsx_bloom_prefilter_rgb32f(
             std.simd.f32x8.max(soft, br_sub),
             std.simd.f32x8.max(br, epsv8),
         )
-        let ro = std.simd.f32x8.to_array(std.simd.f32x8.mul(r, contrib))
-        let go = std.simd.f32x8.to_array(std.simd.f32x8.mul(g, contrib))
-        let bo = std.simd.f32x8.to_array(std.simd.f32x8.mul(b, contrib))
-        let k: u64 = 0u64
-        while k < 8u64 {
-            let o = base + k * 3u64
-            dst_rgb[o] = ro[k]
-            dst_rgb[o + 1u64] = go[k]
-            dst_rgb[o + 2u64] = bo[k]
-            k += 1u64
-        }
+        bloom_k_store_rgb8(
+            mut dst_rgb,
+            base,
+            std.simd.f32x8.mul(r, contrib),
+            std.simd.f32x8.mul(g, contrib),
+            std.simd.f32x8.mul(b, contrib),
+        )
         i += 8u64
     }
     let zero = std.simd.f32x4.splat(0.0f32)
@@ -197,18 +362,7 @@ pub fn native_rsx_bloom_prefilter_rgb32f(
     let epsv = std.simd.f32x4.splat(1.0e-5f32)
     while i + 4u64 <= n {
         let base = i * 3u64
-        let r0 = std.simd.f32x4.from_array([
-            src_rgb[base], src_rgb[base + 3u64],
-            src_rgb[base + 6u64], src_rgb[base + 9u64],
-        ])
-        let g0 = std.simd.f32x4.from_array([
-            src_rgb[base + 1u64], src_rgb[base + 4u64],
-            src_rgb[base + 7u64], src_rgb[base + 10u64],
-        ])
-        let b0 = std.simd.f32x4.from_array([
-            src_rgb[base + 2u64], src_rgb[base + 5u64],
-            src_rgb[base + 8u64], src_rgb[base + 11u64],
-        ])
+        let (r0, g0, b0) = bloom_k_load_rgb4(src_rgb, base)
         let r = std.simd.f32x4.min(
             std.simd.f32x4.select(r0 > zero, r0, zero),
             maxv,
@@ -244,17 +398,13 @@ pub fn native_rsx_bloom_prefilter_rgb32f(
             std.simd.f32x4.max(soft, br_sub),
             std.simd.f32x4.max(br, epsv),
         )
-        let ro = std.simd.f32x4.to_array(std.simd.f32x4.mul(r, contrib))
-        let go = std.simd.f32x4.to_array(std.simd.f32x4.mul(g, contrib))
-        let bo = std.simd.f32x4.to_array(std.simd.f32x4.mul(b, contrib))
-        let k: u64 = 0u64
-        while k < 4u64 {
-            let o = base + k * 3u64
-            dst_rgb[o] = ro[k]
-            dst_rgb[o + 1u64] = go[k]
-            dst_rgb[o + 2u64] = bo[k]
-            k += 1u64
-        }
+        bloom_k_store_rgb4(
+            mut dst_rgb,
+            base,
+            std.simd.f32x4.mul(r, contrib),
+            std.simd.f32x4.mul(g, contrib),
+            std.simd.f32x4.mul(b, contrib),
+        )
         i += 4u64
     }
     while i < n {
@@ -298,7 +448,7 @@ pub fn native_rsx_bloom_prefilter_rgb32f(
 // Returns dst_w * dst_h, or -1 on zero dimensions, i32 overflow of the output
 // count, or short source / destination slices. Destination untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bloom_downsample_karis_rgb32f(
@@ -354,82 +504,12 @@ pub fn native_rsx_bloom_downsample_karis_rgb32f(
         while x + 8u64 <= dw {
             let xa = x * 2u64
             let s00 = (row0 + xa) * 3u64
-            let s10 = s00 + 3u64
             let s01 = (row1 + xa) * 3u64
-            let s11 = s01 + 3u64
 
-            let r00 = std.simd.f32x8.from_array([
-                src_rgb[s00], src_rgb[s00 + 6u64],
-                src_rgb[s00 + 12u64], src_rgb[s00 + 18u64],
-                src_rgb[s00 + 24u64], src_rgb[s00 + 30u64],
-                src_rgb[s00 + 36u64], src_rgb[s00 + 42u64],
-            ])
-            let g00 = std.simd.f32x8.from_array([
-                src_rgb[s00 + 1u64], src_rgb[s00 + 7u64],
-                src_rgb[s00 + 13u64], src_rgb[s00 + 19u64],
-                src_rgb[s00 + 25u64], src_rgb[s00 + 31u64],
-                src_rgb[s00 + 37u64], src_rgb[s00 + 43u64],
-            ])
-            let b00 = std.simd.f32x8.from_array([
-                src_rgb[s00 + 2u64], src_rgb[s00 + 8u64],
-                src_rgb[s00 + 14u64], src_rgb[s00 + 20u64],
-                src_rgb[s00 + 26u64], src_rgb[s00 + 32u64],
-                src_rgb[s00 + 38u64], src_rgb[s00 + 44u64],
-            ])
-            let r10 = std.simd.f32x8.from_array([
-                src_rgb[s10], src_rgb[s10 + 6u64],
-                src_rgb[s10 + 12u64], src_rgb[s10 + 18u64],
-                src_rgb[s10 + 24u64], src_rgb[s10 + 30u64],
-                src_rgb[s10 + 36u64], src_rgb[s10 + 42u64],
-            ])
-            let g10 = std.simd.f32x8.from_array([
-                src_rgb[s10 + 1u64], src_rgb[s10 + 7u64],
-                src_rgb[s10 + 13u64], src_rgb[s10 + 19u64],
-                src_rgb[s10 + 25u64], src_rgb[s10 + 31u64],
-                src_rgb[s10 + 37u64], src_rgb[s10 + 43u64],
-            ])
-            let b10 = std.simd.f32x8.from_array([
-                src_rgb[s10 + 2u64], src_rgb[s10 + 8u64],
-                src_rgb[s10 + 14u64], src_rgb[s10 + 20u64],
-                src_rgb[s10 + 26u64], src_rgb[s10 + 32u64],
-                src_rgb[s10 + 38u64], src_rgb[s10 + 44u64],
-            ])
-            let r01 = std.simd.f32x8.from_array([
-                src_rgb[s01], src_rgb[s01 + 6u64],
-                src_rgb[s01 + 12u64], src_rgb[s01 + 18u64],
-                src_rgb[s01 + 24u64], src_rgb[s01 + 30u64],
-                src_rgb[s01 + 36u64], src_rgb[s01 + 42u64],
-            ])
-            let g01 = std.simd.f32x8.from_array([
-                src_rgb[s01 + 1u64], src_rgb[s01 + 7u64],
-                src_rgb[s01 + 13u64], src_rgb[s01 + 19u64],
-                src_rgb[s01 + 25u64], src_rgb[s01 + 31u64],
-                src_rgb[s01 + 37u64], src_rgb[s01 + 43u64],
-            ])
-            let b01 = std.simd.f32x8.from_array([
-                src_rgb[s01 + 2u64], src_rgb[s01 + 8u64],
-                src_rgb[s01 + 14u64], src_rgb[s01 + 20u64],
-                src_rgb[s01 + 26u64], src_rgb[s01 + 32u64],
-                src_rgb[s01 + 38u64], src_rgb[s01 + 44u64],
-            ])
-            let r11 = std.simd.f32x8.from_array([
-                src_rgb[s11], src_rgb[s11 + 6u64],
-                src_rgb[s11 + 12u64], src_rgb[s11 + 18u64],
-                src_rgb[s11 + 24u64], src_rgb[s11 + 30u64],
-                src_rgb[s11 + 36u64], src_rgb[s11 + 42u64],
-            ])
-            let g11 = std.simd.f32x8.from_array([
-                src_rgb[s11 + 1u64], src_rgb[s11 + 7u64],
-                src_rgb[s11 + 13u64], src_rgb[s11 + 19u64],
-                src_rgb[s11 + 25u64], src_rgb[s11 + 31u64],
-                src_rgb[s11 + 37u64], src_rgb[s11 + 43u64],
-            ])
-            let b11 = std.simd.f32x8.from_array([
-                src_rgb[s11 + 2u64], src_rgb[s11 + 8u64],
-                src_rgb[s11 + 14u64], src_rgb[s11 + 20u64],
-                src_rgb[s11 + 26u64], src_rgb[s11 + 32u64],
-                src_rgb[s11 + 38u64], src_rgb[s11 + 44u64],
-            ])
+            let (r00, g00, b00, r10, g10, b10) =
+                bloom_k_load_row_evens_odds8(src_rgb, s00)
+            let (r01, g01, b01, r11, g11, b11) =
+                bloom_k_load_row_evens_odds8(src_rgb, s01)
 
             let l00raw = std.simd.f32x8.add(
                 std.simd.f32x8.add(
@@ -483,7 +563,10 @@ pub fn native_rsx_bloom_downsample_karis_rgb32f(
                 ),
                 w11,
             )
-            let ro = std.simd.f32x8.to_array(
+            let out = (y * dw + x) * 3u64
+            bloom_k_store_rgb8(
+                mut dst_rgb,
+                out,
                 std.simd.f32x8.div(
                     std.simd.f32x8.add(
                         std.simd.f32x8.add(
@@ -497,8 +580,6 @@ pub fn native_rsx_bloom_downsample_karis_rgb32f(
                     ),
                     wsum,
                 ),
-            )
-            let go = std.simd.f32x8.to_array(
                 std.simd.f32x8.div(
                     std.simd.f32x8.add(
                         std.simd.f32x8.add(
@@ -512,8 +593,6 @@ pub fn native_rsx_bloom_downsample_karis_rgb32f(
                     ),
                     wsum,
                 ),
-            )
-            let bo = std.simd.f32x8.to_array(
                 std.simd.f32x8.div(
                     std.simd.f32x8.add(
                         std.simd.f32x8.add(
@@ -528,15 +607,6 @@ pub fn native_rsx_bloom_downsample_karis_rgb32f(
                     wsum,
                 ),
             )
-            let out = (y * dw + x) * 3u64
-            let k: u64 = 0u64
-            while k < 8u64 {
-                let o = out + k * 3u64
-                dst_rgb[o] = ro[k]
-                dst_rgb[o + 1u64] = go[k]
-                dst_rgb[o + 2u64] = bo[k]
-                k += 1u64
-            }
             x += 8u64
         }
         while x < dw {
@@ -594,7 +664,7 @@ pub fn native_rsx_bloom_downsample_karis_rgb32f(
 // intensity is negative / non-finite, or either slice is too short.
 // `high_rgb` is untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bloom_upsample_tent_add_rgb32f(
@@ -836,7 +906,7 @@ priv fn bloom_k_chroma_pixel(
 // Returns width, or -1 when width is 0 / overflows i32, or either row slice
 // has fewer than width * 4 bytes. Destination untouched on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_chromatic_aberration_row_rgba8(

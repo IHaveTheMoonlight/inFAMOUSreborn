@@ -72,6 +72,21 @@ static inline s32 sync2_ret_opaque(s32 v)
     return v;
 }
 
+/* GCC shares one zero register between the ring-wrap cmov and the CELL_OK
+ * return, then spills it across pthread_mutex_unlock; materializing the
+ * return after the call (GCC only) removes that spill. Clang already
+ * rematerializes the zero and keeps the call frame clean. */
+static inline s32 sync2_ok_after_call(void)
+{
+#if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
+    s32 v = CELL_OK;
+    __asm__ __volatile__("" : "+r"(v));
+    return v;
+#else
+    return CELL_OK;
+#endif
+}
+
 /* Integer-add translation keeps the guest NULL check without a redundant
  * vm_base == NULL branch on every translated argument. */
 static inline void* sync2_guest_ptr(uint32_t ea)
@@ -579,17 +594,11 @@ s32 cellSync2SemaphoreAcquire(CellSync2Semaphore* sem, u32 count,
     DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
     return sync2_sem_acquire_many(s->sem, count, ms);
 #else
-    if (timeoutUsec == 0) {
-        if (SYNC2_LIKELY(count == 1u)) {
-            if (SYNC2_LIKELY(ps3_sem_try_dec(s->sem.p)))
-                return CELL_OK;
-            return sync2_sem_wait_slow_ok(s->sem.p);
-        }
-        return sync2_sem_acquire_many(&s->sem, count, 0);
-    }
     if (SYNC2_LIKELY(count == 1u)) {
         if (SYNC2_LIKELY(ps3_sem_try_dec(s->sem.p)))
             return CELL_OK;
+        if (timeoutUsec == 0)
+            return sync2_sem_wait_slow_ok(s->sem.p);
         return sync2_sem_timedwait_one(&s->sem, timeoutUsec);
     }
     return sync2_sem_acquire_many(&s->sem, count, timeoutUsec);
@@ -1015,7 +1024,7 @@ s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
     if (SYNC2_UNLIKELY(q->elemSize != 16u))
         return sync2_queue_push_var_unlock(q, data, c, tail, depth);
     memcpy(q->buffer + (size_t)tail * 16u, data, 16u);
-    if (++tail >= depth) tail = 0u;
+    if (SYNC2_UNLIKELY(++tail >= depth)) tail = 0u;
     q->tail = tail;
     SYNC2_STORE_REL(&q->count, c + 1u);
 
@@ -1037,7 +1046,7 @@ s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
     if (SYNC2_UNLIKELY(q->elemSize != 16u))
         return sync2_queue_push_var_unlock(q, data, c, tail, depth);
     memcpy(q->buffer + (size_t)tail * 16u, data, 16u);
-    if (++tail >= depth) tail = 0u;
+    if (SYNC2_UNLIKELY(++tail >= depth)) tail = 0u;
     q->tail = tail;
     SYNC2_STORE_REL(&q->count, c + 1u);
 
@@ -1046,7 +1055,7 @@ s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
     pthread_mutex_unlock(&q->mtx);
 #endif
 
-    return CELL_OK;
+    return sync2_ok_after_call();
 }
 
 s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
@@ -1135,7 +1144,7 @@ s32 cellSync2QueueTryPop(CellSync2Queue* queue, void* data)
     if (SYNC2_UNLIKELY(q->elemSize != 16u))
         return sync2_queue_pop_var_unlock(q, data, c, head, depth);
     memcpy(data, q->buffer + (size_t)head * 16u, 16u);
-    if (++head >= depth) head = 0u;
+    if (SYNC2_UNLIKELY(++head >= depth)) head = 0u;
     q->head = head;
     SYNC2_STORE_REL(&q->count, c - 1u);
 
@@ -1157,7 +1166,7 @@ s32 cellSync2QueueTryPop(CellSync2Queue* queue, void* data)
     if (SYNC2_UNLIKELY(q->elemSize != 16u))
         return sync2_queue_pop_var_unlock(q, data, c, head, depth);
     memcpy(data, q->buffer + (size_t)head * 16u, 16u);
-    if (++head >= depth) head = 0u;
+    if (SYNC2_UNLIKELY(++head >= depth)) head = 0u;
     q->head = head;
     SYNC2_STORE_REL(&q->count, c - 1u);
 
@@ -1166,7 +1175,7 @@ s32 cellSync2QueueTryPop(CellSync2Queue* queue, void* data)
     pthread_mutex_unlock(&q->mtx);
 #endif
 
-    return CELL_OK;
+    return sync2_ok_after_call();
 }
 
 s32 cellSync2QueueSize(const CellSync2Queue* queue, u32* size)

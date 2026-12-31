@@ -689,6 +689,100 @@ static void aes128_cmac_rk_hw(const uint8_t rk[176], const uint8_t* msg, size_t 
     _mm_storeu_si128((__m128i*)mac, x);
 }
 
+/* Default EDAT mode (CMAC hash, same key for hash and CBC): fuse the two passes
+ * over each ciphertext block so the latency-bound CMAC chain overlaps with the
+ * 4-block CBC decrypt pipeline and the ciphertext is read once. Output is bit
+ * identical to aes128_cmac_rk_hw + aes128_cbc_decrypt_rk_hw; a hash mismatch
+ * still prevents the caller from storing the decrypted buffer. */
+EDAT_TARGET_AES
+static void aes128_cmac_cbc_rk_hw(const uint8_t rk[176], const uint8_t iv[16],
+                                  const uint8_t* in, uint8_t* out, size_t len, uint8_t mac[16])
+{
+    __m128i k[11], d[11];
+    for (int i = 0; i < 11; i++) k[i] = _mm_loadu_si128((const __m128i*)(rk + i * 16));
+    d[0] = k[10];
+    for (int r = 1; r <= 9; r++) d[r] = _mm_aesimc_si128(k[10 - r]);
+    d[10] = k[0];
+
+    uint8_t L[16], K1[16], K2[16];
+    _mm_storeu_si128((__m128i*)L, aes128_enc_m128(k, _mm_setzero_si128()));
+    cmac_shift_left(L, K1);  if (L[0]  & 0x80) K1[15] ^= 0x87;
+    cmac_shift_left(K1, K2); if (K1[0] & 0x80) K2[15] ^= 0x87;
+
+    size_t n = (len + 15) / 16;
+    const int complete = (n != 0) && ((len & 15) == 0);
+    if (n == 0) n = 1;
+    const size_t prefix = n - 1;
+
+    __m128i x = _mm_setzero_si128();
+    __m128i prev = _mm_loadu_si128((const __m128i*)iv);
+    size_t i = 0;
+
+    for (; i + 4 <= prefix; i += 4) {
+        __m128i c0 = _mm_loadu_si128((const __m128i*)(in + (i + 0) * 16));
+        __m128i c1 = _mm_loadu_si128((const __m128i*)(in + (i + 1) * 16));
+        __m128i c2 = _mm_loadu_si128((const __m128i*)(in + (i + 2) * 16));
+        __m128i c3 = _mm_loadu_si128((const __m128i*)(in + (i + 3) * 16));
+
+        x = aes128_enc_m128(k, _mm_xor_si128(x, c0));
+        x = aes128_enc_m128(k, _mm_xor_si128(x, c1));
+        x = aes128_enc_m128(k, _mm_xor_si128(x, c2));
+        x = aes128_enc_m128(k, _mm_xor_si128(x, c3));
+
+        __m128i s0 = _mm_xor_si128(c0, d[0]);
+        __m128i s1 = _mm_xor_si128(c1, d[0]);
+        __m128i s2 = _mm_xor_si128(c2, d[0]);
+        __m128i s3 = _mm_xor_si128(c3, d[0]);
+        for (int r = 1; r <= 9; r++) {
+            __m128i dk = d[r];
+            s0 = _mm_aesdec_si128(s0, dk);
+            s1 = _mm_aesdec_si128(s1, dk);
+            s2 = _mm_aesdec_si128(s2, dk);
+            s3 = _mm_aesdec_si128(s3, dk);
+        }
+        s0 = _mm_xor_si128(_mm_aesdeclast_si128(s0, d[10]), prev);
+        s1 = _mm_xor_si128(_mm_aesdeclast_si128(s1, d[10]), c0);
+        s2 = _mm_xor_si128(_mm_aesdeclast_si128(s2, d[10]), c1);
+        s3 = _mm_xor_si128(_mm_aesdeclast_si128(s3, d[10]), c2);
+        prev = c3;
+
+        _mm_storeu_si128((__m128i*)(out + (i + 0) * 16), s0);
+        _mm_storeu_si128((__m128i*)(out + (i + 1) * 16), s1);
+        _mm_storeu_si128((__m128i*)(out + (i + 2) * 16), s2);
+        _mm_storeu_si128((__m128i*)(out + (i + 3) * 16), s3);
+    }
+
+    for (; i < prefix; i++) {
+        __m128i c = _mm_loadu_si128((const __m128i*)(in + i * 16));
+        x = aes128_enc_m128(k, _mm_xor_si128(x, c));
+        __m128i s = _mm_xor_si128(c, d[0]);
+        for (int r = 1; r <= 9; r++) s = _mm_aesdec_si128(s, d[r]);
+        s = _mm_xor_si128(_mm_aesdeclast_si128(s, d[10]), prev);
+        prev = c;
+        _mm_storeu_si128((__m128i*)(out + i * 16), s);
+    }
+
+    if (complete) {
+        __m128i c = _mm_loadu_si128((const __m128i*)(in + prefix * 16));
+        __m128i last = _mm_xor_si128(c, _mm_loadu_si128((const __m128i*)K1));
+        x = aes128_enc_m128(k, _mm_xor_si128(x, last));
+        __m128i s = _mm_xor_si128(c, d[0]);
+        for (int r = 1; r <= 9; r++) s = _mm_aesdec_si128(s, d[r]);
+        s = _mm_xor_si128(_mm_aesdeclast_si128(s, d[10]), prev);
+        _mm_storeu_si128((__m128i*)(out + prefix * 16), s);
+    } else {
+        uint8_t blk[16];
+        const size_t rem = len & 15;
+        memset(blk, 0, 16);
+        if (rem) memcpy(blk, in + prefix * 16, rem);
+        blk[rem] = 0x80;
+        __m128i last = _mm_xor_si128(_mm_loadu_si128((const __m128i*)blk),
+                                     _mm_loadu_si128((const __m128i*)K2));
+        x = aes128_enc_m128(k, _mm_xor_si128(x, last));
+    }
+    _mm_storeu_si128((__m128i*)mac, x);
+}
+
 #endif /* EDAT_X86_64 */
 
 /* ---------------------------------------------------------------------------
@@ -746,15 +840,17 @@ static EDAT_FORCEINLINE void aes128_expand_fast(int use_aesni, const uint8_t key
     aes128_expand_sw(key, rk);
 }
 
-static EDAT_FORCEINLINE void aes128_encrypt_block_fast(int use_aesni, const uint8_t rk[176],
-                                                       const uint8_t in[16], uint8_t out[16])
+static EDAT_FORCEINLINE void aes128_encrypt_block_prepared(int use_aesni, const uint8_t rk[176],
+                                                          const uint32_t w_sw[44],
+                                                          const uint8_t in[16], uint8_t out[16])
 {
 #if EDAT_X86_64
     if (use_aesni) { aes128_encrypt_block_hw(rk, in, out); return; }
+    (void)w_sw;
 #else
-    (void)use_aesni;
+    (void)use_aesni; (void)rk;
 #endif
-    aes128_encrypt_block_sw(rk, in, out);
+    aes128_encrypt_words_sw(w_sw, in, out);
 }
 
 static EDAT_FORCEINLINE void aes128_cmac_rk_fast(int use_aesni, const uint8_t rk[176],
@@ -1378,6 +1474,8 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
 
     uint8_t rk_file[176];
     aes128_expand_fast(use_aesni, key, rk_file);
+    uint32_t w_file_sw[44];
+    aes128_load_rk_words(rk_file, w_file_sw);
 
     /* Expand the constant ERK wrapper key once outside the block loop. */
     uint8_t rk_erk[176];
@@ -1457,8 +1555,8 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
         /* Derive block key and hash seed. */
         put_be32(bk + 12, b);
         uint8_t kres[16], hseed[16], ckey[16], hkey[20];
-        aes128_encrypt_block_fast(use_aesni, rk_file, bk, kres);
-        if (flag_0x10) aes128_encrypt_block_fast(use_aesni, rk_file, kres, hseed);
+        aes128_encrypt_block_prepared(use_aesni, rk_file, w_file_sw, bk, kres);
+        if (flag_0x10) aes128_encrypt_block_prepared(use_aesni, rk_file, w_file_sw, kres, hseed);
         else           memcpy(hseed, kres, 16);
 
         if (enc_key) {
@@ -1481,13 +1579,20 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
         uint8_t mac[20];
         uint8_t rk_c[176];
         int have_rk_c = 0;
+        int fused_cbc = 0;
 
         if (hash_alg == 2) {
             if (!flag_0x10) {
                 /* ckey == hkey: expand once and reuse for both CMAC and CBC. */
                 aes128_expand_fast(use_aesni, ckey, rk_c);
                 have_rk_c = 1;
-                aes128_cmac_rk_fast(use_aesni, rk_c, enc, (size_t)padded, mac);
+#if EDAT_X86_64
+                if (use_aesni) {
+                    aes128_cmac_cbc_rk_hw(rk_c, cbc_iv, enc, dec, (size_t)padded, mac);
+                    fused_cbc = 1;
+                } else
+#endif
+                    aes128_cmac_rk_fast(use_aesni, rk_c, enc, (size_t)padded, mac);
             } else {
                 aes128_expand_fast(use_aesni, hkey, rk_c);
                 aes128_cmac_rk_fast(use_aesni, rk_c, enc, (size_t)padded, mac);
@@ -1505,8 +1610,10 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
             rc = -11; break;
         }
 
-        if (!have_rk_c) aes128_expand_fast(use_aesni, ckey, rk_c);
-        aes128_cbc_decrypt_rk_fast(use_aesni, rk_c, cbc_iv, enc, dec, (size_t)padded);
+        if (!fused_cbc) {
+            if (!have_rk_c) aes128_expand_fast(use_aesni, ckey, rk_c);
+            aes128_cbc_decrypt_rk_fast(use_aesni, rk_c, cbc_iv, enc, dec, (size_t)padded);
+        }
         if (fwrite(dec, 1, (size_t)len, out) != len) { rc = -12; break; }
         written += len;
     }

@@ -33,8 +33,10 @@ s32 cellFsUtilMkdirAll(const char* path, u32 mode)
 
     for (size_t i = 1; i < len; i++) {
         if (tmp[i] == '/' || tmp[i] == '\\') {
-            tmp[i] = '\0';
-            mkdir_p(tmp, mode);
+            if (tmp[i - 1] != '/') {
+                tmp[i] = '\0';
+                mkdir_p(tmp, mode);
+            }
             tmp[i] = '/';
         }
     }

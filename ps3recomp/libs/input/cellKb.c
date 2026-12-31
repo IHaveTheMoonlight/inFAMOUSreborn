@@ -12,6 +12,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 /* HLE args are GUEST effective addresses; guest structs are BIG-ENDIAN. Write
  * through the vm accessors (cellPad.c idiom) -- dereferencing the "pointer"
@@ -33,8 +36,8 @@ typedef struct {
     u32  codetype;      /* CELL_KB_CODETYPE_RAW or CELL_KB_CODETYPE_ASCII */
     u32  mkey;          /* Current modifier flags */
     u32  led;           /* Current LED flags */
-    u8   key_state[KB_MAX_TRACKED_KEYS]; /* 1 = pressed */
-    s32  key_count;     /* Number of set entries in key_state (idle fast path) */
+    uint64_t key_bits[KB_MAX_TRACKED_KEYS / 64]; /* one bit per pressed key */
+    s32  key_count;     /* Number of set entries in key_bits (idle fast path) */
     /* Ring buffer for key events (PACKET mode) */
     u16  event_buf[CELL_KB_MAX_KEYCODES];
     s32  event_count;
@@ -72,6 +75,27 @@ static KB_NOINLINE void log_kb_codetype(u32 port_no, u32 codetype)
     printf("[cellKb] SetCodeType(port=%u, codetype=%u)\n", port_no, codetype);
 }
 
+static inline int kb_ctz64(uint64_t v)
+{
+#if defined(_MSC_VER)
+    unsigned long idx;
+#if defined(_M_X64) || defined(_M_ARM64)
+    _BitScanForward64(&idx, v);
+    return (int)idx;
+#else
+    if (_BitScanForward(&idx, (unsigned long)v)) return (int)idx;
+    _BitScanForward(&idx, (unsigned long)(v >> 32));
+    return (int)idx + 32;
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(v);
+#else
+    int n = 0;
+    while (!(v & 1u)) { v >>= 1; n++; }
+    return n;
+#endif
+}
+
 /* ---------------------------------------------------------------------------
  * Host key event injection
  * -----------------------------------------------------------------------*/
@@ -82,31 +106,27 @@ void cellKb_keyEvent(u32 port, u16 keycode, int pressed)
         return;
 
     KbPortState* kb = &s_kb_ports[port];
-    if (!kb->connected)
-        kb->connected = 1;
+    kb->connected = 1;
 
     if (keycode < KB_MAX_TRACKED_KEYS) {
-        const u8 new_state = pressed ? 1 : 0;
-        const u8 old_state = kb->key_state[keycode];
-        if (old_state != new_state) {
-            kb->key_state[keycode] = new_state;
-            kb->key_count += new_state ? 1 : -1;
+        uint64_t* const word = &kb->key_bits[keycode >> 6];
+        const uint64_t mask = (uint64_t)1 << (keycode & 63);
+        const uint64_t old = *word;
+        if (pressed) {
+            if (!(old & mask)) {
+                *word = old | mask;
+                kb->key_count++;
+            }
+        } else if (old & mask) {
+            *word = old & ~mask;
+            kb->key_count--;
         }
     }
 
-    /* Update modifier flags */
-    u32 mflag = 0;
-    switch (keycode) {
-        case 0xE0: mflag = CELL_KB_MKEY_L_CTRL;  break;
-        case 0xE1: mflag = CELL_KB_MKEY_L_SHIFT;  break;
-        case 0xE2: mflag = CELL_KB_MKEY_L_ALT;    break;
-        case 0xE3: mflag = CELL_KB_MKEY_L_WIN;    break;
-        case 0xE4: mflag = CELL_KB_MKEY_R_CTRL;   break;
-        case 0xE5: mflag = CELL_KB_MKEY_R_SHIFT;  break;
-        case 0xE6: mflag = CELL_KB_MKEY_R_ALT;    break;
-        case 0xE7: mflag = CELL_KB_MKEY_R_WIN;    break;
-    }
-    if (mflag) {
+    /* Update modifier flags (0xE0..0xE7 map to bits 0..7 in order). */
+    const u32 mod = (u32)keycode - 0xE0u;
+    if (mod < 8u) {
+        const u32 mflag = 1u << mod;
         if (pressed) kb->mkey |= mflag;
         else         kb->mkey &= ~mflag;
     }
@@ -236,9 +256,12 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
         } else {
             const u32 key_base = ea + 0x0C;
             s32 count = 0;
-            for (int i = 0; i < KB_MAX_TRACKED_KEYS && count < CELL_KB_MAX_KEYCODES; i++) {
-                if (kb->key_state[i]) {
-                    u16 code = (u16)i;
+            for (int w = 0; w < KB_MAX_TRACKED_KEYS / 64 && count < CELL_KB_MAX_KEYCODES; w++) {
+                uint64_t bits = kb->key_bits[w];
+                while (bits && count < CELL_KB_MAX_KEYCODES) {
+                    const int bit = kb_ctz64(bits);
+                    bits &= bits - 1;
+                    u16 code = (u16)((w << 6) + bit);
                     if (ascii) code = kb_raw_to_ascii(code, mkey);
                     vm_write16(key_base + (u32)count * 2, code);
                     count++;
@@ -320,7 +343,7 @@ s32 cellKbClearBuf(u32 port_no)
     if (port_no >= CELL_KB_MAX_KEYBOARDS)
         return CELL_KB_ERROR_INVALID_PARAMETER;
 
-    memset(s_kb_ports[port_no].key_state, 0, sizeof(s_kb_ports[port_no].key_state));
+    memset(s_kb_ports[port_no].key_bits, 0, sizeof(s_kb_ports[port_no].key_bits));
     s_kb_ports[port_no].key_count = 0;
     s_kb_ports[port_no].event_count = 0;
     return CELL_OK;

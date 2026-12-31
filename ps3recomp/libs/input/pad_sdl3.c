@@ -181,9 +181,10 @@ static void stick(Sint16 x, Sint16 y, uint8_t* ox, uint8_t* oy)
     }
     float fx = x / 32767.0f, fy = y / 32767.0f;
     const float m = sqrtf(fx * fx + fy * fy);
-    if (m <= s_deadzone) fx = fy = 0.0f;
+    const float dz = s_deadzone;
+    if (m <= dz) fx = fy = 0.0f;
     else {
-        float k = (m - s_deadzone) / (1.0f - s_deadzone) / m;
+        float k = (m - dz) / (1.0f - dz) / m;
         if (k * m > 1.0f) k = 1.0f / m;
         fx *= k; fy *= k;
     }
@@ -199,10 +200,10 @@ static PAD_NOINLINE void log_live_input(SDL_Gamepad* g, uint16_t b, const PadSdl
     fflush(stdout);
 }
 
-static void read_pad(SDL_Gamepad* g, const OpenPad* op, PadSdlPad* o)
+static void read_pad(SDL_Gamepad* g, const OpenPad* op, PadSdlPad* o,
+                     __typeof__(SDL_GetGamepadButton)* get_btn,
+                     __typeof__(SDL_GetGamepadAxis)* get_axis)
 {
-    __typeof__(SDL_GetGamepadButton)* const get_btn = p_SDL_GetGamepadButton;
-    __typeof__(SDL_GetGamepadAxis)* const get_axis = p_SDL_GetGamepadAxis;
     uint16_t b = 0;
 #define B(sdl, ps3) if (get_btn(g, sdl)) b |= ps3;
     B(SDL_GAMEPAD_BUTTON_SOUTH, CELL_PAD_CTRL_CROSS)  B(SDL_GAMEPAD_BUTTON_EAST, CELL_PAD_CTRL_CIRCLE)
@@ -312,9 +313,11 @@ void pad_sdl3_update(void)
     memset(snap, 0, sizeof snap);
     const uint32_t led = g_pad_lightbar_rgb;
     const int rumble_on = s_rumble;
+    __typeof__(SDL_GetGamepadButton)* const get_btn = p_SDL_GetGamepadButton;
+    __typeof__(SDL_GetGamepadAxis)* const get_axis = p_SDL_GetGamepadAxis;
     for (int i = 0; i < s_nopen; i++) {
         OpenPad* o = &s_open[i];
-        read_pad(o->gp, o, &snap[i]);
+        read_pad(o->gp, o, &snap[i], get_btn, get_axis);
         /* PS3 motors hold their setting until the next SetActDirect; SDL rumble runs for a duration -> refresh it */
         const uint16_t r = rumble_on ? (uint16_t)s_rumble_req[i] : 0;
         if (r != o->rumble_sent || (r && now >= o->rumble_at)) {

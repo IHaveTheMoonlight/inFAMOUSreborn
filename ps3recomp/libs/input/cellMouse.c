@@ -67,9 +67,7 @@ static MOUSE_NOINLINE void log_mouse_tablet(u32 port_no, u32 mode)
 
 static inline s32 mouse_clamp_s8(s32 v)
 {
-    if (v > 127) return 127;
-    if (v < -128) return -128;
-    return v;
+    return v > 127 ? 127 : (v < -128 ? -128 : v);
 }
 
 /* ---------------------------------------------------------------------------
@@ -82,7 +80,7 @@ void cellMouse_moveEvent(u32 port, s8 dx, s8 dy)
         return;
 
     MousePortState* ms = &s_mouse_ports[port];
-    if (!ms->connected) ms->connected = 1;
+    ms->connected = 1;
 
     ms->acc_dx += dx;
     ms->acc_dy += dy;
@@ -95,7 +93,7 @@ void cellMouse_buttonEvent(u32 port, u8 button_mask, int pressed)
         return;
 
     MousePortState* ms = &s_mouse_ports[port];
-    if (!ms->connected) ms->connected = 1;
+    ms->connected = 1;
 
     if (pressed)
         ms->buttons |= button_mask;
@@ -110,14 +108,14 @@ void cellMouse_wheelEvent(u32 port, s8 wheel)
         return;
 
     MousePortState* ms = &s_mouse_ports[port];
-    if (!ms->connected) ms->connected = 1;
+    ms->connected = 1;
 
     ms->acc_wheel += wheel;
     ms->updated = 1;
 }
 
 /* Push a snapshot into the ring buffer */
-static void mouse_push_ring(MousePortState* ms)
+static inline void mouse_push_ring(MousePortState* ms)
 {
     CellMouseData d;
     d.update  = ms->updated ? 1 : 0;
@@ -129,7 +127,7 @@ static void mouse_push_ring(MousePortState* ms)
     d.wheel  = (s8)mouse_clamp_s8(ms->acc_wheel);
     d.tilt   = 0;
 
-    u32 idx = ms->ring_write & (CELL_MOUSE_MAX_DATA_LIST_NUM - 1);
+    const u32 idx = ms->ring_write & (CELL_MOUSE_MAX_DATA_LIST_NUM - 1);
     ms->ring[idx] = d;
     ms->ring_write++;
     if (ms->ring_count < CELL_MOUSE_MAX_DATA_LIST_NUM)

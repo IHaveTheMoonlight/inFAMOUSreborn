@@ -22,6 +22,30 @@
 
 #include "rsx_commands.h"
 
+/* Optional SIMD paths for the index emitters. Every build keeps the exact
+ * scalar implementation below, and RSX_PRIM_SCALAR_ONLY forces it. */
+#if !defined(RSX_PRIM_SCALAR_ONLY) && \
+    (defined(__x86_64__) || defined(_M_X64) || \
+     defined(__i386__) || defined(_M_IX86))
+#if defined(__AVX2__) || defined(_M_AVX2)
+#include <immintrin.h>
+#define RSX_PRIM_AVX2 1
+#define RSX_PRIM_SSE2 1
+#elif defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define RSX_PRIM_SSE2 1
+#endif
+#endif
+
+#if !defined(RSX_PRIM_SCALAR_ONLY) && \
+    (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)) && \
+    !defined(__AARCH64EB__)
+#include <arm_neon.h>
+#define RSX_PRIM_NEON 1
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -49,6 +73,18 @@ typedef enum {
     RSX_TOPOLOGY_TRIANGLE_STRIP
 } rsx_topology;
 
+#if defined(RSX_PRIM_NEON)
+static RSX_PRIM_ALWAYS_INLINE uint32x4_t rsx_prim_neon_u32x4(
+    u32 a, u32 b, u32 c, u32 d)
+{
+    uint32x4_t v = vdupq_n_u32(a);
+    v = vsetq_lane_u32(b, v, 1);
+    v = vsetq_lane_u32(c, v, 2);
+    v = vsetq_lane_u32(d, v, 3);
+    return v;
+}
+#endif
+
 /* Does drawing this primitive require the CPU to expand it into triangles
  * first?
  *
@@ -62,9 +98,11 @@ typedef enum {
  * should revisit this, and the test says so. */
 static RSX_PRIM_ALWAYS_INLINE int rsx_primitive_needs_expansion(u32 rsx_prim)
 {
-    /* Bits 7..10 (FAN, QUADS, QUAD_STRIP, POLYGON) expand. A single range
-     * check plus a shift-and-mask avoids a rodata load in the draw path. */
-    return rsx_prim < 16u ? (int)((0x780u >> rsx_prim) & 1u) : 0;
+    /* FAN(7), QUADS(8), QUAD_STRIP(9) and POLYGON(10) are contiguous, so one
+     * unsigned range test replaces the shift/mask and also rejects every
+     * value outside the NV4097 primitive id space. */
+    return rsx_prim - (u32)RSX_PRIMITIVE_TRIANGLE_FAN <=
+           (u32)(RSX_PRIMITIVE_POLYGON - RSX_PRIMITIVE_TRIANGLE_FAN);
 }
 
 /* The topology this primitive is DRAWN as, after any expansion above.
@@ -101,8 +139,8 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_quad_index_count(u32 vertices)
 /* Append one strip segment's expanded triangle-list indices. `first` is the
  * absolute vertex index of the segment's first vertex, `count` its vertex
  * count. Returns the number of indices written. Pairs of triangles share
- * vertices and alternate winding, so emitting them two at a time removes
- * the per-index parity branch and cuts loop overhead in half. */
+ * vertices and alternate winding, so emitting four or eight triangles at a
+ * time removes the per-index parity branch and cuts loop overhead. */
 static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_strip_indices(
     u32* out, u32 first, u32 count)
 {
@@ -111,6 +149,61 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_strip_indices(
     const u32 triangles = count - 2u;
     u32* p = out;
     u32 i = 0u;
+#if defined(RSX_PRIM_AVX2)
+    if (triangles >= 8u) {
+        const __m256i base = _mm256_set1_epi32((int)first);
+        __m256i v0 = _mm256_add_epi32(
+            base, _mm256_setr_epi32(0, 1, 2, 2, 1, 3, 2, 3));
+        __m256i v1 = _mm256_add_epi32(
+            base, _mm256_setr_epi32(4, 4, 3, 5, 4, 5, 6, 6));
+        __m256i v2 = _mm256_add_epi32(
+            base, _mm256_setr_epi32(5, 7, 6, 7, 8, 8, 7, 9));
+        const __m256i step8 = _mm256_set1_epi32(8);
+        for (; triangles - i >= 8u; i += 8u, p += 24) {
+            _mm256_storeu_si256((__m256i*)(void*)p, v0);
+            _mm256_storeu_si256((__m256i*)(void*)(p + 8u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(p + 16u), v2);
+            v0 = _mm256_add_epi32(v0, step8);
+            v1 = _mm256_add_epi32(v1, step8);
+            v2 = _mm256_add_epi32(v2, step8);
+        }
+    }
+#endif
+#if defined(RSX_PRIM_SSE2)
+    if (triangles - i >= 4u) {
+        const __m128i base = _mm_set1_epi32((int)(first + i));
+        __m128i v0 = _mm_add_epi32(base, _mm_setr_epi32(0, 1, 2, 2));
+        __m128i v1 = _mm_add_epi32(base, _mm_setr_epi32(1, 3, 2, 3));
+        __m128i v2 = _mm_add_epi32(base, _mm_setr_epi32(4, 4, 3, 5));
+        const __m128i step4 = _mm_set1_epi32(4);
+        for (; triangles - i >= 4u; i += 4u, p += 12) {
+            _mm_storeu_si128((__m128i*)(void*)p, v0);
+            _mm_storeu_si128((__m128i*)(void*)(p + 4u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(p + 8u), v2);
+            v0 = _mm_add_epi32(v0, step4);
+            v1 = _mm_add_epi32(v1, step4);
+            v2 = _mm_add_epi32(v2, step4);
+        }
+    }
+#endif
+#if defined(RSX_PRIM_NEON)
+    if (triangles - i >= 4u) {
+        const uint32x4_t base = vdupq_n_u32(first + i);
+        uint32x4_t v0 = vaddq_u32(base, rsx_prim_neon_u32x4(0, 1, 2, 2));
+        uint32x4_t v1 = vaddq_u32(base, rsx_prim_neon_u32x4(1, 3, 2, 3));
+        uint32x4_t v2 = vaddq_u32(base, rsx_prim_neon_u32x4(4, 4, 3, 5));
+        const uint32x4_t step4 = vdupq_n_u32(4);
+        for (; triangles - i >= 4u; i += 4u, p += 12) {
+            vst1q_u32(p, v0);
+            vst1q_u32(p + 4u, v1);
+            vst1q_u32(p + 8u, v2);
+            v0 = vaddq_u32(v0, step4);
+            v1 = vaddq_u32(v1, step4);
+            v2 = vaddq_u32(v2, step4);
+        }
+    }
+#endif
+#if !defined(RSX_PRIM_SSE2) && !defined(RSX_PRIM_NEON)
     for (; triangles - i > 3u; i += 4u, p += 12) {
         const u32 v = first + i;
         p[0] = v;      p[1] = v + 1u; p[2] = v + 2u;
@@ -118,6 +211,7 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_strip_indices(
         p[6] = v + 2u; p[7] = v + 3u; p[8] = v + 4u;
         p[9] = v + 4u; p[10] = v + 3u; p[11] = v + 5u;
     }
+#endif
     for (; triangles - i > 1u; i += 2u, p += 6) {
         const u32 v = first + i;
         p[0] = v;      p[1] = v + 1u; p[2] = v + 2u;
@@ -131,8 +225,8 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_strip_indices(
 }
 
 /* Append one triangle-fan segment's expanded triangle-list indices. The
- * centre vertex is loaded once for the whole segment; two rim vertices are
- * reused per unrolled pair. */
+ * centre vertex stays fixed for the whole segment while the rim advances;
+ * `t` is the 0-based triangle number (rim vertex first + 1 + t). */
 static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_fan_indices(
     u32* out, u32 first, u32 count)
 {
@@ -140,28 +234,99 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_fan_indices(
         return 0u;
     const u32 triangles = count - 2u;
     u32* p = out;
-    u32 i = 1u;
-    for (; i < triangles && triangles - i > 2u; i += 4u, p += 12) {
-        const u32 v = first + i;
+    u32 t = 0u;
+#if defined(RSX_PRIM_AVX2)
+    if (triangles >= 8u) {
+        const __m256i center = _mm256_set1_epi32((int)first);
+        __m256i v0 = _mm256_add_epi32(
+            center, _mm256_setr_epi32(0, 1, 2, 0, 2, 3, 0, 3));
+        __m256i v1 = _mm256_add_epi32(
+            center, _mm256_setr_epi32(4, 0, 4, 5, 0, 5, 6, 0));
+        __m256i v2 = _mm256_add_epi32(
+            center, _mm256_setr_epi32(6, 7, 0, 7, 8, 0, 8, 9));
+        const __m256i s0 = _mm256_setr_epi32(0, 8, 8, 0, 8, 8, 0, 8);
+        const __m256i s1 = _mm256_setr_epi32(8, 0, 8, 8, 0, 8, 8, 0);
+        const __m256i s2 = _mm256_setr_epi32(8, 8, 0, 8, 8, 0, 8, 8);
+        for (; triangles - t >= 8u; t += 8u, p += 24) {
+            _mm256_storeu_si256((__m256i*)(void*)p, v0);
+            _mm256_storeu_si256((__m256i*)(void*)(p + 8u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(p + 16u), v2);
+            v0 = _mm256_add_epi32(v0, s0);
+            v1 = _mm256_add_epi32(v1, s1);
+            v2 = _mm256_add_epi32(v2, s2);
+        }
+    }
+#endif
+#if defined(RSX_PRIM_SSE2)
+    if (triangles - t >= 4u) {
+        const __m128i center = _mm_set1_epi32((int)first);
+        __m128i v0 = _mm_add_epi32(center,
+            _mm_setr_epi32(0, (int)(t + 1u), (int)(t + 2u), 0));
+        __m128i v1 = _mm_add_epi32(center,
+            _mm_setr_epi32((int)(t + 2u), (int)(t + 3u), 0,
+                           (int)(t + 3u)));
+        __m128i v2 = _mm_add_epi32(center,
+            _mm_setr_epi32((int)(t + 4u), 0, (int)(t + 4u),
+                           (int)(t + 5u)));
+        const __m128i s0 = _mm_setr_epi32(0, 4, 4, 0);
+        const __m128i s1 = _mm_setr_epi32(4, 4, 0, 4);
+        const __m128i s2 = _mm_setr_epi32(4, 0, 4, 4);
+        for (; triangles - t >= 4u; t += 4u, p += 12) {
+            _mm_storeu_si128((__m128i*)(void*)p, v0);
+            _mm_storeu_si128((__m128i*)(void*)(p + 4u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(p + 8u), v2);
+            v0 = _mm_add_epi32(v0, s0);
+            v1 = _mm_add_epi32(v1, s1);
+            v2 = _mm_add_epi32(v2, s2);
+        }
+    }
+#endif
+#if defined(RSX_PRIM_NEON)
+    if (triangles - t >= 4u) {
+        const uint32x4_t center = vdupq_n_u32(first);
+        uint32x4_t v0 = vaddq_u32(center,
+            rsx_prim_neon_u32x4(0u, t + 1u, t + 2u, 0u));
+        uint32x4_t v1 = vaddq_u32(center,
+            rsx_prim_neon_u32x4(t + 2u, t + 3u, 0u, t + 3u));
+        uint32x4_t v2 = vaddq_u32(center,
+            rsx_prim_neon_u32x4(t + 4u, 0u, t + 4u, t + 5u));
+        const uint32x4_t s0 = rsx_prim_neon_u32x4(0, 4, 4, 0);
+        const uint32x4_t s1 = rsx_prim_neon_u32x4(4, 4, 0, 4);
+        const uint32x4_t s2 = rsx_prim_neon_u32x4(4, 0, 4, 4);
+        for (; triangles - t >= 4u; t += 4u, p += 12) {
+            vst1q_u32(p, v0);
+            vst1q_u32(p + 4u, v1);
+            vst1q_u32(p + 8u, v2);
+            v0 = vaddq_u32(v0, s0);
+            v1 = vaddq_u32(v1, s1);
+            v2 = vaddq_u32(v2, s2);
+        }
+    }
+#endif
+#if !defined(RSX_PRIM_SSE2) && !defined(RSX_PRIM_NEON)
+    for (; triangles - t >= 4u; t += 4u, p += 12) {
+        const u32 v = first + 1u + t;
         p[0] = first; p[1] = v;      p[2] = v + 1u;
         p[3] = first; p[4] = v + 1u; p[5] = v + 2u;
         p[6] = first; p[7] = v + 2u; p[8] = v + 3u;
         p[9] = first; p[10] = v + 3u; p[11] = v + 4u;
     }
-    for (; i < triangles; i += 2u, p += 6) {
-        const u32 v = first + i;
+#endif
+    for (; triangles - t >= 2u; t += 2u, p += 6) {
+        const u32 v = first + 1u + t;
         p[0] = first; p[1] = v;      p[2] = v + 1u;
         p[3] = first; p[4] = v + 1u; p[5] = v + 2u;
     }
-    if (i + 1u < count) {
-        const u32 v = first + i;
+    if (t < triangles) {
+        const u32 v = first + 1u + t;
         p[0] = first; p[1] = v; p[2] = v + 1u;
     }
     return triangles * 3u;
 }
 
 /* Append quad-list expanded triangle-list indices (two triangles per quad,
- * diagonal 0-2), two quads per iteration. */
+ * diagonal 0-2). SIMD handles two/four quads at a time; the scalar fallback
+ * keeps four-quad unrolling for non-x86/non-ARM targets. */
 static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_quad_indices(
     u32* out, u32 first_vertex, u32 vertex_count)
 {
@@ -169,6 +334,61 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_quad_indices(
     u32* p = out;
     u32 base = first_vertex;
     u32 q = 0u;
+#if defined(RSX_PRIM_AVX2)
+    if (quads >= 4u) {
+        const __m256i b = _mm256_set1_epi32((int)first_vertex);
+        __m256i v0 = _mm256_add_epi32(
+            b, _mm256_setr_epi32(0, 1, 2, 2, 3, 0, 4, 5));
+        __m256i v1 = _mm256_add_epi32(
+            b, _mm256_setr_epi32(6, 6, 7, 4, 8, 9, 10, 10));
+        __m256i v2 = _mm256_add_epi32(
+            b, _mm256_setr_epi32(11, 8, 12, 13, 14, 14, 15, 12));
+        const __m256i step16 = _mm256_set1_epi32(16);
+        for (; quads - q >= 4u; q += 4u, base += 16u, p += 24) {
+            _mm256_storeu_si256((__m256i*)(void*)p, v0);
+            _mm256_storeu_si256((__m256i*)(void*)(p + 8u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(p + 16u), v2);
+            v0 = _mm256_add_epi32(v0, step16);
+            v1 = _mm256_add_epi32(v1, step16);
+            v2 = _mm256_add_epi32(v2, step16);
+        }
+    }
+#endif
+#if defined(RSX_PRIM_SSE2)
+    if (quads - q >= 2u) {
+        const __m128i b = _mm_set1_epi32((int)base);
+        __m128i v0 = _mm_add_epi32(b, _mm_setr_epi32(0, 1, 2, 2));
+        __m128i v1 = _mm_add_epi32(b, _mm_setr_epi32(3, 0, 4, 5));
+        __m128i v2 = _mm_add_epi32(b, _mm_setr_epi32(6, 6, 7, 4));
+        const __m128i step8 = _mm_set1_epi32(8);
+        for (; quads - q >= 2u; q += 2u, base += 8u, p += 12) {
+            _mm_storeu_si128((__m128i*)(void*)p, v0);
+            _mm_storeu_si128((__m128i*)(void*)(p + 4u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(p + 8u), v2);
+            v0 = _mm_add_epi32(v0, step8);
+            v1 = _mm_add_epi32(v1, step8);
+            v2 = _mm_add_epi32(v2, step8);
+        }
+    }
+#endif
+#if defined(RSX_PRIM_NEON)
+    if (quads - q >= 2u) {
+        const uint32x4_t b = vdupq_n_u32(base);
+        uint32x4_t v0 = vaddq_u32(b, rsx_prim_neon_u32x4(0, 1, 2, 2));
+        uint32x4_t v1 = vaddq_u32(b, rsx_prim_neon_u32x4(3, 0, 4, 5));
+        uint32x4_t v2 = vaddq_u32(b, rsx_prim_neon_u32x4(6, 6, 7, 4));
+        const uint32x4_t step8 = vdupq_n_u32(8);
+        for (; quads - q >= 2u; q += 2u, base += 8u, p += 12) {
+            vst1q_u32(p, v0);
+            vst1q_u32(p + 4u, v1);
+            vst1q_u32(p + 8u, v2);
+            v0 = vaddq_u32(v0, step8);
+            v1 = vaddq_u32(v1, step8);
+            v2 = vaddq_u32(v2, step8);
+        }
+    }
+#endif
+#if !defined(RSX_PRIM_SSE2) && !defined(RSX_PRIM_NEON)
     for (; quads - q >= 4u; q += 4u, base += 16u, p += 24) {
         p[0] = base;       p[1] = base + 1u;  p[2] = base + 2u;
         p[3] = base + 2u;  p[4] = base + 3u;  p[5] = base;
@@ -179,6 +399,7 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_quad_indices(
         p[18] = base + 12u; p[19] = base + 13u; p[20] = base + 14u;
         p[21] = base + 14u; p[22] = base + 15u; p[23] = base + 12u;
     }
+#endif
     for (; quads - q >= 2u; q += 2u, base += 8u, p += 12) {
         p[0] = base;      p[1] = base + 1u; p[2] = base + 2u;
         p[3] = base + 2u; p[4] = base + 3u; p[5] = base;

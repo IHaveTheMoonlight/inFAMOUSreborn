@@ -123,6 +123,24 @@ static RSX_CUT_FORCE_INLINE u32 rsx_cut_ctz64(u64 v)
 #endif
 }
 
+/* Highest set bit position from the MSB; callers pass non-zero masks. SWAR
+ * big-endian loads place the earliest index in the highest lane bit, so the
+ * first hit is found with clz rather than ctz. */
+static RSX_CUT_FORCE_INLINE u32 rsx_cut_clz64(u64 v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (u32)__builtin_clzll(v);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned long bit = 0;
+    _BitScanReverse64(&bit, v);
+    return 63u - (u32)bit;
+#else
+    u32 n = 0;
+    while ((v & 0x8000000000000000ULL) == 0u) { v <<= 1; n++; }
+    return n;
+#endif
+}
+
 /* Guest index streams are big-endian. */
 static RSX_CUT_FORCE_INLINE u16 rsx_restart_read_u16_be(const u8* p)
 {
@@ -171,20 +189,65 @@ static RSX_CUT_FORCE_INLINE u64 rsx_cut_swar_zero32(u64 x)
            0x8000000080000000ULL;
 }
 
-/* Index of the first big-endian u16 index at or after `start` equal to
- * `restart_value`, or `count` when the run contains no restart. The common
- * no-restart case scans 16/8 elements per vector step and exits without ever
- * touching the cut list or taking a per-element hit branch. */
-static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u16(
-    const u8* indices, u32 count, u32 restart_value, u32 start)
+#if defined(RSX_CUT_NEON)
+static RSX_CUT_FORCE_INLINE u64 rsx_cut_neon_u16_mask(uint16x8_t eq)
 {
-    if (!indices || restart_value > 0xFFFFu || start >= count)
-        return count;
-    const u16 want = (u16)restart_value;
-    u32 i = start;
+    return (u64)vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(eq)), 0);
+}
+
+static RSX_CUT_FORCE_INLINE u64 rsx_cut_neon_u64x2_any(uint64x2_t q)
+{
+    return (u64)vgetq_lane_u64(q, 0) | (u64)vgetq_lane_u64(q, 1);
+}
+
+static RSX_CUT_FORCE_INLINE u32 rsx_cut_neon_u32_first(uint64x2_t q,
+                                                        u32 base)
+{
+    const u64 lo = (u64)vgetq_lane_u64(q, 0);
+    if (lo)
+        return base + (rsx_cut_ctz64(lo) >> 5);
+    const u64 hi = (u64)vgetq_lane_u64(q, 1);
+    return base + 2u + (rsx_cut_ctz64(hi) >> 5);
+}
+#endif
+
+/* Core scans assume validated arguments: indices != NULL and i <= count.
+ * The public wrappers check those once; the restart-cut loops then call the
+ * core directly so the common no-restart path and every cut iteration do not
+ * repeat the same null/width/start tests. */
+static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_u16_core(
+    const u8* indices, u32 count, u16 want, u32 i)
+{
 #if defined(RSX_CUT_AVX2)
     {
         const __m256i cmp = _mm256_set1_epi16((short)rsx_cut_bswap16(want));
+        for (; count - i >= 64u; i += 64u) {
+            const __m256i v0 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)i * 2u));
+            const __m256i v1 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)(i + 16u) * 2u));
+            const __m256i v2 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)(i + 32u) * 2u));
+            const __m256i v3 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)(i + 48u) * 2u));
+            const u32 m0 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi16(v0, cmp));
+            const u32 m1 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi16(v1, cmp));
+            const u32 m2 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi16(v2, cmp));
+            const u32 m3 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi16(v3, cmp));
+            if (RSX_CUT_UNLIKELY((m0 | m1 | m2 | m3) != 0u)) {
+                if (m0)
+                    return i + (rsx_cut_ctz32(m0) >> 1);
+                if (m1)
+                    return i + 16u + (rsx_cut_ctz32(m1) >> 1);
+                if (m2)
+                    return i + 32u + (rsx_cut_ctz32(m2) >> 1);
+                return i + 48u + (rsx_cut_ctz32(m3) >> 1);
+            }
+        }
         for (; count - i >= 32u; i += 32u) {
             const __m256i v0 = _mm256_loadu_si256(
                 (const __m256i*)(const void*)(indices + (size_t)i * 2u));
@@ -213,6 +276,29 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u16(
 #if defined(RSX_CUT_SSE2)
     {
         const __m128i cmp = _mm_set1_epi16((short)rsx_cut_bswap16(want));
+        for (; count - i >= 32u; i += 32u) {
+            const __m128i v0 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)i * 2u));
+            const __m128i v1 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)(i + 8u) * 2u));
+            const __m128i v2 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)(i + 16u) * 2u));
+            const __m128i v3 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)(i + 24u) * 2u));
+            const u32 m0 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi16(v0, cmp));
+            const u32 m1 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi16(v1, cmp));
+            const u32 m2 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi16(v2, cmp));
+            const u32 m3 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi16(v3, cmp));
+            if (RSX_CUT_UNLIKELY((m0 | m1 | m2 | m3) != 0u)) {
+                if (m0)
+                    return i + (rsx_cut_ctz32(m0) >> 1);
+                if (m1)
+                    return i + 8u + (rsx_cut_ctz32(m1) >> 1);
+                if (m2)
+                    return i + 16u + (rsx_cut_ctz32(m2) >> 1);
+                return i + 24u + (rsx_cut_ctz32(m3) >> 1);
+            }
+        }
         for (; count - i >= 16u; i += 16u) {
             const __m128i v0 = _mm_loadu_si128(
                 (const __m128i*)(const void*)(indices + (size_t)i * 2u));
@@ -238,26 +324,49 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u16(
 #if defined(RSX_CUT_NEON)
     {
         const uint16x8_t cmp = vdupq_n_u16((uint16_t)rsx_cut_bswap16(want));
+        for (; count - i >= 32u; i += 32u) {
+            const uint16x8_t eq0 = vceqq_u16(vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)i * 2u)), cmp);
+            const uint16x8_t eq1 = vceqq_u16(vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)(i + 8u) * 2u)), cmp);
+            const uint16x8_t eq2 = vceqq_u16(vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)(i + 16u) * 2u)), cmp);
+            const uint16x8_t eq3 = vceqq_u16(vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)(i + 24u) * 2u)), cmp);
+            const uint16x8_t any = vorrq_u16(vorrq_u16(eq0, eq1),
+                                             vorrq_u16(eq2, eq3));
+            if (RSX_CUT_UNLIKELY(rsx_cut_neon_u16_mask(any) != 0u)) {
+                u64 bits = rsx_cut_neon_u16_mask(eq0);
+                if (bits)
+                    return i + (rsx_cut_ctz64(bits) >> 3);
+                bits = rsx_cut_neon_u16_mask(eq1);
+                if (bits)
+                    return i + 8u + (rsx_cut_ctz64(bits) >> 3);
+                bits = rsx_cut_neon_u16_mask(eq2);
+                if (bits)
+                    return i + 16u + (rsx_cut_ctz64(bits) >> 3);
+                bits = rsx_cut_neon_u16_mask(eq3);
+                return i + 24u + (rsx_cut_ctz64(bits) >> 3);
+            }
+        }
         for (; count - i >= 16u; i += 16u) {
-            const uint16x8_t v0 = vreinterpretq_u16_u8(
-                vld1q_u8(indices + (size_t)i * 2u));
-            const uint16x8_t v1 = vreinterpretq_u16_u8(
-                vld1q_u8(indices + (size_t)(i + 8u) * 2u));
-            const u64 b0 = (u64)vget_lane_u64(vreinterpret_u64_u8(
-                vmovn_u16(vceqq_u16(v0, cmp))), 0);
-            const u64 b1 = (u64)vget_lane_u64(vreinterpret_u64_u8(
-                vmovn_u16(vceqq_u16(v1, cmp))), 0);
-            if (RSX_CUT_UNLIKELY((b0 | b1) != 0u)) {
-                if (b0)
-                    return i + (rsx_cut_ctz64(b0) >> 3);
-                return i + 8u + (rsx_cut_ctz64(b1) >> 3);
+            const uint16x8_t eq0 = vceqq_u16(vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)i * 2u)), cmp);
+            const uint16x8_t eq1 = vceqq_u16(vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)(i + 8u) * 2u)), cmp);
+            if (RSX_CUT_UNLIKELY(rsx_cut_neon_u16_mask(
+                    vorrq_u16(eq0, eq1)) != 0u)) {
+                u64 bits = rsx_cut_neon_u16_mask(eq0);
+                if (bits)
+                    return i + (rsx_cut_ctz64(bits) >> 3);
+                bits = rsx_cut_neon_u16_mask(eq1);
+                return i + 8u + (rsx_cut_ctz64(bits) >> 3);
             }
         }
         for (; count - i >= 8u; i += 8u) {
-            const uint16x8_t v = vreinterpretq_u16_u8(
-                vld1q_u8(indices + (size_t)i * 2u));
-            const u64 bits = (u64)vget_lane_u64(vreinterpret_u64_u8(
-                vmovn_u16(vceqq_u16(v, cmp))), 0);
+            const uint16x8_t eq = vceqq_u16(vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)i * 2u)), cmp);
+            const u64 bits = rsx_cut_neon_u16_mask(eq);
             if (RSX_CUT_UNLIKELY(bits != 0u))
                 return i + (rsx_cut_ctz64(bits) >> 3);
         }
@@ -266,27 +375,21 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u16(
     {
         const u64 rep = (u64)want * 0x0001000100010001ULL;
         for (; count - i >= 8u; i += 8u) {
-            const u64 x0 = rsx_cut_load_be64(indices + (size_t)i * 2u) ^ rep;
-            const u64 x1 = rsx_cut_load_be64(
-                indices + (size_t)(i + 4u) * 2u) ^ rep;
-            if (RSX_CUT_UNLIKELY((rsx_cut_swar_zero16(x0) |
-                                  rsx_cut_swar_zero16(x1)) != 0u)) {
-                for (u32 k = 0; k < 8u; k++) {
-                    if (rsx_restart_read_u16_be(
-                            indices + (size_t)(i + k) * 2u) == want)
-                        return i + k;
-                }
+            const u64 h0 = rsx_cut_swar_zero16(
+                rsx_cut_load_be64(indices + (size_t)i * 2u) ^ rep);
+            const u64 h1 = rsx_cut_swar_zero16(
+                rsx_cut_load_be64(indices + (size_t)(i + 4u) * 2u) ^ rep);
+            if (RSX_CUT_UNLIKELY((h0 | h1) != 0u)) {
+                if (h0)
+                    return i + (rsx_cut_clz64(h0) >> 4);
+                return i + 4u + (rsx_cut_clz64(h1) >> 4);
             }
         }
         for (; count - i >= 4u; i += 4u) {
-            const u64 x = rsx_cut_load_be64(indices + (size_t)i * 2u) ^ rep;
-            if (RSX_CUT_UNLIKELY(rsx_cut_swar_zero16(x) != 0u)) {
-                for (u32 k = 0; k < 4u; k++) {
-                    if (rsx_restart_read_u16_be(
-                            indices + (size_t)(i + k) * 2u) == want)
-                        return i + k;
-                }
-            }
+            const u64 h = rsx_cut_swar_zero16(
+                rsx_cut_load_be64(indices + (size_t)i * 2u) ^ rep);
+            if (RSX_CUT_UNLIKELY(h != 0u))
+                return i + (rsx_cut_clz64(h) >> 4);
         }
     }
     for (; i < count; i++) {
@@ -296,17 +399,40 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u16(
     return count;
 }
 
-/* As rsx_restart_find_next_u16, for 32-bit big-endian indices. */
-static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u32(
-    const u8* indices, u32 count, u32 restart_value, u32 start)
+/* Core scan for 32-bit big-endian indices; see rsx_restart_find_u16_core. */
+static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_u32_core(
+    const u8* indices, u32 count, u32 want, u32 i)
 {
-    if (!indices || start >= count)
-        return count;
-    u32 i = start;
 #if defined(RSX_CUT_AVX2)
     {
-        const __m256i cmp = _mm256_set1_epi32(
-            (int)rsx_cut_bswap32(restart_value));
+        const __m256i cmp = _mm256_set1_epi32((int)rsx_cut_bswap32(want));
+        for (; count - i >= 32u; i += 32u) {
+            const __m256i v0 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)i * 4u));
+            const __m256i v1 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)(i + 8u) * 4u));
+            const __m256i v2 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)(i + 16u) * 4u));
+            const __m256i v3 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)(i + 24u) * 4u));
+            const u32 m0 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi32(v0, cmp));
+            const u32 m1 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi32(v1, cmp));
+            const u32 m2 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi32(v2, cmp));
+            const u32 m3 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi32(v3, cmp));
+            if (RSX_CUT_UNLIKELY((m0 | m1 | m2 | m3) != 0u)) {
+                if (m0)
+                    return i + (rsx_cut_ctz32(m0) >> 2);
+                if (m1)
+                    return i + 8u + (rsx_cut_ctz32(m1) >> 2);
+                if (m2)
+                    return i + 16u + (rsx_cut_ctz32(m2) >> 2);
+                return i + 24u + (rsx_cut_ctz32(m3) >> 2);
+            }
+        }
         for (; count - i >= 16u; i += 16u) {
             const __m256i v0 = _mm256_loadu_si256(
                 (const __m256i*)(const void*)(indices + (size_t)i * 4u));
@@ -334,8 +460,30 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u32(
 #endif
 #if defined(RSX_CUT_SSE2)
     {
-        const __m128i cmp = _mm_set1_epi32(
-            (int)rsx_cut_bswap32(restart_value));
+        const __m128i cmp = _mm_set1_epi32((int)rsx_cut_bswap32(want));
+        for (; count - i >= 16u; i += 16u) {
+            const __m128i v0 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)i * 4u));
+            const __m128i v1 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)(i + 4u) * 4u));
+            const __m128i v2 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)(i + 8u) * 4u));
+            const __m128i v3 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)(i + 12u) * 4u));
+            const u32 m0 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi32(v0, cmp));
+            const u32 m1 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi32(v1, cmp));
+            const u32 m2 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi32(v2, cmp));
+            const u32 m3 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi32(v3, cmp));
+            if (RSX_CUT_UNLIKELY((m0 | m1 | m2 | m3) != 0u)) {
+                if (m0)
+                    return i + (rsx_cut_ctz32(m0) >> 2);
+                if (m1)
+                    return i + 4u + (rsx_cut_ctz32(m1) >> 2);
+                if (m2)
+                    return i + 8u + (rsx_cut_ctz32(m2) >> 2);
+                return i + 12u + (rsx_cut_ctz32(m3) >> 2);
+            }
+        }
         for (; count - i >= 8u; i += 8u) {
             const __m128i v0 = _mm_loadu_si128(
                 (const __m128i*)(const void*)(indices + (size_t)i * 4u));
@@ -360,58 +508,91 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u32(
 #endif
 #if defined(RSX_CUT_NEON)
     {
-        const uint32x4_t cmp = vdupq_n_u32(rsx_cut_bswap32(restart_value));
+        const uint32x4_t cmp = vdupq_n_u32(rsx_cut_bswap32(want));
+        for (; count - i >= 16u; i += 16u) {
+            const uint64x2_t q0 = vreinterpretq_u64_u32(vceqq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(indices + (size_t)i * 4u)), cmp));
+            const uint64x2_t q1 = vreinterpretq_u64_u32(vceqq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(indices + (size_t)(i + 4u) * 4u)), cmp));
+            const uint64x2_t q2 = vreinterpretq_u64_u32(vceqq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(indices + (size_t)(i + 8u) * 4u)), cmp));
+            const uint64x2_t q3 = vreinterpretq_u64_u32(vceqq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(indices + (size_t)(i + 12u) * 4u)), cmp));
+            const uint64x2_t any = vorrq_u64(vorrq_u64(q0, q1),
+                                             vorrq_u64(q2, q3));
+            if (RSX_CUT_UNLIKELY(rsx_cut_neon_u64x2_any(any) != 0u)) {
+                if (rsx_cut_neon_u64x2_any(q0))
+                    return rsx_cut_neon_u32_first(q0, i);
+                if (rsx_cut_neon_u64x2_any(q1))
+                    return rsx_cut_neon_u32_first(q1, i + 4u);
+                if (rsx_cut_neon_u64x2_any(q2))
+                    return rsx_cut_neon_u32_first(q2, i + 8u);
+                return rsx_cut_neon_u32_first(q3, i + 12u);
+            }
+        }
         for (; count - i >= 8u; i += 8u) {
-            const uint32x4_t v0 = vreinterpretq_u32_u8(
-                vld1q_u8(indices + (size_t)i * 4u));
-            const uint32x4_t v1 = vreinterpretq_u32_u8(
-                vld1q_u8(indices + (size_t)(i + 4u) * 4u));
-            const uint64x2_t q0 = vreinterpretq_u64_u32(vceqq_u32(v0, cmp));
-            const uint64x2_t q1 = vreinterpretq_u64_u32(vceqq_u32(v1, cmp));
-            const u64 l0 = (u64)vgetq_lane_u64(q0, 0);
-            const u64 h0 = (u64)vgetq_lane_u64(q0, 1);
-            const u64 l1 = (u64)vgetq_lane_u64(q1, 0);
-            const u64 h1 = (u64)vgetq_lane_u64(q1, 1);
-            if (RSX_CUT_UNLIKELY((l0 | h0 | l1 | h1) != 0u)) {
-                if (l0) return i + (rsx_cut_ctz64(l0) >> 5);
-                if (h0) return i + 2u + (rsx_cut_ctz64(h0) >> 5);
-                if (l1) return i + 4u + (rsx_cut_ctz64(l1) >> 5);
-                return i + 6u + (rsx_cut_ctz64(h1) >> 5);
+            const uint64x2_t q0 = vreinterpretq_u64_u32(vceqq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(indices + (size_t)i * 4u)), cmp));
+            const uint64x2_t q1 = vreinterpretq_u64_u32(vceqq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(indices + (size_t)(i + 4u) * 4u)), cmp));
+            if (RSX_CUT_UNLIKELY(rsx_cut_neon_u64x2_any(
+                    vorrq_u64(q0, q1)) != 0u)) {
+                if (rsx_cut_neon_u64x2_any(q0))
+                    return rsx_cut_neon_u32_first(q0, i);
+                return rsx_cut_neon_u32_first(q1, i + 4u);
             }
         }
         for (; count - i >= 4u; i += 4u) {
-            const uint32x4_t v = vreinterpretq_u32_u8(
-                vld1q_u8(indices + (size_t)i * 4u));
-            const uint64x2_t q = vreinterpretq_u64_u32(vceqq_u32(v, cmp));
-            const u64 lo = (u64)vgetq_lane_u64(q, 0);
-            const u64 hi = (u64)vgetq_lane_u64(q, 1);
-            if (RSX_CUT_UNLIKELY((lo | hi) != 0u)) {
-                if (lo) return i + (rsx_cut_ctz64(lo) >> 5);
-                return i + 2u + (rsx_cut_ctz64(hi) >> 5);
-            }
+            const uint64x2_t q = vreinterpretq_u64_u32(vceqq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(indices + (size_t)i * 4u)), cmp));
+            if (RSX_CUT_UNLIKELY(rsx_cut_neon_u64x2_any(q) != 0u))
+                return rsx_cut_neon_u32_first(q, i);
         }
     }
 #endif
     {
-        const u64 rep = ((u64)restart_value << 32) | (u64)restart_value;
+        const u64 rep = ((u64)want << 32) | (u64)want;
         for (; count - i >= 4u; i += 4u) {
             const u8* p = indices + (size_t)i * 4u;
-            const u64 x0 = rsx_cut_load_be64(p) ^ rep;
-            const u64 x1 = rsx_cut_load_be64(p + 8u) ^ rep;
-            if (RSX_CUT_UNLIKELY((rsx_cut_swar_zero32(x0) |
-                                  rsx_cut_swar_zero32(x1)) != 0u)) {
-                for (u32 k = 0; k < 4u; k++) {
-                    if (rsx_restart_read_u32_be(p + k * 4u) == restart_value)
-                        return i + k;
-                }
+            const u64 h0 = rsx_cut_swar_zero32(rsx_cut_load_be64(p) ^ rep);
+            const u64 h1 = rsx_cut_swar_zero32(rsx_cut_load_be64(p + 8u) ^ rep);
+            if (RSX_CUT_UNLIKELY((h0 | h1) != 0u)) {
+                if (h0)
+                    return i + (rsx_cut_clz64(h0) >> 5);
+                return i + 2u + (rsx_cut_clz64(h1) >> 5);
             }
+        }
+        for (; count - i >= 2u; i += 2u) {
+            const u64 h = rsx_cut_swar_zero32(
+                rsx_cut_load_be64(indices + (size_t)i * 4u) ^ rep);
+            if (RSX_CUT_UNLIKELY(h != 0u))
+                return i + (rsx_cut_clz64(h) >> 5);
         }
     }
     for (; i < count; i++) {
-        if (rsx_restart_read_u32_be(indices + (size_t)i * 4u) == restart_value)
+        if (rsx_restart_read_u32_be(indices + (size_t)i * 4u) == want)
             return i;
     }
     return count;
+}
+
+/* Index of the first big-endian u16 index at or after `start` equal to
+ * `restart_value`, or `count` when the run contains no restart. */
+static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u16(
+    const u8* indices, u32 count, u32 restart_value, u32 start)
+{
+    if (!indices || restart_value > 0xFFFFu || start >= count)
+        return count;
+    return rsx_restart_find_u16_core(indices, count, (u16)restart_value, start);
+}
+
+/* As rsx_restart_find_next_u16, for 32-bit big-endian indices. */
+static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u32(
+    const u8* indices, u32 count, u32 restart_value, u32 start)
+{
+    if (!indices || start >= count)
+        return count;
+    return rsx_restart_find_u32_core(indices, count, restart_value, start);
 }
 
 /* Fast presence query: false exits after one vector/SWAR pass for the common
@@ -419,13 +600,19 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u32(
 static RSX_CUT_FORCE_INLINE int rsx_restart_has_u16(
     const u8* indices, u32 count, u32 restart_value)
 {
-    return rsx_restart_find_next_u16(indices, count, restart_value, 0u) < count;
+    if (!indices || restart_value > 0xFFFFu)
+        return 0;
+    return rsx_restart_find_u16_core(indices, count,
+                                     (u16)restart_value, 0u) < count;
 }
 
 static RSX_CUT_FORCE_INLINE int rsx_restart_has_u32(
     const u8* indices, u32 count, u32 restart_value)
 {
-    return rsx_restart_find_next_u32(indices, count, restart_value, 0u) < count;
+    if (!indices)
+        return 0;
+    return rsx_restart_find_u32_core(indices, count,
+                                     restart_value, 0u) < count;
 }
 
 /* A draw may contain one primitive-restart marker for every tiny strip.
@@ -465,7 +652,8 @@ static RSX_CUT_FORCE_INLINE int rsx_restart_scan_u16(
     }
     if (!indices)
         return 0;
-    u32 pos = rsx_restart_find_next_u16(indices, count, restart_value, 0u);
+    const u16 want = (u16)restart_value;
+    u32 pos = rsx_restart_find_u16_core(indices, count, want, 0u);
     if (pos == count) {
         if (emitted) *emitted = count;
         return 1;
@@ -478,8 +666,7 @@ static RSX_CUT_FORCE_INLINE int rsx_restart_scan_u16(
                                   vertex_base + pos - removed))
             return 0;
         removed++;
-        pos = rsx_restart_find_next_u16(indices, count, restart_value,
-                                        pos + 1u);
+        pos = rsx_restart_find_u16_core(indices, count, want, pos + 1u);
     } while (pos < count);
     if (emitted) *emitted = count - removed;
     return 1;
@@ -496,7 +683,7 @@ static RSX_CUT_FORCE_INLINE int rsx_restart_scan_u32(
     }
     if (!indices)
         return 0;
-    u32 pos = rsx_restart_find_next_u32(indices, count, restart_value, 0u);
+    u32 pos = rsx_restart_find_u32_core(indices, count, restart_value, 0u);
     if (pos == count) {
         if (emitted) *emitted = count;
         return 1;
@@ -509,7 +696,7 @@ static RSX_CUT_FORCE_INLINE int rsx_restart_scan_u32(
                                   vertex_base + pos - removed))
             return 0;
         removed++;
-        pos = rsx_restart_find_next_u32(indices, count, restart_value,
+        pos = rsx_restart_find_u32_core(indices, count, restart_value,
                                         pos + 1u);
     } while (pos < count);
     if (emitted) *emitted = count - removed;

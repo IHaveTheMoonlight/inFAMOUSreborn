@@ -287,6 +287,25 @@ pub fn native_rsx_spv_validate_and_hash(
             return -1i32
         }
         let j: u64 = pos
+        while j + 16u64 <= next {
+            h = spv_hash_word(h, ws[j])
+            h = spv_hash_word(h, ws[j + 1u64])
+            h = spv_hash_word(h, ws[j + 2u64])
+            h = spv_hash_word(h, ws[j + 3u64])
+            h = spv_hash_word(h, ws[j + 4u64])
+            h = spv_hash_word(h, ws[j + 5u64])
+            h = spv_hash_word(h, ws[j + 6u64])
+            h = spv_hash_word(h, ws[j + 7u64])
+            h = spv_hash_word(h, ws[j + 8u64])
+            h = spv_hash_word(h, ws[j + 9u64])
+            h = spv_hash_word(h, ws[j + 10u64])
+            h = spv_hash_word(h, ws[j + 11u64])
+            h = spv_hash_word(h, ws[j + 12u64])
+            h = spv_hash_word(h, ws[j + 13u64])
+            h = spv_hash_word(h, ws[j + 14u64])
+            h = spv_hash_word(h, ws[j + 15u64])
+            j += 16u64
+        }
         while j + 8u64 <= next {
             h = spv_hash_word(h, ws[j])
             h = spv_hash_word(h, ws[j + 1u64])

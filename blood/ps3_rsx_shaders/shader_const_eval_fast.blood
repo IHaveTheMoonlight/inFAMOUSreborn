@@ -248,10 +248,11 @@ pub fn native_rsx_fp_scan_tex_and_consts(
     if has_branch {
         tex_mask = 0xFFFFu32
     }
-    out_meta[0] = tex_mask
-    out_meta[1] = const_count
-    out_meta[2] = uses_kil
-    out_meta[3] = uses_depth
+    std.simd.u32x4.store_slice(
+        std.simd.u32x4.from_array([tex_mask, const_count, uses_kil, uses_depth]),
+        mut out_meta,
+        0u64,
+    )
     off.to_i32()
 }
 
@@ -270,6 +271,15 @@ pub fn native_rsx_mask16_popcount(mask16: [u32]) -> u32 {
         SHADER_CONST_EVAL_MASK_WORDS
     }
     let total: u32 = 0u32
+    if n == SHADER_CONST_EVAL_MASK_WORDS {
+        let v0 = std.simd.u32x8.load_slice(mask16, 0u64)
+        let v1 = std.simd.u32x8.load_slice(mask16, 8u64)
+        let bits = std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.popcount(v0),
+            std.simd.u32x8.popcount(v1),
+        )
+        return std.simd.u32x8.reduce_add(bits)
+    }
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let v = std.simd.u32x8.load_slice(mask16, i)

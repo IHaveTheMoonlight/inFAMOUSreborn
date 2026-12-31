@@ -195,6 +195,13 @@ pub fn native_rsx_surface_bpp_and_pitch(
     0i32
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsx_sd_nonzero_bit(mask: u32) -> u32 {
+    (mask | (0u32 - mask)) >> 31u32
+}
+
 // ----------------------------------------------------------------------------
 // 3. Portable SIMD diff of 16 RSX texture units
 //
@@ -216,72 +223,70 @@ pub fn native_rsx_diff_tex_units_16(prev_words: [u32], cur_words: [u32]) -> u32 
     }
 
     let dirty: u32 = 0u32
-    // Fixed 16-unit batch: fully unrolled into exact constant u32x8 offsets
-    // so the compiler eliminates all loop control and per-load bounds checks.
-    if std.simd.boolx8.bitmask(
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 0u64) !=
         std.simd.u32x8.load_slice(cur_words, 0u64),
-    ) != 0u32 { dirty |= 1u32 << 0u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 0u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 8u64) !=
         std.simd.u32x8.load_slice(cur_words, 8u64),
-    ) != 0u32 { dirty |= 1u32 << 1u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 1u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 16u64) !=
         std.simd.u32x8.load_slice(cur_words, 16u64),
-    ) != 0u32 { dirty |= 1u32 << 2u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 2u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 24u64) !=
         std.simd.u32x8.load_slice(cur_words, 24u64),
-    ) != 0u32 { dirty |= 1u32 << 3u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 3u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 32u64) !=
         std.simd.u32x8.load_slice(cur_words, 32u64),
-    ) != 0u32 { dirty |= 1u32 << 4u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 4u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 40u64) !=
         std.simd.u32x8.load_slice(cur_words, 40u64),
-    ) != 0u32 { dirty |= 1u32 << 5u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 5u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 48u64) !=
         std.simd.u32x8.load_slice(cur_words, 48u64),
-    ) != 0u32 { dirty |= 1u32 << 6u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 6u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 56u64) !=
         std.simd.u32x8.load_slice(cur_words, 56u64),
-    ) != 0u32 { dirty |= 1u32 << 7u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 7u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 64u64) !=
         std.simd.u32x8.load_slice(cur_words, 64u64),
-    ) != 0u32 { dirty |= 1u32 << 8u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 8u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 72u64) !=
         std.simd.u32x8.load_slice(cur_words, 72u64),
-    ) != 0u32 { dirty |= 1u32 << 9u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 9u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 80u64) !=
         std.simd.u32x8.load_slice(cur_words, 80u64),
-    ) != 0u32 { dirty |= 1u32 << 10u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 10u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 88u64) !=
         std.simd.u32x8.load_slice(cur_words, 88u64),
-    ) != 0u32 { dirty |= 1u32 << 11u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 11u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 96u64) !=
         std.simd.u32x8.load_slice(cur_words, 96u64),
-    ) != 0u32 { dirty |= 1u32 << 12u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 12u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 104u64) !=
         std.simd.u32x8.load_slice(cur_words, 104u64),
-    ) != 0u32 { dirty |= 1u32 << 13u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 13u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 112u64) !=
         std.simd.u32x8.load_slice(cur_words, 112u64),
-    ) != 0u32 { dirty |= 1u32 << 14u32 }
-    if std.simd.boolx8.bitmask(
+    )) << 14u32
+    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
         std.simd.u32x8.load_slice(prev_words, 120u64) !=
         std.simd.u32x8.load_slice(cur_words, 120u64),
-    ) != 0u32 { dirty |= 1u32 << 15u32 }
+    )) << 15u32
     dirty
 }
 

@@ -14,6 +14,8 @@ namespace ps3_rsx_shaders
 //   - Hand-assembled NV40 test shader programs (ported from rsx_test_programs.h)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn package_ready() -> bool {
     true
 }
@@ -36,6 +38,8 @@ pub enum ShaderTarget {
     Msl
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn shader_target_name(target: ShaderTarget) -> str {
     match target {
         .Hlsl => "hlsl",
@@ -45,6 +49,8 @@ pub fn shader_target_name(target: ShaderTarget) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn default_target_for_os() -> ShaderTarget {
     if std.os.target() is .Windows {
         .Hlsl
@@ -71,31 +77,45 @@ pub struct Vec4 {
     pub w: f32 = 0.0f32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.zero() -> Vec4 {
     Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.one() -> Vec4 {
     Vec4 { x: 1.0f32, y: 1.0f32, z: 1.0f32, w: 1.0f32 }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.unit_w() -> Vec4 {
     Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
     Vec4 { x, y, z, w }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.splat(v: f32) -> Vec4 {
     Vec4 { x: v, y: v, z: v, w: v }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.from_simd(s: simd<f32, 4>) -> Vec4 {
     let a = std.simd.f32x4.to_array(s)
     Vec4 { x: a[0], y: a[1], z: a[2], w: a[3] }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.to_simd(v: Vec4) -> simd<f32, 4> {
     std.simd.f32x4.from_array([v.x, v.y, v.z, v.w])
 }
@@ -223,6 +243,8 @@ pub fn Vec4.dot2(a: Vec4, b: Vec4) -> f32 {
     arr[0] + arr[1]
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.approx_eq(a: Vec4, b: Vec4, eps: f32) -> bool {
     std.f32.abs(a.x - b.x) <= eps &&
     std.f32.abs(a.y - b.y) <= eps &&
@@ -231,6 +253,8 @@ pub fn Vec4.approx_eq(a: Vec4, b: Vec4, eps: f32) -> bool {
 }
 
 // Pack Vec4 (clamped [0, 1]) to RGBA8 (R in low byte or big-endian R,G,B,A).
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.to_rgba8(v: Vec4) -> [u8; 4] {
     let c = v.saturate()
     [
@@ -259,11 +283,15 @@ pub fn nv_mul4(a: Vec4, b: Vec4) -> Vec4 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn nv_dot3(a: Vec4, b: Vec4) -> f32 {
     let m = nv_mul4(a, b)
     m.x + m.y + m.z
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn nv_dot4(a: Vec4, b: Vec4) -> f32 {
     std.simd.f32x4.reduce_add(nv_mul4(a, b).to_simd())
 }
@@ -272,7 +300,9 @@ pub fn nv_dot4(a: Vec4, b: Vec4) -> f32 {
 // IEEE-754 Half-Float (fp16) & Alpha Ref Conversion
 // ============================================================================
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn fp_half_to_float(h: u16) -> f32 {
     let sign = (h.to_u32() & 0x8000u32) << 16u32
     let exponent = (h.to_u32() >> 10u32) & 0x1Fu32
@@ -298,6 +328,8 @@ pub fn fp_half_to_float(h: u16) -> f32 {
     std.f32.from_bits(bits)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_float_to_half(f: f32) -> u16 {
     std.f16.to_bits(std.f32.to_f16(f))
 }
@@ -305,6 +337,8 @@ pub fn fp_float_to_half(f: f32) -> u16 {
 // Decode NV4097_SET_ALPHA_REF for the active surface color format.
 // 14 = W16Z16Y16X16 (fp16), 15 = W32Z32Y32X32 (fp32), 16 = X32 (fp32),
 // ordinary integer render targets use low 8 bits as UNORM8.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_alpha_ref(raw: u32, surface_color_format: u32) -> f32 {
     if surface_color_format == 14u32 {
         fp_half_to_float((raw & 0xFFFFu32).to_u16())
@@ -326,7 +360,9 @@ pub enum RingPlan {
     TooLarge
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn fp_constant_ring_plan(used: u32, capacity: u32, data_bytes: u32) -> RingPlan {
     if data_bytes == 0u32 || data_bytes > 0xFFFFFF00u32 {
         return .TooLarge
@@ -341,7 +377,9 @@ pub fn fp_constant_ring_plan(used: u32, capacity: u32, data_bytes: u32) -> RingP
     .Fit { offset: used, allocation_bytes: allocation }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vertex_constant_ring_plan(used: u32, capacity: u32, block_bytes: u32) -> RingPlan {
     if block_bytes == 0u32 || (block_bytes & 255u32) != 0u32 || block_bytes > capacity {
         return .TooLarge

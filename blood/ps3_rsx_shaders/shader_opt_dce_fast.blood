@@ -115,6 +115,7 @@ priv fn shader_opt_dce_reg_valid(reg: u8) -> bool {
 // insn_count, insn_count exceeds i32 range, or any register operand is
 // neither 0xFF nor < 64.
 // ----------------------------------------------------------------------------
+@inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_shader_liveness_dce(
@@ -216,6 +217,7 @@ pub fn native_rsx_shader_liveness_dce(
 // Returns 0i32 for an unknown opcode (out4 untouched) and -1i32 when any
 // input or output slice has fewer than 4 lanes (out4 untouched).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_shader_const_fold_f32x4(

@@ -403,7 +403,7 @@ priv const GCM_TILED_PITCHES: [u32; 32] = [
     0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32, 0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
 ]
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn lookup_tiled_pitch(size: u32) -> u32 {
     if size == 0u32 { return 0u32 }
@@ -427,37 +427,94 @@ priv fn lookup_tiled_pitch(size: u32) -> u32 {
 // Offset Table & IO Mapping Helpers
 // ============================================================================
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn populate_offset_table(mut gcm: GcmState, ea: u32, io: u32, size: u32) {
-    let pages = (size + 0xFFFFFu32) >> 20u32
-    let ea_page = ea >> 20u32
-    let io_page = io >> 20u32
-    for i in 0u32..pages {
-        let ep = (ea_page + i).to_u64()
-        let ip = (io_page + i).to_u64()
+    let pages = ((size + 0xFFFFFu32) >> 20u32).to_u64()
+    let ea_base = (ea >> 20u32).to_u64()
+    let io_base = (io >> 20u32).to_u64()
+    let iota16 = std.simd.u16x16.from_array([
+        0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16,
+        8u16, 9u16, 10u16, 11u16, 12u16, 13u16, 14u16, 15u16,
+    ])
+    let i: u64 = 0u64
+    if ea_base + pages <= 65536u64 && io_base + pages <= 65536u64 {
+        let ea_len = gcm.ea_address_table.len()
+        let io_len = gcm.io_address_table.len()
+        let ea_tbl = gcm.ea_address_table.items.slice_mut(0u64, ea_len)
+        let io_tbl = gcm.io_address_table.items.slice_mut(0u64, io_len)
+        while i + 16u64 <= pages {
+            let ea_pages = std.simd.u16x16.sat_add(
+                std.simd.u16x16.splat((ea_base + i).to_u16()), iota16,
+            )
+            let io_pages = std.simd.u16x16.sat_add(
+                std.simd.u16x16.splat((io_base + i).to_u16()), iota16,
+            )
+            std.simd.u16x16.store_slice(io_pages, mut io_tbl, ea_base + i)
+            std.simd.u16x16.store_slice(ea_pages, mut ea_tbl, io_base + i)
+            i += 16u64
+        }
+        while i < pages {
+            let ep = ea_base + i
+            let ip = io_base + i
+            gcm.io_address_table[ep] = ip.to_u16()
+            gcm.ea_address_table[ip] = ep.to_u16()
+            i += 1u64
+        }
+        return
+    }
+    while i < pages {
+        let ep = ea_base + i
+        let ip = io_base + i
         if ep < 65536u64 && ip < 65536u64 {
             gcm.io_address_table[ep] = ip.to_u16()
             gcm.ea_address_table[ip] = ep.to_u16()
         }
-    }
-}
-
-@overflow(wrap)
-priv fn clear_offset_table(mut gcm: GcmState, ea: u32, io: u32, size: u32) {
-    let pages = (size + 0xFFFFFu32) >> 20u32
-    let ea_page = ea >> 20u32
-    let io_page = io >> 20u32
-    for i in 0u32..pages {
-        let ep = (ea_page + i).to_u64()
-        let ip = (io_page + i).to_u64()
-        if ep < 65536u64 && ip < 65536u64 {
-            gcm.io_address_table[ep] = 0xFFFFu16
-            gcm.ea_address_table[ip] = 0xFFFFu16
-        }
+        i += 1u64
     }
 }
 
 @inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn clear_offset_table(mut gcm: GcmState, ea: u32, io: u32, size: u32) {
+    let pages = ((size + 0xFFFFFu32) >> 20u32).to_u64()
+    let ea_base = (ea >> 20u32).to_u64()
+    let io_base = (io >> 20u32).to_u64()
+    let fill16 = std.simd.u16x16.splat(0xFFFFu16)
+    let i: u64 = 0u64
+    if ea_base + pages <= 65536u64 && io_base + pages <= 65536u64 {
+        let ea_len = gcm.ea_address_table.len()
+        let io_len = gcm.io_address_table.len()
+        let ea_tbl = gcm.ea_address_table.items.slice_mut(0u64, ea_len)
+        let io_tbl = gcm.io_address_table.items.slice_mut(0u64, io_len)
+        while i + 16u64 <= pages {
+            std.simd.u16x16.store_slice(fill16, mut io_tbl, ea_base + i)
+            std.simd.u16x16.store_slice(fill16, mut ea_tbl, io_base + i)
+            i += 16u64
+        }
+        while i < pages {
+            let ep = ea_base + i
+            let ip = io_base + i
+            gcm.io_address_table[ep] = 0xFFFFu16
+            gcm.ea_address_table[ip] = 0xFFFFu16
+            i += 1u64
+        }
+        return
+    }
+    while i < pages {
+        let ep = ea_base + i
+        let ip = io_base + i
+        if ep < 65536u64 && ip < 65536u64 {
+            gcm.io_address_table[ep] = 0xFFFFu16
+            gcm.ea_address_table[ip] = 0xFFFFu16
+        }
+        i += 1u64
+    }
+}
+
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn find_mapping_by_ea(gcm: GcmState, ea: u32) -> Option<u64> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
@@ -468,7 +525,7 @@ priv fn find_mapping_by_ea(gcm: GcmState, ea: u32) -> Option<u64> {
     .None
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn find_mapping_by_io(gcm: GcmState, io: u32) -> Option<u64> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
@@ -479,7 +536,7 @@ priv fn find_mapping_by_io(gcm: GcmState, io: u32) -> Option<u64> {
     .None
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn find_free_mapping(gcm: GcmState) -> Option<u64> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
@@ -503,8 +560,9 @@ priv fn gcm_io_alloc(mut gcm: GcmState, size: u32) -> u32 {
     io
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GcmState.io_to_ea(gcm: GcmState, io: u32) -> u32 {
     let page = (io >> 20u32).to_u64()
     if page >= 65536u64 { return 0u32 }
@@ -513,8 +571,9 @@ pub fn GcmState.io_to_ea(gcm: GcmState, io: u32) -> u32 {
     (ea_page.to_u32() << 20u32) | (io & 0xFFFFFu32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GcmState.ea_to_io(gcm: GcmState, ea: u32) -> u32 {
     let page = (ea >> 20u32).to_u64()
     if page >= 65536u64 { return 0xFFFFFFFFu32 }
@@ -1692,8 +1751,9 @@ priv fn fifo_resync(mut gcm: GcmState, vm: ps3_vm.GuestVm, put: u32) {
 // NV40 / RSX FIFO Push-Buffer Command Processor
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fifo_cached_io_to_ea(gcm: GcmState, io: u32, mut cached_page: u32, mut cached_base: u32) -> u32 {
     let page = io >> 20u32
     if page != cached_page {

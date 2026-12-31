@@ -74,6 +74,17 @@ pub fn native_rsx_io_to_ea_batch(
 
     let table_len = ea_table.len()
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        out_eas[i] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i], table_len)
+        out_eas[i + 1u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 1u64], table_len)
+        out_eas[i + 2u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 2u64], table_len)
+        out_eas[i + 3u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 3u64], table_len)
+        out_eas[i + 4u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 4u64], table_len)
+        out_eas[i + 5u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 5u64], table_len)
+        out_eas[i + 6u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 6u64], table_len)
+        out_eas[i + 7u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 7u64], table_len)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         out_eas[i] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i], table_len)
         out_eas[i + 1u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 1u64], table_len)
@@ -180,6 +191,20 @@ pub fn native_rsx_io_map_range(
     }
 
     let i: u64 = 0u64
+    let iota16 = std.simd.u16x16.from_array([
+        0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16,
+        8u16, 9u16, 10u16, 11u16, 12u16, 13u16, 14u16, 15u16,
+    ])
+    // Both ranges were validated <= 4096 pages, so the sequential page
+    // values never exceed the 16-bit page space and saturating add is exact.
+    while i + 16u64 <= pages {
+        let v = std.simd.u16x16.sat_add(
+            std.simd.u16x16.splat((ea_page + i).to_u16()),
+            iota16,
+        )
+        std.simd.u16x16.store_slice(v, mut ea_table, io_page + i)
+        i += 16u64
+    }
     while i + 4u64 <= pages {
         ea_table[io_page + i] = (ea_page + i).to_u16()
         ea_table[io_page + i + 1u64] = (ea_page + i + 1u64).to_u16()

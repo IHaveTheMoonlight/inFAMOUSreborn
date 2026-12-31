@@ -239,6 +239,40 @@ pub fn native_rsx_viewport_transform_batch(
     }
 
     let i: u64 = 0u64
+    // Eight vertices (24 interleaved xyz floats) per batch: three f32x8
+    // vectors cover every lane exactly once, with scale/offset/z-lane masks
+    // prebuilt for the fixed modulo-3 phase of each 8-float chunk.
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let zmin8 = std.simd.f32x8.splat(zmin)
+    let zmax8 = std.simd.f32x8.splat(zmax)
+    let sc0 = std.simd.f32x8.from_array([sx, sy, sz, sx, sy, sz, sx, sy])
+    let sc1 = std.simd.f32x8.from_array([sz, sx, sy, sz, sx, sy, sz, sx])
+    let sc2 = std.simd.f32x8.from_array([sy, sz, sx, sy, sz, sx, sy, sz])
+    let of0 = std.simd.f32x8.from_array([ox0, oy0, oz0, ox0, oy0, oz0, ox0, oy0])
+    let of1 = std.simd.f32x8.from_array([oz0, ox0, oy0, oz0, ox0, oy0, oz0, ox0])
+    let of2 = std.simd.f32x8.from_array([oy0, oz0, ox0, oy0, oz0, ox0, oy0, oz0])
+    let zm0 = std.simd.boolx8.from_array([false, false, true, false, false, true, false, false])
+    let zm1 = std.simd.boolx8.from_array([true, false, false, true, false, false, true, false])
+    let zm2 = std.simd.boolx8.from_array([false, true, false, false, true, false, false, true])
+    while i + 8u64 <= n {
+        let base = i * 3u64
+        let p0 = std.simd.f32x8.load_slice(ndc_xyz, base)
+        let p1 = std.simd.f32x8.load_slice(ndc_xyz, base + 8u64)
+        let p2 = std.simd.f32x8.load_slice(ndc_xyz, base + 16u64)
+        let v0 = std.simd.f32x8.select(p0 == p0, p0, zero8)
+        let v1 = std.simd.f32x8.select(p1 == p1, p1, zero8)
+        let v2 = std.simd.f32x8.select(p2 == p2, p2, zero8)
+        let t0 = std.simd.f32x8.add(std.simd.f32x8.mul(v0, sc0), of0)
+        let t1 = std.simd.f32x8.add(std.simd.f32x8.mul(v1, sc1), of1)
+        let t2 = std.simd.f32x8.add(std.simd.f32x8.mul(v2, sc2), of2)
+        let c0 = std.simd.f32x8.select(t0 < zmin8, zmin8, std.simd.f32x8.select(t0 > zmax8, zmax8, t0))
+        let c1 = std.simd.f32x8.select(t1 < zmin8, zmin8, std.simd.f32x8.select(t1 > zmax8, zmax8, t1))
+        let c2 = std.simd.f32x8.select(t2 < zmin8, zmin8, std.simd.f32x8.select(t2 > zmax8, zmax8, t2))
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(zm0, c0, t0), mut out_xyz, base)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(zm1, c1, t1), mut out_xyz, base + 8u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(zm2, c2, t2), mut out_xyz, base + 16u64)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         rsvp_viewport_one(ndc_xyz, mut out_xyz, i, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
         rsvp_viewport_one(ndc_xyz, mut out_xyz, i + 1u64, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)

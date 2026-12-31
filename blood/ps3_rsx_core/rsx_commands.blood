@@ -662,18 +662,18 @@ pub fn RsxState.imm_get(state: RsxState, vert: u32, attr: u64, lane: u64) -> f32
     state.imm_verts[idx]
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn imm_capture_vertex(mut state: RsxState) {
     if state.imm_count.to_u64() >= RSX_IMM_MAX_VERTS {
         return
     }
     let base = state.imm_count.to_u64() * 64u64
+    let dst = state.imm_verts.items.slice_mut(base, base + 64u64)
     for a in 0u64..16u64 {
-        let ab = base + a * 4u64
-        for l in 0u64..4u64 {
-            state.imm_verts[ab + l] = state.vertex_data4f[a][l]
-        }
+        let v = std.simd.f32x4.from_array(state.vertex_data4f[a])
+        std.simd.f32x4.store_slice(v, mut dst, a * 4u64)
     }
     state.imm_count = state.imm_count + 1u32
 }
@@ -694,8 +694,9 @@ pub fn RsxState.get_constant(state: RsxState, slot: u64) -> [f32; 4] {
     ]
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn frame_vert_account(mut state: RsxState, count: u32) {
     let x: u32 = match state.primitive_type {
         8 => (count >> 2u32) * 6u32,
@@ -1662,6 +1663,32 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
             11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
         ])
         let i: u32 = 0u32
+        let sw32_32 = std.simd.u8x32.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        // Aligned two-instruction uploads: one u8x32 byte-swap feeds a
+        // u32x8 compare against the tracked microcode bytes, updating the
+        // generation count by the number of changed words in one popcount.
+        while i + 8u32 <= count && w + 32u64 <= RSX_VP_UCODE_MAX_BYTES && w + 32u64 <= vp_bytes {
+            let swapped32 = std.simd.u8x32.swizzle(
+                std.simd.u8x32.load(src_be, src_off + i.to_u64() * 4u64),
+                sw32_32,
+            )
+            let b32 = std.simd.u8x32.to_array(swapped32)
+            let new_words8 = std.simd.u32x8.load(b32, 0u64)
+            let old_words8 = std.simd.u32x8.load(vp, w)
+            let changed8 = std.simd.boolx8.bitmask(old_words8 != new_words8)
+            if changed8 != 0u32 {
+                gen = gen + std.u32.popcount(changed8)
+                std.simd.u8x32.store(swapped32, mut vp, w)
+            }
+            w = w + 32u64
+            i = i + 8u32
+            any_written = true
+        }
         while i + 4u32 <= count && w + 16u64 <= RSX_VP_UCODE_MAX_BYTES {
             let swapped = swizzle_be_u32x4(src_be, src_off + i.to_u64() * 4u64, sw32)
             let b = std.simd.u8x16.to_array(swapped)
@@ -1738,7 +1765,7 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
 // (TRIANGLES only) into a single DrawIndexed event with identical accounting.
 // Returns the number of packet words consumed (> 1) when coalesced, or 0 to
 // fall back to single-word dispatch.
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn coalesce_draw_index_packet(mut state: RsxState, count: u32, start_idx: u32, src_be: [u8], src_off: u64) -> u32 {
     if state.primitive_type != RSX_PRIMITIVE_TRIANGLES {

@@ -80,6 +80,7 @@ pub const BUILTIN_PS_TEXTURED_WGSL: str = """
 // WGSL Emitter (VP + FP)
 // ============================================================================
 
+@inline(always)
 priv fn wgsl_vp_src(
     src: VpSrc,
     input_src: u32,
@@ -112,6 +113,7 @@ priv fn wgsl_vp_src(
     }
 }
 
+@inline(always)
 priv fn wgsl_emit_masked_store(mut b: std.bytes.Bytes, dst: str, mx: bool, my: bool, mz: bool, mw: bool, ins: VpInstr) {
     let cc_active = ins.cond_test && ins.cond != VP_COND_TR
     if cc_active && ins.cond == VP_COND_FL { return }
@@ -301,6 +303,7 @@ pub fn vp_decompile_wgsl_ex(ucode: [u8], vtex_mask: u32, branch_base: u32, flow_
     .Ok(bytes_to_string(move out))
 }
 
+@inline(always)
 priv fn wgsl_fp_input_expr(input_src: u32) -> str {
     match input_src {
         0x0 => "input.pos",
@@ -320,6 +323,7 @@ priv fn wgsl_fp_input_expr(input_src: u32) -> str {
     }
 }
 
+@inline(always)
 priv fn wgsl_fp_src(s: FpSrc, input_src: u32, k: Vec4, has_k: bool, buffered: bool, const_slot: u32) -> str {
     let base: str = if s.reg_type == FP_REG_TYPE_TEMP {
         let rf = if s.half { "h" } else { "r" }
@@ -575,6 +579,7 @@ pub fn vp_decompile_glsl(ucode: [u8]) -> Result<str, str> {
     vp_decompile_glsl_ex(ucode, 0u32, 0u32, DEFAULT_VP_FLOW_ITERS)
 }
 
+@inline(always)
 priv fn glsl_vp_store(mut out: std.bytes.Bytes, dst: str, mx: bool, my: bool, mz: bool, mw: bool, ins: VpInstr) {
     let cc_active = ins.cond_test && ins.cond != VP_COND_TR
     if cc_active && ins.cond == VP_COND_FL { return }
@@ -593,6 +598,7 @@ priv fn glsl_vp_store(mut out: std.bytes.Bytes, dst: str, mx: bool, my: bool, mz
     }
 }
 
+@inline(always)
 priv fn glsl_vp_src(
     src: VpSrc,
     input_src: u32,
@@ -763,6 +769,7 @@ pub fn vp_decompile_glsl_ex(ucode: [u8], vtex_mask: u32, branch_base: u32, flow_
     .Ok(bytes_to_string(move out))
 }
 
+@inline(always)
 priv fn glsl_fp_input_expr(input_src: u32) -> str {
     match input_src {
         0x0 => "gl_FragCoord",
@@ -782,6 +789,7 @@ priv fn glsl_fp_input_expr(input_src: u32) -> str {
     }
 }
 
+@inline(always)
 priv fn glsl_fp_src(s: FpSrc, input_src: u32, k: Vec4, has_k: bool, buffered: bool, const_slot: u32) -> str {
     let base: str = if s.reg_type == FP_REG_TYPE_TEMP {
         let rf = if s.half { "h" } else { "r" }

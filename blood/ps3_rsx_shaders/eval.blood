@@ -169,6 +169,66 @@ priv fn eval_swizzle(v: Vec4, sx: u32, sy: u32, sz: u32, sw: u32) -> Vec4 {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
+priv fn vec_cmp_lt(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.from_simd(std.simd.f32x4.select(
+        a.to_simd() < b.to_simd(),
+        std.simd.f32x4.splat(1.0f32),
+        std.simd.f32x4.splat(0.0f32),
+    ))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn vec_cmp_le(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.from_simd(std.simd.f32x4.select(
+        a.to_simd() <= b.to_simd(),
+        std.simd.f32x4.splat(1.0f32),
+        std.simd.f32x4.splat(0.0f32),
+    ))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn vec_cmp_gt(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.from_simd(std.simd.f32x4.select(
+        a.to_simd() > b.to_simd(),
+        std.simd.f32x4.splat(1.0f32),
+        std.simd.f32x4.splat(0.0f32),
+    ))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn vec_cmp_ge(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.from_simd(std.simd.f32x4.select(
+        a.to_simd() >= b.to_simd(),
+        std.simd.f32x4.splat(1.0f32),
+        std.simd.f32x4.splat(0.0f32),
+    ))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn vec_cmp_eq(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.from_simd(std.simd.f32x4.select(
+        a.to_simd() == b.to_simd(),
+        std.simd.f32x4.splat(1.0f32),
+        std.simd.f32x4.splat(0.0f32),
+    ))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn vec_cmp_ne(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.from_simd(std.simd.f32x4.select(
+        a.to_simd() != b.to_simd(),
+        std.simd.f32x4.splat(1.0f32),
+        std.simd.f32x4.splat(0.0f32),
+    ))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vp_frac1(x: f32) -> f32 {
     x - std.f32.floor(x)
 }
@@ -309,45 +369,15 @@ pub fn eval_vp(
                     0x08 => Vec4.new(1.0f32, a.y * bb.y, a.z, bb.w),
                     0x09 => Vec4.min(a, bb),
                     0x0A => Vec4.max(a, bb),
-                    0x0B => Vec4.new(
-                        if a.x < bb.x { 1.0f32 } else { 0.0f32 },
-                        if a.y < bb.y { 1.0f32 } else { 0.0f32 },
-                        if a.z < bb.z { 1.0f32 } else { 0.0f32 },
-                        if a.w < bb.w { 1.0f32 } else { 0.0f32 },
-                    ),
-                    0x0C => Vec4.new(
-                        if a.x >= bb.x { 1.0f32 } else { 0.0f32 },
-                        if a.y >= bb.y { 1.0f32 } else { 0.0f32 },
-                        if a.z >= bb.z { 1.0f32 } else { 0.0f32 },
-                        if a.w >= bb.w { 1.0f32 } else { 0.0f32 },
-                    ),
+                    0x0B => vec_cmp_lt(a, bb),
+                    0x0C => vec_cmp_ge(a, bb),
                     0x0E => Vec4.new(vp_frac1(a.x), vp_frac1(a.y), vp_frac1(a.z), vp_frac1(a.w)),
                     0x0F => Vec4.new(std.f32.floor(a.x), std.f32.floor(a.y), std.f32.floor(a.z), std.f32.floor(a.w)),
-                    0x10 => Vec4.new(
-                        if a.x == bb.x { 1.0f32 } else { 0.0f32 },
-                        if a.y == bb.y { 1.0f32 } else { 0.0f32 },
-                        if a.z == bb.z { 1.0f32 } else { 0.0f32 },
-                        if a.w == bb.w { 1.0f32 } else { 0.0f32 },
-                    ),
+                    0x10 => vec_cmp_eq(a, bb),
                     0x11 => Vec4.zero(),
-                    0x12 => Vec4.new(
-                        if a.x > bb.x { 1.0f32 } else { 0.0f32 },
-                        if a.y > bb.y { 1.0f32 } else { 0.0f32 },
-                        if a.z > bb.z { 1.0f32 } else { 0.0f32 },
-                        if a.w > bb.w { 1.0f32 } else { 0.0f32 },
-                    ),
-                    0x13 => Vec4.new(
-                        if a.x <= bb.x { 1.0f32 } else { 0.0f32 },
-                        if a.y <= bb.y { 1.0f32 } else { 0.0f32 },
-                        if a.z <= bb.z { 1.0f32 } else { 0.0f32 },
-                        if a.w <= bb.w { 1.0f32 } else { 0.0f32 },
-                    ),
-                    0x14 => Vec4.new(
-                        if a.x != bb.x { 1.0f32 } else { 0.0f32 },
-                        if a.y != bb.y { 1.0f32 } else { 0.0f32 },
-                        if a.z != bb.z { 1.0f32 } else { 0.0f32 },
-                        if a.w != bb.w { 1.0f32 } else { 0.0f32 },
-                    ),
+                    0x12 => vec_cmp_gt(a, bb),
+                    0x13 => vec_cmp_le(a, bb),
+                    0x14 => vec_cmp_ne(a, bb),
                     0x15 => Vec4.one(),
                     0x16 => Vec4.new(vp_sign1(a.x), vp_sign1(a.y), vp_sign1(a.z), vp_sign1(a.w)),
                     0x19 => {
@@ -868,42 +898,12 @@ pub fn eval_fp(
             0x07 => Vec4.new(1.0f32, a.y * bb.y, a.z, bb.w),
             0x08 => Vec4.min(a, bb),
             0x09 => Vec4.max(a, bb),
-            0x0A => Vec4.new(
-                if a.x < bb.x { 1.0f32 } else { 0.0f32 },
-                if a.y < bb.y { 1.0f32 } else { 0.0f32 },
-                if a.z < bb.z { 1.0f32 } else { 0.0f32 },
-                if a.w < bb.w { 1.0f32 } else { 0.0f32 },
-            ),
-            0x0B => Vec4.new(
-                if a.x >= bb.x { 1.0f32 } else { 0.0f32 },
-                if a.y >= bb.y { 1.0f32 } else { 0.0f32 },
-                if a.z >= bb.z { 1.0f32 } else { 0.0f32 },
-                if a.w >= bb.w { 1.0f32 } else { 0.0f32 },
-            ),
-            0x0C => Vec4.new(
-                if a.x <= bb.x { 1.0f32 } else { 0.0f32 },
-                if a.y <= bb.y { 1.0f32 } else { 0.0f32 },
-                if a.z <= bb.z { 1.0f32 } else { 0.0f32 },
-                if a.w <= bb.w { 1.0f32 } else { 0.0f32 },
-            ),
-            0x0D => Vec4.new(
-                if a.x > bb.x { 1.0f32 } else { 0.0f32 },
-                if a.y > bb.y { 1.0f32 } else { 0.0f32 },
-                if a.z > bb.z { 1.0f32 } else { 0.0f32 },
-                if a.w > bb.w { 1.0f32 } else { 0.0f32 },
-            ),
-            0x0E => Vec4.new(
-                if a.x != bb.x { 1.0f32 } else { 0.0f32 },
-                if a.y != bb.y { 1.0f32 } else { 0.0f32 },
-                if a.z != bb.z { 1.0f32 } else { 0.0f32 },
-                if a.w != bb.w { 1.0f32 } else { 0.0f32 },
-            ),
-            0x0F => Vec4.new(
-                if a.x == bb.x { 1.0f32 } else { 0.0f32 },
-                if a.y == bb.y { 1.0f32 } else { 0.0f32 },
-                if a.z == bb.z { 1.0f32 } else { 0.0f32 },
-                if a.w == bb.w { 1.0f32 } else { 0.0f32 },
-            ),
+            0x0A => vec_cmp_lt(a, bb),
+            0x0B => vec_cmp_ge(a, bb),
+            0x0C => vec_cmp_le(a, bb),
+            0x0D => vec_cmp_gt(a, bb),
+            0x0E => vec_cmp_ne(a, bb),
+            0x0F => vec_cmp_eq(a, bb),
             0x10 => Vec4.new(vp_frac1(a.x), vp_frac1(a.y), vp_frac1(a.z), vp_frac1(a.w)),
             0x11 => Vec4.new(std.f32.floor(a.x), std.f32.floor(a.y), std.f32.floor(a.z), std.f32.floor(a.w)),
             0x13 => fp_pk4b(a),

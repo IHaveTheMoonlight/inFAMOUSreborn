@@ -345,7 +345,7 @@ priv fn vtx_const_set(mut rsx: RsxDispatch, attr: u32, c: u32, v: f32) {
     rsx.regs[(addr >> 2u32).to_u64()] = w
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn vtx_const_fold(mut rsx: RsxDispatch, m: u32, arg: u32) {
@@ -382,10 +382,14 @@ priv fn vtx_const_fold(mut rsx: RsxDispatch, m: u32, arg: u32) {
         vtx_const_set(mut rsx, attr, 3u32, 1.0f32)
     } else if m >= 0x1940u32 && m < 0x1980u32 {
         let attr = (m - 0x1940u32) >> 2u32
-        for c in 0u32..4u32 {
-            let b = (arg >> (8u32 * c)) & 0xFFu32
-            vtx_const_set(mut rsx, attr, c, b.to_f32() / 255.0f32)
-        }
+        let b0 = arg & 0xFFu32
+        let b1 = (arg >> 8u32) & 0xFFu32
+        let b2 = (arg >> 16u32) & 0xFFu32
+        let b3 = (arg >> 24u32) & 0xFFu32
+        vtx_const_set(mut rsx, attr, 0u32, b0.to_f32() / 255.0f32)
+        vtx_const_set(mut rsx, attr, 1u32, b1.to_f32() / 255.0f32)
+        vtx_const_set(mut rsx, attr, 2u32, b2.to_f32() / 255.0f32)
+        vtx_const_set(mut rsx, attr, 3u32, b3.to_f32() / 255.0f32)
     } else if (m >= 0x1980u32 && m < 0x1A00u32) || (m >= 0x0A80u32 && m < 0x0B00u32) {
         let base = if m >= 0x1980u32 { 0x1980u32 } else { 0x0A80u32 }
         let k: f32 = if m >= 0x1980u32 { 1.0f32 } else { 1.0f32 / 32767.0f32 }
@@ -712,6 +716,32 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
                 11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
             ])
             let one4 = std.simd.u32x4.splat(1u32)
+            let sw32_32 = std.simd.u8x32.from_array([
+                3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+                11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+                3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+                11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            ])
+            let one8 = std.simd.u32x8.splat(1u32)
+            while i + 8u32 <= count {
+                let off = src_off + i.to_u64() * 4u64
+                let swapped = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off), sw32_32)
+                let bytes = std.simd.u8x32.to_array(swapped)
+                let v = std.simd.u32x8.load(bytes, 0u64)
+                let r_off = reg_base + i.to_u64()
+                std.simd.u32x8.store_slice(v, mut regs, r_off)
+                let sv = std.simd.u32x8.load_slice(seen, r_off)
+                std.simd.u32x8.store_slice(std.simd.u32x8.wrapping_add(sv, one8), mut seen, r_off)
+                let vpos = (load * 4u32).to_u64()
+                if vpos + 8u64 <= RSX_DSP_VP_WORDS {
+                    std.simd.u32x8.store_slice(v, mut vp, vpos)
+                } else if vpos + 4u64 <= RSX_DSP_VP_WORDS {
+                    let lo = std.simd.u32x4.load(bytes, 0u64)
+                    std.simd.u32x4.store_slice(lo, mut vp, vpos)
+                }
+                load = load + 2u32
+                i = i + 8u32
+            }
             while i + 4u32 <= count {
                 let off = src_off + i.to_u64() * 4u64
                 let bytes = std.simd.u8x16.to_array(
@@ -855,19 +885,24 @@ pub fn rsx_dsp_get_surface(rsx: RsxDispatch) -> RsxDspSurface {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn rsx_dsp_get_viewport(rsx: RsxDispatch) -> RsxDspViewport {
     let h = rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_HORIZONTAL)
     let v = rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_VERTICAL)
-    let scale = [0.0f32; 4]
-    let translate = [0.0f32; 4]
-    for i in 0u64..4u64 {
-        let t = rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_OFFSET + i.to_u32() * 4u32)
-        let s = rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_SCALE + i.to_u32() * 4u32)
-        translate[i] = std.f32.from_bits(t)
-        scale[i] = std.f32.from_bits(s)
-    }
+    let scale = [
+        std.f32.from_bits(rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_SCALE)),
+        std.f32.from_bits(rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_SCALE + 4u32)),
+        std.f32.from_bits(rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_SCALE + 8u32)),
+        std.f32.from_bits(rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_SCALE + 12u32)),
+    ]
+    let translate = [
+        std.f32.from_bits(rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_OFFSET)),
+        std.f32.from_bits(rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_OFFSET + 4u32)),
+        std.f32.from_bits(rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_OFFSET + 8u32)),
+        std.f32.from_bits(rsx_dsp_reg(rsx, NV4097_SET_VIEWPORT_OFFSET + 12u32)),
+    ]
     RsxDspViewport {
         x: h & 0xFFFFu32,
         w: h >> 16u32,
@@ -1048,26 +1083,25 @@ pub fn rsx_dsp_restart_index(rsx: RsxDispatch) -> u32 {
     rsx_dsp_reg(rsx, NV4097_SET_RESTART_INDEX)
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn rsx_dsp_vertex_default(rsx: RsxDispatch, index: u32) -> [f32; 4] {
     if index.to_u64() >= RSX_DSP_NUM_VERTEX_ATTR {
         return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
     }
-    let w = [0u32; 4]
-    let any: u32 = 0u32
-    for i in 0u32..4u32 {
-        let val = rsx_dsp_reg(rsx, NV4097_SET_VERTEX_DATA4F_M + index * 0x10u32 + i * 4u32)
-        w[i.to_u64()] = val
-        any = any | val
-    }
-    if any == 0u32 {
+    let base = NV4097_SET_VERTEX_DATA4F_M + index * 0x10u32
+    let w0 = rsx_dsp_reg(rsx, base)
+    let w1 = rsx_dsp_reg(rsx, base + 4u32)
+    let w2 = rsx_dsp_reg(rsx, base + 8u32)
+    let w3 = rsx_dsp_reg(rsx, base + 12u32)
+    if (w0 | w1 | w2 | w3) == 0u32 {
         return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
     }
     [
-        std.f32.from_bits(w[0]),
-        std.f32.from_bits(w[1]),
-        std.f32.from_bits(w[2]),
-        std.f32.from_bits(w[3]),
+        std.f32.from_bits(w0),
+        std.f32.from_bits(w1),
+        std.f32.from_bits(w2),
+        std.f32.from_bits(w3),
     ]
 }

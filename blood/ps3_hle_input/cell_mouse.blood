@@ -307,20 +307,24 @@ pub fn CellMouseRuntime.get_info(rt: CellMouseRuntime, mut vm: ps3_vm.GuestVm, i
     if info_ea == 0u32 {
         return CELL_MOUSE_ERROR_INVALID_PARAMETER
     }
-    vm.memset(info_ea, 0u8, MOUSE_INFO_SIZE.to_u64())
-    vm.write_u32(info_ea + 0u32, rt.max_connect)
+    let buf: [u8; 647] = [0u8; 647]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, rt.max_connect)
     let connected: u32 = 0u32
     let limit = if rt.max_connect < CELL_MOUSE_MAX_MICE { rt.max_connect } else { CELL_MOUSE_MAX_MICE }
     let capped = if limit < MOUSE_INFO_MAX_MICE { limit } else { MOUSE_INFO_MAX_MICE }
-    for i in 0u32..capped {
+    let i: u32 = 0u32
+    while i < capped {
         if rt.ports[i.to_u64()].connected {
-            vm.write_u8(info_ea + MOUSE_INFO_STATUS_OFF + i, CELL_MOUSE_STATUS_CONNECTED)
-            vm.write_u16(info_ea + MOUSE_INFO_VENDOR_OFF + i * 2u32, MOUSE_DEFAULT_VENDOR_ID)
-            vm.write_u16(info_ea + MOUSE_INFO_PRODUCT_OFF + i * 2u32, MOUSE_DEFAULT_PRODUCT_ID)
+            let i64 = i.to_u64()
+            buf[(MOUSE_INFO_STATUS_OFF + i).to_u64()] = CELL_MOUSE_STATUS_CONNECTED
+            std.bytes.store_u16_be_slice(mut buf, MOUSE_INFO_VENDOR_OFF.to_u64() + i64 * 2u64, MOUSE_DEFAULT_VENDOR_ID)
+            std.bytes.store_u16_be_slice(mut buf, MOUSE_INFO_PRODUCT_OFF.to_u64() + i64 * 2u64, MOUSE_DEFAULT_PRODUCT_ID)
             connected = connected + 1u32
         }
+        i += 1u32
     }
-    vm.write_u32(info_ea + 4u32, connected)
+    std.bytes.store_u32_be_slice(mut buf, 4u64, connected)
+    vm.write_bytes(info_ea, buf)
     ps3_core.CELL_OK
 }
 

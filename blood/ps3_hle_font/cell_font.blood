@@ -234,33 +234,38 @@ priv fn read_font_handle(rt: CellFontRuntime, vm: ps3_vm.GuestVm, font_ea: u32) 
 @overflow(wrap)
 priv fn store_guest_font(mut vm: ps3_vm.GuestVm, font_ea: u32, handle: u32, font_type: u32, sx: f32, sy: f32) {
     if font_ea == 0u32 { return }
-    vm.write_u32(font_ea + FONT_O_HANDLE, handle)
-    vm.write_u32(font_ea + FONT_O_TYPE, font_type)
-    vm.write_f32(font_ea + FONT_O_SCALEX, sx)
-    vm.write_f32(font_ea + FONT_O_SCALEY, sy)
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, handle)
+    std.bytes.store_u32_be_slice(mut buf, 4u64, font_type)
+    std.bytes.store_u32_be_slice(mut buf, 8u64, std.f32.to_bits(sx))
+    std.bytes.store_u32_be_slice(mut buf, 12u64, std.f32.to_bits(sy))
+    vm.write_bytes(font_ea, buf)
 }
 
 @overflow(wrap)
 priv fn store_guest_metrics(mut vm: ps3_vm.GuestVm, ea: u32, m: CellFontGlyphMetrics) {
     if ea == 0u32 { return }
-    vm.write_f32(ea + 0u32, m.width)
-    vm.write_f32(ea + 4u32, m.height)
-    vm.write_f32(ea + 8u32, m.h_bearing_x)
-    vm.write_f32(ea + 12u32, m.h_bearing_y)
-    vm.write_f32(ea + 16u32, m.h_advance)
-    vm.write_f32(ea + 20u32, m.v_bearing_x)
-    vm.write_f32(ea + 24u32, m.v_bearing_y)
-    vm.write_f32(ea + 28u32, m.v_advance)
+    let buf: [u8; 32] = [0u8; 32]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, std.f32.to_bits(m.width))
+    std.bytes.store_u32_be_slice(mut buf, 4u64, std.f32.to_bits(m.height))
+    std.bytes.store_u32_be_slice(mut buf, 8u64, std.f32.to_bits(m.h_bearing_x))
+    std.bytes.store_u32_be_slice(mut buf, 12u64, std.f32.to_bits(m.h_bearing_y))
+    std.bytes.store_u32_be_slice(mut buf, 16u64, std.f32.to_bits(m.h_advance))
+    std.bytes.store_u32_be_slice(mut buf, 20u64, std.f32.to_bits(m.v_bearing_x))
+    std.bytes.store_u32_be_slice(mut buf, 24u64, std.f32.to_bits(m.v_bearing_y))
+    std.bytes.store_u32_be_slice(mut buf, 28u64, std.f32.to_bits(m.v_advance))
+    vm.write_bytes(ea, buf)
 }
 
 @overflow(wrap)
 priv fn store_guest_image(mut vm: ps3_vm.GuestVm, ea: u32, width_byte: i32, pixel_size_byte: i32, w: i32, h: i32) {
     if ea == 0u32 { return }
-    vm.write_u32(ea + IMG_O_BUFFER, 0u32)
-    vm.write_u32(ea + IMG_O_WIDTHBYTE, width_byte.to_u32())
-    vm.write_u32(ea + IMG_O_PIXELSIZE, pixel_size_byte.to_u32())
-    vm.write_u32(ea + IMG_O_WIDTH, w.to_u32())
-    vm.write_u32(ea + IMG_O_HEIGHT, h.to_u32())
+    let buf: [u8; 20] = [0u8; 20]
+    std.bytes.store_u32_be_slice(mut buf, 4u64, width_byte.to_u32())
+    std.bytes.store_u32_be_slice(mut buf, 8u64, pixel_size_byte.to_u32())
+    std.bytes.store_u32_be_slice(mut buf, 12u64, w.to_u32())
+    std.bytes.store_u32_be_slice(mut buf, 16u64, h.to_u32())
+    vm.write_bytes(ea, buf)
 }
 
 // ============================================================================
@@ -767,24 +772,32 @@ priv fn blit_alpha_bitmap_to_vm(
     let surf_h = vm.read_u32(surf_ea + SURF_O_HEIGHT).to_i32()
     if width_byte <= 0i32 || pixel_size <= 0i32 || surf_w <= 0i32 || surf_h <= 0i32 { return }
 
-    for row in 0i32..bh {
+    // Clip the blit rectangle once up front to drop per-pixel bounds branches.
+    let row0 = if -dy > 0i32 { -dy } else { 0i32 }
+    let row1 = if bh < surf_h - dy { bh } else { surf_h - dy }
+    let col0 = if -dx > 0i32 { -dx } else { 0i32 }
+    let col1 = if bw < surf_w - dx { bw } else { surf_w - dx }
+    if row0 >= row1 || col0 >= col1 { return }
+    let row = row0
+    while row < row1 {
         let sy = dy + row
-        if sy < 0i32 || sy >= surf_h { continue }
-        for col in 0i32..bw {
-            let sx = dx + col
-            if sx < 0i32 || sx >= surf_w { continue }
-            let alpha = bmp[row.to_u64() * bw.to_u64() + col.to_u64()]
+        let bmp_row = row.to_u64() * bw.to_u64()
+        let dst_row = sy * width_byte
+        let col = col0
+        while col < col1 {
+            let alpha = bmp[bmp_row + col.to_u64()]
             if alpha > 0u8 {
-                let off = (sy * width_byte + sx * pixel_size).to_u32()
+                let off = (dst_row + (dx + col) * pixel_size).to_u32()
                 let prev = vm.read_u8(buf_ea + off)
                 let out_a = if alpha > prev { alpha } else { prev }
                 vm.write_u8(buf_ea + off, out_a)
             }
+            col = col + 1i32
         }
+        row = row + 1i32
     }
 }
 
-@overflow(wrap)
 pub fn CellFontRuntime.cell_font_render_char_glyph_image(
     rt: CellFontRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -857,11 +870,7 @@ pub fn CellFontRuntime.cell_font_render_char_glyph_image(
 @overflow(wrap)
 priv fn store_ft_font(mut vm: ps3_vm.GuestVm, font_ea: u32, handle: u32, ftype: u32, scale: f32) {
     if font_ea == 0u32 { return }
-    let o: u32 = 0u32
-    while o < FT_FONT_GUEST_SIZE {
-        vm.write_u32(font_ea + o, 0u32)
-        o = o + 4u32
-    }
+    vm.memset(font_ea, 0u8, FT_FONT_GUEST_SIZE.to_u64())
     vm.write_u32(font_ea + FT_O_HANDLE, handle)
     vm.write_u32(font_ea + FT_O_TYPE, ftype)
     vm.write_f32(font_ea + FT_O_SCALE, scale)
@@ -968,11 +977,7 @@ pub fn CellFontRuntime.cell_font_ft_close_font(mut rt: CellFontRuntime, mut vm: 
         return CELL_FONTFT_ERROR_INVALID_ARGUMENT
     }
     let _ = std.mem.replace(mut rt.ft_fonts[h], empty_ft_slot())
-    let o: u32 = 0u32
-    while o < FT_FONT_GUEST_SIZE {
-        vm.write_u32(font_ea + o, 0u32)
-        o = o + 4u32
-    }
+    vm.memset(font_ea, 0u8, FT_FONT_GUEST_SIZE.to_u64())
     ps3_core.CELL_OK
 }
 

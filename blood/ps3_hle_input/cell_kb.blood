@@ -525,17 +525,22 @@ pub fn CellKbRuntime.get_info(rt: CellKbRuntime, mut vm: ps3_vm.GuestVm, info_ea
     if info_ea == 0u32 {
         return CELL_KB_ERROR_INVALID_PARAMETER
     }
-    vm.write_u32(info_ea + 0x00u32, rt.max_connect)
-    vm.write_u32(info_ea + 0x08u32, 0u32)
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, rt.max_connect)
     let connected: u32 = 0u32
-    for i in 0u32..rt.max_connect {
+    let i: u32 = 0u32
+    while i < rt.max_connect {
         let on = rt.ports[i.to_u64()].connected
-        vm.write_u8(info_ea + 0x0Cu32 + i, if on { CELL_KB_STATUS_CONNECTED } else { CELL_KB_STATUS_DISCONNECTED })
+        buf[12u64 + i.to_u64()] = if on { CELL_KB_STATUS_CONNECTED } else { CELL_KB_STATUS_DISCONNECTED }
         if on {
             connected = connected + 1u32
         }
+        i += 1u32
     }
-    vm.write_u32(info_ea + 0x04u32, connected)
+    std.bytes.store_u32_be_slice(mut buf, 4u64, connected)
+    std.bytes.store_u32_be_slice(mut buf, 8u64, 0u32)
+    let write_len = 12u64 + rt.max_connect.to_u64()
+    vm.write_bytes(info_ea, buf[0u64..write_len])
     ps3_core.CELL_OK
 }
 

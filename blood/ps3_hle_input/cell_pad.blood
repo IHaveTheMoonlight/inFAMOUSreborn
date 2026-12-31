@@ -366,6 +366,7 @@ pub struct RumbleState {
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn pad_axis_from_float(v: f32) -> u8 {
     let clamped = if v > 127.0f32 { 127.0f32 } else if v < -127.0f32 { -127.0f32 } else { v }
     let rounded = if clamped >= 0.0f32 { (clamped + 0.5f32).to_i32() } else { (clamped - 0.5f32).to_i32() }
@@ -375,6 +376,7 @@ pub fn pad_axis_from_float(v: f32) -> u8 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn xinput_stick_to_u8(raw: i16, deadzone: i16) -> u8 {
     let r = raw.to_i32()
     let dz = deadzone.to_i32()
@@ -393,6 +395,7 @@ pub fn xinput_stick_to_u8(raw: i16, deadzone: i16) -> u8 {
 // Reflect about 128 (256 - x), NOT 255 - x: avoids aliasing center 128 -> 127.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn xinput_stick_y_to_u8(raw: i16, deadzone: i16) -> u8 {
     let u = xinput_stick_to_u8(raw, deadzone).to_i32()
     let reflected = 256i32 - u
@@ -402,6 +405,7 @@ pub fn xinput_stick_y_to_u8(raw: i16, deadzone: i16) -> u8 {
 // Radial deadzone rescaling from pad_sdl3.c so full deflection remains reachable.
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sdl_radial_stick_to_u8(x: i16, y: i16, deadzone: f32) -> (u8, u8) {
     let inv_max = 1.0f32 / 32767.0f32
     let fx = x.to_f32() * inv_max
@@ -423,6 +427,7 @@ pub fn sdl_radial_stick_to_u8(x: i16, y: i16, deadzone: f32) -> (u8, u8) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sdl_trigger_to_u8(raw: i16) -> u8 {
     if raw <= 0i16 { return 0u8 }
     let v = (raw.to_i32() * 255i32 + 16383i32) / 32767i32
@@ -431,6 +436,7 @@ pub fn sdl_trigger_to_u8(raw: i16) -> u8 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rumble_motor_to_u16(motor: u8) -> u16 {
     motor.to_u16() * 257u16
 }

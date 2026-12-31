@@ -11,7 +11,9 @@ pub const BITMAP_FONT_W: i32 = 8i32
 pub const BITMAP_FONT_H: i32 = 16i32
 pub const BITMAP_FONT_BASELINE: i32 = 12i32
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn bitmap_has_glyph(code: u32) -> bool {
     if code - 0x20u32 < 0x5Fu32 {
         return true
@@ -19,6 +21,7 @@ pub fn bitmap_has_glyph(code: u32) -> bool {
     code == 0x2190u32 || code == 0x2191u32 || code == 0x2192u32 || code == 0x2193u32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn bitmap_glyph_rows(code: u32) -> [u8; 16] {
     match code {
         0x20u32 => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], // ' '
@@ -177,6 +180,24 @@ pub fn bitmap_render_scaled(code: u32, out_w: i32, out_h: i32, weight: f32, slan
         let sh3 = slant * (12.0f32 - (base_y + 0.875f32) * inv_h) * 0.5f32
         let shears: [f32; 4] = [sh0, sh1, sh2, sh3]
 
+        // Fast non-bold/non-slant path: precompute the number of lit sub-rows
+        // per source glyph column once per output row, so each output pixel only
+        // needs four table lookups instead of a 4x4 bit-test loop.
+        let col_hits: [u32; 8] = [0u32; 8]
+        if !bold_on && no_slant {
+            let x: u64 = 0u64
+            while x < 8u64 {
+                let sh = (7u64 - x).to_u8()
+                let c: u32 = 0u32
+                if ((rbytes[0] >> sh) & 1u8) != 0u8 { c = c + 1u32 }
+                if ((rbytes[1] >> sh) & 1u8) != 0u8 { c = c + 1u32 }
+                if ((rbytes[2] >> sh) & 1u8) != 0u8 { c = c + 1u32 }
+                if ((rbytes[3] >> sh) & 1u8) != 0u8 { c = c + 1u32 }
+                col_hits[x] = c
+                x = x + 1u64
+            }
+        }
+
         for px in 0i32..w {
             let base_x = px.to_f32()
             let acc: f32 = 0.0f32
@@ -185,21 +206,11 @@ pub fn bitmap_render_scaled(code: u32, out_w: i32, out_h: i32, weight: f32, slan
                 let ix1 = ((base_x + 0.375f32) * inv_w).to_i32()
                 let ix2 = ((base_x + 0.625f32) * inv_w).to_i32()
                 let ix3 = ((base_x + 0.875f32) * inv_w).to_i32()
-                let m0 = if ix0 >= 0i32 && ix0 < 8i32 { 1u8 << (7i32 - ix0).to_u8() } else { 0u8 }
-                let m1 = if ix1 >= 0i32 && ix1 < 8i32 { 1u8 << (7i32 - ix1).to_u8() } else { 0u8 }
-                let m2 = if ix2 >= 0i32 && ix2 < 8i32 { 1u8 << (7i32 - ix2).to_u8() } else { 0u8 }
-                let m3 = if ix3 >= 0i32 && ix3 < 8i32 { 1u8 << (7i32 - ix3).to_u8() } else { 0u8 }
-                let hits: u32 = 0u32
-                for sy in 0u64..4u64 {
-                    let rb = rbytes[sy]
-                    if rb != 0u8 {
-                        if (rb & m0) != 0u8 { hits = hits + 1u32 }
-                        if (rb & m1) != 0u8 { hits = hits + 1u32 }
-                        if (rb & m2) != 0u8 { hits = hits + 1u32 }
-                        if (rb & m3) != 0u8 { hits = hits + 1u32 }
-                    }
-                }
-                acc = hits.to_f32()
+                let h0 = if ix0 >= 0i32 && ix0 < 8i32 { col_hits[ix0.to_u64()] } else { 0u32 }
+                let h1 = if ix1 >= 0i32 && ix1 < 8i32 { col_hits[ix1.to_u64()] } else { 0u32 }
+                let h2 = if ix2 >= 0i32 && ix2 < 8i32 { col_hits[ix2.to_u64()] } else { 0u32 }
+                let h3 = if ix3 >= 0i32 && ix3 < 8i32 { col_hits[ix3.to_u64()] } else { 0u32 }
+                acc = (h0 + h1 + h2 + h3).to_f32()
             } else {
                 for sy in 0u64..4u64 {
                     let rb = rbytes[sy]
@@ -230,6 +241,7 @@ pub fn bitmap_render_scaled(code: u32, out_w: i32, out_h: i32, weight: f32, slan
 
 /// Tight bounding box of lit pixels in the 8x16 glyph (or fallback box for space).
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn bitmap_glyph_bounds(code: u32) -> (i32, i32, i32, i32) {
     let rows = bitmap_glyph_rows(code)
     let x0: i32 = 8i32
@@ -258,6 +270,7 @@ pub fn bitmap_glyph_bounds(code: u32) -> (i32, i32, i32, i32) {
 /// Decode one UTF-8 codepoint from a string slice starting at byte offset `pos`.
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn utf8_next_codepoint(s: [u8], pos: u64) -> (u32, u64) {
     let n = s.len()
     if pos >= n { return (0u32, 0u64) }
@@ -293,6 +306,7 @@ pub fn utf8_next_codepoint(s: [u8], pos: u64) -> (u32, u64) {
     (0x3Fu32, 1u64)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn bitmap_measure_text(text: str, pixel_h: i32) -> (i32, i32) {
     let raw: [u8] = text
     let h = if pixel_h < 1i32 { 16i32 } else { pixel_h }

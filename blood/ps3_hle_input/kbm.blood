@@ -801,9 +801,11 @@ pub fn KbmTranslator.update_lstick_fallback(mut tr: KbmTranslator, mut vm: ps3_v
     }
     if tr.kbm_lstick_keys_active { return }
     if vm.read_f32(ctrl_ea + CTRL_OFF_LSTICK_MAG) > 0.2f32 { return }
-    vm.write_f32(ctrl_ea + CTRL_OFF_LSTICK_X, tr.lstick_x)
-    vm.write_f32(ctrl_ea + CTRL_OFF_LSTICK_Y, tr.lstick_y)
-    vm.write_f32(ctrl_ea + CTRL_OFF_LSTICK_MAG, m)
+    let buf: [u8; 12] = [0u8; 12]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, std.f32.to_bits(tr.lstick_x))
+    std.bytes.store_u32_be_slice(mut buf, 4u64, std.f32.to_bits(tr.lstick_y))
+    std.bytes.store_u32_be_slice(mut buf, 8u64, std.f32.to_bits(m))
+    vm.write_bytes(ctrl_ea + CTRL_OFF_LSTICK_X, buf)
     vm.write_f32(ctrl_ea + CTRL_OFF_LSTICK_MAG2, m)
 }
 
@@ -827,9 +829,11 @@ pub fn KbmTranslator.inject_mouse_to_guest(mut tr: KbmTranslator, mut vm: ps3_vm
     if !out.active {
         return false
     }
-    vm.write_f32(ctrl_ea + CTRL_OFF_RSTICK_X, out.x)
-    vm.write_f32(ctrl_ea + CTRL_OFF_RSTICK_Y, out.y)
-    vm.write_f32(ctrl_ea + CTRL_OFF_RSTICK_MAG, out.mag)
+    let buf: [u8; 12] = [0u8; 12]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, std.f32.to_bits(out.x))
+    std.bytes.store_u32_be_slice(mut buf, 4u64, std.f32.to_bits(out.y))
+    std.bytes.store_u32_be_slice(mut buf, 8u64, std.f32.to_bits(out.mag))
+    vm.write_bytes(ctrl_ea + CTRL_OFF_RSTICK_X, buf)
     vm.write_f32(ctrl_ea + CTRL_OFF_RSTICK_MAG2, out.mag)
     true
 }
@@ -851,8 +855,6 @@ pub fn KbmTranslator.clear_cam_spring(tr: KbmTranslator, mut vm: ps3_vm.GuestVm,
     if now_ms < tr.mouse_active_ms || (now_ms - tr.mouse_active_ms) > 120u64 {
         return false
     }
-    for i in 0u32..12u32 {
-        vm.write_u32(cam_ea + CAM_OFF_SPRING_BASE + i * 4u32, 0u32)
-    }
+    vm.memset(cam_ea + CAM_OFF_SPRING_BASE, 0u8, 48u64)
     true
 }

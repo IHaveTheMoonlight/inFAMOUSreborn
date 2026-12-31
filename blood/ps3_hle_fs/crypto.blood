@@ -249,29 +249,33 @@ pub fn aes128_expand_key(key: [u8; 16]) -> [u8; 176] {
     let kv = std.simd.u8x16.load_slice(key, 0u64)
     std.simd.u8x16.store_slice(kv, mut rk, 0u64)
     let rcon: u8 = 1u8
-    let i: u64 = 16u64
-    while i < 176u64 {
-        let t0 = rk[i - 4u64]
-        let t1 = rk[i - 3u64]
-        let t2 = rk[i - 2u64]
-        let t3 = rk[i - 1u64]
-        if (i & 15u64) == 0u64 {
-            let n0 = AES_SBOX[t1.to_u64()] ^ rcon
-            let n1 = AES_SBOX[t2.to_u64()]
-            let n2 = AES_SBOX[t3.to_u64()]
-            let n3 = AES_SBOX[t0.to_u64()]
-            t0 = n0
-            t1 = n1
-            t2 = n2
-            t3 = n3
-            rcon = aes_xtime(rcon)
-        }
-        let prev = i - 16u64
-        rk[i + 0u64] = rk[prev + 0u64] ^ t0
-        rk[i + 1u64] = rk[prev + 1u64] ^ t1
-        rk[i + 2u64] = rk[prev + 2u64] ^ t2
-        rk[i + 3u64] = rk[prev + 3u64] ^ t3
-        i = i + 4u64
+    let r: u64 = 1u64
+    while r <= 10u64 {
+        let base = r * 16u64
+        let prev = base - 16u64
+        let tail = base - 4u64
+        let n0 = AES_SBOX[rk[tail + 1u64].to_u64()] ^ rcon
+        let n1 = AES_SBOX[rk[tail + 2u64].to_u64()]
+        let n2 = AES_SBOX[rk[tail + 3u64].to_u64()]
+        let n3 = AES_SBOX[rk[tail + 0u64].to_u64()]
+        rk[base + 0u64] = rk[prev + 0u64] ^ n0
+        rk[base + 1u64] = rk[prev + 1u64] ^ n1
+        rk[base + 2u64] = rk[prev + 2u64] ^ n2
+        rk[base + 3u64] = rk[prev + 3u64] ^ n3
+        rk[base + 4u64] = rk[prev + 4u64] ^ rk[base + 0u64]
+        rk[base + 5u64] = rk[prev + 5u64] ^ rk[base + 1u64]
+        rk[base + 6u64] = rk[prev + 6u64] ^ rk[base + 2u64]
+        rk[base + 7u64] = rk[prev + 7u64] ^ rk[base + 3u64]
+        rk[base + 8u64] = rk[prev + 8u64] ^ rk[base + 4u64]
+        rk[base + 9u64] = rk[prev + 9u64] ^ rk[base + 5u64]
+        rk[base + 10u64] = rk[prev + 10u64] ^ rk[base + 6u64]
+        rk[base + 11u64] = rk[prev + 11u64] ^ rk[base + 7u64]
+        rk[base + 12u64] = rk[prev + 12u64] ^ rk[base + 8u64]
+        rk[base + 13u64] = rk[prev + 13u64] ^ rk[base + 9u64]
+        rk[base + 14u64] = rk[prev + 14u64] ^ rk[base + 10u64]
+        rk[base + 15u64] = rk[prev + 15u64] ^ rk[base + 11u64]
+        rcon = aes_xtime(rcon)
+        r += 1u64
     }
     rk
 }

@@ -213,12 +213,22 @@ pub fn find_klicensee(hdr_bytes: [u8]) -> Option<[u8; 16]> {
     .None
 }
 
+// Expand the EDAT content-key wrapping key once per container.
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn edat_erk_round_keys(version: u32) -> [u8; 176] {
+    let erk = if version == 4u32 { EDAT_KEY_1 } else { EDAT_KEY_0 }
+    aes128_expand_key(erk)
+}
+
 // Compute per-block CBC key & hash key for EDAT/SDATA (exact match to edat.c)
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn derive_block_keys(
     rk_file: [u8; 176],
+    erk_rk: [u8; 176],
     version: u32,
     flags: u32,
     dev_hash: [u8; 16],
@@ -241,8 +251,6 @@ priv fn derive_block_keys(
     }
 
     let enc_key = (flags & EDAT_ENCRYPTED_KEY_FLAG) != 0u32
-    let erk = if version == 4u32 { EDAT_KEY_1 } else { EDAT_KEY_0 }
-    let erk_rk = aes128_expand_key(erk)
 
     let ckey: [u8; 16] = [0u8; 16]
     let hkey: [u8; 20] = [0u8; 20]
@@ -319,6 +327,7 @@ pub fn decrypt_sdata_bytes(data: [u8]) -> Vec<u8> fails { EdatError } {
     let skv = std.simd.u8x16.load_slice(SDAT_KEY, 0u64)
     std.simd.u8x16.store_slice(dhv ^ skv, mut crypt_key, 0u64)
     let rk_file = aes128_expand_key(crypt_key)
+    let erk_rk = edat_erk_round_keys(hdr.version)
     let bsz = hdr.block_size.to_u64()
     let total_blocks = (hdr.file_size + bsz - 1u64) / bsz
     let out = std.bytes.Bytes.with_capacity(hdr.file_size)
@@ -340,7 +349,7 @@ pub fn decrypt_sdata_bytes(data: [u8]) -> Vec<u8> fails { EdatError } {
         if off + padlen > data.len() {
             fail .TruncatedBlock { block: bn.to_u32() }
         }
-        let (ckey, _hkey) = derive_block_keys(rk_file, hdr.version, hdr.flags, hdr.dev_hash, bn.to_u32())
+        let (ckey, _hkey) = derive_block_keys(rk_file, erk_rk, hdr.version, hdr.flags, hdr.dev_hash, bn.to_u32())
         let dec = aes128_cbc_decrypt(ckey, iv, data[off..off + padlen])
         out.push_bytes(dec.view_of()[0u64..len])
     }
@@ -391,6 +400,7 @@ pub fn decrypt_edat_bytes(data: [u8], rif_key: Option<[u8; 16]>) -> Vec<u8> fail
     let data_base = NPD_HEADER_SIZE + total_blocks * meta_size
     let hash_alg = edat_hash_alg(hdr.flags)
     let rk_file = aes128_expand_key(key)
+    let erk_rk = edat_erk_round_keys(hdr.version)
     let zero_iv: [u8; 16] = [0u8; 16]
     let iv: [u8; 16] = if hdr.version <= 1u32 { zero_iv } else { hdr.digest }
     let out = std.bytes.Bytes.with_capacity(hdr.file_size)
@@ -431,7 +441,7 @@ pub fn decrypt_edat_bytes(data: [u8], rif_key: Option<[u8; 16]>) -> Vec<u8> fail
 
         let enc_view = data[data_off..data_off + padded]
 
-        let (ckey, hkey) = derive_block_keys(rk_file, hdr.version, hdr.flags, hdr.dev_hash, b.to_u32())
+        let (ckey, hkey) = derive_block_keys(rk_file, erk_rk, hdr.version, hdr.flags, hdr.dev_hash, b.to_u32())
         let mac = compute_block_mac(hash_alg, hkey, enc_view)
         if !bytes_eq_16(mac, block_hash) {
             fail .BlockHashMismatch { block: b.to_u32() }
@@ -501,6 +511,7 @@ pub fn build_npd_container(
     let meta_size: u64 = if meta_leads { 0x20u64 } else { 0x10u64 }
     let hash_alg = edat_hash_alg(flags)
     let rk_file = aes128_expand_key(file_key)
+    let erk_rk = edat_erk_round_keys(version)
     let zero_iv: [u8; 16] = [0u8; 16]
     let iv: [u8; 16] = if version <= 1u32 { zero_iv } else { digest }
 
@@ -516,7 +527,7 @@ pub fn build_npd_container(
             let padded = (len + 15u64) & 0xFFFFFFFFFFFFFFF0u64
             let plain_blk = std.bytes.Bytes.zeroed(padded)
             plain_blk.copy_from_slice(0u64, plaintext, start, len)
-            let (ckey, hkey) = derive_block_keys(rk_file, version, flags, dev_hash, b.to_u32())
+            let (ckey, hkey) = derive_block_keys(rk_file, erk_rk, version, flags, dev_hash, b.to_u32())
             let enc = aes128_cbc_encrypt(ckey, iv, plain_blk.view_of())
             let mac = compute_block_mac(hash_alg, hkey, enc.view_of())
             meta_table.copy_from_slice(b * meta_size, mac, 0u64, 16u64)
@@ -531,7 +542,7 @@ pub fn build_npd_container(
             let padded = (len + 15u64) & 0xFFFFFFFFFFFFFFF0u64
             let plain_blk = std.bytes.Bytes.zeroed(padded)
             plain_blk.copy_from_slice(0u64, plaintext, start, len)
-            let (ckey, hkey) = derive_block_keys(rk_file, version, flags, dev_hash, b.to_u32())
+            let (ckey, hkey) = derive_block_keys(rk_file, erk_rk, version, flags, dev_hash, b.to_u32())
             let enc = aes128_cbc_encrypt(ckey, iv, plain_blk.view_of())
             let mac = compute_block_mac(hash_alg, hkey, enc.view_of())
             let pad_mask: u8 = 0x5Au8

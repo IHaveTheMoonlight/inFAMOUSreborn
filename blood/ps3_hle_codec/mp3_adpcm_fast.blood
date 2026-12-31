@@ -297,21 +297,47 @@ pub fn native_codec_pcm16_be_to_f32_batch(
     }
 
     let scale8 = std.simd.f32x8.splat(1.0f32 / 32768.0f32)
-    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let sw32 = std.simd.u8x32.from_array([
+        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+    ])
+    let sw16 = std.simd.u8x16.from_array([
+        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+    ])
+    let tmp: [u8; 32] = [0u8; 32]
     let i: u64 = 0u64
-    while i < end8 {
+    while i + 16u64 <= n {
         let off = i * 2u64
-        let s0 = std.bytes.load_u16_be(src_be, off).to_i16().to_f32()
-        let s1 = std.bytes.load_u16_be(src_be, off + 2u64).to_i16().to_f32()
-        let s2 = std.bytes.load_u16_be(src_be, off + 4u64).to_i16().to_f32()
-        let s3 = std.bytes.load_u16_be(src_be, off + 6u64).to_i16().to_f32()
-        let s4 = std.bytes.load_u16_be(src_be, off + 8u64).to_i16().to_f32()
-        let s5 = std.bytes.load_u16_be(src_be, off + 10u64).to_i16().to_f32()
-        let s6 = std.bytes.load_u16_be(src_be, off + 12u64).to_i16().to_f32()
-        let s7 = std.bytes.load_u16_be(src_be, off + 14u64).to_i16().to_f32()
-        let v = std.simd.f32x8.from_array([s0, s1, s2, s3, s4, s5, s6, s7])
-        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, scale8), mut dst_f32, i)
-        i = i + 8u64
+        let raw = std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(src_be, off), sw32)
+        std.simd.u8x32.store_slice(raw, mut tmp, 0u64)
+        let iv0 = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 0u64))
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.mul(std.simd.i32x8.to_f32(iv0), scale8),
+            mut dst_f32,
+            i,
+        )
+        let iv1 = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 16u64))
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.mul(std.simd.i32x8.to_f32(iv1), scale8),
+            mut dst_f32,
+            i + 8u64,
+        )
+        i += 16u64
+    }
+    if i + 8u64 <= n {
+        let off = i * 2u64
+        let raw = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(src_be, off), sw16)
+        std.simd.u8x16.store_slice(raw, mut tmp, 0u64)
+        let iv = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 0u64))
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.mul(std.simd.i32x8.to_f32(iv), scale8),
+            mut dst_f32,
+            i,
+        )
+        i += 8u64
     }
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     if i < end4 {

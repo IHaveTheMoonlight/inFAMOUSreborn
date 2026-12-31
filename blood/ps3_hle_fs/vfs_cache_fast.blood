@@ -30,6 +30,21 @@ priv fn vfsc_sat_add_u64(a: u64, b: u64) -> u64 {
     if a > VFSC_U64_MAX - b { VFSC_U64_MAX } else { a + b }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn vfsc_fnv64_u64_le(h_in: u64, q: u64) -> u64 {
+    let h = h_in
+    h = (h ^ (q & 0xFFu64)) * VFSC_FNV64_PRIME
+    h = (h ^ ((q >> 8u64) & 0xFFu64)) * VFSC_FNV64_PRIME
+    h = (h ^ ((q >> 16u64) & 0xFFu64)) * VFSC_FNV64_PRIME
+    h = (h ^ ((q >> 24u64) & 0xFFu64)) * VFSC_FNV64_PRIME
+    h = (h ^ ((q >> 32u64) & 0xFFu64)) * VFSC_FNV64_PRIME
+    h = (h ^ ((q >> 40u64) & 0xFFu64)) * VFSC_FNV64_PRIME
+    h = (h ^ ((q >> 48u64) & 0xFFu64)) * VFSC_FNV64_PRIME
+    (h ^ (q >> 56u64)) * VFSC_FNV64_PRIME
+}
+
 // ----------------------------------------------------------------------------
 // Normalized case-insensitive FNV-1a 64-bit path hash
 //
@@ -48,6 +63,42 @@ pub fn native_fs_path_hash64_ci(path: [u8], len: u32) -> u64 {
     let pending_sep = false
     let emitted = false
     let i: u64 = 0u64
+    let bs32 = std.simd.u8x32.splat(92u8)
+    let slash32 = std.simd.u8x32.splat(47u8)
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(path, i)
+        let sep_mask = std.simd.boolx32.bitmask((v == bs32) | (v == slash32))
+        let folded = std.simd.u8x32.select(v == bs32, slash32, std.simd.u8x32.to_ascii_lower(v))
+        let bytes = std.simd.u8x32.to_array(folded)
+        if sep_mask == 0u32 {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = vfsc_fnv64_u64_le(h, std.bytes.load_u64_le(bytes, 0u64))
+            h = vfsc_fnv64_u64_le(h, std.bytes.load_u64_le(bytes, 8u64))
+            h = vfsc_fnv64_u64_le(h, std.bytes.load_u64_le(bytes, 16u64))
+            h = vfsc_fnv64_u64_le(h, std.bytes.load_u64_le(bytes, 24u64))
+            emitted = true
+        } else {
+            let k: u64 = 0u64
+            while k < 32u64 {
+                let f = bytes[k]
+                if f == 47u8 {
+                    pending_sep = true
+                } else {
+                    if pending_sep {
+                        h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                        pending_sep = false
+                    }
+                    h = (h ^ f.to_u64()) * VFSC_FNV64_PRIME
+                    emitted = true
+                }
+                k += 1u64
+            }
+        }
+        i += 32u64
+    }
     while i + 8u64 <= n {
         let raw0 = path[i]
         let folded0 = if raw0 == 92u8 { 47u8 } else { vfsc_ascii_lower(raw0) }

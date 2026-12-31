@@ -555,6 +555,39 @@ pub fn atrac_sine_window(n_full: u64) -> Vec<f32> {
     win
 }
 
+// Stage decoded float PCM into big-endian guest bytes in 4 KiB chunks.
+@overflow(wrap)
+priv fn atrac_write_pcm_f32_be(
+    mut vm: ps3_vm.GuestVm,
+    addr: u32,
+    src0: [f32],
+    src1: [f32],
+    start: u64,
+    count: u64,
+    channels: u32,
+) {
+    if count == 0u64 { return }
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let stereo = channels == 2u32
+    let stride = channels.to_u64() * 4u64
+    let max_chunk = if stereo { 512u64 } else { 1024u64 }
+    let done: u64 = 0u64
+    while done < count {
+        let rem = count - done
+        let n = if rem > max_chunk { max_chunk } else { rem }
+        let i: u64 = 0u64
+        while i < n {
+            std.bytes.store_u32_be_slice(mut tmp, i * stride, std.f32.to_bits(src0[start + done + i]))
+            if stereo {
+                std.bytes.store_u32_be_slice(mut tmp, i * stride + 4u64, std.f32.to_bits(src1[start + done + i]))
+            }
+            i += 1u64
+        }
+        vm.write_bytes(addr + (done * stride).to_u32(), tmp[0u64..n * stride])
+        done += n
+    }
+}
+
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
@@ -1028,13 +1061,16 @@ pub fn cell_atrac_decode(
     atrac_decode_frame(mut st.slots[si], k)
 
     let ch = st.slots[si].info.channels
-    for i in 0i32..n {
-        let src_i = (at + i).to_u64()
-        let out_base = pf_out_addr + (i.to_u32() * ch) * 4u32
-        vm.write_f32(out_base, st.slots[si].pcm0[src_i])
-        if ch == 2u32 {
-            vm.write_f32(out_base + 4u32, st.slots[si].pcm1[src_i])
-        }
+    if n > 0i32 {
+        atrac_write_pcm_f32_be(
+            mut vm,
+            pf_out_addr,
+            st.slots[si].pcm0.view_of(),
+            st.slots[si].pcm1.view_of(),
+            at.to_u64(),
+            n.to_u64(),
+            ch,
+        )
     }
 
     st.slots[si].pos = st.slots[si].pos + n

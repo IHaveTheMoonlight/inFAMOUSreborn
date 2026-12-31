@@ -23,43 +23,21 @@ priv fn codec_clamp_u8(v: i32) -> u8 {
     }
 }
 
-// Arithmetic right shift by 8 on eight exact small values held in f32.
-// Matches `x >> 8` (floor division by 256, including negatives) bit-exactly.
+// Arithmetic right shift by 8 on exact integer numerators held in f32.
+// The BT.709 numerators stay below 2^24, so to_i32 is exact and the integer
+// shift replaces the float floor/select correction path.
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn codec_shift8_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
-    let zero = std.simd.f32x8.splat(0.0f32)
-    let q = std.simd.f32x8.mul(num, std.simd.f32x8.splat(1.0f32 / 256.0f32))
-    let t = std.simd.f32x8.to_i32(q)
-    let tf = std.simd.i32x8.to_f32(t)
-    let frac = std.simd.f32x8.sub(q, tf)
-    let neg_nonint = (q < zero) & (frac != zero)
-    let dec = std.simd.i32x8.splat(1i32)
-    std.simd.i32x8.select(
-        neg_nonint,
-        std.simd.i32x8.wrapping_sub(t, dec),
-        t,
-    )
+    std.simd.f32x8.to_i32(num) >> 8i32
 }
 
-// Arithmetic right shift by 8 on four exact small values held in f32.
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn codec_shift8_f32x4(num: simd<f32, 4>) -> simd<i32, 4> {
-    let zero = std.simd.f32x4.splat(0.0f32)
-    let q = std.simd.f32x4.mul(num, std.simd.f32x4.splat(1.0f32 / 256.0f32))
-    let t = std.simd.f32x4.to_i32(q)
-    let tf = std.simd.i32x4.to_f32(t)
-    let frac = std.simd.f32x4.sub(q, tf)
-    let neg_nonint = (q < zero) & (frac != zero)
-    let dec = std.simd.i32x4.splat(1i32)
-    std.simd.i32x4.select(
-        neg_nonint,
-        std.simd.i32x4.wrapping_sub(t, dec),
-        t,
-    )
+    std.simd.f32x4.to_i32(num) >> 8i32
 }
 
 /// Exact ITU-T H.264 4x4 integer inverse transform with prediction add.

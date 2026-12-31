@@ -133,6 +133,56 @@ priv fn adec_emit(mut st: AdecState, handle: u32, msg_type: u32, msg_data: i32) 
     })
 }
 
+// Stage host f32 slices into big-endian guest bytes and issue one bulk write
+// per 4 KiB chunk instead of per-sample write_f32 calls.
+@overflow(wrap)
+priv fn adec_write_f32_be_batch(
+    mut vm: ps3_vm.GuestVm,
+    addr: u32,
+    src: [f32],
+    count: u64,
+) {
+    if count == 0u64 { return }
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let done: u64 = 0u64
+    while done < count {
+        let rem = count - done
+        let n = if rem > 1024u64 { 1024u64 } else { rem }
+        let i: u64 = 0u64
+        while i < n {
+            std.bytes.store_u32_be_slice(mut tmp, i * 4u64, std.f32.to_bits(src[done + i]))
+            i += 1u64
+        }
+        vm.write_bytes(addr + (done * 4u64).to_u32(), tmp[0u64..n * 4u64])
+        done += n
+    }
+}
+
+@overflow(wrap)
+priv fn adec_write_f32_stereo_be_batch(
+    mut vm: ps3_vm.GuestVm,
+    addr: u32,
+    ch0: [f32],
+    ch1: [f32],
+    count: u64,
+) {
+    if count == 0u64 { return }
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let done: u64 = 0u64
+    while done < count {
+        let rem = count - done
+        let n = if rem > 512u64 { 512u64 } else { rem }
+        let i: u64 = 0u64
+        while i < n {
+            std.bytes.store_u32_be_slice(mut tmp, i * 8u64, std.f32.to_bits(ch0[done + i]))
+            std.bytes.store_u32_be_slice(mut tmp, i * 8u64 + 4u64, std.f32.to_bits(ch1[done + i]))
+            i += 1u64
+        }
+        vm.write_bytes(addr + (done * 8u64).to_u32(), tmp[0u64..n * 8u64])
+        done += n
+    }
+}
+
 pub fn cell_adec_query_attr(mut vm: ps3_vm.GuestVm, type_addr: u32, attr_addr: u32) -> i32 {
     if type_addr == 0u32 || attr_addr == 0u32 {
         return CELL_ADEC_ERROR_ARG
@@ -306,11 +356,14 @@ pub fn cell_adec_decode_au(
         let num_i16 = au_data.len() / 2u64
         let max_f = (pcm_bytes / 4u32).to_u64()
         let count = if num_i16 < max_f { num_i16 } else { max_f }
-        for i in 0u64..count {
+        let host: [f32; 2048] = [0.0f32; 2048]
+        let i: u64 = 0u64
+        while i < count {
             let s16 = ps3_core.read_be_u16(au_data.view_of(), i * 2u64).to_i16()
-            let f = s16.to_f32() / 32768.0f32
-            vm.write_f32(pcm_ea + (i * 4u64).to_u32(), f)
+            host[i] = s16.to_f32() / 32768.0f32
+            i += 1u64
         }
+        adec_write_f32_be_batch(mut vm, pcm_ea, host[0u64..count], count)
         pcm_bytes = (count * 4u64).to_u32()
     } else if codec_type == CELL_ADEC_TYPE_ATRACX && au_data.len() > 0u64 {
         let p0: [f32; 2048] = [0.0f32; 2048]
@@ -321,10 +374,7 @@ pub fn cell_adec_decode_au(
             mut p1,
         )
         let n_out: u64 = if got > 0i32 && got <= 1024i32 { got.to_u64() } else { 1024u64 }
-        for i in 0u64..n_out {
-            vm.write_f32(pcm_ea + (i * 8u64).to_u32(), p0[i])
-            vm.write_f32(pcm_ea + (i * 8u64 + 4u64).to_u32(), p1[i])
-        }
+        adec_write_f32_stereo_be_batch(mut vm, pcm_ea, p0[0u64..n_out], p1[0u64..n_out], n_out)
         pcm_bytes = (n_out * 8u64).to_u32()
     } else if codec_type == CELL_ADEC_TYPE_CELP8 {
         pcm_bytes = 160u32 * 4u32 // 160 mono float samples (20ms at 8kHz)
@@ -496,16 +546,26 @@ pub fn cell_adec_atrac3p_decode(
         let pkt = vm.read_bytes(au_addr, au_size.to_u64())
         let _ = st.slots[hi].dec.decode_packet(pkt.view_of(), mut p0, mut p1)
     }
-    for i in 0u64..2048u64 {
-        let v0 = std.f32.clamp(p0[i], -1.0f32, 1.0f32) * 32767.0f32
-        let s0 = v0.to_i32().to_i16().to_u16()
-        let base = pcm_out_addr + (i * ch.to_u64() * 2u64).to_u32()
-        vm.write_u16(base, s0)
-        if ch == 2u32 {
-            let v1 = std.f32.clamp(p1[i], -1.0f32, 1.0f32) * 32767.0f32
-            let s1 = v1.to_i32().to_i16().to_u16()
-            vm.write_u16(base + 2u32, s1)
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let done: u64 = 0u64
+    while done < 2048u64 {
+        let rem = 2048u64 - done
+        let n = if rem > 512u64 { 512u64 } else { rem }
+        let stride = ch.to_u64() * 2u64
+        let i: u64 = 0u64
+        while i < n {
+            let v0 = std.f32.clamp(p0[done + i], -1.0f32, 1.0f32) * 32767.0f32
+            let s0 = v0.to_i32().to_i16().to_u16()
+            std.bytes.store_u16_be_slice(mut tmp, i * stride, s0)
+            if ch == 2u32 {
+                let v1 = std.f32.clamp(p1[done + i], -1.0f32, 1.0f32) * 32767.0f32
+                let s1 = v1.to_i32().to_i16().to_u16()
+                std.bytes.store_u16_be_slice(mut tmp, i * stride + 2u64, s1)
+            }
+            i += 1u64
         }
+        vm.write_bytes(pcm_out_addr + (done * stride).to_u32(), tmp[0u64..n * stride])
+        done += n
     }
     if info_addr != 0u32 {
         vm.write_u32(info_addr + 0u32, ch)

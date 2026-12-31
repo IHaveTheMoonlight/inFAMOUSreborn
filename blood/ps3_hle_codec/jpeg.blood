@@ -221,23 +221,14 @@ priv fn ycbcr_to_rgb_i32(y_val: i32, cb_val: i32, cr_val: i32) -> (u8, u8, u8) {
     (clamp_u8(r), clamp_u8(g), clamp_u8(b))
 }
 
-// Arithmetic right shift by 16 on eight exact small values held in f32.
+// Arithmetic right shift by 16 on exact Q16 numerators held in f32.
+// All Q16 numerators fit in 24-bit exact f32 integers, so to_i32 is exact and
+// the integer shift replaces the float floor/select correction path.
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn jpeg_shift16_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
-    let zero = std.simd.f32x8.splat(0.0f32)
-    let q = std.simd.f32x8.mul(num, std.simd.f32x8.splat(1.0f32 / 65536.0f32))
-    let t = std.simd.f32x8.to_i32(q)
-    let tf = std.simd.i32x8.to_f32(t)
-    let frac = std.simd.f32x8.sub(q, tf)
-    let neg_nonint = (q < zero) & (frac != zero)
-    let dec = std.simd.i32x8.splat(1i32)
-    std.simd.i32x8.select(
-        neg_nonint,
-        std.simd.i32x8.wrapping_sub(t, dec),
-        t,
-    )
+    std.simd.f32x8.to_i32(num) >> 16i32
 }
 
 @inline(always)

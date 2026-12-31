@@ -61,7 +61,7 @@ static SYSMOD_ALIGN64 u32 s_module_loaded_bits[SYSMODULE_BITMAP_WORDS];
 
 static inline int sysmodule_slot(u16 id)
 {
-    if (id < CELL_SYSMODULE_MAX_ID) return (int)id;
+    if (SYSMOD_LIKELY(id < CELL_SYSMODULE_MAX_ID)) return (int)id;
     const u32 ext = (u32)id - 0xF000u;
     if (ext < CELL_SYSMODULE_MAX_ID) return (int)(CELL_SYSMODULE_MAX_ID + ext);
     return -1;
@@ -70,7 +70,7 @@ static inline int sysmodule_slot(u16 id)
 static inline int sysmodule_slot_loaded(int slot)
 {
     const u32 word = sysmodule_load_acq32(&s_module_loaded_bits[(u32)slot >> 5]);
-    return (int)((word >> ((u32)slot & 31u)) & 1u);
+    return (word & (1u << ((u32)slot & 31u))) != 0;
 }
 
 static const char* sysmodule_id_to_name(u16 id)
@@ -127,7 +127,7 @@ static const char* sysmodule_id_to_name(u16 id)
 }
 
 /* Cache the verbose logging switch (one-time env/console probe). */
-static u32 s_sysmodule_verbose = 0xFFFFFFFFu;
+static SYSMOD_ALIGN64 u32 s_sysmodule_verbose = 0xFFFFFFFFu;
 
 static SYSMOD_NOINLINE int sysmodule_verbose_init(void)
 {

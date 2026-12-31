@@ -166,8 +166,9 @@ static GAME_NOINLINE void content_root_init_slow(void)
          * directory over, with each side quietly making its own tree. */
         game_copy_path(s_content_path, sizeof s_content_path,
                        ppu_vfs_root, strlen(ppu_vfs_root), "/game", 5, NULL, 0);
-    for (char* q = s_content_path; *q; q++) if (*q == 0x5C) *q = 0x2F;
-    s_content_path_len = strlen(s_content_path);
+    char* q = s_content_path;
+    for (; *q; q++) if (*q == 0x5C) *q = 0x2F;
+    s_content_path_len = (size_t)(q - s_content_path);
     GAME_STORE_REL32(&s_content_path_state, 2);
     game_log_content_root(s_content_path);
 }
@@ -235,9 +236,9 @@ static s32 content_free_kb(void)
 {
     char path[CELL_GAME_PATH_MAX];
     const char* base = s_content_path[0] ? s_content_path : ".";
-    size_t blen = strnlen(base, sizeof(path) - 1);
-    memcpy(path, base, blen);
-    path[blen] = '\0';
+    size_t len = strnlen(base, sizeof(path) - 1);
+    memcpy(path, base, len);
+    path[len] = '\0';
     for (;;) {
 #ifdef _WIN32
         ULARGE_INTEGER available;
@@ -258,30 +259,40 @@ static s32 content_free_kb(void)
         }
         if (errno != ENOENT && errno != ENOTDIR) break;
 #endif
-        size_t len = strlen(path);
 #ifdef _WIN32
         if (len == 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\')) break;
 #endif
         while (len > 1 && (path[len - 1] == '/' || path[len - 1] == '\\'))
             path[--len] = 0;
-        char* slash = strrchr(path, '/');
+        char* slash = NULL;
+        for (size_t i = len; i > 0; --i) {
+            const char c = path[i - 1];
 #ifdef _WIN32
-        char* backslash = strrchr(path, '\\');
-        if (backslash && (!slash || backslash > slash)) slash = backslash;
+            if (c == '/' || c == '\\') { slash = path + (i - 1); break; }
+#else
+            if (c == '/') { slash = path + (i - 1); break; }
+#endif
+        }
+#ifdef _WIN32
         if (slash == path + 2 && path[1] == ':') {
             if (!slash[1]) break;
             slash[1] = 0;
+            len = (size_t)(slash - path) + 1;
             continue;
         }
 #endif
         if (!slash) {
-            if (strcmp(path, ".") == 0) break;
-            strcpy(path, ".");
+            if (len == 1 && path[0] == '.') break;
+            path[0] = '.';
+            path[1] = '\0';
+            len = 1;
         } else if (slash == path) {
-            if (!slash[1]) break;
-            slash[1] = 0;
+            if (len == 1) break;
+            slash[1] = '\0';
+            len = 1;
         } else {
-            *slash = 0;
+            *slash = '\0';
+            len = (size_t)(slash - path);
         }
     }
     return 0;
@@ -294,15 +305,17 @@ static s32 content_free_kb(void)
 void cellGame_set_title_id(const char* title_id)
 {
     if (!title_id) return;
-    strncpy(s_title_id, title_id, sizeof(s_title_id) - 1);
-    s_title_id[sizeof(s_title_id) - 1] = '\0';
+    size_t n = strnlen(title_id, sizeof(s_title_id) - 1);
+    memcpy(s_title_id, title_id, n);
+    s_title_id[n] = '\0';
 }
 
 void cellGame_set_title(const char* title)
 {
     if (!title) return;
-    strncpy(s_title, title, sizeof(s_title) - 1);
-    s_title[sizeof(s_title) - 1] = '\0';
+    size_t n = strnlen(title, sizeof(s_title) - 1);
+    memcpy(s_title, title, n);
+    s_title[n] = '\0';
 }
 
 /* The game's display name, straight from PARAM.SFO's TITLE. The boot harness
@@ -527,8 +540,11 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
     /* Open a check session for the BOOT content (disc titles boot from
      * /dev_bdvd, not from the game-data dir). */
     s_check_is_disc = (s_game_type == CELL_GAME_GAMETYPE_DISC);
-    strncpy(s_check_dir, s_title_id, sizeof(s_check_dir) - 1);
-    s_check_dir[sizeof(s_check_dir) - 1] = '\0';
+    {
+        size_t n = strnlen(s_title_id, sizeof(s_check_dir) - 1);
+        memcpy(s_check_dir, s_title_id, n);
+        s_check_dir[n] = '\0';
+    }
     game_log_boot_check_result(s_game_type, s_title_id);
     return CELL_OK;
 }
@@ -833,8 +849,9 @@ s32 cellGameSetParamString(s32 id, const char* buf)
             return CELL_OK;
         }
     }
-    strncpy(dst, src, cap - 1);
-    dst[cap - 1] = '\0';
+    size_t n = strnlen(src, cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
     game_log_set_param(id, dst);
     return CELL_OK;
 }
@@ -1034,8 +1051,9 @@ s32 cellGameGetLocalWebContentPath(char* path)
     if (!path)
         return CELL_GAME_ERROR_PARAM;
 
-    snprintf(GUEST_PTR(path, char*), CELL_GAME_PATH_MAX,
-             "/dev_hdd0/game/%s/USRDIR/web", s_title_id);
+    game_copy_path(GUEST_PTR(path, char*), CELL_GAME_PATH_MAX,
+                   "/dev_hdd0/game/", 15, s_title_id, strlen(s_title_id),
+                   "/USRDIR/web", 11);
 
     return CELL_OK;
 }

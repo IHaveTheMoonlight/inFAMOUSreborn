@@ -29,9 +29,11 @@ static __forceinline u32 intr_load_acq32(const volatile u32* p) {
 static __forceinline u32 intr_fetch_and32(volatile u32* p, u32 v) {
     return (u32)InterlockedAnd((volatile LONG*)p, (LONG)v);
 }
-static __forceinline int intr_cas32(volatile u32* p, u32 expected, u32 desired) {
-    return (u32)InterlockedCompareExchange((volatile LONG*)p, (LONG)desired,
-                                           (LONG)expected) == expected;
+static __forceinline int intr_cas32(volatile u32* p, u32 expected, u32 desired, u32* prev) {
+    const u32 old = (u32)InterlockedCompareExchange((volatile LONG*)p, (LONG)desired,
+                                                    (LONG)expected);
+    *prev = old;
+    return old == expected;
 }
 #else
 #  define INTR_NOINLINE __attribute__((noinline))
@@ -50,9 +52,12 @@ static inline u32 intr_load_acq32(const volatile u32* p) {
 static inline u32 intr_fetch_and32(volatile u32* p, u32 v) {
     return __atomic_fetch_and(p, v, __ATOMIC_ACQ_REL);
 }
-static inline int intr_cas32(volatile u32* p, u32 expected, u32 desired) {
-    return __atomic_compare_exchange_n(p, &expected, desired, 0,
-                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+static inline int intr_cas32(volatile u32* p, u32 expected, u32 desired, u32* prev) {
+    u32 old = expected;
+    const int ok = __atomic_compare_exchange_n(p, &old, desired, 0,
+                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    *prev = old;
+    return ok;
 }
 #endif
 
@@ -92,7 +97,7 @@ static INTR_ALIGN64 u32 s_tag_inuse = 0;
 static INTR_ALIGN64 u32 s_thread_inuse = 0;
 
 /* Cache the verbose logging switch (one-time env/console probe). */
-static u32 s_intr_verbose = 0xFFFFFFFFu;
+static INTR_ALIGN64 u32 s_intr_verbose = 0xFFFFFFFFu;
 
 static INTR_NOINLINE int intr_verbose_init(void)
 {
@@ -146,12 +151,13 @@ s32 sys_interrupt_tag_create(sys_interrupt_tag_t* tag, u32 intrtag, u32 classId)
             return (s32)CELL_INTERRUPT_ERROR_OVERFLOW;
         const int i = intr_first_free_bit(free_mask);
         const u32 bit = 1u << i;
-        if (intr_cas32(&s_tag_inuse, mask, mask | bit)) {
+        u32 prev;
+        if (intr_cas32(&s_tag_inuse, mask, mask | bit, &prev)) {
             s_tags[i].classId = classId;
             vm_write32((u32)(uintptr_t)tag, (u32)i);
             return CELL_OK;
         }
-        mask = intr_load_acq32(&s_tag_inuse);
+        mask = prev;
     }
 }
 
@@ -190,14 +196,15 @@ s32 sys_interrupt_thread_establish(sys_interrupt_thread_handle_t* handle,
             return (s32)CELL_INTERRUPT_ERROR_OVERFLOW;
         const int i = intr_first_free_bit(free_mask);
         const u32 bit = 1u << i;
-        if (intr_cas32(&s_thread_inuse, mask, mask | bit)) {
+        u32 prev;
+        if (intr_cas32(&s_thread_inuse, mask, mask | bit, &prev)) {
             s_threads[i].tag = tag;
             s_threads[i].intrthread = intrthread;
             s_threads[i].arg = arg;
             vm_write32((u32)(uintptr_t)handle, (u32)i);
             return CELL_OK;
         }
-        mask = intr_load_acq32(&s_thread_inuse);
+        mask = prev;
     }
 }
 

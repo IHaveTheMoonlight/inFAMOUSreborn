@@ -74,6 +74,14 @@ static const char* guest_str(const void* p)
     return (ea && vm_base) ? (const char*)(vm_base + ea) : "<null>";
 }
 
+static inline void dialog_copy_str(char* dst, size_t cap, const char* src)
+{
+    if (!cap) return;
+    size_t n = strnlen(src, cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 /* Do not run a completion before Open2 returns: games establish their
  * dialog wait state after opening, then consume the result on a sysutil poll. */
 static s32 queue_dialog_callback(CellMsgDialogCallback cb, int32_t result,
@@ -90,7 +98,7 @@ static s32 queue_dialog_callback(CellMsgDialogCallback cb, int32_t result,
 /* Kept on its own cache line: cellMsgDialog_tick() checks this single flag
  * on every sysutil poll and must exit with one atomic load when idle. */
 static DIALOG_ALIGN64 int32_t s_dialog_open = 0;
-static CellMsgDialogCallback s_callback    = NULL;
+static DIALOG_ALIGN64 CellMsgDialogCallback s_callback = NULL;
 static void*                 s_userdata    = NULL;
 static CellMsgDialogType     s_type        = 0;
 
@@ -180,9 +188,14 @@ static inline unsigned char ascii_lower(unsigned char c)
 static int ascii_contains_ci(const char* msg, const char* needle, size_t n)
 {
     if (!msg) return 0;
+    if (!n) return msg[0] != '\0';
+    const unsigned char first = (unsigned char)needle[0];
     for (const char* p = msg; *p; p++) {
-        size_t i = 0;
-        while (i < n && p[i] && (char)ascii_lower((unsigned char)p[i]) == needle[i]) i++;
+        if (ascii_lower((unsigned char)*p) != first) continue;
+        size_t i = 1;
+        while (i < n && p[i] &&
+               (unsigned char)ascii_lower((unsigned char)p[i]) == (unsigned char)needle[i])
+            i++;
         if (i == n) return 1;
     }
     return 0;
@@ -402,8 +415,7 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
             (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK ||
              button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO);
         if (native_dialogs_enabled() && interactive && uiov_dialog_available()) {
-            strncpy(s_overlay_msg, msg, sizeof s_overlay_msg - 1);
-            s_overlay_msg[sizeof s_overlay_msg - 1] = 0;
+            dialog_copy_str(s_overlay_msg, sizeof s_overlay_msg, msg);
             uiov_dialog_open(s_overlay_msg, button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO ? 2 : 1,
                              (type & CELL_MSGDIALOG_TYPE_DEFAULT_CURSOR_NO) ? 1 : 0);
             s_overlay = 1;
@@ -523,11 +535,9 @@ s32 cellMsgDialogProgressBarSetMsg(u32 progressBarIndex, const char* msgString)
 
     if (msgString) {
         const char* gmsg = GUEST_PTR(msgString, const char*);
-        if (gmsg) {
-            strncpy(s_progress[progressBarIndex].message, gmsg,
-                    sizeof(s_progress[progressBarIndex].message) - 1);
-            s_progress[progressBarIndex].message[sizeof(s_progress[progressBarIndex].message) - 1] = '\0';
-        }
+        if (gmsg)
+            dialog_copy_str(s_progress[progressBarIndex].message,
+                            sizeof(s_progress[progressBarIndex].message), gmsg);
         printf("[cellMsgDialog] ProgressBar[%u] msg='%s'\n", progressBarIndex, guest_str(msgString));
     }
 

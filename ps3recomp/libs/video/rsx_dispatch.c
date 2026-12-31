@@ -294,6 +294,10 @@ static RSX_DSP_FORCEINLINE u32 vtx_f32_bits(float v)
 #include <emmintrin.h>
 #define RSX_DSP_SSE2 1
 #endif
+#if defined(_M_ARM64) || (defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
+#include <arm_neon.h>
+#define RSX_DSP_NEON 1
+#endif
 
 static RSX_DSP_FORCEINLINE u32 rsx_dsp_bswap32(u32 v)
 {
@@ -358,7 +362,15 @@ static RSX_DSP_FORCEINLINE void vtx_const_fold_data4ub(rsx_dispatch* rsx, u32 m,
 {
     const u32 attr = (m - 0x1940u) >> 2;
     u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
-#ifdef RSX_DSP_SSE41
+#ifdef RSX_DSP_NEON
+    /* Low byte maps to dst[0]; ARM64 fdiv is IEEE correctly rounded, matching
+     * the scalar /255.0f bit-for-bit across all 256 byte values. */
+    const uint8x8_t bytes = vreinterpret_u8_u32(vdup_n_u32(arg));
+    const uint16x8_t words = vmovl_u8(bytes);
+    const uint32x4_t iv = vmovl_u16(vget_low_u16(words));
+    const float32x4_t fv = vdivq_f32(vcvtq_f32_u32(iv), vdupq_n_f32(255.0f));
+    vst1q_f32((float*)dst, fv);
+#elif defined(RSX_DSP_SSE41)
     /* Bit-exact IEEE 754 division across all 4 lanes simultaneously; the low
      * byte of arg maps to dst[0] (explicit zero-extension + PMOVZXBD). */
     const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)arg));
@@ -444,7 +456,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     /* Transform constant upload window (hot: the bulk of submitted methods):
      * word i of the burst writes constants[VP_UPLOAD_CONST_ID + i/4][i%4];
      * the load pointer does NOT advance. */
-    if ((method - M_VP_UPLOAD_CONST) < 32u * 4u) {
+    if (RSX_DSP_LIKELY((method - M_VP_UPLOAD_CONST) < 32u * 4u)) {
         const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
         const u32 load_id = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
         const u32 slot = load_id + (word >> 2);
@@ -653,8 +665,8 @@ void rsx_dsp_get_vertex_attr(const rsx_dispatch* rsx, u32 index, rsx_dsp_vertex_
         memset(out, 0, sizeof(*out));
         return;
     }
-    const u32 fmt = rsx_dsp_reg(rsx, M_VTXFMT + index * 4);
-    const u32 off = rsx_dsp_reg(rsx, M_VTXBUF_OFFSET + index * 4);
+    const u32 fmt = rsx->regs[(M_VTXFMT >> 2) + index];
+    const u32 off = rsx->regs[(M_VTXBUF_OFFSET >> 2) + index];
     out->type      = fmt & 7;
     out->size      = (fmt >> 4) & 0xF;
     out->stride    = (fmt >> 8) & 0xFF;
@@ -669,24 +681,26 @@ void rsx_dsp_get_texture(const rsx_dispatch* rsx, u32 unit, rsx_dsp_texture* out
         memset(out, 0, sizeof(*out));
         return;
     }
-    const u32 base = M_TEX_OFFSET + unit * 0x20;
-    const u32 fmt  = rsx_dsp_reg(rsx, base + 0x04);
-    out->offset    = rsx_dsp_reg(rsx, base);
+    /* Each unit is an aligned 8-word register block; index it directly so the
+     * getter does not re-mask a computed method address per field. */
+    const u32* const r = &rsx->regs[(M_TEX_OFFSET >> 2) + unit * 8u];
+    const u32 fmt  = r[1];
+    out->offset    = r[0];
     out->location  = (fmt & 3) == 2 ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
     out->cubemap   = (fmt >> 2) & 1;
     out->dimension = (fmt >> 4) & 0xF;
     out->format    = (fmt >> 8) & 0xFF;
     out->mipmaps   = fmt >> 16;
-    out->wrap      = rsx_dsp_reg(rsx, base + 0x08);
-    out->control0  = rsx_dsp_reg(rsx, base + 0x0C);
+    out->wrap      = r[2];
+    out->control0  = r[3];
     out->enabled   = out->control0 >> 31;
-    out->remap     = rsx_dsp_reg(rsx, base + 0x10);
-    out->filter    = rsx_dsp_reg(rsx, base + 0x14);
-    const u32 rect = rsx_dsp_reg(rsx, base + 0x18);
+    out->remap     = r[4];
+    out->filter    = r[5];
+    const u32 rect = r[6];
     out->width     = rect >> 16;
     out->height    = rect & 0xFFFF;
-    out->border_color = rsx_dsp_reg(rsx, base + 0x1C);
-    const u32 sz1  = rsx_dsp_reg(rsx, M_TEX_SIZE1 + unit * 4);
+    out->border_color = r[7];
+    const u32 sz1  = rsx->regs[(M_TEX_SIZE1 >> 2) + unit];
     out->pitch     = sz1 & 0xFFFFF;
     out->depth     = sz1 >> 20;
 }
@@ -698,25 +712,25 @@ void rsx_dsp_get_vertex_texture(const rsx_dispatch* rsx, u32 unit,
         memset(out, 0, sizeof(*out));
         return;
     }
-    const u32 base = M_VERTEX_TEXTURE + unit * 0x20;
-    const u32 fmt  = rsx_dsp_reg(rsx, base + 0x04);
-    out->offset    = rsx_dsp_reg(rsx, base + 0x00);
+    const u32* const r = &rsx->regs[(M_VERTEX_TEXTURE >> 2) + unit * 8u];
+    const u32 fmt  = r[1];
+    out->offset    = r[0];
     out->location  = (fmt & 3) == 2 ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
     out->cubemap   = (fmt >> 2) & 1;
     out->dimension = (fmt >> 4) & 0xF;
     out->format    = (fmt >> 8) & 0xFF;
     out->mipmaps   = fmt >> 16;
-    out->wrap      = rsx_dsp_reg(rsx, base + 0x08);
-    out->control0  = rsx_dsp_reg(rsx, base + 0x0C);
+    out->wrap      = r[2];
+    out->control0  = r[3];
     out->enabled   = out->control0 >> 31;
-    const u32 ctl3 = rsx_dsp_reg(rsx, base + 0x10);
+    const u32 ctl3 = r[4];
     out->pitch     = ctl3 & 0xFFFFF;
     out->depth     = ctl3 >> 20;
-    out->filter    = rsx_dsp_reg(rsx, base + 0x14);
-    const u32 rect = rsx_dsp_reg(rsx, base + 0x18);
+    out->filter    = r[5];
+    const u32 rect = r[6];
     out->width     = rect >> 16;
     out->height    = rect & 0xFFFF;
-    out->border_color = rsx_dsp_reg(rsx, base + 0x1C);
+    out->border_color = r[7];
 }
 
 u32 rsx_dsp_vertex_data_base_offset(const rsx_dispatch* rsx)
@@ -767,8 +781,7 @@ u32 rsx_dsp_restart_index(const rsx_dispatch* rsx)
 void rsx_dsp_vertex_default(const rsx_dispatch* rsx, u32 index, float out[4])
 {
     if (index < RSX_DSP_NUM_VERTEX_ATTR) {
-        const u32 base = (M_VTX_ATTR_4F + index * 0x10) >> 2;
-        const u32* w = &rsx->regs[base];
+        const u32* const w = &rsx->regs[(M_VTX_ATTR_4F >> 2) + index * 4u];
         if (w[0] | w[1] | w[2] | w[3]) {
             memcpy(out, w, 16);
             return;

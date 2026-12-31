@@ -366,15 +366,18 @@ static CARV_NOINLINE double car_park_scale_active(int mode)
         std::fprintf(stderr, "[CARPARK] spawner 0x%08X mode %d region scaled x%.2f\n", cur, mode, s_park_k); } }
     return s_park_k;
 }
-extern "C" double car_park_scale_mode(int mode)
+static CARV_NOINLINE double car_park_scale_slow(int mode)
 {
-    const uint8_t st = s_park_state;
-    if (CARV_LIKELY(st == 1)) return 1.0;
-    if (CARV_UNLIKELY(st == 0)) {
+    if (s_park_state == 0) {
         car_park_init();
         if (CARV_LIKELY(s_park_state == 1)) return 1.0;
     }
     return car_park_scale_active(mode);
+}
+extern "C" double car_park_scale_mode(int mode)
+{
+    if (CARV_LIKELY(s_park_state == 1)) return 1.0;
+    return car_park_scale_slow(mode);
 }
 
 /* Entry of func_004F5240, the type-registry factory of the vehicle class (vtable 0x00730038, size 0x420; registry
@@ -397,12 +400,9 @@ extern "C" void car_pop_vehicle(void)
 }
 
 /* d^2 multiplier for the distance tests of func_00114F60 (1 = unchanged) */
-extern "C" double car_v233_dscale(ppu_context* ctx)
+static CARV_NOINLINE double car_v233_dscale_active(ppu_context* ctx)
 {
     using namespace carv;
-    const uint8_t st = s_dscale_state;
-    if (CARV_LIKELY(st == 1)) return 1.0;
-    if (CARV_UNLIKELY(st == 0)) { init(); if (CARV_LIKELY(s_dscale_state == 1)) return 1.0; }
     if (CARV_UNLIKELY(!knobs_now())) return 1.0;
     const uint32_t inst = (uint32_t)ctx->gpr[27];
     if (CARV_UNLIKELY(!va(inst))) return 1.0;
@@ -420,6 +420,21 @@ extern "C" double car_v233_dscale(ppu_context* ctx)
         return s_inv_k2;
     }
     return 1.0;
+}
+static CARV_NOINLINE double car_v233_dscale_slow(ppu_context* ctx)
+{
+    using namespace carv;
+    if (s_dscale_state == 0) {
+        init();
+        if (CARV_LIKELY(s_dscale_state == 1)) return 1.0;
+    }
+    return car_v233_dscale_active(ctx);
+}
+extern "C" double car_v233_dscale(ppu_context* ctx)
+{
+    using namespace carv;
+    if (CARV_LIKELY(s_dscale_state == 1)) return 1.0;
+    return car_v233_dscale_slow(ctx);
 }
 
 /* exit of func_00114F60: r3 = visible?, r27 = instance, r26 = view, f31 = (scaled) d^2 */

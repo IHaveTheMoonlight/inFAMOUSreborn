@@ -197,7 +197,7 @@ static MAIN_NOINLINE int present_resolve_uncapped_flip(void)
     const char* e = getenv("PRESENT_VSYNC");
     return (e && *e == '1') ? 0 : 1;
 }
-static void present_guest_frame(int uncapped_flip)
+static MAIN_NOINLINE void present_guest_frame(int uncapped_flip)
 {
     const int fw0 = g_fifo_where; g_fifo_where = 3;
     rsx_backend_present();
@@ -207,7 +207,7 @@ static void present_guest_frame(int uncapped_flip)
     if (MAIN_LIKELY(uncapped_flip)) cellGcmTickFlip();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
-    g_frames_presented.fetch_add(1u, std::memory_order_seq_cst);
+    g_frames_presented.fetch_add(1u, std::memory_order_release);
 }
 
 #ifdef PORT_PGO_GEN

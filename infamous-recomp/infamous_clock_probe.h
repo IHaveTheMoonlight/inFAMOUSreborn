@@ -39,7 +39,7 @@ __declspec(dllimport) int __stdcall SetWaitableTimer(void* hTimer, const int64_t
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void* hHandle, unsigned long ms);
 }
 static inline bool icp_f7_down() { return (GetAsyncKeyState(0x76) & 0x8000) != 0; }
-static inline void icp_sleep_until_hr(int64_t rem_us) {
+static ICP_NOINLINE void icp_sleep_until_hr(int64_t rem_us) {
     /* Under Wine/Proton, std::this_thread::sleep_for uses coarse Sleep() which oversleeps 2-5 ms,
      * causing 20+ >20ms stutters per 300 frames at 60 FPS. Use a per-thread HIGH_RESOLUTION
      * waitable timer for waits > 500 us (leaving only a 400 us PAUSE-spin margin) so main yields
@@ -64,7 +64,7 @@ static inline void icp_sleep_until_hr(int64_t rem_us) {
 static inline void icp_spin_pause() { _mm_pause(); _mm_pause(); _mm_pause(); _mm_pause(); }
 #else
 static inline bool icp_f7_down() { return false; }
-static inline void icp_sleep_until_hr(int64_t rem_us) {
+static ICP_NOINLINE void icp_sleep_until_hr(int64_t rem_us) {
     if (rem_us > 2500) std::this_thread::sleep_for(std::chrono::microseconds(rem_us - 2000));
 }
 static inline void icp_spin_pause() { std::this_thread::yield(); }
@@ -158,6 +158,7 @@ static bool cap_on = false;
 static bool cap_key = false, cap_active = true;   // v150: INFAMOUS_FPS_CAP_KEY=1 -> F7 toggles the cap live
 static bool cap_env_forced = false;               // explicit INFAMOUS_FPS_CAP=<fps> overrides settings.ini UI_FPS_CAP=0
 static int cap_ui_seen = -3;
+static int cap_steady = -1;                       // cached steady menu cap (>=0), -1 = run settings logic
 static void cap_select_p50_p95(float* a, unsigned n, float* p50_out, float* p95_out)
 {
     const unsigned i50 = n / 2;
@@ -183,7 +184,7 @@ static ICP_NOINLINE void cap_log_f7(bool on)
 {
     std::fprintf(stderr, "[FPSCAP] v150 F7 -> cap %s\n", on ? "ON" : "OFF");
 }
-static ICP_NOINLINE void cap_report_10s(const Clock::time_point& after_sleep)
+static ICP_NOINLINE void cap_report_10s(Clock::time_point after_sleep)
 {
     const double s = std::chrono::duration<double>(after_sleep - cap_win).count();
     const double cap_hz = 1.0 / std::chrono::duration<double>(cap_period).count();
@@ -212,7 +213,7 @@ static ICP_NOINLINE void cap_report_10s(const Clock::time_point& after_sleep)
     cap_win = after_sleep; cap_frames = cap_slept_frames = cap_work_n = 0;
     cap_slept_ms = 0; cap_work_sum_ms = 0;
 }
-static Clock::time_point cap_pace_inner(bool want_end)
+static Clock::time_point cap_pace_inner(bool want_end, Clock::time_point pre_now)
 {
     {   // v194: the settings menu's Frame Rate Limit wins over F7 / the launcher,
         // unless INFAMOUS_FPS_CAP=<fps> was explicitly forced for a capped test run
@@ -220,10 +221,10 @@ static Clock::time_point cap_pace_inner(bool want_end)
         const int uc = g_ui_fps_cap;
         static int cur = -3;
         if (uc >= 0) {
-            /* Steady setting: the menu value matches the active cap, the forced
-             * env override is absent and the UI has already been sampled. */
-            if (ICP_LIKELY(!cap_env_forced && uc == cap_ui_seen && uc == cur)) {
-                if (cur == 0) return want_end ? Clock::now() : Clock::time_point{};
+            /* Steady setting: cached menu cap matches the active cap, the forced env
+             * override is absent and the UI has already been sampled. */
+            if (ICP_LIKELY(uc == cap_steady)) {
+                if (uc == 0) return want_end ? pre_now : Clock::time_point{};
                 goto paced;
             }
             if (cap_ui_seen == -3) cap_ui_seen = uc;
@@ -236,7 +237,8 @@ static Clock::time_point cap_pace_inner(bool want_end)
                         cap_work_start = Clock::time_point{};
                         cap_log_settings_unlimited();
                     }
-                    return want_end ? Clock::now() : Clock::time_point{};
+                    cap_steady = 0;
+                    return want_end ? pre_now : Clock::time_point{};
                 }
                 if (uc != cur) {
                     cur = uc;
@@ -245,8 +247,10 @@ static Clock::time_point cap_pace_inner(bool want_end)
                     cap_work_start = Clock::time_point{};
                     cap_log_settings_fps(uc);
                 }
+                cap_steady = uc;
                 goto paced;
             }
+            cap_steady = -1;
         }
     }
     if (cap_key && !cap_env_forced) {
@@ -257,10 +261,13 @@ static Clock::time_point cap_pace_inner(bool want_end)
             cap_log_f7(cap_active);
         }
         was = down;
-        if (!cap_active) return want_end ? Clock::now() : Clock::time_point{};
+        if (!cap_active) return want_end ? pre_now : Clock::time_point{};
     }
+    cap_steady = -1;
 paced:
-    const Clock::time_point now = Clock::now();
+    /* When ADAPT_LOD is active its begin() sample is the frame's pacing start, so
+     * the per-frame path needs only one steady_clock read. */
+    const Clock::time_point now = want_end ? pre_now : Clock::now();
     if (cap_win == Clock::time_point{}) cap_win = now;
     if (cap_work_start != Clock::time_point{}) {
         const double wms = std::chrono::duration<double, std::milli>(now - cap_work_start).count();
@@ -331,16 +338,15 @@ static ICP_NOINLINE void init()
     std::fprintf(stderr, "[LODADAPT] v237B adaptive draw distance ON: scale %.2f..%.2f, lower below %.1f fps (%.2f ms), raise above %.1f fps (%.2f ms), sweep %.1f s, tau %.0f frames, phase %d\n",
                  kscale * fmin, kscale, 1000.0 / hi_ms, hi_ms, 1000.0 / lo_ms, lo_ms, sweep_ms / 1000.0, 1.0 / alpha, phase);
 }
-static ICP_NOINLINE void report(const Clock::time_point& now)
+static ICP_NOINLINE void report(Clock::time_point now)
 {
     std::fprintf(stderr, "[LODADAPT] 10s: %u frames %.2f ms avg work, ema %.2f ms, phase %d %s, mean scale %.3f (x%.3f), at min %.0f%%, at full %.0f%%\n",
                  st_n, st_ms / st_n, ema, g_ab_phase, st_act ? "active" : "inactive", kscale * st_sum / st_n, st_sum / st_n,
                  100.0 * st_lo / st_n, 100.0 * st_hi / st_n);
     win = now; st_sum = st_ms = 0; st_n = st_lo = st_hi = st_act = 0;
 }
-static ICP_NOINLINE void begin()
+static ICP_NOINLINE void begin(Clock::time_point now)
 {
-    const Clock::time_point now = Clock::now();
     if (win == Clock::time_point{}) win = now;
     if (last_end != Clock::time_point{}) {
         const double ms = std::chrono::duration<double, std::milli>(now - last_end).count();
@@ -361,7 +367,7 @@ static ICP_NOINLINE void begin()
     }
     if (ICP_UNLIKELY(now - win >= std::chrono::seconds(10) && st_n)) report(now);
 }
-static void end(const Clock::time_point& t) { last_end = t; }
+static void end(Clock::time_point t) { last_end = t; }
 static inline bool active()
 {
     int v = on;
@@ -369,24 +375,33 @@ static inline bool active()
     return v > 0;
 }
 }
-static ICP_NOINLINE void cap_pace()
+static ICP_NOINLINE void cap_pace_slow()
 {
     const bool lod_on = lodadapt::active();
-    if (ICP_UNLIKELY(lod_on)) lodadapt::begin();
-    const Clock::time_point end = cap_pace_inner(lod_on);
+    Clock::time_point begin_now{};
+    if (ICP_UNLIKELY(lod_on)) { begin_now = Clock::now(); lodadapt::begin(begin_now); }
+    const Clock::time_point end = cap_pace_inner(lod_on, begin_now);
     if (ICP_UNLIKELY(lod_on)) lodadapt::end(end);
 }
+static ICP_NOINLINE void cap_pace()
+{
+    /* Leaf fast path: ADAPT_LOD resolved off and the menu cap steady unlimited.
+     * Anything else (first init, capped frames, ADAPT_LOD, F7) takes the slow body. */
+    if (ICP_LIKELY(lodadapt::on == 0 && g_ui_fps_cap == 0 && cap_steady == 0)) return;
+    cap_pace_slow();
+}
 /* Cap-only observer: the observer range is narrowed to the raw-dt word, so
- * clock-field stores never pay for the SIM factor probe. */
+ * clock-field stores never pay for the SIM factor probe. Installed only while
+ * cap_on is true, so the per-store fast path only validates the address. */
 static void observe_cap(uint32_t addr, uint32_t value, uint32_t lr)
 {
     (void)value; (void)lr;
-    if (ICP_LIKELY(addr == base && cap_on)) cap_pace();
+    if (ICP_LIKELY(addr == base)) cap_pace();
 }
 static void observe_all(uint32_t addr, uint32_t value, uint32_t lr)
 {
     if (ICP_UNLIKELY(addr == base && cap_on)) cap_pace();
-    if (ICP_UNLIKELY(sim_on)) observe(addr, value, lr);
+    observe(addr, value, lr);   /* this observer is installed only when sim_on is set */
 }
 static void mark_line(uint32_t a)
 {
@@ -414,10 +429,12 @@ static void init()
     if (cap_fps >= 5.0 && cap_fps <= 1000.0) {
         cap_period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / cap_fps));
         cap_on = (cap_period.count() > 0);
-        mark_line(base);   // the raw-dt store must leave the inline fast path to reach the observer
-        s_coh_armed = 1;
-        if (sim_on) g_ppu_store_observer = {base, 0x74, observe_all};
-        else        g_ppu_store_observer = {base, 4, observe_cap};
+        if (cap_on) {
+            mark_line(base);   // the raw-dt store must leave the inline fast path to reach the observer
+            s_coh_armed = 1;
+            if (sim_on) g_ppu_store_observer = {base, 0x74, observe_all};
+            else        g_ppu_store_observer = {base, 4, observe_cap};   /* observe_cap assumes cap_on */
+        }
         std::fprintf(stderr, "[FPSCAP] v148 frame cap %.1f fps (INFAMOUS_FPS_CAP; paced at the per-frame clock update)\n", cap_fps);
     }
     if (!sim_on) return;

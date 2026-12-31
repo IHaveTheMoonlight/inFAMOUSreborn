@@ -892,6 +892,11 @@ static STUBS_NOINLINE void anim_lod_note_active(ppu_context* ctx)
     }
     s_al_kick[szc >= 0x100u ? 15 : (szc >> 4) & 15]++;
 }
+static STUBS_NOINLINE void anim_lod_note_slow(ppu_context* ctx)
+{
+    if (!al_enabled()) return;
+    anim_lod_note_active(ctx);
+}
 extern "C" void infamous_anim_lod_note(ppu_context* ctx)
 {
     /* The shipping launcher disables animation LOD. Keep its experimental
@@ -899,8 +904,8 @@ extern "C" void infamous_anim_lod_note(ppu_context* ctx)
      * besides hashing every animation job, it periodically scans several KB
      * of guest memory per object to identify the player. The live ABX bit can
      * still enable the experiment without restarting. */
-    if (STUBS_LIKELY(!al_enabled())) return;
-    anim_lod_note_active(ctx);
+    if (STUBS_LIKELY(s_al_env == 0 && (g_abx & 0x800000) == 0)) return;
+    anim_lod_note_slow(ctx);
 }
 /* trainer.cpp: the Player Model stand-in's animation job is replaced by Cole's bones (1 = skip, report done) */
 extern "C" uint32_t g_trainer_anim_ea;   /* 0 when no stand-in is live */

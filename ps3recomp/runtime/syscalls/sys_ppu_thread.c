@@ -312,26 +312,32 @@ static void thread_finish_locked(ppu_thread_info* info)
     if (st != PPU_THREAD_STATE_RUNNING && st != PPU_THREAD_STATE_DETACHED)
         return;
 
-    const uint64_t waiter_bit = 1ull << thread_index(info);
     const int detached = (st == PPU_THREAD_STATE_DETACHED);
     THR_STORE_REL32(&info->state,
                     detached ? PPU_THREAD_STATE_FREE : PPU_THREAD_STATE_FINISHED);
-    const int has_joiner = (s_join_waiters & waiter_bit) != 0;
 #ifndef _WIN32
     THR_STORE_REL32(&info->finished, 1);
-    if (has_joiner) {
-        pthread_mutex_lock(&info->finish_mutex);
-        pthread_cond_signal(&info->finish_cond);
-        pthread_mutex_unlock(&info->finish_mutex);
-    }
-#else
-    if (has_joiner)
-        SetEvent(info->finish_event);
 #endif
-    /* A detached thread self-cleans and cannot be joined; clear any stale
-     * waiter bit (a detach racing an in-flight joiner is still woken above). */
-    if (detached)
-        s_join_waiters &= ~waiter_bit;
+    /* No bit set unless a joiner is waiting, so skip the index multiply and
+     * finish-mutex/cond work on the common unjoined path. */
+    if (THR_UNLIKELY(s_join_waiters != 0)) {
+        const uint64_t waiter_bit = 1ull << thread_index(info);
+        const int has_joiner = (s_join_waiters & waiter_bit) != 0;
+#ifndef _WIN32
+        if (has_joiner) {
+            pthread_mutex_lock(&info->finish_mutex);
+            pthread_cond_signal(&info->finish_cond);
+            pthread_mutex_unlock(&info->finish_mutex);
+        }
+#else
+        if (has_joiner)
+            SetEvent(info->finish_event);
+#endif
+        /* A detached thread self-cleans and cannot be joined; clear any stale
+         * waiter bit (a detach racing an in-flight joiner is still woken above). */
+        if (detached)
+            s_join_waiters &= ~waiter_bit;
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -630,6 +636,27 @@ static THR_NOINLINE void thr_trace_join(uint64_t tid)
     }
 }
 
+/* Cold create diagnostics / NOHDLR suppression. Reads the already-published
+ * descriptor so create() does not keep entry/arg/stack/priority live across
+ * the host-thread setup, and returns nonzero when the thread must not spawn. */
+static THR_NOINLINE int thr_create_diag(ppu_thread_info* t, uint64_t thread_id)
+{
+    const uint64_t entry = t->entry_addr;
+    const uint64_t arg = t->ctx.gpr[3];
+    if (THR_UNLIKELY(thr_log_verbose()))
+        thr_trace_create(thread_id, t->name, entry, arg,
+                         t->stack_size, t->priority);
+    { uint32_t a = (uint32_t)arg;
+      if (a && a < 0x50000000u && thr_env_flag(&s_env_threadarg, "PPU_THREADARG"))
+          thr_trace_threadarg(a); }
+    if (thr_env_flag(&s_env_nohdlr, "YDKJ_NOHDLR") &&
+        entry >= 0x30000000 && entry < 0x30040000) {
+        thr_trace_suppressed(entry);
+        return 1;
+    }
+    return 0;
+}
+
 int64_t sys_ppu_thread_create(ppu_context* ctx)
 {
     uint32_t tid_out_addr = LV2_ARG_PTR(ctx, 0);
@@ -662,8 +689,9 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
 
-    /* Set up the PPU context for the new thread */
-    ppu_context_init(&t->ctx);
+    /* Set up the PPU context for the new thread. thread_clear_fields() just
+     * zeroed the whole descriptor (ppu_context_init() is only a memset), so
+     * avoid a redundant ~1.1 KB clear here. */
     t->ctx.cia = entry;
     t->ctx.gpr[3] = arg;
     ppu_set_stack(&t->ctx, (uint64_t)stack_addr, (uint64_t)stack_size);
@@ -709,23 +737,10 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
         memcpy(vm_to_host(tid_out_addr), &be_id, sizeof(be_id));
     }
 
-    if (THR_UNLIKELY(thr_log_verbose()))
-        thr_trace_create(thread_id, t->name, entry, arg, stack_size, priority);
-
-    /* YDKJ: dump the worker arg-object: func_000750A8 (thread body) does
-     * this=[arg+0x8], vtable=[arg+0xC], method=[vtable+0]. If this(+0x8) is null
-     * the worker dispatches its job on a null object -> construction never runs. */
-    { uint32_t a = (uint32_t)arg;
-      if (a && a < 0x50000000u && thr_env_flag(&s_env_threadarg, "PPU_THREADARG"))
-          thr_trace_threadarg(a); }
-
-    /* Diagnostic (YDKJ_NOHDLR): suppress libsre's SPURS handler threads (entry in
-     * the libsre image range) -- they assert that the SPU side isn't operational
-     * and crash. Skipping them lets the main thread (already past
-     * cellSpursInitialize) keep running, to see how far it gets. The thread is
-     * "created" (tid returned) but never spawned. */
-    if (thr_env_flag(&s_env_nohdlr, "YDKJ_NOHDLR") && entry >= 0x30000000 && entry < 0x30040000) {
-        thr_trace_suppressed(entry);
+    /* Verbose trace, YDKJ threadarg dump and NOHDLR suppression live in a
+     * cold helper; a nonzero result means the thread is "created" (tid
+     * returned) but never spawned. */
+    if (THR_UNLIKELY(thr_create_diag(t, thread_id))) {
         table_unlock();
         return CELL_OK;
     }
@@ -868,12 +883,11 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
      * thread_finish_locked knows to signal (otherwise it only publishes
      * `finished`), and finish cannot race the waiter check. */
     const int already_finished = (t->state == PPU_THREAD_STATE_FINISHED);
-    const uint64_t waiter_bit = 1ull << thread_index(t);
     int need_wait = 0;
 #ifdef _WIN32
     if (!already_finished) {
         need_wait = 1;
-        s_join_waiters |= waiter_bit;
+        s_join_waiters |= 1ull << thread_index(t);
         table_unlock();
         WaitForSingleObject(t->finish_event, INFINITE);
         table_lock();
@@ -882,7 +896,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
     if (THR_LIKELY(!already_finished)) {
         if (!THR_LOAD_ACQ32(&t->finished)) {
             need_wait = 1;
-            s_join_waiters |= waiter_bit;
+            s_join_waiters |= 1ull << thread_index(t);
         }
     }
     table_unlock();
@@ -910,7 +924,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
 #ifdef _WIN32
     /* Either the already-finished path kept the initial table lock or the
      * waiting path reacquired it above. */
-    if (need_wait) s_join_waiters &= ~waiter_bit;
+    if (need_wait) s_join_waiters &= ~(1ull << thread_index(t));
     CloseHandle(t->host_thread);
     CloseHandle(t->finish_event);
     t->host_thread = NULL;
@@ -934,7 +948,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
      * FINISHED rather than FREE until the line below. */
     pthread_join(t->host_thread, NULL);
     table_lock();
-    if (need_wait) s_join_waiters &= ~waiter_bit;
+    if (need_wait) s_join_waiters &= ~(1ull << thread_index(t));
     pthread_mutex_destroy(&t->finish_mutex);
     pthread_cond_destroy(&t->finish_cond);
 #endif
@@ -1427,12 +1441,21 @@ static inline void thr_yield_now(void)
 #endif
 }
 
+/* Cold yield path: resolve/emit PS1 diagnostics then perform the same yield.
+ * Kept out of line so the common yield stays a leaf with no stack frame. */
+static THR_NOINLINE int64_t ppu_yield_diag_and_yield(ppu_context* ctx)
+{
+    ppu_yield_diag_check(ctx);
+    thr_yield_now();
+    return CELL_OK;
+}
+
 int64_t sys_ppu_thread_yield(ppu_context* ctx)
 {
     /* One relaxed load on the common path; env resolution and the PS1
-     * instrumentation are both out of line. */
+     * instrumentation are both out of line on the cold branch. */
     if (THR_UNLIKELY(THR_LOAD_RLX32(&s_yield_diag) != 0))
-        ppu_yield_diag_check(ctx);
+        return ppu_yield_diag_and_yield(ctx);
     thr_yield_now();
     return CELL_OK;
 }

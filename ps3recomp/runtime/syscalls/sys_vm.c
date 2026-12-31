@@ -46,7 +46,7 @@
 #endif
 
 /* Cached mirror of ps3_log_verbose() (one-time env resolution, TSan-clean). */
-static int s_vm_verbose = -1;
+static VM_ALIGN64 int s_vm_verbose = -1;
 static VM_NOINLINE int vm_log_verbose_slow(void)
 {
     const char* e = getenv("PS3_VERBOSE");
@@ -79,17 +79,21 @@ static VM_NOINLINE void vm_trace_unmap(uint32_t addr)
  * -----------------------------------------------------------------------*/
 VM_ALIGN64 sys_vm_map_info g_sys_vm_maps[SYS_VM_MAX];
 
-/* Bump pointer inside the sys_vm window (mappings are never reused) */
-static VM_ALIGN64 uint32_t s_vm_bump_ptr = SYS_VM_REGION_BASE;
-static int s_vm_active_count = 0;
+/* Mutable VM bookkeeping grouped on one aligned line, isolated from the
+ * direct-bucket table and the lock. */
+typedef struct vm_state {
+    uint32_t bump_ptr;   /* next free byte in the sys_vm window */
+    int active_count;
+    int slot_hint;
+} vm_state;
+static VM_ALIGN64 vm_state s_vm_state = { SYS_VM_REGION_BASE, 0, 0 };
 
 /* Direct bucket -> slot+1 lookup. Every mapping base is 32 MB aligned (the
  * bump pointer starts aligned and advances by validated vsize multiples), so
- * an exact-base query lands in one bucket. Own cache line away from the
- * bump pointer. */
+ * an exact-base query lands in one bucket. Own cache line, away from the
+ * mutable state above and the lock below. */
 #define SYS_VM_BUCKETS ((SYS_VM_REGION_END - SYS_VM_REGION_BASE) / SYS_VM_VSIZE_ALIGN)
 static VM_ALIGN64 uint8_t s_vm_lookup[SYS_VM_BUCKETS];
-static int s_vm_slot_hint = 0;
 
 #ifdef _WIN32
 static VM_ALIGN64 SRWLOCK s_vm_lock = SRWLOCK_INIT;
@@ -124,12 +128,23 @@ static inline int vm_map_matches_locked(int slot, uint32_t addr)
 #endif
 }
 
+/* Fallback keeps directly-populated table entries visible. Outlined so the
+ * hot direct-bucket path does not inline an unrolled 8-slot scan. */
+static VM_NOINLINE int vm_scan_map_slot_locked(uint32_t addr)
+{
+    for (int i = 0; i < SYS_VM_MAX; i++) {
+        if (g_sys_vm_maps[i].active == 1 && g_sys_vm_maps[i].addr == addr)
+            return i;
+    }
+    return -1;
+}
+
 /* Returns the map slot index, or -1. If the direct bucket answered the query,
  * *out_bucket receives its index; otherwise it is set to UINT32_MAX. */
 static inline int find_map_slot_locked(uint32_t addr, uint32_t* out_bucket)
 {
     *out_bucket = UINT32_MAX;
-    if (VM_UNLIKELY(s_vm_active_count == 0)) return -1;
+    if (VM_UNLIKELY(s_vm_state.active_count == 0)) return -1;
     uint32_t off = addr - SYS_VM_REGION_BASE;
     if (VM_LIKELY((off & (SYS_VM_VSIZE_ALIGN - 1u)) == 0)) {
         uint32_t b = off / SYS_VM_VSIZE_ALIGN;
@@ -144,12 +159,7 @@ static inline int find_map_slot_locked(uint32_t addr, uint32_t* out_bucket)
             }
         }
     }
-    /* Fallback keeps directly-populated table entries visible. */
-    for (int i = 0; i < SYS_VM_MAX; i++) {
-        if (g_sys_vm_maps[i].active == 1 && g_sys_vm_maps[i].addr == addr)
-            return i;
-    }
-    return -1;
+    return vm_scan_map_slot_locked(addr);
 }
 
 static inline sys_vm_map_info* find_map_locked(uint32_t addr)
@@ -179,13 +189,13 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
 
     vm_lock();
 
-    if (VM_UNLIKELY(vsize > (SYS_VM_REGION_END - s_vm_bump_ptr))) {
+    if (VM_UNLIKELY(vsize > (SYS_VM_REGION_END - s_vm_state.bump_ptr))) {
         vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
 
     int slot = -1;
-    int start = s_vm_slot_hint;
+    int start = s_vm_state.slot_hint;
     for (int n = 0; n < SYS_VM_MAX; n++) {
         int i = (start + n) & (SYS_VM_MAX - 1);
         if (!g_sys_vm_maps[i].active) { slot = i; break; }
@@ -194,10 +204,10 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
         vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
-    s_vm_slot_hint = (slot + 1) & (SYS_VM_MAX - 1);
+    s_vm_state.slot_hint = (slot + 1) & (SYS_VM_MAX - 1);
 
-    uint32_t base = s_vm_bump_ptr;
-    s_vm_bump_ptr += vsize;
+    uint32_t base = s_vm_state.bump_ptr;
+    s_vm_state.bump_ptr += vsize;
     sys_vm_map_info* m = &g_sys_vm_maps[slot];
     m->addr   = base;
     m->vsize  = vsize;
@@ -213,8 +223,8 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
         if (m->active == 2)
             m->active = 0;
         /* Shrink the bump cursor only if no later mapping raced past us. */
-        if (s_vm_bump_ptr == base + vsize)
-            s_vm_bump_ptr = base;
+        if (s_vm_state.bump_ptr == base + vsize)
+            s_vm_state.bump_ptr = base;
         vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
@@ -223,7 +233,7 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
     vm_lock();
     m->active = 1;   /* publish: fields are already populated */
     s_vm_lookup[(base - SYS_VM_REGION_BASE) / SYS_VM_VSIZE_ALIGN] = (uint8_t)(slot + 1);
-    s_vm_active_count++;
+    s_vm_state.active_count++;
     vm_unlock();
 
     if (addr_out != 0)
@@ -260,8 +270,8 @@ int64_t sys_vm_unmap(ppu_context* ctx)
     if (bucket != UINT32_MAX)
         s_vm_lookup[bucket] = 0;
     m->active = 0;
-    s_vm_active_count--;
-    s_vm_slot_hint = slot;
+    s_vm_state.active_count--;
+    s_vm_state.slot_hint = slot;
     vm_unlock();
 
     if (VM_UNLIKELY(vm_log_verbose()))
@@ -335,9 +345,9 @@ void sys_vm_init(lv2_syscall_table* tbl)
     vm_lock();
     memset(g_sys_vm_maps, 0, sizeof(g_sys_vm_maps));
     memset(s_vm_lookup, 0, sizeof(s_vm_lookup));
-    s_vm_bump_ptr = SYS_VM_REGION_BASE;
-    s_vm_active_count = 0;
-    s_vm_slot_hint = 0;
+    s_vm_state.bump_ptr = SYS_VM_REGION_BASE;
+    s_vm_state.active_count = 0;
+    s_vm_state.slot_hint = 0;
     vm_unlock();
 
     lv2_syscall_register(tbl, SYS_VM_MEMORY_MAP,           sys_vm_memory_map);

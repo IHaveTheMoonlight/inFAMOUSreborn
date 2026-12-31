@@ -12,6 +12,7 @@
 #  include <intrin.h>
 #  define MEM_ALIGN64 __declspec(align(64))
 #  define MEM_NOINLINE __declspec(noinline)
+#  define MEM_ALWAYS_INLINE __forceinline
 #  define MEM_LIKELY(x)   (x)
 #  define MEM_UNLIKELY(x) (x)
 #  define MEM_LOAD_RLX32(p)      (*(const volatile int32_t*)(p))
@@ -44,6 +45,7 @@ static __forceinline void mem_store_rel_u64(volatile uint64_t* p, uint64_t v) {
 #else
 #  define MEM_ALIGN64 __attribute__((aligned(64)))
 #  define MEM_NOINLINE __attribute__((noinline))
+#  define MEM_ALWAYS_INLINE inline __attribute__((always_inline))
 #  define MEM_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define MEM_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define MEM_LOAD_RLX32(p)       __atomic_load_n((p), __ATOMIC_RELAXED)
@@ -64,7 +66,7 @@ static __forceinline void mem_store_rel_u64(volatile uint64_t* p, uint64_t v) {
 #endif
 
 /* Cached mirror of ps3_log_verbose() (one-time env resolution, TSan-clean). */
-static int s_mem_verbose = -1;
+static MEM_ALIGN64 int s_mem_verbose = -1;
 static MEM_NOINLINE int mem_log_verbose_slow(void)
 {
     const char* e = getenv("PS3_VERBOSE");
@@ -140,9 +142,15 @@ typedef struct mem_hash_entry {
     uint32_t slot_plus1;  /* 0 = empty, else 1..MAX */
 } mem_hash_entry;
 static MEM_ALIGN64 mem_hash_entry s_alloc_hash[MEM_HASH_SIZE];
-static int s_alloc_hwm = 0;
-static int s_alloc_hint = 0;
-static int s_last_alloc_slot = -1;
+
+/* Slot-search cursors share one aligned line, isolated from the lock-free MRU
+ * snapshot and page map that readers load without bump_lock. */
+typedef struct mem_alloc_cursor {
+    int hwm;
+    int hint;
+    int last_slot;
+} mem_alloc_cursor;
+static MEM_ALIGN64 mem_alloc_cursor s_alloc_cursor = { 0, 0, -1 };
 
 /* Single 64-bit snapshot of the MRU allocation so the common get_page_attribute
  * query (page size of the last-used allocation) is answered without taking
@@ -224,9 +232,9 @@ static inline int mem_page_map_lookup(uint32_t addr, uint32_t* page_size)
     return 1;
 }
 
-static void mem_set_mru_locked(int slot)
+static MEM_ALWAYS_INLINE void mem_set_mru_locked(int slot)
 {
-    s_last_alloc_slot = slot;
+    s_alloc_cursor.last_slot = slot;
     if (slot >= 0 && slot < SYS_MEMORY_ALLOC_MAX) {
         const sys_mem_alloc_info* m = &g_sys_mem_allocs[slot];
         mem_mru_publish(m->addr, m->size, m->page_size);
@@ -329,6 +337,38 @@ static void bump_lock(void)   { pthread_mutex_lock(&s_bump_mtx); }
 static void bump_unlock(void) { pthread_mutex_unlock(&s_bump_mtx); }
 #endif
 
+/* Cold rollback for a failed vm_commit() on a freshly-inserted allocation.
+ * Outlined so the allocate hot path carries no rollback bookkeeping. */
+static MEM_NOINLINE void mem_alloc_commit_failed(uint32_t alloc_addr,
+                                                 uint32_t size, int slot)
+{
+    bump_lock();
+    mem_hash_remove(alloc_addr, slot);
+    if (s_alloc_cursor.last_slot == slot) mem_set_mru_locked(-1);
+    mem_page_map_clear_locked(alloc_addr, size);
+    MEM_FSUB_RLX_U32(&s_total_allocated, size);
+    g_sys_mem_allocs[slot].active = 0;
+    bump_unlock();
+}
+
+/* Fallback scan for a record inserted directly into g_sys_mem_allocs
+ * (bypassing the hash). Only reached when the hash probe misses, so keep it
+ * out of the free() fast frame. */
+static MEM_NOINLINE int mem_free_direct_scan_locked(uint32_t addr)
+{
+    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
+        if (g_sys_mem_allocs[i].active && g_sys_mem_allocs[i].addr == addr) {
+            if (s_alloc_cursor.last_slot == i) mem_set_mru_locked(-1);
+            mem_page_map_clear_locked(g_sys_mem_allocs[i].addr,
+                                      g_sys_mem_allocs[i].size);
+            MEM_FSUB_RLX_U32(&s_total_allocated, g_sys_mem_allocs[i].size);
+            g_sys_mem_allocs[i].active = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static inline void write_be32(uint32_t addr, uint32_t val)
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
@@ -379,8 +419,7 @@ int64_t sys_memory_allocate(ppu_context* ctx)
     uint32_t flags     = LV2_ARG_U32(ctx, 1);
     uint32_t addr_out  = LV2_ARG_PTR(ctx, 2);
 
-    const int verbose = MEM_UNLIKELY(mem_log_verbose());
-    if (verbose)
+    if (MEM_UNLIKELY(mem_log_verbose()))
         mem_trace_alloc(size, flags);
 
     /* Determine alignment based on page size flags */
@@ -413,7 +452,7 @@ int64_t sys_memory_allocate(ppu_context* ctx)
 
     /* Find a free allocation slot starting from hint cursor */
     int slot = -1;
-    int start = s_alloc_hint;
+    int start = s_alloc_cursor.hint;
     for (int n = 0; n < SYS_MEMORY_ALLOC_MAX; n++) {
         int i = (start + n) & (SYS_MEMORY_ALLOC_MAX - 1);
         if (!g_sys_mem_allocs[i].active) { slot = i; break; }
@@ -422,8 +461,8 @@ int64_t sys_memory_allocate(ppu_context* ctx)
         bump_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
-    s_alloc_hint = (slot + 1) & (SYS_MEMORY_ALLOC_MAX - 1);
-    if (slot + 1 > s_alloc_hwm) s_alloc_hwm = slot + 1;
+    s_alloc_cursor.hint = (slot + 1) & (SYS_MEMORY_ALLOC_MAX - 1);
+    if (slot + 1 > s_alloc_cursor.hwm) s_alloc_cursor.hwm = slot + 1;
 
     uint32_t alloc_addr = g_sys_mem_bump_ptr;
     g_sys_mem_bump_ptr += size;
@@ -443,18 +482,12 @@ int64_t sys_memory_allocate(ppu_context* ctx)
 
     /* Commit the pages (window is outside the pre-committed main region);
      * fresh commits are already zeroed by the OS */
-    if (vm_commit(alloc_addr, size) != CELL_OK) {
-        bump_lock();
-        mem_hash_remove(alloc_addr, slot);
-        if (s_last_alloc_slot == slot) mem_set_mru_locked(-1);
-        mem_page_map_clear_locked(alloc_addr, size);
-        MEM_FSUB_RLX_U32(&s_total_allocated, size);
-        a->active = 0;
-        bump_unlock();
+    if (MEM_UNLIKELY(vm_commit(alloc_addr, size) != CELL_OK)) {
+        mem_alloc_commit_failed(alloc_addr, size, slot);
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
 
-    if (verbose)
+    if (MEM_UNLIKELY(mem_log_verbose()))
         mem_trace_alloc_done(alloc_addr);
 
     if (addr_out != 0) {
@@ -480,7 +513,7 @@ int64_t sys_memory_free(ppu_context* ctx)
         sys_mem_alloc_info* m = &g_sys_mem_allocs[slot];
         if (m->active && m->addr == addr) {
             mem_hash_erase_pos(hash_pos);
-            if (s_last_alloc_slot == slot) mem_set_mru_locked(-1);
+            if (s_alloc_cursor.last_slot == slot) mem_set_mru_locked(-1);
             mem_page_map_clear_locked(m->addr, m->size);
             MEM_FSUB_RLX_U32(&s_total_allocated, m->size);
             m->active = 0;
@@ -489,15 +522,9 @@ int64_t sys_memory_free(ppu_context* ctx)
         }
     }
     /* Fallback scan in case an allocation was inserted directly into g_sys_mem_allocs */
-    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
-        if (g_sys_mem_allocs[i].active && g_sys_mem_allocs[i].addr == addr) {
-            if (s_last_alloc_slot == i) mem_set_mru_locked(-1);
-            mem_page_map_clear_locked(g_sys_mem_allocs[i].addr, g_sys_mem_allocs[i].size);
-            MEM_FSUB_RLX_U32(&s_total_allocated, g_sys_mem_allocs[i].size);
-            g_sys_mem_allocs[i].active = 0;
-            bump_unlock();
-            return CELL_OK;
-        }
+    if (mem_free_direct_scan_locked(addr)) {
+        bump_unlock();
+        return CELL_OK;
     }
     bump_unlock();
 
@@ -509,12 +536,8 @@ int64_t sys_memory_free(ppu_context* ctx)
  *
  * r3 = pointer to output struct: { u32 total, u32 available }
  * -----------------------------------------------------------------------*/
-int64_t sys_memory_get_user_memory_size(ppu_context* ctx)
+static inline void mem_write_user_size(uint32_t out_addr)
 {
-    uint32_t out_addr = LV2_ARG_PTR(ctx, 0);
-
-    if (MEM_UNLIKELY(mem_log_verbose()))
-        mem_trace_user_size();
     if (out_addr != 0) {
         /* Lock-free relaxed read: s_total_allocated is maintained atomically
          * under bump_lock, so this hot query never contends on the mutex. */
@@ -523,7 +546,25 @@ int64_t sys_memory_get_user_memory_size(ppu_context* ctx)
         uint32_t avail = total - used;
         write_be32x2(out_addr, total, avail);
     }
+}
 
+/* Cold path for the first call (cache == -1) and PS3_VERBOSE runs. Kept out
+ * of line so the steady-state query is a leaf function with no stack frame. */
+static MEM_NOINLINE int64_t mem_user_size_verbose(uint32_t out_addr)
+{
+    if (mem_log_verbose())
+        mem_trace_user_size();
+    mem_write_user_size(out_addr);
+    return CELL_OK;
+}
+
+int64_t sys_memory_get_user_memory_size(ppu_context* ctx)
+{
+    uint32_t out_addr = LV2_ARG_PTR(ctx, 0);
+
+    if (MEM_UNLIKELY(MEM_LOAD_RLX32(&s_mem_verbose) != 0))
+        return mem_user_size_verbose(out_addr);
+    mem_write_user_size(out_addr);
     return CELL_OK;
 }
 
@@ -543,61 +584,73 @@ int64_t sys_memory_get_user_memory_size(ppu_context* ctx)
  * construct a sub-object when page_size == 0x100000; the stub made it take the
  * failure path, leaving that sub-object NULL -> later null-deref crash.
  * -----------------------------------------------------------------------*/
-int64_t sys_memory_get_page_attribute(ppu_context* ctx)
+/* Slow resolver for addresses not covered by the lock-free MRU/page-map
+ * mirrors (directly-populated records, older allocations, or concurrent churn).
+ * Kept noinline and reached only from the cold branch so the common query path
+ * stays a leaf function. */
+static MEM_NOINLINE int64_t mem_page_attribute_slow(uint32_t addr, uint32_t attr_out)
 {
-    uint32_t addr     = LV2_ARG_U32(ctx, 0);
-    uint32_t attr_out = LV2_ARG_PTR(ctx, 1);
-
-    /* Report the page size of the allocation containing addr.
-     * Fast path: MRU snapshot -> direct page map -> locked hash at exact addr /
-     * 1MB base / 64KB base -> bounded scan up to s_alloc_hwm (falling back to
-     * the full table only when empty). */
     uint32_t page_size = 0x10000;  /* default 64K */
-    if (!mem_mru_lookup(addr, &page_size) &&
-        !mem_page_map_lookup(addr, &page_size)) {
-        bump_lock();
-        int hit = 0;
-        if (s_last_alloc_slot >= 0) {
-            const sys_mem_alloc_info* m = &g_sys_mem_allocs[s_last_alloc_slot];
+    bump_lock();
+    int hit = 0;
+    if (s_alloc_cursor.last_slot >= 0) {
+        const sys_mem_alloc_info* m = &g_sys_mem_allocs[s_alloc_cursor.last_slot];
+        if (m->active && addr >= m->addr && addr < m->addr + m->size) {
+            page_size = m->page_size ? m->page_size : 0x10000;
+            hit = 1;
+        }
+    }
+    if (!hit) {
+        uint32_t a1 = addr & ~0xFFFFFu;
+        uint32_t a2 = addr & ~0xFFFFu;
+        int s = mem_hash_find(addr);
+        if (s < 0 && a1 != addr) s = mem_hash_find(a1);
+        if (s < 0 && a2 != addr && a2 != a1) s = mem_hash_find(a2);
+        if (s >= 0) {
+            const sys_mem_alloc_info* m = &g_sys_mem_allocs[s];
             if (m->active && addr >= m->addr && addr < m->addr + m->size) {
                 page_size = m->page_size ? m->page_size : 0x10000;
+                mem_set_mru_locked(s);
                 hit = 1;
             }
         }
-        if (!hit) {
-            uint32_t a1 = addr & ~0xFFFFFu;
-            uint32_t a2 = addr & ~0xFFFFu;
-            int s = mem_hash_find(addr);
-            if (s < 0 && a1 != addr) s = mem_hash_find(a1);
-            if (s < 0 && a2 != addr && a2 != a1) s = mem_hash_find(a2);
-            if (s >= 0) {
-                const sys_mem_alloc_info* m = &g_sys_mem_allocs[s];
-                if (m->active && addr >= m->addr && addr < m->addr + m->size) {
-                    page_size = m->page_size ? m->page_size : 0x10000;
-                    mem_set_mru_locked(s);
-                    hit = 1;
-                }
-            }
-        }
-        if (!hit) {
-            int limit = (s_alloc_hwm > 0) ? s_alloc_hwm : SYS_MEMORY_ALLOC_MAX;
-            for (int i = 0; i < limit; i++) {
-                const sys_mem_alloc_info* m = &g_sys_mem_allocs[i];
-                if (m->active && addr >= m->addr && addr < m->addr + m->size) {
-                    page_size = m->page_size ? m->page_size : 0x10000;
-                    mem_set_mru_locked(i);
-                    break;
-                }
-            }
-        }
-        bump_unlock();
     }
+    if (!hit) {
+        int limit = (s_alloc_cursor.hwm > 0) ? s_alloc_cursor.hwm : SYS_MEMORY_ALLOC_MAX;
+        for (int i = 0; i < limit; i++) {
+            const sys_mem_alloc_info* m = &g_sys_mem_allocs[i];
+            if (m->active && addr >= m->addr && addr < m->addr + m->size) {
+                page_size = m->page_size ? m->page_size : 0x10000;
+                mem_set_mru_locked(i);
+                break;
+            }
+        }
+    }
+    bump_unlock();
 
     if (attr_out != 0) {
         /* layout: attribute (u64), access_right (u64), page_size (u32), pad (u32) */
         mem_write_page_attr(attr_out, page_size);
     }
     return CELL_OK;
+}
+
+/* Report the page size of the allocation containing addr.
+ * Fast path: MRU snapshot -> direct page map; both are lock-free and keep this
+ * function a leaf. The locked hash/hwm fallback is out of line. */
+int64_t sys_memory_get_page_attribute(ppu_context* ctx)
+{
+    uint32_t addr     = LV2_ARG_U32(ctx, 0);
+    uint32_t attr_out = LV2_ARG_PTR(ctx, 1);
+    uint32_t page_size = 0x10000;
+
+    if (MEM_LIKELY(mem_mru_lookup(addr, &page_size) ||
+                   mem_page_map_lookup(addr, &page_size))) {
+        if (attr_out != 0)
+            mem_write_page_attr(attr_out, page_size);
+        return CELL_OK;
+    }
+    return mem_page_attribute_slow(addr, attr_out);
 }
 
 /* ---------------------------------------------------------------------------
@@ -881,9 +934,9 @@ void sys_memory_init(lv2_syscall_table* tbl)
     memset(s_page_map,           0, sizeof(s_page_map));
     g_sys_mem_bump_ptr = 0;
     MEM_STORE_RLX_U32(&s_total_allocated, 0);
-    s_alloc_hwm        = 0;
-    s_alloc_hint       = 0;
-    s_last_alloc_slot  = -1;
+    s_alloc_cursor.hwm        = 0;
+    s_alloc_cursor.hint       = 0;
+    s_alloc_cursor.last_slot  = -1;
     memset(&s_mru_snap, 0, sizeof(s_mru_snap));
 
     lv2_syscall_register(tbl, SYS_MEMORY_ALLOCATE,             sys_memory_allocate);

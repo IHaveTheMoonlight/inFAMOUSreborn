@@ -54,6 +54,12 @@
  *   constant struct behind an opaque pointer so BSP probes and op11 use direct
  *   memory operands instead of rematerializing movd+vpbroadcastd per call.
  *
+ * Pass-6 tuning (bit-exact):
+ *   Extend the GCC packed-constant path to op11 transforms, op12/13 float3
+ *   loads and e3_load_cache, and replace the struct-field memcpy in op11 with
+ *   an explicit raw 32-bit load so GCC no longer emits a __memcpy_chk call and
+ *   spills all live matrix XMM registers around it.
+ *
  * Preserves the exact 1-slot double-buffer prefetch visitation order and exact SPU
  * floating-point / rounding semantics (bit-exact under FZ+DAZ+RTZ, RN, RU, and RD).
  */
@@ -173,6 +179,12 @@ static inline __attribute__((always_inline)) uint32_t e3_rd32(const uint8_t* p, 
     return __builtin_bswap32(v);
 }
 
+static inline __attribute__((always_inline)) uint32_t e3_rd32_raw(const uint8_t* p, uint32_t off) {
+    uint32_t v;
+    memcpy(&v, p + off, 4);
+    return v;
+}
+
 static inline __attribute__((always_inline)) float e3_rdf32(const uint8_t* p, uint32_t off) {
     uint32_t u = e3_rd32(p, off);
     float f;
@@ -284,9 +296,10 @@ static __attribute__((noinline)) void e3_load_cache(
     __m128 p[4];
     uint32_t plane_qw[6];
     uint32_t node = bsp_root;
+    const e3_consts* e3k = e3_kp();
     for (int i = 0; i < 4; i++) {
         plane_qw[i] = node & (SPU_LS_MASK & ~0xFu);
-        p[i] = spu__xfq(spu_nk_ld_f4(ls, node));
+        p[i] = e3_xfq_k(spu_nk_ld_f4(ls, node), e3k);
         const uint32_t step = spu_nk_rd32_be(ls, node + 0x14u);
         node += (step << 5);
     }
@@ -299,7 +312,7 @@ static __attribute__((noinline)) void e3_load_cache(
     wc->bsp_aligned = ((node & 15u) == 0u) ? 1u : 0u;
     plane_qw[4] = node & (SPU_LS_MASK & ~0xFu);
     plane_qw[5] = (node + 16u) & (SPU_LS_MASK & ~0xFu);
-    wc->bsp_p0 = spu__xfq(spu_nk_ld_f4(ls, node));
+    wc->bsp_p0 = e3_xfq_k(spu_nk_ld_f4(ls, node), e3k);
     if (wc->bsp_aligned) {
         uint64_t np;
         memcpy(&np, ls + plane_qw[5], 8);
@@ -626,10 +639,12 @@ static inline __attribute__((always_inline)) __m128 e3_ld_i16x3_x4(const uint8_t
 }
 
 /* Vectorized BE float3 at cur+8..cur+19 (strictly within [cur+4, cur+20) for op 12/13/14) */
-static inline __attribute__((always_inline)) __m128 e3_ld_f3_xfq(const uint8_t* cur) {
+static inline __attribute__((always_inline)) __m128 e3_ld_f3_xfq(
+    const uint8_t* cur, const e3_consts* k)
+{
     const __m128i raw = _mm_loadu_si128((const __m128i*)(cur + 4));
     const __m128i bs = _mm_setr_epi8(7,6,5,4, 11,10,9,8, 15,14,13,12, -1,-1,-1,-1);
-    return spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(raw, bs)));
+    return e3_xfq_k(_mm_castsi128_ps(_mm_shuffle_epi8(raw, bs)), k);
 }
 
 /* Exact inline op 10 (5A58): portal/backface plane test using exact SPU frest/fi/frsqest.
@@ -1062,12 +1077,12 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                 const uint32_t sz32 = e3_rd32(cur, 8);
                 if (__builtin_expect(sz32 != 0u && sp < 512u, 1)) {
                     const __m128i bs = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
-                    const __m128 v0 = spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(
-                        _mm_loadu_si128((const __m128i*)(cur + 24)), bs)));
-                    const __m128 v1 = spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(
-                        _mm_loadu_si128((const __m128i*)(cur + 40)), bs)));
-                    const __m128 v2 = spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(
-                        _mm_loadu_si128((const __m128i*)(cur + 56)), bs)));
+                    const __m128 v0 = e3_xfq_k(_mm_castsi128_ps(_mm_shuffle_epi8(
+                        _mm_loadu_si128((const __m128i*)(cur + 24)), bs)), e3k);
+                    const __m128 v1 = e3_xfq_k(_mm_castsi128_ps(_mm_shuffle_epi8(
+                        _mm_loadu_si128((const __m128i*)(cur + 40)), bs)), e3k);
+                    const __m128 v2 = e3_xfq_k(_mm_castsi128_ps(_mm_shuffle_epi8(
+                        _mm_loadu_si128((const __m128i*)(cur + 56)), bs)), e3k);
 
                     const __m128 c0x = _mm_shuffle_ps(v0, v0, 0x00);
                     const __m128 c0y = _mm_shuffle_ps(v0, v0, 0x55);
@@ -1097,7 +1112,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                     e3_mat_frame* mf = &mat_pool[mid];
                     e3_mat_frame_store(mf, nm0, nm1, nm2, nm3, abs_mask, e3k);
                     mat_w[mid].w1 = e3_rd32(cur, 16);
-                    memcpy(&mat_w[mid].w2_be, cur + 20, 4u);
+                    mat_w[mid].w2_be = e3_rd32_raw(cur, 20);
                     mat_ref[mid] = 1u;
                     stk_ea[sp]  = e3_rd32(cur, 4);
                     stk_sz[sp]  = (uint16_t)sz32;
@@ -1113,7 +1128,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                 const uint16_t sz = e3_rd16(cur, 2);
                 if (sz != 0u) {
                     if (cur_lod > nlod) {
-                        const __m128 p = e3_ld_f3_xfq(cur);
+                        const __m128 p = e3_ld_f3_xfq(cur, e3k);
                         if (e3_lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod)) {
                             E3_PUSH_SAME(e3_rd32(cur, 4), sz, nlod);
                         }
@@ -1139,7 +1154,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
             case 13: { /* 51F0 / 61A8 / 69D4: float3 LOD -> primary(4,2) or alt(20,24) */
                 const uint8_t nlod = cur[1];
                 if (cur_lod > nlod) {
-                    const __m128 p = e3_ld_f3_xfq(cur);
+                    const __m128 p = e3_ld_f3_xfq(cur, e3k);
                     if (e3_lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod)) {
                         const uint16_t sz = e3_rd16(cur, 2);
                         if (sz != 0u) E3_PUSH_SAME(e3_rd32(cur, 4), sz, nlod);

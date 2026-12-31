@@ -6,35 +6,74 @@
 
 #include "cellMic.h"
 #include <stdio.h>
+#include <stdlib.h>   /* getenv */
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define MIC_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define MIC_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#else
+#  define MIC_LOAD_RLX32(p)    (*(const volatile int*)(p))
+#  define MIC_STORE_RLX32(p,v) (*(volatile int*)(p) = (int)(v))
+#endif
 
 /* Internal state */
 
 static int s_initialized = 0;
 
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+static int s_mic_trace = -1;
+static inline int mic_trace_on(void)
+{
+    int v = MIC_LOAD_RLX32(&s_mic_trace);
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        MIC_STORE_RLX32(&s_mic_trace, v);
+    }
+    return v;
+}
+
+/* Cold trace helpers keep formatting/code size out of the hot API frames. */
+static PPU_MEM_NOINLINE void mic_trace_init(void)
+{
+    printf("[cellMic] Init()\n");
+}
+static PPU_MEM_NOINLINE void mic_trace_end(void)
+{
+    printf("[cellMic] End()\n");
+}
+static PPU_MEM_NOINLINE void mic_trace_open(s32 devNum)
+{
+    printf("[cellMic] Open(%d) - no device\n", devNum);
+}
+
 /* API */
 
 s32 cellMicInit(void)
 {
-    printf("[cellMic] Init()\n");
-    if (s_initialized)
+    if (PPU_MEM_UNLIKELY(mic_trace_on()))
+        mic_trace_init();
+    if (PPU_MEM_UNLIKELY(MIC_LOAD_RLX32(&s_initialized)))
         return (s32)CELL_MIC_ERROR_ALREADY_INITIALIZED;
-    s_initialized = 1;
+    MIC_STORE_RLX32(&s_initialized, 1);
     return CELL_OK;
 }
 
 s32 cellMicEnd(void)
 {
-    printf("[cellMic] End()\n");
-    s_initialized = 0;
+    if (PPU_MEM_UNLIKELY(mic_trace_on()))
+        mic_trace_end();
+    MIC_STORE_RLX32(&s_initialized, 0);
     return CELL_OK;
 }
 
 s32 cellMicOpen(s32 devNum, u32 sampleRate)
 {
-    (void)devNum; (void)sampleRate;
-    printf("[cellMic] Open(%d) - no device\n", devNum);
+    (void)sampleRate;
+    if (PPU_MEM_UNLIKELY(mic_trace_on()))
+        mic_trace_open(devNum);
     return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
 }
 
@@ -66,7 +105,7 @@ s32 cellMicRead(s32 devNum, void* data, u32 maxBytes, u32* readBytes)
 s32 cellMicGetDeviceAttr(s32 devNum, CellMicDeviceAttr* attr)
 {
     (void)devNum;
-    if (!attr) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
+    if (PPU_MEM_UNLIKELY(!attr)) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
     return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
 }
 
@@ -85,7 +124,7 @@ s32 cellMicIsOpen(s32 devNum)
 s32 cellMicGetType(s32 devNum, s32* type)
 {
     (void)devNum;
-    if (!type) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
+    if (PPU_MEM_UNLIKELY(!type)) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
     vm_write32((u32)(uintptr_t)type, (u32)CELL_MIC_TYPE_UNKNOWN);
     return CELL_OK;
 }
@@ -93,14 +132,15 @@ s32 cellMicGetType(s32 devNum, s32* type)
 s32 cellMicSetNotifyCallback(CellMicCallback callback, void* arg)
 {
     (void)callback; (void)arg;
-    if (!s_initialized) return (s32)CELL_MIC_ERROR_NOT_INITIALIZED;
+    if (PPU_MEM_UNLIKELY(!MIC_LOAD_RLX32(&s_initialized)))
+        return (s32)CELL_MIC_ERROR_NOT_INITIALIZED;
     return CELL_OK;
 }
 
 s32 cellMicGetSignalState(s32 devNum, s32* signalState)
 {
     (void)devNum;
-    if (!signalState) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
+    if (PPU_MEM_UNLIKELY(!signalState)) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
     vm_write32((u32)(uintptr_t)signalState, 0);
     return CELL_OK;
 }
@@ -114,7 +154,7 @@ s32 cellMicSetSignalAttr(s32 devNum, u32 attr, u32 value)
 s32 cellMicGetDeviceGUID(s32 devNum, u64* guid)
 {
     (void)devNum;
-    if (!guid) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
+    if (PPU_MEM_UNLIKELY(!guid)) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
     vm_write64((u32)(uintptr_t)guid, 0);
     return CELL_OK;
 }

@@ -797,6 +797,162 @@ static void spu_interp_probe_init(void) {
     }
 }
 
+#if SPU__SSE2 && !defined(__AVX2__) && !SPU__NEON && SPU__SIMD
+/* Pass-6: variable per-lane word shift/rotate kernels for the SSE4.1 fast loop.
+ * SSSE3/SSE4.1 has no per-lane variable shifts; the pshufb/multiply emulation in
+ * spu_helpers_vec.h is large and spills in the interpreter handlers. Build the
+ * per-lane 2^k factor with a float exponent (exact for k=0..15 in every MXCSR
+ * mode), then shift via pmullw/pmulhuw. For 32-bit lanes the two halfword
+ * halves are combined with the same factor: low/high halves are shifted
+ * directly and the cross-halfword carry is the high product of the swapped
+ * halves. Bit-identical to spu_helpers.h over all counts. */
+static inline __attribute__((always_inline)) __m128i spu_interp_sel128(__m128i a, __m128i b, __m128i m) {
+    return _mm_or_si128(_mm_and_si128(m, b), _mm_andnot_si128(m, a));
+}
+static inline __attribute__((always_inline)) __m128i spu_interp_pow2_w32(__m128i c) {
+    const __m128i n = _mm_and_si128(c, _mm_set1_epi32(15));
+    const __m128i e = _mm_slli_epi32(_mm_add_epi32(n, _mm_set1_epi32(127)), 23);
+    const __m128i p = _mm_cvttps_epi32(_mm_castsi128_ps(e));
+    return _mm_or_si128(p, _mm_slli_epi32(p, 16));
+}
+static inline __attribute__((always_inline)) __m128i spu_interp_swap16(__m128i x) {
+    return _mm_shufflehi_epi16(_mm_shufflelo_epi16(x, 0xB1), 0xB1);
+}
+static inline __attribute__((always_inline)) __m128i spu_interp_shl32_sse2(__m128i va, __m128i c) {
+    const __m128i p = spu_interp_pow2_w32(c);
+    const __m128i sw = spu_interp_swap16(va);
+    const __m128i small = _mm_or_si128(_mm_mullo_epi16(va, p),
+        _mm_and_si128(_mm_mulhi_epu16(sw, p), _mm_set1_epi32((int)0xFFFF0000u)));
+    const __m128i large = _mm_mullo_epi16(_mm_slli_epi32(va, 16), p);
+    const __m128i sel_l = _mm_cmpgt_epi32(c, _mm_set1_epi32(15));
+    const __m128i zero = _mm_cmpgt_epi32(c, _mm_set1_epi32(31));
+    return _mm_andnot_si128(zero, spu_interp_sel128(small, large, sel_l));
+}
+static inline __attribute__((always_inline)) __m128i spu_interp_shr32_core_sse2(
+        __m128i va, __m128i q, __m128i z0, __m128i sel_l, __m128i zero) {
+    const __m128i lowmask = _mm_set1_epi32(0x0000FFFF);
+    const __m128i sw = spu_interp_swap16(va);
+    __m128i small = _mm_or_si128(_mm_mulhi_epu16(va, q),
+        _mm_and_si128(_mm_mullo_epi16(sw, q), lowmask));
+    small = spu_interp_sel128(small, va, z0);
+    const __m128i ahi = _mm_srli_epi32(va, 16);
+    __m128i large = _mm_mulhi_epu16(ahi, q);
+    large = spu_interp_sel128(large, ahi, z0);
+    return _mm_andnot_si128(zero, spu_interp_sel128(small, large, sel_l));
+}
+static inline __attribute__((always_inline)) __m128i spu_interp_shr32_sse2(__m128i va, __m128i c) {
+    const __m128i zero32 = _mm_setzero_si128();
+    const __m128i q = spu_interp_pow2_w32(_mm_sub_epi32(zero32, c));
+    const __m128i z0 = _mm_cmpeq_epi32(_mm_and_si128(c, _mm_set1_epi32(15)), zero32);
+    const __m128i sel_l = _mm_cmpgt_epi32(c, _mm_set1_epi32(15));
+    const __m128i zero = _mm_cmpgt_epi32(c, _mm_set1_epi32(31));
+    return spu_interp_shr32_core_sse2(va, q, z0, sel_l, zero);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_shl(u128 a_, u128 b_) {
+    __m128i va, vb; memcpy(&va, &a_, 16); memcpy(&vb, &b_, 16);
+    const __m128i out = spu_interp_shl32_sse2(va, _mm_and_si128(vb, _mm_set1_epi32(0x3F)));
+    u128 o; memcpy(&o, &out, 16); return o;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotm(u128 a_, u128 b_) {
+    __m128i va, vb; memcpy(&va, &a_, 16); memcpy(&vb, &b_, 16);
+    const __m128i c = _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), vb), _mm_set1_epi32(0x3F));
+    const __m128i out = spu_interp_shr32_sse2(va, c);
+    u128 o; memcpy(&o, &out, 16); return o;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rotma(u128 a_, u128 b_) {
+    __m128i va, vb; memcpy(&va, &a_, 16); memcpy(&vb, &b_, 16);
+    const __m128i zero32 = _mm_setzero_si128();
+    const __m128i c = _mm_and_si128(_mm_sub_epi32(zero32, vb), _mm_set1_epi32(0x3F));
+    const __m128i q = spu_interp_pow2_w32(_mm_sub_epi32(zero32, c));
+    const __m128i z0 = _mm_cmpeq_epi32(_mm_and_si128(c, _mm_set1_epi32(15)), zero32);
+    const __m128i sel_l = _mm_cmpgt_epi32(c, _mm_set1_epi32(15));
+    const __m128i zero = _mm_cmpgt_epi32(c, _mm_set1_epi32(31));
+    const __m128i lr = spu_interp_shr32_core_sse2(va, q, z0, sel_l, zero);
+    const __m128i ones = spu_interp_shr32_core_sse2(_mm_set1_epi32(-1), q, z0, sel_l, zero);
+    const __m128i sign = _mm_srai_epi32(va, 31);
+    const __m128i out = _mm_or_si128(lr, _mm_andnot_si128(ones, sign));
+    u128 o; memcpy(&o, &out, 16); return o;
+}
+#else
+#define spu_interp_shl(a, b)   spu_shl((a), (b))
+#define spu_interp_rotm(a, b)  spu_rotm((a), (b))
+#define spu_interp_rotma(a, b) spu_rotma((a), (b))
+#endif
+
+#if SPU__SSE2 && !SPU__SIMD && !SPU__NEON && defined(__clang__)
+/* Pass-6: baseline-SSE2 variable halfword shift/rotate kernels for Clang's fast
+ * loop. Clang scalarizes the spu_helpers.h byte/word lane loops with stack
+ * spills; the same exact 2^k multiply decomposition stays in registers. GCC
+ * keeps the compact scalar helpers here (measured faster than the vector form),
+ * while SSSE3+/AVX2/NEON keep their native helpers. */
+static inline __attribute__((always_inline)) __m128i spu_interp_sel128(__m128i a, __m128i b, __m128i m) {
+    return _mm_or_si128(_mm_and_si128(m, b), _mm_andnot_si128(m, a));
+}
+static inline __attribute__((always_inline)) __m128i spu_interp_pow2_h16(__m128i c) {
+    const __m128i z = _mm_setzero_si128();
+    const __m128i n = _mm_and_si128(c, _mm_set1_epi16(0x000F));
+    const __m128i lo = _mm_unpacklo_epi16(n, z);
+    const __m128i hi = _mm_unpackhi_epi16(n, z);
+    const __m128i e0 = _mm_slli_epi32(_mm_add_epi32(lo, _mm_set1_epi32(127)), 23);
+    const __m128i e1 = _mm_slli_epi32(_mm_add_epi32(hi, _mm_set1_epi32(127)), 23);
+    const __m128i p0 = _mm_cvttps_epi32(_mm_castsi128_ps(e0));
+    const __m128i p1 = _mm_cvttps_epi32(_mm_castsi128_ps(e1));
+    __m128i p = _mm_packs_epi32(p0, p1);
+    /* 2^15 saturates to 32767 in signed packing; bump those lanes to 0x8000. */
+    const __m128i fix = _mm_and_si128(_mm_cmpeq_epi16(n, _mm_set1_epi16(15)), _mm_set1_epi16(1));
+    return _mm_add_epi16(p, fix);
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_shlh(u128 a_, u128 b_) {
+    __m128i va, vb; memcpy(&va, &a_, 16); memcpy(&vb, &b_, 16);
+    const __m128i c = _mm_and_si128(vb, _mm_set1_epi16(0x1F));
+    const __m128i p = spu_interp_pow2_h16(c);
+    const __m128i r = _mm_mullo_epi16(va, p);
+    const __m128i z = _mm_srai_epi16(_mm_slli_epi16(c, 11), 15);
+    const __m128i out = _mm_andnot_si128(z, r);
+    u128 o; memcpy(&o, &out, 16); return o;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_roth(u128 a_, u128 b_) {
+    __m128i va, vb; memcpy(&va, &a_, 16); memcpy(&vb, &b_, 16);
+    const __m128i c = _mm_and_si128(vb, _mm_set1_epi16(0x0F));
+    const __m128i p = spu_interp_pow2_h16(c);
+    const __m128i out = _mm_or_si128(_mm_mullo_epi16(va, p), _mm_mulhi_epu16(va, p));
+    u128 o; memcpy(&o, &out, 16); return o;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rothm(u128 a_, u128 b_) {
+    __m128i va, vb; memcpy(&va, &a_, 16); memcpy(&vb, &b_, 16);
+    const __m128i z = _mm_setzero_si128();
+    const __m128i sh = _mm_and_si128(_mm_sub_epi16(z, vb), _mm_set1_epi16(0x1F));
+    const __m128i p = spu_interp_pow2_h16(vb);
+    __m128i r = _mm_mulhi_epu16(va, p);
+    r = spu_interp_sel128(r, va, _mm_cmpeq_epi16(sh, z));
+    const __m128i zhi = _mm_srai_epi16(_mm_slli_epi16(sh, 11), 15);
+    const __m128i out = _mm_andnot_si128(zhi, r);
+    u128 o; memcpy(&o, &out, 16); return o;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_rothma(u128 a_, u128 b_) {
+    __m128i va, vb; memcpy(&va, &a_, 16); memcpy(&vb, &b_, 16);
+    const __m128i z = _mm_setzero_si128();
+    const __m128i sh = _mm_and_si128(_mm_sub_epi16(z, vb), _mm_set1_epi16(0x1F));
+    const __m128i p = spu_interp_pow2_h16(vb);
+    const __m128i z0 = _mm_cmpeq_epi16(sh, z);
+    const __m128i zhi = _mm_srai_epi16(_mm_slli_epi16(sh, 11), 15);
+    __m128i lr = _mm_mulhi_epu16(va, p);
+    lr = spu_interp_sel128(lr, va, z0);
+    lr = _mm_andnot_si128(zhi, lr);
+    __m128i ones = _mm_mulhi_epu16(_mm_set1_epi16(-1), p);
+    ones = _mm_or_si128(ones, z0);
+    ones = _mm_andnot_si128(zhi, ones);
+    const __m128i sign = _mm_srai_epi16(va, 15);
+    const __m128i out = _mm_or_si128(lr, _mm_andnot_si128(ones, sign));
+    u128 o; memcpy(&o, &out, 16); return o;
+}
+#else
+#define spu_interp_shlh(a, b)  spu_shlh((a), (b))
+#define spu_interp_roth(a, b)  spu_roth((a), (b))
+#define spu_interp_rothm(a, b) spu_rothm((a), (b))
+#define spu_interp_rothma(a, b) spu_rothma((a), (b))
+#endif
+
 #if SPU__SSE2 && !SPU__SIMD && !SPU__NEON
 /* Default x86-64 (SSE2, no SSSE3) fallbacks for the byte-permute helpers that
  * spu_helpers.h implements with pshufb only when SPU__SIMD is on. The byte
@@ -1224,13 +1380,13 @@ op_cgt:     CG_T = spu_cgt(CG_A, CG_B); CG_NEXT();
 op_cgti:    CG_T = spu_cgti(CG_A, CG_I); CG_NEXT();
 op_clgt:    CG_T = spu_clgt(CG_A, CG_B); CG_NEXT();
 op_clgti:   CG_T = spu_clgti(CG_A, CG_I); CG_NEXT();
-op_shl:     CG_T = spu_shl(CG_A, CG_B); CG_NEXT();
+op_shl:     CG_T = spu_interp_shl(CG_A, CG_B); CG_NEXT();
 op_shli:    CG_T = spu_shli(CG_A, CG_I); CG_NEXT();
 op_rot:     CG_T = spu_rot(CG_A, CG_B); CG_NEXT();
 op_roti:    CG_T = spu_roti(CG_A, CG_I); CG_NEXT();
-op_rotm:    CG_T = spu_rotm(CG_A, CG_B); CG_NEXT();
+op_rotm:    CG_T = spu_interp_rotm(CG_A, CG_B); CG_NEXT();
 op_rotmi:   CG_T = spu_rotmi(CG_A, CG_I); CG_NEXT();
-op_rotma:   CG_T = spu_rotma(CG_A, CG_B); CG_NEXT();
+op_rotma:   CG_T = spu_interp_rotma(CG_A, CG_B); CG_NEXT();
 op_rotmai:  CG_T = spu_rotmai(CG_A, CG_I); CG_NEXT();
 op_shlqby:  CG_T = spu_interp_shlqby(CG_A, CG_B); CG_NEXT();
 op_shlqbyi: CG_T = spu_interp_shlqbyi(CG_A, CG_I); CG_NEXT();
@@ -1308,13 +1464,13 @@ op_clgtb:   CG_T = spu_clgtb(CG_A, CG_B); CG_NEXT_SHARED();
 op_clgth:   CG_T = spu_clgth(CG_A, CG_B); CG_NEXT_SHARED();
 op_clgtbi:  CG_T = spu_clgtbi(CG_A, CG_I); CG_NEXT_SHARED();
 op_clgthi:  CG_T = spu_clgthi(CG_A, CG_I); CG_NEXT_SHARED();
-op_shlh:    CG_T = spu_shlh(CG_A, CG_B); CG_NEXT_SHARED();
+op_shlh:    CG_T = spu_interp_shlh(CG_A, CG_B); CG_NEXT_SHARED();
 op_shlhi:   CG_T = spu_shlhi(CG_A, CG_I); CG_NEXT_SHARED();
-op_roth:    CG_T = spu_roth(CG_A, CG_B); CG_NEXT_SHARED();
+op_roth:    CG_T = spu_interp_roth(CG_A, CG_B); CG_NEXT_SHARED();
 op_rothi:   CG_T = spu_rothi(CG_A, CG_I); CG_NEXT_SHARED();
-op_rothm:   CG_T = spu_rothm(CG_A, CG_B); CG_NEXT_SHARED();
+op_rothm:   CG_T = spu_interp_rothm(CG_A, CG_B); CG_NEXT_SHARED();
 op_rothmi:  CG_T = spu_rothmi(CG_A, CG_I); CG_NEXT_SHARED();
-op_rotmah:  CG_T = spu_rothma(CG_A, CG_B); CG_NEXT_SHARED();
+op_rotmah:  CG_T = spu_interp_rothma(CG_A, CG_B); CG_NEXT_SHARED();
 op_rotmahi: CG_T = spu_rotmahi(CG_A, CG_I); CG_NEXT_SHARED();
 op_shlqbi:  CG_T = spu_shlqbi(CG_A, CG_B); CG_NEXT_SHARED();
 op_shlqbii: CG_T = spu_shlqbii(CG_A, (int)CG_I); CG_NEXT_SHARED();

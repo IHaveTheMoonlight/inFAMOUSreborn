@@ -176,6 +176,32 @@ static char s_version[16]   = "01.00";
 static char s_system_ver[16] = "00.0000";
 static char s_app_ver[16]   = "01.00";
 
+/* Compact ID -> static string slot map: slot 0 is the localized TITLE range
+ * (all land in s_title), 1..4 are TITLE_ID/VERSION/PS3_SYSTEM_VER/APP_VER.
+ * IDs 102..104 are int-only params and map to 0xFF (unknown string). */
+static const unsigned char s_param_string_slots[7] = {
+    1, 2, 0xFF, 0xFF, 0xFF, 3, 4
+};
+static char* const s_param_string_bufs[5] = {
+    s_title, s_title_id, s_version, s_system_ver, s_app_ver
+};
+static const size_t s_param_string_caps[5] = {
+    sizeof s_title, sizeof s_title_id, sizeof s_version,
+    sizeof s_system_ver, sizeof s_app_ver
+};
+static inline unsigned game_param_string_slot(s32 id)
+{
+    if ((u32)id <= (u32)CELL_GAME_PARAMID_TITLE_TURKISH) return 0u;
+    const u32 off = (u32)id - (u32)CELL_GAME_PARAMID_TITLE_ID;
+    if (off <= 6u) return (unsigned)s_param_string_slots[off];
+    return 0xFFu;
+}
+static inline const char* game_param_string_src(s32 id)
+{
+    const unsigned slot = game_param_string_slot(id);
+    return slot < 5u ? s_param_string_bufs[slot] : NULL;
+}
+
 /* Content info / usrdir paths.
  *
  * This is the HOST directory the guest path /dev_hdd0/game maps to, and it has
@@ -923,23 +949,14 @@ s32 cellGameSetParamString(s32 id, const char* buf)
         return CELL_GAME_ERROR_PARAM;
     const char* src = (const char*)(vm_base + buf_ea);
 
-    char*  dst;
-    size_t cap;
-    if (id >= CELL_GAME_PARAMID_TITLE && id <= CELL_GAME_PARAMID_TITLE_TURKISH) {
-        dst = s_title;      cap = sizeof s_title;      /* localised TITLE_## all land here */
-    } else {
-        switch (id) {
-        case CELL_GAME_PARAMID_TITLE_ID:       dst = s_title_id;   cap = sizeof s_title_id;   break;
-        case CELL_GAME_PARAMID_VERSION:        dst = s_version;    cap = sizeof s_version;    break;
-        case CELL_GAME_PARAMID_PS3_SYSTEM_VER: dst = s_system_ver; cap = sizeof s_system_ver; break;
-        case CELL_GAME_PARAMID_APP_VER:        dst = s_app_ver;    cap = sizeof s_app_ver;    break;
-        default:
-            game_log_set_param_unknown(id);
-            return CELL_OK;
-        }
+    const unsigned slot = game_param_string_slot(id);
+    if (slot >= 5u) {
+        game_log_set_param_unknown(id);
+        return CELL_OK;
     }
-    size_t n = game_copy_str(dst, cap, src);
-    if (dst == s_title_id)
+    char* const dst = s_param_string_bufs[slot];
+    size_t n = game_copy_str(dst, s_param_string_caps[slot], src);
+    if (slot == 1u)
         s_title_id_len = n;
     game_log_set_param(id, dst);
     return CELL_OK;
@@ -957,14 +974,8 @@ static GAME_COLD void game_log_unknown_param_int(s32 id)
 
 static inline int game_param_int_known(s32 id)
 {
-    switch (id) {
-    case CELL_GAME_PARAMID_PARENTAL_LEVEL:
-    case CELL_GAME_PARAMID_RESOLUTION:
-    case CELL_GAME_PARAMID_SOUND_FORMAT:
-        return 1;
-    default:
-        return 0;
-    }
+    return ((u32)id - (u32)CELL_GAME_PARAMID_PARENTAL_LEVEL) <=
+           (u32)(CELL_GAME_PARAMID_SOUND_FORMAT - CELL_GAME_PARAMID_PARENTAL_LEVEL);
 }
 
 static GAME_NOINLINE s32 get_param_int_slow(s32 id, uint32_t value_ea)
@@ -1010,21 +1021,6 @@ static GAME_COLD void game_log_unknown_param_string(s32 id)
     printf("[cellGame] WARNING: unknown param string id %d\n", id);
 }
 
-static inline const char* game_param_string_src(s32 id)
-{
-    if (id >= CELL_GAME_PARAMID_TITLE && id <= CELL_GAME_PARAMID_TITLE_TURKISH) {
-        /* Localized TITLE_## fields are not tracked separately yet. */
-        return s_title;
-    }
-    switch (id) {
-    case CELL_GAME_PARAMID_TITLE_ID:       return s_title_id;
-    case CELL_GAME_PARAMID_VERSION:        return s_version;
-    case CELL_GAME_PARAMID_PS3_SYSTEM_VER: return s_system_ver;
-    case CELL_GAME_PARAMID_APP_VER:        return s_app_ver;
-    default:                               return NULL;
-    }
-}
-
 static GAME_NOINLINE s32 get_param_string_slow(s32 id, uint32_t buf_ea, u32 bufsize)
 {
     if (game_log_verbose())
@@ -1050,9 +1046,12 @@ static GAME_NOINLINE s32 get_param_string_slow(s32 id, uint32_t buf_ea, u32 bufs
 s32 cellGameGetParamString(s32 id, char* buf, u32 bufsize)
 {
     uint32_t buf_ea = (uint32_t)(uintptr_t)buf;
-    const char* src = game_param_string_src(id);
     if (GAME_UNLIKELY(GAME_LOAD_RLX32(&s_game_verbose) != 0 ||
-                      !buf_ea || bufsize == 0 || !src))
+                      !buf_ea || bufsize == 0))
+        return get_param_string_slow(id, buf_ea, bufsize);
+
+    const char* src = game_param_string_src(id);
+    if (GAME_UNLIKELY(!src))
         return get_param_string_slow(id, buf_ea, bufsize);
 
     game_copy_str((char*)(vm_base + buf_ea), (size_t)bufsize, src);

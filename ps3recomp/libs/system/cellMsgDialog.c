@@ -156,9 +156,24 @@ extern int  uiov_dialog_result(void);
 extern void uiov_dialog_close(void);
 extern void uiov_dialog_poll(void);
 extern int  uiov_dialog_was_drawn(void);
+#ifdef _WIN32
 static int  s_overlay = 0;               /* the open dialog is the in-game one */
 static char s_overlay_msg[2048];
 static ULONGLONG s_overlay_open_ms = 0;
+
+static inline int dialog_overlay_active(void) { return s_overlay != 0; }
+static DIALOG_COLD void dialog_close_overlay_active(void)
+{
+    uiov_dialog_close();
+    s_overlay = 0;
+}
+#else
+/* MSGDIALOG_NATIVE only selects the in-game overlay on Windows.  On POSIX
+ * the overlay state is compile-time 0, so open/close/tick carry no overlay
+ * branch or call at all. */
+static inline int dialog_overlay_active(void) { return 0; }
+static inline void dialog_close_overlay_active(void) { }
+#endif
 
 
 
@@ -197,6 +212,11 @@ static ProgressBarState s_progress[MAX_PROGRESS_BARS];
 static inline unsigned char ascii_lower(unsigned char c)
 {
     return (unsigned char)((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+}
+
+static DIALOG_COLD void dialog_log_already_open(void)
+{
+    printf("[cellMsgDialog] WARNING: dialog already open, closing previous\n");
 }
 
 static int ascii_contains_ci(const char* msg, const char* needle, size_t n)
@@ -254,7 +274,7 @@ static DIALOG_UNUSED int native_dialog_mode(void)
     return (int)mode;
 }
 
-static inline int native_dialogs_enabled(void)
+static DIALOG_UNUSED int native_dialogs_enabled(void)
 {
 #ifdef _WIN32
     return native_dialog_mode() != 0;
@@ -340,8 +360,11 @@ static s32 auto_answer_dialog(CellMsgDialogType type, const char* msg)
          * person reads the sentence. So =auto keys on the text, English
          * words only, and a localised build falls through to YES. */
         const int forced = dialog_answer_forced();   /* 0 = force YES, 1 = force NO, 2 = auto */
-        int preserve_save = msg_offers_save_before_load(msg);
-        int auto_no = (forced == 2) ? msg_offers_to_abort(msg) : 0;
+        const int preserve_save = msg_offers_save_before_load(msg);
+        /* preserve_save already forces NO and selects its own suffix, so the
+         * abort-word scan is unnecessary on that path. */
+        const int auto_no = (forced == 2 && !preserve_save)
+                          ? msg_offers_to_abort(msg) : 0;
         int no_ = preserve_save || ((forced == 2) ? auto_no : forced);
         printf("[cellMsgDialog] Auto-responding: %s%s\n", no_ ? "NO" : "YES",
                preserve_save ? " (preserve selected save before load)" :
@@ -365,10 +388,10 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
     printf("[cellMsgDialog] Open(type=0x%08X, msg='%s')\n",
            type, msg);
 
-    if (dialog_is_open()) {
-        printf("[cellMsgDialog] WARNING: dialog already open, closing previous\n");
-    }
-    if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
+    if (dialog_is_open())
+        dialog_log_already_open();
+    if (dialog_overlay_active())
+        dialog_close_overlay_active();
 
     s_callback    = callback;
     s_userdata    = userdata;
@@ -425,6 +448,7 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
                      !msg_empty && nobutton_waits_enabled();
 
     if (!stays_open) {
+#ifdef _WIN32
         const int interactive = !msg_empty &&
             (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK ||
              button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO);
@@ -437,6 +461,7 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
             printf("[cellMsgDialog] shown in-game; waiting for the player\n");
             return CELL_OK;                  /* s_dialog_open stays 1; the tick delivers the answer */
         }
+#endif
         s32 result = auto_answer_dialog(type, msg);
 
         /* Close and queue the callback; never enter guest code here. */
@@ -506,7 +531,8 @@ s32 cellMsgDialogClose(float delayMs)
 
     dialog_set_open(0);
     s_nobutton_deadline = 0;
-    if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
+    if (dialog_overlay_active())
+        dialog_close_overlay_active();
 
     if (s_callback) {
         CellMsgDialogCallback cb = s_callback;
@@ -527,7 +553,8 @@ s32 cellMsgDialogAbort(void)
 
     dialog_set_open(0);
     s_nobutton_deadline = 0;
-    if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
+    if (dialog_overlay_active())
+        dialog_close_overlay_active();
 
     if (s_callback) {
         CellMsgDialogCallback cb = s_callback;
@@ -597,6 +624,7 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
 /* Called from cellSysutilCheckCallback each time the title polls sysutil.
  * Dismisses a no-button dialog the title has left open past its grace period;
  * see s_nobutton_deadline for why this cannot be decided at open time. */
+#ifdef _WIN32
 static DIALOG_NOINLINE void cellMsgDialog_tick_overlay(void)
 {
     /* Poll controller/keyboard here too: a title that stops presenting
@@ -635,6 +663,7 @@ static DIALOG_NOINLINE void cellMsgDialog_tick_overlay(void)
         queue_dialog_callback(cb, result, s_userdata);
     }
 }
+#endif /* _WIN32 */
 
 static DIALOG_NOINLINE void cellMsgDialog_tick_nobutton(void)
 {
@@ -659,10 +688,12 @@ void cellMsgDialog_tick(void)
     if (!dialog_is_open()) return;
     /* An open progress dialog with no overlay/deadline needs no work: stay
      * out of the slower helpers until there is something to advance. */
+#ifdef _WIN32
     if (s_overlay) {
         cellMsgDialog_tick_overlay();
         return;
     }
+#endif
     if (s_nobutton_deadline)
         cellMsgDialog_tick_nobutton();
 }

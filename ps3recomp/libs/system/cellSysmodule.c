@@ -132,15 +132,6 @@ static SYSMOD_COLD int sysmodule_verbose_init(void)
     return v;
 }
 
-/* Resolve the cached switch value passed by the fast-path caller so the cold
- * wrappers need no second atomic load on the logging-enabled path. */
-static SYSMOD_COLD int sysmodule_verbose_resolve(u32 raw)
-{
-    if (raw == 0xFFFFFFFFu)
-        return sysmodule_verbose_init();
-    return (int)raw;
-}
-
 static SYSMOD_COLD void sysmodule_log_load(u16 id)
 {
     printf("[cellSysmodule] LoadModule(id=0x%04X '%s')\n",
@@ -209,23 +200,32 @@ static inline s32 sysmodule_is_loaded_impl(u16 id)
 /* Verbose logging is off in normal runs.  Keep init/logging in cold
  * tail-called wrappers so the cached-verbose==0 path stays a leaf with no
  * prologue spills. */
+/* Cold wrappers resolve the uninitialized sentinel (0xFFFFFFFF) in place so the
+ * logging-enabled path pays no extra call/ret, and reuse the switch value the
+ * fast-path caller already loaded instead of reloading it. */
 static SYSMOD_COLD s32 sysmodule_load_slow(u16 id, u32 raw_verbose)
 {
-    if (sysmodule_verbose_resolve(raw_verbose))
+    const int verbose = (raw_verbose == 0xFFFFFFFFu)
+                      ? sysmodule_verbose_init() : (int)raw_verbose;
+    if (verbose)
         sysmodule_log_load(id);
     return sysmodule_load_impl(id);
 }
 
 static SYSMOD_COLD s32 sysmodule_unload_slow(u16 id, u32 raw_verbose)
 {
-    if (sysmodule_verbose_resolve(raw_verbose))
+    const int verbose = (raw_verbose == 0xFFFFFFFFu)
+                      ? sysmodule_verbose_init() : (int)raw_verbose;
+    if (verbose)
         sysmodule_log_unload(id);
     return sysmodule_unload_impl(id);
 }
 
 static SYSMOD_COLD s32 sysmodule_is_loaded_slow(u16 id, u32 raw_verbose)
 {
-    if (sysmodule_verbose_resolve(raw_verbose))
+    const int verbose = (raw_verbose == 0xFFFFFFFFu)
+                      ? sysmodule_verbose_init() : (int)raw_verbose;
+    if (verbose)
         sysmodule_log_is_loaded(id);
     return sysmodule_is_loaded_impl(id);
 }

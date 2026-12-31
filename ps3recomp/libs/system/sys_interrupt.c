@@ -73,22 +73,10 @@ static inline int intr_first_free_bit(u32 mask)
 #endif
 }
 
-/* Internal state. In-use bits are tracked in bitmasks so allocation and
- * teardown avoid walking the slot tables and are atomic across host threads. */
+/* Internal state. In-use bits are the whole observable state: the stub never
+ * reads tag/thread metadata back, so only the atomic bitmaps are kept. */
 #define INTR_THREAD_MASK ((1u << SYS_INTERRUPT_THREAD_MAX) - 1u)
 
-typedef struct {
-    u32 classId;
-} IntTag;
-
-typedef struct {
-    sys_interrupt_tag_t tag;
-    u64 intrthread;
-    u64 arg;
-} IntThread;
-
-static IntTag s_tags[SYS_INTERRUPT_TAG_MAX];
-static IntThread s_threads[SYS_INTERRUPT_THREAD_MAX];
 static INTR_ALIGN64 u32 s_tag_inuse = 0;
 static INTR_ALIGN64 u32 s_thread_inuse = 0;
 
@@ -160,6 +148,7 @@ static inline void intr_store_guest32_fast(uint32_t ea, u32 val)
 
 static inline s32 intr_tag_create_impl(sys_interrupt_tag_t* tag, u32 classId)
 {
+    (void)classId;
     if (!tag) return (s32)CELL_INTERRUPT_ERROR_INVAL;
 
     u32 mask = intr_load_rlx32(&s_tag_inuse);
@@ -171,7 +160,6 @@ static inline s32 intr_tag_create_impl(sys_interrupt_tag_t* tag, u32 classId)
         const u32 bit = 1u << i;
         u32 prev;
         if (INTR_LIKELY(intr_cas32(&s_tag_inuse, mask, mask | bit, &prev))) {
-            s_tags[i].classId = classId;
             const uint32_t ea = (u32)(uintptr_t)tag;
             if (INTR_LIKELY(!intr_store_guest32_needs_slow(ea))) {
                 intr_store_guest32_fast(ea, (u32)i);
@@ -230,6 +218,7 @@ static inline s32 intr_thread_establish_impl(sys_interrupt_thread_handle_t* hand
                                               sys_interrupt_tag_t tag,
                                               u64 intrthread, u64 arg)
 {
+    (void)intrthread; (void)arg;
     if (!handle) return (s32)CELL_INTERRUPT_ERROR_INVAL;
     /* The tag bit is the whole tag state; relaxed coherence is enough. */
     if (tag >= SYS_INTERRUPT_TAG_MAX ||
@@ -245,9 +234,6 @@ static inline s32 intr_thread_establish_impl(sys_interrupt_thread_handle_t* hand
         const u32 bit = 1u << i;
         u32 prev;
         if (INTR_LIKELY(intr_cas32(&s_thread_inuse, mask, mask | bit, &prev))) {
-            s_threads[i].tag = tag;
-            s_threads[i].intrthread = intrthread;
-            s_threads[i].arg = arg;
             const uint32_t ea = (u32)(uintptr_t)handle;
             if (INTR_LIKELY(!intr_store_guest32_needs_slow(ea))) {
                 intr_store_guest32_fast(ea, (u32)i);

@@ -15,6 +15,164 @@ namespace ps3_rsx_backend
 // samples and NaN velocity samples fail closed to (0, 0).
 // ============================================================================
 
+@inline(always)
+@overflow(wrap)
+priv fn mbl_k_load_clip8(
+    clip4: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let p0 = std.simd.f32x8.load_slice(clip4, base)
+    let p1 = std.simd.f32x8.load_slice(clip4, base + 8u64)
+    let p2 = std.simd.f32x8.load_slice(clip4, base + 16u64)
+    let p3 = std.simd.f32x8.load_slice(clip4, base + 24u64)
+    let x = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 0u64), std.simd.f32x8.lane(p0, 4u64),
+        std.simd.f32x8.lane(p1, 0u64), std.simd.f32x8.lane(p1, 4u64),
+        std.simd.f32x8.lane(p2, 0u64), std.simd.f32x8.lane(p2, 4u64),
+        std.simd.f32x8.lane(p3, 0u64), std.simd.f32x8.lane(p3, 4u64),
+    ])
+    let y = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 1u64), std.simd.f32x8.lane(p0, 5u64),
+        std.simd.f32x8.lane(p1, 1u64), std.simd.f32x8.lane(p1, 5u64),
+        std.simd.f32x8.lane(p2, 1u64), std.simd.f32x8.lane(p2, 5u64),
+        std.simd.f32x8.lane(p3, 1u64), std.simd.f32x8.lane(p3, 5u64),
+    ])
+    let z = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 2u64), std.simd.f32x8.lane(p0, 6u64),
+        std.simd.f32x8.lane(p1, 2u64), std.simd.f32x8.lane(p1, 6u64),
+        std.simd.f32x8.lane(p2, 2u64), std.simd.f32x8.lane(p2, 6u64),
+        std.simd.f32x8.lane(p3, 2u64), std.simd.f32x8.lane(p3, 6u64),
+    ])
+    let w = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 3u64), std.simd.f32x8.lane(p0, 7u64),
+        std.simd.f32x8.lane(p1, 3u64), std.simd.f32x8.lane(p1, 7u64),
+        std.simd.f32x8.lane(p2, 3u64), std.simd.f32x8.lane(p2, 7u64),
+        std.simd.f32x8.lane(p3, 3u64), std.simd.f32x8.lane(p3, 7u64),
+    ])
+    (x, y, z, w)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mbl_k_load_tile8(
+    vel2: [f32],
+    off: u64,
+) -> (simd<f32, 8>, simd<f32, 8>) {
+    let p0 = std.simd.f32x8.load_slice(vel2, off)
+    let p1 = std.simd.f32x8.load_slice(vel2, off + 8u64)
+    let vx = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 0u64), std.simd.f32x8.lane(p0, 2u64),
+        std.simd.f32x8.lane(p0, 4u64), std.simd.f32x8.lane(p0, 6u64),
+        std.simd.f32x8.lane(p1, 0u64), std.simd.f32x8.lane(p1, 2u64),
+        std.simd.f32x8.lane(p1, 4u64), std.simd.f32x8.lane(p1, 6u64),
+    ])
+    let vy = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 1u64), std.simd.f32x8.lane(p0, 3u64),
+        std.simd.f32x8.lane(p0, 5u64), std.simd.f32x8.lane(p0, 7u64),
+        std.simd.f32x8.lane(p1, 1u64), std.simd.f32x8.lane(p1, 3u64),
+        std.simd.f32x8.lane(p1, 5u64), std.simd.f32x8.lane(p1, 7u64),
+    ])
+    (vx, vy)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mbl_k_pick8(
+    vx: simd<f32, 8>,
+    vy: simd<f32, 8>,
+    best_vx: simd<f32, 8>,
+    best_vy: simd<f32, 8>,
+    best_mag: simd<f32, 8>,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let valid = (vx == vx) & (vy == vy)
+    let mag = std.simd.f32x8.add(
+        std.simd.f32x8.mul(vx, vx),
+        std.simd.f32x8.mul(vy, vy),
+    )
+    let take = valid & (mag > best_mag)
+    (
+        std.simd.f32x8.select(take, vx, best_vx),
+        std.simd.f32x8.select(take, vy, best_vy),
+        std.simd.f32x8.select(take, mag, best_mag),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mbl_k_row_neigh8(
+    tile_vel2: [f32],
+    row: u64,
+    tx: u64,
+    tx_count: u64,
+) -> (
+    simd<f32, 8>, simd<f32, 8>,
+    simd<f32, 8>, simd<f32, 8>,
+    simd<f32, 8>, simd<f32, 8>,
+) {
+    let (mvx, mvy) = mbl_k_load_tile8(tile_vel2, (row + tx) * 2u64)
+    let lb_vx: f32 = if tx == 0u64 {
+        std.simd.f32x8.lane(mvx, 0u64)
+    } else {
+        tile_vel2[(row + tx - 1u64) * 2u64]
+    }
+    let lb_vy: f32 = if tx == 0u64 {
+        std.simd.f32x8.lane(mvy, 0u64)
+    } else {
+        tile_vel2[(row + tx - 1u64) * 2u64 + 1u64]
+    }
+    let rb_vx: f32 = if tx + 8u64 >= tx_count {
+        std.simd.f32x8.lane(mvx, 7u64)
+    } else {
+        tile_vel2[(row + tx + 8u64) * 2u64]
+    }
+    let rb_vy: f32 = if tx + 8u64 >= tx_count {
+        std.simd.f32x8.lane(mvy, 7u64)
+    } else {
+        tile_vel2[(row + tx + 8u64) * 2u64 + 1u64]
+    }
+    let lvx = std.simd.f32x8.from_array([
+        lb_vx,
+        std.simd.f32x8.lane(mvx, 0u64),
+        std.simd.f32x8.lane(mvx, 1u64),
+        std.simd.f32x8.lane(mvx, 2u64),
+        std.simd.f32x8.lane(mvx, 3u64),
+        std.simd.f32x8.lane(mvx, 4u64),
+        std.simd.f32x8.lane(mvx, 5u64),
+        std.simd.f32x8.lane(mvx, 6u64),
+    ])
+    let lvy = std.simd.f32x8.from_array([
+        lb_vy,
+        std.simd.f32x8.lane(mvy, 0u64),
+        std.simd.f32x8.lane(mvy, 1u64),
+        std.simd.f32x8.lane(mvy, 2u64),
+        std.simd.f32x8.lane(mvy, 3u64),
+        std.simd.f32x8.lane(mvy, 4u64),
+        std.simd.f32x8.lane(mvy, 5u64),
+        std.simd.f32x8.lane(mvy, 6u64),
+    ])
+    let rvx = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(mvx, 1u64),
+        std.simd.f32x8.lane(mvx, 2u64),
+        std.simd.f32x8.lane(mvx, 3u64),
+        std.simd.f32x8.lane(mvx, 4u64),
+        std.simd.f32x8.lane(mvx, 5u64),
+        std.simd.f32x8.lane(mvx, 6u64),
+        std.simd.f32x8.lane(mvx, 7u64),
+        rb_vx,
+    ])
+    let rvy = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(mvy, 1u64),
+        std.simd.f32x8.lane(mvy, 2u64),
+        std.simd.f32x8.lane(mvy, 3u64),
+        std.simd.f32x8.lane(mvy, 4u64),
+        std.simd.f32x8.lane(mvy, 5u64),
+        std.simd.f32x8.lane(mvy, 6u64),
+        std.simd.f32x8.lane(mvy, 7u64),
+        rb_vy,
+    ])
+    (lvx, lvy, mvx, mvy, rvx, rvy)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: clip-space position pairs -> screen-space pixel velocity batch.
 //
@@ -32,7 +190,7 @@ namespace ps3_rsx_backend
 // Returns count, or -1 on invalid parameters, oversized count, or short
 // slices (output untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vel_from_clip_batch(
@@ -64,96 +222,67 @@ pub fn native_rsx_vel_from_clip_batch(
 
     let half_w = 0.5f32 * vp_w
     let half_h = 0.5f32 * vp_h
-    let zero = std.simd.f32x4.splat(0.0f32)
-    let half_wv = std.simd.f32x4.splat(half_w)
-    let half_hv = std.simd.f32x4.splat(half_h)
-    let max_vel_v = std.simd.f32x4.splat(max_vel_px)
-    let eps_v = std.simd.f32x4.splat(1e-6f32)
-    let inf_v = std.simd.f32x4.splat(std.f32.INFINITY)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let half_wv = std.simd.f32x8.splat(half_w)
+    let half_hv = std.simd.f32x8.splat(half_h)
+    let max_vel_v = std.simd.f32x8.splat(max_vel_px)
+    let eps_v = std.simd.f32x8.splat(1e-6f32)
+    let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let b0 = i * 4u64
-        let b1 = b0 + 4u64
-        let b2 = b0 + 8u64
-        let b3 = b0 + 12u64
-        let cx = std.simd.f32x4.from_array([
-            cur_clip4[b0], cur_clip4[b1], cur_clip4[b2], cur_clip4[b3],
-        ])
-        let cy = std.simd.f32x4.from_array([
-            cur_clip4[b0 + 1u64], cur_clip4[b1 + 1u64],
-            cur_clip4[b2 + 1u64], cur_clip4[b3 + 1u64],
-        ])
-        let cz = std.simd.f32x4.from_array([
-            cur_clip4[b0 + 2u64], cur_clip4[b1 + 2u64],
-            cur_clip4[b2 + 2u64], cur_clip4[b3 + 2u64],
-        ])
-        let cw = std.simd.f32x4.from_array([
-            cur_clip4[b0 + 3u64], cur_clip4[b1 + 3u64],
-            cur_clip4[b2 + 3u64], cur_clip4[b3 + 3u64],
-        ])
-        let px = std.simd.f32x4.from_array([
-            prev_clip4[b0], prev_clip4[b1], prev_clip4[b2], prev_clip4[b3],
-        ])
-        let py = std.simd.f32x4.from_array([
-            prev_clip4[b0 + 1u64], prev_clip4[b1 + 1u64],
-            prev_clip4[b2 + 1u64], prev_clip4[b3 + 1u64],
-        ])
-        let pz = std.simd.f32x4.from_array([
-            prev_clip4[b0 + 2u64], prev_clip4[b1 + 2u64],
-            prev_clip4[b2 + 2u64], prev_clip4[b3 + 2u64],
-        ])
-        let pw = std.simd.f32x4.from_array([
-            prev_clip4[b0 + 3u64], prev_clip4[b1 + 3u64],
-            prev_clip4[b2 + 3u64], prev_clip4[b3 + 3u64],
-        ])
+    while i + 8u64 <= n {
+        let base = i * 4u64
+        let (cx, cy, cz, cw) = mbl_k_load_clip8(cur_clip4, base)
+        let (px, py, pz, pw) = mbl_k_load_clip8(prev_clip4, base)
 
         let not_nan = (cx == cx) & (cy == cy) & (cz == cz) & (cw == cw) &
             (px == px) & (py == py) & (pz == pz) & (pw == pw)
         let valid_in = not_nan &
-            (std.simd.f32x4.abs(cw) >= eps_v) &
-            (std.simd.f32x4.abs(pw) >= eps_v)
+            (std.simd.f32x8.abs(cw) >= eps_v) &
+            (std.simd.f32x8.abs(pw) >= eps_v)
 
-        let cur_x = std.simd.f32x4.div(cx, cw)
-        let cur_y = std.simd.f32x4.div(cy, cw)
-        let prev_x = std.simd.f32x4.div(px, pw)
-        let prev_y = std.simd.f32x4.div(py, pw)
-        let vx = std.simd.f32x4.mul(
-            std.simd.f32x4.sub(cur_x, prev_x), half_wv,
+        let cur_x = std.simd.f32x8.div(cx, cw)
+        let cur_y = std.simd.f32x8.div(cy, cw)
+        let prev_x = std.simd.f32x8.div(px, pw)
+        let prev_y = std.simd.f32x8.div(py, pw)
+        let vx = std.simd.f32x8.mul(
+            std.simd.f32x8.sub(cur_x, prev_x), half_wv,
         )
-        let vy = std.simd.f32x4.mul(
-            std.simd.f32x4.sub(prev_y, cur_y), half_hv,
+        let vy = std.simd.f32x8.mul(
+            std.simd.f32x8.sub(prev_y, cur_y), half_hv,
         )
-        let finite_v = (std.simd.f32x4.abs(vx) < inf_v) &
-            (std.simd.f32x4.abs(vy) < inf_v)
-        let speed = std.simd.f32x4.sqrt(std.simd.f32x4.add(
-            std.simd.f32x4.mul(vx, vx),
-            std.simd.f32x4.mul(vy, vy),
+        let finite_v = (std.simd.f32x8.abs(vx) < inf_v) &
+            (std.simd.f32x8.abs(vy) < inf_v)
+        let speed = std.simd.f32x8.sqrt(std.simd.f32x8.add(
+            std.simd.f32x8.mul(vx, vx),
+            std.simd.f32x8.mul(vy, vy),
         ))
         let over = speed > max_vel_v
-        let scale = std.simd.f32x4.div(max_vel_v, speed)
-        let ox = std.simd.f32x4.select(
-            over, std.simd.f32x4.mul(vx, scale), vx,
+        let scale = std.simd.f32x8.div(max_vel_v, speed)
+        let ox = std.simd.f32x8.select(
+            over, std.simd.f32x8.mul(vx, scale), vx,
         )
-        let oy = std.simd.f32x4.select(
-            over, std.simd.f32x4.mul(vy, scale), vy,
+        let oy = std.simd.f32x8.select(
+            over, std.simd.f32x8.mul(vy, scale), vy,
         )
         let keep = valid_in & finite_v
-        let rx = std.simd.f32x4.to_array(
-            std.simd.f32x4.select(keep, ox, zero),
+        let rx = std.simd.f32x8.to_array(
+            std.simd.f32x8.select(keep, ox, zero),
         )
-        let ry = std.simd.f32x4.to_array(
-            std.simd.f32x4.select(keep, oy, zero),
+        let ry = std.simd.f32x8.to_array(
+            std.simd.f32x8.select(keep, oy, zero),
         )
+        let s0 = std.simd.f32x8.from_array([
+            rx[0], ry[0], rx[1], ry[1],
+            rx[2], ry[2], rx[3], ry[3],
+        ])
+        let s1 = std.simd.f32x8.from_array([
+            rx[4], ry[4], rx[5], ry[5],
+            rx[6], ry[6], rx[7], ry[7],
+        ])
         let o0 = i * 2u64
-        out_vel2[o0] = rx[0]
-        out_vel2[o0 + 1u64] = ry[0]
-        out_vel2[o0 + 2u64] = rx[1]
-        out_vel2[o0 + 3u64] = ry[1]
-        out_vel2[o0 + 4u64] = rx[2]
-        out_vel2[o0 + 5u64] = ry[2]
-        out_vel2[o0 + 6u64] = rx[3]
-        out_vel2[o0 + 7u64] = ry[3]
-        i += 4u64
+        std.simd.f32x8.store_slice(s0, mut out_vel2, o0)
+        std.simd.f32x8.store_slice(s1, mut out_vel2, o0 + 8u64)
+        i += 8u64
     }
     while i < n {
         let base = i * 4u64
@@ -217,7 +346,7 @@ pub fn native_rsx_vel_from_clip_batch(
 // Returns the total tile count, or -1 on invalid dimensions, oversized tile
 // count, or short slices (output untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vel_tile_max_16x16(
@@ -261,6 +390,29 @@ pub fn native_rsx_vel_tile_max_16x16(
             while y < y1 {
                 let row = y * w
                 let x = x0
+                while x + 8u64 <= x1 {
+                    let off = (row + x) * 2u64
+                    let (vx, vy) = mbl_k_load_tile8(vel2, off)
+                    let mag = std.simd.f32x8.add(
+                        std.simd.f32x8.mul(vx, vx),
+                        std.simd.f32x8.mul(vy, vy),
+                    )
+                    let valid = (vx == vx) & (vy == vy)
+                    let va = std.simd.f32x8.to_array(vx)
+                    let vb = std.simd.f32x8.to_array(vy)
+                    let vm = std.simd.f32x8.to_array(mag)
+                    let vk: u64 = 0u64
+                    while vk < 8u64 {
+                        if std.simd.boolx8.lane(valid, vk) &&
+                            vm[vk] > best_mag {
+                            best_mag = vm[vk]
+                            best_vx = va[vk]
+                            best_vy = vb[vk]
+                        }
+                        vk += 1u64
+                    }
+                    x += 8u64
+                }
                 while x + 4u64 <= x1 {
                     let off = (row + x) * 2u64
                     let vx = std.simd.f32x4.from_array([
@@ -352,7 +504,7 @@ priv fn mbl_tile_pick(
 // Returns tiles_x * tiles_y, or -1 on invalid dimensions, oversized tile
 // count, or short slices (output untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vel_tile_neighbor_max_3x3(
@@ -383,6 +535,63 @@ pub fn native_rsx_vel_tile_neighbor_max_3x3(
         let row_mid = ty * tx_count
         let row_next = y_next * tx_count
         let tx: u64 = 0u64
+        while tx + 8u64 <= tx_count {
+            let (lp_x, lp_y, mp_x, mp_y, rp_x, rp_y) = mbl_k_row_neigh8(
+                tile_vel2, row_prev, tx, tx_count,
+            )
+            let (lm_x, lm_y, mm_x, mm_y, rm_x, rm_y) = mbl_k_row_neigh8(
+                tile_vel2, row_mid, tx, tx_count,
+            )
+            let (ln_x, ln_y, mn_x, mn_y, rn_x, rn_y) = mbl_k_row_neigh8(
+                tile_vel2, row_next, tx, tx_count,
+            )
+            let best_vx = std.simd.f32x8.splat(0.0f32)
+            let best_vy = std.simd.f32x8.splat(0.0f32)
+            let best_mag = std.simd.f32x8.splat(-1.0f32)
+            let (a0x, a0y, a0m) = mbl_k_pick8(
+                lp_x, lp_y, best_vx, best_vy, best_mag,
+            )
+            let (a1x, a1y, a1m) = mbl_k_pick8(
+                mp_x, mp_y, a0x, a0y, a0m,
+            )
+            let (a2x, a2y, a2m) = mbl_k_pick8(
+                rp_x, rp_y, a1x, a1y, a1m,
+            )
+            let (a3x, a3y, a3m) = mbl_k_pick8(
+                lm_x, lm_y, a2x, a2y, a2m,
+            )
+            let (a4x, a4y, a4m) = mbl_k_pick8(
+                mm_x, mm_y, a3x, a3y, a3m,
+            )
+            let (a5x, a5y, a5m) = mbl_k_pick8(
+                rm_x, rm_y, a4x, a4y, a4m,
+            )
+            let (a6x, a6y, a6m) = mbl_k_pick8(
+                ln_x, ln_y, a5x, a5y, a5m,
+            )
+            let (a7x, a7y, a7m) = mbl_k_pick8(
+                mn_x, mn_y, a6x, a6y, a6m,
+            )
+            let (bx, by, bm) = mbl_k_pick8(
+                rn_x, rn_y, a7x, a7y, a7m,
+            )
+            let vx0 = std.simd.f32x8.from_array([
+                std.simd.f32x8.lane(bx, 0u64), std.simd.f32x8.lane(by, 0u64),
+                std.simd.f32x8.lane(bx, 1u64), std.simd.f32x8.lane(by, 1u64),
+                std.simd.f32x8.lane(bx, 2u64), std.simd.f32x8.lane(by, 2u64),
+                std.simd.f32x8.lane(bx, 3u64), std.simd.f32x8.lane(by, 3u64),
+            ])
+            let vx1 = std.simd.f32x8.from_array([
+                std.simd.f32x8.lane(bx, 4u64), std.simd.f32x8.lane(by, 4u64),
+                std.simd.f32x8.lane(bx, 5u64), std.simd.f32x8.lane(by, 5u64),
+                std.simd.f32x8.lane(bx, 6u64), std.simd.f32x8.lane(by, 6u64),
+                std.simd.f32x8.lane(bx, 7u64), std.simd.f32x8.lane(by, 7u64),
+            ])
+            let o = (ty * tx_count + tx) * 2u64
+            std.simd.f32x8.store_slice(vx0, mut out_dilated2, o)
+            std.simd.f32x8.store_slice(vx1, mut out_dilated2, o + 8u64)
+            tx += 8u64
+        }
         while tx < tx_count {
             let x_prev = if tx == 0u64 { 0u64 } else { tx - 1u64 }
             let x_next = if tx + 1u64 >= tx_count { tx_count - 1u64 } else { tx + 1u64 }

@@ -87,42 +87,140 @@ priv fn mlod_k_dequant_axis(q: u16, min_v: f32, extent: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
-priv fn mlod_k_quant4(
-    v: simd<f32, 4>,
+priv fn mlod_k_quant8(
+    v: simd<f32, 8>,
     min_v: f32,
     extent: f32,
-) -> simd<u32, 4> {
-    let zero = std.simd.f32x4.splat(0.0f32)
+) -> simd<u32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
     if extent <= 1e-12f32 {
-        return std.simd.u32x4.splat(0u32)
+        return std.simd.u32x8.splat(0u32)
     }
-    let u0 = std.simd.f32x4.div(
-        std.simd.f32x4.sub(v, std.simd.f32x4.splat(min_v)),
-        std.simd.f32x4.splat(extent),
+    let u0 = std.simd.f32x8.div(
+        std.simd.f32x8.sub(v, std.simd.f32x8.splat(min_v)),
+        std.simd.f32x8.splat(extent),
     )
-    let u = std.simd.f32x4.select(v == v, u0, zero)
-    let clamped = std.simd.f32x4.clamp(u, 0.0f32, 1.0f32)
-    let scaled = std.simd.f32x4.add(
-        std.simd.f32x4.mul(clamped, std.simd.f32x4.splat(65535.0f32)),
-        std.simd.f32x4.splat(0.5f32),
+    let u = std.simd.f32x8.select(v == v, u0, zero)
+    let clamped = std.simd.f32x8.clamp(u, 0.0f32, 1.0f32)
+    let scaled = std.simd.f32x8.add(
+        std.simd.f32x8.mul(clamped, std.simd.f32x8.splat(65535.0f32)),
+        std.simd.f32x8.splat(0.5f32),
     )
-    std.simd.f32x4.to_u32(scaled)
+    std.simd.f32x8.to_u32(scaled)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn mlod_k_dequant4(
-    q: simd<u32, 4>,
+priv fn mlod_k_dequant8(
+    q: simd<u32, 8>,
     min_v: f32,
     extent: f32,
-) -> simd<f32, 4> {
-    let ratio = std.simd.f32x4.div(
-        std.simd.u32x4.to_f32(q),
-        std.simd.f32x4.splat(65535.0f32),
+) -> simd<f32, 8> {
+    let ratio = std.simd.f32x8.div(
+        std.simd.u32x8.to_f32(q),
+        std.simd.f32x8.splat(65535.0f32),
     )
-    std.simd.f32x4.add(
-        std.simd.f32x4.splat(min_v),
-        std.simd.f32x4.mul(ratio, std.simd.f32x4.splat(extent)),
+    std.simd.f32x8.add(
+        std.simd.f32x8.splat(min_v),
+        std.simd.f32x8.mul(ratio, std.simd.f32x8.splat(extent)),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlod_k_load_xyz8(
+    xyz: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let p0 = std.simd.f32x8.load_slice(xyz, base)
+    let p1 = std.simd.f32x8.load_slice(xyz, base + 8u64)
+    let p2 = std.simd.f32x8.load_slice(xyz, base + 16u64)
+    let x = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 0u64), std.simd.f32x8.lane(p0, 3u64),
+        std.simd.f32x8.lane(p0, 6u64), std.simd.f32x8.lane(p1, 1u64),
+        std.simd.f32x8.lane(p1, 4u64), std.simd.f32x8.lane(p1, 7u64),
+        std.simd.f32x8.lane(p2, 2u64), std.simd.f32x8.lane(p2, 5u64),
+    ])
+    let y = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 1u64), std.simd.f32x8.lane(p0, 4u64),
+        std.simd.f32x8.lane(p0, 7u64), std.simd.f32x8.lane(p1, 2u64),
+        std.simd.f32x8.lane(p1, 5u64), std.simd.f32x8.lane(p2, 0u64),
+        std.simd.f32x8.lane(p2, 3u64), std.simd.f32x8.lane(p2, 6u64),
+    ])
+    let z = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 2u64), std.simd.f32x8.lane(p0, 5u64),
+        std.simd.f32x8.lane(p1, 0u64), std.simd.f32x8.lane(p1, 3u64),
+        std.simd.f32x8.lane(p1, 6u64), std.simd.f32x8.lane(p2, 1u64),
+        std.simd.f32x8.lane(p2, 4u64), std.simd.f32x8.lane(p2, 7u64),
+    ])
+    (x, y, z)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlod_k_store_xyz8(
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>,
+    mut out_xyz: [f32],
+    off: u64,
+) {
+    let s0 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(x, 0u64),
+        std.simd.f32x8.lane(y, 0u64),
+        std.simd.f32x8.lane(z, 0u64),
+        std.simd.f32x8.lane(x, 1u64),
+        std.simd.f32x8.lane(y, 1u64),
+        std.simd.f32x8.lane(z, 1u64),
+        std.simd.f32x8.lane(x, 2u64),
+        std.simd.f32x8.lane(y, 2u64),
+    ])
+    let s1 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(z, 2u64),
+        std.simd.f32x8.lane(x, 3u64),
+        std.simd.f32x8.lane(y, 3u64),
+        std.simd.f32x8.lane(z, 3u64),
+        std.simd.f32x8.lane(x, 4u64),
+        std.simd.f32x8.lane(y, 4u64),
+        std.simd.f32x8.lane(z, 4u64),
+        std.simd.f32x8.lane(x, 5u64),
+    ])
+    let s2 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(y, 5u64),
+        std.simd.f32x8.lane(z, 5u64),
+        std.simd.f32x8.lane(x, 6u64),
+        std.simd.f32x8.lane(y, 6u64),
+        std.simd.f32x8.lane(z, 6u64),
+        std.simd.f32x8.lane(x, 7u64),
+        std.simd.f32x8.lane(y, 7u64),
+        std.simd.f32x8.lane(z, 7u64),
+    ])
+    std.simd.f32x8.store_slice(s0, mut out_xyz, off)
+    std.simd.f32x8.store_slice(s1, mut out_xyz, off + 8u64)
+    std.simd.f32x8.store_slice(s2, mut out_xyz, off + 16u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlod_k_gather_pos8(
+    pos_xyz: [f32],
+    offs: [u64; 8],
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let ax: [f32; 8] = [0.0f32; 8]
+    let ay: [f32; 8] = [0.0f32; 8]
+    let az: [f32; 8] = [0.0f32; 8]
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let o = offs[k]
+        ax[k] = pos_xyz[o]
+        ay[k] = pos_xyz[o + 1u64]
+        az[k] = pos_xyz[o + 2u64]
+        k += 1u64
+    }
+    (
+        std.simd.f32x8.from_array(ax),
+        std.simd.f32x8.from_array(ay),
+        std.simd.f32x8.from_array(az),
     )
 }
 
@@ -141,7 +239,7 @@ priv fn mlod_k_dequant4(
 // Returns `count` on success, or -1 on invalid AABB / OOB slice / count
 // overflow (out_q16 untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_quantize_pos_u16_batch(
@@ -173,36 +271,21 @@ pub fn native_rsx_quantize_pos_u16_batch(
     let ext_z = aabb6[5] - min_z
 
     let v: u64 = 0u64
-    while v + 4u64 <= n {
+    while v + 8u64 <= n {
         let base = v * 3u64
-        let xv = std.simd.f32x4.from_array([
-            pos_xyz[base], pos_xyz[base + 3u64],
-            pos_xyz[base + 6u64], pos_xyz[base + 9u64],
-        ])
-        let yv = std.simd.f32x4.from_array([
-            pos_xyz[base + 1u64], pos_xyz[base + 4u64],
-            pos_xyz[base + 7u64], pos_xyz[base + 10u64],
-        ])
-        let zv = std.simd.f32x4.from_array([
-            pos_xyz[base + 2u64], pos_xyz[base + 5u64],
-            pos_xyz[base + 8u64], pos_xyz[base + 11u64],
-        ])
-        let qx = std.simd.u32x4.to_array(mlod_k_quant4(xv, min_x, ext_x))
-        let qy = std.simd.u32x4.to_array(mlod_k_quant4(yv, min_y, ext_y))
-        let qz = std.simd.u32x4.to_array(mlod_k_quant4(zv, min_z, ext_z))
-        out_q16[base] = qx[0].to_u16()
-        out_q16[base + 1u64] = qy[0].to_u16()
-        out_q16[base + 2u64] = qz[0].to_u16()
-        out_q16[base + 3u64] = qx[1].to_u16()
-        out_q16[base + 4u64] = qy[1].to_u16()
-        out_q16[base + 5u64] = qz[1].to_u16()
-        out_q16[base + 6u64] = qx[2].to_u16()
-        out_q16[base + 7u64] = qy[2].to_u16()
-        out_q16[base + 8u64] = qz[2].to_u16()
-        out_q16[base + 9u64] = qx[3].to_u16()
-        out_q16[base + 10u64] = qy[3].to_u16()
-        out_q16[base + 11u64] = qz[3].to_u16()
-        v += 4u64
+        let (xv, yv, zv) = mlod_k_load_xyz8(pos_xyz, base)
+        let qx = std.simd.u32x8.to_array(mlod_k_quant8(xv, min_x, ext_x))
+        let qy = std.simd.u32x8.to_array(mlod_k_quant8(yv, min_y, ext_y))
+        let qz = std.simd.u32x8.to_array(mlod_k_quant8(zv, min_z, ext_z))
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let ob = base + k * 3u64
+            out_q16[ob] = qx[k].to_u16()
+            out_q16[ob + 1u64] = qy[k].to_u16()
+            out_q16[ob + 2u64] = qz[k].to_u16()
+            k += 1u64
+        }
+        v += 8u64
     }
     while v < n {
         let base = v * 3u64
@@ -223,7 +306,7 @@ pub fn native_rsx_quantize_pos_u16_batch(
 // Returns `count` on success, or -1 on invalid AABB / OOB slice / count
 // overflow (out_xyz untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_dequantize_pos_u16_batch(
@@ -255,36 +338,31 @@ pub fn native_rsx_dequantize_pos_u16_batch(
     let ext_z = aabb6[5] - min_z
 
     let v: u64 = 0u64
-    while v + 4u64 <= n {
+    while v + 8u64 <= n {
         let base = v * 3u64
-        let qx = std.simd.u32x4.from_array([
+        let qx = std.simd.u32x8.from_array([
             q16[base].to_u32(), q16[base + 3u64].to_u32(),
             q16[base + 6u64].to_u32(), q16[base + 9u64].to_u32(),
+            q16[base + 12u64].to_u32(), q16[base + 15u64].to_u32(),
+            q16[base + 18u64].to_u32(), q16[base + 21u64].to_u32(),
         ])
-        let qy = std.simd.u32x4.from_array([
+        let qy = std.simd.u32x8.from_array([
             q16[base + 1u64].to_u32(), q16[base + 4u64].to_u32(),
             q16[base + 7u64].to_u32(), q16[base + 10u64].to_u32(),
+            q16[base + 13u64].to_u32(), q16[base + 16u64].to_u32(),
+            q16[base + 19u64].to_u32(), q16[base + 22u64].to_u32(),
         ])
-        let qz = std.simd.u32x4.from_array([
+        let qz = std.simd.u32x8.from_array([
             q16[base + 2u64].to_u32(), q16[base + 5u64].to_u32(),
             q16[base + 8u64].to_u32(), q16[base + 11u64].to_u32(),
+            q16[base + 14u64].to_u32(), q16[base + 17u64].to_u32(),
+            q16[base + 20u64].to_u32(), q16[base + 23u64].to_u32(),
         ])
-        let xv = std.simd.f32x4.to_array(mlod_k_dequant4(qx, min_x, ext_x))
-        let yv = std.simd.f32x4.to_array(mlod_k_dequant4(qy, min_y, ext_y))
-        let zv = std.simd.f32x4.to_array(mlod_k_dequant4(qz, min_z, ext_z))
-        out_xyz[base] = xv[0]
-        out_xyz[base + 1u64] = yv[0]
-        out_xyz[base + 2u64] = zv[0]
-        out_xyz[base + 3u64] = xv[1]
-        out_xyz[base + 4u64] = yv[1]
-        out_xyz[base + 5u64] = zv[1]
-        out_xyz[base + 6u64] = xv[2]
-        out_xyz[base + 7u64] = yv[2]
-        out_xyz[base + 8u64] = zv[2]
-        out_xyz[base + 9u64] = xv[3]
-        out_xyz[base + 10u64] = yv[3]
-        out_xyz[base + 11u64] = zv[3]
-        v += 4u64
+        let xv = mlod_k_dequant8(qx, min_x, ext_x)
+        let yv = mlod_k_dequant8(qy, min_y, ext_y)
+        let zv = mlod_k_dequant8(qz, min_z, ext_z)
+        mlod_k_store_xyz8(xv, yv, zv, mut out_xyz, base)
+        v += 8u64
     }
     while v < n {
         let base = v * 3u64
@@ -312,7 +390,7 @@ pub fn native_rsx_dequantize_pos_u16_batch(
 // tri_count == 0) and returns the degenerate count, or -1 on invalid
 // parameters / OOB slice / OOB index / count overflow (out_stats3 untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_tri_area_and_degen_u16(
@@ -347,6 +425,15 @@ pub fn native_rsx_tri_area_and_degen_u16(
     if vn < 65536u64 {
         let limit = std.simd.u16x16.splat(vn.to_u16())
         let k: u64 = 0u64
+        while k + 32u64 <= idx_needed {
+            let iv0 = std.simd.u16x16.load_slice(indices, k)
+            let iv1 = std.simd.u16x16.load_slice(indices, k + 16u64)
+            if std.simd.boolx16.bitmask(iv0 >= limit) != 0u32 ||
+                std.simd.boolx16.bitmask(iv1 >= limit) != 0u32 {
+                return -1i32
+            }
+            k += 32u64
+        }
         while k + 16u64 <= idx_needed {
             let iv = std.simd.u16x16.load_slice(indices, k)
             if std.simd.boolx16.bitmask(iv >= limit) != 0u32 {
@@ -374,93 +461,61 @@ pub fn native_rsx_tri_area_and_degen_u16(
     let max_area: f32 = 0.0f32
     let degen: u64 = 0u64
 
-    let zero_v = std.simd.f32x4.splat(0.0f32)
-    let half_v = std.simd.f32x4.splat(0.5f32)
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let half_v = std.simd.f32x8.splat(0.5f32)
     let t: u64 = 0u64
-    while t + 4u64 <= tn {
+    while t + 8u64 <= tn {
         let b0 = t * 3u64
-        let i0a = indices[b0].to_u64() * 3u64
-        let i1a = indices[b0 + 1u64].to_u64() * 3u64
-        let i2a = indices[b0 + 2u64].to_u64() * 3u64
-        let i0b = indices[b0 + 3u64].to_u64() * 3u64
-        let i1b = indices[b0 + 4u64].to_u64() * 3u64
-        let i2b = indices[b0 + 5u64].to_u64() * 3u64
-        let i0c = indices[b0 + 6u64].to_u64() * 3u64
-        let i1c = indices[b0 + 7u64].to_u64() * 3u64
-        let i2c = indices[b0 + 8u64].to_u64() * 3u64
-        let i0d = indices[b0 + 9u64].to_u64() * 3u64
-        let i1d = indices[b0 + 10u64].to_u64() * 3u64
-        let i2d = indices[b0 + 11u64].to_u64() * 3u64
+        let o0: [u64; 8] = [0u64; 8]
+        let o1: [u64; 8] = [0u64; 8]
+        let o2: [u64; 8] = [0u64; 8]
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let ib = b0 + k * 3u64
+            o0[k] = indices[ib].to_u64() * 3u64
+            o1[k] = indices[ib + 1u64].to_u64() * 3u64
+            o2[k] = indices[ib + 2u64].to_u64() * 3u64
+            k += 1u64
+        }
+        let (p0x, p0y, p0z) = mlod_k_gather_pos8(pos_xyz, o0)
+        let (p1x, p1y, p1z) = mlod_k_gather_pos8(pos_xyz, o1)
+        let (p2x, p2y, p2z) = mlod_k_gather_pos8(pos_xyz, o2)
 
-        let p0x = std.simd.f32x4.from_array([
-            pos_xyz[i0a], pos_xyz[i0b], pos_xyz[i0c], pos_xyz[i0d],
-        ])
-        let p0y = std.simd.f32x4.from_array([
-            pos_xyz[i0a + 1u64], pos_xyz[i0b + 1u64],
-            pos_xyz[i0c + 1u64], pos_xyz[i0d + 1u64],
-        ])
-        let p0z = std.simd.f32x4.from_array([
-            pos_xyz[i0a + 2u64], pos_xyz[i0b + 2u64],
-            pos_xyz[i0c + 2u64], pos_xyz[i0d + 2u64],
-        ])
-        let p1x = std.simd.f32x4.from_array([
-            pos_xyz[i1a], pos_xyz[i1b], pos_xyz[i1c], pos_xyz[i1d],
-        ])
-        let p1y = std.simd.f32x4.from_array([
-            pos_xyz[i1a + 1u64], pos_xyz[i1b + 1u64],
-            pos_xyz[i1c + 1u64], pos_xyz[i1d + 1u64],
-        ])
-        let p1z = std.simd.f32x4.from_array([
-            pos_xyz[i1a + 2u64], pos_xyz[i1b + 2u64],
-            pos_xyz[i1c + 2u64], pos_xyz[i1d + 2u64],
-        ])
-        let p2x = std.simd.f32x4.from_array([
-            pos_xyz[i2a], pos_xyz[i2b], pos_xyz[i2c], pos_xyz[i2d],
-        ])
-        let p2y = std.simd.f32x4.from_array([
-            pos_xyz[i2a + 1u64], pos_xyz[i2b + 1u64],
-            pos_xyz[i2c + 1u64], pos_xyz[i2d + 1u64],
-        ])
-        let p2z = std.simd.f32x4.from_array([
-            pos_xyz[i2a + 2u64], pos_xyz[i2b + 2u64],
-            pos_xyz[i2c + 2u64], pos_xyz[i2d + 2u64],
-        ])
+        let e1x = std.simd.f32x8.sub(p1x, p0x)
+        let e1y = std.simd.f32x8.sub(p1y, p0y)
+        let e1z = std.simd.f32x8.sub(p1z, p0z)
+        let e2x = std.simd.f32x8.sub(p2x, p0x)
+        let e2y = std.simd.f32x8.sub(p2y, p0y)
+        let e2z = std.simd.f32x8.sub(p2z, p0z)
 
-        let e1x = std.simd.f32x4.sub(p1x, p0x)
-        let e1y = std.simd.f32x4.sub(p1y, p0y)
-        let e1z = std.simd.f32x4.sub(p1z, p0z)
-        let e2x = std.simd.f32x4.sub(p2x, p0x)
-        let e2y = std.simd.f32x4.sub(p2y, p0y)
-        let e2z = std.simd.f32x4.sub(p2z, p0z)
-
-        let cx = std.simd.f32x4.sub(
-            std.simd.f32x4.mul(e1y, e2z),
-            std.simd.f32x4.mul(e1z, e2y),
+        let cx = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(e1y, e2z),
+            std.simd.f32x8.mul(e1z, e2y),
         )
-        let cy = std.simd.f32x4.sub(
-            std.simd.f32x4.mul(e1z, e2x),
-            std.simd.f32x4.mul(e1x, e2z),
+        let cy = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(e1z, e2x),
+            std.simd.f32x8.mul(e1x, e2z),
         )
-        let cz = std.simd.f32x4.sub(
-            std.simd.f32x4.mul(e1x, e2y),
-            std.simd.f32x4.mul(e1y, e2x),
+        let cz = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(e1x, e2y),
+            std.simd.f32x8.mul(e1y, e2x),
         )
-        let len_sq = std.simd.f32x4.add(
-            std.simd.f32x4.add(
-                std.simd.f32x4.mul(cx, cx),
-                std.simd.f32x4.mul(cy, cy),
+        let len_sq = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(cx, cx),
+                std.simd.f32x8.mul(cy, cy),
             ),
-            std.simd.f32x4.mul(cz, cz),
+            std.simd.f32x8.mul(cz, cz),
         )
-        let area_raw = std.simd.f32x4.mul(
-            half_v, std.simd.f32x4.sqrt(len_sq),
+        let area_raw = std.simd.f32x8.mul(
+            half_v, std.simd.f32x8.sqrt(len_sq),
         )
-        let area_v = std.simd.f32x4.select(
+        let area_v = std.simd.f32x8.select(
             area_raw == area_raw, area_raw, zero_v,
         )
-        let aa = std.simd.f32x4.to_array(area_v)
-        let k: u64 = 0u64
-        while k < 4u64 {
+        let aa = std.simd.f32x8.to_array(area_v)
+        k = 0u64
+        while k < 8u64 {
             let area = aa[k]
             total_area += area
             if area < min_area {
@@ -474,7 +529,7 @@ pub fn native_rsx_tri_area_and_degen_u16(
             }
             k += 1u64
         }
-        t += 4u64
+        t += 8u64
     }
     while t < tn {
         let ib = t * 3u64

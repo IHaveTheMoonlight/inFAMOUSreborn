@@ -204,6 +204,67 @@ priv fn mip_chain_box4_rgba8x4(
 
 @inline(always)
 @overflow(wrap)
+priv fn mip_chain_box4_rgba8x8(
+    p00: simd<u32, 8>,
+    p01: simd<u32, 8>,
+    p10: simd<u32, 8>,
+    p11: simd<u32, 8>,
+) -> simd<u32, 8> {
+    let mask = std.simd.u32x8.splat(0x00FF00FFu32)
+    let round = std.simd.u32x8.splat(0x00020002u32)
+    let se = (((p00 & mask) + (p01 & mask)) + ((p10 & mask) + (p11 & mask)) +
+        round) >> 2u32
+    let o00 = (p00 >> 8u32) & mask
+    let o01 = (p01 >> 8u32) & mask
+    let o10 = (p10 >> 8u32) & mask
+    let o11 = (p11 >> 8u32) & mask
+    let so = (((o00 + o01) + (o10 + o11)) + round) >> 2u32
+    (se & mask) | ((so & mask) << 8u32)
+}
+
+// Load eight consecutive output pixels' 2x2 source footprints (16 source
+// pixels per row) from two rows of an RGBA8 image.
+@inline(always)
+@overflow(wrap)
+priv fn mip_chain_load_pair8(
+    src: [u8],
+    r0: u64,
+    r1: u64,
+    s0: u64,
+) -> (simd<u32, 8>, simd<u32, 8>, simd<u32, 8>, simd<u32, 8>) {
+    let a0 = std.simd.u32x8.load(src, r0 + s0)
+    let b0 = std.simd.u32x8.load(src, r0 + s0 + 32u64)
+    let a1 = std.simd.u32x8.load(src, r1 + s0)
+    let b1 = std.simd.u32x8.load(src, r1 + s0 + 32u64)
+    let p00 = std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a0, 0u64), std.simd.u32x8.lane(a0, 2u64),
+        std.simd.u32x8.lane(a0, 4u64), std.simd.u32x8.lane(a0, 6u64),
+        std.simd.u32x8.lane(b0, 0u64), std.simd.u32x8.lane(b0, 2u64),
+        std.simd.u32x8.lane(b0, 4u64), std.simd.u32x8.lane(b0, 6u64),
+    ])
+    let p01 = std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a0, 1u64), std.simd.u32x8.lane(a0, 3u64),
+        std.simd.u32x8.lane(a0, 5u64), std.simd.u32x8.lane(a0, 7u64),
+        std.simd.u32x8.lane(b0, 1u64), std.simd.u32x8.lane(b0, 3u64),
+        std.simd.u32x8.lane(b0, 5u64), std.simd.u32x8.lane(b0, 7u64),
+    ])
+    let p10 = std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a1, 0u64), std.simd.u32x8.lane(a1, 2u64),
+        std.simd.u32x8.lane(a1, 4u64), std.simd.u32x8.lane(a1, 6u64),
+        std.simd.u32x8.lane(b1, 0u64), std.simd.u32x8.lane(b1, 2u64),
+        std.simd.u32x8.lane(b1, 4u64), std.simd.u32x8.lane(b1, 6u64),
+    ])
+    let p11 = std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a1, 1u64), std.simd.u32x8.lane(a1, 3u64),
+        std.simd.u32x8.lane(a1, 5u64), std.simd.u32x8.lane(a1, 7u64),
+        std.simd.u32x8.lane(b1, 1u64), std.simd.u32x8.lane(b1, 3u64),
+        std.simd.u32x8.lane(b1, 5u64), std.simd.u32x8.lane(b1, 7u64),
+    ])
+    (p00, p01, p10, p11)
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn mip_chain_srgb_lane(
     lin16: u32,
     lin: f32,
@@ -265,7 +326,7 @@ priv fn mip_chain_srgb_encode_rgb3(
 // Returns 1 on success, -1 on zero dimensions, bad pitch, OOB slice or
 // arithmetic overflow.  Nothing is written on failure.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rgba8_mip_downsample_box(
@@ -295,6 +356,14 @@ pub fn native_rsx_rgba8_mip_downsample_box(
         let r1 = y1.to_u64() * sp
         let drow = y.to_u64() * dp
         let x: u32 = 0u32
+        while x + 8u32 <= dst_w {
+            let x0 = x << 1u32
+            let s0 = x0.to_u64() * 4u64
+            let (p00, p01, p10, p11) = mip_chain_load_pair8(src, r0, r1, s0)
+            let packed = mip_chain_box4_rgba8x8(p00, p01, p10, p11)
+            std.simd.u32x8.store(packed, mut dst, drow + x.to_u64() * 4u64)
+            x += 8u32
+        }
         while x + 4u32 <= dst_w {
             let x0 = x << 1u32
             let s0 = x0.to_u64() * 4u64
@@ -382,7 +451,7 @@ pub fn native_rsx_rgba8_mip_downsample_box(
 // Returns 1 on success, -1 on invalid/OOB inputs.  Nothing is written on
 // failure.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rgba8_srgb_mip_downsample(
@@ -410,6 +479,104 @@ pub fn native_rsx_rgba8_srgb_mip_downsample(
         let r1 = y1.to_u64() * sp
         let drow = y.to_u64() * dp
         let x: u32 = 0u32
+        while x + 8u32 <= dst_w {
+            let x0 = x << 1u32
+            let s0 = x0.to_u64() * 4u64
+            let (p00v, p01v, p10v, p11v) = mip_chain_load_pair8(
+                src, r0, r1, s0,
+            )
+            let p00a = std.simd.u32x8.to_array(p00v)
+            let p01a = std.simd.u32x8.to_array(p01v)
+            let p10a = std.simd.u32x8.to_array(p10v)
+            let p11a = std.simd.u32x8.to_array(p11v)
+            let r16: [u32; 8] = [0u32; 8]
+            let g16: [u32; 8] = [0u32; 8]
+            let b16: [u32; 8] = [0u32; 8]
+            let avals: [u32; 8] = [0u32; 8]
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let a00 = p00a[k]
+                let a01 = p01a[k]
+                let a10 = p10a[k]
+                let a11 = p11a[k]
+                r16[k] = mip_chain_box4_u16(
+                    mip_chain_srgb_to_lin16((a00 & 0xFFu32).to_u8()),
+                    mip_chain_srgb_to_lin16((a01 & 0xFFu32).to_u8()),
+                    mip_chain_srgb_to_lin16((a10 & 0xFFu32).to_u8()),
+                    mip_chain_srgb_to_lin16((a11 & 0xFFu32).to_u8()),
+                )
+                g16[k] = mip_chain_box4_u16(
+                    mip_chain_srgb_to_lin16(((a00 >> 8u32) & 0xFFu32).to_u8()),
+                    mip_chain_srgb_to_lin16(((a01 >> 8u32) & 0xFFu32).to_u8()),
+                    mip_chain_srgb_to_lin16(((a10 >> 8u32) & 0xFFu32).to_u8()),
+                    mip_chain_srgb_to_lin16(((a11 >> 8u32) & 0xFFu32).to_u8()),
+                )
+                b16[k] = mip_chain_box4_u16(
+                    mip_chain_srgb_to_lin16(((a00 >> 16u32) & 0xFFu32).to_u8()),
+                    mip_chain_srgb_to_lin16(((a01 >> 16u32) & 0xFFu32).to_u8()),
+                    mip_chain_srgb_to_lin16(((a10 >> 16u32) & 0xFFu32).to_u8()),
+                    mip_chain_srgb_to_lin16(((a11 >> 16u32) & 0xFFu32).to_u8()),
+                )
+                avals[k] = ((a00 >> 24u32) + (a01 >> 24u32) +
+                    (a10 >> 24u32) + (a11 >> 24u32) + 2u32) >> 2u32
+                k += 1u64
+            }
+            let denom = std.simd.f32x8.splat(65535.0f32)
+            let t0v = std.simd.f32x8.splat(MIP_SRGB_T0)
+            let invv = std.simd.f32x8.splat(MIP_SRGB_INV_STEP)
+            let rlin_v = std.simd.f32x8.div(
+                std.simd.u32x8.to_f32(std.simd.u32x8.from_array(r16)),
+                denom,
+            )
+            let glin_v = std.simd.f32x8.div(
+                std.simd.u32x8.to_f32(std.simd.u32x8.from_array(g16)),
+                denom,
+            )
+            let blin_v = std.simd.f32x8.div(
+                std.simd.u32x8.to_f32(std.simd.u32x8.from_array(b16)),
+                denom,
+            )
+            let rt_v = std.simd.f32x8.sqrt(rlin_v)
+            let gt_v = std.simd.f32x8.sqrt(glin_v)
+            let bt_v = std.simd.f32x8.sqrt(blin_v)
+            let mr = std.simd.f32x8.sub(rt_v, t0v)
+            let mg = std.simd.f32x8.sub(gt_v, t0v)
+            let mb = std.simd.f32x8.sub(bt_v, t0v)
+            let rpos_v = std.simd.f32x8.mul(mr, invv)
+            let gpos_v = std.simd.f32x8.mul(mg, invv)
+            let bpos_v = std.simd.f32x8.mul(mb, invv)
+            let rlin = std.simd.f32x8.to_array(rlin_v)
+            let glin = std.simd.f32x8.to_array(glin_v)
+            let blin = std.simd.f32x8.to_array(blin_v)
+            let rt = std.simd.f32x8.to_array(rt_v)
+            let gt = std.simd.f32x8.to_array(gt_v)
+            let bt = std.simd.f32x8.to_array(bt_v)
+            let rpos = std.simd.f32x8.to_array(rpos_v)
+            let gpos = std.simd.f32x8.to_array(gpos_v)
+            let bpos = std.simd.f32x8.to_array(bpos_v)
+            let outs: [u32; 8] = [0u32; 8]
+            k = 0u64
+            while k < 8u64 {
+                let rr = mip_chain_srgb_lane(
+                    r16[k], rlin[k], rt[k], rpos[k],
+                )
+                let gg = mip_chain_srgb_lane(
+                    g16[k], glin[k], gt[k], gpos[k],
+                )
+                let bb = mip_chain_srgb_lane(
+                    b16[k], blin[k], bt[k], bpos[k],
+                )
+                outs[k] = rr | (gg << 8u32) | (bb << 16u32) |
+                    (avals[k] << 24u32)
+                k += 1u64
+            }
+            std.simd.u32x8.store(
+                std.simd.u32x8.from_array(outs),
+                mut dst,
+                drow + x.to_u64() * 4u64,
+            )
+            x += 8u32
+        }
         while x < dst_w {
             let x0 = x << 1u32
             let x1 = x0 + if src_w > 1u32 { 1u32 } else { 0u32 }
@@ -460,7 +627,7 @@ pub fn native_rsx_rgba8_srgb_mip_downsample(
 // Returns 1 on success, -1 on invalid/OOB inputs.  Nothing is written on
 // failure.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_normal_map_mip_downsample(
@@ -488,6 +655,12 @@ pub fn native_rsx_normal_map_mip_downsample(
     let eps = std.simd.f32x4.splat(1.0e-12f32)
     let half = std.simd.f32x4.splat(0.5f32)
     let c255 = std.simd.f32x4.splat(255.0f32)
+    let two8 = std.simd.f32x8.splat(2.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let eps8 = std.simd.f32x8.splat(1.0e-12f32)
+    let half8 = std.simd.f32x8.splat(0.5f32)
+    let c255_8 = std.simd.f32x8.splat(255.0f32)
     let y: u32 = 0u32
     while y < dst_h {
         let y0 = y << 1u32
@@ -496,6 +669,210 @@ pub fn native_rsx_normal_map_mip_downsample(
         let r1 = y1.to_u64() * sp
         let drow = y.to_u64() * dp
         let x: u32 = 0u32
+        while x + 8u32 <= dst_w {
+            let x0 = x << 1u32
+            let s0 = x0.to_u64() * 4u64
+            let (p00v, p01v, p10v, p11v) = mip_chain_load_pair8(
+                src, r0, r1, s0,
+            )
+            let mask8 = std.simd.u32x8.splat(0xFFu32)
+            let x00 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32(p00v & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let x01 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32(p01v & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let x10 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32(p10v & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let x11 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32(p11v & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let sx = std.simd.f32x8.add(
+                std.simd.f32x8.add(std.simd.f32x8.add(x00, x01), x10),
+                x11,
+            )
+
+            let y00 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32((p00v >> 8u32) & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let y01 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32((p01v >> 8u32) & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let y10 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32((p10v >> 8u32) & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let y11 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32((p11v >> 8u32) & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let sy = std.simd.f32x8.add(
+                std.simd.f32x8.add(std.simd.f32x8.add(y00, y01), y10),
+                y11,
+            )
+
+            let z00 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32((p00v >> 16u32) & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let z01 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32((p01v >> 16u32) & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let z10 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32((p10v >> 16u32) & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let z11 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.div(
+                        std.simd.u32x8.to_f32((p11v >> 16u32) & mask8), c255_8,
+                    ),
+                    two8,
+                ),
+                one8,
+            )
+            let sz = std.simd.f32x8.add(
+                std.simd.f32x8.add(std.simd.f32x8.add(z00, z01), z10),
+                z11,
+            )
+
+            let len2 = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(sx, sx),
+                    std.simd.f32x8.mul(sy, sy),
+                ),
+                std.simd.f32x8.mul(sz, sz),
+            )
+            let ok = len2 >= eps8
+            let safe_len2 = std.simd.f32x8.select(ok, len2, one8)
+            let inv = std.simd.f32x8.div(
+                one8, std.simd.f32x8.sqrt(safe_len2),
+            )
+            let nx = std.simd.f32x8.select(
+                ok, std.simd.f32x8.mul(sx, inv), zero8,
+            )
+            let ny = std.simd.f32x8.select(
+                ok, std.simd.f32x8.mul(sy, inv), zero8,
+            )
+            let nz = std.simd.f32x8.select(
+                ok, std.simd.f32x8.mul(sz, inv), one8,
+            )
+            let nr = std.simd.f32x8.mul(
+                std.simd.f32x8.clamp(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(nx, half8), half8,
+                    ),
+                    0.0f32,
+                    1.0f32,
+                ),
+                c255_8,
+            )
+            let ng = std.simd.f32x8.mul(
+                std.simd.f32x8.clamp(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(ny, half8), half8,
+                    ),
+                    0.0f32,
+                    1.0f32,
+                ),
+                c255_8,
+            )
+            let nb = std.simd.f32x8.mul(
+                std.simd.f32x8.clamp(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(nz, half8), half8,
+                    ),
+                    0.0f32,
+                    1.0f32,
+                ),
+                c255_8,
+            )
+            let rarr = std.simd.f32x8.to_array(nr)
+            let garr = std.simd.f32x8.to_array(ng)
+            let barr = std.simd.f32x8.to_array(nb)
+            let avg = std.simd.u32x8.to_array(
+                mip_chain_box4_rgba8x8(p00v, p01v, p10v, p11v) >> 24u32,
+            )
+            let outs: [u32; 8] = [0u32; 8]
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let rr = std.f32.to_u32_sat(std.f32.round(rarr[k]))
+                let gg = std.f32.to_u32_sat(std.f32.round(garr[k]))
+                let bb = std.f32.to_u32_sat(std.f32.round(barr[k]))
+                outs[k] = rr | (gg << 8u32) | (bb << 16u32) |
+                    (avg[k] << 24u32)
+                k += 1u64
+            }
+            std.simd.u32x8.store(
+                std.simd.u32x8.from_array(outs),
+                mut dst,
+                drow + x.to_u64() * 4u64,
+            )
+            x += 8u32
+        }
         while x + 4u32 <= dst_w {
             let x0 = x << 1u32
             let s0 = x0.to_u64() * 4u64
@@ -879,7 +1256,7 @@ pub fn native_rsx_normal_map_mip_downsample(
 // Returns total byte size (<= 0x7FFFFFFF) on success, or -1 on invalid args,
 // overflow, or too-short output slices.  Nothing is written on failure.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_mip_layout(

@@ -39,7 +39,7 @@ namespace ps3_rsx_backend
 //  -1i32  on invalid stride (< 3), output capacity < 6, count too large for
 //         i32, or source slice OOB (output untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_aabb_xyz_f32x4(
@@ -70,8 +70,8 @@ pub fn native_rsx_compute_aabb_xyz_f32x4(
         return -1i32
     }
 
-    let pos_inf = std.simd.f32x4.splat(std.f32.INFINITY)
-    let neg_inf = std.simd.f32x4.splat(std.f32.NEG_INFINITY)
+    let pos_inf = std.simd.f32x8.splat(std.f32.INFINITY)
+    let neg_inf = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
     let acc_min_x = pos_inf
     let acc_min_y = pos_inf
     let acc_min_z = pos_inf
@@ -81,56 +81,56 @@ pub fn native_rsx_compute_aabb_xyz_f32x4(
     let seen = false
 
     let i: u64 = 0u64
-    while i + 4u64 <= n {
+    while i + 8u64 <= n {
         let b0 = i * stride
         let b1 = b0 + stride
         let b2 = b1 + stride
         let b3 = b2 + stride
-        let x = std.simd.f32x4.from_array([
-            pos_xyz[b0],
-            pos_xyz[b1],
-            pos_xyz[b2],
-            pos_xyz[b3],
+        let b4 = b3 + stride
+        let b5 = b4 + stride
+        let b6 = b5 + stride
+        let b7 = b6 + stride
+        let x = std.simd.f32x8.from_array([
+            pos_xyz[b0], pos_xyz[b1], pos_xyz[b2], pos_xyz[b3],
+            pos_xyz[b4], pos_xyz[b5], pos_xyz[b6], pos_xyz[b7],
         ])
-        let y = std.simd.f32x4.from_array([
-            pos_xyz[b0 + 1u64],
-            pos_xyz[b1 + 1u64],
-            pos_xyz[b2 + 1u64],
-            pos_xyz[b3 + 1u64],
+        let y = std.simd.f32x8.from_array([
+            pos_xyz[b0 + 1u64], pos_xyz[b1 + 1u64], pos_xyz[b2 + 1u64],
+            pos_xyz[b3 + 1u64], pos_xyz[b4 + 1u64], pos_xyz[b5 + 1u64],
+            pos_xyz[b6 + 1u64], pos_xyz[b7 + 1u64],
         ])
-        let z = std.simd.f32x4.from_array([
-            pos_xyz[b0 + 2u64],
-            pos_xyz[b1 + 2u64],
-            pos_xyz[b2 + 2u64],
-            pos_xyz[b3 + 2u64],
+        let z = std.simd.f32x8.from_array([
+            pos_xyz[b0 + 2u64], pos_xyz[b1 + 2u64], pos_xyz[b2 + 2u64],
+            pos_xyz[b3 + 2u64], pos_xyz[b4 + 2u64], pos_xyz[b5 + 2u64],
+            pos_xyz[b6 + 2u64], pos_xyz[b7 + 2u64],
         ])
         // NaN != NaN: a lane is valid only when all three components compare
         // equal to themselves.
         let good = (x == x) & (y == y) & (z == z)
-        if std.simd.boolx4.bitmask(good) != 0u32 {
+        if std.simd.boolx8.bitmask(good) != 0u32 {
             seen = true
         }
-        let min_x = std.simd.f32x4.select(good, x, pos_inf)
-        let min_y = std.simd.f32x4.select(good, y, pos_inf)
-        let min_z = std.simd.f32x4.select(good, z, pos_inf)
-        let max_x = std.simd.f32x4.select(good, x, neg_inf)
-        let max_y = std.simd.f32x4.select(good, y, neg_inf)
-        let max_z = std.simd.f32x4.select(good, z, neg_inf)
-        acc_min_x = std.simd.f32x4.min(acc_min_x, min_x)
-        acc_min_y = std.simd.f32x4.min(acc_min_y, min_y)
-        acc_min_z = std.simd.f32x4.min(acc_min_z, min_z)
-        acc_max_x = std.simd.f32x4.max(acc_max_x, max_x)
-        acc_max_y = std.simd.f32x4.max(acc_max_y, max_y)
-        acc_max_z = std.simd.f32x4.max(acc_max_z, max_z)
-        i += 4u64
+        let min_x = std.simd.f32x8.select(good, x, pos_inf)
+        let min_y = std.simd.f32x8.select(good, y, pos_inf)
+        let min_z = std.simd.f32x8.select(good, z, pos_inf)
+        let max_x = std.simd.f32x8.select(good, x, neg_inf)
+        let max_y = std.simd.f32x8.select(good, y, neg_inf)
+        let max_z = std.simd.f32x8.select(good, z, neg_inf)
+        acc_min_x = std.simd.f32x8.min(acc_min_x, min_x)
+        acc_min_y = std.simd.f32x8.min(acc_min_y, min_y)
+        acc_min_z = std.simd.f32x8.min(acc_min_z, min_z)
+        acc_max_x = std.simd.f32x8.max(acc_max_x, max_x)
+        acc_max_y = std.simd.f32x8.max(acc_max_y, max_y)
+        acc_max_z = std.simd.f32x8.max(acc_max_z, max_z)
+        i += 8u64
     }
 
-    let min_x = std.simd.f32x4.reduce_min(acc_min_x)
-    let min_y = std.simd.f32x4.reduce_min(acc_min_y)
-    let min_z = std.simd.f32x4.reduce_min(acc_min_z)
-    let max_x = std.simd.f32x4.reduce_max(acc_max_x)
-    let max_y = std.simd.f32x4.reduce_max(acc_max_y)
-    let max_z = std.simd.f32x4.reduce_max(acc_max_z)
+    let min_x = std.simd.f32x8.reduce_min(acc_min_x)
+    let min_y = std.simd.f32x8.reduce_min(acc_min_y)
+    let min_z = std.simd.f32x8.reduce_min(acc_min_z)
+    let max_x = std.simd.f32x8.reduce_max(acc_max_x)
+    let max_y = std.simd.f32x8.reduce_max(acc_max_y)
+    let max_z = std.simd.f32x8.reduce_max(acc_max_z)
 
     while i < n {
         let off = i * stride
@@ -186,7 +186,7 @@ pub fn native_rsx_compute_aabb_xyz_f32x4(
 // Returns `count` on success, 0 when `count == 0`, or -1 on underflow / OOB /
 // count overflow (nothing written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rebase_indices_u16(
@@ -213,6 +213,17 @@ pub fn native_rsx_rebase_indices_u16(
     // Pass 1: validate every index before writing anything.
     let i: u64 = 0u64
     if restart_en != 0u32 {
+        while i + 32u64 <= n {
+            let v0 = std.simd.u16x16.load_slice(idx, i)
+            let v1 = std.simd.u16x16.load_slice(idx, i + 16u64)
+            let ok0 = (v0 >= base_vec) | (v0 == restart_vec)
+            let ok1 = (v1 >= base_vec) | (v1 == restart_vec)
+            if std.simd.boolx16.bitmask(ok0) != 0xFFFFu32 ||
+                std.simd.boolx16.bitmask(ok1) != 0xFFFFu32 {
+                return -1i32
+            }
+            i += 32u64
+        }
         while i + 16u64 <= n {
             let v = std.simd.u16x16.load_slice(idx, i)
             let ok = (v >= base_vec) | (v == restart_vec)
@@ -229,6 +240,15 @@ pub fn native_rsx_rebase_indices_u16(
             i += 1u64
         }
     } else {
+        while i + 32u64 <= n {
+            let v0 = std.simd.u16x16.load_slice(idx, i)
+            let v1 = std.simd.u16x16.load_slice(idx, i + 16u64)
+            if std.simd.boolx16.bitmask(v0 >= base_vec) != 0xFFFFu32 ||
+                std.simd.boolx16.bitmask(v1 >= base_vec) != 0xFFFFu32 {
+                return -1i32
+            }
+            i += 32u64
+        }
         while i + 16u64 <= n {
             let v = std.simd.u16x16.load_slice(idx, i)
             if std.simd.boolx16.bitmask(v >= base_vec) != 0xFFFFu32 {
@@ -247,6 +267,25 @@ pub fn native_rsx_rebase_indices_u16(
     // Pass 2: subtract the base, preserving restart sentinels.
     i = 0u64
     if restart_en != 0u32 {
+        while i + 32u64 <= n {
+            let v0 = std.simd.u16x16.load_slice(idx, i)
+            let v1 = std.simd.u16x16.load_slice(idx, i + 16u64)
+            let sub0 = v0 - base_vec
+            let sub1 = v1 - base_vec
+            let is_r0 = v0 == restart_vec
+            let is_r1 = v1 == restart_vec
+            std.simd.u16x16.store_slice(
+                std.simd.u16x16.select(is_r0, v0, sub0),
+                mut idx,
+                i,
+            )
+            std.simd.u16x16.store_slice(
+                std.simd.u16x16.select(is_r1, v1, sub1),
+                mut idx,
+                i + 16u64,
+            )
+            i += 32u64
+        }
         while i + 16u64 <= n {
             let v = std.simd.u16x16.load_slice(idx, i)
             let sub = v - base_vec
@@ -266,6 +305,13 @@ pub fn native_rsx_rebase_indices_u16(
             i += 1u64
         }
     } else {
+        while i + 32u64 <= n {
+            let v0 = std.simd.u16x16.load_slice(idx, i)
+            let v1 = std.simd.u16x16.load_slice(idx, i + 16u64)
+            std.simd.u16x16.store_slice(v0 - base_vec, mut idx, i)
+            std.simd.u16x16.store_slice(v1 - base_vec, mut idx, i + 16u64)
+            i += 32u64
+        }
         while i + 16u64 <= n {
             let v = std.simd.u16x16.load_slice(idx, i)
             std.simd.u16x16.store_slice(v - base_vec, mut idx, i)
@@ -291,7 +337,7 @@ pub fn native_rsx_rebase_indices_u16(
 // bytes written (`count * attr_bytes`), 0 for `count == 0`, or -1 on invalid
 // attribute width / stride / OOB / i32 overflow (nothing written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_deinterleave_vtx_attrib(
@@ -356,36 +402,46 @@ pub fn native_rsx_deinterleave_vtx_attrib(
             i += 1u64
         }
     } else if attr_bytes == 16u32 {
+        let s_off = off
+        let d_off: u64 = 0u64
         while i < n {
-            let s_off = i * stride + off
-            let d_off = i * 16u64
             let v = std.simd.u8x16.load(src, s_off)
             std.simd.u8x16.store(v, mut dst, d_off)
+            s_off += stride
+            d_off += 16u64
             i += 1u64
         }
     } else if attr_bytes == 8u32 {
+        let s_off = off
+        let d_off: u64 = 0u64
         while i < n {
-            let s_off = i * stride + off
             let v = std.bytes.load_u64_le(src, s_off)
-            std.bytes.store_u64_le_slice(mut dst, i * 8u64, v)
+            std.bytes.store_u64_le_slice(mut dst, d_off, v)
+            s_off += stride
+            d_off += 8u64
             i += 1u64
         }
     } else if attr_bytes == 4u32 {
+        let s_off = off
+        let d_off: u64 = 0u64
         while i < n {
-            let s_off = i * stride + off
             let v = std.bytes.load_u32_le(src, s_off)
-            std.bytes.store_u32_le_slice(mut dst, i * 4u64, v)
+            std.bytes.store_u32_le_slice(mut dst, d_off, v)
+            s_off += stride
+            d_off += 4u64
             i += 1u64
         }
     } else {
         // attr_bytes == 12: one 8-byte move plus one 4-byte move per vertex.
+        let s_off = off
+        let d_off: u64 = 0u64
         while i < n {
-            let s_off = i * stride + off
             let lo = std.bytes.load_u64_le(src, s_off)
             let hi = std.bytes.load_u32_le(src, s_off + 8u64)
-            let d_off = i * 12u64
             std.bytes.store_u64_le_slice(mut dst, d_off, lo)
             std.bytes.store_u32_le_slice(mut dst, d_off + 8u64, hi)
+            s_off += stride
+            d_off += 12u64
             i += 1u64
         }
     }
@@ -403,7 +459,7 @@ pub fn native_rsx_deinterleave_vtx_attrib(
 // the index buffer is too short for `tri_count * 3` indices or `tri_count`
 // exceeds the i32 return range.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_count_degenerate_tris_u16(
@@ -423,6 +479,28 @@ pub fn native_rsx_count_degenerate_tris_u16(
 
     let degenerate: u64 = 0u64
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let b = i * 3u64
+        let av: [u16; 16] = [0u16; 16]
+        let bv: [u16; 16] = [0u16; 16]
+        let cv: [u16; 16] = [0u16; 16]
+        let k: u64 = 0u64
+        while k < 16u64 {
+            let p = b + k * 3u64
+            av[k] = idx[p]
+            bv[k] = idx[p + 1u64]
+            cv[k] = idx[p + 2u64]
+            k += 1u64
+        }
+        let va = std.simd.u16x16.from_array(av)
+        let vb = std.simd.u16x16.from_array(bv)
+        let vc = std.simd.u16x16.from_array(cv)
+        let deg = (va == vb) | (vb == vc) | (va == vc)
+        degenerate += std.u32.popcount(
+            std.simd.boolx16.bitmask(deg),
+        ).to_u64()
+        i += 16u64
+    }
     while i + 4u64 <= n {
         let b = i * 3u64
         let a0 = idx[b]

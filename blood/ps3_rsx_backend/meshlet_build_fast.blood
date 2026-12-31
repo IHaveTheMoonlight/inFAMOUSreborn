@@ -17,6 +17,112 @@ namespace ps3_rsx_backend
 // returns -1 on invalid arguments / OOB (leaving caller buffers untouched).
 // ============================================================================
 
+@inline(always)
+@overflow(wrap)
+priv fn mlt_k_match_block(
+    uniq: [u16],
+    off: u64,
+    idx: simd<u16, 16>,
+    limit: simd<u16, 16>,
+    av: simd<u16, 16>,
+    bv: simd<u16, 16>,
+    cv: simd<u16, 16>,
+) -> (u32, u32, u32) {
+    let u = std.simd.u16x16.load_slice(uniq, off)
+    let active = idx < limit
+    (
+        std.simd.boolx16.bitmask(active & (u == av)),
+        std.simd.boolx16.bitmask(active & (u == bv)),
+        std.simd.boolx16.bitmask(active & (u == cv)),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlt_k_highest_bit(mask: u32) -> i32 {
+    if mask == 0u32 {
+        return -1i32
+    }
+    (31u32 - std.u32.leading_zeros(mask)).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlt_k_copy_uniq(
+    uniq: [u16],
+    mut dst: [u16],
+    dst_off: u64,
+    count: u32,
+) {
+    let n = count.to_u64()
+    let k: u64 = 0u64
+    while k + 16u64 <= n {
+        let v = std.simd.u16x16.load_slice(uniq, k)
+        std.simd.u16x16.store_slice(v, mut dst, dst_off + k)
+        k += 16u64
+    }
+    while k < n {
+        dst[dst_off + k] = uniq[k]
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlt_k_load_xyz8(
+    xyz: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let p0 = std.simd.f32x8.load_slice(xyz, base)
+    let p1 = std.simd.f32x8.load_slice(xyz, base + 8u64)
+    let p2 = std.simd.f32x8.load_slice(xyz, base + 16u64)
+    let x = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 0u64), std.simd.f32x8.lane(p0, 3u64),
+        std.simd.f32x8.lane(p0, 6u64), std.simd.f32x8.lane(p1, 1u64),
+        std.simd.f32x8.lane(p1, 4u64), std.simd.f32x8.lane(p1, 7u64),
+        std.simd.f32x8.lane(p2, 2u64), std.simd.f32x8.lane(p2, 5u64),
+    ])
+    let y = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 1u64), std.simd.f32x8.lane(p0, 4u64),
+        std.simd.f32x8.lane(p0, 7u64), std.simd.f32x8.lane(p1, 2u64),
+        std.simd.f32x8.lane(p1, 5u64), std.simd.f32x8.lane(p2, 0u64),
+        std.simd.f32x8.lane(p2, 3u64), std.simd.f32x8.lane(p2, 6u64),
+    ])
+    let z = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 2u64), std.simd.f32x8.lane(p0, 5u64),
+        std.simd.f32x8.lane(p1, 0u64), std.simd.f32x8.lane(p1, 3u64),
+        std.simd.f32x8.lane(p1, 6u64), std.simd.f32x8.lane(p2, 1u64),
+        std.simd.f32x8.lane(p2, 4u64), std.simd.f32x8.lane(p2, 7u64),
+    ])
+    (x, y, z)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlt_k_gather_verts8(
+    positions_xyz: [f32],
+    unique_verts: [u16],
+    vo: u64,
+    k0: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let ax: [f32; 8] = [0.0f32; 8]
+    let ay: [f32; 8] = [0.0f32; 8]
+    let az: [f32; 8] = [0.0f32; 8]
+    let j: u64 = 0u64
+    while j < 8u64 {
+        let gv = unique_verts[vo + k0 + j].to_u64() * 3u64
+        ax[j] = positions_xyz[gv]
+        ay[j] = positions_xyz[gv + 1u64]
+        az[j] = positions_xyz[gv + 2u64]
+        j += 1u64
+    }
+    (
+        std.simd.f32x8.from_array(ax),
+        std.simd.f32x8.from_array(ay),
+        std.simd.f32x8.from_array(az),
+    )
+}
+
 // ----------------------------------------------------------------------------
 // Greedy meshlet packing pass. When `write_outputs` is false this is a dry run
 // that validates max_meshlets / out_unique_verts capacity without touching any
@@ -42,6 +148,22 @@ priv fn mlt_build_pass(
     let cur_tri_offset: u32 = 0u32
     let meshlet_count: u32 = 0u32
     let unique_offset: u64 = 0u64
+    let idx0 = std.simd.u16x16.from_array([
+        0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16,
+        8u16, 9u16, 10u16, 11u16, 12u16, 13u16, 14u16, 15u16,
+    ])
+    let idx1 = std.simd.u16x16.from_array([
+        16u16, 17u16, 18u16, 19u16, 20u16, 21u16, 22u16, 23u16,
+        24u16, 25u16, 26u16, 27u16, 28u16, 29u16, 30u16, 31u16,
+    ])
+    let idx2 = std.simd.u16x16.from_array([
+        32u16, 33u16, 34u16, 35u16, 36u16, 37u16, 38u16, 39u16,
+        40u16, 41u16, 42u16, 43u16, 44u16, 45u16, 46u16, 47u16,
+    ])
+    let idx3 = std.simd.u16x16.from_array([
+        48u16, 49u16, 50u16, 51u16, 52u16, 53u16, 54u16, 55u16,
+        56u16, 57u16, 58u16, 59u16, 60u16, 61u16, 62u16, 63u16,
+    ])
 
     let tri_index: u64 = 0u64
     while tri_index < tri_count {
@@ -54,19 +176,65 @@ priv fn mlt_build_pass(
         let fa: i32 = -1i32
         let fb: i32 = -1i32
         let fc: i32 = -1i32
-        let scan: u32 = 0u32
-        while scan < cur_verts {
-            let u = uniq[scan.to_u64()]
-            if u == a {
-                fa = scan.to_i32()
+        if cur_verts > 0u32 {
+            let limit = std.simd.u16x16.splat(cur_verts.to_u16())
+            let av = std.simd.u16x16.splat(a)
+            let bv = std.simd.u16x16.splat(b)
+            let cv = std.simd.u16x16.splat(c)
+            let (m0a, m0b, m0c) = mlt_k_match_block(
+                uniq, 0u64, idx0, limit, av, bv, cv,
+            )
+            if m0a != 0u32 {
+                fa = mlt_k_highest_bit(m0a)
             }
-            if u == b {
-                fb = scan.to_i32()
+            if m0b != 0u32 {
+                fb = mlt_k_highest_bit(m0b)
             }
-            if u == c {
-                fc = scan.to_i32()
+            if m0c != 0u32 {
+                fc = mlt_k_highest_bit(m0c)
             }
-            scan += 1u32
+            if cur_verts > 16u32 {
+                let (m1a, m1b, m1c) = mlt_k_match_block(
+                    uniq, 16u64, idx1, limit, av, bv, cv,
+                )
+                if m1a != 0u32 {
+                    fa = 16i32 + mlt_k_highest_bit(m1a)
+                }
+                if m1b != 0u32 {
+                    fb = 16i32 + mlt_k_highest_bit(m1b)
+                }
+                if m1c != 0u32 {
+                    fc = 16i32 + mlt_k_highest_bit(m1c)
+                }
+            }
+            if cur_verts > 32u32 {
+                let (m2a, m2b, m2c) = mlt_k_match_block(
+                    uniq, 32u64, idx2, limit, av, bv, cv,
+                )
+                if m2a != 0u32 {
+                    fa = 32i32 + mlt_k_highest_bit(m2a)
+                }
+                if m2b != 0u32 {
+                    fb = 32i32 + mlt_k_highest_bit(m2b)
+                }
+                if m2c != 0u32 {
+                    fc = 32i32 + mlt_k_highest_bit(m2c)
+                }
+            }
+            if cur_verts > 48u32 {
+                let (m3a, m3b, m3c) = mlt_k_match_block(
+                    uniq, 48u64, idx3, limit, av, bv, cv,
+                )
+                if m3a != 0u32 {
+                    fa = 48i32 + mlt_k_highest_bit(m3a)
+                }
+                if m3b != 0u32 {
+                    fb = 48i32 + mlt_k_highest_bit(m3b)
+                }
+                if m3c != 0u32 {
+                    fc = 48i32 + mlt_k_highest_bit(m3c)
+                }
+            }
         }
         let have_a = fa >= 0i32
         let have_b = fb >= 0i32
@@ -103,12 +271,9 @@ priv fn mlt_build_pass(
                 out_meshlets4[m4 + 1u64] = cur_verts
                 out_meshlets4[m4 + 2u64] = cur_tri_offset
                 out_meshlets4[m4 + 3u64] = cur_tris
-                let k: u32 = 0u32
-                while k < cur_verts {
-                    out_unique_verts[unique_offset + k.to_u64()] =
-                        uniq[k.to_u64()]
-                    k += 1u32
-                }
+                mlt_k_copy_uniq(
+                    uniq, mut out_unique_verts, unique_offset, cur_verts,
+                )
             }
             unique_offset = next_unique_offset
             meshlet_count += 1u32
@@ -176,12 +341,9 @@ priv fn mlt_build_pass(
             out_meshlets4[m4 + 1u64] = cur_verts
             out_meshlets4[m4 + 2u64] = cur_tri_offset
             out_meshlets4[m4 + 3u64] = cur_tris
-            let k: u32 = 0u32
-            while k < cur_verts {
-                out_unique_verts[unique_offset + k.to_u64()] =
-                    uniq[k.to_u64()]
-                k += 1u32
-            }
+            mlt_k_copy_uniq(
+                uniq, mut out_unique_verts, unique_offset, cur_verts,
+            )
         }
         unique_offset = next_unique_offset
         meshlet_count += 1u32
@@ -205,7 +367,7 @@ priv fn mlt_build_pass(
 // out_unique_verts capacity is exceeded (outputs untouched), or -1 on invalid
 // parameters / slice OOB (outputs untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_build_meshlets_u16(
@@ -322,7 +484,7 @@ priv fn mlt_face_normal(
 // Returns meshlet_count, or -1 on invalid metadata / slice OOB (all meshlets
 // are validated before any output is written).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_meshlet_bounds(
@@ -371,6 +533,17 @@ pub fn native_rsx_compute_meshlet_bounds(
         if total_verts < 65536u64 {
             let limit_u = std.simd.u16x16.splat(total_verts.to_u16())
             let k: u64 = 0u64
+            while k + 32u64 <= vcount {
+                let uv0 = std.simd.u16x16.load_slice(unique_verts, vo + k)
+                let uv1 = std.simd.u16x16.load_slice(
+                    unique_verts, vo + k + 16u64,
+                )
+                if std.simd.boolx16.bitmask(uv0 >= limit_u) != 0u32 ||
+                    std.simd.boolx16.bitmask(uv1 >= limit_u) != 0u32 {
+                    return -1i32
+                }
+                k += 32u64
+            }
             while k + 16u64 <= vcount {
                 let uv = std.simd.u16x16.load_slice(unique_verts, vo + k)
                 if std.simd.boolx16.bitmask(uv >= limit_u) != 0u32 {
@@ -388,6 +561,19 @@ pub fn native_rsx_compute_meshlet_bounds(
         if vcount < 256u64 {
             let hi = (vcount - 1u64).to_u8()
             let j: u64 = 0u64
+            while j + 64u64 <= lcount {
+                let lv0 = std.simd.u8x32.load(local_tris, lbase + j)
+                let lv1 = std.simd.u8x32.load(local_tris, lbase + j + 32u64)
+                if std.simd.boolx32.bitmask(
+                    std.simd.u8x32.in_range(lv0, 0u8, hi),
+                ) != 0xFFFFFFFFu32 ||
+                    std.simd.boolx32.bitmask(
+                        std.simd.u8x32.in_range(lv1, 0u8, hi),
+                    ) != 0xFFFFFFFFu32 {
+                    return -1i32
+                }
+                j += 64u64
+            }
             while j + 16u64 <= lcount {
                 let lv = std.simd.u8x16.load(local_tris, lbase + j)
                 if std.simd.boolx16.bitmask(
@@ -419,13 +605,33 @@ pub fn native_rsx_compute_meshlet_bounds(
         let to = meshlets4[m4 + 2u64].to_u64()
         let tcount = meshlets4[m4 + 3u64].to_u64()
 
-        let min_x = std.f32.INFINITY
-        let min_y = std.f32.INFINITY
-        let min_z = std.f32.INFINITY
-        let max_x = std.f32.NEG_INFINITY
-        let max_y = std.f32.NEG_INFINITY
-        let max_z = std.f32.NEG_INFINITY
+        let pos_inf8 = std.simd.f32x8.splat(std.f32.INFINITY)
+        let neg_inf8 = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+        let min_xv = pos_inf8
+        let min_yv = pos_inf8
+        let min_zv = pos_inf8
+        let max_xv = neg_inf8
+        let max_yv = neg_inf8
+        let max_zv = neg_inf8
         let k: u64 = 0u64
+        while k + 8u64 <= vcount {
+            let (px, py, pz) = mlt_k_gather_verts8(
+                positions_xyz, unique_verts, vo, k,
+            )
+            min_xv = std.simd.f32x8.min(min_xv, px)
+            min_yv = std.simd.f32x8.min(min_yv, py)
+            min_zv = std.simd.f32x8.min(min_zv, pz)
+            max_xv = std.simd.f32x8.max(max_xv, px)
+            max_yv = std.simd.f32x8.max(max_yv, py)
+            max_zv = std.simd.f32x8.max(max_zv, pz)
+            k += 8u64
+        }
+        let min_x = std.simd.f32x8.reduce_min(min_xv)
+        let min_y = std.simd.f32x8.reduce_min(min_yv)
+        let min_z = std.simd.f32x8.reduce_min(min_zv)
+        let max_x = std.simd.f32x8.reduce_max(max_xv)
+        let max_y = std.simd.f32x8.reduce_max(max_yv)
+        let max_z = std.simd.f32x8.reduce_max(max_zv)
         while k < vcount {
             let gv = unique_verts[vo + k].to_u64() * 3u64
             let px = positions_xyz[gv]
@@ -443,8 +649,29 @@ pub fn native_rsx_compute_meshlet_bounds(
         let cy = (min_y + max_y) * 0.5f32
         let cz = (min_z + max_z) * 0.5f32
 
-        let max_d2: f32 = 0.0f32
+        let cx8 = std.simd.f32x8.splat(cx)
+        let cy8 = std.simd.f32x8.splat(cy)
+        let cz8 = std.simd.f32x8.splat(cz)
+        let max_d2v = std.simd.f32x8.splat(0.0f32)
         k = 0u64
+        while k + 8u64 <= vcount {
+            let (px, py, pz) = mlt_k_gather_verts8(
+                positions_xyz, unique_verts, vo, k,
+            )
+            let dx = std.simd.f32x8.sub(px, cx8)
+            let dy = std.simd.f32x8.sub(py, cy8)
+            let dz = std.simd.f32x8.sub(pz, cz8)
+            let d2 = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(dx, dx),
+                    std.simd.f32x8.mul(dy, dy),
+                ),
+                std.simd.f32x8.mul(dz, dz),
+            )
+            max_d2v = std.simd.f32x8.max(max_d2v, d2)
+            k += 8u64
+        }
+        let max_d2 = std.simd.f32x8.reduce_max(max_d2v)
         while k < vcount {
             let gv = unique_verts[vo + k].to_u64() * 3u64
             let dx = positions_xyz[gv] - cx
@@ -493,8 +720,26 @@ pub fn native_rsx_compute_meshlet_bounds(
             axis_x = sum_x * inv_len
             axis_y = sum_y * inv_len
             axis_z = sum_z * inv_len
-            let min_dot = std.f32.INFINITY
+            let axis_x8 = std.simd.f32x8.splat(axis_x)
+            let axis_y8 = std.simd.f32x8.splat(axis_y)
+            let axis_z8 = std.simd.f32x8.splat(axis_z)
+            let min_dot_v = std.simd.f32x8.splat(std.f32.INFINITY)
             t = 0u64
+            if cache_ok {
+                while t + 8u64 <= tcount {
+                    let (fx, fy, fz) = mlt_k_load_xyz8(fn_cache, t * 3u64)
+                    let d = std.simd.f32x8.add(
+                        std.simd.f32x8.add(
+                            std.simd.f32x8.mul(fx, axis_x8),
+                            std.simd.f32x8.mul(fy, axis_y8),
+                        ),
+                        std.simd.f32x8.mul(fz, axis_z8),
+                    )
+                    min_dot_v = std.simd.f32x8.min(min_dot_v, d)
+                    t += 8u64
+                }
+            }
+            let min_dot = std.simd.f32x8.reduce_min(min_dot_v)
             if cache_ok {
                 while t < tcount {
                     let ci = t * 3u64

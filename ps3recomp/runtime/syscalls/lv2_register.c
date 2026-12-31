@@ -1506,10 +1506,8 @@ static LV2_NOINLINE int spu_dispatch_frame_by_queue_slow(uint32_t comp_queue, ui
     }
 }
 
-int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
+static LV2_NOINLINE int spu_dispatch_frame_by_queue_enabled(uint32_t comp_queue, uint32_t work_ea)
 {
-    if (LV2_LIKELY(!lv2_env_bool(&s_env_rd_spu_interp, "RD_SPU_INTERP")))
-        return 0;
     /* A port send carries a new request; a receive-path re-run (work_ea 0)
      * only replays the last one and must not fabricate a completion. */
     const int fresh_request = work_ea != 0;
@@ -1520,6 +1518,16 @@ int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
     spu_thread_t* t = spu_find_connected_thread(comp_queue);
     if (!t || t->lifted_recv) return 0;   /* lifted threads receive the event themselves */
     return spu_dispatch_frame_by_queue_slow(comp_queue, work_ea, t, fresh_request);
+}
+
+int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
+{
+    /* Default-off leaf reject: one load/branch, no prologue, no stack frame. */
+    const int v = LV2_ATOM_LOAD_RLX(&s_env_rd_spu_interp);
+    if (LV2_LIKELY(v == 0)) return 0;
+    if (LV2_UNLIKELY(v < 0) && !lv2_env_bool(&s_env_rd_spu_interp, "RD_SPU_INTERP"))
+        return 0;
+    return spu_dispatch_frame_by_queue_enabled(comp_queue, work_ea);
 }
 
 /* sys_spu_thread_group_start(id) */
@@ -2220,6 +2228,27 @@ static LV2_NOINLINE void spu_evt_log_user(unsigned port, uint32_t spu_id, uint32
         fprintf(stderr, "[spu-evt] user port=%u spu=0x%X data0=0x%06X data1=0x%08X -> q=%u rc=0x%08X\n",
                 port, spu_id, value24, data, queue, result);
 }
+/* Task-exit handlers signal an LV2 flag, not an SPU user-event queue.
+ * 128 acknowledges the result; 192 is the impatient, no-ack form. Outlined so
+ * the per-event hot path does not reserve a ppu_context-sized stack frame and
+ * stack canary for it. */
+static LV2_NOINLINE int spu_deliver_task_exit_event(spu_context* spu, unsigned code, uint32_t value)
+{
+    uint32_t result = CELL_EINVAL;
+    if (spu->ch_out_mbox.count) {
+        uint32_t flag_id = spu_channel_read(&spu->ch_out_mbox);
+        uint32_t bit = value & 0xFFFFFFu;
+        if (bit < 64) {
+            ppu_context call = {0};
+            call.gpr[3] = flag_id;
+            call.gpr[4] = 1ull << bit;
+            result = (uint32_t)sys_event_flag_set(&call);
+        }
+    }
+    if (code == 128) spu_channel_write(&spu->ch_in_mbox, result);
+    return 1;
+}
+
 static int spu_deliver_user_event(spu_context* spu, uint32_t value)
 {
     extern uint32_t spurs_port_queue(uint32_t port);
@@ -2237,23 +2266,8 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
             return 0;
         }
     }
-    /* Task-exit handlers signal an LV2 flag, not an SPU user-event queue.
-     * 128 acknowledges the result; 192 is the impatient, no-ack form. */
-    if (code == 128 || code == 192) {
-        uint32_t result = CELL_EINVAL;
-        if (spu->ch_out_mbox.count) {
-            uint32_t flag_id = spu_channel_read(&spu->ch_out_mbox);
-            uint32_t bit = value & 0xFFFFFFu;
-            if (bit < 64) {
-                ppu_context call = {0};
-                call.gpr[3] = flag_id;
-                call.gpr[4] = 1ull << bit;
-                result = (uint32_t)sys_event_flag_set(&call);
-            }
-        }
-        if (code == 128) spu_channel_write(&spu->ch_in_mbox, result);
-        return 1;
-    }
+    if (code == 128 || code == 192)
+        return spu_deliver_task_exit_event(spu, code, value);
     if (code >= 128) return 0;
     uint32_t result = CELL_EINVAL;
     if (spu->ch_out_mbox.count) {

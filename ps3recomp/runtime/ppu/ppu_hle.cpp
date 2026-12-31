@@ -220,6 +220,14 @@ extern "C" __attribute__((weak)) unsigned char g_rsx_watch_pg[];
 extern "C" __attribute__((weak)) void          rsx_watch_on_write(uint32_t ea, uint32_t size);
 #endif
 
+#ifdef _MSC_VER
+#define HLE_NOINLINE __declspec(noinline)
+#define HLE_FORCEINLINE __forceinline
+#else
+#define HLE_NOINLINE __attribute__((noinline))
+#define HLE_FORCEINLINE inline __attribute__((always_inline))
+#endif
+
 #ifdef _WIN32
 static const int s_hle_rsx_watch_on = 1;
 #else
@@ -238,17 +246,14 @@ static inline void hle_rsx_watch_check(uint32_t ea, uint32_t size)
         rsx_watch_on_write(ea, size);
 }
 
-static inline void hle_vm_write64_fast(uint64_t a, uint64_t v)
+/* Cold half of the shared guest 64-bit store: flagged lines, non-lean mode,
+ * or non-standard VM limits. Kept out of line so the HLE dispatch hot paths
+ * inline the v243 lean store with no call and no extra frame. */
+HLE_NOINLINE static void hle_vm_write64_slow(uint64_t a, uint64_t v)
 {
     const uint32_t x = (uint32_t)a;
 #ifdef _WIN32
     if (__builtin_expect(g_v243a_sel == 3, 1)) {
-        /* g_v243a_stflag bit0 = SPU reservation, bit1 = null/wrap/RSX-watch-armed page. */
-        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
-            const uint64_t be = __builtin_bswap64(v);
-            memcpy(vm_base + x, &be, 8);
-            return;
-        }
         vm_write64(a, v);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         hle_rsx_watch_check(x, 8u);
@@ -256,11 +261,6 @@ static inline void hle_vm_write64_fast(uint64_t a, uint64_t v)
     }
 #else
     if (__builtin_expect(s_hle_v243_present && g_v243a_sel == 3, 1)) {
-        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
-            const uint64_t be = __builtin_bswap64(v);
-            memcpy(vm_base + x, &be, 8);
-            return;
-        }
         vm_write64(a, v);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         hle_rsx_watch_check(x, 8u);
@@ -283,11 +283,29 @@ static inline void hle_vm_write64_fast(uint64_t a, uint64_t v)
     hle_rsx_watch_check(x, 8u);
 }
 
-#ifdef _MSC_VER
-#define HLE_NOINLINE __declspec(noinline)
+static HLE_FORCEINLINE void hle_vm_write64_fast(uint64_t a, uint64_t v)
+{
+    const uint32_t x = (uint32_t)a;
+#ifdef _WIN32
+    if (__builtin_expect(g_v243a_sel == 3, 1)) {
+        /* g_v243a_stflag bit0 = SPU reservation, bit1 = null/wrap/RSX-watch-armed page. */
+        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
+            const uint64_t be = __builtin_bswap64(v);
+            memcpy(vm_base + x, &be, 8);
+            return;
+        }
+    }
 #else
-#define HLE_NOINLINE __attribute__((noinline))
+    if (__builtin_expect(s_hle_v243_present && g_v243a_sel == 3, 1)) {
+        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
+            const uint64_t be = __builtin_bswap64(v);
+            memcpy(vm_base + x, &be, 8);
+            return;
+        }
+    }
 #endif
+    hle_vm_write64_slow(a, v);
+}
 
 /* Breadcrumb for the crash reporter: the last firmware import dispatched, so a
  * host AV inside an HLE handler names the culprit NID/function. Isolated on its
@@ -1143,7 +1161,7 @@ HLE_NOINLINE static void ps3_hle_call_impl_ra(uint32_t nid, ppu_context* ctx, vo
     /* v98b FREEZE watchdog: which import this thread is inside, since when, with which args. */
     struct _FzGuard { ppu_context* c; uint64_t sv[6]; int on; ~_FzGuard() { if (on) ps3_fz_exit(c, sv); } } _fzg{ ctx, {0}, hle_fz_needed() };   /* v221B: on */
     if (__builtin_expect(_fzg.on, 0)) ps3_fz_enter(ctx, 2, nid, _fzg.sv);
-    if (ppu_gcm_pump) ppu_gcm_pump();
+    hle_gcm_pump_if_pending();
 
     if (__builtin_expect(nid == 0xE0998DBFu && s_tunerfix, 0)) {
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001112E;
@@ -1499,7 +1517,11 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
     void* const ra = __builtin_return_address(0);
     const int fm = __atomic_load_n(&s_hle_fast_mode, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(fm == 0 || (s_ab_active && (g_abx & 0x100) != 0) || !ctx, 0)) {
+    if (__builtin_expect(fm == 0 || !ctx, 0)) {
+        ps3_hle_call_slow(nid, ctx, ra);
+        return;
+    }
+    if (__builtin_expect(s_ab_active && (g_abx & 0x100) != 0, 0)) {
         ps3_hle_call_slow(nid, ctx, ra);
         return;
     }

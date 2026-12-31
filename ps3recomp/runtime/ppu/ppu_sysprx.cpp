@@ -24,8 +24,10 @@
 
 #ifdef _MSC_VER
 #define LWM_NOINLINE __declspec(noinline)
+#define LWM_FORCEINLINE __forceinline
 #else
 #define LWM_NOINLINE __attribute__((noinline))
+#define LWM_FORCEINLINE inline __attribute__((always_inline))
 #endif
 
 extern "C" uint8_t*      vm_base;
@@ -88,31 +90,14 @@ static inline uint32_t lwm_vm_read32(uint32_t x)
     return vm_read32(x);
 }
 
-/* Same fast store gate for an 8-byte guest value (sys_ppu_thread_get_id):
- * stflag bit0 = SPU reservation, bit1 = null/wrap/RSX-watch-armed line. Falls
- * back to the exact vm_write64 for any flagged line or non-standard mode. */
-static inline void lwm_vm_write64(uint32_t x, uint64_t v)
+/* Cold half of the shared guest 8-byte store (sys_ppu_thread_get_id): flagged
+ * lines or non-standard mode. Out of line so the fast handler is a leaf. */
+LWM_NOINLINE static void lwm_vm_write64_slow(uint32_t x, uint64_t v)
 {
 #ifdef _WIN32
-    if (__builtin_expect(g_v243a_sel == 3, 1)) {
-        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
-            const uint64_t be = __builtin_bswap64(v);
-            memcpy(vm_base + x, &be, 8);
-            return;
-        }
-        vm_write64(x, v);
-        return;
-    }
+    if (g_v243a_sel == 3) { vm_write64(x, v); return; }
 #else
-    if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
-        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
-            const uint64_t be = __builtin_bswap64(v);
-            memcpy(vm_base + x, &be, 8);
-            return;
-        }
-        vm_write64(x, v);
-        return;
-    }
+    if (s_lwm_v243_present && g_v243a_sel == 3) { vm_write64(x, v); return; }
 #endif
     if (__builtin_expect((uint64_t)(uint32_t)(x - 0x1000u) + 8u <= g_ppu_st_lim2 &&
                          (x & 127u) <= 120u, 1)) {
@@ -126,6 +111,31 @@ static inline void lwm_vm_write64(uint32_t x, uint64_t v)
         }
     }
     vm_write64(x, v);
+}
+
+/* Same fast store gate for an 8-byte guest value (sys_ppu_thread_get_id):
+ * stflag bit0 = SPU reservation, bit1 = null/wrap/RSX-watch-armed line. Falls
+ * back to the exact vm_write64 for any flagged line or non-standard mode. */
+static LWM_FORCEINLINE void lwm_vm_write64(uint32_t x, uint64_t v)
+{
+#ifdef _WIN32
+    if (__builtin_expect(g_v243a_sel == 3, 1)) {
+        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
+            const uint64_t be = __builtin_bswap64(v);
+            memcpy(vm_base + x, &be, 8);
+            return;
+        }
+    }
+#else
+    if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
+        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
+            const uint64_t be = __builtin_bswap64(v);
+            memcpy(vm_base + x, &be, 8);
+            return;
+        }
+    }
+#endif
+    lwm_vm_write64_slow(x, v);
 }
 
 /* Read owner (+0x00) and recursive_count (+0x0C) with one shared bounds test
@@ -146,7 +156,15 @@ static inline void lwm_vm_read_pair(uint32_t x, uint32_t* owner, uint32_t* recur
     *recur = lwm_vm_read32(x + LWM_RECUR);
 }
 
-static inline void lwm_vm_write32(uint32_t x, uint32_t v)
+/* Cold half of the shared guest 32-bit store: exact vm_write32 fallback. */
+LWM_NOINLINE static void lwm_vm_write32_slow(uint32_t x, uint32_t v)
+{
+    vm_write32(x, v);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    lwm_rsx_watch_check(x, 4u);
+}
+
+static LWM_FORCEINLINE void lwm_vm_write32(uint32_t x, uint32_t v)
 {
 #ifdef _WIN32
     if (__builtin_expect(g_v243a_sel == 3, 1)) {
@@ -157,9 +175,7 @@ static inline void lwm_vm_write32(uint32_t x, uint32_t v)
             memcpy(vm_base + x, &be, 4);
             return;
         }
-        vm_write32(x, v);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        lwm_rsx_watch_check(x, 4u);
+        lwm_vm_write32_slow(x, v);
         return;
     }
 #else
@@ -171,9 +187,7 @@ static inline void lwm_vm_write32(uint32_t x, uint32_t v)
             memcpy(vm_base + x, &be, 4);
             return;
         }
-        vm_write32(x, v);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        lwm_rsx_watch_check(x, 4u);
+        lwm_vm_write32_slow(x, v);
         return;
     }
 #endif
@@ -190,14 +204,13 @@ static inline void lwm_vm_write32(uint32_t x, uint32_t v)
             return;
         }
     }
-    vm_write32(x, v);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    lwm_rsx_watch_check(x, 4u);
+    lwm_vm_write32_slow(x, v);
 }
 
-/* Write guest sys_lwmutex_t {+0x00 owner, +0x0C recur} with a single line/page/watch gate
- * when both words lie in the same 128-byte line (always true for aligned lwmutexes). */
-static inline void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint32_t recur)
+/* Cold half of the pair store: non-lean/flagged lines, unaligned pairs, or an
+ * active store observer. Kept out of line so lock/unlock/wait inline the hot
+ * v243 two-word store with no call and no extra frame. */
+LWM_NOINLINE static void lwm_vm_write_pair_slow(uint32_t lwm, uint32_t owner, uint32_t recur)
 {
     if (__builtin_expect((lwm & 127u) <= 112u && g_ppu_store_observer.size == 0u, 1)) {
 #ifdef _WIN32
@@ -247,6 +260,29 @@ static inline void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint32_t recu
     }
     lwm_vm_write32(lwm + 0x00, owner);
     lwm_vm_write32(lwm + 0x0C, recur);
+}
+
+/* Write guest sys_lwmutex_t {+0x00 owner, +0x0C recur} with a single line/page/watch gate
+ * when both words lie in the same 128-byte line (always true for aligned lwmutexes). */
+static LWM_FORCEINLINE void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint32_t recur)
+{
+    if (__builtin_expect((lwm & 127u) <= 112u && g_ppu_store_observer.size == 0u, 1)) {
+#ifdef _WIN32
+        if (__builtin_expect(g_v243a_sel == 3, 1)) {
+#else
+        if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
+#endif
+            if (__builtin_expect(!(g_v243a_stflag[lwm >> 7] & 7u), 1)) {
+                uint8_t* const b = vm_base;
+                const uint32_t be_own = __builtin_bswap32(owner);
+                const uint32_t be_rec = __builtin_bswap32(recur);
+                memcpy(b + lwm + 0x00, &be_own, 4);
+                memcpy(b + lwm + 0x0C, &be_rec, 4);
+                return;
+            }
+        }
+    }
+    lwm_vm_write_pair_slow(lwm, owner, recur);
 }
 
 /* Simple bump allocator for TLS areas, in a free vm region below the stack. */
@@ -1190,16 +1226,19 @@ LWM_NOINLINE static void lwc_wait_safety_log(ppu_context* ctx, uint32_t lwcond, 
         fprintf(stderr, "[LWCOND] wait cond=0x%08X tid=%llu lr=0x%08X: no signal in %ld ms -> waking anyway (safety)\n",
                 lwcond, (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr, max_ms);
 }
-void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
+LWM_NOINLINE static void lwc_wake_slow(uint32_t cond, bool all, ppu_context* ctx, const char* what,
+                                       bool fence)
 {
-    int w = 0;
     const LwcRuntimeCfg& lc = lwc_rt_cfg();
     const bool lws = lc.lws != 0;
     const bool per_obj = lc.per_obj_env && g_ab_mask != lc.ab_phase;
+    int w = 0;
     if (__builtin_expect(lws, 0)) s_lws_sig++;
-    /* Dekker StoreLoad fence: orders any guest predicate store (even when signalled
-     * without holding the paired lwmutex) before the lock-free waiter count check. */
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (fence) {
+        /* Dekker StoreLoad fence: orders any guest predicate store (even when signalled
+         * without holding the paired lwmutex) before the lock-free waiter count check. */
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     LwcBucket& b = lwc_bucket(cond);
     if (__builtin_expect(b.waiters.load(std::memory_order_relaxed) > 0, 0)) {   /* v103C per-object structure */
         std::lock_guard<std::mutex> g(b.m);
@@ -1232,6 +1271,26 @@ void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
     }
     if (lws && w == 0) s_lws_sig_nowaiter++;
     if (__builtin_expect(lc.trace != 0, 0)) lwc_wake_trace(lc, cond, w, ctx, what);
+}
+
+/* Common signal path: no waiters, per-object model, no tracing. Keeps the
+ * StoreLoad fence and the lock-free waiter checks, but avoids the C++ lock_guard
+ * / notify frame and stack canary of the contended/old-model path. */
+static inline void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
+{
+    const LwcRuntimeCfg& lc = lwc_rt_cfg();
+    const bool lws = lc.lws != 0;
+    const bool per_obj = lc.per_obj_env && g_ab_mask != lc.ab_phase;
+    if (__builtin_expect(lws || lc.trace != 0 || !per_obj, 0)) {
+        lwc_wake_slow(cond, all, ctx, what, true);
+        return;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    LwcBucket& b = lwc_bucket(cond);
+    if (__builtin_expect(b.waiters.load(std::memory_order_relaxed) > 0 ||
+                         g_lwc_old_waiters.load(std::memory_order_relaxed) > 0, 0)) {
+        lwc_wake_slow(cond, all, ctx, what, false);
+    }
 }
 } /* namespace */
 static void sys_lwcond_destroy(ppu_context* ctx)

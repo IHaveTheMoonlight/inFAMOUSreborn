@@ -166,15 +166,15 @@ static PPU_MEM_NOINLINE void osk_trace_prompt(u32 message_ea)
         return;
     }
     static CellOskDialogChar host_msg[CELL_OSK_MAX_TEXT_LENGTH + 1];
+    static char prompt[256];
     osk_guest_utf16(message_ea, host_msg, CELL_OSK_MAX_TEXT_LENGTH);
-    char prompt[256];
     osk_utf16_to_ascii(host_msg, prompt, sizeof(prompt) - 1);
     printf("[cellOskDialog] LoadAsync - Prompt: \"%s\"\n", prompt);
 }
 
 static PPU_MEM_NOINLINE void osk_trace_initial_text(const CellOskDialogChar* host_init)
 {
-    char init[256];
+    static char init[256];
     osk_utf16_to_ascii(host_init, init, sizeof(init) - 1);
     printf("[cellOskDialog] Initial text: \"%s\"\n", init);
 }
@@ -237,11 +237,12 @@ static OSK_NOINLINE void osk_store_guest_utf16_weak(
 
 /* Bulk store once WWATCH overlap has already been ruled out.  The ELF armed
  * gate and bitmap scan are inline; cold weak/reserved arms tail-call helpers
- * so the common no-watch, no-reservation path keeps no stack frame. */
+ * so the common no-watch, no-reservation path keeps no stack frame.  Keep a
+ * single guest-store site so the compiler does not duplicate the swap loop
+ * for the idle and armed-scan branches. */
 static OSK_NOINLINE void osk_store_guest_utf16_guarded(
     u32 ea, const CellOskDialogChar* src, u32 count)
 {
-    const size_t nbytes = (size_t)count * sizeof(CellOskDialogChar);
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
     const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
     if (PPU_MEM_UNLIKELY(armed <= 0)) {
@@ -251,28 +252,28 @@ static OSK_NOINLINE void osk_store_guest_utf16_guarded(
             return;
         }
 #endif
-        osk_put_guest_utf16(vm_ptr8(ea), src, count);
-        return;
-    }
-    const uint32_t first = ea & ~127u;
-    const uint32_t last = (uint32_t)(ea + (nbytes - 1u)) & ~127u;
-    for (uint32_t line = first; ; line += 128u) {
-        if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(line))) {
-            osk_store_guest_utf16_reserved(ea, src, count, line);
-            return;
+    } else {
+        const size_t nbytes = (size_t)count * sizeof(CellOskDialogChar);
+        const uint32_t first = ea & ~127u;
+        const uint32_t last = (uint32_t)(ea + (nbytes - 1u)) & ~127u;
+        for (uint32_t line = first; ; line += 128u) {
+            if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(line))) {
+                osk_store_guest_utf16_reserved(ea, src, count, line);
+                return;
+            }
+            if (line == last)
+                break;
         }
-        if (line == last)
-            break;
     }
-    osk_put_guest_utf16(vm_ptr8(ea), src, count);
 #else
+    const size_t nbytes = (size_t)count * sizeof(CellOskDialogChar);
     u32 first_hit = 0;
     if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, nbytes, &first_hit))) {
         osk_store_guest_utf16_reserved(ea, src, count, first_hit);
         return;
     }
-    osk_put_guest_utf16(vm_ptr8(ea), src, count);
 #endif
+    osk_put_guest_utf16(vm_ptr8(ea), src, count);
 }
 
 static OSK_NOINLINE void osk_store_guest_utf16_watch_guard(
@@ -299,12 +300,14 @@ static OSK_NOINLINE void osk_store_guest_utf16(u32 ea,
 }
 
 /* Cold arm for the callback struct writes when diagnostics, watch or
- * coherence hooks are active; mirrors two vm_write32 calls then finishes. */
+ * coherence hooks are active.  The guarded inline writers are exact no-ops
+ * when no hook applies, so routing both fields straight through the shared
+ * slow writer avoids re-probing the duplicate coherence bitmap here. */
 static OSK_NOINLINE s32 osk_write_guest_result_slow(
     u32 res_ea, u32 result_code)
 {
-    vm_write32(res_ea + OSKRET_O_RESULT, result_code);
-    vm_write32(res_ea + OSKRET_O_NUMCHARS, s_result_length);
+    vm_write32_slow_(res_ea + OSKRET_O_RESULT, result_code);
+    vm_write32_slow_(res_ea + OSKRET_O_NUMCHARS, s_result_length);
     const u32 str_ea = vm_read32(res_ea + OSKRET_O_PRESULTSTRING);
     if (str_ea && s_result_length > 0) {
         osk_store_guest_utf16(str_ea, s_result_text, s_result_length + 1u);
@@ -312,22 +315,46 @@ static OSK_NOINLINE s32 osk_write_guest_result_slow(
     return CELL_OK;
 }
 
+/* Probe two guest addresses with one armed-gate load.  Both stores share the
+ * same coherence bitmap and the gate is stable for the whole call, so the
+ * duplicate volatile reload and GOT load in two ppu_mem_coh_maybe_ calls are
+ * redundant on the common GetSize/result paths. */
+static PPU_FORCEINLINE int osk_coh_maybe2_(u32 a, u32 b)
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(armed <= 0)) {
+#if !defined(SPU_COHERENCY_H)
+        if (PPU_MEM_UNLIKELY(armed < 0))
+            return 1;
+#endif
+        return 0;
+    }
+    return ppu_mem_coh_bit_(a) || ppu_mem_coh_bit_(b);
+#else
+    return spu_coh_is_reserved(a) || spu_coh_is_reserved(b);
+#endif
+}
+
 /* Push the stored UTF-16 result into the guest callback struct. */
-static inline s32 osk_write_guest_result(CellOskDialogCallbackReturnParam* result,
-                                         u32 result_code)
+static OSK_NOINLINE s32 osk_write_guest_result(
+    CellOskDialogCallbackReturnParam* result, u32 result_code)
 {
     const u32 res_ea = GUEST_EA(result);
     if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                         ppu_mem_coh_maybe_(res_ea) ||
-                         ppu_mem_coh_maybe_(res_ea + OSKRET_O_NUMCHARS)))
+                         osk_coh_maybe2_(res_ea,
+                                         res_ea + OSKRET_O_NUMCHARS)))
         return osk_write_guest_result_slow(res_ea, result_code);
 
     const u32 result_raw = ps3_bswap32(result_code);
     const u32 len = s_result_length;
     const u32 len_raw = ps3_bswap32(len);
-    memcpy(vm_ptr8(res_ea + OSKRET_O_RESULT), &result_raw, sizeof(result_raw));
-    memcpy(vm_ptr8(res_ea + OSKRET_O_NUMCHARS), &len_raw, sizeof(len_raw));
-    const u32 str_ea = vm_read32(res_ea + OSKRET_O_PRESULTSTRING);
+    u8* const base = vm_base;
+    memcpy(base + res_ea + OSKRET_O_RESULT, &result_raw, sizeof(result_raw));
+    memcpy(base + res_ea + OSKRET_O_NUMCHARS, &len_raw, sizeof(len_raw));
+    u32 str_raw;
+    memcpy(&str_raw, base + res_ea + OSKRET_O_PRESULTSTRING, sizeof(str_raw));
+    const u32 str_ea = ps3_bswap32(str_raw);
     if (str_ea && len > 0) {
         /* Include the NUL terminator, as the old per-unit loop did. */
         osk_store_guest_utf16(str_ea, s_result_text, len + 1u);
@@ -335,11 +362,11 @@ static inline s32 osk_write_guest_result(CellOskDialogCallbackReturnParam* resul
     return CELL_OK;
 }
 
-/* Guest 32-bit stores with a tail-called slow path keep GetSize frameless. */
+/* Guest 32-bit stores with a shared slow writer keep GetSize frameless. */
 static OSK_NOINLINE s32 osk_store_size_slow(u32 width_ea, u32 height_ea)
 {
-    vm_write32(width_ea, 640u);
-    vm_write32(height_ea, 240u);
+    vm_write32_slow_(width_ea, 640u);
+    vm_write32_slow_(height_ea, 240u);
     return CELL_OK;
 }
 
@@ -381,16 +408,21 @@ s32 cellOskDialogEnd(void)
     return CELL_OK;
 }
 
+static PPU_MEM_NOINLINE s32 osk_load_error(int initialized)
+{
+    return initialized ? CELL_OSK_ERROR_DIALOG_ALREADY_LOADED
+                       : CELL_OSK_ERROR_NOT_INITIALIZED;
+}
+
 s32 cellOskDialogLoadAsync(u32 container,
                            const CellOskDialogParam* dialogParam,
                            const CellOskDialogInputFieldInfo* inputFieldInfo)
 {
     (void)container; (void)dialogParam;
 
-    if (PPU_MEM_UNLIKELY(!s_osk_initialized || s_osk_loaded)) {
-        return !s_osk_initialized ? CELL_OSK_ERROR_NOT_INITIALIZED
-                                  : CELL_OSK_ERROR_DIALOG_ALREADY_LOADED;
-    }
+    const int initialized = s_osk_initialized;
+    if (PPU_MEM_UNLIKELY(!initialized || s_osk_loaded))
+        return osk_load_error(initialized);
 
     s_osk_loaded = 1;
 
@@ -453,13 +485,13 @@ s32 cellOskDialogGetSize(u32* width, u32* height)
     const u32 width_ea = (u32)(uintptr_t)width;
     const u32 height_ea = (u32)(uintptr_t)height;
     if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                         ppu_mem_coh_maybe_(width_ea) ||
-                         ppu_mem_coh_maybe_(height_ea)))
+                         osk_coh_maybe2_(width_ea, height_ea)))
         return osk_store_size_slow(width_ea, height_ea);
     const u32 w_raw = ps3_bswap32(640u);
     const u32 h_raw = ps3_bswap32(240u);
-    memcpy(vm_ptr8(width_ea), &w_raw, sizeof(w_raw));
-    memcpy(vm_ptr8(height_ea), &h_raw, sizeof(h_raw));
+    u8* const base = vm_base;
+    memcpy(base + width_ea, &w_raw, sizeof(w_raw));
+    memcpy(base + height_ea, &h_raw, sizeof(h_raw));
     return CELL_OK;
 }
 

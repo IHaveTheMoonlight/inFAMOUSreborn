@@ -146,16 +146,17 @@ s32 cellDmuxOpen(const CellDmuxType* type, const CellDmuxResource* res,
                           ((1u << CELL_DMUX_MAX_HANDLES) - 1u);
     if (free_mask) {
         const int i = dmux_ctz32(free_mask);
-        s_dmux[i].in_use = 1;
+        DmuxSlot* const dmux = &s_dmux[i];
+        dmux->in_use = 1;
+        dmux->cbFunc = cbFunc;
+        dmux->cbArg = cbArg;
+        dmux->streamType = stream_type;
+        dmux->streamAddr = 0;
+        dmux->streamSize = 0;
+        dmux->userData = 0;
+        dmux->auSeqNo = 0;
+        dmux->esMask = 0;
         s_dmux_used_mask |= (1u << i);
-        s_dmux[i].cbFunc = cbFunc;
-        s_dmux[i].cbArg = cbArg;
-        s_dmux[i].streamType = stream_type;
-        s_dmux[i].streamAddr = 0;
-        s_dmux[i].streamSize = 0;
-        s_dmux[i].userData = 0;
-        s_dmux[i].auSeqNo = 0;
-        s_dmux[i].esMask = 0;
         vm_write32((u32)(uintptr_t)handle, (u32)i);
         dmux_log_open_ok((u32)i);
         return CELL_OK;
@@ -173,14 +174,16 @@ s32 cellDmuxClose(CellDmuxHandle handle)
     /* Close associated ES handles via this dmux's own bitmask. */
     DmuxSlot* dmux = &s_dmux[handle];
     u32 mask = dmux->esMask;
+    u32 closed = 0;
     while (mask) {
         const int i = dmux_ctz32(mask);
         mask &= mask - 1u;
         if (s_es[i].in_use && s_es[i].dmuxId == handle) {
             s_es[i].in_use = 0;
-            s_es_used_mask &= ~(1u << i);
+            closed |= (1u << i);
         }
     }
+    s_es_used_mask &= ~closed;
 
     dmux->esMask = 0;
     dmux->in_use = 0;
@@ -199,10 +202,12 @@ s32 cellDmuxEnableEs(CellDmuxHandle handle, const CellDmuxEsFilterId* esFilterId
 {
     (void)esRes;
 
-    const u32 major = esFilterId ? vm_read32(GUEST_EA(esFilterId)
-                        + (u32)offsetof(CellDmuxEsFilterId, filterIdMajor)) : 0;
-    const u32 minor = esFilterId ? vm_read32(GUEST_EA(esFilterId)
-                        + (u32)offsetof(CellDmuxEsFilterId, filterIdMinor)) : 0;
+    /* One word read covers both filter bytes; the big-endian first word holds
+     * major in its top byte and minor in the next, matching the old two reads
+     * while also being the exact host word copied into filterId below. */
+    const u32 fid = esFilterId ? vm_read32(GUEST_EA(esFilterId)) : 0u;
+    const u32 major = fid >> 24;
+    const u32 minor = (fid >> 16) & 0xFFu;
     dmux_log_enable_es(handle, major, minor);
 
     if (handle >= CELL_DMUX_MAX_HANDLES || !s_dmux[handle].in_use)
@@ -213,14 +218,14 @@ s32 cellDmuxEnableEs(CellDmuxHandle handle, const CellDmuxEsFilterId* esFilterId
     const u32 free_mask = ~s_es_used_mask & ((1u << CELL_DMUX_MAX_ES) - 1u);
     if (free_mask) {
         const int i = dmux_ctz32(free_mask);
-        s_es[i].in_use = 1;
+        DmuxEsSlot* const es = &s_es[i];
+        es->in_use = 1;
+        es->dmuxId = handle;
+        memcpy(&es->filterId, &fid, sizeof(es->filterId));
+        es->esCbFunc = esCbFunc;
+        es->esCbArg = esCbArg;
+        es->hasAu = 0;
         s_es_used_mask |= (1u << i);
-        s_es[i].dmuxId = handle;
-        guest_struct_load(&s_es[i].filterId, GUEST_EA(esFilterId),
-                          (u32)sizeof(s_es[i].filterId));
-        s_es[i].esCbFunc = esCbFunc;
-        s_es[i].esCbArg = esCbArg;
-        s_es[i].hasAu = 0;
         s_dmux[handle].esMask |= (1u << i);
         vm_write32((u32)(uintptr_t)esHandle, (u32)i);
         return CELL_OK;

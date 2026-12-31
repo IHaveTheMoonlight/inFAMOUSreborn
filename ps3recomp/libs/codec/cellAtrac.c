@@ -211,9 +211,9 @@ static PPU_MEM_NOINLINE void atrac_log_setdata(u32 handle, u32 channels, u32 fra
             handle, channels, frames, first, end, loop_start, loop_end);
 }
 
-static ATRAC_NOINLINE int decode_frame(AtracSlot* s, s32 k)
+static ATRAC_NOINLINE void decode_frame(AtracSlot* s, s32 k)
 {
-    if (s->pcm_frame == k) return 0;
+    if (s->pcm_frame == k) return;
     if (s->next_frame > k) {
         at3p_flush(s->dec);
         s->next_frame = k > 0 ? k - 1 : 0;
@@ -234,7 +234,6 @@ static ATRAC_NOINLINE int decode_frame(AtracSlot* s, s32 k)
         if (s->next_frame <= k) frame += block_align;
     }
     s->pcm_frame = k;
-    return 0;
 }
 
 static int looping(const AtracSlot* s) { return s->t.loop_start >= 0 && s->loop_num != 0; }
@@ -747,10 +746,10 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
     AtracSlot* s = slot_of(pHandle);
     if (!s) return (s32)CELL_ATRAC_ERROR_UNSET_DATA;
     if (!s->dec) return (s32)CELL_ATRAC_ERROR_NO_DECODER;
-    if (puiSamples) vm_write32(puiSamples, 0);
     int is_loop = looping(s);
     if (s->pos >= (is_loop ? s->t.loop_end : s->t.end)) {
         if (!is_loop) {
+            if (puiSamples) vm_write32(puiSamples, 0);
             if (puiFinishflag) vm_write32(puiFinishflag, 1);
             return (s32)CELL_ATRAC_ERROR_ALLDATA_WAS_DECODED;
         }

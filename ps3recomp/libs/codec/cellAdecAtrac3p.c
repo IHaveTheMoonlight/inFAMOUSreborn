@@ -72,23 +72,25 @@ static inline int atrac3p_alloc(void)
     return free_mask ? atrac3p_ctz32(free_mask) : -1;
 }
 
-#if !defined(ATRAC3P_SIMD_SSSE3) && !defined(ATRAC3P_SIMD_SSE2) && \
-    !defined(ATRAC3P_SIMD_NEON)
-static inline void atrac3p_put_be32(u8* dst, u32 v)
+#if !defined(ATRAC3P_SIMD_SSSE3) && !defined(ATRAC3P_SIMD_NEON)
+/* Two adjacent big-endian words in one 64-bit byte swap (shorter than the
+ * pshufb-free SSE2 vector sequence and two scalar swaps on portable C). */
+static inline void atrac3p_put_be32x2(u8* dst, u32 w0, u32 w1)
 {
-    const u32 raw = ps3_bswap32(v);
-    memcpy(dst, &raw, 4);
+    const u64 raw = ps3_bswap64(((u64)w0 << 32) | (u64)w1);
+    memcpy(dst, &raw, 8);
 }
 #endif
 
-/* Cold per-word path: issue the four stores directly, without a local word
- * array in either the caller or this helper (drops the stack canary). */
+/* Cold per-word path: one loop shares the watch/reservation store sequence
+ * instead of expanding it four times, with no local word array/canary. */
 static PPU_MEM_NOINLINE void atrac3p_write_pcm_info_slow(u32 ea, u32 ch, u32 sr)
 {
-    vm_write32(ea + 0u,  ch);
-    vm_write32(ea + 4u,  sr);
-    vm_write32(ea + 8u,  CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME);
-    vm_write32(ea + 12u, 16u);
+    for (u32 off = 0; off < 16u; off += 4u) {
+        const u32 v = off == 0u ? ch : off == 4u ? sr :
+                      off == 8u ? (u32)CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME : 16u;
+        vm_write32(ea + off, v);
+    }
 }
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -103,10 +105,8 @@ static PPU_MEM_NOINLINE void atrac3p_write_pcm_info_slow(u32 ea, u32 ch, u32 sr)
  * 16-byte store with byte-swapped words; watch/reservation/coherence paths
  * keep the exact per-word vm_write32 sequence. Out of line so Decode and
  * GetPcmInfo keep the range scan out of their hot frames. */
-static ATRAC3P_NOINLINE void atrac3p_write_pcm_info(u32 ea, const Atrac3pSlot* s)
+static ATRAC3P_NOINLINE void atrac3p_write_pcm_info(u32 ea, u32 ch, u32 sr)
 {
-    const u32 ch = s->channels;
-    const u32 sr = s->sampleRate;
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, 16u, NULL))) {
         atrac3p_write_pcm_info_slow(ea, ch, sr);
@@ -120,12 +120,8 @@ static ATRAC3P_NOINLINE void atrac3p_write_pcm_info(u32 ea, const Atrac3pSlot* s
                                      CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16);
     _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(v, shuf));
 #elif defined(ATRAC3P_SIMD_SSE2)
-    __m128i v = _mm_setr_epi32((int)ch, (int)sr,
-                               CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16);
-    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
-    v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2,3,0,1));
-    v = _mm_shufflehi_epi16(v, _MM_SHUFFLE(2,3,0,1));
-    _mm_storeu_si128((__m128i*)(void*)dst, v);
+    atrac3p_put_be32x2(dst + 0, ch, sr);
+    atrac3p_put_be32x2(dst + 8, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16);
 #elif defined(ATRAC3P_SIMD_NEON)
     uint32x4_t v = vdupq_n_u32(0);
     v = vsetq_lane_u32(ch, v, 0);
@@ -134,10 +130,8 @@ static ATRAC3P_NOINLINE void atrac3p_write_pcm_info(u32 ea, const Atrac3pSlot* s
     v = vsetq_lane_u32(16u, v, 3);
     vst1q_u8(dst, vrev32q_u8(vreinterpretq_u8_u32(v)));
 #else
-    atrac3p_put_be32(dst + 0,  ch);
-    atrac3p_put_be32(dst + 4,  sr);
-    atrac3p_put_be32(dst + 8,  CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME);
-    atrac3p_put_be32(dst + 12, 16u);
+    atrac3p_put_be32x2(dst + 0, ch, sr);
+    atrac3p_put_be32x2(dst + 8, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16);
 #endif
 }
 
@@ -206,11 +200,11 @@ s32 cellAdecAtrac3pDecode(CellAdecAtrac3pHandle handle, const void* au, u32 auSi
 {
     (void)au; (void)auSize;
 
-    if (handle >= ATRAC3P_MAX_HANDLES || !s_slots[handle].in_use)
+    if (handle >= ATRAC3P_MAX_HANDLES)
         return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
-    if (!pcmOut) return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
-
-    Atrac3pSlot* s = &s_slots[handle];
+    Atrac3pSlot* const s = &s_slots[handle];
+    if (!s->in_use || !pcmOut)
+        return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
     const u32 frameBytes = s->frameBytes;
 
     if (pcmBufSize < frameBytes)
@@ -222,7 +216,7 @@ s32 cellAdecAtrac3pDecode(CellAdecAtrac3pHandle handle, const void* au, u32 auSi
     if (info) {
         const u32 ea = GUEST_EA(info);
         if (ea)
-            atrac3p_write_pcm_info(ea, s);
+            atrac3p_write_pcm_info(ea, s->channels, s->sampleRate);
     }
     return CELL_OK;
 }
@@ -236,12 +230,14 @@ s32 cellAdecAtrac3pReset(CellAdecAtrac3pHandle handle)
 
 s32 cellAdecAtrac3pGetPcmInfo(CellAdecAtrac3pHandle handle, CellAdecAtrac3pPcmInfo* info)
 {
-    if (handle >= ATRAC3P_MAX_HANDLES || !s_slots[handle].in_use)
+    if (handle >= ATRAC3P_MAX_HANDLES)
         return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
-    if (!info) return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
+    const Atrac3pSlot* const s = &s_slots[handle];
+    if (!s->in_use || !info)
+        return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
 
     const u32 ea = GUEST_EA(info);
     if (ea)
-        atrac3p_write_pcm_info(ea, &s_slots[handle]);
+        atrac3p_write_pcm_info(ea, s->channels, s->sampleRate);
     return CELL_OK;
 }

@@ -36,14 +36,19 @@ typedef struct {
     void* callbackArg;
 } SailPlayer;
 
-static SailPlayer s_players[CELL_SAIL_PLAYER_MAX];
+typedef struct {
+    SailPlayer slots[CELL_SAIL_PLAYER_MAX];
+    u32 used_mask;
+} SailPlayerTable;
+static SailPlayerTable s_players;
 
 /* Players registered by cellSailPlayerInitialize2, keyed by the guest struct EA
  * the title passed as `pSelf`. Declared here because the adapter setters below
  * need it -- they take that same pointer, not an index into s_players[]. */
+/* in_use is mirrored by s_sail_in_use_mask and the allocator EA is only
+ * logged at init, so the live record is exactly four 32-bit fields. */
 typedef struct {
-    u32 self_ea, allocator_ea, callback_ea, arg_ea;
-    int in_use;
+    u32 self_ea, callback_ea, arg_ea;
     int state;
 } SailAdapterPlayer;
 static SailAdapterPlayer s_sail_players[CELL_SAIL_PLAYER_MAX];
@@ -285,7 +290,7 @@ s32 cellSailInit(void)
     sail_log_init();
     if (s_initialized)
         return (s32)CELL_SAIL_ERROR_ALREADY_INITIALIZED;
-    memset(s_players, 0, sizeof(s_players));
+    memset(&s_players, 0, sizeof(s_players));
     s_initialized = 1;
     return CELL_OK;
 }
@@ -311,16 +316,19 @@ s32 cellSailPlayerCreate(const CellSailPlayerAttribute* attr,
     if (!s_initialized) return (s32)CELL_SAIL_ERROR_NOT_INITIALIZED;
     if (!handle) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
 
-    for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++) {
-        if (!s_players[i].in_use) {
-            memset(&s_players[i], 0, sizeof(SailPlayer));
-            s_players[i].in_use = 1;
-            s_players[i].state = CELL_SAIL_PLAYER_STATE_INITIALIZED;
-            s_players[i].callback = callback;
-            s_players[i].callbackArg = callbackArg;
-            vm_write32((u32)(uintptr_t)handle, (u32)i);   /* guest out-param */
-            return CELL_OK;
-        }
+    const u32 free_mask = ~s_players.used_mask &
+                          ((1u << CELL_SAIL_PLAYER_MAX) - 1u);
+    if (free_mask) {
+        const int i = sail_ctz32(free_mask);
+        s_players.slots[i] = (SailPlayer){
+            .in_use = 1,
+            .state = CELL_SAIL_PLAYER_STATE_INITIALIZED,
+            .callback = callback,
+            .callbackArg = callbackArg,
+        };
+        s_players.used_mask |= (1u << i);
+        vm_write32((u32)(uintptr_t)handle, (u32)i);   /* guest out-param */
+        return CELL_OK;
     }
     return (s32)CELL_SAIL_ERROR_OUT_OF_MEMORY;
 }
@@ -331,9 +339,8 @@ s32 cellSailPlayerDestroy(CellSailPlayerHandle handle)
     SailAdapterPlayer* const p = sail_player_slot((u32)handle);
     if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    p->in_use = 0;
     p->state = CELL_SAIL_PLAYER_STATE_CLOSED;
-    s_sail_in_use_mask &= ~(1u << (int)(p - s_sail_players));
+    s_sail_in_use_mask &= ~(1u << (u32)(p - s_sail_players));
     if (s_sail_player_hint == p)
         s_sail_player_hint = NULL;
     return CELL_OK;
@@ -350,7 +357,9 @@ enum { SAIL_CALL_BOOT = 1, SAIL_CALL_OPEN_STREAM = 2, SAIL_CALL_CLOSE_STREAM = 3
 
 static SAIL_NOINLINE void sail_notify(SailAdapterPlayer* p, u32 major, u32 minor, u64 arg0)
 {
-    if (!p || !g_ps3_guest_caller) return;
+    /* Callers only pass a slot they just resolved, so only the guest hook and
+     * callback presence need testing. */
+    if (!g_ps3_guest_caller) return;
     const u32 cb = p->callback_ea;
     if (!cb) return;
     g_ps3_guest_caller(cb, p->arg_ea,
@@ -726,11 +735,9 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
                           ((1u << CELL_SAIL_PLAYER_MAX) - 1u);
     if (free_mask) {
         const int i = sail_ctz32(free_mask);
-        s_sail_players[i].in_use       = 1;
-        s_sail_players[i].self_ea      = pSelf;
-        s_sail_players[i].allocator_ea = pAllocator;
-        s_sail_players[i].callback_ea  = pCallback;
-        s_sail_players[i].arg_ea       = pUserParam;
+        s_sail_players[i].self_ea     = pSelf;
+        s_sail_players[i].callback_ea = pCallback;
+        s_sail_players[i].arg_ea      = pUserParam;
         s_sail_in_use_mask |= (1u << i);
         s_sail_player_hint = &s_sail_players[i];
     }

@@ -97,6 +97,22 @@ typedef struct {
 } AdecSlot;
 
 static AdecSlot s_adec[MAX_ADEC];
+static u32 s_adec_used_mask;
+
+static inline int adec_ctz32(u32 v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(v);
+#else
+    int n = 0;
+    if ((v & 0xFFFFu) == 0u) { n += 16; v >>= 16; }
+    if ((v & 0xFFu) == 0u)   { n += 8;  v >>= 8;  }
+    if ((v & 0xFu) == 0u)    { n += 4;  v >>= 4;  }
+    if ((v & 0x3u) == 0u)    { n += 2;  v >>= 2;  }
+    if ((v & 0x1u) == 0u)    { n += 1; }
+    return n;
+#endif
+}
 
 /* Lazy one-time switches/counters.  Hot entry points only test the cached
  * counters; environment probing and formatted diagnostics stay out of line. */
@@ -209,6 +225,16 @@ static inline void adec_put_be32(u8* dst, u32 v)
     memcpy(dst, &raw, 4);
 }
 
+#if !defined(ADEC_SIMD_SSSE3) && !defined(ADEC_SIMD_NEON)
+/* Two adjacent big-endian words in one 64-bit byte swap (one bswapq/rev + one
+ * store on the common targets instead of two swaps and two stores). */
+static inline void adec_put_be32x2(u8* dst, u32 w0, u32 w1)
+{
+    const u64 raw = ps3_bswap64(((u64)w0 << 32) | (u64)w1);
+    memcpy(dst, &raw, 8);
+}
+#endif
+
 static inline void adec_put_be32x4(u8* dst, u32 w0, u32 w1, u32 w2, u32 w3)
 {
 #if defined(ADEC_SIMD_SSSE3)
@@ -217,11 +243,10 @@ static inline void adec_put_be32x4(u8* dst, u32 w0, u32 w1, u32 w2, u32 w3)
     const __m128i v = _mm_setr_epi32((int)w0, (int)w1, (int)w2, (int)w3);
     _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(v, shuf));
 #elif defined(ADEC_SIMD_SSE2)
-    __m128i v = _mm_setr_epi32((int)w0, (int)w1, (int)w2, (int)w3);
-    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
-    v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2,3,0,1));
-    v = _mm_shufflehi_epi16(v, _MM_SHUFFLE(2,3,0,1));
-    _mm_storeu_si128((__m128i*)(void*)dst, v);
+    /* Without pshufb, two 64-bit byte swaps are shorter than the 5-op SSE2
+     * vector byte swap and still compile to two stores. */
+    adec_put_be32x2(dst + 0, w0, w1);
+    adec_put_be32x2(dst + 8, w2, w3);
 #elif defined(ADEC_SIMD_NEON)
     uint32x4_t v = vdupq_n_u32(0);
     v = vsetq_lane_u32(w0, v, 0);
@@ -230,10 +255,8 @@ static inline void adec_put_be32x4(u8* dst, u32 w0, u32 w1, u32 w2, u32 w3)
     v = vsetq_lane_u32(w3, v, 3);
     vst1q_u8(dst, vrev32q_u8(vreinterpretq_u8_u32(v)));
 #else
-    adec_put_be32(dst + 0, w0);
-    adec_put_be32(dst + 4, w1);
-    adec_put_be32(dst + 8, w2);
-    adec_put_be32(dst + 12, w3);
+    adec_put_be32x2(dst + 0, w0, w1);
+    adec_put_be32x2(dst + 8, w2, w3);
 #endif
 }
 
@@ -299,8 +322,10 @@ static ADEC_NOINLINE void adec_notify_logged(CellAdecHandle handle, u32 msg_type
  * title ever deadlocks here. */
 static ADEC_NOINLINE void adec_notify(CellAdecHandle handle, u32 msg_type, s32 msg_data)
 {
-    if (handle >= MAX_ADEC || !s_adec[handle].in_use) return;
+    /* Both callers validate handle before the first notify; a guest callback
+     * can close the slot, so only the in_use recheck is still needed. */
     const AdecSlot* a = &s_adec[handle];
+    if (!a->in_use) return;
     if (PPU_MEM_UNLIKELY(s_adec_notify_logs < 4)) {
         adec_notify_logged(handle, msg_type, msg_data, a);
         return;
@@ -315,12 +340,18 @@ static ADEC_NOINLINE void adec_notify(CellAdecHandle handle, u32 msg_type, s32 m
  * -----------------------------------------------------------------------*/
 
 /* Cold per-word fallback for QueryAttr: keeps the watch/write-watch slow
- * stores out of the entry point's fast frame. */
+ * stores out of the entry point's fast frame. One loop shares the per-word
+ * watch/reservation sequence instead of expanding it three times. */
+static const u32 k_adec_attr_words[3] = {
+    0x40000u,    /* workMemSize: 256 KB */
+    0x00010000u, /* adecVerUpper */
+    0u           /* adecVerLower */
+};
+
 static PPU_MEM_NOINLINE void adec_query_attr_slow(u32 ea)
 {
-    vm_write32(ea + 0x0, 0x40000u);    /* workMemSize: 256 KB */
-    vm_write32(ea + 0x4, 0x00010000u); /* adecVerUpper */
-    vm_write32(ea + 0x8, 0u);          /* adecVerLower */
+    for (u32 i = 0; i < 3u; i++)
+        vm_write32(ea + i * 4u, k_adec_attr_words[i]);
 }
 
 /* cellAdecQueryAttr: how much work memory the decoder wants, before Open.
@@ -367,24 +398,28 @@ s32 cellAdecOpen(const CellAdecType* type, const CellAdecResource* res,
     if (!type || !handle_ea)
         return (s32)CELL_ADEC_ERROR_ARG;
 
-    for (int i = 0; i < MAX_ADEC; i++) {
-        if (!s_adec[i].in_use) {
-            memset(&s_adec[i], 0, sizeof(AdecSlot));
-            s_adec[i].in_use    = 1;
-            s_adec[i].codecType = codec_type;
-            if (cb_ea) {
-                s_adec[i].cbFunc = vm_read32(cb_ea + 0);
-                s_adec[i].cbArg  = vm_read32(cb_ea + 4);
-            }
-            /* The PcmItem is handed to the guest BY POINTER, so it cannot live
-             * in host memory -- returning &host_struct is what crashed here
-             * once already. */
-            s_adec[i].itemEa = ADEC_ITEM_EA(i);
-            s_adec[i].pcmEa  = ADEC_PCM_EA(i);
-            vm_write32(handle_ea, (u32)i);
-            adec_log_open_ok((u32)i, s_adec[i].itemEa, s_adec[i].pcmEa);
-            return CELL_OK;
+    const u32 free_mask = ~s_adec_used_mask & ((1u << MAX_ADEC) - 1u);
+    if (free_mask) {
+        const int i = adec_ctz32(free_mask);
+        u32 cb_func = 0, cb_arg = 0;
+        if (cb_ea) {
+            cb_func = vm_read32(cb_ea + 0);
+            cb_arg  = vm_read32(cb_ea + 4);
         }
+        /* The PcmItem is handed to the guest BY POINTER, so it cannot live
+         * in host memory -- returning &host_struct is what crashed here
+         * once already. */
+        const u32 item_ea = ADEC_ITEM_EA(i);
+        const u32 pcm_ea  = ADEC_PCM_EA(i);
+        s_adec[i] = (AdecSlot){
+            .in_use = 1, .codecType = codec_type,
+            .cbFunc = cb_func, .cbArg = cb_arg,
+            .itemEa = item_ea, .pcmEa = pcm_ea,
+        };
+        s_adec_used_mask |= (1u << i);
+        vm_write32(handle_ea, (u32)i);
+        adec_log_open_ok((u32)i, item_ea, pcm_ea);
+        return CELL_OK;
     }
     return (s32)CELL_ADEC_ERROR_BUSY;
 }
@@ -393,11 +428,12 @@ s32 cellAdecClose(CellAdecHandle handle)
 {
     adec_log_close(handle);
 
-    if (handle >= MAX_ADEC || !s_adec[handle].in_use)
-        return (s32)CELL_ADEC_ERROR_ARG;
-
-    s_adec[handle].in_use = 0;
-    return CELL_OK;
+    if (handle < MAX_ADEC && s_adec[handle].in_use) {
+        s_adec[handle].in_use = 0;
+        s_adec_used_mask &= ~(1u << handle);
+        return CELL_OK;
+    }
+    return (s32)CELL_ADEC_ERROR_ARG;
 }
 
 s32 cellAdecStartSeq(CellAdecHandle handle, void* param)

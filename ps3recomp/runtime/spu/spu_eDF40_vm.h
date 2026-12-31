@@ -69,6 +69,15 @@
  *   - 9940: copy cached matrix rows as raw 16B lines (drops 6 pshufbs on miss).
  *   - FCA0: inline 32B DMA copy for runtime size==32 (avoids outlined copy call).
  *
+ * Pass-5 tuning (bit-exact):
+ *   - 9940: load A/C rows through a non-wrapping 4x16B fast path with plain
+ *     base offsets, and recompute cache-update row addresses only on the update
+ *     path so address temporaries do not spill on the hot inverse path.
+ *   - B398: AVX2 paired 32B row loads + one 256-bit mask test on the cache-hit
+ *     path; high rows are extracted only on cache miss.
+ *   - Adjacent GPR pairs are stored via ed_st_gpr2i (32B AVX2 store under
+ *     Clang; plain two-store form under GCC) in 10000/9940/B398/9450/5DE8.
+ *
  * 100% cross-vendor portable (SSE4.1 + FMA3, optional AVX2 DMA copy via
  * spu_nk_dma_copy: AMD, Intel, NVIDIA/any x86-64).
  * 100.000% bit-exact with lifted eDF40 under live SPU MXCSR (FZ+DAZ+RTZ).
@@ -311,6 +320,55 @@ static inline __attribute__((always_inline)) int ed_fceq4_mask(__m128i a, __m128
 
 static inline __attribute__((always_inline)) int ed_ovl(uint32_t a, uint32_t asz, uint32_t b, uint32_t bsz) {
     return a < b + bsz && b < a + asz;
+}
+
+static inline __attribute__((always_inline)) uint32_t ed_opaque_u32(uint32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+r"(v));
+#endif
+    return v;
+}
+
+/* Load four consecutive 16-byte LS rows starting at a masked base (& 0x3FFF0).
+ * The non-wrapping case uses plain [p+0/16/32/48] addressing, avoiding four
+ * per-row masks and clang's SLP address-vector materialization; the wrapped
+ * tail falls back to the exact masked row addresses. */
+static inline __attribute__((always_inline)) void ed_ld_rows4(
+    const uint8_t* ls, uint32_t base,
+    __m128i* r0, __m128i* r1, __m128i* r2, __m128i* r3)
+{
+    if (__builtin_expect(base <= SPU_LS_SIZE - 64u, 1)) {
+        const uint8_t* p = ls + base;
+        *r0 = _mm_loadu_si128((const __m128i*)(const void*)(p +  0u));
+        *r1 = _mm_loadu_si128((const __m128i*)(const void*)(p + 16u));
+        *r2 = _mm_loadu_si128((const __m128i*)(const void*)(p + 32u));
+        *r3 = _mm_loadu_si128((const __m128i*)(const void*)(p + 48u));
+    } else {
+        *r0 = _mm_loadu_si128((const __m128i*)(const void*)(ls + ((base +  0u) & 0x3FFF0u)));
+        *r1 = _mm_loadu_si128((const __m128i*)(const void*)(ls + ((base + 16u) & 0x3FFF0u)));
+        *r2 = _mm_loadu_si128((const __m128i*)(const void*)(ls + ((base + 32u) & 0x3FFF0u)));
+        *r3 = _mm_loadu_si128((const __m128i*)(const void*)(ls + ((base + 48u) & 0x3FFF0u)));
+    }
+}
+
+/* Store two adjacent quadword GPRs. Clang folds the pair into one 32-byte store
+ * on AVX2 (and avoids extra spills with intrinsic stores on SSE4.1); GCC keeps
+ * the plain two-store form, which schedules better there. */
+static inline __attribute__((always_inline)) void ed_st_gpr2i(
+    spu_context* ctx, uint32_t r, __m128i lo, __m128i hi)
+{
+#if defined(__clang__)
+#if defined(__AVX2__)
+    _mm256_storeu_si256((__m256i*)(void*)ctx->gpr[r]._u8,
+        _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1));
+#else
+    _mm_storeu_si128((__m128i*)(void*)ctx->gpr[r]._u8, lo);
+    _mm_storeu_si128((__m128i*)(void*)ctx->gpr[r + 1u]._u8, hi);
+#endif
+#else
+    ctx->gpr[r] = spu__vo(lo);
+    ctx->gpr[r + 1u] = spu__vo(hi);
+#endif
 }
 
 /* Outlined rare-exponent spu_fi fallbacks keep spu_fi_scalar/ldexpf out of hot
@@ -1569,12 +1627,10 @@ static inline __attribute__((always_inline)) int ed_10000_body_ex(
     ed_f4_st(ls, r1 + 0x260u, r52);
     ed_f4_st(ls, r1 + 0x270u, r44);
 
-    ctx->gpr[2]  = spu__vo(_mm_setr_epi32(-1, -1, -1, 0)); /* spu_fsmbi(0xFFF0) */
-    ctx->gpr[3]  = spu__vo(_mm_castps_si128(r3));
-    ctx->gpr[83] = spu__vo(t83);
+    ed_st_gpr2i(ctx, 2, _mm_setr_epi32(-1, -1, -1, 0), _mm_castps_si128(r3));
     ctx->gpr[93] = spu__vo(_mm_shuffle_epi32(c0i, _MM_SHUFFLE(1, 0, 3, 2))); /* rotqbyi(c0, 8) */
     /* Exact match to spu_xsbh(spu_ceqbi(spu_il(byte1), 0)): 0xFFFFFFFF if byte1==0 else 0xFFFF0000. */
-    ctx->gpr[82] = spu__vo(_mm_set1_epi32(byte1 ? (int)0xFFFF0000u : -1));
+    ed_st_gpr2i(ctx, 82, _mm_set1_epi32(byte1 ? (int)0xFFFF0000u : -1), t83);
     ctx->steps += 2u;
 
     if (byte1 != 0u) {
@@ -1830,10 +1886,8 @@ static inline __attribute__((always_inline)) int ed_b398_hit_out(
     spu_context* ctx, __m128i A0i, uint32_t r18, uint32_t r88)
 {
     ctx->gpr[17] = spu__vo(A0i);
-    ctx->gpr[18] = ed_pref_u32(r18);
-    ctx->gpr[19] = spu_il(21616);
-    ctx->gpr[21] = spu_ila(0x10203);
-    ctx->gpr[22] = spu__vo(_mm_setr_epi32(0, 0, 0, -1)); /* spu_fsmbi(0xF) */
+    ed_st_gpr2i(ctx, 18, _mm_cvtsi32_si128((int)r18), _mm_set1_epi32(21616));
+    ed_st_gpr2i(ctx, 21, _mm_set1_epi32(0x10203), _mm_setr_epi32(0, 0, 0, -1));
     ctx->gpr[88] = ed_pref_u32(r88);
     ctx->pc = 0xB498u;
     ctx->steps += 1u;
@@ -1870,7 +1924,16 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
     const __m128i bswap   = ed_bswap_mask();
     const __m128i xyz_mask_i = _mm_setr_epi32(-1, -1, -1, 0);
 
-    /* Load raw BE 4x4 A (r80) and cached 4x4 C (r9 + 21616) without byte-swapping. */
+    /* Load raw BE 4x4 A (r80) and cached 4x4 C (r9 + 21616) without byte-swapping.
+     * AVX2: pair adjacent rows into 32B loads; the hot cache-hit path tests lanes
+     * 0..2 with two 256-bit xors and only extracts high rows on miss. */
+#if defined(__AVX2__)
+    const __m256i A01v = _mm256_loadu_si256((const __m256i*)(const void*)(ls + r80));
+    const __m256i A23v = _mm256_loadu_si256((const __m256i*)(const void*)(ls + r80 + 32u));
+    const __m256i C01v = _mm256_loadu_si256((const __m256i*)(const void*)(ls + r18));
+    const __m256i C23v = _mm256_loadu_si256((const __m256i*)(const void*)(ls + r18 + 32u));
+    const __m128i A0r = _mm256_castsi256_si128(A01v);
+#else
     const __m128i A0r = _mm_loadu_si128((const __m128i*)(ls + r80 +  0u));
     const __m128i A1r = _mm_loadu_si128((const __m128i*)(ls + r80 + 16u));
     const __m128i A2r = _mm_loadu_si128((const __m128i*)(ls + r80 + 32u));
@@ -1879,16 +1942,36 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
     const __m128i C1r = _mm_loadu_si128((const __m128i*)(ls + r18 + 16u));
     const __m128i C2r = _mm_loadu_si128((const __m128i*)(ls + r18 + 32u));
     const __m128i C3r = _mm_loadu_si128((const __m128i*)(ls + r18 + 48u));
+#endif
 
 #if !defined(SPU_XFLOAT_RUNTIME)
     /* Fast bitwise equality on lanes 0..2 skips 7/8 pshufbs + all 8 spu__xfqs on cache hit.
      * Safe under compile-time xfloat clamping because spu__xfq eliminates all NaNs. */
+#if defined(__AVX2__)
+    const __m256i xyz256 = _mm256_broadcastsi128_si256(xyz_mask_i);
+    const __m256i dr256 = _mm256_or_si256(_mm256_xor_si256(A01v, C01v),
+                                          _mm256_xor_si256(A23v, C23v));
+    if (__builtin_expect(_mm256_testz_si256(dr256, xyz256), 1)) {
+        return ed_b398_hit_out(ctx, _mm_shuffle_epi8(A0r, bswap), r18, r88);
+    }
+#else
     const __m128i dr = _mm_or_si128(
         _mm_or_si128(_mm_xor_si128(A0r, C0r), _mm_xor_si128(A1r, C1r)),
         _mm_or_si128(_mm_xor_si128(A2r, C2r), _mm_xor_si128(A3r, C3r)));
     if (__builtin_expect(_mm_testz_si128(dr, xyz_mask_i), 1)) {
         return ed_b398_hit_out(ctx, _mm_shuffle_epi8(A0r, bswap), r18, r88);
     }
+#endif
+#endif
+
+#if defined(__AVX2__)
+    const __m128i A1r = _mm256_extracti128_si256(A01v, 1);
+    const __m128i A2r = _mm256_castsi256_si128(A23v);
+    const __m128i A3r = _mm256_extracti128_si256(A23v, 1);
+    const __m128i C0r = _mm256_castsi256_si128(C01v);
+    const __m128i C1r = _mm256_extracti128_si256(C01v, 1);
+    const __m128i C2r = _mm256_castsi256_si128(C23v);
+    const __m128i C3r = _mm256_extracti128_si256(C23v, 1);
 #endif
 
     const __m128i A0i = _mm_shuffle_epi8(A0r, bswap);
@@ -2271,14 +2354,9 @@ static inline int spu_nk_eDF40_9940(spu_context* ctx) {
     ctx->gpr[2] = spu__vo(_mm_shuffle_epi8(p12180, bswap));
 
     /* Load the 4x4 matrix A (r84) and cached matrix C (r9 + 21616), 16B-aligned. */
-    const __m128i A0r = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x00u) & 0x3FFF0u)));
-    const __m128i A1r = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x10u) & 0x3FFF0u)));
-    const __m128i A2r = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x20u) & 0x3FFF0u)));
-    const __m128i A3r = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x30u) & 0x3FFF0u)));
-    const __m128i C0r = _mm_loadu_si128((const __m128i*)(ls + ((r9_in + 21616u + 0x00u) & 0x3FFF0u)));
-    const __m128i C1r = _mm_loadu_si128((const __m128i*)(ls + ((r9_in + 21616u + 0x10u) & 0x3FFF0u)));
-    const __m128i C2r = _mm_loadu_si128((const __m128i*)(ls + ((r9_in + 21616u + 0x20u) & 0x3FFF0u)));
-    const __m128i C3r = _mm_loadu_si128((const __m128i*)(ls + ((r9_in + 21616u + 0x30u) & 0x3FFF0u)));
+    __m128i A0r, A1r, A2r, A3r, C0r, C1r, C2r, C3r;
+    ed_ld_rows4(ls, r84 & 0x3FFF0u, &A0r, &A1r, &A2r, &A3r);
+    ed_ld_rows4(ls, (r9_in + 21616u) & 0x3FFF0u, &C0r, &C1r, &C2r, &C3r);
 
     /* Exact SPU fceq on lanes 0..2 (lane 3 is ignored by the lifted selb masks).
      * With compile-time xfloat clamping, raw-equal inputs are always fceq-equal,
@@ -2348,8 +2426,7 @@ static inline int spu_nk_eDF40_9940(spu_context* ctx) {
     const __m128 r59 = _mm_add_ps(r80, spu__xfq(r81));
     const __m128 r58 = _mm_add_ps(r59, spu__xfq(r60));
     const __m128 det = _mm_shuffle_ps(r58, r58, _MM_SHUFFLE(0, 0, 0, 0));
-    ctx->gpr[80] = spu__vo(_mm_castps_si128(r80));
-    ctx->gpr[81] = spu__vo(_mm_castps_si128(r81));
+    ed_st_gpr2i(ctx, 80, _mm_castps_si128(r80), _mm_castps_si128(r81));
 
     /* Exact SPU frest + fi + Newton-Raphson reciprocal of det (det is splatted). */
     const __m128 r21   = ed_frest_fi_splat(det);
@@ -2394,16 +2471,14 @@ static inline int spu_nk_eDF40_9940(spu_context* ctx) {
     ctx->gpr[14] = spu__vo(_mm_castps_si128(r14));
     ctx->gpr[96] = spu__vo(_mm_castps_si128(r96));
     ctx->gpr[92] = spu__vo(_mm_castps_si128(r92));
-    ctx->gpr[95] = spu__vo(_mm_castps_si128(r95));
-    ctx->gpr[94] = spu__vo(_mm_castps_si128(r94));
+    ed_st_gpr2i(ctx, 94, _mm_castps_si128(r94), _mm_castps_si128(r95));
 
     /* Other live-out values (no LS write yet). */
     const __m128i r86_vec = _mm_add_epi32(r88_v, _mm_set1_epi32(1152));
     const __m128i r22 = _mm_setr_epi32((eq2 == 7) ? 0 : 1, 1, 1, 1);
     const __m128i r23 = _mm_setr_epi32((eq3 == 7) ? 0 : 1, 1, 1, 1);
     const __m128i r27_eq = _mm_setr_epi32((eq3 == 7) ? 0 : -1, -1, -1, -1);
-    ctx->gpr[22] = spu__vo(r22);
-    ctx->gpr[23] = spu__vo(r23);
+    ed_st_gpr2i(ctx, 22, r22, r23);
     ctx->gpr[27] = spu__vo(r27_eq);
     ctx->gpr[86] = spu__vo(r86_vec);
 
@@ -2417,16 +2492,21 @@ static inline int spu_nk_eDF40_9940(spu_context* ctx) {
      * The cached rows are raw BE bytes; copy each 16B row directly instead of
      * load-bswap + store-bswap (saves 6 pshufbs while preserving read/store order). */
     const uint32_t r89 = ctx->gpr[89]._u32[0];
-    _mm_storeu_si128((__m128i*)(ls + ((r89 + 21616u) & 0x3FFF0u)),
-                     _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x00u) & 0x3FFF0u))));
-    const __m128i r38 = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x10u) & 0x3FFF0u)));
+    /* Recompute the row addresses only on the update path so the hot inverse
+     * path does not keep/spill four address temporaries across the math. */
+    const uint32_t a_m = ed_opaque_u32(r84);
+    const uint32_t c_m = ed_opaque_u32(r9_in);
+    const uint32_t s_m = ed_opaque_u32(r89);
+    _mm_storeu_si128((__m128i*)(ls + ((s_m + 21616u) & 0x3FFF0u)),
+                     _mm_loadu_si128((const __m128i*)(ls + ((a_m + 0x00u) & 0x3FFF0u))));
+    const __m128i r38 = _mm_loadu_si128((const __m128i*)(ls + ((a_m + 0x10u) & 0x3FFF0u)));
     const __m128 r37 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r88 + 1152u + 0x10u) & 0x3FFF0u));
-    _mm_storeu_si128((__m128i*)(ls + ((r9_in + 21616u + 0x10u) & 0x3FFF0u)), r38);
-    const __m128i r36 = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x20u) & 0x3FFF0u)));
+    _mm_storeu_si128((__m128i*)(ls + ((c_m + 21616u + 0x10u) & 0x3FFF0u)), r38);
+    const __m128i r36 = _mm_loadu_si128((const __m128i*)(ls + ((a_m + 0x20u) & 0x3FFF0u)));
     const __m128 r80_out = _mm_shuffle_ps(r37, r37, _MM_SHUFFLE(1, 0, 3, 2));
-    _mm_storeu_si128((__m128i*)(ls + ((r9_in + 21616u + 0x20u) & 0x3FFF0u)), r36);
-    const __m128i r35 = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x30u) & 0x3FFF0u)));
-    _mm_storeu_si128((__m128i*)(ls + ((r9_in + 21616u + 0x30u) & 0x3FFF0u)), r35);
+    _mm_storeu_si128((__m128i*)(ls + ((c_m + 21616u + 0x20u) & 0x3FFF0u)), r36);
+    const __m128i r35 = _mm_loadu_si128((const __m128i*)(ls + ((a_m + 0x30u) & 0x3FFF0u)));
+    _mm_storeu_si128((__m128i*)(ls + ((c_m + 21616u + 0x30u) & 0x3FFF0u)), r35);
     ctx->gpr[80] = spu__vo(_mm_castps_si128(r80_out));
 
     if (__builtin_expect(_mm_extract_epi32(_mm_castps_si128(r37), 2) < 0, 0)) {
@@ -2514,14 +2594,11 @@ static inline int spu_nk_eDF40_9450(spu_context* ctx) {
 
     if (branch_94f0 && (b0 & 8u) == 0u) {
         /* Fast early-out: 000094F0 restores r0/r1/r80..r83 and returns r3=0. */
-        ctx->gpr[2]  = spu__vo(r2);
-        ctx->gpr[3]  = spu__vo(_mm_setzero_si128());
+        ed_st_gpr2i(ctx, 2, r2, _mm_setzero_si128());
         ctx->gpr[4]  = spu__vo(r4);
         ctx->gpr[12] = spu__vo(r4_in);
-        ctx->gpr[40] = spu__vo(r3_in);
-        ctx->gpr[41] = spu__vo(r5_in);
-        ctx->gpr[43] = spu__vo(r8_in);
-        ctx->gpr[44] = spu__vo(r44);
+        ed_st_gpr2i(ctx, 40, r3_in, r5_in);
+        ed_st_gpr2i(ctx, 43, r8_in, r44);
         ctx->gpr[45] = spu__vo(r10_in);
         return 1;
     }
@@ -2537,13 +2614,10 @@ static inline int spu_nk_eDF40_9450(spu_context* ctx) {
     ed_st_ls128(ls, base + 0x3FFC0u, spu__vi(ctx->gpr[83])); /* r1 - 0x40 */
     ed_st_ls128(ls, base + 0x3FFA0u, r1_in);                 /* r1 - 0x60 */
     const __m128i r1_new = _mm_sub_epi32(r1_in, _mm_set1_epi32(96));
-    ctx->gpr[1]  = spu__vo(r1_new);
-    ctx->gpr[2]  = spu__vo(r2);
+    ed_st_gpr2i(ctx, 1, r1_new, r2);
     ctx->gpr[12] = spu__vo(r4_in);
-    ctx->gpr[40] = spu__vo(r3_in);
-    ctx->gpr[41] = spu__vo(r5_in);
-    ctx->gpr[43] = spu__vo(r8_in);
-    ctx->gpr[44] = spu__vo(r44);
+    ed_st_gpr2i(ctx, 40, r3_in, r5_in);
+    ed_st_gpr2i(ctx, 43, r8_in, r44);
     ctx->gpr[45] = spu__vo(r10_in);
     ctx->gpr[82] = spu__vo(r9_in);
 
@@ -2637,17 +2711,14 @@ static inline int spu_nk_eDF40_5DE8(spu_context* ctx) {
     const __m128i r85 = r7_in;
 
     if ((uint32_t)_mm_cvtsi128_si32(r2) == 0u) {
-        ctx->gpr[1]  = spu__vo(r1_new);
-        ctx->gpr[2]  = spu__vo(r2);
+        ed_st_gpr2i(ctx, 1, r1_new, r2);
         ctx->gpr[3]  = spu__vo(r3_new);
-        ctx->gpr[8]  = spu__vo(r8);
-        ctx->gpr[9]  = spu__vo(r9);
+        ed_st_gpr2i(ctx, 8, r8, r9);
         ctx->gpr[10] = spu__vo(r10);
         ctx->gpr[81] = spu__vo(r81);
         ctx->gpr[83] = spu__vo(r83);
         ctx->gpr[85] = spu__vo(r85);
-        ctx->gpr[86] = spu__vo(r86);
-        ctx->gpr[87] = spu__vo(r87);
+        ed_st_gpr2i(ctx, 86, r86, r87);
         return 1;
     }
 
@@ -2663,37 +2734,25 @@ static inline int spu_nk_eDF40_5DE8(spu_context* ctx) {
                                            _mm_xor_si128(r23, sign));
 
     if ((uint32_t)_mm_cvtsi128_si32(r6_new) != 0u) {
-        ctx->gpr[1]  = spu__vo(r1_new);
-        ctx->gpr[2]  = spu__vo(r2);
+        ed_st_gpr2i(ctx, 1, r1_new, r2);
         ctx->gpr[3]  = spu__vo(r3_new);
-        ctx->gpr[6]  = spu__vo(r6_new);
-        ctx->gpr[7]  = spu__vo(r7_new);
-        ctx->gpr[8]  = spu__vo(r8);
-        ctx->gpr[9]  = spu__vo(r9);
+        ed_st_gpr2i(ctx, 6, r6_new, r7_new);
+        ed_st_gpr2i(ctx, 8, r8, r9);
         ctx->gpr[10] = spu__vo(r10);
-        ctx->gpr[80] = spu__vo(r80);
-        ctx->gpr[81] = spu__vo(r81);
-        ctx->gpr[82] = spu__vo(r82);
-        ctx->gpr[83] = spu__vo(r83);
-        ctx->gpr[84] = spu__vo(r84);
-        ctx->gpr[85] = spu__vo(r85);
-        ctx->gpr[86] = spu__vo(r86);
-        ctx->gpr[87] = spu__vo(r87);
+        ed_st_gpr2i(ctx, 80, r80, r81);
+        ed_st_gpr2i(ctx, 82, r82, r83);
+        ed_st_gpr2i(ctx, 84, r84, r85);
+        ed_st_gpr2i(ctx, 86, r86, r87);
         return 2;
     }
 
-    ctx->gpr[1]  = spu__vo(r1_new);
-    ctx->gpr[2]  = spu__vo(r2);
+    ed_st_gpr2i(ctx, 1, r1_new, r2);
     ctx->gpr[3]  = spu__vo(r3_new);
     ctx->gpr[38] = spu__vo(r38);
-    ctx->gpr[80] = spu__vo(r80);
-    ctx->gpr[81] = spu__vo(r81);
-    ctx->gpr[82] = spu__vo(r82);
-    ctx->gpr[83] = spu__vo(r83);
-    ctx->gpr[84] = spu__vo(r84);
-    ctx->gpr[85] = spu__vo(r85);
-    ctx->gpr[86] = spu__vo(r86);
-    ctx->gpr[87] = spu__vo(r87);
+    ed_st_gpr2i(ctx, 80, r80, r81);
+    ed_st_gpr2i(ctx, 82, r82, r83);
+    ed_st_gpr2i(ctx, 84, r84, r85);
+    ed_st_gpr2i(ctx, 86, r86, r87);
     return 3;
 }
 

@@ -47,6 +47,13 @@
  *   the cold unordered specialization outlined. Move plane_qw from e3_walk_cache
  *   to a local array (shrinks the walk cache from 160B to 128B).
  *
+ * Pass-5 tuning (bit-exact):
+ *   Narrow cur_mat_ref to uint16_t so Clang no longer SLP-packs it with sp into
+ *   one XMM register (removes the xmm5 spill/reload around every QAABB path).
+ *   On GCC, pack the xfq limits and finite-matrix threshold into one aligned
+ *   constant struct behind an opaque pointer so BSP probes and op11 use direct
+ *   memory operands instead of rematerializing movd+vpbroadcastd per call.
+ *
  * Preserves the exact 1-slot double-buffer prefetch visitation order and exact SPU
  * floating-point / rounding semantics (bit-exact under FZ+DAZ+RTZ, RN, RU, and RD).
  */
@@ -62,6 +69,49 @@
 #endif
 
 extern uint8_t* vm_base;
+
+/* Packed hot constant vectors. On GCC the opaque base pointer lets the BSP
+ * probes and op11 finite-matrix check use direct memory operands instead of
+ * rematerializing movd+vpbroadcastd splats per call; Clang already keeps the
+ * xfq limits in XMM registers across the walk loop, so it keeps the plain
+ * spu__xfq path. */
+#if defined(__GNUC__) && !defined(__clang__)
+typedef struct __attribute__((aligned(16))) {
+    uint32_t xfq_lo[4];
+    uint32_t xfq_hi[4];
+    uint32_t mat_fin_thr[4];
+} e3_consts;
+static const e3_consts e3_k = {
+    { 0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu },
+    { 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu },
+    { 0x6BFFFFFFu, 0x6BFFFFFFu, 0x6BFFFFFFu, 0x6BFFFFFFu },
+};
+static inline __attribute__((always_inline)) const e3_consts* e3_kp(void) {
+    const e3_consts* p = &e3_k;
+    __asm__("" : "+r"(p));
+    return p;
+}
+static inline __attribute__((always_inline)) __m128 e3_xfq_k(__m128 v, const e3_consts* k) {
+#if defined(SPU_XFLOAT_RUNTIME)
+    (void)k;
+    return spu__xfq(v);
+#else
+    __m128i x = _mm_castps_si128(v);
+    x = _mm_min_epu32(x, _mm_load_si128((const __m128i*)k->xfq_lo));
+    x = _mm_min_epi32(x, _mm_load_si128((const __m128i*)k->xfq_hi));
+    return _mm_castsi128_ps(x);
+#endif
+}
+#else
+typedef struct e3_consts { int unused; } e3_consts;
+static inline __attribute__((always_inline)) const e3_consts* e3_kp(void) {
+    return (const e3_consts*)0;
+}
+static inline __attribute__((always_inline)) __m128 e3_xfq_k(__m128 v, const e3_consts* k) {
+    (void)k;
+    return spu__xfq(v);
+}
+#endif
 
 #ifndef SPU_E3D90_VM_TEST_HOST
 #include "spu_dma.h"
@@ -143,14 +193,21 @@ static inline __attribute__((always_inline)) void e3_wr32(uint8_t* p, uint32_t o
  * are all exact in IEEE float32 => c == fc and e == fe >= 0 bit-for-bit!
  * With mat_fin (|m0..m3| < 2^89), |tc|, |te| < 2^114 and |bmin|, |bmax| < 2^115. */
 static inline __attribute__((always_inline)) uint8_t e3_mat_is_finite(
-    __m128 m3, __m128 am0, __m128 am1, __m128 am2, __m128 abs_mask)
+    __m128 m3, __m128 am0, __m128 am1, __m128 am2, __m128 abs_mask,
+    const e3_consts* k)
 {
     const __m128i am3 = _mm_castps_si128(_mm_and_ps(m3, abs_mask));
     const __m128i mhi = _mm_max_epu32(
         _mm_max_epu32(_mm_castps_si128(am0), _mm_castps_si128(am1)),
         _mm_max_epu32(_mm_castps_si128(am2), am3));
+#if defined(__GNUC__) && !defined(__clang__)
+    const __m128i thr = _mm_load_si128((const __m128i*)k->mat_fin_thr);
+#else
+    (void)k;
+    const __m128i thr = _mm_set1_epi32(0x6BFFFFFF);
+#endif
     return ((_mm_movemask_ps(_mm_castsi128_ps(
-        _mm_cmpgt_epi32(mhi, _mm_set1_epi32(0x6BFFFFFF)))) & 7) == 0) ? 1u : 0u;
+        _mm_cmpgt_epi32(mhi, thr))) & 7) == 0) ? 1u : 0u;
 }
 
 static inline __attribute__((always_inline)) int e3_unpack_xform_qaabb(
@@ -310,8 +367,9 @@ static __attribute__((noinline, cold)) int e3_test_bsp_unaligned(
 {
     uint32_t stk[256];
     uint32_t sp = 0;
+    const e3_consts* e3k = e3_kp();
     for (;;) {
-        const __m128 pl = spu__xfq(spu_nk_ld_f4(ls, node));
+        const __m128 pl = e3_xfq_k(spu_nk_ld_f4(ls, node), e3k);
         const __m128 pmin = _mm_mul_ps(pl, bmin);
         const __m128 pmax = _mm_mul_ps(pl, bmax);
         const __m128 lo = _mm_min_ps(pmax, pmin);
@@ -361,6 +419,7 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
     uint32_t sp = sp0;
     if (sp0 != 0u) stk[0] = stk0 & SPU_LS_MASK;
     const __m128i bswap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+    const e3_consts* e3k = e3_kp();
     /* This loop is only entered when the root node is 16B aligned and every
      * child offset is a multiple of 32, so the node low nibble is always 0.
      * Keeping node/LS-masked lets the raw load drop its address mask; every
@@ -368,7 +427,7 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
     node &= SPU_LS_MASK;
     for (;;) {
         const __m128i raw = _mm_loadu_si128((const __m128i*)(ls + node));
-        const __m128 pl = spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(raw, bswap)));
+        const __m128 pl = e3_xfq_k(_mm_castsi128_ps(_mm_shuffle_epi8(raw, bswap)), e3k);
         uint64_t np;
         memcpy(&np, ls + ((node + 16u) & SPU_LS_MASK), 8);
 
@@ -716,14 +775,15 @@ typedef struct {
 } __attribute__((aligned(16))) e3_mat_frame;
 
 static inline __attribute__((always_inline)) void e3_mat_frame_store(
-    e3_mat_frame* mf, __m128 m0, __m128 m1, __m128 m2, __m128 m3, __m128 abs_mask)
+    e3_mat_frame* mf, __m128 m0, __m128 m1, __m128 m2, __m128 m3, __m128 abs_mask,
+    const e3_consts* k)
 {
     const __m128 am0 = _mm_and_ps(m0, abs_mask);
     const __m128 am1 = _mm_and_ps(m1, abs_mask);
     const __m128 am2 = _mm_and_ps(m2, abs_mask);
     mf->m0 = m0; mf->m1 = m1; mf->m2 = m2; mf->m3 = m3;
     mf->am0 = am0; mf->am1 = am1; mf->am2 = am2;
-    mf->mat_fin = e3_mat_is_finite(m3, am0, am1, am2, abs_mask);
+    mf->mat_fin = e3_mat_is_finite(m3, am0, am1, am2, abs_mask, k);
 }
 
 static inline __attribute__((always_inline)) void e3_mat_frame_load(
@@ -768,19 +828,20 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
     const uint64_t vis_hi    = ((uint64_t)ctx->gpr[106]._u32[0] << 32) | (uint64_t)ctx->gpr[106]._u32[1];
 
     const __m128 abs_mask    = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
-    const __m128 cam         = spu__xfq(spu__fld(ctx->gpr[99]));
+    const e3_consts* e3k     = e3_kp();
+    const __m128 cam         = e3_xfq_k(spu__fld(ctx->gpr[99]), e3k);
     const float  z_scale     = e3_rdf32(ls, ((r87 + 0x60u) & (SPU_LS_MASK & ~0xFu)) + 4u);
     const __m128 z_scale_v   = _mm_setr_ps(1.0f, 1.0f, z_scale, 0.0f);
     const uint32_t draw_stride = (uint32_t)e3_rd16(ls, ((r87 + 0x40u) & (SPU_LS_MASK & ~0xFu)) + 4u);
 
-    __m128 m0 = spu__xfq(spu_nk_ld_f4(ls, r1 + 0xA0u));
-    __m128 m1 = spu__xfq(spu_nk_ld_f4(ls, r1 + 0xB0u));
-    __m128 m2 = spu__xfq(spu_nk_ld_f4(ls, r1 + 0xC0u));
-    __m128 m3 = spu__xfq(spu_nk_ld_f4(ls, r1 + 0xD0u));
+    __m128 m0 = e3_xfq_k(spu_nk_ld_f4(ls, r1 + 0xA0u), e3k);
+    __m128 m1 = e3_xfq_k(spu_nk_ld_f4(ls, r1 + 0xB0u), e3k);
+    __m128 m2 = e3_xfq_k(spu_nk_ld_f4(ls, r1 + 0xC0u), e3k);
+    __m128 m3 = e3_xfq_k(spu_nk_ld_f4(ls, r1 + 0xD0u), e3k);
     __m128 am0 = _mm_and_ps(m0, abs_mask);
     __m128 am1 = _mm_and_ps(m1, abs_mask);
     __m128 am2 = _mm_and_ps(m2, abs_mask);
-    uint8_t mat_fin = e3_mat_is_finite(m3, am0, am1, am2, abs_mask);
+    uint8_t mat_fin = e3_mat_is_finite(m3, am0, am1, am2, abs_mask, e3k);
 
     uint32_t w1    = ctx->gpr[93]._u32[0];
     uint32_t w2_be = __builtin_bswap32(ctx->gpr[94]._u32[0]);
@@ -813,7 +874,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
     uint32_t mat_free_sp = 0;
     uint32_t mat_hi = 1;
     uint16_t cur_mat = 0;
-    uint32_t cur_mat_ref = 1u;
+    uint16_t cur_mat_ref = 1u;
     mat_pool[0].m0 = m0; mat_pool[0].m1 = m1; mat_pool[0].m2 = m2; mat_pool[0].m3 = m3;
     mat_pool[0].am0 = am0; mat_pool[0].am1 = am1; mat_pool[0].am2 = am2;
     mat_pool[0].mat_fin = mat_fin;
@@ -1034,7 +1095,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
 #endif
                     const uint16_t mid = (mat_free_sp > 0u) ? mat_free[--mat_free_sp] : (uint16_t)(mat_hi++);
                     e3_mat_frame* mf = &mat_pool[mid];
-                    e3_mat_frame_store(mf, nm0, nm1, nm2, nm3, abs_mask);
+                    e3_mat_frame_store(mf, nm0, nm1, nm2, nm3, abs_mask, e3k);
                     mat_w[mid].w1 = e3_rd32(cur, 16);
                     memcpy(&mat_w[mid].w2_be, cur + 20, 4u);
                     mat_ref[mid] = 1u;

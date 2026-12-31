@@ -155,7 +155,7 @@ VP_INLINE void out_bytes(Out* o, const char* s, u32 n)
     }
 }
 
-/* Append one formatted source/operand expression from a fixed 48-byte
+/* Append one formatted source/operand expression from a fixed 40-byte
  * scratch buffer. Head/tail overlapping copies handle short lengths with one
  * or two unaligned moves and never read or write past the logical length, so
  * partial output on buffer overflow stays byte-identical as well. */
@@ -354,25 +354,16 @@ VP_INLINE u32 fmt_src_fast(u32 src, int is_abs, u32 input_src, u32 const_src,
 }
 
 /* Writemask strings indexed by the raw D3 mask nibble
- * (bit0 = w, bit1 = z, bit2 = y, bit3 = x): ordered x,y,z,w. */
-static const char VP_MASK_STR[16][5] = {
-    "", "w", "z", "zw", "y", "yw", "yz", "yzw",
-    "x", "xw", "xz", "xzw", "xy", "xyw", "xyz", "xyzw"
+ * (bit0 = w, bit1 = z, bit2 = y, bit3 = x): ordered x,y,z,w. Rows are packed
+ * to 4 bytes (space padded) so the hot path copies a fixed word; only the
+ * first VP_MASK_LEN[m] bytes are logically emitted. */
+static const char VP_MASK_STR[16][4] = {
+    {' ',' ',' ',' '}, {'w',' ',' ',' '}, {'z',' ',' ',' '}, {'z','w',' ',' '},
+    {'y',' ',' ',' '}, {'y','w',' ',' '}, {'y','z',' ',' '}, {'y','z','w',' '},
+    {'x',' ',' ',' '}, {'x','w',' ',' '}, {'x','z',' ',' '}, {'x','z','w',' '},
+    {'x','y',' ',' '}, {'x','y','w',' '}, {'x','y','z',' '}, {'x','y','z','w'}
 };
 static const u8 VP_MASK_LEN[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
-
-/* Write an exact 1..4 byte writemask without a runtime-length memcpy. */
-VP_INLINE void vp_copy_mask(char* d, const char* s, u32 n)
-{
-    if (n == 4u) {
-        memcpy(d, s, 4u);
-    } else if (n >= 2u) {
-        memcpy(d, s, 2u);
-        memcpy(d + n - 2u, s + n - 2u, 2u);
-    } else if (n) {
-        d[0] = s[0];
-    }
-}
 
 VP_COLD_NOINLINE static void emit_store_fast_slow(Out* b, const char* dst_prefix,
                                                  u32 prefix_len, u32 idx,
@@ -413,9 +404,11 @@ VP_INLINE void emit_store_fast(Out* b, const char* dst_prefix, u32 prefix_len,
         d[0] = ds[0]; d[1] = ds[1]; d += 2;
     }
     d[0] = ']'; d[1] = '.'; d += 2;
-    vp_copy_mask(d, m, mlen); d += mlen;
+    memcpy(d, m, 4u); d += mlen;
     memcpy(d, " = _v.", 6u); d += 6;
-    vp_copy_mask(d, m, mlen); d += mlen;
+    if (mlen == 1u) *d = m[0];
+    else memcpy(d, m, 4u);          /* ";" + "\n" tail has >=4 bytes for mlen>=2 */
+    d += mlen;
     d[0] = ';'; d[1] = '\n';
     b->len += total;
 }
@@ -610,6 +603,12 @@ static const u8 VP_SCA_USE[32] = {
     4,  0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, /* 10..17 */
    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80  /* 18..1F */
 };
+
+/* Static literal fragment with its exact byte length, for shared emitters
+ * that select a small text table by opcode. Each row is a complete original
+ * append fragment so partial output on buffer overflow stays byte-identical. */
+typedef struct { const char* s; u32 n; } vp_str;
+#define VP_STR(s) { (s), (u32)(sizeof(s) - 1u) }
 
 VP_COLD_NOINLINE static int vp_analysis_fail(rsx_vp_input_analysis* analysis)
 {
@@ -962,7 +961,7 @@ vp_scan_done: ;
         int cond_test = (d0 >> 13) & 1;
         u32 cond = (d0 >> 10) & 7;
 
-        char A[48], B[48], C[48];
+        char A[40], B[40], C[40];
         u32 Alen = 0, Blen = 0, Clen = 0;
 
         u32 dst_tmp     = (d0 >> 15) & 0x3F;
@@ -1009,14 +1008,54 @@ vp_scan_done: ;
 
             int handled = 1;
             switch (vec_op) {
-            case 0x01:
-                out_lit(&b, "    { float4 _v = (float4)(");
+            case 0x01: case 0x0E: case 0x0F: case 0x16: {
+                static const vp_str pre[4] = {
+                    VP_STR("    { float4 _v = (float4)("),
+                    VP_STR("    { float4 _v = (float4)(frac("),
+                    VP_STR("    { float4 _v = (float4)(floor("),
+                    VP_STR("    { float4 _v = (float4)(sign(")
+                };
+                static const u8 slot[32] = {
+                    [0x01]=0, [0x0E]=1, [0x0F]=2, [0x16]=3
+                };
+                const u32 k = slot[vec_op];
+                out_bytes(&b, pre[k].s, pre[k].n);
                 out_expr(&b, A, Alen);
+                if (k) out_ch(&b, ')');
                 break;
-            case 0x02:
-                out_lit(&b, "    { float4 _v = (float4)(vp_mul((");
-                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
+            }
+            case 0x02: case 0x05: case 0x07: case 0x09: case 0x0A:
+            case 0x0B: case 0x0C: case 0x10: case 0x12: case 0x13: case 0x14: {
+                static const vp_str pre[11] = {
+                    VP_STR("    { float4 _v = (float4)(vp_mul(("),
+                    VP_STR("    { float4 _v = (float4)(vp_dot3(("),
+                    VP_STR("    { float4 _v = (float4)(vp_dot4(("),
+                    VP_STR("    { float4 _v = (float4)(min(("),
+                    VP_STR("    { float4 _v = (float4)(max(("),
+                    VP_STR("    { float4 _v = (float4)((float4)(("),
+                    VP_STR("    { float4 _v = (float4)((float4)(("),
+                    VP_STR("    { float4 _v = (float4)((float4)(("),
+                    VP_STR("    { float4 _v = (float4)((float4)(("),
+                    VP_STR("    { float4 _v = (float4)((float4)(("),
+                    VP_STR("    { float4 _v = (float4)((float4)((")
+                };
+                static const vp_str mid[11] = {
+                    VP_STR("),("), VP_STR("),("), VP_STR("),("),
+                    VP_STR("),("), VP_STR("),("),
+                    VP_STR(")<("), VP_STR(")>=("), VP_STR(")==("),
+                    VP_STR(")>("), VP_STR(")<=("), VP_STR(")!=(")
+                };
+                static const u8 slot[32] = {
+                    [0x02]=0, [0x05]=1, [0x07]=2, [0x09]=3, [0x0A]=4,
+                    [0x0B]=5, [0x0C]=6, [0x10]=7, [0x12]=8, [0x13]=9, [0x14]=10
+                };
+                const u32 k = slot[vec_op];
+                out_bytes(&b, pre[k].s, pre[k].n);
+                out_expr(&b, A, Alen);
+                out_bytes(&b, mid[k].s, mid[k].n);
+                out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
+            }
             case 0x03:
                 out_lit(&b, "    { float4 _v = (float4)((");
                 out_expr(&b, A, Alen); out_lit(&b, ")+("); out_expr(&b, C, Clen); out_ch(&b, ')');
@@ -1026,18 +1065,10 @@ vp_scan_done: ;
                 out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen);
                 out_lit(&b, "))+("); out_expr(&b, C, Clen); out_ch(&b, ')');
                 break;
-            case 0x05:
-                out_lit(&b, "    { float4 _v = (float4)(vp_dot3((");
-                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
-                break;
             case 0x06:
                 out_lit(&b, "    { float4 _v = (float4)((vp_dot3((");
                 out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen);
                 out_lit(&b, "))+("); out_expr(&b, B, Blen); out_lit(&b, ").w)");
-                break;
-            case 0x07:
-                out_lit(&b, "    { float4 _v = (float4)(vp_dot4((");
-                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             case 0x08:
                 out_lit(&b, "    { float4 _v = (float4)(float4(1,(");
@@ -1045,55 +1076,11 @@ vp_scan_done: ;
                 out_lit(&b, ").y,("); out_expr(&b, A, Alen); out_lit(&b, ").z,(");
                 out_expr(&b, B, Blen); out_lit(&b, ").w)");
                 break;
-            case 0x09:
-                out_lit(&b, "    { float4 _v = (float4)(min((");
-                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
-                break;
-            case 0x0A:
-                out_lit(&b, "    { float4 _v = (float4)(max((");
-                out_expr(&b, A, Alen); out_lit(&b, "),("); out_expr(&b, B, Blen); out_lit(&b, "))");
-                break;
-            case 0x0B:
-                out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_expr(&b, A, Alen); out_lit(&b, ")<("); out_expr(&b, B, Blen); out_lit(&b, "))");
-                break;
-            case 0x0C:
-                out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_expr(&b, A, Alen); out_lit(&b, ")>=("); out_expr(&b, B, Blen); out_lit(&b, "))");
-                break;
-            case 0x0E:
-                out_lit(&b, "    { float4 _v = (float4)(frac(");
-                out_expr(&b, A, Alen); out_ch(&b, ')');
-                break;
-            case 0x0F:
-                out_lit(&b, "    { float4 _v = (float4)(floor(");
-                out_expr(&b, A, Alen); out_ch(&b, ')');
-                break;
-            case 0x10:
-                out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_expr(&b, A, Alen); out_lit(&b, ")==("); out_expr(&b, B, Blen); out_lit(&b, "))");
-                break;
             case 0x11:
                 out_lit(&b, "    { float4 _v = (float4)((float4)0");
                 break;
-            case 0x12:
-                out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_expr(&b, A, Alen); out_lit(&b, ")>("); out_expr(&b, B, Blen); out_lit(&b, "))");
-                break;
-            case 0x13:
-                out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_expr(&b, A, Alen); out_lit(&b, ")<=("); out_expr(&b, B, Blen); out_lit(&b, "))");
-                break;
-            case 0x14:
-                out_lit(&b, "    { float4 _v = (float4)((float4)((");
-                out_expr(&b, A, Alen); out_lit(&b, ")!=("); out_expr(&b, B, Blen); out_lit(&b, "))");
-                break;
             case 0x15:
                 out_lit(&b, "    { float4 _v = (float4)(float4(1,1,1,1)");
-                break;
-            case 0x16:
-                out_lit(&b, "    { float4 _v = (float4)(sign(");
-                out_expr(&b, A, Alen); out_ch(&b, ')');
                 break;
             case 0x19: {
                 const u32 tex_unit = (d2 >> 8) & 3u;
@@ -1155,40 +1142,34 @@ vp_scan_done: ;
                 Clen = fmt_src_fast(src2, a2, input_src, const_src, index_const, addr_sel, addr_swz, C);
             int sca_handled = 1;
             switch (sca_op) {
-            case 0x01:
-                out_lit(&b, "    { float4 _v = (float4)(");
+            case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
+            case 0x06: case 0x0D: case 0x0E: case 0x0F: case 0x10: {
+                static const vp_str pre[8] = {
+                    VP_STR("    { float4 _v = (float4)("),
+                    VP_STR("    { float4 _v = (float4)((1.0/("),
+                    VP_STR("    { float4 _v = (float4)(clamp(1.0/("),
+                    VP_STR("    { float4 _v = (float4)(rsqrt(max(abs(("),
+                    VP_STR("    { float4 _v = (float4)(exp2(("),
+                    VP_STR("    { float4 _v = (float4)(log2(max(abs(("),
+                    VP_STR("    { float4 _v = (float4)(sin(("),
+                    VP_STR("    { float4 _v = (float4)(cos((")
+                };
+                static const vp_str suf[8] = {
+                    VP_STR(""), VP_STR(").x)"),
+                    VP_STR(").x, 5.42101e-20, 1.884467e19)"),
+                    VP_STR(").x), 1e-10))"), VP_STR(").x)"),
+                    VP_STR(").x), 1e-10))"), VP_STR(").x)"), VP_STR(").x)")
+                };
+                static const u8 slot[32] = {
+                    [0x01]=0, [0x02]=1, [0x03]=2, [0x04]=3, [0x05]=4,
+                    [0x06]=5, [0x0D]=5, [0x0E]=4, [0x0F]=6, [0x10]=7
+                };
+                const u32 k = slot[sca_op];
+                out_bytes(&b, pre[k].s, pre[k].n);
                 out_expr(&b, C, Clen);
+                if (suf[k].n) out_bytes(&b, suf[k].s, suf[k].n);
                 break;
-            case 0x02:
-                out_lit(&b, "    { float4 _v = (float4)((1.0/(");
-                out_expr(&b, C, Clen); out_lit(&b, ").x)");
-                break;
-            case 0x03:
-                out_lit(&b, "    { float4 _v = (float4)(clamp(1.0/(");
-                out_expr(&b, C, Clen); out_lit(&b, ").x, 5.42101e-20, 1.884467e19)");
-                break;
-            case 0x04:
-                out_lit(&b, "    { float4 _v = (float4)(rsqrt(max(abs((");
-                out_expr(&b, C, Clen); out_lit(&b, ").x), 1e-10))");
-                break;
-            case 0x05:
-            case 0x0E:
-                out_lit(&b, "    { float4 _v = (float4)(exp2((");
-                out_expr(&b, C, Clen); out_lit(&b, ").x)");
-                break;
-            case 0x06:
-            case 0x0D:
-                out_lit(&b, "    { float4 _v = (float4)(log2(max(abs((");
-                out_expr(&b, C, Clen); out_lit(&b, ").x), 1e-10))");
-                break;
-            case 0x0F:
-                out_lit(&b, "    { float4 _v = (float4)(sin((");
-                out_expr(&b, C, Clen); out_lit(&b, ").x)");
-                break;
-            case 0x10:
-                out_lit(&b, "    { float4 _v = (float4)(cos((");
-                out_expr(&b, C, Clen); out_lit(&b, ").x)");
-                break;
+            }
             case 0x07: /* LIT: (1, max(s.x,0), s.x>0 ? 2^(s.w*log2(max(s.y,eps))) : 0, 1) */
                 out_lit(&b, "    { float4 _v = (float4)(float4(1.0, max((");
                 out_expr(&b, C, Clen); out_lit(&b, ").x, 0.0), ((");

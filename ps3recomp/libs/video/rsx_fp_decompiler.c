@@ -1186,15 +1186,16 @@ FP_COLD_NOINLINE static int fp_format_float4_slow(char* dst, size_t cap,
 FP_NOINLINE static int fp_format_float4_literal(char* dst, size_t cap,
                                                 const float* k)
 {
-    if (cap < 96u)
+    /* The longest unchanged %.6g of a sanitized finite float is 12 chars
+     * ("-1.23457e+38"); four of them plus the wrapper and three commas is
+     * 58 bytes, so a 64-byte buffer covers the fast path with NUL slack. */
+    if (cap < 64u)
         return fp_format_float4_slow(dst, cap, k);
     char* d = dst;
     memcpy(d, "float4(", 7u);
     d += 7u;
     for (u32 i = 0; i < 4u; i++) {
         if (i) *d++ = ',';
-        /* cap >= 96 covers the worst-case %.6g of a float (12 chars each)
-         * plus the wrapper and commas, so no per-component slack check. */
         const int n = fp_fmt_f32_g_fast(d, k[i], 6u);
         if (FP_UNLIKELY(n < 0))
             return fp_format_float4_slow(dst, cap, k);
@@ -1325,7 +1326,7 @@ static int fp_hash_literal_cw(fp_words16 cw, u64* hash)
     memcpy(&value[1], &cw.w1, 4);
     memcpy(&value[2], &cw.w2, 4);
     memcpy(&value[3], &cw.w3, 4);
-    char literal[128];
+    char literal[64];
     const int length = fp_format_float4_literal(
         literal, sizeof(literal), value);
     if (length < 0 || (u32)length >= sizeof(literal))
@@ -1651,17 +1652,13 @@ FP_FORCEINLINE void out_i32(Out* o, int v)
     else       { out_u32(o, (u32)v); }
 }
 
-/* Write an exact 1..4 byte register mask without a runtime-length memcpy. */
-FP_FORCEINLINE void fp_copy_mask(char* d, const char* s, u32 n)
+/* Write a packed 1..4 byte register mask with one fixed 4-byte move. Every
+ * hot-path mask has at least four logical bytes after it (the " = _v." or
+ * "; }\n" tail), so the padding bytes are overwritten immediately and the
+ * logical length stays identical. */
+FP_FORCEINLINE void fp_copy_mask(char* d, const char* s)
 {
-    if (n == 4u) {
-        memcpy(d, s, 4u);
-    } else if (n >= 2u) {
-        memcpy(d, s, 2u);
-        memcpy(d + n - 2u, s + n - 2u, 2u);
-    } else if (n) {
-        d[0] = s[0];
-    }
+    memcpy(d, s, 4u);
 }
 
 /* Emit " reg[idx].mask = _v.mask; }\n" for the common unconditional store.
@@ -1703,9 +1700,9 @@ FP_FORCEINLINE void fp_store_uncond(Out* o, char reg_c, u32 idx,
         d[0] = ds[0]; d[1] = ds[1]; d += 2;
     }
     d[0] = ']'; d[1] = '.'; d += 2;
-    fp_copy_mask(d, mstr, mlen); d += mlen;
+    fp_copy_mask(d, mstr); d += mlen;
     memcpy(d, " = _v.", 6u); d += 6;
-    fp_copy_mask(d, mstr, mlen); d += mlen;
+    fp_copy_mask(d, mstr); d += mlen;
     d[0] = ';'; d[1] = ' '; d[2] = '}'; d[3] = '\n';
     o->len = len + total;
 }
@@ -1760,9 +1757,9 @@ FP_FORCEINLINE void fp_finish_uncond(Out* o, u32 res_scale, int sat,
         d[0] = ds[0]; d[1] = ds[1]; d += 2;
     }
     d[0] = ']'; d[1] = '.'; d += 2;
-    fp_copy_mask(d, mstr, mlen); d += mlen;
+    fp_copy_mask(d, mstr); d += mlen;
     memcpy(d, " = _v.", 6u); d += 6;
-    fp_copy_mask(d, mstr, mlen); d += mlen;
+    fp_copy_mask(d, mstr); d += mlen;
     d[0] = ';'; d[1] = ' '; d[2] = '}'; d[3] = '\n';
     o->len = len + total;
 }
@@ -1908,10 +1905,14 @@ FP_FORCEINLINE u32 fmt_src_fast(const Src* s, const char* input_text, u32 input_
     return (u32)(d - buf);
 }
 
-/* Dest write-mask letters from OPDEST bits 9..12 (X..W), indexed by mask. */
-static const char fp_dest_mask_str[16][5] = {
-    "xyzw", "x",  "y",  "xy", "z",  "xz",  "yz",  "xyz",
-    "w",    "xw", "yw", "xyw", "zw", "xzw", "yzw", "xyzw"
+/* Dest write-mask letters from OPDEST bits 9..12 (X..W), indexed by mask.
+ * Rows are packed to 4 bytes (space padded) for the fixed-width hot-path
+ * copy; only the first fp_dest_mask_len[m] bytes are ever logically emitted. */
+static const char fp_dest_mask_str[16][4] = {
+    {'x','y','z','w'}, {'x',' ',' ',' '}, {'y',' ',' ',' '}, {'x','y',' ',' '},
+    {'z',' ',' ',' '}, {'x','z',' ',' '}, {'y','z',' ',' '}, {'x','y','z',' '},
+    {'w',' ',' ',' '}, {'x','w',' ',' '}, {'y','w',' ',' '}, {'x','y','w',' '},
+    {'z','w',' ',' '}, {'x','z','w',' '}, {'y','z','w',' '}, {'x','y','z','w'}
 };
 static const u8 fp_dest_mask_len[16] = {
     4, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
@@ -2223,6 +2224,12 @@ static const u8 fp_src_use_mask[64] = {
     [OP_DIV]  = 3u, [OP_DIVSQ]= 3u, [OP_LIF]  = 1u
 };
 
+/* Static literal fragment with its exact byte length, for shared emitters
+ * that select a small text table by opcode. Each row is a complete original
+ * append fragment so partial output on buffer overflow stays byte-identical. */
+typedef struct { const char* s; u32 n; } fp_str;
+#define FP_STR(s) { (s), (u32)(sizeof(s) - 1u) }
+
 int rsx_fp_decompile(const u8* ucode, u32 max_bytes, u32 ctrl, char* out, u32 out_size)
 {
     return rsx_fp_decompile_ex(ucode, max_bytes, ctrl, 0u, out, out_size);
@@ -2441,7 +2448,7 @@ static int rsx_fp_decompile_internal(
             ((src_mask & 4u) && t2 == FP_REG_TYPE_INPUT))
             input_text = input_expr_len(input_src, &input_len);
 
-        char k_buf[96];
+        char k_buf[64];
         const char* const_text = NULL;
         u32 const_len = 0;
         if (has_k &&
@@ -2465,7 +2472,7 @@ static int rsx_fp_decompile_internal(
             }
         }
 
-        char a[96], b[96], c[96];
+        char a[80], b[80], c[80];
         u32 alen = 0, blen = 0, clen = 0;
         if (src_mask & 1u)
             alen = fmt_src_fast(&s0, input_text, input_len,
@@ -2477,62 +2484,89 @@ static int rsx_fp_decompile_internal(
             clen = fmt_src_fast(&s2, input_text, input_len,
                                 const_text, const_len, c);
 
+        /* Detect an r[1] source read before the switch so s0/s1/s2 do not
+         * have to stay live across all of the emission code. */
+        const int src_touches_r1 =
+            depth_ctrl &&
+            (((src_mask & 1u) && t0 == FP_REG_TYPE_TEMP && !s0.half && s0.index == 1u) ||
+             ((src_mask & 2u) && t1 == FP_REG_TYPE_TEMP && !s1.half && s1.index == 1u) ||
+             ((src_mask & 4u) && t2 == FP_REG_TYPE_TEMP && !s2.half && s2.index == 1u));
+
         /* Build the RHS expression directly into the output buffer when handled. */
         int handled = 1;
         const u32 saved_len = o.len;
         out_lit(&o, "    { float4 _v = (float4)(");
         switch (opcode) {
         case OP_MOV: out_expr(&o, a, alen); break;
-        case OP_MUL:
-            out_ch(&o, '('); out_expr(&o, a, alen); out_lit(&o, ") * (");
-            out_expr(&o, b, blen); out_ch(&o, ')'); break;
-        case OP_ADD:
-            out_ch(&o, '('); out_expr(&o, a, alen); out_lit(&o, ") + (");
-            out_expr(&o, b, blen); out_ch(&o, ')'); break;
+        case OP_MUL: case OP_ADD: case OP_DP3: case OP_DP4:
+        case OP_MIN: case OP_MAX: case OP_POW: case OP_DIV: case OP_DP2:
+        case OP_SLT: case OP_SGE: case OP_SLE:
+        case OP_SGT: case OP_SNE: case OP_SEQ: {
+            /* Every two-operand form shares one emitter. The literal fragments
+             * stay whole per original append so partial output on overflow is
+             * unchanged; only one copy of the expression copies remains. */
+            static const fp_str pre[15] = {
+                FP_STR("("), FP_STR("("), FP_STR("dot(("), FP_STR("dot(("),
+                FP_STR("min(("), FP_STR("max(("), FP_STR("pow(("),
+                FP_STR("("), FP_STR("dot(("), FP_STR("(float4)(("),
+                FP_STR("(float4)(("), FP_STR("(float4)(("),
+                FP_STR("(float4)(("), FP_STR("(float4)(("), FP_STR("(float4)((")
+            };
+            static const fp_str mid[15] = {
+                FP_STR(") * ("), FP_STR(") + ("), FP_STR(").xyz, ("),
+                FP_STR("), ("), FP_STR("), ("), FP_STR("), ("),
+                FP_STR(").x, ("), FP_STR(") / ("), FP_STR(").xy, ("),
+                FP_STR(") <  ("), FP_STR(") >= ("), FP_STR(") <= ("),
+                FP_STR(") >  ("), FP_STR(") != ("), FP_STR(") == (")
+            };
+            static const fp_str suf[15] = {
+                FP_STR(")"), FP_STR(")"), FP_STR(").xyz)"), FP_STR("))"),
+                FP_STR("))"), FP_STR("))"), FP_STR(").x)"),
+                FP_STR(").x"), FP_STR(").xy)"), FP_STR("))"),
+                FP_STR("))"), FP_STR("))"), FP_STR("))"), FP_STR("))"),
+                FP_STR("))")
+            };
+            static const u8 slot[64] = {
+                [OP_MUL]=0, [OP_ADD]=1, [OP_DP3]=2, [OP_DP4]=3,
+                [OP_MIN]=4, [OP_MAX]=5, [OP_POW]=6, [OP_DIV]=7,
+                [OP_DP2]=8, [OP_SLT]=9, [OP_SGE]=10, [OP_SLE]=11,
+                [OP_SGT]=12, [OP_SNE]=13, [OP_SEQ]=14
+            };
+            const u32 k = slot[opcode];
+            out_bytes(&o, pre[k].s, pre[k].n);
+            out_expr(&o, a, alen);
+            out_bytes(&o, mid[k].s, mid[k].n);
+            out_expr(&o, b, blen);
+            out_bytes(&o, suf[k].s, suf[k].n);
+            break;
+        }
         case OP_MAD:
             out_ch(&o, '('); out_expr(&o, a, alen); out_lit(&o, ") * (");
             out_expr(&o, b, blen); out_lit(&o, ") + ("); out_expr(&o, c, clen); out_ch(&o, ')'); break;
-        case OP_DP3:
-            out_lit(&o, "dot(("); out_expr(&o, a, alen); out_lit(&o, ").xyz, (");
-            out_expr(&o, b, blen); out_lit(&o, ").xyz)"); break;
-        case OP_DP4:
-            out_lit(&o, "dot(("); out_expr(&o, a, alen); out_lit(&o, "), (");
-            out_expr(&o, b, blen); out_lit(&o, "))"); break;
-        case OP_MIN:
-            out_lit(&o, "min(("); out_expr(&o, a, alen); out_lit(&o, "), (");
-            out_expr(&o, b, blen); out_lit(&o, "))"); break;
-        case OP_MAX:
-            out_lit(&o, "max(("); out_expr(&o, a, alen); out_lit(&o, "), (");
-            out_expr(&o, b, blen); out_lit(&o, "))"); break;
-        case OP_FRC:
-            out_lit(&o, "frac("); out_expr(&o, a, alen); out_ch(&o, ')'); break;
-        case OP_FLR:
-            out_lit(&o, "floor("); out_expr(&o, a, alen); out_ch(&o, ')'); break;
-        case OP_RCP:
-            out_lit(&o, "(1.0 / ("); out_expr(&o, a, alen); out_lit(&o, ").x)"); break;
-        case OP_RSQ:
-            out_lit(&o, "rsqrt(abs(("); out_expr(&o, a, alen); out_lit(&o, ").x))"); break;
-        case OP_EX2:
-            out_lit(&o, "exp2(("); out_expr(&o, a, alen); out_lit(&o, ").x)"); break;
-        case OP_LG2:
-            out_lit(&o, "log2(("); out_expr(&o, a, alen); out_lit(&o, ").x)"); break;
-        case OP_COS:
-            out_lit(&o, "cos(("); out_expr(&o, a, alen); out_lit(&o, ").x)"); break;
-        case OP_SIN:
-            out_lit(&o, "sin(("); out_expr(&o, a, alen); out_lit(&o, ").x)"); break;
-        case OP_POW:
-            out_lit(&o, "pow(("); out_expr(&o, a, alen); out_lit(&o, ").x, (");
-            out_expr(&o, b, blen); out_lit(&o, ").x)"); break;
-        case OP_DIV:
-            out_ch(&o, '('); out_expr(&o, a, alen); out_lit(&o, ") / (");
-            out_expr(&o, b, blen); out_lit(&o, ").x"); break;
+        case OP_FRC: case OP_FLR: case OP_RCP: case OP_RSQ:
+        case OP_EX2: case OP_LG2: case OP_COS: case OP_SIN: {
+            static const char* const unary_pre[8] = {
+                "frac(", "floor(", "(1.0 / (", "rsqrt(abs((",
+                "exp2((", "log2((", "cos((", "sin(("
+            };
+            static const char* const unary_suf[8] = {
+                ")", ")", ").x)", ").x))", ").x)", ").x)", ").x)", ").x)"
+            };
+            static const u8 unary_plen[8] = {5,6,8,11,6,6,5,5};
+            static const u8 unary_slen[8] = {1,1,4,5,4,4,4,4};
+            static const u8 unary_slot[64] = {
+                [OP_FRC]=0, [OP_FLR]=1, [OP_RCP]=2, [OP_RSQ]=3,
+                [OP_EX2]=4, [OP_LG2]=5, [OP_COS]=6, [OP_SIN]=7
+            };
+            const u32 k = unary_slot[opcode];
+            out_bytes(&o, unary_pre[k], unary_plen[k]);
+            out_expr(&o, a, alen);
+            out_bytes(&o, unary_suf[k], unary_slen[k]); break;
+        }
         case OP_DIVSQ:
             out_lit(&o, "(abs("); out_expr(&o, a, alen); out_lit(&o, ") > 0.0 ? (");
             out_expr(&o, a, alen); out_lit(&o, ") / sqrt(abs((");
             out_expr(&o, b, blen); out_lit(&o, ").x)) : (float4)0.0)"); break;
-        case OP_DP2:
-            out_lit(&o, "dot(("); out_expr(&o, a, alen); out_lit(&o, ").xy, (");
-            out_expr(&o, b, blen); out_lit(&o, ").xy)"); break;
         case OP_NRM: {
             if (FP_UNLIKELY(s_fp_nrm_zero < 0))
                 s_fp_nrm_zero = fp_env_one_unless_zero("FP_NRM_ZERO");
@@ -2555,74 +2589,40 @@ static int rsx_fp_decompile_internal(
             out_lit(&o, "float4(1.0, ("); out_expr(&o, a, alen); out_lit(&o, ").y, (");
             out_expr(&o, a, alen); out_lit(&o, ").y > 0.0 ? exp2((");
             out_expr(&o, a, alen); out_lit(&o, ").w) : 0.0, 1.0)"); break;
-        case OP_SLT:
-            out_lit(&o, "(float4)(("); out_expr(&o, a, alen); out_lit(&o, ") <  (");
-            out_expr(&o, b, blen); out_lit(&o, "))"); break;
-        case OP_SGE:
-            out_lit(&o, "(float4)(("); out_expr(&o, a, alen); out_lit(&o, ") >= (");
-            out_expr(&o, b, blen); out_lit(&o, "))"); break;
-        case OP_SLE:
-            out_lit(&o, "(float4)(("); out_expr(&o, a, alen); out_lit(&o, ") <= (");
-            out_expr(&o, b, blen); out_lit(&o, "))"); break;
-        case OP_SGT:
-            out_lit(&o, "(float4)(("); out_expr(&o, a, alen); out_lit(&o, ") >  (");
-            out_expr(&o, b, blen); out_lit(&o, "))"); break;
-        case OP_SNE:
-            out_lit(&o, "(float4)(("); out_expr(&o, a, alen); out_lit(&o, ") != (");
-            out_expr(&o, b, blen); out_lit(&o, "))"); break;
-        case OP_SEQ:
-            out_lit(&o, "(float4)(("); out_expr(&o, a, alen); out_lit(&o, ") == (");
-            out_expr(&o, b, blen); out_lit(&o, "))"); break;
-        case OP_TEX: {
+        case OP_TEX: case OP_TXP: case OP_TXB: case OP_TXL: {
             const u32 tex_unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT;
             if (tex_cube_mask) {
                 out_lit(&o, "rsx_tex"); out_u32(&o, tex_unit);
             } else {
                 out_lit(&o, "rsx_tex["); out_u32(&o, tex_unit); out_ch(&o, ']');
             }
-            out_lit(&o, ".Sample(rsx_samp["); out_u32(&o, tex_unit);
-            out_lit(&o, "], ("); out_expr(&o, a, alen);
-            if ((tex_cube_mask >> tex_unit) & 1u)
-                out_lit(&o, ").xyz)");
-            else
-                out_lit(&o, ").xy)");
-            break;
-        }
-        case OP_TXP: {
-            const u32 tex_unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT;
-            if (tex_cube_mask) {
-                out_lit(&o, "rsx_tex"); out_u32(&o, tex_unit);
-            } else {
-                out_lit(&o, "rsx_tex["); out_u32(&o, tex_unit); out_ch(&o, ']');
-            }
-            out_lit(&o, ".Sample(rsx_samp["); out_u32(&o, tex_unit);
-            out_lit(&o, "], ("); out_expr(&o, a, alen);
-            if ((tex_cube_mask >> tex_unit) & 1u) {
-                out_lit(&o, ").xyz)");
-            } else {
-                out_lit(&o, ").xy / ("); out_expr(&o, a, alen); out_lit(&o, ").w)");
-            }
-            break;
-        }
-        case OP_TXB:
-        case OP_TXL: {
-            const u32 tex_unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT;
-            if (tex_cube_mask) {
-                out_lit(&o, "rsx_tex"); out_u32(&o, tex_unit);
-            } else {
-                out_lit(&o, "rsx_tex["); out_u32(&o, tex_unit); out_ch(&o, ']');
-            }
-            if (opcode == OP_TXB)
+            if (opcode == OP_TEX || opcode == OP_TXP)
+                out_lit(&o, ".Sample(rsx_samp[");
+            else if (opcode == OP_TXB)
                 out_lit(&o, ".SampleBias(rsx_samp[");
             else
                 out_lit(&o, ".SampleLevel(rsx_samp[");
             out_u32(&o, tex_unit);
             out_lit(&o, "], ("); out_expr(&o, a, alen);
-            if ((tex_cube_mask >> tex_unit) & 1u)
-                out_lit(&o, ").xyz, (");
-            else
-                out_lit(&o, ").xy, (");
-            out_expr(&o, b, blen); out_lit(&o, ").x)");
+            if (opcode == OP_TEX) {
+                if ((tex_cube_mask >> tex_unit) & 1u)
+                    out_lit(&o, ").xyz)");
+                else
+                    out_lit(&o, ").xy)");
+            } else if (opcode == OP_TXP) {
+                if ((tex_cube_mask >> tex_unit) & 1u) {
+                    out_lit(&o, ").xyz)");
+                } else {
+                    out_lit(&o, ").xy / ("); out_expr(&o, a, alen);
+                    out_lit(&o, ").w)");
+                }
+            } else {
+                if ((tex_cube_mask >> tex_unit) & 1u)
+                    out_lit(&o, ").xyz, (");
+                else
+                    out_lit(&o, ").xy, (");
+                out_expr(&o, b, blen); out_lit(&o, ").x)");
+            }
             break;
         }
         default:
@@ -2637,14 +2637,8 @@ static int rsx_fp_decompile_internal(
 
         if (handled) {
             /* Track whether r[1] was actually emitted as a source operand. */
-            if (depth_ctrl && !touched_r1) {
-                const int uses_s1 = (src_mask & 2u) != 0;
-                const int uses_s2 = (src_mask & 4u) != 0;
-                if ((t0 == FP_REG_TYPE_TEMP && !s0.half && s0.index == 1u) ||
-                    (uses_s1 && t1 == FP_REG_TYPE_TEMP && !s1.half && s1.index == 1u) ||
-                    (uses_s2 && t2 == FP_REG_TYPE_TEMP && !s2.half && s2.index == 1u))
-                    touched_r1 = 1;
-            }
+            if (src_touches_r1 && !touched_r1)
+                touched_r1 = 1;
             const u32 dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT;
             const int dst_half = (w0 & FP_OUT_HALF) ? 1 : 0;
             const char reg_c = dst_half ? 'h' : 'r';

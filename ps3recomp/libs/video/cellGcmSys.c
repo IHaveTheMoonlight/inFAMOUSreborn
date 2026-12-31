@@ -252,7 +252,7 @@ int cellGcm_take_flip_pending(void)
 static GCM_CACHELINE_ALIGN CellGcmConfig s_config;
 /* Offset pages (1MB) known to be LOCAL-memory-derived (set by
  * cellGcmAddressToOffset when the guest converts a localAddress-range EA). */
-static u8 s_local_offset_page[1024];
+static u8 s_local_offset_page[4096];
 
 /* Command buffer control */
 static CellGcmControl s_control;
@@ -2018,12 +2018,10 @@ static GCM_NOINLINE GCM_COLD void gcm_ref_on_poll_init(void)
 
 void cellGcm_ref_on_poll(void)
 {
-    if (__builtin_expect(s_v243c_on < 0, 0)) {
-        gcm_ref_on_poll_init();
-        return;
-    }
-    if (__builtin_expect(s_v243c_on != 0, 0)) {
-        gcm_ref_on_poll_rfbound();
+    const int rf = s_v243c_on;
+    if (__builtin_expect(rf != 0, 0)) {
+        if (rf < 0) gcm_ref_on_poll_init();
+        else        gcm_ref_on_poll_rfbound();
         return;
     }
     /* Common spin state: the fence queue is empty. Skip the SRW lock, QPC
@@ -2106,6 +2104,7 @@ static GCM_NOINLINE int gcm_fifo_handle_sema(u32 getoff, u32 type, u32 method, u
     static LONGLONG s_sema_wait_ticks = 0;
     static LONGLONG s_sema_rf_thr = 0;
     int sem_blocked = 0;
+    const int recdbg = (gcm_diag_mask() & GCM_DIAG_RECDBG) ? 1 : 0;
     u32 cur_page = 0xFFFFFFFFu, cur_ea_base = 0;
     for (u32 i = 0; i < count; i++) {
         const u32 io = getoff + 4u + i * 4u;
@@ -2123,8 +2122,7 @@ static GCM_NOINLINE int gcm_fifo_handle_sema(u32 getoff, u32 type, u32 method, u
         const u32 v = vm_read32(dea);
         const u32 la = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
         { static int sn = 0;
-          const int rd = (gcm_diag_mask() & GCM_DIAG_RECDBG) ? 1 : 0;
-          if (__builtin_expect(rd && (sn < 12 && sn++ < 12), 0))
+          if (__builtin_expect(recdbg && (sn < 12 && sn++ < 12), 0))
               fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
         if (m == 0x64u) {
             s_sema_offset = v;
@@ -2287,10 +2285,8 @@ static GCM_FORCEINLINE gcm_tcv gcm_tcv_bswap(gcm_tcv v) { return vrev32q_u8(v); 
 static GCM_FORCEINLINE void gcm_tcv_store(u32* p, gcm_tcv v) { vst1q_u8((uint8_t*)p, v); }
 static GCM_FORCEINLINE u32 gcm_tcv_eqmask(gcm_tcv a, gcm_tcv b) {
     const uint32x4_t eq = vceqq_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b));
-    return (u32)((vgetq_lane_u32(eq, 0) & 1u) |
-                 ((vgetq_lane_u32(eq, 1) & 1u) << 1) |
-                 ((vgetq_lane_u32(eq, 2) & 1u) << 2) |
-                 ((vgetq_lane_u32(eq, 3) & 1u) << 3));
+    const uint32x4_t w = {1u, 2u, 4u, 8u};
+    return vaddvq_u32(vandq_u32(eq, w));
 }
 #elif defined(GCM_TC_SSE41_X86)
 typedef __m128i gcm_tcv;
@@ -2588,10 +2584,8 @@ static GCM_FORCEINLINE int gcm_eq16_zero(gcm_v16b a, gcm_v16b b) {
 }
 static GCM_FORCEINLINE u32 gcm_cmpeq_mask4(gcm_v16b a, gcm_v16b b) {
     const uint32x4_t eq = vceqq_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b));
-    return (u32)((vgetq_lane_u32(eq, 0) & 1u) |
-                 ((vgetq_lane_u32(eq, 1) & 1u) << 1) |
-                 ((vgetq_lane_u32(eq, 2) & 1u) << 2) |
-                 ((vgetq_lane_u32(eq, 3) & 1u) << 3));
+    const uint32x4_t w = {1u, 2u, 4u, 8u};
+    return vaddvq_u32(vandq_u32(eq, w));
 }
 static GCM_FORCEINLINE gcm_v16b gcm_or16(gcm_v16b a, gcm_v16b b) { return vorrq_u8(a, b); }
 static GCM_FORCEINLINE int gcm_zero16(const void* p) {
@@ -3107,6 +3101,44 @@ static GCM_NOINLINE GCM_WALK_TARGET int gcm_fifo_handle_state1_cold(rsx_state* G
     }
 }
 
+/* Consume a run of zero NOP words starting at zp (already known to begin with
+ * at least one zero word), bounded by avail bytes and budget words. Returns the
+ * byte count consumed (multiple of 4). Outlined so the hot walker only keeps a
+ * four-byte peek inline instead of carrying the SIMD run-scan register
+ * pressure across every non-zero packet. */
+static GCM_NOINLINE GCM_WALK_TARGET u32 gcm_fifo_zero_run(const u8* zp, u32 avail, int budget)
+{
+    const u8* const z0 = zp;
+    if (avail >= 16u && budget >= 4 && gcm_zero16(zp)) {
+        zp += 16u; avail -= 16u; budget -= 4;
+        if (avail >= 32u && budget >= 8 && gcm_zero32(zp)) {
+            zp += 32u; avail -= 32u; budget -= 8;
+            if (avail >= 64u && budget >= 16 && gcm_zero64(zp)) {
+                zp += 64u; avail -= 64u; budget -= 16;
+                while (avail >= 128u && budget >= 32 && gcm_zero128(zp)) {
+                    zp += 128u; avail -= 128u; budget -= 32;
+                }
+                while (avail >= 64u && budget >= 16 && gcm_zero64(zp)) {
+                    zp += 64u; avail -= 64u; budget -= 16;
+                }
+            }
+            while (avail >= 32u && budget >= 8 && gcm_zero32(zp)) {
+                zp += 32u; avail -= 32u; budget -= 8;
+            }
+        }
+        while (avail >= 16u && budget >= 4 && gcm_zero16(zp)) {
+            zp += 16u; avail -= 16u; budget -= 4;
+        }
+    }
+    while (avail >= 4u && budget > 0) {
+        u32 raw32;
+        __builtin_memcpy(&raw32, zp, 4);
+        if (raw32 != 0u) break;
+        zp += 4u; avail -= 4u; budget--;
+    }
+    return (u32)(zp - z0);
+}
+
 static GCM_NOINLINE GCM_WALK_TARGET int gcm_fifo_handle_mblk_fast(
     rsx_state* GCM_RESTRICT const st, u32 method, u32 count, const u8* const args,
     u32 getoff, int drain_tv)
@@ -3407,7 +3439,7 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
         }
         u32 seg_end = (put > getoff && (put - base_io) < 0x100000u) ? put : (base_io + 0x100000u);
         for (;;) {
-            const u32 get_off = getoff - base_io;
+            const size_t get_off = (size_t)(getoff & 0xFFFFFu);
             budget--;
             const u8* const pword = cur_page_ptr + get_off;
             /* Wave 53D: prefetch the next two cache lines within the valid FIFO span.
@@ -3426,40 +3458,23 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
             /* Bulk-skip runs of empty (all-zero) NOP words. A zero word is a
              * valid zero-count packet and padding between packets often spans
              * many words; count/budget accounting matches the single-word path. */
-            if (__builtin_expect(w == 0u && getoff < put, 0)) {
+            if (__builtin_expect(w == 0u, 0) &&
+                __builtin_expect(getoff < put, 1)) {
                 u32 end = getoff + 4u;
                 const u32 lim = (seg_end < put) ? seg_end : put;
-                const u8* zp = cur_page_ptr + (end - base_io);
-                u32 avail = lim - end;
-                /* Grow the zero chunk from 16 bytes instead of probing 128
-                 * first: a lone NOP (the common case) used to read 255 bytes
-                 * across six descending probes before finding the next word. */
-                if (avail >= 16u && budget >= 4 && gcm_zero16(zp)) {
-                    end += 16u; budget -= 4; zp += 16u; avail -= 16u;
-                    if (avail >= 32u && budget >= 8 && gcm_zero32(zp)) {
-                        end += 32u; budget -= 8; zp += 32u; avail -= 32u;
-                        if (avail >= 64u && budget >= 16 && gcm_zero64(zp)) {
-                            end += 64u; budget -= 16; zp += 64u; avail -= 64u;
-                            while (avail >= 128u && budget >= 32 && gcm_zero128(zp)) {
-                                end += 128u; budget -= 32; zp += 128u; avail -= 128u;
-                            }
-                            while (avail >= 64u && budget >= 16 && gcm_zero64(zp)) {
-                                end += 64u; budget -= 16; zp += 64u; avail -= 64u;
-                            }
-                        }
-                        while (avail >= 32u && budget >= 8 && gcm_zero32(zp)) {
-                            end += 32u; budget -= 8; zp += 32u; avail -= 32u;
-                        }
-                    }
-                    while (avail >= 16u && budget >= 4 && gcm_zero16(zp)) {
-                        end += 16u; budget -= 4; zp += 16u; avail -= 16u;
-                    }
-                }
-                while (avail >= 4u && budget > 0) {
+                const u8* const zp = pword + 4u;
+                const u32 avail = lim - end;
+                /* A lone NOP is the common case: one scalar peek handles it
+                 * without touching SIMD or calling the run scanner. Only when
+                 * the next word is also zero do we hand the run off. */
+                if (avail >= 4u && budget > 0) {
                     u32 raw32;
                     __builtin_memcpy(&raw32, zp, 4);
-                    if (raw32 != 0u) break;
-                    end += 4u; zp += 4u; avail -= 4u; budget--;
+                    if (raw32 == 0u) {
+                        const u32 moved = gcm_fifo_zero_run(zp, avail, budget);
+                        end += moved;
+                        budget -= (int)(moved >> 2);
+                    }
                 }
                 getoff = end;
                 last_ring_off = end;
@@ -3796,7 +3811,7 @@ static int s_gcm_eq_put = -1;
 static int s_gcm_circle_passes = -1;
 static int s_w12_fast_static_ok = -1;
 static int s_w12_tcf = 0;
-#ifdef GCM_TC_SSE41_X86
+#ifdef GCM_TC_VECTOR
 static int s_w12_tv = 0;
 #endif
 static int s_w12_gf = 0;
@@ -3817,7 +3832,7 @@ static GCM_NOINLINE void gcm_init_drain_flags(void)
       if (getenv("TCONST_DBG") || getenv("SEQ_DBG") || getenv("LOAD_DBG") ||
           getenv("RSX_TRACE") || getenv("TCONST_FIFO") || getenv("GCM_VAL_WATCH") ||
           rsx_live_draw_enabled() || rsx_draw_engine_enabled()) s_w12_tcf = 0; }
-#ifdef GCM_TC_SSE41_X86
+#ifdef GCM_TC_VECTOR
     { const char* e = getenv("TC_VEC"); s_w12_tv = (e && *e == '0') ? 0 : 1;
       fprintf(stderr, "[TC_VEC] v221C vectorised transform-constant block store: %s (TC_VEC=0 = off; ABX 0x100000 = off)%c", s_w12_tv ? "ON" : "off", 10); }
 #endif
@@ -4049,7 +4064,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
     const int drain_abx = g_abx;
     const int drain_ab_odd = (g_ab_phase & 1);
     const int drain_tcf = s_w12_tcf;
-#ifdef GCM_TC_SSE41_X86
+#ifdef GCM_TC_VECTOR
     const int drain_tv = s_w12_tv && !(drain_abx & 0x100000);
 #endif
     const int drain_gf = s_w12_gf && !(drain_abx & 0x2000);
@@ -4063,7 +4078,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                          (!((s_w12_direct_phase | s_w12_idx_phase | s_w12_sp_phase) & drain_ab_odd)) &&
                          vm_base != NULL, 1)) {
         const int drain_tv_fast =
-#ifdef GCM_TC_SSE41_X86
+#ifdef GCM_TC_VECTOR
             drain_tv;
 #else
             0;
@@ -4235,7 +4250,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   if (ea0 && p0 == (io1 >> 20)) {
                       const u8* p = vm_base + ea0;
                       const int tv_now =
-#ifdef GCM_TC_SSE41_X86
+#ifdef GCM_TC_VECTOR
                           drain_tv;
 #else
                           0;
@@ -5614,16 +5629,34 @@ static GCM_NOINLINE GCM_COLD s32 gcm_a2o_slow(u32 address, u32 off_ea)
     return CELL_GCM_ERROR_FAILURE;
 }
 
-s32 cellGcmAddressToOffset(u32 address, u32* offset)
+/* Tail-callable slow store for the two fast translation paths below: the
+ * usual vm_write32 slow branch needs no live values afterward, so keeping it
+ * out of the public entry avoids a prologue/stack frame on every call. */
+static GCM_NOINLINE GCM_COLD s32 gcm_a2o_write_slow(u32 off_ea, u32 val)
 {
-    /* `offset` is a GUEST address; write big-endian via vm_write32. */
-    uint32_t off_ea = (uint32_t)(uintptr_t)offset;
-    if (__builtin_expect(!off_ea, 0))
-        return CELL_GCM_ERROR_INVALID_VALUE;
-    if (__builtin_expect(s_a2o_dbg_cap != 0, 0) &&
-        __builtin_expect((gcm_diag_mask() & GCM_DIAG_A2O_DBG) != 0, 0))
-        gcm_a2o_dbg_dump(address);
+    /* Volatile keeps the constant return opaque to IPA so callers tail-call
+     * this cold path instead of growing a prologue for the hot path. */
+    static const volatile s32 ok = CELL_OK;
+    vm_write32_slow_(off_ea, val);
+    return ok;
+}
 
+static GCM_FORCEINLINE s32 gcm_a2o_write(u32 off_ea, u32 val)
+{
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(off_ea))) {
+        return gcm_a2o_write_slow(off_ea, val);
+    }
+    const uint32_t raw = ps3_bswap32(val);
+    memcpy(vm_ptr8(off_ea), &raw, sizeof(raw));
+    return CELL_OK;
+}
+
+/* Fast body of cellGcmAddressToOffset, shared with the cold A2O_DBG path.
+ * Kept inline so the public entry is all tail calls/rets: no prologue or
+ * callee-saved spills on the hot local/IO translation path. */
+static GCM_FORCEINLINE s32 gcm_a2o_core(u32 address, u32 off_ea)
+{
     /* Local memory: offset = address - localBase. Record the offset page as
      * LOCAL-derived so cellGcmResolveOffset can disambiguate it from an IO
      * (main-memory) offset with the same page number -- the two offset spaces
@@ -5632,24 +5665,40 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
      * buffer. */
     const u32 loff = address - s_config.localAddress;
     if (__builtin_expect(loff < s_config.localSize, 1)) {
-        u32 lpage = loff >> 20;
-        if (lpage < sizeof(s_local_offset_page) && !s_local_offset_page[lpage]) {
+        const u32 lpage = loff >> 20;
+        if (__builtin_expect(!s_local_offset_page[lpage], 0)) {
             s_local_offset_page[lpage] = 1;
             g_gcm_iomap_gen++;
         }
-        vm_write32(off_ea, loff);
-        return CELL_OK;
+        return gcm_a2o_write(off_ea, loff);
     }
 
     /* IO-mapped main memory: consult offset table */
-    u32 page = address >> 20;
+    const u32 page = address >> 20;
     const u16 io_page = s_io_address_table[page];
     if (__builtin_expect(io_page != 0xFFFFu, 1)) {
-        vm_write32(off_ea, ((u32)io_page << 20) | (address & 0xFFFFF));
-        return CELL_OK;
+        return gcm_a2o_write(off_ea, ((u32)io_page << 20) | (address & 0xFFFFF));
     }
 
     return gcm_a2o_slow(address, off_ea);
+}
+
+static GCM_NOINLINE GCM_COLD s32 gcm_a2o_dbg_cold(u32 address, u32 off_ea)
+{
+    if (gcm_diag_mask() & GCM_DIAG_A2O_DBG)
+        gcm_a2o_dbg_dump(address);
+    return gcm_a2o_core(address, off_ea);
+}
+
+s32 cellGcmAddressToOffset(u32 address, u32* offset)
+{
+    /* `offset` is a GUEST address; write big-endian via vm_write32. */
+    const u32 off_ea = (u32)(uintptr_t)offset;
+    if (__builtin_expect(!off_ea, 0))
+        return CELL_GCM_ERROR_INVALID_VALUE;
+    if (__builtin_expect(s_a2o_dbg_cap != 0, 0))
+        return gcm_a2o_dbg_cold(address, off_ea);
+    return gcm_a2o_core(address, off_ea);
 }
 
 /* IO-offset space bump allocator for main-memory mappings. Starts PAST the
@@ -5825,7 +5874,7 @@ u32 cellGcmResolveOffset(u32 offset)
     const u32 page = offset >> 20;   /* max 4095: always in the offset tables */
     /* A page the guest derived from a LOCAL EA resolves to VRAM even when the
      * IO table also covers that page number (overlapping offset spaces). */
-    if (page < sizeof(s_local_offset_page) && s_local_offset_page[page])
+    if (s_local_offset_page[page])
         return s_config.localAddress + offset;
     const u16 ea_page = s_ea_address_table[page];
     if (ea_page != 0 && ea_page != 0xFFFFu)

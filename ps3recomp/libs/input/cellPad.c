@@ -45,7 +45,9 @@ static volatile int s_kbm_enter_down = 0;       /* VK_RETURN currently held in f
   #endif
   #include <windows.h>
   #include <xinput.h>
-  #pragma comment(lib, "xinput.lib")
+  #if defined(_MSC_VER)
+    #pragma comment(lib, "xinput.lib")
+  #endif
 #endif
 
 #if PAD_BACKEND_SDL2
@@ -74,6 +76,9 @@ static volatile int s_kbm_enter_down = 0;       /* VK_RETURN currently held in f
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSSE3__)
   #include <tmmintrin.h>
   #define PAD_SSSE3 1
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+  #include <emmintrin.h>
+  #define PAD_SSE2 1
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -365,11 +370,20 @@ static int pad_envi(const char* n, int d);
 /* v193: which device the player used last -- read by the renderer to show keyboard/mouse or controller button
  * prompts (rsx_d3d12_backend.c KBM GLYPHS). 1 = keyboard/mouse, 0 = controller, -1 = nothing yet. */
 volatile int g_input_kbm = -1;
+static PAD_NOINLINE void pad_note_device_log(int kbm)
+{
+    static int n = 0;
+    if (n < 40 && n++ < 40) {
+        printf("[cellPad] v193 input device -> %s (button prompts follow)\n",
+               kbm ? "keyboard/mouse" : "controller");
+        fflush(stdout);
+    }
+}
 static void pad_note_device(int kbm)
 {
     if (g_input_kbm != kbm) {
         g_input_kbm = kbm;
-        static int n = 0; if ((n < 40 && n++ < 40)) { printf("[cellPad] v193 input device -> %s (button prompts follow)\n", kbm ? "keyboard/mouse" : "controller"); fflush(stdout); }
+        pad_note_device_log(kbm);
     }
 }
 volatile int g_pad_mouse_captured = 0;   /* read by the D3D12 window proc (WM_SETCURSOR) */
@@ -423,17 +437,33 @@ void ps3_pad_rstick_read(u32 site, u32 which, u32 kind)
     if (site == 0x73FECu) InterlockedIncrement(&s_rs_n73);
     else { InterlockedIncrement(&s_rs_n85); InterlockedIncrement(&s_rs_kind[kind < 7u ? kind : 7u]); }
 }
+static PAD_NOINLINE void pad_lstick_init_log(int on, int need, float gain)
+{
+    printf("[mouse-lstick] v236 mouse drives the left stick when no camera reads the right stick: %s (frames %d, gain %.2f)\n",
+           on ? "ON" : "off", need, gain);
+    fflush(stdout);
+}
+static PAD_NOINLINE void pad_lstick_log(const char* what)
+{
+    static int s_nlog = 0;
+    if (s_nlog < 60) {
+        s_nlog++;
+        printf("[mouse-lstick] v236 %s | right-stick reads: 3rd-person cam %ld, kind cam %ld (kinds 0:%ld 1:%ld 2:%ld 3:%ld 4:%ld)\n", what,
+               (long)s_rs_n73, (long)s_rs_n85, (long)s_rs_kind[0], (long)s_rs_kind[1],
+               (long)s_rs_kind[2], (long)s_rs_kind[3], (long)s_rs_kind[4]);
+        fflush(stdout);
+    }
+}
 static void pad_mouse_lstick(u32 ctrl, long dx, long dy, double dt, int captured)
 {
     static int on = -1, need = 6; static float gain = 1.0f, spd = 450.0f;
     if (on < 0) { on = pad_envi("PAD_MOUSE_LSTICK", 1); need = pad_envi("PAD_MOUSE_LSTICK_FRAMES", 6); if (need < 2) need = 2;
                   const char* e = getenv("PAD_MOUSE_LSTICK_GAIN"); if (e && *e) gain = (float)atof(e); if (gain <= 0.0f) gain = 1.0f;
                   e = getenv("PAD_MOUSE_SPEED"); if (e && *e) spd = (float)atof(e); if (spd < 10.0f) spd = 10.0f;
-                  printf("[mouse-lstick] v236 mouse drives the left stick when no camera reads the right stick: %s (frames %d, gain %.2f)\n",
-                         on ? "ON" : "off", need, gain); fflush(stdout); }
+                  pad_lstick_init_log(on, need, gain); }
     if (!on) return;
     static LONG s_judge = -1;          /* s_rs_reads right after the last clear mouse frame, -1 = nothing to judge */
-    static int s_unread = 0, s_active = 0, s_nlog = 0;
+    static int s_unread = 0, s_active = 0;
     static float s_lx = 0.0f, s_ly = 0.0f;
     static unsigned long long s_last_move = 0;
     extern int (*volatile g_uiov_paused_fn)(void);
@@ -441,10 +471,7 @@ static void pad_mouse_lstick(u32 ctrl, long dx, long dy, double dt, int captured
     const int paused = g_uiov_paused_fn ? g_uiov_paused_fn() : 0;
     const int moved = captured && (dx || dy);
     const LONG reads = s_rs_reads;
-#define LSTICK_LOG(what) do { if (s_nlog < 60) { s_nlog++; \
-        printf("[mouse-lstick] v236 %s | right-stick reads: 3rd-person cam %ld, kind cam %ld (kinds 0:%ld 1:%ld 2:%ld 3:%ld 4:%ld)\n", what, \
-               (long)s_rs_n73, (long)s_rs_n85, (long)s_rs_kind[0], (long)s_rs_kind[1], (long)s_rs_kind[2], (long)s_rs_kind[3], (long)s_rs_kind[4]); \
-        fflush(stdout); } } while (0)
+#define LSTICK_LOG(what) pad_lstick_log(what)
     if (s_judge >= 0 && reads != s_judge) {            /* a camera consumed the right stick since the last mouse frame */
         if (s_active) LSTICK_LOG("off (a camera reads the right stick again)");
         s_active = 0; s_unread = 0; s_judge = -1;
@@ -481,6 +508,36 @@ static void pad_mouse_lstick(u32 ctrl, long dx, long dy, double dt, int captured
     vm_write32(ctrl + 0x19C, um.u);
 #undef LSTICK_LOG
 }
+static PAD_NOINLINE void pad_mouse_look_init_log(float speed, float max_speed)
+{
+    printf("[cellPad] v151 direct mouse look: full stick = %.0f px/s, cap %.1f\n", speed, max_speed);
+    fflush(stdout);
+}
+static PAD_NOINLINE void pad_mouse_diag(u32 ctrl, long dx, long dy, float x, float y)
+{
+    /* v165 MOUSEDIAG (default on, rate-limited): what the stick conversion left in the floats, what the mouse
+     * writes, the game's look-invert flags ([[toc-0x7DC0]-0x7FB4]+0xB0 x / +0xB1 y, read by func_00152240) and
+     * whether a controller is merged into port 0 -- for the 'mouse inverted after using the gamepad' report. */
+    static unsigned long long s_mt = 0;
+    static int s_n = 0, s_inv_prev = -1;
+    const u32 pool = vm_read32(0x0078BFC0u - 0x7DC0u), g = pool ? vm_read32(pool - 0x7FB4u) : 0;
+    const int inv = g ? (int)((vm_read8(g + 0xB0) ? 1 : 0) | (vm_read8(g + 0xB1) ? 2 : 0)) : -1;
+    union { u32 u; float f; } px, py; px.u = vm_read32(ctrl + 0x10); py.u = vm_read32(ctrl + 0x14);
+    const unsigned long long now = GetTickCount64();
+    if (inv != s_inv_prev) {
+        printf("[mousediag] game look-invert flags now x=%d y=%d (was %d)\n",
+               inv & 1, (inv >> 1) & 1, s_inv_prev);
+        fflush(stdout);
+        s_inv_prev = inv;
+    }
+    if (now - s_mt >= 250 && s_n < 400) {
+        s_mt = now; s_n++;
+        printf("[mousediag] dx %ld dy %ld -> write x %.3f y %.3f | stick conv x %.3f y %.3f | pad bytes rx %u ry %u | ctrl merged %d | inv x%d y%d | raw %d\n",
+               dx, dy, x, y, px.f, py.f, (unsigned)s_host_state[0].analog_rx, (unsigned)s_host_state[0].analog_ry,
+               s_pad_xinput_merged, inv & 1, (inv >> 1) & 1, g_pad_raw_ok);
+        fflush(stdout);
+    }
+}
 void ps3_pad_mouse_inject(u32 ctrl)
 {
     if (!pad_kbm_on() || !pad_mouse_direct() || !ctrl) return;
@@ -505,7 +562,7 @@ void ps3_pad_mouse_inject(u32 ctrl)
     if (s_speed < 0.0f) { const char* e = getenv("PAD_MOUSE_SPEED"); s_speed = e ? (float)atof(e) : 450.0f; if (s_speed < 10.0f) s_speed = 10.0f;
                           e = getenv("PAD_MOUSE_MAX"); if (e) s_max = (float)atof(e); if (s_max < 1.0f) s_max = 1.0f;
                           s_inv = pad_envi("PAD_MOUSE_INVERT_Y", 0);
-                          printf("[cellPad] v151 direct mouse look: full stick = %.0f px/s, cap %.1f\n", s_speed, s_max); fflush(stdout); }
+                          pad_mouse_look_init_log(s_speed, s_max); }
     float x = (float)((double)dx / dt) / s_speed;
     float y = -(float)((double)dy / dt) / s_speed;             /* mouse down -> look down (stick y + = up) */
     if (s_inv) y = -y;
@@ -523,21 +580,9 @@ void ps3_pad_mouse_inject(u32 ctrl)
     }
     union { float f; u32 u; } cx, cy, cm;
     cx.f = x; cy.f = y; cm.f = m;
-    /* v165 MOUSEDIAG (default on, rate-limited): what the stick conversion left in the floats, what the mouse
-     * writes, the game's look-invert flags ([[toc-0x7DC0]-0x7FB4]+0xB0 x / +0xB1 y, read by func_00152240) and
-     * whether a controller is merged into port 0 -- for the 'mouse inverted after using the gamepad' report. */
-    { static int s_md = -1; static unsigned long long s_mt = 0; static int s_n = 0; static int s_inv_prev = -1;
+    { static int s_md = -1;
       if (s_md < 0) s_md = pad_envi("PAD_MOUSE_DIAG", 1);
-      if (s_md) {
-          const u32 pool = vm_read32(0x0078BFC0u - 0x7DC0u), g = pool ? vm_read32(pool - 0x7FB4u) : 0;
-          const int inv = g ? (int)((vm_read8(g + 0xB0) ? 1 : 0) | (vm_read8(g + 0xB1) ? 2 : 0)) : -1;
-          union { u32 u; float f; } px, py; px.u = vm_read32(ctrl + 0x10); py.u = vm_read32(ctrl + 0x14);
-          const unsigned long long now = GetTickCount64();
-          if (inv != s_inv_prev) { printf("[mousediag] game look-invert flags now x=%d y=%d (was %d)\n", inv & 1, (inv >> 1) & 1, s_inv_prev); fflush(stdout); s_inv_prev = inv; }
-          if (now - s_mt >= 250 && s_n < 400) { s_mt = now; s_n++;
-              printf("[mousediag] dx %ld dy %ld -> write x %.3f y %.3f | stick conv x %.3f y %.3f | pad bytes rx %u ry %u | ctrl merged %d | inv x%d y%d | raw %d\n",
-                     dx, dy, x, y, px.f, py.f, (unsigned)s_host_state[0].analog_rx, (unsigned)s_host_state[0].analog_ry,
-                     s_pad_xinput_merged, inv & 1, (inv >> 1) & 1, g_pad_raw_ok); fflush(stdout); } } }
+      if (s_md) pad_mouse_diag(ctrl, dx, dy, x, y); }
     vm_write32(ctrl + 0x10, cx.u);
     vm_write32(ctrl + 0x14, cy.u);
     vm_write32(ctrl + 0x18, cm.u);
@@ -550,11 +595,15 @@ void ps3_pad_mouse_inject(u32 ctrl)
  * (velocity = target every frame) and the stick axis snap (pure horizontal / vertical within a few degrees of an
  * axis, loc_00075CB0 / loc_00075D18) is off, so the view turns exactly with the mouse and stops with it.
  * Controller stick unchanged. PAD_MOUSE_RAWTURN=0 = off. */
+static PAD_NOINLINE void pad_rawturn_log(int on)
+{
+    printf("[cellPad] v153 mouse raw turn (no turn acceleration / axis snap): %s\n", on ? "ON" : "off");
+    fflush(stdout);
+}
 int ps3_pad_mouse_raw_turn(void)
 {
     static int on = -1;
-    if (on < 0) { on = pad_envi("PAD_MOUSE_RAWTURN", 1);
-                  printf("[cellPad] v153 mouse raw turn (no turn acceleration / axis snap): %s\n", on ? "ON" : "off"); fflush(stdout); }
+    if (on < 0) { on = pad_envi("PAD_MOUSE_RAWTURN", 1); pad_rawturn_log(on); }
     if (!on || !g_pad_mouse_captured || !pad_kbm_on() || !pad_mouse_direct()) return 0;
     return (GetTickCount64() - s_mouse_active_ms) < 400;
 }
@@ -566,11 +615,16 @@ void ps3_pad_mouse_cam_spring(u32 cam)
     if (GetTickCount64() - s_mouse_active_ms > 120) return;    /* only while the mouse is turning the camera */
     for (u32 o = 0; o < 0x30; o += 4) vm_write32(cam + 0x240 + o, 0);   /* v153: + the 0x240 spring */
 }
+static PAD_NOINLINE void pad_kbm_init_log(int on)
+{
+    printf("[cellPad] v150 keyboard+mouse controls %s (PAD_KBM)\n", on ? "ON" : "off");
+    fflush(stdout);
+}
 static int pad_kbm_on(void)
 {
     static int v = -1;
     if (v < 0) { const char* e = getenv("PAD_KBM"); v = (e && *e == '0') ? 0 : 1;
-                 printf("[cellPad] v150 keyboard+mouse controls %s (PAD_KBM)\n", v ? "ON" : "off"); fflush(stdout); }
+                 pad_kbm_init_log(v); }
     return v;
 }
 static int pad_envi(const char* n, int d) { const char* e = getenv(n); return e && *e ? atoi(e) : d; }
@@ -630,6 +684,23 @@ static int pad_kbm_client_rect(HWND fg, RECT* rc)
     if (!s_kbm_client_ok) return 0;
     *rc = s_kbm_client_rect;
     return 1;
+}
+
+static PAD_NOINLINE void pad_kbm_active_log(int merge)
+{
+    printf("[cellPad] v150 keyboard/mouse input active on port 0%s\n",
+           merge ? " (merged with controller)" : "");
+    fflush(stdout);
+}
+static PAD_NOINLINE void pad_kb_merge_log(u16 btns)
+{
+    printf("[cellPad] keyboard merged into XInput port 0 (first key 0x%04X)\n", btns);
+    fflush(stdout);
+}
+static PAD_NOINLINE void pad_kb_fallback_log(void)
+{
+    printf("[cellPad] keyboard fallback active on port 0 (no XInput device)\n");
+    fflush(stdout);
 }
 
 static void pad_poll_kbm(int merge)
@@ -855,8 +926,8 @@ static void pad_poll_kbm(int merge)
         hs->trigger_r2 = (u8)((btns & CELL_PAD_CTRL_R2) ? 255 : 0);
     }
     pad_fill_press_from_buttons(hs, hs->buttons);
-    { static int said = 0; if (!said && (btns || moving || looking)) { said = 1;
-        printf("[cellPad] v150 keyboard/mouse input active on port 0%s\n", merge ? " (merged with controller)" : ""); fflush(stdout); } }
+    { static int said = 0;
+      if (PAD_UNLIKELY(!said && (btns || moving || looking))) { said = 1; pad_kbm_active_log(merge); } }
 }
 
 static void pad_poll_keyboard(int merge)
@@ -898,8 +969,7 @@ static void pad_poll_keyboard(int merge)
          * OR the keys in instead of ignoring them -- the user pressed Enter on
          * inFamous and nothing happened because XInput reported a device. */
         hs->buttons |= btns;
-        if (btns) { static int said2 = 0; if (!said2) { said2 = 1;
-            printf("[cellPad] keyboard merged into XInput port 0 (first key 0x%04X)\n", btns); fflush(stdout); } }
+        if (btns) { static int said2 = 0; if (PAD_UNLIKELY(!said2)) { said2 = 1; pad_kb_merge_log(btns); } }
         return;
     }
     hs->buttons   = btns;
@@ -913,9 +983,7 @@ static void pad_poll_keyboard(int merge)
     hs->trigger_r2 = (u8)((btns & CELL_PAD_CTRL_R2) ? 255 : 0);
 
     { static int said = 0;
-      if (!said && btns) { said = 1;
-          printf("[cellPad] keyboard fallback active on port 0 (no XInput device)\n");
-          fflush(stdout); } }
+      if (PAD_UNLIKELY(!said && btns)) { said = 1; pad_kb_fallback_log(); } }
 }
 #endif
 
@@ -927,16 +995,20 @@ static void pad_poll_keyboard(int merge)
  * a controller plugged in mid-game is picked up up to 1 s later. ABX 0x100 = old (probe every poll). */
 static unsigned long long pad_now_ms(void);
 extern volatile int g_abx;
+static PAD_NOINLINE void pad_xinput_reprobe_log(int ms)
+{
+    printf("[cellPad] v221B empty XInput slots re-probed every %d ms (PAD_XI_REPROBE_MS; 0 = every poll; ABX 0x100 = every poll)\n", ms);
+    fflush(stdout);
+}
 static void pad_poll_xinput(void)
 {
     static int reprobe_ms = -1;
     static unsigned long long next_probe[PAD_MAX_HOST_PORTS];
-    if (reprobe_ms < 0) {
+    if (PAD_UNLIKELY(reprobe_ms < 0)) {
         const char* e = getenv("PAD_XI_REPROBE_MS");
         reprobe_ms = (e && *e) ? atoi(e) : 1000;
         if (reprobe_ms < 0) reprobe_ms = 0;
-        printf("[cellPad] v221B empty XInput slots re-probed every %d ms (PAD_XI_REPROBE_MS; 0 = every poll; ABX 0x100 = every poll)\n", reprobe_ms);
-        fflush(stdout);
+        pad_xinput_reprobe_log(reprobe_ms);
     }
     const int backoff = reprobe_ms > 0 && !(g_abx & 0x100);
     const unsigned long long now = backoff ? pad_now_ms() : 0;
@@ -1238,15 +1310,31 @@ static unsigned long long pad_now_ms(void)
  * the state it keeps fresh -- the XInput/keyboard sweep cost the main thread ~8 % of its time (perf179 profile:
  * pad_poll_backend under the frame loop). PAD_GUEST_POLL=1 = old behaviour (guest calls sweep too). */
 static volatile long s_pad_thread_live = 0;
-static void pad_poll_backend_do(void);
-static void pad_poll_backend(void)
+static PAD_NOINLINE void pad_poll_backend_do(void);
+static PAD_NOINLINE int pad_guest_poll_init(void)
+{
+    const char* e = getenv("PAD_GUEST_POLL");
+    return (e && *e == '1') ? 1 : 0;
+}
+static inline void pad_poll_backend(void)
 {
     static int gp = -1;
-    if (gp < 0) { const char* e = getenv("PAD_GUEST_POLL"); gp = (e && *e == '1') ? 1 : 0; }
-    if (s_pad_thread_live && !gp) return;
+    if (PAD_UNLIKELY(gp < 0)) gp = pad_guest_poll_init();
+    if (PAD_LIKELY(s_pad_thread_live && !gp)) return;
     pad_poll_backend_do();
 }
-static void pad_poll_backend_do(void)
+#ifdef _WIN32
+static PAD_NOINLINE void pad_cost_log(unsigned long long c_n, unsigned long long c_xi,
+                                      unsigned long long c_kb, long long cf_freq,
+                                      double win, unsigned abx)
+{
+    const double us = 1e6 / (double)cf_freq;
+    fprintf(stderr, "[PADCOST] v221B %.0f polls/s; controller sweep %.1f us/poll, keyboard+mouse %.1f us/poll = %.2f %% of a core (abx 0x%X)\n",
+            c_n / win, c_xi * us / (double)c_n, c_kb * us / (double)c_n,
+            100.0 * (double)(c_xi + c_kb) / (double)cf_freq / win, abx);
+}
+#endif
+static PAD_NOINLINE void pad_poll_backend_do(void)
 {
     /* Benign race: two threads may poll in the same tick. That costs one extra
      * sweep, never a missed or stale-forever read. */
@@ -1263,8 +1351,8 @@ static void pad_poll_backend_do(void)
     /* v221B PAD_COST=1: [PADCOST] every 10 s = polls/s and us per poll in the controller sweep and the keyboard/
      * mouse part (host poll thread cost; bench diagnostics). */
     static int cost = -1; static LARGE_INTEGER cf, c0; static unsigned long long c_n, c_xi, c_kb;
-    if (cost < 0) { const char* e = getenv("PAD_COST"); cost = (e && *e == '1'); QueryPerformanceFrequency(&cf); QueryPerformanceCounter(&c0); }
-    LARGE_INTEGER t0, t1, t2; if (cost) QueryPerformanceCounter(&t0);
+    if (PAD_UNLIKELY(cost < 0)) { const char* e = getenv("PAD_COST"); cost = (e && *e == '1'); QueryPerformanceFrequency(&cf); QueryPerformanceCounter(&c0); }
+    LARGE_INTEGER t0, t1, t2; if (PAD_UNLIKELY(cost)) QueryPerformanceCounter(&t0);
 #endif
 #if PAD_BACKEND_XINPUT
     pad_poll_xinput();
@@ -1275,17 +1363,15 @@ static void pad_poll_backend_do(void)
     pad_poll_sdl2();
 #endif
 #ifdef _WIN32
-    if (cost) QueryPerformanceCounter(&t1);
+    if (PAD_UNLIKELY(cost)) QueryPerformanceCounter(&t1);
     s_pad_xinput_merged = s_host_state[0].connected;
     pad_poll_keyboard(s_host_state[0].connected);
-    if (cost) {
+    if (PAD_UNLIKELY(cost)) {
         QueryPerformanceCounter(&t2);
         c_n++; c_xi += (unsigned long long)(t1.QuadPart - t0.QuadPart); c_kb += (unsigned long long)(t2.QuadPart - t1.QuadPart);
         const double win = (double)(t2.QuadPart - c0.QuadPart) / (double)cf.QuadPart;
         if (win >= 10.0) {
-            const double us = 1e6 / (double)cf.QuadPart;
-            fprintf(stderr, "[PADCOST] v221B %.0f polls/s; controller sweep %.1f us/poll, keyboard+mouse %.1f us/poll = %.2f %% of a core (abx 0x%X)\n",
-                    c_n / win, c_xi * us / (double)c_n, c_kb * us / (double)c_n, 100.0 * (double)(c_xi + c_kb) / (double)cf.QuadPart / win, (unsigned)g_abx);
+            pad_cost_log(c_n, c_xi, c_kb, cf.QuadPart, win, (unsigned)g_abx);
             c_n = c_xi = c_kb = 0; c0 = t2;
         }
     }
@@ -1315,14 +1401,24 @@ static DWORD WINAPI pad_thread_main(LPVOID arg)
     }
     return 0;
 }
+static int pad_no_thread_enabled(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("PAD_NO_THREAD") ? 1 : 0;
+    return v;
+}
+static PAD_NOINLINE void pad_thread_start_log(int started)
+{
+    printf("[cellPad] host poll thread %s (every %d ms, presses latched until read)\n",
+           started ? "started" : "FAILED", PAD_POLL_INTERVAL_MS);
+    fflush(stdout);
+}
 static void pad_thread_start(void)
 {
-    if (s_pad_thread || getenv("PAD_NO_THREAD")) return;
+    if (s_pad_thread || pad_no_thread_enabled()) return;
     s_pad_thread_run = 1;
     s_pad_thread = CreateThread(NULL, 0, pad_thread_main, NULL, 0, NULL);
-    printf("[cellPad] host poll thread %s (every %d ms, presses latched until read)\n",
-           s_pad_thread ? "started" : "FAILED", PAD_POLL_INTERVAL_MS);
-    fflush(stdout);
+    pad_thread_start_log(s_pad_thread != NULL);
 }
 static void pad_thread_stop(void)
 {
@@ -1342,9 +1438,22 @@ static void pad_thread_stop(void) {}
  * API implementations
  * -----------------------------------------------------------------------*/
 
-s32 cellPadInit(u32 max_connect)
+static PAD_NOINLINE void pad_log_init(u32 max_connect)
 {
     printf("[cellPad] Init(max_connect=%u)\n", max_connect);
+}
+static PAD_NOINLINE void pad_log_end(void)
+{
+    printf("[cellPad] End()\n");
+}
+static PAD_NOINLINE void pad_log_port_setting(u32 port_no, u32 port_setting)
+{
+    printf("[cellPad] SetPortSetting(port=%u, setting=0x%X)\n", port_no, port_setting);
+}
+
+s32 cellPadInit(u32 max_connect)
+{
+    pad_log_init(max_connect);
 
     if (s_pad_initialized)
         return CELL_PAD_ERROR_ALREADY_OPENED;
@@ -1372,7 +1481,7 @@ s32 cellPadInit(u32 max_connect)
 
 s32 cellPadEnd(void)
 {
-    printf("[cellPad] End()\n");
+    pad_log_end();
 
     if (!s_pad_initialized)
         return CELL_PAD_ERROR_NOT_OPENED;
@@ -1414,7 +1523,7 @@ static u32*  s_mc_addr = NULL; static float* s_mc_val = NULL; static size_t s_mc
 static u32   s_mc_hold_addr[256]; static float s_mc_hold_v[256][3]; static int s_mc_hold_n = 0, s_mc_hold_frames = 0;
 static u32   s_mc_hf_addr = 0; static float s_mc_hf_v = 0; static int s_mc_hf_polls = 0;   /* trainer hunt: holdf */
 static FILE* s_mc_out = NULL;
-static void mc_log(const char* fmt, ...)
+static PAD_NOINLINE void mc_log(const char* fmt, ...)
 {
     char b[512]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
     fputs(b, stdout); fflush(stdout);
@@ -1520,7 +1629,7 @@ static float s_gt_theta = 0.0f, s_gt_phis = 0.0f; static float s_gt_px = 0, s_gt
 static unsigned long long s_gt_ts = 0, s_gt_stall = 0, s_gt_log = 0, s_gt_btn_until = 0, s_gt_steady = 0;
 static int   s_gt_nstall = 0; static unsigned s_mc_btn = 0;
 static float mc_wrap(float a) { while (a > 3.14159265f) a -= 6.2831853f; while (a < -3.14159265f) a += 6.2831853f; return a; }
-static void mc_goto_tick(void)
+static PAD_NOINLINE void mc_goto_tick(void)
 {
     if (!s_gt_on) return;
     const unsigned long long now = GetTickCount64();
@@ -1565,7 +1674,7 @@ static void mc_goto_tick(void)
     if (now - s_gt_log >= 1000) { s_gt_log = now;
         mc_log("[goto] pos %.0f %.0f %.0f dist %.0f theta %.0f stick %d %d\n", x, y, z, dist, s_gt_theta * 57.2958f, lx, ly); }
 }
-static void mc_exec(char* line)
+static PAD_NOINLINE void mc_exec(char* line)
 {
     char cmd[16] = {0}; double p[8] = {0}; unsigned addr = 0;
     int n = sscanf(line, "%15s", cmd);
@@ -1707,7 +1816,7 @@ static void mc_exec(char* line)
         mc_log("[memcmd] pos %.1f %.1f %.1f\n", mc_rd(s_gt_pos), mc_rd(s_gt_pos + 4), mc_rd(s_gt_pos + 8));
     } else mc_log("[memcmd] unknown command\n");
 }
-static void pad_memcmd_poll(void)
+static PAD_NOINLINE void pad_memcmd_poll(void)
 {
     static int on = -1; static char path[512]; static unsigned long long next = 0;
     if (on < 0) { const char* e = getenv("MEMCMD"); on = (e && *e) ? 1 : 0;
@@ -1790,6 +1899,15 @@ static inline void pad_bswap32_to_buf(u8* dst, const u32* src, u32 count)
         _mm_storeu_si128((__m128i*)(dst + (size_t)i * 4u), _mm_shuffle_epi8(v, shuf32_128));
     }
 #endif
+#if defined(PAD_SSE2)
+    for (; i + 4u <= count; i += 4u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(src + i));
+        v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+        v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+        v = _mm_shufflehi_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+        _mm_storeu_si128((__m128i*)(dst + (size_t)i * 4u), v);
+    }
+#endif
     for (; i < count; i++) {
         u32 w = ps3_bswap32(src[i]);
         memcpy(dst + (size_t)i * 4u, &w, 4);
@@ -1842,14 +1960,30 @@ static inline void pad_zero_tail(u8* d, u32 nbytes)
  * big-endian length word + 64 big-endian u16 slots, unused tail zeroed) with
  * the same SPU lock-line coherence and reservation-break semantics as
  * vm_memcpy_to, without a 132-byte stack bounce buffer. */
-static inline void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* buttons, u32 active_codes)
+static PAD_NOINLINE void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* buttons, u32 active_codes)
 {
     memcpy(dst, &be_len, 4u);
-    if (active_codes)
-        pad_bswap16_to_buf(dst + 4u, buttons, active_codes);
-    if (active_codes < CELL_PAD_MAX_CODES)
-        pad_zero_tail(dst + 4u + (size_t)active_codes * 2u,
-                      (CELL_PAD_MAX_CODES - active_codes) * 2u);
+    switch (active_codes) {
+    case 8u:   /* default digital + analog packet */
+        pad_bswap16_to_buf(dst + 4u, buttons, 8u);
+        pad_zero_tail(dst + 4u + 16u, (CELL_PAD_MAX_CODES - 8u) * 2u);
+        break;
+    case 20u:  /* PRESS_ON */
+        pad_bswap16_to_buf(dst + 4u, buttons, 20u);
+        pad_zero_tail(dst + 4u + 40u, (CELL_PAD_MAX_CODES - 20u) * 2u);
+        break;
+    case 24u:  /* SENSOR_ON */
+        pad_bswap16_to_buf(dst + 4u, buttons, 24u);
+        pad_zero_tail(dst + 4u + 48u, (CELL_PAD_MAX_CODES - 24u) * 2u);
+        break;
+    default:
+        if (active_codes)
+            pad_bswap16_to_buf(dst + 4u, buttons, active_codes);
+        if (active_codes < CELL_PAD_MAX_CODES)
+            pad_zero_tail(dst + 4u + (size_t)active_codes * 2u,
+                          (CELL_PAD_MAX_CODES - active_codes) * 2u);
+        break;
+    }
 }
 
 static inline void pad_vm_write_pad_packet(u32 ea, s32 len, const u16* buttons, u32 active_codes)
@@ -1915,10 +2049,240 @@ static PAD_NOINLINE u32 pad_init_env_flags(void)
     return f;
 }
 
+/* YDKJ_INJECT_PAD: the game's wait loop polls the pad (cellPadSetActDirect /
+ * GetData) -- if it's parked on a "press button" prompt after loading, no
+ * host input means it waits forever. Inject a real button PULSE (CROSS+START+
+ * CIRCLE) so it advances. Legit input simulation, not forged pixels.
+ * NOTE: cache getenv() -- this runs on every poll from multiple threads, and the
+ * uncached version crashed deterministically (varying fault address = race). Every
+ * other probe in this tree uses the cached `static int x=-1` pattern; match it. */
+static PAD_NOINLINE void pad_ydkj_inject(u32 port_no)
+{
+    static int  s_inj   = -1;
+    static u16  s_btn   = 0x0008u;   /* default START */
+    static long s_delay = 3000;
+    if (s_inj < 0) {
+        s_inj = 1;
+        const char* be = getenv("YDKJ_PAD_BTN");   if (be) s_btn   = (u16)strtoul(be,0,0);
+        const char* de = getenv("YDKJ_PAD_DELAY"); if (de) s_delay = strtol(de,0,0);
+    }
+    static long _pc = 0; _pc++;
+    static int     s_armed = 0;
+    static clock_t s_t0    = 0;
+    if (!s_armed) {
+        if ((_pc & 0xFF) == 0) {
+            if (!s_t0) s_t0 = clock();
+            else if ((double)(clock() - s_t0) / (double)CLOCKS_PER_SEC >= (double)s_delay) s_armed = 1;
+        }
+        return;
+    }
+    u16 btn = s_btn; long delay = 0;
+    /* Delay past init, then a single clean pulse every ~180 calls (press 15, release 165). */
+    if (_pc > delay) {
+        long ph = (_pc - delay) % 180;
+        if (ph < 15) s_host_state[port_no].buttons |= btn;
+        else         s_host_state[port_no].buttons &= ~btn;
+        s_host_state[port_no].connected = 1;
+    }
+}
+
+static PAD_NOINLINE void pad_apply_env_overrides(u32 port_no, u32 env_flags,
+                                                 PadHostState* hs, CellPadData* data)
+{
+    /* PAD_AUTOPRESS */
+    if (env_flags & PAD_ENV_AUTOPRESS) {
+        static unsigned s_apn = 0;
+        if (port_no == 0) {
+            unsigned ph = s_apn++ % 240;
+            if (ph < 12)
+                data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= 0x40;   /* CROSS */
+            else if (ph >= 120 && ph < 132)
+                data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= 0x08;   /* START */
+        }
+    }
+
+    /* PAD_SCRIPT */
+    if (env_flags & PAD_ENV_SCRIPT) {
+        static int s_sc = -1;
+        static struct { double t; unsigned mask; } ev[32]; static int n_ev = 0;
+        static unsigned long long t0 = 0;
+        if (s_sc < 0) {
+            s_sc = 1; t0 = GetTickCount64();
+            const char* p = getenv("PAD_SCRIPT");
+            while (p && *p && n_ev < 32) {
+                double t = strtod(p, (char**)&p);
+                if (*p == ':') p++;
+                unsigned m = (unsigned)strtoul(p, (char**)&p, 0);
+                ev[n_ev].t = t; ev[n_ev].mask = m; n_ev++;
+                while (*p == ',' || *p == ' ') p++;
+            }
+            printf("[cellPad] PAD_SCRIPT: %d event(s)\n", n_ev);
+        }
+        if (port_no == 0) {
+            double now = (double)(GetTickCount64() - t0) / 1000.0;
+            static int fired[32], held[32];
+            for (int i = 0; i < n_ev; i++) {
+                if (!fired[i] && now >= ev[i].t) { fired[i] = 1; held[i] = 40; }
+                if (held[i] > 0) {
+                    held[i]--;
+                    data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(ev[i].mask & 0xFF);
+                    data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((ev[i].mask >> 8) & 0xFF);
+                    static int said[32];
+                    if (!said[i]) { said[i] = 1;
+                        printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X\n", ev[i].t, ev[i].mask); }
+                }
+            }
+        }
+    }
+
+    if ((env_flags & PAD_ENV_MEMCMD) && port_no == 0) pad_memcmd_poll();
+
+    /* PAD_FILE */
+    if ((env_flags & PAD_ENV_FILE) && port_no == 0) {
+        static int s_pf = -1; static char pf_path[512];
+        static unsigned held_mask = 0; static int held_n = 0;
+        if (s_pf < 0) { const char* e = getenv("PAD_FILE");
+                        s_pf = (e && *e) ? 1 : 0;
+                        if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
+        static unsigned long long pf_next = 0; const unsigned long long pf_now = GetTickCount64();
+        if (held_n <= 0 && pf_now >= pf_next) {
+            pf_next = pf_now + 50;
+            FILE* f = fopen(pf_path, "rb");
+            if (f) {
+                char buf[96]; buf[0] = 0; int took = 0;
+                if (fgets(buf, sizeof buf, f)) {
+                    char* rest;
+                    unsigned m = (unsigned)strtoul(buf, &rest, 0);
+                    int n = (int)strtol(rest, &rest, 0);
+                    int sv[4], ns = sscanf(rest, "%d %d %d %d", &sv[0], &sv[1], &sv[2], &sv[3]);
+                    if (ns == 4) { for (int k = 0; k < 4; k++) g_pf_stick[k] = (unsigned char)(sv[k] < 0 ? 0 : sv[k] > 255 ? 255 : sv[k]);
+                                   g_pf_stick_on = 1; took = 1;
+                                   printf("[cellPad] PAD_FILE sticks %d %d %d %d\n", sv[0], sv[1], sv[2], sv[3]); fflush(stdout); }
+                    if (m) { held_mask = m; held_n = n > 0 ? n : 40; took = 1;
+                             printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
+                }
+                fclose(f);
+                if (took) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
+            }
+        }
+        g_pad_file_held = held_n > 0 ? held_mask : 0;
+        if (held_n > 0) { held_n--;
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
+    }
+
+    /* PAD_STICK */
+    if (env_flags & PAD_ENV_STICK) {
+        static int s_st = -1;
+        static unsigned char s_v[4] = {128,128,128,128};
+        static double s_from = 0, s_until = 1e30; static unsigned long long s_t0 = 0;
+        if (s_st < 0) { const char* e = getenv("PAD_STICK");
+            s_st = 1;
+            if (e) { int a=128,b=128,c=128,d=128;
+                     s_t0 = GetTickCount64();
+                     sscanf(e, "%d,%d,%d,%d,%lf,%lf", &a,&b,&c,&d,&s_from,&s_until);
+                     s_v[0]=(unsigned char)a; s_v[1]=(unsigned char)b;
+                     s_v[2]=(unsigned char)c; s_v[3]=(unsigned char)d; } }
+        const double el = (double)(GetTickCount64() - s_t0) / 1000.0;
+        if (el >= s_from && el < s_until) {
+            hs->analog_lx = s_v[0]; hs->analog_ly = s_v[1];
+            hs->analog_rx = s_v[2]; hs->analog_ry = s_v[3];
+            hs->connected = 1;
+        }
+    }
+
+    /* PAD_SWEEP */
+    if (env_flags & PAD_ENV_SWEEP) {
+        static int sw = -1; static clock_t t0 = 0;
+        if (sw < 0) { const char* e = getenv("PAD_SWEEP");
+                      sw = e ? atoi(e) : 0; if (sw < 0) sw = 0; }
+        if (sw) {
+            static const unsigned char steps[9][4] = {
+                {128,128,128,128},
+                {128,  0,128,128}, {128,255,128,128},
+                {  0,128,128,128}, {255,128,128,128},
+                {128,128,128,  0}, {128,128,128,255},
+                {128,128,  0,128}, {128,128,255,128},
+            };
+            if (!t0) t0 = clock();
+            long el = (long)((double)(clock() - t0) / (double)CLOCKS_PER_SEC);
+            int k = (int)((el / (sw > 0 ? sw : 1)) % 9);
+            hs->analog_lx = steps[k][0]; hs->analog_ly = steps[k][1];
+            hs->analog_rx = steps[k][2]; hs->analog_ry = steps[k][3];
+            hs->connected = 1;
+            { static int lastk = -1;
+              if (k != lastk) { lastk = k;
+                fprintf(stderr, "[PADSWEEP] step %d: l=(%u,%u) r=(%u,%u)%c", k,
+                        steps[k][0], steps[k][1], steps[k][2], steps[k][3], 10); } }
+        }
+    }
+}
+
+static unsigned long long s_pad_hb_n = 0, s_pad_hb_t = 0;
+static PAD_NOINLINE void pad_getdata_heartbeat_slow(unsigned long long n)
+{
+    const unsigned long long now = pad_now_ms();
+    if (!s_pad_hb_t) s_pad_hb_t = now;
+    else if (now - s_pad_hb_t >= 10000) {
+        s_pad_hb_t = now;
+        printf("[cellPad] heartbeat: %llu GetData calls so far, port0 buttons=0x%04X connected=%d\n",
+               n, (unsigned)s_host_state[0].buttons, s_host_state[0].connected);
+        fflush(stdout);
+    }
+}
+static PAD_NOINLINE void pad_getdata_log_start(u32 port_no)
+{
+    printf("[cellPad] GetData polling begins (port %u)\n", port_no);
+}
+static PAD_NOINLINE void pad_latched_press_log(u16 eff_btns)
+{
+    static int said = 0;
+    if (said < 5) {
+        said++;
+        printf("[cellPad] delivered a latched press 0x%04X (released before this read)\n", eff_btns);
+        fflush(stdout);
+    }
+}
+
+/* Intro FMV skip state, shared with the outlined slow path. */
+static int s_pad_intro_prev = 0;
+static int s_pad_intro_req = 0;
+static int s_pad_intro_was_open = 0;
+static unsigned long long s_pad_intro_suppress_until = 0;
+static PAD_NOINLINE void pad_intro_skip_apply(u16* d1p, u16* d2p, int intro_open, int want_skip)
+{
+    if (intro_open) {
+        if (want_skip && !s_pad_intro_prev)
+            s_pad_intro_req = 1;
+        if (s_pad_intro_req && g_pad_intro_skip_fn) {
+            if (g_pad_intro_skip_fn()) {
+                s_pad_intro_req = 0;
+                s_pad_intro_suppress_until = pad_now_ms() + 300ULL;
+            }
+        }
+        if (want_skip || s_pad_intro_req) {
+            *d1p &= (u16)~(CELL_PAD_CTRL_START & 0xFFu);
+            *d2p &= (u16)~((CELL_PAD_CTRL_CROSS >> 8) & 0xFFu);
+        }
+    } else {
+        if (PAD_UNLIKELY(s_pad_intro_was_open && s_pad_intro_req))
+            s_pad_intro_suppress_until = pad_now_ms() + 300ULL;
+        s_pad_intro_req = 0;
+        if (PAD_UNLIKELY(s_pad_intro_suppress_until != 0ULL)) {
+            if (pad_now_ms() < s_pad_intro_suppress_until) {
+                *d1p &= (u16)~(CELL_PAD_CTRL_START & 0xFFu);
+                *d2p &= (u16)~((CELL_PAD_CTRL_CROSS >> 8) & 0xFFu);
+            } else {
+                s_pad_intro_suppress_until = 0ULL;
+            }
+        }
+    }
+}
+
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
     { static int _once = 0;
-      if (PAD_UNLIKELY(!_once)) { _once = 1; printf("[cellPad] GetData polling begins (port %u)\n", port_no); } }
+      if (PAD_UNLIKELY(!_once)) { _once = 1; pad_getdata_log_start(port_no); } }
     if (PAD_UNLIKELY(!s_pad_initialized))
         return CELL_PAD_ERROR_NOT_OPENED;
 
@@ -1933,14 +2297,8 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
                                            PAD_ENV_STICK | PAD_ENV_SWEEP | PAD_ENV_MEMCMD);
 
     /* Sample the clock only every 1024 polls for the 10 s heartbeat log. */
-    { static unsigned long long _hb_n = 0, _hb_t = 0;
-      if (PAD_UNLIKELY(((++_hb_n & 0x3FFu) == 0) || !_hb_t)) {
-          unsigned long long _now = pad_now_ms();
-          if (!_hb_t) _hb_t = _now;
-          else if (_now - _hb_t >= 10000) { _hb_t = _now;
-              printf("[cellPad] heartbeat: %llu GetData calls so far, port0 buttons=0x%04X connected=%d\n",
-                     _hb_n, (unsigned)s_host_state[0].buttons, s_host_state[0].connected); fflush(stdout); }
-      } }
+    if (PAD_UNLIKELY(((++s_pad_hb_n & 0x3FFu) == 0) || !s_pad_hb_t))
+        pad_getdata_heartbeat_slow(s_pad_hb_n);
 
     /* Build only the populated prefix in _d; tail bytes of be_buf are zeroed once. */
     CellPadData _d; CellPadData* data = &_d;
@@ -1951,42 +2309,8 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
     /* Poll fresh state */
     pad_poll_backend();
 
-    /* YDKJ_INJECT_PAD: the game's wait loop polls the pad (cellPadSetActDirect /
-     * GetData) -- if it's parked on a "press button" prompt after loading, no
-     * host input means it waits forever. Inject a real button PULSE (CROSS+START+
-     * CIRCLE) so it advances. Legit input simulation, not forged pixels. */
-    /* NOTE: cache getenv() -- this runs on every poll from multiple threads, and the
-     * uncached version crashed deterministically (varying fault address = race). Every
-     * other probe in this tree uses the cached `static int x=-1` pattern; match it. */
-    if (PAD_UNLIKELY(env_flags & PAD_ENV_YDKJ_INJECT) && port_no < PAD_MAX_HOST_PORTS) {
-        static int  s_inj   = -1;
-        static u16  s_btn   = 0x0008u;   /* default START */
-        static long s_delay = 3000;
-        if (s_inj < 0) {
-            s_inj = 1;
-            const char* be = getenv("YDKJ_PAD_BTN");   if (be) s_btn   = (u16)strtoul(be,0,0);
-            const char* de = getenv("YDKJ_PAD_DELAY"); if (de) s_delay = strtol(de,0,0);
-        }
-        static long _pc = 0; _pc++;
-        static int     s_armed = 0;
-        static clock_t s_t0    = 0;
-        if (!s_armed) {
-            if ((_pc & 0xFF) == 0) {
-                if (!s_t0) s_t0 = clock();
-                else if ((double)(clock() - s_t0) / (double)CLOCKS_PER_SEC >= (double)s_delay) s_armed = 1;
-            }
-            goto skip_inject;
-        }
-        u16 btn = s_btn; long delay = 0;
-        /* Delay past init, then a single clean pulse every ~180 calls (press 15, release 165). */
-        if (_pc > delay) {
-            long ph = (_pc - delay) % 180;
-            if (ph < 15) s_host_state[port_no].buttons |= btn;
-            else         s_host_state[port_no].buttons &= ~btn;
-            s_host_state[port_no].connected = 1;
-        }
-    }
-skip_inject: ;
+    if (PAD_UNLIKELY((env_flags & PAD_ENV_YDKJ_INJECT) != 0 && port_no < PAD_MAX_HOST_PORTS))
+        pad_ydkj_inject(port_no);
 
     if (port_no >= PAD_MAX_HOST_PORTS || (!s_host_state[port_no].connected && port_no != 0)) {
         goto emit;   /* len=0, active_codes=0 -> full zeroed packet */
@@ -2001,7 +2325,10 @@ skip_inject: ;
      * latched) never reaches it. */
     int pad_gate_block = 0;
     { extern int uiov_pad_gate(void);
-      static PadHostState s_neutral = { 1, 0, 128, 128, 128, 128 };
+      static PadHostState s_neutral = {
+          .connected = 1,
+          .analog_lx = 128, .analog_ly = 128, .analog_rx = 128, .analog_ry = 128
+      };
       int gate = uiov_pad_gate();
       if (PAD_UNLIKELY(gate)) {
           if (PAD_LATCH_PEEK(port_no)) (void)PAD_LATCH_TAKE(port_no);
@@ -2044,140 +2371,11 @@ skip_inject: ;
     u16 eff_btns = (u16)(hs->buttons | latched_used);
     data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = (u16)(eff_btns & 0xFF);
     data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = (u16)((eff_btns >> 8) & 0xFF);
-    { static int said = 0;
-      if (PAD_UNLIKELY(eff_btns && !hs->buttons && said < 5)) { said++;
-          printf("[cellPad] delivered a latched press 0x%04X (released before this read)\n", eff_btns);
-          fflush(stdout); } }
+    if (PAD_UNLIKELY(eff_btns && !hs->buttons))
+        pad_latched_press_log(eff_btns);
 
-    if (PAD_UNLIKELY(env_test_mask != 0)) {
-        /* PAD_AUTOPRESS */
-        if (env_flags & PAD_ENV_AUTOPRESS) {
-            static unsigned s_apn = 0;
-            if (port_no == 0) {
-                unsigned ph = s_apn++ % 240;
-                if (ph < 12)
-                    data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= 0x40;   /* CROSS */
-                else if (ph >= 120 && ph < 132)
-                    data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= 0x08;   /* START */
-            }
-        }
-
-        /* PAD_SCRIPT */
-        if (env_flags & PAD_ENV_SCRIPT) {
-            static int s_sc = -1;
-            static struct { double t; unsigned mask; } ev[32]; static int n_ev = 0;
-            static unsigned long long t0 = 0;
-            if (s_sc < 0) {
-                s_sc = 1; t0 = GetTickCount64();
-                const char* p = getenv("PAD_SCRIPT");
-                while (p && *p && n_ev < 32) {
-                    double t = strtod(p, (char**)&p);
-                    if (*p == ':') p++;
-                    unsigned m = (unsigned)strtoul(p, (char**)&p, 0);
-                    ev[n_ev].t = t; ev[n_ev].mask = m; n_ev++;
-                    while (*p == ',' || *p == ' ') p++;
-                }
-                printf("[cellPad] PAD_SCRIPT: %d event(s)\n", n_ev);
-            }
-            if (port_no == 0) {
-                double now = (double)(GetTickCount64() - t0) / 1000.0;
-                static int fired[32], held[32];
-                for (int i = 0; i < n_ev; i++) {
-                    if (!fired[i] && now >= ev[i].t) { fired[i] = 1; held[i] = 40; }
-                    if (held[i] > 0) {
-                        held[i]--;
-                        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(ev[i].mask & 0xFF);
-                        data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((ev[i].mask >> 8) & 0xFF);
-                        static int said[32];
-                        if (!said[i]) { said[i] = 1;
-                            printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X\n", ev[i].t, ev[i].mask); }
-                    }
-                }
-            }
-        }
-
-        if ((env_flags & PAD_ENV_MEMCMD) && port_no == 0) pad_memcmd_poll();
-
-        /* PAD_FILE */
-        if ((env_flags & PAD_ENV_FILE) && port_no == 0) {
-            static int s_pf = -1; static char pf_path[512];
-            static unsigned held_mask = 0; static int held_n = 0;
-            if (s_pf < 0) { const char* e = getenv("PAD_FILE");
-                            s_pf = (e && *e) ? 1 : 0;
-                            if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
-            static unsigned long long pf_next = 0; const unsigned long long pf_now = GetTickCount64();
-            if (held_n <= 0 && pf_now >= pf_next) {
-                pf_next = pf_now + 50;
-                FILE* f = fopen(pf_path, "rb");
-                if (f) {
-                    char buf[96]; buf[0] = 0; int took = 0;
-                    if (fgets(buf, sizeof buf, f)) {
-                        char* rest;
-                        unsigned m = (unsigned)strtoul(buf, &rest, 0);
-                        int n = (int)strtol(rest, &rest, 0);
-                        int sv[4], ns = sscanf(rest, "%d %d %d %d", &sv[0], &sv[1], &sv[2], &sv[3]);
-                        if (ns == 4) { for (int k = 0; k < 4; k++) g_pf_stick[k] = (unsigned char)(sv[k] < 0 ? 0 : sv[k] > 255 ? 255 : sv[k]);
-                                       g_pf_stick_on = 1; took = 1;
-                                       printf("[cellPad] PAD_FILE sticks %d %d %d %d\n", sv[0], sv[1], sv[2], sv[3]); fflush(stdout); }
-                        if (m) { held_mask = m; held_n = n > 0 ? n : 40; took = 1;
-                                 printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
-                    }
-                    fclose(f);
-                    if (took) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
-                }
-            }
-            g_pad_file_held = held_n > 0 ? held_mask : 0;
-            if (held_n > 0) { held_n--;
-                data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
-                data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
-        }
-
-        /* PAD_STICK */
-        if (env_flags & PAD_ENV_STICK) {
-            static int s_st = -1;
-            static unsigned char s_v[4] = {128,128,128,128};
-            static double s_from = 0, s_until = 1e30; static unsigned long long s_t0 = 0;
-            if (s_st < 0) { const char* e = getenv("PAD_STICK");
-                s_st = 1;
-                if (e) { int a=128,b=128,c=128,d=128;
-                         s_t0 = GetTickCount64();
-                         sscanf(e, "%d,%d,%d,%d,%lf,%lf", &a,&b,&c,&d,&s_from,&s_until);
-                         s_v[0]=(unsigned char)a; s_v[1]=(unsigned char)b;
-                         s_v[2]=(unsigned char)c; s_v[3]=(unsigned char)d; } }
-            const double el = (double)(GetTickCount64() - s_t0) / 1000.0;
-            if (el >= s_from && el < s_until) {
-                hs->analog_lx = s_v[0]; hs->analog_ly = s_v[1];
-                hs->analog_rx = s_v[2]; hs->analog_ry = s_v[3];
-                hs->connected = 1;
-            }
-        }
-
-        /* PAD_SWEEP */
-        if (env_flags & PAD_ENV_SWEEP) {
-            static int sw = -1; static clock_t t0 = 0;
-            if (sw < 0) { const char* e = getenv("PAD_SWEEP");
-                          sw = e ? atoi(e) : 0; if (sw < 0) sw = 0; }
-            if (sw) {
-                static const unsigned char steps[9][4] = {
-                    {128,128,128,128},
-                    {128,  0,128,128}, {128,255,128,128},
-                    {  0,128,128,128}, {255,128,128,128},
-                    {128,128,128,  0}, {128,128,128,255},
-                    {128,128,  0,128}, {128,128,255,128},
-                };
-                if (!t0) t0 = clock();
-                long el = (long)((double)(clock() - t0) / (double)CLOCKS_PER_SEC);
-                int k = (int)((el / (sw > 0 ? sw : 1)) % 9);
-                hs->analog_lx = steps[k][0]; hs->analog_ly = steps[k][1];
-                hs->analog_rx = steps[k][2]; hs->analog_ry = steps[k][3];
-                hs->connected = 1;
-                { static int lastk = -1;
-                  if (k != lastk) { lastk = k;
-                    fprintf(stderr, "[PADSWEEP] step %d: l=(%u,%u) r=(%u,%u)%c", k,
-                            steps[k][0], steps[k][1], steps[k][2], steps[k][3], 10); } }
-            }
-        }
-    }
+    if (PAD_UNLIKELY(env_test_mask != 0))
+        pad_apply_env_overrides(port_no, env_flags, hs, data);
 
     /* Title per-frame hook (rsx_ui_trainer.h): the game's main PPU thread inside an HLE call, between frames. */
     if (port_no == 0 && PAD_UNLIKELY(g_pad_title_tick_fn)) g_pad_title_tick_fn();
@@ -2203,43 +2401,17 @@ skip_inject: ;
      * invokes the title's clean movie-stop hook and suppresses leaking the keypress
      * into the immediately following autosave dialog or title screen. */
     if (port_no == 0) {
-        static int s_intro_prev = 0;
-        static int s_intro_req = 0;
-        static int s_intro_was_open = 0;
-        static unsigned long long s_intro_suppress_until = 0;
         const int intro_open = (g_fs_intro_fmv_open > 0);
         const int want_skip = (s_kbm_enter_down != 0) ||
                               ((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & CELL_PAD_CTRL_START) != 0);
-        if (PAD_UNLIKELY(intro_open || s_intro_was_open || s_intro_req || s_intro_suppress_until != 0ULL)) {
-            if (intro_open) {
-                if (want_skip && !s_intro_prev)
-                    s_intro_req = 1;
-                if (s_intro_req && g_pad_intro_skip_fn) {
-                    if (g_pad_intro_skip_fn()) {
-                        s_intro_req = 0;
-                        s_intro_suppress_until = pad_now_ms() + 300ULL;
-                    }
-                }
-                if (want_skip || s_intro_req) {
-                    data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(CELL_PAD_CTRL_START & 0xFFu);
-                    data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((CELL_PAD_CTRL_CROSS >> 8) & 0xFFu);
-                }
-            } else {
-                if (PAD_UNLIKELY(s_intro_was_open && s_intro_req))
-                    s_intro_suppress_until = pad_now_ms() + 300ULL;
-                s_intro_req = 0;
-                if (PAD_UNLIKELY(s_intro_suppress_until != 0ULL)) {
-                    if (pad_now_ms() < s_intro_suppress_until) {
-                        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(CELL_PAD_CTRL_START & 0xFFu);
-                        data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((CELL_PAD_CTRL_CROSS >> 8) & 0xFFu);
-                    } else {
-                        s_intro_suppress_until = 0ULL;
-                    }
-                }
-            }
+        if (PAD_UNLIKELY(intro_open || s_pad_intro_was_open || s_pad_intro_req ||
+                         s_pad_intro_suppress_until != 0ULL)) {
+            pad_intro_skip_apply(&data->button[CELL_PAD_BTN_OFFSET_DIGITAL1],
+                                 &data->button[CELL_PAD_BTN_OFFSET_DIGITAL2],
+                                 intro_open, want_skip);
         }
-        s_intro_was_open = intro_open;
-        s_intro_prev = want_skip;
+        s_pad_intro_was_open = intro_open;
+        s_pad_intro_prev = want_skip;
     }
     if (port_no == 0) {
         g_pad_title_lstick[0] = (unsigned char)data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X];
@@ -2429,6 +2601,13 @@ s32 cellPadGetInfo2(CellPadInfo2* info_guest)
  *   device_type[7], pclass_type[7], pclass_profile[7]
  * We report a standard DUALSHOCK-class pad (pclass_type STANDARD = 0, no
  * profile bits) mirroring the ports cellPadGetInfo2 already reports. */
+static PAD_NOINLINE void pad_log_periph(u32 max_connect, u32 now_connect)
+{
+    static int n = 0;
+    if (n < 2 && n++ < 2)
+        printf("[cellPad] PeriphGetInfo(max=%u now=%u) -> STANDARD class\n",
+               max_connect, now_connect);
+}
 s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
 {
     if (!s_pad_initialized)
@@ -2468,17 +2647,13 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
     pad_vm_write_be32_struct((u32)(uintptr_t)info_guest, (const u32*)info,
                              (u32)(sizeof(CellPadPeriphInfo) / 4));
 
-    { static int _n = 0;
-      if ((_n < 2 && _n++ < 2))
-          printf("[cellPad] PeriphGetInfo(max=%u now=%u) -> STANDARD class\n",
-                 info->max_connect, connected); }
+    pad_log_periph(info->max_connect, connected);
     return CELL_OK;
 }
 
 s32 cellPadSetPortSetting(u32 port_no, u32 port_setting)
 {
-    printf("[cellPad] SetPortSetting(port=%u, setting=0x%X)\n",
-           port_no, port_setting);
+    pad_log_port_setting(port_no, port_setting);
 
     if (!s_pad_initialized)
         return CELL_PAD_ERROR_NOT_OPENED;
@@ -2588,10 +2763,10 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
 
 s32 cellPadClearBuf(u32 port_no)
 {
-    if (!s_pad_initialized)
+    if (PAD_UNLIKELY(!s_pad_initialized))
         return CELL_PAD_ERROR_NOT_OPENED;
 
-    if (port_no >= CELL_PAD_MAX_PORT_NUM)
+    if (PAD_UNLIKELY(port_no >= CELL_PAD_MAX_PORT_NUM))
         return CELL_PAD_ERROR_INVALID_PARAMETER;
 
     /* Nothing to clear in our implementation -- state is polled fresh */

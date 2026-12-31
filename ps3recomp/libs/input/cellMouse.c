@@ -12,12 +12,49 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include "../../runtime/ppu/ppu_memory.h"   /* inline vm_write* / vm_memcpy_to: cellPad.c idiom */
 
-/* HLE struct args are GUEST EAs -- write through the vm accessors (also
- * declared above cellMouseGetInfo; harmless duplicates). */
-extern void vm_write8 (unsigned long long a, unsigned char  v);
-extern void vm_write16(unsigned long long a, unsigned short v);
-extern void vm_write32(unsigned long long a, unsigned int   v);
+/* HLE struct args are GUEST EAs -- write through the vm accessors. */
+static inline void mouse_put_be16(u8* p, u16 v)
+{
+    p[0] = (u8)(v >> 8);
+    p[1] = (u8)v;
+}
+
+static inline void mouse_put_be32(u8* p, u32 v)
+{
+    p[0] = (u8)(v >> 24);
+    p[1] = (u8)(v >> 16);
+    p[2] = (u8)(v >> 8);
+    p[3] = (u8)v;
+}
+
+/* One batched guest store for a prepared big-endian block.  Watched ranges
+ * fall back to per-word writers (preserving PPU_WWATCH store widths); normal
+ * stores take one range coherence check instead of one per field. */
+static inline void mouse_vm_write_packed(u32 ea, const u8* buf, u32 n)
+{
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + n > g_ww_lo)) {
+        u32 off = 0;
+        for (; off + 4u <= n; off += 4u) {
+            u32 raw;
+            memcpy(&raw, buf + off, 4);
+            vm_write32(ea + off, ps3_bswap32(raw));
+        }
+        for (; off + 2u <= n; off += 2u) {
+            u16 raw;
+            memcpy(&raw, buf + off, 2);
+            vm_write16(ea + off, ps3_bswap16(raw));
+        }
+        if (off < n) vm_write8(ea + off, buf[off]);
+        return;
+    }
+    vm_memcpy_to(ea, buf, n);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        for (u32 off = 0; off + 4u <= n; off += 4u)
+            ppu_resv_break_store(ea + off);
+    }
+}
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -180,9 +217,9 @@ s32 cellMouseEnd(void)
 static void mouse_write_data(unsigned long long ea, u8 update, u8 buttons,
                              s8 x, s8 y, s8 wheel)
 {
-    /* Pack the 8 big-endian bytes into two word stores (tilt and pad stay zero). */
-    vm_write32(ea, ((u32)update << 24) | ((u32)buttons << 16) | ((u32)(u8)x << 8) | (u32)(u8)y);
-    vm_write32(ea + 4, (u32)(u8)wheel << 24);
+    /* Pack the 8 big-endian bytes (tilt and pad stay zero) into one store. */
+    u8 b[8] = { update, buttons, (u8)x, (u8)y, (u8)wheel, 0, 0, 0 };
+    mouse_vm_write_packed((u32)ea, b, 8);
 }
 
 s32 cellMouseGetData(u32 port_no, CellMouseData* data)
@@ -227,7 +264,7 @@ s32 cellMouseGetData(u32 port_no, CellMouseData* data)
 /* Guest CellMouseDataList layout: +0x00 list_num u32, +0x04 CellMouseData[8]. */
 s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
 {
-    unsigned long long ea = (unsigned int)(uintptr_t)data;
+    u32 ea = (unsigned int)(uintptr_t)data;
 
     if (!s_mouse_initialized)
         return CELL_MOUSE_ERROR_UNINITIALIZED;
@@ -238,7 +275,8 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
     MousePortState* ms = &s_mouse_ports[port_no];
 
     if (!ms->connected) {
-        vm_write32(ea + 0x00, 0);
+        u8 z[4] = { 0, 0, 0, 0 };
+        mouse_vm_write_packed(ea, z, 4);
         return CELL_MOUSE_ERROR_NO_DEVICE;
     }
 
@@ -251,11 +289,15 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
         ms->updated = 0;
     }
 
-    vm_write32(ea + 0x00, ms->ring_count);
     if (ms->ring_count == 0) {
+        u8 z[4] = { 0, 0, 0, 0 };
+        mouse_vm_write_packed(ea, z, 4);
         ms->ring_write = 0;
         return CELL_OK;   /* idle poll: empty queue already written */
     }
+
+    u8 out[4 + CELL_MOUSE_MAX_DATA_LIST_NUM * 8];
+    mouse_put_be32(out, ms->ring_count);
 
     u32 start = 0;
     if (ms->ring_write > CELL_MOUSE_MAX_DATA_LIST_NUM)
@@ -263,10 +305,12 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
 
     for (u32 i = 0; i < ms->ring_count; i++) {
         u32 idx = (start + i) & (CELL_MOUSE_MAX_DATA_LIST_NUM - 1);
-        CellMouseData* d = &ms->ring[idx];
-        mouse_write_data(ea + 0x04 + i * 8, d->update, d->buttons,
-                         d->x_axis, d->y_axis, d->wheel);
+        const CellMouseData* d = &ms->ring[idx];
+        u8* p = out + 4 + i * 8;
+        p[0] = d->update; p[1] = d->buttons; p[2] = (u8)d->x_axis;
+        p[3] = (u8)d->y_axis; p[4] = (u8)d->wheel; p[5] = 0; p[6] = 0; p[7] = 0;
     }
+    mouse_vm_write_packed(ea, out, 4 + ms->ring_count * 8);
 
     /* Clear ring */
     ms->ring_count = 0;
@@ -293,10 +337,6 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
  * unresolved -- and the dispatcher's unresolved path answers CELL_OK, so LBP
  * polled a mouse that silently never existed.
  */
-extern void vm_write8 (unsigned long long a, unsigned char  v);
-extern void vm_write16(unsigned long long a, unsigned short v);
-extern void vm_write32(unsigned long long a, unsigned int   v);
-
 #define MOUSE_INFO_VENDOR    0x00Cu
 #define MOUSE_INFO_PRODUCT   0x10Au
 #define MOUSE_INFO_STATUS    0x208u
@@ -311,26 +351,23 @@ s32 cellMouseGetInfo(u32 info_ea)
     if (!info_ea)
         return CELL_MOUSE_ERROR_INVALID_PARAMETER;
 
-    const unsigned long long base = (unsigned long long)info_ea;
-    u32 off = 0;
-    for (; off + 4 <= MOUSE_INFO_SIZE; off += 4)
-        vm_write32(base + off, 0);
-    for (; off < MOUSE_INFO_SIZE; off++)
-        vm_write8(base + off, 0);
-
-    vm_write32(base + 0, s_mouse_max_connect);
+    u8 out[MOUSE_INFO_SIZE];
+    memset(out, 0, sizeof out);
+    mouse_put_be32(out + 0, s_mouse_max_connect);
 
     u32 connected = 0;
     for (u32 i = 0; i < s_mouse_max_connect && i < MOUSE_INFO_MAX_MICE
                     && i < CELL_MOUSE_MAX_MICE; i++) {
         if (!s_mouse_ports[i].connected)
             continue;
-        vm_write8 (base + MOUSE_INFO_STATUS  + i,     CELL_MOUSE_STATUS_CONNECTED);
-        vm_write16(base + MOUSE_INFO_VENDOR  + i * 2, 0x054C); /* Sony */
-        vm_write16(base + MOUSE_INFO_PRODUCT + i * 2, 0x0001);
+        out[MOUSE_INFO_STATUS + i] = CELL_MOUSE_STATUS_CONNECTED;
+        mouse_put_be16(out + MOUSE_INFO_VENDOR  + i * 2, 0x054C); /* Sony */
+        mouse_put_be16(out + MOUSE_INFO_PRODUCT + i * 2, 0x0001);
         connected++;
     }
-    vm_write32(base + 4, connected);
+    mouse_put_be32(out + 4, connected);
+
+    mouse_vm_write_packed((u32)info_ea, out, MOUSE_INFO_SIZE);
 
     return CELL_OK;
 }

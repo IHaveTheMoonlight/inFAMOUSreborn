@@ -15,14 +15,54 @@
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
+#include "../../runtime/ppu/ppu_memory.h"   /* inline vm_write* / vm_memcpy_to: cellPad.c idiom */
 
 /* HLE args are GUEST effective addresses; guest structs are BIG-ENDIAN. Write
  * through the vm accessors (cellPad.c idiom) -- dereferencing the "pointer"
  * as host memory faults (LBP: cellKbGetInfo memset at guest-stack EA
  * 0x0FEFF814 crashed the boot right after the loading phase). */
-extern void vm_write8 (unsigned long long a, unsigned char  v);
-extern void vm_write16(unsigned long long a, unsigned short v);
-extern void vm_write32(unsigned long long a, unsigned int   v);
+static inline void kb_put_be16(u8* p, u16 v)
+{
+    p[0] = (u8)(v >> 8);
+    p[1] = (u8)v;
+}
+
+static inline void kb_put_be32(u8* p, u32 v)
+{
+    p[0] = (u8)(v >> 24);
+    p[1] = (u8)(v >> 16);
+    p[2] = (u8)(v >> 8);
+    p[3] = (u8)v;
+}
+
+/* One batched guest store for a prepared big-endian packet: one coherence
+ * check/lock-line notification instead of one per field/keycode.  PPU_WWATCH
+ * is a cold diagnostic path, so route watched ranges through the per-word
+ * writers to keep its exact store widths; reservation breaks are applied per
+ * 32-bit store after the copy. */
+static inline void kb_vm_write_packed(u32 ea, const u8* buf, u32 n)
+{
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + n > g_ww_lo)) {
+        u32 off = 0;
+        for (; off + 4u <= n; off += 4u) {
+            u32 raw;
+            memcpy(&raw, buf + off, 4);
+            vm_write32(ea + off, ps3_bswap32(raw));
+        }
+        for (; off + 2u <= n; off += 2u) {
+            u16 raw;
+            memcpy(&raw, buf + off, 2);
+            vm_write16(ea + off, ps3_bswap16(raw));
+        }
+        if (off < n) vm_write8(ea + off, buf[off]);
+        return;
+    }
+    vm_memcpy_to(ea, buf, n);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        for (u32 off = 0; off + 4u <= n; off += 4u)
+            ppu_resv_break_store(ea + off);
+    }
+}
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -156,7 +196,7 @@ static u16 kb_raw_to_ascii(u16 raw, u32 mkey)
     /* Numbers 1-9,0 */
     if (raw >= CELL_KEYC_1 && raw <= CELL_KEYC_9) {
         if (shifted) {
-            const char shifted_nums[] = "!@#$%^&*(";
+            static const char shifted_nums[] = "!@#$%^&*(";
             return (u16)shifted_nums[raw - CELL_KEYC_1];
         }
         return (u16)('1' + (raw - CELL_KEYC_1));
@@ -221,16 +261,16 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
         return CELL_KB_ERROR_INVALID_PARAMETER;
 
     KbPortState* kb = &s_kb_ports[port_no];
+    u8 out[12 + CELL_KB_MAX_KEYCODES * 2];
 
     if (!kb->connected) {
-        vm_write32(ea + 0x00, 0);
-        vm_write32(ea + 0x04, 0);
-        vm_write32(ea + 0x08, 0);
+        memset(out, 0, 12);
+        kb_vm_write_packed(ea, out, 12);
         return CELL_KB_ERROR_NO_DEVICE;
     }
 
-    vm_write32(ea + 0x00, kb->led);
-    vm_write32(ea + 0x04, kb->mkey);
+    kb_put_be32(out + 0x00, kb->led);
+    kb_put_be32(out + 0x04, kb->mkey);
 
     const int ascii = (kb->codetype == CELL_KB_CODETYPE_ASCII);
     const u32 mkey = kb->mkey;
@@ -238,24 +278,28 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
     if (kb->rmode == CELL_KB_RMODE_PACKET) {
         /* Return buffered key events */
         const s32 n = kb->event_count;
-        vm_write32(ea + 0x08, (u32)n);
+        kb_put_be32(out + 0x08, (u32)n);
+        const s32 lim = n > CELL_KB_MAX_KEYCODES ? CELL_KB_MAX_KEYCODES : n;
+        u32 total = 12;
         if (n > 0) {
-            const u32 key_base = ea + 0x0C;
-            for (s32 i = 0; i < n && i < CELL_KB_MAX_KEYCODES; i++) {
+            for (s32 i = 0; i < lim; i++) {
                 u16 code = kb->event_buf[i];
                 if (ascii) code = kb_raw_to_ascii(code, mkey);
-                vm_write16(key_base + (u32)i * 2, code);
+                kb_put_be16(out + total, code);
+                total += 2;
             }
             /* Clear event buffer after reading */
             kb->event_count = 0;
         }
+        kb_vm_write_packed(ea, out, total);
     } else {
         /* INPUTCHAR mode: report currently held keys */
         if (kb->key_count == 0) {
-            vm_write32(ea + 0x08, 0);
+            kb_put_be32(out + 0x08, 0);
+            kb_vm_write_packed(ea, out, 12);
         } else {
-            const u32 key_base = ea + 0x0C;
             s32 count = 0;
+            u32 total = 12;
             for (int w = 0; w < KB_MAX_TRACKED_KEYS / 64 && count < CELL_KB_MAX_KEYCODES; w++) {
                 uint64_t bits = kb->key_bits[w];
                 while (bits && count < CELL_KB_MAX_KEYCODES) {
@@ -263,11 +307,13 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
                     bits &= bits - 1;
                     u16 code = (u16)((w << 6) + bit);
                     if (ascii) code = kb_raw_to_ascii(code, mkey);
-                    vm_write16(key_base + (u32)count * 2, code);
+                    kb_put_be16(out + total, code);
+                    total += 2;
                     count++;
                 }
             }
-            vm_write32(ea + 0x08, (u32)count);
+            kb_put_be32(out + 0x08, (u32)count);
+            kb_vm_write_packed(ea, out, total);
         }
     }
 
@@ -279,7 +325,7 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
  * not u32s -- SDK/RPCS3 layout). */
 s32 cellKbGetInfo(CellKbInfo* info)
 {
-    unsigned long long ea = (unsigned int)(uintptr_t)info;
+    u32 ea = (unsigned int)(uintptr_t)info;
 
     if (!s_kb_initialized)
         return CELL_KB_ERROR_UNINITIALIZED;
@@ -287,16 +333,19 @@ s32 cellKbGetInfo(CellKbInfo* info)
     if (!info)
         return CELL_KB_ERROR_INVALID_PARAMETER;
 
-    vm_write32(ea + 0x00, s_kb_max_connect);
-    vm_write32(ea + 0x08, 0);                      /* system info flags */
+    u8 out[12 + CELL_KB_MAX_KEYBOARDS];
+    kb_put_be32(out + 0x00, s_kb_max_connect);
+    kb_put_be32(out + 0x08, 0);                    /* system info flags */
 
     u32 connected = 0;
     for (u32 i = 0; i < s_kb_max_connect; i++) {
         int on = s_kb_ports[i].connected;
-        vm_write8(ea + 0x0C + i, on ? CELL_KB_STATUS_CONNECTED : 0);
+        out[0x0C + i] = (u8)(on ? CELL_KB_STATUS_CONNECTED : 0);
         if (on) connected++;
     }
-    vm_write32(ea + 0x04, connected);              /* now_connect */
+    kb_put_be32(out + 0x04, connected);            /* now_connect */
+
+    kb_vm_write_packed(ea, out, 12u + s_kb_max_connect);
 
     return CELL_OK;
 }

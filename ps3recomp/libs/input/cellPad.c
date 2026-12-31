@@ -726,8 +726,12 @@ static void pad_poll_kbm(int merge)
         s_kbm_client_valid = 0;
     }
     HWND fg = pad_host_window_focused_hwnd_at(qpc_now);
-    const long raw_dx = InterlockedExchange(&g_pad_raw_mdx, 0), raw_dy = InterlockedExchange(&g_pad_raw_mdy, 0);
-    const long raw_wheel = InterlockedExchange(&g_pad_raw_wheel, 0);
+    /* Idle raw-input accumulators are already zero: skip the locked exchange
+     * in that common case (a concurrent add simply lands in the next poll). */
+    const long raw_dx_v = g_pad_raw_mdx, raw_dy_v = g_pad_raw_mdy, raw_wheel_v = g_pad_raw_wheel;
+    const long raw_dx = raw_dx_v ? InterlockedExchange(&g_pad_raw_mdx, 0) : 0;
+    const long raw_dy = raw_dy_v ? InterlockedExchange(&g_pad_raw_mdy, 0) : 0;
+    const long raw_wheel = raw_wheel_v ? InterlockedExchange(&g_pad_raw_wheel, 0) : 0;
     if (!fg) {
         s_pad_kbm_map_active = 0;
         s_kbm_enter_down = 0;
@@ -848,12 +852,13 @@ static void pad_poll_kbm(int merge)
     static POINT s_prev_p = { 0, 0 };
     int have_mouse = 0;
     extern volatile int g_uiov_menu_open;   /* v194: settings menu open -> free the mouse pointer */
+    const int direct = pad_mouse_direct();
     if (fg && !alt && !s_menu_free && !g_uiov_menu_open) {
         RECT rc;
         if (pad_kbm_client_rect(fg, &rc) && rc.right > 8 && rc.bottom > 8) {
             /* Raw device deltas do not need the cursor position; only fall back
              * to GetCursorPos for the legacy cursor-delta path. */
-            const int use_raw = g_pad_raw_ok && pad_mouse_direct();
+            const int use_raw = g_pad_raw_ok && direct;
             POINT p = { 0, 0 };
             if (use_raw || pad_kbm_cursor(&p)) {
                 const long pdx = (use_raw || !s_prev_valid) ? 0 : (long)(p.x - s_prev_p.x);
@@ -864,19 +869,19 @@ static void pad_poll_kbm(int merge)
                     s_prev_p = p;
                     s_prev_valid = 1;
                 }
-                if (g_pad_mouse_captured && pad_mouse_direct()) {
+                if (g_pad_mouse_captured && direct) {
                     if (map_now) {
                         const float dx = (float)(use_raw ? raw_dx : pdx);
                         const float dy = (float)(use_raw ? raw_dy : pdy);
                         s_mx = s_mx * 0.6f + dx * (float)s_sens;
                         s_my = s_my * 0.6f + (s_inv ? -dy : dy) * (float)s_sens;
                     } else if (use_raw) {   /* v153: raw device counts */
-                        InterlockedExchangeAdd(&s_mdx, raw_dx);
-                        InterlockedExchangeAdd(&s_mdy, raw_dy);
+                        if (raw_dx) InterlockedExchangeAdd(&s_mdx, raw_dx);
+                        if (raw_dy) InterlockedExchangeAdd(&s_mdy, raw_dy);
                         s_mx = s_my = 0.0f;
                     } else {
-                        InterlockedExchangeAdd(&s_mdx, pdx);
-                        InterlockedExchangeAdd(&s_mdy, pdy);
+                        if (pdx) InterlockedExchangeAdd(&s_mdx, pdx);
+                        if (pdy) InterlockedExchangeAdd(&s_mdy, pdy);
                         s_mx = s_my = 0.0f;
                     }
                 } else if (g_pad_mouse_captured) {
@@ -1014,18 +1019,29 @@ static void pad_poll_xinput(void)
         pad_xinput_reprobe_log(reprobe_ms);
     }
     const int backoff = reprobe_ms > 0 && !(g_abx & 0x100);
-    const unsigned long long now = backoff ? pad_now_ms() : 0;
+    /* All slots connected is the common case: don't read the clock at all
+     * unless a probe was deferred or just failed. */
+    unsigned long long now = 0;
+    int now_known = 0;
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        if (backoff && next_probe[i] && now < next_probe[i]) {   /* v221B: empty slot, not due yet */
-            s_host_state[i].connected = 0;
-            continue;
+        if (backoff && next_probe[i]) {
+            if (!now_known) { now = pad_now_ms(); now_known = 1; }
+            if (now < next_probe[i]) {   /* v221B: empty slot, not due yet */
+                s_host_state[i].connected = 0;
+                continue;
+            }
         }
         XINPUT_STATE state;
         memset(&state, 0, sizeof(state));
         DWORD result = XInputGetState((DWORD)i, &state);
         if (result != ERROR_SUCCESS) {
             s_host_state[i].connected = 0;
-            next_probe[i] = backoff ? now + (unsigned long long)reprobe_ms : 0;   /* v221B */
+            if (backoff) {
+                if (!now_known) { now = pad_now_ms(); now_known = 1; }
+                next_probe[i] = now + (unsigned long long)reprobe_ms;   /* v221B */
+            } else {
+                next_probe[i] = 0;
+            }
             continue;
         }
         next_probe[i] = 0;   /* v221B: connected -> read every poll */
@@ -1346,17 +1362,18 @@ static PAD_NOINLINE void pad_poll_backend_do(void)
     unsigned long long now = pad_now_ms();
     if (s_last_ms && now - s_last_ms < PAD_POLL_INTERVAL_MS) return;
     s_last_ms = now;
+    const int nports = s_max_connect < PAD_MAX_HOST_PORTS ? (int)s_max_connect : PAD_MAX_HOST_PORTS;
     /* A real pad streams reports at roughly this rate whether or not anything
      * changed, and libpad buffers them; a fresh sweep is a fresh report for
      * every port. cellPadGetData hands each one out exactly once. */
-    for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) PAD_FRESH_STORE(_i, 1);
+    for (int _i = 0; _i < nports; _i++) PAD_FRESH_STORE(_i, 1);
 
 #ifdef _WIN32
     /* v221B PAD_COST=1: [PADCOST] every 10 s = polls/s and us per poll in the controller sweep and the keyboard/
      * mouse part (host poll thread cost; bench diagnostics). */
     static int cost = -1; static LARGE_INTEGER cf, c0; static unsigned long long c_n, c_xi, c_kb;
     if (PAD_UNLIKELY(cost < 0)) { const char* e = getenv("PAD_COST"); cost = (e && *e == '1'); QueryPerformanceFrequency(&cf); QueryPerformanceCounter(&c0); }
-    LARGE_INTEGER t0, t1, t2; if (PAD_UNLIKELY(cost)) QueryPerformanceCounter(&t0);
+    LARGE_INTEGER t0 = {0}, t1 = {0}, t2 = {0}; if (PAD_UNLIKELY(cost)) QueryPerformanceCounter(&t0);
 #endif
 #if PAD_BACKEND_XINPUT
     pad_poll_xinput();
@@ -1380,7 +1397,7 @@ static PAD_NOINLINE void pad_poll_backend_do(void)
         }
     }
 #endif
-    for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) {
+    for (int _i = 0; _i < nports; _i++) {
         const u16 b = s_host_state[_i].buttons;
         if (b && (PAD_LATCH_PEEK(_i) & b) != b) PAD_LATCH_OR(_i, b);
     }
@@ -1992,14 +2009,10 @@ static inline void pad_zero_tail(u8* d, u32 nbytes)
  * big-endian length word + 64 big-endian u16 slots, unused tail zeroed) with
  * the same SPU lock-line coherence and reservation-break semantics as
  * vm_memcpy_to, without a 132-byte stack bounce buffer. */
-static PAD_NOINLINE void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* buttons, u32 active_codes)
+static PAD_NOINLINE void pad_pack_pad_packet_slow(u8* dst, u32 be_len, const u16* buttons, u32 active_codes)
 {
     memcpy(dst, &be_len, 4u);
     switch (active_codes) {
-    case 8u:   /* default digital + analog packet */
-        pad_bswap16_to_buf(dst + 4u, buttons, 8u);
-        pad_zero_tail(dst + 4u + 16u, (CELL_PAD_MAX_CODES - 8u) * 2u);
-        break;
     case 20u:  /* PRESS_ON */
         pad_bswap16_to_buf(dst + 4u, buttons, 20u);
         pad_zero_tail(dst + 4u + 40u, (CELL_PAD_MAX_CODES - 20u) * 2u);
@@ -2019,6 +2032,17 @@ static PAD_NOINLINE void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* but
                           (CELL_PAD_MAX_CODES - active_codes) * 2u);
         break;
     }
+}
+
+static inline void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* buttons, u32 active_codes)
+{
+    if (PAD_LIKELY(active_codes == 8u)) {   /* default digital + analog packet */
+        memcpy(dst, &be_len, 4u);
+        pad_bswap16_to_buf(dst + 4u, buttons, 8u);
+        pad_zero_tail(dst + 4u + 16u, (CELL_PAD_MAX_CODES - 8u) * 2u);
+        return;
+    }
+    pad_pack_pad_packet_slow(dst, be_len, buttons, active_codes);
 }
 
 static inline void pad_vm_write_pad_packet(u32 ea, s32 len, const u16* buttons, u32 active_codes)

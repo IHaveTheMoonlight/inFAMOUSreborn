@@ -68,6 +68,7 @@ static OpenPad s_open[MAXPADS];
 static int s_nopen = 0;
 static CRITICAL_SECTION s_lock;
 static PadSdlPad s_snap[MAXPADS];
+static PadSdlPad s_work[MAXPADS];   /* writer-thread staging; zeroed once so padding stays 0 */
 static int s_nsnap = 0;
 static volatile LONG s_rumble_req[MAXPADS];   /* small << 8 | large */
 static float s_deadzone = 0.10f;
@@ -309,8 +310,9 @@ void pad_sdl3_update(void)
         return;
     }
 
-    PadSdlPad snap[MAXPADS];
-    memset(snap, 0, sizeof snap);
+    /* read_pad fills every field of the active entries; s_work's padding stays
+     * zero from static init, so no per-poll memset is needed. */
+    PadSdlPad* const snap = s_work;
     const uint32_t led = g_pad_lightbar_rgb;
     const int rumble_on = s_rumble;
     __typeof__(SDL_GetGamepadButton)* const get_btn = p_SDL_GetGamepadButton;

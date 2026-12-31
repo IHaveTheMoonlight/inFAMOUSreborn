@@ -137,8 +137,7 @@ pub fn sys_memory_get_user_memory_size(kernel: Lv2Kernel, mut ctx: ps3_cpu_state
     if out_ea != 0u32 {
         let total = SYS_MEM_USER_TOTAL
         let avail = if kernel.mem_total_allocated <= total { total - kernel.mem_total_allocated } else { 0u32 }
-        vm.write_u32(out_ea + 0u32, total)
-        vm.write_u32(out_ea + 4u32, avail)
+        vm.write_u64(out_ea, (total.to_u64() << 32u64) | avail.to_u64())
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
@@ -161,12 +160,8 @@ pub fn sys_memory_get_page_attribute(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.P
         }
     }
     if attr_ea != 0u32 {
-        vm.write_u32(attr_ea + 0x00u32, 0u32)
-        vm.write_u32(attr_ea + 0x04u32, 0x00040000u32)
-        vm.write_u32(attr_ea + 0x08u32, 0u32)
-        vm.write_u32(attr_ea + 0x0Cu32, 0x00000008u32)
-        vm.write_u32(attr_ea + 0x10u32, page_size)
-        vm.write_u32(attr_ea + 0x14u32, 0u32)
+        vm.write_u128(attr_ea, ps3_core.U128.from_u32s(0u32, 0x00040000u32, 0u32, 0x00000008u32))
+        vm.write_u64(attr_ea + 0x10u32, page_size.to_u64() << 32u64)
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
@@ -236,8 +231,7 @@ pub fn sys_memory_container_get_size(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.P
     if out_ea != 0u32 {
         let total = kernel.mem_containers[idx].total_size
         let used = kernel.mem_containers[idx].used_size
-        vm.write_u32(out_ea + 0u32, total)
-        vm.write_u32(out_ea + 4u32, used)
+        vm.write_u64(out_ea, (total.to_u64() << 32u64) | used.to_u64())
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
@@ -543,12 +537,9 @@ pub fn sys_vm_get_statistics(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContex
     if out_ea != 0u32 {
         let psize = kernel.vm_maps[idx].psize.to_u64()
         let ts = (kernel.now_usec * PS3_TIMEBASE_FREQ) / 1000000u64
-        vm.write_u64(out_ea + 0x00u32, vm.fault_count)
-        vm.write_u64(out_ea + 0x08u32, 0u64)
-        vm.write_u64(out_ea + 0x10u32, 0u64)
-        vm.write_u64(out_ea + 0x18u32, 0u64)
-        vm.write_u64(out_ea + 0x20u32, psize)
-        vm.write_u64(out_ea + 0x28u32, 0u64)
+        vm.write_u128(out_ea + 0x00u32, ps3_core.U128.from_u64s(vm.fault_count, 0u64))
+        vm.write_u128(out_ea + 0x10u32, ps3_core.U128.zero())
+        vm.write_u128(out_ea + 0x20u32, ps3_core.U128.from_u64s(psize, 0u64))
         vm.write_u64(out_ea + 0x30u32, ts)
     }
     set_ret(mut ctx, ps3_core.CELL_OK)

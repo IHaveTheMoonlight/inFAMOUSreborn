@@ -481,10 +481,10 @@ pub fn sys_dbg_get_thread_list(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
 pub fn sys_ss_get_open_psid(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
     let ptr = ctx.arg(0u64).to_u32()
     if ptr != 0u32 {
-        vm.write_u32(ptr + 0u32, kernel.open_psid[0])
-        vm.write_u32(ptr + 4u32, kernel.open_psid[1])
-        vm.write_u32(ptr + 8u32, kernel.open_psid[2])
-        vm.write_u32(ptr + 12u32, kernel.open_psid[3])
+        let psid = ps3_core.U128.from_u32s(
+            kernel.open_psid[0], kernel.open_psid[1], kernel.open_psid[2], kernel.open_psid[3],
+        )
+        vm.write_u128(ptr, psid)
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
 }

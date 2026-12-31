@@ -201,12 +201,10 @@ pub fn native_spurs_jq_update_tag_counters(
         tag_counts[idx] = current + delta.to_u32()
     }
 
-    // Build the 16-bit zero-tag mask with four 4-wide vector comparisons.
-    let zero = std.simd.u32x4.splat(0u32)
-    let m0 = std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(tag_counts, 0u64) == zero)
-    let m1 = std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(tag_counts, 4u64) == zero)
-    let m2 = std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(tag_counts, 8u64) == zero)
-    let m3 = std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(tag_counts, 12u64) == zero)
-    let mask = m0 | (m1 << 4u32) | (m2 << 8u32) | (m3 << 12u32)
+    // Build the 16-bit zero-tag mask with two 8-wide vector comparisons.
+    let zero = std.simd.u32x8.splat(0u32)
+    let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(tag_counts, 0u64) == zero)
+    let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(tag_counts, 8u64) == zero)
+    let mask = m0 | (m1 << 8u32)
     mask.to_i32()
 }

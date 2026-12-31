@@ -116,10 +116,13 @@ pub fn native_spurs_taskset_signal_batch(
     let latched_hi = sig_hi & (waiting_hi ^ 0xFFFFFFFFFFFFFFFFu64)
 
     // woken_* is a subset of waiting_*, so XOR clears exactly those bits.
-    state[0] = ready_lo | woken_lo
-    state[1] = ready_hi | woken_hi
-    state[2] = waiting_lo ^ woken_lo
-    state[3] = waiting_hi ^ woken_hi
+    let head4 = std.simd.u64x4.from_array([
+        ready_lo | woken_lo,
+        ready_hi | woken_hi,
+        waiting_lo ^ woken_lo,
+        waiting_hi ^ woken_hi,
+    ])
+    std.simd.u64x4.store_slice(head4, mut state, 0u64)
     state[4] = pending_lo | latched_lo
     state[5] = pending_hi | latched_hi
 

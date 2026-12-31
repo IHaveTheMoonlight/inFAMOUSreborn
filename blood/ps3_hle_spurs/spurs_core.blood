@@ -369,6 +369,8 @@ pub fn spurs_attribute_initialize(
     ps3_core.CELL_OK
 }
 
+@inline
+@budget(max_heap_allocs: 0)
 pub fn spurs_attribute_initialize_sdk(
     mut vm: ps3_vm.GuestVm,
     attr_ea: u32,
@@ -608,14 +610,10 @@ pub fn SpursRuntime.get_info(
         }
         mask = mask & (mask - 1u32)
     }
-    for o in 0u32..10u32 {
-        vm.write_u32(info_ea + o * 4u32, 0u32)
-    }
-    vm.write_u32(info_ea + 0x00u32, n_spus)
-    vm.write_u32(info_ea + 0x04u32, wkl_count)
-    if slot >= 0i32 {
-        vm.write_u32(info_ea + 0x08u32, rt.instances[slot.to_u64()].flags)
-    }
+    let flags: u32 = if slot >= 0i32 { rt.instances[slot.to_u64()].flags } else { 0u32 }
+    vm.write_u128(info_ea, ps3_core.U128.from_u32s(n_spus, wkl_count, flags, 0u32))
+    vm.write_u128(info_ea + 0x10u32, ps3_core.U128.zero())
+    vm.write_u64(info_ea + 0x20u32, 0u64)
     ps3_core.CELL_OK
 }
 
@@ -786,19 +784,12 @@ pub fn spurs_workload_attribute_initialize(
     max_contention: u32,
 ) -> i32 {
     if attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
-    vm.write_u32(attr_ea + WKATTR_REVISION, revision)
-    vm.write_u32(attr_ea + WKATTR_SDKVERSION, sdk_version)
-    vm.write_u32(attr_ea + WKATTR_PM, pm_ea)
-    vm.write_u32(attr_ea + WKATTR_SIZE, size_pm)
+    vm.write_u128(attr_ea + WKATTR_REVISION, ps3_core.U128.from_u32s(revision, sdk_version, pm_ea, size_pm))
     vm.write_u64(attr_ea + WKATTR_DATA, data)
     let prio_u64 = if prio_ea != 0u32 { vm.read_u64(prio_ea) } else { 0u64 }
     vm.write_u64(attr_ea + WKATTR_PRIORITY, prio_u64)
-    vm.write_u32(attr_ea + WKATTR_MIN_CONT, min_contention)
-    vm.write_u32(attr_ea + WKATTR_MAX_CONT, max_contention)
-    vm.write_u32(attr_ea + WKATTR_NAME_CLASS, 0u32)
-    vm.write_u32(attr_ea + WKATTR_NAME_INST, 0u32)
-    vm.write_u32(attr_ea + WKATTR_HOOK, 0u32)
-    vm.write_u32(attr_ea + WKATTR_HOOK_ARG, 0u32)
+    vm.write_u128(attr_ea + WKATTR_MIN_CONT, ps3_core.U128.from_u32s(min_contention, max_contention, 0u32, 0u32))
+    vm.write_u64(attr_ea + WKATTR_HOOK, 0u64)
     ps3_core.CELL_OK
 }
 

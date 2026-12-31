@@ -623,13 +623,13 @@ pub fn sync2_mutex_init(mut vm: ps3_vm.GuestVm, mtx_ea: u32, attr_ea: u32) -> i3
 
 pub fn sync2_mutex_try_lock(mut vm: ps3_vm.GuestVm, mtx_ea: u32, thread_id: u32) -> i32 {
     if mtx_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
-    if vm.read_u32(mtx_ea + 0x00u32) == 0u32 { return CELL_SYNC2_ERROR_NOT_INITIALIZED }
-    let rec = vm.read_u32(mtx_ea + 0x04u32) != 0u32
-    let cnt = vm.read_u32(mtx_ea + 0x08u32)
-    let owner = vm.read_u32(mtx_ea + 0x0Cu32)
+    let v = vm.read_u128(mtx_ea)
+    if v.w0 == 0u32 { return CELL_SYNC2_ERROR_NOT_INITIALIZED }
+    let rec = v.w1 != 0u32
+    let cnt = v.w2
+    let owner = v.w3
     if cnt == 0u32 {
-        vm.write_u32(mtx_ea + 0x08u32, 1u32)
-        vm.write_u32(mtx_ea + 0x0Cu32, thread_id)
+        vm.write_u64(mtx_ea + 0x08u32, (1u64 << 32u64) | thread_id.to_u64())
         return ps3_core.CELL_OK
     }
     if rec && owner == thread_id {
@@ -641,27 +641,23 @@ pub fn sync2_mutex_try_lock(mut vm: ps3_vm.GuestVm, mtx_ea: u32, thread_id: u32)
 
 pub fn sync2_mutex_unlock(mut vm: ps3_vm.GuestVm, mtx_ea: u32, thread_id: u32) -> i32 {
     if mtx_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
-    if vm.read_u32(mtx_ea + 0x00u32) == 0u32 { return CELL_SYNC2_ERROR_NOT_INITIALIZED }
-    let cnt = vm.read_u32(mtx_ea + 0x08u32)
-    let owner = vm.read_u32(mtx_ea + 0x0Cu32)
+    let v = vm.read_u128(mtx_ea)
+    if v.w0 == 0u32 { return CELL_SYNC2_ERROR_NOT_INITIALIZED }
+    let cnt = v.w2
+    let owner = v.w3
     if cnt == 0u32 || owner != thread_id {
         return CELL_SYNC2_ERROR_STAT
     }
     let next = cnt - 1u32
-    vm.write_u32(mtx_ea + 0x08u32, next)
-    if next == 0u32 {
-        vm.write_u32(mtx_ea + 0x0Cu32, 0u32)
-    }
+    let next_owner = if next == 0u32 { 0u32 } else { owner }
+    vm.write_u64(mtx_ea + 0x08u32, (next.to_u64() << 32u64) | next_owner.to_u64())
     ps3_core.CELL_OK
 }
 
 // CellSync2Cond: +0x00 init, +0x04 mutex_ea, +0x08 signal_epoch, +0x0C waiters
 pub fn sync2_cond_init(mut vm: ps3_vm.GuestVm, cond_ea: u32, mtx_ea: u32) -> i32 {
     if cond_ea == 0u32 || mtx_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
-    vm.write_u32(cond_ea + 0x00u32, 1u32)
-    vm.write_u32(cond_ea + 0x04u32, mtx_ea)
-    vm.write_u32(cond_ea + 0x08u32, 0u32)
-    vm.write_u32(cond_ea + 0x0Cu32, 0u32)
+    vm.write_u128(cond_ea, ps3_core.U128.from_u32s(1u32, mtx_ea, 0u32, 0u32))
     ps3_core.CELL_OK
 }
 
@@ -690,8 +686,7 @@ pub fn sync2_semaphore_init(mut vm: ps3_vm.GuestVm, sem_ea: u32, initial_value: 
     if initial_value < 0i32 || max_value <= 0i32 || initial_value > max_value {
         return CELL_SYNC2_ERROR_INVAL
     }
-    vm.write_u32(sem_ea + 0x00u32, 1u32)
-    vm.write_u32(sem_ea + 0x04u32, initial_value.to_u32())
+    vm.write_u64(sem_ea, (1u64 << 32u64) | initial_value.to_u32().to_u64())
     vm.write_u32(sem_ea + 0x08u32, max_value.to_u32())
     ps3_core.CELL_OK
 }

@@ -166,12 +166,11 @@ pub fn sys_event_queue_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.Ppu
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn write_event_to_guest(mut vm: ps3_vm.GuestVm, addr: u32, evt: SysEvent) {
     if addr == 0u32 { return }
-    vm.write_u64(addr + 0u32, evt.source)
-    vm.write_u64(addr + 8u32, evt.data1)
-    vm.write_u64(addr + 16u32, evt.data2)
-    vm.write_u64(addr + 24u32, evt.data3)
+    vm.write_u128(addr, ps3_core.U128.from_u64s(evt.source, evt.data1))
+    vm.write_u128(addr + 16u32, ps3_core.U128.from_u64s(evt.data2, evt.data3))
 }
 
 // r3 = queue_id, r4 = sys_event_t* event_out, r5 = timeout_usec

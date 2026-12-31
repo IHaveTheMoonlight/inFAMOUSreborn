@@ -1170,11 +1170,7 @@ pub fn DaisyManager.create_pipe(
     let si = slot.to_u64()
     let total = entry_size.to_u64() * depth.to_u64()
     if mgr.pipes[si].ring.len() < total {
-        let need = total - mgr.pipes[si].ring.len()
-        mgr.pipes[si].ring.reserve(need)
-        for _i in 0u64..need {
-            mgr.pipes[si].ring.push(0u8)
-        }
+        mgr.pipes[si].ring.resize_u8(total, 0u8)
     }
     mgr.pipes[si].in_use = true
     mgr.pipes[si].direction = direction
@@ -1208,6 +1204,25 @@ pub fn DaisyManager.destroy_pipe(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn daisy_copy_entry_in(mut dst: [u8], vm: ps3_vm.GuestVm, src_ea: u32, es: u32) {
+    let o: u32 = 0u32
+    while o + 8u32 <= es {
+        std.bytes.store_u64_be_slice(mut dst, o.to_u64(), vm.read_u64(src_ea + o))
+        o = o + 8u32
+    }
+    if o + 4u32 <= es {
+        std.bytes.store_u32_be_slice(mut dst, o.to_u64(), vm.read_u32(src_ea + o))
+        o = o + 4u32
+    }
+    while o < es {
+        dst[o.to_u64()] = vm.read_u8(src_ea + o)
+        o = o + 1u32
+    }
+}
+
 @inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -1224,9 +1239,8 @@ pub fn DaisyManager.push(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe_ea: u32
     let es = mgr.pipes[slot].entry_size
     let tail = mgr.pipes[slot].tail
     let base = (tail * es).to_u64()
-    for i in 0u32..es {
-        mgr.pipes[slot].ring[base + i.to_u64()] = vm.read_u8(data_ea + i)
-    }
+    let end = base + es.to_u64()
+    daisy_copy_entry_in(mut mgr.pipes[slot].ring.items.slice_mut(base, end), vm, data_ea, es)
     mgr.pipes[slot].tail = jq_next_idx(tail, depth)
     mgr.pipes[slot].count = mgr.pipes[slot].count + 1u32
     ps3_core.CELL_OK

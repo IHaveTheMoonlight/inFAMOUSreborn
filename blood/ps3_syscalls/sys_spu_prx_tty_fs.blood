@@ -75,22 +75,15 @@ priv fn spu_parse_elf_into_image(mut kernel: Lv2Kernel, mut vm: ps3_vm.GuestVm, 
         let p_msz = vm.read_u32(src_ea + ph + 0x14u32)
 
         let seg = segs_ea + nsegs * 0x18u32
-        vm.write_u32(seg + 0x00u32, SPU_SEGMENT_TYPE_COPY)
-        vm.write_u32(seg + 0x04u32, p_va)
-        vm.write_u32(seg + 0x08u32, p_fsz)
-        vm.write_u32(seg + 0x0Cu32, 0u32)
-        vm.write_u32(seg + 0x10u32, src_ea + p_off)
-        vm.write_u32(seg + 0x14u32, src_ea + p_off)
+        let src_addr = src_ea + p_off
+        vm.write_u128(seg, ps3_core.U128.from_u32s(SPU_SEGMENT_TYPE_COPY, p_va, p_fsz, 0u32))
+        vm.write_u64(seg + 0x10u32, (src_addr.to_u64() << 32u64) | src_addr.to_u64())
         nsegs = nsegs + 1u32
 
         if p_msz > p_fsz && nsegs < 32u32 {
             let bseg = segs_ea + nsegs * 0x18u32
-            vm.write_u32(bseg + 0x00u32, SPU_SEGMENT_TYPE_FILL)
-            vm.write_u32(bseg + 0x04u32, p_va + p_fsz)
-            vm.write_u32(bseg + 0x08u32, p_msz - p_fsz)
-            vm.write_u32(bseg + 0x0Cu32, 0u32)
-            vm.write_u32(bseg + 0x10u32, 0u32)
-            vm.write_u32(bseg + 0x14u32, 0u32)
+            vm.write_u128(bseg, ps3_core.U128.from_u32s(SPU_SEGMENT_TYPE_FILL, p_va + p_fsz, p_msz - p_fsz, 0u32))
+            vm.write_u64(bseg + 0x10u32, 0u64)
             nsegs = nsegs + 1u32
         }
     }
@@ -98,10 +91,8 @@ priv fn spu_parse_elf_into_image(mut kernel: Lv2Kernel, mut vm: ps3_vm.GuestVm, 
     if kernel.spu_seg_bump >= SPU_SEG_SCRATCH_END {
         kernel.spu_seg_bump = SPU_SEG_SCRATCH_BASE
     }
-    vm.write_u32(img_ea + 0x00u32, SPU_IMAGE_TYPE_USER)
-    vm.write_u32(img_ea + 0x04u32, entry)
-    vm.write_u32(img_ea + 0x08u32, if nsegs > 0u32 { segs_ea } else { 0u32 })
-    vm.write_u32(img_ea + 0x0Cu32, nsegs)
+    let seg_addr = if nsegs > 0u32 { segs_ea } else { 0u32 }
+    vm.write_u128(img_ea, ps3_core.U128.from_u32s(SPU_IMAGE_TYPE_USER, entry, seg_addr, nsegs))
     ps3_core.CELL_OK
 }
 
@@ -863,14 +854,15 @@ priv fn find_prx_module(kernel: Lv2Kernel, id: u32) -> Option<u64> {
 priv fn extract_basename(path: str) -> str {
     let raw: [u8] = path
     let start: u64 = 0u64
-    for i in 0u64..raw.len() {
+    let n = raw.len()
+    for i in 0u64..n {
         if raw[i] == 0x2Fu8 || raw[i] == 0x5Cu8 {
             start = i + 1u64
         }
     }
     let out = std.bytes.Bytes.new()
-    for i in start..raw.len() {
-        out.push_byte(raw[i])
+    if start < n {
+        out.push_bytes(raw[start..n])
     }
     (try out.to_str()).ok() ?? path
 }
@@ -1084,8 +1076,8 @@ pub fn sys_prx_get_module_info(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
     let raw: [u8] = name
     let n = if raw.len() < 29u64 { raw.len() } else { 29u64 }
     vm.memset(out_ea + 4u32, 0u8, 30u64)
-    for i in 0u64..n {
-        vm.write_u8(out_ea + 4u32 + i.to_u32(), raw[i])
+    if n > 0u64 {
+        vm.write_bytes(out_ea + 4u32, raw[0u64..n])
     }
     vm.write_u8(out_ea + 34u32, kernel.prx_modules[idx].version_major)
     vm.write_u8(out_ea + 35u32, kernel.prx_modules[idx].version_minor)
@@ -1217,10 +1209,8 @@ priv fn str_slice(s: str, from: u64, to: u64) -> str {
     let sb: [u8] = s
     let end = if to > sb.len() { sb.len() } else { to }
     let out = std.bytes.Bytes.new()
-    let i = from
-    while i < end {
-        out.push_byte(sb[i])
-        i = i + 1u64
+    if from < end {
+        out.push_bytes(sb[from..end])
     }
     (try out.to_str()).ok() ?? ""
 }
@@ -1230,18 +1220,41 @@ priv fn str_slice(s: str, from: u64, to: u64) -> str {
 priv fn str_find_sub(s: str, needle: str) -> Option<u64> {
     let sb: [u8] = s
     let nb: [u8] = needle
-    if nb.len() == 0u64 { return .Some(0u64) }
-    if nb.len() > sb.len() { return .None }
-    let limit = sb.len() - nb.len() + 1u64
-    for i in 0u64..limit {
-        let ok = for j in 0u64..nb.len() {
-            if sb[i + j] != nb[j] {
-                break false
+    let nlen = nb.len()
+    if nlen == 0u64 { return .Some(0u64) }
+    let slen = sb.len()
+    if nlen > slen { return .None }
+    let limit = slen - nlen + 1u64
+    let first = nb[0]
+    let first_vec = std.simd.u8x32.splat(first)
+    let i: u64 = 0u64
+    while i + 32u64 <= limit {
+        let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(sb, i) == first_vec)
+        let m = mask
+        while m != 0u32 {
+            let pos = i + std.u32.trailing_zeros(m).to_u64()
+            let ok = true
+            let j: u64 = 1u64
+            while j < nlen {
+                if sb[pos + j] != nb[j] { ok = false; break }
+                j += 1u64
             }
-        } else {
-            true
+            if ok { return .Some(pos) }
+            m = m & (m - 1u32)
         }
-        if ok { return .Some(i) }
+        i += 32u64
+    }
+    while i < limit {
+        if sb[i] == first {
+            let ok = true
+            let j: u64 = 1u64
+            while j < nlen {
+                if sb[i + j] != nb[j] { ok = false; break }
+                j += 1u64
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1u64
     }
     .None
 }
@@ -1480,8 +1493,8 @@ pub fn sys_fs_write(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mu
         kernel.fs_fds[slot].pos
     }
     let chunk = vm.read_bytes(buf_ea, size)
-    while kernel.vfs_files[vidx].data.len() < pos {
-        kernel.vfs_files[vidx].data.push(0u8)
+    if kernel.vfs_files[vidx].data.len() < pos {
+        kernel.vfs_files[vidx].data.resize_u8(pos, 0u8)
     }
     let cur_len = kernel.vfs_files[vidx].data.len()
     let overwrite = if pos < cur_len {
@@ -1679,8 +1692,8 @@ pub fn sys_fs_readdir(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, 
     if dirent_ea != 0u32 {
         vm.write_u8(dirent_ea + 0u32, if is_dir { CELL_FS_TYPE_DIRECTORY } else { CELL_FS_TYPE_REGULAR })
         vm.write_u8(dirent_ea + 1u32, namlen.to_u8())
-        for i in 0u64..namlen {
-            vm.write_u8(dirent_ea + 2u32 + i.to_u32(), raw[i])
+        if namlen > 0u64 {
+            vm.write_bytes(dirent_ea + 2u32, raw[0u64..namlen])
         }
         vm.write_u8(dirent_ea + 2u32 + namlen.to_u32(), 0u8)
     }

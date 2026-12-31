@@ -323,11 +323,14 @@ pub fn spurs_pm_build_context(
     dma_tag_id: u32,
 ) -> u64 {
     // Copy CellSpursTaskset header (0x80 bytes) into LS 0x2700
-    let o: u32 = 0u32
-    while o < 0x80u32 {
-        spu.ls_write128(STC_BASE + o, vm.read_u128(taskset_ea + o))
-        o = o + 16u32
-    }
+    spu.ls_write128(STC_BASE + 0x00u32, vm.read_u128(taskset_ea + 0x00u32))
+    spu.ls_write128(STC_BASE + 0x10u32, vm.read_u128(taskset_ea + 0x10u32))
+    spu.ls_write128(STC_BASE + 0x20u32, vm.read_u128(taskset_ea + 0x20u32))
+    spu.ls_write128(STC_BASE + 0x30u32, vm.read_u128(taskset_ea + 0x30u32))
+    spu.ls_write128(STC_BASE + 0x40u32, vm.read_u128(taskset_ea + 0x40u32))
+    spu.ls_write128(STC_BASE + 0x50u32, vm.read_u128(taskset_ea + 0x50u32))
+    spu.ls_write128(STC_BASE + 0x60u32, vm.read_u128(taskset_ea + 0x60u32))
+    spu.ls_write128(STC_BASE + 0x70u32, vm.read_u128(taskset_ea + 0x70u32))
 
     ls_write_be64(mut spu, STC_TASKSET_PTR, taskset_ea.to_u64())
     spu.ls_write_u32(STC_SPU_NUM, spu_num)
@@ -352,11 +355,9 @@ pub fn spurs_pm_build_context(
 
     // Copy selected task's TaskInfo (48 bytes) into LS 0x2780
     let ti = spurs_taskset_taskinfo_ea(taskset_ea, task_id)
-    let t: u32 = 0u32
-    while t < TI_SIZE {
-        spu.ls_write128(STC_TEMP_TASKINFO + t, vm.read_u128(ti + t))
-        t = t + 16u32
-    }
+    spu.ls_write128(STC_TEMP_TASKINFO + 0x00u32, vm.read_u128(ti + 0x00u32))
+    spu.ls_write128(STC_TEMP_TASKINFO + 0x10u32, vm.read_u128(ti + 0x10u32))
+    spu.ls_write128(STC_TEMP_TASKINFO + 0x20u32, vm.read_u128(ti + 0x20u32))
 
     // Full-coverage LS pattern (each emulated task owns a dedicated 256 KB LS)
     spu.ls_write_u32(STC_TEMP_TASKINFO + TI_LS_PATTERN + 0x0u32, 0xFFFFFFFFu32)
@@ -371,6 +372,37 @@ pub fn spurs_pm_build_context(
 // Task LS Pattern & Context Save/Restore in Guest RAM
 // ----------------------------------------------------------------------------
 @overflow(wrap)
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ls_word_range_mask(a: u32, h: u32) -> u64 {
+    let count = (h - a + 1u32).to_u64()
+    let full = if count >= 64u64 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << count) - 1u64 }
+    full << (63u32 - (h & 63u32)).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ls_block_range_mask(first: u32, last: u32) -> (u64, u64) {
+    if first > last || first >= 128u32 {
+        return (0u64, 0u64)
+    }
+    let l = if last > 127u32 { 127u32 } else { last }
+    let w0: u64 = 0u64
+    let w1: u64 = 0u64
+    if first < 64u32 {
+        let h0 = if l < 63u32 { l } else { 63u32 }
+        w0 = ls_word_range_mask(first, h0)
+        if l >= 64u32 {
+            w1 = ls_word_range_mask(64u32, l)
+        }
+    } else {
+        w1 = ls_word_range_mask(first, l)
+    }
+    (w0, w1)
+}
+
 pub fn task_get_read_only_area_pattern(
     mut vm: ps3_vm.GuestVm,
     pattern_ea: u32,
@@ -403,16 +435,9 @@ pub fn task_get_read_only_area_pattern(
                 if p_vaddr.to_u64() + p_memsz.to_u64() > ps3_cpu_state.SPU_LS_SIZE { continue }
                 let first = p_vaddr / SPURS_LS_BLOCK
                 let last = (p_vaddr + p_memsz - 1u32) / SPURS_LS_BLOCK
-                for b in first..=last {
-                    if b >= 128u32 { break }
-                    let shift = 63u64 - (b & 63u32).to_u64()
-                    let mask = 1u64 << shift
-                    if b < 64u32 {
-                        w0 = w0 | mask
-                    } else {
-                        w1 = w1 | mask
-                    }
-                }
+                let (m0, m1) = ls_block_range_mask(first, last)
+                w0 = w0 | m0
+                w1 = w1 | m1
             }
         }
     }
@@ -456,9 +481,15 @@ pub fn task_save_context(
 ) -> i32 {
     if context_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
     if (context_ea & 0x7Fu32) != 0u32 { return CELL_SPURS_TASK_ERROR_ALIGN }
-    // Save 128 SPU GPRs (2048 bytes header)
-    for r in 0u64..128u64 {
-        vm.write_u128(context_ea + r.to_u32() * 16u32, spu.gpr[r])
+    // Save 128 SPU GPRs (2048 bytes header), four vectors per iteration
+    let r: u64 = 0u64
+    while r < 128u64 {
+        let off = r.to_u32() * 16u32
+        vm.write_u128(context_ea + off, spu.gpr[r])
+        vm.write_u128(context_ea + off + 16u32, spu.gpr[r + 1u64])
+        vm.write_u128(context_ea + off + 32u32, spu.gpr[r + 2u64])
+        vm.write_u128(context_ea + off + 48u32, spu.gpr[r + 3u64])
+        r = r + 4u64
     }
     // Save only marked 2 KB LS blocks via MSB-first leading_zeros bit scan
     let cursor = context_ea + SPURS_CTX_HDR
@@ -487,8 +518,14 @@ pub fn task_restore_context(
 ) -> i32 {
     if context_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
     if (context_ea & 0x7Fu32) != 0u32 { return CELL_SPURS_TASK_ERROR_ALIGN }
-    for r in 0u64..128u64 {
-        spu.gpr[r] = vm.read_u128(context_ea + r.to_u32() * 16u32)
+    let r: u64 = 0u64
+    while r < 128u64 {
+        let off = r.to_u32() * 16u32
+        spu.gpr[r] = vm.read_u128(context_ea + off)
+        spu.gpr[r + 1u64] = vm.read_u128(context_ea + off + 16u32)
+        spu.gpr[r + 2u64] = vm.read_u128(context_ea + off + 32u32)
+        spu.gpr[r + 3u64] = vm.read_u128(context_ea + off + 48u32)
+        r = r + 4u64
     }
     let cursor = context_ea + SPURS_CTX_HDR
     for w in 0u32..4u32 {
@@ -499,6 +536,13 @@ pub fn task_restore_context(
             let blk = (w << 5u32) | b
             let dst_base = blk * SPURS_LS_BLOCK
             let o: u32 = 0u32
+            while o + 64u32 <= SPURS_LS_BLOCK {
+                spu.ls_write128(dst_base + o, vm.read_u128(cursor + o))
+                spu.ls_write128(dst_base + o + 16u32, vm.read_u128(cursor + o + 16u32))
+                spu.ls_write128(dst_base + o + 32u32, vm.read_u128(cursor + o + 32u32))
+                spu.ls_write128(dst_base + o + 48u32, vm.read_u128(cursor + o + 48u32))
+                o = o + 64u32
+            }
             while o < SPURS_LS_BLOCK {
                 spu.ls_write128(dst_base + o, vm.read_u128(cursor + o))
                 o = o + 16u32
@@ -757,14 +801,18 @@ pub fn SpursTasksetManager.create_task(
     let arg: [u32; 4] = [0u32; 4]
     let pat: [u32; 4] = [0u32; 4]
     if argument_ea != 0u32 {
-        for i in 0u64..4u64 {
-            arg[i] = vm.read_u32(argument_ea + i.to_u32() * 4u32)
-        }
+        let av = vm.read_u128(argument_ea)
+        arg[0] = av.w0
+        arg[1] = av.w1
+        arg[2] = av.w2
+        arg[3] = av.w3
     }
     if ls_pattern_ea != 0u32 {
-        for i in 0u64..4u64 {
-            pat[i] = vm.read_u32(ls_pattern_ea + i.to_u32() * 4u32)
-        }
+        let pv = vm.read_u128(ls_pattern_ea)
+        pat[0] = pv.w0
+        pat[1] = pv.w1
+        pat[2] = pv.w2
+        pat[3] = pv.w3
     }
 
     spurs_taskset_add_task(mut vm, taskset_ea, tid, elf_ea, context_ea.to_u64(), arg, pat)

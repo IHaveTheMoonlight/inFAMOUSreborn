@@ -16,7 +16,8 @@ pub fn Lv2Kernel.timebase_now(kernel: Lv2Kernel) -> u64 {
 pub fn Lv2Kernel.advance_time_us(mut kernel: Lv2Kernel, delta_us: u64) {
     kernel.now_usec = kernel.now_usec + delta_us
     let now = kernel.now_usec
-    for i in 0u64..kernel.timers.len() {
+    let n_timers = kernel.timers.len()
+    for i in 0u64..n_timers {
         let t = kernel.timers[i]
         if !t.active || !t.running { continue }
         let period = t.period_usec

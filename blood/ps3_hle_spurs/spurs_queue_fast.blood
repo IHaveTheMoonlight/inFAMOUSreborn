@@ -254,14 +254,17 @@ pub fn native_spurs_parse_job_header(
     let size_stack = ((hdr_mid >> 16u64) & 0xFFFFu64).to_u32()
     let size_scratch = (hdr_mid & 0xFFFFu64).to_u32()
 
-    out_hdr[SPURS_JOB_HDR_EA_BINARY.to_u64()] = ea_binary
-    out_hdr[SPURS_JOB_HDR_SIZE_BINARY.to_u64()] = size_binary
-    out_hdr[SPURS_JOB_HDR_SIZE_DMA_LIST.to_u64()] = size_dma_list
-    out_hdr[SPURS_JOB_HDR_EA_HIGH_INPUT.to_u64()] = ea_high_input
-    out_hdr[SPURS_JOB_HDR_USE_INOUT.to_u64()] = use_inout
-    out_hdr[SPURS_JOB_HDR_SIZE_IN_OR_INOUT.to_u64()] = size_in_or_inout
-    out_hdr[SPURS_JOB_HDR_SIZE_OUT.to_u64()] = size_out
-    out_hdr[SPURS_JOB_HDR_SIZE_STACK.to_u64()] = size_stack
+    let first8 = std.simd.u32x8.from_array([
+        ea_binary,
+        size_binary,
+        size_dma_list,
+        ea_high_input,
+        use_inout,
+        size_in_or_inout,
+        size_out,
+        size_stack,
+    ])
+    std.simd.u32x8.store_slice(first8, mut out_hdr, 0u64)
     out_hdr[SPURS_JOB_HDR_SIZE_SCRATCH.to_u64()] = size_scratch
     out_hdr[SPURS_JOB_HDR_SIZE_CACHE_DMA.to_u64()] = size_cache_dma
 

@@ -425,8 +425,13 @@ pub fn FwSpuRegistry.dispatch(
     spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x0Cu32, req.work_area_ea)
     if req.job_ea != 0u32 && req.size_desc > 0u32 {
         let copy_len = if req.size_desc <= JOB256_SIZE { req.size_desc } else { JOB256_SIZE }
+        let vec_bytes = copy_len & 0xFFFFFFF0u32
         let word_bytes = copy_len & 0xFFFFFFFCu32
         let o: u32 = 0u32
+        while o < vec_bytes {
+            spu.ls_write128(FW_SPU_JOB_DESC_LS_ADDR + o, vm.read_u128(req.job_ea + o))
+            o = o + 16u32
+        }
         while o < word_bytes {
             spu.ls_write_u32(FW_SPU_JOB_DESC_LS_ADDR + o, vm.read_u32(req.job_ea + o))
             o = o + 4u32

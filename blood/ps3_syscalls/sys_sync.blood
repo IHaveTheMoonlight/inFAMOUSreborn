@@ -52,11 +52,10 @@ priv fn insert_mutex_waiter(mut kernel: Lv2Kernel, idx: u64, protocol: u32, tid:
     kernel.mutexes[idx].waiters.push(tid)
     let j = kernel.mutexes[idx].waiters.len() - 1u64
     while j > insert_at {
-        let tmp = kernel.mutexes[idx].waiters[j - 1u64]
-        kernel.mutexes[idx].waiters[j - 1u64] = kernel.mutexes[idx].waiters[j]
-        kernel.mutexes[idx].waiters[j] = tmp
+        kernel.mutexes[idx].waiters[j] = kernel.mutexes[idx].waiters[j - 1u64]
         j = j - 1u64
     }
+    kernel.mutexes[idx].waiters[insert_at] = tid
 }
 
 @inline(always)
@@ -382,11 +381,10 @@ pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) 
         kernel.conds[cidx].waiters.push(w)
         let j = kernel.conds[cidx].waiters.len() - 1u64
         while j > insert_at {
-            let tmp = kernel.conds[cidx].waiters[j - 1u64]
-            kernel.conds[cidx].waiters[j - 1u64] = kernel.conds[cidx].waiters[j]
-            kernel.conds[cidx].waiters[j] = tmp
+            kernel.conds[cidx].waiters[j] = kernel.conds[cidx].waiters[j - 1u64]
             j = j - 1u64
         }
+        kernel.conds[cidx].waiters[insert_at] = w
     }
     ps3_core.CELL_OK
 }

@@ -396,10 +396,7 @@ pub fn Lv2Kernel.new() -> Lv2Kernel {
         })
     }
 
-    let sfo = Vec.with_capacity<u8>(256u64)
-    for _i in 0u64..256u64 {
-        sfo.push(0u8)
-    }
+    let sfo = std.Vec.zeroed_u8(256u64)
 
     Lv2Kernel {
         pid: 1u32,

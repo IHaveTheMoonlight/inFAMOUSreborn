@@ -35,6 +35,7 @@ typedef struct {
     int  in_use;
     u32  channels;
     u32  sampleRate;
+    u32  frameBytes;
 } Atrac3pSlot;
 
 static Atrac3pSlot s_slots[ATRAC3P_MAX_HANDLES];
@@ -84,7 +85,7 @@ static inline void atrac3p_write_pcm_info(u32 ea, const Atrac3pSlot* s)
 {
     const u32 ch = s->channels;
     const u32 sr = s->sampleRate;
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, 16u, NULL))) {
         const u32 words[4] = { ch, sr, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
         atrac3p_write_pcm_info_slow(ea, words);
@@ -131,7 +132,7 @@ static PPU_MEM_NOINLINE void atrac3p_zero_guest_slow(u32 ea, u32 n)
  * per-word stores otherwise. */
 static inline void atrac3p_zero_guest(u32 ea, u32 n)
 {
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, n, NULL))) {
         atrac3p_zero_guest_slow(ea, n);
         return;
@@ -159,6 +160,8 @@ s32 cellAdecAtrac3pOpen(const CellAdecAtrac3pConfig* config, CellAdecAtrac3pHand
         s_slots[slot].channels   = CELL_ADEC_ATRAC3P_CHANNELS_STEREO;
         s_slots[slot].sampleRate = CELL_ADEC_ATRAC3P_SRATE_48000;
     }
+    s_slots[slot].frameBytes = CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME *
+                               s_slots[slot].channels * 2u;
 
     vm_write32((u32)(uintptr_t)handle, (CellAdecAtrac3pHandle)slot);
     return CELL_OK;
@@ -185,7 +188,7 @@ s32 cellAdecAtrac3pDecode(CellAdecAtrac3pHandle handle, const void* au, u32 auSi
     if (!pcmOut) return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
 
     Atrac3pSlot* s = &s_slots[handle];
-    u32 frameBytes = CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME * s->channels * 2; /* 16-bit PCM */
+    const u32 frameBytes = s->frameBytes;
 
     if (pcmBufSize < frameBytes)
         return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;

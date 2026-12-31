@@ -196,17 +196,17 @@ static int decode_frame(AtracSlot* s, s32 k)
         s->next_frame = k > 0 ? k - 1 : 0;
     }
     const u32 block_align = s->t.block_align;
-    const u32 data_off = s->t.data_off;
-    const u8* file = s->file;
+    const u8* frame = s->file + s->t.data_off +
+                      (u32)s->next_frame * block_align;
     while (s->next_frame <= k) {
-        const u32 at = data_off + (u32)s->next_frame * block_align;
         int n = 0;
-        if (at3p_decode(s->dec, s->pcm[0], s->pcm[1], &n, file + at,
+        if (at3p_decode(s->dec, s->pcm[0], s->pcm[1], &n, frame,
                         (int)block_align) < 0 || n != AT3P_SAMPLES) {
             /* A bad frame decodes as silence rather than ending the track. */
             memset(s->pcm, 0, sizeof(s->pcm));
         }
         s->next_frame++;
+        if (s->next_frame <= k) frame += block_align;
     }
     s->pcm_frame = k;
     return 0;
@@ -294,8 +294,8 @@ static inline __m128i atrac_bswap32x4_sse2(__m128i v)
 #endif
 
 /* Pack host float PCM as interleaved big-endian float words (same byte order
- * ps3_bswap32 + memcpy produces). The vector loops are unrolled to fill full
- * 64-byte output lines per iteration; the scalar tail is exact. */
+ * ps3_bswap32 + memcpy produces). The vector loops are unrolled to fill
+ * 128-byte / 64-byte output lines per iteration; the scalar tail is exact. */
 static void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, const float* p1, s32 n)
 {
     s32 i = 0;
@@ -303,6 +303,31 @@ static void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, const float* p1, 
     const __m256i shuf = _mm256_setr_epi8(
         3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12,
         3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12);
+    const __m128i shuf128 = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12);
+    for (; i + 16 <= n; i += 16) {
+        const __m256i l0 = _mm256_shuffle_epi8(
+            _mm256_castps_si256(_mm256_loadu_ps(p0 + i)), shuf);
+        const __m256i r0 = _mm256_shuffle_epi8(
+            _mm256_castps_si256(_mm256_loadu_ps(p1 + i)), shuf);
+        const __m256i l1 = _mm256_shuffle_epi8(
+            _mm256_castps_si256(_mm256_loadu_ps(p0 + i + 8)), shuf);
+        const __m256i r1 = _mm256_shuffle_epi8(
+            _mm256_castps_si256(_mm256_loadu_ps(p1 + i + 8)), shuf);
+        const __m256i lo0 = _mm256_unpacklo_epi32(l0, r0);
+        const __m256i hi0 = _mm256_unpackhi_epi32(l0, r0);
+        const __m256i lo1 = _mm256_unpacklo_epi32(l1, r1);
+        const __m256i hi1 = _mm256_unpackhi_epi32(l1, r1);
+        u8* d = dst + (size_t)i * 8u;
+        _mm256_storeu_si256((__m256i*)(void*)d,
+                            _mm256_permute2x128_si256(lo0, hi0, 0x20));
+        _mm256_storeu_si256((__m256i*)(void*)(d + 32),
+                            _mm256_permute2x128_si256(lo0, hi0, 0x31));
+        _mm256_storeu_si256((__m256i*)(void*)(d + 64),
+                            _mm256_permute2x128_si256(lo1, hi1, 0x20));
+        _mm256_storeu_si256((__m256i*)(void*)(d + 96),
+                            _mm256_permute2x128_si256(lo1, hi1, 0x31));
+    }
     for (; i + 8 <= n; i += 8) {
         const __m256i l = _mm256_shuffle_epi8(
             _mm256_castps_si256(_mm256_loadu_ps(p0 + i)), shuf);
@@ -315,9 +340,46 @@ static void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, const float* p1, 
         _mm256_storeu_si256((__m256i*)(void*)(dst + (size_t)i * 8u + 32u),
                             _mm256_permute2x128_si256(lo, hi, 0x31));
     }
+    for (; i + 4 <= n; i += 4) {
+        const __m128i l = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i)), shuf128);
+        const __m128i r = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i)), shuf128);
+        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 8u),
+                         _mm_unpacklo_epi32(l, r));
+        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 8u + 16u),
+                         _mm_unpackhi_epi32(l, r));
+    }
 #elif defined(ATRAC_SIMD_SSSE3)
     const __m128i shuf = _mm_setr_epi8(
         3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12);
+    for (; i + 16 <= n; i += 16) {
+        const __m128i l0 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i)), shuf);
+        const __m128i r0 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i)), shuf);
+        const __m128i l1 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 4)), shuf);
+        const __m128i r1 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i + 4)), shuf);
+        const __m128i l2 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 8)), shuf);
+        const __m128i r2 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i + 8)), shuf);
+        const __m128i l3 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 12)), shuf);
+        const __m128i r3 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i + 12)), shuf);
+        u8* d = dst + (size_t)i * 8u;
+        _mm_storeu_si128((__m128i*)(void*)d,         _mm_unpacklo_epi32(l0, r0));
+        _mm_storeu_si128((__m128i*)(void*)(d + 16),  _mm_unpackhi_epi32(l0, r0));
+        _mm_storeu_si128((__m128i*)(void*)(d + 32),  _mm_unpacklo_epi32(l1, r1));
+        _mm_storeu_si128((__m128i*)(void*)(d + 48),  _mm_unpackhi_epi32(l1, r1));
+        _mm_storeu_si128((__m128i*)(void*)(d + 64),  _mm_unpacklo_epi32(l2, r2));
+        _mm_storeu_si128((__m128i*)(void*)(d + 80),  _mm_unpackhi_epi32(l2, r2));
+        _mm_storeu_si128((__m128i*)(void*)(d + 96),  _mm_unpacklo_epi32(l3, r3));
+        _mm_storeu_si128((__m128i*)(void*)(d + 112), _mm_unpackhi_epi32(l3, r3));
+    }
     for (; i + 8 <= n; i += 8) {
         const __m128i l0 = _mm_shuffle_epi8(
             _mm_castps_si128(_mm_loadu_ps(p0 + i)), shuf);
@@ -344,6 +406,21 @@ static void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, const float* p1, 
                          _mm_unpackhi_epi32(l, r));
     }
 #elif defined(ATRAC_SIMD_SSE2)
+    for (; i + 8 <= n; i += 8) {
+        const __m128i l0 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i)));
+        const __m128i r0 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i)));
+        const __m128i l1 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 4)));
+        const __m128i r1 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p1 + i + 4)));
+        u8* d = dst + (size_t)i * 8u;
+        _mm_storeu_si128((__m128i*)(void*)d,        _mm_unpacklo_epi32(l0, r0));
+        _mm_storeu_si128((__m128i*)(void*)(d + 16), _mm_unpackhi_epi32(l0, r0));
+        _mm_storeu_si128((__m128i*)(void*)(d + 32), _mm_unpacklo_epi32(l1, r1));
+        _mm_storeu_si128((__m128i*)(void*)(d + 48), _mm_unpackhi_epi32(l1, r1));
+    }
     for (; i + 4 <= n; i += 4) {
         const __m128i l = atrac_bswap32x4_sse2(
             _mm_castps_si128(_mm_loadu_ps(p0 + i)));
@@ -355,6 +432,33 @@ static void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, const float* p1, 
                          _mm_unpackhi_epi32(l, r));
     }
 #elif defined(ATRAC_SIMD_NEON)
+    for (; i + 16 <= n; i += 16) {
+        const uint32x4_t l0 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p0 + i))));
+        const uint32x4_t r0 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p1 + i))));
+        const uint32x4_t l1 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p0 + i + 4))));
+        const uint32x4_t r1 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p1 + i + 4))));
+        const uint32x4_t l2 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p0 + i + 8))));
+        const uint32x4_t r2 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p1 + i + 8))));
+        const uint32x4_t l3 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p0 + i + 12))));
+        const uint32x4_t r3 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p1 + i + 12))));
+        uint32_t* d = (uint32_t*)(void*)(dst + (size_t)i * 8u);
+        vst1q_u32(d,      vzip1q_u32(l0, r0));
+        vst1q_u32(d + 4,  vzip2q_u32(l0, r0));
+        vst1q_u32(d + 8,  vzip1q_u32(l1, r1));
+        vst1q_u32(d + 12, vzip2q_u32(l1, r1));
+        vst1q_u32(d + 16, vzip1q_u32(l2, r2));
+        vst1q_u32(d + 20, vzip2q_u32(l2, r2));
+        vst1q_u32(d + 24, vzip1q_u32(l3, r3));
+        vst1q_u32(d + 28, vzip2q_u32(l3, r3));
+    }
     for (; i + 8 <= n; i += 8) {
         const uint32x4_t l0 = vreinterpretq_u32_u8(vrev32q_u8(
             vreinterpretq_u8_f32(vld1q_f32(p0 + i))));
@@ -395,6 +499,23 @@ static void atrac_pack_pcm_mono_be(u8* dst, const float* p0, s32 n)
     const __m256i shuf = _mm256_setr_epi8(
         3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12,
         3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12);
+    const __m128i shuf128 = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12);
+    for (; i + 32 <= n; i += 32) {
+        const __m256i v0 = _mm256_shuffle_epi8(
+            _mm256_castps_si256(_mm256_loadu_ps(p0 + i)), shuf);
+        const __m256i v1 = _mm256_shuffle_epi8(
+            _mm256_castps_si256(_mm256_loadu_ps(p0 + i + 8)), shuf);
+        const __m256i v2 = _mm256_shuffle_epi8(
+            _mm256_castps_si256(_mm256_loadu_ps(p0 + i + 16)), shuf);
+        const __m256i v3 = _mm256_shuffle_epi8(
+            _mm256_castps_si256(_mm256_loadu_ps(p0 + i + 24)), shuf);
+        u8* d = dst + (size_t)i * 4u;
+        _mm256_storeu_si256((__m256i*)(void*)d,         v0);
+        _mm256_storeu_si256((__m256i*)(void*)(d + 32),  v1);
+        _mm256_storeu_si256((__m256i*)(void*)(d + 64),  v2);
+        _mm256_storeu_si256((__m256i*)(void*)(d + 96),  v3);
+    }
     for (; i + 16 <= n; i += 16) {
         const __m256i v0 = _mm256_shuffle_epi8(
             _mm256_castps_si256(_mm256_loadu_ps(p0 + i)), shuf);
@@ -409,9 +530,29 @@ static void atrac_pack_pcm_mono_be(u8* dst, const float* p0, s32 n)
             _mm256_castps_si256(_mm256_loadu_ps(p0 + i)), shuf);
         _mm256_storeu_si256((__m256i*)(void*)(dst + (size_t)i * 4u), v);
     }
+    for (; i + 4 <= n; i += 4) {
+        const __m128i v = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i)), shuf128);
+        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u), v);
+    }
 #elif defined(ATRAC_SIMD_SSSE3)
     const __m128i shuf = _mm_setr_epi8(
         3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12);
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v0 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i)), shuf);
+        const __m128i v1 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 4)), shuf);
+        const __m128i v2 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 8)), shuf);
+        const __m128i v3 = _mm_shuffle_epi8(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 12)), shuf);
+        u8* d = dst + (size_t)i * 4u;
+        _mm_storeu_si128((__m128i*)(void*)d,        v0);
+        _mm_storeu_si128((__m128i*)(void*)(d + 16), v1);
+        _mm_storeu_si128((__m128i*)(void*)(d + 32), v2);
+        _mm_storeu_si128((__m128i*)(void*)(d + 48), v3);
+    }
     for (; i + 8 <= n; i += 8) {
         const __m128i v0 = _mm_shuffle_epi8(
             _mm_castps_si128(_mm_loadu_ps(p0 + i)), shuf);
@@ -427,12 +568,51 @@ static void atrac_pack_pcm_mono_be(u8* dst, const float* p0, s32 n)
         _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u), v);
     }
 #elif defined(ATRAC_SIMD_SSE2)
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v0 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i)));
+        const __m128i v1 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 4)));
+        const __m128i v2 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 8)));
+        const __m128i v3 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 12)));
+        u8* d = dst + (size_t)i * 4u;
+        _mm_storeu_si128((__m128i*)(void*)d,        v0);
+        _mm_storeu_si128((__m128i*)(void*)(d + 16), v1);
+        _mm_storeu_si128((__m128i*)(void*)(d + 32), v2);
+        _mm_storeu_si128((__m128i*)(void*)(d + 48), v3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m128i v0 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i)));
+        const __m128i v1 = atrac_bswap32x4_sse2(
+            _mm_castps_si128(_mm_loadu_ps(p0 + i + 4)));
+        u8* d = dst + (size_t)i * 4u;
+        _mm_storeu_si128((__m128i*)(void*)d,        v0);
+        _mm_storeu_si128((__m128i*)(void*)(d + 16), v1);
+    }
     for (; i + 4 <= n; i += 4) {
         const __m128i v = atrac_bswap32x4_sse2(
             _mm_castps_si128(_mm_loadu_ps(p0 + i)));
         _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u), v);
     }
 #elif defined(ATRAC_SIMD_NEON)
+    for (; i + 16 <= n; i += 16) {
+        const uint32x4_t v0 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p0 + i))));
+        const uint32x4_t v1 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p0 + i + 4))));
+        const uint32x4_t v2 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p0 + i + 8))));
+        const uint32x4_t v3 = vreinterpretq_u32_u8(vrev32q_u8(
+            vreinterpretq_u8_f32(vld1q_f32(p0 + i + 12))));
+        uint32_t* d = (uint32_t*)(void*)(dst + (size_t)i * 4u);
+        vst1q_u32(d,      v0);
+        vst1q_u32(d + 4,  v1);
+        vst1q_u32(d + 8,  v2);
+        vst1q_u32(d + 12, v3);
+    }
     for (; i + 8 <= n; i += 8) {
         const uint32x4_t v0 = vreinterpretq_u32_u8(vrev32q_u8(
             vreinterpretq_u8_f32(vld1q_f32(p0 + i))));
@@ -460,6 +640,16 @@ static void atrac_pack_pcm_mono_be(u8* dst, const float* p0, s32 n)
 static PPU_MEM_NOINLINE void atrac_write_pcm_slow(const AtracSlot* s, u32 out,
                                                   s32 at, s32 n, u32 ch)
 {
+    if (ch == 2) {
+        for (s32 i = 0; i < n; i++) {
+            u32 b0, b1;
+            memcpy(&b0, &s->pcm[0][at + i], 4);
+            memcpy(&b1, &s->pcm[1][at + i], 4);
+            vm_write32(out + (u32)i * 8u, b0);
+            vm_write32(out + (u32)i * 8u + 4u, b1);
+        }
+        return;
+    }
     for (s32 i = 0; i < n; i++)
         for (u32 c = 0; c < ch; c++) {
             u32 bits;
@@ -495,7 +685,7 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
     decode_frame(s, k);
     const u32 ch = s->t.channels;
     const u32 total_bytes = (u32)n * ch * 4u;
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(pfOutAddr, total_bytes, NULL))) {
         atrac_write_pcm_slow(s, pfOutAddr, at, n, ch);
     } else if (ch == 2) {

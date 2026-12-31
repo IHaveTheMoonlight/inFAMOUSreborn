@@ -34,6 +34,7 @@ static SailPlayer s_players[CELL_SAIL_PLAYER_MAX];
 static struct { u32 self_ea, allocator_ea, callback_ea, arg_ea; int in_use; int state; }
     s_sail_players[CELL_SAIL_PLAYER_MAX];
 static u32 s_sail_in_use_mask = 0;
+static int s_sail_player_hint = -1;
 
 static inline int sail_ctz32(u32 v)
 {
@@ -97,7 +98,7 @@ static PPU_MEM_NOINLINE void sail_write_guest_str_slow(u32 ea, const char* src,
 
 static inline void sail_write_guest_str(u32 ea, const char* src, u32 maxLen)
 {
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, maxLen, NULL))) {
         sail_write_guest_str_slow(ea, src, maxLen);
         return;
@@ -229,12 +230,18 @@ static PPU_MEM_NOINLINE void sail_log_mem_allocator_init(u32 alloc_ea, u32 funcs
  * One lookup, used by all of them, so the disagreement cannot come back. */
 static inline int sail_player_slot(u32 self_ea)
 {
+    const int hint = s_sail_player_hint;
+    if (hint >= 0 && (s_sail_in_use_mask & (1u << hint)) &&
+        s_sail_players[hint].self_ea == self_ea)
+        return hint;
     u32 mask = s_sail_in_use_mask;
     while (mask) {
         const int i = sail_ctz32(mask);
         mask &= mask - 1u;
-        if (s_sail_players[i].self_ea == self_ea)
+        if (s_sail_players[i].self_ea == self_ea) {
+            s_sail_player_hint = i;
             return i;
+        }
     }
     return -1;
 }
@@ -295,6 +302,7 @@ s32 cellSailPlayerDestroy(CellSailPlayerHandle handle)
     s_sail_players[_sp].in_use = 0;
     s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_CLOSED;
     s_sail_in_use_mask &= ~(1u << _sp);
+    if (s_sail_player_hint == _sp) s_sail_player_hint = -1;
     return CELL_OK;
 }
 
@@ -657,7 +665,7 @@ static PPU_MEM_NOINLINE void sail_zero_guest_slow(u32 ea, u32 n)
 
 static inline void sail_zero_guest(u32 ea, u32 n)
 {
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, n, NULL))) {
         sail_zero_guest_slow(ea, n);
         return;
@@ -694,6 +702,7 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
         s_sail_players[i].callback_ea  = pCallback;
         s_sail_players[i].arg_ea       = pUserParam;
         s_sail_in_use_mask |= (1u << i);
+        s_sail_player_hint = i;
     }
     return CELL_OK;
 }
@@ -759,24 +768,34 @@ s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
     sail_log_mem_allocator_init(alloc_ea, funcs_ea);
     if (!alloc_ea) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     if (funcs_ea) {
-        u8 raw8[8];
-        memcpy(raw8, vm_ptr8(funcs_ea), 8u);
-        if (PPU_MEM_UNLIKELY(g_ww_hi && alloc_ea < g_ww_hi && (u64)alloc_ea + 8u > g_ww_lo)) {
-            u32 p0, p1;
-            memcpy(&p0, raw8 + 0, 4); memcpy(&p1, raw8 + 4, 4);
-            PS3_WW_CHECK(alloc_ea + 0, ps3_bswap32(p0), 4);
-            PS3_WW_CHECK(alloc_ea + 4, ps3_bswap32(p1), 4);
-        }
-        u8* dst = vm_ptr8(alloc_ea);
-        uint32_t first_hit = 0;
-        if (PPU_MEM_UNLIKELY(vm_block_first_reserved(alloc_ea, 8u, &first_hit))) {
-            sail_copy8_reserved(alloc_ea, raw8, first_hit);
+        if (!PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u)) {
+            uint32_t first_hit = 0;
+            if (PPU_MEM_UNLIKELY(vm_block_first_reserved(alloc_ea, 8u, &first_hit))) {
+                u8 raw8[8];
+                memcpy(raw8, vm_ptr8(funcs_ea), 8u);
+                sail_copy8_reserved(alloc_ea, raw8, first_hit);
+            } else {
+                memcpy(vm_ptr8(alloc_ea), vm_ptr8(funcs_ea), 8u);
+            }
         } else {
-            memcpy(dst, raw8, 8u);
-        }
-        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
-            ppu_resv_break_store(alloc_ea + 0);
-            ppu_resv_break_store(alloc_ea + 4);
+            u8 raw8[8];
+            memcpy(raw8, vm_ptr8(funcs_ea), 8u);
+            if (g_ww_hi && alloc_ea < g_ww_hi && (u64)alloc_ea + 8u > g_ww_lo) {
+                u32 p0, p1;
+                memcpy(&p0, raw8 + 0, 4); memcpy(&p1, raw8 + 4, 4);
+                PS3_WW_CHECK(alloc_ea + 0, ps3_bswap32(p0), 4);
+                PS3_WW_CHECK(alloc_ea + 4, ps3_bswap32(p1), 4);
+            }
+            uint32_t first_hit = 0;
+            if (PPU_MEM_UNLIKELY(vm_block_first_reserved(alloc_ea, 8u, &first_hit))) {
+                sail_copy8_reserved(alloc_ea, raw8, first_hit);
+            } else {
+                memcpy(vm_ptr8(alloc_ea), raw8, 8u);
+            }
+            if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+                ppu_resv_break_store(alloc_ea + 0);
+                ppu_resv_break_store(alloc_ea + 4);
+            }
         }
     }
     return CELL_OK;

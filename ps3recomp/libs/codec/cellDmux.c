@@ -41,6 +41,7 @@ typedef struct {
 
 static DmuxSlot s_dmux[CELL_DMUX_MAX_HANDLES];
 static DmuxEsSlot s_es[CELL_DMUX_MAX_ES];
+static u32 s_dmux_used_mask;
 static u32 s_es_used_mask;
 
 static inline int dmux_ctz32(u32 v)
@@ -141,21 +142,23 @@ s32 cellDmuxOpen(const CellDmuxType* type, const CellDmuxResource* res,
     if (!type || !handle)
         return (s32)CELL_DMUX_ERROR_ARG;
 
-    for (int i = 0; i < CELL_DMUX_MAX_HANDLES; i++) {
-        if (!s_dmux[i].in_use) {
-            s_dmux[i].in_use = 1;
-            s_dmux[i].cbFunc = cbFunc;
-            s_dmux[i].cbArg = cbArg;
-            s_dmux[i].streamType = stream_type;
-            s_dmux[i].streamAddr = 0;
-            s_dmux[i].streamSize = 0;
-            s_dmux[i].userData = 0;
-            s_dmux[i].auSeqNo = 0;
-            s_dmux[i].esMask = 0;
-            vm_write32((u32)(uintptr_t)handle, (u32)i);
-            dmux_log_open_ok((u32)i);
-            return CELL_OK;
-        }
+    const u32 free_mask = ~s_dmux_used_mask &
+                          ((1u << CELL_DMUX_MAX_HANDLES) - 1u);
+    if (free_mask) {
+        const int i = dmux_ctz32(free_mask);
+        s_dmux[i].in_use = 1;
+        s_dmux_used_mask |= (1u << i);
+        s_dmux[i].cbFunc = cbFunc;
+        s_dmux[i].cbArg = cbArg;
+        s_dmux[i].streamType = stream_type;
+        s_dmux[i].streamAddr = 0;
+        s_dmux[i].streamSize = 0;
+        s_dmux[i].userData = 0;
+        s_dmux[i].auSeqNo = 0;
+        s_dmux[i].esMask = 0;
+        vm_write32((u32)(uintptr_t)handle, (u32)i);
+        dmux_log_open_ok((u32)i);
+        return CELL_OK;
     }
     return (s32)CELL_DMUX_ERROR_BUSY;
 }
@@ -167,8 +170,9 @@ s32 cellDmuxClose(CellDmuxHandle handle)
     if (handle >= CELL_DMUX_MAX_HANDLES || !s_dmux[handle].in_use)
         return (s32)CELL_DMUX_ERROR_ARG;
 
-    /* Close associated ES handles */
-    u32 mask = s_es_used_mask;
+    /* Close associated ES handles via this dmux's own bitmask. */
+    DmuxSlot* dmux = &s_dmux[handle];
+    u32 mask = dmux->esMask;
     while (mask) {
         const int i = dmux_ctz32(mask);
         mask &= mask - 1u;
@@ -178,8 +182,9 @@ s32 cellDmuxClose(CellDmuxHandle handle)
         }
     }
 
-    s_dmux[handle].esMask = 0;
-    s_dmux[handle].in_use = 0;
+    dmux->esMask = 0;
+    dmux->in_use = 0;
+    s_dmux_used_mask &= ~(1u << handle);
     return CELL_OK;
 }
 
@@ -276,12 +281,14 @@ s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
      * is sufficient for games that simply shuttle data through the
      * demux -> vdec/adec pipeline.
      */
-    for (u32 i = 0; i < (u32)CELL_DMUX_MAX_ES; ) {
+    u32 done_mask = 0;
+    for (;;) {
         /* Reload per iteration: a callback may disable/re-enable an ES. */
-        const u32 active = dmux->esMask & (~0u << i);
+        const u32 active = dmux->esMask & ~done_mask;
         if (!active)
             break;
-        i = (u32)dmux_ctz32(active);
+        const u32 i = (u32)dmux_ctz32(active);
+        done_mask |= (1u << (i + 1u)) - 1u;   /* bits 0..i are now seen */
 
         DmuxEsSlot* es = &s_es[i];
         const u32 seq = dmux->auSeqNo;
@@ -306,7 +313,6 @@ s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
             es->esCbFunc(handle, i,
                          CELL_DMUX_ES_MSG_TYPE_AU_FOUND,
                          0, es->esCbArg);
-        i++;
     }
 
     dmux->auSeqNo++;

@@ -185,7 +185,7 @@ static PPU_MEM_NOINLINE void adec_zero_guest_slow(u32 ea, u32 n)
  * reservations keep the exact per-word vm_write32 side effects. */
 static inline void adec_zero_guest(u32 ea, u32 n)
 {
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, n, NULL))) {
         adec_zero_guest_slow(ea, n);
         return;
@@ -299,7 +299,7 @@ s32 cellAdecQueryAttr(const CellAdecType* type, void* attr)
     if (!type || !ea)
         return (s32)CELL_ADEC_ERROR_ARG;
     const u32 attr_words[3] = { 0x40000u, 0x00010000u, 0u };
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, 12u, NULL))) {
         vm_write32(ea + 0x0, attr_words[0]); /* workMemSize: 256 KB */
         vm_write32(ea + 0x4, attr_words[1]); /* adecVerUpper */
@@ -425,7 +425,7 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
         const u32 bsi = ADEC_BSI_EA(handle);
         /* item[0..0x10] + gap + bsi[0..0x3f]; check the whole span once. */
         const u32 head_bytes = (bsi - it) + ADEC_BSI_BYTES;
-        if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+        if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                              vm_block_first_reserved(it, head_bytes, NULL) ||
                              vm_block_first_reserved(pcm, ADEC_PCM_BYTES, NULL))) {
             /* bsiInfo must point at a codec info block, not be null. Resistance:
@@ -444,12 +444,10 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
               memcpy(vm_ptr8(bsi) + 0x14, &raw, 4); }
             { const u32 raw = ps3_bswap32(bsi);
               memcpy(vm_ptr8(it) + PCMITEM_BSI_INFO, &raw, 4); }
-            { const u32 tail[6] = {
-                  vm_read32(au + (u32)offsetof(CellAdecAuInfo, startAddr)),
-                  vm_read32(au + (u32)offsetof(CellAdecAuInfo, size)),
-                  vm_read32(au + 0x08), vm_read32(au + 0x0C),
-                  vm_read32(au + 0x10), vm_read32(au + 0x14) };
-              adec_bswap32_to_buf(vm_ptr8(it) + PCMITEM_AU_START, tail, 6u); }
+            /* The AU echo is already big-endian guest memory: copying the
+             * six raw words is a byte-for-byte match for the read/swap/write
+             * slow path, without six swaps on the hot path. */
+            memcpy(vm_ptr8(it) + PCMITEM_AU_START, vm_ptr8(au), 24u);
         }
     }
     a->hasPcm = 1;

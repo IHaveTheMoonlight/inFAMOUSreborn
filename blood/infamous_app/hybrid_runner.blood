@@ -271,10 +271,65 @@ priv fn str_has_byte(s: str, target: u8) -> bool {
 }
 
 @inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn str_has_byte_pair(s: str, t0: u8, t1: u8) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    let tv0 = std.simd.u8x32.splat(t0)
+    let tv1 = std.simd.u8x32.splat(t1)
+    let tv0_16 = std.simd.u8x16.splat(t0)
+    let tv1_16 = std.simd.u8x16.splat(t1)
+    let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let a = std.simd.boolx32.bitmask(
+            (std.simd.u8x32.load_slice(raw, i) == tv0) | (std.simd.u8x32.load_slice(raw, i) == tv1),
+        )
+        let b = std.simd.boolx32.bitmask(
+            (std.simd.u8x32.load_slice(raw, i + 32u64) == tv0) | (std.simd.u8x32.load_slice(raw, i + 32u64) == tv1),
+        )
+        let c = std.simd.boolx32.bitmask(
+            (std.simd.u8x32.load_slice(raw, i + 64u64) == tv0) | (std.simd.u8x32.load_slice(raw, i + 64u64) == tv1),
+        )
+        let d = std.simd.boolx32.bitmask(
+            (std.simd.u8x32.load_slice(raw, i + 96u64) == tv0) | (std.simd.u8x32.load_slice(raw, i + 96u64) == tv1),
+        )
+        if (a | b | c | d) != 0u32 { return true }
+        i += 128u64
+    }
+    while i + 64u64 <= n {
+        let a = std.simd.boolx32.bitmask(
+            (std.simd.u8x32.load_slice(raw, i) == tv0) | (std.simd.u8x32.load_slice(raw, i) == tv1),
+        )
+        let b = std.simd.boolx32.bitmask(
+            (std.simd.u8x32.load_slice(raw, i + 32u64) == tv0) | (std.simd.u8x32.load_slice(raw, i + 32u64) == tv1),
+        )
+        if (a | b) != 0u32 { return true }
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        if std.simd.boolx32.bitmask((v == tv0) | (v == tv1)) != 0u32 { return true }
+        i += 32u64
+    }
+    if i + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(raw, i)
+        if std.simd.boolx16.bitmask((v == tv0_16) | (v == tv1_16)) != 0u32 { return true }
+        i += 16u64
+    }
+    while i < n {
+        let c = raw[i]
+        if c == t0 || c == t1 { return true }
+        i += 1u64
+    }
+    false
+}
+
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn env_entry_valid(k: str, v: str) -> bool {
     if k.len() == 0u64 { return false }
-    if str_has_byte(k, 61u8) || str_has_byte(k, 0u8) { return false }
+    if str_has_byte_pair(k, 61u8, 0u8) { return false }
     if str_has_byte(v, 0u8) { return false }
     true
 }

@@ -354,7 +354,7 @@ fn lfont_draw_pass(
     col_lut[0u64] = rgb_lane
     let qi: u32 = 1u32
     while qi < 16u32 {
-        let a = (qi * 17u32 * base_a + 127u32) / 255u32
+        let a = lfont_div255_round(qi * 17u32 * base_a + 127u32)
         a_lut[qi.to_u64()] = a
         col_lut[qi.to_u64()] = rgb_lane | (a << 24u32)
         qi += 1u32
@@ -444,7 +444,7 @@ pub fn lfont_draw(
         x
     }
     if shadow {
-        let sa = (((argb >> 24u32) & 0xFFu32) * 195u32) / 255u32
+        let sa = lfont_div255_round(((argb >> 24u32) & 0xFFu32) * 195u32)
         lfont_draw_pass(mut fb, dx + 1i32, y + 1i32, style, text, (sa << 24u32) | 0x03060Cu32, tracking)
     }
     lfont_draw_pass(mut fb, dx, y, style, text, argb, tracking)

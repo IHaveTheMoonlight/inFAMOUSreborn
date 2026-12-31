@@ -263,6 +263,11 @@ pub fn native_sys_sha256_hash(data: [u8], len: u32, mut out_digest32: [u8]) -> i
         std.simd.u8x16.store(chunk16, mut tail, i)
         i += 16u64
     }
+    if i + 8u64 <= rem {
+        let chunk8 = std.bytes.load_u64_le(data, pos + i)
+        std.bytes.store_u64_le_slice(mut tail, i, chunk8)
+        i += 8u64
+    }
     while i < rem {
         tail[i] = data[pos + i]
         i += 1u64

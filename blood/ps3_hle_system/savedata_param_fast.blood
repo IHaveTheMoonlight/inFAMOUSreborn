@@ -561,8 +561,9 @@ priv const SYS_SFO_CRC32_T7: [u32; 256] = [
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn sfo_crc32_step8(data: [u8], off: u64, crc: u32) -> u32 {
-    let c = crc ^ std.bytes.load_u32_le(data, off)
-    let d = std.bytes.load_u32_le(data, off + 4u64)
+    let v = std.bytes.load_u64_le(data, off)
+    let c = crc ^ v.to_u32()
+    let d = (v >> 32u64).to_u32()
     SYS_SFO_CRC32_T7[(c & 0xFFu32).to_u64()]
         ^ SYS_SFO_CRC32_T6[((c >> 8u32) & 0xFFu32).to_u64()]
         ^ SYS_SFO_CRC32_T5[((c >> 16u32) & 0xFFu32).to_u64()]
@@ -583,6 +584,25 @@ pub fn native_sys_crc32_ieee(data: [u8], len: u32, seed: u32) -> u32 {
 
     let crc = seed ^ 0xFFFFFFFFu32
     let i: u64 = 0u64
+    while i + 128u64 <= limit {
+        crc = sfo_crc32_step8(data, i, crc)
+        crc = sfo_crc32_step8(data, i + 8u64, crc)
+        crc = sfo_crc32_step8(data, i + 16u64, crc)
+        crc = sfo_crc32_step8(data, i + 24u64, crc)
+        crc = sfo_crc32_step8(data, i + 32u64, crc)
+        crc = sfo_crc32_step8(data, i + 40u64, crc)
+        crc = sfo_crc32_step8(data, i + 48u64, crc)
+        crc = sfo_crc32_step8(data, i + 56u64, crc)
+        crc = sfo_crc32_step8(data, i + 64u64, crc)
+        crc = sfo_crc32_step8(data, i + 72u64, crc)
+        crc = sfo_crc32_step8(data, i + 80u64, crc)
+        crc = sfo_crc32_step8(data, i + 88u64, crc)
+        crc = sfo_crc32_step8(data, i + 96u64, crc)
+        crc = sfo_crc32_step8(data, i + 104u64, crc)
+        crc = sfo_crc32_step8(data, i + 112u64, crc)
+        crc = sfo_crc32_step8(data, i + 120u64, crc)
+        i += 128u64
+    }
     while i + 64u64 <= limit {
         crc = sfo_crc32_step8(data, i, crc)
         crc = sfo_crc32_step8(data, i + 8u64, crc)

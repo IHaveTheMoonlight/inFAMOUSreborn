@@ -217,8 +217,22 @@ priv fn frame_payload_str(frame: std.bytes.Bytes) -> str {
 
 priv fn checksum64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
-    for i in 0u64..data.len() {
+    let n = data.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
         h = (h ^ data[i].to_u64()).wrapping_mul(1099511628211u64)
+        h = (h ^ data[i + 1u64].to_u64()).wrapping_mul(1099511628211u64)
+        h = (h ^ data[i + 2u64].to_u64()).wrapping_mul(1099511628211u64)
+        h = (h ^ data[i + 3u64].to_u64()).wrapping_mul(1099511628211u64)
+        h = (h ^ data[i + 4u64].to_u64()).wrapping_mul(1099511628211u64)
+        h = (h ^ data[i + 5u64].to_u64()).wrapping_mul(1099511628211u64)
+        h = (h ^ data[i + 6u64].to_u64()).wrapping_mul(1099511628211u64)
+        h = (h ^ data[i + 7u64].to_u64()).wrapping_mul(1099511628211u64)
+        i += 8u64
+    }
+    while i < n {
+        h = (h ^ data[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
     }
     h
 }

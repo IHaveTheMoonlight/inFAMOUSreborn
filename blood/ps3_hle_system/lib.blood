@@ -658,7 +658,11 @@ pub fn parse_u64_ascii(s: str) -> Option<u64> {
         let c = raw[i]
         if c < 48u8 || c > 57u8 { return .None }
         let d = (c - 48u8).to_u64()
-        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        // Division-free overflow guard for acc * 10 + d <= u64::MAX.
+        if acc > 1844674407370955161u64
+            || (acc == 1844674407370955161u64 && d > 5u64) {
+            return .None
+        }
         acc = acc * 10u64 + d
     }
     .Some(acc)
@@ -683,8 +687,12 @@ pub fn parse_i32_ascii(s: str) -> Option<i32> {
     for i in mut_start..mut_end {
         let c = raw[i]
         if c < 48u8 || c > 57u8 { return .None }
-        acc = acc * 10i64 + (c - 48u8).to_i64()
-        if acc > 2147483648i64 { return .None }
+        let d = (c - 48u8).to_i64()
+        // Accept up to 2147483648 while parsing; range-checked below.
+        if acc > 214748364i64 || (acc == 214748364i64 && d > 8i64) {
+            return .None
+        }
+        acc = acc * 10i64 + d
     }
     if neg {
         let v = -acc
@@ -709,7 +717,8 @@ pub fn push_u64_padded(mut out: std.bytes.Bytes, value: u64, width: u64) {
     }
     if width == 4u64 && value < 10000u64 {
         let v = value.to_u32()
-        let hi = v / 100u32
+        // Exact floor(v / 100) for v < 10000.
+        let hi = (v * 5243u32) >> 19u32
         let lo = v - hi * 100u32
         let d0 = (hi * 103u32) >> 10u32
         let d1 = hi - d0 * 10u32

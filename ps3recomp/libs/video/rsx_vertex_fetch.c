@@ -14,13 +14,19 @@
 #define RSX_VTX_AVX2  1
 #define RSX_VTX_SSE41 1
 #define RSX_VTX_SSSE3 1
+#define RSX_VTX_SSE2  1
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
 #include <smmintrin.h>
 #define RSX_VTX_SSE41 1
 #define RSX_VTX_SSSE3 1
+#define RSX_VTX_SSE2  1
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSSE3__)
 #include <tmmintrin.h>
 #define RSX_VTX_SSSE3 1
+#define RSX_VTX_SSE2  1
+#elif defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#define RSX_VTX_SSE2  1
 #endif
 
 #if (defined(__aarch64__) || defined(_M_ARM64)) && \
@@ -561,6 +567,21 @@ static inline u64 rsx_vtx_swap16_pairs64(u64 x)
            ((x >> 8) & 0x00FF00FF00FF00FFull);
 }
 
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+static inline __m128i rsx_vtx_bswap32x4_sse2(__m128i v)
+{
+    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+    v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+    return _mm_shufflehi_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+}
+
+static inline __m128i rsx_vtx_xyz1_i32_sse2(__m128i v)
+{
+    return _mm_or_si128(_mm_and_si128(v, _mm_setr_epi32(-1, -1, -1, 0)),
+                        _mm_setr_epi32(0, 0, 0, (int)0x3F800000));
+}
+#endif
+
 /* Portable unrolled decode helpers.  All source loads happen before any store
  * to out, avoiding source/out alias serialization on non-x86 builds. */
 RSX_VTX_ALWAYS_INLINE static inline void rsx_vtx_decode_f32_generic(
@@ -1076,6 +1097,17 @@ static inline int32x4_t rsx_load_4x_s16_be_neon(const u8* p)
     return vmovl_s16(vreinterpret_s16_u16(h));
 }
 
+static inline int32x4_t rsx_load_2x_s16_be_neon(const u8* p)
+{
+    u32 lo;
+    memcpy(&lo, p, 4);
+    lo = rsx_vtx_swap16_pairs32(lo);
+    int16x4_t s = vdup_n_s16(0);
+    s = vset_lane_s16((s16)(lo & 0xFFFFu), s, 0);
+    s = vset_lane_s16((s16)(lo >> 16), s, 1);
+    return vmovl_s16(s);
+}
+
 /* Two adjacent 4-lane inputs from one 16-byte load: byte-swap and widen once
  * instead of issuing two 8-byte loads and two reverses. */
 static inline void rsx_half_load8_be_bits_neon(const u8* p, uint32x4_t out[2])
@@ -1198,6 +1230,222 @@ static inline void rsx_vtx_decode_unorm8_4_out(const u8* p, float out[4])
 #endif
     rsx_scale_store_4x_i32(out, iv, 255.0f);
 }
+
+static inline void rsx_vtx_decode_sint16_4_out(const u8* p, float out[4])
+{
+    _mm_storeu_ps(out, _mm_cvtepi32_ps(rsx_load_4x_s16_be(p)));
+}
+
+static inline void rsx_vtx_decode_uint8_4_out(const u8* p, float out[4])
+{
+    u32 raw;
+    memcpy(&raw, p, 4);
+#ifdef RSX_VTX_SSE41
+    const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+#else
+    const __m128i shuf = _mm_setr_epi8(
+        0, -1, -1, -1,  1, -1, -1, -1,  2, -1, -1, -1,  3, -1, -1, -1);
+    const __m128i iv = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)raw), shuf);
+#endif
+    _mm_storeu_ps(out, _mm_cvtepi32_ps(iv));
+}
+
+/* size 3/2 decoders: exact-size reads, write all four slots with alpha=1. */
+static inline __m128i rsx_vtx_xyz1_i32(__m128i v)
+{
+    return _mm_or_si128(_mm_and_si128(v, _mm_setr_epi32(-1, -1, -1, 0)),
+                        _mm_setr_epi32(0, 0, 0, (int)0x3F800000));
+}
+
+static inline void rsx_vtx_decode_f32_3_alpha(const u8* p, float out[4])
+{
+    const __m128i bs32 = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+    u32 w2;
+    memcpy(&w2, p + 8, 4);
+#ifdef RSX_VTX_SSE41
+    __m128i v = _mm_insert_epi32(_mm_loadl_epi64((const __m128i*)p), (int)w2, 2);
+#else
+    __m128i v = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*)p),
+                                   _mm_cvtsi32_si128((int)w2));
+#endif
+    v = _mm_shuffle_epi8(v, bs32);
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(v));
+}
+
+static inline void rsx_vtx_decode_f32_2_alpha(const u8* p, float out[4])
+{
+    const __m128i bs32 = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+    const __m128i v = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)p), bs32);
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(v));
+}
+
+static inline void rsx_vtx_decode_f16_3_alpha(const u8* p, float out[4])
+{
+    u32 lo4; u16 hi2;
+    memcpy(&lo4, p, 4);
+    memcpy(&hi2, p + 4, 2);
+    const __m128i shuf = _mm_setr_epi8(
+        1, 0, -1, -1,
+        3, 2, -1, -1,
+        5, 4, -1, -1,
+        -1, -1, -1, -1);
+    __m128i raw = _mm_cvtsi32_si128((int)lo4);
+#ifdef RSX_VTX_SSE41
+    raw = _mm_insert_epi16(raw, (int)hi2, 2);
+#else
+    raw = _mm_unpacklo_epi32(raw, _mm_cvtsi32_si128((int)hi2));
+#endif
+    const __m128i fv = rsx_half_lanes_to_f32(_mm_shuffle_epi8(raw, shuf));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
+
+static inline void rsx_vtx_decode_f16_2_alpha(const u8* p, float out[4])
+{
+    u32 lo4;
+    memcpy(&lo4, p, 4);
+    const __m128i shuf = _mm_setr_epi8(
+        1, 0, -1, -1,
+        3, 2, -1, -1,
+        -1, -1, -1, -1,
+        -1, -1, -1, -1);
+    const __m128i fv = rsx_half_lanes_to_f32(
+        _mm_shuffle_epi8(_mm_cvtsi32_si128((int)lo4), shuf));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
+
+static inline void rsx_vtx_decode_snorm16_3_alpha(const u8* p, float out[4])
+{
+    u32 lo4; u16 hi2;
+    memcpy(&lo4, p, 4);
+    memcpy(&hi2, p + 4, 2);
+    const __m128i shuf_hi = _mm_setr_epi8(
+        -1, -1, 1, 0,
+        -1, -1, 3, 2,
+        -1, -1, 5, 4,
+        -1, -1, -1, -1);
+    __m128i raw = _mm_cvtsi32_si128((int)lo4);
+#ifdef RSX_VTX_SSE41
+    raw = _mm_insert_epi16(raw, (int)hi2, 2);
+#else
+    raw = _mm_unpacklo_epi32(raw, _mm_cvtsi32_si128((int)hi2));
+#endif
+    const __m128i iv = _mm_srai_epi32(_mm_shuffle_epi8(raw, shuf_hi), 16);
+    const __m128i fv = _mm_castps_si128(_mm_div_ps(
+        _mm_cvtepi32_ps(iv), _mm_set1_ps(32767.0f)));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
+
+static inline void rsx_vtx_decode_snorm16_2_alpha(const u8* p, float out[4])
+{
+    u32 lo4;
+    memcpy(&lo4, p, 4);
+    const __m128i shuf_hi = _mm_setr_epi8(
+        -1, -1, 1, 0,
+        -1, -1, 3, 2,
+        -1, -1, -1, -1,
+        -1, -1, -1, -1);
+    const __m128i iv = _mm_srai_epi32(
+        _mm_shuffle_epi8(_mm_cvtsi32_si128((int)lo4), shuf_hi), 16);
+    const __m128i fv = _mm_castps_si128(_mm_div_ps(
+        _mm_cvtepi32_ps(iv), _mm_set1_ps(32767.0f)));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
+
+static inline void rsx_vtx_decode_sint16_3_alpha(const u8* p, float out[4])
+{
+    u32 lo4; u16 hi2;
+    memcpy(&lo4, p, 4);
+    memcpy(&hi2, p + 4, 2);
+    const __m128i shuf_hi = _mm_setr_epi8(
+        -1, -1, 1, 0,
+        -1, -1, 3, 2,
+        -1, -1, 5, 4,
+        -1, -1, -1, -1);
+    __m128i raw = _mm_cvtsi32_si128((int)lo4);
+#ifdef RSX_VTX_SSE41
+    raw = _mm_insert_epi16(raw, (int)hi2, 2);
+#else
+    raw = _mm_unpacklo_epi32(raw, _mm_cvtsi32_si128((int)hi2));
+#endif
+    const __m128i iv = _mm_srai_epi32(_mm_shuffle_epi8(raw, shuf_hi), 16);
+    const __m128i fv = _mm_castps_si128(_mm_cvtepi32_ps(iv));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
+
+static inline void rsx_vtx_decode_sint16_2_alpha(const u8* p, float out[4])
+{
+    u32 lo4;
+    memcpy(&lo4, p, 4);
+    const __m128i shuf_hi = _mm_setr_epi8(
+        -1, -1, 1, 0,
+        -1, -1, 3, 2,
+        -1, -1, -1, -1,
+        -1, -1, -1, -1);
+    const __m128i iv = _mm_srai_epi32(
+        _mm_shuffle_epi8(_mm_cvtsi32_si128((int)lo4), shuf_hi), 16);
+    const __m128i fv = _mm_castps_si128(_mm_cvtepi32_ps(iv));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
+
+static inline void rsx_vtx_decode_unorm8_3_alpha(const u8* p, float out[4])
+{
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16);
+#ifdef RSX_VTX_SSE41
+    const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+#else
+    const __m128i shuf = _mm_setr_epi8(
+        0, -1, -1, -1,  1, -1, -1, -1,  2, -1, -1, -1,  -1, -1, -1, -1);
+    const __m128i iv = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)raw), shuf);
+#endif
+    const __m128i fv = _mm_castps_si128(_mm_div_ps(
+        _mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f)));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
+
+static inline void rsx_vtx_decode_unorm8_2_alpha(const u8* p, float out[4])
+{
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8);
+#ifdef RSX_VTX_SSE41
+    const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+#else
+    const __m128i shuf = _mm_setr_epi8(
+        0, -1, -1, -1,  1, -1, -1, -1,  -1, -1, -1, -1,  -1, -1, -1, -1);
+    const __m128i iv = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)raw), shuf);
+#endif
+    const __m128i fv = _mm_castps_si128(_mm_div_ps(
+        _mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f)));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
+
+static inline void rsx_vtx_decode_uint8_3_alpha(const u8* p, float out[4])
+{
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16);
+#ifdef RSX_VTX_SSE41
+    const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+#else
+    const __m128i shuf = _mm_setr_epi8(
+        0, -1, -1, -1,  1, -1, -1, -1,  2, -1, -1, -1,  -1, -1, -1, -1);
+    const __m128i iv = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)raw), shuf);
+#endif
+    const __m128i fv = _mm_castps_si128(_mm_cvtepi32_ps(iv));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
+
+static inline void rsx_vtx_decode_uint8_2_alpha(const u8* p, float out[4])
+{
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8);
+#ifdef RSX_VTX_SSE41
+    const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+#else
+    const __m128i shuf = _mm_setr_epi8(
+        0, -1, -1, -1,  1, -1, -1, -1,  -1, -1, -1, -1,  -1, -1, -1, -1);
+    const __m128i iv = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)raw), shuf);
+#endif
+    const __m128i fv = _mm_castps_si128(_mm_cvtepi32_ps(iv));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32(fv));
+}
 #elif defined(RSX_VTX_NEON)
 static inline void rsx_vtx_decode_f32_4_out(const u8* p, float out[4])
 {
@@ -1220,10 +1468,126 @@ static inline void rsx_vtx_decode_unorm8_4_out(const u8* p, float out[4])
     memcpy(&raw, p, 4);
     rsx_store_4f_bits_neon(out, rsx_unorm8_4_bits_neon(raw));
 }
+
+static inline void rsx_vtx_decode_sint16_4_out(const u8* p, float out[4])
+{
+    rsx_store_4f_bits_neon(out, rsx_sint16_4_bits_neon(rsx_load_4x_s16_be_neon(p)));
+}
+
+static inline void rsx_vtx_decode_uint8_4_out(const u8* p, float out[4])
+{
+    u32 raw;
+    memcpy(&raw, p, 4);
+    rsx_store_4f_bits_neon(out, rsx_uint8_4_bits_neon(raw));
+}
+
+static inline void rsx_vtx_decode_f32_3_alpha(const u8* p, float out[4])
+{
+    u32 w0, w1, w2;
+    memcpy(&w0, p, 4);
+    memcpy(&w1, p + 4, 4);
+    memcpy(&w2, p + 8, 4);
+    w0 = rsx_bswap32_vtx(w0);
+    w1 = rsx_bswap32_vtx(w1);
+    w2 = rsx_bswap32_vtx(w2);
+    uint32x4_t v = vdupq_n_u32(0);
+    v = vsetq_lane_u32(w0, v, 0);
+    v = vsetq_lane_u32(w1, v, 1);
+    v = vsetq_lane_u32(w2, v, 2);
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_f32_2_alpha(const u8* p, float out[4])
+{
+    const uint32x2_t w = vreinterpret_u32_u8(vrev32_u8(vld1_u8(p)));
+    uint32x4_t v = vcombine_u32(w, vdup_n_u32(0));
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_f16_3_alpha(const u8* p, float out[4])
+{
+    uint32x4_t v = rsx_half_load3_be_bits_neon(p);
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_f16_2_alpha(const u8* p, float out[4])
+{
+    uint32x4_t v = rsx_half_load2_be_bits_neon(p);
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_snorm16_3_alpha(const u8* p, float out[4])
+{
+    uint32x4_t v = rsx_snorm16_4_bits_neon(rsx_load_3x_s16_be_neon(p));
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_snorm16_2_alpha(const u8* p, float out[4])
+{
+    uint32x4_t v = rsx_snorm16_4_bits_neon(rsx_load_2x_s16_be_neon(p));
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_sint16_3_alpha(const u8* p, float out[4])
+{
+    uint32x4_t v = rsx_sint16_4_bits_neon(rsx_load_3x_s16_be_neon(p));
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_sint16_2_alpha(const u8* p, float out[4])
+{
+    uint32x4_t v = rsx_sint16_4_bits_neon(rsx_load_2x_s16_be_neon(p));
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_unorm8_3_alpha(const u8* p, float out[4])
+{
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16);
+    uint32x4_t v = rsx_unorm8_4_bits_neon(raw);
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_unorm8_2_alpha(const u8* p, float out[4])
+{
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8);
+    uint32x4_t v = rsx_unorm8_4_bits_neon(raw);
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_uint8_3_alpha(const u8* p, float out[4])
+{
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16);
+    uint32x4_t v = rsx_uint8_4_bits_neon(raw);
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
+
+static inline void rsx_vtx_decode_uint8_2_alpha(const u8* p, float out[4])
+{
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8);
+    uint32x4_t v = rsx_uint8_4_bits_neon(raw);
+    v = vsetq_lane_u32(0x3F800000u, v, 3);
+    rsx_store_4f_bits_neon(out, v);
+}
 #else
 static inline void rsx_vtx_decode_f32_4_out(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_bswap32x4_sse2(
+        _mm_loadu_si128((const __m128i*)p)));
+#else
     rsx_vtx_decode_f32_generic(4u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_f16_4_out(const u8* p, float out[4])
@@ -1239,6 +1603,103 @@ static inline void rsx_vtx_decode_snorm16_4_out(const u8* p, float out[4])
 static inline void rsx_vtx_decode_unorm8_4_out(const u8* p, float out[4])
 {
     rsx_vtx_decode_unorm8_generic(4u, p, out);
+}
+
+static inline void rsx_vtx_decode_sint16_4_out(const u8* p, float out[4])
+{
+    rsx_vtx_decode_sint16_generic(4u, p, out);
+}
+
+static inline void rsx_vtx_decode_uint8_4_out(const u8* p, float out[4])
+{
+    rsx_vtx_decode_uint8_generic(4u, p, out);
+}
+
+static inline void rsx_vtx_decode_f32_3_alpha(const u8* p, float out[4])
+{
+#if defined(RSX_VTX_SSE2)
+    u32 w2;
+    memcpy(&w2, p + 8, 4);
+    const __m128i raw = _mm_unpacklo_epi64(
+        _mm_loadl_epi64((const __m128i*)p), _mm_cvtsi32_si128((int)w2));
+    const __m128i v = rsx_vtx_bswap32x4_sse2(raw);
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(v));
+#else
+    out[3] = 1.0f;
+    rsx_vtx_decode_f32_generic(3u, p, out);
+#endif
+}
+
+static inline void rsx_vtx_decode_f32_2_alpha(const u8* p, float out[4])
+{
+#if defined(RSX_VTX_SSE2)
+    const __m128i raw = _mm_loadl_epi64((const __m128i*)p);
+    const __m128i v = rsx_vtx_bswap32x4_sse2(raw);
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(v));
+#else
+    out[2] = 0.0f; out[3] = 1.0f;
+    rsx_vtx_decode_f32_generic(2u, p, out);
+#endif
+}
+
+static inline void rsx_vtx_decode_f16_3_alpha(const u8* p, float out[4])
+{
+    out[3] = 1.0f;
+    rsx_vtx_decode_f16_generic(3u, p, out);
+}
+
+static inline void rsx_vtx_decode_f16_2_alpha(const u8* p, float out[4])
+{
+    out[2] = 0.0f; out[3] = 1.0f;
+    rsx_vtx_decode_f16_generic(2u, p, out);
+}
+
+static inline void rsx_vtx_decode_snorm16_3_alpha(const u8* p, float out[4])
+{
+    out[3] = 1.0f;
+    rsx_vtx_decode_snorm16_generic(3u, p, out);
+}
+
+static inline void rsx_vtx_decode_snorm16_2_alpha(const u8* p, float out[4])
+{
+    out[2] = 0.0f; out[3] = 1.0f;
+    rsx_vtx_decode_snorm16_generic(2u, p, out);
+}
+
+static inline void rsx_vtx_decode_sint16_3_alpha(const u8* p, float out[4])
+{
+    out[3] = 1.0f;
+    rsx_vtx_decode_sint16_generic(3u, p, out);
+}
+
+static inline void rsx_vtx_decode_sint16_2_alpha(const u8* p, float out[4])
+{
+    out[2] = 0.0f; out[3] = 1.0f;
+    rsx_vtx_decode_sint16_generic(2u, p, out);
+}
+
+static inline void rsx_vtx_decode_unorm8_3_alpha(const u8* p, float out[4])
+{
+    out[3] = 1.0f;
+    rsx_vtx_decode_unorm8_generic(3u, p, out);
+}
+
+static inline void rsx_vtx_decode_unorm8_2_alpha(const u8* p, float out[4])
+{
+    out[2] = 0.0f; out[3] = 1.0f;
+    rsx_vtx_decode_unorm8_generic(2u, p, out);
+}
+
+static inline void rsx_vtx_decode_uint8_3_alpha(const u8* p, float out[4])
+{
+    out[3] = 1.0f;
+    rsx_vtx_decode_uint8_generic(3u, p, out);
+}
+
+static inline void rsx_vtx_decode_uint8_2_alpha(const u8* p, float out[4])
+{
+    out[2] = 0.0f; out[3] = 1.0f;
+    rsx_vtx_decode_uint8_generic(2u, p, out);
 }
 #endif
 
@@ -1386,6 +1847,28 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
             v = vsetq_lane_u32(w1, v, 1);
             v = vsetq_lane_u32(w2, v, 2);
             rsx_store_3f_bits_neon(out, v);
+            break;
+        }
+#endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+        if (n == 4u) {
+            _mm_storeu_si128((__m128i*)out, rsx_vtx_bswap32x4_sse2(
+                _mm_loadu_si128((const __m128i*)p)));
+            break;
+        }
+        if (n == 3u) {
+            u32 w2;
+            memcpy(&w2, p + 8, 4);
+            const __m128i raw = _mm_unpacklo_epi64(
+                _mm_loadl_epi64((const __m128i*)p), _mm_cvtsi32_si128((int)w2));
+            const __m128i v = rsx_vtx_bswap32x4_sse2(raw);
+            _mm_storel_epi64((__m128i*)out, v);
+            _mm_store_ss(out + 2, _mm_castsi128_ps(_mm_srli_si128(v, 8)));
+            break;
+        }
+        if (n == 2u) {
+            _mm_storel_epi64((__m128i*)out, rsx_vtx_bswap32x4_sse2(
+                _mm_loadl_epi64((const __m128i*)p)));
             break;
         }
 #endif
@@ -1677,6 +2160,29 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
     const u8* const src = source + base_off;
     u32 i = 0;
 
+#define RSX_BATCH_LOW_TAIL(GEN, PFX)                                                \
+    do {                                                                            \
+        if (n == 3u) {                                                              \
+            for (; i < limit; i++)                                                  \
+                rsx_vtx_decode_##PFX##_3_alpha(                                     \
+                    src + (size_t)i * stride, dst + (size_t)i * 4u);                \
+            return limit;                                                           \
+        }                                                                           \
+        if (n == 2u) {                                                              \
+            for (; i < limit; i++)                                                  \
+                rsx_vtx_decode_##PFX##_2_alpha(                                     \
+                    src + (size_t)i * stride, dst + (size_t)i * 4u);                \
+            return limit;                                                           \
+        }                                                                           \
+        for (; i < limit; i++) {                                                    \
+            float* const o = dst + (size_t)i * 4u;                                  \
+            o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; o[3] = 1.0f;                     \
+            if (n) rsx_vtx_decode_##GEN##_generic(1u,                               \
+                src + (size_t)i * stride, o);                                       \
+        }                                                                           \
+        return limit;                                                               \
+    } while (0)
+
     switch (vtype) {
     case 2u: { /* F32 */
         if (n == 4u) {
@@ -1760,18 +2266,37 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+            if (stride == 16u) {
+                for (; i + 4u <= limit; i += 4u) {
+                    const u8* sp = src + (size_t)i * 16u;
+                    float* op = dst + (size_t)i * 4u;
+                    _mm_storeu_si128((__m128i*)(op),
+                        rsx_vtx_bswap32x4_sse2(_mm_loadu_si128((const __m128i*)(sp))));
+                    _mm_storeu_si128((__m128i*)(op + 4u),
+                        rsx_vtx_bswap32x4_sse2(_mm_loadu_si128((const __m128i*)(sp + 16u))));
+                    _mm_storeu_si128((__m128i*)(op + 8u),
+                        rsx_vtx_bswap32x4_sse2(_mm_loadu_si128((const __m128i*)(sp + 32u))));
+                    _mm_storeu_si128((__m128i*)(op + 12u),
+                        rsx_vtx_bswap32x4_sse2(_mm_loadu_si128((const __m128i*)(sp + 48u))));
+                }
+                for (; i + 2u <= limit; i += 2u) {
+                    const u8* sp = src + (size_t)i * 16u;
+                    float* op = dst + (size_t)i * 4u;
+                    _mm_storeu_si128((__m128i*)(op),
+                        rsx_vtx_bswap32x4_sse2(_mm_loadu_si128((const __m128i*)(sp))));
+                    _mm_storeu_si128((__m128i*)(op + 4u),
+                        rsx_vtx_bswap32x4_sse2(_mm_loadu_si128((const __m128i*)(sp + 16u))));
+                }
+            }
+#endif
             for (; i < limit; i++) {
                 rsx_vtx_decode_f32_4_out(src + (size_t)i * stride,
                                          dst + (size_t)i * 4u);
             }
             return limit;
         }
-        for (; i < limit; i++) {
-            float* const o = dst + (size_t)i * 4u;
-            o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; o[3] = 1.0f;
-            if (n) rsx_vtx_decode_f32_generic(n, src + (size_t)i * stride, o);
-        }
-        return limit;
+        RSX_BATCH_LOW_TAIL(f32, f32);
     }
     case 3u: { /* F16 */
         if (n == 4u) {
@@ -1881,12 +2406,7 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
             }
             return limit;
         }
-        for (; i < limit; i++) {
-            float* const o = dst + (size_t)i * 4u;
-            o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; o[3] = 1.0f;
-            if (n) rsx_vtx_decode_f16_generic(n, src + (size_t)i * stride, o);
-        }
-        return limit;
+        RSX_BATCH_LOW_TAIL(f16, f16);
     }
     case 1u: { /* S16_NORM */
         if (n == 4u) {
@@ -2001,12 +2521,7 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
             }
             return limit;
         }
-        for (; i < limit; i++) {
-            float* const o = dst + (size_t)i * 4u;
-            o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; o[3] = 1.0f;
-            if (n) rsx_vtx_decode_snorm16_generic(n, src + (size_t)i * stride, o);
-        }
-        return limit;
+        RSX_BATCH_LOW_TAIL(snorm16, snorm16);
     }
     case 4u: { /* U8_NORM */
         if (n == 4u) {
@@ -2106,12 +2621,7 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
             }
             return limit;
         }
-        for (; i < limit; i++) {
-            float* const o = dst + (size_t)i * 4u;
-            o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; o[3] = 1.0f;
-            if (n) rsx_vtx_decode_unorm8_generic(n, src + (size_t)i * stride, o);
-        }
-        return limit;
+        RSX_BATCH_LOW_TAIL(unorm8, unorm8);
     }
     case 5u: { /* S16_INT */
         if (n == 4u) {
@@ -2212,16 +2722,11 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
             }
 #endif
             for (; i < limit; i++)
-                rsx_vtx_decode_sint16_generic(4u, src + (size_t)i * stride,
-                                              dst + (size_t)i * 4u);
+                rsx_vtx_decode_sint16_4_out(src + (size_t)i * stride,
+                                            dst + (size_t)i * 4u);
             return limit;
         }
-        for (; i < limit; i++) {
-            float* const o = dst + (size_t)i * 4u;
-            o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; o[3] = 1.0f;
-            if (n) rsx_vtx_decode_sint16_generic(n, src + (size_t)i * stride, o);
-        }
-        return limit;
+        RSX_BATCH_LOW_TAIL(sint16, sint16);
     }
     case 7u: { /* U8_INT */
         if (n == 4u) {
@@ -2307,16 +2812,11 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
             }
 #endif
             for (; i < limit; i++)
-                rsx_vtx_decode_uint8_generic(4u, src + (size_t)i * stride,
-                                             dst + (size_t)i * 4u);
+                rsx_vtx_decode_uint8_4_out(src + (size_t)i * stride,
+                                           dst + (size_t)i * 4u);
             return limit;
         }
-        for (; i < limit; i++) {
-            float* const o = dst + (size_t)i * 4u;
-            o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; o[3] = 1.0f;
-            if (n) rsx_vtx_decode_uint8_generic(n, src + (size_t)i * stride, o);
-        }
-        return limit;
+        RSX_BATCH_LOW_TAIL(uint8, uint8);
     }
     case 6u: { /* CMP 11/11/10 */
         if (stride == 4u) {
@@ -2422,4 +2922,5 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
     default:
         return 0;
     }
+#undef RSX_BATCH_LOW_TAIL
 }

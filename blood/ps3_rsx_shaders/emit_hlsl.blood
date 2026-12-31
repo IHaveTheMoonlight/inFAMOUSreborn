@@ -2431,10 +2431,11 @@ priv fn hlsl_fp_emit_src(
             b.push_str("]).")
         }
     } else if has_k && const_valid {
-        let (c0, _) = fp_sanitize_constant_word(fp_read_word(ucode, const_off))
-        let (c1, _) = fp_sanitize_constant_word(fp_read_word(ucode, const_off + 4u64))
-        let (c2, _) = fp_sanitize_constant_word(fp_read_word(ucode, const_off + 8u64))
-        let (c3, _) = fp_sanitize_constant_word(fp_read_word(ucode, const_off + 12u64))
+        let (r0, r1, r2, r3) = fp_read_words4(ucode, const_off)
+        let (c0, _) = fp_sanitize_constant_word(r0)
+        let (c1, _) = fp_sanitize_constant_word(r1)
+        let (c2, _) = fp_sanitize_constant_word(r2)
+        let (c3, _) = fp_sanitize_constant_word(r3)
         b.push_str("(float4(")
         b.push_str(fmt_shader_f32(std.f32.from_bits(c0)))
         b.push_byte(',')
@@ -3458,10 +3459,7 @@ priv fn hlsl_fp_emit_buffered_tail_into(
     hlsl_fp_emit_alu_instr(mut out, w0, w1, w2, w3, tex_cube_mask, ucode, const_off, const_valid, has_k, buffered, k_slot)
     if (w0 & FP_END) == 0u32 {
         while off + 16u64 <= len {
-            let rw0 = fp_read_word(ucode, off)
-            let rw1 = fp_read_word(ucode, off + 4u64)
-            let rw2 = fp_read_word(ucode, off + 8u64)
-            let rw3 = fp_read_word(ucode, off + 12u64)
+            let (rw0, rw1, rw2, rw3) = fp_read_words4(ucode, off)
             off += 16u64
             let rhk = fp_has_const_word(rw1, rw2, rw3)
             let rco = off
@@ -3499,10 +3497,7 @@ priv fn hlsl_fp_emit_slow_into(
 
     if !meta.has_branch {
         while off + 16u64 <= len {
-            let w0 = fp_read_word(ucode, off)
-            let w1 = fp_read_word(ucode, off + 4u64)
-            let w2 = fp_read_word(ucode, off + 8u64)
-            let w3 = fp_read_word(ucode, off + 12u64)
+            let (w0, w1, w2, w3) = fp_read_words4(ucode, off)
             off += 16u64
             let has_k = fp_has_const_word(w1, w2, w3)
             let const_off = off
@@ -3530,10 +3525,7 @@ priv fn hlsl_fp_emit_slow_into(
 
         while off + 16u64 <= len {
             let byte_off = off.to_u32()
-            let w0 = fp_read_word(ucode, off)
-            let w1 = fp_read_word(ucode, off + 4u64)
-            let w2 = fp_read_word(ucode, off + 8u64)
-            let w3 = fp_read_word(ucode, off + 12u64)
+            let (w0, w1, w2, w3) = fp_read_words4(ucode, off)
             off += 16u64
             let has_k = fp_has_const_word(w1, w2, w3)
             let const_off = off

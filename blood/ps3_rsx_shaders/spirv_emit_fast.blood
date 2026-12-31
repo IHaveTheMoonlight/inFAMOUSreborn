@@ -108,9 +108,20 @@ pub fn native_rsx_spv_emit_op(
 
     let word_count: u32 = count.to_u32() + 1u32
     out_words[start] = (word_count << 16u32) | opcode
+    let dst = start + 1u64
     let i: u64 = 0u64
+    while i + 8u64 <= count {
+        let v = std.simd.u32x8.load_slice(operands, i)
+        std.simd.u32x8.store_slice(v, mut out_words, dst + i)
+        i += 8u64
+    }
+    while i + 4u64 <= count {
+        let v = std.simd.u32x4.load_slice(operands, i)
+        std.simd.u32x4.store_slice(v, mut out_words, dst + i)
+        i += 4u64
+    }
     while i < count {
-        out_words[start + 1u64 + i] = operands[i]
+        out_words[dst + i] = operands[i]
         i += 1u64
     }
     end.to_i32()
@@ -160,6 +171,16 @@ pub fn native_rsx_spv_emit_string_op(
 
     let op_base: u64 = start + 1u64
     let pi: u64 = 0u64
+    while pi + 8u64 <= prefix_len {
+        let v = std.simd.u32x8.load_slice(prefix_operands, pi)
+        std.simd.u32x8.store_slice(v, mut out_words, op_base + pi)
+        pi += 8u64
+    }
+    while pi + 4u64 <= prefix_len {
+        let v = std.simd.u32x4.load_slice(prefix_operands, pi)
+        std.simd.u32x4.store_slice(v, mut out_words, op_base + pi)
+        pi += 4u64
+    }
     while pi < prefix_len {
         out_words[op_base + pi] = prefix_operands[pi]
         pi += 1u64
@@ -228,18 +249,19 @@ pub fn native_rsx_spv_validate_and_hash(
     }
 
     let limit: u64 = word_len.to_u64()
+    let ws = words[0u64..limit]
     let h: u64 = SPV_FNV1A_OFFSET_BASIS
 
-    let hi: u64 = 0u64
-    while hi < 5u64 {
-        h = spv_hash_word(h, words[hi])
-        hi += 1u64
-    }
+    h = spv_hash_word(h, ws[0u64])
+    h = spv_hash_word(h, ws[1u64])
+    h = spv_hash_word(h, ws[2u64])
+    h = spv_hash_word(h, ws[3u64])
+    h = spv_hash_word(h, ws[4u64])
 
     let pos: u64 = 5u64
     let insn_count: i32 = 0i32
     while pos < limit {
-        let w: u32 = words[pos]
+        let w: u32 = ws[pos]
         let wc: u32 = w >> 16u32
         if wc == 0u32 {
             return -1i32
@@ -250,7 +272,7 @@ pub fn native_rsx_spv_validate_and_hash(
         }
         let j: u64 = pos
         while j < next {
-            h = spv_hash_word(h, words[j])
+            h = spv_hash_word(h, ws[j])
             j += 1u64
         }
         insn_count += 1i32

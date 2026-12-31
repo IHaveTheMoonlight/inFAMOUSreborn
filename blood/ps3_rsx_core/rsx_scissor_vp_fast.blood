@@ -240,42 +240,29 @@ pub fn native_rsx_clip_outcode_batch(
     if zero_to_one_z != 0u32 {
         while i < n {
             let base = i * 4u64
-            let x = clip_xyzw[base]
-            let y = clip_xyzw[base + 1u64]
-            let z = clip_xyzw[base + 2u64]
-            let w = clip_xyzw[base + 3u64]
-            let neg_w = 0.0f32 - w
+            let p = std.simd.f32x4.load_slice(clip_xyzw, base)
+            let w = p.lane(3u64)
+            let wv = std.simd.f32x4.splat(w)
+            let neg_wv = std.simd.f32x4.splat(0.0f32 - w)
+            let lt = std.simd.boolx4.bitmask(p < neg_wv)
+            let gt = std.simd.boolx4.bitmask(p > wv)
+            let nan = std.simd.boolx4.bitmask(p != p)
+            let z = p.lane(2u64)
 
-            let code: u8 = 0u8
-            if x < neg_w {
-                code = code | 0x01u8
-            }
-            if x > w {
-                code = code | 0x02u8
-            }
-            if y < neg_w {
-                code = code | 0x04u8
-            }
-            if y > w {
-                code = code | 0x08u8
-            }
-            if z < 0.0f32 {
-                code = code | 0x10u8
-            }
-            if z > w {
-                code = code | 0x20u8
-            }
-            let bad = std.f32.is_nan(x) ||
-                std.f32.is_nan(y) ||
-                std.f32.is_nan(z) ||
-                std.f32.is_nan(w) ||
-                w <= 0.0f32
-            if bad {
-                code = code | 0x40u8
+            let code: u32 = (lt & 1u32)
+                | ((gt & 1u32) << 1u32)
+                | ((lt & 2u32) << 1u32)
+                | ((gt & 2u32) << 2u32)
+                | ((gt & 4u32) << 3u32)
+            let out_code: u32 = if z < 0.0f32 { code | 0x10u32 } else { code }
+            let final_code: u8 = if (nan & 0xFu32) != 0u32 || w <= 0.0f32 {
+                (out_code | 0x40u32).to_u8()
+            } else {
+                out_code.to_u8()
             }
 
-            out_codes[i] = code
-            if code == 0u8 {
+            out_codes[i] = final_code
+            if final_code == 0u8 {
                 inside = inside + 1i32
             }
             i = i + 1u64
@@ -285,42 +272,28 @@ pub fn native_rsx_clip_outcode_batch(
 
     while i < n {
         let base = i * 4u64
-        let x = clip_xyzw[base]
-        let y = clip_xyzw[base + 1u64]
-        let z = clip_xyzw[base + 2u64]
-        let w = clip_xyzw[base + 3u64]
-        let neg_w = 0.0f32 - w
+        let p = std.simd.f32x4.load_slice(clip_xyzw, base)
+        let w = p.lane(3u64)
+        let wv = std.simd.f32x4.splat(w)
+        let neg_wv = std.simd.f32x4.splat(0.0f32 - w)
+        let lt = std.simd.boolx4.bitmask(p < neg_wv)
+        let gt = std.simd.boolx4.bitmask(p > wv)
+        let nan = std.simd.boolx4.bitmask(p != p)
 
-        let code: u8 = 0u8
-        if x < neg_w {
-            code = code | 0x01u8
-        }
-        if x > w {
-            code = code | 0x02u8
-        }
-        if y < neg_w {
-            code = code | 0x04u8
-        }
-        if y > w {
-            code = code | 0x08u8
-        }
-        if z < neg_w {
-            code = code | 0x10u8
-        }
-        if z > w {
-            code = code | 0x20u8
-        }
-        let bad = std.f32.is_nan(x) ||
-            std.f32.is_nan(y) ||
-            std.f32.is_nan(z) ||
-            std.f32.is_nan(w) ||
-            w <= 0.0f32
-        if bad {
-            code = code | 0x40u8
+        let code: u32 = (lt & 1u32)
+            | ((gt & 1u32) << 1u32)
+            | ((lt & 2u32) << 1u32)
+            | ((gt & 2u32) << 2u32)
+            | ((lt & 4u32) << 2u32)
+            | ((gt & 4u32) << 3u32)
+        let final_code: u8 = if (nan & 0xFu32) != 0u32 || w <= 0.0f32 {
+            (code | 0x40u32).to_u8()
+        } else {
+            code.to_u8()
         }
 
-        out_codes[i] = code
-        if code == 0u8 {
+        out_codes[i] = final_code
+        if final_code == 0u8 {
             inside = inside + 1i32
         }
         i = i + 1u64

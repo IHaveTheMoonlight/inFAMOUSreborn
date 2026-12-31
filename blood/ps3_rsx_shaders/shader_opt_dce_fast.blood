@@ -86,8 +86,9 @@ pub fn native_rsx_shader_swizzle_is_identity(swz: u8, writemask: u8) -> u32 {
 // ----------------------------------------------------------------------------
 // Validate one DCE register operand (0..63 temp register or 0xFF unused).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn shader_opt_dce_reg_valid(reg: u8) -> bool {
     reg < SHADER_OPT_DCE_REG_LIMIT || reg == SHADER_OPT_DCE_REG_NONE
 }
@@ -140,6 +141,21 @@ pub fn native_rsx_shader_liveness_dce(
     // Validate every register operand up front so an error never leaves a
     // partially written out_keep buffer.
     let check: u64 = 0u64
+    let none8 = std.simd.u8x32.splat(SHADER_OPT_DCE_REG_NONE)
+    while check + 32u64 <= n {
+        let d = std.simd.u8x32.load_slice(def_reg, check)
+        let a = std.simd.u8x32.load_slice(use_a, check)
+        let b = std.simd.u8x32.load_slice(use_b, check)
+        let c = std.simd.u8x32.load_slice(use_c, check)
+        let valid = (std.simd.u8x32.in_range(d, 0u8, 63u8) | (d == none8))
+            & (std.simd.u8x32.in_range(a, 0u8, 63u8) | (a == none8))
+            & (std.simd.u8x32.in_range(b, 0u8, 63u8) | (b == none8))
+            & (std.simd.u8x32.in_range(c, 0u8, 63u8) | (c == none8))
+        if !std.simd.boolx32.all(valid) {
+            return -1i32
+        }
+        check += 32u64
+    }
     while check < n {
         if !shader_opt_dce_reg_valid(def_reg[check]) ||
            !shader_opt_dce_reg_valid(use_a[check]) ||

@@ -653,14 +653,23 @@ priv fn fp_srgb_to_linear1(x: f32) -> f32 {
     if c <= 0.04045f32 { c / 12.92f32 } else { std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32) }
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_find_instr_at_offset(prog: FpProgram, byte_off: u32) -> i32 {
-    for i in 0u64..prog.instrs.len() {
-        if prog.instrs[i].byte_off >= byte_off {
-            return i.to_i32()
+    // Instructions are emitted in ascending byte_off order; binary-search the
+    // first instruction at or past the target (len when the target is past end).
+    let lo: u64 = 0u64
+    let hi: u64 = prog.instrs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if prog.instrs[mid].byte_off < byte_off {
+            lo = mid + 1u64
+        } else {
+            hi = mid
         }
     }
-    prog.instrs.len().to_i32()
+    lo.to_i32()
 }
 
 pub fn eval_fp(

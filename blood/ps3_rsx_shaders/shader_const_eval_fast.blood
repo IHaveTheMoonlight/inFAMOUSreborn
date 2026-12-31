@@ -57,11 +57,9 @@ pub fn native_rsx_vp_scan_used_consts(
         return SHADER_CONST_EVAL_ERR_ARG
     }
 
-    let wi: u64 = 0u64
-    while wi < SHADER_CONST_EVAL_MASK_WORDS {
-        out_mask16[wi] = 0u32
-        wi += 1u64
-    }
+    let zero8 = std.simd.u32x8.splat(0u32)
+    std.simd.u32x8.store_slice(zero8, mut out_mask16, 0u64)
+    std.simd.u32x8.store_slice(zero8, mut out_mask16, 8u64)
 
     let input_mask: u32 = 0u32
     let output_mask: u32 = 0u32
@@ -273,6 +271,16 @@ pub fn native_rsx_mask16_popcount(mask16: [u32]) -> u32 {
     }
     let total: u32 = 0u32
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(mask16, i)
+        total += std.simd.u32x8.reduce_add(std.simd.u32x8.popcount(v))
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.u32x4.load_slice(mask16, i)
+        total += std.simd.u32x4.reduce_add(std.simd.u32x4.popcount(v))
+        i += 4u64
+    }
     while i < n {
         total += std.u32.popcount(mask16[i])
         i += 1u64
@@ -302,21 +310,25 @@ pub fn native_rsx_mask16_range_bounds(
     let found = false
     let lo: u32 = 0u32
     let hi: u32 = 0u32
+    let zero8 = std.simd.u32x8.splat(0u32)
     let i: u64 = 0u64
     while i < SHADER_CONST_EVAL_MASK_WORDS {
-        let bits = mask16[i]
-        if bits != 0u32 {
-            let base = i.to_u32() << 5u32
+        let words = std.simd.u32x8.load_slice(mask16, i)
+        let nz = std.simd.boolx8.bitmask(words != zero8)
+        if nz != 0u32 {
+            let first_idx = i + std.u32.trailing_zeros(nz).to_u64()
+            let last_idx = i + (31u32 - std.u32.leading_zeros(nz)).to_u64()
             if !found {
-                lo = base + std.u32.trailing_zeros(bits)
-                hi = base + (31u32 - std.u32.leading_zeros(bits))
+                lo = (first_idx.to_u32() << 5u32)
+                    + std.u32.trailing_zeros(mask16[first_idx])
                 found = true
-            } else {
-                let word_hi = base + (31u32 - std.u32.leading_zeros(bits))
-                if word_hi > hi { hi = word_hi }
             }
+            let last_bits = mask16[last_idx]
+            let word_hi = (last_idx.to_u32() << 5u32)
+                + (31u32 - std.u32.leading_zeros(last_bits))
+            if word_hi > hi { hi = word_hi }
         }
-        i += 1u64
+        i += 8u64
     }
 
     if !found {

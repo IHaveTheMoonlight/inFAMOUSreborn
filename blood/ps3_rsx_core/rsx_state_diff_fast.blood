@@ -215,13 +215,19 @@ pub fn native_rsx_diff_tex_units_16(prev_words: [u32], cur_words: [u32]) -> u32 
     let dirty: u32 = 0u32
     let unit: u64 = 0u64
     while unit < RSX_SD_TEX_UNITS {
-        let base = unit * RSX_SD_TEX_UNIT_WORDS
-        let p = std.simd.u32x8.load_slice(prev_words, base)
-        let c = std.simd.u32x8.load_slice(cur_words, base)
-        if std.simd.boolx8.bitmask(p != c) != 0u32 {
+        let base0 = unit * RSX_SD_TEX_UNIT_WORDS
+        let base1 = base0 + RSX_SD_TEX_UNIT_WORDS
+        let p0 = std.simd.u32x8.load_slice(prev_words, base0)
+        let c0 = std.simd.u32x8.load_slice(cur_words, base0)
+        let p1 = std.simd.u32x8.load_slice(prev_words, base1)
+        let c1 = std.simd.u32x8.load_slice(cur_words, base1)
+        if std.simd.boolx8.bitmask(p0 != c0) != 0u32 {
             dirty = dirty | (1u32 << unit.to_u32())
         }
-        unit = unit + 1u64
+        if std.simd.boolx8.bitmask(p1 != c1) != 0u32 {
+            dirty = dirty | (1u32 << (unit + 1u64).to_u32())
+        }
+        unit = unit + 2u64
     }
     dirty
 }

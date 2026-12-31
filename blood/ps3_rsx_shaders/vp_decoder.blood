@@ -369,6 +369,9 @@ pub const VP_VEC_USE_LUT: [u8; 32] = [
 pub const VP_SCA_USE_OK_MASK: u32 = 0x0001E0FFu32
 pub const VP_SCA_USE_SRC2_MASK: u32 = 0x0001E0FEu32
 
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_program_size_instrs(ucode: [u8]) -> u32 {
     let len = ucode.len()
     let off: u64 = 0u64
@@ -384,7 +387,9 @@ pub fn vp_program_size_instrs(ucode: [u8]) -> u32 {
     0u32
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_code_hash(ucode: [u8]) -> u64 {
     let len = ucode.len()
     let h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535056u32) // "VPS1"
@@ -404,7 +409,9 @@ pub fn vp_code_hash(ucode: [u8]) -> u64 {
     0u64
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_code_hash_u32(ucode: [u8]) -> u32 {
     let len = ucode.len()
     let h: u32 = FNV1A_32_OFFSET
@@ -423,7 +430,9 @@ pub fn vp_code_hash_u32(ucode: [u8]) -> u32 {
 }
 
 // Zero-allocation single-pass VP metadata scanner directly over raw [u8].
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_scan_meta_fast(ucode: [u8]) -> VpScanMeta {
     let h: u32 = FNV1A_32_OFFSET
     let input_mask: u32 = 0u32
@@ -506,7 +515,9 @@ pub fn vp_scan_meta_fast(ucode: [u8]) -> VpScanMeta {
     }
 }
 
+@inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_analyze_inputs(ucode: [u8]) -> Result<VpInputAnalysis, str> {
     let input_mask: u32 = 0u32
     let exact = true

@@ -437,46 +437,12 @@ static RSX_DSP_COLD_NOINLINE void rsx_dispatch_log_oob(u32 method, u32 arg)
     }
 }
 
-void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
+/* Callback/fold side of the dispatcher: anything past the plain register
+ * stores. Outlined so the hot transfer-constant and plain-state entry paths
+ * stay leaf and keep the argument in a GPR (the fold helpers otherwise pull
+ * GCC's allocator into XMM for the whole function). */
+static RSX_DSP_NOINLINE void rsx_dispatch_method_special(rsx_dispatch* rsx, u32 method, u32 arg)
 {
-    method &= 0xFFFFC;
-    const u32 idx = method >> 2;
-    /* regs[] covers methods 0..0xFFFC (subchannel bits included). A larger
-     * value is not a method -- and indexing with it wrote past regs[] into
-     * vp[] and constants[]: Tornado Outbreak's c[461] held two copies of a
-     * "load constant 461" command header, i.e. FIFO words stored as shader
-     * constants. Drop it, and say what it was. */
-    if (RSX_DSP_UNLIKELY(idx >= RSX_DSP_NUM_REGS)) {
-        rsx_dispatch_log_oob(method, arg);
-        return;
-    }
-    rsx->seen[idx]++;
-    rsx->regs[idx] = arg;
-
-    /* Transform constant upload window (hot: the bulk of submitted methods):
-     * word i of the burst writes constants[VP_UPLOAD_CONST_ID + i/4][i%4];
-     * the load pointer does NOT advance. */
-    if (RSX_DSP_LIKELY((method - M_VP_UPLOAD_CONST) < 32u * 4u)) {
-        const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
-        const u32 load_id = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
-        const u32 slot = load_id + (word >> 2);
-        if (RSX_DSP_LIKELY(slot < RSX_DSP_NUM_CONSTANTS))
-            rsx->constants[slot][word & 3] = arg;
-        if (RSX_DSP_UNLIKELY(s_const_log_lo != -1))
-            rsx_dispatch_const_log(slot, word, arg, method, load_id);
-        return;
-    }
-
-    /* Plain low state writes (surface, alpha/blend/depth/stencil, shader
-     * state, viewport) need no folding; skip the execution switch entirely. */
-    if (method < 0x0A80u)
-        return;
-
-    /* Fragment/vertex texture blocks and constant vertex-attribute 4F slots
-     * are plain register writes: no folding and no execution callbacks. */
-    if (method >= 0x1A00u && method < 0x1D00u)
-        return;
-
     /* Draw/attribute state block: only the four execution methods in
      * 0x1800..0x183C do anything beyond the plain register store. */
     if (method >= 0x1600u && method < 0x1880u) {
@@ -600,6 +566,49 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     }
     if (method < 0x0B00u)
         vtx_const_fold_scaled4s(rsx, method, arg);
+}
+
+void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
+{
+    method &= 0xFFFFC;
+    const u32 idx = method >> 2;
+    /* regs[] covers methods 0..0xFFFC (subchannel bits included). A larger
+     * value is not a method -- and indexing with it wrote past regs[] into
+     * vp[] and constants[]: Tornado Outbreak's c[461] held two copies of a
+     * "load constant 461" command header, i.e. FIFO words stored as shader
+     * constants. Drop it, and say what it was. */
+    if (RSX_DSP_UNLIKELY(idx >= RSX_DSP_NUM_REGS)) {
+        rsx_dispatch_log_oob(method, arg);
+        return;
+    }
+    rsx->seen[idx]++;
+    rsx->regs[idx] = arg;
+
+    /* Transform constant upload window (hot: the bulk of submitted methods):
+     * word i of the burst writes constants[VP_UPLOAD_CONST_ID + i/4][i%4];
+     * the load pointer does NOT advance. */
+    if (RSX_DSP_LIKELY((method - M_VP_UPLOAD_CONST) < 32u * 4u)) {
+        const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
+        const u32 load_id = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
+        const u32 slot = load_id + (word >> 2);
+        if (RSX_DSP_LIKELY(slot < RSX_DSP_NUM_CONSTANTS))
+            rsx->constants[slot][word & 3] = arg;
+        if (RSX_DSP_UNLIKELY(s_const_log_lo != -1))
+            rsx_dispatch_const_log(slot, word, arg, method, load_id);
+        return;
+    }
+
+    /* Plain low state writes (surface, alpha/blend/depth/stencil, shader
+     * state, viewport) need no folding; skip the execution switch entirely. */
+    if (method < 0x0A80u)
+        return;
+
+    /* Fragment/vertex texture blocks and constant vertex-attribute 4F slots
+     * are plain register writes: no folding and no execution callbacks. */
+    if (method >= 0x1A00u && method < 0x1D00u)
+        return;
+
+    rsx_dispatch_method_special(rsx, method, arg);
 }
 
 /* ---- getters ----------------------------------------------------------- */

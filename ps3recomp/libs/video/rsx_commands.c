@@ -87,16 +87,19 @@ _Static_assert(sizeof(((rsx_state*)0)->vertex_data4f[0]) == 16, "vdata4f vec4");
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RSX_FORCEINLINE __attribute__((always_inline)) inline
+#define RSX_NOINLINE __attribute__((noinline))
 #define RSX_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define RSX_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define RSX_INLINE_MEMCPY __builtin_memcpy
 #elif defined(_MSC_VER)
 #define RSX_FORCEINLINE __forceinline
+#define RSX_NOINLINE __declspec(noinline)
 #define RSX_LIKELY(x)   (x)
 #define RSX_UNLIKELY(x) (x)
 #define RSX_INLINE_MEMCPY memcpy
 #else
 #define RSX_FORCEINLINE inline
+#define RSX_NOINLINE
 #define RSX_LIKELY(x)   (x)
 #define RSX_UNLIKELY(x) (x)
 #define RSX_INLINE_MEMCPY memcpy
@@ -995,7 +998,7 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX int process_texture_unit_write(
     /* Already queued for bind: overwrite directly, no change test or b8 probe
      * needed (the bind path re-checks the format when it flushes the unit). */
     if (state->texture_dirty_mask & umask) {
-        if (*slot != data) *slot = data;
+        *slot = data;
         return 0;
     }
     if (*slot == data &&
@@ -1278,6 +1281,29 @@ static RSX_COLD_NOINLINE void rsx_log_label_write(u32 addr, u32 val, u32 raw)
     if (_l < 8) { _l++; fprintf(stderr, "[RSX] label write @0x%08X = 0x%08X (sync fence, raw 0x%08X)\n", addr, val, raw); }
 }
 
+/* NV406E semaphore / label write state shared by the generic method path and
+ * the command-buffer one-word fast path. */
+static u32 s_sem_off = 0;
+static int s_label_log_n = 0;
+static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_sem_label_write(u32 data)
+{
+    extern void vm_write32(uint32_t a, uint32_t v);
+    if (g_rsx_vtx_sync) g_rsx_vtx_sync();
+    const u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
+    const u32 addr = VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu);
+    vm_write32(addr, val);
+    if (RSX_UNLIKELY(s_label_log_n < 8)) {
+        s_label_log_n++;
+        rsx_log_label_write(addr, val, data);
+    }
+}
+static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_sem_write_raw(u32 data)
+{
+    extern void vm_write32(uint32_t a, uint32_t v);
+    if (g_rsx_vtx_sync) g_rsx_vtx_sync();
+    vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
+}
+
 static RSX_COLD_NOINLINE void rsx_log_aa_control(u32 data, u32 fp)
 {
     static u32 seen[32];
@@ -1557,7 +1583,9 @@ static RSX_COLD_NOINLINE void rsx_log_unknown_method_dbg(u32 method, u32 data)
  * change state between the arguments of one packet, so this is exactly the per-argument handler below with the counts
  * summed. Only used when the back end set g_rsx_dcoal_ok (it splits/chunks counts > 256 itself). */
 volatile int g_rsx_dcoal_ok = 0;
-void rsx_draw_index_run(rsx_state* state, u32 first, u32 count)
+/* Outlined debug/milestone path for indexed draws: the hot entry point below
+ * stays a leaf and tail-calls the backend when no extra diagnostics are active. */
+static RSX_NOINLINE void rsx_draw_index_run_extras(rsx_state* state, u32 first, u32 count)
 {
     frame_vert_account(state, count);
     ps3_ms_fast("rsx:draw_indexed");
@@ -1565,6 +1593,88 @@ void rsx_draw_index_run(rsx_state* state, u32 first, u32 count)
     if (__builtin_expect(bk != NULL && bk->draw_indexed != NULL, 1)) {
         rsx_stencil_log(state);
         bk->draw_indexed(bk->userdata, state->primitive_type, first, count);
+    }
+}
+void rsx_draw_index_run(rsx_state* state, u32 first, u32 count)
+{
+    if (RSX_UNLIKELY(s_frame_draws_on != 0 || g_ms_enabled != 0 || s_stencil_log_cap != 0)) {
+        rsx_draw_index_run_extras(state, first, count);
+        return;
+    }
+    rsx_backend* const bk = s_backend;
+    if (__builtin_expect(bk != NULL && bk->draw_indexed != NULL, 1))
+        bk->draw_indexed(bk->userdata, state->primitive_type, first, count);
+}
+
+/* Dirty-state flush for BEGIN_END(prim != 0). Outlined so the common clean
+ * path of rsx_begin_draw_fast remains a compact leaf instead of carrying a
+ * full 6-register save/stack frame around callbacks that are usually idle. */
+static RSX_NOINLINE void rsx_begin_draw_flush(rsx_state* state, rsx_backend* bk)
+{
+    /* Collapse the 7 cold state dirty flags into a single predicted-not-taken branch. */
+    const int cold_dirty = state->surface_dirty | state->viewport_dirty |
+                           state->blend_dirty | state->depth_dirty |
+                           state->stencil_dirty | state->color_mask_dirty |
+                           state->alpha_dirty;
+    if (cold_dirty != 0) {
+        void* const ud = bk->userdata;
+        if (state->surface_dirty) {
+            state->surface_dirty = 0;
+            if (bk->set_render_target) bk->set_render_target(ud, state);
+        }
+        if (state->viewport_dirty) {
+            state->viewport_dirty = 0;
+            if (bk->set_viewport) bk->set_viewport(ud, state);
+        }
+        if (state->blend_dirty) {
+            state->blend_dirty = 0;
+            if (bk->set_blend) bk->set_blend(ud, state);
+        }
+        if (state->depth_dirty | state->stencil_dirty) {
+            state->depth_dirty = 0;
+            state->stencil_dirty = 0;
+            if (bk->set_depth_stencil) bk->set_depth_stencil(ud, state);
+        }
+        if (state->color_mask_dirty) {
+            state->color_mask_dirty = 0;
+            if (bk->set_color_mask) bk->set_color_mask(ud, state);
+        }
+        if (state->alpha_dirty) {
+            state->alpha_dirty = 0;
+            if (bk->set_alpha_test) bk->set_alpha_test(ud, state);
+        }
+    }
+    if (RSX_UNLIKELY(state->shader_dirty != 0)) {
+        state->shader_dirty = 0;
+        if (bk->set_shader) bk->set_shader(bk->userdata, state);
+    }
+    if (state->vertex_dirty) {
+        state->vertex_dirty = 0;
+        if (bk->set_vertex_attribs) bk->set_vertex_attribs(bk->userdata, state);
+    }
+    if (state->texture_dirty) {
+        state->texture_dirty = 0;
+        void (*const bind_fn)(void*, u32, const rsx_texture_state*) = bk->bind_texture;
+        u32 tm = state->texture_dirty_mask;
+        state->texture_dirty_mask = 0;
+        if (RSX_LIKELY(bind_fn != NULL)) {
+            void* const ud = bk->userdata;
+            while (tm) {
+                const u32 i = (u32)__builtin_ctz(tm);
+                tm &= tm - 1u;
+                rsx_texture_state* const tex = &state->textures[i];
+                const u32 base_fmt = (tex->format >> 8) & 0x9Fu;
+                bind_fn(ud, i, tex);
+                if (RSX_UNLIKELY(base_fmt == 0x81u)) {
+                    g_rsx_tex_b8_maybe = 1;
+                } else if (RSX_UNLIKELY(g_rsx_tex_b8_maybe != 0 &&
+                                        (tex->image_rect & 0xFFFFu) != 0u &&
+                                        (tex->image_rect >> 16) != 0u)) {
+                    g_rsx_tex_b8_maybe = 0;
+                }
+                tex->dirty = 0;
+            }
+        }
     }
 }
 /* Wave 27: fast SET_BEGIN_END(prim != 0) directly from cellGcmSys.c O(1) switch (bypasses rsx_process_method) */
@@ -1577,99 +1687,51 @@ void rsx_begin_draw_fast(rsx_state* state, u32 data)
     if (RSX_UNLIKELY(state->imm_count != 0u)) state->imm_count = 0;
     rsx_backend* const bk = s_backend;
     if (RSX_LIKELY(bk != NULL)) {
-        /* Collapse the 7 cold state dirty flags into a single predicted-not-taken branch. */
-        const int cold_dirty = state->surface_dirty | state->viewport_dirty |
-                               state->blend_dirty | state->depth_dirty |
-                               state->stencil_dirty | state->color_mask_dirty |
-                               state->alpha_dirty;
-        if (RSX_UNLIKELY(cold_dirty != 0)) {
-            void* const ud = bk->userdata;
-            if (state->surface_dirty) {
-                state->surface_dirty = 0;
-                if (bk->set_render_target) bk->set_render_target(ud, state);
-            }
-            if (state->viewport_dirty) {
-                state->viewport_dirty = 0;
-                if (bk->set_viewport) bk->set_viewport(ud, state);
-            }
-            if (state->blend_dirty) {
-                state->blend_dirty = 0;
-                if (bk->set_blend) bk->set_blend(ud, state);
-            }
-            if (state->depth_dirty | state->stencil_dirty) {
-                state->depth_dirty = 0;
-                state->stencil_dirty = 0;
-                if (bk->set_depth_stencil) bk->set_depth_stencil(ud, state);
-            }
-            if (state->color_mask_dirty) {
-                state->color_mask_dirty = 0;
-                if (bk->set_color_mask) bk->set_color_mask(ud, state);
-            }
-            if (state->alpha_dirty) {
-                state->alpha_dirty = 0;
-                if (bk->set_alpha_test) bk->set_alpha_test(ud, state);
-            }
-        }
-        if (RSX_UNLIKELY(state->shader_dirty != 0)) {
-            state->shader_dirty = 0;
-            if (bk->set_shader) bk->set_shader(bk->userdata, state);
-        }
-        if (state->vertex_dirty) {
-            state->vertex_dirty = 0;
-            if (bk->set_vertex_attribs) bk->set_vertex_attribs(bk->userdata, state);
-        }
-        if (state->texture_dirty) {
-            state->texture_dirty = 0;
-            void (*const bind_fn)(void*, u32, const rsx_texture_state*) = bk->bind_texture;
-            u32 tm = state->texture_dirty_mask;
-            state->texture_dirty_mask = 0;
-            if (RSX_LIKELY(bind_fn != NULL)) {
-                void* const ud = bk->userdata;
-                while (tm) {
-                    const u32 i = (u32)__builtin_ctz(tm);
-                    tm &= tm - 1u;
-                    rsx_texture_state* const tex = &state->textures[i];
-                    const u32 base_fmt = (tex->format >> 8) & 0x9Fu;
-                    bind_fn(ud, i, tex);
-                    if (RSX_UNLIKELY(base_fmt == 0x81u)) {
-                        g_rsx_tex_b8_maybe = 1;
-                    } else if (RSX_UNLIKELY(g_rsx_tex_b8_maybe != 0 &&
-                                            (tex->image_rect & 0xFFFFu) != 0u &&
-                                            (tex->image_rect >> 16) != 0u)) {
-                        g_rsx_tex_b8_maybe = 0;
-                    }
-                    tex->dirty = 0;
-                }
-            }
-        }
+        const int any_dirty = state->surface_dirty | state->viewport_dirty |
+                              state->blend_dirty | state->depth_dirty |
+                              state->stencil_dirty | state->color_mask_dirty |
+                              state->alpha_dirty | state->shader_dirty |
+                              state->vertex_dirty | state->texture_dirty;
+        if (RSX_UNLIKELY(any_dirty != 0))
+            rsx_begin_draw_flush(state, bk);
     }
 }
 
-int rsx_process_method(rsx_state* state, u32 method, u32 data)
+/* Hot transform-constant window (0x1F00..0x1FFC, minus the two aliasing
+ * single-address methods). Shared by the leaf entry point and its traced
+ * cold-path shim. */
+static RSX_COLD_NOINLINE void rsx_process_tconst_debug(rsx_state* state, u32 slot, u32 lane, u32 data)
 {
-    static u32 s_sem_off = 0;
-    if (RSX_UNLIKELY(s_any_trace != 0))
-        rsx_trace_init_and_run(state, method, data);
-
-    /* Fast path for the two highest-frequency register blocks (strictly disjoint from
-     * the single-address state methods 0x1FC0 and 0x1FF4 that alias this window). */
-    if (RSX_LIKELY((method - NV4097_SET_TRANSFORM_CONSTANT) < 64u * 4u &&
-        method != 0x1FC0u && method != NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK)) {
-        const u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
-        const u32 slot = state->transform_constant_load + (reg_offset >> 2);
-        const u32 lane = reg_offset & 3u;
-        if (RSX_LIKELY(slot < RSX_MAX_VERTEX_CONSTANTS)) {
-            if (RSX_UNLIKELY(s_tconst_dbg_active != 0)) {
-                float f; memcpy(&f, &data, 4);
-                rsx_log_tconst(state->transform_constant_load, slot, lane, f);
-            }
-            rsx_tconst_store_word(state, slot, lane, data);
+    float f;
+    memcpy(&f, &data, 4);
+    rsx_log_tconst(state->transform_constant_load, slot, lane, f);
+    rsx_tconst_store_word(state, slot, lane, data);
+}
+static RSX_FORCEINLINE int rsx_process_tconst_fast(rsx_state* state, u32 method, u32 data)
+{
+    const u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
+    const u32 slot = state->transform_constant_load + (reg_offset >> 2);
+    const u32 lane = reg_offset & 3u;
+    if (RSX_LIKELY(slot < RSX_MAX_VERTEX_CONSTANTS)) {
+        if (RSX_UNLIKELY(s_tconst_dbg_active != 0)) {
+            rsx_process_tconst_debug(state, slot, lane, data);
+            return 0;
         }
-        return 0;
+        rsx_tconst_store_word(state, slot, lane, data);
     }
-    if ((method - NV4097_SET_TEXTURE_OFFSET) < RSX_MAX_TEXTURES * 0x20u)
-        return process_texture_method(state, method, data);
+    return 0;
+}
+static RSX_FORCEINLINE int rsx_process_tconst_window(u32 method)
+{
+    return (method - NV4097_SET_TRANSFORM_CONSTANT) < 64u * 4u &&
+           method != 0x1FC0u && method != NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK;
+}
 
+/* Everything below the two hot register blocks. Outlined so the public entry
+ * stays a leaf for the overwhelmingly common transform-constant and texture
+ * writes instead of paying a prologue/stack frame for rare callback paths. */
+static RSX_NOINLINE int rsx_process_method_rest(rsx_state* state, u32 method, u32 data)
+{
     /* Fast switch for single-address NV4097/NV406E methods. */
     switch (method) {
     case NV4097_SET_INDEX_ARRAY_ADDRESS:
@@ -1717,23 +1779,14 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         }
         return 0;
     case 0x1D6C:
-        if (s_sem_off != data) s_sem_off = data;
+        s_sem_off = data;
         return 0;
-    case 0x1D70: {
-        extern void vm_write32(uint32_t a, uint32_t v);
-        if (g_rsx_vtx_sync) g_rsx_vtx_sync();
-        const u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
-        const u32 addr = VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu);
-        vm_write32(addr, val);
-        { static int _l = 0; if (RSX_UNLIKELY(_l < 8)) { _l++; rsx_log_label_write(addr, val, data); } }
+    case 0x1D70:
+        rsx_sem_label_write(data);
         return 0;
-    }
-    case 0x1D74: {
-        extern void vm_write32(uint32_t a, uint32_t v);
-        if (g_rsx_vtx_sync) g_rsx_vtx_sync();
-        vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
+    case 0x1D74:
+        rsx_sem_write_raw(data);
         return 0;
-    }
     case NV4097_SET_VIEWPORT_HORIZONTAL: {
         const u32 vx = data & 0xFFFFu;
         const u32 vw = (data >> 16) & 0xFFFFu;
@@ -2151,6 +2204,33 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     return -1;
 }
 
+/* Cold shim for RSX_MHIST/RSX_TRACE/IMM_MTRACE builds: trace exactly as before,
+ * then run the same hot-window checks and generic path. */
+static RSX_COLD_NOINLINE int rsx_process_method_traced(rsx_state* state, u32 method, u32 data)
+{
+    rsx_trace_init_and_run(state, method, data);
+    if (RSX_LIKELY(rsx_process_tconst_window(method)))
+        return rsx_process_tconst_fast(state, method, data);
+    if ((method - NV4097_SET_TEXTURE_OFFSET) < RSX_MAX_TEXTURES * 0x20u)
+        return process_texture_method(state, method, data);
+    return rsx_process_method_rest(state, method, data);
+}
+
+int rsx_process_method(rsx_state* state, u32 method, u32 data)
+{
+    if (RSX_UNLIKELY(s_any_trace != 0))
+        return rsx_process_method_traced(state, method, data);
+
+    /* Fast path for the two highest-frequency register blocks (strictly disjoint from
+     * the single-address state methods 0x1FC0 and 0x1FF4 that alias this window). */
+    if (RSX_LIKELY(rsx_process_tconst_window(method)))
+        return rsx_process_tconst_fast(state, method, data);
+    if ((method - NV4097_SET_TEXTURE_OFFSET) < RSX_MAX_TEXTURES * 0x20u)
+        return process_texture_method(state, method, data);
+
+    return rsx_process_method_rest(state, method, data);
+}
+
 /* ---------------------------------------------------------------------------
  * Command buffer parsing
  * -----------------------------------------------------------------------*/
@@ -2422,6 +2502,548 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_stencil_log_cmd(const rsx_state* s
 #define RSX_FVA_CMD      frame_vert_account
 #define RSX_SLOG_CMD     rsx_stencil_log
 #endif
+
+static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_stencil_burst_fast(
+    rsx_state* state, u32 method, const u32* args, u32 n);
+
+/* Structured increasing-packet handlers, outlined from the command loop so
+ * its hot transform-constant/draw/state paths keep a compact register set
+ * (especially on clang, which otherwise hoists every inlined field address
+ * into loop-carried spills). Return 1 when consumed, 0 to use the generic
+ * per-word fallback. */
+static RSX_CMD_NOAVX RSX_NOINLINE int rsx_cmd_increasing_one_fast(
+    rsx_state* state, u32 method, u32 d)
+{
+                    /* Every remaining structured window is a whole 64-byte
+                     * method block, so one bucket switch dispatches them all
+                     * without a chain of range checks. */
+                    switch (method >> 6) {
+                    case 0x24u: /* 0x0900..0x093C: vertex texture 0/1 */
+                    case 0x25u: /* 0x0940..0x097C: vertex texture 2/3 */
+                    {
+                        const u32 base = method - NV4097_SET_VERTEX_TEXTURE_OFFSET;
+                        process_vertex_texture_unit_write(state, base >> 5, base & 0x1Fu, d);
+                        return 1;
+                    }
+
+                    case 0x2Eu: /* 0x0B80..0x0BBC */
+                    case 0x2Fu: /* 0x0BC0..0x0BFC: transform program upload */
+                    {
+                        const u32 w = state->vp_ucode_write;
+                        if (RSX_LIKELY(w <= sizeof(state->vp_ucode) - 4u)) {
+                            u32 old;
+                            RSX_CMD_MEMCPY(&old, &state->vp_ucode[w], 4u);
+                            const int grew = (w + 4u > state->vp_ucode_bytes);
+                            if (old != d || grew) {
+                                RSX_CMD_MEMCPY(&state->vp_ucode[w], &d, 4u);
+                                if (grew) state->vp_ucode_bytes = w + 4u;
+                                g_rsx_vp_gen++;
+                                state->vp_dirty = 1;
+                            }
+                            state->vp_ucode_write = w + 4u;
+                        }
+                        return 1;
+                    }
+
+                    case 0x5Au: /* 0x1680..0x16BC: vertex attribute offsets */
+                        process_vertex_attrib_offset(state, (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2, d);
+                        return 1;
+
+                    case 0x5Du: /* 0x1740..0x177C: vertex attribute formats */
+                        process_vertex_attrib_format(state, (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2, d);
+                        return 1;
+
+                    case 0x61u: /* 0x1840..0x187C: texture CONTROL3 */
+                        process_texture_control3_unit(state, (method - NV4097_SET_TEXTURE_CONTROL3) >> 2, d);
+                        return 1;
+
+                    case 0x62u: /* 0x1880..0x18BC */
+                    case 0x63u: /* 0x18C0..0x18FC: constant vertex attributes 2f/2s */
+                    {
+                        const u32 idx  = (method - 0x1880u) >> 3;
+                        const u32 lane = ((method - 0x1880u) >> 2) & 1u;
+                        u32 old_bits;
+                        RSX_CMD_MEMCPY(&old_bits, &state->vertex_data4f[idx][lane], 4u);
+                        int chg = (old_bits != d);
+                        if (chg) RSX_CMD_MEMCPY(&state->vertex_data4f[idx][lane], &d, 4u);
+                        if (lane == 1u) {
+                            u32 z, w;
+                            RSX_CMD_MEMCPY(&z, &state->vertex_data4f[idx][2], 4u);
+                            RSX_CMD_MEMCPY(&w, &state->vertex_data4f[idx][3], 4u);
+                            if (z != 0u || w != 0x3F800000u) {
+                                z = 0u; w = 0x3F800000u;
+                                RSX_CMD_MEMCPY(&state->vertex_data4f[idx][2], &z, 4u);
+                                RSX_CMD_MEMCPY(&state->vertex_data4f[idx][3], &w, 4u);
+                                chg = 1;
+                            }
+                        }
+                        if (chg) g_rsx_vattr_gen++;
+                        if (idx == 0u && lane == 1u && state->in_begin_end &&
+                            state->imm_count < RSX_IMM_MAX_VERTS)
+                            rsx_imm_capture_vertex(state);
+                        return 1;
+                    }
+
+                    case 0x65u: /* 0x1940..0x197C: constant vertex attributes 4ub */
+                    {
+                        const u32 idx = (method - 0x1940u) >> 2;
+                        if (RSX_DC_VTX4UB(state->vertex_data4f[idx], d))
+                            g_rsx_vattr_gen++;
+                        return 1;
+                    }
+
+                    case 0x70u: /* 0x1C00..0x1C3C */
+                    case 0x71u: /* 0x1C40..0x1C7C */
+                    case 0x72u: /* 0x1C80..0x1CBC */
+                    case 0x73u: /* 0x1CC0..0x1CFC: constant vertex attributes 4f */
+                    {
+                        if (RSX_UNLIKELY(s_vdata_dbg_on != 0)) {
+                            if (s_vdata_dbg_on < 0) rsx_init_vdata_dbg();
+                            if (s_vdata_dbg_on != 0) return 0;
+                        }
+                        const u32 idx  = (method - 0x1C00u) >> 4;
+                        const u32 lane = ((method - 0x1C00u) >> 2) & 3u;
+                        if (rsx_store_f32_bits_if_changed(&state->vertex_data4f[idx][lane], d))
+                            g_rsx_vattr_gen++;
+                        if (idx == 0u && lane == 3u && state->in_begin_end &&
+                            state->imm_count < RSX_IMM_MAX_VERTS)
+                            rsx_imm_capture_vertex(state);
+                        return 1;
+                    }
+
+                    default:
+                        return 0;
+                    }
+    return 0;
+}
+
+static RSX_CMD_NOAVX RSX_NOINLINE int rsx_cmd_increasing_block_fast(
+    rsx_state* state, u32 method, const u32* args, u32 n)
+{
+                if (n == 2u && method == NV4097_SET_INDEX_ARRAY_ADDRESS) {
+                    if (state->index_array_offset != args[0]) state->index_array_offset = args[0];
+                    if (state->index_array_dma != args[1]) state->index_array_dma = args[1];
+                    return 1;
+                }
+
+                const u32 last_method = method + (n - 1u) * 4u;
+
+                /* 1. Transform constants (0x1EFC..0x1FBC; strictly below 0x1FC0/0x1FF4). */
+                if (RSX_LIKELY(method >= NV4097_SET_TRANSFORM_CONSTANT_LOAD &&
+                    last_method < 0x1FC0u)) {
+                    if (RSX_UNLIKELY(s_tconst_block_dbg != 0)) {
+                        if (s_tconst_dbg_on < 0 || s_seq_dbg_on < 0 || s_load_dbg_on < 0)
+                            rsx_init_tconst_dbg();
+                        if (s_tconst_block_dbg != 0)
+                            return 0;
+                    }
+                    u32 i0 = 0u;
+                    u32 ld = state->transform_constant_load;
+                    if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
+                        ld = args[0];
+                        i0 = 1u;
+                        if (state->transform_constant_load != ld) state->transform_constant_load = ld;
+                    }
+                    if (RSX_LIKELY(ld < RSX_MAX_VERTEX_CONSTANTS)) {
+                        const u32 r0 = (method + i0 * 4u - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
+                        const u32 base = ld * 4u + r0;
+                        u32 tc_n = n - i0;
+                        if (RSX_LIKELY(base < RSX_MAX_VERTEX_CONSTANTS * 4u)) {
+                            if (RSX_UNLIKELY(base + tc_n > RSX_MAX_VERTEX_CONSTANTS * 4u))
+                                tc_n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
+                            if (tc_n != 0u)
+                                rsx_diff_copy_tconst_bulk_cmd(state, base, args + i0, tc_n);
+                        }
+                    }
+                    return 1;
+                }
+
+                switch (method >> 6) {
+                case 0x08u: /* 0x0200..0x023C: surface A cluster */
+                    if (method >= NV4097_SET_SURFACE_CLIP_HORIZONTAL &&
+                        last_method <= NV4097_SET_SURFACE_COLOR_TARGET) {
+                        for (u32 i = 0; i < n; i++)
+                            (void)process_surface_method(state, method + i * 4u, args[i]);
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x0Au: /* 0x0280..0x02BC: surface C/D cluster */
+                    if (method >= NV4097_SET_SURFACE_PITCH_C &&
+                        last_method <= NV4097_SET_SURFACE_COLOR_DOFFSET) {
+                        for (u32 i = 0; i < n; i++)
+                            (void)process_surface_method(state, method + i * 4u, args[i]);
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x0Cu: /* 0x0300..0x033C: alpha test, blend */
+                    if (method >= NV4097_SET_ALPHA_TEST_ENABLE && last_method <= NV4097_SET_ALPHA_REF) {
+                        int chg = 0;
+                        for (u32 i = 0; i < n; i++) {
+                            const u32 m = method + i * 4u, d = args[i];
+                            if (m == NV4097_SET_ALPHA_TEST_ENABLE) { const int v = d ? 1 : 0; if (state->alpha_test_enable != v) { state->alpha_test_enable = v; chg = 1; } }
+                            else if (m == NV4097_SET_ALPHA_FUNC) { if (state->alpha_func != d) { state->alpha_func = d; chg = 1; } }
+                            else { if (state->alpha_ref != d) { state->alpha_ref = d; chg = 1; } }
+                        }
+                        if (chg) state->alpha_dirty = 1;
+                        return 1;
+                    }
+                    if (method >= NV4097_SET_BLEND_ENABLE && last_method <= NV4097_SET_BLEND_FUNC_DFACTOR) {
+                        int chg = 0;
+                        for (u32 i = 0; i < n; i++) {
+                            const u32 m = method + i * 4u, d = args[i];
+                            if (m == NV4097_SET_BLEND_ENABLE) { const int v = d ? 1 : 0; if (state->blend_enable != v) { state->blend_enable = v; chg = 1; } }
+                            else if (m == NV4097_SET_BLEND_FUNC_SFACTOR) { if (state->blend_sfactor != d) { state->blend_sfactor = d; chg = 1; } }
+                            else { if (state->blend_dfactor != d) { state->blend_dfactor = d; chg = 1; } }
+                        }
+                        if (chg) state->blend_dirty = 1;
+                        return 1;
+                    }
+                    if (method >= NV4097_SET_STENCIL_TEST_ENABLE && last_method <= 0x0364u) {
+                        rsx_stencil_burst_fast(state, method, args, n);
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x0Du: /* 0x0340..0x037C: two-sided stencil tail */
+                    if (method >= NV4097_SET_STENCIL_TEST_ENABLE && last_method <= 0x0364u) {
+                        rsx_stencil_burst_fast(state, method, args, n);
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x23u: /* 0x08C0..0x08FC: scissor pair */
+                    if (method == NV4097_SET_SCISSOR_HORIZONTAL && last_method == NV4097_SET_SCISSOR_VERTICAL) {
+                        const u32 d0 = args[0], d1 = args[1];
+                        const u32 sx = d0 & 0xFFFFu, sw = d0 >> 16;
+                        const u32 sy = d1 & 0xFFFFu, sh = d1 >> 16;
+                        if (state->scissor_x != sx || state->scissor_w != sw) {
+                            state->scissor_x = sx; state->scissor_w = sw;
+                        }
+                        if (state->scissor_y != sy || state->scissor_h != sh) {
+                            state->scissor_y = sy; state->scissor_h = sh;
+                        }
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x24u:
+                case 0x25u: /* 0x0900..0x097C: vertex texture blocks */
+                    if (method >= NV4097_SET_VERTEX_TEXTURE_OFFSET &&
+                        last_method < NV4097_SET_VERTEX_TEXTURE_OFFSET + RSX_MAX_VERTEX_TEXTURES * 0x20u) {
+                        int any_chg = 0;
+                        u32 i = 0u;
+                        while (i < n) {
+                            const u32 base = (method + i * 4u) - NV4097_SET_VERTEX_TEXTURE_OFFSET;
+                            const u32 unit = base >> 5;
+                            const u32 reg = base & 0x1Fu;
+                            const u32 space = (0x20u - reg) >> 2;
+                            const u32 rem = n - i;
+                            const u32 take = (rem < space) ? rem : space;
+                            rsx_texture_state* const tex = &state->vertex_textures[unit];
+                            int uchg = 0;
+                            for (u32 k = 0; k < take; k++) {
+                                const u32 r = reg + k * 4u;
+                                u32* const slot = (r == 0x10u) ? &tex->control3 : (&tex->offset + (r >> 2));
+                                if (*slot != args[i + k]) {
+                                    *slot = args[i + k];
+                                    uchg = 1;
+                                }
+                            }
+                            if (uchg) {
+                                tex->dirty = 1;
+                                any_chg = 1;
+                            }
+                            i += take;
+                        }
+                        if (any_chg)
+                            state->texture_dirty = 1;
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x28u: /* 0x0A00..0x0A3C: viewport H/V, offset/scale */
+                    if (method == NV4097_SET_VIEWPORT_HORIZONTAL && last_method == NV4097_SET_VIEWPORT_VERTICAL) {
+                        const u32 d0 = args[0], d1 = args[1];
+                        const u32 vx = d0 & 0xFFFFu, vw = d0 >> 16;
+                        const u32 vy = d1 & 0xFFFFu, vh = d1 >> 16;
+                        int chg = 0;
+                        if (state->viewport_x != vx || state->viewport_w != vw) {
+                            state->viewport_x = vx; state->viewport_w = vw; chg = 1;
+                        }
+                        if (state->viewport_y != vy || state->viewport_h != vh) {
+                            state->viewport_y = vy; state->viewport_h = vh; chg = 1;
+                        }
+                        if (chg) state->viewport_dirty = 1;
+                        return 1;
+                    }
+                    if (method >= 0x0A20u && last_method < 0x0A30u) {
+                        RSX_DCB_U32((u8*)&state->viewport_offset[0] + (method - 0x0A20u), args, n);
+                        return 1;
+                    }
+                    if (method >= 0x0A30u && last_method < 0x0A40u) {
+                        RSX_DCB_U32((u8*)&state->viewport_scale[0] + (method - 0x0A30u), args, n);
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x29u: /* 0x0A40..0x0A7C: depth func/mask/test */
+                    if (method >= NV4097_SET_DEPTH_FUNC && last_method <= NV4097_SET_DEPTH_TEST_ENABLE) {
+                        int chg = 0;
+                        for (u32 i = 0; i < n; i++) {
+                            const u32 m = method + i * 4u, d = args[i];
+                            if (m == NV4097_SET_DEPTH_FUNC) { if (state->depth_func != d) { state->depth_func = d; chg = 1; } }
+                            else if (m == NV4097_SET_DEPTH_MASK) { const int v = d ? 1 : 0; if (state->depth_mask != v) { state->depth_mask = v; chg = 1; } }
+                            else { const int v = d ? 1 : 0; if (state->depth_test_enable != v) { state->depth_test_enable = v; chg = 1; } }
+                        }
+                        if (chg) state->depth_dirty = 1;
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x2Eu:
+                case 0x2Fu: /* 0x0B80..0x0BFC: VP microcode upload */
+                    if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
+                        last_method < NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u) {
+                        const u32 wp = state->vp_ucode_write;
+                        const u32 bytes = n * 4u;
+                        if (RSX_LIKELY(wp <= sizeof(state->vp_ucode) - bytes)) {
+                            const u32 old_bytes = state->vp_ucode_bytes;
+                            const u32 end = wp + bytes;
+                            u32 changed = 0u;
+                            u32 n_old = 0u;
+                            if (old_bytes > wp) {
+                                const u32 avail = (old_bytes - wp) >> 2;
+                                n_old = (avail < n) ? avail : n;
+                                if (n_old != 0u)
+                                    changed += (u32)rsx_diff_copy_bytes_u32_bulk_cmd(&state->vp_ucode[wp], args, n_old);
+                            }
+                            if (n_old < n) {
+                                const u32 extra = n - n_old;
+                                RSX_CMD_MEMCPY(&state->vp_ucode[wp + n_old * 4u], args + n_old, extra * 4u);
+                                changed += extra;
+                                state->vp_ucode_bytes = end;
+                            }
+                            state->vp_ucode_write = end;
+                            if (changed != 0u) {
+                                g_rsx_vp_gen += changed;
+                                state->vp_dirty = 1;
+                            }
+                            return 1;
+                        }
+                    }
+                    return 0;
+
+                case 0x5Au: /* 0x1680..0x16BC: vertex attribute offsets */
+                    if (method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
+                        last_method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+                        const u32 index0 = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
+                        u32 chg = 0u;
+                        for (u32 i = 0; i < n; i++) {
+                            rsx_vertex_attrib* const attr = &state->vertex_attribs[index0 + i];
+                            if (attr->offset != args[i]) {
+                                attr->offset = args[i];
+                                chg++;
+                            }
+                        }
+                        if (chg != 0u) {
+                            state->vertex_dirty = 1;
+                            g_rsx_vattr_gen += chg;
+                        }
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x5Du: /* 0x1740..0x177C: vertex attribute formats */
+                    if (method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT &&
+                        last_method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+                        const u32 index0 = (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
+                        u32 chg = 0u;
+                        for (u32 i = 0; i < n; i++) {
+                            const u32 d = args[i];
+                            rsx_vertex_attrib* const attr = &state->vertex_attribs[index0 + i];
+                            if (attr->format != d) {
+                                const u32 size = (d >> 4) & 0xFu;
+                                attr->type      = d & 0xFu;
+                                attr->size      = size;
+                                attr->stride    = (d >> 8) & 0xFFu;
+                                attr->frequency = (d >> 16) & 0xFFFFu;
+                                attr->enabled   = (size != 0);
+                                attr->format    = d;
+                                chg++;
+                            }
+                        }
+                        if (chg != 0u) {
+                            state->vertex_dirty = 1;
+                            g_rsx_vattr_gen += chg;
+                        }
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x60u: /* 0x1800..0x183C: cull face / front face pair */
+                    if (method == NV4097_SET_CULL_FACE && last_method == NV4097_SET_FRONT_FACE) {
+                        const u32 d0 = args[0], d1 = args[1];
+                        if (state->cull_face != d0) state->cull_face = d0;
+                        if (state->front_face != d1) state->front_face = d1;
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x61u: /* 0x1840..0x187C: texture CONTROL3 sampler pitch/depth */
+                    if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
+                        last_method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4u) {
+                        const u32 unit0 = (method - NV4097_SET_TEXTURE_CONTROL3) >> 2;
+                        u32 dmask = 0u;
+                        for (u32 i = 0; i < n; i++) {
+                            rsx_texture_state* const tex = &state->textures[unit0 + i];
+                            if (tex->control3 != args[i]) {
+                                tex->control3 = args[i];
+                                tex->dirty = 1;
+                                dmask |= (1u << (unit0 + i));
+                            }
+                        }
+                        if (dmask) {
+                            state->texture_dirty_mask |= dmask;
+                            state->texture_dirty = 1;
+                        }
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x68u:
+                case 0x69u:
+                case 0x6Au:
+                case 0x6Bu:
+                case 0x6Cu:
+                case 0x6Du:
+                case 0x6Eu:
+                case 0x6Fu: /* 0x1A00..0x1BFC: fragment texture blocks */
+                    if (method >= NV4097_SET_TEXTURE_OFFSET &&
+                        last_method < NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u) {
+                        /* Neither the dirty mask nor the B8 probe flag can change
+                         * inside this packet; snapshot them once. */
+                        const u32 dirty_mask0 = state->texture_dirty_mask;
+                        const int b8_maybe = g_rsx_tex_b8_maybe;
+                        if (((method - NV4097_SET_TEXTURE_OFFSET) & 0x1Fu) == 0u && (n & 7u) == 0u) {
+                            const u32 unit0 = (method - NV4097_SET_TEXTURE_OFFSET) >> 5;
+                            const u32 units = n >> 3;
+                            u32 dmask = 0u;
+                            for (u32 u = 0; u < units; u++) {
+                                const u32 unit = unit0 + u;
+                                const u32 umask = 1u << unit;
+                                rsx_texture_state* const tex = &state->textures[unit];
+                                if (dirty_mask0 & umask) {
+                                    RSX_ST_TEX8(tex, args + u * 8u);
+                                } else if (RSX_DC_TEX8(tex, args + u * 8u) ||
+                                           RSX_UNLIKELY(b8_maybe || ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
+                                    tex->dirty = 1;
+                                    dmask |= umask;
+                                }
+                            }
+                            if (dmask) {
+                                state->texture_dirty_mask |= dmask;
+                                state->texture_dirty = 1;
+                            }
+                            return 1;
+                        }
+                        u32 dmask = 0u;
+                        u32 i = 0u;
+                        while (i < n) {
+                            const u32 base = (method + i * 4u) - NV4097_SET_TEXTURE_OFFSET;
+                            const u32 unit = base >> 5;
+                            const u32 reg = base & 0x1Fu;
+                            const u32 space = (0x20u - reg) >> 2;
+                            const u32 rem = n - i;
+                            const u32 take = (rem < space) ? rem : space;
+                            rsx_texture_state* const tex = &state->textures[unit];
+                            const u32 umask = 1u << unit;
+                            if (dirty_mask0 & umask) {
+                                /* Unit already queued for bind: overwrite without
+                                 * change detection; dirty flags are already set. */
+                                if (take == 8u && reg == 0u) {
+                                    RSX_ST_TEX8(tex, args + i);
+                                } else {
+                                    RSX_CMD_MEMCPY(&tex->offset + (reg >> 2), args + i, take * 4u);
+                                }
+                                i += take;
+                                continue;
+                            }
+                            int uchg;
+                            if (take == 8u && reg == 0u) {
+                                uchg = RSX_DC_TEX8(tex, args + i);
+                            } else {
+                                uchg = RSX_DCB_U32((u8*)(&tex->offset + (reg >> 2)), args + i, take);
+                            }
+                            if (uchg || RSX_UNLIKELY(b8_maybe || ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
+                                tex->dirty = 1;
+                                dmask |= umask;
+                            }
+                            i += take;
+                        }
+                        if (dmask) {
+                            state->texture_dirty_mask |= dmask;
+                            state->texture_dirty = 1;
+                        }
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x65u: /* 0x1940..0x197C: constant vertex attributes 4ub burst */
+                    if (method >= 0x1940u &&
+                        last_method < 0x1940u + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+                        const u32 idx0 = (method - 0x1940u) >> 2;
+                        u32 chg = 0u;
+                        for (u32 i = 0; i < n; i++) {
+                            if (RSX_DC_VTX4UB(state->vertex_data4f[idx0 + i], args[i]))
+                                chg++;
+                        }
+                        if (chg != 0u)
+                            g_rsx_vattr_gen += chg;
+                        return 1;
+                    }
+                    return 0;
+
+                case 0x70u:
+                case 0x71u:
+                case 0x72u:
+                case 0x73u: /* 0x1C00..0x1CFC: constant vertex attributes 4f */
+                    if (method >= 0x1C00u &&
+                        last_method < 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u) {
+                        if (RSX_UNLIKELY(s_vdata_dbg_on != 0)) {
+                            if (s_vdata_dbg_on < 0) rsx_init_vdata_dbg();
+                            if (s_vdata_dbg_on != 0) return 0;
+                        }
+                        if (RSX_LIKELY(!state->in_begin_end)) {
+                            u8* const dst = (u8*)state->vertex_data4f + (method - 0x1C00u);
+                            const u32 chg = (u32)rsx_diff_copy_bytes_u32_bulk_cmd(dst, args, n);
+                            if (chg != 0u)
+                                g_rsx_vattr_gen += chg;
+                            return 1;
+                        }
+                        /* Immediate-mode attribute stream: preserve per-word
+                         * dirty accounting and capture attribute 0's completed
+                         * vec4 as the next vertex. */
+                        for (u32 i = 0; i < n; i++) {
+                            const u32 rel = (method + i * 4u) - 0x1C00u;
+                            const u32 idx = rel >> 4;
+                            const u32 lane = (rel >> 2) & 3u;
+                            if (rsx_store_f32_bits_if_changed(&state->vertex_data4f[idx][lane], args[i]))
+                                g_rsx_vattr_gen++;
+                            if (idx == 0u && lane == 3u && state->imm_count < RSX_IMM_MAX_VERTS)
+                                rsx_imm_capture_vertex(state);
+                        }
+                        return 1;
+                    }
+                    return 0;
+
+                default:
+                    return 0;
+                }
+
+    return 0;
+}
 
 /* Command-loop variant of ps3_ms_fast: the AVX2 caller is pinned to
  * sse4.1,no-avx, so the header's plain inline would be outlined with VEX
@@ -2751,6 +3373,30 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_state1_fast(rsx_state* state, u32 m
             state->shader_dirty = 1;
         }
         return 1;
+    case 0x0050u:
+        if (g_rsx_vtx_sync) g_rsx_vtx_sync();
+        g_rsx_last_reference = data;
+        return 1;
+    case 0x1D6Cu:
+        s_sem_off = data;
+        return 1;
+    case 0x1D70u:
+        rsx_sem_label_write(data);
+        return 1;
+    case 0x1D74u:
+        rsx_sem_write_raw(data);
+        return 1;
+    case 0x1D7Cu: {
+        extern u32 g_rsx_aa_control;
+        const int chg = (g_rsx_aa_control != data);
+        if (chg) g_rsx_aa_control = data;
+        if (RSX_UNLIKELY(s_aa_ns < 32 && (chg || s_aa_ns == 0)))
+            rsx_log_aa_control(data, state->shader_program);
+        return 1;
+    }
+    case 0xE920u:
+    case 0xE924u:
+        return 1;
     default:
         break;
     }
@@ -2864,6 +3510,19 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                             void (*const draw_indexed_fn)(void*, u32, u32, u32) =
                                 (bk != NULL) ? bk->draw_indexed : NULL;
                             void* const ud = (bk != NULL) ? bk->userdata : NULL;
+                            const int extras = (s_frame_draws_on != 0) |
+                                               (g_ms_enabled != 0) |
+                                               (s_stencil_log_cap != 0);
+                            if (RSX_LIKELY(!extras)) {
+                                if (RSX_LIKELY(draw_indexed_fn != NULL)) {
+                                    for (u32 i = 0; i < n; i++) {
+                                        const u32 d = args[i];
+                                        draw_indexed_fn(ud, state->primitive_type,
+                                                        d & 0xFFFFFFu, (d >> 24) + 1u);
+                                    }
+                                }
+                                continue;
+                            }
                             for (u32 i = 0; i < n; i++) {
                                 const u32 d = args[i];
                                 const u32 first = d & 0xFFFFFFu;
@@ -2883,6 +3542,20 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                         void (*const draw_arrays_fn)(void*, u32, u32, u32) =
                             (bk != NULL) ? bk->draw_arrays : NULL;
                         void* const ud = (bk != NULL) ? bk->userdata : NULL;
+                        const int extras = (s_frame_draws_on != 0) |
+                                           (g_ms_enabled != 0) |
+                                           (s_stencil_log_cap != 0) |
+                                           (s_draw_log_active != 0);
+                        if (RSX_LIKELY(!extras)) {
+                            if (RSX_LIKELY(draw_arrays_fn != NULL)) {
+                                for (u32 i = 0; i < n; i++) {
+                                    const u32 d = args[i];
+                                    draw_arrays_fn(ud, state->primitive_type,
+                                                   d & 0xFFFFFFu, (d >> 24) + 1u);
+                                }
+                            }
+                            continue;
+                        }
                         for (u32 i = 0; i < n; i++) {
                             const u32 d = args[i];
                             const u32 first = d & 0xFFFFFFu;
@@ -2929,530 +3602,14 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                     if (rsx_state1_fast(state, method, d))
                         continue;
 
-                    /* Every remaining structured window is a whole 64-byte
-                     * method block, so one bucket switch dispatches them all
-                     * without a chain of range checks. */
-                    switch (method >> 6) {
-                    case 0x24u: /* 0x0900..0x093C: vertex texture 0/1 */
-                    case 0x25u: /* 0x0940..0x097C: vertex texture 2/3 */
-                    {
-                        const u32 base = method - NV4097_SET_VERTEX_TEXTURE_OFFSET;
-                        process_vertex_texture_unit_write(state, base >> 5, base & 0x1Fu, d);
+                    if (rsx_cmd_increasing_one_fast(state, method, d))
                         continue;
-                    }
-
-                    case 0x2Eu: /* 0x0B80..0x0BBC */
-                    case 0x2Fu: /* 0x0BC0..0x0BFC: transform program upload */
-                    {
-                        const u32 w = state->vp_ucode_write;
-                        if (RSX_LIKELY(w <= sizeof(state->vp_ucode) - 4u)) {
-                            u32 old;
-                            RSX_CMD_MEMCPY(&old, &state->vp_ucode[w], 4u);
-                            const int grew = (w + 4u > state->vp_ucode_bytes);
-                            if (old != d || grew) {
-                                RSX_CMD_MEMCPY(&state->vp_ucode[w], &d, 4u);
-                                if (grew) state->vp_ucode_bytes = w + 4u;
-                                g_rsx_vp_gen++;
-                                state->vp_dirty = 1;
-                            }
-                            state->vp_ucode_write = w + 4u;
-                        }
-                        continue;
-                    }
-
-                    case 0x5Au: /* 0x1680..0x16BC: vertex attribute offsets */
-                        process_vertex_attrib_offset(state, (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2, d);
-                        continue;
-
-                    case 0x5Du: /* 0x1740..0x177C: vertex attribute formats */
-                        process_vertex_attrib_format(state, (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2, d);
-                        continue;
-
-                    case 0x61u: /* 0x1840..0x187C: texture CONTROL3 */
-                        process_texture_control3_unit(state, (method - NV4097_SET_TEXTURE_CONTROL3) >> 2, d);
-                        continue;
-
-                    case 0x62u: /* 0x1880..0x18BC */
-                    case 0x63u: /* 0x18C0..0x18FC: constant vertex attributes 2f/2s */
-                    {
-                        const u32 idx  = (method - 0x1880u) >> 3;
-                        const u32 lane = ((method - 0x1880u) >> 2) & 1u;
-                        u32 old_bits;
-                        RSX_CMD_MEMCPY(&old_bits, &state->vertex_data4f[idx][lane], 4u);
-                        int chg = (old_bits != d);
-                        if (chg) RSX_CMD_MEMCPY(&state->vertex_data4f[idx][lane], &d, 4u);
-                        if (lane == 1u) {
-                            u32 z, w;
-                            RSX_CMD_MEMCPY(&z, &state->vertex_data4f[idx][2], 4u);
-                            RSX_CMD_MEMCPY(&w, &state->vertex_data4f[idx][3], 4u);
-                            if (z != 0u || w != 0x3F800000u) {
-                                z = 0u; w = 0x3F800000u;
-                                RSX_CMD_MEMCPY(&state->vertex_data4f[idx][2], &z, 4u);
-                                RSX_CMD_MEMCPY(&state->vertex_data4f[idx][3], &w, 4u);
-                                chg = 1;
-                            }
-                        }
-                        if (chg) g_rsx_vattr_gen++;
-                        if (idx == 0u && lane == 1u && state->in_begin_end &&
-                            state->imm_count < RSX_IMM_MAX_VERTS)
-                            rsx_imm_capture_vertex(state);
-                        continue;
-                    }
-
-                    case 0x65u: /* 0x1940..0x197C: constant vertex attributes 4ub */
-                    {
-                        const u32 idx = (method - 0x1940u) >> 2;
-                        if (RSX_DC_VTX4UB(state->vertex_data4f[idx], d))
-                            g_rsx_vattr_gen++;
-                        continue;
-                    }
-
-                    case 0x70u: /* 0x1C00..0x1C3C */
-                    case 0x71u: /* 0x1C40..0x1C7C */
-                    case 0x72u: /* 0x1C80..0x1CBC */
-                    case 0x73u: /* 0x1CC0..0x1CFC: constant vertex attributes 4f */
-                    {
-                        if (RSX_UNLIKELY(s_vdata_dbg_on != 0)) {
-                            if (s_vdata_dbg_on < 0) rsx_init_vdata_dbg();
-                            if (s_vdata_dbg_on != 0) goto slow_increasing;
-                        }
-                        const u32 idx  = (method - 0x1C00u) >> 4;
-                        const u32 lane = ((method - 0x1C00u) >> 2) & 3u;
-                        if (rsx_store_f32_bits_if_changed(&state->vertex_data4f[idx][lane], d))
-                            g_rsx_vattr_gen++;
-                        if (idx == 0u && lane == 3u && state->in_begin_end &&
-                            state->imm_count < RSX_IMM_MAX_VERTS)
-                            rsx_imm_capture_vertex(state);
-                        continue;
-                    }
-
-                    default:
-                        goto slow_increasing;
-                    }
+                    goto slow_increasing;
                 }
 
-                if (n == 2u && method == NV4097_SET_INDEX_ARRAY_ADDRESS) {
-                    if (state->index_array_offset != args[0]) state->index_array_offset = args[0];
-                    if (state->index_array_dma != args[1]) state->index_array_dma = args[1];
+                if (rsx_cmd_increasing_block_fast(state, method, args, n))
                     continue;
-                }
-
-                const u32 last_method = method + (n - 1u) * 4u;
-
-                /* 1. Transform constants (0x1EFC..0x1FBC; strictly below 0x1FC0/0x1FF4). */
-                if (RSX_LIKELY(method >= NV4097_SET_TRANSFORM_CONSTANT_LOAD &&
-                    last_method < 0x1FC0u)) {
-                    if (RSX_UNLIKELY(s_tconst_block_dbg != 0)) {
-                        if (s_tconst_dbg_on < 0 || s_seq_dbg_on < 0 || s_load_dbg_on < 0)
-                            rsx_init_tconst_dbg();
-                        if (s_tconst_block_dbg != 0)
-                            goto slow_increasing;
-                    }
-                    u32 i0 = 0u;
-                    u32 ld = state->transform_constant_load;
-                    if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
-                        ld = args[0];
-                        i0 = 1u;
-                        if (state->transform_constant_load != ld) state->transform_constant_load = ld;
-                    }
-                    if (RSX_LIKELY(ld < RSX_MAX_VERTEX_CONSTANTS)) {
-                        const u32 r0 = (method + i0 * 4u - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
-                        const u32 base = ld * 4u + r0;
-                        u32 tc_n = n - i0;
-                        if (RSX_LIKELY(base < RSX_MAX_VERTEX_CONSTANTS * 4u)) {
-                            if (RSX_UNLIKELY(base + tc_n > RSX_MAX_VERTEX_CONSTANTS * 4u))
-                                tc_n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
-                            if (tc_n != 0u)
-                                rsx_diff_copy_tconst_bulk_cmd(state, base, args + i0, tc_n);
-                        }
-                    }
-                    continue;
-                }
-
-                switch (method >> 6) {
-                case 0x08u: /* 0x0200..0x023C: surface A cluster */
-                    if (method >= NV4097_SET_SURFACE_CLIP_HORIZONTAL &&
-                        last_method <= NV4097_SET_SURFACE_COLOR_TARGET) {
-                        for (u32 i = 0; i < n; i++)
-                            (void)process_surface_method(state, method + i * 4u, args[i]);
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x0Au: /* 0x0280..0x02BC: surface C/D cluster */
-                    if (method >= NV4097_SET_SURFACE_PITCH_C &&
-                        last_method <= NV4097_SET_SURFACE_COLOR_DOFFSET) {
-                        for (u32 i = 0; i < n; i++)
-                            (void)process_surface_method(state, method + i * 4u, args[i]);
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x0Cu: /* 0x0300..0x033C: alpha test, blend */
-                    if (method >= NV4097_SET_ALPHA_TEST_ENABLE && last_method <= NV4097_SET_ALPHA_REF) {
-                        int chg = 0;
-                        for (u32 i = 0; i < n; i++) {
-                            const u32 m = method + i * 4u, d = args[i];
-                            if (m == NV4097_SET_ALPHA_TEST_ENABLE) { const int v = d ? 1 : 0; if (state->alpha_test_enable != v) { state->alpha_test_enable = v; chg = 1; } }
-                            else if (m == NV4097_SET_ALPHA_FUNC) { if (state->alpha_func != d) { state->alpha_func = d; chg = 1; } }
-                            else { if (state->alpha_ref != d) { state->alpha_ref = d; chg = 1; } }
-                        }
-                        if (chg) state->alpha_dirty = 1;
-                        continue;
-                    }
-                    if (method >= NV4097_SET_BLEND_ENABLE && last_method <= NV4097_SET_BLEND_FUNC_DFACTOR) {
-                        int chg = 0;
-                        for (u32 i = 0; i < n; i++) {
-                            const u32 m = method + i * 4u, d = args[i];
-                            if (m == NV4097_SET_BLEND_ENABLE) { const int v = d ? 1 : 0; if (state->blend_enable != v) { state->blend_enable = v; chg = 1; } }
-                            else if (m == NV4097_SET_BLEND_FUNC_SFACTOR) { if (state->blend_sfactor != d) { state->blend_sfactor = d; chg = 1; } }
-                            else { if (state->blend_dfactor != d) { state->blend_dfactor = d; chg = 1; } }
-                        }
-                        if (chg) state->blend_dirty = 1;
-                        continue;
-                    }
-                    if (method >= NV4097_SET_STENCIL_TEST_ENABLE && last_method <= 0x0364u) {
-                        rsx_stencil_burst_fast(state, method, args, n);
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x0Du: /* 0x0340..0x037C: two-sided stencil tail */
-                    if (method >= NV4097_SET_STENCIL_TEST_ENABLE && last_method <= 0x0364u) {
-                        rsx_stencil_burst_fast(state, method, args, n);
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x23u: /* 0x08C0..0x08FC: scissor pair */
-                    if (method == NV4097_SET_SCISSOR_HORIZONTAL && last_method == NV4097_SET_SCISSOR_VERTICAL) {
-                        const u32 d0 = args[0], d1 = args[1];
-                        const u32 sx = d0 & 0xFFFFu, sw = d0 >> 16;
-                        const u32 sy = d1 & 0xFFFFu, sh = d1 >> 16;
-                        if (state->scissor_x != sx || state->scissor_w != sw) {
-                            state->scissor_x = sx; state->scissor_w = sw;
-                        }
-                        if (state->scissor_y != sy || state->scissor_h != sh) {
-                            state->scissor_y = sy; state->scissor_h = sh;
-                        }
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x24u:
-                case 0x25u: /* 0x0900..0x097C: vertex texture blocks */
-                    if (method >= NV4097_SET_VERTEX_TEXTURE_OFFSET &&
-                        last_method < NV4097_SET_VERTEX_TEXTURE_OFFSET + RSX_MAX_VERTEX_TEXTURES * 0x20u) {
-                        int any_chg = 0;
-                        u32 i = 0u;
-                        while (i < n) {
-                            const u32 base = (method + i * 4u) - NV4097_SET_VERTEX_TEXTURE_OFFSET;
-                            const u32 unit = base >> 5;
-                            const u32 reg = base & 0x1Fu;
-                            const u32 space = (0x20u - reg) >> 2;
-                            const u32 rem = n - i;
-                            const u32 take = (rem < space) ? rem : space;
-                            rsx_texture_state* const tex = &state->vertex_textures[unit];
-                            int uchg = 0;
-                            for (u32 k = 0; k < take; k++) {
-                                const u32 r = reg + k * 4u;
-                                u32* const slot = (r == 0x10u) ? &tex->control3 : (&tex->offset + (r >> 2));
-                                if (*slot != args[i + k]) {
-                                    *slot = args[i + k];
-                                    uchg = 1;
-                                }
-                            }
-                            if (uchg) {
-                                tex->dirty = 1;
-                                any_chg = 1;
-                            }
-                            i += take;
-                        }
-                        if (any_chg)
-                            state->texture_dirty = 1;
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x28u: /* 0x0A00..0x0A3C: viewport H/V, offset/scale */
-                    if (method == NV4097_SET_VIEWPORT_HORIZONTAL && last_method == NV4097_SET_VIEWPORT_VERTICAL) {
-                        const u32 d0 = args[0], d1 = args[1];
-                        const u32 vx = d0 & 0xFFFFu, vw = d0 >> 16;
-                        const u32 vy = d1 & 0xFFFFu, vh = d1 >> 16;
-                        int chg = 0;
-                        if (state->viewport_x != vx || state->viewport_w != vw) {
-                            state->viewport_x = vx; state->viewport_w = vw; chg = 1;
-                        }
-                        if (state->viewport_y != vy || state->viewport_h != vh) {
-                            state->viewport_y = vy; state->viewport_h = vh; chg = 1;
-                        }
-                        if (chg) state->viewport_dirty = 1;
-                        continue;
-                    }
-                    if (method >= 0x0A20u && last_method < 0x0A30u) {
-                        RSX_DCB_U32((u8*)&state->viewport_offset[0] + (method - 0x0A20u), args, n);
-                        continue;
-                    }
-                    if (method >= 0x0A30u && last_method < 0x0A40u) {
-                        RSX_DCB_U32((u8*)&state->viewport_scale[0] + (method - 0x0A30u), args, n);
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x29u: /* 0x0A40..0x0A7C: depth func/mask/test */
-                    if (method >= NV4097_SET_DEPTH_FUNC && last_method <= NV4097_SET_DEPTH_TEST_ENABLE) {
-                        int chg = 0;
-                        for (u32 i = 0; i < n; i++) {
-                            const u32 m = method + i * 4u, d = args[i];
-                            if (m == NV4097_SET_DEPTH_FUNC) { if (state->depth_func != d) { state->depth_func = d; chg = 1; } }
-                            else if (m == NV4097_SET_DEPTH_MASK) { const int v = d ? 1 : 0; if (state->depth_mask != v) { state->depth_mask = v; chg = 1; } }
-                            else { const int v = d ? 1 : 0; if (state->depth_test_enable != v) { state->depth_test_enable = v; chg = 1; } }
-                        }
-                        if (chg) state->depth_dirty = 1;
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x2Eu:
-                case 0x2Fu: /* 0x0B80..0x0BFC: VP microcode upload */
-                    if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
-                        last_method < NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u) {
-                        const u32 wp = state->vp_ucode_write;
-                        const u32 bytes = n * 4u;
-                        if (RSX_LIKELY(wp <= sizeof(state->vp_ucode) - bytes)) {
-                            const u32 old_bytes = state->vp_ucode_bytes;
-                            const u32 end = wp + bytes;
-                            u32 changed = 0u;
-                            u32 n_old = 0u;
-                            if (old_bytes > wp) {
-                                const u32 avail = (old_bytes - wp) >> 2;
-                                n_old = (avail < n) ? avail : n;
-                                if (n_old != 0u)
-                                    changed += (u32)rsx_diff_copy_bytes_u32_bulk_cmd(&state->vp_ucode[wp], args, n_old);
-                            }
-                            if (n_old < n) {
-                                const u32 extra = n - n_old;
-                                RSX_CMD_MEMCPY(&state->vp_ucode[wp + n_old * 4u], args + n_old, extra * 4u);
-                                changed += extra;
-                                state->vp_ucode_bytes = end;
-                            }
-                            state->vp_ucode_write = end;
-                            if (changed != 0u) {
-                                g_rsx_vp_gen += changed;
-                                state->vp_dirty = 1;
-                            }
-                            continue;
-                        }
-                    }
-                    goto slow_increasing;
-
-                case 0x5Au: /* 0x1680..0x16BC: vertex attribute offsets */
-                    if (method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
-                        last_method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u) {
-                        const u32 index0 = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
-                        u32 chg = 0u;
-                        for (u32 i = 0; i < n; i++) {
-                            rsx_vertex_attrib* const attr = &state->vertex_attribs[index0 + i];
-                            if (attr->offset != args[i]) {
-                                attr->offset = args[i];
-                                chg++;
-                            }
-                        }
-                        if (chg != 0u) {
-                            state->vertex_dirty = 1;
-                            g_rsx_vattr_gen += chg;
-                        }
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x5Du: /* 0x1740..0x177C: vertex attribute formats */
-                    if (method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT &&
-                        last_method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u) {
-                        const u32 index0 = (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
-                        u32 chg = 0u;
-                        for (u32 i = 0; i < n; i++) {
-                            const u32 d = args[i];
-                            rsx_vertex_attrib* const attr = &state->vertex_attribs[index0 + i];
-                            if (attr->format != d) {
-                                const u32 size = (d >> 4) & 0xFu;
-                                attr->type      = d & 0xFu;
-                                attr->size      = size;
-                                attr->stride    = (d >> 8) & 0xFFu;
-                                attr->frequency = (d >> 16) & 0xFFFFu;
-                                attr->enabled   = (size != 0);
-                                attr->format    = d;
-                                chg++;
-                            }
-                        }
-                        if (chg != 0u) {
-                            state->vertex_dirty = 1;
-                            g_rsx_vattr_gen += chg;
-                        }
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x60u: /* 0x1800..0x183C: cull face / front face pair */
-                    if (method == NV4097_SET_CULL_FACE && last_method == NV4097_SET_FRONT_FACE) {
-                        const u32 d0 = args[0], d1 = args[1];
-                        if (state->cull_face != d0) state->cull_face = d0;
-                        if (state->front_face != d1) state->front_face = d1;
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x61u: /* 0x1840..0x187C: texture CONTROL3 sampler pitch/depth */
-                    if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
-                        last_method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4u) {
-                        const u32 unit0 = (method - NV4097_SET_TEXTURE_CONTROL3) >> 2;
-                        u32 dmask = 0u;
-                        for (u32 i = 0; i < n; i++) {
-                            rsx_texture_state* const tex = &state->textures[unit0 + i];
-                            if (tex->control3 != args[i]) {
-                                tex->control3 = args[i];
-                                tex->dirty = 1;
-                                dmask |= (1u << (unit0 + i));
-                            }
-                        }
-                        if (dmask) {
-                            state->texture_dirty_mask |= dmask;
-                            state->texture_dirty = 1;
-                        }
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x68u:
-                case 0x69u:
-                case 0x6Au:
-                case 0x6Bu:
-                case 0x6Cu:
-                case 0x6Du:
-                case 0x6Eu:
-                case 0x6Fu: /* 0x1A00..0x1BFC: fragment texture blocks */
-                    if (method >= NV4097_SET_TEXTURE_OFFSET &&
-                        last_method < NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u) {
-                        /* Neither the dirty mask nor the B8 probe flag can change
-                         * inside this packet; snapshot them once. */
-                        const u32 dirty_mask0 = state->texture_dirty_mask;
-                        const int b8_maybe = g_rsx_tex_b8_maybe;
-                        if (((method - NV4097_SET_TEXTURE_OFFSET) & 0x1Fu) == 0u && (n & 7u) == 0u) {
-                            const u32 unit0 = (method - NV4097_SET_TEXTURE_OFFSET) >> 5;
-                            const u32 units = n >> 3;
-                            u32 dmask = 0u;
-                            for (u32 u = 0; u < units; u++) {
-                                const u32 unit = unit0 + u;
-                                const u32 umask = 1u << unit;
-                                rsx_texture_state* const tex = &state->textures[unit];
-                                if (dirty_mask0 & umask) {
-                                    RSX_ST_TEX8(tex, args + u * 8u);
-                                } else if (RSX_DC_TEX8(tex, args + u * 8u) ||
-                                           RSX_UNLIKELY(b8_maybe || ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
-                                    tex->dirty = 1;
-                                    dmask |= umask;
-                                }
-                            }
-                            if (dmask) {
-                                state->texture_dirty_mask |= dmask;
-                                state->texture_dirty = 1;
-                            }
-                            continue;
-                        }
-                        u32 dmask = 0u;
-                        u32 i = 0u;
-                        while (i < n) {
-                            const u32 base = (method + i * 4u) - NV4097_SET_TEXTURE_OFFSET;
-                            const u32 unit = base >> 5;
-                            const u32 reg = base & 0x1Fu;
-                            const u32 space = (0x20u - reg) >> 2;
-                            const u32 rem = n - i;
-                            const u32 take = (rem < space) ? rem : space;
-                            rsx_texture_state* const tex = &state->textures[unit];
-                            const u32 umask = 1u << unit;
-                            if (dirty_mask0 & umask) {
-                                /* Unit already queued for bind: overwrite without
-                                 * change detection; dirty flags are already set. */
-                                if (take == 8u && reg == 0u) {
-                                    RSX_ST_TEX8(tex, args + i);
-                                } else {
-                                    RSX_CMD_MEMCPY(&tex->offset + (reg >> 2), args + i, take * 4u);
-                                }
-                                i += take;
-                                continue;
-                            }
-                            int uchg;
-                            if (take == 8u && reg == 0u) {
-                                uchg = RSX_DC_TEX8(tex, args + i);
-                            } else {
-                                uchg = RSX_DCB_U32((u8*)(&tex->offset + (reg >> 2)), args + i, take);
-                            }
-                            if (uchg || RSX_UNLIKELY(b8_maybe || ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
-                                tex->dirty = 1;
-                                dmask |= umask;
-                            }
-                            i += take;
-                        }
-                        if (dmask) {
-                            state->texture_dirty_mask |= dmask;
-                            state->texture_dirty = 1;
-                        }
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x65u: /* 0x1940..0x197C: constant vertex attributes 4ub burst */
-                    if (method >= 0x1940u &&
-                        last_method < 0x1940u + RSX_MAX_VERTEX_ATTRIBS * 4u) {
-                        const u32 idx0 = (method - 0x1940u) >> 2;
-                        u32 chg = 0u;
-                        for (u32 i = 0; i < n; i++) {
-                            if (RSX_DC_VTX4UB(state->vertex_data4f[idx0 + i], args[i]))
-                                chg++;
-                        }
-                        if (chg != 0u)
-                            g_rsx_vattr_gen += chg;
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                case 0x70u:
-                case 0x71u:
-                case 0x72u:
-                case 0x73u: /* 0x1C00..0x1CFC: constant vertex attributes 4f */
-                    if (method >= 0x1C00u &&
-                        last_method < 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u) {
-                        if (RSX_UNLIKELY(s_vdata_dbg_on != 0)) {
-                            if (s_vdata_dbg_on < 0) rsx_init_vdata_dbg();
-                            if (s_vdata_dbg_on != 0) goto slow_increasing;
-                        }
-                        if (RSX_LIKELY(!state->in_begin_end)) {
-                            u8* const dst = (u8*)state->vertex_data4f + (method - 0x1C00u);
-                            const u32 chg = (u32)rsx_diff_copy_bytes_u32_bulk_cmd(dst, args, n);
-                            if (chg != 0u)
-                                g_rsx_vattr_gen += chg;
-                            continue;
-                        }
-                        /* Immediate-mode attribute stream: preserve per-word
-                         * dirty accounting and capture attribute 0's completed
-                         * vec4 as the next vertex. */
-                        for (u32 i = 0; i < n; i++) {
-                            const u32 rel = (method + i * 4u) - 0x1C00u;
-                            const u32 idx = rel >> 4;
-                            const u32 lane = (rel >> 2) & 3u;
-                            if (rsx_store_f32_bits_if_changed(&state->vertex_data4f[idx][lane], args[i]))
-                                g_rsx_vattr_gen++;
-                            if (idx == 0u && lane == 3u && state->imm_count < RSX_IMM_MAX_VERTS)
-                                rsx_imm_capture_vertex(state);
-                        }
-                        continue;
-                    }
-                    goto slow_increasing;
-
-                default:
-                    goto slow_increasing;
-                }
-
+                goto slow_increasing;
             }
 
             if (type == 0u) {

@@ -57,19 +57,22 @@ static inline int ts_armed_snapshot(void)
     return __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
 }
 
-/* Scan 128-byte line indices [guest_dst>>7, (guest_dst+len-1)>>7]. */
+/* Scan 128-byte line indices [guest_dst>>7, (guest_dst+len-1)>>7].
+ * Every caller passes len <= 128, so the range touches at most two lines. */
+static inline int ts_line_reserved(uint32_t idx)
+{
+    return (int)((__atomic_load_n(&s_coh_bitmap[idx >> 3], __ATOMIC_RELAXED)
+                  >> (idx & 7u)) & 1u);
+}
+
 static inline int ts_range_reserved(uint32_t guest_dst, size_t len)
 {
-    uint32_t idx = guest_dst >> 7;
+    const uint32_t idx  = guest_dst >> 7;
     const uint32_t last = (uint32_t)(guest_dst + (len - 1)) >> 7;
-    for (;;) {
-        if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
-                                               __ATOMIC_RELAXED)
-                               >> (idx & 7u)) & 1u) != 0u))
-            return 1;
-        if (idx == last) break;
-        idx++;
-    }
+    if (PPU_MEM_UNLIKELY(ts_line_reserved(idx)))
+        return 1;
+    if (last != idx && PPU_MEM_UNLIKELY(ts_line_reserved(last)))
+        return 1;
     return 0;
 }
 
@@ -95,9 +98,15 @@ static inline int ts_blocks_reserved2(uint32_t dst1, size_t len1,
                                       uint32_t dst2, size_t len2)
 {
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
+    if (len1 == 0)
+        return len2 != 0 && ts_block_reserved_armed(ts_armed_snapshot(), dst2, len2);
+    if (len2 == 0)
+        return ts_block_reserved_armed(ts_armed_snapshot(), dst1, len1);
     const int armed = ts_armed_snapshot();
-    if (len1 != 0 && ts_block_reserved_armed(armed, dst1, len1)) return 1;
-    if (len2 != 0 && ts_block_reserved_armed(armed, dst2, len2)) return 1;
+    if (PPU_MEM_UNLIKELY(armed <= 0))
+        return armed < 0;
+    if (PPU_MEM_UNLIKELY(ts_range_reserved(dst1, len1))) return 1;
+    if (PPU_MEM_UNLIKELY(ts_range_reserved(dst2, len2))) return 1;
     return 0;
 #else
     if (vm_block_first_reserved(dst1, len1, NULL)) return 1;

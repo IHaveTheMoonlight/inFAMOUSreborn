@@ -46,6 +46,13 @@ static inline uint64_t pm_load_raw64(const uint8_t* p)
     return raw;
 }
 
+static inline uint32_t pm_load_be32(const uint8_t* p)
+{
+    uint32_t raw;
+    memcpy(&raw, p, sizeof(raw));
+    return ps3_bswap32(raw);
+}
+
 static inline uint64_t pm_load_be64(const uint8_t* p)
 {
     return ps3_bswap64(pm_load_raw64(p));
@@ -80,11 +87,11 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
      * bitwise and/not, so each half pays one swap instead of two. */
     if (start < 64u) {
         /* First half: tasks start..63 (MSB-first), then 64..127, then wrap. */
-        const uint64_t head_mask = ~0ull >> start;
         const uint64_t raw0      = pm_load_raw64(ready);
         uint64_t tail            = 0;
         if (raw0 != 0ull) {
             const uint64_t avail0 = ps3_bswap64(raw0 & ~pm_load_raw64(running));
+            const uint64_t head_mask = ~0ull >> start;
             uint64_t c = avail0 & head_mask;
             if (c != 0ull)
                 return (int)pm_clz64(c);
@@ -104,11 +111,11 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
 
     /* Second half: tasks start..127 (MSB-first), then 0..63, then wrap. */
     const uint32_t start1    = start - 64u;
-    const uint64_t head_mask = ~0ull >> start1;
     const uint64_t raw1      = pm_load_raw64(ready + 8);
     uint64_t tail            = 0;
     if (raw1 != 0ull) {
         const uint64_t avail1 = ps3_bswap64(raw1 & ~pm_load_raw64(running + 8));
+        const uint64_t head_mask = ~0ull >> start1;
         uint64_t c = avail1 & head_mask;
         if (c != 0ull)
             return 64 + (int)pm_clz64(c);
@@ -150,16 +157,18 @@ static inline int pm_block_reserved(uint32_t guest_dst, size_t len)
     const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
     if (PPU_MEM_UNLIKELY(armed <= 0))
         return armed < 0;
-    uint32_t idx  = guest_dst >> 7;
+    /* Callers probe at most 0x74 bytes (< 128), so at most two lines. */
+    const uint32_t idx  = guest_dst >> 7;
     const uint32_t last = (uint32_t)(guest_dst + (len - 1)) >> 7;
-    for (;;) {
-        if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
-                                               __ATOMIC_RELAXED)
-                               >> (idx & 7u)) & 1u) != 0u))
-            return 1;
-        if (idx == last) break;
-        idx++;
-    }
+    if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
+                                           __ATOMIC_RELAXED)
+                           >> (idx & 7u)) & 1u) != 0u))
+        return 1;
+    if (last != idx &&
+        PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[last >> 3],
+                                           __ATOMIC_RELAXED)
+                           >> (last & 7u)) & 1u) != 0u))
+        return 1;
     return 0;
 #else
     return vm_block_first_reserved(guest_dst, len, NULL);
@@ -247,10 +256,9 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
      * library reads next to the moduleId. */
     {
         /* Low 32 bits of the be64 spurs pointer copied at LS 0x2760..0x2767.
-         * Both LS and guest memory are big-endian, so zero the high half and
-         * copy the surviving low word verbatim. */
-        LS_BE32(0x1C0, 0);
-        memcpy(ls + 0x1C4, ls + STC_BASE + 0x64, 4u);
+         * Zero the high half and place the surviving low word in one BE64
+         * store (same bytes as a zero word plus a 4-byte copy). */
+        LS_BE64(0x1C0, (uint64_t)pm_load_be32(ls + STC_BASE + 0x64));
         /* spuNum @0x1C8 + dmaTagId @0x1CC are adjacent. */
         LS_BE64(0x1C8, ((uint64_t)spuNum << 32) | (uint64_t)dmaTagId);
         /* The task library's fast-path check FSMs on the halfword at 0x1E8

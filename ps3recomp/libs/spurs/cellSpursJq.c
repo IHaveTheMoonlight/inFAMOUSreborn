@@ -80,6 +80,20 @@ static inline void jq_mark_completed(JqState* q, CellSpursJobId id)
     q->completedMaxId = id;
 }
 
+/* Publish both adjacent state words (nextJobId, completedMaxId) as one
+ * 8-byte store on the un-gated push path. */
+static inline void jq_advance_and_complete(JqState* q, CellSpursJobId id)
+{
+    const u32 next = id + 1u;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    const uint64_t pair = ((uint64_t)next << 32) | (uint64_t)id;
+#else
+    const uint64_t pair = ((uint64_t)id << 32) | (uint64_t)next;
+#endif
+    memcpy(&q->nextJobId, &pair, sizeof(pair));
+}
+
 /* Cold create/destroy diagnostics outlined from the hot paths. */
 static PPU_MEM_NOINLINE void jq_trace_create(void)
 {
@@ -213,12 +227,15 @@ static inline s32 jq_push_state(JqState* q, const void* job,
     if (PPU_MEM_UNLIKELY(q->maxJobs == 0u))
         return (s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL;
 
-    u32 jobId = q->nextJobId++;
+    const u32 jobId = q->nextJobId;
     u32 ea = (u32)(uintptr_t)id_ea;
     if (id_ea) {
         if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
-                             ppu_mem_coh_maybe_(ea)))
+                             ppu_mem_coh_maybe_(ea))) {
+            /* Preserve the slow path's increment-before-store ordering. */
+            q->nextJobId = jobId + 1u;
             return jq_push_id_slow(q, ea, jobId);
+        }
         uint32_t raw = ps3_bswap32(jobId);
         memcpy(vm_base + ea, &raw, sizeof(raw));
     }
@@ -227,7 +244,7 @@ static inline s32 jq_push_state(JqState* q, const void* job,
      * Job is immediately "complete" since we don't execute SPU code,
      * but we now record completion so Wait/TryWait can track it.
      */
-    jq_mark_completed(q, jobId);
+    jq_advance_and_complete(q, jobId);
 
     return CELL_OK;
 }

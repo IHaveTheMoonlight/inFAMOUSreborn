@@ -495,7 +495,30 @@ pub fn native_misc_aes128_ctr_xor(
 
     let ks: [u8; 16] = [0u8; 16]
     let off: u64 = 0u64
-    // Two independent counter blocks per iteration expose cipher-round ILP.
+    // Four independent counter blocks per iteration expose cipher-round ILP.
+    while off + 64u64 <= n {
+        let ctrv0 = std.simd.u8x16.load(counter, 0u64)
+        aes_ctr_inc128(mut counter)
+        let ctrv1 = std.simd.u8x16.load(counter, 0u64)
+        aes_ctr_inc128(mut counter)
+        let ctrv2 = std.simd.u8x16.load(counter, 0u64)
+        aes_ctr_inc128(mut counter)
+        let ctrv3 = std.simd.u8x16.load(counter, 0u64)
+        aes_ctr_inc128(mut counter)
+        let ks0 = aes_encrypt_block_simd(rk_b, ctrv0)
+        let ks1 = aes_encrypt_block_simd(rk_b, ctrv1)
+        let ks2 = aes_encrypt_block_simd(rk_b, ctrv2)
+        let ks3 = aes_encrypt_block_simd(rk_b, ctrv3)
+        let out0 = std.simd.u8x16.load_slice(src, off) ^ ks0
+        let out1 = std.simd.u8x16.load_slice(src, off + 16u64) ^ ks1
+        let out2 = std.simd.u8x16.load_slice(src, off + 32u64) ^ ks2
+        let out3 = std.simd.u8x16.load_slice(src, off + 48u64) ^ ks3
+        std.simd.u8x16.store_slice(out0, mut dst, off)
+        std.simd.u8x16.store_slice(out1, mut dst, off + 16u64)
+        std.simd.u8x16.store_slice(out2, mut dst, off + 32u64)
+        std.simd.u8x16.store_slice(out3, mut dst, off + 48u64)
+        off += 64u64
+    }
     while off + 32u64 <= n {
         let ctrv0 = std.simd.u8x16.load(counter, 0u64)
         aes_ctr_inc128(mut counter)
@@ -567,7 +590,24 @@ pub fn native_misc_aes128_cbc_decrypt(
     let off: u64 = 0u64
     let b: u32 = 0u32
     // CBC decryption blocks are independent apart from the previous-ciphertext
-    // XOR, so process two blocks per iteration to expose round ILP.
+    // XOR, so process four blocks per iteration to expose round ILP.
+    while b + 4u32 <= block_count {
+        let ctv0 = std.simd.u8x16.load_slice(src, off)
+        let ctv1 = std.simd.u8x16.load_slice(src, off + 16u64)
+        let ctv2 = std.simd.u8x16.load_slice(src, off + 32u64)
+        let ctv3 = std.simd.u8x16.load_slice(src, off + 48u64)
+        let ptv0 = aes_decrypt_block_simd(rk_b, ctv0) ^ prev
+        let ptv1 = aes_decrypt_block_simd(rk_b, ctv1) ^ ctv0
+        let ptv2 = aes_decrypt_block_simd(rk_b, ctv2) ^ ctv1
+        let ptv3 = aes_decrypt_block_simd(rk_b, ctv3) ^ ctv2
+        std.simd.u8x16.store_slice(ptv0, mut dst, off)
+        std.simd.u8x16.store_slice(ptv1, mut dst, off + 16u64)
+        std.simd.u8x16.store_slice(ptv2, mut dst, off + 32u64)
+        std.simd.u8x16.store_slice(ptv3, mut dst, off + 48u64)
+        prev = ctv3
+        off += 64u64
+        b += 4u32
+    }
     while b + 2u32 <= block_count {
         let ctv0 = std.simd.u8x16.load_slice(src, off)
         let ctv1 = std.simd.u8x16.load_slice(src, off + 16u64)
@@ -615,6 +655,23 @@ priv fn aes_cbc_decrypt_inplace_core(
 
     let off: u64 = 0u64
     let b: u32 = 0u32
+    while b + 4u32 <= block_count {
+        let ctv0 = std.simd.u8x16.load_slice(buf, off)
+        let ctv1 = std.simd.u8x16.load_slice(buf, off + 16u64)
+        let ctv2 = std.simd.u8x16.load_slice(buf, off + 32u64)
+        let ctv3 = std.simd.u8x16.load_slice(buf, off + 48u64)
+        let ptv0 = aes_decrypt_block_simd(rk_b, ctv0) ^ prev
+        let ptv1 = aes_decrypt_block_simd(rk_b, ctv1) ^ ctv0
+        let ptv2 = aes_decrypt_block_simd(rk_b, ctv2) ^ ctv1
+        let ptv3 = aes_decrypt_block_simd(rk_b, ctv3) ^ ctv2
+        std.simd.u8x16.store_slice(ptv0, mut buf, off)
+        std.simd.u8x16.store_slice(ptv1, mut buf, off + 16u64)
+        std.simd.u8x16.store_slice(ptv2, mut buf, off + 32u64)
+        std.simd.u8x16.store_slice(ptv3, mut buf, off + 48u64)
+        prev = ctv3
+        off += 64u64
+        b += 4u32
+    }
     while b + 2u32 <= block_count {
         let ctv0 = std.simd.u8x16.load_slice(buf, off)
         let ctv1 = std.simd.u8x16.load_slice(buf, off + 16u64)

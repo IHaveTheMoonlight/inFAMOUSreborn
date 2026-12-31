@@ -179,26 +179,74 @@ pub fn str_eq_ascii_ci(a: str, b: str) -> bool {
 pub fn str_contains_ascii_ci(haystack: str, needle: str) -> bool {
     let h: [u8] = haystack
     let n: [u8] = needle
+    let hlen = h.len()
     let nlen = n.len()
     if nlen == 0u64 { return true }
-    if nlen > h.len() { return false }
-    let limit = h.len() - nlen + 1u64
+    if nlen > hlen { return false }
+    let limit = hlen - nlen + 1u64
     let n0 = ascii_lower_byte(n[0])
     let nlast = ascii_lower_byte(n[nlen - 1u64])
-    for i in 0u64..limit {
-        if ascii_lower_byte(h[i]) != n0 || ascii_lower_byte(h[i + nlen - 1u64]) != nlast {
-            continue
-        }
-        let matched = true
-        let j = 1u64
-        while j + 1u64 < nlen {
-            if ascii_lower_byte(h[i + j]) != ascii_lower_byte(n[j]) {
-                matched = false
-                break
+    let n0v = std.simd.u8x32.splat(n0)
+    let i: u64 = 0u64
+    // Vector-scan candidate first-byte lanes, then verify the tail and body.
+    while i + 32u64 <= limit {
+        let hv = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(h, i))
+        let mask = std.simd.boolx32.bitmask(hv == n0v)
+        let j: u32 = 0u32
+        while j < 32u32 {
+            let shifted = mask >> j
+            if shifted == 0u32 { break }
+            let tz = std.u32.trailing_zeros(shifted)
+            let idx = i + j.to_u64() + tz.to_u64()
+            if ascii_lower_byte(h[idx + nlen - 1u64]) == nlast {
+                if nlen <= 2u64 { return true }
+                let matched = true
+                let k: u64 = 1u64
+                let body_end = nlen - 1u64
+                while matched && k + 32u64 <= body_end {
+                    let hb = std.simd.u8x32.to_ascii_lower(
+                        std.simd.u8x32.load_slice(h, idx + k),
+                    )
+                    let nb = std.simd.u8x32.to_ascii_lower(
+                        std.simd.u8x32.load_slice(n, k),
+                    )
+                    if std.simd.boolx32.bitmask(hb != nb) != 0u32 {
+                        matched = false
+                    } else {
+                        k += 32u64
+                    }
+                }
+                while matched && k < body_end {
+                    if ascii_lower_byte(h[idx + k]) != ascii_lower_byte(n[k]) {
+                        matched = false
+                    } else {
+                        k += 1u64
+                    }
+                }
+                if matched { return true }
             }
-            j = j + 1u64
+            j = j + tz + 1u32
         }
-        if matched { return true }
+        i += 32u64
+    }
+    while i < limit {
+        if ascii_lower_byte(h[i]) == n0
+            && ascii_lower_byte(h[i + nlen - 1u64]) == nlast
+        {
+            if nlen <= 2u64 { return true }
+            let matched = true
+            let k: u64 = 1u64
+            let body_end = nlen - 1u64
+            while matched && k < body_end {
+                if ascii_lower_byte(h[i + k]) != ascii_lower_byte(n[k]) {
+                    matched = false
+                } else {
+                    k += 1u64
+                }
+            }
+            if matched { return true }
+        }
+        i += 1u64
     }
     false
 }
@@ -345,8 +393,17 @@ pub fn ascii_to_utf16(s: str, max_chars: u64) -> Vec<u16> {
     let raw: [u8] = s
     let n = if raw.len() < max_chars { raw.len() } else { max_chars }
     let out = Vec.with_capacity<u16>(n)
-    for i in 0u64..n {
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
         out.push(raw[i].to_u16())
+        out.push(raw[i + 1u64].to_u16())
+        out.push(raw[i + 2u64].to_u16())
+        out.push(raw[i + 3u64].to_u16())
+        i += 4u64
+    }
+    while i < n {
+        out.push(raw[i].to_u16())
+        i += 1u64
     }
     out
 }
@@ -395,6 +452,13 @@ pub fn write_utf16_be_nul(mut vm: ps3_vm.GuestVm, addr: u32, chars: [u16]) {
         let rem = n - i
         let take = if rem < 128u64 { rem } else { 128u64 }
         let k: u64 = 0u64
+        while k + 4u64 <= take {
+            std.bytes.store_u16_be_slice(mut chunk, k * 2u64, chars[i + k])
+            std.bytes.store_u16_be_slice(mut chunk, (k + 1u64) * 2u64, chars[i + k + 1u64])
+            std.bytes.store_u16_be_slice(mut chunk, (k + 2u64) * 2u64, chars[i + k + 2u64])
+            std.bytes.store_u16_be_slice(mut chunk, (k + 3u64) * 2u64, chars[i + k + 3u64])
+            k += 4u64
+        }
         while k < take {
             std.bytes.store_u16_be_slice(mut chunk, k * 2u64, chars[i + k])
             k += 1u64

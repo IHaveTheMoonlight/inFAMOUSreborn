@@ -515,6 +515,23 @@ pub fn native_misc_packbits_encode(
         let bv = std.simd.u8x32.splat(b)
         let run: u64 = 1u64
         let run_done = false
+        // 64-byte pair compare first, then the 32-byte and scalar tails.
+        while !run_done && run + 64u64 <= 128u64 && sp + run + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, sp + run)
+            let v1 = std.simd.u8x32.load_slice(src, sp + run + 32u64)
+            let m0 = std.simd.boolx32.bitmask(v0 == bv)
+            let m1 = std.simd.boolx32.bitmask(v1 == bv)
+            if m0 == 0xFFFFFFFFu32 && m1 == 0xFFFFFFFFu32 {
+                run += 64u64
+            } else if m0 != 0xFFFFFFFFu32 {
+                run += std.u32.trailing_zeros(m0 ^ 0xFFFFFFFFu32).to_u64()
+                run_done = true
+            } else {
+                run += 32u64
+                    + std.u32.trailing_zeros(m1 ^ 0xFFFFFFFFu32).to_u64()
+                run_done = true
+            }
+        }
         while !run_done && run + 32u64 <= 128u64 && sp + run + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(src, sp + run)
             let mask = std.simd.boolx32.bitmask(v == bv)
@@ -543,7 +560,25 @@ pub fn native_misc_packbits_encode(
             let lit_len: u64 = 1u64
             let scanning = true
             while scanning && sp + lit_len < n && lit_len < 128u64 {
-                if lit_len + 32u64 <= 128u64 && sp + lit_len + 34u64 <= n {
+                if lit_len + 64u64 <= 128u64 && sp + lit_len + 66u64 <= n {
+                    let a0 = std.simd.u8x32.load_slice(src, sp + lit_len)
+                    let a1 = std.simd.u8x32.load_slice(src, sp + lit_len + 1u64)
+                    let a2 = std.simd.u8x32.load_slice(src, sp + lit_len + 2u64)
+                    let b0 = std.simd.u8x32.load_slice(src, sp + lit_len + 32u64)
+                    let b1 = std.simd.u8x32.load_slice(src, sp + lit_len + 33u64)
+                    let b2 = std.simd.u8x32.load_slice(src, sp + lit_len + 34u64)
+                    let m0 = std.simd.boolx32.bitmask((a0 == a1) & (a1 == a2))
+                    let m1 = std.simd.boolx32.bitmask((b0 == b1) & (b1 == b2))
+                    if m0 == 0u32 && m1 == 0u32 {
+                        lit_len += 64u64
+                    } else if m0 != 0u32 {
+                        lit_len += std.u32.trailing_zeros(m0).to_u64()
+                        scanning = false
+                    } else {
+                        lit_len += 32u64 + std.u32.trailing_zeros(m1).to_u64()
+                        scanning = false
+                    }
+                } else if lit_len + 32u64 <= 128u64 && sp + lit_len + 34u64 <= n {
                     let a0 = std.simd.u8x32.load_slice(src, sp + lit_len)
                     let a1 = std.simd.u8x32.load_slice(src, sp + lit_len + 1u64)
                     let a2 = std.simd.u8x32.load_slice(src, sp + lit_len + 2u64)

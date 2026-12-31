@@ -520,6 +520,8 @@ pub fn NetRuntime.drain_netstart_events(mut rt: NetRuntime) -> Vec<u32> {
 // sys_net (BSD Socket Table + Localhost Scratch)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn sys_net_fail(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, err: i32) -> i32 {
     rt.last_errno = err
     if rt.errno_ea != 0u32 {
@@ -812,6 +814,8 @@ pub fn NetRuntime.sys_net_bnet_getsockopt(mut rt: NetRuntime, mut vm: ps3_vm.Gue
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn write_sockaddr_guest(mut vm: ps3_vm.GuestVm, addr_ea: u32, len_ea: u32, ip: u32, port: u16) {
     if addr_ea != 0u32 {
@@ -1213,6 +1217,20 @@ priv fn default_port_for_scheme(scheme: str) -> u32 {
 priv fn net_find_byte(raw: [u8], start: u64, limit: u64, target: u8) -> u64 {
     let i = start
     let tv = std.simd.u8x32.splat(target)
+    // 64-byte paired SIMD scan before the 32-byte and scalar tails.
+    while i + 64u64 <= limit {
+        let v0 = std.simd.u8x32.load_slice(raw, i)
+        let m0 = std.simd.boolx32.bitmask(v0 == tv)
+        if m0 != 0u32 {
+            return i + std.u32.trailing_zeros(m0).to_u64()
+        }
+        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+        let m1 = std.simd.boolx32.bitmask(v1 == tv)
+        if m1 != 0u32 {
+            return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        i += 64u64
+    }
     while i + 32u64 <= limit {
         let v = std.simd.u8x32.load_slice(raw, i)
         let m = std.simd.boolx32.bitmask(v == tv)
@@ -1235,6 +1253,21 @@ priv fn net_find_stop2(raw: [u8], start: u64, limit: u64, a: u8, b: u8) -> u64 {
     let i = start
     let va = std.simd.u8x32.splat(a)
     let vb = std.simd.u8x32.splat(b)
+    while i + 64u64 <= limit {
+        let v0 = std.simd.u8x32.load_slice(raw, i)
+        let m0 = std.simd.boolx32.bitmask(v0 == va)
+            | std.simd.boolx32.bitmask(v0 == vb)
+        if m0 != 0u32 {
+            return i + std.u32.trailing_zeros(m0).to_u64()
+        }
+        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+        let m1 = std.simd.boolx32.bitmask(v1 == va)
+            | std.simd.boolx32.bitmask(v1 == vb)
+        if m1 != 0u32 {
+            return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        i += 64u64
+    }
     while i + 32u64 <= limit {
         let v = std.simd.u8x32.load_slice(raw, i)
         let m = std.simd.boolx32.bitmask(v == va)
@@ -1260,6 +1293,23 @@ priv fn net_find_stop3(raw: [u8], start: u64, limit: u64, a: u8, b: u8, c: u8) -
     let va = std.simd.u8x32.splat(a)
     let vb = std.simd.u8x32.splat(b)
     let vc = std.simd.u8x32.splat(c)
+    while i + 64u64 <= limit {
+        let v0 = std.simd.u8x32.load_slice(raw, i)
+        let m0 = std.simd.boolx32.bitmask(v0 == va)
+            | std.simd.boolx32.bitmask(v0 == vb)
+            | std.simd.boolx32.bitmask(v0 == vc)
+        if m0 != 0u32 {
+            return i + std.u32.trailing_zeros(m0).to_u64()
+        }
+        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+        let m1 = std.simd.boolx32.bitmask(v1 == va)
+            | std.simd.boolx32.bitmask(v1 == vb)
+            | std.simd.boolx32.bitmask(v1 == vc)
+        if m1 != 0u32 {
+            return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        i += 64u64
+    }
     while i + 32u64 <= limit {
         let v = std.simd.u8x32.load_slice(raw, i)
         let m = std.simd.boolx32.bitmask(v == va)
@@ -1287,6 +1337,25 @@ priv fn net_find_stop4(raw: [u8], start: u64, limit: u64, a: u8, b: u8, c: u8, d
     let vb = std.simd.u8x32.splat(b)
     let vc = std.simd.u8x32.splat(c)
     let vd = std.simd.u8x32.splat(d)
+    while i + 64u64 <= limit {
+        let v0 = std.simd.u8x32.load_slice(raw, i)
+        let m0 = std.simd.boolx32.bitmask(v0 == va)
+            | std.simd.boolx32.bitmask(v0 == vb)
+            | std.simd.boolx32.bitmask(v0 == vc)
+            | std.simd.boolx32.bitmask(v0 == vd)
+        if m0 != 0u32 {
+            return i + std.u32.trailing_zeros(m0).to_u64()
+        }
+        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+        let m1 = std.simd.boolx32.bitmask(v1 == va)
+            | std.simd.boolx32.bitmask(v1 == vb)
+            | std.simd.boolx32.bitmask(v1 == vc)
+            | std.simd.boolx32.bitmask(v1 == vd)
+        if m1 != 0u32 {
+            return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        i += 64u64
+    }
     while i + 32u64 <= limit {
         let v = std.simd.u8x32.load_slice(raw, i)
         let m = std.simd.boolx32.bitmask(v == va)
@@ -1712,8 +1781,37 @@ priv fn b64_emit4(mut dst: [u8], off: u64, triple: u32) {
 pub fn http_base64_encode(data: [u8]) -> str {
     let n = data.len()
     let b = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
-    let tmp: [u8; 16] = [0u8; 16]
+    let tmp: [u8; 32] = [0u8; 32]
     let i: u64 = 0u64
+    // 8x unrolled full-triple encoding (24 input -> 32 output bytes).
+    while i + 24u64 <= n {
+        let t0 = (data[i].to_u32() << 16u32)
+            | (data[i + 1u64].to_u32() << 8u32) | data[i + 2u64].to_u32()
+        let t1 = (data[i + 3u64].to_u32() << 16u32)
+            | (data[i + 4u64].to_u32() << 8u32) | data[i + 5u64].to_u32()
+        let t2 = (data[i + 6u64].to_u32() << 16u32)
+            | (data[i + 7u64].to_u32() << 8u32) | data[i + 8u64].to_u32()
+        let t3 = (data[i + 9u64].to_u32() << 16u32)
+            | (data[i + 10u64].to_u32() << 8u32) | data[i + 11u64].to_u32()
+        let t4 = (data[i + 12u64].to_u32() << 16u32)
+            | (data[i + 13u64].to_u32() << 8u32) | data[i + 14u64].to_u32()
+        let t5 = (data[i + 15u64].to_u32() << 16u32)
+            | (data[i + 16u64].to_u32() << 8u32) | data[i + 17u64].to_u32()
+        let t6 = (data[i + 18u64].to_u32() << 16u32)
+            | (data[i + 19u64].to_u32() << 8u32) | data[i + 20u64].to_u32()
+        let t7 = (data[i + 21u64].to_u32() << 16u32)
+            | (data[i + 22u64].to_u32() << 8u32) | data[i + 23u64].to_u32()
+        b64_emit4(mut tmp, 0u64, t0)
+        b64_emit4(mut tmp, 4u64, t1)
+        b64_emit4(mut tmp, 8u64, t2)
+        b64_emit4(mut tmp, 12u64, t3)
+        b64_emit4(mut tmp, 16u64, t4)
+        b64_emit4(mut tmp, 20u64, t5)
+        b64_emit4(mut tmp, 24u64, t6)
+        b64_emit4(mut tmp, 28u64, t7)
+        b.push_bytes(tmp[0u64..32u64])
+        i += 24u64
+    }
     // 4x unrolled full-triple encoding (12 input -> 16 output bytes).
     while i + 12u64 <= n {
         let t0 = (data[i].to_u32() << 16u32)
@@ -1761,8 +1859,57 @@ pub fn http_base64_decode(encoded: str) -> Result<Vec<u8>, i32> {
     let raw: [u8] = encoded
     let n = raw.len()
     let out = Vec.with_capacity<u8>((n / 4u64) * 3u64 + 3u64)
+    let tmp12: [u8; 12] = [0u8; 12]
     let tmp6: [u8; 6] = [0u8; 6]
     let i: u64 = 0u64
+    // Fast path: four fully-valid quartets (16 chars -> 12 bytes) per pass.
+    while i + 16u64 <= n {
+        let a0 = b64_dec_char(raw[i])
+        let a1 = b64_dec_char(raw[i + 1u64])
+        let a2 = b64_dec_char(raw[i + 2u64])
+        let a3 = b64_dec_char(raw[i + 3u64])
+        let b0 = b64_dec_char(raw[i + 4u64])
+        let b1 = b64_dec_char(raw[i + 5u64])
+        let b2 = b64_dec_char(raw[i + 6u64])
+        let b3 = b64_dec_char(raw[i + 7u64])
+        let c0 = b64_dec_char(raw[i + 8u64])
+        let c1 = b64_dec_char(raw[i + 9u64])
+        let c2 = b64_dec_char(raw[i + 10u64])
+        let c3 = b64_dec_char(raw[i + 11u64])
+        let d0 = b64_dec_char(raw[i + 12u64])
+        let d1 = b64_dec_char(raw[i + 13u64])
+        let d2 = b64_dec_char(raw[i + 14u64])
+        let d3 = b64_dec_char(raw[i + 15u64])
+        if a0 < 0 || a1 < 0 || a2 < 0 || a3 < 0
+            || b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0
+            || c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0
+            || d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0
+        {
+            break
+        }
+        let t0 = (a0.to_u32() << 18u32) | (a1.to_u32() << 12u32)
+            | (a2.to_u32() << 6u32) | a3.to_u32()
+        let t1 = (b0.to_u32() << 18u32) | (b1.to_u32() << 12u32)
+            | (b2.to_u32() << 6u32) | b3.to_u32()
+        let t2 = (c0.to_u32() << 18u32) | (c1.to_u32() << 12u32)
+            | (c2.to_u32() << 6u32) | c3.to_u32()
+        let t3 = (d0.to_u32() << 18u32) | (d1.to_u32() << 12u32)
+            | (d2.to_u32() << 6u32) | d3.to_u32()
+        tmp12[0] = ((t0 >> 16u32) & 0xFFu32).to_u8()
+        tmp12[1] = ((t0 >> 8u32) & 0xFFu32).to_u8()
+        tmp12[2] = (t0 & 0xFFu32).to_u8()
+        tmp12[3] = ((t1 >> 16u32) & 0xFFu32).to_u8()
+        tmp12[4] = ((t1 >> 8u32) & 0xFFu32).to_u8()
+        tmp12[5] = (t1 & 0xFFu32).to_u8()
+        tmp12[6] = ((t2 >> 16u32) & 0xFFu32).to_u8()
+        tmp12[7] = ((t2 >> 8u32) & 0xFFu32).to_u8()
+        tmp12[8] = (t2 & 0xFFu32).to_u8()
+        tmp12[9] = ((t3 >> 16u32) & 0xFFu32).to_u8()
+        tmp12[10] = ((t3 >> 8u32) & 0xFFu32).to_u8()
+        tmp12[11] = (t3 & 0xFFu32).to_u8()
+        out.push_bytes(tmp12[0u64..12u64])
+        i += 16u64
+    }
     // Fast path: two fully-valid quartets (8 chars -> 6 bytes) per iteration.
     while i + 8u64 <= n {
         let a0 = b64_dec_char(raw[i])
@@ -2324,7 +2471,8 @@ pub fn NetRuntime.cell_ssl_get_random_number(mut rt: NetRuntime, mut vm: ps3_vm.
         let rem = total - done
         let take = if rem < 64u64 { rem } else { 64u64 }
         let j: u64 = 0u64
-        while j + 4u64 <= take {
+        // 8-byte unrolled SplitMix64 stream fill (one full 8-lane group).
+        while j + 8u64 <= take {
             state = splitmix64_next(state)
             let m0 = splitmix64_mix(state)
             state = splitmix64_next(state)
@@ -2333,11 +2481,23 @@ pub fn NetRuntime.cell_ssl_get_random_number(mut rt: NetRuntime, mut vm: ps3_vm.
             let m2 = splitmix64_mix(state)
             state = splitmix64_next(state)
             let m3 = splitmix64_mix(state)
+            state = splitmix64_next(state)
+            let m4 = splitmix64_mix(state)
+            state = splitmix64_next(state)
+            let m5 = splitmix64_mix(state)
+            state = splitmix64_next(state)
+            let m6 = splitmix64_mix(state)
+            state = splitmix64_next(state)
+            let m7 = splitmix64_mix(state)
             chunk[j] = (m0 & 0xFFu64).to_u8()
             chunk[j + 1u64] = (m1 & 0xFFu64).to_u8()
             chunk[j + 2u64] = (m2 & 0xFFu64).to_u8()
             chunk[j + 3u64] = (m3 & 0xFFu64).to_u8()
-            j += 4u64
+            chunk[j + 4u64] = (m4 & 0xFFu64).to_u8()
+            chunk[j + 5u64] = (m5 & 0xFFu64).to_u8()
+            chunk[j + 6u64] = (m6 & 0xFFu64).to_u8()
+            chunk[j + 7u64] = (m7 & 0xFFu64).to_u8()
+            j += 8u64
         }
         while j < take {
             state = splitmix64_next(state)

@@ -1112,6 +1112,21 @@ pub fn MiscRuntime.cell_ime_jp_get_input_string(rt: MiscRuntime, mut vm: ps3_vm.
         let rem = n - i
         let take = if rem < 128u64 { rem } else { 128u64 }
         let k: u64 = 0u64
+        while k + 4u64 <= take {
+            std.bytes.store_u16_be_slice(
+                mut chunk, k * 2u64, rt.imejp_slots[idx].input[i + k],
+            )
+            std.bytes.store_u16_be_slice(
+                mut chunk, (k + 1u64) * 2u64, rt.imejp_slots[idx].input[i + k + 1u64],
+            )
+            std.bytes.store_u16_be_slice(
+                mut chunk, (k + 2u64) * 2u64, rt.imejp_slots[idx].input[i + k + 2u64],
+            )
+            std.bytes.store_u16_be_slice(
+                mut chunk, (k + 3u64) * 2u64, rt.imejp_slots[idx].input[i + k + 3u64],
+            )
+            k += 4u64
+        }
         while k < take {
             std.bytes.store_u16_be_slice(
                 mut chunk,

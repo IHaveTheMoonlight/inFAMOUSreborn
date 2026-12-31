@@ -135,23 +135,11 @@ priv fn md5_compress(
     at: u64,
     mut w: [u32; 16],
 ) {
-    // Fully unrolled little-endian 16-word message schedule load.
-    w[0] = std.bytes.load_u32_le(block, at)
-    w[1] = std.bytes.load_u32_le(block, at + 4u64)
-    w[2] = std.bytes.load_u32_le(block, at + 8u64)
-    w[3] = std.bytes.load_u32_le(block, at + 12u64)
-    w[4] = std.bytes.load_u32_le(block, at + 16u64)
-    w[5] = std.bytes.load_u32_le(block, at + 20u64)
-    w[6] = std.bytes.load_u32_le(block, at + 24u64)
-    w[7] = std.bytes.load_u32_le(block, at + 28u64)
-    w[8] = std.bytes.load_u32_le(block, at + 32u64)
-    w[9] = std.bytes.load_u32_le(block, at + 36u64)
-    w[10] = std.bytes.load_u32_le(block, at + 40u64)
-    w[11] = std.bytes.load_u32_le(block, at + 44u64)
-    w[12] = std.bytes.load_u32_le(block, at + 48u64)
-    w[13] = std.bytes.load_u32_le(block, at + 52u64)
-    w[14] = std.bytes.load_u32_le(block, at + 56u64)
-    w[15] = std.bytes.load_u32_le(block, at + 60u64)
+    // Two 32-byte SIMD little-endian schedule loads replace 16 scalar words.
+    let w0 = std.simd.u32x8.load(block, at)
+    let w1 = std.simd.u32x8.load(block, at + 32u64)
+    std.simd.u32x8.store_slice(w0, mut w, 0u64)
+    std.simd.u32x8.store_slice(w1, mut w, 8u64)
 
     let a0 = h[0]
     let b0 = h[1]
@@ -437,6 +425,7 @@ priv fn sha1_compress(
     std.simd.u32x8.store_slice(w0, mut w, 0u64)
     std.simd.u32x8.store_slice(w1, mut w, 8u64)
     let i: u64 = 16u64
+    // 8-word unrolled SHA-1 schedule expansion (8 passes cover words 16..79).
     while i < 80u64 {
         let x0 = w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]
         w[i] = std.u32.rotate_left(x0, 1u32)
@@ -449,7 +438,19 @@ priv fn sha1_compress(
         let i3 = i + 3u64
         let x3 = w[i3 - 3u64] ^ w[i3 - 8u64] ^ w[i3 - 14u64] ^ w[i3 - 16u64]
         w[i3] = std.u32.rotate_left(x3, 1u32)
-        i += 4u64
+        let i4 = i + 4u64
+        let x4 = w[i4 - 3u64] ^ w[i4 - 8u64] ^ w[i4 - 14u64] ^ w[i4 - 16u64]
+        w[i4] = std.u32.rotate_left(x4, 1u32)
+        let i5 = i + 5u64
+        let x5 = w[i5 - 3u64] ^ w[i5 - 8u64] ^ w[i5 - 14u64] ^ w[i5 - 16u64]
+        w[i5] = std.u32.rotate_left(x5, 1u32)
+        let i6 = i + 6u64
+        let x6 = w[i6 - 3u64] ^ w[i6 - 8u64] ^ w[i6 - 14u64] ^ w[i6 - 16u64]
+        w[i6] = std.u32.rotate_left(x6, 1u32)
+        let i7 = i + 7u64
+        let x7 = w[i7 - 3u64] ^ w[i7 - 8u64] ^ w[i7 - 14u64] ^ w[i7 - 16u64]
+        w[i7] = std.u32.rotate_left(x7, 1u32)
+        i += 8u64
     }
 
     let a = h[0]

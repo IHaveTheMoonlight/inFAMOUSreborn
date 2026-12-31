@@ -149,6 +149,7 @@ priv fn hmac_sha256_compress(
     std.simd.u32x8.store_slice(w0, mut w, 0u64)
     std.simd.u32x8.store_slice(w1, mut w, 8u64)
     let i: u64 = 16u64
+    // 8-word unrolled SHA-256 schedule expansion (6 passes cover words 16..63).
     while i < 64u64 {
         let x15 = w[i - 15u64]
         let s0 = std.u32.rotate_right(x15, 7u32)
@@ -192,7 +193,51 @@ priv fn hmac_sha256_compress(
             ^ std.u32.rotate_right(q2, 19u32)
             ^ (q2 >> 10u32)
         w[i3] = w[i3 - 16u64] + v0 + w[i3 - 7u64] + v1
-        i += 4u64
+
+        let i4 = i + 4u64
+        let r15 = w[i4 - 15u64]
+        let p0 = std.u32.rotate_right(r15, 7u32)
+            ^ std.u32.rotate_right(r15, 18u32)
+            ^ (r15 >> 3u32)
+        let r2 = w[i4 - 2u64]
+        let p1 = std.u32.rotate_right(r2, 17u32)
+            ^ std.u32.rotate_right(r2, 19u32)
+            ^ (r2 >> 10u32)
+        w[i4] = w[i4 - 16u64] + p0 + w[i4 - 7u64] + p1
+
+        let i5 = i + 5u64
+        let s15 = w[i5 - 15u64]
+        let o0 = std.u32.rotate_right(s15, 7u32)
+            ^ std.u32.rotate_right(s15, 18u32)
+            ^ (s15 >> 3u32)
+        let s2 = w[i5 - 2u64]
+        let o1 = std.u32.rotate_right(s2, 17u32)
+            ^ std.u32.rotate_right(s2, 19u32)
+            ^ (s2 >> 10u32)
+        w[i5] = w[i5 - 16u64] + o0 + w[i5 - 7u64] + o1
+
+        let i6 = i + 6u64
+        let t15 = w[i6 - 15u64]
+        let n0 = std.u32.rotate_right(t15, 7u32)
+            ^ std.u32.rotate_right(t15, 18u32)
+            ^ (t15 >> 3u32)
+        let t2 = w[i6 - 2u64]
+        let n1 = std.u32.rotate_right(t2, 17u32)
+            ^ std.u32.rotate_right(t2, 19u32)
+            ^ (t2 >> 10u32)
+        w[i6] = w[i6 - 16u64] + n0 + w[i6 - 7u64] + n1
+
+        let i7 = i + 7u64
+        let u15 = w[i7 - 15u64]
+        let m0 = std.u32.rotate_right(u15, 7u32)
+            ^ std.u32.rotate_right(u15, 18u32)
+            ^ (u15 >> 3u32)
+        let u2 = w[i7 - 2u64]
+        let m1 = std.u32.rotate_right(u2, 17u32)
+            ^ std.u32.rotate_right(u2, 19u32)
+            ^ (u2 >> 10u32)
+        w[i7] = w[i7 - 16u64] + m0 + w[i7 - 7u64] + m1
+        i += 8u64
     }
 
     let a = h[0]
@@ -522,8 +567,25 @@ pub fn native_misc_ct_memeq(a: [u8], b: [u8], len: u32) -> i32 {
     }
     let diff32 = std.simd.u32x8.splat(0u32)
     let diff32b = std.simd.u32x8.splat(0u32)
+    let diff32c = std.simd.u32x8.splat(0u32)
+    let diff32d = std.simd.u32x8.splat(0u32)
     let i: u64 = 0u64
-    // 64-byte dual-accumulator loop for the constant-time diff.
+    // 128-byte quad-accumulator loop for the constant-time diff.
+    while i + 128u64 <= n {
+        let a0 = std.simd.u32x8.load(a, i)
+        let b0 = std.simd.u32x8.load(b, i)
+        diff32 = diff32 | (a0 ^ b0)
+        let a1 = std.simd.u32x8.load(a, i + 32u64)
+        let b1 = std.simd.u32x8.load(b, i + 32u64)
+        diff32b = diff32b | (a1 ^ b1)
+        let a2 = std.simd.u32x8.load(a, i + 64u64)
+        let b2 = std.simd.u32x8.load(b, i + 64u64)
+        diff32c = diff32c | (a2 ^ b2)
+        let a3 = std.simd.u32x8.load(a, i + 96u64)
+        let b3 = std.simd.u32x8.load(b, i + 96u64)
+        diff32d = diff32d | (a3 ^ b3)
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let a0 = std.simd.u32x8.load(a, i)
         let b0 = std.simd.u32x8.load(b, i)
@@ -552,7 +614,13 @@ pub fn native_misc_ct_memeq(a: [u8], b: [u8], len: u32) -> i32 {
     let lanes32b = std.simd.u32x8.to_array(diff32b)
     let diffb: u32 = lanes32b[0] | lanes32b[1] | lanes32b[2] | lanes32b[3]
         | lanes32b[4] | lanes32b[5] | lanes32b[6] | lanes32b[7]
-    diff = diff | diffb
+    let lanes32c = std.simd.u32x8.to_array(diff32c)
+    let diffc: u32 = lanes32c[0] | lanes32c[1] | lanes32c[2] | lanes32c[3]
+        | lanes32c[4] | lanes32c[5] | lanes32c[6] | lanes32c[7]
+    let lanes32d = std.simd.u32x8.to_array(diff32d)
+    let diffd: u32 = lanes32d[0] | lanes32d[1] | lanes32d[2] | lanes32d[3]
+        | lanes32d[4] | lanes32d[5] | lanes32d[6] | lanes32d[7]
+    diff = diff | diffb | diffc | diffd
     let lanes16 = std.simd.u32x4.to_array(tail16)
     diff = diff | lanes16[0] | lanes16[1] | lanes16[2] | lanes16[3]
     while i < n {

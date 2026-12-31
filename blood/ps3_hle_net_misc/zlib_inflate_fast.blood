@@ -488,7 +488,9 @@ priv fn zinf_decode_huff_hot(
 // ----------------------------------------------------------------------------
 // RFC 1950 Adler-32 checksum over data[0..len] (len clamped to slice length).
 // ----------------------------------------------------------------------------
+@inline(always)
 @budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn zinf_adler32(data: [u8], len: u64) -> u32 {
     let avail = data.len()
     let n = if len > avail { avail } else { len }

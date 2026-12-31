@@ -224,48 +224,41 @@ priv fn cam_fill_bayer_frame(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm) {
         xi += 1u32
     }
     let row: [u8; 640] = [0u8; 640]
+    let even_mask = std.simd.boolx32.from_array([
+        true, false, true, false, true, false, true, false,
+        true, false, true, false, true, false, true, false,
+        true, false, true, false, true, false, true, false,
+        true, false, true, false, true, false, true, false,
+    ])
+    let odd_mask = std.simd.boolx32.from_array([
+        false, true, false, true, false, true, false, true,
+        false, true, false, true, false, true, false, true,
+        false, true, false, true, false, true, false, true,
+        false, true, false, true, false, true, false, true,
+    ])
     for y in 0u32..CAM_HEIGHT {
         let even_y = (y & 1u32) == 0u32
         let g8 = ((y * 255u32) / CAM_HEIGHT).to_u8()
+        let g8v = std.simd.u8x32.splat(g8)
         let in_box_y = y >= by && y < by + 96u32
-        let xp: u64 = 0u64
+        let base: u64 = 0u64
         if even_y {
-            while xp + 4u64 <= 320u64 {
-                let base = xp * 2u64
-                row[base] = g8
-                row[base + 1u64] = rvals[base + 1u64]
-                row[base + 2u64] = g8
-                row[base + 3u64] = rvals[base + 3u64]
-                row[base + 4u64] = g8
-                row[base + 5u64] = rvals[base + 5u64]
-                row[base + 6u64] = g8
-                row[base + 7u64] = rvals[base + 7u64]
-                xp += 4u64
-            }
-            while xp < 320u64 {
-                let base = xp * 2u64
-                row[base] = g8
-                row[base + 1u64] = rvals[base + 1u64]
-                xp += 1u64
+            // Even row: [G, R[1], G, R[3], ...] selected from the gradient.
+            while base + 32u64 <= 640u64 {
+                let rv = std.simd.u8x32.load_slice(rvals, base)
+                std.simd.u8x32.store_slice(
+                    std.simd.u8x32.select(even_mask, g8v, rv), mut row, base,
+                )
+                base += 32u64
             }
         } else {
-            while xp + 4u64 <= 320u64 {
-                let base = xp * 2u64
-                row[base] = bvals[base]
-                row[base + 1u64] = g8
-                row[base + 2u64] = bvals[base + 2u64]
-                row[base + 3u64] = g8
-                row[base + 4u64] = bvals[base + 4u64]
-                row[base + 5u64] = g8
-                row[base + 6u64] = bvals[base + 6u64]
-                row[base + 7u64] = g8
-                xp += 4u64
-            }
-            while xp < 320u64 {
-                let base = xp * 2u64
-                row[base] = bvals[base]
-                row[base + 1u64] = g8
-                xp += 1u64
+            // Odd row: [B[0], G, B[2], G, ...] selected from the gradient.
+            while base + 32u64 <= 640u64 {
+                let bv = std.simd.u8x32.load_slice(bvals, base)
+                std.simd.u8x32.store_slice(
+                    std.simd.u8x32.select(odd_mask, g8v, bv), mut row, base,
+                )
+                base += 32u64
             }
         }
         if in_box_y {

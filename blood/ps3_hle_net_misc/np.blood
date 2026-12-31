@@ -543,8 +543,19 @@ priv fn trophy_valid_handle(rt: NpRuntime, handle: i32) -> bool {
 @overflow(wrap)
 priv fn trophy_count_unlocked(slot: TrophyContextSlot) -> u32 {
     let count: u32 = 0u32
-    for i in 0u64..slot.total_trophies.to_u64() {
+    let n = slot.total_trophies.to_u64()
+    let i: u64 = 0u64
+    // 4-way unrolled bool scan before the scalar tail.
+    while i + 4u64 <= n {
         if slot.unlocked[i] { count = count + 1u32 }
+        if slot.unlocked[i + 1u64] { count = count + 1u32 }
+        if slot.unlocked[i + 2u64] { count = count + 1u32 }
+        if slot.unlocked[i + 3u64] { count = count + 1u32 }
+        i += 4u64
+    }
+    while i < n {
+        if slot.unlocked[i] { count = count + 1u32 }
+        i += 1u64
     }
     count
 }
@@ -787,6 +798,20 @@ pub fn NpRuntime.sce_np_trophy_get_game_progress(rt: NpRuntime, mut vm: ps3_vm.G
 priv fn np_find_byte(raw: [u8], start: u64, limit: u64, target: u8) -> u64 {
     let i = start
     let tv = std.simd.u8x32.splat(target)
+    // 64-byte paired SIMD scan before the 32-byte and scalar tails.
+    while i + 64u64 <= limit {
+        let v0 = std.simd.u8x32.load_slice(raw, i)
+        let m0 = std.simd.boolx32.bitmask(v0 == tv)
+        if m0 != 0u32 {
+            return i + std.u32.trailing_zeros(m0).to_u64()
+        }
+        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+        let m1 = std.simd.boolx32.bitmask(v1 == tv)
+        if m1 != 0u32 {
+            return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        i += 64u64
+    }
     while i + 32u64 <= limit {
         let v = std.simd.u8x32.load_slice(raw, i)
         let m = std.simd.boolx32.bitmask(v == tv)

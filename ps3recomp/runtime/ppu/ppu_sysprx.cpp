@@ -63,12 +63,28 @@ extern "C" __attribute__((weak)) void          rsx_watch_on_write(uint32_t ea, u
 
 #ifdef _WIN32
 static const int s_lwm_rsx_watch_on = 1;
+static const int s_lwm_v243_present = 1;
 #else
 static const int s_lwm_rsx_watch_on =
     (g_rsx_watch_pg != nullptr && rsx_watch_on_write != nullptr) ? 1 : 0;
 static const int s_lwm_v243_present =
     (g_v243a_stflag != nullptr && &g_v243a_sel != nullptr) ? 1 : 0;
 #endif
+/* g_v243a_sel is a one-way selector (-1 -> fixed mode set); once 3 is observed
+ * it stays 3 for the process lifetime. Cache that observation so the lwmutex
+ * store gates pay one load/branch instead of two loads and two branches. */
+static int s_lwm_v243_ready = 0;
+static LWM_FORCEINLINE int lwm_lean_store_ready(void)
+{
+    if (__builtin_expect(__atomic_load_n(&s_lwm_v243_ready, __ATOMIC_RELAXED), 1))
+        return 1;
+    if (s_lwm_v243_present &&
+        __atomic_load_n(&g_v243a_sel, __ATOMIC_RELAXED) == 3) {
+        __atomic_store_n(&s_lwm_v243_ready, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return 0;
+}
 static inline void lwm_rsx_watch_check(uint32_t ea, uint32_t size)
 {
     if (__builtin_expect(!s_lwm_rsx_watch_on, 0)) return;
@@ -101,11 +117,7 @@ static inline uint32_t lwm_vm_read32(uint32_t x)
  * lines or non-standard mode. Out of line so the fast handler is a leaf. */
 LWM_NOINLINE static void lwm_vm_write64_slow(uint32_t x, uint64_t v)
 {
-#ifdef _WIN32
-    if (g_v243a_sel == 3) { vm_write64(x, v); return; }
-#else
-    if (s_lwm_v243_present && g_v243a_sel == 3) { vm_write64(x, v); return; }
-#endif
+    if (lwm_lean_store_ready()) { vm_write64(x, v); return; }
     if (__builtin_expect((uint64_t)(uint32_t)(x - 0x1000u) + 8u <= g_ppu_st_lim2 &&
                          (x & 127u) <= 120u, 1)) {
         const uint32_t line = x >> 7;
@@ -125,23 +137,13 @@ LWM_NOINLINE static void lwm_vm_write64_slow(uint32_t x, uint64_t v)
  * back to the exact vm_write64 for any flagged line or non-standard mode. */
 static LWM_FORCEINLINE void lwm_vm_write64(uint32_t x, uint64_t v)
 {
-#ifdef _WIN32
-    if (__builtin_expect(g_v243a_sel == 3, 1)) {
+    if (__builtin_expect(lwm_lean_store_ready(), 1)) {
         if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
             const uint64_t be = __builtin_bswap64(v);
             memcpy(vm_base + x, &be, 8);
             return;
         }
     }
-#else
-    if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
-        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
-            const uint64_t be = __builtin_bswap64(v);
-            memcpy(vm_base + x, &be, 8);
-            return;
-        }
-    }
-#endif
     lwm_vm_write64_slow(x, v);
 }
 
@@ -149,9 +151,12 @@ static LWM_FORCEINLINE void lwm_vm_write64(uint32_t x, uint64_t v)
  * when both words pass the fast-load gate; fall back per-word otherwise. */
 static inline void lwm_vm_read_pair(uint32_t x, uint32_t* owner, uint32_t* recur)
 {
+    /* Both injected special words lie inside [base+0x1FFC, base+0x2008];
+     * conservatively sending that 13-byte span to the exact per-word path
+     * folds two address compares into one range test. */
+    const uint32_t inject_off = x - (ppu_hle_inject_base + 0x1FFCu);
     if (__builtin_expect((uint64_t)x + (LWM_RECUR + 4u) <= g_ppu_ld32_lim &&
-                         x != ppu_hle_inject_base + 0x2008u &&
-                         x + LWM_RECUR != ppu_hle_inject_base + 0x2008u, 1)) {
+                         inject_off > 12u, 1)) {
         uint32_t o, r;
         memcpy(&o, vm_base + x, 4);
         memcpy(&r, vm_base + x + LWM_RECUR, 4);
@@ -173,8 +178,7 @@ LWM_NOINLINE static void lwm_vm_write32_slow(uint32_t x, uint32_t v)
 
 static LWM_FORCEINLINE void lwm_vm_write32(uint32_t x, uint32_t v)
 {
-#ifdef _WIN32
-    if (__builtin_expect(g_v243a_sel == 3, 1)) {
+    if (__builtin_expect(lwm_lean_store_ready(), 1)) {
         if (__builtin_expect((x & 127u) <= 124u &&
                              !(g_v243a_stflag[x >> 7] & 7u) &&
                              (uint32_t)(x - g_ppu_store_observer.begin) >= g_ppu_store_observer.size, 1)) {
@@ -185,19 +189,6 @@ static LWM_FORCEINLINE void lwm_vm_write32(uint32_t x, uint32_t v)
         lwm_vm_write32_slow(x, v);
         return;
     }
-#else
-    if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
-        if (__builtin_expect((x & 127u) <= 124u &&
-                             !(g_v243a_stflag[x >> 7] & 7u) &&
-                             (uint32_t)(x - g_ppu_store_observer.begin) >= g_ppu_store_observer.size, 1)) {
-            const uint32_t be = __builtin_bswap32(v);
-            memcpy(vm_base + x, &be, 4);
-            return;
-        }
-        lwm_vm_write32_slow(x, v);
-        return;
-    }
-#endif
     if (__builtin_expect((uint64_t)(uint32_t)(x - 0x1000u) + 4u <= g_ppu_st32_lim2 &&
                          x != ppu_hle_inject_base + 0x2000u &&
                          (x & 127u) <= 124u &&
@@ -220,8 +211,7 @@ static LWM_FORCEINLINE void lwm_vm_write32(uint32_t x, uint32_t v)
 LWM_NOINLINE static void lwm_vm_write_pair_slow(uint32_t lwm, uint32_t owner, uint32_t recur)
 {
     if (__builtin_expect((lwm & 127u) <= 112u && g_ppu_store_observer.size == 0u, 1)) {
-#ifdef _WIN32
-        if (__builtin_expect(g_v243a_sel == 3, 1)) {
+        if (__builtin_expect(lwm_lean_store_ready(), 1)) {
             if (__builtin_expect(!(g_v243a_stflag[lwm >> 7] & 7u), 1)) {
                 const uint32_t be_own = __builtin_bswap32(owner);
                 const uint32_t be_rec = __builtin_bswap32(recur);
@@ -235,22 +225,6 @@ LWM_NOINLINE static void lwm_vm_write_pair_slow(uint32_t lwm, uint32_t owner, ui
             lwm_rsx_watch_check(lwm, 16u);
             return;
         }
-#else
-        if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
-            if (__builtin_expect(!(g_v243a_stflag[lwm >> 7] & 7u), 1)) {
-                const uint32_t be_own = __builtin_bswap32(owner);
-                const uint32_t be_rec = __builtin_bswap32(recur);
-                memcpy(vm_base + lwm + 0x00, &be_own, 4);
-                memcpy(vm_base + lwm + 0x0C, &be_rec, 4);
-                return;
-            }
-            vm_write32(lwm + 0x00, owner);
-            vm_write32(lwm + 0x0C, recur);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            lwm_rsx_watch_check(lwm, 16u);
-            return;
-        }
-#endif
         if (__builtin_expect((uint64_t)(uint32_t)(lwm - 0x1000u) + 16u <= g_ppu_st32_lim2 &&
                              (uint32_t)(lwm - (ppu_hle_inject_base + 0x2000u)) >= 16u, 1)) {
             const uint32_t line = lwm >> 7;
@@ -274,11 +248,7 @@ LWM_NOINLINE static void lwm_vm_write_pair_slow(uint32_t lwm, uint32_t owner, ui
 static LWM_FORCEINLINE int lwm_vm_write_pair_try(uint32_t lwm, uint32_t owner, uint32_t recur)
 {
     if (__builtin_expect((lwm & 127u) <= 112u && g_ppu_store_observer.size == 0u, 1)) {
-#ifdef _WIN32
-        if (__builtin_expect(g_v243a_sel == 3, 1)) {
-#else
-        if (__builtin_expect(s_lwm_v243_present && g_v243a_sel == 3, 1)) {
-#endif
+        if (__builtin_expect(lwm_lean_store_ready(), 1)) {
             if (__builtin_expect(!(g_v243a_stflag[lwm >> 7] & 7u), 1)) {
                 uint8_t* const b = vm_base;
                 const uint32_t be_own = __builtin_bswap32(owner);
@@ -295,6 +265,31 @@ static LWM_FORCEINLINE void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint
 {
     if (__builtin_expect(lwm_vm_write_pair_try(lwm, owner, recur), 1)) return;
     lwm_vm_write_pair_slow(lwm, owner, recur);
+}
+
+/* Bulk zero of an aligned guest word range (network fd_sets): on the lean
+ * standard store path, zero each 128-byte line with one host store block
+ * (compiler/libc vectorizes across SSE2/AVX2/NEON) after the same stflag and
+ * observer gates as lwm_vm_write32; any flagged/odd chunk falls back to the
+ * exact baseline vm_write32 loop. */
+LWM_NOINLINE static void lwm_zero_guest_words(uint32_t ea, uint32_t bytes)
+{
+    uint32_t cur = ea;
+    const uint32_t end = ea + bytes;
+    if (__builtin_expect(((ea | bytes) & 3u) == 0u && lwm_lean_store_ready() &&
+                         g_ppu_store_observer.size == 0u, 1)) {
+        while (cur != end) {
+            const uint32_t off = cur & 127u;
+            if (off > 124u) break;
+            uint32_t chunk = 128u - off;
+            if (chunk > end - cur) chunk = end - cur;
+            if (__builtin_expect(g_v243a_stflag[cur >> 7] & 7u, 0)) break;
+            memset(vm_base + cur, 0, chunk);
+            cur += chunk;
+        }
+        if (cur == end) return;
+    }
+    for (; cur != end; cur += 4u) vm_write32(cur, 0);
 }
 
 /* Simple bump allocator for TLS areas, in a free vm region below the stack. */
@@ -1163,7 +1158,10 @@ struct LwcRuntimeCfg {
     long      max_ms;         /* PS3_LWCOND_MAX_MS (default 3000) */
     int       trace;          /* PS3_LWCOND_TRACE */
     int       poll_sleep;     /* PS3_LWCOND_POLL_SLEEP == "1" */
-    int       fast_wake;      /* 1 iff lws==0 && trace==0 && per_obj_env */
+    /* 1 iff initialized && lws==0 && trace==0 && per_obj_env. Published with
+     * release after the other fields; the signal fast path acquire-loads only
+     * this one word instead of separately checking inited + fast_wake. */
+    std::atomic<int> fast_wake{0};
 };
 alignas(64) static LwcRuntimeCfg g_lwc_rt_cfg;
 LWM_NOINLINE static void lwc_rt_cfg_init_slow()
@@ -1184,8 +1182,9 @@ LWM_NOINLINE static void lwc_rt_cfg_init_slow()
         e = getenv("PS3_LWCOND_MAX_MS");     g_lwc_rt_cfg.max_ms        = e ? atol(e) : 3000;
         e = getenv("PS3_LWCOND_TRACE");      g_lwc_rt_cfg.trace         = e ? atoi(e) : 0;
         e = getenv("PS3_LWCOND_POLL_SLEEP"); g_lwc_rt_cfg.poll_sleep    = (e && *e == '1') ? 1 : 0;
-        g_lwc_rt_cfg.fast_wake = (!g_lwc_rt_cfg.lws && !g_lwc_rt_cfg.trace &&
-                                  g_lwc_rt_cfg.per_obj_env) ? 1 : 0;
+        g_lwc_rt_cfg.fast_wake.store((!g_lwc_rt_cfg.lws && !g_lwc_rt_cfg.trace &&
+                                      g_lwc_rt_cfg.per_obj_env) ? 1 : 0,
+                                     std::memory_order_release);
         __atomic_store_n(&g_lwc_rt_cfg.inited, 1, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&g_lwc_rt_cfg.lock, 0, __ATOMIC_RELEASE);
@@ -1407,10 +1406,12 @@ LWM_NOINLINE static void lwc_wake_slow(uint32_t cond, bool all, ppu_context* ctx
  *   0 = call slow path with the StoreLoad fence (also covers cold cfg init). */
 static inline int lwc_wake_try(uint32_t cond)
 {
-    if (__builtin_expect(!__atomic_load_n(&g_lwc_rt_cfg.inited, __ATOMIC_ACQUIRE), 0))
-        return 0;
     const LwcRuntimeCfg& lc = g_lwc_rt_cfg;
-    if (__builtin_expect(!lc.fast_wake || g_ab_mask == lc.ab_phase, 0))
+    /* fast_wake is 0 both before init and when the fast mode is disabled, and
+     * either way the caller takes the slow path; one acquire load replaces the
+     * separate inited + fast_wake checks. */
+    if (__builtin_expect(lc.fast_wake.load(std::memory_order_acquire) == 0 ||
+                         g_ab_mask == lc.ab_phase, 0))
         return 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const LwcBucket& b = lwc_bucket(cond);
@@ -1608,9 +1609,10 @@ static void sys_ppu_thread_get_id(ppu_context* ctx)
     uint32_t p = (uint32_t)ctx->gpr[3];
     /* Every registered thread has a nonzero id (main = 1 via
      * ppu_thread_register_main); 0 = unregistered scratch ctx, report the same
-     * never-a-real-thread sentinel the lwmutex owner stamps use. */
-    if (p) lwm_vm_write64(p, ctx->thread_id ? (uint64_t)ctx->thread_id : 0x7FFFFFFEull);
+     * never-a-real-thread sentinel the lwmutex owner stamps use. Set r3 before
+     * the store so the cold store tail is a sibling call (no frame/canary). */
     ctx->gpr[3] = 0;
+    if (p) lwm_vm_write64(p, ctx->thread_id ? (uint64_t)ctx->thread_id : 0x7FFFFFFEull);
 }
 
 /* sys_mmapper_allocate_memory(u32 size, u64 flags, vm::ptr<u32> mem_id) ->
@@ -1793,7 +1795,7 @@ static void hle_net_select(ppu_context* ctx)
     if (us) Sleep((DWORD)((us + 999) / 1000));
     const uint32_t sets[3] = { rd, wr, ex };
     for (int s = 0; s < 3; s++)
-        if (sets[s]) for (uint32_t i = 0; i < 128; i += 4) vm_write32(sets[s] + i, 0);
+        if (sets[s]) lwm_zero_guest_words(sets[s], 128u);
     ctx->gpr[3] = 0;                  /* 0 fds ready */
 }
 static void hle_net_poll(ppu_context* ctx)

@@ -248,12 +248,28 @@ extern "C" __attribute__((weak)) void          rsx_watch_on_write(uint32_t ea, u
 
 #ifdef _WIN32
 static const int s_hle_rsx_watch_on = 1;
+static const int s_hle_v243_present = 1;
 #else
 static const int s_hle_rsx_watch_on =
     (g_rsx_watch_pg != nullptr && rsx_watch_on_write != nullptr) ? 1 : 0;
 static const int s_hle_v243_present =
     (g_v243a_stflag != nullptr && &g_v243a_sel != nullptr) ? 1 : 0;
 #endif
+/* g_v243a_sel only transitions -1 -> {0,1,2,3} once (v243a_lean_try). Remember
+ * the first observed enabled state so the hot HLE store gate is one load/branch
+ * instead of re-testing the weak-symbol flag and selector every call. */
+static int s_hle_v243_ready = 0;
+static HLE_FORCEINLINE int hle_v243_store_ready(void)
+{
+    if (__builtin_expect(__atomic_load_n(&s_hle_v243_ready, __ATOMIC_RELAXED), 1))
+        return 1;
+    if (s_hle_v243_present &&
+        __atomic_load_n(&g_v243a_sel, __ATOMIC_RELAXED) == 3) {
+        __atomic_store_n(&s_hle_v243_ready, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return 0;
+}
 static inline void hle_rsx_watch_check(uint32_t ea, uint32_t size)
 {
     if (__builtin_expect(!s_hle_rsx_watch_on, 0)) return;
@@ -270,21 +286,12 @@ static inline void hle_rsx_watch_check(uint32_t ea, uint32_t size)
 HLE_NOINLINE static void hle_vm_write64_slow(uint64_t a, uint64_t v)
 {
     const uint32_t x = (uint32_t)a;
-#ifdef _WIN32
-    if (__builtin_expect(g_v243a_sel == 3, 1)) {
+    if (__builtin_expect(hle_v243_store_ready(), 1)) {
         vm_write64(a, v);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         hle_rsx_watch_check(x, 8u);
         return;
     }
-#else
-    if (__builtin_expect(s_hle_v243_present && g_v243a_sel == 3, 1)) {
-        vm_write64(a, v);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        hle_rsx_watch_check(x, 8u);
-        return;
-    }
-#endif
     if (__builtin_expect((uint64_t)(uint32_t)(x - 0x1000u) + 8u <= g_ppu_st_lim2 &&
                          (x & 127u) <= 120u, 1)) {
         const uint32_t line = x >> 7;
@@ -304,8 +311,7 @@ HLE_NOINLINE static void hle_vm_write64_slow(uint64_t a, uint64_t v)
 static HLE_FORCEINLINE void hle_vm_write64_fast(uint64_t a, uint64_t v)
 {
     const uint32_t x = (uint32_t)a;
-#ifdef _WIN32
-    if (__builtin_expect(g_v243a_sel == 3, 1)) {
+    if (__builtin_expect(hle_v243_store_ready(), 1)) {
         /* g_v243a_stflag bit0 = SPU reservation, bit1 = null/wrap/RSX-watch-armed page. */
         if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
             const uint64_t be = __builtin_bswap64(v);
@@ -313,15 +319,6 @@ static HLE_FORCEINLINE void hle_vm_write64_fast(uint64_t a, uint64_t v)
             return;
         }
     }
-#else
-    if (__builtin_expect(s_hle_v243_present && g_v243a_sel == 3, 1)) {
-        if (__builtin_expect((x & 127u) <= 120u && !(g_v243a_stflag[x >> 7] & 3u), 1)) {
-            const uint64_t be = __builtin_bswap64(v);
-            memcpy(vm_base + x, &be, 8);
-            return;
-        }
-    }
-#endif
     hle_vm_write64_slow(a, v);
 }
 
@@ -1154,21 +1151,50 @@ HLE_NOINLINE static void hle_log_unresolved_once(uint32_t nid)
     if (logged < 40) { fprintf(stderr, "[hle] unresolved NID 0x%08X\n", nid); logged++; }
 }
 
+/* Outlined HLE_TRACE / PS3_HLE_ARGS diagnostics: keeps the slow dispatch's
+ * cold branch bodies out of line and avoids stack-local buffers there. */
+HLE_NOINLINE static void hle_call_trace_diag(uint32_t nid, ppu_context* ctx)
+{
+    if (s_trace > 0 && (!s_trace_at || time(NULL) - s_trace_t0 >= s_trace_at) &&
+        (s_trace_tid < 0 || (long long)ctx->thread_id == s_trace_tid)) {
+        s_trace--;
+        fprintf(stderr, "[HLETRACE] tid=%llu nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X lr=0x%08X\n",
+                (unsigned long long)ctx->thread_id, nid,
+                (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4],
+                (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
+    }
+    if (s_ha && nid == (uint32_t)s_ha) {
+        static int _n = 0;
+        if ((_n < 6 && _n++ < 6))
+            fprintf(stderr, "[hle-args] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X "
+                            "r7=0x%08X r8=0x%08X r9=0x%08X r10=0x%08X lr=0x%08X\n",
+                    nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
+                    (uint32_t)ctx->gpr[6], (uint32_t)ctx->gpr[7], (uint32_t)ctx->gpr[8],
+                    (uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[10], (uint32_t)ctx->lr);
+    }
+}
+
+/* Outlined HLE_BT_EVERY backtrace: owns the tag buffer so the slow dispatch
+ * carries no stack array / stack-protector canary on its common path. */
+HLE_NOINLINE static void hle_call_bt_trace(uint32_t nid, ppu_context* ctx)
+{
+    static unsigned n[8] = {0};
+    unsigned t = (unsigned)ctx->thread_id & 7;
+    if ((n[t]++ % (unsigned)s_bt_every) == 0) {
+        char tag[64];
+        snprintf(tag, sizeof tag, "hle#%u tid=%llu nid=0x%08X", n[t] - 1u,
+                 (unsigned long long)ctx->thread_id, nid);
+        ppu_dump_guest_stack(ctx, tag);
+        ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag);
+    }
+}
+
 HLE_NOINLINE static void ps3_hle_call_impl_ra(uint32_t nid, ppu_context* ctx, void* caller_ra)
 {
     if (__builtin_expect(!__atomic_load_n(&s_hle_cfg_inited, __ATOMIC_ACQUIRE), 0))
         hle_cfg_init();
-    if (__builtin_expect(s_hle_diag_any && s_bt_every > 0 && ctx, 0)) {
-        static unsigned n[8] = {0};
-        unsigned t = (unsigned)ctx->thread_id & 7;
-        if ((n[t]++ % (unsigned)s_bt_every) == 0) {
-            char tag[64];
-            snprintf(tag, sizeof tag, "hle#%u tid=%llu nid=0x%08X", n[t] - 1u,
-                     (unsigned long long)ctx->thread_id, nid);
-            ppu_dump_guest_stack(ctx, tag);
-            ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag);
-        }
-    }
+    if (__builtin_expect(s_hle_diag_any && s_bt_every > 0 && ctx, 0))
+        hle_call_bt_trace(nid, ctx);
 
     const int nospill = s_nospill;
     const int rec_inflight = s_inflight_on && ctx;
@@ -1198,25 +1224,8 @@ HLE_NOINLINE static void ps3_hle_call_impl_ra(uint32_t nid, ppu_context* ctx, vo
         g_last_hle_name = "(unimplemented)";
     }
 
-    if (__builtin_expect(s_hle_diag_any, 0)) {
-        if (s_trace > 0 && (!s_trace_at || time(NULL) - s_trace_t0 >= s_trace_at) &&
-            (s_trace_tid < 0 || (long long)ctx->thread_id == s_trace_tid)) {
-            s_trace--;
-            fprintf(stderr, "[HLETRACE] tid=%llu nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X lr=0x%08X\n",
-                    (unsigned long long)ctx->thread_id, nid,
-                    (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4],
-                    (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
-        }
-        if (s_ha && nid == (uint32_t)s_ha) {
-            static int _n = 0;
-            if ((_n < 6 && _n++ < 6))
-                fprintf(stderr, "[hle-args] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X "
-                                "r7=0x%08X r8=0x%08X r9=0x%08X r10=0x%08X lr=0x%08X\n",
-                        nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
-                        (uint32_t)ctx->gpr[6], (uint32_t)ctx->gpr[7], (uint32_t)ctx->gpr[8],
-                        (uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[10], (uint32_t)ctx->lr);
-        }
-    }
+    if (__builtin_expect(s_hle_diag_any, 0))
+        hle_call_trace_diag(nid, ctx);
 
     /* sys_process_exit (abort path): dump the guest back-chain so we see WHO aborted. */
     if (__builtin_expect(nid == 0xE6F2C1E7u, 0) && ((uint32_t)ctx->gpr[3] != 0 || s_exit_chain)) {
@@ -1488,6 +1497,16 @@ HLE_NOINLINE static void ps3_hle_call_lwm_fz(uint32_t nid, ppu_context* ctx, voi
     ps3_fz_exit(ctx, fz_sv);
 }
 
+/* Cold kind-3 (full ctx) post-call TOC restore, split out so the generic and
+ * leaf dispatch tails keep toc/sp out of callee-saved registers across calls. */
+HLE_NOINLINE static void hle_call_ctx_full(ppu_context* ctx, void* fn_ptr,
+                                           uint64_t toc, uint64_t sp, int spill)
+{
+    ((hle_ctx_fn)fn_ptr)(ctx);
+    ctx->gpr[2] = toc;
+    if (spill) hle_vm_write64_fast(sp + 0x28, toc);
+}
+
 HLE_NOINLINE static void ps3_hle_call_ent_fz(uint32_t nid, ppu_context* ctx, void* ra,
                                              uint32_t kind, void* fn_ptr, const char* name)
 {
@@ -1502,16 +1521,14 @@ HLE_NOINLINE static void ps3_hle_call_ent_fz(uint32_t nid, ppu_context* ctx, voi
     const unsigned t = (unsigned)ctx->thread_id;
     const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
     if (rec_inflight) g_hle_inflight[t] = name;
-    if (__builtin_expect(kind == 1u, 1)) {
+    if (__builtin_expect(kind == 3u, 0)) {
+        hle_call_ctx_full(ctx, fn_ptr, toc, sp, spill);
+    } else if (__builtin_expect(kind == 1u, 1)) {
         hle_generic fn = (hle_generic)fn_ptr;
         ctx->gpr[3] = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
                          ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
     } else {
         ((hle_ctx_fn)fn_ptr)(ctx);
-        if (__builtin_expect(kind == 3u, 0)) {
-            ctx->gpr[2] = toc;
-            if (spill) hle_vm_write64_fast(sp + 0x28, toc);
-        }
     }
     if (rec_inflight) g_hle_inflight[t] = nullptr;
     ps3_fz_exit(ctx, fz_sv);
@@ -1550,16 +1567,14 @@ HLE_NOINLINE static void ps3_hle_call_fast(ppu_context* ctx, void* ra, uint32_t 
     const unsigned t = (unsigned)ctx->thread_id;
     const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
     if (rec_inflight) g_hle_inflight[t] = name;
-    if (__builtin_expect(kind == 1u, 1)) {
+    if (__builtin_expect(kind == 3u, 0)) {
+        hle_call_ctx_full(ctx, fn_ptr, toc, sp, spill);
+    } else if (__builtin_expect(kind == 1u, 1)) {
         hle_generic fn = (hle_generic)fn_ptr;
         ctx->gpr[3] = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
                          ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
     } else {
         ((hle_ctx_fn)fn_ptr)(ctx);
-        if (__builtin_expect(kind == 3u, 0)) {
-            ctx->gpr[2] = toc;
-            if (spill) hle_vm_write64_fast(sp + 0x28, toc);
-        }
     }
     if (rec_inflight) g_hle_inflight[t] = nullptr;
 }

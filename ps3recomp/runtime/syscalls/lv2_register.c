@@ -130,8 +130,7 @@ static LV2_NOINLINE int lv2_env_bool_slow(int* cache, const char* name)
 static inline int lv2_env_bool(int* cache, const char* name)
 {
     int v = LV2_ATOM_LOAD_RLX(cache);
-    if (LV2_LIKELY(v == 0)) return 0;
-    if (v > 0) return 1;
+    if (LV2_LIKELY(v >= 0)) return v;   /* 0/1 cached; -1 = unresolved */
     return lv2_env_bool_slow(cache, name);
 }
 
@@ -150,8 +149,7 @@ static LV2_NOINLINE int lv2_env_bool_ne0_slow(int* cache, const char* name)
 static inline int lv2_env_bool_ne0(int* cache, const char* name)
 {
     int v = LV2_ATOM_LOAD_RLX(cache);
-    if (LV2_LIKELY(v == 0)) return 0;
-    if (v > 0) return 1;
+    if (LV2_LIKELY(v >= 0)) return v;   /* 0/1 cached; -1 = unresolved */
     return lv2_env_bool_ne0_slow(cache, name);
 }
 
@@ -621,7 +619,7 @@ static LV2_NOINLINE spu_thread_t* spu_find_thread_slow(uint32_t tid)
     }
     return NULL;
 }
-static inline spu_thread_t* spu_find_thread(uint32_t tid)
+static inline spu_thread_t* spu_find_thread_hint(uint32_t tid)
 {
     uint32_t v = (uint32_t)LV2_ATOM_LOAD_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)]);
     if (LV2_LIKELY(v != 0)) {
@@ -629,6 +627,12 @@ static inline spu_thread_t* spu_find_thread(uint32_t tid)
         if (LV2_LIKELY(t->in_use && t->tid == tid))
             return t;
     }
+    return NULL;
+}
+static inline spu_thread_t* spu_find_thread(uint32_t tid)
+{
+    spu_thread_t* t = spu_find_thread_hint(tid);
+    if (LV2_LIKELY(t != NULL)) return t;
     return spu_find_thread_slow(tid);
 }
 
@@ -2154,54 +2158,96 @@ static LV2_NOINLINE void spu_mb_fallback(spu_thread_t* t, uint32_t tid, uint32_t
     if (t->fb_handler)
         t->exit_status = t->fb_handler(t->tid, t->args_ea, t->args_size, t->fb_user);
 }
+/* Cold ends of sys_spu_thread_write_spu_mb_handler: each keeps the rare
+ * missing/drain/log/fallback work out of the live-worker write path. */
+static LV2_NOINLINE int64_t spu_mb_missing_end(ppu_context* ctx, uint32_t tid)
+{
+    static int warned = 0;
+    if ((warned < 8 && warned++ < 8)) spu_mb_missing_log(tid);
+    ctx->gpr[3] = CELL_OK;
+    return CELL_OK;
+}
+static LV2_NOINLINE int64_t spu_mb_fallback_end(ppu_context* ctx, spu_thread_t* t,
+                                                 uint32_t tid, uint32_t val)
+{
+    spu_mb_fallback(t, tid, val);
+    ctx->gpr[3] = 0;
+    return 0;
+}
+static LV2_NOINLINE int64_t spu_mb_live_log_end(ppu_context* ctx, spu_context* c,
+                                                 uint32_t tid, uint32_t val)
+{
+    s_mb_live_n++;
+    spu_mb_live_log(tid, val);
+    spu_channel_write(&c->ch_in_mbox, val);
+    ctx->gpr[3] = 0;
+    spu_ch_wake(c);
+    return 0;
+}
+static LV2_NOINLINE int64_t spu_mb_drain_end(ppu_context* ctx, spu_context* c,
+                                              uint32_t tid, uint32_t val)
+{
+    if (!spu_mb_wait_drain(c, tid, val)) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)CELL_EBUSY;
+        return (int64_t)(int32_t)CELL_EBUSY;
+    }
+    if (s_mb_live_n < 32) {
+        s_mb_live_n++;
+        spu_mb_live_log(tid, val);
+    }
+    spu_channel_write(&c->ch_in_mbox, val);
+    ctx->gpr[3] = 0;
+    spu_ch_wake(c);
+    return 0;
+}
+static LV2_NOINLINE int64_t spu_mb_lookup_slow(ppu_context* ctx, uint32_t tid, uint32_t val)
+{
+    spu_thread_t* t = spu_find_thread_slow(tid);
+    if (!t) return spu_mb_missing_end(ctx, tid);
+    spu_context* c = t->live_ctx ? (spu_context*)t->live_ctx : t->sctx;
+    if (!c) return spu_mb_fallback_end(ctx, t, tid, val);
+    if (spu_channel_has_data(&c->ch_in_mbox))
+        return spu_mb_drain_end(ctx, c, tid, val);
+    if (s_mb_live_n < 32)
+        return spu_mb_live_log_end(ctx, c, tid, val);
+    spu_channel_write(&c->ch_in_mbox, val);
+    ctx->gpr[3] = 0;
+    spu_ch_wake(c);
+    return 0;
+}
 static int64_t sys_spu_thread_write_spu_mb_handler(ppu_context* ctx)
 {
     uint32_t tid = (uint32_t)ctx->gpr[3];
     uint32_t val = (uint32_t)ctx->gpr[4];
 
-    spu_thread_t* t = spu_find_thread(tid);
-    if (LV2_UNLIKELY(!t)) {
-        static int warned = 0;
-        if ((warned < 8 && warned++ < 8)) spu_mb_missing_log(tid);
-        ctx->gpr[3] = CELL_OK;
-        return CELL_OK;
-    }
+    spu_thread_t* t = spu_find_thread_hint(tid);
+    if (LV2_UNLIKELY(!t)) return spu_mb_lookup_slow(ctx, tid, val);
 
     /* Preferred path: the worker is alive and blocked in rdch on its own host
      * thread. Write its mailbox and wake it, so it resumes exactly where it was
      * with its registers intact. */
-    if (LV2_LIKELY(t->live_ctx != NULL || t->sctx != NULL)) {
-        spu_context* c = t->live_ctx ? (spu_context*)t->live_ctx : t->sctx;
+    spu_context* c = t->live_ctx ? (spu_context*)t->live_ctx : t->sctx;
+    if (LV2_UNLIKELY(!c)) return spu_mb_fallback_end(ctx, t, tid, val);
 
-        /* Back-pressure. The inbound mailbox is a single slot and
-         * spu_channel_write overwrites unconditionally, so a PPU thread writing
-         * faster than the worker drains silently destroyed commands: this title
-         * managed 42,562 writes against 32 replies. Hardware reports a FULL
-         * mailbox instead and the caller retries -- which the game already does,
-         * in exactly the tight loop that made the flood visible. Report busy and
-         * drop nothing.
-         *
-         * Still wake the worker: it is the only thing that can drain the slot,
-         * and a missed wake here would turn back-pressure into a livelock. */
-        if (LV2_UNLIKELY(spu_channel_has_data(&c->ch_in_mbox))) {
-            if (!spu_mb_wait_drain(c, tid, val)) {
-                ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)CELL_EBUSY;
-                return (int64_t)(int32_t)CELL_EBUSY;
-            }
-        }
+    /* Back-pressure. The inbound mailbox is a single slot and
+     * spu_channel_write overwrites unconditionally, so a PPU thread writing
+     * faster than the worker drains silently destroyed commands: this title
+     * managed 42,562 writes against 32 replies. Hardware reports a FULL
+     * mailbox instead and the caller retries -- which the game already does,
+     * in exactly the tight loop that made the flood visible. Report busy and
+     * drop nothing.
+     *
+     * Still wake the worker: it is the only thing that can drain the slot,
+     * and a missed wake here would turn back-pressure into a livelock. */
+    if (LV2_UNLIKELY(spu_channel_has_data(&c->ch_in_mbox)))
+        return spu_mb_drain_end(ctx, c, tid, val);
 
-        if (LV2_UNLIKELY(s_mb_live_n < 32)) {
-            s_mb_live_n++;
-            spu_mb_live_log(tid, val);
-        }
-        spu_channel_write(&c->ch_in_mbox, val);
-        spu_ch_wake(c);
-        ctx->gpr[3] = 0;
-        return 0;
-    }
+    if (LV2_UNLIKELY(s_mb_live_n < 32))
+        return spu_mb_live_log_end(ctx, c, tid, val);
 
-    spu_mb_fallback(t, tid, val);
+    spu_channel_write(&c->ch_in_mbox, val);
     ctx->gpr[3] = 0;
+    spu_ch_wake(c);
     return 0;
 }
 
@@ -2473,7 +2519,16 @@ static void ydkj_spu_out_mbox_deliver(uint32_t group_id, uint32_t spu_id,
  * first read/write so the common case (group with no LS access) doesn't
  * waste 256 KB × num_threads. */
 #define SPU_LS_SIZE  (256 * 1024)
-static uint8_t* spu_thread_get_or_alloc_ls(spu_thread_t* t)
+/* Cold 256 KB allocation split out so the hot LS read/write handlers keep
+ * the common already-allocated / sctx store path free of calloc spills. */
+static LV2_NOINLINE uint8_t* spu_thread_alloc_ls(spu_thread_t* t)
+{
+    if (t->sctx) return t->sctx->ls;
+    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+    t->local_store = ls;
+    return ls;
+}
+static inline uint8_t* spu_thread_get_or_alloc_ls(spu_thread_t* t)
 {
     if (!t) return NULL;
     /* A thread running lifted code owns its local store inside the SPU context,
@@ -2481,10 +2536,9 @@ static uint8_t* spu_thread_get_or_alloc_ls(spu_thread_t* t)
      * 256 KB so sys_spu_thread_read_ls sees what the SPU actually wrote instead
      * of a second, empty buffer. Nothing frees this one: the context owns it. */
     if (t->sctx) return t->sctx->ls;
-    if (!t->local_store) {
-        t->local_store = (uint8_t*)calloc(1, SPU_LS_SIZE);
-    }
-    return t->local_store;
+    uint8_t* ls = t->local_store;
+    if (LV2_LIKELY(ls != NULL)) return ls;
+    return spu_thread_alloc_ls(t);
 }
 
 /* LS range check: rejects non-{1,2,4,8} sizes and 32-bit offset+size wrap. */
@@ -2494,43 +2548,21 @@ static inline int spu_ls_range_ok(uint32_t offset, uint32_t type)
     return offset <= SPU_LS_SIZE - type;
 }
 
-/* sys_spu_thread_write_ls(tid, ls_offset, value, type)
- * Writes 1/2/4/8 bytes (per `type`: 1/2/4/8) into the SPU thread's LS
- * at ls_offset. Real PS3 sees this stored to the SPU's local memory; we
- * keep an independent per-thread buffer that the PPU and any registered
- * fallback can access via spu_thread_get_local_store(). */
-static int64_t sys_spu_thread_write_ls_handler(ppu_context* ctx)
+static inline int spu_ls_write_value(uint8_t* ls, uint32_t ls_offset,
+                                     uint64_t value, uint32_t type)
 {
-    uint32_t tid       = (uint32_t)ctx->gpr[3];
-    uint32_t ls_offset = (uint32_t)ctx->gpr[4];
-    uint64_t value     = (uint64_t)ctx->gpr[5];
-    uint32_t type      = (uint32_t)ctx->gpr[6];
-    spu_thread_t* t = spu_find_thread(tid);
-    if (!t) {
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005; /* CELL_ESRCH */
-        return -1;
-    }
-    if (!spu_ls_range_ok(ls_offset, type)) {
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002; /* CELL_EFAULT */
-        return -1;
-    }
-    uint8_t* ls = spu_thread_get_or_alloc_ls(t);
-    if (!ls) {
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010004; /* CELL_ENOMEM */
-        return -1;
-    }
     /* Big-endian store, mirroring guest convention. */
     switch (type) {
-    case 1: ls[ls_offset] = (uint8_t)value; break;
+    case 1: ls[ls_offset] = (uint8_t)value; return 0;
     case 2: ls[ls_offset+0] = (uint8_t)(value >> 8);
-            ls[ls_offset+1] = (uint8_t)value; break;
+            ls[ls_offset+1] = (uint8_t)value; return 0;
     case 4: {
         uint32_t v = (uint32_t)value;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
         v = LV2_BSWAP32(v);
 #endif
         memcpy(ls + ls_offset, &v, 4);
-        break;
+        return 0;
     }
     case 8: {
         uint64_t v = value;
@@ -2538,69 +2570,14 @@ static int64_t sys_spu_thread_write_ls_handler(ppu_context* ctx)
         v = LV2_BSWAP64(v);
 #endif
         memcpy(ls + ls_offset, &v, 8);
-        break;
+        return 0;
     }
-    default:
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
-        return -1;
+    default: return -1;
     }
-    ctx->gpr[3] = 0;
-    return 0;
 }
-
-/* sys_spu_thread_read_ls(tid, ls_offset, *value_out, type) */
-static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
+static inline int spu_ls_read_value(const uint8_t* ls, uint32_t ls_offset,
+                                    uint32_t type, uint64_t* out)
 {
-    extern uint8_t* vm_base;
-    uint32_t tid       = (uint32_t)ctx->gpr[3];
-    uint32_t ls_offset = (uint32_t)ctx->gpr[4];
-    uint32_t value_ea  = (uint32_t)ctx->gpr[5];
-    uint32_t type      = (uint32_t)ctx->gpr[6];
-    { static int n = 0;
-      if (LV2_UNLIKELY(lv2_env_bool(&s_env_spu_lsread_trace, "SPU_LSREAD_TRACE") &&
-                      (n < 12 && n++ < 12)))
-          { extern void ppu_guest_caller(char*, size_t);
-            char who[64]; ppu_guest_caller(who, sizeof who);
-            fprintf(stderr, "[spu-readls] tid=0x%08X off=0x%05X size=%u from %s\n",
-                    tid, ls_offset, type, who); } }
-    /* A SPURS job chain is polled by its CHAIN HANDLE, not an lv2 thread id.
-     * This is the SPU PRINTF service: it reads a pointer from local store and
-     * then walks a format string byte by byte (func_00250A8C). Without this
-     * the lookup fails outright and the title reports
-     * "failed to SPURS printf server". It is debug output, not the path any
-     * query result travels. */
-    { extern const uint8_t* spurs_job_ls_for_handle(uint32_t);
-      const uint8_t* jls = spurs_job_ls_for_handle(tid);
-      if (jls && value_ea && vm_base && spu_ls_range_ok(ls_offset, type)) {
-          uint64_t v = 0;
-          for (uint32_t k = 0; k < type && k < 8; k++)
-              v = (v << 8) | jls[ls_offset + k];
-          vm_write_be64(value_ea, v);
-          { static int n = 0;
-            if (LV2_UNLIKELY(lv2_env_bool(&s_env_spu_lsread_trace, "SPU_LSREAD_TRACE") &&
-                            (n < 8 && n++ < 8)))
-                fprintf(stderr, "[spu-readls] chain 0x%08X off=0x%05X -> 0x%llX\n",
-                        tid, ls_offset, (unsigned long long)v); }
-          ctx->gpr[3] = 0;
-          return 0;
-      } }
-    spu_thread_t* t = spu_find_thread(tid);
-    if (!t || !value_ea || !vm_base) {
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005; /* CELL_ESRCH */
-        return -1;
-    }
-    if (!spu_ls_range_ok(ls_offset, type)) {
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
-        return -1;
-    }
-    uint8_t* ls = spu_thread_get_or_alloc_ls(t);
-    if (!ls) {
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010004;
-        return -1;
-    }
-    /* Big-endian load → write to guest as 8 bytes (always); the syscall
-     * is documented to write a u64 with the value zero-extended in the
-     * high bits. */
     uint64_t value = 0;
     switch (type) {
     case 1: value = ls[ls_offset]; break;
@@ -2623,7 +2600,175 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
         value = v;
         break;
     }
-    default:
+    default: return -1;
+    }
+    *out = value;
+    return 0;
+}
+
+static LV2_NOINLINE int64_t spu_write_ls_alloc_slow(ppu_context* ctx, spu_thread_t* t,
+                                                    uint32_t ls_offset, uint64_t value,
+                                                    uint32_t type)
+{
+    uint8_t* ls = spu_thread_alloc_ls(t);
+    if (!ls) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010004; /* CELL_ENOMEM */
+        return -1;
+    }
+    if (spu_ls_write_value(ls, ls_offset, value, type) < 0) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
+        return -1;
+    }
+    ctx->gpr[3] = 0;
+    return 0;
+}
+static LV2_NOINLINE int64_t spu_write_ls_lookup_slow(ppu_context* ctx, uint32_t tid,
+                                                     uint32_t ls_offset, uint64_t value,
+                                                     uint32_t type)
+{
+    spu_thread_t* t = spu_find_thread_slow(tid);
+    if (!t) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005; /* CELL_ESRCH */
+        return -1;
+    }
+    if (!spu_ls_range_ok(ls_offset, type)) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002; /* CELL_EFAULT */
+        return -1;
+    }
+    uint8_t* ls = t->sctx ? t->sctx->ls : t->local_store;
+    if (!ls) {
+        if (t->sctx) {
+            ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010004; /* CELL_ENOMEM */
+            return -1;
+        }
+        return spu_write_ls_alloc_slow(ctx, t, ls_offset, value, type);
+    }
+    if (spu_ls_write_value(ls, ls_offset, value, type) < 0) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
+        return -1;
+    }
+    ctx->gpr[3] = 0;
+    return 0;
+}
+
+/* sys_spu_thread_write_ls(tid, ls_offset, value, type)
+ * Writes 1/2/4/8 bytes (per `type`: 1/2/4/8) into the SPU thread's LS
+ * at ls_offset. Real PS3 sees this stored to the SPU's local memory; we
+ * keep an independent per-thread buffer that the PPU and any registered
+ * fallback can access via spu_thread_get_local_store(). */
+static int64_t sys_spu_thread_write_ls_handler(ppu_context* ctx)
+{
+    uint32_t tid       = (uint32_t)ctx->gpr[3];
+    uint32_t ls_offset = (uint32_t)ctx->gpr[4];
+    uint64_t value     = (uint64_t)ctx->gpr[5];
+    uint32_t type      = (uint32_t)ctx->gpr[6];
+    spu_thread_t* t = spu_find_thread_hint(tid);
+    if (LV2_UNLIKELY(!t)) return spu_write_ls_lookup_slow(ctx, tid, ls_offset, value, type);
+    if (LV2_UNLIKELY(!spu_ls_range_ok(ls_offset, type))) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002; /* CELL_EFAULT */
+        return -1;
+    }
+    uint8_t* ls = t->sctx ? t->sctx->ls : t->local_store;
+    if (LV2_UNLIKELY(!ls)) {
+        if (t->sctx) {
+            ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010004; /* CELL_ENOMEM */
+            return -1;
+        }
+        return spu_write_ls_alloc_slow(ctx, t, ls_offset, value, type);
+    }
+    if (LV2_UNLIKELY(spu_ls_write_value(ls, ls_offset, value, type) < 0)) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
+        return -1;
+    }
+    ctx->gpr[3] = 0;
+    return 0;
+}
+
+/* sys_spu_thread_read_ls(tid, ls_offset, *value_out, type) */
+static LV2_NOINLINE void spu_lsread_trace_caller(uint32_t tid, uint32_t ls_offset, uint32_t type)
+{
+    static int n = 0;
+    if (n < 12 && n++ < 12) {
+        extern void ppu_guest_caller(char*, size_t);
+        char who[64]; ppu_guest_caller(who, sizeof who);
+        fprintf(stderr, "[spu-readls] tid=0x%08X off=0x%05X size=%u from %s\n",
+                tid, ls_offset, type, who);
+    }
+}
+static LV2_NOINLINE void spu_lsread_trace_chain(uint32_t tid, uint32_t ls_offset, uint64_t v)
+{
+    static int n = 0;
+    if (n < 8 && n++ < 8)
+        fprintf(stderr, "[spu-readls] chain 0x%08X off=0x%05X -> 0x%llX\n",
+                tid, ls_offset, (unsigned long long)v);
+}
+static LV2_NOINLINE int64_t spu_read_ls_alloc_slow(ppu_context* ctx, spu_thread_t* t,
+                                                   uint32_t ls_offset, uint32_t value_ea,
+                                                   uint32_t type)
+{
+    uint8_t* ls = spu_thread_alloc_ls(t);
+    if (!ls) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010004;
+        return -1;
+    }
+    uint64_t value = 0;
+    if (spu_ls_read_value(ls, ls_offset, type, &value) < 0) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
+        return -1;
+    }
+    vm_write_be64(value_ea, value);
+    ctx->gpr[3] = 0;
+    return 0;
+}
+static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
+{
+    extern uint8_t* vm_base;
+    uint32_t tid       = (uint32_t)ctx->gpr[3];
+    uint32_t ls_offset = (uint32_t)ctx->gpr[4];
+    uint32_t value_ea  = (uint32_t)ctx->gpr[5];
+    uint32_t type      = (uint32_t)ctx->gpr[6];
+    if (LV2_UNLIKELY(lv2_env_bool(&s_env_spu_lsread_trace, "SPU_LSREAD_TRACE")))
+        spu_lsread_trace_caller(tid, ls_offset, type);
+    /* A SPURS job chain is polled by its CHAIN HANDLE, not an lv2 thread id.
+     * This is the SPU PRINTF service: it reads a pointer from local store and
+     * then walks a format string byte by byte (func_00250A8C). Without this
+     * the lookup fails outright and the title reports
+     * "failed to SPURS printf server". It is debug output, not the path any
+     * query result travels. */
+    { extern const uint8_t* spurs_job_ls_for_handle(uint32_t);
+      const uint8_t* jls = spurs_job_ls_for_handle(tid);
+      if (jls && value_ea && vm_base && spu_ls_range_ok(ls_offset, type)) {
+          uint64_t v = 0;
+          for (uint32_t k = 0; k < type && k < 8; k++)
+              v = (v << 8) | jls[ls_offset + k];
+          vm_write_be64(value_ea, v);
+          if (LV2_UNLIKELY(lv2_env_bool(&s_env_spu_lsread_trace, "SPU_LSREAD_TRACE")))
+              spu_lsread_trace_chain(tid, ls_offset, v);
+          ctx->gpr[3] = 0;
+          return 0;
+      } }
+    spu_thread_t* t = spu_find_thread(tid);
+    if (!t || !value_ea || !vm_base) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005; /* CELL_ESRCH */
+        return -1;
+    }
+    if (!spu_ls_range_ok(ls_offset, type)) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
+        return -1;
+    }
+    uint8_t* ls = t->sctx ? t->sctx->ls : t->local_store;
+    if (LV2_UNLIKELY(!ls)) {
+        if (t->sctx) {
+            ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010004;
+            return -1;
+        }
+        return spu_read_ls_alloc_slow(ctx, t, ls_offset, value_ea, type);
+    }
+    /* Big-endian load → write to guest as 8 bytes (always); the syscall
+     * is documented to write a u64 with the value zero-extended in the
+     * high bits. */
+    uint64_t value = 0;
+    if (spu_ls_read_value(ls, ls_offset, type, &value) < 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
         return -1;
     }
@@ -2675,6 +2820,58 @@ static uint16_t vm_read_be16(uint32_t a)
     const uint8_t* p = vm_base + a;
     return (uint16_t)((p[0] << 8) | p[1]);
 }
+
+/* Cold SPU_DUMP_IMPORT helper: owns the 512-byte path buffer so the import
+ * handler itself has no large stack array/stack-protector canary. */
+static LV2_NOINLINE void spu_image_dump_import(const char* dd, uint32_t src_ea,
+                                               uint32_t phoff, uint16_t phentsz,
+                                               uint16_t phnum)
+{
+    static uint32_t s_seen[16]; static int s_nseen = 0;
+    int dup = 0;
+    for (int k = 0; k < s_nseen; k++) if (s_seen[k] == src_ea) dup = 1;
+    if (dup || s_nseen >= 16) return;
+    s_seen[s_nseen++] = src_ea;
+    uint32_t ext = 0x40;
+    for (uint16_t i2 = 0; i2 < phnum; i2++) {
+        uint32_t ph2 = phoff + (uint32_t)i2 * phentsz;
+        if (vm_read_be32(src_ea + ph2 + 0x00) != 1) continue;
+        uint32_t end2 = vm_read_be32(src_ea + ph2 + 0x04) + vm_read_be32(src_ea + ph2 + 0x10);
+        if (end2 > ext) ext = end2;
+    }
+    uint32_t shend = vm_read_be32(src_ea + 0x20) +
+                     (uint32_t)vm_read_be16(src_ea + 0x2E) * vm_read_be16(src_ea + 0x30);
+    if (shend > ext && shend < 0x400000) ext = shend;
+    char path[512];
+    snprintf(path, sizeof path, "%s/import_%08X.elf", dd, src_ea);
+    FILE* fo = fopen(path, "wb");
+    if (fo) { fwrite(vm_base + src_ea, 1, ext, fo); fclose(fo);
+              fprintf(stderr, "[SPU] import dumped: %s (%u bytes)\n", path, ext); }
+}
+#ifdef _WIN32
+/* Outlined Windows-only import retry backtrace (owns the 800-byte log line). */
+static LV2_NOINLINE void spu_image_import_bt_log(void)
+{
+    static int _bt_n = 0;
+    if (_bt_n < 3 && _bt_n++ < 3) {
+        /* Matches func_entry in the generated ppu_recomp.h. */
+        struct lv2_bt_fentry { uint64_t addr; void* func; const char* name; };
+        extern const struct lv2_bt_fentry function_table[];
+        extern const uint64_t function_table_count;
+        void* bt[24]; unsigned short fr = RtlCaptureStackBackTrace(0, 24, bt, 0);
+        char ln[800]; int p = snprintf(ln, sizeof ln, "[SPU]   import bt:");
+        for (int i = 0; i < fr; i++) {
+            uintptr_t t = (uintptr_t)bt[i]; uint32_t bg = 0; uintptr_t bh = 0;
+            for (uint64_t k = 0; k < function_table_count; k++) {
+                uintptr_t h = (uintptr_t)function_table[k].func;
+                if (h <= t && h > bh) { bh = h; bg = (uint32_t)function_table[k].addr; }
+            }
+            if (bg && (t - bh) < 0x14000) p += snprintf(ln + p, sizeof(ln) - p, " %08X", bg);
+        }
+        fprintf(stderr, "%s\n", ln);
+    }
+}
+#endif
 
 /* sys_spu_image_import(sys_spu_image_t* img, const void* src, uint32_t type)
  * (Lv2 System Call & Library Reference, p.108). Parse the SPU ELF at `src`
@@ -2773,52 +2970,14 @@ static int64_t sys_spu_image_import_handler(ppu_context* ctx)
      * materialized SPU overlay plugins) so they can be lifted + registered.
      * Extent = max(p_off+p_fsz) over PT_LOADs, re-walked here cheaply. */
     { const char* dd = spu_dump_import_dir();
-      if (dd) {
-          static uint32_t s_seen[16]; static int s_nseen = 0;
-          int dup = 0;
-          for (int k = 0; k < s_nseen; k++) if (s_seen[k] == src_ea) dup = 1;
-          if (!dup && s_nseen < 16) {
-              s_seen[s_nseen++] = src_ea;
-              uint32_t ext = 0x40;
-              for (uint16_t i2 = 0; i2 < phnum; i2++) {
-                  uint32_t ph2 = phoff + (uint32_t)i2 * phentsz;
-                  if (vm_read_be32(src_ea + ph2 + 0x00) != 1) continue;
-                  uint32_t end2 = vm_read_be32(src_ea + ph2 + 0x04) + vm_read_be32(src_ea + ph2 + 0x10);
-                  if (end2 > ext) ext = end2;
-              }
-              uint32_t shend = vm_read_be32(src_ea + 0x20) +
-                               (uint32_t)vm_read_be16(src_ea + 0x2E) * vm_read_be16(src_ea + 0x30);
-              if (shend > ext && shend < 0x400000) ext = shend;
-              char path[512];
-              snprintf(path, sizeof path, "%s/import_%08X.elf", dd, src_ea);
-              FILE* fo = fopen(path, "wb");
-              if (fo) { fwrite(vm_base + src_ea, 1, ext, fo); fclose(fo);
-                        fprintf(stderr, "[SPU] import dumped: %s (%u bytes)\n", path, ext); }
-          }
-      } }
+      if (LV2_UNLIKELY(dd != NULL))
+          spu_image_dump_import(dd, src_ea, phoff, phentsz, phnum); }
 #ifdef _WIN32
     /* LBP retries this import in a tight loop (134x observed) with no other
      * syscall in between -- something it derives from the filled struct keeps
      * it unsatisfied. Print the guest caller chain for the first few so the
      * retry loop can be identified. */
-    { static int _bt_n = 0;
-      if ((_bt_n < 3 && _bt_n++ < 3)) {
-          /* Matches func_entry in the generated ppu_recomp.h. */
-          struct lv2_bt_fentry { uint64_t addr; void* func; const char* name; };
-          extern const struct lv2_bt_fentry function_table[];
-          extern const uint64_t function_table_count;
-          void* bt[24]; unsigned short fr = RtlCaptureStackBackTrace(0, 24, bt, 0);
-          char ln[800]; int p = snprintf(ln, sizeof ln, "[SPU]   import bt:");
-          for (int i = 0; i < fr; i++) {
-              uintptr_t t = (uintptr_t)bt[i]; uint32_t bg = 0; uintptr_t bh = 0;
-              for (uint64_t k = 0; k < function_table_count; k++) {
-                  uintptr_t h = (uintptr_t)function_table[k].func;
-                  if (h <= t && h > bh) { bh = h; bg = (uint32_t)function_table[k].addr; }
-              }
-              if (bg && (t - bh) < 0x14000) p += snprintf(ln + p, sizeof(ln) - p, " %08X", bg);
-          }
-          fprintf(stderr, "%s\n", ln);
-      } }
+    spu_image_import_bt_log();
 #endif
     fflush(stderr);
     ctx->gpr[3] = 0;
@@ -3066,6 +3225,14 @@ static int64_t sys_process_is_spu_lock_line_reservation_address(ppu_context* ctx
  * In OR mode (spu_cfg bit 0/1) the value is ORed into the pending register;
  * in overwrite mode (default) it replaces it. The SPU reads via RdSigNotify1/2
  * (read-and-clear; channel count = 1 while a value is pending). */
+static int s_snr_log_n = 0;
+static LV2_NOINLINE void spu_write_snr_log(uint32_t tid, uint32_t num, uint32_t val, int or_mode)
+{
+    s_snr_log_n++;
+    fprintf(stderr, "[SPU] write_snr tid=0x%X snr%u <- 0x%08X (%s)\n",
+            tid, num + 1, val, or_mode ? "OR" : "overwrite");
+    fflush(stderr);
+}
 static int64_t sys_spu_thread_write_snr_handler(ppu_context* ctx)
 {
     uint32_t tid = (uint32_t)ctx->gpr[3];
@@ -3089,10 +3256,8 @@ static int64_t sys_spu_thread_write_snr_handler(ppu_context* ctx)
             spu_channel_write(ch, val);
         extern void spu_ch_wake(spu_context*);
         spu_ch_wake(t->sctx);
-        { static int n = 0; if (n < 12) { n++;
-            fprintf(stderr, "[SPU] write_snr tid=0x%X snr%u <- 0x%08X (%s)\n",
-                    tid, num + 1, val, or_mode ? "OR" : "overwrite");
-            fflush(stderr); } }
+        if (LV2_UNLIKELY(s_snr_log_n < 12))
+            spu_write_snr_log(tid, num, val, or_mode);
     }
     ctx->gpr[3] = 0;
     return 0;

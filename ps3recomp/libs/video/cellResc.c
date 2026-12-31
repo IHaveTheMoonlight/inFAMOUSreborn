@@ -151,13 +151,23 @@ static RESC_NOINLINE void resc_log_convert_and_flip(s32 index, u32 nbuf)
            index, nbuf);
 }
 
+static RESC_NOINLINE void resc_log_init(void)
+{
+    printf("[cellResc] Init()\n");
+}
+
+static RESC_NOINLINE void resc_log_exit(void)
+{
+    printf("[cellResc] Exit()\n");
+}
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
 
 s32 cellRescInit(const CellRescInitConfig* initConfig)
 {
-    printf("[cellResc] Init()\n");
+    resc_log_init();
 
     if (s_initialized)
         return (s32)CELL_RESC_ERROR_REINITIALIZED;
@@ -181,7 +191,7 @@ s32 cellRescInit(const CellRescInitConfig* initConfig)
 
 void cellRescExit(void)
 {
-    printf("[cellResc] Exit()\n");
+    resc_log_exit();
     s_initialized = 0;
 }
 
@@ -261,11 +271,26 @@ s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
     u32 raw[4];
     memcpy(raw, vm_ptr8(ea), sizeof(raw));
     const u32 wh = ps3_bswap32(raw[2]);
-    s_src[index].format = ps3_bswap32(raw[0]);
-    s_src[index].pitch  = ps3_bswap32(raw[1]);
+    const u32 fmt = ps3_bswap32(raw[0]);
+    const u32 pitch = ps3_bswap32(raw[1]);
+    const u32 offset = ps3_bswap32(raw[3]);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    s_src[index].format = fmt;
+    s_src[index].pitch  = pitch;
     s_src[index].width  = (u16)(wh >> 16);
     s_src[index].height = (u16)(wh & 0xFFFFu);
-    s_src[index].offset = ps3_bswap32(raw[3]);
+    s_src[index].offset = offset;
+#else
+    /* Host struct is format, pitch, width, height, offset (4/4/2/2/4, no
+     * padding): compose two 64-bit words for the 16-byte destination. */
+    const u64 lo = (u64)fmt | ((u64)pitch << 32);
+    const u32 wh_host = (wh >> 16) | (wh << 16);
+    const u64 hi = (u64)wh_host | ((u64)offset << 32);
+    u8* dst = (u8*)&s_src[index];
+    memcpy(dst, &lo, sizeof(lo));
+    memcpy(dst + 8, &hi, sizeof(hi));
+#endif
     if (RESC_UNLIKELY(resc_log_maybe()))
         resc_log_set_src_detail(index, &s_src[index]);
     return CELL_OK;

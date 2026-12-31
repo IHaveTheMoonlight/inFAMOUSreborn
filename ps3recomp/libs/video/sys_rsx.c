@@ -225,6 +225,27 @@ static SYS_RSX_NOINLINE void rsx_log_device_map_ok(void)
     fprintf(stderr, "[sys_rsx] device_map(dev=8) -> 0x%08X\n", RSX_DEVICE_EA);
 }
 
+static SYS_RSX_NOINLINE void rsx_log_isr_queue_fail(void)
+{
+    fprintf(stderr, "[sys_rsx] could not create the gcm ISR event queue\n");
+}
+
+static SYS_RSX_NOINLINE void rsx_log_isr_queue_ok(uint32_t qid)
+{
+    fprintf(stderr, "[sys_rsx] gcm ISR queue id=%u published at driver_info+0x12D0\n",
+            qid);
+}
+
+static SYS_RSX_NOINLINE void rsx_log_context_allocate(u32 dma_control,
+                                                      u32 ctrl, u64 mode)
+{
+    fprintf(stderr, "[sys_rsx] context_allocate -> id=0x%08X dma_control=0x%08X "
+                    "(ctrl=0x%08X) driver_info=0x%08X reports=0x%08X mode=0x%llX\n",
+            RSX_CONTEXT_ID, dma_control, ctrl,
+            RSX_DRIVER_INFO_EA, RSX_REPORTS_EA,
+            (unsigned long long)mode);
+}
+
 /* Bulk-zero freshly allocated HLE inject pages (avoids 16k+ scalar byte-swapped
  * vm_write32 calls during RSX bring-up). Falls back to vm_write32 if reservation
  * tracking is active. */
@@ -332,13 +353,12 @@ static void rsx_isr_queue_bringup(void)
     if (SYS_RSX_LOAD_RLX_U32(&s_isr_qid)) return;
     uint32_t qid = sys_event_queue_create_direct(RSX_ISR_QUEUE_KEY, 0x20);
     if (!qid) {
-        fprintf(stderr, "[sys_rsx] could not create the gcm ISR event queue\n");
+        rsx_log_isr_queue_fail();
         return;
     }
     SYS_RSX_STORE_RLX_U32(&s_isr_qid, qid);
     vm_write32(RSX_DRIVER_INFO_EA + RSX_DI_HANDLER_QUEUE, qid);
-    fprintf(stderr, "[sys_rsx] gcm ISR queue id=%u published at driver_info+0x12D0\n",
-            qid);
+    rsx_log_isr_queue_ok(qid);
 }
 
 /* ---------------------------------------------------------------------------
@@ -414,11 +434,7 @@ static int64_t sc_rsx_context_allocate(ppu_context* ctx)
     if (di_ea)  vm_write64(di_ea,  (uint64_t)RSX_DRIVER_INFO_EA);
     if (rep_ea) vm_write64(rep_ea, (uint64_t)RSX_REPORTS_EA);
 
-    fprintf(stderr, "[sys_rsx] context_allocate -> id=0x%08X dma_control=0x%08X "
-                    "(ctrl=0x%08X) driver_info=0x%08X reports=0x%08X mode=0x%llX\n",
-            RSX_CONTEXT_ID, dma_control, ctrl,
-            RSX_DRIVER_INFO_EA, RSX_REPORTS_EA,
-            (unsigned long long)ctx->gpr[8]);
+    rsx_log_context_allocate(dma_control, ctrl, ctx->gpr[8]);
     return CELL_OK;
 }
 
@@ -446,15 +462,45 @@ static int64_t sc_rsx_context_iounmap(ppu_context* ctx)
     return CELL_OK;
 }
 
+/* Cold path of context_attribute: accepted packets this firmware sends that we
+ * do not emulate. Report each distinct id once (up to 32 ids) using a 128-byte
+ * L1d bitmap for ids < 1024 plus a small fallback list. */
+static SYS_RSX_NOINLINE int64_t rsx_context_attribute_other(ppu_context* ctx,
+                                                             u32 pkt)
+{
+    const uint64_t a3 = ctx->gpr[5], a4 = ctx->gpr[6], a5 = ctx->gpr[7];
+    static u64 seen_bits[16];
+    static u32 seen_hi[32];
+    static int n = 0, n_hi = 0;
+    if (SYS_RSX_UNLIKELY(n >= 32))
+        return CELL_OK;
+    int is_new = 0;
+    if (SYS_RSX_LIKELY(pkt < 1024u)) {
+        const u64 bit = 1ull << (pkt & 63u);
+        if (!(seen_bits[pkt >> 6] & bit)) {
+            seen_bits[pkt >> 6] |= bit;
+            is_new = 1;
+        }
+    } else {
+        int f = 0;
+        for (int i = 0; i < n_hi; i++) if (seen_hi[i] == pkt) { f = 1; break; }
+        if (!f) { seen_hi[n_hi++] = pkt; is_new = 1; }
+    }
+    if (is_new) {
+        n++;
+        rsx_log_unhandled_packet(pkt, a3, a4, a5);
+    }
+    return CELL_OK;
+}
+
 /* 674: sys_rsx_context_attribute(u32 ctx, u32 packet_id, u64 a3..a6) */
 static int64_t sc_rsx_context_attribute(ppu_context* ctx)
 {
-    u32 pkt = (u32)ctx->gpr[4];
-    uint64_t a3 = ctx->gpr[5], a4 = ctx->gpr[6], a5 = ctx->gpr[7];
+    const u32 pkt = (u32)ctx->gpr[4];
 
     switch (pkt) {
     case 0x001: {                     /* FIFO: a3 = put, a4 = get (IO offsets) */
-        const u32 put = (u32)a3, get = (u32)a4;
+        const u32 put = (u32)ctx->gpr[5], get = (u32)ctx->gpr[6];
         cellGcm_syscall_set_fifo(put, get);
         if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
             rsx_log_fifo(put, get);
@@ -466,6 +512,7 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
          *   a3 = id & 0xFF
          *   a4 = (width << 32) | height
          *   a5 = (pitch << 32) | offset                                     */
+        const uint64_t a3 = ctx->gpr[5], a4 = ctx->gpr[6], a5 = ctx->gpr[7];
         u32 id     = (u32)(a3 & 0xFFu);
         u32 width  = (u32)(a4 >> 32), height = (u32)a4;
         u32 pitch  = (u32)(a5 >> 32), offset = (u32)a5;
@@ -473,32 +520,8 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
         return CELL_OK;
     }
 
-    default: {
-        /* Accepted, not emulated. Once per packet id (up to 32 distinct ids)
-         * using a 128-byte L1d bitmap for packet ids < 1024 + small fallback. */
-        static u64 seen_bits[16];
-        static u32 seen_hi[32];
-        static int n = 0, n_hi = 0;
-        if (SYS_RSX_UNLIKELY(n >= 32))
-            return CELL_OK;
-        int is_new = 0;
-        if (SYS_RSX_LIKELY(pkt < 1024u)) {
-            const u64 bit = 1ull << (pkt & 63u);
-            if (!(seen_bits[pkt >> 6] & bit)) {
-                seen_bits[pkt >> 6] |= bit;
-                is_new = 1;
-            }
-        } else {
-            int f = 0;
-            for (int i = 0; i < n_hi; i++) if (seen_hi[i] == pkt) { f = 1; break; }
-            if (!f) { seen_hi[n_hi++] = pkt; is_new = 1; }
-        }
-        if (is_new) {
-            n++;
-            rsx_log_unhandled_packet(pkt, a3, a4, a5);
-        }
-        return CELL_OK;
-    }
+    default:
+        return rsx_context_attribute_other(ctx, pkt);
     }
 }
 

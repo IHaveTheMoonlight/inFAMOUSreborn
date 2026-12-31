@@ -290,16 +290,30 @@ s32 cellVideoOutConfigure(u32 videoOut, CellVideoOutConfiguration* config,
     }
 
     config = GUEST_PTR(config, CellVideoOutConfiguration*);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     const u32 resolutionId = config->resolutionId;
     const u32 colorFormat  = config->format;
     const u32 aspect       = config->aspect;
+    const u32 pitch_raw    = config->pitch;
+#else
+    /* config is a guest BE struct: on little-endian hosts read the header bytes
+     * as one word and the pitch as the second (unaligned-safe via memcpy). */
+    const u8* cfgp = (const u8*)config;
+    u64 head;
+    u32 pitch_raw;
+    memcpy(&head, cfgp, sizeof(head));          /* resourceId, format, aspect, ... */
+    memcpy(&pitch_raw, cfgp + 12, sizeof(pitch_raw));
+    const u32 resolutionId = (u32)(head & 0xFFu);
+    const u32 colorFormat  = (u32)((head >> 8) & 0xFFu);
+    const u32 aspect       = (u32)((head >> 16) & 0xFFu);
+#endif
 
     VOUT_STORE_RLX_U32(&s_resolution_id, resolutionId);
     VOUT_STORE_RLX_U32(&s_color_format, colorFormat);
     VOUT_STORE_RLX_U32(&s_aspect, aspect);
 
-    /* config is a guest BE struct: byte-swap multi-byte reads */
-    u32 pitch = ps3_bswap32(config->pitch);
+    u32 pitch = ps3_bswap32(pitch_raw);
     if (pitch == 0) {
         u16 w, h;
         get_resolution_wh(resolutionId, &w, &h);
@@ -332,13 +346,24 @@ s32 cellVideoOutGetConfiguration(u32 videoOut, CellVideoOutConfiguration* config
         return err;
     }
 
-    CellVideoOutConfiguration cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.resolutionId = (u8)VOUT_LOAD_RLX_U32(&s_resolution_id);
-    cfg.format       = (u8)VOUT_LOAD_RLX_U32(&s_color_format);
-    cfg.aspect       = (u8)VOUT_LOAD_RLX_U32(&s_aspect);
-    cfg.pitch        = ps3_bswap32(VOUT_LOAD_RLX_U32(&s_pitch));  /* guest BE struct */
-    memcpy(vm_base + (uint32_t)(uintptr_t)config, &cfg, sizeof(cfg));
+    /* Guest config is 16 bytes: three u8 fields, nine zero reserved bytes, and
+     * a big-endian pitch. Pack into two words so it stores without a local
+     * aggregate/stack-protector frame. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    const u64 lo = ((u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id) << 56)
+                 | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_color_format) << 48)
+                 | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_aspect) << 40);
+    const u64 hi = (u64)VOUT_LOAD_RLX_U32(&s_pitch);
+#else
+    const u64 lo = (u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id)
+                 | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_color_format) << 8)
+                 | ((u64)(u8)VOUT_LOAD_RLX_U32(&s_aspect) << 16);
+    const u64 hi = (u64)ps3_bswap32(VOUT_LOAD_RLX_U32(&s_pitch)) << 32;
+#endif
+    u8* dst = vm_base + (uint32_t)(uintptr_t)config;
+    memcpy(dst, &lo, sizeof(lo));
+    memcpy(dst + 8, &hi, sizeof(hi));
 
     if (VOUT_UNLIKELY(vout_log_maybe()))
         return vout_log_get_configuration(videoOut, CELL_OK);

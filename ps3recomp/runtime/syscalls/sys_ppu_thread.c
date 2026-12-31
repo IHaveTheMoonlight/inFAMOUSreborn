@@ -796,21 +796,28 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
         table_unlock();
         return (int64_t)(int32_t)CELL_EINVAL;
     }
-    table_unlock();
 
-    /* Wait for completion */
+    /* A finished thread has already published exit_status and wakeup under
+     * this lock, so the common join-after-exit case needs no wait at all. */
+    const int already_finished = (t->state == PPU_THREAD_STATE_FINISHED);
 #ifdef _WIN32
-    WaitForSingleObject(t->finish_event, INFINITE);
+    if (!already_finished) {
+        table_unlock();
+        WaitForSingleObject(t->finish_event, INFINITE);
+    }
 #else
+    table_unlock();
     /* Joining an already-finished thread is the common case: the acquire
      * load of the released `finished` flag avoids bouncing the finish mutex.
      * exit_status is written before that release store. */
-    if (THR_LIKELY(!THR_LOAD_ACQ32(&t->finished))) {
-        pthread_mutex_lock(&t->finish_mutex);
-        while (!t->finished) {
-            pthread_cond_wait(&t->finish_cond, &t->finish_mutex);
+    if (THR_LIKELY(!already_finished)) {
+        if (!THR_LOAD_ACQ32(&t->finished)) {
+            pthread_mutex_lock(&t->finish_mutex);
+            while (!t->finished) {
+                pthread_cond_wait(&t->finish_cond, &t->finish_mutex);
+            }
+            pthread_mutex_unlock(&t->finish_mutex);
         }
-        pthread_mutex_unlock(&t->finish_mutex);
     }
 #endif
 
@@ -827,7 +834,8 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
 
     /* Clean up */
 #ifdef _WIN32
-    table_lock();
+    if (!already_finished)
+        table_lock();
     CloseHandle(t->host_thread);
     CloseHandle(t->finish_event);
     t->host_thread = NULL;

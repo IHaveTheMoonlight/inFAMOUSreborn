@@ -123,49 +123,49 @@ static MEM_ALIGN64 uint32_t s_total_allocated = 0;
 #endif
 typedef struct mem_hash_entry {
     uint32_t addr;
-    uint32_t slot_plus1;  /* 0 = empty, 0xFFFFFFFF = tombstone, else 1..MAX */
+    uint32_t slot_plus1;  /* 0 = empty, else 1..MAX */
 } mem_hash_entry;
 static MEM_ALIGN64 mem_hash_entry s_alloc_hash[MEM_HASH_SIZE];
 static int s_alloc_hwm = 0;
 static int s_alloc_hint = 0;
 static int s_last_alloc_slot = -1;
 
-/* Seqlock-published snapshot of the MRU allocation so the common
- * get_page_attribute query (page size of the last-used allocation) can be
- * answered without taking bump_lock. Writers are serialized by bump_lock;
- * fields are atomic so a racing query simply falls back to the locked lookup. */
-typedef struct mem_mru_snapshot {
-    uint32_t seq;
-    uint32_t addr;
-    uint32_t size;
-    uint32_t page_size;
-} mem_mru_snapshot;
-/* Read lock-free by page-attribute queries: keep it off the allocator's
- * control-variable cache line. */
-static MEM_ALIGN64 mem_mru_snapshot s_mru_snap;
+/* Single-word snapshot of the MRU allocation so the common get_page_attribute
+ * query (page size of the last-used allocation) can be answered without taking
+ * bump_lock. All allocator addresses/sizes are 64 KB aligned inside the 256 MB
+ * guest window, so the whole snapshot packs into one 32-bit atomic word:
+ *   bits  0..11  (addr - SYS_MEM_ALLOC_BASE) >> 16
+ *   bits 12..24  size >> 16 (0..4096)
+ *   bit  25      1 for 1 MB pages, 0 for 64 KB pages
+ * 0 means "no usable snapshot" and queries fall back to the locked table, which
+ * also covers directly-populated records that do not follow those invariants.
+ * Writers are serialized by bump_lock; readers need one acquire load and never
+ * contend on the allocator mutex. */
+static MEM_ALIGN64 uint32_t s_mru_snap = 0;
 
 static inline void mem_mru_publish(uint32_t addr, uint32_t size, uint32_t page_size)
 {
-    uint32_t seq = MEM_LOAD_RLX_U32(&s_mru_snap.seq);
-    MEM_STORE_REL_U32(&s_mru_snap.seq, seq + 1u);       /* odd: writer active */
-    MEM_FENCE_REL();                                    /* odd marker before fields */
-    MEM_STORE_RLX_U32(&s_mru_snap.addr, addr);
-    MEM_STORE_RLX_U32(&s_mru_snap.size, size);
-    MEM_STORE_RLX_U32(&s_mru_snap.page_size, page_size);
-    MEM_STORE_REL_U32(&s_mru_snap.seq, seq + 2u);       /* even: stable */
+    uint32_t packed = 0;
+    if (size != 0 &&
+        addr >= SYS_MEM_ALLOC_BASE && addr < SYS_MEM_ALLOC_END &&
+        ((addr | size) & 0xFFFFu) == 0 &&
+        (page_size == 0x10000u || page_size == 0x100000u)) {
+        uint32_t ai = (addr - SYS_MEM_ALLOC_BASE) >> 16;
+        uint32_t si = size >> 16;
+        if (ai < 0x1000u && si <= 0x1000u)
+            packed = ai | (si << 12) | ((page_size == 0x100000u) ? (1u << 25) : 0u);
+    }
+    MEM_STORE_REL_U32(&s_mru_snap, packed);
 }
 
 static inline int mem_mru_lookup(uint32_t addr, uint32_t* page_size)
 {
-    uint32_t s0 = MEM_LOAD_ACQ_U32(&s_mru_snap.seq);
-    if (MEM_UNLIKELY(s0 & 1u)) return 0;
-    uint32_t a  = MEM_LOAD_RLX_U32(&s_mru_snap.addr);
-    uint32_t sz = MEM_LOAD_RLX_U32(&s_mru_snap.size);
-    uint32_t ps = MEM_LOAD_RLX_U32(&s_mru_snap.page_size);
-    MEM_FENCE_ACQ();                                    /* fields before re-check */
-    if (MEM_UNLIKELY(MEM_LOAD_RLX_U32(&s_mru_snap.seq) != s0)) return 0;
-    if (sz == 0 || addr - a >= sz) return 0;
-    *page_size = ps ? ps : 0x10000u;
+    uint32_t v = MEM_LOAD_ACQ_U32(&s_mru_snap);
+    if (MEM_UNLIKELY(v == 0)) return 0;
+    uint32_t size = ((v >> 12) & 0x1FFFu) << 16;
+    uint32_t base = SYS_MEM_ALLOC_BASE + ((v & 0xFFFu) << 16);
+    if (addr - base >= size) return 0;
+    *page_size = (v & (1u << 25)) ? 0x100000u : 0x10000u;
     return 1;
 }
 
@@ -202,26 +202,18 @@ static inline mem_hash_entry mem_hash_get(uint32_t pos)
 static void mem_hash_insert(uint32_t addr, int slot)
 {
     uint32_t h = mem_hash_addr(addr);
-    int first_tomb = -1;
     for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
         uint32_t s = (h + i) & MEM_HASH_MASK;
         mem_hash_entry e = mem_hash_get(s);
         if (e.slot_plus1 == 0) {
-            uint32_t dst = (first_tomb >= 0) ? (uint32_t)first_tomb : s;
-            s_alloc_hash[dst].addr = addr;
-            s_alloc_hash[dst].slot_plus1 = (uint32_t)(slot + 1);
-            return;
-        }
-        if (e.slot_plus1 == 0xFFFFFFFFu) {
-            if (first_tomb < 0) first_tomb = (int)s;
-        } else if (e.addr == addr) {
+            s_alloc_hash[s].addr = addr;
             s_alloc_hash[s].slot_plus1 = (uint32_t)(slot + 1);
             return;
         }
-    }
-    if (first_tomb >= 0) {
-        s_alloc_hash[first_tomb].addr = addr;
-        s_alloc_hash[first_tomb].slot_plus1 = (uint32_t)(slot + 1);
+        if (e.addr == addr) {
+            s_alloc_hash[s].slot_plus1 = (uint32_t)(slot + 1);
+            return;
+        }
     }
 }
 
@@ -232,7 +224,7 @@ static int mem_hash_find_pos(uint32_t addr, uint32_t* out_pos)
         uint32_t s = (h + i) & MEM_HASH_MASK;
         mem_hash_entry e = mem_hash_get(s);
         if (e.slot_plus1 == 0) return -1;
-        if (e.slot_plus1 != 0xFFFFFFFFu && e.addr == addr) {
+        if (e.addr == addr) {
             if (out_pos) *out_pos = s;
             return (int)(e.slot_plus1 - 1);
         }
@@ -245,11 +237,29 @@ static inline int mem_hash_find(uint32_t addr)
     return mem_hash_find_pos(addr, NULL);
 }
 
+/* Backward-shift erase keeps every probe chain contiguous, so repeated
+ * allocate/free churn never turns the table into tombstones that make missing
+ * probes walk all 2048 entries. */
+static void mem_hash_erase_pos(uint32_t pos)
+{
+    uint32_t hole = pos;
+    uint32_t cur = (hole + 1u) & MEM_HASH_MASK;
+    while (s_alloc_hash[cur].slot_plus1 != 0) {
+        uint32_t home = mem_hash_addr(s_alloc_hash[cur].addr);
+        if (((hole - home) & MEM_HASH_MASK) < ((cur - home) & MEM_HASH_MASK)) {
+            s_alloc_hash[hole] = s_alloc_hash[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & MEM_HASH_MASK;
+    }
+    s_alloc_hash[hole].slot_plus1 = 0;
+}
+
 static void mem_hash_remove(uint32_t addr, int slot)
 {
     uint32_t pos = 0;
     if (mem_hash_find_pos(addr, &pos) == slot)
-        s_alloc_hash[pos].slot_plus1 = 0xFFFFFFFFu;
+        mem_hash_erase_pos(pos);
 }
 
 /* Guest threads are real host threads; serialize the bump allocator. */
@@ -393,7 +403,7 @@ int64_t sys_memory_free(ppu_context* ctx)
     if (slot >= 0) {
         sys_mem_alloc_info* m = &g_sys_mem_allocs[slot];
         if (m->active && m->addr == addr) {
-            s_alloc_hash[hash_pos].slot_plus1 = 0xFFFFFFFFu;
+            mem_hash_erase_pos(hash_pos);
             if (s_last_alloc_slot == slot) mem_set_mru_locked(-1);
             MEM_FSUB_RLX_U32(&s_total_allocated, m->size);
             m->active = 0;

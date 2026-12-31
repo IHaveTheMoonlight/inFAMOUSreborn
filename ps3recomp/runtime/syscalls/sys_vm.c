@@ -109,26 +109,40 @@ static inline void write_be32(uint32_t addr, uint32_t val)
     memcpy(vm_to_host(addr), &val, sizeof(val));
 }
 
-static inline sys_vm_map_info* find_map_locked(uint32_t addr)
+/* Returns the map slot index, or -1. If the direct bucket answered the query,
+ * *out_bucket receives its index; otherwise it is set to UINT32_MAX. */
+static inline int find_map_slot_locked(uint32_t addr, uint32_t* out_bucket)
 {
-    if (VM_UNLIKELY(s_vm_active_count == 0)) return NULL;
+    *out_bucket = UINT32_MAX;
+    if (VM_UNLIKELY(s_vm_active_count == 0)) return -1;
     uint32_t off = addr - SYS_VM_REGION_BASE;
     if (VM_LIKELY((off & (SYS_VM_VSIZE_ALIGN - 1u)) == 0)) {
         uint32_t b = off / SYS_VM_VSIZE_ALIGN;
         if (VM_LIKELY(b < SYS_VM_BUCKETS)) {
             uint8_t v = s_vm_lookup[b];
             if (VM_LIKELY(v != 0)) {
-                sys_vm_map_info* m = &g_sys_vm_maps[v - 1];
-                if (VM_LIKELY(m->active == 1 && m->addr == addr)) return m;
+                int slot = (int)v - 1;
+                const sys_vm_map_info* m = &g_sys_vm_maps[slot];
+                if (VM_LIKELY(m->active == 1 && m->addr == addr)) {
+                    *out_bucket = b;
+                    return slot;
+                }
             }
         }
     }
     /* Fallback keeps directly-populated table entries visible. */
     for (int i = 0; i < SYS_VM_MAX; i++) {
         if (g_sys_vm_maps[i].active == 1 && g_sys_vm_maps[i].addr == addr)
-            return &g_sys_vm_maps[i];
+            return i;
     }
-    return NULL;
+    return -1;
+}
+
+static inline sys_vm_map_info* find_map_locked(uint32_t addr)
+{
+    uint32_t bucket;
+    int slot = find_map_slot_locked(addr, &bucket);
+    return slot >= 0 ? &g_sys_vm_maps[slot] : NULL;
 }
 
 /* ---------------------------------------------------------------------------
@@ -213,24 +227,19 @@ int64_t sys_vm_unmap(ppu_context* ctx)
     uint32_t addr = LV2_ARG_U32(ctx, 0);
 
     vm_lock();
-    sys_vm_map_info* m = find_map_locked(addr);
-    if (VM_UNLIKELY(!m)) {
+    uint32_t bucket;
+    int slot = find_map_slot_locked(addr, &bucket);
+    if (VM_UNLIKELY(slot < 0)) {
         vm_unlock();
         return (int64_t)(int32_t)CELL_EINVAL;
     }
+    sys_vm_map_info* m = &g_sys_vm_maps[slot];
 
     /* Keep the pages committed: stale guest pointers into the region then
      * read zeros/old data instead of faulting the whole process. The window
      * is bump-allocated, so the range is never handed out again. */
-    {
-        uint32_t off = m->addr - SYS_VM_REGION_BASE;
-        if ((off & (SYS_VM_VSIZE_ALIGN - 1u)) == 0) {
-            uint32_t b = off / SYS_VM_VSIZE_ALIGN;
-            int slot = (int)(m - g_sys_vm_maps);
-            if (b < SYS_VM_BUCKETS && s_vm_lookup[b] == (uint8_t)(slot + 1))
-                s_vm_lookup[b] = 0;
-        }
-    }
+    if (bucket != UINT32_MAX && s_vm_lookup[bucket] == (uint8_t)(slot + 1))
+        s_vm_lookup[bucket] = 0;
     m->active = 0;
     s_vm_active_count--;
     vm_unlock();

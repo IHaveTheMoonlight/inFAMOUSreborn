@@ -120,8 +120,8 @@ priv fn nk_shl32_bits(v: u32, sh: u32) -> u32 {
     if sh >= 32u32 { 0u32 } else { v << sh }
 }
 
-// Fill `byte_len` bytes (a multiple of 16) of a validated slice using 128-byte
-// four-way unrolled u8x32 stores, then u8x32/u8x16 tails.
+// Fill `byte_len` bytes (a multiple of 16) of a validated slice using 256/128-byte
+// eight/four-way unrolled u8x32 stores, then u8x32/u8x16 tails.
 @inline
 @overflow(wrap)
 priv fn nk_fill_bytes_simd(
@@ -131,6 +131,17 @@ priv fn nk_fill_bytes_simd(
     pat32: simd<u8, 32>,
 ) {
     let pos: u64 = 0u64
+    while pos + 256u64 <= byte_len {
+        std.simd.u8x32.store_slice(pat32, mut dst, pos)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 32u64)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 64u64)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 96u64)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 128u64)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 160u64)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 192u64)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 224u64)
+        pos += 256u64
+    }
     while pos + 128u64 <= byte_len {
         std.simd.u8x32.store_slice(pat32, mut dst, pos)
         std.simd.u8x32.store_slice(pat32, mut dst, pos + 32u64)

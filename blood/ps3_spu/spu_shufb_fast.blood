@@ -5,8 +5,8 @@ namespace ps3_spu
 //
 // Pure-memory, zero-allocation kernels for SPU quadword byte shuffles, byte
 // rotates, gather-bit reductions and SAD accumulation.  Everything is built
-// from portable `std.simd.u8x16` / `std.simd.u32x4` operations; no host-specific
-// layout or hardware feature is assumed.
+// from portable `std.simd.u8x32` / `std.simd.u8x16` / `std.simd.u32x4`
+// operations; no host-specific layout or hardware feature is assumed.
 //
 // Buffer conventions match the Cell SPU big-endian byte order used by
 // `helpers.blood`: a quadword is 16 consecutive bytes in SPU byte order, and
@@ -55,6 +55,14 @@ priv const SPU_SHUF_INDEX: [u8; 16] = [
     8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
 ]
 
+// Lane-repeated identity table for two independent quadwords per u8x32.
+priv const SPU_SHUF_INDEX32: [u8; 32] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+]
+
 // ----------------------------------------------------------------------------
 // 1. shufb batch kernel
 //
@@ -87,35 +95,145 @@ pub fn native_spu_shufb_batch(
         return -1i32
     }
 
-    let mask_0f = std.simd.u8x16.splat(0x0Fu8)
-    let bit_10 = std.simd.u8x16.splat(0x10u8)
-    let mask_c0 = std.simd.u8x16.splat(0xC0u8)
-    let sel_80 = std.simd.u8x16.splat(0x80u8)
-    let mask_e0 = std.simd.u8x16.splat(0xE0u8)
-    let sel_c0 = std.simd.u8x16.splat(0xC0u8)
-    let sel_e0 = std.simd.u8x16.splat(0xE0u8)
-    let zero = std.simd.u8x16.splat(0x00u8)
-    let ones = std.simd.u8x16.splat(0xFFu8)
-    let sign80 = std.simd.u8x16.splat(0x80u8)
+    let mask_0f = std.simd.u8x32.splat(0x0Fu8)
+    let bit_10 = std.simd.u8x32.splat(0x10u8)
+    let mask_c0 = std.simd.u8x32.splat(0xC0u8)
+    let sel_80 = std.simd.u8x32.splat(0x80u8)
+    let mask_e0 = std.simd.u8x32.splat(0xE0u8)
+    let sel_c0 = std.simd.u8x32.splat(0xC0u8)
+    let sel_e0 = std.simd.u8x32.splat(0xE0u8)
+    let zero = std.simd.u8x32.splat(0x00u8)
+    let ones = std.simd.u8x32.splat(0xFFu8)
+    let sign80 = std.simd.u8x32.splat(0x80u8)
 
     let i: u64 = 0u64
     let off: u64 = 0u64
-    while i < n {
+    while i + 8u64 <= n {
+        let a0 = std.simd.u8x32.load(a_buf, off)
+        let b0 = std.simd.u8x32.load(b_buf, off)
+        let c0 = std.simd.u8x32.load(pat_buf, off)
+        let a1 = std.simd.u8x32.load(a_buf, off + 32u64)
+        let b1 = std.simd.u8x32.load(b_buf, off + 32u64)
+        let c1 = std.simd.u8x32.load(pat_buf, off + 32u64)
+        let a2 = std.simd.u8x32.load(a_buf, off + 64u64)
+        let b2 = std.simd.u8x32.load(b_buf, off + 64u64)
+        let c2 = std.simd.u8x32.load(pat_buf, off + 64u64)
+        let a3 = std.simd.u8x32.load(a_buf, off + 96u64)
+        let b3 = std.simd.u8x32.load(b_buf, off + 96u64)
+        let c3 = std.simd.u8x32.load(pat_buf, off + 96u64)
+
+        let idx0 = c0 & mask_0f
+        let p0 = std.simd.u8x32.select(
+            (c0 & bit_10) != zero,
+            std.simd.u8x32.swizzle(b0, idx0),
+            std.simd.u8x32.swizzle(a0, idx0),
+        )
+        let r0 = std.simd.u8x32.select(
+            (c0 & mask_e0) == sel_e0,
+            sign80,
+            std.simd.u8x32.select(
+                (c0 & mask_e0) == sel_c0,
+                ones,
+                std.simd.u8x32.select((c0 & mask_c0) == sel_80, zero, p0),
+            ),
+        )
+
+        let idx1 = c1 & mask_0f
+        let p1 = std.simd.u8x32.select(
+            (c1 & bit_10) != zero,
+            std.simd.u8x32.swizzle(b1, idx1),
+            std.simd.u8x32.swizzle(a1, idx1),
+        )
+        let r1 = std.simd.u8x32.select(
+            (c1 & mask_e0) == sel_e0,
+            sign80,
+            std.simd.u8x32.select(
+                (c1 & mask_e0) == sel_c0,
+                ones,
+                std.simd.u8x32.select((c1 & mask_c0) == sel_80, zero, p1),
+            ),
+        )
+
+        let idx2 = c2 & mask_0f
+        let p2 = std.simd.u8x32.select(
+            (c2 & bit_10) != zero,
+            std.simd.u8x32.swizzle(b2, idx2),
+            std.simd.u8x32.swizzle(a2, idx2),
+        )
+        let r2 = std.simd.u8x32.select(
+            (c2 & mask_e0) == sel_e0,
+            sign80,
+            std.simd.u8x32.select(
+                (c2 & mask_e0) == sel_c0,
+                ones,
+                std.simd.u8x32.select((c2 & mask_c0) == sel_80, zero, p2),
+            ),
+        )
+
+        let idx3 = c3 & mask_0f
+        let p3 = std.simd.u8x32.select(
+            (c3 & bit_10) != zero,
+            std.simd.u8x32.swizzle(b3, idx3),
+            std.simd.u8x32.swizzle(a3, idx3),
+        )
+        let r3 = std.simd.u8x32.select(
+            (c3 & mask_e0) == sel_e0,
+            sign80,
+            std.simd.u8x32.select(
+                (c3 & mask_e0) == sel_c0,
+                ones,
+                std.simd.u8x32.select((c3 & mask_c0) == sel_80, zero, p3),
+            ),
+        )
+
+        std.simd.u8x32.store(r0, mut out_buf, off)
+        std.simd.u8x32.store(r1, mut out_buf, off + 32u64)
+        std.simd.u8x32.store(r2, mut out_buf, off + 64u64)
+        std.simd.u8x32.store(r3, mut out_buf, off + 96u64)
+        i += 8u64
+        off += 128u64
+    }
+    while i + 2u64 <= n {
+        let av = std.simd.u8x32.load(a_buf, off)
+        let bv = std.simd.u8x32.load(b_buf, off)
+        let cv = std.simd.u8x32.load(pat_buf, off)
+        let idx = cv & mask_0f
+        let picked = std.simd.u8x32.select(
+            (cv & bit_10) != zero,
+            std.simd.u8x32.swizzle(bv, idx),
+            std.simd.u8x32.swizzle(av, idx),
+        )
+        let r0 = std.simd.u8x32.select((cv & mask_c0) == sel_80, zero, picked)
+        let r1 = std.simd.u8x32.select((cv & mask_e0) == sel_c0, ones, r0)
+        let r2 = std.simd.u8x32.select((cv & mask_e0) == sel_e0, sign80, r1)
+        std.simd.u8x32.store(r2, mut out_buf, off)
+        i += 2u64
+        off += 32u64
+    }
+    if i < n {
+        let mask_0f16 = std.simd.u8x16.splat(0x0Fu8)
+        let bit_10_16 = std.simd.u8x16.splat(0x10u8)
+        let mask_c0_16 = std.simd.u8x16.splat(0xC0u8)
+        let sel_80_16 = std.simd.u8x16.splat(0x80u8)
+        let mask_e0_16 = std.simd.u8x16.splat(0xE0u8)
+        let sel_c0_16 = std.simd.u8x16.splat(0xC0u8)
+        let sel_e0_16 = std.simd.u8x16.splat(0xE0u8)
+        let zero16 = std.simd.u8x16.splat(0x00u8)
+        let ones16 = std.simd.u8x16.splat(0xFFu8)
+        let sign80_16 = std.simd.u8x16.splat(0x80u8)
         let av = std.simd.u8x16.load(a_buf, off)
         let bv = std.simd.u8x16.load(b_buf, off)
         let cv = std.simd.u8x16.load(pat_buf, off)
-
-        let idx = cv & mask_0f
-        let from_a = std.simd.u8x16.swizzle(av, idx)
-        let from_b = std.simd.u8x16.swizzle(bv, idx)
-        let picked = std.simd.u8x16.select((cv & bit_10) != zero, from_b, from_a)
-
-        let r0 = std.simd.u8x16.select((cv & mask_c0) == sel_80, zero, picked)
-        let r1 = std.simd.u8x16.select((cv & mask_e0) == sel_c0, ones, r0)
-        let r2 = std.simd.u8x16.select((cv & mask_e0) == sel_e0, sign80, r1)
+        let idx = cv & mask_0f16
+        let picked = std.simd.u8x16.select(
+            (cv & bit_10_16) != zero16,
+            std.simd.u8x16.swizzle(bv, idx),
+            std.simd.u8x16.swizzle(av, idx),
+        )
+        let r0 = std.simd.u8x16.select((cv & mask_c0_16) == sel_80_16, zero16, picked)
+        let r1 = std.simd.u8x16.select((cv & mask_e0_16) == sel_c0_16, ones16, r0)
+        let r2 = std.simd.u8x16.select((cv & mask_e0_16) == sel_e0_16, sign80_16, r1)
         std.simd.u8x16.store(r2, mut out_buf, off)
-        i += 1u64
-        off += 16u64
     }
 
     quad_count.to_i32()
@@ -161,14 +279,6 @@ pub fn native_spu_rotqby_batch(
             i += 8u64
             off += 128u64
         }
-        while i + 4u64 <= n {
-            let v0 = std.simd.u8x32.load(in_buf, off)
-            let v1 = std.simd.u8x32.load(in_buf, off + 32u64)
-            std.simd.u8x32.store(v0, mut out_buf, off)
-            std.simd.u8x32.store(v1, mut out_buf, off + 32u64)
-            i += 4u64
-            off += 64u64
-        }
         while i + 2u64 <= n {
             let v = std.simd.u8x32.load(in_buf, off)
             std.simd.u8x32.store(v, mut out_buf, off)
@@ -182,26 +292,33 @@ pub fn native_spu_rotqby_batch(
         return quad_count.to_i32()
     }
 
-    let mask_0f = std.simd.u8x16.splat(0x0Fu8)
-    let base = std.simd.u8x16.from_array(SPU_SHUF_INDEX)
-    let idx = (base + std.simd.u8x16.splat(sh.to_u8())) & mask_0f
-    while i + 4u64 <= n {
-        let v0 = std.simd.u8x16.load(in_buf, off)
-        let v1 = std.simd.u8x16.load(in_buf, off + 16u64)
-        let v2 = std.simd.u8x16.load(in_buf, off + 32u64)
-        let v3 = std.simd.u8x16.load(in_buf, off + 48u64)
-        std.simd.u8x16.store(std.simd.u8x16.swizzle(v0, idx), mut out_buf, off)
-        std.simd.u8x16.store(std.simd.u8x16.swizzle(v1, idx), mut out_buf, off + 16u64)
-        std.simd.u8x16.store(std.simd.u8x16.swizzle(v2, idx), mut out_buf, off + 32u64)
-        std.simd.u8x16.store(std.simd.u8x16.swizzle(v3, idx), mut out_buf, off + 48u64)
-        i += 4u64
-        off += 64u64
+    let mask_0f = std.simd.u8x32.splat(0x0Fu8)
+    let base = std.simd.u8x32.from_array(SPU_SHUF_INDEX32)
+    let idx = (base + std.simd.u8x32.splat(sh.to_u8())) & mask_0f
+    while i + 8u64 <= n {
+        let v0 = std.simd.u8x32.load(in_buf, off)
+        let v1 = std.simd.u8x32.load(in_buf, off + 32u64)
+        let v2 = std.simd.u8x32.load(in_buf, off + 64u64)
+        let v3 = std.simd.u8x32.load(in_buf, off + 96u64)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(v0, idx), mut out_buf, off)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(v1, idx), mut out_buf, off + 32u64)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(v2, idx), mut out_buf, off + 64u64)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(v3, idx), mut out_buf, off + 96u64)
+        i += 8u64
+        off += 128u64
     }
-    while i < n {
+    while i + 2u64 <= n {
+        let v = std.simd.u8x32.load(in_buf, off)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(v, idx), mut out_buf, off)
+        i += 2u64
+        off += 32u64
+    }
+    if i < n {
+        let mask_0f16 = std.simd.u8x16.splat(0x0Fu8)
+        let base16 = std.simd.u8x16.from_array(SPU_SHUF_INDEX)
+        let idx16 = (base16 + std.simd.u8x16.splat(sh.to_u8())) & mask_0f16
         let v = std.simd.u8x16.load(in_buf, off)
-        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, idx), mut out_buf, off)
-        i += 1u64
-        off += 16u64
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, idx16), mut out_buf, off)
     }
 
     quad_count.to_i32()
@@ -245,6 +362,30 @@ pub fn native_spu_gather_bits_batch(
     if mode == 2u32 {
         let w_hi = std.simd.u8x16.from_array(SPU_SHUF_GBB_HI)
         let w_lo = std.simd.u8x16.from_array(SPU_SHUF_GBB_LO)
+        while i + 4u64 <= n {
+            let v0 = std.simd.u8x16.load(in_buf, off)
+            let v1 = std.simd.u8x16.load(in_buf, off + 16u64)
+            let v2 = std.simd.u8x16.load(in_buf, off + 32u64)
+            let v3 = std.simd.u8x16.load(in_buf, off + 48u64)
+            let l0 = v0 & one16
+            let l1 = v1 & one16
+            let l2 = v2 & one16
+            let l3 = v3 & one16
+            let hi0 = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, l0, w_hi))
+            let lo0 = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, l0, w_lo))
+            let hi1 = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, l1, w_hi))
+            let lo1 = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, l1, w_lo))
+            let hi2 = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, l2, w_hi))
+            let lo2 = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, l2, w_lo))
+            let hi3 = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, l3, w_hi))
+            let lo3 = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, l3, w_lo))
+            out_masks[i] = (hi0 << 8u32) | lo0
+            out_masks[i + 1u64] = (hi1 << 8u32) | lo1
+            out_masks[i + 2u64] = (hi2 << 8u32) | lo2
+            out_masks[i + 3u64] = (hi3 << 8u32) | lo3
+            i += 4u64
+            off += 64u64
+        }
         while i < n {
             let v = std.simd.u8x16.load(in_buf, off)
             let lsb = v & one16
@@ -260,10 +401,31 @@ pub fn native_spu_gather_bits_batch(
         } else {
             std.simd.u8x16.from_array(SPU_SHUF_GB_LO)
         }
+        while i + 4u64 <= n {
+            let v0 = std.simd.u8x16.load(in_buf, off)
+            let v1 = std.simd.u8x16.load(in_buf, off + 16u64)
+            let v2 = std.simd.u8x16.load(in_buf, off + 32u64)
+            let v3 = std.simd.u8x16.load(in_buf, off + 48u64)
+            out_masks[i] = std.simd.u32x4.reduce_add(
+                std.simd.u8x16.udot(zero32, v0 & one16, w_lo),
+            )
+            out_masks[i + 1u64] = std.simd.u32x4.reduce_add(
+                std.simd.u8x16.udot(zero32, v1 & one16, w_lo),
+            )
+            out_masks[i + 2u64] = std.simd.u32x4.reduce_add(
+                std.simd.u8x16.udot(zero32, v2 & one16, w_lo),
+            )
+            out_masks[i + 3u64] = std.simd.u32x4.reduce_add(
+                std.simd.u8x16.udot(zero32, v3 & one16, w_lo),
+            )
+            i += 4u64
+            off += 64u64
+        }
         while i < n {
             let v = std.simd.u8x16.load(in_buf, off)
-            let lsb = v & one16
-            out_masks[i] = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_lo))
+            out_masks[i] = std.simd.u32x4.reduce_add(
+                std.simd.u8x16.udot(zero32, v & one16, w_lo),
+            )
             i += 1u64
             off += 16u64
         }
@@ -298,32 +460,65 @@ pub fn native_spu_absdb_sum2i_batch(
         return -1i32
     }
 
-    let ones = std.simd.u8x16.splat(1u8)
+    let ones8 = std.simd.i8x32.splat(1i8)
+    let zero8 = std.simd.i32x8.splat(0i32)
+    let ones16 = std.simd.u8x16.splat(1u8)
     let zero32 = std.simd.u32x4.splat(0u32)
 
     let i: u64 = 0u64
     let off: u64 = 0u64
-    while i + 4u64 <= n {
-        let a0 = std.simd.u8x16.load(a_buf, off)
-        let b0 = std.simd.u8x16.load(b_buf, off)
-        let a1 = std.simd.u8x16.load(a_buf, off + 16u64)
-        let b1 = std.simd.u8x16.load(b_buf, off + 16u64)
-        let a2 = std.simd.u8x16.load(a_buf, off + 32u64)
-        let b2 = std.simd.u8x16.load(b_buf, off + 32u64)
-        let a3 = std.simd.u8x16.load(a_buf, off + 48u64)
-        let b3 = std.simd.u8x16.load(b_buf, off + 48u64)
-        let d0 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(a0, b0), std.simd.u8x16.min(a0, b0))
-        let d1 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(a1, b1), std.simd.u8x16.min(a1, b1))
-        let d2 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(a2, b2), std.simd.u8x16.min(a2, b2))
-        let d3 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(a3, b3), std.simd.u8x16.min(a3, b3))
-        out_sad[i] = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, d0, ones))
-        out_sad[i + 1u64] = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, d1, ones))
-        out_sad[i + 2u64] = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, d2, ones))
-        out_sad[i + 3u64] = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, d3, ones))
-        i += 4u64
-        off += 64u64
+    while i + 8u64 <= n {
+        let a0 = std.simd.u8x32.load(a_buf, off)
+        let b0 = std.simd.u8x32.load(b_buf, off)
+        let a1 = std.simd.u8x32.load(a_buf, off + 32u64)
+        let b1 = std.simd.u8x32.load(b_buf, off + 32u64)
+        let a2 = std.simd.u8x32.load(a_buf, off + 64u64)
+        let b2 = std.simd.u8x32.load(b_buf, off + 64u64)
+        let a3 = std.simd.u8x32.load(a_buf, off + 96u64)
+        let b3 = std.simd.u8x32.load(b_buf, off + 96u64)
+        let d0 = std.simd.u8x32.wrapping_sub(std.simd.u8x32.max(a0, b0), std.simd.u8x32.min(a0, b0))
+        let d1 = std.simd.u8x32.wrapping_sub(std.simd.u8x32.max(a1, b1), std.simd.u8x32.min(a1, b1))
+        let d2 = std.simd.u8x32.wrapping_sub(std.simd.u8x32.max(a2, b2), std.simd.u8x32.min(a2, b2))
+        let d3 = std.simd.u8x32.wrapping_sub(std.simd.u8x32.max(a3, b3), std.simd.u8x32.min(a3, b3))
+        let s0 = std.simd.u8x32.usdot(zero8, d0, ones8)
+        let s1 = std.simd.u8x32.usdot(zero8, d1, ones8)
+        let s2 = std.simd.u8x32.usdot(zero8, d2, ones8)
+        let s3 = std.simd.u8x32.usdot(zero8, d3, ones8)
+        out_sad[i] = (std.simd.i32x8.lane(s0, 0u64) + std.simd.i32x8.lane(s0, 1u64)
+            + std.simd.i32x8.lane(s0, 2u64) + std.simd.i32x8.lane(s0, 3u64)).to_u32()
+        out_sad[i + 1u64] = (std.simd.i32x8.lane(s0, 4u64) + std.simd.i32x8.lane(s0, 5u64)
+            + std.simd.i32x8.lane(s0, 6u64) + std.simd.i32x8.lane(s0, 7u64)).to_u32()
+        out_sad[i + 2u64] = (std.simd.i32x8.lane(s1, 0u64) + std.simd.i32x8.lane(s1, 1u64)
+            + std.simd.i32x8.lane(s1, 2u64) + std.simd.i32x8.lane(s1, 3u64)).to_u32()
+        out_sad[i + 3u64] = (std.simd.i32x8.lane(s1, 4u64) + std.simd.i32x8.lane(s1, 5u64)
+            + std.simd.i32x8.lane(s1, 6u64) + std.simd.i32x8.lane(s1, 7u64)).to_u32()
+        out_sad[i + 4u64] = (std.simd.i32x8.lane(s2, 0u64) + std.simd.i32x8.lane(s2, 1u64)
+            + std.simd.i32x8.lane(s2, 2u64) + std.simd.i32x8.lane(s2, 3u64)).to_u32()
+        out_sad[i + 5u64] = (std.simd.i32x8.lane(s2, 4u64) + std.simd.i32x8.lane(s2, 5u64)
+            + std.simd.i32x8.lane(s2, 6u64) + std.simd.i32x8.lane(s2, 7u64)).to_u32()
+        out_sad[i + 6u64] = (std.simd.i32x8.lane(s3, 0u64) + std.simd.i32x8.lane(s3, 1u64)
+            + std.simd.i32x8.lane(s3, 2u64) + std.simd.i32x8.lane(s3, 3u64)).to_u32()
+        out_sad[i + 7u64] = (std.simd.i32x8.lane(s3, 4u64) + std.simd.i32x8.lane(s3, 5u64)
+            + std.simd.i32x8.lane(s3, 6u64) + std.simd.i32x8.lane(s3, 7u64)).to_u32()
+        i += 8u64
+        off += 128u64
     }
-    while i < n {
+    while i + 2u64 <= n {
+        let av = std.simd.u8x32.load(a_buf, off)
+        let bv = std.simd.u8x32.load(b_buf, off)
+        let diff = std.simd.u8x32.wrapping_sub(
+            std.simd.u8x32.max(av, bv),
+            std.simd.u8x32.min(av, bv),
+        )
+        let s = std.simd.u8x32.usdot(zero8, diff, ones8)
+        out_sad[i] = (std.simd.i32x8.lane(s, 0u64) + std.simd.i32x8.lane(s, 1u64)
+            + std.simd.i32x8.lane(s, 2u64) + std.simd.i32x8.lane(s, 3u64)).to_u32()
+        out_sad[i + 1u64] = (std.simd.i32x8.lane(s, 4u64) + std.simd.i32x8.lane(s, 5u64)
+            + std.simd.i32x8.lane(s, 6u64) + std.simd.i32x8.lane(s, 7u64)).to_u32()
+        i += 2u64
+        off += 32u64
+    }
+    if i < n {
         let av = std.simd.u8x16.load(a_buf, off)
         let bv = std.simd.u8x16.load(b_buf, off)
         let diff = std.simd.u8x16.wrapping_sub(
@@ -331,10 +526,8 @@ pub fn native_spu_absdb_sum2i_batch(
             std.simd.u8x16.min(av, bv),
         )
         // `sumb` horizontal 4-byte sums into four halfwords, then sum them.
-        let word_sums = std.simd.u8x16.udot(zero32, diff, ones)
+        let word_sums = std.simd.u8x16.udot(zero32, diff, ones16)
         out_sad[i] = std.simd.u32x4.reduce_add(word_sums)
-        i += 1u64
-        off += 16u64
     }
 
     quad_count.to_i32()

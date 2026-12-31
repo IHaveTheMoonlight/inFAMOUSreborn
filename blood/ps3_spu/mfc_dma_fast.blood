@@ -4,7 +4,7 @@ namespace ps3_spu
 // Portable SPU MFC DMA Fast-Path Kernels
 //
 // Pure-memory, zero-allocation kernels for SPU MFC DMA transfers and DMA
-// lists.  Everything is expressed with portable `std.simd.u8x16` / `std.bytes`
+// lists.  Everything is expressed with portable `std.simd.u8x32` / `u8x16` / `std.bytes`
 // operations and wrapping 32-bit address arithmetic; no host-specific layout
 // or hardware feature is assumed.
 //
@@ -29,8 +29,8 @@ const MFC_DMA_FAST_ADDR_LIMIT: u64 = 0x100000000u64
 // ----------------------------------------------------------------------------
 // Portable 16-byte aligned copy
 //
-// Copies `size_bytes` from `src[src_off..]` to `dst[dst_off..]` using a 4x
-// unrolled 128-byte u8x32 loop, 64/32/16-byte loops, and a scalar tail.
+// Copies `size_bytes` from `src[src_off..]` to `dst[dst_off..]` using 8x/4x
+// unrolled 256/128-byte u8x32 loops, 64/32/16-byte loops, and a scalar tail.
 // ----------------------------------------------------------------------------
 
 @inline(always)
@@ -43,6 +43,25 @@ priv fn mfc_fast_copy_bytes(
     n: u64,
 ) {
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let v0 = std.simd.u8x32.load(src, s + i)
+        let v1 = std.simd.u8x32.load(src, s + i + 32u64)
+        let v2 = std.simd.u8x32.load(src, s + i + 64u64)
+        let v3 = std.simd.u8x32.load(src, s + i + 96u64)
+        let v4 = std.simd.u8x32.load(src, s + i + 128u64)
+        let v5 = std.simd.u8x32.load(src, s + i + 160u64)
+        let v6 = std.simd.u8x32.load(src, s + i + 192u64)
+        let v7 = std.simd.u8x32.load(src, s + i + 224u64)
+        std.simd.u8x32.store(v0, mut dst, d + i)
+        std.simd.u8x32.store(v1, mut dst, d + i + 32u64)
+        std.simd.u8x32.store(v2, mut dst, d + i + 64u64)
+        std.simd.u8x32.store(v3, mut dst, d + i + 96u64)
+        std.simd.u8x32.store(v4, mut dst, d + i + 128u64)
+        std.simd.u8x32.store(v5, mut dst, d + i + 160u64)
+        std.simd.u8x32.store(v6, mut dst, d + i + 192u64)
+        std.simd.u8x32.store(v7, mut dst, d + i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
         let v0 = std.simd.u8x32.load(src, s + i)
         let v1 = std.simd.u8x32.load(src, s + i + 32u64)

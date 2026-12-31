@@ -239,6 +239,25 @@ priv fn mfc_simd_copy_bytes(
     len: u64,
 ) {
     let i: u64 = 0u64
+    while i + 256u64 <= len {
+        let v0 = std.simd.u8x32.load(src, src_off + i)
+        let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+        let v2 = std.simd.u8x32.load(src, src_off + i + 64u64)
+        let v3 = std.simd.u8x32.load(src, src_off + i + 96u64)
+        let v4 = std.simd.u8x32.load(src, src_off + i + 128u64)
+        let v5 = std.simd.u8x32.load(src, src_off + i + 160u64)
+        let v6 = std.simd.u8x32.load(src, src_off + i + 192u64)
+        let v7 = std.simd.u8x32.load(src, src_off + i + 224u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + i)
+        std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
+        std.simd.u8x32.store(v2, mut dst, dst_off + i + 64u64)
+        std.simd.u8x32.store(v3, mut dst, dst_off + i + 96u64)
+        std.simd.u8x32.store(v4, mut dst, dst_off + i + 128u64)
+        std.simd.u8x32.store(v5, mut dst, dst_off + i + 160u64)
+        std.simd.u8x32.store(v6, mut dst, dst_off + i + 192u64)
+        std.simd.u8x32.store(v7, mut dst, dst_off + i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= len {
         let v0 = std.simd.u8x32.load(src, src_off + i)
         let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
@@ -585,7 +604,7 @@ priv fn mfc_execute_atomic(
                 return true
             }
         }
-        // Single consistent snapshot: 8x u8x16 load from chunk, store to LS + resv_line.
+        // Single consistent snapshot: 4x u8x32 load from chunk, store to LS + resv_line.
         let ls_dst = spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
         copy_line_128_dual(mut ls_dst, lsa, mut rt.resv_line, chunk_src, chunk_off)
         spu.reserve_ea = ea
@@ -636,7 +655,7 @@ priv fn mfc_execute_atomic(
         return true
     }
 
-    // MFC_PUTLLUC_CMD / MFC_PUTQLLUC_CMD: unconditional 128-byte store via 8x u8x16
+    // MFC_PUTLLUC_CMD / MFC_PUTQLLUC_CMD: unconditional 128-byte store via 4x u8x32
     let ls_src = spu.ls.view_of()
     let chunk_dst = vm.chunks[slot_idx].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
     copy_line_128(mut chunk_dst, chunk_off, ls_src, lsa)

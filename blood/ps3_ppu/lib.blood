@@ -6,6 +6,8 @@ pub const PPU_TLS_TP: u32 = 0x10F07000u32
 pub const PPU_SYS_TLS_BASE: u32 = 0x0E000000u32
 pub const PPU_TLS_LIMIT: u32 = 0x11000000u32
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn package_ready() -> bool {
     true
 }
@@ -16,12 +18,15 @@ pub fn package_ready() -> bool {
 // Zero size disables observation with no overhead.
 // ============================================================================
 
+@derive(Copy)
 pub struct PpuStoreObserver {
     pub begin: u32
     pub size: u32
     pub notify: Option<fn(u32, u32, u32)>
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuStoreObserver.disabled() -> PpuStoreObserver {
     PpuStoreObserver {
         begin: 0u32,
@@ -30,6 +35,8 @@ pub fn PpuStoreObserver.disabled() -> PpuStoreObserver {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuStoreObserver.new(begin: u32, size: u32, notify: fn(u32, u32, u32)) -> PpuStoreObserver {
     PpuStoreObserver {
         begin,
@@ -38,8 +45,9 @@ pub fn PpuStoreObserver.new(begin: u32, size: u32, notify: fn(u32, u32, u32)) ->
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuStoreObserver.matches(obs: PpuStoreObserver, addr: u32) -> bool {
     if obs.size == 0u32 { return false }
     let delta = addr - obs.begin
@@ -103,6 +111,7 @@ pub fn PpuMemLean.release_line(mut lean: PpuMemLean, addr: u32) {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuMemLean.line_flags(lean: PpuMemLean, addr: u32) -> u8 {
     let line = addr >> 7u32
     let flags: u8 = 0u8
@@ -121,6 +130,7 @@ pub fn PpuMemLean.line_flags(lean: PpuMemLean, addr: u32) -> u8 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuMemLean.is_fast_store(lean: PpuMemLean, addr: u32, width_bytes: u32) -> bool {
     if !lean.enabled { return false }
     let line = addr >> 7u32
@@ -136,6 +146,7 @@ pub fn PpuMemLean.is_fast_store(lean: PpuMemLean, addr: u32, width_bytes: u32) -
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuMemLean.is_fast_load32(lean: PpuMemLean, addr: u32) -> bool {
     lean.enabled && addr <= 0xDFFFFFFCu32 && addr != lean.fifo_get_addr
 }
@@ -145,6 +156,7 @@ pub fn PpuMemLean.is_fast_load32(lean: PpuMemLean, addr: u32) -> bool {
 // PS3 static TLS layout: r13 (TP) = block + 0x7000; TLS data sits at r13-0x7000
 // ============================================================================
 
+@derive(Copy)
 pub struct PpuTlsManager {
     pub template_vaddr: u32
     pub template_filesz: u32
@@ -167,13 +179,18 @@ pub fn PpuTlsManager.new() -> PpuTlsManager {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuTlsManager.set_template(mut tls: PpuTlsManager, vaddr: u32, filesz: u32, memsz: u32) {
     tls.template_vaddr = vaddr
     tls.template_filesz = filesz
     tls.template_memsz = memsz
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tls_align_block(memsz: u32) -> u32 {
     ps3_vm.align_up(memsz + PPU_TLS_BIAS + 0x1000u32, ps3_vm.VM_PAGE_SIZE)
 }

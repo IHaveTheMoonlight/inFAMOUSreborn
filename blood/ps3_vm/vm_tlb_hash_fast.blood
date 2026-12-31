@@ -184,7 +184,35 @@ priv fn vm_tlb_invalidate_core(
 ) -> i32 requires tags.len() >= cap.to_u64() {
     let cap64 = cap.to_u64()
     let invalidated: i32 = 0i32
+    let lo_v = std.simd.u32x4.splat(vpn_lo)
+    let hi_v = std.simd.u32x4.splat(vpn_hi)
+    let ff_v = std.simd.u32x4.splat(0xFFFFFFFFu32)
     let i: u64 = 0u64
+    while i + 8u64 <= cap64 {
+        let t0 = std.simd.u32x4.load_slice(tags, i)
+        let t1 = std.simd.u32x4.load_slice(tags, i + 4u64)
+        let m0 = (t0 >= lo_v) & (t0 <= hi_v)
+        let m1 = (t1 >= lo_v) & (t1 <= hi_v)
+        let bits0 = std.simd.boolx4.bitmask(m0)
+        let bits1 = std.simd.boolx4.bitmask(m1)
+        if (bits0 | bits1) != 0u32 {
+            std.simd.u32x4.store_slice(std.simd.u32x4.select(m0, ff_v, t0), mut tags, i)
+            std.simd.u32x4.store_slice(std.simd.u32x4.select(m1, ff_v, t1), mut tags, i + 4u64)
+            invalidated += std.u32.popcount(bits0).to_i32()
+            invalidated += std.u32.popcount(bits1).to_i32()
+        }
+        i += 8u64
+    }
+    while i + 4u64 <= cap64 {
+        let t = std.simd.u32x4.load_slice(tags, i)
+        let m = (t >= lo_v) & (t <= hi_v)
+        let bits = std.simd.boolx4.bitmask(m)
+        if bits != 0u32 {
+            std.simd.u32x4.store_slice(std.simd.u32x4.select(m, ff_v, t), mut tags, i)
+            invalidated += std.u32.popcount(bits).to_i32()
+        }
+        i += 4u64
+    }
     while i < cap64 {
         let tag = tags[i]
         if tag >= vpn_lo && tag <= vpn_hi {
@@ -250,6 +278,16 @@ priv fn vm_dirty_mark_core(
             end_excl - word_base
         } else {
             64u64
+        }
+        if lo_off == 0u64 && hi_off >= 64u64 {
+            // Fully covered word: mark all 64 bits without building masks.
+            let old = bitset[w]
+            if old != 0xFFFFFFFFFFFFFFFFu64 {
+                bitset[w] = 0xFFFFFFFFFFFFFFFFu64
+                newly_dirtied += std.u64.popcount(old ^ 0xFFFFFFFFFFFFFFFFu64).to_i32()
+            }
+            w += 1u64
+            continue
         }
         let lo_mask = if lo_off == 0u64 {
             0xFFFFFFFFFFFFFFFFu64

@@ -49,7 +49,12 @@ priv fn vslab_k_clear_range(
     let first_lo = start_bit & 63u64
     let first_mask = 0xFFFFFFFFFFFFFFFFu64 << first_lo
     free_bits[first_word] = free_bits[first_word] & (first_mask ^ 0xFFFFFFFFFFFFFFFFu64)
+    let zero_v = std.simd.u64x4.splat(0u64)
     let w = first_word + 1u64
+    while w + 4u64 <= last_word {
+        std.simd.u64x4.store_slice(zero_v, mut free_bits, w)
+        w += 4u64
+    }
     while w < last_word {
         free_bits[w] = 0u64
         w += 1u64

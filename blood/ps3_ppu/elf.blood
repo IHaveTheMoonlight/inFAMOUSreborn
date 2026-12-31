@@ -142,15 +142,21 @@ pub struct Elf64Image {
     pub total_loaded_bytes: u64
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ha16(v: u32) -> u16 {
     ha16_wrap(v)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn ha16_wrap(v: u32) -> u16 {
     (((v >> 16u32) + ((v >> 15u32) & 1u32)) & 0xFFFFu32).to_u16()
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn is_elf64_be(bytes: [u8]) -> bool {
     bytes.len() >= 64u64
         && bytes[0] == 0x7Fu8
@@ -479,9 +485,7 @@ pub fn load_ppu_elf_bytes(mut vm: ps3_vm.GuestVm, bytes: [u8]) -> Result<Elf64Im
         let _ = vm.map_region(va, memsz, prot)
         if ph.p_filesz > 0u64 {
             let foff = ph.p_offset
-            for k in 0u64..ph.p_filesz {
-                vm.write_u8(va + k.to_u32(), bytes[foff + k])
-            }
+            vm.write_bytes(va, bytes[foff..foff + ph.p_filesz])
         }
         if ph.p_memsz > ph.p_filesz {
             vm.memset(va + ph.p_filesz.to_u32(), 0u8, ph.p_memsz - ph.p_filesz)
@@ -624,17 +628,17 @@ pub fn relocate_prx_flat_image(bytes: [u8], load_base: u32) -> Result<(Vec<u8>, 
     if seg_vaddrs.len() == 0u64 {
         return .Err("no PT_LOAD segments")
     }
-    let out = Vec.with_capacity<u8>(max_end)
-    for _i in 0u64..max_end {
-        out.push(0u8)
-    }
+    let out = std.Vec.zeroed_u8(max_end)
     for i in 0u64..img.phdrs.len() {
         let ph = img.phdrs[i]
         if ph.p_type != PT_LOAD || ph.p_filesz == 0u64 { continue }
-        for k in 0u64..ph.p_filesz {
-            if ph.p_offset + k < bytes.len() && ph.p_vaddr + k < out.len() {
-                out[ph.p_vaddr + k] = bytes[ph.p_offset + k]
-            }
+        if ph.p_offset >= bytes.len() || ph.p_vaddr >= out.len() { continue }
+        let src_avail = bytes.len() - ph.p_offset
+        let dst_avail = out.len() - ph.p_vaddr
+        let m1 = if ph.p_filesz < src_avail { ph.p_filesz } else { src_avail }
+        let n = if m1 < dst_avail { m1 } else { dst_avail }
+        if n > 0u64 {
+            std.Vec.copy_from_slice(mut out, ph.p_vaddr, bytes, ph.p_offset, n)
         }
     }
     let raw = out.view_of_mut()

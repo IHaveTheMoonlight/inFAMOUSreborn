@@ -78,18 +78,17 @@ priv fn vm_pt_apply_range(
     } else {
         first_old & (first_mask ^ 0xFFFFFFFFFFFFFFFFu64)
     }
-    // Interior words are covered completely.
+    // Interior words are covered completely; fill them 32 bytes at a time.
+    let fill_word = if mark_used { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    let fill_v = std.simd.u64x4.splat(fill_word)
     let w = first_word + 1u64
-    if mark_used {
-        while w < last_word {
-            bitmap[w] = 0xFFFFFFFFFFFFFFFFu64
-            w += 1u64
-        }
-    } else {
-        while w < last_word {
-            bitmap[w] = 0u64
-            w += 1u64
-        }
+    while w + 4u64 <= last_word {
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w)
+        w += 4u64
+    }
+    while w < last_word {
+        bitmap[w] = fill_word
+        w += 1u64
     }
     // Last (possibly partial) word.
     let last_hi = end_page - (last_word << 6u64)

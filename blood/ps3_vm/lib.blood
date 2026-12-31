@@ -91,6 +91,7 @@ pub fn align_up(val: u32, align: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn invalidate_reservation_at(mut vm: GuestVm, addr: u32) {
     if vm.reservation_valid && (((addr ^ vm.reservation_addr) & 0xFFFFFF80u32) == 0u32) {
         vm.reservation_valid = false
@@ -119,6 +120,7 @@ pub fn GuestVm.is_mapped(vm: GuestVm, addr: u32) -> bool {
     vm.page_dir[ci] >= 0i32
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.committed_bytes(vm: GuestVm) -> u64 {
     vm.chunks.len() * VM_CHUNK_SIZE
@@ -410,6 +412,7 @@ pub fn GuestVm.write_u128(mut vm: GuestVm, addr: u32, val: ps3_core.U128) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn invalidate_reservation_range(mut vm: GuestVm, addr: u32, len: u64) {
     if !vm.reservation_valid || len == 0u64 { return }
     let res_line = vm.reservation_addr
@@ -429,6 +432,7 @@ priv fn invalidate_reservation_range(mut vm: GuestVm, addr: u32, len: u64) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn copy_bytes_simd(
     mut dst: [u8],
     dst_off: u64,
@@ -814,7 +818,13 @@ pub fn GuestVm.memcpy(mut vm: GuestVm, dst: u32, src: u32, len: u64) {
         let dslot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(dci) }
         let sslot = vm.page_dir[sci]
         if sslot >= 0i32 {
-            copy_chunks_simd(mut vm, dslot, doff, sslot.to_u64(), soff, n)
+            if sslot.to_u64() == dslot {
+                let chunk_len = vm.chunks[dslot].items.len()
+                let buf = vm.chunks[dslot].items.slice_mut(0u64, chunk_len)
+                vm_copy_forward_core(mut buf, doff, soff, n)
+            } else {
+                copy_chunks_simd(mut vm, dslot, doff, sslot.to_u64(), soff, n)
+            }
         } else {
             fill_chunk_byte(mut vm, dslot, doff, 0u8, n)
         }

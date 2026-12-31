@@ -13,6 +13,7 @@ namespace ps3_vm
 // 32-bit or 64-bit address arithmetic.  An empty range at the end is valid.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vm_fast_range_ok(vm_len: u64, ea: u32, len: u64) -> bool {
     let off = ea.to_u64()
     if off > vm_len {
@@ -29,6 +30,7 @@ priv fn vm_fast_range_ok(vm_len: u64, ea: u32, len: u64) -> bool {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vm_memset_core(
     mut vm: [u8],
     off: u64,
@@ -84,6 +86,7 @@ pub fn native_vm_memset_simd(mut vm: [u8], ea: u32, val: u8, len: u32) -> i32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vm_copy_forward_core(
     mut vm: [u8],
     dst: u64,
@@ -128,6 +131,7 @@ priv fn vm_copy_forward_core(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vm_copy_backward_core(
     mut vm: [u8],
     dst: u64,
@@ -217,6 +221,7 @@ pub fn native_vm_memmove_simd(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vm_memcmp_core(
     vm: [u8],
     a_off: u64,
@@ -316,6 +321,7 @@ pub fn native_vm_memcmp_simd(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vm_strlen_core(
     vm: [u8],
     off: u64,
@@ -386,6 +392,7 @@ pub fn native_vm_strlen_simd(vm: [u8], ea: u32, max_len: u32) -> i32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vm_dirty_page_scan_core(
     dirty_bits: [u64],
     first_word: u64,

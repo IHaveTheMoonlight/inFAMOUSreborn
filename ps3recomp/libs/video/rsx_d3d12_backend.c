@@ -9863,6 +9863,17 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                 if (w0 == w1) {
                     const u32 m = m_lo & m_hi;
                     for (int _hi = 0; _hi < s_vcb_hn; _hi++) s_vcb_hist[_hi].dirty_mask[w0] |= m;
+                } else if (w1 - w0 <= 3u) {
+                    /* Narrow ranges are the common case: OR only the touched words per entry.
+                     * The wide SIMD path below memset-builds a 16-word mask and touches all 64 B
+                     * of every entry, which costs more than <=4 scalar RMWs/entry for w1-w0<=3
+                     * (and evicts the other words of each history line for nothing). Same result. */
+                    for (int _hi = 0; _hi < s_vcb_hn; _hi++) {
+                        u32* const dm = s_vcb_hist[_hi].dirty_mask;
+                        dm[w0] |= m_lo;
+                        for (u32 wi = w0 + 1u; wi < w1; wi++) dm[wi] = 0xFFFFFFFFu;
+                        dm[w1] |= m_hi;
+                    }
                 } else {
                     /* Wave 57: build the 16-word range mask once and OR it into each history
                      * entry with 64-byte SIMD (was up to 16*15 scalar RMWs per dirty range). */
@@ -12485,6 +12496,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
      * mdi_first stays in registers so run_len==1 never touches write-combined s_mdi_map! */
     const int mdi_on = s_mdi_on;
     const int bt_on = s_bt_on;
+    const int lsk_on = s_lsk_stk != 0;   /* set in prepass before recording starts; per-draw global load was pure overhead */
     ID3D12Resource* const mdi_buf = mdi_on ? s_mdi_buf[sh->fi] : NULL;
     D3D12_DRAW_INDEXED_ARGUMENTS* const mdi_args = mdi_on ? s_mdi_map[sh->fi] : NULL;
     u32 mdi_cursor = jb->d0;
@@ -12532,8 +12544,8 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 u32 rlen = mdi_run_len;
                 if (bt_on) {
                     do {
-                        if (__builtin_expect(d + 4u < d_end, 1))
-                            __builtin_prefetch(&s_rmt_recs[d + 4u], 0, 1);
+                        /* No per-draw prefetch here: records stream sequentially (HW prefetcher
+                         * covers it) and the run head was prefetched by the outer loop. */
                         const RmtRec* const rr = &s_rmt_recs[d];
                         rmt_mdi_write_zero_vbase(dst++, rr, d);
                         rlen++;
@@ -12541,8 +12553,6 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     } while (d < d_end && (s_rmt_recs[d].flags & RMTF_BATCH_CONT));
                 } else {
                     do {
-                        if (__builtin_expect(d + 4u < d_end, 1))
-                            __builtin_prefetch(&s_rmt_recs[d + 4u], 0, 1);
                         const RmtRec* const rr = &s_rmt_recs[d];
                         rmt_mdi_write_zero_vbase(dst++, rr, rr->vcb_slot);
                         rlen++;
@@ -12553,8 +12563,6 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 mdi_run_len = rlen;
             } else {
                 do {
-                    if (__builtin_expect(d + 4u < d_end, 1))
-                        __builtin_prefetch(&s_rmt_recs[d + 4u], 0, 1);
                     const RmtRec* const rr = &s_rmt_recs[d];
                     if (rr->vcb_slot != cur_vcb_slot) {
                         cl->lpVtbl->SetGraphicsRootConstantBufferView(cl, 0,
@@ -12625,7 +12633,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 }
             }
 
-            if (!(f & RMTF_CLEAR) && s_lsk_stk) {
+            if (!(f & RMTF_CLEAR) && lsk_on) {
                 const int lsk_c = (f & RMTF_LSK_C) != 0;
                 if (lsk_c && want_zs >= 0 && !(lsk_prev && lsk_prev_zs == want_zs)) {
                     RMT_FLUSH_MDI();
@@ -12654,7 +12662,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 }
                 lsk_prev = lsk_c; lsk_prev_zs = want_zs;
             }
-        } else if (__builtin_expect(s_lsk_stk != 0, 0)) {
+        } else if (__builtin_expect(lsk_on, 0)) {
             lsk_prev = 0; lsk_prev_zs = want_zs;
         }
 
@@ -18070,6 +18078,14 @@ static u32 s_va_uniq[1u << 20];
  * count match exactly (single FIFO thread; cleared after each chunk call). */
 static const u32* s_vc_hint_L = NULL;
 static u32 s_vc_hint_n = 0, s_vc_hint_mn = 0, s_vc_hint_mx = 0;
+/* Min/max vc_lookup just computed for (L, n) this draw, handed to the vib_build /
+ * drw_regions calls vc_lookup's result triggers in the same draw (sparse store_list,
+ * DRW memo refresh). Cleared at vc_lookup entry and by draw_indexed_vc_slow once the
+ * triggered calls are done, so a stale entry can never be consumed by a later draw
+ * that reuses the same scratch buffer at the same count with different contents. */
+static const u32* s_vc_mm_L = NULL;
+static u32 s_vc_mm_n = 0, s_vc_mm_mn = 0, s_vc_mm_mx = 0;
+static int s_vc_mm_ok = 0;
 /* Wave 40E/57: exact u32 min/max and index rewrite helpers shared by vib_build, vc_lookup
  * and drw_regions. AVX2 (16 indices/iter), SSE4.1 (16/iter), SSE2 (16/8 index rewrite),
  * 4-way scalar fallback for every other host CPU. */
@@ -18202,6 +18218,8 @@ static u32 vib_build(const rsx_state* st, const u32* L, u32 n, VPSlot* out, u32*
         u32 mn, mx;
         if (__builtin_expect(L == s_vc_hint_L && n == s_vc_hint_n, 0)) {
             mn = s_vc_hint_mn; mx = s_vc_hint_mx;
+        } else if (__builtin_expect(s_vc_mm_ok && L == s_vc_mm_L && n == s_vc_mm_n, 0)) {
+            mn = s_vc_mm_mn; mx = s_vc_mm_mx;
         } else {
             vc_minmax_u32(L, n, &mn, &mx);
         }
@@ -19932,6 +19950,7 @@ static inline void vcsave_set(VcSave* vs, u64 key0, u64 full, const u8* const* l
 static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* span_out, int store_only, VcSave* vs)
 {
     if (vs) vs->valid = 0;
+    s_vc_mm_ok = 0;
     s_sc_cur = NULL;   /* v221C */
     if (!s_vf_ok || st->imm_active || !n) return 0;
     const u32 stride = VP_VERT_STRIDE;
@@ -19941,6 +19960,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
         mn = s_vc_hint_mn; mx = s_vc_hint_mx;
     } else if (pfon) vc_minmax_u32(L, n, &mn, &mx);
     else for (u32 j = 0; j < n; j++) { u32 v = L[j]; mn = v < mn ? v : mn; mx = v > mx ? v : mx; }
+    s_vc_mm_L = L; s_vc_mm_n = n; s_vc_mm_mn = mn; s_vc_mm_mx = mx; s_vc_mm_ok = 1;
     u32 span = mx - mn + 1u;
     if (mx < mn || span > n || span > 4096u) {
         if (!store_only) return 0;
@@ -20776,6 +20796,7 @@ static int drw_regions(const u32* L, u32 n, u64* key_out, const u8** lo, u32* le
     const u32 stride = VP_VERT_STRIDE;
     u32 mn, mx;
     if (__builtin_expect(L == s_vc_hint_L && n == s_vc_hint_n, 0)) { mn = s_vc_hint_mn; mx = s_vc_hint_mx; }
+    else if (__builtin_expect(s_vc_mm_ok && L == s_vc_mm_L && n == s_vc_mm_n, 0)) { mn = s_vc_mm_mn; mx = s_vc_mm_mx; }
     else vc_minmax_u32(L, n, &mn, &mx);
     const u32 span = mx - mn + 1u;
     if (mx < mn || span > n || span > 4096u) return 0;
@@ -21209,6 +21230,7 @@ static __attribute__((noinline)) int draw_indexed_vc_slow(
             const int vc_ok = !cont_old && vc_lookup(st, L, nout, ib, &span, vc_merge, dw ? &vsv : NULL);
             if (vc_ok) {
                 if (dw) drw_store(dw, dw_id, dw_ih, L, nout, dw ? &vsv : NULL);
+                s_vc_mm_ok = 0;   /* consumed (drw_store) or no longer valid for this L */
                 s_ic_misses++;
                 if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
                 if (vc_merge) {
@@ -21233,6 +21255,7 @@ static __attribute__((noinline)) int draw_indexed_vc_slow(
                 VPSlot* out = (VPSlot*)(vp_cur_base() + s_d3d.vp_vb_offset);
                 u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
                 u32 uq = vib_build(st, L, nout, out, ib, pv_idx ? pq->vertex_count : 0);
+                s_vc_mm_ok = 0;
                 if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
                 if (uq) {
                     s_d3d.vp_vb_offset += uq * vstride;
@@ -21248,6 +21271,7 @@ static __attribute__((noinline)) int draw_indexed_vc_slow(
             }
         }
     }
+    s_vc_mm_ok = 0;   /* vc_lookup ran but vib_build was skipped (want_merge): drop the memo */
     return vc_done ? 2 : 0;
 }
 

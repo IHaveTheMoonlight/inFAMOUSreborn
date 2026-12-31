@@ -228,7 +228,6 @@ static inline __attribute__((always_inline)) int ec_f8c0_run(
     __m128i r59 = _mm_loadu_si128((const __m128i*)&ctx->gpr[59]);
     __m128i r61 = _mm_loadu_si128((const __m128i*)&ctx->gpr[61]);
     __m128i r62 = _mm_loadu_si128((const __m128i*)&ctx->gpr[62]);
-    __m128i r80 = _mm_loadu_si128((const __m128i*)&ctx->gpr[80]);
     __m128i r81 = _mm_loadu_si128((const __m128i*)&ctx->gpr[81]);
     __m128i r82 = _mm_loadu_si128((const __m128i*)&ctx->gpr[82]);
     __m128i r83 = _mm_loadu_si128((const __m128i*)&ctx->gpr[83]);
@@ -247,15 +246,19 @@ static inline __attribute__((always_inline)) int ec_f8c0_run(
     __m128i r96 = _mm_loadu_si128((const __m128i*)&ctx->gpr[96]);
     __m128i r97 = _mm_loadu_si128((const __m128i*)&ctx->gpr[97]);
 
+    /* r80 is only read as cmpeq(r80, 0) at step 3; carry that compare mask
+     * (r63) instead, recomputing it from the already-advanced r41 (r41 - 32)
+     * at the end of each continued iteration.  Saves one live spill vector. */
+    __m128i r63 = _mm_cmpeq_epi32(
+        _mm_loadu_si128((const __m128i*)&ctx->gpr[80]), zero);
     /* Temporaries written before read each iteration, but written back on exit. */
-    __m128i r47, r63, r64, r65, r66, r67, r68, r69, r70, r71, r72, r73;
+    __m128i r47, r64, r65, r66, r67, r68, r69, r70, r71, r72, r73;
 
     for (;;) {
         /* 1 */  r47 = _mm_castps_si128(_mm_fnmadd_ps(
                     spu__xfq(_mm_castsi128_ps(r90)),
                     spu__xfq(_mm_castsi128_ps(r93)),
                     spu__xfq(_mm_castsi128_ps(r94))));
-        /* 3 */  r63 = _mm_cmpeq_epi32(r80, zero);
         /* 4 */  r64 = ec_rotqbyi8(r44);
         /* 5 */  r87 = ec_selb(r49, r53, r87);
         /* 6 */  r65 = r34;
@@ -284,7 +287,6 @@ static inline __attribute__((always_inline)) int ec_f8c0_run(
         /* 17 */ r67 = _mm_blendv_epi8(r51, r30, r80_cmp);
         /* 18 */ r30 = r30_new;
         /* 19 */ r31 = _mm_blendv_epi8(r82, r31, r52_cmp);
-        /* 20 */ r80 = r41;
         /* 21 */ r41 = _mm_add_epi32(r41, _mm_set1_epi32(32));
         /* 22 */ r39 = ec_shufb_pre_apply(r88, r89, &p28, has_special);
         /* 23 */ const __m128 r87_cl = spu__xfq(_mm_castsi128_ps(r87));
@@ -447,6 +449,7 @@ static inline __attribute__((always_inline)) int ec_f8c0_run(
                       (uint32_t)_mm_cvtsi128_si32(r47) + r3_w0, r52, bswap);
         /* 143 */ r31 = _mm_blendv_epi8(r23, r81, r36);
         /* 144 */ if (__builtin_expect(_mm_cvtsi128_si32(r63) != 0, 0)) break;
+        r63 = _mm_cmpeq_epi32(_mm_add_epi32(r41, _mm_set1_epi32(-32)), zero);
         /* Prefetch the next iteration's r41-based loads (r41 already advanced). */
         _mm_prefetch((const char*)(ls + (((uint32_t)_mm_cvtsi128_si32(r41) + r45_w0)
                                         & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
@@ -490,7 +493,8 @@ static inline __attribute__((always_inline)) int ec_f8c0_run(
     _mm_storeu_si128((__m128i*)&ctx->gpr[71], r71);
     _mm_storeu_si128((__m128i*)&ctx->gpr[72], r72);
     _mm_storeu_si128((__m128i*)&ctx->gpr[73], r73);
-    _mm_storeu_si128((__m128i*)&ctx->gpr[80], r80);
+    _mm_storeu_si128((__m128i*)&ctx->gpr[80],
+                     _mm_add_epi32(r41, _mm_set1_epi32(-32)));
     _mm_storeu_si128((__m128i*)&ctx->gpr[81], r81);
     _mm_storeu_si128((__m128i*)&ctx->gpr[82], r82);
     _mm_storeu_si128((__m128i*)&ctx->gpr[83], r83);

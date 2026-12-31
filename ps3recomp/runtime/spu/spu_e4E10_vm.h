@@ -1006,33 +1006,32 @@ static inline void e4_cft_make_w(e4_cft_w pw[16], const float* __restrict w) {
 }
 
 #if defined(__AVX2__) && defined(__FMA__)
-static inline __attribute__((always_inline)) void e4_transpose8x8_avx(__m256 r[8]) {
-    const __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]);
-    const __m256 t1 = _mm256_unpackhi_ps(r[0], r[1]);
-    const __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]);
-    const __m256 t3 = _mm256_unpackhi_ps(r[2], r[3]);
-    const __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]);
-    const __m256 t5 = _mm256_unpackhi_ps(r[4], r[5]);
-    const __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]);
-    const __m256 t7 = _mm256_unpackhi_ps(r[6], r[7]);
-    const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
-    const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
-    const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
-    const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
-    const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
-    const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
-    const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
-    const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
-    r[0] = _mm256_permute2f128_ps(s0, s4, 0x20);
-    r[1] = _mm256_permute2f128_ps(s1, s5, 0x20);
-    r[2] = _mm256_permute2f128_ps(s2, s6, 0x20);
-    r[3] = _mm256_permute2f128_ps(s3, s7, 0x20);
-    r[4] = _mm256_permute2f128_ps(s0, s4, 0x31);
-    r[5] = _mm256_permute2f128_ps(s1, s5, 0x31);
-    r[6] = _mm256_permute2f128_ps(s2, s6, 0x31);
-    r[7] = _mm256_permute2f128_ps(s3, s7, 0x31);
-}
-
+#define E4_TRANSPOSE8_AVX(r0, r1, r2, r3, r4, r5, r6, r7) do { \
+    const __m256 _t0 = _mm256_unpacklo_ps((r0), (r1)); \
+    const __m256 _t1 = _mm256_unpackhi_ps((r0), (r1)); \
+    const __m256 _t2 = _mm256_unpacklo_ps((r2), (r3)); \
+    const __m256 _t3 = _mm256_unpackhi_ps((r2), (r3)); \
+    const __m256 _s0 = _mm256_shuffle_ps(_t0, _t2, _MM_SHUFFLE(1, 0, 1, 0)); \
+    const __m256 _s1 = _mm256_shuffle_ps(_t0, _t2, _MM_SHUFFLE(3, 2, 3, 2)); \
+    const __m256 _s2 = _mm256_shuffle_ps(_t1, _t3, _MM_SHUFFLE(1, 0, 1, 0)); \
+    const __m256 _s3 = _mm256_shuffle_ps(_t1, _t3, _MM_SHUFFLE(3, 2, 3, 2)); \
+    const __m256 _t4 = _mm256_unpacklo_ps((r4), (r5)); \
+    const __m256 _t5 = _mm256_unpackhi_ps((r4), (r5)); \
+    const __m256 _t6 = _mm256_unpacklo_ps((r6), (r7)); \
+    const __m256 _t7 = _mm256_unpackhi_ps((r6), (r7)); \
+    const __m256 _s4 = _mm256_shuffle_ps(_t4, _t6, _MM_SHUFFLE(1, 0, 1, 0)); \
+    const __m256 _s5 = _mm256_shuffle_ps(_t4, _t6, _MM_SHUFFLE(3, 2, 3, 2)); \
+    const __m256 _s6 = _mm256_shuffle_ps(_t5, _t7, _MM_SHUFFLE(1, 0, 1, 0)); \
+    const __m256 _s7 = _mm256_shuffle_ps(_t5, _t7, _MM_SHUFFLE(3, 2, 3, 2)); \
+    (r0) = _mm256_permute2f128_ps(_s0, _s4, 0x20); \
+    (r1) = _mm256_permute2f128_ps(_s1, _s5, 0x20); \
+    (r2) = _mm256_permute2f128_ps(_s2, _s6, 0x20); \
+    (r3) = _mm256_permute2f128_ps(_s3, _s7, 0x20); \
+    (r4) = _mm256_permute2f128_ps(_s0, _s4, 0x31); \
+    (r5) = _mm256_permute2f128_ps(_s1, _s5, 0x31); \
+    (r6) = _mm256_permute2f128_ps(_s2, _s6, 0x31); \
+    (r7) = _mm256_permute2f128_ps(_s3, _s7, 0x31); \
+} while (0)
 static inline __attribute__((always_inline)) void e4_cftbsub_soa_avx(
     int ncplx, __m256* __restrict ar, __m256* __restrict ai,
     const e4_cft_w* __restrict pw) {
@@ -1406,14 +1405,12 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
         const int rb = e4_k_rev6[r];
         for (int c = 0; c < 32; c += 8) {
             const uint8_t* pc = p + c * 8;
+            const __m256i l256 = _mm256_loadu_si256((const __m256i*)(pc + 0));
+            const __m256i h256 = _mm256_loadu_si256((const __m256i*)(pc + 32));
             const __m256i v0 = _mm256_shuffle_epi8(
-                _mm256_inserti128_si256(
-                    _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(pc + 0))),
-                    _mm_loadu_si128((const __m128i*)(pc + 32)), 1), bswap8);
+                _mm256_permute2x128_si256(l256, h256, 0x20), bswap8);
             const __m256i v1 = _mm256_shuffle_epi8(
-                _mm256_inserti128_si256(
-                    _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(pc + 16))),
-                    _mm_loadu_si128((const __m128i*)(pc + 48)), 1), bswap8);
+                _mm256_permute2x128_si256(l256, h256, 0x31), bswap8);
             bre[c >> 3][rb] = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(2, 0, 2, 0));
             bim[c >> 3][rb] = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(3, 1, 3, 1));
         }
@@ -1471,20 +1468,26 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
         __m256 rr[32], ri[32];
         for (int cb = 0; cb < 32; cb += 8) {
             const int b = cb >> 3;
-            __m256 tr[8], ti[8];
-            for (int k = 0; k < 8; k++) {
-                tr[k] = bre[b][r + k];
-                ti[k] = bim[b][r + k];
-            }
-            e4_transpose8x8_avx(tr);
-            e4_transpose8x8_avx(ti);
+            __m256 tr0 = bre[b][r + 0], tr1 = bre[b][r + 1];
+            __m256 tr2 = bre[b][r + 2], tr3 = bre[b][r + 3];
+            __m256 tr4 = bre[b][r + 4], tr5 = bre[b][r + 5];
+            __m256 tr6 = bre[b][r + 6], tr7 = bre[b][r + 7];
+            E4_TRANSPOSE8_AVX(tr0, tr1, tr2, tr3, tr4, tr5, tr6, tr7);
             /* Store directly in bit-reversed column order so the following
              * rftbsub and 32-pt cftbsub avoid the separate bitrev swap pass. */
-            for (int k = 0; k < 8; k++) {
-                const int rb = e4_k_rev5[cb + k];
-                rr[rb] = tr[k];
-                ri[rb] = ti[k];
-            }
+            rr[e4_k_rev5[cb + 0]] = tr0; rr[e4_k_rev5[cb + 1]] = tr1;
+            rr[e4_k_rev5[cb + 2]] = tr2; rr[e4_k_rev5[cb + 3]] = tr3;
+            rr[e4_k_rev5[cb + 4]] = tr4; rr[e4_k_rev5[cb + 5]] = tr5;
+            rr[e4_k_rev5[cb + 6]] = tr6; rr[e4_k_rev5[cb + 7]] = tr7;
+            __m256 ti0 = bim[b][r + 0], ti1 = bim[b][r + 1];
+            __m256 ti2 = bim[b][r + 2], ti3 = bim[b][r + 3];
+            __m256 ti4 = bim[b][r + 4], ti5 = bim[b][r + 5];
+            __m256 ti6 = bim[b][r + 6], ti7 = bim[b][r + 7];
+            E4_TRANSPOSE8_AVX(ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7);
+            ri[e4_k_rev5[cb + 0]] = ti0; ri[e4_k_rev5[cb + 1]] = ti1;
+            ri[e4_k_rev5[cb + 2]] = ti2; ri[e4_k_rev5[cb + 3]] = ti3;
+            ri[e4_k_rev5[cb + 4]] = ti4; ri[e4_k_rev5[cb + 5]] = ti5;
+            ri[e4_k_rev5[cb + 6]] = ti6; ri[e4_k_rev5[cb + 7]] = ti7;
         }
         for (int jc = 15; jc >= 1; jc--) {
             const int kc = 32 - jc;
@@ -1502,23 +1505,30 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
         }
         e4_cftbsub_soa_avx(32, rr, ri, cftw);
         for (int cb = 0; cb < 32; cb += 8) {
-            __m256 tr[8], ti[8];
-            for (int k = 0; k < 8; k++) {
-                tr[k] = rr[cb + k];
-                ti[k] = ri[cb + k];
-            }
-            e4_transpose8x8_avx(tr);
-            e4_transpose8x8_avx(ti);
-            for (int k = 0; k < 8; k++) {
-                /* Direct 128-bit half stores eliminate all 64 store vpermpds on Zen 2. */
-                const __m256i b0 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpacklo_ps(tr[k], ti[k])), bswap8);
-                const __m256i b1 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpackhi_ps(tr[k], ti[k])), bswap8);
-                uint8_t* dst = ls + row_off[r + k] + (uint32_t)(cb * 8);
-                _mm_storeu_si128((__m128i*)(dst + 0),  _mm256_castsi256_si128(b0));
-                _mm_storeu_si128((__m128i*)(dst + 16), _mm256_castsi256_si128(b1));
-                _mm_storeu_si128((__m128i*)(dst + 32), _mm256_extracti128_si256(b0, 1));
-                _mm_storeu_si128((__m128i*)(dst + 48), _mm256_extracti128_si256(b1, 1));
-            }
+            __m256 tr0 = rr[cb + 0], tr1 = rr[cb + 1];
+            __m256 tr2 = rr[cb + 2], tr3 = rr[cb + 3];
+            __m256 tr4 = rr[cb + 4], tr5 = rr[cb + 5];
+            __m256 tr6 = rr[cb + 6], tr7 = rr[cb + 7];
+            E4_TRANSPOSE8_AVX(tr0, tr1, tr2, tr3, tr4, tr5, tr6, tr7);
+            __m256 ti0 = ri[cb + 0], ti1 = ri[cb + 1];
+            __m256 ti2 = ri[cb + 2], ti3 = ri[cb + 3];
+            __m256 ti4 = ri[cb + 4], ti5 = ri[cb + 5];
+            __m256 ti6 = ri[cb + 6], ti7 = ri[cb + 7];
+            E4_TRANSPOSE8_AVX(ti0, ti1, ti2, ti3, ti4, ti5, ti6, ti7);
+#define E4_8670_STORE_ROW(K, TRV, TIV) do { \
+                const __m256i _b0 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpacklo_ps((TRV), (TIV))), bswap8); \
+                const __m256i _b1 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpackhi_ps((TRV), (TIV))), bswap8); \
+                uint8_t* _dst = ls + row_off[r + (K)] + (uint32_t)(cb * 8); \
+                _mm_storeu_si128((__m128i*)(_dst + 0),  _mm256_castsi256_si128(_b0)); \
+                _mm_storeu_si128((__m128i*)(_dst + 16), _mm256_castsi256_si128(_b1)); \
+                _mm_storeu_si128((__m128i*)(_dst + 32), _mm256_extracti128_si256(_b0, 1)); \
+                _mm_storeu_si128((__m128i*)(_dst + 48), _mm256_extracti128_si256(_b1, 1)); \
+            } while (0)
+            E4_8670_STORE_ROW(0, tr0, ti0); E4_8670_STORE_ROW(1, tr1, ti1);
+            E4_8670_STORE_ROW(2, tr2, ti2); E4_8670_STORE_ROW(3, tr3, ti3);
+            E4_8670_STORE_ROW(4, tr4, ti4); E4_8670_STORE_ROW(5, tr5, ti5);
+            E4_8670_STORE_ROW(6, tr6, ti6); E4_8670_STORE_ROW(7, tr7, ti7);
+#undef E4_8670_STORE_ROW
         }
     }
     return 1;

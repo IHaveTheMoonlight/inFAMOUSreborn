@@ -2428,6 +2428,11 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
     __m128i r37 = e9_u128_ld(ctx->gpr[37]);
     __m128i r38 = e9_u128_ld(ctx->gpr[38]);
     __m128i r39 = e9_u128_ld(ctx->gpr[39]);
+#ifdef __AVX2__
+    __m256 q345 = e9_pair_ps(_mm_castsi128_ps(r34), _mm_castsi128_ps(r35));
+    __m256 q367 = e9_pair_ps(_mm_castsi128_ps(r36), _mm_castsi128_ps(r37));
+    __m256 q389 = e9_pair_ps(_mm_castsi128_ps(r38), _mm_castsi128_ps(r39));
+#endif
     /* After the first iteration r32/r33 are always (r47/r48 & 3) << 4, i.e.
      * lanes in {0x00,0x10,0x20,0x30}; only the caller's initial values can
      * take the slow all-shuffle path. */
@@ -2437,11 +2442,17 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
     /* Entry r28 is the caller's fi input; inside the loop the high-half fi
      * is produced directly from the previous iteration's frsqest result. */
     r28 = e9_fi_m(r29, r28);
+#ifdef __AVX2__
+    __m256 y31_29 = e9_pair_ps(_mm_castsi128_ps(r31), _mm_castsi128_ps(r29));
+    __m256 y30_28 = e9_pair_ps(_mm_castsi128_ps(r30), _mm_castsi128_ps(r28));
+#endif
 
     for (;;) {
         iters++;
         int keep_going = ((int32_t)r7 > (int32_t)r4);
+#ifndef __AVX2__
         __m128i r28_next;
+#endif
 
 
         __m128i r40_be = _mm_load_si128((const __m128i*)(ls + ((r15 + 0x10u) & 0x3FFF0u)));
@@ -2450,7 +2461,9 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
         uint32_t r21_w1 = (uint32_t)_mm_extract_epi32(r21, 1);
         uint32_t r21_w2 = (uint32_t)_mm_extract_epi32(r21, 2);
         uint32_t r21_w3 = (uint32_t)_mm_extract_epi32(r21, 3);
+#ifndef __AVX2__
         __m128i r45_save = r38;
+#endif
         r15 += 48u;
 
         __m128i r47   = _mm_or_si128(_mm_shuffle_epi8(r24_be, m47_a), _mm_shuffle_epi8(r40_be, m47_b));
@@ -2459,16 +2472,17 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
         __m128i r40_s = _mm_or_si128(_mm_shuffle_epi8(r40_be, m40_a), _mm_shuffle_epi8(r41_be, m40_b));
         r24_be = _mm_load_si128((const __m128i*)(ls + (r15 & 0x3FFF0u)));
 
-        __m128 f31, f28, f38, f39, f36, f37, f34, f35;
+        __m128 f31, f28;
 #ifdef __AVX2__
+        __m256 yf_lo, yf_hi, yf_w;
         {
-            __m256 y31_29 = e9_xfq256(_mm256_castsi256_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(r31), r29, 1)));
-            __m256 y30_28 = e9_xfq256(_mm256_castsi256_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(r30), r28, 1)));
-            __m256 yp = _mm256_mul_ps(y31_29, y30_28);
-            __m256 yh = _mm256_mul_ps(y30_28, yr19);
-            yp = _mm256_fnmadd_ps(y30_28, yp, yr17);
-            yp = _mm256_fmadd_ps(yh, yp, y30_28);
-            __m256 yres = _mm256_mul_ps(y31_29, yp);
+            __m256 y31x = e9_xfq256(y31_29);
+            __m256 y30x = e9_xfq256(y30_28);
+            __m256 yp = _mm256_mul_ps(y31x, y30x);
+            __m256 yh = _mm256_mul_ps(y30x, yr19);
+            yp = _mm256_fnmadd_ps(y30x, yp, yr17);
+            yp = _mm256_fmadd_ps(yh, yp, y30x);
+            __m256 yres = _mm256_mul_ps(y31x, yp);
             f31 = _mm256_castps256_ps128(yres);
             f28 = _mm256_extractf128_ps(yres, 1);
 
@@ -2476,14 +2490,12 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
             __m256 yc_lo = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(y47_48, 2), _mm256_set1_epi32(0x7FFF)));
             __m256 yc_hi = _mm256_cvtepi32_ps(_mm256_srli_epi32(y47_48, 17));
             __m256 yc_w  = _mm256_cvtepi32_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(r50), r40_s, 1));
-            __m256 yf_lo = _mm256_fmadd_ps(yc_lo, yr27, yr25);
-            __m256 yf_hi = _mm256_fmadd_ps(yc_hi, yr27, yr25);
-            __m256 yf_w  = _mm256_fmadd_ps(yc_w,  yr26, yr25);
-            f38 = _mm256_castps256_ps128(yf_lo); f39 = _mm256_extractf128_ps(yf_lo, 1);
-            f36 = _mm256_castps256_ps128(yf_hi); f37 = _mm256_extractf128_ps(yf_hi, 1);
-            f34 = _mm256_castps256_ps128(yf_w);  f35 = _mm256_extractf128_ps(yf_w,  1);
+            yf_lo = _mm256_fmadd_ps(yc_lo, yr27, yr25);
+            yf_hi = _mm256_fmadd_ps(yc_hi, yr27, yr25);
+            yf_w  = _mm256_fmadd_ps(yc_w,  yr26, yr25);
         }
 #else
+        __m128 f38, f39, f36, f37, f34, f35;
         {
             __m128 f29 = spu__xfq(_mm_castsi128_ps(r29));
             __m128 f28_in = spu__xfq(_mm_castsi128_ps(r28));
@@ -2524,10 +2536,7 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
         {
             __m256 y0, y1, y2, y3;
             e9_transpose4_256(
-                e9_pair_ps(_mm_castsi128_ps(r34), _mm_castsi128_ps(r35)),
-                e9_pair_ps(_mm_castsi128_ps(r36), _mm_castsi128_ps(r37)),
-                e9_pair_ps(_mm_castsi128_ps(r45_save), _mm_castsi128_ps(r39)),
-                e9_pair_ps(f31, f28),
+                q345, q367, q389, e9_pair_ps(f31, f28),
                 &y0, &y1, &y2, &y3);
             q0 = _mm256_castps256_ps128(y0); q4 = _mm256_extractf128_ps(y0, 1);
             q1 = _mm256_castps256_ps128(y1); q5 = _mm256_extractf128_ps(y1, 1);
@@ -2577,20 +2586,18 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
 
 #ifdef __AVX2__
         {
-            __m256 yf_lo = e9_pair_ps(f38, f39);
-            __m256 yf_hi = e9_pair_ps(f36, f37);
-            __m256 yf_w  = e9_pair_ps(f34, f35);
             __m256 yn = _mm256_fnmadd_ps(yf_lo, yf_lo, yr17);
             yn = _mm256_fnmadd_ps(yf_hi, yf_hi, yn);
             yn = _mm256_fnmadd_ps(yf_w,  yf_w,  yn);
             __m256i yni = _mm256_castps_si256(yn);
             __m256i yest = e9_frsqest8_m(yni);
             __m256i yfin = e9_fi8_from_frsqest(yni, yest);
-            r31 = _mm256_castsi256_si128(yni);
-            r29 = _mm256_extracti128_si256(yni, 1);
             r28 = _mm256_extracti128_si256(yest, 1);
-            r28_next = _mm256_extracti128_si256(yfin, 1);
-            r30 = _mm256_castsi256_si128(yfin);
+            y31_29 = _mm256_castsi256_ps(yni);
+            y30_28 = _mm256_castsi256_ps(yfin);
+            q345 = yf_w;
+            q367 = yf_hi;
+            q389 = yf_lo;
         }
 #else
         __m128 n29 = _mm_fnmadd_ps(f38, f38, r17_v);
@@ -2609,28 +2616,48 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
         r32 = _mm_slli_epi32(_mm_and_si128(r47, m_3), 4);
         r33 = _mm_slli_epi32(_mm_and_si128(r48, m_3), 4);
         fast_masks = 1;
+#ifndef __AVX2__
         r34 = _mm_castps_si128(f34);
         r35 = _mm_castps_si128(f35);
         r36 = _mm_castps_si128(f36);
         r37 = _mm_castps_si128(f37);
         r38 = _mm_castps_si128(f38);
         r39 = _mm_castps_si128(f39);
+#endif
         if (!keep_going) break;
+#ifndef __AVX2__
         r28 = r28_next;
+#endif
     }
 
+#ifdef __AVX2__
+    ctx->gpr[28] = e9_u128_st(r28);
+    ctx->gpr[29] = e9_u128_st(_mm256_extracti128_si256(_mm256_castps_si256(y31_29), 1));
+    ctx->gpr[30] = e9_u128_st(_mm256_castsi256_si128(_mm256_castps_si256(y30_28)));
+    ctx->gpr[31] = e9_u128_st(_mm256_castsi256_si128(_mm256_castps_si256(y31_29)));
+#else
     ctx->gpr[28] = e9_u128_st(r28);
     ctx->gpr[29] = e9_u128_st(r29);
     ctx->gpr[30] = e9_u128_st(r30);
     ctx->gpr[31] = e9_u128_st(r31);
+#endif
     ctx->gpr[32] = e9_u128_st(r32);
     ctx->gpr[33] = e9_u128_st(r33);
+#ifdef __AVX2__
+    _mm_storeu_ps((float*)&ctx->gpr[34], _mm256_castps256_ps128(q345));
+    _mm_storeu_ps((float*)&ctx->gpr[35], _mm256_extractf128_ps(q345, 1));
+    _mm_storeu_ps((float*)&ctx->gpr[36], _mm256_castps256_ps128(q367));
+    _mm_storeu_ps((float*)&ctx->gpr[37], _mm256_extractf128_ps(q367, 1));
+    _mm_storeu_ps((float*)&ctx->gpr[38], _mm256_castps256_ps128(q389));
+    _mm_storeu_ps((float*)&ctx->gpr[39], _mm256_extractf128_ps(q389, 1));
+#else
     ctx->gpr[34] = e9_u128_st(r34);
     ctx->gpr[35] = e9_u128_st(r35);
     ctx->gpr[36] = e9_u128_st(r36);
     ctx->gpr[37] = e9_u128_st(r37);
     ctx->gpr[38] = e9_u128_st(r38);
     ctx->gpr[39] = e9_u128_st(r39);
+#endif
     ctx->gpr[0] = r0;
     ctx->pc = r0._u32[0] & SPU_LS_MASK;
     ctx->steps += (uint64_t)(iters + 1u);

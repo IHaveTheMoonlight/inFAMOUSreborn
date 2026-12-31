@@ -241,6 +241,7 @@ priv fn b0ed0_sdiv_i32(num: i32, den: i32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_zero_weights(mut vm: [u8], weights_ea: u32) {
     let zero32 = std.simd.u8x32.splat(0u8)
     let off = weights_ea.to_u64()
@@ -556,6 +557,16 @@ pub fn native_ppu_000b0ed0_init(
         return B0ED0_ERR_BAD_STATE
     }
     let i: u64 = 0u64
+    let zero8 = std.simd.u32x8.splat(0u32)
+    while i + 8u64 <= B0ED0_STATE_WORDS {
+        std.simd.u32x8.store_slice(zero8, mut state, i)
+        i += 8u64
+    }
+    let zero4 = std.simd.u32x4.splat(0u32)
+    while i + 4u64 <= B0ED0_STATE_WORDS {
+        std.simd.u32x4.store_slice(zero4, mut state, i)
+        i += 4u64
+    }
     while i < B0ED0_STATE_WORDS {
         state[i] = 0u32
         i += 1u64

@@ -87,26 +87,20 @@ priv fn e5_neg(v: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_f32x4_to_bits(v: simd<f32, 4>) -> simd<u32, 4> {
-    let a = std.simd.f32x4.to_array(v)
-    std.simd.u32x4.from_array([
-        std.f32.to_bits(a[0]),
-        std.f32.to_bits(a[1]),
-        std.f32.to_bits(a[2]),
-        std.f32.to_bits(a[3]),
-    ])
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_f32x4_from_bits(v: simd<u32, 4>) -> simd<f32, 4> {
-    let a = std.simd.u32x4.to_array(v)
-    std.simd.f32x4.from_array([
-        std.f32.from_bits(a[0]),
-        std.f32.from_bits(a[1]),
-        std.f32.from_bits(a[2]),
-        std.f32.from_bits(a[3]),
-    ])
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    std.simd.f32x4.load(tmp, 0u64)
 }
 
 @inline(always)
@@ -255,14 +249,7 @@ priv fn e5_fp16x4_be_to_f32(q: [u8], off: u64) -> simd<f32, 4> {
             << std.simd.u32x4.splat(23u32),
         zero,
     )
-    let bits = (sign | fexp) | mant
-    let a = std.simd.u32x4.to_array(bits)
-    std.simd.f32x4.from_array([
-        std.f32.from_bits(a[0]),
-        std.f32.from_bits(a[1]),
-        std.f32.from_bits(a[2]),
-        std.f32.from_bits(a[3]),
-    ])
+    e5_f32x4_from_bits((sign | fexp) | mant)
 }
 
 @inline(always)
@@ -519,51 +506,38 @@ pub fn native_e5bb8_wrap_angle(a: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_gpr_get4(gpr: [u32], r: u64) -> simd<f32, 4> {
-    let base = r * 4u64
-    std.simd.f32x4.from_array([
-        std.f32.from_bits(gpr[base]),
-        std.f32.from_bits(gpr[base + 1u64]),
-        std.f32.from_bits(gpr[base + 2u64]),
-        std.f32.from_bits(gpr[base + 3u64]),
-    ])
+    e5_f32x4_from_bits(std.simd.u32x4.load_slice(gpr, r * 4u64))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_gpr_set_pref(mut gpr: [u32], r: u64, v: u32) {
-    let base = r * 4u64
-    gpr[base] = v
-    gpr[base + 1u64] = 0u32
-    gpr[base + 2u64] = 0u32
-    gpr[base + 3u64] = 0u32
+    let lanes = std.simd.u32x4.from_array([v, 0u32, 0u32, 0u32])
+    std.simd.u32x4.store_slice(lanes, mut gpr, r * 4u64)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_gpr_set4(mut gpr: [u32], r: u64, v: simd<f32, 4>) {
-    let base = r * 4u64
-    let a = std.simd.f32x4.to_array(v)
-    gpr[base] = std.f32.to_bits(a[0])
-    gpr[base + 1u64] = std.f32.to_bits(a[1])
-    gpr[base + 2u64] = std.f32.to_bits(a[2])
-    gpr[base + 3u64] = std.f32.to_bits(a[3])
+    std.simd.u32x4.store_slice(e5_f32x4_to_bits(v), mut gpr, r * 4u64)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_gpr_set_splat(mut gpr: [u32], r: u64, v: f32) {
     e5_gpr_set4(mut gpr, r, std.simd.f32x4.splat(v))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_gpr_set_zero(mut gpr: [u32], r: u64) {
-    let base = r * 4u64
-    gpr[base] = 0u32
-    gpr[base + 1u64] = 0u32
-    gpr[base + 2u64] = 0u32
-    gpr[base + 3u64] = 0u32
+    std.simd.u32x4.store_slice(std.simd.u32x4.splat(0u32), mut gpr, r * 4u64)
 }
 
 // ----------------------------------------------------------------------------

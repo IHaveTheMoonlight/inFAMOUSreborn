@@ -109,8 +109,8 @@ pub fn native_ppu_003d6130_emit(
         let selector = std.bytes.load_u16_be(vm, entry_off)
         let payload = std.bytes.load_u16_be(vm, entry_off + 2u64)
         let out_off = cursor.to_u64()
-        std.bytes.store_u32_be_slice(mut vm, out_off, emit_word0_for_selector(selector))
-        std.bytes.store_u32_be_slice(mut vm, out_off + 4u64, payload.to_u32())
+        let word0 = emit_word0_for_selector(selector).to_u64()
+        std.bytes.store_u64_be_slice(mut vm, out_off, (word0 << 32u64) | payload.to_u64())
         cursor = cursor + 8u32
         j += 1u64
     }
@@ -121,8 +121,8 @@ pub fn native_ppu_003d6130_emit(
         let bit = std.u32.trailing_zeros(remaining)
         remaining = remaining & (remaining - 1u32)
         let out_off = cursor.to_u64()
-        std.bytes.store_u32_be_slice(mut vm, out_off, emit_word0_for_mask_bit(bit))
-        std.bytes.store_u32_be_slice(mut vm, out_off + 4u64, 2u32)
+        let word0 = emit_word0_for_mask_bit(bit).to_u64()
+        std.bytes.store_u64_be_slice(mut vm, out_off, (word0 << 32u64) | 2u64)
         cursor = cursor + 8u32
     }
 

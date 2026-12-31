@@ -203,7 +203,7 @@ priv fn bsp_record_count(out_ptr: u32, out_base: u32, inv7: i32) -> i32 {
 //    at (*(r4+0x14)+0x70, +0x80). Writes 4 rows to r3+0x00..0x30.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_003559D0_quat_to_xform(
     q: ps3_core.U128,
@@ -742,6 +742,25 @@ pub fn native_ppu_002CF5C8_pack_descriptors(
 @budget(max_heap_allocs: 0)
 pub fn ppu_native_00287058_stamp_indices(mut vm: ps3_vm.GuestVm, ptrs_ea: u32, count: i32) {
     if count <= 0i32 { return }
+    let n = count.to_u64()
+    // Fast path: the whole BE pointer table lives in one 64 KiB VM chunk, so
+    // each pointer load avoids a second page_dir lookup.
+    let ci = (ptrs_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+    let off = (ptrs_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    if off + n * 4u64 <= ps3_vm.VM_CHUNK_SIZE {
+        let slot = vm.page_dir[ci]
+        if slot >= 0i32 {
+            let i: u64 = 0u64
+            while i < n {
+                let item_ea = std.bytes.load_u32_be(
+                    vm.chunks[slot.to_u64()].view_of(), off + i * 4u64,
+                )
+                vm.write_u32(item_ea + 4u32, i.to_u32())
+                i += 1u64
+            }
+            return
+        }
+    }
     let cur = ptrs_ea
     for i in 0i32..count {
         let item_ea = vm.read_u32(cur)
@@ -774,7 +793,23 @@ pub fn ppu_native_00287058_find_unvisited(
                 let zero16 = std.simd.u8x16.splat(0u8)
                 while i < count {
                     let pos = off + (i - start_idx).to_u64()
-                    if i + 32i32 <= count {
+                    if i + 64i32 <= count {
+                        let m0 = std.simd.boolx32.bitmask(
+                            std.simd.u8x32.load(done_view, pos) == zero32,
+                        )
+                        let m1 = std.simd.boolx32.bitmask(
+                            std.simd.u8x32.load(done_view, pos + 32u64) == zero32,
+                        )
+                        if (m0 | m1) == 0u32 {
+                            i += 64i32
+                            continue
+                        }
+                        if m0 != 0u32 {
+                            i += std.u32.trailing_zeros(m0).to_i32()
+                        } else {
+                            i += 32i32 + std.u32.trailing_zeros(m1).to_i32()
+                        }
+                    } else if i + 32i32 <= count {
                         let v = std.simd.u8x32.load(done_view, pos)
                         let mask = std.simd.boolx32.bitmask(v == zero32)
                         if mask == 0u32 {
@@ -828,6 +863,7 @@ pub fn ppu_native_00287058_find_unvisited(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0041d028_min7(
     c0: u32,
     c1: u32,
@@ -842,7 +878,7 @@ priv fn ppu0041d028_min7(
     std.simd.u32x4.reduce_min(std.simd.u32x4.min(lo, hi))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_0041D028_lanes_done(
@@ -910,7 +946,7 @@ pub fn ppu_native_0041D028(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
 //    and writing len once instead of per-iteration.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_004BCB70_fill_u32(
@@ -949,6 +985,13 @@ pub fn native_ppu_004BCB70_fill_u32(
                 let cm = vm.chunks[s0.to_u64()].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
                 let i = off_d
                 let end = off_d + nbytes
+                while i + 128u64 <= end {
+                    std.simd.u32x8.store(pat8, mut cm, i)
+                    std.simd.u32x8.store(pat8, mut cm, i + 32u64)
+                    std.simd.u32x8.store(pat8, mut cm, i + 64u64)
+                    std.simd.u32x8.store(pat8, mut cm, i + 96u64)
+                    i += 128u64
+                }
                 while i + 64u64 <= end {
                     std.simd.u32x8.store(pat8, mut cm, i)
                     std.simd.u32x8.store(pat8, mut cm, i + 32u64)
@@ -970,6 +1013,13 @@ pub fn native_ppu_004BCB70_fill_u32(
             } else {
                 let dst = vm.chunks[sd.to_u64()].items.slice_mut(off_d, off_d + nbytes)
                 let i: u64 = 0u64
+                while i + 128u64 <= nbytes {
+                    std.simd.u32x8.store(pat8, mut dst, i)
+                    std.simd.u32x8.store(pat8, mut dst, i + 32u64)
+                    std.simd.u32x8.store(pat8, mut dst, i + 64u64)
+                    std.simd.u32x8.store(pat8, mut dst, i + 96u64)
+                    i += 128u64
+                }
                 while i + 64u64 <= nbytes {
                     std.simd.u32x8.store(pat8, mut dst, i)
                     std.simd.u32x8.store(pat8, mut dst, i + 32u64)
@@ -1159,6 +1209,7 @@ pub fn ppu_native_00337030(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
 //     r5 = mat_ptr (4 rows @ +0x00..+0x30), r2 = TOC
 // ----------------------------------------------------------------------------
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_00385700_transform(
     a_min: simd<f32, 4>,

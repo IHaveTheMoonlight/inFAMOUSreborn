@@ -30,7 +30,7 @@ namespace infamous_recompiled
 // Returns job_count on success, or -1 if an input range or job pointer is out
 // of bounds (the caller must ensure non-overlapping regions).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_stamp_and_zero_done(
@@ -60,10 +60,17 @@ pub fn native_spurs_stamp_and_zero_done(
         i += 1u64
     }
 
-    // Zero the completion array with 64-byte (2x u8x32) unrolled stores.
+    // Zero the completion array with 128/64-byte unrolled u8x32 stores.
     let zero32 = std.simd.u8x32.splat(0u8)
     let zero16 = std.simd.u8x16.splat(0u8)
     let off = done_off
+    while off + 128u64 <= done_end {
+        std.simd.u8x32.store(zero32, mut vm, off)
+        std.simd.u8x32.store(zero32, mut vm, off + 32u64)
+        std.simd.u8x32.store(zero32, mut vm, off + 64u64)
+        std.simd.u8x32.store(zero32, mut vm, off + 96u64)
+        off += 128u64
+    }
     while off + 64u64 <= done_end {
         std.simd.u8x32.store(zero32, mut vm, off)
         std.simd.u8x32.store(zero32, mut vm, off + 32u64)
@@ -95,7 +102,7 @@ pub fn native_spurs_stamp_and_zero_done(
 // If every entry in the window is done (or the window is empty), returns
 // `((job_count as u64) << 32) | (job_count as u64)`.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_scan_done_window(
@@ -119,6 +126,21 @@ pub fn native_spurs_scan_done_window(
     let found: bool = false
 
     let i = mut_i
+    while i + 64u64 <= n {
+        let pos = done_off + i
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos) == zero32).to_u64()
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos + 32u64) == zero32).to_u64()
+        let mask64 = m0 | (m1 << 32u64)
+        if mask64 != 0u64 {
+            if !found {
+                first = i + std.u64.trailing_zeros(mask64)
+                found = true
+            }
+            let highest = 63u64 - std.u64.leading_zeros(mask64)
+            end = i + highest + 1u64
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load(vm, done_off + i)
         let mask = std.simd.boolx32.bitmask(v == zero32)
@@ -240,6 +262,13 @@ pub fn native_spurs_topo_pack_chain(
         si += 1u64
     }
     let ci: u64 = 0u64
+    while ci + 64u64 <= words {
+        let v0 = std.simd.u8x32.load(vm, slot_off + ci)
+        let v1 = std.simd.u8x32.load(vm, slot_off + ci + 32u64)
+        std.simd.u8x32.store(v0, mut vm, ptrs_off + ci)
+        std.simd.u8x32.store(v1, mut vm, ptrs_off + ci + 32u64)
+        ci += 64u64
+    }
     while ci + 32u64 <= words {
         let v = std.simd.u8x32.load(vm, slot_off + ci)
         std.simd.u8x32.store(v, mut vm, ptrs_off + ci)
@@ -316,6 +345,13 @@ pub fn native_spurs_topo_pack_chain(
 
     // Publish the packed pointer order into ptrs_ea as well (raw byte copy).
     let j: u64 = 0u64
+    while j + 64u64 <= words {
+        let v0 = std.simd.u8x32.load(vm, slot_off + j)
+        let v1 = std.simd.u8x32.load(vm, slot_off + j + 32u64)
+        std.simd.u8x32.store(v0, mut vm, ptrs_off + j)
+        std.simd.u8x32.store(v1, mut vm, ptrs_off + j + 32u64)
+        j += 64u64
+    }
     while j + 32u64 <= words {
         let v = std.simd.u8x32.load(vm, slot_off + j)
         std.simd.u8x32.store(v, mut vm, ptrs_off + j)
@@ -350,7 +386,7 @@ pub fn native_spurs_topo_pack_chain(
 // `end_idx` if no ready entry was found in the window.  On invalid bounds the
 // range is treated as having nothing ready (r28 unchanged, low = end_idx).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spurs_find_next_ready(
@@ -381,24 +417,48 @@ pub fn native_spurs_find_next_ready(
     let idx = start_idx
 
     while idx < end_idx {
-        // SIMD fast-skip nonzero done[] bytes while a full 64/32/16-byte block fits.
+        // SIMD fast-skip nonzero done[] bytes while a full 128/64/32/16-byte block fits.
         let found_zero = false
-        while end_idx - idx >= 64i32 {
+        while end_idx - idx >= 128i32 {
             let pos = done_off + idx.to_u64()
-            let v0 = std.simd.u8x32.load(vm, pos)
-            let v1 = std.simd.u8x32.load(vm, pos + 32u64)
-            let m0 = std.simd.boolx32.bitmask(v0 == zero32)
-            let m1 = std.simd.boolx32.bitmask(v1 == zero32)
-            if (m0 | m1) == 0u32 {
-                idx += 64i32
+            let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos) == zero32)
+            let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos + 32u64) == zero32)
+            let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos + 64u64) == zero32)
+            let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos + 96u64) == zero32)
+            if (m0 | m1 | m2 | m3) == 0u32 {
+                idx += 128i32
             } else {
                 if m0 != 0u32 {
                     idx += std.u32.trailing_zeros(m0).to_i32()
-                } else {
+                } else if m1 != 0u32 {
                     idx += 32i32 + std.u32.trailing_zeros(m1).to_i32()
+                } else if m2 != 0u32 {
+                    idx += 64i32 + std.u32.trailing_zeros(m2).to_i32()
+                } else {
+                    idx += 96i32 + std.u32.trailing_zeros(m3).to_i32()
                 }
                 found_zero = true
                 break
+            }
+        }
+        if !found_zero {
+            while end_idx - idx >= 64i32 {
+                let pos = done_off + idx.to_u64()
+                let v0 = std.simd.u8x32.load(vm, pos)
+                let v1 = std.simd.u8x32.load(vm, pos + 32u64)
+                let m0 = std.simd.boolx32.bitmask(v0 == zero32)
+                let m1 = std.simd.boolx32.bitmask(v1 == zero32)
+                if (m0 | m1) == 0u32 {
+                    idx += 64i32
+                } else {
+                    if m0 != 0u32 {
+                        idx += std.u32.trailing_zeros(m0).to_i32()
+                    } else {
+                        idx += 32i32 + std.u32.trailing_zeros(m1).to_i32()
+                    }
+                    found_zero = true
+                    break
+                }
             }
         }
         if !found_zero {

@@ -247,6 +247,35 @@ pub fn native_jobmod_69f0_f16_to_f32_batch_simd(
     count: u64,
 ) {
     let i: u64 = 0u64
+    // 16-wide load (one u16x16 vector) feeding two u32x8/f32x8 conversions.
+    while i + 16u64 <= count {
+        let ha = std.simd.u16x16.to_array(std.simd.u16x16.load_slice(src_h, i))
+        let hv0 = std.simd.u32x8.from_array([
+            ha[0].to_u32(), ha[1].to_u32(), ha[2].to_u32(), ha[3].to_u32(),
+            ha[4].to_u32(), ha[5].to_u32(), ha[6].to_u32(), ha[7].to_u32(),
+        ])
+        let hv1 = std.simd.u32x8.from_array([
+            ha[8].to_u32(), ha[9].to_u32(), ha[10].to_u32(), ha[11].to_u32(),
+            ha[12].to_u32(), ha[13].to_u32(), ha[14].to_u32(), ha[15].to_u32(),
+        ])
+        let fv0 = std.simd.u32x8.to_array(native_jobmod_69f0_f16_to_f32_bits_x8(hv0))
+        let fv1 = std.simd.u32x8.to_array(native_jobmod_69f0_f16_to_f32_bits_x8(hv1))
+        let out0 = std.simd.f32x8.from_array([
+            std.f32.from_bits(fv0[0]), std.f32.from_bits(fv0[1]),
+            std.f32.from_bits(fv0[2]), std.f32.from_bits(fv0[3]),
+            std.f32.from_bits(fv0[4]), std.f32.from_bits(fv0[5]),
+            std.f32.from_bits(fv0[6]), std.f32.from_bits(fv0[7]),
+        ])
+        let out1 = std.simd.f32x8.from_array([
+            std.f32.from_bits(fv1[0]), std.f32.from_bits(fv1[1]),
+            std.f32.from_bits(fv1[2]), std.f32.from_bits(fv1[3]),
+            std.f32.from_bits(fv1[4]), std.f32.from_bits(fv1[5]),
+            std.f32.from_bits(fv1[6]), std.f32.from_bits(fv1[7]),
+        ])
+        std.simd.f32x8.store_slice(out0, mut dst_f32, i)
+        std.simd.f32x8.store_slice(out1, mut dst_f32, i + 8u64)
+        i += 16u64
+    }
     while i + 8u64 <= count {
         let hv = std.simd.u32x8.from_array([
             src_h[i].to_u32(),

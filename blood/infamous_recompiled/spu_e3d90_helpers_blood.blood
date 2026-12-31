@@ -36,6 +36,18 @@ const E3H_REG3_BASE: u64 = 12u64         // r3 lanes: gpr[12..15]
 const E3H_REG4_BASE: u64 = 16u64         // r4 lanes: gpr[16..19]
 const E3H_REG5_BASE: u64 = 20u64         // r5 lanes: gpr[20..23]
 
+priv const E3H_BSWAP32_16: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
+priv const E3H_BSWAP32_32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 // ----------------------------------------------------------------------------
 // Portable SIMD / bit helpers
 // ----------------------------------------------------------------------------
@@ -94,16 +106,27 @@ priv fn e3h_splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
 // Big-endian f32x4 load at an already-masked byte offset.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_ld_f4_raw(ls: [u8], off: u64) -> simd<f32, 4> {
-    let bswap = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
+    let bswap = std.simd.u8x16.from_array(E3H_BSWAP32_16)
     let raw = std.simd.u8x16.load(ls, off)
     let sw = std.simd.u8x16.swizzle(raw, bswap)
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.u8x16.store(sw, mut tmp, 0u64)
     std.simd.f32x4.load(tmp, 0u64)
+}
+
+// Load two adjacent big-endian f32x4 quadwords with one 32-byte u8x32 load
+// and one byte-swap shuffle.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn e3h_ld_f4x2_raw(ls: [u8], off: u64) -> (simd<f32, 4>, simd<f32, 4>) {
+    let bswap32 = std.simd.u8x32.from_array(E3H_BSWAP32_32)
+    let sw = std.simd.u8x32.swizzle(std.simd.u8x32.load(ls, off), bswap32)
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(sw, mut tmp, 0u64)
+    (std.simd.f32x4.load(tmp, 0u64), std.simd.f32x4.load(tmp, 16u64))
 }
 
 // Big-endian f32x4 load at an arbitrary LS address, aligned down to 16 bytes
@@ -117,11 +140,9 @@ priv fn e3h_ld_f4(ls: [u8], addr: u32) -> simd<f32, 4> {
 // Big-endian f32x4 store at an already-masked byte offset.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_st_f4_raw(mut ls: [u8], off: u64, v: simd<f32, 4>) {
-    let bswap = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
+    let bswap = std.simd.u8x16.from_array(E3H_BSWAP32_16)
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.f32x4.store(v, mut tmp, 0u64)
     let raw = std.simd.u8x16.load(tmp, 0u64)
@@ -145,14 +166,6 @@ priv fn e3h_rd32_be(ls: [u8], addr: u32) -> u32 {
     std.bytes.load_u32_be(ls, (addr & E3H_LS_ALIGN4).to_u64())
 }
 
-// 32-bit packed logical shift-left: counts 32..63 produce zero, matching
-// _mm_sll_epi32 (Blood's wrapping shift would instead mask the count mod 32).
-@inline(always)
-@overflow(wrap)
-priv fn e3h_shl32(v: u32, sh: u32) -> u32 {
-    if sh >= 32u32 { 0u32 } else { v << sh }
-}
-
 // Read one u32 lane of a GPR (lane 0 is the low-addressed word).
 @inline(always)
 @overflow(wrap)
@@ -163,37 +176,25 @@ priv fn e3h_gpr_u32(gpr: [u32], reg: u64) -> u32 {
 // Load the full 4-lane vector value of GPR `reg` as f32x4 bit-for-bit.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_gpr_f32x4(gpr: [u32], reg: u64) -> simd<f32, 4> {
-    let base = reg * 4u64
-    std.simd.f32x4.from_array([
-        std.f32.from_bits(gpr[base]),
-        std.f32.from_bits(gpr[base + 1u64]),
-        std.f32.from_bits(gpr[base + 2u64]),
-        std.f32.from_bits(gpr[base + 3u64]),
-    ])
+    e3h_u32x4_to_f32x4(std.simd.u32x4.load_slice(gpr, reg * 4u64))
 }
 
 // Store a 4-lane vector result into GPR `reg` bit-for-bit.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_set_gpr_f32x4(mut gpr: [u32], reg: u64, v: simd<f32, 4>) {
-    let lanes = std.simd.f32x4.to_array(v)
-    let base = reg * 4u64
-    gpr[base] = std.f32.to_bits(lanes[0])
-    gpr[base + 1u64] = std.f32.to_bits(lanes[1])
-    gpr[base + 2u64] = std.f32.to_bits(lanes[2])
-    gpr[base + 3u64] = std.f32.to_bits(lanes[3])
+    std.simd.u32x4.store_slice(e3h_f32x4_to_u32x4(v), mut gpr, reg * 4u64)
 }
 
 // Set all four lanes of GPR `reg` to the same u32 bit pattern (spu_il).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_set_gpr_splat(mut gpr: [u32], reg: u64, value: u32) {
-    let base = reg * 4u64
-    gpr[base] = value
-    gpr[base + 1u64] = value
-    gpr[base + 2u64] = value
-    gpr[base + 3u64] = value
+    std.simd.u32x4.store_slice(std.simd.u32x4.splat(value), mut gpr, reg * 4u64)
 }
 
 @inline(always)
@@ -204,12 +205,7 @@ priv fn e3h_st_f4x2_raw(
     lo: simd<f32, 4>,
     hi: simd<f32, 4>,
 ) {
-    let bswap32 = std.simd.u8x32.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
+    let bswap32 = std.simd.u8x32.from_array(E3H_BSWAP32_32)
     let tmp: [u8; 32] = [0u8; 32]
     std.simd.f32x4.store(lo, mut tmp, 0u64)
     std.simd.f32x4.store(hi, mut tmp, 16u64)
@@ -307,19 +303,29 @@ pub fn native_e3d90_7ae0(mut ls: [u8], mut gpr: [u32]) {
     }
 
     // Shift the signed centers and unsigned extents as 32-bit patterns, then
-    // convert as signed i32 (matching _mm_sll_epi32 + _mm_cvtepi32_ps).
-    let ic = std.simd.f32x4.from_array([
-        e3h_shl32(cx.to_u32(), sh_c).to_i32().to_f32(),
-        e3h_shl32(cy.to_u32(), sh_c).to_i32().to_f32(),
-        e3h_shl32(cz.to_u32(), sh_c).to_i32().to_f32(),
-        e3h_shl32(cz.to_u32(), sh_c).to_i32().to_f32(),
+    // convert as signed i32 lanes (matching _mm_sll_epi32 + _mm_cvtepi32_ps).
+    let c_bits = std.simd.u32x4.from_array([
+        cx.to_u32(), cy.to_u32(), cz.to_u32(), cz.to_u32(),
     ])
-    let ie = std.simd.f32x4.from_array([
-        e3h_shl32(ex, sh_e).to_i32().to_f32(),
-        e3h_shl32(ey, sh_e).to_i32().to_f32(),
-        e3h_shl32(ez, sh_e).to_i32().to_f32(),
-        e3h_shl32(ez, sh_e).to_i32().to_f32(),
-    ])
+    let e_bits = std.simd.u32x4.from_array([ex, ey, ez, ez])
+    let shc_ok = sh_c < 32u32
+    let she_ok = sh_e < 32u32
+    let zero4 = std.simd.u32x4.splat(0u32)
+    let c_sh = std.simd.u32x4.select(
+        std.simd.boolx4.splat(shc_ok),
+        c_bits << std.simd.u32x4.splat(if shc_ok { sh_c } else { 0u32 }),
+        zero4,
+    )
+    let e_sh = std.simd.u32x4.select(
+        std.simd.boolx4.splat(she_ok),
+        e_bits << std.simd.u32x4.splat(if she_ok { sh_e } else { 0u32 }),
+        zero4,
+    )
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(c_sh, mut tmp, 0u64)
+    let ic = std.simd.i32x4.to_f32(std.simd.i32x4.load(tmp, 0u64))
+    std.simd.u32x4.store(e_sh, mut tmp, 0u64)
+    let ie = std.simd.i32x4.to_f32(std.simd.i32x4.load(tmp, 0u64))
 
     let min_v = std.simd.f32x4.sub(ic, ie)
     let max_v = std.simd.f32x4.add(ic, ie)
@@ -361,12 +367,15 @@ pub fn native_e3d90_7598(mut ls: [u8], mut gpr: [u32]) {
     let m3 = std.simd.f32x4.splat(0.0f32)
 
     if src_m <= E3H_LS_SIZE - 32u32 && mat_m <= E3H_LS_SIZE - 64u32 {
-        bmin_raw = e3h_xfq(e3h_ld_f4_raw(ls, src_m.to_u64()))
-        bmax_raw = e3h_xfq(e3h_ld_f4_raw(ls, (src_m + 0x10u32).to_u64()))
-        m0 = e3h_xfq(e3h_ld_f4_raw(ls, mat_m.to_u64()))
-        m1 = e3h_xfq(e3h_ld_f4_raw(ls, (mat_m + 0x10u32).to_u64()))
-        m2 = e3h_xfq(e3h_ld_f4_raw(ls, (mat_m + 0x20u32).to_u64()))
-        m3 = e3h_xfq(e3h_ld_f4_raw(ls, (mat_m + 0x30u32).to_u64()))
+        let (bmin_r, bmax_r) = e3h_ld_f4x2_raw(ls, src_m.to_u64())
+        let (m0_r, m1_r) = e3h_ld_f4x2_raw(ls, mat_m.to_u64())
+        let (m2_r, m3_r) = e3h_ld_f4x2_raw(ls, (mat_m + 0x20u32).to_u64())
+        bmin_raw = e3h_xfq(bmin_r)
+        bmax_raw = e3h_xfq(bmax_r)
+        m0 = e3h_xfq(m0_r)
+        m1 = e3h_xfq(m1_r)
+        m2 = e3h_xfq(m2_r)
+        m3 = e3h_xfq(m3_r)
     } else {
         bmin_raw = e3h_xfq(e3h_ld_f4(ls, src_m))
         bmax_raw = e3h_xfq(e3h_ld_f4(ls, src_m + 0x10u32))
@@ -433,10 +442,12 @@ pub fn native_e3d90_4030(mut ls: [u8], mut gpr: [u32]) {
     let m3 = std.simd.f32x4.splat(0.0f32)
 
     if mat_m <= E3H_LS_SIZE - 64u32 {
-        m0 = e3h_xfq(e3h_ld_f4_raw(ls, mat_m.to_u64()))
-        m1 = e3h_xfq(e3h_ld_f4_raw(ls, (mat_m + 0x10u32).to_u64()))
-        m2 = e3h_xfq(e3h_ld_f4_raw(ls, (mat_m + 0x20u32).to_u64()))
-        m3 = e3h_xfq(e3h_ld_f4_raw(ls, (mat_m + 0x30u32).to_u64()))
+        let (m0_r, m1_r) = e3h_ld_f4x2_raw(ls, mat_m.to_u64())
+        let (m2_r, m3_r) = e3h_ld_f4x2_raw(ls, (mat_m + 0x20u32).to_u64())
+        m0 = e3h_xfq(m0_r)
+        m1 = e3h_xfq(m1_r)
+        m2 = e3h_xfq(m2_r)
+        m3 = e3h_xfq(m3_r)
     } else {
         m0 = e3h_xfq(e3h_ld_f4(ls, mat_m))
         m1 = e3h_xfq(e3h_ld_f4(ls, mat_m + 0x10u32))

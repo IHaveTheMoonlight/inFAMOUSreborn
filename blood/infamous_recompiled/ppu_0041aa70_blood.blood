@@ -116,7 +116,7 @@ priv fn packet_copy_bytes(mut vm: [u8], dst_off: u64, src_off: u64, count: u64) 
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_0041aa70_copy_packet(

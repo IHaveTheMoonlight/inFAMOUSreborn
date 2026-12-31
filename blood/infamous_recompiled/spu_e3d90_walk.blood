@@ -109,6 +109,15 @@ priv fn xfq_bits(u: u32) -> u32 {
 // Branchless u32x4 SIMD: exponent all-ones lanes are replaced by sign|FLT_MAX.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn f32x4_bits(v: simd<f32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn xfq_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.f32x4.store(v, mut tmp, 0u64)
@@ -252,33 +261,25 @@ priv fn shl_u32_bits(v: u32, sh: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mat_is_finite(
     m3: simd<f32, 4>,
     am0: simd<f32, 4>,
     am1: simd<f32, 4>,
     am2: simd<f32, 4>,
 ) -> bool {
-    let a0 = std.simd.f32x4.to_array(am0)
-    let a1 = std.simd.f32x4.to_array(am1)
-    let a2 = std.simd.f32x4.to_array(am2)
-    let a3 = std.simd.f32x4.to_array(std.simd.f32x4.abs(m3))
-    for i in 0u64..3u64 {
-        let b0 = std.f32.to_bits(a0[i])
-        let b1 = std.f32.to_bits(a1[i])
-        let b2 = std.f32.to_bits(a2[i])
-        let b3 = std.f32.to_bits(a3[i])
-        let m01 = if b0 > b1 { b0 } else { b1 }
-        let m23 = if b2 > b3 { b2 } else { b3 }
-        let mhi = if m01 > m23 { m01 } else { m23 }
-        if mhi > 0x6BFFFFFFu32 {
-            return false
-        }
-    }
-    true
+    let b0 = f32x4_bits(am0)
+    let b1 = f32x4_bits(am1)
+    let b2 = f32x4_bits(am2)
+    let b3 = f32x4_bits(std.simd.f32x4.abs(m3))
+    let m01 = std.simd.u32x4.max(b0, b1)
+    let m23 = std.simd.u32x4.max(b2, b3)
+    std.simd.u32x4.reduce_max(std.simd.u32x4.max(m01, m23)) <= 0x6BFFFFFFu32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn unpack_xform_qaabb(
     cmd: [u8],
     src: u64,
@@ -384,6 +385,7 @@ priv fn unpack_xform_qaabb(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ld_i16x3_x4(cmd: [u8], cur: u64) -> simd<f32, 4>
     requires cur <= cmd.len() && cmd.len() - cur >= 8u64
 {
@@ -395,6 +397,7 @@ priv fn ld_i16x3_x4(cmd: [u8], cur: u64) -> simd<f32, 4>
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ld_f3_xfq(cmd: [u8], cur: u64) -> simd<f32, 4>
     requires cur <= cmd.len() && cmd.len() - cur >= 20u64
 {
@@ -411,6 +414,7 @@ priv fn ld_f3_xfq(cmd: [u8], cur: u64) -> simd<f32, 4>
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lod_pass(
     ls: [u8],
     r87_72: u32,

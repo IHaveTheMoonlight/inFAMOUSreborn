@@ -62,6 +62,18 @@ priv const EDF40K_LS_SIZE: u64 = 0x40000u64
 priv const EDF40K_LS_ALIGN16: u32 = 0x3FFF0u32
 priv const EDF40K_GPR_WORDS: u64 = 512u64
 
+priv const EDF40K_BSWAP32_16: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
+priv const EDF40K_BSWAP32_32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 @inline(always)
 @overflow(wrap)
 priv fn edf40k_state_ok(ls: [u8], gpr: [u32]) -> bool {
@@ -74,10 +86,7 @@ priv fn edf40k_state_ok(ls: [u8], gpr: [u32]) -> bool {
 @overflow(wrap)
 priv fn edf40k_ld128(ls: [u8], addr: u32) -> simd<u32, 4> {
     let base = (addr & EDF40K_LS_ALIGN16).to_u64()
-    let bswap = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
+    let bswap = std.simd.u8x16.from_array(EDF40K_BSWAP32_16)
     let raw = std.simd.u8x16.load(ls, base)
     let sw = std.simd.u8x16.swizzle(raw, bswap)
     let tmp: [u8; 16] = [0u8; 16]
@@ -91,15 +100,40 @@ priv fn edf40k_ld128(ls: [u8], addr: u32) -> simd<u32, 4> {
 @overflow(wrap)
 priv fn edf40k_st128(mut ls: [u8], addr: u32, v: simd<u32, 4>) {
     let base = (addr & EDF40K_LS_ALIGN16).to_u64()
-    let bswap = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
+    let bswap = std.simd.u8x16.from_array(EDF40K_BSWAP32_16)
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.u32x4.store(v, mut tmp, 0u64)
     let raw = std.simd.u8x16.load(tmp, 0u64)
     let sw = std.simd.u8x16.swizzle(raw, bswap)
     std.simd.u8x16.store(sw, mut ls, base)
+}
+
+// Store two 16-byte BE quadwords with one 32-byte u8x32 swizzle when both
+// aligned destinations are contiguous and in bounds, else two 16-byte stores.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn edf40k_st128_pair(
+    mut ls: [u8],
+    addr0: u32,
+    v0: simd<u32, 4>,
+    addr1: u32,
+    v1: simd<u32, 4>,
+) {
+    let b0 = (addr0 & EDF40K_LS_ALIGN16).to_u64()
+    let b1 = (addr1 & EDF40K_LS_ALIGN16).to_u64()
+    if b1 == b0 + 16u64 && b0 <= EDF40K_LS_SIZE - 32u64 {
+        let bswap32 = std.simd.u8x32.from_array(EDF40K_BSWAP32_32)
+        let tmp: [u8; 32] = [0u8; 32]
+        std.simd.u32x4.store(v0, mut tmp, 0u64)
+        std.simd.u32x4.store(v1, mut tmp, 16u64)
+        let raw = std.simd.u8x32.load(tmp, 0u64)
+        let sw = std.simd.u8x32.swizzle(raw, bswap32)
+        std.simd.u8x32.store(sw, mut ls, b0)
+    } else {
+        edf40k_st128(mut ls, addr0, v0)
+        edf40k_st128(mut ls, addr1, v1)
+    }
 }
 
 @inline(always)
@@ -264,11 +298,17 @@ priv fn edf40k_9450_save_stack(
     r82_in: simd<u32, 4>,
     r83_in: simd<u32, 4>,
 ) {
-    edf40k_st128(mut ls, base.wrapping_add(0x3FFD0u32), r82_in) // r1 - 0x30
+    edf40k_st128_pair(
+        mut ls,
+        base.wrapping_add(0x3FFE0u32), r81_in, // r1 - 0x20
+        base.wrapping_add(0x3FFF0u32), r80_in, // r1 - 0x10
+    )
+    edf40k_st128_pair(
+        mut ls,
+        base.wrapping_add(0x3FFC0u32), r83_in, // r1 - 0x40
+        base.wrapping_add(0x3FFD0u32), r82_in, // r1 - 0x30
+    )
     edf40k_st128(mut ls, base.wrapping_add(0x00010u32), r0_in) // r1 + 0x10
-    edf40k_st128(mut ls, base.wrapping_add(0x3FFF0u32), r80_in) // r1 - 0x10
-    edf40k_st128(mut ls, base.wrapping_add(0x3FFE0u32), r81_in) // r1 - 0x20
-    edf40k_st128(mut ls, base.wrapping_add(0x3FFC0u32), r83_in) // r1 - 0x40
     edf40k_st128(mut ls, base.wrapping_add(0x3FFA0u32), r1_in) // r1 - 0x60
 }
 
@@ -429,10 +469,13 @@ pub fn native_edf40_5de8(mut ls: [u8], mut gpr: [u32]) -> i32 {
     let r5 = edf40k_gpr_lane0(gpr, 5u64)
     let r6 = edf40k_gpr_lane0(gpr, 6u64)
 
-    // Stack saves 1-3 (before the data reads).
+    // Stack saves 1-3 (before the data reads), pairing the adjacent slots.
     edf40k_st128(mut ls, r1.wrapping_sub(0x50u32), r84_in)
-    edf40k_st128(mut ls, r1.wrapping_sub(0x70u32), r86_in)
-    edf40k_st128(mut ls, r1.wrapping_sub(0x80u32), r87_in)
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x80u32), r87_in,
+        r1.wrapping_sub(0x70u32), r86_in,
+    )
 
     // Data reads (exact lifted order).
     let r22 = edf40k_ld128(ls, r5.wrapping_add(0x30u32))
@@ -441,11 +484,17 @@ pub fn native_edf40_5de8(mut ls: [u8], mut gpr: [u32]) -> i32 {
     let r21 = edf40k_ld128(ls, r5.wrapping_add(0x40u32))
     let r14 = edf40k_ld128(ls, r3.wrapping_add(21688u32))
 
-    // Stack saves 4-10.
-    edf40k_st128(mut ls, r1.wrapping_sub(0x10u32), r80_in)
-    edf40k_st128(mut ls, r1.wrapping_sub(0x20u32), r81_in)
-    edf40k_st128(mut ls, r1.wrapping_sub(0x30u32), r82_in)
-    edf40k_st128(mut ls, r1.wrapping_sub(0x40u32), r83_in)
+    // Stack saves 4-10, pairing the adjacent slots.
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x20u32), r81_in,
+        r1.wrapping_sub(0x10u32), r80_in,
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x40u32), r83_in,
+        r1.wrapping_sub(0x30u32), r82_in,
+    )
     edf40k_st128(mut ls, r1.wrapping_sub(0x60u32), r85_in)
     edf40k_st128(mut ls, r1.wrapping_add(0x10u32), r0_in)
     edf40k_st128(mut ls, r1.wrapping_sub(0xA0u32), r1_in)
@@ -574,38 +623,84 @@ pub fn native_edf40_63d8(mut ls: [u8], mut gpr: [u32]) -> i32 {
         std.simd.u32x4.splat(0u32),
     )
 
-    // Remaining 32 stack saves (all after the r3-based reads).
-    edf40k_st128(mut ls, r1.wrapping_sub(0x40u32), edf40k_gpr_load(gpr, 83u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0xF0u32), edf40k_gpr_load(gpr, 94u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x160u32), edf40k_gpr_load(gpr, 101u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x170u32), edf40k_gpr_load(gpr, 102u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x180u32), edf40k_gpr_load(gpr, 103u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x190u32), edf40k_gpr_load(gpr, 104u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x1A0u32), edf40k_gpr_load(gpr, 105u64))
+    // Remaining 32 stack saves (all after the r3-based reads), paired into
+    // contiguous 32-byte BE stores for the adjacent stack slots.
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x1F0u32), edf40k_gpr_load(gpr, 110u64),
+        r1.wrapping_sub(0x1E0u32), edf40k_gpr_load(gpr, 109u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x1D0u32), edf40k_gpr_load(gpr, 108u64),
+        r1.wrapping_sub(0x1C0u32), edf40k_gpr_load(gpr, 107u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x1B0u32), edf40k_gpr_load(gpr, 106u64),
+        r1.wrapping_sub(0x1A0u32), edf40k_gpr_load(gpr, 105u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x190u32), edf40k_gpr_load(gpr, 104u64),
+        r1.wrapping_sub(0x180u32), edf40k_gpr_load(gpr, 103u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x170u32), edf40k_gpr_load(gpr, 102u64),
+        r1.wrapping_sub(0x160u32), edf40k_gpr_load(gpr, 101u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x150u32), edf40k_gpr_load(gpr, 100u64),
+        r1.wrapping_sub(0x140u32), edf40k_gpr_load(gpr, 99u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x130u32), edf40k_gpr_load(gpr, 98u64),
+        r1.wrapping_sub(0x120u32), edf40k_gpr_load(gpr, 97u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x110u32), edf40k_gpr_load(gpr, 96u64),
+        r1.wrapping_sub(0x100u32), edf40k_gpr_load(gpr, 95u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0xF0u32), edf40k_gpr_load(gpr, 94u64),
+        r1.wrapping_sub(0xE0u32), edf40k_gpr_load(gpr, 93u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0xD0u32), edf40k_gpr_load(gpr, 92u64),
+        r1.wrapping_sub(0xC0u32), edf40k_gpr_load(gpr, 91u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0xB0u32), edf40k_gpr_load(gpr, 90u64),
+        r1.wrapping_sub(0xA0u32), edf40k_gpr_load(gpr, 89u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x90u32), edf40k_gpr_load(gpr, 88u64),
+        r1.wrapping_sub(0x80u32), edf40k_gpr_load(gpr, 87u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x70u32), edf40k_gpr_load(gpr, 86u64),
+        r1.wrapping_sub(0x60u32), edf40k_gpr_load(gpr, 85u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x50u32), edf40k_gpr_load(gpr, 84u64),
+        r1.wrapping_sub(0x40u32), edf40k_gpr_load(gpr, 83u64),
+    )
+    edf40k_st128_pair(
+        mut ls,
+        r1.wrapping_sub(0x20u32), edf40k_gpr_load(gpr, 81u64),
+        r1.wrapping_sub(0x10u32), edf40k_gpr_load(gpr, 80u64),
+    )
     edf40k_st128(mut ls, r1.wrapping_add(0x10u32), edf40k_gpr_load(gpr, 0u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x10u32), edf40k_gpr_load(gpr, 80u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x20u32), edf40k_gpr_load(gpr, 81u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x50u32), edf40k_gpr_load(gpr, 84u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x60u32), edf40k_gpr_load(gpr, 85u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x70u32), edf40k_gpr_load(gpr, 86u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x80u32), edf40k_gpr_load(gpr, 87u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x90u32), edf40k_gpr_load(gpr, 88u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0xA0u32), edf40k_gpr_load(gpr, 89u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0xB0u32), edf40k_gpr_load(gpr, 90u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0xC0u32), edf40k_gpr_load(gpr, 91u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0xD0u32), edf40k_gpr_load(gpr, 92u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0xE0u32), edf40k_gpr_load(gpr, 93u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x100u32), edf40k_gpr_load(gpr, 95u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x110u32), edf40k_gpr_load(gpr, 96u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x120u32), edf40k_gpr_load(gpr, 97u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x130u32), edf40k_gpr_load(gpr, 98u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x140u32), edf40k_gpr_load(gpr, 99u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x150u32), edf40k_gpr_load(gpr, 100u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x1B0u32), edf40k_gpr_load(gpr, 106u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x1C0u32), edf40k_gpr_load(gpr, 107u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x1D0u32), edf40k_gpr_load(gpr, 108u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x1E0u32), edf40k_gpr_load(gpr, 109u64))
-    edf40k_st128(mut ls, r1.wrapping_sub(0x1F0u32), edf40k_gpr_load(gpr, 110u64))
     edf40k_st128(mut ls, r1.wrapping_sub(0x300u32), r1_in)
 
     let r1_new = std.simd.u32x4.wrapping_sub(r1_in, std.simd.u32x4.splat(768u32))

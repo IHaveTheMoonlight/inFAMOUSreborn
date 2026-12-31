@@ -263,7 +263,7 @@ pub fn pmwws_native_00002930(mut ctx: ps3_cpu_state.SpuContext) {
 // ----------------------------------------------------------------------------
 
 @budget(max_heap_allocs: 0)
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn native_pm_wwsjob_ls_fill64(mut ls: [u8], dst_addr: u32, byte_len: u32, val_hi: u32, val_lo: u32) {
     if byte_len == 0u32 { return }
@@ -288,6 +288,14 @@ pub fn native_pm_wwsjob_ls_fill64(mut ls: [u8], dst_addr: u32, byte_len: u32, va
     let cur = (dst_addr & ps3_cpu_state.SPU_LS_MASK).to_u64()
     let rem = byte_len.to_u64()
     let cap = ls.len()
+    while rem >= 128u64 && cur + 128u64 <= cap {
+        std.simd.u8x32.store(pat_v32, mut ls, cur)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 32u64)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 64u64)
+        std.simd.u8x32.store(pat_v32, mut ls, cur + 96u64)
+        cur += 128u64
+        rem -= 128u64
+    }
     while rem >= 64u64 && cur + 64u64 <= cap {
         std.simd.u8x32.store(pat_v32, mut ls, cur)
         std.simd.u8x32.store(pat_v32, mut ls, cur + 32u64)
@@ -350,12 +358,25 @@ pub fn native_pm_wwsjob_scan_queue(
 // ----------------------------------------------------------------------------
 
 @budget(max_heap_allocs: 0)
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn native_ppu_table_find_u32(table: [u32], needle: u32) -> i32 {
     let n = table.len()
     let i: u64 = 0u64
     let needle8 = std.simd.u32x8.splat(needle)
+    while i + 32u64 <= n {
+        let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i) == needle8)
+        let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 8u64) == needle8)
+        let m2 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 16u64) == needle8)
+        let m3 = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i + 24u64) == needle8)
+        if (m0 | m1 | m2 | m3) != 0u32 {
+            if m0 != 0u32 { return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32() }
+            if m1 != 0u32 { return (i + 8u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32() }
+            if m2 != 0u32 { return (i + 16u64 + std.u32.trailing_zeros(m2).to_u64()).to_i32() }
+            return (i + 24u64 + std.u32.trailing_zeros(m3).to_u64()).to_i32()
+        }
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let v0 = std.simd.u32x8.load_slice(table, i)
         let v1 = std.simd.u32x8.load_slice(table, i + 8u64)
@@ -422,14 +443,34 @@ pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
             let i: u64 = 0u64
             let n64 = n.to_u64()
             let off: u64 = 0u64
-            // 16-wide (2x u32x8 = 64B cache line) SIMD scan on pre-sliced chunk bytes.
+            // 32-wide (4x u32x8 = 128B) SIMD scan on pre-sliced chunk bytes.
+            while i + 32u64 <= n64 {
+                let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off) == needle_v8)
+                let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 32u64) == needle_v8)
+                let m2 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 64u64) == needle_v8)
+                let m3 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 96u64) == needle_v8)
+                if (m0 | m1 | m2 | m3) != 0u32 {
+                    if m0 != 0u32 {
+                        ctx.gpr[3] = i + std.u32.trailing_zeros(m0).to_u64()
+                        return
+                    }
+                    if m1 != 0u32 {
+                        ctx.gpr[3] = i + 8u64 + std.u32.trailing_zeros(m1).to_u64()
+                        return
+                    }
+                    if m2 != 0u32 {
+                        ctx.gpr[3] = i + 16u64 + std.u32.trailing_zeros(m2).to_u64()
+                        return
+                    }
+                    ctx.gpr[3] = i + 24u64 + std.u32.trailing_zeros(m3).to_u64()
+                    return
+                }
+                i += 32u64
+                off += 128u64
+            }
             while i + 16u64 <= n64 {
-                let v0 = std.simd.u32x8.load(tbl, off)
-                let v1 = std.simd.u32x8.load(tbl, off + 32u64)
-                let eq0 = v0 == needle_v8
-                let eq1 = v1 == needle_v8
-                let m0 = std.simd.boolx8.bitmask(eq0)
-                let m1 = std.simd.boolx8.bitmask(eq1)
+                let m0 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off) == needle_v8)
+                let m1 = std.simd.boolx8.bitmask(std.simd.u32x8.load(tbl, off + 32u64) == needle_v8)
                 if (m0 | m1) != 0u32 {
                     if m0 != 0u32 {
                         ctx.gpr[3] = i + std.u32.trailing_zeros(m0).to_u64()
@@ -983,12 +1024,16 @@ pub fn native_fnv1a64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
     let n = data.len()
     let i: u64 = 0u64
-    while i + 4u64 <= n {
+    while i + 8u64 <= n {
         h = (h ^ data[i].to_u64()) * 1099511628211u64
         h = (h ^ data[i + 1u64].to_u64()) * 1099511628211u64
         h = (h ^ data[i + 2u64].to_u64()) * 1099511628211u64
         h = (h ^ data[i + 3u64].to_u64()) * 1099511628211u64
-        i += 4u64
+        h = (h ^ data[i + 4u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 5u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 6u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 7u64].to_u64()) * 1099511628211u64
+        i += 8u64
     }
     while i < n {
         h = (h ^ data[i].to_u64()) * 1099511628211u64
@@ -1008,7 +1053,7 @@ pub fn native_fnv1a64(data: [u8]) -> u64 {
 // ----------------------------------------------------------------------------
 
 @budget(max_heap_allocs: 0)
-@inline
+@inline(always)
 pub fn native_jobmod_7548_dot_sign_align_simd(
     a_vecs: [f32],
     b_vecs: [f32],
@@ -1019,6 +1064,30 @@ pub fn native_jobmod_7548_dot_sign_align_simd(
 ) {
     let i: u64 = 0u64
     let off: u64 = 0u64
+    // Two independent vertices per iteration: the dot-product horizontal
+    // reductions overlap without changing any lane's unfused arithmetic.
+    while i + 2u64 <= count {
+        let va0 = std.simd.f32x4.load_slice(a_vecs, off)
+        let vb0 = std.simd.f32x4.load_slice(b_vecs, off)
+        let va1 = std.simd.f32x4.load_slice(a_vecs, off + 4u64)
+        let vb1 = std.simd.f32x4.load_slice(b_vecs, off + 4u64)
+
+        let p0 = std.simd.f32x4.to_array(std.simd.f32x4.mul(va0, vb0))
+        let p1 = std.simd.f32x4.to_array(std.simd.f32x4.mul(va1, vb1))
+        let dot0 = p0[0] + p0[1] + p0[2]
+        let dot1 = p1[0] + p1[1] + p1[2]
+
+        let vq0 = std.simd.f32x4.load_slice(q_in, off)
+        let vq1 = std.simd.f32x4.load_slice(q_in, off + 4u64)
+        let flip0 = std.simd.boolx4.splat(flags[i] == 0u32 && dot0 > 0.0f32)
+        let flip1 = std.simd.boolx4.splat(flags[i + 1u64] == 0u32 && dot1 > 0.0f32)
+        let res0 = std.simd.f32x4.select(flip0, std.simd.f32x4.neg(vq0), vq0)
+        let res1 = std.simd.f32x4.select(flip1, std.simd.f32x4.neg(vq1), vq1)
+        std.simd.f32x4.store_slice(res0, mut q_out, off)
+        std.simd.f32x4.store_slice(res1, mut q_out, off + 4u64)
+        off += 8u64
+        i += 2u64
+    }
     while i < count {
         let va = std.simd.f32x4.load_slice(a_vecs, off)
         let vb = std.simd.f32x4.load_slice(b_vecs, off)

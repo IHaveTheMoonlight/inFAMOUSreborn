@@ -269,8 +269,9 @@ pub fn spu_nk_e5BB8_9640(mut ls: [u8], mut gpr: [u32]) {
     let p2 = (lanes[2] & 0xFFFFu32).to_u16()
     if addr <= E5BB8H_LS_SIZE - 6u32 {
         let off = addr.to_u64()
-        std.bytes.store_u16_be_slice(mut ls, off, p0)
-        std.bytes.store_u16_be_slice(mut ls, off + 2u64, p1)
+        // Fast path: merge the first two BE u16 lanes into one BE u32 store.
+        let pair = (p0.to_u32() << 16u32) | p1.to_u32()
+        std.bytes.store_u32_be_slice(mut ls, off, pair)
         std.bytes.store_u16_be_slice(mut ls, off + 4u64, p2)
     } else {
         e5bb8h_ls_write_u16_be_wrapped(mut ls, addr, p0)

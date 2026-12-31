@@ -119,6 +119,7 @@ priv struct Edf40State {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40_load_state(regs: [u32]) -> Edf40State {
     Edf40State {
         r1: regs[EDF40_REG_R1],
@@ -150,6 +151,7 @@ priv fn edf40_load_state(regs: [u32]) -> Edf40State {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40_save_state(mut regs: [u32], s: Edf40State) {
     regs[EDF40_REG_R1] = s.r1
     regs[EDF40_REG_R2] = s.r2
@@ -190,6 +192,7 @@ priv fn edf40_rd32_be(ls: [u8], addr: u32) -> u32 {
 // the aligned DMA payloads with a byte tail for unaligned sizes.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40_dma_get(
     mut ls: [u8],
     vm: [u8],
@@ -225,6 +228,17 @@ priv fn edf40_dma_get(
         return false
     }
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load(vm, vm_off + i)
+        let v1 = std.simd.u8x32.load(vm, vm_off + i + 32u64)
+        let v2 = std.simd.u8x32.load(vm, vm_off + i + 64u64)
+        let v3 = std.simd.u8x32.load(vm, vm_off + i + 96u64)
+        std.simd.u8x32.store(v0, mut ls, ls_off + i)
+        std.simd.u8x32.store(v1, mut ls, ls_off + i + 32u64)
+        std.simd.u8x32.store(v2, mut ls, ls_off + i + 64u64)
+        std.simd.u8x32.store(v3, mut ls, ls_off + i + 96u64)
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let v0 = std.simd.u8x32.load(vm, vm_off + i)
         let v1 = std.simd.u8x32.load(vm, vm_off + i + 32u64)

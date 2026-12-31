@@ -152,8 +152,15 @@ static void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes,
         return;
     const u32 be = ps3_bswap32(word);
     const u64 pair = ((u64)be << 32) | (u64)be;
-    for (size_t off = 0; off + 8u <= chunk; off += 8u)
-        memcpy(scratch + off, &pair, 8u);
+    size_t fill = 0;
+    for (; fill + 32u <= chunk; fill += 32u) {
+        memcpy(scratch + fill,        &pair, 8u);
+        memcpy(scratch + fill + 8u,   &pair, 8u);
+        memcpy(scratch + fill + 16u,  &pair, 8u);
+        memcpy(scratch + fill + 24u,  &pair, 8u);
+    }
+    for (; fill + 8u <= chunk; fill += 8u)
+        memcpy(scratch + fill, &pair, 8u);
     if (chunk & 4u)
         memcpy(scratch + (chunk & ~(size_t)7u), &be, 4u);
     size_t off = 0;

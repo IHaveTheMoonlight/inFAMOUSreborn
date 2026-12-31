@@ -48,6 +48,12 @@
   #define JPGDEC_NEON 1
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+  #define JPGDEC_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+  #define JPGDEC_ALWAYS_INLINE inline
+#endif
+
 #if JPGDEC_BIG_ENDIAN
 static inline u32 jpgdec_argb_word(u32 v) { return (v >> 8) | (v << 24); }
 #else
@@ -60,6 +66,99 @@ static const u8 jpgdec_neon_rgba_argb[16] = {
 };
 #endif
 
+#if defined(JPGDEC_AVX2)
+static JPGDEC_ALWAYS_INLINE void jpgdec_swizzle_block(u8* dst, const u8* src,
+                                                       __m256i shuf)
+{
+    __m256i v0 = _mm256_loadu_si256((const __m256i*)(src));
+    __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + 32u));
+    __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + 64u));
+    __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + 96u));
+    __m256i v4 = _mm256_loadu_si256((const __m256i*)(src + 128u));
+    __m256i v5 = _mm256_loadu_si256((const __m256i*)(src + 160u));
+    __m256i v6 = _mm256_loadu_si256((const __m256i*)(src + 192u));
+    __m256i v7 = _mm256_loadu_si256((const __m256i*)(src + 224u));
+    _mm256_storeu_si256((__m256i*)(dst),        _mm256_shuffle_epi8(v0, shuf));
+    _mm256_storeu_si256((__m256i*)(dst + 32u),  _mm256_shuffle_epi8(v1, shuf));
+    _mm256_storeu_si256((__m256i*)(dst + 64u),  _mm256_shuffle_epi8(v2, shuf));
+    _mm256_storeu_si256((__m256i*)(dst + 96u),  _mm256_shuffle_epi8(v3, shuf));
+    _mm256_storeu_si256((__m256i*)(dst + 128u), _mm256_shuffle_epi8(v4, shuf));
+    _mm256_storeu_si256((__m256i*)(dst + 160u), _mm256_shuffle_epi8(v5, shuf));
+    _mm256_storeu_si256((__m256i*)(dst + 192u), _mm256_shuffle_epi8(v6, shuf));
+    _mm256_storeu_si256((__m256i*)(dst + 224u), _mm256_shuffle_epi8(v7, shuf));
+}
+#elif defined(JPGDEC_SSSE3)
+static JPGDEC_ALWAYS_INLINE void jpgdec_swizzle_block(u8* dst, const u8* src,
+                                                       __m128i shuf)
+{
+    __m128i v0 = _mm_loadu_si128((const __m128i*)(src));
+    __m128i v1 = _mm_loadu_si128((const __m128i*)(src + 16u));
+    __m128i v2 = _mm_loadu_si128((const __m128i*)(src + 32u));
+    __m128i v3 = _mm_loadu_si128((const __m128i*)(src + 48u));
+    __m128i v4 = _mm_loadu_si128((const __m128i*)(src + 64u));
+    __m128i v5 = _mm_loadu_si128((const __m128i*)(src + 80u));
+    __m128i v6 = _mm_loadu_si128((const __m128i*)(src + 96u));
+    __m128i v7 = _mm_loadu_si128((const __m128i*)(src + 112u));
+    _mm_storeu_si128((__m128i*)(dst),       _mm_shuffle_epi8(v0, shuf));
+    _mm_storeu_si128((__m128i*)(dst + 16u), _mm_shuffle_epi8(v1, shuf));
+    _mm_storeu_si128((__m128i*)(dst + 32u), _mm_shuffle_epi8(v2, shuf));
+    _mm_storeu_si128((__m128i*)(dst + 48u), _mm_shuffle_epi8(v3, shuf));
+    _mm_storeu_si128((__m128i*)(dst + 64u), _mm_shuffle_epi8(v4, shuf));
+    _mm_storeu_si128((__m128i*)(dst + 80u), _mm_shuffle_epi8(v5, shuf));
+    _mm_storeu_si128((__m128i*)(dst + 96u), _mm_shuffle_epi8(v6, shuf));
+    _mm_storeu_si128((__m128i*)(dst + 112u),_mm_shuffle_epi8(v7, shuf));
+}
+#elif defined(JPGDEC_NEON)
+static JPGDEC_ALWAYS_INLINE void jpgdec_swizzle_block(u8* dst, const u8* src,
+                                                       uint8x16_t shuf)
+{
+    uint8x16_t v0 = vld1q_u8(src);
+    uint8x16_t v1 = vld1q_u8(src + 16u);
+    uint8x16_t v2 = vld1q_u8(src + 32u);
+    uint8x16_t v3 = vld1q_u8(src + 48u);
+    uint8x16_t v4 = vld1q_u8(src + 64u);
+    uint8x16_t v5 = vld1q_u8(src + 80u);
+    uint8x16_t v6 = vld1q_u8(src + 96u);
+    uint8x16_t v7 = vld1q_u8(src + 112u);
+    vst1q_u8(dst,       vqtbl1q_u8(v0, shuf));
+    vst1q_u8(dst + 16u, vqtbl1q_u8(v1, shuf));
+    vst1q_u8(dst + 32u, vqtbl1q_u8(v2, shuf));
+    vst1q_u8(dst + 48u, vqtbl1q_u8(v3, shuf));
+    vst1q_u8(dst + 64u, vqtbl1q_u8(v4, shuf));
+    vst1q_u8(dst + 80u, vqtbl1q_u8(v5, shuf));
+    vst1q_u8(dst + 96u, vqtbl1q_u8(v6, shuf));
+    vst1q_u8(dst + 112u,vqtbl1q_u8(v7, shuf));
+}
+#elif defined(JPGDEC_SSE2)
+static JPGDEC_ALWAYS_INLINE void jpgdec_swizzle_block(u8* dst, const u8* src)
+{
+    __m128i v0 = _mm_loadu_si128((const __m128i*)(src));
+    __m128i v1 = _mm_loadu_si128((const __m128i*)(src + 16u));
+    __m128i v2 = _mm_loadu_si128((const __m128i*)(src + 32u));
+    __m128i v3 = _mm_loadu_si128((const __m128i*)(src + 48u));
+    __m128i v4 = _mm_loadu_si128((const __m128i*)(src + 64u));
+    __m128i v5 = _mm_loadu_si128((const __m128i*)(src + 80u));
+    __m128i v6 = _mm_loadu_si128((const __m128i*)(src + 96u));
+    __m128i v7 = _mm_loadu_si128((const __m128i*)(src + 112u));
+    v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
+    v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
+    v2 = _mm_or_si128(_mm_slli_epi32(v2, 8), _mm_srli_epi32(v2, 24));
+    v3 = _mm_or_si128(_mm_slli_epi32(v3, 8), _mm_srli_epi32(v3, 24));
+    v4 = _mm_or_si128(_mm_slli_epi32(v4, 8), _mm_srli_epi32(v4, 24));
+    v5 = _mm_or_si128(_mm_slli_epi32(v5, 8), _mm_srli_epi32(v5, 24));
+    v6 = _mm_or_si128(_mm_slli_epi32(v6, 8), _mm_srli_epi32(v6, 24));
+    v7 = _mm_or_si128(_mm_slli_epi32(v7, 8), _mm_srli_epi32(v7, 24));
+    _mm_storeu_si128((__m128i*)(dst),        v0);
+    _mm_storeu_si128((__m128i*)(dst + 16u),  v1);
+    _mm_storeu_si128((__m128i*)(dst + 32u),  v2);
+    _mm_storeu_si128((__m128i*)(dst + 48u),  v3);
+    _mm_storeu_si128((__m128i*)(dst + 64u),  v4);
+    _mm_storeu_si128((__m128i*)(dst + 80u),  v5);
+    _mm_storeu_si128((__m128i*)(dst + 96u),  v6);
+    _mm_storeu_si128((__m128i*)(dst + 112u), v7);
+}
+#endif
+
 /* Copy RGBA pixels to ARGB (PS3 native) in a single pass. */
 static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
 {
@@ -68,7 +167,11 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
     const __m256i shuf = _mm256_setr_epi8(
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14,
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
-    for (; i + 256u <= nbytes; i += 256u) {
+    for (; i + 512u <= nbytes; i += 512u) {
+        jpgdec_swizzle_block(dst + i, src + i, shuf);
+        jpgdec_swizzle_block(dst + i + 256u, src + i + 256u, shuf);
+    }
+    if (i + 256u <= nbytes) {
         __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
         __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
         __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64u));
@@ -85,6 +188,7 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         _mm256_storeu_si256((__m256i*)(dst + i + 160u), _mm256_shuffle_epi8(v5, shuf));
         _mm256_storeu_si256((__m256i*)(dst + i + 192u), _mm256_shuffle_epi8(v6, shuf));
         _mm256_storeu_si256((__m256i*)(dst + i + 224u), _mm256_shuffle_epi8(v7, shuf));
+        i += 256u;
     }
     if (i + 128u <= nbytes) {
         __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
@@ -112,23 +216,9 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
 #elif defined(JPGDEC_SSSE3)
     const __m128i shuf = _mm_setr_epi8(
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
-    for (; i + 128u <= nbytes; i += 128u) {
-        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
-        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
-        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
-        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
-        __m128i v4 = _mm_loadu_si128((const __m128i*)(src + i + 64u));
-        __m128i v5 = _mm_loadu_si128((const __m128i*)(src + i + 80u));
-        __m128i v6 = _mm_loadu_si128((const __m128i*)(src + i + 96u));
-        __m128i v7 = _mm_loadu_si128((const __m128i*)(src + i + 112u));
-        _mm_storeu_si128((__m128i*)(dst + i),       _mm_shuffle_epi8(v0, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 16u), _mm_shuffle_epi8(v1, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 32u), _mm_shuffle_epi8(v2, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 48u), _mm_shuffle_epi8(v3, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 64u), _mm_shuffle_epi8(v4, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 80u), _mm_shuffle_epi8(v5, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 96u), _mm_shuffle_epi8(v6, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 112u),_mm_shuffle_epi8(v7, shuf));
+    for (; i + 256u <= nbytes; i += 256u) {
+        jpgdec_swizzle_block(dst + i, src + i, shuf);
+        jpgdec_swizzle_block(dst + i + 128u, src + i + 128u, shuf);
     }
     if (i + 64u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
@@ -155,23 +245,9 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
     }
 #elif defined(JPGDEC_NEON)
     const uint8x16_t shuf = vld1q_u8(jpgdec_neon_rgba_argb);
-    for (; i + 128u <= nbytes; i += 128u) {
-        uint8x16_t v0 = vld1q_u8(src + i);
-        uint8x16_t v1 = vld1q_u8(src + i + 16u);
-        uint8x16_t v2 = vld1q_u8(src + i + 32u);
-        uint8x16_t v3 = vld1q_u8(src + i + 48u);
-        uint8x16_t v4 = vld1q_u8(src + i + 64u);
-        uint8x16_t v5 = vld1q_u8(src + i + 80u);
-        uint8x16_t v6 = vld1q_u8(src + i + 96u);
-        uint8x16_t v7 = vld1q_u8(src + i + 112u);
-        vst1q_u8(dst + i,       vqtbl1q_u8(v0, shuf));
-        vst1q_u8(dst + i + 16u, vqtbl1q_u8(v1, shuf));
-        vst1q_u8(dst + i + 32u, vqtbl1q_u8(v2, shuf));
-        vst1q_u8(dst + i + 48u, vqtbl1q_u8(v3, shuf));
-        vst1q_u8(dst + i + 64u, vqtbl1q_u8(v4, shuf));
-        vst1q_u8(dst + i + 80u, vqtbl1q_u8(v5, shuf));
-        vst1q_u8(dst + i + 96u, vqtbl1q_u8(v6, shuf));
-        vst1q_u8(dst + i + 112u,vqtbl1q_u8(v7, shuf));
+    for (; i + 256u <= nbytes; i += 256u) {
+        jpgdec_swizzle_block(dst + i, src + i, shuf);
+        jpgdec_swizzle_block(dst + i + 128u, src + i + 128u, shuf);
     }
     if (i + 64u <= nbytes) {
         uint8x16_t v0 = vld1q_u8(src + i);
@@ -197,31 +273,9 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         i += 16u;
     }
 #elif defined(JPGDEC_SSE2)
-    for (; i + 128u <= nbytes; i += 128u) {
-        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
-        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
-        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
-        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
-        __m128i v4 = _mm_loadu_si128((const __m128i*)(src + i + 64u));
-        __m128i v5 = _mm_loadu_si128((const __m128i*)(src + i + 80u));
-        __m128i v6 = _mm_loadu_si128((const __m128i*)(src + i + 96u));
-        __m128i v7 = _mm_loadu_si128((const __m128i*)(src + i + 112u));
-        v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
-        v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
-        v2 = _mm_or_si128(_mm_slli_epi32(v2, 8), _mm_srli_epi32(v2, 24));
-        v3 = _mm_or_si128(_mm_slli_epi32(v3, 8), _mm_srli_epi32(v3, 24));
-        v4 = _mm_or_si128(_mm_slli_epi32(v4, 8), _mm_srli_epi32(v4, 24));
-        v5 = _mm_or_si128(_mm_slli_epi32(v5, 8), _mm_srli_epi32(v5, 24));
-        v6 = _mm_or_si128(_mm_slli_epi32(v6, 8), _mm_srli_epi32(v6, 24));
-        v7 = _mm_or_si128(_mm_slli_epi32(v7, 8), _mm_srli_epi32(v7, 24));
-        _mm_storeu_si128((__m128i*)(dst + i),        v0);
-        _mm_storeu_si128((__m128i*)(dst + i + 16u),  v1);
-        _mm_storeu_si128((__m128i*)(dst + i + 32u),  v2);
-        _mm_storeu_si128((__m128i*)(dst + i + 48u),  v3);
-        _mm_storeu_si128((__m128i*)(dst + i + 64u),  v4);
-        _mm_storeu_si128((__m128i*)(dst + i + 80u),  v5);
-        _mm_storeu_si128((__m128i*)(dst + i + 96u),  v6);
-        _mm_storeu_si128((__m128i*)(dst + i + 112u), v7);
+    for (; i + 256u <= nbytes; i += 256u) {
+        jpgdec_swizzle_block(dst + i, src + i);
+        jpgdec_swizzle_block(dst + i + 128u, src + i + 128u);
     }
     if (i + 64u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
@@ -355,6 +409,103 @@ typedef struct {
 static JpgDecMainState s_jpg_main[JPGDEC_MAX_HANDLES];
 static JpgDecSubState  s_jpg_sub[JPGDEC_MAX_SUBHANDLES];
 
+/* Outlined cold trace/error logging keeps printf formatting and argument
+ * setup out of the hot codec frames. */
+static PPU_MEM_NOINLINE void jpgdec_log_vm_base_null(u32 guest_addr)
+{
+    printf("[cellJpgDec] ERROR: vm_base is NULL, cannot translate guest addr 0x%08X\n", guest_addr);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_translate_fail(const char* path)
+{
+    printf("[cellJpgDec] Cannot translate path: %s\n", path);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_open_fail(const char* path, const char* host)
+{
+    printf("[cellJpgDec] Cannot open file: %s (host: %s)\n", path, host);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_empty_file(const char* host)
+{
+    printf("[cellJpgDec] File is empty or offset past end: %s\n", host);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_loaded(u32 size, const char* host)
+{
+    printf("[cellJpgDec] Loaded %u bytes from '%s'\n", size, host);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_trace_create(void)
+{
+    printf("[cellJpgDec] Create()\n");
+}
+static PPU_MEM_NOINLINE void jpgdec_log_trace_destroy(u32 handle)
+{
+    printf("[cellJpgDec] Destroy(handle=%u)\n", handle);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_trace_open(u32 main_handle, u32 src_select)
+{
+    printf("[cellJpgDec] Open(main=%u, srcSelect=%u)\n", main_handle, src_select);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_trace_open_file(const char* name)
+{
+    printf("[cellJpgDec]   file: '%s'\n", name);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_trace_open_buffer(u32 addr, u32 size)
+{
+    printf("[cellJpgDec]   buffer: guest_addr=0x%08X size=%u\n", addr, size);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_trace_read_header(u32 sub_handle)
+{
+    printf("[cellJpgDec] ReadHeader(sub=%u)\n", sub_handle);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_trace_info_native(u32 bw, u32 bh, u32 comp)
+{
+    printf("[cellJpgDec]   %ux%u, %u components (Native Blood)\n", bw, bh, comp);
+}
+#if JPGDEC_HAS_STB
+static PPU_MEM_NOINLINE void jpgdec_log_trace_info_stbi(u32 w, u32 h, u32 comp)
+{
+    printf("[cellJpgDec]   %ux%u, %u components\n", w, h, comp);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_stbi_info_fail(void)
+{
+    printf("[cellJpgDec] stbi_info failed: %s\n", stbi_failure_reason());
+}
+#else
+static PPU_MEM_NOINLINE void jpgdec_log_trace_info_header_only(u32 w, u32 h)
+{
+    printf("[cellJpgDec]   %ux%u (header-only parse, no stb_image)\n", w, h);
+}
+#endif
+static PPU_MEM_NOINLINE void jpgdec_log_trace_decode(u32 sub_handle)
+{
+    printf("[cellJpgDec] DecodeData(sub=%u)\n", sub_handle);
+}
+static PPU_MEM_NOINLINE void jpgdec_log_trace_decoded_native(u32 bw, u32 bh, u32 bytes,
+                                                             u32 addr)
+{
+    printf("[cellJpgDec]   decoded %ux%u (%u bytes) -> guest 0x%08X (Native Blood)\n",
+           bw, bh, bytes, addr);
+}
+#if JPGDEC_HAS_STB
+static PPU_MEM_NOINLINE void jpgdec_log_stbi_load_fail(void)
+{
+    printf("[cellJpgDec] stbi_load failed: %s\n", stbi_failure_reason());
+}
+static PPU_MEM_NOINLINE void jpgdec_log_trace_decoded_stbi(u32 w, u32 h, u32 bytes,
+                                                           u32 addr)
+{
+    printf("[cellJpgDec]   decoded %ux%u (%u bytes) -> guest 0x%08X\n",
+           w, h, bytes, addr);
+}
+#else
+static PPU_MEM_NOINLINE void jpgdec_log_no_stb(void)
+{
+    printf("[cellJpgDec] DecodeData: stb_image not available — place stb_image.h in libs/codec/\n");
+}
+#endif
+static PPU_MEM_NOINLINE void jpgdec_log_trace_close(u32 sub_handle)
+{
+    printf("[cellJpgDec] Close(sub=%u)\n", sub_handle);
+}
+
 /* ---------------------------------------------------------------------------
  * Helper: load source data into host memory
  * -----------------------------------------------------------------------*/
@@ -367,7 +518,7 @@ static int jpgdec_load_source(JpgDecSubState* sub)
         /* streamPtr is a 32-bit guest address */
         u32 guest_addr = (u32)sub->src.streamPtr;
         if (!vm_base) {
-            printf("[cellJpgDec] ERROR: vm_base is NULL, cannot translate guest addr 0x%08X\n", guest_addr);
+            jpgdec_log_vm_base_null(guest_addr);
             return -1;
         }
         sub->src_data = vm_base + guest_addr;
@@ -379,14 +530,13 @@ static int jpgdec_load_source(JpgDecSubState* sub)
     if (sub->src.srcSelect == CELL_JPGDEC_FILE) {
         char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
         if (cellfs_translate_path(sub->src.fileName, host_path, sizeof(host_path)) != 0) {
-            printf("[cellJpgDec] Cannot translate path: %s\n", sub->src.fileName);
+            jpgdec_log_translate_fail(sub->src.fileName);
             return -1;
         }
 
         FILE* f = fopen(host_path, "rb");
         if (!f) {
-            printf("[cellJpgDec] Cannot open file: %s (host: %s)\n",
-                   sub->src.fileName, host_path);
+            jpgdec_log_open_fail(sub->src.fileName, host_path);
             return -1;
         }
 
@@ -403,7 +553,7 @@ static int jpgdec_load_source(JpgDecSubState* sub)
 
         if (read_size <= 0) {
             fclose(f);
-            printf("[cellJpgDec] File is empty or offset past end: %s\n", host_path);
+            jpgdec_log_empty_file(host_path);
             return -1;
         }
 
@@ -417,7 +567,7 @@ static int jpgdec_load_source(JpgDecSubState* sub)
         fclose(f);
 
         if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-            printf("[cellJpgDec] Loaded %u bytes from '%s'\n", sub->src_size, host_path);
+            jpgdec_log_loaded(sub->src_size, host_path);
         return 0;
     }
 
@@ -543,7 +693,7 @@ s32 cellJpgDecCreate(CellJpgDecMainHandle* mainHandle,
 {
     (void)threadInParam;
     if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-        printf("[cellJpgDec] Create()\n");
+        jpgdec_log_trace_create();
 
     if (!mainHandle)
         return CELL_JPGDEC_ERROR_ARG;
@@ -566,7 +716,7 @@ s32 cellJpgDecCreate(CellJpgDecMainHandle* mainHandle,
 s32 cellJpgDecDestroy(CellJpgDecMainHandle mainHandle)
 {
     if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-        printf("[cellJpgDec] Destroy(handle=%u)\n", mainHandle);
+        jpgdec_log_trace_destroy(mainHandle);
 
     if (mainHandle >= JPGDEC_MAX_HANDLES || !s_jpg_main[mainHandle].in_use)
         return CELL_JPGDEC_ERROR_ARG;
@@ -588,8 +738,7 @@ s32 cellJpgDecOpen(CellJpgDecMainHandle mainHandle,
                    CellJpgDecOpnInfo* openInfo)
 {
     if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-        printf("[cellJpgDec] Open(main=%u, srcSelect=%u)\n", mainHandle,
-               src ? vm_read32(JPG_EA(src)) : 0xFFFFFFFFu);
+        jpgdec_log_trace_open(mainHandle, src ? vm_read32(JPG_EA(src)) : 0xFFFFFFFFu);
 
     if (mainHandle >= JPGDEC_MAX_HANDLES || !s_jpg_main[mainHandle].in_use)
         return CELL_JPGDEC_ERROR_SEQ;
@@ -611,10 +760,9 @@ s32 cellJpgDecOpen(CellJpgDecMainHandle mainHandle,
             if (PPU_MEM_UNLIKELY(jpgdec_trace_on())) {
                 const CellJpgDecSrc* hsrc = &s_jpg_sub[i].src;
                 if (hsrc->srcSelect == CELL_JPGDEC_FILE)
-                    printf("[cellJpgDec]   file: '%s'\n", hsrc->fileName);
+                    jpgdec_log_trace_open_file(hsrc->fileName);
                 else if (hsrc->srcSelect == CELL_JPGDEC_BUFFER)
-                    printf("[cellJpgDec]   buffer: guest_addr=0x%08X size=%u\n",
-                           (u32)hsrc->streamPtr, hsrc->streamSize);
+                    jpgdec_log_trace_open_buffer((u32)hsrc->streamPtr, hsrc->streamSize);
             }
 
             return CELL_OK;
@@ -630,7 +778,7 @@ s32 cellJpgDecReadHeader(CellJpgDecMainHandle mainHandle,
 {
     (void)mainHandle;
     if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-        printf("[cellJpgDec] ReadHeader(sub=%u)\n", subHandle);
+        jpgdec_log_trace_read_header(subHandle);
 
     if (subHandle >= JPGDEC_MAX_SUBHANDLES || !s_jpg_sub[subHandle].in_use)
         return CELL_JPGDEC_ERROR_SEQ;
@@ -652,7 +800,7 @@ s32 cellJpgDecReadHeader(CellJpgDecMainHandle mainHandle,
             sub->info.numComponents = bc;
             sub->info.colorSpace    = (bc == 1u) ? CELL_JPGDEC_GRAYSCALE : CELL_JPGDEC_RGB;
             if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-                printf("[cellJpgDec]   %ux%u, %u components (Native Blood)\n", bw, bh, bc);
+                jpgdec_log_trace_info_native(bw, bh, bc);
             sub->header_read = 1;
             jpgdec_info_store(JPG_EA(info), &sub->info);
             return CELL_OK;
@@ -663,7 +811,7 @@ s32 cellJpgDecReadHeader(CellJpgDecMainHandle mainHandle,
     {
         int w, h, comp;
         if (!stbi_info_from_memory(sub->src_data, (int)sub->src_size, &w, &h, &comp)) {
-            printf("[cellJpgDec] stbi_info failed: %s\n", stbi_failure_reason());
+            jpgdec_log_stbi_info_fail();
             return CELL_JPGDEC_ERROR_HEADER;
         }
 
@@ -678,7 +826,7 @@ s32 cellJpgDecReadHeader(CellJpgDecMainHandle mainHandle,
         }
 
         if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-            printf("[cellJpgDec]   %ux%u, %u components\n", (u32)w, (u32)h, (u32)comp);
+            jpgdec_log_trace_info_stbi((u32)w, (u32)h, (u32)comp);
 
         sub->header_read = 1;
         jpgdec_info_store(JPG_EA(info), &sub->info);
@@ -704,7 +852,7 @@ s32 cellJpgDecReadHeader(CellJpgDecMainHandle mainHandle,
             sub->info.colorSpace    = (c == 1) ? CELL_JPGDEC_GRAYSCALE : CELL_JPGDEC_RGB;
 
             if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-                printf("[cellJpgDec]   %ux%u (header-only parse, no stb_image)\n", w, h);
+                jpgdec_log_trace_info_header_only(w, h);
 
             sub->header_read = 1;
             jpgdec_info_store(JPG_EA(info), &sub->info);
@@ -786,7 +934,7 @@ s32 cellJpgDecDecodeData(CellJpgDecMainHandle mainHandle,
 {
     (void)mainHandle;
     if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-        printf("[cellJpgDec] DecodeData(sub=%u)\n", subHandle);
+        jpgdec_log_trace_decode(subHandle);
 
     if (subHandle >= JPGDEC_MAX_SUBHANDLES || !s_jpg_sub[subHandle].in_use)
         return CELL_JPGDEC_ERROR_SEQ;
@@ -829,8 +977,7 @@ s32 cellJpgDecDecodeData(CellJpgDecMainHandle mainHandle,
                     if (swizzle_argb)
                         jpgdec_rgba_to_argb_inplace(data_host, total);
                     if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-                        printf("[cellJpgDec]   decoded %ux%u (%u bytes) -> guest 0x%08X (Native Blood)\n",
-                               bw, bh, total, data_addr);
+                        jpgdec_log_trace_decoded_native(bw, bh, total, data_addr);
                     if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
                     return CELL_OK;
                 }
@@ -848,8 +995,7 @@ s32 cellJpgDecDecodeData(CellJpgDecMainHandle mainHandle,
                             memcpy(data_host, pixels, total);
                         free(pixels);
                         if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-                            printf("[cellJpgDec]   decoded %ux%u (%u bytes) -> guest 0x%08X (Native Blood)\n",
-                                   bw, bh, total, data_addr);
+                            jpgdec_log_trace_decoded_native(bw, bh, total, data_addr);
                         if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
                         return CELL_OK;
                     }
@@ -867,7 +1013,7 @@ s32 cellJpgDecDecodeData(CellJpgDecMainHandle mainHandle,
         u8* pixels = stbi_load_from_memory(sub->src_data, (int)sub->src_size,
                                             &w, &h, &comp, (int)desired_comp);
         if (!pixels) {
-            printf("[cellJpgDec] stbi_load failed: %s\n", stbi_failure_reason());
+            jpgdec_log_stbi_load_fail();
             if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_STOP);
             return CELL_JPGDEC_ERROR_STREAM_FORMAT;
         }
@@ -882,14 +1028,13 @@ s32 cellJpgDecDecodeData(CellJpgDecMainHandle mainHandle,
         stbi_image_free(pixels);
 
         if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-            printf("[cellJpgDec]   decoded %ux%u (%u bytes) -> guest 0x%08X\n",
-                   (u32)w, (u32)h, total, data_addr);
+            jpgdec_log_trace_decoded_stbi((u32)w, (u32)h, total, data_addr);
 
         if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
         return CELL_OK;
     }
 #else
-    printf("[cellJpgDec] DecodeData: stb_image not available — place stb_image.h in libs/codec/\n");
+    jpgdec_log_no_stb();
     if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_STOP);
     return (s32)CELL_ENOSYS;
 #endif
@@ -900,7 +1045,7 @@ s32 cellJpgDecClose(CellJpgDecMainHandle mainHandle,
 {
     (void)mainHandle;
     if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-        printf("[cellJpgDec] Close(sub=%u)\n", subHandle);
+        jpgdec_log_trace_close(subHandle);
 
     if (subHandle >= JPGDEC_MAX_SUBHANDLES || !s_jpg_sub[subHandle].in_use)
         return CELL_JPGDEC_ERROR_SEQ;

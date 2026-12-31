@@ -26,6 +26,11 @@
 #    define PPU_THREAD_LOCAL __attribute__((require_constant_initialization)) __declspec(thread)
 #  elif defined(_MSC_VER)
 #    define PPU_THREAD_LOCAL __declspec(thread)
+#  elif defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+     /* Static-linked runtime/executable TLS: resolve the offset from the thread
+      * pointer directly instead of emitting a general-dynamic __tls_get_addr
+      * call on every hot read in -fPIC builds. Layout is unchanged. */
+#    define PPU_THREAD_LOCAL __thread __attribute__((tls_model("initial-exec")))
 #  else
 #    define PPU_THREAD_LOCAL __thread
 #  endif

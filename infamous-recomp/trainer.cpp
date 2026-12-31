@@ -127,8 +127,10 @@ uint32_t player_object()
         }
     }
     if (best_votes < 2) return 0;
-    const float mx = rdf(best + kOffHpMax), cur = rdf(best + kOffHp);
-    if (!(mx >= 1.0f && mx <= 1.0e6f) || !(cur >= -1.0f && cur <= 1.0e6f)) return 0;
+    const float mx = rdf(best + kOffHpMax);
+    if (!(mx >= 1.0f && mx <= 1.0e6f)) return 0;
+    const float cur = rdf(best + kOffHp);
+    if (!(cur >= -1.0f && cur <= 1.0e6f)) return 0;
     return best;
 }
 
@@ -212,20 +214,19 @@ constexpr uint32_t kDrawListLo    = 0x4828u, kShadowListLo  = 0x4800u;   /* head
 constexpr uint32_t kRefreshEntity = 0x0027FC18u;
 std::atomic<int> g_hide_cole{0};
 
-uint32_t entity_list_header(uint32_t lo)
+uint32_t entity_list_base()
 {
     const uint32_t t = vm_read32(kTitleToc - 0x7C0Cu);
     if (!data_ptr(t)) return 0;
     const uint32_t b = vm_read32(t - 0x7FD4u);
-    if (!data_ptr(b)) return 0;
-    return b + 0x10000u - lo;
+    return data_ptr(b) ? b : 0;
 }
 
 /* Take an entity slot out of one of the two lists.  True when it is out (now or already).  Main thread only. */
-bool entity_list_remove(uint32_t lo, uint32_t slot)
+bool entity_list_remove(uint32_t base, uint32_t lo, uint32_t slot)
 {
-    const uint32_t hdr = entity_list_header(lo);
-    if (!hdr) return false;
+    if (!base) return false;
+    const uint32_t hdr = base + 0x10000u - lo;
     const uint32_t arr = vm_read32(hdr), cnt = vm_read32(hdr + 4);
     if (!heap_ptr(arr) || cnt > 0x4000u) return false;
     const int32_t idx = (int32_t)vm_read32(slot + 4);
@@ -427,7 +428,7 @@ bool standin_live() { return s_si && s_rt_ok; }
  * Session 6 in-game test without this: spawned Zeke (enemy class) / Kessler (boss) attacked Cole, kept their own
  * pose beside him and the camera went wild. */
 std::atomic<uint32_t> g_frozen_actor{0};
-std::atomic<unsigned> g_freeze_skips{0};
+unsigned g_freeze_skips = 0;                    /* main-thread only diagnostic counter */
 bool freeze_hooks_install();
 uint32_t s_si_team = 0; bool s_si_team_set = false;    /* stand-in's own team (obj+0x8AC), restored on release */
 
@@ -969,8 +970,9 @@ void trainer_tick(void)
         const bool capturing_cole = s_si && !s_rt_ok && !(s_cap_cole.state == 2 && obj && s_cap_cole.model == model_id(obj));
         const bool hide = (hide_on || standin_live()) && !capturing_cole;
         if (obj && hide) {
-            const bool body = entity_list_remove(kDrawListLo, obj + kOffDrawSlot);
-            const bool shadow = entity_list_remove(kShadowListLo, obj + kOffShadowSlot);
+            const uint32_t list_base = entity_list_base();
+            const bool body = entity_list_remove(list_base, kDrawListLo, obj + kOffDrawSlot);
+            const bool shadow = entity_list_remove(list_base, kShadowListLo, obj + kOffShadowSlot);
             if (body && shadow && s_hidden != obj) {
                 s_hidden = obj;
                 std::fprintf(stderr, "[TRAINER] Cole hidden (obj 0x%08X)\n", obj);
@@ -1039,11 +1041,19 @@ enum Row {
 
 const char* kLocked = "not mapped yet";
 
-void set(uiov_trainer_row* o, int kind, const char* label, const char* value = "", int on = 0)
+inline void copy_field(char* dst, size_t cap, const char* src)
+{
+    const size_t n = std::strlen(src);
+    const size_t k = n < cap - 1 ? n : cap - 1;
+    std::memcpy(dst, src, k);
+    dst[k] = '\0';
+}
+
+inline void set(uiov_trainer_row* o, int kind, const char* label, const char* value = "", int on = 0)
 {
     o->kind = kind; o->on = on;
-    std::snprintf(o->label, sizeof o->label, "%s", label);
-    std::snprintf(o->value, sizeof o->value, "%s", value);
+    copy_field(o->label, sizeof o->label, label);
+    copy_field(o->value, sizeof o->value, value);
 }
 
 /* "killed 4" for 4 s after an action ran */
@@ -1266,7 +1276,7 @@ void trainer_entity_hook(ppu_context* ctx)
     if (TR_UNLIKELY(fz != 0u)) {
         const uint32_t E = (uint32_t)ctx->gpr[3] - (thunk ? kThunkAdj : 0u);
         if (heap_ptr(E) && TR_UNLIKELY(vm_read32(E + kEntActor) == fz)) {
-            g_freeze_skips.fetch_add(1, std::memory_order_relaxed);
+            ++g_freeze_skips;
             if (vm_read32(fz + kOffUpdEnt2) == E) standin_write_bones();   /* our pose at the game's update time */
             return;                                                         /* the caller does not use r3 */
         }

@@ -50,6 +50,14 @@ extern "C" volatile int g_ab_phase;
 #  define CARV_UNLIKELY(x) (x)
 #endif
 
+#if defined(_MSC_VER)
+#  define CARV_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define CARV_NOINLINE __attribute__((noinline))
+#else
+#  define CARV_NOINLINE
+#endif
+
 namespace carv {
 static uint8_t s_init = 0, s_vis = 0, s_phase = 0, s_k_active = 0, s_any = 0;
 /* 0 = uninitialized, 1 = initialized/inactive, 2 = initialized/active (hot-path single-byte state) */
@@ -60,7 +68,7 @@ static const uint32_t EA_SPAWN_MIN2 = 0x0076B564u, EA_SPAWN_VISR = 0x0076B580u; 
 static inline bool va(uint32_t a) { return a >= 0x10000u && a < 0xF0000000u && !(a & 3u); }
 static inline float rf(uint32_t a) { uint32_t u = vm_read32(a); float f; std::memcpy(&f, &u, 4); return f; }
 static inline void wf(uint32_t a, float f) { uint32_t u; std::memcpy(&u, &f, 4); vm_write32(a, u); }
-static void init()
+static CARV_NOINLINE void init()
 {
     if (s_init) return;
     s_init = 1;
@@ -154,6 +162,7 @@ static unsigned s_frame = 0;
 static float s_cam[3], s_cole[3];
 static uint32_t s_views[8]; static unsigned long s_vcalls[8];
 static uint32_t s_slot_obj[64];
+static int16_t s_slot_idx[64];
 /* stats (10 s windows) */
 static unsigned long s_spawn_n, s_spawn_front, s_spawn_lt60, s_despawn_n, s_vis_n, s_vis_new, s_vis_hist[16], s_spawn_hist[16];
 static unsigned long s_gen_new, s_gen_newvis, s_gen_newvis_near;
@@ -196,12 +205,17 @@ static void traffic_tick()
     for (int i = 0; i < n; i++) {
         const uint32_t sl = slots + 0x330u * (uint32_t)i;
         uint32_t obj = vm_read32(objs + 4u * (uint32_t)i);
-        if ((int32_t)vm_read32(sl + 0x180) == -1) obj = 0;
-        if (obj && !va(obj)) obj = 0;
+        if (obj && (!va(obj) || (int32_t)vm_read32(sl + 0x180) == -1)) obj = 0;
         const uint32_t prev = s_slot_obj[i];
         if (obj == prev) {
-            if (obj) { const uint32_t inst = vm_read32(obj + 0x11C);
-                if (va(inst)) { const int idx = find_or_add(inst); if (idx >= 0) s_tab_flags[idx] |= F_TRAFFIC; } }
+            if (obj) {
+                const uint32_t inst = vm_read32(obj + 0x11C);
+                if (va(inst)) {
+                    const int hint = s_slot_idx[i];
+                    const int idx = (hint >= 0 && s_tab_inst[hint] == inst) ? hint : find_or_add(inst);
+                    if (idx >= 0) { s_slot_idx[i] = (int16_t)idx; s_tab_flags[idx] |= F_TRAFFIC; }
+                }
+            }
             continue;
         }
         float p[3] = { 0.0f, 0.0f, 0.0f };
@@ -215,8 +229,10 @@ static void traffic_tick()
         if (obj) {
             const uint32_t inst = vm_read32(obj + 0x11C);
             uint32_t model = 0;
+            s_slot_idx[i] = -1;
             if (va(inst)) { model = vm_read32(inst); add_vmodel(model);
-                const int idx = find_or_add(inst); if (idx >= 0) s_tab_flags[idx] |= F_TRAFFIC; }
+                const int idx = find_or_add(inst);
+                if (idx >= 0) { s_slot_idx[i] = (int16_t)idx; s_tab_flags[idx] |= F_TRAFFIC; } }
             if (s_vis) {
                 const float dc = dist3(p, s_cam), ang = view_angle(p);
                 s_spawn_n++; if (ang < 50.0f) s_spawn_front++; if (dc < 6000.0f) s_spawn_lt60++;
@@ -225,6 +241,8 @@ static void traffic_tick()
                                         s_frame, i, obj, inst, model, p[0], p[1], p[2], dist3(p, s_cole), dc, ang, ang < 50.0f ? " FRONT" : "",
                                         rf(tm + 0xA0), (int)vm_read32(tm + 0x60));
             }
+        } else {
+            s_slot_idx[i] = -1;
         }
     }
 }
@@ -254,6 +272,27 @@ static void report()
     s_spawn_n = s_spawn_front = s_spawn_lt60 = s_despawn_n = s_vis_n = s_vis_new = 0;
     s_gen_new = s_gen_newvis = s_gen_newvis_near = 0;
     std::memset(s_vis_hist, 0, sizeof s_vis_hist); std::memset(s_spawn_hist, 0, sizeof s_spawn_hist); std::memset(s_vcalls, 0, sizeof s_vcalls);
+}
+
+static CARV_NOINLINE void vis_log_vehicle(unsigned fr, uint8_t flags, uint32_t inst, uint32_t view,
+                                          const InstMeta& e, float d, bool newvis)
+{
+    const uint32_t camp = vm_read32(view + 0x2E0);
+    const float cs = va(camp) ? rf(camp + 0x2A8) : 0.0f;
+    const uint32_t tab = 0x0078AD80u;
+    const float nearlim = (e.nearc < 7 ? rf(tab + 4u * e.nearc) : 0.0f) * cs;
+    const float farlim = (e.farc < 7 ? rf(tab + 4u * (e.farc + 1u)) : 0.0f) * cs;
+    std::fprintf(stderr, "[CARVIS] f%u VISIBLE %s inst 0x%08X model 0x%08X d %.0f (first query f%u d %.0f%s) cls %u/%u band %.0f..%.0f (x%.2f) lr 0x%08X cam-cole %.0f\n",
+                 fr, (flags & F_TRAFFIC) ? "traffic" : "parked/other", inst, e.model, d, e.first, e.dfirst,
+                 newvis ? " = NEW+VISIBLE" : "", e.nearc, e.farc, nearlim, farlim, cs, e.lr, dist3(s_cam, s_cole));
+}
+
+static CARV_NOINLINE void vis_log_generic(unsigned fr, uint32_t inst, const InstMeta& e, float d, uint8_t& flags)
+{
+    static unsigned long nlog = 0;
+    if (nlog++ < 400) std::fprintf(stderr, "[CARVIS] f%u generic new+visible inst 0x%08X model 0x%08X d %.0f cls %u/%u lr 0x%08X\n",
+                                   fr, inst, e.model, d, e.nearc, e.farc, e.lr);
+    flags |= F_QLOG;
 }
 
 static void frame_tick(unsigned fr)
@@ -374,17 +413,28 @@ extern "C" void car_v233_vis(ppu_context* ctx)
     const int vi = view_idx(view); s_vcalls[vi]++;
     { const uint32_t cam = vm_read32(view + 0x2E0);
       if (vi == 0 && va(cam)) { s_cam[0] = rf(cam + 0x9B0); s_cam[1] = rf(cam + 0x9B4); s_cam[2] = rf(cam + 0x9B8); } }
-    const bool valid = ((vm_read16(inst + 0x92) & vm_read32(view + 0x284)) & 7u) != 0;
     const int res = (int)(uint32_t)ctx->gpr[3];
     const int idx = find_or_add(inst);
     if (idx < 0) return;
     uint8_t& flags = s_tab_flags[idx];
     InstMeta& e = s_tab_meta[idx];
-    double d2 = ctx->fpr[31];
-    const bool veh = (flags & (F_TRAFFIC | F_MODEL)) || is_vmodel(vm_read32(inst));
-    if (veh && s_k_active && knobs_now()) d2 *= s_k2;   /* undo the scale for the log */
-    const float d = (valid && d2 >= 0) ? (float)std::sqrt(d2) : -1.0f;
+    bool veh_known = false, veh = false;
+    auto is_veh = [&]() -> bool {
+        if (!veh_known) {
+            veh = ((flags & (F_TRAFFIC | F_MODEL)) != 0u) || is_vmodel(vm_read32(inst));
+            veh_known = true;
+        }
+        return veh;
+    };
+    /* Distance/visibility only matters for a new lifetime or a first-visible result; skip it on repeated queries. */
+    auto calc_d = [&]() -> float {
+        const bool valid = ((vm_read16(inst + 0x92) & vm_read32(view + 0x284)) & 7u) != 0;
+        double d2 = ctx->fpr[31];
+        if (is_veh() && s_k_active && knobs_now()) d2 *= s_k2;   /* undo the scale for the log */
+        return (valid && d2 >= 0) ? (float)std::sqrt(d2) : -1.0f;
+    };
     if (!e.last || fr - e.last > 30) {   /* new lifetime */
+        const float d = calc_d();
         flags &= (F_TRAFFIC | F_MODEL); e.first = fr; e.vis = 0; e.dfirst = d; e.dvis = 0; e.view = (uint8_t)vi;
         e.nearc = vm_read8(inst + 0x2E); e.farc = vm_read8(inst + 0x2F); e.model = vm_read32(inst);
         e.lr = (uint32_t)vm_read64(ctx->gpr[1] + 0x170);
@@ -393,24 +443,15 @@ extern "C" void car_v233_vis(ppu_context* ctx)
     e.last = fr;
     if (vi != 0 || e.vis) return;          /* first-visible events: first view only */
     if (res != 1) return;
+    const float d = calc_d();
     e.vis = fr; e.dvis = d;
     const bool newvis = fr - e.first <= 2;
     if (newvis) { s_gen_newvis++; if (d >= 0 && d < 4000.0f) s_gen_newvis_near++; }
-    if (veh) {
+    if (is_veh()) {
         s_vis_n++; if (newvis) s_vis_new++;
         if (d >= 0) s_vis_hist[d >= 15000.0f ? 15 : (int)(d / 1000.0f)]++;
-        const uint32_t camp = vm_read32(view + 0x2E0);
-        const float cs = va(camp) ? rf(camp + 0x2A8) : 0.0f;
-        const uint32_t tab = 0x0078AD80u;
-        const float nearlim = (e.nearc < 7 ? rf(tab + 4u * e.nearc) : 0.0f) * cs;
-        const float farlim = (e.farc < 7 ? rf(tab + 4u * (e.farc + 1u)) : 0.0f) * cs;
-        std::fprintf(stderr, "[CARVIS] f%u VISIBLE %s inst 0x%08X model 0x%08X d %.0f (first query f%u d %.0f%s) cls %u/%u band %.0f..%.0f (x%.2f) lr 0x%08X cam-cole %.0f\n",
-                     fr, (flags & F_TRAFFIC) ? "traffic" : "parked/other", inst, e.model, d, e.first, e.dfirst,
-                     newvis ? " = NEW+VISIBLE" : "", e.nearc, e.farc, nearlim, farlim, cs, e.lr, dist3(s_cam, s_cole));
+        vis_log_vehicle(fr, flags, inst, view, e, d, newvis);
     } else if (newvis && d >= 0 && d < 4000.0f && !(flags & F_QLOG)) {
-        static unsigned long nlog = 0;
-        if (nlog++ < 400) std::fprintf(stderr, "[CARVIS] f%u generic new+visible inst 0x%08X model 0x%08X d %.0f cls %u/%u lr 0x%08X\n",
-                                       fr, inst, e.model, d, e.nearc, e.farc, e.lr);
-        flags |= F_QLOG;
+        vis_log_generic(fr, inst, e, d, flags);
     }
 }

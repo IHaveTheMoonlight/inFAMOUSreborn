@@ -401,27 +401,31 @@ static void pm_start()
 extern "C" int (*volatile g_pad_intro_skip_fn)(void);
 static std::atomic<uint32_t> g_movie_player_ea{0};
 
+static STUBS_NOINLINE void inf_intro_fmv_skip_log(uint32_t player, uint32_t req, int32_t state)
+{
+    std::fprintf(stderr, "[movie] Skipping intro FMV (player=0x%08X req=0x%08X state=%d)\n",
+                 player, req, state);
+}
+
 /* Cleanly skip startup intro FMVs (splash_*.bik / infamous_logo*.bik) on Enter/Start.
  * Writes -132 to movie_req+0x54 (the exact explicit-stop code used by func_001879E8),
  * so func_001857B4 exits, func_00184D90 closes Bink, func_00186220 releases the
  * fullscreen texture pool, and the boot loop advances immediately. */
 static int infamous_intro_fmv_skip(void)
 {
-    if (!vm_base) return 0;
+    if (STUBS_UNLIKELY(!vm_base)) return 0;
     const uint32_t player = g_movie_player_ea.load(std::memory_order_acquire);
     if (player < 0x10000u || player >= 0xC0000000u) return 0;
     const uint32_t req = vm_read32(player + 0x50u);
     if (req < 0x10000u || req >= 0xC0000000u) return 0;
-    const int32_t mtype    = (int32_t)vm_read32(req + 0x28u);
-    const int32_t state    = (int32_t)vm_read32(req + 0x1Cu);
-    const int32_t stop_err = (int32_t)vm_read32(req + 0x54u);
-    if (mtype == 2 && (state == 1 || state == 2) && stop_err == 0) {
-        vm_write32(req + 0x54u, (uint32_t)(int32_t)-132);
-        std::fprintf(stderr, "[movie] Skipping intro FMV (player=0x%08X req=0x%08X state=%d)\n",
-                     player, req, state);
-        return 1;
-    }
-    return 0;
+    /* Read the cheap rejection fields first; the movie player only skips while playing a movie. */
+    if ((int32_t)vm_read32(req + 0x28u) != 2) return 0;
+    const int32_t state = (int32_t)vm_read32(req + 0x1Cu);
+    if (state != 1 && state != 2) return 0;
+    if ((int32_t)vm_read32(req + 0x54u) != 0) return 0;
+    vm_write32(req + 0x54u, (uint32_t)(int32_t)-132);
+    inf_intro_fmv_skip_log(player, req, state);
+    return 1;
 }
 
 extern "C" void (*volatile g_savedata_post_load_fn)(void);
@@ -558,6 +562,12 @@ extern "C" void ps3_load_prx_modules(void)
  * next pass, after it has dropped the lock and the main thread has filled
  * the pointer in.
  * -----------------------------------------------------------------------*/
+static STUBS_NOINLINE void inf_movie_pool_log(uint32_t player, uint32_t pool)
+{
+    std::fprintf(stderr, "[infamous] movie texture pool player=0x%08X pool=0x%08X%s\n",
+                 player, pool, pool ? "" : " (not ready, retrying)");
+}
+
 uint32_t infamous_movie_pool(uint32_t player)
 {
     if (player >= 0x10000u && player < 0xC0000000u)
@@ -566,8 +576,7 @@ uint32_t infamous_movie_pool(uint32_t player)
     static int n = 0;
     if (STUBS_UNLIKELY(n < 8)) {
         n++;
-        std::fprintf(stderr, "[infamous] movie texture pool player=0x%08X pool=0x%08X%s\n",
-                     player, pool, pool ? "" : " (not ready, retrying)");
+        inf_movie_pool_log(player, pool);
     }
     return pool;
 }
@@ -614,35 +623,45 @@ static STUBS_NOINLINE void inf_cell_probe_log(unsigned long q, unsigned long nr,
     std::fprintf(stderr, "[CELL] v151 10s: %lu ready-queries (%lu not ready); %lu cells became ready, wait mean %.0f ms max %.0f ms; %d still waiting (oldest %.0f ms); %d ready bits\n",
                  q, nr, done, done ? sum_ms / done : 0.0, max_ms, nw, oldest, bits);
 }
+using InfCellClock = std::chrono::steady_clock;
+static bool s_cell_win0_init = false;
+static InfCellClock::time_point s_cell_win0{}, s_cell_first[128];
+static bool s_cell_waiting[128];
+static unsigned long s_cell_q = 0, s_cell_nr = 0, s_cell_done = 0;
+static double s_cell_sum_ms = 0, s_cell_max_ms = 0;
+static uint32_t s_cell_last_g = 0;
+
+/* Cold bookkeeping (state transition, clock sample, periodic summary); the per-query hot path is inline below. */
+static STUBS_NOINLINE void inf_cell_probe_slow(int32_t idx, int ready)
+{
+    using C = InfCellClock;
+    const C::time_point now = C::now();
+    if (STUBS_UNLIKELY(!s_cell_win0_init)) { s_cell_win0 = now; s_cell_win0_init = true; }
+    if (!ready) { if (!s_cell_waiting[idx]) { s_cell_waiting[idx] = true; s_cell_first[idx] = now; } }
+    else if (s_cell_waiting[idx]) {
+        s_cell_waiting[idx] = false; s_cell_done++;
+        const double ms = std::chrono::duration<double, std::milli>(now - s_cell_first[idx]).count();
+        s_cell_sum_ms += ms; if (ms > s_cell_max_ms) s_cell_max_ms = ms;
+    }
+    if (STUBS_UNLIKELY(now - s_cell_win0 >= std::chrono::seconds(10))) {
+        int nw = 0; double oldest = 0;
+        for (int i = 0; i < 128; i++) if (s_cell_waiting[i]) { nw++; double ms = std::chrono::duration<double, std::milli>(now - s_cell_first[i]).count(); if (ms > oldest) oldest = ms; }
+        int bits = 0;
+        if (s_cell_last_g) for (int w = 0; w < 4; w++) { bits += stubs_popcnt32(vm_read32(s_cell_last_g + 4u * w)); }
+        inf_cell_probe_log(s_cell_q, s_cell_nr, s_cell_done, s_cell_sum_ms, s_cell_max_ms, nw, oldest, bits);
+        s_cell_win0 = now; s_cell_q = s_cell_nr = s_cell_done = 0; s_cell_sum_ms = s_cell_max_ms = 0;
+    }
+}
 extern "C" void inf_cell_probe(uint32_t g, int32_t idx, int ready)
 {
     static int on = -1;
     if (STUBS_UNLIKELY(on < 0)) { const char* e = std::getenv("CELL_PROBE"); on = (e && *e == '0') ? 0 : 1; }
     if (STUBS_UNLIKELY(!on || idx < 0 || idx >= 128)) return;
-    using C = std::chrono::steady_clock;
-    static bool win0_init = false;
-    static C::time_point win0{}, first[128]; static bool waiting[128];
-    static unsigned long q = 0, nr = 0, done = 0; static double sum_ms = 0, max_ms = 0; static uint32_t last_g = 0;
-    q++; last_g = g;
-    if (!ready) nr++;
-    const bool transition = (!ready && !waiting[idx]) || (ready && waiting[idx]);
-    if (STUBS_LIKELY(!transition && win0_init && (q & 255u) != 0u)) return;
-    const C::time_point now = C::now();
-    if (STUBS_UNLIKELY(!win0_init)) { win0 = now; win0_init = true; }
-    if (!ready) { if (!waiting[idx]) { waiting[idx] = true; first[idx] = now; } }
-    else if (waiting[idx]) {
-        waiting[idx] = false; done++;
-        const double ms = std::chrono::duration<double, std::milli>(now - first[idx]).count();
-        sum_ms += ms; if (ms > max_ms) max_ms = ms;
-    }
-    if (STUBS_UNLIKELY(now - win0 >= std::chrono::seconds(10))) {
-        int nw = 0; double oldest = 0;
-        for (int i = 0; i < 128; i++) if (waiting[i]) { nw++; double ms = std::chrono::duration<double, std::milli>(now - first[i]).count(); if (ms > oldest) oldest = ms; }
-        int bits = 0;
-        if (last_g) for (int w = 0; w < 4; w++) { bits += stubs_popcnt32(vm_read32(last_g + 4u * w)); }
-        inf_cell_probe_log(q, nr, done, sum_ms, max_ms, nw, oldest, bits);
-        win0 = now; q = nr = done = 0; sum_ms = max_ms = 0;
-    }
+    s_cell_q++; s_cell_last_g = g;
+    if (!ready) s_cell_nr++;
+    const bool transition = (!ready && !s_cell_waiting[idx]) || (ready && s_cell_waiting[idx]);
+    if (STUBS_LIKELY(!transition && s_cell_win0_init && (s_cell_q & 255u) != 0u)) return;
+    inf_cell_probe_slow(idx, ready);
 }
 
 /* ============================================================================================================

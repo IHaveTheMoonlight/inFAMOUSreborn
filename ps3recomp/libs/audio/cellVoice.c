@@ -35,9 +35,10 @@ typedef struct {
     int initialized;
     int started;
     u32 ports_used;
-    u8 _pad_cacheline[52];   /* 12 -> 64 bytes */
+    int trace;           /* -1 = unresolved; PS3_VERBOSE truthy enables logs */
+    u8 _pad_cacheline[48];   /* 16 -> 64 bytes */
 } VoiceState;
-static VOICE_ALIGN64 VoiceState s_state;
+static VOICE_ALIGN64 VoiceState s_state = { 0, 0, 0, -1, { 0 } };   /* trace starts unresolved */
 
 /* One cache line per port slot so idle port probes touch one line. */
 typedef struct {
@@ -69,18 +70,17 @@ static inline int voice_first_free_port(void)
 #endif
 }
 
-/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
-static int s_voice_trace = -1;
+/* Cached opt-in trace flag shares the hot state cache line (as in cellMic). */
 static PPU_MEM_NOINLINE int voice_trace_resolve(void)
 {
     const char* e = getenv("PS3_VERBOSE");
     const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
-    VOICE_STORE_RLX32(&s_voice_trace, v);
+    VOICE_STORE_RLX32(&s_state.trace, v);
     return v;
 }
 static inline int voice_trace_on(void)
 {
-    const int v = VOICE_LOAD_RLX32(&s_voice_trace);
+    const int v = VOICE_LOAD_RLX32(&s_state.trace);
     if (PPU_MEM_UNLIKELY(v < 0)) return voice_trace_resolve();
     return v;
 }

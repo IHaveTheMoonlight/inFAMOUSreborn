@@ -34,7 +34,7 @@ typedef struct {
     int trace;           /* -1 = unresolved; PS3_VERBOSE truthy enables logs */
     u8 _pad_cacheline[56];   /* 8 -> 64 bytes */
 } MicState;
-static MIC_ALIGN64 MicState s_state;
+static MIC_ALIGN64 MicState s_state = { 0, -1, { 0 } };   /* trace starts unresolved */
 
 static PPU_MEM_NOINLINE int mic_trace_resolve(void)
 {

@@ -981,6 +981,24 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
         const __m256 v_lvl = _mm256_set1_ps(level);
         const u32 nfloats = nsamples * 2u;
         u32 i = 0;
+        for (; i + 32 <= nfloats; i += 32) {
+            const __m256i r0 = _mm256_loadu_si256((const __m256i*)(src + i));
+            const __m256i r1 = _mm256_loadu_si256((const __m256i*)(src + i + 8));
+            const __m256i r2 = _mm256_loadu_si256((const __m256i*)(src + i + 16));
+            const __m256i r3 = _mm256_loadu_si256((const __m256i*)(src + i + 24));
+            _mm256_storeu_si256((__m256i*)(src + i),      v_fill);
+            _mm256_storeu_si256((__m256i*)(src + i + 8),  v_fill);
+            _mm256_storeu_si256((__m256i*)(src + i + 16), v_fill);
+            _mm256_storeu_si256((__m256i*)(src + i + 24), v_fill);
+            __m256 v0 = _mm256_castsi256_ps(_mm256_shuffle_epi8(r0, shuf));
+            __m256 v1 = _mm256_castsi256_ps(_mm256_shuffle_epi8(r1, shuf));
+            __m256 v2 = _mm256_castsi256_ps(_mm256_shuffle_epi8(r2, shuf));
+            __m256 v3 = _mm256_castsi256_ps(_mm256_shuffle_epi8(r3, shuf));
+            _mm256_storeu_ps(dst + i,      _mm256_mul_ps(v0, v_lvl));
+            _mm256_storeu_ps(dst + i + 8,  _mm256_mul_ps(v1, v_lvl));
+            _mm256_storeu_ps(dst + i + 16, _mm256_mul_ps(v2, v_lvl));
+            _mm256_storeu_ps(dst + i + 24, _mm256_mul_ps(v3, v_lvl));
+        }
         for (; i + 16 <= nfloats; i += 16) {
             const __m256i r0 = _mm256_loadu_si256((const __m256i*)(src + i));
             const __m256i r1 = _mm256_loadu_si256((const __m256i*)(src + i + 8));
@@ -1009,6 +1027,24 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
         const __m256 v_lvl = _mm256_set1_ps(level);
         const __m128 v_lvl4 = _mm_set1_ps(level);
         u32 s = 0;
+        for (; s + 16 <= nsamples; s += 16) {
+            const __m256i raw0 = _mm256_loadu_si256((const __m256i*)(src + s));
+            const __m256i raw1 = _mm256_loadu_si256((const __m256i*)(src + s + 8));
+            _mm256_storeu_si256((__m256i*)(src + s),     v_fill);
+            _mm256_storeu_si256((__m256i*)(src + s + 8), v_fill);
+            __m256 v0 = _mm256_mul_ps(
+                _mm256_castsi256_ps(_mm256_shuffle_epi8(raw0, shuf)), v_lvl);
+            __m256 v1 = _mm256_mul_ps(
+                _mm256_castsi256_ps(_mm256_shuffle_epi8(raw1, shuf)), v_lvl);
+            __m256 lo0 = _mm256_unpacklo_ps(v0, v0);
+            __m256 hi0 = _mm256_unpackhi_ps(v0, v0);
+            __m256 lo1 = _mm256_unpacklo_ps(v1, v1);
+            __m256 hi1 = _mm256_unpackhi_ps(v1, v1);
+            _mm256_storeu_ps(dst + s * 2u + 0,  _mm256_permute2f128_ps(lo0, hi0, 0x20));
+            _mm256_storeu_ps(dst + s * 2u + 8,  _mm256_permute2f128_ps(lo0, hi0, 0x31));
+            _mm256_storeu_ps(dst + s * 2u + 16, _mm256_permute2f128_ps(lo1, hi1, 0x20));
+            _mm256_storeu_ps(dst + s * 2u + 24, _mm256_permute2f128_ps(lo1, hi1, 0x31));
+        }
         for (; s + 8 <= nsamples; s += 8) {
             const __m256i raw = _mm256_loadu_si256((const __m256i*)(src + s));
             _mm256_storeu_si256((__m256i*)(src + s), v_fill);
@@ -1067,6 +1103,24 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
         const __m128 v_lvl = _mm_set1_ps(level);
         const u32 nfloats = nsamples * 2u;
         u32 i = 0;
+        for (; i + 16 <= nfloats; i += 16) {
+            const __m128i r0 = _mm_loadu_si128((const __m128i*)(src + i));
+            const __m128i r1 = _mm_loadu_si128((const __m128i*)(src + i + 4));
+            const __m128i r2 = _mm_loadu_si128((const __m128i*)(src + i + 8));
+            const __m128i r3 = _mm_loadu_si128((const __m128i*)(src + i + 12));
+            _mm_storeu_si128((__m128i*)(src + i),      v_fill);
+            _mm_storeu_si128((__m128i*)(src + i + 4),  v_fill);
+            _mm_storeu_si128((__m128i*)(src + i + 8),  v_fill);
+            _mm_storeu_si128((__m128i*)(src + i + 12), v_fill);
+            __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(r0, shuf));
+            __m128 v1 = _mm_castsi128_ps(_mm_shuffle_epi8(r1, shuf));
+            __m128 v2 = _mm_castsi128_ps(_mm_shuffle_epi8(r2, shuf));
+            __m128 v3 = _mm_castsi128_ps(_mm_shuffle_epi8(r3, shuf));
+            _mm_storeu_ps(dst + i,      _mm_mul_ps(v0, v_lvl));
+            _mm_storeu_ps(dst + i + 4,  _mm_mul_ps(v1, v_lvl));
+            _mm_storeu_ps(dst + i + 8,  _mm_mul_ps(v2, v_lvl));
+            _mm_storeu_ps(dst + i + 12, _mm_mul_ps(v3, v_lvl));
+        }
         for (; i + 8 <= nfloats; i += 8) {
             const __m128i r0 = _mm_loadu_si128((const __m128i*)(src + i));
             const __m128i r1 = _mm_loadu_si128((const __m128i*)(src + i + 4));
@@ -1090,6 +1144,28 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
         const __m128i v_fill = _mm_set1_epi32((int)fill_u32);
         const __m128 v_lvl = _mm_set1_ps(level);
         u32 s = 0;
+        for (; s + 16 <= nsamples; s += 16) {
+            const __m128i r0 = _mm_loadu_si128((const __m128i*)(src + s));
+            const __m128i r1 = _mm_loadu_si128((const __m128i*)(src + s + 4));
+            const __m128i r2 = _mm_loadu_si128((const __m128i*)(src + s + 8));
+            const __m128i r3 = _mm_loadu_si128((const __m128i*)(src + s + 12));
+            _mm_storeu_si128((__m128i*)(src + s),      v_fill);
+            _mm_storeu_si128((__m128i*)(src + s + 4),  v_fill);
+            _mm_storeu_si128((__m128i*)(src + s + 8),  v_fill);
+            _mm_storeu_si128((__m128i*)(src + s + 12), v_fill);
+            __m128 v0 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r0, shuf)), v_lvl);
+            __m128 v1 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r1, shuf)), v_lvl);
+            __m128 v2 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r2, shuf)), v_lvl);
+            __m128 v3 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r3, shuf)), v_lvl);
+            _mm_storeu_ps(dst + s * 2u + 0,  _mm_unpacklo_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 4,  _mm_unpackhi_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 8,  _mm_unpacklo_ps(v1, v1));
+            _mm_storeu_ps(dst + s * 2u + 12, _mm_unpackhi_ps(v1, v1));
+            _mm_storeu_ps(dst + s * 2u + 16, _mm_unpacklo_ps(v2, v2));
+            _mm_storeu_ps(dst + s * 2u + 20, _mm_unpackhi_ps(v2, v2));
+            _mm_storeu_ps(dst + s * 2u + 24, _mm_unpacklo_ps(v3, v3));
+            _mm_storeu_ps(dst + s * 2u + 28, _mm_unpackhi_ps(v3, v3));
+        }
         for (; s + 8 <= nsamples; s += 8) {
             const __m128i r0 = _mm_loadu_si128((const __m128i*)(src + s));
             const __m128i r1 = _mm_loadu_si128((const __m128i*)(src + s + 4));
@@ -1146,7 +1222,30 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
         const __m128i v_fill = _mm_set1_epi32((int)fill_u32);
         const __m128 v_lvl = _mm_set1_ps(level);
         const u32 nfloats = nsamples * 2u;
-        for (u32 i = 0; i < nfloats; i += 4) {
+        u32 i = 0;
+        for (; i + 16 <= nfloats; i += 16) {
+            __m128 v0 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + i),      v_lvl);
+            __m128 v1 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + i + 4),  v_lvl);
+            __m128 v2 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + i + 8),  v_lvl);
+            __m128 v3 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + i + 12), v_lvl);
+            _mm_storeu_si128((__m128i*)(src + i),      v_fill);
+            _mm_storeu_si128((__m128i*)(src + i + 4),  v_fill);
+            _mm_storeu_si128((__m128i*)(src + i + 8),  v_fill);
+            _mm_storeu_si128((__m128i*)(src + i + 12), v_fill);
+            _mm_storeu_ps(dst + i,      v0);
+            _mm_storeu_ps(dst + i + 4,  v1);
+            _mm_storeu_ps(dst + i + 8,  v2);
+            _mm_storeu_ps(dst + i + 12, v3);
+        }
+        for (; i + 8 <= nfloats; i += 8) {
+            __m128 v0 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + i),     v_lvl);
+            __m128 v1 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + i + 4), v_lvl);
+            _mm_storeu_si128((__m128i*)(src + i),     v_fill);
+            _mm_storeu_si128((__m128i*)(src + i + 4), v_fill);
+            _mm_storeu_ps(dst + i,     v0);
+            _mm_storeu_ps(dst + i + 4, v1);
+        }
+        for (; i + 4 <= nfloats; i += 4) {
             __m128 v = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + i), v_lvl);
             _mm_storeu_si128((__m128i*)(src + i), v_fill);
             _mm_storeu_ps(dst + i, v);
@@ -1156,7 +1255,36 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
     if (nch <= 1 && (nsamples & 3u) == 0) {
         const __m128i v_fill = _mm_set1_epi32((int)fill_u32);
         const __m128 v_lvl = _mm_set1_ps(level);
-        for (u32 s = 0; s < nsamples; s += 4) {
+        u32 s = 0;
+        for (; s + 16 <= nsamples; s += 16) {
+            __m128 v0 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + s),      v_lvl);
+            __m128 v1 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + s + 4),  v_lvl);
+            __m128 v2 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + s + 8),  v_lvl);
+            __m128 v3 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + s + 12), v_lvl);
+            _mm_storeu_si128((__m128i*)(src + s),      v_fill);
+            _mm_storeu_si128((__m128i*)(src + s + 4),  v_fill);
+            _mm_storeu_si128((__m128i*)(src + s + 8),  v_fill);
+            _mm_storeu_si128((__m128i*)(src + s + 12), v_fill);
+            _mm_storeu_ps(dst + s * 2u + 0,  _mm_unpacklo_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 4,  _mm_unpackhi_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 8,  _mm_unpacklo_ps(v1, v1));
+            _mm_storeu_ps(dst + s * 2u + 12, _mm_unpackhi_ps(v1, v1));
+            _mm_storeu_ps(dst + s * 2u + 16, _mm_unpacklo_ps(v2, v2));
+            _mm_storeu_ps(dst + s * 2u + 20, _mm_unpackhi_ps(v2, v2));
+            _mm_storeu_ps(dst + s * 2u + 24, _mm_unpacklo_ps(v3, v3));
+            _mm_storeu_ps(dst + s * 2u + 28, _mm_unpackhi_ps(v3, v3));
+        }
+        for (; s + 8 <= nsamples; s += 8) {
+            __m128 v0 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + s),     v_lvl);
+            __m128 v1 = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + s + 4), v_lvl);
+            _mm_storeu_si128((__m128i*)(src + s),     v_fill);
+            _mm_storeu_si128((__m128i*)(src + s + 4), v_fill);
+            _mm_storeu_ps(dst + s * 2u + 0,  _mm_unpacklo_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 4,  _mm_unpackhi_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 8,  _mm_unpacklo_ps(v1, v1));
+            _mm_storeu_ps(dst + s * 2u + 12, _mm_unpackhi_ps(v1, v1));
+        }
+        for (; s < nsamples; s += 4) {
             __m128 v = _mm_mul_ps(audio_sse2_ld_be_f32x4(src + s), v_lvl);
             _mm_storeu_si128((__m128i*)(src + s), v_fill);
             _mm_storeu_ps(dst + s * 2u + 0, _mm_unpacklo_ps(v, v));
@@ -1588,6 +1716,231 @@ static void audio_clamp_f32_fast(float* buf, u32 count)
     }
 }
 
+/* Fused first-port store + clamp: clamp(0.0f + src[i]) in one pass.  Exact
+ * per-lane equivalent of audio_store_from_zero_f32_fast + audio_clamp_f32_fast
+ * (same NaN and -0.0 handling via min(1, v) / max(-1, v) operand order). */
+static void audio_store_from_zero_clamped_f32_fast(float* dst, const float* src, u32 count)
+{
+    u32 i = 0;
+#if defined(__AVX2__)
+    const __m256 z    = _mm256_setzero_ps();
+    const __m256 v_hi = _mm256_set1_ps(1.0f);
+    const __m256 v_lo = _mm256_set1_ps(-1.0f);
+    for (; i + 32 <= count; i += 32) {
+        __m256 v0 = _mm256_add_ps(z, _mm256_loadu_ps(src + i));
+        __m256 v1 = _mm256_add_ps(z, _mm256_loadu_ps(src + i + 8));
+        __m256 v2 = _mm256_add_ps(z, _mm256_loadu_ps(src + i + 16));
+        __m256 v3 = _mm256_add_ps(z, _mm256_loadu_ps(src + i + 24));
+        v0 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v0));
+        v1 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v1));
+        v2 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v2));
+        v3 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v3));
+        _mm256_storeu_ps(dst + i,      v0);
+        _mm256_storeu_ps(dst + i + 8,  v1);
+        _mm256_storeu_ps(dst + i + 16, v2);
+        _mm256_storeu_ps(dst + i + 24, v3);
+    }
+    for (; i + 16 <= count; i += 16) {
+        __m256 v0 = _mm256_add_ps(z, _mm256_loadu_ps(src + i));
+        __m256 v1 = _mm256_add_ps(z, _mm256_loadu_ps(src + i + 8));
+        v0 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v0));
+        v1 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v1));
+        _mm256_storeu_ps(dst + i,     v0);
+        _mm256_storeu_ps(dst + i + 8, v1);
+    }
+    for (; i + 8 <= count; i += 8) {
+        __m256 v = _mm256_add_ps(z, _mm256_loadu_ps(src + i));
+        v = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v));
+        _mm256_storeu_ps(dst + i, v);
+    }
+#elif defined(__SSE2__)
+    const __m128 z    = _mm_setzero_ps();
+    const __m128 v_hi = _mm_set1_ps(1.0f);
+    const __m128 v_lo = _mm_set1_ps(-1.0f);
+    for (; i + 16 <= count; i += 16) {
+        __m128 v0 = _mm_add_ps(z, _mm_loadu_ps(src + i));
+        __m128 v1 = _mm_add_ps(z, _mm_loadu_ps(src + i + 4));
+        __m128 v2 = _mm_add_ps(z, _mm_loadu_ps(src + i + 8));
+        __m128 v3 = _mm_add_ps(z, _mm_loadu_ps(src + i + 12));
+        v0 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v0));
+        v1 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v1));
+        v2 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v2));
+        v3 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v3));
+        _mm_storeu_ps(dst + i,      v0);
+        _mm_storeu_ps(dst + i + 4,  v1);
+        _mm_storeu_ps(dst + i + 8,  v2);
+        _mm_storeu_ps(dst + i + 12, v3);
+    }
+    for (; i + 8 <= count; i += 8) {
+        __m128 v0 = _mm_add_ps(z, _mm_loadu_ps(src + i));
+        __m128 v1 = _mm_add_ps(z, _mm_loadu_ps(src + i + 4));
+        v0 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v0));
+        v1 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v1));
+        _mm_storeu_ps(dst + i,     v0);
+        _mm_storeu_ps(dst + i + 4, v1);
+    }
+    for (; i + 4 <= count; i += 4) {
+        __m128 v = _mm_add_ps(z, _mm_loadu_ps(src + i));
+        v = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v));
+        _mm_storeu_ps(dst + i, v);
+    }
+#elif AUDIO_NEON
+    const float32x4_t z    = vdupq_n_f32(0.0f);
+    const float32x4_t v_hi = vdupq_n_f32(1.0f);
+    const float32x4_t v_lo = vdupq_n_f32(-1.0f);
+    for (; i + 16 <= count; i += 16) {
+        float32x4_t v0 = vaddq_f32(z, vld1q_f32(src + i));
+        float32x4_t v1 = vaddq_f32(z, vld1q_f32(src + i + 4));
+        float32x4_t v2 = vaddq_f32(z, vld1q_f32(src + i + 8));
+        float32x4_t v3 = vaddq_f32(z, vld1q_f32(src + i + 12));
+        v0 = vbslq_f32(vcgtq_f32(v0, v_hi), v_hi, v0);
+        v1 = vbslq_f32(vcgtq_f32(v1, v_hi), v_hi, v1);
+        v2 = vbslq_f32(vcgtq_f32(v2, v_hi), v_hi, v2);
+        v3 = vbslq_f32(vcgtq_f32(v3, v_hi), v_hi, v3);
+        v0 = vbslq_f32(vcltq_f32(v0, v_lo), v_lo, v0);
+        v1 = vbslq_f32(vcltq_f32(v1, v_lo), v_lo, v1);
+        v2 = vbslq_f32(vcltq_f32(v2, v_lo), v_lo, v2);
+        v3 = vbslq_f32(vcltq_f32(v3, v_lo), v_lo, v3);
+        vst1q_f32(dst + i,      v0);
+        vst1q_f32(dst + i + 4,  v1);
+        vst1q_f32(dst + i + 8,  v2);
+        vst1q_f32(dst + i + 12, v3);
+    }
+    for (; i + 8 <= count; i += 8) {
+        float32x4_t v0 = vaddq_f32(z, vld1q_f32(src + i));
+        float32x4_t v1 = vaddq_f32(z, vld1q_f32(src + i + 4));
+        v0 = vbslq_f32(vcgtq_f32(v0, v_hi), v_hi, v0);
+        v1 = vbslq_f32(vcgtq_f32(v1, v_hi), v_hi, v1);
+        v0 = vbslq_f32(vcltq_f32(v0, v_lo), v_lo, v0);
+        v1 = vbslq_f32(vcltq_f32(v1, v_lo), v_lo, v1);
+        vst1q_f32(dst + i,     v0);
+        vst1q_f32(dst + i + 4, v1);
+    }
+    for (; i + 4 <= count; i += 4) {
+        float32x4_t v = vaddq_f32(z, vld1q_f32(src + i));
+        v = vbslq_f32(vcgtq_f32(v, v_hi), v_hi, v);
+        v = vbslq_f32(vcltq_f32(v, v_lo), v_lo, v);
+        vst1q_f32(dst + i, v);
+    }
+#endif
+    for (; i < count; i++) {
+        float v = 0.0f + src[i];
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        dst[i] = v;
+    }
+}
+
+/* Fused last-port accumulate + clamp: clamp(acc[i] + src[i]) in one pass. */
+static void audio_accumulate_clamped_f32_fast(float* acc, const float* src, u32 count)
+{
+    u32 i = 0;
+#if defined(__AVX2__)
+    const __m256 v_hi = _mm256_set1_ps(1.0f);
+    const __m256 v_lo = _mm256_set1_ps(-1.0f);
+    for (; i + 32 <= count; i += 32) {
+        __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(acc + i),      _mm256_loadu_ps(src + i));
+        __m256 v1 = _mm256_add_ps(_mm256_loadu_ps(acc + i + 8),  _mm256_loadu_ps(src + i + 8));
+        __m256 v2 = _mm256_add_ps(_mm256_loadu_ps(acc + i + 16), _mm256_loadu_ps(src + i + 16));
+        __m256 v3 = _mm256_add_ps(_mm256_loadu_ps(acc + i + 24), _mm256_loadu_ps(src + i + 24));
+        v0 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v0));
+        v1 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v1));
+        v2 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v2));
+        v3 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v3));
+        _mm256_storeu_ps(acc + i,      v0);
+        _mm256_storeu_ps(acc + i + 8,  v1);
+        _mm256_storeu_ps(acc + i + 16, v2);
+        _mm256_storeu_ps(acc + i + 24, v3);
+    }
+    for (; i + 16 <= count; i += 16) {
+        __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(acc + i),     _mm256_loadu_ps(src + i));
+        __m256 v1 = _mm256_add_ps(_mm256_loadu_ps(acc + i + 8), _mm256_loadu_ps(src + i + 8));
+        v0 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v0));
+        v1 = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v1));
+        _mm256_storeu_ps(acc + i,     v0);
+        _mm256_storeu_ps(acc + i + 8, v1);
+    }
+    for (; i + 8 <= count; i += 8) {
+        __m256 v = _mm256_add_ps(_mm256_loadu_ps(acc + i), _mm256_loadu_ps(src + i));
+        v = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, v));
+        _mm256_storeu_ps(acc + i, v);
+    }
+#elif defined(__SSE2__)
+    const __m128 v_hi = _mm_set1_ps(1.0f);
+    const __m128 v_lo = _mm_set1_ps(-1.0f);
+    for (; i + 16 <= count; i += 16) {
+        __m128 v0 = _mm_add_ps(_mm_loadu_ps(acc + i),      _mm_loadu_ps(src + i));
+        __m128 v1 = _mm_add_ps(_mm_loadu_ps(acc + i + 4),  _mm_loadu_ps(src + i + 4));
+        __m128 v2 = _mm_add_ps(_mm_loadu_ps(acc + i + 8),  _mm_loadu_ps(src + i + 8));
+        __m128 v3 = _mm_add_ps(_mm_loadu_ps(acc + i + 12), _mm_loadu_ps(src + i + 12));
+        v0 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v0));
+        v1 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v1));
+        v2 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v2));
+        v3 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v3));
+        _mm_storeu_ps(acc + i,      v0);
+        _mm_storeu_ps(acc + i + 4,  v1);
+        _mm_storeu_ps(acc + i + 8,  v2);
+        _mm_storeu_ps(acc + i + 12, v3);
+    }
+    for (; i + 8 <= count; i += 8) {
+        __m128 v0 = _mm_add_ps(_mm_loadu_ps(acc + i),     _mm_loadu_ps(src + i));
+        __m128 v1 = _mm_add_ps(_mm_loadu_ps(acc + i + 4), _mm_loadu_ps(src + i + 4));
+        v0 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v0));
+        v1 = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v1));
+        _mm_storeu_ps(acc + i,     v0);
+        _mm_storeu_ps(acc + i + 4, v1);
+    }
+    for (; i + 4 <= count; i += 4) {
+        __m128 v = _mm_add_ps(_mm_loadu_ps(acc + i), _mm_loadu_ps(src + i));
+        v = _mm_max_ps(v_lo, _mm_min_ps(v_hi, v));
+        _mm_storeu_ps(acc + i, v);
+    }
+#elif AUDIO_NEON
+    const float32x4_t v_hi = vdupq_n_f32(1.0f);
+    const float32x4_t v_lo = vdupq_n_f32(-1.0f);
+    for (; i + 16 <= count; i += 16) {
+        float32x4_t v0 = vaddq_f32(vld1q_f32(acc + i),      vld1q_f32(src + i));
+        float32x4_t v1 = vaddq_f32(vld1q_f32(acc + i + 4),  vld1q_f32(src + i + 4));
+        float32x4_t v2 = vaddq_f32(vld1q_f32(acc + i + 8),  vld1q_f32(src + i + 8));
+        float32x4_t v3 = vaddq_f32(vld1q_f32(acc + i + 12), vld1q_f32(src + i + 12));
+        v0 = vbslq_f32(vcgtq_f32(v0, v_hi), v_hi, v0);
+        v1 = vbslq_f32(vcgtq_f32(v1, v_hi), v_hi, v1);
+        v2 = vbslq_f32(vcgtq_f32(v2, v_hi), v_hi, v2);
+        v3 = vbslq_f32(vcgtq_f32(v3, v_hi), v_hi, v3);
+        v0 = vbslq_f32(vcltq_f32(v0, v_lo), v_lo, v0);
+        v1 = vbslq_f32(vcltq_f32(v1, v_lo), v_lo, v1);
+        v2 = vbslq_f32(vcltq_f32(v2, v_lo), v_lo, v2);
+        v3 = vbslq_f32(vcltq_f32(v3, v_lo), v_lo, v3);
+        vst1q_f32(acc + i,      v0);
+        vst1q_f32(acc + i + 4,  v1);
+        vst1q_f32(acc + i + 8,  v2);
+        vst1q_f32(acc + i + 12, v3);
+    }
+    for (; i + 8 <= count; i += 8) {
+        float32x4_t v0 = vaddq_f32(vld1q_f32(acc + i),     vld1q_f32(src + i));
+        float32x4_t v1 = vaddq_f32(vld1q_f32(acc + i + 4), vld1q_f32(src + i + 4));
+        v0 = vbslq_f32(vcgtq_f32(v0, v_hi), v_hi, v0);
+        v1 = vbslq_f32(vcgtq_f32(v1, v_hi), v_hi, v1);
+        v0 = vbslq_f32(vcltq_f32(v0, v_lo), v_lo, v0);
+        v1 = vbslq_f32(vcltq_f32(v1, v_lo), v_lo, v1);
+        vst1q_f32(acc + i,     v0);
+        vst1q_f32(acc + i + 4, v1);
+    }
+    for (; i + 4 <= count; i += 4) {
+        float32x4_t v = vaddq_f32(vld1q_f32(acc + i), vld1q_f32(src + i));
+        v = vbslq_f32(vcgtq_f32(v, v_hi), v_hi, v);
+        v = vbslq_f32(vcltq_f32(v, v_lo), v_lo, v);
+        vst1q_f32(acc + i, v);
+    }
+#endif
+    for (; i < count; i++) {
+        float v = acc[i] + src[i];
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        acc[i] = v;
+    }
+}
+
 static inline void audio_dot_energy_f32_d(const float* a, const float* b, u32 n,
                                           double* out_dot, double* out_eb)
 {
@@ -1776,6 +2129,8 @@ static unsigned long long s_n_late_waits, s_n_late_gaps, s_late_wait_us;
  * AUDIO_PLC=0 still turns concealment off entirely. */
 #define PLC_HB 4
 static AUDIO_ALIGN64 float s_plc_hist[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2 * PLC_HB];
+static u8  s_plc_head[CELL_AUDIO_PORT_MAX];  /* next history ring slot to write */
+static AUDIO_ALIGN64 float s_plc_lin[CELL_AUDIO_BLOCK_SAMPLES * 2 * PLC_HB];
 static u32 s_plc_L[CELL_AUDIO_PORT_MAX], s_plc_pos[CELL_AUDIO_PORT_MAX];
 static float s_plc_dc[CELL_AUDIO_PORT_MAX][2];
 static AUDIO_ALIGN64 float s_port_tmp[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2];
@@ -1783,6 +2138,38 @@ static int s_plc_run[CELL_AUDIO_PORT_MAX], s_plc_have[CELL_AUDIO_PORT_MAX];
 static unsigned long long s_n_plc_conceal, s_n_plc_fadein;
 static AUDIO_ALIGN64 float s_plc3_xf_lut[128];
 static int   s_plc3_xf_init = 0;
+
+/* PLC history is a 4-block ring so delivering a normal block only copies the
+ * new 2 KB block instead of memmoving the whole 8 KB history window.  The
+ * linear view is materialized only on the rare concealment/fade-in paths. */
+#define PLC_RING_MASK (PLC_HB - 1u)
+static inline float* audio_plc_tail_slot(int p)
+{
+    return s_plc_hist[p] + (size_t)(s_plc_head[p] & PLC_RING_MASK) *
+                            (CELL_AUDIO_BLOCK_SAMPLES * 2u);
+}
+static inline void audio_plc_commit_slot(int p)
+{
+    s_plc_head[p] = (u8)((s_plc_head[p] + 1u) & PLC_RING_MASK);
+}
+static inline void audio_plc_append_block(int p, const float* blk)
+{
+    memcpy(audio_plc_tail_slot(p), blk,
+           CELL_AUDIO_BLOCK_SAMPLES * 2u * sizeof(float));
+    audio_plc_commit_slot(p);
+}
+static inline float* audio_plc_linear(int p)
+{
+    const u32 per = CELL_AUDIO_BLOCK_SAMPLES * 2u;
+    const u32 h = s_plc_head[p] & PLC_RING_MASK;
+    const float* ring = s_plc_hist[p];
+    memcpy(s_plc_lin + 0u * per, ring + ((h + 0u) & PLC_RING_MASK) * per, per * sizeof(float));
+    memcpy(s_plc_lin + 1u * per, ring + ((h + 1u) & PLC_RING_MASK) * per, per * sizeof(float));
+    memcpy(s_plc_lin + 2u * per, ring + ((h + 2u) & PLC_RING_MASK) * per, per * sizeof(float));
+    memcpy(s_plc_lin + 3u * per, ring + ((h + 3u) & PLC_RING_MASK) * per, per * sizeof(float));
+    return s_plc_lin;
+}
+
 static PPU_MEM_NOINLINE const float* audio_plc3_xf_lut(void)
 {
     if (__builtin_expect(!s_plc3_xf_init, 0)) {
@@ -1873,7 +2260,9 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
 #if defined(__AVX2__)
     const __m256i v_sent     = _mm256_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
     const __m256i v_nz_mask  = _mm256_set1_epi32((int)~AUDIO_BE_NEG_ZERO_U32);
-    __m256i v_diff = _mm256_setzero_si256();
+    /* Valid words only carry the sentinel bit, so AND-ing all vectors keeps
+     * that bit in every lane iff every word is the sentinel (-0.0) value. */
+    __m256i v_and = v_sent;
     /* Typical blocks are non-silent: probe one vector first so the common
      * early-out costs a single load instead of a 16-float pair. */
     if (i + 8 <= nfloats) {
@@ -1882,7 +2271,7 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = _mm256_xor_si256(v, v_sent);
+        v_and = _mm256_and_si256(v_and, v);
         i += 8;
     }
     for (; i + 32 <= nfloats; i += 32) {
@@ -1895,12 +2284,9 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = _mm256_or_si256(v_diff,
-                    _mm256_or_si256(
-                        _mm256_or_si256(_mm256_xor_si256(v0, v_sent),
-                                        _mm256_xor_si256(v1, v_sent)),
-                        _mm256_or_si256(_mm256_xor_si256(v2, v_sent),
-                                        _mm256_xor_si256(v3, v_sent))));
+        v_and = _mm256_and_si256(v_and,
+                    _mm256_and_si256(_mm256_and_si256(v0, v1),
+                                     _mm256_and_si256(v2, v3)));
     }
     for (; i + 8 <= nfloats; i += 8) {
         __m256i v = _mm256_loadu_si256((const __m256i*)(w + i));
@@ -1908,20 +2294,21 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = _mm256_or_si256(v_diff, _mm256_xor_si256(v, v_sent));
+        v_and = _mm256_and_si256(v_and, v);
     }
-    if (out_unwritten) not_sent = (u32)!_mm256_testz_si256(v_diff, v_diff);
+    if (out_unwritten)
+        not_sent = (u32)(_mm256_movemask_epi8(_mm256_cmpeq_epi32(v_and, v_sent)) != -1);
 #elif defined(__SSE4_1__)
     const __m128i v_sent     = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
     const __m128i v_nz_mask  = _mm_set1_epi32((int)~AUDIO_BE_NEG_ZERO_U32);
-    __m128i v_diff = _mm_setzero_si128();
+    __m128i v_and = v_sent;
     if (i + 4 <= nfloats) {
         __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
         if (!_mm_testz_si128(v, v_nz_mask)) {
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = _mm_xor_si128(v, v_sent);
+        v_and = _mm_and_si128(v_and, v);
         i += 4;
     }
     for (; i + 16 <= nfloats; i += 16) {
@@ -1934,12 +2321,9 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = _mm_or_si128(v_diff,
-                    _mm_or_si128(
-                        _mm_or_si128(_mm_xor_si128(v0, v_sent),
-                                     _mm_xor_si128(v1, v_sent)),
-                        _mm_or_si128(_mm_xor_si128(v2, v_sent),
-                                     _mm_xor_si128(v3, v_sent))));
+        v_and = _mm_and_si128(v_and,
+                    _mm_and_si128(_mm_and_si128(v0, v1),
+                                  _mm_and_si128(v2, v3)));
     }
     for (; i + 4 <= nfloats; i += 4) {
         __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
@@ -1947,21 +2331,22 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = _mm_or_si128(v_diff, _mm_xor_si128(v, v_sent));
+        v_and = _mm_and_si128(v_and, v);
     }
-    if (out_unwritten) not_sent = (u32)!_mm_testz_si128(v_diff, v_diff);
+    if (out_unwritten)
+        not_sent = (u32)(_mm_movemask_epi8(_mm_cmpeq_epi32(v_and, v_sent)) != 0xFFFF);
 #elif defined(__SSE2__)
     const __m128i v_sent     = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
     const __m128i v_nz_mask  = _mm_set1_epi32((int)~AUDIO_BE_NEG_ZERO_U32);
     const __m128i v_zero     = _mm_setzero_si128();
-    __m128i v_diff = v_zero;
+    __m128i v_and = v_sent;
     if (i + 4 <= nfloats) {
         __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
         if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(v, v_nz_mask), v_zero)) != 0xFFFF) {
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = _mm_xor_si128(v, v_sent);
+        v_and = _mm_and_si128(v_and, v);
         i += 4;
     }
     for (; i + 16 <= nfloats; i += 16) {
@@ -1975,12 +2360,9 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = _mm_or_si128(v_diff,
-                    _mm_or_si128(
-                        _mm_or_si128(_mm_xor_si128(v0, v_sent),
-                                     _mm_xor_si128(v1, v_sent)),
-                        _mm_or_si128(_mm_xor_si128(v2, v_sent),
-                                     _mm_xor_si128(v3, v_sent))));
+        v_and = _mm_and_si128(v_and,
+                    _mm_and_si128(_mm_and_si128(v0, v1),
+                                  _mm_and_si128(v2, v3)));
     }
     for (; i + 4 <= nfloats; i += 4) {
         __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
@@ -1988,20 +2370,21 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = _mm_or_si128(v_diff, _mm_xor_si128(v, v_sent));
+        v_and = _mm_and_si128(v_and, v);
     }
-    if (out_unwritten) not_sent = (u32)(_mm_movemask_epi8(_mm_cmpeq_epi32(v_diff, v_zero)) != 0xFFFF);
+    if (out_unwritten)
+        not_sent = (u32)(_mm_movemask_epi8(_mm_cmpeq_epi32(v_and, v_sent)) != 0xFFFF);
 #elif AUDIO_NEON
     const uint32x4_t v_sent    = vdupq_n_u32(AUDIO_BE_NEG_ZERO_U32);
     const uint32x4_t v_nz_mask = vdupq_n_u32(~AUDIO_BE_NEG_ZERO_U32);
-    uint32x4_t v_diff = vdupq_n_u32(0);
+    uint32x4_t v_and = v_sent;
     if (i + 4 <= nfloats) {
         const uint32x4_t v = vld1q_u32(w + i);
         if (vmaxvq_u32(vandq_u32(v, v_nz_mask)) != 0) {
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = veorq_u32(v, v_sent);
+        v_and = vandq_u32(v_and, v);
         i += 4;
     }
     for (; i + 16 <= nfloats; i += 16) {
@@ -2014,9 +2397,8 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = vorrq_u32(v_diff,
-                    vorrq_u32(vorrq_u32(veorq_u32(v0, v_sent), veorq_u32(v1, v_sent)),
-                              vorrq_u32(veorq_u32(v2, v_sent), veorq_u32(v3, v_sent))));
+        v_and = vandq_u32(v_and,
+                    vandq_u32(vandq_u32(v0, v1), vandq_u32(v2, v3)));
     }
     for (; i + 4 <= nfloats; i += 4) {
         const uint32x4_t v = vld1q_u32(w + i);
@@ -2024,9 +2406,9 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
             if (out_unwritten) *out_unwritten = 0;
             return 0;
         }
-        v_diff = vorrq_u32(v_diff, veorq_u32(v, v_sent));
+        v_and = vandq_u32(v_and, v);
     }
-    if (out_unwritten) not_sent = (vmaxvq_u32(v_diff) != 0);
+    if (out_unwritten) not_sent = (vminvq_u32(v_and) == 0);
 #endif
     for (; i < nfloats; i++) {
         const u32 val = w[i];
@@ -2304,21 +2686,38 @@ static PPU_MEM_NOINLINE int audio_cold_stall_giveup(int p, int stall_max)
     return 1;
 }
 
+/* Snapshot a port's consumption block under the mutex, then classify outside
+ * it: the full-block silent scans no longer extend the lock hold.  The guest
+ * buffer arena is stable for the process lifetime, so the pointer stays valid;
+ * a concurrent close/reopen can only make this heuristic read fresh bytes. */
+typedef struct {
+    const float* src;
+    u32          nfloats;
+    u8           recent;
+} AudioPortBlockRef;
+
 static int audio_ports_late(void)
 {
     int late = 0;
+    AudioPortBlockRef refs[CELL_AUDIO_PORT_MAX];
+    int n_refs = 0;
     const int sent_on = audio_sent_on();
     const u32 lag = audio_lag_blocks();
     mutex_lock(&s_audio_mutex);
-    for (int p = 0; p < CELL_AUDIO_PORT_MAX && !late; p++) {
+    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
         AudioPortSlot* port = &s_ports[p];
         if (!port->in_use || !port->running || !port->buffer || s_port_recent[p] <= 0) continue;
         u32 nch = (u32)port->param.nChannel, nblock = (u32)port->param.nBlock;
         if (!nblock) continue;
-        const float* src = port->buffer + (u64)audio_cons_block_lag(port, nblock, lag) * CELL_AUDIO_BLOCK_SAMPLES * nch;   /* v138 lag */
-        if (audio_block_missing_sent(src, CELL_AUDIO_BLOCK_SAMPLES * nch, sent_on)) late = 1;
+        refs[n_refs].src = port->buffer + (u64)audio_cons_block_lag(port, nblock, lag) * CELL_AUDIO_BLOCK_SAMPLES * nch;   /* v138 lag */
+        refs[n_refs].nfloats = CELL_AUDIO_BLOCK_SAMPLES * nch;
+        refs[n_refs].recent = 1;
+        n_refs++;
     }
     mutex_unlock(&s_audio_mutex);
+    for (int k = 0; k < n_refs && !late; k++) {
+        if (audio_block_missing_sent(refs[k].src, refs[k].nfloats, sent_on)) late = 1;
+    }
     return late;
 }
 
@@ -2327,6 +2726,8 @@ static int audio_ports_late(void)
 static int audio_ports_ready(void)
 {
     int have = 0;
+    AudioPortBlockRef refs[CELL_AUDIO_PORT_MAX];
+    int n_refs = 0;
     const int sent_on = audio_sent_on();
     const u32 lag = audio_lag_blocks();
     mutex_lock(&s_audio_mutex);
@@ -2335,15 +2736,20 @@ static int audio_ports_ready(void)
         if (!port->in_use || !port->running || !port->buffer) continue;
         u32 nch = (u32)port->param.nChannel, nblock = (u32)port->param.nBlock;
         if (!nblock) continue;
-        const float* src = port->buffer + (u64)audio_cons_block_lag(port, nblock, lag) * CELL_AUDIO_BLOCK_SAMPLES * nch;
-        int unwritten = 0;
-        const int blk_empty = audio_block_classify(src, CELL_AUDIO_BLOCK_SAMPLES * nch,
-                                                   sent_on ? &unwritten : NULL);
-        const int missing = sent_on ? unwritten : blk_empty;
-        if (missing) { if (s_port_recent[p] > 0) { have = 0; break; } }
-        else if (!blk_empty) have = 1;
+        refs[n_refs].src = port->buffer + (u64)audio_cons_block_lag(port, nblock, lag) * CELL_AUDIO_BLOCK_SAMPLES * nch;
+        refs[n_refs].nfloats = CELL_AUDIO_BLOCK_SAMPLES * nch;
+        refs[n_refs].recent = (u8)(s_port_recent[p] > 0);
+        n_refs++;
     }
     mutex_unlock(&s_audio_mutex);
+    for (int k = 0; k < n_refs; k++) {
+        int unwritten = 0;
+        const int blk_empty = audio_block_classify(refs[k].src, refs[k].nfloats,
+                                                   sent_on ? &unwritten : NULL);
+        const int missing = sent_on ? unwritten : blk_empty;
+        if (missing) { if (refs[k].recent) { have = 0; break; } }
+        else if (!blk_empty) have = 1;
+    }
     return have;
 }
 
@@ -2355,6 +2761,7 @@ typedef struct {
     u8 blk_empty;
     u8 hole;
     u8 zero_tmp;
+    u8 direct;      /* downmix was stored straight into the PLC history ring slot */
 } AudioMixItem;
 
 /* Mixer-thread only: true while s_mix_buffer may hold non-zero samples.
@@ -2448,9 +2855,18 @@ static void audio_mix_one_block(void)
 
         int cleared = 0;
         int zero_tmp = 0;
+        int direct = 0;
         if (!blk_empty) {
-            if (!blood_hybrid_audio_mix_port_be_f32(src, nch, level, s_port_tmp[p], CELL_AUDIO_BLOCK_SAMPLES)) {
-                audio_mix_and_clear_port_be_f32(src, nch, level, s_port_tmp[p],
+            /* Normal delivered block with no pending concealment fade-in:
+             * write the downmix directly into the next PLC history ring slot
+             * instead of staging in s_port_tmp and copying it again later. */
+            float* mix_dst = s_port_tmp[p];
+            if (plc_on && s_plc_run[p] == 0) {
+                mix_dst = audio_plc_tail_slot(p);
+                direct = 1;
+            }
+            if (!blood_hybrid_audio_mix_port_be_f32(src, nch, level, mix_dst, CELL_AUDIO_BLOCK_SAMPLES)) {
+                audio_mix_and_clear_port_be_f32(src, nch, level, mix_dst,
                                                 CELL_AUDIO_BLOCK_SAMPLES,
                                                 sent_on ? AUDIO_BE_NEG_ZERO_U32 : 0u);
                 cleared = 1;
@@ -2463,6 +2879,7 @@ static void audio_mix_one_block(void)
         items[n_items].blk_empty = (u8)blk_empty;
         items[n_items].hole      = (u8)hole;
         items[n_items].zero_tmp  = (u8)zero_tmp;
+        items[n_items].direct    = (u8)direct;
         n_items++;
 
         /* Firmware clears a ring-buffer block after consuming it. Besides
@@ -2491,165 +2908,205 @@ static void audio_mix_one_block(void)
     if (PPU_MEM_UNLIKELY(n_ring_diags > 0))
         for (int k = 0; k < n_ring_diags; k++) audio_diag_ring_map(&ring_diags[k]);
 
+    int mix_count = 0;
+    for (int k = 0; k < n_items; k++) {
+        const int p         = items[k].port;
+        const int blk_empty = items[k].blk_empty;
+        const int hole      = items[k].hole;
+        if (!plc_on && blk_empty) continue;
+        if (plc_on && blk_empty && !hole && s_plc_run[p] == 0) continue;
+        mix_count++;
+    }
+    int mix_remaining = mix_count;
     int mixed_any = 0;
+    int need_clamp = 0;
 
     for (int k = 0; k < n_items; k++) {
         const int p         = items[k].port;
         const int blk_empty = items[k].blk_empty;
         const int hole      = items[k].hole;
-        float* port_out     = s_port_tmp[p];
 
         if (!plc_on && blk_empty) continue;
         if (plc_on && blk_empty && !hole && s_plc_run[p] == 0) continue;
+        const int is_last = (mix_remaining == 1);
+        mix_remaining--;
+        float* port_out = items[k].direct ? audio_plc_tail_slot(p) : s_port_tmp[p];
         if (items[k].zero_tmp) memset(port_out, 0, sizeof(s_port_tmp[p]));
 
         if (plc_on) {
             if (plc_mode < 0) plc_mode = audio_plc_mode();
             const int mode = plc_mode;
             const u32 NS = CELL_AUDIO_BLOCK_SAMPLES, HN = PLC_HB * NS;
-            float* H = s_plc_hist[p];                 /* H[0..HN) frames, H[HN-1] = last frame played */
-            if (hole) {
-                const int k = s_plc_run[p];
-                if (mode == 3) {
-                    /* v147 block repeat (see s_plc_hist). */
-                    const u32 TW = 64, XF = 128;
-                    if (k == 0 && s_plc_have[p]) {
-                        double et = 0;
-                        const float* tpl = &H[(HN - TW) * 2];
-                        audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
-                        float bestc = -2.0f; u32 bestL = HN - TW;
-                        if (et <= 1e-12) {
-                            bestL = NS + XF;
-                        } else {
-                            for (u32 Lp = NS + XF; Lp + TW <= HN; Lp++) {
-                                double c = 0, e = 0;
-                                audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
-                                float nc = 0.0f;
-                                if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
-                            }
-                        }
-                        s_plc_L[p] = bestL; s_plc_pos[p] = 0;
-                        /* residual step at the join (last played frame vs the frame before the copy): removed
-                         * with a 32-frame decaying offset, so the splice starts without a click */
-                        s_plc_dc[p][0] = H[(HN - 1) * 2 + 0] - H[(HN - bestL - 1) * 2 + 0];
-                        s_plc_dc[p][1] = H[(HN - 1) * 2 + 1] - H[(HN - bestL - 1) * 2 + 1];
-                        s_n_plc_conceal++;
-                    }
-                    if (s_plc_have[p] && s_plc_L[p]) {
-                        const u32 Lp = s_plc_L[p];
-                        for (u32 s = 0; s < NS; s++) {
-                            const u32 pos = s_plc_pos[p] + s;
-                            u32 src_i = HN - Lp + pos; while (src_i >= HN) src_i -= Lp;
-                            const float g = plc3_gain((float)k + (float)s / (float)NS);
-                            float d0 = 0, d1 = 0;
-                            if (pos < 32) { const float w = 1.0f - (float)pos / 32.0f; d0 = s_plc_dc[p][0] * w; d1 = s_plc_dc[p][1] * w; }
-                            port_out[s * 2 + 0] = (H[src_i * 2 + 0] + d0) * g;
-                            port_out[s * 2 + 1] = (H[src_i * 2 + 1] + d1) * g;
-                        }
-                        s_plc_pos[p] += NS;
-                    }
-                } else if (mode == 2) {
-                    /* v146 pitch-period loop over the last 2 blocks (A/B only; see s_plc_hist) */
-                    if (k == 0 && s_plc_have[p]) {
-                        const u32 TW = 64;
-                        float bestc = -1e30f; u32 bestL = 0;
-                        double et = 0;
-                        const float* tpl = &H[(HN - TW) * 2];
-                        audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
-                        if (et <= 1e-12) {
-                            bestL = 40;
-                        } else {
-                            for (u32 Lp = 40; Lp <= 448; Lp++) {
-                                double c = 0, e = 0;
-                                audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
-                                float nc = 0.0f;
-                                if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
-                            }
-                        }
-                        if (bestL == 0) bestL = NS;
-                        s_plc_L[p] = bestL; s_plc_pos[p] = 0;
-                        s_n_plc_conceal++;
-                    }
-                    if (s_plc_have[p] && s_plc_L[p]) {
-                        const u32 Lp = s_plc_L[p];
-                        for (u32 s = 0; s < NS; s++) {
-                            const float t = (float)k + (float)s / (float)NS;
-                            const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
-                            const u32 src_i = HN - Lp + (s_plc_pos[p] % Lp);
-                            port_out[s * 2 + 0] = H[src_i * 2 + 0] * g;
-                            port_out[s * 2 + 1] = H[src_i * 2 + 1] * g;
-                            s_plc_pos[p]++;
-                        }
-                    }
-                } else {
-                    /* v145: last block time-reversed with a fade to zero, further missing blocks silent */
-                    if (k == 0 && s_plc_have[p]) {
-                        const float* L = &H[(HN - NS) * 2];
-                        for (u32 s = 0; s < NS; s++) {
-                            const float g = 1.0f - (float)(s + 1) / (float)NS;
-                            port_out[s * 2 + 0] = L[(NS - 1 - s) * 2 + 0] * g;
-                            port_out[s * 2 + 1] = L[(NS - 1 - s) * 2 + 1] * g;
-                        }
-                        s_n_plc_conceal++;
-                    }
-                }
-                s_plc_run[p]++;
-            } else if (!blk_empty || s_plc_run[p] > 0) {
-                if (s_plc_run[p] > 0) {
-                    const u32 Lp = s_plc_L[p];
-                    const float t0 = (float)s_plc_run[p];
+            if (items[k].direct) {
+                /* Downmix already landed in the history tail slot. */
+                s_plc_run[p] = 0;
+                audio_plc_commit_slot(p);
+                s_plc_have[p] = 1;
+            } else {
+                /* H[0..HN) frames, H[HN-1] = last frame played, materialized
+                 * in chronological order from the history ring. */
+                float* H = audio_plc_linear(p);
+                if (hole) {
+                    const int k = s_plc_run[p];
                     if (mode == 3) {
-                        const u32 XF = 128;
-                        const float* lut = audio_plc3_xf_lut();
-                        for (u32 s = 0; s < XF; s++) {
-                            const float a = lut[s];
-                            float c0 = 0, c1 = 0;
-                            if (s_plc_have[p] && Lp) {
-                                u32 src_i = HN - Lp + s_plc_pos[p] + s; while (src_i >= HN) src_i -= Lp;
-                                const float g = plc3_gain(t0 + (float)s / (float)NS);
-                                c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
+                        /* v147 block repeat (see s_plc_hist). */
+                        const u32 TW = 64, XF = 128;
+                        if (k == 0 && s_plc_have[p]) {
+                            double et = 0;
+                            const float* tpl = &H[(HN - TW) * 2];
+                            audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
+                            float bestc = -2.0f; u32 bestL = HN - TW;
+                            if (et <= 1e-12) {
+                                bestL = NS + XF;
+                            } else {
+                                for (u32 Lp = NS + XF; Lp + TW <= HN; Lp++) {
+                                    double c = 0, e = 0;
+                                    audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
+                                    float nc = 0.0f;
+                                    if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
+                                }
                             }
-                            port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
-                            port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
+                            s_plc_L[p] = bestL; s_plc_pos[p] = 0;
+                            /* residual step at the join (last played frame vs the frame before the copy): removed
+                             * with a 32-frame decaying offset, so the splice starts without a click */
+                            s_plc_dc[p][0] = H[(HN - 1) * 2 + 0] - H[(HN - bestL - 1) * 2 + 0];
+                            s_plc_dc[p][1] = H[(HN - 1) * 2 + 1] - H[(HN - bestL - 1) * 2 + 1];
+                            s_n_plc_conceal++;
+                        }
+                        if (s_plc_have[p] && s_plc_L[p]) {
+                            const u32 Lp = s_plc_L[p];
+                            for (u32 s = 0; s < NS; s++) {
+                                const u32 pos = s_plc_pos[p] + s;
+                                u32 src_i = HN - Lp + pos; while (src_i >= HN) src_i -= Lp;
+                                const float g = plc3_gain((float)k + (float)s / (float)NS);
+                                float d0 = 0, d1 = 0;
+                                if (pos < 32) { const float w = 1.0f - (float)pos / 32.0f; d0 = s_plc_dc[p][0] * w; d1 = s_plc_dc[p][1] * w; }
+                                port_out[s * 2 + 0] = (H[src_i * 2 + 0] + d0) * g;
+                                port_out[s * 2 + 1] = (H[src_i * 2 + 1] + d1) * g;
+                            }
+                            s_plc_pos[p] += NS;
                         }
                     } else if (mode == 2) {
-                        const u32 XF = 96;
-                        for (u32 s = 0; s < XF; s++) {
-                            const float a = (float)(s + 1) / (float)(XF + 1);
-                            float c0 = 0, c1 = 0;
-                            if (s_plc_have[p] && Lp) {
-                                const float t = t0 + (float)s / (float)NS;
-                                const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
-                                const u32 src_i = HN - Lp + ((s_plc_pos[p] + s) % Lp);
-                                c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
+                        /* v146 pitch-period loop over the last 2 blocks (A/B only; see s_plc_hist) */
+                        if (k == 0 && s_plc_have[p]) {
+                            const u32 TW = 64;
+                            float bestc = -1e30f; u32 bestL = 0;
+                            double et = 0;
+                            const float* tpl = &H[(HN - TW) * 2];
+                            audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
+                            if (et <= 1e-12) {
+                                bestL = 40;
+                            } else {
+                                for (u32 Lp = 40; Lp <= 448; Lp++) {
+                                    double c = 0, e = 0;
+                                    audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
+                                    float nc = 0.0f;
+                                    if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
+                                }
                             }
-                            port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
-                            port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
+                            if (bestL == 0) bestL = NS;
+                            s_plc_L[p] = bestL; s_plc_pos[p] = 0;
+                            s_n_plc_conceal++;
+                        }
+                        if (s_plc_have[p] && s_plc_L[p]) {
+                            const u32 Lp = s_plc_L[p];
+                            for (u32 s = 0; s < NS; s++) {
+                                const float t = (float)k + (float)s / (float)NS;
+                                const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
+                                const u32 src_i = HN - Lp + (s_plc_pos[p] % Lp);
+                                port_out[s * 2 + 0] = H[src_i * 2 + 0] * g;
+                                port_out[s * 2 + 1] = H[src_i * 2 + 1] * g;
+                                s_plc_pos[p]++;
+                            }
                         }
                     } else {
-                        for (u32 s = 0; s < 64; s++) {
-                            const float g = (float)(s + 1) / 64.0f;
-                            port_out[s * 2 + 0] *= g; port_out[s * 2 + 1] *= g;
+                        /* v145: last block time-reversed with a fade to zero, further missing blocks silent */
+                        if (k == 0 && s_plc_have[p]) {
+                            const float* L = &H[(HN - NS) * 2];
+                            for (u32 s = 0; s < NS; s++) {
+                                const float g = 1.0f - (float)(s + 1) / (float)NS;
+                                port_out[s * 2 + 0] = L[(NS - 1 - s) * 2 + 0] * g;
+                                port_out[s * 2 + 1] = L[(NS - 1 - s) * 2 + 1] * g;
+                            }
+                            s_n_plc_conceal++;
                         }
                     }
-                    s_n_plc_fadein++;
+                    s_plc_run[p]++;
+                } else if (!blk_empty || s_plc_run[p] > 0) {
+                    if (s_plc_run[p] > 0) {
+                        const u32 Lp = s_plc_L[p];
+                        const float t0 = (float)s_plc_run[p];
+                        if (mode == 3) {
+                            const u32 XF = 128;
+                            const float* lut = audio_plc3_xf_lut();
+                            for (u32 s = 0; s < XF; s++) {
+                                const float a = lut[s];
+                                float c0 = 0, c1 = 0;
+                                if (s_plc_have[p] && Lp) {
+                                    u32 src_i = HN - Lp + s_plc_pos[p] + s; while (src_i >= HN) src_i -= Lp;
+                                    const float g = plc3_gain(t0 + (float)s / (float)NS);
+                                    c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
+                                }
+                                port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
+                                port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
+                            }
+                        } else if (mode == 2) {
+                            const u32 XF = 96;
+                            for (u32 s = 0; s < XF; s++) {
+                                const float a = (float)(s + 1) / (float)(XF + 1);
+                                float c0 = 0, c1 = 0;
+                                if (s_plc_have[p] && Lp) {
+                                    const float t = t0 + (float)s / (float)NS;
+                                    const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
+                                    const u32 src_i = HN - Lp + ((s_plc_pos[p] + s) % Lp);
+                                    c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
+                                }
+                                port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
+                                port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
+                            }
+                        } else {
+                            for (u32 s = 0; s < 64; s++) {
+                                const float g = (float)(s + 1) / 64.0f;
+                                port_out[s * 2 + 0] *= g; port_out[s * 2 + 1] *= g;
+                            }
+                        }
+                        s_n_plc_fadein++;
+                    }
+                    s_plc_run[p] = 0;
+                    audio_plc_append_block(p, port_out);   /* history: last PLC_HB delivered blocks */
+                    s_plc_have[p] = 1;
                 }
-                s_plc_run[p] = 0;
-                memmove(H, H + NS * 2, (HN - NS) * 2 * sizeof(float));   /* history: last PLC_HB delivered blocks */
-                memcpy(H + (HN - NS) * 2, port_out, NS * 2 * sizeof(float));
-                s_plc_have[p] = 1;
             }
         }
         if (!mixed_any) {
             /* First mixed port: store 0.0f + port_out directly, skipping the
-             * 2 KB mix-buffer clear and the read-modify-write accumulate pass. */
-            audio_store_from_zero_f32_fast(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2);
+             * 2 KB mix-buffer clear and the read-modify-write accumulate pass.
+             * When it is also the last port, fuse the clamp into the store. */
+            if (is_last) {
+                audio_store_from_zero_clamped_f32_fast(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2);
+                need_clamp = 0;
+            } else {
+                audio_store_from_zero_f32_fast(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2);
+                need_clamp = 1;
+            }
             s_mix_buffer_dirty = 1;
             mixed_any = 1;
             continue;
         }
-        if (!blood_hybrid_audio_accumulate_f32x4(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
-            audio_accumulate_f32_fast(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2);
+        if (is_last) {
+            /* Last port: clamp during the final accumulate when using the C
+             * SIMD path; the Native Blood path is followed by the clamp pass. */
+            if (blood_hybrid_audio_accumulate_f32x4(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
+                need_clamp = 1;
+            } else {
+                audio_accumulate_clamped_f32_fast(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2);
+                need_clamp = 0;
+            }
+        } else {
+            if (!blood_hybrid_audio_accumulate_f32x4(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
+                audio_accumulate_f32_fast(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2);
+            }
+            need_clamp = 1;
         }
     }
 
@@ -2661,9 +3118,11 @@ static void audio_mix_one_block(void)
         return;
     }
 
-    /* Clip to [-1.0, 1.0] via Native Blood SIMD when enabled */
-    if (!blood_hybrid_audio_clamp_f32x4(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
-        audio_clamp_f32_fast(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES * 2);
+    if (need_clamp) {
+        /* Clip to [-1.0, 1.0] via Native Blood SIMD when enabled */
+        if (!blood_hybrid_audio_clamp_f32x4(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
+            audio_clamp_f32_fast(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES * 2);
+        }
     }
 }
 
@@ -2806,6 +3265,34 @@ static void audio_stretch_crossfade(const float* T, const float* S,
     const __m256 v_one = _mm256_set1_ps(1.0f);
     const __m256i idx_lo = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
     const __m256i idx_hi = _mm256_setr_epi32(4,4,5,5,6,6,7,7);
+    for (; i + 16 <= ST_OV; i += 16) {
+        __m256 wv0 = _mm256_loadu_ps(lut + i);
+        __m256 wv1 = _mm256_loadu_ps(lut + i + 8);
+        __m256 wa0 = _mm256_permutevar8x32_ps(wv0, idx_lo);
+        __m256 wb0 = _mm256_permutevar8x32_ps(wv0, idx_hi);
+        __m256 wa1 = _mm256_permutevar8x32_ps(wv1, idx_lo);
+        __m256 wb1 = _mm256_permutevar8x32_ps(wv1, idx_hi);
+        __m256 oma0 = _mm256_sub_ps(v_one, wa0);
+        __m256 omb0 = _mm256_sub_ps(v_one, wb0);
+        __m256 oma1 = _mm256_sub_ps(v_one, wa1);
+        __m256 omb1 = _mm256_sub_ps(v_one, wb1);
+        __m256 vta0 = _mm256_loadu_ps(T + i * 2);
+        __m256 vsa0 = _mm256_loadu_ps(S + i * 2);
+        __m256 vtb0 = _mm256_loadu_ps(T + i * 2 + 8);
+        __m256 vsb0 = _mm256_loadu_ps(S + i * 2 + 8);
+        __m256 vta1 = _mm256_loadu_ps(T + i * 2 + 16);
+        __m256 vsa1 = _mm256_loadu_ps(S + i * 2 + 16);
+        __m256 vtb1 = _mm256_loadu_ps(T + i * 2 + 24);
+        __m256 vsb1 = _mm256_loadu_ps(S + i * 2 + 24);
+        _mm256_storeu_ps(dst + i * 2,
+            _mm256_add_ps(_mm256_mul_ps(vta0, oma0), _mm256_mul_ps(vsa0, wa0)));
+        _mm256_storeu_ps(dst + i * 2 + 8,
+            _mm256_add_ps(_mm256_mul_ps(vtb0, omb0), _mm256_mul_ps(vsb0, wb0)));
+        _mm256_storeu_ps(dst + i * 2 + 16,
+            _mm256_add_ps(_mm256_mul_ps(vta1, oma1), _mm256_mul_ps(vsa1, wa1)));
+        _mm256_storeu_ps(dst + i * 2 + 24,
+            _mm256_add_ps(_mm256_mul_ps(vtb1, omb1), _mm256_mul_ps(vsb1, wb1)));
+    }
     for (; i + 8 <= ST_OV; i += 8) {
         __m256 wv = _mm256_loadu_ps(lut + i);
         __m256 wa = _mm256_permutevar8x32_ps(wv, idx_lo);
@@ -2832,6 +3319,34 @@ static void audio_stretch_crossfade(const float* T, const float* S,
     }
 #elif defined(__SSE2__)
     const __m128 v_one = _mm_set1_ps(1.0f);
+    for (; i + 8 <= ST_OV; i += 8) {
+        __m128 w4a = _mm_loadu_ps(lut + i);
+        __m128 w4b = _mm_loadu_ps(lut + i + 4);
+        __m128 wa0 = _mm_unpacklo_ps(w4a, w4a);
+        __m128 wb0 = _mm_unpackhi_ps(w4a, w4a);
+        __m128 wa1 = _mm_unpacklo_ps(w4b, w4b);
+        __m128 wb1 = _mm_unpackhi_ps(w4b, w4b);
+        __m128 oma0 = _mm_sub_ps(v_one, wa0);
+        __m128 omb0 = _mm_sub_ps(v_one, wb0);
+        __m128 oma1 = _mm_sub_ps(v_one, wa1);
+        __m128 omb1 = _mm_sub_ps(v_one, wb1);
+        __m128 vta0 = _mm_loadu_ps(T + i * 2);
+        __m128 vsa0 = _mm_loadu_ps(S + i * 2);
+        __m128 vtb0 = _mm_loadu_ps(T + i * 2 + 4);
+        __m128 vsb0 = _mm_loadu_ps(S + i * 2 + 4);
+        __m128 vta1 = _mm_loadu_ps(T + i * 2 + 8);
+        __m128 vsa1 = _mm_loadu_ps(S + i * 2 + 8);
+        __m128 vtb1 = _mm_loadu_ps(T + i * 2 + 12);
+        __m128 vsb1 = _mm_loadu_ps(S + i * 2 + 12);
+        _mm_storeu_ps(dst + i * 2,
+            _mm_add_ps(_mm_mul_ps(vta0, oma0), _mm_mul_ps(vsa0, wa0)));
+        _mm_storeu_ps(dst + i * 2 + 4,
+            _mm_add_ps(_mm_mul_ps(vtb0, omb0), _mm_mul_ps(vsb0, wb0)));
+        _mm_storeu_ps(dst + i * 2 + 8,
+            _mm_add_ps(_mm_mul_ps(vta1, oma1), _mm_mul_ps(vsa1, wa1)));
+        _mm_storeu_ps(dst + i * 2 + 12,
+            _mm_add_ps(_mm_mul_ps(vtb1, omb1), _mm_mul_ps(vsb1, wb1)));
+    }
     for (; i + 4 <= ST_OV; i += 4) {
         __m128 w4 = _mm_loadu_ps(lut + i);
         __m128 wa = _mm_unpacklo_ps(w4, w4);
@@ -2856,6 +3371,34 @@ static void audio_stretch_crossfade(const float* T, const float* S,
     }
 #elif AUDIO_NEON
     const float32x4_t v_one = vdupq_n_f32(1.0f);
+    for (; i + 8 <= ST_OV; i += 8) {
+        const float32x4_t wv0 = vld1q_f32(lut + i);
+        const float32x4_t wv1 = vld1q_f32(lut + i + 4);
+        const float32x4_t wa0 = vzip1q_f32(wv0, wv0);
+        const float32x4_t wb0 = vzip2q_f32(wv0, wv0);
+        const float32x4_t wa1 = vzip1q_f32(wv1, wv1);
+        const float32x4_t wb1 = vzip2q_f32(wv1, wv1);
+        const float32x4_t oma0 = vsubq_f32(v_one, wa0);
+        const float32x4_t omb0 = vsubq_f32(v_one, wb0);
+        const float32x4_t oma1 = vsubq_f32(v_one, wa1);
+        const float32x4_t omb1 = vsubq_f32(v_one, wb1);
+        const float32x4_t vta0 = vld1q_f32(T + i * 2);
+        const float32x4_t vsa0 = vld1q_f32(S + i * 2);
+        const float32x4_t vtb0 = vld1q_f32(T + i * 2 + 4);
+        const float32x4_t vsb0 = vld1q_f32(S + i * 2 + 4);
+        const float32x4_t vta1 = vld1q_f32(T + i * 2 + 8);
+        const float32x4_t vsa1 = vld1q_f32(S + i * 2 + 8);
+        const float32x4_t vtb1 = vld1q_f32(T + i * 2 + 12);
+        const float32x4_t vsb1 = vld1q_f32(S + i * 2 + 12);
+        vst1q_f32(dst + i * 2,
+            vaddq_f32(vmulq_f32(vta0, oma0), vmulq_f32(vsa0, wa0)));
+        vst1q_f32(dst + i * 2 + 4,
+            vaddq_f32(vmulq_f32(vtb0, omb0), vmulq_f32(vsb0, wb0)));
+        vst1q_f32(dst + i * 2 + 8,
+            vaddq_f32(vmulq_f32(vta1, oma1), vmulq_f32(vsa1, wa1)));
+        vst1q_f32(dst + i * 2 + 12,
+            vaddq_f32(vmulq_f32(vtb1, omb1), vmulq_f32(vsb1, wb1)));
+    }
     for (; i + 4 <= ST_OV; i += 4) {
         const float32x4_t wv  = vld1q_f32(lut + i);
         const float32x4_t wa  = vzip1q_f32(wv, wv);

@@ -1106,8 +1106,22 @@ pub fn MiscRuntime.cell_ime_jp_get_input_string(rt: MiscRuntime, mut vm: ps3_vm.
     let cap = vm.read_u32(len_ea).to_u64()
     let avail = rt.imejp_slots[idx].input.len()
     let n = if avail < cap { avail } else { cap }
-    for i in 0u64..n {
-        vm.write_u16(str_ea + (i * 2u64).to_u32(), rt.imejp_slots[idx].input[i])
+    let chunk: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < n {
+        let rem = n - i
+        let take = if rem < 128u64 { rem } else { 128u64 }
+        let k: u64 = 0u64
+        while k < take {
+            std.bytes.store_u16_be_slice(
+                mut chunk,
+                k * 2u64,
+                rt.imejp_slots[idx].input[i + k],
+            )
+            k += 1u64
+        }
+        vm.write_bytes(str_ea + (i * 2u64).to_u32(), chunk[0u64..(take * 2u64)])
+        i += take
     }
     vm.write_u32(len_ea, n.to_u32())
     ps3_core.CELL_OK

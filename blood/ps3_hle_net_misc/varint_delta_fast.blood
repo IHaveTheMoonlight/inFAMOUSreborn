@@ -48,6 +48,11 @@ pub fn native_misc_uleb128_encode(val: u64, mut dst: [u8], pos: u32) -> i32 {
         dst[pos64] = val.to_u8()
         return end.to_i32()
     }
+    if n == 2u64 {
+        dst[pos64] = ((val & 0x7Fu64) | 0x80u64).to_u8()
+        dst[pos64 + 1u64] = (val >> 7u64).to_u8()
+        return end.to_i32()
+    }
     let v: u64 = val
     let i: u64 = 0u64
     while i + 1u64 < n {
@@ -89,6 +94,18 @@ pub fn native_misc_uleb128_decode(
             }
             out_val[0] = first.to_u64()
             return next.to_i32()
+        }
+        if i + 1u64 < end {
+            let second = src[i + 1u64]
+            if second < 0x80u8 {
+                let next = i + 2u64
+                if next > 0x7FFFFFFFu64 {
+                    return -1i32
+                }
+                out_val[0] = (first & 0x7Fu8).to_u64()
+                    | (second.to_u64() << 7u64)
+                return next.to_i32()
+            }
         }
     }
     let result: u64 = 0u64
@@ -232,6 +249,22 @@ pub fn native_misc_sleb128_decode(
             }
             out_val[0] = v.to_i64()
             return next.to_i32()
+        }
+        if i + 1u64 < end {
+            let second = src[i + 1u64]
+            if second < 0x80u8 {
+                let next = i + 2u64
+                if next > 0x7FFFFFFFu64 {
+                    return -1i32
+                }
+                let v: u64 = (first & 0x7Fu8).to_u64()
+                    | (second.to_u64() << 7u64)
+                if (second & 0x40u8) != 0u8 {
+                    v |= (~0u64) << 14u64
+                }
+                out_val[0] = v.to_i64()
+                return next.to_i32()
+            }
         }
     }
     let result: u64 = 0u64
@@ -381,6 +414,11 @@ pub fn native_misc_delta_varint_decode_u32(
         let zz: u32 = if first < 0x80u8 {
             sp += 1u64
             first.to_u32()
+        } else if sp + 1u64 < end && src[sp + 1u64] < 0x80u8 {
+            let v = (first & 0x7Fu8).to_u32()
+                | (src[sp + 1u64].to_u32() << 7u32)
+            sp += 2u64
+            v
         } else {
             let acc: u32 = 0u32
             let shift: u32 = 0u32

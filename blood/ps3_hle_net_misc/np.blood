@@ -781,6 +781,27 @@ pub fn NpRuntime.sce_np_trophy_get_game_progress(rt: NpRuntime, mut vm: ps3_vm.G
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn np_find_byte(raw: [u8], start: u64, limit: u64, target: u8) -> u64 {
+    let i = start
+    let tv = std.simd.u8x32.splat(target)
+    while i + 32u64 <= limit {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let m = std.simd.boolx32.bitmask(v == tv)
+        if m != 0u32 {
+            return i + std.u32.trailing_zeros(m).to_u64()
+        }
+        i += 32u64
+    }
+    while i < limit {
+        if raw[i] == target { return i }
+        i += 1u64
+    }
+    limit
+}
+
 pub fn NpRuntime.export_trophy_json(rt: NpRuntime, ctx: i32) -> str {
     if !trophy_valid_ctx(rt, ctx) { return "{\"trophies\":[]}" }
     let ci = ctx.to_u64()
@@ -823,9 +844,14 @@ pub fn NpRuntime.import_trophy_json(mut rt: NpRuntime, ctx: i32, json: str) -> u
     let ci = ctx.to_u64()
     let raw: [u8] = json
     let imported: u32 = 0u32
-    let i: u64 = 0u64
+    let i = np_find_byte(raw, 0u64, raw.len(), 34u8) // '"'
     let pat_id: [u8] = "\"id\":"
     let pat_ts: [u8] = "\"timestamp\":"
+    let ts_limit: u64 = if raw.len() >= pat_ts.len() {
+        raw.len() - pat_ts.len() + 1u64
+    } else {
+        0u64
+    }
     while i + pat_id.len() <= raw.len() {
         let hit = for j in 0u64..pat_id.len() {
             if raw[i + j] != pat_id[j] { break false }
@@ -839,8 +865,10 @@ pub fn NpRuntime.import_trophy_json(mut rt: NpRuntime, ctx: i32, json: str) -> u
             while p < raw.len() && ascii_is_digit(raw[p]) { p = p + 1u64 }
             if parse_u32_dec_slice(raw, d_start, p) is .Some(tid) {
                 let ts: u64 = 0u64
-                let q = p
-                while q + pat_ts.len() <= raw.len() && raw[q] != 125u8 {
+                let brace = np_find_byte(raw, p, raw.len(), 125u8) // '}'
+                let q_end = if brace < ts_limit { brace } else { ts_limit }
+                let q = np_find_byte(raw, p, q_end, 34u8) // '"'
+                while q < q_end {
                     let thit = for j in 0u64..pat_ts.len() {
                         if raw[q + j] != pat_ts[j] { break false }
                     } else {
@@ -856,7 +884,7 @@ pub fn NpRuntime.import_trophy_json(mut rt: NpRuntime, ctx: i32, json: str) -> u
                         }
                         break
                     }
-                    q = q + 1u64
+                    q = np_find_byte(raw, q + 1u64, q_end, 34u8)
                 }
                 if tid.to_u64() < SCE_NP_TROPHY_MAX_NUM_TROPHIES {
                     rt.trophy_contexts[ci].unlocked[tid.to_u64()] = true
@@ -864,9 +892,9 @@ pub fn NpRuntime.import_trophy_json(mut rt: NpRuntime, ctx: i32, json: str) -> u
                     imported = imported + 1u32
                 }
             }
-            i = p
+            i = np_find_byte(raw, p, raw.len(), 34u8)
         } else {
-            i = i + 1u64
+            i = np_find_byte(raw, i + 1u64, raw.len(), 34u8)
         }
     }
     imported

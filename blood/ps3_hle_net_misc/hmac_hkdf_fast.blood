@@ -135,6 +135,7 @@ priv fn hmac_sha256_round(
 
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
 // `w` is the caller-provided 64-word stack message schedule.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn hmac_sha256_compress(
     mut h: [u32; 8],
@@ -240,6 +241,7 @@ priv fn hmac_sha256_compress(
 // Feed `data[0..len]` into a streaming SHA-256 state, buffering partial
 // 64-byte blocks in the fixed stack array `blk`. Returns the new buffered
 // byte count (0..63).
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn hmac_sha256_feed(
     data: [u8],
@@ -278,6 +280,7 @@ priv fn hmac_sha256_feed(
 // SHA-256 and write the 32-byte big-endian digest into out32[0..32].
 // Callers guarantee every length fits its slice and out32.len() >= 32.
 // Uses only fixed stack arrays: zero heap allocation.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn hmac_sha256_hash_parts(
     p1: [u8],
@@ -335,6 +338,7 @@ priv fn hmac_sha256_hash_parts(
 // keys longer than the 64-byte block size are first hashed down to 32 bytes,
 // shorter keys are zero-padded to 64 bytes. ipad = 0x36, opad = 0x5C.
 // Callers guarantee bounds and out32.len() >= 32.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn hmac_sha256_core(
     key: [u8],

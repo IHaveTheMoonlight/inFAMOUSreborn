@@ -1193,6 +1193,8 @@ priv fn is_valid_scheme_byte(c: u8, first: bool) -> bool {
     ascii_is_alnum(c) || c == 43u8 || c == 45u8 || c == 46u8 // + - .
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn default_port_for_scheme(scheme: str) -> u32 {
     if str_eq_ascii_ci(scheme, "https") || str_eq_ascii_ci(scheme, "wss") {
         443u32
@@ -1203,6 +1205,105 @@ priv fn default_port_for_scheme(scheme: str) -> u32 {
     } else {
         0u32
     }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn net_find_byte(raw: [u8], start: u64, limit: u64, target: u8) -> u64 {
+    let i = start
+    let tv = std.simd.u8x32.splat(target)
+    while i + 32u64 <= limit {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let m = std.simd.boolx32.bitmask(v == tv)
+        if m != 0u32 {
+            return i + std.u32.trailing_zeros(m).to_u64()
+        }
+        i += 32u64
+    }
+    while i < limit {
+        if raw[i] == target { return i }
+        i += 1u64
+    }
+    limit
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn net_find_stop2(raw: [u8], start: u64, limit: u64, a: u8, b: u8) -> u64 {
+    let i = start
+    let va = std.simd.u8x32.splat(a)
+    let vb = std.simd.u8x32.splat(b)
+    while i + 32u64 <= limit {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let m = std.simd.boolx32.bitmask(v == va)
+            | std.simd.boolx32.bitmask(v == vb)
+        if m != 0u32 {
+            return i + std.u32.trailing_zeros(m).to_u64()
+        }
+        i += 32u64
+    }
+    while i < limit {
+        let c = raw[i]
+        if c == a || c == b { return i }
+        i += 1u64
+    }
+    limit
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn net_find_stop3(raw: [u8], start: u64, limit: u64, a: u8, b: u8, c: u8) -> u64 {
+    let i = start
+    let va = std.simd.u8x32.splat(a)
+    let vb = std.simd.u8x32.splat(b)
+    let vc = std.simd.u8x32.splat(c)
+    while i + 32u64 <= limit {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let m = std.simd.boolx32.bitmask(v == va)
+            | std.simd.boolx32.bitmask(v == vb)
+            | std.simd.boolx32.bitmask(v == vc)
+        if m != 0u32 {
+            return i + std.u32.trailing_zeros(m).to_u64()
+        }
+        i += 32u64
+    }
+    while i < limit {
+        let x = raw[i]
+        if x == a || x == b || x == c { return i }
+        i += 1u64
+    }
+    limit
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn net_find_stop4(raw: [u8], start: u64, limit: u64, a: u8, b: u8, c: u8, d: u8) -> u64 {
+    let i = start
+    let va = std.simd.u8x32.splat(a)
+    let vb = std.simd.u8x32.splat(b)
+    let vc = std.simd.u8x32.splat(c)
+    let vd = std.simd.u8x32.splat(d)
+    while i + 32u64 <= limit {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let m = std.simd.boolx32.bitmask(v == va)
+            | std.simd.boolx32.bitmask(v == vb)
+            | std.simd.boolx32.bitmask(v == vc)
+            | std.simd.boolx32.bitmask(v == vd)
+        if m != 0u32 {
+            return i + std.u32.trailing_zeros(m).to_u64()
+        }
+        i += 32u64
+    }
+    while i < limit {
+        let x = raw[i]
+        if x == a || x == b || x == c || x == d { return i }
+        i += 1u64
+    }
+    limit
 }
 
 // Full RFC 3986 URI parser supporting scheme, userinfo, IPv4/reg-name/IPv6
@@ -1218,15 +1319,9 @@ pub fn parse_uri_rfc3986(url: str) -> Result<HttpUri, i32> {
 
     // 1. Scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
     let colon_pos: Option<u64> = .None
-    for i in 0u64..raw.len() {
-        let c = raw[i]
-        if c == 58u8 { // ':'
-            colon_pos = .Some(i)
-            break
-        }
-        if c == 47u8 || c == 63u8 || c == 35u8 { // '/' '?' '#'
-            break
-        }
+    let scheme_stop = net_find_stop4(raw, 0u64, raw.len(), 58u8, 47u8, 63u8, 35u8)
+    if scheme_stop < raw.len() && raw[scheme_stop] == 58u8 { // ':'
+        colon_pos = .Some(scheme_stop)
     }
     if colon_pos is .Some(cp) {
         if cp == 0u64 {
@@ -1245,26 +1340,23 @@ pub fn parse_uri_rfc3986(url: str) -> Result<HttpUri, i32> {
     if pos + 1u64 < raw.len() && raw[pos] == 47u8 && raw[pos + 1u64] == 47u8 {
         has_authority = true
         pos = pos + 2u64
-        let auth_end = pos
-        while auth_end < raw.len() && raw[auth_end] != 47u8 && raw[auth_end] != 63u8 && raw[auth_end] != 35u8 {
-            auth_end = auth_end + 1u64
-        }
+        let auth_end = net_find_stop3(raw, pos, raw.len(), 47u8, 63u8, 35u8)
 
         // Split optional userinfo at the last '@' inside authority
         let at_pos: Option<u64> = .None
-        for i in pos..auth_end {
-            if raw[i] == 64u8 { // '@'
-                at_pos = .Some(i)
-            }
+        let at_scan = pos
+        while at_scan < auth_end {
+            let at = net_find_byte(raw, at_scan, auth_end, 64u8)
+            if at >= auth_end { break }
+            at_pos = .Some(at)
+            at_scan = at + 1u64
         }
         let host_start = pos
         if at_pos is .Some(ap) {
             let user_colon: Option<u64> = .None
-            for i in pos..ap {
-                if raw[i] == 58u8 {
-                    user_colon = .Some(i)
-                    break
-                }
+            let uc = net_find_byte(raw, pos, ap, 58u8)
+            if uc < ap {
+                user_colon = .Some(uc)
             }
             match user_colon {
                 .Some(uc) => {
@@ -1281,11 +1373,9 @@ pub fn parse_uri_rfc3986(url: str) -> Result<HttpUri, i32> {
         // Parse IPv6 literal "[...]" or regular hostname / IPv4
         if host_start < auth_end && raw[host_start] == 91u8 { // '['
             let close_bracket: Option<u64> = .None
-            for i in (host_start + 1u64)..auth_end {
-                if raw[i] == 93u8 { // ']'
-                    close_bracket = .Some(i)
-                    break
-                }
+            let cb_pos = net_find_byte(raw, host_start + 1u64, auth_end, 93u8)
+            if cb_pos < auth_end {
+                close_bracket = .Some(cb_pos)
             }
             let .Some(cb) = close_bracket else {
                 return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
@@ -1313,10 +1403,12 @@ pub fn parse_uri_rfc3986(url: str) -> Result<HttpUri, i32> {
             }
         } else {
             let port_colon: Option<u64> = .None
-            for i in host_start..auth_end {
-                if raw[i] == 58u8 {
-                    port_colon = .Some(i)
-                }
+            let pc_scan = host_start
+            while pc_scan < auth_end {
+                let pc_pos = net_find_byte(raw, pc_scan, auth_end, 58u8)
+                if pc_pos >= auth_end { break }
+                port_colon = .Some(pc_pos)
+                pc_scan = pc_pos + 1u64
             }
             match port_colon {
                 .Some(pc) => {
@@ -1347,10 +1439,7 @@ pub fn parse_uri_rfc3986(url: str) -> Result<HttpUri, i32> {
 
     // 3. Path
     if pos < raw.len() && raw[pos] != 63u8 && raw[pos] != 35u8 {
-        let path_end = pos
-        while path_end < raw.len() && raw[path_end] != 63u8 && raw[path_end] != 35u8 {
-            path_end = path_end + 1u64
-        }
+        let path_end = net_find_stop2(raw, pos, raw.len(), 63u8, 35u8)
         out.path = bytes_range_to_str(raw, pos, path_end)
         pos = path_end
     } else if has_authority {
@@ -1362,10 +1451,7 @@ pub fn parse_uri_rfc3986(url: str) -> Result<HttpUri, i32> {
     // 4. Query
     if pos < raw.len() && raw[pos] == 63u8 { // '?'
         pos = pos + 1u64
-        let q_end = pos
-        while q_end < raw.len() && raw[q_end] != 35u8 {
-            q_end = q_end + 1u64
-        }
+        let q_end = net_find_byte(raw, pos, raw.len(), 35u8)
         out.query = bytes_range_to_str(raw, pos, q_end)
         pos = q_end
     }
@@ -1394,11 +1480,8 @@ pub fn build_uri_rfc3986(uri: HttpUri) -> str {
     }
     let is_ipv6 = false
     let hraw: [u8] = uri.hostname
-    for i in 0u64..hraw.len() {
-        if hraw[i] == 58u8 {
-            is_ipv6 = true
-            break
-        }
+    if net_find_byte(hraw, 0u64, hraw.len(), 58u8) < hraw.len() {
+        is_ipv6 = true
     }
     if is_ipv6 {
         b.push_byte(91u8)
@@ -1476,9 +1559,49 @@ pub fn NetRuntime.cell_http_util_build_uri(_rt: NetRuntime, mut vm: ps3_vm.Guest
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn http_unreserved_mask(v: simd<u8, 32>) -> u32 {
+    std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 65u8, 90u8))
+        | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 97u8, 122u8))
+        | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 48u8, 57u8))
+        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(45u8)) // '-'
+        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(95u8)) // '_'
+        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(46u8)) // '.'
+        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(126u8)) // '~'
+}
+
 pub fn http_escape_uri_bytes(src: [u8]) -> str {
-    let b = std.bytes.Bytes.with_capacity(src.len() * 3u64)
-    for i in 0u64..src.len() {
+    let n = src.len()
+    let b = std.bytes.Bytes.with_capacity(n * 3u64)
+    let i: u64 = 0u64
+    // Vector-classify runs of RFC 3986 unreserved bytes and emit percent
+    // escapes only for the remaining lanes.
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(src, i)
+        let mask = http_unreserved_mask(v)
+        let j: u32 = 0u32
+        while j < 32u32 {
+            let shifted = mask >> j
+            let ones = std.u32.trailing_zeros(shifted ^ 0xFFFFFFFFu32)
+            if ones != 0u32 {
+                let run_start = i + j.to_u64()
+                let run_end = run_start + ones.to_u64()
+                b.push_bytes(src[run_start..run_end])
+                j += ones
+            }
+            if j < 32u32 {
+                let c = src[i + j.to_u64()]
+                b.push_byte(37u8) // '%'
+                b.push_byte(hex_upper_char(c >> 4u8))
+                b.push_byte(hex_upper_char(c & 0xFu8))
+                j += 1u32
+            }
+        }
+        i += 32u64
+    }
+    while i < n {
         let c = src[i]
         if is_rfc3986_unreserved(c) {
             b.push_byte(c)
@@ -1487,26 +1610,35 @@ pub fn http_escape_uri_bytes(src: [u8]) -> str {
             b.push_byte(hex_upper_char(c >> 4u8))
             b.push_byte(hex_upper_char(c & 0xFu8))
         }
+        i += 1u64
     }
     b.into_str_lossy()
 }
 
 pub fn http_unescape_uri_bytes(src: str) -> Vec<u8> {
     let raw: [u8] = src
-    let out = Vec.with_capacity<u8>(raw.len())
+    let n = raw.len()
+    let out = Vec.with_capacity<u8>(n)
     let i: u64 = 0u64
-    while i < raw.len() {
-        if raw[i] == 37u8 && i + 2u64 < raw.len() {
-            let hi = hex_digit_val(raw[i + 1u64])
-            let lo = hex_digit_val(raw[i + 2u64])
+    while i < n {
+        let p = net_find_byte(raw, i, n, 37u8) // '%'
+        if p > i {
+            out.push_bytes(raw[i..p])
+        }
+        if p >= n {
+            break
+        }
+        if p + 2u64 < n {
+            let hi = hex_digit_val(raw[p + 1u64])
+            let lo = hex_digit_val(raw[p + 2u64])
             if hi >= 0 && lo >= 0 {
                 out.push(((hi << 4) | lo).to_u8())
-                i = i + 3u64
+                i = p + 3u64
                 continue
             }
         }
-        out.push(raw[i])
-        i = i + 1u64
+        out.push(raw[p])
+        i = p + 1u64
     }
     out
 }
@@ -1532,6 +1664,26 @@ priv const HTTP_B64_ALPHABET: [u8; 64] = [
     52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 43u8, 47u8,
 ]
 
+// 256-entry RFC 4648 decode table; -1 marks invalid / padding characters.
+priv const HTTP_B64_DEC_TABLE: [i8; 256] = [
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, 62i8, -1i8, -1i8, -1i8, 63i8,
+    52i8, 53i8, 54i8, 55i8, 56i8, 57i8, 58i8, 59i8, 60i8, 61i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, 0i8, 1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, 8i8, 9i8, 10i8, 11i8, 12i8, 13i8, 14i8,
+    15i8, 16i8, 17i8, 18i8, 19i8, 20i8, 21i8, 22i8, 23i8, 24i8, 25i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, 26i8, 27i8, 28i8, 29i8, 30i8, 31i8, 32i8, 33i8, 34i8, 35i8, 36i8, 37i8, 38i8, 39i8, 40i8,
+    41i8, 42i8, 43i8, 44i8, 45i8, 46i8, 47i8, 48i8, 49i8, 50i8, 51i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+    -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+]
+
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
@@ -1543,28 +1695,48 @@ priv fn b64_enc_char(v: u32) -> u8 {
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn b64_dec_char(c: u8) -> i32 {
-    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i32() }
-    if c >= 97u8 && c <= 122u8 { return (c - 97u8 + 26u8).to_i32() }
-    if c >= 48u8 && c <= 57u8 { return (c - 48u8 + 52u8).to_i32() }
-    if c == 43u8 { return 62 }
-    if c == 47u8 { return 63 }
-    -1
+    HTTP_B64_DEC_TABLE[c.to_u64()].to_i32()
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn b64_emit4(mut dst: [u8], off: u64, triple: u32) {
+    dst[off] = b64_enc_char(triple >> 18u32)
+    dst[off + 1u64] = b64_enc_char(triple >> 12u32)
+    dst[off + 2u64] = b64_enc_char(triple >> 6u32)
+    dst[off + 3u64] = b64_enc_char(triple)
 }
 
 @overflow(wrap)
 pub fn http_base64_encode(data: [u8]) -> str {
     let n = data.len()
     let b = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let tmp: [u8; 16] = [0u8; 16]
     let i: u64 = 0u64
-    // Full triples: no per-byte length branches.
+    // 4x unrolled full-triple encoding (12 input -> 16 output bytes).
+    while i + 12u64 <= n {
+        let t0 = (data[i].to_u32() << 16u32)
+            | (data[i + 1u64].to_u32() << 8u32) | data[i + 2u64].to_u32()
+        let t1 = (data[i + 3u64].to_u32() << 16u32)
+            | (data[i + 4u64].to_u32() << 8u32) | data[i + 5u64].to_u32()
+        let t2 = (data[i + 6u64].to_u32() << 16u32)
+            | (data[i + 7u64].to_u32() << 8u32) | data[i + 8u64].to_u32()
+        let t3 = (data[i + 9u64].to_u32() << 16u32)
+            | (data[i + 10u64].to_u32() << 8u32) | data[i + 11u64].to_u32()
+        b64_emit4(mut tmp, 0u64, t0)
+        b64_emit4(mut tmp, 4u64, t1)
+        b64_emit4(mut tmp, 8u64, t2)
+        b64_emit4(mut tmp, 12u64, t3)
+        b.push_bytes(tmp[0u64..16u64])
+        i += 12u64
+    }
     while i + 3u64 <= n {
         let triple = (data[i].to_u32() << 16u32)
             | (data[i + 1u64].to_u32() << 8u32)
             | data[i + 2u64].to_u32()
-        b.push_byte(b64_enc_char(triple >> 18u32))
-        b.push_byte(b64_enc_char(triple >> 12u32))
-        b.push_byte(b64_enc_char(triple >> 6u32))
-        b.push_byte(b64_enc_char(triple))
+        b64_emit4(mut tmp, 0u64, triple)
+        b.push_bytes(tmp[0u64..4u64])
         i += 3u64
     }
     let rem = n - i
@@ -1589,7 +1761,36 @@ pub fn http_base64_decode(encoded: str) -> Result<Vec<u8>, i32> {
     let raw: [u8] = encoded
     let n = raw.len()
     let out = Vec.with_capacity<u8>((n / 4u64) * 3u64 + 3u64)
+    let tmp6: [u8; 6] = [0u8; 6]
     let i: u64 = 0u64
+    // Fast path: two fully-valid quartets (8 chars -> 6 bytes) per iteration.
+    while i + 8u64 <= n {
+        let a0 = b64_dec_char(raw[i])
+        let a1 = b64_dec_char(raw[i + 1u64])
+        let a2 = b64_dec_char(raw[i + 2u64])
+        let a3 = b64_dec_char(raw[i + 3u64])
+        let b0 = b64_dec_char(raw[i + 4u64])
+        let b1 = b64_dec_char(raw[i + 5u64])
+        let b2 = b64_dec_char(raw[i + 6u64])
+        let b3 = b64_dec_char(raw[i + 7u64])
+        if a0 < 0 || a1 < 0 || a2 < 0 || a3 < 0
+            || b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0
+        {
+            break
+        }
+        let t0 = (a0.to_u32() << 18u32) | (a1.to_u32() << 12u32)
+            | (a2.to_u32() << 6u32) | a3.to_u32()
+        let t1 = (b0.to_u32() << 18u32) | (b1.to_u32() << 12u32)
+            | (b2.to_u32() << 6u32) | b3.to_u32()
+        tmp6[0] = ((t0 >> 16u32) & 0xFFu32).to_u8()
+        tmp6[1] = ((t0 >> 8u32) & 0xFFu32).to_u8()
+        tmp6[2] = (t0 & 0xFFu32).to_u8()
+        tmp6[3] = ((t1 >> 16u32) & 0xFFu32).to_u8()
+        tmp6[4] = ((t1 >> 8u32) & 0xFFu32).to_u8()
+        tmp6[5] = (t1 & 0xFFu32).to_u8()
+        out.push_bytes(tmp6[0u64..6u64])
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let a = b64_dec_char(raw[i])
         let b = b64_dec_char(raw[i + 1u64])
@@ -2118,19 +2319,36 @@ pub fn NetRuntime.cell_ssl_get_random_number(mut rt: NetRuntime, mut vm: ps3_vm.
     let chunk: [u8; 64] = [0u8; 64]
     let total = size.to_u64()
     let done: u64 = 0u64
+    let state = rt.ssl_rng_state
     while done < total {
         let rem = total - done
         let take = if rem < 64u64 { rem } else { 64u64 }
         let j: u64 = 0u64
+        while j + 4u64 <= take {
+            state = splitmix64_next(state)
+            let m0 = splitmix64_mix(state)
+            state = splitmix64_next(state)
+            let m1 = splitmix64_mix(state)
+            state = splitmix64_next(state)
+            let m2 = splitmix64_mix(state)
+            state = splitmix64_next(state)
+            let m3 = splitmix64_mix(state)
+            chunk[j] = (m0 & 0xFFu64).to_u8()
+            chunk[j + 1u64] = (m1 & 0xFFu64).to_u8()
+            chunk[j + 2u64] = (m2 & 0xFFu64).to_u8()
+            chunk[j + 3u64] = (m3 & 0xFFu64).to_u8()
+            j += 4u64
+        }
         while j < take {
-            rt.ssl_rng_state = splitmix64_next(rt.ssl_rng_state)
-            let mixed = splitmix64_mix(rt.ssl_rng_state)
+            state = splitmix64_next(state)
+            let mixed = splitmix64_mix(state)
             chunk[j] = (mixed & 0xFFu64).to_u8()
             j += 1u64
         }
         vm.write_bytes(buf_ea + done.to_u32(), chunk[0u64..take])
         done += take
     }
+    rt.ssl_rng_state = state
     ps3_core.CELL_OK
 }
 

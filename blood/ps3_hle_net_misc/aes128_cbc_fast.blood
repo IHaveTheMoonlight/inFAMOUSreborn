@@ -206,14 +206,50 @@ priv fn aes_inv_shift_rows_vec(sv: simd<u8, 16>) -> simd<u8, 16> {
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_expand_round_keys(rk44: [u32], mut rk_b: [u8; 176]) {
-    let i: u64 = 0u64
-    while i < 44u64 {
-        std.bytes.store_u32_be_slice(mut rk_b, i * 4u64, rk44[i])
-        std.bytes.store_u32_be_slice(mut rk_b, i * 4u64 + 4u64, rk44[i + 1u64])
-        std.bytes.store_u32_be_slice(mut rk_b, i * 4u64 + 8u64, rk44[i + 2u64])
-        std.bytes.store_u32_be_slice(mut rk_b, i * 4u64 + 12u64, rk44[i + 3u64])
-        i += 4u64
-    }
+    std.bytes.store_u32_be_slice(mut rk_b, 0u64, rk44[0u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 4u64, rk44[1u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 8u64, rk44[2u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 12u64, rk44[3u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 16u64, rk44[4u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 20u64, rk44[5u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 24u64, rk44[6u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 28u64, rk44[7u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 32u64, rk44[8u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 36u64, rk44[9u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 40u64, rk44[10u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 44u64, rk44[11u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 48u64, rk44[12u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 52u64, rk44[13u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 56u64, rk44[14u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 60u64, rk44[15u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 64u64, rk44[16u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 68u64, rk44[17u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 72u64, rk44[18u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 76u64, rk44[19u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 80u64, rk44[20u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 84u64, rk44[21u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 88u64, rk44[22u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 92u64, rk44[23u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 96u64, rk44[24u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 100u64, rk44[25u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 104u64, rk44[26u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 108u64, rk44[27u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 112u64, rk44[28u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 116u64, rk44[29u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 120u64, rk44[30u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 124u64, rk44[31u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 128u64, rk44[32u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 132u64, rk44[33u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 136u64, rk44[34u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 140u64, rk44[35u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 144u64, rk44[36u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 148u64, rk44[37u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 152u64, rk44[38u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 156u64, rk44[39u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 160u64, rk44[40u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 164u64, rk44[41u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 168u64, rk44[42u64])
+    std.bytes.store_u32_be_slice(mut rk_b, 172u64, rk44[43u64])
 }
 
 @inline(always)
@@ -411,6 +447,20 @@ pub fn native_misc_aes128_decrypt_block(
     1i32
 }
 
+// Increment the 128-bit big-endian counter in place; the common case (no
+// carry out of the low 64-bit half) avoids the high-half update.
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_ctr_inc128(mut ctr: [u8; 16]) {
+    let low = std.bytes.load_u64_be(ctr, 8u64) + 1u64
+    std.bytes.store_u64_be_slice(mut ctr, 8u64, low)
+    if low == 0u64 {
+        let hi = std.bytes.load_u64_be(ctr, 0u64) + 1u64
+        std.bytes.store_u64_be_slice(mut ctr, 0u64, hi)
+    }
+}
+
 // ----------------------------------------------------------------------------
 // NIST SP 800-38A AES-128-CTR stream XOR.
 //
@@ -445,6 +495,20 @@ pub fn native_misc_aes128_ctr_xor(
 
     let ks: [u8; 16] = [0u8; 16]
     let off: u64 = 0u64
+    // Two independent counter blocks per iteration expose cipher-round ILP.
+    while off + 32u64 <= n {
+        let ctrv0 = std.simd.u8x16.load(counter, 0u64)
+        aes_ctr_inc128(mut counter)
+        let ctrv1 = std.simd.u8x16.load(counter, 0u64)
+        aes_ctr_inc128(mut counter)
+        let ks0 = aes_encrypt_block_simd(rk_b, ctrv0)
+        let ks1 = aes_encrypt_block_simd(rk_b, ctrv1)
+        let out0 = std.simd.u8x16.load_slice(src, off) ^ ks0
+        let out1 = std.simd.u8x16.load_slice(src, off + 16u64) ^ ks1
+        std.simd.u8x16.store_slice(out0, mut dst, off)
+        std.simd.u8x16.store_slice(out1, mut dst, off + 16u64)
+        off += 32u64
+    }
     while off < n {
         let ctrv = std.simd.u8x16.load(counter, 0u64)
         std.simd.u8x16.store(aes_encrypt_block_simd(rk_b, ctrv), mut ks, 0u64)
@@ -463,15 +527,7 @@ pub fn native_misc_aes128_ctr_xor(
             }
         }
 
-        // Increment the 128-bit big-endian counter with carry propagation.
-        // The common case (no carry out of the low 64-bit half) avoids the
-        // byte loop entirely.
-        let low = std.bytes.load_u64_be(counter, 8u64) + 1u64
-        std.bytes.store_u64_be_slice(mut counter, 8u64, low)
-        if low == 0u64 {
-            let hi = std.bytes.load_u64_be(counter, 0u64) + 1u64
-            std.bytes.store_u64_be_slice(mut counter, 0u64, hi)
-        }
+        aes_ctr_inc128(mut counter)
         off += take
     }
     len.to_i32()
@@ -510,6 +566,19 @@ pub fn native_misc_aes128_cbc_decrypt(
 
     let off: u64 = 0u64
     let b: u32 = 0u32
+    // CBC decryption blocks are independent apart from the previous-ciphertext
+    // XOR, so process two blocks per iteration to expose round ILP.
+    while b + 2u32 <= block_count {
+        let ctv0 = std.simd.u8x16.load_slice(src, off)
+        let ctv1 = std.simd.u8x16.load_slice(src, off + 16u64)
+        let ptv0 = aes_decrypt_block_simd(rk_b, ctv0) ^ prev
+        let ptv1 = aes_decrypt_block_simd(rk_b, ctv1) ^ ctv0
+        std.simd.u8x16.store_slice(ptv0, mut dst, off)
+        std.simd.u8x16.store_slice(ptv1, mut dst, off + 16u64)
+        prev = ctv1
+        off += 32u64
+        b += 2u32
+    }
     while b < block_count {
         let ctv = std.simd.u8x16.load_slice(src, off)
         let ptv = aes_decrypt_block_simd(rk_b, ctv) ^ prev
@@ -524,6 +593,7 @@ pub fn native_misc_aes128_cbc_decrypt(
 // Single-buffer CBC decryption core used to exercise true in-place behavior
 // (same buffer as source and destination) under Blood's non-aliasing slice
 // rules. The public kernel uses the same per-block copy-before-write path.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_cbc_decrypt_inplace_core(
     rk44: [u32],
@@ -545,6 +615,17 @@ priv fn aes_cbc_decrypt_inplace_core(
 
     let off: u64 = 0u64
     let b: u32 = 0u32
+    while b + 2u32 <= block_count {
+        let ctv0 = std.simd.u8x16.load_slice(buf, off)
+        let ctv1 = std.simd.u8x16.load_slice(buf, off + 16u64)
+        let ptv0 = aes_decrypt_block_simd(rk_b, ctv0) ^ prev
+        let ptv1 = aes_decrypt_block_simd(rk_b, ctv1) ^ ctv0
+        std.simd.u8x16.store_slice(ptv0, mut buf, off)
+        std.simd.u8x16.store_slice(ptv1, mut buf, off + 16u64)
+        prev = ctv1
+        off += 32u64
+        b += 2u32
+    }
     while b < block_count {
         let ctv = std.simd.u8x16.load_slice(buf, off)
         let ptv = aes_decrypt_block_simd(rk_b, ctv) ^ prev

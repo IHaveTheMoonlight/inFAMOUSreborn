@@ -59,6 +59,26 @@ pub fn native_zlib_bitreader_read(
     let work_pos = pos
     let work_buf = buf
     let work_cnt = cnt
+    // Fast path: pull exactly the bytes needed (1..=3 for nbits <= 24) in one
+    // shot, preserving the same byte position / bit count as the byte loop.
+    if work_cnt < need {
+        let missing = need - work_cnt
+        let need_bytes = (missing + 7u64) >> 3u64
+        if work_pos + need_bytes <= src_len {
+            if need_bytes == 1u64 {
+                work_buf |= src[work_pos].to_u64() << work_cnt
+            } else if need_bytes == 2u64 {
+                work_buf |= src[work_pos].to_u64() << work_cnt
+                work_buf |= src[work_pos + 1u64].to_u64() << (work_cnt + 8u64)
+            } else {
+                work_buf |= src[work_pos].to_u64() << work_cnt
+                work_buf |= src[work_pos + 1u64].to_u64() << (work_cnt + 8u64)
+                work_buf |= src[work_pos + 2u64].to_u64() << (work_cnt + 16u64)
+            }
+            work_pos += need_bytes
+            work_cnt += need_bytes * 8u64
+        }
+    }
     while work_cnt < need && work_pos < src_len {
         work_buf |= src[work_pos].to_u64() << work_cnt
         work_pos += 1u64

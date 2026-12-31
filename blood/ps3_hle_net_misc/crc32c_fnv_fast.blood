@@ -404,6 +404,25 @@ pub fn native_misc_fnv1a_64_update(data: [u8], len: u32, seed: u64) -> u64 {
 
     let h = if seed == 0u64 { crc32c_k_fnv_offset } else { seed }
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        h = (h ^ data[i].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 1u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 2u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 3u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 4u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 5u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 6u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 7u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 8u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 9u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 10u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 11u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 12u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 13u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 14u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 15u64].to_u64()) * crc32c_k_fnv_prime
+        i += 16u64
+    }
     while i + 8u64 <= n {
         h = (h ^ data[i].to_u64()) * crc32c_k_fnv_prime
         h = (h ^ data[i + 1u64].to_u64()) * crc32c_k_fnv_prime

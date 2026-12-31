@@ -24,6 +24,16 @@ pub fn write_fixed_cstr(mut vm: ps3_vm.GuestVm, addr: u32, s: str, max_bytes: u6
     if max_bytes <= 1024u64 {
         let buf: [u8; 1024] = [0u8; 1024]
         let i: u64 = 0u64
+        while i + 32u64 <= copy_len {
+            let v = std.simd.u8x32.load_slice(raw, i)
+            std.simd.u8x32.store_slice(v, mut buf, i)
+            i += 32u64
+        }
+        while i + 16u64 <= copy_len {
+            let v = std.simd.u8x16.load_slice(raw, i)
+            std.simd.u8x16.store_slice(v, mut buf, i)
+            i += 16u64
+        }
         while i < copy_len {
             buf[i] = raw[i]
             i += 1u64
@@ -86,11 +96,24 @@ pub fn str_to_ascii_lower(s: str) -> str {
     let raw: [u8] = s
     let n = raw.len()
     let first_upper = n
-    for i in 0u64..n {
-        let c = raw[i]
-        if c >= 65u8 && c <= 90u8 {
-            first_upper = i
+    let scan: u64 = 0u64
+    while scan + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(raw, scan)
+        let m = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 65u8, 90u8))
+        if m != 0u32 {
+            first_upper = scan + std.u32.trailing_zeros(m).to_u64()
             break
+        }
+        scan += 32u64
+    }
+    if first_upper == n {
+        while scan < n {
+            let c = raw[scan]
+            if c >= 65u8 && c <= 90u8 {
+                first_upper = scan
+                break
+            }
+            scan += 1u64
         }
     }
     if first_upper == n {
@@ -100,12 +123,29 @@ pub fn str_to_ascii_lower(s: str) -> str {
     if first_upper > 0u64 {
         b.push_bytes(raw[0u64..first_upper])
     }
-    for i in first_upper..n {
+    let i: u64 = first_upper
+    let tmp32: [u8; 32] = [0u8; 32]
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(raw, i))
+        std.simd.u8x32.store_slice(v, mut tmp32, 0u64)
+        b.push_bytes(tmp32[0u64..32u64])
+        i += 32u64
+    }
+    let tmp16: [u8; 16] = [0u8; 16]
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(raw, i))
+        std.simd.u8x16.store_slice(v, mut tmp16, 0u64)
+        b.push_bytes(tmp16[0u64..16u64])
+        i += 16u64
+    }
+    while i < n {
         b.push_byte(ascii_lower_byte(raw[i]))
+        i += 1u64
     }
     b.into_str_lossy()
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn str_eq_ascii_ci(a: str, b: str) -> bool {
     let ra: [u8] = a
@@ -134,6 +174,7 @@ pub fn str_eq_ascii_ci(a: str, b: str) -> bool {
     true
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn str_contains_ascii_ci(haystack: str, needle: str) -> bool {
     let h: [u8] = haystack
@@ -225,6 +266,9 @@ pub fn u32_to_dec(v: u32) -> str {
     b.into_str_lossy()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn parse_u32_dec_slice(raw: [u8], start: u64, end: u64) -> Option<u32> {
     if end <= start || end > raw.len() { return .None }
     let acc: u64 = 0u64
@@ -237,6 +281,9 @@ pub fn parse_u32_dec_slice(raw: [u8], start: u64, end: u64) -> Option<u32> {
     .Some(acc.to_u32())
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn parse_u64_dec_slice(raw: [u8], start: u64, end: u64) -> Option<u64> {
     if end <= start || end > raw.len() { return .None }
     let acc: u64 = 0u64
@@ -250,6 +297,8 @@ pub fn parse_u64_dec_slice(raw: [u8], start: u64, end: u64) -> Option<u64> {
     .Some(acc)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn parse_ipv4(s: str) -> Option<u32> {
     let raw: [u8] = s
@@ -304,14 +353,20 @@ pub fn ascii_to_utf16(s: str, max_chars: u64) -> Vec<u16> {
 
 pub fn utf16_to_ascii(chars: [u16]) -> str {
     let b = std.bytes.Bytes.with_capacity(chars.len())
+    let tmp: [u8; 128] = [0u8; 128]
+    let n: u64 = 0u64
     for i in 0u64..chars.len() {
         let ch = chars[i]
         if ch == 0u16 { break }
-        if ch < 128u16 {
-            b.push_byte(ch.to_u8())
-        } else {
-            b.push_byte(63u8) // '?'
+        tmp[n] = if ch < 128u16 { ch.to_u8() } else { 63u8 } // '?'
+        n += 1u64
+        if n == 128u64 {
+            b.push_bytes(tmp[0u64..128u64])
+            n = 0u64
         }
+    }
+    if n > 0u64 {
+        b.push_bytes(tmp[0u64..n])
     }
     b.into_str_lossy()
 }
@@ -332,10 +387,23 @@ pub fn read_utf16_be(vm: ps3_vm.GuestVm, addr: u32, max_chars: u64) -> Vec<u16> 
 @overflow(wrap)
 pub fn write_utf16_be_nul(mut vm: ps3_vm.GuestVm, addr: u32, chars: [u16]) {
     if addr == 0u32 { return }
-    for i in 0u64..chars.len() {
-        vm.write_u16(addr + (i * 2u64).to_u32(), chars[i])
+    let n = chars.len()
+    let chunk: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    let out_addr = addr
+    while i < n {
+        let rem = n - i
+        let take = if rem < 128u64 { rem } else { 128u64 }
+        let k: u64 = 0u64
+        while k < take {
+            std.bytes.store_u16_be_slice(mut chunk, k * 2u64, chars[i + k])
+            k += 1u64
+        }
+        vm.write_bytes(out_addr, chunk[0u64..(take * 2u64)])
+        out_addr += (take * 2u64).to_u32()
+        i += take
     }
-    vm.write_u16(addr + (chars.len() * 2u64).to_u32(), 0u16)
+    vm.write_u16(out_addr, 0u16)
 }
 
 @inline(always)

@@ -313,6 +313,15 @@ pub fn native_misc_xxhash64(
 
     h = h + n
 
+    while pos + 16u64 <= n {
+        let k0 = cha_xxh64_round(0u64, std.bytes.load_u64_le(data, pos))
+        h = h ^ k0
+        h = cha_rotl64(h, 27u32) * p1 + p4
+        let k1 = cha_xxh64_round(0u64, std.bytes.load_u64_le(data, pos + 8u64))
+        h = h ^ k1
+        h = cha_rotl64(h, 27u32) * p1 + p4
+        pos += 16u64
+    }
     while pos + 8u64 <= n {
         let k1 = cha_xxh64_round(0u64, std.bytes.load_u64_le(data, pos))
         h = h ^ k1

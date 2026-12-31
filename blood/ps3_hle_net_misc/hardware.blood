@@ -269,11 +269,12 @@ priv fn cam_fill_bayer_frame(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm) {
             }
         }
         if in_box_y {
-            let xb: u32 = bx
-            while xb < bx + 96u32 {
-                row[xb.to_u64()] = 250u8
-                xb += 1u32
-            }
+            // 96-byte bright square: three 32-byte splat stores.
+            let boxv = std.simd.u8x32.splat(250u8)
+            let xb = bx.to_u64()
+            std.simd.u8x32.store_slice(boxv, mut row, xb)
+            std.simd.u8x32.store_slice(boxv, mut row, xb + 32u64)
+            std.simd.u8x32.store_slice(boxv, mut row, xb + 64u64)
         }
         vm.write_bytes(rt.cam_buffer_ea + y * CAM_WIDTH, row[0u64..640u64])
     }

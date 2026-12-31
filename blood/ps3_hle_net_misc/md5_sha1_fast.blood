@@ -127,6 +127,7 @@ priv fn md5_round(
 
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
 // `w` is the caller-provided 16-word stack message schedule.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn md5_compress(
     mut h: [u32; 4],
@@ -268,6 +269,7 @@ priv fn md5_compress(
 // Feed `data[0..len]` into a streaming MD5 state, buffering partial 64-byte
 // blocks in the fixed stack array `blk`. Returns the new buffered byte count
 // (0..63).
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn md5_feed(
     data: [u8],
@@ -305,6 +307,7 @@ priv fn md5_feed(
 // Hash `data[0..len]` with MD5 and write the 16-byte little-endian digest
 // into out16[0..16]. Callers guarantee bounds and out16.len() >= 16.
 // Uses only fixed stack arrays: zero heap allocation.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn md5_hash(data: [u8], len: u64, mut out16: [u8]) {
     let h: [u32; 4] = [
@@ -420,6 +423,7 @@ priv fn sha1_round(
 
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
 // `w` is the caller-provided 80-word stack message schedule.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn sha1_compress(
     mut h: [u32; 5],
@@ -545,6 +549,7 @@ priv fn sha1_compress(
 // Feed `data[0..len]` into a streaming SHA-1 state, buffering partial 64-byte
 // blocks in the fixed stack array `blk`. Returns the new buffered byte count
 // (0..63).
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn sha1_feed(
     data: [u8],
@@ -582,6 +587,7 @@ priv fn sha1_feed(
 // Hash `data[0..len]` with SHA-1 and write the 20-byte big-endian digest into
 // out20[0..20]. Callers guarantee bounds and out20.len() >= 20.
 // Uses only fixed stack arrays: zero heap allocation.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn sha1_hash(data: [u8], len: u64, mut out20: [u8]) {
     let h: [u32; 5] = [

@@ -49,9 +49,9 @@
  * calls on the common single-line range. */
 static inline int trophy_range_reserved(u32 ea, u32 len)
 {
-    if (ppu_mem_coh_line_direct_(ea)) return 1;
+    if (ppu_mem_coh_maybe_(ea)) return 1;
     if (((ea & 0x7Fu) + len) > 0x80u)
-        return ppu_mem_coh_line_direct_(ea + (len - 1u));
+        return ppu_mem_coh_maybe_(ea + (len - 1u));
     return 0;
 }
 
@@ -71,7 +71,11 @@ static inline int trophy_trace_on(void)
     return v;
 }
 
-/* Cold trace helpers keep formatting/code size out of the hot frames. */
+/* Cold trace helpers keep formatting/code size out of the hot frames.  The
+ * end-of-call helpers re-check the cached flag and return CELL_OK so hot
+ * paths can tail-call them when tracing may be enabled. */
+#define TROPHY_TRACE_PENDING() (TROPHY_LOAD_RLX32(&s_trophy_trace) != 0)
+
 static PPU_MEM_NOINLINE void trophy_log_save_failed(const char* filepath)
 {
     printf("[sceNpTrophy] WARNING: Could not save trophies to %s\n",
@@ -89,22 +93,30 @@ static PPU_MEM_NOINLINE void trophy_trace_term(void)
 {
     printf("[sceNpTrophy] Term()\n");
 }
-static PPU_MEM_NOINLINE void trophy_trace_create_context(const char* commId, s32 ctx)
+static PPU_MEM_NOINLINE s32 trophy_trace_create_context(const char* commId, s32 ctx)
 {
-    printf("[sceNpTrophy] CreateContext(commId=\"%s\") -> ctx=%d\n",
-           commId, ctx);
+    if (trophy_trace_on())
+        printf("[sceNpTrophy] CreateContext(commId=\"%s\") -> ctx=%d\n",
+               commId, ctx);
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void trophy_trace_destroy_context(s32 ctx)
+static PPU_MEM_NOINLINE s32 trophy_trace_destroy_context(s32 ctx)
 {
-    printf("[sceNpTrophy] DestroyContext(ctx=%d)\n", ctx);
+    if (trophy_trace_on())
+        printf("[sceNpTrophy] DestroyContext(ctx=%d)\n", ctx);
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void trophy_trace_create_handle(s32 handle)
+static PPU_MEM_NOINLINE s32 trophy_trace_create_handle(s32 handle)
 {
-    printf("[sceNpTrophy] CreateHandle() -> handle=%d\n", handle);
+    if (trophy_trace_on())
+        printf("[sceNpTrophy] CreateHandle() -> handle=%d\n", handle);
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void trophy_trace_destroy_handle(s32 handle)
+static PPU_MEM_NOINLINE s32 trophy_trace_destroy_handle(s32 handle)
 {
-    printf("[sceNpTrophy] DestroyHandle(handle=%d)\n", handle);
+    if (trophy_trace_on())
+        printf("[sceNpTrophy] DestroyHandle(handle=%d)\n", handle);
+    return CELL_OK;
 }
 static PPU_MEM_NOINLINE void trophy_trace_register_context(s32 ctx, s32 handle,
                                                            u32 statusCb, u32 arg)
@@ -112,13 +124,17 @@ static PPU_MEM_NOINLINE void trophy_trace_register_context(s32 ctx, s32 handle,
     printf("[sceNpTrophy] RegisterContext(ctx=%d, handle=%d, statusCb=0x%08X, "
            "arg=0x%08X) -> loaded saved data\n", ctx, handle, statusCb, arg);
 }
-static PPU_MEM_NOINLINE void trophy_trace_required_space(s32 ctx)
+static PPU_MEM_NOINLINE s32 trophy_trace_required_space(s32 ctx)
 {
-    printf("[sceNpTrophy] GetRequiredDiskSpace(ctx=%d) -> 1MB\n", ctx);
+    if (trophy_trace_on())
+        printf("[sceNpTrophy] GetRequiredDiskSpace(ctx=%d) -> 1MB\n", ctx);
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void trophy_trace_game_info(s32 ctx)
+static PPU_MEM_NOINLINE s32 trophy_trace_game_info(s32 ctx)
 {
-    printf("[sceNpTrophy] GetGameInfo(ctx=%d)\n", ctx);
+    if (trophy_trace_on())
+        printf("[sceNpTrophy] GetGameInfo(ctx=%d)\n", ctx);
+    return CELL_OK;
 }
 static PPU_MEM_NOINLINE void trophy_trace_unlocked(s32 trophyId, s32 ctx,
                                                    const char* commId)
@@ -130,9 +146,11 @@ static PPU_MEM_NOINLINE void trophy_trace_unlocked(s32 trophyId, s32 ctx,
            ctx, commId);
     printf("************************************************************\n");
 }
-static PPU_MEM_NOINLINE void trophy_trace_progress(s32 ctx, s32 pct)
+static PPU_MEM_NOINLINE s32 trophy_trace_progress(s32 ctx, s32 pct)
 {
-    printf("[sceNpTrophy] GetGameProgress(ctx=%d) -> %d%%\n", ctx, pct);
+    if (trophy_trace_on())
+        printf("[sceNpTrophy] GetGameProgress(ctx=%d) -> %d%%\n", ctx, pct);
+    return CELL_OK;
 }
 
 /* ---------------------------------------------------------------------------
@@ -415,6 +433,13 @@ s32 sceNpTrophyTerm(void)
     return CELL_OK;
 }
 
+static PPU_MEM_NOINLINE s32 trophy_create_context_slow(
+    u32 context_ea, const SceNpCommunicationId* commId_h, s32 ctx)
+{
+    vm_write32(context_ea, (u32)ctx);
+    return trophy_trace_create_context(commId_h->data, ctx);
+}
+
 s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
                              const SceNpCommunicationId* commId,
                              const SceNpCommunicationSignature* commSign,
@@ -435,9 +460,13 @@ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
             s_contexts[i].in_use = 1;
             s_contexts[i].commId = *commId_h;
             s_contexts[i].total_trophies = SCE_NP_TROPHY_MAX_NUM_TROPHIES;
-            vm_write32(GUEST_EA(context), (u32)i);
-            if (PPU_MEM_UNLIKELY(trophy_trace_on()))
-                trophy_trace_create_context(commId_h->data, i);
+            u32 context_ea = GUEST_EA(context);
+            if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                                 ppu_mem_coh_maybe_(context_ea) ||
+                                 TROPHY_TRACE_PENDING()))
+                return trophy_create_context_slow(context_ea, commId_h, i);
+            u32 ctx_be = ps3_bswap32((u32)i);
+            memcpy(vm_ptr8(context_ea), &ctx_be, sizeof(ctx_be));
             return CELL_OK;
         }
     }
@@ -457,9 +486,15 @@ s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
         trophy_save(&s_contexts[context]);
 
     s_contexts[context].in_use = 0;
-    if (PPU_MEM_UNLIKELY(trophy_trace_on()))
-        trophy_trace_destroy_context(context);
+    if (PPU_MEM_UNLIKELY(TROPHY_TRACE_PENDING()))
+        return trophy_trace_destroy_context(context);
     return CELL_OK;
+}
+
+static PPU_MEM_NOINLINE s32 trophy_create_handle_slow(u32 handle_ea, s32 handle)
+{
+    vm_write32(handle_ea, (u32)handle);
+    return trophy_trace_create_handle(handle);
 }
 
 s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle)
@@ -473,9 +508,13 @@ s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle)
     for (s32 i = 1; i <= SCE_NP_TROPHY_MAX_HANDLES; i++) {
         if (!s_handles[i].in_use) {
             s_handles[i].in_use = 1;
-            vm_write32(GUEST_EA(handle), (u32)i);
-            if (PPU_MEM_UNLIKELY(trophy_trace_on()))
-                trophy_trace_create_handle(i);
+            u32 handle_ea = GUEST_EA(handle);
+            if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                                 ppu_mem_coh_maybe_(handle_ea) ||
+                                 TROPHY_TRACE_PENDING()))
+                return trophy_create_handle_slow(handle_ea, i);
+            u32 handle_be = ps3_bswap32((u32)i);
+            memcpy(vm_ptr8(handle_ea), &handle_be, sizeof(handle_be));
             return CELL_OK;
         }
     }
@@ -492,8 +531,8 @@ s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
         return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
 
     s_handles[handle].in_use = 0;
-    if (PPU_MEM_UNLIKELY(trophy_trace_on()))
-        trophy_trace_destroy_handle(handle);
+    if (PPU_MEM_UNLIKELY(TROPHY_TRACE_PENDING()))
+        return trophy_trace_destroy_handle(handle);
     return CELL_OK;
 }
 
@@ -573,8 +612,8 @@ s32 sceNpTrophyGetRequiredDiskSpace(SceNpTrophyContext context,
      * errB underflow negative -> cellGame GameData check returns ERROR-B ->
      * boot bails. (Same LE-write class as the cellUserInfo fix.) */
     *reqSpace = ps3_bswap64((u64)(1024 * 1024)); /* 1 MB, big-endian */
-    if (PPU_MEM_UNLIKELY(trophy_trace_on()))
-        trophy_trace_required_space(context);
+    if (PPU_MEM_UNLIKELY(TROPHY_TRACE_PENDING()))
+        return trophy_trace_required_space(context);
     return CELL_OK;
 }
 
@@ -618,8 +657,8 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
         data->unlockedBronze   = data->unlockedTrophies;
     }
 
-    if (PPU_MEM_UNLIKELY(trophy_trace_on()))
-        trophy_trace_game_info(context);
+    if (PPU_MEM_UNLIKELY(TROPHY_TRACE_PENDING()))
+        return trophy_trace_game_info(context);
     return CELL_OK;
 }
 
@@ -716,12 +755,14 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
     return CELL_OK;
 }
 
-static PPU_MEM_NOINLINE void trophy_write_unlock_state_slow(
-    u32 flags_ea, u32 count_ea, const u32* bits, u32 total)
+static PPU_MEM_NOINLINE s32 trophy_write_unlock_state_slow(
+    const TrophyContext* ctx, u32 flags_ea, u32 count_ea)
 {
+    const u32* bits = ctx->unlocked_bits;
     for (u32 w = 0; w < (SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32); w++)
         vm_write32(flags_ea + w * 4u, bits[w]);
-    vm_write32(count_ea, total);
+    vm_write32(count_ea, ctx->total_trophies);
+    return CELL_OK;
 }
 
 s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
@@ -746,10 +787,10 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
     const TrophyContext* ctx = &s_contexts[context];
     u32 flags_ea = (u32)(uintptr_t)flags;
     u32 count_ea = (u32)(uintptr_t)count;
-    const u32* bits = ctx->unlocked_bits;
     if (TROPHY_LIKELY((g_ww_hi | (u32)g_resv_store_active) == 0u &&
                       !trophy_range_reserved(flags_ea, 16u) &&
-                      !ppu_mem_coh_line_direct_(count_ea))) {
+                      !ppu_mem_coh_maybe_(count_ea))) {
+        const u32* bits = ctx->unlocked_bits;
         u8* dst = vm_ptr8(flags_ea);
         if (TROPHY_LIKELY((bits[0] | bits[1] | bits[2] | bits[3]) == 0u)) {
             memset(dst, 0, 16);
@@ -761,11 +802,15 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
         }
         u32 total_be = ps3_bswap32(ctx->total_trophies);
         memcpy(vm_ptr8(count_ea), &total_be, sizeof(total_be));
-    } else {
-        trophy_write_unlock_state_slow(flags_ea, count_ea, bits,
-                                       ctx->total_trophies);
+        return CELL_OK;
     }
-    return CELL_OK;
+    return trophy_write_unlock_state_slow(ctx, flags_ea, count_ea);
+}
+
+static PPU_MEM_NOINLINE s32 trophy_progress_slow(s32 context, s32 pct, u32 pct_ea)
+{
+    vm_write32(pct_ea, (u32)pct);
+    return trophy_trace_progress(context, pct);
 }
 
 s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
@@ -796,9 +841,12 @@ s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
         else
             pct = (s32)((unlocked * 100u) / total);
     }
-    vm_write32(GUEST_EA(percentage), (u32)pct);
-
-    if (PPU_MEM_UNLIKELY(trophy_trace_on()))
-        trophy_trace_progress(context, pct);
+    u32 pct_ea = GUEST_EA(percentage);
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(pct_ea) ||
+                         TROPHY_TRACE_PENDING()))
+        return trophy_progress_slow(context, pct, pct_ea);
+    u32 pct_be = ps3_bswap32((u32)pct);
+    memcpy(vm_ptr8(pct_ea), &pct_be, sizeof(pct_be));
     return CELL_OK;
 }

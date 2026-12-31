@@ -79,54 +79,76 @@ static inline int netctl_trace_on(void)
     return v;
 }
 
-/* Cold trace helpers keep formatting/code size out of the hot frames. */
+/* Cold trace helpers keep formatting/code size out of the hot frames.  Each
+ * re-checks the cached flag itself so hot paths only test the flag and
+ * tail-call the cold helper when tracing may be enabled. */
+#define NETCTL_TRACE_PENDING() (NETCTL_LOAD_RLX32(&s_netctl_trace) != 0)
+
 static PPU_MEM_NOINLINE void netctl_trace_init(void)
 {
-    printf("[cellNetCtl] Init()\n");
+    if (netctl_trace_on())
+        printf("[cellNetCtl] Init()\n");
 }
 static PPU_MEM_NOINLINE void netctl_trace_term(void)
 {
-    printf("[cellNetCtl] Term()\n");
+    if (netctl_trace_on())
+        printf("[cellNetCtl] Term()\n");
 }
-static PPU_MEM_NOINLINE void netctl_trace_get_state_offline(void)
+static PPU_MEM_NOINLINE s32 netctl_trace_get_state_cold(int online)
 {
-    printf("[cellNetCtl] GetState() -> error NOT_INITIALIZED (offline mode)\n");
+    if (netctl_trace_on()) {
+        if (online)
+            printf("[cellNetCtl] GetState() -> IPObtained\n");
+        else
+            printf("[cellNetCtl] GetState() -> error NOT_INITIALIZED (offline mode)\n");
+    }
+    return online ? CELL_OK : CELL_NET_CTL_ERROR_NOT_INITIALIZED;
 }
-static PPU_MEM_NOINLINE void netctl_trace_get_state_online(void)
+static PPU_MEM_NOINLINE s32 netctl_trace_get_info_ok(s32 code)
 {
-    printf("[cellNetCtl] GetState() -> IPObtained\n");
+    if (netctl_trace_on())
+        printf("[cellNetCtl] GetInfo(code=%d) -> OK\n", code);
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void netctl_trace_get_info_ok(s32 code)
+static PPU_MEM_NOINLINE s32 netctl_trace_get_info_unknown(s32 code)
 {
-    printf("[cellNetCtl] GetInfo(code=%d) -> OK\n", code);
+    if (netctl_trace_on())
+        printf("[cellNetCtl] GetInfo(code=%d) - unknown code\n", code);
+    return CELL_NET_CTL_ERROR_INVALID_CODE;
 }
-static PPU_MEM_NOINLINE void netctl_trace_get_info_unknown(s32 code)
+static PPU_MEM_NOINLINE s32 netctl_trace_get_nat_info(void)
 {
-    printf("[cellNetCtl] GetInfo(code=%d) - unknown code\n", code);
+    if (netctl_trace_on())
+        printf("[cellNetCtl] GetNatInfo() -> NAT Type 2\n");
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void netctl_trace_get_nat_info(void)
+static PPU_MEM_NOINLINE s32 netctl_trace_add_handler(s32 hid)
 {
-    printf("[cellNetCtl] GetNatInfo() -> NAT Type 2\n");
+    if (netctl_trace_on())
+        printf("[cellNetCtl] AddHandler(hid=%d)\n", hid);
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void netctl_trace_add_handler(s32 hid)
+static PPU_MEM_NOINLINE s32 netctl_trace_del_handler(s32 hid)
 {
-    printf("[cellNetCtl] AddHandler(hid=%d)\n", hid);
-}
-static PPU_MEM_NOINLINE void netctl_trace_del_handler(s32 hid)
-{
-    printf("[cellNetCtl] DelHandler(hid=%d)\n", hid);
+    if (netctl_trace_on())
+        printf("[cellNetCtl] DelHandler(hid=%d)\n", hid);
+    return CELL_OK;
 }
 static PPU_MEM_NOINLINE void netctl_trace_netstart_load_async(void)
 {
-    printf("[cellNetCtl] NetStartDialogLoadAsync() -> auto-connect\n");
+    if (netctl_trace_on())
+        printf("[cellNetCtl] NetStartDialogLoadAsync() -> auto-connect\n");
 }
-static PPU_MEM_NOINLINE void netctl_trace_netstart_abort_async(void)
+static PPU_MEM_NOINLINE s32 netctl_trace_netstart_abort_async(void)
 {
-    printf("[cellNetCtl] NetStartDialogAbortAsync()\n");
+    if (netctl_trace_on())
+        printf("[cellNetCtl] NetStartDialogAbortAsync()\n");
+    return CELL_OK;
 }
 static PPU_MEM_NOINLINE void netctl_trace_netstart_unload_async(void)
 {
-    printf("[cellNetCtl] NetStartDialogUnloadAsync() -> result=0 (connected)\n");
+    if (netctl_trace_on())
+        printf("[cellNetCtl] NetStartDialogUnloadAsync() -> result=0 (connected)\n");
 }
 
 typedef struct {
@@ -245,9 +267,17 @@ fallback:
  * API implementations
  * -----------------------------------------------------------------------*/
 
+static PPU_MEM_NOINLINE s32 netctl_get_state_cold(u32 state_ea, int online)
+{
+    if (online < 0) online = netctl_online();
+    vm_write32(state_ea, online ? CELL_NET_CTL_STATE_IPObtained
+                                : CELL_NET_CTL_STATE_Disconnected);
+    return netctl_trace_get_state_cold(online);
+}
+
 s32 cellNetCtlInit(void)
 {
-    if (PPU_MEM_UNLIKELY(netctl_trace_on()))
+    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
         netctl_trace_init();
 
     if (NETCTL_LOAD_RLX32(&s_netctl_initialized))
@@ -260,7 +290,7 @@ s32 cellNetCtlInit(void)
 
 void cellNetCtlTerm(void)
 {
-    if (PPU_MEM_UNLIKELY(netctl_trace_on()))
+    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
         netctl_trace_term();
 
     memset(s_handlers, 0, sizeof(s_handlers));
@@ -275,12 +305,12 @@ s32 cellNetCtlGetState(s32* state)
     if (PPU_MEM_UNLIKELY(!state))
         return CELL_NET_CTL_ERROR_INVALID_ADDR;
 
-    if (PPU_MEM_UNLIKELY(netctl_online())) {
-        vm_write32((uint32_t)(uintptr_t)state, CELL_NET_CTL_STATE_IPObtained);
-        if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-            netctl_trace_get_state_online();
-        return CELL_OK;
-    }
+    u32 state_ea = (uint32_t)(uintptr_t)state;
+    int online = NETCTL_LOAD_RLX32(&s_netctl_online);
+    if (PPU_MEM_UNLIKELY(online < 0 ||
+                         (g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(state_ea)))
+        return netctl_get_state_cold(state_ea, online);
 
     /* Offline: FAIL the query rather than report state=Disconnected.
      * LBP's connect job (sub_F433C(0)) polls GetState forever until
@@ -288,10 +318,26 @@ s32 cellNetCtlGetState(s32* state)
      * shows exactly one GetState call failing with NOT_INITIALIZED,
      * after which the game proceeds offline. Still write a sane state
      * for callers that ignore the return value. */
-    vm_write32((uint32_t)(uintptr_t)state, CELL_NET_CTL_STATE_Disconnected);
-    if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-        netctl_trace_get_state_offline();
-    return CELL_NET_CTL_ERROR_NOT_INITIALIZED;
+    u32 state_be = ps3_bswap32(online ? CELL_NET_CTL_STATE_IPObtained
+                                      : CELL_NET_CTL_STATE_Disconnected);
+    memcpy(vm_ptr8(state_ea), &state_be, sizeof(state_be));
+    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
+        return netctl_trace_get_state_cold(online);
+    return online ? CELL_OK : CELL_NET_CTL_ERROR_NOT_INITIALIZED;
+}
+
+static PPU_MEM_NOINLINE s32 netctl_get_info_link_cold(CellNetCtlInfo* info, s32 code)
+{
+    info->link = ps3_bswap32((u32)(netctl_online() ? CELL_NET_CTL_LINK_CONNECTED
+                                                   : CELL_NET_CTL_LINK_DISCONNECTED));
+    return netctl_trace_get_info_ok(code);
+}
+
+static PPU_MEM_NOINLINE s32 netctl_get_info_ip_cold(CellNetCtlInfo* info, s32 code)
+{
+    memset(info->ip_address, 0, sizeof(info->ip_address));
+    netctl_get_host_ip(info->ip_address, sizeof(info->ip_address));
+    return netctl_trace_get_info_ok(code);
 }
 
 s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
@@ -320,18 +366,14 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         break;
 
     case CELL_NET_CTL_INFO_LINK:
-        info->link = ps3_bswap32((u32)(netctl_online() ? CELL_NET_CTL_LINK_CONNECTED
-                                                       : CELL_NET_CTL_LINK_DISCONNECTED));
-        break;
+        return netctl_get_info_link_cold(info, code);
 
     case CELL_NET_CTL_INFO_LINK_TYPE:
         info->link_type = ps3_bswap32((u32)CELL_NET_CTL_LINK_TYPE_1000BASE_FULL);
         break;
 
     case CELL_NET_CTL_INFO_IP_ADDRESS:
-        memset(info->ip_address, 0, sizeof(info->ip_address));
-        netctl_get_host_ip(info->ip_address, sizeof(info->ip_address));
-        break;
+        return netctl_get_info_ip_cold(info, code);
 
     case CELL_NET_CTL_INFO_NETMASK:
         memcpy(info->netmask, k_netctl_netmask, sizeof(info->netmask));
@@ -363,13 +405,13 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
 
     default:
         memset(info, 0, sizeof(CellNetCtlInfo));
-        if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-            netctl_trace_get_info_unknown(code);
+        if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
+            return netctl_trace_get_info_unknown(code);
         return CELL_NET_CTL_ERROR_INVALID_CODE;
     }
 
-    if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-        netctl_trace_get_info_ok(code);
+    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
+        return netctl_trace_get_info_ok(code);
     return CELL_OK;
 }
 
@@ -388,9 +430,15 @@ s32 cellNetCtlGetNatInfo(CellNetCtlNatInfo* natInfo)
     natInfo->nat_type    = ps3_bswap32((u32)CELL_NET_CTL_NATINFO_NAT_TYPE_2); /* moderate */
     natInfo->mapped_addr = 0;
 
-    if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-        netctl_trace_get_nat_info();
+    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
+        return netctl_trace_get_nat_info();
     return CELL_OK;
+}
+
+static PPU_MEM_NOINLINE s32 netctl_add_handler_slow(u32 hid_ea, s32 hid)
+{
+    vm_write32(hid_ea, (uint32_t)hid);
+    return netctl_trace_add_handler(hid);
 }
 
 s32 cellNetCtlAddHandler(cellNetCtlHandler handler, void* arg, s32* hid)
@@ -406,9 +454,13 @@ s32 cellNetCtlAddHandler(cellNetCtlHandler handler, void* arg, s32* hid)
             s_handlers[i].in_use  = 1;
             s_handlers[i].handler = handler;
             s_handlers[i].arg     = arg;
-            vm_write32((uint32_t)(uintptr_t)hid, (uint32_t)i);   /* guest out-param */
-            if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-                netctl_trace_add_handler(i);
+            u32 hid_ea = (uint32_t)(uintptr_t)hid;   /* guest out-param */
+            if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                                 ppu_mem_coh_maybe_(hid_ea) ||
+                                 NETCTL_TRACE_PENDING()))
+                return netctl_add_handler_slow(hid_ea, i);
+            u32 hid_be = ps3_bswap32((u32)i);
+            memcpy(vm_ptr8(hid_ea), &hid_be, sizeof(hid_be));
             return CELL_OK;
         }
     }
@@ -431,8 +483,8 @@ s32 cellNetCtlDelHandler(s32 hid)
     s_handlers[hid].handler = NULL;
     s_handlers[hid].arg     = NULL;
 
-    if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-        netctl_trace_del_handler(hid);
+    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
+        return netctl_trace_del_handler(hid);
     return CELL_OK;
 }
 
@@ -459,7 +511,7 @@ static void netstart_broadcast(u32 status)
 s32 cellNetCtlNetStartDialogLoadAsync(const CellNetCtlNetStartDialogParam* param)
 {
     (void)param;
-    if (PPU_MEM_UNLIKELY(netctl_trace_on()))
+    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
         netctl_trace_netstart_load_async();
     netstart_broadcast(CELL_SYSUTIL_NET_CTL_NETSTART_LOADED);
     netstart_broadcast(CELL_SYSUTIL_NET_CTL_NETSTART_FINISHED);
@@ -468,8 +520,8 @@ s32 cellNetCtlNetStartDialogLoadAsync(const CellNetCtlNetStartDialogParam* param
 
 s32 cellNetCtlNetStartDialogAbortAsync(void)
 {
-    if (PPU_MEM_UNLIKELY(netctl_trace_on()))
-        netctl_trace_netstart_abort_async();
+    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
+        return netctl_trace_netstart_abort_async();
     return CELL_OK;
 }
 
@@ -479,7 +531,7 @@ s32 cellNetCtlNetStartDialogUnloadAsync(CellNetCtlNetStartDialogResult* result)
         result = GUEST_PTR(result, CellNetCtlNetStartDialogResult*);
         result->result = 0;   /* 0 = connected; endian-safe */
     }
-    if (PPU_MEM_UNLIKELY(netctl_trace_on()))
+    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
         netctl_trace_netstart_unload_async();
     netstart_broadcast(CELL_SYSUTIL_NET_CTL_NETSTART_UNLOADED);
     return CELL_OK;

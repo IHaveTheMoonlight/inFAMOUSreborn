@@ -36,40 +36,58 @@ static inline int np_trace_on(void)
     return v;
 }
 
-/* Cold trace helpers keep formatting/code size out of the hot frames. */
+/* Cold trace helpers keep formatting/code size out of the hot frames.  Each
+ * re-checks the cached flag itself, so a hot path only tests the flag and
+ * tail-calls the cold helper when tracing may be enabled. */
+#define NP_TRACE_PENDING() (NP_LOAD_RLX32(&s_np_trace) != 0)
+
 static PPU_MEM_NOINLINE void np_trace_init(u32 poolSize, const char* username)
 {
-    printf("[sceNp] Init(poolSize=%u, username=\"%s\")\n",
-           poolSize, username);
+    if (np_trace_on())
+        printf("[sceNp] Init(poolSize=%u, username=\"%s\")\n",
+               poolSize, username);
 }
 static PPU_MEM_NOINLINE void np_trace_term(void)
 {
-    printf("[sceNp] Term()\n");
+    if (np_trace_on())
+        printf("[sceNp] Term()\n");
 }
-static PPU_MEM_NOINLINE void np_trace_identity(const char* op, s32 userId,
-                                               const char* username)
+static PPU_MEM_NOINLINE s32 np_trace_identity(const char* op, s32 userId,
+                                              const char* username)
 {
-    printf("[sceNp] %s(user=%d) -> \"%s\"\n", op, userId, username);
+    if (np_trace_on())
+        printf("[sceNp] %s(user=%d) -> \"%s\"\n", op, userId, username);
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void np_trace_account_region(s32 userId)
+static PPU_MEM_NOINLINE s32 np_trace_account_region(s32 userId)
 {
-    printf("[sceNp] GetAccountRegion(user=%d) -> US\n", userId);
+    if (np_trace_on())
+        printf("[sceNp] GetAccountRegion(user=%d) -> US\n", userId);
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void np_trace_account_age(s32 userId)
+static PPU_MEM_NOINLINE s32 np_trace_account_age(s32 userId)
 {
-    printf("[sceNp] GetAccountAge(user=%d) -> 25\n", userId);
+    if (np_trace_on())
+        printf("[sceNp] GetAccountAge(user=%d) -> 25\n", userId);
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void np_trace_my_languages(void)
+static PPU_MEM_NOINLINE s32 np_trace_my_languages(void)
 {
-    printf("[sceNp] GetMyLanguages() -> English\n");
+    if (np_trace_on())
+        printf("[sceNp] GetMyLanguages() -> English\n");
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void np_trace_manager_status(void)
+static PPU_MEM_NOINLINE s32 np_trace_manager_status(void)
 {
-    printf("[sceNp] ManagerGetStatus() -> OFFLINE\n");
+    if (np_trace_on())
+        printf("[sceNp] ManagerGetStatus() -> OFFLINE\n");
+    return CELL_OK;
 }
-static PPU_MEM_NOINLINE void np_trace_manager_register_callback(void)
+static PPU_MEM_NOINLINE s32 np_trace_manager_register_callback(void)
 {
-    printf("[sceNp] ManagerRegisterCallback()\n");
+    if (np_trace_on())
+        printf("[sceNp] ManagerRegisterCallback()\n");
+    return CELL_OK;
 }
 
 /* ---------------------------------------------------------------------------
@@ -135,7 +153,7 @@ s32 sceNpInit(u32 poolSize, void* poolPtr)
     (void)poolSize;
     (void)poolPtr;
 
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
+    if (PPU_MEM_UNLIKELY(NP_TRACE_PENDING()))
         np_trace_init(poolSize, s_fake_username);
 
     if (NP_LOAD_RLX32(&s_np_initialized))
@@ -147,7 +165,7 @@ s32 sceNpInit(u32 poolSize, void* poolPtr)
 
 s32 sceNpTerm(void)
 {
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
+    if (PPU_MEM_UNLIKELY(NP_TRACE_PENDING()))
         np_trace_term();
 
     if (!NP_LOAD_RLX32(&s_np_initialized))
@@ -169,8 +187,8 @@ s32 sceNpGetNpId(s32 userId, SceNpId* npId)
     npId = GUEST_PTR(npId, SceNpId*);
 
     np_build_fake_id(npId);
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
-        np_trace_identity("GetNpId", userId, s_fake_username);
+    if (PPU_MEM_UNLIKELY(NP_TRACE_PENDING()))
+        return np_trace_identity("GetNpId", userId, s_fake_username);
     return CELL_OK;
 }
 
@@ -187,8 +205,8 @@ s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
 
     memcpy(onlineId, &s_fake_online_id, sizeof(*onlineId));
 
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
-        np_trace_identity("GetOnlineId", userId, s_fake_username);
+    if (PPU_MEM_UNLIKELY(NP_TRACE_PENDING()))
+        return np_trace_identity("GetOnlineId", userId, s_fake_username);
     return CELL_OK;
 }
 
@@ -205,8 +223,8 @@ s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
 
     memcpy(onlineName, &s_fake_online_name, sizeof(*onlineName));
 
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
-        np_trace_identity("GetOnlineName", userId, s_fake_username);
+    if (PPU_MEM_UNLIKELY(NP_TRACE_PENDING()))
+        return np_trace_identity("GetOnlineName", userId, s_fake_username);
     return CELL_OK;
 }
 
@@ -224,9 +242,21 @@ s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
     /* Cached profile template already carries the empty avatar URL. */
     memcpy(userInfo, &s_fake_user_info, sizeof(*userInfo));
 
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
-        np_trace_identity("GetUserProfile", userId, s_fake_username);
+    if (PPU_MEM_UNLIKELY(NP_TRACE_PENDING()))
+        return np_trace_identity("GetUserProfile", userId, s_fake_username);
     return CELL_OK;
+}
+
+static PPU_MEM_NOINLINE s32 np_account_region_slow(s32 userId, u32 region_ea)
+{
+    vm_write32(region_ea, (u32)0x5553);
+    return np_trace_account_region(userId);
+}
+
+static PPU_MEM_NOINLINE s32 np_account_age_slow(s32 userId, u32 age_ea)
+{
+    vm_write32(age_ea, 25);
+    return np_trace_account_age(userId);
 }
 
 s32 sceNpGetAccountRegion(s32 userId, u32* region)
@@ -240,10 +270,13 @@ s32 sceNpGetAccountRegion(s32 userId, u32* region)
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     /* Region: US (SCEA) = 0x5553 ('US') */
-    vm_write32((u32)(uintptr_t)region, (u32)0x5553);
-
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
-        np_trace_account_region(userId);
+    u32 region_ea = (u32)(uintptr_t)region;
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(region_ea) ||
+                         NP_TRACE_PENDING()))
+        return np_account_region_slow(userId, region_ea);
+    u32 region_be = ps3_bswap32(0x5553u);
+    memcpy(vm_ptr8(region_ea), &region_be, sizeof(region_be));
     return CELL_OK;
 }
 
@@ -257,18 +290,30 @@ s32 sceNpGetAccountAge(s32 userId, s32* age)
     if (PPU_MEM_UNLIKELY(!age))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
-    vm_write32((u32)(uintptr_t)age, 25); /* default adult age */
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
-        np_trace_account_age(userId);
+    u32 age_ea = (u32)(uintptr_t)age;
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(age_ea) ||
+                         NP_TRACE_PENDING()))
+        return np_account_age_slow(userId, age_ea);
+    u32 age_be = ps3_bswap32(25u); /* default adult age */
+    memcpy(vm_ptr8(age_ea), &age_be, sizeof(age_be));
     return CELL_OK;
 }
 
 static inline int np_range_reserved(u32 ea, u32 len)
 {
-    if (ppu_mem_coh_line_direct_(ea)) return 1;
+    if (ppu_mem_coh_maybe_(ea)) return 1;
     if (((ea & 0x7Fu) + len) > 0x80u)
-        return ppu_mem_coh_line_direct_(ea + (len - 1u));
+        return ppu_mem_coh_maybe_(ea + (len - 1u));
     return 0;
+}
+
+static PPU_MEM_NOINLINE s32 np_languages_slow(u32 langs_ea)
+{
+    vm_write32(langs_ea + 0, SCE_NP_LANG_ENGLISH);
+    vm_write32(langs_ea + 4, 0);
+    vm_write32(langs_ea + 8, 0);
+    return np_trace_my_languages();
 }
 
 s32 sceNpGetMyLanguages(SceNpMyLanguages* langs)
@@ -281,19 +326,14 @@ s32 sceNpGetMyLanguages(SceNpMyLanguages* langs)
 
     u32 langs_ea = (u32)(uintptr_t)langs;
     if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                         np_range_reserved(langs_ea, 12u))) {
-        vm_write32(langs_ea + 0, SCE_NP_LANG_ENGLISH);
-        vm_write32(langs_ea + 4, 0);
-        vm_write32(langs_ea + 8, 0);
-    } else {
-        u8* dst = vm_ptr8(langs_ea);
-        u32 lang_be = ps3_bswap32(SCE_NP_LANG_ENGLISH);
-        memcpy(dst, &lang_be, 4);
-        memset(dst + 4, 0, 8);
-    }
+                         np_range_reserved(langs_ea, 12u) ||
+                         NP_TRACE_PENDING()))
+        return np_languages_slow(langs_ea);
 
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
-        np_trace_my_languages();
+    u8* dst = vm_ptr8(langs_ea);
+    u32 lang_be = ps3_bswap32(SCE_NP_LANG_ENGLISH);
+    memcpy(dst, &lang_be, 4);
+    memset(dst + 4, 0, 8);
     return CELL_OK;
 }
 
@@ -310,6 +350,12 @@ s32 sceNpGetMyLanguages(SceNpMyLanguages* langs)
 static SceNpManagerCallback s_npmgr_cb = NULL;
 static void*                s_npmgr_cb_arg = NULL;
 
+static PPU_MEM_NOINLINE s32 np_manager_status_slow(u32 status_ea)
+{
+    vm_write32(status_ea, (uint32_t)SCE_NP_MANAGER_STATUS_OFFLINE);
+    return np_trace_manager_status();
+}
+
 s32 sceNpManagerGetStatus(s32* status)
 {
     if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
@@ -320,9 +366,13 @@ s32 sceNpManagerGetStatus(s32* status)
      * parameters straight through as guest values, so dereferencing one
      * writes to whatever host address shares that number. Same trap as
      * cellGcmSys had. Tokyo Jungle calls this during its online init. */
-    vm_write32((uint32_t)(uintptr_t)status, (uint32_t)SCE_NP_MANAGER_STATUS_OFFLINE);
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
-        np_trace_manager_status();
+    u32 status_ea = (uint32_t)(uintptr_t)status;
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                         ppu_mem_coh_maybe_(status_ea) ||
+                         NP_TRACE_PENDING()))
+        return np_manager_status_slow(status_ea);
+    u32 off_be = ps3_bswap32((uint32_t)SCE_NP_MANAGER_STATUS_OFFLINE);
+    memcpy(vm_ptr8(status_ea), &off_be, sizeof(off_be));
     return CELL_OK;
 }
 
@@ -333,8 +383,8 @@ s32 sceNpManagerRegisterCallback(SceNpManagerCallback callback, void* arg)
     /* Stored for bookkeeping; we never transition online so never fire it. */
     s_npmgr_cb     = callback;
     s_npmgr_cb_arg = arg;
-    if (PPU_MEM_UNLIKELY(np_trace_on()))
-        np_trace_manager_register_callback();
+    if (PPU_MEM_UNLIKELY(NP_TRACE_PENDING()))
+        return np_trace_manager_register_callback();
     return CELL_OK;
 }
 

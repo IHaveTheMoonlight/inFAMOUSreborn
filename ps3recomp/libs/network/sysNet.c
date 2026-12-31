@@ -281,14 +281,20 @@ static const char* ip_str(const struct in_addr* a, char* buf)
 }
 
 /* Cold trace helpers keep formatting/code size out of the hot frames. */
-static PPU_MEM_NOINLINE void sysnet_trace_socket(int32_t domain, int32_t type,
-                                                 int32_t protocol, int slot)
+#define SYSNET_TRACE_PENDING() (SYSNET_LOAD_RLX32(&s_sysnet_trace) != 0)
+
+static PPU_MEM_NOINLINE int32_t sysnet_trace_socket(int32_t domain, int32_t type,
+                                                    int32_t protocol, int slot)
 {
-    printf("[sys_net] socket(%d, %d, %d) -> %d\n", domain, type, protocol, slot);
+    if (sysnet_trace_on())
+        printf("[sys_net] socket(%d, %d, %d) -> %d\n", domain, type, protocol, slot);
+    return slot;
 }
-static PPU_MEM_NOINLINE void sysnet_trace_bind(int32_t s, uint16_t port)
+static PPU_MEM_NOINLINE int32_t sysnet_trace_bind(int32_t s, uint16_t port)
 {
-    printf("[sys_net] bind(%d, port %u)\n", s, port);
+    if (sysnet_trace_on())
+        printf("[sys_net] bind(%d, port %u)\n", s, port);
+    return 0;
 }
 static PPU_MEM_NOINLINE void sysnet_trace_connect(int32_t s,
                                                   const struct in_addr* addr,
@@ -381,12 +387,6 @@ static PPU_MEM_NOINLINE int would_block_poll(const net_socket_slot* slot, short 
     return host_poll(&p, 1, 0) == 0;
 }
 
-static inline int would_block(const net_socket_slot* slot, int32_t flags, short ev)
-{
-    if (!(flags & SYS_NET_MSG_DONTWAIT) || slot->nonblocking) return 0;
-    return would_block_poll(slot, ev);
-}
-
 static int set_nonblocking(host_socket_t fd, int on)
 {
 #ifdef _WIN32
@@ -449,8 +449,8 @@ int32_t sys_net_bnet_socket(int32_t domain, int32_t type, int32_t protocol)
         host_closesocket(fd);
         return fail(SYS_NET_ENOMEM);
     }
-    if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
-        sysnet_trace_socket(domain, type, protocol, slot);
+    if (PPU_MEM_UNLIKELY(SYSNET_TRACE_PENDING()))
+        return sysnet_trace_socket(domain, type, protocol, slot);
     return slot;
 }
 
@@ -471,8 +471,8 @@ int32_t sys_net_bnet_bind(int32_t s, const sys_net_sockaddr* addr, uint32_t addr
     if (read_sockaddr(EA(addr), &a)) return fail(SYS_NET_EINVAL);
     if (bind(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR)
         return host_fail();
-    if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
-        sysnet_trace_bind(s, (uint16_t)ntohs(a.sin_port));
+    if (PPU_MEM_UNLIKELY(SYSNET_TRACE_PENDING()))
+        return sysnet_trace_bind(s, (uint16_t)ntohs(a.sin_port));
     return 0;
 }
 
@@ -538,16 +538,36 @@ static int host_recv_flags(int32_t flags)
     return f;
 }
 
+/* The rare blocking-socket + MSG_DONTWAIT path does the whole poll probe and
+ * transfer out of line so normal send/recv frames carry no saved arguments. */
+static PPU_MEM_NOINLINE int32_t send_dontwait_slow(const net_socket_slot* slot,
+                                                   const void* buf, uint32_t len)
+{
+    if (would_block_poll(slot, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+    int n = send(slot->host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0);
+    if (n == HOST_SOCKET_ERROR) return host_fail();
+    return n;
+}
+
 int32_t sys_net_bnet_send(int32_t s, const void* buf, uint32_t len, int32_t flags)
 {
     if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     const net_socket_slot* slot = &s_sockets[s];
-    if (would_block(slot, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+    if (PPU_MEM_UNLIKELY((flags & SYS_NET_MSG_DONTWAIT) && !slot->nonblocking))
+        return send_dontwait_slow(slot, buf, len);
     int n = send(slot->host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0);
-    if (n == HOST_SOCKET_ERROR) {
-        host_fail();
-        return -1;
-    }
+    if (n == HOST_SOCKET_ERROR) return host_fail();
+    return n;
+}
+
+static PPU_MEM_NOINLINE int32_t sendto_dontwait_slow(const net_socket_slot* slot,
+                                                     const void* buf, uint32_t len,
+                                                     const struct sockaddr_in* a)
+{
+    if (would_block_poll(slot, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+    int n = sendto(slot->host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0,
+                   (const struct sockaddr*)a, sizeof(*a));
+    if (n == HOST_SOCKET_ERROR) return host_fail();
     return n;
 }
 
@@ -560,13 +580,22 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
     if (!to) return sys_net_bnet_send(s, buf, len, flags);   /* connected socket */
     if (read_sockaddr(EA(to), &a)) return fail(SYS_NET_EINVAL);
     const net_socket_slot* slot = &s_sockets[s];
-    if (would_block(slot, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+    if (PPU_MEM_UNLIKELY((flags & SYS_NET_MSG_DONTWAIT) && !slot->nonblocking))
+        return sendto_dontwait_slow(slot, buf, len, &a);
     int n = sendto(slot->host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0,
                    (struct sockaddr*)&a, sizeof(a));
-    if (n == HOST_SOCKET_ERROR) {
-        host_fail();
-        return -1;
-    }
+    if (n == HOST_SOCKET_ERROR) return host_fail();
+    return n;
+}
+
+static PPU_MEM_NOINLINE int32_t recv_dontwait_slow(const net_socket_slot* slot,
+                                                   void* buf, uint32_t len,
+                                                   int32_t flags)
+{
+    if (would_block_poll(slot, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+    int n = recv(slot->host_fd, GUEST_PTR(EA(buf), char*), (int)len,
+                 host_recv_flags(flags));
+    if (n == HOST_SOCKET_ERROR) return host_fail();
     return n;
 }
 
@@ -574,12 +603,25 @@ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
 {
     if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     const net_socket_slot* slot = &s_sockets[s];
-    if (would_block(slot, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+    if (PPU_MEM_UNLIKELY((flags & SYS_NET_MSG_DONTWAIT) && !slot->nonblocking))
+        return recv_dontwait_slow(slot, buf, len, flags);
     int n = recv(slot->host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
-    if (n == HOST_SOCKET_ERROR) {
-        host_fail();
-        return -1;
-    }
+    if (n == HOST_SOCKET_ERROR) return host_fail();
+    return n;
+}
+
+static PPU_MEM_NOINLINE int32_t recvfrom_dontwait_slow(
+    const net_socket_slot* slot, void* buf, uint32_t len, int32_t flags,
+    sys_net_sockaddr* from, uint32_t* fromlen)
+{
+    struct sockaddr_in a;
+    socklen_t alen = sizeof(a);
+    if (would_block_poll(slot, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+    memset(&a, 0, sizeof(a));
+    int n = recvfrom(slot->host_fd, GUEST_PTR(EA(buf), char*), (int)len,
+                     host_recv_flags(flags), (struct sockaddr*)&a, &alen);
+    if (n == HOST_SOCKET_ERROR) return host_fail();
+    write_sockaddr(EA(from), EA(fromlen), &a);
     return n;
 }
 
@@ -590,15 +632,13 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
     socklen_t alen = sizeof(a);
     if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     const net_socket_slot* slot = &s_sockets[s];
-    if (would_block(slot, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+    if (PPU_MEM_UNLIKELY((flags & SYS_NET_MSG_DONTWAIT) && !slot->nonblocking))
+        return recvfrom_dontwait_slow(slot, buf, len, flags, from, fromlen);
 
     memset(&a, 0, sizeof(a));
     int n = recvfrom(slot->host_fd, GUEST_PTR(EA(buf), char*), (int)len,
                      host_recv_flags(flags), (struct sockaddr*)&a, &alen);
-    if (n == HOST_SOCKET_ERROR) {
-        host_fail();
-        return -1;
-    }
+    if (n == HOST_SOCKET_ERROR) return host_fail();
     write_sockaddr(EA(from), EA(fromlen), &a);
     return n;
 }
@@ -793,6 +833,14 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
     return ready;
 }
 
+static PPU_MEM_NOINLINE int32_t poll_write_revents_slow(
+    uint32_t base, const short* revs, uint32_t nfds, int32_t ret)
+{
+    for (uint32_t i = 0; i < nfds; i++)
+        vm_write16(base + i * 8u + 6u, (uint16_t)revs[i]);
+    return ret;
+}
+
 int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms)
 {
     int32_t gfd[NET_POLL_MAX];
@@ -817,24 +865,22 @@ int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms
     int r = run_poll(gfd, revs, revs, (int)nfds, timeout_ms);
     if (r < 0) return r;
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
-                         vm_block_reserved(base, nfds * 8u))) {
-        for (uint32_t i = 0; i < nfds; i++)
-            vm_write16(base + i * 8u + 6u, (uint16_t)revs[i]);
-    } else {
-        uint8_t* dst = vm_ptr8(base);
-        for (uint32_t i = 0; i < nfds; i++) {
-            uint16_t raw = ps3_bswap16((uint16_t)revs[i]);
-            memcpy(dst + i * 8u + 6u, &raw, 2);
-        }
+                         vm_block_reserved(base, nfds * 8u)))
+        return poll_write_revents_slow(base, revs, nfds, r);
+
+    uint8_t* dst = vm_ptr8(base);
+    for (uint32_t i = 0; i < nfds; i++) {
+        uint16_t raw = ps3_bswap16((uint16_t)revs[i]);
+        memcpy(dst + i * 8u + 6u, &raw, 2);
     }
     return r;
 }
 
 static inline int fdset_range_reserved(uint32_t ea)
 {
-    if (ppu_mem_coh_line_direct_(ea)) return 1;
+    if (ppu_mem_coh_maybe_(ea)) return 1;
     if ((ea & 0x7Fu) != 0u)
-        return ppu_mem_coh_line_direct_(ea + 127u);
+        return ppu_mem_coh_maybe_(ea + 127u);
     return 0;
 }
 

@@ -108,6 +108,31 @@ static inline void vdec_put_be32(u8* be, size_t off, u32 v)
     memcpy(be + off, &w, 4);
 }
 
+static inline void vdec_put_be64(u8* be, size_t off, u64 v)
+{
+    const u64 w = ps3_bswap64(v);
+    memcpy(be + off, &w, 8);
+}
+
+/* Fill a 4-byte-aligned guest range with one repeated byte, keeping the
+ * same WWATCH, SPU coherency and PPU reservation semantics as vdec_store_be
+ * but without materialising a row buffer or paying per-row store overhead. */
+static void vdec_store_fill(u32 ea, u8 val, size_t nbytes)
+{
+    if (!nbytes)
+        return;
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + nbytes > g_ww_lo)) {
+        const u32 v = (u32)val * 0x01010101u;
+        for (size_t off = 0; off < nbytes; off += 4u)
+            PS3_WW_CHECK(ea + (u32)off, v, 4);
+    }
+    vm_memset(ea, val, nbytes);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        for (size_t off = 0; off < nbytes; off += 4u)
+            ppu_resv_break_store(ea + (u32)off);
+    }
+}
+
 /* Deliver a vdec message to the guest callback (handle, msgType, msgData,
  * cbArg). It is a guest OPD, so it goes through g_ps3_guest_caller; this used
  * to call it as a host function pointer, which crashes the first time a
@@ -298,20 +323,14 @@ static void vdec_write_item(CellVdecHandle handle)
     const u32 it = VDEC_ITEM_EA(handle), info = VDEC_INFO_EA(handle);
     u8 be[0x100];
     memset(be, 0, sizeof(be));
-    vdec_put_be32(be, 0x00, v->codecType);
-    vdec_put_be32(be, 0x04, p->startAddr);
-    vdec_put_be32(be, 0x08, p->size);
-    vdec_put_be32(be, 0x0C, 0x01000000u);              /* u8 auNum = 1 */
-    vdec_put_be32(be, 0x10, (u32)(p->pts >> 32));      /* auPts[0] */
-    vdec_put_be32(be, 0x14, (u32)p->pts);
-    vdec_put_be32(be, 0x18, 0xFFFFFFFFu);              /* auPts[1] */
-    vdec_put_be32(be, 0x1C, 0xFFFFFFFFu);
-    vdec_put_be32(be, 0x20, (u32)(p->dts >> 32));      /* auDts[0] */
-    vdec_put_be32(be, 0x24, (u32)p->dts);
-    vdec_put_be32(be, 0x28, 0xFFFFFFFFu);
-    vdec_put_be32(be, 0x2C, 0xFFFFFFFFu);
-    vdec_put_be32(be, 0x30, (u32)(p->userData >> 32)); /* auUserData[0] */
-    vdec_put_be32(be, 0x34, (u32)p->userData);
+    /* Adjacent BE u32 fields pack into one 64-bit swap+store. */
+    vdec_put_be64(be, 0x00, ((u64)v->codecType << 32) | (u64)p->startAddr);
+    vdec_put_be64(be, 0x08, ((u64)p->size << 32) | 0x01000000ULL); /* u8 auNum = 1 */
+    vdec_put_be64(be, 0x10, p->pts);                   /* auPts[0] */
+    vdec_put_be64(be, 0x18, ~0ULL);                    /* auPts[1] sentinel */
+    vdec_put_be64(be, 0x20, p->dts);                   /* auDts[0] */
+    vdec_put_be64(be, 0x28, ~0ULL);
+    vdec_put_be64(be, 0x30, p->userData);              /* auUserData[0] */
     vdec_put_be32(be, 0x48, info);                     /* picInfo */
     vdec_put_be32(be, 0x80, ((u32)p->width << 16) | (u32)p->height);
     vdec_store_be(it, be, sizeof(be));
@@ -362,11 +381,11 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
         rowlen = w * 4u;
         const u32 pattern = (type == 0) ? (u32)alpha : ((u32)alpha << 24);
         if (pattern == 0) {
-            memset(row_words, 0, rowlen);
-        } else {
-            const u32 be_pattern = ps3_bswap32(pattern);
-            for (u32 x = 0; x < w; x++) row_words[x] = be_pattern;
+            vdec_store_fill(dst, 0, (size_t)rowlen * (size_t)h);
+            return CELL_OK;
         }
+        const u32 be_pattern = ps3_bswap32(pattern);
+        for (u32 x = 0; x < w; x++) row_words[x] = be_pattern;
         store_bytes = rowlen;
         break; }
     case 2: {                                          /* UYVY: U Y V Y */
@@ -379,15 +398,22 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
     default: {                                         /* YUV420 planar */
         const u32 lwords = w >> 2;
         const size_t luma_bytes = (size_t)lwords * 4u;
-        memset(row_words, 0x10, luma_bytes);
-        for (u32 y = 0; y < h; y++)
-            vdec_store_be(dst + (u64)y * w, row, luma_bytes);
-        const u32 cwords = (w / 2u) >> 2;
+        if (luma_bytes == (size_t)w) {
+            vdec_store_fill(dst, 0x10, (size_t)w * (size_t)h);
+        } else {
+            for (u32 y = 0; y < h; y++)
+                vdec_store_fill(dst + (u64)y * w, 0x10, luma_bytes);
+        }
+        const u32 cw = w / 2u;
+        const u32 cwords = cw >> 2;
         const size_t chroma_bytes = (size_t)cwords * 4u;
-        memset(row_words, 0x80, chroma_bytes);
         const u32 c = dst + w * h;
-        for (u32 y = 0; y < h; y++)
-            vdec_store_be(c + (u64)y * (w / 2u), row, chroma_bytes);
+        if (chroma_bytes == (size_t)cw) {
+            vdec_store_fill(c, 0x80, (size_t)cw * (size_t)h);
+        } else {
+            for (u32 y = 0; y < h; y++)
+                vdec_store_fill(c + (u64)y * cw, 0x80, chroma_bytes);
+        }
         return CELL_OK; }
     }
     for (u32 y = 0; y < h; y++)

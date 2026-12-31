@@ -79,7 +79,25 @@ static void pngdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
     const __m256i shuf = _mm256_setr_epi8(
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14,
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
-    for (; i + 128u <= nbytes; i += 128u) {
+    for (; i + 256u <= nbytes; i += 256u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
+        __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64u));
+        __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + i + 96u));
+        __m256i v4 = _mm256_loadu_si256((const __m256i*)(src + i + 128u));
+        __m256i v5 = _mm256_loadu_si256((const __m256i*)(src + i + 160u));
+        __m256i v6 = _mm256_loadu_si256((const __m256i*)(src + i + 192u));
+        __m256i v7 = _mm256_loadu_si256((const __m256i*)(src + i + 224u));
+        _mm256_storeu_si256((__m256i*)(dst + i),        _mm256_shuffle_epi8(v0, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 32u),  _mm256_shuffle_epi8(v1, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 64u),  _mm256_shuffle_epi8(v2, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 96u),  _mm256_shuffle_epi8(v3, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 128u), _mm256_shuffle_epi8(v4, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 160u), _mm256_shuffle_epi8(v5, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 192u), _mm256_shuffle_epi8(v6, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 224u), _mm256_shuffle_epi8(v7, shuf));
+    }
+    if (i + 128u <= nbytes) {
         __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
         __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
         __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64u));
@@ -88,6 +106,7 @@ static void pngdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         _mm256_storeu_si256((__m256i*)(dst + i + 32u),  _mm256_shuffle_epi8(v1, shuf));
         _mm256_storeu_si256((__m256i*)(dst + i + 64u),  _mm256_shuffle_epi8(v2, shuf));
         _mm256_storeu_si256((__m256i*)(dst + i + 96u),  _mm256_shuffle_epi8(v3, shuf));
+        i += 128u;
     }
     if (i + 64u <= nbytes) {
         __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
@@ -104,7 +123,25 @@ static void pngdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
 #elif defined(PNGDEC_SSSE3)
     const __m128i shuf = _mm_setr_epi8(
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
-    for (; i + 64u <= nbytes; i += 64u) {
+    for (; i + 128u <= nbytes; i += 128u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
+        __m128i v4 = _mm_loadu_si128((const __m128i*)(src + i + 64u));
+        __m128i v5 = _mm_loadu_si128((const __m128i*)(src + i + 80u));
+        __m128i v6 = _mm_loadu_si128((const __m128i*)(src + i + 96u));
+        __m128i v7 = _mm_loadu_si128((const __m128i*)(src + i + 112u));
+        _mm_storeu_si128((__m128i*)(dst + i),       _mm_shuffle_epi8(v0, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 16u), _mm_shuffle_epi8(v1, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 32u), _mm_shuffle_epi8(v2, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 48u), _mm_shuffle_epi8(v3, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 64u), _mm_shuffle_epi8(v4, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 80u), _mm_shuffle_epi8(v5, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 96u), _mm_shuffle_epi8(v6, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 112u),_mm_shuffle_epi8(v7, shuf));
+    }
+    if (i + 64u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
         __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
         __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
@@ -113,6 +150,7 @@ static void pngdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         _mm_storeu_si128((__m128i*)(dst + i + 16u), _mm_shuffle_epi8(v1, shuf));
         _mm_storeu_si128((__m128i*)(dst + i + 32u), _mm_shuffle_epi8(v2, shuf));
         _mm_storeu_si128((__m128i*)(dst + i + 48u), _mm_shuffle_epi8(v3, shuf));
+        i += 64u;
     }
     if (i + 32u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
@@ -128,7 +166,25 @@ static void pngdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
     }
 #elif defined(PNGDEC_NEON)
     const uint8x16_t shuf = vld1q_u8(pngdec_neon_rgba_argb);
-    for (; i + 64u <= nbytes; i += 64u) {
+    for (; i + 128u <= nbytes; i += 128u) {
+        uint8x16_t v0 = vld1q_u8(src + i);
+        uint8x16_t v1 = vld1q_u8(src + i + 16u);
+        uint8x16_t v2 = vld1q_u8(src + i + 32u);
+        uint8x16_t v3 = vld1q_u8(src + i + 48u);
+        uint8x16_t v4 = vld1q_u8(src + i + 64u);
+        uint8x16_t v5 = vld1q_u8(src + i + 80u);
+        uint8x16_t v6 = vld1q_u8(src + i + 96u);
+        uint8x16_t v7 = vld1q_u8(src + i + 112u);
+        vst1q_u8(dst + i,       vqtbl1q_u8(v0, shuf));
+        vst1q_u8(dst + i + 16u, vqtbl1q_u8(v1, shuf));
+        vst1q_u8(dst + i + 32u, vqtbl1q_u8(v2, shuf));
+        vst1q_u8(dst + i + 48u, vqtbl1q_u8(v3, shuf));
+        vst1q_u8(dst + i + 64u, vqtbl1q_u8(v4, shuf));
+        vst1q_u8(dst + i + 80u, vqtbl1q_u8(v5, shuf));
+        vst1q_u8(dst + i + 96u, vqtbl1q_u8(v6, shuf));
+        vst1q_u8(dst + i + 112u,vqtbl1q_u8(v7, shuf));
+    }
+    if (i + 64u <= nbytes) {
         uint8x16_t v0 = vld1q_u8(src + i);
         uint8x16_t v1 = vld1q_u8(src + i + 16u);
         uint8x16_t v2 = vld1q_u8(src + i + 32u);
@@ -137,6 +193,7 @@ static void pngdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         vst1q_u8(dst + i + 16u, vqtbl1q_u8(v1, shuf));
         vst1q_u8(dst + i + 32u, vqtbl1q_u8(v2, shuf));
         vst1q_u8(dst + i + 48u, vqtbl1q_u8(v3, shuf));
+        i += 64u;
     }
     if (i + 32u <= nbytes) {
         uint8x16_t v0 = vld1q_u8(src + i);
@@ -151,13 +208,28 @@ static void pngdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         i += 16u;
     }
 #elif defined(PNGDEC_SSE2)
-    for (; i + 32u <= nbytes; i += 32u) {
+    for (; i + 64u <= nbytes; i += 64u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
+        v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
+        v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
+        v2 = _mm_or_si128(_mm_slli_epi32(v2, 8), _mm_srli_epi32(v2, 24));
+        v3 = _mm_or_si128(_mm_slli_epi32(v3, 8), _mm_srli_epi32(v3, 24));
+        _mm_storeu_si128((__m128i*)(dst + i),       v0);
+        _mm_storeu_si128((__m128i*)(dst + i + 16u), v1);
+        _mm_storeu_si128((__m128i*)(dst + i + 32u), v2);
+        _mm_storeu_si128((__m128i*)(dst + i + 48u), v3);
+    }
+    if (i + 32u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
         __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
         v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
         v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
         _mm_storeu_si128((__m128i*)(dst + i),       v0);
         _mm_storeu_si128((__m128i*)(dst + i + 16u), v1);
+        i += 32u;
     }
     if (i + 16u <= nbytes) {
         __m128i v = _mm_loadu_si128((const __m128i*)(src + i));
@@ -192,7 +264,26 @@ static void pngdec_rgba_to_argb_backward(u8* dst, const u8* src, size_t nbytes)
     const __m256i shuf = _mm256_setr_epi8(
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14,
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
-    while (i >= 128u) {
+    while (i >= 256u) {
+        i -= 256u;
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
+        __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64u));
+        __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + i + 96u));
+        __m256i v4 = _mm256_loadu_si256((const __m256i*)(src + i + 128u));
+        __m256i v5 = _mm256_loadu_si256((const __m256i*)(src + i + 160u));
+        __m256i v6 = _mm256_loadu_si256((const __m256i*)(src + i + 192u));
+        __m256i v7 = _mm256_loadu_si256((const __m256i*)(src + i + 224u));
+        _mm256_storeu_si256((__m256i*)(dst + i),        _mm256_shuffle_epi8(v0, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 32u),  _mm256_shuffle_epi8(v1, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 64u),  _mm256_shuffle_epi8(v2, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 96u),  _mm256_shuffle_epi8(v3, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 128u), _mm256_shuffle_epi8(v4, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 160u), _mm256_shuffle_epi8(v5, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 192u), _mm256_shuffle_epi8(v6, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 224u), _mm256_shuffle_epi8(v7, shuf));
+    }
+    if (i >= 128u) {
         i -= 128u;
         __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
         __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
@@ -218,7 +309,26 @@ static void pngdec_rgba_to_argb_backward(u8* dst, const u8* src, size_t nbytes)
 #elif defined(PNGDEC_SSSE3)
     const __m128i shuf = _mm_setr_epi8(
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
-    while (i >= 64u) {
+    while (i >= 128u) {
+        i -= 128u;
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
+        __m128i v4 = _mm_loadu_si128((const __m128i*)(src + i + 64u));
+        __m128i v5 = _mm_loadu_si128((const __m128i*)(src + i + 80u));
+        __m128i v6 = _mm_loadu_si128((const __m128i*)(src + i + 96u));
+        __m128i v7 = _mm_loadu_si128((const __m128i*)(src + i + 112u));
+        _mm_storeu_si128((__m128i*)(dst + i),       _mm_shuffle_epi8(v0, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 16u), _mm_shuffle_epi8(v1, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 32u), _mm_shuffle_epi8(v2, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 48u), _mm_shuffle_epi8(v3, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 64u), _mm_shuffle_epi8(v4, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 80u), _mm_shuffle_epi8(v5, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 96u), _mm_shuffle_epi8(v6, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 112u),_mm_shuffle_epi8(v7, shuf));
+    }
+    if (i >= 64u) {
         i -= 64u;
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
         __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
@@ -243,7 +353,26 @@ static void pngdec_rgba_to_argb_backward(u8* dst, const u8* src, size_t nbytes)
     }
 #elif defined(PNGDEC_NEON)
     const uint8x16_t shuf = vld1q_u8(pngdec_neon_rgba_argb);
-    while (i >= 64u) {
+    while (i >= 128u) {
+        i -= 128u;
+        uint8x16_t v0 = vld1q_u8(src + i);
+        uint8x16_t v1 = vld1q_u8(src + i + 16u);
+        uint8x16_t v2 = vld1q_u8(src + i + 32u);
+        uint8x16_t v3 = vld1q_u8(src + i + 48u);
+        uint8x16_t v4 = vld1q_u8(src + i + 64u);
+        uint8x16_t v5 = vld1q_u8(src + i + 80u);
+        uint8x16_t v6 = vld1q_u8(src + i + 96u);
+        uint8x16_t v7 = vld1q_u8(src + i + 112u);
+        vst1q_u8(dst + i,       vqtbl1q_u8(v0, shuf));
+        vst1q_u8(dst + i + 16u, vqtbl1q_u8(v1, shuf));
+        vst1q_u8(dst + i + 32u, vqtbl1q_u8(v2, shuf));
+        vst1q_u8(dst + i + 48u, vqtbl1q_u8(v3, shuf));
+        vst1q_u8(dst + i + 64u, vqtbl1q_u8(v4, shuf));
+        vst1q_u8(dst + i + 80u, vqtbl1q_u8(v5, shuf));
+        vst1q_u8(dst + i + 96u, vqtbl1q_u8(v6, shuf));
+        vst1q_u8(dst + i + 112u,vqtbl1q_u8(v7, shuf));
+    }
+    if (i >= 64u) {
         i -= 64u;
         uint8x16_t v0 = vld1q_u8(src + i);
         uint8x16_t v1 = vld1q_u8(src + i + 16u);
@@ -267,7 +396,22 @@ static void pngdec_rgba_to_argb_backward(u8* dst, const u8* src, size_t nbytes)
         vst1q_u8(dst + i, vqtbl1q_u8(v, shuf));
     }
 #elif defined(PNGDEC_SSE2)
-    while (i >= 32u) {
+    while (i >= 64u) {
+        i -= 64u;
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
+        v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
+        v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
+        v2 = _mm_or_si128(_mm_slli_epi32(v2, 8), _mm_srli_epi32(v2, 24));
+        v3 = _mm_or_si128(_mm_slli_epi32(v3, 8), _mm_srli_epi32(v3, 24));
+        _mm_storeu_si128((__m128i*)(dst + i),       v0);
+        _mm_storeu_si128((__m128i*)(dst + i + 16u), v1);
+        _mm_storeu_si128((__m128i*)(dst + i + 32u), v2);
+        _mm_storeu_si128((__m128i*)(dst + i + 48u), v3);
+    }
+    if (i >= 32u) {
         i -= 32u;
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
         __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
@@ -344,10 +488,41 @@ static inline int pngdec_trace_on(void)
 
 /* Padding bytes inside the tight decode footprint are saved/restored around
  * the direct padded decode so gaps between rows stay byte-identical. */
+static inline void pngdec_gap_copy(u8* dst, const u8* src, size_t n)
+{
+    if (n >= 64u) {
+        memcpy(dst, src, n);
+        return;
+    }
+    while (n >= 8u) {
+        u64 v;
+        memcpy(&v, src, 8);
+        memcpy(dst, &v, 8);
+        src += 8u;
+        dst += 8u;
+        n -= 8u;
+    }
+    if (n >= 4u) {
+        u32 v;
+        memcpy(&v, src, 4);
+        memcpy(dst, &v, 4);
+        src += 4u;
+        dst += 4u;
+        n -= 4u;
+    }
+    while (n--)
+        *dst++ = *src++;
+}
+
 static size_t pngdec_padded_bytes(size_t row_bytes, u32 bh, u64 pitch)
 {
     if (bh <= 1u || pitch <= (u64)row_bytes)
         return 0;
+    const u64 gap = pitch - (u64)row_bytes;
+    const u64 gaps = (u64)(bh - 1u);
+    /* No gap reaches past the tight footprint: every row contributes `gap`. */
+    if (gap <= (u64)row_bytes / gaps)
+        return (size_t)(gaps * gap);
     const u64 tight = (u64)row_bytes * (u64)bh;
     size_t total = 0;
     u64 gs = (u64)row_bytes;
@@ -364,11 +539,23 @@ static size_t pngdec_padded_bytes(size_t row_bytes, u32 bh, u64 pitch)
 static void pngdec_padded_copy(u8* base, size_t row_bytes, u32 bh, u64 pitch,
                                u8* save, int to_save)
 {
-    if (!save)
+    if (!save || bh <= 1u || pitch <= (u64)row_bytes)
         return;
-    const u64 tight = (u64)row_bytes * (u64)bh;
+    const u64 gap = pitch - (u64)row_bytes;
+    const u64 gaps = (u64)(bh - 1u);
     size_t off = 0;
     u64 gs = (u64)row_bytes;
+    if (gap <= (u64)row_bytes / gaps) {
+        for (u32 y = 0; y + 1u < bh; y++, gs += pitch) {
+            if (to_save)
+                pngdec_gap_copy(save + off, base + gs, (size_t)gap);
+            else
+                pngdec_gap_copy(base + gs, save + off, (size_t)gap);
+            off += (size_t)gap;
+        }
+        return;
+    }
+    const u64 tight = (u64)row_bytes * (u64)bh;
     u64 ge = pitch;
     for (u32 y = 0; y + 1u < bh; y++, gs += pitch, ge += pitch) {
         if (gs >= tight)
@@ -376,9 +563,9 @@ static void pngdec_padded_copy(u8* base, size_t row_bytes, u32 bh, u64 pitch,
         const u64 lim = ge > tight ? tight : ge;
         const size_t len = (size_t)(lim - gs);
         if (to_save)
-            memcpy(save + off, base + gs, len);
+            pngdec_gap_copy(save + off, base + gs, len);
         else
-            memcpy(base + gs, save + off, len);
+            pngdec_gap_copy(base + gs, save + off, len);
         off += len;
     }
 }
@@ -971,16 +1158,24 @@ s32 cellPngDecDecodeData(CellPngDecMainHandle mainHandle,
                      * requested pitch and restore the padding bytes we crossed. */
                     const size_t tight_row = (size_t)expected_row;
                     const size_t pad_total = pngdec_padded_bytes(tight_row, sub->info.imageHeight, dst_pitch);
+                    u8 pad_stack[1024];
                     u8* pad_save = NULL;
+                    int pad_heap = 0;
                     int have_pad = 1;
                     /* Wide gaps cost more to save/restore than the temp
                      * allocation they avoid; fall back to the temp path. */
                     if (pad_total > 4096u && (u64)pad_total * 16u > total_cap)
                         have_pad = 0;
                     if (have_pad && pad_total) {
-                        pad_save = (u8*)malloc(pad_total);
-                        if (!pad_save)
-                            have_pad = 0;
+                        if (pad_total <= sizeof(pad_stack)) {
+                            pad_save = pad_stack;
+                        } else {
+                            pad_save = (u8*)malloc(pad_total);
+                            if (!pad_save)
+                                have_pad = 0;
+                            else
+                                pad_heap = 1;
+                        }
                     }
                     if (have_pad) {
                         u32 bw = 0, bh = 0;
@@ -996,7 +1191,8 @@ s32 cellPngDecDecodeData(CellPngDecMainHandle mainHandle,
                         if (pad_save) {
                             pngdec_padded_copy(data_host, tight_row, sub->info.imageHeight,
                                                dst_pitch, pad_save, 0);
-                            free(pad_save);
+                            if (pad_heap)
+                                free(pad_save);
                         }
                         if (ok) {
                             if (PPU_MEM_UNLIKELY(pngdec_trace_on()))

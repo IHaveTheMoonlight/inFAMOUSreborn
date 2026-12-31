@@ -97,22 +97,29 @@ static inline u16 be16(const void* p)
 }
 
 /* ---------------------------------------------------------------------------
- * Raw-type to SDK-type conversion (table replaces the per-descriptor switch)
+ * Raw-type to SDK-type conversion. One 256-byte table encodes (SDK type + 1)
+ * so unknown raw bytes are a single zero load with no range branch; the
+ * stream scans compare against the same encoded value.
  * -----------------------------------------------------------------------*/
-static const s8 s_pamf_raw_type_map[PAMF_RAW_TYPE_USERDATA + 1] = {
-    -1,
-    CELL_PAMF_STREAM_TYPE_AVC,
-    CELL_PAMF_STREAM_TYPE_M2V,
-    CELL_PAMF_STREAM_TYPE_ATRAC3PLUS,
-    CELL_PAMF_STREAM_TYPE_AC3,
-    CELL_PAMF_STREAM_TYPE_PAMF_LPCM,
-    CELL_PAMF_STREAM_TYPE_USER_DATA,
+static const u8 s_pamf_raw_type_map[256] = {
+    [PAMF_RAW_TYPE_AVC]        = (u8)(CELL_PAMF_STREAM_TYPE_AVC + 1u),
+    [PAMF_RAW_TYPE_M2V]        = (u8)(CELL_PAMF_STREAM_TYPE_M2V + 1u),
+    [PAMF_RAW_TYPE_ATRAC3PLUS] = (u8)(CELL_PAMF_STREAM_TYPE_ATRAC3PLUS + 1u),
+    [PAMF_RAW_TYPE_AC3]        = (u8)(CELL_PAMF_STREAM_TYPE_AC3 + 1u),
+    [PAMF_RAW_TYPE_LPCM]       = (u8)(CELL_PAMF_STREAM_TYPE_PAMF_LPCM + 1u),
+    [PAMF_RAW_TYPE_USERDATA]   = (u8)(CELL_PAMF_STREAM_TYPE_USER_DATA + 1u),
 };
 
 static inline s32 raw_type_to_sdk(u8 rawType)
 {
-    return rawType <= PAMF_RAW_TYPE_USERDATA
-         ? (s32)s_pamf_raw_type_map[rawType] : -1;
+    const u8 v = s_pamf_raw_type_map[rawType];
+    return v ? (s32)(v - 1u) : -1;
+}
+
+static inline u8 sdk_type_code(u8 streamType)
+{
+    return streamType <= CELL_PAMF_STREAM_TYPE_USER_DATA
+         ? (u8)(streamType + 1u) : 0u;
 }
 
 /* ---------------------------------------------------------------------------
@@ -130,7 +137,10 @@ static inline s32 raw_type_to_sdk(u8 rawType)
  * that wants a hash; nothing has needed even two.
  * -----------------------------------------------------------------------*/
 #define PAMF_MAX_READERS 8
-static struct { u32 ea; int in_use; CellPamfReader r; } s_readers[PAMF_MAX_READERS];
+/* Keep the keys in one cache line so slot lookup never drags the 32-byte
+ * reader bodies into cache; guest reader EAs are never zero. */
+static u32 s_reader_ea[PAMF_MAX_READERS];
+static CellPamfReader s_readers[PAMF_MAX_READERS];
 static int s_last_reader = -1;
 
 static inline int pamf_last_reader_get(void)
@@ -157,26 +167,23 @@ static CellPamfReader* pamf_host(CellPamfReader* guest_ea)
     if (!ea)
         return NULL;
     const int last = pamf_last_reader_get();
-    if ((unsigned)last < PAMF_MAX_READERS &&
-        s_readers[last].in_use && s_readers[last].ea == ea)
-        return &s_readers[last].r;
+    if ((unsigned)last < PAMF_MAX_READERS && s_reader_ea[last] == ea)
+        return &s_readers[last];
     int free_slot = -1;
     for (int i = 0; i < PAMF_MAX_READERS; i++) {
-        if (s_readers[i].in_use) {
-            if (s_readers[i].ea == ea) {
-                pamf_last_reader_set(i);
-                return &s_readers[i].r;
-            }
-        } else if (free_slot < 0) {
-            free_slot = i;
+        const u32 slot_ea = s_reader_ea[i];
+        if (slot_ea == ea) {
+            pamf_last_reader_set(i);
+            return &s_readers[i];
         }
+        if (!slot_ea && free_slot < 0)
+            free_slot = i;
     }
     if (free_slot >= 0) {
-        s_readers[free_slot].in_use = 1;
-        s_readers[free_slot].ea = ea;
-        memset(&s_readers[free_slot].r, 0, sizeof(s_readers[free_slot].r));
+        s_reader_ea[free_slot] = ea;
+        memset(&s_readers[free_slot], 0, sizeof(s_readers[free_slot]));
         pamf_last_reader_set(free_slot);
-        return &s_readers[free_slot].r;
+        return &s_readers[free_slot];
     }
     return NULL;
 }
@@ -297,12 +304,14 @@ s32 cellPamfReaderGetNumberOfSpecificStreams(CellPamfReader* reader, u8 streamTy
     if (!reader)
         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
 
+    const u8 want_code = sdk_type_code(streamType);
+    if (!want_code)
+        return 0;
     const u8* desc = (const u8*)reader->pamfAddr + reader->streamTableOffset;
     const u32 count_streams = reader->numStreams;
-    const s32 want = (s32)streamType;
     s32 count = 0;
     for (u32 i = 0; i < count_streams; i++, desc += PAMF_STREAM_DESC_SIZE) {
-        if (raw_type_to_sdk(desc[0]) == want)
+        if (s_pamf_raw_type_map[desc[0]] == want_code)
             count++;
     }
     return count;
@@ -314,12 +323,14 @@ s32 cellPamfReaderSetStreamWithType(CellPamfReader* reader, u8 streamType, u32 s
     if (!reader)
         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
 
+    const u8 want_code = sdk_type_code(streamType);
+    if (!want_code)
+        return (s32)CELL_PAMF_ERROR_STREAM_NOT_FOUND;
     const u8* desc = (const u8*)reader->pamfAddr + reader->streamTableOffset;
     const u32 count_streams = reader->numStreams;
-    const s32 want = (s32)streamType;
     u32 found = 0;
     for (u32 i = 0; i < count_streams; i++, desc += PAMF_STREAM_DESC_SIZE) {
-        if (raw_type_to_sdk(desc[0]) == want) {
+        if (s_pamf_raw_type_map[desc[0]] == want_code) {
             if (found == streamIndex) {
                 reader->currentStream = (u8)i;
                 return CELL_OK;

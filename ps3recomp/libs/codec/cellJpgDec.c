@@ -68,7 +68,25 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
     const __m256i shuf = _mm256_setr_epi8(
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14,
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
-    for (; i + 128u <= nbytes; i += 128u) {
+    for (; i + 256u <= nbytes; i += 256u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
+        __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64u));
+        __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + i + 96u));
+        __m256i v4 = _mm256_loadu_si256((const __m256i*)(src + i + 128u));
+        __m256i v5 = _mm256_loadu_si256((const __m256i*)(src + i + 160u));
+        __m256i v6 = _mm256_loadu_si256((const __m256i*)(src + i + 192u));
+        __m256i v7 = _mm256_loadu_si256((const __m256i*)(src + i + 224u));
+        _mm256_storeu_si256((__m256i*)(dst + i),        _mm256_shuffle_epi8(v0, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 32u),  _mm256_shuffle_epi8(v1, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 64u),  _mm256_shuffle_epi8(v2, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 96u),  _mm256_shuffle_epi8(v3, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 128u), _mm256_shuffle_epi8(v4, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 160u), _mm256_shuffle_epi8(v5, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 192u), _mm256_shuffle_epi8(v6, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 224u), _mm256_shuffle_epi8(v7, shuf));
+    }
+    if (i + 128u <= nbytes) {
         __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
         __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
         __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64u));
@@ -77,6 +95,7 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         _mm256_storeu_si256((__m256i*)(dst + i + 32u),  _mm256_shuffle_epi8(v1, shuf));
         _mm256_storeu_si256((__m256i*)(dst + i + 64u),  _mm256_shuffle_epi8(v2, shuf));
         _mm256_storeu_si256((__m256i*)(dst + i + 96u),  _mm256_shuffle_epi8(v3, shuf));
+        i += 128u;
     }
     if (i + 64u <= nbytes) {
         __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
@@ -93,7 +112,25 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
 #elif defined(JPGDEC_SSSE3)
     const __m128i shuf = _mm_setr_epi8(
         3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
-    for (; i + 64u <= nbytes; i += 64u) {
+    for (; i + 128u <= nbytes; i += 128u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
+        __m128i v4 = _mm_loadu_si128((const __m128i*)(src + i + 64u));
+        __m128i v5 = _mm_loadu_si128((const __m128i*)(src + i + 80u));
+        __m128i v6 = _mm_loadu_si128((const __m128i*)(src + i + 96u));
+        __m128i v7 = _mm_loadu_si128((const __m128i*)(src + i + 112u));
+        _mm_storeu_si128((__m128i*)(dst + i),       _mm_shuffle_epi8(v0, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 16u), _mm_shuffle_epi8(v1, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 32u), _mm_shuffle_epi8(v2, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 48u), _mm_shuffle_epi8(v3, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 64u), _mm_shuffle_epi8(v4, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 80u), _mm_shuffle_epi8(v5, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 96u), _mm_shuffle_epi8(v6, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 112u),_mm_shuffle_epi8(v7, shuf));
+    }
+    if (i + 64u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
         __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
         __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
@@ -102,6 +139,7 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         _mm_storeu_si128((__m128i*)(dst + i + 16u), _mm_shuffle_epi8(v1, shuf));
         _mm_storeu_si128((__m128i*)(dst + i + 32u), _mm_shuffle_epi8(v2, shuf));
         _mm_storeu_si128((__m128i*)(dst + i + 48u), _mm_shuffle_epi8(v3, shuf));
+        i += 64u;
     }
     if (i + 32u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
@@ -117,7 +155,25 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
     }
 #elif defined(JPGDEC_NEON)
     const uint8x16_t shuf = vld1q_u8(jpgdec_neon_rgba_argb);
-    for (; i + 64u <= nbytes; i += 64u) {
+    for (; i + 128u <= nbytes; i += 128u) {
+        uint8x16_t v0 = vld1q_u8(src + i);
+        uint8x16_t v1 = vld1q_u8(src + i + 16u);
+        uint8x16_t v2 = vld1q_u8(src + i + 32u);
+        uint8x16_t v3 = vld1q_u8(src + i + 48u);
+        uint8x16_t v4 = vld1q_u8(src + i + 64u);
+        uint8x16_t v5 = vld1q_u8(src + i + 80u);
+        uint8x16_t v6 = vld1q_u8(src + i + 96u);
+        uint8x16_t v7 = vld1q_u8(src + i + 112u);
+        vst1q_u8(dst + i,       vqtbl1q_u8(v0, shuf));
+        vst1q_u8(dst + i + 16u, vqtbl1q_u8(v1, shuf));
+        vst1q_u8(dst + i + 32u, vqtbl1q_u8(v2, shuf));
+        vst1q_u8(dst + i + 48u, vqtbl1q_u8(v3, shuf));
+        vst1q_u8(dst + i + 64u, vqtbl1q_u8(v4, shuf));
+        vst1q_u8(dst + i + 80u, vqtbl1q_u8(v5, shuf));
+        vst1q_u8(dst + i + 96u, vqtbl1q_u8(v6, shuf));
+        vst1q_u8(dst + i + 112u,vqtbl1q_u8(v7, shuf));
+    }
+    if (i + 64u <= nbytes) {
         uint8x16_t v0 = vld1q_u8(src + i);
         uint8x16_t v1 = vld1q_u8(src + i + 16u);
         uint8x16_t v2 = vld1q_u8(src + i + 32u);
@@ -126,6 +182,7 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         vst1q_u8(dst + i + 16u, vqtbl1q_u8(v1, shuf));
         vst1q_u8(dst + i + 32u, vqtbl1q_u8(v2, shuf));
         vst1q_u8(dst + i + 48u, vqtbl1q_u8(v3, shuf));
+        i += 64u;
     }
     if (i + 32u <= nbytes) {
         uint8x16_t v0 = vld1q_u8(src + i);
@@ -140,13 +197,28 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         i += 16u;
     }
 #elif defined(JPGDEC_SSE2)
-    for (; i + 32u <= nbytes; i += 32u) {
+    for (; i + 64u <= nbytes; i += 64u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
+        v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
+        v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
+        v2 = _mm_or_si128(_mm_slli_epi32(v2, 8), _mm_srli_epi32(v2, 24));
+        v3 = _mm_or_si128(_mm_slli_epi32(v3, 8), _mm_srli_epi32(v3, 24));
+        _mm_storeu_si128((__m128i*)(dst + i),       v0);
+        _mm_storeu_si128((__m128i*)(dst + i + 16u), v1);
+        _mm_storeu_si128((__m128i*)(dst + i + 32u), v2);
+        _mm_storeu_si128((__m128i*)(dst + i + 48u), v3);
+    }
+    if (i + 32u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
         __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
         v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
         v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
         _mm_storeu_si128((__m128i*)(dst + i),       v0);
         _mm_storeu_si128((__m128i*)(dst + i + 16u), v1);
+        i += 32u;
     }
     if (i + 16u <= nbytes) {
         __m128i v = _mm_loadu_si128((const __m128i*)(src + i));

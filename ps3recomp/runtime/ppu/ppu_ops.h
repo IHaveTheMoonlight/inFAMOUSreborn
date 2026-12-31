@@ -51,6 +51,12 @@
 #  define PPU_OPS_NEON 0
 #endif
 
+#if defined(__clang__) || defined(__GNUC__)
+#  define PPU_OPS_UNUSED __attribute__((unused))
+#else
+#  define PPU_OPS_UNUSED
+#endif
+
 #if PPU_OPS_NEON
 #  include <arm_neon.h>
 #endif
@@ -160,7 +166,7 @@ static PPU_FORCEINLINE __m128i ppu_ops_bswap64_x2_(__m128i v)
 }
 #endif
 
-static inline void ppu_ops_stvx_slow_(uint32_t ea, uint64_t lo, uint64_t hi)
+static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint64_t lo, uint64_t hi)
 {
     PS3_WW_CHECK(ea, lo, 8);
     PS3_WW_CHECK(ea + 8u, hi, 8);
@@ -662,8 +668,15 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    const u128* _src = &(ctx)->vr[vs];                              \
-    ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);          \
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || spu_coh_is_reserved(_ea))) { \
+        const u128* _src = &(ctx)->vr[vs];                          \
+        ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
+    } else {                                                        \
+        uint64_t _raw[2];                                           \
+        _raw[0] = ps3_bswap64((ctx)->vr[vs]._u64[0]);               \
+        _raw[1] = ps3_bswap64((ctx)->vr[vs]._u64[1]);               \
+        memcpy(vm_ptr8(_ea), _raw, 16);                             \
+    }                                                               \
 } while(0)
 #endif
 
@@ -748,6 +761,93 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
     _mm_store_si128((__m128i*)&(ctx)->vr[vd],                       \
         _mm_unpackhi_epi32(_mm_load_si128((const __m128i*)&(ctx)->vr[va]), \
                            _mm_load_si128((const __m128i*)&(ctx)->vr[vb])))
+#elif PPU_OPS_NEON
+/* ARM64 NEON equivalents of the SSE2 VMX ops above.  Lanes are loaded and
+ * stored with the same memory byte layout as the x86 intrinsics (the caller's
+ * register representation), so every op is bit-identical across targets. */
+#define PPU_VADDUWM(ctx, vd, va, vb) do {                           \
+    uint32x4_t _a = vld1q_u32((const uint32_t*)&(ctx)->vr[va]);     \
+    uint32x4_t _b = vld1q_u32((const uint32_t*)&(ctx)->vr[vb]);     \
+    vst1q_u32((uint32_t*)&(ctx)->vr[vd], vaddq_u32(_a, _b));        \
+} while(0)
+
+#define PPU_VSUBUWM(ctx, vd, va, vb) do {                           \
+    uint32x4_t _a = vld1q_u32((const uint32_t*)&(ctx)->vr[va]);     \
+    uint32x4_t _b = vld1q_u32((const uint32_t*)&(ctx)->vr[vb]);     \
+    vst1q_u32((uint32_t*)&(ctx)->vr[vd], vsubq_u32(_a, _b));        \
+} while(0)
+
+#define PPU_VAND(ctx, vd, va, vb) do {                              \
+    uint8x16_t _a = vld1q_u8((const uint8_t*)&(ctx)->vr[va]);       \
+    uint8x16_t _b = vld1q_u8((const uint8_t*)&(ctx)->vr[vb]);       \
+    vst1q_u8((uint8_t*)&(ctx)->vr[vd], vandq_u8(_a, _b));           \
+} while(0)
+
+#define PPU_VOR(ctx, vd, va, vb) do {                               \
+    uint8x16_t _a = vld1q_u8((const uint8_t*)&(ctx)->vr[va]);       \
+    uint8x16_t _b = vld1q_u8((const uint8_t*)&(ctx)->vr[vb]);       \
+    vst1q_u8((uint8_t*)&(ctx)->vr[vd], vorrq_u8(_a, _b));           \
+} while(0)
+
+#define PPU_VXOR(ctx, vd, va, vb) do {                              \
+    uint8x16_t _a = vld1q_u8((const uint8_t*)&(ctx)->vr[va]);       \
+    uint8x16_t _b = vld1q_u8((const uint8_t*)&(ctx)->vr[vb]);       \
+    vst1q_u8((uint8_t*)&(ctx)->vr[vd], veorq_u8(_a, _b));           \
+} while(0)
+
+#define PPU_VSPLTISW(ctx, vd, simm) do {                            \
+    int32_t _val = ((int32_t)((simm) & 0x1F) ^ 0x10) - 0x10;        \
+    vst1q_s32((int32_t*)&(ctx)->vr[vd], vdupq_n_s32(_val));         \
+} while(0)
+
+#define PPU_VSPLTW(ctx, vd, vb, uimm) do {                          \
+    uint32x4_t _b = vld1q_u32((const uint32_t*)&(ctx)->vr[vb]);     \
+    uint32x4_t _r;                                                  \
+    switch ((uimm) & 3) {                                           \
+    case 0:  _r = vdupq_laneq_u32(_b, 0); break;                    \
+    case 1:  _r = vdupq_laneq_u32(_b, 1); break;                    \
+    case 2:  _r = vdupq_laneq_u32(_b, 2); break;                    \
+    default: _r = vdupq_laneq_u32(_b, 3); break;                    \
+    }                                                               \
+    vst1q_u32((uint32_t*)&(ctx)->vr[vd], _r);                       \
+} while(0)
+
+#define PPU_VADDFP(ctx, vd, va, vb) do {                            \
+    float32x4_t _a = vld1q_f32((const float*)&(ctx)->vr[va]);       \
+    float32x4_t _b = vld1q_f32((const float*)&(ctx)->vr[vb]);       \
+    vst1q_f32((float*)&(ctx)->vr[vd], vaddq_f32(_a, _b));           \
+} while(0)
+
+#define PPU_VSUBFP(ctx, vd, va, vb) do {                            \
+    float32x4_t _a = vld1q_f32((const float*)&(ctx)->vr[va]);       \
+    float32x4_t _b = vld1q_f32((const float*)&(ctx)->vr[vb]);       \
+    vst1q_f32((float*)&(ctx)->vr[vd], vsubq_f32(_a, _b));           \
+} while(0)
+
+#define PPU_VMADDFP(ctx, vd, va, vc, vb) do {                       \
+    float32x4_t _a = vld1q_f32((const float*)&(ctx)->vr[va]);       \
+    float32x4_t _c = vld1q_f32((const float*)&(ctx)->vr[vc]);       \
+    float32x4_t _b = vld1q_f32((const float*)&(ctx)->vr[vb]);       \
+    vst1q_f32((float*)&(ctx)->vr[vd], vaddq_f32(vmulq_f32(_a, _c), _b)); \
+} while(0)
+
+#define PPU_VCMPEQUW(ctx, vd, va, vb) do {                          \
+    uint32x4_t _a = vld1q_u32((const uint32_t*)&(ctx)->vr[va]);     \
+    uint32x4_t _b = vld1q_u32((const uint32_t*)&(ctx)->vr[vb]);     \
+    vst1q_u32((uint32_t*)&(ctx)->vr[vd], vceqq_u32(_a, _b));        \
+} while(0)
+
+#define PPU_VMRGHW(ctx, vd, va, vb) do {                            \
+    uint32x4_t _a = vld1q_u32((const uint32_t*)&(ctx)->vr[va]);     \
+    uint32x4_t _b = vld1q_u32((const uint32_t*)&(ctx)->vr[vb]);     \
+    vst1q_u32((uint32_t*)&(ctx)->vr[vd], vzip1q_u32(_a, _b));       \
+} while(0)
+
+#define PPU_VMRGLW(ctx, vd, va, vb) do {                            \
+    uint32x4_t _a = vld1q_u32((const uint32_t*)&(ctx)->vr[va]);     \
+    uint32x4_t _b = vld1q_u32((const uint32_t*)&(ctx)->vr[vb]);     \
+    vst1q_u32((uint32_t*)&(ctx)->vr[vd], vzip2q_u32(_a, _b));       \
+} while(0)
 #else
 #define PPU_VADDUWM(ctx, vd, va, vb) do {                          \
     for (int _i = 0; _i < 4; _i++)                                 \

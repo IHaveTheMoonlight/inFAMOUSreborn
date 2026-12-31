@@ -58,41 +58,52 @@ typedef struct ppu__v16_tmp { uint64_t lo, hi; } __attribute__((aligned(16))) pp
 #define PPU_V243_LIKELY(x)  __builtin_expect(!!(x), 1)
 #define PPU_V243_RESTRICT   __restrict__
 #endif
-static inline int ppu__v243a_pick(void) {
+/* Keep every lean accessor inlined so string store flag loads can CSE across
+ * consecutive accesses to the same 128-byte line in the large lifted TUs. */
+#ifndef PPU_V243_FORCEINLINE
+#  if defined(_MSC_VER)
+#    define PPU_V243_FORCEINLINE __forceinline
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define PPU_V243_FORCEINLINE inline __attribute__((always_inline))
+#  else
+#    define PPU_V243_FORCEINLINE inline
+#  endif
+#endif
+static PPU_V243_FORCEINLINE int ppu__v243a_pick(void) {
     int s = g_v243a_sel;
     if (PPU_V243_LIKELY(s == 3)) return 1;   /* default: lean always, no g_ab_phase load */
     return s > 0 && (g_ab_phase & 1) == s - 1;
 }
 #define V243A_PICK() ppu__v243a_pick()
-static inline uint8_t ppu__ld8L(uint8_t* b, uint32_t x) { return b[x]; }
-static inline uint16_t ppu__ld16L(uint8_t* b, uint32_t x) { uint16_t v; memcpy(&v, b + x, 2); return PPU_V243_BSWAP16(v); }
-static inline uint32_t ppu__ld32L(uint8_t* b, uint32_t x) {
+static PPU_V243_FORCEINLINE uint8_t ppu__ld8L(uint8_t* b, uint32_t x) { return b[x]; }
+static PPU_V243_FORCEINLINE uint16_t ppu__ld16L(uint8_t* b, uint32_t x) { uint16_t v; memcpy(&v, b + x, 2); return PPU_V243_BSWAP16(v); }
+static PPU_V243_FORCEINLINE uint32_t ppu__ld32L(uint8_t* b, uint32_t x) {
     if (PPU_V243_LIKELY(x <= 0xDFFFFFFCu && x != PPU_INJECT_BASE_C + 0x2008u)) {
         uint32_t v; memcpy(&v, b + x, 4); return PPU_V243_BSWAP32(v); }
     return PPU_SLOW_R(32, x);
 }
-static inline uint64_t ppu__ld64L(uint8_t* b, uint32_t x) { uint64_t v; memcpy(&v, b + x, 8); return PPU_V243_BSWAP64(v); }
+static PPU_V243_FORCEINLINE uint64_t ppu__ld64L(uint8_t* b, uint32_t x) { uint64_t v; memcpy(&v, b + x, 8); return PPU_V243_BSWAP64(v); }
 /* Marking b restrict lets consecutive stores to the same 128-byte guest line CSE
  * g_v243a_stflag[x >> 7] instead of treating guest-RAM stores as potentially aliasing the flag table. */
-static inline void ppu__st8L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint8_t v) {
+static PPU_V243_FORCEINLINE void ppu__st8L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint8_t v) {
     if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { b[x] = v; return; }
     PPU_SLOW_W(8, x, v);
 }
-static inline void ppu__st16L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint16_t v) {
+static PPU_V243_FORCEINLINE void ppu__st16L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint16_t v) {
     if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { uint16_t w = PPU_V243_BSWAP16(v); memcpy(b + x, &w, 2); return; }
     PPU_SLOW_W(16, x, v);
 }
-static inline void ppu__st32L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint32_t v) {
+static PPU_V243_FORCEINLINE void ppu__st32L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint32_t v) {
     if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 7u))) { uint32_t w = PPU_V243_BSWAP32(v); memcpy(b + x, &w, 4); return; }
     PPU_SLOW_W(32, x, v);
 }
-static inline void ppu__st64L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint64_t v) {
+static PPU_V243_FORCEINLINE void ppu__st64L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint64_t v) {
     if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { uint64_t w = PPU_V243_BSWAP64(v); memcpy(b + x, &w, 8); return; }
     PPU_SLOW_W(64, x, v);
 }
 /* Copy src into a local only on the cold path so caller's register-cached __m128i _t does not escape into
  * PPU_SLOW_STVX, eliminating the hot-path stack spill + store-to-load forwarding reload. */
-static inline void ppu__stvx16L(uint8_t* PPU_V243_RESTRICT b, uint32_t ea, const void* src) {
+static PPU_V243_FORCEINLINE void ppu__stvx16L(uint8_t* PPU_V243_RESTRICT b, uint32_t ea, const void* src) {
     uint32_t x = ea & ~0xFu;
     if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { memcpy(b + x, src, 16); return; }
     ppu__v16_tmp_t tmp;

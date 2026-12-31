@@ -120,7 +120,7 @@ typedef struct ppu_context {
 /* ---------------------------------------------------------------------------
  * Initialization
  * -----------------------------------------------------------------------*/
-static inline void ppu_context_init(ppu_context* ctx)
+static PPU_FORCEINLINE void ppu_context_init(ppu_context* ctx)
 {
     memset((void*)ctx, 0, sizeof(*ctx));
     /* r1 (stack pointer) gets set during thread creation.
@@ -149,13 +149,16 @@ static PPU_FORCEINLINE void ppu_cr_set(ppu_context* ctx, int field, uint8_t valu
  *   LT (a < b) -> 0b1000, GT (a > b) -> 0b0100, EQ -> 0b0010, plus SO.
  * The arithmetic mapping (2 + 2*(gt + 3*lt)) stays branchless on GCC/Clang
  * (a nested if/else on unsigned turns into an unpredictable branch in GCC)
- * and avoids sign-extending 32-bit compares on LP64 targets. */
+ * and avoids sign-extending 32-bit compares on LP64 targets.  lt/gt are
+ * mutually exclusive so val is already in 0..9: skip ppu_cr_set's 0xF mask
+ * and splice it into CR directly (one less AND per compare instruction). */
 static PPU_FORCEINLINE void ppu_cr_set_cmp_(ppu_context* ctx, int field,
                                             uint32_t lt, uint32_t gt)
 {
     uint32_t d = gt + 3u * lt;
-    uint8_t  val = (uint8_t)((d << 1) + 2u + (ctx->xer >> 31));
-    ppu_cr_set(ctx, field, val);
+    uint32_t val = (d << 1) + 2u + (ctx->xer >> 31);
+    uint32_t shift = (uint32_t)(28 - field * 4);
+    ctx->cr = (ctx->cr & ~(0xFu << shift)) | (val << shift);
 }
 
 /* Set a CR field from a signed 64-bit comparison result. */
@@ -216,7 +219,7 @@ static PPU_FORCEINLINE uint8_t ppu_xer_get_byte_count(const ppu_context* ctx)
  * PS3/PPC64 ABI: r1 = stack pointer, stack grows downward,
  * 16-byte aligned, with a back-chain word at r1+0.
  * -----------------------------------------------------------------------*/
-static inline void ppu_set_stack(ppu_context* ctx, uint64_t stack_top, uint64_t stack_size)
+static PPU_FORCEINLINE void ppu_set_stack(ppu_context* ctx, uint64_t stack_top, uint64_t stack_size)
 {
     /* Place SP at the top of the allocated region, aligned down to 16 bytes,
      * leaving room for the minimum stack frame (48 bytes on PPC64). */
@@ -225,7 +228,7 @@ static inline void ppu_set_stack(ppu_context* ctx, uint64_t stack_top, uint64_t 
 }
 
 /* Get current stack pointer. */
-static inline uint64_t ppu_get_sp(const ppu_context* ctx)
+static PPU_FORCEINLINE uint64_t ppu_get_sp(const ppu_context* ctx)
 {
     return ctx->gpr[1];
 }

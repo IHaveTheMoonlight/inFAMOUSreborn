@@ -57,46 +57,46 @@ extern uint8_t* vm_base;
 #define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
 #endif
 
-static inline void* vm_translate(uint32_t addr)
+static PPU_FORCEINLINE void* vm_translate(uint32_t addr)
 {
     return (void*)(vm_base + addr);
 }
 
-static inline uint8_t* vm_ptr8(uint32_t addr)  { return (uint8_t*)vm_translate(addr); }
-static inline uint16_t* vm_ptr16(uint32_t addr) { return (uint16_t*)vm_translate(addr); }
-static inline uint32_t* vm_ptr32(uint32_t addr) { return (uint32_t*)vm_translate(addr); }
-static inline uint64_t* vm_ptr64(uint32_t addr) { return (uint64_t*)vm_translate(addr); }
+static PPU_FORCEINLINE uint8_t* vm_ptr8(uint32_t addr)  { return (uint8_t*)vm_translate(addr); }
+static PPU_FORCEINLINE uint16_t* vm_ptr16(uint32_t addr) { return (uint16_t*)vm_translate(addr); }
+static PPU_FORCEINLINE uint32_t* vm_ptr32(uint32_t addr) { return (uint32_t*)vm_translate(addr); }
+static PPU_FORCEINLINE uint64_t* vm_ptr64(uint32_t addr) { return (uint64_t*)vm_translate(addr); }
 
 /* ---------------------------------------------------------------------------
  * Loads -- read from big-endian guest memory, return host-endian value.
  * -----------------------------------------------------------------------*/
-static inline uint8_t vm_read8(uint32_t addr)
+static PPU_FORCEINLINE uint8_t vm_read8(uint32_t addr)
 {
     return *vm_ptr8(addr);
 }
 
-static inline uint16_t vm_read16(uint32_t addr)
+static PPU_FORCEINLINE uint16_t vm_read16(uint32_t addr)
 {
     uint16_t raw;
     memcpy(&raw, vm_ptr8(addr), sizeof(raw));
     return ps3_bswap16(raw);
 }
 
-static inline uint32_t vm_read32(uint32_t addr)
+static PPU_FORCEINLINE uint32_t vm_read32(uint32_t addr)
 {
     uint32_t raw;
     memcpy(&raw, vm_ptr8(addr), sizeof(raw));
     return ps3_bswap32(raw);
 }
 
-static inline uint64_t vm_read64(uint32_t addr)
+static PPU_FORCEINLINE uint64_t vm_read64(uint32_t addr)
 {
     uint64_t raw;
     memcpy(&raw, vm_ptr8(addr), sizeof(raw));
     return ps3_bswap64(raw);
 }
 
-static inline float vm_read_f32(uint32_t addr)
+static PPU_FORCEINLINE float vm_read_f32(uint32_t addr)
 {
     uint32_t raw;
     memcpy(&raw, vm_ptr8(addr), sizeof(raw));
@@ -106,7 +106,7 @@ static inline float vm_read_f32(uint32_t addr)
     return result;
 }
 
-static inline double vm_read_f64(uint32_t addr)
+static PPU_FORCEINLINE double vm_read_f64(uint32_t addr)
 {
     uint64_t raw;
     memcpy(&raw, vm_ptr8(addr), sizeof(raw));
@@ -155,7 +155,7 @@ void        spu_coh_notify_write(uint32_t addr);
 
 #ifndef PPU_MEM_NOINLINE
 #if defined(__clang__) || defined(__GNUC__)
-#define PPU_MEM_NOINLINE __attribute__((noinline))
+#define PPU_MEM_NOINLINE __attribute__((noinline, cold))
 #elif defined(_MSC_VER)
 #define PPU_MEM_NOINLINE __declspec(noinline)
 #else
@@ -265,7 +265,7 @@ static PPU_MEM_NOINLINE void vm_write64_slow_(uint32_t addr, uint64_t val)
         ppu_resv_break_store(addr);
 }
 
-static inline void vm_write8(uint32_t addr, uint8_t val)
+static PPU_FORCEINLINE void vm_write8(uint32_t addr, uint8_t val)
 {
     if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || spu_coh_is_reserved(addr))) {
         vm_write8_slow_(addr, val);
@@ -274,7 +274,7 @@ static inline void vm_write8(uint32_t addr, uint8_t val)
     *vm_ptr8(addr) = val;
 }
 
-static inline void vm_write16(uint32_t addr, uint16_t val)
+static PPU_FORCEINLINE void vm_write16(uint32_t addr, uint16_t val)
 {
     if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || spu_coh_is_reserved(addr))) {
         vm_write16_slow_(addr, val);
@@ -284,7 +284,7 @@ static inline void vm_write16(uint32_t addr, uint16_t val)
     memcpy(vm_ptr8(addr), &raw, sizeof(raw));
 }
 
-static inline void vm_write32(uint32_t addr, uint32_t val)
+static PPU_FORCEINLINE void vm_write32(uint32_t addr, uint32_t val)
 {
     if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
                          spu_coh_is_reserved(addr))) {
@@ -295,7 +295,7 @@ static inline void vm_write32(uint32_t addr, uint32_t val)
     memcpy(vm_ptr8(addr), &raw, sizeof(raw));
 }
 
-static inline void vm_write64(uint32_t addr, uint64_t val)
+static PPU_FORCEINLINE void vm_write64(uint32_t addr, uint64_t val)
 {
     if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
                          spu_coh_is_reserved(addr))) {
@@ -306,14 +306,14 @@ static inline void vm_write64(uint32_t addr, uint64_t val)
     memcpy(vm_ptr8(addr), &raw, sizeof(raw));
 }
 
-static inline void vm_write_f32(uint32_t addr, float val)
+static PPU_FORCEINLINE void vm_write_f32(uint32_t addr, float val)
 {
     uint32_t tmp;
     memcpy(&tmp, &val, sizeof(tmp));
     vm_write32(addr, tmp);
 }
 
-static inline void vm_write_f64(uint32_t addr, double val)
+static PPU_FORCEINLINE void vm_write_f64(uint32_t addr, double val)
 {
     uint64_t tmp;
     memcpy(&tmp, &val, sizeof(tmp));
@@ -323,7 +323,7 @@ static inline void vm_write_f64(uint32_t addr, double val)
 /* ---------------------------------------------------------------------------
  * Block copies (for string / bulk data movement)
  * -----------------------------------------------------------------------*/
-static inline void vm_memcpy_from(void* host_dst, uint32_t guest_src, size_t len)
+static PPU_FORCEINLINE void vm_memcpy_from(void* host_dst, uint32_t guest_src, size_t len)
 {
     memcpy(host_dst, vm_ptr8(guest_src), len);
 }
@@ -333,7 +333,7 @@ static inline void vm_memcpy_from(void* host_dst, uint32_t guest_src, size_t len
  * under the lock-line lock, with the lost-reservation event raised per line.
  * Only the lines that are reserved are notified, and a block that touches
  * none takes the plain path. */
-static inline int vm_block_first_reserved(uint32_t guest_dst, size_t len, uint32_t* first_hit)
+static PPU_FORCEINLINE int vm_block_first_reserved(uint32_t guest_dst, size_t len, uint32_t* first_hit)
 {
     if (len == 0) return 0;
     uint32_t first = guest_dst & ~127u;
@@ -348,12 +348,12 @@ static inline int vm_block_first_reserved(uint32_t guest_dst, size_t len, uint32
     return 0;
 }
 
-static inline int vm_block_reserved(uint32_t guest_dst, size_t len)
+static PPU_FORCEINLINE int vm_block_reserved(uint32_t guest_dst, size_t len)
 {
     return vm_block_first_reserved(guest_dst, len, NULL);
 }
 
-static inline void vm_block_notify_from(uint32_t first_hit, uint32_t guest_dst, size_t len)
+static PPU_FORCEINLINE void vm_block_notify_from(uint32_t first_hit, uint32_t guest_dst, size_t len)
 {
     uint32_t last = (uint32_t)(guest_dst + (len - 1)) & ~127u;
     /* Lines are marked and never unmarked, so first_hit is guaranteed reserved. */
@@ -365,7 +365,7 @@ static inline void vm_block_notify_from(uint32_t first_hit, uint32_t guest_dst, 
     }
 }
 
-static inline void vm_block_notify(uint32_t guest_dst, size_t len)
+static PPU_FORCEINLINE void vm_block_notify(uint32_t guest_dst, size_t len)
 {
     uint32_t first = guest_dst & ~127u;
     uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
@@ -393,7 +393,7 @@ static PPU_MEM_NOINLINE void vm_memset_reserved_(uint32_t guest_dst, int val,
     spu_lockline_unlock();
 }
 
-static inline void vm_memcpy_to(uint32_t guest_dst, const void* host_src, size_t len)
+static PPU_FORCEINLINE void vm_memcpy_to(uint32_t guest_dst, const void* host_src, size_t len)
 {
     uint32_t first_hit = 0;
     if (PPU_MEM_UNLIKELY(vm_block_first_reserved(guest_dst, len, &first_hit))) {
@@ -403,7 +403,7 @@ static inline void vm_memcpy_to(uint32_t guest_dst, const void* host_src, size_t
     memcpy(vm_ptr8(guest_dst), host_src, len);
 }
 
-static inline void vm_memset(uint32_t guest_dst, int val, size_t len)
+static PPU_FORCEINLINE void vm_memset(uint32_t guest_dst, int val, size_t len)
 {
     uint32_t first_hit = 0;
     if (PPU_MEM_UNLIKELY(vm_block_first_reserved(guest_dst, len, &first_hit))) {
@@ -425,7 +425,7 @@ static inline void vm_memset(uint32_t guest_dst, int val, size_t len)
  * (__atomic_* on GCC/Clang for both C and C++, _Interlocked* on MSVC, C11 otherwise).
  * -----------------------------------------------------------------------*/
 
-static inline uint32_t ppu_mem_atomic_load32_acq_(uint32_t* p)
+static PPU_FORCEINLINE uint32_t ppu_mem_atomic_load32_acq_(uint32_t* p)
 {
 #if defined(__GNUC__) || defined(__clang__)
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
@@ -436,7 +436,7 @@ static inline uint32_t ppu_mem_atomic_load32_acq_(uint32_t* p)
 #endif
 }
 
-static inline uint64_t ppu_mem_atomic_load64_acq_(uint64_t* p)
+static PPU_FORCEINLINE uint64_t ppu_mem_atomic_load64_acq_(uint64_t* p)
 {
 #if defined(__GNUC__) || defined(__clang__)
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
@@ -447,7 +447,7 @@ static inline uint64_t ppu_mem_atomic_load64_acq_(uint64_t* p)
 #endif
 }
 
-static inline int ppu_mem_atomic_cas32_(uint32_t* p, uint32_t* expected, uint32_t desired)
+static PPU_FORCEINLINE int ppu_mem_atomic_cas32_(uint32_t* p, uint32_t* expected, uint32_t desired)
 {
 #if defined(__GNUC__) || defined(__clang__)
     return __atomic_compare_exchange_n(p, expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -463,7 +463,7 @@ static inline int ppu_mem_atomic_cas32_(uint32_t* p, uint32_t* expected, uint32_
 #endif
 }
 
-static inline int ppu_mem_atomic_cas64_(uint64_t* p, uint64_t* expected, uint64_t desired)
+static PPU_FORCEINLINE int ppu_mem_atomic_cas64_(uint64_t* p, uint64_t* expected, uint64_t desired)
 {
 #if defined(__GNUC__) || defined(__clang__)
     return __atomic_compare_exchange_n(p, expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -479,13 +479,35 @@ static inline int ppu_mem_atomic_cas64_(uint64_t* p, uint64_t* expected, uint64_
 #endif
 }
 
-static inline void ppu_mem_cr0_eq_so_(ppu_context* ctx, int eq)
+/* Coherent store-conditional commits run on an SPU-reserved line: rare, so
+ * keep the lock-line serialization out of line and out of the hot stwcx body. */
+static PPU_MEM_NOINLINE int ppu_mem_cas32_coh_(uint32_t* atom, uint32_t expected,
+                                                uint32_t desired, uint32_t addr)
+{
+    spu_lockline_lock();
+    int ok = ppu_mem_atomic_cas32_(atom, &expected, desired);
+    if (ok) spu_coh_notify_write(addr);
+    spu_lockline_unlock();
+    return ok;
+}
+
+static PPU_MEM_NOINLINE int ppu_mem_cas64_coh_(uint64_t* atom, uint64_t expected,
+                                                uint64_t desired, uint32_t addr)
+{
+    spu_lockline_lock();
+    int ok = ppu_mem_atomic_cas64_(atom, &expected, desired);
+    if (ok) spu_coh_notify_write(addr);
+    spu_lockline_unlock();
+    return ok;
+}
+
+static PPU_FORCEINLINE void ppu_mem_cr0_eq_so_(ppu_context* ctx, int eq)
 {
     uint32_t cr0 = ((uint32_t)(eq != 0) << 1) | ((ctx->xer >> 31) & 1u);
     ctx->cr = (ctx->cr & 0x0FFFFFFFu) | (cr0 << 28);
 }
 
-static inline uint32_t ppu_lwarx(ppu_context* ctx, uint32_t addr)
+static PPU_FORCEINLINE uint32_t ppu_lwarx(ppu_context* ctx, uint32_t addr)
 {
     uint32_t raw = ppu_mem_atomic_load32_acq_(vm_ptr32(addr));
 
@@ -496,7 +518,7 @@ static inline uint32_t ppu_lwarx(ppu_context* ctx, uint32_t addr)
     return ps3_bswap32(raw);
 }
 
-static inline int ppu_stwcx(ppu_context* ctx, uint32_t addr, uint32_t val)
+static PPU_FORCEINLINE int ppu_stwcx(ppu_context* ctx, uint32_t addr, uint32_t val)
 {
     if (PPU_MEM_UNLIKELY(!ctx->reserve_valid || ctx->reserve_addr != addr)) {
         /* No reservation or address mismatch -- fail */
@@ -515,10 +537,7 @@ static inline int ppu_stwcx(ppu_context* ctx, uint32_t addr, uint32_t val)
      * reverse), and the reserving SPU gets its lost-reservation event. */
     int ok;
     if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr))) {
-        spu_lockline_lock();
-        ok = ppu_mem_atomic_cas32_(atom, &expected, desired);
-        if (ok) spu_coh_notify_write(addr);
-        spu_lockline_unlock();
+        ok = ppu_mem_cas32_coh_(atom, expected, desired, addr);
     } else {
         ok = ppu_mem_atomic_cas32_(atom, &expected, desired);
     }
@@ -529,7 +548,7 @@ static inline int ppu_stwcx(ppu_context* ctx, uint32_t addr, uint32_t val)
 }
 
 /* 64-bit variants: ldarx / stdcx. */
-static inline uint64_t ppu_ldarx(ppu_context* ctx, uint32_t addr)
+static PPU_FORCEINLINE uint64_t ppu_ldarx(ppu_context* ctx, uint32_t addr)
 {
     uint64_t raw = ppu_mem_atomic_load64_acq_(vm_ptr64(addr));
 
@@ -540,7 +559,7 @@ static inline uint64_t ppu_ldarx(ppu_context* ctx, uint32_t addr)
     return ps3_bswap64(raw);
 }
 
-static inline int ppu_stdcx(ppu_context* ctx, uint32_t addr, uint64_t val)
+static PPU_FORCEINLINE int ppu_stdcx(ppu_context* ctx, uint32_t addr, uint64_t val)
 {
     if (PPU_MEM_UNLIKELY(!ctx->reserve_valid || ctx->reserve_addr != addr)) {
         ppu_mem_cr0_eq_so_(ctx, 0);
@@ -554,10 +573,7 @@ static inline int ppu_stdcx(ppu_context* ctx, uint32_t addr, uint64_t val)
 
     int ok;
     if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr))) {
-        spu_lockline_lock();
-        ok = ppu_mem_atomic_cas64_(atom, &expected, desired);
-        if (ok) spu_coh_notify_write(addr);
-        spu_lockline_unlock();
+        ok = ppu_mem_cas64_coh_(atom, expected, desired, addr);
     } else {
         ok = ppu_mem_atomic_cas64_(atom, &expected, desired);
     }

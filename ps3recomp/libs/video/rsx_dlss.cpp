@@ -364,6 +364,9 @@ struct ZetaVotes {
         for (uint32_t i = 1; i < inline_n; i++)
             if (inline_e[i].off == off) { inline_e[i].count++; return; }
         if (inline_n < 16) { inline_e[inline_n++] = { off, 1u }; return; }
+        add_overflow(off);
+    }
+    DLSS_NOINLINE DLSS_COLD void add_overflow(uint32_t off) {
         for (auto& e : overflow)
             if (e.off == off) { e.count++; return; }
         overflow.push_back({ off, 1u });
@@ -394,44 +397,46 @@ inline uint64_t mix64(uint64_t h)
     h ^= h >> 27; h *= 0x94d049bb133111ebULL;
     return h ^ (h >> 31);
 }
+inline uint64_t rotl64(uint64_t x, unsigned r)
+{
+    return (x << r) | (x >> (64u - r));
+}
 inline uint64_t load_u64(const float* p)
 {
     uint64_t v;
     memcpy(&v, p, sizeof v);
     return v;
 }
+/* Eight FNV-folded words in four independent lanes: the two rounds per lane run in
+ * parallel, then mix64 gives the final avalanche for the low-bit table index. */
+DLSS_INLINE uint64_t hash_fnv8(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+    const uint64_t seed = 1469598103934665603ULL, prime = 1099511628211ULL;
+    uint64_t h0 = (seed ^ a0) * prime;
+    uint64_t h1 = (seed ^ a1) * prime;
+    uint64_t h2 = (seed ^ a2) * prime;
+    uint64_t h3 = (seed ^ a3) * prime;
+    h0 = (h0 ^ a4) * prime;
+    h1 = (h1 ^ a5) * prime;
+    h2 = (h2 ^ a6) * prime;
+    h3 = (h3 ^ a7) * prime;
+    return mix64((h0 + rotl64(h1, 23)) ^ (rotl64(h2, 41) + rotl64(h3, 59)));
+}
 inline uint64_t hash_cam64(const float* c263)
 {
-    const uint64_t w0 = load_u64(c263 + 0),  w1 = load_u64(c263 + 2),
-                   w2 = load_u64(c263 + 4),  w3 = load_u64(c263 + 6),
-                   w4 = load_u64(c263 + 8),  w5 = load_u64(c263 + 10),
-                   w6 = load_u64(c263 + 12), w7 = load_u64(c263 + 14);
-    uint64_t h = 1469598103934665603ULL;
-    h = (h ^ w0) * 1099511628211ULL;
-    h = (h ^ w1) * 1099511628211ULL;
-    h = (h ^ w2) * 1099511628211ULL;
-    h = (h ^ w3) * 1099511628211ULL;
-    h = (h ^ w4) * 1099511628211ULL;
-    h = (h ^ w5) * 1099511628211ULL;
-    h = (h ^ w6) * 1099511628211ULL;
-    h = (h ^ w7) * 1099511628211ULL;
-    return mix64(h);
+    return hash_fnv8(load_u64(c263 + 0),  load_u64(c263 + 2),
+                     load_u64(c263 + 4),  load_u64(c263 + 6),
+                     load_u64(c263 + 8),  load_u64(c263 + 10),
+                     load_u64(c263 + 12), load_u64(c263 + 14));
 }
 inline uint64_t hash_obj60(const float* c256, uint32_t vs_hash, uint32_t fp_addr, uint32_t vcount)
 {
-    const uint64_t w0 = load_u64(c256 + 0), w1 = load_u64(c256 + 2),
-                   w2 = load_u64(c256 + 4), w3 = load_u64(c256 + 6),
-                   w4 = load_u64(c256 + 8), w5 = load_u64(c256 + 10);
-    uint64_t h = 1469598103934665603ULL;
-    h = (h ^ w0) * 1099511628211ULL;
-    h = (h ^ w1) * 1099511628211ULL;
-    h = (h ^ w2) * 1099511628211ULL;
-    h = (h ^ w3) * 1099511628211ULL;
-    h = (h ^ w4) * 1099511628211ULL;
-    h = (h ^ w5) * 1099511628211ULL;
-    h = (h ^ ((uint64_t)vs_hash | ((uint64_t)fp_addr << 32))) * 1099511628211ULL;
-    h = (h ^ (uint64_t)vcount) * 1099511628211ULL;
-    return mix64(h);
+    return hash_fnv8(load_u64(c256 + 0), load_u64(c256 + 2),
+                     load_u64(c256 + 4), load_u64(c256 + 6),
+                     load_u64(c256 + 8), load_u64(c256 + 10),
+                     (uint64_t)vs_hash | ((uint64_t)fp_addr << 32),
+                     (uint64_t)vcount);
 }
 
 struct CamSlot {
@@ -445,7 +450,7 @@ struct CamTable {
     size_t count = 0;
     uint32_t gen = 1;
     size_t last_idx = (size_t)-1;
-    void grow() {
+    DLSS_NOINLINE DLSS_COLD void grow() {
         const size_t ncap = slots.empty() ? 64u : slots.size() * 2u;
         std::vector<CamSlot> ns(ncap);
         const size_t mask = ncap - 1u;
@@ -464,6 +469,9 @@ struct CamTable {
             slots[last_idx].n++;
             return;
         }
+        add_slow(c263, zs, zo);
+    }
+    DLSS_NOINLINE DLSS_COLD void add_slow(const float* c263, float zs, float zo) {
         if ((count + 1u) * 2u > slots.size()) grow();
         const uint64_t h = hash_cam64(c263);
         const size_t mask = slots.size() - 1u;
@@ -500,23 +508,24 @@ struct ObjSlot {
 };
 struct ObjTable {
     std::vector<ObjSlot> slots;
-    size_t count = 0;
+    size_t count = 0, mask = 0, limit = 0;   /* cached capacity mask / grow threshold */
     uint32_t gen = 1;
-    void grow() {
+    DLSS_NOINLINE DLSS_COLD void grow() {
         const size_t ncap = slots.empty() ? 512u : slots.size() * 2u;
         std::vector<ObjSlot> ns(ncap);
-        const size_t mask = ncap - 1u;
+        const size_t nmask = ncap - 1u;
         for (const auto& s : slots) {
             if (s.gen != gen) continue;
-            size_t i = (size_t)s.key & mask;
-            while (ns[i].gen == gen) i = (i + 1u) & mask;
+            size_t i = (size_t)s.key & nmask;
+            while (ns[i].gen == gen) i = (i + 1u) & nmask;
             ns[i] = s;
         }
         slots.swap(ns);
+        mask = nmask;
+        limit = ncap / 2u;
     }
     void add(uint64_t key, float x, float y, float z) {
-        if ((count + 1u) * 2u > slots.size()) grow();
-        const size_t mask = slots.size() - 1u;
+        if (count >= limit) grow();
         size_t i = (size_t)key & mask;
         for (;;) {
             ObjSlot& s = slots[i];
@@ -530,8 +539,7 @@ struct ObjTable {
         }
     }
     const ObjSlot* find(uint64_t key) const {
-        if (slots.empty()) return nullptr;
-        const size_t mask = slots.size() - 1u;
+        if (!mask) return nullptr;
         size_t i = (size_t)key & mask;
         for (;;) {
             const ObjSlot& s = slots[i];
@@ -540,7 +548,10 @@ struct ObjTable {
             i = (i + 1u) & mask;
         }
     }
-    void swap(ObjTable& o) { slots.swap(o.slots); std::swap(count, o.count); std::swap(gen, o.gen); }
+    void swap(ObjTable& o) {
+        slots.swap(o.slots); std::swap(count, o.count);
+        std::swap(mask, o.mask); std::swap(limit, o.limit); std::swap(gen, o.gen);
+    }
     void clear() {
         count = 0;
         if (++gen == 0) { gen = 1; for (auto& s : slots) s.gen = 0; }
@@ -589,7 +600,7 @@ void cam_finish(Batch& b)
         for (int k = 0; k < 4; k++) b.cam[8 + k] = best->zs * b.cam[8 + k] + best->zo * b.cam[12 + k];   /* GL z -> D3D z */
         b.cam_valid = 1;
     }
-    if (s_obj_prev_valid) {
+    if (s_obj_prev_valid && s_obj_cur.count >= 8u && s_obj_prev.count >= 8u) {   /* nd < 8 cannot vote */
         s_obj_dx.clear(); s_obj_dy.clear(); s_obj_dz.clear();
         const uint32_t ogen = s_obj_cur.gen;
         for (const auto& kv : s_obj_cur.slots) {
@@ -644,6 +655,7 @@ void cam_finish(Batch& b)
                 for (; j < nd; j++)
                     if (fabsf(px[j] - rx) < 0.5f && fabsf(py[j] - ry) < 0.5f && fabsf(pz[j] - rz) < 0.5f) n++;
                 if (n > bn) { bn = n; bi = i; }
+                if (bn == nd) break;   /* all objects agree: no later candidate can beat it */
             }
             if (bn >= 6 && bn * 3 >= nd) {
                 double s[3] = {0, 0, 0}; size_t n = 0;

@@ -28,20 +28,24 @@
   #define MIC_ALIGN64
 #endif
 
-static MIC_ALIGN64 int s_initialized = 0;
+/* Init flag and cached opt-in trace flag share one cache line. */
+typedef struct {
+    int initialized;
+    int trace;           /* -1 = unresolved; PS3_VERBOSE truthy enables logs */
+    u8 _pad_cacheline[56];   /* 8 -> 64 bytes */
+} MicState;
+static MIC_ALIGN64 MicState s_state;
 
-/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
-static MIC_ALIGN64 int s_mic_trace = -1;
 static PPU_MEM_NOINLINE int mic_trace_resolve(void)
 {
     const char* e = getenv("PS3_VERBOSE");
     const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
-    MIC_STORE_RLX32(&s_mic_trace, v);
+    MIC_STORE_RLX32(&s_state.trace, v);
     return v;
 }
 static inline int mic_trace_on(void)
 {
-    const int v = MIC_LOAD_RLX32(&s_mic_trace);
+    const int v = MIC_LOAD_RLX32(&s_state.trace);
     if (PPU_MEM_UNLIKELY(v < 0)) return mic_trace_resolve();
     return v;
 }
@@ -66,9 +70,9 @@ s32 cellMicInit(void)
 {
     if (PPU_MEM_UNLIKELY(mic_trace_on()))
         mic_trace_init();
-    if (PPU_MEM_UNLIKELY(MIC_LOAD_RLX32(&s_initialized)))
+    if (PPU_MEM_UNLIKELY(MIC_LOAD_RLX32(&s_state.initialized)))
         return (s32)CELL_MIC_ERROR_ALREADY_INITIALIZED;
-    MIC_STORE_RLX32(&s_initialized, 1);
+    MIC_STORE_RLX32(&s_state.initialized, 1);
     return CELL_OK;
 }
 
@@ -76,7 +80,7 @@ s32 cellMicEnd(void)
 {
     if (PPU_MEM_UNLIKELY(mic_trace_on()))
         mic_trace_end();
-    MIC_STORE_RLX32(&s_initialized, 0);
+    MIC_STORE_RLX32(&s_state.initialized, 0);
     return CELL_OK;
 }
 
@@ -143,7 +147,7 @@ s32 cellMicGetType(s32 devNum, s32* type)
 s32 cellMicSetNotifyCallback(CellMicCallback callback, void* arg)
 {
     (void)callback; (void)arg;
-    if (PPU_MEM_UNLIKELY(!MIC_LOAD_RLX32(&s_initialized)))
+    if (PPU_MEM_UNLIKELY(!MIC_LOAD_RLX32(&s_state.initialized)))
         return (s32)CELL_MIC_ERROR_NOT_INITIALIZED;
     return CELL_OK;
 }

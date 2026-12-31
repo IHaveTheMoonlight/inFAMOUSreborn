@@ -16,7 +16,7 @@ priv const CORE_SS_HEX_UPPER_DIGITS: [u8; 16] = [
 ]
 
 // Find the first occurrence of `needle` in `data[0..len]`.
-// Scans 32 bytes per unrolled portable `u8x16` pair using `boolx16.bitmask()`
+// Scans 64 bytes per unrolled portable `u8x16` quad using `boolx16.bitmask()`
 // and `trailing_zeros`, then finishes with a scalar tail.
 // Returns the byte index (0..len), -2 if not found, or -1 if len is OOB.
 @budget(max_heap_allocs: 0)
@@ -32,7 +32,7 @@ pub fn native_core_find_byte_simd(data: [u8], len: u32, needle: u8) -> i32 {
 
     let needle_v = std.simd.u8x16.splat(needle)
     let i: u64 = 0u64
-    while i + 32u64 <= n {
+    while i + 64u64 <= n {
         let v0 = std.simd.u8x16.load(data, i)
         let m0 = std.simd.boolx16.bitmask(v0 == needle_v)
         if m0 != 0u32 {
@@ -43,7 +43,17 @@ pub fn native_core_find_byte_simd(data: [u8], len: u32, needle: u8) -> i32 {
         if m1 != 0u32 {
             return (i + 16u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32()
         }
-        i += 32u64
+        let v2 = std.simd.u8x16.load(data, i + 32u64)
+        let m2 = std.simd.boolx16.bitmask(v2 == needle_v)
+        if m2 != 0u32 {
+            return (i + 32u64 + std.u32.trailing_zeros(m2).to_u64()).to_i32()
+        }
+        let v3 = std.simd.u8x16.load(data, i + 48u64)
+        let m3 = std.simd.boolx16.bitmask(v3 == needle_v)
+        if m3 != 0u32 {
+            return (i + 48u64 + std.u32.trailing_zeros(m3).to_u64()).to_i32()
+        }
+        i += 64u64
     }
     while i + 16u64 <= n {
         let v = std.simd.u8x16.load(data, i)
@@ -75,6 +85,17 @@ pub fn native_core_ascii_to_lower_simd(src: [u8], mut dst: [u8], len: u32) -> i3
     }
 
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x16.load(src, i)
+        let v1 = std.simd.u8x16.load(src, i + 16u64)
+        let v2 = std.simd.u8x16.load(src, i + 32u64)
+        let v3 = std.simd.u8x16.load(src, i + 48u64)
+        std.simd.u8x16.store(std.simd.u8x16.to_ascii_lower(v0), mut dst, i)
+        std.simd.u8x16.store(std.simd.u8x16.to_ascii_lower(v1), mut dst, i + 16u64)
+        std.simd.u8x16.store(std.simd.u8x16.to_ascii_lower(v2), mut dst, i + 32u64)
+        std.simd.u8x16.store(std.simd.u8x16.to_ascii_lower(v3), mut dst, i + 48u64)
+        i += 64u64
+    }
     while i + 16u64 <= n {
         let v = std.simd.u8x16.load(src, i)
         let lower = std.simd.u8x16.to_ascii_lower(v)

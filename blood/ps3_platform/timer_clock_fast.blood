@@ -131,6 +131,37 @@ pub fn native_plat_frametime_stats_f32(
     let min_v: f32 = samples_ms[0]
     let max_v: f32 = min_v
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let s0 = samples_ms[i]
+        let s1 = samples_ms[i + 1u64]
+        let s2 = samples_ms[i + 2u64]
+        let s3 = samples_ms[i + 3u64]
+        if !std.f32.is_finite(s0) || s0 < 0.0f32 {
+            return -1i32
+        }
+        if !std.f32.is_finite(s1) || s1 < 0.0f32 {
+            return -1i32
+        }
+        if !std.f32.is_finite(s2) || s2 < 0.0f32 {
+            return -1i32
+        }
+        if !std.f32.is_finite(s3) || s3 < 0.0f32 {
+            return -1i32
+        }
+        if s0 < min_v { min_v = s0 }
+        if s0 > max_v { max_v = s0 }
+        if s1 < min_v { min_v = s1 }
+        if s1 > max_v { max_v = s1 }
+        if s2 < min_v { min_v = s2 }
+        if s2 > max_v { max_v = s2 }
+        if s3 < min_v { min_v = s3 }
+        if s3 > max_v { max_v = s3 }
+        sum = sum + s0
+        sum = sum + s1
+        sum = sum + s2
+        sum = sum + s3
+        i += 4u64
+    }
     while i < n {
         let s = samples_ms[i]
         if !std.f32.is_finite(s) || s < 0.0f32 {

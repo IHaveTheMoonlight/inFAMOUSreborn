@@ -46,6 +46,17 @@ pub fn native_plat_log_hist_record(mut buckets64: [u64], val: u64) -> i32 {
     b.to_i32()
 }
 
+@inline(always)
+priv fn plat_hist_bucket_upper(b: u64) -> u64 {
+    if b == 0u64 {
+        0u64
+    } else if b >= 63u64 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        (1u64 << b) - 1u64
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 2. Query a percentile from a 64-bucket logarithmic histogram.
 //
@@ -109,17 +120,33 @@ pub fn native_plat_log_hist_percentile(
 
     let cum: u64 = 0u64
     let b: u64 = 0u64
+    while b + 4u64 <= 64u64 {
+        cum = cum.wrapping_add(buckets64[b])
+        if cum >= target {
+            out_upper_val[0u64] = plat_hist_bucket_upper(b)
+            return b.to_i32()
+        }
+        cum = cum.wrapping_add(buckets64[b + 1u64])
+        if cum >= target {
+            out_upper_val[0u64] = plat_hist_bucket_upper(b + 1u64)
+            return (b + 1u64).to_i32()
+        }
+        cum = cum.wrapping_add(buckets64[b + 2u64])
+        if cum >= target {
+            out_upper_val[0u64] = plat_hist_bucket_upper(b + 2u64)
+            return (b + 2u64).to_i32()
+        }
+        cum = cum.wrapping_add(buckets64[b + 3u64])
+        if cum >= target {
+            out_upper_val[0u64] = plat_hist_bucket_upper(b + 3u64)
+            return (b + 3u64).to_i32()
+        }
+        b += 4u64
+    }
     while b < 64u64 {
         cum = cum.wrapping_add(buckets64[b])
         if cum >= target {
-            let upper: u64 = if b == 0u64 {
-                0u64
-            } else if b >= 63u64 {
-                0xFFFFFFFFFFFFFFFFu64
-            } else {
-                (1u64 << b) - 1u64
-            }
-            out_upper_val[0u64] = upper
+            out_upper_val[0u64] = plat_hist_bucket_upper(b)
             return b.to_i32()
         }
         b += 1u64
@@ -227,6 +254,21 @@ pub fn native_plat_stutter_summary(
     let sum: u64 = 0u64
     let max_us: u32 = 0u32
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let f0 = frame_us[i]
+        let f1 = frame_us[i + 1u64]
+        let f2 = frame_us[i + 2u64]
+        let f3 = frame_us[i + 3u64]
+        sum = sum.wrapping_add(f0.to_u64())
+        sum = sum.wrapping_add(f1.to_u64())
+        sum = sum.wrapping_add(f2.to_u64())
+        sum = sum.wrapping_add(f3.to_u64())
+        if f0 > max_us { max_us = f0 }
+        if f1 > max_us { max_us = f1 }
+        if f2 > max_us { max_us = f2 }
+        if f3 > max_us { max_us = f3 }
+        i += 4u64
+    }
     while i < n {
         let f = frame_us[i]
         sum = sum.wrapping_add(f.to_u64())
@@ -248,6 +290,21 @@ pub fn native_plat_stutter_summary(
     let threshold = avg_u64 * stutter_mult_x10.to_u64()
     let stutters: u32 = 0u32
     let j: u64 = 0u64
+    while j + 4u64 <= n {
+        if frame_us[j].to_u64() * 10u64 > threshold {
+            stutters = stutters.wrapping_add(1u32)
+        }
+        if frame_us[j + 1u64].to_u64() * 10u64 > threshold {
+            stutters = stutters.wrapping_add(1u32)
+        }
+        if frame_us[j + 2u64].to_u64() * 10u64 > threshold {
+            stutters = stutters.wrapping_add(1u32)
+        }
+        if frame_us[j + 3u64].to_u64() * 10u64 > threshold {
+            stutters = stutters.wrapping_add(1u32)
+        }
+        j += 4u64
+    }
     while j < n {
         let scaled = frame_us[j].to_u64() * 10u64
         if scaled > threshold {

@@ -62,16 +62,32 @@ pub fn native_plat_frame_stats_us(
     }
 
     if n == 0u64 {
-        let z: u64 = 0u64
-        while z < PLAT_FRAME_STATS_WORDS.to_u64() {
-            out_stats[z] = 0u32
-            z += 1u64
-        }
+        out_stats[0u64] = 0u32
+        out_stats[1u64] = 0u32
+        out_stats[2u64] = 0u32
+        out_stats[3u64] = 0u32
+        out_stats[4u64] = 0u32
+        out_stats[5u64] = 0u32
         return 0i32
     }
 
     let sum: u64 = 0u64
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let v0 = samples_us[i]
+        let v1 = samples_us[i + 1u64]
+        let v2 = samples_us[i + 2u64]
+        let v3 = samples_us[i + 3u64]
+        scratch[i] = v0
+        scratch[i + 1u64] = v1
+        scratch[i + 2u64] = v2
+        scratch[i + 3u64] = v3
+        sum += v0.to_u64()
+        sum += v1.to_u64()
+        sum += v2.to_u64()
+        sum += v3.to_u64()
+        i += 4u64
+    }
     while i < n {
         let v = samples_us[i]
         scratch[i] = v
@@ -90,6 +106,13 @@ pub fn native_plat_frame_stats_us(
     let low_count = (n + 99u64) / 100u64
     let low_sum: u64 = 0u64
     let low_idx = n - low_count
+    while low_idx + 4u64 <= n {
+        low_sum += scratch[low_idx].to_u64()
+        low_sum += scratch[low_idx + 1u64].to_u64()
+        low_sum += scratch[low_idx + 2u64].to_u64()
+        low_sum += scratch[low_idx + 3u64].to_u64()
+        low_idx += 4u64
+    }
     while low_idx < n {
         low_sum += scratch[low_idx].to_u64()
         low_idx += 1u64

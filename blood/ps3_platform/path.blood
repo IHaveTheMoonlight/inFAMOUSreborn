@@ -13,6 +13,7 @@ pub enum PathTarget {
     Wine
 }
 
+@inline(always)
 pub fn host_path_target() -> PathTarget {
     if std.os.target() is .Windows {
         .Windows
@@ -174,6 +175,7 @@ priv fn join_posix(root: str, rel_parts: [str]) -> str {
     (try b.to_str()).ok() ?? ""
 }
 
+@inline(always)
 priv fn has_win_drive_prefix(s: str) -> bool {
     let b: [u8] = s
     b.len() >= 2u64 && is_ascii_alpha(b[0]) && b[1] == 58u8

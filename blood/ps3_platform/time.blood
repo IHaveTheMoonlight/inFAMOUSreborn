@@ -264,8 +264,17 @@ pub fn HzSnapshot.zero() -> HzSnapshot {
 
 pub fn HzSnapshot.diff(curr: HzSnapshot, prev: HzSnapshot) -> HzSnapshot {
     let out: [i64; 32] = [0i64; 32]
-    for i in 0u64..HZ_COUNT {
+    let i: u64 = 0u64
+    while i + 4u64 <= HZ_COUNT {
         out[i] = curr.counters[i] - prev.counters[i]
+        out[i + 1u64] = curr.counters[i + 1u64] - prev.counters[i + 1u64]
+        out[i + 2u64] = curr.counters[i + 2u64] - prev.counters[i + 2u64]
+        out[i + 3u64] = curr.counters[i + 3u64] - prev.counters[i + 3u64]
+        i += 4u64
+    }
+    while i < HZ_COUNT {
+        out[i] = curr.counters[i] - prev.counters[i]
+        i += 1u64
     }
     // Preserve max gap snapshot directly rather than subtracting two maxima.
     out[HZ_GFLIP_MAX_TSC] = curr.counters[HZ_GFLIP_MAX_TSC]
@@ -471,10 +480,25 @@ pub fn HzStats.guest_flip(h: HzStats, now_ticks: u64) {
 }
 
 pub fn HzStats.snapshot(h: HzStats, captured_ns: u64) -> HzSnapshot {
-    let out: [i64; 32] = [0i64; 32]
-    for i in 0u64..HZ_COUNT {
-        out[i] = h.load(i)
-    }
+    // Load every counter directly to avoid a 32-way dispatch per slot.
+    let out: [i64; 32] = [
+        h.c0.load(.Relaxed).to_i64(), h.c1.load(.Relaxed).to_i64(),
+        h.c2.load(.Relaxed).to_i64(), h.c3.load(.Relaxed).to_i64(),
+        h.c4.load(.Relaxed).to_i64(), h.c5.load(.Relaxed).to_i64(),
+        h.c6.load(.Relaxed).to_i64(), h.c7.load(.Relaxed).to_i64(),
+        h.c8.load(.Relaxed).to_i64(), h.c9.load(.Relaxed).to_i64(),
+        h.c10.load(.Relaxed).to_i64(), h.c11.load(.Relaxed).to_i64(),
+        h.c12.load(.Relaxed).to_i64(), h.c13.load(.Relaxed).to_i64(),
+        h.c14.load(.Relaxed).to_i64(), h.c15.load(.Relaxed).to_i64(),
+        h.c16.load(.Relaxed).to_i64(), h.c17.load(.Relaxed).to_i64(),
+        h.c18.load(.Relaxed).to_i64(), h.c19.load(.Relaxed).to_i64(),
+        h.c20.load(.Relaxed).to_i64(), h.c21.load(.Relaxed).to_i64(),
+        h.c22.load(.Relaxed).to_i64(), h.c23.load(.Relaxed).to_i64(),
+        h.c24.load(.Relaxed).to_i64(), h.c25.load(.Relaxed).to_i64(),
+        h.c26.load(.Relaxed).to_i64(), h.c27.load(.Relaxed).to_i64(),
+        h.c28.load(.Relaxed).to_i64(), h.c29.load(.Relaxed).to_i64(),
+        h.c30.load(.Relaxed).to_i64(), h.c31.load(.Relaxed).to_i64(),
+    ]
     HzSnapshot {
         counters: out,
         ticks_per_sec: h.ticks_per_sec,
@@ -697,11 +721,21 @@ pub fn FrameTimeTracker.p99_9_ns(t: FrameTimeTracker) -> u64 {
 
 @budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.spike_count(t: FrameTimeTracker, threshold_ns: u64) -> u64 {
+    let n = t.sample_count
+    let s = t.samples.view_of()
+    let threshold_v = std.simd.u64x4.splat(threshold_ns)
     let c: u64 = 0u64
-    for i in 0u64..t.sample_count {
-        if t.samples[i] > threshold_ns {
-            c = c + 1u64
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let v = std.simd.u64x4.load_slice(s, i)
+        c += std.u32.popcount(std.simd.boolx4.bitmask(v > threshold_v)).to_u64()
+        i += 4u64
+    }
+    while i < n {
+        if s[i] > threshold_ns {
+            c += 1u64
         }
+        i += 1u64
     }
     c
 }

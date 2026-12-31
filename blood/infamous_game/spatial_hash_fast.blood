@@ -186,11 +186,25 @@ pub fn native_game_spatial_grid_build(
     // Validate every coordinate before mutating heads so error paths are
     // side-effect free. The scaled-coordinate range check also rejects NaN
     // and infinities (all comparisons are false for NaN).
+    let inv_v8 = std.simd.f32x8.splat(inv_cell_size)
+    let neg_lim_v8 = std.simd.f32x8.splat(-2147483648.0f32)
+    let pos_lim_v8 = std.simd.f32x8.splat(2147483648.0f32)
+    let total = n * 3u64
+    let i: u64 = 0u64
+    while i + 8u64 <= total {
+        let sv = std.simd.f32x8.mul(
+            std.simd.f32x8.load_slice(pos_xyz, i),
+            inv_v8,
+        )
+        let ok = (sv >= neg_lim_v8) & (sv < pos_lim_v8)
+        if std.simd.boolx8.bitmask(ok) != 0xFFu32 {
+            return -1i32
+        }
+        i += 8u64
+    }
     let inv_v = std.simd.f32x4.splat(inv_cell_size)
     let neg_lim_v = std.simd.f32x4.splat(-2147483648.0f32)
     let pos_lim_v = std.simd.f32x4.splat(2147483648.0f32)
-    let total = n * 3u64
-    let i: u64 = 0u64
     while i + 4u64 <= total {
         let sv = std.simd.f32x4.mul(
             std.simd.f32x4.load_slice(pos_xyz, i),
@@ -210,8 +224,13 @@ pub fn native_game_spatial_grid_build(
     }
 
     let table_size = table_mask.to_u64() + 1u64
-    let neg1_v = std.simd.i32x4.splat(-1i32)
+    let neg1_v8 = std.simd.i32x8.splat(-1i32)
     let b: u64 = 0u64
+    while b + 8u64 <= table_size {
+        std.simd.i32x8.store_slice(neg1_v8, mut heads, b)
+        b += 8u64
+    }
+    let neg1_v = std.simd.i32x4.splat(-1i32)
     while b + 4u64 <= table_size {
         std.simd.i32x4.store_slice(neg1_v, mut heads, b)
         b += 4u64

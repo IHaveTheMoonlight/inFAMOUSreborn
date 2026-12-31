@@ -75,13 +75,105 @@ pub fn native_game_verlet_step_f32x4(
     let ay = gy * dt2
     let az = gz * dt2
 
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let damping8 = std.simd.f32x8.splat(damping)
+    let ax8 = std.simd.f32x8.splat(ax)
+    let ay8 = std.simd.f32x8.splat(ay)
+    let az8 = std.simd.f32x8.splat(az)
+
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let im = std.simd.f32x8.load_slice(inv_mass, i)
+        let active = im > zero8
+        let active_bits = std.simd.boolx8.bitmask(active)
+        if active_bits != 0u32 {
+            let px = std.simd.f32x8.load_slice(pos_x, i)
+            let py = std.simd.f32x8.load_slice(pos_y, i)
+            let pz = std.simd.f32x8.load_slice(pos_z, i)
+            let prx = std.simd.f32x8.load_slice(prev_x, i)
+            let pry = std.simd.f32x8.load_slice(prev_y, i)
+            let prz = std.simd.f32x8.load_slice(prev_z, i)
+
+            let next_x = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    px,
+                    std.simd.f32x8.mul(
+                        std.simd.f32x8.sub(px, prx),
+                        damping8,
+                    ),
+                ),
+                ax8,
+            )
+            let next_y = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    py,
+                    std.simd.f32x8.mul(
+                        std.simd.f32x8.sub(py, pry),
+                        damping8,
+                    ),
+                ),
+                ay8,
+            )
+            let next_z = std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    pz,
+                    std.simd.f32x8.mul(
+                        std.simd.f32x8.sub(pz, prz),
+                        damping8,
+                    ),
+                ),
+                az8,
+            )
+
+            if active_bits == 0xFFu32 {
+                std.simd.f32x8.store_slice(next_x, mut pos_x, i)
+                std.simd.f32x8.store_slice(next_y, mut pos_y, i)
+                std.simd.f32x8.store_slice(next_z, mut pos_z, i)
+                std.simd.f32x8.store_slice(px, mut prev_x, i)
+                std.simd.f32x8.store_slice(py, mut prev_y, i)
+                std.simd.f32x8.store_slice(pz, mut prev_z, i)
+            } else {
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.select(active, next_x, px),
+                    mut pos_x,
+                    i,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.select(active, next_y, py),
+                    mut pos_y,
+                    i,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.select(active, next_z, pz),
+                    mut pos_z,
+                    i,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.select(active, px, prx),
+                    mut prev_x,
+                    i,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.select(active, py, pry),
+                    mut prev_y,
+                    i,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.select(active, pz, prz),
+                    mut prev_z,
+                    i,
+                )
+            }
+        }
+        i += 8u64
+    }
+
     let zero = std.simd.f32x4.splat(0.0f32)
     let damping_v = std.simd.f32x4.splat(damping)
     let ax_v = std.simd.f32x4.splat(ax)
     let ay_v = std.simd.f32x4.splat(ay)
     let az_v = std.simd.f32x4.splat(az)
 
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let im = std.simd.f32x4.load_slice(inv_mass, i)
         let active = im > zero
@@ -227,8 +319,18 @@ pub fn native_game_solve_distance_constraints(
         return -1i32
     }
 
-    let np_u32_v = std.simd.u32x4.splat(np.to_u32())
+    let np_u32_8 = std.simd.u32x8.splat(np.to_u32())
     let vi: u64 = 0u64
+    while vi + 8u64 <= ne {
+        let av = std.simd.u32x8.load_slice(edge_a, vi)
+        let bv = std.simd.u32x8.load_slice(edge_b, vi)
+        let ok = (av < np_u32_8) & (bv < np_u32_8)
+        if std.simd.boolx8.bitmask(ok) != 0xFFu32 {
+            return -1i32
+        }
+        vi += 8u64
+    }
+    let np_u32_v = std.simd.u32x4.splat(np.to_u32())
     while vi + 4u64 <= ne {
         let av = std.simd.u32x4.load_slice(edge_a, vi)
         let bv = std.simd.u32x4.load_slice(edge_b, vi)
@@ -339,13 +441,101 @@ pub fn native_game_collide_spheres_batch(
         let cz = spheres[base + 2u64]
         let radius = spheres[base + 3u64]
         if radius > 0.0f32 {
+            let cx_v8 = std.simd.f32x8.splat(cx)
+            let cy_v8 = std.simd.f32x8.splat(cy)
+            let cz_v8 = std.simd.f32x8.splat(cz)
+            let r_v8 = std.simd.f32x8.splat(radius)
+            let r2_v8 = std.simd.f32x8.splat(radius * radius)
+            let zero8 = std.simd.f32x8.splat(0.0f32)
+            let one8 = std.simd.f32x8.splat(1.0f32)
+
+            let i: u64 = 0u64
+            while i + 8u64 <= n {
+                let px = std.simd.f32x8.load_slice(pos_x, i)
+                let py = std.simd.f32x8.load_slice(pos_y, i)
+                let pz = std.simd.f32x8.load_slice(pos_z, i)
+                let im = std.simd.f32x8.load_slice(inv_mass, i)
+
+                let dx = std.simd.f32x8.sub(px, cx_v8)
+                let dy = std.simd.f32x8.sub(py, cy_v8)
+                let dz = std.simd.f32x8.sub(pz, cz_v8)
+                let dist_sq = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(dx, dx),
+                        std.simd.f32x8.mul(dy, dy),
+                    ),
+                    std.simd.f32x8.mul(dz, dz),
+                )
+                let active = (im > zero8) & (dist_sq < r2_v8)
+                let active_bits = std.simd.boolx8.bitmask(active)
+                if active_bits != 0u32 {
+                    let dist = std.simd.f32x8.sqrt(dist_sq)
+                    let has_dist = dist > zero8
+                    let safe_dist = std.simd.f32x8.select(
+                        has_dist,
+                        dist,
+                        one8,
+                    )
+                    let ux = std.simd.f32x8.select(
+                        has_dist,
+                        std.simd.f32x8.div(dx, safe_dist),
+                        zero8,
+                    )
+                    let uy = std.simd.f32x8.select(
+                        has_dist,
+                        std.simd.f32x8.div(dy, safe_dist),
+                        one8,
+                    )
+                    let uz = std.simd.f32x8.select(
+                        has_dist,
+                        std.simd.f32x8.div(dz, safe_dist),
+                        zero8,
+                    )
+
+                    let nx = std.simd.f32x8.add(
+                        cx_v8,
+                        std.simd.f32x8.mul(ux, r_v8),
+                    )
+                    let ny = std.simd.f32x8.add(
+                        cy_v8,
+                        std.simd.f32x8.mul(uy, r_v8),
+                    )
+                    let nz = std.simd.f32x8.add(
+                        cz_v8,
+                        std.simd.f32x8.mul(uz, r_v8),
+                    )
+                    if active_bits == 0xFFu32 {
+                        std.simd.f32x8.store_slice(nx, mut pos_x, i)
+                        std.simd.f32x8.store_slice(ny, mut pos_y, i)
+                        std.simd.f32x8.store_slice(nz, mut pos_z, i)
+                    } else {
+                        std.simd.f32x8.store_slice(
+                            std.simd.f32x8.select(active, nx, px),
+                            mut pos_x,
+                            i,
+                        )
+                        std.simd.f32x8.store_slice(
+                            std.simd.f32x8.select(active, ny, py),
+                            mut pos_y,
+                            i,
+                        )
+                        std.simd.f32x8.store_slice(
+                            std.simd.f32x8.select(active, nz, pz),
+                            mut pos_z,
+                            i,
+                        )
+                    }
+                    hits += std.u32.popcount(active_bits)
+                }
+                i += 8u64
+            }
+
             let cx_v = std.simd.f32x4.splat(cx)
             let cy_v = std.simd.f32x4.splat(cy)
             let cz_v = std.simd.f32x4.splat(cz)
             let r_v = std.simd.f32x4.splat(radius)
             let r2_v = std.simd.f32x4.splat(radius * radius)
 
-            let i: u64 = 0u64
             while i + 4u64 <= n {
                 let px = std.simd.f32x4.load_slice(pos_x, i)
                 let py = std.simd.f32x4.load_slice(pos_y, i)
@@ -501,6 +691,129 @@ pub fn native_game_collide_capsules_batch(
             let ab_ok = ab_len_sq > 1.0e-12f32
             let denom = if ab_ok { ab_len_sq } else { 1.0f32 }
 
+            let ax_v8 = std.simd.f32x8.splat(ax)
+            let ay_v8 = std.simd.f32x8.splat(ay)
+            let az_v8 = std.simd.f32x8.splat(az)
+            let abx_v8 = std.simd.f32x8.splat(if ab_ok { abx } else { 0.0f32 })
+            let aby_v8 = std.simd.f32x8.splat(if ab_ok { aby } else { 0.0f32 })
+            let abz_v8 = std.simd.f32x8.splat(if ab_ok { abz } else { 0.0f32 })
+            let denom_v8 = std.simd.f32x8.splat(denom)
+            let r_v8 = std.simd.f32x8.splat(radius)
+            let r2_v8 = std.simd.f32x8.splat(radius * radius)
+            let zero8 = std.simd.f32x8.splat(0.0f32)
+            let one8 = std.simd.f32x8.splat(1.0f32)
+
+            let i: u64 = 0u64
+            while i + 8u64 <= n {
+                let px = std.simd.f32x8.load_slice(pos_x, i)
+                let py = std.simd.f32x8.load_slice(pos_y, i)
+                let pz = std.simd.f32x8.load_slice(pos_z, i)
+                let im = std.simd.f32x8.load_slice(inv_mass, i)
+
+                let rx = std.simd.f32x8.sub(px, ax_v8)
+                let ry = std.simd.f32x8.sub(py, ay_v8)
+                let rz = std.simd.f32x8.sub(pz, az_v8)
+                let proj = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(rx, abx_v8),
+                        std.simd.f32x8.mul(ry, aby_v8),
+                    ),
+                    std.simd.f32x8.mul(rz, abz_v8),
+                )
+                let tv = std.simd.f32x8.max(
+                    zero8,
+                    std.simd.f32x8.min(
+                        one8,
+                        std.simd.f32x8.div(proj, denom_v8),
+                    ),
+                )
+                let qx = std.simd.f32x8.add(
+                    ax_v8,
+                    std.simd.f32x8.mul(tv, abx_v8),
+                )
+                let qy = std.simd.f32x8.add(
+                    ay_v8,
+                    std.simd.f32x8.mul(tv, aby_v8),
+                )
+                let qz = std.simd.f32x8.add(
+                    az_v8,
+                    std.simd.f32x8.mul(tv, abz_v8),
+                )
+
+                let dx = std.simd.f32x8.sub(px, qx)
+                let dy = std.simd.f32x8.sub(py, qy)
+                let dz = std.simd.f32x8.sub(pz, qz)
+                let dist_sq = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(dx, dx),
+                        std.simd.f32x8.mul(dy, dy),
+                    ),
+                    std.simd.f32x8.mul(dz, dz),
+                )
+                let active = (im > zero8) & (dist_sq < r2_v8)
+                let active_bits = std.simd.boolx8.bitmask(active)
+                if active_bits != 0u32 {
+                    let dist = std.simd.f32x8.sqrt(dist_sq)
+                    let has_dist = dist > zero8
+                    let safe_dist = std.simd.f32x8.select(
+                        has_dist,
+                        dist,
+                        one8,
+                    )
+                    let ux = std.simd.f32x8.select(
+                        has_dist,
+                        std.simd.f32x8.div(dx, safe_dist),
+                        zero8,
+                    )
+                    let uy = std.simd.f32x8.select(
+                        has_dist,
+                        std.simd.f32x8.div(dy, safe_dist),
+                        one8,
+                    )
+                    let uz = std.simd.f32x8.select(
+                        has_dist,
+                        std.simd.f32x8.div(dz, safe_dist),
+                        zero8,
+                    )
+
+                    let nx = std.simd.f32x8.add(
+                        qx,
+                        std.simd.f32x8.mul(ux, r_v8),
+                    )
+                    let ny = std.simd.f32x8.add(
+                        qy,
+                        std.simd.f32x8.mul(uy, r_v8),
+                    )
+                    let nz = std.simd.f32x8.add(
+                        qz,
+                        std.simd.f32x8.mul(uz, r_v8),
+                    )
+                    if active_bits == 0xFFu32 {
+                        std.simd.f32x8.store_slice(nx, mut pos_x, i)
+                        std.simd.f32x8.store_slice(ny, mut pos_y, i)
+                        std.simd.f32x8.store_slice(nz, mut pos_z, i)
+                    } else {
+                        std.simd.f32x8.store_slice(
+                            std.simd.f32x8.select(active, nx, px),
+                            mut pos_x,
+                            i,
+                        )
+                        std.simd.f32x8.store_slice(
+                            std.simd.f32x8.select(active, ny, py),
+                            mut pos_y,
+                            i,
+                        )
+                        std.simd.f32x8.store_slice(
+                            std.simd.f32x8.select(active, nz, pz),
+                            mut pos_z,
+                            i,
+                        )
+                    }
+                    hits += std.u32.popcount(active_bits)
+                }
+                i += 8u64
+            }
+
             let ax_v = std.simd.f32x4.splat(ax)
             let ay_v = std.simd.f32x4.splat(ay)
             let az_v = std.simd.f32x4.splat(az)
@@ -511,7 +824,6 @@ pub fn native_game_collide_capsules_batch(
             let r_v = std.simd.f32x4.splat(radius)
             let r2_v = std.simd.f32x4.splat(radius * radius)
 
-            let i: u64 = 0u64
             while i + 4u64 <= n {
                 let px = std.simd.f32x4.load_slice(pos_x, i)
                 let py = std.simd.f32x4.load_slice(pos_y, i)

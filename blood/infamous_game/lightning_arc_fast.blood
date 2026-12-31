@@ -49,8 +49,17 @@ priv fn arc_fast_splitmix64_next(state: u64) -> (u64, u64) {
 @inline(always)
 @overflow(wrap)
 priv fn arc_fast_all_finite(s: [f32], n: u64) -> bool {
-    let inf_v = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
+    let inf_v8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F800000u32))
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(s, i)
+        let fin = std.simd.f32x8.abs(v) < inf_v8
+        if std.simd.boolx8.bitmask(fin) != 0xFFu32 {
+            return false
+        }
+        i += 8u64
+    }
+    let inf_v = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
     while i + 4u64 <= n {
         let v = std.simd.f32x4.load_slice(s, i)
         let fin = std.simd.f32x4.abs(v) < inf_v
@@ -164,6 +173,29 @@ priv fn arc_fast_ribbon_side(
         return (fx * finv, fy * finv, fz * finv)
     }
     (1.0f32, 0.0f32, 0.0f32)
+}
+
+// Load eight contiguous 3-float records as three lane vectors.
+@inline(always)
+@overflow(wrap)
+priv fn arc_fast_load8_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let v0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base))
+    let v1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 8u64))
+    let v2 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 16u64))
+    (
+        std.simd.f32x8.from_array([
+            v0[0], v0[3], v0[6], v1[1], v1[4], v1[7], v2[2], v2[5],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[1], v0[4], v0[7], v1[2], v1[5], v2[0], v2[3], v2[6],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[2], v0[5], v1[0], v1[3], v1[6], v2[1], v2[4], v2[7],
+        ]),
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -373,27 +405,186 @@ pub fn native_game_ribbon_trail_mesh_f32(
     }
 
     let inv_denom = 1.0f32 / (pt_count - 1u32).to_f32()
-    let prev_x = pts3[0u64]
-    let prev_y = pts3[1u64]
-    let prev_z = pts3[2u64]
-    let cur_x = pts3[0u64]
-    let cur_y = pts3[1u64]
-    let cur_z = pts3[2u64]
-    let next_x = pts3[3u64]
-    let next_y = pts3[4u64]
-    let next_z = pts3[5u64]
+    let eye_x8 = std.simd.f32x8.splat(eye_x)
+    let eye_y8 = std.simd.f32x8.splat(eye_y)
+    let eye_z8 = std.simd.f32x8.splat(eye_z)
+    let inf8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F800000u32))
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let eps8 = std.simd.f32x8.splat(1.0e-6f32)
+    let half8 = std.simd.f32x8.splat(0.5f32)
+    let inv_denom8 = std.simd.f32x8.splat(inv_denom)
 
     let p: u64 = 0u64
     while p < n {
+        // Fast path: eight interior points share one central-difference
+        // calculation and store ten interleaved vectors of vertices.
+        if p >= 1u64 && p + 8u64 < n {
+            let (prev_x8, prev_y8, prev_z8) = arc_fast_load8_aos3(
+                pts3,
+                (p - 1u64) * 3u64,
+            )
+            let (cur_x8, cur_y8, cur_z8) = arc_fast_load8_aos3(
+                pts3,
+                p * 3u64,
+            )
+            let (next_x8, next_y8, next_z8) = arc_fast_load8_aos3(
+                pts3,
+                (p + 1u64) * 3u64,
+            )
+            let tx8 = std.simd.f32x8.sub(next_x8, prev_x8)
+            let ty8 = std.simd.f32x8.sub(next_y8, prev_y8)
+            let tz8 = std.simd.f32x8.sub(next_z8, prev_z8)
+            let vx8 = std.simd.f32x8.sub(eye_x8, cur_x8)
+            let vy8 = std.simd.f32x8.sub(eye_y8, cur_y8)
+            let vz8 = std.simd.f32x8.sub(eye_z8, cur_z8)
+
+            let cx8 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(ty8, vz8),
+                std.simd.f32x8.mul(tz8, vy8),
+            )
+            let cy8 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(tz8, vx8),
+                std.simd.f32x8.mul(tx8, vz8),
+            )
+            let cz8 = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(tx8, vy8),
+                std.simd.f32x8.mul(ty8, vx8),
+            )
+            let clen8 = std.simd.f32x8.sqrt(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(cx8, cx8),
+                        std.simd.f32x8.mul(cy8, cy8),
+                    ),
+                    std.simd.f32x8.mul(cz8, cz8),
+                ),
+            )
+            let side_ok = (std.simd.f32x8.abs(clen8) < inf8)
+                & (clen8 > eps8)
+            if std.simd.boolx8.all(side_ok) {
+                let cinv8 = std.simd.f32x8.div(one8, clen8)
+                let side_x8 = std.simd.f32x8.mul(cx8, cinv8)
+                let side_y8 = std.simd.f32x8.mul(cy8, cinv8)
+                let side_z8 = std.simd.f32x8.mul(cz8, cinv8)
+                let half_w8 = std.simd.f32x8.mul(
+                    std.simd.f32x8.load_slice(widths, p),
+                    half8,
+                )
+                let u8 = std.simd.f32x8.mul(
+                    std.simd.f32x8.from_array([
+                        p.to_f32(),
+                        (p + 1u64).to_f32(),
+                        (p + 2u64).to_f32(),
+                        (p + 3u64).to_f32(),
+                        (p + 4u64).to_f32(),
+                        (p + 5u64).to_f32(),
+                        (p + 6u64).to_f32(),
+                        (p + 7u64).to_f32(),
+                    ]),
+                    inv_denom8,
+                )
+                let off_x8 = std.simd.f32x8.mul(side_x8, half_w8)
+                let off_y8 = std.simd.f32x8.mul(side_y8, half_w8)
+                let off_z8 = std.simd.f32x8.mul(side_z8, half_w8)
+                let lx = std.simd.f32x8.to_array(
+                    std.simd.f32x8.sub(cur_x8, off_x8),
+                )
+                let ly = std.simd.f32x8.to_array(
+                    std.simd.f32x8.sub(cur_y8, off_y8),
+                )
+                let lz = std.simd.f32x8.to_array(
+                    std.simd.f32x8.sub(cur_z8, off_z8),
+                )
+                let rx = std.simd.f32x8.to_array(
+                    std.simd.f32x8.add(cur_x8, off_x8),
+                )
+                let ry = std.simd.f32x8.to_array(
+                    std.simd.f32x8.add(cur_y8, off_y8),
+                )
+                let rz = std.simd.f32x8.to_array(
+                    std.simd.f32x8.add(cur_z8, off_z8),
+                )
+                let ua = std.simd.f32x8.to_array(u8)
+                let base = p * 10u64
+                let g: u64 = 0u64
+                while g < 8u64 {
+                    let k0 = g
+                    let k1 = g + 1u64
+                    let k2 = g + 2u64
+                    let k3 = g + 3u64
+                    let o = base + g * 10u64
+                    std.simd.f32x8.store_slice(
+                        std.simd.f32x8.from_array([
+                            lx[k0], ly[k0], lz[k0], ua[k0], 0.0f32,
+                            rx[k0], ry[k0], rz[k0],
+                        ]),
+                        mut out_verts5,
+                        o,
+                    )
+                    std.simd.f32x8.store_slice(
+                        std.simd.f32x8.from_array([
+                            ua[k0], 1.0f32, lx[k1], ly[k1],
+                            lz[k1], ua[k1], 0.0f32, rx[k1],
+                        ]),
+                        mut out_verts5,
+                        o + 8u64,
+                    )
+                    std.simd.f32x8.store_slice(
+                        std.simd.f32x8.from_array([
+                            ry[k1], rz[k1], ua[k1], 1.0f32,
+                            lx[k2], ly[k2], lz[k2], ua[k2],
+                        ]),
+                        mut out_verts5,
+                        o + 16u64,
+                    )
+                    std.simd.f32x8.store_slice(
+                        std.simd.f32x8.from_array([
+                            0.0f32, rx[k2], ry[k2], rz[k2],
+                            ua[k2], 1.0f32, lx[k3], ly[k3],
+                        ]),
+                        mut out_verts5,
+                        o + 24u64,
+                    )
+                    std.simd.f32x8.store_slice(
+                        std.simd.f32x8.from_array([
+                            lz[k3], ua[k3], 0.0f32, rx[k3],
+                            ry[k3], rz[k3], ua[k3], 1.0f32,
+                        ]),
+                        mut out_verts5,
+                        o + 32u64,
+                    )
+                    g += 4u64
+                }
+                p += 8u64
+                continue
+            }
+        }
+
+        let cb = p * 3u64
+        let cur_x = pts3[cb]
+        let cur_y = pts3[cb + 1u64]
+        let cur_z = pts3[cb + 2u64]
         let (tx, ty, tz) = if p == 0u64 {
             // Forward difference.
-            (next_x - cur_x, next_y - cur_y, next_z - cur_z)
+            (
+                pts3[3u64] - cur_x,
+                pts3[4u64] - cur_y,
+                pts3[5u64] - cur_z,
+            )
         } else if p + 1u64 == n {
             // Backward difference.
-            (cur_x - prev_x, cur_y - prev_y, cur_z - prev_z)
+            (
+                cur_x - pts3[cb - 3u64],
+                cur_y - pts3[cb - 2u64],
+                cur_z - pts3[cb - 1u64],
+            )
         } else {
             // Central difference.
-            (next_x - prev_x, next_y - prev_y, next_z - prev_z)
+            (
+                pts3[cb + 3u64] - pts3[cb - 3u64],
+                pts3[cb + 4u64] - pts3[cb - 2u64],
+                pts3[cb + 5u64] - pts3[cb - 1u64],
+            )
         }
 
         let vx = eye_x - cur_x
@@ -417,19 +608,6 @@ pub fn native_game_ribbon_trail_mesh_f32(
         out_verts5[vb + 7u64] = cur_z + side_z * half_w
         out_verts5[vb + 8u64] = u
         out_verts5[vb + 9u64] = 1.0f32
-
-        prev_x = cur_x
-        prev_y = cur_y
-        prev_z = cur_z
-        cur_x = next_x
-        cur_y = next_y
-        cur_z = next_z
-        if p + 2u64 < n {
-            let nb = (p + 2u64) * 3u64
-            next_x = pts3[nb]
-            next_y = pts3[nb + 1u64]
-            next_z = pts3[nb + 2u64]
-        }
         p += 1u64
     }
 
@@ -487,6 +665,37 @@ pub fn native_game_prng_uniform_f32_batch(
     let inv24 = 1.0f32 / 16777216.0f32
     let gamma = 0x9E3779B97F4A7C15u64
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let s1 = st + gamma
+        let s2 = s1 + gamma
+        let s3 = s2 + gamma
+        let s4 = s3 + gamma
+        let s5 = s4 + gamma
+        let s6 = s5 + gamma
+        let s7 = s6 + gamma
+        let s8 = s7 + gamma
+        let w1 = arc_fast_mix_u64(s1)
+        let w2 = arc_fast_mix_u64(s2)
+        let w3 = arc_fast_mix_u64(s3)
+        let w4 = arc_fast_mix_u64(s4)
+        let w5 = arc_fast_mix_u64(s5)
+        let w6 = arc_fast_mix_u64(s6)
+        let w7 = arc_fast_mix_u64(s7)
+        let w8 = arc_fast_mix_u64(s8)
+        let out_v = std.simd.f32x8.from_array([
+            (w1 >> 40u64).to_f32() * inv24,
+            (w2 >> 40u64).to_f32() * inv24,
+            (w3 >> 40u64).to_f32() * inv24,
+            (w4 >> 40u64).to_f32() * inv24,
+            (w5 >> 40u64).to_f32() * inv24,
+            (w6 >> 40u64).to_f32() * inv24,
+            (w7 >> 40u64).to_f32() * inv24,
+            (w8 >> 40u64).to_f32() * inv24,
+        ])
+        std.simd.f32x8.store_slice(out_v, mut out_f32, i)
+        st = s8
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let s1 = st + gamma
         let s2 = s1 + gamma

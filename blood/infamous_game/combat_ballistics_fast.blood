@@ -70,6 +70,66 @@ priv fn blst_k_store4_aos3(
     )
 }
 
+// Load eight contiguous 3-float records and transpose them into three lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+priv fn blst_k_load8_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let v0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base))
+    let v1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 8u64))
+    let v2 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 16u64))
+    (
+        std.simd.f32x8.from_array([
+            v0[0], v0[3], v0[6], v1[1], v1[4], v1[7], v2[2], v2[5],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[1], v0[4], v0[7], v1[2], v1[5], v2[0], v2[3], v2[6],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[2], v0[5], v1[0], v1[3], v1[6], v2[1], v2[4], v2[7],
+        ]),
+    )
+}
+
+// Store eight lane vectors as eight contiguous 3-float records.
+@inline(always)
+@overflow(wrap)
+priv fn blst_k_store8_aos3(
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>,
+    mut out: [f32],
+    base: u64,
+) {
+    let ax = std.simd.f32x8.to_array(x)
+    let ay = std.simd.f32x8.to_array(y)
+    let az = std.simd.f32x8.to_array(z)
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ax[0], ay[0], az[0], ax[1], ay[1], az[1], ax[2], ay[2],
+        ]),
+        mut out,
+        base,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            az[2], ax[3], ay[3], az[3], ax[4], ay[4], az[4], ax[5],
+        ]),
+        mut out,
+        base + 8u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ay[5], az[5], ax[6], ay[6], az[6], ax[7], ay[7], az[7],
+        ]),
+        mut out,
+        base + 16u64,
+    )
+}
+
 // ----------------------------------------------------------------------------
 // 1. Radial shockwave impulse batch.
 //
@@ -137,8 +197,78 @@ pub fn native_game_blast_radial_impulse_batch(
     let bx_v = std.simd.f32x4.splat(bx)
     let by_v = std.simd.f32x4.splat(by)
     let bz_v = std.simd.f32x4.splat(bz)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let eps8 = std.simd.f32x8.splat(1.0e-5f32)
+    let radius8 = std.simd.f32x8.splat(radius)
+    let peak8 = std.simd.f32x8.splat(peak_impulse)
+    let lift8 = std.simd.f32x8.splat(up_lift)
+    let bx8 = std.simd.f32x8.splat(bx)
+    let by8 = std.simd.f32x8.splat(by)
+    let bz8 = std.simd.f32x8.splat(bz)
 
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let (px, py, pz) = blst_k_load8_aos3(ent_pos3, i * 3u64)
+        let dx = std.simd.f32x8.sub(px, bx8)
+        let dy = std.simd.f32x8.sub(py, by8)
+        let dz = std.simd.f32x8.sub(pz, bz8)
+        let dist = std.simd.f32x8.sqrt(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(dx, dx),
+                    std.simd.f32x8.mul(dy, dy),
+                ),
+                std.simd.f32x8.mul(dz, dz),
+            ),
+        )
+        let hit = dist < radius8
+        let f = std.simd.f32x8.sub(
+            one8,
+            std.simd.f32x8.div(dist, radius8),
+        )
+        let w = std.simd.f32x8.mul(f, f)
+        let far = dist > eps8
+        let safe_dist = std.simd.f32x8.select(far, dist, one8)
+        let inv = std.simd.f32x8.div(one8, safe_dist)
+        let ux = std.simd.f32x8.select(
+            far,
+            std.simd.f32x8.mul(dx, inv),
+            zero8,
+        )
+        let uy = std.simd.f32x8.select(
+            far,
+            std.simd.f32x8.mul(dy, inv),
+            one8,
+        )
+        let uz = std.simd.f32x8.select(
+            far,
+            std.simd.f32x8.mul(dz, inv),
+            zero8,
+        )
+        let mag = std.simd.f32x8.mul(peak8, w)
+        let ox = std.simd.f32x8.select(
+            hit,
+            std.simd.f32x8.mul(ux, mag),
+            zero8,
+        )
+        let oy = std.simd.f32x8.select(
+            hit,
+            std.simd.f32x8.mul(std.simd.f32x8.add(uy, lift8), mag),
+            zero8,
+        )
+        let oz = std.simd.f32x8.select(
+            hit,
+            std.simd.f32x8.mul(uz, mag),
+            zero8,
+        )
+        let ofall = std.simd.f32x8.select(hit, w, zero8)
+        blst_k_store8_aos3(ox, oy, oz, mut out_imp3, i * 3u64)
+        std.simd.f32x8.store_slice(ofall, mut out_falloff, i)
+        affected += std.u32.popcount(std.simd.boolx8.bitmask(hit))
+        i += 8u64
+    }
+
     while i + 4u64 <= n {
         let (px, py, pz) = blst_k_load4_aos3(ent_pos3, i * 3u64)
         let dx = std.simd.f32x4.sub(px, bx_v)
@@ -306,8 +436,72 @@ pub fn native_game_cone_best_target(
     let nfx_v = std.simd.f32x4.splat(nfx)
     let nfy_v = std.simd.f32x4.splat(nfy)
     let nfz_v = std.simd.f32x4.splat(nfz)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let eps8 = std.simd.f32x8.splat(1.0e-5f32)
+    let quarter8 = std.simd.f32x8.splat(0.25f32)
+    let max_dist8 = std.simd.f32x8.splat(max_dist)
+    let cos8 = std.simd.f32x8.splat(cos_half_angle)
+    let ox8 = std.simd.f32x8.splat(ox)
+    let oy8 = std.simd.f32x8.splat(oy)
+    let oz8 = std.simd.f32x8.splat(oz)
+    let nfx8 = std.simd.f32x8.splat(nfx)
+    let nfy8 = std.simd.f32x8.splat(nfy)
+    let nfz8 = std.simd.f32x8.splat(nfz)
 
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let (px, py, pz) = blst_k_load8_aos3(tgt_pos3, i * 3u64)
+        let dx = std.simd.f32x8.sub(px, ox8)
+        let dy = std.simd.f32x8.sub(py, oy8)
+        let dz = std.simd.f32x8.sub(pz, oz8)
+        let dist = std.simd.f32x8.sqrt(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(dx, dx),
+                    std.simd.f32x8.mul(dy, dy),
+                ),
+                std.simd.f32x8.mul(dz, dz),
+            ),
+        )
+        let qual = (dist > eps8) & (dist <= max_dist8)
+        let safe_dist = std.simd.f32x8.select(dist > eps8, dist, one8)
+        let inv = std.simd.f32x8.div(one8, safe_dist)
+        let cos_a = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.mul(dx, inv), nfx8),
+                std.simd.f32x8.mul(std.simd.f32x8.mul(dy, inv), nfy8),
+            ),
+            std.simd.f32x8.mul(std.simd.f32x8.mul(dz, inv), nfz8),
+        )
+        let valid = qual & (cos_a >= cos8)
+        let vbits = std.simd.boolx8.bitmask(valid)
+        if vbits != 0u32 {
+            let score = std.simd.f32x8.sub(
+                cos_a,
+                std.simd.f32x8.mul(
+                    quarter8,
+                    std.simd.f32x8.div(dist, max_dist8),
+                ),
+            )
+            let scores = std.simd.f32x8.to_array(score)
+            let dists = std.simd.f32x8.to_array(dist)
+            let k8: u64 = 0u64
+            while k8 < 8u64 {
+                if (vbits & (1u32 << k8.to_u32())) != 0u32 {
+                    let sc = scores[k8]
+                    if !found || sc > best_score {
+                        found = true
+                        best_idx = i + k8
+                        best_dist = dists[k8]
+                        best_score = sc
+                    }
+                }
+                k8 += 1u64
+            }
+        }
+        i += 8u64
+    }
+
     while i + 4u64 <= n {
         let (px, py, pz) = blst_k_load4_aos3(tgt_pos3, i * 3u64)
         let dx = std.simd.f32x4.sub(px, ox_v)
@@ -439,8 +633,40 @@ pub fn native_game_ballistic_arc_sample(
     }
 
     let half_g = 0.5f32 * g_y
+    let px8 = std.simd.f32x8.splat(px)
+    let py8 = std.simd.f32x8.splat(py)
+    let pz8 = std.simd.f32x8.splat(pz)
+    let vx8 = std.simd.f32x8.splat(vx)
+    let vy8 = std.simd.f32x8.splat(vy)
+    let vz8 = std.simd.f32x8.splat(vz)
+    let half_g8 = std.simd.f32x8.splat(half_g)
+    let dt8 = std.simd.f32x8.splat(dt_step)
     let s: u64 = 0u64
     let q: u64 = 0u64
+    while s + 8u64 <= steps {
+        let tv = std.simd.f32x8.mul(
+            std.simd.f32x8.from_array([
+                s.to_f32(),
+                (s + 1u64).to_f32(),
+                (s + 2u64).to_f32(),
+                (s + 3u64).to_f32(),
+                (s + 4u64).to_f32(),
+                (s + 5u64).to_f32(),
+                (s + 6u64).to_f32(),
+                (s + 7u64).to_f32(),
+            ]),
+            dt8,
+        )
+        let xv = std.simd.f32x8.add(px8, std.simd.f32x8.mul(vx8, tv))
+        let yv = std.simd.f32x8.add(
+            std.simd.f32x8.add(py8, std.simd.f32x8.mul(vy8, tv)),
+            std.simd.f32x8.mul(std.simd.f32x8.mul(half_g8, tv), tv),
+        )
+        let zv = std.simd.f32x8.add(pz8, std.simd.f32x8.mul(vz8, tv))
+        blst_k_store8_aos3(xv, yv, zv, mut out_pts3, q)
+        s += 8u64
+        q += 24u64
+    }
     while s < steps {
         let t = s.to_f32() * dt_step
         out_pts3[q] = px + vx * t

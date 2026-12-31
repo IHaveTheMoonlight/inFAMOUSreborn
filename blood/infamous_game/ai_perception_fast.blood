@@ -24,8 +24,17 @@ namespace infamous_game
 @inline(always)
 @overflow(wrap)
 priv fn aip_k_all_finite(s: [f32], n: u64) -> bool {
-    let inf_v = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
+    let inf_v8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F800000u32))
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(s, i)
+        let fin = std.simd.f32x8.abs(v) < inf_v8
+        if std.simd.boolx8.bitmask(fin) != 0xFFu32 {
+            return false
+        }
+        i += 8u64
+    }
+    let inf_v = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
     while i + 4u64 <= n {
         let v = std.simd.f32x4.load_slice(s, i)
         let fin = std.simd.f32x4.abs(v) < inf_v
@@ -65,6 +74,31 @@ priv fn aip_k_load4_aos4(
         std.simd.f32x4.from_array([a[1], b[1], c[1], d[1]]),
         std.simd.f32x4.from_array([a[2], b[2], c[2], d[2]]),
         std.simd.f32x4.from_array([a[3], b[3], c[3], d[3]]),
+    )
+}
+
+// Load eight contiguous 4-float records and transpose them into four lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+priv fn aip_k_load8_aos4(
+    s: [f32],
+    base: u64,
+) -> (
+    simd<f32, 8>,
+    simd<f32, 8>,
+    simd<f32, 8>,
+    simd<f32, 8>,
+) {
+    let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base))
+    let b = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 8u64))
+    let c = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 16u64))
+    let d = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 24u64))
+    (
+        std.simd.f32x8.from_array([a[0], a[4], b[0], b[4], c[0], c[4], d[0], d[4]]),
+        std.simd.f32x8.from_array([a[1], a[5], b[1], b[5], c[1], c[5], d[1], d[5]]),
+        std.simd.f32x8.from_array([a[2], a[6], b[2], b[6], c[2], c[6], d[2], d[6]]),
+        std.simd.f32x8.from_array([a[3], a[7], b[3], b[7], c[3], c[7], d[3], d[7]]),
     )
 }
 
@@ -134,8 +168,66 @@ pub fn native_game_ai_vision_cone_batch(
     let max_r2_v = std.simd.f32x4.splat(max_r2)
     let periph_r2_v = std.simd.f32x4.splat(periph_r2)
     let cos_v = std.simd.f32x4.splat(cos_half_fov)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let two8 = std.simd.f32x8.splat(2.0f32)
+    let tx8 = std.simd.f32x8.splat(target_x)
+    let tz8 = std.simd.f32x8.splat(target_z)
+    let max_r2_8 = std.simd.f32x8.splat(max_r2)
+    let periph_r2_8 = std.simd.f32x8.splat(periph_r2)
+    let cos8 = std.simd.f32x8.splat(cos_half_fov)
 
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 4u64
+        let (px, pz, fx, fz) = aip_k_load8_aos4(agents4, base)
+
+        let dx = std.simd.f32x8.sub(tx8, px)
+        let dz = std.simd.f32x8.sub(tz8, pz)
+        let d2 = std.simd.f32x8.add(
+            std.simd.f32x8.mul(dx, dx),
+            std.simd.f32x8.mul(dz, dz),
+        )
+        let in_range = d2 <= max_r2_8
+
+        let flen2 = std.simd.f32x8.add(
+            std.simd.f32x8.mul(fx, fx),
+            std.simd.f32x8.mul(fz, fz),
+        )
+        let flen = std.simd.f32x8.sqrt(flen2)
+        let has_flen = flen > zero8
+        let safe_flen = std.simd.f32x8.select(has_flen, flen, one8)
+        let dist = std.simd.f32x8.sqrt(d2)
+        let dot = std.simd.f32x8.div(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(dx, fx),
+                std.simd.f32x8.mul(dz, fz),
+            ),
+            std.simd.f32x8.mul(dist, safe_flen),
+        )
+        let in_cone = (d2 == zero8) | (has_flen & (dot >= cos8))
+        let periph = d2 <= periph_r2_8
+        let vis_f = std.simd.f32x8.select(
+            in_range,
+            std.simd.f32x8.select(
+                in_cone,
+                two8,
+                std.simd.f32x8.select(periph, one8, zero8),
+            ),
+            zero8,
+        )
+        let out_arr = std.simd.u32x8.to_array(std.simd.f32x8.to_u32(vis_f))
+        let k: u64 = 0u64
+        while k < 8u64 {
+            out_vis[i + k] = out_arr[k].to_u8()
+            k += 1u64
+        }
+        visible += std.u32.popcount(
+            std.simd.boolx8.bitmask(in_range & (in_cone | periph)),
+        )
+        i += 8u64
+    }
+
     while i + 4u64 <= n {
         let base = i * 4u64
         let (px, pz, fx, fz) = aip_k_load4_aos4(agents4, base)
@@ -293,8 +385,82 @@ pub fn native_game_ai_alertness_step_batch(
     let decay_v = std.simd.f32x4.splat(decay_step)
     let two_u = std.simd.u32x4.splat(2u32)
     let one_u = std.simd.u32x4.splat(1u32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let rise8 = std.simd.f32x8.splat(rise_step)
+    let half8 = std.simd.f32x8.splat(half_rise_step)
+    let decay8 = std.simd.f32x8.splat(decay_step)
+    let two_u8 = std.simd.u32x8.splat(2u32)
+    let one_u8 = std.simd.u32x8.splat(1u32)
 
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let a_v = std.simd.f32x8.load_slice(alert, i)
+        let v_v = std.simd.u32x8.from_array([
+            vis[i].to_u32(),
+            vis[i + 1u64].to_u32(),
+            vis[i + 2u64].to_u32(),
+            vis[i + 3u64].to_u32(),
+            vis[i + 4u64].to_u32(),
+            vis[i + 5u64].to_u32(),
+            vis[i + 6u64].to_u32(),
+            vis[i + 7u64].to_u32(),
+        ])
+        let m_direct = v_v == two_u8
+        let m_periph = v_v == one_u8
+        let next_v = std.simd.f32x8.select(
+            m_direct,
+            std.simd.f32x8.add(a_v, rise8),
+            std.simd.f32x8.select(
+                m_periph,
+                std.simd.f32x8.add(a_v, half8),
+                std.simd.f32x8.sub(a_v, decay8),
+            ),
+        )
+        let c0 = std.simd.f32x8.select(next_v < zero8, zero8, next_v)
+        let clamped_v = std.simd.f32x8.select(c0 > one8, one8, c0)
+        std.simd.f32x8.store_slice(clamped_v, mut alert, i)
+        let cl8 = std.simd.f32x8.to_array(clamped_v)
+
+        let k8: u64 = 0u64
+        while k8 < 8u64 {
+            let idx = i + k8
+            let cur = state[idx]
+            let cv = cl8[k8]
+            let new_state: u8 = if cur == 2u8 {
+                if cv < 0.15f32 {
+                    0u8
+                } else if cv < 0.60f32 {
+                    1u8
+                } else {
+                    2u8
+                }
+            } else if cur == 1u8 {
+                if cv >= 0.85f32 {
+                    2u8
+                } else if cv < 0.15f32 {
+                    0u8
+                } else {
+                    1u8
+                }
+            } else {
+                if cv >= 0.85f32 {
+                    2u8
+                } else if cv >= 0.35f32 {
+                    1u8
+                } else {
+                    0u8
+                }
+            }
+            state[idx] = new_state
+            if new_state == 2u8 {
+                alert_count = alert_count + 1u32
+            }
+            k8 += 1u64
+        }
+        i += 8u64
+    }
+
     while i + 4u64 <= n {
         let a_v = std.simd.f32x4.load_slice(alert, i)
         let v_v = std.simd.u32x4.from_array([
@@ -478,8 +644,70 @@ pub fn native_game_ai_best_cover_2d(
     let tz_v = std.simd.f32x4.splat(threat_z)
     let max_run2_v = std.simd.f32x4.splat(max_run2)
     let max_run_v = std.simd.f32x4.splat(max_run_dist)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let two8 = std.simd.f32x8.splat(2.0f32)
+    let thresh8 = std.simd.f32x8.splat(0.3f32)
+    let ax8 = std.simd.f32x8.splat(agent_x)
+    let az8 = std.simd.f32x8.splat(agent_z)
+    let tx8 = std.simd.f32x8.splat(threat_x)
+    let tz8 = std.simd.f32x8.splat(threat_z)
+    let max_run2_8 = std.simd.f32x8.splat(max_run2)
+    let max_run8 = std.simd.f32x8.splat(max_run_dist)
 
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let (cx, cz, nx, nz) = aip_k_load8_aos4(cover4, i * 4u64)
+
+        let adx = std.simd.f32x8.sub(cx, ax8)
+        let adz = std.simd.f32x8.sub(cz, az8)
+        let ad2 = std.simd.f32x8.add(
+            std.simd.f32x8.mul(adx, adx),
+            std.simd.f32x8.mul(adz, adz),
+        )
+        let in_run = ad2 <= max_run2_8
+
+        let tdx = std.simd.f32x8.sub(tx8, cx)
+        let tdz = std.simd.f32x8.sub(tz8, cz)
+        let td2 = std.simd.f32x8.add(
+            std.simd.f32x8.mul(tdx, tdx),
+            std.simd.f32x8.mul(tdz, tdz),
+        )
+        let has_td = td2 > zero8
+        let tlen = std.simd.f32x8.sqrt(td2)
+        let safe_tlen = std.simd.f32x8.select(has_td, tlen, one8)
+        let shield = std.simd.f32x8.div(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(nx, tdx),
+                std.simd.f32x8.mul(nz, tdz),
+            ),
+            safe_tlen,
+        )
+        let valid = in_run & (has_td & (shield >= thresh8))
+        let vbits = std.simd.boolx8.bitmask(valid)
+        if vbits != 0u32 {
+            let dist = std.simd.f32x8.sqrt(ad2)
+            let score = std.simd.f32x8.sub(
+                std.simd.f32x8.mul(shield, two8),
+                std.simd.f32x8.div(dist, max_run8),
+            )
+            let scores = std.simd.f32x8.to_array(score)
+            let k8: u64 = 0u64
+            while k8 < 8u64 {
+                if (vbits & (1u32 << k8.to_u32())) != 0u32 {
+                    let sc = scores[k8]
+                    if !has_best || sc > best_score {
+                        best_score = sc
+                        best_idx = (i + k8).to_u32()
+                        has_best = true
+                    }
+                }
+                k8 += 1u64
+            }
+        }
+        i += 8u64
+    }
+
     while i + 4u64 <= n {
         let (cx, cz, nx, nz) = aip_k_load4_aos4(cover4, i * 4u64)
 

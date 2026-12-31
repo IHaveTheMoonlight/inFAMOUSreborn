@@ -64,18 +64,68 @@ pub fn native_game_particle_integrate_soa_f32x4(
         return 0i32
     }
 
-    let zero = std.simd.f32x4.splat(0.0f32)
-    let dt_v = std.simd.f32x4.splat(dt)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let dt8 = std.simd.f32x8.splat(dt)
     let gx_dt = gx * dt
     let gy_dt = gy * dt
     let gz_dt = gz * dt
+    let gx_dt_8 = std.simd.f32x8.splat(gx_dt)
+    let gy_dt_8 = std.simd.f32x8.splat(gy_dt)
+    let gz_dt_8 = std.simd.f32x8.splat(gz_dt)
+    let drag8 = std.simd.f32x8.splat(drag)
+
+    let alive: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vxv = std.simd.f32x8.mul(
+            std.simd.f32x8.add(std.simd.f32x8.load_slice(vx, i), gx_dt_8),
+            drag8,
+        )
+        let vyv = std.simd.f32x8.mul(
+            std.simd.f32x8.add(std.simd.f32x8.load_slice(vy, i), gy_dt_8),
+            drag8,
+        )
+        let vzv = std.simd.f32x8.mul(
+            std.simd.f32x8.add(std.simd.f32x8.load_slice(vz, i), gz_dt_8),
+            drag8,
+        )
+        std.simd.f32x8.store_slice(vxv, mut vx, i)
+        std.simd.f32x8.store_slice(vyv, mut vy, i)
+        std.simd.f32x8.store_slice(vzv, mut vz, i)
+
+        let pxv = std.simd.f32x8.add(
+            std.simd.f32x8.load_slice(px, i),
+            std.simd.f32x8.mul(vxv, dt8),
+        )
+        let pyv = std.simd.f32x8.add(
+            std.simd.f32x8.load_slice(py, i),
+            std.simd.f32x8.mul(vyv, dt8),
+        )
+        let pzv = std.simd.f32x8.add(
+            std.simd.f32x8.load_slice(pz, i),
+            std.simd.f32x8.mul(vzv, dt8),
+        )
+        std.simd.f32x8.store_slice(pxv, mut px, i)
+        std.simd.f32x8.store_slice(pyv, mut py, i)
+        std.simd.f32x8.store_slice(pzv, mut pz, i)
+
+        let life_v = std.simd.f32x8.sub(
+            std.simd.f32x8.load_slice(life, i),
+            dt8,
+        )
+        std.simd.f32x8.store_slice(life_v, mut life, i)
+        let alive_mask = life_v > zero8
+        alive += std.u32.popcount(std.simd.boolx8.bitmask(alive_mask))
+        i += 8u64
+    }
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let dt_v = std.simd.f32x4.splat(dt)
     let gx_dt_v = std.simd.f32x4.splat(gx_dt)
     let gy_dt_v = std.simd.f32x4.splat(gy_dt)
     let gz_dt_v = std.simd.f32x4.splat(gz_dt)
     let drag_v = std.simd.f32x4.splat(drag)
 
-    let alive: u32 = 0u32
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let vxv = std.simd.f32x4.mul(
             std.simd.f32x4.add(std.simd.f32x4.load_slice(vx, i), gx_dt_v),
@@ -261,6 +311,84 @@ pub fn native_game_billboard_quads_batch(
     let uy = cam_up_3[1u64]
     let uz = cam_up_3[2u64]
 
+    let rxv8 = std.simd.f32x8.splat(rx)
+    let ryv8 = std.simd.f32x8.splat(ry)
+    let rzv8 = std.simd.f32x8.splat(rz)
+    let uxv8 = std.simd.f32x8.splat(ux)
+    let uyv8 = std.simd.f32x8.splat(uy)
+    let uzv8 = std.simd.f32x8.splat(uz)
+    let half8 = std.simd.f32x8.splat(0.5f32)
+
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let pxs = std.simd.f32x8.load_slice(px, i)
+        let pys = std.simd.f32x8.load_slice(py, i)
+        let pzs = std.simd.f32x8.load_slice(pz, i)
+        let halves = std.simd.f32x8.mul(
+            std.simd.f32x8.load_slice(sizes, i),
+            half8,
+        )
+        let rxs = std.simd.f32x8.mul(rxv8, halves)
+        let rys = std.simd.f32x8.mul(ryv8, halves)
+        let rzs = std.simd.f32x8.mul(rzv8, halves)
+        let uxs = std.simd.f32x8.mul(uxv8, halves)
+        let uys = std.simd.f32x8.mul(uyv8, halves)
+        let uzs = std.simd.f32x8.mul(uzv8, halves)
+
+        let lx = std.simd.f32x8.sub(pxs, rxs)
+        let ly = std.simd.f32x8.sub(pys, rys)
+        let lz = std.simd.f32x8.sub(pzs, rzs)
+        let hx = std.simd.f32x8.add(pxs, rxs)
+        let hy = std.simd.f32x8.add(pys, rys)
+        let hz = std.simd.f32x8.add(pzs, rzs)
+        let c0x = std.simd.f32x8.to_array(std.simd.f32x8.sub(lx, uxs))
+        let c0y = std.simd.f32x8.to_array(std.simd.f32x8.sub(ly, uys))
+        let c0z = std.simd.f32x8.to_array(std.simd.f32x8.sub(lz, uzs))
+        let c1x = std.simd.f32x8.to_array(std.simd.f32x8.sub(hx, uxs))
+        let c1y = std.simd.f32x8.to_array(std.simd.f32x8.sub(hy, uys))
+        let c1z = std.simd.f32x8.to_array(std.simd.f32x8.sub(hz, uzs))
+        let c2x = std.simd.f32x8.to_array(std.simd.f32x8.add(hx, uxs))
+        let c2y = std.simd.f32x8.to_array(std.simd.f32x8.add(hy, uys))
+        let c2z = std.simd.f32x8.to_array(std.simd.f32x8.add(hz, uzs))
+        let c3x = std.simd.f32x8.to_array(std.simd.f32x8.add(lx, uxs))
+        let c3y = std.simd.f32x8.to_array(std.simd.f32x8.add(ly, uys))
+        let c3z = std.simd.f32x8.to_array(std.simd.f32x8.add(lz, uzs))
+
+        let o = i * 12u64
+        let k0: u64 = 0u64
+        let q: u64 = 0u64
+        while k0 < 8u64 {
+            let k1 = k0 + 1u64
+            std.simd.f32x8.store_slice(
+                std.simd.f32x8.from_array([
+                    c0x[k0], c0y[k0], c0z[k0], c1x[k0],
+                    c1y[k0], c1z[k0], c2x[k0], c2y[k0],
+                ]),
+                mut out_vtx_xyz,
+                o + q,
+            )
+            std.simd.f32x8.store_slice(
+                std.simd.f32x8.from_array([
+                    c2z[k0], c3x[k0], c3y[k0], c3z[k0],
+                    c0x[k1], c0y[k1], c0z[k1], c1x[k1],
+                ]),
+                mut out_vtx_xyz,
+                o + q + 8u64,
+            )
+            std.simd.f32x8.store_slice(
+                std.simd.f32x8.from_array([
+                    c1y[k1], c1z[k1], c2x[k1], c2y[k1],
+                    c2z[k1], c3x[k1], c3y[k1], c3z[k1],
+                ]),
+                mut out_vtx_xyz,
+                o + q + 16u64,
+            )
+            k0 += 2u64
+            q += 24u64
+        }
+        i += 8u64
+    }
+
     let rxv = std.simd.f32x4.splat(rx)
     let ryv = std.simd.f32x4.splat(ry)
     let rzv = std.simd.f32x4.splat(rz)
@@ -269,7 +397,6 @@ pub fn native_game_billboard_quads_batch(
     let uzv = std.simd.f32x4.splat(uz)
     let half_v = std.simd.f32x4.splat(0.5f32)
 
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let pxs = std.simd.f32x4.load_slice(px, i)
         let pys = std.simd.f32x4.load_slice(py, i)
@@ -415,12 +542,34 @@ pub fn native_game_color_fade_pack_rgba8(
     }
 
     let rgb_masked = rgb_u32 & 0x00FFFFFFu32
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let scale8 = std.simd.f32x8.splat(255.0f32)
+    let rgb8 = std.simd.u32x8.splat(rgb_masked)
+
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let life_v = std.simd.f32x8.load_slice(life, i)
+        let inv_v = std.simd.f32x8.load_slice(inv_max_life, i)
+        let t = std.simd.f32x8.mul(life_v, inv_v)
+        let nonneg = t >= zero8
+        let safe = std.simd.f32x8.select(nonneg, t, zero8)
+        let clamped = std.simd.f32x8.min(safe, one8)
+        let scaled = std.simd.f32x8.mul(clamped, scale8)
+        let alphas = std.simd.f32x8.to_u32(scaled)
+        let packed = std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.rotate_left(alphas, 24u32),
+            rgb8,
+        )
+        std.simd.u32x8.store_slice(packed, mut out_rgba, i)
+        i += 8u64
+    }
+
     let zero_v = std.simd.f32x4.splat(0.0f32)
     let one_v = std.simd.f32x4.splat(1.0f32)
     let scale_v = std.simd.f32x4.splat(255.0f32)
     let rgb_v = std.simd.u32x4.splat(rgb_masked)
 
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let life_v = std.simd.f32x4.load_slice(life, i)
         let inv_v = std.simd.f32x4.load_slice(inv_max_life, i)

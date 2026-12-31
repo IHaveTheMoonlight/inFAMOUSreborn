@@ -619,7 +619,17 @@ UIOV_INLINE unsigned map_char(unsigned c)
     if (c == 0x2013 || c == 0x2014) return '-';
     return c;
 }
-static float text_width(const char* s, int n, float size)
+/* Non-ASCII UTF-8 decode + glyph lookup, shared by measure/draw/wrap so the
+ * ASCII hot loops stay compact and free of hash-probe register pressure. */
+typedef struct { const unsigned char* p; int gi; } GlyphScan;
+static UIOV_NOINLINE GlyphScan glyph_utf8(const unsigned char* p)
+{
+    GlyphScan r;
+    r.gi = glyph_idx(map_char(utf8_next(&p)), 0);
+    r.p = p;
+    return r;
+}
+static UIOV_NOINLINE float text_width(const char* s, int n, float size)
 {
     float w = 0; const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
     const float* const aadv = s_ascii_adv;
@@ -629,21 +639,21 @@ static float text_width(const char* s, int n, float size)
             p++;
             w += aadv[ch];
         } else {
-            const int gi = glyph_idx(map_char(utf8_next(&p)), 0);
+            const GlyphScan gs = glyph_utf8(p);
+            p = gs.p;
+            const int gi = gs.gi;
             const UGlyph* g = gi >= 0 ? &s_gl[gi] : s_space_gl;
             if (g) w += g->adv;
         }
     }
     return w * size / s_tline;
 }
-static void text_draw(const char* s, int n, float x, float y, float size, const float col[4])
+static UIOV_NOINLINE void text_draw(const char* s, int n, float x, float y, float size, const float col[4])
 {
     const float sc = size / s_tline; float pen = x;
     const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
     const UGlyph* const* const agl = s_ascii_gl;
     const UGlyphUV* const* const auv = s_ascii_uv;
-    const UGlyph* const gl = s_gl;
-    const UGlyphUV* const uvtab = s_gl_uv;
     while (p < e && *p) {
         const unsigned char ch = *p;
         const UGlyph* g; const UGlyphUV* uv;
@@ -651,8 +661,10 @@ static void text_draw(const char* s, int n, float x, float y, float size, const 
             p++;
             g = agl[ch]; uv = auv[ch];
         } else {
-            const int gi = glyph_idx(map_char(utf8_next(&p)), 0);
-            if (gi >= 0) { g = &gl[gi]; uv = &uvtab[gi]; }
+            const GlyphScan gs = glyph_utf8(p);
+            p = gs.p;
+            const int gi = gs.gi;
+            if (gi >= 0) { g = &s_gl[gi]; uv = &s_gl_uv[gi]; }
             else { g = s_space_gl; uv = s_space_uv; }
         }
         if (!g) continue;
@@ -694,7 +706,9 @@ static UIOV_NOINLINE int wrap(const char* msg, float size, float maxw, int st[12
                     j++;
                 } else {
                     const unsigned char* p = (const unsigned char*)msg + j;
-                    const int gi = glyph_idx(map_char(utf8_next(&p)), 0);
+                    const GlyphScan gs = glyph_utf8(p);
+                    p = gs.p;
+                    const int gi = gs.gi;
                     const UGlyph* g = gi >= 0 ? &s_gl[gi] : s_space_gl;
                     if (g) w += g->adv;
                     j = (int)((const char*)p - msg);
@@ -715,6 +729,7 @@ static BtnRect s_br[2];          /* last drawn button rects (mouse hit test), re
 static int s_nb;
 
 /* Builds the dialog; returns the button hit rectangles (virtual px). */
+static int s_wrap_st[12], s_wrap_ln[12];   /* render-thread wrap scratch */
 static UIOV_NOINLINE int build_dialog(const char* msg, int kind, int sel, float alpha, float grow, BtnRect* br)
 {
     (void)grow;   /* draw the complete dialog on its first frame (no blank band if frames stall) */
@@ -724,9 +739,9 @@ static UIOV_NOINLINE int build_dialog(const char* msg, int kind, int sel, float 
     static const float BLUE[3] = { 0.36f, 0.72f, 1.0f };
     /* dim the scene */
     rgba(c0, 0, 0, 0, 0.45f * alpha); rect(0, 0, s_vw, UIOV_VW_H, c0, c0, 0);
-    float size = 30.0f, lh = 40.0f; int st[12], ln[12];
-    int nl = wrap(msg, size, 720.0f, st, ln);
-    if (nl > 5) { size = 25.0f; lh = 33.0f; nl = wrap(msg, size, 760.0f, st, ln); }
+    float size = 30.0f, lh = 40.0f;
+    int nl = wrap(msg, size, 720.0f, s_wrap_st, s_wrap_ln);
+    if (nl > 5) { size = 25.0f; lh = 33.0f; nl = wrap(msg, size, 760.0f, s_wrap_st, s_wrap_ln); }
     float bh = nl * lh + 110.0f, y0 = cy - bh * 0.5f, y1 = cy + bh * 0.5f, fade = 36.0f;
     /* the band, with soft top/bottom edges */
     rgba(c0, 0, 0, 0, 0); rgba(c1, 0, 0, 0, 0.80f * alpha);
@@ -745,8 +760,8 @@ static UIOV_NOINLINE int build_dialog(const char* msg, int kind, int sel, float 
     /* message */
     float ty = y0 + 28.0f; float white[4]; rgba(white, 0.96f, 0.96f, 0.96f, alpha);
     for (int i = 0; i < nl; i++) {
-        float w = text_width(msg + st[i], ln[i], size);
-        text_draw(msg + st[i], ln[i], cx - w * 0.5f, ty - size * 0.18f, size, white);
+        float w = text_width(msg + s_wrap_st[i], s_wrap_ln[i], size);
+        text_draw(msg + s_wrap_st[i], s_wrap_ln[i], cx - w * 0.5f, ty - size * 0.18f, size, white);
         ty += lh;
     }
     /* buttons */
@@ -1232,11 +1247,11 @@ static UIOV_NOINLINE void build_menu(void)
         float y2[4]; rgba(y2, 1.0f, 0.82f, 0.35f, 1); text_draw(n, nl, cx - text_width(n, nl, 19.0f) * 0.5f, bot - 62.0f, 19.0f, y2); }
 confirm:
     if (s_menu_confirm) {
-        const float lx0 = cx - 520.0f, lx1 = cx + 520.0f;
+        const float clx0 = cx - 520.0f, clx1 = cx + 520.0f;
         rgba(c0, 0, 0, 0, 0.6f); rect(0, 0, s_vw, UIOV_VW_H, c0, c0, 0);
         const float by0 = UIOV_VW_H * 0.5f - 80.0f, by1 = UIOV_VW_H * 0.5f + 80.0f;
         rgba(c1, 0.02f, 0.02f, 0.03f, 0.95f); rect(0, by0, s_vw, by1, c1, c1, 0);
-        rect(lx0, by0, lx1, by0 + 2, bl, bl, 0); rect(lx0, by1 - 2, lx1, by1, bl, bl, 0);
+        rect(clx0, by0, clx1, by0 + 2, bl, bl, 0); rect(clx0, by1 - 2, clx1, by1, bl, bl, 0);
         const char* q = "Quit the game? Unsaved progress will be lost.";
         const int ql = (int)strlen(q);
         text_draw(q, ql, cx - text_width(q, ql, 28.0f) * 0.5f, by0 + 26.0f, 28.0f, wt);
@@ -1465,6 +1480,7 @@ static float     c_fps_w = 0.0f;
 static char      c_badge_txt[64];
 static int       c_badge_len = 0, c_badge_on = -1;
 static float     c_badge_w = 0.0f;
+static char      s_fps_tmp[32], s_badge_tmp[64];   /* render-thread scratch */
 static UIOV_NOINLINE void fps_build_raw(int tier, int badge_on)
 {
     const float sz = 26.0f;
@@ -1490,11 +1506,11 @@ static void fps_build(void)
     const float sz = 26.0f;
     int text_changed = 0, badge_changed = 0;
     if (UIOV_UNLIKELY(s_fps_val != c_fps_val)) {
-        char tmp[32];
+        char* tmp = s_fps_tmp;
         c_fps_val = s_fps_val;
-        int len = snprintf(tmp, sizeof tmp, "%.0f FPS", s_fps_val);
+        int len = snprintf(tmp, sizeof s_fps_tmp, "%.0f FPS", s_fps_val);
         if (len < 0) len = 0;
-        if (len >= (int)sizeof tmp) len = (int)sizeof tmp - 1;
+        if (len >= (int)sizeof s_fps_tmp) len = (int)sizeof s_fps_tmp - 1;
         if (len != c_fps_len || memcmp(tmp, c_fps_txt, (size_t)len) != 0) {
             memcpy(c_fps_txt, tmp, (size_t)len);
             c_fps_txt[len] = '\0';
@@ -1504,8 +1520,8 @@ static void fps_build(void)
         }
     }
     const int tier = s_fps_val >= 58.0 ? 2 : s_fps_val >= 45.0 ? 1 : 0;
-    char b[64];
-    const int badge_on = blood_hybrid_hud_badge(b, sizeof b) != 0;
+    char* b = s_badge_tmp;
+    const int badge_on = blood_hybrid_hud_badge(b, sizeof s_badge_tmp) != 0;
     if (badge_on && UIOV_UNLIKELY(strcmp(b, c_badge_txt) != 0)) {
         c_badge_len = (int)strlen(b);
         if (c_badge_len >= (int)sizeof c_badge_txt) c_badge_len = (int)sizeof c_badge_txt - 1;
@@ -1528,10 +1544,11 @@ static void fps_build(void)
         s_nv += s_fps_nv;
     }
 }
+static char s_toast_msg[192];   /* render-thread snapshot */
 static UIOV_NOINLINE void toast_build(ULONGLONG now)
 {
     if (UIOV_UNLIKELY(s_cs_ready != 2 || !s_toast_busy)) return;
-    char msg[192];
+    char* msg = s_toast_msg;
     float alpha = 0.0f;
     int len = 0;
     lock();
@@ -1544,7 +1561,7 @@ static UIOV_NOINLINE void toast_build(ULONGLONG now)
     else if (T.duration - elapsed < 300) alpha = (float)(T.duration - elapsed) / 300.0f;
     else alpha = 1.0f;
     len = (int)strlen(T.msg);
-    if (len >= (int)sizeof(msg)) len = (int)sizeof(msg) - 1;
+    if (len >= (int)sizeof(s_toast_msg)) len = (int)sizeof(s_toast_msg) - 1;
     memcpy(msg, T.msg, (size_t)len + 1u);
     msg[len] = '\0';
     unlock();
@@ -1747,6 +1764,7 @@ static char s_render_msg[2048];
 static char s_render_titles[7][128];
 static char s_render_subs[7][128];
 static char s_render_dates[7][64];
+static BtnRect s_render_br[8];   /* render-thread button-rect scratch */
 
 void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
                  unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, HWND hwnd)
@@ -1786,12 +1804,12 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
             if (font_ok && gfx_ready(dev, rtfmt)) {
                 next_frame();
                 s_v = s_vbmap[s_vbi]; s_nv = 0;
-                BtnRect br[8]; int nb = 0;
-                build_savedata_picker(is_save, count, sel, scroll, s_render_titles, s_render_subs, s_render_dates, alpha, br, &nb);
+                int nb = 0;
+                build_savedata_picker(is_save, count, sel, scroll, s_render_titles, s_render_subs, s_render_dates, alpha, s_render_br, &nb);
                 lock();
                 if (S.active) S.drawn = 1;
                 s_sd_nb = (S.active && nb > 0) ? nb : 0;
-                if (s_sd_nb) memcpy(s_sd_br, br, sizeof(BtnRect) * (size_t)s_sd_nb);
+                if (s_sd_nb) memcpy(s_sd_br, s_render_br, sizeof(BtnRect) * (size_t)s_sd_nb);
                 unlock();
                 fps_build();
                 if (s_toast_busy) toast_build(now);
@@ -1855,35 +1873,37 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     if (!font_ok || !gfx_ready(dev, rtfmt)) return;
     next_frame();
     s_v = s_vbmap[s_vbi]; s_nv = 0;
-    BtnRect br[2]; int nb = build_dialog(s_render_msg, kind, sel, alpha, 1.0f, br);
+    int nb = build_dialog(s_render_msg, kind, sel, alpha, 1.0f, s_render_br);
     lock();
     int still_active = D.active;
     if (still_active) { D.drawn = 1; D.t_drawn = now; }
     s_nb = (still_active && nb > 0) ? nb : 0;    /* button rects for next frame's mouse test */
-    if (s_nb) memcpy(s_br, br, sizeof(BtnRect) * s_nb);
+    if (s_nb) memcpy(s_br, s_render_br, sizeof(BtnRect) * s_nb);
     unlock();
     fps_build();   /* v212 */
     if (s_toast_busy) toast_build(now);
     if (!s_nv) return;
     uiov_draw_list(cl, rtv, bbw, bbh);
 }
+static UIOV_NOINLINE UIOV_COLD void uiov_upload_texture(ID3D12GraphicsCommandList* cl)
+{
+    D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+    dst.pResource = s_tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.pResource = s_tex_up; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    src.PlacedFootprint.Footprint.Width = s_aw; src.PlacedFootprint.Footprint.Height = s_ah;
+    src.PlacedFootprint.Footprint.Depth = 1; src.PlacedFootprint.Footprint.RowPitch = s_aw * 4;
+    cl->lpVtbl->CopyTextureRegion(cl, &dst, 0, 0, 0, &src, NULL);
+    D3D12_RESOURCE_BARRIER b = {0};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition.pResource = s_tex;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    cl->lpVtbl->ResourceBarrier(cl, 1, &b);
+    s_tex_uploaded = 1;
+}
 static UIOV_NOINLINE void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh)
 {
-    if (!s_tex_uploaded) {
-        D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
-        dst.pResource = s_tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        src.pResource = s_tex_up; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        src.PlacedFootprint.Footprint.Width = s_aw; src.PlacedFootprint.Footprint.Height = s_ah;
-        src.PlacedFootprint.Footprint.Depth = 1; src.PlacedFootprint.Footprint.RowPitch = s_aw * 4;
-        cl->lpVtbl->CopyTextureRegion(cl, &dst, 0, 0, 0, &src, NULL);
-        D3D12_RESOURCE_BARRIER b = {0};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition.pResource = s_tex;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        cl->lpVtbl->ResourceBarrier(cl, 1, &b);
-        s_tex_uploaded = 1;
-    }
+    if (UIOV_UNLIKELY(!s_tex_uploaded)) uiov_upload_texture(cl);
     D3D12_VIEWPORT vp = { 0, 0, (float)bbw, (float)bbh, 0, 1 };
     D3D12_RECT sc = { 0, 0, (LONG)bbw, (LONG)bbh };
     cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);

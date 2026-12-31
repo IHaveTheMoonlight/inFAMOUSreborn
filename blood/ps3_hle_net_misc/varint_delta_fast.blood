@@ -80,6 +80,17 @@ pub fn native_misc_uleb128_decode(
     }
 
     let i = pos.to_u64()
+    if i < end {
+        let first = src[i]
+        if first < 0x80u8 {
+            let next = i + 1u64
+            if next > 0x7FFFFFFFu64 {
+                return -1i32
+            }
+            out_val[0] = first.to_u64()
+            return next.to_i32()
+        }
+    }
     let result: u64 = 0u64
     let shift: u64 = 0u64
     let count: u64 = 0u64
@@ -207,6 +218,22 @@ pub fn native_misc_sleb128_decode(
     }
 
     let i = pos.to_u64()
+    if i < end {
+        let first = src[i]
+        if first < 0x80u8 {
+            let next = i + 1u64
+            if next > 0x7FFFFFFFu64 {
+                return -1i32
+            }
+            let v: u64 = if (first & 0x40u8) != 0u8 {
+                first.to_u64() | 0xFFFFFFFFFFFFFF80u64
+            } else {
+                first.to_u64()
+            }
+            out_val[0] = v.to_i64()
+            return next.to_i32()
+        }
+    }
     let result: u64 = 0u64
     let shift: u64 = 0u64
     let count: u64 = 0u64

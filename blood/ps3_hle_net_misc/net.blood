@@ -498,9 +498,7 @@ pub fn NetRuntime.set_mock_http_response(mut rt: NetRuntime, status: i32, body: 
     rt.mock_http_enabled = true
     rt.mock_http_status = status
     rt.mock_http_body.clear()
-    for i in 0u64..body.len() {
-        rt.mock_http_body.push(body[i])
-    }
+    rt.mock_http_body.push_bytes(body)
 }
 
 pub fn NetRuntime.clear_mock_http_response(mut rt: NetRuntime) {
@@ -530,11 +528,15 @@ priv fn sys_net_fail(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, err: i32) -> i3
     -1
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn sys_net_valid_fd(rt: NetRuntime, s: i32) -> bool {
     if s <= 0 || s.to_u64() >= SYS_NET_MAX_SOCKETS { return false }
     rt.sockets[s.to_u64()].in_use
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn sys_net_is_localhost(addr: u32) -> bool {
     addr == 0x7F000001u32 || addr == 0u32
 }
@@ -671,8 +673,9 @@ pub fn NetRuntime.sys_net_bnet_send(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, 
     }
     // Loopback echo when connected to localhost so local socket tests work cleanly.
     if sys_net_is_localhost(rt.sockets[idx].peer_addr) {
-        for i in 0u64..len.to_u64() {
-            rt.sockets[idx].rx_queue.push(vm.read_u8(buf_ea + i.to_u32()))
+        if len > 0u32 {
+            let data = vm.read_bytes(buf_ea, len.to_u64())
+            rt.sockets[idx].rx_queue.push_bytes(data.view_of())
         }
         return len.to_i32()
     }
@@ -690,8 +693,9 @@ pub fn NetRuntime.sys_net_bnet_sendto(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm
     let dest = vm.read_u32(to_ea + 4u32)
     if sys_net_is_localhost(dest) {
         let idx = s.to_u64()
-        for i in 0u64..len.to_u64() {
-            rt.sockets[idx].rx_queue.push(vm.read_u8(buf_ea + i.to_u32()))
+        if len > 0u32 {
+            let data = vm.read_bytes(buf_ea, len.to_u64())
+            rt.sockets[idx].rx_queue.push_bytes(data.view_of())
         }
         return len.to_i32()
     }
@@ -709,14 +713,14 @@ pub fn NetRuntime.sys_net_bnet_recv(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, 
         return sys_net_fail(mut rt, mut vm, SYS_NET_EWOULDBLOCK)
     }
     let take = if avail < len.to_u64() { avail } else { len.to_u64() }
-    for i in 0u64..take {
-        vm.write_u8(buf_ea + i.to_u32(), rt.sockets[idx].rx_queue[i])
+    if take > 0u64 {
+        vm.write_bytes(buf_ea, rt.sockets[idx].rx_queue.view_of()[0u64..take])
     }
     if (flags & SYS_NET_MSG_PEEK) == 0 {
         let remain = avail - take
         let next_q = Vec.with_capacity<u8>(remain)
-        for i in take..avail {
-            next_q.push(rt.sockets[idx].rx_queue[i])
+        if remain > 0u64 {
+            next_q.push_bytes(rt.sockets[idx].rx_queue.view_of()[take..avail])
         }
         rt.sockets[idx].rx_queue = move next_q
     }
@@ -1180,6 +1184,8 @@ pub fn NetRuntime.cell_net_ctl_net_start_dialog_unload_async(mut rt: NetRuntime,
 // cellHttpUtil (Full RFC 3986 URI Parser, Builder, Percent-Codec, Base64)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_valid_scheme_byte(c: u8, first: bool) -> bool {
     if first {
         return ascii_is_alpha(c)
@@ -1816,6 +1822,8 @@ pub fn NetRuntime.cell_http_create_transaction(mut rt: NetRuntime, mut vm: ps3_v
     CELL_HTTP_ERROR_NO_MEMORY
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn http_valid_trans(rt: NetRuntime, trans_id: u32) -> Option<u64> {
     if trans_id == 0u32 || trans_id.to_u64() > CELL_HTTP_MAX_TRANSACTIONS {
         return .None
@@ -1840,9 +1848,7 @@ pub fn NetRuntime.cell_http_send_request(mut rt: NetRuntime, mut vm: ps3_vm.Gues
     if rt.http_transactions[idx].aborted { return CELL_HTTP_ERROR_ABORTED }
     if buf_ea != 0u32 && size > 0u32 {
         let body = vm.read_bytes(buf_ea, size.to_u64())
-        for i in 0u64..body.len() {
-            rt.http_transactions[idx].request_body.push(body[i])
-        }
+        rt.http_transactions[idx].request_body.push_bytes(body.view_of())
     }
     if sent_ea != 0u32 {
         vm.write_u32(sent_ea, size)
@@ -1855,9 +1861,7 @@ pub fn NetRuntime.cell_http_send_request(mut rt: NetRuntime, mut vm: ps3_vm.Gues
         rt.http_transactions[idx].content_length = rt.mock_http_body.len()
         rt.http_transactions[idx].content_length_known = true
         rt.http_transactions[idx].response_body.clear()
-        for i in 0u64..rt.mock_http_body.len() {
-            rt.http_transactions[idx].response_body.push(rt.mock_http_body[i])
-        }
+        rt.http_transactions[idx].response_body.push_bytes(rt.mock_http_body.view_of())
         rt.http_transactions[idx].response_cursor = 0u64
         return ps3_core.CELL_OK
     }
@@ -1879,10 +1883,11 @@ pub fn NetRuntime.cell_http_recv_response(mut rt: NetRuntime, mut vm: ps3_vm.Gue
     }
     let rem = total - cur
     let n = if rem < size.to_u64() { rem } else { size.to_u64() }
-    if buf_ea != 0u32 {
-        for i in 0u64..n {
-            vm.write_u8(buf_ea + i.to_u32(), rt.http_transactions[idx].response_body[cur + i])
-        }
+    if buf_ea != 0u32 && n > 0u64 {
+        vm.write_bytes(
+            buf_ea,
+            rt.http_transactions[idx].response_body.view_of()[cur..(cur + n)],
+        )
     }
     rt.http_transactions[idx].response_cursor = cur + n
     if received_ea != 0u32 {
@@ -2110,10 +2115,21 @@ pub fn NetRuntime.cell_ssl_get_random_number(mut rt: NetRuntime, mut vm: ps3_vm.
     if buf_ea == 0u32 || size == 0u32 {
         return CELL_SSL_ERROR_INVALID_ARG
     }
-    for i in 0u64..size.to_u64() {
-        rt.ssl_rng_state = splitmix64_next(rt.ssl_rng_state)
-        let mixed = splitmix64_mix(rt.ssl_rng_state)
-        vm.write_u8(buf_ea + i.to_u32(), (mixed & 0xFFu64).to_u8())
+    let chunk: [u8; 64] = [0u8; 64]
+    let total = size.to_u64()
+    let done: u64 = 0u64
+    while done < total {
+        let rem = total - done
+        let take = if rem < 64u64 { rem } else { 64u64 }
+        let j: u64 = 0u64
+        while j < take {
+            rt.ssl_rng_state = splitmix64_next(rt.ssl_rng_state)
+            let mixed = splitmix64_mix(rt.ssl_rng_state)
+            chunk[j] = (mixed & 0xFFu64).to_u8()
+            j += 1u64
+        }
+        vm.write_bytes(buf_ea + done.to_u32(), chunk[0u64..take])
+        done += take
     }
     ps3_core.CELL_OK
 }

@@ -524,16 +524,23 @@ pub fn NpRuntime.sce_np_score_get_ranking_by_np_id(rt: NpRuntime, _trans_ctx: i3
 // sceNpTrophy (Contexts, Handles, Unlock State, Callback Queue, JSON Codec)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn trophy_valid_ctx(rt: NpRuntime, ctx: i32) -> bool {
     if ctx <= 0 || ctx.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS { return false }
     rt.trophy_contexts[ctx.to_u64()].in_use
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn trophy_valid_handle(rt: NpRuntime, handle: i32) -> bool {
     if handle <= 0 || handle.to_u64() > SCE_NP_TROPHY_MAX_HANDLES { return false }
     rt.trophy_handles[handle.to_u64()]
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn trophy_count_unlocked(slot: TrophyContextSlot) -> u32 {
     let count: u32 = 0u32
     for i in 0u64..slot.total_trophies.to_u64() {
@@ -747,15 +754,15 @@ pub fn NpRuntime.sce_np_trophy_get_trophy_unlock_state(rt: NpRuntime, mut vm: ps
     let ci = ctx.to_u64()
     if !rt.trophy_contexts[ci].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
     if flags_ea == 0u32 || count_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
-    for w in 0u64..4u64 {
-        vm.write_u32(flags_ea + (w * 4u64).to_u32(), 0u32)
-    }
+    let flags: [u32; 4] = [0u32; 4]
     for i in 0u64..rt.trophy_contexts[ci].total_trophies.to_u64() {
         if rt.trophy_contexts[ci].unlocked[i] {
-            let word_ea = flags_ea + ((i / 32u64) * 4u64).to_u32()
-            let cur = vm.read_u32(word_ea)
-            vm.write_u32(word_ea, cur | (1u32 << (i % 32u64).to_u32()))
+            let w = i / 32u64
+            flags[w] = flags[w] | (1u32 << (i % 32u64).to_u32())
         }
+    }
+    for w in 0u64..4u64 {
+        vm.write_u32(flags_ea + (w * 4u64).to_u32(), flags[w])
     }
     vm.write_u32(count_ea, rt.trophy_contexts[ci].total_trophies)
     ps3_core.CELL_OK
@@ -1391,9 +1398,7 @@ pub fn NpRuntime.sce_np_tus_get_data(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx
     let total = rt.tus_data[s].data.len()
     let copy_len = if total < data_size.to_u64() { total } else { data_size.to_u64() }
     if data_ea != 0u32 && copy_len > 0u64 {
-        for i in 0u64..copy_len {
-            vm.write_u8(data_ea + i.to_u32(), rt.tus_data[s].data[i])
-        }
+        vm.write_bytes(data_ea, rt.tus_data[s].data.view_of()[0u64..copy_len])
     }
     if out_size_ea != 0u32 {
         vm.write_u32(out_size_ea, total.to_u32())
@@ -1401,8 +1406,8 @@ pub fn NpRuntime.sce_np_tus_get_data(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx
     if out_info_ea != 0u32 {
         vm.write_u32(out_info_ea, rt.tus_data[s].info_size)
         vm.memset(out_info_ea + 4u32, 0u8, SCE_NP_TUS_DATA_INFO_MAX_SIZE)
-        for i in 0u64..rt.tus_data[s].info_data.len() {
-            vm.write_u8(out_info_ea + 4u32 + i.to_u32(), rt.tus_data[s].info_data[i])
+        if rt.tus_data[s].info_data.len() > 0u64 {
+            vm.write_bytes(out_info_ea + 4u32, rt.tus_data[s].info_data.view_of())
         }
     }
     ps3_core.CELL_OK

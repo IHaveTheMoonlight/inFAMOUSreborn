@@ -209,7 +209,10 @@ priv fn aes_expand_round_keys(rk44: [u32], mut rk_b: [u8; 176]) {
     let i: u64 = 0u64
     while i < 44u64 {
         std.bytes.store_u32_be_slice(mut rk_b, i * 4u64, rk44[i])
-        i += 1u64
+        std.bytes.store_u32_be_slice(mut rk_b, i * 4u64 + 4u64, rk44[i + 1u64])
+        std.bytes.store_u32_be_slice(mut rk_b, i * 4u64 + 8u64, rk44[i + 2u64])
+        std.bytes.store_u32_be_slice(mut rk_b, i * 4u64 + 12u64, rk44[i + 3u64])
+        i += 4u64
     }
 }
 

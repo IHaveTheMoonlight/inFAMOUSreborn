@@ -211,23 +211,69 @@ priv fn cam_fill_bayer_frame(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm) {
     let t = rt.cam_frame
     let bx = (t * 5u32) % (CAM_WIDTH - 96u32)
     let by = (t * 3u32) % (CAM_HEIGHT - 96u32)
-    // Fixed stack row buffer: no per-frame heap allocation.
+    // Fixed stack row buffers: precompute the per-column horizontal gradient
+    // once per frame so the pixel rows never divide inside the hot loop.
+    let rvals: [u8; 640] = [0u8; 640]
+    let bvals: [u8; 640] = [0u8; 640]
+    let xi: u32 = 0u32
+    while xi < CAM_WIDTH {
+        let r = (xi * 255u32) / CAM_WIDTH
+        let idx = xi.to_u64()
+        rvals[idx] = r.to_u8()
+        bvals[idx] = (255u32 - r).to_u8()
+        xi += 1u32
+    }
     let row: [u8; 640] = [0u8; 640]
     for y in 0u32..CAM_HEIGHT {
         let even_y = (y & 1u32) == 0u32
-        let g = (y * 255u32) / CAM_HEIGHT
+        let g8 = ((y * 255u32) / CAM_HEIGHT).to_u8()
         let in_box_y = y >= by && y < by + 96u32
-        for x in 0u32..CAM_WIDTH {
-            let r = (x * 255u32) / CAM_WIDTH
-            let b = 255u32 - r
-            let v: u32 = if in_box_y && x >= bx && x < bx + 96u32 {
-                250u32
-            } else if even_y {
-                if (x & 1u32) == 0u32 { g } else { r }
-            } else {
-                if (x & 1u32) == 0u32 { b } else { g }
+        let xp: u64 = 0u64
+        if even_y {
+            while xp + 4u64 <= 320u64 {
+                let base = xp * 2u64
+                row[base] = g8
+                row[base + 1u64] = rvals[base + 1u64]
+                row[base + 2u64] = g8
+                row[base + 3u64] = rvals[base + 3u64]
+                row[base + 4u64] = g8
+                row[base + 5u64] = rvals[base + 5u64]
+                row[base + 6u64] = g8
+                row[base + 7u64] = rvals[base + 7u64]
+                xp += 4u64
             }
-            row[x.to_u64()] = v.to_u8()
+            while xp < 320u64 {
+                let base = xp * 2u64
+                row[base] = g8
+                row[base + 1u64] = rvals[base + 1u64]
+                xp += 1u64
+            }
+        } else {
+            while xp + 4u64 <= 320u64 {
+                let base = xp * 2u64
+                row[base] = bvals[base]
+                row[base + 1u64] = g8
+                row[base + 2u64] = bvals[base + 2u64]
+                row[base + 3u64] = g8
+                row[base + 4u64] = bvals[base + 4u64]
+                row[base + 5u64] = g8
+                row[base + 6u64] = bvals[base + 6u64]
+                row[base + 7u64] = g8
+                xp += 4u64
+            }
+            while xp < 320u64 {
+                let base = xp * 2u64
+                row[base] = bvals[base]
+                row[base + 1u64] = g8
+                xp += 1u64
+            }
+        }
+        if in_box_y {
+            let xb: u32 = bx
+            while xb < bx + 96u32 {
+                row[xb.to_u64()] = 250u8
+                xb += 1u32
+            }
         }
         vm.write_bytes(rt.cam_buffer_ea + y * CAM_WIDTH, row[0u64..640u64])
     }
@@ -486,6 +532,8 @@ pub fn HardwareRuntime.usbd_detach_device(mut rt: HardwareRuntime, device_id: u3
     CELL_USBD_ERROR_NO_DEVICE
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn usbd_has_device(rt: HardwareRuntime, device_id: u32) -> bool {
     for i in 0u64..CELL_USBD_MAX_DEVICES {
         if rt.usbd_devices[i].in_use && rt.usbd_devices[i].device_id == device_id {
@@ -495,6 +543,8 @@ priv fn usbd_has_device(rt: HardwareRuntime, device_id: u32) -> bool {
     false
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn usbd_has_pipe(rt: HardwareRuntime, pipe_id: u32) -> bool {
     for i in 0u64..CELL_USBD_MAX_PIPES {
         if rt.usbd_pipes[i].in_use && rt.usbd_pipes[i].pipe_id == pipe_id {

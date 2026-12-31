@@ -134,14 +134,23 @@ priv fn md5_compress(
     at: u64,
     mut w: [u32; 16],
 ) {
-    let i: u64 = 0u64
-    while i < 16u64 {
-        w[i] = std.bytes.load_u32_le(block, at + i * 4u64)
-        w[i + 1u64] = std.bytes.load_u32_le(block, at + (i + 1u64) * 4u64)
-        w[i + 2u64] = std.bytes.load_u32_le(block, at + (i + 2u64) * 4u64)
-        w[i + 3u64] = std.bytes.load_u32_le(block, at + (i + 3u64) * 4u64)
-        i += 4u64
-    }
+    // Fully unrolled little-endian 16-word message schedule load.
+    w[0] = std.bytes.load_u32_le(block, at)
+    w[1] = std.bytes.load_u32_le(block, at + 4u64)
+    w[2] = std.bytes.load_u32_le(block, at + 8u64)
+    w[3] = std.bytes.load_u32_le(block, at + 12u64)
+    w[4] = std.bytes.load_u32_le(block, at + 16u64)
+    w[5] = std.bytes.load_u32_le(block, at + 20u64)
+    w[6] = std.bytes.load_u32_le(block, at + 24u64)
+    w[7] = std.bytes.load_u32_le(block, at + 28u64)
+    w[8] = std.bytes.load_u32_le(block, at + 32u64)
+    w[9] = std.bytes.load_u32_le(block, at + 36u64)
+    w[10] = std.bytes.load_u32_le(block, at + 40u64)
+    w[11] = std.bytes.load_u32_le(block, at + 44u64)
+    w[12] = std.bytes.load_u32_le(block, at + 48u64)
+    w[13] = std.bytes.load_u32_le(block, at + 52u64)
+    w[14] = std.bytes.load_u32_le(block, at + 56u64)
+    w[15] = std.bytes.load_u32_le(block, at + 60u64)
 
     let a0 = h[0]
     let b0 = h[1]

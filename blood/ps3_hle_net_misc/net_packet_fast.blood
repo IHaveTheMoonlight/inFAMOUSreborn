@@ -262,6 +262,17 @@ pub fn native_misc_inet_checksum16(data: [u8], len: u32) -> u16 {
         let lo0 = std.simd.i32x8.reduce_add(lo_acc).to_u32()
             + std.simd.i32x8.reduce_add(lo_acc2).to_u32()
         sum += (hi0 << 8u32) + lo0
+        while i + 16u64 <= block_end {
+            sum += std.bytes.load_u16_be(data, i).to_u32()
+                + std.bytes.load_u16_be(data, i + 2u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 4u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 6u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 8u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 10u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 12u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 14u64).to_u32()
+            i += 16u64
+        }
         while i + 8u64 <= block_end {
             sum += std.bytes.load_u16_be(data, i).to_u32()
                 + std.bytes.load_u16_be(data, i + 2u64).to_u32()
@@ -391,6 +402,25 @@ pub fn native_misc_lz_copy_match(
     let write_pos = pos
     let remaining = n
     if d >= 8u64 {
+        while remaining >= 32u64 {
+            let v0 = std.bytes.load_u64_le(dst, src_pos)
+            std.bytes.store_u64_le_slice(mut dst, write_pos, v0)
+            src_pos += 8u64
+            write_pos += 8u64
+            let v1 = std.bytes.load_u64_le(dst, src_pos)
+            std.bytes.store_u64_le_slice(mut dst, write_pos, v1)
+            src_pos += 8u64
+            write_pos += 8u64
+            let v2 = std.bytes.load_u64_le(dst, src_pos)
+            std.bytes.store_u64_le_slice(mut dst, write_pos, v2)
+            src_pos += 8u64
+            write_pos += 8u64
+            let v3 = std.bytes.load_u64_le(dst, src_pos)
+            std.bytes.store_u64_le_slice(mut dst, write_pos, v3)
+            src_pos += 8u64
+            write_pos += 8u64
+            remaining -= 32u64
+        }
         while remaining >= 8u64 {
             let v = std.bytes.load_u64_le(dst, src_pos)
             std.bytes.store_u64_le_slice(mut dst, write_pos, v)
@@ -399,6 +429,25 @@ pub fn native_misc_lz_copy_match(
             remaining -= 8u64
         }
     } else if d >= 4u64 {
+        while remaining >= 16u64 {
+            let v0 = std.bytes.load_u32_le(dst, src_pos)
+            std.bytes.store_u32_le_slice(mut dst, write_pos, v0)
+            src_pos += 4u64
+            write_pos += 4u64
+            let v1 = std.bytes.load_u32_le(dst, src_pos)
+            std.bytes.store_u32_le_slice(mut dst, write_pos, v1)
+            src_pos += 4u64
+            write_pos += 4u64
+            let v2 = std.bytes.load_u32_le(dst, src_pos)
+            std.bytes.store_u32_le_slice(mut dst, write_pos, v2)
+            src_pos += 4u64
+            write_pos += 4u64
+            let v3 = std.bytes.load_u32_le(dst, src_pos)
+            std.bytes.store_u32_le_slice(mut dst, write_pos, v3)
+            src_pos += 4u64
+            write_pos += 4u64
+            remaining -= 16u64
+        }
         while remaining >= 4u64 {
             let v = std.bytes.load_u32_le(dst, src_pos)
             std.bytes.store_u32_le_slice(mut dst, write_pos, v)
@@ -407,6 +456,25 @@ pub fn native_misc_lz_copy_match(
             remaining -= 4u64
         }
     } else {
+        while remaining >= 8u64 {
+            let v0 = std.bytes.load_u16_le(dst, src_pos)
+            std.bytes.store_u16_le_slice(mut dst, write_pos, v0)
+            src_pos += 2u64
+            write_pos += 2u64
+            let v1 = std.bytes.load_u16_le(dst, src_pos)
+            std.bytes.store_u16_le_slice(mut dst, write_pos, v1)
+            src_pos += 2u64
+            write_pos += 2u64
+            let v2 = std.bytes.load_u16_le(dst, src_pos)
+            std.bytes.store_u16_le_slice(mut dst, write_pos, v2)
+            src_pos += 2u64
+            write_pos += 2u64
+            let v3 = std.bytes.load_u16_le(dst, src_pos)
+            std.bytes.store_u16_le_slice(mut dst, write_pos, v3)
+            src_pos += 2u64
+            write_pos += 2u64
+            remaining -= 8u64
+        }
         while remaining >= 2u64 {
             let v = std.bytes.load_u16_le(dst, src_pos)
             std.bytes.store_u16_le_slice(mut dst, write_pos, v)

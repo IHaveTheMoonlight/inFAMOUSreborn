@@ -19,6 +19,18 @@ pub fn write_fixed_cstr(mut vm: ps3_vm.GuestVm, addr: u32, s: str, max_bytes: u6
     if addr == 0u32 || max_bytes == 0u64 { return }
     let raw: [u8] = s
     let copy_len = if raw.len() < max_bytes { raw.len() } else { max_bytes - 1u64 }
+    // Common fixed-field sizes bulk-copy through a stack staging buffer so a
+    // single guest write replaces hundreds of per-byte VM stores.
+    if max_bytes <= 1024u64 {
+        let buf: [u8; 1024] = [0u8; 1024]
+        let i: u64 = 0u64
+        while i < copy_len {
+            buf[i] = raw[i]
+            i += 1u64
+        }
+        vm.write_bytes(addr, buf[0u64..max_bytes])
+        return
+    }
     for i in 0u64..copy_len {
         vm.write_u8(addr + i.to_u32(), raw[i])
     }
@@ -41,6 +53,8 @@ pub fn truncate_str(s: str, max_len: u64) -> str {
     bytes_range_to_str(raw, 0u64, max_len)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn ascii_lower_byte(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 {

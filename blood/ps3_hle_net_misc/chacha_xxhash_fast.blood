@@ -213,6 +213,18 @@ pub fn native_misc_chacha20_xor(
             std.simd.u8x32.store_slice(s3v ^ k3v, mut dst, pos + 96u64)
         } else {
             let j: u64 = 0u64
+            while j + 32u64 <= take {
+                let sv = std.simd.u8x32.load_slice(src, pos + j)
+                let kv = std.simd.u8x32.load_slice(ks, j)
+                std.simd.u8x32.store_slice(sv ^ kv, mut dst, pos + j)
+                j += 32u64
+            }
+            while j + 16u64 <= take {
+                let sv = std.simd.u8x16.load_slice(src, pos + j)
+                let kv = std.simd.u8x16.load_slice(ks, j)
+                std.simd.u8x16.store_slice(sv ^ kv, mut dst, pos + j)
+                j += 16u64
+            }
             while j < take {
                 dst[pos + j] = src[pos + j] ^ ks[j]
                 j += 1u64
@@ -375,6 +387,27 @@ pub fn native_misc_siphash24(
     let v3: u64 = 0x7465646279746573u64 ^ k1
 
     let pos: u64 = 0u64
+    while pos + 16u64 <= n {
+        let m0 = std.bytes.load_u64_le(data, pos)
+        v3 = v3 ^ m0
+        let (a0, a1, a2, a3) = cha_sip_round(v0, v1, v2, v3)
+        let (a4, a5, a6, a7) = cha_sip_round(a0, a1, a2, a3)
+        v0 = a4
+        v1 = a5
+        v2 = a6
+        v3 = a7
+        v0 = v0 ^ m0
+        let m1 = std.bytes.load_u64_le(data, pos + 8u64)
+        v3 = v3 ^ m1
+        let (b0, b1, b2, b3) = cha_sip_round(v0, v1, v2, v3)
+        let (b4, b5, b6, b7) = cha_sip_round(b0, b1, b2, b3)
+        v0 = b4
+        v1 = b5
+        v2 = b6
+        v3 = b7
+        v0 = v0 ^ m1
+        pos += 16u64
+    }
     while pos + 8u64 <= n {
         let m = std.bytes.load_u64_le(data, pos)
         v3 = v3 ^ m

@@ -175,46 +175,20 @@ pub fn native_codec_stereo_midside_decode_i32(
     }
 
     let i: u64 = 0u64
+    let one = std.simd.i32x8.splat(1i32)
     while i + 8u64 <= n {
-        let s0 = side[i].to_i64()
-        let m0 = (mid[i].to_i64() << 1i64) | (s0 & 1i64)
-        left[i] = ((m0 + s0) >> 1i64).to_i32()
-        right[i] = ((m0 - s0) >> 1i64).to_i32()
-        let d1 = i + 1u64
-        let s1 = side[d1].to_i64()
-        let m1 = (mid[d1].to_i64() << 1i64) | (s1 & 1i64)
-        left[d1] = ((m1 + s1) >> 1i64).to_i32()
-        right[d1] = ((m1 - s1) >> 1i64).to_i32()
-        let d2 = i + 2u64
-        let s2 = side[d2].to_i64()
-        let m2 = (mid[d2].to_i64() << 1i64) | (s2 & 1i64)
-        left[d2] = ((m2 + s2) >> 1i64).to_i32()
-        right[d2] = ((m2 - s2) >> 1i64).to_i32()
-        let d3 = i + 3u64
-        let s3 = side[d3].to_i64()
-        let m3 = (mid[d3].to_i64() << 1i64) | (s3 & 1i64)
-        left[d3] = ((m3 + s3) >> 1i64).to_i32()
-        right[d3] = ((m3 - s3) >> 1i64).to_i32()
-        let d4 = i + 4u64
-        let s4 = side[d4].to_i64()
-        let m4 = (mid[d4].to_i64() << 1i64) | (s4 & 1i64)
-        left[d4] = ((m4 + s4) >> 1i64).to_i32()
-        right[d4] = ((m4 - s4) >> 1i64).to_i32()
-        let d5 = i + 5u64
-        let s5 = side[d5].to_i64()
-        let m5 = (mid[d5].to_i64() << 1i64) | (s5 & 1i64)
-        left[d5] = ((m5 + s5) >> 1i64).to_i32()
-        right[d5] = ((m5 - s5) >> 1i64).to_i32()
-        let d6 = i + 6u64
-        let s6 = side[d6].to_i64()
-        let m6 = (mid[d6].to_i64() << 1i64) | (s6 & 1i64)
-        left[d6] = ((m6 + s6) >> 1i64).to_i32()
-        right[d6] = ((m6 - s6) >> 1i64).to_i32()
-        let d7 = i + 7u64
-        let s7 = side[d7].to_i64()
-        let m7 = (mid[d7].to_i64() << 1i64) | (s7 & 1i64)
-        left[d7] = ((m7 + s7) >> 1i64).to_i32()
-        right[d7] = ((m7 - s7) >> 1i64).to_i32()
+        // Exact i64 mid/side identity in wrapping i32 lanes:
+        //   left  = mid + (side >> 1) + (side & 1)
+        //   right = mid - (side >> 1)
+        // avoids 64-bit shifts and matches arithmetic right shift on odd values.
+        let mv = std.simd.i32x8.load_slice(mid, i)
+        let sv = std.simd.i32x8.load_slice(side, i)
+        let sh = sv >> one
+        let odd = sv & one
+        let lv = std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(mv, sh), odd)
+        let rv = std.simd.i32x8.wrapping_sub(mv, sh)
+        std.simd.i32x8.store_slice(lv, mut left, i)
+        std.simd.i32x8.store_slice(rv, mut right, i)
         i = i + 8u64
     }
     while i + 4u64 <= n {

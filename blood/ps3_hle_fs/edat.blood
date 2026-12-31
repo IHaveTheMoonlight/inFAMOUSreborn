@@ -99,6 +99,9 @@ pub fn EdatError.message(e: EdatError) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn is_npd_bytes(data: [u8]) -> bool {
     data.len() >= 4u64 && data[0] == 78u8 && data[1] == 80u8 && data[2] == 68u8 && data[3] == 0u8
 }
@@ -119,12 +122,9 @@ pub fn parse_npd_header(data: [u8]) -> NpdHeader fails { EdatError } {
         fail .BadMagic
     }
     let content_id: [u8; 48] = [0u8; 48]
-    let ci: u64 = 0u64
-    while ci < 48u64 {
-        let cv = std.simd.u8x16.load_slice(data, 0x10u64 + ci)
-        std.simd.u8x16.store_slice(cv, mut content_id, ci)
-        ci = ci + 16u64
-    }
+    std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(data, 0x10u64), mut content_id, 0u64)
+    std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(data, 0x20u64), mut content_id, 16u64)
+    std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(data, 0x30u64), mut content_id, 32u64)
     let digest: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(data, 0x40u64))
     let title_hash: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(data, 0x50u64))
     let dev_hash: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(data, 0x60u64))
@@ -144,14 +144,23 @@ pub fn parse_npd_header(data: [u8]) -> NpdHeader fails { EdatError } {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn NpdHeader.is_sdat(hdr: NpdHeader) -> bool {
     (hdr.flags & SDAT_FLAG) != 0u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn NpdHeader.is_compressed(hdr: NpdHeader) -> bool {
     (hdr.flags & EDAT_COMPRESSED_FLAG) != 0u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn NpdHeader.has_encrypted_key(hdr: NpdHeader) -> bool {
     (hdr.flags & EDAT_ENCRYPTED_KEY_FLAG) != 0u32
 }

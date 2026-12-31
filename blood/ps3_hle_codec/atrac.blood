@@ -540,6 +540,49 @@ priv fn clamp_pcm(x: f32) -> f32 {
     if x > 1.999f32 { 1.999f32 } else if x < -1.999f32 { -1.999f32 } else { x }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_f32_slice(mut out: [f32], n: u64) {
+    let z = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        std.simd.f32x8.store_slice(z, mut out, i)
+        std.simd.f32x8.store_slice(z, mut out, i + 8u64)
+        std.simd.f32x8.store_slice(z, mut out, i + 16u64)
+        std.simd.f32x8.store_slice(z, mut out, i + 24u64)
+        i = i + 32u64
+    }
+    while i + 8u64 <= n {
+        std.simd.f32x8.store_slice(z, mut out, i)
+        i = i + 8u64
+    }
+    while i < n {
+        out[i] = 0.0f32
+        i = i + 1u64
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn clamp_pcm_into(src: [f32], mut dst: [f32], n: u64) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        // NaN and +/-inf both fail v - v == 0; clamp_pcm maps them to 0.
+        let nonfinite = std.simd.f32x8.sub(v, v) != zero
+        let clamped = std.simd.f32x8.clamp(v, -1.999f32, 1.999f32)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(nonfinite, zero, clamped), mut dst, i)
+        i = i + 8u64
+    }
+    while i < n {
+        dst[i] = clamp_pcm(src[i])
+        i = i + 1u64
+    }
+}
+
 // ============================================================================
 // Pure-Blood ATRAC3 / ATRAC3+ Frame Decoder State
 // ============================================================================
@@ -586,13 +629,12 @@ pub fn AtracDecoder.new(codec_id: u32, channels: u32, block_align: u32) -> Atrac
 }
 
 pub fn AtracDecoder.flush(mut dec: AtracDecoder) {
-    for i in 0u64..dec.overlap_lo.len() {
-        dec.overlap_lo[i] = 0.0f32
-        dec.overlap_hi[i] = 0.0f32
-    }
-    for i in 0u64..dec.qmf_delay.len() {
-        dec.qmf_delay[i] = 0.0f32
-    }
+    let lo_n = dec.overlap_lo.len()
+    let hi_n = dec.overlap_hi.len()
+    let qd_n = dec.qmf_delay.len()
+    zero_f32_slice(mut dec.overlap_lo.items.slice_mut(0u64, lo_n), lo_n)
+    zero_f32_slice(mut dec.overlap_hi.items.slice_mut(0u64, hi_n), hi_n)
+    zero_f32_slice(mut dec.qmf_delay.items.slice_mut(0u64, qd_n), qd_n)
 }
 
 // Decodes one ATRAC3/ATRAC3+ packet into planar float PCM [ch][samples_per_frame].
@@ -607,10 +649,8 @@ pub fn AtracDecoder.decode_packet(
 ) -> i32 {
     let spf = dec.samples_per_frame
     if packet.len() == 0u64 {
-        for i in 0u64..spf {
-            out_ch0[i] = 0.0f32
-            if dec.channels == 2u32 { out_ch1[i] = 0.0f32 }
-        }
+        zero_f32_slice(mut out_ch0, spf)
+        if dec.channels == 2u32 { zero_f32_slice(mut out_ch1, spf) }
         return spf.to_i32()
     }
 
@@ -624,10 +664,8 @@ pub fn AtracDecoder.decode_packet(
     }
     if !nonzero {
         dec.flush()
-        for i in 0u64..spf {
-            out_ch0[i] = 0.0f32
-            if dec.channels == 2u32 { out_ch1[i] = 0.0f32 }
-        }
+        zero_f32_slice(mut out_ch0, spf)
+        if dec.channels == 2u32 { zero_f32_slice(mut out_ch1, spf) }
         return spf.to_i32()
     }
 
@@ -698,13 +736,10 @@ pub fn AtracDecoder.decode_packet(
             atrac_iqmf(time_lo[0u64..128u64], time_hi[0u64..128u64], 128u64, mut synth, mut delay_arr, dec.qmf_win)
 
             let base_out = blk * 256u64
-            for i in 0u64..256u64 {
-                let smp = clamp_pcm(synth[i])
-                if ch == 0u32 {
-                    out_ch0[base_out + i] = smp
-                } else {
-                    out_ch1[base_out + i] = smp
-                }
+            if ch == 0u32 {
+                clamp_pcm_into(synth[0u64..256u64], mut out_ch0[base_out..base_out + 256u64], 256u64)
+            } else {
+                clamp_pcm_into(synth[0u64..256u64], mut out_ch1[base_out..base_out + 256u64], 256u64)
             }
         }
 

@@ -233,12 +233,26 @@ pub fn crc32_update(crc_init: u32, data: [u8]) -> u32 {
     let n = data.len()
     let t0 = CRC32_TABLE
     if n >= 32u64 {
-        // Slicing-by-4 with precomputed const tables: 4 parallel L1 lookups/iter, zero init cost.
+        // Slicing-by-4 with precomputed const tables, two 4-byte chunks per
+        // iteration to halve loop-control overhead with zero init cost.
         let t1 = CRC32_T1
         let t2 = CRC32_T2
         let t3 = CRC32_T3
         let end4 = n & 0xFFFFFFFFFFFFFFFCu64
         let i: u64 = 0u64
+        while i + 8u64 <= end4 {
+            let w0 = std.bytes.load_u32_le(data, i) ^ crc
+            crc = t3[(w0 & 0xFFu32).to_u64()]
+                ^ t2[((w0 >> 8u32) & 0xFFu32).to_u64()]
+                ^ t1[((w0 >> 16u32) & 0xFFu32).to_u64()]
+                ^ t0[(w0 >> 24u32).to_u64()]
+            let w1 = std.bytes.load_u32_le(data, i + 4u64) ^ crc
+            crc = t3[(w1 & 0xFFu32).to_u64()]
+                ^ t2[((w1 >> 8u32) & 0xFFu32).to_u64()]
+                ^ t1[((w1 >> 16u32) & 0xFFu32).to_u64()]
+                ^ t0[(w1 >> 24u32).to_u64()]
+            i = i + 8u64
+        }
         while i < end4 {
             let w = std.bytes.load_u32_le(data, i) ^ crc
             crc = t3[(w & 0xFFu32).to_u64()]
@@ -314,6 +328,87 @@ priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     } else {
         c
     }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn i16_abs(v: simd<i16, 16>) -> simd<i16, 16> {
+    let zero = std.simd.i16x16.splat(0i16)
+    std.simd.i16x16.max(v, std.simd.i16x16.wrapping_sub(zero, v))
+}
+
+// Pass-7: 16-lane PNG Paeth predictor in i16x16 (exact range -510..510).
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn paeth_predictor_i16x16(av: simd<u8, 16>, bv: simd<u8, 16>, cv: simd<u8, 16>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.widen_u8(av)
+    let b = std.simd.i16x16.widen_u8(bv)
+    let c = std.simd.i16x16.widen_u8(cv)
+    let p = std.simd.i16x16.wrapping_sub(std.simd.i16x16.wrapping_add(a, b), c)
+    let pa = i16_abs(std.simd.i16x16.wrapping_sub(p, a))
+    let pb = i16_abs(std.simd.i16x16.wrapping_sub(p, b))
+    let pc = i16_abs(std.simd.i16x16.wrapping_sub(p, c))
+    let m1 = (pa <= pb) & (pa <= pc)
+    let m2 = pb <= pc
+    std.simd.i16x16.select(m1, a, std.simd.i16x16.select(m2, b, c))
+}
+
+// Pack two i16x16 predictor vectors (values 0..255) into one u8x32.
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn pack_i16x16_pair_u8x32(lo: simd<i16, 16>, hi: simd<i16, 16>) -> simd<u8, 32> {
+    let tmp0: [u8; 32] = [0u8; 32]
+    let tmp1: [u8; 32] = [0u8; 32]
+    std.simd.i16x16.store(lo, mut tmp0, 0u64)
+    std.simd.i16x16.store(hi, mut tmp1, 0u64)
+    let idx_lo = std.simd.u8x32.from_array([
+        0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8,
+        16u8, 18u8, 20u8, 22u8, 24u8, 26u8, 28u8, 30u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ])
+    let idx_hi = std.simd.u8x32.from_array([
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8,
+        16u8, 18u8, 20u8, 22u8, 24u8, 26u8, 28u8, 30u8,
+    ])
+    let mask_hi = std.simd.boolx32.from_array([
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+        true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true,
+    ])
+    let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(tmp0, 0u64), idx_lo)
+    let v1 = std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(tmp1, 0u64), idx_hi)
+    std.simd.u8x32.select(mask_hi, v1, v0)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn paeth_predictor_32(
+    a: [u8],
+    a_at: u64,
+    b: [u8],
+    b_at: u64,
+    c: [u8],
+    c_at: u64,
+) -> simd<u8, 32> {
+    let lo = paeth_predictor_i16x16(
+        std.simd.u8x16.load_slice(a, a_at),
+        std.simd.u8x16.load_slice(b, b_at),
+        std.simd.u8x16.load_slice(c, c_at),
+    )
+    let hi = paeth_predictor_i16x16(
+        std.simd.u8x16.load_slice(a, a_at + 16u64),
+        std.simd.u8x16.load_slice(b, b_at + 16u64),
+        std.simd.u8x16.load_slice(c, c_at + 16u64),
+    )
+    pack_i16x16_pair_u8x32(lo, hi)
 }
 
 @budget(max_heap_allocs: 0)
@@ -707,11 +802,21 @@ priv fn choose_best_filter(row: [u8], prev: [u8], has_prev: bool, bpp: u64) -> u
             s1 = s1 + std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(zero32, d1, ones32)).to_u64()
             s2 = s2 + std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(zero32, d2, ones32)).to_u64()
             s3 = s3 + std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(zero32, d3, ones32)).to_u64()
-            let k = i
-            while k < i + 32u64 {
-                s4 = s4 + abs_diff_u8(row[k], paeth_predictor(row[k - bpp], prev[k], prev[k - bpp]))
-                k = k + 1u64
-            }
+            let xv0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(row, i))
+            let pv0 = paeth_predictor_i16x16(
+                std.simd.u8x16.load_slice(row, i - bpp),
+                std.simd.u8x16.load_slice(prev, i),
+                std.simd.u8x16.load_slice(prev, i - bpp),
+            )
+            s4 = s4 + std.simd.i16x16.reduce_add(i16_abs(std.simd.i16x16.wrapping_sub(xv0, pv0))).to_u64()
+            let i16 = i + 16u64
+            let xv1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(row, i16))
+            let pv1 = paeth_predictor_i16x16(
+                std.simd.u8x16.load_slice(row, i16 - bpp),
+                std.simd.u8x16.load_slice(prev, i16),
+                std.simd.u8x16.load_slice(prev, i16 - bpp),
+            )
+            s4 = s4 + std.simd.i16x16.reduce_add(i16_abs(std.simd.i16x16.wrapping_sub(xv1, pv1))).to_u64()
             i = i + 32u64
         }
         while i < n {
@@ -1448,16 +1553,11 @@ priv fn encode_filtered_into(
                     dst[out_off + i] = cur_v[i] - prev_v[i]
                 }
                 let i = lead
-                while i + 8u64 <= row_bytes {
-                    dst[out_off + i] = cur_v[i] - paeth_predictor(cur_v[i - bpp], prev_v[i], prev_v[i - bpp])
-                    dst[out_off + i + 1u64] = cur_v[i + 1u64] - paeth_predictor(cur_v[i + 1u64 - bpp], prev_v[i + 1u64], prev_v[i + 1u64 - bpp])
-                    dst[out_off + i + 2u64] = cur_v[i + 2u64] - paeth_predictor(cur_v[i + 2u64 - bpp], prev_v[i + 2u64], prev_v[i + 2u64 - bpp])
-                    dst[out_off + i + 3u64] = cur_v[i + 3u64] - paeth_predictor(cur_v[i + 3u64 - bpp], prev_v[i + 3u64], prev_v[i + 3u64 - bpp])
-                    dst[out_off + i + 4u64] = cur_v[i + 4u64] - paeth_predictor(cur_v[i + 4u64 - bpp], prev_v[i + 4u64], prev_v[i + 4u64 - bpp])
-                    dst[out_off + i + 5u64] = cur_v[i + 5u64] - paeth_predictor(cur_v[i + 5u64 - bpp], prev_v[i + 5u64], prev_v[i + 5u64 - bpp])
-                    dst[out_off + i + 6u64] = cur_v[i + 6u64] - paeth_predictor(cur_v[i + 6u64 - bpp], prev_v[i + 6u64], prev_v[i + 6u64 - bpp])
-                    dst[out_off + i + 7u64] = cur_v[i + 7u64] - paeth_predictor(cur_v[i + 7u64 - bpp], prev_v[i + 7u64], prev_v[i + 7u64 - bpp])
-                    i = i + 8u64
+                while i + 32u64 <= row_bytes {
+                    let pred = paeth_predictor_32(cur_v, i - bpp, prev_v, i, prev_v, i - bpp)
+                    let cv = std.simd.u8x32.load_slice(cur_v, i)
+                    std.simd.u8x32.store_slice(std.simd.u8x32.wrapping_sub(cv, pred), mut dst, out_off + i)
+                    i = i + 32u64
                 }
                 while i < row_bytes {
                     dst[out_off + i] = cur_v[i] - paeth_predictor(cur_v[i - bpp], prev_v[i], prev_v[i - bpp])
@@ -1466,16 +1566,11 @@ priv fn encode_filtered_into(
             } else {
                 let _ = std.slice.copy_from(mut dst[out_off..out_off + lead], cur_v[0u64..lead])
                 let i = lead
-                while i + 8u64 <= row_bytes {
-                    dst[out_off + i] = cur_v[i] - cur_v[i - bpp]
-                    dst[out_off + i + 1u64] = cur_v[i + 1u64] - cur_v[i + 1u64 - bpp]
-                    dst[out_off + i + 2u64] = cur_v[i + 2u64] - cur_v[i + 2u64 - bpp]
-                    dst[out_off + i + 3u64] = cur_v[i + 3u64] - cur_v[i + 3u64 - bpp]
-                    dst[out_off + i + 4u64] = cur_v[i + 4u64] - cur_v[i + 4u64 - bpp]
-                    dst[out_off + i + 5u64] = cur_v[i + 5u64] - cur_v[i + 5u64 - bpp]
-                    dst[out_off + i + 6u64] = cur_v[i + 6u64] - cur_v[i + 6u64 - bpp]
-                    dst[out_off + i + 7u64] = cur_v[i + 7u64] - cur_v[i + 7u64 - bpp]
-                    i = i + 8u64
+                while i + 32u64 <= row_bytes {
+                    let cv = std.simd.u8x32.load_slice(cur_v, i)
+                    let av = std.simd.u8x32.load_slice(cur_v, i - bpp)
+                    std.simd.u8x32.store_slice(std.simd.u8x32.wrapping_sub(cv, av), mut dst, out_off + i)
+                    i = i + 32u64
                 }
                 while i < row_bytes {
                     dst[out_off + i] = cur_v[i] - cur_v[i - bpp]

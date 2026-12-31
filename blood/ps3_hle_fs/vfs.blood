@@ -41,6 +41,40 @@ priv fn is_slash_byte(b: u8) -> bool {
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
+priv fn has_upper_or_backslash(raw: [u8]) -> bool {
+    let n = raw.len()
+    let bs32 = std.simd.u8x32.splat(92u8)
+    let bs16 = std.simd.u8x16.splat(92u8)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let bad = (v == bs32) | std.simd.u8x32.in_range(v, 65u8, 90u8)
+        if std.simd.boolx32.bitmask(bad) != 0u32 {
+            return true
+        }
+        i = i + 32u64
+    }
+    if i + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(raw, i)
+        let bad = (v == bs16) | std.simd.u8x16.in_range(v, 65u8, 90u8)
+        if std.simd.boolx16.bitmask(bad) != 0u32 {
+            return true
+        }
+        i = i + 16u64
+    }
+    while i < n {
+        let ch = raw[i]
+        if ch == 92u8 || (ch >= 65u8 && ch <= 90u8) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn has_backslash(raw: [u8]) -> bool {
     let n = raw.len()
     let needle32 = std.simd.u8x32.splat(92u8)
@@ -172,6 +206,7 @@ priv fn normalize_slashes(p: str) -> str {
 
 // Fast check: true if `raw` has no '\', no leading/trailing '/', no '//', and no '.'/'..' segments.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn is_clean_rel_bytes(raw: [u8]) -> bool {
     let n = raw.len()
@@ -181,12 +216,12 @@ priv fn is_clean_rel_bytes(raw: [u8]) -> bool {
     if is_slash_byte(raw[0]) || is_slash_byte(raw[n - 1u64]) {
         return false
     }
+    if has_backslash(raw) {
+        return false
+    }
     let seg_start: u64 = 0u64
     for i in 0u64..n {
         let ch = raw[i]
-        if ch == 92u8 {
-            return false
-        }
         if ch == 47u8 {
             let slen = i - seg_start
             if slen == 0u64 {
@@ -213,6 +248,7 @@ priv fn is_clean_rel_bytes(raw: [u8]) -> bool {
 
 // Fast check: true if `raw` is already a canonical lowercase PS3 key ("/a/b/c", no '\', no '//', no '.'/'..', no A-Z).
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn is_clean_lower_ps3_key(raw: [u8]) -> bool {
     let n = raw.len()
@@ -225,12 +261,12 @@ priv fn is_clean_lower_ps3_key(raw: [u8]) -> bool {
     if raw[n - 1u64] == 47u8 {
         return false
     }
+    if has_upper_or_backslash(raw) {
+        return false
+    }
     let seg_start: u64 = 1u64
     for i in 1u64..n {
         let ch = raw[i]
-        if ch == 92u8 || (ch >= 65u8 && ch <= 90u8) {
-            return false
-        }
         if ch == 47u8 {
             let slen = i - seg_start
             if slen == 0u64 {
@@ -513,6 +549,7 @@ priv fn base_name_of(path: str) -> str {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn is_windows_drive_prefix(s: str) -> bool {
     let raw: [u8] = s
@@ -588,7 +625,9 @@ pub fn VfsManager.list_mounts(vfs: VfsManager) -> Vec<VfsMount> {
     out
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn is_absolute_host_path(p: str) -> bool {
     let raw: [u8] = p
     if raw.len() == 0u64 { return false }
@@ -598,7 +637,9 @@ priv fn is_absolute_host_path(p: str) -> bool {
 
 // Compare `ps3_raw` (treating a missing leading slash as present and '\' as '/') against `pref_raw[0..plen]`
 // case-insensitively with zero allocations.
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn mount_prefix_matches(ps3_raw: [u8], has_leading_slash: bool, pref_raw: [u8], plen: u64) -> bool {
     let vlen = if has_leading_slash { ps3_raw.len() } else { ps3_raw.len() + 1u64 }
     if vlen < plen {

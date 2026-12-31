@@ -323,6 +323,25 @@ pub fn native_codec_crc16_ccitt(data: [u8], len: u32, init_crc: u32) -> i32 {
 
     let crc = init_crc & 0xFFFFu32
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let idx0 = ((crc >> 8u32) ^ data[i].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ CODEC_CRC16_TABLE[idx0.to_u64()].to_u32()
+        let idx1 = ((crc >> 8u32) ^ data[i + 1u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ CODEC_CRC16_TABLE[idx1.to_u64()].to_u32()
+        let idx2 = ((crc >> 8u32) ^ data[i + 2u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ CODEC_CRC16_TABLE[idx2.to_u64()].to_u32()
+        let idx3 = ((crc >> 8u32) ^ data[i + 3u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ CODEC_CRC16_TABLE[idx3.to_u64()].to_u32()
+        let idx4 = ((crc >> 8u32) ^ data[i + 4u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ CODEC_CRC16_TABLE[idx4.to_u64()].to_u32()
+        let idx5 = ((crc >> 8u32) ^ data[i + 5u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ CODEC_CRC16_TABLE[idx5.to_u64()].to_u32()
+        let idx6 = ((crc >> 8u32) ^ data[i + 6u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ CODEC_CRC16_TABLE[idx6.to_u64()].to_u32()
+        let idx7 = ((crc >> 8u32) ^ data[i + 7u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ CODEC_CRC16_TABLE[idx7.to_u64()].to_u32()
+        i = i + 8u64
+    }
     while i + 4u64 <= n {
         let idx0 = ((crc >> 8u32) ^ data[i].to_u32()) & 0xFFu32
         crc = ((crc << 8u32) & 0xFFFFu32) ^ CODEC_CRC16_TABLE[idx0.to_u64()].to_u32()

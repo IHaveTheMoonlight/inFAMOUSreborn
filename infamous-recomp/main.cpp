@@ -229,30 +229,46 @@ static MAIN_NOINLINE void frame_clock_on_close(void)
         __llvm_profile_write_file();
 #endif
         fflush(NULL);
+#ifdef _WIN32
         TerminateProcess(GetCurrentProcess(), 0);
+#else
+        _exit(0);
+#endif
     }
 }
-static DWORD WINAPI frame_clock(LPVOID)
+/* One-time frame-clock setup, outlined so the per-tick loop keeps its registers
+ * and instruction cache footprint focused on the wait/drain path. */
+struct frame_clock_state {
+    int uncapped_flip;
+    int rsx_ok;
+    int flat;
+    int idle_ms;
+    ULONGLONG next_tick;
+#ifdef _WIN32
+    int fast_host;
+#endif
+};
+static MAIN_NOINLINE void frame_clock_init(frame_clock_state& st)
 {
 #ifdef _WIN32
     /* The RSX pump releases guest fences and therefore sits on the critical
      * path of nearly every frame.  Keep it responsive under Windows' desktop
      * scheduler without using the starvation-prone TIME_CRITICAL class. */
     const int fast_host = getenv("PS3_FAST_HOST") != NULL;
+    st.fast_host = fast_host;
     if (fast_host)
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
     if (MAIN_UNLIKELY(s_uncapped_flip < 0)) s_uncapped_flip = present_resolve_uncapped_flip();
-    const int uncapped_flip = s_uncapped_flip;
+    st.uncapped_flip = s_uncapped_flip;
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "inFamous (BCES00220)";
 
-    int rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
+    st.rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
-            rsx_ok ? "OK -- window open" : "FAILED");
+            st.rsx_ok ? "OK -- window open" : "FAILED");
 
-    unsigned  last_flip = 0;
-    ULONGLONG next_tick = GetTickCount64();
+    st.next_tick = GetTickCount64();
 
     /* v28 (FPS): the loop slept a flat Sleep(4) after every drain, so a guest
      * that had just advanced `put` (or SPU jobs waiting on an RSX label) waited
@@ -261,15 +277,27 @@ static DWORD WINAPI frame_clock(LPVOID)
      * while this thread is idle (vm_write32 -> cellGcm_put_kick). RSX_IDLE_SLEEP=1
      * restores the flat Sleep(4). */
     const char* idle_sleep_env = getenv("RSX_IDLE_SLEEP");
-    const int s_flat = (idle_sleep_env && *idle_sleep_env == '1') ? 1 : 0;
-    int s_idle_ms = 1;
-    if (!s_flat) {   /* v90 RSX_IDLE_MS (default 1, was a fixed 4): cap on a missed put-kick */
+    st.flat = (idle_sleep_env && *idle_sleep_env == '1') ? 1 : 0;
+    st.idle_ms = 1;
+    if (!st.flat) {   /* v90 RSX_IDLE_MS (default 1, was a fixed 4): cap on a missed put-kick */
         const char* e = getenv("RSX_IDLE_MS");
-        s_idle_ms = (e && *e) ? atoi(e) : 1;
-        if (s_idle_ms < 1) s_idle_ms = 1;
-        fprintf(stderr, "[rsx] FIFO idle wait cap %d ms (RSX_IDLE_MS)\n", s_idle_ms);
+        st.idle_ms = (e && *e) ? atoi(e) : 1;
+        if (st.idle_ms < 1) st.idle_ms = 1;
+        fprintf(stderr, "[rsx] FIFO idle wait cap %d ms (RSX_IDLE_MS)\n", st.idle_ms);
     }
+}
+static DWORD WINAPI frame_clock(LPVOID)
+{
+    frame_clock_state st;
+    frame_clock_init(st);
+    const int uncapped_flip = st.uncapped_flip;
+    int rsx_ok = st.rsx_ok;
+    const int s_flat = st.flat;
+    const unsigned s_idle_ms = (unsigned)st.idle_ms;
+    unsigned last_flip = 0;
+    ULONGLONG next_tick = st.next_tick;
 #ifdef _WIN32
+    const int fast_host = st.fast_host;
     int s_prio = -1;
 #endif
     for (;;) {
@@ -281,7 +309,7 @@ static DWORD WINAPI frame_clock(LPVOID)
                                                          : (fast_host ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL)); } }
 #endif
         if (MAIN_UNLIKELY(s_flat)) Sleep(4);
-        else { g_rsx_idle_wait = 1; g_fifo_where = 1; cellGcm_fifo_kick_wait((unsigned)s_idle_ms); g_rsx_idle_wait = 0; g_fifo_where = 0; }
+        else { g_rsx_idle_wait = 1; g_fifo_where = 1; cellGcm_fifo_kick_wait(s_idle_ms); g_rsx_idle_wait = 0; g_fifo_where = 0; }
         ULONGLONG now = GetTickCount64();
 #if defined(_WIN32)
         if (MAIN_LIKELY(rsx_ok)) rsx_d3d12_heartbeat();   /* self-rate-limited to one line per 10 s */
@@ -961,11 +989,13 @@ int main(int argc, char** argv)
      * messages below); changing buffering after I/O is undefined by stdio. */
     if (const char* lf = getenv("INFAMOUS_LOG_FILE")) {
         if (*lf) {
-            freopen(lf, "w", stderr);
+            FILE* rf = freopen(lf, "w", stderr);
+            (void)rf;
 #ifdef _WIN32
             _dup2(_fileno(stderr), _fileno(stdout));
 #else
-            freopen(lf, "a", stdout);
+            rf = freopen(lf, "a", stdout);
+            (void)rf;
 #endif
         }
     }

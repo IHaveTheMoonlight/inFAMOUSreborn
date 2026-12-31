@@ -156,11 +156,13 @@ extern "C" int (*volatile g_uiov_paused_fn)(void);
 extern "C" __declspec(dllimport) unsigned long long __stdcall GetTickCount64(void);
 static int infamous_paused_probe(void)
 {
-    using infamous_clock_probe::word; using infamous_clock_probe::base;
+    using infamous_clock_probe::base;
     static uint32_t lw = 0, lr = 0; static unsigned long long tw = 0, tr = 0;
-    if (STUBS_UNLIKELY(!vm_base)) return 0;
+    const uint8_t* const vb = vm_base;
+    if (STUBS_UNLIKELY(!vb)) return 0;
     const unsigned long long now = GetTickCount64();
-    const uint32_t w = word(base + 4), r = word(base + 0x24);
+    const uint32_t w = icp_bswap32(*(const volatile uint32_t*)(vb + base + 4));
+    const uint32_t r = icp_bswap32(*(const volatile uint32_t*)(vb + base + 0x24));
     if (w != lw) { lw = w; tw = now; }
     if (r != lr) { lr = r; tr = now; }
     return tw && tr && now - tw > 300 && now - tr < 300;

@@ -168,6 +168,7 @@ static void add_vmodel(uint32_t m)
 static unsigned s_frame = 0;
 static float s_cam[3], s_cole[3];
 static uint32_t s_views[8]; static unsigned long s_vcalls[8];
+static uint32_t s_view_last = 0; static int s_view_last_idx = -1;
 static uint32_t s_slot_obj[64];
 static int16_t s_slot_idx[64];
 /* stats (10 s windows) */
@@ -177,7 +178,12 @@ static double s_t0 = 0;
 
 static int view_idx(uint32_t v)
 {
-    for (int i = 0; i < 8; i++) { if (s_views[i] == v) return i; if (!s_views[i]) { s_views[i] = v; return i; } }
+    if (CARV_LIKELY(s_view_last == v && s_view_last_idx >= 0)) return s_view_last_idx;
+    for (int i = 0; i < 8; i++) {
+        if (s_views[i] == v) { s_view_last = v; s_view_last_idx = i; return i; }
+        if (!s_views[i]) { s_views[i] = v; s_view_last = v; s_view_last_idx = i; return i; }
+    }
+    s_view_last = v; s_view_last_idx = 7;
     return 7;
 }
 static float dist3(const float* a, const float* b) { const float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2]; return std::sqrt(x*x + y*y + z*z); }
@@ -193,7 +199,7 @@ static float view_angle(const float* p)
 }
 static double now_s() { using namespace std::chrono; return duration<double>(steady_clock::now().time_since_epoch()).count(); }
 
-static void traffic_tick()
+static CARV_NOINLINE void traffic_tick()
 {
     const bool knobs = knobs_now();
     if (s_spmin > 0.0f) { const float d2 = knobs ? s_spmin2 : 2.5e7f; if (rf(EA_SPAWN_MIN2) != d2) wf(EA_SPAWN_MIN2, d2); }
@@ -255,7 +261,7 @@ static void traffic_tick()
     }
 }
 
-static void report()
+static CARV_NOINLINE void report()
 {
     const double t = now_s();
     if (s_t0 == 0) { s_t0 = t; return; }
@@ -303,7 +309,7 @@ static CARV_NOINLINE void vis_log_generic(unsigned fr, uint32_t inst, const Inst
     flags |= F_QLOG;
 }
 
-static void frame_tick(unsigned fr)
+static CARV_NOINLINE void frame_tick(unsigned fr)
 {
     s_frame = fr;
     if (CARV_LIKELY(!s_vis)) { traffic_tick(); return; }

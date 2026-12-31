@@ -13,17 +13,20 @@
 #  define ICP_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define ICP_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define ICP_NOINLINE    __attribute__((noinline))
+#  define ICP_ALWAYS_INLINE inline __attribute__((always_inline))
 #  define icp_bswap32(x)  __builtin_bswap32(x)
 #elif defined(_MSC_VER)
 #  include <stdlib.h>
 #  define ICP_LIKELY(x)   (x)
 #  define ICP_UNLIKELY(x) (x)
 #  define ICP_NOINLINE    __declspec(noinline)
+#  define ICP_ALWAYS_INLINE __forceinline
 #  define icp_bswap32(x)  _byteswap_ulong(x)
 #else
 #  define ICP_LIKELY(x)   (x)
 #  define ICP_UNLIKELY(x) (x)
 #  define ICP_NOINLINE
+#  define ICP_ALWAYS_INLINE inline
 static inline uint32_t icp_bswap32(uint32_t x) {
     return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | (x >> 24);
 }
@@ -227,6 +230,12 @@ static Clock::time_point cap_pace_inner(bool want_end, Clock::time_point pre_now
                 if (uc == 0) return want_end ? pre_now : Clock::time_point{};
                 goto paced;
             }
+            /* Forced env cap with an unchanged menu value: the settings block below
+             * is a no-op and cap_steady is already -1. */
+            if (ICP_LIKELY(cap_env_forced && uc == cap_ui_seen)) {
+                cap_steady = -1;
+                goto paced;
+            }
             if (cap_ui_seen == -3) cap_ui_seen = uc;
             const bool user_changed = (uc != cap_ui_seen);
             if (user_changed) { cap_env_forced = false; cap_ui_seen = uc; }
@@ -383,10 +392,11 @@ static ICP_NOINLINE void cap_pace_slow()
     const Clock::time_point end = cap_pace_inner(lod_on, begin_now);
     if (ICP_UNLIKELY(lod_on)) lodadapt::end(end);
 }
-static ICP_NOINLINE void cap_pace()
+/* Inline gate: ADAPT_LOD resolved off and the menu cap steady unlimited.
+ * Anything else (first init, capped frames, ADAPT_LOD, F7) takes the slow body.
+ * Inlining into the store observers removes a jump on every raw-dt store. */
+static ICP_ALWAYS_INLINE void cap_pace()
 {
-    /* Leaf fast path: ADAPT_LOD resolved off and the menu cap steady unlimited.
-     * Anything else (first init, capped frames, ADAPT_LOD, F7) takes the slow body. */
     if (ICP_LIKELY(lodadapt::on == 0 && g_ui_fps_cap == 0 && cap_steady == 0)) return;
     cap_pace_slow();
 }

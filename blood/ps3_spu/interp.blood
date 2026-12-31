@@ -220,6 +220,7 @@ pub struct SpuInsn {
     pub tgt: u32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn spu_op_name(op: SpuOp) -> str {
     match op {
         .Word => ".word",

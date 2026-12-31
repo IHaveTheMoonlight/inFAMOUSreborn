@@ -1731,6 +1731,7 @@ pub fn spu_shufb(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_co
     u128_from_le_bytes_simd(r2)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_shufb_ref(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {

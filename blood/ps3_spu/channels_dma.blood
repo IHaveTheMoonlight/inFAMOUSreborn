@@ -136,6 +136,8 @@ pub fn SpuCoherencyTracker.reserve(mut coh: SpuCoherencyTracker, spu_id: u32, ea
     coh.holders.push(SpuReservationEntry { spu_id, ea: line, active: true })
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuCoherencyTracker.release(mut coh: SpuCoherencyTracker, spu_id: u32) {
     for i in 0u64..coh.holders.len() {
         if coh.holders[i].spu_id == spu_id {
@@ -146,6 +148,8 @@ pub fn SpuCoherencyTracker.release(mut coh: SpuCoherencyTracker, spu_id: u32) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuCoherencyTracker.is_reserved(coh: SpuCoherencyTracker, addr: u32) -> bool {
     coh.reserved_lines.contains(addr & 0xFFFFFF80u32)
 }
@@ -175,6 +179,8 @@ pub fn SpuCoherencyTracker.notify_write(
     notified
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuCoherencyTracker.unregister(mut coh: SpuCoherencyTracker, spu_id: u32) {
     coh.release(spu_id)
 }
@@ -300,9 +306,32 @@ priv fn mfc_simd_copy_bytes(
         std.simd.u8x16.store(v, mut dst, dst_off + i)
         i += 16u64
     }
-    while i < len {
+    if i + 8u64 <= len {
+        std.bytes.store_u64_le_slice(
+            mut dst,
+            dst_off + i,
+            std.bytes.load_u64_le(src, src_off + i),
+        )
+        i += 8u64
+    }
+    if i + 4u64 <= len {
+        std.bytes.store_u32_le_slice(
+            mut dst,
+            dst_off + i,
+            std.bytes.load_u32_le(src, src_off + i),
+        )
+        i += 4u64
+    }
+    if i + 2u64 <= len {
+        std.bytes.store_u16_le_slice(
+            mut dst,
+            dst_off + i,
+            std.bytes.load_u16_le(src, src_off + i),
+        )
+        i += 2u64
+    }
+    if i < len {
         dst[dst_off + i] = src[src_off + i]
-        i += 1u64
     }
 }
 
@@ -765,6 +794,7 @@ priv fn mfc_run_list(
     0i32
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn mfc_list_stall_ack(
     mut spu: ps3_cpu_state.SpuContext,
@@ -795,6 +825,7 @@ pub fn mfc_list_stall_ack(
 // Primary MFC Command Execution Entry Point
 // ============================================================================
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn mfc_execute_cmd(
     mut spu: ps3_cpu_state.SpuContext,

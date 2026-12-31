@@ -71,9 +71,32 @@ priv fn raw_copy_bytes_simd(
         std.simd.u8x16.store(v, mut dst, dst_off + i)
         i += 16u64
     }
-    while i < len {
+    if i + 8u64 <= len {
+        std.bytes.store_u64_le_slice(
+            mut dst,
+            dst_off + i,
+            std.bytes.load_u64_le(src, src_off + i),
+        )
+        i += 8u64
+    }
+    if i + 4u64 <= len {
+        std.bytes.store_u32_le_slice(
+            mut dst,
+            dst_off + i,
+            std.bytes.load_u32_le(src, src_off + i),
+        )
+        i += 4u64
+    }
+    if i + 2u64 <= len {
+        std.bytes.store_u16_le_slice(
+            mut dst,
+            dst_off + i,
+            std.bytes.load_u16_le(src, src_off + i),
+        )
+        i += 2u64
+    }
+    if i < len {
         dst[dst_off + i] = src[src_off + i]
-        i += 1u64
     }
 }
 
@@ -118,9 +141,20 @@ priv fn raw_zero_bytes_simd(mut dst: [u8], dst_off: u64, len: u64) {
         std.simd.u8x16.store(z16, mut dst, dst_off + i)
         i += 16u64
     }
-    while i < len {
+    if i + 8u64 <= len {
+        std.bytes.store_u64_le_slice(mut dst, dst_off + i, 0u64)
+        i += 8u64
+    }
+    if i + 4u64 <= len {
+        std.bytes.store_u32_le_slice(mut dst, dst_off + i, 0u32)
+        i += 4u64
+    }
+    if i + 2u64 <= len {
+        std.bytes.store_u16_le_slice(mut dst, dst_off + i, 0u16)
+        i += 2u64
+    }
+    if i < len {
         dst[dst_off + i] = 0u8
-        i += 1u64
     }
 }
 

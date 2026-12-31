@@ -91,9 +91,32 @@ priv fn mfc_fast_copy_bytes(
         std.simd.u8x16.store(v, mut dst, d + i)
         i += 16u64
     }
-    while i < n {
+    if i + 8u64 <= n {
+        std.bytes.store_u64_le_slice(
+            mut dst,
+            d + i,
+            std.bytes.load_u64_le(src, s + i),
+        )
+        i += 8u64
+    }
+    if i + 4u64 <= n {
+        std.bytes.store_u32_le_slice(
+            mut dst,
+            d + i,
+            std.bytes.load_u32_le(src, s + i),
+        )
+        i += 4u64
+    }
+    if i + 2u64 <= n {
+        std.bytes.store_u16_le_slice(
+            mut dst,
+            d + i,
+            std.bytes.load_u16_le(src, s + i),
+        )
+        i += 2u64
+    }
+    if i < n {
         dst[d + i] = src[s + i]
-        i += 1u64
     }
 }
 

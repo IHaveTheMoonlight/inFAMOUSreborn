@@ -35,6 +35,9 @@ static u32 s_gcm_context_ea = 0;
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
 #include <smmintrin.h>
 #define GCM_TC_SSE41_X86 1
+#elif defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#define GCM_TC_SSE2_X86 1
 #endif
 #if defined(__GNUC__) || defined(__clang__)
 #define GCM_PREFETCH_R(ptr) __builtin_prefetch((ptr), 0, 1)
@@ -83,12 +86,12 @@ static inline void gcm_msvc_store_rel_u32(volatile u32* p, u32 v) { _WriteBarrie
 #define GCM_ATOMIC_ADD_RELX_U64(p, v)  InterlockedExchangeAdd64((volatile LONG64*)(p), (LONGLONG)(v))
 #define GCM_ATOMIC_XCHG_RELX_U64(p, v) InterlockedExchange64((volatile LONG64*)(p), (LONGLONG)(v))
 #endif
-#if defined(GCM_TC_SSE41_X86) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(GCM_TC_SSE41_X86) || defined(GCM_TC_SSE2_X86)) && (defined(__GNUC__) || defined(__clang__))
 /* __builtin_prefetch is a T0 prefetch (locality 3) and also compiles inside
  * GCM_WALK_TARGET functions under -mavx2, where _mm_prefetch's always_inline
  * target check rejects the no-avx target attribute on some GCC versions. */
 #define GCM_PREFETCH_T0(ptr) __builtin_prefetch((ptr), 0, 3)
-#elif defined(GCM_TC_SSE41_X86)
+#elif defined(GCM_TC_SSE41_X86) || defined(GCM_TC_SSE2_X86)
 #define GCM_PREFETCH_T0(ptr) _mm_prefetch((const char*)(ptr), _MM_HINT_T0)
 #else
 #define GCM_PREFETCH_T0(ptr) GCM_PREFETCH_R(ptr)
@@ -220,7 +223,7 @@ static u32 s_current_display_buffer_id = 0;
  * the ticker, which presents the accumulated batch BEFORE draining further --
  * presenting on a raw flip-count change raced the drain and showed empty or
  * mixed batches (wave: black flashes, layout flicker). */
-static volatile int s_flip_pending = 0;
+static GCM_CACHELINE_ALIGN volatile int s_flip_pending = 0;
 /* A flip _cellGcmSetFlipCommand queued in the FIFO: | bufferId, bit 8 = ours. */
 #define GCM_FLIP_MARKER 0xFEAD0100u
 #define GCM_FLIP_NOTE 0xFEAE0100u     /* v62: see gcm_flip_note_into_fifo */
@@ -238,7 +241,7 @@ int cellGcm_take_flip_pending(void)
 
 
 /* Configuration */
-static CellGcmConfig s_config;
+static GCM_CACHELINE_ALIGN CellGcmConfig s_config;
 /* Offset pages (1MB) known to be LOCAL-memory-derived (set by
  * cellGcmAddressToOffset when the guest converts a localAddress-range EA). */
 static u8 s_local_offset_page[1024];
@@ -2224,8 +2227,8 @@ static GCM_FORCEINLINE void gcm_fifo_copy_tconst(rsx_state* GCM_RESTRICT const s
         u32 i0 = 0, ld = st->transform_constant_load;
         if (method == 0x1EFCu) {
             ld = gcm_read_be32_direct(p);
-            if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) return;
             st->transform_constant_load = ld;
+            if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) return;
             i0 = 1u;
         } else if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) {
             return;
@@ -2446,6 +2449,51 @@ static GCM_FORCEINLINE int gcm_zero128(const void* p) {
     return gcm_diff_zero16(gcm_or16(gcm_or16(a, b), gcm_or16(c, d)));
 }
 #define GCM_HAS_WALK_V16 1
+#elif defined(GCM_TC_SSE2_X86)
+#define GCM_WALK_TARGET
+typedef __m128i gcm_v16b;
+static GCM_FORCEINLINE u32 gcm_be32_w(const u8* p) { return gcm_read_be32_direct(p); }
+static GCM_FORCEINLINE gcm_v16b gcm_loadu16(const void* p) { return _mm_loadu_si128((const __m128i*)p); }
+static GCM_FORCEINLINE void gcm_storeu16(void* p, gcm_v16b v) { _mm_storeu_si128((__m128i*)p, v); }
+static GCM_FORCEINLINE gcm_v16b gcm_bswap16(gcm_v16b v) {
+    const __m128i t = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+    const __m128i lo = _mm_shufflelo_epi16(t, _MM_SHUFFLE(2, 3, 0, 1));
+    return _mm_shufflehi_epi16(lo, _MM_SHUFFLE(2, 3, 0, 1));
+}
+static GCM_FORCEINLINE int gcm_diff_zero16(gcm_v16b d) {
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_setzero_si128())) == 0xFFFF;
+}
+static GCM_FORCEINLINE int gcm_eq16_zero(gcm_v16b a, gcm_v16b b) {
+    return gcm_diff_zero16(_mm_xor_si128(a, b));
+}
+static GCM_FORCEINLINE u32 gcm_cmpeq_mask4(gcm_v16b a, gcm_v16b b) {
+    return (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a, b)));
+}
+static GCM_FORCEINLINE gcm_v16b gcm_or16(gcm_v16b a, gcm_v16b b) {
+    return _mm_or_si128(a, b);
+}
+static GCM_FORCEINLINE int gcm_zero16(const void* p) {
+    return gcm_diff_zero16(gcm_loadu16(p));
+}
+static GCM_FORCEINLINE int gcm_zero32(const void* p) {
+    const u8* const q = (const u8*)p;
+    return gcm_diff_zero16(gcm_or16(gcm_loadu16(q), gcm_loadu16(q + 16)));
+}
+static GCM_FORCEINLINE int gcm_zero64(const void* p) {
+    const u8* const q = (const u8*)p;
+    const gcm_v16b a = gcm_or16(gcm_loadu16(q),      gcm_loadu16(q + 16));
+    const gcm_v16b b = gcm_or16(gcm_loadu16(q + 32), gcm_loadu16(q + 48));
+    return gcm_diff_zero16(gcm_or16(a, b));
+}
+static GCM_FORCEINLINE int gcm_zero128(const void* p) {
+    const u8* const q = (const u8*)p;
+    const gcm_v16b a = gcm_or16(gcm_loadu16(q),       gcm_loadu16(q + 16));
+    const gcm_v16b b = gcm_or16(gcm_loadu16(q + 32),  gcm_loadu16(q + 48));
+    const gcm_v16b c = gcm_or16(gcm_loadu16(q + 64),  gcm_loadu16(q + 80));
+    const gcm_v16b d = gcm_or16(gcm_loadu16(q + 96),  gcm_loadu16(q + 112));
+    return gcm_diff_zero16(gcm_or16(gcm_or16(a, b), gcm_or16(c, d)));
+}
+#define GCM_HAS_WALK_V16 1
 #else
 #define GCM_WALK_TARGET
 static GCM_FORCEINLINE u32 gcm_be32_w(const u8* p) { return gcm_read_be32_direct(p); }
@@ -2536,8 +2584,8 @@ static GCM_FORCEINLINE GCM_WALK_TARGET void gcm_fifo_copy_tconst_w(
         const u8* sp;
         if (method == 0x1EFCu) {
             ld = gcm_be32_w(p);
-            if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) return;
             st->transform_constant_load = ld;
+            if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) return;
             sp = p + 4u;
             n = count - 1u;
             base = ld * 4u;
@@ -2979,17 +3027,16 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
             const u32 get_off = getoff - base_io;
             budget--;
             const u8* const pword = cur_page_ptr + get_off;
-            /* Wave 53D: prefetch upcoming GCM command words within the current valid FIFO span. */
+            /* Wave 53D: prefetch the next two cache lines within the valid FIFO span.
+             * The old block issued 3-4 prefetches and two range tests on every
+             * 4/8-byte packet; the hardware stream prefetcher handles the rest. */
             {
                 const u32 pf_rem = seg_end - getoff;
                 if (__builtin_expect(pf_rem > 128u, 1)) {
-                    GCM_PREFETCH_T0(pword + 16);
                     GCM_PREFETCH_T0(pword + 64);
                     GCM_PREFETCH_R(pword + 128);
-                    if (__builtin_expect(pf_rem > 256u, 0)) GCM_PREFETCH_R(pword + 256);
-                } else if (pf_rem > 16u) {
-                    GCM_PREFETCH_T0(pword + 16);
-                    if (pf_rem > 64u) GCM_PREFETCH_T0(pword + 64);
+                } else if (pf_rem > 64u) {
+                    GCM_PREFETCH_T0(pword + 64);
                 }
             }
             const u32 w = gcm_be32_w(pword);
@@ -2999,39 +3046,28 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
             if (__builtin_expect(w == 0u && getoff < put, 0)) {
                 u32 end = getoff + 4u;
                 const u32 lim = (seg_end < put) ? seg_end : put;
-                while (lim - end >= 128u && budget >= 32) {
-                    if (!gcm_zero128(cur_page_ptr + (end - base_io))) break;
-                    end += 128u;
-                    budget -= 32;
+                const u8* zp = cur_page_ptr + (end - base_io);
+                u32 avail = lim - end;
+                /* Grow the zero chunk from 16 bytes instead of probing 128
+                 * first: a lone NOP (the common case) used to read 255 bytes
+                 * across six descending probes before finding the next word. */
+                if (avail >= 16u && budget >= 4 && gcm_zero16(zp)) {
+                    end += 16u; budget -= 4; zp += 16u; avail -= 16u;
+                    if (avail >= 32u && budget >= 8 && gcm_zero32(zp)) {
+                        end += 32u; budget -= 8; zp += 32u; avail -= 32u;
+                        if (avail >= 64u && budget >= 16 && gcm_zero64(zp)) {
+                            end += 64u; budget -= 16; zp += 64u; avail -= 64u;
+                            while (avail >= 128u && budget >= 32 && gcm_zero128(zp)) {
+                                end += 128u; budget -= 32; zp += 128u; avail -= 128u;
+                            }
+                        }
+                    }
                 }
-                while (lim - end >= 64u && budget >= 16) {
-                    if (!gcm_zero64(cur_page_ptr + (end - base_io))) break;
-                    end += 64u;
-                    budget -= 16;
-                }
-                while (lim - end >= 32u && budget >= 8) {
-                    if (!gcm_zero32(cur_page_ptr + (end - base_io))) break;
-                    end += 32u;
-                    budget -= 8;
-                }
-                while (lim - end >= 16u && budget >= 4) {
-                    if (!gcm_zero16(cur_page_ptr + (end - base_io))) break;
-                    end += 16u;
-                    budget -= 4;
-                }
-                while (lim - end >= 8u && budget >= 2) {
-                    u64 raw64;
-                    __builtin_memcpy(&raw64, cur_page_ptr + (end - base_io), 8);
-                    if (raw64 != 0ull) break;
-                    end += 8u;
-                    budget -= 2;
-                }
-                while (end < lim && budget > 0) {
+                while (avail >= 4u && budget > 0) {
                     u32 raw32;
-                    __builtin_memcpy(&raw32, cur_page_ptr + (end - base_io), 4);
+                    __builtin_memcpy(&raw32, zp, 4);
                     if (raw32 != 0u) break;
-                    end += 4u;
-                    budget--;
+                    end += 4u; zp += 4u; avail -= 4u; budget--;
                 }
                 getoff = end;
                 last_ring_off = end;
@@ -3067,10 +3103,9 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                             goto next_pkt_n;
                         }
                     }
-                    const u32 mblk = s_gcm_mblk[method >> 6];
                     if (__builtin_expect(count == 1u, 1)) {
                         const u32 d = gcm_be32_w(args);
-                        if (__builtin_expect(mblk == GCM_MBLK_TEX, 1)) {
+                        if (__builtin_expect((method - NV4097_SET_TEXTURE_OFFSET) < RSX_MAX_TEXTURES * 0x20u, 1)) {
                             const u32 tex_off = method - NV4097_SET_TEXTURE_OFFSET;
                             const u32 unit = tex_off >> 5;
                             rsx_texture_state* const t = &st->textures[unit];
@@ -3090,12 +3125,12 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                             }
                             getoff = next_off; goto next_pkt_n;
                         }
-                        if (__builtin_expect(mblk == GCM_MBLK_VOFF, 1)) {
+                        if (__builtin_expect((method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) < RSX_MAX_VERTEX_ATTRIBS * 4u, 1)) {
                             rsx_vertex_attrib* const a = &st->vertex_attribs[(method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2];
                             if (a->offset != d) { a->offset = d; st->vertex_dirty = 1; g_rsx_vattr_gen++; }
                             getoff = next_off; goto next_pkt_n;
                         }
-                        if (__builtin_expect(mblk == GCM_MBLK_VFMT, 1)) {
+                        if (__builtin_expect((method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) < RSX_MAX_VERTEX_ATTRIBS * 4u, 1)) {
                             rsx_vertex_attrib* const a = &st->vertex_attribs[(method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2];
                             if (a->format != d) {
                                 const u32 sz = (d >> 4) & 0xFu;
@@ -3184,6 +3219,7 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                     }
 
                     const u32 last_method = method + bytes - 4u;
+                    const u32 mblk = s_gcm_mblk[method >> 6];
                     switch (mblk) {
                     case GCM_MBLK_TEX: {
                         if (__builtin_expect(last_method >= NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u, 0)) goto mblk_unhandled;

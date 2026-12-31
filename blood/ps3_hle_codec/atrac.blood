@@ -657,29 +657,33 @@ pub fn AtracDecoder.decode_packet(
         let prev_lo_arr: [f32; 128] = [0.0f32; 128]
         let prev_hi_arr: [f32; 128] = [0.0f32; 128]
         let delay_arr: [f32; 46] = [0.0f32; 46]
-        for i in 0u64..128u64 {
-            prev_lo_arr[i] = dec.overlap_lo[ch_u * 128u64 + i]
-            prev_hi_arr[i] = dec.overlap_hi[ch_u * 128u64 + i]
-        }
-        for i in 0u64..46u64 {
-            delay_arr[i] = dec.qmf_delay[ch_u * 46u64 + i]
-        }
+        let lo_base = ch_u * 128u64
+        let _ = std.slice.copy_from(mut prev_lo_arr[0u64..128u64], dec.overlap_lo[lo_base..lo_base + 128u64])
+        let _ = std.slice.copy_from(mut prev_hi_arr[0u64..128u64], dec.overlap_hi[lo_base..lo_base + 128u64])
+        let qd_base = ch_u * 46u64
+        let _ = std.slice.copy_from(mut delay_arr[0u64..46u64], dec.qmf_delay[qd_base..qd_base + 46u64])
 
         for blk in 0u64..sub_blocks {
-            // Unpack sparse quantized MDCT coefficients from the packet bitstream
-            for k in 0u64..128u64 {
-                if k < 16u64 && br.bits_left() >= 4u64 {
+            // Unpack sparse quantized MDCT coefficients from the packet bitstream.
+            // Coefficients above the sparse prefix are initialized to zero once
+            // and never written, so only the active 16/8-entry prefixes are refreshed.
+            let k: u64 = 0u64
+            while k < 16u64 {
+                if br.bits_left() >= 4u64 {
                     let raw_q = br.read_bits(packet, 4u32).to_i32() - 8i32
                     spec_lo[k] = (raw_q.to_f32() / 8.0f32) * sf_lo
                 } else {
                     spec_lo[k] = 0.0f32
                 }
-                if k < 8u64 && br.bits_left() >= 4u64 {
-                    let raw_q = br.read_bits(packet, 4u32).to_i32() - 8i32
-                    spec_hi[k] = (raw_q.to_f32() / 8.0f32) * sf_hi
-                } else {
-                    spec_hi[k] = 0.0f32
+                if k < 8u64 {
+                    if br.bits_left() >= 4u64 {
+                        let raw_q = br.read_bits(packet, 4u32).to_i32() - 8i32
+                        spec_hi[k] = (raw_q.to_f32() / 8.0f32) * sf_hi
+                    } else {
+                        spec_hi[k] = 0.0f32
+                    }
                 }
+                k = k + 1u64
             }
 
             // IMDCT + sine windowing on low and high subbands
@@ -704,13 +708,9 @@ pub fn AtracDecoder.decode_packet(
             }
         }
 
-        for i in 0u64..128u64 {
-            dec.overlap_lo[ch_u * 128u64 + i] = prev_lo_arr[i]
-            dec.overlap_hi[ch_u * 128u64 + i] = prev_hi_arr[i]
-        }
-        for i in 0u64..46u64 {
-            dec.qmf_delay[ch_u * 46u64 + i] = delay_arr[i]
-        }
+        let _ = std.slice.copy_from(mut dec.overlap_lo[lo_base..lo_base + 128u64], prev_lo_arr[0u64..128u64])
+        let _ = std.slice.copy_from(mut dec.overlap_hi[lo_base..lo_base + 128u64], prev_hi_arr[0u64..128u64])
+        let _ = std.slice.copy_from(mut dec.qmf_delay[qd_base..qd_base + 46u64], delay_arr[0u64..46u64])
     }
 
     spf.to_i32()

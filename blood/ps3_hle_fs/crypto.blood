@@ -49,6 +49,7 @@ priv const AES_ISBOX: [u8; 256] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_xtime(a: u8) -> u8 {
     let r = a << 1u8
@@ -57,6 +58,7 @@ priv fn aes_xtime(a: u8) -> u8 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_xtime_v16(v: simd<u8, 16>) -> simd<u8, 16> {
     let doubled = std.simd.u8x16.wrapping_add(v, v)
@@ -65,6 +67,7 @@ priv fn aes_xtime_v16(v: simd<u8, 16>) -> simd<u8, 16> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_xtime_v32(v: simd<u8, 32>) -> simd<u8, 32> {
     let doubled = std.simd.u8x32.wrapping_add(v, v)
@@ -73,6 +76,7 @@ priv fn aes_xtime_v32(v: simd<u8, 32>) -> simd<u8, 32> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_sub_bytes(mut s: [u8; 16]) {
     s[0u64] = AES_SBOX[s[0u64].to_u64()]
@@ -94,6 +98,7 @@ priv fn aes_sub_bytes(mut s: [u8; 16]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_inv_sub_bytes(mut s: [u8; 16]) {
     s[0u64] = AES_ISBOX[s[0u64].to_u64()]
@@ -115,6 +120,7 @@ priv fn aes_inv_sub_bytes(mut s: [u8; 16]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_shift_rows(mut s: [u8; 16]) {
     let idx = std.simd.u8x16.from_array([
@@ -126,6 +132,7 @@ priv fn aes_shift_rows(mut s: [u8; 16]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_inv_shift_rows(mut s: [u8; 16]) {
     let idx = std.simd.u8x16.from_array([
@@ -137,6 +144,7 @@ priv fn aes_inv_shift_rows(mut s: [u8; 16]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_add_round_key(mut s: [u8; 16], rk: [u8; 176], rbase: u64) {
     let sv = std.simd.u8x16.load_slice(s, 0u64)
@@ -145,6 +153,7 @@ priv fn aes_add_round_key(mut s: [u8; 16], rk: [u8; 176], rbase: u64) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_mix_columns_v16(v: simd<u8, 16>) -> simd<u8, 16> {
     let r1 = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([
@@ -164,6 +173,7 @@ priv fn aes_mix_columns_v16(v: simd<u8, 16>) -> simd<u8, 16> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_mix_columns(mut s: [u8; 16]) {
     let v = std.simd.u8x16.load_slice(s, 0u64)
@@ -171,6 +181,7 @@ priv fn aes_mix_columns(mut s: [u8; 16]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_inv_mix_columns_v16(v: simd<u8, 16>) -> simd<u8, 16> {
     let r2 = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([
@@ -183,6 +194,7 @@ priv fn aes_inv_mix_columns_v16(v: simd<u8, 16>) -> simd<u8, 16> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_inv_mix_columns(mut s: [u8; 16]) {
     let v = std.simd.u8x16.load_slice(s, 0u64)
@@ -190,6 +202,7 @@ priv fn aes_inv_mix_columns(mut s: [u8; 16]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_mix_columns_v32(v: simd<u8, 32>) -> simd<u8, 32> {
     let r1 = std.simd.u8x32.swizzle(v, std.simd.u8x32.from_array([
@@ -215,6 +228,7 @@ priv fn aes_mix_columns_v32(v: simd<u8, 32>) -> simd<u8, 32> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_inv_mix_columns_v32(v: simd<u8, 32>) -> simd<u8, 32> {
     let r2 = std.simd.u8x32.swizzle(v, std.simd.u8x32.from_array([
@@ -303,6 +317,7 @@ pub fn aes128_decrypt_block(rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes128_expand_key_x2(key: [u8; 16]) -> [u8; 352] {
     let rk = aes128_expand_key(key)
@@ -319,6 +334,7 @@ priv fn aes128_expand_key_x2(key: [u8; 16]) -> [u8; 352] {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_sub_bytes_32(mut s: [u8; 32]) {
     s[0u64] = AES_SBOX[s[0u64].to_u64()]
@@ -356,6 +372,7 @@ priv fn aes_sub_bytes_32(mut s: [u8; 32]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_inv_sub_bytes_32(mut s: [u8; 32]) {
     s[0u64] = AES_ISBOX[s[0u64].to_u64()]
@@ -393,6 +410,7 @@ priv fn aes_inv_sub_bytes_32(mut s: [u8; 32]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes128_encrypt_blocks2(rk2: [u8; 352], input: [u8; 32]) -> [u8; 32] {
     let st: [u8; 32] = input
@@ -422,6 +440,7 @@ priv fn aes128_encrypt_blocks2(rk2: [u8; 352], input: [u8; 32]) -> [u8; 32] {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes128_decrypt_blocks2(rk2: [u8; 352], input: [u8; 32]) -> [u8; 32] {
     let st: [u8; 32] = input
@@ -451,6 +470,97 @@ priv fn aes128_decrypt_blocks2(rk2: [u8; 352], input: [u8; 32]) -> [u8; 32] {
         step = step + 1u64
     }
     st
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes128_encrypt_blocks4(rk2: [u8; 352], input: [u8; 64]) -> [u8; 64] {
+    let st0: [u8; 32] = [0u8; 32]
+    let st1: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_from(mut st0[0u64..32u64], input[0u64..32u64])
+    let _ = std.slice.copy_from(mut st1[0u64..32u64], input[32u64..64u64])
+    let k0 = std.simd.u8x32.load_slice(rk2, 0u64)
+    let sv0 = std.simd.u8x32.load_slice(st0, 0u64)
+    let sv1 = std.simd.u8x32.load_slice(st1, 0u64)
+    std.simd.u8x32.store_slice(sv0 ^ k0, mut st0, 0u64)
+    std.simd.u8x32.store_slice(sv1 ^ k0, mut st1, 0u64)
+    let sr_idx = std.simd.u8x32.from_array([
+        0u8, 5u8, 10u8, 15u8, 4u8, 9u8, 14u8, 3u8,
+        8u8, 13u8, 2u8, 7u8, 12u8, 1u8, 6u8, 11u8,
+        0u8, 5u8, 10u8, 15u8, 4u8, 9u8, 14u8, 3u8,
+        8u8, 13u8, 2u8, 7u8, 12u8, 1u8, 6u8, 11u8,
+    ])
+    let round: u64 = 1u64
+    while round <= 10u64 {
+        aes_sub_bytes_32(mut st0)
+        aes_sub_bytes_32(mut st1)
+        let v0 = std.simd.u8x32.load_slice(st0, 0u64)
+        let v1 = std.simd.u8x32.load_slice(st1, 0u64)
+        let sr0 = std.simd.u8x32.swizzle(v0, sr_idx)
+        let sr1 = std.simd.u8x32.swizzle(v1, sr_idx)
+        let k = std.simd.u8x32.load_slice(rk2, round * 32u64)
+        if round != 10u64 {
+            std.simd.u8x32.store_slice(aes_mix_columns_v32(sr0) ^ k, mut st0, 0u64)
+            std.simd.u8x32.store_slice(aes_mix_columns_v32(sr1) ^ k, mut st1, 0u64)
+        } else {
+            std.simd.u8x32.store_slice(sr0 ^ k, mut st0, 0u64)
+            std.simd.u8x32.store_slice(sr1 ^ k, mut st1, 0u64)
+        }
+        round = round + 1u64
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_from(mut out[0u64..32u64], st0[0u64..32u64])
+    let _ = std.slice.copy_from(mut out[32u64..64u64], st1[0u64..32u64])
+    out
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes128_decrypt_blocks4(rk2: [u8; 352], input: [u8; 64]) -> [u8; 64] {
+    let st0: [u8; 32] = [0u8; 32]
+    let st1: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_from(mut st0[0u64..32u64], input[0u64..32u64])
+    let _ = std.slice.copy_from(mut st1[0u64..32u64], input[32u64..64u64])
+    let k10 = std.simd.u8x32.load_slice(rk2, 320u64)
+    let sv0 = std.simd.u8x32.load_slice(st0, 0u64)
+    let sv1 = std.simd.u8x32.load_slice(st1, 0u64)
+    std.simd.u8x32.store_slice(sv0 ^ k10, mut st0, 0u64)
+    std.simd.u8x32.store_slice(sv1 ^ k10, mut st1, 0u64)
+    let isr_idx = std.simd.u8x32.from_array([
+        0u8, 13u8, 10u8, 7u8, 4u8, 1u8, 14u8, 11u8,
+        8u8, 5u8, 2u8, 15u8, 12u8, 9u8, 6u8, 3u8,
+        0u8, 13u8, 10u8, 7u8, 4u8, 1u8, 14u8, 11u8,
+        8u8, 5u8, 2u8, 15u8, 12u8, 9u8, 6u8, 3u8,
+    ])
+    let step: u64 = 0u64
+    while step < 10u64 {
+        let round = 9u64 - step
+        let v0 = std.simd.u8x32.load_slice(st0, 0u64)
+        let v1 = std.simd.u8x32.load_slice(st1, 0u64)
+        std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(v0, isr_idx), mut st0, 0u64)
+        std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(v1, isr_idx), mut st1, 0u64)
+        aes_inv_sub_bytes_32(mut st0)
+        aes_inv_sub_bytes_32(mut st1)
+        let u0 = std.simd.u8x32.load_slice(st0, 0u64)
+        let u1 = std.simd.u8x32.load_slice(st1, 0u64)
+        let k = std.simd.u8x32.load_slice(rk2, round * 32u64)
+        let x0 = u0 ^ k
+        let x1 = u1 ^ k
+        if round != 0u64 {
+            std.simd.u8x32.store_slice(aes_inv_mix_columns_v32(x0), mut st0, 0u64)
+            std.simd.u8x32.store_slice(aes_inv_mix_columns_v32(x1), mut st1, 0u64)
+        } else {
+            std.simd.u8x32.store_slice(x0, mut st0, 0u64)
+            std.simd.u8x32.store_slice(x1, mut st1, 0u64)
+        }
+        step = step + 1u64
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_from(mut out[0u64..32u64], st0[0u64..32u64])
+    let _ = std.slice.copy_from(mut out[32u64..64u64], st1[0u64..32u64])
+    out
 }
 
 @overflow(wrap)
@@ -483,6 +593,28 @@ pub fn aes128_cbc_decrypt(key: [u8; 16], iv: [u8; 16], data: [u8]) -> Vec<u8> {
     let prev = iv
     let b: u64 = 0u64
     let base: u64 = 0u64
+    while b + 4u64 <= blocks {
+        let cur64: [u8; 64] = [0u8; 64]
+        let _ = std.slice.copy_from(mut cur64[0u64..16u64], data[base..base + 16u64])
+        let _ = std.slice.copy_from(mut cur64[16u64..32u64], data[base + 16u64..base + 32u64])
+        let _ = std.slice.copy_from(mut cur64[32u64..48u64], data[base + 32u64..base + 48u64])
+        let _ = std.slice.copy_from(mut cur64[48u64..64u64], data[base + 48u64..base + 64u64])
+        let dec64 = aes128_decrypt_blocks4(rk2, cur64)
+        let prev64: [u8; 64] = [0u8; 64]
+        let _ = std.slice.copy_from(mut prev64[0u64..16u64], prev[0u64..16u64])
+        let _ = std.slice.copy_from(mut prev64[16u64..32u64], cur64[0u64..16u64])
+        let _ = std.slice.copy_from(mut prev64[32u64..48u64], cur64[16u64..32u64])
+        let _ = std.slice.copy_from(mut prev64[48u64..64u64], cur64[32u64..48u64])
+        let dv0 = std.simd.u8x32.load_slice(dec64, 0u64)
+        let pv0 = std.simd.u8x32.load_slice(prev64, 0u64)
+        out.push_bytes(std.simd.u8x32.to_array(dv0 ^ pv0))
+        let dv1 = std.simd.u8x32.load_slice(dec64, 32u64)
+        let pv1 = std.simd.u8x32.load_slice(prev64, 32u64)
+        out.push_bytes(std.simd.u8x32.to_array(dv1 ^ pv1))
+        prev = std.simd.u8x16.to_array(std.simd.u8x16.load_slice(cur64, 48u64))
+        base = base + 64u64
+        b = b + 4u64
+    }
     while b + 2u64 <= blocks {
         let cur32: [u8; 32] = [0u8; 32]
         let _ = std.slice.copy_from(mut cur32[0u64..16u64], data[base..base + 16u64])
@@ -512,6 +644,7 @@ pub fn aes128_cbc_decrypt(key: [u8; 16], iv: [u8; 16], data: [u8]) -> Vec<u8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_ctr_inc(mut ctr: [u8; 16]) {
     let i: u64 = 15u64
@@ -536,6 +669,30 @@ pub fn aes128_ctr_apply(key: [u8; 16], nonce_counter: [u8; 16], data: [u8]) -> V
     let ks: [u8; 16] = [0u8; 16]
     let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let i: u64 = 0u64
+    while i + 64u64 <= end16 {
+        let ctr1 = ctr
+        aes_ctr_inc(mut ctr1)
+        let ctr2 = ctr1
+        aes_ctr_inc(mut ctr2)
+        let ctr3 = ctr2
+        aes_ctr_inc(mut ctr3)
+        let ctr4 = ctr3
+        aes_ctr_inc(mut ctr4)
+        let inp64: [u8; 64] = [0u8; 64]
+        let _ = std.slice.copy_from(mut inp64[0u64..16u64], ctr[0u64..16u64])
+        let _ = std.slice.copy_from(mut inp64[16u64..32u64], ctr1[0u64..16u64])
+        let _ = std.slice.copy_from(mut inp64[32u64..48u64], ctr2[0u64..16u64])
+        let _ = std.slice.copy_from(mut inp64[48u64..64u64], ctr3[0u64..16u64])
+        let ks64 = aes128_encrypt_blocks4(rk2, inp64)
+        let dv0 = std.simd.u8x32.load_slice(data, i)
+        let kv0 = std.simd.u8x32.load_slice(ks64, 0u64)
+        out.push_bytes(std.simd.u8x32.to_array(dv0 ^ kv0))
+        let dv1 = std.simd.u8x32.load_slice(data, i + 32u64)
+        let kv1 = std.simd.u8x32.load_slice(ks64, 32u64)
+        out.push_bytes(std.simd.u8x32.to_array(dv1 ^ kv1))
+        ctr = ctr4
+        i = i + 64u64
+    }
     while i + 32u64 <= end16 {
         let ctr1 = ctr
         aes_ctr_inc(mut ctr1)
@@ -573,6 +730,7 @@ pub fn aes128_ctr_apply(key: [u8; 16], nonce_counter: [u8; 16], data: [u8]) -> V
 
 // AES-CMAC (RFC 4493)
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn cmac_shift_left(input: [u8; 16]) -> [u8; 16] {
     let out: [u8; 16] = [0u8; 16]
@@ -661,14 +819,14 @@ pub fn hmac_sha1(key: [u8], msg: [u8]) -> [u8; 20] {
 
     let ipad: [u8; 64] = [0u8; 64]
     let opad: [u8; 64] = [0u8; 64]
-    let v36 = std.simd.u8x16.splat(0x36u8)
-    let v5c = std.simd.u8x16.splat(0x5Cu8)
+    let v36 = std.simd.u8x32.splat(0x36u8)
+    let v5c = std.simd.u8x32.splat(0x5Cu8)
     let i: u64 = 0u64
     while i < 64u64 {
-        let kv = std.simd.u8x16.load_slice(k, i)
-        std.simd.u8x16.store_slice(kv ^ v36, mut ipad, i)
-        std.simd.u8x16.store_slice(kv ^ v5c, mut opad, i)
-        i = i + 16u64
+        let kv = std.simd.u8x32.load_slice(k, i)
+        std.simd.u8x32.store_slice(kv ^ v36, mut ipad, i)
+        std.simd.u8x32.store_slice(kv ^ v5c, mut opad, i)
+        i = i + 32u64
     }
 
     let inner_hash: [u8; 20] = [0u8; 20]
@@ -708,6 +866,7 @@ priv const MD5_K: [u32; 64] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn md5_compress_block(
     a0_in: u32,
@@ -728,6 +887,33 @@ priv fn md5_compress_block(
     let c = c0_in
     let d = d0_in
     let i0: u64 = 0u64
+    while i0 + 4u64 <= 16u64 {
+        let f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+        let sum = a + f + MD5_K[i0] + m[i0]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i0])
+        let f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+        let sum = a + f + MD5_K[i0 + 1u64] + m[i0 + 1u64]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i0 + 1u64])
+        let f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+        let sum = a + f + MD5_K[i0 + 2u64] + m[i0 + 2u64]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i0 + 2u64])
+        let f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+        let sum = a + f + MD5_K[i0 + 3u64] + m[i0 + 3u64]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i0 + 3u64])
+        i0 = i0 + 4u64
+    }
     while i0 < 16u64 {
         let f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
         let sum = a + f + MD5_K[i0] + m[i0]
@@ -738,6 +924,37 @@ priv fn md5_compress_block(
         i0 = i0 + 1u64
     }
     let i1: u64 = 16u64
+    while i1 + 4u64 <= 32u64 {
+        let f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
+        let g = (5u64 * i1 + 1u64) & 15u64
+        let sum = a + f + MD5_K[i1] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i1])
+        let f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
+        let g = (5u64 * (i1 + 1u64) + 1u64) & 15u64
+        let sum = a + f + MD5_K[i1 + 1u64] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i1 + 1u64])
+        let f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
+        let g = (5u64 * (i1 + 2u64) + 1u64) & 15u64
+        let sum = a + f + MD5_K[i1 + 2u64] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i1 + 2u64])
+        let f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
+        let g = (5u64 * (i1 + 3u64) + 1u64) & 15u64
+        let sum = a + f + MD5_K[i1 + 3u64] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i1 + 3u64])
+        i1 = i1 + 4u64
+    }
     while i1 < 32u64 {
         let f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
         let g = (5u64 * i1 + 1u64) & 15u64
@@ -749,6 +966,37 @@ priv fn md5_compress_block(
         i1 = i1 + 1u64
     }
     let i2: u64 = 32u64
+    while i2 + 4u64 <= 48u64 {
+        let f = b ^ c ^ d
+        let g = (3u64 * i2 + 5u64) & 15u64
+        let sum = a + f + MD5_K[i2] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i2])
+        let f = b ^ c ^ d
+        let g = (3u64 * (i2 + 1u64) + 5u64) & 15u64
+        let sum = a + f + MD5_K[i2 + 1u64] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i2 + 1u64])
+        let f = b ^ c ^ d
+        let g = (3u64 * (i2 + 2u64) + 5u64) & 15u64
+        let sum = a + f + MD5_K[i2 + 2u64] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i2 + 2u64])
+        let f = b ^ c ^ d
+        let g = (3u64 * (i2 + 3u64) + 5u64) & 15u64
+        let sum = a + f + MD5_K[i2 + 3u64] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i2 + 3u64])
+        i2 = i2 + 4u64
+    }
     while i2 < 48u64 {
         let f = b ^ c ^ d
         let g = (3u64 * i2 + 5u64) & 15u64
@@ -760,6 +1008,37 @@ priv fn md5_compress_block(
         i2 = i2 + 1u64
     }
     let i3: u64 = 48u64
+    while i3 + 4u64 <= 64u64 {
+        let f = c ^ (b | (d ^ 0xFFFFFFFFu32))
+        let g = (7u64 * i3) & 15u64
+        let sum = a + f + MD5_K[i3] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i3])
+        let f = c ^ (b | (d ^ 0xFFFFFFFFu32))
+        let g = (7u64 * (i3 + 1u64)) & 15u64
+        let sum = a + f + MD5_K[i3 + 1u64] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i3 + 1u64])
+        let f = c ^ (b | (d ^ 0xFFFFFFFFu32))
+        let g = (7u64 * (i3 + 2u64)) & 15u64
+        let sum = a + f + MD5_K[i3 + 2u64] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i3 + 2u64])
+        let f = c ^ (b | (d ^ 0xFFFFFFFFu32))
+        let g = (7u64 * (i3 + 3u64)) & 15u64
+        let sum = a + f + MD5_K[i3 + 3u64] + m[g]
+        a = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(sum, MD5_S[i3 + 3u64])
+        i3 = i3 + 4u64
+    }
     while i3 < 64u64 {
         let f = c ^ (b | (d ^ 0xFFFFFFFFu32))
         let g = (7u64 * i3) & 15u64

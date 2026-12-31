@@ -274,6 +274,7 @@ pub fn read_cell_fs_aio(vm: ps3_vm.GuestVm, addr: u32) -> CellFsAio {
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
@@ -289,6 +290,7 @@ priv fn ascii_to_lower(s: str) -> str {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn find_byte_range(data: [u8], start: u64, end: u64, needle: u8) -> i64 {
     let needle32 = std.simd.u8x32.splat(needle)
@@ -318,6 +320,7 @@ priv fn find_byte_range(data: [u8], start: u64, end: u64, needle: u8) -> i64 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn find_byte_ci_range(data: [u8], start: u64, end: u64, needle_lower: u8) -> i64 {
     let needle32 = std.simd.u8x32.splat(needle_lower)
@@ -347,6 +350,7 @@ priv fn find_byte_ci_range(data: [u8], start: u64, end: u64, needle_lower: u8) -
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn slice_eq_ci(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
@@ -395,6 +399,7 @@ priv fn str_contains(haystack: str, needle: str) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn bytes_eq_16(a: [u8; 16], b: [u8; 16]) -> bool {
     let av = std.simd.u8x16.load_slice(a, 0u64)
@@ -403,6 +408,7 @@ priv fn bytes_eq_16(a: [u8; 16], b: [u8; 16]) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn bytes_eq_20(a: [u8; 20], b: [u8; 20]) -> bool {
     let a0 = std.simd.u8x16.load_slice(a, 0u64)
@@ -414,6 +420,7 @@ priv fn bytes_eq_20(a: [u8; 20], b: [u8; 20]) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
@@ -439,6 +446,7 @@ priv fn slice_eq(a: [u8], b: [u8]) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn starts_with_bytes(s: str, prefix: str) -> bool {
     let rs: [u8] = s

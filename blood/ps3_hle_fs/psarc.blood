@@ -187,6 +187,9 @@ priv fn md5_cmp_16(a: [u8; 16], b: [u8; 16]) -> i32 {
 }
 
 // Compute PSARC MD5 key for a normalized path (MD5 of ASCII bytes).
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn psarc_md5_path(path: str) -> [u8; 16] {
     let raw: [u8] = path
     md5_digest(raw)
@@ -485,11 +488,24 @@ pub fn PsarcArchive.find_by_md5(ar: PsarcArchive, digest: [u8; 16]) -> Option<u6
     }
     let d0 = digest[0]
     let d15 = digest[15]
-    for i in 1u64..n {
+    let i: u64 = 1u64
+    while i + 4u64 <= n {
+        let e0 = ar.entries[i].md5
+        if e0[0] == d0 && e0[15] == d15 && bytes_eq_16(e0, digest) { return .Some(i) }
+        let e1 = ar.entries[i + 1u64].md5
+        if e1[0] == d0 && e1[15] == d15 && bytes_eq_16(e1, digest) { return .Some(i + 1u64) }
+        let e2 = ar.entries[i + 2u64].md5
+        if e2[0] == d0 && e2[15] == d15 && bytes_eq_16(e2, digest) { return .Some(i + 2u64) }
+        let e3 = ar.entries[i + 3u64].md5
+        if e3[0] == d0 && e3[15] == d15 && bytes_eq_16(e3, digest) { return .Some(i + 3u64) }
+        i = i + 4u64
+    }
+    while i < n {
         let em = ar.entries[i].md5
         if em[0] == d0 && em[15] == d15 && bytes_eq_16(em, digest) {
             return .Some(i)
         }
+        i = i + 1u64
     }
     .None
 }

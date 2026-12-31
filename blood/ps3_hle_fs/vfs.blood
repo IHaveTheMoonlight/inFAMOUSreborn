@@ -43,11 +43,19 @@ priv fn is_slash_byte(b: u8) -> bool {
 @overflow(wrap)
 priv fn has_backslash(raw: [u8]) -> bool {
     let n = raw.len()
-    let needle = std.simd.u8x16.splat(92u8)
+    let needle32 = std.simd.u8x32.splat(92u8)
+    let needle16 = std.simd.u8x16.splat(92u8)
     let i: u64 = 0u64
-    while i + 16u64 <= n {
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        if std.simd.boolx32.bitmask(v == needle32) != 0u32 {
+            return true
+        }
+        i = i + 32u64
+    }
+    if i + 16u64 <= n {
         let v = std.simd.u8x16.load_slice(raw, i)
-        if std.simd.boolx16.bitmask(v == needle) != 0u32 {
+        if std.simd.boolx16.bitmask(v == needle16) != 0u32 {
             return true
         }
         i = i + 16u64
@@ -59,6 +67,58 @@ priv fn has_backslash(raw: [u8]) -> bool {
         i = i + 1u64
     }
     false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_slash_norm_slice(mut out: std.bytes.Bytes, s: [u8]) {
+    if !has_backslash(s) {
+        out.push_bytes(s)
+        return
+    }
+    let n = s.len()
+    let slash32 = std.simd.u8x32.splat(47u8)
+    let bs32 = std.simd.u8x32.splat(92u8)
+    let slash16 = std.simd.u8x16.splat(47u8)
+    let bs16 = std.simd.u8x16.splat(92u8)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(s, i)
+        let r = std.simd.u8x32.select(v == bs32, slash32, v)
+        out.push_bytes(std.simd.u8x32.to_array(r))
+        i = i + 32u64
+    }
+    if i + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(s, i)
+        let r = std.simd.u8x16.select(v == bs16, slash16, v)
+        out.push_bytes(std.simd.u8x16.to_array(r))
+        i = i + 16u64
+    }
+    while i < n {
+        out.push_byte(norm_slash_byte(s[i]))
+        i = i + 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_ascii_lower_slice(mut out: std.bytes.Bytes, s: [u8]) {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(s, i))
+        out.push_bytes(std.simd.u8x32.to_array(v))
+        i = i + 32u64
+    }
+    if i + 16u64 <= n {
+        let v = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(s, i))
+        out.push_bytes(std.simd.u8x16.to_array(v))
+        i = i + 16u64
+    }
+    while i < n {
+        out.push_byte(ascii_lower_byte(s[i]))
+        i = i + 1u64
+    }
 }
 
 priv fn ensure_trailing_slash(p: str) -> str {
@@ -73,9 +133,7 @@ priv fn ensure_trailing_slash(p: str) -> str {
     let need_slash = last != 47u8 && last != 92u8
     let out = std.bytes.Bytes.with_capacity(n + (if need_slash { 1u64 } else { 0u64 }))
     if dirty {
-        for i in 0u64..n {
-            out.push_byte(norm_slash_byte(raw[i]))
-        }
+        push_slash_norm_slice(mut out, raw)
     } else {
         out.push_bytes(raw)
     }
@@ -98,9 +156,7 @@ priv fn trim_trailing_slashes(p: str) -> str {
         return std.text.from_utf8_lossy(raw[0u64..end])
     }
     let out = std.bytes.Bytes.with_capacity(end)
-    for i in 0u64..end {
-        out.push_byte(norm_slash_byte(raw[i]))
-    }
+    push_slash_norm_slice(mut out, raw[0u64..end])
     out.into_str_lossy()
 }
 
@@ -110,9 +166,7 @@ priv fn normalize_slashes(p: str) -> str {
         return p.clone()
     }
     let out = std.bytes.Bytes.with_capacity(raw.len())
-    for i in 0u64..raw.len() {
-        out.push_byte(norm_slash_byte(raw[i]))
-    }
+    push_slash_norm_slice(mut out, raw)
     out.into_str_lossy()
 }
 
@@ -214,9 +268,7 @@ priv fn push_normalized_rel_bytes(mut out: std.bytes.Bytes, raw: [u8], lowercase
             out.push_byte(47u8)
         }
         if lowercase {
-            for k in 0u64..n {
-                out.push_byte(ascii_lower_byte(raw[k]))
-            }
+            push_ascii_lower_slice(mut out, raw)
         } else {
             out.push_bytes(raw)
         }
@@ -279,9 +331,7 @@ priv fn push_normalized_rel_bytes(mut out: std.bytes.Bytes, raw: [u8], lowercase
         let s = starts[idx]
         let e = ends[idx]
         if lowercase {
-            for k in s..e {
-                out.push_byte(ascii_lower_byte(raw[k]))
-            }
+            push_ascii_lower_slice(mut out, raw[s..e])
         } else {
             out.push_bytes(raw[s..e])
         }
@@ -293,9 +343,7 @@ priv fn push_normalized_rel_bytes(mut out: std.bytes.Bytes, raw: [u8], lowercase
         let s = spill_starts[si]
         let e = spill_ends[si]
         if lowercase {
-            for k in s..e {
-                out.push_byte(ascii_lower_byte(raw[k]))
-            }
+            push_ascii_lower_slice(mut out, raw[s..e])
         } else {
             out.push_bytes(raw[s..e])
         }
@@ -345,18 +393,6 @@ priv fn normalize_ps3_key(ps3_path: str) -> str {
     out.into_str_lossy()
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn push_slash_norm_slice(mut out: std.bytes.Bytes, s: [u8]) {
-    if !has_backslash(s) {
-        out.push_bytes(s)
-        return
-    }
-    for i in 0u64..s.len() {
-        out.push_byte(norm_slash_byte(s[i]))
-    }
-}
-
 priv fn join_host_path_bytes(base: str, rel_raw: [u8]) -> str {
     let b_raw: [u8] = base
     let b_end = b_raw.len()
@@ -374,9 +410,7 @@ priv fn join_host_path_bytes(base: str, rel_raw: [u8]) -> str {
             return std.text.from_utf8_lossy(b_slice)
         }
         let out = std.bytes.Bytes.with_capacity(b_end)
-        for i in 0u64..b_end {
-            out.push_byte(norm_slash_byte(b_slice[i]))
-        }
+        push_slash_norm_slice(mut out, b_slice)
         return out.into_str_lossy()
     }
 
@@ -455,9 +489,7 @@ priv fn parent_dir_of(path: str) -> str {
         return std.text.from_utf8_lossy(raw[0u64..p_end])
     }
     let out = std.bytes.Bytes.with_capacity(p_end)
-    for i in 0u64..p_end {
-        out.push_byte(norm_slash_byte(raw[i]))
-    }
+    push_slash_norm_slice(mut out, raw[0u64..p_end])
     out.into_str_lossy()
 }
 

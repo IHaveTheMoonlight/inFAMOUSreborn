@@ -95,9 +95,14 @@ priv const STD_CHROMA_QT: [i32; 64] = [
     99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32,
 ]
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn std_luma_qt() -> [i32; 64] { STD_LUMA_QT }
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn std_chroma_qt() -> [i32; 64] { STD_CHROMA_QT }
 
+@budget(max_heap_allocs: 0)
 priv fn scale_qt(base: [i32; 64], quality: u32) -> [i32; 64] {
     let q = if quality < 1u32 { 1u32 } else if quality > 100u32 { 100u32 } else { quality }
     let scale = if q < 50u32 { 5000i32 / q.to_i32() } else { 200i32 - q.to_i32() * 2i32 }
@@ -235,7 +240,8 @@ priv fn jpeg_shift16_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
     )
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn idct_8x8_fast(coeffs: [f32; 64], mut out: [i32; 64]) {
     let tmp: [f32; 64] = [0.0f32; 64]
     // 1D IDCT on rows (skip all-zero rows and DC-only rows)
@@ -328,7 +334,8 @@ priv fn idct_8x8_fast(coeffs: [f32; 64], mut out: [i32; 64]) {
     std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.add(std.simd.f32x8.clamp(std.simd.f32x8.sub(ev0, od0), 0.0f32, 255.0f32), v_half)), mut out, 56u64)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fdct_8x8_fast(pixels: [f32; 64]) -> [f32; 64] {
     let tmp: [f32; 64] = [0.0f32; 64]
     // 1D FDCT on rows
@@ -425,6 +432,7 @@ priv fn JpgHuffTable.empty() -> JpgHuffTable {
     }
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn JpgHuffTable.build(mut t: JpgHuffTable) {
     let code: i32 = 0i32
@@ -554,6 +562,8 @@ priv fn JpgBitReader.read_bits(mut br: JpgBitReader, data: [u8], n: u32) -> u32 
     val
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn JpgBitReader.align_restart(mut br: JpgBitReader, data: [u8]) {
     br.bit_buf = 0u64
@@ -1199,6 +1209,7 @@ priv fn jpeg_category(val: i32) -> (u32, u32) {
     (nbits, bits)
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn build_huff_enc_table(bits: [u8; 16], vals: [u8]) -> ([u32; 256], [u32; 256]) {
     let codes: [u32; 256] = [0u32; 256]

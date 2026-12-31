@@ -15,6 +15,7 @@ priv const CODEC_VAG_FILTER_F0: [i32; 5] = [0i32, 60i32, 115i32, 98i32, 122i32]
 priv const CODEC_VAG_FILTER_F1: [i32; 5] = [0i32, 0i32, -52i32, -55i32, -60i32]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn codec_vag_hist_to_i32(h: f32) -> i32 {
     if !std.f32.is_finite(h) {

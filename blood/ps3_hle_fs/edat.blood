@@ -198,6 +198,7 @@ pub fn find_klicensee(hdr_bytes: [u8]) -> Option<[u8; 16]> {
 }
 
 // Compute per-block CBC key & hash key for EDAT/SDATA (exact match to edat.c)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn derive_block_keys(
     rk_file: [u8; 176],
@@ -224,15 +225,16 @@ priv fn derive_block_keys(
 
     let enc_key = (flags & EDAT_ENCRYPTED_KEY_FLAG) != 0u32
     let erk = if version == 4u32 { EDAT_KEY_1 } else { EDAT_KEY_0 }
-    let zero_iv: [u8; 16] = [0u8; 16]
+    let erk_rk = aes128_expand_key(erk)
 
     let ckey: [u8; 16] = [0u8; 16]
     let hkey: [u8; 20] = [0u8; 20]
     if enc_key {
-        let kc = aes128_cbc_decrypt(erk, zero_iv, kres)
-        let kh = aes128_cbc_decrypt(erk, zero_iv, hseed)
-        let kcv = std.simd.u8x16.load_slice(kc.view_of(), 0u64)
-        let khv = std.simd.u8x16.load_slice(kh.view_of(), 0u64)
+        // Single-block CBC decrypt with a zero IV is exactly the ECB block decrypt.
+        let kc = aes128_decrypt_block(erk_rk, kres)
+        let kh = aes128_decrypt_block(erk_rk, hseed)
+        let kcv = std.simd.u8x16.load_slice(kc, 0u64)
+        let khv = std.simd.u8x16.load_slice(kh, 0u64)
         std.simd.u8x16.store_slice(kcv, mut ckey, 0u64)
         std.simd.u8x16.store_slice(khv, mut hkey, 0u64)
     } else {
@@ -258,6 +260,9 @@ priv fn edat_hash_alg(flags: u32) -> i32 {
     alg.wrapping_add(0i32)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn compute_block_mac(hash_alg: i32, hkey: [u8; 20], enc_block: [u8]) -> [u8; 16] {
     if hash_alg == 2i32 {
         let k16: [u8; 16] = [0u8; 16]
@@ -522,12 +527,11 @@ pub fn build_npd_container(
             let enc = aes128_cbc_encrypt(ckey, iv, plain_blk.view_of())
             let mac = compute_block_mac(hash_alg, hkey, enc.view_of())
             let pad_mask: u8 = 0x5Au8
-            for k in 0u64..16u64 {
-                out.push_byte(mac[k] ^ pad_mask)
-            }
-            for _k in 0u64..16u64 {
-                out.push_byte(pad_mask)
-            }
+            let mac_v = std.simd.u8x16.load_slice(mac, 0u64)
+            let mask_v = std.simd.u8x16.splat(pad_mask)
+            out.push_bytes(std.simd.u8x16.to_array(mac_v ^ mask_v))
+            let pad_bytes: [u8; 16] = [pad_mask; 16]
+            out.push_bytes(pad_bytes)
             out.push_bytes(enc.view_of())
         }
     }

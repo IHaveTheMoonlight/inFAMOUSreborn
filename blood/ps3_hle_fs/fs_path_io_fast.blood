@@ -172,6 +172,21 @@ pub fn native_fs_hash_path_ci_fnv64(path: [u8], len: u32) -> u64 {
     let n = if requested > avail { avail } else { requested }
     let h: u64 = FS_FAST_FNV64_OFFSET
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let r0 = path[i]
+        let r1 = path[i + 1u64]
+        let r2 = path[i + 2u64]
+        let r3 = path[i + 3u64]
+        let f0 = if r0 == 92u8 { 47u8 } else { fs_fast_ascii_lower(r0) }
+        let f1 = if r1 == 92u8 { 47u8 } else { fs_fast_ascii_lower(r1) }
+        let f2 = if r2 == 92u8 { 47u8 } else { fs_fast_ascii_lower(r2) }
+        let f3 = if r3 == 92u8 { 47u8 } else { fs_fast_ascii_lower(r3) }
+        h = (h ^ f0.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f1.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f2.to_u64()) * FS_FAST_FNV64_PRIME
+        h = (h ^ f3.to_u64()) * FS_FAST_FNV64_PRIME
+        i += 4u64
+    }
     while i < n {
         let raw = path[i]
         let folded = if raw == 92u8 { 47u8 } else { fs_fast_ascii_lower(raw) }

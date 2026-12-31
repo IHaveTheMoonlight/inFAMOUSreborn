@@ -11,6 +11,7 @@ namespace ps3_hle_codec
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn hmc_clamp_u8(v: i32) -> u8 {
     if v < 0i32 {

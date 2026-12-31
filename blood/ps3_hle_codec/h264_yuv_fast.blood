@@ -11,6 +11,7 @@ namespace ps3_hle_codec
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn codec_clamp_u8(v: i32) -> u8 {
     if v < 0i32 {
@@ -25,6 +26,7 @@ priv fn codec_clamp_u8(v: i32) -> u8 {
 // Arithmetic right shift by 8 on eight exact small values held in f32.
 // Matches `x >> 8` (floor division by 256, including negatives) bit-exactly.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn codec_shift8_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)

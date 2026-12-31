@@ -53,6 +53,9 @@ pub const PAMF_STREAM_DESC_SIZE: u32 = 24u32
 
 pub const PAMF_MAX_READERS: u64 = 8u64
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn pamf_raw_type_to_sdk(raw_type: u8) -> i32 {
     match raw_type {
         1 => CELL_PAMF_STREAM_TYPE_AVC.to_i32(),
@@ -65,6 +68,9 @@ priv fn pamf_raw_type_to_sdk(raw_type: u8) -> i32 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn pamf_audio_sample_rate(code: u8) -> u32 {
     match code {
         1 => 44100u32,
@@ -73,6 +79,9 @@ priv fn pamf_audio_sample_rate(code: u8) -> u32 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn pamf_audio_channels(code: u8) -> u8 {
     match code {
         1 => 1u8,
@@ -83,6 +92,9 @@ priv fn pamf_audio_channels(code: u8) -> u8 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn pamf_lpcm_bits(code: u8) -> u8 {
     match code {
         1 => 16u8,
@@ -112,6 +124,8 @@ pub fn PamfState.new() -> PamfState {
     PamfState { readers: [PamfReaderSlot {}; 8] }
 }
 
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn pamf_find_or_alloc(mut st: PamfState, ea: u32) -> i32 {
     if ea == 0u32 { return -1i32 }
     for i in 0u64..PAMF_MAX_READERS {
@@ -128,6 +142,9 @@ priv fn pamf_find_or_alloc(mut st: PamfState, ea: u32) -> i32 {
     -1i32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn pamf_find(st: PamfState, ea: u32) -> i32 {
     if ea == 0u32 { return -1i32 }
     for i in 0u64..PAMF_MAX_READERS {
@@ -548,6 +565,9 @@ pub fn dmux_parse_mpeg_ps(data: [u8], base_addr: u32, user_data: u64) -> (Vec<Dm
     (aus, saw_prog_end)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn dmux_filter_matches(es: DmuxEsSlot, au: DmuxAuInfo) -> bool {
     if es.filter_major == 0u8 { return true }
     // Allow direct MPEG stream ID match or PAMF SDK type match

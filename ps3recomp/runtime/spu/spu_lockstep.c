@@ -240,16 +240,18 @@ void yz_lockstep_register(spu_context* ctx)
     ctx->lockstep_quantum_ctr = 0;
     ctx->lockstep_release_tb = ls_now_ns();
 
-    int idx = -1;
-    for (int i = 0; i < s_ring_count; i++) if (!s_ring[i].active) { idx = i; break; }
-    if (idx < 0) {
-        if (s_ring_count >= YZ_LOCKSTEP_MAX_SPUS) {
-            ls_warn_ring_full(ctx);
-            LS_UNLOCK();
-            return;   /* fail-open */
-        }
-        idx = s_ring_count++;
+    /* Pass 10: the active mask already mirrors every occupied slot, so the
+     * lowest free slot is its lowest zero bit (ctz) instead of a linear walk.
+     * Bits at/above s_ring_count are free too, covering first-time growth. */
+    const uint32_t free_mask = ~s_active_mask;
+    if (__builtin_expect(free_mask == 0u, 0)) {
+        ls_warn_ring_full(ctx);
+        LS_UNLOCK();
+        return;   /* fail-open */
     }
+    const int idx = ls_ctz32(free_mask);
+    if (idx >= s_ring_count) s_ring_count = idx + 1;
+    s_slot_hint = idx;   /* ctx is thread-pinned: first lookup is O(1) */
     s_ring[idx].ctx = ctx; s_ring[idx].active = 1; s_ring[idx].runnable = 1;
     s_active_mask |= 1u << idx;
     s_runnable_mask |= 1u << idx;
@@ -274,6 +276,7 @@ void yz_lockstep_unregister(spu_context* ctx)
         s_ring[idx].active = 0;
         s_active_mask &= ~bit;
         s_runnable_mask &= ~bit;
+        if (s_slot_hint == idx) s_slot_hint = -1;
         if (was_holder) {
             spu_context* next = ls_next_runnable_after(idx);
             s_holder = next;

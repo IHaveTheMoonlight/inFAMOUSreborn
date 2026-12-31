@@ -13,6 +13,102 @@
 #include <stdlib.h>
 #include "spu_fastjmp.h"   /* v157 non-unwinding jump pair (defined in spu_channels.c) */
 
+/* Pass 10: explicit vector GPR save/restore copy (2048 B = 128 x u128).
+ * clang emitted a libc memcpy call for the save in spu_take_interrupt and the
+ * restore in spu_irq_regs_restore_slow; gcc emitted a 256-iteration rep movsq.
+ * A fixed-size vector block copy avoids the call and keeps both directions
+ * on the same hardware-agnostic SIMD path (AVX2, baseline SSE2/x86-64,
+ * ARM64 NEON, portable memcpy fallback). */
+#if defined(__AVX2__)
+#  include <immintrin.h>
+#elif defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)
+#  include <emmintrin.h>
+#endif
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#  include <arm_neon.h>
+#  define SPU_DRAIN_NEON 1
+#else
+#  define SPU_DRAIN_NEON 0
+#endif
+
+#define SPU_DRAIN_GPR_BYTES (128u * 16u)
+#if defined(__clang__)
+#  define SPU_DRAIN_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#elif defined(__GNUC__)
+#  define SPU_DRAIN_NO_UNROLL _Pragma("GCC unroll 1")
+#else
+#  define SPU_DRAIN_NO_UNROLL
+#endif
+static inline __attribute__((always_inline)) void spu_drain_copy_gpr(
+    void* __restrict dst, const void* __restrict src)
+{
+    uint8_t* d = (uint8_t*)dst;
+    const uint8_t* s = (const uint8_t*)src;
+#if defined(__AVX2__)
+    SPU_DRAIN_NO_UNROLL
+    for (uint32_t off = 0u; off < SPU_DRAIN_GPR_BYTES; off += 256u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +   0u));
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  32u));
+        __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  64u));
+        __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  96u));
+        __m256i v4 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 128u));
+        __m256i v5 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 160u));
+        __m256i v6 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 192u));
+        __m256i v7 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 224u));
+        _mm256_storeu_si256((__m256i*)(void*)(d + off +   0u), v0);
+        _mm256_storeu_si256((__m256i*)(void*)(d + off +  32u), v1);
+        _mm256_storeu_si256((__m256i*)(void*)(d + off +  64u), v2);
+        _mm256_storeu_si256((__m256i*)(void*)(d + off +  96u), v3);
+        _mm256_storeu_si256((__m256i*)(void*)(d + off + 128u), v4);
+        _mm256_storeu_si256((__m256i*)(void*)(d + off + 160u), v5);
+        _mm256_storeu_si256((__m256i*)(void*)(d + off + 192u), v6);
+        _mm256_storeu_si256((__m256i*)(void*)(d + off + 224u), v7);
+    }
+#elif SPU_DRAIN_NEON
+    SPU_DRAIN_NO_UNROLL
+    for (uint32_t off = 0u; off < SPU_DRAIN_GPR_BYTES; off += 128u) {
+        uint8x16_t v0 = vld1q_u8(s + off +   0u);
+        uint8x16_t v1 = vld1q_u8(s + off +  16u);
+        uint8x16_t v2 = vld1q_u8(s + off +  32u);
+        uint8x16_t v3 = vld1q_u8(s + off +  48u);
+        uint8x16_t v4 = vld1q_u8(s + off +  64u);
+        uint8x16_t v5 = vld1q_u8(s + off +  80u);
+        uint8x16_t v6 = vld1q_u8(s + off +  96u);
+        uint8x16_t v7 = vld1q_u8(s + off + 112u);
+        vst1q_u8(d + off +   0u, v0);
+        vst1q_u8(d + off +  16u, v1);
+        vst1q_u8(d + off +  32u, v2);
+        vst1q_u8(d + off +  48u, v3);
+        vst1q_u8(d + off +  64u, v4);
+        vst1q_u8(d + off +  80u, v5);
+        vst1q_u8(d + off +  96u, v6);
+        vst1q_u8(d + off + 112u, v7);
+    }
+#elif defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)
+    SPU_DRAIN_NO_UNROLL
+    for (uint32_t off = 0u; off < SPU_DRAIN_GPR_BYTES; off += 128u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +   0u));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  16u));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  32u));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  48u));
+        __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  64u));
+        __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  80u));
+        __m128i v6 = _mm_loadu_si128((const __m128i*)(const void*)(s + off +  96u));
+        __m128i v7 = _mm_loadu_si128((const __m128i*)(const void*)(s + off + 112u));
+        _mm_storeu_si128((__m128i*)(void*)(d + off +   0u), v0);
+        _mm_storeu_si128((__m128i*)(void*)(d + off +  16u), v1);
+        _mm_storeu_si128((__m128i*)(void*)(d + off +  32u), v2);
+        _mm_storeu_si128((__m128i*)(void*)(d + off +  48u), v3);
+        _mm_storeu_si128((__m128i*)(void*)(d + off +  64u), v4);
+        _mm_storeu_si128((__m128i*)(void*)(d + off +  80u), v5);
+        _mm_storeu_si128((__m128i*)(void*)(d + off +  96u), v6);
+        _mm_storeu_si128((__m128i*)(void*)(d + off + 112u), v7);
+    }
+#else
+    memcpy(dst, src, SPU_DRAIN_GPR_BYTES);
+#endif
+}
+
 /* v157 SPU_FAST_IRQJMP (default 1; 0 = CRT setjmp/longjmp): an iret that completes deeper than the frame
  * that took the interrupt longjmps back to that frame. The CRT longjmp on clang-cl/Win64 is an SEH unwind
  * (RtlUnwindEx over every host frame in between); nothing there needs unwinding (same reasoning as the
@@ -411,7 +507,7 @@ static void spu_irq_regs_save(spu_context* ctx)
 {
     ctx->irq_saved = 1;
     ctx->irq_resume_pc = ctx->srr0;
-    memcpy(ctx->irq_gpr, ctx->gpr, sizeof ctx->irq_gpr);
+    spu_drain_copy_gpr(ctx->irq_gpr, ctx->gpr);
 }
 
 /* Drop any saved register file belonging to this context. The save slots are
@@ -444,7 +540,7 @@ static __attribute__((noinline, cold)) void spu_irq_log_iret_driver(const spu_co
  * work out of line. Returns 1 if a restore happened (diagnostic). */
 static __attribute__((noinline, cold)) int spu_irq_regs_restore_slow(spu_context* ctx)
 {
-    memcpy(ctx->gpr, ctx->irq_gpr, sizeof ctx->irq_gpr);
+    spu_drain_copy_gpr(ctx->gpr, ctx->irq_gpr);
     ctx->irq_saved = 0;
     /* The iret completed below the frame that took the interrupt:
      * abandon the handler's host frames and resume there. */
@@ -561,7 +657,11 @@ void (*spu_take_interrupt(spu_context* ctx,
     return spu_indirect_branch;
 }
 
-enum { SPU_DEPTH_RING = 24 };
+/* Pass 10: report the last 24 sites but store in a 32-slot power-of-two ring.
+ * The old 24-slot ring needed a second TLS field (idx), a wrap compare/cmov and
+ * a modulo on report; masking the monotonic count replaces all of that with one
+ * AND + one TLS counter increment per near-limit step. */
+enum { SPU_DEPTH_RING = 24, SPU_DEPTH_SLOTS = 32 };
 
 static __attribute__((noinline, cold)) void spu_depth_guard_report(
     const spu_context* ctx, const uint32_t* ring, uint32_t n)
@@ -578,7 +678,7 @@ static __attribute__((noinline, cold)) void spu_depth_guard_report(
     fprintf(stderr, "[spu-depth] recent drain sites (oldest first):");
     uint32_t start = (n > SPU_DEPTH_RING) ? (n - SPU_DEPTH_RING) : 0;
     for (uint32_t k = start; k < n; k++)
-        fprintf(stderr, " %05X", ring[k % SPU_DEPTH_RING]);
+        fprintf(stderr, " %05X", ring[k & (SPU_DEPTH_SLOTS - 1u)]);
     fprintf(stderr, "\n");
     fflush(stderr);
 }
@@ -603,15 +703,14 @@ void spu_depth_guard(spu_context* ctx)
      * now, and only filled once the depth is within 64 of the limit (the report
      * only needs the steps leading into the trip). */
     static _Thread_local struct {
-        uint32_t ring[SPU_DEPTH_RING];
+        uint32_t ring[SPU_DEPTH_SLOTS];
         uint32_t n;
-        uint32_t idx;
     } s_ring;
     if (__builtin_expect(g_spu_depth_lim == 0, 0)) g_spu_depth_lim = max;   /* v30: arms the inline gate */
     if (ctx->host_depth + 64 < max) return;
-    s_ring.ring[s_ring.idx] = ((uint32_t)ctx->pc & SPU_LS_MASK);
-    if (++s_ring.idx == SPU_DEPTH_RING) s_ring.idx = 0u;
-    s_ring.n++;
+    uint32_t n = s_ring.n;
+    s_ring.ring[n & (SPU_DEPTH_SLOTS - 1u)] = ((uint32_t)ctx->pc & SPU_LS_MASK);
+    s_ring.n = n + 1u;
 
     if (ctx->host_depth < max) return;
     spu_depth_guard_report(ctx, s_ring.ring, s_ring.n);

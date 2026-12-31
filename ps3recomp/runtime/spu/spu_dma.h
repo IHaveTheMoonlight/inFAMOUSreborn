@@ -175,7 +175,8 @@ static inline int mfc_is_get(uint32_t cmd)
 
 static inline int mfc_is_put(uint32_t cmd)
 {
-    return (cmd & 0x20) != 0 && !mfc_is_get(cmd);
+    /* PUT family: bit 5 set, bit 6 (GET) clear -- one mask + compare. */
+    return (cmd & 0x60u) == 0x20u;
 }
 
 static inline int mfc_is_list(uint32_t cmd)
@@ -2024,26 +2025,23 @@ static inline __attribute__((always_inline)) uint64_t mfc_list_load_elem(const u
 /* Prefetch an already-loaded next list element's guest source/destination while
  * the current element copies. The fast loops preload that one 64-bit element
  * once (used as "current" on the next iteration) instead of loading+bswapping
- * it twice. Hints never fault, and the bounds mirror the fast-loop validation;
- * an uncommitted/VRAM/out-of-range next EA is simply skipped. */
+ * it twice. Pass 10: prefetch is a pure hint on every supported target (x86
+ * PREFETCH*, ARM PRFM, compiler no-op elsewhere) and can never fault, so the
+ * per-element range/VRAM/size validation is dropped from the hot loops. The
+ * guest address is formed in uintptr_t to keep the hint free of out-of-object
+ * pointer arithmetic for garbage/uncommitted list EAs. */
 static inline __attribute__((always_inline)) void mfc_list_prefetch_elem(
     uint64_t nel, const uint8_t* vm, int for_write)
 {
-    const uint32_t nsf = (uint32_t)(nel >> 32);
     const uint32_t neal = (uint32_t)nel;
-    const uint32_t nsz = nsf & 0x7FFFu;
-    const uint32_t bad =
-        (uint32_t)((nsz - 1u) >= 16384u) |
-        (uint32_t)((uint32_t)(neal - 0x10000u) > (0xFFFF0000u - nsz)) |
-        (uint32_t)((neal >> 28) == 0xCu);
-    if (__builtin_expect(bad == 0u, 1)) {
-        if (for_write) {
-            __builtin_prefetch((const void*)(vm + neal), 1, 3);
-            if (nsz > 64u) __builtin_prefetch((const void*)(vm + neal + 64u), 1, 3);
-        } else {
-            __builtin_prefetch((const void*)(vm + neal), 0, 3);
-            if (nsz > 64u) __builtin_prefetch((const void*)(vm + neal + 64u), 0, 3);
-        }
+    const uint32_t nsz = (uint32_t)(nel >> 32) & 0x7FFFu;
+    const uintptr_t a = (uintptr_t)vm + (uintptr_t)neal;
+    if (for_write) {
+        __builtin_prefetch((const void*)a, 1, 3);
+        if (nsz > 64u) __builtin_prefetch((const void*)(a + 64u), 1, 3);
+    } else {
+        __builtin_prefetch((const void*)a, 0, 3);
+        if (nsz > 64u) __builtin_prefetch((const void*)(a + 64u), 0, 3);
     }
 }
 
@@ -2208,6 +2206,17 @@ static __attribute__((noinline)) int mfc_list_get_pf_copy(
     return 0;
 }
 
+/* Pass 10: rare per-element fallback (unaligned/rejected/uncommitted element,
+ * or the diagnostic legacy transfer path). Out of line so the inlined
+ * mfc_do_transfer validation/copy machinery is not duplicated into mfc_run_list
+ * behind the fast GET/PUT loops; also keeps the hot loops' frames small. */
+static __attribute__((noinline)) int mfc_run_list_elem_slow(
+    spu_context* spu, uint32_t transfer_lsa, uint64_t ea,
+    uint32_t xfer_size, uint32_t base_cmd)
+{
+    return mfc_do_transfer(spu, transfer_lsa, ea, xfer_size, base_cmd);
+}
+
 static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
@@ -2301,7 +2310,7 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                      xfer_size, img2_block))
                 done = 1;
             if (!done) {
-                int rc = mfc_do_transfer(spu, transfer_lsa, ea, xfer_size, base_cmd);
+                int rc = mfc_run_list_elem_slow(spu, transfer_lsa, ea, xfer_size, base_cmd);
                 if (rc != 0) return rc;
             }
             dest_lsa = (dest_lsa + ((xfer_size + 15u) & ~15u)) & SPU_LS_MASK;

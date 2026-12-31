@@ -92,12 +92,12 @@ pub fn BridgeState.new(blood_mod_count: u32, total_mod_count: u32) -> BridgeStat
     }
 }
 
-@inline
+@inline(always)
 priv fn str_to_vec_u8(s: str) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn mix64(x: u64) -> u64 {
     let z = (x ^ (x >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
@@ -170,7 +170,7 @@ priv fn hash_shader_ucode(data: [u8]) -> u64 {
     mix64(s0 ^ std.u64.rotate_left(s1, 31u64))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn shader_cache_key_h(op: u32, arg0: u32, arg1: u32, payload_hash: u64) -> u64 {
     payload_hash ^ (op.to_u64() << 56u64) ^ (arg0.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64)) ^ (arg1.to_u64().wrapping_mul(0x517CC1B727220A95u64))
@@ -206,7 +206,7 @@ priv fn write_frame_hdr16(mut frame_out: std.bytes.Bytes, status: i32, out0: u32
     16u64
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn l1_shader_idx(ckey: u64) -> u64 {
     (ckey ^ (ckey >> 16u64)) & 63u64
@@ -417,7 +417,7 @@ priv const VP_VEC_USE_LUT: [u8; 32] = [
     8u8, 1u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
 ]
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn vp_analyze_inputs_fast(ucode: [u8]) -> (i32, u32, u32) {
     // VP_VEC_USE_LUT encodes ps3_rsx_shaders.vp_vec_source_use:
@@ -465,7 +465,7 @@ pub fn vp_analyze_inputs_fast(ucode: [u8]) -> (i32, u32, u32) {
     (-1i32, 0u32, 0u32)
 }
 
-@inline
+@inline(always)
 priv fn push_frame_hdr_cap(mut out: std.bytes.Bytes, status: i32, out0: u32, out1: u32, plen: u32, extra_cap: u64) {
     out.clear()
     out.reserve(16u64 + extra_cap)
@@ -475,12 +475,12 @@ priv fn push_frame_hdr_cap(mut out: std.bytes.Bytes, status: i32, out0: u32, out
     out.push_u32_le(plen)
 }
 
-@inline
+@inline(always)
 priv fn push_frame_hdr(mut out: std.bytes.Bytes, status: i32, out0: u32, out1: u32, plen: u32) {
     push_frame_hdr_cap(mut out, status, out0, out1, plen, 0u64)
 }
 
-@inline
+@inline(always)
 priv fn push_error_frame(mut frame_out: std.bytes.Bytes) -> u64 {
     push_frame_hdr(mut frame_out, -1i32, 0u32, 0u32, 0u32)
     frame_out.len()
@@ -801,7 +801,19 @@ pub fn serve_bridge_listener(
             } else {
                 body_buf.clear()
             }
-            let _ = st.dispatch_into(op, arg0, arg1, body_buf.view_of(), mut resp_buf)
+            if op == BH_OP_COMPUTE_NID {
+                // Cold NID computation path keeps the allocating response API wired.
+                let resp = st.dispatch(op, arg0, arg1, body_buf.view_of())
+                let plen_r = resp.payload.len()
+                resp_buf.clear()
+                resp_buf.push_u32_le(resp.status.to_u32())
+                resp_buf.push_u32_le(resp.out0)
+                resp_buf.push_u32_le(resp.out1)
+                resp_buf.push_u32_le(plen_r.to_u32())
+                resp_buf.push_bytes(resp.payload.view_of())
+            } else {
+                let _ = st.dispatch_into(op, arg0, arg1, body_buf.view_of(), mut resp_buf)
+            }
             if !send_all_buf(client, resp_buf.view_of()) {
                 break
             }
@@ -822,6 +834,11 @@ pub fn send_bridge_shutdown(port: u16) needs { std.sys.Net } {
     req.push_u32_le(0u32)
     req.push_u32_le(0u32)
     req.push_u32_le(0u32)
-    let _ = try std.sys.Net.send(fd, req.view_of())
+    let _ = try {
+        let _ = std.sys.Net.send(fd, req.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
     std.sys.Net.close_quiet(move fd)
 }

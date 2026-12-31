@@ -170,6 +170,7 @@ fn lfont_pix_str(style: u32) -> str {
     LFONT_PIX_5
 }
 
+@inline(always)
 pub fn lfont_line_height(style: u32) -> i32 {
     if style == 0u32 { return 27i32 }
     if style == 1u32 { return 22i32 }
@@ -179,25 +180,27 @@ pub fn lfont_line_height(style: u32) -> i32 {
     14i32
 }
 
+@inline(always)
+pub fn lfont_char_advance(style: u32, ch: u8) -> i32 {
+    let gi: u64 = if ch >= 32u8 && ch <= 126u8 { (ch - 32u8).to_u64() } else { 0u64 }
+    let (_, m) = lfont_meta_pair(style, gi)
+    ((m >> 24u32) & 63u32).to_i32()
+}
+
 pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
     let n = text.len()
     if n == 0u64 { return 0i32 }
     let w = 0i32
     for i in 0u64..n {
-        let ch = text.byte(i)
-        let gi: u64 = if ch >= 32u8 && ch <= 126u8 { (ch - 32u8).to_u64() } else { 0u64 }
-        let (_, m) = lfont_meta_pair(style, gi)
-        let adv = ((m >> 24u32) & 63u32).to_i32()
-        w = w + adv
+        w = w + lfont_char_advance(style, text.byte(i))
         if i + 1u64 < n { w = w + tracking }
     }
     w
 }
 
 @inline(always)
-fn lfont_blend_px(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, r: u32, g: u32, b: u32, a: u32) {
-    if a == 0u32 || x < 0i32 || y < 0i32 || x >= fb.width.to_i32() || y >= fb.height.to_i32() { return }
-    let idx = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+fn lfont_blend_idx(mut fb: ps3_rsx_backend.SoftwareFramebuffer, idx: u64, r: u32, g: u32, b: u32, a: u32) {
+    if a == 0u32 { return }
     if a >= 255u32 {
         fb.color[idx] = r.to_u8()
         fb.color[idx + 1u64] = g.to_u8()
@@ -230,9 +233,20 @@ fn lfont_draw_pass(
     let cg = (argb >> 8u32) & 0xFFu32
     let cb = argb & 0xFFu32
     let pix = lfont_pix_str(style)
+    let fb_w = fb.width.to_u64()
+    let fb_w_i = fb.width.to_i32()
+    let fb_h_i = fb.height.to_i32()
+    // Precompute the 4-bit coverage -> 8-bit alpha ramp once per text run.
+    let a_lut: [u32; 16] = [0u32; 16]
+    let qi: u32 = 1u32
+    while qi < 16u32 {
+        a_lut[qi.to_u64()] = (qi * 17u32 * base_a + 127u32) / 255u32
+        qi += 1u32
+    }
     let cx = x
     let n = text.len()
-    for i in 0u64..n {
+    let i: u64 = 0u64
+    while i < n {
         let ch = text.byte(i)
         let gi: u64 = if ch >= 32u8 && ch <= 126u8 { (ch - 32u8).to_u64() } else { 0u64 }
         let (off, m) = lfont_meta_pair(style, gi)
@@ -241,20 +255,35 @@ fn lfont_draw_pass(
         let xoff = ((m >> 12u32) & 63u32).to_i32() - 32i32
         let yoff = ((m >> 18u32) & 63u32).to_i32() - 32i32
         let adv = ((m >> 24u32) & 63u32).to_i32()
-        let p = off.to_u64()
-        for gy in 0i32..gh {
-            let dy = y + yoff + gy
-            for gx in 0i32..gw {
-                let bch = pix.byte(p)
-                p = p + 1u64
-                if bch != 48u8 {
-                    let q: u32 = if bch <= 57u8 { (bch - 48u8).to_u32() } else { (bch - 87u8).to_u32() }
-                    let a = (q * 17u32 * base_a + 127u32) / 255u32
-                    lfont_blend_px(mut fb, cx + xoff + gx, dy, cr, cg, cb, a)
+        let gx0 = cx + xoff
+        let gy0 = y + yoff
+        let gx_start = if gx0 < 0i32 { 0i32 - gx0 } else { 0i32 }
+        let gx_end = if gx0 + gw > fb_w_i { fb_w_i - gx0 } else { gw }
+        let gy_start = if gy0 < 0i32 { 0i32 - gy0 } else { 0i32 }
+        let gy_end = if gy0 + gh > fb_h_i { fb_h_i - gy0 } else { gh }
+        if gx_start < gx_end && gy_start < gy_end {
+            let gw_u64 = gw.to_u64()
+            let gy = gy_start
+            while gy < gy_end {
+                let dy_u64 = (gy0 + gy).to_u64()
+                let idx: u64 = (dy_u64 * fb_w + gx0.to_u64() + gx_start.to_u64()) * 4u64
+                let p: u64 = off.to_u64() + gy.to_u64() * gw_u64 + gx_start.to_u64()
+                let gx = gx_start
+                while gx < gx_end {
+                    let bch = pix.byte(p)
+                    if bch != 48u8 {
+                        let q: u32 = if bch <= 57u8 { (bch - 48u8).to_u32() } else { (bch - 87u8).to_u32() }
+                        lfont_blend_idx(mut fb, idx, cr, cg, cb, a_lut[q.to_u64()])
+                    }
+                    idx = idx + 4u64
+                    p = p + 1u64
+                    gx += 1i32
                 }
+                gy += 1i32
             }
         }
         cx = cx + adv + tracking
+        i += 1u64
     }
 }
 

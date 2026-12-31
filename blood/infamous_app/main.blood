@@ -2,7 +2,12 @@ namespace infamous_app
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     let raw: [u8] = s
-    let _ = try std.sys.Stdio.write_out(raw)
+    let _ = try {
+        let _ = std.sys.Stdio.write_out(raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
 }
 
 priv fn usage_text() -> str {
@@ -71,9 +76,7 @@ priv fn cmd_lift_ppu(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let opts = ps3_ppu_lifter.LiftOptions.default()
     opts.toc_base = analysis.elf.module_toc
     let src = ps3_ppu_lifter.lift_elf_to_blood_module(ns, bytes.view_of(), analysis, limit, opts)
-    let raw: [u8] = src
-    let out_vec = Vec.with_capacity<u8>(raw.len())
-    for k in 0u64..raw.len() { out_vec.push(raw[k]) }
+    let out_vec = std.bytes.of_str(src)
     try { std.sys.Fs.write(out_path, out_vec)? } catch {
         std.sys.IoError { .. } => {
             write_stdout("error: failed to write $out_path\n")
@@ -123,9 +126,7 @@ priv fn cmd_lift_spu(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 1u8
         }
     }
-    let raw: [u8] = lifted.source
-    let out_vec = Vec.with_capacity<u8>(raw.len())
-    for k in 0u64..raw.len() { out_vec.push(raw[k]) }
+    let out_vec = std.bytes.of_str(lifted.source)
     try { std.sys.Fs.write(out_path, out_vec)? } catch {
         std.sys.IoError { .. } => {
             write_stdout("error: failed to write $out_path\n")
@@ -476,18 +477,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Proces
                     }
                     if ini_opt is .Some(t) && cwd_dir != "." {
                         let dst_ini = host_path_join(cwd_dir, "settings.ini", win)
-                        let raw: [u8] = t
-                        let v = Vec.with_capacity<u8>(raw.len())
-                        for j in 0u64..raw.len() { v.push(raw[j]) }
-                        let _ = try std.sys.Fs.write(dst_ini, v)
+                        let v = std.bytes.of_str(t)
+                        let _ = try {
+                            let _ = std.sys.Fs.write(dst_ini, v)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
                     }
                     if cwd_dir != "." {
                         let dst_mod = host_path_join(cwd_dir, "blood_modules.ini", win)
                         let mt = mod_cfg.format_ini()
-                        let raw: [u8] = mt
-                        let v = Vec.with_capacity<u8>(raw.len())
-                        for j in 0u64..raw.len() { v.push(raw[j]) }
-                        let _ = try std.sys.Fs.write(dst_mod, v)
+                        let v = std.bytes.of_str(mt)
+                        let _ = try {
+                            let _ = std.sys.Fs.write(dst_mod, v)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
                     }
                     0u8
                 }

@@ -194,21 +194,28 @@ pub fn BloodModuleConfig.defaults() -> BloodModuleConfig {
     }
 }
 
+@inline(always)
 pub fn BloodModuleConfig.blood_count(cfg: BloodModuleConfig) -> u64 {
     let n: u64 = 0u64
-    for i in 0u64..cfg.modules.len() {
+    let total = cfg.modules.len()
+    let i: u64 = 0u64
+    while i < total {
         if cfg.modules[i].backend is .Blood {
             n += 1u64
         }
+        i += 1u64
     }
     n
 }
 
 pub fn BloodModuleConfig.is_blood(cfg: BloodModuleConfig, key: str) -> bool {
-    for i in 0u64..cfg.modules.len() {
+    let total = cfg.modules.len()
+    let i: u64 = 0u64
+    while i < total {
         if cfg.modules[i].key == key {
             return cfg.modules[i].backend is .Blood
         }
+        i += 1u64
     }
     false
 }
@@ -216,35 +223,49 @@ pub fn BloodModuleConfig.is_blood(cfg: BloodModuleConfig, key: str) -> bool {
 pub fn BloodModuleConfig.restore_defaults(mut cfg: BloodModuleConfig) {
     cfg.exec_mode = .Hybrid
     cfg.mangohud = false
-    for i in 0u64..cfg.modules.len() {
+    let total = cfg.modules.len()
+    let i: u64 = 0u64
+    while i < total {
         cfg.modules[i].backend = cfg.modules[i].default_backend
+        i += 1u64
     }
 }
 
 pub fn BloodModuleConfig.load_ini(mut cfg: BloodModuleConfig, text: str) {
     let lines = text.lines()
-    for i in 0u64..lines.len() {
+    let nlines = lines.len()
+    let i: u64 = 0u64
+    while i < nlines {
         let line = lines[i].trim()
         if line.len() == 0u64 || line.starts_with(";") || line.starts_with("#") || line.starts_with("[") {
+            i += 1u64
             continue
         }
         let eq_opt = (try line.find("=")).ok()
-        let .Some(eq) = eq_opt else { continue }
+        let .Some(eq) = eq_opt else {
+            i += 1u64
+            continue
+        }
         let k = line[0u64..eq].trim()
         let v = line[eq + 1u64..line.len()].trim()
         if k == "mangohud" {
             cfg.mangohud = v == "1" || v == "true"
         }
+        i += 1u64
     }
     // Always keep all native subsystems enabled in playable mode.
     cfg.exec_mode = .Hybrid
-    for m in 0u64..cfg.modules.len() {
+    let total = cfg.modules.len()
+    let m: u64 = 0u64
+    while m < total {
         cfg.modules[m].backend = .Blood
+        m += 1u64
     }
 }
 
 pub fn BloodModuleConfig.format_ini(cfg: BloodModuleConfig) -> str {
-    let b = std.bytes.Bytes.new()
+    let total = cfg.modules.len()
+    let b = std.bytes.Bytes.with_capacity(64u64 + total * 24u64)
     b.push_str("; inFAMOUS runtime configuration\n\n")
     b.push_str("[runtime]\n")
     b.push_str("schema=6\n")
@@ -252,22 +273,27 @@ pub fn BloodModuleConfig.format_ini(cfg: BloodModuleConfig) -> str {
     b.push_str("mangohud=")
     b.push_str(if cfg.mangohud { "1" } else { "0" })
     b.push_str("\n\n[modules]\n")
-    for i in 0u64..cfg.modules.len() {
+    let i: u64 = 0u64
+    while i < total {
         b.push_str(cfg.modules[i].key)
         b.push_str("=blood\n")
+        i += 1u64
     }
     (try b.to_str()).ok() ?? ""
 }
 
 pub fn BloodModuleConfig.format_env_spec(cfg: BloodModuleConfig) -> str {
-    let b = std.bytes.Bytes.new()
+    let total = cfg.modules.len()
+    let b = std.bytes.Bytes.with_capacity(total * 18u64)
     let first = true
-    for i in 0u64..cfg.modules.len() {
+    let i: u64 = 0u64
+    while i < total {
         if cfg.modules[i].backend is .Blood {
             if !first { b.push_str(",") }
             b.push_str(cfg.modules[i].key)
             first = false
         }
+        i += 1u64
     }
     (try b.to_str()).ok() ?? ""
 }
@@ -279,15 +305,18 @@ pub fn BloodModuleConfig.format_badge(cfg: BloodModuleConfig) -> str {
 }
 
 pub fn BloodModuleConfig.format_report(cfg: BloodModuleConfig) -> str {
-    let b = std.bytes.Bytes.new()
+    let total = cfg.modules.len()
+    let b = std.bytes.Bytes.with_capacity(96u64 + total * 72u64)
     let badge = cfg.format_badge()
     let mode_s = if cfg.exec_mode is .BloodOnly { "blood_only" } else { "hybrid" }
     b.push_str("inFamous Reborn Modules: $badge (schema=6, mode=$mode_s)\n")
-    for i in 0u64..cfg.modules.len() {
+    let i: u64 = 0u64
+    while i < total {
         let m = cfg.modules[i]
-        let state = if m.backend is .Blood { "blood" } else { "legacy" }
+        let state = if cfg.is_blood(m.key) { "blood" } else { "legacy" }
         let ready = if m.readiness is .Ready { "ready" } else { "wip" }
         b.push_str("  ${m.key} = $state [$ready] — ${m.label}\n")
+        i += 1u64
     }
     (try b.to_str()).ok() ?? ""
 }

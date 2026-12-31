@@ -22,10 +22,30 @@
 /* Called by cellSysutil.c when the game reads the PS3 system language (selectany: cellSysutil.c defines it too). */
 extern "C" { __declspec(selectany) void (*g_sysutil_lang_hook)(int) = nullptr; }
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define LANG_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#  define LANG_NOINLINE __declspec(noinline)
+#else
+#  define LANG_NOINLINE
+#endif
+
 namespace infamous_lang {
 static const uint32_t LISTS = 0x00720868u, RELEASES = 7u;
 static const uint32_t SHIPPED_COUNT[RELEASES] = { 3, 5, 1, 3, 3, 8, 9 };
 
+static LANG_NOINLINE void log_layout_mismatch(int cell)
+{
+    std::fprintf(stderr, "[LANG] the language lists aren't at 0x%08X in this build of the game -> language %d not set\n", LISTS, cell);
+}
+static LANG_NOINLINE void log_language_set(int want, int cell)
+{
+    std::fprintf(stderr, "[LANG] game language %d (system language %d)\n", want, cell);
+}
+static LANG_NOINLINE void log_no_language(int cell)
+{
+    std::fprintf(stderr, "[LANG] the game has no language %d -> English\n", cell);
+}
 static void on_system_language(int cell)
 {
     static bool done = false;
@@ -35,22 +55,23 @@ static void on_system_language(int cell)
      * 17 -> 7, English (UK) 18 -> 17 */
     const int want = cell == 18 ? 17 : cell == 17 ? 7 : cell == 10 ? 11 : cell;
     if (want == 1 || want == 2 || want == 3) return;   /* the US list has these */
-    for (uint32_t r = 0; r < RELEASES; r++)
-        if (vm_read32(LISTS + 8u * r) != SHIPPED_COUNT[r]) {
-            std::fprintf(stderr, "[LANG] the language lists aren't at 0x%08X in this build of the game -> language %d not set\n", LISTS, cell);
+    for (uint32_t r = 0, meta = LISTS; r < RELEASES; r++, meta += 8u)
+        if (vm_read32(meta) != SHIPPED_COUNT[r]) {
+            log_layout_mismatch(cell);
             return;
         }
-    for (uint32_t r = 1; r < RELEASES; r++) {
-        const uint32_t list = vm_read32(LISTS + 8u * r + 4u);
-        for (uint32_t i = 0; i < SHIPPED_COUNT[r]; i++)
-            if ((int)vm_read32(list + 4u * i) == want) {
-                vm_write32(LISTS + 4u, list + 4u * i);
+    for (uint32_t r = 1, meta = LISTS + 8u; r < RELEASES; r++, meta += 8u) {
+        const uint32_t list = vm_read32(meta + 4u);
+        const uint32_t count = SHIPPED_COUNT[r];
+        for (uint32_t i = 0, ea = list; i < count; i++, ea += 4u)
+            if ((int)vm_read32(ea) == want) {
+                vm_write32(LISTS + 4u, ea);
                 vm_write32(LISTS, 1u);
-                std::fprintf(stderr, "[LANG] game language %d (system language %d)\n", want, cell);
+                log_language_set(want, cell);
                 return;
             }
     }
-    std::fprintf(stderr, "[LANG] the game has no language %d -> English\n", cell);
+    log_no_language(cell);
 }
 
 static struct Hook {

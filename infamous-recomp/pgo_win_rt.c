@@ -63,9 +63,9 @@ typedef struct {
     uint64_t ValueKindLast;
 } PgoRawHeaderV11;
 
-static uintptr_t align_up(uintptr_t v, uintptr_t a) { return (v + a - 1u) & ~(a - 1u); }
+static inline uintptr_t align_up(uintptr_t v, uintptr_t a) { return (v + a - 1u) & ~(a - 1u); }
 
-static uint64_t pad_to_8(uint64_t n) { return (8u - (n & 7u)) & 7u; }
+static inline uint64_t pad_to_8(uint64_t n) { return (8u - (n & 7u)) & 7u; }
 
 int __llvm_profile_write_file(void)
 {
@@ -119,18 +119,28 @@ int __llvm_profile_write_file(void)
         return -1;
     }
     static const uint8_t zeros[8] = {0};
+    char iobuf[64 * 1024];
+    (void)setvbuf(f, iobuf, _IOFBF, sizeof(iobuf));
     int ok = 1;
     if (fwrite(&hdr, sizeof(hdr), 1, f) != 1) ok = 0;
     /* On COFF x86-64, .lprfc precedes .lprfd so CounterPtr (word 2 of each 72B record)
      * holds a 32-bit negative relative offset zero-extended to 64 bits; sign-extend it
      * so CounterPtr - CountersDelta resolves to the exact counter index in [0, NumCounters). */
-    for (uint64_t i = 0; ok && i < num_data; i++) {
-        uint64_t rec[9];
-        memcpy(rec, (const uint8_t*)d_beg + i * PGO_DATA_ELEM_SIZE, PGO_DATA_ELEM_SIZE);
-        if ((rec[2] >> 32) == 0ULL && (rec[2] & 0x80000000ULL) != 0ULL) {
-            rec[2] = (uint64_t)(int64_t)(int32_t)rec[2];
+    enum { PGO_CHUNK_RECS = 64 };
+    uint64_t chunk[PGO_CHUNK_RECS][9];
+    const uint8_t* src = (const uint8_t*)d_beg;
+    for (uint64_t i = 0; ok && i < num_data; ) {
+        uint64_t n = num_data - i;
+        if (n > PGO_CHUNK_RECS) n = PGO_CHUNK_RECS;
+        for (uint64_t j = 0; j < n; j++, src += PGO_DATA_ELEM_SIZE) {
+            uint64_t* rec = chunk[j];
+            memcpy(rec, src, PGO_DATA_ELEM_SIZE);
+            if ((rec[2] >> 32) == 0ULL && (rec[2] & 0x80000000ULL) != 0ULL) {
+                rec[2] = (uint64_t)(int64_t)(int32_t)rec[2];
+            }
         }
-        if (fwrite(rec, PGO_DATA_ELEM_SIZE, 1, f) != 1) ok = 0;
+        if (fwrite(chunk, PGO_DATA_ELEM_SIZE, (size_t)n, f) != (size_t)n) ok = 0;
+        i += n;
     }
     if (ok && pad_data && fwrite(zeros, 1, (size_t)pad_data, f) != (size_t)pad_data) ok = 0;
     if (ok && fwrite((const void*)c_beg, sizeof(uint64_t), (size_t)num_cnts, f) != (size_t)num_cnts) ok = 0;

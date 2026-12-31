@@ -12,15 +12,18 @@
 #if defined(__GNUC__) || defined(__clang__)
 #  define ICP_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define ICP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define ICP_NOINLINE    __attribute__((noinline))
 #  define icp_bswap32(x)  __builtin_bswap32(x)
 #elif defined(_MSC_VER)
 #  include <stdlib.h>
 #  define ICP_LIKELY(x)   (x)
 #  define ICP_UNLIKELY(x) (x)
+#  define ICP_NOINLINE    __declspec(noinline)
 #  define icp_bswap32(x)  _byteswap_ulong(x)
 #else
 #  define ICP_LIKELY(x)   (x)
 #  define ICP_UNLIKELY(x) (x)
+#  define ICP_NOINLINE
 static inline uint32_t icp_bswap32(uint32_t x) {
     return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | (x >> 24);
 }
@@ -100,7 +103,12 @@ static bool stopped(uint32_t bits)
     // Zero, near zero (|f| < 0.01: a slow-motion ramp's floor) or not finite.
     return (bits & 0x7f800000U) == 0x7f800000U || (bits & 0x7fffffffU) < 0x3c23d70aU;
 }
-static void observe(uint32_t addr, uint32_t value, uint32_t lr)
+static ICP_NOINLINE void observe_log_transition(double now, unsigned channel, uint32_t old, uint32_t value, uint32_t lr)
+{
+    std::fprintf(stderr, "[SIM-SCALE] t=%.3f channel=%u %g -> %g bits=%08X callerLR=%08X\n",
+                 now, channel, number(old), number(value), value, lr);
+}
+static ICP_NOINLINE void observe(uint32_t addr, uint32_t value, uint32_t lr)
 {
     const uint32_t off = addr - (base + 0x34u);
     if (ICP_LIKELY(off >= 0x40u || (off & 3u))) return;
@@ -109,11 +117,9 @@ static void observe(uint32_t addr, uint32_t value, uint32_t lr)
     unsigned channel = off >> 2;
     double now = elapsed();
     { std::lock_guard<std::mutex> guard(lock); changes[channel] = {value, lr, now, true}; }
-    if (stopped(old) != stopped(value))
-        std::fprintf(stderr, "[SIM-SCALE] t=%.3f channel=%u %g -> %g bits=%08X callerLR=%08X\n",
-                     now, channel, number(old), number(value), value, lr);
+    if (stopped(old) != stopped(value)) observe_log_transition(now, channel, old, value, lr);
 }
-static void dump(const char* why)
+static ICP_NOINLINE void dump(const char* why)
 {
     // Diagnostic snapshots can straddle a guest update; they never modify it.
     uint32_t w[0x90 / 4];
@@ -165,6 +171,47 @@ static void cap_select_p50_p95(float* a, unsigned n, float* p50_out, float* p95_
         *p50_out = a[i50];
     }
 }
+static ICP_NOINLINE void cap_log_settings_unlimited()
+{
+    std::fprintf(stderr, "[FPSCAP] v194 settings: Unlimited (uncapped)\n");
+}
+static ICP_NOINLINE void cap_log_settings_fps(int uc)
+{
+    std::fprintf(stderr, "[FPSCAP] v194 settings: %d fps cap\n", uc);
+}
+static ICP_NOINLINE void cap_log_f7(bool on)
+{
+    std::fprintf(stderr, "[FPSCAP] v150 F7 -> cap %s\n", on ? "ON" : "OFF");
+}
+static ICP_NOINLINE void cap_report_10s(const Clock::time_point& after_sleep)
+{
+    const double s = std::chrono::duration<double>(after_sleep - cap_win).count();
+    const double cap_hz = 1.0 / std::chrono::duration<double>(cap_period).count();
+    const double budget_ms = 1000.0 / cap_hz;
+    const unsigned sn = cap_work_n < 1024 ? cap_work_n : 1024;
+    if (cap_work_n > 0 && sn > 0) {
+        float fp50 = 0.0f, fp95 = 0.0f;
+        cap_select_p50_p95(cap_work_samples, sn, &fp50, &fp95);
+        const double w_mean = cap_work_sum_ms / (double)cap_work_n;
+        const double w_p50  = (double)fp50;
+        const double w_p95  = (double)fp95;
+        const double ext_mean = w_mean > 0.01 ? (1000.0 / w_mean) : 0.0;
+        const double ext_p50  = w_p50  > 0.01 ? (1000.0 / w_p50)  : 0.0;
+        const double headroom = budget_ms > 0.0 ? (100.0 * (budget_ms - w_mean) / budget_ms) : 0.0;
+        std::fprintf(stderr,
+            "[FPSCAP] v148 10s: %.2f fps (cap %.1f), %u of %u frames waited, %.2f ms avg wait | "
+            "work %.2f ms (p50 %.2f, p95 %.2f) -> extrapolated uncapped: %.1f fps (p50 %.1f fps, headroom %.1f%%)\n",
+            cap_frames / s, cap_hz, cap_slept_frames, cap_frames,
+            cap_slept_frames ? cap_slept_ms / cap_slept_frames : 0.0,
+            w_mean, w_p50, w_p95, ext_mean, ext_p50, headroom);
+    } else {
+        std::fprintf(stderr, "[FPSCAP] v148 10s: %.2f fps (cap %.1f), %u of %u frames waited, %.2f ms avg wait\n",
+            cap_frames / s, cap_hz, cap_slept_frames, cap_frames,
+            cap_slept_frames ? cap_slept_ms / cap_slept_frames : 0.0);
+    }
+    cap_win = after_sleep; cap_frames = cap_slept_frames = cap_work_n = 0;
+    cap_slept_ms = 0; cap_work_sum_ms = 0;
+}
 static void cap_pace_inner()
 {
     {   // v194: the settings menu's Frame Rate Limit wins over F7 / the launcher,
@@ -181,7 +228,7 @@ static void cap_pace_inner()
                     if (cur != 0) {
                         cur = 0;
                         cap_work_start = Clock::time_point{};
-                        std::fprintf(stderr, "[FPSCAP] v194 settings: Unlimited (uncapped)\n");
+                        cap_log_settings_unlimited();
                     }
                     return;
                 }
@@ -190,7 +237,7 @@ static void cap_pace_inner()
                     cap_period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / uc));
                     cap_next = Clock::time_point{};
                     cap_work_start = Clock::time_point{};
-                    std::fprintf(stderr, "[FPSCAP] v194 settings: %d fps cap\n", uc);
+                    cap_log_settings_fps(uc);
                 }
                 goto paced;
             }
@@ -201,7 +248,7 @@ static void cap_pace_inner()
         const bool down = icp_f7_down();
         if (down && !was) {
             cap_active = !cap_active; cap_next = Clock::time_point{}; cap_work_start = Clock::time_point{};
-            std::fprintf(stderr, "[FPSCAP] v150 F7 -> cap %s\n", cap_active ? "ON" : "OFF");
+            cap_log_f7(cap_active);
         }
         was = down;
         if (!cap_active) return;
@@ -229,34 +276,7 @@ paced:
     cap_work_start = after_sleep;
     cap_next += cap_period;
     cap_frames++;
-    if (after_sleep - cap_win >= std::chrono::seconds(10)) {
-        const double s = std::chrono::duration<double>(after_sleep - cap_win).count();
-        const double cap_hz = 1.0 / std::chrono::duration<double>(cap_period).count();
-        const double budget_ms = 1000.0 / cap_hz;
-        const unsigned sn = cap_work_n < 1024 ? cap_work_n : 1024;
-        if (cap_work_n > 0 && sn > 0) {
-            float fp50 = 0.0f, fp95 = 0.0f;
-            cap_select_p50_p95(cap_work_samples, sn, &fp50, &fp95);
-            const double w_mean = cap_work_sum_ms / (double)cap_work_n;
-            const double w_p50  = (double)fp50;
-            const double w_p95  = (double)fp95;
-            const double ext_mean = w_mean > 0.01 ? (1000.0 / w_mean) : 0.0;
-            const double ext_p50  = w_p50  > 0.01 ? (1000.0 / w_p50)  : 0.0;
-            const double headroom = budget_ms > 0.0 ? (100.0 * (budget_ms - w_mean) / budget_ms) : 0.0;
-            std::fprintf(stderr,
-                "[FPSCAP] v148 10s: %.2f fps (cap %.1f), %u of %u frames waited, %.2f ms avg wait | "
-                "work %.2f ms (p50 %.2f, p95 %.2f) -> extrapolated uncapped: %.1f fps (p50 %.1f fps, headroom %.1f%%)\n",
-                cap_frames / s, cap_hz, cap_slept_frames, cap_frames,
-                cap_slept_frames ? cap_slept_ms / cap_slept_frames : 0.0,
-                w_mean, w_p50, w_p95, ext_mean, ext_p50, headroom);
-        } else {
-            std::fprintf(stderr, "[FPSCAP] v148 10s: %.2f fps (cap %.1f), %u of %u frames waited, %.2f ms avg wait\n",
-                cap_frames / s, cap_hz, cap_slept_frames, cap_frames,
-                cap_slept_frames ? cap_slept_ms / cap_slept_frames : 0.0);
-        }
-        cap_win = after_sleep; cap_frames = cap_slept_frames = cap_work_n = 0;
-        cap_slept_ms = 0; cap_work_sum_ms = 0;
-    }
+    if (ICP_UNLIKELY(after_sleep - cap_win >= std::chrono::seconds(10))) cap_report_10s(after_sleep);
 }
 // v237B ADAPT_LOD (default 0 = off): ADAPTIVE draw distance. Measures the game's frame WORK time at the per-frame clock
 // update (interval from the end of the previous cap_pace to the start of this one = frame interval minus any frame-cap
@@ -276,7 +296,7 @@ static double ema = 0, lo_ms = 15.63, hi_ms = 17.24, sweep_ms = 2000, alpha = 1.
 static Clock::time_point last_end{}, win{};
 static double st_sum = 0, st_ms = 0; static unsigned st_n = 0, st_lo = 0, st_hi = 0, st_act = 0;
 static double envd(const char* n, double d) { const char* e = std::getenv(n); return (e && *e) ? std::atof(e) : d; }
-static void init()
+static ICP_NOINLINE void init()
 {
     const char* e = std::getenv("ADAPT_LOD");
     on = (e && *e == '1') ? 1 : 0;
@@ -294,6 +314,13 @@ static void init()
     const char* p = std::getenv("ADAPT_LOD_PHASE"); phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
     std::fprintf(stderr, "[LODADAPT] v237B adaptive draw distance ON: scale %.2f..%.2f, lower below %.1f fps (%.2f ms), raise above %.1f fps (%.2f ms), sweep %.1f s, tau %.0f frames, phase %d\n",
                  kscale * fmin, kscale, 1000.0 / hi_ms, hi_ms, 1000.0 / lo_ms, lo_ms, sweep_ms / 1000.0, 1.0 / alpha, phase);
+}
+static ICP_NOINLINE void report(const Clock::time_point& now)
+{
+    std::fprintf(stderr, "[LODADAPT] 10s: %u frames %.2f ms avg work, ema %.2f ms, phase %d %s, mean scale %.3f (x%.3f), at min %.0f%%, at full %.0f%%\n",
+                 st_n, st_ms / st_n, ema, g_ab_phase, st_act ? "active" : "inactive", kscale * st_sum / st_n, st_sum / st_n,
+                 100.0 * st_lo / st_n, 100.0 * st_hi / st_n);
+    win = now; st_sum = st_ms = 0; st_n = st_lo = st_hi = st_act = 0;
 }
 static void begin()
 {
@@ -318,16 +345,11 @@ static void begin()
             st_sum += c; st_ms += ms; st_n++; st_lo += c <= fmin; st_hi += c >= 1.f; st_act += act;
         }
     }
-    if (now - win >= std::chrono::seconds(10) && st_n) {
-        std::fprintf(stderr, "[LODADAPT] 10s: %u frames %.2f ms avg work, ema %.2f ms, phase %d %s, mean scale %.3f (x%.3f), at min %.0f%%, at full %.0f%%\n",
-                     st_n, st_ms / st_n, ema, g_ab_phase, st_act ? "active" : "inactive", kscale * st_sum / st_n, st_sum / st_n,
-                     100.0 * st_lo / st_n, 100.0 * st_hi / st_n);
-        win = now; st_sum = st_ms = 0; st_n = st_lo = st_hi = st_act = 0;
-    }
+    if (ICP_UNLIKELY(now - win >= std::chrono::seconds(10) && st_n)) report(now);
 }
 static void end() { if (ICP_UNLIKELY(on > 0)) last_end = Clock::now(); }
 }
-static void cap_pace()
+static ICP_NOINLINE void cap_pace()
 {
     lodadapt::begin();
     cap_pace_inner();

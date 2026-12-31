@@ -59,6 +59,20 @@
 #include <unistd.h>
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define MAIN_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define MAIN_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define MAIN_NOINLINE    __attribute__((noinline))
+#elif defined(_MSC_VER)
+#  define MAIN_LIKELY(x)   (x)
+#  define MAIN_UNLIKELY(x) (x)
+#  define MAIN_NOINLINE    __declspec(noinline)
+#else
+#  define MAIN_LIKELY(x)   (x)
+#  define MAIN_UNLIKELY(x) (x)
+#  define MAIN_NOINLINE
+#endif
+
 /* ---------------------------------------------------------------------------
  * What the scaffold gives this file
  * -----------------------------------------------------------------------*/
@@ -184,11 +198,11 @@ static void present_guest_frame(void)
     g_fifo_where = fw0;
     /* When uncapped (PRESENT_VSYNC=0), release pending flip status immediately
      * instead of forcing the guest to wait up to 16 ms for the next vblank tick. */
-    if (s_uncapped_flip < 0) {
+    if (MAIN_UNLIKELY(s_uncapped_flip < 0)) {
         const char* e = getenv("PRESENT_VSYNC");
         s_uncapped_flip = (e && *e == '1') ? 0 : 1;
     }
-    if (s_uncapped_flip) cellGcmTickFlip();
+    if (MAIN_LIKELY(s_uncapped_flip)) cellGcmTickFlip();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
@@ -198,6 +212,24 @@ static void present_guest_frame(void)
 extern "C" int __llvm_profile_write_file(void);   /* v189c: also used by the window-close exit */
 #endif
 extern "C" volatile int g_abx;   /* v198: ppu_loader.cpp (in-run A/B bits) */
+
+/* Cold window-close exit path; kept out of the per-frame frame_clock loop. */
+static MAIN_NOINLINE void frame_clock_on_close(void)
+{
+    /* v189c: closing the window (X / Alt+F4) used to leave the process running headless, so the
+     * launcher never returned (logs ended in ^C when the console was killed, the map copy and any
+     * chained step -- pgo_all's merge/build -- never ran). Now: flush and end the process.
+     * CLOSE_KEEPS_RUNNING=1 = old behaviour. TerminateProcess (not exit()): no atexit/static
+     * destructors racing the guest threads; the PGO profile is written explicitly first. */
+    if (!getenv("CLOSE_KEEPS_RUNNING")) {
+        fprintf(stderr, "[boot] window closed -> exiting\n");
+#ifdef PORT_PGO_GEN
+        __llvm_profile_write_file();
+#endif
+        fflush(NULL);
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
 static DWORD WINAPI frame_clock(LPVOID)
 {
 #ifdef _WIN32
@@ -264,14 +296,14 @@ static DWORD WINAPI frame_clock(LPVOID)
              * batch held right now is exactly the completed frame; presenting
              * after the drain races the guest's next-frame writes and shows a
              * mixed one. */
-            if (rsx_ok && cellGcm_take_flip_pending()) {
+            if (MAIN_LIKELY(rsx_ok) && cellGcm_take_flip_pending()) {
                 present_guest_frame();
                 last_flip = cellGcm_flip_request_count();
             }
             /* Drain the FIFO every tick. This is what writes the RSX sync-fence
              * labels the game's per-frame logic blocks on, so it has to keep
              * advancing at 60 Hz even while present() throttles. */
-            if (rsx_ok) { g_fifo_where = 2; cellGcm_rsx_process_fifo(); g_fifo_where = 0; }
+            if (MAIN_LIKELY(rsx_ok)) { g_fifo_where = 2; cellGcm_rsx_process_fifo(); g_fifo_where = 0; }
             next_tick += 16;             /* ~60 Hz */
             fired++;
         }
@@ -281,7 +313,7 @@ static DWORD WINAPI frame_clock(LPVOID)
          * fence every render pass on a label the drain writes, and one wave of
          * those at 16 ms apiece paces the guest into single-figure frame rates.
          * The real RSX writes them in microseconds. */
-        if (rsx_ok) {
+        if (MAIN_LIKELY(rsx_ok)) {
             if (cellGcm_take_flip_pending()) {
                 present_guest_frame();
                 last_flip = cellGcm_flip_request_count();
@@ -290,19 +322,7 @@ static DWORD WINAPI frame_clock(LPVOID)
 
             if (rsx_backend_pump() != 0) {
                 rsx_ok = 0;              /* window closed */
-                /* v189c: closing the window (X / Alt+F4) used to leave the process running headless, so the
-                 * launcher never returned (logs ended in ^C when the console was killed, the map copy and any
-                 * chained step -- pgo_all's merge/build -- never ran). Now: flush and end the process.
-                 * CLOSE_KEEPS_RUNNING=1 = old behaviour. TerminateProcess (not exit()): no atexit/static
-                 * destructors racing the guest threads; the PGO profile is written explicitly first. */
-                if (!getenv("CLOSE_KEEPS_RUNNING")) {
-                    fprintf(stderr, "[boot] window closed -> exiting\n");
-#ifdef PORT_PGO_GEN
-                    __llvm_profile_write_file();
-#endif
-                    fflush(NULL);
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
+                frame_clock_on_close();
                 continue;
             }
             /* Present on a guest flip. A present on a fixed clock can catch the

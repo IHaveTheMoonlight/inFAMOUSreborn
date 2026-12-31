@@ -95,18 +95,70 @@ pub fn native_rsx_hdr_lum_histogram64(
         return -1i32
     }
 
-    let zero4 = std.simd.u32x4.splat(0u32)
+    let zero8 = std.simd.u32x8.splat(0u32)
     let z: u64 = 0u64
     while z < hlum_k_HIST_BINS {
-        std.simd.u32x4.store_slice(zero4, mut out_bins64, z)
-        z += 4u64
+        std.simd.u32x8.store_slice(zero8, mut out_bins64, z)
+        z += 8u64
     }
 
     let log_range = max_log_lum - min_log_lum
+    let lr8 = std.simd.f32x8.splat(0.2126f32)
+    let lg8 = std.simd.f32x8.splat(0.7152f32)
+    let lb8 = std.simd.f32x8.splat(0.0722f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 3u64
+        let r = std.simd.f32x8.from_array([
+            rgb32f[base],
+            rgb32f[base + 3u64],
+            rgb32f[base + 6u64],
+            rgb32f[base + 9u64],
+            rgb32f[base + 12u64],
+            rgb32f[base + 15u64],
+            rgb32f[base + 18u64],
+            rgb32f[base + 21u64],
+        ])
+        let g = std.simd.f32x8.from_array([
+            rgb32f[base + 1u64],
+            rgb32f[base + 4u64],
+            rgb32f[base + 7u64],
+            rgb32f[base + 10u64],
+            rgb32f[base + 13u64],
+            rgb32f[base + 16u64],
+            rgb32f[base + 19u64],
+            rgb32f[base + 22u64],
+        ])
+        let b = std.simd.f32x8.from_array([
+            rgb32f[base + 2u64],
+            rgb32f[base + 5u64],
+            rgb32f[base + 8u64],
+            rgb32f[base + 11u64],
+            rgb32f[base + 14u64],
+            rgb32f[base + 17u64],
+            rgb32f[base + 20u64],
+            rgb32f[base + 23u64],
+        ])
+        let lum8 = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(lr8, r),
+                std.simd.f32x8.mul(lg8, g),
+            ),
+            std.simd.f32x8.mul(lb8, b),
+        )
+        let la = std.simd.f32x8.to_array(lum8)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let lum = la[k]
+            let bin = hlum_k_lum_bin(lum, min_log_lum, log_range)
+            out_bins64[bin] = out_bins64[bin] + 1u32
+            k += 1u64
+        }
+        i += 8u64
+    }
     let lr = std.simd.f32x4.splat(0.2126f32)
     let lg = std.simd.f32x4.splat(0.7152f32)
     let lb = std.simd.f32x4.splat(0.0722f32)
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let base = i * 3u64
         let r = std.simd.f32x4.from_array([
@@ -206,12 +258,16 @@ pub fn native_rsx_hdr_hist_avg_lum(
 
     let total: u64 = 0u64
     let b: u64 = 1u64
-    while b + 4u64 <= hlum_k_HIST_BINS {
-        total += bins64[b].to_u64() +
-            bins64[b + 1u64].to_u64() +
-            bins64[b + 2u64].to_u64() +
-            bins64[b + 3u64].to_u64()
-        b += 4u64
+    while b + 8u64 <= hlum_k_HIST_BINS {
+        let chunk = std.simd.u32x8.to_array(
+            std.simd.u32x8.load_slice(bins64, b),
+        )
+        let k: u64 = 0u64
+        while k < 8u64 {
+            total += chunk[k].to_u64()
+            k += 1u64
+        }
+        b += 8u64
     }
     while b < hlum_k_HIST_BINS {
         total += bins64[b].to_u64()

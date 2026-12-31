@@ -141,6 +141,47 @@ priv fn mrph_k_jfa_scan_row(
     (f, bd, bx, by)
 }
 
+// Interior variant of the jump-flooding row scan: every candidate column is
+// guaranteed in bounds, so no per-tap range check is needed.
+@inline(always)
+@overflow(wrap)
+priv fn mrph_k_jfa_scan_row_interior(
+    src_xy2: [i16],
+    row_off: u64,
+    xi: i64,
+    yi: i64,
+    si: i64,
+    found: bool,
+    best_d: i64,
+    best_x: i64,
+    best_y: i64,
+) -> (bool, i64, i64, i64) {
+    let f = found
+    let bd = best_d
+    let bx = best_x
+    let by = best_y
+    let ox: i64 = -1i64
+    while ox <= 1i64 {
+        let nx = xi + ox * si
+        let nu = row_off + nx.to_u64() * 2u64
+        let sx = src_xy2[nu].to_i64()
+        let sy = src_xy2[nu + 1u64].to_i64()
+        if sx >= 0i64 && sy >= 0i64 {
+            let dx = sx - xi
+            let dy = sy - yi
+            let d = dx * dx + dy * dy
+            if !f || d < bd {
+                f = true
+                bd = d
+                bx = sx
+                by = sy
+            }
+        }
+        ox += 1i64
+    }
+    (f, bd, bx, by)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: 3x3 grayscale erosion (minimum) with clamp-to-edge boundaries.
 //
@@ -181,7 +222,37 @@ pub fn native_rsx_morph_erode_3x3_u8(
             src, row, row_m, row_p, 0u64, 0u64, xp0,
         )
         let x: u64 = 1u64
-        // Interior: 16 output bytes at a time with 9 aligned u8x16 taps.
+        // Interior: 32 output bytes at a time with 9 aligned u8x32 taps.
+        while x + 32u64 < w64 {
+            let top = std.simd.u8x32.min(
+                std.simd.u8x32.min(
+                    std.simd.u8x32.load(src, row_m + x - 1u64),
+                    std.simd.u8x32.load(src, row_m + x),
+                ),
+                std.simd.u8x32.load(src, row_m + x + 1u64),
+            )
+            let mid = std.simd.u8x32.min(
+                std.simd.u8x32.min(
+                    std.simd.u8x32.load(src, row + x - 1u64),
+                    std.simd.u8x32.load(src, row + x),
+                ),
+                std.simd.u8x32.load(src, row + x + 1u64),
+            )
+            let bot = std.simd.u8x32.min(
+                std.simd.u8x32.min(
+                    std.simd.u8x32.load(src, row_p + x - 1u64),
+                    std.simd.u8x32.load(src, row_p + x),
+                ),
+                std.simd.u8x32.load(src, row_p + x + 1u64),
+            )
+            let res = std.simd.u8x32.min(
+                std.simd.u8x32.min(top, mid),
+                bot,
+            )
+            std.simd.u8x32.store(res, mut dst, row + x)
+            x += 32u64
+        }
+        // Remaining interior: 16 output bytes with 9 aligned u8x16 taps.
         while x + 16u64 < w64 {
             let top = std.simd.u8x16.min(
                 std.simd.u8x16.min(
@@ -264,7 +335,37 @@ pub fn native_rsx_morph_dilate_3x3_u8(
             src, row, row_m, row_p, 0u64, 0u64, xp0,
         )
         let x: u64 = 1u64
-        // Interior: 16 output bytes at a time with 9 aligned u8x16 taps.
+        // Interior: 32 output bytes at a time with 9 aligned u8x32 taps.
+        while x + 32u64 < w64 {
+            let top = std.simd.u8x32.max(
+                std.simd.u8x32.max(
+                    std.simd.u8x32.load(src, row_m + x - 1u64),
+                    std.simd.u8x32.load(src, row_m + x),
+                ),
+                std.simd.u8x32.load(src, row_m + x + 1u64),
+            )
+            let mid = std.simd.u8x32.max(
+                std.simd.u8x32.max(
+                    std.simd.u8x32.load(src, row + x - 1u64),
+                    std.simd.u8x32.load(src, row + x),
+                ),
+                std.simd.u8x32.load(src, row + x + 1u64),
+            )
+            let bot = std.simd.u8x32.max(
+                std.simd.u8x32.max(
+                    std.simd.u8x32.load(src, row_p + x - 1u64),
+                    std.simd.u8x32.load(src, row_p + x),
+                ),
+                std.simd.u8x32.load(src, row_p + x + 1u64),
+            )
+            let res = std.simd.u8x32.max(
+                std.simd.u8x32.max(top, mid),
+                bot,
+            )
+            std.simd.u8x32.store(res, mut dst, row + x)
+            x += 32u64
+        }
+        // Remaining interior: 16 output bytes with 9 aligned u8x16 taps.
         while x + 16u64 < w64 {
             let top = std.simd.u8x16.max(
                 std.simd.u8x16.max(
@@ -363,6 +464,88 @@ pub fn native_rsx_jfa_step_2d_i16(
         let row_z = (yi * wi * 2i64).to_u64()
         let row_p = if ok_p { (ny_p * wi * 2i64).to_u64() } else { 0u64 }
         let x: u64 = 0u64
+        let si_u = step.to_u64()
+        // Left edge: some candidate columns fall outside the row.
+        while x < w64 && x < si_u {
+            let xi = x.to_i64()
+            let found = false
+            let best_d: i64 = 0i64
+            let best_x: i64 = -1i64
+            let best_y: i64 = -1i64
+
+            let (f0, d0, x0, y0) = mrph_k_jfa_scan_row(
+                src_xy2, row_m, ok_m, xi, yi, si, wi,
+                found, best_d, best_x, best_y,
+            )
+            let (f1, d1, x1, y1) = mrph_k_jfa_scan_row(
+                src_xy2, row_z, true, xi, yi, si, wi,
+                f0, d0, x0, y0,
+            )
+            let (f2, d2, x2, y2) = mrph_k_jfa_scan_row(
+                src_xy2, row_p, ok_p, xi, yi, si, wi,
+                f1, d1, x1, y1,
+            )
+
+            let out_off = out_base + x * 2u64
+            if f2 {
+                dst_xy2[out_off] = x2.to_i16()
+                dst_xy2[out_off + 1u64] = y2.to_i16()
+                count += 1i32
+            } else {
+                dst_xy2[out_off] = -1i16
+                dst_xy2[out_off + 1u64] = -1i16
+            }
+            x += 1u64
+        }
+        // Interior: all three candidate columns are in bounds.
+        while x + si_u < w64 {
+            let xi = x.to_i64()
+            let found = false
+            let best_d: i64 = 0i64
+            let best_x: i64 = -1i64
+            let best_y: i64 = -1i64
+            let f = found
+            let bd = best_d
+            let bx = best_x
+            let by = best_y
+            if ok_m {
+                let (fm, dm, xm, ym) = mrph_k_jfa_scan_row_interior(
+                    src_xy2, row_m, xi, yi, si, f, bd, bx, by,
+                )
+                f = fm
+                bd = dm
+                bx = xm
+                by = ym
+            }
+            let (fz, dz, xz, yz) = mrph_k_jfa_scan_row_interior(
+                src_xy2, row_z, xi, yi, si, f, bd, bx, by,
+            )
+            f = fz
+            bd = dz
+            bx = xz
+            by = yz
+            if ok_p {
+                let (fp, dp, xp, yp) = mrph_k_jfa_scan_row_interior(
+                    src_xy2, row_p, xi, yi, si, f, bd, bx, by,
+                )
+                f = fp
+                bd = dp
+                bx = xp
+                by = yp
+            }
+
+            let out_off = out_base + x * 2u64
+            if f {
+                dst_xy2[out_off] = bx.to_i16()
+                dst_xy2[out_off + 1u64] = by.to_i16()
+                count += 1i32
+            } else {
+                dst_xy2[out_off] = -1i16
+                dst_xy2[out_off + 1u64] = -1i16
+            }
+            x += 1u64
+        }
+        // Right edge: remaining pixels may touch the right boundary.
         while x < w64 {
             let xi = x.to_i64()
             let found = false

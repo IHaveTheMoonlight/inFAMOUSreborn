@@ -79,11 +79,135 @@ priv fn pcss_k_sample_depth_2d(
     let theta = fi * pcss_k_golden_angle + rot_rad
     let su = std.f32.clamp(u + r * std.f32.cos(theta), 0.0f32, 1.0f32)
     let sv = std.f32.clamp(v + r * std.f32.sin(theta), 0.0f32, 1.0f32)
+    pcss_k_texel_depth(depth_map, w, wf, max_x, hf, max_y, su, sv)
+}
+
+// Fetch one nearest-texel depth from already clamped texel coordinates.
+@inline(always)
+@overflow(wrap)
+priv fn pcss_k_texel_depth(
+    depth_map: [f32],
+    w: u64,
+    wf: f32,
+    max_x: u64,
+    hf: f32,
+    max_y: u64,
+    su: f32,
+    sv: f32,
+) -> f32 {
     let px_raw = std.f32.to_u32_sat(std.f32.floor(su * wf)).to_u64()
     let py_raw = std.f32.to_u32_sat(std.f32.floor(sv * hf)).to_u64()
     let px = if px_raw > max_x { max_x } else { px_raw }
     let py = if py_raw > max_y { max_y } else { py_raw }
     depth_map[py * w + px]
+}
+
+// Evaluate eight consecutive Vogel-disk sample depths with f32x8 radius /
+// rotation / coordinate math, preserving per-sample formulas and tie order.
+@inline(always)
+@overflow(wrap)
+priv fn pcss_k_sample_depths_x8(
+    depth_map: [f32],
+    w: u64,
+    wf: f32,
+    max_x: u64,
+    hf: f32,
+    max_y: u64,
+    u: f32,
+    v: f32,
+    radius_uv: f32,
+    n_f: f32,
+    i: u64,
+    rot_rad: f32,
+) -> simd<f32, 8> {
+    let half_v = std.simd.f32x8.splat(0.5f32)
+    let nf_v = std.simd.f32x8.splat(n_f)
+    let rad_v = std.simd.f32x8.splat(radius_uv)
+    let gold_v = std.simd.f32x8.splat(pcss_k_golden_angle)
+    let rot_v = std.simd.f32x8.splat(rot_rad)
+    let u_v = std.simd.f32x8.splat(u)
+    let v_v = std.simd.f32x8.splat(v)
+    let fis = std.simd.f32x8.from_array([
+        i.to_f32(),
+        (i + 1u64).to_f32(),
+        (i + 2u64).to_f32(),
+        (i + 3u64).to_f32(),
+        (i + 4u64).to_f32(),
+        (i + 5u64).to_f32(),
+        (i + 6u64).to_f32(),
+        (i + 7u64).to_f32(),
+    ])
+    let r = std.simd.f32x8.mul(
+        std.simd.f32x8.sqrt(
+            std.simd.f32x8.div(
+                std.simd.f32x8.add(fis, half_v),
+                nf_v,
+            ),
+        ),
+        rad_v,
+    )
+    let theta = std.simd.f32x8.add(
+        std.simd.f32x8.mul(fis, gold_v),
+        rot_v,
+    )
+    let ta = std.simd.f32x8.to_array(theta)
+    let cos_v = std.simd.f32x8.from_array([
+        std.f32.cos(ta[0]),
+        std.f32.cos(ta[1]),
+        std.f32.cos(ta[2]),
+        std.f32.cos(ta[3]),
+        std.f32.cos(ta[4]),
+        std.f32.cos(ta[5]),
+        std.f32.cos(ta[6]),
+        std.f32.cos(ta[7]),
+    ])
+    let sin_v = std.simd.f32x8.from_array([
+        std.f32.sin(ta[0]),
+        std.f32.sin(ta[1]),
+        std.f32.sin(ta[2]),
+        std.f32.sin(ta[3]),
+        std.f32.sin(ta[4]),
+        std.f32.sin(ta[5]),
+        std.f32.sin(ta[6]),
+        std.f32.sin(ta[7]),
+    ])
+    let su = std.simd.f32x8.clamp(
+        std.simd.f32x8.add(u_v, std.simd.f32x8.mul(r, cos_v)),
+        0.0f32,
+        1.0f32,
+    )
+    let sv = std.simd.f32x8.clamp(
+        std.simd.f32x8.add(v_v, std.simd.f32x8.mul(r, sin_v)),
+        0.0f32,
+        1.0f32,
+    )
+    let sua = std.simd.f32x8.to_array(su)
+    let sva = std.simd.f32x8.to_array(sv)
+    let d0 = pcss_k_texel_depth(
+        depth_map, w, wf, max_x, hf, max_y, sua[0], sva[0],
+    )
+    let d1 = pcss_k_texel_depth(
+        depth_map, w, wf, max_x, hf, max_y, sua[1], sva[1],
+    )
+    let d2 = pcss_k_texel_depth(
+        depth_map, w, wf, max_x, hf, max_y, sua[2], sva[2],
+    )
+    let d3 = pcss_k_texel_depth(
+        depth_map, w, wf, max_x, hf, max_y, sua[3], sva[3],
+    )
+    let d4 = pcss_k_texel_depth(
+        depth_map, w, wf, max_x, hf, max_y, sua[4], sva[4],
+    )
+    let d5 = pcss_k_texel_depth(
+        depth_map, w, wf, max_x, hf, max_y, sua[5], sva[5],
+    )
+    let d6 = pcss_k_texel_depth(
+        depth_map, w, wf, max_x, hf, max_y, sua[6], sva[6],
+    )
+    let d7 = pcss_k_texel_depth(
+        depth_map, w, wf, max_x, hf, max_y, sua[7], sva[7],
+    )
+    std.simd.f32x8.from_array([d0, d1, d2, d3, d4, d5, d6, d7])
 }
 
 // ----------------------------------------------------------------------------
@@ -142,6 +266,34 @@ pub fn native_rsx_pcss_blocker_search_2d(
     let blocker_sum: f32 = 0.0f32
     let blockers: u32 = 0u32
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let da = std.simd.f32x8.to_array(
+            pcss_k_sample_depths_x8(
+                depth_map,
+                wu,
+                wf,
+                max_x,
+                hf,
+                max_y,
+                u,
+                v,
+                search_radius_uv,
+                n_f,
+                i,
+                rot_rad,
+            ),
+        )
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let d = da[k]
+            if std.f32.is_finite(d) && d < threshold {
+                blocker_sum += d
+                blockers += 1u32
+            }
+            k += 1u64
+        }
+        i += 8u64
+    }
     while i < n {
         let d = pcss_k_sample_depth_2d(
             depth_map,
@@ -271,6 +423,34 @@ pub fn native_rsx_pcss_vogel_pcf_2d(
     let threshold = receiver_z - bias
     let lit: u32 = 0u32
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let da = std.simd.f32x8.to_array(
+            pcss_k_sample_depths_x8(
+                depth_map,
+                wu,
+                wf,
+                max_x,
+                hf,
+                max_y,
+                u,
+                v,
+                filter_radius_uv,
+                n_f,
+                i,
+                rot_rad,
+            ),
+        )
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let d = da[k]
+            if std.f32.is_nan(d) ||
+                (std.f32.is_finite(d) && threshold <= d) {
+                lit += 1u32
+            }
+            k += 1u64
+        }
+        i += 8u64
+    }
     while i < n {
         let d = pcss_k_sample_depth_2d(
             depth_map,

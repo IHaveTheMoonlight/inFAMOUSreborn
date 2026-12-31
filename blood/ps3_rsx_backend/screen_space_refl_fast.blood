@@ -16,7 +16,7 @@ priv const ssr_k_min_dir_len: f32 = 1.0e-6f32
 
 // Normalize a 3D vector, falling back to (fb_x, fb_y, fb_z) when the vector is
 // non-finite, NaN or shorter than 1e-6.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ssr_k_normalize3(
     x: f32,
@@ -71,6 +71,42 @@ priv fn ssr_k_normalize3_x4(
     )
 }
 
+// Eight-lane normalize with per-lane fallback matching ssr_k_normalize3.
+@inline(always)
+@overflow(wrap)
+priv fn ssr_k_normalize3_x8(
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>,
+    fb_x: f32,
+    fb_y: f32,
+    fb_z: f32,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let len = std.simd.f32x8.sqrt(
+        std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(x, x),
+                std.simd.f32x8.mul(y, y),
+            ),
+            std.simd.f32x8.mul(z, z),
+        ),
+    )
+    let valid = (len >= std.simd.f32x8.splat(ssr_k_min_dir_len)) &
+        (len < std.simd.f32x8.splat(std.f32.INFINITY))
+    let inv = std.simd.f32x8.select(
+        valid,
+        std.simd.f32x8.div(one, len),
+        zero,
+    )
+    (
+        std.simd.f32x8.select(valid, std.simd.f32x8.mul(x, inv), std.simd.f32x8.splat(fb_x)),
+        std.simd.f32x8.select(valid, std.simd.f32x8.mul(y, inv), std.simd.f32x8.splat(fb_y)),
+        std.simd.f32x8.select(valid, std.simd.f32x8.mul(z, inv), std.simd.f32x8.splat(fb_z)),
+    )
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: reflect normalized incident directions about normalized normals.
 //
@@ -105,8 +141,113 @@ pub fn native_rsx_ssr_reflect_dirs_batch(
         return -1i32
     }
 
-    let two = std.simd.f32x4.splat(2.0f32)
+    let two8 = std.simd.f32x8.splat(2.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 3u64
+        let n0 = std.simd.f32x8.from_array([
+            norm_xyz[base],
+            norm_xyz[base + 3u64],
+            norm_xyz[base + 6u64],
+            norm_xyz[base + 9u64],
+            norm_xyz[base + 12u64],
+            norm_xyz[base + 15u64],
+            norm_xyz[base + 18u64],
+            norm_xyz[base + 21u64],
+        ])
+        let n1 = std.simd.f32x8.from_array([
+            norm_xyz[base + 1u64],
+            norm_xyz[base + 4u64],
+            norm_xyz[base + 7u64],
+            norm_xyz[base + 10u64],
+            norm_xyz[base + 13u64],
+            norm_xyz[base + 16u64],
+            norm_xyz[base + 19u64],
+            norm_xyz[base + 22u64],
+        ])
+        let n2 = std.simd.f32x8.from_array([
+            norm_xyz[base + 2u64],
+            norm_xyz[base + 5u64],
+            norm_xyz[base + 8u64],
+            norm_xyz[base + 11u64],
+            norm_xyz[base + 14u64],
+            norm_xyz[base + 17u64],
+            norm_xyz[base + 20u64],
+            norm_xyz[base + 23u64],
+        ])
+        let i0 = std.simd.f32x8.from_array([
+            inc_xyz[base],
+            inc_xyz[base + 3u64],
+            inc_xyz[base + 6u64],
+            inc_xyz[base + 9u64],
+            inc_xyz[base + 12u64],
+            inc_xyz[base + 15u64],
+            inc_xyz[base + 18u64],
+            inc_xyz[base + 21u64],
+        ])
+        let i1 = std.simd.f32x8.from_array([
+            inc_xyz[base + 1u64],
+            inc_xyz[base + 4u64],
+            inc_xyz[base + 7u64],
+            inc_xyz[base + 10u64],
+            inc_xyz[base + 13u64],
+            inc_xyz[base + 16u64],
+            inc_xyz[base + 19u64],
+            inc_xyz[base + 22u64],
+        ])
+        let i2 = std.simd.f32x8.from_array([
+            inc_xyz[base + 2u64],
+            inc_xyz[base + 5u64],
+            inc_xyz[base + 8u64],
+            inc_xyz[base + 11u64],
+            inc_xyz[base + 14u64],
+            inc_xyz[base + 17u64],
+            inc_xyz[base + 20u64],
+            inc_xyz[base + 23u64],
+        ])
+        let (nx, ny, nz) = ssr_k_normalize3_x8(
+            n0, n1, n2, 0.0f32, 1.0f32, 0.0f32,
+        )
+        let (ix, iy, iz) = ssr_k_normalize3_x8(
+            i0, i1, i2, 0.0f32, 0.0f32, -1.0f32,
+        )
+        let dot = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(ix, nx),
+                std.simd.f32x8.mul(iy, ny),
+            ),
+            std.simd.f32x8.mul(iz, nz),
+        )
+        let scale = std.simd.f32x8.mul(two8, dot)
+        let rx = std.simd.f32x8.sub(
+            ix,
+            std.simd.f32x8.mul(scale, nx),
+        )
+        let ry = std.simd.f32x8.sub(
+            iy,
+            std.simd.f32x8.mul(scale, ny),
+        )
+        let rz = std.simd.f32x8.sub(
+            iz,
+            std.simd.f32x8.mul(scale, nz),
+        )
+        let (ox, oy, oz) = ssr_k_normalize3_x8(
+            rx, ry, rz, 0.0f32, 0.0f32, -1.0f32,
+        )
+        let oxa = std.simd.f32x8.to_array(ox)
+        let oya = std.simd.f32x8.to_array(oy)
+        let oza = std.simd.f32x8.to_array(oz)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let o = base + k * 3u64
+            out_refl_xyz[o] = oxa[k]
+            out_refl_xyz[o + 1u64] = oya[k]
+            out_refl_xyz[o + 2u64] = oza[k]
+            k += 1u64
+        }
+        i += 8u64
+    }
+    let two = std.simd.f32x4.splat(2.0f32)
     while i + 4u64 <= n {
         let base = i * 3u64
         let n0 = std.simd.f32x4.from_array([
@@ -375,6 +516,12 @@ pub fn native_rsx_ssr_edge_fade_batch(
     }
 
     let inv_margin = 1.0f32 / edge_margin
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let two8 = std.simd.f32x8.splat(2.0f32)
+    let three8 = std.simd.f32x8.splat(3.0f32)
+    let inv_m8 = std.simd.f32x8.splat(inv_margin)
+    let inf8 = std.simd.f32x8.splat(std.f32.INFINITY)
     let zero = std.simd.f32x4.splat(0.0f32)
     let one = std.simd.f32x4.splat(1.0f32)
     let two = std.simd.f32x4.splat(2.0f32)
@@ -382,6 +529,68 @@ pub fn native_rsx_ssr_edge_fade_batch(
     let inv_m = std.simd.f32x4.splat(inv_margin)
     let inf_v = std.simd.f32x4.splat(std.f32.INFINITY)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 2u64
+        let u = std.simd.f32x8.from_array([
+            hit_uv[base],
+            hit_uv[base + 2u64],
+            hit_uv[base + 4u64],
+            hit_uv[base + 6u64],
+            hit_uv[base + 8u64],
+            hit_uv[base + 10u64],
+            hit_uv[base + 12u64],
+            hit_uv[base + 14u64],
+        ])
+        let v = std.simd.f32x8.from_array([
+            hit_uv[base + 1u64],
+            hit_uv[base + 3u64],
+            hit_uv[base + 5u64],
+            hit_uv[base + 7u64],
+            hit_uv[base + 9u64],
+            hit_uv[base + 11u64],
+            hit_uv[base + 13u64],
+            hit_uv[base + 15u64],
+        ])
+        let r = std.simd.f32x8.load_slice(roughness, i)
+        let valid = (std.simd.f32x8.abs(u) < inf8) &
+            (std.simd.f32x8.abs(v) < inf8) &
+            (std.simd.f32x8.abs(r) < inf8)
+        let dx = std.simd.f32x8.min(u, std.simd.f32x8.sub(one8, u))
+        let dy = std.simd.f32x8.min(v, std.simd.f32x8.sub(one8, v))
+        let fx0 = std.simd.f32x8.clamp(
+            std.simd.f32x8.mul(dx, inv_m8),
+            0.0f32,
+            1.0f32,
+        )
+        let fy0 = std.simd.f32x8.clamp(
+            std.simd.f32x8.mul(dy, inv_m8),
+            0.0f32,
+            1.0f32,
+        )
+        let fx = std.simd.f32x8.mul(
+            std.simd.f32x8.mul(fx0, fx0),
+            std.simd.f32x8.sub(three8, std.simd.f32x8.mul(two8, fx0)),
+        )
+        let fy = std.simd.f32x8.mul(
+            std.simd.f32x8.mul(fy0, fy0),
+            std.simd.f32x8.sub(three8, std.simd.f32x8.mul(two8, fy0)),
+        )
+        let rf = std.simd.f32x8.clamp(
+            std.simd.f32x8.sub(one8, r),
+            0.0f32,
+            1.0f32,
+        )
+        let fade = std.simd.f32x8.mul(
+            std.simd.f32x8.mul(fx, fy),
+            rf,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.select(valid, fade, zero8),
+            mut out_fade,
+            i,
+        )
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let base = i * 2u64
         let u = std.simd.f32x4.from_array([

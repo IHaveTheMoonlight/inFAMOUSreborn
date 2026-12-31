@@ -89,6 +89,13 @@ pub fn native_rsx_lens_ghost_positions(
 
     let gv_x = (0.5f32 - light_u) * dispersal
     let gv_y0 = (0.5f32 - light_v) * dispersal
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let half8 = std.simd.f32x8.splat(0.5f32)
+    let lu8 = std.simd.f32x8.splat(light_u)
+    let lv8 = std.simd.f32x8.splat(light_v)
+    let gvx8 = std.simd.f32x8.splat(gv_x)
+    let gvy8 = std.simd.f32x8.splat(gv_y0)
+    let inv_diag8 = std.simd.f32x8.splat(0.70710678f32)
     let one = std.simd.f32x4.splat(1.0f32)
     let half_v = std.simd.f32x4.splat(0.5f32)
     let lu_v = std.simd.f32x4.splat(light_u)
@@ -97,6 +104,55 @@ pub fn native_rsx_lens_ghost_positions(
     let gvy_v = std.simd.f32x4.splat(gv_y0)
     let inv_diag = std.simd.f32x4.splat(0.70710678f32)
     let i: u32 = 0u32
+    while i + 8u32 <= n_ghosts {
+        let ks = std.simd.f32x8.from_array([
+            (i + 1u32).to_f32(),
+            (i + 2u32).to_f32(),
+            (i + 3u32).to_f32(),
+            (i + 4u32).to_f32(),
+            (i + 5u32).to_f32(),
+            (i + 6u32).to_f32(),
+            (i + 7u32).to_f32(),
+            (i + 8u32).to_f32(),
+        ])
+        let gu = std.simd.f32x8.add(
+            lu8,
+            std.simd.f32x8.mul(gvx8, ks),
+        )
+        let gy = std.simd.f32x8.add(
+            lv8,
+            std.simd.f32x8.mul(gvy8, ks),
+        )
+        let dx = std.simd.f32x8.sub(gu, half8)
+        let dy = std.simd.f32x8.sub(gy, half8)
+        let d = std.simd.f32x8.div(
+            std.simd.f32x8.sqrt(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(dx, dx),
+                    std.simd.f32x8.mul(dy, dy),
+                ),
+            ),
+            inv_diag8,
+        )
+        let w0 = std.simd.f32x8.clamp(
+            std.simd.f32x8.sub(one8, d),
+            0.0f32,
+            1.0f32,
+        )
+        let w = std.simd.f32x8.mul(w0, w0)
+        let gua = std.simd.f32x8.to_array(gu)
+        let gya = std.simd.f32x8.to_array(gy)
+        let wa = std.simd.f32x8.to_array(w)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let off = (i.to_u64() + k) * 3u64
+            out_uvw3[off] = gua[k]
+            out_uvw3[off + 1u64] = gya[k]
+            out_uvw3[off + 2u64] = wa[k]
+            k += 1u64
+        }
+        i += 8u32
+    }
     while i + 4u32 <= n_ghosts {
         let ks = std.simd.f32x4.from_array([
             (i + 1u32).to_f32(),

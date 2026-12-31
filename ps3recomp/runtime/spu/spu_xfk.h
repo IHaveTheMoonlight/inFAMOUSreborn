@@ -79,10 +79,12 @@ SPU__XFK_INLINE __m128 spu__xfk_clamp_m(unsigned m, int i, __m128 v)
     return (((m & (1u << i)) != 0u) ? spu__xfk_clamp(v) : v);
 #endif
 }
-/* SSE2 has no extractps: broadcast a constant lane to lane 0 with one
- * shufps + register move (the immediate folds at every call site). */
+/* SSE2 has no extractps: broadcast a constant lane to lane 0 with pshufd
+ * (SSE2, unlike shufps, folds a spilled operand into the shuffle load on GCC
+ * instead of emitting a separate movaps; the immediate folds at each site). */
 #define SPU__XFK_LANE(v, i) \
-    _mm_cvtss_f32(_mm_shuffle_ps((v), (v), _MM_SHUFFLE((i), (i), (i), (i))))
+    _mm_cvtss_f32(_mm_castsi128_ps( \
+        _mm_shuffle_epi32(_mm_castps_si128(v), _MM_SHUFFLE((i), (i), (i), (i)))))
 SPU__XFK_INLINE __m128 spu__xfk_pack4(float x0, float x1, float x2, float x3)
 {
     const __m128 lo = _mm_unpacklo_ps(_mm_set_ss(x0), _mm_set_ss(x1));
@@ -133,7 +135,7 @@ SPU__XFK_INLINE float32x4_t spu__xfk_nclamp(float32x4_t v) { return spu__xfq(v);
 #if defined(__ARM_FEATURE_FMA)
 #define spu_fma_k(a, b, c, m)  spu__xfk_nst(vfmaq_f32(SPU__XFKC(m, 2, spu__xfk_nld(c)), SPU__XFKC(m, 0, spu__xfk_nld(a)), SPU__XFKC(m, 1, spu__xfk_nld(b))))
 #define spu_fms_k(a, b, c, m)  spu__xfk_nst(vfmaq_f32(vnegq_f32(SPU__XFKC(m, 2, spu__xfk_nld(c))), SPU__XFKC(m, 0, spu__xfk_nld(a)), SPU__XFKC(m, 1, spu__xfk_nld(b))))
-#define spu_fnms_k(a, b, c, m) spu__xfk_nst(vfmaq_f32(SPU__XFKC(m, 2, spu__xfk_nld(c)), SPU__XFKC(m, 0, spu__xfk_nld(a)), vnegq_f32(SPU__XFKC(m, 1, spu__xfk_nld(b)))))
+#define spu_fnms_k(a, b, c, m) spu__xfk_nst(vfmsq_f32(SPU__XFKC(m, 2, spu__xfk_nld(c)), SPU__XFKC(m, 0, spu__xfk_nld(a)), SPU__XFKC(m, 1, spu__xfk_nld(b))))
 #else
 #define spu_fma_k(a, b, c, m)  spu_fma(a, b, c)
 #define spu_fms_k(a, b, c, m)  spu_fms(a, b, c)

@@ -25,5 +25,8 @@
 #else
 #  define SPU_PAGEMAP_HIDDEN
 #endif
-_Alignas(8192) SPU_PAGEMAP_HIDDEN unsigned char g_vm_page_bitmap[65536 / 8];
+/* Explicit zero initializer forces a real zero-fill .bss definition (even
+ * under -fcommon) so the 8 KB alignment and hidden visibility are preserved
+ * in the object rather than downgraded to a common symbol. */
+_Alignas(8192) SPU_PAGEMAP_HIDDEN unsigned char g_vm_page_bitmap[65536 / 8] = { 0 };
 #undef SPU_PAGEMAP_HIDDEN

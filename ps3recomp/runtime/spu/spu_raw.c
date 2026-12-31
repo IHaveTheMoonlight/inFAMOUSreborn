@@ -62,6 +62,16 @@ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 #else
 #  define RAW_TLS __thread
 #endif
+/* A file-local TLS variable needs no GOT/TPOFF indirection in our static/PIE
+ * output: local-exec turns each poll's spin-counter access into one direct
+ * %fs/%tpidr offset on GCC too. Keep initial-exec for shared-PIC builds where
+ * local-exec is not linkable. */
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__PIE__) || !defined(__PIC__))
+#  define RAW_TLS_LOCAL __thread __attribute__((tls_model("local-exec")))
+#else
+#  define RAW_TLS_LOCAL RAW_TLS
+#endif
 extern RAW_TLS ppu_context* g_active_ctx;
 extern void ps3_hle_register_ctx(uint32_t nid, const char* name,
                                  void (*fn)(ppu_context*));
@@ -113,9 +123,12 @@ RAW_INLINE uint32_t spu_in_mbox_free(uint32_t n)
            (uint32_t)-(int32_t)(n < SPU_RAW_IN_MBOX_DEPTH);
 }
 #define SPU_IN_MBOX_FREE(n)     spu_in_mbox_free(n)
+/* in_free is always 0..SPU_RAW_IN_MBOX_DEPTH (<= 4), so it is already an
+ * 8-bit field; nesting it with the masked interrupt count avoids a redundant
+ * byte mask in the mailbox-status construction on every poll. */
 #define MBOX_STATUS(out_n, in_free, intr_n) \
-    (((uint32_t)(out_n) & 0xFF) | (((uint32_t)(in_free) & 0xFF) << 8) | \
-     (((uint32_t)(intr_n) & 0xFF) << 16))
+    (((uint32_t)(out_n) & 0xFFu) | \
+     ((((uint32_t)(in_free) | (((uint32_t)(intr_n) & 0xFFu) << 8))) << 8))
 
 typedef struct raw_spu {
     _Alignas(64) int used;
@@ -351,32 +364,31 @@ RAW_COLD void raw_trace_sigstat(raw_spu* s, int wh, uint32_t val)
     }
 }
 
-/* Publish the SPU-visible state into the window the PPU polls. The caller-
- * cached vm_base variant avoids a second global-pointer load when the caller
- * already wrote another register in the same window (the outbound hook). */
-RAW_INLINE void publish_c_vm(raw_spu* s, spu_context* c, uint8_t* vm)
+/* Publish into an already-based problem-state window pointer. Keeping the
+ * window base as one pointer lets every register store use a constant
+ * displacement instead of recomputing vm + base + offset per field. */
+RAW_INLINE void publish_c_win(spu_context* c, uint8_t* win)
 {
     if (!c) return;
-    /* Snapshot the fields and window base once: the guest-window stores may
-     * alias anything as far as the compiler knows, so a second read of s->base
-     * or a channel field would reload it from memory. The mailbox word is
-     * assembled before the stores so the individual counts die early. */
+    /* Snapshot the fields once: the guest-window stores may alias anything as
+     * far as the compiler knows, so a second read of a channel field would
+     * reload it from memory. The mailbox word is assembled before the stores
+     * so the individual counts die early. */
     const uint32_t status = c->status;
     const uint32_t out_n  = c->ch_out_mbox.count;
     const uint32_t in_n   = c->ch_in_mbox.count;
     const uint32_t intr_n = c->ch_out_intr_mbox.count;
-    const uint32_t base   = s->base;
     const uint32_t mbox   = MBOX_STATUS(out_n, SPU_IN_MBOX_FREE(in_n), intr_n);
-    be32_store_p(vm, base + SPU_RAW_STATUS, status);
-    be32_store_p(vm, base + SPU_RAW_MBOX_STATUS, mbox);
+    be32_store_p(win, SPU_RAW_STATUS, status);
+    be32_store_p(win, SPU_RAW_MBOX_STATUS, mbox);
     if (out_n)
-        be32_store_p(vm, base + SPU_RAW_OUT_MBOX, c->ch_out_mbox.value);
+        be32_store_p(win, SPU_RAW_OUT_MBOX, c->ch_out_mbox.value);
 }
 
 RAW_INLINE void publish_c(raw_spu* s, spu_context* c)
 {
     if (!c) return;
-    publish_c_vm(s, c, vm_base);
+    publish_c_win(c, vm_base + s->base);
 }
 
 RAW_INLINE void publish(raw_spu* s)
@@ -413,13 +425,13 @@ RAW_COLD void raw_out_mbox_traced(uint32_t group, uint32_t spu_id, int is_intr, 
         raw_spu* const s = &s_spu[spu_id];
         spu_context* const c = s->ctx;
         if (s->used && c) {
-            uint8_t* const vm = vm_base;
-            be32_store_p(vm, s->base + SPU_RAW_OUT_MBOX, v);
+            uint8_t* const win = vm_base + s->base;
+            be32_store_p(win, SPU_RAW_OUT_MBOX, v);
             const uint32_t bit = is_intr ? 0x1u : 0x10u;
             uint32_t st = __atomic_fetch_or(&s->int_stat, bit, __ATOMIC_RELEASE) | bit;
             if (__builtin_expect((st & __atomic_load_n(&s->int_mask, __ATOMIC_ACQUIRE)) != 0u, 0))
                 ps3_intr_raise(s->intrtag);
-            publish_c_vm(s, c, vm);
+            publish_c_win(c, win);
             raw_trace_out_mbox(spu_id, is_intr, v);
             return;
         }
@@ -459,15 +471,15 @@ static void raw_out_mbox_hook(uint32_t group, uint32_t spu_id, int is_intr, uint
         if (s->used) {
             spu_context* const c = s->ctx;
             if (c) {
-                uint8_t* const vm = vm_base;
-                be32_store_p(vm, s->base + SPU_RAW_OUT_MBOX, v);
+                uint8_t* const win = vm_base + s->base;
+                be32_store_p(win, SPU_RAW_OUT_MBOX, v);
                 const uint32_t bit = is_intr ? 0x1u : 0x10u;
                 uint32_t st = __atomic_fetch_or(&s->int_stat, bit, __ATOMIC_RELEASE) | bit;
                 if (__builtin_expect((st & __atomic_load_n(&s->int_mask, __ATOMIC_ACQUIRE)) != 0u, 0)) {
                     raw_out_mbox_with_intr(s, c);
                     return;
                 }
-                publish_c_vm(s, c, vm);
+                publish_c_win(c, win);
                 return;
             }
         }
@@ -654,25 +666,25 @@ RAW_NOINLINE void raw_store_mfc_put(uint8_t* dst, const uint8_t* ls, uint32_t si
     be32_store_p(status, 0, 0);
 }
 
-RAW_INLINE void raw_store_mfc_cmd_do(raw_spu* s, uint8_t* vm, uint32_t base,
+RAW_INLINE void raw_store_mfc_cmd_do(raw_spu* s, uint8_t* vm, uint8_t* win,
                                      uint32_t lsa, uint32_t dma_ea,
                                      uint32_t size, uint32_t cmd)
 {
-    uint8_t* const ls = vm + base + lsa;
-    uint8_t* const status = vm + base + SPU_RAW_MFC_CLASS_CMD;
     if (cmd & 0x40u)                                        /* GET: EA -> LS */
-        raw_store_mfc_get(s, ls, vm + dma_ea, size, lsa, status);
+        raw_store_mfc_get(s, win + lsa, vm + dma_ea, size, lsa,
+                          win + SPU_RAW_MFC_CLASS_CMD);
     else if (cmd & 0x20u)                                   /* PUT: LS -> EA */
-        raw_store_mfc_put(vm + dma_ea, ls, size, status);
+        raw_store_mfc_put(vm + dma_ea, win + lsa, size,
+                          win + SPU_RAW_MFC_CLASS_CMD);
     else
-        be32_store_p(status, 0, 0);                            /* CMDStatus: success */
+        be32_store_p(win, SPU_RAW_MFC_CLASS_CMD, 0);          /* CMDStatus: success */
 }
 
 /* Cold SPU_RAW_DBG path for proxy commands: resolves the flag once, traces
  * when enabled, then runs the exact same body. Kept out of raw_store_mfc_cmd
  * so the hot function has no lazy getenv() call or merged call/return shape
  * that forces the DMA arguments into callee-saved registers. */
-RAW_COLD void raw_store_mfc_cmd_slow(raw_spu* s, uint8_t* vm, uint32_t base,
+RAW_COLD void raw_store_mfc_cmd_slow(raw_spu* s, uint8_t* vm, uint8_t* win,
                                      uint32_t lsa, uint32_t dma_ea,
                                      uint32_t size, uint32_t cmd)
 {
@@ -680,7 +692,7 @@ RAW_COLD void raw_store_mfc_cmd_slow(raw_spu* s, uint8_t* vm, uint32_t base,
     if (d < 0) d = raw_env_flag_slow(&s_raw_dbg, "SPU_RAW_DBG");
     if (d != 0)
         raw_trace_proxy_cmd((unsigned)(s - s_spu), cmd, lsa, dma_ea, size);
-    raw_store_mfc_cmd_do(s, vm, base, lsa, dma_ea, size, cmd);
+    raw_store_mfc_cmd_do(s, vm, win, lsa, dma_ea, size, cmd);
 }
 
 RAW_NOINLINE void raw_store_mfc_cmd(raw_spu* s, uint32_t val)
@@ -693,17 +705,18 @@ RAW_NOINLINE void raw_store_mfc_cmd(raw_spu* s, uint32_t val)
      * Outbreak streams its raw-SPU program in 16 KB GETs this way, and
      * spun forever on the echoed command word. */
     uint8_t* const vm = vm_base;
-    const uint32_t base = s->base;
-    uint32_t lsa  = be32_load_p(vm, base + SPU_RAW_MFC_LSA) & (SPU_LS_SIZE - 1);
-    uint32_t dma_ea = be32_load_p(vm, base + SPU_RAW_MFC_EAL);
-    uint32_t size = be32_load_p(vm, base + SPU_RAW_MFC_SIZE_TAG) >> 16;
+    uint8_t* const win = vm + s->base;
+    uint32_t lsa  = be32_load_p(win, SPU_RAW_MFC_LSA) & (SPU_LS_SIZE - 1);
+    uint32_t dma_ea = be32_load_p(win, SPU_RAW_MFC_EAL);
+    uint32_t size = be32_load_p(win, SPU_RAW_MFC_SIZE_TAG) >> 16;
     uint32_t cmd  = val & 0xFFFFu;
-    if (lsa + size > SPU_LS_SIZE) size = SPU_LS_SIZE - lsa;
+    const uint32_t rem = SPU_LS_SIZE - lsa;
+    if (size > rem) size = rem;
     if (__builtin_expect(__atomic_load_n(&s_raw_dbg, __ATOMIC_RELAXED) != 0, 0)) {
-        raw_store_mfc_cmd_slow(s, vm, base, lsa, dma_ea, size, cmd);
+        raw_store_mfc_cmd_slow(s, vm, win, lsa, dma_ea, size, cmd);
         return;
     }
-    raw_store_mfc_cmd_do(s, vm, base, lsa, dma_ea, size, cmd);
+    raw_store_mfc_cmd_do(s, vm, win, lsa, dma_ea, size, cmd);
 }
 
 RAW_NOINLINE void raw_store_in_mbox_woken(raw_spu* s, spu_context* c);
@@ -929,7 +942,7 @@ int spu_raw_reg_load(uint32_t ea, uint32_t* out)
         *out = MBOX_STATUS(__atomic_load_n(&c->ch_out_mbox.count, __ATOMIC_ACQUIRE),
                            SPU_IN_MBOX_FREE(__atomic_load_n(&c->ch_in_mbox.count, __ATOMIC_ACQUIRE)),
                            __atomic_load_n(&c->ch_out_intr_mbox.count, __ATOMIC_ACQUIRE));
-        { static RAW_TLS unsigned n;
+        { static RAW_TLS_LOCAL unsigned n;
           if (__builtin_expect((++n & 0x00FFFFFFu) == 0u, 0))
               raw_trace_mbox_spin(s, c); }
         return 1;

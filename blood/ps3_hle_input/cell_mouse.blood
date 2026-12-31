@@ -51,12 +51,15 @@ pub struct CellMouseData {
     pub tilt: i8 = 0i8
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellMouseData.zero() -> CellMouseData {
     CellMouseData { update: 0u8, buttons: 0u8, x_axis: 0i8, y_axis: 0i8, wheel: 0i8, tilt: 0i8 }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn write_mouse_data_guest(mut vm: ps3_vm.GuestVm, ea: u32, d: CellMouseData) {
     let buf: [u8; 8] = [
         d.update,
@@ -72,6 +75,8 @@ priv fn write_mouse_data_guest(mut vm: ps3_vm.GuestVm, ea: u32, d: CellMouseData
 }
 
 @inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn clamp_i8(v: i32) -> i8 {
     if v > 127i32 { 127i8 } else if v < -128i32 { -128i8 } else { v.to_i8() }
 }

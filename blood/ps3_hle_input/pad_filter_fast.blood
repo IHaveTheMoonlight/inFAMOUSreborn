@@ -25,7 +25,7 @@ namespace ps3_hle_input
 //
 // Returns -1 on OOB / non-finite / out-of-range input (out_xy2 untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_input_stick_radial_deadzone(
@@ -89,17 +89,15 @@ pub fn native_input_stick_radial_deadzone(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
-priv fn padf_k_trigger_group8(
+@budget(max_heap_allocs: 0)
+priv fn padf_k_trigger_analog8(
     mut out_analog: [f32],
     at: u64,
     raw_all: [u8; 32],
-    prev_all: [u8; 32],
     off: u64,
     dz_f: f32,
     inv_span: f32,
-    press_thresh: u8,
-    release_thresh: u8,
-) -> u32 {
+) {
     let vzero = std.simd.f32x8.splat(0.0f32)
     let vdz = std.simd.f32x8.splat(dz_f)
     let vinv = std.simd.f32x8.splat(inv_span)
@@ -116,19 +114,6 @@ priv fn padf_k_trigger_group8(
     let scaled = std.simd.f32x8.mul(std.simd.f32x8.sub(raw_v, vdz), vinv)
     let analog_v = std.simd.f32x8.select(raw_v > vdz, scaled, vzero)
     std.simd.f32x8.store_slice(analog_v, mut out_analog, at)
-    let t0 = if prev_all[off] != 0u8 { release_thresh } else { press_thresh }
-    let t1 = if prev_all[off + 1u64] != 0u8 { release_thresh } else { press_thresh }
-    let t2 = if prev_all[off + 2u64] != 0u8 { release_thresh } else { press_thresh }
-    let t3 = if prev_all[off + 3u64] != 0u8 { release_thresh } else { press_thresh }
-    let t4 = if prev_all[off + 4u64] != 0u8 { release_thresh } else { press_thresh }
-    let t5 = if prev_all[off + 5u64] != 0u8 { release_thresh } else { press_thresh }
-    let t6 = if prev_all[off + 6u64] != 0u8 { release_thresh } else { press_thresh }
-    let t7 = if prev_all[off + 7u64] != 0u8 { release_thresh } else { press_thresh }
-    let th_v = std.simd.f32x8.from_array([
-        t0.to_f32(), t1.to_f32(), t2.to_f32(), t3.to_f32(),
-        t4.to_f32(), t5.to_f32(), t6.to_f32(), t7.to_f32(),
-    ])
-    std.simd.boolx8.bitmask(raw_v >= th_v)
 }
 
 @inline
@@ -163,40 +148,24 @@ pub fn native_input_trigger_hysteresis_batch(
     let vzero = std.simd.f32x8.splat(0.0f32)
     let vdz = std.simd.f32x8.splat(dz_f)
     let vinv = std.simd.f32x8.splat(inv_span)
+    let zero8 = std.simd.u8x32.splat(0u8)
+    let one8 = std.simd.u8x32.splat(1u8)
+    let press8 = std.simd.u8x32.splat(press_thresh)
+    let release8 = std.simd.u8x32.splat(release_thresh)
     let i: u64 = 0u64
     while i + 32u64 <= n {
         let raw_v = std.simd.u8x32.load_slice(raw_vals, i)
         let prev_v = std.simd.u8x32.load_slice(prev_pressed, i)
+        // Digital hysteresis: previous state selects the release vs press
+        // threshold for all 32 lanes, then compares and stores in one vector.
+        let th_v = std.simd.u8x32.select(prev_v != zero8, release8, press8)
+        let pressed_v = std.simd.u8x32.select(raw_v >= th_v, one8, zero8)
+        std.simd.u8x32.store_slice(pressed_v, mut out_pressed, i)
         let raw32 = std.simd.u8x32.to_array(raw_v)
-        let prev32 = std.simd.u8x32.to_array(prev_v)
-        let m0 = padf_k_trigger_group8(
-            mut out_analog, i, raw32, prev32, 0u64,
-            dz_f, inv_span, press_thresh, release_thresh,
-        )
-        let m1 = padf_k_trigger_group8(
-            mut out_analog, i + 8u64, raw32, prev32, 8u64,
-            dz_f, inv_span, press_thresh, release_thresh,
-        )
-        let m2 = padf_k_trigger_group8(
-            mut out_analog, i + 16u64, raw32, prev32, 16u64,
-            dz_f, inv_span, press_thresh, release_thresh,
-        )
-        let m3 = padf_k_trigger_group8(
-            mut out_analog, i + 24u64, raw32, prev32, 24u64,
-            dz_f, inv_span, press_thresh, release_thresh,
-        )
-        let bits = m0 | (m1 << 8u32) | (m2 << 16u32) | (m3 << 24u32)
-        let pressed: [u8; 32] = [0u8; 32]
-        let j: u64 = 0u64
-        while j < 32u64 {
-            pressed[j] = ((bits >> j.to_u32()) & 1u32).to_u8()
-            j += 1u64
-        }
-        std.simd.u8x32.store_slice(
-            std.simd.u8x32.load_slice(pressed, 0u64),
-            mut out_pressed,
-            i,
-        )
+        padf_k_trigger_analog8(mut out_analog, i, raw32, 0u64, dz_f, inv_span)
+        padf_k_trigger_analog8(mut out_analog, i + 8u64, raw32, 8u64, dz_f, inv_span)
+        padf_k_trigger_analog8(mut out_analog, i + 16u64, raw32, 16u64, dz_f, inv_span)
+        padf_k_trigger_analog8(mut out_analog, i + 24u64, raw32, 24u64, dz_f, inv_span)
         i += 32u64
     }
     while i + 8u64 <= n {

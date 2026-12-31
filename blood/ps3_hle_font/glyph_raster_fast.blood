@@ -200,6 +200,7 @@ pub fn native_font_utf8_to_utf32_batch(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn gr_blit_pixel(
     mut dst_be: [u8],
     doff: u64,
@@ -215,27 +216,24 @@ priv fn gr_blit_pixel(
         return 0i32
     }
     if alpha == 255u8 {
-        // Opaque coverage: direct store of [A, R, G, B].
-        dst_be[doff] = 0xFFu8
-        dst_be[doff + 1u64] = fg_r8
-        dst_be[doff + 2u64] = fg_g8
-        dst_be[doff + 3u64] = fg_b8
+        // Opaque coverage: direct big-endian store of [A, R, G, B].
+        let opaque = 0xFF000000u32 | (fg_r << 16u32) | (fg_g << 8u32) | fg_b
+        std.bytes.store_u32_be_slice(mut dst_be, doff, opaque)
         return 1i32
     }
     let a = alpha.to_u32()
     let inv = 255u32 - a
-    let da = dst_be[doff].to_u32()
-    let dr = dst_be[doff + 1u64].to_u32()
-    let dg = dst_be[doff + 2u64].to_u32()
-    let db = dst_be[doff + 3u64].to_u32()
+    let dst_px = std.bytes.load_u32_be(dst_be, doff)
+    let da = (dst_px >> 24u32) & 0xFFu32
+    let dr = (dst_px >> 16u32) & 0xFFu32
+    let dg = (dst_px >> 8u32) & 0xFFu32
+    let db = dst_px & 0xFFu32
     let out_a = (255u32 * a + da * inv + 127u32) / 255u32
     let out_r = (fg_r * a + dr * inv + 127u32) / 255u32
     let out_g = (fg_g * a + dg * inv + 127u32) / 255u32
     let out_b = (fg_b * a + db * inv + 127u32) / 255u32
-    dst_be[doff] = out_a.to_u8()
-    dst_be[doff + 1u64] = out_r.to_u8()
-    dst_be[doff + 2u64] = out_g.to_u8()
-    dst_be[doff + 3u64] = out_b.to_u8()
+    let out_px = (out_a << 24u32) | (out_r << 16u32) | (out_g << 8u32) | out_b
+    std.bytes.store_u32_be_slice(mut dst_be, doff, out_px)
     1i32
 }
 
@@ -522,6 +520,27 @@ pub fn native_font_measure_utf32_advance(
     let total: u32 = 0u32
     let i: u64 = 0u64
     if table_len >= 256u64 {
+        // Full 256-entry table: unroll 8 codepoints per iteration so the
+        // clamp/lookup loop overhead is amortised across eight advances.
+        while i + 8u64 <= n {
+            let c0 = codepoints[i]
+            let c1 = codepoints[i + 1u64]
+            let c2 = codepoints[i + 2u64]
+            let c3 = codepoints[i + 3u64]
+            let c4 = codepoints[i + 4u64]
+            let c5 = codepoints[i + 5u64]
+            let c6 = codepoints[i + 6u64]
+            let c7 = codepoints[i + 7u64]
+            total += if c0 < 256u32 { adv_table_256[c0.to_u64()].to_u32() } else { fb }
+            total += if c1 < 256u32 { adv_table_256[c1.to_u64()].to_u32() } else { fb }
+            total += if c2 < 256u32 { adv_table_256[c2.to_u64()].to_u32() } else { fb }
+            total += if c3 < 256u32 { adv_table_256[c3.to_u64()].to_u32() } else { fb }
+            total += if c4 < 256u32 { adv_table_256[c4.to_u64()].to_u32() } else { fb }
+            total += if c5 < 256u32 { adv_table_256[c5.to_u64()].to_u32() } else { fb }
+            total += if c6 < 256u32 { adv_table_256[c6.to_u64()].to_u32() } else { fb }
+            total += if c7 < 256u32 { adv_table_256[c7.to_u64()].to_u32() } else { fb }
+            i += 8u64
+        }
         while i < n {
             let cp = codepoints[i]
             if cp < 256u32 {

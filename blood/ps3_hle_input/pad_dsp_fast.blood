@@ -40,7 +40,7 @@ pub const PAD_DSP_SIXAXIS_CENTER_RAW: u16 = 512u16
 // Returns 2 (bytes written) or -1 when out_xy has fewer than 2 slots (nothing
 // is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_pad_radial_deadzone_u8(
@@ -87,6 +87,7 @@ pub fn native_pad_radial_deadzone_u8(
 // keeps both full-left (0) and full-right (255) reachable.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pad_dsp_stick_axis_u8(v: f32) -> u8 {
     if std.f32.is_nan(v) {
         return PAD_DSP_STICK_CENTER_U8
@@ -193,7 +194,7 @@ pub fn native_pad_pack_cell_data_be(
 // Returns 3 (masks written) or -1 when out_edges has fewer than 3 slots
 // (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_pad_button_edges(
@@ -227,7 +228,7 @@ pub fn native_pad_button_edges(
 //
 // Returns 4 (channels written) or -1 when any slice has fewer than 4 slots.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_pad_sixaxis_smooth(

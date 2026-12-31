@@ -25,8 +25,9 @@ priv const RGB6_TO_8: [u8; 64] = [
     226u8, 230u8, 234u8, 238u8, 242u8, 246u8, 250u8, 255u8,
 ]
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rgb565_decode(c: u16) -> [u8; 3] {
     [
         RGB5_TO_8[((c >> 11u16) & 31u16).to_u64()],
@@ -73,6 +74,23 @@ pub fn dxt5_decode(data: [u8], width: u32, height: u32) -> Vec<u8> {
     let stride = w << 2u64
     let p: u64 = 0u64
     let dlen = data.len()
+    // Row-wise RGBA interleave masks for 4x4 DXT5 blocks.
+    let row_base_idx = std.simd.u8x16.from_array([
+        0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8,
+        2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8,
+    ])
+    let mask_r = std.simd.boolx16.from_array([
+        true, false, false, false, true, false, false, false,
+        true, false, false, false, true, false, false, false,
+    ])
+    let mask_g = std.simd.boolx16.from_array([
+        false, true, false, false, false, true, false, false,
+        false, true, false, false, false, true, false, false,
+    ])
+    let mask_b = std.simd.boolx16.from_array([
+        false, false, true, false, false, false, true, false,
+        false, false, true, false, false, false, true, false,
+    ])
 
     for by in 0u64..bh {
         let block_row_base = (by << 2u64) * stride
@@ -136,23 +154,91 @@ pub fn dxt5_decode(data: [u8], width: u32, height: u32) -> Vec<u8> {
                 (((b0 + 2u32 * b1) * 43691u32) >> 17u32).to_u8(),
             ]
 
+            let pal_a16 = std.simd.u8x16.from_array([
+                al[0], al[1], al[2], al[3], al[4], al[5], al[6], al[7],
+                al[0], al[1], al[2], al[3], al[4], al[5], al[6], al[7],
+            ])
+            let pal_r16 = std.simd.u8x16.from_array([
+                pal_r[0], pal_r[1], pal_r[2], pal_r[3],
+                pal_r[0], pal_r[1], pal_r[2], pal_r[3],
+                pal_r[0], pal_r[1], pal_r[2], pal_r[3],
+                pal_r[0], pal_r[1], pal_r[2], pal_r[3],
+            ])
+            let pal_g16 = std.simd.u8x16.from_array([
+                pal_g[0], pal_g[1], pal_g[2], pal_g[3],
+                pal_g[0], pal_g[1], pal_g[2], pal_g[3],
+                pal_g[0], pal_g[1], pal_g[2], pal_g[3],
+                pal_g[0], pal_g[1], pal_g[2], pal_g[3],
+            ])
+            let pal_b16 = std.simd.u8x16.from_array([
+                pal_b[0], pal_b[1], pal_b[2], pal_b[3],
+                pal_b[0], pal_b[1], pal_b[2], pal_b[3],
+                pal_b[0], pal_b[1], pal_b[2], pal_b[3],
+                pal_b[0], pal_b[1], pal_b[2], pal_b[3],
+            ])
+            let ridx = std.simd.u8x16.from_array([
+                (ci & 3u32).to_u8(),
+                ((ci >> 2u32) & 3u32).to_u8(),
+                ((ci >> 4u32) & 3u32).to_u8(),
+                ((ci >> 6u32) & 3u32).to_u8(),
+                ((ci >> 8u32) & 3u32).to_u8(),
+                ((ci >> 10u32) & 3u32).to_u8(),
+                ((ci >> 12u32) & 3u32).to_u8(),
+                ((ci >> 14u32) & 3u32).to_u8(),
+                ((ci >> 16u32) & 3u32).to_u8(),
+                ((ci >> 18u32) & 3u32).to_u8(),
+                ((ci >> 20u32) & 3u32).to_u8(),
+                ((ci >> 22u32) & 3u32).to_u8(),
+                ((ci >> 24u32) & 3u32).to_u8(),
+                ((ci >> 26u32) & 3u32).to_u8(),
+                ((ci >> 28u32) & 3u32).to_u8(),
+                ((ci >> 30u32) & 3u32).to_u8(),
+            ])
+            let aidx = std.simd.u8x16.from_array([
+                (ab & 7u64).to_u8(),
+                ((ab >> 3u64) & 7u64).to_u8(),
+                ((ab >> 6u64) & 7u64).to_u8(),
+                ((ab >> 9u64) & 7u64).to_u8(),
+                ((ab >> 12u64) & 7u64).to_u8(),
+                ((ab >> 15u64) & 7u64).to_u8(),
+                ((ab >> 18u64) & 7u64).to_u8(),
+                ((ab >> 21u64) & 7u64).to_u8(),
+                ((ab >> 24u64) & 7u64).to_u8(),
+                ((ab >> 27u64) & 7u64).to_u8(),
+                ((ab >> 30u64) & 7u64).to_u8(),
+                ((ab >> 33u64) & 7u64).to_u8(),
+                ((ab >> 36u64) & 7u64).to_u8(),
+                ((ab >> 39u64) & 7u64).to_u8(),
+                ((ab >> 42u64) & 7u64).to_u8(),
+                ((ab >> 45u64) & 7u64).to_u8(),
+            ])
+            let r16 = std.simd.u8x16.swizzle(pal_r16, ridx)
+            let g16 = std.simd.u8x16.swizzle(pal_g16, ridx)
+            let b16 = std.simd.u8x16.swizzle(pal_b16, ridx)
+            let a16 = std.simd.u8x16.swizzle(pal_a16, aidx)
             let row_dst = block_row_base + (bx << 4u64)
-            let ci_cur = ci
-            let ab_cur = ab
-            for _ry in 0u64..4u64 {
-                let dst = row_dst
-                for _rx in 0u64..4u64 {
-                    let cidx = (ci_cur & 3u32).to_u64()
-                    let aidx = ab_cur & 7u64
-                    out[dst] = pal_r[cidx]
-                    out[dst + 1u64] = pal_g[cidx]
-                    out[dst + 2u64] = pal_b[cidx]
-                    out[dst + 3u64] = al[aidx]
-                    dst = dst + 4u64
-                    ci_cur = ci_cur >> 2u32
-                    ab_cur = ab_cur >> 3u64
-                }
-                row_dst = row_dst + stride
+            let dst_base = row_dst
+            let ry: u64 = 0u64
+            while ry < 4u64 {
+                let rmod = std.simd.u8x16.wrapping_add(
+                    row_base_idx,
+                    std.simd.u8x16.splat((ry * 4u64).to_u8()),
+                )
+                let rv = std.simd.u8x16.swizzle(r16, rmod)
+                let gv = std.simd.u8x16.swizzle(g16, rmod)
+                let bv = std.simd.u8x16.swizzle(b16, rmod)
+                let av = std.simd.u8x16.swizzle(a16, rmod)
+                let rowv = std.simd.u8x16.select(
+                    mask_r,
+                    rv,
+                    std.simd.u8x16.select(
+                        mask_g,
+                        gv,
+                        std.simd.u8x16.select(mask_b, bv, av),
+                    ),
+                )
+                std.simd.u8x16.store(rowv, mut out, dst_base + ry * stride)
+                ry += 1u64
             }
         }
     }

@@ -152,7 +152,9 @@ const SJIS_CORE_TABLE: [SjisPair; 92] = [
     SjisPair { sjis: 0x8F6Fu16, uni: 0x51FAu32 }, // 出
 ]
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sjis_double_to_uni(code: u16) -> Option<u32> {
     // Row 3: Fullwidth digits 0-9, uppercase A-Z, lowercase a-z
     if code >= 0x824Fu16 && code <= 0x8258u16 {
@@ -220,7 +222,9 @@ priv fn sjis_double_to_uni(code: u16) -> Option<u32> {
     .None
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn uni_to_sjis_double(cp: u32) -> Option<u16> {
     if cp >= 0xFF10u32 && cp <= 0xFF19u32 {
         return .Some((0x824Fu32 + (cp - 0xFF10u32)).to_u16())
@@ -286,7 +290,9 @@ priv fn uni_to_sjis_double(cp: u32) -> Option<u16> {
 // Primitive UTF-8 / UTF-16 / UTF-32 Codecs
 // ============================================================================
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn decode_utf8_one(s: [u8], pos: u64) -> (u32, u64) {
     let rem = s.len() - pos
     if rem == 0u64 { return (0u32, 0u64) }
@@ -359,7 +365,9 @@ pub fn encode_utf8_one(cp: u32, mut out: Vec<u8>) -> bool {
     false
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn decode_utf16_one(s: [u16], pos: u64) -> (u32, u64) {
     let rem = s.len() - pos
     if rem == 0u64 { return (0u32, 0u64) }
@@ -457,23 +465,22 @@ pub fn utf16_to_utf8(utf16: [u16]) -> Result<Vec<u8>, i32> {
     let n = utf16.len()
     let out = Vec.with_capacity<u8>(n * 3u64)
     let pos: u64 = 0u64
+    let ascii16 = std.simd.u16x16.splat(0x7Fu16)
     while pos < n {
         if utf16[pos] < 0x80u16 {
             while pos + 32u64 <= n {
-                let ascii = true
-                let k: u64 = 0u64
-                while k < 32u64 {
-                    if utf16[pos + k] >= 0x80u16 {
-                        ascii = false
-                        break
-                    }
-                    k += 1u64
-                }
-                if !ascii { break }
+                let v0 = std.simd.u16x16.load_slice(utf16, pos)
+                let v1 = std.simd.u16x16.load_slice(utf16, pos + 16u64)
+                let m0 = std.simd.boolx16.bitmask(v0 <= ascii16)
+                let m1 = std.simd.boolx16.bitmask(v1 <= ascii16)
+                if (m0 & m1) != 0xFFFFu32 { break }
+                let a0 = std.simd.u16x16.to_array(v0)
+                let a1 = std.simd.u16x16.to_array(v1)
                 let block: [u8; 32] = [0u8; 32]
-                k = 0u64
-                while k < 32u64 {
-                    block[k] = utf16[pos + k].to_u8()
+                let k: u64 = 0u64
+                while k < 16u64 {
+                    block[k] = a0[k].to_u8()
+                    block[k + 16u64] = a1[k].to_u8()
                     k += 1u64
                 }
                 out.push_bytes(block)
@@ -558,8 +565,22 @@ pub fn utf16_to_utf32(utf16: [u16]) -> Result<Vec<u32>, i32> {
     let n = utf16.len()
     let out = Vec.with_capacity<u32>(n)
     let pos: u64 = 0u64
+    let ascii16 = std.simd.u16x16.splat(0x7Fu16)
     while pos < n {
         if utf16[pos] < 0x80u16 {
+            while pos + 16u64 <= n {
+                let v = std.simd.u16x16.load_slice(utf16, pos)
+                if std.simd.boolx16.bitmask(v <= ascii16) != 0xFFFFu32 {
+                    break
+                }
+                let a = std.simd.u16x16.to_array(v)
+                let k: u64 = 0u64
+                while k < 16u64 {
+                    out.push(a[k].to_u32())
+                    k += 1u64
+                }
+                pos += 16u64
+            }
             while pos + 8u64 <= n {
                 if utf16[pos] >= 0x80u16 || utf16[pos + 1u64] >= 0x80u16
                     || utf16[pos + 2u64] >= 0x80u16 || utf16[pos + 3u64] >= 0x80u16
@@ -568,25 +589,14 @@ pub fn utf16_to_utf32(utf16: [u16]) -> Result<Vec<u32>, i32> {
                 {
                     break
                 }
-                let w = std.simd.u32x8.from_array([
-                    utf16[pos].to_u32(),
-                    utf16[pos + 1u64].to_u32(),
-                    utf16[pos + 2u64].to_u32(),
-                    utf16[pos + 3u64].to_u32(),
-                    utf16[pos + 4u64].to_u32(),
-                    utf16[pos + 5u64].to_u32(),
-                    utf16[pos + 6u64].to_u32(),
-                    utf16[pos + 7u64].to_u32(),
-                ])
-                let wa = std.simd.u32x8.to_array(w)
-                out.push(wa[0])
-                out.push(wa[1])
-                out.push(wa[2])
-                out.push(wa[3])
-                out.push(wa[4])
-                out.push(wa[5])
-                out.push(wa[6])
-                out.push(wa[7])
+                out.push(utf16[pos].to_u32())
+                out.push(utf16[pos + 1u64].to_u32())
+                out.push(utf16[pos + 2u64].to_u32())
+                out.push(utf16[pos + 3u64].to_u32())
+                out.push(utf16[pos + 4u64].to_u32())
+                out.push(utf16[pos + 5u64].to_u32())
+                out.push(utf16[pos + 6u64].to_u32())
+                out.push(utf16[pos + 7u64].to_u32())
                 pos += 8u64
             }
             while pos < n && utf16[pos] < 0x80u16 {
@@ -694,19 +704,15 @@ pub fn utf16_to_utf8_size(utf16: [u16]) -> Result<u32, i32> {
     let n = utf16.len()
     let count: u32 = 0u32
     let pos: u64 = 0u64
+    let ascii16 = std.simd.u16x16.splat(0x7Fu16)
     while pos < n {
         if utf16[pos] < 0x80u16 {
             while pos + 32u64 <= n {
-                let ascii = true
-                let k: u64 = 0u64
-                while k < 32u64 {
-                    if utf16[pos + k] >= 0x80u16 {
-                        ascii = false
-                        break
-                    }
-                    k += 1u64
-                }
-                if !ascii { break }
+                let v0 = std.simd.u16x16.load_slice(utf16, pos)
+                let v1 = std.simd.u16x16.load_slice(utf16, pos + 16u64)
+                let m0 = std.simd.boolx16.bitmask(v0 <= ascii16)
+                let m1 = std.simd.boolx16.bitmask(v1 <= ascii16)
+                if (m0 & m1) != 0xFFFFu32 { break }
                 count += 32u32
                 pos += 32u64
             }
@@ -759,6 +765,8 @@ pub fn utf16s_to_utf8s(utf16: [u16]) -> Result<Vec<u8>, i32> {
 // ASCII, Latin-1, Shift-JIS)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_supported_encoding(enc: u32) -> bool {
     enc == L10N_UTF8
         || enc == L10N_UTF16BE
@@ -785,17 +793,46 @@ priv fn decode_to_utf32(src_encoding: u32, src: [u8]) -> Result<Vec<u32>, i32> {
     }
     if src_encoding == L10N_ASCII {
         let out = Vec.with_capacity<u32>(src.len())
-        for i in 0u64..src.len() {
+        let n = src.len()
+        let i: u64 = 0u64
+        let ascii_hi = std.simd.u8x32.splat(0x80u8)
+        while i + 32u64 <= n {
+            let chunk = std.simd.u8x32.load(src, i)
+            if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
+                break
+            }
+            let a = std.simd.u8x32.to_array(chunk)
+            let j: u64 = 0u64
+            while j < 32u64 {
+                out.push(a[j].to_u32())
+                j += 1u64
+            }
+            i += 32u64
+        }
+        while i < n {
             let b = src[i]
             if b >= 0x80u8 { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
             out.push(b.to_u32())
+            i += 1u64
         }
         return .Ok(out)
     }
     if src_encoding == L10N_ISO_8859_1 {
         let out = Vec.with_capacity<u32>(src.len())
-        for i in 0u64..src.len() {
+        let n = src.len()
+        let i: u64 = 0u64
+        while i + 32u64 <= n {
+            let a = std.simd.u8x32.to_array(std.simd.u8x32.load(src, i))
+            let j: u64 = 0u64
+            while j < 32u64 {
+                out.push(a[j].to_u32())
+                j += 1u64
+            }
+            i += 32u64
+        }
+        while i < n {
             out.push(src[i].to_u32())
+            i += 1u64
         }
         return .Ok(out)
     }
@@ -817,13 +854,10 @@ priv fn decode_to_utf32(src_encoding: u32, src: [u8]) -> Result<Vec<u32>, i32> {
             if (zbits & high_zero_mask) != high_zero_mask {
                 break
             }
+            let cb = std.simd.u8x32.to_array(chunk)
             let j: u64 = 0u64
             while j < 16u64 {
-                let word = if be {
-                    ps3_core.read_be_u16(src, (i + j) * 2u64)
-                } else {
-                    ps3_core.read_le_u16(src, (i + j) * 2u64)
-                }
+                let word = if be { cb[j * 2u64 + 1u64] } else { cb[j * 2u64] }
                 out.push(word.to_u32())
                 j += 1u64
             }
@@ -863,8 +897,22 @@ priv fn decode_to_utf32(src_encoding: u32, src: [u8]) -> Result<Vec<u32>, i32> {
         if (src.len() & 1u64) != 0u64 { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
         let count = src.len() >> 1u64
         let out = Vec.with_capacity<u32>(count)
-        for i in 0u64..count {
+        let i: u64 = 0u64
+        while i + 16u64 <= count {
+            let b = std.simd.u8x32.to_array(
+                std.simd.u8x32.load(src, i * 2u64),
+            )
+            let j: u64 = 0u64
+            while j < 16u64 {
+                let o = j * 2u64
+                out.push((b[o].to_u32() << 8u32) | b[o + 1u64].to_u32())
+                j += 1u64
+            }
+            i += 16u64
+        }
+        while i < count {
             out.push(ps3_core.read_be_u16(src, i * 2u64).to_u32())
+            i += 1u64
         }
         return .Ok(out)
     }
@@ -872,8 +920,36 @@ priv fn decode_to_utf32(src_encoding: u32, src: [u8]) -> Result<Vec<u32>, i32> {
         if (src.len() & 3u64) != 0u64 { return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE) }
         let count = src.len() >> 2u64
         let out = Vec.with_capacity<u32>(count)
-        for i in 0u64..count {
-            let cp = if src_encoding == L10N_UTF32BE {
+        let be32 = src_encoding == L10N_UTF32BE
+        let i: u64 = 0u64
+        while i + 8u64 <= count {
+            let b = std.simd.u8x32.to_array(
+                std.simd.u8x32.load(src, i * 4u64),
+            )
+            let j: u64 = 0u64
+            while j < 8u64 {
+                let o = j * 4u64
+                let cp = if be32 {
+                    (b[o].to_u32() << 24u32)
+                        | (b[o + 1u64].to_u32() << 16u32)
+                        | (b[o + 2u64].to_u32() << 8u32)
+                        | b[o + 3u64].to_u32()
+                } else {
+                    b[o].to_u32()
+                        | (b[o + 1u64].to_u32() << 8u32)
+                        | (b[o + 2u64].to_u32() << 16u32)
+                        | (b[o + 3u64].to_u32() << 24u32)
+                }
+                if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                    return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
+                }
+                out.push(cp)
+                j += 1u64
+            }
+            i += 8u64
+        }
+        while i < count {
+            let cp = if be32 {
                 ps3_core.read_be_u32(src, i * 4u64)
             } else {
                 ps3_core.read_le_u32(src, i * 4u64)
@@ -882,6 +958,7 @@ priv fn decode_to_utf32(src_encoding: u32, src: [u8]) -> Result<Vec<u32>, i32> {
                 return .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
             }
             out.push(cp)
+            i += 1u64
         }
         return .Ok(out)
     }
@@ -945,30 +1022,49 @@ priv fn encode_from_utf32(dst_encoding: u32, cps: [u32]) -> Result<Vec<u8>, i32>
         let be = dst_encoding == L10N_UTF16BE
         let out = Vec.with_capacity<u8>(cps.len() * 2u64)
         let fast: u64 = 0u64
+        let ascii32 = std.simd.u32x8.splat(0x80u32)
         while fast + 16u64 <= cps.len() {
-            let ascii = true
-            let k: u64 = 0u64
-            while k < 16u64 {
-                if cps[fast + k] >= 0x80u32 {
-                    ascii = false
-                    break
-                }
-                k += 1u64
-            }
-            if !ascii { break }
+            let v0 = std.simd.u32x8.load_slice(cps, fast)
+            let v1 = std.simd.u32x8.load_slice(cps, fast + 8u64)
+            let m0 = std.simd.boolx8.bitmask(v0 < ascii32)
+            let m1 = std.simd.boolx8.bitmask(v1 < ascii32)
+            if (m0 & m1) != 0xFFu32 { break }
+            let a0 = std.simd.u32x8.to_array(v0)
+            let a1 = std.simd.u32x8.to_array(v1)
             let block: [u8; 32] = [0u8; 32]
-            k = 0u64
-            while k < 16u64 {
-                let c = cps[fast + k].to_u8()
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let p0 = k * 2u64
+                let p1 = (k + 8u64) * 2u64
                 if be {
-                    block[k * 2u64 + 1u64] = c
+                    block[p0 + 1u64] = a0[k].to_u8()
+                    block[p1 + 1u64] = a1[k].to_u8()
                 } else {
-                    block[k * 2u64] = c
+                    block[p0] = a0[k].to_u8()
+                    block[p1] = a1[k].to_u8()
                 }
                 k += 1u64
             }
             out.push_bytes(block)
             fast += 16u64
+        }
+        while fast + 8u64 <= cps.len() {
+            let v = std.simd.u32x8.load_slice(cps, fast)
+            if std.simd.boolx8.bitmask(v < ascii32) != 0xFFu32 { break }
+            let a = std.simd.u32x8.to_array(v)
+            let block: [u8; 16] = [0u8; 16]
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let p = k * 2u64
+                if be {
+                    block[p + 1u64] = a[k].to_u8()
+                } else {
+                    block[p] = a[k].to_u8()
+                }
+                k += 1u64
+            }
+            out.push_bytes(block)
+            fast += 8u64
         }
         let i = fast
         while i < cps.len() {

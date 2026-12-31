@@ -426,7 +426,7 @@ pub fn xinput_stick_y_to_u8(raw: i16, deadzone: i16) -> u8 {
 }
 
 // Radial deadzone rescaling from pad_sdl3.c so full deflection remains reachable.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn sdl_radial_stick_to_u8(x: i16, y: i16, deadzone: f32) -> (u8, u8) {

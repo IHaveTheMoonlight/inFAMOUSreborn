@@ -207,7 +207,7 @@ priv fn kb_modifier_flag(keycode: u16) -> u32 {
 }
 
 // Direct raw->ASCII helper matching cellKb.c (fallback returns raw keycode).
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn kb_raw_to_ascii(raw: u16, mkey: u32) -> u16 {
@@ -236,7 +236,7 @@ pub fn kb_raw_to_ascii(raw: u16, mkey: u32) -> u16 {
 // PS3 SDK cellKbCnvRawCode(arrange, mkey, led, rawcode) (NID 0x4AB1FA77).
 // Handles Shift, CapsLock, NumLock, punctuation, and keypad. Returns 0 for NO_EVENT
 // or CELL_KB_RAWDAT | rawcode for non-ASCII keys (arrows, F-keys, modifiers).
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn cell_kb_cnv_raw_code(_arrange: u32, mkey: u32, led: u32, rawcode: u16) -> u16 {

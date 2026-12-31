@@ -33,7 +33,7 @@ namespace ps3_hle_input
 // Returns 1 on success, or -1 on OOB / non-finite / out-of-range input
 // (state_pitch_roll is untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_input_sixaxis_complementary_step(
@@ -101,7 +101,7 @@ pub fn native_input_sixaxis_complementary_step(
 // Returns 1 on success, or -1 on OOB / debounce_frames == 0 (no slice is
 // modified on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_input_button_edges_debounce(
@@ -173,7 +173,7 @@ pub fn native_input_button_edges_debounce(
 // out_motors[0..2]. Returns 1 while active (elapsed < total), 0 when finished,
 // or -1 on OOB (out_motors untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_input_rumble_envelope_eval(
@@ -216,25 +216,14 @@ pub fn native_input_rumble_envelope_eval(
         return 1i32
     }
     let s = std.f32.clamp(scale, 0.0f32, 1.0f32)
-    let sv = std.simd.f32x8.splat(s)
-    let peak_v = std.simd.f32x8.from_array([
-        peak_large.to_f32(),
-        peak_small.to_f32(),
-        0.0f32,
-        0.0f32,
-        0.0f32,
-        0.0f32,
-        0.0f32,
-        0.0f32,
-    ])
-    let vv = std.simd.f32x8.to_array(std.simd.f32x8.mul(peak_v, sv))
-    out_motors[0] = sixaxis_fast_motor_scaled_u8(peak_large, vv[0])
-    out_motors[1] = sixaxis_fast_motor_scaled_u8(peak_small, vv[1])
+    out_motors[0] = sixaxis_fast_motor_scaled_u8(peak_large, peak_large.to_f32() * s)
+    out_motors[1] = sixaxis_fast_motor_scaled_u8(peak_small, peak_small.to_f32() * s)
     1i32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sixaxis_fast_motor_scaled_u8(peak: u8, scaled: f32) -> u8 {
     let peak_f = peak.to_f32()
     let v = std.f32.round_ties_even(scaled)
@@ -259,7 +248,7 @@ priv fn sixaxis_fast_motor_scaled_u8(peak: u8, scaled: f32) -> u8 {
 // Writes [x_out, y_out] to out_xy[0..2]. Returns 1 on success, or -1 on OOB /
 // non-finite / out-of-range input (out_xy untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_input_stick_curve_remap(

@@ -129,8 +129,9 @@ pub fn bitmap_glyph_rows(code: u32) -> [u8; 16] {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn bitmap_sample(rows: [u8; 16], x: i32, y: i32) -> f32 {
     if x < 0i32 || x >= 8i32 || y < 0i32 || y >= 16i32 {
         return 0.0f32
@@ -253,13 +254,15 @@ pub fn bitmap_glyph_bounds(code: u32) -> (i32, i32, i32, i32) {
         if r == 0u8 { continue }
         if y < y0 { y0 = y }
         if y > y1 { y1 = y }
-        for x in 0i32..8i32 {
-            let shift = (7i32 - x).to_u8()
-            if ((r >> shift) & 1u8) != 0u8 {
-                if x < x0 { x0 = x }
-                if x > x1 { x1 = x }
-            }
-        }
+        let ru = r.to_u32()
+        // Bit 7 is the leftmost pixel: highest set bit -> min x,
+        // lowest set bit -> max x.
+        let hi = (31u32 - std.u32.leading_zeros(ru)).to_i32()
+        let lo = std.u32.trailing_zeros(ru).to_i32()
+        let xl = 7i32 - hi
+        let xr = 7i32 - lo
+        if xl < x0 { x0 = xl }
+        if xr > x1 { x1 = xr }
     }
     if x1 < x0 {
         return (0i32, 0i32, 0i32, 0i32)
@@ -313,7 +316,18 @@ pub fn bitmap_measure_text(text: str, pixel_h: i32) -> (i32, i32) {
     let adv = std.f32.max(1.0f32, std.f32.round(h.to_f32() * 0.5625f32)).to_i32()
     let count: i32 = 0i32
     let pos: u64 = 0u64
-    while pos < raw.len() {
+    let n = raw.len()
+    let ascii_hi = std.simd.u8x32.splat(0x80u8)
+    // Count whole 32-byte ASCII runs without per-codepoint decoding.
+    while pos + 32u64 <= n {
+        let chunk = std.simd.u8x32.load(raw, pos)
+        if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
+            break
+        }
+        pos += 32u64
+        count += 32i32
+    }
+    while pos < n {
         let (_, step) = utf8_next_codepoint(raw, pos)
         if step == 0u64 { break }
         pos = pos + step

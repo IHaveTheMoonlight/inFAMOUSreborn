@@ -47,7 +47,8 @@ pub enum HostKey {
     MouseMiddle,
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HostKey.id(k: HostKey) -> u64 {
     match k {
         .None => 0u64,
@@ -211,6 +212,7 @@ pub fn KbmInputFrame.empty() -> KbmInputFrame {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn KbmInputFrame.set_key(mut f: KbmInputFrame, key: HostKey, down: bool) {
     let idx = key.id()
     if idx < HOST_KEY_COUNT {
@@ -219,6 +221,7 @@ pub fn KbmInputFrame.set_key(mut f: KbmInputFrame, key: HostKey, down: bool) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn KbmInputFrame.is_down(f: KbmInputFrame, key: HostKey) -> bool {
     let idx = key.id()
     if idx < HOST_KEY_COUNT { f.keys[idx] } else { false }
@@ -388,6 +391,8 @@ pub fn KbmTranslator.note_gamepad_u8(mut tr: KbmTranslator, buttons: u16, lx: u8
 }
 
 @inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn apply_response_curve(val: f32, exp: f32) -> f32 {
     if val == 0.0f32 { return 0.0f32 }
     let mag = std.f32.abs(val)
@@ -400,6 +405,8 @@ priv fn apply_response_curve(val: f32, exp: f32) -> f32 {
 }
 
 @inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn apply_deadzone_offset(val: f32, dz: f32) -> f32 {
     if val > 0.5f32 {
         dz + val

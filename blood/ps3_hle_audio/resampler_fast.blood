@@ -134,6 +134,53 @@ pub fn native_audio_resample_linear_stereo(
     let last_base = last_frame * 2u64
     let phase = phase_fp[0]
     let out_frame: u64 = 0u64
+    // Four stereo output frames per iteration: phases advance in the exact
+    // same scalar order, while the two-channel lerps run as one f32x8 FMA.
+    while out_frame + 4u64 <= df {
+        let ph0 = phase
+        let pos0 = ph0 >> 32u64
+        let frac0 = (ph0 & 0xFFFFFFFFu64).to_f32() * AUD_RS_PHASE_FRAC_SCALE
+        phase = phase + step_fp
+        let ph1 = phase
+        let pos1 = ph1 >> 32u64
+        let frac1 = (ph1 & 0xFFFFFFFFu64).to_f32() * AUD_RS_PHASE_FRAC_SCALE
+        phase = phase + step_fp
+        let ph2 = phase
+        let pos2 = ph2 >> 32u64
+        let frac2 = (ph2 & 0xFFFFFFFFu64).to_f32() * AUD_RS_PHASE_FRAC_SCALE
+        phase = phase + step_fp
+        let ph3 = phase
+        let pos3 = ph3 >> 32u64
+        let frac3 = (ph3 & 0xFFFFFFFFu64).to_f32() * AUD_RS_PHASE_FRAC_SCALE
+        phase = phase + step_fp
+
+        let e0 = if pos0 < last_frame { pos0 * 2u64 } else { last_base }
+        let e1 = if pos0 < last_frame { pos0 * 2u64 + 2u64 } else { last_base }
+        let e2 = if pos1 < last_frame { pos1 * 2u64 } else { last_base }
+        let e3 = if pos1 < last_frame { pos1 * 2u64 + 2u64 } else { last_base }
+        let e4 = if pos2 < last_frame { pos2 * 2u64 } else { last_base }
+        let e5 = if pos2 < last_frame { pos2 * 2u64 + 2u64 } else { last_base }
+        let e6 = if pos3 < last_frame { pos3 * 2u64 } else { last_base }
+        let e7 = if pos3 < last_frame { pos3 * 2u64 + 2u64 } else { last_base }
+
+        let s0 = std.simd.f32x8.from_array([
+            src[e0], src[e0 + 1u64], src[e2], src[e2 + 1u64],
+            src[e4], src[e4 + 1u64], src[e6], src[e6 + 1u64],
+        ])
+        let s1 = std.simd.f32x8.from_array([
+            src[e1], src[e1 + 1u64], src[e3], src[e3 + 1u64],
+            src[e5], src[e5 + 1u64], src[e7], src[e7 + 1u64],
+        ])
+        let vfrac = std.simd.f32x8.from_array([
+            frac0, frac0, frac1, frac1, frac2, frac2, frac3, frac3,
+        ])
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(std.simd.f32x8.sub(s1, s0), vfrac, s0),
+            mut dst,
+            out_frame * 2u64,
+        )
+        out_frame = out_frame + 4u64
+    }
     while out_frame < df {
         let pos = phase >> 32u64
         let frac = (phase & 0xFFFFFFFFu64).to_f32() * AUD_RS_PHASE_FRAC_SCALE

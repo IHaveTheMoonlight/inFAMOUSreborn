@@ -49,6 +49,18 @@ priv fn rb_advance_pos(pos: u64, delta: u64, cap: u64) -> u64 {
 @budget(max_heap_allocs: 0)
 priv fn copy_f32_range(mut dst: [f32], dst_off: u64, src: [f32], src_off: u64, count: u64) {
     let i: u64 = 0u64
+    let end32 = count & 0xFFFFFFFFFFFFFFE0u64
+    while i < end32 {
+        let v0 = std.simd.f32x8.load_slice(src, src_off + i)
+        let v1 = std.simd.f32x8.load_slice(src, src_off + i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, src_off + i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, src_off + i + 24u64)
+        std.simd.f32x8.store_slice(v0, mut dst, dst_off + i)
+        std.simd.f32x8.store_slice(v1, mut dst, dst_off + i + 8u64)
+        std.simd.f32x8.store_slice(v2, mut dst, dst_off + i + 16u64)
+        std.simd.f32x8.store_slice(v3, mut dst, dst_off + i + 24u64)
+        i = i + 32u64
+    }
     while i + 16u64 <= count {
         let v0 = std.simd.f32x8.load_slice(src, src_off + i)
         let v1 = std.simd.f32x8.load_slice(src, src_off + i + 8u64)
@@ -72,22 +84,26 @@ priv fn copy_f32_range(mut dst: [f32], dst_off: u64, src: [f32], src_off: u64, c
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn AudioRingBuffer.available_frames(rb: AudioRingBuffer) -> u64 {
     rb.count_frames
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn AudioRingBuffer.free_frames(rb: AudioRingBuffer) -> u64 {
     rb.capacity_frames - rb.count_frames
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn AudioRingBuffer.is_empty(rb: AudioRingBuffer) -> bool {
     rb.count_frames == 0u64
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn AudioRingBuffer.is_full(rb: AudioRingBuffer) -> bool {
     rb.count_frames >= rb.capacity_frames
 }
@@ -291,6 +307,7 @@ priv fn sanitize_sample(x: f32) -> f32 {
     x
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn f32_to_pcm16(sample: f32) -> i16 {

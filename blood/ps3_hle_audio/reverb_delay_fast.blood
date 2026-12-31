@@ -354,8 +354,16 @@ pub fn native_audio_clear_f32x4(mut buf: [f32], count: u32) -> i32 {
         return -1i32
     }
     let vzero8 = std.simd.f32x8.splat(0.0f32)
+    let end32 = n & 0xFFFFFFFFFFFFFFE0u64
     let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let i: u64 = 0u64
+    while i < end32 {
+        std.simd.f32x8.store_slice(vzero8, mut buf, i)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i + 8u64)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i + 16u64)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i + 24u64)
+        i = i + 32u64
+    }
     while i < end16 {
         std.simd.f32x8.store_slice(vzero8, mut buf, i)
         std.simd.f32x8.store_slice(vzero8, mut buf, i + 8u64)

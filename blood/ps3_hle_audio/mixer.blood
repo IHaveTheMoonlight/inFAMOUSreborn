@@ -70,6 +70,7 @@ pub fn AudioBackendConfig.default_for_host() -> AudioBackendConfig {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn apply_clip(x: f32, mode: ClipMode) -> (f32, bool) {
     let v = if !std.f32.is_finite(x) { 0.0f32 } else { x }
     match mode {
@@ -90,6 +91,7 @@ pub fn apply_clip(x: f32, mode: ClipMode) -> (f32, bool) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn downmix_8ch_frame(
     fl: f32,
     fr: f32,
@@ -129,6 +131,7 @@ pub fn downmix_8ch_frame(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sanitize_clamp_f32x4(v: simd<f32, 4>, vzero: simd<f32, 4>, vlo: simd<f32, 4>, vhi: simd<f32, 4>) -> (simd<f32, 4>, u64) {
     // Finite iff (v - v) == 0.0 (NaN - NaN = NaN, Inf - Inf = NaN -> false).
     // Preserves -0.0 and +0.0 identically while zeroing NaN and +/-Inf.
@@ -141,6 +144,7 @@ priv fn sanitize_clamp_f32x4(v: simd<f32, 4>, vzero: simd<f32, 4>, vlo: simd<f32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sanitize_clamp_f32x4_fast(v: simd<f32, 4>, vzero: simd<f32, 4>, vlo: simd<f32, 4>, vhi: simd<f32, 4>) -> (simd<f32, 4>, u32) {
     let vdiff = std.simd.f32x4.sub(v, v)
     let clean = std.simd.f32x4.select(vdiff == vzero, v, vzero)
@@ -151,6 +155,7 @@ priv fn sanitize_clamp_f32x4_fast(v: simd<f32, 4>, vzero: simd<f32, 4>, vlo: sim
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sanitize_clamp_f32x8_fast(v: simd<f32, 8>, vzero: simd<f32, 8>, vlo: simd<f32, 8>, vhi: simd<f32, 8>) -> (simd<f32, 8>, u32) {
     let vdiff = std.simd.f32x8.sub(v, v)
     let clean = std.simd.f32x8.select(vdiff == vzero, v, vzero)
@@ -161,6 +166,7 @@ priv fn sanitize_clamp_f32x8_fast(v: simd<f32, 8>, vzero: simd<f32, 8>, vlo: sim
 
 @inline(never)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn clamp_fixup_f32x8(mut out: [f32], end8: u64) -> u64 {
     let vzero = std.simd.f32x8.splat(0.0f32)
     let vlo = std.simd.f32x8.splat(-1.0f32)
@@ -181,6 +187,7 @@ priv fn clamp_fixup_f32x8(mut out: [f32], end8: u64) -> u64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_load_f32x4_be(chunk: [u8], at: u64) -> simd<f32, 4> {
     let bswap4 = std.simd.u8x16.from_array([
         3u8, 2u8, 1u8, 0u8,
@@ -196,6 +203,7 @@ priv fn simd_load_f32x4_be(chunk: [u8], at: u64) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_zero_f32_slice(mut buf: [f32]) {
     let n = buf.len()
     let vzero8 = std.simd.f32x8.splat(0.0f32)
@@ -488,6 +496,7 @@ pub fn apply_stereo_gain_ramp_f32x4(mut dst: [f32], src: [f32], start_gain: f32,
     let step2 = step * 2.0f32
     let step4 = step * 4.0f32
     let n2 = n_frames * 2u64
+    let end16 = n2 & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n2 & 0xFFFFFFFFFFFFFFF8u64
     let vstep8 = std.simd.f32x8.splat(step4)
     let vg8 = std.simd.f32x8.from_array([
@@ -501,6 +510,15 @@ pub fn apply_stereo_gain_ramp_f32x4(mut dst: [f32], src: [f32], start_gain: f32,
         start_gain + step4,
     ])
     let i: u64 = 0u64
+    while i < end16 {
+        let vs0 = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(vs0, vg8), mut dst, i)
+        vg8 = std.simd.f32x8.add(vg8, vstep8)
+        let vs1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(vs1, vg8), mut dst, i + 8u64)
+        vg8 = std.simd.f32x8.add(vg8, vstep8)
+        i = i + 16u64
+    }
     while i < end8 {
         let vs = std.simd.f32x8.load_slice(src, i)
         std.simd.f32x8.store_slice(std.simd.f32x8.mul(vs, vg8), mut dst, i)
@@ -533,7 +551,80 @@ pub fn apply_stereo_gain_ramp_f32x4(mut dst: [f32], src: [f32], start_gain: f32,
     }
 }
 
-// Downmix an interleaved 8-channel block to stereo with gain, 4 stereo frames per iter.
+// Downmix eight interleaved 8-channel frames to stereo with gain.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn aud_downmix_8ch_8_frames(
+    mut out_stereo: [f32],
+    src_8ch: [f32],
+    f: u64,
+    vg8: simd<f32, 8>,
+    vc8: simd<f32, 8>,
+    vlfe8: simd<f32, 8>,
+    vr8: simd<f32, 8>,
+    vs8: simd<f32, 8>,
+) {
+    let b = f * 8u64
+    let fl = std.simd.f32x8.from_array([
+        src_8ch[b], src_8ch[b + 8u64], src_8ch[b + 16u64], src_8ch[b + 24u64],
+        src_8ch[b + 32u64], src_8ch[b + 40u64], src_8ch[b + 48u64], src_8ch[b + 56u64],
+    ])
+    let fr = std.simd.f32x8.from_array([
+        src_8ch[b + 1u64], src_8ch[b + 9u64], src_8ch[b + 17u64], src_8ch[b + 25u64],
+        src_8ch[b + 33u64], src_8ch[b + 41u64], src_8ch[b + 49u64], src_8ch[b + 57u64],
+    ])
+    let center = std.simd.f32x8.from_array([
+        src_8ch[b + 2u64], src_8ch[b + 10u64], src_8ch[b + 18u64], src_8ch[b + 26u64],
+        src_8ch[b + 34u64], src_8ch[b + 42u64], src_8ch[b + 50u64], src_8ch[b + 58u64],
+    ])
+    let lfe = std.simd.f32x8.from_array([
+        src_8ch[b + 3u64], src_8ch[b + 11u64], src_8ch[b + 19u64], src_8ch[b + 27u64],
+        src_8ch[b + 35u64], src_8ch[b + 43u64], src_8ch[b + 51u64], src_8ch[b + 59u64],
+    ])
+    let rl = std.simd.f32x8.from_array([
+        src_8ch[b + 4u64], src_8ch[b + 12u64], src_8ch[b + 20u64], src_8ch[b + 28u64],
+        src_8ch[b + 36u64], src_8ch[b + 44u64], src_8ch[b + 52u64], src_8ch[b + 60u64],
+    ])
+    let rr = std.simd.f32x8.from_array([
+        src_8ch[b + 5u64], src_8ch[b + 13u64], src_8ch[b + 21u64], src_8ch[b + 29u64],
+        src_8ch[b + 37u64], src_8ch[b + 45u64], src_8ch[b + 53u64], src_8ch[b + 61u64],
+    ])
+    let sl = std.simd.f32x8.from_array([
+        src_8ch[b + 6u64], src_8ch[b + 14u64], src_8ch[b + 22u64], src_8ch[b + 30u64],
+        src_8ch[b + 38u64], src_8ch[b + 46u64], src_8ch[b + 54u64], src_8ch[b + 62u64],
+    ])
+    let sr = std.simd.f32x8.from_array([
+        src_8ch[b + 7u64], src_8ch[b + 15u64], src_8ch[b + 23u64], src_8ch[b + 31u64],
+        src_8ch[b + 39u64], src_8ch[b + 47u64], src_8ch[b + 55u64], src_8ch[b + 63u64],
+    ])
+    let c_mix = std.simd.f32x8.fma(center, vc8, std.simd.f32x8.mul(lfe, vlfe8))
+    let left = std.simd.f32x8.fma(
+        sl,
+        vs8,
+        std.simd.f32x8.fma(rl, vr8, std.simd.f32x8.add(fl, c_mix)),
+    )
+    let right = std.simd.f32x8.fma(
+        sr,
+        vs8,
+        std.simd.f32x8.fma(rr, vr8, std.simd.f32x8.add(fr, c_mix)),
+    )
+    let l = std.simd.f32x8.to_array(std.simd.f32x8.mul(left, vg8))
+    let r = std.simd.f32x8.to_array(std.simd.f32x8.mul(right, vg8))
+    let o = f * 2u64
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([l[0], r[0], l[1], r[1], l[2], r[2], l[3], r[3]]),
+        mut out_stereo,
+        o,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([l[4], r[4], l[5], r[5], l[6], r[6], l[7], r[7]]),
+        mut out_stereo,
+        o + 8u64,
+    )
+}
+
+// Downmix an interleaved 8-channel block to stereo with gain, 16 stereo frames per iter.
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn downmix_8ch_block_f32x4(
@@ -571,65 +662,21 @@ pub fn downmix_8ch_block_f32x4(
     let vlfe8 = std.simd.f32x8.splat(lfe_coeff)
     let vr8 = std.simd.f32x8.splat(r_coeff)
     let vs8 = std.simd.f32x8.splat(s_coeff)
+    let end16 = total & 0xFFFFFFFFFFFFFFF0u64
     let end8 = total & 0xFFFFFFFFFFFFFFF8u64
     let f: u64 = 0u64
+    while f < end16 {
+        aud_downmix_8ch_8_frames(
+            mut out_stereo, src_8ch, f, vg8, vc8, vlfe8, vr8, vs8,
+        )
+        aud_downmix_8ch_8_frames(
+            mut out_stereo, src_8ch, f + 8u64, vg8, vc8, vlfe8, vr8, vs8,
+        )
+        f = f + 16u64
+    }
     while f < end8 {
-        let b = f * 8u64
-        let fl = std.simd.f32x8.from_array([
-            src_8ch[b], src_8ch[b + 8u64], src_8ch[b + 16u64], src_8ch[b + 24u64],
-            src_8ch[b + 32u64], src_8ch[b + 40u64], src_8ch[b + 48u64], src_8ch[b + 56u64],
-        ])
-        let fr = std.simd.f32x8.from_array([
-            src_8ch[b + 1u64], src_8ch[b + 9u64], src_8ch[b + 17u64], src_8ch[b + 25u64],
-            src_8ch[b + 33u64], src_8ch[b + 41u64], src_8ch[b + 49u64], src_8ch[b + 57u64],
-        ])
-        let center = std.simd.f32x8.from_array([
-            src_8ch[b + 2u64], src_8ch[b + 10u64], src_8ch[b + 18u64], src_8ch[b + 26u64],
-            src_8ch[b + 34u64], src_8ch[b + 42u64], src_8ch[b + 50u64], src_8ch[b + 58u64],
-        ])
-        let lfe = std.simd.f32x8.from_array([
-            src_8ch[b + 3u64], src_8ch[b + 11u64], src_8ch[b + 19u64], src_8ch[b + 27u64],
-            src_8ch[b + 35u64], src_8ch[b + 43u64], src_8ch[b + 51u64], src_8ch[b + 59u64],
-        ])
-        let rl = std.simd.f32x8.from_array([
-            src_8ch[b + 4u64], src_8ch[b + 12u64], src_8ch[b + 20u64], src_8ch[b + 28u64],
-            src_8ch[b + 36u64], src_8ch[b + 44u64], src_8ch[b + 52u64], src_8ch[b + 60u64],
-        ])
-        let rr = std.simd.f32x8.from_array([
-            src_8ch[b + 5u64], src_8ch[b + 13u64], src_8ch[b + 21u64], src_8ch[b + 29u64],
-            src_8ch[b + 37u64], src_8ch[b + 45u64], src_8ch[b + 53u64], src_8ch[b + 61u64],
-        ])
-        let sl = std.simd.f32x8.from_array([
-            src_8ch[b + 6u64], src_8ch[b + 14u64], src_8ch[b + 22u64], src_8ch[b + 30u64],
-            src_8ch[b + 38u64], src_8ch[b + 46u64], src_8ch[b + 54u64], src_8ch[b + 62u64],
-        ])
-        let sr = std.simd.f32x8.from_array([
-            src_8ch[b + 7u64], src_8ch[b + 15u64], src_8ch[b + 23u64], src_8ch[b + 31u64],
-            src_8ch[b + 39u64], src_8ch[b + 47u64], src_8ch[b + 55u64], src_8ch[b + 63u64],
-        ])
-        let c_mix = std.simd.f32x8.fma(center, vc8, std.simd.f32x8.mul(lfe, vlfe8))
-        let left = std.simd.f32x8.fma(
-            sl,
-            vs8,
-            std.simd.f32x8.fma(rl, vr8, std.simd.f32x8.add(fl, c_mix)),
-        )
-        let right = std.simd.f32x8.fma(
-            sr,
-            vs8,
-            std.simd.f32x8.fma(rr, vr8, std.simd.f32x8.add(fr, c_mix)),
-        )
-        let l = std.simd.f32x8.to_array(std.simd.f32x8.mul(left, vg8))
-        let r = std.simd.f32x8.to_array(std.simd.f32x8.mul(right, vg8))
-        let o = f * 2u64
-        std.simd.f32x8.store_slice(
-            std.simd.f32x8.from_array([l[0], r[0], l[1], r[1], l[2], r[2], l[3], r[3]]),
-            mut out_stereo,
-            o,
-        )
-        std.simd.f32x8.store_slice(
-            std.simd.f32x8.from_array([l[4], r[4], l[5], r[5], l[6], r[6], l[7], r[7]]),
-            mut out_stereo,
-            o + 8u64,
+        aud_downmix_8ch_8_frames(
+            mut out_stereo, src_8ch, f, vg8, vc8, vlfe8, vr8, vs8,
         )
         f = f + 8u64
     }
@@ -704,6 +751,7 @@ pub fn downmix_8ch_block_f32x4(
 
 @inline(never)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mix_2port_f32x4(mut out: [f32], p0: [f32], g0: f32, p1: [f32], g1: f32) -> u64 {
     let n = out.len()
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
@@ -746,6 +794,7 @@ priv fn mix_2port_f32x4(mut out: [f32], p0: [f32], g0: f32, p1: [f32], g1: f32) 
 
 @inline(never)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mix_4port_f32x4(
     mut out: [f32],
     p0: [f32], g0: f32,
@@ -802,7 +851,9 @@ priv fn mix_4port_f32x4(
     clipped
 }
 
+@inline(never)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mix_6port_f32x4(
     mut out: [f32],
     p0: [f32], g0: f32,
@@ -879,6 +930,7 @@ priv fn mix_6port_f32x4(
 
 @inline(never)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mix_8port_all_f32x4(
     mut out: [f32],
     p0: [f32], g0: f32,
@@ -965,6 +1017,7 @@ priv fn mix_8port_all_f32x4(
 
 @inline(never)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mix_8port_masked_f32x4(
     mut out: [f32],
     p0: [f32], g0: f32, a0: bool,
@@ -1152,6 +1205,7 @@ pub fn mix_8port_block_f32x4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn block_consume_index(read_index: u64, n_block: u64, lag_blocks: u64) -> u64 {
     let nblk = if n_block == 0u64 { 1u64 } else { n_block }
     let lag = lag_blocks % nblk

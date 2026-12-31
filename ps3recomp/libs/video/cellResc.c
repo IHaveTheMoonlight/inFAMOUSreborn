@@ -12,6 +12,46 @@
 #include "ps3emu/guest_call.h"   /* ps3_invoke_guest: handlers are guest OPDs */
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
+
+/* Portable SIMD selection: x86-64 SSE2/SSE4.1/AVX2, ARM64 NEON, or plain C.
+ * Only fixed-width vector types with full fallbacks are used so Windows/MSVC
+ * and POSIX behave identically. */
+#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64))
+#  if defined(_MSC_VER)
+#    include <arm64_neon.h>
+#  else
+#    include <arm_neon.h>
+#  endif
+#  define RESC_HAVE_NEON 1
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#  include <immintrin.h>
+#  if defined(__AVX__) || defined(__AVX2__)
+#    define RESC_HAVE_AVX 1
+#  endif
+#  if defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#    define RESC_HAVE_SSE2 1
+#  endif
+#  if defined(__SSSE3__) || defined(__SSE4_1__) || \
+      defined(__AVX__) || defined(__AVX2__)
+#    define RESC_HAVE_SSSE3 1
+#  endif
+#endif
+
+/* Keep the short scalar tail after an explicit vector loop from being
+ * auto-vectorized into a second, bloated loop body. */
+#if defined(__clang__)
+#  define RESC_NOVECTOR_LOOP _Pragma("clang loop vectorize(disable) unroll(disable)")
+#  define RESC_NOUNROLL      _Pragma("clang loop unroll(disable)")
+#elif defined(__GNUC__) && __GNUC__ >= 14
+#  define RESC_NOVECTOR_LOOP _Pragma("GCC novector")
+#  define RESC_NOUNROLL
+#else
+#  define RESC_NOVECTOR_LOOP
+#  define RESC_NOUNROLL
+#endif
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
@@ -436,8 +476,8 @@ s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
         rc = (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
     } else {
         /* Decoded to host order: the guest struct is big-endian. Read the whole
-         * 16-byte struct as two words instead of four separate address
-         * translations, then write the host struct as two words as well. */
+         * 16-byte struct instead of four separate address translations, then
+         * write the host struct. */
         const u32 ea = (u32)(uintptr_t)src;
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
     __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -453,6 +493,28 @@ s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
         s_src[index].height = (u16)(wh & 0xFFFFu);
         s_src[index].offset = offset;
 #else
+        /* Host struct is format, pitch, width, height, offset (4/4/2/2/4, no
+         * padding), so the guest BE -> host LE decode is a fixed 16-byte byte
+         * permutation: src 3..0, 7..4, 9,8,11,10, 15..12. SSSE3/AVX2 pshufb and
+         * AArch64 NEON tbl do it in one load + shuffle + store; SSE2 falls back
+         * to the word-wise scalar decode below. */
+#  if defined(RESC_HAVE_SSSE3) || defined(RESC_HAVE_NEON)
+        static RESC_ALIGN64 const u8 s_src_decode[16] = {
+            3, 2, 1, 0, 7, 6, 5, 4, 9, 8, 11, 10, 15, 14, 13, 12
+        };
+#    if defined(RESC_HAVE_SSSE3)
+        const __m128i mask = _mm_load_si128(
+            (const __m128i*)(const void*)s_src_decode);
+        const __m128i raw = _mm_loadu_si128(
+            (const __m128i*)(const void*)vm_ptr8(ea));
+        _mm_storeu_si128((__m128i*)(void*)&s_src[index],
+                         _mm_shuffle_epi8(raw, mask));
+#    else
+        const uint8x16_t mask = vld1q_u8(s_src_decode);
+        const uint8x16_t raw = vld1q_u8(vm_ptr8(ea));
+        vst1q_u8((uint8_t*)(void*)&s_src[index], vqtbl1q_u8(raw, mask));
+#    endif
+#  else
         u64 lo_raw, hi_raw;
         memcpy(&lo_raw, vm_ptr8(ea), sizeof(lo_raw));
         memcpy(&hi_raw, vm_ptr8(ea) + 8, sizeof(hi_raw));
@@ -462,13 +524,12 @@ s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
         const u64 lo = (lo_swapped >> 32) | (lo_swapped << 32);
         const u32 wh = ps3_bswap32((u32)hi_raw);
         const u32 offset = ps3_bswap32((u32)(hi_raw >> 32));
-        /* Host struct is format, pitch, width, height, offset (4/4/2/2/4, no
-         * padding): compose two 64-bit words for the 16-byte destination. */
         const u32 wh_host = (wh >> 16) | (wh << 16);
         const u64 hi = (u64)wh_host | ((u64)offset << 32);
         u8* dst = (u8*)&s_src[index];
         memcpy(dst, &lo, sizeof(lo));
         memcpy(dst + 8, &hi, sizeof(hi));
+#  endif
 #endif
         rc = CELL_OK;
     }
@@ -587,6 +648,80 @@ s32 cellRescSetPalInterpolateDropFlexRatio(float ratio)
     return CELL_OK;
 }
 
+/* Linear ramp table[i] = (float)((double)i * inv). The double multiply and
+ * double->float round match the scalar expression bit-for-bit; width is simply
+ * widened to the widest vector the target offers (8 floats on AVX2, 4 on
+ * SSE2/NEON) with a non-vectorized scalar tail for the remainder. Lengths
+ * above the signed 32-bit conversion range stay on the scalar path. */
+static inline void resc_fill_interlace_table(float* table, u32 tableLen,
+                                             double inv)
+{
+    u32 i = 0;
+#if defined(RESC_HAVE_AVX)
+    if (RESC_LIKELY(tableLen <= 0x7FFFFFFFu) && tableLen >= 8u) {
+        const u32 limit = tableLen & ~7u;
+        __m128i idx0 = _mm_setr_epi32(0, 1, 2, 3);
+        __m128i idx1 = _mm_setr_epi32(4, 5, 6, 7);
+        const __m128i step = _mm_set1_epi32(8);
+        const __m256d vinv = _mm256_set1_pd(inv);
+        RESC_NOUNROLL
+        for (; i < limit; i += 8u) {
+            const __m256d d0 = _mm256_cvtepi32_pd(idx0);
+            const __m256d d1 = _mm256_cvtepi32_pd(idx1);
+            const __m128 f0 = _mm256_cvtpd_ps(_mm256_mul_pd(d0, vinv));
+            const __m128 f1 = _mm256_cvtpd_ps(_mm256_mul_pd(d1, vinv));
+            _mm256_storeu_ps(table + i,
+                _mm256_insertf128_ps(_mm256_castps128_ps256(f0), f1, 1));
+            idx0 = _mm_add_epi32(idx0, step);
+            idx1 = _mm_add_epi32(idx1, step);
+        }
+    }
+#elif defined(RESC_HAVE_SSE2)
+    if (RESC_LIKELY(tableLen <= 0x7FFFFFFFu)) {
+        const u32 limit = tableLen & ~3u;
+        static RESC_ALIGN64 const int32_t step4[4] = { 4, 4, 4, 4 };
+        __m128i idx = _mm_setr_epi32(0, 1, 2, 3);
+        const __m128i step = _mm_load_si128(
+            (const __m128i*)(const void*)step4);
+        const __m128d vinv = _mm_set1_pd(inv);
+        RESC_NOUNROLL
+        for (; i < limit; i += 4u) {
+            const __m128d d0 = _mm_cvtepi32_pd(idx);
+            const __m128d d1 = _mm_cvtepi32_pd(_mm_srli_si128(idx, 8));
+            const __m128 f0 = _mm_cvtpd_ps(_mm_mul_pd(d0, vinv));
+            const __m128 f1 = _mm_cvtpd_ps(_mm_mul_pd(d1, vinv));
+            _mm_storeu_ps(table + i,
+                _mm_shuffle_ps(f0, f1, _MM_SHUFFLE(1, 0, 1, 0)));
+            idx = _mm_add_epi32(idx, step);
+        }
+    }
+#elif defined(RESC_HAVE_NEON)
+    if (RESC_LIKELY(tableLen <= 0x7FFFFFFFu) && tableLen >= 4u) {
+        const u32 limit = tableLen & ~3u;
+        static RESC_ALIGN64 const int32_t ramp[4] = { 0, 1, 2, 3 };
+        int32x4_t idx = vld1q_s32(ramp);
+        const int32x4_t step = vdupq_n_s32(4);
+        const float64x2_t vinv = vdupq_n_f64(inv);
+        RESC_NOUNROLL
+        for (; i < limit; i += 4u) {
+            const int64x2_t l0 = vmovl_s32(vget_low_s32(idx));
+            const int64x2_t l1 = vmovl_s32(vget_high_s32(idx));
+            const float64x2_t d0 = vcvtq_f64_s64(l0);
+            const float64x2_t d1 = vcvtq_f64_s64(l1);
+            const float32x2_t f0 = vcvt_f32_f64(vmulq_f64(d0, vinv));
+            const float32x2_t f1 = vcvt_f32_f64(vmulq_f64(d1, vinv));
+            vst1q_f32(table + i, vcombine_f32(f0, f1));
+            idx = vaddq_s32(idx, step);
+        }
+    }
+#endif
+#if defined(RESC_HAVE_AVX) || defined(RESC_HAVE_SSE2) || defined(RESC_HAVE_NEON)
+    RESC_NOVECTOR_LOOP
+#endif
+    for (; i < tableLen; i++)
+        table[i] = (float)((double)i * inv);
+}
+
 s32 cellRescCreateInterlaceTable(void* buf, float ea, u32 tableLen, s32 depth)
 {
     (void)ea;
@@ -598,8 +733,7 @@ s32 cellRescCreateInterlaceTable(void* buf, float ea, u32 tableLen, s32 depth)
         /* Fill with simple linear interpolation weights (double reciprocal matches float div) */
         float* table = (float*)buf;
         const double inv = 1.0 / (double)(tableLen > 1 ? tableLen - 1 : 1);
-        for (u32 i = 0; i < tableLen; i++)
-            table[i] = (float)((double)i * inv);
+        resc_fill_interlace_table(table, tableLen, inv);
     }
 
     if (RESC_UNLIKELY(resc_log_maybe()))

@@ -14,6 +14,27 @@
 #include <string.h>
 #include <stdint.h>
 
+/* Portable SIMD selection for the fixed 268-byte device-info copy: x86-64
+ * SSE2/AVX2, ARM64 NEON, or the portable word-wise fallback below. */
+#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64))
+#  if defined(_MSC_VER)
+#    include <arm64_neon.h>
+#  else
+#    include <arm_neon.h>
+#  endif
+#  define VOUT_HAVE_NEON 1
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#  include <immintrin.h>
+#  if defined(__AVX2__)
+#    define VOUT_HAVE_AVX2 1
+#  endif
+#  if defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#    define VOUT_HAVE_SSE2 1
+#  endif
+#endif
+
 #if defined(_MSC_VER)
 #  define VOUT_LIKELY(x)   (x)
 #  define VOUT_UNLIKELY(x) (x)
@@ -188,6 +209,72 @@ static VOUT_ALIGN64 const CellVideoOutDeviceInfo s_default_device_info = {
         { CELL_VIDEO_OUT_RESOLUTION_1080, CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE, 0, CELL_VIDEO_OUT_ASPECT_16_9, { 0, 0 }, 0 },
     }
 };
+
+/* Fixed 268-byte guest copy of the default device info: nonzero header+mounts
+ * occupy the first 48 bytes; the remaining 220 bytes are zero. One overlapping
+ * vector store at the end covers the 12-byte tail, so no scalar store loop or
+ * tail memcpy is emitted. */
+static inline void vout_store_default_device_info(u8* dst)
+{
+    const u8* src = (const u8*)&s_default_device_info;
+#if defined(VOUT_HAVE_AVX2)
+    _mm256_storeu_si256((__m256i*)(void*)dst,
+                        _mm256_load_si256((const __m256i*)(const void*)src));
+    _mm_storeu_si128((__m128i*)(void*)(dst + 32),
+                     _mm_load_si128((const __m128i*)(const void*)(src + 32)));
+    {
+        const __m256i z = _mm256_setzero_si256();
+        _mm256_storeu_si256((__m256i*)(void*)(dst +  48), z);
+        _mm256_storeu_si256((__m256i*)(void*)(dst +  80), z);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + 112), z);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + 144), z);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + 176), z);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + 208), z);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + 236), z);
+    }
+#elif defined(VOUT_HAVE_SSE2)
+    _mm_storeu_si128((__m128i*)(void*)dst,
+                     _mm_load_si128((const __m128i*)(const void*)src));
+    _mm_storeu_si128((__m128i*)(void*)(dst + 16),
+                     _mm_load_si128((const __m128i*)(const void*)(src + 16)));
+    _mm_storeu_si128((__m128i*)(void*)(dst + 32),
+                     _mm_load_si128((const __m128i*)(const void*)(src + 32)));
+    {
+        const __m128i z = _mm_setzero_si128();
+        for (u32 off = 48; off < 252; off += 16)
+            _mm_storeu_si128((__m128i*)(void*)(dst + off), z);
+        _mm_storeu_si128((__m128i*)(void*)(dst + 252), z);
+    }
+#elif defined(VOUT_HAVE_NEON)
+    vst1q_u8(dst,      vld1q_u8(src));
+    vst1q_u8(dst + 16, vld1q_u8(src + 16));
+    vst1q_u8(dst + 32, vld1q_u8(src + 32));
+    {
+        const uint8x16_t z = vdupq_n_u8(0);
+        for (u32 off = 48; off < 252; off += 16)
+            vst1q_u8(dst + off, z);
+        vst1q_u8(dst + 252, z);
+    }
+#else
+    u64 lo, hi;
+#define VOUT_COPY16(off) \
+    memcpy(&lo, src + (off) + 0, sizeof(lo)); \
+    memcpy(&hi, src + (off) + 8, sizeof(hi)); \
+    memcpy(dst + (off) + 0, &lo, sizeof(lo)); \
+    memcpy(dst + (off) + 8, &hi, sizeof(hi))
+    VOUT_COPY16(0);   VOUT_COPY16(16);  VOUT_COPY16(32);  VOUT_COPY16(48);
+    VOUT_COPY16(64);  VOUT_COPY16(80);  VOUT_COPY16(96);  VOUT_COPY16(112);
+    VOUT_COPY16(128); VOUT_COPY16(144); VOUT_COPY16(160); VOUT_COPY16(176);
+    VOUT_COPY16(192); VOUT_COPY16(208); VOUT_COPY16(224); VOUT_COPY16(240);
+#undef VOUT_COPY16
+    u64 tail8;
+    memcpy(&tail8, src + 256, sizeof(tail8));
+    memcpy(dst + 256, &tail8, sizeof(tail8));
+    u32 tail4;
+    memcpy(&tail4, src + 264, sizeof(tail4));
+    memcpy(dst + 264, &tail4, sizeof(tail4));
+#endif
+}
 
 static inline u32 get_resolution_packed(u32 resId)
 {
@@ -406,45 +493,11 @@ s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
     } else if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY)) {
         result = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
     } else {
-        /* Copy the fixed 268-byte guest device info in 16-byte chunks plus 8+4
-         * tails so both GCC and Clang inline the copy and keep the hot path a
-         * leaf (Clang otherwise emits a PLT memcpy call and a callee-saved
-         * spill). Four chunks per loop cut GCC's loop branch overhead while
-         * Clang still fully unrolls. */
+        /* Copy the fixed 268-byte guest device info with the target's widest
+         * portable vector path so the hot path stays a leaf; the SIMD helper
+         * falls back to unrolled word copies on other targets. */
         u8* dst = vm_base + (uint32_t)(uintptr_t)info;
-        const u8* src = (const u8*)&s_default_device_info;
-        /* Fully unrolled 16-byte guest stores: no loop counter/branch in the
-         * hot path, and GCC/Clang still widen to 32-byte AVX2 stores when the
-         * translation unit targets AVX2. */
-        u64 lo, hi;
-#define VOUT_COPY16(off) \
-        memcpy(&lo, src + (off) + 0, sizeof(lo)); \
-        memcpy(&hi, src + (off) + 8, sizeof(hi)); \
-        memcpy(dst + (off) + 0, &lo, sizeof(lo)); \
-        memcpy(dst + (off) + 8, &hi, sizeof(hi))
-        VOUT_COPY16(0);
-        VOUT_COPY16(16);
-        VOUT_COPY16(32);
-        VOUT_COPY16(48);
-        VOUT_COPY16(64);
-        VOUT_COPY16(80);
-        VOUT_COPY16(96);
-        VOUT_COPY16(112);
-        VOUT_COPY16(128);
-        VOUT_COPY16(144);
-        VOUT_COPY16(160);
-        VOUT_COPY16(176);
-        VOUT_COPY16(192);
-        VOUT_COPY16(208);
-        VOUT_COPY16(224);
-        VOUT_COPY16(240);
-#undef VOUT_COPY16
-        u64 tail8;
-        memcpy(&tail8, src + 256, sizeof(tail8));
-        memcpy(dst + 256, &tail8, sizeof(tail8));
-        u32 tail4;
-        memcpy(&tail4, src + 264, sizeof(tail4));
-        memcpy(dst + 264, &tail4, sizeof(tail4));
+        vout_store_default_device_info(dst);
         result = CELL_OK;
     }
 

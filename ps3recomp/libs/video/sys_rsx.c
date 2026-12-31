@@ -123,8 +123,12 @@
 #define RSX_DEVICE_EA       (VM_HLE_INJECT_BASE + 0x30000u)   /* dev_id 8 page */
 #define RSX_DRIVER_INFO_EA  (VM_HLE_INJECT_BASE + 0x31000u)   /* RsxDriverInfo  */
 #define RSX_REPORTS_EA      (VM_HLE_INJECT_BASE + 0x38000u)   /* report/label   */
+#define RSX_DEVICE_SZ       0x1000u
 #define RSX_DRIVER_INFO_SZ  0x7000u
 #define RSX_REPORTS_SZ      0x8000u
+/* device + driver_info + reports are contiguous in the inject window, so
+ * bring-up can zero the whole 64 KiB span with one memset instead of three. */
+#define RSX_BRINGUP_ZERO_SZ (RSX_DEVICE_SZ + RSX_DRIVER_INFO_SZ + RSX_REPORTS_SZ)
 
 #define RSX_CONTEXT_ID      0x55555555u
 #define RSX_MEM_HANDLE      0x5A5A0001u
@@ -375,13 +379,8 @@ static SYS_RSX_NOINLINE void rsx_driver_info_init(u32 local_size)
 {
     if (s_di_ready) return;
     s_di_ready = 1;
-    rsx_zero_region(RSX_DRIVER_INFO_EA, RSX_DRIVER_INFO_SZ);
-    rsx_zero_region(RSX_REPORTS_EA, RSX_REPORTS_SZ);
-
+    rsx_zero_region(RSX_DEVICE_EA, RSX_BRINGUP_ZERO_SZ);
     rsx_driver_info_header(local_size);
-
-    rsx_zero_region(RSX_DEVICE_EA, 0x1000u);
-
     rsx_isr_queue_bringup();
 }
 

@@ -28,7 +28,7 @@
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
-#define SPU_WL_ALIGN64 __declspec(align(64))
+#define SPU_WL_ALIGN __declspec(align(128))
 static inline uint64_t spu_wl_bswap64(uint64_t x) { return _byteswap_uint64(x); }
 static inline int spu_wl_clz64(uint64_t x) {
     unsigned long idx;
@@ -59,7 +59,7 @@ static inline void spu_wl_spin_lock(volatile LONG* lk) {
 }
 static inline void spu_wl_spin_unlock(volatile LONG* lk) { _ReadWriteBarrier(); *lk = 0; }
 #else
-#define SPU_WL_ALIGN64 __attribute__((aligned(64)))
+#define SPU_WL_ALIGN __attribute__((aligned(128)))
 static inline uint64_t spu_wl_bswap64(uint64_t x) { return __builtin_bswap64(x); }
 static inline int spu_wl_clz64(uint64_t x) { return x ? __builtin_clzll(x) : 64; }
 static inline int spu_wl_ctz64(uint64_t x) { return __builtin_ctzll(x); }
@@ -88,17 +88,18 @@ static inline void spu_wl_spin_unlock(volatile LONG* lk) { __atomic_store_n(lk, 
 
 /* Cache-line separation for contended sync words and lock-free fast-path
  * flags.  Aligning a struct MEMBER raises the containing struct's alignment
- * and rounds its size up to 64, so each object below owns a whole cache line.
- * (Aligning a bare variable only aligns its start: the next field would still
- * share the line, putting the lock and the data it protects on one line.) */
-typedef struct { SPU_WL_ALIGN64 volatile LONG v; } spu_wl_cl_lock;
-typedef struct { SPU_WL_ALIGN64 int v; } spu_wl_cl_int;
-typedef struct { SPU_WL_ALIGN64 volatile unsigned long hits; volatile unsigned long sets; } spu_wl_cl_latch_stats;
+ * and rounds its size up to 128, so each object below owns a whole cache line
+ * on both 64B x86-64 and 128B ARM64/Apple hosts.  (Aligning a bare variable
+ * only aligns its start: the next field would still share the line, putting
+ * the lock and the data it protects on one line.) */
+typedef struct { SPU_WL_ALIGN volatile LONG v; } spu_wl_cl_lock;
+typedef struct { SPU_WL_ALIGN int v; } spu_wl_cl_int;
+typedef struct { SPU_WL_ALIGN volatile unsigned long hits; volatile unsigned long sets; } spu_wl_cl_latch_stats;
 #ifdef _WIN32
-typedef struct { SPU_WL_ALIGN64 SRWLOCK v; } spu_wl_cl_mutex;
+typedef struct { SPU_WL_ALIGN SRWLOCK v; } spu_wl_cl_mutex;
 #define SPU_WL_CL_MUTEX_INIT { SRWLOCK_INIT }
 #else
-typedef struct { SPU_WL_ALIGN64 pthread_mutex_t v; } spu_wl_cl_mutex;
+typedef struct { SPU_WL_ALIGN pthread_mutex_t v; } spu_wl_cl_mutex;
 #define SPU_WL_CL_MUTEX_INIT { PTHREAD_MUTEX_INITIALIZER }
 #endif
 static SPU_WL_NOINLINE void spu_dump_miss_image(const char* tag, uint64_t fp,
@@ -135,7 +136,7 @@ enum {
     SPU_WL_CFG_DUMP_MISS    = 1u << 20,  /* SPU_DUMP_MISS non-empty */
     SPU_WL_CFG_NO_TASKSET   = 1u << 21,  /* LBP_NO_TASKSET set */
 };
-static SPU_WL_ALIGN64 int s_wl_cfg;
+static SPU_WL_ALIGN int s_wl_cfg;
 static spu_wl_cl_lock s_wl_cfg_lk;
 static int         s_wl_task_delay_s;    /* LBP_TASK_DELAY */
 static int         s_wl_ws_drain_s;      /* LBP_WS_DRAIN */
@@ -531,9 +532,9 @@ typedef struct {
  * and the handler table is populated when the DSP dispatch reads it. Opt-in;
  * default keeps per-dispatch fresh LS. */
 typedef struct {
-    SPU_WL_ALIGN64 uint32_t taskset_ea;   /* 0 = free slot; align64 => one slot
-                                           * per cache line (per-task locks and
-                                           * LS flags must not false-share) */
+    SPU_WL_ALIGN uint32_t taskset_ea;   /* 0 = free slot; align128 => one slot
+                                           * per 128B cache line (per-task locks
+                                           * and LS flags must not false-share) */
     uint32_t taskid;       /* slot key is (taskset, task): on real SPURS each
                             * task has a PRIVATE LS context (the kernel saves/
                             * restores per task); one shared slot per TASKSET
@@ -1163,6 +1164,18 @@ static SPU_WL_NOINLINE void spu_job_miss_slow(uint64_t fp, uint32_t image_size,
         spu_dump_miss_image("[spurs-job] dumped ->", fp, image, image_size);
 }
 
+static SPU_WL_NOINLINE int spu_job_dispatch_verbose(spu_lifted_entry_fn fn, int image_id,
+                                                    uint32_t job_ea, uint32_t job_desc_size,
+                                                    uint64_t fp)
+{
+    fprintf(stderr, "[spurs-job] dispatch HIT fp=0x%016llX image=%d job=0x%08X\n",
+            (unsigned long long)fp, image_id, job_ea);
+    fflush(stderr);
+    const int rc = spu_run_spurs_job(fn, image_id, job_ea, job_desc_size);
+    fprintf(stderr, "[spurs-job] job 0x%08X RETURNED rc=%d\n", job_ea, rc);
+    fflush(stderr);
+    return 1;
+}
 int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                               uint32_t job_ea, uint32_t job_desc_size)
 {
@@ -1178,17 +1191,9 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
      * lock, and it starved the guest threads competing for that lock badly
      * enough to change what the title does (see ps3_log.h). Milestones stay;
      * the per-job pair is verbose-only. */
-    int verbose = ps3_log_verbose();
-    if (verbose) {
-        fprintf(stderr, "[spurs-job] dispatch HIT fp=0x%016llX image=%d job=0x%08X\n",
-                (unsigned long long)fp, image_id, job_ea);
-        fflush(stderr);
-    }
-    int rc = spu_run_spurs_job(fn, image_id, job_ea, job_desc_size);
-    if (verbose) {
-        fprintf(stderr, "[spurs-job] job 0x%08X RETURNED rc=%d\n", job_ea, rc);
-        fflush(stderr);
-    }
+    if (__builtin_expect(ps3_log_verbose(), 0))
+        return spu_job_dispatch_verbose(fn, image_id, job_ea, job_desc_size, fp);
+    (void)spu_run_spurs_job(fn, image_id, job_ea, job_desc_size);
     return 1;
 }
 
@@ -1247,11 +1252,11 @@ static __thread uint32_t s_parked_hint1;
  * Keep a one-shot object latch, analogous to s_wake_latch below but usable by
  * producers which know the LFQueue wait slot rather than its taskset. */
 #define SPU_OBJ_WAKE_MAX 16
-static SPU_WL_ALIGN64 uint32_t s_obj_wake[SPU_OBJ_WAKE_MAX];
-static SPU_WL_ALIGN64 uint32_t s_obj_wake_count[SPU_OBJ_WAKE_MAX];
+static SPU_WL_ALIGN uint32_t s_obj_wake[SPU_OBJ_WAKE_MAX];
+static SPU_WL_ALIGN uint32_t s_obj_wake_count[SPU_OBJ_WAKE_MAX];
 static uint32_t s_obj_wake_mask = 0;           /* occupied bits in s_obj_wake[0..15] */
-static SPU_WL_ALIGN64 volatile unsigned long s_sig_sent[128];
-static SPU_WL_ALIGN64 volatile unsigned long s_sig_consumed[128];
+static SPU_WL_ALIGN volatile unsigned long s_sig_sent[128];
+static SPU_WL_ALIGN volatile unsigned long s_sig_consumed[128];
 static spu_wl_cl_latch_stats s_obj_latch;
 
 static inline int spu_workload_fast_runtime(void)
@@ -1364,7 +1369,7 @@ void spu_taskset_parked_del(uint32_t taskset_ea, uint32_t taskId)
  * Lock-free CAS post/take (each slot on its own cache line) keeps the PPU/SPU
  * EventFlag Set path off the spinlock and avoids contending different objects
  * (the old packed arrays put all 16 entries on one line). */
-typedef struct { SPU_WL_ALIGN64 volatile uint64_t w; } spu_efbits_slot;
+typedef struct { SPU_WL_ALIGN volatile uint64_t w; } spu_efbits_slot;
 static spu_efbits_slot s_efbits[SPU_EFBITS_MAX];
 static spu_wl_cl_int s_efbits_n;        /* lock-free fast-path gate */
 /* Per-thread last-hit slot hint: a task/flag repeatedly posts to or takes
@@ -1491,7 +1496,7 @@ uint16_t spu_ef_bits_take(uint32_t obj)
  * two Sets before a park must not buy two passes through the wait. */
 #define SPU_WAKE_LATCH_MAX 16
 static spu_wl_cl_lock s_wake_lk;
-static SPU_WL_ALIGN64 uint32_t s_wake_latch[SPU_WAKE_LATCH_MAX];   /* taskset EA, 0 = free */
+static SPU_WL_ALIGN uint32_t s_wake_latch[SPU_WAKE_LATCH_MAX];   /* taskset EA, 0 = free */
 static uint32_t s_wake_latch_mask = 0;  /* occupied bits in s_wake_latch */
 static spu_wl_cl_int s_wake_latch_n;    /* lock-free fast-path gate */
 #define WAKE_LOCK()   spu_wl_spin_lock(&s_wake_lk.v)
@@ -1696,7 +1701,7 @@ static inline unsigned spu_sig_shadow_home(uint32_t ts, uint32_t task)
     x ^= x >> 15;
     return x & (SPU_SIG_SHADOW_HASH - 1u);
 }
-static int spu_sig_shadow_slot(uint32_t ts, uint32_t task, int create)
+static SPU_WL_NOINLINE int spu_sig_shadow_slot(uint32_t ts, uint32_t task, int create)
 {
     /* Open-addressed lookup (no entries are ever removed): O(1) probes
      * instead of a linear scan of every shadowed task on each signal/wait. */
@@ -1799,7 +1804,7 @@ static void tstat_flush(long long now)                     /* under the lock */
     }
     s_tstat_win = now;
 }
-static void tstat_signal(uint32_t ts, uint32_t task)
+static SPU_WL_NOINLINE void tstat_signal(uint32_t ts, uint32_t task)
 {
     long long now = tstat_us();
     tstat_lock();

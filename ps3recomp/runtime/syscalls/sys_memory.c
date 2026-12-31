@@ -159,6 +159,13 @@ static MEM_ALIGN128 mem_alloc_cursor s_alloc_cursor = { 0, 0, -1 };
  * bump_lock and readers take one aligned relaxed load. */
 static MEM_ALIGN128 uint64_t s_mru_snap = 0;
 
+static inline void mem_mru_publish_packed(uint32_t addr, uint32_t size,
+                                          uint64_t one_mb_bit)
+{
+    uint64_t packed = (uint64_t)addr | ((uint64_t)size << 32) | one_mb_bit;
+    MEM_STORE_RLX_U64(&s_mru_snap, packed);
+}
+
 static inline void mem_mru_publish(uint32_t addr, uint32_t size, uint32_t page_size)
 {
     uint64_t packed = 0;
@@ -207,7 +214,7 @@ static MEM_NOINLINE void mem_page_map_set_locked(uint32_t addr, uint32_t size, u
         MEM_STORE_RLX_U8(&s_page_map[idx + i], kind);
 }
 
-static void mem_page_map_clear_locked(uint32_t addr, uint32_t size)
+static MEM_NOINLINE void mem_page_map_clear_locked(uint32_t addr, uint32_t size)
 {
     if (size == 0 || (addr & 0xFFFFu) != 0 || (size & 0xFFFFu) != 0 ||
         addr < SYS_MEM_ALLOC_BASE || addr >= SYS_MEM_ALLOC_END)
@@ -283,7 +290,7 @@ typedef struct mem_hash_match {
     uint32_t pos;
 } mem_hash_match;
 
-static mem_hash_match mem_hash_find_match(uint32_t addr)
+static MEM_NOINLINE mem_hash_match mem_hash_find_match(uint32_t addr)
 {
     uint32_t h = mem_hash_addr(addr);
     for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
@@ -307,7 +314,7 @@ static inline int mem_hash_find(uint32_t addr)
 /* Backward-shift erase keeps every probe chain contiguous, so repeated
  * allocate/free churn never turns the table into tombstones that make missing
  * probes walk all 2048 entries. */
-static void mem_hash_erase_pos(uint32_t pos)
+static MEM_NOINLINE void mem_hash_erase_pos(uint32_t pos)
 {
     uint32_t hole = pos;
     uint32_t cur = (hole + 1u) & MEM_HASH_MASK;
@@ -488,7 +495,12 @@ int64_t sys_memory_allocate(ppu_context* ctx)
     a->container_id = 0;
     a->page_size    = alignment;  /* 0x100000 (1M) or 0x10000 (64K) */
     mem_hash_insert(alloc_addr, slot);
-    mem_set_mru_locked(slot);
+    /* Fresh bump allocations always satisfy the snapshot's eligibility
+     * (even 64 KB-aligned base, non-zero size, valid page size), so publish
+     * without re-reading and re-validating the record. */
+    s_alloc_cursor.last_slot = slot;
+    mem_mru_publish_packed(alloc_addr, size,
+                           (alignment == 0x100000u) ? 1ull : 0ull);
     mem_page_map_set_locked(alloc_addr, size, alignment);
 
     bump_unlock();

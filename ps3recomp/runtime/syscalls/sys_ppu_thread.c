@@ -898,6 +898,19 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
     return CELL_OK;
 }
 
+#ifndef _WIN32
+/* Cold join wait: kept out of sys_ppu_thread_join so the join-after-exit fast
+ * path carries no finish_mutex/finish_cond loop, register pressure or spill
+ * slots. Called with the table lock already released. */
+static THR_NOINLINE void thr_join_wait_finish(ppu_thread_info* t)
+{
+    pthread_mutex_lock(&t->finish_mutex);
+    while (!THR_LOAD_ACQ32(&t->finished))
+        pthread_cond_wait(&t->finish_cond, &t->finish_mutex);
+    pthread_mutex_unlock(&t->finish_mutex);
+}
+#endif
+
 /* ---------------------------------------------------------------------------
  * sys_ppu_thread_join
  *
@@ -927,30 +940,21 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
      * If it is still running, record a waiter bit under this lock so
      * thread_finish_locked knows to signal (otherwise it only publishes
      * `finished`), and finish cannot race the waiter check. */
-    const int already_finished = (t->state == PPU_THREAD_STATE_FINISHED);
-    int need_wait = 0;
 #ifdef _WIN32
-    if (!already_finished) {
-        need_wait = 1;
+    if (t->state != PPU_THREAD_STATE_FINISHED) {
         s_join_waiters |= 1ull << thread_index(t);
         table_unlock();
         WaitForSingleObject(t->finish_event, INFINITE);
         table_lock();
     }
 #else
-    if (THR_LIKELY(!already_finished)) {
-        if (!THR_LOAD_ACQ32(&t->finished)) {
-            need_wait = 1;
-            s_join_waiters |= 1ull << thread_index(t);
-        }
-    }
-    table_unlock();
-    if (need_wait) {
-        pthread_mutex_lock(&t->finish_mutex);
-        while (!THR_LOAD_ACQ32(&t->finished)) {
-            pthread_cond_wait(&t->finish_cond, &t->finish_mutex);
-        }
-        pthread_mutex_unlock(&t->finish_mutex);
+    if (THR_LIKELY(t->state != PPU_THREAD_STATE_FINISHED) &&
+        !THR_LOAD_ACQ32(&t->finished)) {
+        s_join_waiters |= 1ull << thread_index(t);
+        table_unlock();
+        thr_join_wait_finish(t);
+    } else {
+        table_unlock();
     }
 #endif
 
@@ -968,8 +972,9 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
     /* Clean up */
 #ifdef _WIN32
     /* Either the already-finished path kept the initial table lock or the
-     * waiting path reacquired it above. */
-    if (need_wait) s_join_waiters &= ~(1ull << thread_index(t));
+     * waiting path reacquired it above. Clearing an unset waiter bit is a
+     * harmless no-op, so no wait-state flag needs to survive the calls. */
+    s_join_waiters &= ~(1ull << thread_index(t));
     CloseHandle(t->host_thread);
     CloseHandle(t->finish_event);
     t->host_thread = NULL;
@@ -993,7 +998,9 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
      * FINISHED rather than FREE until the line below. */
     pthread_join(t->host_thread, NULL);
     table_lock();
-    if (need_wait) s_join_waiters &= ~(1ull << thread_index(t));
+    /* Clearing an unset waiter bit is a harmless no-op; finish cannot publish
+     * another state for this slot while it remains FINISHED. */
+    s_join_waiters &= ~(1ull << thread_index(t));
     pthread_mutex_destroy(&t->finish_mutex);
     pthread_cond_destroy(&t->finish_cond);
 #endif
@@ -1723,7 +1730,7 @@ extern const char* g_hle_inflight[64];       /* ppu_hle.cpp */
 const char* ps3_hle_ctx_name(uint32_t nid);  /* ppu_hle.cpp (v98b) */
 extern uint32_t vm_read32(uint64_t);
 
-static inline uint64_t fz_now_ms(void)
+static THR_NOINLINE uint64_t fz_now_ms(void)
 {
 #ifdef _WIN32
     /* v103B: QPC instead of GetTickCount64 (15.6 ms ticks made every 16 ms timed wait read as 31-32 ms in
@@ -2084,6 +2091,17 @@ static THR_NOINLINE void fz_exit_read_account(ps3_fz_rec* r, uint64_t d)
     if ((long long)d > s_io_mx) s_io_mx = (long long)d;
 }
 
+/* All rarely-taken exit instrumentation in one outlined helper: keeps the
+ * FIOS/FREEZE-SLOW/FREEZE-IO clock calls and accounting out of ps3_fz_exit so
+ * the common restore path carries no cold-path spill slots. */
+static THR_NOINLINE void fz_exit_cold(ps3_fz_rec* r, int tid, uint64_t d)
+{
+    if (THR_LOAD_RLX32(&s_tr_on) > 0) fz_tr_add(tid, r, fz_now_us());
+    if (d >= 30) fz_exit_slow_report(r, tid, d);
+    if (r->kind == 2 && r->num == 0x4D5FF8E2u)
+        fz_exit_read_account(r, d);
+}
+
 void ps3_fz_exit(ppu_context* ctx, const void* vsave)
 {
     const ps3_fz_rec* save = (const ps3_fz_rec*)vsave;
@@ -2094,10 +2112,9 @@ void ps3_fz_exit(ppu_context* ctx, const void* vsave)
     const uint64_t tid = ctx->thread_id;
     ps3_fz_rec* r = &s_fz[tid].rec;
     const uint64_t d = now - r->t0;
-    if (THR_UNLIKELY(THR_LOAD_RLX32(&s_tr_on) > 0)) fz_tr_add((int)tid, r, fz_now_us());
-    if (THR_UNLIKELY(d >= 30)) fz_exit_slow_report(r, (int)tid, d);
-    if (THR_UNLIKELY(r->kind == 2 && r->num == 0x4D5FF8E2u))
-        fz_exit_read_account(r, d);
+    if (THR_UNLIKELY(THR_LOAD_RLX32(&s_tr_on) > 0) || THR_UNLIKELY(d >= 30) ||
+        THR_UNLIKELY(r->kind == 2 && r->num == 0x4D5FF8E2u))
+        fz_exit_cold(r, (int)tid, d);
     /* Restore the caller's saved record directly instead of copying it into a
      * 48-byte stack temporary; seq advances so "long block" reports stay once
      * per call. */

@@ -96,6 +96,12 @@ static VM_ALIGN128 vm_state s_vm_state = { SYS_VM_REGION_BASE, 0, 0 };
 #define SYS_VM_BUCKETS ((SYS_VM_REGION_END - SYS_VM_REGION_BASE) / SYS_VM_VSIZE_ALIGN)
 static VM_ALIGN128 uint8_t s_vm_lookup[SYS_VM_BUCKETS];
 
+/* An offset into the VM window is valid iff it is an exact multiple of the
+ * 32 MB mapping granularity below SYS_VM_REGION_END, i.e. its set bits are a
+ * subset of the bucket index field. One mask test rejects both misalignment
+ * and out-of-window addresses instead of two dependent branches. */
+#define SYS_VM_OFFSET_VALID_MASK (~((uint32_t)((SYS_VM_BUCKETS - 1u) * SYS_VM_VSIZE_ALIGN)))
+
 #ifdef _WIN32
 static VM_ALIGN128 SRWLOCK s_vm_lock = SRWLOCK_INIT;
 static void vm_lock(void)   { AcquireSRWLockExclusive(&s_vm_lock); }
@@ -146,16 +152,14 @@ static inline int find_map_slot_locked(uint32_t addr, uint32_t* out_bucket)
 {
     *out_bucket = UINT32_MAX;
     uint32_t off = addr - SYS_VM_REGION_BASE;
-    if (VM_LIKELY((off & (SYS_VM_VSIZE_ALIGN - 1u)) == 0)) {
+    if (VM_LIKELY((off & SYS_VM_OFFSET_VALID_MASK) == 0)) {
         uint32_t b = off / SYS_VM_VSIZE_ALIGN;
-        if (VM_LIKELY(b < SYS_VM_BUCKETS)) {
-            uint8_t v = s_vm_lookup[b];
-            if (VM_LIKELY(v != 0)) {
-                int slot = (int)v - 1;
-                if (VM_LIKELY(vm_map_matches_locked(slot, addr))) {
-                    *out_bucket = b;
-                    return slot;
-                }
+        uint8_t v = s_vm_lookup[b];
+        if (VM_LIKELY(v != 0)) {
+            int slot = (int)v - 1;
+            if (VM_LIKELY(vm_map_matches_locked(slot, addr))) {
+                *out_bucket = b;
+                return slot;
             }
         }
     }

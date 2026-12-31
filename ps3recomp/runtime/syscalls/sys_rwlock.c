@@ -379,7 +379,12 @@ int64_t sys_rwlock_create(ppu_context* ctx)
     RWL_STORE_RLX64(&s->writer_tid, 0);
     s->writer_waiters = 0;
     s->reader_waiters = 0;
-    for (unsigned k = 0; k < RWL_STRIPES; k++) RWL_STORE_RLX32(&s->stripes[k].count, 0);
+    /* Fixed 4 stripes: unroll so GCC emits four direct stores instead of a
+     * counted loop with a stride-128 induction variable on every create. */
+    RWL_STORE_RLX32(&s->stripes[0].count, 0);
+    RWL_STORE_RLX32(&s->stripes[1].count, 0);
+    RWL_STORE_RLX32(&s->stripes[2].count, 0);
+    RWL_STORE_RLX32(&s->stripes[3].count, 0);
     RWL_STORE_REL32(&s->active, 1);
     RWL_STORE_REL64(&r->writer_tid, 0);
     RWL_STORE_REL32(&r->active, 1);

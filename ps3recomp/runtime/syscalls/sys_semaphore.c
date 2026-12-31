@@ -362,6 +362,18 @@ void lbp_unstick_once(void)
  * r5 = initial value
  * r6 = max value
  * -----------------------------------------------------------------------*/
+/* Keep the birth diagnostic (first 48 creates) out of the create syscall so
+ * its format strings and atomic counter stay in the cold section. */
+static SEM_COLD_NOINLINE void sem_diag_create(uint32_t sem_id, const char* name,
+                                              int32_t initial, int32_t max_val,
+                                              uint32_t id_out_addr, ppu_context* ctx)
+{
+    static int _n = 0;
+    if (SEM_LOAD_RLX32(&_n) < 48 && SEM_FADD_RLX32(&_n, 1) < 48)
+        fprintf(stderr, "[sem] create id=%u name='%.8s' init=%d max=%d id_out=0x%08X lr=0x%08X\n",
+                sem_id, name, initial, max_val, id_out_addr, (uint32_t)ctx->lr);
+}
+
 /* Diagnostic for an operation on a semaphore id that was never created. The id
  * itself says nothing; what matters is where the guest READ it from, so dump the
  * caller and every register that looks like a guest pointer. Deduped by (id, lr)
@@ -464,10 +476,7 @@ int64_t sys_semaphore_create(ppu_context* ctx)
     /* Identify every semaphore at birth: name + creator's guest LR. The
      * LBP movie stall was a 2369-waits/0-posts semaphore whose OWNER took
      * grep archaeology to guess -- the name would have said it instantly. */
-    { static int _n = 0;
-      if (SEM_LOAD_RLX32(&_n) < 48 && SEM_FADD_RLX32(&_n, 1) < 48)
-          fprintf(stderr, "[sem] create id=%u name='%.8s' init=%d max=%d id_out=0x%08X lr=0x%08X\n",
-                  sem_id, name, initial, max_val, id_out_addr, (uint32_t)ctx->lr); }
+    sem_diag_create(sem_id, name, initial, max_val, id_out_addr, ctx);
 
     return CELL_OK;
 }

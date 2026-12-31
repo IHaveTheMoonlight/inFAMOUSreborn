@@ -430,7 +430,7 @@ static inline void write_be32(uint32_t addr, uint32_t val)
     memcpy(vm_to_host(addr), &val, sizeof(val));
 }
 
-static inline void write_be64(uint32_t addr, uint64_t val)
+static inline void write_be64_base(uint8_t* base, uint32_t addr, uint64_t val)
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
 #if defined(__GNUC__) || defined(__clang__)
@@ -446,7 +446,12 @@ static inline void write_be64(uint32_t addr, uint64_t val)
           ((val << 56) & 0xFF00000000000000ULL);
 #endif
 #endif
-    memcpy(vm_to_host(addr), &val, sizeof(val));
+    memcpy(base + addr, &val, sizeof(val));
+}
+
+static inline void write_be64(uint32_t addr, uint64_t val)
+{
+    write_be64_base(vm_base, addr, val);
 }
 
 /* ---------------------------------------------------------------------------
@@ -894,8 +899,11 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
          * and duplicates the magic-multiply division into each write branch. */
         __asm__ __volatile__("" : "+r"(sec), "+r"(nsec));
 #endif
-        if (sec_addr != 0) write_be64(sec_addr, sec);
-        if (nsec_addr != 0) write_be64(nsec_addr, nsec);
+        /* Guest memory cannot alias vm_base itself, so cache the base once
+         * across both stores instead of reloading the global per write. */
+        uint8_t* const base = vm_base;
+        if (sec_addr != 0) write_be64_base(base, sec_addr, sec);
+        if (nsec_addr != 0) write_be64_base(base, nsec_addr, nsec);
         return CELL_OK;
     }
     if (m == 0)
@@ -996,6 +1004,53 @@ static inline void timer_send_event(timer_fast_slot* fs)
     (void)sys_event_queue_push_by_id((uint32_t)qid, src, d1, 0, 0);
 }
 
+/* Timer thread spawn/join kept out of the control syscalls so start/stop's
+ * validation arms stay leaf tail-jumps instead of carrying call frames. */
+static TMR_NOINLINE TMR_NOIPA int64_t timer_start_thread(sys_timer_info* t,
+                                                         timer_fast_slot* fs,
+                                                         uint64_t period)
+{
+    __atomic_store_n(&fs->period_usec, period, __ATOMIC_RELAXED);
+    t->period_usec = period;
+    __atomic_store_n(&fs->running, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->running, 1, __ATOMIC_RELEASE);
+
+#ifdef _WIN32
+    t->stop_event    = CreateEventA(NULL, TRUE, FALSE, NULL);
+    t->thread_handle = CreateThread(NULL, 0, timer_thread_proc, t, 0, NULL);
+#else
+    fs->stop_flag = 0;
+    t->stop_flag = 0;
+    pthread_create(&t->thread, NULL, timer_thread_proc, t);
+#endif
+    return timer_cold_rc(CELL_OK);
+}
+
+static TMR_NOINLINE TMR_NOIPA int64_t timer_stop_thread(sys_timer_info* t,
+                                                        timer_fast_slot* fs)
+{
+#ifdef _WIN32
+    if (t->stop_event) SetEvent(t->stop_event);
+    if (t->thread_handle) {
+        WaitForSingleObject(t->thread_handle, 3000);
+        CloseHandle(t->thread_handle);
+        t->thread_handle = NULL;
+    }
+    if (t->stop_event) {
+        CloseHandle(t->stop_event);
+        t->stop_event = NULL;
+    }
+#else
+    pthread_mutex_lock(&t->mtx);
+    fs->stop_flag = 1;
+    t->stop_flag = 1;
+    pthread_cond_signal(&t->cv);
+    pthread_mutex_unlock(&t->mtx);
+    pthread_join(t->thread, NULL);
+#endif
+    return timer_cold_rc(CELL_OK);
+}
+
 /* ---------------------------------------------------------------------------
  * sys_timer_create
  *
@@ -1092,25 +1147,7 @@ int64_t sys_timer_destroy(ppu_context* ctx)
     if (__atomic_load_n(&fs->running, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&fs->running, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&t->running, 0, __ATOMIC_RELEASE);
-#ifdef _WIN32
-        if (t->stop_event) SetEvent(t->stop_event);
-        if (t->thread_handle) {
-            WaitForSingleObject(t->thread_handle, 3000);
-            CloseHandle(t->thread_handle);
-            t->thread_handle = NULL;
-        }
-        if (t->stop_event) {
-            CloseHandle(t->stop_event);
-            t->stop_event = NULL;
-        }
-#else
-        pthread_mutex_lock(&t->mtx);
-        fs->stop_flag = 1;
-        t->stop_flag = 1;
-        pthread_cond_signal(&t->cv);
-        pthread_mutex_unlock(&t->mtx);
-        pthread_join(t->thread, NULL);
-#endif
+        (void)timer_stop_thread(t, fs);
     }
 
     timer_table_lock();
@@ -1188,9 +1225,8 @@ int64_t sys_timer_disconnect_event_queue(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 int64_t sys_timer_start(ppu_context* ctx)
 {
-    uint32_t timer_id    = LV2_ARG_U32(ctx, 0);
+    uint32_t timer_id = LV2_ARG_U32(ctx, 0);
     /* uint64_t base_time = LV2_ARG_U64(ctx, 1); -- ignored for now */
-    uint64_t period      = LV2_ARG_U64(ctx, 2);
 
     if (timer_id == 0 || timer_id > SYS_TIMER_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
@@ -1203,24 +1239,11 @@ int64_t sys_timer_start(ppu_context* ctx)
     if (__atomic_load_n(&fs->running, __ATOMIC_ACQUIRE))
         return (int64_t)(int32_t)CELL_EBUSY;
 
+    uint64_t period = LV2_ARG_U64(ctx, 2);
     if (period == 0)
         return (int64_t)(int32_t)CELL_EINVAL;
 
-    __atomic_store_n(&fs->period_usec, period, __ATOMIC_RELAXED);
-    t->period_usec = period;
-    __atomic_store_n(&fs->running, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->running, 1, __ATOMIC_RELEASE);
-
-#ifdef _WIN32
-    t->stop_event    = CreateEventA(NULL, TRUE, FALSE, NULL);
-    t->thread_handle = CreateThread(NULL, 0, timer_thread_proc, t, 0, NULL);
-#else
-    fs->stop_flag = 0;
-    t->stop_flag = 0;
-    pthread_create(&t->thread, NULL, timer_thread_proc, t);
-#endif
-
-    return CELL_OK;
+    return timer_start_thread(t, fs, period);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1246,27 +1269,7 @@ int64_t sys_timer_stop(ppu_context* ctx)
     __atomic_store_n(&fs->running, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&t->running, 0, __ATOMIC_RELEASE);
 
-#ifdef _WIN32
-    if (t->stop_event) SetEvent(t->stop_event);
-    if (t->thread_handle) {
-        WaitForSingleObject(t->thread_handle, 3000);
-        CloseHandle(t->thread_handle);
-        t->thread_handle = NULL;
-    }
-    if (t->stop_event) {
-        CloseHandle(t->stop_event);
-        t->stop_event = NULL;
-    }
-#else
-    pthread_mutex_lock(&t->mtx);
-    fs->stop_flag = 1;
-    t->stop_flag = 1;
-    pthread_cond_signal(&t->cv);
-    pthread_mutex_unlock(&t->mtx);
-    pthread_join(t->thread, NULL);
-#endif
-
-    return CELL_OK;
+    return timer_stop_thread(t, fs);
 }
 
 /* ---------------------------------------------------------------------------

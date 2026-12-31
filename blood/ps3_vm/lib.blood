@@ -1170,8 +1170,25 @@ priv fn vm_find_nul_in_slice(
 
 @overflow(wrap)
 pub fn GuestVm.read_cstr(vm: GuestVm, addr: u32, max_len: u64) -> str {
+    if max_len == 0u64 { return "" }
+    // Fast path: NUL-terminated strings that fit in the starting chunk decode
+    // straight from the chunk view without staging through a Bytes buffer.
+    let ci0 = (addr >> VM_CHUNK_SHIFT).to_u64()
+    let slot0 = vm.page_dir[ci0]
+    if slot0 < 0i32 { return "" }
+    let off0 = (addr & VM_CHUNK_MASK).to_u64()
+    let avail0 = VM_CHUNK_SIZE - off0
+    let want0 = if max_len < avail0 { max_len } else { avail0 }
+    let chunk0 = vm.chunks[slot0.to_u64()].view_of()
+    let z0 = vm_find_nul_in_slice(chunk0, off0, want0)
+    if z0 < want0 {
+        return (try std.text.from_utf8_slice(chunk0[off0..off0 + z0])).ok() ?? ""
+    }
     let b = std.bytes.Bytes.new()
-    let done: u64 = 0u64
+    if z0 > 0u64 {
+        b.push_bytes(chunk0[off0..off0 + z0])
+    }
+    let done: u64 = want0
     while done < max_len {
         let cur = addr + done.to_u32()
         let ci = (cur >> VM_CHUNK_SHIFT).to_u64()

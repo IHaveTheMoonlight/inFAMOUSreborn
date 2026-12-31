@@ -157,6 +157,64 @@ priv fn vm_pt_apply_range(
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn vm_pt_scan_word(
+    mut bitmap: [u64],
+    w: u64,
+    valid_bits: u64,
+    req: u64,
+    mut out_first: [u32],
+    run_start_in: u64,
+    run_len_in: u64,
+) -> (i32, u64, u64) requires valid_bits > 0u64 && valid_bits <= 64u64 {
+    let run_start = run_start_in
+    let run_len = run_len_in
+    let word_base = w << 6u64
+    let raw = bitmap[w]
+    // Treat padding bits past `total_pages` as used so no run crosses them.
+    let masked = if valid_bits >= 64u64 {
+        raw
+    } else {
+        raw | (0xFFFFFFFFFFFFFFFFu64 << valid_bits)
+    }
+    // Free pages are zero bits; invert so each set bit is a free page.
+    let free = masked ^ 0xFFFFFFFFFFFFFFFFu64
+    if free == 0u64 {
+        return (0i32, run_start, 0u64)
+    }
+    let pos: u64 = 0u64
+    while pos < valid_bits {
+        let tz = std.u64.trailing_zeros(free >> pos)
+        let start = pos + tz
+        if start >= valid_bits {
+            // No further free bits in this word: any open run ends here.
+            run_len = 0u64
+            break
+        }
+        if start > pos {
+            // Skipped over used bits, so any earlier run is broken.
+            run_len = 0u64
+        }
+        let shifted = free >> start
+        let ones = std.u64.trailing_zeros(shifted ^ 0xFFFFFFFFFFFFFFFFu64)
+        let avail = valid_bits - start
+        let run = if ones > avail { avail } else { ones }
+        if run_len == 0u64 {
+            run_start = word_base + start
+        }
+        run_len += run
+        if run_len >= req {
+            vm_pt_apply_range(mut bitmap, run_start, req, true)
+            out_first[0] = run_start.to_u32()
+            return (1i32, run_start, run_len)
+        }
+        pos = start + run
+    }
+    (0i32, run_start, run_len)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vm_pt_alloc_core(
     mut bitmap: [u64],
     total: u64,
@@ -168,162 +226,217 @@ priv fn vm_pt_alloc_core(
     requires out_first.len() >= 1u64 {
     let run_start: u64 = 0u64
     let run_len: u64 = 0u64
+    let next_expected: u64 = 0u64
     let w: u64 = 0u64
+    let allones = 0xFFFFFFFFFFFFFFFFu64
     let full_words = total >> 6u64
-    let allones_v = std.simd.u64x4.splat(0xFFFFFFFFFFFFFFFFu64)
-    let allones8_v = std.simd.u64x8.splat(0xFFFFFFFFFFFFFFFFu64)
-    // The vector scan marks the end of the group it already inspected so mixed
-    // groups are not reloaded once per scalar word.
-    let checked_until: u64 = 0u64
-    while w < need_words {
-        // Skip fully-allocated groups in vector compares (64/512B, 32, 16, 8, 4).
-        if w >= checked_until && w + 64u64 <= full_words {
-            let nz = std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(bitmap, w) != allones8_v,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(bitmap, w + 8u64) != allones8_v,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(bitmap, w + 16u64) != allones8_v,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(bitmap, w + 24u64) != allones8_v,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(bitmap, w + 32u64) != allones8_v,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(bitmap, w + 40u64) != allones8_v,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(bitmap, w + 48u64) != allones8_v,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(bitmap, w + 56u64) != allones8_v,
-            )
-            if nz != 0u32 {
-                checked_until = w + 64u64
-            } else {
-                run_len = 0u64
-                w += 64u64
-                checked_until = w
-                continue
-            }
-        }
-        if w >= checked_until && w + 32u64 <= full_words {
-            let nz = std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 4u64) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 8u64) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 12u64) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 16u64) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 20u64) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 24u64) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 28u64) != allones_v,
-            )
-            if nz != 0u32 {
-                checked_until = w + 32u64
-            } else {
-                run_len = 0u64
-                w += 32u64
-                checked_until = w
-                continue
-            }
-        }
-        if w >= checked_until && w + 16u64 <= full_words {
-            let nz = std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 4u64) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 8u64) != allones_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(bitmap, w + 12u64) != allones_v,
-            )
-            if nz != 0u32 {
-                checked_until = w + 16u64
-            } else {
-                run_len = 0u64
-                w += 16u64
-                checked_until = w
-                continue
-            }
-        }
-        if w >= checked_until && w + 8u64 <= full_words {
-            let low_v = std.simd.u64x4.load_slice(bitmap, w)
-            let high_v = std.simd.u64x4.load_slice(bitmap, w + 4u64)
-            let low_nz = std.simd.boolx4.bitmask(low_v != allones_v)
-            let high_nz = std.simd.boolx4.bitmask(high_v != allones_v)
-            if (low_nz | high_nz) != 0u32 {
-                checked_until = w + 8u64
-            } else {
-                run_len = 0u64
-                w += 8u64
-                checked_until = w
-                continue
-            }
-        }
-        if w >= checked_until && w + 4u64 <= full_words {
-            let words_v = std.simd.u64x4.load_slice(bitmap, w)
-            if std.simd.boolx4.bitmask(words_v != allones_v) != 0u32 {
-                checked_until = w + 4u64
-            } else {
-                run_len = 0u64
-                w += 4u64
-                checked_until = w
-                continue
-            }
-        }
-        if w >= need_words {
-            break
-        }
-        let word_base = w << 6u64
-        let rem_bits = total - word_base
-        let valid_bits = if rem_bits >= 64u64 { 64u64 } else { rem_bits }
-        let raw = bitmap[w]
-        // Treat padding bits past `total_pages` as used so no run crosses them.
-        let masked = if valid_bits >= 64u64 {
-            raw
-        } else {
-            raw | (0xFFFFFFFFFFFFFFFFu64 << valid_bits)
-        }
-        // Free pages are zero bits; invert so each set bit is a free page.
-        let free = masked ^ 0xFFFFFFFFFFFFFFFFu64
-        if free == 0u64 {
-            // Fully allocated word: skip in O(1) and break any open run.
+    let allones_v = std.simd.u64x4.splat(allones)
+    let allones8_v = std.simd.u64x8.splat(allones)
+    // Skip fully-allocated word groups with vector compares, then jump directly
+    // to the words flagged as having at least one free bit.
+    while w + 64u64 <= full_words {
+        let base = w
+        let m0 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitmap, base) != allones8_v,
+        ).to_u64()
+        let m1 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitmap, base + 8u64) != allones8_v,
+        ).to_u64()
+        let m2 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitmap, base + 16u64) != allones8_v,
+        ).to_u64()
+        let m3 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitmap, base + 24u64) != allones8_v,
+        ).to_u64()
+        let m4 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitmap, base + 32u64) != allones8_v,
+        ).to_u64()
+        let m5 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitmap, base + 40u64) != allones8_v,
+        ).to_u64()
+        let m6 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitmap, base + 48u64) != allones8_v,
+        ).to_u64()
+        let m7 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitmap, base + 56u64) != allones8_v,
+        ).to_u64()
+        let cands = m0
+            | (m1 << 8u64)
+            | (m2 << 16u64)
+            | (m3 << 24u64)
+            | (m4 << 32u64)
+            | (m5 << 40u64)
+            | (m6 << 48u64)
+            | (m7 << 56u64)
+        if cands == 0u64 {
             run_len = 0u64
-            w += 1u64
-            continue
+            next_expected = base + 64u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len = 0u64 }
+                let (found, rs, rl) = vm_pt_scan_word(
+                    mut bitmap, cand, 64u64, req, mut out_first, run_start, run_len,
+                )
+                run_start = rs
+                run_len = rl
+                if found != 0i32 { return 1i32 }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
+            }
         }
-        let pos: u64 = 0u64
-        while pos < valid_bits {
-            let tz = std.u64.trailing_zeros(free >> pos)
-            let start = pos + tz
-            if start >= valid_bits {
-                // No further free bits in this word: any open run ends here.
-                run_len = 0u64
-                break
+        w = base + 64u64
+    }
+    while w + 32u64 <= full_words {
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base) != allones_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 4u64) != allones_v,
+        ).to_u64()
+        let m2 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 8u64) != allones_v,
+        ).to_u64()
+        let m3 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 12u64) != allones_v,
+        ).to_u64()
+        let m4 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 16u64) != allones_v,
+        ).to_u64()
+        let m5 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 20u64) != allones_v,
+        ).to_u64()
+        let m6 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 24u64) != allones_v,
+        ).to_u64()
+        let m7 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 28u64) != allones_v,
+        ).to_u64()
+        let cands = m0
+            | (m1 << 4u64)
+            | (m2 << 8u64)
+            | (m3 << 12u64)
+            | (m4 << 16u64)
+            | (m5 << 20u64)
+            | (m6 << 24u64)
+            | (m7 << 28u64)
+        if cands == 0u64 {
+            run_len = 0u64
+            next_expected = base + 32u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len = 0u64 }
+                let (found, rs, rl) = vm_pt_scan_word(
+                    mut bitmap, cand, 64u64, req, mut out_first, run_start, run_len,
+                )
+                run_start = rs
+                run_len = rl
+                if found != 0i32 { return 1i32 }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
             }
-            if start > pos {
-                // Skipped over used bits, so any earlier run is broken.
-                run_len = 0u64
-            }
-            let shifted = free >> start
-            let ones = std.u64.trailing_zeros(shifted ^ 0xFFFFFFFFFFFFFFFFu64)
-            let avail = valid_bits - start
-            let run = if ones > avail { avail } else { ones }
-            if run_len == 0u64 {
-                run_start = word_base + start
-            }
-            run_len += run
-            if run_len >= req {
-                vm_pt_apply_range(mut bitmap, run_start, req, true)
-                out_first[0] = run_start.to_u32()
-                return 1i32
-            }
-            pos = start + run
         }
+        w = base + 32u64
+    }
+    while w + 16u64 <= full_words {
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base) != allones_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 4u64) != allones_v,
+        ).to_u64()
+        let m2 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 8u64) != allones_v,
+        ).to_u64()
+        let m3 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 12u64) != allones_v,
+        ).to_u64()
+        let cands = m0 | (m1 << 4u64) | (m2 << 8u64) | (m3 << 12u64)
+        if cands == 0u64 {
+            run_len = 0u64
+            next_expected = base + 16u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len = 0u64 }
+                let (found, rs, rl) = vm_pt_scan_word(
+                    mut bitmap, cand, 64u64, req, mut out_first, run_start, run_len,
+                )
+                run_start = rs
+                run_len = rl
+                if found != 0i32 { return 1i32 }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
+            }
+        }
+        w = base + 16u64
+    }
+    while w + 8u64 <= full_words {
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base) != allones_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base + 4u64) != allones_v,
+        ).to_u64()
+        let cands = m0 | (m1 << 4u64)
+        if cands == 0u64 {
+            run_len = 0u64
+            next_expected = base + 8u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len = 0u64 }
+                let (found, rs, rl) = vm_pt_scan_word(
+                    mut bitmap, cand, 64u64, req, mut out_first, run_start, run_len,
+                )
+                run_start = rs
+                run_len = rl
+                if found != 0i32 { return 1i32 }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
+            }
+        }
+        w = base + 8u64
+    }
+    while w + 4u64 <= full_words {
+        let base = w
+        let cands = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitmap, base) != allones_v,
+        ).to_u64()
+        if cands == 0u64 {
+            run_len = 0u64
+            next_expected = base + 4u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len = 0u64 }
+                let (found, rs, rl) = vm_pt_scan_word(
+                    mut bitmap, cand, 64u64, req, mut out_first, run_start, run_len,
+                )
+                run_start = rs
+                run_len = rl
+                if found != 0i32 { return 1i32 }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
+            }
+        }
+        w = base + 4u64
+    }
+    while w < need_words {
+        if w != next_expected { run_len = 0u64 }
+        let rem_bits = total - (w << 6u64)
+        let valid_bits = if rem_bits >= 64u64 { 64u64 } else { rem_bits }
+        let (found, rs, rl) = vm_pt_scan_word(
+            mut bitmap, w, valid_bits, req, mut out_first, run_start, run_len,
+        )
+        run_start = rs
+        run_len = rl
+        if found != 0i32 { return 1i32 }
+        next_expected = w + 1u64
         w += 1u64
     }
     0i32

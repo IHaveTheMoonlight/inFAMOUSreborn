@@ -168,25 +168,44 @@ pub fn vmx_vmrglh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn vmx_merge_hi_bytes(a: u32, b: u32) -> u32 {
+    ((a & 0xFF000000u32) | ((a & 0x00FF0000u32) >> 8u32))
+        | ((b & 0xFF000000u32) >> 8u32)
+        | ((b & 0x00FF0000u32) >> 16u32)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vmx_merge_lo_bytes(a: u32, b: u32) -> u32 {
+    ((a & 0x0000FF00u32) << 16u32)
+        | ((b & 0x0000FF00u32) << 8u32)
+        | ((a & 0x000000FFu32) << 8u32)
+        | (b & 0x000000FFu32)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vmx_vmrghb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let ab = a.to_be_bytes()
-    let bb = b.to_be_bytes()
-    ps3_core.U128.from_be_bytes([
-        ab[0], bb[0], ab[1], bb[1], ab[2], bb[2], ab[3], bb[3],
-        ab[4], bb[4], ab[5], bb[5], ab[6], bb[6], ab[7], bb[7],
-    ])
+    ps3_core.U128 {
+        w0: vmx_merge_hi_bytes(a.w0, b.w0),
+        w1: vmx_merge_lo_bytes(a.w0, b.w0),
+        w2: vmx_merge_hi_bytes(a.w1, b.w1),
+        w3: vmx_merge_lo_bytes(a.w1, b.w1),
+    }
 }
 
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vmrglb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let ab = a.to_be_bytes()
-    let bb = b.to_be_bytes()
-    ps3_core.U128.from_be_bytes([
-        ab[8], bb[8], ab[9], bb[9], ab[10], bb[10], ab[11], bb[11],
-        ab[12], bb[12], ab[13], bb[13], ab[14], bb[14], ab[15], bb[15],
-    ])
+    ps3_core.U128 {
+        w0: vmx_merge_hi_bytes(a.w2, b.w2),
+        w1: vmx_merge_lo_bytes(a.w2, b.w2),
+        w2: vmx_merge_hi_bytes(a.w3, b.w3),
+        w3: vmx_merge_lo_bytes(a.w3, b.w3),
+    }
 }
 
 // Splats

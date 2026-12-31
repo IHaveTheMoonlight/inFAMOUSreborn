@@ -729,108 +729,136 @@ priv fn vm_dirty_page_scan_core(
     let zero_v = std.simd.u64x4.splat(0u64)
     let zero_v8 = std.simd.u64x8.splat(0u64)
     while w + 64u64 <= full_end && emitted < cap {
-        let nz = std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(dirty_bits, w) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(dirty_bits, w + 8u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(dirty_bits, w + 16u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(dirty_bits, w + 24u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(dirty_bits, w + 32u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(dirty_bits, w + 40u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(dirty_bits, w + 48u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(dirty_bits, w + 56u64) != zero_v8,
-        )
-        if nz == 0u32 {
-            w += 64u64
-            continue
+        let base = w
+        let m0 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(dirty_bits, base) != zero_v8,
+        ).to_u64()
+        let m1 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(dirty_bits, base + 8u64) != zero_v8,
+        ).to_u64()
+        let m2 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(dirty_bits, base + 16u64) != zero_v8,
+        ).to_u64()
+        let m3 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(dirty_bits, base + 24u64) != zero_v8,
+        ).to_u64()
+        let m4 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(dirty_bits, base + 32u64) != zero_v8,
+        ).to_u64()
+        let m5 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(dirty_bits, base + 40u64) != zero_v8,
+        ).to_u64()
+        let m6 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(dirty_bits, base + 48u64) != zero_v8,
+        ).to_u64()
+        let m7 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(dirty_bits, base + 56u64) != zero_v8,
+        ).to_u64()
+        let nz = m0
+            | (m1 << 8u64)
+            | (m2 << 16u64)
+            | (m3 << 24u64)
+            | (m4 << 32u64)
+            | (m5 << 40u64)
+            | (m6 << 48u64)
+            | (m7 << 56u64)
+        while nz != 0u64 && emitted < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            emitted = vm_emit_dirty_word(dirty_bits, base + wi, mut out_pages, emitted, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 64u64
-        while w < group_end && emitted < cap {
-            emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
-            w += 1u64
-        }
+        w = base + 64u64
     }
     while w + 32u64 <= full_end && emitted < cap {
-        let nz = std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 4u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 8u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 12u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 16u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 20u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 24u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 28u64) != zero_v,
-        )
-        if nz == 0u32 {
-            w += 32u64
-            continue
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base) != zero_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 4u64) != zero_v,
+        ).to_u64()
+        let m2 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 8u64) != zero_v,
+        ).to_u64()
+        let m3 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 12u64) != zero_v,
+        ).to_u64()
+        let m4 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 16u64) != zero_v,
+        ).to_u64()
+        let m5 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 20u64) != zero_v,
+        ).to_u64()
+        let m6 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 24u64) != zero_v,
+        ).to_u64()
+        let m7 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 28u64) != zero_v,
+        ).to_u64()
+        let nz = m0
+            | (m1 << 4u64)
+            | (m2 << 8u64)
+            | (m3 << 12u64)
+            | (m4 << 16u64)
+            | (m5 << 20u64)
+            | (m6 << 24u64)
+            | (m7 << 28u64)
+        while nz != 0u64 && emitted < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            emitted = vm_emit_dirty_word(dirty_bits, base + wi, mut out_pages, emitted, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 32u64
-        while w < group_end && emitted < cap {
-            emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
-            w += 1u64
-        }
+        w = base + 32u64
     }
     while w + 16u64 <= full_end && emitted < cap {
-        let nz = std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 4u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 8u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 12u64) != zero_v,
-        )
-        if nz == 0u32 {
-            w += 16u64
-            continue
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base) != zero_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 4u64) != zero_v,
+        ).to_u64()
+        let m2 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 8u64) != zero_v,
+        ).to_u64()
+        let m3 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 12u64) != zero_v,
+        ).to_u64()
+        let nz = m0 | (m1 << 4u64) | (m2 << 8u64) | (m3 << 12u64)
+        while nz != 0u64 && emitted < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            emitted = vm_emit_dirty_word(dirty_bits, base + wi, mut out_pages, emitted, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 16u64
-        while w < group_end && emitted < cap {
-            emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
-            w += 1u64
-        }
+        w = base + 16u64
     }
     while w + 8u64 <= full_end && emitted < cap {
-        let nz = std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(dirty_bits, w + 4u64) != zero_v,
-        )
-        if nz == 0u32 {
-            w += 8u64
-            continue
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base) != zero_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base + 4u64) != zero_v,
+        ).to_u64()
+        let nz = m0 | (m1 << 4u64)
+        while nz != 0u64 && emitted < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            emitted = vm_emit_dirty_word(dirty_bits, base + wi, mut out_pages, emitted, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 8u64
-        while w < group_end && emitted < cap {
-            emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
-            w += 1u64
-        }
+        w = base + 8u64
     }
     while w + 4u64 <= full_end && emitted < cap {
-        let words_v = std.simd.u64x4.load_slice(dirty_bits, w)
-        if std.simd.boolx4.bitmask(words_v != zero_v) == 0u32 {
-            w += 4u64
-            continue
+        let base = w
+        let nz = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(dirty_bits, base) != zero_v,
+        ).to_u64()
+        while nz != 0u64 && emitted < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            emitted = vm_emit_dirty_word(dirty_bits, base + wi, mut out_pages, emitted, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 4u64
-        while w < group_end && emitted < cap {
-            emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)
-            w += 1u64
-        }
+        w = base + 4u64
     }
     while w < full_end && emitted < cap {
         emitted = vm_emit_dirty_word(dirty_bits, w, mut out_pages, emitted, cap)

@@ -493,6 +493,53 @@ pub fn native_vm_slab_count_free(free_bits: [u64], total_slots: u32) -> i32 {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn vslab_scan_word(
+    free_bits: [u64],
+    w: u64,
+    valid_bits: u64,
+    req: u64,
+    run_start_in: u64,
+    run_len_in: u64,
+) -> (i32, u64, u64, u64) requires valid_bits > 0u64 && valid_bits <= 64u64 {
+    let run_start = run_start_in
+    let run_len = run_len_in
+    let word_base = w << 6u64
+    let mask = vslab_k_valid_mask(valid_bits)
+    let free = free_bits[w] & mask
+    let pos: u64 = 0u64
+    while pos < valid_bits {
+        let shifted = free >> pos
+        if shifted == 0u64 {
+            run_len = 0u64
+            break
+        }
+        let zeros = std.u64.trailing_zeros(shifted)
+        if zeros > 0u64 {
+            run_len = 0u64
+            pos += zeros
+        }
+        if pos >= valid_bits {
+            break
+        }
+        let ones_shifted = free >> pos
+        let raw_ones = std.u64.trailing_zeros(ones_shifted ^ 0xFFFFFFFFFFFFFFFFu64)
+        let avail = valid_bits - pos
+        let run = if raw_ones > avail { avail } else { raw_ones }
+        if run_len == 0u64 {
+            run_start = word_base + pos
+        }
+        run_len += run
+        if run_len >= req {
+            return (1i32, run_start, run_start, run_len)
+        }
+        pos += run
+    }
+    (0i32, 0u64, run_start, run_len)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vslab_alloc_contiguous_core(
     mut free_bits: [u64],
     total: u64,
@@ -504,155 +551,235 @@ priv fn vslab_alloc_contiguous_core(
     requires free_bits.len() >= words {
     let run_start: u64 = 0u64
     let run_len_cur: u64 = 0u64
-    let found_start: u64 = 0u64
-    let found = false
+    let next_expected: u64 = 0u64
     let w: u64 = 0u64
     let full_words = total >> 6u64
     let zero_v = std.simd.u64x4.splat(0u64)
     let zero_v8 = std.simd.u64x8.splat(0u64)
-    let checked_until: u64 = 0u64
-    while w < words && !found {
-        if w >= checked_until && w + 64u64 <= full_words {
-            let nz = std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(free_bits, w) != zero_v8,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(free_bits, w + 8u64) != zero_v8,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(free_bits, w + 16u64) != zero_v8,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(free_bits, w + 24u64) != zero_v8,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(free_bits, w + 32u64) != zero_v8,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(free_bits, w + 40u64) != zero_v8,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(free_bits, w + 48u64) != zero_v8,
-            ) | std.simd.boolx8.bitmask(
-                std.simd.u64x8.load_slice(free_bits, w + 56u64) != zero_v8,
-            )
-            if nz != 0u32 {
-                checked_until = w + 64u64
-            } else {
-                run_len_cur = 0u64
-                w += 64u64
-                checked_until = w
-                continue
+    // Skip empty free-bitmap groups with vector compares, then jump directly to
+    // the words flagged as having at least one free slot.
+    while w + 64u64 <= full_words {
+        let base = w
+        let m0 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(free_bits, base) != zero_v8,
+        ).to_u64()
+        let m1 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(free_bits, base + 8u64) != zero_v8,
+        ).to_u64()
+        let m2 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(free_bits, base + 16u64) != zero_v8,
+        ).to_u64()
+        let m3 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(free_bits, base + 24u64) != zero_v8,
+        ).to_u64()
+        let m4 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(free_bits, base + 32u64) != zero_v8,
+        ).to_u64()
+        let m5 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(free_bits, base + 40u64) != zero_v8,
+        ).to_u64()
+        let m6 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(free_bits, base + 48u64) != zero_v8,
+        ).to_u64()
+        let m7 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(free_bits, base + 56u64) != zero_v8,
+        ).to_u64()
+        let cands = m0
+            | (m1 << 8u64)
+            | (m2 << 16u64)
+            | (m3 << 24u64)
+            | (m4 << 32u64)
+            | (m5 << 40u64)
+            | (m6 << 48u64)
+            | (m7 << 56u64)
+        if cands == 0u64 {
+            run_len_cur = 0u64
+            next_expected = base + 64u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len_cur = 0u64 }
+                let (found, fstart, rs, rl) = vslab_scan_word(
+                    free_bits, cand, 64u64, req, run_start, run_len_cur,
+                )
+                run_start = rs
+                run_len_cur = rl
+                if found != 0i32 {
+                    vslab_k_clear_range(mut free_bits, fstart, req)
+                    return fstart.to_i32()
+                }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
             }
         }
-        if w >= checked_until && w + 32u64 <= full_words {
-            let nz = std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 4u64) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 8u64) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 12u64) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 16u64) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 20u64) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 24u64) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 28u64) != zero_v,
-            )
-            if nz != 0u32 {
-                checked_until = w + 32u64
-            } else {
-                run_len_cur = 0u64
-                w += 32u64
-                checked_until = w
-                continue
-            }
-        }
-        if w >= checked_until && w + 16u64 <= full_words {
-            let nz = std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 4u64) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 8u64) != zero_v,
-            ) | std.simd.boolx4.bitmask(
-                std.simd.u64x4.load_slice(free_bits, w + 12u64) != zero_v,
-            )
-            if nz != 0u32 {
-                checked_until = w + 16u64
-            } else {
-                run_len_cur = 0u64
-                w += 16u64
-                checked_until = w
-                continue
-            }
-        }
-        if w >= checked_until && w + 8u64 <= full_words {
-            let low_v = std.simd.u64x4.load_slice(free_bits, w)
-            let high_v = std.simd.u64x4.load_slice(free_bits, w + 4u64)
-            let low_nz = std.simd.boolx4.bitmask(low_v != zero_v)
-            let high_nz = std.simd.boolx4.bitmask(high_v != zero_v)
-            if (low_nz | high_nz) != 0u32 {
-                checked_until = w + 8u64
-            } else {
-                run_len_cur = 0u64
-                w += 8u64
-                checked_until = w
-                continue
-            }
-        }
-        if w >= checked_until && w + 4u64 <= full_words {
-            let words_v = std.simd.u64x4.load_slice(free_bits, w)
-            if std.simd.boolx4.bitmask(words_v != zero_v) != 0u32 {
-                checked_until = w + 4u64
-            } else {
-                run_len_cur = 0u64
-                w += 4u64
-                checked_until = w
-                continue
-            }
-        }
-        if w >= words {
-            break
-        }
-        let word_base = w << 6u64
-        let rem = total - word_base
-        let valid_bits = if rem >= 64u64 { 64u64 } else { rem }
-        let mask = vslab_k_valid_mask(valid_bits)
-        let free = free_bits[w] & mask
-        let pos: u64 = 0u64
-        while pos < valid_bits && !found {
-            let shifted = free >> pos
-            if shifted == 0u64 {
-                run_len_cur = 0u64
-                break
-            }
-            let zeros = std.u64.trailing_zeros(shifted)
-            if zeros > 0u64 {
-                run_len_cur = 0u64
-                pos += zeros
-            }
-            if pos >= valid_bits {
-                break
-            }
-            let ones_shifted = free >> pos
-            let raw_ones = std.u64.trailing_zeros(ones_shifted ^ 0xFFFFFFFFFFFFFFFFu64)
-            let avail = valid_bits - pos
-            let run = if raw_ones > avail { avail } else { raw_ones }
-            if run_len_cur == 0u64 {
-                run_start = word_base + pos
-            }
-            run_len_cur += run
-            if run_len_cur >= req {
-                found_start = run_start
-                found = true
-                break
-            }
-            pos += run
-        }
-        w += 1u64
+        w = base + 64u64
     }
-    if found {
-        vslab_k_clear_range(mut free_bits, found_start, req)
-        return found_start.to_i32()
+    while w + 32u64 <= full_words {
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base) != zero_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 4u64) != zero_v,
+        ).to_u64()
+        let m2 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 8u64) != zero_v,
+        ).to_u64()
+        let m3 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 12u64) != zero_v,
+        ).to_u64()
+        let m4 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 16u64) != zero_v,
+        ).to_u64()
+        let m5 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 20u64) != zero_v,
+        ).to_u64()
+        let m6 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 24u64) != zero_v,
+        ).to_u64()
+        let m7 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 28u64) != zero_v,
+        ).to_u64()
+        let cands = m0
+            | (m1 << 4u64)
+            | (m2 << 8u64)
+            | (m3 << 12u64)
+            | (m4 << 16u64)
+            | (m5 << 20u64)
+            | (m6 << 24u64)
+            | (m7 << 28u64)
+        if cands == 0u64 {
+            run_len_cur = 0u64
+            next_expected = base + 32u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len_cur = 0u64 }
+                let (found, fstart, rs, rl) = vslab_scan_word(
+                    free_bits, cand, 64u64, req, run_start, run_len_cur,
+                )
+                run_start = rs
+                run_len_cur = rl
+                if found != 0i32 {
+                    vslab_k_clear_range(mut free_bits, fstart, req)
+                    return fstart.to_i32()
+                }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
+            }
+        }
+        w = base + 32u64
+    }
+    while w + 16u64 <= full_words {
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base) != zero_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 4u64) != zero_v,
+        ).to_u64()
+        let m2 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 8u64) != zero_v,
+        ).to_u64()
+        let m3 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 12u64) != zero_v,
+        ).to_u64()
+        let cands = m0 | (m1 << 4u64) | (m2 << 8u64) | (m3 << 12u64)
+        if cands == 0u64 {
+            run_len_cur = 0u64
+            next_expected = base + 16u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len_cur = 0u64 }
+                let (found, fstart, rs, rl) = vslab_scan_word(
+                    free_bits, cand, 64u64, req, run_start, run_len_cur,
+                )
+                run_start = rs
+                run_len_cur = rl
+                if found != 0i32 {
+                    vslab_k_clear_range(mut free_bits, fstart, req)
+                    return fstart.to_i32()
+                }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
+            }
+        }
+        w = base + 16u64
+    }
+    while w + 8u64 <= full_words {
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base) != zero_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base + 4u64) != zero_v,
+        ).to_u64()
+        let cands = m0 | (m1 << 4u64)
+        if cands == 0u64 {
+            run_len_cur = 0u64
+            next_expected = base + 8u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len_cur = 0u64 }
+                let (found, fstart, rs, rl) = vslab_scan_word(
+                    free_bits, cand, 64u64, req, run_start, run_len_cur,
+                )
+                run_start = rs
+                run_len_cur = rl
+                if found != 0i32 {
+                    vslab_k_clear_range(mut free_bits, fstart, req)
+                    return fstart.to_i32()
+                }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
+            }
+        }
+        w = base + 8u64
+    }
+    while w + 4u64 <= full_words {
+        let base = w
+        let cands = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(free_bits, base) != zero_v,
+        ).to_u64()
+        if cands == 0u64 {
+            run_len_cur = 0u64
+            next_expected = base + 4u64
+        } else {
+            while cands != 0u64 {
+                let cand = base + std.u64.trailing_zeros(cands)
+                if cand != next_expected { run_len_cur = 0u64 }
+                let (found, fstart, rs, rl) = vslab_scan_word(
+                    free_bits, cand, 64u64, req, run_start, run_len_cur,
+                )
+                run_start = rs
+                run_len_cur = rl
+                if found != 0i32 {
+                    vslab_k_clear_range(mut free_bits, fstart, req)
+                    return fstart.to_i32()
+                }
+                next_expected = cand + 1u64
+                cands = cands & (cands - 1u64)
+            }
+        }
+        w = base + 4u64
+    }
+    while w < words {
+        if w != next_expected { run_len_cur = 0u64 }
+        let rem = total - (w << 6u64)
+        let valid_bits = if rem >= 64u64 { 64u64 } else { rem }
+        let (found, fstart, rs, rl) = vslab_scan_word(
+            free_bits, w, valid_bits, req, run_start, run_len_cur,
+        )
+        run_start = rs
+        run_len_cur = rl
+        if found != 0i32 {
+            vslab_k_clear_range(mut free_bits, fstart, req)
+            return fstart.to_i32()
+        }
+        next_expected = w + 1u64
+        w += 1u64
     }
     -2i32
 }

@@ -189,11 +189,12 @@ priv fn vm_tlb_invalidate_core(
 ) -> i32 requires tags.len() >= cap.to_u64() {
     let cap64 = cap.to_u64()
     let invalidated: i32 = 0i32
+    let span = vpn_hi - vpn_lo
     let lo_v = std.simd.u32x8.splat(vpn_lo)
-    let hi_v = std.simd.u32x8.splat(vpn_hi)
+    let span_v = std.simd.u32x8.splat(span)
     let ff_v = std.simd.u32x8.splat(0xFFFFFFFFu32)
     let lo16_v = std.simd.u32x16.splat(vpn_lo)
-    let hi16_v = std.simd.u32x16.splat(vpn_hi)
+    let span16_v = std.simd.u32x16.splat(span)
     let ff16_v = std.simd.u32x16.splat(0xFFFFFFFFu32)
     let i: u64 = 0u64
     while i + 128u64 <= cap64 {
@@ -205,14 +206,14 @@ priv fn vm_tlb_invalidate_core(
         let t5 = std.simd.u32x16.load_slice(tags, i + 80u64)
         let t6 = std.simd.u32x16.load_slice(tags, i + 96u64)
         let t7 = std.simd.u32x16.load_slice(tags, i + 112u64)
-        let m0 = (t0 >= lo16_v) & (t0 <= hi16_v)
-        let m1 = (t1 >= lo16_v) & (t1 <= hi16_v)
-        let m2 = (t2 >= lo16_v) & (t2 <= hi16_v)
-        let m3 = (t3 >= lo16_v) & (t3 <= hi16_v)
-        let m4 = (t4 >= lo16_v) & (t4 <= hi16_v)
-        let m5 = (t5 >= lo16_v) & (t5 <= hi16_v)
-        let m6 = (t6 >= lo16_v) & (t6 <= hi16_v)
-        let m7 = (t7 >= lo16_v) & (t7 <= hi16_v)
+        let m0 = std.simd.u32x16.wrapping_sub(t0, lo16_v) <= span16_v
+        let m1 = std.simd.u32x16.wrapping_sub(t1, lo16_v) <= span16_v
+        let m2 = std.simd.u32x16.wrapping_sub(t2, lo16_v) <= span16_v
+        let m3 = std.simd.u32x16.wrapping_sub(t3, lo16_v) <= span16_v
+        let m4 = std.simd.u32x16.wrapping_sub(t4, lo16_v) <= span16_v
+        let m5 = std.simd.u32x16.wrapping_sub(t5, lo16_v) <= span16_v
+        let m6 = std.simd.u32x16.wrapping_sub(t6, lo16_v) <= span16_v
+        let m7 = std.simd.u32x16.wrapping_sub(t7, lo16_v) <= span16_v
         let bits0 = std.simd.boolx16.bitmask(m0)
         let bits1 = std.simd.boolx16.bitmask(m1)
         let bits2 = std.simd.boolx16.bitmask(m2)
@@ -266,14 +267,14 @@ priv fn vm_tlb_invalidate_core(
         let t5 = std.simd.u32x8.load_slice(tags, i + 40u64)
         let t6 = std.simd.u32x8.load_slice(tags, i + 48u64)
         let t7 = std.simd.u32x8.load_slice(tags, i + 56u64)
-        let m0 = (t0 >= lo_v) & (t0 <= hi_v)
-        let m1 = (t1 >= lo_v) & (t1 <= hi_v)
-        let m2 = (t2 >= lo_v) & (t2 <= hi_v)
-        let m3 = (t3 >= lo_v) & (t3 <= hi_v)
-        let m4 = (t4 >= lo_v) & (t4 <= hi_v)
-        let m5 = (t5 >= lo_v) & (t5 <= hi_v)
-        let m6 = (t6 >= lo_v) & (t6 <= hi_v)
-        let m7 = (t7 >= lo_v) & (t7 <= hi_v)
+        let m0 = std.simd.u32x8.wrapping_sub(t0, lo_v) <= span_v
+        let m1 = std.simd.u32x8.wrapping_sub(t1, lo_v) <= span_v
+        let m2 = std.simd.u32x8.wrapping_sub(t2, lo_v) <= span_v
+        let m3 = std.simd.u32x8.wrapping_sub(t3, lo_v) <= span_v
+        let m4 = std.simd.u32x8.wrapping_sub(t4, lo_v) <= span_v
+        let m5 = std.simd.u32x8.wrapping_sub(t5, lo_v) <= span_v
+        let m6 = std.simd.u32x8.wrapping_sub(t6, lo_v) <= span_v
+        let m7 = std.simd.u32x8.wrapping_sub(t7, lo_v) <= span_v
         let bits0 = std.simd.boolx8.bitmask(m0)
         let bits1 = std.simd.boolx8.bitmask(m1)
         let bits2 = std.simd.boolx8.bitmask(m2)
@@ -323,10 +324,10 @@ priv fn vm_tlb_invalidate_core(
         let t1 = std.simd.u32x8.load_slice(tags, i + 8u64)
         let t2 = std.simd.u32x8.load_slice(tags, i + 16u64)
         let t3 = std.simd.u32x8.load_slice(tags, i + 24u64)
-        let m0 = (t0 >= lo_v) & (t0 <= hi_v)
-        let m1 = (t1 >= lo_v) & (t1 <= hi_v)
-        let m2 = (t2 >= lo_v) & (t2 <= hi_v)
-        let m3 = (t3 >= lo_v) & (t3 <= hi_v)
+        let m0 = std.simd.u32x8.wrapping_sub(t0, lo_v) <= span_v
+        let m1 = std.simd.u32x8.wrapping_sub(t1, lo_v) <= span_v
+        let m2 = std.simd.u32x8.wrapping_sub(t2, lo_v) <= span_v
+        let m3 = std.simd.u32x8.wrapping_sub(t3, lo_v) <= span_v
         let bits0 = std.simd.boolx8.bitmask(m0)
         let bits1 = std.simd.boolx8.bitmask(m1)
         let bits2 = std.simd.boolx8.bitmask(m2)
@@ -354,8 +355,8 @@ priv fn vm_tlb_invalidate_core(
     while i + 16u64 <= cap64 {
         let t0 = std.simd.u32x8.load_slice(tags, i)
         let t1 = std.simd.u32x8.load_slice(tags, i + 8u64)
-        let m0 = (t0 >= lo_v) & (t0 <= hi_v)
-        let m1 = (t1 >= lo_v) & (t1 <= hi_v)
+        let m0 = std.simd.u32x8.wrapping_sub(t0, lo_v) <= span_v
+        let m1 = std.simd.u32x8.wrapping_sub(t1, lo_v) <= span_v
         let bits0 = std.simd.boolx8.bitmask(m0)
         let bits1 = std.simd.boolx8.bitmask(m1)
         if bits0 != 0u32 {
@@ -370,7 +371,7 @@ priv fn vm_tlb_invalidate_core(
     }
     while i + 8u64 <= cap64 {
         let t = std.simd.u32x8.load_slice(tags, i)
-        let m = (t >= lo_v) & (t <= hi_v)
+        let m = std.simd.u32x8.wrapping_sub(t, lo_v) <= span_v
         let bits = std.simd.boolx8.bitmask(m)
         if bits != 0u32 {
             std.simd.u32x8.store_slice(std.simd.u32x8.select(m, ff_v, t), mut tags, i)
@@ -380,7 +381,7 @@ priv fn vm_tlb_invalidate_core(
     }
     while i < cap64 {
         let tag = tags[i]
-        if tag >= vpn_lo && tag <= vpn_hi {
+        if (tag - vpn_lo) <= span {
             tags[i] = 0xFFFFFFFFu32
             invalidated += 1i32
         }
@@ -503,14 +504,28 @@ priv fn vm_dirty_mark_core(
             | std.simd.boolx8.bitmask(diff6 != zero8_v)
             | std.simd.boolx8.bitmask(diff7 != zero8_v)
         if dirty != 0u32 {
-            let added = std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(diff0))
-                + std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(diff1))
-                + std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(diff2))
-                + std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(diff3))
-                + std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(diff4))
-                + std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(diff5))
-                + std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(diff6))
-                + std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(diff7))
+            let p01 = std.simd.u64x8.wrapping_add(
+                std.simd.u64x8.popcount(diff0),
+                std.simd.u64x8.popcount(diff1),
+            )
+            let p23 = std.simd.u64x8.wrapping_add(
+                std.simd.u64x8.popcount(diff2),
+                std.simd.u64x8.popcount(diff3),
+            )
+            let p45 = std.simd.u64x8.wrapping_add(
+                std.simd.u64x8.popcount(diff4),
+                std.simd.u64x8.popcount(diff5),
+            )
+            let p67 = std.simd.u64x8.wrapping_add(
+                std.simd.u64x8.popcount(diff6),
+                std.simd.u64x8.popcount(diff7),
+            )
+            let added = std.simd.u64x8.reduce_add(
+                std.simd.u64x8.wrapping_add(
+                    std.simd.u64x8.wrapping_add(p01, p23),
+                    std.simd.u64x8.wrapping_add(p45, p67),
+                ),
+            )
             std.simd.u64x8.store_slice(allones8_v, mut bitset, w)
             std.simd.u64x8.store_slice(allones8_v, mut bitset, w + 8u64)
             std.simd.u64x8.store_slice(allones8_v, mut bitset, w + 16u64)
@@ -549,14 +564,28 @@ priv fn vm_dirty_mark_core(
             | std.simd.boolx4.bitmask(diff6 != zero_v)
             | std.simd.boolx4.bitmask(diff7 != zero_v)
         if dirty != 0u32 {
-            let added = std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff0))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff1))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff2))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff3))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff4))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff5))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff6))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff7))
+            let p01 = std.simd.u64x4.wrapping_add(
+                std.simd.u64x4.popcount(diff0),
+                std.simd.u64x4.popcount(diff1),
+            )
+            let p23 = std.simd.u64x4.wrapping_add(
+                std.simd.u64x4.popcount(diff2),
+                std.simd.u64x4.popcount(diff3),
+            )
+            let p45 = std.simd.u64x4.wrapping_add(
+                std.simd.u64x4.popcount(diff4),
+                std.simd.u64x4.popcount(diff5),
+            )
+            let p67 = std.simd.u64x4.wrapping_add(
+                std.simd.u64x4.popcount(diff6),
+                std.simd.u64x4.popcount(diff7),
+            )
+            let added = std.simd.u64x4.reduce_add(
+                std.simd.u64x4.wrapping_add(
+                    std.simd.u64x4.wrapping_add(p01, p23),
+                    std.simd.u64x4.wrapping_add(p45, p67),
+                ),
+            )
             std.simd.u64x4.store_slice(allones_v, mut bitset, w)
             std.simd.u64x4.store_slice(allones_v, mut bitset, w + 4u64)
             std.simd.u64x4.store_slice(allones_v, mut bitset, w + 8u64)
@@ -583,10 +612,17 @@ priv fn vm_dirty_mark_core(
             | std.simd.boolx4.bitmask(diff2 != zero_v)
             | std.simd.boolx4.bitmask(diff3 != zero_v)
         if dirty != 0u32 {
-            let added = std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff0))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff1))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff2))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff3))
+            let p01 = std.simd.u64x4.wrapping_add(
+                std.simd.u64x4.popcount(diff0),
+                std.simd.u64x4.popcount(diff1),
+            )
+            let p23 = std.simd.u64x4.wrapping_add(
+                std.simd.u64x4.popcount(diff2),
+                std.simd.u64x4.popcount(diff3),
+            )
+            let added = std.simd.u64x4.reduce_add(
+                std.simd.u64x4.wrapping_add(p01, p23),
+            )
             std.simd.u64x4.store_slice(allones_v, mut bitset, w)
             std.simd.u64x4.store_slice(allones_v, mut bitset, w + 4u64)
             std.simd.u64x4.store_slice(allones_v, mut bitset, w + 8u64)
@@ -603,8 +639,12 @@ priv fn vm_dirty_mark_core(
         let dirty = std.simd.boolx4.bitmask(diff0 != zero_v)
             | std.simd.boolx4.bitmask(diff1 != zero_v)
         if dirty != 0u32 {
-            let added = std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff0))
-                + std.simd.u64x4.reduce_add(std.simd.u64x4.popcount(diff1))
+            let added = std.simd.u64x4.reduce_add(
+                std.simd.u64x4.wrapping_add(
+                    std.simd.u64x4.popcount(diff0),
+                    std.simd.u64x4.popcount(diff1),
+                ),
+            )
             std.simd.u64x4.store_slice(allones_v, mut bitset, w)
             std.simd.u64x4.store_slice(allones_v, mut bitset, w + 4u64)
             newly_dirtied += added.to_i32()
@@ -735,108 +775,136 @@ priv fn vm_dirty_drain_core(
     let zero_v = std.simd.u64x4.splat(0u64)
     let zero_v8 = std.simd.u64x8.splat(0u64)
     while w + 64u64 <= full_words && drained < cap {
-        let nz = std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(bitset, w) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(bitset, w + 8u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(bitset, w + 16u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(bitset, w + 24u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(bitset, w + 32u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(bitset, w + 40u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(bitset, w + 48u64) != zero_v8,
-        ) | std.simd.boolx8.bitmask(
-            std.simd.u64x8.load_slice(bitset, w + 56u64) != zero_v8,
-        )
-        if nz == 0u32 {
-            w += 64u64
-            continue
+        let base = w
+        let m0 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitset, base) != zero_v8,
+        ).to_u64()
+        let m1 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitset, base + 8u64) != zero_v8,
+        ).to_u64()
+        let m2 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitset, base + 16u64) != zero_v8,
+        ).to_u64()
+        let m3 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitset, base + 24u64) != zero_v8,
+        ).to_u64()
+        let m4 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitset, base + 32u64) != zero_v8,
+        ).to_u64()
+        let m5 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitset, base + 40u64) != zero_v8,
+        ).to_u64()
+        let m6 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitset, base + 48u64) != zero_v8,
+        ).to_u64()
+        let m7 = std.simd.boolx8.bitmask(
+            std.simd.u64x8.load_slice(bitset, base + 56u64) != zero_v8,
+        ).to_u64()
+        let nz = m0
+            | (m1 << 8u64)
+            | (m2 << 16u64)
+            | (m3 << 24u64)
+            | (m4 << 32u64)
+            | (m5 << 40u64)
+            | (m6 << 48u64)
+            | (m7 << 56u64)
+        while nz != 0u64 && drained < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            drained = vm_dirty_drain_word(mut bitset, base + wi, mut out_vpns, drained, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 64u64
-        while w < group_end && drained < cap {
-            drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
-            w += 1u64
-        }
+        w = base + 64u64
     }
     while w + 32u64 <= full_words && drained < cap {
-        let nz = std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 4u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 8u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 12u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 16u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 20u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 24u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 28u64) != zero_v,
-        )
-        if nz == 0u32 {
-            w += 32u64
-            continue
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base) != zero_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 4u64) != zero_v,
+        ).to_u64()
+        let m2 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 8u64) != zero_v,
+        ).to_u64()
+        let m3 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 12u64) != zero_v,
+        ).to_u64()
+        let m4 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 16u64) != zero_v,
+        ).to_u64()
+        let m5 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 20u64) != zero_v,
+        ).to_u64()
+        let m6 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 24u64) != zero_v,
+        ).to_u64()
+        let m7 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 28u64) != zero_v,
+        ).to_u64()
+        let nz = m0
+            | (m1 << 4u64)
+            | (m2 << 8u64)
+            | (m3 << 12u64)
+            | (m4 << 16u64)
+            | (m5 << 20u64)
+            | (m6 << 24u64)
+            | (m7 << 28u64)
+        while nz != 0u64 && drained < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            drained = vm_dirty_drain_word(mut bitset, base + wi, mut out_vpns, drained, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 32u64
-        while w < group_end && drained < cap {
-            drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
-            w += 1u64
-        }
+        w = base + 32u64
     }
     while w + 16u64 <= full_words && drained < cap {
-        let nz = std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 4u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 8u64) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 12u64) != zero_v,
-        )
-        if nz == 0u32 {
-            w += 16u64
-            continue
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base) != zero_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 4u64) != zero_v,
+        ).to_u64()
+        let m2 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 8u64) != zero_v,
+        ).to_u64()
+        let m3 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 12u64) != zero_v,
+        ).to_u64()
+        let nz = m0 | (m1 << 4u64) | (m2 << 8u64) | (m3 << 12u64)
+        while nz != 0u64 && drained < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            drained = vm_dirty_drain_word(mut bitset, base + wi, mut out_vpns, drained, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 16u64
-        while w < group_end && drained < cap {
-            drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
-            w += 1u64
-        }
+        w = base + 16u64
     }
     while w + 8u64 <= full_words && drained < cap {
-        let nz = std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w) != zero_v,
-        ) | std.simd.boolx4.bitmask(
-            std.simd.u64x4.load_slice(bitset, w + 4u64) != zero_v,
-        )
-        if nz == 0u32 {
-            w += 8u64
-            continue
+        let base = w
+        let m0 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base) != zero_v,
+        ).to_u64()
+        let m1 = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base + 4u64) != zero_v,
+        ).to_u64()
+        let nz = m0 | (m1 << 4u64)
+        while nz != 0u64 && drained < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            drained = vm_dirty_drain_word(mut bitset, base + wi, mut out_vpns, drained, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 8u64
-        while w < group_end && drained < cap {
-            drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
-            w += 1u64
-        }
+        w = base + 8u64
     }
     while w + 4u64 <= full_words && drained < cap {
-        let words_v = std.simd.u64x4.load_slice(bitset, w)
-        if std.simd.boolx4.bitmask(words_v != zero_v) == 0u32 {
-            w += 4u64
-            continue
+        let base = w
+        let nz = std.simd.boolx4.bitmask(
+            std.simd.u64x4.load_slice(bitset, base) != zero_v,
+        ).to_u64()
+        while nz != 0u64 && drained < cap {
+            let wi = std.u64.trailing_zeros(nz)
+            drained = vm_dirty_drain_word(mut bitset, base + wi, mut out_vpns, drained, cap)
+            nz = nz & (nz - 1u64)
         }
-        let group_end = w + 4u64
-        while w < group_end && drained < cap {
-            drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)
-            w += 1u64
-        }
+        w = base + 4u64
     }
     while w < full_words && drained < cap {
         drained = vm_dirty_drain_word(mut bitset, w, mut out_vpns, drained, cap)

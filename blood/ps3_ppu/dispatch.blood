@@ -632,16 +632,17 @@ pub fn ppu_interp_step(
                 144 => {
                     // mtcrf
                     let fxm = (insn >> 12u32) & 0xFFu32
+                    let val = ctx.gpr[rs].to_u32()
                     if fxm == 0xFFu32 {
-                        ctx.cr = ctx.gpr[rs].to_u32()
+                        ctx.cr = val
                     } else {
-                        let val = ctx.gpr[rs].to_u32()
-                        for f in 0u32..8u32 {
-                            if ((fxm >> (7u32 - f)) & 1u32) != 0u32 {
-                                let nib = ((val >> (28u32 - f * 4u32)) & 0xFu32).to_u8()
-                                ctx.cr_set(f, nib)
-                            }
-                        }
+                        // Spread FXM bit k to nibble mask bits 4k..4k+3.
+                        let x = fxm
+                        let y = (x | (x << 12u32)) & 0x000F000Fu32
+                        let z = (y | (y << 6u32)) & 0x03030303u32
+                        let s = (z | (z << 3u32)) & 0x11111111u32
+                        let nib_mask = s * 0xFu32
+                        ctx.cr = (ctx.cr & (nib_mask ^ 0xFFFFFFFFu32)) | (val & nib_mask)
                     }
                 }
                 149 => {

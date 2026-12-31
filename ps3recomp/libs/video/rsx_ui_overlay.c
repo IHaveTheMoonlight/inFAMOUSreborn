@@ -60,10 +60,16 @@ typedef struct { float u0, v0, u1, v1; } UGlyphUV;
 #endif
 #if defined(_MSC_VER)
 #define UIOV_INLINE static __forceinline
+#define UIOV_NOINLINE __declspec(noinline)
+#define UIOV_COLD
 #elif defined(__GNUC__) || defined(__clang__)
 #define UIOV_INLINE static inline __attribute__((always_inline))
+#define UIOV_NOINLINE __attribute__((noinline))
+#define UIOV_COLD __attribute__((cold))
 #else
 #define UIOV_INLINE static inline
+#define UIOV_NOINLINE
+#define UIOV_COLD
 #endif
 
 /* ---------------- font asset ---------------- */
@@ -77,6 +83,8 @@ static unsigned short* s_i_ht;           /* open-addressing hash for icon glyphs
 static unsigned s_t_mask, s_i_mask;
 static const UGlyph*   s_space_gl;
 static const UGlyphUV* s_space_uv;
+static float    s_ascii_adv[128];        /* precomputed advances (space fallback baked in) */
+static float    s_space_adv;
 static float    s_white_u, s_white_v;
 static unsigned char* s_pix;             /* RGBA8 atlas (freed after upload) */
 
@@ -87,7 +95,7 @@ static unsigned uiov_pow2_cap(unsigned count)
     return cap;
 }
 
-static void uiov_font_tables_free(void)
+static UIOV_NOINLINE UIOV_COLD void uiov_font_tables_free(void)
 {
     free(s_gl); free(s_gl_uv); free(s_t_ht); free(s_i_ht); free(s_pix);
     s_gl = NULL; s_gl_uv = NULL; s_t_ht = NULL; s_i_ht = NULL; s_pix = NULL;
@@ -95,7 +103,7 @@ static void uiov_font_tables_free(void)
     s_t_mask = s_i_mask = 0;
 }
 
-static int font_try(const char* path)
+static UIOV_NOINLINE UIOV_COLD int font_try(const char* path)
 {
     FILE* f = fopen(path, "rb");
     if (!f) return 0;
@@ -149,11 +157,16 @@ static int font_try(const char* path)
             s_i_ht[slot] = (unsigned short)(i + 1u);
         }
     }
+    s_space_adv = s_space_gl ? (float)s_space_gl->adv : 0.0f;
+    for (unsigned i = 0; i < 128u; i++) {
+        const unsigned short ai = s_ascii_idx[i];
+        s_ascii_adv[i] = ai != 0xFFFFu ? (float)s_gl[ai].adv : s_space_adv;
+    }
     fprintf(stderr, "[uiov] dialog font loaded: %s (%u text + %u icon glyphs)\n", path, s_nt, s_ni);
     return 1;
 }
 
-static int font_load(void)
+static UIOV_NOINLINE UIOV_COLD int font_load(void)
 {
     if (s_font_state) return s_font_state > 0;
     s_font_state = -1;
@@ -170,6 +183,10 @@ static int font_load(void)
     }
     fprintf(stderr, "[uiov] no assets\\ui_font.bin (run infamous-recomp\\tools\\extract_ui_font.py) -> MessageBox dialogs\n");
     return 0;
+}
+UIOV_INLINE int font_ready(void)
+{
+    return UIOV_LIKELY(s_font_state != 0) ? (s_font_state > 0) : font_load();
 }
 
 UIOV_INLINE int glyph_idx(unsigned code, int icon)
@@ -237,7 +254,7 @@ static void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULON
 
 int uiov_dialog_available(void)
 {
-    if (!font_load()) return 0;
+    if (!font_ready()) return 0;
     ULONGLONG now = GetTickCount64();
     return s_last_draw_ms && now - s_last_draw_ms < 1500;   /* the renderer is presenting frames */
 }
@@ -527,6 +544,21 @@ UIOV_INLINE void rect(float x0, float y0, float x1, float y1, const float c0[4],
 {
     quad_uv(x0, y0, x1, y1, s_white_u, s_white_v, s_white_u, s_white_v, c0, c1, horiz);
 }
+/* Single-colour textured quad (glyphs/icons): same vertex layout as quad_uv with c0==c1, horiz=0. */
+UIOV_INLINE void quad_solid(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
+                            const float c[4])
+{
+    if (UIOV_UNLIKELY(s_nv + 6 > s_vcap)) return;
+    const float r = c[0], g = c[1], b = c[2], a = c[3];
+    UVert* o = s_v + s_nv;
+    o[0].x = x0; o[0].y = y0; o[0].u = u0; o[0].v = v0; o[0].r = r; o[0].g = g; o[0].b = b; o[0].a = a;
+    o[1].x = x1; o[1].y = y0; o[1].u = u1; o[1].v = v0; o[1].r = r; o[1].g = g; o[1].b = b; o[1].a = a;
+    o[2].x = x0; o[2].y = y1; o[2].u = u0; o[2].v = v1; o[2].r = r; o[2].g = g; o[2].b = b; o[2].a = a;
+    o[3] = o[2];
+    o[4] = o[1];
+    o[5].x = x1; o[5].y = y1; o[5].u = u1; o[5].v = v1; o[5].r = r; o[5].g = g; o[5].b = b; o[5].a = a;
+    s_nv += 6;
+}
 UIOV_INLINE void rgba(float o[4], float r, float g, float b, float a) { o[0] = r; o[1] = g; o[2] = b; o[3] = a; }
 
 UIOV_INLINE unsigned utf8_next(const unsigned char** p)
@@ -547,19 +579,17 @@ UIOV_INLINE unsigned map_char(unsigned c)
 static float text_width(const char* s, int n, float size)
 {
     float w = 0; const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
-    const unsigned short* ascii = s_ascii_idx;
+    const float* const aadv = s_ascii_adv;
     while (p < e && *p) {
         const unsigned char ch = *p;
-        const UGlyph* g;
         if (UIOV_LIKELY(ch < 0x80u)) {
             p++;
-            const unsigned short ai = ascii[ch];
-            g = UIOV_LIKELY(ai != 0xFFFFu) ? &s_gl[ai] : s_space_gl;
+            w += aadv[ch];
         } else {
             const int gi = glyph_idx(map_char(utf8_next(&p)), 0);
-            g = gi >= 0 ? &s_gl[gi] : s_space_gl;
+            const UGlyph* g = gi >= 0 ? &s_gl[gi] : s_space_gl;
+            if (g) w += g->adv;
         }
-        if (g) w += g->adv;
     }
     return w * size / s_tline;
 }
@@ -567,24 +597,26 @@ static void text_draw(const char* s, int n, float x, float y, float size, const 
 {
     const float sc = size / s_tline; float pen = x;
     const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
-    const unsigned short* ascii = s_ascii_idx;
+    const unsigned short* const ascii = s_ascii_idx;
+    const UGlyph* const gl = s_gl;
+    const UGlyphUV* const uvtab = s_gl_uv;
     while (p < e && *p) {
         const unsigned char ch = *p;
         const UGlyph* g; const UGlyphUV* uv;
         if (UIOV_LIKELY(ch < 0x80u)) {
             p++;
             const unsigned short ai = ascii[ch];
-            if (UIOV_LIKELY(ai != 0xFFFFu)) { g = &s_gl[ai]; uv = &s_gl_uv[ai]; }
+            if (UIOV_LIKELY(ai != 0xFFFFu)) { g = &gl[ai]; uv = &uvtab[ai]; }
             else { g = s_space_gl; uv = s_space_uv; }
         } else {
             const int gi = glyph_idx(map_char(utf8_next(&p)), 0);
-            if (gi >= 0) { g = &s_gl[gi]; uv = &s_gl_uv[gi]; }
+            if (gi >= 0) { g = &gl[gi]; uv = &uvtab[gi]; }
             else { g = s_space_gl; uv = s_space_uv; }
         }
         if (!g) continue;
         if (g->w > 2 && g->h > 2) {
             float x0 = pen + g->xo * sc, y0 = y + g->yo * sc;
-            quad_uv(x0, y0, x0 + g->w * sc, y0 + g->h * sc, uv->u0, uv->v0, uv->u1, uv->v1, col, col, 0);
+            quad_solid(x0, y0, x0 + g->w * sc, y0 + g->h * sc, uv->u0, uv->v0, uv->u1, uv->v1, col);
         }
         pen += g->adv * sc;
     }
@@ -594,12 +626,12 @@ static float icon_draw(unsigned code, float x, float y, float size, float alpha)
     const int gi = glyph_idx(code, 1); if (gi < 0) return 0;
     const UGlyph* g = &s_gl[gi]; const UGlyphUV* uv = &s_gl_uv[gi];
     float sc = size / s_iline, c[4]; rgba(c, 1, 1, 1, alpha);
-    quad_uv(x, y, x + g->w * sc, y + g->h * sc, uv->u0, uv->v0, uv->u1, uv->v1, c, c, 0);
+    quad_solid(x, y, x + g->w * sc, y + g->h * sc, uv->u0, uv->v0, uv->u1, uv->v1, c);
     return g->adv * sc;
 }
 
 /* word-wrap into at most 12 lines: (start, len) pairs */
-static int wrap(const char* msg, float size, float maxw, int st[12], int ln[12])
+static UIOV_NOINLINE int wrap(const char* msg, float size, float maxw, int st[12], int ln[12])
 {
     int n = 0, len = (int)strlen(msg), i = 0;
     while (i < len && n < 12) {
@@ -625,7 +657,7 @@ static BtnRect s_br[2];          /* last drawn button rects (mouse hit test), re
 static int s_nb;
 
 /* Builds the dialog; returns the button hit rectangles (virtual px). */
-static int build_dialog(const char* msg, int kind, int sel, float alpha, float grow, BtnRect* br)
+static UIOV_NOINLINE int build_dialog(const char* msg, int kind, int sel, float alpha, float grow, BtnRect* br)
 {
     (void)grow;   /* draw the complete dialog on its first frame (no blank band if frames stall) */
     if (!(alpha > 0.0f)) return 0;
@@ -694,7 +726,7 @@ static UVert* s_vbmap[UIOV_FRAMES];
 static UINT64 s_vb_va[UIOV_FRAMES];
 static unsigned s_vbi;
 
-static int gfx_init(ID3D12Device* dev, DXGI_FORMAT rtfmt)
+static UIOV_NOINLINE UIOV_COLD int gfx_init(ID3D12Device* dev, DXGI_FORMAT rtfmt)
 {
     if (s_gfx_state) return s_gfx_state > 0;
     s_gfx_state = -1;
@@ -796,6 +828,10 @@ static int gfx_init(ID3D12Device* dev, DXGI_FORMAT rtfmt)
     fprintf(stderr, "[uiov] in-game dialog renderer ready\n");
     return 1;
 }
+UIOV_INLINE int gfx_ready(ID3D12Device* dev, DXGI_FORMAT rtfmt)
+{
+    return UIOV_LIKELY(s_gfx_state != 0) ? (s_gfx_state > 0) : gfx_init(dev, rtfmt);
+}
 
 /* Called by the D3D12 backend once per presented frame, with the backbuffer bound-able as RTV
  * and in RENDER_TARGET state. Leaves the command list with our root signature/heap bound;
@@ -869,7 +905,7 @@ static int mi_match(const MItem* m, const char* v)
     }
     return -1;
 }
-static void menu_apply(int i, HWND hwnd)
+static UIOV_NOINLINE void menu_apply(int i, HWND hwnd)
 {
     const MItem* m = &s_mi[i]; const char* v = m->val[m->cur];
     _putenv_s(m->key, v);
@@ -879,7 +915,7 @@ static void menu_apply(int i, HWND hwnd)
     else if (!strcmp(m->key, "KBM_GLYPHS")) g_ui_kbm_glyphs = atoi(v);
     else if (!strcmp(m->key, "PAD_MOUSE_SPEED")) g_ui_mouse_speed = atoi(v);
 }
-static void menu_save(void)
+static UIOV_NOINLINE UIOV_COLD void menu_save(void)
 {
     FILE* f = fopen("settings.ini", "w");
     if (!f) { fprintf(stderr, "[settings] could not write settings.ini\n"); return; }
@@ -888,7 +924,7 @@ static void menu_save(void)
     fclose(f);
     fprintf(stderr, "[settings] saved settings.ini\n");
 }
-static void menu_init(HWND hwnd)
+static UIOV_NOINLINE UIOV_COLD void menu_init(HWND hwnd)
 {
     s_menu_inited = 1;
     for (int i = 0; i < MI_N; i++) {
@@ -906,20 +942,20 @@ static void menu_init(HWND hwnd)
       if (f) { fclose(f);
           for (int i = 0; i < MI_N; i++) if (!s_mi[i].restart) menu_apply(i, hwnd); } }
 }
-static void menu_open(void)
+static UIOV_NOINLINE void menu_open(void)
 {
     s_menu_open = 1; g_uiov_menu_open = 1; s_menu_sel = 0; s_menu_confirm = 0; s_menu_t_open = GetTickCount64();
     s_menu_prev = 0xFFFFFFFFu;
     fprintf(stderr, "[settings] menu open\n");
 }
-static void menu_close(void)
+static UIOV_NOINLINE void menu_close(void)
 {
     s_menu_open = 0; g_uiov_menu_open = 0; s_menu_close_ms = GetTickCount64(); s_menu_need_clear = 1; s_menu_quitonly = 0;
     int dirty = 0; for (int i = 0; i < MI_N; i++) if (s_mi[i].cur != s_mi[i].saved) dirty = 1;
     if (dirty) { menu_save(); for (int i = 0; i < MI_N; i++) s_mi[i].saved = s_mi[i].cur; }
     fprintf(stderr, "[settings] menu closed\n");
 }
-static void menu_change(int i, int d, HWND hwnd)
+static UIOV_NOINLINE void menu_change(int i, int d, HWND hwnd)
 {
     MItem* m = &s_mi[i];
     m->cur = (m->cur + d + m->n) % m->n;
@@ -938,13 +974,13 @@ static int mouse_virt(HWND hwnd, unsigned bbw, unsigned bbh, float* vx, float* v
     return 1;
 }
 /* returns 1 when the menu (or the hint) wants to draw this frame */
-static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG now)
+static UIOV_NOINLINE int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG now)
 {
     if (!s_menu_inited) menu_init(hwnd);
     static int f10_was, sel_was, lb_was, rb_was;
     const int f10 = 0;   /* F10 = trainer page now; Settings opens from the pause menu (g_uiov_request) */
-    const int paused = g_uiov_paused_fn ? g_uiov_paused_fn() : 0;
     if (!s_menu_open) {
+        const int paused = g_uiov_paused_fn ? g_uiov_paused_fn() : 0;
         int open = f10 && !f10_was;
         /* v195: the pause menu's own "Settings" / "Quit Game" entries (native, stubs.cpp) ask for us */
         const int req = g_uiov_request;
@@ -1036,7 +1072,7 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG no
 }
 /* v238 PAUSE WATERMARK: faint centred title in the pause screen's empty top black bar (the game draws nothing there).
  * UI_WATERMARK=<text> overrides it, UI_WATERMARK=0 turns it off; UI_WATERMARK_ALPHA (default 0.22). Fades in 0.3 s. */
-static void build_watermark(void)
+static UIOV_NOINLINE void build_watermark(void)
 {
     static const char* txt = NULL; static float a_max = 0.22f, w = 0.0f; static int tlen = 0;
     if (!txt) { const char* e = getenv("UI_WATERMARK"); txt = (e && *e) ? e : "Infamous Reborn";
@@ -1054,7 +1090,7 @@ static void build_watermark(void)
     float c[4]; rgba(c, 1.0f, 1.0f, 1.0f, a_max * k);
     text_draw(txt, tlen, (s_vw - w) * 0.5f, 42.0f - sz * 0.62f, sz, c);   /* bar = top ~80 of 720 */
 }
-static void build_hint(void)
+static UIOV_NOINLINE void build_hint(void)
 {
     const char* t = "Back   Settings & Quit";
     float sz = 22.0f, w = text_width(t, (int)strlen(t), sz), x1 = s_vw - 40.0f, x0 = x1 - w - 32.0f, y0 = 30.0f, y1 = y0 + 40.0f;   /* top-right: the game's pause screen keeps that black bar empty */
@@ -1065,7 +1101,7 @@ static void build_hint(void)
     text_draw(t, (int)strlen(t), x0 + 16.0f, y0 + 20.0f - sz * 0.62f, sz, wt);
     s_hint_r[0] = x0; s_hint_r[1] = y0; s_hint_r[2] = x1; s_hint_r[3] = y1;
 }
-static void build_menu(void)
+static UIOV_NOINLINE void build_menu(void)
 {
     static const float BLUE[3] = { 0.36f, 0.72f, 1.0f };
     /* v243K: rows shrink when the list grows (720-unit virtual height): 40 units / 26 pt up to 11 rows */
@@ -1168,18 +1204,18 @@ static void tr_move(const uiov_trainer_api* t, int n, int d)
     for (int k = 0; k < n; k++) { i = (i + d + n) % n; if (tr_selectable(t, i)) { s_tr_sel = i; return; } }
     s_tr_sel = -1;
 }
-static void tr_open(void)
+static UIOV_NOINLINE void tr_open(void)
 {
     s_tr_open = 1; g_uiov_menu_open = 1; s_tr_t_open = GetTickCount64(); s_tr_prev = 0xFFFFFFFFu; s_tr_rep_key = 0;
     fprintf(stderr, "[trainer] open\n");
 }
-static void tr_close(void)
+static UIOV_NOINLINE void tr_close(void)
 {
     s_tr_open = 0; g_uiov_menu_open = 0; s_tr_close_ms = GetTickCount64(); s_tr_need_clear = 1;
     fprintf(stderr, "[trainer] closed\n");
 }
 /* returns 1 when the page (or the active-cheat line) wants to draw this frame */
-static int tr_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG now)
+static UIOV_NOINLINE int tr_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG now)
 {
     const uiov_trainer_api* t = g_uiov_trainer;
     static int f10_was, lb_was, rb_was;
@@ -1233,7 +1269,7 @@ static int tr_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG now)
       lb_was = lb; rb_was = rb; }
     return 1;
 }
-static void build_trainer(void)
+static UIOV_NOINLINE void build_trainer(void)
 {
     const uiov_trainer_api* t = g_uiov_trainer;
     if (!t) return;
@@ -1303,7 +1339,7 @@ static unsigned s_trhud_nv;
 static char s_trhud_txt[128];
 static float s_trhud_vw = -1.0f;
 static int s_trhud_valid;
-static void tr_hud_build(void)
+static UIOV_NOINLINE void tr_hud_build(void)
 {
     if (!s_tr_hud_on || !s_tr_hud[0]) return;
     if (UIOV_UNLIKELY(!s_trhud_valid || s_trhud_vw != s_vw || strcmp(s_tr_hud, s_trhud_txt) != 0)) {
@@ -1325,11 +1361,11 @@ static void tr_hud_build(void)
         s_nv += s_trhud_nv;
     }
 }
-static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
+static UIOV_NOINLINE void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
 /* v212 F1 FPS counter: frames this overlay was drawn for (= presented guest frames), averaged over 0.5 s, top-left. */
 volatile int g_uiov_show_fps = 1;
 static double s_fps_val = 0.0;
-static void fps_tick(void)
+UIOV_INLINE void fps_tick(void)
 {
     static LARGE_INTEGER f, t0; static LONGLONG half; static unsigned n = 0;
     LARGE_INTEGER t; QueryPerformanceCounter(&t);
@@ -1353,7 +1389,7 @@ static float     c_fps_w = 0.0f;
 static char      c_badge_txt[64];
 static int       c_badge_len = 0, c_badge_on = -1;
 static float     c_badge_w = 0.0f;
-static void fps_build_raw(int tier, int badge_on)
+static UIOV_NOINLINE void fps_build_raw(int tier, int badge_on)
 {
     const float sz = 26.0f;
     float bg[4], fg[4];
@@ -1416,11 +1452,12 @@ static void fps_build(void)
         s_nv += s_fps_nv;
     }
 }
-static void toast_build(ULONGLONG now)
+static UIOV_NOINLINE void toast_build(ULONGLONG now)
 {
-    if (s_cs_ready != 2 || !s_toast_busy) return;
+    if (UIOV_UNLIKELY(s_cs_ready != 2 || !s_toast_busy)) return;
     char msg[192];
     float alpha = 0.0f;
+    int len = 0;
     lock();
     if (!T.active) { s_toast_busy = 0; unlock(); return; }
     ULONGLONG elapsed = now >= T.t_start ? (now - T.t_start) : 0;
@@ -1430,10 +1467,12 @@ static void toast_build(ULONGLONG now)
     if (elapsed < 150) alpha = (float)elapsed / 150.0f;
     else if (T.duration - elapsed < 300) alpha = (float)(T.duration - elapsed) / 300.0f;
     else alpha = 1.0f;
-    memcpy(msg, T.msg, sizeof(msg));
+    len = (int)strlen(T.msg);
+    if (len >= (int)sizeof(msg)) len = (int)sizeof(msg) - 1;
+    memcpy(msg, T.msg, (size_t)len + 1u);
+    msg[len] = '\0';
     unlock();
 
-    const int len = (int)strlen(msg);
     if (!len || alpha <= 0.0f) return;
     const float sz = 21.0f;
     const float tw = text_width(msg, len, sz);
@@ -1448,7 +1487,7 @@ static void toast_build(ULONGLONG now)
     text_draw(msg, len, x0 + 22.0f, y0 + bh * 0.5f - sz * 0.60f, sz, fg);
 }
 
-static void sd_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
+static UIOV_NOINLINE void sd_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
 {
     if (!S.active && !S.held) return;
     const int fg = hwnd && GetForegroundWindow() == hwnd;
@@ -1502,10 +1541,10 @@ static void sd_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLON
     }
 }
 
-static void build_savedata_picker(int is_save, int count, int sel, int scroll,
-                                  const char titles[][128], const char subs[][128],
-                                  const char dates[][64], float alpha,
-                                  BtnRect out_br[8], int* out_nb)
+static UIOV_NOINLINE void build_savedata_picker(int is_save, int count, int sel, int scroll,
+                                                const char titles[][128], const char subs[][128],
+                                                const char dates[][64], float alpha,
+                                                BtnRect out_br[8], int* out_nb)
 {
     float dim[4], bg[4], bd[4], hdr[4], row_bg[4], row_sel[4], row_bd[4], fg[4], sub_c[4], dim_c[4];
     rgba(dim, 0, 0, 0, 0.58f * alpha);
@@ -1545,16 +1584,16 @@ static void build_savedata_picker(int is_save, int count, int sel, int scroll,
         out_br[nb].x0 = rx0; out_br[nb].y0 = ry; out_br[nb].x1 = rx1; out_br[nb].y1 = ry + row_h;
         nb++;
 
-        const int tlen = (int)strlen(titles[idx]);
-        text_draw(titles[idx], tlen, rx0 + 16.0f, ry + 10.0f, 20.0f, fg);
-        if (subs[idx][0]) {
-            const int slen = (int)strlen(subs[idx]);
-            text_draw(subs[idx], slen, rx0 + 16.0f, ry + 34.0f, 14.0f, sub_c);
+        const int tlen = (int)strlen(titles[i]);
+        text_draw(titles[i], tlen, rx0 + 16.0f, ry + 10.0f, 20.0f, fg);
+        if (subs[i][0]) {
+            const int slen = (int)strlen(subs[i]);
+            text_draw(subs[i], slen, rx0 + 16.0f, ry + 34.0f, 14.0f, sub_c);
         }
-        if (dates[idx][0]) {
-            const int dlen = (int)strlen(dates[idx]);
-            const float dw = text_width(dates[idx], dlen, 14.0f);
-            text_draw(dates[idx], dlen, rx1 - dw - 16.0f, ry + 20.0f, 14.0f, dim_c);
+        if (dates[i][0]) {
+            const int dlen = (int)strlen(dates[i]);
+            const float dw = text_width(dates[i], dlen, 14.0f);
+            text_draw(dates[i], dlen, rx1 - dw - 16.0f, ry + 20.0f, 14.0f, dim_c);
         }
         ry += row_h + row_gap;
     }
@@ -1564,19 +1603,18 @@ static void build_savedata_picker(int is_save, int count, int sel, int scroll,
     *out_nb = nb;
 }
 
-static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
-static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, int font_ok, ULONGLONG now)
+UIOV_INLINE void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, int font_ok, ULONGLONG now)
 {
-    if ((!g_uiov_show_fps && !s_toast_busy) || !font_ok || !gfx_init(dev, rtfmt)) return;
+    if ((!g_uiov_show_fps && !s_toast_busy) || !font_ok || !gfx_ready(dev, rtfmt)) return;
     s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
     s_vbi = (s_vbi + 1) % UIOV_FRAMES;
     s_v = s_vbmap[s_vbi]; s_nv = 0;
     fps_build();
-    toast_build(now);
+    if (s_toast_busy) toast_build(now);
     if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
 }
 /* Shared input handling for the modal dialog; caller holds s_cs. */
-static void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
+static UIOV_NOINLINE void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
 {
     if (!D.active && !D.held) return;
     const int fg = hwnd && GetForegroundWindow() == hwnd;
@@ -1626,9 +1664,9 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
                  unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, HWND hwnd)
 {
     fps_tick();   /* v212 */
-    if (hwnd) s_last_hwnd = hwnd;
-    if (bbw && bbh) { s_last_bbw = bbw; s_last_bbh = bbh; }
-    const int font_ok = font_load();
+    if (hwnd && hwnd != s_last_hwnd) s_last_hwnd = hwnd;
+    if (bbw && bbh && (bbw != s_last_bbw || bbh != s_last_bbh)) { s_last_bbw = bbw; s_last_bbh = bbh; }
+    const int font_ok = font_ready();
     const ULONGLONG now = GetTickCount64();
     /* In-game Save/Load slot picker takes priority over pause/trainer menus. */
     if (s_cs_ready == 2 && s_sd_busy) {
@@ -1641,14 +1679,21 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
             unlock();
         } else {
             int is_save = S.is_save, count = S.count, sel = S.sel, scroll = S.scroll;
-            char titles[UIOV_SD_MAX][128], subs[UIOV_SD_MAX][128], dates[UIOV_SD_MAX][64];
-            memcpy(titles, S.title, (size_t)count * sizeof(titles[0]));
-            memcpy(subs, S.sub, (size_t)count * sizeof(subs[0]));
-            memcpy(dates, S.date, (size_t)count * sizeof(dates[0]));
+            /* Only the visible rows (at most 7) are needed by the builder: copy that window instead of all slots. */
+            const int vis = count < 7 ? count : 7;
+            int ncopy = count - scroll;
+            if (ncopy > vis) ncopy = vis;
+            if (ncopy < 0) ncopy = 0;
+            char titles[7][128], subs[7][128], dates[7][64];
+            if (ncopy > 0) {
+                memcpy(titles, S.title + scroll, (size_t)ncopy * sizeof(titles[0]));
+                memcpy(subs, S.sub + scroll, (size_t)ncopy * sizeof(subs[0]));
+                memcpy(dates, S.date + scroll, (size_t)ncopy * sizeof(dates[0]));
+            }
             float t = (now - S.t_open) / 160.0f; if (t > 1.0f) t = 1.0f;
             float alpha = 1.0f - (1.0f - t) * (1.0f - t);
             unlock();
-            if (font_ok && gfx_init(dev, rtfmt)) {
+            if (font_ok && gfx_ready(dev, rtfmt)) {
                 s_vbi = (s_vbi + 1) % UIOV_FRAMES;
                 s_v = s_vbmap[s_vbi]; s_nv = 0;
                 s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
@@ -1660,7 +1705,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
                 if (s_sd_nb) memcpy(s_sd_br, br, sizeof(BtnRect) * (size_t)s_sd_nb);
                 unlock();
                 fps_build();
-                toast_build(now);
+                if (s_toast_busy) toast_build(now);
                 if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
             }
             return;
@@ -1671,7 +1716,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
         const int fg = hwnd && GetForegroundWindow() == hwnd;
         int want = s_menu_open ? 0 : tr_tick(hwnd, bbw, bbh, fg, now);   /* F10 trainer page / active-cheat line */
         if (!s_tr_open) want |= menu_tick(hwnd, bbw, bbh, fg, now);
-        if (want && gfx_init(dev, rtfmt)) {
+        if (want && gfx_ready(dev, rtfmt)) {
             s_last_draw_ms = now;
             s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
             s_vbi = (s_vbi + 1) % UIOV_FRAMES;
@@ -1680,13 +1725,17 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
             else if (s_menu_open) build_menu();
             else { if (s_hint_on) build_hint(); if (s_wm_on) build_watermark(); else tr_hud_build(); }   /* v238 */
             fps_build();   /* v212 */
-            toast_build(now);
+            if (s_toast_busy) toast_build(now);
             if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
             return;
         }
     }
     s_last_draw_ms = now;
-    if (s_cs_ready != 2 || !s_dialog_busy) { fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok, now); return; }   /* no dialog was ever opened / idle */
+    if (s_cs_ready != 2 || !s_dialog_busy) {
+        if (!g_uiov_show_fps && !s_toast_busy) return;   /* idle fast exit: nothing to draw */
+        fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok, now);
+        return;
+    }
     lock();
     int active = D.active;
     float a_close = 0.0f;
@@ -1716,7 +1765,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     } else { memcpy(msg, D.last_msg, sizeof msg); kind = D.last_kind; sel = D.last_sel; alpha = a_close; }
     unlock();
 
-    if (!font_ok || !gfx_init(dev, rtfmt)) return;
+    if (!font_ok || !gfx_ready(dev, rtfmt)) return;
     s_vbi = (s_vbi + 1) % UIOV_FRAMES;
     s_v = s_vbmap[s_vbi]; s_nv = 0;
     s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
@@ -1728,11 +1777,11 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     if (s_nb) memcpy(s_br, br, sizeof(BtnRect) * s_nb);
     unlock();
     fps_build();   /* v212 */
-    toast_build(now);
+    if (s_toast_busy) toast_build(now);
     if (!s_nv) return;
     uiov_draw_list(cl, rtv, bbw, bbh);
 }
-static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh)
+static UIOV_NOINLINE void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh)
 {
     if (!s_tex_uploaded) {
         D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};

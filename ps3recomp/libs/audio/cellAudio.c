@@ -141,8 +141,13 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 
 #if defined(__GNUC__) || defined(__clang__)
   #define AUDIO_UNUSED __attribute__((unused))
+  #define AUDIO_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+  #define AUDIO_UNUSED
+  #define AUDIO_NOINLINE __declspec(noinline)
 #else
   #define AUDIO_UNUSED
+  #define AUDIO_NOINLINE
 #endif
 
 /* Per-port audio buffer allocated on the host side.
@@ -2023,12 +2028,10 @@ static inline void audio_dot_energy_stride2_stereo_d(const float* a, const float
     __m256d vc = _mm256_setzero_pd();
     __m256d ve = _mm256_setzero_pd();
     for (; i + 2 <= n_pairs; i += 2) {
-        const __m128 fa = _mm_castpd_ps(_mm_unpacklo_pd(
-            _mm_load_sd((const double*)(const void*)(a + i * 4)),
-            _mm_load_sd((const double*)(const void*)(a + i * 4 + 4))));
-        const __m128 fb = _mm_castpd_ps(_mm_unpacklo_pd(
-            _mm_load_sd((const double*)(const void*)(b + i * 4)),
-            _mm_load_sd((const double*)(const void*)(b + i * 4 + 4))));
+        /* Two contiguous stereo frames are four contiguous floats: one
+         * 128-bit load yields the same lanes as two 64-bit loads + unpack. */
+        const __m128 fa = _mm_loadu_ps(a + i * 4);
+        const __m128 fb = _mm_loadu_ps(b + i * 4);
         __m256d da = _mm256_cvtps_pd(fa);
         __m256d db = _mm256_cvtps_pd(fb);
         vc = _mm256_add_pd(vc, _mm256_mul_pd(da, db));
@@ -2057,14 +2060,12 @@ static inline void audio_dot_energy_stride2_stereo_d(const float* a, const float
     float64x2_t vc = vdupq_n_f64(0.0);
     float64x2_t ve = vdupq_n_f64(0.0);
     for (; i + 2 <= n_pairs; i += 2) {
-        const float32x2_t a0 = vld1_f32(a + i * 4);
-        const float32x2_t b0 = vld1_f32(b + i * 4);
-        const float32x2_t a1 = vld1_f32(a + i * 4 + 4);
-        const float32x2_t b1 = vld1_f32(b + i * 4 + 4);
-        const float64x2_t da0 = vcvt_f64_f32(a0);
-        const float64x2_t db0 = vcvt_f64_f32(b0);
-        const float64x2_t da1 = vcvt_f64_f32(a1);
-        const float64x2_t db1 = vcvt_f64_f32(b1);
+        const float32x4_t fa = vld1q_f32(a + i * 4);
+        const float32x4_t fb = vld1q_f32(b + i * 4);
+        const float64x2_t da0 = vcvt_f64_f32(vget_low_f32(fa));
+        const float64x2_t db0 = vcvt_f64_f32(vget_low_f32(fb));
+        const float64x2_t da1 = vcvt_f64_f32(vget_high_f32(fa));
+        const float64x2_t db1 = vcvt_f64_f32(vget_high_f32(fb));
         vc = vaddq_f64(vc, vmulq_f64(da0, db0));
         ve = vaddq_f64(ve, vmulq_f64(db0, db0));
         vc = vaddq_f64(vc, vmulq_f64(da1, db1));
@@ -2559,9 +2560,9 @@ static inline int audio_block_missing_sent(const float* src, u32 nfloats, int se
 {
     return sent_on ? audio_block_unwritten(src, nfloats) : audio_block_empty(src, nfloats);
 }
-static void audio_block_clear(float* src, u32 nfloats)
+static void audio_block_clear(float* src, u32 nfloats, int sent_on)
 {
-    if (audio_sent_on()) {
+    if (sent_on) {
         u32* w = (u32*)src;
         u32 i = 0;
 #if defined(__AVX2__)
@@ -2753,6 +2754,147 @@ static int audio_ports_ready(void)
     return have;
 }
 
+/* Non-direct PLC work (concealment, fade-in, history materialization).  Kept
+ * out of line so the normal per-block mixer path stays compact. */
+static PPU_MEM_NOINLINE void audio_plc_process_non_direct(int p, int hole, int blk_empty,
+                                                          float* port_out, int mode)
+{
+    const u32 NS = CELL_AUDIO_BLOCK_SAMPLES, HN = PLC_HB * NS;
+    /* H[0..HN) frames, H[HN-1] = last frame played, materialized in
+     * chronological order from the history ring. */
+    float* H = audio_plc_linear(p);
+    if (hole) {
+        const int k = s_plc_run[p];
+        if (mode == 3) {
+            /* v147 block repeat (see s_plc_hist). */
+            const u32 TW = 64, XF = 128;
+            if (k == 0 && s_plc_have[p]) {
+                double et = 0;
+                const float* tpl = &H[(HN - TW) * 2];
+                audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
+                float bestc = -2.0f; u32 bestL = HN - TW;
+                if (et <= 1e-12) {
+                    bestL = NS + XF;
+                } else {
+                    for (u32 Lp = NS + XF; Lp + TW <= HN; Lp++) {
+                        double c = 0, e = 0;
+                        audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
+                        float nc = 0.0f;
+                        if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
+                    }
+                }
+                s_plc_L[p] = bestL; s_plc_pos[p] = 0;
+                /* residual step at the join (last played frame vs the frame before the copy): removed
+                 * with a 32-frame decaying offset, so the splice starts without a click */
+                s_plc_dc[p][0] = H[(HN - 1) * 2 + 0] - H[(HN - bestL - 1) * 2 + 0];
+                s_plc_dc[p][1] = H[(HN - 1) * 2 + 1] - H[(HN - bestL - 1) * 2 + 1];
+                s_n_plc_conceal++;
+            }
+            if (s_plc_have[p] && s_plc_L[p]) {
+                const u32 Lp = s_plc_L[p];
+                for (u32 s = 0; s < NS; s++) {
+                    const u32 pos = s_plc_pos[p] + s;
+                    u32 src_i = HN - Lp + pos; while (src_i >= HN) src_i -= Lp;
+                    const float g = plc3_gain((float)k + (float)s / (float)NS);
+                    float d0 = 0, d1 = 0;
+                    if (pos < 32) { const float w = 1.0f - (float)pos / 32.0f; d0 = s_plc_dc[p][0] * w; d1 = s_plc_dc[p][1] * w; }
+                    port_out[s * 2 + 0] = (H[src_i * 2 + 0] + d0) * g;
+                    port_out[s * 2 + 1] = (H[src_i * 2 + 1] + d1) * g;
+                }
+                s_plc_pos[p] += NS;
+            }
+        } else if (mode == 2) {
+            /* v146 pitch-period loop over the last 2 blocks (A/B only; see s_plc_hist) */
+            if (k == 0 && s_plc_have[p]) {
+                const u32 TW = 64;
+                float bestc = -1e30f; u32 bestL = 0;
+                double et = 0;
+                const float* tpl = &H[(HN - TW) * 2];
+                audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
+                if (et <= 1e-12) {
+                    bestL = 40;
+                } else {
+                    for (u32 Lp = 40; Lp <= 448; Lp++) {
+                        double c = 0, e = 0;
+                        audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
+                        float nc = 0.0f;
+                        if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
+                    }
+                }
+                if (bestL == 0) bestL = NS;
+                s_plc_L[p] = bestL; s_plc_pos[p] = 0;
+                s_n_plc_conceal++;
+            }
+            if (s_plc_have[p] && s_plc_L[p]) {
+                const u32 Lp = s_plc_L[p];
+                for (u32 s = 0; s < NS; s++) {
+                    const float t = (float)k + (float)s / (float)NS;
+                    const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
+                    const u32 src_i = HN - Lp + (s_plc_pos[p] % Lp);
+                    port_out[s * 2 + 0] = H[src_i * 2 + 0] * g;
+                    port_out[s * 2 + 1] = H[src_i * 2 + 1] * g;
+                    s_plc_pos[p]++;
+                }
+            }
+        } else {
+            /* v145: last block time-reversed with a fade to zero, further missing blocks silent */
+            if (k == 0 && s_plc_have[p]) {
+                const float* L = &H[(HN - NS) * 2];
+                for (u32 s = 0; s < NS; s++) {
+                    const float g = 1.0f - (float)(s + 1) / (float)NS;
+                    port_out[s * 2 + 0] = L[(NS - 1 - s) * 2 + 0] * g;
+                    port_out[s * 2 + 1] = L[(NS - 1 - s) * 2 + 1] * g;
+                }
+                s_n_plc_conceal++;
+            }
+        }
+        s_plc_run[p]++;
+    } else if (!blk_empty || s_plc_run[p] > 0) {
+        if (s_plc_run[p] > 0) {
+            const u32 Lp = s_plc_L[p];
+            const float t0 = (float)s_plc_run[p];
+            if (mode == 3) {
+                const u32 XF = 128;
+                const float* lut = audio_plc3_xf_lut();
+                for (u32 s = 0; s < XF; s++) {
+                    const float a = lut[s];
+                    float c0 = 0, c1 = 0;
+                    if (s_plc_have[p] && Lp) {
+                        u32 src_i = HN - Lp + s_plc_pos[p] + s; while (src_i >= HN) src_i -= Lp;
+                        const float g = plc3_gain(t0 + (float)s / (float)NS);
+                        c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
+                    }
+                    port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
+                    port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
+                }
+            } else if (mode == 2) {
+                const u32 XF = 96;
+                for (u32 s = 0; s < XF; s++) {
+                    const float a = (float)(s + 1) / (float)(XF + 1);
+                    float c0 = 0, c1 = 0;
+                    if (s_plc_have[p] && Lp) {
+                        const float t = t0 + (float)s / (float)NS;
+                        const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
+                        const u32 src_i = HN - Lp + ((s_plc_pos[p] + s) % Lp);
+                        c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
+                    }
+                    port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
+                    port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
+                }
+            } else {
+                for (u32 s = 0; s < 64; s++) {
+                    const float g = (float)(s + 1) / 64.0f;
+                    port_out[s * 2 + 0] *= g; port_out[s * 2 + 1] *= g;
+                }
+            }
+            s_n_plc_fadein++;
+        }
+        s_plc_run[p] = 0;
+        audio_plc_append_block(p, port_out);   /* history: last PLC_HB delivered blocks */
+        s_plc_have[p] = 1;
+    }
+}
+
 /* Mix one block from all active ports into s_mix_buffer (stereo float).
  * Snapshot/mix/clear runs under s_audio_mutex; PLC correlation, crossfade,
  * accumulation, and clamping run unlocked to minimize mutex hold time. */
@@ -2875,12 +3017,16 @@ static void audio_mix_one_block(void)
             /* Deferred until after the mutex: s_port_tmp is mixer-thread private. */
             zero_tmp = 1;
         }
-        items[n_items].port      = (u8)p;
-        items[n_items].blk_empty = (u8)blk_empty;
-        items[n_items].hole      = (u8)hole;
-        items[n_items].zero_tmp  = (u8)zero_tmp;
-        items[n_items].direct    = (u8)direct;
-        n_items++;
+        /* Items that will be skipped by the post-unlock mix pass never enter
+         * the compact list, so n_items is also the exact mix count. */
+        if (!blk_empty || (plc_on && (hole || s_plc_run[p] > 0))) {
+            items[n_items].port      = (u8)p;
+            items[n_items].blk_empty = (u8)blk_empty;
+            items[n_items].hole      = (u8)hole;
+            items[n_items].zero_tmp  = (u8)zero_tmp;
+            items[n_items].direct    = (u8)direct;
+            n_items++;
+        }
 
         /* Firmware clears a ring-buffer block after consuming it. Besides
          * preventing stale PCM from replaying when a producer stalls, the
@@ -2891,14 +3037,15 @@ static void audio_mix_one_block(void)
         else if (s_port_recent[p] > 0) s_port_recent[p]--;
         /* A sentinel block is already all AUDIO_BE_NEG_ZERO_U32: clearing it
          * would write the same bytes back, so skip the ring write entirely. */
-        if (!cleared && !(sent_on && is_unwritten)) audio_block_clear(src, nfloats);
+        if (!cleared && !(sent_on && is_unwritten)) audio_block_clear(src, nfloats, sent_on);
 
         /* Keep the monotonic counter for tags/timestamps, but publish the
          * ring slot to the guest. SurMixer multiplies this value by the block
          * size directly; an unbounded counter walks beyond the audio buffer. */
-        port->read_index++;
+        const u64 next_index = __atomic_load_n(&port->read_index, __ATOMIC_RELAXED) + 1;
+        __atomic_store_n(&port->read_index, next_index, __ATOMIC_RELAXED);
         if (port->read_idx_addr)
-            vm_write64((u32)port->read_idx_addr, audio_idx_mod(port->read_index, nblock));
+            vm_write64((u32)port->read_idx_addr, audio_idx_mod(next_index, nblock));
     }
 
     mutex_unlock(&s_audio_mutex);
@@ -2908,16 +3055,7 @@ static void audio_mix_one_block(void)
     if (PPU_MEM_UNLIKELY(n_ring_diags > 0))
         for (int k = 0; k < n_ring_diags; k++) audio_diag_ring_map(&ring_diags[k]);
 
-    int mix_count = 0;
-    for (int k = 0; k < n_items; k++) {
-        const int p         = items[k].port;
-        const int blk_empty = items[k].blk_empty;
-        const int hole      = items[k].hole;
-        if (!plc_on && blk_empty) continue;
-        if (plc_on && blk_empty && !hole && s_plc_run[p] == 0) continue;
-        mix_count++;
-    }
-    int mix_remaining = mix_count;
+    int mix_remaining = n_items;
     int mixed_any = 0;
     int need_clamp = 0;
 
@@ -2925,9 +3063,6 @@ static void audio_mix_one_block(void)
         const int p         = items[k].port;
         const int blk_empty = items[k].blk_empty;
         const int hole      = items[k].hole;
-
-        if (!plc_on && blk_empty) continue;
-        if (plc_on && blk_empty && !hole && s_plc_run[p] == 0) continue;
         const int is_last = (mix_remaining == 1);
         mix_remaining--;
         float* port_out = items[k].direct ? audio_plc_tail_slot(p) : s_port_tmp[p];
@@ -2936,146 +3071,13 @@ static void audio_mix_one_block(void)
         if (plc_on) {
             if (plc_mode < 0) plc_mode = audio_plc_mode();
             const int mode = plc_mode;
-            const u32 NS = CELL_AUDIO_BLOCK_SAMPLES, HN = PLC_HB * NS;
             if (items[k].direct) {
                 /* Downmix already landed in the history tail slot. */
                 s_plc_run[p] = 0;
                 audio_plc_commit_slot(p);
                 s_plc_have[p] = 1;
             } else {
-                /* H[0..HN) frames, H[HN-1] = last frame played, materialized
-                 * in chronological order from the history ring. */
-                float* H = audio_plc_linear(p);
-                if (hole) {
-                    const int k = s_plc_run[p];
-                    if (mode == 3) {
-                        /* v147 block repeat (see s_plc_hist). */
-                        const u32 TW = 64, XF = 128;
-                        if (k == 0 && s_plc_have[p]) {
-                            double et = 0;
-                            const float* tpl = &H[(HN - TW) * 2];
-                            audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
-                            float bestc = -2.0f; u32 bestL = HN - TW;
-                            if (et <= 1e-12) {
-                                bestL = NS + XF;
-                            } else {
-                                for (u32 Lp = NS + XF; Lp + TW <= HN; Lp++) {
-                                    double c = 0, e = 0;
-                                    audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
-                                    float nc = 0.0f;
-                                    if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
-                                }
-                            }
-                            s_plc_L[p] = bestL; s_plc_pos[p] = 0;
-                            /* residual step at the join (last played frame vs the frame before the copy): removed
-                             * with a 32-frame decaying offset, so the splice starts without a click */
-                            s_plc_dc[p][0] = H[(HN - 1) * 2 + 0] - H[(HN - bestL - 1) * 2 + 0];
-                            s_plc_dc[p][1] = H[(HN - 1) * 2 + 1] - H[(HN - bestL - 1) * 2 + 1];
-                            s_n_plc_conceal++;
-                        }
-                        if (s_plc_have[p] && s_plc_L[p]) {
-                            const u32 Lp = s_plc_L[p];
-                            for (u32 s = 0; s < NS; s++) {
-                                const u32 pos = s_plc_pos[p] + s;
-                                u32 src_i = HN - Lp + pos; while (src_i >= HN) src_i -= Lp;
-                                const float g = plc3_gain((float)k + (float)s / (float)NS);
-                                float d0 = 0, d1 = 0;
-                                if (pos < 32) { const float w = 1.0f - (float)pos / 32.0f; d0 = s_plc_dc[p][0] * w; d1 = s_plc_dc[p][1] * w; }
-                                port_out[s * 2 + 0] = (H[src_i * 2 + 0] + d0) * g;
-                                port_out[s * 2 + 1] = (H[src_i * 2 + 1] + d1) * g;
-                            }
-                            s_plc_pos[p] += NS;
-                        }
-                    } else if (mode == 2) {
-                        /* v146 pitch-period loop over the last 2 blocks (A/B only; see s_plc_hist) */
-                        if (k == 0 && s_plc_have[p]) {
-                            const u32 TW = 64;
-                            float bestc = -1e30f; u32 bestL = 0;
-                            double et = 0;
-                            const float* tpl = &H[(HN - TW) * 2];
-                            audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
-                            if (et <= 1e-12) {
-                                bestL = 40;
-                            } else {
-                                for (u32 Lp = 40; Lp <= 448; Lp++) {
-                                    double c = 0, e = 0;
-                                    audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
-                                    float nc = 0.0f;
-                                    if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
-                                }
-                            }
-                            if (bestL == 0) bestL = NS;
-                            s_plc_L[p] = bestL; s_plc_pos[p] = 0;
-                            s_n_plc_conceal++;
-                        }
-                        if (s_plc_have[p] && s_plc_L[p]) {
-                            const u32 Lp = s_plc_L[p];
-                            for (u32 s = 0; s < NS; s++) {
-                                const float t = (float)k + (float)s / (float)NS;
-                                const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
-                                const u32 src_i = HN - Lp + (s_plc_pos[p] % Lp);
-                                port_out[s * 2 + 0] = H[src_i * 2 + 0] * g;
-                                port_out[s * 2 + 1] = H[src_i * 2 + 1] * g;
-                                s_plc_pos[p]++;
-                            }
-                        }
-                    } else {
-                        /* v145: last block time-reversed with a fade to zero, further missing blocks silent */
-                        if (k == 0 && s_plc_have[p]) {
-                            const float* L = &H[(HN - NS) * 2];
-                            for (u32 s = 0; s < NS; s++) {
-                                const float g = 1.0f - (float)(s + 1) / (float)NS;
-                                port_out[s * 2 + 0] = L[(NS - 1 - s) * 2 + 0] * g;
-                                port_out[s * 2 + 1] = L[(NS - 1 - s) * 2 + 1] * g;
-                            }
-                            s_n_plc_conceal++;
-                        }
-                    }
-                    s_plc_run[p]++;
-                } else if (!blk_empty || s_plc_run[p] > 0) {
-                    if (s_plc_run[p] > 0) {
-                        const u32 Lp = s_plc_L[p];
-                        const float t0 = (float)s_plc_run[p];
-                        if (mode == 3) {
-                            const u32 XF = 128;
-                            const float* lut = audio_plc3_xf_lut();
-                            for (u32 s = 0; s < XF; s++) {
-                                const float a = lut[s];
-                                float c0 = 0, c1 = 0;
-                                if (s_plc_have[p] && Lp) {
-                                    u32 src_i = HN - Lp + s_plc_pos[p] + s; while (src_i >= HN) src_i -= Lp;
-                                    const float g = plc3_gain(t0 + (float)s / (float)NS);
-                                    c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
-                                }
-                                port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
-                                port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
-                            }
-                        } else if (mode == 2) {
-                            const u32 XF = 96;
-                            for (u32 s = 0; s < XF; s++) {
-                                const float a = (float)(s + 1) / (float)(XF + 1);
-                                float c0 = 0, c1 = 0;
-                                if (s_plc_have[p] && Lp) {
-                                    const float t = t0 + (float)s / (float)NS;
-                                    const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
-                                    const u32 src_i = HN - Lp + ((s_plc_pos[p] + s) % Lp);
-                                    c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
-                                }
-                                port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
-                                port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
-                            }
-                        } else {
-                            for (u32 s = 0; s < 64; s++) {
-                                const float g = (float)(s + 1) / 64.0f;
-                                port_out[s * 2 + 0] *= g; port_out[s * 2 + 1] *= g;
-                            }
-                        }
-                        s_n_plc_fadein++;
-                    }
-                    s_plc_run[p] = 0;
-                    audio_plc_append_block(p, port_out);   /* history: last PLC_HB delivered blocks */
-                    s_plc_have[p] = 1;
-                }
+                audio_plc_process_non_direct(p, hole, blk_empty, port_out, mode);
             }
         }
         if (!mixed_any) {
@@ -3257,8 +3259,8 @@ static PPU_MEM_NOINLINE const float* audio_st_ov_lut(void)
 }
 /* Raised-cosine overlap-add of ST_OV stereo frames: dst = T*(1-w) + S*w.
  * 2x/4x unrolled per ISA with an exact scalar tail; bit-identical to scalar. */
-static void audio_stretch_crossfade(const float* T, const float* S,
-                                    const float* lut, float* dst)
+static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* S,
+                                                   const float* lut, float* dst)
 {
     int i = 0;
 #if defined(__AVX2__)
@@ -3966,8 +3968,8 @@ s32 cellAudioQuit(void)
      * malloc) -- just drop the references; never free() them. */
     for (int i = 0; i < CELL_AUDIO_PORT_MAX; i++) {
         s_ports[i].buffer = NULL;
-        s_ports[i].in_use = 0;
-        s_ports[i].running = 0;
+        __atomic_store_n(&s_ports[i].in_use, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_ports[i].running, 0, __ATOMIC_RELAXED);
     }
 
     mutex_destroy(&s_audio_mutex);
@@ -4003,7 +4005,7 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
     /* Find a free port slot */
     s32 found = -1;
     for (u32 i = 0; i < CELL_AUDIO_PORT_MAX; i++) {
-        if (!s_ports[i].in_use) {
+        if (!__atomic_load_n(&s_ports[i].in_use, __ATOMIC_RELAXED)) {
             found = (s32)i;
             break;
         }
@@ -4015,14 +4017,15 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
     }
 
     AudioPortSlot* port = &s_ports[found];
-    port->in_use  = 1;
     port->running = 0;
-    /* Store the decoded (host-endian) param values, not the raw BE guest bytes. */
+    /* Store the decoded (host-endian) param values, not the raw BE guest bytes.
+     * Publish in_use last (release) so lock-free getters see complete params. */
     memset(&port->param, 0, sizeof(port->param));
     port->param.nChannel = nch;
     port->param.nBlock   = nblk;
-    port->read_index  = 0;
+    __atomic_store_n(&port->read_index, 0, __ATOMIC_RELAXED);
     port->write_index = 0;
+    __atomic_store_n(&port->in_use, 1, __ATOMIC_RELEASE);
 
     /* Allocate the audio buffer in GUEST memory so portAddr/readIndexAddr are
      * real guest addresses (the game's mixer -- FMOD here -- writes PCM there
@@ -4038,7 +4041,7 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
     u32 guest_buf = 0x58000000u + (u32)found * 0x200000u;
     u32 guest_ridx = guest_buf + 0x100000u;
     if (vm_commit(guest_buf, 0x200000u) != CELL_OK) {
-        port->in_use = 0;
+        __atomic_store_n(&port->in_use, 0, __ATOMIC_RELEASE);
         mutex_unlock(&s_audio_mutex);
         return CELL_AUDIO_ERROR_AUDIOSYSTEM;
     }
@@ -4078,8 +4081,8 @@ s32 cellAudioPortClose(u32 portNum)
      * The guest window is reclaimed wholesale when vm_base is released. */
     s_ports[portNum].buffer = NULL;
 
-    s_ports[portNum].in_use  = 0;
-    s_ports[portNum].running = 0;
+    __atomic_store_n(&s_ports[portNum].in_use, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_ports[portNum].running, 0, __ATOMIC_RELAXED);
 
     mutex_unlock(&s_audio_mutex);
     return CELL_OK;
@@ -4092,14 +4095,15 @@ s32 cellAudioPortStart(u32 portNum)
     if (!s_audio_initialized)
         return CELL_AUDIO_ERROR_NOT_INIT;
 
-    if (portNum >= CELL_AUDIO_PORT_MAX || !s_ports[portNum].in_use)
+    if (portNum >= CELL_AUDIO_PORT_MAX ||
+        !__atomic_load_n(&s_ports[portNum].in_use, __ATOMIC_ACQUIRE))
         return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
 
-    if (s_ports[portNum].running)
+    if (__atomic_load_n(&s_ports[portNum].running, __ATOMIC_RELAXED))
         return CELL_AUDIO_ERROR_PORT_ALREADY_RUN;
 
     mutex_lock(&s_audio_mutex);
-    s_ports[portNum].running = 1;
+    __atomic_store_n(&s_ports[portNum].running, 1, __ATOMIC_RELEASE);
     mutex_unlock(&s_audio_mutex);
 
     return CELL_OK;
@@ -4112,14 +4116,15 @@ s32 cellAudioPortStop(u32 portNum)
     if (!s_audio_initialized)
         return CELL_AUDIO_ERROR_NOT_INIT;
 
-    if (portNum >= CELL_AUDIO_PORT_MAX || !s_ports[portNum].in_use)
+    if (portNum >= CELL_AUDIO_PORT_MAX ||
+        !__atomic_load_n(&s_ports[portNum].in_use, __ATOMIC_ACQUIRE))
         return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
 
-    if (!s_ports[portNum].running)
+    if (!__atomic_load_n(&s_ports[portNum].running, __ATOMIC_RELAXED))
         return CELL_AUDIO_ERROR_PORT_NOT_RUN;
 
     mutex_lock(&s_audio_mutex);
-    s_ports[portNum].running = 0;
+    __atomic_store_n(&s_ports[portNum].running, 0, __ATOMIC_RELEASE);
     mutex_unlock(&s_audio_mutex);
 
     return CELL_OK;
@@ -4132,22 +4137,21 @@ s32 cellAudioGetPortBlockTag(u32 portNum, u64 blockNo, u64* tag)
         return CELL_AUDIO_ERROR_NOT_INIT;
     if (portNum >= CELL_AUDIO_PORT_MAX)
         return CELL_AUDIO_ERROR_PARAM;
-    if (!s_ports[portNum].in_use)
+    AudioPortSlot* port = &s_ports[portNum];
+    if (!__atomic_load_n(&port->in_use, __ATOMIC_ACQUIRE))
         return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
     if (!tag_ea)
         return CELL_AUDIO_ERROR_PARAM;
 
-    mutex_lock(&s_audio_mutex);
-    AudioPortSlot* port = &s_ports[portNum];
-    u64 nblk = port->param.nBlock ? port->param.nBlock : 1;
-    if (blockNo >= nblk) {
-        mutex_unlock(&s_audio_mutex);
+    /* Lock-free snapshot: the mixer publishes read_index atomically, and the
+     * port params are immutable while in_use is set. */
+    const u64 nblk = port->param.nBlock ? port->param.nBlock : 1;
+    if (blockNo >= nblk)
         return CELL_AUDIO_ERROR_PARAM;
-    }
-    const u64 rem = port->read_index % nblk;
-    u64 t = port->read_index + blockNo - rem;
+    const u64 ridx = __atomic_load_n(&port->read_index, __ATOMIC_RELAXED);
+    const u64 rem = (nblk & (nblk - 1u)) == 0u ? (ridx & (nblk - 1u)) : (ridx % nblk);
+    u64 t = ridx + blockNo - rem;
     if (blockNo < rem) t += nblk;
-    mutex_unlock(&s_audio_mutex);
 
     vm_write64(tag_ea, t);
     return CELL_OK;
@@ -4160,14 +4164,13 @@ s32 cellAudioGetPortTimestamp(u32 portNum, u64 tag, u64* stamp)
         return CELL_AUDIO_ERROR_NOT_INIT;
     if (portNum >= CELL_AUDIO_PORT_MAX)
         return CELL_AUDIO_ERROR_PARAM;
-    if (!s_ports[portNum].in_use)
+    AudioPortSlot* port = &s_ports[portNum];
+    if (!__atomic_load_n(&port->in_use, __ATOMIC_ACQUIRE))
         return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
     if (!stamp_ea)
         return CELL_AUDIO_ERROR_PARAM;
 
-    mutex_lock(&s_audio_mutex);
-    u64 global_counter = s_ports[portNum].read_index;
-    mutex_unlock(&s_audio_mutex);
+    const u64 global_counter = __atomic_load_n(&port->read_index, __ATOMIC_RELAXED);
     if (tag > global_counter)
         return CELL_AUDIO_ERROR_TAG_NOT_FOUND;
 
@@ -4282,7 +4285,8 @@ s32 cellAudioGetPortConfig(u32 portNum, CellAudioPortConfig* config)
     if (!s_audio_initialized)
         return CELL_AUDIO_ERROR_NOT_INIT;
 
-    if (portNum >= CELL_AUDIO_PORT_MAX || !s_ports[portNum].in_use)
+    if (portNum >= CELL_AUDIO_PORT_MAX ||
+        !__atomic_load_n(&s_ports[portNum].in_use, __ATOMIC_ACQUIRE))
         return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
 
     if (!config)
@@ -4337,9 +4341,9 @@ s32 cellAudioPortGetStatus(u32 portNum, u32* status)
     if (portNum >= CELL_AUDIO_PORT_MAX || !status)
         return CELL_AUDIO_ERROR_PARAM;
 
-    if (!s_ports[portNum].in_use) {
+    if (!__atomic_load_n(&s_ports[portNum].in_use, __ATOMIC_ACQUIRE)) {
         vm_write32((u32)(uintptr_t)status, CELL_AUDIO_STATUS_CLOSE);
-    } else if (s_ports[portNum].running) {
+    } else if (__atomic_load_n(&s_ports[portNum].running, __ATOMIC_RELAXED)) {
         vm_write32((u32)(uintptr_t)status, CELL_AUDIO_STATUS_RUN);
     } else {
         vm_write32((u32)(uintptr_t)status, CELL_AUDIO_STATUS_READY);

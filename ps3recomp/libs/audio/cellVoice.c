@@ -39,6 +39,7 @@ typedef struct {
     u8 _pad_cacheline[48];   /* 16 -> 64 bytes */
 } VoiceState;
 static VOICE_ALIGN64 VoiceState s_state = { 0, 0, 0, -1, { 0 } };   /* trace starts unresolved */
+typedef char voice_state_cacheline_check[(sizeof(VoiceState) == 64) ? 1 : -1];
 
 /* One cache line per port slot so idle port probes touch one line. */
 typedef struct {
@@ -46,6 +47,7 @@ typedef struct {
     CellVoicePortParam param;
     u8 _pad_cacheline[24];   /* 40 -> 64 bytes */
 } VoicePort;
+typedef char voice_port_cacheline_check[(sizeof(VoicePort) == 64) ? 1 : -1];
 
 static VOICE_ALIGN64 VoicePort s_ports[CELL_VOICE_PORT_MAX];
 
@@ -57,9 +59,9 @@ static inline int voice_port_in_use(CellVoicePortId portId)
            (s_state.ports_used & (1u << portId)) != 0u;
 }
 
-static inline int voice_first_free_port(void)
+static inline int voice_first_free_port(u32 used)
 {
-    const u32 free_mask = ~s_state.ports_used & VOICE_PORT_MASK;
+    const u32 free_mask = ~used & VOICE_PORT_MASK;
     if (!free_mask) return -1;
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_ctz(free_mask);
@@ -135,12 +137,15 @@ s32 cellVoiceCreatePort(const CellVoicePortParam* param, CellVoicePortId* portId
     if (PPU_MEM_UNLIKELY(!param || !portId))
         return (s32)CELL_VOICE_ERROR_INVALID_ARGUMENT;
 
-    const int i = voice_first_free_port();
-    if (i < 0)
+    /* Snapshot the usage mask once: reserve the slot, copy the guest param,
+     * then publish the updated mask without reloading it. */
+    const u32 used = s_state.ports_used;
+    const int i = voice_first_free_port(used);
+    if (PPU_MEM_UNLIKELY(i < 0))
         return (s32)CELL_VOICE_ERROR_OUT_OF_MEMORY;
     s_ports[i].in_use = 1;
     s_ports[i].param = *GUEST_PTR(param, const CellVoicePortParam*);
-    s_state.ports_used |= 1u << i;
+    s_state.ports_used = used | (1u << i);
     vm_write32((u32)(uintptr_t)portId, (u32)i);
     return CELL_OK;
 }

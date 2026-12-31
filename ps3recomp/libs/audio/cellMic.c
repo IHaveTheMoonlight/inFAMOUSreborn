@@ -35,6 +35,7 @@ typedef struct {
     u8 _pad_cacheline[56];   /* 8 -> 64 bytes */
 } MicState;
 static MIC_ALIGN64 MicState s_state = { 0, -1, { 0 } };   /* trace starts unresolved */
+typedef char mic_state_cacheline_check[(sizeof(MicState) == 64) ? 1 : -1];
 
 static PPU_MEM_NOINLINE int mic_trace_resolve(void)
 {
@@ -113,7 +114,9 @@ s32 cellMicStop(s32 devNum)
 s32 cellMicRead(s32 devNum, void* data, u32 maxBytes, u32* readBytes)
 {
     (void)devNum; (void)data; (void)maxBytes;
-    if (readBytes) vm_write32((u32)(uintptr_t)readBytes, 0);
+    if (PPU_MEM_UNLIKELY(!readBytes))
+        return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
+    vm_write32((u32)(uintptr_t)readBytes, 0);
     return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
 }
 

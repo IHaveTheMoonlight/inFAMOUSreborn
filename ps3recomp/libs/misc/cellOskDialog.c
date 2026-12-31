@@ -73,13 +73,26 @@ static u32 osk_guest_utf16(u32 ea, CellOskDialogChar* dst, u32 max)
         return 0;
     const u8* src = vm_ptr8(ea);
     u32 n = 0;
-    while (n < max) {
+    /* Two code units per 32-bit load and swap (host is little-endian). */
+    while (n + 1u < max) {
+        uint32_t raw;
+        memcpy(&raw, src + (size_t)n * 2u, sizeof(raw));
+        const uint32_t be = ps3_bswap32(raw);
+        const u16 c0 = (u16)(be >> 16);
+        if (!c0)
+            break;
+        dst[n++] = c0;
+        const u16 c1 = (u16)be;
+        if (!c1)
+            break;
+        dst[n++] = c1;
+    }
+    if (n < max) {
         u16 raw;
         memcpy(&raw, src + (size_t)n * 2u, sizeof(raw));
         const u16 c = ps3_bswap16(raw);
-        if (!c)
-            break;
-        dst[n++] = c;
+        if (c)
+            dst[n++] = c;
     }
     dst[n] = 0;
     return n;
@@ -151,16 +164,14 @@ static void osk_store_guest_utf16(u32 ea, const CellOskDialogChar* src, u32 coun
             PS3_WW_CHECK(ea + i * 2u, src[i], 2);
     }
 
-    u8 be[128];
+    u16 be[64];
     u32 done = 0;
     while (done < count) {
         u32 chunk = count - done;
         if (chunk > 64u)
             chunk = 64u;
-        for (u32 i = 0; i < chunk; i++) {
-            const u16 raw = ps3_bswap16(src[done + i]);
-            memcpy(be + (size_t)i * 2u, &raw, sizeof(raw));
-        }
+        for (u32 i = 0; i < chunk; i++)
+            be[i] = ps3_bswap16(src[done + i]);
         vm_memcpy_to(ea + done * 2u, be, (size_t)chunk * 2u);
         done += chunk;
     }

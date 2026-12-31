@@ -58,44 +58,45 @@ typedef struct {
 
 static K2CContext s_contexts[MAX_K2C_HANDLES];
 
-/* US-101 layout tables, indexed by HID usage - HID_KEY_A (0x04..0x38).
- * Bit 15 marks A-Z so Caps Lock can toggle bit 5 without a range branch. */
-#define K2C_ALPHA 0x8000u
-#define K2C_LETTER(c) ((u16)(K2C_ALPHA | (u8)(c)))
+/* US-101 layout tables, indexed by [HID usage - HID_KEY_A][mode].
+ * mode = shift | (caps << 1), so the hot path is one lea and one load
+ * with no bit-twiddling to apply Caps Lock. */
+#define K2C_ALPHA_ROW(lo, up) { (u16)(lo), (u16)(up), (u16)(up), (u16)(lo) }
+#define K2C_KEY_ROW(norm, shift) { (u16)(norm), (u16)(shift), \
+                                   (u16)(norm), (u16)(shift) }
 
-static const u16 s_k2c_map[2][HID_KEY_SLASH - HID_KEY_A + 1] = {
-    {
-        /* 0x04 - 0x1D: a-z */
-        K2C_LETTER('a'), K2C_LETTER('b'), K2C_LETTER('c'), K2C_LETTER('d'),
-        K2C_LETTER('e'), K2C_LETTER('f'), K2C_LETTER('g'), K2C_LETTER('h'),
-        K2C_LETTER('i'), K2C_LETTER('j'), K2C_LETTER('k'), K2C_LETTER('l'),
-        K2C_LETTER('m'), K2C_LETTER('n'), K2C_LETTER('o'), K2C_LETTER('p'),
-        K2C_LETTER('q'), K2C_LETTER('r'), K2C_LETTER('s'), K2C_LETTER('t'),
-        K2C_LETTER('u'), K2C_LETTER('v'), K2C_LETTER('w'), K2C_LETTER('x'),
-        K2C_LETTER('y'), K2C_LETTER('z'),
-        /* 0x1E - 0x27: 1-9, 0 */
-        '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',
-        /* 0x28 - 0x2C: Enter, Escape, Backspace, Tab, Space */
-        '\n', 0x1B, 0x08, '\t', ' ',
-        /* 0x2D - 0x38: - = [ ] \ # ; ' ` , . / */
-        '-', '=', '[', ']', '\\', '#', ';', '\'', '`', ',', '.', '/'
-    },
-    {
-        /* 0x04 - 0x1D: A-Z */
-        K2C_LETTER('A'), K2C_LETTER('B'), K2C_LETTER('C'), K2C_LETTER('D'),
-        K2C_LETTER('E'), K2C_LETTER('F'), K2C_LETTER('G'), K2C_LETTER('H'),
-        K2C_LETTER('I'), K2C_LETTER('J'), K2C_LETTER('K'), K2C_LETTER('L'),
-        K2C_LETTER('M'), K2C_LETTER('N'), K2C_LETTER('O'), K2C_LETTER('P'),
-        K2C_LETTER('Q'), K2C_LETTER('R'), K2C_LETTER('S'), K2C_LETTER('T'),
-        K2C_LETTER('U'), K2C_LETTER('V'), K2C_LETTER('W'), K2C_LETTER('X'),
-        K2C_LETTER('Y'), K2C_LETTER('Z'),
-        /* 0x1E - 0x27: ! @ # $ % ^ & * ( ) */
-        '!', '@', '#', '$', '%', '^', '&', '*', '(', ')',
-        /* 0x28 - 0x2C: Enter, Escape, Backspace, Tab, Space */
-        '\n', 0x1B, 0x08, '\t', ' ',
-        /* 0x2D - 0x38: _ + { } | ~ : " ~ < > ? */
-        '_', '+', '{', '}', '|', '~', ':', '"', '~', '<', '>', '?'
-    }
+static const u16 s_k2c_map[HID_KEY_SLASH - HID_KEY_A + 1][4] = {
+    /* 0x04 - 0x1D: a-z / A-Z */
+    K2C_ALPHA_ROW('a', 'A'), K2C_ALPHA_ROW('b', 'B'),
+    K2C_ALPHA_ROW('c', 'C'), K2C_ALPHA_ROW('d', 'D'),
+    K2C_ALPHA_ROW('e', 'E'), K2C_ALPHA_ROW('f', 'F'),
+    K2C_ALPHA_ROW('g', 'G'), K2C_ALPHA_ROW('h', 'H'),
+    K2C_ALPHA_ROW('i', 'I'), K2C_ALPHA_ROW('j', 'J'),
+    K2C_ALPHA_ROW('k', 'K'), K2C_ALPHA_ROW('l', 'L'),
+    K2C_ALPHA_ROW('m', 'M'), K2C_ALPHA_ROW('n', 'N'),
+    K2C_ALPHA_ROW('o', 'O'), K2C_ALPHA_ROW('p', 'P'),
+    K2C_ALPHA_ROW('q', 'Q'), K2C_ALPHA_ROW('r', 'R'),
+    K2C_ALPHA_ROW('s', 'S'), K2C_ALPHA_ROW('t', 'T'),
+    K2C_ALPHA_ROW('u', 'U'), K2C_ALPHA_ROW('v', 'V'),
+    K2C_ALPHA_ROW('w', 'W'), K2C_ALPHA_ROW('x', 'X'),
+    K2C_ALPHA_ROW('y', 'Y'), K2C_ALPHA_ROW('z', 'Z'),
+    /* 0x1E - 0x27: 1-9, 0 / ! @ # $ % ^ & * ( ) */
+    K2C_KEY_ROW('1', '!'), K2C_KEY_ROW('2', '@'),
+    K2C_KEY_ROW('3', '#'), K2C_KEY_ROW('4', '$'),
+    K2C_KEY_ROW('5', '%'), K2C_KEY_ROW('6', '^'),
+    K2C_KEY_ROW('7', '&'), K2C_KEY_ROW('8', '*'),
+    K2C_KEY_ROW('9', '('), K2C_KEY_ROW('0', ')'),
+    /* 0x28 - 0x2C: Enter, Escape, Backspace, Tab, Space */
+    K2C_KEY_ROW('\n', '\n'), K2C_KEY_ROW(0x1B, 0x1B),
+    K2C_KEY_ROW(0x08, 0x08), K2C_KEY_ROW('\t', '\t'),
+    K2C_KEY_ROW(' ', ' '),
+    /* 0x2D - 0x38: - = [ ] \ # ; ' ` , . / / _ + { } | ~ : " ~ < > ? */
+    K2C_KEY_ROW('-', '_'), K2C_KEY_ROW('=', '+'),
+    K2C_KEY_ROW('[', '{'), K2C_KEY_ROW(']', '}'),
+    K2C_KEY_ROW('\\', '|'), K2C_KEY_ROW('#', '~'),
+    K2C_KEY_ROW(';', ':'), K2C_KEY_ROW('\'', '"'),
+    K2C_KEY_ROW('`', '~'), K2C_KEY_ROW(',', '<'),
+    K2C_KEY_ROW('.', '>'), K2C_KEY_ROW('/', '?')
 };
 
 static PPU_MEM_NOINLINE void k2c_trace_open(u32 arrangement)
@@ -163,13 +164,10 @@ s32 cellKey2CharKeyCodeToChar(CellKey2CharHandle handle,
 
     const u32 shift = (mkey & MKEY_SHIFT) != 0;
     const u32 caps  = (led & LED_CAPS_LOCK) != 0;
-    const u32 entry = s_k2c_map[shift][idx];
-    /* Caps Lock flips A-Z case (bit 5), never symbols/digits. */
-    const u32 out = (entry & 0x7FFFu) ^ (((entry >> 15) & caps) << 5);
-
-    if (out)
-        charCode[0] = (u16)out;
-    vm_write32((u32)(uintptr_t)charNum, out != 0);
+    const u32 mode  = shift | (caps << 1);
+    /* Every in-range scancode maps to a non-zero character. */
+    charCode[0] = s_k2c_map[idx][mode];
+    vm_write32((u32)(uintptr_t)charNum, 1);
     return CELL_OK;
 }
 

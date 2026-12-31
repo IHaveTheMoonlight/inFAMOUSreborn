@@ -21,9 +21,8 @@ typedef struct {
     u32 alignMask;  /* alignment - 1; offset is always kept aligned to it */
     u32 offset;     /* bump pointer offset from base */
     int blockCount;
-    /* Pointers stay sorted by bump address; sizes mirror the same index. */
+    /* Pointers stay sorted by bump address. */
     uintptr_t blockPtrs[CELL_SHEAP_BLOCK_MAX];
-    u32 blockSizes[CELL_SHEAP_BLOCK_MAX];
 } SheapState;
 
 static SheapState s_heaps[CELL_SHEAP_MAX];
@@ -53,9 +52,12 @@ s32 cellSheapInitialize(const CellSheapAttr* attr, CellSheapHandle* handle)
      * the base is a 4-byte EA to the guest and 8 bytes to us, so every
      * field after it is at a different offset. Read by guest offset. */
     u32 attr_ea   = GUEST_EA(attr);
-    u32 heap_base = attr_ea ? vm_read32(attr_ea + 0) : 0;
-    u32 heap_size = attr_ea ? vm_read32(attr_ea + 4) : 0;
-    u32 attr_algn = attr_ea ? vm_read32(attr_ea + 8) : 0;
+    u32 heap_base = 0, heap_size = 0, attr_algn = 0;
+    if (attr_ea) {
+        heap_base = vm_read32(attr_ea + 0);
+        heap_size = vm_read32(attr_ea + 4);
+        attr_algn = vm_read32(attr_ea + 8);
+    }
 
     if (PPU_MEM_UNLIKELY(!attr || !handle || !heap_base || heap_size == 0))
         return (s32)CELL_SHEAP_ERROR_INVAL;
@@ -96,12 +98,11 @@ void* cellSheapAllocate(CellSheapHandle handle, u32 size)
         return NULL;
 
     SheapState* h = &s_heaps[handle];
-    const u32 alignMask = h->alignMask;
     /* offset starts at 0 and only advances by aligned sizes, so it stays aligned. */
     const u32 aligned_offset = h->offset;
-    const u32 aligned_size = sheap_align_up(size, alignMask);
+    const u32 aligned_size = sheap_align_up(size, h->alignMask);
 
-    if (aligned_offset + aligned_size > h->totalSize)
+    if (PPU_MEM_UNLIKELY(aligned_size > h->totalSize - aligned_offset))
         return NULL;
 
     const int count = h->blockCount;
@@ -110,7 +111,6 @@ void* cellSheapAllocate(CellSheapHandle handle, u32 size)
 
     void* ptr = h->base + aligned_offset;
     h->blockPtrs[count] = (uintptr_t)ptr;
-    h->blockSizes[count] = aligned_size;
     h->blockCount = count + 1;
     h->offset = aligned_offset + aligned_size;
 
@@ -147,12 +147,9 @@ s32 cellSheapFree(CellSheapHandle handle, void* ptr)
         const int tail = count - lo - 1;
         if (tail == 1) {
             h->blockPtrs[lo] = h->blockPtrs[lo + 1];
-            h->blockSizes[lo] = h->blockSizes[lo + 1];
         } else if (tail > 1) {
             memmove(&h->blockPtrs[lo], &h->blockPtrs[lo + 1],
                     (size_t)tail * sizeof(h->blockPtrs[0]));
-            memmove(&h->blockSizes[lo], &h->blockSizes[lo + 1],
-                    (size_t)tail * sizeof(h->blockSizes[0]));
         }
         h->blockCount = count - 1;
         return CELL_OK;
@@ -167,9 +164,8 @@ static inline s32 sheap_query_max_impl(CellSheapHandle handle, u32* maxFree)
         return (s32)CELL_SHEAP_ERROR_INVAL;
 
     const SheapState* h = &s_heaps[handle];
-    const u32 offset = h->offset;
-    vm_write32((u32)(uintptr_t)maxFree,
-               (offset < h->totalSize) ? h->totalSize - offset : 0);
+    /* offset never exceeds totalSize, so the subtraction cannot wrap. */
+    vm_write32((u32)(uintptr_t)maxFree, h->totalSize - h->offset);
     return CELL_OK;
 }
 

@@ -165,10 +165,7 @@ static inline __attribute__((always_inline)) u128 spu__v_rotma(u128 a_, u128 b_)
     return spu__vo(spu__vsra32_sse(A, n));
 }
 static inline __attribute__((always_inline)) u128 spu__v_rot(u128 a_, u128 b_) {
-    const __m128i A = spu__vi(a_), B = spu__vi(b_);
-    const __m128i s = _mm_and_si128(B, _mm_set1_epi32(31));
-    const __m128i c = _mm_sub_epi32(_mm_set1_epi32(32), s);
-    return spu__vo(_mm_or_si128(spu__vshl32_sse(A, s), spu__vshr32_sse(A, c)));
+    return spu__vo(spu__vrot32_sse(spu__vi(a_), spu__vi(b_)));
 }
 #endif
 #define spu_shl   spu__v_shl
@@ -208,7 +205,7 @@ static inline __attribute__((always_inline)) u128 spu__v_rotqbyi(u128 a_, int sh
     case 4:  return spu__vo(_mm_shuffle_epi32(A, _MM_SHUFFLE(0, 3, 2, 1)));
     case 8:  return spu__vo(_mm_shuffle_epi32(A, _MM_SHUFFLE(1, 0, 3, 2)));
     case 12: return spu__vo(_mm_shuffle_epi32(A, _MM_SHUFFLE(2, 1, 0, 3)));
-    default: return spu_rotqbyi(a_, sh);
+    default: return spu__vo(_mm_shuffle_epi8(A, _mm_load_si128((const __m128i*)spu__t_rot[sh & 15])));
     }
 }
 static inline __attribute__((always_inline)) u128 spu__v_shlqbyi(u128 a_, int sh) {
@@ -220,7 +217,7 @@ static inline __attribute__((always_inline)) u128 spu__v_shlqbyi(u128 a_, int sh
     case 4:  return spu__vo(_mm_srli_si128(A, 4));
     case 8:  return spu__vo(_mm_srli_si128(A, 8));
     case 12: return spu__vo(_mm_srli_si128(A, 12));
-    default: return spu_shlqbyi(a_, sh);
+    default: return spu__vo(_mm_shuffle_epi8(A, _mm_load_si128((const __m128i*)spu__t_shl[sh])));
     }
 }
 static inline __attribute__((always_inline)) u128 spu__v_rotqmbyi(u128 a_, int i7) {
@@ -232,7 +229,7 @@ static inline __attribute__((always_inline)) u128 spu__v_rotqmbyi(u128 a_, int i
     case 4:  return spu__vo(_mm_slli_si128(A, 4));
     case 8:  return spu__vo(_mm_slli_si128(A, 8));
     case 12: return spu__vo(_mm_slli_si128(A, 12));
-    default: return spu_rotqmbyi(a_, i7);
+    default: return spu__vo(_mm_shuffle_epi8(A, _mm_load_si128((const __m128i*)spu__t_shr[sh])));
     }
 }
 

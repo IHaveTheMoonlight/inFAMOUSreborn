@@ -154,6 +154,7 @@ static inline __attribute__((always_inline)) void spu_ls_watch_hit(uint32_t lsa,
  * hardware depth (SPU_IN_MBOX_HW_DEPTH): a guest that polls sees the numbers it
  * expects, and a guest that does not poll still cannot lose data. */
 #define SPU_CHANNEL_CAP      64
+#define SPU_CHANNEL_MASK     (SPU_CHANNEL_CAP - 1)
 #define SPU_IN_MBOX_HW_DEPTH 4
 
 typedef struct spu_channel {
@@ -445,6 +446,16 @@ static inline __attribute__((always_inline)) void spu_context_init(spu_context* 
 #define SPU_LS_SIMD 0
 #endif
 
+/* Baseline x86-64 (SSE2, no SSSE3): byte-swap each 32-bit lane with two
+ * 16-bit shifts and two halfword shuffles instead of four scalar bswap
+ * loads/stores on every LS quadword access. */
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define SPU_LS_SSE2 1
+#else
+#define SPU_LS_SSE2 0
+#endif
+
 /* ARM64 NEON: the same per-word byte reverse is one vrev32q_u8. Guarded to
  * little-endian AArch64 so the lane layout matches the SSE pshufb above. */
 #if defined(__aarch64__) && !defined(__AARCH64EB__) && \
@@ -515,6 +526,14 @@ static inline __attribute__((always_inline)) u128 spu__ls_ld128(const uint8_t* p
     u128 v;
     memcpy(&v, &x, 16);
     return v;
+#elif SPU_LS_SSE2
+    __m128i x = _mm_loadu_si128((const __m128i*)p);
+    x = _mm_or_si128(_mm_slli_epi16(x, 8), _mm_srli_epi16(x, 8));
+    x = _mm_shufflelo_epi16(x, _MM_SHUFFLE(2, 3, 0, 1));
+    x = _mm_shufflehi_epi16(x, _MM_SHUFFLE(2, 3, 0, 1));
+    u128 v;
+    memcpy(&v, &x, 16);
+    return v;
 #elif SPU_LS_FAST
     u128 v;
     v._u32[0] = spu__ls_rd32(p);
@@ -543,6 +562,13 @@ static inline __attribute__((always_inline)) void spu__ls_st128(uint8_t* p, u128
     memcpy(&x, &val, 16);
     _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(x,
                      _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12)));
+#elif SPU_LS_SSE2
+    __m128i x;
+    memcpy(&x, &val, 16);
+    x = _mm_or_si128(_mm_slli_epi16(x, 8), _mm_srli_epi16(x, 8));
+    x = _mm_shufflelo_epi16(x, _MM_SHUFFLE(2, 3, 0, 1));
+    x = _mm_shufflehi_epi16(x, _MM_SHUFFLE(2, 3, 0, 1));
+    _mm_storeu_si128((__m128i*)p, x);
 #elif SPU_LS_FAST
     spu__ls_wr32(p,      val._u32[0]);
     spu__ls_wr32(p + 4,  val._u32[1]);
@@ -782,7 +808,7 @@ static inline __attribute__((always_inline)) uint64_t spu_preferred_u64(const u1
 /* Create a register with a value splatted to the preferred word slot */
 static inline __attribute__((always_inline)) u128 spu_make_preferred_u32(uint32_t val)
 {
-#if SPU_LS_SIMD
+#if SPU_LS_SIMD || SPU_LS_SSE2
     __m128i x = _mm_cvtsi32_si128((int)val);
     u128 r;
     memcpy(&r, &x, sizeof(r));
@@ -849,7 +875,7 @@ static inline __attribute__((always_inline)) void spu_channel_write(spu_channel*
         SPU_CH_UNLOCK(ch);
         return;
     }
-    ch->q[(ch->head + ch->count) % SPU_CHANNEL_CAP] = val;
+    ch->q[(ch->head + ch->count) & SPU_CHANNEL_MASK] = val;
     /* value mirrors q[head]; only a write into an empty queue changes it. */
     if (ch->count == 0) ch->value = val;
     ch->count++;
@@ -861,7 +887,7 @@ static inline __attribute__((always_inline)) uint32_t spu_channel_read(spu_chann
     SPU_CH_LOCK(ch);
     uint32_t val = ch->value;
     if (__builtin_expect(ch->count != 0, 1)) {
-        ch->head = (ch->head + 1u) % SPU_CHANNEL_CAP;
+        ch->head = (ch->head + 1u) & SPU_CHANNEL_MASK;
         if (ch->count > 1) ch->value = ch->q[ch->head];
         ch->count--;
     }

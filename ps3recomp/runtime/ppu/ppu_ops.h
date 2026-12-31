@@ -253,18 +253,23 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
 #define PPU_SUBF(ctx, rd, ra, rb) \
     (ctx)->gpr[rd] = (ctx)->gpr[rb] - (ctx)->gpr[ra]
 
+/* Carry (no-borrow) for b - a is exactly (b-a) <= b in unsigned wrap
+ * arithmetic; computing it from the result lets GCC reuse the subtract's own
+ * flags instead of emitting a second compare. */
 #define PPU_SUBFC(ctx, rd, ra, rb) do {                             \
     uint64_t _a = (ctx)->gpr[ra];                                   \
     uint64_t _b = (ctx)->gpr[rb];                                   \
-    (ctx)->gpr[rd] = _b - _a;                                       \
-    ppu_ops_set_ca_(ctx, (uint32_t)(_a <= _b));                     \
+    uint64_t _r = _b - _a;                                          \
+    (ctx)->gpr[rd] = _r;                                            \
+    ppu_ops_set_ca_(ctx, (uint32_t)(_r <= _b));                     \
 } while(0)
 
 #define PPU_SUBFIC(ctx, rd, ra, simm) do {                          \
     uint64_t _a = (ctx)->gpr[ra];                                   \
     uint64_t _b = (uint64_t)(int64_t)(int16_t)(simm);               \
-    (ctx)->gpr[rd] = _b - _a;                                       \
-    ppu_ops_set_ca_(ctx, (uint32_t)(_a <= _b));                     \
+    uint64_t _r = _b - _a;                                          \
+    (ctx)->gpr[rd] = _r;                                            \
+    ppu_ops_set_ca_(ctx, (uint32_t)(_r <= _b));                     \
 } while(0)
 
 #define PPU_SUBFE(ctx, rd, ra, rb) do {                             \
@@ -297,11 +302,19 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
 #define PPU_MULLD(ctx, rd, ra, rb) \
     (ctx)->gpr[rd] = (ctx)->gpr[ra] * (ctx)->gpr[rb]
 
+/* One hot-path branch for both divide-by-zero and INT_MIN/-1: the only bad
+ * divisors are 0 and -1, detected at the operand width by (unsigned)b + 1 <= 1. */
 #define PPU_DIVW(ctx, rd, ra, rb) do {                              \
     int32_t _a = (int32_t)(ctx)->gpr[ra];                           \
     int32_t _b = (int32_t)(ctx)->gpr[rb];                           \
-    (ctx)->gpr[rd] = (_b != 0 && !(_a == INT32_MIN && _b == -1))    \
-        ? (uint64_t)(int64_t)(_a / _b) : 0;                        \
+    int64_t _q = 0;                                                 \
+    if (PPU_MEM_UNLIKELY(((uint32_t)_b + 1u) <= 1u)) {              \
+        if (_b != 0 && !(_a == INT32_MIN && _b == -1))              \
+            _q = (int64_t)(_a / _b);                                \
+    } else {                                                        \
+        _q = (int64_t)(_a / _b);                                    \
+    }                                                               \
+    (ctx)->gpr[rd] = (uint64_t)_q;                                  \
 } while(0)
 
 #define PPU_DIVWU(ctx, rd, ra, rb) do {                             \
@@ -313,8 +326,14 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
 #define PPU_DIVD(ctx, rd, ra, rb) do {                              \
     int64_t _a = (int64_t)(ctx)->gpr[ra];                           \
     int64_t _b = (int64_t)(ctx)->gpr[rb];                           \
-    (ctx)->gpr[rd] = (_b != 0 && !(_a == INT64_MIN && _b == -1))    \
-        ? (uint64_t)(_a / _b) : 0;                                  \
+    int64_t _q = 0;                                                 \
+    if (PPU_MEM_UNLIKELY(((uint64_t)_b + 1ull) <= 1ull)) {          \
+        if (_b != 0 && !(_a == INT64_MIN && _b == -1))              \
+            _q = _a / _b;                                           \
+    } else {                                                        \
+        _q = _a / _b;                                               \
+    }                                                               \
+    (ctx)->gpr[rd] = (uint64_t)_q;                                  \
 } while(0)
 
 #define PPU_DIVDU(ctx, rd, ra, rb) do {                             \
@@ -609,7 +628,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 
 /* Branch condition testing */
 #define PPU_CR_BIT(ctx, bit) \
-    (((ctx)->cr >> (31 - (bit))) & 1)
+    (((ctx)->cr >> ((bit) ^ 31)) & 1)
 
 /* LR / CTR management */
 #define PPU_MTLR(ctx, rs)  (ctx)->lr  = (ctx)->gpr[rs]

@@ -516,6 +516,7 @@ static PPU_MEM_NOINLINE void vm_memset_reserved_(uint32_t guest_dst, int val,
 
 static PPU_FORCEINLINE void vm_memcpy_to(uint32_t guest_dst, const void* host_src, size_t len)
 {
+    if (len == 0) return;   /* empty block: skip the libc tail call */
     uint32_t first_hit = 0;
     if (PPU_MEM_UNLIKELY(vm_block_first_reserved(guest_dst, len, &first_hit))) {
         vm_memcpy_to_reserved_(guest_dst, host_src, len, first_hit);
@@ -526,6 +527,7 @@ static PPU_FORCEINLINE void vm_memcpy_to(uint32_t guest_dst, const void* host_sr
 
 static PPU_FORCEINLINE void vm_memset(uint32_t guest_dst, int val, size_t len)
 {
+    if (len == 0) return;   /* empty block: skip the libc tail call */
     uint32_t first_hit = 0;
     if (PPU_MEM_UNLIKELY(vm_block_first_reserved(guest_dst, len, &first_hit))) {
         vm_memset_reserved_(guest_dst, val, len, first_hit);

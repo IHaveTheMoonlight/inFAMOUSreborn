@@ -202,17 +202,19 @@ pub fn native_audio_stereo_width_mix_f32x4(
         let vl = std.simd.f32x4.load_slice(wet_l, f)
         let vr = std.simd.f32x4.load_slice(wet_r, f)
         let o = f * 2u64
+        let vd0 = std.simd.f32x4.load_slice(dst_interleaved, o)
+        let vd1 = std.simd.f32x4.load_slice(dst_interleaved, o + 4u64)
         let vdry_l = std.simd.f32x4.from_array([
-            dst_interleaved[o],
-            dst_interleaved[o + 2u64],
-            dst_interleaved[o + 4u64],
-            dst_interleaved[o + 6u64],
+            std.simd.f32x4.lane(vd0, 0u64),
+            std.simd.f32x4.lane(vd0, 2u64),
+            std.simd.f32x4.lane(vd1, 0u64),
+            std.simd.f32x4.lane(vd1, 2u64),
         ])
         let vdry_r = std.simd.f32x4.from_array([
-            dst_interleaved[o + 1u64],
-            dst_interleaved[o + 3u64],
-            dst_interleaved[o + 5u64],
-            dst_interleaved[o + 7u64],
+            std.simd.f32x4.lane(vd0, 1u64),
+            std.simd.f32x4.lane(vd0, 3u64),
+            std.simd.f32x4.lane(vd1, 1u64),
+            std.simd.f32x4.lane(vd1, 3u64),
         ])
         let out_l = std.simd.f32x4.fma(
             vl,
@@ -224,15 +226,23 @@ pub fn native_audio_stereo_width_mix_f32x4(
             vw1,
             std.simd.f32x4.fma(vl, vw2, std.simd.f32x4.mul(vdry_r, vdg)),
         )
-        let l = std.simd.f32x4.to_array(out_l)
-        let r = std.simd.f32x4.to_array(out_r)
         std.simd.f32x4.store_slice(
-            std.simd.f32x4.from_array([l[0], r[0], l[1], r[1]]),
+            std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(out_l, 0u64),
+                std.simd.f32x4.lane(out_r, 0u64),
+                std.simd.f32x4.lane(out_l, 1u64),
+                std.simd.f32x4.lane(out_r, 1u64),
+            ]),
             mut dst_interleaved,
             o,
         )
         std.simd.f32x4.store_slice(
-            std.simd.f32x4.from_array([l[2], r[2], l[3], r[3]]),
+            std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(out_l, 2u64),
+                std.simd.f32x4.lane(out_r, 2u64),
+                std.simd.f32x4.lane(out_l, 3u64),
+                std.simd.f32x4.lane(out_r, 3u64),
+            ]),
             mut dst_interleaved,
             o + 4u64,
         )

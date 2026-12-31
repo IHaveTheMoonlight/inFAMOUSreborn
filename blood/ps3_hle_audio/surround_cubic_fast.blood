@@ -71,16 +71,24 @@ priv fn scf_downmix51_4_frames(
         std.simd.f32x4.add(std.simd.f32x4.add(fr, center), std.simd.f32x4.mul(br, vk)),
         lfe_mix,
     )
-    let l = std.simd.f32x4.to_array(left)
-    let r = std.simd.f32x4.to_array(right)
     let o = frame_base * 2u64
     std.simd.f32x4.store_slice(
-        std.simd.f32x4.from_array([l[0], r[0], l[1], r[1]]),
+        std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(left, 0u64),
+            std.simd.f32x4.lane(right, 0u64),
+            std.simd.f32x4.lane(left, 1u64),
+            std.simd.f32x4.lane(right, 1u64),
+        ]),
         mut dst,
         o,
     )
     std.simd.f32x4.store_slice(
-        std.simd.f32x4.from_array([l[2], r[2], l[3], r[3]]),
+        std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(left, 2u64),
+            std.simd.f32x4.lane(right, 2u64),
+            std.simd.f32x4.lane(left, 3u64),
+            std.simd.f32x4.lane(right, 3u64),
+        ]),
         mut dst,
         o + 4u64,
     )
@@ -142,16 +150,24 @@ priv fn scf_downmix71_4_frames(
         ),
         lfe_mix,
     )
-    let l = std.simd.f32x4.to_array(left)
-    let r = std.simd.f32x4.to_array(right)
     let o = frame_base * 2u64
     std.simd.f32x4.store_slice(
-        std.simd.f32x4.from_array([l[0], r[0], l[1], r[1]]),
+        std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(left, 0u64),
+            std.simd.f32x4.lane(right, 0u64),
+            std.simd.f32x4.lane(left, 1u64),
+            std.simd.f32x4.lane(right, 1u64),
+        ]),
         mut dst,
         o,
     )
     std.simd.f32x4.store_slice(
-        std.simd.f32x4.from_array([l[2], r[2], l[3], r[3]]),
+        std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(left, 2u64),
+            std.simd.f32x4.lane(right, 2u64),
+            std.simd.f32x4.lane(left, 3u64),
+            std.simd.f32x4.lane(right, 3u64),
+        ]),
         mut dst,
         o + 4u64,
     )
@@ -356,22 +372,40 @@ pub fn native_audio_meter_peak_rms_clip(
     }
     let vzero = std.simd.f32x4.splat(0.0f32)
     let vclip = std.simd.f32x4.splat(clip_thresh)
-    let vmax = vzero
-    let vsum = vzero
+    let vmax0 = vzero
+    let vmax1 = vzero
+    let vsum0 = vzero
+    let vsum1 = vzero
     let clipped: u64 = 0u64
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end8 {
+        let raw0 = std.simd.f32x4.load_slice(src, i)
+        let raw1 = std.simd.f32x4.load_slice(src, i + 4u64)
+        let x0 = std.simd.f32x4.select(raw0 == raw0, raw0, vzero)
+        let x1 = std.simd.f32x4.select(raw1 == raw1, raw1, vzero)
+        let ax0 = std.simd.f32x4.abs(x0)
+        let ax1 = std.simd.f32x4.abs(x1)
+        vmax0 = std.simd.f32x4.max(vmax0, ax0)
+        vmax1 = std.simd.f32x4.max(vmax1, ax1)
+        clipped = clipped + std.u32.popcount(std.simd.boolx4.bitmask(ax0 >= vclip)).to_u64()
+        clipped = clipped + std.u32.popcount(std.simd.boolx4.bitmask(ax1 >= vclip)).to_u64()
+        vsum0 = std.simd.f32x4.fma(x0, x0, vsum0)
+        vsum1 = std.simd.f32x4.fma(x1, x1, vsum1)
+        i = i + 8u64
+    }
     while i < end4 {
         let raw = std.simd.f32x4.load_slice(src, i)
         let x = std.simd.f32x4.select(raw == raw, raw, vzero)
         let ax = std.simd.f32x4.abs(x)
-        vmax = std.simd.f32x4.max(vmax, ax)
+        vmax0 = std.simd.f32x4.max(vmax0, ax)
         clipped = clipped + std.u32.popcount(std.simd.boolx4.bitmask(ax >= vclip)).to_u64()
-        vsum = std.simd.f32x4.fma(x, x, vsum)
+        vsum0 = std.simd.f32x4.fma(x, x, vsum0)
         i = i + 4u64
     }
-    let max_lanes = std.simd.f32x4.to_array(vmax)
-    let sum_lanes = std.simd.f32x4.to_array(vsum)
+    let max_lanes = std.simd.f32x4.to_array(std.simd.f32x4.max(vmax0, vmax1))
+    let sum_lanes = std.simd.f32x4.to_array(std.simd.f32x4.add(vsum0, vsum1))
     let peak: f32 = 0.0f32
     let sum_sq: f32 = 0.0f32
     let l: u64 = 0u64

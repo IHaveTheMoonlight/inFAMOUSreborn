@@ -14,6 +14,8 @@ priv const lsnc_k_I32_MAX: u64 = 2147483647u64
 priv const lsnc_k_PI: f32 = 3.141592653589793f32
 priv const lsnc_k_EPS: f32 = 1.0e-6f32
 priv const lsnc_k_TWO: f32 = 2.0f32
+// 2 / pi^2, factored out of the closed-form 4-tap Lanczos-2 weights.
+priv const lsnc_k_TWO_OVER_PI2: f32 = 0.20264236728467555f32
 
 // Lanczos-2 windowed-sinc kernel: 1 at x == 0, 0 for |x| >= 2, and
 // sinc(x) * sinc(x / 2) elsewhere.
@@ -32,6 +34,28 @@ priv fn lsnc_k_lanczos2_weight(x: f32) -> f32 {
     let sinc = std.f32.sin(px) / px
     let sinc_half = std.f32.sin(px_half) / px_half
     sinc * sinc_half
+}
+
+// Closed-form interior weights for fractional position f in (0, 1):
+// taps correspond to x = f+1, f, f-1, f-2. Reuses sin(pi*f),
+// sin(pi*f/2) and cos(pi*f/2) instead of evaluating eight sines.
+@inline(always)
+@overflow(wrap)
+priv fn lsnc_k_lanczos2_weights_interior(f: f32) -> (f32, f32, f32, f32) {
+    let pf = lsnc_k_PI * f
+    let half_pf = pf * 0.5f32
+    let s = std.f32.sin(pf)
+    let sh = std.f32.sin(half_pf)
+    let ch = std.f32.cos(half_pf)
+    let k = s * lsnc_k_TWO_OVER_PI2
+    let a = 1.0f32 + f
+    let b = 1.0f32 - f
+    let c = 2.0f32 - f
+    let w0 = (0.0f32 - k * ch) / (a * a)
+    let w1 = (k * sh) / (f * f)
+    let w2 = (k * ch) / (b * b)
+    let w3 = (0.0f32 - k * sh) / (c * c)
+    (w0, w1, w2, w3)
 }
 
 // ============================================================================
@@ -80,14 +104,27 @@ pub fn native_audio_resample_lanczos2_mono(
         let wsum: f32 = 0.0f32
         if base64 >= 1i64 && base64 + 2i64 <= last_idx {
             let ubase = base64.to_u64()
-            let t0 = base64 - 1i64
-            let t1 = base64
-            let t2 = base64 + 1i64
-            let t3 = base64 + 2i64
-            let w0 = lsnc_k_lanczos2_weight(pos - t0.to_f32())
-            let w1 = lsnc_k_lanczos2_weight(pos - t1.to_f32())
-            let w2 = lsnc_k_lanczos2_weight(pos - t2.to_f32())
-            let w3 = lsnc_k_lanczos2_weight(pos - t3.to_f32())
+            let frac = pos - base.to_f32()
+            let w0: f32 = 0.0f32
+            let w1: f32 = 0.0f32
+            let w2: f32 = 0.0f32
+            let w3: f32 = 0.0f32
+            if std.f32.is_finite(frac) && frac >= lsnc_k_EPS && frac <= 1.0f32 - lsnc_k_EPS {
+                let (iw0, iw1, iw2, iw3) = lsnc_k_lanczos2_weights_interior(frac)
+                w0 = iw0
+                w1 = iw1
+                w2 = iw2
+                w3 = iw3
+            } else {
+                let t0 = base64 - 1i64
+                let t1 = base64
+                let t2 = base64 + 1i64
+                let t3 = base64 + 2i64
+                w0 = lsnc_k_lanczos2_weight(pos - t0.to_f32())
+                w1 = lsnc_k_lanczos2_weight(pos - t1.to_f32())
+                w2 = lsnc_k_lanczos2_weight(pos - t2.to_f32())
+                w3 = lsnc_k_lanczos2_weight(pos - t3.to_f32())
+            }
             let s0 = src[ubase - 1u64]
             let s1 = src[ubase]
             let s2 = src[ubase + 1u64]

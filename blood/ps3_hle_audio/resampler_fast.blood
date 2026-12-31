@@ -29,17 +29,20 @@ priv fn aud_rs_sanitize_gain(g: f32) -> f32 {
 // Rational tanh approximation `x * (27 + x^2) / (27 + 9*x^2)` clamped to
 // [-1, 1], with NaN -> 0. Pre-clamping x to [-3, 3] is exact for the clamped
 // result (the function reaches +/-1 at +/-3 and cannot overflow), and +/-Inf
-// saturates to +/-1.
+// saturates to +/-1. Constants are supplied by the caller so they stay
+// loop-invariant across vector blocks.
 @inline(always)
 @overflow(wrap)
-priv fn aud_rs_soft_clip_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
-    let vzero = std.simd.f32x4.splat(0.0f32)
-    let vlo = std.simd.f32x4.splat(-1.0f32)
-    let vhi = std.simd.f32x4.splat(1.0f32)
-    let vlim_lo = std.simd.f32x4.splat(-3.0f32)
-    let vlim_hi = std.simd.f32x4.splat(3.0f32)
-    let v27 = std.simd.f32x4.splat(27.0f32)
-    let v9 = std.simd.f32x4.splat(9.0f32)
+priv fn aud_rs_soft_clip_f32x4_with_consts(
+    v: simd<f32, 4>,
+    vzero: simd<f32, 4>,
+    vlo: simd<f32, 4>,
+    vhi: simd<f32, 4>,
+    vlim_lo: simd<f32, 4>,
+    vlim_hi: simd<f32, 4>,
+    v27: simd<f32, 4>,
+    v9: simd<f32, 4>,
+) -> simd<f32, 4> {
     let safe = std.simd.f32x4.select(v == v, v, vzero)
     let x = std.simd.f32x4.min(std.simd.f32x4.max(safe, vlim_lo), vlim_hi)
     let x2 = std.simd.f32x4.mul(x, x)
@@ -178,9 +181,22 @@ pub fn native_audio_gain_ramp_f32x4(
     let vstep = std.simd.f32x4.splat(step)
     let vstart = std.simd.f32x4.splat(g0)
     let vfour = std.simd.f32x4.splat(4.0f32)
+    let veight = std.simd.f32x4.splat(8.0f32)
     let vi = std.simd.f32x4.from_array([0.0f32, 1.0f32, 2.0f32, 3.0f32])
+    let end8 = last & 0xFFFFFFFFFFFFFFF8u64
     let end4 = last & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end8 {
+        let vi1 = std.simd.f32x4.add(vi, vfour)
+        let vg0 = std.simd.f32x4.fma(vi, vstep, vstart)
+        let vg1 = std.simd.f32x4.fma(vi1, vstep, vstart)
+        let v0 = std.simd.f32x4.load_slice(buf, i)
+        let v1 = std.simd.f32x4.load_slice(buf, i + 4u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(v0, vg0), mut buf, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(v1, vg1), mut buf, i + 4u64)
+        vi = std.simd.f32x4.add(vi, veight)
+        i = i + 8u64
+    }
     while i < end4 {
         let vg = std.simd.f32x4.fma(vi, vstep, vstart)
         let v = std.simd.f32x4.load_slice(buf, i)
@@ -208,19 +224,44 @@ pub fn native_audio_soft_clip_tanh_approx_f32x4(mut buf: [f32], count: u32) -> i
     if n > AUD_RS_I32_MAX || buf.len() < n {
         return -1i32
     }
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let vlim_lo = std.simd.f32x4.splat(-3.0f32)
+    let vlim_hi = std.simd.f32x4.splat(3.0f32)
+    let v27 = std.simd.f32x4.splat(27.0f32)
+    let v9 = std.simd.f32x4.splat(9.0f32)
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end8 {
         let v0 = std.simd.f32x4.load_slice(buf, i)
         let v1 = std.simd.f32x4.load_slice(buf, i + 4u64)
-        std.simd.f32x4.store_slice(aud_rs_soft_clip_f32x4(v0), mut buf, i)
-        std.simd.f32x4.store_slice(aud_rs_soft_clip_f32x4(v1), mut buf, i + 4u64)
+        std.simd.f32x4.store_slice(
+            aud_rs_soft_clip_f32x4_with_consts(
+                v0, vzero, vlo, vhi, vlim_lo, vlim_hi, v27, v9,
+            ),
+            mut buf,
+            i,
+        )
+        std.simd.f32x4.store_slice(
+            aud_rs_soft_clip_f32x4_with_consts(
+                v1, vzero, vlo, vhi, vlim_lo, vlim_hi, v27, v9,
+            ),
+            mut buf,
+            i + 4u64,
+        )
         i = i + 8u64
     }
     while i < end4 {
         let v = std.simd.f32x4.load_slice(buf, i)
-        std.simd.f32x4.store_slice(aud_rs_soft_clip_f32x4(v), mut buf, i)
+        std.simd.f32x4.store_slice(
+            aud_rs_soft_clip_f32x4_with_consts(
+                v, vzero, vlo, vhi, vlim_lo, vlim_hi, v27, v9,
+            ),
+            mut buf,
+            i,
+        )
         i = i + 4u64
     }
     while i < n {

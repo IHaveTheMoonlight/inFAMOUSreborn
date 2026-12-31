@@ -170,6 +170,9 @@ pub fn native_audio_lfo_chorus_mono_f32(
     let dry_gain = 1.0f32 - wet
     let wpos = wpos_start
     let phase = chr_wrap_phase(phase_f)
+    // Wrap the LFO increment once so the per-sample update only needs a
+    // single compare/subtract instead of a floor-divide phase reduction.
+    let lfo_inc = chr_wrap_phase(lfo_inc_rad)
     let i: u64 = 0u64
     while i < n {
         let x = chr_flush_f32(src[i])
@@ -190,7 +193,10 @@ pub fn native_audio_lfo_chorus_mono_f32(
         if wpos >= rlen {
             wpos = 0u64
         }
-        phase = chr_wrap_phase(phase + lfo_inc_rad)
+        phase = phase + lfo_inc
+        if phase >= CHR_TWO_PI_F32 {
+            phase = phase - CHR_TWO_PI_F32
+        }
         i = i + 1u64
     }
     state_pos_phase[0u64] = wpos.to_f32()

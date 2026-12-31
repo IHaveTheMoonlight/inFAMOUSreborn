@@ -63,6 +63,56 @@ priv fn fft_fast_fft_impl(mut re: [f32], mut im: [f32], n: u64, inverse: u32) {
             let wr: f64 = 1.0f64
             let wi: f64 = 0.0f64
             let j: u64 = 0u64
+            while j + 4u64 <= half {
+                // Advance the exact f64 twiddle recurrence four times, then
+                // apply four independent butterflies with portable f32x4.
+                let w0r = wr.to_f32()
+                let w0i = wi.to_f32()
+                let t1r = wr * wlen_r - wi * wlen_i
+                let t1i = wr * wlen_i + wi * wlen_r
+                wr = t1r
+                wi = t1i
+                let w1r = wr.to_f32()
+                let w1i = wi.to_f32()
+                let t2r = wr * wlen_r - wi * wlen_i
+                let t2i = wr * wlen_i + wi * wlen_r
+                wr = t2r
+                wi = t2i
+                let w2r = wr.to_f32()
+                let w2i = wi.to_f32()
+                let t3r = wr * wlen_r - wi * wlen_i
+                let t3i = wr * wlen_i + wi * wlen_r
+                wr = t3r
+                wi = t3i
+                let w3r = wr.to_f32()
+                let w3i = wi.to_f32()
+                let t4r = wr * wlen_r - wi * wlen_i
+                let t4i = wr * wlen_i + wi * wlen_r
+                wr = t4r
+                wi = t4i
+
+                let vwr = std.simd.f32x4.from_array([w0r, w1r, w2r, w3r])
+                let vwi = std.simd.f32x4.from_array([w0i, w1i, w2i, w3i])
+                let u = base + j
+                let v = u + half
+                let ur = std.simd.f32x4.load_slice(re, u)
+                let ui = std.simd.f32x4.load_slice(im, u)
+                let vr_in = std.simd.f32x4.load_slice(re, v)
+                let vi_in = std.simd.f32x4.load_slice(im, v)
+                let vr = std.simd.f32x4.sub(
+                    std.simd.f32x4.mul(vr_in, vwr),
+                    std.simd.f32x4.mul(vi_in, vwi),
+                )
+                let vi = std.simd.f32x4.add(
+                    std.simd.f32x4.mul(vr_in, vwi),
+                    std.simd.f32x4.mul(vi_in, vwr),
+                )
+                std.simd.f32x4.store_slice(std.simd.f32x4.add(ur, vr), mut re, u)
+                std.simd.f32x4.store_slice(std.simd.f32x4.add(ui, vi), mut im, u)
+                std.simd.f32x4.store_slice(std.simd.f32x4.sub(ur, vr), mut re, v)
+                std.simd.f32x4.store_slice(std.simd.f32x4.sub(ui, vi), mut im, v)
+                j = j + 4u64
+            }
             while j < half {
                 let u = base + j
                 let v = u + half
@@ -88,7 +138,28 @@ priv fn fft_fast_fft_impl(mut re: [f32], mut im: [f32], n: u64, inverse: u32) {
     }
     if inverse != 0u32 {
         let scale = 1.0f32 / n.to_f32()
+        let vscale = std.simd.f32x4.splat(scale)
+        let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+        let end4 = n & 0xFFFFFFFFFFFFFFFCu64
         let k: u64 = 0u64
+        while k < end8 {
+            let r0 = std.simd.f32x4.load_slice(re, k)
+            let r1 = std.simd.f32x4.load_slice(re, k + 4u64)
+            let i0 = std.simd.f32x4.load_slice(im, k)
+            let i1 = std.simd.f32x4.load_slice(im, k + 4u64)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(r0, vscale), mut re, k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(r1, vscale), mut re, k + 4u64)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(i0, vscale), mut im, k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(i1, vscale), mut im, k + 4u64)
+            k = k + 8u64
+        }
+        while k < end4 {
+            let rv = std.simd.f32x4.load_slice(re, k)
+            let iv = std.simd.f32x4.load_slice(im, k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(rv, vscale), mut re, k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(iv, vscale), mut im, k)
+            k = k + 4u64
+        }
         while k < n {
             re[k] = re[k] * scale
             im[k] = im[k] * scale
@@ -164,12 +235,22 @@ pub fn native_audio_apply_hann_window_f32(src: [f32], mut dst: [f32], n: u32) ->
     let last_f = last.to_f32()
     dst[0u64] = 0.0f32
     dst[last] = 0.0f32
+    // The Hann window is symmetric about the midpoint, so evaluate each
+    // cosine once and reuse the weight for its mirror index.
+    let half = nu / 2u64
     let i: u64 = 1u64
-    while i < last {
+    while i < half {
         let t = i.to_f32() / last_f
         let w = 0.5f32 * (1.0f32 - std.f32.cos(FFT_FAST_TWO_PI_F32 * t))
         dst[i] = src[i] * w
+        let mirror = last - i
+        dst[mirror] = src[mirror] * w
         i = i + 1u64
+    }
+    if (nu & 1u64) != 0u64 {
+        let t = half.to_f32() / last_f
+        let w = 0.5f32 * (1.0f32 - std.f32.cos(FFT_FAST_TWO_PI_F32 * t))
+        dst[half] = src[half] * w
     }
     n.to_i32()
 }

@@ -52,8 +52,40 @@ pub fn native_audio_ola_hann_accum_f32(
     }
     let vzero = std.simd.f32x4.splat(0.0f32)
     let vgain = std.simd.f32x4.splat(gain)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end8 {
+        let vw0 = std.simd.f32x4.load_slice(win, i)
+        let vs0 = std.simd.f32x4.load_slice(src, i)
+        let vw1 = std.simd.f32x4.load_slice(win, i + 4u64)
+        let vs1 = std.simd.f32x4.load_slice(src, i + 4u64)
+        let w0 = std.simd.f32x4.select(vw0 == vw0, vw0, vzero)
+        let s0 = std.simd.f32x4.select(vs0 == vs0, vs0, vzero)
+        let w1 = std.simd.f32x4.select(vw1 == vw1, vw1, vzero)
+        let s1 = std.simd.f32x4.select(vs1 == vs1, vs1, vzero)
+        let o0 = off + i
+        let o1 = o0 + 4u64
+        let vd0 = std.simd.f32x4.load_slice(dst, o0)
+        let vd1 = std.simd.f32x4.load_slice(dst, o1)
+        let vn0 = std.simd.f32x4.load_slice(norm_acc, o0)
+        let vn1 = std.simd.f32x4.load_slice(norm_acc, o1)
+        let added0 = std.simd.f32x4.mul(std.simd.f32x4.mul(s0, w0), vgain)
+        let added1 = std.simd.f32x4.mul(std.simd.f32x4.mul(s1, w1), vgain)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(vd0, added0), mut dst, o0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(vd1, added1), mut dst, o1)
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.add(vn0, std.simd.f32x4.mul(w0, w0)),
+            mut norm_acc,
+            o0,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.add(vn1, std.simd.f32x4.mul(w1, w1)),
+            mut norm_acc,
+            o1,
+        )
+        i = i + 8u64
+    }
     while i < end4 {
         let vw = std.simd.f32x4.load_slice(win, i)
         let vs = std.simd.f32x4.load_slice(src, i)
@@ -99,8 +131,30 @@ pub fn native_audio_ola_normalize_f32(
     }
     let vzero = std.simd.f32x4.splat(0.0f32)
     let veps = std.simd.f32x4.splat(OLA_K_NORM_EPS)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end8 {
+        let norm0 = std.simd.f32x4.load_slice(norm_acc, i)
+        let value0 = std.simd.f32x4.load_slice(dst, i)
+        let norm1 = std.simd.f32x4.load_slice(norm_acc, i + 4u64)
+        let value1 = std.simd.f32x4.load_slice(dst, i + 4u64)
+        let ok0 = (norm0 > veps)
+            & (std.simd.f32x4.sub(norm0, norm0) == vzero)
+            & (std.simd.f32x4.sub(value0, value0) == vzero)
+        let ok1 = (norm1 > veps)
+            & (std.simd.f32x4.sub(norm1, norm1) == vzero)
+            & (std.simd.f32x4.sub(value1, value1) == vzero)
+        let q0 = std.simd.f32x4.div(value0, norm0)
+        let q1 = std.simd.f32x4.div(value1, norm1)
+        std.simd.f32x4.store_slice(std.simd.f32x4.select(ok0, q0, vzero), mut dst, i)
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.select(ok1, q1, vzero),
+            mut dst,
+            i + 4u64,
+        )
+        i = i + 8u64
+    }
     while i < end4 {
         let norm = std.simd.f32x4.load_slice(norm_acc, i)
         let value = std.simd.f32x4.load_slice(dst, i)

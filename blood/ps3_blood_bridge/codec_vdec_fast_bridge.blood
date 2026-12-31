@@ -69,14 +69,106 @@ pub fn vdec_br_nv12_bt709_to_rgba8_fast(
     )
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vdec_br_h264_read_ue_fast_impl(
+    bitstream: [u8],
+    byte_len: u32,
+    mut bit_pos: [u32],
+    mut out_val: [u32],
+) -> i32 {
+    if bit_pos.len() < 1u64 || out_val.len() < 1u64 {
+        return -1i32
+    }
+    if byte_len.to_u64() > bitstream.len() {
+        return -1i32
+    }
+    let total = byte_len.to_u64() * 8u64
+    let start = bit_pos[0].to_u64()
+    if start >= total {
+        return -2i32
+    }
+    let pos = start
+    let lz: u32 = 0u32
+    let found = false
+    while pos < total && lz <= 31u32 {
+        if (pos & 7u64) == 0u64 && total - pos >= 8u64 {
+            let byte = bitstream[pos >> 3u64].to_u32()
+            if byte == 0u32 {
+                if lz + 8u32 > 31u32 {
+                    return -2i32
+                }
+                lz = lz + 8u32
+                pos = pos + 8u64
+                continue
+            }
+            let z = std.u32.leading_zeros(byte) - 24u32
+            lz = lz + z
+            pos = pos + z.to_u64()
+            if lz > 31u32 {
+                return -2i32
+            }
+            found = true
+            break
+        }
+        let byte = bitstream[pos >> 3u64].to_u32()
+        let shift = 7u32 - (pos & 7u64).to_u32()
+        let bit = (byte >> shift) & 1u32
+        if bit != 0u32 {
+            found = true
+            break
+        }
+        lz = lz + 1u32
+        pos = pos + 1u64
+    }
+    if !found || lz > 31u32 {
+        return -2i32
+    }
+    let end_pos = pos + 1u64 + lz.to_u64()
+    if end_pos > total {
+        return -2i32
+    }
+    let suffix: u32 = 0u32
+    let p = pos + 1u64
+    let bits_left = lz
+    while bits_left >= 8u32 {
+        let byte_idx = p >> 3u64
+        let off = (p & 7u64).to_u32()
+        let val: u32 = if off == 0u32 {
+            bitstream[byte_idx].to_u32()
+        } else {
+            let hi = bitstream[byte_idx].to_u32()
+            let lo = bitstream[byte_idx + 1u64].to_u32()
+            ((hi << off) & 0xFFu32) | (lo >> (8u32 - off))
+        }
+        suffix = (suffix << 8u32) | val
+        p = p + 8u64
+        bits_left = bits_left - 8u32
+    }
+    while bits_left > 0u32 {
+        let byte = bitstream[p >> 3u64].to_u32()
+        let shift = 7u32 - (p & 7u64).to_u32()
+        let bit = (byte >> shift) & 1u32
+        suffix = (suffix << 1u32) | bit
+        p = p + 1u64
+        bits_left = bits_left - 1u32
+    }
+    let value = ((1u32 << lz) - 1u32) + suffix
+    out_val[0] = value
+    bit_pos[0] = end_pos.to_u32()
+    1i32
+}
+
 @c_fn("blood_vdec_h264_read_ue_fast", signal_safe: true)
+@overflow(wrap)
 pub fn vdec_br_h264_read_ue_fast(
     bitstream: [u8],
     byte_len: u32,
     mut bit_pos: [u32],
     mut out_val: [u32],
 ) -> i32 {
-    ps3_hle_codec.native_codec_h264_read_ue(bitstream, byte_len, mut bit_pos, mut out_val)
+    vdec_br_h264_read_ue_fast_impl(bitstream, byte_len, mut bit_pos, mut out_val)
 }
 
 @c_fn("blood_vdec_h264_ue_to_se_fast", signal_safe: true)
@@ -89,37 +181,277 @@ pub fn vdec_br_h264_ue_to_se_fast(ue: u32) -> i32 {
     }
 }
 
+priv const VD_BR_CRC16_TABLE: [u16; 256] = [
+    0x0000u16, 0x1021u16, 0x2042u16, 0x3063u16, 0x4084u16, 0x50A5u16, 0x60C6u16, 0x70E7u16,
+    0x8108u16, 0x9129u16, 0xA14Au16, 0xB16Bu16, 0xC18Cu16, 0xD1ADu16, 0xE1CEu16, 0xF1EFu16,
+    0x1231u16, 0x0210u16, 0x3273u16, 0x2252u16, 0x52B5u16, 0x4294u16, 0x72F7u16, 0x62D6u16,
+    0x9339u16, 0x8318u16, 0xB37Bu16, 0xA35Au16, 0xD3BDu16, 0xC39Cu16, 0xF3FFu16, 0xE3DEu16,
+    0x2462u16, 0x3443u16, 0x0420u16, 0x1401u16, 0x64E6u16, 0x74C7u16, 0x44A4u16, 0x5485u16,
+    0xA56Au16, 0xB54Bu16, 0x8528u16, 0x9509u16, 0xE5EEu16, 0xF5CFu16, 0xC5ACu16, 0xD58Du16,
+    0x3653u16, 0x2672u16, 0x1611u16, 0x0630u16, 0x76D7u16, 0x66F6u16, 0x5695u16, 0x46B4u16,
+    0xB75Bu16, 0xA77Au16, 0x9719u16, 0x8738u16, 0xF7DFu16, 0xE7FEu16, 0xD79Du16, 0xC7BCu16,
+    0x48C4u16, 0x58E5u16, 0x6886u16, 0x78A7u16, 0x0840u16, 0x1861u16, 0x2802u16, 0x3823u16,
+    0xC9CCu16, 0xD9EDu16, 0xE98Eu16, 0xF9AFu16, 0x8948u16, 0x9969u16, 0xA90Au16, 0xB92Bu16,
+    0x5AF5u16, 0x4AD4u16, 0x7AB7u16, 0x6A96u16, 0x1A71u16, 0x0A50u16, 0x3A33u16, 0x2A12u16,
+    0xDBFDu16, 0xCBDCu16, 0xFBBFu16, 0xEB9Eu16, 0x9B79u16, 0x8B58u16, 0xBB3Bu16, 0xAB1Au16,
+    0x6CA6u16, 0x7C87u16, 0x4CE4u16, 0x5CC5u16, 0x2C22u16, 0x3C03u16, 0x0C60u16, 0x1C41u16,
+    0xEDAEu16, 0xFD8Fu16, 0xCDECu16, 0xDDCDu16, 0xAD2Au16, 0xBD0Bu16, 0x8D68u16, 0x9D49u16,
+    0x7E97u16, 0x6EB6u16, 0x5ED5u16, 0x4EF4u16, 0x3E13u16, 0x2E32u16, 0x1E51u16, 0x0E70u16,
+    0xFF9Fu16, 0xEFBEu16, 0xDFDDu16, 0xCFFCu16, 0xBF1Bu16, 0xAF3Au16, 0x9F59u16, 0x8F78u16,
+    0x9188u16, 0x81A9u16, 0xB1CAu16, 0xA1EBu16, 0xD10Cu16, 0xC12Du16, 0xF14Eu16, 0xE16Fu16,
+    0x1080u16, 0x00A1u16, 0x30C2u16, 0x20E3u16, 0x5004u16, 0x4025u16, 0x7046u16, 0x6067u16,
+    0x83B9u16, 0x9398u16, 0xA3FBu16, 0xB3DAu16, 0xC33Du16, 0xD31Cu16, 0xE37Fu16, 0xF35Eu16,
+    0x02B1u16, 0x1290u16, 0x22F3u16, 0x32D2u16, 0x4235u16, 0x5214u16, 0x6277u16, 0x7256u16,
+    0xB5EAu16, 0xA5CBu16, 0x95A8u16, 0x8589u16, 0xF56Eu16, 0xE54Fu16, 0xD52Cu16, 0xC50Du16,
+    0x34E2u16, 0x24C3u16, 0x14A0u16, 0x0481u16, 0x7466u16, 0x6447u16, 0x5424u16, 0x4405u16,
+    0xA7DBu16, 0xB7FAu16, 0x8799u16, 0x97B8u16, 0xE75Fu16, 0xF77Eu16, 0xC71Du16, 0xD73Cu16,
+    0x26D3u16, 0x36F2u16, 0x0691u16, 0x16B0u16, 0x6657u16, 0x7676u16, 0x4615u16, 0x5634u16,
+    0xD94Cu16, 0xC96Du16, 0xF90Eu16, 0xE92Fu16, 0x99C8u16, 0x89E9u16, 0xB98Au16, 0xA9ABu16,
+    0x5844u16, 0x4865u16, 0x7806u16, 0x6827u16, 0x18C0u16, 0x08E1u16, 0x3882u16, 0x28A3u16,
+    0xCB7Du16, 0xDB5Cu16, 0xEB3Fu16, 0xFB1Eu16, 0x8BF9u16, 0x9BD8u16, 0xABBBu16, 0xBB9Au16,
+    0x4A75u16, 0x5A54u16, 0x6A37u16, 0x7A16u16, 0x0AF1u16, 0x1AD0u16, 0x2AB3u16, 0x3A92u16,
+    0xFD2Eu16, 0xED0Fu16, 0xDD6Cu16, 0xCD4Du16, 0xBDAAu16, 0xAD8Bu16, 0x9DE8u16, 0x8DC9u16,
+    0x7C26u16, 0x6C07u16, 0x5C64u16, 0x4C45u16, 0x3CA2u16, 0x2C83u16, 0x1CE0u16, 0x0CC1u16,
+    0xEF1Fu16, 0xFF3Eu16, 0xCF5Du16, 0xDF7Cu16, 0xAF9Bu16, 0xBFBAu16, 0x8FD9u16, 0x9FF8u16,
+    0x6E17u16, 0x7E36u16, 0x4E55u16, 0x5E74u16, 0x2E93u16, 0x3EB2u16, 0x0ED1u16, 0x1EF0u16,
+]
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vdec_br_codec_crc16_ccitt_fast_impl(data: [u8], len: u32, init_crc: u32) -> i32 {
+    let n = len.to_u64()
+    if n > data.len() {
+        return -1i32
+    }
+    let crc = init_crc & 0xFFFFu32
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let idx0 = ((crc >> 8u32) ^ data[i].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ VD_BR_CRC16_TABLE[idx0.to_u64()].to_u32()
+        let idx1 = ((crc >> 8u32) ^ data[i + 1u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ VD_BR_CRC16_TABLE[idx1.to_u64()].to_u32()
+        let idx2 = ((crc >> 8u32) ^ data[i + 2u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ VD_BR_CRC16_TABLE[idx2.to_u64()].to_u32()
+        let idx3 = ((crc >> 8u32) ^ data[i + 3u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ VD_BR_CRC16_TABLE[idx3.to_u64()].to_u32()
+        let idx4 = ((crc >> 8u32) ^ data[i + 4u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ VD_BR_CRC16_TABLE[idx4.to_u64()].to_u32()
+        let idx5 = ((crc >> 8u32) ^ data[i + 5u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ VD_BR_CRC16_TABLE[idx5.to_u64()].to_u32()
+        let idx6 = ((crc >> 8u32) ^ data[i + 6u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ VD_BR_CRC16_TABLE[idx6.to_u64()].to_u32()
+        let idx7 = ((crc >> 8u32) ^ data[i + 7u64].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ VD_BR_CRC16_TABLE[idx7.to_u64()].to_u32()
+        i = i + 8u64
+    }
+    while i < n {
+        let idx = ((crc >> 8u32) ^ data[i].to_u32()) & 0xFFu32
+        crc = ((crc << 8u32) & 0xFFFFu32) ^ VD_BR_CRC16_TABLE[idx.to_u64()].to_u32()
+        i = i + 1u64
+    }
+    crc.to_i32()
+}
+
 @c_fn("blood_vdec_codec_crc16_ccitt_fast", signal_safe: true)
+@overflow(wrap)
 pub fn vdec_br_codec_crc16_ccitt_fast(data: [u8], len: u32, init_crc: u32) -> i32 {
-    ps3_hle_codec.native_codec_crc16_ccitt(data, len, init_crc)
+    vdec_br_codec_crc16_ccitt_fast_impl(data, len, init_crc)
+}
+
+priv const VD_BR_FFT_MAX_N: u32 = 4096u32
+priv const VD_BR_FFT_I32_MAX: u32 = 2147483647u32
+priv const VD_BR_TWO_PI_F32: f32 = 6.283185307179586f32
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vdec_br_fft_is_valid_pow2_n_local(n: u32) -> bool {
+    if n < 2u32 || n > VD_BR_FFT_MAX_N {
+        return false
+    }
+    (n & (n - 1u32)) == 0u32
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vdec_br_audio_bitrev_permute_f32_fast_impl(
+    mut re: [f32],
+    mut im: [f32],
+    n: u32,
+) -> i32 {
+    if !vdec_br_fft_is_valid_pow2_n_local(n) {
+        return -1i32
+    }
+    let nu = n.to_u64()
+    if re.len() < nu || im.len() < nu {
+        return -1i32
+    }
+    let j: u64 = 0u64
+    let i: u64 = 1u64
+    while i < nu {
+        let bit: u64 = nu >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]
+            let ti = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = tr
+            im[j] = ti
+        }
+        i = i + 1u64
+    }
+    1i32
 }
 
 @c_fn("blood_vdec_audio_bitrev_permute_f32_fast", signal_safe: true)
+@overflow(wrap)
 pub fn vdec_br_audio_bitrev_permute_f32_fast(
     mut re: [f32],
     mut im: [f32],
     n: u32,
 ) -> i32 {
-    ps3_hle_audio.native_audio_bitrev_permute_f32(mut re, mut im, n)
+    vdec_br_audio_bitrev_permute_f32_fast_impl(mut re, mut im, n)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vdec_br_audio_apply_hann_window_f32_fast_impl(
+    src: [f32],
+    mut dst: [f32],
+    n: u32,
+) -> i32 {
+    if n < 1u32 || n > VD_BR_FFT_I32_MAX {
+        return -1i32
+    }
+    let nu = n.to_u64()
+    if src.len() < nu || dst.len() < nu {
+        return -1i32
+    }
+    if nu == 1u64 {
+        dst[0u64] = src[0u64]
+        return 1i32
+    }
+    let last = nu - 1u64
+    let last_f = last.to_f32()
+    dst[0u64] = 0.0f32
+    dst[last] = 0.0f32
+    let half = nu / 2u64
+    let i: u64 = 1u64
+    while i < half {
+        let t = i.to_f32() / last_f
+        let w = 0.5f32 * (1.0f32 - std.f32.cos(VD_BR_TWO_PI_F32 * t))
+        dst[i] = src[i] * w
+        let mirror = last - i
+        dst[mirror] = src[mirror] * w
+        i = i + 1u64
+    }
+    if (nu & 1u64) != 0u64 {
+        let t = half.to_f32() / last_f
+        let w = 0.5f32 * (1.0f32 - std.f32.cos(VD_BR_TWO_PI_F32 * t))
+        dst[half] = src[half] * w
+    }
+    n.to_i32()
 }
 
 @c_fn("blood_vdec_audio_apply_hann_window_f32_fast", signal_safe: true)
+@overflow(wrap)
 pub fn vdec_br_audio_apply_hann_window_f32_fast(
     src: [f32],
     mut dst: [f32],
     n: u32,
 ) -> i32 {
-    ps3_hle_audio.native_audio_apply_hann_window_f32(src, mut dst, n)
+    vdec_br_audio_apply_hann_window_f32_fast_impl(src, mut dst, n)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vdec_br_audio_fft_mag_sq_f32x4_fast_impl(
+    re: [f32],
+    im: [f32],
+    mut out_pow: [f32],
+    count: u32,
+) -> i32 {
+    if count > VD_BR_FFT_I32_MAX {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if re.len() < n || im.len() < n || out_pow.len() < n {
+        return -1i32
+    }
+    let end32 = n & 0xFFFFFFFFFFFFFFE0u64
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end32 {
+        let vr0 = std.simd.f32x8.load_slice(re, i)
+        let vi0 = std.simd.f32x8.load_slice(im, i)
+        let p0 = std.simd.f32x8.fma(vr0, vr0, std.simd.f32x8.mul(vi0, vi0))
+        std.simd.f32x8.store_slice(p0, mut out_pow, i)
+        let vr1 = std.simd.f32x8.load_slice(re, i + 8u64)
+        let vi1 = std.simd.f32x8.load_slice(im, i + 8u64)
+        let p1 = std.simd.f32x8.fma(vr1, vr1, std.simd.f32x8.mul(vi1, vi1))
+        std.simd.f32x8.store_slice(p1, mut out_pow, i + 8u64)
+        let vr2 = std.simd.f32x8.load_slice(re, i + 16u64)
+        let vi2 = std.simd.f32x8.load_slice(im, i + 16u64)
+        let p2 = std.simd.f32x8.fma(vr2, vr2, std.simd.f32x8.mul(vi2, vi2))
+        std.simd.f32x8.store_slice(p2, mut out_pow, i + 16u64)
+        let vr3 = std.simd.f32x8.load_slice(re, i + 24u64)
+        let vi3 = std.simd.f32x8.load_slice(im, i + 24u64)
+        let p3 = std.simd.f32x8.fma(vr3, vr3, std.simd.f32x8.mul(vi3, vi3))
+        std.simd.f32x8.store_slice(p3, mut out_pow, i + 24u64)
+        i = i + 32u64
+    }
+    while i < end16 {
+        let vr0 = std.simd.f32x8.load_slice(re, i)
+        let vi0 = std.simd.f32x8.load_slice(im, i)
+        let p0 = std.simd.f32x8.fma(vr0, vr0, std.simd.f32x8.mul(vi0, vi0))
+        std.simd.f32x8.store_slice(p0, mut out_pow, i)
+        let vr1 = std.simd.f32x8.load_slice(re, i + 8u64)
+        let vi1 = std.simd.f32x8.load_slice(im, i + 8u64)
+        let p1 = std.simd.f32x8.fma(vr1, vr1, std.simd.f32x8.mul(vi1, vi1))
+        std.simd.f32x8.store_slice(p1, mut out_pow, i + 8u64)
+        i = i + 16u64
+    }
+    while i < end8 {
+        let vr = std.simd.f32x8.load_slice(re, i)
+        let vi = std.simd.f32x8.load_slice(im, i)
+        let p = std.simd.f32x8.fma(vr, vr, std.simd.f32x8.mul(vi, vi))
+        std.simd.f32x8.store_slice(p, mut out_pow, i)
+        i = i + 8u64
+    }
+    while i < end4 {
+        let vr = std.simd.f32x4.load_slice(re, i)
+        let vi = std.simd.f32x4.load_slice(im, i)
+        let p = std.simd.f32x4.fma(vr, vr, std.simd.f32x4.mul(vi, vi))
+        std.simd.f32x4.store_slice(p, mut out_pow, i)
+        i = i + 4u64
+    }
+    while i < n {
+        out_pow[i] = re[i] * re[i] + im[i] * im[i]
+        i = i + 1u64
+    }
+    count.to_i32()
 }
 
 @c_fn("blood_vdec_audio_fft_mag_sq_f32x4_fast", signal_safe: true)
+@overflow(wrap)
 pub fn vdec_br_audio_fft_mag_sq_f32x4_fast(
     re: [f32],
     im: [f32],
     mut out_pow: [f32],
     count: u32,
 ) -> i32 {
-    ps3_hle_audio.native_audio_fft_mag_sq_f32x4(re, im, mut out_pow, count)
+    vdec_br_audio_fft_mag_sq_f32x4_fast_impl(re, im, mut out_pow, count)
 }
 
 @c_fn("blood_vdec_audio_envelope_follow_f32_fast", signal_safe: true)

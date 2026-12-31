@@ -36,7 +36,47 @@ extern service CpuDbgFastKernels {
 // 0..2: CPU watchpoint matcher, PC trace ring and hot-PC profiler
 // ----------------------------------------------------------------------------
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn cdbg_br_watchpoint_match_fast_impl(
+    wp_table3: [u32],
+    wp_count: u32,
+    access_ea: u32,
+    access_len: u32,
+    access_flags: u32,
+) -> i32 {
+    if wp_count > 32u32 || access_len == 0u32 {
+        return -1i32
+    }
+    let needed = wp_count.to_u64() * 3u64
+    if wp_table3.len() < needed {
+        return -1i32
+    }
+    let access_start = access_ea.to_u64()
+    let access_end = access_start + access_len.to_u64()
+    let i: u32 = 0u32
+    let base: u64 = 0u64
+    while i < wp_count {
+        let wp_flags = wp_table3[base + 2u64]
+        if wp_flags != 0u32 && (wp_flags & access_flags) != 0u32 {
+            let wp_len = wp_table3[base + 1u64]
+            if wp_len != 0u32 {
+                let wp_start = wp_table3[base].to_u64()
+                let wp_end = wp_start + wp_len.to_u64()
+                if access_start < wp_end && wp_start < access_end {
+                    return i.to_i32()
+                }
+            }
+        }
+        i += 1u32
+        base += 3u64
+    }
+    -2i32
+}
+
 @c_fn("blood_cdbg_watchpoint_match_fast", signal_safe: true)
+@overflow(wrap)
 pub fn cdbg_br_watchpoint_match_fast(
     wp_table3: [u32],
     wp_count: u32,
@@ -44,16 +84,38 @@ pub fn cdbg_br_watchpoint_match_fast(
     access_len: u32,
     access_flags: u32,
 ) -> i32 {
-    ps3_cpu_state.native_cpu_watchpoint_match(
-        wp_table3,
-        wp_count,
-        access_ea,
-        access_len,
-        access_flags,
-    )
+    cdbg_br_watchpoint_match_fast_impl(wp_table3, wp_count, access_ea, access_len, access_flags)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn cdbg_br_pc_trace_push_fast_impl(
+    mut ring_pc: [u32],
+    mut ring_tid: [u32],
+    cap: u32,
+    mut cursor_io: [u64],
+    pc: u32,
+    tid: u32,
+) -> i32 {
+    if cap < 4u32 || (cap & (cap - 1u32)) != 0u32 {
+        return -1i32
+    }
+    let cap64 = cap.to_u64()
+    if ring_pc.len() < cap64 || ring_tid.len() < cap64 || cursor_io.len() < 1u64 {
+        return -1i32
+    }
+    let cur = cursor_io[0]
+    let slot = cur.to_u32() & (cap - 1u32)
+    let slot64 = slot.to_u64()
+    ring_pc[slot64] = pc
+    ring_tid[slot64] = tid
+    cursor_io[0] = cur.wrapping_add(1u64)
+    slot.to_i32()
 }
 
 @c_fn("blood_cdbg_pc_trace_push_fast", signal_safe: true)
+@overflow(wrap)
 pub fn cdbg_br_pc_trace_push_fast(
     mut ring_pc: [u32],
     mut ring_tid: [u32],
@@ -62,17 +124,51 @@ pub fn cdbg_br_pc_trace_push_fast(
     pc: u32,
     tid: u32,
 ) -> i32 {
-    ps3_cpu_state.native_cpu_pc_trace_push(
-        mut ring_pc,
-        mut ring_tid,
-        cap,
-        mut cursor_io,
-        pc,
-        tid,
-    )
+    cdbg_br_pc_trace_push_fast_impl(mut ring_pc, mut ring_tid, cap, mut cursor_io, pc, tid)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn cdbg_br_hot_pc_record_fast_impl(
+    mut keys_pc: [u32],
+    mut hits: [u64],
+    cap: u32,
+    pc: u32,
+    max_probe: u32,
+) -> i32 {
+    if pc == 0u32 || cap < 8u32 || (cap & (cap - 1u32)) != 0u32 || max_probe == 0u32 {
+        return -1i32
+    }
+    let cap64 = cap.to_u64()
+    if keys_pc.len() < cap64 || hits.len() < cap64 {
+        return -1i32
+    }
+    let mask = cap - 1u32
+    let start = (pc ^ (pc >> 16u32)).wrapping_mul(0x45D9F3Bu32) & mask
+    let probes = if max_probe < cap { max_probe } else { cap }
+    let slot: u32 = start
+    let i: u32 = 0u32
+    while i < probes {
+        let idx = slot.to_u64()
+        let key = keys_pc[idx]
+        if key == pc {
+            hits[idx] = hits[idx] + 1u64
+            return slot.to_i32()
+        }
+        if key == 0u32 {
+            keys_pc[idx] = pc
+            hits[idx] = 1u64
+            return slot.to_i32()
+        }
+        slot = (slot + 1u32) & mask
+        i += 1u32
+    }
+    -2i32
 }
 
 @c_fn("blood_cdbg_hot_pc_record_fast", signal_safe: true)
+@overflow(wrap)
 pub fn cdbg_br_hot_pc_record_fast(
     mut keys_pc: [u32],
     mut hits: [u64],
@@ -80,35 +176,195 @@ pub fn cdbg_br_hot_pc_record_fast(
     pc: u32,
     max_probe: u32,
 ) -> i32 {
-    ps3_cpu_state.native_cpu_hot_pc_record(
-        mut keys_pc,
-        mut hits,
-        cap,
-        pc,
-        max_probe,
-    )
+    cdbg_br_hot_pc_record_fast_impl(mut keys_pc, mut hits, cap, pc, max_probe)
 }
 
 // ----------------------------------------------------------------------------
 // 3..4: Core hex formatting and parsing
 // ----------------------------------------------------------------------------
 
+priv const CDBG_HEX_UPPER_DIGITS: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cdbg_hex_nibble_local(c: u8) -> i32 {
+    let lower = c | 32u8
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8).to_i32()
+    }
+    if lower >= 97u8 && lower <= 102u8 {
+        return (lower - 87u8).to_i32()
+    }
+    -1i32
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn cdbg_br_u64_to_hex_upper_fast_impl(
+    val: u64,
+    min_digits: u32,
+    mut out_ascii: [u8],
+) -> i32 {
+    if min_digits > 16u32 {
+        return -1i32
+    }
+    let min_n: u32 = if min_digits < 1u32 { 1u32 } else { min_digits }
+    let digits: u32 = 1u32
+    if val != 0u64 {
+        let bits: u32 = 64u32 - std.u64.leading_zeros(val).to_u32()
+        digits = (bits + 3u32) / 4u32
+    }
+    let out_len: u32 = if digits > min_n { digits } else { min_n }
+    if out_ascii.len() < out_len.to_u64() {
+        return -1i32
+    }
+    let remaining = val
+    let pos: u32 = out_len
+    let written: u32 = 0u32
+    while written + 8u32 <= digits {
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining & 0xFu64)]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 4u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 8u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 12u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 16u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 20u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 24u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 28u64) & 0xFu64]
+        remaining >>= 32u64
+        written += 8u32
+    }
+    while written + 4u32 <= digits {
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining & 0xFu64)]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 4u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 8u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining >> 12u64) & 0xFu64]
+        remaining >>= 16u64
+        written += 4u32
+    }
+    while written < digits {
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CDBG_HEX_UPPER_DIGITS[(remaining & 0xFu64)]
+        remaining >>= 4u64
+        written += 1u32
+    }
+    if pos > 0u32 {
+        std.slice.fill(mut out_ascii[0u64..pos.to_u64()], 48u8)
+    }
+    out_len.to_i32()
+}
+
 @c_fn("blood_cdbg_u64_to_hex_upper_fast", signal_safe: true)
+@overflow(wrap)
 pub fn cdbg_br_u64_to_hex_upper_fast(
     val: u64,
     min_digits: u32,
     mut out_ascii: [u8],
 ) -> i32 {
-    ps3_core.native_core_u64_to_hex_upper(val, min_digits, mut out_ascii)
+    cdbg_br_u64_to_hex_upper_fast_impl(val, min_digits, mut out_ascii)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn cdbg_br_parse_u64_hex_fast_impl(
+    ascii: [u8],
+    len: u32,
+    mut out_val: [u64],
+) -> i32 {
+    let n = len.to_u64()
+    if n > ascii.len() || out_val.len() < 1u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let start: u64 = 0u64
+    if n >= 2u64 && ascii[0] == 48u8 && (ascii[1] | 32u8) == 120u8 {
+        start = 2u64
+    }
+    let digit_count = n - start
+    if digit_count == 0u64 || digit_count > 16u64 {
+        return 0i32
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i + 8u64 <= n {
+        let d0 = cdbg_hex_nibble_local(ascii[i])
+        let d1 = cdbg_hex_nibble_local(ascii[i + 1u64])
+        let d2 = cdbg_hex_nibble_local(ascii[i + 2u64])
+        let d3 = cdbg_hex_nibble_local(ascii[i + 3u64])
+        let d4 = cdbg_hex_nibble_local(ascii[i + 4u64])
+        let d5 = cdbg_hex_nibble_local(ascii[i + 5u64])
+        let d6 = cdbg_hex_nibble_local(ascii[i + 6u64])
+        let d7 = cdbg_hex_nibble_local(ascii[i + 7u64])
+        if d0 < 0i32 || d1 < 0i32 || d2 < 0i32 || d3 < 0i32
+            || d4 < 0i32 || d5 < 0i32 || d6 < 0i32 || d7 < 0i32
+        {
+            return 0i32
+        }
+        acc = (acc << 32u64)
+            | (d0.to_u64() << 28u64)
+            | (d1.to_u64() << 24u64)
+            | (d2.to_u64() << 20u64)
+            | (d3.to_u64() << 16u64)
+            | (d4.to_u64() << 12u64)
+            | (d5.to_u64() << 8u64)
+            | (d6.to_u64() << 4u64)
+            | d7.to_u64()
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let d0 = cdbg_hex_nibble_local(ascii[i])
+        let d1 = cdbg_hex_nibble_local(ascii[i + 1u64])
+        let d2 = cdbg_hex_nibble_local(ascii[i + 2u64])
+        let d3 = cdbg_hex_nibble_local(ascii[i + 3u64])
+        if d0 < 0i32 || d1 < 0i32 || d2 < 0i32 || d3 < 0i32 {
+            return 0i32
+        }
+        acc = (acc << 16u64)
+            | (d0.to_u64() << 12u64)
+            | (d1.to_u64() << 8u64)
+            | (d2.to_u64() << 4u64)
+            | d3.to_u64()
+        i += 4u64
+    }
+    while i < n {
+        let d = cdbg_hex_nibble_local(ascii[i])
+        if d < 0i32 {
+            return 0i32
+        }
+        acc = (acc << 4u64) | d.to_u64()
+        i += 1u64
+    }
+    out_val[0] = acc
+    1i32
 }
 
 @c_fn("blood_cdbg_parse_u64_hex_fast", signal_safe: true)
+@overflow(wrap)
 pub fn cdbg_br_parse_u64_hex_fast(
     ascii: [u8],
     len: u32,
     mut out_val: [u64],
 ) -> i32 {
-    ps3_core.native_core_parse_u64_hex(ascii, len, mut out_val)
+    cdbg_br_parse_u64_hex_fast_impl(ascii, len, mut out_val)
 }
 
 // ----------------------------------------------------------------------------
@@ -134,13 +390,53 @@ pub fn cdbg_br_spu_elf32_load_to_ls_fast(
     ps3_spu.native_spu_elf32_load_to_ls(elf_bytes, len, mut ls, mut out_entry)
 }
 
+priv const CDBG_FNV_OFFSET: u64 = 14695981039346656037u64
+priv const CDBG_FNV_PRIME: u64 = 1099511628211u64
+priv const CDBG_LS_SIZE: u64 = 0x40000u64
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn cdbg_br_spu_ls_code_hash64_fast_impl(
+    ls: [u8],
+    start_lsa: u32,
+    byte_len: u32,
+) -> u64 {
+    let cap = if ls.len() < CDBG_LS_SIZE { ls.len() } else { CDBG_LS_SIZE }
+    let start = start_lsa.to_u64()
+    let n = byte_len.to_u64()
+    if start > cap || n > cap - start {
+        return 0u64
+    }
+    let off = start
+    let h: u64 = CDBG_FNV_OFFSET
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        h = (h ^ ls[off + i].to_u64()) * CDBG_FNV_PRIME
+        h = (h ^ ls[off + i + 1u64].to_u64()) * CDBG_FNV_PRIME
+        h = (h ^ ls[off + i + 2u64].to_u64()) * CDBG_FNV_PRIME
+        h = (h ^ ls[off + i + 3u64].to_u64()) * CDBG_FNV_PRIME
+        h = (h ^ ls[off + i + 4u64].to_u64()) * CDBG_FNV_PRIME
+        h = (h ^ ls[off + i + 5u64].to_u64()) * CDBG_FNV_PRIME
+        h = (h ^ ls[off + i + 6u64].to_u64()) * CDBG_FNV_PRIME
+        h = (h ^ ls[off + i + 7u64].to_u64()) * CDBG_FNV_PRIME
+        i += 8u64
+    }
+    while i < n {
+        h = (h ^ ls[off + i].to_u64()) * CDBG_FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
 @c_fn("blood_cdbg_spu_ls_code_hash64_fast", signal_safe: true)
+@overflow(wrap)
 pub fn cdbg_br_spu_ls_code_hash64_fast(
     ls: [u8],
     start_lsa: u32,
     byte_len: u32,
 ) -> u64 {
-    ps3_spu.native_spu_ls_code_hash64(ls, start_lsa, byte_len)
+    cdbg_br_spu_ls_code_hash64_fast_impl(ls, start_lsa, byte_len)
 }
 
 // ----------------------------------------------------------------------------

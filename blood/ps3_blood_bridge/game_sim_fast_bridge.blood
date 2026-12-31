@@ -367,22 +367,159 @@ pub fn game_br_ik_two_bone_solve(
 // infamous_game: camera matrices / frustum planes
 // ----------------------------------------------------------------------------
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn game_br_cam_plane_len(a: f32, b: f32, c: f32) -> f32 {
+    std.f32.sqrt(a * a + b * b + c * c)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn game_br_cam_finite_mask8(v: simd<f32, 8>) -> simd<bool, 8> {
+    let lim = std.simd.f32x8.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    std.simd.f32x8.abs(v) <= lim
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn game_br_look_at_rh_mat4_impl(
+    eye3: [f32],
+    target3: [f32],
+    up3: [f32],
+    mut out_mat16: [f32],
+) -> i32 {
+    if eye3.len() < 3u64 || target3.len() < 3u64 || up3.len() < 3u64 || out_mat16.len() < 16u64 {
+        return -1i32
+    }
+    let ex = eye3[0u64]
+    let ey = eye3[1u64]
+    let ez = eye3[2u64]
+    let tx = target3[0u64]
+    let ty = target3[1u64]
+    let tz = target3[2u64]
+    let ux = up3[0u64]
+    let uy = up3[1u64]
+    let uz = up3[2u64]
+    if !std.f32.is_finite(ex) || !std.f32.is_finite(ey) || !std.f32.is_finite(ez)
+        || !std.f32.is_finite(tx) || !std.f32.is_finite(ty) || !std.f32.is_finite(tz)
+        || !std.f32.is_finite(ux) || !std.f32.is_finite(uy) || !std.f32.is_finite(uz)
+    {
+        return -1i32
+    }
+    let fx0 = tx - ex
+    let fy0 = ty - ey
+    let fz0 = tz - ez
+    let f_len = game_br_cam_plane_len(fx0, fy0, fz0)
+    if !std.f32.is_finite(f_len) || f_len <= 1.0e-6f32 {
+        return -1i32
+    }
+    let inv_f = 1.0f32 / f_len
+    let fx = fx0 * inv_f
+    let fy = fy0 * inv_f
+    let fz = fz0 * inv_f
+    let sx0 = fy * uz - fz * uy
+    let sy0 = fz * ux - fx * uz
+    let sz0 = fx * uy - fy * ux
+    let s_len = game_br_cam_plane_len(sx0, sy0, sz0)
+    if !std.f32.is_finite(s_len) || s_len <= 1.0e-6f32 {
+        return -1i32
+    }
+    let inv_s = 1.0f32 / s_len
+    let sx = sx0 * inv_s
+    let sy = sy0 * inv_s
+    let sz = sz0 * inv_s
+    let ux0 = sy * fz - sz * fy
+    let uy0 = sz * fx - sx * fz
+    let uz0 = sx * fy - sy * fx
+    let txv = -(sx * ex + sy * ey + sz * ez)
+    let tyv = -(ux0 * ex + uy0 * ey + uz0 * ez)
+    let tzv = fx * ex + fy * ey + fz * ez
+    let m_lo = std.simd.f32x8.from_array([
+        sx, ux0, -fx, 0.0f32,
+        sy, uy0, -fy, 0.0f32,
+    ])
+    let m_hi = std.simd.f32x8.from_array([
+        sz, uz0, -fz, 0.0f32,
+        txv, tyv, tzv, 1.0f32,
+    ])
+    std.simd.f32x8.store_slice(m_lo, mut out_mat16, 0u64)
+    std.simd.f32x8.store_slice(m_hi, mut out_mat16, 8u64)
+    1i32
+}
+
 @c_fn("blood_game_look_at_rh_mat4_fast", signal_safe: true)
+@overflow(wrap)
 pub fn game_br_look_at_rh_mat4(
     eye3: [f32],
     target3: [f32],
     up3: [f32],
     mut out_mat16: [f32],
 ) -> i32 {
-    infamous_game.native_game_look_at_rh_mat4(
-        eye3,
-        target3,
-        up3,
-        mut out_mat16,
-    )
+    game_br_look_at_rh_mat4_impl(eye3, target3, up3, mut out_mat16)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn game_br_perspective_rh_zo_mat4_impl(
+    fov_y_rad: f32,
+    aspect: f32,
+    near_z: f32,
+    far_z: f32,
+    reversed_z: u32,
+    mut out_mat16: [f32],
+) -> i32 {
+    if out_mat16.len() < 16u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(fov_y_rad)
+        || !std.f32.is_finite(aspect)
+        || !std.f32.is_finite(near_z)
+        || !std.f32.is_finite(far_z)
+        || fov_y_rad <= 0.01f32
+        || fov_y_rad >= 3.13f32
+        || aspect <= 1.0e-4f32
+        || near_z <= 0.0f32
+        || far_z <= near_z
+    {
+        return -1i32
+    }
+    let f = 1.0f32 / std.f32.tan(fov_y_rad * 0.5f32)
+    let m0 = f / aspect
+    let m5 = f
+    let m10: f32 = if reversed_z == 0u32 {
+        far_z / (near_z - far_z)
+    } else {
+        near_z / (far_z - near_z)
+    }
+    let m14: f32 = if reversed_z == 0u32 {
+        (far_z * near_z) / (near_z - far_z)
+    } else {
+        (far_z * near_z) / (far_z - near_z)
+    }
+    if !std.f32.is_finite(f) || !std.f32.is_finite(m0)
+        || !std.f32.is_finite(m10) || !std.f32.is_finite(m14)
+    {
+        return -1i32
+    }
+    let m_lo = std.simd.f32x8.from_array([
+        m0, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, m5, 0.0f32, 0.0f32,
+    ])
+    let m_hi = std.simd.f32x8.from_array([
+        0.0f32, 0.0f32, m10, -1.0f32,
+        0.0f32, 0.0f32, m14, 0.0f32,
+    ])
+    std.simd.f32x8.store_slice(m_lo, mut out_mat16, 0u64)
+    std.simd.f32x8.store_slice(m_hi, mut out_mat16, 8u64)
+    1i32
 }
 
 @c_fn("blood_game_perspective_rh_zo_mat4_fast", signal_safe: true)
+@overflow(wrap)
 pub fn game_br_perspective_rh_zo_mat4(
     fov_y_rad: f32,
     aspect: f32,
@@ -391,7 +528,7 @@ pub fn game_br_perspective_rh_zo_mat4(
     reversed_z: u32,
     mut out_mat16: [f32],
 ) -> i32 {
-    infamous_game.native_game_perspective_rh_zo_mat4(
+    game_br_perspective_rh_zo_mat4_impl(
         fov_y_rad,
         aspect,
         near_z,
@@ -401,15 +538,120 @@ pub fn game_br_perspective_rh_zo_mat4(
     )
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn game_br_extract_frustum_planes_zo_impl(
+    vp16: [f32],
+    mut out_planes24: [f32],
+) -> i32 {
+    if vp16.len() < 16u64 || out_planes24.len() < 24u64 {
+        return -1i32
+    }
+    let vp_lo = std.simd.f32x8.load_slice(vp16, 0u64)
+    let vp_hi = std.simd.f32x8.load_slice(vp16, 8u64)
+    if !std.simd.boolx8.all(game_br_cam_finite_mask8(vp_lo))
+        || !std.simd.boolx8.all(game_br_cam_finite_mask8(vp_hi))
+    {
+        return -1i32
+    }
+    let r0a = vp16[0u64]
+    let r0b = vp16[4u64]
+    let r0c = vp16[8u64]
+    let r0d = vp16[12u64]
+    let r1a = vp16[1u64]
+    let r1b = vp16[5u64]
+    let r1c = vp16[9u64]
+    let r1d = vp16[13u64]
+    let r2a = vp16[2u64]
+    let r2b = vp16[6u64]
+    let r2c = vp16[10u64]
+    let r2d = vp16[14u64]
+    let r3a = vp16[3u64]
+    let r3b = vp16[7u64]
+    let r3c = vp16[11u64]
+    let r3d = vp16[15u64]
+    let av = std.simd.f32x8.from_array([
+        r3a + r0a, r3a - r0a, r3a + r1a,
+        r3a - r1a, r2a, r3a - r2a,
+        0.0f32, 0.0f32,
+    ])
+    let bv = std.simd.f32x8.from_array([
+        r3b + r0b, r3b - r0b, r3b + r1b,
+        r3b - r1b, r2b, r3b - r2b,
+        0.0f32, 0.0f32,
+    ])
+    let cv = std.simd.f32x8.from_array([
+        r3c + r0c, r3c - r0c, r3c + r1c,
+        r3c - r1c, r2c, r3c - r2c,
+        0.0f32, 0.0f32,
+    ])
+    let dv = std.simd.f32x8.from_array([
+        r3d + r0d, r3d - r0d, r3d + r1d,
+        r3d - r1d, r2d, r3d - r2d,
+        0.0f32, 0.0f32,
+    ])
+    let len8 = std.simd.f32x8.sqrt(
+        std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(av, av),
+                std.simd.f32x8.mul(bv, bv),
+            ),
+            std.simd.f32x8.mul(cv, cv),
+        ),
+    )
+    let eps8 = std.simd.f32x8.splat(1.0e-8f32)
+    let valid_planes = game_br_cam_finite_mask8(av)
+        & game_br_cam_finite_mask8(bv)
+        & game_br_cam_finite_mask8(cv)
+        & game_br_cam_finite_mask8(dv)
+        & game_br_cam_finite_mask8(len8)
+        & (len8 > eps8)
+    if (std.simd.boolx8.bitmask(valid_planes) & 0x3Fu32) != 0x3Fu32 {
+        return -1i32
+    }
+    let inv_len = std.simd.f32x8.div(
+        std.simd.f32x8.splat(1.0f32),
+        len8,
+    )
+    let a_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(av, inv_len))
+    let b_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(bv, inv_len))
+    let c_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(cv, inv_len))
+    let d_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(dv, inv_len))
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            a_out[0], b_out[0], c_out[0], d_out[0],
+            a_out[1], b_out[1], c_out[1], d_out[1],
+        ]),
+        mut out_planes24,
+        0u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            a_out[2], b_out[2], c_out[2], d_out[2],
+            a_out[3], b_out[3], c_out[3], d_out[3],
+        ]),
+        mut out_planes24,
+        8u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            a_out[4], b_out[4], c_out[4], d_out[4],
+            a_out[5], b_out[5], c_out[5], d_out[5],
+        ]),
+        mut out_planes24,
+        16u64,
+    )
+    1i32
+}
+
 @c_fn("blood_game_extract_frustum_planes_zo_fast", signal_safe: true)
+@overflow(wrap)
 pub fn game_br_extract_frustum_planes_zo(
     vp16: [f32],
     mut out_planes24: [f32],
 ) -> i32 {
-    infamous_game.native_game_extract_frustum_planes_zo(
-        vp16,
-        mut out_planes24,
-    )
+    game_br_extract_frustum_planes_zo_impl(vp16, mut out_planes24)
 }
 
 // ----------------------------------------------------------------------------

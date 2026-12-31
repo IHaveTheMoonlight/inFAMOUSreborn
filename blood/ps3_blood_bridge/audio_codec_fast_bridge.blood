@@ -99,7 +99,71 @@ pub fn aud_br_biquad_process_stereo_fast(
     ps3_hle_audio.native_audio_biquad_process_stereo(mut buf, frames, coeffs5, mut z_state4)
 }
 
+priv const AUD_BR_DENORMAL_EPS: f32 = 1.0e-20f32
+priv const AUD_BR_PI_OVER_4: f32 = 0.7853981633974483f32
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn aud_br_sanitize_finite_local(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn aud_br_spatial_pan_gains_fast_impl(
+    listener_pos3: [f32],
+    listener_right3: [f32],
+    src_pos3: [f32],
+    min_dist: f32,
+    max_dist: f32,
+    mut out_lr: [f32],
+) -> i32 {
+    if listener_pos3.len() < 3u64 || listener_right3.len() < 3u64 || src_pos3.len() < 3u64 ||
+        out_lr.len() < 2u64 {
+        return -1i32
+    }
+    let lx = aud_br_sanitize_finite_local(listener_pos3[0u64])
+    let ly = aud_br_sanitize_finite_local(listener_pos3[1u64])
+    let lz = aud_br_sanitize_finite_local(listener_pos3[2u64])
+    let rx = aud_br_sanitize_finite_local(listener_right3[0u64])
+    let ry = aud_br_sanitize_finite_local(listener_right3[1u64])
+    let rz = aud_br_sanitize_finite_local(listener_right3[2u64])
+    let dx = aud_br_sanitize_finite_local(src_pos3[0u64]) - lx
+    let dy = aud_br_sanitize_finite_local(src_pos3[1u64]) - ly
+    let dz = aud_br_sanitize_finite_local(src_pos3[2u64]) - lz
+    let dist_sq = std.f32.fma(dx, dx, std.f32.fma(dy, dy, dz * dz))
+    let dist = if dist_sq > 0.0f32 { std.f32.sqrt(dist_sq) } else { 0.0f32 }
+    let rlen_sq = std.f32.fma(rx, rx, std.f32.fma(ry, ry, rz * rz))
+    let rlen = if rlen_sq > 0.0f32 { std.f32.sqrt(rlen_sq) } else { 0.0f32 }
+    let pan: f32 = 0.0f32
+    if std.f32.is_finite(dist) && dist > AUD_BR_DENORMAL_EPS && std.f32.is_finite(rlen) &&
+        rlen > AUD_BR_DENORMAL_EPS {
+        let dot = dx * rx + dy * ry + dz * rz
+        let p = (dot / rlen) / dist
+        if std.f32.is_finite(p) {
+            pan = std.f32.clamp(p, -1.0f32, 1.0f32)
+        }
+    }
+    let min_d = if std.f32.is_finite(min_dist) && min_dist > 0.0f32 { min_dist } else { 0.0f32 }
+    let max_d = if std.f32.is_finite(max_dist) && max_dist > min_d { max_dist } else { min_d }
+    let clamped_dist = std.f32.clamp(dist, min_d, max_d)
+    let atten: f32 = 1.0f32
+    if min_d > 0.0f32 && clamped_dist > 0.0f32 {
+        let a = min_d / clamped_dist
+        atten = if std.f32.is_finite(a) { std.f32.clamp(a, 0.0f32, 1.0f32) } else { 0.0f32 }
+    }
+    let theta = (pan + 1.0f32) * AUD_BR_PI_OVER_4
+    let gl = std.f32.clamp(std.f32.cos(theta), 0.0f32, 1.0f32)
+    let gr = std.f32.clamp(std.f32.sin(theta), 0.0f32, 1.0f32)
+    out_lr[0u64] = gl * atten
+    out_lr[1u64] = gr * atten
+    0i32
+}
+
 @c_fn("blood_audio_spatial_pan_gains_fast", signal_safe: true)
+@overflow(wrap)
 pub fn aud_br_spatial_pan_gains_fast(
     listener_pos3: [f32],
     listener_right3: [f32],
@@ -108,7 +172,7 @@ pub fn aud_br_spatial_pan_gains_fast(
     max_dist: f32,
     mut out_lr: [f32],
 ) -> i32 {
-    ps3_hle_audio.native_audio_spatial_pan_gains(
+    aud_br_spatial_pan_gains_fast_impl(
         listener_pos3,
         listener_right3,
         src_pos3,
@@ -152,9 +216,93 @@ pub fn aud_br_vag_decode_block_fast(
     ps3_hle_codec.native_codec_vag_decode_block(block16, mut hist, mut out28)
 }
 
+priv const AUD_BR_MP3_BITRATE_MPEG1_L1: [u32; 15] = [
+    0u32, 32u32, 64u32, 96u32, 128u32, 160u32, 192u32, 224u32,
+    256u32, 288u32, 320u32, 352u32, 384u32, 416u32, 448u32,
+]
+priv const AUD_BR_MP3_BITRATE_MPEG1_L2: [u32; 15] = [
+    0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32,
+    128u32, 160u32, 192u32, 224u32, 256u32, 320u32, 384u32,
+]
+priv const AUD_BR_MP3_BITRATE_MPEG1_L3: [u32; 15] = [
+    0u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32,
+    112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32,
+]
+priv const AUD_BR_MP3_BITRATE_MPEG2_L1: [u32; 15] = [
+    0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32,
+    128u32, 144u32, 160u32, 176u32, 192u32, 224u32, 256u32,
+]
+priv const AUD_BR_MP3_BITRATE_MPEG2_L23: [u32; 15] = [
+    0u32, 8u32, 16u32, 24u32, 32u32, 40u32, 48u32, 56u32,
+    64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32,
+]
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn aud_br_parse_mp3_header_fast_impl(hdr_bytes: [u8], mut out_info: [u32]) -> i32 {
+    if hdr_bytes.len() < 4u64 || out_info.len() < 5u64 {
+        return -1i32
+    }
+    let w = std.bytes.load_u32_be(hdr_bytes, 0u64)
+    if (w >> 21u32) != 0x7FFu32 {
+        return 0i32
+    }
+    let version = (w >> 19u32) & 3u32
+    let layer = (w >> 17u32) & 3u32
+    let bitrate_index = (w >> 12u32) & 0xFu32
+    let sample_rate_index = (w >> 10u32) & 3u32
+    if version == 1u32 || layer == 0u32 || bitrate_index == 0u32 || bitrate_index == 15u32 || sample_rate_index == 3u32 {
+        return 0i32
+    }
+    let sr_base: u32 = match sample_rate_index {
+        0 => 44100u32,
+        1 => 48000u32,
+        _ => 32000u32,
+    }
+    let sample_rate: u32 = match version {
+        3 => sr_base,
+        2 => sr_base / 2u32,
+        _ => sr_base / 4u32,
+    }
+    let bitrate_kbps: u32 = if version == 3u32 {
+        match layer {
+            3 => AUD_BR_MP3_BITRATE_MPEG1_L1[bitrate_index.to_u64()],
+            2 => AUD_BR_MP3_BITRATE_MPEG1_L2[bitrate_index.to_u64()],
+            _ => AUD_BR_MP3_BITRATE_MPEG1_L3[bitrate_index.to_u64()],
+        }
+    } else {
+        match layer {
+            3 => AUD_BR_MP3_BITRATE_MPEG2_L1[bitrate_index.to_u64()],
+            _ => AUD_BR_MP3_BITRATE_MPEG2_L23[bitrate_index.to_u64()],
+        }
+    }
+    let samples_per_frame: u32 = match layer {
+        3 => 384u32,
+        2 => 1152u32,
+        _ => if version == 3u32 { 1152u32 } else { 576u32 },
+    }
+    let padding = (w >> 9u32) & 1u32
+    let bitrate_bps = bitrate_kbps * 1000u32
+    let frame_bytes: u32 = if layer == 3u32 {
+        ((12u32 * bitrate_bps) / sample_rate + padding) * 4u32
+    } else {
+        ((samples_per_frame / 8u32) * bitrate_bps) / sample_rate + padding
+    }
+    let mode = (w >> 6u32) & 3u32
+    let channels: u32 = if mode == 3u32 { 1u32 } else { 2u32 }
+    out_info[0] = sample_rate
+    out_info[1] = bitrate_kbps
+    out_info[2] = frame_bytes
+    out_info[3] = samples_per_frame
+    out_info[4] = channels
+    1i32
+}
+
 @c_fn("blood_audio_parse_mp3_header_fast", signal_safe: true)
+@overflow(wrap)
 pub fn aud_br_parse_mp3_header_fast(hdr_bytes: [u8], mut out_info: [u32]) -> i32 {
-    ps3_hle_codec.native_codec_parse_mp3_header(hdr_bytes, mut out_info)
+    aud_br_parse_mp3_header_fast_impl(hdr_bytes, mut out_info)
 }
 
 @c_fn("blood_audio_ima_adpcm_decode_mono_fast", signal_safe: true)
@@ -172,13 +320,64 @@ pub fn aud_br_ima_adpcm_decode_mono_fast(
     )
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn aud_br_pcm16_be_to_f32_batch_fast_impl(
+    src_be: [u8],
+    sample_count: u32,
+    mut dst_f32: [f32],
+) -> i32 {
+    let n = sample_count.to_u64()
+    let src_bytes = n * 2u64
+    if src_be.len() < src_bytes || dst_f32.len() < n {
+        return -1i32
+    }
+    let scale8 = std.simd.f32x8.splat(1.0f32 / 32768.0f32)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let i: u64 = 0u64
+    while i < end8 {
+        let off = i * 2u64
+        let s0 = std.bytes.load_u16_be(src_be, off).to_i16().to_f32()
+        let s1 = std.bytes.load_u16_be(src_be, off + 2u64).to_i16().to_f32()
+        let s2 = std.bytes.load_u16_be(src_be, off + 4u64).to_i16().to_f32()
+        let s3 = std.bytes.load_u16_be(src_be, off + 6u64).to_i16().to_f32()
+        let s4 = std.bytes.load_u16_be(src_be, off + 8u64).to_i16().to_f32()
+        let s5 = std.bytes.load_u16_be(src_be, off + 10u64).to_i16().to_f32()
+        let s6 = std.bytes.load_u16_be(src_be, off + 12u64).to_i16().to_f32()
+        let s7 = std.bytes.load_u16_be(src_be, off + 14u64).to_i16().to_f32()
+        let v = std.simd.f32x8.from_array([s0, s1, s2, s3, s4, s5, s6, s7])
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, scale8), mut dst_f32, i)
+        i = i + 8u64
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    if i < end4 {
+        let scale4 = std.simd.f32x4.splat(1.0f32 / 32768.0f32)
+        let off = i * 2u64
+        let s0 = std.bytes.load_u16_be(src_be, off).to_i16().to_f32()
+        let s1 = std.bytes.load_u16_be(src_be, off + 2u64).to_i16().to_f32()
+        let s2 = std.bytes.load_u16_be(src_be, off + 4u64).to_i16().to_f32()
+        let s3 = std.bytes.load_u16_be(src_be, off + 6u64).to_i16().to_f32()
+        let v = std.simd.f32x4.from_array([s0, s1, s2, s3])
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(v, scale4), mut dst_f32, i)
+        i = i + 4u64
+    }
+    while i < n {
+        let s = std.bytes.load_u16_be(src_be, i * 2u64).to_i16().to_f32()
+        dst_f32[i] = s * (1.0f32 / 32768.0f32)
+        i = i + 1u64
+    }
+    sample_count.to_i32()
+}
+
 @c_fn("blood_audio_pcm16_be_to_f32_batch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn aud_br_pcm16_be_to_f32_batch_fast(
     src_be: [u8],
     sample_count: u32,
     mut dst_f32: [f32],
 ) -> i32 {
-    ps3_hle_codec.native_codec_pcm16_be_to_f32_batch(src_be, sample_count, mut dst_f32)
+    aud_br_pcm16_be_to_f32_batch_fast_impl(src_be, sample_count, mut dst_f32)
 }
 
 @export("blood_audio_fast_kernel_addr")

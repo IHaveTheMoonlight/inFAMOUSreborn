@@ -58,11 +58,13 @@ static inline int ts_armed_snapshot(void)
 }
 
 /* Scan 128-byte line indices [guest_dst>>7, (guest_dst+len-1)>>7].
- * Every caller passes len <= 128, so the range touches at most two lines. */
+ * Every caller passes len <= 128, so the range touches at most two lines.
+ * Bitmap bits are independent bytes; a plain byte load is a relaxed
+ * single-byte read on every supported target and avoids Clang's redundant
+ * zero-extension of the atomic byte builtin. */
 static inline int ts_probe_line(uint32_t idx, const unsigned char* bm)
 {
-    return (int)((__atomic_load_n(&bm[idx >> 3], __ATOMIC_RELAXED)
-                  >> (idx & 7u)) & 1u);
+    return (int)((bm[idx >> 3] >> (idx & 7u)) & 1u);
 }
 
 static inline int ts_range_reserved(uint32_t guest_dst, size_t len)
@@ -92,6 +94,26 @@ static inline int ts_block_reserved_armed(int armed, uint32_t guest_dst, size_t 
     return vm_block_first_reserved(guest_dst, len, NULL);
 }
 #endif
+
+/* Single-store coherence gate for the exit-handler store, matching the
+ * ppu_mem_coh_maybe_ contract (including the weak-symbol sentinel route to the
+ * exact slow path) with a single relaxed byte read of the bitmap. */
+static PPU_FORCEINLINE int ts_coh_blocked(uint32_t addr)
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(armed <= 0)) {
+#if !defined(SPU_COHERENCY_H)
+        if (PPU_MEM_UNLIKELY(armed < 0)) return 1;
+#endif
+        return 0;
+    }
+    const uint32_t line = addr >> 7;
+    return (int)((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u);
+#else
+    return spu_coh_is_reserved(addr);
+#endif
+}
 
 /* Three 32-byte clears: GCC lowers a single 96-byte memset to rep stosq here,
  * while 32-byte chunks stay in vector stores on both GCC and Clang. */
@@ -283,5 +305,12 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
 /* Set the taskset's on-task-exit handler EA (CellSpursTaskset.x78). */
 void spurs_taskset_set_exit_handler(uint32_t taskset_ea, uint64_t handler_ea)
 {
-    vm_write64(taskset_ea + CSTS_X78, handler_ea);
+    const uint32_t ea = taskset_ea + CSTS_X78;
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
+                         ts_coh_blocked(ea))) {
+        vm_write64_slow_(ea, handler_ea);
+        return;
+    }
+    uint64_t raw = ps3_bswap64(handler_ea);
+    memcpy(vm_base + ea, &raw, sizeof(raw));
 }

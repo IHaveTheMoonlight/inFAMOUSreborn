@@ -90,54 +90,35 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
 {
     const uint8_t* const ready   = vm_ptr8(taskset_ea + CSTS_READY);
     const uint8_t* const running = vm_ptr8(taskset_ea + CSTS_RUNNING);
-    const uint32_t start      = (last_scheduled_task + 1u) & 127u;
+    const uint32_t start = (last_scheduled_task + 1u) & 127u;
+    const uint32_t task_base = start & 64u;
+    const uint32_t base  = task_base >> 3;
+    const uint32_t off   = start & 63u;
 
-    /* Mask the raw big-endian pair before swapping: byte swap commutes with
-     * bitwise and/not, so each half pays one swap instead of two. */
-    if (start < 64u) {
-        /* First half: tasks start..63 (MSB-first), then 64..127, then wrap. */
-        const uint64_t raw0      = pm_load_raw64(ready);
-        uint64_t tail            = 0;
-        if (raw0 != 0ull) {
-            const uint64_t avail0 = ps3_bswap64(raw0 & ~pm_load_raw64(running));
-            const uint64_t head_mask = ~0ull >> start;
-            uint64_t c = avail0 & head_mask;
-            if (c != 0ull)
-                return (int)pm_clz64(c);
-            /* start == 0 makes ~head_mask zero, so no separate wrap test. */
-            tail = avail0 & ~head_mask;
-        }
-        const uint64_t raw1 = pm_load_raw64(ready + 8);
-        if (raw1 != 0ull) {
-            const uint64_t c = ps3_bswap64(raw1 & ~pm_load_raw64(running + 8));
-            if (c != 0ull)
-                return 64 + (int)pm_clz64(c);
-        }
-        if (tail != 0ull)
-            return (int)pm_clz64(tail);
-        return -1;
-    }
-
-    /* Second half: tasks start..127 (MSB-first), then 0..63, then wrap. */
-    const uint32_t start1    = start - 64u;
-    const uint64_t raw1      = pm_load_raw64(ready + 8);
-    uint64_t tail            = 0;
-    if (raw1 != 0ull) {
-        const uint64_t avail1 = ps3_bswap64(raw1 & ~pm_load_raw64(running + 8));
-        const uint64_t head_mask = ~0ull >> start1;
-        uint64_t c = avail1 & head_mask;
+    /* Scan the current 64-task half first (tasks start..63/127 MSB-first),
+     * then the other half, then wrap to the pre-start tasks. Mask the raw
+     * big-endian pair before swapping: byte swap commutes with bitwise
+     * and/not, so each half pays one swap instead of two. */
+    uint64_t tail = 0;
+    const uint64_t rawA = pm_load_raw64(ready + base);
+    if (rawA != 0ull) {
+        const uint64_t availA = ps3_bswap64(rawA & ~pm_load_raw64(running + base));
+        const uint64_t head_mask = ~0ull >> off;
+        const uint64_t c = availA & head_mask;
         if (c != 0ull)
-            return 64 + (int)pm_clz64(c);
-        tail = avail1 & ~head_mask;
+            return (int)task_base + (int)pm_clz64(c);
+        /* off == 0 makes ~head_mask zero, so no separate wrap test. */
+        tail = availA & ~head_mask;
     }
-    const uint64_t raw0 = pm_load_raw64(ready);
-    if (raw0 != 0ull) {
-        const uint64_t c = ps3_bswap64(raw0 & ~pm_load_raw64(running));
+    const uint32_t base2 = base ^ 8u;
+    const uint64_t rawB = pm_load_raw64(ready + base2);
+    if (rawB != 0ull) {
+        const uint64_t c = ps3_bswap64(rawB & ~pm_load_raw64(running + base2));
         if (c != 0ull)
-            return (int)pm_clz64(c);
+            return (int)(task_base ^ 64u) + (int)pm_clz64(c);
     }
     if (tail != 0ull)
-        return 64 + (int)pm_clz64(tail);
+        return (int)task_base + (int)pm_clz64(tail);
     return -1;
 }
 
@@ -166,16 +147,17 @@ static inline int pm_block_reserved(uint32_t guest_dst, size_t len)
     const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
     if (PPU_MEM_UNLIKELY(armed <= 0))
         return armed < 0;
-    /* Callers probe at most 0x74 bytes (< 128), so at most two lines. */
+    /* Callers probe at most 0x74 bytes (< 128), so at most two lines.
+     * Bitmap bits are independent bytes; a plain byte load is a relaxed
+     * single-byte read on every supported target and keeps Clang from
+     * emitting a redundant zero-extension on the atomic builtin. */
     const uint32_t idx  = guest_dst >> 7;
     const uint32_t last = (uint32_t)(guest_dst + (len - 1)) >> 7;
-    if (PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[idx >> 3],
-                                           __ATOMIC_RELAXED)
+    if (PPU_MEM_UNLIKELY((((unsigned)s_coh_bitmap[idx >> 3]
                            >> (idx & 7u)) & 1u) != 0u))
         return 1;
     if (last != idx &&
-        PPU_MEM_UNLIKELY(((__atomic_load_n(&s_coh_bitmap[last >> 3],
-                                           __ATOMIC_RELAXED)
+        PPU_MEM_UNLIKELY((((unsigned)s_coh_bitmap[last >> 3]
                            >> (last & 7u)) & 1u) != 0u))
         return 1;
     return 0;

@@ -95,6 +95,28 @@ static inline void jq_advance_and_complete(JqState* q, CellSpursJobId id)
     memcpy(&q->nextJobId, &pair, sizeof(pair));
 }
 
+/* Inline coherence gate for guest stores, matching ppu_mem_coh_maybe_ but
+ * reading the one-byte bitmap word directly: the bitmap is updated with
+ * atomic byte writes and a single byte load has relaxed semantics on every
+ * supported target, and this avoids Clang's redundant zero-extension of
+ * __atomic_load_n. The weak-sentinel arm still routes to the exact slow path. */
+static PPU_FORCEINLINE int jq_coh_blocked(u32 addr)
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(armed <= 0)) {
+#if !defined(SPU_COHERENCY_H)
+        if (PPU_MEM_UNLIKELY(armed < 0)) return 1;
+#endif
+        return 0;
+    }
+    const u32 line = addr >> 7;
+    return (int)((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u);
+#else
+    return spu_coh_is_reserved(addr);
+#endif
+}
+
 /* Cold create/destroy diagnostics outlined from the hot paths. */
 static PPU_MEM_NOINLINE void jq_trace_create(void)
 {
@@ -232,7 +254,7 @@ static inline s32 jq_push_state(JqState* q, const void* job,
     u32 ea = (u32)(uintptr_t)id_ea;
     if (id_ea) {
         if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                             ppu_mem_coh_maybe_(ea))) {
+                             jq_coh_blocked(ea))) {
             /* Preserve the slow path's increment-before-store ordering. */
             q->nextJobId = jobId + 1u;
             return jq_push_id_slow(q, ea, jobId);
@@ -334,7 +356,7 @@ s32 cellSpursJobQueueGetCount(CellSpursJobQueue* jq, u32* count)
 
     const u32 ea = (u32)(uintptr_t)count;
     if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
-                         ppu_mem_coh_maybe_(ea))) {
+                         jq_coh_blocked(ea))) {
         jq_count_slow(ea);
         return CELL_OK;
     }

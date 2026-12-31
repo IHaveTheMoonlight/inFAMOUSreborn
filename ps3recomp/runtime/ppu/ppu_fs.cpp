@@ -76,6 +76,32 @@ extern "C" int spu_coh_is_reserved(uint32_t addr);
 extern "C" __attribute__((weak)) int spu_coh_is_reserved(uint32_t addr);
 #endif
 
+/* Inline SPU reservation probe for the bulk stat writer, mirroring the one in
+ * ppu_memory.h: one armed-gate load + bitmap bit instead of a cross-TU call
+ * per cache line on every cellFsStat/cellFsFstat. ELF weak symbols keep
+ * stand-alone tests that only stub spu_coh_is_reserved linking. */
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+extern "C" {
+extern unsigned char s_coh_bitmap[] __attribute__((weak));
+extern volatile int s_coh_armed __attribute__((weak));
+}
+static inline int fs_coh_line_reserved(uint32_t addr)
+{
+    if (FS_UNLIKELY((uintptr_t)(const void*)&s_coh_armed == 0))
+        return spu_coh_is_reserved ? spu_coh_is_reserved(addr) : 0;
+    if (FS_UNLIKELY(!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED)))
+        return 0;
+    const uint32_t line = addr >> 7;
+    return (int)((__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED)
+                  >> (line & 7u)) & 1u);
+}
+#else
+static inline int fs_coh_line_reserved(uint32_t addr)
+{
+    return spu_coh_is_reserved ? spu_coh_is_reserved(addr) : 0;
+}
+#endif
+
 /* CELL_FS return / mode / flag constants. */
 #define CELL_OK              0
 #define CELL_FS_ENOENT       (-2147418106)   /* 0x80010006 -- was -2147418090, which is 0x80010016 = CELL_ENOTCONN, not ENOENT */
@@ -119,6 +145,8 @@ struct FsEnvCfg {
     const char* dev_flash_root;
     const char* fs_stack;
     const char* fstat_cap_path;
+    size_t      hdd0_root_len;
+    size_t      dev_flash_root_len;
     long        fstat_cap;
     long        read_delay_ms;
     int         eof_fd;
@@ -172,6 +200,8 @@ static const FsEnvCfg* fs_env_init_slow_(void)
     cfg.hdd0_root = getenv("PS3_HDD0_ROOT");
     const char* fw = getenv("PS3_DEV_FLASH");
     cfg.dev_flash_root = (fw && *fw) ? fw : "D:/recomp/tools/rpcs3/dev_flash";
+    cfg.hdd0_root_len = cfg.hdd0_root ? strlen(cfg.hdd0_root) : 0;
+    cfg.dev_flash_root_len = strlen(cfg.dev_flash_root);
     cfg.fs_stack = getenv("FS_STACK");
     const char* cap = getenv("FS_FSTAT_CAP");
     cfg.fstat_cap = cap ? strtol(cap, 0, 0) : 0;
@@ -239,13 +269,13 @@ static size_t guest_strcpy(char* dst, uint32_t gaddr, size_t cap)
     return len;
 }
 
-static inline void fs_copy_norm_(char* dst, size_t* pos, size_t cap, const char* src)
+static inline void fs_copy_norm_len_(char* dst, size_t* pos, size_t cap,
+                                     const char* src, size_t len)
 {
     size_t i = *pos;
     size_t limit = cap ? cap - 1 : 0;
     if (i >= limit) return;
     size_t avail = limit - i;
-    size_t len = strlen(src);
     if (len > avail) len = avail;
     if (len) {
         memcpy(dst + i, src, len);
@@ -259,13 +289,20 @@ static inline void fs_copy_norm_(char* dst, size_t* pos, size_t cap, const char*
     *pos = i + len;
 }
 
-static inline void fs_join_norm_(char* out, size_t cap, const char* root, const char* rel)
+static inline void fs_copy_norm_(char* dst, size_t* pos, size_t cap, const char* src)
+{
+    fs_copy_norm_len_(dst, pos, cap, src, strlen(src));
+}
+
+static inline void fs_join_norm_len_(char* out, size_t cap,
+                                     const char* root, size_t root_len,
+                                     const char* rel, size_t rel_len)
 {
     if (!cap) return;
     size_t pos = 0;
-    fs_copy_norm_(out, &pos, cap, root);
+    fs_copy_norm_len_(out, &pos, cap, root, root_len);
     if (pos < cap - 1) out[pos++] = '/';
-    fs_copy_norm_(out, &pos, cap, rel);
+    fs_copy_norm_len_(out, &pos, cap, rel, rel_len);
     out[pos] = 0;
 }
 
@@ -438,31 +475,34 @@ static inline void fs_stat_gen_bump_(void)
  * probe; callers apply ps3_vfs_ps3game_fallback only on a miss or when they
  * are about to create a file). Callers that already hold the cached env pass
  * it directly to avoid a second acquire load per path translation. */
-static void host_path_base_env(char* out, size_t cap, const char* guest,
-                               size_t glen, const FsEnvCfg* env)
+/* h_valid says the caller already hashed this exact (guest, glen) path (the
+ * stat cache does), so a stat-cache miss does not hash the path twice. */
+static void host_path_base_env_h(char* out, size_t cap, const char* guest,
+                                 size_t glen, const FsEnvCfg* env,
+                                 uint64_t h, int h_valid)
 {
     const char* root = ppu_vfs_root;
     const size_t rlen = strlen(root);
     const int cacheable = glen < sizeof(s_tls_path_cache[0].guest_path) &&
                           rlen < sizeof(s_tls_path_cache[0].root_path);
-    uint64_t h = 0;
     FsPathCacheEntry* ce = nullptr;
     if (cacheable) {
-        h = fs_hash_path(guest, glen);
+        if (!h_valid) h = fs_hash_path(guest, glen);
         ce = &s_tls_path_cache[h & (FS_PATH_CACHE_SLOTS - 1)];
-        if (ce->valid && ce->root_len == (uint16_t)rlen &&
+        if (FS_LIKELY(ce->valid && ce->root_len == (uint16_t)rlen &&
             memcmp(ce->root_path, root, rlen + 1) == 0 &&
             ce->hdd0_root == env->hdd0_root &&
             ce->dev_flash_root == env->dev_flash_root &&
             ce->hash == h && ce->guest_len == (uint16_t)glen &&
             memcmp(ce->guest_path, guest, glen + 1) == 0 &&
-            (size_t)ce->host_len + 1 <= cap) {
+            (size_t)ce->host_len + 1 <= cap)) {
             memcpy(out, ce->host_path, (size_t)ce->host_len + 1);
             return;
         }
     }
 
     const char* rel = guest;
+    size_t rel_len = glen;
     int mapped = 0;
     /* /dev_hdd0 overlays the installed game-update dir (a disc title patched to
      * e.g. v1.30 runs the update's EBOOT and reads its patchN.farc from
@@ -485,29 +525,36 @@ static void host_path_base_env(char* out, size_t cap, const char* guest,
             for (size_t i = 0; i < sizeof(mounts)/sizeof(mounts[0]); i++) {
                 const size_t n = mounts[i].n;
                 if ((unsigned char)mounts[i].p[1] != c1) continue;
-                if (strncmp(guest, mounts[i].p, n - 1) == 0) {
-                    const char term = guest[n - 1];
-                    if (term == '/') {
-                        if (mounts[i].kind == 1 && env->hdd0_root) {
-                            fs_join_norm_(out, cap, env->hdd0_root, guest + n);
-                            mapped = 1;
-                            break;
-                        }
-                        if (mounts[i].kind == 2) {
-                            fs_join_norm_(out, cap, env->dev_flash_root, guest + n);
-                            mapped = 1;
-                            break;
-                        }
-                        rel = guest + n; break;
+                if (glen < n - 1 || memcmp(guest, mounts[i].p, n - 1) != 0) continue;
+                const char term = (glen > n - 1) ? guest[n - 1] : '\0';
+                if (term == '/') {
+                    if (mounts[i].kind == 1 && env->hdd0_root) {
+                        fs_join_norm_len_(out, cap, env->hdd0_root, env->hdd0_root_len,
+                                          guest + n, glen - n);
+                        mapped = 1;
+                        break;
                     }
-                    if (term == '\0') { rel = guest + n - 1; break; }
+                    if (mounts[i].kind == 2) {
+                        fs_join_norm_len_(out, cap, env->dev_flash_root,
+                                          env->dev_flash_root_len,
+                                          guest + n, glen - n);
+                        mapped = 1;
+                        break;
+                    }
+                    rel = guest + n; rel_len = glen - n; break;
+                }
+                if (term == '\0') {
+                    rel = guest + n - 1; rel_len = glen - (n - 1); break;
                 }
             }
         }
-        if (!mapped && rel == guest) rel = guest + 1;   /* strip leading '/' */
+        if (!mapped && rel == guest) {   /* strip leading '/' */
+            rel = guest + 1;
+            rel_len = glen ? glen - 1 : 0;
+        }
     }
     if (!mapped)
-        fs_join_norm_(out, cap, root, rel);
+        fs_join_norm_len_(out, cap, root, rlen, rel, rel_len);
 
     if (cacheable) {
         const size_t hlen = strlen(out);
@@ -524,6 +571,12 @@ static void host_path_base_env(char* out, size_t cap, const char* guest,
             memcpy(ce->host_path, out, hlen + 1);
         }
     }
+}
+
+static inline void host_path_base_env(char* out, size_t cap, const char* guest,
+                                      size_t glen, const FsEnvCfg* env)
+{
+    host_path_base_env_h(out, cap, guest, glen, env, 0, 0);
 }
 
 /* Eager translation (kept for create/rename paths where a fallback target
@@ -544,13 +597,17 @@ static inline void host_path_env(char* out, size_t cap, const char* guest,
 #define FD_FLAG_INTRO    0x08
 #define FD_FLAG_POSVALID 0x10
 #define FD_FLAG_DIRTY    0x20
-/* One cache line per descriptor keeps the FILE/DIR pointers, offset and flags
- * together and prevents false sharing between concurrent I/O threads. */
+#define FD_FLAG_SIZEVALID 0x40
+/* One cache line per descriptor keeps the FILE/DIR pointers, offset, cached
+ * read-only size and flags together and prevents false sharing between
+ * concurrent I/O threads. */
 struct alignas(64) FsFdSlot {
-    FILE*   f;
-    DIR*    d;
-    int64_t pos;         /* logical offset, tracked for read-only fds */
-    uint8_t flags;
+    FILE*    f;
+    DIR*     d;
+    int64_t  pos;        /* logical offset, tracked for read-only fds */
+    uint64_t cached_size;/* fstat size for read-only fds when SIZEVALID */
+    uint32_t size_gen;   /* stat generation cached_size was observed at */
+    uint8_t  flags;
 };
 static FsFdSlot g_fds[FS_MAX];
 /* Story-cutscene movies currently open (inFamous: movies/cutscene/<name>.bik other than the startup splash/logo
@@ -649,6 +706,9 @@ static void cellFsOpen(ppu_context* ctx)
     if (flags & CELL_FS_O_APPEND) oflags |= O_APPEND;
 
     int hfd;
+    uint64_t open_size = 0;
+    uint32_t open_size_gen = 0;
+    int have_open_size = 0;
     if (oflags == O_RDONLY) {
         /* Common read-only open: translate without an eager fallback stat;
          * only probe the fallback if the direct path fails. Then detect NPD
@@ -702,23 +762,39 @@ static void cellFsOpen(ppu_context* ctx)
         }
         /* A directory opens successfully with open(O_RDONLY) on POSIX (and
          * must be rejected with EISDIR); one fstat on the open fd answers it
-         * without a second path lookup. */
+         * without a second path lookup. Its size seeds the per-fd fstat cache
+         * so the common open -> fstat -> read flow needs no second syscall. */
+        const uint32_t fstat_gen = fs_stat_gen_load_();
 #ifdef _WIN32
         {
             struct __stat64 _dst;
-            if (_fstat64(hfd, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
-                close(hfd);
-                ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
-                return;
+            if (_fstat64(hfd, &_dst) == 0) {
+                if ((_dst.st_mode & S_IFMT) == S_IFDIR) {
+                    close(hfd);
+                    ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                    return;
+                }
+                if (fs_stat_gen_load_() == fstat_gen) {
+                    open_size = (uint64_t)_dst.st_size;
+                    open_size_gen = fstat_gen;
+                    have_open_size = 1;
+                }
             }
         }
 #else
         {
             struct stat _dst;
-            if (fstat(hfd, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
-                close(hfd);
-                ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
-                return;
+            if (fstat(hfd, &_dst) == 0) {
+                if ((_dst.st_mode & S_IFMT) == S_IFDIR) {
+                    close(hfd);
+                    ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                    return;
+                }
+                if (fs_stat_gen_load_() == fstat_gen) {
+                    open_size = (uint64_t)_dst.st_size;
+                    open_size_gen = fstat_gen;
+                    have_open_size = 1;
+                }
             }
         }
 #endif
@@ -785,6 +861,11 @@ static void cellFsOpen(ppu_context* ctx)
     int movie = fs_classify_movie(gpath);
     if (movie == 1) { fflags |= FD_FLAG_CUT; g_fs_cutscene_open++; }
     else if (movie == 2) { fflags |= FD_FLAG_INTRO; g_fs_intro_fmv_open++; }
+    if (have_open_size) {
+        fflags |= FD_FLAG_SIZEVALID;
+        g_fds[fd].cached_size = open_size;
+        g_fds[fd].size_gen = open_size_gen;
+    }
     g_fds[fd].flags = fflags;
     g_fds[fd].pos = 0;
     /* Only diagnostics that print the path need the per-fd guest path copy. */
@@ -1245,8 +1326,8 @@ static inline void write_stat(uint32_t sb, uint32_t mode, uint64_t size)
     }
     const uint32_t l0 = sb & ~127u;
     const uint32_t l1 = (sb + 51u) & ~127u;
-    if (FS_UNLIKELY(spu_coh_is_reserved &&
-                    (spu_coh_is_reserved(l0) || (l1 != l0 && spu_coh_is_reserved(l1))))) {
+    if (FS_UNLIKELY(fs_coh_line_reserved(l0) ||
+                    (l1 != l0 && fs_coh_line_reserved(l1)))) {
         write_stat_slow_(sb, mode, size);
         return;
     }
@@ -1286,18 +1367,18 @@ static void cellFsStat(ppu_context* ctx)
     if (cacheable) {
         h = fs_hash_path(gpath, glen);
         sc = &s_tls_stat_cache[h & (FS_STAT_CACHE_SLOTS - 1)];
-        if (sc->valid && sc->gen == stat_gen &&
+        if (FS_LIKELY(sc->valid && sc->gen == stat_gen &&
             sc->root == root &&
             sc->hdd0_root == env->hdd0_root &&
             sc->dev_flash_root == env->dev_flash_root &&
             sc->hash == h && sc->guest_len == (uint16_t)glen &&
-            memcmp(sc->guest_path, gpath, glen + 1) == 0) {
+            memcmp(sc->guest_path, gpath, glen + 1) == 0)) {
             if (sb) write_stat(sb, sc->mode, sc->size);
             ctx->gpr[3] = CELL_OK;
             return;
         }
     }
-    host_path_base_env(hpath, sizeof hpath, gpath, glen, env);
+    host_path_base_env_h(hpath, sizeof hpath, gpath, glen, env, h, cacheable);
     struct stat st;
     int rc = stat(hpath, &st);
     if (rc != 0 && fs_path_needs_fallback(hpath)) {
@@ -1370,25 +1451,40 @@ static void cellFsFstat(ppu_context* ctx)
         }
     }
     int have_sz = 0;
+    uint32_t fstat_gen = 0;
+    if (rdonly) {
+        fstat_gen = fs_stat_gen_load_();
+        if ((fflags & FD_FLAG_SIZEVALID) && slot->size_gen == fstat_gen) {
+            sz = slot->cached_size;
+            have_sz = 1;
+        }
+    }
+    if (!have_sz) {
 #ifdef _WIN32
-    struct _stat64 st;
-    if (_fstat64(_fileno(f), &st) == 0 && st.st_size >= 0) {
-        sz = (uint64_t)st.st_size;
-        have_sz = 1;
-    }
+        struct _stat64 st;
+        if (_fstat64(_fileno(f), &st) == 0 && st.st_size >= 0) {
+            sz = (uint64_t)st.st_size;
+            have_sz = 1;
+        }
 #else
-    struct stat st;
-    if (fstat(fileno(f), &st) == 0 && st.st_size >= 0) {
-        sz = (uint64_t)st.st_size;
-        have_sz = 1;
-    }
+        struct stat st;
+        if (fstat(fileno(f), &st) == 0 && st.st_size >= 0) {
+            sz = (uint64_t)st.st_size;
+            have_sz = 1;
+        }
 #endif
-    if (!have_sz && !rdonly) {
-        int64_t cur = fs_ftell64(f);
-        fs_fseek64(f, 0, SEEK_END);
-        int64_t end = fs_ftell64(f);
-        fs_fseek64(f, cur, SEEK_SET);
-        sz = (end > 0) ? (uint64_t)end : 0;
+        if (have_sz && rdonly && fs_stat_gen_load_() == fstat_gen) {
+            slot->cached_size = sz;
+            slot->size_gen = fstat_gen;
+            slot->flags = (uint8_t)(fflags | FD_FLAG_SIZEVALID);
+        }
+        if (!have_sz && !rdonly) {
+            int64_t cur = fs_ftell64(f);
+            fs_fseek64(f, 0, SEEK_END);
+            int64_t end = fs_ftell64(f);
+            fs_fseek64(f, cur, SEEK_SET);
+            sz = (end > 0) ? (uint64_t)end : 0;
+        }
     }
     if (FS_UNLIKELY(env->diag != 0))
         fs_fstat_diag_(env, fd, &sz);
@@ -1606,7 +1702,16 @@ static void cellFsAioRead(ppu_context* ctx)
          * position, and the guest interleaves them freely across threads. */
         const uint8_t fflags = slot->flags;
         const unsigned long long _hz0 = hz_tsc();   /* v225A */
-        int seek_ok = (fs_fseek64(f, (int64_t)offset, SEEK_SET) == 0);
+        /* Sequential AIO reads on a tracked read-only fd already sit at the
+         * requested offset; skip the stdio seek/buffer discard. */
+        int seek_ok;
+        if ((fflags & (FD_FLAG_RDONLY | FD_FLAG_POSVALID)) ==
+                (FD_FLAG_RDONLY | FD_FLAG_POSVALID) &&
+            slot->pos == (int64_t)offset) {
+            seek_ok = 1;
+        } else {
+            seek_ok = (fs_fseek64(f, (int64_t)offset, SEEK_SET) == 0);
+        }
         if (seek_ok)
             n = fread(vm_base + buf, 1, (size_t)size, f);
         if (fflags & FD_FLAG_RDONLY) {

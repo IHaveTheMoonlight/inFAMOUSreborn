@@ -654,46 +654,42 @@ static CFS_NOINLINE int translate_path_slow(const char* ps3_path, char* host_buf
 #else
     const char sep = '/';
 #endif
-    size_t hlen = 0;
-    extern int blood_hybrid_vfs_join_normalize_path(const char*, const char*, const char*, char, char*, size_t);
-    if (!blood_hybrid_vfs_join_normalize_path(root_snap, mapped_host,
-                                              remainder, sep, host_buf, buf_size)) {
-        /* Direct length-checked join (avoids snprintf format parser on every miss). */
-        size_t pos = 0;
-        const size_t cap = buf_size - 1;
-        size_t n = root_len < cap ? root_len : cap;
-        memcpy(host_buf, root_snap, n); pos += n;
-        if (pos < cap) host_buf[pos++] = sep;
-        n = mapped_len < (cap - pos) ? mapped_len : (cap - pos);
-        memcpy(host_buf + pos, mapped_host, n); pos += n;
-        n = rem_len < (cap - pos) ? rem_len : (cap - pos);
-        memcpy(host_buf + pos, remainder, n); pos += n;
-        host_buf[pos] = '\0';
+    /* Direct length-checked join: same byte-for-byte result as the Blood
+     * canonicalizer (copy root + mapped + remainder, fold separators, trim
+     * trailing separators), without the per-miss cross-module dispatch and
+     * three extra strlen calls. */
+    size_t pos = 0;
+    const size_t cap = buf_size - 1;
+    size_t n = root_len < cap ? root_len : cap;
+    memcpy(host_buf, root_snap, n); pos += n;
+    if (pos < cap) host_buf[pos++] = sep;
+    n = mapped_len < (cap - pos) ? mapped_len : (cap - pos);
+    memcpy(host_buf + pos, mapped_host, n); pos += n;
+    n = rem_len < (cap - pos) ? rem_len : (cap - pos);
+    memcpy(host_buf + pos, remainder, n); pos += n;
+    host_buf[pos] = '\0';
 
-        /* A mapped path with an empty remainder ends in a separator ("…/dev_hdd0/"),
-         * and stat() rejects that on Windows -- trim it. */
-        while (pos > 1 && (host_buf[pos - 1] == '/' || host_buf[pos - 1] == '\\')) {
-            host_buf[--pos] = '\0';
-        }
-        hlen = pos;
-
-        /* Normalize slashes (memchr skips the common already-normalized case). */
-#ifdef _WIN32
-        for (char* q = memchr(host_buf, '/', hlen); q; ) {
-            *q = '\\';
-            size_t rem = (size_t)(host_buf + hlen - q) - 1;
-            q = rem ? memchr(q + 1, '/', rem) : NULL;
-        }
-#else
-        for (char* q = memchr(host_buf, '\\', hlen); q; ) {
-            *q = '/';
-            size_t rem = (size_t)(host_buf + hlen - q) - 1;
-            q = rem ? memchr(q + 1, '\\', rem) : NULL;
-        }
-#endif
-    } else {
-        hlen = strlen(host_buf);
+    /* A mapped path with an empty remainder ends in a separator ("…/dev_hdd0/"),
+     * and stat() rejects that on Windows -- trim it. */
+    while (pos > 1 && (host_buf[pos - 1] == '/' || host_buf[pos - 1] == '\\')) {
+        host_buf[--pos] = '\0';
     }
+    size_t hlen = pos;
+
+    /* Normalize slashes (memchr skips the common already-normalized case). */
+#ifdef _WIN32
+    for (char* q = memchr(host_buf, '/', hlen); q; ) {
+        *q = '\\';
+        size_t rem = (size_t)(host_buf + hlen - q) - 1;
+        q = rem ? memchr(q + 1, '/', rem) : NULL;
+    }
+#else
+    for (char* q = memchr(host_buf, '\\', hlen); q; ) {
+        *q = '/';
+        size_t rem = (size_t)(host_buf + hlen - q) - 1;
+        q = rem ? memchr(q + 1, '\\', rem) : NULL;
+    }
+#endif
 
     const int needs_fb = fs_host_path_needs_fallback(host_buf);
     int fb_resolved = 0;
@@ -890,10 +886,11 @@ static void fill_cellfs_stat(CellFsStat* sb, const HOST_STAT_T* hst)
 #define MAX_OPEN_DIRS  64
 
 enum {
-    CFS_SLOT_INUSE = 1u << 0,
-    CFS_MOUNT_RO   = 1u << 1,   /* mount is read-only (stat-cache invalidation) */
-    CFS_FD_RO      = 1u << 2,   /* opened with CELL_FS_O_RDONLY */
-    CFS_POS_VALID  = 1u << 3,   /* pos is trustworthy for seek elision */
+    CFS_SLOT_INUSE  = 1u << 0,
+    CFS_MOUNT_RO    = 1u << 1,   /* mount is read-only (stat-cache invalidation) */
+    CFS_FD_RO       = 1u << 2,   /* opened with CELL_FS_O_RDONLY */
+    CFS_POS_VALID   = 1u << 3,   /* pos is trustworthy for seek elision */
+    CFS_STAT_VALID  = 1u << 4,   /* fstat_cache[slot] matches cached_gen */
 };
 
 /* One cache line per descriptor keeps the FILE*, tracked offset and flags in
@@ -901,11 +898,19 @@ enum {
 typedef CFS_ALIGN64 union {
     struct {
         FILE*  host_fp;
-        s64    pos;      /* logical stream offset, tracked for read-only fds */
+        s64    pos;        /* logical stream offset, tracked for read-only fds */
+        u32    cached_gen; /* stat generation of fstat_cache[fd] */
         u8     flags;
     };
     unsigned char _cfs_pad[64];
 } FsFileSlot;
+
+/* Full big-endian fstat result cached only for read-only descriptors.
+ * fstat_cache is a separate array so the hot read/write slot stays one line. */
+typedef struct {
+    CellFsStat stat;
+} FsFstatCacheEntry;
+static FsFstatCacheEntry s_fstat_cache[MAX_OPEN_FILES];
 
 typedef struct {
     int  in_use;
@@ -1087,7 +1092,7 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
         return (s32)CELL_ENOENT;
     }
 
-    if (may_mutate && is_ro)
+    if (may_mutate && (is_ro || (flags & CELL_FS_O_TRUNC)))
         fs_bump_stat_gen();
 
     CellFsFd slot = alloc_fd();
@@ -1101,9 +1106,10 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
     u8 slot_flags = CFS_SLOT_INUSE;
     if (fd_ro) slot_flags |= (u8)(CFS_FD_RO | CFS_POS_VALID);
     if (is_ro) slot_flags |= CFS_MOUNT_RO;
-    sf->host_fp = fp;
-    sf->pos     = 0;
-    sf->flags   = slot_flags;
+    sf->host_fp    = fp;
+    sf->pos        = 0;
+    sf->cached_gen = 0;
+    sf->flags      = slot_flags;
 
     *(CellFsFd*)gptr(fd) = (CellFsFd)ps3_bswap32((u32)slot);   /* guest reads the fd big-endian */
     if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
@@ -1187,7 +1193,7 @@ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
         const u8 flags = sf->flags;
         if (flags & CFS_FD_RO)
             sf->pos += (s64)bytes_written;
-        if (flags & CFS_MOUNT_RO)
+        if (bytes_written > 0)
             fs_bump_stat_gen();
     }
 
@@ -1276,18 +1282,39 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
     if (!sbh) return CELL_EFAULT;
 
     if (CFS_LIKELY(sf->host_fp)) {
+        const u8 flags = sf->flags;
+        const int fd_ro = (flags & CFS_FD_RO) != 0;
+        const u32 gen_now = CFS_LOAD_ACQ32(&s_stat_gen_pub);
+        if (fd_ro && (flags & CFS_STAT_VALID) && sf->cached_gen == gen_now) {
+            memcpy(sbh, &s_fstat_cache[fd].stat, sizeof(CellFsStat));
+            return CELL_OK;
+        }
 #ifdef _WIN32
         int file_no = _fileno(sf->host_fp);
         HOST_STAT_T hst;
         if (HOST_FSTAT(file_no, &hst) == 0) {
-            fill_cellfs_stat(sbh, &hst);
+            CellFsStat tmp;
+            fill_cellfs_stat(&tmp, &hst);
+            memcpy(sbh, &tmp, sizeof(tmp));
+            if (fd_ro && CFS_LOAD_ACQ32(&s_stat_gen_pub) == gen_now) {
+                s_fstat_cache[fd].stat = tmp;
+                sf->cached_gen = gen_now;
+                sf->flags = (u8)(flags | CFS_STAT_VALID);
+            }
             return CELL_OK;
         }
 #else
         int file_no = fileno(sf->host_fp);
         HOST_STAT_T hst;
         if (HOST_FSTAT(file_no, &hst) == 0) {
-            fill_cellfs_stat(sbh, &hst);
+            CellFsStat tmp;
+            fill_cellfs_stat(&tmp, &hst);
+            memcpy(sbh, &tmp, sizeof(tmp));
+            if (fd_ro && CFS_LOAD_ACQ32(&s_stat_gen_pub) == gen_now) {
+                s_fstat_cache[fd].stat = tmp;
+                sf->cached_gen = gen_now;
+                sf->flags = (u8)(flags | CFS_STAT_VALID);
+            }
             return CELL_OK;
         }
 #endif
@@ -1461,8 +1488,7 @@ s32 cellFsFtruncate(CellFsFd fd, u64 size)
             /* Best-effort, matching the historical behaviour. */
         }
 #endif
-        if (sf->flags & CFS_MOUNT_RO)
-            fs_bump_stat_gen();
+        fs_bump_stat_gen();
     }
 
     return CELL_OK;

@@ -280,6 +280,15 @@ int uiov_dialog_available(void)
 
 unsigned long long uiov_last_draw_ms(void) { return s_last_draw_ms; }
 
+static UIOV_NOINLINE UIOV_COLD void uiov_log_dialog_open_empty(void)
+{
+    fprintf(stderr, "[uiov] dialog open (empty) -> auto-answered\n");
+}
+static UIOV_NOINLINE UIOV_COLD void uiov_log_dialog_open(int kind, const char* msg)
+{
+    fprintf(stderr, "[uiov] dialog open (%s): %s\n", kind == 2 ? "yes/no" : "ok", msg ? msg : "");
+}
+
 void uiov_dialog_open(const char* msg, int kind, int default_no)
 {
     lock();
@@ -294,7 +303,7 @@ void uiov_dialog_open(const char* msg, int kind, int default_no)
         D.t_open = 0; D.t_close = 0; D.fade_close = 0.0f;
         s_dialog_busy = 0; s_dialog_gate_busy = 0;
         unlock();
-        fprintf(stderr, "[uiov] dialog open (empty) -> auto-answered\n");
+        uiov_log_dialog_open_empty();
         return;
     }
     D.kind = kind; D.sel = (kind == 2 && default_no) ? 1 : 0; D.result = 0;
@@ -303,7 +312,7 @@ void uiov_dialog_open(const char* msg, int kind, int default_no)
     D.active = 1; D.prev = 0xFFFFFFFFu;   /* keys already down at open are ignored */
     s_dialog_busy = 1; s_dialog_gate_busy = 1;
     unlock();
-    fprintf(stderr, "[uiov] dialog open (%s): %s\n", kind == 2 ? "yes/no" : "ok", msg ? msg : "");
+    uiov_log_dialog_open(kind, msg);
 }
 
 int uiov_dialog_result(void)
@@ -403,6 +412,16 @@ void uiov_toast(const char* msg, int duration_ms)
     unlock();
 }
 
+static UIOV_NOINLINE UIOV_COLD void uiov_log_savedata_open(int is_save, int count, int default_idx)
+{
+    fprintf(stderr, "[uiov] savedata %s picker opened (%d slots, default=%d)\n",
+            is_save ? "save" : "load", count, default_idx);
+}
+static UIOV_NOINLINE UIOV_COLD void uiov_log_savedata_timeout(int default_idx)
+{
+    fprintf(stderr, "[uiov] savedata picker not drawn in 2s -> auto-picked slot %d\n", default_idx);
+}
+
 int uiov_savedata_pick(int is_save, const char* const* titles,
                        const char* const* subtitles,
                        const char* const* dates,
@@ -434,8 +453,7 @@ int uiov_savedata_pick(int is_save, const char* const* titles,
     s_sd_busy = 1;
     s_sd_gate_busy = 1;
     unlock();
-    fprintf(stderr, "[uiov] savedata %s picker opened (%d slots, default=%d)\n",
-            is_save ? "save" : "load", count, default_idx);
+    uiov_log_savedata_open(is_save, count, default_idx);
 
     for (;;) {
         Sleep(8);
@@ -449,7 +467,7 @@ int uiov_savedata_pick(int is_save, const char* const* titles,
             S.t_close = now;
             S.need_clear = 1;
             res = default_idx;
-            fprintf(stderr, "[uiov] savedata picker not drawn in 2s -> auto-picked slot %d\n", default_idx);
+            uiov_log_savedata_timeout(default_idx);
         }
         unlock();
         if (res != -2) return res;
@@ -1011,6 +1029,10 @@ static UIOV_NOINLINE UIOV_COLD void menu_change(int i, int d, HWND hwnd)
     if (m->restart) s_restart_note = 1;
     fprintf(stderr, "[settings] %s = %s%s\n", m->key, m->val[m->cur], m->restart ? " (after restart)" : "");
 }
+static UIOV_NOINLINE UIOV_COLD void menu_log_quit(void)
+{
+    fprintf(stderr, "[settings] Quit Game\n");
+}
 /* virtual-px mouse position; 0 if the cursor is not over the game window */
 static int mouse_virt(HWND hwnd, unsigned bbw, unsigned bbh, float* vx, float* vy)
 {
@@ -1082,7 +1104,7 @@ static UIOV_NOINLINE int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, ULONGL
           clb_was = lb; }
         if (dn & IN_OK) {
             if (s_menu_csel == 0) {   /* Quit: the v189c window-close path ends the process */
-                fprintf(stderr, "[settings] Quit Game\n");
+                menu_log_quit();
                 menu_close();
                 if (hwnd) PostMessageA(hwnd, WM_CLOSE, 0, 0);
                 return 0;
@@ -1718,6 +1740,14 @@ static UIOV_NOINLINE void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsi
     }
 }
 
+/* Render-thread snapshots: uiov_render is called from the single render
+ * thread, so staging the selected picker window and dialog text in file-scope
+ * buffers keeps ~4 KB off the per-frame stack frame. */
+static char s_render_msg[2048];
+static char s_render_titles[7][128];
+static char s_render_subs[7][128];
+static char s_render_dates[7][64];
+
 void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
                  unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, HWND hwnd)
 {
@@ -1745,11 +1775,10 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
             int ncopy = count - scroll;
             if (ncopy > vis) ncopy = vis;
             if (ncopy < 0) ncopy = 0;
-            char titles[7][128], subs[7][128], dates[7][64];
             if (ncopy > 0) {
-                memcpy(titles, S.title + scroll, (size_t)ncopy * sizeof(titles[0]));
-                memcpy(subs, S.sub + scroll, (size_t)ncopy * sizeof(subs[0]));
-                memcpy(dates, S.date + scroll, (size_t)ncopy * sizeof(dates[0]));
+                memcpy(s_render_titles, S.title + scroll, (size_t)ncopy * sizeof(s_render_titles[0]));
+                memcpy(s_render_subs, S.sub + scroll, (size_t)ncopy * sizeof(s_render_subs[0]));
+                memcpy(s_render_dates, S.date + scroll, (size_t)ncopy * sizeof(s_render_dates[0]));
             }
             float t = (now - S.t_open) / 160.0f; if (t > 1.0f) t = 1.0f;
             float alpha = 1.0f - (1.0f - t) * (1.0f - t);
@@ -1758,7 +1787,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
                 next_frame();
                 s_v = s_vbmap[s_vbi]; s_nv = 0;
                 BtnRect br[8]; int nb = 0;
-                build_savedata_picker(is_save, count, sel, scroll, titles, subs, dates, alpha, br, &nb);
+                build_savedata_picker(is_save, count, sel, scroll, s_render_titles, s_render_subs, s_render_dates, alpha, br, &nb);
                 lock();
                 if (S.active) S.drawn = 1;
                 s_sd_nb = (S.active && nb > 0) ? nb : 0;
@@ -1815,18 +1844,18 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
         if (!D.held) s_dialog_busy = 0;
         unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok, now); return;
     }
-    char msg[2048]; int kind, sel; float alpha;
+    int kind, sel; float alpha;
     if (active) {
-        memcpy(msg, D.msg, sizeof msg); kind = D.kind; sel = D.sel;
+        memcpy(s_render_msg, D.msg, sizeof s_render_msg); kind = D.kind; sel = D.sel;
         float t = (now - D.t_open) / 180.0f; if (t > 1) t = 1;
         alpha = 1.0f - (1.0f - t) * (1.0f - t);
-    } else { memcpy(msg, D.last_msg, sizeof msg); kind = D.last_kind; sel = D.last_sel; alpha = a_close; }
+    } else { memcpy(s_render_msg, D.last_msg, sizeof s_render_msg); kind = D.last_kind; sel = D.last_sel; alpha = a_close; }
     unlock();
 
     if (!font_ok || !gfx_ready(dev, rtfmt)) return;
     next_frame();
     s_v = s_vbmap[s_vbi]; s_nv = 0;
-    BtnRect br[2]; int nb = build_dialog(msg, kind, sel, alpha, 1.0f, br);
+    BtnRect br[2]; int nb = build_dialog(s_render_msg, kind, sel, alpha, 1.0f, br);
     lock();
     int still_active = D.active;
     if (still_active) { D.drawn = 1; D.t_drawn = now; }

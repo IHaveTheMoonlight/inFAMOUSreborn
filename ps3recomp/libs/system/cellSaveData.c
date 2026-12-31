@@ -420,8 +420,8 @@ static SD_NOINLINE SD_COLD void savedata_log_fixed_proceed(const char* directory
 
 /* Preserve callback-updated userdata and read the requested operation back
  * before scratch is reused. FileGet reports the previous operation's byte count. */
-static s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
-                              u32 exc_size, CellSaveDataFileSet* out)
+static SD_NOINLINE s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
+                                          u32 exc_size, CellSaveDataFileSet* out)
 {
     if (!g_ps3_guest_caller) return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
     scratch_reset();
@@ -449,22 +449,12 @@ static s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
     return marshal_cbresult_read_result(cb_ea);
 }
 
-static void marshal_statget_init(uint32_t addr, const char* dirName)
-{
-    /* Scratch is already zeroed by scratch_alloc(): only the directory name
-     * bytes need copying; its NUL terminator is part of the zeroed slack. */
-    if (dirName) {
-        size_t len = strnlen(dirName, CELL_SAVEDATA_DIRNAME_SIZE - 1);
-        memcpy(vm_base + addr + 32, dirName, len);
-    }
-}
-
 /* Dispatch funcStat callback via the guest-caller hook.
  * Returns the cbResult.result value the callback wrote, or
  * CELL_SAVEDATA_CBRESULT_ERR_FAILURE if no dispatcher is installed. */
-static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* dirName,
-                                   uint32_t* userdata_ea, const CellSaveDataStatGet* input,
-                                   CellSaveDataStatSet* output)
+static SD_NOINLINE s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* dirName,
+                                               uint32_t* userdata_ea, const CellSaveDataStatGet* input,
+                                               CellSaveDataStatSet* output)
 {
     if (!g_ps3_guest_caller) return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
 
@@ -478,19 +468,29 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
     }
 
     marshal_cbresult_init(cb_ea, CELL_SAVEDATA_CBRESULT_OK_NEXT, *userdata_ea);
-    marshal_statget_init(get_ea, dirName);
-    /* Pack the 32-byte StatGet header (hddFreeSizeKB, isNewData, dir times)
-     * once instead of issuing one coherence-probed store per field. */
-    unsigned char head[32];
+    /* Pack the StatGet header + dirName (hddFreeSizeKB, isNewData, dir times
+     * and the 32-byte name) into one 64-byte guest write. */
+    unsigned char head[64];
     sd_put_be32(head + 0,  input ? (u32)input->hddFreeSizeKB : (u32)(1024 * 1024));
     sd_put_be32(head + 4,  is_new ? 1u : 0u);
     sd_put_be64(head + 8,  input ? (u64)input->dir.st_atime : 0);
     sd_put_be64(head + 16, input ? (u64)input->dir.st_mtime : 0);
     sd_put_be64(head + 24, input ? (u64)input->dir.st_ctime : 0);
+    memset(head + 32, 0, 32);
+    if (dirName) {
+        size_t len = strnlen(dirName, CELL_SAVEDATA_DIRNAME_SIZE - 1);
+        memcpy(head + 32, dirName, len);
+    }
     vm_memcpy_to(get_ea, head, sizeof(head));
     if (input) {
-        memcpy(vm_base + get_ea + 64, &input->getParam, 1552);
-        vm_write32(get_ea + 64 + 1280, input->getParam.attribute);
+        /* Pack the 1552-byte SystemFileParam with its attribute big-endian in
+         * place instead of writing the attribute twice. */
+        const char* src_param = (const char*)&input->getParam;
+        char* dst_param = (char*)vm_base + get_ea + 64;
+        memcpy(dst_param, src_param, 1280);
+        u32 attr_be = ps3_bswap32(input->getParam.attribute);
+        memcpy(dst_param + 1280, &attr_be, 4);
+        memcpy(dst_param + 1284, src_param + 1284, 1552u - 1284u);
         u32 files = input->fileListNum ? scratch_alloc(input->fileListNum * 56) : 0;
         if (input->fileListNum && !files) return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
         /* Pack the tail (bind .. fileList pointer) in one 24-byte block. */
@@ -502,12 +502,12 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
         sd_put_be32(tail + 16, input->fileListNum);
         sd_put_be32(tail + 20, files);
         vm_memcpy_to(get_ea + 1616, tail, sizeof(tail));
-        /* Build contiguous 56-byte big-endian records in a small stack block
+        /* Build contiguous 56-byte big-endian records in a compact stack block
          * and commit each block to guest memory with one vm_memcpy_to. */
-        unsigned char recs[64 * 56];
+        unsigned char recs[16 * 56];
         for (u32 done = 0; done < input->fileListNum; ) {
             u32 n = input->fileListNum - done;
-            if (n > 64) n = 64;
+            if (n > 16) n = 16;
             for (u32 k = 0; k < n; k++) {
                 const CellSaveDataFileStat* f = input->fileList + done + k;
                 unsigned char* rec = recs + (size_t)k * 56u;
@@ -716,11 +716,11 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
 
     save_root_init();
     const size_t root_len = strlen(s_save_root);
-    SavedataEnumEntry stack_entries[32];
+    SavedataEnumEntry stack_entries[16];
     SavedataEnumEntry* entries = NULL;
     int entries_heap = 0;
     if (dirList && max > 0) {
-        if (max <= 32) {
+        if (max <= 16) {
             entries = stack_entries;
         } else {
             entries = (SavedataEnumEntry*)malloc((size_t)max * sizeof(SavedataEnumEntry));
@@ -882,7 +882,7 @@ typedef struct SavedataPfdCache {
     int    heap;
     char*  data;
     size_t len;
-    char   stack_buf[4096];
+    char   stack_buf[1024];
 } SavedataPfdCache;
 
 static void pfd_cache_init(SavedataPfdCache* c)
@@ -908,7 +908,7 @@ static SD_NOINLINE SD_COLD void pfd_cache_load(SavedataPfdCache* c, const char* 
     pfd_path(save_path, path, sizeof(path));
     FILE* fp = fopen(path, "rb");
     if (!fp) return;
-    char fbuf[4096];
+    char fbuf[512];
     setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
@@ -959,7 +959,7 @@ static int pfd_has(const char* save_path, const char* name)
     return found;
 }
 
-static void pfd_add(const char* save_path, const char* name)
+static SD_NOINLINE SD_COLD void pfd_add(const char* save_path, const char* name)
 {
     if (pfd_has(save_path, name)) return;
     char path[1024];
@@ -974,8 +974,8 @@ static void pfd_add(const char* save_path, const char* name)
 }
 
 /* Enumerate files in a save directory. Returns count, fills fileList up to max. */
-static u32 enumerate_save_files(const char* save_path,
-                                 CellSaveDataFileStat* fileList, u32 max)
+static SD_NOINLINE u32 enumerate_save_files(const char* save_path,
+                                            CellSaveDataFileStat* fileList, u32 max)
 {
     u32 count = 0;
     SavedataPfdCache pfd;
@@ -1075,7 +1075,7 @@ static u32 enumerate_save_files(const char* save_path,
 }
 
 /* Execute file callback: read/write/delete files in the save directory */
-static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+static SD_NOINLINE s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
 {
     if (!set) return CELL_SAVEDATA_ERROR_PARAM;
     const char* name = set->fileName;
@@ -1244,7 +1244,7 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
 
     FILE* fp = fopen(sfo_path, "wb");
     if (!fp) return;
-    char fbuf[4096];
+    char fbuf[512];
     setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
 
     /* Write a simplified text-based PARAM.SFO for easy debugging.
@@ -1342,7 +1342,7 @@ static SD_NOINLINE SD_COLD void read_param_sfo_raw_stream(const char* sfo_path,
 {
     FILE* fp = fopen(sfo_path, "rb");
     if (!fp) return;
-    char fbuf[4096];
+    char fbuf[512];
     setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
 
     char line[4096];
@@ -1356,11 +1356,13 @@ static SD_NOINLINE SD_COLD void read_param_sfo_raw_stream(const char* sfo_path,
     fclose(fp);
 }
 
-/* Read simplified PARAM.SFO into an already zeroed destination. */
+/* Read simplified PARAM.SFO into an already zeroed destination. 3072 bytes
+ * covers the worst-case escaped form (max ~2635 bytes) while keeping this hot
+ * path below the 4 KB stack-probe threshold. */
 static SD_NOINLINE void read_param_sfo_raw_path(const char* sfo_path,
                                                 CellSaveDataSystemFileParam* param)
 {
-    char small[4096];
+    char small[3072];
     size_t slen = 0;
     const int sr = sfo_read_small(sfo_path, small, sizeof(small), &slen);
     if (sr == 0) return;
@@ -1396,7 +1398,7 @@ static SD_NOINLINE SD_COLD void read_param_sfo_list_stream(const char* sfo_path,
 {
     FILE* fp = fopen(sfo_path, "rb");
     if (!fp) return;
-    char fbuf[4096];
+    char fbuf[512];
     setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
 
     char line[4096];
@@ -1415,7 +1417,7 @@ static SD_NOINLINE void read_param_sfo_list_param_path(const char* sfo_path,
 {
     memset(out, 0, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
 
-    char small[4096];
+    char small[3072];   /* matches read_param_sfo_raw_path: covers every valid SFO */
     size_t slen = 0;
     const int sr = sfo_read_small(sfo_path, small, sizeof(small), &slen);
     if (sr == 0) return;
@@ -1470,13 +1472,13 @@ static s32 savedata_execute(const char* dirName, int is_save,
      * the dirListMax read below already does. fileListMax is at +4. */
     u32 file_list_max = setBuf ? vm_read32((u32)(uintptr_t)setBuf + 4) : 64;
     if (file_list_max > CELL_SAVEDATA_LISTITEM_MAX) return CELL_SAVEDATA_ERROR_PARAM;
-    CellSaveDataFileStat stack_files[16];
+    CellSaveDataFileStat stack_files[8];
     CellSaveDataFileStat* fileList = NULL;
     int file_list_heap = 0;
     u32 fileNum = 0;
 
     if (!is_new && file_list_max > 0) {
-        if (file_list_max <= 16) {
+        if (file_list_max <= 8) {
             fileList = stack_files;
         } else {
             fileList = (CellSaveDataFileStat*)malloc((size_t)file_list_max * sizeof(CellSaveDataFileStat));
@@ -1551,18 +1553,18 @@ static s32 savedata_execute(const char* dirName, int is_save,
     /* Write PARAM.SFO when saving: always ensure PARAM.SFO exists for new saves
      * even if funcStat left setParam NULL so future loads recognize the save. */
     if (is_save) {
+        /* Reuse the already-dead StatGet param buffer instead of a second
+         * 1552-byte stack copy on the save path. */
         if (statSet.setParam) {
             ensure_dirs(save_path);
-            CellSaveDataSystemFileParam params;
-            memcpy(&params, statSet.setParam, sizeof(params));
-            params.attribute = ps3_bswap32(params.attribute);
-            write_param_sfo(save_path, &params);
+            memcpy(&statGet.getParam, statSet.setParam, sizeof(statGet.getParam));
+            statGet.getParam.attribute = ps3_bswap32(statGet.getParam.attribute);
+            write_param_sfo(save_path, &statGet.getParam);
         } else if (is_new) {
             ensure_dirs(save_path);
-            CellSaveDataSystemFileParam params;
-            memset(&params, 0, sizeof(params));
-            strncpy(params.title, dirName, CELL_SAVEDATA_SYSP_TITLE_SIZE - 1);
-            write_param_sfo(save_path, &params);
+            memset(&statGet.getParam, 0, sizeof(statGet.getParam));
+            strncpy(statGet.getParam.title, dirName, CELL_SAVEDATA_SYSP_TITLE_SIZE - 1);
+            write_param_sfo(save_path, &statGet.getParam);
         }
     }
 
@@ -1598,6 +1600,87 @@ static s32 savedata_execute(const char* dirName, int is_save,
  * API implementations
  * -----------------------------------------------------------------------*/
 
+#ifdef _WIN32
+/* Windows-only native picker staging: kept out of line so the headless
+ * ListSave/ListLoad path never reserves ~24 KB of stack buffers. Returns
+ * 0 = fall through to default selection, 1 = picked, -1 = cancelled. */
+static SD_NOINLINE int savedata_overlay_pick(int is_save, const SavedataSelectOut* sel,
+                                             const CellSaveDataDirList* dirList, u32 dirCount,
+                                             char out_dir[CELL_SAVEDATA_DIRNAME_SIZE])
+{
+    if (!savedata_overlay_enabled() || !uiov_dialog_available()) return 0;
+    char dirs[SAVEDATA_PICK_MAX + 1][CELL_SAVEDATA_DIRNAME_SIZE];
+    char titles_buf[SAVEDATA_PICK_MAX + 1][128];
+    char subs_buf[SAVEDATA_PICK_MAX + 1][128];
+    char dates_buf[SAVEDATA_PICK_MAX + 1][64];
+    const char* titles[SAVEDATA_PICK_MAX + 1];
+    const char* subs[SAVEDATA_PICK_MAX + 1];
+    const char* dates[SAVEDATA_PICK_MAX + 1];
+    int count = 0;
+    int default_idx = 0;
+
+    if (is_save && sel->new_dir[0]) {
+        strncpy(dirs[count], sel->new_dir, CELL_SAVEDATA_DIRNAME_SIZE - 1);
+        dirs[count][CELL_SAVEDATA_DIRNAME_SIZE - 1] = '\0';
+        snprintf(titles_buf[count], sizeof(titles_buf[count]), "+ Create New Save");
+        snprintf(subs_buf[count], sizeof(subs_buf[count]), "%s", sel->new_dir);
+        dates_buf[count][0] = '\0';
+        titles[count] = titles_buf[count];
+        subs[count]   = subs_buf[count];
+        dates[count]  = dates_buf[count];
+        count++;
+    }
+
+    const u32 n_fixed = sel->fixed_count;
+    const u32 n_src = n_fixed > 0 ? n_fixed : (dirCount < SAVEDATA_PICK_MAX ? dirCount : SAVEDATA_PICK_MAX);
+    for (u32 i = 0; i < n_src && count < SAVEDATA_PICK_MAX; i++) {
+        const char* dn = n_fixed > 0 ? sel->fixed_dirs[i] : dirList[i].dirName;
+        if (!dn || !dn[0]) continue;
+        /* Skip duplicates (e.g. if new_dir already matches a fixed entry) */
+        int dup = 0;
+        for (int j = 0; j < count; j++) {
+            if (strcmp(dirs[j], dn) == 0) { dup = 1; break; }
+        }
+        if (dup) continue;
+        strncpy(dirs[count], dn, CELL_SAVEDATA_DIRNAME_SIZE - 1);
+        dirs[count][CELL_SAVEDATA_DIRNAME_SIZE - 1] = '\0';
+
+        char full[1024];
+        build_save_path(full, sizeof(full), dn);
+        CellSaveDataSystemFileParam p;
+        read_param_sfo(full, &p);
+        snprintf(titles_buf[count], sizeof(titles_buf[count]), "%s",
+                 p.subTitle[0] ? p.subTitle : (p.title[0] ? p.title : dn));
+        snprintf(subs_buf[count], sizeof(subs_buf[count]), "%s",
+                 p.title[0] ? p.title : dn);
+        HOST_STAT_T st;
+        dates_buf[count][0] = '\0';
+        if (HOST_STAT(full, &st) == 0) {
+            time_t mt = (time_t)st.st_mtime;
+            struct tm* tmv = localtime(&mt);
+            if (tmv) strftime(dates_buf[count], sizeof(dates_buf[count]), "%Y-%m-%d %H:%M", tmv);
+        }
+        titles[count] = titles_buf[count];
+        subs[count]   = subs_buf[count];
+        dates[count]  = dates_buf[count];
+        if (sel->default_dir[0] && strcmp(dn, sel->default_dir) == 0)
+            default_idx = count;
+        count++;
+    }
+
+    if (count <= 0) return 0;
+    int chosen = uiov_savedata_pick(is_save, titles, subs, dates, count, default_idx);
+    if (chosen < 0 || chosen >= count) {
+        printf("[cellSaveData] in-game %s picker cancelled\n", is_save ? "save" : "load");
+        return -1;
+    }
+    strncpy(out_dir, dirs[chosen], CELL_SAVEDATA_DIRNAME_SIZE - 1);
+    out_dir[CELL_SAVEDATA_DIRNAME_SIZE - 1] = '\0';
+    printf("[cellSaveData] in-game %s picker chose '%s'\n", is_save ? "save" : "load", out_dir);
+    return 1;
+}
+#endif
+
 /* Helper: optionally show the controller-friendly in-game slot picker when
  * MSGDIALOG_NATIVE=1 and the D3D12 overlay is presenting frames. Returns 1 if
  * a directory was chosen (copied into out_dir), or 0 if the player cancelled. */
@@ -1607,77 +1690,9 @@ static int savedata_pick_slot(int is_save, const SavedataSelectOut* sel,
 {
     out_dir[0] = '\0';
 #ifdef _WIN32
-    if (savedata_overlay_enabled() && uiov_dialog_available()) {
-        char dirs[SAVEDATA_PICK_MAX + 1][CELL_SAVEDATA_DIRNAME_SIZE];
-        char titles_buf[SAVEDATA_PICK_MAX + 1][128];
-        char subs_buf[SAVEDATA_PICK_MAX + 1][128];
-        char dates_buf[SAVEDATA_PICK_MAX + 1][64];
-        const char* titles[SAVEDATA_PICK_MAX + 1];
-        const char* subs[SAVEDATA_PICK_MAX + 1];
-        const char* dates[SAVEDATA_PICK_MAX + 1];
-        int count = 0;
-        int default_idx = 0;
-
-        if (is_save && sel->new_dir[0]) {
-            strncpy(dirs[count], sel->new_dir, CELL_SAVEDATA_DIRNAME_SIZE - 1);
-            dirs[count][CELL_SAVEDATA_DIRNAME_SIZE - 1] = '\0';
-            snprintf(titles_buf[count], sizeof(titles_buf[count]), "+ Create New Save");
-            snprintf(subs_buf[count], sizeof(subs_buf[count]), "%s", sel->new_dir);
-            dates_buf[count][0] = '\0';
-            titles[count] = titles_buf[count];
-            subs[count]   = subs_buf[count];
-            dates[count]  = dates_buf[count];
-            count++;
-        }
-
-        const u32 n_fixed = sel->fixed_count;
-        const u32 n_src = n_fixed > 0 ? n_fixed : (dirCount < SAVEDATA_PICK_MAX ? dirCount : SAVEDATA_PICK_MAX);
-        for (u32 i = 0; i < n_src && count < SAVEDATA_PICK_MAX; i++) {
-            const char* dn = n_fixed > 0 ? sel->fixed_dirs[i] : dirList[i].dirName;
-            if (!dn || !dn[0]) continue;
-            /* Skip duplicates (e.g. if new_dir already matches a fixed entry) */
-            int dup = 0;
-            for (int j = 0; j < count; j++) {
-                if (strcmp(dirs[j], dn) == 0) { dup = 1; break; }
-            }
-            if (dup) continue;
-            strncpy(dirs[count], dn, CELL_SAVEDATA_DIRNAME_SIZE - 1);
-            dirs[count][CELL_SAVEDATA_DIRNAME_SIZE - 1] = '\0';
-
-            char full[1024];
-            build_save_path(full, sizeof(full), dn);
-            CellSaveDataSystemFileParam p;
-            read_param_sfo(full, &p);
-            snprintf(titles_buf[count], sizeof(titles_buf[count]), "%s",
-                     p.subTitle[0] ? p.subTitle : (p.title[0] ? p.title : dn));
-            snprintf(subs_buf[count], sizeof(subs_buf[count]), "%s",
-                     p.title[0] ? p.title : dn);
-            HOST_STAT_T st;
-            dates_buf[count][0] = '\0';
-            if (HOST_STAT(full, &st) == 0) {
-                time_t mt = (time_t)st.st_mtime;
-                struct tm* tmv = localtime(&mt);
-                if (tmv) strftime(dates_buf[count], sizeof(dates_buf[count]), "%Y-%m-%d %H:%M", tmv);
-            }
-            titles[count] = titles_buf[count];
-            subs[count]   = subs_buf[count];
-            dates[count]  = dates_buf[count];
-            if (sel->default_dir[0] && strcmp(dn, sel->default_dir) == 0)
-                default_idx = count;
-            count++;
-        }
-
-        if (count > 0) {
-            int chosen = uiov_savedata_pick(is_save, titles, subs, dates, count, default_idx);
-            if (chosen < 0 || chosen >= count) {
-                printf("[cellSaveData] in-game %s picker cancelled\n", is_save ? "save" : "load");
-                return 0;
-            }
-            strncpy(out_dir, dirs[chosen], CELL_SAVEDATA_DIRNAME_SIZE - 1);
-            out_dir[CELL_SAVEDATA_DIRNAME_SIZE - 1] = '\0';
-            printf("[cellSaveData] in-game %s picker chose '%s'\n", is_save ? "save" : "load", out_dir);
-            return 1;
-        }
+    {
+        int ov = savedata_overlay_pick(is_save, sel, dirList, dirCount, out_dir);
+        if (ov != 0) return ov > 0 ? 1 : 0;
     }
 #else
     (void)is_save; (void)dirList; (void)dirCount;
@@ -1695,10 +1710,9 @@ static int savedata_pick_slot(int is_save, const SavedataSelectOut* sel,
     return 0;
 }
 
-static void savedata_notify_toast(const char* verb, const char* dirName)
-{
 #ifdef _WIN32
-    if (!savedata_overlay_enabled()) return;
+static SD_NOINLINE void savedata_notify_toast_impl(const char* verb, const char* dirName)
+{
     char full[1024];
     build_save_path(full, sizeof(full), dirName);
     CellSaveDataSystemFileParam p;
@@ -1711,6 +1725,14 @@ static void savedata_notify_toast(const char* verb, const char* dirName)
     else
         snprintf(msg, sizeof(msg), "%s", verb);
     uiov_toast(msg, 3000);
+}
+#endif
+
+static void savedata_notify_toast(const char* verb, const char* dirName)
+{
+#ifdef _WIN32
+    if (!savedata_overlay_enabled()) return;
+    savedata_notify_toast_impl(verb, dirName);
 #else
     (void)verb; (void)dirName;
 #endif

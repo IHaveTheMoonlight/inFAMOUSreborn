@@ -351,36 +351,36 @@ pub fn InputBackend.step(mut be: InputBackend, now_ms: u64, mut pad_rt: CellPadR
     let pad_n = be.pad_events.len()
     let pi: u64 = 0u64
     while pi < pad_n {
-        if !be.pad_events[pi].fired && now_ms >= be.pad_events[pi].at_ms {
-            be.pad_events[pi].fired = true
-            be.pad_events[pi].remaining_polls = be.pad_events[pi].hold_polls
+        let ev = be.pad_events[pi]
+        if !ev.fired && now_ms >= ev.at_ms {
+            ev.fired = true
+            ev.remaining_polls = ev.hold_polls
         }
-        if be.pad_events[pi].remaining_polls > 0u32 {
-            be.pad_events[pi].remaining_polls = be.pad_events[pi].remaining_polls - 1u32
-            let ev_port = be.pad_events[pi].port
-            let ev_mask = be.pad_events[pi].button_mask
-            if ev_port == 0u32 {
-                port0_btns = port0_btns | ev_mask
-                if be.pad_events[pi].has_sticks {
+        if ev.remaining_polls > 0u32 {
+            ev.remaining_polls = ev.remaining_polls - 1u32
+            if ev.port == 0u32 {
+                port0_btns = port0_btns | ev.button_mask
+                if ev.has_sticks {
                     port0_has_sticks = true
-                    port0_lx = be.pad_events[pi].lx
-                    port0_ly = be.pad_events[pi].ly
-                    port0_rx = be.pad_events[pi].rx
-                    port0_ry = be.pad_events[pi].ry
+                    port0_lx = ev.lx
+                    port0_ly = ev.ly
+                    port0_rx = ev.rx
+                    port0_ry = ev.ry
                 }
-            } else if ev_port < CELL_PAD_MAX_PORT_NUM {
+            } else if ev.port < CELL_PAD_MAX_PORT_NUM {
                 let st = PadHostState.neutral(true)
-                st.buttons = ev_mask
-                if be.pad_events[pi].has_sticks {
-                    st.analog_lx = be.pad_events[pi].lx
-                    st.analog_ly = be.pad_events[pi].ly
-                    st.analog_rx = be.pad_events[pi].rx
-                    st.analog_ry = be.pad_events[pi].ry
+                st.buttons = ev.button_mask
+                if ev.has_sticks {
+                    st.analog_lx = ev.lx
+                    st.analog_ly = ev.ly
+                    st.analog_rx = ev.rx
+                    st.analog_ry = ev.ry
                 }
                 st.sync_digital_pressures()
-                pad_rt.push_host_state(ev_port, st, now_ms)
+                pad_rt.push_host_state(ev.port, st, now_ms)
             }
         }
+        be.pad_events[pi] = ev
         pi += 1u64
     }
 
@@ -400,9 +400,11 @@ pub fn InputBackend.step(mut be: InputBackend, now_ms: u64, mut pad_rt: CellPadR
     let key_n = be.key_events.len()
     let ki: u64 = 0u64
     while ki < key_n {
-        if !be.key_events[ki].fired && now_ms >= be.key_events[ki].at_ms {
-            be.key_events[ki].fired = true
-            kb_rt.key_event(be.key_events[ki].port, be.key_events[ki].keycode, be.key_events[ki].pressed)
+        let ev = be.key_events[ki]
+        if !ev.fired && now_ms >= ev.at_ms {
+            ev.fired = true
+            kb_rt.key_event(ev.port, ev.keycode, ev.pressed)
+            be.key_events[ki] = ev
         }
         ki += 1u64
     }
@@ -410,22 +412,19 @@ pub fn InputBackend.step(mut be: InputBackend, now_ms: u64, mut pad_rt: CellPadR
     let mouse_n = be.mouse_events.len()
     let mi: u64 = 0u64
     while mi < mouse_n {
-        if !be.mouse_events[mi].fired && now_ms >= be.mouse_events[mi].at_ms {
-            be.mouse_events[mi].fired = true
-            let dx = be.mouse_events[mi].dx
-            let dy = be.mouse_events[mi].dy
-            let wheel = be.mouse_events[mi].wheel
-            let button_mask = be.mouse_events[mi].button_mask
-            let port = be.mouse_events[mi].port
-            if dx != 0i8 || dy != 0i8 {
-                mouse_rt.move_event(port, dx, dy)
+        let ev = be.mouse_events[mi]
+        if !ev.fired && now_ms >= ev.at_ms {
+            ev.fired = true
+            if ev.dx != 0i8 || ev.dy != 0i8 {
+                mouse_rt.move_event(ev.port, ev.dx, ev.dy)
             }
-            if wheel != 0i8 {
-                mouse_rt.wheel_event(port, wheel)
+            if ev.wheel != 0i8 {
+                mouse_rt.wheel_event(ev.port, ev.wheel)
             }
-            if button_mask != 0u8 {
-                mouse_rt.button_event(port, button_mask, be.mouse_events[mi].pressed)
+            if ev.button_mask != 0u8 {
+                mouse_rt.button_event(ev.port, ev.button_mask, ev.pressed)
             }
+            be.mouse_events[mi] = ev
         }
         mi += 1u64
     }

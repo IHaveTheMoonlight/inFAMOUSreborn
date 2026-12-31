@@ -372,10 +372,14 @@ pub fn KbmTranslator.note_device(mut tr: KbmTranslator, dev: ActiveInputDevice) 
 @budget(max_heap_allocs: 0)
 pub fn KbmTranslator.note_gamepad_raw(mut tr: KbmTranslator, buttons: u16, lx: i16, ly: i16, rx: i16, ry: i16) {
     let th = tr.config.stick_switch_threshold.to_i32()
-    let moved = lx.to_i32() > th || lx.to_i32() < -th
-        || ly.to_i32() > th || ly.to_i32() < -th
-        || rx.to_i32() > th || rx.to_i32() < -th
-        || ry.to_i32() > th || ry.to_i32() < -th
+    let nlx = lx.to_i32()
+    let nly = ly.to_i32()
+    let nrx = rx.to_i32()
+    let nry = ry.to_i32()
+    let moved = nlx > th || nlx < -th
+        || nly > th || nly < -th
+        || nrx > th || nrx < -th
+        || nry > th || nry < -th
     if buttons != 0u16 || moved {
         tr.note_device(ActiveInputDevice.Gamepad)
     } else if tr.active_device is .Unknown {

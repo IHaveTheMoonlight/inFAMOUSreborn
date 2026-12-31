@@ -221,7 +221,17 @@ priv const PAD_SWAP16: [u8; 16] = [
     1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
     9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
 ]
-priv const PAD_SWAP_U32_16: [u8; 16] = [
+// Portable u8x32 swizzles are 128-bit-lane-local: index tables repeat the
+// 16-byte pattern for the second half instead of using indices 16..31.
+priv const PAD_SWAP32: [u8; 32] = [
+    1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+    9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+    1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+    9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+]
+priv const PAD_SWAP_U32_32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
     3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
     11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
 ]
@@ -229,24 +239,28 @@ priv const PAD_SWAP_U32_16: [u8; 16] = [
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn pad_store_u32x4_be(
+priv fn pad_store_u32x8_be(
     mut buf: [u8],
     at: u64,
     a: u32,
     b: u32,
     c: u32,
     d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    h: u32,
 ) {
-    let tmp: [u8; 16] = [0u8; 16]
-    std.simd.u32x4.store(
-        std.simd.u32x4.from_array([a, b, c, d]),
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(
+        std.simd.u32x8.from_array([a, b, c, d, e, f, g, h]),
         mut tmp,
         0u64,
     )
-    std.simd.u8x16.store(
-        std.simd.u8x16.swizzle(
-            std.simd.u8x16.load(tmp, 0u64),
-            std.simd.u8x16.from_array(PAD_SWAP_U32_16),
+    std.simd.u8x32.store(
+        std.simd.u8x32.swizzle(
+            std.simd.u8x32.load(tmp, 0u64),
+            std.simd.u8x32.from_array(PAD_SWAP_U32_32),
         ),
         mut buf,
         at,
@@ -259,7 +273,7 @@ pub fn CellPadData.write_guest(data: CellPadData, mut vm: ps3_vm.GuestVm, ea: u3
     // issue a single range copy instead of 65 individual guest writes.
     let buf: [u8; 132] = [0u8; 132]
     std.bytes.store_u32_be_slice(mut buf, 0u64, data.len.to_u32())
-    let swap16 = std.simd.u8x16.from_array(PAD_SWAP16)
+    let swap32 = std.simd.u8x32.from_array(PAD_SWAP32)
     let i: u64 = 0u64
     while i < 64u64 {
         let tmp: [u8; 32] = [0u8; 32]
@@ -268,16 +282,10 @@ pub fn CellPadData.write_guest(data: CellPadData, mut vm: ps3_vm.GuestVm, ea: u3
             mut tmp,
             0u64,
         )
-        let out_off = 4u64 + i * 2u64
-        std.simd.u8x16.store(
-            std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0u64), swap16),
+        std.simd.u8x32.store(
+            std.simd.u8x32.swizzle(std.simd.u8x32.load(tmp, 0u64), swap32),
             mut buf,
-            out_off,
-        )
-        std.simd.u8x16.store(
-            std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 16u64), swap16),
-            mut buf,
-            out_off + 16u64,
+            4u64 + i * 2u64,
         )
         i += 16u64
     }
@@ -294,21 +302,16 @@ pub fn CellPadData.read_guest(vm: ps3_vm.GuestVm, ea: u32) -> CellPadData {
         if slot >= 0i32 {
             let view = vm.chunks[slot.to_u64()].view_of()
             out.len = ps3_core.read_be_u32(view, off0).to_i32()
-            let swap16 = std.simd.u8x16.from_array(PAD_SWAP16)
+            let swap32 = std.simd.u8x32.from_array(PAD_SWAP32)
             let blk: u64 = 0u64
             while blk < 4u64 {
                 let raw_off = off0 + 4u64 + blk * 32u64
-                let lo = std.simd.u8x16.swizzle(
-                    std.simd.u8x16.load(view, raw_off),
-                    swap16,
-                )
-                let hi = std.simd.u8x16.swizzle(
-                    std.simd.u8x16.load(view, raw_off + 16u64),
-                    swap16,
+                let swapped = std.simd.u8x32.swizzle(
+                    std.simd.u8x32.load(view, raw_off),
+                    swap32,
                 )
                 let tmp: [u8; 32] = [0u8; 32]
-                std.simd.u8x16.store(lo, mut tmp, 0u64)
-                std.simd.u8x16.store(hi, mut tmp, 16u64)
+                std.simd.u8x32.store(swapped, mut tmp, 0u64)
                 std.simd.u16x16.store_slice(
                     std.simd.u16x16.load(tmp, 0u64),
                     mut out.button,
@@ -360,14 +363,10 @@ pub fn CellPadInfo2.write_guest(info: CellPadInfo2, mut vm: ps3_vm.GuestVm, ea: 
     std.bytes.store_u32_be_slice(mut buf, 0u64, info.max_connect)
     std.bytes.store_u32_be_slice(mut buf, 4u64, info.now_connect)
     std.bytes.store_u32_be_slice(mut buf, 8u64, info.system_info)
-    pad_store_u32x4_be(mut buf, 12u64, info.port_status[0], info.port_status[1], info.port_status[2], info.port_status[3])
-    pad_store_u32x4_be(mut buf, 28u64, info.port_status[4], info.port_status[5], info.port_status[6], 0u32)
-    pad_store_u32x4_be(mut buf, 40u64, info.port_setting[0], info.port_setting[1], info.port_setting[2], info.port_setting[3])
-    pad_store_u32x4_be(mut buf, 56u64, info.port_setting[4], info.port_setting[5], info.port_setting[6], 0u32)
-    pad_store_u32x4_be(mut buf, 68u64, info.device_capability[0], info.device_capability[1], info.device_capability[2], info.device_capability[3])
-    pad_store_u32x4_be(mut buf, 84u64, info.device_capability[4], info.device_capability[5], info.device_capability[6], 0u32)
-    pad_store_u32x4_be(mut buf, 96u64, info.device_type[0], info.device_type[1], info.device_type[2], info.device_type[3])
-    pad_store_u32x4_be(mut buf, 112u64, info.device_type[4], info.device_type[5], info.device_type[6], 0u32)
+    pad_store_u32x8_be(mut buf, 12u64, info.port_status[0], info.port_status[1], info.port_status[2], info.port_status[3], info.port_status[4], info.port_status[5], info.port_status[6], 0u32)
+    pad_store_u32x8_be(mut buf, 40u64, info.port_setting[0], info.port_setting[1], info.port_setting[2], info.port_setting[3], info.port_setting[4], info.port_setting[5], info.port_setting[6], 0u32)
+    pad_store_u32x8_be(mut buf, 68u64, info.device_capability[0], info.device_capability[1], info.device_capability[2], info.device_capability[3], info.device_capability[4], info.device_capability[5], info.device_capability[6], 0u32)
+    pad_store_u32x8_be(mut buf, 96u64, info.device_type[0], info.device_type[1], info.device_type[2], info.device_type[3], info.device_type[4], info.device_type[5], info.device_type[6], 0u32)
     vm.write_bytes(ea, buf[0u64..124u64])
 }
 
@@ -406,18 +405,12 @@ pub fn CellPadPeriphInfo.write_guest(info: CellPadPeriphInfo, mut vm: ps3_vm.Gue
     std.bytes.store_u32_be_slice(mut buf, 0u64, info.max_connect)
     std.bytes.store_u32_be_slice(mut buf, 4u64, info.now_connect)
     std.bytes.store_u32_be_slice(mut buf, 8u64, info.system_info)
-    pad_store_u32x4_be(mut buf, 12u64, info.port_status[0], info.port_status[1], info.port_status[2], info.port_status[3])
-    pad_store_u32x4_be(mut buf, 28u64, info.port_status[4], info.port_status[5], info.port_status[6], 0u32)
-    pad_store_u32x4_be(mut buf, 40u64, info.port_setting[0], info.port_setting[1], info.port_setting[2], info.port_setting[3])
-    pad_store_u32x4_be(mut buf, 56u64, info.port_setting[4], info.port_setting[5], info.port_setting[6], 0u32)
-    pad_store_u32x4_be(mut buf, 68u64, info.device_capability[0], info.device_capability[1], info.device_capability[2], info.device_capability[3])
-    pad_store_u32x4_be(mut buf, 84u64, info.device_capability[4], info.device_capability[5], info.device_capability[6], 0u32)
-    pad_store_u32x4_be(mut buf, 96u64, info.device_type[0], info.device_type[1], info.device_type[2], info.device_type[3])
-    pad_store_u32x4_be(mut buf, 112u64, info.device_type[4], info.device_type[5], info.device_type[6], 0u32)
-    pad_store_u32x4_be(mut buf, 124u64, info.pclass_type[0], info.pclass_type[1], info.pclass_type[2], info.pclass_type[3])
-    pad_store_u32x4_be(mut buf, 140u64, info.pclass_type[4], info.pclass_type[5], info.pclass_type[6], 0u32)
-    pad_store_u32x4_be(mut buf, 152u64, info.pclass_profile[0], info.pclass_profile[1], info.pclass_profile[2], info.pclass_profile[3])
-    pad_store_u32x4_be(mut buf, 168u64, info.pclass_profile[4], info.pclass_profile[5], info.pclass_profile[6], 0u32)
+    pad_store_u32x8_be(mut buf, 12u64, info.port_status[0], info.port_status[1], info.port_status[2], info.port_status[3], info.port_status[4], info.port_status[5], info.port_status[6], 0u32)
+    pad_store_u32x8_be(mut buf, 40u64, info.port_setting[0], info.port_setting[1], info.port_setting[2], info.port_setting[3], info.port_setting[4], info.port_setting[5], info.port_setting[6], 0u32)
+    pad_store_u32x8_be(mut buf, 68u64, info.device_capability[0], info.device_capability[1], info.device_capability[2], info.device_capability[3], info.device_capability[4], info.device_capability[5], info.device_capability[6], 0u32)
+    pad_store_u32x8_be(mut buf, 96u64, info.device_type[0], info.device_type[1], info.device_type[2], info.device_type[3], info.device_type[4], info.device_type[5], info.device_type[6], 0u32)
+    pad_store_u32x8_be(mut buf, 124u64, info.pclass_type[0], info.pclass_type[1], info.pclass_type[2], info.pclass_type[3], info.pclass_type[4], info.pclass_type[5], info.pclass_type[6], 0u32)
+    pad_store_u32x8_be(mut buf, 152u64, info.pclass_profile[0], info.pclass_profile[1], info.pclass_profile[2], info.pclass_profile[3], info.pclass_profile[4], info.pclass_profile[5], info.pclass_profile[6], 0u32)
     vm.write_bytes(ea, buf[0u64..180u64])
 }
 

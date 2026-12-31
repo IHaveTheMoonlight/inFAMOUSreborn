@@ -765,10 +765,14 @@ priv fn push_seg_edge(mut edges: Vec<SegEdge>, x0: f32, y0: f32, x1: f32, y1: f3
 }
 
 priv fn flatten_quad(x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, flat_sq: f32, mut edges: Vec<SegEdge>) {
-    let stack: Vec<QuadTask> = []
-    stack.push(QuadTask { x0, y0, cx, cy, x1, y1, depth: 0i32 })
-    while stack.len() > 0u64 {
-        let .Ok(t) = try stack.pop() else { break }
+    // Depth is capped at 10, so depth-first traversal never keeps more than
+    // 11 pending tasks alive; a fixed stack removes the per-curve heap alloc.
+    let root = QuadTask { x0, y0, cx, cy, x1, y1, depth: 0i32 }
+    let stack: [QuadTask; 32] = [root; 32]
+    let sp: u64 = 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let t = stack[sp]
         let mx = (t.x0 + 2.0f32 * t.cx + t.x1) * 0.25f32
         let my = (t.y0 + 2.0f32 * t.cy + t.y1) * 0.25f32
         let dx = (t.x0 + t.x1) * 0.5f32 - mx
@@ -783,8 +787,9 @@ priv fn flatten_quad(x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, flat_
             let by = (t.cy + t.y1) * 0.5f32
             let px = (ax + bx) * 0.5f32
             let py = (ay + by) * 0.5f32
-            stack.push(QuadTask { x0: px, y0: py, cx: bx, cy: by, x1: t.x1, y1: t.y1, depth: t.depth + 1i32 })
-            stack.push(QuadTask { x0: t.x0, y0: t.y0, cx: ax, cy: ay, x1: px, y1: py, depth: t.depth + 1i32 })
+            stack[sp + 1u64] = QuadTask { x0: t.x0, y0: t.y0, cx: ax, cy: ay, x1: px, y1: py, depth: t.depth + 1i32 }
+            stack[sp] = QuadTask { x0: px, y0: py, cx: bx, cy: by, x1: t.x1, y1: t.y1, depth: t.depth + 1i32 }
+            sp = sp + 2u64
         }
     }
 }

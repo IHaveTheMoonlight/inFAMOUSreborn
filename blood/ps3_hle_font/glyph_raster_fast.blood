@@ -210,6 +210,17 @@ priv const GR_IDX_B: [u8; 32] = [
     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 ]
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gr_widen_u8x8_f32x8(src: [u8], at: u64) -> simd<f32, 8> {
+    let tmp: [u8; 32] = [0u8; 32]
+    let w = std.simd.i16x16.widen_u8(std.simd.u8x16.load(src, at))
+    std.simd.i16x16.store(w, mut tmp, 0u64)
+    std.simd.i32x8.to_f32(
+        std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 0u64)),
+    )
+}
 
 @inline(always)
 @overflow(wrap)
@@ -236,8 +247,7 @@ priv fn gr_swizzle_widen_f32x8(
 priv fn gr_blit_mixed8(
     mut dst_be: [u8],
     doff: u64,
-    cov: [u8],
-    coff: u64,
+    a_f: simd<f32, 8>,
     fg_r: f32,
     fg_g: f32,
     fg_b: f32,
@@ -247,16 +257,6 @@ priv fn gr_blit_mixed8(
     let dr = gr_swizzle_widen_f32x8(raw, std.simd.u8x32.from_array(GR_IDX_R))
     let dg = gr_swizzle_widen_f32x8(raw, std.simd.u8x32.from_array(GR_IDX_G))
     let db = gr_swizzle_widen_f32x8(raw, std.simd.u8x32.from_array(GR_IDX_B))
-    let a_f = std.simd.f32x8.from_array([
-        cov[coff].to_f32(),
-        cov[coff + 1u64].to_f32(),
-        cov[coff + 2u64].to_f32(),
-        cov[coff + 3u64].to_f32(),
-        cov[coff + 4u64].to_f32(),
-        cov[coff + 5u64].to_f32(),
-        cov[coff + 6u64].to_f32(),
-        cov[coff + 7u64].to_f32(),
-    ])
     let v255 = std.simd.f32x8.splat(255.0f32)
     let v127 = std.simd.f32x8.splat(127.0f32)
     let inv = std.simd.f32x8.sub(v255, a_f)
@@ -488,18 +488,31 @@ pub fn native_font_blit_a8_to_argb8_be(
                     std.simd.u8x32.store(opaque32, mut dst_be, doff)
                     touched += 32i32
                 } else {
-                    let aa = std.simd.u8x32.to_array(av)
                     touched += std.u32.popcount(
                         std.simd.boolx32.bitmask(av != zero32),
                     ).to_i32()
-                    let j: u64 = 0u64
-                    while j < 32u64 {
-                        gr_blit_mixed8(
-                            mut dst_be, doff + j * 4u64, aa, j,
-                            fg_rf, fg_gf, fg_bf,
-                        )
-                        j += 8u64
-                    }
+                    let aa: [u8; 48] = [0u8; 48]
+                    std.simd.u8x32.store(av, mut aa, 0u64)
+                    gr_blit_mixed8(
+                        mut dst_be, doff,
+                        gr_widen_u8x8_f32x8(aa, 0u64),
+                        fg_rf, fg_gf, fg_bf,
+                    )
+                    gr_blit_mixed8(
+                        mut dst_be, doff + 32u64,
+                        gr_widen_u8x8_f32x8(aa, 8u64),
+                        fg_rf, fg_gf, fg_bf,
+                    )
+                    gr_blit_mixed8(
+                        mut dst_be, doff + 64u64,
+                        gr_widen_u8x8_f32x8(aa, 16u64),
+                        fg_rf, fg_gf, fg_bf,
+                    )
+                    gr_blit_mixed8(
+                        mut dst_be, doff + 96u64,
+                        gr_widen_u8x8_f32x8(aa, 24u64),
+                        fg_rf, fg_gf, fg_bf,
+                    )
                 }
             }
             px += 32i64
@@ -516,18 +529,21 @@ pub fn native_font_blit_a8_to_argb8_be(
                     std.simd.u8x16.store(opaque16, mut dst_be, doff)
                     touched += 16i32
                 } else {
-                    let aa = std.simd.u8x16.to_array(av)
                     touched += std.u32.popcount(
                         std.simd.boolx16.bitmask(av != zero16),
                     ).to_i32()
-                    let j: u64 = 0u64
-                    while j < 16u64 {
-                        gr_blit_mixed8(
-                            mut dst_be, doff + j * 4u64, aa, j,
-                            fg_rf, fg_gf, fg_bf,
-                        )
-                        j += 8u64
-                    }
+                    let aa: [u8; 32] = [0u8; 32]
+                    std.simd.u8x16.store(av, mut aa, 0u64)
+                    gr_blit_mixed8(
+                        mut dst_be, doff,
+                        gr_widen_u8x8_f32x8(aa, 0u64),
+                        fg_rf, fg_gf, fg_bf,
+                    )
+                    gr_blit_mixed8(
+                        mut dst_be, doff + 32u64,
+                        gr_widen_u8x8_f32x8(aa, 8u64),
+                        fg_rf, fg_gf, fg_bf,
+                    )
                 }
             }
             px += 16i64

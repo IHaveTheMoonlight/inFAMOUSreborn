@@ -89,44 +89,6 @@ static uint32_t g32(uint32_t ea)
     return rd_be32p(vm_base + ea);
 }
 
-/* ---- local-store writes (big-endian) ----------------------------------- */
-static inline void wr_be32p(uint8_t* p, uint32_t v)
-{
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-    memcpy(p, &v, 4);
-#else
-    uint32_t be;
-#if defined(__GNUC__) || defined(__clang__)
-    be = __builtin_bswap32(v);
-#elif defined(_MSC_VER)
-    be = _byteswap_ulong(v);
-#else
-    be = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
-#endif
-    memcpy(p, &be, 4);
-#endif
-}
-static inline void wr_be16p(uint8_t* p, uint16_t v)
-{
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-    memcpy(p, &v, 2);
-#else
-    uint16_t be;
-#if defined(__GNUC__) || defined(__clang__)
-    be = __builtin_bswap16(v);
-#elif defined(_MSC_VER)
-    be = _byteswap_ushort(v);
-#else
-    be = (uint16_t)((v >> 8) | (v << 8));
-#endif
-    memcpy(p, &be, 2);
-#endif
-}
-static inline void ls32(uint8_t* ls, uint32_t o, uint32_t v) { wr_be32p(ls + o, v); }
-static inline void ls16(uint8_t* ls, uint32_t o, uint16_t v) { wr_be16p(ls + o, v); }
-
 /* CellSpursJobHeader, 48 B — job_descriptor.h */
 enum {
     JH_EA_BINARY           = 0x00,   /* be u64; low bit = CACHE_INHIBIT flag */
@@ -474,23 +436,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     memcpy(ls + desc_ls, jd, dsz);
 
     /* CellSpursJobContext2's fields tile the full 48 B (0x00..0x2F) with no
-     * gaps and every byte is written below, so write it straight into LS
-     * instead of staging a stack block and copying it in. */
+     * gaps. Pack them into three big-endian quads and write those straight to
+     * LS: three quad stores replace thirteen word/halfword byte-swapped stores
+     * (and one pshufb per quad on SSSE3 builds). */
     { uint8_t* const jc = ls + ctx_ls;
-      ls32(jc, JC_IO_BUFFER, io_ls);
-      for (int i = 0; i < 4; i++)
-          ls32(jc, JC_CACHE_BUFFER + (uint32_t)i * 4u, cache_ls[i]);
       /* sizeJobDescriptor:4 is the first bitfield of a big-endian u32, so it
        * occupies the TOP 4 bits. 0 means 64 bytes, otherwise n*128. */
-      ls32(jc, JC_SIZE_JOB_DESC,
-           (dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28);
-      ls16(jc, JC_NUM_IO_BUFFER,    (uint16_t)n_dma);
-      ls16(jc, JC_NUM_CACHE_BUFFER, (uint16_t)n_cache);
-      ls32(jc, JC_O_BUFFER, out_ls);
-      ls32(jc, JC_S_BUFFER, s_ls);
-      ls32(jc, JC_DMA_TAG,  JOB_DMA_TAG);
-      ls32(jc, JC_EA_JOB_DESCRIPTOR,     0);
-      ls32(jc, JC_EA_JOB_DESCRIPTOR + 4, job_ea);
+      const uint32_t szdesc = (dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28;
+      const uint32_t counts = ((uint32_t)(uint16_t)n_dma << 16) |
+                              (uint32_t)(uint16_t)n_cache;
+      u128 q;
+      q._u32[0] = io_ls;
+      q._u32[1] = cache_ls[0];
+      q._u32[2] = cache_ls[1];
+      q._u32[3] = cache_ls[2];
+      spu__ls_st128(jc + 0, q);
+      q._u32[0] = cache_ls[3];
+      q._u32[1] = szdesc;
+      q._u32[2] = counts;
+      q._u32[3] = out_ls;
+      spu__ls_st128(jc + 16, q);
+      q._u32[0] = s_ls;
+      q._u32[1] = JOB_DMA_TAG;
+      q._u32[2] = 0;
+      q._u32[3] = job_ea;
+      spu__ls_st128(jc + 32, q);
     }
 
     /* ---- enter the job -------------------------------------------------- */

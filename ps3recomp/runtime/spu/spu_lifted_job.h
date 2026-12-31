@@ -62,18 +62,43 @@ static inline uint64_t spu_job_be64(const uint8_t* p)
     return ((uint64_t)spu_job_be32(p) << 32) | (uint64_t)spu_job_be32(p + 4);
 #endif
 }
-static inline u128 spu_job_ld_arg(const uint8_t* p)
+/* Guest u64 in a fresh GPR's lane 0/1 pair (preferred dword = low half).
+ * The rest of the register is already zero from context init, so the caller
+ * only stores this one host doubleword. */
+static inline uint64_t spu_job_arg_pair(const uint8_t* p)
 {
     const uint64_t v = spu_job_be64(p);
-    u128 r;
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
     (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-    r._u64[0] = ((uint64_t)(uint32_t)v << 32) | (uint32_t)(v >> 32);
+    return ((uint64_t)(uint32_t)v << 32) | (uint32_t)(v >> 32);
 #else
-    r._u64[0] = v;
+    return v;
 #endif
-    r._u64[1] = 0;
-    return r;
+}
+
+/* Place two word lanes in a fresh GPR's low doubleword (lanes 2/3 stay zero). */
+static inline void spu_job_set_pair(u128* r, uint32_t w0, uint32_t w1)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    r->_u64[0] = ((uint64_t)w0 << 32) | w1;
+#else
+    r->_u64[0] = (uint64_t)w0 | ((uint64_t)w1 << 32);
+#endif
+}
+
+/* Place four word lanes into a fresh GPR in two host doubleword stores. */
+static inline void spu_job_set_quad(u128* r, uint32_t w0, uint32_t w1,
+                                    uint32_t w2, uint32_t w3)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    r->_u64[0] = ((uint64_t)w0 << 32) | w1;
+    r->_u64[1] = ((uint64_t)w2 << 32) | w3;
+#else
+    r->_u64[0] = (uint64_t)w0 | ((uint64_t)w1 << 32);
+    r->_u64[1] = (uint64_t)w2 | ((uint64_t)w3 << 32);
+#endif
 }
 
 /* Per-TU diagnostic/A-B switches, resolved once. Keeping the getenv calls in a
@@ -217,7 +242,7 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
     if (args_ea && vm_base) {
         const uint8_t* p = vm_base + args_ea;
         for (int i = 0; i < 4; i++, p += 8)
-            ctx.gpr[3 + i] = spu_job_ld_arg(p);
+            ctx.gpr[3 + i]._u64[0] = spu_job_arg_pair(p);
     } else {
         ctx.gpr[3]._u32[0] = args_ea;
     }
@@ -363,11 +388,10 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
              *
              * A substituted eaContext remains the fallback below, for a task
              * whose real argument this runtime never captured. */
-            ctx.gpr[3]._u32[0] = r3_override[0];   /* 0x40-marker handle       */
-            ctx.gpr[3]._u32[1] = r3_override[1];   /* task control block EA    */
-            ctx.gpr[3]._u32[2] = r3_override[2];   /* queue/lock EA            */
-            ctx.gpr[3]._u32[3] = r3_override[3];
-            if (!ctx.gpr[3]._u32[1]) ctx.gpr[3]._u32[1] = args_ea;
+            uint32_t w1 = r3_override[1];          /* task control block EA    */
+            if (!w1) w1 = args_ea;
+            spu_job_set_quad(&ctx.gpr[3], r3_override[0], w1,
+                             r3_override[2], r3_override[3]);
         } else if (image_id == 22) {
             /* cri_mpv leaf (func_00003E68) gate is `rotmai(r3.word0, 112) == 64`
              * = an ARITHMETIC RIGHT-SHIFT BY 16 then ceqi 64, i.e. it wants
@@ -376,8 +400,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
              * path (func_00003ED8, which DMAs the video job); else it halts
              * (func_00003ED0). NOTE: r3.word0 = 0x40 (my earlier misread) shifts
              * to 0 and FAILS the gate -> no decode, no DMA. Use 0x00400000. */
-            ctx.gpr[3]._u32[0] = 0x00400000u;   /* >>16 == 64 -> cri real decode path */
-            ctx.gpr[3]._u32[1] = args_ea;       /* eaContext -> r3.word1 */
+            spu_job_set_pair(&ctx.gpr[3], 0x00400000u, args_ea);   /* >>16==64, eaContext */
         } else if (taskset_ctx) {
             /* Generic SPURS task (RPCS3 spursTasksetStartTask): r3 = the task's
              * 16-byte CellSpursTaskArgument (TaskInfo.args, DMA'd to LS 0x2780 by
@@ -385,8 +408,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
              * The quad is 16B-aligned in LS and maps word-for-word onto r3. */
             ctx.gpr[3] = spu__ls_ld128(L + 0x2780);
         } else {
-            ctx.gpr[3]._u32[0] = 0x00400000u;   /* 0x40 marker (>>16==64), DMA tag 0 */
-            ctx.gpr[3]._u32[1] = args_ea;       /* eaContext -> r3.word1 */
+            spu_job_set_pair(&ctx.gpr[3], 0x00400000u, args_ea);   /* 0x40 marker, eaContext */
         }
     } else {
         /* RAW SPU THREAD (opts set): sys_spu_thread_argument is FOUR u64s
@@ -404,7 +426,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
         if (opts && args_ea && vm_base) {
             const uint8_t* p_ = vm_base + args_ea;
             for (int i = 0; i < 4; i++, p_ += 8)
-                ctx.gpr[3 + i] = spu_job_ld_arg(p_);
+                ctx.gpr[3 + i]._u64[0] = spu_job_arg_pair(p_);
         } else {
             ctx.gpr[3]._u32[0] = args_ea;                       /* simple-job arg -> r3 */
         }

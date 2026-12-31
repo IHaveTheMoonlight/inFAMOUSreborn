@@ -178,10 +178,16 @@ void spu_lifted_thread_setup(spu_context* ctx, const spu_lifted_thread_desc* d)
     /* sys_spu_thread_argument is four u64s and lv2 puts each in the preferred
      * doubleword of r3..r6 (RPCS3 sys_spu.cpp: gpr[3+i] = from64(0, arg[i])).
      * Lane 0 is the preferred word here, so the u64 occupies lanes 0 and 1 and
-     * the rest of the register is zero, which memset already did. */
+     * the rest of the register is zero, which memset already did. Pack the
+     * lane pair into one host doubleword store instead of two word stores. */
     for (int a = 0; a < 4; a++) {
-        ctx->gpr[3 + a]._u32[0] = (uint32_t)(d->args[a] >> 32);
-        ctx->gpr[3 + a]._u32[1] = (uint32_t)d->args[a];
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+        ctx->gpr[3 + a]._u64[0] = d->args[a];
+#else
+        const uint64_t arg = d->args[a];
+        ctx->gpr[3 + a]._u64[0] = (arg >> 32) | (arg << 32);
+#endif
     }
 
     /* r1 is deliberately left at 0: an SPU image's own crt sets its stack up,

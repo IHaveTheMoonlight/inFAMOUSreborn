@@ -172,7 +172,7 @@ static unsigned long long lp_now_ns(void)
     struct timespec ts; timespec_get(&ts, TIME_UTC);   /* C11; precise on UCRT and glibc */
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
 }
-static void lp_flush(void)
+static __attribute__((noinline)) void lp_flush(void)
 {
     if (!t_lpa_dirty) return;
     for (int w = 0; w < 16; w++) {
@@ -203,7 +203,7 @@ static void lcpu_end(uint32_t wid, int busy, unsigned long long c0, unsigned lon
 static void lcpu_report(void);
 /* v147 PS3_PROF_WID (ppu_loader.cpp): the profiler sets this hook; every PM run tells it which wid this thread runs. */
 void (*volatile g_prof_spu_wid_hook)(int wid) = 0;
-static void lp_report(unsigned long long tsc)
+static __attribute__((noinline)) void lp_report(unsigned long long tsc)
 {
     if (__atomic_exchange_n(&s_lp_rep_busy, 1, __ATOMIC_ACQUIRE)) return;
     unsigned long long ns = lp_now_ns();
@@ -267,7 +267,7 @@ static void lp_report(unsigned long long tsc)
  * then compares against the lane's previous SAMPLED GETLLAR of a line. */
 static SPU_THREAD_LOCAL unsigned t_lp_ctr;
 static SPU_THREAD_LOCAL long long t_lp_w;   /* weight of the current run's helper sums (0 = not sampled) */
-static int spu_lp_detail_this_run(void)
+static __attribute__((noinline)) int spu_lp_detail_this_run(void)
 {
     static int k = -1;
     if (k < 0) { const char* e = getenv("LANEPROF_SAMPLE"); int v = e ? atoi(e) : 8; if (v < 1) v = 1; if (v > 1024) v = 1024;
@@ -280,7 +280,7 @@ static int spu_lp_detail_this_run(void)
     return 0;
 }
 /* Fold one finished policy-module run (ticks t0..now) into this thread's sums. */
-static void lp_run_done(uint32_t wid, unsigned long long t0, int busy, int tw, int res_ovl)
+static __attribute__((noinline)) void lp_run_done(uint32_t wid, unsigned long long t0, int busy, int tw, int res_ovl)
 {
     (void)res_ovl;
     unsigned long long now = __rdtsc(), d = now - t0;
@@ -772,17 +772,12 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * branched to 0 for every select. It also tests wklCurrentId (0x1DC) against
      * 1, which only reads sensibly at the correct offset. */
     /* The ten fields are contiguous (0x1C0..0x1E7): write them straight to
-     * LS. The spurs EA pointer and the trailing constant pair go out as one
-     * big-endian 64-bit store each; the word fields keep their cheapest forms
-     * (the compiler folds adjacent constants). */
+     * LS as five big-endian 64-bit words (one byte swap + store each). */
     { uint8_t* const kc = ls + 0x1C0;
       ls_wr_be64(kc + 0x00, spurs_ea);          /* spurs EA u64 ptr        */
-      spu__ls_wr32(kc + 0x08, spu_num);         /* spuNum (virtual SPU)    */
-      spu__ls_wr32(kc + 0x0C, 8u);              /* dmaTagId (kernel tag)   */
-      spu__ls_wr32(kc + 0x10, 0u);              /* wklCurrentAddr hi32     */
-      spu__ls_wr32(kc + 0x14, 0xA00u);          /* wklCurrentAddr lo32     */
-      spu__ls_wr32(kc + 0x18, wid);             /* wklCurrentUniqueId      */
-      spu__ls_wr32(kc + 0x1C, wid);             /* wklCurrentId            */
+      ls_wr_be64(kc + 0x08, ((uint64_t)spu_num << 32) | 8u);  /* spuNum | dmaTagId */
+      ls_wr_be64(kc + 0x10, 0xA00u);            /* wklCurrentAddr hi=0, lo=0xA00 */
+      ls_wr_be64(kc + 0x18, ((uint64_t)wid << 32) | wid);     /* wklCurrentUniqueId | Id */
       ls_wr_be64(kc + 0x20, ((uint64_t)SPURS_PM_EXIT_TO_KERNEL_LS << 32) |
                             (uint64_t)SPURS_PM_SELECT_WORKLOAD_LS);
     }
@@ -810,12 +805,15 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
                 ctx->gpr[1] = quad;                     /* BE LS quad -> host register layout */
                 /* The prologue's three stqd stores: backchain quad at sp
                  * (each word + 32), then two zero quads. Write them straight
-                 * to LS instead of through a stack staging buffer. */
+                 * to LS instead of through a stack staging buffer; the
+                 * backchain goes out as one big-endian quad store. */
                 uint8_t* const sp_ls = ls + sp;
-                spu__ls_wr32(sp_ls +  0, quad._u32[0] + 32u);
-                spu__ls_wr32(sp_ls +  4, quad._u32[1] + 32u);
-                spu__ls_wr32(sp_ls +  8, quad._u32[2] + 32u);
-                spu__ls_wr32(sp_ls + 12, quad._u32[3] + 32u);
+                u128 bk = quad;
+                bk._u32[0] += 32u;
+                bk._u32[1] += 32u;
+                bk._u32[2] += 32u;
+                bk._u32[3] += 32u;
+                spu__ls_st128(sp_ls, bk);
                 memset(sp_ls + 16, 0, 32);
                 static int s_stack_log_n = 0;
                 if (__builtin_expect(s_stack_log_n < 2, 0) && s_stack_log_n++ < 2)

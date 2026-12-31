@@ -48,23 +48,44 @@ const EOL_CRLF: str = "# eol crlf\n"
 pub fn split_lines(data: [u8]) -> Vec<LineSpan> {
     let out: Vec<LineSpan> = []
     let n = data.len()
-    let nl_v = std.simd.u8x32.splat(10u8)
+    let nl_v = std.simd.u8x64.splat(10u8)
     let start: u64 = 0
     let i: u64 = 0
-    while i + 32u64 <= n {
-        let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == nl_v)
-        if mask == 0u32 {
-            i += 32u64
+    while i + 128u64 <= n {
+        let mask0 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(data, i) == nl_v)
+        let mask1 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(data, i + 64u64) == nl_v)
+        if (mask0 | mask1) == 0u64 {
+            i += 128u64
             continue
         }
-        let bits = mask
-        while bits != 0u32 {
-            let off = i + std.u32.trailing_zeros(bits).to_u64()
+        let bits0 = mask0
+        while bits0 != 0u64 {
+            let off = i + std.u64.trailing_zeros(bits0)
             out.push(LineSpan { start, end: off + 1u64 })
             start = off + 1u64
-            bits = bits & (bits - 1u32)
+            bits0 = bits0 & (bits0 - 1u64)
         }
-        i += 32u64
+        let bits1 = mask1
+        while bits1 != 0u64 {
+            let off = i + 64u64 + std.u64.trailing_zeros(bits1)
+            out.push(LineSpan { start, end: off + 1u64 })
+            start = off + 1u64
+            bits1 = bits1 & (bits1 - 1u64)
+        }
+        i += 128u64
+    }
+    while i + 64u64 <= n {
+        let mask = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(data, i) == nl_v)
+        if mask != 0u64 {
+            let bits = mask
+            while bits != 0u64 {
+                let off = i + std.u64.trailing_zeros(bits)
+                out.push(LineSpan { start, end: off + 1u64 })
+                start = off + 1u64
+                bits = bits & (bits - 1u64)
+            }
+        }
+        i += 64u64
     }
     while i < n {
         if data[i] == 10u8 {
@@ -88,32 +109,29 @@ priv fn span_eq(a: [u8], sa: LineSpan, b: [u8], sb: LineSpan) -> bool {
         return false
     }
     let i: u64 = 0
-    while i + 64u64 <= la {
-        let a0 = std.simd.u8x32.load_slice(a, sa.start + i)
-        let b0 = std.simd.u8x32.load_slice(b, sb.start + i)
-        if std.simd.boolx32.bitmask(a0 != b0) != 0u32 {
+    while i + 128u64 <= la {
+        let a0 = std.simd.u8x64.load_slice(a, sa.start + i)
+        let b0 = std.simd.u8x64.load_slice(b, sb.start + i)
+        let a1 = std.simd.u8x64.load_slice(a, sa.start + i + 64u64)
+        let b1 = std.simd.u8x64.load_slice(b, sb.start + i + 64u64)
+        if !std.simd.boolx64.all(a0 == b0) || !std.simd.boolx64.all(a1 == b1) {
             return false
         }
-        let a1 = std.simd.u8x32.load_slice(a, sa.start + i + 32u64)
-        let b1 = std.simd.u8x32.load_slice(b, sb.start + i + 32u64)
-        if std.simd.boolx32.bitmask(a1 != b1) != 0u32 {
+        i += 128u64
+    }
+    while i + 64u64 <= la {
+        let av = std.simd.u8x64.load_slice(a, sa.start + i)
+        let bv = std.simd.u8x64.load_slice(b, sb.start + i)
+        if !std.simd.boolx64.all(av == bv) {
             return false
         }
         i += 64u64
     }
-    while i + 32u64 <= la {
-        let av = std.simd.u8x32.load_slice(a, sa.start + i)
-        let bv = std.simd.u8x32.load_slice(b, sb.start + i)
-        if std.simd.boolx32.bitmask(av != bv) != 0u32 {
-            return false
-        }
-        i += 32u64
-    }
-    if i < la && la >= 32u64 {
-        let tail = la - 32u64
-        let av = std.simd.u8x32.load_slice(a, sa.start + tail)
-        let bv = std.simd.u8x32.load_slice(b, sb.start + tail)
-        return std.simd.boolx32.bitmask(av != bv) == 0u32
+    if i < la && la >= 64u64 {
+        let tail = la - 64u64
+        let av = std.simd.u8x64.load_slice(a, sa.start + tail)
+        let bv = std.simd.u8x64.load_slice(b, sb.start + tail)
+        return std.simd.boolx64.all(av == bv)
     }
     while i < la {
         if a[sa.start + i] != b[sb.start + i] {
@@ -431,38 +449,38 @@ pub fn diff_lines(a_buf: [u8], a: Vec<LineSpan>, b_buf: [u8], b: Vec<LineSpan>) 
 @budget(max_heap_allocs: 0)
 pub fn dominant_eol(data: [u8]) -> Option<Eol> {
     let n = data.len()
-    let lf_v = std.simd.u8x32.splat(10u8)
-    let cr_v = std.simd.u8x32.splat(13u8)
+    let lf_v = std.simd.u8x64.splat(10u8)
+    let cr_v = std.simd.u8x64.splat(13u8)
     let lf: u64 = 0
     let crlf: u64 = 0
-    let carry: u32 = 0u32
+    let carry: u64 = 0u64
     let i: u64 = 0u64
-    while i + 64u64 <= n {
-        let v0 = std.simd.u8x32.load_slice(data, i)
-        let v1 = std.simd.u8x32.load_slice(data, i + 32u64)
-        let lf0 = std.simd.boolx32.bitmask(v0 == lf_v)
-        let cr0 = std.simd.boolx32.bitmask(v0 == cr_v)
-        lf += std.u32.popcount(lf0).to_u64()
-        let cr_prev0 = (cr0 << 1u32) | carry
-        crlf += std.u32.popcount(lf0 & cr_prev0).to_u64()
-        let carry0 = (cr0 >> 31u32) & 1u32
-        let lf1 = std.simd.boolx32.bitmask(v1 == lf_v)
-        let cr1 = std.simd.boolx32.bitmask(v1 == cr_v)
-        lf += std.u32.popcount(lf1).to_u64()
-        let cr_prev1 = (cr1 << 1u32) | carry0
-        crlf += std.u32.popcount(lf1 & cr_prev1).to_u64()
-        carry = (cr1 >> 31u32) & 1u32
-        i += 64u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x64.load_slice(data, i)
+        let v1 = std.simd.u8x64.load_slice(data, i + 64u64)
+        let lf0 = std.simd.boolx64.bitmask(v0 == lf_v)
+        let cr0 = std.simd.boolx64.bitmask(v0 == cr_v)
+        lf += std.u64.popcount(lf0)
+        let cr_prev0 = (cr0 << 1u64) | carry
+        crlf += std.u64.popcount(lf0 & cr_prev0)
+        let carry0 = (cr0 >> 63u64) & 1u64
+        let lf1 = std.simd.boolx64.bitmask(v1 == lf_v)
+        let cr1 = std.simd.boolx64.bitmask(v1 == cr_v)
+        lf += std.u64.popcount(lf1)
+        let cr_prev1 = (cr1 << 1u64) | carry0
+        crlf += std.u64.popcount(lf1 & cr_prev1)
+        carry = (cr1 >> 63u64) & 1u64
+        i += 128u64
     }
-    while i + 32u64 <= n {
-        let v = std.simd.u8x32.load_slice(data, i)
-        let lf_bits = std.simd.boolx32.bitmask(v == lf_v)
-        let cr_bits = std.simd.boolx32.bitmask(v == cr_v)
-        lf += std.u32.popcount(lf_bits).to_u64()
-        let cr_prev = (cr_bits << 1u32) | carry
-        crlf += std.u32.popcount(lf_bits & cr_prev).to_u64()
-        carry = (cr_bits >> 31u32) & 1u32
-        i += 32u64
+    while i + 64u64 <= n {
+        let v = std.simd.u8x64.load_slice(data, i)
+        let lf_bits = std.simd.boolx64.bitmask(v == lf_v)
+        let cr_bits = std.simd.boolx64.bitmask(v == cr_v)
+        lf += std.u64.popcount(lf_bits)
+        let cr_prev = (cr_bits << 1u64) | carry
+        crlf += std.u64.popcount(lf_bits & cr_prev)
+        carry = (cr_bits >> 63u64) & 1u64
+        i += 64u64
     }
     while i < n {
         if data[i] == 10u8 {
@@ -486,31 +504,31 @@ pub fn dominant_eol(data: [u8]) -> Option<Eol> {
 pub fn convert_eol(data: [u8], eol: Eol) -> Vec<u8> {
     let n = data.len()
     let out = std.bytes.Bytes.with_capacity(n + n / 32)
-    let cr_v = std.simd.u8x32.splat(13u8)
-    let lf_v = std.simd.u8x32.splat(10u8)
+    let cr_v = std.simd.u8x64.splat(13u8)
+    let lf_v = std.simd.u8x64.splat(10u8)
     let i: u64 = 0
-    while i + 64u64 <= n {
-        let v0 = std.simd.u8x32.load_slice(data, i)
-        let v1 = std.simd.u8x32.load_slice(data, i + 32u64)
-        let m0 = std.simd.boolx32.bitmask((v0 == cr_v) | (v0 == lf_v))
-        let m1 = std.simd.boolx32.bitmask((v1 == cr_v) | (v1 == lf_v))
-        if (m0 | m1) == 0u32 {
-            out.push_bytes(data[i..(i + 64u64)])
-            i += 64u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x64.load_slice(data, i)
+        let v1 = std.simd.u8x64.load_slice(data, i + 64u64)
+        let m0 = std.simd.boolx64.bitmask((v0 == cr_v) | (v0 == lf_v))
+        let m1 = std.simd.boolx64.bitmask((v1 == cr_v) | (v1 == lf_v))
+        if (m0 | m1) == 0u64 {
+            out.push_bytes(data[i..(i + 128u64)])
+            i += 128u64
             continue
         }
         break
     }
     while i < n {
-        if i + 32u64 <= n {
-            let v = std.simd.u8x32.load_slice(data, i)
-            let mask = std.simd.boolx32.bitmask((v == cr_v) | (v == lf_v))
-            if mask == 0u32 {
-                out.push_bytes(data[i..(i + 32u64)])
-                i += 32u64
+        if i + 64u64 <= n {
+            let v = std.simd.u8x64.load_slice(data, i)
+            let mask = std.simd.boolx64.bitmask((v == cr_v) | (v == lf_v))
+            if mask == 0u64 {
+                out.push_bytes(data[i..(i + 64u64)])
+                i += 64u64
                 continue
             }
-            let stop = i + std.u32.trailing_zeros(mask).to_u64()
+            let stop = i + std.u64.trailing_zeros(mask)
             if stop > i {
                 out.push_bytes(data[i..stop])
                 i = stop
@@ -539,25 +557,27 @@ pub fn convert_eol(data: [u8], eol: Eol) -> Vec<u8> {
 @budget(max_heap_allocs: 0)
 pub fn is_binary(data: [u8]) -> bool {
     let n = data.len()
-    let zero_v = std.simd.u8x32.splat(0u8)
+    let zero_v = std.simd.u8x64.splat(0u8)
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let m0 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(data, i) == zero_v)
+        let m1 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(data, i + 64u64) == zero_v)
+        let m2 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(data, i + 128u64) == zero_v)
+        let m3 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(data, i + 192u64) == zero_v)
+        if (m0 | m1 | m2 | m3) != 0u64 {
+            return true
+        }
+        i += 256u64
+    }
     while i + 64u64 <= n {
-        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == zero_v)
-        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 32u64) == zero_v)
-        if (m0 | m1) != 0u32 {
+        if std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(data, i) == zero_v) != 0u64 {
             return true
         }
         i += 64u64
     }
-    while i + 32u64 <= n {
-        if std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == zero_v) != 0u32 {
-            return true
-        }
-        i += 32u64
-    }
-    if i < n && n >= 32u64 {
-        let tail = n - 32u64
-        return std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, tail) == zero_v) != 0u32
+    if i < n && n >= 64u64 {
+        let tail = n - 64u64
+        return std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(data, tail) == zero_v) != 0u64
     }
     while i < n {
         if data[i] == 0u8 {

@@ -60,6 +60,7 @@ static __forceinline int evt_cas64(volatile uint64_t* p, uint64_t* exp, uint64_t
 #  define EVT_LOAD_SC32(p)         __atomic_load_n((p), __ATOMIC_SEQ_CST)
 #  define EVT_FADD_SC32(p, v)      __atomic_fetch_add((p), (v), __ATOMIC_SEQ_CST)
 #  define EVT_CAS64(p, e, d)       __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)
+#  define EVT_FAND64(p, v)         __atomic_fetch_and((p), (v), __ATOMIC_RELEASE)
 #endif
 
 #if defined(_MSC_VER)
@@ -78,6 +79,19 @@ static inline uint64_t evt_atomic_or64(uint64_t* p, uint64_t v)
         if (nw == old) return old;
         if (EVT_CAS64(p, &old, nw)) return old;
     }
+}
+
+static inline uint64_t evt_atomic_and64(uint64_t* p, uint64_t v)
+{
+#ifdef EVT_FAND64
+    return EVT_FAND64(p, v);
+#else
+    uint64_t old = EVT_LOAD_ACQ64(p);
+    for (;;) {
+        uint64_t nw = old & v;
+        if (EVT_CAS64(p, &old, nw)) return old;
+    }
+#endif
 }
 
 /* All diagnostic getenv() checks are folded into one cached bitmask so the
@@ -995,47 +1009,65 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     return CELL_OK;
 }
 
+#define EVT_TRYRECV_CHUNK 16
 static EVT_NOINLINE int64_t evt_queue_tryreceive_slow(sys_event_queue_info* q,
                                                        evt_fast_slot* ws,
                                                        uint32_t event_addr,
                                                        int32_t max_count,
                                                        uint32_t count_addr)
 {
-    sys_event_t local[SYS_EVENT_QUEUE_BUF_MAX];
-    int32_t received = 0;
+    /* Pop in small chunks so every call avoids a ~4 KiB stack frame (a stack
+     * probe on Windows) while still keeping guest-memory writes outside the
+     * queue lock. Common calls (max_count <= 16) stay one lock acquisition. */
+    sys_event_t local[EVT_TRYRECV_CHUNK];
+    int32_t total = 0;
+    uint8_t* out = (event_addr != 0) ? (uint8_t*)vm_to_host(event_addr) : NULL;
+
+    while (total < max_count) {
+        int batch = 0;
+        int32_t req = max_count - total;
+        if (req > EVT_TRYRECV_CHUNK) req = EVT_TRYRECV_CHUNK;
 
 #ifdef _WIN32
-    EnterCriticalSection(evt_lock(ws));
+        EnterCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(evt_lock(ws));
+        pthread_mutex_lock(evt_lock(ws));
 #endif
 
-    while (received < max_count && q->count > 0) {
-        local[received] = q->buffer[q->head];
-        q->head = evt_ring_next(q->head, q->capacity);
-        received++;
-    }
-    if (received > 0) {
-        EVT_STORE_RLX32(&q->count, q->count - received);
-    }
-
-#ifdef _WIN32
-    LeaveCriticalSection(evt_lock(ws));
-#else
-    pthread_mutex_unlock(evt_lock(ws));
-#endif
-
-    if (event_addr != 0) {
-        for (int32_t i = 0; i < received; i++) {
-            uint8_t* out = (uint8_t*)vm_to_host(event_addr + (uint32_t)(i * 32));
-            evt_write_be64_ptr(out + 0,  local[i].source);
-            evt_write_be64_ptr(out + 8,  local[i].data1);
-            evt_write_be64_ptr(out + 16, local[i].data2);
-            evt_write_be64_ptr(out + 24, local[i].data3);
+        int32_t avail = q->count;
+        int32_t want = (avail < req) ? avail : req;
+        while (batch < want) {
+            local[batch++] = q->buffer[q->head];
+            q->head = evt_ring_next(q->head, q->capacity);
         }
+        if (batch > 0) {
+            EVT_STORE_RLX32(&q->count, avail - batch);
+        }
+
+#ifdef _WIN32
+        LeaveCriticalSection(evt_lock(ws));
+#else
+        pthread_mutex_unlock(evt_lock(ws));
+#endif
+
+        if (batch == 0) break;
+        if (out) {
+            for (int i = 0; i < batch; i++) {
+                uint8_t* dst = out + (uint32_t)((total + i) * 32);
+                evt_write_be64_ptr(dst + 0,  local[i].source);
+                evt_write_be64_ptr(dst + 8,  local[i].data1);
+                evt_write_be64_ptr(dst + 16, local[i].data2);
+                evt_write_be64_ptr(dst + 24, local[i].data3);
+            }
+        }
+        total += batch;
+        /* A short batch drained the queue snapshot: stop like the original
+         * single-lock walk instead of re-locking to catch concurrent pushes. */
+        if (batch < req) break;
     }
+
     if (count_addr != 0) {
-        write_be32(count_addr, (uint32_t)received);
+        write_be32(count_addr, (uint32_t)total);
     }
     return CELL_OK;
 }
@@ -1974,11 +2006,9 @@ int64_t sys_event_flag_clear(ppu_context* ctx)
     /* PS3 LV2 sys_event_flag_clear(id, bitptn) performs pattern &= bitptn
      * (bits that are 0 in bitptn are cleared; callers pass ~mask). */
     uint64_t snap = EVT_LOAD_ACQ64(&f->pattern);
-    for (;;) {
-        uint64_t nw = snap & bitpat;
-        if (nw == snap) return CELL_OK;
-        if (EVT_CAS64(&f->pattern, &snap, nw)) return CELL_OK;
-    }
+    if ((snap & bitpat) == snap) return CELL_OK;
+    (void)evt_atomic_and64(&f->pattern, bitpat);
+    return CELL_OK;
 }
 
 int64_t sys_event_flag_get(ppu_context* ctx)

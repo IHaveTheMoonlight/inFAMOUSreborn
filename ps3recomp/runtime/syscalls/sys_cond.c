@@ -443,15 +443,8 @@ int64_t sys_cond_wait(ppu_context* ctx)
     return result;
 }
 
-static int64_t signal_cond(uint32_t id, int all)
+static COND_NOINLINE int64_t signal_cond_slow(uint32_t id, cond_fast_slot* fs, int all)
 {
-    if (COND_UNLIKELY(!id || id > SYS_COND_MAX)) return (int32_t)CELL_ESRCH;
-    cond_fast_slot* fs = &s_cond_fast[id - 1];
-    if (COND_UNLIKELY(!COND_LOAD_ACQ32(&fs->active))) return (int32_t)CELL_ESRCH;
-    /* Lock-free fast path: skip global lock, per-cond lock, and condvar wake
-     * syscall when no waiters are registered. */
-    if (COND_LIKELY(COND_LOAD_SC32(&fs->waiters) == 0)) return CELL_OK;
-
     sys_cond_info* c = &g_sys_conds[id - 1];
     cond_lock(fs);
     if (COND_UNLIKELY(!COND_LOAD_RLX32(&fs->active))) {
@@ -477,6 +470,17 @@ static int64_t signal_cond(uint32_t id, int all)
         else cond_wake_one(fs);
     }
     return CELL_OK;
+}
+
+static inline int64_t signal_cond(uint32_t id, int all)
+{
+    if (COND_UNLIKELY(!id || id > SYS_COND_MAX)) return (int32_t)CELL_ESRCH;
+    cond_fast_slot* fs = &s_cond_fast[id - 1];
+    if (COND_UNLIKELY(!COND_LOAD_ACQ32(&fs->active))) return (int32_t)CELL_ESRCH;
+    /* Lock-free fast path: skip global lock, per-cond lock, and condvar wake
+     * syscall when no waiters are registered. */
+    if (COND_LIKELY(COND_LOAD_SC32(&fs->waiters) == 0)) return CELL_OK;
+    return signal_cond_slow(id, fs, all);
 }
 
 int64_t sys_cond_signal(ppu_context* ctx) { return signal_cond(LV2_ARG_U32(ctx, 0), 0); }

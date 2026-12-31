@@ -502,8 +502,11 @@ int64_t sys_mutex_trylock(ppu_context* ctx)
 
     uint64_t caller_tid = ctx->thread_id;
 
+    /* Test-and-test-and-set: a polling trylock on a busy mutex only reads the
+     * shared state line instead of issuing a locked RMW that bounces it. */
     int32_t exp = 0;
-    if (MTX_LIKELY(MTX_CAS_ACQ32(&s->state, &exp, 1))) {
+    if (MTX_LIKELY(MTX_LOAD_RLX32(&s->state) == 0) &&
+        MTX_LIKELY(MTX_CAS_ACQ32(&s->state, &exp, 1))) {
         MTX_STORE_RLX64(&s->owner_tid, caller_tid);
         MTX_STORE_RLX32(&s->lock_count, 1);
         return CELL_OK;

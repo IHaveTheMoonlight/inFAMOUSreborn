@@ -18,7 +18,7 @@ namespace ps3_ppu
 
 // Build a 32-bit circular mask from PPC MSB-0 bit `mb` through `me`
 // inclusive. Wraparound masks (mb > me) cover bits 0..=me and mb..=31.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn pbit_mask32(mb: u32, me: u32) -> u32 {
     let b = mb & 31u32
@@ -39,6 +39,38 @@ pub fn native_ppu_rlwinm_u32(val: u32, sh: u32, mb: u32, me: u32) -> u32 {
 
 // Batch `rlwinm` over `count` words. The mask is computed once and reused.
 // Returns count as i32, or -1 on out-of-bounds input without writing dst.
+@inline(always)
+@overflow(wrap)
+priv fn pbit_rlwinm_batch_core(
+    src: [u32],
+    mut dst: [u32],
+    n: u64,
+    rot: u32,
+    mask: u32,
+) requires src.len() >= n && dst.len() >= n {
+    let mask_v = std.simd.u32x4.splat(mask)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v0 = std.simd.u32x4.load_slice(src, i)
+        let v1 = std.simd.u32x4.load_slice(src, i + 4u64)
+        let r0 = std.simd.u32x4.rotate_left(v0, rot) & mask_v
+        let r1 = std.simd.u32x4.rotate_left(v1, rot) & mask_v
+        std.simd.u32x4.store_slice(r0, mut dst, i)
+        std.simd.u32x4.store_slice(r1, mut dst, i + 4u64)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.u32x4.load_slice(src, i)
+        let r = std.simd.u32x4.rotate_left(v, rot) & mask_v
+        std.simd.u32x4.store_slice(r, mut dst, i)
+        i += 4u64
+    }
+    while i < n {
+        dst[i] = std.u32.rotate_left(src[i], rot) & mask
+        i += 1u64
+    }
+}
+
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_rlwinm_batch(
@@ -55,11 +87,7 @@ pub fn native_ppu_rlwinm_batch(
     }
     let rot = sh & 31u32
     let mask = pbit_mask32(mb, me)
-    let i: u64 = 0u64
-    while i < n {
-        dst[i] = std.u32.rotate_left(src[i], rot) & mask
-        i += 1u64
-    }
+    pbit_rlwinm_batch_core(src, mut dst, n, rot, mask)
     count.to_i32()
 }
 
@@ -85,6 +113,48 @@ pub fn native_ppu_rldicr_u64(val: u64, sh: u32, me: u32) -> u64 {
     rot & mask
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn pbit_cntlzd_popcntd_core(
+    src: [u64],
+    mut out_clz: [u8],
+    mut out_pop: [u8],
+    n: u64,
+) requires src.len() >= n && out_clz.len() >= n && out_pop.len() >= n {
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let w0 = src[i]
+        let w1 = src[i + 1u64]
+        let w2 = src[i + 2u64]
+        let w3 = src[i + 3u64]
+        let c0 = std.u64.leading_zeros(w0).to_u8().to_u32()
+        let c1 = std.u64.leading_zeros(w1).to_u8().to_u32()
+        let c2 = std.u64.leading_zeros(w2).to_u8().to_u32()
+        let c3 = std.u64.leading_zeros(w3).to_u8().to_u32()
+        std.bytes.store_u32_le_slice(
+            mut out_clz,
+            i,
+            c0 | (c1 << 8u32) | (c2 << 16u32) | (c3 << 24u32),
+        )
+        let p0 = std.u64.popcount(w0).to_u8().to_u32()
+        let p1 = std.u64.popcount(w1).to_u8().to_u32()
+        let p2 = std.u64.popcount(w2).to_u8().to_u32()
+        let p3 = std.u64.popcount(w3).to_u8().to_u32()
+        std.bytes.store_u32_le_slice(
+            mut out_pop,
+            i,
+            p0 | (p1 << 8u32) | (p2 << 16u32) | (p3 << 24u32),
+        )
+        i += 4u64
+    }
+    while i < n {
+        let w = src[i]
+        out_clz[i] = std.u64.leading_zeros(w).to_u8()
+        out_pop[i] = std.u64.popcount(w).to_u8()
+        i += 1u64
+    }
+}
+
 // Batch `cntlzd` / `popcntd` over `count` 64-bit words using portable
 // leading-zero and popcount primitives. Returns count as i32, or -1 on OOB
 // without writing either output slice.
@@ -100,12 +170,6 @@ pub fn native_ppu_cntlzd_popcntd_batch(
     if n > src.len() || n > out_clz.len() || n > out_pop.len() {
         return -1i32
     }
-    let i: u64 = 0u64
-    while i < n {
-        let w = src[i]
-        out_clz[i] = std.u64.leading_zeros(w).to_u8()
-        out_pop[i] = std.u64.popcount(w).to_u8()
-        i += 1u64
-    }
+    pbit_cntlzd_popcntd_core(src, mut out_clz, mut out_pop, n)
     count.to_i32()
 }

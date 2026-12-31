@@ -8,13 +8,13 @@ namespace ps3_ppu
 // output byte is written; invalid ranges return -1 without touching outputs.
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vmxp_bytes_ok(buf: [u8], bytes: u64) -> bool {
     bytes <= buf.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vmxp_sat_i32_to_i16(v: i32) -> i16 {
     if v < -32768i32 {
@@ -26,7 +26,7 @@ priv fn vmxp_sat_i32_to_i16(v: i32) -> i16 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vmxp_sat_i16_to_u8(v: i16) -> u8 {
     if v < 0i16 {
@@ -38,9 +38,108 @@ priv fn vmxp_sat_i16_to_u8(v: i16) -> u8 {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn vmxp_vperm_v32(
+    av: simd<u8, 32>,
+    bv: simd<u8, 32>,
+    cv: simd<u8, 32>,
+    lane_mask: simd<u8, 32>,
+    select_b_bit: simd<u8, 32>,
+    zero: simd<u8, 32>,
+) -> simd<u8, 32> {
+    let idx = cv & lane_mask
+    let from_a = std.simd.u8x32.swizzle(av, idx)
+    let from_b = std.simd.u8x32.swizzle(bv, idx)
+    let choose_b = (cv & select_b_bit) != zero
+    std.simd.u8x32.select(choose_b, from_b, from_a)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmxp_vperm_v16(
+    av: simd<u8, 16>,
+    bv: simd<u8, 16>,
+    cv: simd<u8, 16>,
+    lane_mask: simd<u8, 16>,
+    select_b_bit: simd<u8, 16>,
+    zero: simd<u8, 16>,
+) -> simd<u8, 16> {
+    let idx = cv & lane_mask
+    let from_a = std.simd.u8x16.swizzle(av, idx)
+    let from_b = std.simd.u8x16.swizzle(bv, idx)
+    let choose_b = (cv & select_b_bit) != zero
+    std.simd.u8x16.select(choose_b, from_b, from_a)
+}
+
 // Altivec vperm vd, va, vb, vc on each 16-byte vector in the batch.
 // Selector byte bits 0xE0 are ignored; bit 0x10 selects vb and bits 0x0F
 // select the byte lane within that source vector.
+@inline(always)
+@overflow(wrap)
+priv fn vmxp_vperm_core(
+    va: [u8],
+    vb: [u8],
+    vc: [u8],
+    mut vd: [u8],
+    bytes: u64,
+) requires va.len() >= bytes
+    requires vb.len() >= bytes
+    requires vc.len() >= bytes
+    requires vd.len() >= bytes {
+    let lane_mask32 = std.simd.u8x32.splat(0x0Fu8)
+    let select_bit32 = std.simd.u8x32.splat(0x10u8)
+    let zero32 = std.simd.u8x32.splat(0u8)
+    let off: u64 = 0u64
+    while off + 64u64 <= bytes {
+        let out0 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off),
+            std.simd.u8x32.load(vb, off),
+            std.simd.u8x32.load(vc, off),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out1 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 32u64),
+            std.simd.u8x32.load(vb, off + 32u64),
+            std.simd.u8x32.load(vc, off + 32u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        std.simd.u8x32.store(out0, mut vd, off)
+        std.simd.u8x32.store(out1, mut vd, off + 32u64)
+        off += 64u64
+    }
+    while off + 32u64 <= bytes {
+        let out = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off),
+            std.simd.u8x32.load(vb, off),
+            std.simd.u8x32.load(vc, off),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        std.simd.u8x32.store(out, mut vd, off)
+        off += 32u64
+    }
+    if off + 16u64 <= bytes {
+        let lane_mask16 = std.simd.u8x16.splat(0x0Fu8)
+        let select_bit16 = std.simd.u8x16.splat(0x10u8)
+        let zero16 = std.simd.u8x16.splat(0u8)
+        let out = vmxp_vperm_v16(
+            std.simd.u8x16.load(va, off),
+            std.simd.u8x16.load(vb, off),
+            std.simd.u8x16.load(vc, off),
+            lane_mask16,
+            select_bit16,
+            zero16,
+        )
+        std.simd.u8x16.store(out, mut vd, off)
+    }
+}
+
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_vperm_batch(
@@ -57,28 +156,40 @@ pub fn native_ppu_vperm_batch(
         || !vmxp_bytes_ok(vd, bytes) {
         return -1i32
     }
-    let lane_mask = std.simd.u8x16.splat(0x0Fu8)
-    let select_b_bit = std.simd.u8x16.splat(0x10u8)
-    let zero = std.simd.u8x16.splat(0u8)
-    let q: u32 = 0u32
-    while q < qword_count {
-        let off = q.to_u64() * 16u64
-        let av = std.simd.u8x16.load(va, off)
-        let bv = std.simd.u8x16.load(vb, off)
-        let cv = std.simd.u8x16.load(vc, off)
-        let idx = cv & lane_mask
-        let from_a = std.simd.u8x16.swizzle(av, idx)
-        let from_b = std.simd.u8x16.swizzle(bv, idx)
-        let choose_b = (cv & select_b_bit) != zero
-        let out = std.simd.u8x16.select(choose_b, from_b, from_a)
-        std.simd.u8x16.store(out, mut vd, off)
-        q += 1u32
-    }
+    vmxp_vperm_core(va, vb, vc, mut vd, bytes)
     qword_count.to_i32()
 }
 
 // Altivec vpkswss vd, va, vb: signed i32 -> signed saturating i16 pack.
 // Each vector packs 4 big-endian words from va_be followed by 4 from vb_be.
+@inline(always)
+@overflow(wrap)
+priv fn vmxp_vpkswss_core(
+    va_be: [u8],
+    vb_be: [u8],
+    mut vd_be: [u8],
+    bytes: u64,
+) requires va_be.len() >= bytes
+    requires vb_be.len() >= bytes
+    requires vd_be.len() >= bytes {
+    let off: u64 = 0u64
+    while off + 16u64 <= bytes {
+        let a0 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off)).to_u16().to_u32()
+        let a1 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 4u64)).to_u16().to_u32()
+        let a2 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 8u64)).to_u16().to_u32()
+        let a3 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 12u64)).to_u16().to_u32()
+        let b0 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off)).to_u16().to_u32()
+        let b1 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 4u64)).to_u16().to_u32()
+        let b2 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 8u64)).to_u16().to_u32()
+        let b3 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 12u64)).to_u16().to_u32()
+        std.bytes.store_u32_be_slice(mut vd_be, off, (a0 << 16u32) | a1)
+        std.bytes.store_u32_be_slice(mut vd_be, off + 4u64, (a2 << 16u32) | a3)
+        std.bytes.store_u32_be_slice(mut vd_be, off + 8u64, (b0 << 16u32) | b1)
+        std.bytes.store_u32_be_slice(mut vd_be, off + 12u64, (b2 << 16u32) | b3)
+        off += 16u64
+    }
+}
+
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_vpkswss_be_batch(
@@ -93,32 +204,64 @@ pub fn native_ppu_vpkswss_be_batch(
         || !vmxp_bytes_ok(vd_be, bytes) {
         return -1i32
     }
-    let q: u32 = 0u32
-    while q < qword_count {
-        let off = q.to_u64() * 16u64
-        let lane: u64 = 0u64
-        while lane < 4u64 {
-            let a = std.bytes.load_i32_be(va_be, off + lane * 4u64)
-            let b = std.bytes.load_i32_be(vb_be, off + lane * 4u64)
-            std.bytes.store_u16_be_slice(
-                mut vd_be,
-                off + lane * 2u64,
-                vmxp_sat_i32_to_i16(a).to_u16(),
-            )
-            std.bytes.store_u16_be_slice(
-                mut vd_be,
-                off + 8u64 + lane * 2u64,
-                vmxp_sat_i32_to_i16(b).to_u16(),
-            )
-            lane += 1u64
-        }
-        q += 1u32
-    }
+    vmxp_vpkswss_core(va_be, vb_be, mut vd_be, bytes)
     qword_count.to_i32()
 }
 
 // Altivec vpkshus vd, va, vb: signed i16 -> unsigned saturating u8 pack.
 // Each vector packs 8 big-endian halfwords from va_be then 8 from vb_be.
+@inline(always)
+@overflow(wrap)
+priv fn vmxp_vpkshus_core(
+    va_be: [u8],
+    vb_be: [u8],
+    mut vd_be: [u8],
+    bytes: u64,
+) requires va_be.len() >= bytes
+    requires vb_be.len() >= bytes
+    requires vd_be.len() >= bytes {
+    let off: u64 = 0u64
+    while off + 16u64 <= bytes {
+        let a0 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off)).to_u32()
+        let a1 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 2u64)).to_u32()
+        let a2 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 4u64)).to_u32()
+        let a3 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 6u64)).to_u32()
+        let a4 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 8u64)).to_u32()
+        let a5 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 10u64)).to_u32()
+        let a6 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 12u64)).to_u32()
+        let a7 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 14u64)).to_u32()
+        let b0 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off)).to_u32()
+        let b1 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 2u64)).to_u32()
+        let b2 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 4u64)).to_u32()
+        let b3 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 6u64)).to_u32()
+        let b4 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 8u64)).to_u32()
+        let b5 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 10u64)).to_u32()
+        let b6 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 12u64)).to_u32()
+        let b7 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 14u64)).to_u32()
+        std.bytes.store_u32_be_slice(
+            mut vd_be,
+            off,
+            (a0 << 24u32) | (a1 << 16u32) | (a2 << 8u32) | a3,
+        )
+        std.bytes.store_u32_be_slice(
+            mut vd_be,
+            off + 4u64,
+            (a4 << 24u32) | (a5 << 16u32) | (a6 << 8u32) | a7,
+        )
+        std.bytes.store_u32_be_slice(
+            mut vd_be,
+            off + 8u64,
+            (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3,
+        )
+        std.bytes.store_u32_be_slice(
+            mut vd_be,
+            off + 12u64,
+            (b4 << 24u32) | (b5 << 16u32) | (b6 << 8u32) | b7,
+        )
+        off += 16u64
+    }
+}
+
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_vpkshus_be_batch(
@@ -133,23 +276,43 @@ pub fn native_ppu_vpkshus_be_batch(
         || !vmxp_bytes_ok(vd_be, bytes) {
         return -1i32
     }
-    let q: u32 = 0u32
-    while q < qword_count {
-        let off = q.to_u64() * 16u64
-        let lane: u64 = 0u64
-        while lane < 8u64 {
-            let a = std.bytes.load_i16_be(va_be, off + lane * 2u64)
-            let b = std.bytes.load_i16_be(vb_be, off + lane * 2u64)
-            vd_be[off + lane] = vmxp_sat_i16_to_u8(a)
-            vd_be[off + 8u64 + lane] = vmxp_sat_i16_to_u8(b)
-            lane += 1u64
-        }
-        q += 1u32
-    }
+    vmxp_vpkshus_core(va_be, vb_be, mut vd_be, bytes)
     qword_count.to_i32()
 }
 
 // Altivec vsldoi vd, va, vb, shb: byte-shift (va || vb) left by shb & 15.
+@inline(always)
+@overflow(wrap)
+priv fn vmxp_vsldoi_core(
+    va: [u8],
+    vb: [u8],
+    mut vd: [u8],
+    shift: u32,
+    bytes: u64,
+) requires va.len() >= bytes
+    requires vb.len() >= bytes
+    requires vd.len() >= bytes
+    requires shift <= 16u32 {
+    let off: u64 = 0u64
+    while off + 32u64 <= bytes {
+        let av0 = std.simd.u8x16.load(va, off)
+        let bv0 = std.simd.u8x16.load(vb, off)
+        let av1 = std.simd.u8x16.load(va, off + 16u64)
+        let bv1 = std.simd.u8x16.load(vb, off + 16u64)
+        let out0 = std.simd.u8x16.alignr(av0, bv0, shift)
+        let out1 = std.simd.u8x16.alignr(av1, bv1, shift)
+        std.simd.u8x16.store(out0, mut vd, off)
+        std.simd.u8x16.store(out1, mut vd, off + 16u64)
+        off += 32u64
+    }
+    if off + 16u64 <= bytes {
+        let av = std.simd.u8x16.load(va, off)
+        let bv = std.simd.u8x16.load(vb, off)
+        let out = std.simd.u8x16.alignr(av, bv, shift)
+        std.simd.u8x16.store(out, mut vd, off)
+    }
+}
+
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_vsldoi_batch(
@@ -165,15 +328,6 @@ pub fn native_ppu_vsldoi_batch(
         || !vmxp_bytes_ok(vd, bytes) {
         return -1i32
     }
-    let shift = shb & 15u32
-    let q: u32 = 0u32
-    while q < qword_count {
-        let off = q.to_u64() * 16u64
-        let av = std.simd.u8x16.load(va, off)
-        let bv = std.simd.u8x16.load(vb, off)
-        let out = std.simd.u8x16.alignr(av, bv, shift)
-        std.simd.u8x16.store(out, mut vd, off)
-        q += 1u32
-    }
+    vmxp_vsldoi_core(va, vb, mut vd, shb & 15u32, bytes)
     qword_count.to_i32()
 }

@@ -16,17 +16,14 @@ namespace ps3_vm
 // ============================================================================
 
 // Validate the power-of-two TLB capacity: `cap >= 16 && (cap & (cap-1)) == 0`.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vm_tlb_cap_ok(cap: u32) -> bool {
-    if cap < 16u32 {
-        return false
-    }
-    (cap & (cap - 1u32)) == 0u32
+    cap >= 16u32 && (cap & (cap - 1u32)) == 0u32
 }
 
 // Compute the direct-mapped slot for a guest 4 KiB VPN.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vm_tlb_slot(vpn: u32, cap: u32) -> u32 {
     (vpn ^ (vpn >> 8u32)) & (cap - 1u32)
@@ -39,6 +36,27 @@ priv fn vm_tlb_slot(vpn: u32, cap: u32) -> u32 {
 // and returns the slot index, or -1 on invalid capacity or out-of-bounds
 // slices.  All validation happens before any table entry is modified.
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn vm_tlb_insert_core(
+    mut tags: [u32],
+    mut host_offs: [u64],
+    mut perms: [u8],
+    cap: u32,
+    slot: u32,
+    vpn: u32,
+    host_page_off: u64,
+    perm_bits: u8,
+) requires tags.len() >= cap.to_u64()
+    requires host_offs.len() >= cap.to_u64()
+    requires perms.len() >= cap.to_u64()
+    requires slot < cap {
+    let slot64 = slot.to_u64()
+    tags[slot64] = vpn
+    host_offs[slot64] = host_page_off
+    perms[slot64] = perm_bits
+}
+
 @inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -60,10 +78,16 @@ pub fn native_vm_tlb_insert(
     }
     let vpn = guest_ea >> 12u32
     let slot = vm_tlb_slot(vpn, cap)
-    let slot64 = slot.to_u64()
-    tags[slot64] = vpn
-    host_offs[slot64] = host_page_off
-    perms[slot64] = perm_bits
+    vm_tlb_insert_core(
+        mut tags,
+        mut host_offs,
+        mut perms,
+        cap,
+        slot,
+        vpn,
+        host_page_off,
+        perm_bits,
+    )
     slot.to_i32()
 }
 
@@ -75,6 +99,36 @@ pub fn native_vm_tlb_insert(
 // of `req_perm`, or -1 on invalid capacity or out-of-bounds slices.  The
 // output is untouched on miss, fault, and invalid input.
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn vm_tlb_lookup_core(
+    tags: [u32],
+    host_offs: [u64],
+    perms: [u8],
+    cap: u32,
+    slot: u32,
+    vpn: u32,
+    guest_ea: u32,
+    req_perm: u8,
+    mut out_host_addr: [u64],
+) -> i32
+    requires tags.len() >= cap.to_u64()
+    requires host_offs.len() >= cap.to_u64()
+    requires perms.len() >= cap.to_u64()
+    requires slot < cap
+    requires out_host_addr.len() >= 1u64 {
+    let slot64 = slot.to_u64()
+    if tags[slot64] != vpn {
+        return 0i32
+    }
+    if (perms[slot64] & req_perm) != req_perm {
+        return -2i32
+    }
+    let page_off = (guest_ea & 0xFFFu32).to_u64()
+    out_host_addr[0] = host_offs[slot64] + page_off
+    1i32
+}
+
 @inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -99,16 +153,17 @@ pub fn native_vm_tlb_lookup(
     }
     let vpn = guest_ea >> 12u32
     let slot = vm_tlb_slot(vpn, cap)
-    let slot64 = slot.to_u64()
-    if tags[slot64] != vpn {
-        return 0i32
-    }
-    if (perms[slot64] & req_perm) != req_perm {
-        return -2i32
-    }
-    let page_off = (guest_ea & 0xFFFu32).to_u64()
-    out_host_addr[0] = host_offs[slot64] + page_off
-    1i32
+    vm_tlb_lookup_core(
+        tags,
+        host_offs,
+        perms,
+        cap,
+        slot,
+        vpn,
+        guest_ea,
+        req_perm,
+        mut out_host_addr,
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -119,6 +174,28 @@ pub fn native_vm_tlb_lookup(
 // the number of invalidated entries, 0 for a zero-length range, or -1 on
 // invalid capacity or out-of-bounds tags.
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn vm_tlb_invalidate_core(
+    mut tags: [u32],
+    cap: u32,
+    vpn_lo: u32,
+    vpn_hi: u32,
+) -> i32 requires tags.len() >= cap.to_u64() {
+    let cap64 = cap.to_u64()
+    let invalidated: i32 = 0i32
+    let i: u64 = 0u64
+    while i < cap64 {
+        let tag = tags[i]
+        if tag >= vpn_lo && tag <= vpn_hi {
+            tags[i] = 0xFFFFFFFFu32
+            invalidated += 1i32
+        }
+        i += 1u64
+    }
+    invalidated
+}
+
 @inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -143,17 +220,7 @@ pub fn native_vm_tlb_invalidate_range(
     let end64 = if raw_end > 0xFFFFFFFFu64 { 0xFFFFFFFFu64 } else { raw_end }
     let vpn_lo = (start64 >> 12u64).to_u32()
     let vpn_hi = (end64 >> 12u64).to_u32()
-    let invalidated: i32 = 0i32
-    let i: u64 = 0u64
-    while i < cap64 {
-        let tag = tags[i]
-        if tag != 0xFFFFFFFFu32 && tag >= vpn_lo && tag <= vpn_hi {
-            tags[i] = 0xFFFFFFFFu32
-            invalidated += 1i32
-        }
-        i += 1u64
-    }
-    invalidated
+    vm_tlb_invalidate_core(mut tags, cap, vpn_lo, vpn_hi)
 }
 
 // ----------------------------------------------------------------------------
@@ -164,6 +231,48 @@ pub fn native_vm_tlb_invalidate_range(
 // for a zero-length or fully out-of-range span, or -1 when the bitset is too
 // small for `total_pages`.  Bits beyond `total_pages` are never modified.
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn vm_dirty_mark_core(
+    mut bitset: [u64],
+    first_word: u64,
+    last_word: u64,
+    vpn_lo: u64,
+    end_excl: u64,
+) -> i32
+    requires last_word < bitset.len() {
+    let newly_dirtied: i32 = 0i32
+    let w = first_word
+    while w <= last_word {
+        let word_base = w << 6u64
+        let lo_off = if vpn_lo > word_base { vpn_lo - word_base } else { 0u64 }
+        let hi_off = if end_excl < word_base + 64u64 {
+            end_excl - word_base
+        } else {
+            64u64
+        }
+        let lo_mask = if lo_off == 0u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            0xFFFFFFFFFFFFFFFFu64 << lo_off
+        }
+        let hi_mask = if hi_off >= 64u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            (1u64 << hi_off) - 1u64
+        }
+        let mask = lo_mask & hi_mask
+        let old = bitset[w]
+        let newly = mask & (old ^ 0xFFFFFFFFFFFFFFFFu64)
+        if newly != 0u64 {
+            bitset[w] = old | mask
+            newly_dirtied += std.u64.popcount(newly).to_i32()
+        }
+        w += 1u64
+    }
+    newly_dirtied
+}
+
 @inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -194,37 +303,13 @@ pub fn native_vm_dirty_bitset_mark_range(
 
     let first_word = vpn_lo >> 6u64
     let last_word = hi >> 6u64
-    let end_excl = hi + 1u64
-    let newly_dirtied: i32 = 0i32
-    let w = first_word
-    while w <= last_word {
-        let word_base = w << 6u64
-        let lo_off = if vpn_lo > word_base { vpn_lo - word_base } else { 0u64 }
-        let hi_off = if end_excl < word_base + 64u64 { end_excl - word_base } else { 64u64 }
-        let lo_mask = if lo_off == 0u64 {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            0xFFFFFFFFFFFFFFFFu64 << lo_off
-        }
-        let hi_mask = if hi_off >= 64u64 {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            (1u64 << hi_off) - 1u64
-        }
-        let mask = lo_mask & hi_mask
-        let old = bitset[w]
-        let newly = mask & (old ^ 0xFFFFFFFFFFFFFFFFu64)
-        if newly != 0u64 {
-            bitset[w] = old | mask
-            let pending = newly
-            while pending != 0u64 {
-                pending = pending & (pending - 1u64)
-                newly_dirtied += 1i32
-            }
-        }
-        w += 1u64
-    }
-    newly_dirtied
+    vm_dirty_mark_core(
+        mut bitset,
+        first_word,
+        last_word,
+        vpn_lo,
+        hi + 1u64,
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -236,6 +321,48 @@ pub fn native_vm_dirty_bitset_mark_range(
 // drained VPNs, 0 when nothing remains or `max_out == 0`, or -1 on invalid
 // bitset/output bounds.  Bits beyond `total_pages` are ignored and untouched.
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn vm_dirty_drain_core(
+    mut bitset: [u64],
+    total: u64,
+    need_words: u64,
+    mut out_vpns: [u32],
+    cap: u64,
+) -> i32
+    requires bitset.len() >= need_words
+    requires out_vpns.len() >= cap {
+    let drained: u64 = 0u64
+    let w: u64 = 0u64
+    while w < need_words && drained < cap {
+        let word_base = w << 6u64
+        let rem = total - word_base
+        let valid_bits = if rem >= 64u64 { 64u64 } else { rem }
+        let valid_mask = if valid_bits >= 64u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            (1u64 << valid_bits) - 1u64
+        }
+        let old = bitset[w]
+        let pending0 = old & valid_mask
+        if pending0 != 0u64 {
+            let pending = pending0
+            while pending != 0u64 && drained < cap {
+                let bit = std.u64.trailing_zeros(pending)
+                out_vpns[drained] = (word_base + bit).to_u32()
+                drained += 1u64
+                pending = pending & (pending - 1u64)
+            }
+            let cleared = pending0 ^ pending
+            if cleared != 0u64 {
+                bitset[w] = old & (cleared ^ 0xFFFFFFFFFFFFFFFFu64)
+            }
+        }
+        w += 1u64
+    }
+    drained.to_i32()
+}
+
 @inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -261,25 +388,5 @@ pub fn native_vm_dirty_bitset_drain(
         return 0i32
     }
 
-    let drained: u64 = 0u64
-    let w: u64 = 0u64
-    while w < need_words && drained < cap {
-        let word_base = w << 6u64
-        let rem = total - word_base
-        let valid_bits = if rem >= 64u64 { 64u64 } else { rem }
-        let pending = bitset[w]
-        while pending != 0u64 && drained < cap {
-            let bit = std.u64.trailing_zeros(pending)
-            if bit >= valid_bits {
-                break
-            }
-            let mask = 1u64 << bit
-            bitset[w] = bitset[w] & (mask ^ 0xFFFFFFFFFFFFFFFFu64)
-            out_vpns[drained] = (word_base + bit).to_u32()
-            drained += 1u64
-            pending = pending & (pending - 1u64)
-        }
-        w += 1u64
-    }
-    drained.to_i32()
+    vm_dirty_drain_core(mut bitset, total, need_words, mut out_vpns, cap)
 }

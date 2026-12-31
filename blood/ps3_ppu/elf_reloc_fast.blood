@@ -4,9 +4,9 @@ namespace ps3_ppu
 // Portable PS3 ELF64 / PRX Validation, Relocation & Stub Kernels
 //
 // Hardware-agnostic, zero-allocation kernels over flat guest memory byte
-// slices. Every read and write uses portable `std.bytes`-style big-endian
-// scalar operations, and every guest slice access is bounds-checked before
-// touching memory, so the same kernels behave identically on all CPUs.
+// slices. Every read and write uses portable `std.bytes` big-endian scalar
+// operations, and every guest slice access is bounds-checked before touching
+// memory, so the same kernels behave identically on all CPUs.
 // ============================================================================
 
 priv const ELF_REL_EHDR_SIZE: u64 = 64u64
@@ -28,52 +28,64 @@ priv const ELF_REL_PRX_OFF_NUM_VARS: u64 = 8u64
 priv const ELF_REL_PRX_OFF_NUM_TLSVARS: u64 = 10u64
 priv const ELF_REL_PRX_OFF_NID_TABLE: u64 = 20u64
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn elf_rel_read_u16_be(buf: [u8], off: u64) -> u16 {
-    (buf[off].to_u16() << 8u16) | buf[off + 1u64].to_u16()
+priv fn elf_rel_read_u16_be(
+    buf: [u8],
+    off: u64,
+) -> u16 requires off <= buf.len() && buf.len() - off >= 2u64 {
+    std.bytes.load_u16_be(buf, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn elf_rel_read_u32_be(buf: [u8], off: u64) -> u32 {
-    (buf[off].to_u32() << 24u32)
-        | (buf[off + 1u64].to_u32() << 16u32)
-        | (buf[off + 2u64].to_u32() << 8u32)
-        | buf[off + 3u64].to_u32()
+priv fn elf_rel_read_u32_be(
+    buf: [u8],
+    off: u64,
+) -> u32 requires off <= buf.len() && buf.len() - off >= 4u64 {
+    std.bytes.load_u32_be(buf, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn elf_rel_read_u64_be(buf: [u8], off: u64) -> u64 {
-    (elf_rel_read_u32_be(buf, off).to_u64() << 32u64)
-        | elf_rel_read_u32_be(buf, off + 4u64).to_u64()
+priv fn elf_rel_read_u64_be(
+    buf: [u8],
+    off: u64,
+) -> u64 requires off <= buf.len() && buf.len() - off >= 8u64 {
+    std.bytes.load_u64_be(buf, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn elf_rel_write_u16_be(mut buf: [u8], off: u64, v: u16) {
-    buf[off + 1u64] = v.to_u8()
-    buf[off] = (v >> 8u16).to_u8()
+priv fn elf_rel_write_u16_be(
+    mut buf: [u8],
+    off: u64,
+    v: u16,
+) requires off <= buf.len() && buf.len() - off >= 2u64 {
+    std.bytes.store_u16_be_slice(mut buf, off, v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn elf_rel_write_u32_be(mut buf: [u8], off: u64, v: u32) {
-    buf[off + 3u64] = v.to_u8()
-    buf[off + 2u64] = (v >> 8u32).to_u8()
-    buf[off + 1u64] = (v >> 16u32).to_u8()
-    buf[off] = (v >> 24u32).to_u8()
+priv fn elf_rel_write_u32_be(
+    mut buf: [u8],
+    off: u64,
+    v: u32,
+) requires off <= buf.len() && buf.len() - off >= 4u64 {
+    std.bytes.store_u32_be_slice(mut buf, off, v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn elf_rel_write_u64_be(mut buf: [u8], off: u64, v: u64) {
-    elf_rel_write_u32_be(mut buf, off, (v >> 32u64).to_u32())
-    elf_rel_write_u32_be(mut buf, off + 4u64, v.to_u32())
+priv fn elf_rel_write_u64_be(
+    mut buf: [u8],
+    off: u64,
+    v: u64,
+) requires off <= buf.len() && buf.len() - off >= 8u64 {
+    std.bytes.store_u64_be_slice(mut buf, off, v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn elf_rel_range_ok(buf: [u8], ea: u32, bytes: u64) -> bool {
     let start = ea.to_u64()
@@ -82,20 +94,57 @@ priv fn elf_rel_range_ok(buf: [u8], ea: u32, bytes: u64) -> bool {
 }
 
 // High-adjusted 16-bit value: compensates for the sign-extended low addi.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn elf_rel_ha16(v: u64) -> u16 {
     let hi = (v >> 16u64) + ((v >> 15u64) & 1u64)
     hi.to_u16()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn elf_rel_prx_total_nids(vm: [u8], rec_off: u64) -> u64 {
+priv fn elf_rel_prx_total_nids(
+    vm: [u8],
+    rec_off: u64,
+) -> u64 requires rec_off <= vm.len() && vm.len() - rec_off >= 12u64 {
     let nf = elf_rel_read_u16_be(vm, rec_off + ELF_REL_PRX_OFF_NUM_FUNCS).to_u64()
     let nv = elf_rel_read_u16_be(vm, rec_off + ELF_REL_PRX_OFF_NUM_VARS).to_u64()
     let nt = elf_rel_read_u16_be(vm, rec_off + ELF_REL_PRX_OFF_NUM_TLSVARS).to_u64()
     nf + nv + nt
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn elf_rel_validate_core(
+    elf_bytes: [u8],
+    mut out_hdr: [u64],
+) -> i32 requires elf_bytes.len() >= ELF_REL_EHDR_SIZE
+    requires out_hdr.len() >= ELF_REL_HDR_WORDS {
+    if elf_rel_read_u32_be(elf_bytes, 0u64) != 0x7F454C46u32 {
+        return 0i32
+    }
+    if elf_rel_read_u16_be(elf_bytes, 4u64) != 0x0202u16 {
+        return 0i32
+    }
+    let e_machine = elf_rel_read_u16_be(elf_bytes, ELF_REL_OFF_E_MACHINE)
+    if e_machine != 21u16 {
+        return 0i32
+    }
+
+    let e_type = elf_rel_read_u16_be(elf_bytes, ELF_REL_OFF_E_TYPE)
+    let e_entry = elf_rel_read_u64_be(elf_bytes, ELF_REL_OFF_E_ENTRY)
+    let e_phoff = elf_rel_read_u64_be(elf_bytes, ELF_REL_OFF_E_PHOFF)
+    let e_shoff = elf_rel_read_u64_be(elf_bytes, ELF_REL_OFF_E_SHOFF)
+    let e_phentsize = elf_rel_read_u16_be(elf_bytes, ELF_REL_OFF_E_PHENTSIZE)
+    let e_phnum = elf_rel_read_u16_be(elf_bytes, ELF_REL_OFF_E_PHNUM)
+
+    out_hdr[0u64] = e_entry
+    out_hdr[1u64] = e_phoff
+    out_hdr[2u64] = e_shoff
+    out_hdr[3u64] = e_phnum.to_u64()
+    out_hdr[4u64] = e_phentsize.to_u64()
+    out_hdr[5u64] = e_type.to_u64()
+    1i32
 }
 
 // ----------------------------------------------------------------------------
@@ -121,34 +170,7 @@ pub fn native_ppu_elf64_validate_be(elf_bytes: [u8], len: u32, mut out_hdr: [u64
     if n < ELF_REL_EHDR_SIZE || n > elf_bytes.len() || out_hdr.len() < ELF_REL_HDR_WORDS {
         return 0i32
     }
-    if elf_bytes[0u64] != 0x7Fu8
-        || elf_bytes[1u64] != 0x45u8
-        || elf_bytes[2u64] != 0x4Cu8
-        || elf_bytes[3u64] != 0x46u8
-        || elf_bytes[4u64] != 2u8
-        || elf_bytes[5u64] != 2u8
-    {
-        return 0i32
-    }
-    let e_machine = elf_rel_read_u16_be(elf_bytes, ELF_REL_OFF_E_MACHINE)
-    if e_machine != 21u16 {
-        return 0i32
-    }
-
-    let e_type = elf_rel_read_u16_be(elf_bytes, ELF_REL_OFF_E_TYPE)
-    let e_entry = elf_rel_read_u64_be(elf_bytes, ELF_REL_OFF_E_ENTRY)
-    let e_phoff = elf_rel_read_u64_be(elf_bytes, ELF_REL_OFF_E_PHOFF)
-    let e_shoff = elf_rel_read_u64_be(elf_bytes, ELF_REL_OFF_E_SHOFF)
-    let e_phentsize = elf_rel_read_u16_be(elf_bytes, ELF_REL_OFF_E_PHENTSIZE)
-    let e_phnum = elf_rel_read_u16_be(elf_bytes, ELF_REL_OFF_E_PHNUM)
-
-    out_hdr[0u64] = e_entry
-    out_hdr[1u64] = e_phoff
-    out_hdr[2u64] = e_shoff
-    out_hdr[3u64] = e_phnum.to_u64()
-    out_hdr[4u64] = e_phentsize.to_u64()
-    out_hdr[5u64] = e_type.to_u64()
-    1i32
+    elf_rel_validate_core(elf_bytes, mut out_hdr)
 }
 
 // ----------------------------------------------------------------------------
@@ -276,6 +298,29 @@ pub fn native_ppu_opd_resolve_be(vm: [u8], opd_ea: u32, mut out_pair: [u32]) -> 
     1i32
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn elf_rel_emit_nids_core(
+    vm: [u8],
+    nid_start: u64,
+    total: u64,
+    mut out_nids: [u32],
+    written_start: u64,
+    cap: u64,
+) -> u64
+    requires nid_start <= vm.len() && vm.len() - nid_start >= total * 4u64
+    requires out_nids.len() >= cap {
+    let src_end = nid_start + total * 4u64
+    let src_off = nid_start
+    let written = written_start
+    while src_off + 4u64 <= src_end && written < cap {
+        out_nids[written] = std.bytes.load_u32_be(vm, src_off)
+        src_off += 4u64
+        written += 1u64
+    }
+    written
+}
+
 // ----------------------------------------------------------------------------
 // Scan a PS3 PRX import/stub record table and extract its NID tables.
 //
@@ -358,12 +403,7 @@ pub fn native_ppu_scan_prx_stubs(
         let total = elf_rel_prx_total_nids(vm, off)
         if total > 0u64 {
             let nid_start = elf_rel_read_u32_be(vm, off + ELF_REL_PRX_OFF_NID_TABLE).to_u64()
-            let j: u64 = 0u64
-            while j < total && written < cap {
-                out_nids[written] = elf_rel_read_u32_be(vm, nid_start + j * 4u64)
-                written = written + 1u64
-                j = j + 1u64
-            }
+            written = elf_rel_emit_nids_core(vm, nid_start, total, mut out_nids, written, cap)
         }
         off = off + size
     }

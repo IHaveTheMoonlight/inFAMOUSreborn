@@ -22,27 +22,19 @@ namespace ps3_vm
 //   5 = STACK      0xD0000000..0xDFFFFFFF
 //   6 = SPU_LS     0xE0000000..0xEFFFFFFF
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vm_classify_region(ea: u32) -> u32 {
-    if ea >= 0x00010000u32 && ea <= 0x1FFFFFFFu32 {
-        return 1u32
+    let hi = ea >> 28u32
+    if hi <= 1u32 {
+        return if ea >= 0x00010000u32 { 1u32 } else { 0u32 }
     }
-    if ea >= 0x20000000u32 && ea <= 0x2FFFFFFFu32 {
-        return 2u32
+    if hi <= 3u32 {
+        return hi
     }
-    if ea >= 0x30000000u32 && ea <= 0x3FFFFFFFu32 {
-        return 3u32
-    }
-    if ea >= 0xC0000000u32 && ea <= 0xCFFFFFFFu32 {
-        return 4u32
-    }
-    if ea >= 0xD0000000u32 && ea <= 0xDFFFFFFFu32 {
-        return 5u32
-    }
-    if ea >= 0xE0000000u32 && ea <= 0xEFFFFFFFu32 {
-        return 6u32
+    if hi >= 0xCu32 && hi <= 0xEu32 {
+        return hi - 8u32
     }
     0u32
 }
@@ -50,39 +42,67 @@ pub fn native_vm_classify_region(ea: u32) -> u32 {
 // Set or clear a contiguous range of page bits in a 64-bit-word bitmap.
 // Bit 1 means allocated/used, bit 0 means free.  Callers guarantee `page_count`
 // is non-zero and the range lies within the bitmap capacity.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vm_pt_apply_range(
     mut bitmap: [u64],
     start_page: u64,
     page_count: u64,
     mark_used: bool,
-) {
+) requires page_count > 0u64
+    requires ((start_page + page_count - 1u64) >> 6u64) < bitmap.len() {
     let end_page = start_page + page_count
     let first_word = start_page >> 6u64
     let last_word = (end_page - 1u64) >> 6u64
-    let w = first_word
-    while w <= last_word {
-        let word_base = w << 6u64
-        let lo = if start_page > word_base { start_page - word_base } else { 0u64 }
-        let hi = if end_page < word_base + 64u64 { end_page - word_base } else { 64u64 }
-        let lo_mask = if lo == 0u64 {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            0xFFFFFFFFFFFFFFFFu64 << lo
-        }
+    if first_word == last_word {
+        let word_base = first_word << 6u64
+        let lo = start_page - word_base
+        let hi = end_page - word_base
+        let lo_mask = 0xFFFFFFFFFFFFFFFFu64 << lo
         let hi_mask = if hi >= 64u64 {
             0xFFFFFFFFFFFFFFFFu64
         } else {
             (1u64 << hi) - 1u64
         }
         let mask = lo_mask & hi_mask
-        if mark_used {
-            bitmap[w] = bitmap[w] | mask
-        } else {
-            bitmap[w] = bitmap[w] & (mask ^ 0xFFFFFFFFFFFFFFFFu64)
+        let old = bitmap[first_word]
+        bitmap[first_word] = if mark_used { old | mask } else { old & (mask ^ 0xFFFFFFFFFFFFFFFFu64) }
+        return
+    }
+    // First (possibly partial) word.
+    let first_lo = start_page & 63u64
+    let first_mask = 0xFFFFFFFFFFFFFFFFu64 << first_lo
+    let first_old = bitmap[first_word]
+    bitmap[first_word] = if mark_used {
+        first_old | first_mask
+    } else {
+        first_old & (first_mask ^ 0xFFFFFFFFFFFFFFFFu64)
+    }
+    // Interior words are covered completely.
+    let w = first_word + 1u64
+    if mark_used {
+        while w < last_word {
+            bitmap[w] = 0xFFFFFFFFFFFFFFFFu64
+            w += 1u64
         }
-        w += 1u64
+    } else {
+        while w < last_word {
+            bitmap[w] = 0u64
+            w += 1u64
+        }
+    }
+    // Last (possibly partial) word.
+    let last_hi = end_page - (last_word << 6u64)
+    let last_mask = if last_hi >= 64u64 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        (1u64 << last_hi) - 1u64
+    }
+    let last_old = bitmap[last_word]
+    bitmap[last_word] = if mark_used {
+        last_old | last_mask
+    } else {
+        last_old & (last_mask ^ 0xFFFFFFFFFFFFFFFFu64)
     }
 }
 
@@ -99,28 +119,17 @@ priv fn vm_pt_apply_range(
 // inputs (empty output slice, zero total/request, or bitmap too small).
 // Bits beyond `total_pages` in the final word are ignored and never modified.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
-@budget(max_heap_allocs: 0)
-pub fn native_vm_bitmap_alloc_pages(
+priv fn vm_pt_alloc_core(
     mut bitmap: [u64],
-    total_pages: u32,
-    req_pages: u32,
+    total: u64,
+    need_words: u64,
+    req: u64,
     mut out_first: [u32],
-) -> i32 {
-    if out_first.len() < 1u64 || total_pages == 0u32 || req_pages == 0u32 {
-        return -1i32
-    }
-    let total = total_pages.to_u64()
-    let need_words = (total + 63u64) >> 6u64
-    if bitmap.len() < need_words {
-        return -1i32
-    }
-    let req = req_pages.to_u64()
-    if req > total {
-        return 0i32
-    }
-
+) -> i32
+    requires bitmap.len() >= need_words
+    requires out_first.len() >= 1u64 {
     let run_start: u64 = 0u64
     let run_len: u64 = 0u64
     let w: u64 = 0u64
@@ -176,6 +185,31 @@ pub fn native_vm_bitmap_alloc_pages(
     0i32
 }
 
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_bitmap_alloc_pages(
+    mut bitmap: [u64],
+    total_pages: u32,
+    req_pages: u32,
+    mut out_first: [u32],
+) -> i32 {
+    if out_first.len() < 1u64 || total_pages == 0u32 || req_pages == 0u32 {
+        return -1i32
+    }
+    let total = total_pages.to_u64()
+    let need_words = (total + 63u64) >> 6u64
+    if bitmap.len() < need_words {
+        return -1i32
+    }
+    let req = req_pages.to_u64()
+    if req > total {
+        return 0i32
+    }
+
+    vm_pt_alloc_core(mut bitmap, total, need_words, req, mut out_first)
+}
+
 // ----------------------------------------------------------------------------
 // 3. Contiguous page-range free over a 64-bit-word bitmap
 //
@@ -224,6 +258,43 @@ pub fn native_vm_bitmap_free_pages(
 // or the range touches a page index past `prot_bytes.len()`.  A zero-byte range
 // spans no pages and returns 1.  `req_mask == 0` always succeeds when in range.
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn vm_pt_prot_core(
+    prot_bytes: [u8],
+    first_page: u64,
+    end_page: u64,
+    req_mask: u8,
+) -> i32 requires first_page <= end_page
+    requires end_page <= prot_bytes.len() {
+    let mask_v = std.simd.u8x32.splat(req_mask)
+    let page = first_page
+    while page < end_page && end_page - page >= 64u64 {
+        let v0 = std.simd.u8x32.load(prot_bytes, page)
+        let v1 = std.simd.u8x32.load(prot_bytes, page + 32u64)
+        let ok0 = (v0 & mask_v) == mask_v
+        let ok1 = (v1 & mask_v) == mask_v
+        if !std.simd.boolx32.all(ok0 & ok1) {
+            return 0i32
+        }
+        page += 64u64
+    }
+    while page < end_page && end_page - page >= 32u64 {
+        let v = std.simd.u8x32.load(prot_bytes, page)
+        if !std.simd.boolx32.all((v & mask_v) == mask_v) {
+            return 0i32
+        }
+        page += 32u64
+    }
+    while page < end_page {
+        if (prot_bytes[page] & req_mask) != req_mask {
+            return 0i32
+        }
+        page += 1u64
+    }
+    1i32
+}
+
 @inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -251,12 +322,8 @@ pub fn native_vm_page_prot_check_range(
     if last_page >= prot_bytes.len() {
         return -1i32
     }
-    let page = first_page
-    while page <= last_page {
-        if (prot_bytes[page] & req_mask) != req_mask {
-            return 0i32
-        }
-        page += 1u64
+    if req_mask == 0u8 {
+        return 1i32
     }
-    1i32
+    vm_pt_prot_core(prot_bytes, first_page, last_page + 1u64, req_mask)
 }

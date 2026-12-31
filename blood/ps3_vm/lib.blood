@@ -81,14 +81,15 @@ pub fn GuestVm.new() -> GuestVm {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn align_up(val: u32, align: u32) -> u32 {
     if align <= 1u32 { return val }
     (val + align - 1u32) & ((align - 1u32) ^ 0xFFFFFFFFu32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn invalidate_reservation_at(mut vm: GuestVm, addr: u32) {
     if vm.reservation_valid && (((addr ^ vm.reservation_addr) & 0xFFFFFF80u32) == 0u32) {
@@ -112,11 +113,13 @@ pub fn GuestVm.ensure_chunk(mut vm: GuestVm, chunk_idx: u64) -> u64 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.is_mapped(vm: GuestVm, addr: u32) -> bool {
     let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
     vm.page_dir[ci] >= 0i32
 }
 
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.committed_bytes(vm: GuestVm) -> u64 {
     vm.chunks.len() * VM_CHUNK_SIZE
 }
@@ -188,6 +191,7 @@ pub fn GuestVm.alloc_rsx(mut vm: GuestVm, size: u32, align: u32) -> u32 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u8(vm: GuestVm, addr: u32) -> u8 {
     let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
     let slot = vm.page_dir[ci]
@@ -209,6 +213,7 @@ pub fn GuestVm.write_u8(mut vm: GuestVm, addr: u32, val: u8) {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u16(vm: GuestVm, addr: u32) -> u16 {
     let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
     let off = (addr & VM_CHUNK_MASK).to_u64()
@@ -230,7 +235,7 @@ pub fn GuestVm.write_u16(mut vm: GuestVm, addr: u32, val: u16) {
     if off <= VM_CHUNK_SIZE - 2u64 {
         let raw_slot = vm.page_dir[ci]
         let slot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci) }
-        std.bytes.store_u16_le(mut vm.chunks[slot].items, off, std.u16.swap_bytes(val))
+        std.bytes.store_u16_be(mut vm.chunks[slot].items, off, val)
         invalidate_reservation_at(mut vm, addr)
         return
     }
@@ -240,6 +245,7 @@ pub fn GuestVm.write_u16(mut vm: GuestVm, addr: u32, val: u16) {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u32(vm: GuestVm, addr: u32) -> u32 {
     let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
     let off = (addr & VM_CHUNK_MASK).to_u64()
@@ -263,7 +269,7 @@ pub fn GuestVm.write_u32(mut vm: GuestVm, addr: u32, val: u32) {
     if off <= VM_CHUNK_SIZE - 4u64 {
         let raw_slot = vm.page_dir[ci]
         let slot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci) }
-        std.bytes.store_u32_le(mut vm.chunks[slot].items, off, std.u32.swap_bytes(val))
+        std.bytes.store_u32_be(mut vm.chunks[slot].items, off, val)
         invalidate_reservation_at(mut vm, addr)
         return
     }
@@ -275,14 +281,14 @@ pub fn GuestVm.write_u32(mut vm: GuestVm, addr: u32, val: u32) {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u64(vm: GuestVm, addr: u32) -> u64 {
     let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
     let off = (addr & VM_CHUNK_MASK).to_u64()
     if off <= VM_CHUNK_SIZE - 8u64 {
         let slot = vm.page_dir[ci]
         if slot < 0i32 { return 0u64 }
-        let chunk = vm.chunks[slot.to_u64()].view_of()
-        return std.u64.swap_bytes(std.bytes.load_u64_le(chunk, off))
+        return std.bytes.load_u64_be(vm.chunks[slot.to_u64()].view_of(), off)
     }
     (vm.read_u32(addr).to_u64() << 32u64) | vm.read_u32(addr + 4u32).to_u64()
 }
@@ -295,7 +301,7 @@ pub fn GuestVm.write_u64(mut vm: GuestVm, addr: u32, val: u64) {
     if off <= VM_CHUNK_SIZE - 8u64 {
         let raw_slot = vm.page_dir[ci]
         let slot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci) }
-        std.bytes.store_u64_le(mut vm.chunks[slot].items, off, std.u64.swap_bytes(val))
+        std.bytes.store_u64_be(mut vm.chunks[slot].items, off, val)
         invalidate_reservation_at(mut vm, addr)
         return
     }
@@ -304,6 +310,7 @@ pub fn GuestVm.write_u64(mut vm: GuestVm, addr: u32, val: u64) {
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.read_f32(vm: GuestVm, addr: u32) -> f32 {
     std.f32.from_bits(vm.read_u32(addr))
 }
@@ -314,6 +321,7 @@ pub fn GuestVm.write_f32(mut vm: GuestVm, addr: u32, val: f32) {
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.read_f64(vm: GuestVm, addr: u32) -> f64 {
     std.f64.from_bits(vm.read_u64(addr))
 }
@@ -350,13 +358,14 @@ priv fn write_u128_alloc(mut vm: GuestVm, ci: u64, off: u64, addr: u32, val: ps3
     let dst = vm.chunks[slot].items.slice_mut(off, off + 16u64)
     let hi = (val.w0.to_u64() << 32u64) | val.w1.to_u64()
     let lo = (val.w2.to_u64() << 32u64) | val.w3.to_u64()
-    std.bytes.store_u64_le_slice(mut dst, 0u64, std.u64.swap_bytes(hi))
-    std.bytes.store_u64_le_slice(mut dst, 8u64, std.u64.swap_bytes(lo))
+    std.bytes.store_u64_be_slice(mut dst, 0u64, hi)
+    std.bytes.store_u64_be_slice(mut dst, 8u64, lo)
     invalidate_reservation_at(mut vm, addr)
 }
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u128(vm: GuestVm, addr: u32) -> ps3_core.U128 {
     let off = (addr & VM_CHUNK_MASK).to_u64()
     if off <= VM_CHUNK_SIZE - 16u64 {
@@ -364,8 +373,8 @@ pub fn GuestVm.read_u128(vm: GuestVm, addr: u32) -> ps3_core.U128 {
         let slot = vm.page_dir[ci]
         if slot < 0i32 { return ps3_core.U128.zero() }
         let chunk = vm.chunks[slot.to_u64()].view_of()[off..off + 16u64]
-        let hi = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, 0u64))
-        let lo = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, 8u64))
+        let hi = std.bytes.load_u64_be(chunk, 0u64)
+        let lo = std.bytes.load_u64_be(chunk, 8u64)
         return ps3_core.U128 {
             w0: (hi >> 32u64).to_u32(),
             w1: hi.to_u32(),
@@ -391,15 +400,15 @@ pub fn GuestVm.write_u128(mut vm: GuestVm, addr: u32, val: ps3_core.U128) {
         let dst = vm.chunks[raw_slot.to_u64()].items.slice_mut(off, off + 16u64)
         let hi = (val.w0.to_u64() << 32u64) | val.w1.to_u64()
         let lo = (val.w2.to_u64() << 32u64) | val.w3.to_u64()
-        std.bytes.store_u64_le_slice(mut dst, 0u64, std.u64.swap_bytes(hi))
-        std.bytes.store_u64_le_slice(mut dst, 8u64, std.u64.swap_bytes(lo))
+        std.bytes.store_u64_be_slice(mut dst, 0u64, hi)
+        std.bytes.store_u64_be_slice(mut dst, 8u64, lo)
         invalidate_reservation_at(mut vm, addr)
         return
     }
     write_u128_cross(mut vm, addr, val)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn invalidate_reservation_range(mut vm: GuestVm, addr: u32, len: u64) {
     if !vm.reservation_valid || len == 0u64 { return }
@@ -418,7 +427,7 @@ priv fn invalidate_reservation_range(mut vm: GuestVm, addr: u32, len: u64) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn copy_bytes_simd(
     mut dst: [u8],
@@ -426,20 +435,33 @@ priv fn copy_bytes_simd(
     src: [u8],
     src_off: u64,
     n: u64,
-) {
+) requires dst_off <= dst.len() && dst.len() - dst_off >= n
+    requires src_off <= src.len() && src.len() - src_off >= n {
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load(src, src_off + i)
+        let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+        let v2 = std.simd.u8x32.load(src, src_off + i + 64u64)
+        let v3 = std.simd.u8x32.load(src, src_off + i + 96u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + i)
+        std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
+        std.simd.u8x32.store(v2, mut dst, dst_off + i + 64u64)
+        std.simd.u8x32.store(v3, mut dst, dst_off + i + 96u64)
+        i += 128u64
+    }
     while i + 64u64 <= n {
-        let v0 = std.simd.u8x16.load(src, src_off + i)
-        let v1 = std.simd.u8x16.load(src, src_off + i + 16u64)
-        let v2 = std.simd.u8x16.load(src, src_off + i + 32u64)
-        let v3 = std.simd.u8x16.load(src, src_off + i + 48u64)
-        std.simd.u8x16.store(v0, mut dst, dst_off + i)
-        std.simd.u8x16.store(v1, mut dst, dst_off + i + 16u64)
-        std.simd.u8x16.store(v2, mut dst, dst_off + i + 32u64)
-        std.simd.u8x16.store(v3, mut dst, dst_off + i + 48u64)
+        let v0 = std.simd.u8x32.load(src, src_off + i)
+        let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + i)
+        std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
         i += 64u64
     }
-    while i + 16u64 <= n {
+    if i + 32u64 <= n {
+        let v = std.simd.u8x32.load(src, src_off + i)
+        std.simd.u8x32.store(v, mut dst, dst_off + i)
+        i += 32u64
+    }
+    if i + 16u64 <= n {
         let v = std.simd.u8x16.load(src, src_off + i)
         std.simd.u8x16.store(v, mut dst, dst_off + i)
         i += 16u64
@@ -450,7 +472,7 @@ priv fn copy_bytes_simd(
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn fill_chunk_byte(
     mut vm: GuestVm,
@@ -460,35 +482,26 @@ priv fn fill_chunk_byte(
     n: u64,
 ) {
     let chunk = vm.chunks[slot].items.slice_mut(off, off + n)
+    let m = chunk.len()
+    let fill32 = std.simd.u8x32.splat(val)
     let i: u64 = 0u64
-    if val == 0u8 {
-        let zv = std.simd.u8x16.splat(0u8)
-        while i + 64u64 <= n {
-            std.simd.u8x16.store(zv, mut chunk, i)
-            std.simd.u8x16.store(zv, mut chunk, i + 16u64)
-            std.simd.u8x16.store(zv, mut chunk, i + 32u64)
-            std.simd.u8x16.store(zv, mut chunk, i + 48u64)
-            i += 64u64
-        }
-        while i + 16u64 <= n {
-            std.simd.u8x16.store(zv, mut chunk, i)
-            i += 16u64
-        }
-    } else {
-        let fv = std.simd.u8x16.splat(val)
-        while i + 64u64 <= n {
-            std.simd.u8x16.store(fv, mut chunk, i)
-            std.simd.u8x16.store(fv, mut chunk, i + 16u64)
-            std.simd.u8x16.store(fv, mut chunk, i + 32u64)
-            std.simd.u8x16.store(fv, mut chunk, i + 48u64)
-            i += 64u64
-        }
-        while i + 16u64 <= n {
-            std.simd.u8x16.store(fv, mut chunk, i)
-            i += 16u64
-        }
+    while i + 128u64 <= m {
+        std.simd.u8x32.store(fill32, mut chunk, i)
+        std.simd.u8x32.store(fill32, mut chunk, i + 32u64)
+        std.simd.u8x32.store(fill32, mut chunk, i + 64u64)
+        std.simd.u8x32.store(fill32, mut chunk, i + 96u64)
+        i += 128u64
     }
-    while i < n {
+    while i + 32u64 <= m {
+        std.simd.u8x32.store(fill32, mut chunk, i)
+        i += 32u64
+    }
+    if i + 16u64 <= m {
+        let fill16 = std.simd.u8x16.splat(val)
+        std.simd.u8x16.store(fill16, mut chunk, i)
+        i += 16u64
+    }
+    while i < m {
         chunk[i] = val
         i += 1u64
     }
@@ -505,22 +518,33 @@ priv fn copy_chunks_simd(
     n: u64,
 ) {
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i)
+        let v1 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i + 32u64)
+        let v2 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i + 64u64)
+        let v3 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i + 96u64)
+        let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 128u64)
+        std.simd.u8x32.store(v0, mut dst, 0u64)
+        std.simd.u8x32.store(v1, mut dst, 32u64)
+        std.simd.u8x32.store(v2, mut dst, 64u64)
+        std.simd.u8x32.store(v3, mut dst, 96u64)
+        i += 128u64
+    }
     while i + 64u64 <= n {
-        let v0 = std.simd.u8x16.load(vm.chunks[sslot].view_of(), soff + i)
-        let v1 = std.simd.u8x16.load(vm.chunks[sslot].view_of(), soff + i + 16u64)
-        let v2 = std.simd.u8x16.load(vm.chunks[sslot].view_of(), soff + i + 32u64)
-        let v3 = std.simd.u8x16.load(vm.chunks[sslot].view_of(), soff + i + 48u64)
-        let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 16u64)
-        std.simd.u8x16.store(v0, mut dst, 0u64)
-        let dst1 = vm.chunks[dslot].items.slice_mut(doff + i + 16u64, doff + i + 32u64)
-        std.simd.u8x16.store(v1, mut dst1, 0u64)
-        let dst2 = vm.chunks[dslot].items.slice_mut(doff + i + 32u64, doff + i + 48u64)
-        std.simd.u8x16.store(v2, mut dst2, 0u64)
-        let dst3 = vm.chunks[dslot].items.slice_mut(doff + i + 48u64, doff + i + 64u64)
-        std.simd.u8x16.store(v3, mut dst3, 0u64)
+        let v0 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i)
+        let v1 = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i + 32u64)
+        let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 64u64)
+        std.simd.u8x32.store(v0, mut dst, 0u64)
+        std.simd.u8x32.store(v1, mut dst, 32u64)
         i += 64u64
     }
-    while i + 16u64 <= n {
+    if i + 32u64 <= n {
+        let v = std.simd.u8x32.load(vm.chunks[sslot].view_of(), soff + i)
+        let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 32u64)
+        std.simd.u8x32.store(v, mut dst, 0u64)
+        i += 32u64
+    }
+    if i + 16u64 <= n {
         let v = std.simd.u8x16.load(vm.chunks[sslot].view_of(), soff + i)
         let dst = vm.chunks[dslot].items.slice_mut(doff + i, doff + i + 16u64)
         std.simd.u8x16.store(v, mut dst, 0u64)
@@ -607,7 +631,7 @@ pub fn GuestVm.fill_u32_be(mut vm: GuestVm, addr: u32, val: u32, count: u64) {
     let rem = count
     let cur = addr
     let be_val = std.u32.swap_bytes(val)
-    let fill_v = std.simd.u32x4.splat(be_val)
+    let fill32 = std.simd.u32x8.splat(be_val)
     while rem > 0u64 {
         let ci = (cur >> VM_CHUNK_SHIFT).to_u64()
         let off = (cur & VM_CHUNK_MASK).to_u64()
@@ -623,19 +647,25 @@ pub fn GuestVm.fill_u32_be(mut vm: GuestVm, addr: u32, val: u32, count: u64) {
         let slot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci) }
         let nbytes = n * 4u64
         let chunk = vm.chunks[slot].items.slice_mut(off, off + nbytes)
+        let m = chunk.len()
         let i: u64 = 0u64
-        while i + 64u64 <= nbytes {
-            std.simd.u32x4.store(fill_v, mut chunk, i)
-            std.simd.u32x4.store(fill_v, mut chunk, i + 16u64)
-            std.simd.u32x4.store(fill_v, mut chunk, i + 32u64)
-            std.simd.u32x4.store(fill_v, mut chunk, i + 48u64)
-            i += 64u64
+        while i + 128u64 <= m {
+            std.simd.u32x8.store(fill32, mut chunk, i)
+            std.simd.u32x8.store(fill32, mut chunk, i + 32u64)
+            std.simd.u32x8.store(fill32, mut chunk, i + 64u64)
+            std.simd.u32x8.store(fill32, mut chunk, i + 96u64)
+            i += 128u64
         }
-        while i + 16u64 <= nbytes {
-            std.simd.u32x4.store(fill_v, mut chunk, i)
+        while i + 32u64 <= m {
+            std.simd.u32x8.store(fill32, mut chunk, i)
+            i += 32u64
+        }
+        if i + 16u64 <= m {
+            let fill16 = std.simd.u32x4.splat(be_val)
+            std.simd.u32x4.store(fill16, mut chunk, i)
             i += 16u64
         }
-        while i < nbytes {
+        while i < m {
             let j = i & 3u64
             chunk[i] = (be_val >> (j * 8u64).to_u32()).to_u8()
             i += 1u64
@@ -651,7 +681,6 @@ pub fn GuestVm.memset(mut vm: GuestVm, addr: u32, val: u8, len: u64) {
     if len == 0u64 { return }
     let rem = len
     let cur = addr
-    let fill_v = std.simd.u8x16.splat(val)
     while rem > 0u64 {
         let ci = (cur >> VM_CHUNK_SHIFT).to_u64()
         let off = (cur & VM_CHUNK_MASK).to_u64()
@@ -659,27 +688,97 @@ pub fn GuestVm.memset(mut vm: GuestVm, addr: u32, val: u8, len: u64) {
         let n = if rem < avail { rem } else { avail }
         let raw_slot = vm.page_dir[ci]
         let slot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci) }
-        let chunk = vm.chunks[slot].items.slice_mut(off, off + n)
-        let i: u64 = 0u64
-        while i + 64u64 <= n {
-            std.simd.u8x16.store(fill_v, mut chunk, i)
-            std.simd.u8x16.store(fill_v, mut chunk, i + 16u64)
-            std.simd.u8x16.store(fill_v, mut chunk, i + 32u64)
-            std.simd.u8x16.store(fill_v, mut chunk, i + 48u64)
-            i = i + 64u64
-        }
-        while i + 16u64 <= n {
-            std.simd.u8x16.store(fill_v, mut chunk, i)
-            i = i + 16u64
-        }
-        while i < n {
-            chunk[i] = val
-            i = i + 1u64
-        }
+        fill_chunk_byte(mut vm, slot, off, val, n)
         cur = cur + n.to_u32()
         rem = rem - n
     }
     invalidate_reservation_range(mut vm, addr, len)
+}
+
+@inline
+@overflow(wrap)
+priv fn guest_memcpy_overlap_forward(
+    mut vm: GuestVm,
+    dst: u32,
+    src: u32,
+    len: u64,
+) {
+    let rem = len
+    let done: u64 = 0u64
+    while rem > 0u64 {
+        let cur_dst = dst + done.to_u32()
+        let cur_src = src + done.to_u32()
+        let dci = (cur_dst >> VM_CHUNK_SHIFT).to_u64()
+        let doff = (cur_dst & VM_CHUNK_MASK).to_u64()
+        let sci = (cur_src >> VM_CHUNK_SHIFT).to_u64()
+        let soff = (cur_src & VM_CHUNK_MASK).to_u64()
+        let avail_d = VM_CHUNK_SIZE - doff
+        let avail_s = VM_CHUNK_SIZE - soff
+        let m1 = if rem < avail_d { rem } else { avail_d }
+        let n = if m1 < avail_s { m1 } else { avail_s }
+        let raw_slot = vm.page_dir[dci]
+        let dslot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(dci) }
+        // Re-read the source slot: if source and destination share an unmapped
+        // chunk, `ensure_chunk` just created a zeroed buffer for both.
+        let sslot = vm.page_dir[sci]
+        if sslot >= 0i32 {
+            if sslot.to_u64() == dslot {
+                let chunk_len = vm.chunks[dslot].items.len()
+                let buf = vm.chunks[dslot].items.slice_mut(0u64, chunk_len)
+                vm_copy_forward_core(mut buf, doff, soff, n)
+            } else {
+                copy_chunks_simd(mut vm, dslot, doff, sslot.to_u64(), soff, n)
+            }
+        } else {
+            fill_chunk_byte(mut vm, dslot, doff, 0u8, n)
+        }
+        done += n
+        rem -= n
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn guest_memcpy_overlap_backward(
+    mut vm: GuestVm,
+    dst: u32,
+    src: u32,
+    len: u64,
+) {
+    let rem = len
+    while rem > 0u64 {
+        let last = rem - 1u64
+        let dst_last = dst + last.to_u32()
+        let src_last = src + last.to_u32()
+        let dci = (dst_last >> VM_CHUNK_SHIFT).to_u64()
+        let doff_last = (dst_last & VM_CHUNK_MASK).to_u64()
+        let sci = (src_last >> VM_CHUNK_SHIFT).to_u64()
+        let soff_last = (src_last & VM_CHUNK_MASK).to_u64()
+        let avail_d = doff_last + 1u64
+        let avail_s = soff_last + 1u64
+        let m1 = if rem < avail_d { rem } else { avail_d }
+        let n = if m1 < avail_s { m1 } else { avail_s }
+        let base = rem - n
+        let cur_dst = dst + base.to_u32()
+        let cur_src = src + base.to_u32()
+        let doff = (cur_dst & VM_CHUNK_MASK).to_u64()
+        let soff = (cur_src & VM_CHUNK_MASK).to_u64()
+        let raw_slot = vm.page_dir[dci]
+        let dslot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(dci) }
+        let sslot = vm.page_dir[sci]
+        if sslot >= 0i32 {
+            if sslot.to_u64() == dslot {
+                let chunk_len = vm.chunks[dslot].items.len()
+                let buf = vm.chunks[dslot].items.slice_mut(0u64, chunk_len)
+                vm_copy_backward_core(mut buf, doff, soff, n)
+            } else {
+                copy_chunks_simd(mut vm, dslot, doff, sslot.to_u64(), soff, n)
+            }
+        } else {
+            fill_chunk_byte(mut vm, dslot, doff, 0u8, n)
+        }
+        rem = base
+    }
 }
 
 @overflow(wrap)
@@ -687,37 +786,15 @@ pub fn GuestVm.memcpy(mut vm: GuestVm, dst: u32, src: u32, len: u64) {
     if len == 0u64 { return }
     let dst64 = dst.to_u64()
     let src64 = src.to_u64()
-    // Overlap-safe (memmove) fallback: copy directionally through a small stack buffer.
+    // Overlap-safe (memmove) paths copy chunk pieces in overlap-safe order.
     if dst64 < src64 && src64 < dst64 + len {
-        let done: u64 = 0u64
-        while done < len {
-            let left = len - done
-            let n = if left < 64u64 { left } else { 64u64 }
-            let tmp: [u8; 64] = [0u8; 64]
-            for j in 0u64..n {
-                tmp[j] = vm.read_u8(src + (done + j).to_u32())
-            }
-            for j in 0u64..n {
-                vm.write_u8(dst + (done + j).to_u32(), tmp[j])
-            }
-            done += n
-        }
+        guest_memcpy_overlap_forward(mut vm, dst, src, len)
+        invalidate_reservation_range(mut vm, dst, len)
         return
     }
     if dst64 > src64 && dst64 < src64 + len {
-        let rem = len
-        while rem > 0u64 {
-            let n = if rem < 64u64 { rem } else { 64u64 }
-            let base = rem - n
-            let tmp: [u8; 64] = [0u8; 64]
-            for j in 0u64..n {
-                tmp[j] = vm.read_u8(src + (base + j).to_u32())
-            }
-            for j in 0u64..n {
-                vm.write_u8(dst + (base + j).to_u32(), tmp[j])
-            }
-            rem = base
-        }
+        guest_memcpy_overlap_backward(mut vm, dst, src, len)
+        invalidate_reservation_range(mut vm, dst, len)
         return
     }
     let rem = len
@@ -768,6 +845,7 @@ pub fn GuestVm.write_cstr(mut vm: GuestVm, addr: u32, s: str) {
 // Load-Linked / Store-Conditional reservation helpers (lwarx/stwcx, ldarx/stdcx, MFC GETLLAR/PUTLLC)
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.reserve_line(mut vm: GuestVm, addr: u32) -> u64 {
     vm.reservation_valid = true
     vm.reservation_addr = addr & 0xFFFFFF80u32
@@ -777,6 +855,7 @@ pub fn GuestVm.reserve_line(mut vm: GuestVm, addr: u32) -> u64 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn GuestVm.check_and_clear_reservation(mut vm: GuestVm, addr: u32, epoch: u64) -> bool {
     let ok = vm.reservation_valid && (vm.reservation_addr == (addr & 0xFFFFFF80u32)) && (vm.reservation_epoch == epoch)
     vm.reservation_valid = false

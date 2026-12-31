@@ -41,7 +41,8 @@ pub fn PpuDispatchTable.register(
     dt.names.insert(guest_addr, name.clone())
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuDispatchTable.lookup(
     dt: PpuDispatchTable,
     guest_addr: u32,
@@ -70,10 +71,12 @@ pub fn PpuDispatchTable.register_opd_fixup(mut dt: PpuDispatchTable, opd: u32, c
 // Resolve OPD descriptor {u32 code, u32 toc} with optional fixup fallback
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuDispatchTable.resolve_opd(dt: PpuDispatchTable, vm: ps3_vm.GuestVm, opd: u32) -> (u32, u32, bool) {
     if opd == 0u32 { return (0u32, 0u32, false) }
-    let code = vm.read_u32(opd)
-    let toc = vm.read_u32(opd + 4u32)
+    let pair = vm.read_u64(opd)
+    let code = (pair >> 32u64).to_u32()
+    let toc = pair.to_u32()
     if dt.funcs.contains(code) {
         return (code, toc, true)
     }
@@ -86,7 +89,7 @@ pub fn PpuDispatchTable.resolve_opd(dt: PpuDispatchTable, vm: ps3_vm.GuestVm, op
 }
 
 // Indirect call through CTR (dispatches lifted function if registered)
-@inline
+@inline(always)
 pub fn PpuDispatchTable.indirect_call(
     dt: PpuDispatchTable,
     mut ctx: ps3_cpu_state.PpuContext,
@@ -141,7 +144,7 @@ pub enum PpuInterpStatus {
     StepLimit
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn branch_cond_ok(mut ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> bool {
     let ctr_ok = if (bo & 0x04u32) != 0u32 {
@@ -159,7 +162,7 @@ priv fn branch_cond_ok(mut ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> b
     ctr_ok && cond_ok
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn branch_cond_ok_no_ctr(ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> bool {
     if (bo & 0x10u32) != 0u32 {
@@ -170,13 +173,13 @@ priv fn branch_cond_ok_no_ctr(ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ra_or_zero(ctx: ps3_cpu_state.PpuContext, ra: u64) -> u64 {
     if ra == 0u64 { 0u64 } else { ctx.gpr[ra] }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sign_ext_26(v: u32) -> i64 {
     if (v & 0x02000000u32) != 0u32 {
@@ -186,7 +189,7 @@ priv fn sign_ext_26(v: u32) -> i64 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sign_ext_16(v: u32) -> i64 {
     v.to_u16().to_i16().to_i64()

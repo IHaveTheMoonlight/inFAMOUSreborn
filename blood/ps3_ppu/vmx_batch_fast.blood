@@ -19,7 +19,7 @@ priv struct VmxBatchMat4 {
     r3: simd<f32, 4>
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vmx_batch_range_ok(vm: [u8], ea: u32, bytes: u64) -> bool {
     let start = ea.to_u64()
@@ -28,9 +28,12 @@ priv fn vmx_batch_range_ok(vm: [u8], ea: u32, bytes: u64) -> bool {
     bytes <= len - start
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn vmx_batch_load_f32x4_be(vm: [u8], off: u64) -> simd<f32, 4> {
+priv fn vmx_batch_load_f32x4_be(
+    vm: [u8],
+    off: u64,
+) -> simd<f32, 4> requires off <= vm.len() && vm.len() - off >= 16u64 {
     std.simd.f32x4.from_array([
         std.f32.from_bits(std.bytes.load_u32_be(vm, off)),
         std.f32.from_bits(std.bytes.load_u32_be(vm, off + 4u64)),
@@ -39,9 +42,13 @@ priv fn vmx_batch_load_f32x4_be(vm: [u8], off: u64) -> simd<f32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn vmx_batch_store_f32x4_be(mut vm: [u8], off: u64, v: simd<f32, 4>) {
+priv fn vmx_batch_store_f32x4_be(
+    mut vm: [u8],
+    off: u64,
+    v: simd<f32, 4>,
+) requires off <= vm.len() && vm.len() - off >= 16u64 {
     let a = std.simd.f32x4.to_array(v)
     std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(a[0]))
     std.bytes.store_u32_be_slice(mut vm, off + 4u64, std.f32.to_bits(a[1]))
@@ -49,9 +56,12 @@ priv fn vmx_batch_store_f32x4_be(mut vm: [u8], off: u64, v: simd<f32, 4>) {
     std.bytes.store_u32_be_slice(mut vm, off + 12u64, std.f32.to_bits(a[3]))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn vmx_batch_load_mat4_be(vm: [u8], off: u64) -> VmxBatchMat4 {
+priv fn vmx_batch_load_mat4_be(
+    vm: [u8],
+    off: u64,
+) -> VmxBatchMat4 requires off <= vm.len() && vm.len() - off >= 64u64 {
     VmxBatchMat4 {
         r0: vmx_batch_load_f32x4_be(vm, off),
         r1: vmx_batch_load_f32x4_be(vm, off + 16u64),
@@ -60,9 +70,13 @@ priv fn vmx_batch_load_mat4_be(vm: [u8], off: u64) -> VmxBatchMat4 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn vmx_batch_store_mat4_be(mut vm: [u8], off: u64, m: VmxBatchMat4) {
+priv fn vmx_batch_store_mat4_be(
+    mut vm: [u8],
+    off: u64,
+    m: VmxBatchMat4,
+) requires off <= vm.len() && vm.len() - off >= 64u64 {
     vmx_batch_store_f32x4_be(mut vm, off, m.r0)
     vmx_batch_store_f32x4_be(mut vm, off + 16u64, m.r1)
     vmx_batch_store_f32x4_be(mut vm, off + 32u64, m.r2)
@@ -71,23 +85,26 @@ priv fn vmx_batch_store_mat4_be(mut vm: [u8], off: u64, m: VmxBatchMat4) {
 
 // Row-vector multiply: row * mat = sum_k row[k] * mat.row_k.
 // Also computes a matrix product row and a vec4 transform through a mat4.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vmx_batch_mul_row(row: simd<f32, 4>, m: VmxBatchMat4) -> simd<f32, 4> {
-    let a = std.simd.f32x4.to_array(row)
+    let x = std.simd.f32x4.lane(row, 0u64)
+    let y = std.simd.f32x4.lane(row, 1u64)
+    let z = std.simd.f32x4.lane(row, 2u64)
+    let w = std.simd.f32x4.lane(row, 3u64)
     std.simd.f32x4.fma(
-        std.simd.f32x4.splat(a[3]), m.r3,
+        std.simd.f32x4.splat(w), m.r3,
         std.simd.f32x4.fma(
-            std.simd.f32x4.splat(a[2]), m.r2,
+            std.simd.f32x4.splat(z), m.r2,
             std.simd.f32x4.fma(
-                std.simd.f32x4.splat(a[1]), m.r1,
-                std.simd.f32x4.mul(std.simd.f32x4.splat(a[0]), m.r0),
+                std.simd.f32x4.splat(y), m.r1,
+                std.simd.f32x4.mul(std.simd.f32x4.splat(x), m.r0),
             ),
         ),
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vmx_batch_mat4_mul(a: VmxBatchMat4, b: VmxBatchMat4) -> VmxBatchMat4 {
     VmxBatchMat4 {
@@ -98,12 +115,100 @@ priv fn vmx_batch_mat4_mul(a: VmxBatchMat4, b: VmxBatchMat4) -> VmxBatchMat4 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn vmx_batch_mat4_mul_at(vm: [u8], a_off: u64, b_off: u64) -> VmxBatchMat4 {
+priv fn vmx_batch_mat4_mul_at(
+    vm: [u8],
+    a_off: u64,
+    b_off: u64,
+) -> VmxBatchMat4
+    requires a_off <= vm.len() && vm.len() - a_off >= 64u64
+    requires b_off <= vm.len() && vm.len() - b_off >= 64u64 {
     let a = vmx_batch_load_mat4_be(vm, a_off)
     let b = vmx_batch_load_mat4_be(vm, b_off)
     vmx_batch_mat4_mul(a, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmx_batch_mat4_batch_mul_core(
+    mut vm: [u8],
+    parent_off: u64,
+    locals_base: u64,
+    worlds_base: u64,
+    bytes: u64,
+    count: u32,
+) requires parent_off <= vm.len() && vm.len() - parent_off >= 64u64
+    requires locals_base <= vm.len() && vm.len() - locals_base >= bytes
+    requires worlds_base <= vm.len() && vm.len() - worlds_base >= bytes {
+    let parent = vmx_batch_load_mat4_be(vm, parent_off)
+    let i: u32 = 0u32
+    while i < count {
+        let off = i.to_u64() * 64u64
+        let local = vmx_batch_load_mat4_be(vm, locals_base + off)
+        let world = vmx_batch_mat4_mul(parent, local)
+        vmx_batch_store_mat4_be(mut vm, worlds_base + off, world)
+        i += 1u32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmx_batch_vec4_transform_core(
+    vm: [u8],
+    mat_off: u64,
+    in_base: u64,
+    mut out_vm: [u8],
+    out_base: u64,
+    bytes: u64,
+    count: u32,
+) requires mat_off <= vm.len() && vm.len() - mat_off >= 64u64
+    requires in_base <= vm.len() && vm.len() - in_base >= bytes
+    requires out_base <= out_vm.len() && out_vm.len() - out_base >= bytes {
+    let m = vmx_batch_load_mat4_be(vm, mat_off)
+    let i: u32 = 0u32
+    while i < count {
+        let off = i.to_u64() * 16u64
+        let v = vmx_batch_load_f32x4_be(vm, in_base + off)
+        let out = vmx_batch_mul_row(v, m)
+        vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
+        i += 1u32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmx_batch_quat_slerp_core(
+    vm: [u8],
+    qa_base: u64,
+    qb_base: u64,
+    t: f32,
+    mut out_vm: [u8],
+    out_base: u64,
+    bytes: u64,
+    count: u32,
+) requires qa_base <= vm.len() && vm.len() - qa_base >= bytes
+    requires qb_base <= vm.len() && vm.len() - qb_base >= bytes
+    requires out_base <= out_vm.len() && out_vm.len() - out_base >= bytes {
+    let wa = std.simd.f32x4.splat(1.0f32 - t)
+    let wb = std.simd.f32x4.splat(t)
+    let i: u32 = 0u32
+    while i < count {
+        let off = i.to_u64() * 16u64
+        let qa = vmx_batch_load_f32x4_be(vm, qa_base + off)
+        let qb_raw = vmx_batch_load_f32x4_be(vm, qb_base + off)
+        let dot = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(qa, qb_raw))
+        let qb = if dot < 0.0f32 { std.simd.f32x4.neg(qb_raw) } else { qb_raw }
+        let blended = std.simd.f32x4.fma(qb, wb, std.simd.f32x4.mul(qa, wa))
+        let len_sq = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(blended, blended))
+        let out = if len_sq > 0.0f32 {
+            std.simd.f32x4.div(blended, std.simd.f32x4.splat(std.f32.sqrt(len_sq)))
+        } else {
+            blended
+        }
+        vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
+        i += 1u32
+    }
 }
 
 // 4x4 big-endian matrix multiply: out = a * b.
@@ -147,17 +252,17 @@ pub fn native_ppu_mat4_batch_mul_be(
         || !vmx_batch_range_ok(vm, worlds_ea, bytes) {
         return -1i32
     }
-    let parent = vmx_batch_load_mat4_be(vm, parent_ea.to_u64())
+    let parent_off = parent_ea.to_u64()
     let locals_base = locals_ea.to_u64()
     let worlds_base = worlds_ea.to_u64()
-    let i: u32 = 0u32
-    while i < count {
-        let off = i.to_u64() * 64u64
-        let local = vmx_batch_load_mat4_be(vm, locals_base + off)
-        let world = vmx_batch_mat4_mul(parent, local)
-        vmx_batch_store_mat4_be(mut vm, worlds_base + off, world)
-        i += 1u32
-    }
+    vmx_batch_mat4_batch_mul_core(
+        mut vm,
+        parent_off,
+        locals_base,
+        worlds_base,
+        bytes,
+        count,
+    )
     count.to_i32()
 }
 
@@ -182,17 +287,18 @@ pub fn native_ppu_vec4_batch_transform_be(
         || !vmx_batch_range_ok(out_vm, out_ea, bytes) {
         return -1i32
     }
-    let m = vmx_batch_load_mat4_be(vm, mat_ea.to_u64())
+    let mat_off = mat_ea.to_u64()
     let in_base = in_ea.to_u64()
     let out_base = out_ea.to_u64()
-    let i: u32 = 0u32
-    while i < count {
-        let off = i.to_u64() * 16u64
-        let v = vmx_batch_load_f32x4_be(vm, in_base + off)
-        let out = vmx_batch_mul_row(v, m)
-        vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
-        i += 1u32
-    }
+    vmx_batch_vec4_transform_core(
+        vm,
+        mat_off,
+        in_base,
+        mut out_vm,
+        out_base,
+        bytes,
+        count,
+    )
     count.to_i32()
 }
 
@@ -216,27 +322,18 @@ pub fn native_ppu_quat_slerp_batch_be(
         || !vmx_batch_range_ok(out_vm, out_ea, bytes) {
         return -1i32
     }
-    let wa = std.simd.f32x4.splat(1.0f32 - t)
-    let wb = std.simd.f32x4.splat(t)
     let qa_base = qa_ea.to_u64()
     let qb_base = qb_ea.to_u64()
     let out_base = out_ea.to_u64()
-    let i: u32 = 0u32
-    while i < count {
-        let off = i.to_u64() * 16u64
-        let qa = vmx_batch_load_f32x4_be(vm, qa_base + off)
-        let qb_raw = vmx_batch_load_f32x4_be(vm, qb_base + off)
-        let dot = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(qa, qb_raw))
-        let qb = if dot < 0.0f32 { std.simd.f32x4.neg(qb_raw) } else { qb_raw }
-        let blended = std.simd.f32x4.fma(qb, wb, std.simd.f32x4.mul(qa, wa))
-        let len_sq = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(blended, blended))
-        let out = if len_sq > 0.0f32 {
-            std.simd.f32x4.div(blended, std.simd.f32x4.splat(std.f32.sqrt(len_sq)))
-        } else {
-            blended
-        }
-        vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
-        i += 1u32
-    }
+    vmx_batch_quat_slerp_core(
+        vm,
+        qa_base,
+        qb_base,
+        t,
+        mut out_vm,
+        out_base,
+        bytes,
+        count,
+    )
     count.to_i32()
 }

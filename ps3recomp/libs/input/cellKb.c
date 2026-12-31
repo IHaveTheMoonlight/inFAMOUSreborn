@@ -23,16 +23,14 @@
  * 0x0FEFF814 crashed the boot right after the loading phase). */
 static inline void kb_put_be16(u8* p, u16 v)
 {
-    p[0] = (u8)(v >> 8);
-    p[1] = (u8)v;
+    const u16 be = ps3_bswap16(v);
+    memcpy(p, &be, sizeof(be));
 }
 
 static inline void kb_put_be32(u8* p, u32 v)
 {
-    p[0] = (u8)(v >> 24);
-    p[1] = (u8)(v >> 16);
-    p[2] = (u8)(v >> 8);
-    p[3] = (u8)v;
+    const u32 be = ps3_bswap32(v);
+    memcpy(p, &be, sizeof(be));
 }
 
 /* One batched guest store for a prepared big-endian packet: one coherence
@@ -183,31 +181,37 @@ void cellKb_keyEvent(u32 port, u16 keycode, int pressed)
  * Keycode conversion: RAW (USB HID) to ASCII
  * -----------------------------------------------------------------------*/
 
-static u16 kb_raw_to_ascii(u16 raw, u32 mkey)
+/* 128-entry LUT per shift state: every unmapped byte maps to itself, matching
+ * the original per-range branch fallback.  raw >= 0x80 always falls back. */
+static const u8 s_kb_ascii_lut[2][128] = {
+    {
+        0, 1, 2, 3, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l',
+        'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+        '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '\n', 0x1B, '\b', '\t', ' ',
+        45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+        64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+        80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+        96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+        112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127
+    },
+    {
+        0, 1, 2, 3, 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L',
+        'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+        '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '\n', 0x1B, '\b', '\t', ' ',
+        45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+        64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+        80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+        96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+        112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127
+    }
+};
+
+static inline u16 kb_raw_to_ascii(u16 raw, u32 mkey)
 {
-    int shifted = (mkey & (CELL_KB_MKEY_L_SHIFT | CELL_KB_MKEY_R_SHIFT)) != 0;
-
-    /* Letters A-Z */
-    if (raw >= CELL_KEYC_A && raw <= CELL_KEYC_Z) {
-        u16 base = (u16)('a' + (raw - CELL_KEYC_A));
-        if (shifted) base = (u16)(base - 32);
-        return base;
+    if (raw < 128u) {
+        const u32 shifted = (mkey & (CELL_KB_MKEY_L_SHIFT | CELL_KB_MKEY_R_SHIFT)) != 0;
+        return (u16)s_kb_ascii_lut[shifted][raw];
     }
-    /* Numbers 1-9,0 */
-    if (raw >= CELL_KEYC_1 && raw <= CELL_KEYC_9) {
-        if (shifted) {
-            static const char shifted_nums[] = "!@#$%^&*(";
-            return (u16)shifted_nums[raw - CELL_KEYC_1];
-        }
-        return (u16)('1' + (raw - CELL_KEYC_1));
-    }
-    if (raw == CELL_KEYC_0) return shifted ? (u16)')' : (u16)'0';
-    if (raw == CELL_KEYC_ENTER) return (u16)'\n';
-    if (raw == CELL_KEYC_ESCAPE) return (u16)0x1B;
-    if (raw == CELL_KEYC_BS) return (u16)'\b';
-    if (raw == CELL_KEYC_TAB) return (u16)'\t';
-    if (raw == CELL_KEYC_SPACE) return (u16)' ';
-
     return raw; /* fallback */
 }
 
@@ -264,8 +268,8 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
     u8 out[12 + CELL_KB_MAX_KEYCODES * 2];
 
     if (!kb->connected) {
-        memset(out, 0, 12);
-        kb_vm_write_packed(ea, out, 12);
+        static const u8 k_zero12[12] = { 0 };
+        kb_vm_write_packed(ea, k_zero12, 12);
         return CELL_KB_ERROR_NO_DEVICE;
     }
 

@@ -17,16 +17,14 @@
 /* HLE struct args are GUEST EAs -- write through the vm accessors. */
 static inline void mouse_put_be16(u8* p, u16 v)
 {
-    p[0] = (u8)(v >> 8);
-    p[1] = (u8)v;
+    const u16 be = ps3_bswap16(v);
+    memcpy(p, &be, sizeof(be));
 }
 
 static inline void mouse_put_be32(u8* p, u32 v)
 {
-    p[0] = (u8)(v >> 24);
-    p[1] = (u8)(v >> 16);
-    p[2] = (u8)(v >> 8);
-    p[3] = (u8)v;
+    const u32 be = ps3_bswap32(v);
+    memcpy(p, &be, sizeof(be));
 }
 
 /* One batched guest store for a prepared big-endian block.  Watched ranges
@@ -54,6 +52,26 @@ static inline void mouse_vm_write_packed(u32 ea, const u8* buf, u32 n)
         for (u32 off = 0; off + 4u <= n; off += 4u)
             ppu_resv_break_store(ea + off);
     }
+}
+
+/* Fast 4-byte zero store for the disconnected/idle list poll paths. */
+static inline void mouse_write_zero4(u32 ea)
+{
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + 4u > g_ww_lo)) {
+        vm_write32(ea, 0);
+        return;
+    }
+    u8* const dst = vm_ptr8(ea);
+    uint32_t first_hit = 0;
+    const int reserved = PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, 4u, &first_hit));
+    if (reserved) spu_lockline_lock();
+    const u32 raw = 0;
+    memcpy(dst, &raw, 4u);
+    if (reserved) {
+        vm_block_notify_from(first_hit, ea, 4u);
+        spu_lockline_unlock();
+    }
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
 }
 
 /* ---------------------------------------------------------------------------
@@ -214,12 +232,36 @@ s32 cellMouseEnd(void)
  * u8, +2 x_axis s8, +3 y_axis s8, +4 wheel s8, +5 tilt s8, +6..7 pad. The
  * arg is a GUEST EA -- write via vm accessors (see cellMouseGetInfo below);
  * dereferencing it as a host pointer is an instant AV. */
-static void mouse_write_data(unsigned long long ea, u8 update, u8 buttons,
-                             s8 x, s8 y, s8 wheel)
+static inline void mouse_write_data(unsigned long long ea, u8 update, u8 buttons,
+                                    s8 x, s8 y, s8 wheel)
 {
-    /* Pack the 8 big-endian bytes (tilt and pad stay zero) into one store. */
-    u8 b[8] = { update, buttons, (u8)x, (u8)y, (u8)wheel, 0, 0, 0 };
-    mouse_vm_write_packed((u32)ea, b, 8);
+    /* Pack the 8 big-endian bytes in registers and write them straight to the
+     * guest buffer (no stack bounce); PPU_WWATCH keeps its two word stores. */
+    const u32 dst_ea = (u32)ea;
+    const u32 w0 = ((u32)update << 24) | ((u32)buttons << 16) |
+                   ((u32)(u8)x << 8) | (u32)(u8)y;
+    const u32 w1 = (u32)(u8)wheel << 24;
+    if (PPU_MEM_UNLIKELY(g_ww_hi && dst_ea < g_ww_hi && (u64)dst_ea + 8u > g_ww_lo)) {
+        vm_write32(dst_ea, w0);
+        vm_write32(dst_ea + 4u, w1);
+        return;
+    }
+    u8* const dst = vm_ptr8(dst_ea);
+    uint32_t first_hit = 0;
+    const int reserved = PPU_MEM_UNLIKELY(vm_block_first_reserved(dst_ea, 8u, &first_hit));
+    if (reserved) spu_lockline_lock();
+    const u32 raw0 = ps3_bswap32(w0);
+    const u32 raw1 = ps3_bswap32(w1);
+    memcpy(dst, &raw0, 4u);
+    memcpy(dst + 4u, &raw1, 4u);
+    if (reserved) {
+        vm_block_notify_from(first_hit, dst_ea, 8u);
+        spu_lockline_unlock();
+    }
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        ppu_resv_break_store(dst_ea);
+        ppu_resv_break_store(dst_ea + 4u);
+    }
 }
 
 s32 cellMouseGetData(u32 port_no, CellMouseData* data)
@@ -275,8 +317,7 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
     MousePortState* ms = &s_mouse_ports[port_no];
 
     if (!ms->connected) {
-        u8 z[4] = { 0, 0, 0, 0 };
-        mouse_vm_write_packed(ea, z, 4);
+        mouse_write_zero4(ea);
         return CELL_MOUSE_ERROR_NO_DEVICE;
     }
 
@@ -290,8 +331,7 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
     }
 
     if (ms->ring_count == 0) {
-        u8 z[4] = { 0, 0, 0, 0 };
-        mouse_vm_write_packed(ea, z, 4);
+        mouse_write_zero4(ea);
         ms->ring_write = 0;
         return CELL_OK;   /* idle poll: empty queue already written */
     }

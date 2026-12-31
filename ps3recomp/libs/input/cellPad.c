@@ -57,13 +57,21 @@ static volatile int s_kbm_enter_down = 0;       /* VK_RETURN currently held in f
 #if defined(_MSC_VER)
   #define PAD_ALIGN64  __declspec(align(64))
   #define PAD_NOINLINE __declspec(noinline)
+  #define PAD_FORCEINLINE __forceinline
   #define PAD_LIKELY(x)   (x)
   #define PAD_UNLIKELY(x) (x)
-#else
+#elif defined(__GNUC__) || defined(__clang__)
   #define PAD_ALIGN64  __attribute__((aligned(64)))
   #define PAD_NOINLINE __attribute__((noinline))
+  #define PAD_FORCEINLINE inline __attribute__((always_inline))
   #define PAD_LIKELY(x)   __builtin_expect(!!(x), 1)
   #define PAD_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+  #define PAD_ALIGN64
+  #define PAD_NOINLINE
+  #define PAD_FORCEINLINE inline
+  #define PAD_LIKELY(x)   (x)
+  #define PAD_UNLIKELY(x) (x)
 #endif
 
 #if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
@@ -648,8 +656,8 @@ static u8 pad_axis(float v)   /* v in -127..127 -> 0..255, 128 = centre */
 static LONGLONG s_kbm_cache_qpc = 0;
 static int      s_kbm_cache_valid = 0;
 static u32      s_kbm_key_gen = 0;
-static u32      s_kbm_key_vk_gen[256];
-static u8       s_kbm_key_vk_down[256];
+/* One packed entry per VK: (snapshot generation << 1) | key-down. */
+static u32      s_kbm_key_vk_cache[256];
 static POINT    s_kbm_cursor_pos;
 static int      s_kbm_cursor_ok = 0, s_kbm_cursor_valid = 0;
 static RECT     s_kbm_client_rect;
@@ -659,11 +667,14 @@ static int      s_kbm_client_ok = 0, s_kbm_client_valid = 0;
 static inline int pad_kbm_kd(int vk)
 {
     const unsigned idx = (unsigned)vk & 0xFFu;
-    if (s_kbm_key_vk_gen[idx] != s_kbm_key_gen) {
-        s_kbm_key_vk_gen[idx] = s_kbm_key_gen;
-        s_kbm_key_vk_down[idx] = (u8)((GetAsyncKeyState(vk) & 0x8000) != 0);
+    const u32 gen = s_kbm_key_gen;
+    const u32 entry = s_kbm_key_vk_cache[idx];
+    if ((entry >> 1) != gen) {
+        const u32 next = (gen << 1) | (u32)((GetAsyncKeyState(vk) & 0x8000) != 0);
+        s_kbm_key_vk_cache[idx] = next;
+        return (int)(next & 1u);
     }
-    return s_kbm_key_vk_down[idx];
+    return (int)(entry & 1u);
 }
 
 static int pad_kbm_cursor(POINT* p)
@@ -718,8 +729,9 @@ static void pad_poll_kbm(int merge)
     if (!s_kbm_cache_valid || qpc_now - s_kbm_cache_qpc >= s_pad_qpc_per_ms) {
         s_kbm_cache_qpc = qpc_now;
         s_kbm_cache_valid = 1;
-        if (PAD_UNLIKELY(++s_kbm_key_gen == 0)) {
-            memset(s_kbm_key_vk_gen, 0, sizeof s_kbm_key_vk_gen);
+        s_kbm_key_gen = (s_kbm_key_gen + 1u) & 0x7FFFFFFFu;
+        if (PAD_UNLIKELY(s_kbm_key_gen == 0)) {
+            memset(s_kbm_key_vk_cache, 0, sizeof s_kbm_key_vk_cache);
             s_kbm_key_gen = 1;
         }
         s_kbm_cursor_valid = 0;
@@ -1031,10 +1043,8 @@ static void pad_poll_xinput(void)
                 continue;
             }
         }
-        XINPUT_STATE state;
-        memset(&state, 0, sizeof(state));
-        DWORD result = XInputGetState((DWORD)i, &state);
-        if (result != ERROR_SUCCESS) {
+        XINPUT_STATE state;   /* XInputGetState fills the whole struct on success */
+        if (XInputGetState((DWORD)i, &state) != ERROR_SUCCESS) {
             s_host_state[i].connected = 0;
             if (backoff) {
                 if (!now_known) { now = pad_now_ms(); now_known = 1; }
@@ -1046,7 +1056,8 @@ static void pad_poll_xinput(void)
         }
         next_probe[i] = 0;   /* v221B: connected -> read every poll */
 
-        s_host_state[i].connected = 1;
+        PadHostState* const h = &s_host_state[i];
+        h->connected = 1;
         XINPUT_GAMEPAD* gp = &state.Gamepad;
 
         /* Map XInput buttons to PS3 CELL_PAD_CTRL_* (branchless 48B nibble LUT) */
@@ -1054,7 +1065,7 @@ static void pad_poll_xinput(void)
         if (gp->bLeftTrigger > PAD_TRIGGER_THRESHOLD)     btns |= CELL_PAD_CTRL_L2;
         if (gp->bRightTrigger > PAD_TRIGGER_THRESHOLD)    btns |= CELL_PAD_CTRL_R2;
 
-        s_host_state[i].buttons = btns;
+        h->buttons = btns;
         /* v193: controller activity -> controller prompts (sticks past ~37 %, so drift does not flip it) */
         { const int st = (gp->sThumbLX > 12000 || gp->sThumbLX < -12000 || gp->sThumbLY > 12000 || gp->sThumbLY < -12000 ||
                           gp->sThumbRX > 12000 || gp->sThumbRX < -12000 || gp->sThumbRY > 12000 || gp->sThumbRY < -12000);
@@ -1065,17 +1076,17 @@ static void pad_poll_xinput(void)
          * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
          * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
          * (via sagemono, PR #42) */
-        s_host_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
-        s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
+        h->analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
+        h->analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
+        h->analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
+        h->analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
 
         /* Triggers */
-        s_host_state[i].trigger_l2 = gp->bLeftTrigger;
-        s_host_state[i].trigger_r2 = gp->bRightTrigger;
+        h->trigger_l2 = gp->bLeftTrigger;
+        h->trigger_r2 = gp->bRightTrigger;
 
         /* Pressure-sensitive buttons: XInput has digital only, so 0 or 255 */
-        pad_fill_press_from_buttons(&s_host_state[i], btns);
+        pad_fill_press_from_buttons(h, btns);
     }
 }
 
@@ -1113,6 +1124,13 @@ static void pad_merge_sdl3(void)
     static int s_prev_ns = 0;
     PadSdlPad sp[PAD_MAX_HOST_PORTS];
     const int ns = pad_sdl3_get(sp, PAD_MAX_HOST_PORTS);
+    if (ns == 0) {
+        /* No SDL3 gamepads (common with XInput-only setups): clear slots and
+         * skip the port merge loops entirely. */
+        s_prev_ns = 0;
+        for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) s_sdl_slot[i] = -1;
+        return;
+    }
     if (ns > s_prev_ns) {
         /* Newly connected PlayStation/SDL3 controller: switch prompts to controller immediately
          * (cellPadInit runs an initial KBM poll before pad_thread_start launches SDL3). */
@@ -1993,7 +2011,7 @@ static inline void pad_vm_write_be32_struct(u32 ea, const u32* host_words, u32 n
 /* Zero an even byte count (<= 132) with fixed-size blocks so the compiler
  * emits vector/word stores instead of a slow inlined rep stos for guest-tail
  * zeroing. */
-static inline void pad_zero_tail(u8* d, u32 nbytes)
+static PAD_FORCEINLINE void pad_zero_tail(u8* d, u32 nbytes)
 {
     if (nbytes >= 64) { memset(d, 0, 64); d += 64; nbytes -= 64; }
     if (nbytes >= 64) { memset(d, 0, 64); d += 64; nbytes -= 64; }
@@ -2034,7 +2052,7 @@ static PAD_NOINLINE void pad_pack_pad_packet_slow(u8* dst, u32 be_len, const u16
     }
 }
 
-static inline void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* buttons, u32 active_codes)
+static PAD_FORCEINLINE void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* buttons, u32 active_codes)
 {
     if (PAD_LIKELY(active_codes == 8u)) {   /* default digital + analog packet */
         memcpy(dst, &be_len, 4u);
@@ -2045,7 +2063,7 @@ static inline void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* buttons, 
     pad_pack_pad_packet_slow(dst, be_len, buttons, active_codes);
 }
 
-static inline void pad_vm_write_pad_packet(u32 ea, s32 len, const u16* buttons, u32 active_codes)
+static PAD_FORCEINLINE void pad_vm_write_pad_packet(u32 ea, s32 len, const u16* buttons, u32 active_codes)
 {
     const size_t total = 4u + (size_t)CELL_PAD_MAX_CODES * 2u;
     const u32 be_len = ps3_bswap32((u32)len);
@@ -2364,34 +2382,12 @@ static PAD_NOINLINE void pad_intro_skip_apply(u16* d1p, u16* d2p, int intro_open
     }
 }
 
-s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
+static PAD_NOINLINE s32 pad_getdata_outlined(u32 port_no, u32 env_flags, u32 ea, int gate)
 {
-    { static int _once = 0;
-      if (PAD_UNLIKELY(!_once)) { _once = 1; pad_getdata_log_start(port_no); } }
-    if (PAD_UNLIKELY(!s_pad_initialized))
-        return CELL_PAD_ERROR_NOT_OPENED;
-
-    if (PAD_UNLIKELY(port_no >= s_max_connect || !data_guest))
-        return CELL_PAD_ERROR_INVALID_PARAMETER;
-
-    u32 env_flags = s_pad_env_flags;
-    if (PAD_UNLIKELY(!env_flags))
-        env_flags = pad_init_env_flags();
-
-    /* Sample the clock only every 1024 polls for the 10 s heartbeat log. */
-    if (PAD_UNLIKELY(((++s_pad_hb_n & 0x3FFu) == 0) || !s_pad_hb_t))
-        pad_getdata_heartbeat_slow(s_pad_hb_n);
-
     /* Build only the populated prefix in _d; tail bytes of be_buf are zeroed once. */
     CellPadData _d; CellPadData* data = &_d;
     u32 active_codes = 0;
     u16 latched_used = 0;
-
-    /* Poll fresh state */
-    pad_poll_backend();
-
-    if (PAD_UNLIKELY((env_flags & PAD_ENV_YDKJ_INJECT) != 0 && port_no < PAD_MAX_HOST_PORTS))
-        pad_ydkj_inject(port_no);
 
     if (port_no >= PAD_MAX_HOST_PORTS || (!s_host_state[port_no].connected && port_no != 0)) {
         data->len = 0;
@@ -2406,12 +2402,11 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
      * hardware: the title sees a neutral pad, and the press that answered the dialog (held, or
      * latched) never reaches it. */
     int pad_gate_block = 0;
-    { extern int uiov_pad_gate(void);
+    {
       static PadHostState s_neutral = {
           .connected = 1,
           .analog_lx = 128, .analog_ly = 128, .analog_rx = 128, .analog_ry = 128
       };
-      int gate = uiov_pad_gate();
       if (PAD_UNLIKELY(gate)) {
           if (PAD_LATCH_PEEK(port_no)) (void)PAD_LATCH_TAKE(port_no);
           if (gate == 1) { s_neutral.connected = hs->connected; hs = &s_neutral; pad_gate_block = 1; }
@@ -2556,7 +2551,6 @@ emit:
             (void)PAD_LATCH_CLEAR(port_no, latched_used);
     }
     {
-        const u32 ea = (u32)(uintptr_t)data_guest;
         const u32 packet_bytes = 4u + (u32)CELL_PAD_MAX_CODES * 2u;
         if (active_codes == 0) {
             /* Disconnected / invalid port: the whole packet is zeros. */
@@ -2578,6 +2572,94 @@ emit:
         }
     }
     return CELL_OK;
+}
+
+s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
+{
+    { static int _once = 0;
+      if (PAD_UNLIKELY(!_once)) { _once = 1; pad_getdata_log_start(port_no); } }
+    if (PAD_UNLIKELY(!s_pad_initialized))
+        return CELL_PAD_ERROR_NOT_OPENED;
+
+    if (PAD_UNLIKELY(port_no >= s_max_connect || !data_guest))
+        return CELL_PAD_ERROR_INVALID_PARAMETER;
+
+    u32 env_flags = s_pad_env_flags;
+    if (PAD_UNLIKELY(!env_flags))
+        env_flags = pad_init_env_flags();
+
+    /* Sample the clock only every 1024 polls for the 10 s heartbeat log. */
+    if (PAD_UNLIKELY(((++s_pad_hb_n & 0x3FFu) == 0) || !s_pad_hb_t))
+        pad_getdata_heartbeat_slow(s_pad_hb_n);
+
+    /* Poll fresh state */
+    pad_poll_backend();
+
+    if (PAD_UNLIKELY((env_flags & PAD_ENV_YDKJ_INJECT) != 0 && port_no < PAD_MAX_HOST_PORTS))
+        pad_ydkj_inject(port_no);
+
+    const u32 ea = (u32)(uintptr_t)data_guest;
+    if (PAD_UNLIKELY(port_no >= PAD_MAX_HOST_PORTS ||
+                     (!s_host_state[port_no].connected && port_no != 0)))
+        return pad_getdata_outlined(port_no, env_flags, ea, 0);
+
+    extern int uiov_pad_gate(void);
+    const int gate = uiov_pad_gate();
+    const u32 packet_bytes = 4u + (u32)CELL_PAD_MAX_CODES * 2u;
+    const int wwatch = PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
+                                        (u64)ea + packet_bytes > g_ww_lo);
+    const int port0 = (port_no == 0);
+    if (PAD_LIKELY(gate == 0 &&
+                   s_port_setting[port_no] == 0 &&
+                   (env_flags & ~(u32)(PAD_ENV_INITED | PAD_ENV_ALWAYS_CHANGE)) == 0 &&
+                   g_pad_filter == NULL &&
+                   !wwatch &&
+                   (!port0 || (g_fs_intro_fmv_open <= 0 && !s_pad_intro_was_open &&
+                               !s_pad_intro_req && s_pad_intro_suppress_until == 0ULL &&
+                               s_kbm_enter_down == 0 && !g_pf_stick_on && s_mc_btn == 0)))) {
+        /* Common gameplay packet: default setting, no script/diagnostic hook,
+         * no dialog gate and no active intro-FMV skip state. */
+        PadHostState* const hs = &s_host_state[port_no];
+        const u16 latched_used = PAD_LATCH_PEEK(port_no);
+        const u16 eff_btns = (u16)(hs->buttons | latched_used);
+        const u16 d1 = (u16)(eff_btns & 0xFF);
+        const u16 d2 = (u16)((eff_btns >> 8) & 0xFF);
+        if (PAD_UNLIKELY(eff_btns && !hs->buttons))
+            pad_latched_press_log(eff_btns);
+
+        /* Title per-frame hook runs before the analog sample, as in the slow path. */
+        if (port0 && PAD_UNLIKELY(g_pad_title_tick_fn)) g_pad_title_tick_fn();
+        const u8 lx = hs->analog_lx, ly = hs->analog_ly;
+        const u8 rx = hs->analog_rx, ry = hs->analog_ry;
+        if (port0) {
+            /* Keep the intro-skip edge detector armed even when the FMV is closed. */
+            s_pad_intro_prev = (d1 & CELL_PAD_CTRL_START) != 0;
+            g_pad_title_lstick[0] = lx;
+            g_pad_title_lstick[1] = ly;
+            g_pad_title_digital = ((unsigned)d2 << 8) | (unsigned)d1;
+        }
+
+        s32 len = CELL_PAD_LEN_CHANGE_DEFAULT;
+        if (!(env_flags & PAD_ENV_ALWAYS_CHANGE)) {
+            if (!PAD_FRESH_LOAD(port_no)) len = 0;
+            else                         PAD_FRESH_STORE(port_no, 0);
+        }
+        if (len && latched_used)
+            (void)PAD_LATCH_CLEAR(port_no, latched_used);
+
+        u16 btn[8];
+        btn[0] = 0;
+        btn[1] = 0x74;
+        btn[2] = d1;
+        btn[3] = d2;
+        btn[4] = rx;
+        btn[5] = ry;
+        btn[6] = lx;
+        btn[7] = ly;
+        pad_vm_write_pad_packet(ea, len, btn, 8u);
+        return CELL_OK;
+    }
+    return pad_getdata_outlined(port_no, env_flags, ea, gate);
 }
 
 /* cellPadGetInfo (v1 API, NID 0x3AAAD464) — used by PSL1GHT's ioPadGetInfo.

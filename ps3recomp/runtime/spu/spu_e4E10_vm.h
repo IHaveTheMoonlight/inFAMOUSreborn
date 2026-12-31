@@ -879,7 +879,45 @@ static const uint8_t e4_k_rev5[32] = {
     1,17, 9,25, 5,21,13,29, 3,19,11,27, 7,23,15,31
 };
 
+/* Per-k1 Ooura cftbsub twiddle constants.  They depend only on the w[]
+ * table, so compute them once per kernel call instead of once per stage for
+ * every one of the 4 column and 8 row FFT batches. */
+typedef struct {
+    float wk1r, wk1i, wk2r, wk2i, wk3r, wk3i;
+} e4_cft_w;
+
+static inline void e4_cft_make_w(e4_cft_w pw[16], const float* __restrict w) {
+    for (int k1 = 0; k1 < 16; k1++) {
+        const int is = (k1 & 1) ? -1 : 1;
+        const float wk2r = (float)is * w[k1];
+        const float wk2i = w[k1 + is];
+        const float wk1r = w[2 * k1];
+        const float wk1i = w[2 * k1 + 1];
+        pw[k1].wk1r = wk1r;
+        pw[k1].wk1i = wk1i;
+        pw[k1].wk2r = wk2r;
+        pw[k1].wk2i = wk2i;
+        pw[k1].wk3r = e4_fma(wk1i, -2.0f * wk2i, wk1r);
+        pw[k1].wk3i = e4_fms(wk2i, wk1r + wk1r, wk1i);
+    }
+}
+
 #if defined(__AVX2__) && defined(__FMA__)
+static inline __attribute__((always_inline)) void e4_bitrev_row32_avx(
+    __m256 rr[32], __m256 ri[32]) {
+#define E4_BR32_AVX(i, j) do { \
+    const int _i = (i), _j = (j); \
+    const __m256 tr = rr[_i], ti = ri[_i]; \
+    rr[_i] = rr[_j]; ri[_i] = ri[_j]; \
+    rr[_j] = tr; ri[_j] = ti; \
+} while (0)
+    E4_BR32_AVX(1,16); E4_BR32_AVX(2,8);  E4_BR32_AVX(3,24);
+    E4_BR32_AVX(5,20); E4_BR32_AVX(6,12); E4_BR32_AVX(7,28);
+    E4_BR32_AVX(9,18); E4_BR32_AVX(11,26); E4_BR32_AVX(13,22);
+    E4_BR32_AVX(15,30); E4_BR32_AVX(19,25); E4_BR32_AVX(23,29);
+#undef E4_BR32_AVX
+}
+
 static inline __attribute__((always_inline)) void e4_transpose8x8_avx(__m256 r[8]) {
     const __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]);
     const __m256 t1 = _mm256_unpackhi_ps(r[0], r[1]);
@@ -908,7 +946,8 @@ static inline __attribute__((always_inline)) void e4_transpose8x8_avx(__m256 r[8
 }
 
 static inline __attribute__((always_inline)) void e4_cftbsub_soa_avx(
-    int ncplx, __m256* __restrict ar, __m256* __restrict ai, const float* __restrict w) {
+    int ncplx, __m256* __restrict ar, __m256* __restrict ai,
+    const e4_cft_w* __restrict pw) {
     const int n = ncplx << 1;
     int l = 1;
     while ((l << 1) < ncplx) {
@@ -925,7 +964,7 @@ static inline __attribute__((always_inline)) void e4_cftbsub_soa_avx(
             ar[j3] = _mm256_sub_ps(x1r, x3i); ai[j3] = _mm256_add_ps(x1i, x3r);
         }
         if ((m << 1) < n) {
-            const __m256 wk1r_v = _mm256_set1_ps(w[2]);
+            const __m256 wk1r_v = _mm256_broadcast_ss(&pw[1].wk1r);
             for (int j = m; j < l + m; j++) {
                 const int j1 = j + l, j2 = j1 + l, j3 = j2 + l;
                 const __m256 x0r = _mm256_add_ps(ar[j], ar[j1]), x0i = _mm256_add_ps(ai[j], ai[j1]);
@@ -941,19 +980,13 @@ static inline __attribute__((always_inline)) void e4_cftbsub_soa_avx(
                 ar[j3] = _mm256_mul_ps(wk1r_v, _mm256_add_ps(r62, r63));
                 ai[j3] = _mm256_mul_ps(wk1r_v, _mm256_sub_ps(r62, r63));
             }
-            int k1 = 1, is = -1;
+            int k1 = 1;
             for (int k = 2 * m; k < ncplx; k += m) {
                 k1++;
-                is = -is;
-                const float wk2r = (float)is * w[k1];
-                const float wk2i = w[k1 + is];
-                const float wk1r = w[2 * k1];
-                const float wk1i = w[2 * k1 + 1];
-                const float wk3r = e4_fma(wk1i, -2.0f * wk2i, wk1r);
-                const float wk3i = e4_fms(wk2i, wk1r + wk1r, wk1i);
-                const __m256 v_wk1r = _mm256_set1_ps(wk1r), v_wk1i = _mm256_set1_ps(wk1i);
-                const __m256 v_wk2r = _mm256_set1_ps(wk2r), v_wk2i = _mm256_set1_ps(wk2i);
-                const __m256 v_wk3r = _mm256_set1_ps(wk3r), v_wk3i = _mm256_set1_ps(wk3i);
+                const e4_cft_w* g = &pw[k1];
+                const __m256 v_wk1r = _mm256_broadcast_ss(&g->wk1r), v_wk1i = _mm256_broadcast_ss(&g->wk1i);
+                const __m256 v_wk2r = _mm256_broadcast_ss(&g->wk2r), v_wk2i = _mm256_broadcast_ss(&g->wk2i);
+                const __m256 v_wk3r = _mm256_broadcast_ss(&g->wk3r), v_wk3i = _mm256_broadcast_ss(&g->wk3i);
                 for (int j = k; j < l + k; j++) {
                     const int j1 = j + l, j2 = j1 + l, j3 = j2 + l;
                     const __m256 x0r = _mm256_add_ps(ar[j], ar[j1]), x0i = _mm256_add_ps(ai[j], ai[j1]);
@@ -985,8 +1018,24 @@ static inline __attribute__((always_inline)) void e4_cftbsub_soa_avx(
     }
 }
 #elif defined(__SSE4_1__)
+static inline __attribute__((always_inline)) void e4_bitrev_row32_sse(
+    __m128 rr[32], __m128 ri[32]) {
+#define E4_BR32_SSE(i, j) do { \
+    const int _i = (i), _j = (j); \
+    const __m128 tr = rr[_i], ti = ri[_i]; \
+    rr[_i] = rr[_j]; ri[_i] = ri[_j]; \
+    rr[_j] = tr; ri[_j] = ti; \
+} while (0)
+    E4_BR32_SSE(1,16); E4_BR32_SSE(2,8);  E4_BR32_SSE(3,24);
+    E4_BR32_SSE(5,20); E4_BR32_SSE(6,12); E4_BR32_SSE(7,28);
+    E4_BR32_SSE(9,18); E4_BR32_SSE(11,26); E4_BR32_SSE(13,22);
+    E4_BR32_SSE(15,30); E4_BR32_SSE(19,25); E4_BR32_SSE(23,29);
+#undef E4_BR32_SSE
+}
+
 static inline __attribute__((always_inline)) void e4_cftbsub_soa_sse(
-    int ncplx, __m128* __restrict ar, __m128* __restrict ai, const float* __restrict w) {
+    int ncplx, __m128* __restrict ar, __m128* __restrict ai,
+    const e4_cft_w* __restrict pw) {
     const int n = ncplx << 1;
     int l = 1;
     while ((l << 1) < ncplx) {
@@ -1003,7 +1052,7 @@ static inline __attribute__((always_inline)) void e4_cftbsub_soa_sse(
             ar[j3] = _mm_sub_ps(x1r, x3i); ai[j3] = _mm_add_ps(x1i, x3r);
         }
         if ((m << 1) < n) {
-            const __m128 wk1r_v = _mm_set1_ps(w[2]);
+            const __m128 wk1r_v = _mm_set1_ps(pw[1].wk1r);
             for (int j = m; j < l + m; j++) {
                 const int j1 = j + l, j2 = j1 + l, j3 = j2 + l;
                 const __m128 x0r = _mm_add_ps(ar[j], ar[j1]), x0i = _mm_add_ps(ai[j], ai[j1]);
@@ -1019,19 +1068,13 @@ static inline __attribute__((always_inline)) void e4_cftbsub_soa_sse(
                 ar[j3] = _mm_mul_ps(wk1r_v, _mm_add_ps(r62, r63));
                 ai[j3] = _mm_mul_ps(wk1r_v, _mm_sub_ps(r62, r63));
             }
-            int k1 = 1, is = -1;
+            int k1 = 1;
             for (int k = 2 * m; k < ncplx; k += m) {
                 k1++;
-                is = -is;
-                const float wk2r = (float)is * w[k1];
-                const float wk2i = w[k1 + is];
-                const float wk1r = w[2 * k1];
-                const float wk1i = w[2 * k1 + 1];
-                const float wk3r = e4_fma(wk1i, -2.0f * wk2i, wk1r);
-                const float wk3i = e4_fms(wk2i, wk1r + wk1r, wk1i);
-                const __m128 v_wk1r = _mm_set1_ps(wk1r), v_wk1i = _mm_set1_ps(wk1i);
-                const __m128 v_wk2r = _mm_set1_ps(wk2r), v_wk2i = _mm_set1_ps(wk2i);
-                const __m128 v_wk3r = _mm_set1_ps(wk3r), v_wk3i = _mm_set1_ps(wk3i);
+                const e4_cft_w* g = &pw[k1];
+                const __m128 v_wk1r = _mm_set1_ps(g->wk1r), v_wk1i = _mm_set1_ps(g->wk1i);
+                const __m128 v_wk2r = _mm_set1_ps(g->wk2r), v_wk2i = _mm_set1_ps(g->wk2i);
+                const __m128 v_wk3r = _mm_set1_ps(g->wk3r), v_wk3i = _mm_set1_ps(g->wk3i);
                 for (int j = k; j < l + k; j++) {
                     const int j1 = j + l, j2 = j1 + l, j3 = j2 + l;
                     const __m128 x0r = _mm_add_ps(ar[j], ar[j1]), x0i = _mm_add_ps(ai[j], ai[j1]);
@@ -1076,14 +1119,17 @@ static inline void e4_bitrev_col64(float col[128]) {
 }
 
 static inline void e4_bitrev_row32(float row[64]) {
-    for (int i = 0; i < 32; i++) {
-        int j = e4_k_rev5[i];
-        if (i < j) {
-            float tr = row[2*i], ti = row[2*i+1];
-            row[2*i] = row[2*j]; row[2*i+1] = row[2*j+1];
-            row[2*j] = tr; row[2*j+1] = ti;
-        }
-    }
+#define E4_BR32_F(i, j) do { \
+    const int _i = (i), _j = (j); \
+    const float tr = row[2*_i], ti = row[2*_i+1]; \
+    row[2*_i] = row[2*_j]; row[2*_i+1] = row[2*_j+1]; \
+    row[2*_j] = tr; row[2*_j+1] = ti; \
+} while (0)
+    E4_BR32_F(1,16); E4_BR32_F(2,8);  E4_BR32_F(3,24);
+    E4_BR32_F(5,20); E4_BR32_F(6,12); E4_BR32_F(7,28);
+    E4_BR32_F(9,18); E4_BR32_F(11,26); E4_BR32_F(13,22);
+    E4_BR32_F(15,30); E4_BR32_F(19,25); E4_BR32_F(23,29);
+#undef E4_BR32_F
 }
 
 static inline void e4_cftbsub(int n, float* __restrict a, const float* __restrict w) {
@@ -1255,8 +1301,10 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     }
 
     /* 2. 32 column 64-pt complex FFTs in 4 batches of 8 (in place). */
+    e4_cft_w cftw[16];
+    e4_cft_make_w(cftw, w);
     for (int b = 0; b < 4; b++) {
-        e4_cftbsub_soa_avx(64, bre[b], bim[b], w);
+        e4_cftbsub_soa_avx(64, bre[b], bim[b], cftw);
     }
 
     /* 3. Complex column 0 half-scale (lane 0 only). */
@@ -1273,6 +1321,15 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     /* 4. 64 row rftbsub + 32-pt complex FFTs in 8 batches of 8 + direct BE LS store */
     const float* wc = w + nw;
     const int ks = (nc << 2) >> 6;
+    float row_wkr[16], row_wki[16];
+    {
+        int kk = 0;
+        for (int jc = 15; jc >= 1; jc--) {
+            kk += ks;
+            row_wkr[jc] = 0.5f - wc[kk];
+            row_wki[jc] = wc[nc - kk];
+        }
+    }
     for (int r = 0; r < 64; r += 8) {
         __m256 rr[32], ri[32];
         for (int cb = 0; cb < 32; cb += 8) {
@@ -1289,12 +1346,10 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
                 ri[cb + k] = ti[k];
             }
         }
-        int kk = 0;
         for (int jc = 15; jc >= 1; jc--) {
             const int kc = 32 - jc;
-            kk += ks;
-            const __m256 wkr = _mm256_set1_ps(0.5f - wc[kk]);
-            const __m256 wki = _mm256_set1_ps(wc[nc - kk]);
+            const __m256 wkr = _mm256_broadcast_ss(&row_wkr[jc]);
+            const __m256 wki = _mm256_broadcast_ss(&row_wki[jc]);
             const __m256 xr = _mm256_sub_ps(rr[jc], rr[kc]);
             const __m256 xi = _mm256_add_ps(ri[jc], ri[kc]);
             const __m256 yr = _mm256_fmadd_ps(wkr, xr, _mm256_mul_ps(wki, xi));
@@ -1304,14 +1359,8 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             rr[kc] = _mm256_add_ps(rr[kc], yr);
             ri[kc] = _mm256_sub_ps(ri[kc], yi);
         }
-        for (int i = 0; i < 32; i++) {
-            const int j = e4_k_rev5[i];
-            if (i < j) {
-                __m256 tr = rr[i]; rr[i] = rr[j]; rr[j] = tr;
-                __m256 ti = ri[i]; ri[i] = ri[j]; ri[j] = ti;
-            }
-        }
-        e4_cftbsub_soa_avx(32, rr, ri, w);
+        e4_bitrev_row32_avx(rr, ri);
+        e4_cftbsub_soa_avx(32, rr, ri, cftw);
         for (int cb = 0; cb < 32; cb += 8) {
             __m256 tr[8], ti[8];
             for (int k = 0; k < 8; k++) {
@@ -1366,8 +1415,10 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
         memcpy(&bim[0][ij],  &yr, 4);
         memcpy(&bim[0][ijr], &yi, 4);
     }
+    e4_cft_w cftw[16];
+    e4_cft_make_w(cftw, w);
     for (int b = 0; b < 8; b++) {
-        e4_cftbsub_soa_sse(64, bre[b], bim[b], w);
+        e4_cftbsub_soa_sse(64, bre[b], bim[b], cftw);
     }
     for (int j = 0; j < 64; j++) {
         float rej, imj;
@@ -1380,6 +1431,15 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     }
     const float* wc = w + nw;
     const int ks = (nc << 2) >> 6;
+    float row_wkr[16], row_wki[16];
+    {
+        int kk = 0;
+        for (int jc = 15; jc >= 1; jc--) {
+            kk += ks;
+            row_wkr[jc] = 0.5f - wc[kk];
+            row_wki[jc] = wc[nc - kk];
+        }
+    }
     for (int r = 0; r < 64; r += 4) {
         __m128 rr[32], ri[32];
         for (int cb = 0; cb < 32; cb += 4) {
@@ -1393,12 +1453,10 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             _MM_TRANSPOSE4_PS(i0, i1, i2, i3);
             ri[cb + 0] = i0; ri[cb + 1] = i1; ri[cb + 2] = i2; ri[cb + 3] = i3;
         }
-        int kk = 0;
         for (int jc = 15; jc >= 1; jc--) {
             const int kc = 32 - jc;
-            kk += ks;
-            const __m128 wkr = _mm_set1_ps(0.5f - wc[kk]);
-            const __m128 wki = _mm_set1_ps(wc[nc - kk]);
+            const __m128 wkr = _mm_set1_ps(row_wkr[jc]);
+            const __m128 wki = _mm_set1_ps(row_wki[jc]);
             const __m128 xr = _mm_sub_ps(rr[jc], rr[kc]);
             const __m128 xi = _mm_add_ps(ri[jc], ri[kc]);
             const __m128 yr = e4_fma4(wkr, xr, _mm_mul_ps(wki, xi));
@@ -1406,14 +1464,8 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             rr[jc] = _mm_sub_ps(rr[jc], yr); ri[jc] = _mm_sub_ps(ri[jc], yi);
             rr[kc] = _mm_add_ps(rr[kc], yr); ri[kc] = _mm_sub_ps(ri[kc], yi);
         }
-        for (int i = 0; i < 32; i++) {
-            const int j = e4_k_rev5[i];
-            if (i < j) {
-                __m128 tr = rr[i]; rr[i] = rr[j]; rr[j] = tr;
-                __m128 ti = ri[i]; ri[i] = ri[j]; ri[j] = ti;
-            }
-        }
-        e4_cftbsub_soa_sse(32, rr, ri, w);
+        e4_bitrev_row32_sse(rr, ri);
+        e4_cftbsub_soa_sse(32, rr, ri, cftw);
         for (int cb = 0; cb < 32; cb += 4) {
             __m128 r0 = rr[cb + 0], r1 = rr[cb + 1], r2 = rr[cb + 2], r3 = rr[cb + 3];
             _MM_TRANSPOSE4_PS(r0, r1, r2, r3);

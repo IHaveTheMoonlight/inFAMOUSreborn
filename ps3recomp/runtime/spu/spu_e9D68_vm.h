@@ -337,6 +337,36 @@ static inline __attribute__((always_inline)) __m256i e9_frsqest8_m(__m256i a) {
     rexp = _mm256_blendv_epi8(rexp, _mm256_set1_epi32(0xFF), _mm256_cmpeq_epi32(ex, _mm256_setzero_si256()));
     return _mm256_or_si256(_mm256_slli_epi32(rexp, 23), fr);
 }
+
+/* 8-lane (two 4-lane groups) exact fi for outputs of e9_frsqest8_m: sign bit
+ * is zero and exponent is in [63, 189] or 0xFF.  Converts both halves in one
+ * AVX2 pass; rare 0xFF lanes fall back to the checked 128-bit e9_fi_m. */
+static inline __attribute__((always_inline)) __m256i e9_fi8_from_frsqest(
+    __m256i A, __m256i B) {
+    const __m256i e = _mm256_srli_epi32(B, 23);
+    if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps(
+            _mm256_cmpeq_epi32(e, _mm256_set1_epi32(0xFF)))) != 0, 0)) {
+        const __m128i alo = _mm256_castsi256_si128(A);
+        const __m128i ahi = _mm256_extracti128_si256(A, 1);
+        const __m128i blo = _mm256_castsi256_si128(B);
+        const __m128i bhi = _mm256_extracti128_si256(B, 1);
+        return _mm256_inserti128_si256(
+            _mm256_castsi128_si256(e9_fi_m(alo, blo)), e9_fi_m(ahi, bhi), 1);
+    }
+    const __m256i base = _mm256_and_si256(B, _mm256_set1_epi32((int)0xFFFFFC00u));
+    const __m256i p2   = _mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(32)), 23);
+    const __m256 step  = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(B, _mm256_set1_epi32(0x3FF))),
+                                       _mm256_castsi256_ps(p2));
+    const __m256 y     = _mm256_cvtepi32_ps(_mm256_and_si256(A, _mm256_set1_epi32(0x7FFFF)));
+    __m256 prod = _mm256_mul_ps(step, y);
+#if defined(__GNUC__)
+    /* Keep the signed product opaque: prevents both FMA contraction and clang
+     * folding the step sign-flip into the subtract (rounding-sensitive under
+     * directed MXCSR). */
+    __asm__("" : "+x"(prod));
+#endif
+    return _mm256_castps_si256(_mm256_sub_ps(_mm256_castsi256_ps(base), prod));
+}
 #endif
 
 /* Branchless 128-bit SSE verify for e9D68 rodata shuffle masks at 0xE490 and 0xE500
@@ -2380,13 +2410,21 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
     __m128i r37 = e9_u128_ld(ctx->gpr[37]);
     __m128i r38 = e9_u128_ld(ctx->gpr[38]);
     __m128i r39 = e9_u128_ld(ctx->gpr[39]);
+    /* After the first iteration r32/r33 are always (r47/r48 & 3) << 4, i.e.
+     * lanes in {0x00,0x10,0x20,0x30}; only the caller's initial values can
+     * take the slow all-shuffle path. */
+    int fast_masks = _mm_testz_si128(_mm_or_si128(r32, r33), m_not30);
     uint32_t iters = 0u;
+
+    /* Entry r28 is the caller's fi input; inside the loop the high-half fi
+     * is produced directly from the previous iteration's frsqest result. */
+    r28 = e9_fi_m(r29, r28);
 
     for (;;) {
         iters++;
         int keep_going = ((int32_t)r7 > (int32_t)r4);
+        __m128i r28_next;
 
-        r28 = e9_fi_m(r29, r28);
 
         __m128i r40_be = _mm_load_si128((const __m128i*)(ls + ((r15 + 0x10u) & 0x3FFF0u)));
         __m128i r41_be = _mm_load_si128((const __m128i*)(ls + ((r15 + 0x20u) & 0x3FFF0u)));
@@ -2487,7 +2525,7 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
          * previous iteration), so its d_w0..d_w3 lanes are exactly
          * r21_w0..r21_w3; use those directly instead of keeping a duplicate. */
         __m128i o0, o1, o2, o3, o4, o5, o6, o7;
-        if (__builtin_expect(_mm_testz_si128(_mm_or_si128(r32, r33), m_not30), 1)) {
+        if (__builtin_expect(fast_masks, 1)) {
             uint32_t m32_0 = (uint32_t)_mm_cvtsi128_si32(r32);
             uint32_t m32_1 = (uint32_t)_mm_extract_epi32(r32, 1);
             uint32_t m32_2 = (uint32_t)_mm_extract_epi32(r32, 2);
@@ -2529,10 +2567,12 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
             yn = _mm256_fnmadd_ps(yf_w,  yf_w,  yn);
             __m256i yni = _mm256_castps_si256(yn);
             __m256i yest = e9_frsqest8_m(yni);
+            __m256i yfin = e9_fi8_from_frsqest(yni, yest);
             r31 = _mm256_castsi256_si128(yni);
             r29 = _mm256_extracti128_si256(yni, 1);
             r28 = _mm256_extracti128_si256(yest, 1);
-            r30 = e9_fi_from_frsqest(r31, _mm256_castsi256_si128(yest));
+            r28_next = _mm256_extracti128_si256(yfin, 1);
+            r30 = _mm256_castsi256_si128(yfin);
         }
 #else
         __m128 n29 = _mm_fnmadd_ps(f38, f38, r17_v);
@@ -2545,10 +2585,12 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
         __m128i r28_est = e9_frsqest_m(r29);
         r30 = e9_fi_from_frsqest(r31, r30_est);
         r28 = r28_est;
+        r28_next = e9_fi_from_frsqest(r29, r28_est);
 #endif
 
         r32 = _mm_slli_epi32(_mm_and_si128(r47, m_3), 4);
         r33 = _mm_slli_epi32(_mm_and_si128(r48, m_3), 4);
+        fast_masks = 1;
         r34 = _mm_castps_si128(f34);
         r35 = _mm_castps_si128(f35);
         r36 = _mm_castps_si128(f36);
@@ -2556,6 +2598,7 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
         r38 = _mm_castps_si128(f38);
         r39 = _mm_castps_si128(f39);
         if (!keep_going) break;
+        r28 = r28_next;
     }
 
     ctx->gpr[28] = e9_u128_st(r28);

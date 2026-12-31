@@ -306,6 +306,9 @@ static inline __attribute__((always_inline)) int ec_f8c0_run(
         /* 23 */ const __m128 r87_cl = spu__xfq(_mm_castsi128_ps(r87));
                  const __m128i r52_cmp2 = _mm_castps_si128(
                      _mm_cmpgt_ps(r51_cl, r87_cl));
+                 /* r87 is dead after step 45; keep its clamped value so the
+                  * blend at step 45 is already xfq-clamped (no second clamp). */
+                 r87 = _mm_castps_si128(r87_cl);
         /* 24 */ r89 = ec_shlqbii4(r59);
         /* 25 */ r88 = _mm_xor_si128(r47, r37);
         /* 26 */ r93 = ec_shufb_pre_apply(r90, r62, &p40, has_special);
@@ -332,19 +335,20 @@ static inline __attribute__((always_inline)) int ec_f8c0_run(
         /* 42 */ r54 = ec_rotqmbyi_m2(r95);
         /* 43 */ r62 = _mm_blendv_epi8(r85, r86, r13);
         /* 44 */ r30 = ec_shufb_pre_apply(r30, r39, &p7, has_special);
-        /* 45 */ r39 = _mm_blendv_epi8(r87, r51, r52_cmp2);
+        /* 45 */ r39 = _mm_blendv_epi8(r87, _mm_castps_si128(r51_cl), r52_cmp2);
         /* 46 */ r47 = ec_shufb_pre_apply(r47, r88, &p32, has_special);
-        /* 47 */ r36 = _mm_blendv_epi8(r36, r82, r84_cmp);
+        /* 47 */ r36 = _mm_blendv_epi8(_mm_castps_si128(r36_cl),
+                                        _mm_castps_si128(r82_cl), r84_cmp);
         /* 48 */ r52 = ec_rotqmbyi_m2(r69);
         /* 49 */ r84 = _mm_cmpeq_epi32(r93, ones);
         /* 50 */ r85 = ec_ls_read(ls,
                      (uint32_t)_mm_cvtsi128_si32(r69) + r8_w0, bswap);
         /* 51 */ r56 = _mm_castps_si128(_mm_add_ps(
-                     spu__xfq(_mm_castsi128_ps(r39)), r5_cl));
+                     _mm_castsi128_ps(r39), r5_cl));
         /* 52 */ r86 = ec_ls_read(ls,
                      (uint32_t)_mm_cvtsi128_si32(r95) + r8_w0, bswap);
         /* 53 */ r39 = _mm_castps_si128(_mm_add_ps(
-                     spu__xfq(_mm_castsi128_ps(r36)), r5_cl));
+                     _mm_castsi128_ps(r36), r5_cl));
         /* 54 */ r36 = ec_shufb_pre_apply(r84, r2, &p28, has_special);
         /* 55 */ const __m128 r67_cl = spu__xfq(_mm_castsi128_ps(r67));
                  r88 = _mm_castps_si128(_mm_cmpgt_ps(r67_cl, r50_cl));

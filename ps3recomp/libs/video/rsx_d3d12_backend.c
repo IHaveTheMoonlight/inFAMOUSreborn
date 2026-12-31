@@ -652,9 +652,17 @@ typedef D3D12_ALIGN64 struct {
      * repeated draws sharing a snapshot skip the per-unit texture lookup. */
     u16 unit_slot[RSX_D3D_TEX_UNITS];   /* 32 B */
     u32 unit_slot_frame;                /* s_tex_frame the table is valid for */
-    u8  _pad[12];
+    /* Wave 56B: resolved SRV metadata per unit for the upload/null path:
+     * bits 0..15 = D3D12 Shader4ComponentMapping, bits 16..31 = DXGI_FORMAT.
+     * Filled lazily once per snapshot on the render thread so repeated draws
+     * do not call the crossbar remap helper or re-run format selection. */
+    u32 unit_srvinfo[RSX_D3D_TEX_UNITS]; /* 64 B */
+    u32 unit_srvinfo_ok;
+    u32 texk_mask_cache;                /* unit mask for texk_val_cache */
+    u16 texk_val_cache;                 /* dr_texk_um(zf_key, texk_mask_cache) */
+    u16 _pad2;
 } D3D12TexSnap;
-_Static_assert(sizeof(D3D12TexSnap) == 576, "D3D12TexSnap must be 576 bytes (9 cache lines)");
+_Static_assert(sizeof(D3D12TexSnap) == 640, "D3D12TexSnap must be 640 bytes (10 cache lines)");
 static D3D12TexSnap* s_tex_snap[3] = { NULL, NULL, NULL };
 static u32 s_tex_snap_cap[3] = { 0, 0, 0 };
 static u32 s_tex_snap_n[3] = { 0, 0, 0 };
@@ -694,6 +702,9 @@ static D3D12_NOINLINE u32 tex_snap_alloc_copy(u32 par, u64 gen, const D3D12TexRe
     sn->cached_uhash = 0u;
     sn->cached_umask = 0xFFFFFFFFu;
     sn->unit_slot_frame = 0u;
+    sn->unit_srvinfo_ok = 0u;
+    sn->texk_mask_cache = 0u;
+    sn->texk_val_cache = 0u;
     s_tex_snap_last_gen[par] = gen;
     s_tex_snap_last_idx[par] = idx;
     return idx;
@@ -715,21 +726,12 @@ static inline u32 dr_fp_unit_mask(const D3D12DrawRecord* dr)
     return (dr->fp_tex_mask | (0u - (u32)(dr->fp_meta_valid == 0u))) & 0xFFFFu;
 }
 
-static inline int tex_snap_slot_lookup(const D3D12TexSnap* sn, u32 frame, u32 unit, int cube)
-{
-    if (__builtin_expect(sn->unit_slot_frame != frame, 0)) return -1;
-    const u16 e = sn->unit_slot[unit];
-    if (e == 0xFFFFu || (int)(e & 1u) != cube) return -1;
-    return (int)(e >> 1);
-}
-
-static inline void tex_snap_slot_store(D3D12TexSnap* sn, u32 frame, u32 unit, int cube, int slot)
+static inline void tex_snap_slots_prepare(D3D12TexSnap* sn, u32 frame)
 {
     if (__builtin_expect(sn->unit_slot_frame != frame, 0)) {
         memset(sn->unit_slot, 0xFF, sizeof sn->unit_slot);
         sn->unit_slot_frame = frame;
     }
-    sn->unit_slot[unit] = (u16)(((u32)slot << 1) | (u32)(cube != 0));
 }
 
 /* v57: descriptor-window cache for a run of ordinary draws.  The old SRV
@@ -743,8 +745,9 @@ static inline void tex_snap_slot_store(D3D12TexSnap* sn, u32 frame, u32 unit, in
 #define SRV_ALIAS_WAYS 4u
 #define TGEN_ALIAS_SIZE 256u
 #define TGEN_ALIAS_WAYS 4u
-typedef struct { u64 hash; u32 draw, generation; } SRVAliasEntry;
+typedef struct { u32 hash, draw, generation, pad; } SRVAliasEntry;
 typedef struct { u64 tex_gen; u32 draw, generation; } TexGenAliasEntry;
+_Static_assert(sizeof(SRVAliasEntry) == 16, "SRVAliasEntry must be 16 bytes");
 _Static_assert(sizeof(TexGenAliasEntry) == 16, "TexGenAliasEntry must be 16 bytes");
 static SRVAliasEntry s_srv_alias_cache[SRV_ALIAS_CACHE][SRV_ALIAS_WAYS];
 /* 256 sets x 2-way associative 64B-aligned L1 PSO cache in prepass (32 KiB total).
@@ -761,9 +764,17 @@ _Static_assert(sizeof(PsoL1Key) == 48, "PsoL1Key must be 48 bytes");
 typedef D3D12_ALIGN64 struct {
     PsoL1Key key;
     ID3D12PipelineState* pso;
-    u64 pad;
+    u32 tag;
+    u32 pad;
 } PsoL1Ent;
 _Static_assert(sizeof(PsoL1Ent) == 64, "PsoL1Ent must be one 64B cache line");
+static inline u32 pso_key_tag(const PsoL1Key* k)
+{
+    return k->uhash ^ (k->blend * 0x9E3779B1u) ^ (k->cull * 0x85EBCA6Bu) ^
+           (k->vs_hash * 0xC2B2AE35u) ^ (k->vp_gen * 0x27D4EB2Fu) ^
+           (k->kaddr * 40503u) ^ k->cmask ^ k->cube ^ k->rtfmt ^
+           ((u32)k->vs * 31u) ^ (k->expt * 0x165667B1u) ^ k->nrts;
+}
 static inline int pso_l1_key_eq(const PsoL1Key* a, const PsoL1Key* b)
 {
 #if defined(__AVX2__)
@@ -863,14 +874,16 @@ static inline u64 srv_alias_mix(u64 h, u64 v)
     return h ^ (h >> 30);
 }
 
-static inline u64 srv_alias_hash(const D3D12DrawRecord* dr, u32 mask, D3D12TexSnap* sn)
+/* Wave 56B: compact 32-bit descriptor-window hash (single-word cache compare,
+ * shorter dependency chain than six serial 64-bit mixes).  Collisions are
+ * always verified by srv_alias_same(), so only cache efficiency depends on it. */
+static inline u32 srv_alias_hash(const D3D12DrawRecord* dr, u32 mask, D3D12TexSnap* sn)
 {
-    u64 h = 0x517CC1B727220A95ull;
-    u64 uh;
+    u64 uh64;
     if (__builtin_expect(sn->cached_umask == mask && sn->cached_uhash != 0u, 1)) {
-        uh = sn->cached_uhash;
+        uh64 = sn->cached_uhash;
     } else {
-        uh = 0xCBF29CE484222325ull;
+        uh64 = 0xCBF29CE484222325ull;
         u32 m = mask;
         while (m) {
             u32 u = (u32)__builtin_ctz(m);
@@ -882,21 +895,30 @@ static inline u64 srv_alias_hash(const D3D12DrawRecord* dr, u32 mask, D3D12TexSn
             memcpy(&w2, p + 16, 8);
             memcpy(&w3, p + 24, 8);
             u64 t = (w0 ^ (w1 * 0xBF58476D1CE4E5B9ull)) ^ (w2 + (w3 * 0x94D049BB133111EBull));
-            uh = srv_alias_mix(uh, t ^ ((u64)u << 56));
+            uh64 = srv_alias_mix(uh64, t ^ ((u64)u << 56));
         }
-        if (!uh) uh = 1u;
+        if (!uh64) uh64 = 1u;
         sn->cached_umask = mask;
-        sn->cached_uhash = uh;
+        sn->cached_uhash = uh64;
     }
-    h = srv_alias_mix(h, (u64)mask | ((u64)dr->rt_off << 32));
-    h = srv_alias_mix(h, uh);
-    if (__builtin_expect((sn->depth_mask & mask) != 0u, 0))
-        h = srv_alias_mix(h, (u64)dr->zeta_off ^ ((u64)(sn->depth_mask & mask) << 48));
-    h = srv_alias_mix(h, (u64)dr->disp_off | ((u64)dr->rt_mrt[0] << 32));
-    h = srv_alias_mix(h, (u64)dr->rt_mrt[1] | ((u64)dr->rt_mrt[2] << 32));
-    h = srv_alias_mix(h, (u64)(u32)(dr->rt_slot + 1) | ((u64)(u32)(dr->mrt_slot[0] + 1) << 8) |
-                         ((u64)(u32)(dr->mrt_slot[1] + 1) << 16) | ((u64)(u32)(dr->mrt_slot[2] + 1) << 24));
-    return h ? h : 1;
+    const u32 uh = (u32)(uh64 ^ (uh64 >> 32));
+    u32 h = uh * 0x85EBCA6Bu;
+    h ^= mask * 0x9E3779B1u;
+    h ^= dr->rt_off * 0xC2B2AE35u;
+    h ^= dr->disp_off * 0x27D4EB2Fu;
+    h ^= (dr->rt_mrt[0] * 0x165667B1u) ^ (dr->rt_mrt[1] * 0x9E3779B9u) ^
+         (dr->rt_mrt[2] * 0xD3A2646Cu);
+    const u32 sl = (u32)(dr->rt_slot + 1) | ((u32)(dr->mrt_slot[0] + 1) << 8) |
+                   ((u32)(dr->mrt_slot[1] + 1) << 16) | ((u32)(dr->mrt_slot[2] + 1) << 24);
+    h ^= sl * 0xFD7046C5u;
+    if (__builtin_expect((sn->depth_mask & mask) != 0u, 0)) {
+        const u64 dz = (u64)dr->zeta_off ^ ((u64)(sn->depth_mask & mask) << 48);
+        h ^= (u32)dz * 0xB55A4F09u ^ (u32)(dz >> 32) * 0x9E3779B1u;
+    }
+    h ^= h >> 16; h *= 0x7FEB352Du;
+    h ^= h >> 15; h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return h ? h : 1u;
 }
 
 static inline int srv_alias_tgen_ok(const D3D12DrawRecord* sp, const D3D12DrawRecord* dr, u32 dm, int* is_subset)
@@ -5272,13 +5294,23 @@ static void defer_release_nosrv(ID3D12Resource* r);
 #define FPI_SIZE 16384u
 static int s_fpi[FPI_SIZE];      /* open addressing: VPFPEntry index + 1, 0 = empty */
 static u32 s_fpi_inserts;
-static u32 fp_key_hash(u32 fp_addr, int vs_idx, u32 vs_hash, u32 gen, u32 blend, int nrt,
-                       u32 rtfmt, int exp32, u32 uhash, u32 cmask, u32 cull, u32 cube_mask)
+static inline u32 fp_key_hash(u32 fp_addr, int vs_idx, u32 vs_hash, u32 gen, u32 blend, int nrt,
+                               u32 rtfmt, int exp32, u32 uhash, u32 cmask, u32 cull, u32 cube_mask)
 {
-    u32 k[12] = { fp_addr, (u32)vs_idx, vs_hash, gen, blend, (u32)nrt, rtfmt, (u32)exp32,
-                  uhash, cmask, cull, cube_mask };
-    u32 h = 2166136261u;
-    for (int i = 0; i < 12; i++) { h ^= k[i]; h *= 16777619u; h ^= h >> 15; }
+    /* Wave 56B: independent multiply/xor lanes + one avalanche instead of a
+     * 12-step serial FNV chain (same key coverage, no stack k[12]). */
+    u32 h = fp_addr * 0x9E3779B1u;
+    h ^= vs_hash * 0x85EBCA6Bu;
+    h ^= blend * 0xC2B2AE35u;
+    h ^= uhash * 0x27D4EB2Fu;
+    h ^= cmask * 0x165667B1u;
+    h ^= cull * 0x9E3779B9u;
+    h ^= cube_mask * 0xD3A2646Cu;
+    h ^= (u32)vs_idx * 40503u ^ (u32)nrt * 0x87C37B91u ^ gen * 0xFD7046C5u ^
+         rtfmt * 0xB55A4F09u ^ (u32)exp32 * 0x2C1B3C6Du;
+    h ^= h >> 16; h *= 0x7FEB352Du;
+    h ^= h >> 15; h *= 0x846CA68Bu;
+    h ^= h >> 16;
     return h;
 }
 static void fpi_insert(u32 kh, u32 idx);
@@ -5713,6 +5745,15 @@ static inline u32 dr_texk_um(u16 zfk, u32 unit_mask)
     }
     return k;
 }
+static inline u32 tex_snap_texk(D3D12TexSnap* sn, u32 unit_mask)
+{
+    const u32 um = unit_mask & 0xFFu;
+    if (__builtin_expect(sn->texk_mask_cache == um, 1)) return sn->texk_val_cache;
+    const u32 k = dr_texk_um(sn->zf_key, um);
+    sn->texk_mask_cache = um;
+    sn->texk_val_cache = (u16)k;
+    return k;
+}
 static u32 dr_texk(const D3D12DrawRecord* dr)
 {
     if (!tex_xf_on()) return 0;
@@ -5801,9 +5842,17 @@ static D3D12_NOINLINE ID3D12PipelineState* vp_get_fp_pso_slow(const PsoMissCtx* 
     const u32 uhash = c->uhash, cube_eff = c->cube_eff, fp_code_h = c->fp_code_h;
     const u32 kaddr = c->kaddr, kh = c->kh;
     const u8* const fpu = c->fpu;
-    const u32 off = c->off;
+    u32 off = c->off;
     int fp_buffered = c->fp_buffered;
     (void)vsb; (void)fp_code_h; (void)kaddr; (void)fpu; (void)off;
+    /* Wave 56B: the address resolve is deferred out of the fast s_fpi lookup
+     * path; replay it here only for an actual compile so unresolvable programs
+     * still fail before touching the decompiler. */
+    if (__builtin_expect(off == 0xFFFFFFFFu, 0)) {
+        extern u32 cellGcmResolveLocated(int local, u32 offset);
+        off = cellGcmResolveLocated((fp_addr & 0x3u) == 1u, fp_addr & ~0x3u);
+        if (off == 0xFFFFFFFFu) return NULL;
+    }
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     s_sf_pso_miss++;
     s_sf_pso_miss_t0 = hz_tsc();
@@ -6534,12 +6583,19 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vs_idx, u32 fp_addr, u32 blen
     if (!vsb) return NULL;
 
     /* SET_SHADER_PROGRAM low bits = location+1 (same as textures): 1 = LOCAL
-     * (VRAM), 2 = MAIN (gcm/cube emits 0x00B90001 for its VRAM-resident FP). */
-    extern u32 cellGcmResolveLocated(int local, u32 offset);
-    u32 off = cellGcmResolveLocated((fp_addr & 0x3u) == 1, fp_addr & ~0x3u);
-    if (off == 0xFFFFFFFFu) return NULL;
+     * (VRAM), 2 = MAIN (gcm/cube emits 0x00B90001 for its VRAM-resident FP).
+     * Wave 56B: defer the external resolve until it is actually needed; the
+     * prepass supplies an immutable snapshot override, so an s_fpi hit (and a
+     * buffered fp_scan reuse) never touch the guest address tables. */
+    const u8* fpu = s_fp_uc_override;
+    u32 off = 0xFFFFFFFFu;
+    if (!fpu) {
+        extern u32 cellGcmResolveLocated(int local, u32 offset);
+        off = cellGcmResolveLocated((fp_addr & 0x3u) == 1u, fp_addr & ~0x3u);
+        if (off == 0xFFFFFFFFu) return NULL;
+        fpu = vm_base + off;
+    }
     /* v33: compile what the draw saw (snapshot), not what the FP ring holds now */
-    const u8* fpu = s_fp_uc_override ? s_fp_uc_override : vm_base + off;
 
     /* Content hash: inline constants are patched in place per frame (wave's
      * stamp), so identity is the BYTES, not the address. */
@@ -7292,6 +7348,33 @@ static DXGI_FORMAT tex95_srv_dxgi(u32 fmt, u32 w, u32 h)
     rsx_tex_layout tl;
     rsx_texture_layout(fmt, w, h, &tl);
     return (tl.fmt == RSX_TEXFMT_R16G16) ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+/* Wave 56B: per-unit SRV metadata for the ordinary uploaded-texture path:
+ * low 16 bits = D3D12 Shader4ComponentMapping, high 16 = DXGI_FORMAT.
+ * Depends only on the immutable snapshot's texture record, so cache it on the
+ * snapshot (lazily, render-thread only) instead of calling the crossbar/format
+ * helpers for every unit of every non-aliased draw. */
+static inline u32 srv_tex_info(u32 fmt, u32 w, u32 h, u32 ctrl1)
+{
+    const u32 bf = fmt & 0x9Fu;
+    const u32 map = (bf == 0x81u) ? 0x1000u : rsx_remap_to_d3d(ctrl1, bf);
+    DXGI_FORMAT sf =
+        (bf == 0x85u) ? DXGI_FORMAT_R8G8B8A8_UNORM :
+        (bf == 0x8Bu) ? DXGI_FORMAT_R8G8_UNORM :
+        (bf == 0x86u) ? DXGI_FORMAT_BC1_UNORM :
+        (bf == 0x87u) ? DXGI_FORMAT_BC2_UNORM :
+        (bf == 0x88u) ? DXGI_FORMAT_BC3_UNORM :
+        (bf == 0x95u) ? tex95_srv_dxgi(fmt, w, h) :
+                        DXGI_FORMAT_R8_UNORM;
+    return (map & 0xFFFFu) | ((u32)(u16)sf << 16);
+}
+static D3D12_NOINLINE void tex_snap_fill_srvinfo(D3D12TexSnap* sn)
+{
+    for (u32 u = 0u; u < RSX_D3D_TEX_UNITS; u++) {
+        const D3D12TexRec* t = &sn->tex[u];
+        sn->unit_srvinfo[u] = t->set ? srv_tex_info(t->fmt, t->w, t->h, t->ctrl1) : 0u;
+    }
+    sn->unit_srvinfo_ok = 1u;
 }
 /* v146 TEX_MIPS (default 1; 0 = old behaviour): upload the guest's whole mip chain, not just level 0.
  * Every texture used to be created with ONE level, so a texture the game samples with a mipmapped
@@ -8601,7 +8684,6 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
                   assoc ? "4-way" : "1-way", 10);
           s_tex_assoc_l1 = s_tex_assoc_first = s_tex_assoc_extra = s_tex_assoc_scan = 0;
       } }
-    const int _rw_active = tex_rwatch_on() && rsx_watch_on() && rsx_watch_ready();
     /* Wave 47: O(1) lookup via s_tex_assoc + s_tex_ht — ZERO 425 KB linear scan over [0, s_vp_tex_hwm). */
     if (hint >= 0 && hint < VP_TEX_SLOTS) {
         VPTexSlot* c = &s_d3d.vp_tex[hint];
@@ -8618,7 +8700,9 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
                                  nocache = e ? atoi(e) : 0; }
               if (nocache) { slot = i; goto tex_hit_done; } }
             /* Held from an earlier frame: skip checksum if verified-static in g_rsx_watch_pg,
-             * else re-validate and re-upload only if guest bytes changed. */
+             * else re-validate and re-upload only if guest bytes changed. Compute the watch
+             * state only here; already-bound draws returned above without needing it. */
+            const int _rw_active = tex_rwatch_on() && rsx_watch_on() && rsx_watch_ready();
             const u32 nb = tex_fast_nbytes(fmt, w, h);
             const u32 f_now = _rw_active ? *(volatile u32*)&s_frame_no : 0u;
             if (_rw_active && tex_rwatch_clean_ro(i, c, nb, face_stride, basef, _kg_k, s_tex_frame, f_now)) {
@@ -10225,7 +10309,7 @@ static inline u32 current_rt_off(u32* out_w, u32* out_h, u32 out_mrt[3])
 /* RSX surface colour format (SET_SURFACE_FORMAT bits [4:0]) -> DXGI. Float
  * targets matter: wave's water height maps store SIGNED values (F_W16..),
  * demosaic's differential planes likewise -- RGBA8 clamps them to zero. */
-static DXGI_FORMAT rsx_surface_dxgi(u32 fmt)
+static inline DXGI_FORMAT rsx_surface_dxgi(u32 fmt)
 {
     switch (fmt & 0x1F) {
     case 0x0B: return DXGI_FORMAT_R16G16B16A16_FLOAT; /* F_W16Z16Y16X16 */
@@ -10753,6 +10837,28 @@ static inline void srv_write_ex_batched(SrvCopyBatch* b, u32 heap_slot, u32 src_
     if (__builtin_expect(srv_dedupe_on(), 1) && heap_slot >= DRAW_SRV_BASE &&
         heap_slot - DRAW_SRV_BASE < s_srvsh_cap &&
         (u32)fmt < 4096u && (u32)mapping < 65536u) {
+        const u32 i = heap_slot - DRAW_SRV_BASE;
+        const u64 meta = ((u64)s_srv_gen << 32) | (u32)fmt | ((u32)mapping << 12) | ((u32)(cube != 0) << 28);
+        SrvShEnt* const se = &s_srvsh[i];
+        if (__builtin_expect(se->meta == meta && se->res == res, 1)) {
+            if (ps3_telem_enabled()) s_sf_srv_skips++;
+            return;
+        }
+        se->res = res;
+        se->meta = meta;
+    }
+    srv_write_slow(b, heap_slot, src_slot, res, fmt, mapping, cube);
+}
+
+/* Wave 56B: prepass draw-window specialization.  The caller's heap_slot is
+ * always a DRAW_SRV_BASE window inside the active half (bounded by s_srvsh),
+ * fmt/mapping come from DXGI enums/remap helpers, and srv_dedupe_on() is
+ * hoisted once per frame.  Keep the exact same cache/meta semantics. */
+static inline void srv_write_ex_draw(SrvCopyBatch* b, u32 heap_slot, u32 src_slot,
+                                     ID3D12Resource* res, DXGI_FORMAT fmt,
+                                     UINT mapping, int cube, int dedupe)
+{
+    if (__builtin_expect(dedupe, 1)) {
         const u32 i = heap_slot - DRAW_SRV_BASE;
         const u64 meta = ((u64)s_srv_gen << 32) | (u32)fmt | ((u32)mapping << 12) | ((u32)(cube != 0) << 28);
         SrvShEnt* const se = &s_srvsh[i];
@@ -14103,16 +14209,20 @@ static void render_frame_exec(void)
     const int _pso_kaddr = pso_kaddr_on();
     const int _pso_l1_mode = (!_pso_fpoff && !_pso_cb0 && !s_bis_literal);
     const int _pso_use_kaddr = (_pso_kaddr || s_bis_kaddr);
+    const int _srv_dedupe_frame = srv_dedupe_on();
     u64 _srv_aliased = 0, _srv_filled = 0;
     /* Wave 32: 1-entry tex_gen O(1) fast-alias (skips hash + memcmp on consecutive same-material draws) */
     const D3D12DrawRecord* _prev_srv_dr = NULL;
     u32 _prev_srv_gen = 0;
     const u32 _cur_vp_gen = s_d3d.vp_gen;
     /* Wave 56: 4-entry MRU PSO key memo (register/stack-resident, no hash on steady-state
-     * hits). The 256x2 L1 and s_fpi still back working sets larger than four states. */
+     * hits). Wave 56B: single-word tag precheck + true last-hit index; the 256x2 L1
+     * and s_fpi still back working sets larger than four states. */
     PsoL1Key _p_keys[4];
     ID3D12PipelineState* _p_psos[4] = { NULL, NULL, NULL, NULL };
+    u32 _p_tags[4] = { 0u, 0u, 0u, 0u };
     u32 _p_next = 0u;
+    int _p_mru = 0;
     /* Wave 34 Phase 3B: Fuse RmtRec Pass 1 packing directly into prepass while dr is hot in L1! */
     int _pre_pack = (s_rmt_ready && s_rf_count >= 512u && !s_rf_legacy_draws);
     const int _pre_disp_rt = disp_as_rt();
@@ -14326,6 +14436,8 @@ static void render_frame_exec(void)
                 u32 _bm = _dr_unit_mask;
                 u16 _tslots[RSX_D3D_TEX_UNITS];
                 for (int _ti = 0; _ti < RSX_D3D_TEX_UNITS; _ti++) _tslots[_ti] = (u16)BT_NULL_TEX_SLOT;
+                if (__builtin_expect(!_dr_snap->unit_srvinfo_ok, 0)) tex_snap_fill_srvinfo(_dr_snap);
+                if (__builtin_expect(_snap_ok, 1)) tex_snap_slots_prepare(_dr_snap, s_tex_frame);
                 int _all_ok = 1;
                 while (_bm) {
                     const int _u = __builtin_ctz(_bm);
@@ -14353,17 +14465,20 @@ static void render_frame_exec(void)
                             if (s_subvp[_si].res && s_subvp[_si].w == dtex[_u].w && s_subvp[_si].h == dtex[_u].h) { _shit = 1; break; }
                         if (_shit) { _bt_st_sub++; _all_ok = 0; break; }
                     }
-                    if (_bf != 0x81u && rsx_remap_to_d3d(dtex[_u].ctrl1, _bf) != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) {
+                    if (_bf != 0x81u && (_dr_snap->unit_srvinfo[_u] & 0xFFFFu) != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) {
                         _bt_st_rem++; _all_ok = 0; break;
                     }
-                    int _ts = __builtin_expect(_snap_ok, 1)
-                             ? tex_snap_slot_lookup(_dr_snap, s_tex_frame, (u32)_u, 0) : -1;
+                    int _ts = -1;
+                    if (__builtin_expect(_snap_ok, 1)) {
+                        const u16 _se = _dr_snap->unit_slot[_u];
+                        if (_se != 0xFFFFu && !(_se & 1u)) _ts = (int)(_se >> 1);
+                    }
                     if (__builtin_expect(_ts < 0, 0)) {
                         double _tt = _pre_perf ? perf_now() : 0.0;
                         _ts = vp_upload_tex_slot(dtex[_u].off, dtex[_u].w, dtex[_u].h, dtex[_u].fmt, 0, dtex[_u].mips);
                         if (_pre_perf) s_perf_tex += perf_now() - _tt;
                         if (_ts >= 0 && __builtin_expect(_snap_ok, 1))
-                            tex_snap_slot_store(_dr_snap, s_tex_frame, (u32)_u, 0, _ts);
+                            _dr_snap->unit_slot[_u] = (u16)((u32)_ts << 1);
                     }
                     if (_pre_perf) { s_perf_ntex++;
                         s_perf_texbytes += (u64)dtex[_u].w * dtex[_u].h * 4u; }
@@ -14402,7 +14517,7 @@ bt_legacy_fallback:
          * plain draw's (no render-target / depth / shadow sources: those carry per-draw replay
          * work) binds that draw's window instead. Shadow-caster runs share one texture set. */
         int _aliased = 0, _aliased_subset = 0, _tgen_fast_hit = 0;
-        u64 _srv_hash = 0;
+        u32 _srv_hash = 0;
         int _srv_assoc = 0;
         /* Wave 32: O(1) fast-alias when tex_gen & pass targets match (zero hash, zero memcmp!).
          * Disabled under RTT_VIEWRT which mutates dr->tex[0] without bumping tex_gen. */
@@ -14463,8 +14578,17 @@ bt_legacy_fallback:
         if (!_aliased) _srv_filled++;
         /* dr_cube_mask already computed above for Wave 49C BTEX check. */
         /* Bit-scan only units actually declared/sampled by this FP (unused descriptor slots are never read). */
+        if (!_aliased) {
         SrvCopyBatch _srv_cb; _srv_cb.n = 0u;
-        u32 _unit_mask = (!_aliased) ? _dr_unit_mask : 0u;
+        u32 _unit_mask = _dr_unit_mask;
+        const u32* _snap_srvinfo = NULL;
+        const u16* _snap_slots = NULL;
+        if (__builtin_expect(_snap_ok, 1)) {
+            if (__builtin_expect(!_dr_snap->unit_srvinfo_ok, 0)) tex_snap_fill_srvinfo(_dr_snap);
+            tex_snap_slots_prepare(_dr_snap, s_tex_frame);
+            _snap_srvinfo = _dr_snap->unit_srvinfo;
+            _snap_slots = _dr_snap->unit_slot;
+        }
         while (_unit_mask) {
             const int _u = __builtin_ctz(_unit_mask);
             _unit_mask &= _unit_mask - 1u;
@@ -14472,9 +14596,9 @@ bt_legacy_fallback:
             dr->tex_rt[_u] = -1;
             if (!dtex[_u].set) {
                 const int _nc = (int)((_cube_mask >> _u) & 1u);
-                srv_write_ex_batched(&_srv_cb, wslot, _nc ? SRV_SRC_NULL_CUBE : SRV_SRC_NULL_2D,
+                srv_write_ex_draw(&_srv_cb, wslot, _nc ? SRV_SRC_NULL_CUBE : SRV_SRC_NULL_2D,
                              NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
-                             D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, _nc);
+                             D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, _nc, _srv_dedupe_frame);
                 continue;
             }
             const u32 _ufmt = dtex[_u].fmt;
@@ -14492,9 +14616,9 @@ bt_legacy_fallback:
                 u32 _zw = dtex[_u].w, _zh = dtex[_u].h; particle_size(&_zw, &_zh);   /* v154: scaled surfaces */
                 if (zi >= 0 && s_zs[zi].res && s_zs[zi].w == _zw && s_zs[zi].h == _zh &&
                     !(dr->zeta_off && s_zs[zi].off == dr->zeta_off)) {
-                    srv_write_ex_batched(&_srv_cb, wslot, SRV_SRC_ZS_BASE + (u32)zi,
+                    srv_write_ex_draw(&_srv_cb, wslot, SRV_SRC_ZS_BASE + (u32)zi,
                                  s_zs[zi].res, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, _srv_dedupe_frame);
                     dr->shkey |= (1u << _u) | ((dtex[_u].zf & 7u) << (4 + 3 * _u));
                     dr->shz[_u] = (s8)zi;
                     { static int _n = 0; if ((_n < 4 && _n++ < 4))
@@ -14527,9 +14651,9 @@ bt_legacy_fallback:
                                     s_zs[zi].off,
                                     (dtex[_u].w << 16) | (dtex[_u].h & 0xFFFFu),
                                     "colour-sampled (same size is never skipped)");
-                        srv_write_ex_batched(&_srv_cb, wslot, SRV_SRC_RT_BASE + (u32)crt,
+                        srv_write_ex_draw(&_srv_cb, wslot, SRV_SRC_RT_BASE + (u32)crt,
                                   _pre_off_rt[crt].res, (DXGI_FORMAT)_pre_off_rt[crt].dxgi,
-                                  rsx_remap_to_d3d(dtex[_u].ctrl1, 0x85u), 0);
+                                  rsx_remap_to_d3d(dtex[_u].ctrl1, 0x85u), 0, _srv_dedupe_frame);
                         { static int _n = 0; if ((_n < 6 && _n++ < 6))
                             fprintf(stderr, "[ZETA] draw %u samples depth 0x%X on unit %d (fmt 0x%02X %ux%u) -> colour copy%c",
                                     (unsigned)_d, s_zs[zi].off, _u, dtex[_u].fmt, dtex[_u].w, dtex[_u].h, 10); }
@@ -14540,13 +14664,13 @@ bt_legacy_fallback:
             if (!_decl_cube && _ubf >= 0x90u && _ubf <= 0x93u) {
                 ID3D12Resource* one = one_tex_get();
                 if (one) {
-                    srv_write_ex_batched(&_srv_cb, wslot, SRV_SRC_ONE_TEX,
+                    srv_write_ex_draw(&_srv_cb, wslot, SRV_SRC_ONE_TEX,
                                  one, DXGI_FORMAT_R8G8B8A8_UNORM,
                                  D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
                                      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
                                      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
                                      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
-                                     D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1), 0);
+                                     D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1), 0, _srv_dedupe_frame);
                     zset_add_wh(s_zset_shadow, s_zset_shadow_wh, &s_zset_shadow_n,
                                 dtex[_u].raw,
                                 (dtex[_u].w << 16) | (dtex[_u].h & 0xFFFFu),
@@ -14568,9 +14692,9 @@ bt_legacy_fallback:
                         fprintf(stderr, "[SCREENTEX] bound frame copy at unit %d for"
                                         " fp=0x%X (%ux%u)%c", _u, dr->fp_addr,
                                 dtex[_u].w, dtex[_u].h, 10); }
-                    srv_write_ex_batched(&_srv_cb, wslot, SRV_SRC_SCREEN_COPY,
+                    srv_write_ex_draw(&_srv_cb, wslot, SRV_SRC_SCREEN_COPY,
                               _pre_screen_copy, DXGI_FORMAT_R8G8B8A8_UNORM,
-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, _srv_dedupe_frame);
                     continue;
                 }
             }
@@ -14602,11 +14726,13 @@ bt_legacy_fallback:
                     int feedback = rt == dr->rt_slot || rt == dr->mrt_slot[0] ||
                                    rt == dr->mrt_slot[1] || rt == dr->mrt_slot[2];
                     ID3D12Resource* source = feedback ? off_rt_feedback_get(rt) : _pre_off_rt[rt].res;
-                    srv_write_ex_batched(&_srv_cb, wslot,
+                    srv_write_ex_draw(&_srv_cb, wslot,
                               (feedback ? SRV_SRC_RT_FB_BASE : SRV_SRC_RT_BASE) + (u32)rt,
                               source, (DXGI_FORMAT)_pre_off_rt[rt].dxgi,
-                              (dtex[_u].fmt & 0x9Fu) == 0x85u ? rsx_remap_to_d3d(dtex[_u].ctrl1, 0x85u)
-                                                              : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                              (_ubf == 0x85u) ? (_snap_srvinfo
+                                  ? (_snap_srvinfo[_u] & 0xFFFFu)
+                                  : srv_tex_info(dtex[_u].fmt, dtex[_u].w, dtex[_u].h, dtex[_u].ctrl1) & 0xFFFFu)
+                                 : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, _srv_dedupe_frame);
                     continue;
                 }
                 const u32 _bf = _ubf;
@@ -14614,35 +14740,31 @@ bt_legacy_fallback:
                     (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B || (_bf == 0x95 && _pre_tex95) ||
                      (_bf >= 0x86 && _bf <= 0x88))) {
                     const int _cube = (dtex[_u].cube && _decl_cube) ? 1 : 0;
-                    int ts = __builtin_expect(_snap_ok, 1)
-                           ? tex_snap_slot_lookup(_dr_snap, s_tex_frame, (u32)_u, _cube) : -1;
+                    int ts = -1;
+                    if (__builtin_expect(_snap_slots != NULL, 1)) {
+                        const u16 _se = _snap_slots[_u];
+                        if (_se != 0xFFFFu && (int)(_se & 1u) == _cube) ts = (int)(_se >> 1);
+                    }
                     if (__builtin_expect(ts < 0, 0)) {
                         double _tt = _pre_perf ? perf_now() : 0.0;
                         ts = vp_upload_tex_slot(dtex[_u].off, dtex[_u].w,
                                                 dtex[_u].h, dtex[_u].fmt,
                                                 _cube, dtex[_u].mips);
                         if (_pre_perf) s_perf_tex += perf_now() - _tt;
-                        if (ts >= 0 && __builtin_expect(_snap_ok, 1))
-                            tex_snap_slot_store(_dr_snap, s_tex_frame, (u32)_u, _cube, ts);
+                        if (ts >= 0 && __builtin_expect(_snap_slots != NULL, 1))
+                            _dr_snap->unit_slot[_u] = (u16)(((u32)ts << 1) | (u32)_cube);
                     }
                     if (_pre_perf) { s_perf_ntex++;
                         s_perf_texbytes += (u64)dtex[_u].w * dtex[_u].h * 4u; }
                     if (__builtin_expect(s_duck_off != 0, 0) && dtex[_u].off == s_duck_off)
                         s_duck_raw = dtex[_u].raw;
                     if (ts >= 0) {
-                        DXGI_FORMAT sf =
-                            (_bf == 0x85) ? DXGI_FORMAT_R8G8B8A8_UNORM :
-                            (_bf == 0x8B) ? DXGI_FORMAT_R8G8_UNORM :
-                            (_bf == 0x86) ? DXGI_FORMAT_BC1_UNORM :
-                            (_bf == 0x87) ? DXGI_FORMAT_BC2_UNORM :
-                            (_bf == 0x88) ? DXGI_FORMAT_BC3_UNORM :
-                            (_bf == 0x95) ? tex95_srv_dxgi(dtex[_u].fmt, dtex[_u].w, dtex[_u].h) :
-                                            DXGI_FORMAT_R8_UNORM;
-                        srv_write_ex_batched(&_srv_cb, wslot, SRV_SRC_VPTEX_BASE + (u32)ts,
-                                  _pre_vp_tex[ts].res, sf,
-                                  (_bf == 0x81) ? 0x1000
-                                                : rsx_remap_to_d3d(dtex[_u].ctrl1, _bf),
-                                  _cube);
+                        const u32 _ui = __builtin_expect(_snap_srvinfo != NULL, 1)
+                            ? _snap_srvinfo[_u]
+                            : srv_tex_info(dtex[_u].fmt, dtex[_u].w, dtex[_u].h, dtex[_u].ctrl1);
+                        srv_write_ex_draw(&_srv_cb, wslot, SRV_SRC_VPTEX_BASE + (u32)ts,
+                                  _pre_vp_tex[ts].res, (DXGI_FORMAT)(_ui >> 16),
+                                  _ui & 0xFFFFu, _cube, _srv_dedupe_frame);
                         continue;
                     }
                 }
@@ -14659,11 +14781,12 @@ bt_legacy_fallback:
                 fprintf(stderr, "[TEXBIND] null SRV unit=%d raw=0x%X off=0x%X %ux%u fmt=0x%02X%c",
                         _u, dtex[_u].raw, dtex[_u].off, dtex[_u].w,
                         dtex[_u].h, dtex[_u].fmt, 10); } }
-            srv_write_ex_batched(&_srv_cb, wslot, _decl_cube ? SRV_SRC_NULL_CUBE : SRV_SRC_NULL_2D,
+            srv_write_ex_draw(&_srv_cb, wslot, _decl_cube ? SRV_SRC_NULL_CUBE : SRV_SRC_NULL_2D,
                          NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
-                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, _decl_cube);
+                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, _decl_cube, _srv_dedupe_frame);
         }
         srv_batch_flush(&_srv_cb);
+        }
         if (!_aliased && _srv_alias) {   /* Wave 30: cache all resolved windows; barrier fires on rt_latest/cwritten changes */
             SRVAliasEntry ent;
             ent.hash = _srv_hash; ent.draw = _d; ent.generation = s_srv_alias_generation;
@@ -14694,7 +14817,7 @@ bt_skip_srv:
             _rtfmt_raw = dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt) : DXGI_FORMAT_R8G8B8A8_UNORM;
             _rtfmt = _rtfmt_raw ? _rtfmt_raw : DXGI_FORMAT_R8G8B8A8_UNORM;
             const u32 _texk_d = __builtin_expect(_pre_tex_xf, 1)
-                              ? dr_texk_um(_dr_snap->zf_key, _dr_unit_mask) : 0u;
+                              ? tex_snap_texk(_dr_snap, _dr_unit_mask) : 0u;
             _expt_base = (int)((u32)dr->fp_exp32 | (_texk_d << 8));
             const int _expt = _bt_ok ? (_expt_base | 0x40000000) : _expt_base;
             _cmk = dr->cmask | (dr->mrtk << 4);
@@ -14713,18 +14836,26 @@ bt_skip_srv:
                     (u32)_rtfmt, _vs_k, _expt, (u32)_nrts
                 };
                 int _mru_i = -1;
-                for (int _mi = 0; _mi < 4; _mi++) {
-                    if (_p_psos[_mi] && pso_l1_key_eq(&_p_keys[_mi], &_ck)) { _mru_i = _mi; break; }
+                u32 _tag = 0u;
+                if (_p_psos[_p_mru] && pso_l1_key_eq(&_p_keys[_p_mru], &_ck)) {
+                    _mru_i = _p_mru;
+                } else {
+                    /* Steady-state consecutive draws hit the first compare above
+                     * without paying tag setup.  State switches use a single-word
+                     * tag precheck over the other slots / L1 ways. */
+                    _tag = pso_key_tag(&_ck);
+                    for (int _mi = 0; _mi < 4; _mi++) {
+                        if (_mi != _p_mru && _p_tags[_mi] == _tag && _p_psos[_mi] &&
+                            pso_l1_key_eq(&_p_keys[_mi], &_ck)) { _mru_i = _mi; break; }
+                    }
                 }
                 if (__builtin_expect(_mru_i >= 0, 1)) {
+                    _p_mru = _mru_i;
                     dr->pso_memo = _p_psos[_mru_i];
                 } else {
-                    u32 _ph = ((_uhash * 2654435761u) ^ (_kaddr * 1597334677u) ^
-                               ((u32)_vs_k * 40503u) ^ (_vs_hash_k * 279470273u) ^
-                               (_blend_d * 2246822519u) ^ (_cull_d * 3266489917u) ^
-                               (_cmk * 668265263u) ^ (_cbsh * 374761393u) ^
-                               ((u32)_rtfmt * 2246822507u) ^ ((u32)_nrts * 3266489909u) ^ (u32)_expt);
-                    _ph = (_ph ^ (_ph >> 16)) * 0x45D9F3Bu;
+                    /* Tag already mixes every key field; reuse it to pick the
+                     * 256-set L1 bucket instead of re-hashing 12 words. */
+                    u32 _ph = _tag * 2654435761u;
                     _ph ^= _ph >> 16;
                     PsoL1Ent* const _l1s = s_pso_l1[_ph & 255u];
                     ID3D12PipelineState* _res = NULL;
@@ -14732,7 +14863,9 @@ bt_skip_srv:
                     for (int _pw = 0; _pw < 2; _pw++) {
                         PsoL1Ent* const _l1 = &_l1s[_pw];
                         if (!_l1->pso) continue;
-                        if (pso_l1_key_eq(&_l1->key, &_ck)) { _res = _l1->pso; _l1hit_way = _pw; break; }
+                        if (_l1->tag == _tag && pso_l1_key_eq(&_l1->key, &_ck)) {
+                            _res = _l1->pso; _l1hit_way = _pw; break;
+                        }
                     }
                     if (__builtin_expect(_l1hit_way >= 0, 1)) {
                         if (_l1hit_way == 1) {
@@ -14749,12 +14882,16 @@ bt_skip_srv:
                             _l1s[1] = _l1s[0];
                             _l1s[0].key = _ck;
                             _l1s[0].pso = _res;
+                            _l1s[0].tag = _tag;
+                            _l1s[0].pad = 0u;
                         }
                     }
                     dr->pso_memo = _res;
                     if (__builtin_expect(_res != NULL, 1)) {
                         _p_keys[_p_next] = _ck;
+                        _p_tags[_p_next] = _tag;
                         _p_psos[_p_next] = _res;
+                        _p_mru = (int)_p_next;
                         _p_next = (_p_next + 1u) & 3u;
                     }
                 }

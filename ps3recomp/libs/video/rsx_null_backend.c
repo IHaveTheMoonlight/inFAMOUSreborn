@@ -519,15 +519,45 @@ static void nullsw_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
         u8* const tmp = s_soft.tex_tmp;
         rsx_texture_decode(tmp, srcp, vm_base + ea, w, h, &tl, 0);
         const u32 bpt = tl.bytes_per_texel;
-        for (u32 y = 0; y < h; y++) {
-            const u8* sp = tmp + (size_t)y * srcp;
-            u8* dp = buf + (size_t)y * pitch;
-            for (u32 x = 0; x < w; x++, sp += bpt, dp += 4) {
-                const u8 r = sp[0];
-                dp[0] = r;
-                dp[1] = bpt > 1 ? sp[1] : r;
-                dp[2] = bpt > 2 ? sp[2] : r;
-                dp[3] = 255;
+        /* Specialise the row splay on the texel width so the inner loop has no
+         * per-pixel format branches. */
+        if (bpt <= 1u) {
+            for (u32 y = 0; y < h; y++) {
+                const u8* sp = tmp + (size_t)y * srcp;
+                u8* dp = buf + (size_t)y * pitch;
+                for (u32 x = 0; x < w; x++, sp++) {
+                    const u8 r = sp[0];
+                    dp[0] = r; dp[1] = r; dp[2] = r; dp[3] = 255;
+                    dp += 4;
+                }
+            }
+        } else if (bpt == 2u) {
+            for (u32 y = 0; y < h; y++) {
+                const u8* sp = tmp + (size_t)y * srcp;
+                u8* dp = buf + (size_t)y * pitch;
+                for (u32 x = 0; x < w; x++, sp += 2) {
+                    const u8 r = sp[0], g = sp[1];
+                    dp[0] = r; dp[1] = g; dp[2] = r; dp[3] = 255;
+                    dp += 4;
+                }
+            }
+        } else if (bpt == 3u) {
+            for (u32 y = 0; y < h; y++) {
+                const u8* sp = tmp + (size_t)y * srcp;
+                u8* dp = buf + (size_t)y * pitch;
+                for (u32 x = 0; x < w; x++, sp += 3) {
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+                    dp += 4;
+                }
+            }
+        } else {
+            for (u32 y = 0; y < h; y++) {
+                const u8* sp = tmp + (size_t)y * srcp;
+                u8* dp = buf + (size_t)y * pitch;
+                for (u32 x = 0; x < w; x++, sp += bpt) {
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+                    dp += 4;
+                }
             }
         }
     }
@@ -611,13 +641,7 @@ static void fill_triangle(const float a[4], const float b[4], const float c[4],
     const int zwrite = ztest && dst->depth_mask;
     const u32 zfunc  = dst ? dst->depth_func : 0u;
 
-    const u8* const tex = s_soft.tex;
-    const u32 tw = s_soft.tex_w, th = s_soft.tex_h, tp = s_soft.tex_pitch;
     const int use_tex = textured && s_soft.tex_ready;
-    const int pot_w = use_tex && (tw & (tw - 1u)) == 0u;
-    const int pot_h = use_tex && (th & (th - 1u)) == 0u;
-    const float u0 = use_tex ? uv[0][0] : 0.0f, u1 = use_tex ? uv[1][0] : 0.0f, u2 = use_tex ? uv[2][0] : 0.0f;
-    const float v0 = use_tex ? uv[0][1] : 0.0f, v1 = use_tex ? uv[1][1] : 0.0f, v2 = use_tex ? uv[2][1] : 0.0f;
 
     /* Sign-normalized edge equations: positive area => inside iff w0,w1,w2 >= 0 */
     const float e0x = (bx - ax) * sign, e0y = (by - ay) * sign;
@@ -683,6 +707,15 @@ static void fill_triangle(const float a[4], const float b[4], const float c[4],
         #undef RASTER_UNTEXT
         return;
     }
+
+    /* Texture state is only read on the textured path, so an untextured
+     * triangle does not pay for the bound texture's size checks or UVs. */
+    const u8* const tex = s_soft.tex;
+    const u32 tw = s_soft.tex_w, th = s_soft.tex_h, tp = s_soft.tex_pitch;
+    const int pot_w = (tw & (tw - 1u)) == 0u;
+    const int pot_h = (th & (th - 1u)) == 0u;
+    const float u0 = uv[0][0], u1 = uv[1][0], u2 = uv[2][0];
+    const float v0 = uv[0][1], v1 = uv[1][1], v2 = uv[2][1];
 
     const float u0s = u0 * inv, u1s = u1 * inv, u2s = u2 * inv;
     const float v0s = v0 * inv, v1s = v1 * inv, v2s = v2 * inv;
@@ -856,13 +889,13 @@ static void nullsw_present(void* ud, u32 buffer_id)
     (void)ud; (void)buffer_id;
     if (!s_soft.fb) return;
     s_soft.last_present = s_soft.fb[s_soft.center_idx];
-    s_soft.presented++;
+    const u32 presented = ++s_soft.presented;
     /* NULLSW_DUMP=<every N presents>: write the software framebuffer as
      * nullsw_<n>.bmp (at most 40 files), so a headless run can be looked at. */
     const int every = s_soft.dump_every;
     if (every > 0 && s_dump_written < 40 &&
-        (s_soft.presented % (u32)every) == 0)
-        nullsw_dump_bmp(s_soft.presented);
+        (presented % (u32)every) == 0)
+        nullsw_dump_bmp(presented);
 }
 
 static rsx_backend s_nullsw_backend = {

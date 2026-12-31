@@ -197,6 +197,7 @@ static u32        s_guest_draws;       /* draws through guest programs this fram
 static u32        s_last_guest_draws;  /* ... in the last presented frame        */
 
 static id<MTLLibrary> s_shader_lib;    /* built-in fixed-function shaders */
+static MTLVertexDescriptor* s_vertex_desc; /* shared all-attributes layout */
 
 /* ---- per-draw constant blocks -----------------------------------------------
  * VPConst is the 512 float4 transform constants plus the viewport epilogue's
@@ -300,6 +301,14 @@ static MtlSampEntry s_samp_cache[MTL_SAMP_CACHE];
 static u32 s_tex_count, s_samp_count;
 static u32 s_tex_ht[MTL_HT_CAP(MTL_TEX_CACHE)];
 static u32 s_samp_ht[MTL_HT_CAP(MTL_SAMP_CACHE)];
+/* Last resolved texture/sampler, for the overwhelmingly common case of
+ * consecutive draws using the same bindings: a hit skips both the register
+ * hash and the open-addressed probe. The slot bounds check makes a cleared
+ * cache safe without resetting these. */
+static u32 s_tex_last_ea, s_tex_last_w, s_tex_last_h, s_tex_last_format;
+static u32 s_tex_last_control1, s_tex_last_control3, s_tex_last_span;
+static int s_tex_last_slot = -1;
+static int s_samp_last_slot = -1;
 static u8* s_tex_staging;
 static u32 s_tex_staging_cap;
 
@@ -1140,33 +1149,52 @@ static int tex_slot_for(const rsx_texture_state* t)
     const u32 levels = (t->format >> 16) & 0xFFFFu;
     const u32 pitch  = t->control3 & 0xFFFFFu;
     const int cube   = texture_is_cube(t);
-    const u32 span   = texture_source_span(fmt, w, h, levels, pitch, cube);
-    if (!span) return -1;
-    /* `format` carries the level count and the cube bit as well as the
-     * format byte, so the key covers both; the pitch has its own register and
-     * has to be compared on its own. */
-    u32 key_h = mtl_mix32(ea);
-    key_h = mtl_mix32(key_h ^ w);
-    key_h = mtl_mix32(key_h ^ h);
-    key_h = mtl_mix32(key_h ^ t->format);
-    key_h = mtl_mix32(key_h ^ t->control1);
-    key_h = mtl_mix32(key_h ^ t->control3);
-    const u32 ht_mask = MTL_HT_CAP(MTL_TEX_CACHE) - 1u;
-    u32 ht_pos = key_h & ht_mask;
-    int found = -1;
-    for (u32 n = 0; n < MTL_HT_CAP(MTL_TEX_CACHE); n++) {
-        const u32 v = s_tex_ht[ht_pos];
-        if (!v) break;
-        const u32 i = v - 1u;
-        const MtlTexEntry* e = &s_tex_cache[i];
-        if (e->ea == ea && e->w == w && e->h == h && e->format == t->format &&
-            e->control1 == t->control1 && e->control3 == t->control3) {
-            found = (int)i;
-            break;
+    u32 span;
+    int found;
+    u32 key_h = 0;
+    const int last_hit =
+        s_tex_last_slot >= 0 && (u32)s_tex_last_slot < s_tex_count &&
+        s_tex_last_ea == ea && s_tex_last_w == w && s_tex_last_h == h &&
+        s_tex_last_format == t->format && s_tex_last_control1 == t->control1 &&
+        s_tex_last_control3 == t->control3 &&
+        s_tex_cache[s_tex_last_slot].ea == ea &&
+        s_tex_cache[s_tex_last_slot].w == w &&
+        s_tex_cache[s_tex_last_slot].h == h &&
+        s_tex_cache[s_tex_last_slot].format == t->format &&
+        s_tex_cache[s_tex_last_slot].control1 == t->control1 &&
+        s_tex_cache[s_tex_last_slot].control3 == t->control3;
+    if (last_hit) {
+        span = s_tex_last_span;
+        found = s_tex_last_slot;
+    } else {
+        span = texture_source_span(fmt, w, h, levels, pitch, cube);
+        if (!span) return -1;
+        /* `format` carries the level count and the cube bit as well as the
+         * format byte, so the key covers both; the pitch has its own register
+         * and has to be compared on its own. */
+        key_h = mtl_mix32(ea);
+        key_h = mtl_mix32(key_h ^ w);
+        key_h = mtl_mix32(key_h ^ h);
+        key_h = mtl_mix32(key_h ^ t->format);
+        key_h = mtl_mix32(key_h ^ t->control1);
+        key_h = mtl_mix32(key_h ^ t->control3);
+        const u32 ht_mask = MTL_HT_CAP(MTL_TEX_CACHE) - 1u;
+        u32 ht_pos = key_h & ht_mask;
+        found = -1;
+        for (u32 n = 0; n < MTL_HT_CAP(MTL_TEX_CACHE); n++) {
+            const u32 v = s_tex_ht[ht_pos];
+            if (!v) break;
+            const u32 i = v - 1u;
+            const MtlTexEntry* e = &s_tex_cache[i];
+            if (e->ea == ea && e->w == w && e->h == h && e->format == t->format &&
+                e->control1 == t->control1 && e->control3 == t->control3) {
+                found = (int)i;
+                break;
+            }
+            ht_pos = (ht_pos + 1u) & ht_mask;
         }
-        ht_pos = (ht_pos + 1u) & ht_mask;
+        if (found < 0 && s_tex_count >= MTL_TEX_CACHE) { s_caches_full = 1; return -1; }
     }
-    if (found < 0 && s_tex_count >= MTL_TEX_CACHE) { s_caches_full = 1; return -1; }
 
     /* A full cache can reject a miss before hashing the guest bytes; an
      * existing entry needs the checksum to notice in-place animation. */
@@ -1179,7 +1207,12 @@ static int tex_slot_for(const rsx_texture_state* t)
             if (!fresh) return -1;
             e->tex = fresh; e->csum = csum;
         }
-        return e->tex ? found : -1;
+        if (!e->tex) return -1;
+        s_tex_last_ea = ea; s_tex_last_w = w; s_tex_last_h = h;
+        s_tex_last_format = t->format; s_tex_last_control1 = t->control1;
+        s_tex_last_control3 = t->control3; s_tex_last_span = span;
+        s_tex_last_slot = found;
+        return found;
     }
 
     id<MTLTexture> tex = upload_texture(vm_base + ea, w, h, fmt, t->control1,
@@ -1194,7 +1227,12 @@ static int tex_slot_for(const rsx_texture_state* t)
     u32 probe = key_h & probe_mask;
     while (s_tex_ht[probe]) probe = (probe + 1u) & probe_mask;
     s_tex_ht[probe] = slot + 1u;
-    return tex ? (int)slot : -1;
+    if (!tex) return -1;
+    s_tex_last_ea = ea; s_tex_last_w = w; s_tex_last_h = h;
+    s_tex_last_format = t->format; s_tex_last_control1 = t->control1;
+    s_tex_last_control3 = t->control3; s_tex_last_span = span;
+    s_tex_last_slot = (int)slot;
+    return (int)slot;
 }
 
 /* NV4097_SET_TEXTURE_ADDRESS wrap field (one per axis): 1 = WRAP, 2 =
@@ -1230,13 +1268,20 @@ static int samp_slot_for(const rsx_texture_state* t)
     const u64 key = (u64)minf | ((u64)magf << 3)
                   | ((u64)(t->address & 0x000F0F0Fu) << 6)
                   | ((u64)lod << 26);
+    if (s_samp_last_slot >= 0 && (u32)s_samp_last_slot < s_samp_count &&
+        s_samp_cache[s_samp_last_slot].key == key)
+        return s_samp_last_slot;
     const u32 ht_mask = MTL_HT_CAP(MTL_SAMP_CACHE) - 1u;
-    u32 ht_pos = mtl_mix64(key) & ht_mask;
+    const u32 key_mix = mtl_mix64(key);
+    u32 ht_pos = key_mix & ht_mask;
     for (u32 n = 0; n < MTL_HT_CAP(MTL_SAMP_CACHE); n++) {
         const u32 v = s_samp_ht[ht_pos];
         if (!v) break;
         const u32 i = v - 1u;
-        if (s_samp_cache[i].key == key) return (int)i;
+        if (s_samp_cache[i].key == key) {
+            s_samp_last_slot = (int)i;
+            return (int)i;
+        }
         ht_pos = (ht_pos + 1u) & ht_mask;
     }
     if (s_samp_count >= MTL_SAMP_CACHE) return -1;
@@ -1268,9 +1313,10 @@ static int samp_slot_for(const rsx_texture_state* t)
     s_samp_cache[slot].key  = key;
     s_samp_cache[slot].samp = samp;
     const u32 probe_mask = MTL_HT_CAP(MTL_SAMP_CACHE) - 1u;
-    u32 probe = mtl_mix64(key) & probe_mask;
+    u32 probe = key_mix & probe_mask;
     while (s_samp_ht[probe]) probe = (probe + 1u) & probe_mask;
     s_samp_ht[probe] = slot + 1u;
+    s_samp_last_slot = (int)slot;
     return (int)slot;
 }
 
@@ -1354,11 +1400,19 @@ static u32 current_rt_off(const rsx_state* st, u32* out_w, u32* out_h, u32 out_m
 }
 
 /* The registry slot holding a live texture for this raw offset, or -1. */
+static int s_surf_last_slot = -1;
 static int surface_find(u32 off)
 {
     if (!off) return -1;
+    if (s_surf_last_slot >= 0 && (u32)s_surf_last_slot < s_surf_count) {
+        const MtlSurface* s = &s_surf[s_surf_last_slot];
+        if (s->tex && s->off == off) return s_surf_last_slot;
+    }
     for (u32 i = 0; i < s_surf_count; i++)
-        if (s_surf[i].tex && s_surf[i].off == off) return (int)i;
+        if (s_surf[i].tex && s_surf[i].off == off) {
+            s_surf_last_slot = (int)i;
+            return (int)i;
+        }
     return -1;
 }
 
@@ -1440,10 +1494,17 @@ static id<MTLTexture> zeta_get(u32 off, u32 w, u32 h)
  * shader and texture caches, slot-stable for the whole frame, because a draw
  * record holds the slot index. A recreated surface bumps its generation, so
  * the views cut from the old texture simply stop matching. */
+static int s_rtview_last_slot = -1;
 static int rtview_for(int surf, u32 control1, u32 format)
 {
     MtlSurface* s = &s_surf[surf];
     if (!s->tex) return -1;
+    if (s_rtview_last_slot >= 0 && (u32)s_rtview_last_slot < s_rtview_count) {
+        const MtlRtView* v = &s_rtview[s_rtview_last_slot];
+        if (v->view && v->surf == surf && v->gen == s->gen &&
+            v->control1 == control1 && v->format == format)
+            return s_rtview_last_slot;
+    }
     u32 key_h = mtl_mix32((u32)surf);
     key_h = mtl_mix32(key_h ^ s->gen);
     key_h = mtl_mix32(key_h ^ control1);
@@ -1456,8 +1517,11 @@ static int rtview_for(int surf, u32 control1, u32 format)
         const u32 i = b - 1u;
         const MtlRtView* v = &s_rtview[i];
         if (v->surf == surf && v->gen == s->gen &&
-            v->control1 == control1 && v->format == format)
-            return v->view ? (int)i : -1;
+            v->control1 == control1 && v->format == format) {
+            if (!v->view) return -1;
+            s_rtview_last_slot = (int)i;
+            return (int)i;
+        }
         ht_pos = (ht_pos + 1u) & ht_mask;
     }
     if (s_rtview_count >= MTL_RTVIEW_CACHE) { s_caches_full = 1; return -1; }
@@ -1486,7 +1550,9 @@ static int rtview_for(int surf, u32 control1, u32 format)
     u32 probe = key_h & probe_mask;
     while (s_rtview_ht[probe]) probe = (probe + 1u) & probe_mask;
     s_rtview_ht[probe] = slot + 1u;
-    return view ? (int)slot : -1;
+    if (!view) return -1;
+    s_rtview_last_slot = (int)slot;
+    return (int)slot;
 }
 
 /* Is this offset one of the colour targets the record itself renders into?
@@ -1639,6 +1705,7 @@ typedef struct { MtlDsKey key; id<MTLDepthStencilState> state; } MtlDsEntry;
 static MtlDsEntry s_ds_cache[MTL_DS_CACHE];
 static u32        s_ds_count;
 static u32        s_ds_ht[MTL_HT_CAP(MTL_DS_CACHE)];
+static int        s_ds_last_slot = -1;
 
 static int ds_slot_for(const rsx_state* st)
 {
@@ -1653,6 +1720,9 @@ static int ds_slot_for(const rsx_state* st)
     key.op_fail      = st->stencil_op_fail;
     key.op_zfail     = st->stencil_op_zfail;
     key.op_zpass     = st->stencil_op_zpass;
+    if (s_ds_last_slot >= 0 && (u32)s_ds_last_slot < s_ds_count &&
+        memcmp(&s_ds_cache[s_ds_last_slot].key, &key, sizeof key) == 0)
+        return s_ds_last_slot;
 
     u32 key_h = mtl_mix32(((u32)key.depth_test << 16) |
                           ((u32)key.depth_mask << 8) | key.stencil_test);
@@ -1668,7 +1738,10 @@ static int ds_slot_for(const rsx_state* st)
         const u32 v = s_ds_ht[ht_pos];
         if (!v) break;
         const u32 i = v - 1u;
-        if (memcmp(&s_ds_cache[i].key, &key, sizeof key) == 0) return (int)i;
+        if (memcmp(&s_ds_cache[i].key, &key, sizeof key) == 0) {
+            s_ds_last_slot = (int)i;
+            return (int)i;
+        }
         ht_pos = (ht_pos + 1u) & ht_mask;
     }
     if (s_ds_count >= MTL_DS_CACHE) { s_caches_full = 1; return -1; }
@@ -1712,6 +1785,7 @@ static int ds_slot_for(const rsx_state* st)
     u32 probe = key_h & probe_mask;
     while (s_ds_ht[probe]) probe = (probe + 1u) & probe_mask;
     s_ds_ht[probe] = slot + 1u;
+    s_ds_last_slot = (int)slot;
     return (int)slot;
 }
 
@@ -1889,13 +1963,13 @@ static MTLVertexDescriptor* vertex_descriptor(void)
     return vd;
 }
 
-static id<MTLRenderPipelineState> pso_for(const MtlDraw* d, MTLPixelFormat color_pf,
-                                          u32 nrt)
+static id<MTLRenderPipelineState> pso_for(const MtlDraw* d, u32 blend,
+                                          MTLPixelFormat color_pf, u32 nrt)
 {
     MtlPsoKey key;
     memset(&key, 0, sizeof key);
     key.vs = d->vs_idx; key.fs = d->fs_idx;
-    key.blend = blend_key(d); key.cmask = d->color_mask;
+    key.blend = blend; key.cmask = d->color_mask;
     key.color_pf = (u32)color_pf; key.nrt = nrt;
     u32 key_h = mtl_mix32(((u32)key.vs << 16) ^ (u32)key.fs);
     key_h = mtl_mix32(key_h ^ key.blend);
@@ -1922,7 +1996,8 @@ static id<MTLRenderPipelineState> pso_for(const MtlDraw* d, MTLPixelFormat color
         pd.vertexFunction   = [s_shader_lib newFunctionWithName:@"vs_main"];
         pd.fragmentFunction = [s_shader_lib newFunctionWithName:@"fs_main"];
     }
-    pd.vertexDescriptor = vertex_descriptor();
+    if (!s_vertex_desc) s_vertex_desc = vertex_descriptor();
+    pd.vertexDescriptor = s_vertex_desc;
     /* A depth/stencil attachment is bound on every pass -- the shared one for
      * the display, the target's own zeta for an offscreen surface, both
      * MTL_DEPTH_FORMAT -- so every pipeline declares it; whether a draw tests
@@ -2172,7 +2247,7 @@ static void encode_draw(id<MTLRenderCommandEncoder> enc, const MtlDraw* d,
         ps->pso_blend == blend && ps->pso_cmask == d->color_mask) {
         pso = ps->pso;              /* same pipeline as the previous draw */
     } else {
-        pso = pso_for(d, ps->color_pf, ps->nrt);
+        pso = pso_for(d, blend, ps->color_pf, ps->nrt);
         if (!pso) return;
         ps->pso_vs = (u32)d->vs_idx;
         ps->pso_fs = (u32)d->fs_idx;
@@ -2381,6 +2456,7 @@ typedef struct { u64 key; id<MTLSamplerState> samp; } EngSampler;
 static EngSampler s_eng_samp[ENG_MAX_SAMPLERS];
 static u32 s_eng_samp_count;
 static u32 s_eng_samp_ht[ENG_MAX_SAMPLERS * 2];
+static int s_eng_samp_last_slot = -1;
 
 typedef struct { u32 surface, remap, format, view; } EngView;
 static EngView s_eng_view[ENG_MAX_VIEWS];
@@ -2932,13 +3008,21 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d)
                   | ((u64)d->wrap_r << 12)
                   | ((u64)(u32)(d->min_lod * 256.0f) << 16)
                   | ((u64)(u32)(d->max_lod * 256.0f) << 32);
+    if (s_eng_samp_last_slot >= 0 &&
+        (u32)s_eng_samp_last_slot < s_eng_samp_count &&
+        s_eng_samp[s_eng_samp_last_slot].key == key)
+        return s_eng_samp_last_slot;
     const u32 ht_mask = (u32)(ENG_MAX_SAMPLERS * 2 - 1);
-    u32 ht_pos = mtl_mix64(key) & ht_mask;
+    const u32 key_mix = mtl_mix64(key);
+    u32 ht_pos = key_mix & ht_mask;
     for (u32 n = 0; n < (u32)(ENG_MAX_SAMPLERS * 2); n++) {
         const u32 v = s_eng_samp_ht[ht_pos];
         if (!v) break;
         const u32 i = v - 1u;
-        if (s_eng_samp[i].key == key) return (int)i;
+        if (s_eng_samp[i].key == key) {
+            s_eng_samp_last_slot = (int)i;
+            return (int)i;
+        }
         ht_pos = (ht_pos + 1u) & ht_mask;
     }
     if (s_eng_samp_count >= ENG_MAX_SAMPLERS) return -1;
@@ -2961,9 +3045,10 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d)
     const u32 slot = s_eng_samp_count++;
     s_eng_samp[slot].key  = key;
     s_eng_samp[slot].samp = s;
-    u32 probe = mtl_mix64(key) & ht_mask;
+    u32 probe = key_mix & ht_mask;
     while (s_eng_samp_ht[probe]) probe = (probe + 1u) & ht_mask;
     s_eng_samp_ht[probe] = slot + 1u;
+    s_eng_samp_last_slot = (int)slot;
     return (int)slot;
 }
 
@@ -3095,6 +3180,12 @@ static void eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
  * redundant Metal calls while binding the first draw of each pass in full. */
 typedef struct {
     u32 pipeline;
+    __unsafe_unretained id<MTLDepthStencilState> ds;
+    int have_ds;
+    MTLCullMode cull;
+    MTLWinding winding;
+    int have_cull;
+    int have_winding;
     int have_stencil_ref;
     u32 stencil_ref;
     int have_viewport;
@@ -3130,10 +3221,22 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
     if (!p->pso) return;
     if (ps->pipeline != r->pipeline) {
         [enc setRenderPipelineState:p->pso];
-        [enc setDepthStencilState:p->ds];
-        [enc setCullMode:p->cull];
-        [enc setFrontFacingWinding:p->winding];
         ps->pipeline = r->pipeline;
+    }
+    if (!ps->have_ds || ps->ds != p->ds) {
+        [enc setDepthStencilState:p->ds];
+        ps->ds = p->ds;
+        ps->have_ds = 1;
+    }
+    if (!ps->have_cull || ps->cull != p->cull) {
+        [enc setCullMode:p->cull];
+        ps->cull = p->cull;
+        ps->have_cull = 1;
+    }
+    if (!ps->have_winding || ps->winding != p->winding) {
+        [enc setFrontFacingWinding:p->winding];
+        ps->winding = p->winding;
+        ps->have_winding = 1;
     }
     if (!ps->have_stencil_ref || ps->stencil_ref != r->stencil_ref) {
         [enc setStencilReferenceValue:r->stencil_ref];
@@ -3689,6 +3792,7 @@ void rsx_metal_backend_shutdown(void)
         clear_caches();
         release_surfaces();
         s_shader_lib = nil;
+        s_vertex_desc = nil;
         s_null_tex   = nil;
         s_default_sampler = nil;
         s_ds_default = nil;

@@ -38,6 +38,12 @@
 #include <string>
 #include <vector>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MSL_COLD __attribute__((noinline, cold))
+#else
+#define MSL_COLD
+#endif
+
 namespace {
 
 /* Length of `s` capped at `limit`: a long compiler diagnostic is truncated to
@@ -48,7 +54,10 @@ size_t bounded_len(const char* s, size_t limit)
     return end ? (size_t)(end - s) : limit;
 }
 
-void put_log(char* log, u32 log_size, const char* what, const char* detail)
+/* Only ever reached from an error path; keep its string handling out of line
+ * so the successful translation path stays small. */
+static MSL_COLD void put_log(char* log, u32 log_size, const char* what,
+                             const char* detail)
 {
     if (!log || log_size == 0) return;
     const size_t cap = (size_t)log_size - 1u;
@@ -180,12 +189,15 @@ bool spirv_to_msl(const std::vector<unsigned int>& spirv, char* out, u32 out_siz
         goto done;
     }
     {
-        const size_t len = strlen(msl);
-        if (len + 1 > out_size) {
+        /* One bounded scan both measures the string and checks it fits the
+         * caller's buffer, instead of strlen walking a long MSL past the end
+         * of a buffer that was going to reject it anyway. */
+        const char* const nul = (const char*)memchr(msl, '\0', out_size);
+        if (!nul) {
             put_log(log, log_size, "MSL output buffer too small", nullptr);
             goto done;
         }
-        memcpy(out, msl, len + 1);
+        memcpy(out, msl, (size_t)(nul - msl) + 1u);
     }
     ok = true;
 done:

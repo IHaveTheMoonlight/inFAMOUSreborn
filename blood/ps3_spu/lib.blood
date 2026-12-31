@@ -4,6 +4,8 @@ namespace ps3_spu
 // Cell SPU Runtime Package Constants
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn package_ready() -> bool {
     true
 }

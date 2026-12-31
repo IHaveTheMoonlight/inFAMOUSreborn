@@ -492,14 +492,20 @@ pub fn native_spu_gather_bits_batch(
                 | (std.simd.u8x32.lane(l3, 16u64).to_u32() << 7u32)
             let lo7 = (q3[4] + q3[5] + q3[6] + q3[7]).to_u32()
                 | (std.simd.u8x32.lane(l3, 24u64).to_u32() << 7u32)
-            out_masks[i] = (hi0 << 8u32) | lo0
-            out_masks[i + 1u64] = (hi1 << 8u32) | lo1
-            out_masks[i + 2u64] = (hi2 << 8u32) | lo2
-            out_masks[i + 3u64] = (hi3 << 8u32) | lo3
-            out_masks[i + 4u64] = (hi4 << 8u32) | lo4
-            out_masks[i + 5u64] = (hi5 << 8u32) | lo5
-            out_masks[i + 6u64] = (hi6 << 8u32) | lo6
-            out_masks[i + 7u64] = (hi7 << 8u32) | lo7
+            std.simd.u32x8.store_slice(
+                std.simd.u32x8.from_array([
+                    (hi0 << 8u32) | lo0,
+                    (hi1 << 8u32) | lo1,
+                    (hi2 << 8u32) | lo2,
+                    (hi3 << 8u32) | lo3,
+                    (hi4 << 8u32) | lo4,
+                    (hi5 << 8u32) | lo5,
+                    (hi6 << 8u32) | lo6,
+                    (hi7 << 8u32) | lo7,
+                ]),
+                mut out_masks,
+                i,
+            )
             i += 8u64
             off += 128u64
         }
@@ -528,10 +534,16 @@ pub fn native_spu_gather_bits_batch(
                 | (std.simd.u8x32.lane(l1, 16u64).to_u32() << 7u32)
             let lo3 = (q1[4] + q1[5] + q1[6] + q1[7]).to_u32()
                 | (std.simd.u8x32.lane(l1, 24u64).to_u32() << 7u32)
-            out_masks[i] = (hi0 << 8u32) | lo0
-            out_masks[i + 1u64] = (hi1 << 8u32) | lo1
-            out_masks[i + 2u64] = (hi2 << 8u32) | lo2
-            out_masks[i + 3u64] = (hi3 << 8u32) | lo3
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.from_array([
+                    (hi0 << 8u32) | lo0,
+                    (hi1 << 8u32) | lo1,
+                    (hi2 << 8u32) | lo2,
+                    (hi3 << 8u32) | lo3,
+                ]),
+                mut out_masks,
+                i,
+            )
             i += 4u64
             off += 64u64
         }
@@ -572,14 +584,20 @@ pub fn native_spu_gather_bits_batch(
             let d1 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, v1 & one32, w))
             let d2 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, v2 & one32, w))
             let d3 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, v3 & one32, w))
-            out_masks[i] = (d0[0] + d0[1] + d0[2] + d0[3]).to_u32()
-            out_masks[i + 1u64] = (d0[4] + d0[5] + d0[6] + d0[7]).to_u32()
-            out_masks[i + 2u64] = (d1[0] + d1[1] + d1[2] + d1[3]).to_u32()
-            out_masks[i + 3u64] = (d1[4] + d1[5] + d1[6] + d1[7]).to_u32()
-            out_masks[i + 4u64] = (d2[0] + d2[1] + d2[2] + d2[3]).to_u32()
-            out_masks[i + 5u64] = (d2[4] + d2[5] + d2[6] + d2[7]).to_u32()
-            out_masks[i + 6u64] = (d3[0] + d3[1] + d3[2] + d3[3]).to_u32()
-            out_masks[i + 7u64] = (d3[4] + d3[5] + d3[6] + d3[7]).to_u32()
+            std.simd.u32x8.store_slice(
+                std.simd.u32x8.from_array([
+                    (d0[0] + d0[1] + d0[2] + d0[3]).to_u32(),
+                    (d0[4] + d0[5] + d0[6] + d0[7]).to_u32(),
+                    (d1[0] + d1[1] + d1[2] + d1[3]).to_u32(),
+                    (d1[4] + d1[5] + d1[6] + d1[7]).to_u32(),
+                    (d2[0] + d2[1] + d2[2] + d2[3]).to_u32(),
+                    (d2[4] + d2[5] + d2[6] + d2[7]).to_u32(),
+                    (d3[0] + d3[1] + d3[2] + d3[3]).to_u32(),
+                    (d3[4] + d3[5] + d3[6] + d3[7]).to_u32(),
+                ]),
+                mut out_masks,
+                i,
+            )
             i += 8u64
             off += 128u64
         }
@@ -588,10 +606,16 @@ pub fn native_spu_gather_bits_batch(
             let v1 = std.simd.u8x32.load(in_buf, off + 32u64)
             let d0 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, v0 & one32, w))
             let d1 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, v1 & one32, w))
-            out_masks[i] = (d0[0] + d0[1] + d0[2] + d0[3]).to_u32()
-            out_masks[i + 1u64] = (d0[4] + d0[5] + d0[6] + d0[7]).to_u32()
-            out_masks[i + 2u64] = (d1[0] + d1[1] + d1[2] + d1[3]).to_u32()
-            out_masks[i + 3u64] = (d1[4] + d1[5] + d1[6] + d1[7]).to_u32()
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.from_array([
+                    (d0[0] + d0[1] + d0[2] + d0[3]).to_u32(),
+                    (d0[4] + d0[5] + d0[6] + d0[7]).to_u32(),
+                    (d1[0] + d1[1] + d1[2] + d1[3]).to_u32(),
+                    (d1[4] + d1[5] + d1[6] + d1[7]).to_u32(),
+                ]),
+                mut out_masks,
+                i,
+            )
             i += 4u64
             off += 64u64
         }
@@ -625,22 +649,28 @@ pub fn native_spu_gather_bits_batch(
             let d1 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, l1, w))
             let d2 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, l2, w))
             let d3 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, l3, w))
-            out_masks[i] = (d0[0] + d0[1] + d0[2] + d0[3]).to_u32()
-                | (std.simd.u8x32.lane(l0, 1u64).to_u32() << 7u32)
-            out_masks[i + 1u64] = (d0[4] + d0[5] + d0[6] + d0[7]).to_u32()
-                | (std.simd.u8x32.lane(l0, 17u64).to_u32() << 7u32)
-            out_masks[i + 2u64] = (d1[0] + d1[1] + d1[2] + d1[3]).to_u32()
-                | (std.simd.u8x32.lane(l1, 1u64).to_u32() << 7u32)
-            out_masks[i + 3u64] = (d1[4] + d1[5] + d1[6] + d1[7]).to_u32()
-                | (std.simd.u8x32.lane(l1, 17u64).to_u32() << 7u32)
-            out_masks[i + 4u64] = (d2[0] + d2[1] + d2[2] + d2[3]).to_u32()
-                | (std.simd.u8x32.lane(l2, 1u64).to_u32() << 7u32)
-            out_masks[i + 5u64] = (d2[4] + d2[5] + d2[6] + d2[7]).to_u32()
-                | (std.simd.u8x32.lane(l2, 17u64).to_u32() << 7u32)
-            out_masks[i + 6u64] = (d3[0] + d3[1] + d3[2] + d3[3]).to_u32()
-                | (std.simd.u8x32.lane(l3, 1u64).to_u32() << 7u32)
-            out_masks[i + 7u64] = (d3[4] + d3[5] + d3[6] + d3[7]).to_u32()
-                | (std.simd.u8x32.lane(l3, 17u64).to_u32() << 7u32)
+            std.simd.u32x8.store_slice(
+                std.simd.u32x8.from_array([
+                    (d0[0] + d0[1] + d0[2] + d0[3]).to_u32()
+                        | (std.simd.u8x32.lane(l0, 1u64).to_u32() << 7u32),
+                    (d0[4] + d0[5] + d0[6] + d0[7]).to_u32()
+                        | (std.simd.u8x32.lane(l0, 17u64).to_u32() << 7u32),
+                    (d1[0] + d1[1] + d1[2] + d1[3]).to_u32()
+                        | (std.simd.u8x32.lane(l1, 1u64).to_u32() << 7u32),
+                    (d1[4] + d1[5] + d1[6] + d1[7]).to_u32()
+                        | (std.simd.u8x32.lane(l1, 17u64).to_u32() << 7u32),
+                    (d2[0] + d2[1] + d2[2] + d2[3]).to_u32()
+                        | (std.simd.u8x32.lane(l2, 1u64).to_u32() << 7u32),
+                    (d2[4] + d2[5] + d2[6] + d2[7]).to_u32()
+                        | (std.simd.u8x32.lane(l2, 17u64).to_u32() << 7u32),
+                    (d3[0] + d3[1] + d3[2] + d3[3]).to_u32()
+                        | (std.simd.u8x32.lane(l3, 1u64).to_u32() << 7u32),
+                    (d3[4] + d3[5] + d3[6] + d3[7]).to_u32()
+                        | (std.simd.u8x32.lane(l3, 17u64).to_u32() << 7u32),
+                ]),
+                mut out_masks,
+                i,
+            )
             i += 8u64
             off += 128u64
         }
@@ -651,14 +681,20 @@ pub fn native_spu_gather_bits_batch(
             let l1 = v1 & one32
             let d0 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, l0, w))
             let d1 = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero8, l1, w))
-            out_masks[i] = (d0[0] + d0[1] + d0[2] + d0[3]).to_u32()
-                | (std.simd.u8x32.lane(l0, 1u64).to_u32() << 7u32)
-            out_masks[i + 1u64] = (d0[4] + d0[5] + d0[6] + d0[7]).to_u32()
-                | (std.simd.u8x32.lane(l0, 17u64).to_u32() << 7u32)
-            out_masks[i + 2u64] = (d1[0] + d1[1] + d1[2] + d1[3]).to_u32()
-                | (std.simd.u8x32.lane(l1, 1u64).to_u32() << 7u32)
-            out_masks[i + 3u64] = (d1[4] + d1[5] + d1[6] + d1[7]).to_u32()
-                | (std.simd.u8x32.lane(l1, 17u64).to_u32() << 7u32)
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.from_array([
+                    (d0[0] + d0[1] + d0[2] + d0[3]).to_u32()
+                        | (std.simd.u8x32.lane(l0, 1u64).to_u32() << 7u32),
+                    (d0[4] + d0[5] + d0[6] + d0[7]).to_u32()
+                        | (std.simd.u8x32.lane(l0, 17u64).to_u32() << 7u32),
+                    (d1[0] + d1[1] + d1[2] + d1[3]).to_u32()
+                        | (std.simd.u8x32.lane(l1, 1u64).to_u32() << 7u32),
+                    (d1[4] + d1[5] + d1[6] + d1[7]).to_u32()
+                        | (std.simd.u8x32.lane(l1, 17u64).to_u32() << 7u32),
+                ]),
+                mut out_masks,
+                i,
+            )
             i += 4u64
             off += 64u64
         }
@@ -733,22 +769,28 @@ pub fn native_spu_absdb_sum2i_batch(
         let s1 = std.simd.u8x32.usdot(zero8, d1, ones8)
         let s2 = std.simd.u8x32.usdot(zero8, d2, ones8)
         let s3 = std.simd.u8x32.usdot(zero8, d3, ones8)
-        out_sad[i] = (std.simd.i32x8.lane(s0, 0u64) + std.simd.i32x8.lane(s0, 1u64)
-            + std.simd.i32x8.lane(s0, 2u64) + std.simd.i32x8.lane(s0, 3u64)).to_u32()
-        out_sad[i + 1u64] = (std.simd.i32x8.lane(s0, 4u64) + std.simd.i32x8.lane(s0, 5u64)
-            + std.simd.i32x8.lane(s0, 6u64) + std.simd.i32x8.lane(s0, 7u64)).to_u32()
-        out_sad[i + 2u64] = (std.simd.i32x8.lane(s1, 0u64) + std.simd.i32x8.lane(s1, 1u64)
-            + std.simd.i32x8.lane(s1, 2u64) + std.simd.i32x8.lane(s1, 3u64)).to_u32()
-        out_sad[i + 3u64] = (std.simd.i32x8.lane(s1, 4u64) + std.simd.i32x8.lane(s1, 5u64)
-            + std.simd.i32x8.lane(s1, 6u64) + std.simd.i32x8.lane(s1, 7u64)).to_u32()
-        out_sad[i + 4u64] = (std.simd.i32x8.lane(s2, 0u64) + std.simd.i32x8.lane(s2, 1u64)
-            + std.simd.i32x8.lane(s2, 2u64) + std.simd.i32x8.lane(s2, 3u64)).to_u32()
-        out_sad[i + 5u64] = (std.simd.i32x8.lane(s2, 4u64) + std.simd.i32x8.lane(s2, 5u64)
-            + std.simd.i32x8.lane(s2, 6u64) + std.simd.i32x8.lane(s2, 7u64)).to_u32()
-        out_sad[i + 6u64] = (std.simd.i32x8.lane(s3, 0u64) + std.simd.i32x8.lane(s3, 1u64)
-            + std.simd.i32x8.lane(s3, 2u64) + std.simd.i32x8.lane(s3, 3u64)).to_u32()
-        out_sad[i + 7u64] = (std.simd.i32x8.lane(s3, 4u64) + std.simd.i32x8.lane(s3, 5u64)
-            + std.simd.i32x8.lane(s3, 6u64) + std.simd.i32x8.lane(s3, 7u64)).to_u32()
+        std.simd.u32x8.store_slice(
+            std.simd.u32x8.from_array([
+                (std.simd.i32x8.lane(s0, 0u64) + std.simd.i32x8.lane(s0, 1u64)
+                    + std.simd.i32x8.lane(s0, 2u64) + std.simd.i32x8.lane(s0, 3u64)).to_u32(),
+                (std.simd.i32x8.lane(s0, 4u64) + std.simd.i32x8.lane(s0, 5u64)
+                    + std.simd.i32x8.lane(s0, 6u64) + std.simd.i32x8.lane(s0, 7u64)).to_u32(),
+                (std.simd.i32x8.lane(s1, 0u64) + std.simd.i32x8.lane(s1, 1u64)
+                    + std.simd.i32x8.lane(s1, 2u64) + std.simd.i32x8.lane(s1, 3u64)).to_u32(),
+                (std.simd.i32x8.lane(s1, 4u64) + std.simd.i32x8.lane(s1, 5u64)
+                    + std.simd.i32x8.lane(s1, 6u64) + std.simd.i32x8.lane(s1, 7u64)).to_u32(),
+                (std.simd.i32x8.lane(s2, 0u64) + std.simd.i32x8.lane(s2, 1u64)
+                    + std.simd.i32x8.lane(s2, 2u64) + std.simd.i32x8.lane(s2, 3u64)).to_u32(),
+                (std.simd.i32x8.lane(s2, 4u64) + std.simd.i32x8.lane(s2, 5u64)
+                    + std.simd.i32x8.lane(s2, 6u64) + std.simd.i32x8.lane(s2, 7u64)).to_u32(),
+                (std.simd.i32x8.lane(s3, 0u64) + std.simd.i32x8.lane(s3, 1u64)
+                    + std.simd.i32x8.lane(s3, 2u64) + std.simd.i32x8.lane(s3, 3u64)).to_u32(),
+                (std.simd.i32x8.lane(s3, 4u64) + std.simd.i32x8.lane(s3, 5u64)
+                    + std.simd.i32x8.lane(s3, 6u64) + std.simd.i32x8.lane(s3, 7u64)).to_u32(),
+            ]),
+            mut out_sad,
+            i,
+        )
         i += 8u64
         off += 128u64
     }
@@ -767,14 +809,20 @@ pub fn native_spu_absdb_sum2i_batch(
         )
         let s0 = std.simd.u8x32.usdot(zero8, d0, ones8)
         let s1 = std.simd.u8x32.usdot(zero8, d1, ones8)
-        out_sad[i] = (std.simd.i32x8.lane(s0, 0u64) + std.simd.i32x8.lane(s0, 1u64)
-            + std.simd.i32x8.lane(s0, 2u64) + std.simd.i32x8.lane(s0, 3u64)).to_u32()
-        out_sad[i + 1u64] = (std.simd.i32x8.lane(s0, 4u64) + std.simd.i32x8.lane(s0, 5u64)
-            + std.simd.i32x8.lane(s0, 6u64) + std.simd.i32x8.lane(s0, 7u64)).to_u32()
-        out_sad[i + 2u64] = (std.simd.i32x8.lane(s1, 0u64) + std.simd.i32x8.lane(s1, 1u64)
-            + std.simd.i32x8.lane(s1, 2u64) + std.simd.i32x8.lane(s1, 3u64)).to_u32()
-        out_sad[i + 3u64] = (std.simd.i32x8.lane(s1, 4u64) + std.simd.i32x8.lane(s1, 5u64)
-            + std.simd.i32x8.lane(s1, 6u64) + std.simd.i32x8.lane(s1, 7u64)).to_u32()
+        std.simd.u32x4.store_slice(
+            std.simd.u32x4.from_array([
+                (std.simd.i32x8.lane(s0, 0u64) + std.simd.i32x8.lane(s0, 1u64)
+                    + std.simd.i32x8.lane(s0, 2u64) + std.simd.i32x8.lane(s0, 3u64)).to_u32(),
+                (std.simd.i32x8.lane(s0, 4u64) + std.simd.i32x8.lane(s0, 5u64)
+                    + std.simd.i32x8.lane(s0, 6u64) + std.simd.i32x8.lane(s0, 7u64)).to_u32(),
+                (std.simd.i32x8.lane(s1, 0u64) + std.simd.i32x8.lane(s1, 1u64)
+                    + std.simd.i32x8.lane(s1, 2u64) + std.simd.i32x8.lane(s1, 3u64)).to_u32(),
+                (std.simd.i32x8.lane(s1, 4u64) + std.simd.i32x8.lane(s1, 5u64)
+                    + std.simd.i32x8.lane(s1, 6u64) + std.simd.i32x8.lane(s1, 7u64)).to_u32(),
+            ]),
+            mut out_sad,
+            i,
+        )
         i += 4u64
         off += 64u64
     }

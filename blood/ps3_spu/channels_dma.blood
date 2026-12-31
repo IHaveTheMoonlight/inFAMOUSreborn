@@ -76,6 +76,8 @@ pub fn SpuRuntimeState.new() -> SpuRuntimeState {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_set_pending_event(mut rt: SpuRuntimeState, d1: u32, d2: u32, d3: u32) {
     rt.pending_evt[0] = d1
     rt.pending_evt[1] = d2
@@ -83,10 +85,14 @@ pub fn spu_set_pending_event(mut rt: SpuRuntimeState, d1: u32, d2: u32, d3: u32)
     rt.pending_evt_valid = true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_clear_pending_event(mut rt: SpuRuntimeState) {
     rt.pending_evt_valid = false
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_dec_advance(mut rt: SpuRuntimeState, elapsed_ns: u64) {
     rt.now_ns = rt.now_ns + elapsed_ns
@@ -178,36 +184,42 @@ pub fn SpuCoherencyTracker.unregister(mut coh: SpuCoherencyTracker, spu_id: u32)
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn mfc_is_get(cmd: u32) -> bool {
     (cmd & 0x40u32) != 0u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn mfc_is_put(cmd: u32) -> bool {
     (cmd & 0x60u32) == 0x20u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn mfc_is_list(cmd: u32) -> bool {
     (cmd & 0x04u32) != 0u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn mfc_is_barrier(cmd: u32) -> bool {
     (cmd & 0x01u32) != 0u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn mfc_is_fence(cmd: u32) -> bool {
     (cmd & 0x02u32) != 0u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn mfc_is_atomic(cmd: u32) -> bool {
     cmd >= 0xB0u32 && (
@@ -219,6 +231,7 @@ pub fn mfc_is_atomic(cmd: u32) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_channel_is_mfc(ch: u32) -> bool {
     // Channels 9, 12, and 16..=27 -> bitmask 0x0FFF1200
@@ -857,6 +870,7 @@ pub fn mfc_execute_cmd(
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_poll_reservation_lost(
     mut spu: ps3_cpu_state.SpuContext,
@@ -886,12 +900,14 @@ pub fn spu_in_mbox_push(mut spu: ps3_cpu_state.SpuContext, val: u32) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_out_mbox_pop(mut spu: ps3_cpu_state.SpuContext) -> Option<u32> {
     spu.ch_out_mbox.pop()
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_out_intr_mbox_pop(mut spu: ps3_cpu_state.SpuContext) -> Option<u32> {
     spu.ch_out_intr_mbox.pop()
@@ -971,6 +987,7 @@ pub fn spu_wrch(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_rdch_at(
     mut spu: ps3_cpu_state.SpuContext,
@@ -1031,6 +1048,7 @@ pub fn spu_rdch_at(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_rdch(
     mut spu: ps3_cpu_state.SpuContext,
@@ -1042,6 +1060,7 @@ pub fn spu_rdch(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_rchcnt(
     mut spu: ps3_cpu_state.SpuContext,
@@ -1073,15 +1092,21 @@ pub fn spu_rchcnt(
 }
 
 // Architectural SPU fence & stop/halt hooks called directly by lifted Blood SPU code
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_arch_fence() {
     std.sync.fence(std.sync.Ordering.SeqCst)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_stop(mut spu: ps3_cpu_state.SpuContext, code: u32) {
     spu.stop_code = code & 0x3FFFu32
     spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_halt(mut spu: ps3_cpu_state.SpuContext) {
     spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT
 }

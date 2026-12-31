@@ -343,6 +343,9 @@ priv fn wl_hash_slot(fp: u64) -> u64 {
     h2 & 511u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn wl_find_index(reg: SpuWorkloadRegistry, fingerprint: u64) -> Option<u64> {
     if reg.entries.len() <= 512u64 {
         let slot = wl_hash_slot(fingerprint)
@@ -368,6 +371,7 @@ priv fn wl_find_index(reg: SpuWorkloadRegistry, fingerprint: u64) -> Option<u64>
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn wl_hash_publish(mut reg: SpuWorkloadRegistry, fingerprint: u64, idx: u64) {
@@ -416,6 +420,8 @@ pub fn SpuWorkloadRegistry.find(reg: SpuWorkloadRegistry, fingerprint: u64) -> O
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuWorkloadRegistry.count(reg: SpuWorkloadRegistry) -> u64 {
     reg.entries.len()
 }
@@ -589,6 +595,8 @@ pub fn RawSpuManager.new() -> RawSpuManager {
     RawSpuManager { slots }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn RawSpuManager.create(mut mgr: RawSpuManager) -> Result<u32, i32> {
     for i in 0u64..mgr.slots.len() {
         if !mgr.slots[i].used {
@@ -606,12 +614,16 @@ pub fn RawSpuManager.create(mut mgr: RawSpuManager) -> Result<u32, i32> {
     .Err(ps3_core.CELL_ENOMEM)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn RawSpuManager.destroy(mut mgr: RawSpuManager, id: u32) -> i32 {
     if id >= SPU_RAW_COUNT { return ps3_core.CELL_EINVAL }
     mgr.slots[id.to_u64()].used = false
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn RawSpuManager.create_interrupt_tag(mut mgr: RawSpuManager, id: u32, class_id: u32) -> Result<u32, i32> {
     if id >= SPU_RAW_COUNT { return .Err(ps3_core.CELL_EINVAL) }
@@ -620,17 +632,23 @@ pub fn RawSpuManager.create_interrupt_tag(mut mgr: RawSpuManager, id: u32, class
     .Ok(tag)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn RawSpuManager.set_int_mask(mut mgr: RawSpuManager, id: u32, mask: u32) -> i32 {
     if id >= SPU_RAW_COUNT { return ps3_core.CELL_EINVAL }
     mgr.slots[id.to_u64()].int_mask = mask
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn RawSpuManager.get_int_mask(mgr: RawSpuManager, id: u32) -> Result<u32, i32> {
     if id >= SPU_RAW_COUNT { return .Err(ps3_core.CELL_EINVAL) }
     .Ok(mgr.slots[id.to_u64()].int_mask)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn RawSpuManager.set_int_stat(mut mgr: RawSpuManager, id: u32, clear_bits: u32) -> i32 {
     if id >= SPU_RAW_COUNT { return ps3_core.CELL_EINVAL }
     let s = mgr.slots[id.to_u64()].int_stat
@@ -638,12 +656,16 @@ pub fn RawSpuManager.set_int_stat(mut mgr: RawSpuManager, id: u32, clear_bits: u
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn RawSpuManager.get_int_stat(mgr: RawSpuManager, id: u32) -> Result<u32, i32> {
     if id >= SPU_RAW_COUNT { return .Err(ps3_core.CELL_EINVAL) }
     let idx = id.to_u64()
     .Ok(mgr.slots[idx].int_stat & mgr.slots[idx].int_mask)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn RawSpuManager.read_puint_mb(mut mgr: RawSpuManager, id: u32) -> Result<u32, i32> {
     if id >= SPU_RAW_COUNT { return .Err(ps3_core.CELL_EINVAL) }
     let v = mgr.slots[id.to_u64()].ctx.ch_out_intr_mbox.pop() ?? 0u32
@@ -770,6 +792,8 @@ pub fn RawSpuManager.reg_store(
 }
 
 @overflow(wrap)
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn RawSpuManager.reg_load(mut mgr: RawSpuManager, ea: u32) -> Option<u32> {
     let .Some((idx, off)) = raw_slot_index(ea) else { return .None }
     match off {

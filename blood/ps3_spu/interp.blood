@@ -429,14 +429,16 @@ pub fn spu_op_name(op: SpuOp) -> str {
 // Opcode Tables (mirroring spu_interp_tables.inc)
 // ============================================================================
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn sx(v: u32, bits: u32) -> i32 {
     let m = 1u32 << (bits - 1u32)
     ((v ^ m) - m).to_i32()
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn dec_rrr(op4: u32) -> SpuOp {
     match op4 {
@@ -450,7 +452,8 @@ priv fn dec_rrr(op4: u32) -> SpuOp {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn dec_ri18(op7: u32) -> SpuOp {
     match op7 {
@@ -461,7 +464,8 @@ priv fn dec_ri18(op7: u32) -> SpuOp {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn dec_ri16(op9: u32) -> SpuOp {
     match op9 {
@@ -486,7 +490,8 @@ priv fn dec_ri16(op9: u32) -> SpuOp {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn dec_ri10(op8: u32) -> SpuOp {
     match op8 {
@@ -523,7 +528,8 @@ priv fn dec_ri10(op8: u32) -> SpuOp {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn dec_ri8(op10: u32) -> SpuOp {
     match op10 {
@@ -535,7 +541,8 @@ priv fn dec_ri8(op10: u32) -> SpuOp {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn dec_rr(op11: u32) -> SpuOp {
     match op11 {
@@ -665,7 +672,8 @@ priv fn dec_rr(op11: u32) -> SpuOp {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn dec_ri7(op11: u32) -> SpuOp {
     match op11 {
@@ -692,6 +700,7 @@ priv fn dec_ri7(op11: u32) -> SpuOp {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn ls_fetch_u32(ls: [u8], pc: u32) -> u32 {
     std.bytes.load_u32_be(ls, pc.to_u64())
@@ -704,6 +713,7 @@ priv const INTERP_BSWAP4: [u8; 16] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn ls_load_u128(ls: [u8], lsa: u32) -> ps3_core.U128 {
     let a = (lsa & 0x3FFF0u32).to_u64()
@@ -715,6 +725,7 @@ priv fn ls_load_u128(ls: [u8], lsa: u32) -> ps3_core.U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn ls_store_u128(mut ls: [u8], lsa: u32, val: ps3_core.U128) {
     let a = (lsa & 0x3FFF0u32).to_u64()
@@ -729,7 +740,8 @@ priv fn ls_store_u128(mut ls: [u8], lsa: u32, val: ps3_core.U128) {
     std.simd.u8x16.store(sw, mut ls, a)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_decode(insn: u32, pc: u32) -> SpuInsn {
     let rt = (insn & 0x7Fu32).to_u8()

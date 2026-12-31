@@ -2100,40 +2100,42 @@ pub fn spu_dfnma(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_co
 
 @inline(always)
 @budget(max_heap_allocs: 0)
+priv fn df_cmp_mask_to_u128(m: simd<bool, 2>) -> ps3_core.U128 {
+    let ones = std.simd.u64x2.splat(0xFFFFFFFFFFFFFFFFu64)
+    let zeros = std.simd.u64x2.splat(0u64)
+    let arr = std.simd.u64x2.to_array(std.simd.u64x2.select(m, ones, zeros))
+    ps3_core.U128.from_u64s(arr[0], arr[1])
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_dfceq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let m0 = if a.f64_lane(0u64) == b.f64_lane(0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
-    let m1 = if a.f64_lane(1u64) == b.f64_lane(1u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
-    ps3_core.U128.from_u64s(m0, m1)
+    df_cmp_mask_to_u128(to_f64x2(a) == to_f64x2(b))
 }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn spu_dfcmeq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let ax = std.simd.f64x2.to_array(std.simd.f64x2.abs(to_f64x2(a)))
-    let bx = std.simd.f64x2.to_array(std.simd.f64x2.abs(to_f64x2(b)))
-    let m0 = if ax[0] == bx[0] { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
-    let m1 = if ax[1] == bx[1] { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
-    ps3_core.U128.from_u64s(m0, m1)
+    df_cmp_mask_to_u128(
+        std.simd.f64x2.abs(to_f64x2(a)) == std.simd.f64x2.abs(to_f64x2(b)),
+    )
 }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn spu_dfcgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let m0 = if a.f64_lane(0u64) > b.f64_lane(0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
-    let m1 = if a.f64_lane(1u64) > b.f64_lane(1u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
-    ps3_core.U128.from_u64s(m0, m1)
+    df_cmp_mask_to_u128(to_f64x2(a) > to_f64x2(b))
 }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn spu_dfcmgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let ax = std.simd.f64x2.to_array(std.simd.f64x2.abs(to_f64x2(a)))
-    let bx = std.simd.f64x2.to_array(std.simd.f64x2.abs(to_f64x2(b)))
-    let m0 = if ax[0] > bx[0] { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
-    let m1 = if ax[1] > bx[1] { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
-    ps3_core.U128.from_u64s(m0, m1)
+    df_cmp_mask_to_u128(
+        std.simd.f64x2.abs(to_f64x2(a)) > std.simd.f64x2.abs(to_f64x2(b)),
+    )
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn dftsv_lane(v: u64, imm: i32) -> u64 {

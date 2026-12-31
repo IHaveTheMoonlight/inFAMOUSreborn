@@ -136,11 +136,12 @@ pub fn sys_event_queue_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuC
     }
     let idx = (qid - 1u32).to_u64()
     if attr_ea != 0u32 {
-        let proto = vm.read_u32(attr_ea)
+        let proto_type = vm.read_u64(attr_ea)
+        let proto = (proto_type >> 32u64).to_u32()
         if proto != 0u32 {
             kernel.event_queues[idx].protocol = proto
         }
-        kernel.event_queues[idx].queue_type = vm.read_u32(attr_ea + 4u32).to_i32()
+        kernel.event_queues[idx].queue_type = proto_type.to_u32().to_i32()
         kernel.event_queues[idx].name = read_guest_name8(vm, attr_ea + 8u32)
     }
     if id_out_ea != 0u32 {
@@ -384,6 +385,7 @@ pub fn sys_event_port_send(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn flag_condition_met(pattern: u64, bitpat: u64, mode: u32) -> bool {
     if (mode & SYS_EVENT_FLAG_WAIT_AND) != 0u32 {
         (pattern & bitpat) == bitpat
@@ -394,6 +396,7 @@ priv fn flag_condition_met(pattern: u64, bitpat: u64, mode: u32) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn flag_apply_clear(pattern: u64, bitpat: u64, mode: u32) -> u64 {
     if (mode & SYS_EVENT_FLAG_WAIT_CLEAR) != 0u32 {
         pattern & (bitpat ^ 0xFFFFFFFFFFFFFFFFu64)
@@ -433,9 +436,10 @@ pub fn sys_event_flag_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
     let ftype = 0u32
     let name = ""
     if attr_ea != 0u32 {
-        proto = vm.read_u32(attr_ea)
+        let attr0 = vm.read_u64(attr_ea)
+        proto = (attr0 >> 32u64).to_u32()
         if proto == 0u32 { proto = SYS_SYNC_PRIORITY }
-        ftype = vm.read_u32(attr_ea + 4u32)
+        ftype = attr0.to_u32()
         name = read_guest_name8(vm, attr_ea + 8u32)
     }
 

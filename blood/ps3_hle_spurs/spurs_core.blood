@@ -1,5 +1,10 @@
 namespace ps3_hle_spurs
 
+priv const SPURS_PREFIX_LANE_IDS: [u8; 16] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+]
+
 // ============================================================================
 // SPURS Core Runtime (cellSpurs.c port)
 // Manages SPURS instances, workloads, Lv2 event queue attachments, and
@@ -247,6 +252,7 @@ priv fn alloc_ef(mut rt: SpursRuntime, ea: u32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn set_wkl_enabled_bit(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32, enabled: bool) {
     let byte_ea = spurs_ea + SPURS_WKL_ENABLED + (wid >> 3u32)
     let mask = (0x80u32 >> (wid & 7u32)).to_u8()
@@ -260,6 +266,7 @@ priv fn set_wkl_enabled_bit(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32, ena
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn clamp_ready_count(value: u32) -> u32 {
     if value > 255u32 { 255u32 } else { value }
 }
@@ -311,7 +318,7 @@ pub fn SpursRuntime.select_ready_workload(rt: SpursRuntime, spurs_ea: u32, spu_n
     best_wid
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursRuntime.set_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32) {
@@ -321,7 +328,7 @@ pub fn SpursRuntime.set_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32, w
     vm.write_u8(byte_ea, vm.read_u8(byte_ea) | mask)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursRuntime.clear_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32) {
@@ -331,7 +338,7 @@ pub fn SpursRuntime.clear_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32,
     vm.write_u8(byte_ea, vm.read_u8(byte_ea) & (mask ^ 0xFFu8))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursRuntime.recv_workload_flag(vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32) -> u64 {
@@ -514,18 +521,21 @@ pub fn SpursRuntime.cell_spurs_initialize_with_attribute(
     let ppu_prio = (raw_flags >> 16u32).to_i32()
     let plen = vm.read_u32(attr_ea + SPURS_ATTR_PREFIX_SIZE)
     let capped_len = if plen < 16u32 { plen } else { 15u32 }
-    // Load the 16-byte prefix in two packed u64 guest reads, then copy up to
-    // the first NUL exactly as the byte-wise loop did.
+    // Load and unpack the 16-byte prefix with two packed guest reads, then
+    // mask bytes at/after the first NUL (and always keep byte 15 zero).
     let pre_lo = vm.read_u64(attr_ea + SPURS_ATTR_PREFIX)
     let pre_hi = vm.read_u64(attr_ea + SPURS_ATTR_PREFIX + 8u32)
     let prefix: [u8; 16] = [0u8; 16]
-    for i in 0u64..15u64 {
-        let word = if i < 8u64 { pre_lo } else { pre_hi }
-        let shift = if i < 8u64 { 56u64 - i * 8u64 } else { 56u64 - (i - 8u64) * 8u64 }
-        let b = (word >> shift).to_u8()
-        prefix[i] = b
-        if b == 0u8 { break }
-    }
+    std.bytes.store_u64_be_slice(mut prefix, 0u64, pre_lo)
+    std.bytes.store_u64_be_slice(mut prefix, 8u64, pre_hi)
+    let pv = std.simd.u8x16.load_slice(prefix, 0u64)
+    let zero_mask = std.simd.boolx16.bitmask(pv == std.simd.u8x16.splat(0u8))
+    let keep_raw = if zero_mask == 0u32 { 15u32 } else { std.u32.trailing_zeros(zero_mask) }
+    let keep = if keep_raw > 15u32 { 15u32 } else { keep_raw }
+    let lane_ok = std.simd.u8x16.from_array(SPURS_PREFIX_LANE_IDS)
+        < std.simd.u8x16.splat(keep.to_u8())
+    let masked_prefix = std.simd.u8x16.select(lane_ok, pv, std.simd.u8x16.splat(0u8))
+    std.simd.u8x16.store_slice(masked_prefix, mut prefix, 0u64)
     spurs_init_common(
         mut rt,
         mut vm,
@@ -751,8 +761,8 @@ pub fn SpursRuntime.pop_event(mut rt: SpursRuntime, queue_id: u32) -> Option<Spu
     let idx = found.to_u64()
     let rec = rt.event_log[idx]
     let last = n - 1u64
-    for j in idx..last {
-        rt.event_log[j] = rt.event_log[j + 1u64]
+    if idx < last {
+        rt.event_log.copy_within(idx, idx + 1u64, last - idx)
     }
     rt.event_log.truncate(last)
     .Some(rec)
@@ -846,14 +856,7 @@ pub fn SpursRuntime.add_workload(
     let prio_u64: u64 = 0u64
     if prio_ea != 0u32 {
         prio_u64 = vm.read_u64(prio_ea)
-        prio[0] = (prio_u64 >> 56u64).to_u8()
-        prio[1] = (prio_u64 >> 48u64).to_u8()
-        prio[2] = (prio_u64 >> 40u64).to_u8()
-        prio[3] = (prio_u64 >> 32u64).to_u8()
-        prio[4] = (prio_u64 >> 24u64).to_u8()
-        prio[5] = (prio_u64 >> 16u64).to_u8()
-        prio[6] = (prio_u64 >> 8u64).to_u8()
-        prio[7] = prio_u64.to_u8()
+        std.bytes.store_u64_be_slice(mut prio, 0u64, prio_u64)
     }
     let min_c = if min_contention > 0u32 { min_contention } else { 1u32 }
     let max_c = if max_contention > 0u32 { max_contention } else { 1u32 }
@@ -1057,14 +1060,7 @@ pub fn SpursRuntime.set_priorities(
     if !rt.workloads[i].in_use { return CELL_SPURS_CORE_ERROR_SRCH }
     let info = spurs_ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ
     let prio_u64 = vm.read_u64(prio_ea)
-    rt.workloads[i].priority[0] = (prio_u64 >> 56u64).to_u8()
-    rt.workloads[i].priority[1] = (prio_u64 >> 48u64).to_u8()
-    rt.workloads[i].priority[2] = (prio_u64 >> 40u64).to_u8()
-    rt.workloads[i].priority[3] = (prio_u64 >> 32u64).to_u8()
-    rt.workloads[i].priority[4] = (prio_u64 >> 24u64).to_u8()
-    rt.workloads[i].priority[5] = (prio_u64 >> 16u64).to_u8()
-    rt.workloads[i].priority[6] = (prio_u64 >> 8u64).to_u8()
-    rt.workloads[i].priority[7] = prio_u64.to_u8()
+    std.bytes.store_u64_be_slice(mut rt.workloads[i].priority, 0u64, prio_u64)
     vm.write_u64(info + 0x18u32, prio_u64)
     ps3_core.CELL_OK
 }
@@ -1083,14 +1079,7 @@ pub fn SpursRuntime.get_workload_info(
     if !rt.workloads[i].in_use { return CELL_SPURS_CORE_ERROR_INVAL }
 
     let pr = rt.workloads[i].priority
-    let pr_u64 = (pr[0].to_u64() << 56u64)
-        | (pr[1].to_u64() << 48u64)
-        | (pr[2].to_u64() << 40u64)
-        | (pr[3].to_u64() << 32u64)
-        | (pr[4].to_u64() << 24u64)
-        | (pr[5].to_u64() << 16u64)
-        | (pr[6].to_u64() << 8u64)
-        | pr[7].to_u64()
+    let pr_u64 = std.bytes.load_u64_be(pr, 0u64)
     vm.write_u128(info_ea + 0x00u32, ps3_core.U128.from_u64s(rt.workloads[i].data, pr_u64))
     vm.write_u128(
         info_ea + 0x10u32,
@@ -1122,7 +1111,7 @@ pub fn SpursRuntime.get_workload_info(
 // ----------------------------------------------------------------------------
 // ReadyCount & WakeUp
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursRuntime.ready_count_store(
@@ -1139,7 +1128,7 @@ pub fn SpursRuntime.ready_count_store(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursRuntime.ready_count_add(
@@ -1159,7 +1148,7 @@ pub fn SpursRuntime.ready_count_add(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursRuntime.ready_count_swap(
@@ -1178,7 +1167,7 @@ pub fn SpursRuntime.ready_count_swap(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SpursRuntime.ready_count_compare_and_swap(
@@ -1426,8 +1415,9 @@ pub fn SpursRuntime.event_flag_set(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ef_check_and_consume(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,

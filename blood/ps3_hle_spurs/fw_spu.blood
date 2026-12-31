@@ -92,17 +92,16 @@ pub const FW_SPU_JOB_DESC_LS_ADDR: u32 = 0x0500u32
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn parse_at3_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuAt3JobParams {
-    let w01 = vm.read_u64(param_ea + 0x00u32)
-    let w23 = vm.read_u64(param_ea + 0x08u32)
-    let w45 = vm.read_u64(param_ea + 0x10u32)
+    let lo = vm.read_u128(param_ea + 0x00u32)
+    let hi = vm.read_u128(param_ea + 0x10u32)
     FwSpuAt3JobParams {
-        src_ea: (w01 >> 32u64).to_u32(),
-        dst_ea: w01.to_u32(),
-        src_size: (w23 >> 32u64).to_u32(),
-        channels: w23.to_u32(),
-        sample_rate: (w45 >> 32u64).to_u32(),
-        frame_samples: w45.to_u32(),
-        status_ea: vm.read_u32(param_ea + 0x18u32),
+        src_ea: lo.w0,
+        dst_ea: lo.w1,
+        src_size: lo.w2,
+        channels: lo.w3,
+        sample_rate: hi.w0,
+        frame_samples: hi.w1,
+        status_ea: hi.w2,
     }
 }
 
@@ -111,15 +110,15 @@ pub fn parse_at3_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuAt3JobPar
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn parse_cri_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuCriJobParams {
-    let w01 = vm.read_u64(param_ea + 0x00u32)
-    let w23 = vm.read_u64(param_ea + 0x08u32)
+    let lo = vm.read_u128(param_ea + 0x00u32)
+    let hi = vm.read_u128(param_ea + 0x10u32)
     FwSpuCriJobParams {
-        cmd_id: (w01 >> 32u64).to_u32(),
-        io_in_ea: w01.to_u32(),
-        io_out_ea: (w23 >> 32u64).to_u32(),
-        io_size: w23.to_u32(),
-        work_ea: vm.read_u32(param_ea + 0x10u32),
-        status_ea: vm.read_u32(param_ea + 0x14u32),
+        cmd_id: lo.w0,
+        io_in_ea: lo.w1,
+        io_out_ea: lo.w2,
+        io_size: lo.w3,
+        work_ea: hi.w0,
+        status_ea: hi.w1,
     }
 }
 
@@ -139,13 +138,15 @@ pub fn dispatch_fios_zlib(
     req_ea: u32,
 ) -> Result<u32, i32> {
     if req_ea == 0u32 { return .Err(CELL_SPURS_TASK_ERROR_NULL_POINTER) }
-    let src = vm.read_u32(req_ea + 0x00u32)
-    let dst = vm.read_u32(req_ea + 0x04u32)
-    let csz = vm.read_u32(req_ea + 0x08u32)
-    let n = vm.read_u32(req_ea + 0x0Cu32)
-    let st = vm.read_u32(req_ea + 0x10u32)
-    let ef = vm.read_u32(req_ea + 0x14u32)
-    let w6 = vm.read_u32(req_ea + 0x18u32)
+    let r0 = vm.read_u128(req_ea + 0x00u32)
+    let r1 = vm.read_u128(req_ea + 0x10u32)
+    let src = r0.w0
+    let dst = r0.w1
+    let csz = r0.w2
+    let n = r0.w3
+    let st = r1.w0
+    let ef = r1.w1
+    let w6 = r1.w2
     let bits = (w6 >> 16u32).to_u16()
     let skip = (w6 & 0xFFFFu32).to_u64()
 
@@ -419,10 +420,10 @@ pub fn FwSpuRegistry.dispatch(
     // Stage job descriptor and CellSpursJobContext2 pointer into SPU registers
     spu.pc = entry_ls
     spu.status = ps3_cpu_state.SPU_STATUS_RUNNING
-    spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x00u32, req.spu_num)
-    spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x04u32, req.dma_tag_id)
-    spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x08u32, req.job_ea)
-    spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x0Cu32, req.work_area_ea)
+    spu.ls_write128(
+        FW_SPU_JOB_CTX_LS_ADDR,
+        ps3_core.U128.from_u32s(req.spu_num, req.dma_tag_id, req.job_ea, req.work_area_ea),
+    )
     if req.job_ea != 0u32 && req.size_desc > 0u32 {
         let copy_len = if req.size_desc <= JOB256_SIZE { req.size_desc } else { JOB256_SIZE }
         let vec_bytes = copy_len & 0xFFFFFFF0u32

@@ -132,12 +132,12 @@ pub fn sys_mutex_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
     let name = ""
 
     if attr_ea != 0u32 {
-        protocol = vm.read_u32(attr_ea + 0u32)
+        let attr0 = vm.read_u128(attr_ea)
+        protocol = attr0.w0
         if protocol == 0u32 { protocol = SYS_SYNC_PRIORITY }
-        let rec_val = vm.read_u32(attr_ea + 4u32)
-        recursive = rec_val == SYS_SYNC_RECURSIVE
-        pshared = vm.read_u32(attr_ea + 8u32)
-        adaptive = vm.read_u32(attr_ea + 12u32)
+        recursive = attr0.w1 == SYS_SYNC_RECURSIVE
+        pshared = attr0.w2
+        adaptive = attr0.w3
         key = vm.read_u64(attr_ea + 16u32)
         flags = vm.read_u32(attr_ea + 24u32).to_i32()
         name = read_guest_name8(vm, attr_ea + 32u32)
@@ -408,17 +408,8 @@ pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) 
 @budget(max_heap_allocs: 0)
 priv fn remove_cond_waiter_at(mut waiters: Vec<CondWaiter>, idx: u64) {
     let last = waiters.len() - 1u64
-    let i = idx
-    while i + 4u64 <= last {
-        waiters[i] = waiters[i + 1u64]
-        waiters[i + 1u64] = waiters[i + 2u64]
-        waiters[i + 2u64] = waiters[i + 3u64]
-        waiters[i + 3u64] = waiters[i + 4u64]
-        i = i + 4u64
-    }
-    while i < last {
-        waiters[i] = waiters[i + 1u64]
-        i = i + 1u64
+    if idx < last {
+        waiters.copy_within(idx, idx + 1u64, last - idx)
     }
     waiters.truncate(last)
 }
@@ -567,8 +558,9 @@ pub fn sys_lwmutex_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
     let recursive = false
     let name = ""
     if attr_ea != 0u32 {
-        proto = vm.read_u32(attr_ea)
-        recursive = vm.read_u32(attr_ea + 4u32) == SYS_SYNC_RECURSIVE
+        let attr0 = vm.read_u64(attr_ea)
+        proto = (attr0 >> 32u64).to_u32()
+        recursive = attr0.to_u32() == SYS_SYNC_RECURSIVE
         name = read_guest_name8(vm, attr_ea + 8u32)
     }
     kernel.lwmutexes[slot].active = true

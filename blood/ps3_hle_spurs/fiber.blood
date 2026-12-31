@@ -38,6 +38,8 @@ pub struct FiberDescriptor {
     pub has_saved_ctx: bool
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_fiber_desc(id: u32) -> FiberDescriptor {
     FiberDescriptor {
         in_use: false,
@@ -207,6 +209,7 @@ pub fn FiberRuntime.delete_fiber(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn copy_ppu_ctx(dst: ps3_cpu_state.PpuContext) -> ps3_cpu_state.PpuContext {
     ps3_cpu_state.PpuContext {
         gpr: dst.gpr,

@@ -23,8 +23,9 @@ pub fn sync_mutex_initialize(mut vm: ps3_vm.GuestVm, mutex_ea: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sync_mutex_inspect(vm: ps3_vm.GuestVm, mutex_ea: u32) -> (u16, u16) {
     let w = vm.read_u32(mutex_ea)
     ((w >> 16u32).to_u16(), w.to_u16())
@@ -155,7 +156,8 @@ pub fn sync_barrier_notify(mut vm: ps3_vm.GuestVm, barrier_ea: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_barrier_try_notify(mut vm: ps3_vm.GuestVm, barrier_ea: u32) -> i32 {
     sync_barrier_notify(mut vm, barrier_ea)
 }
@@ -301,6 +303,7 @@ pub fn sync_queue_initialize(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sq_elem_ea(vm: ps3_vm.GuestVm, q_ea: u32, pos: u32, elem_sz: u32) -> u32 {
     vm.read_u64(q_ea + 0x10u32).to_u32() + pos * elem_sz
 }
@@ -343,7 +346,8 @@ pub fn sync_queue_try_push(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_queue_push(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i32 {
     sync_queue_try_push(mut vm, q_ea, data_ea)
 }
@@ -389,23 +393,27 @@ priv fn sq_take(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32, consume: bool) 
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_queue_try_pop(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i32 {
     sq_take(mut vm, q_ea, data_ea, true)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_queue_pop(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i32 {
     sq_take(mut vm, q_ea, data_ea, true)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_queue_peek(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i32 {
     sq_take(mut vm, q_ea, data_ea, false)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sync_queue_size(mut vm: ps3_vm.GuestVm, q_ea: u32, size_out_ea: u32) -> i32 {
     if q_ea == 0u32 || size_out_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     let count = vm.read_u32(q_ea + 0x04u32) & 0xFFFFFFu32
@@ -421,7 +429,8 @@ pub fn sync_queue_size_value(vm: ps3_vm.GuestVm, q_ea: u32) -> u32 {
     vm.read_u32(q_ea + 0x04u32) & 0xFFFFFFu32
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_queue_clear(mut vm: ps3_vm.GuestVm, q_ea: u32) -> i32 {
     if q_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     vm.write_u64(q_ea + 0x00u32, 0u64)
@@ -484,6 +493,7 @@ pub fn sync_lfqueue_initialize(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lfq_ring_diff(head: u32, tail: u32, depth: u32) -> u32 {
     let mod2 = depth * 2u32
     if head >= tail {
@@ -495,6 +505,7 @@ priv fn lfq_ring_diff(head: u32, tail: u32, depth: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lfq_wrap_slot(idx: u32, depth: u32) -> u32 {
     if idx >= depth { idx - depth } else { idx }
 }
@@ -538,7 +549,8 @@ pub fn sync_lfqueue_try_push(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) ->
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_lfqueue_push(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i32 {
     sync_lfqueue_try_push(mut vm, q_ea, data_ea)
 }
@@ -582,24 +594,25 @@ pub fn sync_lfqueue_try_pop(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> 
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_lfqueue_pop(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i32 {
     sync_lfqueue_try_pop(mut vm, q_ea, data_ea)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sync_lfqueue_get_direction(vm: ps3_vm.GuestVm, q_ea: u32) -> u32 {
     vm.read_u32(q_ea + LFQ_DIRECTION)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sync_lfqueue_depth(vm: ps3_vm.GuestVm, q_ea: u32) -> u32 {
     vm.read_u32(q_ea + LFQ_DEPTH)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn sync_lfqueue_size(vm: ps3_vm.GuestVm, q_ea: u32) -> u32 {
@@ -610,6 +623,8 @@ pub fn sync_lfqueue_size(vm: ps3_vm.GuestVm, q_ea: u32) -> u32 {
     lfq_ring_diff(push_pub, pop_pub, depth)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_lfqueue_clear(mut vm: ps3_vm.GuestVm, q_ea: u32) -> i32 {
     if q_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     let hdr = vm.read_u128(q_ea)

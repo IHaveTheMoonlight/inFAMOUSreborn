@@ -571,6 +571,7 @@ pub const LV2_USEC_PER_SEC: u64 = 1_000_000u64
 pub const LV2_TIMEBASE_FREQ_HZ: u64 = 79_800_000u64
 pub const LV2_U64_MAX: u64 = 0xFFFFFFFFFFFFFFFFu64
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_lv2_timebase_to_usec(tb_ticks: u64, tb_freq_hz: u64) -> u64 {

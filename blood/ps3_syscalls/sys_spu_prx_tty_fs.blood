@@ -178,9 +178,10 @@ pub fn sys_spu_thread_group_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state
     let gname = ""
     let gtype = 0i32
     if attr_ea != 0u32 {
-        let nsize = vm.read_u32(attr_ea + 0u32)
-        let name_ea = vm.read_u32(attr_ea + 4u32)
-        gtype = vm.read_u32(attr_ea + 8u32).to_i32()
+        let attr0 = vm.read_u128(attr_ea)
+        let nsize = attr0.w0
+        let name_ea = attr0.w1
+        gtype = attr0.w2.to_i32()
         if nsize > 0u32 && name_ea != 0u32 {
             gname = vm.read_cstr(name_ea, nsize.to_u64())
         }
@@ -417,16 +418,19 @@ pub fn sys_spu_thread_initialize(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.P
     let entry = if img_ea != 0u32 { vm.read_u32(img_ea + 4u32) } else { 0u32 }
     let tname = ""
     if attr_ea != 0u32 {
-        let name_ea = vm.read_u32(attr_ea + 0u32)
-        let name_len = vm.read_u32(attr_ea + 4u32)
+        let name_meta = vm.read_u64(attr_ea)
+        let name_ea = (name_meta >> 32u64).to_u32()
+        let name_len = name_meta.to_u32()
         if name_ea != 0u32 && name_len > 0u32 {
             tname = vm.read_cstr(name_ea, name_len.to_u64())
         }
     }
-    let a0 = if args_ea != 0u32 { vm.read_u64(args_ea + 0u32) } else { 0u64 }
-    let a1 = if args_ea != 0u32 { vm.read_u64(args_ea + 8u32) } else { 0u64 }
-    let a2 = if args_ea != 0u32 { vm.read_u64(args_ea + 16u32) } else { 0u64 }
-    let a3 = if args_ea != 0u32 { vm.read_u64(args_ea + 24u32) } else { 0u64 }
+    let a01 = if args_ea != 0u32 { vm.read_u128(args_ea + 0u32) } else { ps3_core.U128.zero() }
+    let a23 = if args_ea != 0u32 { vm.read_u128(args_ea + 16u32) } else { ps3_core.U128.zero() }
+    let a0 = (a01.w0.to_u64() << 32u64) | a01.w1.to_u64()
+    let a1 = (a01.w2.to_u64() << 32u64) | a01.w3.to_u64()
+    let a2 = (a23.w0.to_u64() << 32u64) | a23.w1.to_u64()
+    let a3 = (a23.w2.to_u64() << 32u64) | a23.w3.to_u64()
 
     kernel.spu_threads[slot].active = true
     kernel.spu_threads[slot].tid = tid
@@ -462,11 +466,13 @@ pub fn sys_spu_thread_set_argument(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state
     }
     kernel.spu_threads[idx].args_ea = args_ea
     if args_ea != 0u32 {
+        let a01 = vm.read_u128(args_ea + 0u32)
+        let a23 = vm.read_u128(args_ea + 16u32)
         kernel.spu_threads[idx].args = [
-            vm.read_u64(args_ea + 0u32),
-            vm.read_u64(args_ea + 8u32),
-            vm.read_u64(args_ea + 16u32),
-            vm.read_u64(args_ea + 24u32),
+            (a01.w0.to_u64() << 32u64) | a01.w1.to_u64(),
+            (a01.w2.to_u64() << 32u64) | a01.w3.to_u64(),
+            (a23.w0.to_u64() << 32u64) | a23.w1.to_u64(),
+            (a23.w2.to_u64() << 32u64) | a23.w3.to_u64(),
         ]
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
@@ -1676,8 +1682,8 @@ pub fn sys_fs_readdir(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, 
     let raw: [u8] = name
     let namlen = if raw.len() > 255u64 { 255u64 } else { raw.len() }
     if dirent_ea != 0u32 {
-        vm.write_u8(dirent_ea + 0u32, if is_dir { CELL_FS_TYPE_DIRECTORY } else { CELL_FS_TYPE_REGULAR })
-        vm.write_u8(dirent_ea + 1u32, namlen.to_u8())
+        let dtype = if is_dir { CELL_FS_TYPE_DIRECTORY } else { CELL_FS_TYPE_REGULAR }
+        vm.write_u16(dirent_ea + 0u32, (dtype.to_u16() << 8u16) | namlen.to_u16())
         if namlen > 0u64 {
             vm.write_bytes(dirent_ea + 2u32, raw[0u64..namlen])
         }

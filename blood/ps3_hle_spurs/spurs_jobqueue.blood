@@ -73,41 +73,53 @@ pub const JC_EXT_END: u32 = 127u32        // 7 | (15 << 3)
 // Helper command constructors (for building/testing job chains in guest RAM)
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_job(job_ea: u32) -> u64 { (job_ea & 0xFFFFFFF8u32).to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_jts() -> u64 { JC_OP_JTS_OR_RESET.to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_reset_pc(target_ea: u32) -> u64 { (target_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_JTS_OR_RESET.to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_sync() -> u64 { JC_OP_SYNC.to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_next(target_ea: u32) -> u64 { (target_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_NEXT.to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_call(target_ea: u32) -> u64 { (target_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_CALL.to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_flush() -> u64 { JC_OP_FLUSH.to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_joblist(list_ea: u32, count: u32) -> u64 {
     (count.to_u64() << 32u64) | (list_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_JOBLIST.to_u64()
 }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_guard(guard_ea: u32) -> u64 { (guard_ea & 0xFFFFFF80u32).to_u64() | JC_EXT_GUARD.to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_ret() -> u64 { JC_EXT_RET.to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_end() -> u64 { JC_EXT_END.to_u64() }
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn jc_cmd_abort() -> u64 { JC_EXT_ABORT.to_u64() }
 
 // ----------------------------------------------------------------------------
@@ -749,6 +761,8 @@ priv fn empty_queued_job() -> QueuedJob {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_jq_slot() -> SpursJobQueueSlot {
     SpursJobQueueSlot {
         in_use: false,
@@ -1152,6 +1166,8 @@ pub struct DaisyPipeSlot {
     pub ring: Vec<u8>
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_daisy_slot() -> DaisyPipeSlot {
     DaisyPipeSlot {
         in_use: false,

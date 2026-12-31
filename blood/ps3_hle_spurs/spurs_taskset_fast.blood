@@ -103,12 +103,14 @@ pub fn native_spurs_taskset_signal_batch(
         return -1i32
     }
 
-    let ready_lo = state[0]
-    let ready_hi = state[1]
-    let waiting_lo = state[2]
-    let waiting_hi = state[3]
-    let pending_lo = state[4]
-    let pending_hi = state[5]
+    let head4_in = std.simd.u64x4.load_slice(state, 0u64)
+    let ready_lo = std.simd.u64x4.lane(head4_in, 0u64)
+    let ready_hi = std.simd.u64x4.lane(head4_in, 1u64)
+    let waiting_lo = std.simd.u64x4.lane(head4_in, 2u64)
+    let waiting_hi = std.simd.u64x4.lane(head4_in, 3u64)
+    let tail2_in = std.simd.u64x2.load_slice(state, 4u64)
+    let pending_lo = std.simd.u64x2.lane(tail2_in, 0u64)
+    let pending_hi = std.simd.u64x2.lane(tail2_in, 1u64)
 
     let woken_lo = sig_lo & waiting_lo
     let woken_hi = sig_hi & waiting_hi
@@ -123,8 +125,11 @@ pub fn native_spurs_taskset_signal_batch(
         waiting_hi ^ woken_hi,
     ])
     std.simd.u64x4.store_slice(head4, mut state, 0u64)
-    state[4] = pending_lo | latched_lo
-    state[5] = pending_hi | latched_hi
+    let tail2_out = std.simd.u64x2.from_array([
+        pending_lo | latched_lo,
+        pending_hi | latched_hi,
+    ])
+    std.simd.u64x2.store_slice(tail2_out, mut state, 4u64)
 
     (std.u64.popcount(woken_lo) + std.u64.popcount(woken_hi)).to_i32()
 }

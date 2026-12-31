@@ -142,14 +142,22 @@ pub fn native_net_dgram_ring_push(
     }
 
     let pos = tail
-    let k: u32 = 0u32
-    while k < 4u32 {
-        ring[pos] = ((len >> (k * 8u32)) & 0xFFu32).to_u8()
-        pos += 1u64
+    if pos + 4u64 <= cap64 {
+        std.bytes.store_u32_le_slice(mut ring, pos, len)
+        pos += 4u64
         if pos >= cap64 {
             pos = 0u64
         }
-        k += 1u32
+    } else {
+        let k: u32 = 0u32
+        while k < 4u32 {
+            ring[pos] = ((len >> (k * 8u32)) & 0xFFu32).to_u8()
+            pos += 1u64
+            if pos >= cap64 {
+                pos = 0u64
+            }
+            k += 1u32
+        }
     }
     let first = if len64 <= cap64 - pos { len64 } else { cap64 - pos }
     if first > 0u64 {
@@ -211,14 +219,22 @@ pub fn native_net_dgram_ring_pop(
 
     let pos = head
     let msg_len: u32 = 0u32
-    let k: u32 = 0u32
-    while k < 4u32 {
-        msg_len |= ring[pos].to_u32() << (k * 8u32)
-        pos += 1u64
+    if pos + 4u64 <= cap64 {
+        msg_len = std.bytes.load_u32_le(ring, pos)
+        pos += 4u64
         if pos >= cap64 {
             pos = 0u64
         }
-        k += 1u32
+    } else {
+        let k: u32 = 0u32
+        while k < 4u32 {
+            msg_len |= ring[pos].to_u32() << (k * 8u32)
+            pos += 1u64
+            if pos >= cap64 {
+                pos = 0u64
+            }
+            k += 1u32
+        }
     }
     let msg_len64 = msg_len.to_u64()
     if 4u64 + msg_len64 > used {
@@ -261,6 +277,7 @@ pub fn native_net_dgram_ring_pop(
 // Splits the quotient and remainder of rate * elapsed / 1_000_000 so the
 // 65536 scaling never overflows an intermediate u64.
 // ----------------------------------------------------------------------------
+@inline
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn nring_refill_q16(rate_per_sec: u64, elapsed_us: u64) -> u64 {

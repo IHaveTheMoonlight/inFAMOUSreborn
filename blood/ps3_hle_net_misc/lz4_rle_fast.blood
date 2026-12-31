@@ -77,6 +77,25 @@ priv fn lz4f_match_copy(mut dst: [u8], dst_pos: u64, offset: u64, count: u64) {
         return
     }
     let k: u64 = 0u64
+    if offset >= 8u64 {
+        while k + 8u64 <= count {
+            let v = std.bytes.load_u64_le(dst, src_pos + k)
+            std.bytes.store_u64_le_slice(mut dst, dst_pos + k, v)
+            k += 8u64
+        }
+    } else if offset >= 4u64 {
+        while k + 4u64 <= count {
+            let v = std.bytes.load_u32_le(dst, src_pos + k)
+            std.bytes.store_u32_le_slice(mut dst, dst_pos + k, v)
+            k += 4u64
+        }
+    } else {
+        while k + 2u64 <= count {
+            let v = std.bytes.load_u16_le(dst, src_pos + k)
+            std.bytes.store_u16_le_slice(mut dst, dst_pos + k, v)
+            k += 2u64
+        }
+    }
     while k < count {
         dst[dst_pos + k] = dst[src_pos + k]
         k += 1u64

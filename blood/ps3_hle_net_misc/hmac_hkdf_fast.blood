@@ -41,6 +41,27 @@ priv const hmac_sha256_k: [u32; 64] = [
 // Private FIPS 180-4 SHA-256 helpers (prefixed hmac_sha256_).
 // ----------------------------------------------------------------------------
 
+@inline(always)
+@overflow(wrap)
+priv fn hmac_sha256_copy(
+    mut dst: [u8],
+    dst_pos: u64,
+    src: [u8],
+    src_pos: u64,
+    count: u64,
+) {
+    let k: u64 = 0u64
+    while k + 16u64 <= count {
+        let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
+        std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_pos + k] = src[src_pos + k]
+        k += 1u64
+    }
+}
+
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
 // `w` is the caller-provided 64-word stack message schedule.
 @overflow(wrap)
@@ -126,11 +147,7 @@ priv fn hmac_sha256_feed(
     if fill != 0u64 {
         let need = 64u64 - fill
         let take = if len < need { len } else { need }
-        let k: u64 = 0u64
-        while k < take {
-            blk[fill + k] = data[k]
-            k += 1u64
-        }
+        hmac_sha256_copy(mut blk, fill, data, 0u64, take)
         fill += take
         i = take
         if fill == 64u64 {
@@ -142,10 +159,10 @@ priv fn hmac_sha256_feed(
         hmac_sha256_compress(mut h, data, i, mut w)
         i += 64u64
     }
-    while i < len {
-        blk[fill] = data[i]
-        fill += 1u64
-        i += 1u64
+    if i < len {
+        let tail = len - i
+        hmac_sha256_copy(mut blk, fill, data, i, tail)
+        fill += tail
     }
     fill
 }
@@ -207,15 +224,14 @@ priv fn hmac_sha256_hash_parts(
     blk[63u64] = bit_len.to_u8()
     hmac_sha256_compress(mut h, blk, 0u64, mut w)
 
-    let k: u64 = 0u64
-    while k < 8u64 {
-        let word = h[k]
-        out32[k * 4u64] = (word >> 24u32).to_u8()
-        out32[k * 4u64 + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
-        out32[k * 4u64 + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
-        out32[k * 4u64 + 3u64] = (word & 0xFFu32).to_u8()
-        k += 1u64
-    }
+    std.bytes.store_u32_be_slice(mut out32, 0u64, h[0])
+    std.bytes.store_u32_be_slice(mut out32, 4u64, h[1])
+    std.bytes.store_u32_be_slice(mut out32, 8u64, h[2])
+    std.bytes.store_u32_be_slice(mut out32, 12u64, h[3])
+    std.bytes.store_u32_be_slice(mut out32, 16u64, h[4])
+    std.bytes.store_u32_be_slice(mut out32, 20u64, h[5])
+    std.bytes.store_u32_be_slice(mut out32, 24u64, h[6])
+    std.bytes.store_u32_be_slice(mut out32, 28u64, h[7])
 }
 
 // Core RFC 2104 HMAC-SHA256 over key || message where the message is the
@@ -241,26 +257,21 @@ priv fn hmac_sha256_core(
         hmac_sha256_hash_parts(
             key, key_len, key, 0u64, key, 0u64, key, 0u64, mut kh,
         )
-        let i: u64 = 0u64
-        while i < 32u64 {
-            kblock[i] = kh[i]
-            i += 1u64
-        }
-    } else {
-        let i: u64 = 0u64
-        while i < key_len {
-            kblock[i] = key[i]
-            i += 1u64
-        }
+        hmac_sha256_copy(mut kblock, 0u64, kh, 0u64, 32u64)
+    } else if key_len > 0u64 {
+        hmac_sha256_copy(mut kblock, 0u64, key, 0u64, key_len)
     }
 
     let ipad: [u8; 64] = [0u8; 64]
     let opad: [u8; 64] = [0u8; 64]
+    let ipad_v = std.simd.u8x16.splat(0x36u8)
+    let opad_v = std.simd.u8x16.splat(0x5Cu8)
     let j: u64 = 0u64
     while j < 64u64 {
-        ipad[j] = kblock[j] ^ 0x36u8
-        opad[j] = kblock[j] ^ 0x5Cu8
-        j += 1u64
+        let kv = std.simd.u8x16.load_slice(kblock, j)
+        std.simd.u8x16.store_slice(kv ^ ipad_v, mut ipad, j)
+        std.simd.u8x16.store_slice(kv ^ opad_v, mut opad, j)
+        j += 16u64
     }
 
     let inner: [u8; 32] = [0u8; 32]
@@ -386,16 +397,8 @@ pub fn native_misc_hkdf_sha256_expand(
         )
         let remaining = n - produced
         let take = if remaining < 32u64 { remaining } else { 32u64 }
-        let j: u64 = 0u64
-        while j < take {
-            out_okm[produced + j] = t[j]
-            j += 1u64
-        }
-        let k: u64 = 0u64
-        while k < 32u64 {
-            prev[k] = t[k]
-            k += 1u64
-        }
+        hmac_sha256_copy(mut out_okm, produced, t, 0u64, take)
+        hmac_sha256_copy(mut prev, 0u64, t, 0u64, 32u64)
         produced += 32u64
         prev_len = 32u64
         counter += 1u32

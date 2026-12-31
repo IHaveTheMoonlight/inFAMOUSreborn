@@ -49,6 +49,45 @@ pub fn native_misc_adler32(data: [u8], len: u32, seed: u32) -> u32 {
         } else {
             n
         }
+        while i + 16u64 <= block_end {
+            let a0 = data[i].to_u32()
+            let a1 = data[i + 1u64].to_u32()
+            let a2 = data[i + 2u64].to_u32()
+            let a3 = data[i + 3u64].to_u32()
+            let a4 = data[i + 4u64].to_u32()
+            let a5 = data[i + 5u64].to_u32()
+            let a6 = data[i + 6u64].to_u32()
+            let a7 = data[i + 7u64].to_u32()
+            s2 += (s1 << 3u32)
+                + (a0 << 3u32)
+                + a1 * 7u32
+                + a2 * 6u32
+                + a3 * 5u32
+                + (a4 << 2u32)
+                + a5 * 3u32
+                + (a6 << 1u32)
+                + a7
+            s1 += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
+            let b0 = data[i + 8u64].to_u32()
+            let b1 = data[i + 9u64].to_u32()
+            let b2 = data[i + 10u64].to_u32()
+            let b3 = data[i + 11u64].to_u32()
+            let b4 = data[i + 12u64].to_u32()
+            let b5 = data[i + 13u64].to_u32()
+            let b6 = data[i + 14u64].to_u32()
+            let b7 = data[i + 15u64].to_u32()
+            s2 += (s1 << 3u32)
+                + (b0 << 3u32)
+                + b1 * 7u32
+                + b2 * 6u32
+                + b3 * 5u32
+                + (b4 << 2u32)
+                + b5 * 3u32
+                + (b6 << 1u32)
+                + b7
+            s1 += b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+            i += 16u64
+        }
         while i + 8u64 <= block_end {
             let b0 = data[i].to_u32()
             let b1 = data[i + 1u64].to_u32()
@@ -106,6 +145,17 @@ pub fn native_misc_inet_checksum16(data: [u8], len: u32) -> u16 {
             i + 65536u64
         } else {
             i + ((n - i) & 0xFFFFFFFFFFFFFFFEu64)
+        }
+        while i + 16u64 <= block_end {
+            sum += std.bytes.load_u16_be(data, i).to_u32()
+                + std.bytes.load_u16_be(data, i + 2u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 4u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 6u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 8u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 10u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 12u64).to_u32()
+                + std.bytes.load_u16_be(data, i + 14u64).to_u32()
+            i += 16u64
         }
         while i + 8u64 <= block_end {
             sum += std.bytes.load_u16_be(data, i).to_u32()
@@ -203,6 +253,31 @@ pub fn native_misc_lz_copy_match(
     let src_pos = pos - d
     let write_pos = pos
     let remaining = n
+    if d >= 8u64 {
+        while remaining >= 8u64 {
+            let v = std.bytes.load_u64_le(dst, src_pos)
+            std.bytes.store_u64_le_slice(mut dst, write_pos, v)
+            src_pos += 8u64
+            write_pos += 8u64
+            remaining -= 8u64
+        }
+    } else if d >= 4u64 {
+        while remaining >= 4u64 {
+            let v = std.bytes.load_u32_le(dst, src_pos)
+            std.bytes.store_u32_le_slice(mut dst, write_pos, v)
+            src_pos += 4u64
+            write_pos += 4u64
+            remaining -= 4u64
+        }
+    } else {
+        while remaining >= 2u64 {
+            let v = std.bytes.load_u16_le(dst, src_pos)
+            std.bytes.store_u16_le_slice(mut dst, write_pos, v)
+            src_pos += 2u64
+            write_pos += 2u64
+            remaining -= 2u64
+        }
+    }
     while remaining > 0u64 {
         dst[write_pos] = dst[src_pos]
         src_pos += 1u64

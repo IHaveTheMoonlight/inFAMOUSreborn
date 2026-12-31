@@ -156,6 +156,25 @@ priv fn zinf_match_copy(mut dst: [u8], dst_pos: u64, dist: u64, count: u64) {
         return
     }
     let k: u64 = 0u64
+    if dist >= 8u64 {
+        while k + 8u64 <= count {
+            let v = std.bytes.load_u64_le(dst, src_pos + k)
+            std.bytes.store_u64_le_slice(mut dst, dst_pos + k, v)
+            k += 8u64
+        }
+    } else if dist >= 4u64 {
+        while k + 4u64 <= count {
+            let v = std.bytes.load_u32_le(dst, src_pos + k)
+            std.bytes.store_u32_le_slice(mut dst, dst_pos + k, v)
+            k += 4u64
+        }
+    } else {
+        while k + 2u64 <= count {
+            let v = std.bytes.load_u16_le(dst, src_pos + k)
+            std.bytes.store_u16_le_slice(mut dst, dst_pos + k, v)
+            k += 2u64
+        }
+    }
     while k < count {
         dst[dst_pos + k] = dst[src_pos + k]
         k += 1u64
@@ -173,26 +192,18 @@ priv fn zinf_match_copy(mut dst: [u8], dst_pos: u64, dist: u64, count: u64) {
 // ----------------------------------------------------------------------------
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn zinf_read_bits(
+priv fn zinf_read_bits_hot(
     src: [u8],
     src_len: u64,
     mut state: [u64],
     nbits: u32,
     mut out_val: [u32],
 ) -> i32 {
-    if state.len() < 3u64 || out_val.len() < 1u64 {
-        return -1i32
-    }
-    if nbits > 24u32 || src_len > src.len() {
-        return -1i32
-    }
-
+    // Callers guarantee state.len() >= 3, out_val.len() >= 1, nbits <= 24,
+    // src_len <= src.len(), and valid state words.
     let pos = state[0]
     let raw_buf = state[1]
     let cnt = state[2]
-    if pos > src_len || cnt > 64u64 {
-        return -1i32
-    }
     let buf = if cnt < 64u64 {
         raw_buf & ((1u64 << cnt) - 1u64)
     } else {
@@ -224,6 +235,26 @@ priv fn zinf_read_bits(
     state[2] = work_cnt - need
     out_val[0] = value
     1i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zinf_read_bits(
+    src: [u8],
+    src_len: u64,
+    mut state: [u64],
+    nbits: u32,
+    mut out_val: [u32],
+) -> i32 {
+    if state.len() < 3u64 || out_val.len() < 1u64 {
+        return -1i32
+    }
+    if nbits > 24u32 || src_len > src.len() {
+        return -1i32
+    }
+    if state[0] > src_len || state[2] > 64u64 {
+        return -1i32
+    }
+    zinf_read_bits_hot(src, src_len, mut state, nbits, mut out_val)
 }
 
 // ----------------------------------------------------------------------------
@@ -316,7 +347,7 @@ priv fn zinf_build_huff(
 // ----------------------------------------------------------------------------
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn zinf_decode_huff(
+priv fn zinf_decode_huff_hot(
     src: [u8],
     src_len: u64,
     mut state: [u64],
@@ -324,19 +355,11 @@ priv fn zinf_decode_huff(
     syms: [u16],
     mut out_sym: [u16],
 ) -> i32 {
-    if state.len() < 3u64 || counts.len() < 16u64 || out_sym.len() < 1u64 {
-        return -1i32
-    }
-    if src_len > src.len() {
-        return -1i32
-    }
-
+    // Callers guarantee state.len() >= 3, counts.len() >= 16,
+    // out_sym.len() >= 1, src_len <= src.len(), and valid state words.
     let pos = state[0]
     let raw_buf = state[1]
     let cnt = state[2]
-    if pos > src_len || cnt > 64u64 {
-        return -1i32
-    }
     let buf = if cnt < 64u64 {
         raw_buf & ((1u64 << cnt) - 1u64)
     } else {
@@ -350,6 +373,7 @@ priv fn zinf_decode_huff(
     let first: i64 = 0i64
     let index: u64 = 0u64
     let len: u64 = 1u64
+    let syms_len = syms.len()
     while len <= 15u64 {
         if work_cnt == 0u64 {
             if work_pos >= src_len {
@@ -369,7 +393,7 @@ priv fn zinf_decode_huff(
         if code >= first && code < first + count {
             let offset = (code - first).to_u64()
             let idx = index + offset
-            if idx >= syms.len() {
+            if idx >= syms_len {
                 return -2i32
             }
             out_sym[0] = syms[idx]
@@ -386,54 +410,36 @@ priv fn zinf_decode_huff(
     -2i32
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zinf_decode_huff(
+    src: [u8],
+    src_len: u64,
+    mut state: [u64],
+    counts: [u16],
+    syms: [u16],
+    mut out_sym: [u16],
+) -> i32 {
+    if state.len() < 3u64 || counts.len() < 16u64 || out_sym.len() < 1u64 {
+        return -1i32
+    }
+    if src_len > src.len() {
+        return -1i32
+    }
+    if state[0] > src_len || state[2] > 64u64 {
+        return -1i32
+    }
+    zinf_decode_huff_hot(src, src_len, mut state, counts, syms, mut out_sym)
+}
+
 // ----------------------------------------------------------------------------
 // RFC 1950 Adler-32 checksum over data[0..len] (len clamped to slice length).
 // ----------------------------------------------------------------------------
 @budget(max_heap_allocs: 0)
-@overflow(wrap)
 priv fn zinf_adler32(data: [u8], len: u64) -> u32 {
     let avail = data.len()
     let n = if len > avail { avail } else { len }
-    let s1: u32 = 1u32
-    let s2: u32 = 0u32
-    let i: u64 = 0u64
-    while i < n {
-        let block_end = if n - i > 5552u64 {
-            i + 5552u64
-        } else {
-            n
-        }
-        while i + 8u64 <= block_end {
-            let b0 = data[i].to_u32()
-            let b1 = data[i + 1u64].to_u32()
-            let b2 = data[i + 2u64].to_u32()
-            let b3 = data[i + 3u64].to_u32()
-            let b4 = data[i + 4u64].to_u32()
-            let b5 = data[i + 5u64].to_u32()
-            let b6 = data[i + 6u64].to_u32()
-            let b7 = data[i + 7u64].to_u32()
-            let sum = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
-            s2 += (s1 << 3u32)
-                + (b0 << 3u32)
-                + b1 * 7u32
-                + b2 * 6u32
-                + b3 * 5u32
-                + (b4 << 2u32)
-                + b5 * 3u32
-                + (b6 << 1u32)
-                + b7
-            s1 += sum
-            i += 8u64
-        }
-        while i < block_end {
-            s1 += data[i].to_u32()
-            s2 += s1
-            i += 1u64
-        }
-        s1 %= 65521u32
-        s2 %= 65521u32
-    }
-    (s2 << 16u32) | s1
+    let capped = if n > 0xFFFFFFFFu64 { 0xFFFFFFFFu64 } else { n }
+    native_misc_adler32(data, capped.to_u32(), 1u32)
 }
 
 // ----------------------------------------------------------------------------
@@ -526,11 +532,19 @@ priv fn zinf_decode_huff_block(
     if dst_cap > dst.len() || dpos_box.len() < 1u64 {
         return -1i32
     }
+    if state.len() < 3u64 || src_len > src.len()
+        || lit_counts.len() < 16u64 || dist_counts.len() < 16u64
+    {
+        return -2i32
+    }
+    if state[0] > src_len || state[2] > 64u64 {
+        return -2i32
+    }
 
     let sym_box: [u16; 1] = [0u16]
     let bits_box: [u32; 1] = [0u32]
     loop {
-        if zinf_decode_huff(
+        if zinf_decode_huff_hot(
             src,
             src_len,
             mut state,
@@ -565,7 +579,7 @@ priv fn zinf_decode_huff_block(
         let match_len = if len_extra == 0u32 {
             len_base
         } else {
-            if zinf_read_bits(
+            if zinf_read_bits_hot(
                 src,
                 src_len,
                 mut state,
@@ -578,7 +592,7 @@ priv fn zinf_decode_huff_block(
         }
 
         // Distance code 0..29 (30 and 31 are reserved/invalid).
-        if zinf_decode_huff(
+        if zinf_decode_huff_hot(
             src,
             src_len,
             mut state,
@@ -598,7 +612,7 @@ priv fn zinf_decode_huff_block(
         let dist = if dist_extra == 0u32 {
             dist_base
         } else {
-            if zinf_read_bits(
+            if zinf_read_bits_hot(
                 src,
                 src_len,
                 mut state,

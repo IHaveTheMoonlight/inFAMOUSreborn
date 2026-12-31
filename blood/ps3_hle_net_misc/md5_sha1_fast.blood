@@ -52,6 +52,42 @@ priv const md5_s: [u32; 64] = [
     6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
 ]
 
+@inline(always)
+@overflow(wrap)
+priv fn md5_copy_span(
+    mut dst: [u8],
+    dst_pos: u64,
+    src: [u8],
+    src_pos: u64,
+    count: u64,
+) {
+    let k: u64 = 0u64
+    while k + 16u64 <= count {
+        let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
+        std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_pos + k] = src[src_pos + k]
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md5_zero_span(mut dst: [u8], start: u64, end: u64) {
+    let z = std.simd.u8x16.splat(0u8)
+    let k: u64 = start
+    while k + 16u64 <= end {
+        std.simd.u8x16.store_slice(z, mut dst, k)
+        k += 16u64
+    }
+    while k < end {
+        dst[k] = 0u8
+        k += 1u64
+    }
+}
+
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
 // `w` is the caller-provided 16-word stack message schedule.
 @overflow(wrap)
@@ -143,11 +179,7 @@ priv fn md5_feed(
     if fill != 0u64 {
         let need = 64u64 - fill
         let take = if len < need { len } else { need }
-        let k: u64 = 0u64
-        while k < take {
-            blk[fill + k] = data[k]
-            k += 1u64
-        }
+        md5_copy_span(mut blk, fill, data, 0u64, take)
         fill += take
         i = take
         if fill == 64u64 {
@@ -159,10 +191,10 @@ priv fn md5_feed(
         md5_compress(mut h, data, i, mut w)
         i += 64u64
     }
-    while i < len {
-        blk[fill] = data[i]
-        fill += 1u64
-        i += 1u64
+    if i < len {
+        let tail = len - i
+        md5_copy_span(mut blk, fill, data, i, tail)
+        fill += tail
     }
     fill
 }
@@ -183,42 +215,60 @@ priv fn md5_hash(data: [u8], len: u64, mut out16: [u8]) {
     blk[fill] = 0x80u8
     fill += 1u64
     if fill > 56u64 {
-        while fill < 64u64 {
-            blk[fill] = 0u8
-            fill += 1u64
-        }
+        md5_zero_span(mut blk, fill, 64u64)
         md5_compress(mut h, blk, 0u64, mut w)
         fill = 0u64
     }
-    while fill < 56u64 {
-        blk[fill] = 0u8
-        fill += 1u64
-    }
+    md5_zero_span(mut blk, fill, 56u64)
 
-    blk[56u64] = bit_len.to_u8()
-    blk[57u64] = (bit_len >> 8u64).to_u8()
-    blk[58u64] = (bit_len >> 16u64).to_u8()
-    blk[59u64] = (bit_len >> 24u64).to_u8()
-    blk[60u64] = (bit_len >> 32u64).to_u8()
-    blk[61u64] = (bit_len >> 40u64).to_u8()
-    blk[62u64] = (bit_len >> 48u64).to_u8()
-    blk[63u64] = (bit_len >> 56u64).to_u8()
+    std.bytes.store_u64_le_slice(mut blk, 56u64, bit_len)
     md5_compress(mut h, blk, 0u64, mut w)
 
-    let k: u64 = 0u64
-    while k < 4u64 {
-        let word = h[k]
-        out16[k * 4u64] = word.to_u8()
-        out16[k * 4u64 + 1u64] = ((word >> 8u32) & 0xFFu32).to_u8()
-        out16[k * 4u64 + 2u64] = ((word >> 16u32) & 0xFFu32).to_u8()
-        out16[k * 4u64 + 3u64] = ((word >> 24u32) & 0xFFu32).to_u8()
-        k += 1u64
-    }
+    std.bytes.store_u32_le_slice(mut out16, 0u64, h[0])
+    std.bytes.store_u32_le_slice(mut out16, 4u64, h[1])
+    std.bytes.store_u32_le_slice(mut out16, 8u64, h[2])
+    std.bytes.store_u32_le_slice(mut out16, 12u64, h[3])
 }
 
 // ----------------------------------------------------------------------------
 // Private FIPS 180-4 SHA-1 helpers (prefixed sha1_).
 // ----------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn sha1_copy_span(
+    mut dst: [u8],
+    dst_pos: u64,
+    src: [u8],
+    src_pos: u64,
+    count: u64,
+) {
+    let k: u64 = 0u64
+    while k + 16u64 <= count {
+        let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
+        std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_pos + k] = src[src_pos + k]
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sha1_zero_span(mut dst: [u8], start: u64, end: u64) {
+    let z = std.simd.u8x16.splat(0u8)
+    let k: u64 = start
+    while k + 16u64 <= end {
+        std.simd.u8x16.store_slice(z, mut dst, k)
+        k += 16u64
+    }
+    while k < end {
+        dst[k] = 0u8
+        k += 1u64
+    }
+}
 
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
 // `w` is the caller-provided 80-word stack message schedule.
@@ -311,11 +361,7 @@ priv fn sha1_feed(
     if fill != 0u64 {
         let need = 64u64 - fill
         let take = if len < need { len } else { need }
-        let k: u64 = 0u64
-        while k < take {
-            blk[fill + k] = data[k]
-            k += 1u64
-        }
+        sha1_copy_span(mut blk, fill, data, 0u64, take)
         fill += take
         i = take
         if fill == 64u64 {
@@ -327,10 +373,10 @@ priv fn sha1_feed(
         sha1_compress(mut h, data, i, mut w)
         i += 64u64
     }
-    while i < len {
-        blk[fill] = data[i]
-        fill += 1u64
-        i += 1u64
+    if i < len {
+        let tail = len - i
+        sha1_copy_span(mut blk, fill, data, i, tail)
+        fill += tail
     }
     fill
 }
@@ -352,37 +398,20 @@ priv fn sha1_hash(data: [u8], len: u64, mut out20: [u8]) {
     blk[fill] = 0x80u8
     fill += 1u64
     if fill > 56u64 {
-        while fill < 64u64 {
-            blk[fill] = 0u8
-            fill += 1u64
-        }
+        sha1_zero_span(mut blk, fill, 64u64)
         sha1_compress(mut h, blk, 0u64, mut w)
         fill = 0u64
     }
-    while fill < 56u64 {
-        blk[fill] = 0u8
-        fill += 1u64
-    }
+    sha1_zero_span(mut blk, fill, 56u64)
 
-    blk[56u64] = (bit_len >> 56u64).to_u8()
-    blk[57u64] = (bit_len >> 48u64).to_u8()
-    blk[58u64] = (bit_len >> 40u64).to_u8()
-    blk[59u64] = (bit_len >> 32u64).to_u8()
-    blk[60u64] = (bit_len >> 24u64).to_u8()
-    blk[61u64] = (bit_len >> 16u64).to_u8()
-    blk[62u64] = (bit_len >> 8u64).to_u8()
-    blk[63u64] = bit_len.to_u8()
+    std.bytes.store_u64_be_slice(mut blk, 56u64, bit_len)
     sha1_compress(mut h, blk, 0u64, mut w)
 
-    let k: u64 = 0u64
-    while k < 5u64 {
-        let word = h[k]
-        out20[k * 4u64] = (word >> 24u32).to_u8()
-        out20[k * 4u64 + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
-        out20[k * 4u64 + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
-        out20[k * 4u64 + 3u64] = (word & 0xFFu32).to_u8()
-        k += 1u64
-    }
+    std.bytes.store_u32_be_slice(mut out20, 0u64, h[0])
+    std.bytes.store_u32_be_slice(mut out20, 4u64, h[1])
+    std.bytes.store_u32_be_slice(mut out20, 8u64, h[2])
+    std.bytes.store_u32_be_slice(mut out20, 12u64, h[3])
+    std.bytes.store_u32_be_slice(mut out20, 16u64, h[4])
 }
 
 // ----------------------------------------------------------------------------

@@ -34,12 +34,8 @@ pub fn native_misc_uleb128_encode(val: u64, mut dst: [u8], pos: u32) -> i32 {
     }
 
     // Measure first so dst is never partially written on -3.
-    let probe: u64 = val
-    let n: u64 = 1u64
-    while probe >= 0x80u64 {
-        probe >>= 7u64
-        n += 1u64
-    }
+    let bits = (64u64 - std.u64.leading_zeros(val))
+    let n: u64 = if bits == 0u64 { 1u64 } else { (bits + 6u64) / 7u64 }
     if pos64 + n > dst.len() {
         return -3i32
     }
@@ -276,12 +272,8 @@ pub fn native_misc_delta_varint_encode_u32(
         scan_prev = cur
         let s = std.u32.cast_signed(d)
         let zz = (d << 1u32) ^ std.i32.cast_unsigned(s >> 31i32)
-        let probe = zz
-        total += 1u64
-        while probe >= 0x80u32 {
-            probe >>= 7u32
-            total += 1u64
-        }
+        let bits = 32u64 - std.u32.leading_zeros(zz).to_u64()
+        total += if bits == 0u64 { 1u64 } else { (bits + 6u64) / 7u64 }
         i += 1u64
     }
     if total > cap {

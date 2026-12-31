@@ -78,9 +78,17 @@ const float kFsrRatio[5] = { 1.0f, 1.0f / 1.5f, 1.0f / 1.7f, 0.5f, 1.0f / 3.0f }
 const char* const kFsrName[5] = { "Native AA", "Quality", "Balanced", "Performance", "Ultra Performance" };
 Cfg g;
 std::atomic<int> s_cfg_state{0};            /* 0 unloaded, 1 loading, 2 ready */
-std::atomic<int> s_hooks_cached{-1};        /* cached (g.mode || g.probe), -1 = unloaded */
-std::atomic<int> s_active{0};               /* cached (s_ngx_ok || s_ffx_ok) && !s_failed */
-std::atomic<int> s_upscaling_cached{0};     /* cached active && output != render size */
+/* Hot hook predicates in one atomic word: one acquire load serves every
+ * per-draw / per-frame fast check. */
+enum : uint32_t {
+    kHotLoaded    = 1u << 0,
+    kHotActive    = 1u << 1,   /* (s_ngx_ok || s_ffx_ok) && !s_failed */
+    kHotUpscaling = 1u << 2,   /* active && output != render size */
+    kHotHooks     = 1u << 3,   /* g.mode || g.probe */
+    kHotJitter    = 1u << 4,   /* active && g.jitter && render size known */
+    kHotCam       = 1u << 5    /* active && g.mv */
+};
+std::atomic<uint32_t> s_hot_bits{0};
 std::atomic<uint64_t> s_mip_bias_cached{0}; /* high 32 = ready flag, low 32 = float bits */
 inline float ratio_of(int m) { return g.backend ? kFsrRatio[m] : kModeRatio[m]; }
 inline const char* name_of(int m) { return g.backend ? kFsrName[m] : kModeName[m]; }
@@ -227,29 +235,44 @@ uint32_t s_out_w = 0, s_out_h = 0;         /* the size DLSS writes (the backbuff
 uint32_t s_jphases = 16;                   /* jitter sequence length: 8 x (output / render)^2, at least 16 */
 inline bool upscaling() { return s_out_w != s_render_w || s_out_h != s_render_h; }
 
-/* Everything the per-draw / per-frame entry points need, sunk into single cached
- * atomics: when DLSS/FSR is off or has failed, each hook is one load + branch. */
+/* Everything the per-draw / per-frame entry points need, sunk into one cached
+ * atomic word (plus the mip bias): when DLSS/FSR is off or has failed, each
+ * hook is one load + bit test. */
 void publish_hot()
 {
     if (s_cfg_state.load(std::memory_order_relaxed) == 0) return;
     const int active = ((s_ngx_ok || s_ffx_ok) && !s_failed) ? 1 : 0;
-    const int hooks = (g.mode || g.probe) ? 1 : 0;
+    uint32_t bits = kHotLoaded;
+    if (active) {
+        bits |= kHotActive;
+        if (upscaling()) bits |= kHotUpscaling;
+        if (g.jitter && s_render_w && s_render_h) bits |= kHotJitter;
+        if (g.mv) bits |= kHotCam;
+    }
+    if (g.mode || g.probe) bits |= kHotHooks;
     const float mb = (g.mode && !s_failed) ? g.mipbias : 0.0f;
-    s_active.store(active, std::memory_order_release);
-    s_upscaling_cached.store(active && upscaling() ? 1 : 0, std::memory_order_release);
-    s_hooks_cached.store(hooks, std::memory_order_release);
+    s_hot_bits.store(bits, std::memory_order_release);
     s_mip_bias_cached.store(((uint64_t)1u << 32) | (uint64_t)float_bits(mb),
                             std::memory_order_release);
 }
-DLSS_INLINE int active_fast() { return s_active.load(std::memory_order_acquire); }
-DLSS_INLINE int upscaling_fast() { return s_upscaling_cached.load(std::memory_order_acquire); }
-DLSS_INLINE int hooks_on_fast()
+DLSS_INLINE int active_fast()
 {
-    const int h = s_hooks_cached.load(std::memory_order_acquire);
-    if (DLSS_LIKELY(h >= 0)) return h;
-    cfg_load();
-    return s_hooks_cached.load(std::memory_order_acquire) > 0 ? 1 : 0;
+    return (s_hot_bits.load(std::memory_order_acquire) & kHotActive) != 0u ? 1 : 0;
 }
+DLSS_INLINE int upscaling_fast()
+{
+    return (s_hot_bits.load(std::memory_order_acquire) & kHotUpscaling) != 0u ? 1 : 0;
+}
+DLSS_INLINE uint32_t hot_bits_ready()
+{
+    uint32_t bits = s_hot_bits.load(std::memory_order_acquire);
+    if (DLSS_UNLIKELY((bits & kHotLoaded) == 0u)) {
+        cfg_load();
+        bits = s_hot_bits.load(std::memory_order_acquire);
+    }
+    return bits;
+}
+DLSS_INLINE int hooks_on_fast() { return (hot_bits_ready() & kHotHooks) != 0u ? 1 : 0; }
 DLSS_INLINE float mip_bias_fast()
 {
     uint64_t v = s_mip_bias_cached.load(std::memory_order_acquire);
@@ -1222,8 +1245,7 @@ int rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, uint
 
 void rsx_dlss_jitter_ndc(float* dx, float* dy)
 {
-    if (DLSS_UNLIKELY((active_fast() == 0) | (g.jitter == 0) |
-                      (s_render_w == 0u) | (s_render_h == 0u))) return;
+    if (DLSS_UNLIKELY((s_hot_bits.load(std::memory_order_acquire) & kHotJitter) == 0u)) return;
     if (DLSS_UNLIKELY(s_ndc_w != s_render_w || s_ndc_h != s_render_h)) ensure_jitter_ndc();
     const uint32_t idx = s_rec_jphase;
     *dx += s_halton_ndc[idx][0];              /* geometry moves +jx px right ...  */
@@ -1246,7 +1268,7 @@ void rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies)
     s_rec.last_q = di->rec_index;
     s_rec.composite = 0xFFFFFFFFu;   /* the scene went on after a candidate */
     s_zeta_votes.add(di->zeta_off);
-    if (active_fast() && g.mv) cam_note(di);
+    if (s_hot_bits.load(std::memory_order_acquire) & kHotCam) cam_note(di);
 }
 
 /* v243K: 1 when DLSS / FSR or the probe is configured; the backend skips all per-draw hooks otherwise. */
@@ -1254,12 +1276,12 @@ int rsx_dlss_hooks_on(void) { return hooks_on_fast(); }
 
 void rsx_dlss_handoff(int present)
 {
-    if (!hooks_on_fast()) return;   /* v243K: nothing was recorded */
-    const int active = active_fast();
-    if (present && active && g.mv) cam_finish(s_rec);
+    const uint32_t hot = hot_bits_ready();
+    if ((hot & kHotHooks) == 0u) return;   /* v243K: nothing was recorded */
+    if (present && (hot & kHotCam) != 0u) cam_finish(s_rec);
     s_exec = s_rec;
     s_exec.zeta = s_zeta_votes.best();
-    if (active && g.jitter) jitter_px_idx(s_rec_jphase, &s_exec.jx, &s_exec.jy);
+    if ((hot & kHotJitter) != 0u) jitter_px_idx(s_rec_jphase, &s_exec.jx, &s_exec.jy);
     else s_exec.jx = s_exec.jy = 0.0f;
     s_rec.last_q = 0xFFFFFFFFu;          /* record indices restart with the next batch */
     s_rec.composite = 0xFFFFFFFFu;

@@ -53,10 +53,12 @@ static const char s_ps_basic_hlsl[] =
  * Uses a constant buffer for the fill color.
  * -----------------------------------------------------------------------*/
 
+/* Full-screen triangle trick: 3 vertices cover the entire screen.
+ * The bit tests select the -1 / 3 corner directly, avoiding int-to-float
+ * conversion and multiply-add per axis. */
 static const char s_vs_solid_hlsl[] =
     "float4 main(uint vertexID : SV_VertexID) : SV_POSITION {\n"
-    "    // Full-screen triangle trick: 3 vertices cover the entire screen\n"
-    "    return float4((vertexID & 1u) * 4.0 - 1.0, (vertexID & 2u) * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    return float4(((vertexID & 1u) != 0u) ? 3.0 : -1.0, ((vertexID & 2u) != 0u) ? 3.0 : -1.0, 0.0, 1.0);\n"
     "}\n";
 
 static const char s_ps_solid_hlsl[] =

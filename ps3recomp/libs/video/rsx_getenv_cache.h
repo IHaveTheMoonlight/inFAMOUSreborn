@@ -17,6 +17,7 @@
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #  define RSX_GETENV_INLINE __forceinline
+#  define RSX_GETENV_NOINLINE __declspec(noinline)
 #  define RSX_GETENV_LIKELY(x)   (x)
 #  define RSX_GETENV_UNLIKELY(x) (x)
 static RSX_GETENV_INLINE const char* rsx_env_load_key(const char* volatile* p)
@@ -40,6 +41,7 @@ static RSX_GETENV_INLINE void rsx_env_store_key(const char* volatile* p, const c
 }
 #else
 #  define RSX_GETENV_INLINE inline __attribute__((always_inline))
+#  define RSX_GETENV_NOINLINE __attribute__((noinline, unused))
 #  if defined(__GNUC__) || defined(__clang__)
 #    define RSX_GETENV_LIKELY(x)   __builtin_expect(!!(x), 1)
 #    define RSX_GETENV_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -64,19 +66,22 @@ static RSX_GETENV_INLINE void rsx_env_store_key(const char* volatile* p, const c
 }
 #endif
 
-static RSX_GETENV_INLINE char* rsx_cached_getenv(const char* name)
+enum { RSX_GETENV_CACHE_SIZE = 1024 };
+struct RsxEnvEntry {
+    const char* volatile key;   /* 0 empty, 1 filling, else literal address */
+    char* val;
+};
+/* Zero-initialised, no lazy-init branch; per-TU static (internal linkage). */
+static struct RsxEnvEntry rsx_env_entries[RSX_GETENV_CACHE_SIZE];
+
+/* Cold path: collision probing, first fill, or a full table. Kept out of line
+ * so the per-call-site inline probe stays tiny. */
+static RSX_GETENV_NOINLINE char* rsx_env_lookup_slow(const char* name, unsigned start)
 {
-    enum { N = 1024 };
-    struct RsxEnvEntry {
-        const char* volatile key;   /* 0 empty, 1 filling, else literal address */
-        char* val;
-    };
-    static struct RsxEnvEntry s_entries[N];   /* zero-initialised, no lazy-init branch */
-    const uint32_t h = (uint32_t)((uintptr_t)name >> 2) * 2654435761u;
-    const unsigned start = (unsigned)h & (N - 1u);
+    const unsigned mask = RSX_GETENV_CACHE_SIZE - 1u;
     unsigned k = start;
     do {
-        struct RsxEnvEntry* const e = &s_entries[k];
+        struct RsxEnvEntry* const e = &rsx_env_entries[k];
         const char* const kk = rsx_env_load_key(&e->key);
         if (RSX_GETENV_LIKELY(kk == name)) {
             rsx_env_acquire_after_load();
@@ -92,9 +97,25 @@ static RSX_GETENV_INLINE char* rsx_cached_getenv(const char* name)
         }
         if (RSX_GETENV_UNLIKELY(kk == (const char*)1))
             return (getenv)(name);   /* slot being filled by another thread */
-        k = (k + 1u) & (N - 1u);
+        k = (k + 1u) & mask;
     } while (k != start);
     return (getenv)(name);
+}
+
+static RSX_GETENV_INLINE char* rsx_cached_getenv(const char* name)
+{
+    /* Multiplicative hash over the whole pointer, using the high product bits:
+     * string literals in a translation unit sit close together, so mixing the
+     * full address spreads them much better than the low 10 address bits. */
+    const uint32_t h = (uint32_t)((uintptr_t)name * (uintptr_t)2654435761u);
+    const unsigned start = (unsigned)(h >> 22) & (RSX_GETENV_CACHE_SIZE - 1u);
+    struct RsxEnvEntry* const e = &rsx_env_entries[start];
+    const char* const kk = rsx_env_load_key(&e->key);
+    if (RSX_GETENV_LIKELY(kk == name)) {
+        rsx_env_acquire_after_load();
+        return e->val;
+    }
+    return rsx_env_lookup_slow(name, start);
 }
 #define getenv(n) rsx_cached_getenv(n)
 

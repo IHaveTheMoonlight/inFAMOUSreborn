@@ -137,9 +137,11 @@ pub fn native_rsx_shbuf_append_u32_dec(
     let pos: u64 = end
     let v: u32 = val
     while v >= 100u32 {
+        let q = v / 100u32
+        let r = v - q * 100u32
         pos -= 2u64
-        std.bytes.store_u16_le_slice(mut buf, pos, SHBUF_DIGIT_PAIRS[(v % 100u32).to_u64()])
-        v = v / 100u32
+        std.bytes.store_u16_le_slice(mut buf, pos, SHBUF_DIGIT_PAIRS[r.to_u64()])
+        v = q
     }
     if v < 10u32 {
         pos -= 1u64
@@ -252,33 +254,23 @@ pub fn native_rsx_shader_pack_bindings(
     )
 
     // For each unit u the compacted binding index equals popcount(tex_bits &
-    // ((1 << u) - 1)); u32x8 prefix popcounts produce eight slots per store.
-    let bits8 = std.simd.u32x8.splat(tex_bits)
-    let zero8 = std.simd.u32x8.splat(0u32)
-    let inactive8 = std.simd.u32x8.splat(SHBUF_BINDING_INACTIVE)
-    let lo_bits = std.simd.u32x8.from_array([
+    // ((1 << u) - 1)); one u32x16 prefix popcount/store produces all 16 slots.
+    let bits16 = std.simd.u32x16.splat(tex_bits)
+    let zero16 = std.simd.u32x16.splat(0u32)
+    let inactive16 = std.simd.u32x16.splat(SHBUF_BINDING_INACTIVE)
+    let bit_lut = std.simd.u32x16.from_array([
         1u32, 2u32, 4u32, 8u32, 16u32, 32u32, 64u32, 128u32,
-    ])
-    let lo_prior = std.simd.u32x8.from_array([
-        0u32, 1u32, 3u32, 7u32, 15u32, 31u32, 63u32, 127u32,
-    ])
-    let hi_bits = std.simd.u32x8.from_array([
         256u32, 512u32, 1024u32, 2048u32, 4096u32, 8192u32, 16384u32, 32768u32,
     ])
-    let hi_prior = std.simd.u32x8.from_array([
+    let prior_lut = std.simd.u32x16.from_array([
+        0u32, 1u32, 3u32, 7u32, 15u32, 31u32, 63u32, 127u32,
         255u32, 511u32, 1023u32, 2047u32, 4095u32, 8191u32, 16383u32, 32767u32,
     ])
-    let lo_slots = std.simd.u32x8.select(
-        (bits8 & lo_bits) != zero8,
-        std.simd.u32x8.popcount(bits8 & lo_prior),
-        inactive8,
+    let slots16 = std.simd.u32x16.select(
+        (bits16 & bit_lut) != zero16,
+        std.simd.u32x16.popcount(bits16 & prior_lut),
+        inactive16,
     )
-    std.simd.u32x8.store_slice(lo_slots, mut out_slots, 4u64)
-    let hi_slots = std.simd.u32x8.select(
-        (bits8 & hi_bits) != zero8,
-        std.simd.u32x8.popcount(bits8 & hi_prior),
-        inactive8,
-    )
-    std.simd.u32x8.store_slice(hi_slots, mut out_slots, 12u64)
+    std.simd.u32x16.store_slice(slots16, mut out_slots, 4u64)
     1i32
 }

@@ -392,10 +392,7 @@ priv fn rsvp_outcode_pair_gl(p: simd<f32, 8>, zero8: simd<f32, 8>) -> (u8, u8) {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn rsvp_outcode_pair_z01(p: simd<f32, 8>, zero8: simd<f32, 8>) -> (u8, u8) {
-    let z_mask8 = std.simd.boolx8.from_array([
-        false, false, true, false, false, false, true, false,
-    ])
+priv fn rsvp_outcode_pair_z01(p: simd<f32, 8>, zero8: simd<f32, 8>, z_mask8: simd<bool, 8>) -> (u8, u8) {
     let w0 = p.lane(3u64)
     let w1 = p.lane(7u64)
     let wv = std.simd.f32x8.from_array([
@@ -461,6 +458,9 @@ pub fn native_rsx_clip_outcode_batch(
     let inside: i32 = 0i32
     let i: u64 = 0u64
     let zero8 = std.simd.f32x8.splat(0.0f32)
+    let z_mask8 = std.simd.boolx8.from_array([
+        false, false, true, false, false, false, true, false,
+    ])
     let z_mask4 = std.simd.boolx4.from_array([false, false, true, false])
     let zero4 = std.simd.f32x4.splat(0.0f32)
     let is_z01 = zero_to_one_z != 0u32
@@ -474,10 +474,10 @@ pub fn native_rsx_clip_outcode_batch(
             let p1 = std.simd.f32x8.load_slice(clip_xyzw, base + 8u64)
             let p2 = std.simd.f32x8.load_slice(clip_xyzw, base + 16u64)
             let p3 = std.simd.f32x8.load_slice(clip_xyzw, base + 24u64)
-            let (c0, c1) = rsvp_outcode_pair_z01(p0, zero8)
-            let (c2, c3) = rsvp_outcode_pair_z01(p1, zero8)
-            let (c4, c5) = rsvp_outcode_pair_z01(p2, zero8)
-            let (c6, c7) = rsvp_outcode_pair_z01(p3, zero8)
+            let (c0, c1) = rsvp_outcode_pair_z01(p0, zero8, z_mask8)
+            let (c2, c3) = rsvp_outcode_pair_z01(p1, zero8, z_mask8)
+            let (c4, c5) = rsvp_outcode_pair_z01(p2, zero8, z_mask8)
+            let (c6, c7) = rsvp_outcode_pair_z01(p3, zero8, z_mask8)
             let packed0 = c0.to_u32()
                 | (c1.to_u32() << 8u32)
                 | (c2.to_u32() << 16u32)
@@ -502,8 +502,8 @@ pub fn native_rsx_clip_outcode_batch(
             let base = i * 4u64
             let p0 = std.simd.f32x8.load_slice(clip_xyzw, base)
             let p1 = std.simd.f32x8.load_slice(clip_xyzw, base + 8u64)
-            let (c0, c1) = rsvp_outcode_pair_z01(p0, zero8)
-            let (c2, c3) = rsvp_outcode_pair_z01(p1, zero8)
+            let (c0, c1) = rsvp_outcode_pair_z01(p0, zero8, z_mask8)
+            let (c2, c3) = rsvp_outcode_pair_z01(p1, zero8, z_mask8)
             let packed = c0.to_u32()
                 | (c1.to_u32() << 8u32)
                 | (c2.to_u32() << 16u32)
@@ -570,7 +570,7 @@ pub fn native_rsx_clip_outcode_batch(
         let base = i * 4u64
         let p = std.simd.f32x8.load_slice(clip_xyzw, base)
         let (c0, c1) = if is_z01 {
-            rsvp_outcode_pair_z01(p, zero8)
+            rsvp_outcode_pair_z01(p, zero8, z_mask8)
         } else {
             rsvp_outcode_pair_gl(p, zero8)
         }

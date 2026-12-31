@@ -173,6 +173,21 @@ pub fn native_rsx_shader_liveness_dce(
         }
         check += 32u64
     }
+    let none16 = std.simd.u8x16.splat(SHADER_OPT_DCE_REG_NONE)
+    while check + 16u64 <= n {
+        let d = std.simd.u8x16.load_slice(def_reg, check)
+        let a = std.simd.u8x16.load_slice(use_a, check)
+        let b = std.simd.u8x16.load_slice(use_b, check)
+        let c = std.simd.u8x16.load_slice(use_c, check)
+        let valid = (std.simd.u8x16.in_range(d, 0u8, 63u8) | (d == none16))
+            & (std.simd.u8x16.in_range(a, 0u8, 63u8) | (a == none16))
+            & (std.simd.u8x16.in_range(b, 0u8, 63u8) | (b == none16))
+            & (std.simd.u8x16.in_range(c, 0u8, 63u8) | (c == none16))
+        if !std.simd.boolx16.all(valid) {
+            return -1i32
+        }
+        check += 16u64
+    }
     while check < n {
         if !shader_opt_dce_reg_valid(def_reg[check]) ||
            !shader_opt_dce_reg_valid(use_a[check]) ||

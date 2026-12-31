@@ -131,25 +131,19 @@ pub fn native_rsx_unpack_sampler_regs(
         return -1i32
     }
 
-    std.simd.u32x4.store_slice(
-        std.simd.u32x4.from_array([
+    std.simd.u32x8.store_slice(
+        std.simd.u32x8.from_array([
             addr_reg & 0xFu32,
             (addr_reg >> 8u32) & 0xFu32,
             (addr_reg >> 16u32) & 0xFu32,
             (filter_reg >> 16u32) & 0x7u32,
-        ]),
-        mut out_fields8,
-        0u64,
-    )
-    std.simd.u32x4.store_slice(
-        std.simd.u32x4.from_array([
             (filter_reg >> 24u32) & 0x7u32,
             (ctrl0_reg >> 4u32) & 0x7u32,
             (ctrl0_reg >> RSX_TXF_MIN_LOD_SHIFT) & RSX_TXF_LOD_MASK,
             (ctrl0_reg >> RSX_TXF_MAX_LOD_SHIFT) & RSX_TXF_LOD_MASK,
         ]),
         mut out_fields8,
-        4u64,
+        0u64,
     )
     1i32
 }

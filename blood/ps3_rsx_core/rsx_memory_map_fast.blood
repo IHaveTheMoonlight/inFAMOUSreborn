@@ -197,6 +197,19 @@ pub fn native_rsx_io_map_range(
     ])
     // Both ranges were validated <= 4096 pages, so the sequential page
     // values never exceed the 16-bit page space and saturating add is exact.
+    while i + 32u64 <= pages {
+        let v0 = std.simd.u16x16.sat_add(
+            std.simd.u16x16.splat((ea_page + i).to_u16()),
+            iota16,
+        )
+        let v1 = std.simd.u16x16.sat_add(
+            std.simd.u16x16.splat((ea_page + i + 16u64).to_u16()),
+            iota16,
+        )
+        std.simd.u16x16.store_slice(v0, mut ea_table, io_page + i)
+        std.simd.u16x16.store_slice(v1, mut ea_table, io_page + i + 16u64)
+        i += 32u64
+    }
     while i + 16u64 <= pages {
         let v = std.simd.u16x16.sat_add(
             std.simd.u16x16.splat((ea_page + i).to_u16()),
@@ -249,10 +262,24 @@ pub fn native_rsx_find_tile_region(
         return -1i32
     }
 
+    let off_v16 = std.simd.u32x16.splat(offset)
+    let zero16 = std.simd.u32x16.splat(0u32)
     let off_v = std.simd.u32x8.splat(offset)
     let zero8 = std.simd.u32x8.splat(0u32)
     let non_en8 = std.simd.u8x32.splat(0u8)
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let bases = std.simd.u32x16.load_slice(tile_bases, i)
+        let sizes = std.simd.u32x16.load_slice(tile_sizes, i)
+        let en = std.simd.u8x32.load_tail(tile_en, i, 0u8)
+        let en_mask = std.simd.boolx32.bitmask(en != non_en8) & 0xFFFFu32
+        let in_range = std.simd.u32x16.wrapping_sub(off_v16, bases) < sizes
+        let hit = std.simd.boolx16.bitmask((bases <= off_v16) & in_range & (sizes != zero16)) & en_mask
+        if hit != 0u32 {
+            return (i + std.u32.trailing_zeros(hit).to_u64()).to_i32()
+        }
+        i += 16u64
+    }
     while i + 8u64 <= n {
         let bases = std.simd.u32x8.load_slice(tile_bases, i)
         let sizes = std.simd.u32x8.load_slice(tile_sizes, i)

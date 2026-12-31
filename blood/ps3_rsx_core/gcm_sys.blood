@@ -260,37 +260,19 @@ pub struct GcmState {
 }
 
 pub fn GcmState.new() -> GcmState {
-    let io_tbl = Vec.with_capacity<u16>(65536u64)
-    let ea_tbl = Vec.with_capacity<u16>(65536u64)
-    for _i in 0u64..65536u64 {
-        io_tbl.push(0xFFFFu16)
-        ea_tbl.push(0xFFFFu16)
-    }
-
-    let loc_pages = Vec.with_capacity<u8>(1024u64)
-    for _i in 0u64..1024u64 {
-        loc_pages.push(0u8)
-    }
-
-    let ref_q = Vec.with_capacity<u32>(GCM_REF_QLEN)
-    for _i in 0u64..GCM_REF_QLEN {
-        ref_q.push(0u32)
-    }
-
-    let reports = Vec.with_capacity<CellGcmReportData>(CELL_GCM_MAX_REPORT_COUNT)
-    for _i in 0u64..CELL_GCM_MAX_REPORT_COUNT {
-        reports.push(CellGcmReportData { timestamp: 0u64, value: 0u32, pad: 0u32 })
-    }
-
-    let notify = Vec.with_capacity<u8>(256u64 * 16u64)
-    for _i in 0u64..(256u64 * 16u64) {
-        notify.push(0u8)
-    }
-
-    let uploads = Vec.with_capacity<GcmUploadEntry>(RSX_UPLOAD_LOG)
-    for _i in 0u64..RSX_UPLOAD_LOG {
-        uploads.push(GcmUploadEntry { dst: 0u32, size: 0u32, claimed: false })
-    }
+    let io_tbl = Vec.filled<u16>(65536u64, 0xFFFFu16)
+    let ea_tbl = Vec.filled<u16>(65536u64, 0xFFFFu16)
+    let loc_pages = Vec.filled<u8>(1024u64, 0u8)
+    let ref_q = Vec.filled<u32>(GCM_REF_QLEN, 0u32)
+    let reports = Vec.filled<CellGcmReportData>(
+        CELL_GCM_MAX_REPORT_COUNT,
+        CellGcmReportData { timestamp: 0u64, value: 0u32, pad: 0u32 },
+    )
+    let notify = Vec.filled<u8>(256u64 * 16u64, 0u8)
+    let uploads = Vec.filled<GcmUploadEntry>(
+        RSX_UPLOAD_LOG,
+        GcmUploadEntry { dst: 0u32, size: 0u32, claimed: false },
+    )
 
     GcmState {
         initialized: false,
@@ -409,30 +391,18 @@ priv const GCM_TILED_PITCHES: [u32; 32] = [
 @budget(max_heap_allocs: 0)
 priv fn lookup_tiled_pitch(size: u32) -> u32 {
     if size == 0u32 { return 0u32 }
-    let size8 = std.simd.u32x8.splat(size)
-    let ge0 = std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(GCM_TILED_PITCHES, 0u64) >= size8,
-    ) & 0xFFu32
+    let size16 = std.simd.u32x16.splat(size)
+    let ge0 = std.simd.boolx16.bitmask(
+        std.simd.u32x16.load_slice(GCM_TILED_PITCHES, 0u64) >= size16,
+    ) & 0xFFFFu32
     if ge0 != 0u32 {
         return GCM_TILED_PITCHES[std.u32.trailing_zeros(ge0).to_u64()]
     }
-    let ge1 = std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(GCM_TILED_PITCHES, 8u64) >= size8,
-    ) & 0xFFu32
+    let ge1 = std.simd.boolx16.bitmask(
+        std.simd.u32x16.load_slice(GCM_TILED_PITCHES, 16u64) >= size16,
+    ) & 0xFFFFu32
     if ge1 != 0u32 {
-        return GCM_TILED_PITCHES[8u64 + std.u32.trailing_zeros(ge1).to_u64()]
-    }
-    let ge2 = std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(GCM_TILED_PITCHES, 16u64) >= size8,
-    ) & 0xFFu32
-    if ge2 != 0u32 {
-        return GCM_TILED_PITCHES[16u64 + std.u32.trailing_zeros(ge2).to_u64()]
-    }
-    let ge3 = std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(GCM_TILED_PITCHES, 24u64) >= size8,
-    ) & 0xFFu32
-    if ge3 != 0u32 {
-        return GCM_TILED_PITCHES[24u64 + std.u32.trailing_zeros(ge3).to_u64()]
+        return GCM_TILED_PITCHES[16u64 + std.u32.trailing_zeros(ge1).to_u64()]
     }
     0u32
 }
@@ -664,12 +634,37 @@ pub fn GcmState.init(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, cmd_size: u32, i
     if gcm.initialized {
         return CELL_GCM_ERROR_FAILURE
     }
-    for i in 0u64..65536u64 {
-        gcm.io_address_table[i] = 0xFFFFu16
-        gcm.ea_address_table[i] = 0xFFFFu16
+    {
+        let fill16 = std.simd.u16x16.splat(0xFFFFu16)
+        let io_len = gcm.io_address_table.len()
+        let ea_len = gcm.ea_address_table.len()
+        let io_tbl = gcm.io_address_table.items.slice_mut(0u64, io_len)
+        let ea_tbl = gcm.ea_address_table.items.slice_mut(0u64, ea_len)
+        let i: u64 = 0u64
+        while i + 16u64 <= 65536u64 {
+            std.simd.u16x16.store_slice(fill16, mut io_tbl, i)
+            std.simd.u16x16.store_slice(fill16, mut ea_tbl, i)
+            i += 16u64
+        }
+        while i < 65536u64 {
+            io_tbl[i] = 0xFFFFu16
+            ea_tbl[i] = 0xFFFFu16
+            i += 1u64
+        }
     }
-    for i in 0u64..1024u64 {
-        gcm.local_offset_page[i] = 0u8
+    {
+        let fill8 = std.simd.u8x32.splat(0u8)
+        let loc_len = gcm.local_offset_page.len()
+        let loc = gcm.local_offset_page.items.slice_mut(0u64, loc_len)
+        let i: u64 = 0u64
+        while i + 32u64 <= 1024u64 {
+            std.simd.u8x32.store_slice(fill8, mut loc, i)
+            i += 32u64
+        }
+        while i < 1024u64 {
+            loc[i] = 0u8
+            i += 1u64
+        }
     }
     for i in 0u64..CELL_GCM_MAX_DISPLAY_BUFFER_NUM {
         gcm.display_buffers[i] = CellGcmDisplayInfo { offset: 0u32, pitch: 0u32, width: 0u32, height: 0u32 }
@@ -840,9 +835,23 @@ pub fn GcmState.terminate(mut gcm: GcmState) {
     gcm.gcm_ctx_out_ea = 0u32
     gcm.fifo_getoff = 0u32
     gcm.fifo_calloff = 0u32
-    for i in 0u64..65536u64 {
-        gcm.io_address_table[i] = 0xFFFFu16
-        gcm.ea_address_table[i] = 0xFFFFu16
+    {
+        let fill16 = std.simd.u16x16.splat(0xFFFFu16)
+        let io_len = gcm.io_address_table.len()
+        let ea_len = gcm.ea_address_table.len()
+        let io_tbl = gcm.io_address_table.items.slice_mut(0u64, io_len)
+        let ea_tbl = gcm.ea_address_table.items.slice_mut(0u64, ea_len)
+        let i: u64 = 0u64
+        while i + 16u64 <= 65536u64 {
+            std.simd.u16x16.store_slice(fill16, mut io_tbl, i)
+            std.simd.u16x16.store_slice(fill16, mut ea_tbl, i)
+            i += 16u64
+        }
+        while i < 65536u64 {
+            io_tbl[i] = 0xFFFFu16
+            ea_tbl[i] = 0xFFFFu16
+            i += 1u64
+        }
     }
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
         gcm.io_mappings[i] = GcmIoMapping { ea: 0u32, io: 0u32, size: 0u32, active: false }

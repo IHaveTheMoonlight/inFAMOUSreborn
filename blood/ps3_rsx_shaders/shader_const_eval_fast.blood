@@ -150,6 +150,50 @@ pub fn native_rsx_vp_scan_used_consts(
 //   out_meta[2] = uses_kil (0/1)
 //   out_meta[3] = uses_depth_out (0/1, matches fp_decode_program writes_r1)
 //
+// Classify one plain straight-line FP instruction for the 2-instruction
+// fast path of `native_rsx_fp_scan_tex_and_consts`.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fp_scan_plain_step(
+    b1: u8, b2: u8, b3: u8, b4: u8, b5: u8,
+    b8: u8, b9: u8, b10: u8, b12: u8, b13: u8,
+    tex_mask_in: u32,
+    uses_kil_in: u32,
+    uses_depth_in: u32,
+) -> (u32, u32, u32) {
+    let _ = b10
+    let tex_mask = tex_mask_in
+    let uses_kil = uses_kil_in
+    let uses_depth = uses_depth_in
+    let opcode = (b2 & 0x3Fu8).to_u32()
+    if fp_is_tex_op(opcode) {
+        let tex_unit = ((b3 >> 1u8) & 0x0Fu8).to_u32()
+        tex_mask |= 1u32 << (tex_unit & 15u32)
+    }
+    if opcode == FP_OP_KIL {
+        uses_kil = 1u32
+    }
+    let dst_idx = ((b1 >> 1u8) & 0x3Fu8).to_u32()
+    let dst_half = (b1 & 0x80u8) != 0u8
+    let out_none = (b2 & 0x40u8) != 0u8
+    if !out_none &&
+       opcode != FP_OP_NOP &&
+       opcode != FP_OP_KIL &&
+       opcode != FP_OP_FENCT &&
+       opcode != FP_OP_FENCB &&
+       !dst_half &&
+       dst_idx == 1u32 {
+        uses_depth = 1u32
+    }
+    if (b5 == 4u8 && (b4 & 1u8) == 0u8) ||
+       (b9 == 4u8 && (b8 & 1u8) == 0u8) ||
+       (b13 == 4u8 && (b12 & 1u8) == 0u8) {
+        uses_depth = 1u32
+    }
+    (tex_mask, uses_kil, uses_depth)
+}
+
 // Returns the exact program byte length on success, -1 for invalid arguments
 // (out_meta < 4 words or max_bytes > fp_be.len()), or -2 for a truncated /
 // unterminated program (including a truncated inline constant). Nothing is
@@ -178,6 +222,57 @@ pub fn native_rsx_fp_scan_tex_and_consts(
     let has_branch = false
     let ended = false
     let off: u64 = 0u64
+
+    // Fast path: two straight-line, non-constant, non-END instructions per
+    // iteration; branches, constants, END and 16-byte tails use the exact
+    // single-instruction loop below.
+    while off + 32u64 <= limit {
+        let q0 = std.bytes.load_u64_be(fp_be, off)
+        let q1 = std.bytes.load_u64_be(fp_be, off + 8u64)
+        let q2 = std.bytes.load_u64_be(fp_be, off + 16u64)
+        let q3 = std.bytes.load_u64_be(fp_be, off + 24u64)
+        let a1 = (q0 >> 48u64).to_u8()
+        let a2 = (q0 >> 40u64).to_u8()
+        let a3 = (q0 >> 32u64).to_u8()
+        let a4 = (q0 >> 24u64).to_u8()
+        let a5 = (q0 >> 16u64).to_u8()
+        let a8 = (q1 >> 56u64).to_u8()
+        let a9 = (q1 >> 48u64).to_u8()
+        let a10 = (q1 >> 40u64).to_u8()
+        let a12 = (q1 >> 24u64).to_u8()
+        let a13 = (q1 >> 16u64).to_u8()
+        let c1 = (q2 >> 48u64).to_u8()
+        let c2 = (q2 >> 40u64).to_u8()
+        let c3 = (q2 >> 32u64).to_u8()
+        let c4 = (q2 >> 24u64).to_u8()
+        let c5 = (q2 >> 16u64).to_u8()
+        let c8 = (q3 >> 56u64).to_u8()
+        let c9 = (q3 >> 48u64).to_u8()
+        let c10 = (q3 >> 40u64).to_u8()
+        let c12 = (q3 >> 24u64).to_u8()
+        let c13 = (q3 >> 16u64).to_u8()
+        if (a1 & 1u8) != 0u8 || (c1 & 1u8) != 0u8 ||
+           (a10 & 0x80u8) != 0u8 || (c10 & 0x80u8) != 0u8 ||
+           (a5 & 3u8) == 2u8 || (a9 & 3u8) == 2u8 || (a13 & 3u8) == 2u8 ||
+           (c5 & 3u8) == 2u8 || (c9 & 3u8) == 2u8 || (c13 & 3u8) == 2u8 {
+            break
+        }
+        let (tm0, k0, d0) = fp_scan_plain_step(
+            a1, a2, a3, a4, a5, a8, a9, a10, a12, a13,
+            tex_mask, uses_kil, uses_depth,
+        )
+        tex_mask = tm0
+        uses_kil = k0
+        uses_depth = d0
+        let (tm1, k1, d1) = fp_scan_plain_step(
+            c1, c2, c3, c4, c5, c8, c9, c10, c12, c13,
+            tex_mask, uses_kil, uses_depth,
+        )
+        tex_mask = tm1
+        uses_kil = k1
+        uses_depth = d1
+        off += 32u64
+    }
 
     while off + 16u64 <= limit {
         let q0 = std.bytes.load_u64_be(fp_be, off)

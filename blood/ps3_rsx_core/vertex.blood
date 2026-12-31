@@ -707,7 +707,28 @@ pub fn rsx_vertex_decode_batch_into(vtype: u32, size: u32, stride: u32, source: 
         },
         7 => {
             if n == 4u32 {
-                for _i in 0u64..limit {
+                let i: u64 = 0u64
+                if st == 4u64 {
+                    while i + 2u64 <= limit {
+                        let w0 = ps3_core.read_le_u32(source, off)
+                        let w1 = ps3_core.read_le_u32(source, off + 4u64)
+                        let v = std.simd.f32x8.from_array([
+                            (w0 & 0xFFu32).to_f32(),
+                            ((w0 >> 8u32) & 0xFFu32).to_f32(),
+                            ((w0 >> 16u32) & 0xFFu32).to_f32(),
+                            (w0 >> 24u32).to_f32(),
+                            (w1 & 0xFFu32).to_f32(),
+                            ((w1 >> 8u32) & 0xFFu32).to_f32(),
+                            ((w1 >> 16u32) & 0xFFu32).to_f32(),
+                            (w1 >> 24u32).to_f32(),
+                        ])
+                        std.simd.f32x8.store_slice(v, mut dst, d_off)
+                        off = off + 8u64
+                        d_off = d_off + 8u64
+                        i = i + 2u64
+                    }
+                }
+                while i < limit {
                     let w = ps3_core.read_le_u32(source, off)
                     let v = std.simd.f32x4.from_array([
                         (w & 0xFFu32).to_f32(),
@@ -718,6 +739,7 @@ pub fn rsx_vertex_decode_batch_into(vtype: u32, size: u32, stride: u32, source: 
                     std.simd.f32x4.store_slice(v, mut dst, d_off)
                     off = off + st
                     d_off = d_off + 4u64
+                    i = i + 1u64
                 }
                 return limit
             }

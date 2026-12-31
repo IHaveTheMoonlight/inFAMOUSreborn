@@ -185,24 +185,11 @@ priv fn mark_class(mut rsx: RsxDispatch, method: u32, count: u64, klass: u8) {
 }
 
 pub fn RsxDispatch.new() -> RsxDispatch {
-    let regs = Vec.with_capacity<u32>(RSX_DSP_NUM_REGS)
-    let seen = Vec.with_capacity<u32>(RSX_DSP_NUM_REGS)
-    let klass = Vec.with_capacity<u8>(RSX_DSP_NUM_REGS)
-    for _i in 0u64..RSX_DSP_NUM_REGS {
-        regs.push(0u32)
-        seen.push(0u32)
-        klass.push(RSX_DSP_CLASS_TODO)
-    }
-
-    let vp = Vec.with_capacity<u32>(RSX_DSP_VP_WORDS)
-    for _i in 0u64..RSX_DSP_VP_WORDS {
-        vp.push(0u32)
-    }
-
-    let constants = Vec.with_capacity<u32>(RSX_DSP_NUM_CONSTANTS * 4u64)
-    for _i in 0u64..(RSX_DSP_NUM_CONSTANTS * 4u64) {
-        constants.push(0u32)
-    }
+    let regs = Vec.filled<u32>(RSX_DSP_NUM_REGS, 0u32)
+    let seen = Vec.filled<u32>(RSX_DSP_NUM_REGS, 0u32)
+    let klass = Vec.filled<u8>(RSX_DSP_NUM_REGS, RSX_DSP_CLASS_TODO)
+    let vp = Vec.filled<u32>(RSX_DSP_VP_WORDS, 0u32)
+    let constants = Vec.filled<u32>(RSX_DSP_NUM_CONSTANTS * 4u64, 0u32)
 
     let d = RsxDispatch {
         regs,
@@ -277,6 +264,11 @@ pub fn rsx_dispatch_seed_registers(mut rsx: RsxDispatch, regs: [u32]) {
     let n = if regs.len() > RSX_DSP_NUM_REGS { RSX_DSP_NUM_REGS } else { regs.len() }
     let dst = rsx.regs.items.slice_mut(0u64, RSX_DSP_NUM_REGS)
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u32x16.load_slice(regs, i)
+        std.simd.u32x16.store_slice(v, mut dst, i)
+        i = i + 16u64
+    }
     while i + 8u64 <= n {
         let v = std.simd.u32x8.load_slice(regs, i)
         std.simd.u32x8.store_slice(v, mut dst, i)
@@ -298,6 +290,11 @@ pub fn rsx_dispatch_seed_transform_program(mut rsx: RsxDispatch, words: [u32]) {
     let n = if words.len() > RSX_DSP_VP_WORDS { RSX_DSP_VP_WORDS } else { words.len() }
     let dst = rsx.vp.items.slice_mut(0u64, RSX_DSP_VP_WORDS)
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u32x16.load_slice(words, i)
+        std.simd.u32x16.store_slice(v, mut dst, i)
+        i = i + 16u64
+    }
     while i + 8u64 <= n {
         let v = std.simd.u32x8.load_slice(words, i)
         std.simd.u32x8.store_slice(v, mut dst, i)
@@ -320,6 +317,11 @@ pub fn rsx_dispatch_seed_transform_constants(mut rsx: RsxDispatch, words: [u32])
     let n = if words.len() > max_w { max_w } else { words.len() }
     let dst = rsx.constants.items.slice_mut(0u64, max_w)
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u32x16.load_slice(words, i)
+        std.simd.u32x16.store_slice(v, mut dst, i)
+        i = i + 16u64
+    }
     while i + 8u64 <= n {
         let v = std.simd.u32x8.load_slice(words, i)
         std.simd.u32x8.store_slice(v, mut dst, i)
@@ -560,6 +562,7 @@ pub fn dsp_process_transform_constants_packet(mut rsx: RsxDispatch, method: u32,
     let max_words = (RSX_DSP_NUM_CONSTANTS * 4u64).to_u32()
     let avail = count - i0
     let sp = src_off + i0.to_u64() * 4u64
+    let src = src_be[sp..sp + avail.to_u64() * 4u64]
     let reg_base = (first_m >> 2u32).to_u64()
     let regs = rsx.regs.items.slice_mut(0u64, RSX_DSP_NUM_REGS)
     let seen = rsx.seen.items.slice_mut(0u64, RSX_DSP_NUM_REGS)
@@ -578,13 +581,13 @@ pub fn dsp_process_transform_constants_packet(mut rsx: RsxDispatch, method: u32,
     let n = if base >= max_words { 0u32 } else if avail < max_words - base { avail } else { max_words - base }
     let base_u = base.to_u64()
     let k: u32 = 0u32
-    let s_off = sp
+    let s_off: u64 = 0u64
     let d_off = base_u
     let r_off = reg_base
     let one8 = std.simd.u32x8.splat(1u32)
     let one4 = std.simd.u32x4.splat(1u32)
     while k + 8u32 <= n {
-        let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, s_off), sw32_32))
+        let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src, s_off), sw32_32))
         let v = std.simd.u32x8.load(b, 0u64)
         std.simd.u32x8.store_slice(v, mut consts, d_off)
         std.simd.u32x8.store_slice(v, mut regs, r_off)
@@ -596,7 +599,7 @@ pub fn dsp_process_transform_constants_packet(mut rsx: RsxDispatch, method: u32,
         k = k + 8u32
     }
     while k + 4u32 <= n {
-        let b = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, s_off), sw32_16))
+        let b = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, s_off), sw32_16))
         let v = std.simd.u32x4.load(b, 0u64)
         std.simd.u32x4.store_slice(v, mut consts, d_off)
         std.simd.u32x4.store_slice(v, mut regs, r_off)
@@ -608,7 +611,7 @@ pub fn dsp_process_transform_constants_packet(mut rsx: RsxDispatch, method: u32,
         k = k + 4u32
     }
     while k < avail {
-        let raw = ps3_core.read_be_u32(src_be, s_off)
+        let raw = ps3_core.read_be_u32(src, s_off)
         regs[r_off] = raw
         seen[r_off] = seen[r_off] + 1u32
         if d_off < RSX_DSP_NUM_CONSTANTS * 4u64 {
@@ -633,6 +636,7 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
     if src_off > src_be.len() || byte_len > src_be.len() - src_off {
         return false
     }
+    let src = src_be[src_off..src_off + byte_len]
 
     let in_vtx_off = method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
                      method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 64u32 &&
@@ -664,10 +668,10 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
         let one4 = std.simd.u32x4.splat(1u32)
         let n = count.to_u64()
         let k: u64 = 0u64
-        let s_off = src_off
+        let s_off: u64 = 0u64
         let r_off = reg_base
         while k + 8u64 <= n {
-            let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, s_off), sw32_32))
+            let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src, s_off), sw32_32))
             let v = std.simd.u32x8.load(b, 0u64)
             std.simd.u32x8.store_slice(v, mut regs, r_off)
             let seen_v = std.simd.u32x8.load_slice(seen, r_off)
@@ -677,7 +681,7 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
             k = k + 8u64
         }
         while k + 4u64 <= n {
-            let b = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, s_off), sw32_16))
+            let b = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, s_off), sw32_16))
             let v = std.simd.u32x4.load(b, 0u64)
             std.simd.u32x4.store_slice(v, mut regs, r_off)
             let seen_v = std.simd.u32x4.load_slice(seen, r_off)
@@ -687,7 +691,7 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
             k = k + 4u64
         }
         while k < n {
-            regs[r_off] = ps3_core.read_be_u32(src_be, s_off)
+            regs[r_off] = ps3_core.read_be_u32(src, s_off)
             seen[r_off] = seen[r_off] + 1u32
             s_off = s_off + 4u64
             r_off = r_off + 1u64
@@ -724,8 +728,8 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
             ])
             let one8 = std.simd.u32x8.splat(1u32)
             while i + 8u32 <= count {
-                let off = src_off + i.to_u64() * 4u64
-                let swapped = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off), sw32_32)
+                let off = i.to_u64() * 4u64
+                let swapped = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), sw32_32)
                 let bytes = std.simd.u8x32.to_array(swapped)
                 let v = std.simd.u32x8.load(bytes, 0u64)
                 let r_off = reg_base + i.to_u64()
@@ -743,9 +747,9 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
                 i = i + 8u32
             }
             while i + 4u32 <= count {
-                let off = src_off + i.to_u64() * 4u64
+                let off = i.to_u64() * 4u64
                 let bytes = std.simd.u8x16.to_array(
-                    std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, off), sw32),
+                    std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off), sw32),
                 )
                 let v = std.simd.u32x4.load(bytes, 0u64)
                 let r_off = reg_base + i.to_u64()
@@ -762,7 +766,7 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
         }
         while i < count {
             let iu = i.to_u64()
-            let arg = ps3_core.read_be_u32(src_be, src_off + iu * 4u64)
+            let arg = ps3_core.read_be_u32(src, iu * 4u64)
             regs[reg_base + iu] = arg
             seen[reg_base + iu] = seen[reg_base + iu] + 1u32
             let lane = (lane0 + i) & 3u32

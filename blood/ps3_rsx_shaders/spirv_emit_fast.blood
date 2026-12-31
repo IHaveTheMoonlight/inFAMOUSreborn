@@ -112,6 +112,11 @@ pub fn native_rsx_spv_emit_op(
     out_words[start] = (word_count << 16u32) | opcode
     let dst = start + 1u64
     let i: u64 = 0u64
+    while i + 16u64 <= count {
+        let v = std.simd.u32x16.load_slice(operands, i)
+        std.simd.u32x16.store_slice(v, mut out_words, dst + i)
+        i += 16u64
+    }
     while i + 8u64 <= count {
         let v = std.simd.u32x8.load_slice(operands, i)
         std.simd.u32x8.store_slice(v, mut out_words, dst + i)
@@ -173,6 +178,11 @@ pub fn native_rsx_spv_emit_string_op(
 
     let op_base: u64 = start + 1u64
     let pi: u64 = 0u64
+    while pi + 16u64 <= prefix_len {
+        let v = std.simd.u32x16.load_slice(prefix_operands, pi)
+        std.simd.u32x16.store_slice(v, mut out_words, op_base + pi)
+        pi += 16u64
+    }
     while pi + 8u64 <= prefix_len {
         let v = std.simd.u32x8.load_slice(prefix_operands, pi)
         std.simd.u32x8.store_slice(v, mut out_words, op_base + pi)
@@ -191,6 +201,11 @@ pub fn native_rsx_spv_emit_string_op(
     let str_base: u64 = op_base + prefix_len
     let full_words: u64 = text.len() / 4u64
     let wi: u64 = 0u64
+    while wi + 16u64 <= full_words {
+        let v = std.simd.u32x16.load(text, wi * 4u64)
+        std.simd.u32x16.store_slice(v, mut out_words, str_base + wi)
+        wi += 16u64
+    }
     while wi + 8u64 <= full_words {
         let v = std.simd.u32x8.load(text, wi * 4u64)
         std.simd.u32x8.store_slice(v, mut out_words, str_base + wi)

@@ -14,11 +14,30 @@
 static int s_initialized = 0;
 static u32 s_max_connect = 0;
 
+#if defined(_MSC_VER)
+#define GEM_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define GEM_NOINLINE __attribute__((noinline, cold))
+#else
+#define GEM_NOINLINE
+#endif
+
+/* Cold trace helpers keep printf formatting out of query/poll paths. */
+static GEM_NOINLINE void log_gem_init(void)
+{
+    printf("[cellGem] Init()\n");
+}
+
+static GEM_NOINLINE void log_gem_end(void)
+{
+    printf("[cellGem] End()\n");
+}
+
 /* API */
 
 s32 cellGemInit(const CellGemAttribute* attr)
 {
-    printf("[cellGem] Init()\n");
+    log_gem_init();
     if (s_initialized)
         return (s32)CELL_GEM_ERROR_ALREADY_INITIALIZED;
     if (!attr) return (s32)CELL_GEM_ERROR_INVALID_ARGUMENT;
@@ -30,7 +49,7 @@ s32 cellGemInit(const CellGemAttribute* attr)
 
 s32 cellGemEnd(void)
 {
-    printf("[cellGem] End()\n");
+    log_gem_end();
     s_initialized = 0;
     return CELL_OK;
 }
@@ -41,12 +60,10 @@ s32 cellGemGetInfo(CellGemInfo* info)
     if (!info) return (s32)CELL_GEM_ERROR_INVALID_ARGUMENT;
 
     u32 info_ea = (u32)(uintptr_t)info;
-    for (u32 o = 0; o < sizeof(CellGemInfo); o += 4)
-        vm_write32(info_ea + o, 0);
+    /* Zero maxConnect/nowConnect/status[]/port[] in one bulk store, then
+     * publish maxConnect. status[] stays DISCONNECTED (0). */
+    vm_memset(info_ea, 0, sizeof(CellGemInfo));
     vm_write32(info_ea + 0, s_max_connect);   /* maxConnect */
-    vm_write32(info_ea + 4, 0);               /* nowConnect: none      */
-    for (u32 i = 0; i < CELL_GEM_MAX_NUM; i++)
-        vm_write32(info_ea + 8 + i * 4, CELL_GEM_STATUS_DISCONNECTED);
     return CELL_OK;
 }
 

@@ -48,17 +48,56 @@ static int s_open        = 0;
 static int s_started     = 0;
 static u32 s_frame       = 0;
 
+#if defined(_MSC_VER)
+#define CAM_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define CAM_NOINLINE __attribute__((noinline, cold))
+#else
+#define CAM_NOINLINE
+#endif
+
 /* PS3_CAMERA=0 reports no camera attached: camera-optional apps (wave) then
  * fall back to their file-based input, matching RPCS3's no-camera behavior.
- * Default stays attached -- demosaic's whole input is the virtual camera. */
-static int cam_present(void)
+ * Default stays attached -- demosaic's whole input is the virtual camera.
+ * Cached once so attach-wait polling loops only read a static int. */
+static int s_cam_present = -1;
+
+static inline int cam_present(void)
 {
-    static int v = -1;
+#if defined(__GNUC__) || defined(__clang__)
+    int v = __atomic_load_n(&s_cam_present, __ATOMIC_RELAXED);
     if (v < 0) {
         const char* e = getenv("PS3_CAMERA");
         v = (e && e[0] == '0') ? 0 : 1;
+        __atomic_store_n(&s_cam_present, v, __ATOMIC_RELAXED);
     }
     return v;
+#else
+    int v = s_cam_present;
+    if (v < 0) {
+        const char* e = getenv("PS3_CAMERA");
+        v = (e && e[0] == '0') ? 0 : 1;
+        s_cam_present = v;
+    }
+    return v;
+#endif
+}
+
+/* Cold trace helpers keep printf formatting out of camera hot/poll paths. */
+static CAM_NOINLINE void log_cam_init(void)
+{
+    printf("[cellCamera] Init (virtual EyeToy2, RAW8 %ux%u @ guest 0x%08X)\n",
+           CAM_W, CAM_H, CAM_BUFFER_GUEST_EA);
+}
+
+static CAM_NOINLINE void log_cam_open(void)
+{
+    printf("[cellCamera] OpenEx -> virtual frames at 0x%08X\n", CAM_BUFFER_GUEST_EA);
+}
+
+static CAM_NOINLINE void log_cam_first_read(void)
+{
+    printf("[cellCamera] frame reads begin\n");
 }
 
 /* CellCameraInfoEx field offsets (all 4-byte fields, 32-bit guest ABI):
@@ -67,8 +106,7 @@ static int cam_present(void)
 
 s32 cellCameraInit(void)
 {
-    printf("[cellCamera] Init (virtual EyeToy2, RAW8 %ux%u @ guest 0x%08X)\n",
-           CAM_W, CAM_H, CAM_BUFFER_GUEST_EA);
+    log_cam_init();
     s_initialized = 1;
     return CELL_OK;
 }
@@ -96,7 +134,7 @@ s32 cellCameraOpenEx(s32 devNum, void* info)
     vm_write32(ea + 48, CAM_BUFFER_GUEST_EA);       /* pbuf[0]  */
     vm_write32(ea + 52, CAM_BUFFER_GUEST_EA);       /* pbuf[1]  */
     s_open = 1;
-    printf("[cellCamera] OpenEx -> virtual frames at 0x%08X\n", CAM_BUFFER_GUEST_EA);
+    log_cam_open();
     return CELL_OK;
 }
 
@@ -147,21 +185,49 @@ static void cam_fill_frame(void)
     if (!vm_base) return;
     unsigned char* dst = vm_base + CAM_BUFFER_GUEST_EA;
     u32 t = s_frame;
-    int bx = (int)((t * 5u) % (CAM_W - 96));
-    int by = (int)((t * 3u) % (CAM_H - 96));
+    const int sq_w = 96;
+    int bx = (int)((t * 5u) % (u32)(CAM_W - 96));
+    int by = (int)((t * 3u) % (u32)(CAM_H - 96));
     for (int y = 0; y < CAM_H; y++) {
-        for (int x = 0; x < CAM_W; x++) {
-            unsigned r = (unsigned)(x * 255 / CAM_W);
-            unsigned g = (unsigned)(y * 255 / CAM_H);
-            unsigned b = 255u - r;
-            if (x >= bx && x < bx + 96 && y >= by && y < by + 96) r = g = b = 250;
-            unsigned v;
-            if ((y & 1) == 0) v = ((x & 1) == 0) ? g : r;   /* G R */
-            else              v = ((x & 1) == 0) ? b : g;   /* B G */
-            dst[y * CAM_W + x] = (unsigned char)v;
+        unsigned char* row = dst + (unsigned)y * CAM_W;
+        const unsigned g = (unsigned)(y * 255 / CAM_H);
+        const int in_sq_y = (y >= by && y < by + sq_w);
+        const int odd_y = (y & 1) != 0;
+        const int x_sq_lo = bx;
+        const int x_sq_hi = bx + sq_w;
+        if (!in_sq_y) {
+            if (!odd_y) {
+                for (int x = 0; x < CAM_W; x++) {
+                    unsigned r = (unsigned)(x * 255 / CAM_W);
+                    row[x] = (unsigned char)(((x & 1) == 0) ? g : r);
+                }
+            } else {
+                for (int x = 0; x < CAM_W; x++) {
+                    unsigned b = 255u - (unsigned)(x * 255 / CAM_W);
+                    row[x] = (unsigned char)(((x & 1) == 0) ? b : g);
+                }
+            }
+        } else {
+            if (!odd_y) {
+                for (int x = 0; x < CAM_W; x++) {
+                    unsigned r = (unsigned)(x * 255 / CAM_W);
+                    unsigned v = ((x & 1) == 0) ? g : r;
+                    if (x >= x_sq_lo && x < x_sq_hi) v = 250;
+                    row[x] = (unsigned char)v;
+                }
+            } else {
+                for (int x = 0; x < CAM_W; x++) {
+                    unsigned b = 255u - (unsigned)(x * 255 / CAM_W);
+                    unsigned v = ((x & 1) == 0) ? b : g;
+                    if (x >= x_sq_lo && x < x_sq_hi) v = 250;
+                    row[x] = (unsigned char)v;
+                }
+            }
         }
     }
 }
+
+static int s_read_logged = 0;
 
 /* 3-arg read (libcamera's real signature):
  * cellCameraRead(dev, u32* frame_num, u32* bytes_read). */
@@ -170,8 +236,10 @@ s32 cellCameraRead(s32 devNum, u32* frame_num, u32* bytes_read)
     (void)devNum;
     if (!s_started) return (s32)CELL_CAMERA_ERROR_NOT_STARTED;
     s_frame++;
-    { static int _once = 0;
-      if (!_once++) printf("[cellCamera] frame reads begin\n"); }
+    if (!s_read_logged) {
+        s_read_logged = 1;
+        log_cam_first_read();
+    }
     cam_fill_frame();
     u32 fea = (u32)(uintptr_t)frame_num;
     u32 bea = (u32)(uintptr_t)bytes_read;

@@ -19,11 +19,38 @@ static int s_initialized = 0;
 static const CellUsbdLddOps* s_ldd_ops[MAX_LDD_OPS];
 static int s_ldd_count = 0;
 
+#if defined(_MSC_VER)
+#define USBD_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define USBD_NOINLINE __attribute__((noinline, cold))
+#else
+#define USBD_NOINLINE
+#endif
+
+/* Cold trace helpers keep printf formatting out of lifecycle/poll paths. */
+static USBD_NOINLINE void log_usbd_init(void)
+{
+    printf("[cellUsbd] Init()\n");
+}
+
+static USBD_NOINLINE void log_usbd_end(void)
+{
+    printf("[cellUsbd] End()\n");
+}
+
+static USBD_NOINLINE void log_usbd_register_ldd(const CellUsbdLddOps* ops)
+{
+    /* CellUsbdLddOps leads with a char* -- a 4-byte EA to the guest. */
+    u32 name_ea = ops ? vm_read32((u32)(uintptr_t)ops) : 0;
+    printf("[cellUsbd] RegisterLdd(%s)\n",
+           name_ea ? (const char*)(vm_base + name_ea) : (ops ? "?" : "null"));
+}
+
 /* API */
 
 s32 cellUsbdInit(void)
 {
-    printf("[cellUsbd] Init()\n");
+    log_usbd_init();
     if (s_initialized)
         return (s32)CELL_USBD_ERROR_ALREADY_INITIALIZED;
     s_ldd_count = 0;
@@ -34,17 +61,14 @@ s32 cellUsbdInit(void)
 
 s32 cellUsbdEnd(void)
 {
-    printf("[cellUsbd] End()\n");
+    log_usbd_end();
     s_initialized = 0;
     return CELL_OK;
 }
 
 s32 cellUsbdRegisterLdd(const CellUsbdLddOps* ops)
 {
-    /* CellUsbdLddOps leads with a char* -- a 4-byte EA to the guest. */
-    u32 name_ea = ops ? vm_read32((u32)(uintptr_t)ops) : 0;
-    printf("[cellUsbd] RegisterLdd(%s)\n",
-           name_ea ? (const char*)(vm_base + name_ea) : (ops ? "?" : "null"));
+    log_usbd_register_ldd(ops);
     if (!s_initialized) return (s32)CELL_USBD_ERROR_NOT_INITIALIZED;
     if (!ops) return (s32)CELL_USBD_ERROR_INVALID_ARGUMENT;
     if (s_ldd_count >= MAX_LDD_OPS) return (s32)CELL_USBD_ERROR_INVALID_ARGUMENT;

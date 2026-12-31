@@ -444,69 +444,70 @@ static RSX_DSP_COLD_NOINLINE void rsx_dispatch_log_oob(u32 method, u32 arg)
 static RSX_DSP_NOINLINE void rsx_dispatch_method_special(rsx_dispatch* rsx, u32 method, u32 arg)
 {
     /* Draw/attribute state block: only the four execution methods in
-     * 0x1800..0x183C do anything beyond the plain register store. */
-    if (method >= 0x1600u && method < 0x1880u) {
-        if (method >= 0x1800u && method < 0x1840u) {
-            /* Ordered by submission frequency: array/index batches are the
-             * bulk of the draw stream, begin/end frames them, inline arrays
-             * are rare immediate-mode batches. */
-            if (method == M_VB_VERTEX_BATCH) {
-                if (rsx->sink.draw_arrays)
-                    rsx->sink.draw_arrays(rsx->sink.user, rsx,
-                                          arg & 0xFFFFFF, (arg >> 24) + 1);
-                return;
+     * 0x1800..0x183C do anything beyond the plain register store. Check that
+     * window first: array/index batches and begin/end are the hot path. */
+    if (method >= 0x1800u && method < 0x1840u) {
+        /* Ordered by submission frequency: array/index batches are the
+         * bulk of the draw stream, begin/end frames them, inline arrays
+         * are rare immediate-mode batches. */
+        if (method == M_VB_VERTEX_BATCH) {
+            if (rsx->sink.draw_arrays)
+                rsx->sink.draw_arrays(rsx->sink.user, rsx,
+                                      arg & 0xFFFFFF, (arg >> 24) + 1);
+            return;
+        }
+        if (method == M_VB_INDEX_BATCH) {
+            if (rsx->sink.draw_index_array)
+                rsx->sink.draw_index_array(rsx->sink.user, rsx,
+                                           arg & 0xFFFFFF, (arg >> 24) + 1);
+            return;
+        }
+        switch (method) {
+        case M_VERTEX_BEGIN_END:
+            if (arg) {
+                rsx->in_begin_end = 1;
+                rsx->current_primitive = arg;
+                rsx->inline_len = 0;
+                if (rsx->sink.begin)
+                    rsx->sink.begin(rsx->sink.user, rsx, arg);
+            } else {
+                rsx->in_begin_end = 0;
+                /* Hand an inline stream over BEFORE end: the sink reads end
+                 * as "draw what you have", so a batch delivered after it
+                 * would be drawn one primitive late, or not at all. */
+                if (rsx->inline_len && rsx->sink.inline_array)
+                    rsx->sink.inline_array(rsx->sink.user, rsx,
+                                           rsx->inline_data, rsx->inline_len);
+                rsx->inline_len = 0;
+                if (rsx->sink.end)
+                    rsx->sink.end(rsx->sink.user, rsx);
             }
-            if (method == M_VB_INDEX_BATCH) {
-                if (rsx->sink.draw_index_array)
-                    rsx->sink.draw_index_array(rsx->sink.user, rsx,
-                                               arg & 0xFFFFFF, (arg >> 24) + 1);
-                return;
-            }
-            switch (method) {
-            case M_VERTEX_BEGIN_END:
-                if (arg) {
-                    rsx->in_begin_end = 1;
-                    rsx->current_primitive = arg;
-                    rsx->inline_len = 0;
-                    if (rsx->sink.begin)
-                        rsx->sink.begin(rsx->sink.user, rsx, arg);
-                } else {
-                    rsx->in_begin_end = 0;
-                    /* Hand an inline stream over BEFORE end: the sink reads end
-                     * as "draw what you have", so a batch delivered after it
-                     * would be drawn one primitive late, or not at all. */
-                    if (rsx->inline_len && rsx->sink.inline_array)
-                        rsx->sink.inline_array(rsx->sink.user, rsx,
-                                               rsx->inline_data, rsx->inline_len);
-                    rsx->inline_len = 0;
-                    if (rsx->sink.end)
-                        rsx->sink.end(rsx->sink.user, rsx);
-                }
-                return;
+            return;
 
-            /* INLINE_ARRAY: store the words back in guest big-endian byte order. */
-            case M_INLINE_ARRAY: {
-                const u32 len = rsx->inline_len;
-                if (RSX_DSP_LIKELY(len + 4u <= RSX_DSP_INLINE_MAX_BYTES)) {
-                    const u32 be = rsx_dsp_bswap32(arg);
-                    memcpy(rsx->inline_data + len, &be, 4);
-                    rsx->inline_len = len + 4u;
-                } else if (len) {
-                    /* Truncating leaves a torn final vertex; drop the whole
-                     * stream and count it instead of drawing something
-                     * half-read. */
-                    rsx->inline_len = 0;
-                    rsx->inline_dropped++;
-                }
-                return;
+        /* INLINE_ARRAY: store the words back in guest big-endian byte order. */
+        case M_INLINE_ARRAY: {
+            const u32 len = rsx->inline_len;
+            if (RSX_DSP_LIKELY(len + 4u <= RSX_DSP_INLINE_MAX_BYTES)) {
+                const u32 be = rsx_dsp_bswap32(arg);
+                memcpy(rsx->inline_data + len, &be, 4);
+                rsx->inline_len = len + 4u;
+            } else if (len) {
+                /* Truncating leaves a torn final vertex; drop the whole
+                 * stream and count it instead of drawing something
+                 * half-read. */
+                rsx->inline_len = 0;
+                rsx->inline_dropped++;
             }
+            return;
+        }
 
-            default:
-                break;
-            }
+        default:
+            break;
         }
         return;
     }
+    if (method >= 0x1600u && method < 0x1880u)
+        return;
 
     /* Remaining special write windows as a range tree. Everything else is a
      * plain register store (already recorded above). Each fold helper is

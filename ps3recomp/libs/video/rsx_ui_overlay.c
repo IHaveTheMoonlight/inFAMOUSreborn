@@ -88,6 +88,7 @@ static const UGlyph*   s_ascii_gl[128];  /* direct ASCII glyph / UV pointers (sp
 static const UGlyphUV* s_ascii_uv[128];
 static float    s_space_adv;
 static float    s_white_u, s_white_v;
+static UGlyphUV s_white_uv;              /* {u0,v0,u1,v1} white atlas texel for solid quads */
 static unsigned char* s_pix;             /* RGBA8 atlas (freed after upload) */
 
 static unsigned uiov_pow2_cap(unsigned count)
@@ -134,6 +135,8 @@ static UIOV_NOINLINE UIOV_COLD int font_try(const char* path)
     const float inv_aw = 1.0f / (float)s_aw, inv_ah = 1.0f / (float)s_ah;
     s_white_u = (s_wx + 0.5f) * inv_aw;
     s_white_v = (s_wy + 0.5f) * inv_ah;
+    s_white_uv.u0 = s_white_u; s_white_uv.v0 = s_white_v;
+    s_white_uv.u1 = s_white_u; s_white_uv.v1 = s_white_v;
     for (unsigned i = 0; i < 128u; i++) s_ascii_idx[i] = 0xFFFFu;
     s_t_mask = t_cap - 1u;
     s_i_mask = i_cap - 1u;
@@ -563,27 +566,32 @@ static UVert* s_v; static unsigned s_nv;
 static unsigned s_vcap = UIOV_MAX_VERTS;
 static float s_k, s_vw;                    /* backbuffer px per virtual px, virtual width */
 
-UIOV_INLINE void quad_uv(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
-                         const float c0[4], const float c1[4], int horiz)
+/* Gradient/textured panel quad (c0 != c1); always sampled at the white atlas
+ * texel. Outlined with register-only arguments to keep callers compact. */
+static UIOV_NOINLINE void quad_uv(float x0, float y0, float x1, float y1,
+                                  const float c0[4], const float c1[4], int horiz)
 {
     if (UIOV_UNLIKELY(s_nv + 6 > s_vcap)) return;
     /* c0 at top/left, c1 at bottom/right; pack vertices so the compiler can
      * emit whole-struct / vector stores and reuse the shared corners. */
     const float* tl = c0; const float* tr = horiz ? c1 : c0; const float* bl = horiz ? c0 : c1; const float* br = c1;
-    const UVert vt0 = { x0, y0, u0, v0, tl[0], tl[1], tl[2], tl[3] };
-    const UVert vt1 = { x1, y0, u1, v0, tr[0], tr[1], tr[2], tr[3] };
-    const UVert vt2 = { x0, y1, u0, v1, bl[0], bl[1], bl[2], bl[3] };
-    const UVert vt3 = { x1, y1, u1, v1, br[0], br[1], br[2], br[3] };
+    const UVert vt0 = { x0, y0, s_white_u, s_white_v, tl[0], tl[1], tl[2], tl[3] };
+    const UVert vt1 = { x1, y0, s_white_u, s_white_v, tr[0], tr[1], tr[2], tr[3] };
+    const UVert vt2 = { x0, y1, s_white_u, s_white_v, bl[0], bl[1], bl[2], bl[3] };
+    const UVert vt3 = { x1, y1, s_white_u, s_white_v, br[0], br[1], br[2], br[3] };
     UVert* o = s_v + s_nv;
     o[0] = vt0; o[1] = vt1; o[2] = vt2;
     o[3] = vt2; o[4] = vt1; o[5] = vt3;
     s_nv += 6;
 }
-/* Single-colour textured quad (glyphs/icons): same vertex layout as quad_uv with c0==c1, horiz=0. */
-UIOV_INLINE void quad_solid(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
-                            const float c[4])
+/* Single-colour textured quad (glyphs/icons/panels): same vertex layout as
+ * quad_uv with c0==c1, horiz=0. uv points at {u0,v0,u1,v1} (UGlyphUV or the
+ * white texel), so the call fits the Windows x64 register-argument ABI. */
+static UIOV_NOINLINE void quad_solid(float x0, float y0, float x1, float y1,
+                                     const UGlyphUV* uv, const float* c)
 {
     if (UIOV_UNLIKELY(s_nv + 6 > s_vcap)) return;
+    const float u0 = uv->u0, v0 = uv->v0, u1 = uv->u1, v1 = uv->v1;
     const float r = c[0], g = c[1], b = c[2], a = c[3];
     const UVert vt0 = { x0, y0, u0, v0, r, g, b, a };
     const UVert vt1 = { x1, y0, u1, v0, r, g, b, a };
@@ -597,10 +605,10 @@ UIOV_INLINE void quad_solid(float x0, float y0, float x1, float y1, float u0, fl
 UIOV_INLINE void rect(float x0, float y0, float x1, float y1, const float c0[4], const float c1[4], int horiz)
 {
     if (c0 == c1) {   /* common solid panel/row/toast quad: skip per-corner colour reads */
-        quad_solid(x0, y0, x1, y1, s_white_u, s_white_v, s_white_u, s_white_v, c0);
+        quad_solid(x0, y0, x1, y1, &s_white_uv, c0);
         return;
     }
-    quad_uv(x0, y0, x1, y1, s_white_u, s_white_v, s_white_u, s_white_v, c0, c1, horiz);
+    quad_uv(x0, y0, x1, y1, c0, c1, horiz);
 }
 UIOV_INLINE void rgba(float o[4], float r, float g, float b, float a) { o[0] = r; o[1] = g; o[2] = b; o[3] = a; }
 
@@ -670,7 +678,7 @@ static UIOV_NOINLINE void text_draw(const char* s, int n, float x, float y, floa
         if (!g) continue;
         if (g->w > 2 && g->h > 2) {
             float x0 = pen + g->xo * sc, y0 = y + g->yo * sc;
-            quad_solid(x0, y0, x0 + g->w * sc, y0 + g->h * sc, uv->u0, uv->v0, uv->u1, uv->v1, col);
+            quad_solid(x0, y0, x0 + g->w * sc, y0 + g->h * sc, uv, col);
         }
         pen += g->adv * sc;
     }
@@ -680,7 +688,7 @@ static float icon_draw(unsigned code, float x, float y, float size, float alpha)
     const int gi = glyph_idx(code, 1); if (gi < 0) return 0;
     const UGlyph* g = &s_gl[gi]; const UGlyphUV* uv = &s_gl_uv[gi];
     float sc = size / s_iline, c[4]; rgba(c, 1, 1, 1, alpha);
-    quad_solid(x, y, x + g->w * sc, y + g->h * sc, uv->u0, uv->v0, uv->u1, uv->v1, c);
+    quad_solid(x, y, x + g->w * sc, y + g->h * sc, uv, c);
     return g->adv * sc;
 }
 

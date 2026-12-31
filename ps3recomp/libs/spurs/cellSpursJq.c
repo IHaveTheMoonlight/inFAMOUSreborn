@@ -15,27 +15,22 @@
 /* Internal state */
 
 typedef struct {
-    /* Hot scalar block first so push/wait touch one cache line for state and
-     * one for the completion ring; 64-byte alignment keeps queue slots from
-     * sharing a line with one another. */
+    /* The whole queue fits in one cache line: push and wait touch only this
+     * state, and 64-byte alignment keeps queue slots off each other's lines.
+     * Completion tracking is a monotonic window instead of a 1 KB ring:
+     * job IDs are assigned 1,2,3,... and every pushed job completes
+     * immediately, so the remembered IDs are always the contiguous range
+     * [completedMaxId - completedCount + 1, completedMaxId]. */
     _Alignas(64) u32 maxJobs;
     u32 jobCount;       /* number of pending (not-yet-completed) jobs */
     u32 nextJobId;
-    u32 submitCount;    /* total jobs submitted over lifetime */
-    u32 completeCount;  /* total jobs completed over lifetime */
-    u32 completedHead;  /* next write position in the ring */
-    u32 completedCount; /* valid entries in the ring (0..MAX_JOBS) */
-    u32 lastCompletedId;
-    u32 completedMaxId;
+    u32 completedCount; /* retained completion window size (0..MAX_JOBS) */
+    u32 completedMaxId; /* highest job ID completed */
     int in_use;
-    /*
-     * Per-job completion ring: tracks the last CELL_SPURS_JQ_MAX_JOBS
-     * job IDs that have completed.  Wait/TryWait check this.
-     */
-    u32 completedIds[CELL_SPURS_JQ_MAX_JOBS];
 } JqState;
 
 static JqState s_queues[CELL_SPURS_JQ_MAX_QUEUES];
+static u32 s_queues_used;
 
 /* Resolve a host queue-handle pointer to its state, or NULL when invalid. */
 static inline JqState* jq_lookup_host(const u32* jq)
@@ -48,40 +43,27 @@ static inline JqState* jq_lookup_host(const u32* jq)
     return q;
 }
 
-/* Check whether a job ID has completed in the given queue */
+/* Check whether a job ID has completed in the given queue. The retained
+ * completion window matches the old ring's eviction behavior exactly, but
+ * answers in O(1) with no scan. */
 static inline int jq_is_completed(const JqState* q, CellSpursJobId id)
 {
-    /* Job ID 0 is invalid / never assigned */
+    /* Job ID 0 is invalid / never assigned. */
     if (id == 0) return 0;
-    /* Most waits target the most recently pushed job. */
-    if (id == q->lastCompletedId) return 1;
-    if (q->completedCount == 0) return 0;
-    /* Job IDs are assigned monotonically; anything above the high-water
-     * mark has definitely never completed. */
+    /* Anything above the high-water mark has never completed. */
     if (id > q->completedMaxId) return 0;
-
-    /* Scan newest-to-oldest over the valid portion of the completion ring. */
-    u32 pos = (q->completedHead - 1u) & (CELL_SPURS_JQ_MAX_JOBS - 1u);
-    for (u32 n = q->completedCount; n != 0; n--) {
-        if (q->completedIds[pos] == id)
-            return 1;
-        pos = (pos - 1u) & (CELL_SPURS_JQ_MAX_JOBS - 1u);
-    }
-    return 0;
+    /* Contiguous retained range: window size 0 means nothing is retained. */
+    return (q->completedMaxId - id) < q->completedCount;
 }
 
 /* Record a job as completed. Callers mark jobs complete immediately, so the
  * pending jobCount stays zero (the queue is only full for maxJobs == 0). */
 static inline void jq_mark_completed(JqState* q, CellSpursJobId id)
 {
-    q->completedIds[q->completedHead] = id;
-    q->completedHead = (q->completedHead + 1u) & (CELL_SPURS_JQ_MAX_JOBS - 1u);
-    if (q->completedCount < CELL_SPURS_JQ_MAX_JOBS)
-        q->completedCount++;
-    q->lastCompletedId = id;
+    /* Saturating increment to MAX_JOBS, branchless. */
+    q->completedCount += (q->completedCount < CELL_SPURS_JQ_MAX_JOBS);
     if (id > q->completedMaxId)
         q->completedMaxId = id;
-    q->completeCount++;
 }
 
 /* Cold create/destroy diagnostics outlined from the hot paths. */
@@ -97,10 +79,14 @@ static PPU_MEM_NOINLINE void jq_trace_destroy(u32 slot)
 
 static int jq_alloc(void)
 {
-    for (int i = 0; i < CELL_SPURS_JQ_MAX_QUEUES; i++) {
-        if (!s_queues[i].in_use) return i;
+    u32 free_mask = ~s_queues_used & ((1u << CELL_SPURS_JQ_MAX_QUEUES) - 1u);
+    if (PPU_MEM_UNLIKELY(free_mask == 0u)) return -1;
+    int slot = 0;
+    while ((free_mask & 1u) == 0u) {
+        free_mask >>= 1;
+        slot++;
     }
-    return -1;
+    return slot;
 }
 
 /* API */
@@ -146,6 +132,7 @@ s32 cellSpursCreateJobQueue(void* spurs, CellSpursJobQueue* jq,
     q->in_use = 1;
     q->maxJobs = attr->maxJobs;
     q->nextJobId = 1;
+    s_queues_used |= 1u << (u32)slot;
 
     *jq = (u32)slot;
     return CELL_OK;
@@ -162,6 +149,7 @@ s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
 
     jq_trace_destroy(slot);
     s_queues[slot].in_use = 0;
+    s_queues_used &= ~(1u << slot);
     return CELL_OK;
 }
 
@@ -183,7 +171,6 @@ static inline s32 jq_push_host(const u32* jq, const void* job,
         return (s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL;
 
     u32 jobId = q->nextJobId++;
-    q->submitCount++;
 
     if (id_ea) vm_write32((u32)(uintptr_t)id_ea, jobId);
 
@@ -248,13 +235,7 @@ s32 cellSpursJobQueueWait(CellSpursJobQueue* jq, CellSpursJobId id)
     if (PPU_MEM_UNLIKELY(!q))
         return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
-    /*
-     * If no jobs have ever been submitted, treat as an error —
-     * nothing can complete if nothing was pushed.
-     */
-    if (PPU_MEM_UNLIKELY(q->submitCount == 0))
-        return (s32)CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND;
-
+    /* No jobs submitted (or an unknown id) — same error in both cases. */
     if (PPU_MEM_UNLIKELY(!jq_is_completed(q, id)))
         return (s32)CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND;
 
@@ -268,10 +249,7 @@ s32 cellSpursJobQueueTryWait(CellSpursJobQueue* jq, CellSpursJobId id)
     if (PPU_MEM_UNLIKELY(!q))
         return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
-    /* No jobs submitted yet — return BUSY */
-    if (PPU_MEM_UNLIKELY(q->submitCount == 0))
-        return (s32)CELL_SPURS_JQ_ERROR_BUSY;
-
+    /* No jobs submitted (or an unknown id) — return BUSY in both cases. */
     if (PPU_MEM_UNLIKELY(!jq_is_completed(q, id)))
         return (s32)CELL_SPURS_JQ_ERROR_BUSY;
 

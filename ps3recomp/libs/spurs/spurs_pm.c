@@ -35,36 +35,31 @@ static inline int pm_clz32(uint32_t v)
 #endif
 }
 
-/* Direct big-endian stores for paths that already proved no write-watch,
- * reservation or SPU-coherence hook is active. Same bytes as the inline
- * vm_write* fast path (bswap + memcpy), without repeating its gate checks. */
-static inline void pm_store_be32_raw(uint32_t ea, uint32_t v)
-{
-    uint32_t raw = ps3_bswap32(v);
-    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
-}
-
-static inline uint32_t pm_ls_load_be32(const uint8_t* p)
+/* Big-endian loads/stores shared by guest memory and LS. The guest-store
+ * helpers are used only on paths that already proved no write-watch,
+ * reservation or SPU-coherence hook is active; they emit the same bytes as
+ * the inline vm_write* fast path without repeating its gate checks. */
+static inline uint32_t pm_load_be32(const uint8_t* p)
 {
     uint32_t raw;
     memcpy(&raw, p, sizeof(raw));
     return ps3_bswap32(raw);
 }
 
-static inline uint64_t pm_ls_load_be64(const uint8_t* p)
+static inline uint64_t pm_load_be64(const uint8_t* p)
 {
     uint64_t raw;
     memcpy(&raw, p, sizeof(raw));
     return ps3_bswap64(raw);
 }
 
-static inline void pm_ls_store_be32(uint8_t* p, uint32_t v)
+static inline void pm_store_be32(uint8_t* p, uint32_t v)
 {
     uint32_t raw = ps3_bswap32(v);
     memcpy(p, &raw, sizeof(raw));
 }
 
-static inline void pm_ls_store_be64(uint8_t* p, uint64_t v)
+static inline void pm_store_be64(uint8_t* p, uint64_t v)
 {
     uint64_t raw = ps3_bswap64(v);
     memcpy(p, &raw, sizeof(raw));
@@ -78,22 +73,22 @@ static inline void pm_ls_store_be64(uint8_t* p, uint64_t v)
  * of up to 256 bit tests, with the same MSB-first round-robin order. */
 int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
 {
-    const uint32_t ready_ea   = taskset_ea + CSTS_READY;
-    const uint32_t running_ea = taskset_ea + CSTS_RUNNING;
+    const uint8_t* const ready   = vm_ptr8(taskset_ea + CSTS_READY);
+    const uint8_t* const running = vm_ptr8(taskset_ea + CSTS_RUNNING);
     const uint32_t start      = (last_scheduled_task + 1u) & 127u;
     const uint32_t start_w    = start >> 5;
     const uint32_t start_b    = start & 31u;
     const uint32_t start_off  = start_w << 2;
     /* Bits at offsets start_b..31 of the starting word (MSB-first). */
     const uint32_t head_mask  = 0xFFFFFFFFu >> start_b;
-    uint32_t rdy0             = vm_read32(ready_ea + start_off);
+    uint32_t rdy0             = pm_load_be32(ready + start_off);
     uint32_t run0             = 0;
     int have_run0             = 0;
 
     /* Starting word: check offsets start_b..31. Only fetch the running word
      * when the starting word actually has ready bits in the scanned half. */
     if (rdy0 & head_mask) {
-        run0 = vm_read32(running_ea + start_off);
+        run0 = pm_load_be32(running + start_off);
         have_run0 = 1;
         uint32_t c = rdy0 & ~run0 & head_mask;
         if (c != 0u)
@@ -104,9 +99,9 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
     for (uint32_t k = 1u; k < 4u; k++) {
         uint32_t w = (start_w + k) & 3u;
         uint32_t off = w << 2;
-        uint32_t rdy = vm_read32(ready_ea + off);
+        uint32_t rdy = pm_load_be32(ready + off);
         if (rdy == 0u) continue;
-        uint32_t avail = rdy & ~vm_read32(running_ea + off);
+        uint32_t avail = rdy & ~pm_load_be32(running + off);
         if (avail != 0u)
             return (int)((w << 5) | (uint32_t)pm_clz32(avail));
     }
@@ -117,7 +112,7 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
         uint32_t rdy_tail = rdy0 & ~head_mask;
         if (rdy_tail != 0u) {
             if (!have_run0)
-                run0 = vm_read32(running_ea + start_off);
+                run0 = pm_load_be32(running + start_off);
             uint32_t c = rdy_tail & ~run0;
             if (c != 0u)
                 return (int)((start_w << 5) | (uint32_t)pm_clz32(c));
@@ -150,9 +145,12 @@ void spurs_pm_mark_running(uint32_t taskset_ea, uint32_t taskId)
         return;
     }
 
-    pm_store_be32_raw(ready_ea, vm_read32(ready_ea) & ~mask);
-    pm_store_be32_raw(running_ea, vm_read32(running_ea) | mask);
-    *vm_ptr8(last_ea) = (uint8_t)(taskId & 0xFFu);
+    uint8_t* const vb = vm_base;
+    uint8_t* const ready_p   = vb + ready_ea;
+    uint8_t* const running_p = vb + running_ea;
+    pm_store_be32(ready_p, pm_load_be32(ready_p) & ~mask);
+    pm_store_be32(running_p, pm_load_be32(running_p) | mask);
+    *(vb + last_ea) = (uint8_t)(taskId & 0xFFu);
 }
 
 /* Build the SpursTasksetContext at LS 0x2700 for the selected task, and DMA its TaskInfo
@@ -164,8 +162,8 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
     /* SpursTasksetContext header fields (LS-local, written big-endian like guest mem). */
     /* taskset ptr @0x27B8 (be u64), spuNum @0x27CC, dmaTagId @0x27D0, taskId @0x27D4,
      * tasksetMgmtAddr @0x2FB8, x2FC0 cleared. We write directly into ls[] big-endian. */
-    #define LS_BE32(off, v) pm_ls_store_be32(ls + (off), (uint32_t)(v))
-    #define LS_BE64(off, v) pm_ls_store_be64(ls + (off), (uint64_t)(v))
+    #define LS_BE32(off, v) pm_store_be32(ls + (off), (uint32_t)(v))
+    #define LS_BE64(off, v) pm_store_be64(ls + (off), (uint64_t)(v))
 
     /* Copy the CellSpursTaskset HEADER (first 0x80 bytes: the 6 bitsets, spurs@0x60,
      * args@0x68, wid@0x74, x78@0x78) from the main-memory taskset into LS 0x2700. RPCS3
@@ -177,9 +175,9 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
     vm_memcpy_from(ls + STC_BASE, taskset_ea, 0x80u);
 
     LS_BE64(STC_TASKSET_PTR,  (uint64_t)taskset_ea);
-    LS_BE32(STC_SPU_NUM,      spuNum);
-    LS_BE32(STC_DMA_TAG_ID,   dmaTagId);
-    LS_BE32(STC_TASK_ID,      taskId);
+    /* spuNum @0x27CC + dmaTagId @0x27D0 are adjacent; pair them in one store. */
+    LS_BE64(STC_SPU_NUM, ((uint64_t)spuNum << 32) | (uint64_t)dmaTagId);
+    LS_BE32(STC_TASK_ID,  taskId);
     LS_BE32(STC_TASKSET_MGMT_ADDR, STC_BASE);
     LS_BE64(STC_X2FC0, 0);
     /* Task-syscall path: a SPURS task reads syscallAddr from its context and branches to
@@ -188,8 +186,9 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
      * it in spu_indirect_branch (spu_channels.c) to HLE the syscall. Without this the task
      * branches to 0 -> null call -> halt (image=7's NULL_POINTER cascade). kernelMgmtAddr
      * -> the SPURS kernel context (LS 0x100). */
-    LS_BE32(STC_KERNEL_MGMT_ADDR, 0x100);
-    LS_BE32(STC_SYSCALL_ADDR,     CELL_SPURS_TASKSET_PM_SYSCALL_ADDR);
+    /* kernelMgmtAddr @0x27C0 + syscallAddr @0x27C4 are adjacent too. */
+    LS_BE64(STC_KERNEL_MGMT_ADDR,
+            ((uint64_t)0x100u << 32) | (uint64_t)CELL_SPURS_TASKSET_PM_SYSCALL_ADDR);
 
     /* SPURS KERNEL context (LS 0x100..0x1FF): the SPU task library's fast-path
      * validation reads fields the real kernel + taskset PM populate there.
@@ -202,17 +201,15 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
      * library reads next to the moduleId. */
     {
         /* Low 32 bits of the be64 spurs pointer copied at LS 0x2760..0x2767. */
-        uint32_t spurs_lo = pm_ls_load_be32(ls + STC_BASE + 0x64);
+        uint32_t spurs_lo = pm_load_be32(ls + STC_BASE + 0x64);
         LS_BE64(0x1C0, (uint64_t)spurs_lo);
-        LS_BE32(0x1C8, spuNum);
-        LS_BE32(0x1CC, dmaTagId);
+        /* spuNum @0x1C8 + dmaTagId @0x1CC are adjacent. */
+        LS_BE64(0x1C8, ((uint64_t)spuNum << 32) | (uint64_t)dmaTagId);
         /* The task library's fast-path check FSMs on the halfword at 0x1E8
          * (ceqh of rotqbyi(LS[0x1E0],6), select-mask bit -> word0); stamp the
          * neighboring slots too -- they are all inside the moduleId/pad area
          * the real PM owns and nothing else reads them. */
-        ls[0x1E4] = 'T'; ls[0x1E5] = 'K';
-        ls[0x1E6] = 'T'; ls[0x1E7] = 'K';
-        ls[0x1E8] = 'T'; ls[0x1E9] = 'K';
+        memcpy(ls + 0x1E4, "TKTKTK", 6u);
     }
 
     /* DMA the selected task's TaskInfo (48 bytes) into LS 0x2780 (the kernel temp area).
@@ -220,7 +217,9 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
      * the ls-pattern field is overwritten below and ELF is decoded from the copied
      * bytes for the return value. */
     uint32_t ti = spurs_taskset_taskinfo_ea(taskset_ea, taskId);
-    vm_memcpy_from(ls + STC_TEMP_TASKINFO, ti, TI_SIZE);
+    /* Only args/ELF/context (TI_LS_PATTERN bytes) survive; the pattern field is
+     * overwritten with 0xFF below, so don't DMA it in just to overwrite it. */
+    vm_memcpy_from(ls + STC_TEMP_TASKINFO, ti, TI_LS_PATTERN);
 
     /* Force a FULL-COVERAGE ls pattern (TaskInfo +0x20, 128 bits). The real
      * taskset PM computes a precise bitmask of the 2KB LS blocks the task's
@@ -234,7 +233,7 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
      * anyway (its lsPattern EA arrives unaligned through the attribute ABI). */
     memset(ls + STC_TEMP_TASKINFO + TI_LS_PATTERN, 0xFF, 16u);
 
-    return pm_ls_load_be64(ls + STC_TEMP_TASKINFO + TI_ELF); /* caller masks elf & ~7 */
+    return pm_load_be64(ls + STC_TEMP_TASKINFO + TI_ELF); /* caller masks elf & ~7 */
     #undef LS_BE32
     #undef LS_BE64
 }

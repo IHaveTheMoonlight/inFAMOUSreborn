@@ -29,18 +29,11 @@ static inline void ts_put_be64(uint8_t* p, uint64_t v)
     memcpy(p, &raw, sizeof(raw));
 }
 
-/* Direct guest stores used only after verifying no write-watch, reservation
- * break or SPU-coherence hook applies to the destination. */
-static inline void ts_store_be32_raw(uint32_t ea, uint32_t v)
+static inline uint32_t ts_get_be32(const uint8_t* p)
 {
-    uint32_t raw = ps3_bswap32(v);
-    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
-}
-
-static inline void ts_store_be64_raw(uint32_t ea, uint64_t v)
-{
-    uint64_t raw = ps3_bswap64(v);
-    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+    uint32_t raw;
+    memcpy(&raw, p, sizeof(raw));
+    return ps3_bswap32(raw);
 }
 
 /* Initialize a fresh taskset: clear all task bitsets and write the header fields.
@@ -77,15 +70,18 @@ void spurs_taskset_init(uint32_t taskset_ea, uint32_t spurs_ea, uint64_t args,
     }
 
     /* Common path: no hooks are active, so publish the header fields with
-     * direct big-endian stores (0x70..0x73 stay untouched, as before). */
-    memset(vm_ptr8(taskset_ea + CSTS_RUNNING), 0, CSTS_SPURS - CSTS_RUNNING);
-    ts_store_be64_raw(taskset_ea + CSTS_SPURS, (uint64_t)spurs_ea);
-    ts_store_be64_raw(taskset_ea + CSTS_ARGS,  args);
-    ts_store_be32_raw(taskset_ea + CSTS_WID,   wid);
-    ts_store_be64_raw(taskset_ea + CSTS_X78,   0);
-    ts_store_be32_raw(taskset_ea + CSTS_SIZE_FIELD,     size);
-    ts_store_be32_raw(taskset_ea + CSTS_EVENT_FLAG_ID1, evf1);
-    ts_store_be32_raw(taskset_ea + CSTS_EVENT_FLAG_ID2, evf2);
+     * direct big-endian stores (0x70..0x73 stay untouched, as before). Hold
+     * vm_base in a local so the stores below cannot force a reload of it. */
+    uint8_t* const vb = vm_base;
+    memset(vb + (uint32_t)taskset_ea, 0, CSTS_SPURS - CSTS_RUNNING);
+    ts_put_be64(vb + (uint32_t)(taskset_ea + CSTS_SPURS), (uint64_t)spurs_ea);
+    ts_put_be64(vb + (uint32_t)(taskset_ea + CSTS_ARGS),  args);
+    ts_put_be32(vb + (uint32_t)(taskset_ea + CSTS_WID),   wid);
+    ts_put_be64(vb + (uint32_t)(taskset_ea + CSTS_X78),   0);
+    ts_put_be32(vb + (uint32_t)(taskset_ea + CSTS_SIZE_FIELD), size);
+    /* Event-flag IDs 1/2 are adjacent; write them as one big-endian u64. */
+    ts_put_be64(vb + (uint32_t)(taskset_ea + CSTS_EVENT_FLAG_ID1),
+                ((uint64_t)evf1 << 32) | (uint64_t)evf2);
 }
 
 /* Register a task: write task_info[taskId] (args/elf/context/ls_pattern) and mark the
@@ -95,8 +91,11 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
                             const uint32_t ls_pattern[4])
 {
     uint32_t ti = spurs_taskset_taskinfo_ea(taskset_ea, taskId);
+    /* Snapshot hook mode once; the probes below call into the runtime and
+     * must not force these globals to be reloaded for the bitset store. */
+    const int hooks = (g_resv_store_active > 0 || g_ww_hi != 0u);
 
-    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0 || g_ww_hi != 0u)) {
+    if (PPU_MEM_UNLIKELY(hooks)) {
         /* Preserve per-store PPU reservation breaks / watch hooks on the rare
          * diagnostic/atomic paths. */
         for (int i = 0; i < 4; i++) vm_write32(ti + TI_ARGS + i * 4, arg ? arg[i] : 0);
@@ -124,14 +123,25 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
         vm_memcpy_to(ti, buf, TI_SIZE);
     } else {
         /* Common path: write the 48-byte TaskInfo directly in big-endian form
-         * without staging through a stack buffer. */
-        for (int i = 0; i < 4; i++)
-            ts_store_be32_raw(ti + TI_ARGS + i * 4, arg ? arg[i] : 0);
-        ts_store_be64_raw(ti + TI_ELF, elf_ea);
-        ts_store_be64_raw(ti + TI_CONTEXT, context);
-        for (int i = 0; i < 4; i++)
-            ts_store_be32_raw(ti + TI_LS_PATTERN + i * 4,
-                              ls_pattern ? ls_pattern[i] : 0);
+         * without staging through a stack buffer. Adjacent u32 pairs become
+         * one byte-swapped u64 store (6 stores instead of 12). */
+        uint8_t* const vb = vm_base;
+        uint64_t a0 = 0, a1 = 0;
+        if (arg) {
+            a0 = ((uint64_t)arg[0] << 32) | (uint64_t)arg[1];
+            a1 = ((uint64_t)arg[2] << 32) | (uint64_t)arg[3];
+        }
+        ts_put_be64(vb + (uint32_t)(ti + TI_ARGS),     a0);
+        ts_put_be64(vb + (uint32_t)(ti + TI_ARGS + 8), a1);
+        ts_put_be64(vb + (uint32_t)(ti + TI_ELF),      elf_ea);
+        ts_put_be64(vb + (uint32_t)(ti + TI_CONTEXT),  context);
+        uint64_t p0 = 0, p1 = 0;
+        if (ls_pattern) {
+            p0 = ((uint64_t)ls_pattern[0] << 32) | (uint64_t)ls_pattern[1];
+            p1 = ((uint64_t)ls_pattern[2] << 32) | (uint64_t)ls_pattern[3];
+        }
+        ts_put_be64(vb + (uint32_t)(ti + TI_LS_PATTERN),     p0);
+        ts_put_be64(vb + (uint32_t)(ti + TI_LS_PATTERN + 8), p1);
     }
 
     uint32_t word_off = (taskId >> 5) << 2;
@@ -140,15 +150,18 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
     uint32_t ready_ea   = taskset_ea + CSTS_READY   + word_off;
     /* ready/enabled words are 0x20 bytes apart in the same taskset line; probe
      * the whole interval once and avoid two per-store gate checks. */
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY(hooks ||
                          vm_block_first_reserved(ready_ea,
                                                  CSTS_ENABLED - CSTS_READY + 4u,
                                                  NULL))) {
         vm_write32(enabled_ea, vm_read32(enabled_ea) | mask);
         vm_write32(ready_ea,   vm_read32(ready_ea)   | mask);
     } else {
-        ts_store_be32_raw(enabled_ea, vm_read32(enabled_ea) | mask);
-        ts_store_be32_raw(ready_ea,   vm_read32(ready_ea)   | mask);
+        uint8_t* const vb = vm_base;
+        uint8_t* const enabled_p = vb + enabled_ea;
+        uint8_t* const ready_p   = vb + ready_ea;
+        ts_put_be32(enabled_p, ts_get_be32(enabled_p) | mask);
+        ts_put_be32(ready_p,   ts_get_be32(ready_p)   | mask);
     }
 }
 

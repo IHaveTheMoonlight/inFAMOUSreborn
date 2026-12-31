@@ -814,10 +814,11 @@ static inline __attribute__((always_inline)) u128 spu_make_preferred_u32(uint32_
     memcpy(&r, &x, sizeof(r));
     return r;
 #elif SPU_LS_NEON
-    uint32x4_t v = vdupq_n_u32(0);
-    v = vsetq_lane_u32(val, v, 0);
+    /* val in lane 0 / zero upper lanes: building the 64-bit halves lets
+     * AArch64 materialise it with a GPR pair/stp instead of movi+mov. */
+    const uint64x2_t v = vcombine_u64(vcreate_u64((uint64_t)val), vcreate_u64(0));
     u128 r;
-    vst1q_u32(r._u32, v);
+    vst1q_u32(r._u32, vreinterpretq_u32_u64(v));
     return r;
 #else
     u128 r;

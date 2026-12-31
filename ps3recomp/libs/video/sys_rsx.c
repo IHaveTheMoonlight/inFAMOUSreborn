@@ -263,6 +263,43 @@ static void rsx_zero_region(u32 ea, u32 size)
  * Device / driver-info pages
  * -----------------------------------------------------------------------*/
 
+/* Slow path for the driver info header when write-watch or PPU reservations
+ * are active: each field goes through vm_write32 so those hooks see it. */
+static SYS_RSX_NOINLINE void rsx_driver_info_header_slow(u32 local_size)
+{
+    vm_write32(RSX_DRIVER_INFO_EA + 0x00, RSX_DRIVER_VERSION);
+    vm_write32(RSX_DRIVER_INFO_EA + 0x04, RSX_GPU_VERSION);
+    vm_write32(RSX_DRIVER_INFO_EA + 0x08, local_size);
+    vm_write32(RSX_DRIVER_INFO_EA + 0x0C, 0);              /* hardware channel */
+    vm_write32(RSX_DRIVER_INFO_EA + 0x10, 500000000u);     /* nvcore frequency */
+    vm_write32(RSX_DRIVER_INFO_EA + 0x14, 650000000u);     /* memory frequency */
+}
+
+/* Only the fields whose offsets are confirmed. The version at +0 is read by
+ * the driver (see the header comment); the rest are the identity/clock fields
+ * libgcm reports back through cellGcmGetConfiguration, which are cosmetic here
+ * but wrong-looking if left zero. Anything this image reads that is still zero
+ * will show up as a specific failure to chase, which is a better outcome than a
+ * guessed layout that silently half-works. Batch the six contiguous big-endian
+ * words into one 24-byte block store instead of six field stores. */
+static inline void rsx_driver_info_header(u32 local_size)
+{
+    if (SYS_RSX_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         ppu_mem_coh_maybe_(RSX_DRIVER_INFO_EA))) {
+        rsx_driver_info_header_slow(local_size);
+        return;
+    }
+    const u64 w0 = (u64)ps3_bswap32(RSX_DRIVER_VERSION) |
+                   ((u64)ps3_bswap32(RSX_GPU_VERSION) << 32);
+    const u64 w1 = (u64)ps3_bswap32(local_size);
+    const u64 w2 = (u64)ps3_bswap32(500000000u) |
+                   ((u64)ps3_bswap32(650000000u) << 32);
+    u8* dst = vm_base + RSX_DRIVER_INFO_EA;
+    memcpy(dst, &w0, sizeof(w0));
+    memcpy(dst + 8, &w1, sizeof(w1));
+    memcpy(dst + 16, &w2, sizeof(w2));
+}
+
 /* Idempotent: context_allocate also calls this in case memory_allocate never ran,
  * and re-running it must not wipe the real local size back to a placeholder. */
 static int s_di_ready = 0;
@@ -276,18 +313,7 @@ static void rsx_driver_info_init(u32 local_size)
     rsx_zero_region(RSX_DRIVER_INFO_EA, RSX_DRIVER_INFO_SZ);
     rsx_zero_region(RSX_REPORTS_EA, RSX_REPORTS_SZ);
 
-    /* Only the fields whose offsets are confirmed. The version at +0 is read by
-     * the driver (see the header comment); the rest are the identity/clock
-     * fields libgcm reports back through cellGcmGetConfiguration, which are
-     * cosmetic here but wrong-looking if left zero. Anything this image reads
-     * that is still zero will show up as a specific failure to chase, which is
-     * a better outcome than a guessed layout that silently half-works. */
-    vm_write32(RSX_DRIVER_INFO_EA + 0x00, RSX_DRIVER_VERSION);
-    vm_write32(RSX_DRIVER_INFO_EA + 0x04, RSX_GPU_VERSION);
-    vm_write32(RSX_DRIVER_INFO_EA + 0x08, local_size);
-    vm_write32(RSX_DRIVER_INFO_EA + 0x0C, 0);              /* hardware channel */
-    vm_write32(RSX_DRIVER_INFO_EA + 0x10, 500000000u);     /* nvcore frequency */
-    vm_write32(RSX_DRIVER_INFO_EA + 0x14, 650000000u);     /* memory frequency */
+    rsx_driver_info_header(local_size);
 
     rsx_zero_region(RSX_DEVICE_EA, 0x1000u);
 
@@ -324,6 +350,16 @@ static inline void rsx_send_event(uint64_t flags)
     sys_event_queue_push_by_id(qid, 0, 0, flags, 0);
 }
 
+/* Periodic diagnostic arm of rsx_raise_user_cmd. Keeping it out of line lets
+ * the hot path skip both the printf spill frame and the register saves. */
+static SYS_RSX_NOINLINE void rsx_raise_user_cmd_logged(uint32_t arg,
+                                                        unsigned long n)
+{
+    rsx_log_user_cmd(n, arg);
+    vm_write32(RSX_DRIVER_INFO_EA + RSX_DI_USER_CMD_PARAM, arg);
+    rsx_send_event(SYS_RSX_EVENT_USER_CMD);
+}
+
 /* The RSX raises this when the FIFO executes GCM_SET_USER_COMMAND (method
  * 0xEB00): lv2 stashes the method argument where the handler will read it, then
  * posts the event -- exactly what sys_rsx_context_attribute's 0xFEF case does.
@@ -342,8 +378,10 @@ void rsx_raise_user_cmd(uint32_t arg)
      * waiting for SigNotify2 from the thread that services this event, so
      * "did the last user command arrive before the freeze" is the join
      * between the two halves of the deadlock. */
-    if (SYS_RSX_UNLIKELY(n <= 4ul || (n & 255u) == 0))
-        rsx_log_user_cmd(n, arg);
+    if (SYS_RSX_UNLIKELY(n <= 4ul || (n & 255u) == 0)) {
+        rsx_raise_user_cmd_logged(arg, n);
+        return;
+    }
     vm_write32(RSX_DRIVER_INFO_EA + RSX_DI_USER_CMD_PARAM, arg);
     rsx_send_event(SYS_RSX_EVENT_USER_CMD);
 }
@@ -443,15 +481,25 @@ static int64_t sc_rsx_context_free(ppu_context* ctx) { (void)ctx; return CELL_OK
 /* 672: sys_rsx_context_iomap(u32 ctx, u32 io, u32 ea, u32 size, u64 flags)
  * Arg order taken from the wrapper: cellGcmMapEaIoAddress(ea, io, size) loads
  * r30=r28=ea, r29=io, r31=size and passes r4=r29(io), r5=r28(ea), r6=r31. */
+static SYS_RSX_NOINLINE int64_t rsx_context_iomap_dbg(ppu_context* ctx)
+{
+    const u32 io = (u32)ctx->gpr[4];
+    const u32 ea = (u32)ctx->gpr[5];
+    const u32 size = (u32)ctx->gpr[6];
+    cellGcm_syscall_iomap(ea, io, size);
+    rsx_log_iomap(io, ea, size);
+    return CELL_OK;
+}
+
 static int64_t sc_rsx_context_iomap(ppu_context* ctx)
 {
-    u32 io   = (u32)ctx->gpr[4];
-    u32 ea   = (u32)ctx->gpr[5];
-    u32 size = (u32)ctx->gpr[6];
+    const u32 io   = (u32)ctx->gpr[4];
+    const u32 ea   = (u32)ctx->gpr[5];
+    const u32 size = (u32)ctx->gpr[6];
 
-    cellGcm_syscall_iomap(ea, io, size);
     if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
-        rsx_log_iomap(io, ea, size);
+        return rsx_context_iomap_dbg(ctx);
+    cellGcm_syscall_iomap(ea, io, size);
     return CELL_OK;
 }
 
@@ -462,34 +510,47 @@ static int64_t sc_rsx_context_iounmap(ppu_context* ctx)
     return CELL_OK;
 }
 
-/* Cold path of context_attribute: accepted packets this firmware sends that we
- * do not emulate. Report each distinct id once (up to 32 ids) using a 128-byte
- * L1d bitmap for ids < 1024 plus a small fallback list. */
+/* Seen-set shared by the context_attribute fast path and its cold logger.
+ * Accepted packets this firmware sends that we do not emulate are reported
+ * once each (up to 32 ids) using a 128-byte L1d bitmap for ids < 1024 plus a
+ * small fallback list. */
+static u64 s_attr_seen_bits[16];
+static u32 s_attr_seen_hi[32];
+static int s_attr_seen_n = 0, s_attr_seen_hi_n = 0;
+
 static SYS_RSX_NOINLINE int64_t rsx_context_attribute_other(ppu_context* ctx,
                                                              u32 pkt)
 {
     const uint64_t a3 = ctx->gpr[5], a4 = ctx->gpr[6], a5 = ctx->gpr[7];
-    static u64 seen_bits[16];
-    static u32 seen_hi[32];
-    static int n = 0, n_hi = 0;
-    if (SYS_RSX_UNLIKELY(n >= 32))
+    if (SYS_RSX_UNLIKELY(s_attr_seen_n >= 32))
         return CELL_OK;
     int is_new = 0;
     if (SYS_RSX_LIKELY(pkt < 1024u)) {
         const u64 bit = 1ull << (pkt & 63u);
-        if (!(seen_bits[pkt >> 6] & bit)) {
-            seen_bits[pkt >> 6] |= bit;
+        if (!(s_attr_seen_bits[pkt >> 6] & bit)) {
+            s_attr_seen_bits[pkt >> 6] |= bit;
             is_new = 1;
         }
     } else {
         int f = 0;
-        for (int i = 0; i < n_hi; i++) if (seen_hi[i] == pkt) { f = 1; break; }
-        if (!f) { seen_hi[n_hi++] = pkt; is_new = 1; }
+        for (int i = 0; i < s_attr_seen_hi_n; i++)
+            if (s_attr_seen_hi[i] == pkt) { f = 1; break; }
+        if (!f) { s_attr_seen_hi[s_attr_seen_hi_n++] = pkt; is_new = 1; }
     }
     if (is_new) {
-        n++;
+        s_attr_seen_n++;
         rsx_log_unhandled_packet(pkt, a3, a4, a5);
     }
+    return CELL_OK;
+}
+
+/* Cold debug/log path of the FIFO packet. Doing both calls here keeps the
+ * dispatcher free of callee-saved register spills on the hot path. */
+static SYS_RSX_NOINLINE int64_t rsx_context_attribute_fifo_dbg(ppu_context* ctx)
+{
+    const u32 put = (u32)ctx->gpr[5], get = (u32)ctx->gpr[6];
+    cellGcm_syscall_set_fifo(put, get);
+    rsx_log_fifo(put, get);
     return CELL_OK;
 }
 
@@ -498,16 +559,14 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
 {
     const u32 pkt = (u32)ctx->gpr[4];
 
-    switch (pkt) {
-    case 0x001: {                     /* FIFO: a3 = put, a4 = get (IO offsets) */
-        const u32 put = (u32)ctx->gpr[5], get = (u32)ctx->gpr[6];
-        cellGcm_syscall_set_fifo(put, get);
+    if (SYS_RSX_LIKELY(pkt == 0x001u)) { /* FIFO: a3 = put, a4 = get */
         if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
-            rsx_log_fifo(put, get);
+            return rsx_context_attribute_fifo_dbg(ctx);
+        cellGcm_syscall_set_fifo((u32)ctx->gpr[5], (u32)ctx->gpr[6]);
         return CELL_OK;
     }
 
-    case 0x104: {                     /* display buffer set */
+    if (pkt == 0x104u) {               /* display buffer set */
         /* Packing read off cellGcmSetDisplayBuffer(id, offset, pitch, w, h):
          *   a3 = id & 0xFF
          *   a4 = (width << 32) | height
@@ -520,9 +579,11 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
         return CELL_OK;
     }
 
-    default:
-        return rsx_context_attribute_other(ctx, pkt);
-    }
+    /* Repeated accepted-but-unemulated ids skip the cold helper completely. */
+    if (pkt < 1024u &&
+        (s_attr_seen_bits[pkt >> 6] & (1ull << (pkt & 63u))))
+        return CELL_OK;
+    return rsx_context_attribute_other(ctx, pkt);
 }
 
 /* 675: sys_rsx_device_map(u64* out_addr, u64* out_a2, u64 dev_id)

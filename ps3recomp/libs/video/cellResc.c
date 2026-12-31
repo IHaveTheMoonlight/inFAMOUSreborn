@@ -266,25 +266,34 @@ s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
         return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
 
     /* Decoded to host order: the guest struct is big-endian. Read the whole
-     * 16-byte struct once instead of four separate address translations. */
+     * 16-byte struct as two words instead of four separate address
+     * translations, then write the host struct as two words as well. */
     const u32 ea = (u32)(uintptr_t)src;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     u32 raw[4];
     memcpy(raw, vm_ptr8(ea), sizeof(raw));
     const u32 wh = ps3_bswap32(raw[2]);
     const u32 fmt = ps3_bswap32(raw[0]);
     const u32 pitch = ps3_bswap32(raw[1]);
     const u32 offset = ps3_bswap32(raw[3]);
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     s_src[index].format = fmt;
     s_src[index].pitch  = pitch;
     s_src[index].width  = (u16)(wh >> 16);
     s_src[index].height = (u16)(wh & 0xFFFFu);
     s_src[index].offset = offset;
 #else
+    u64 lo_raw, hi_raw;
+    memcpy(&lo_raw, vm_ptr8(ea), sizeof(lo_raw));
+    memcpy(&hi_raw, vm_ptr8(ea) + 8, sizeof(hi_raw));
+    /* Big-endian format||pitch word becomes (format << 32) | pitch after one
+     * bswap64; rotate halves into the little-endian host order pitch||format. */
+    const u64 lo_swapped = ps3_bswap64(lo_raw);
+    const u64 lo = (lo_swapped >> 32) | (lo_swapped << 32);
+    const u32 wh = ps3_bswap32((u32)hi_raw);
+    const u32 offset = ps3_bswap32((u32)(hi_raw >> 32));
     /* Host struct is format, pitch, width, height, offset (4/4/2/2/4, no
      * padding): compose two 64-bit words for the 16-byte destination. */
-    const u64 lo = (u64)fmt | ((u64)pitch << 32);
     const u32 wh_host = (wh >> 16) | (wh << 16);
     const u64 hi = (u64)wh_host | ((u64)offset << 32);
     u8* dst = (u8*)&s_src[index];

@@ -156,27 +156,24 @@ void cellVideoOut_set_resolution(u8 resolutionId)
  * Helpers
  * -----------------------------------------------------------------------*/
 
-typedef struct VideoOutResEntry {
-    u16 w;
-    u16 h;
-} VideoOutResEntry;
-
-/* L1d-resident LUT (56 bytes, 1 Zen 2 cache line) replacing switch. */
-static const VideoOutResEntry s_res_lut[14] = {
-    { 1280,  720 }, /* 0: UNDEFINED (default) */
-    { 1920, 1080 }, /* 1: 1080 */
-    { 1280,  720 }, /* 2: 720 */
-    { 1280,  720 }, /* 3: unused */
-    {  720,  480 }, /* 4: 480 */
-    {  720,  576 }, /* 5: 576 */
-    { 1280,  720 }, /* 6: unused */
-    { 1280,  720 }, /* 7: unused */
-    { 1280,  720 }, /* 8: unused */
-    { 1280,  720 }, /* 9: unused */
-    { 1600, 1080 }, /* 10: 1600x1080 */
-    { 1440, 1080 }, /* 11: 1440x1080 */
-    { 1280, 1080 }, /* 12: 1280x1080 */
-    {  960, 1080 }, /* 13: 960x1080 */
+/* L1d-resident LUT (56 bytes, 1 Zen 2 cache line) replacing switch.
+ * Entries pack width (high 16) and height (low 16), so GetResolution can
+ * swap the whole pair with one bswap32 and a single guest store. */
+static const u32 s_res_lut[14] = {
+    (1280u << 16) |  720u, /* 0: UNDEFINED (default) */
+    (1920u << 16) | 1080u, /* 1: 1080 */
+    (1280u << 16) |  720u, /* 2: 720 */
+    (1280u << 16) |  720u, /* 3: unused */
+    ( 720u << 16) |  480u, /* 4: 480 */
+    ( 720u << 16) |  576u, /* 5: 576 */
+    (1280u << 16) |  720u, /* 6: unused */
+    (1280u << 16) |  720u, /* 7: unused */
+    (1280u << 16) |  720u, /* 8: unused */
+    (1280u << 16) |  720u, /* 9: unused */
+    (1600u << 16) | 1080u, /* 10: 1600x1080 */
+    (1440u << 16) | 1080u, /* 11: 1440x1080 */
+    (1280u << 16) | 1080u, /* 12: 1280x1080 */
+    ( 960u << 16) | 1080u, /* 13: 960x1080 */
 };
 
 static const CellVideoOutDeviceInfo s_default_device_info = {
@@ -195,11 +192,17 @@ static const CellVideoOutDeviceInfo s_default_device_info = {
     }
 };
 
-static inline void get_resolution_wh(u32 resId, u16* w, u16* h)
+static inline u32 get_resolution_packed(u32 resId)
 {
     u32 idx = (resId < 14u) ? resId : 0u;
-    *w = s_res_lut[idx].w;
-    *h = s_res_lut[idx].h;
+    return s_res_lut[idx];
+}
+
+static inline void get_resolution_wh(u32 resId, u16* w, u16* h)
+{
+    const u32 wh = get_resolution_packed(resId);
+    *w = (u16)(wh >> 16);
+    *h = (u16)wh;
 }
 
 /* ---------------------------------------------------------------------------
@@ -257,15 +260,15 @@ s32 cellVideoOutGetResolution(u32 resolutionId, CellVideoOutResolution* resoluti
     /* The out-struct lives in guest memory: fields are big-endian.
      * (Host-endian writes here fed the game byte-swapped width/height —
      * 0xD002x0xE001 instead of 720x480 — which wrecked its display-buffer
-     * setup.) */
-    u16 w, h;
-    get_resolution_wh(resolutionId, &w, &h);
-    resolution = GUEST_PTR(resolution, CellVideoOutResolution*);
-    resolution->width  = ps3_bswap16(w);
-    resolution->height = ps3_bswap16(h);
+     * setup.) Pack width/height into one word and store it in one shot. */
+    const u32 packed = get_resolution_packed(resolutionId);
+    const u32 guest_wh = ps3_bswap32(packed);
+    u8* dst = vm_base + (uint32_t)(uintptr_t)resolution;
+    memcpy(dst, &guest_wh, sizeof(guest_wh));
 
     if (VOUT_UNLIKELY(vout_log_maybe()))
-        return vout_log_resolution(resolutionId, w, h);
+        return vout_log_resolution(resolutionId,
+                                   (u16)(packed >> 16), (u16)packed);
     return CELL_OK;
 }
 
@@ -297,12 +300,13 @@ s32 cellVideoOutConfigure(u32 videoOut, CellVideoOutConfiguration* config,
     const u32 aspect       = config->aspect;
     const u32 pitch_raw    = config->pitch;
 #else
-    /* config is a guest BE struct: on little-endian hosts read the header bytes
-     * as one word and the pitch as the second (unaligned-safe via memcpy). */
+    /* config is a guest BE struct: on little-endian hosts read the three
+     * leading byte fields as one word and the pitch at +12 (memcpy keeps the
+     * unaligned guest reads safe). */
     const u8* cfgp = (const u8*)config;
-    u64 head;
+    u32 head;
     u32 pitch_raw;
-    memcpy(&head, cfgp, sizeof(head));          /* resourceId, format, aspect, ... */
+    memcpy(&head, cfgp, sizeof(head));          /* resolutionId, format, aspect, reserved */
     memcpy(&pitch_raw, cfgp + 12, sizeof(pitch_raw));
     const u32 resolutionId = (u32)(head & 0xFFu);
     const u32 colorFormat  = (u32)((head >> 8) & 0xFFu);

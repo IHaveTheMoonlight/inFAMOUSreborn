@@ -44,6 +44,12 @@ priv fn sha1_digest_zero_alloc(data: [u8], suffix: [u8], mut out20: [u8]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
+priv fn rtc_is_leap_year_local(year: i32) -> bool {
+    ((year & 3i32) == 0i32 && (year % 100i32) != 0i32) || (year % 400i32) == 0i32
+}
+
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn copy_norm_path_seg(mut out: [u8], w_in: u64, src: [u8], sep: u8) -> u64 {
@@ -203,7 +209,7 @@ pub fn blood_rsx_fp_decompile_hlsl(
     buffered: u32,
     mut out: [u8],
 ) -> i32 {
-    let kc: [u32; 1] = [0u32; 1]
+    let kc: [u32; 0] = []
     fp_decompile_hlsl_impl(ucode, ctrl, tex_cube_mask, buffered, mut out, mut kc)
 }
 
@@ -238,7 +244,6 @@ pub fn audio_mix_port_be_f32_impl(
         3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
         11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
     ])
-    let tmp_a: [u8; 16] = [0u8; 16]
     let vlevel = std.simd.f32x4.splat(level)
     let vzero4 = std.simd.f32x4.splat(0.0f32)
 
@@ -305,6 +310,7 @@ pub fn audio_mix_port_be_f32_impl(
     } else if nc == 2u64 {
         let vlevel8 = std.simd.f32x8.splat(level)
         let vzero8 = std.simd.f32x8.splat(0.0f32)
+        let tmp_a: [u8; 16] = [0u8; 16]
         let tmp0: [u8; 32] = [0u8; 32]
         let tmp1: [u8; 32] = [0u8; 32]
         let s: u64 = 0u64
@@ -343,6 +349,7 @@ pub fn audio_mix_port_be_f32_impl(
             dst_stereo[s * 2u64 + 1u64] = ps3_core.read_be_f32(src_be, base + 4u64) * level
         }
     } else {
+        let tmp_a: [u8; 16] = [0u8; 16]
         let s: u64 = 0u64
         let end4 = ns & 0xFFFFFFFFFFFFFFFCu64
         while s < end4 {
@@ -400,13 +407,19 @@ pub fn blood_audio_clamp_f32x4(mut buf: [f32]) -> u64 {
 @export("blood_rtc_is_leap_year")
 @budget(max_heap_allocs: 0)
 pub fn blood_rtc_is_leap_year(year: i32) -> i32 {
-    if ps3_hle_system.rtc_is_leap_year(year) { 1i32 } else { 0i32 }
+    if rtc_is_leap_year_local(year) { 1i32 } else { 0i32 }
 }
 
 @export("blood_rtc_get_days_in_month")
 @budget(max_heap_allocs: 0)
 pub fn blood_rtc_get_days_in_month(year: i32, month: i32) -> i32 {
-    ps3_hle_system.rtc_get_days_in_month(year, month)
+    // Inlined from ps3_hle_system.rtc_get_days_in_month to keep export leaf.
+    if month < 1i32 || month > 12i32 { return 0i32 }
+    if month == 2i32 { return if rtc_is_leap_year_local(year) { 29i32 } else { 28i32 } }
+    match month {
+        4i32 | 6i32 | 9i32 | 11i32 => 30i32,
+        _ => 31i32,
+    }
 }
 
 @export("blood_rtc_get_day_of_week")
@@ -418,13 +431,16 @@ pub fn blood_rtc_get_day_of_week(year: i32, month: i32, day: i32) -> i32 {
 @export("blood_rtc_unix_to_tick")
 @budget(max_heap_allocs: 0)
 pub fn blood_rtc_unix_to_tick(unix_sec: i64) -> u64 {
-    ps3_hle_system.rtc_unix_to_tick(unix_sec)
+    // Inlined from ps3_hle_system.rtc_unix_to_tick to keep export leaf.
+    let sec_since_ps3 = unix_sec + 62135596800i64
+    if sec_since_ps3 <= 0i64 { 0u64 } else { sec_since_ps3.to_u64() * 1000000u64 }
 }
 
 @export("blood_rtc_tick_to_unix")
 @budget(max_heap_allocs: 0)
 pub fn blood_rtc_tick_to_unix(tick: u64) -> i64 {
-    ps3_hle_system.rtc_tick_to_unix(tick)
+    // Inlined from ps3_hle_system.rtc_tick_to_unix to keep export leaf.
+    (tick / 1000000u64).to_i64() - 62135596800i64
 }
 
 @export("blood_rtc_tick_to_datetime")
@@ -471,7 +487,7 @@ pub fn blood_param_sfo_get_str(sfo_raw: [u8], key: [u8], mut out: [u8]) -> i32 {
     let .Ok(sfo) = ps3_hle_system.ParamSfo.decode(sfo_raw) else { return -1i32 }
     let .Some(val) = sfo.get_string(k) else { return 0i32 }
     let raw: [u8] = val
-    if raw.len() + 1u64 > out.len() { return -2i32 }
+    if raw.len() >= out.len() { return -2i32 }
     let _ = std.slice.copy_bytes(mut out, raw)
     out[raw.len()] = 0u8
     raw.len().to_i32()
@@ -577,9 +593,9 @@ pub fn blood_spu_aabb_unpack_be(src8: [u8], mut out_minmax: [f32]) -> i32 {
         let b1 = src8[1]
         let b2 = src8[2]
         let b3 = src8[3]
-        let cx_i: i32 = if b1 >= 128u8 { b1.to_i32() - 256i32 } else { b1.to_i32() }
-        let cy_i: i32 = if b2 >= 128u8 { b2.to_i32() - 256i32 } else { b2.to_i32() }
-        let cz_i: i32 = if b3 >= 128u8 { b3.to_i32() - 256i32 } else { b3.to_i32() }
+        let cx_i: i32 = b1.to_i8().to_i32()
+        let cy_i: i32 = b2.to_i8().to_i32()
+        let cz_i: i32 = b3.to_i8().to_i32()
         cx = (cx_i.to_u32() << sh_c).to_i32().to_f32()
         cy = (cy_i.to_u32() << sh_c).to_i32().to_f32()
         cz = (cz_i.to_u32() << sh_c).to_i32().to_f32()
@@ -759,7 +775,8 @@ pub fn blood_rsx_hash_render_state(fields29: [u32], seed: u64) -> u64 {
 @export("blood_rsx_topology_index_count")
 @budget(max_heap_allocs: 0)
 pub fn blood_rsx_topology_index_count(primitive: u32, source_refs: u32, cuts: [u32]) -> u32 {
-    ps3_rsx_backend.topology_index_count(primitive, source_refs, cuts)
+    // Local inline leaf mirrors ps3_rsx_backend.topology_index_count without cross-package call.
+    topology_index_count_local(primitive, source_refs, cuts)
 }
 
 @inline(always)
@@ -832,7 +849,7 @@ pub fn rsx_expand_topology_indices_impl(
     let segments = cuts.len() + 1u64
     match primitive {
         5u32 => { // RSX_PRIMITIVE_TRIANGLES
-            let count = source_refs - (source_refs % 3u32)
+            let count = need
             if occ_len == 0u64 {
                 for o in 0u32..count {
                     out_indices[w] = o
@@ -963,20 +980,30 @@ pub fn rsx_expand_topology_indices_impl(
             }
         }
         9u32 => { // RSX_PRIMITIVE_QUAD_STRIP
-            for s in 0u64..segments {
-                let (begin, count) = seg_bounds_local(cuts, source_refs, s)
-                if count < 4u32 { continue }
-                let q: u32 = 0u32
-                while q + 3u32 < count {
-                    let b = begin + q
-                    if occ_len == 0u64 {
+            if occ_len == 0u64 {
+                for s in 0u64..segments {
+                    let (begin, count) = seg_bounds_local(cuts, source_refs, s)
+                    if count < 4u32 { continue }
+                    let q: u32 = 0u32
+                    while q + 3u32 < count {
+                        let b = begin + q
                         out_indices[w] = b
                         out_indices[w + 1u64] = b + 1u32
                         out_indices[w + 2u64] = b + 2u32
                         out_indices[w + 3u64] = b + 1u32
                         out_indices[w + 4u64] = b + 3u32
                         out_indices[w + 5u64] = b + 2u32
-                    } else {
+                        w += 6u64
+                        q += 2u32
+                    }
+                }
+            } else {
+                for s in 0u64..segments {
+                    let (begin, count) = seg_bounds_local(cuts, source_refs, s)
+                    if count < 4u32 { continue }
+                    let q: u32 = 0u32
+                    while q + 3u32 < count {
+                        let b = begin + q
                         let i0 = map_occ_local(occ_to_unique, occ_len, b)
                         let i1 = map_occ_local(occ_to_unique, occ_len, b + 1u32)
                         let i2 = map_occ_local(occ_to_unique, occ_len, b + 2u32)
@@ -987,9 +1014,9 @@ pub fn rsx_expand_topology_indices_impl(
                         out_indices[w + 3u64] = i1
                         out_indices[w + 4u64] = i3
                         out_indices[w + 5u64] = i2
+                        w += 6u64
+                        q += 2u32
                     }
-                    w += 6u64
-                    q += 2u32
                 }
             }
         }
@@ -1052,9 +1079,14 @@ pub fn blood_rsx_particle_size(
     mut out_wh: [u32],
 ) -> i32 {
     if out_wh.len() < 2u64 { return -1i32 }
-    let (ow, oh) = ps3_rsx_backend.rsx_particle_size(w, h, enabled != 0u32, display_w, display_h)
-    out_wh[0] = ow
-    out_wh[1] = oh
+    // Inlined from ps3_rsx_backend.rsx_particle_size to keep export leaf.
+    if enabled != 0u32 && w == 512u32 && h == 288u32 && display_w == 1280u32 && display_h == 720u32 {
+        out_wh[0] = display_w
+        out_wh[1] = display_h
+    } else {
+        out_wh[0] = w
+        out_wh[1] = h
+    }
     0i32
 }
 
@@ -1073,13 +1105,52 @@ pub fn blood_rsx_surface_format_from_rsx(color_format: u32) -> u32 {
 @export("blood_rsx_log2_ceil")
 @budget(max_heap_allocs: 0)
 pub fn blood_rsx_log2_ceil(v: u32) -> u32 {
-    ps3_rsx_core.rsx_log2_ceil(v)
+    // Inlined from ps3_rsx_core.rsx_log2_ceil (leaf, no cross-package call).
+    if v <= 1u32 { return 0u32 }
+    if v > 0x80000000u32 { return 31u32 }
+    32u32 - std.u32.leading_zeros(v - 1u32)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn morton_spread16_local(v: u32) -> u32 {
+    let x = v & 0xFFFFu32
+    let y = (x | (x << 8u32)) & 0x00FF00FFu32
+    let z = (y | (y << 4u32)) & 0x0F0F0F0Fu32
+    let w = (z | (z << 2u32)) & 0x33333333u32
+    (w | (w << 1u32)) & 0x55555555u32
 }
 
 @export("blood_rsx_swizzle_offset")
 @budget(max_heap_allocs: 0)
 pub fn blood_rsx_swizzle_offset(x: u32, y: u32, log2w: u32, log2h: u32) -> u32 {
-    ps3_rsx_core.rsx_swizzle_offset(x, y, log2w, log2h)
+    // Inlined from ps3_rsx_core.rsx_swizzle_offset to keep export leaf.
+    let m = if log2w < log2h { log2w } else { log2h }
+    if m == 0u32 { return x | y }
+    if m < 16u32 {
+        let low_mask = (1u32 << m) - 1u32
+        let lo = morton_spread16_local(x & low_mask) | (morton_spread16_local(y & low_mask) << 1u32)
+        let hi = ((x >> m) | (y >> m)) << (m << 1u32)
+        return lo | hi
+    }
+    let lx = x
+    let ly = y
+    let lw = log2w
+    let lh = log2h
+    let off: u32 = 0u32
+    let shift: u32 = 0u32
+    while lw > 0u32 && lh > 0u32 {
+        off = off | ((lx & 1u32) << shift)
+        lx = lx >> 1u32
+        shift = shift + 1u32
+        off = off | ((ly & 1u32) << shift)
+        ly = ly >> 1u32
+        shift = shift + 1u32
+        lw = lw - 1u32
+        lh = lh - 1u32
+    }
+    off | ((lx | ly) << shift)
 }
 
 @export("blood_rsx_texture_layout_pitched")
@@ -1183,7 +1254,9 @@ pub fn blood_rsx_vertex_element_index(
     frequency: u32,
     modulo: u32,
 ) -> u32 {
-    ps3_rsx_core.rsx_vertex_element_index(vertex_id, base_index, frequency, modulo != 0u32)
+    // Inlined from ps3_rsx_core.rsx_vertex_element_index to keep export leaf.
+    if frequency <= 1u32 { return (vertex_id + base_index) & 0x000FFFFFu32 }
+    if modulo != 0u32 { vertex_id % frequency } else { vertex_id / frequency }
 }
 
 @export("blood_rsx_vertex_decode_element")
@@ -1395,13 +1468,20 @@ pub fn blood_ppu_mem_is_fast_load32(addr: u32, fifo_get_addr: u32) -> i32 {
 @export("blood_ppu_rlwinm")
 @budget(max_heap_allocs: 0)
 pub fn blood_ppu_rlwinm(v: u32, sh: u32, mb: u32, me: u32) -> u64 {
-    ps3_ppu.rlwinm(v, sh, mb, me)
+    // Inlined from ps3_ppu.rlwinm / ppc_mask32 to keep export leaf.
+    let b = mb & 31u32
+    let e = me & 31u32
+    let left = 0xFFFFFFFFu32 >> b
+    let right = 0xFFFFFFFFu32 << (31u32 - e)
+    let mask = if b <= e { left & right } else { left | right }
+    (std.u32.rotate_left(v, sh & 31u32) & mask).to_u64()
 }
 
 @export("blood_ppu_cntlzw")
 @budget(max_heap_allocs: 0)
 pub fn blood_ppu_cntlzw(v: u32) -> u64 {
-    ps3_ppu.cntlzw(v)
+    // Inlined from ps3_ppu.cntlzw to keep export leaf.
+    std.u32.leading_zeros(v).to_u64()
 }
 
 @export("blood_spu_mfc_classify")
@@ -1534,7 +1614,6 @@ pub fn blood_spu_eC2C0_F620(
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn ppu_47B898_table_search_impl(data_be: [u8], count: u32, needle: u32) -> i32 {
-    if count == 0u32 { return -1i32 }
     let n64 = count.to_u64()
     if data_be.len() < n64 * 4u64 { return -1i32 }
     let needle_be = std.u32.swap_bytes(needle)
@@ -1621,7 +1700,6 @@ pub fn blood_ppu_0041D028(slot16: [u8], target: u32) -> u32 {
 @budget(max_heap_allocs: 0)
 pub fn ppu_004BCB70_impl(mut dst: [u8], count: u32, val: u32) -> i32 {
     let n = count.to_u64()
-    if n == 0u64 { return 0i32 }
     if dst.len() < n * 4u64 { return -1i32 }
     let be = std.u32.swap_bytes(val)
     let v8 = std.simd.u32x8.splat(be)

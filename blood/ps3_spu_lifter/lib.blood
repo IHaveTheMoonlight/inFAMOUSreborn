@@ -164,10 +164,8 @@ pub fn sort_unique_u32(move xs: Vec<u32>) -> Vec<u32> {
 }
 
 pub fn push_unique_u8(mut xs: Vec<u8>, v: u8) {
-    for i in 0u64..xs.len() {
-        if xs[i] == v {
-            return
-        }
+    if contains_u8(xs.view_of(), v) {
+        return
     }
     xs.push(v)
 }
@@ -178,6 +176,19 @@ pub fn contains_u8(xs: [u8], v: u8) -> bool {
     let n = xs.len()
     let target = std.simd.u8x32.splat(v)
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let c0 = std.simd.u8x32.load(xs, i)
+        let c1 = std.simd.u8x32.load(xs, i + 32u64)
+        let c2 = std.simd.u8x32.load(xs, i + 64u64)
+        let c3 = std.simd.u8x32.load(xs, i + 96u64)
+        let hit = std.simd.boolx32.bitmask(
+            (c0 == target) | (c1 == target) | (c2 == target) | (c3 == target)
+        )
+        if hit != 0u32 {
+            return true
+        }
+        i += 128u64
+    }
     while i + 32u64 <= n {
         let chunk = std.simd.u8x32.load(xs, i)
         if std.simd.boolx32.bitmask(chunk == target) != 0u32 {
@@ -200,6 +211,19 @@ pub fn contains_u32(xs: [u32], v: u32) -> bool {
     let n = xs.len()
     let target = std.simd.u32x8.splat(v)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let c0 = std.simd.u32x8.load_slice(xs, i)
+        let c1 = std.simd.u32x8.load_slice(xs, i + 8u64)
+        let c2 = std.simd.u32x8.load_slice(xs, i + 16u64)
+        let c3 = std.simd.u32x8.load_slice(xs, i + 24u64)
+        let hit = std.simd.boolx8.bitmask(
+            (c0 == target) | (c1 == target) | (c2 == target) | (c3 == target)
+        )
+        if hit != 0u32 {
+            return true
+        }
+        i += 32u64
+    }
     while i + 8u64 <= n {
         let chunk = std.simd.u32x8.load_slice(xs, i)
         if std.simd.boolx8.bitmask(chunk == target) != 0u32 {

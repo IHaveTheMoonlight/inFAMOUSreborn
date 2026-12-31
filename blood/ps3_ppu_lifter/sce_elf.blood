@@ -589,6 +589,29 @@ priv fn find_nul_byte_sce(data: [u8], start: u64, limit: u64) -> u64 {
     let zero = std.simd.u8x32.splat(0u8)
     let lim = if limit < data.len() { limit } else { data.len() }
     let pos = start
+    while pos + 128u64 <= lim {
+        let c0 = std.simd.u8x32.load(data, pos)
+        let c1 = std.simd.u8x32.load(data, pos + 32u64)
+        let c2 = std.simd.u8x32.load(data, pos + 64u64)
+        let c3 = std.simd.u8x32.load(data, pos + 96u64)
+        let m0 = std.simd.boolx32.bitmask(c0 == zero)
+        let m1 = std.simd.boolx32.bitmask(c1 == zero)
+        let m2 = std.simd.boolx32.bitmask(c2 == zero)
+        let m3 = std.simd.boolx32.bitmask(c3 == zero)
+        if m0 != 0u32 {
+            return pos + std.u32.trailing_zeros(m0).to_u64()
+        }
+        if m1 != 0u32 {
+            return pos + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        if m2 != 0u32 {
+            return pos + 64u64 + std.u32.trailing_zeros(m2).to_u64()
+        }
+        if m3 != 0u32 {
+            return pos + 96u64 + std.u32.trailing_zeros(m3).to_u64()
+        }
+        pos = pos + 128u64
+    }
     while pos + 64u64 <= lim {
         let c0 = std.simd.u8x32.load(data, pos)
         let c1 = std.simd.u8x32.load(data, pos + 32u64)
@@ -656,6 +679,8 @@ pub fn elf_read_vaddr_cstr(data: [u8], phdrs: [ProgramHeader], vaddr: u32, max_l
     b.into_str_lossy()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn collect_toc_histogram_max(toc_map: Map<u32, u32>) -> u32 {
     let best_toc: u32 = 0u32
     let best_cnt: u32 = 0u32
@@ -668,6 +693,9 @@ priv fn collect_toc_histogram_max(toc_map: Map<u32, u32>) -> u32 {
     best_toc
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn find_opd_section(shdrs: [SectionHeader], entry: u64) -> Option<(u32, u32)> {
     let found = false
     let best_addr: u64 = 0u64
@@ -932,6 +960,24 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
                 let dlen = data.len()
                 if be {
                     let code = std.bytes.load_u32_be(data, poff)
+                    while off + 36u64 <= flen && poff + off + 36u64 <= dlen {
+                        let w = unpack_ppu_words_be(std.simd.u8x32.to_array(
+                            std.simd.u8x32.load(data, poff + off + 4u64)
+                        ))
+                        let k: u64 = 0u64
+                        while k < 8u64 {
+                            let toc = w[k]
+                            if (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) &&
+                               toc != 0u32 && !in_addr_ranges(toc, cr_view) &&
+                               toc.to_u64() >= data_lo && toc.to_u64() < data_hi {
+                                let prev = toc_hist.get_view(toc) ?? 0u32
+                                let _ = toc_hist.put(toc, prev + 1u32)
+                            }
+                            code = toc
+                            off = off + 4u64
+                            k += 1u64
+                        }
+                    }
                     while off + 8u64 <= flen && poff + off + 8u64 <= dlen {
                         let toc = std.bytes.load_u32_be(data, poff + off + 4u64)
                         if (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) &&
@@ -945,6 +991,24 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
                     }
                 } else {
                     let code = std.bytes.load_u32_le(data, poff)
+                    while off + 36u64 <= flen && poff + off + 36u64 <= dlen {
+                        let w = unpack_ppu_words_le(std.simd.u8x32.to_array(
+                            std.simd.u8x32.load(data, poff + off + 4u64)
+                        ))
+                        let k: u64 = 0u64
+                        while k < 8u64 {
+                            let toc = w[k]
+                            if (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) &&
+                               toc != 0u32 && !in_addr_ranges(toc, cr_view) &&
+                               toc.to_u64() >= data_lo && toc.to_u64() < data_hi {
+                                let prev = toc_hist.get_view(toc) ?? 0u32
+                                let _ = toc_hist.put(toc, prev + 1u32)
+                            }
+                            code = toc
+                            off = off + 4u64
+                            k += 1u64
+                        }
+                    }
                     while off + 8u64 <= flen && poff + off + 8u64 <= dlen {
                         let toc = std.bytes.load_u32_le(data, poff + off + 4u64)
                         if (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) &&
@@ -985,6 +1049,25 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
                     let dlen = data.len()
                     if be {
                         let code = std.bytes.load_u32_be(data, poff)
+                        while off + 36u64 <= flen && poff + off + 36u64 <= dlen {
+                            let w = unpack_ppu_words_be(std.simd.u8x32.to_array(
+                                std.simd.u8x32.load(data, poff + off + 4u64)
+                            ))
+                            let k: u64 = 0u64
+                            while k < 8u64 {
+                                let toc = w[k]
+                                if keep_tocs.contains(toc) && (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) {
+                                    opd_entries.push(OpdEntry {
+                                        opd_addr: (ph.p_vaddr + off).to_u32(),
+                                        func_addr: code,
+                                        toc_addr: toc,
+                                    })
+                                }
+                                code = toc
+                                off = off + 4u64
+                                k += 1u64
+                            }
+                        }
                         while off + 8u64 <= flen && poff + off + 8u64 <= dlen {
                             let toc = std.bytes.load_u32_be(data, poff + off + 4u64)
                             if keep_tocs.contains(toc) && (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) {
@@ -999,6 +1082,25 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
                         }
                     } else {
                         let code = std.bytes.load_u32_le(data, poff)
+                        while off + 36u64 <= flen && poff + off + 36u64 <= dlen {
+                            let w = unpack_ppu_words_le(std.simd.u8x32.to_array(
+                                std.simd.u8x32.load(data, poff + off + 4u64)
+                            ))
+                            let k: u64 = 0u64
+                            while k < 8u64 {
+                                let toc = w[k]
+                                if keep_tocs.contains(toc) && (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) {
+                                    opd_entries.push(OpdEntry {
+                                        opd_addr: (ph.p_vaddr + off).to_u32(),
+                                        func_addr: code,
+                                        toc_addr: toc,
+                                    })
+                                }
+                                code = toc
+                                off = off + 4u64
+                                k += 1u64
+                            }
+                        }
                         while off + 8u64 <= flen && poff + off + 8u64 <= dlen {
                             let toc = std.bytes.load_u32_le(data, poff + off + 4u64)
                             if keep_tocs.contains(toc) && (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) {

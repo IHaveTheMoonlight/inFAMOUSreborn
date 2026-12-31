@@ -156,12 +156,14 @@ priv fn push_func_name(mut out: std.bytes.Bytes, pfx: str, addr: u32) {
     push_hex_upper(mut out, addr.to_u64(), 8u64)
 }
 
+@inline(always)
 priv fn func_name_str(pfx: str, addr: u32) -> str {
     let b = std.bytes.Bytes.with_capacity(pfx.len() + 20u64)
     push_func_name(mut b, pfx, addr)
     b.into_str_lossy()
 }
 
+@inline(always)
 priv fn push_spill_dirty(mut out: std.bytes.Bytes, indent: str, dirty: [u8]) {
     for i in 0u64..dirty.len() {
         let r = dirty[i]
@@ -174,6 +176,7 @@ priv fn push_spill_dirty(mut out: std.bytes.Bytes, indent: str, dirty: [u8]) {
     }
 }
 
+@inline(always)
 priv fn push_reload_live(mut out: std.bytes.Bytes, indent: str, live: [u8]) {
     for i in 0u64..live.len() {
         let r = live[i]
@@ -186,6 +189,7 @@ priv fn push_reload_live(mut out: std.bytes.Bytes, indent: str, live: [u8]) {
     }
 }
 
+@inline(always)
 priv fn push_cond_expr(mut out: std.bytes.Bytes, mn: str, reg: u8, cached: bool) {
     if mn == "brhz" || mn == "bihz" || mn == "brhnz" || mn == "bihnz" {
         out.push_byte(40u8)
@@ -207,6 +211,8 @@ priv fn push_cond_expr(mut out: std.bytes.Bytes, mn: str, reg: u8, cached: bool)
 // Helper Name Lookup Tables
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn rr_bin_helper(mn: str) -> Option<str> {
     if mn == "a" { return .Some("spu_a") }
     if mn == "sf" { return .Some("spu_sf") }
@@ -279,6 +285,8 @@ priv fn rr_bin_helper(mn: str) -> Option<str> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn rr_un_helper(mn: str) -> Option<str> {
     if mn == "clz" { return .Some("spu_clz") }
     if mn == "cntb" { return .Some("spu_cntb") }
@@ -299,6 +307,8 @@ priv fn rr_un_helper(mn: str) -> Option<str> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ri_imm_helper(mn: str) -> Option<str> {
     if mn == "ai" { return .Some("spu_ai") }
     if mn == "ahi" { return .Some("spu_ahi") }
@@ -328,6 +338,8 @@ priv fn ri_imm_helper(mn: str) -> Option<str> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ri8_conv_helper(mn: str) -> Option<str> {
     if mn == "cflts" { return .Some("spu_cflts") }
     if mn == "cfltu" { return .Some("spu_cfltu") }
@@ -336,6 +348,8 @@ priv fn ri8_conv_helper(mn: str) -> Option<str> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn sh_imm_signed_helper(mn: str) -> Option<str> {
     if mn == "shli" { return .Some("spu_shli") }
     if mn == "shlhi" { return .Some("spu_shlhi") }
@@ -354,6 +368,8 @@ priv fn sh_imm_signed_helper(mn: str) -> Option<str> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn sh_imm_unsigned_helper(mn: str) -> Option<str> {
     if mn == "cbd" { return .Some("spu_cbd") }
     if mn == "chd" { return .Some("spu_chd") }
@@ -362,6 +378,8 @@ priv fn sh_imm_unsigned_helper(mn: str) -> Option<str> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn rrr_helper(mn: str) -> Option<str> {
     if mn == "selb" { return .Some("spu_selb") }
     if mn == "shufb" { return .Some("spu_shufb") }
@@ -372,6 +390,8 @@ priv fn rrr_helper(mn: str) -> Option<str> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn acc3_helper(mn: str) -> Option<str> {
     if mn == "addx" { return .Some("spu_addx") }
     if mn == "sfx" { return .Some("spu_sfx") }

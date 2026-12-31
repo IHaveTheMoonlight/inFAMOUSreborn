@@ -34,6 +34,42 @@ priv fn ppu_regalloc_succ_valid(succ: i32, block_count_i32: i32) -> bool {
     succ >= -1i32 && succ < block_count_i32
 }
 
+// Validate every successor pair using eight-lane signed range checks, with a
+// scalar tail for non-multiple-of-eight block counts.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ppu_regalloc_succ_arrays_valid(
+    succ0: [i32],
+    succ1: [i32],
+    block_count: u32,
+) -> bool {
+    let bc_i32 = block_count.to_i32()
+    let lo = std.simd.i32x8.splat(-1i32)
+    let hi = std.simd.i32x8.splat(bc_i32)
+    let b: u32 = 0u32
+    while b + 8u32 <= block_count {
+        let bu = b.to_u64()
+        let v0 = std.simd.i32x8.load_slice(succ0, bu)
+        let v1 = std.simd.i32x8.load_slice(succ1, bu)
+        let ok0 = (v0 >= lo) & (v0 < hi)
+        let ok1 = (v1 >= lo) & (v1 < hi)
+        if !std.simd.boolx8.all(ok0 & ok1) {
+            return false
+        }
+        b += 8u32
+    }
+    while b < block_count {
+        let bu = b.to_u64()
+        if !ppu_regalloc_succ_valid(succ0[bu], bc_i32) ||
+           !ppu_regalloc_succ_valid(succ1[bu], bc_i32) {
+            return false
+        }
+        b += 1u32
+    }
+    true
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: exact Reverse Post-Order over a CFG of `block_count` blocks.
 //
@@ -69,17 +105,8 @@ pub fn native_ppu_cfg_rpo_order(
         return -1i32
     }
 
-    let bc_i32 = block_count.to_i32()
-    let b: u32 = 0u32
-    while b < block_count {
-        let bu = b.to_u64()
-        if !ppu_regalloc_succ_valid(succ0[bu], bc_i32) {
-            return -1i32
-        }
-        if !ppu_regalloc_succ_valid(succ1[bu], bc_i32) {
-            return -1i32
-        }
-        b += 1u32
+    if !ppu_regalloc_succ_arrays_valid(succ0, succ1, block_count) {
+        return -1i32
     }
 
     // 256-bit visited set (one bit per block) instead of a 256-byte array.
@@ -172,21 +199,20 @@ pub fn native_ppu_liveness_dataflow_gpr32(
         return -1i32
     }
 
-    let bc_i32 = block_count.to_i32()
-    let b: u32 = 0u32
-    while b < block_count {
-        let bu = b.to_u64()
-        if !ppu_regalloc_succ_valid(succ0[bu], bc_i32) {
-            return -1i32
-        }
-        if !ppu_regalloc_succ_valid(succ1[bu], bc_i32) {
-            return -1i32
-        }
-        b += 1u32
+    if !ppu_regalloc_succ_arrays_valid(succ0, succ1, block_count) {
+        return -1i32
     }
 
     let zero8 = std.simd.u32x8.splat(0u32)
-    b = 0u32
+    let b: u32 = 0u32
+    while b + 16u32 <= block_count {
+        let bu = b.to_u64()
+        std.simd.u32x8.store_slice(zero8, mut live_in, bu)
+        std.simd.u32x8.store_slice(zero8, mut live_in, bu + 8u64)
+        std.simd.u32x8.store_slice(zero8, mut live_out, bu)
+        std.simd.u32x8.store_slice(zero8, mut live_out, bu + 8u64)
+        b += 16u32
+    }
     while b + 8u32 <= block_count {
         let bu = b.to_u64()
         std.simd.u32x8.store_slice(zero8, mut live_in, bu)

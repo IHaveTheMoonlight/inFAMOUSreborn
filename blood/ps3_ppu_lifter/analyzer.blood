@@ -674,6 +674,8 @@ priv struct FuncRec {
     pub calls: Vec<u32>
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn make_func_rec(start: u32, end: u32) -> FuncRec {
     FuncRec {
         start,
@@ -799,6 +801,33 @@ pub fn analyze_elf_functions(elf_bytes: [u8]) -> Result<ElfAnalysis, str> {
             let addr = base
             let wi: u64 = 0u64
             if be {
+                while wi + 16u64 <= safe_words {
+                    let wa = unpack_ppu_words_be(
+                        std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, fo))
+                    )
+                    let wb = unpack_ppu_words_be(
+                        std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, fo + 32u64))
+                    )
+                    all_insns.push(decode_ppu_fast(wa[0], addr))
+                    all_insns.push(decode_ppu_fast(wa[1], addr + 4u32))
+                    all_insns.push(decode_ppu_fast(wa[2], addr + 8u32))
+                    all_insns.push(decode_ppu_fast(wa[3], addr + 12u32))
+                    all_insns.push(decode_ppu_fast(wa[4], addr + 16u32))
+                    all_insns.push(decode_ppu_fast(wa[5], addr + 20u32))
+                    all_insns.push(decode_ppu_fast(wa[6], addr + 24u32))
+                    all_insns.push(decode_ppu_fast(wa[7], addr + 28u32))
+                    all_insns.push(decode_ppu_fast(wb[0], addr + 32u32))
+                    all_insns.push(decode_ppu_fast(wb[1], addr + 36u32))
+                    all_insns.push(decode_ppu_fast(wb[2], addr + 40u32))
+                    all_insns.push(decode_ppu_fast(wb[3], addr + 44u32))
+                    all_insns.push(decode_ppu_fast(wb[4], addr + 48u32))
+                    all_insns.push(decode_ppu_fast(wb[5], addr + 52u32))
+                    all_insns.push(decode_ppu_fast(wb[6], addr + 56u32))
+                    all_insns.push(decode_ppu_fast(wb[7], addr + 60u32))
+                    wi += 16u64
+                    fo = fo + 64u64
+                    addr = addr + 64u32
+                }
                 while wi + 8u64 <= safe_words {
                     let words = unpack_ppu_words_be(
                         std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, fo))
@@ -823,6 +852,33 @@ pub fn analyze_elf_functions(elf_bytes: [u8]) -> Result<ElfAnalysis, str> {
                     addr = addr + 4u32
                 }
             } else {
+                while wi + 16u64 <= safe_words {
+                    let wa = unpack_ppu_words_le(
+                        std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, fo))
+                    )
+                    let wb = unpack_ppu_words_le(
+                        std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, fo + 32u64))
+                    )
+                    all_insns.push(decode_ppu_fast(wa[0], addr))
+                    all_insns.push(decode_ppu_fast(wa[1], addr + 4u32))
+                    all_insns.push(decode_ppu_fast(wa[2], addr + 8u32))
+                    all_insns.push(decode_ppu_fast(wa[3], addr + 12u32))
+                    all_insns.push(decode_ppu_fast(wa[4], addr + 16u32))
+                    all_insns.push(decode_ppu_fast(wa[5], addr + 20u32))
+                    all_insns.push(decode_ppu_fast(wa[6], addr + 24u32))
+                    all_insns.push(decode_ppu_fast(wa[7], addr + 28u32))
+                    all_insns.push(decode_ppu_fast(wb[0], addr + 32u32))
+                    all_insns.push(decode_ppu_fast(wb[1], addr + 36u32))
+                    all_insns.push(decode_ppu_fast(wb[2], addr + 40u32))
+                    all_insns.push(decode_ppu_fast(wb[3], addr + 44u32))
+                    all_insns.push(decode_ppu_fast(wb[4], addr + 48u32))
+                    all_insns.push(decode_ppu_fast(wb[5], addr + 52u32))
+                    all_insns.push(decode_ppu_fast(wb[6], addr + 56u32))
+                    all_insns.push(decode_ppu_fast(wb[7], addr + 60u32))
+                    wi += 16u64
+                    fo = fo + 64u64
+                    addr = addr + 64u32
+                }
                 while wi + 8u64 <= safe_words {
                     let words = unpack_ppu_words_le(
                         std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, fo))
@@ -1191,9 +1247,77 @@ pub fn extract_func_insns(elf_bytes: [u8], analysis: ElfAnalysis, func_idx: u64)
     let phs = analysis.elf.program_headers.view_of()
     let va = f.start
     while va < f.end {
-        let .Some(w) = elf_read_vaddr_u32(elf_bytes, phs, va, be) else { break }
-        out.push(decode_ppu_insn(w, va))
-        va = va + 4u32
+        let va64 = va.to_u64()
+        let found = false
+        let off: u64 = 0u64
+        let seg_rem: u64 = 0u64
+        for i in 0u64..phs.len() {
+            let ph = phs[i]
+            if ph.p_type == PT_LOAD && ph.p_filesz > 0u64 &&
+               va64 >= ph.p_vaddr && va64 < ph.p_vaddr + ph.p_filesz {
+                off = ph.p_offset + (va64 - ph.p_vaddr)
+                seg_rem = (ph.p_vaddr + ph.p_filesz) - va64
+                found = true
+                break
+            }
+        }
+        if !found || off >= elf_bytes.len() { break }
+        let end_words = (f.end.to_u64() - va64 + 3u64) / 4u64
+        let data_words = (elf_bytes.len() - off) / 4u64
+        // ceil(seg_rem / 4): a word whose first byte is inside the segment may
+        // still complete past the segment end, matching elf_read_vaddr_u32.
+        let seg_words = (seg_rem + 3u64) / 4u64
+        let avail_words = if end_words < seg_words {
+            if end_words < data_words { end_words } else { data_words }
+        } else {
+            if seg_words < data_words { seg_words } else { data_words }
+        }
+        if avail_words == 0u64 { break }
+        let wi: u64 = 0u64
+        if be {
+            while wi + 8u64 <= avail_words {
+                let words = unpack_ppu_words_be(
+                    std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, off + wi * 4u64))
+                )
+                let a = va + (wi * 4u64).to_u32()
+                out.push(decode_ppu_insn(words[0], a))
+                out.push(decode_ppu_insn(words[1], a + 4u32))
+                out.push(decode_ppu_insn(words[2], a + 8u32))
+                out.push(decode_ppu_insn(words[3], a + 12u32))
+                out.push(decode_ppu_insn(words[4], a + 16u32))
+                out.push(decode_ppu_insn(words[5], a + 20u32))
+                out.push(decode_ppu_insn(words[6], a + 24u32))
+                out.push(decode_ppu_insn(words[7], a + 28u32))
+                wi += 8u64
+            }
+            while wi < avail_words {
+                let raw = std.bytes.load_u32_be(elf_bytes, off + wi * 4u64)
+                out.push(decode_ppu_insn(raw, va + (wi * 4u64).to_u32()))
+                wi += 1u64
+            }
+        } else {
+            while wi + 8u64 <= avail_words {
+                let words = unpack_ppu_words_le(
+                    std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, off + wi * 4u64))
+                )
+                let a = va + (wi * 4u64).to_u32()
+                out.push(decode_ppu_insn(words[0], a))
+                out.push(decode_ppu_insn(words[1], a + 4u32))
+                out.push(decode_ppu_insn(words[2], a + 8u32))
+                out.push(decode_ppu_insn(words[3], a + 12u32))
+                out.push(decode_ppu_insn(words[4], a + 16u32))
+                out.push(decode_ppu_insn(words[5], a + 20u32))
+                out.push(decode_ppu_insn(words[6], a + 24u32))
+                out.push(decode_ppu_insn(words[7], a + 28u32))
+                wi += 8u64
+            }
+            while wi < avail_words {
+                let raw = std.bytes.load_u32_le(elf_bytes, off + wi * 4u64)
+                out.push(decode_ppu_insn(raw, va + (wi * 4u64).to_u32()))
+                wi += 1u64
+            }
+        }
+        va = va + (avail_words * 4u64).to_u32()
     }
     out
 }

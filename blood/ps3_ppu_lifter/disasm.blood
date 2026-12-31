@@ -190,14 +190,17 @@ pub fn spr_name(spr: u32) -> str {
     }
 }
 
+@inline(always)
 priv fn push_u64_dec(mut b: std.bytes.Bytes, v: u64) {
     b.push_u64(v)
 }
 
+@inline(always)
 priv fn push_i32_dec(mut b: std.bytes.Bytes, v: i32) {
     b.push_i64(v.to_i64())
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn push_hex_u32(mut b: std.bytes.Bytes, v: u32, min_width: u64) {
     b.push_str("0x")
@@ -221,10 +224,12 @@ priv fn push_hex_u32(mut b: std.bytes.Bytes, v: u32, min_width: u64) {
     b.push_hex(v.to_u64(), min_width, .Upper)
 }
 
+@inline(always)
 priv fn push_hex_u32_bare(mut b: std.bytes.Bytes, v: u32, width: u64) {
     b.push_hex(v.to_u64(), width, .Upper)
 }
 
+@inline(always)
 priv fn push_disp_hex(mut b: std.bytes.Bytes, d: i32) {
     if d < 0i32 {
         b.push_byte(0x2Du8)
@@ -235,11 +240,13 @@ priv fn push_disp_hex(mut b: std.bytes.Bytes, d: i32) {
     }
 }
 
+@inline(always)
 priv fn push_reg(mut b: std.bytes.Bytes, prefix: u8, idx: u8) {
     b.push_byte(prefix)
     b.push_u64(idx.to_u64())
 }
 
+@inline(always)
 priv fn bytes_to_str(move b: std.bytes.Bytes) -> str {
     b.into_str_lossy()
 }
@@ -1653,9 +1660,26 @@ pub fn format_ppu_insn(insn: PpuInsn) -> str {
 pub fn disassemble_bytes(data: [u8], base_addr: u32, big_endian: bool) -> Vec<PpuInsn> {
     let count = data.len() / 4u64
     let out = Vec.with_capacity<PpuInsn>(count)
+    let wi: u64 = 0u64
     let off: u64 = 0u64
     let addr = base_addr
     if big_endian {
+        while wi + 8u64 <= count {
+            let words = unpack_ppu_words_be(
+                std.simd.u8x32.to_array(std.simd.u8x32.load(data, off))
+            )
+            out.push(decode_ppu_insn(words[0], addr))
+            out.push(decode_ppu_insn(words[1], addr + 4u32))
+            out.push(decode_ppu_insn(words[2], addr + 8u32))
+            out.push(decode_ppu_insn(words[3], addr + 12u32))
+            out.push(decode_ppu_insn(words[4], addr + 16u32))
+            out.push(decode_ppu_insn(words[5], addr + 20u32))
+            out.push(decode_ppu_insn(words[6], addr + 24u32))
+            out.push(decode_ppu_insn(words[7], addr + 28u32))
+            wi += 8u64
+            off = off + 32u64
+            addr = addr + 32u32
+        }
         while off + 4u64 <= count * 4u64 {
             let raw = std.bytes.load_u32_be(data, off)
             out.push(decode_ppu_insn(raw, addr))
@@ -1663,6 +1687,22 @@ pub fn disassemble_bytes(data: [u8], base_addr: u32, big_endian: bool) -> Vec<Pp
             addr = addr + 4u32
         }
     } else {
+        while wi + 8u64 <= count {
+            let words = unpack_ppu_words_le(
+                std.simd.u8x32.to_array(std.simd.u8x32.load(data, off))
+            )
+            out.push(decode_ppu_insn(words[0], addr))
+            out.push(decode_ppu_insn(words[1], addr + 4u32))
+            out.push(decode_ppu_insn(words[2], addr + 8u32))
+            out.push(decode_ppu_insn(words[3], addr + 12u32))
+            out.push(decode_ppu_insn(words[4], addr + 16u32))
+            out.push(decode_ppu_insn(words[5], addr + 20u32))
+            out.push(decode_ppu_insn(words[6], addr + 24u32))
+            out.push(decode_ppu_insn(words[7], addr + 28u32))
+            wi += 8u64
+            off = off + 32u64
+            addr = addr + 32u32
+        }
         while off + 4u64 <= count * 4u64 {
             let raw = std.bytes.load_u32_le(data, off)
             out.push(decode_ppu_insn(raw, addr))

@@ -276,6 +276,7 @@ priv fn has_any_cached(ec: EmitCtx) -> bool {
     ec.cache_gpr != 0u32 || ec.cache_fpr != 0u32 || ec.cache_vr != 0u32
 }
 
+@inline(always)
 priv fn emit_cr0_record(mut b: std.bytes.Bytes, ec: EmitCtx, rd: u8, depth: u64) {
     push_indent(mut b, depth)
     b.push_str("ctx.cr_set_s64(0u32, ")
@@ -283,6 +284,7 @@ priv fn emit_cr0_record(mut b: std.bytes.Bytes, ec: EmitCtx, rd: u8, depth: u64)
     b.push_str(".to_i64(), 0i64)\n")
 }
 
+@inline(always)
 priv fn emit_ctr_decr_if_needed(mut b: std.bytes.Bytes, bo: u8, depth: u64) {
     if (bo & 0x04u8) == 0u8 {
         push_indent(mut b, depth)
@@ -290,6 +292,7 @@ priv fn emit_ctr_decr_if_needed(mut b: std.bytes.Bytes, bo: u8, depth: u64) {
     }
 }
 
+@inline(always)
 priv fn push_branch_cond_expr(mut b: std.bytes.Bytes, bo: u8, bi: u8) {
     let decr = (bo & 0x04u8) == 0u8
     let cond_flag = (bo & 0x10u8) == 0u8
@@ -317,6 +320,7 @@ priv fn push_branch_cond_expr(mut b: std.bytes.Bytes, bo: u8, bi: u8) {
     b.push_str("u32)")
 }
 
+@inline(always)
 priv fn emit_transfer_return(mut b: std.bytes.Bytes, ec: EmitCtx, depth: u64) {
     emit_spill_cached(mut b, ec, depth)
     push_indent(mut b, depth)

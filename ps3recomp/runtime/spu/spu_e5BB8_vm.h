@@ -26,6 +26,10 @@ static inline __attribute__((always_inline)) __m128 e5_ss(float f) {
     __m128 v;
     memcpy(&v, &f, 4);
     return v;
+#elif defined(__GNUC__)
+    __m128 v;
+    __asm__("" : "=x"(v) : "0"(f));
+    return v;
 #else
     return _mm_set_ss(f);
 #endif
@@ -38,8 +42,8 @@ typedef struct __attribute__((aligned(16))) {
     uint32_t xfq_lo[4];
     uint32_t sign[4];
     uint32_t zero[4];
-    uint32_t f16_body[4];
-    uint32_t f16_exp[4];
+    uint32_t f16_abs[4];
+    uint32_t f16_thr[4];
     uint32_t f16_bias[4];
     uint32_t v_sign[4];
     uint32_t v_exp[4];
@@ -47,14 +51,18 @@ typedef struct __attribute__((aligned(16))) {
     uint32_t v_bias[4];
     uint32_t v_min[4];
     uint32_t v_max[4];
+    uint8_t  bswap4[16];
+    uint8_t  vel_pk[16];
+    uint8_t  f16_lo[16];
+    uint8_t  f16_hi[16];
 } e5_consts_t;
 static const e5_consts_t e5_k = {
     { 0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu },
     { 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu },
     { 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u },
     { 0u, 0u, 0u, 0u },
-    { 0x0FFFFFFFu, 0x0FFFFFFFu, 0x0FFFFFFFu, 0x0FFFFFFFu },
-    { 0x0F800000u, 0x0F800000u, 0x0F800000u, 0x0F800000u },
+    { 0x00007FFFu, 0x00007FFFu, 0x00007FFFu, 0x00007FFFu },
+    { 0x000003FFu, 0x000003FFu, 0x000003FFu, 0x000003FFu },
     { 0x38000000u, 0x38000000u, 0x38000000u, 0x38000000u },
     { 0x00008000u, 0x00008000u, 0x00008000u, 0x00008000u },
     { 0x0003FC00u, 0x0003FC00u, 0x0003FC00u, 0x0003FC00u },
@@ -62,6 +70,10 @@ static const e5_consts_t e5_k = {
     { 0xFFFE4000u, 0xFFFE4000u, 0xFFFE4000u, 0xFFFE4000u },
     { 0x00000400u, 0x00000400u, 0x00000400u, 0x00000400u },
     { 0x00007C00u, 0x00007C00u, 0x00007C00u, 0x00007C00u },
+    { 3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12 },
+    { 0xFF,0xFF, 1,0, 5,4, 9,8, 0xFF,0xFF,0xFF,0xFF, 0xFF,0xFF,0xFF,0xFF },
+    { 1,0,0xFF,0xFF, 3,2,0xFF,0xFF, 5,4,0xFF,0xFF, 7,6,0xFF,0xFF },
+    { 9,8,0xFF,0xFF, 11,10,0xFF,0xFF, 13,12,0xFF,0xFF, 15,14,0xFF,0xFF },
 };
 
 static inline __attribute__((always_inline)) const e5_consts_t* e5_kp(void) {
@@ -133,30 +145,29 @@ static inline __attribute__((always_inline)) __m128 e5_fma4(__m128 a, __m128 b, 
  * 100% bit-exact with spu_nk_fp16_to_f32_u32 / e5BB8::9888). */
 static inline __attribute__((always_inline)) __m128 e5_fp16x4_h_to_f32(
     __m128i h, const e5_consts_t* k) {
-    const __m128i base = _mm_slli_epi32(h, 13);
     const __m128i sign = _mm_and_si128(_mm_slli_epi32(h, 16),
                                        _mm_load_si128((const __m128i*)k->sign));
-    /* body clears base bit 28 (the fp16 sign bit shifted into the exponent);
-     * adding the exponent bias only when the fp16 exponent is non-zero leaves
-     * denormals/zero unchanged. */
-    const __m128i body = _mm_and_si128(base, _mm_load_si128((const __m128i*)k->f16_body));
-    const __m128i expb = _mm_and_si128(base, _mm_load_si128((const __m128i*)k->f16_exp));
-    const __m128i nz   = _mm_cmpgt_epi32(expb, _mm_load_si128((const __m128i*)k->zero));
+    /* Clearing the fp16 sign bit before the <<13 shift leaves only exponent
+     * and mantissa bits, and the non-zero-exponent bias test is just
+     * (h & 0x7FFF) > 0x3FF. Denormals/zero keep the zero exponent. */
+    const __m128i habs = _mm_and_si128(h, _mm_load_si128((const __m128i*)k->f16_abs));
+    const __m128i base = _mm_slli_epi32(habs, 13);
+    const __m128i nz   = _mm_cmpgt_epi32(habs, _mm_load_si128((const __m128i*)k->f16_thr));
     const __m128i bias = _mm_and_si128(nz, _mm_load_si128((const __m128i*)k->f16_bias));
-    return _mm_castsi128_ps(_mm_or_si128(sign, _mm_add_epi32(body, bias)));
+    return _mm_castsi128_ps(_mm_or_si128(sign, _mm_add_epi32(base, bias)));
 }
 
 static inline __attribute__((always_inline)) __m128 e5_fp16x4_be_to_f32(
     __m128i q_raw, const e5_consts_t* k) {
-    const __m128i h = _mm_shuffle_epi8(q_raw, _mm_setr_epi8(
-        1, 0, -1, -1,  3, 2, -1, -1,  5, 4, -1, -1,  7, 6, -1, -1));
+    const __m128i h = _mm_shuffle_epi8(q_raw,
+        _mm_load_si128((const __m128i*)k->f16_lo));
     return e5_fp16x4_h_to_f32(h, k);
 }
 
 static inline __attribute__((always_inline)) __m128 e5_fp16x4_be_hi_to_f32(
     __m128i q_raw, const e5_consts_t* k) {
-    const __m128i h = _mm_shuffle_epi8(q_raw, _mm_setr_epi8(
-        9, 8, -1, -1,  11, 10, -1, -1,  13, 12, -1, -1,  15, 14, -1, -1));
+    const __m128i h = _mm_shuffle_epi8(q_raw,
+        _mm_load_si128((const __m128i*)k->f16_hi));
     return e5_fp16x4_h_to_f32(h, k);
 }
 
@@ -443,8 +454,8 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
     const float k_inv_255  = 0.00392156839f;  /* 0x3B808080 */
     const float k_pi       = 3.14159274f;     /* 0x40490FDA */
     const float k_npi      = -3.14159274f;    /* 0xC0490FDA */
-    const __m128i bswap4   = spu_nk_bswap32_mask();
-    const __m128i vel_pk_m = _mm_setr_epi8(-1,-1, 1,0, 5,4, 9,8, -1,-1,-1,-1, -1,-1,-1,-1);
+    const __m128i bswap4   = _mm_load_si128((const __m128i*)e5_k.bswap4);
+    const __m128i vel_pk_m = _mm_load_si128((const __m128i*)e5_k.vel_pk);
     uint32_t prev_life_bits = 0xFFFFFFFFu; /* fp16->f32 always has low 13 bits == 0 */
     uint32_t prev_rcp_bits  = 0xFFFFFFFFu;
     float prev_inv_life = 0.0f;

@@ -49,6 +49,281 @@ priv fn rtc_is_leap_year_local(year: i32) -> bool {
     ((year & 3i32) == 0i32 && (year % 100i32) != 0i32) || (year % 400i32) == 0i32
 }
 
+priv const RTC_DOW_OFFSETS_LOCAL: [i32; 12] = [
+    0i32, 3i32, 2i32, 5i32, 0i32, 3i32, 5i32, 1i32, 4i32, 6i32, 2i32, 4i32,
+]
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rtc_get_day_of_week_local(year: i32, month: i32, day: i32) -> i32 {
+    if month < 1i32 || month > 12i32 { return 0i32 }
+    let y = if month < 3i32 { year - 1i32 } else { year }
+    if y >= 0i32 && y <= 65535i32 {
+        let yu = y.to_u64()
+        let y4 = yu >> 2u64
+        let y400 = (yu * 10737419u64) >> 32u64
+        let rem400 = yu - y400 * 400u64
+        let y100_exact = y400 * 4u64 + ((rem400 * 656u64) >> 16u64)
+        let v = (yu + y4 - y100_exact + y400 + RTC_DOW_OFFSETS_LOCAL[(month - 1i32).to_u64()].to_u64() + day.to_u64())
+        if day >= 0i32 {
+            return (v % 7u64).to_i32()
+        }
+    }
+    let v = (y + y / 4i32 - y / 100i32 + y / 400i32 + RTC_DOW_OFFSETS_LOCAL[(month - 1i32).to_u64()] + day) % 7i32
+    if v < 0i32 { v + 7i32 } else { v }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn rtc_days_from_civil_local(year: i64, month: i64, day: i64) -> i64 {
+    if year >= 1i64 && year <= 65535i64 && month >= 1i64 && month <= 12i64 && day >= 1i64 && day <= 31i64 {
+        let y = (if month <= 2i64 { year - 1i64 } else { year }).to_u64()
+        let era = y / 400u64
+        let yoe = y - era * 400u64
+        let mp = (if month > 2i64 { month - 3i64 } else { month + 9i64 }).to_u64()
+        let doy = (153u64 * mp + 2u64) / 5u64 + day.to_u64() - 1u64
+        let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+        return (era * 146097u64 + doe).to_i64() - 719468i64
+    }
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rtc_civil_from_days_local(z: i64) -> (i32, u16, u16) {
+    let zz = z + 719468i64
+    if zz >= 0i64 && zz <= 14317505i64 {
+        let zu = zz.to_u64()
+        let era = (zu * 7525902u64) >> 40u64
+        let doe = zu - era * 146097u64
+        let n1 = (doe << 2u64) + 3u64
+        let c = (n1 * 7525902u64) >> 40u64
+        let r1 = n1 - c * 146097u64
+        let n2 = r1 | 3u64
+        let yc = (n2 * 2939745u64) >> 32u64
+        let r2 = n2 - yc * 1461u64
+        let yoe = c * 100u64 + yc
+        let doy = r2 >> 2u64
+        let mp = ((5u64 * doy + 2u64) * 6854u64) >> 20u64
+        let d = doy - (((153u64 * mp + 2u64) * 52429u64) >> 18u64) + 1u64
+        let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+        let year = era * 400u64 + yoe + (if m <= 2u64 { 1u64 } else { 0u64 })
+        return (year.to_i32(), m.to_u16(), d.to_u16())
+    }
+    let era = if zz >= 0i64 { zz } else { zz - 146096i64 } / 146097i64
+    let doe = zz - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    (year.to_i32(), m.to_u16(), d.to_u16())
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn rtc_datetime_to_tick_local(
+    year: u32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    usec: u32,
+) -> u64 {
+    let days_from_unix = rtc_days_from_civil_local(year.to_i64(), month.to_i64(), day.to_i64())
+    let days_from_ps3 = days_from_unix + 719162i64
+    if days_from_ps3 < 0i64 { return 0u64 }
+    let sec_of_day = hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64()
+    let total_sec = days_from_ps3 * 86400i64 + sec_of_day
+    total_sec.to_u64() * 1000000u64 + usec.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rtc_tick_to_datetime_local(tick: u64) -> (u32, u32, u32, u32, u32, u32, u32) {
+    let total_sec = tick / 1000000u64
+    let usec = (tick - total_sec * 1000000u64).to_u32()
+    let sec_per_day = 86400u64
+    let days_from_ps3_u = total_sec / sec_per_day
+    let sec_of_day = (total_sec - days_from_ps3_u * sec_per_day).to_u32()
+    let days_from_unix = days_from_ps3_u.to_i64() - 719162i64
+    let (year, month, day) = rtc_civil_from_days_local(days_from_unix)
+    let hour = ((sec_of_day.to_u64() * 1193047u64) >> 32u64).to_u32()
+    let rem = sec_of_day - hour * 3600u32
+    let minute = (rem * 1093u32) >> 16u32
+    let second = rem - minute * 60u32
+    let year_u16 = if year < 0i32 { 0u16 } else { year.to_u16() }
+    (
+        year_u16.to_u32(),
+        month.to_u32(),
+        day.to_u32(),
+        hour.to_u16().to_u32(),
+        minute.to_u16().to_u32(),
+        second.to_u16().to_u32(),
+        usec,
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn read_be_f32_local(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.u32.swap_bytes(std.bytes.load_u32_le(b, at)))
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fp_program_size_local(ucode: [u8]) -> u32 {
+    let len = ucode.len()
+    let off: u64 = 0u64
+    while off + 16u64 <= len {
+        let q0 = std.bytes.load_u64_be(ucode, off)
+        let q1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let b1 = (q0 >> 48u64).to_u8()
+        let b5 = (q0 >> 16u64).to_u8()
+        let b9 = (q1 >> 48u64).to_u8()
+        let b13 = (q1 >> 16u64).to_u8()
+        off += 16u64
+        if (b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8 {
+            if off + 16u64 <= len { off += 16u64 }
+        }
+        if (b1 & 1u8) != 0u8 { return off.to_u32() }
+    }
+    0u32
+}
+
+priv const AUDIO_LEGACY_COEFF_CENTER_LOCAL: f32 = 0.707f32
+priv const AUDIO_LEGACY_COEFF_LFE_LOCAL: f32 = 0.5f32
+priv const AUDIO_LEGACY_COEFF_REAR_LOCAL: f32 = 0.5f32
+priv const AUDIO_LEGACY_COEFF_SIDE_LOCAL: f32 = 0.3f32
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn audio_sanitize_clamp_f32x8_local(
+    v: simd<f32, 8>,
+    vzero: simd<f32, 8>,
+    vlo: simd<f32, 8>,
+    vhi: simd<f32, 8>,
+) -> (simd<f32, 8>, u32) {
+    let vdiff = std.simd.f32x8.sub(v, v)
+    let clean = std.simd.f32x8.select(vdiff == vzero, v, vzero)
+    let clamped = std.simd.f32x8.min(std.simd.f32x8.max(clean, vlo), vhi)
+    let mask = std.simd.boolx8.bitmask(clamped != clean)
+    (clamped, std.u32.popcount(mask))
+}
+
+@derive(Copy)
+priv struct RsxTexLayoutLocal {
+    fmt_id: u32
+    base_format: u32
+    compressed: bool
+    swizzled: bool
+    bytes_per_texel: u32
+    block_bytes: u32
+    row_bytes: u32
+    rows: u32
+    face_bytes: u32
+    dst_bytes_per_texel: u32
+    dst_row_bytes: u32
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn local_fmt_to_core(id: u32) -> ps3_rsx_core.RsxTexFmt {
+    match id {
+        1u32 => ps3_rsx_core.RsxTexFmt.R8G8,
+        2u32 => ps3_rsx_core.RsxTexFmt.R8G8B8A8,
+        3u32 => ps3_rsx_core.RsxTexFmt.BC1,
+        4u32 => ps3_rsx_core.RsxTexFmt.BC2,
+        5u32 => ps3_rsx_core.RsxTexFmt.BC3,
+        6u32 => ps3_rsx_core.RsxTexFmt.R16,
+        7u32 => ps3_rsx_core.RsxTexFmt.R16G16,
+        8u32 => ps3_rsx_core.RsxTexFmt.R16G16F,
+        9u32 => ps3_rsx_core.RsxTexFmt.R16G16B16A16F,
+        10u32 => ps3_rsx_core.RsxTexFmt.R32F,
+        11u32 => ps3_rsx_core.RsxTexFmt.R32G32B32A32F,
+        _ => ps3_rsx_core.RsxTexFmt.R8,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsx_texture_layout_local(rsx_fmt: u32, w: u32, h: u32, pitch: u32) -> RsxTexLayoutLocal {
+    let basef = rsx_fmt & 0x9Fu32
+    let fmt_id: u32 = 0u32
+    let compressed = false
+    let block_bytes: u32 = 0u32
+    let src_bpp: u32 = 1u32
+    let dst_bpp: u32 = 1u32
+    match basef {
+        0x85u32 | 0x9Eu32 => { fmt_id = 2u32; src_bpp = 4u32; dst_bpp = 4u32 },
+        0x8Bu32 | 0x8Cu32 | 0x8Du32 => { fmt_id = 1u32; src_bpp = 2u32; dst_bpp = 2u32 },
+        0x82u32 | 0x83u32 | 0x84u32 | 0x97u32 | 0x9Du32 => { fmt_id = 2u32; src_bpp = 2u32; dst_bpp = 4u32 },
+        0x86u32 => { fmt_id = 3u32; compressed = true; block_bytes = 8u32 },
+        0x87u32 => { fmt_id = 4u32; compressed = true; block_bytes = 16u32 },
+        0x88u32 => { fmt_id = 5u32; compressed = true; block_bytes = 16u32 },
+        0x90u32 | 0x9Cu32 => { fmt_id = 10u32; src_bpp = 4u32; dst_bpp = 4u32 },
+        0x92u32 | 0x94u32 => { fmt_id = 6u32; src_bpp = 2u32; dst_bpp = 2u32 },
+        0x95u32 => { fmt_id = 2u32; src_bpp = 4u32; dst_bpp = 4u32 },
+        0x9Au32 => { fmt_id = 9u32; src_bpp = 8u32; dst_bpp = 8u32 },
+        0x9Bu32 => { fmt_id = 11u32; src_bpp = 16u32; dst_bpp = 16u32 },
+        0x9Fu32 => { fmt_id = 8u32; src_bpp = 4u32; dst_bpp = 4u32 },
+        _ => {},
+    }
+    if compressed {
+        let row_bytes = ((w + 3u32) / 4u32) * block_bytes
+        let rows = (h + 3u32) / 4u32
+        return RsxTexLayoutLocal {
+            fmt_id,
+            base_format: basef,
+            compressed: true,
+            swizzled: false,
+            bytes_per_texel: 0u32,
+            block_bytes,
+            row_bytes,
+            rows,
+            face_bytes: row_bytes * rows,
+            dst_bytes_per_texel: 0u32,
+            dst_row_bytes: row_bytes,
+        }
+    }
+    let is_pot_w = w > 0u32 && (w & (w - 1u32)) == 0u32
+    let is_pot_h = h > 0u32 && (h & (h - 1u32)) == 0u32
+    let is_lin = (rsx_fmt & 0x20u32) != 0u32
+    let swizzled = !is_lin && is_pot_w && is_pot_h
+    let row_bytes = w * src_bpp
+    let row_bytes_final = if pitch > row_bytes && is_lin { pitch } else { row_bytes }
+    let dst_row_bytes = w * dst_bpp
+    RsxTexLayoutLocal {
+        fmt_id,
+        base_format: basef,
+        compressed: false,
+        swizzled,
+        bytes_per_texel: src_bpp,
+        block_bytes: 0u32,
+        row_bytes: row_bytes_final,
+        rows: h,
+        face_bytes: row_bytes_final * h,
+        dst_bytes_per_texel: dst_bpp,
+        dst_row_bytes,
+    }
+}
+
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -95,7 +370,7 @@ pub fn blood_compute_ps3_nid(name: [u8]) -> u32 {
     if !valid { return 0u32 }
     let d: [u8; 20] = [0u8; 20]
     sha1_digest_zero_alloc(name, ps3_nid_db.PS3_NID_SUFFIX, mut d)
-    ps3_core.read_le_u32(d, 0u64)
+    std.bytes.load_u32_le(d, 0u64)
 }
 
 @export("blood_resolve_nid_name")
@@ -181,7 +456,7 @@ priv fn fp_decompile_hlsl_impl(
             if out_kcount.len() >= 1u64 {
                 out_kcount[0] = if is_buf { kcount } else { 0u32 }
             }
-            let prog_bytes = ps3_rsx_shaders.fp_program_size(ucode)
+            let prog_bytes = fp_program_size_local(ucode)
             let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
             instr_est.to_i32()
         }
@@ -248,10 +523,10 @@ pub fn audio_mix_port_be_f32_impl(
     let vzero4 = std.simd.f32x4.splat(0.0f32)
 
     if nc == 8u64 {
-        let k_c = level * ps3_hle_audio.LEGACY_COEFF_CENTER
-        let k_lfe = level * ps3_hle_audio.LEGACY_COEFF_LFE
-        let k_r = level * ps3_hle_audio.LEGACY_COEFF_REAR
-        let k_s = level * ps3_hle_audio.LEGACY_COEFF_SIDE
+        let k_c = level * AUDIO_LEGACY_COEFF_CENTER_LOCAL
+        let k_lfe = level * AUDIO_LEGACY_COEFF_LFE_LOCAL
+        let k_r = level * AUDIO_LEGACY_COEFF_REAR_LOCAL
+        let k_s = level * AUDIO_LEGACY_COEFF_SIDE_LOCAL
         let v_kr = std.simd.f32x4.splat(k_r)
         let v_ks = std.simd.f32x4.splat(k_s)
         let v_kc = std.simd.f32x4.splat(k_c)
@@ -337,16 +612,16 @@ pub fn audio_mix_port_be_f32_impl(
         }
         while s < ns {
             let base = s * 8u64
-            dst_stereo[s * 2u64] = ps3_core.read_be_f32(src_be, base) * level
-            dst_stereo[s * 2u64 + 1u64] = ps3_core.read_be_f32(src_be, base + 4u64) * level
+            dst_stereo[s * 2u64] = read_be_f32_local(src_be, base) * level
+            dst_stereo[s * 2u64 + 1u64] = read_be_f32_local(src_be, base + 4u64) * level
             s += 1u64
         }
     } else if nc > 2u64 {
         let stride = nc * 4u64
         for s in 0u64..ns {
             let base = s * stride
-            dst_stereo[s * 2u64] = ps3_core.read_be_f32(src_be, base) * level
-            dst_stereo[s * 2u64 + 1u64] = ps3_core.read_be_f32(src_be, base + 4u64) * level
+            dst_stereo[s * 2u64] = read_be_f32_local(src_be, base) * level
+            dst_stereo[s * 2u64 + 1u64] = read_be_f32_local(src_be, base + 4u64) * level
         }
     } else {
         let tmp_a: [u8; 16] = [0u8; 16]
@@ -366,7 +641,7 @@ pub fn audio_mix_port_be_f32_impl(
             s += 4u64
         }
         while s < ns {
-            let v = ps3_core.read_be_f32(src_be, s * 4u64) * level
+            let v = read_be_f32_local(src_be, s * 4u64) * level
             dst_stereo[s * 2u64] = v
             dst_stereo[s * 2u64 + 1u64] = v
             s += 1u64
@@ -389,15 +664,91 @@ pub fn blood_audio_mix_port_be_f32(
 }
 
 @export("blood_audio_accumulate_f32x4")
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn blood_audio_accumulate_f32x4(mut acc: [f32], src: [f32]) {
-    ps3_hle_audio.mix_add_scaled_f32x4(mut acc, src, 1.0f32)
+    // Inlined gain=1.0 fast path from ps3_hle_audio.mix_add_scaled_f32x4.
+    let alen = acc.len()
+    let slen = src.len()
+    let n = if alen < slen { alen } else { slen }
+    if n == 0u64 { return }
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end16 {
+        let va0 = std.simd.f32x8.load_slice(acc, i)
+        let vs0 = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(va0, vs0), mut acc, i)
+        let va1 = std.simd.f32x8.load_slice(acc, i + 8u64)
+        let vs1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(va1, vs1), mut acc, i + 8u64)
+        i = i + 16u64
+    }
+    while i < end8 {
+        let va = std.simd.f32x8.load_slice(acc, i)
+        let vs = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(va, vs), mut acc, i)
+        i = i + 8u64
+    }
+    while i < end4 {
+        let va = std.simd.f32x4.load_slice(acc, i)
+        let vs = std.simd.f32x4.load_slice(src, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(va, vs), mut acc, i)
+        i = i + 4u64
+    }
+    while i < n {
+        acc[i] = acc[i] + src[i]
+        i = i + 1u64
+    }
 }
 
 @export("blood_audio_clamp_f32x4")
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn blood_audio_clamp_f32x4(mut buf: [f32]) -> u64 {
-    ps3_hle_audio.clamp_hard_f32x4(mut buf)
+    // Inlined from ps3_hle_audio.clamp_hard_f32x4 to keep export leaf.
+    let n = buf.len()
+    let vzero = std.simd.f32x8.splat(0.0f32)
+    let vlo = std.simd.f32x8.splat(-1.0f32)
+    let vhi = std.simd.f32x8.splat(1.0f32)
+    let clipped: u64 = 0u64
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let i: u64 = 0u64
+    while i < end16 {
+        let v0 = std.simd.f32x8.load_slice(buf, i)
+        let v1 = std.simd.f32x8.load_slice(buf, i + 8u64)
+        if std.simd.boolx8.bitmask(std.simd.f32x8.abs(v0) <= vhi) != 255u32 {
+            let (clamped, cnt) = audio_sanitize_clamp_f32x8_local(v0, vzero, vlo, vhi)
+            std.simd.f32x8.store_slice(clamped, mut buf, i)
+            clipped = clipped + cnt.to_u64()
+        }
+        if std.simd.boolx8.bitmask(std.simd.f32x8.abs(v1) <= vhi) != 255u32 {
+            let (clamped, cnt) = audio_sanitize_clamp_f32x8_local(v1, vzero, vlo, vhi)
+            std.simd.f32x8.store_slice(clamped, mut buf, i + 8u64)
+            clipped = clipped + cnt.to_u64()
+        }
+        i = i + 16u64
+    }
+    while i < end8 {
+        let v = std.simd.f32x8.load_slice(buf, i)
+        if std.simd.boolx8.bitmask(std.simd.f32x8.abs(v) <= vhi) != 255u32 {
+            let (clamped, cnt) = audio_sanitize_clamp_f32x8_local(v, vzero, vlo, vhi)
+            std.simd.f32x8.store_slice(clamped, mut buf, i)
+            clipped = clipped + cnt.to_u64()
+        }
+        i = i + 8u64
+    }
+    while i < n {
+        let x = buf[i]
+        let v = if !std.f32.is_finite(x) { 0.0f32 } else { x }
+        let over = v > 1.0f32 || v < -1.0f32
+        buf[i] = if v > 1.0f32 { 1.0f32 } else if v < -1.0f32 { -1.0f32 } else { v }
+        if over { clipped = clipped + 1u64 }
+        i = i + 1u64
+    }
+    clipped
 }
 
 // ============================================================================
@@ -423,9 +774,10 @@ pub fn blood_rtc_get_days_in_month(year: i32, month: i32) -> i32 {
 }
 
 @export("blood_rtc_get_day_of_week")
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn blood_rtc_get_day_of_week(year: i32, month: i32, day: i32) -> i32 {
-    ps3_hle_system.rtc_get_day_of_week(year, month, day)
+    rtc_get_day_of_week_local(year, month, day)
 }
 
 @export("blood_rtc_unix_to_tick")
@@ -444,17 +796,18 @@ pub fn blood_rtc_tick_to_unix(tick: u64) -> i64 {
 }
 
 @export("blood_rtc_tick_to_datetime")
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn blood_rtc_tick_to_datetime(tick: u64, mut out_fields: [u32]) -> i32 {
     if out_fields.len() < 7u64 { return -1i32 }
-    let dt = ps3_hle_system.rtc_tick_to_datetime(tick)
-    out_fields[0] = dt.year.to_u32()
-    out_fields[1] = dt.month.to_u32()
-    out_fields[2] = dt.day.to_u32()
-    out_fields[3] = dt.hour.to_u32()
-    out_fields[4] = dt.minute.to_u32()
-    out_fields[5] = dt.second.to_u32()
-    out_fields[6] = dt.microsecond
+    let (year, month, day, hour, minute, second, usec) = rtc_tick_to_datetime_local(tick)
+    out_fields[0] = year
+    out_fields[1] = month
+    out_fields[2] = day
+    out_fields[3] = hour
+    out_fields[4] = minute
+    out_fields[5] = second
+    out_fields[6] = usec
     0i32
 }
 
@@ -469,15 +822,16 @@ pub fn blood_rtc_datetime_to_tick(
     second: u32,
     usec: u32,
 ) -> u64 {
-    ps3_hle_system.rtc_datetime_to_tick(ps3_hle_system.CellRtcDateTime {
-        year: year.to_u16(),
-        month: month.to_u16(),
-        day: day.to_u16(),
-        hour: hour.to_u16(),
-        minute: minute.to_u16(),
-        second: second.to_u16(),
-        microsecond: usec,
-    })
+    // Inlined from ps3_hle_system.rtc_datetime_to_tick to keep export leaf.
+    rtc_datetime_to_tick_local(
+        year.to_u16().to_u32(),
+        month.to_u16().to_u32(),
+        day.to_u16().to_u32(),
+        hour.to_u16().to_u32(),
+        minute.to_u16().to_u32(),
+        second.to_u16().to_u32(),
+        usec,
+    )
 }
 
 @export("blood_param_sfo_get_str")
@@ -1163,23 +1517,10 @@ pub fn blood_rsx_texture_layout_pitched(
     mut out11: [u32],
 ) -> i32 {
     if out11.len() < 11u64 { return -1i32 }
-    let tl = ps3_rsx_core.rsx_texture_layout_pitched(rsx_fmt, w, h, pitch)
+    // Inlined from ps3_rsx_core.rsx_texture_layout_pitched to keep export leaf.
+    let tl = rsx_texture_layout_local(rsx_fmt, w, h, pitch)
     // Discriminants match C rsx_texfmt in ps3recomp/libs/video/rsx_texture_layout.h.
-    let fmt_id: u32 = match tl.fmt {
-        .R8 => 0u32,
-        .R8G8 => 1u32,
-        .R8G8B8A8 => 2u32,
-        .BC1 => 3u32,
-        .BC2 => 4u32,
-        .BC3 => 5u32,
-        .R16 => 6u32,
-        .R16G16 => 7u32,
-        .R16G16F => 8u32,
-        .R16G16B16A16F => 9u32,
-        .R32F => 10u32,
-        .R32G32B32A32F => 11u32,
-    }
-    out11[0] = fmt_id
+    out11[0] = tl.fmt_id
     out11[1] = tl.base_format
     out11[2] = if tl.compressed { 1u32 } else { 0u32 }
     out11[3] = if tl.swizzled { 1u32 } else { 0u32 }
@@ -1194,6 +1535,7 @@ pub fn blood_rsx_texture_layout_pitched(
 }
 
 @export("blood_rsx_texture_cube_face_stride")
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn blood_rsx_texture_cube_face_stride(
     rsx_fmt: u32,
@@ -1202,7 +1544,24 @@ pub fn blood_rsx_texture_cube_face_stride(
     levels: u32,
     pitch: u32,
 ) -> u32 {
-    ps3_rsx_core.rsx_texture_cube_face_stride(rsx_fmt, w, h, levels, pitch)
+    // Inlined from ps3_rsx_core.rsx_texture_cube_face_stride to keep export leaf.
+    if w == 0u32 || h == 0u32 { return 0u32 }
+    let lv_count = if levels == 0u32 { 1u32 } else { levels }
+    let lv_clamped = if lv_count.to_u64() > 14u64 { 14u32 } else { lv_count }
+    let mw = w
+    let mh = h
+    let total: u32 = 0u32
+    let n: u32 = 0u32
+    while n < lv_clamped {
+        let lv_pitch = if n == 0u32 { pitch } else { 0u32 }
+        let tl = rsx_texture_layout_local(rsx_fmt, mw, mh, lv_pitch)
+        total = total + tl.face_bytes
+        n = n + 1u32
+        if mw == 1u32 && mh == 1u32 { break }
+        if mw > 1u32 { mw = mw >> 1u32 }
+        if mh > 1u32 { mh = mh >> 1u32 }
+    }
+    (total + 127u32) & 0xFFFFFF80u32
 }
 
 @export("blood_rsx_texture_decode")
@@ -1219,7 +1578,7 @@ pub fn blood_rsx_texture_decode(
 ) -> i32 {
     if w == 0u32 || h == 0u32 { return 0i32 }
     if w > 4096u32 || h > 4096u32 { return -1i32 }
-    let tl = ps3_rsx_core.rsx_texture_layout_pitched(rsx_fmt, w, h, pitch)
+    let tl = rsx_texture_layout_local(rsx_fmt, w, h, pitch)
     let src_need = tl.row_bytes.to_u64() * tl.rows.to_u64()
     if src.len() < src_need { return -1i32 }
     let dst_row_min = if tl.compressed { tl.row_bytes } else { tl.dst_row_bytes }
@@ -1227,7 +1586,27 @@ pub fn blood_rsx_texture_decode(
     if dst_pitch < dst_row_min { return -2i32 }
     let dst_need = dst_rows * dst_pitch.to_u64()
     if dst.len() < dst_need { return -2i32 }
-    ps3_rsx_core.rsx_texture_decode(mut dst, dst_pitch, src, w, h, tl, argb_as_rgba != 0u32)
+    ps3_rsx_core.rsx_texture_decode(
+        mut dst,
+        dst_pitch,
+        src,
+        w,
+        h,
+        ps3_rsx_core.RsxTexLayout {
+            fmt: local_fmt_to_core(tl.fmt_id),
+            base_format: tl.base_format,
+            compressed: tl.compressed,
+            swizzled: tl.swizzled,
+            bytes_per_texel: tl.bytes_per_texel,
+            block_bytes: tl.block_bytes,
+            row_bytes: tl.row_bytes,
+            rows: tl.rows,
+            face_bytes: tl.face_bytes,
+            dst_bytes_per_texel: tl.dst_bytes_per_texel,
+            dst_row_bytes: tl.dst_row_bytes,
+        },
+        argb_as_rgba != 0u32,
+    )
     0i32
 }
 
@@ -2775,14 +3154,14 @@ test "bridge zero-alloc SHA-1, SIMD audio, inline leaves, and direct topology pa
         for s in 0u64..ns.to_u64() {
             let b = s * 32u64
             let (el, er) = ps3_hle_audio.downmix_8ch_frame(
-                ps3_core.read_be_f32(ch8_be, b) * 0.75f32,
-                ps3_core.read_be_f32(ch8_be, b + 4u64) * 0.75f32,
-                ps3_core.read_be_f32(ch8_be, b + 8u64) * 0.75f32,
-                ps3_core.read_be_f32(ch8_be, b + 12u64) * 0.75f32,
-                ps3_core.read_be_f32(ch8_be, b + 16u64) * 0.75f32,
-                ps3_core.read_be_f32(ch8_be, b + 20u64) * 0.75f32,
-                ps3_core.read_be_f32(ch8_be, b + 24u64) * 0.75f32,
-                ps3_core.read_be_f32(ch8_be, b + 28u64) * 0.75f32,
+                read_be_f32_local(ch8_be, b) * 0.75f32,
+                read_be_f32_local(ch8_be, b + 4u64) * 0.75f32,
+                read_be_f32_local(ch8_be, b + 8u64) * 0.75f32,
+                read_be_f32_local(ch8_be, b + 12u64) * 0.75f32,
+                read_be_f32_local(ch8_be, b + 16u64) * 0.75f32,
+                read_be_f32_local(ch8_be, b + 20u64) * 0.75f32,
+                read_be_f32_local(ch8_be, b + 24u64) * 0.75f32,
+                read_be_f32_local(ch8_be, b + 28u64) * 0.75f32,
                 .LegacyCellAudio,
             )
             let dl = st_out[s * 2u64] - el

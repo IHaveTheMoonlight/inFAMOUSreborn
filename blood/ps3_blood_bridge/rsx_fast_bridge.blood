@@ -318,7 +318,25 @@ pub fn blood_rsx_diff_tex_units_fast_impl(
     ps3_rsx_core.native_rsx_diff_tex_units_16(prev_words, cur_words)
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsx_br_blend_factor_code(factor: u32) -> u32 {
+    let lo = factor & 0xFu32
+    let is_const = (factor >> 15u32) & 1u32
+    let is_func = (factor >> 8u32) & 1u32
+    lo + is_const + (is_func * 6u32)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsx_br_blend_eq_code(eq: u32) -> u32 {
+    (eq & 0xFu32) | (((eq >> 12u32) & 1u32) << 4u32)
+}
+
 @c_fn("blood_rsx_pack_blend_state_key_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_rsx_pack_blend_state_key_fast_impl(
     blend_en: u32,
     sfactor_rgb: u32,
@@ -329,16 +347,17 @@ pub fn blood_rsx_pack_blend_state_key_fast_impl(
     eq_a: u32,
     color_mask: u32,
 ) -> u64 {
-    ps3_rsx_core.native_rsx_pack_blend_state_key(
-        blend_en,
-        sfactor_rgb,
-        dfactor_rgb,
-        sfactor_a,
-        dfactor_a,
-        eq_rgb,
-        eq_a,
-        color_mask,
-    )
+    let en = (blend_en | (0u32 - blend_en)) >> 31u32
+    let blend_bits =
+        (en.to_u64() << 32u64)
+        | (rsx_br_blend_factor_code(sfactor_rgb).to_u64() << 33u64)
+        | (rsx_br_blend_factor_code(dfactor_rgb).to_u64() << 38u64)
+        | (rsx_br_blend_factor_code(sfactor_a).to_u64() << 43u64)
+        | (rsx_br_blend_factor_code(dfactor_a).to_u64() << 48u64)
+        | (rsx_br_blend_eq_code(eq_rgb).to_u64() << 53u64)
+        | (rsx_br_blend_eq_code(eq_a).to_u64() << 58u64)
+    let gate = 0u64 - en.to_u64()
+    color_mask.to_u64() | (blend_bits & gate)
 }
 
 @export("blood_rsx_fast_kernel_addr")

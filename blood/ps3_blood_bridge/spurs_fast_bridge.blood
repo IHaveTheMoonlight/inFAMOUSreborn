@@ -279,7 +279,9 @@ pub fn spurs_br_pm_select_event(
     pending_mask: u32,
     enabled_mask: u32,
 ) -> i32 {
-    ps3_hle_spurs.native_spurs_pm_select_event(pending_mask, enabled_mask)
+    let active = pending_mask & enabled_mask
+    if active == 0u32 { return -2i32 }
+    std.u32.trailing_zeros(active).to_i32()
 }
 
 // ----------------------------------------------------------------------------

@@ -93,8 +93,13 @@ pub fn blood_vmcore_vm_strlen_simd_fast_impl(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_vmcore_vm_classify_region_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_vmcore_vm_classify_region_fast_impl(ea: u32) -> u32 {
-    ps3_vm.native_vm_classify_region(ea)
+    let hi = ea >> 28u32
+    if hi <= 1u32 { return if ea >= 0x00010000u32 { 1u32 } else { 0u32 } }
+    if hi <= 3u32 { return hi }
+    if hi >= 0xCu32 && hi <= 0xEu32 { return hi - 8u32 }
+    0u32
 }
 
 @c_fn("blood_vmcore_vm_bitmap_alloc_pages_fast", signal_safe: true)

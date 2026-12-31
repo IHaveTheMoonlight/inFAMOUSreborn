@@ -97,13 +97,20 @@ pub fn dbit_br_r32f_box_downsample_2x2_fast(
 }
 
 @c_fn("blood_dbit_ppu_rlwinm_u32_fast", signal_safe: true)
+@overflow(wrap)
 pub fn dbit_br_ppu_rlwinm_u32_fast(
     val: u32,
     sh: u32,
     mb: u32,
     me: u32,
 ) -> u32 {
-    ps3_ppu.native_ppu_rlwinm_u32(val, sh, mb, me)
+    // Inlined from ps3_ppu.native_ppu_rlwinm_u32 to keep fast entry leaf.
+    let b = mb & 31u32
+    let e = me & 31u32
+    let lo = 0xFFFFFFFFu32 >> b
+    let hi = 0xFFFFFFFFu32 << (31u32 - e)
+    let mask = if b <= e { lo & hi } else { lo | hi }
+    std.u32.rotate_left(val, sh & 31u32) & mask
 }
 
 @c_fn("blood_dbit_ppu_rlwinm_batch_fast", signal_safe: true)
@@ -119,13 +126,19 @@ pub fn dbit_br_ppu_rlwinm_batch_fast(
 }
 
 @c_fn("blood_dbit_ppu_rldicl_u64_fast", signal_safe: true)
+@overflow(wrap)
 pub fn dbit_br_ppu_rldicl_u64_fast(val: u64, sh: u32, mb: u32) -> u64 {
-    ps3_ppu.native_ppu_rldicl_u64(val, sh, mb)
+    let rot = std.u64.rotate_left(val, (sh & 63u32).to_u64())
+    let mask = 0xFFFFFFFFFFFFFFFFu64 >> (mb & 63u32).to_u64()
+    rot & mask
 }
 
 @c_fn("blood_dbit_ppu_rldicr_u64_fast", signal_safe: true)
+@overflow(wrap)
 pub fn dbit_br_ppu_rldicr_u64_fast(val: u64, sh: u32, me: u32) -> u64 {
-    ps3_ppu.native_ppu_rldicr_u64(val, sh, me)
+    let rot = std.u64.rotate_left(val, (sh & 63u32).to_u64())
+    let mask = 0xFFFFFFFFFFFFFFFFu64 << (63u32 - (me & 63u32)).to_u64()
+    rot & mask
 }
 
 @c_fn("blood_dbit_ppu_cntlzd_popcntd_batch_fast", signal_safe: true)

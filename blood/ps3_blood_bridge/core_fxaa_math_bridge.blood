@@ -57,18 +57,48 @@ extern service CoreFxaaMathFastKernels {
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_mfx_q16_mul_sat_fast", signal_safe: true)
+@overflow(wrap)
 pub fn mfx_br_q16_mul_sat_fast(a: i32, b: i32) -> i32 {
-    ps3_core.native_core_q16_mul_sat(a, b)
+    let shifted: i64 = (a.to_i64() * b.to_i64()) >> 16i64
+    if shifted > 2147483647i64 { return std.i32.MAX }
+    if shifted < -2147483648i64 { return std.i32.MIN }
+    shifted.to_i32()
 }
 
 @c_fn("blood_mfx_q16_div_sat_fast", signal_safe: true)
+@overflow(wrap)
 pub fn mfx_br_q16_div_sat_fast(a: i32, b: i32) -> i32 {
-    ps3_core.native_core_q16_div_sat(a, b)
+    if b == 0i32 {
+        if a >= 0i32 { return std.i32.MAX }
+        return std.i32.MIN
+    }
+    let quotient: i64 = (a.to_i64() << 16i64) / b.to_i64()
+    if quotient > 2147483647i64 { return std.i32.MAX }
+    if quotient < -2147483648i64 { return std.i32.MIN }
+    quotient.to_i32()
 }
 
 @c_fn("blood_mfx_q16_sqrt_fast", signal_safe: true)
+@overflow(wrap)
 pub fn mfx_br_q16_sqrt_fast(x: i32) -> i32 {
-    ps3_core.native_core_q16_sqrt(x)
+    if x <= 0i32 { return 0i32 }
+    let n: u64 = x.to_u64() << 16u64
+    if n == 0u64 { return 0i32 }
+    let bit_init: u64 = 1u64 << 62u64
+    let bit: u64 = bit_init
+    while bit > n { bit >>= 2u64 }
+    let res: u64 = 0u64
+    let rem: u64 = n
+    while bit != 0u64 {
+        if rem >= res + bit {
+            rem -= res + bit
+            res = (res >> 1u64) + bit
+        } else {
+            res >>= 1u64
+        }
+        bit >>= 2u64
+    }
+    res.to_i32()
 }
 
 @c_fn("blood_mfx_fast_sincos_batch_fast", signal_safe: true)
@@ -152,7 +182,17 @@ pub fn mfx_br_fxaa_blend_2d_rgba8_fast(
 // ps3_cpu_state: branchless CR field updates and big-endian SPU GPR packing
 // ----------------------------------------------------------------------------
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mfx_br_cr_merge_local(cr: u32, field: u32, field_bits: u32) -> u32 {
+    let shift = 28u32 - ((field & 7u32) * 4u32)
+    let clear = (0xFu32 << shift) ^ 0xFFFFFFFFu32
+    (cr & clear) | ((field_bits & 0xFu32) << shift)
+}
+
 @c_fn("blood_mfx_cr_set_field_s32_fast", signal_safe: true)
+@overflow(wrap)
 pub fn mfx_br_cr_set_field_s32_fast(
     cr: u32,
     field: u32,
@@ -160,10 +200,18 @@ pub fn mfx_br_cr_set_field_s32_fast(
     b: i32,
     so: u32,
 ) -> u32 {
-    ps3_cpu_state.native_cpu_cr_set_field_s32(cr, field, a, b, so)
+    let ua = a.to_u32() ^ 0x80000000u32
+    let ub = b.to_u32() ^ 0x80000000u32
+    let lt: u32 = if ua < ub { 1u32 } else { 0u32 }
+    let gt: u32 = if ua > ub { 1u32 } else { 0u32 }
+    let eq = 1u32 - lt - gt
+    let so_bit: u32 = if so != 0u32 { 1u32 } else { 0u32 }
+    let bits = (lt << 3u32) | (gt << 2u32) | (eq << 1u32) | so_bit
+    mfx_br_cr_merge_local(cr, field, bits)
 }
 
 @c_fn("blood_mfx_cr_set_field_u32_fast", signal_safe: true)
+@overflow(wrap)
 pub fn mfx_br_cr_set_field_u32_fast(
     cr: u32,
     field: u32,
@@ -171,7 +219,12 @@ pub fn mfx_br_cr_set_field_u32_fast(
     b: u32,
     so: u32,
 ) -> u32 {
-    ps3_cpu_state.native_cpu_cr_set_field_u32(cr, field, a, b, so)
+    let lt: u32 = if a < b { 1u32 } else { 0u32 }
+    let gt: u32 = if a > b { 1u32 } else { 0u32 }
+    let eq = 1u32 - lt - gt
+    let so_bit: u32 = if so != 0u32 { 1u32 } else { 0u32 }
+    let bits = (lt << 3u32) | (gt << 2u32) | (eq << 1u32) | so_bit
+    mfx_br_cr_merge_local(cr, field, bits)
 }
 
 @c_fn("blood_mfx_pack_spu_gprs_be_fast", signal_safe: true)

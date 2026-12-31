@@ -62,8 +62,15 @@ pub fn blood_spu_e5bb8_loop_fast_impl(mut ls: [u8], mut gpr: [u32]) -> i32 {
 }
 
 @c_fn("blood_spu_e5bb8_9390_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_spu_e5bb8_9390_fast_impl(mut ls: [u8], mut gpr: [u32]) {
-    infamous_recompiled.spu_nk_e5BB8_9390(mut ls, mut gpr)
+    if gpr.len() < 512u64 { return }
+    let h = gpr[12u64] & 0xFFFFu32
+    let sign = (h & 0x8000u32) << 16u32
+    let exp = (h >> 10u32) & 0x1Fu32
+    let mant = (h & 0x03FFu32) << 13u32
+    let exp_bits = if exp != 0u32 { (exp + 112u32) << 23u32 } else { 0u32 }
+    gpr[12u64] = sign | exp_bits | mant
 }
 
 @c_fn("blood_spu_e5bb8_9888_fast", signal_safe: true)

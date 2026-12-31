@@ -46,12 +46,16 @@ extern service RsxPbrMblurFastKernels {
 }
 
 @c_fn("blood_pbr_hammersley_2d_fast", signal_safe: true)
+@overflow(wrap)
 pub fn pbr_br_hammersley_2d_fast(
     i: u32,
     n: u32,
     mut out_uv2: [f32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_pbr_hammersley_2d(i, n, mut out_uv2)
+    if n < 1u32 || i >= n || out_uv2.len() < 2u64 { return -1i32 }
+    out_uv2[0] = i.to_f32() / n.to_f32()
+    out_uv2[1] = std.u32.reverse_bits(i).to_f32() * 2.3283064365386963e-10f32
+    1i32
 }
 
 @c_fn("blood_pbr_integrate_brdf_point_fast", signal_safe: true)

@@ -80,8 +80,13 @@ pub fn vdec_br_h264_read_ue_fast(
 }
 
 @c_fn("blood_vdec_h264_ue_to_se_fast", signal_safe: true)
+@overflow(wrap)
 pub fn vdec_br_h264_ue_to_se_fast(ue: u32) -> i32 {
-    ps3_hle_codec.native_codec_h264_ue_to_se(ue)
+    if (ue & 1u32) != 0u32 {
+        ((ue + 1u32) >> 1u32).to_i32()
+    } else {
+        -((ue >> 1u32).to_i32())
+    }
 }
 
 @c_fn("blood_vdec_codec_crc16_ccitt_fast", signal_safe: true)

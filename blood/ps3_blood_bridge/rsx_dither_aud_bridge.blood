@@ -57,14 +57,41 @@ extern service DitherAudFastKernels {
 // ps3_rsx_backend: Bayer/IGN dither and Reinhard tonemap
 // ----------------------------------------------------------------------------
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn daud_br_bayer2(by: u32, bx: u32) -> u32 {
+    if by == 0u32 { return if bx == 0u32 { 0u32 } else { 2u32 } }
+    if bx == 0u32 { 3u32 } else { 1u32 }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn daud_br_fract(v: f32) -> f32 {
+    let f = v - std.f32.floor(v)
+    if !(f >= 0.0f32) { return 0.0f32 }
+    if f >= 1.0f32 { return 0.0f32 }
+    f
+}
+
 @c_fn("blood_daud_bayer4x4_threshold_fast", signal_safe: true)
+@overflow(wrap)
 pub fn daud_br_bayer4x4_threshold_fast(x: u32, y: u32) -> f32 {
-    ps3_rsx_backend.native_rsx_bayer4x4_threshold(x, y)
+    let xb = x & 3u32
+    let yb = y & 3u32
+    let sub = daud_br_bayer2(yb & 1u32, xb & 1u32)
+    let block = daud_br_bayer2((yb >> 1u32) & 1u32, (xb >> 1u32) & 1u32)
+    let m = 4u32 * sub + block
+    (m.to_f32() + 0.5f32) / 16.0f32
 }
 
 @c_fn("blood_daud_ign_noise_2d_fast", signal_safe: true)
+@overflow(wrap)
 pub fn daud_br_ign_noise_2d_fast(x: u32, y: u32, frame_idx: u32) -> f32 {
-    ps3_rsx_backend.native_rsx_ign_noise_2d(x, y, frame_idx)
+    let frame_f = frame_idx.to_f32()
+    let fx = x.to_f32() + 0.7548776662466927f32 * frame_f
+    let fy = y.to_f32() + 0.5698402909980532f32 * frame_f
+    let inner = daud_br_fract(0.06711056f32 * fx + 0.00583715f32 * fy)
+    daud_br_fract(52.9829189f32 * inner)
 }
 
 @c_fn("blood_daud_reinhard_luma_tonemap_batch_fast", signal_safe: true)

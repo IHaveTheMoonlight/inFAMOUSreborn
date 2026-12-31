@@ -190,13 +190,20 @@ pub fn rmem_br_cbv_slot_dedup_lru8_fast(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_rsxmem_addr_to_ea_fast", signal_safe: true)
+@overflow(wrap)
 pub fn rmem_br_addr_to_ea_fast(
     location: u32,
     offset: u32,
     vram_base: u32,
     ea_table: [u16],
 ) -> u32 {
-    ps3_rsx_core.native_rsx_addr_to_ea(location, offset, vram_base, ea_table)
+    if location == 0u32 { return vram_base + offset }
+    if location != 1u32 { return 0xFFFFFFFFu32 }
+    let page = (offset >> 20u32).to_u64()
+    if page >= ea_table.len() { return 0xFFFFFFFFu32 }
+    let ea_page = ea_table[page]
+    if ea_page == 0xFFFFu16 { return 0xFFFFFFFFu32 }
+    (ea_page.to_u32() << 20u32) | (offset & 0x000FFFFFu32)
 }
 
 // ----------------------------------------------------------------------------

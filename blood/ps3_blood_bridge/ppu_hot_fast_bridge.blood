@@ -73,8 +73,9 @@ pub fn blood_ppu_hot_0041dc00_poll_fast_impl(
 }
 
 @c_fn("blood_ppu_hot_0025e418_tag_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_ppu_hot_0025e418_tag_fast_impl(sum: u32) -> u32 {
-    infamous_recompiled.native_ppu_0025E418_header_tag(sum)
+    if sum.to_i32() > 0x2F { 0x30000000u32 } else { (sum & 0xFFu32) << 24u32 }
 }
 
 @c_fn("blood_ppu_hot_0025e418_emit_item_fast", signal_safe: true)
@@ -117,11 +118,20 @@ pub fn blood_ppu_hot_00207d10_insert_fast_impl(
 }
 
 @c_fn("blood_ppu_hot_00354780_active_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_ppu_hot_00354780_active_fast_impl(
     vm: [u8],
     self_ea: u32,
 ) -> u32 {
-    infamous_recompiled.native_ppu_00354780_active_ptr(vm, self_ea)
+    let obj_slot = self_ea.wrapping_add(0x1Cu32)
+    if obj_slot.to_u64() + 4u64 > vm.len() { return 0u32 }
+    let obj_ea = std.bytes.load_u32_be(vm, obj_slot.to_u64())
+    if obj_ea == 0u32 { return 0u32 }
+    let state_slot = obj_ea.wrapping_add(0xA8u32)
+    if state_slot.to_u64() + 4u64 > vm.len() { return 0u32 }
+    let state = std.bytes.load_u32_be(vm, state_slot.to_u64())
+    if state == 0xFFFFFFFFu32 { return 0u32 }
+    obj_ea.wrapping_add(0xA0u32)
 }
 
 @c_fn("blood_ppu_hot_004841f0_hash_fast", signal_safe: true)
@@ -131,24 +141,33 @@ pub fn blood_ppu_hot_004841f0_hash_fast_impl(
     k2: u32,
     k3: u32,
 ) -> u32 {
-    infamous_recompiled.native_ppu_004841f0_hash(k0, k1, k2, k3)
+    (k0 ^ k1) ^ (k2 ^ k3)
 }
 
 @c_fn("blood_ppu_hot_004841f0_bucket_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_ppu_hot_004841f0_bucket_fast_impl(
     hash: u32,
     bucket_count: u32,
 ) -> u32 {
-    infamous_recompiled.native_ppu_004841f0_bucket_byte_offset(hash, bucket_count)
+    let q: u32 = if bucket_count == 0u32 { 0u32 } else { hash / bucket_count }
+    let prod: u64 = (q.to_i32().to_i64() * bucket_count.to_i32().to_i64()).to_u64()
+    let rem: u64 = hash.to_u64().wrapping_sub(prod)
+    (rem.to_u32() << 2u32) & 0xFFFFFFFCu32
 }
 
 @c_fn("blood_ppu_hot_00387640_remap_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_ppu_hot_00387640_remap_fast_impl(
     lo: u32,
     hi: u32,
     raw: u32,
 ) -> u32 {
-    infamous_recompiled.native_ppu_00387640_remap(lo, hi, raw)
+    let span = hi.wrapping_sub(lo).wrapping_add(1u32)
+    let q: u32 = if span == 0u32 { 0u32 } else { raw / span }
+    let prod: u64 = (q.to_i32().to_i64() * span.to_i32().to_i64()).to_u64()
+    let r3c: u64 = raw.to_u64().wrapping_sub(prod).wrapping_add(lo.to_u64())
+    r3c.to_u32()
 }
 
 @c_fn("blood_ppu_hot_0037f258_gram_fast", signal_safe: true)

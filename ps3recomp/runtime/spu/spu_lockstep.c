@@ -75,6 +75,11 @@ typedef struct {
 
 static yz_ls_slot          s_ring[YZ_LOCKSTEP_MAX_SPUS];
 static int                 s_ring_count = 0;
+/* Pass 9: ring masks mirror slot active/runnable flags so token handoff and
+ * starvation checks are O(1) bit scans (ctz) instead of 32-slot walks.
+ * s_runnable_mask only ever contains active slots. All access holds s_ls_lock. */
+static uint32_t            s_active_mask = 0;
+static uint32_t            s_runnable_mask = 0;
 static spu_context*        s_holder = 0;
 static uint64_t            s_holder_acquired_ns = 0;
 static uint64_t            s_quantum = YZ_LOCKSTEP_DEFAULT_QUANTUM;
@@ -156,24 +161,33 @@ static int ls_find_slot(spu_context* ctx)
     return -1;
 }
 
+static inline __attribute__((always_inline)) int ls_ctz32(uint32_t v)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long bit = 0;
+    _BitScanForward(&bit, (unsigned long)v);
+    return (int)bit;
+#else
+    return __builtin_ctz(v);
+#endif
+}
+
 static spu_context* ls_next_runnable_after(int after)
 {
-    const int count = s_ring_count;
-    if (count <= 0 || after < 0) return 0;
-    int i = after;
-    for (int step = 1; step < count; step++) {
-        if (++i >= count) i = 0;   /* clockwise ring walk without integer divide */
-        if (s_ring[i].active && s_ring[i].runnable) return s_ring[i].ctx;
-    }
-    return 0;
+    if (after < 0 || after >= s_ring_count || after >= YZ_LOCKSTEP_MAX_SPUS) return 0;
+    const uint32_t m = s_runnable_mask & ~(1u << after);
+    if (!m) return 0;
+    const uint32_t higher = (after < YZ_LOCKSTEP_MAX_SPUS - 1)
+                          ? (m & (~0u << (after + 1))) : 0u;
+    const int i = ls_ctz32(higher ? higher : m);
+    return s_ring[i].ctx;
 }
 
 static int ls_any_other_active(int after)
 {
-    const int count = s_ring_count;
-    for (int i = 0; i < count; i++)
-        if (i != after && s_ring[i].active) return 1;
-    return 0;
+    const uint32_t m = (after >= 0 && after < YZ_LOCKSTEP_MAX_SPUS)
+                     ? ~(1u << after) : ~0u;
+    return (s_active_mask & m) != 0u;
 }
 
 static void ls_acquire_locked(spu_context* ctx)
@@ -197,7 +211,12 @@ static int ls_release_locked(spu_context* ctx, int keep_runnable)
             ls_warn_starvation(ctx);
     }
 
-    if (idx >= 0) s_ring[idx].runnable = keep_runnable;
+    if (idx >= 0) {
+        s_ring[idx].runnable = keep_runnable;
+        const uint32_t bit = 1u << idx;
+        if (keep_runnable) s_runnable_mask |= bit;
+        else               s_runnable_mask &= ~bit;
+    }
     ctx->lockstep_release_tb = now;
 
     if (s_holder != ctx) return 0;
@@ -232,6 +251,8 @@ void yz_lockstep_register(spu_context* ctx)
         idx = s_ring_count++;
     }
     s_ring[idx].ctx = ctx; s_ring[idx].active = 1; s_ring[idx].runnable = 1;
+    s_active_mask |= 1u << idx;
+    s_runnable_mask |= 1u << idx;
 
     if (s_holder == 0) {
         ls_acquire_locked(ctx);
@@ -248,13 +269,15 @@ void yz_lockstep_unregister(spu_context* ctx)
     LS_LOCK();
     int idx = ls_find_slot(ctx);
     if (idx >= 0) {
-        if (s_holder == ctx) {
+        const uint32_t bit = 1u << idx;
+        const int was_holder = (s_holder == ctx);
+        s_ring[idx].active = 0;
+        s_active_mask &= ~bit;
+        s_runnable_mask &= ~bit;
+        if (was_holder) {
             spu_context* next = ls_next_runnable_after(idx);
-            s_ring[idx].active = 0;
             s_holder = next;
             if (next) { s_holder_acquired_ns = ls_now_ns(); LS_BROADCAST(); }
-        } else {
-            s_ring[idx].active = 0;
         }
     }
     LS_UNLOCK();
@@ -317,7 +340,8 @@ void yz_lockstep_block_begin(spu_context* ctx)
 static __attribute__((noinline, cold)) void yz_lockstep_block_end_slow(spu_context* ctx)
 {
     LS_LOCK();
-    int idx = ls_find_slot(ctx); if (idx >= 0) s_ring[idx].runnable = 1;
+    int idx = ls_find_slot(ctx);
+    if (idx >= 0) { s_ring[idx].runnable = 1; s_runnable_mask |= 1u << idx; }
     if (s_holder != 0 && s_holder != ctx) {
         while (s_holder != ctx) LS_WAIT();
     }

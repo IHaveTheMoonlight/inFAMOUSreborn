@@ -539,23 +539,24 @@ void (*spu_take_interrupt(spu_context* ctx,
 #else
     uint32_t w = SPU_BSWAP32(raw);
 #endif
-    uint32_t op9 = w >> 23;          /* top 9 opcode bits */
-    uint32_t target;
-    if (op9 == 0x060) {              /* bra i16 (absolute) */
-        target = ((w >> 7) & 0xFFFF) << 2;
-    } else if (op9 == 0x064) {       /* br i16 (relative to LS 0) */
-        target = (((w >> 7) & 0xFFFF) << 2) & SPU_LS_MASK;
-    } else {
+    /* Pass 9: bra i16 (opcode 0x060) and br i16 (0x064) decode to the same
+     * 18-bit target (it already fits SPU_LS_MASK, so the br mask is a no-op).
+     * One masked opcode test replaces both opcode branches on every target
+     * architecture. */
+    if (__builtin_expect((w & 0xFD800000u) != 0x30000000u, 0)) {
         if (__builtin_expect(spu_irq_not_taken_log_gate(), 0))
             spu_irq_log_not_taken(ctx, w);
         return tf;
     }
+    const uint32_t target = ((w >> 7) & 0xFFFFu) << 2;
     ctx->srr0 = ctx->pc;             /* resume point for iret */
     ctx->int_enable = 0;
     spu_irq_regs_save(ctx);          /* hardware contract: handler preserves regs */
-    if (__builtin_expect(spu_irqtrace_on() && s_irq_log_take_n < 200, 0))
+    /* Check the saturated diagnostic counter first so a capped trace skips
+     * the cached env gate load entirely. */
+    if (__builtin_expect(s_irq_log_take_n < 200 && spu_irqtrace_on(), 0))
         spu_irq_log_take(ctx);
-    ctx->pc = target & SPU_LS_MASK;
+    ctx->pc = target;
     if (__builtin_expect(s_irq_take_diag_n < 200, 0)) spu_irq_take_diag(ctx);
     return spu_indirect_branch;
 }

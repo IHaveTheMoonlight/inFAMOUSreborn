@@ -402,6 +402,27 @@ typedef struct {
 static NullSoftState s_soft;
 static int s_dump_written;
 
+/* Explicit 4-wide unroll: clear() fills the whole target at the start of a
+ * frame, and these loops otherwise rely on the compiler recognising the
+ * store pattern under every target tuning. */
+static void nullsw_fill_u32(u32* p, size_t n, u32 v)
+{
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        p[i + 0] = v; p[i + 1] = v; p[i + 2] = v; p[i + 3] = v;
+    }
+    for (; i < n; i++) p[i] = v;
+}
+
+static void nullsw_fill_f32(float* p, size_t n, float v)
+{
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        p[i + 0] = v; p[i + 1] = v; p[i + 2] = v; p[i + 3] = v;
+    }
+    for (; i < n; i++) p[i] = v;
+}
+
 static void nullsw_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
 {
     (void)ud; (void)stencil;                      /* no stencil buffer here */
@@ -416,7 +437,7 @@ static void nullsw_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil
         if (depth == 0.0f) {
             memset(dp, 0, n * sizeof(float));
         } else {
-            for (size_t i = 0; i < n; i++) dp[i] = depth;
+            nullsw_fill_f32(dp, n, depth);
         }
     }
     if (!s_soft.fb || !(flags & 0xF0u)) return;   /* colour bits only */
@@ -425,7 +446,7 @@ static void nullsw_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil
     if (rgb == 0u) {
         memset(fb, 0, n * sizeof(u32));
     } else {
-        for (size_t i = 0; i < n; i++) fb[i] = rgb;
+        nullsw_fill_u32(fb, n, rgb);
     }
 }
 
@@ -599,7 +620,8 @@ static inline u32 sample_tex_pot(const u8* tex, u32 tw, u32 th, u32 tp, float u,
 /* Bounding-box scan with incremental edge functions; fills when a pixel centre
  * is on the same side of all three edges, so winding does not matter. */
 static void fill_triangle(const float a[4], const float b[4], const float c[4],
-                          u32 rgb, const float uv[3][4], int textured)
+                          u32 rgb, const float* uv0, const float* uv1,
+                          const float* uv2, int textured)
 {
     float ax, ay, az, bx, by, bz, cx, cy, cz;
     ndc_to_px(a, &ax, &ay, &az);
@@ -714,8 +736,8 @@ static void fill_triangle(const float a[4], const float b[4], const float c[4],
     const u32 tw = s_soft.tex_w, th = s_soft.tex_h, tp = s_soft.tex_pitch;
     const int pot_w = (tw & (tw - 1u)) == 0u;
     const int pot_h = (th & (th - 1u)) == 0u;
-    const float u0 = uv[0][0], u1 = uv[1][0], u2 = uv[2][0];
-    const float v0 = uv[0][1], v1 = uv[1][1], v2 = uv[2][1];
+    const float u0 = uv0[0], u1 = uv1[0], u2 = uv2[0];
+    const float v0 = uv0[1], v1 = uv1[1], v2 = uv2[1];
 
     const float u0s = u0 * inv, u1s = u1 * inv, u2s = u2 * inv;
     const float v0s = v0 * inv, v1s = v1 * inv, v2s = v2 * inv;
@@ -793,6 +815,17 @@ static void draw_prim(u32 prim, u32 first, u32 count)
      * immediate-mode movie quad uses attribute 1). Cached at init. */
     const int uva = s_soft.uva_attr;
 
+    /* A fetched vertex: position and (when textured) texcoords. Reused
+     * across the triangles of a strip/fan/quad so a shared vertex is fetched
+     * from guest memory once instead of once per triangle. */
+    typedef struct { float p[4]; float uv[4]; } NullSwVtx;
+    #define FETCH_V(v, vi) do {                                          \
+        rsx_fetch_attrib(st, 0, (vi), (v).p);                            \
+        if (textured) rsx_fetch_attrib(st, uva, (vi), (v).uv);           \
+    } while (0)
+    #define EMIT_V(v0, v1, v2, col)                                       \
+        fill_triangle((v0).p, (v1).p, (v2).p, colour_of(col),             \
+                      (v0).uv, (v1).uv, (v2).uv, textured)
     #define TRI(i0, i1, i2) do {                                        \
         float p0[4], p1[4], p2[4], col[4], uv[3][4];                    \
         rsx_fetch_attrib(st, 0, (i0), p0);                              \
@@ -804,7 +837,8 @@ static void draw_prim(u32 prim, u32 first, u32 count)
             rsx_fetch_attrib(st, uva, (i1), uv[1]);                     \
             rsx_fetch_attrib(st, uva, (i2), uv[2]);                     \
         }                                                               \
-        fill_triangle(p0, p1, p2, colour_of(col), uv, textured);        \
+        fill_triangle(p0, p1, p2, colour_of(col), uv[0], uv[1], uv[2],  \
+                      textured);                                        \
     } while (0)
 
     switch (prim) {
@@ -812,30 +846,71 @@ static void draw_prim(u32 prim, u32 first, u32 count)
         for (u32 i = 0; i + 2 < count; i += 3)
             TRI(first + i, first + i + 1, first + i + 2);
         break;
-    case RSX_PRIMITIVE_TRIANGLE_STRIP:
-        for (u32 i = 0; i + 2 < count; i++)
-            TRI(first + i, first + i + 1 + (i & 1), first + i + 2 - (i & 1));
+    case RSX_PRIMITIVE_TRIANGLE_STRIP: {
+        NullSwVtx v[3];
+        FETCH_V(v[0], first);
+        FETCH_V(v[1], first + 1);
+        int ia = 0, ib = 1, ic = 2;
+        for (u32 i = 0; i + 2 < count; i++) {
+            FETCH_V(v[ic], first + i + 2);
+            float col[4];
+            rsx_fetch_attrib(st, 3, first + i, col);
+            if (i & 1u) EMIT_V(v[ia], v[ic], v[ib], col);
+            else        EMIT_V(v[ia], v[ib], v[ic], col);
+            const int t = ia; ia = ib; ib = ic; ic = t;
+        }
         break;
+    }
     case RSX_PRIMITIVE_TRIANGLE_FAN:
-    case RSX_PRIMITIVE_POLYGON:
-        for (u32 i = 1; i + 1 < count; i++)
-            TRI(first, first + i, first + i + 1);
+    case RSX_PRIMITIVE_POLYGON: {
+        NullSwVtx v0, va, vb;
+        FETCH_V(v0, first);
+        FETCH_V(va, first + 1);
+        float col[4];
+        rsx_fetch_attrib(st, 3, first, col);
+        NullSwVtx* prev = &va;
+        NullSwVtx* next = &vb;
+        for (u32 i = 1; i + 1 < count; i++) {
+            FETCH_V(*next, first + i + 1);
+            EMIT_V(v0, *prev, *next, col);
+            NullSwVtx* t = prev; prev = next; next = t;
+        }
         break;
+    }
     case RSX_PRIMITIVE_QUADS:
         for (u32 i = 0; i + 3 < count; i += 4) {
-            TRI(first + i, first + i + 1, first + i + 2);
-            TRI(first + i, first + i + 2, first + i + 3);
+            NullSwVtx v0, v1, v2, v3;
+            FETCH_V(v0, first + i);
+            FETCH_V(v1, first + i + 1);
+            FETCH_V(v2, first + i + 2);
+            FETCH_V(v3, first + i + 3);
+            float col[4];
+            rsx_fetch_attrib(st, 3, first + i, col);
+            EMIT_V(v0, v1, v2, col);
+            EMIT_V(v0, v2, v3, col);
         }
         break;
-    case RSX_PRIMITIVE_QUAD_STRIP:
+    case RSX_PRIMITIVE_QUAD_STRIP: {
+        NullSwVtx v[4];
+        FETCH_V(v[0], first);
+        FETCH_V(v[1], first + 1);
         for (u32 i = 0; i + 3 < count; i += 2) {
-            TRI(first + i,     first + i + 1, first + i + 3);
-            TRI(first + i,     first + i + 3, first + i + 2);
+            const u32 a = i & 3u, b = (i + 1u) & 3u;
+            const u32 c = (i + 2u) & 3u, d = (i + 3u) & 3u;
+            FETCH_V(v[c], first + i + 2);
+            FETCH_V(v[d], first + i + 3);
+            float col[4];
+            rsx_fetch_attrib(st, 3, first + i, col);
+            EMIT_V(v[a], v[b], v[d], col);
+            EMIT_V(v[a], v[d], v[c], col);
         }
         break;
+    }
     default:
         break;   /* points and lines contribute no coverage here */
     }
+    #undef EMIT_V
+    #undef FETCH_V
     #undef TRI
 }
 
@@ -930,7 +1005,7 @@ int rsx_null_backend_init(u32 width, u32 height, const char* title)
     float* const dp = (float*)malloc(n * sizeof(float));
     if (!dp) { free(s_soft.fb); s_soft.fb = NULL; return -1; }
     s_soft.depth = dp;
-    for (size_t i = 0; i < n; i++) dp[i] = 1.0f;
+    nullsw_fill_f32(dp, n, 1.0f);
     rsx_set_backend(&s_nullsw_backend);
     printf("[RSX null] headless software backend %ux%u (%s)\n",
            s_soft.width, s_soft.height, title ? title : "");

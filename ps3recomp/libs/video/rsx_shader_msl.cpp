@@ -143,10 +143,9 @@ struct SpvcContext {
 };
 
 /* SPIR-V -> MSL into `out`. Returns false with the reason in `log`. */
-bool spirv_to_msl(const std::vector<unsigned int>& spirv, char* out, u32 out_size,
-                  char* log, u32 log_size)
+bool spirv_to_msl(const std::vector<unsigned int>& spirv, SpvcContext& reuse,
+                  char* out, u32 out_size, char* log, u32 log_size)
 {
-    thread_local SpvcContext reuse;
     if (!reuse.ctx) {
         spvc_context fresh = nullptr;
         if (spvc_context_create(&fresh) != SPVC_SUCCESS || !fresh) {
@@ -207,6 +206,13 @@ done:
     return ok;
 }
 
+/* Both per-thread scratch objects live in one TLS record so a translation
+ * touches one thread-local symbol instead of two. */
+struct MslThreadState {
+    std::vector<unsigned int> spirv;
+    SpvcContext spvc;
+};
+
 } // namespace
 
 extern "C" int rsx_hlsl_to_msl_available(void) { return 1; }
@@ -226,13 +232,15 @@ extern "C" int rsx_hlsl_to_msl(const char* hlsl, int stage,
         return -1;
     }
     const EShLanguage lang = (stage == RSX_SHADER_STAGE_VERTEX) ? EShLangVertex : EShLangFragment;
-    /* Reuse the SPIR-V words across translations on this thread: the vector
-     * otherwise allocates and frees its backing store on every shader. */
-    thread_local std::vector<unsigned int> spirv;
+    /* Reuse the SPIR-V words and spirv-cross context across translations on
+     * this thread: the vector otherwise allocates and frees its backing store
+     * on every shader, and the context rebuilds its allocator. */
+    thread_local MslThreadState state;
+    std::vector<unsigned int>& spirv = state.spirv;
     spirv.clear();
     if (spirv.capacity() < 2048u) spirv.reserve(2048u);
     if (!hlsl_to_spirv(hlsl, lang, spirv, log, log_size)) return -1;
-    if (!spirv_to_msl(spirv, out, out_size, log, log_size)) return -1;
+    if (!spirv_to_msl(spirv, state.spvc, out, out_size, log, log_size)) return -1;
     return 0;
 }
 

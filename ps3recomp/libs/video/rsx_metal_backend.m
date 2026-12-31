@@ -215,6 +215,13 @@ static MTLVertexDescriptor* s_vertex_desc; /* shared all-attributes layout */
 #define MTL_CB_MAX       (256u << 20)
 static u8* s_cb;
 static u32 s_cb_used, s_cb_cap;
+/* Last VP/PS constant blocks staged this frame. Consecutive draws frequently
+ * repeat the same transform constants or fragment constants; memcmp lets them
+ * reuse the existing block instead of appending an identical copy. Offsets
+ * stay valid across realloc and are invalidated whenever s_cb_used resets. */
+static u32 s_cb_vp_last_off, s_cb_fp_last_off, s_cb_fp_last_len;
+static float s_cb_vp_last_zscale, s_cb_vp_last_zoff;
+static int s_cb_vp_last_valid, s_cb_fp_last_valid;
 
 /* ---- guest shader caches ----------------------------------------------------
  * Vertex programs are keyed on their microcode bytes, fragment programs on
@@ -303,8 +310,8 @@ static u32 s_tex_ht[MTL_HT_CAP(MTL_TEX_CACHE)];
 static u32 s_samp_ht[MTL_HT_CAP(MTL_SAMP_CACHE)];
 /* Last resolved texture/sampler, for the overwhelmingly common case of
  * consecutive draws using the same bindings: a hit skips both the register
- * hash and the open-addressed probe. The slot bounds check makes a cleared
- * cache safe without resetting these. */
+ * hash and the open-addressed probe. clear_caches() resets the MRU slots so a
+ * hit only has to check the last key and the slot bounds. */
 static u32 s_tex_last_ea, s_tex_last_w, s_tex_last_h, s_tex_last_format;
 static u32 s_tex_last_control1, s_tex_last_control3, s_tex_last_span;
 static int s_tex_last_slot = -1;
@@ -922,29 +929,60 @@ static int guest_programs_for(const rsx_state* st, MtlDraw* d)
     const u32 nslots = s_fp_consts.count ? s_fp_consts.count : 1u;
     const u32 fp_len = (nslots + 1u) * 16u;
 
-    u32 vp_off, fp_off;
-    if (!cb_alloc(MTL_VP_CB_BYTES, &vp_off)) return 0;
-    if (!cb_alloc(fp_len, &fp_off)) return 0;
-
     /* VPConst: the 512 transform constants, then the viewport epilogue
      * (see the D3D12 backend's vp_record_cb): x/y identity, and the z lane
      * remaps GL clip z to [0,1] when the guest programmed a z scale. Metal
      * clip space matches D3D's here, so the mapping transfers unchanged. */
-    u8* vp = s_cb + vp_off;
-    memcpy(vp, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
-    float* vpx = (float*)(vp + RSX_MAX_VERTEX_CONSTANTS * 16);
-    vpx[0] = vpx[1] = vpx[3] = 1.0f;
-    vpx[4] = vpx[5] = vpx[7] = 0.0f;
-    if (st->viewport_scale[2] != 0.0f) { vpx[2] = st->viewport_scale[2]; vpx[6] = st->viewport_offset[2]; }
-    else                                { vpx[2] = 1.0f;                  vpx[6] = 0.0f; }
+    const float vp_zscale = (st->viewport_scale[2] != 0.0f) ? st->viewport_scale[2] : 1.0f;
+    const float vp_zoff   = (st->viewport_scale[2] != 0.0f) ? st->viewport_offset[2] : 0.0f;
+    u32 vp_off;
+    if (s_cb_vp_last_valid &&
+        memcmp(&s_cb_vp_last_zscale, &vp_zscale, sizeof vp_zscale) == 0 &&
+        memcmp(&s_cb_vp_last_zoff, &vp_zoff, sizeof vp_zoff) == 0 &&
+        memcmp(s_cb + s_cb_vp_last_off, st->vertex_constants,
+               RSX_MAX_VERTEX_CONSTANTS * 16) == 0) {
+        vp_off = s_cb_vp_last_off;
+    } else {
+        if (!cb_alloc(MTL_VP_CB_BYTES, &vp_off)) return 0;
+        u8* vp = s_cb + vp_off;
+        memcpy(vp, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
+        float* vpx = (float*)(vp + RSX_MAX_VERTEX_CONSTANTS * 16);
+        vpx[0] = vpx[1] = vpx[3] = 1.0f;
+        vpx[4] = vpx[5] = vpx[7] = 0.0f;
+        vpx[2] = vp_zscale; vpx[6] = vp_zoff;
+        s_cb_vp_last_off = vp_off;
+        s_cb_vp_last_zscale = vp_zscale;
+        s_cb_vp_last_zoff = vp_zoff;
+        s_cb_vp_last_valid = 1;
+    }
 
-    u8* fp = s_cb + fp_off;
-    memset(fp, 0, fp_len);
-    if (s_fp_consts.count)
-        memcpy(fp, s_fp_consts.values, s_fp_consts.count * 16u);
-    float* alpha = (float*)(fp + nslots * 16u);
-    alpha[0] = rsx_fp_alpha_ref(st->alpha_ref, st->surface_format & 0x1Fu);
-    alpha[1] = alpha[2] = alpha[3] = 0.0f;
+    const float fp_alpha = rsx_fp_alpha_ref(st->alpha_ref, st->surface_format & 0x1Fu);
+    const float fp_alpha_want[4] = { fp_alpha, 0.0f, 0.0f, 0.0f };
+    u32 fp_off;
+    int fp_reuse = 0;
+    if (s_cb_fp_last_valid && s_cb_fp_last_len == fp_len) {
+        const u8* prev = s_cb + s_cb_fp_last_off;
+        if ((!s_fp_consts.count ||
+             memcmp(prev, s_fp_consts.values, s_fp_consts.count * 16u) == 0) &&
+            memcmp(prev + nslots * 16u, fp_alpha_want,
+                   sizeof fp_alpha_want) == 0)
+            fp_reuse = 1;
+    }
+    if (fp_reuse) {
+        fp_off = s_cb_fp_last_off;
+    } else {
+        if (!cb_alloc(fp_len, &fp_off)) return 0;
+        u8* fp = s_cb + fp_off;
+        memset(fp, 0, fp_len);
+        if (s_fp_consts.count)
+            memcpy(fp, s_fp_consts.values, s_fp_consts.count * 16u);
+        float* alpha = (float*)(fp + nslots * 16u);
+        alpha[0] = fp_alpha;
+        alpha[1] = alpha[2] = alpha[3] = 0.0f;
+        s_cb_fp_last_off = fp_off;
+        s_cb_fp_last_len = fp_len;
+        s_cb_fp_last_valid = 1;
+    }
 
     d->vs_idx = vs; d->fs_idx = fs;
     d->vp_cb_off = vp_off;
@@ -1155,14 +1193,9 @@ static int tex_slot_for(const rsx_texture_state* t)
     const int last_hit =
         s_tex_last_slot >= 0 && (u32)s_tex_last_slot < s_tex_count &&
         s_tex_last_ea == ea && s_tex_last_w == w && s_tex_last_h == h &&
-        s_tex_last_format == t->format && s_tex_last_control1 == t->control1 &&
-        s_tex_last_control3 == t->control3 &&
-        s_tex_cache[s_tex_last_slot].ea == ea &&
-        s_tex_cache[s_tex_last_slot].w == w &&
-        s_tex_cache[s_tex_last_slot].h == h &&
-        s_tex_cache[s_tex_last_slot].format == t->format &&
-        s_tex_cache[s_tex_last_slot].control1 == t->control1 &&
-        s_tex_cache[s_tex_last_slot].control3 == t->control3;
+        s_tex_last_format == t->format &&
+        s_tex_last_control1 == t->control1 &&
+        s_tex_last_control3 == t->control3;
     if (last_hit) {
         span = s_tex_last_span;
         found = s_tex_last_slot;
@@ -1434,13 +1467,24 @@ static int surface_get(u32 off, u32 w, u32 h, u32 fmt)
     const MTLPixelFormat pf = surface_format_to_metal(fmt);
 
     int slot = -1;
-    for (u32 i = 0; i < s_surf_count; i++)
-        if (s_surf[i].off == off) { slot = (int)i; break; }
+    if (s_surf_last_slot >= 0 && (u32)s_surf_last_slot < s_surf_count &&
+        s_surf[s_surf_last_slot].off == off) {
+        slot = s_surf_last_slot;
+    } else {
+        for (u32 i = 0; i < s_surf_count; i++)
+            if (s_surf[i].off == off) {
+                slot = (int)i;
+                s_surf_last_slot = slot;
+                break;
+            }
+    }
     if (slot >= 0) {
         MtlSurface* s = &s_surf[slot];
         if (s->tex && s->w == w && s->h == h &&
-            surface_format_to_metal(s->fmt) == pf)
+            (s->fmt == fmt || surface_format_to_metal(s->fmt) == pf)) {
+            s_surf_last_slot = slot;
             return slot;
+        }
     } else {
         if (s_surf_count >= MTL_MAX_SURFACES) return -1;
         slot = (int)s_surf_count++;
@@ -1460,6 +1504,7 @@ static int surface_get(u32 off, u32 w, u32 h, u32 fmt)
     s->off = off; s->w = w; s->h = h; s->fmt = fmt;
     s->gen++;               /* invalidates the views cut from the old texture */
     s->tex = tex;
+    s_surf_last_slot = slot;
     return tex ? slot : -1;
 }
 
@@ -1467,12 +1512,19 @@ static int surface_get(u32 off, u32 w, u32 h, u32 fmt)
  * zeta offset and size, since a title points several surfaces of one size at
  * the same zeta buffer. Only the attachment is set up here; the compare and
  * write state belong to the depth/stencil path. */
+static int s_zeta_last_slot = -1;
 static id<MTLTexture> zeta_get(u32 off, u32 w, u32 h)
 {
     if (!s_dev || !w || !h) return nil;
+    if (s_zeta_last_slot >= 0 && (u32)s_zeta_last_slot < s_zeta_count) {
+        const MtlZeta* z = &s_zeta[s_zeta_last_slot];
+        if (z->off == off && z->w == w && z->h == h) return z->tex;
+    }
     for (u32 i = 0; i < s_zeta_count; i++)
-        if (s_zeta[i].off == off && s_zeta[i].w == w && s_zeta[i].h == h)
+        if (s_zeta[i].off == off && s_zeta[i].w == w && s_zeta[i].h == h) {
+            s_zeta_last_slot = (int)i;
             return s_zeta[i].tex;
+        }
     if (s_zeta_count >= MTL_MAX_ZETA) return nil;
 
     MTLTextureDescriptor* td =
@@ -1485,6 +1537,7 @@ static id<MTLTexture> zeta_get(u32 off, u32 w, u32 h)
     const u32 slot = s_zeta_count++;
     s_zeta[slot].off = off; s_zeta[slot].w = w; s_zeta[slot].h = h;
     s_zeta[slot].tex = tex;
+    s_zeta_last_slot = (int)slot;
     return tex;
 }
 
@@ -2381,6 +2434,7 @@ static void clear_caches(void)
     memset(s_rtview_ht, 0, sizeof s_rtview_ht);
     s_vp_count = s_fp_count = s_pso_count = s_tex_count = s_samp_count = 0;
     s_ds_count = s_rtview_count = 0;
+    s_tex_last_slot = s_samp_last_slot = s_ds_last_slot = s_rtview_last_slot = -1;
     s_caches_full = 0;
 }
 
@@ -2391,6 +2445,7 @@ static void release_surfaces(void)
     for (u32 i = 0; i < s_surf_count; i++) s_surf[i].tex = nil;
     for (u32 i = 0; i < s_zeta_count; i++) s_zeta[i].tex = nil;
     s_surf_count = s_zeta_count = 0;
+    s_surf_last_slot = s_zeta_last_slot = -1;
 }
 
 
@@ -2461,6 +2516,7 @@ static int s_eng_samp_last_slot = -1;
 typedef struct { u32 surface, remap, format, view; } EngView;
 static EngView s_eng_view[ENG_MAX_VIEWS];
 static u32 s_eng_view_count;
+static int s_eng_view_last_slot = -1;
 
 typedef enum {
     ENG_REC_DRAW, ENG_REC_CLEAR_COLOR, ENG_REC_CLEAR_DS, ENG_REC_DEPTH_RESOLVE
@@ -2499,6 +2555,12 @@ static u32 s_eng_dropped;
 
 static u8* s_eng_stage;
 static u32 s_eng_stage_used, s_eng_stage_cap;
+/* Last staged VS/PS constant blocks; consecutive draws often pass identical
+ * transform/program constants, and reusing the staged copy saves an 8 KB
+ * memcpy per draw. Invalidated whenever the staging arena resets. */
+static u32 s_eng_vs_last_off, s_eng_vs_last_bytes;
+static u32 s_eng_ps_last_off, s_eng_ps_last_bytes;
+static int s_eng_vs_last_valid, s_eng_ps_last_valid;
 
 /* What the bind_* calls have accumulated for the next draw. */
 static EngRecord s_eng_pending;
@@ -2673,6 +2735,9 @@ static void eng_shutdown(void* user)
     s_eng_rec_count = 0;
     free(s_eng_stage); s_eng_stage = NULL;
     s_eng_stage_used = s_eng_stage_cap = 0;
+    s_eng_vs_last_valid = s_eng_ps_last_valid = 0;
+    s_eng_samp_last_slot = -1;
+    s_eng_view_last_slot = -1;
     s_eng_helper_lib = nil;
     s_eng_blit_pso = nil;
     s_eng_depth_pso = nil;
@@ -2751,10 +2816,17 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
     (void)user;
     id<MTLTexture> t = eng_obj(surface);
     if (!t) return 0;
+    if (s_eng_view_last_slot >= 0 && (u32)s_eng_view_last_slot < s_eng_view_count) {
+        const EngView* v = &s_eng_view[s_eng_view_last_slot];
+        if (v->surface == surface && v->remap == remap && v->format == rsx_format)
+            return v->view;
+    }
     for (u32 i = 0; i < s_eng_view_count; i++)
         if (s_eng_view[i].surface == surface && s_eng_view[i].remap == remap &&
-            s_eng_view[i].format == rsx_format)
+            s_eng_view[i].format == rsx_format) {
+            s_eng_view_last_slot = (int)i;
             return s_eng_view[i].view;
+        }
     if (s_eng_view_count >= ENG_MAX_VIEWS) return 0;
     u8 sel[4];
     rsx_texture_component_remap(remap, rsx_format & 0x9Fu, sel);
@@ -2768,11 +2840,12 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
                                              swizzle_sel(sel[3]), swizzle_sel(sel[0]))];
     const u32 handle = eng_obj_add(v);
     if (!handle) return 0;
-    s_eng_view[s_eng_view_count].surface = surface;
-    s_eng_view[s_eng_view_count].remap   = remap;
-    s_eng_view[s_eng_view_count].format  = rsx_format;
-    s_eng_view[s_eng_view_count].view    = handle;
-    s_eng_view_count++;
+    const u32 slot = s_eng_view_count++;
+    s_eng_view[slot].surface = surface;
+    s_eng_view[slot].remap   = remap;
+    s_eng_view[slot].format  = rsx_format;
+    s_eng_view[slot].view    = handle;
+    s_eng_view_last_slot = (int)slot;
     return handle;
 }
 
@@ -3069,14 +3142,48 @@ static void eng_bind_pipeline(void* user, u32 pipeline)
 static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    if (!eng_stage_copy(data, bytes, &s_eng_pending.vs_cb_off)) bytes = 0;
+    if (!bytes) {
+        s_eng_pending.vs_cb_off = 0;
+        s_eng_pending.vs_cb_bytes = 0;
+        return;
+    }
+    if (s_eng_vs_last_valid && s_eng_vs_last_bytes == bytes &&
+        memcmp(s_eng_stage + s_eng_vs_last_off, data, bytes) == 0) {
+        s_eng_pending.vs_cb_off = s_eng_vs_last_off;
+        s_eng_pending.vs_cb_bytes = bytes;
+        return;
+    }
+    if (eng_stage_copy(data, bytes, &s_eng_pending.vs_cb_off)) {
+        s_eng_vs_last_off = s_eng_pending.vs_cb_off;
+        s_eng_vs_last_bytes = bytes;
+        s_eng_vs_last_valid = 1;
+    } else {
+        bytes = 0;
+    }
     s_eng_pending.vs_cb_bytes = bytes;
 }
 
 static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    if (!eng_stage_copy(data, bytes, &s_eng_pending.ps_cb_off)) bytes = 0;
+    if (!bytes) {
+        s_eng_pending.ps_cb_off = 0;
+        s_eng_pending.ps_cb_bytes = 0;
+        return;
+    }
+    if (s_eng_ps_last_valid && s_eng_ps_last_bytes == bytes &&
+        memcmp(s_eng_stage + s_eng_ps_last_off, data, bytes) == 0) {
+        s_eng_pending.ps_cb_off = s_eng_ps_last_off;
+        s_eng_pending.ps_cb_bytes = bytes;
+        return;
+    }
+    if (eng_stage_copy(data, bytes, &s_eng_pending.ps_cb_off)) {
+        s_eng_ps_last_off = s_eng_pending.ps_cb_off;
+        s_eng_ps_last_bytes = bytes;
+        s_eng_ps_last_valid = 1;
+    } else {
+        bytes = 0;
+    }
     s_eng_pending.ps_cb_bytes = bytes;
 }
 
@@ -3576,6 +3683,7 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
         }
         s_eng_rec_count  = 0;
         s_eng_stage_used = 0;
+        s_eng_vs_last_valid = s_eng_ps_last_valid = 0;
         eng_collect_retired_objects();
     }
 }
@@ -3786,6 +3894,7 @@ void rsx_metal_backend_shutdown(void)
 #endif
         free(s_verts); s_verts = NULL;
         free(s_cb); s_cb = NULL; s_cb_used = s_cb_cap = 0;
+        s_cb_vp_last_valid = s_cb_fp_last_valid = 0;
         free(s_tex_staging); s_tex_staging = NULL; s_tex_staging_cap = 0;
         s_vert_count = s_rec_count = 0;
         s_guest_draws = s_last_guest_draws = 0;
@@ -3948,6 +4057,7 @@ void rsx_metal_backend_present(void)
         s_rec_count  = 0;
         s_vert_count = 0;
         s_cb_used    = 0;
+        s_cb_vp_last_valid = s_cb_fp_last_valid = 0;
         s_last_guest_draws = s_guest_draws;
         s_guest_draws = 0;
         /* The frame's records are gone, so slots may move now. The command

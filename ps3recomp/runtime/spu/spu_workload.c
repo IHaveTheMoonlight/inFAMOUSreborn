@@ -144,7 +144,7 @@ static uint32_t    s_wl_g1_ctx;          /* YDKJ_G1_CTX */
 static const char* s_wl_ls_dump_pfx;     /* SPU_LS_DUMP */
 static const char* s_wl_dump_miss_dir;   /* SPU_DUMP_MISS */
 
-static __attribute__((noinline)) int spu_wl_cfg_init(void)
+static SPU_WL_NOINLINE int spu_wl_cfg_init(void)
 {
     spu_wl_spin_lock(&s_wl_cfg_lk.v);
     int cfg = spu_wl_load_int(&s_wl_cfg);
@@ -1142,6 +1142,27 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
 static void* spu_async_thread(void* p) { g_spu_async_task_tls = 1; spu_async_run((spu_async_job*)p); return NULL; }
 #endif
 
+/* Cold: capped miss logging + optional image dump, out of the job dispatch path. */
+static SPU_WL_NOINLINE void spu_job_miss_slow(uint64_t fp, uint32_t image_size,
+                                              uint32_t job_ea, const uint8_t* image)
+{
+    /* Capped: an unlifted job a title dispatches every frame (Tornado
+     * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,
+     * and the logging itself distorts guest timing. */
+    static unsigned long long miss_n = 0;
+    if (++miss_n <= 32 || miss_n % 100000 == 0)
+        fprintf(stderr, "[spurs-job] dispatch MISS fp=0x%016llX size=%u job=0x%08X (#%llu)\n",
+                (unsigned long long)fp, image_size, job_ea, miss_n);
+    /* SPU_DUMP_MISS=<dir>: write the unrecognised image out so it can be
+     * lifted and registered. SPURS job binaries are raw code+data blobs
+     * the title loads from its own data files -- unlike sys_spu_image
+     * programs they are NOT embedded ELFs in the EBOOT, so
+     * tools/extract_spu_images.py cannot find them and this is the only
+     * place the bytes exist. One file per fingerprint. */
+    if (spu_wl_cfg_get() & SPU_WL_CFG_DUMP_MISS)
+        spu_dump_miss_image("[spurs-job] dumped ->", fp, image, image_size);
+}
+
 int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                               uint32_t job_ea, uint32_t job_desc_size)
 {
@@ -1151,24 +1172,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
     spu_workload_entry* e = wl_find(fp);
     spu_lifted_entry_fn fn = e ? e->fn : NULL;
     int image_id = e ? e->image_id : 0;
-    if (!fn) {
-        /* Capped: an unlifted job a title dispatches every frame (Tornado
-         * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,
-         * and the logging itself distorts guest timing. */
-        { static unsigned long long miss_n = 0;
-          if (++miss_n <= 32 || miss_n % 100000 == 0)
-            fprintf(stderr, "[spurs-job] dispatch MISS fp=0x%016llX size=%u job=0x%08X (#%llu)\n",
-                    (unsigned long long)fp, image_size, job_ea, miss_n); }
-        /* SPU_DUMP_MISS=<dir>: write the unrecognised image out so it can be
-         * lifted and registered. SPURS job binaries are raw code+data blobs
-         * the title loads from its own data files -- unlike sys_spu_image
-         * programs they are NOT embedded ELFs in the EBOOT, so
-         * tools/extract_spu_images.py cannot find them and this is the only
-         * place the bytes exist. One file per fingerprint. */
-        if (spu_wl_cfg_get() & SPU_WL_CFG_DUMP_MISS)
-            spu_dump_miss_image("[spurs-job] dumped ->", fp, image, image_size);
-        return 0;
-    }
+    if (!fn) { spu_job_miss_slow(fp, image_size, job_ea, image); return 0; }
     /* Two lines plus two explicit flushes PER JOB. A title running its audio
      * chain does ~1500 jobs/s, so this alone was ~6k writes/s through one FILE
      * lock, and it starved the guest threads competing for that lock badly
@@ -1339,6 +1343,17 @@ void spu_taskset_parked_del(uint32_t taskset_ea, uint32_t taskId)
 typedef struct { SPU_WL_ALIGN64 volatile uint64_t w; } spu_efbits_slot;
 static spu_efbits_slot s_efbits[SPU_EFBITS_MAX];
 static spu_wl_cl_int s_efbits_n;        /* lock-free fast-path gate */
+/* Per-thread last-hit slot hint: a task/flag repeatedly posts to or takes
+ * from the same object, so validate-and-hit avoids hashing and probing the
+ * rest of the table; every hit re-checks the stored owner so a recycled slot
+ * falls back to the full lookup. */
+#if defined(_MSC_VER)
+static __declspec(thread) uint32_t s_efbits_hint_obj;
+static __declspec(thread) unsigned s_efbits_hint_idx;
+#else
+static __thread uint32_t s_efbits_hint_obj;
+static __thread unsigned s_efbits_hint_idx;
+#endif
 
 /* Hash the object EA to a probe start so several live wait objects do not all
  * probe slot 0..N in lockstep (each slot is its own cache line). */
@@ -1351,23 +1366,50 @@ void spu_ef_bits_post(uint32_t obj, uint16_t bits)
 {
     if (!obj || !bits) return;
     const uint64_t want_new = ((uint64_t)obj << 32) | (uint32_t)bits;
-    const unsigned start = efbits_home(obj);
-    for (unsigned n = 0; n < SPU_EFBITS_MAX; n++) {
-        const unsigned i = (start + n) & (SPU_EFBITS_MAX - 1u);
-        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_ACQUIRE);
-        for (;;) {
-            const uint32_t owner = (uint32_t)(w >> 32);
-            if (owner == obj) {
+    if (__builtin_expect(obj == s_efbits_hint_obj, 1)) {
+        const unsigned i = s_efbits_hint_idx & (SPU_EFBITS_MAX - 1u);
+        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_RELAXED);
+        if ((uint32_t)(w >> 32) == obj) {
+            for (;;) {
                 if (((uint16_t)(w & 0xFFFFu) & bits) == bits) return;   /* already owed */
                 if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, w | (uint64_t)bits,
                                                 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                     return;
+                if ((uint32_t)(w >> 32) != obj) break;   /* recycled: full lookup */
+            }
+        } else if (w == 0) {
+            if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, want_new,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_add_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+    }
+    const unsigned start = efbits_home(obj);
+    for (unsigned n = 0; n < SPU_EFBITS_MAX; n++) {
+        const unsigned i = (start + n) & (SPU_EFBITS_MAX - 1u);
+        /* Initial probe load is relaxed: the CAS below carries acquire/release
+         * when the slot is claimed or merged. */
+        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_RELAXED);
+        for (;;) {
+            const uint32_t owner = (uint32_t)(w >> 32);
+            if (owner == obj) {
+                if (((uint16_t)(w & 0xFFFFu) & bits) == bits) {
+                    s_efbits_hint_obj = obj; s_efbits_hint_idx = i;
+                    return;   /* already owed */
+                }
+                if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, w | (uint64_t)bits,
+                                                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    s_efbits_hint_obj = obj; s_efbits_hint_idx = i;
+                    return;
+                }
                 continue;   /* word changed; re-evaluate this slot */
             }
             if (w == 0) {
                 if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, want_new,
                                                 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     __atomic_add_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
+                    s_efbits_hint_obj = obj; s_efbits_hint_idx = i;
                     return;
                 }
                 continue;
@@ -1381,15 +1423,29 @@ void spu_ef_bits_post(uint32_t obj, uint16_t bits)
 uint16_t spu_ef_bits_take(uint32_t obj)
 {
     if (!obj || __builtin_expect(spu_wl_load_int_acq(&s_efbits_n.v) == 0, 1)) return 0;
-    const unsigned start = efbits_home(obj);
-    for (unsigned n = 0; n < SPU_EFBITS_MAX; n++) {
-        const unsigned i = (start + n) & (SPU_EFBITS_MAX - 1u);
-        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(obj == s_efbits_hint_obj, 1)) {
+        const unsigned i = s_efbits_hint_idx & (SPU_EFBITS_MAX - 1u);
+        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_RELAXED);
         while (w) {
             if ((uint32_t)(w >> 32) != obj) break;
             if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, 0ull,
                                             0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 __atomic_sub_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
+                return (uint16_t)(w & 0xFFFFu);
+            }
+            /* changed (e.g. post merged more bits): retry with new value */
+        }
+    }
+    const unsigned start = efbits_home(obj);
+    for (unsigned n = 0; n < SPU_EFBITS_MAX; n++) {
+        const unsigned i = (start + n) & (SPU_EFBITS_MAX - 1u);
+        uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_RELAXED);
+        while (w) {
+            if ((uint32_t)(w >> 32) != obj) break;
+            if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, 0ull,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_sub_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
+                s_efbits_hint_obj = obj; s_efbits_hint_idx = i;
                 return (uint16_t)(w & 0xFFFFu);
             }
             /* changed (e.g. post merged more bits): retry with new value */
@@ -1606,16 +1662,6 @@ static void spu_sig_shadow_set(uint32_t ts, uint32_t task)
     int i = spu_sig_shadow_slot(ts, task, 1);
     if (i >= 0) s_shadow_pend[i] = 1;
 }
-static int spu_sig_shadow_test(uint32_t ts, uint32_t task)
-{
-    int i = spu_sig_shadow_slot(ts, task, 0);
-    return i >= 0 && s_shadow_pend[i];
-}
-static void spu_sig_shadow_clear(uint32_t ts, uint32_t task)
-{
-    int i = spu_sig_shadow_slot(ts, task, 0);
-    if (i >= 0) s_shadow_pend[i] = 0;
-}
 
 /* ---- v106 SPU_TASK_STATS=1: SPURS task timing per 1 s window -------------
  * Per (taskset, task): rounds of work (wait-exit -> next wait-entry = busy time)
@@ -1776,6 +1822,41 @@ static int spu_lfq_should_autowake(uint32_t q, int wl_cfg)
     return 0;
 }
 
+/* Cold wait diagnostics, kept out of the park/wake fast path. */
+static SPU_WL_NOINLINE void wait_signal_entry_log(int n, uint32_t taskId, uint32_t taskset_ea,
+                                                  unsigned long long ran_ms)
+{
+    fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%d enter task=%u taskset=0x%08X ran=%llums\n",
+            n, taskId, taskset_ea, ran_ms);
+}
+static SPU_WL_NOINLINE void wait_signal_lfq_wake_log(uint32_t taskId, uint32_t lfq)
+{
+    static int _a = 0;
+    if (_a < 16 && _a++ < 16)
+        fprintf(stderr, "[spu_workload] task %u LFQueue 0x%08X holds unsignalled items "
+                        "-> waking (lost-wakeup safety net)\n", taskId, lfq);
+}
+static SPU_WL_NOINLINE void wait_signal_sleep_log(uint32_t taskId, uint32_t taskset_ea, unsigned secs)
+{
+    static int _n = 0;
+    if (_n >= 16) return;
+    _n++;
+    fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
+                    "%us in WAIT_SIGNAL (signals sent=%lu consumed=%lu, obj latch sets=%lu hits=%lu)\n",
+            taskId, taskset_ea, secs, s_sig_sent[taskId], s_sig_consumed[taskId],
+            s_obj_latch.sets, s_obj_latch.hits);
+    fflush(stderr);
+}
+static SPU_WL_NOINLINE void wait_signal_drain_log(uint32_t taskId, uint32_t taskset_ea, unsigned secs)
+{
+    static int _d = 0;
+    if (_d < 24 && _d++ < 24) {
+        fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
+                        "after %us (no signal)\n", taskId, taskset_ea, secs);
+        fflush(stderr);
+    }
+}
+
 int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
 {
     if (!taskset_ea || taskId >= 128) return 0;
@@ -1805,9 +1886,8 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
         if (n < 200 || (n % 500) == 0) {
             extern unsigned long long ps3_ms_now(void);
             unsigned long long _now = ps3_ms_now();
-            fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%d enter task=%u taskset=0x%08X ran=%llums\n",
-                    n, taskId, taskset_ea,
-                    s_wait_exit_ms ? (_now - s_wait_exit_ms) : 0ull);
+            wait_signal_entry_log(n, taskId, taskset_ea,
+                                  s_wait_exit_ms ? (_now - s_wait_exit_ms) : 0ull);
         }
     }
     /* LBP_SYNC_ACK: taskset sync-lane bookkeeping. On real SPURS the taskset
@@ -1855,6 +1935,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     /* Release the global SPU-serial lock while parked so another SPU task can
      * run (and possibly signal us); re-acquired before returning to resume. */
     if (wl_cfg & SPU_WL_CFG_SERIAL) spu_serial_unlock_raw();
+    int sh_slot = -1;   /* cached shadow slot (entries never move while locked) */
 #ifdef _WIN32
     /* LFQueue layout / wait-object read is only needed once we actually have
      * to sleep: the common resume path has a pending signal already and skips
@@ -1864,8 +1945,12 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     int lfq_ready = 0;
     unsigned waited_ms = 0;
     AcquireSRWLockExclusive(&s_sig_lock.v);
-    while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId) &&
-           !(shadow_on && spu_sig_shadow_test(taskset_ea, taskId))) {
+    for (;;) {
+        if (spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) break;
+        if (shadow_on) {
+            if (sh_slot < 0) sh_slot = spu_sig_shadow_slot(taskset_ea, taskId, 0);
+            if (sh_slot >= 0 && s_shadow_pend[sh_slot]) break;
+        }
         if (!waiting) { s_sig_waiters++; waiting = 1; }
         if (!lfq_ready) {
             lfq = spu_lfq_looks_valid(g_spu_wait_obj_tls) ? g_spu_wait_obj_tls : 0;
@@ -1873,26 +1958,27 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
             lfq_ready = 1;
         }
         if (!SleepConditionVariableSRW(&s_sig_cv, &s_sig_lock.v, per_ms, 0)) {
-            static int _n = 0;
             if (lfq && spu_lfq_should_autowake(lfq, wl_cfg)) {
-                { static int _a = 0; if ((_a < 16 && _a++ < 16))
-                    fprintf(stderr, "[spu_workload] task %u LFQueue 0x%08X holds unsignalled items "
-                            "-> waking (lost-wakeup safety net)\n", taskId, lfq); }
+                wait_signal_lfq_wake_log(taskId, lfq);
                 break;
             }
             waited_ms += per_ms;
             if (waited_ms < 1000u) continue;
             waited_ms = 0;
-            if (++secs && _n < 16) { _n++;
-                fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
-                        "%us in WAIT_SIGNAL (signals sent=%lu consumed=%lu, obj latch sets=%lu hits=%lu)\n",
-                        taskId, taskset_ea, secs, s_sig_sent[taskId], s_sig_consumed[taskId],
-                        s_obj_latch.sets, s_obj_latch.hits); fflush(stderr); }
+            ++secs;
+            wait_signal_sleep_log(taskId, taskset_ea, secs);
             if (drain && secs >= drain) { drained = 1; break; }
         }
     }
     if (waiting) s_sig_waiters--;
-    if (!drained) { spurs_bitset_clear(taskset_ea + CSTS_SIGNALLED, taskId); if (shadow_on) spu_sig_shadow_clear(taskset_ea, taskId); s_sig_consumed[taskId]++; }
+    if (!drained) {
+        spurs_bitset_clear(taskset_ea + CSTS_SIGNALLED, taskId);
+        if (shadow_on) {
+            if (sh_slot < 0) sh_slot = spu_sig_shadow_slot(taskset_ea, taskId, 0);
+            if (sh_slot >= 0) s_shadow_pend[sh_slot] = 0;
+        }
+        s_sig_consumed[taskId]++;
+    }
     ReleaseSRWLockExclusive(&s_sig_lock.v);
 #else
     /* LFQueue layout / wait-object read is only needed once we actually have
@@ -1903,8 +1989,12 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     int lfq_ready = 0;
     unsigned waited_ms = 0;
     pthread_mutex_lock(&s_sig_lock.v);
-    while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId) &&
-           !(shadow_on && spu_sig_shadow_test(taskset_ea, taskId))) {
+    for (;;) {
+        if (spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) break;
+        if (shadow_on) {
+            if (sh_slot < 0) sh_slot = spu_sig_shadow_slot(taskset_ea, taskId, 0);
+            if (sh_slot >= 0 && s_shadow_pend[sh_slot]) break;
+        }
         if (!waiting) { s_sig_waiters++; waiting = 1; }
         if (!lfq_ready) {
             lfq = spu_lfq_looks_valid(g_spu_wait_obj_tls) ? g_spu_wait_obj_tls : 0;
@@ -1915,36 +2005,30 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
         ts.tv_nsec += (long)(per_ms + 1u) * 1000000L;
         while (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         if (pthread_cond_timedwait(&s_sig_cv, &s_sig_lock.v, &ts) != 0) {
-            static int _n = 0;
             if (lfq && spu_lfq_should_autowake(lfq, wl_cfg)) {
-                { static int _a = 0; if ((_a < 16 && _a++ < 16))
-                    fprintf(stderr, "[spu_workload] task %u LFQueue 0x%08X holds unsignalled items "
-                            "-> waking (lost-wakeup safety net)\n", taskId, lfq); }
+                wait_signal_lfq_wake_log(taskId, lfq);
                 break;
             }
             waited_ms += per_ms;
             if (waited_ms < 1000u) continue;
             waited_ms = 0;
-            if (++secs && _n < 16) { _n++;
-                fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
-                        "%us in WAIT_SIGNAL (signals sent=%lu consumed=%lu, obj latch sets=%lu hits=%lu)\n",
-                        taskId, taskset_ea, secs, s_sig_sent[taskId], s_sig_consumed[taskId],
-                        s_obj_latch.sets, s_obj_latch.hits); fflush(stderr); }
+            ++secs;
+            wait_signal_sleep_log(taskId, taskset_ea, secs);
             if (drain && secs >= drain) { drained = 1; break; }
         }
     }
     if (waiting) s_sig_waiters--;
-    if (!drained) { spurs_bitset_clear(taskset_ea + CSTS_SIGNALLED, taskId); if (shadow_on) spu_sig_shadow_clear(taskset_ea, taskId); s_sig_consumed[taskId]++; }
+    if (!drained) {
+        spurs_bitset_clear(taskset_ea + CSTS_SIGNALLED, taskId);
+        if (shadow_on) {
+            if (sh_slot < 0) sh_slot = spu_sig_shadow_slot(taskset_ea, taskId, 0);
+            if (sh_slot >= 0) s_shadow_pend[sh_slot] = 0;
+        }
+        s_sig_consumed[taskId]++;
+    }
     pthread_mutex_unlock(&s_sig_lock.v);
 #endif
-    if (drained) {
-        static int _d = 0;
-        if (_d < 24 && _d++ < 24) {
-            fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
-                    "after %us (no signal)\n", taskId, taskset_ea, secs);
-            fflush(stderr);
-        }
-    }
+    if (drained) wait_signal_drain_log(taskId, taskset_ea, secs);
     if (wl_cfg & SPU_WL_CFG_SERIAL) spu_serial_lock_raw();   /* resume: re-take the serial lock */
     { extern void ps3_ftl(int, uint32_t, uint32_t); extern volatile uint32_t g_ftl_line;
       if (__builtin_expect(g_ftl_line != 0u, 1)) ps3_ftl(7, taskset_ea, taskId); }   /* v115 */
@@ -2015,6 +2099,22 @@ static SPU_WL_NOINLINE void spu_async_dump_ctx_slow(const uint8_t* c)
     }
 }
 
+/* Cold: async miss diagnostics (dump + log), out of the dispatch path. */
+static SPU_WL_NOINLINE void spu_async_miss_slow(uint64_t fp, uint32_t image_size,
+                                                const uint8_t* image)
+{
+    /* SPU_DUMP_MISS also applies here. The sync path has written the
+     * unrecognised image out for a while and the async path did not, so a
+     * workload policy module -- which is always dispatched async, being a
+     * persistent worker -- could only ever report a fingerprint you had no
+     * way to resolve. These blobs are not ELFs in the EBOOT, so this dump
+     * is the only place their bytes exist. */
+    if (spu_wl_cfg_get() & SPU_WL_CFG_DUMP_MISS)
+        spu_dump_miss_image("[spu_workload] wrote", fp, image, image_size);
+    fprintf(stderr, "[spu_workload] async dispatch MISS fp=0x%016llX size=%u\n",
+            (unsigned long long)fp, image_size);
+}
+
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                                 uint32_t args_ea)
 {
@@ -2024,19 +2124,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     spu_workload_entry* e = wl_find(fp);
     spu_lifted_entry_fn fn = e ? e->fn : NULL;
     int image_id = e ? e->image_id : 0;
-    if (!fn) {
-        /* SPU_DUMP_MISS also applies here. The sync path has written the
-         * unrecognised image out for a while and the async path did not, so a
-         * workload policy module -- which is always dispatched async, being a
-         * persistent worker -- could only ever report a fingerprint you had no
-         * way to resolve. These blobs are not ELFs in the EBOOT, so this dump
-         * is the only place their bytes exist. */
-        if (spu_wl_cfg_get() & SPU_WL_CFG_DUMP_MISS)
-            spu_dump_miss_image("[spu_workload] wrote", fp, image, image_size);
-        fprintf(stderr, "[spu_workload] async dispatch MISS fp=0x%016llX size=%u\n",
-                (unsigned long long)fp, image_size);
-        return 0;
-    }
+    if (!fn) { spu_async_miss_slow(fp, image_size, image); return 0; }
 
     spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));
     if (!j) return 0;

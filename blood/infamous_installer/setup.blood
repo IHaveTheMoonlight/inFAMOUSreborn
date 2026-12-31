@@ -89,8 +89,8 @@ pub fn check_game(src: GameSource, title_ids: Vec<str>) -> Result<GameInfo, Game
             let g = infamous_installer.game.locate(dir) catch {
                 e => return .Err(.Other(e.msg))
             }
-            let elf_ok = (infamous_installer.game.classify(g.eboot_elf()) catch { _ => .Unknown }) is .Elf
-            let bin_kind = infamous_installer.game.classify(g.eboot_bin()) catch { _ => .Unknown }
+            let elf_ok = (infamous_installer.game.classify(g.eboot_elf()) catch { infamous_installer.util.InstallError { .. } => .Unknown }) is .Elf
+            let bin_kind = infamous_installer.game.classify(g.eboot_bin()) catch { infamous_installer.util.InstallError { .. } => .Unknown }
             let bin_plain = bin_kind is .Elf | .DebugSelf
             let title = g.title()
             let title_id = g.title_id()
@@ -134,8 +134,8 @@ pub fn parse_update_check_line(text: str) -> Option<UpdateInfo> {
             if f.len() >= 5 {
                 let ver_len = if f[2].len() < 10 { f[2].len() } else { 10 }
                 let ver: view str = f[2][0..ver_len]
-                let files = infamous_installer.util.parse_u64_radix(f[3], 10u8) catch { _ => 0 }
-                let bytes = infamous_installer.util.parse_u64_radix(f[4], 10u8) catch { _ => 0 }
+                let files = infamous_installer.util.parse_u64_radix(f[3], 10u8) catch { infamous_installer.util.InstallError { .. } => 0 }
+                let bytes = infamous_installer.util.parse_u64_radix(f[4], 10u8) catch { infamous_installer.util.InstallError { .. } => 0 }
                 return .Some(UpdateInfo {
                     available: f[1] == "available",
                     files,
@@ -155,10 +155,10 @@ pub struct PhaseInfo {
 
 pub fn phase_for(heading: str) -> Option<PhaseInfo> {
     if heading.starts_with("[") {
-        let pair = std.text.split_once(heading[1..], "]") catch { _ => return .None }
-        let nm = std.text.split_once(pair.before, "/") catch { _ => return .None }
-        let n = infamous_installer.util.parse_u64_radix(nm.before.trim(), 10u8) catch { _ => return .None }
-        let m = infamous_installer.util.parse_u64_radix(nm.after.trim(), 10u8) catch { _ => return .None }
+        let pair = std.text.split_once(heading[1..], "]") catch { std.NotFound => return .None }
+        let nm = std.text.split_once(pair.before, "/") catch { std.NotFound => return .None }
+        let n = infamous_installer.util.parse_u64_radix(nm.before.trim(), 10u8) catch { infamous_installer.util.InstallError { .. } => return .None }
+        let m = infamous_installer.util.parse_u64_radix(nm.after.trim(), 10u8) catch { infamous_installer.util.InstallError { .. } => return .None }
         let denom = if m > 0 { m.to_f32() } else { 1.0f32 }
         let num = if n > 0 { (n - 1).to_f32() } else { 0.0f32 }
         let frac = 0.27f32 + 0.26f32 * num / denom
@@ -200,8 +200,8 @@ pub fn remove_internal_documents(root: str) -> Vec<str> needs { std.sys.Fs } {
     ]
     let stack: Vec<str> = roots
     while stack.len() > 0 {
-        let dir = stack.pop() catch { _ => break }
-        let entries = std.sys.Fs.list(dir) catch { _ => continue }
+        let dir = stack.pop() catch { std.NotFound => break }
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
         for i in 0u64..entries.len() {
             let name = entries[i].name
             if name == "." || name == ".." {
@@ -212,7 +212,7 @@ pub fn remove_internal_documents(root: str) -> Vec<str> needs { std.sys.Fs } {
                 .Dir => stack.push(p),
                 .File => {
                     if is_internal_document_name(name) {
-                        std.sys.Fs.remove(p) catch { _ => continue }
+                        std.sys.Fs.remove(p) catch { std.sys.IoError { .. } => continue }
                         removed.push(p)
                     }
                 }
@@ -440,7 +440,7 @@ pub fn find_rpcs3() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
         if infamous_installer.util.is_file(direct) {
             return .Some(direct)
         }
-        let entries = std.sys.Fs.list(r) catch { _ => continue }
+        let entries = std.sys.Fs.list(r) catch { std.sys.IoError { .. } => continue }
         for ei in 0u64..entries.len() {
             if !(entries[ei].kind is .Dir) {
                 continue
@@ -471,15 +471,15 @@ pub fn shell_folder(name: str) -> Option<str> needs { std.sys.Process } {
     if s.len() == 0 { .None } else { .Some(s.clone()) }
 }
 
-pub fn make_shortcut(lnk: str, target: str, cwd: str, args_str: str) -> Result<(), str> needs { std.sys.Process } {
+priv fn make_shortcut(spec: ShortcutSpec) -> Result<(), str> needs { std.sys.Process } {
     if !ps3_core.is_windows() {
         return .Ok(())
     }
-    let q_lnk = ps_quote(lnk)
-    let q_tgt = ps_quote(target)
-    let q_cwd = ps_quote(cwd)
-    let q_arg = ps_quote(args_str)
-    let arg_part = if args_str.len() > 0 { "$$s.Arguments = '$q_arg'; " } else { "" }
+    let q_lnk = ps_quote(spec.lnk)
+    let q_tgt = ps_quote(spec.target)
+    let q_cwd = ps_quote(spec.cwd)
+    let q_arg = ps_quote(spec.args_str)
+    let arg_part = if spec.args_str.len() > 0 { "$$s.Arguments = '$q_arg'; " } else { "" }
     let ps = "$$s = (New-Object -ComObject WScript.Shell).CreateShortcut('$q_lnk'); $$s.TargetPath = '$q_tgt'; $$s.WorkingDirectory = '$q_cwd'; ${arg_part}$$s.IconLocation = '$q_tgt,0'; $$s.Save()"
     let cmd = std.sys.Command {
         program: "powershell",
@@ -500,32 +500,45 @@ pub fn make_shortcut(lnk: str, target: str, cwd: str, args_str: str) -> Result<(
     }
 }
 
-pub fn create_install_shortcuts(dest: str, title: str, desktop: bool, start_menu: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+@derive(Copy, Eq)
+pub struct ShortcutOptions {
+    pub desktop: bool
+    pub start_menu: bool
+}
+
+priv struct ShortcutSpec {
+    lnk: str
+    target: str
+    cwd: str
+    args_str: str
+}
+
+pub fn create_install_shortcuts(dest: str, title: str, opts: ShortcutOptions) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
     let logs: Vec<str> = []
     if !ps3_core.is_windows() {
         return logs
     }
     let launcher = infamous_installer.util.join_slash(dest, "$title.exe")
-    if desktop {
+    if opts.desktop {
         if shell_folder("Desktop") is .Some(d) {
             let lnk = infamous_installer.util.join_slash(d, "$title.lnk")
-            match make_shortcut(lnk, launcher, dest, "") {
+            match make_shortcut(ShortcutSpec { lnk: lnk.clone(), target: launcher.clone(), cwd: dest.clone(), args_str: "" }) {
                 .Ok(_) => logs.push("Shortcut: $lnk"),
                 .Err(e) => logs.push("Could not create $lnk: $e"),
             }
         }
     }
-    if start_menu {
+    if opts.start_menu {
         if shell_folder("Programs") is .Some(d) {
             let lnk = infamous_installer.util.join_slash(d, "$title.lnk")
-            match make_shortcut(lnk, launcher, dest, "") {
+            match make_shortcut(ShortcutSpec { lnk: lnk.clone(), target: launcher.clone(), cwd: dest.clone(), args_str: "" }) {
                 .Ok(_) => logs.push("Shortcut: $lnk"),
                 .Err(e) => logs.push("Could not create $lnk: $e"),
             }
             let setup_exe = infamous_installer.util.join_slash(dest, "$title Setup.exe")
             if infamous_installer.util.is_file(setup_exe) {
                 let ulnk = infamous_installer.util.join_slash(d, "Update $title.lnk")
-                match make_shortcut(ulnk, setup_exe, dest, "") {
+                match make_shortcut(ShortcutSpec { lnk: ulnk.clone(), target: setup_exe, cwd: dest.clone(), args_str: "" }) {
                     .Ok(_) => logs.push("Shortcut: $ulnk"),
                     .Err(e) => logs.push("Could not create $ulnk: $e"),
                 }

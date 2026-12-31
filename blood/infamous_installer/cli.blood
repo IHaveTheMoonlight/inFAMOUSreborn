@@ -286,7 +286,10 @@ pub fn cmd_apply_patches(root: str) -> infamous_installer.pipeline.ApplyStats ne
 }
 
 pub fn cmd_doctor(o: Opts) -> infamous_installer.toolchain.DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let root = o.root ?? (find_root(.None) catch { _ => "" })
+    let root = match o.root {
+        .Some(r) => r,
+        .None => find_root(.None) catch { infamous_installer.util.InstallError { .. } => "." },
+    }
     let db = o.db ?? ""
     infamous_installer.toolchain.run_doctor(root, o.game, db)
 }
@@ -316,15 +319,15 @@ priv fn deploy_windows_runtime_dlls(root: str, exe_path: str) needs { std.sys.Fs
     let bridge_src = infamous_installer.util.join_slash(root, "infamous-recomp/ps3_blood_bridge.dll")
     if infamous_installer.util.is_file(bridge_src) {
         let bridge_dst = infamous_installer.util.join_slash(exe_dir, "ps3_blood_bridge.dll")
-        let _ = try infamous_installer.util.copy_file(bridge_src, bridge_dst)
+        let _ = infamous_installer.util.copy_file_quiet(bridge_src, bridge_dst)
     }
     let sdl_src = infamous_installer.util.join_slash(root, "sdl3/lib/x64/SDL3.dll")
     if infamous_installer.util.is_file(sdl_src) {
         let sdl_dst = infamous_installer.util.join_slash(exe_dir, "SDL3.dll")
-        let _ = try infamous_installer.util.copy_file(sdl_src, sdl_dst)
+        let _ = infamous_installer.util.copy_file_quiet(sdl_src, sdl_dst)
         // Also place SDL3.dll next to <root>/inFamous.exe so updated pre-1.2 installs launch cleanly.
         let root_sdl = infamous_installer.util.join_slash(root, "SDL3.dll")
-        let _ = try infamous_installer.util.copy_file(sdl_src, root_sdl)
+        let _ = infamous_installer.util.copy_file_quiet(sdl_src, root_sdl)
     }
 }
 
@@ -343,10 +346,10 @@ priv fn build_game_cmake(
     }
     infamous_installer.util.info("clang-cl/clang: ${benv.cc}")
     infamous_installer.util.info("CMake: ${benv.cmake}  Ninja: ${benv.ninja}")
-    vars.set("cmake", benv.cmake.clone())
-    vars.set("ninja", benv.ninja.clone())
-    vars.set("cc", benv.cc.clone())
-    vars.set("cxx", benv.cxx.clone())
+    vars.set("cmake", benv.cmake)
+    vars.set("ninja", benv.ninja)
+    vars.set("cc", benv.cc)
+    vars.set("cxx", benv.cxx)
     let bj = o.build_jobs ?? infamous_installer.toolchain.default_build_jobs()
     infamous_installer.util.info("Compiling with $bj parallel job(s)")
     vars.set("build_jobs", "$bj")
@@ -375,7 +378,7 @@ priv fn build_game_cmake(
     for ei in 0u64..benv.extra_cmake_args.len() { cfg_rest.push(benv.extra_cmake_args[ei].clone()) }
     let build_base_env: Option<Vec<(str, str)>> = if benv.env.len() > 0 { .Some(benv.env.clone()) } else { .None }
     infamous_installer.util.heading("Preparing the build")
-    let _ = infamous_installer.util.run_cmd_env(cfg_argv[0], cfg_rest, root.clone(), build_base_env.clone(), [], true, .None)?
+    let _ = infamous_installer.util.run_cmd_env(cfg_argv[0], cfg_rest, root, build_base_env, [], true, .None)?
 
     let cmp_argv = bvars.expand_all(compile_tpl)?
     let cmp_rest: Vec<str> = []
@@ -383,7 +386,7 @@ priv fn build_game_cmake(
     let log_path = vars.expand(m.build_log)?
     infamous_installer.util.heading("Compiling the game -- the first build takes a while")
     infamous_installer.util.info("Build log: $log_path")
-    let _ = infamous_installer.util.run_cmd_logged(cmp_argv[0], cmp_rest, root.clone(), build_base_env, [], log_path)?
+    let _ = infamous_installer.util.run_cmd_logged(cmp_argv[0], cmp_rest, root, build_base_env, [], log_path)?
 
     let exe = vars.expand(exe_tpl)?
     if !infamous_installer.util.is_file(exe) {
@@ -483,7 +486,7 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
                     infamous_installer.util.join_slash(root, m.toolkit),
                     "tools/unfself.py",
                 )
-                let _ = infamous_installer.util.run_cmd_env(py.clone(), [unfself, bin, "-o", elf.clone()], root.clone(), .None, [], true, .None)?
+                let _ = infamous_installer.util.run_cmd_env(py, [unfself, bin, "-o", elf.clone()], root, .None, [], true, .None)?
             }
             .RetailSelf => {
                 let local_rpcs3 = infamous_installer.util.join_slash(root, "tools/rpcs3/rpcs3.exe")
@@ -522,7 +525,7 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
     let vars = infamous_installer.pipeline.workspace_vars(m, root, installer_dir)
     infamous_installer.pipeline.game_vars(mut vars, g, elf)
     if py.len() > 0 {
-        vars.set("python", py.clone())
+        vars.set("python", py)
     }
     vars.set("jobs", "${o.jobs ?? infamous_installer.toolchain.default_build_jobs()}")
     let db = o.db ?? ""
@@ -650,7 +653,7 @@ pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, st
         let root_sdl = infamous_installer.util.join_slash(root, "SDL3.dll")
         let src_sdl = infamous_installer.util.join_slash(root, "sdl3/lib/x64/SDL3.dll")
         if infamous_installer.util.is_file(src_sdl) {
-            let _ = try infamous_installer.util.copy_file(src_sdl, root_sdl)
+            let _ = infamous_installer.util.copy_file_quiet(src_sdl, root_sdl)
         }
         let bdirs: Vec<str> = ["infamous-recomp/build-install", "infamous-recomp/build-win"]
         for bi in 0u64..bdirs.len() {
@@ -732,7 +735,12 @@ pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
             let g = infamous_installer.game.locate(game_dir)?
             let sha = infamous_installer.hash.sha256_file(g.eboot_elf())?
             let fresh = infamous_installer.util.join_slash(root, ".installer/fresh")
-            let findings = infamous_installer.pipeline.build_patch_set(m, fresh, root, installer_dir, sha)?
+            let findings = infamous_installer.pipeline.build_patch_set(m, infamous_installer.pipeline.PatchSetArgs {
+                fresh,
+                root,
+                installer_dir,
+                eboot_sha: sha,
+            })?
             if findings.len() > 0 && !o.allow_leaks {
                 fail infamous_installer.util.err("${findings.len()} finding(s) in patch set (pass --allow-leaks to accept)")
             }

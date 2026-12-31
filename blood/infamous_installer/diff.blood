@@ -47,38 +47,73 @@ const EOL_CRLF: str = "# eol crlf\n"
 
 pub fn split_lines(data: [u8]) -> Vec<LineSpan> {
     let out: Vec<LineSpan> = []
+    let n = data.len()
+    let nl_v = std.simd.u8x32.splat(10u8)
     let start: u64 = 0
-    for i in 0u64..data.len() {
-        if data[i] == '\n' {
-            out.push(LineSpan { start, end: i + 1 })
-            start = i + 1
+    let i: u64 = 0
+    while i + 32u64 <= n {
+        let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == nl_v)
+        if mask == 0u32 {
+            i += 32u64
+            continue
         }
+        let bits = mask
+        while bits != 0u32 {
+            let off = i + std.u32.trailing_zeros(bits).to_u64()
+            out.push(LineSpan { start, end: off + 1u64 })
+            start = off + 1u64
+            bits = bits & (bits - 1u32)
+        }
+        i += 32u64
     }
-    if start < data.len() {
-        out.push(LineSpan { start, end: data.len() })
+    while i < n {
+        if data[i] == 10u8 {
+            out.push(LineSpan { start, end: i + 1u64 })
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push(LineSpan { start, end: n })
     }
     out
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn span_eq(a: [u8], sa: LineSpan, b: [u8], sb: LineSpan) -> bool {
     let la = sa.end - sa.start
     let lb = sb.end - sb.start
     if la != lb {
         return false
     }
-    for i in 0u64..la {
+    let i: u64 = 0
+    while i + 32u64 <= la {
+        let av = std.simd.u8x32.load_slice(a, sa.start + i)
+        let bv = std.simd.u8x32.load_slice(b, sb.start + i)
+        if std.simd.boolx32.bitmask(av != bv) != 0u32 {
+            return false
+        }
+        i += 32u64
+    }
+    while i < la {
         if a[sa.start + i] != b[sb.start + i] {
             return false
         }
+        i += 1u64
     }
     true
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn span_hash(data: [u8], sp: LineSpan) -> u64 {
     let h: u64 = 14695981039346656037u64
-    for i in sp.start..sp.end {
+    let i: u64 = sp.start
+    while i < sp.end {
         h = (h ^ data[i].to_u64()) * 1099511628211u64
+        i += 1u64
     }
     h
 }
@@ -374,16 +409,33 @@ pub fn diff_lines(a_buf: [u8], a: Vec<LineSpan>, b_buf: [u8], b: Vec<LineSpan>) 
     out
 }
 
+@budget(max_heap_allocs: 0)
 pub fn dominant_eol(data: [u8]) -> Option<Eol> {
+    let n = data.len()
+    let lf_v = std.simd.u8x32.splat(10u8)
+    let cr_v = std.simd.u8x32.splat(13u8)
     let lf: u64 = 0
     let crlf: u64 = 0
-    for i in 0u64..data.len() {
-        if data[i] == '\n' {
-            lf += 1
-            if i > 0 && data[i - 1] == '\r' {
-                crlf += 1
+    let carry: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(data, i)
+        let lf_bits = std.simd.boolx32.bitmask(v == lf_v)
+        let cr_bits = std.simd.boolx32.bitmask(v == cr_v)
+        lf += std.u32.popcount(lf_bits).to_u64()
+        let cr_prev = (cr_bits << 1u32) | carry
+        crlf += std.u32.popcount(lf_bits & cr_prev).to_u64()
+        carry = (cr_bits >> 31u32) & 1u32
+        i += 32u64
+    }
+    while i < n {
+        if data[i] == 10u8 {
+            lf += 1u64
+            if i > 0u64 && data[i - 1u64] == 13u8 {
+                crlf += 1u64
             }
         }
+        i += 1u64
     }
     if lf == 0 {
         return .None
@@ -396,32 +448,62 @@ pub fn dominant_eol(data: [u8]) -> Option<Eol> {
 }
 
 pub fn convert_eol(data: [u8], eol: Eol) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 32)
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n + n / 32)
+    let cr_v = std.simd.u8x32.splat(13u8)
+    let lf_v = std.simd.u8x32.splat(10u8)
     let i: u64 = 0
-    while i < data.len() {
+    while i < n {
+        if i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(data, i)
+            let mask = std.simd.boolx32.bitmask((v == cr_v) | (v == lf_v))
+            if mask == 0u32 {
+                out.push_bytes(data[i..(i + 32u64)])
+                i += 32u64
+                continue
+            }
+            let stop = i + std.u32.trailing_zeros(mask).to_u64()
+            if stop > i {
+                out.push_bytes(data[i..stop])
+                i = stop
+                continue
+            }
+        }
         let b = data[i]
-        if b == '\r' && i + 1 < data.len() && data[i + 1] == '\n' {
-            i += 1
+        if b == 13u8 && i + 1u64 < n && data[i + 1u64] == 10u8 {
+            i += 1u64
             continue
         }
-        if b == '\n' {
+        if b == 10u8 {
             if eol is .Crlf {
-                out.push_byte('\r')
+                out.push_byte(13u8)
             }
-            out.push_byte('\n')
+            out.push_byte(10u8)
         } else {
             out.push_byte(b)
         }
-        i += 1
+        i += 1u64
     }
     out.into_vec()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_binary(data: [u8]) -> bool {
-    for i in 0u64..data.len() {
+    let n = data.len()
+    let zero_v = std.simd.u8x32.splat(0u8)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        if std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == zero_v) != 0u32 {
+            return true
+        }
+        i += 32u64
+    }
+    while i < n {
         if data[i] == 0u8 {
             return true
         }
+        i += 1u64
     }
     false
 }
@@ -568,47 +650,79 @@ struct RangePair {
 
 priv fn parse_range(s: str) -> Option<RangePair> {
     let pair = std.text.split_once(s, ",") catch {
-        _ => {
-            let st = infamous_installer.util.parse_u64_radix(s, 10u8) catch { _ => return .None }
+        std.NotFound => {
+            let st = infamous_installer.util.parse_u64_radix(s, 10u8) catch { infamous_installer.util.InstallError { .. } => return .None }
             return .Some(RangePair { start: st, count: 1 })
         }
     }
-    let st = infamous_installer.util.parse_u64_radix(pair.before, 10u8) catch { _ => return .None }
-    let cnt = infamous_installer.util.parse_u64_radix(pair.after, 10u8) catch { _ => return .None }
+    let st = infamous_installer.util.parse_u64_radix(pair.before, 10u8) catch { infamous_installer.util.InstallError { .. } => return .None }
+    let cnt = infamous_installer.util.parse_u64_radix(pair.after, 10u8) catch { infamous_installer.util.InstallError { .. } => return .None }
     .Some(RangePair { start: st, count: cnt })
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn span_starts_with(data: [u8], sp: LineSpan, lit: str) -> bool {
+    let lraw: [u8] = lit
+    let llen = lraw.len()
     let len = sp.end - sp.start
-    if len < lit.len() {
+    if len < llen {
         return false
     }
-    for i in 0u64..lit.len() {
-        if data[sp.start + i] != lit.byte(i) {
+    let i: u64 = 0
+    while i + 32u64 <= llen {
+        let dv = std.simd.u8x32.load_slice(data, sp.start + i)
+        let lv = std.simd.u8x32.load_slice(lraw, i)
+        if std.simd.boolx32.bitmask(dv != lv) != 0u32 {
             return false
         }
+        i += 32u64
+    }
+    while i < llen {
+        if data[sp.start + i] != lraw[i] {
+            return false
+        }
+        i += 1u64
     }
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn span_eq_str(data: [u8], sp: LineSpan, lit: str) -> bool {
+    let lraw: [u8] = lit
+    let llen = lraw.len()
     let len = sp.end - sp.start
-    if len != lit.len() {
+    if len != llen {
         return false
     }
-    for i in 0u64..len {
-        if data[sp.start + i] != lit.byte(i) {
+    let i: u64 = 0
+    while i + 32u64 <= len {
+        let dv = std.simd.u8x32.load_slice(data, sp.start + i)
+        let lv = std.simd.u8x32.load_slice(lraw, i)
+        if std.simd.boolx32.bitmask(dv != lv) != 0u32 {
             return false
         }
+        i += 32u64
+    }
+    while i < len {
+        if data[sp.start + i] != lraw[i] {
+            return false
+        }
+        i += 1u64
     }
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn span_is_blank(data: [u8], sp: LineSpan) -> bool {
-    for i in sp.start..sp.end {
+    let i: u64 = sp.start
+    while i < sp.end {
         if !std.text.is_ascii_space(data[i]) {
             return false
         }
+        i += 1u64
     }
     true
 }

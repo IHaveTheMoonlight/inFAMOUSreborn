@@ -113,8 +113,8 @@ pub fn game_vars(mut v: Vars, g: infamous_installer.game.Game, elf: str) {
 pub fn link_game(ws_root: str, link_name: str, game_root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
     let dst = infamous_installer.util.join_slash(ws_root, link_name)
     if infamous_installer.util.is_symlink(dst) || infamous_installer.util.is_dir(dst) {
-        let resolved = std.sys.Fs.resolve(dst) catch { _ => dst.clone() }
-        let target_res = std.sys.Fs.resolve(game_root) catch { _ => game_root.clone() }
+        let resolved = std.sys.Fs.resolve(dst) catch { std.sys.IoError { .. } => dst.clone() }
+        let target_res = std.sys.Fs.resolve(game_root) catch { std.sys.IoError { .. } => game_root.clone() }
         if ps3_core.is_windows() {
             if infamous_installer.util.lower_ascii(infamous_installer.util.strip_win_verbatim(resolved))
                 == infamous_installer.util.lower_ascii(infamous_installer.util.strip_win_verbatim(target_res))
@@ -385,6 +385,7 @@ pub fn patch_path(installer_dir: str, rel: str) -> str {
     )
 }
 
+@derive(Copy, Eq)
 pub struct ApplyStats {
     pub same: u64
     pub patched: u64
@@ -492,13 +493,21 @@ pub struct Finding {
     pub why: str
 }
 
+pub struct PatchSetArgs {
+    pub fresh: str
+    pub root: str
+    pub installer_dir: str
+    pub eboot_sha: str
+}
+
 pub fn build_patch_set(
     m: infamous_installer.manifest.Manifest,
-    fresh: str,
-    root: str,
-    installer_dir: str,
-    eboot_sha: str,
+    args: PatchSetArgs,
 ) -> Vec<Finding> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let fresh = args.fresh
+    let root = args.root
+    let installer_dir = args.installer_dir
+    let eboot_sha = args.eboot_sha
     let base_raw = infamous_installer.util.select_files(fresh, m.gen_include, m.gen_exclude, skip_dirs())?
     let fin_raw = infamous_installer.util.select_files(root, m.gen_include, m.gen_exclude, skip_dirs())?
     let base_files: Vec<str> = []
@@ -625,14 +634,14 @@ pub fn export_files(
     let kept: Vec<str> = []
     for i in 0u64..all.len() {
         let f = all[i].clone()
-        let skip = false
-        for j in 0u64..skip_extra.len() {
+        let fl = infamous_installer.util.lower_ascii(f)
+        let skip = for j in 0u64..skip_extra.len() {
             let s = infamous_installer.util.lower_ascii(skip_extra[j])
-            let fl = infamous_installer.util.lower_ascii(f)
             if fl == s || fl.starts_with("$s/") {
-                skip = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if skip || m.is_generated(f) {
             continue
@@ -649,6 +658,7 @@ pub fn export_files(
     kept
 }
 
+@derive(Copy, Eq)
 pub struct ExportSummary {
     pub files: u64
     pub bytes: u64

@@ -350,8 +350,20 @@ priv fn wz_build_cmd_redirect(prog: str, args: Vec<str>, log_file: str) -> str {
 }
 
 priv fn wz_start_bg_proc(mut st: WizardState, prog: str, args: Vec<str>, cwd: str, log_path: str) -> bool needs { std.sys.Fs, Win32 } {
-    let _ = try infamous_installer.util.ensure_parent(log_path)
-    let _ = try infamous_installer.util.write_text(log_path, "")
+    let log_ready = try {
+        infamous_installer.util.ensure_parent(log_path)?
+        infamous_installer.util.write_text(log_path, "")?
+        true
+    } catch {
+        infamous_installer.util.InstallError { msg } => {
+            st.error_msg = "Could not prepare the build log: $msg"
+            wz_log(mut st, "ERROR: ${st.error_msg}")
+            false
+        }
+    }
+    if !log_ready {
+        return false
+    }
     st.log_file = log_path.clone()
     st.log_byte_pos = 0u64
     let cmdline = wz_build_cmd_redirect(prog, args, log_path)
@@ -405,7 +417,7 @@ priv fn wz_pump_log_file(mut st: WizardState) needs { std.sys.Fs } {
     let chunk: str = text[0u64..last_nl]
     let lines = std.text.lines(chunk)
     for i in 0u64..lines.len() {
-        let l = infamous_installer.util.trim_trailing_cr(lines[i])
+        let l: str = infamous_installer.util.trim_trailing_cr(lines[i]).clone()
         if l.len() == 0u64 { continue }
         let t = l.trim()
         if t.starts_with("==> ") {
@@ -420,7 +432,7 @@ priv fn wz_pump_log_file(mut st: WizardState) needs { std.sys.Fs } {
         } else if t.starts_with("Lifting") || t.contains("lifted ") || t.starts_with("Writing") {
             st.phase_detail = t.clone()
         }
-        wz_log(mut st, l.clone())
+        wz_log(mut st, l)
     }
 }
 
@@ -485,7 +497,18 @@ priv fn wz_step_jobs(mut st: WizardState) needs { std.sys.Env, std.sys.Fs, std.s
             st.error_msg = "Install location cannot be empty."
             return
         }
-        let _ = try std.sys.Fs.make_dir_all(dest)
+        let mk_err: Option<std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(dest)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if mk_err is .Some(e) {
+            st.stage = STAGE_FAILED
+            st.error_msg = "Could not create install folder: ${infamous_installer.util.io_err_msg(e)}"
+            wz_log(mut st, "ERROR: ${st.error_msg}")
+            return
+        }
         if st.has_payload {
             let res: Result<u64, str> = try {
                 let placed = infamous_installer.setup.place_files(.Embedded(st.self_exe.clone()), dest)?
@@ -519,18 +542,31 @@ priv fn wz_step_jobs(mut st: WizardState) needs { std.sys.Env, std.sys.Fs, std.s
                     }
                     match exp_res {
                         .Ok(cnt) => {
-                            let _ = try infamous_installer.util.copy_file(
-                                infamous_installer.util.join_slash(st.self_dir, "inFamous.exe"),
-                                infamous_installer.util.join_slash(dest, "inFamous.exe"),
-                            )
-                            let _ = try infamous_installer.util.copy_file(
-                                infamous_installer.util.join_slash(st.self_dir, "SDL3.dll"),
-                                infamous_installer.util.join_slash(dest, "SDL3.dll"),
-                            )
-                            let _ = try infamous_installer.util.copy_file(
-                                infamous_installer.util.join_slash(st.self_dir, "installer/infamous-installer.exe"),
-                                infamous_installer.util.join_slash(dest, "installer/infamous-installer.exe"),
-                            )
+                            let copied_all = try {
+                                infamous_installer.util.copy_file(
+                                    infamous_installer.util.join_slash(st.self_dir, "inFamous.exe"),
+                                    infamous_installer.util.join_slash(dest, "inFamous.exe"),
+                                )?
+                                infamous_installer.util.copy_file(
+                                    infamous_installer.util.join_slash(st.self_dir, "SDL3.dll"),
+                                    infamous_installer.util.join_slash(dest, "SDL3.dll"),
+                                )?
+                                infamous_installer.util.copy_file(
+                                    infamous_installer.util.join_slash(st.self_dir, "installer/infamous-installer.exe"),
+                                    infamous_installer.util.join_slash(dest, "installer/infamous-installer.exe"),
+                                )?
+                                true
+                            } catch {
+                                infamous_installer.util.InstallError { msg } => {
+                                    st.stage = STAGE_FAILED
+                                    st.error_msg = "Copying portable files failed: $msg"
+                                    wz_log(mut st, "ERROR: ${st.error_msg}")
+                                    false
+                                }
+                            }
+                            if !copied_all {
+                                return
+                            }
                             wz_log(mut st, "Copied $cnt portable port files to $dest")
                         }
                         .Err(msg) => {
@@ -636,10 +672,22 @@ priv fn wz_step_jobs(mut st: WizardState) needs { std.sys.Env, std.sys.Fs, std.s
         if st.has_payload {
             let dst_setup = infamous_installer.util.join_slash(dest, "$GAME_TITLE Setup.exe")
             if !infamous_installer.util.is_file(dst_setup) {
-                let _ = try infamous_installer.util.copy_file(st.self_exe, dst_setup)
+                let self_saved = try {
+                    infamous_installer.util.copy_file(st.self_exe, dst_setup)?
+                    true
+                } catch {
+                    infamous_installer.util.InstallError { msg } => {
+                        wz_log(mut st, "Warning: could not copy setup launcher: $msg")
+                        false
+                    }
+                }
+                let _ = self_saved
             }
         }
-        let sc_logs = infamous_installer.setup.create_install_shortcuts(dest, GAME_TITLE, st.desktop_shortcut, st.start_menu)
+        let sc_logs = infamous_installer.setup.create_install_shortcuts(dest, GAME_TITLE, infamous_installer.setup.ShortcutOptions {
+            desktop: st.desktop_shortcut,
+            start_menu: st.start_menu,
+        })
         for i in 0u64..sc_logs.len() {
             wz_log(mut st, sc_logs[i])
         }
@@ -1028,8 +1076,7 @@ pub fn run_win32_wizard(
 
     let st = WizardState.new(self_exe, self_dir, has_payload, payload_count, payload_bytes)
     let fb = ps3_rsx_backend.SoftwareFramebuffer.new(SW_W.to_u32(), SW_H.to_u32())
-    let bgra = Vec.with_capacity<u8>((SW_W * SW_H * 4i32).to_u64())
-    for _ in 0u64..((SW_W * SW_H * 4i32).to_u64()) { bgra.push(0u8) }
+    let bgra = std.bytes.Bytes.zeroed((SW_W * SW_H * 4i32).to_u64()).into_vec()
     let bmi = make_bmi_topdown(SW_W, SW_H)
 
     let hits = render_wizard(mut fb, st)

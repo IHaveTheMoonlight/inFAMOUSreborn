@@ -286,7 +286,7 @@ test "toml reports line numbers and rejects duplicate keys" {
 
     let dup_failed = false
     let _ = infamous_installer.toml.parse("a = 1\na = 2\n") catch {
-        _ => {
+        infamous_installer.toml.TomlError { .. } => {
             dup_failed = true
             infamous_installer.toml.TomlTable.new()
         }
@@ -407,7 +407,7 @@ test "unified diff roundtrips small, CRLF, no-NL, repeated lines, and EOL conver
         }
     }
     let pr = infamous_installer.diff.make_patch(old_b.view_of(), new_b.view_of(), "f", 3)
-    let p_str = bytes_to_str(pr.bytes.clone())
+    let p_str = bytes_to_str(pr.bytes)
     assert p_str.starts_with("# eol lf\n")
     assert pr.stats.added_lines == 1
     assert pr.bytes.len() < 200
@@ -421,7 +421,7 @@ test "unified diff roundtrips small, CRLF, no-NL, repeated lines, and EOL conver
     let patch = infamous_installer.diff.make_patch(base_old.view_of(), base_new.view_of(), "f", 1)
     let rejected = false
     let _ = infamous_installer.diff.apply_patch(bad_old.view_of(), patch.bytes.view_of()) catch {
-        _ => {
+        infamous_installer.util.InstallError { .. } => {
             rejected = true
             let empty_v: Vec<u8> = []
             empty_v
@@ -807,7 +807,12 @@ forbid = ["**/*skate*"]
         infamous_installer.util.write_text(infamous_installer.util.join_slash(root, "port/gen/b.txt"), "created\n")?
         infamous_installer.util.write_text(infamous_installer.util.join_slash(fresh, "port/gen/c.txt"), "drop\n")?
 
-        let findings = infamous_installer.pipeline.build_patch_set(m, fresh, root, inst, "abc")?
+        let findings = infamous_installer.pipeline.build_patch_set(m, infamous_installer.pipeline.PatchSetArgs {
+            fresh: fresh.clone(),
+            root: root.clone(),
+            installer_dir: inst.clone(),
+            eboot_sha: "abc",
+        })?
         assert findings.len() == 0
         assert infamous_installer.util.is_file(infamous_installer.util.join_slash(inst, "generated.lock"))
 
@@ -846,7 +851,7 @@ forbid = ["**/*skate*"]
         infamous_installer.util.write_text(infamous_installer.util.join_slash(root, "skate_mod.cpp"), "bad")?
         let blocked = false
         let _ = infamous_installer.pipeline.export_files(m, root, []) catch {
-            _ => {
+            infamous_installer.util.InstallError { .. } => {
                 blocked = true
                 let empty_s: Vec<str> = []
                 empty_s

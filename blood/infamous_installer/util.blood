@@ -106,9 +106,29 @@ pub fn ends_with_ci(s: str, suffix: str) -> bool {
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
-    std.bytes.eq(a, b)
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let av = std.simd.u8x32.load_slice(a, i)
+        let bv = std.simd.u8x32.load_slice(b, i)
+        if std.simd.boolx32.bitmask(av != bv) != 0u32 {
+            return false
+        }
+        i += 32u64
+    }
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
     let plen = prefix.len()
@@ -141,6 +161,7 @@ pub fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
     true
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn bytes_contains_sub(hay: [u8], needle: [u8]) -> bool {
     let nlen = needle.len()
@@ -165,7 +186,7 @@ pub fn bytes_contains_sub(hay: [u8], needle: [u8]) -> bool {
                 let m = bits
                 while m != 0u32 {
                     let pos = base + std.u32.trailing_zeros(m).to_u64()
-                    if nlen == 1u64 || std.bytes.eq(hay[pos..(pos + nlen)], needle) {
+                    if nlen == 1u64 || bytes_eq(hay[pos..(pos + nlen)], needle) {
                         return true
                     }
                     m = m & (m - 1u32)
@@ -173,7 +194,7 @@ pub fn bytes_contains_sub(hay: [u8], needle: [u8]) -> bool {
             }
             i += 32u64
         } else {
-            if hay[i] == b0 && (nlen == 1u64 || std.bytes.eq(hay[i..(i + nlen)], needle)) {
+            if hay[i] == b0 && (nlen == 1u64 || bytes_eq(hay[i..(i + nlen)], needle)) {
                 return true
             }
             i += 1u64
@@ -316,10 +337,26 @@ pub fn strip_underscores(s: str) -> str {
     let raw: [u8] = s
     let n = raw.len()
     let b = std.bytes.Bytes.with_capacity(n)
+    let us_v = std.simd.u8x32.splat(95u8)
     let i: u64 = 0u64
     while i < n {
+        if i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(raw, i)
+            let mask = std.simd.boolx32.bitmask(v == us_v)
+            if mask == 0u32 {
+                b.push_bytes(raw[i..(i + 32u64)])
+                i += 32u64
+                continue
+            }
+            let stop = i + std.u32.trailing_zeros(mask).to_u64()
+            if stop > i {
+                b.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+        }
         let c = raw[i]
-        if c != '_' {
+        if c != 95u8 {
             b.push_byte(c)
         }
         i += 1u64
@@ -363,11 +400,27 @@ pub fn to_forward_slashes(p: str) -> str {
     let raw: [u8] = p
     let n = raw.len()
     let b = std.bytes.Bytes.with_capacity(n)
+    let bs_v = std.simd.u8x32.splat(92u8)
     let i: u64 = 0u64
     while i < n {
+        if i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(raw, i)
+            let mask = std.simd.boolx32.bitmask(v == bs_v)
+            if mask == 0u32 {
+                b.push_bytes(raw[i..(i + 32u64)])
+                i += 32u64
+                continue
+            }
+            let stop = i + std.u32.trailing_zeros(mask).to_u64()
+            if stop > i {
+                b.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+        }
         let c = raw[i]
-        if c == '\\' {
-            b.push_byte('/')
+        if c == 92u8 {
+            b.push_byte(47u8)
         } else {
             b.push_byte(c)
         }
@@ -554,17 +607,21 @@ pub fn absolute_with_cwd(p: str, cwd: str) -> str {
 // Glob matching (** = any segments, * / ? inside one segment, trailing / = dir/**)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn seg_match_bytes(p: [u8], s: [u8]) -> bool {
     let pi: u64 = 0
     let si: u64 = 0
+    let plen = p.len()
+    let slen = s.len()
     let has_star = false
     let star: u64 = 0
     let mark: u64 = 0
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == '?' || std.text.ascii_lower(p[pi]) == std.text.ascii_lower(s[si])) {
+    while si < slen {
+        if pi < plen && (p[pi] == '?' || std.text.ascii_lower(p[pi]) == std.text.ascii_lower(s[si])) {
             pi += 1
             si += 1
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < plen && p[pi] == '*' {
             has_star = true
             star = pi
             mark = si
@@ -577,10 +634,10 @@ priv fn seg_match_bytes(p: [u8], s: [u8]) -> bool {
             return false
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < plen && p[pi] == '*' {
         pi += 1
     }
-    pi == p.len()
+    pi == plen
 }
 
 priv fn split_nonempty_slash(s: str) -> Vec<str> {
@@ -611,11 +668,11 @@ priv fn segs_match_at(pat: Vec<str>, pi: u64, segs: Vec<str>, si: u64) -> bool {
     if si >= segs.len() {
         return false
     }
-    let pb = std.bytes.Bytes.with_capacity(pat[pi].len())
-    pb.push_str(pat[pi])
-    let sb = std.bytes.Bytes.with_capacity(segs[si].len())
-    sb.push_str(segs[si])
-    if seg_match_bytes(pb.view_of(), sb.view_of()) {
+    let pseg = pat[pi]
+    let sseg = segs[si]
+    let pb: [u8] = pseg
+    let sb: [u8] = sseg
+    if seg_match_bytes(pb, sb) {
         segs_match_at(pat, pi + 1, segs, si + 1)
     } else {
         false
@@ -652,11 +709,11 @@ priv fn may_match_below_at(pat: Vec<str>, pi: u64, dir: Vec<str>, di: u64) -> bo
     if pat[pi] == "**" {
         return true
     }
-    let pb = std.bytes.Bytes.with_capacity(pat[pi].len())
-    pb.push_str(pat[pi])
-    let db = std.bytes.Bytes.with_capacity(dir[di].len())
-    db.push_str(dir[di])
-    if seg_match_bytes(pb.view_of(), db.view_of()) {
+    let pseg = pat[pi]
+    let dseg = dir[di]
+    let pb: [u8] = pseg
+    let db: [u8] = dseg
+    if seg_match_bytes(pb, db) {
         may_match_below_at(pat, pi + 1, dir, di + 1)
     } else {
         false
@@ -889,6 +946,15 @@ pub fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { InstallError }
     fail err("copying $src -> $dst: ${io_err_msg(e1)}$hint")
 }
 
+pub fn copy_file_quiet(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    try {
+        copy_file(src, dst)?
+        true
+    } catch {
+        InstallError { .. } => false
+    }
+}
+
 pub fn remove_file_quiet(p: str) needs { std.sys.Fs } {
     let removed = try {
         std.sys.Fs.remove(p)?
@@ -1052,6 +1118,8 @@ pub fn env_list_get(env_list: [(str, str)], name: str) -> Option<str> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn env_entry_ok(k: str, v: str) -> bool {
     let kb: [u8] = k
     let vb: [u8] = v

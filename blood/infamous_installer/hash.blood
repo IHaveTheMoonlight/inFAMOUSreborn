@@ -152,11 +152,9 @@ pub fn Sha256.finish(mut st: Sha256) -> [u8; 32] {
             zi += 1u64
         }
         compress_block(mut st.h, st.buf[..], 0u64)
-        let z16 = std.simd.u8x16.splat(0u8)
-        std.simd.u8x16.store(z16, mut st.buf, 0u64)
-        std.simd.u8x16.store(z16, mut st.buf, 16u64)
-        std.simd.u8x16.store(z16, mut st.buf, 32u64)
-        std.simd.u8x16.store(z16, mut st.buf, 48u64)
+        let z32 = std.simd.u8x32.splat(0u8)
+        std.simd.u8x32.store(z32, mut st.buf, 0u64)
+        std.simd.u8x32.store(z32, mut st.buf, 32u64)
     } else {
         let zi = next
         while zi < 56u64 {

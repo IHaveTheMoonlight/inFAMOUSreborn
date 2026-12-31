@@ -44,32 +44,47 @@ pub fn TomlTable.new() -> TomlTable {
     TomlTable { entries: [] }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TomlTable.len(t: TomlTable) -> u64 {
     t.entries.len()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TomlTable.is_empty(t: TomlTable) -> bool {
     t.entries.len() == 0
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TomlTable.find_index(t: TomlTable, key: str) -> Option<u64> {
-    for i in 0u64..t.entries.len() {
+    let n = t.entries.len()
+    let i: u64 = 0u64
+    while i < n {
         if t.entries[i].key == key {
             return .Some(i)
         }
+        i += 1u64
     }
     .None
 }
 
+@inline(always)
 pub fn TomlTable.contains(t: TomlTable, key: str) -> bool {
     t.find_index(key) is .Some(_)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TomlTable.get_view(t: TomlTable, key: str) -> Option<view TomlValue> from { t } {
-    for i in 0u64..t.entries.len() {
+    let n = t.entries.len()
+    let i: u64 = 0u64
+    while i < n {
         if t.entries[i].key == key {
             return .Some(t.entries[i].value)
         }
+        i += 1u64
     }
     .None
 }
@@ -154,6 +169,8 @@ priv fn Parser.fail_here(p: Parser, move msg: str) -> TomlError {
     TomlError { line: p.line, msg }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn Parser.peek(p: Parser) -> Option<u8> {
     if p.pos < p.bytes.len() {
         .Some(p.bytes.byte(p.pos))
@@ -162,6 +179,8 @@ priv fn Parser.peek(p: Parser) -> Option<u8> {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn Parser.peek_at(p: Parser, offset: u64) -> Option<u8> {
     let idx = p.pos + offset
     if idx < p.bytes.len() {
@@ -171,28 +190,29 @@ priv fn Parser.peek_at(p: Parser, offset: u64) -> Option<u8> {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn Parser.bump(mut p: Parser) -> Option<u8> {
     if p.pos >= p.bytes.len() {
         return .None
     }
     let c = p.bytes.byte(p.pos)
     p.pos += 1
-    if c == '\n' {
+    if c == 10u8 {
         p.line += 1
     }
     .Some(c)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn Parser.starts_with(p: Parser, lit: str) -> bool {
-    if p.pos + lit.len() > p.bytes.len() {
+    let lraw: [u8] = lit
+    let llen = lraw.len()
+    if p.pos + llen > p.bytes.len() {
         return false
     }
-    for i in 0u64..lit.len() {
-        if p.bytes.byte(p.pos + i) != lit.byte(i) {
-            return false
-        }
-    }
-    true
+    infamous_installer.util.bytes_eq(p.bytes.view_of()[p.pos..(p.pos + llen)], lraw)
 }
 
 priv fn Parser.ws(mut p: Parser) {
@@ -414,6 +434,8 @@ priv fn Parser.multiline_literal_string(mut p: Parser) -> str fails { TomlError 
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_bare_key_char(c: u8) -> bool {
     std.text.is_ascii_alnum(c) || c == '_' || c == '-'
 }
@@ -737,9 +759,9 @@ pub fn parse(src: str) -> TomlTable fails { TomlError } {
             }
             p.eol()?
             if is_array {
-                insert_path(mut root, path.clone(), .Table(TomlTable.new()), p.line, true)?
+                insert_path(mut root, path, .Table(TomlTable.new()), p.line, true)?
             } else {
-                ensure_table_path(mut root, path.clone(), 0, p.line)?
+                ensure_table_path(mut root, path, 0, p.line)?
             }
             current = path
             continue
@@ -770,14 +792,20 @@ pub fn parse(src: str) -> TomlTable fails { TomlError } {
 // Serializer
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_plain_key(k: str) -> bool {
-    if k.len() == 0 {
+    let raw: [u8] = k
+    let n = raw.len()
+    if n == 0 {
         return false
     }
-    for i in 0u64..k.len() {
-        if !is_bare_key_char(k.byte(i)) {
+    let i: u64 = 0u64
+    while i < n {
+        if !is_bare_key_char(raw[i]) {
             return false
         }
+        i += 1u64
     }
     true
 }

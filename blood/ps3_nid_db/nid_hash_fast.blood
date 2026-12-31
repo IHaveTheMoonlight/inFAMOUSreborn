@@ -67,6 +67,7 @@ priv fn nid_fast_valid_mask(mask: u32) -> bool {
 // Lookup `needle` in an open-addressed NID table.
 // Returns 1 on hit (writes vals[slot] to out_val[0]), 0 on miss, or -1 for
 // invalid mask/table/output storage or out-of-bounds slices.
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_nid_hash_probe_u32(
@@ -110,6 +111,7 @@ pub fn native_nid_hash_probe_u32(
 // Insert or overwrite `key -> val` using the same probing scheme as probe.
 // Returns 1 when inserted/updated, 0 when the table is full, or -1 for an
 // invalid key/mask/table or out-of-bounds slices.
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_nid_hash_insert_u32(

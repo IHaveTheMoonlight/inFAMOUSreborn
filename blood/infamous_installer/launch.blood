@@ -39,7 +39,7 @@ pub fn parse_launch_txt(root: str, txt: str) -> LaunchConfig fails { infamous_in
         if l.len() == 0 || l.starts_with("#") {
             continue
         }
-        let pair = std.text.split_once(l, "=") catch { _ => continue }
+        let pair = std.text.split_once(l, "=") catch { std.NotFound => continue }
         match pair.before {
             "exe" => exe = .Some(resolve_rel(root, pair.after)),
             "cwd" => cwd = .Some(resolve_rel(root, pair.after)),
@@ -47,7 +47,7 @@ pub fn parse_launch_txt(root: str, txt: str) -> LaunchConfig fails { infamous_in
             "stdout" => out_log = .Some(pair.after),
             "stderr" => err_log = .Some(pair.after),
             "env" => {
-                let kv = std.text.split_once(pair.after, "=") catch { _ => continue }
+                let kv = std.text.split_once(pair.after, "=") catch { std.NotFound => continue }
                 env.push(infamous_installer.manifest.KvPair { key: kv.before, value: kv.after })
             }
             _ => {}
@@ -200,16 +200,23 @@ pub struct Features {
     pub fsr: bool
 }
 
+priv const DLSS_NEEDLE: [u8; 13] = [
+    68u8, 76u8, 83u8, 83u8, 32u8, 81u8, 117u8, 97u8,
+    108u8, 105u8, 116u8, 121u8, 0u8,
+]
+
+priv const FSR_NEEDLE: [u8; 12] = [
+    70u8, 83u8, 82u8, 32u8, 81u8, 117u8, 97u8, 108u8,
+    105u8, 116u8, 121u8, 0u8,
+]
+
+@budget(max_heap_allocs: 0)
 pub fn scan_features_bytes(data: [u8]) -> Features {
-    let dlss_nd = std.bytes.Bytes.new()
-    dlss_nd.push_str("DLSS Quality")
-    dlss_nd.push_byte(0u8)
-    let fsr_nd = std.bytes.Bytes.new()
-    fsr_nd.push_str("FSR Quality")
-    fsr_nd.push_byte(0u8)
+    let dlss_nd: [u8] = DLSS_NEEDLE
+    let fsr_nd: [u8] = FSR_NEEDLE
     Features {
-        dlss: infamous_installer.util.bytes_contains_sub(data, dlss_nd.view_of()),
-        fsr: infamous_installer.util.bytes_contains_sub(data, fsr_nd.view_of()),
+        dlss: infamous_installer.util.bytes_contains_sub(data, dlss_nd),
+        fsr: infamous_installer.util.bytes_contains_sub(data, fsr_nd),
     }
 }
 
@@ -247,17 +254,30 @@ pub fn parse_features_cache(txt: str, expected_stamp: str) -> Option<Features> {
 }
 
 pub fn scan_features_file(exe_path: str, cache_path: str) -> Features needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(exe_path) catch { _ => return Features { dlss: false, fsr: false } }
+    let st = std.sys.Fs.stat(exe_path) catch { std.sys.IoError { .. } => return Features { dlss: false, fsr: false } }
     let stamp = "${st.len} ${st.modified.ns}"
-    let cached = std.sys.Fs.read_text(cache_path) catch { _ => "" }
-    if cached.len() > 0 {
-        if parse_features_cache(cached, stamp) is .Some(f) {
+    let cached: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cache_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed => .None,
+    }
+    if cached is .Some(c) {
+        if parse_features_cache(c, stamp) is .Some(f) {
             return f
         }
     }
-    let data = std.sys.Fs.read(exe_path) catch { _ => return Features { dlss: false, fsr: false } }
+    let data = std.sys.Fs.read(exe_path) catch { std.sys.IoError { .. } => return Features { dlss: false, fsr: false } }
     let f = scan_features_bytes(data.view_of())
-    let _ = try infamous_installer.util.write_text(cache_path, format_features_cache(stamp, f))
+    let saved = try {
+        infamous_installer.util.write_text(cache_path, format_features_cache(stamp, f))?
+        true
+    } catch {
+        infamous_installer.util.InstallError { .. } => false
+    }
+    if saved {
+        return f
+    }
     f
 }
 

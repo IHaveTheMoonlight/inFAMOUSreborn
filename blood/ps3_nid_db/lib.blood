@@ -112,6 +112,7 @@ pub fn compute_nid(name: str) -> u32 {
 
 /// Compute a 32-bit PS3 NID using a custom salt suffix (for non-default libraries).
 /// Streams `name || suffix` through the stack-resident SHA-1 path (zero heap).
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn compute_nid_ex(name: str, suffix: [u8]) -> u32 {
@@ -290,6 +291,7 @@ pub fn NidDatabase.lookup_mod_name(db: NidDatabase, module: str, name: str) -> O
 }
 
 /// Check whether a module exists in the database (including PRX umbrella aliases).
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn NidDatabase.has_module(db: NidDatabase, module: str) -> bool {
     if db.module_seen.contains_str(module) {

@@ -583,13 +583,19 @@ priv fn is_plain_in(plain: Vec<PlainRange>, s: u64) -> bool {
     if n == 0 {
         return true
     }
-    let i: u64 = 0u64
-    while i < n {
-        let r = plain[i]
-        if s >= r.first.to_u64() && s <= r.last.to_u64() {
+    // parse_plain_regions validates that ranges are strictly ascending and disjoint.
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let r = plain[mid]
+        if s < r.first.to_u64() {
+            hi = mid
+        } else if s > r.last.to_u64() {
+            lo = mid + 1u64
+        } else {
             return true
         }
-        i += 1u64
     }
     false
 }

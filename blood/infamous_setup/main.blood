@@ -82,7 +82,7 @@ priv fn run_cli_setup(
             preview_out = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--page" && i + 1u64 < args.len() {
-            preview_page = (infamous_installer.util.parse_u64_radix(args[i + 1u64], 10u8) catch { _ => 0u64 }).to_i32()
+            preview_page = (infamous_installer.util.parse_u64_radix(args[i + 1u64], 10u8) catch { infamous_installer.util.InstallError { .. } => 0u64 }).to_i32()
             i += 2u64
         } else if (a == "--out" || a == "--dest") && i + 1u64 < args.len() {
             dest_opt = .Some(args[i + 1u64].clone())
@@ -138,14 +138,14 @@ priv fn run_cli_setup(
         infamous_installer.util.info("Destination: $dest")
         infamous_installer.util.info("Payload: ${pl.count} files (${infamous_installer.util.human_bytes(pl.len)})")
         let extracted = try {
-            infamous_installer.setup.place_files(.Embedded(self_exe.clone()), dest.clone())?
+            infamous_installer.setup.place_files(.Embedded(self_exe.clone()), dest)?
         } catch {
             infamous_installer.util.InstallError { msg } => {
                 infamous_installer.util.eprintln_str("setup extraction error: $msg")
                 return 1u8
             }
         }
-        let _ = infamous_installer.setup.remove_internal_documents(dest.clone())
+        let _ = infamous_installer.setup.remove_internal_documents(dest)
         infamous_installer.util.info("Extracted ${extracted.len()} files cleanly to $dest.")
     }
 

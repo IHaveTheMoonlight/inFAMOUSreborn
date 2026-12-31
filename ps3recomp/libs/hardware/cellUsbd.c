@@ -59,8 +59,9 @@ s32 cellUsbdInit(void)
     log_usbd_init();
     if (USBD_UNLIKELY(s_initialized))
         return (s32)CELL_USBD_ERROR_ALREADY_INITIALIZED;
+    /* Every reader/writer of s_ldd_ops is bounded by s_ldd_count, so resetting
+     * the count retires the table without clearing 8 unused pointers. */
     s_ldd_count = 0;
-    memset(s_ldd_ops, 0, sizeof(s_ldd_ops));
     s_initialized = 1;
     return CELL_OK;
 }

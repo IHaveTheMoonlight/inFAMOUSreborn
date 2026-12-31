@@ -288,27 +288,33 @@ static void cam_fill_frame(void)
     const int sq_w = 96;
     int bx = (int)((t * 5u) % (u32)(CAM_W - 96));
     int by = (int)((t * 3u) % (u32)(CAM_H - 96));
-    for (int y = 0; y < CAM_H; y++) {
-        unsigned char* row = dst + (unsigned)y * CAM_W;
-        const unsigned char g = (unsigned char)(y * 255 / CAM_H);
-        const int odd_y = (y & 1) != 0;
-        const unsigned char* tmpl = odd_y ? s_cam_row_odd : s_cam_row_even;
-        unsigned char gbytes[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
-        const int g_off = odd_y ? 1 : 0;
-        gbytes[g_off + 0] = g;
-        gbytes[g_off + 2] = g;
-        gbytes[g_off + 4] = g;
-        gbytes[g_off + 6] = g;
-        uint64_t gmask;
-        memcpy(&gmask, gbytes, sizeof gmask);
-        for (int off = 0; off < CAM_W; off += 8) {
-            uint64_t w;
-            memcpy(&w, tmpl + off, sizeof w);
-            w |= gmask;
-            memcpy(row + off, &w, sizeof w);
+    /* One even/odd row pair per iteration: 16-byte chunks, direct byte-lane
+     * green mask (no per-row stack array/memcpy), no template branch. */
+    for (int y = 0; y < CAM_H; y += 2) {
+        unsigned char* row0 = dst + (unsigned)y * CAM_W;
+        unsigned char* row1 = row0 + CAM_W;
+        const unsigned char g0 = (unsigned char)(y * 255 / CAM_H);
+        const unsigned char g1 = (unsigned char)((y + 1) * 255 / CAM_H);
+        const uint64_t gm0 = (uint64_t)g0 * 0x0001000100010001ULL;
+        const uint64_t gm1 = (uint64_t)g1 * 0x0100010001000100ULL;
+        for (int off = 0; off < CAM_W; off += 16) {
+            uint64_t e0, e1, o0, o1;
+            memcpy(&e0, s_cam_row_even + off, sizeof e0);
+            memcpy(&e1, s_cam_row_even + off + 8, sizeof e1);
+            memcpy(&o0, s_cam_row_odd + off, sizeof o0);
+            memcpy(&o1, s_cam_row_odd + off + 8, sizeof o1);
+            e0 |= gm0; e1 |= gm0;
+            o0 |= gm1; o1 |= gm1;
+            memcpy(row0 + off, &e0, sizeof e0);
+            memcpy(row0 + off + 8, &e1, sizeof e1);
+            memcpy(row1 + off, &o0, sizeof o0);
+            memcpy(row1 + off + 8, &o1, sizeof o1);
         }
-        if (y >= by && y < by + sq_w)
-            memset(row + bx, 250, (size_t)sq_w);
+    }
+    /* Square overlay after the gradient fill: same byte span, no per-row branch. */
+    unsigned char* sq = dst + (unsigned)by * CAM_W + bx;
+    for (int y = 0; y < sq_w; y++) {
+        memset(sq + (unsigned)y * CAM_W, 250, (size_t)sq_w);
     }
 }
 

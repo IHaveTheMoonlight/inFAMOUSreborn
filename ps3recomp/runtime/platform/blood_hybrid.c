@@ -327,6 +327,15 @@ static unsigned long long s_fallbacks = 0;
 #define BH_HOT
 #endif
 
+/* Keep the per-thread stat-slot pointer in the static TLS block on ELF targets
+ * so registered wrappers read it with one %fs-relative load instead of a
+ * general-dynamic __tls_get_addr call. */
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__ELF__)
+#define BH_TLS_MODEL __attribute__((tls_model("initial-exec")))
+#else
+#define BH_TLS_MODEL
+#endif
+
 /* Cache-line-isolated per-thread call counters (eliminates cross-core false sharing
  * and lost increments; doubles as the single TLS handle for Blood thread registration). */
 enum {
@@ -359,7 +368,7 @@ static int s_stat_slot_count = 0;
 
 /* Single TLS pointer: NULL before thread registration, private slot for threads 0..63,
  * or &s_stat_overflow for threads 64+. */
-static _Thread_local BhStatSlot* s_tls_stats = NULL;
+static _Thread_local BhStatSlot* s_tls_stats BH_TLS_MODEL = NULL;
 
 static BH_COLD_NOINLINE BhStatSlot* bh_register_thread_slow(void) {
     fn_blood_thread_t enter_fn = (fn_blood_thread_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_thread_enter);
@@ -1796,21 +1805,27 @@ static BH_COLD_NOINLINE void* bh_fast_kernel_ptr_slow(blood_fast_table_id tbl, u
     return s_fast_tables[tbl][slot];
 }
 
-BH_HOT void* blood_hybrid_fast_kernel_ptr(blood_fast_table_id tbl, u32 slot) {
-    /* Resolved-table hot path: no atomics and no init check once populated. */
-    if (__builtin_expect((unsigned)tbl < (unsigned)BLOOD_FTBL_COUNT &&
-                         slot < BH_FAST_TABLE_MAX_SLOTS, 1)) {
+/* Inline core shared by the exported dispatcher and the local convenience
+ * wrappers: a single combined range branch, plain table load, one null check. */
+static inline void* bh_fast_kernel_ptr_inline(blood_fast_table_id tbl, u32 slot) {
+    if (__builtin_expect(((unsigned)tbl < (unsigned)BLOOD_FTBL_COUNT) &
+                         (slot < BH_FAST_TABLE_MAX_SLOTS), 1)) {
         void* fn = s_fast_tables[tbl][slot];
         if (__builtin_expect(fn != NULL, 1)) return fn;
     }
     return bh_fast_kernel_ptr_slow(tbl, slot);
 }
 
+BH_HOT void* blood_hybrid_fast_kernel_ptr(blood_fast_table_id tbl, u32 slot) {
+    /* Resolved-table hot path: no atomics and no init check once populated. */
+    return bh_fast_kernel_ptr_inline(tbl, slot);
+}
+
 int blood_hybrid_zlib_inflate_stream_fast(const u8* src, u32 src_len,
                                           u8* dst, u32 dst_cap, u32* out_written) {
     if (!src || !dst || !out_written) return 0;
     fn_blood_zlib_inflate_fast_t fn =
-        (fn_blood_zlib_inflate_fast_t)blood_hybrid_fast_kernel_ptr(BLOOD_FTBL_NET_CRYPTO, 1u);
+        (fn_blood_zlib_inflate_fast_t)bh_fast_kernel_ptr_inline(BLOOD_FTBL_NET_CRYPTO, 1u);
     if (!fn) return 0;
     uint32_t w = 0u;
     int32_t rc = fn(src, (size_t)src_len, src_len, dst, (size_t)dst_cap, dst_cap, &w, 1u);
@@ -1823,7 +1838,7 @@ int blood_hybrid_lz4_decompress_block_fast(const u8* src, u32 src_len,
                                            u8* dst, u32 dst_cap, u32* out_written) {
     if (!src || !dst || !out_written) return 0;
     fn_blood_lz4_decomp_fast_t fn =
-        (fn_blood_lz4_decomp_fast_t)blood_hybrid_fast_kernel_ptr(BLOOD_FTBL_NET_CRYPTO, 2u);
+        (fn_blood_lz4_decomp_fast_t)bh_fast_kernel_ptr_inline(BLOOD_FTBL_NET_CRYPTO, 2u);
     if (!fn) return 0;
     uint32_t w = 0u;
     int32_t rc = fn(src, (size_t)src_len, src_len, dst, (size_t)dst_cap, dst_cap, &w, 1u);
@@ -1835,7 +1850,7 @@ int blood_hybrid_lz4_decompress_block_fast(const u8* src, u32 src_len,
 int blood_hybrid_crc32c_fast(const u8* data, u32 len, u32 init_crc, u32* out_crc) {
     if (!data || !out_crc) return 0;
     fn_blood_crc32c_fast_t fn =
-        (fn_blood_crc32c_fast_t)blood_hybrid_fast_kernel_ptr(BLOOD_FTBL_PAD_CRC_OLA, 6u);
+        (fn_blood_crc32c_fast_t)bh_fast_kernel_ptr_inline(BLOOD_FTBL_PAD_CRC_OLA, 6u);
     if (!fn) return 0;
     *out_crc = (u32)fn(data, (size_t)len, len, init_crc);
     return 1;
@@ -1844,7 +1859,7 @@ int blood_hybrid_crc32c_fast(const u8* data, u32 len, u32 init_crc, u32* out_crc
 int blood_hybrid_sha256_fast(const u8* data, u32 len, u8 out_digest32[32]) {
     if (!data || !out_digest32) return 0;
     fn_blood_sha256_fast_t fn =
-        (fn_blood_sha256_fast_t)blood_hybrid_fast_kernel_ptr(BLOOD_FTBL_RSX_CULL, 11u);
+        (fn_blood_sha256_fast_t)bh_fast_kernel_ptr_inline(BLOOD_FTBL_RSX_CULL, 11u);
     if (!fn) return 0;
     return fn(data, (size_t)len, len, out_digest32, 32u) >= 0 ? 1 : 0;
 }

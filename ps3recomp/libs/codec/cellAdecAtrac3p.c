@@ -38,6 +38,22 @@ typedef struct {
 } Atrac3pSlot;
 
 static Atrac3pSlot s_slots[ATRAC3P_MAX_HANDLES];
+static u32 s_slots_used;
+
+static inline int atrac3p_ctz32(u32 v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(v);
+#else
+    int n = 0;
+    if ((v & 0xFFFFu) == 0u) { n += 16; v >>= 16; }
+    if ((v & 0xFFu) == 0u)   { n += 8;  v >>= 8;  }
+    if ((v & 0xFu) == 0u)    { n += 4;  v >>= 4;  }
+    if ((v & 0x3u) == 0u)    { n += 2;  v >>= 2;  }
+    if ((v & 0x1u) == 0u)    { n += 1; }
+    return n;
+#endif
+}
 
 static PPU_MEM_NOINLINE void atrac3p_log_open(void)
 {
@@ -49,12 +65,16 @@ static PPU_MEM_NOINLINE void atrac3p_log_close(CellAdecAtrac3pHandle handle)
     printf("[cellAdecAtrac3p] Close(%u)\n", handle);
 }
 
-static int atrac3p_alloc(void)
+static inline int atrac3p_alloc(void)
 {
-    for (int i = 0; i < ATRAC3P_MAX_HANDLES; i++) {
-        if (!s_slots[i].in_use) return i;
-    }
-    return -1;
+    const u32 free_mask = ~s_slots_used & ((1u << ATRAC3P_MAX_HANDLES) - 1u);
+    return free_mask ? atrac3p_ctz32(free_mask) : -1;
+}
+
+static PPU_MEM_NOINLINE void atrac3p_write_pcm_info_slow(u32 ea, const u32* words)
+{
+    for (u32 i = 0; i < 4u; i++)
+        vm_write32(ea + i * 4u, words[i]);
 }
 
 /* Write the 16-byte CellAdecAtrac3pPcmInfo block. Common path is one guarded
@@ -62,35 +82,61 @@ static int atrac3p_alloc(void)
  * keep the exact per-word vm_write32 sequence. */
 static inline void atrac3p_write_pcm_info(u32 ea, const Atrac3pSlot* s)
 {
-    const u32 words[4] = { s->channels, s->sampleRate,
-                           CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
+    const u32 ch = s->channels;
+    const u32 sr = s->sampleRate;
     if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
                          vm_block_first_reserved(ea, 16u, NULL))) {
-        for (u32 i = 0; i < 4u; i++)
-            vm_write32(ea + i * 4u, words[i]);
+        const u32 words[4] = { ch, sr, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
+        atrac3p_write_pcm_info_slow(ea, words);
         return;
     }
     u8* dst = vm_ptr8(ea);
 #if defined(ATRAC3P_SIMD_SSSE3)
     const __m128i shuf = _mm_setr_epi8(
         3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12);
-    const __m128i v = _mm_loadu_si128((const __m128i*)(const void*)words);
+    const __m128i v = _mm_setr_epi32((int)ch, (int)sr,
+                                     CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16);
     _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(v, shuf));
 #elif defined(ATRAC3P_SIMD_SSE2)
-    __m128i v = _mm_loadu_si128((const __m128i*)(const void*)words);
+    __m128i v = _mm_setr_epi32((int)ch, (int)sr,
+                               CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16);
     v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
     v = _mm_or_si128(_mm_slli_epi32(v, 16), _mm_srli_epi32(v, 16));
     _mm_storeu_si128((__m128i*)(void*)dst, v);
 #elif defined(ATRAC3P_SIMD_NEON)
+    const u32 words[4] = { ch, sr, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
     const uint32x4_t v = vld1q_u32((const uint32_t*)(const void*)words);
     const uint8x16_t b = vrev32q_u8(vreinterpretq_u8_u32(v));
     vst1q_u32((uint32_t*)(void*)dst, vreinterpretq_u32_u8(b));
 #else
+    const u32 words[4] = { ch, sr, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
     for (u32 i = 0; i < 4u; i++) {
         const u32 raw = ps3_bswap32(words[i]);
         memcpy(dst + i * 4u, &raw, 4);
     }
 #endif
+}
+
+static PPU_MEM_NOINLINE void atrac3p_zero_guest_slow(u32 ea, u32 n)
+{
+    u32 o = 0;
+    for (; o + 4u <= n; o += 4u)
+        vm_write32(ea + o, 0);
+    for (; o < n; o++)
+        vm_write8(ea + o, 0);
+}
+
+/* Silence PCM output through the same block gate as the other decoders:
+ * plain memset when no watch/reservation/coherence hooks are active, exact
+ * per-word stores otherwise. */
+static inline void atrac3p_zero_guest(u32 ea, u32 n)
+{
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         vm_block_first_reserved(ea, n, NULL))) {
+        atrac3p_zero_guest_slow(ea, n);
+        return;
+    }
+    memset(vm_ptr8(ea), 0, n);
 }
 
 /* API */
@@ -104,6 +150,7 @@ s32 cellAdecAtrac3pOpen(const CellAdecAtrac3pConfig* config, CellAdecAtrac3pHand
     if (slot < 0) return (s32)CELL_ADEC_ATRAC3P_ERROR_OUT_OF_MEMORY;
 
     s_slots[slot].in_use = 1;
+    s_slots_used |= (1u << slot);
     if (config) {
         const u32 cfg = GUEST_EA(config);
         s_slots[slot].channels   = vm_read32(cfg + (u32)offsetof(CellAdecAtrac3pConfig, channels));
@@ -124,6 +171,7 @@ s32 cellAdecAtrac3pClose(CellAdecAtrac3pHandle handle)
         return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
 
     s_slots[handle].in_use = 0;
+    s_slots_used &= ~(1u << handle);
     return CELL_OK;
 }
 
@@ -143,7 +191,7 @@ s32 cellAdecAtrac3pDecode(CellAdecAtrac3pHandle handle, const void* au, u32 auSi
         return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
 
     /* Output silence */
-    memset(vm_base + (u32)(uintptr_t)pcmOut, 0, frameBytes);
+    atrac3p_zero_guest((u32)(uintptr_t)pcmOut, frameBytes);
 
     if (info) {
         const u32 ea = GUEST_EA(info);

@@ -75,6 +75,38 @@ static size_t sail_read_guest_str(u32 ea, char* dst, size_t cap)
     return n;
 }
 
+/* Write exactly maxLen bytes (source up to its NUL, then zero padding).
+ * Slow path keeps byte-granular watch/coherence/reservation side effects. */
+static PPU_MEM_NOINLINE void sail_write_guest_str_slow(u32 ea, const char* src,
+                                                       u32 maxLen)
+{
+    u32 i = 0;
+    while (i + 1u < maxLen && src[i]) {
+        vm_write8(ea + i, (u8)src[i]);
+        i++;
+    }
+    while (i < maxLen) {
+        vm_write8(ea + i, 0u);
+        i++;
+    }
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        for (u32 o = 0; o < maxLen; o += 4u)
+            ppu_resv_break_store(ea + o);
+    }
+}
+
+static inline void sail_write_guest_str(u32 ea, const char* src, u32 maxLen)
+{
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         vm_block_first_reserved(ea, maxLen, NULL))) {
+        sail_write_guest_str_slow(ea, src, maxLen);
+        return;
+    }
+    char* dst = (char*)vm_ptr8(ea);
+    strncpy(dst, src, maxLen - 1u);
+    dst[maxLen - 1u] = '\0';
+}
+
 /* Cold diagnostic/trace helpers (kept out of the hot entry points). */
 static PPU_MEM_NOINLINE void sail_log_init(void)
 {
@@ -585,9 +617,7 @@ s32 cellSailDescriptorGetUri(CellSailDescriptorHandle desc, char* uri, u32 maxLe
 {
     if (desc >= MAX_DESCRIPTORS || !s_descs[desc].in_use || !uri || maxLen == 0)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    char* dst = (char*)(vm_base + (u32)(uintptr_t)uri);
-    strncpy(dst, s_descs[desc].uri, maxLen - 1);
-    dst[maxLen - 1] = '\0';
+    sail_write_guest_str((u32)(uintptr_t)uri, s_descs[desc].uri, maxLen);
     return CELL_OK;
 }
 
@@ -612,9 +642,9 @@ s32 cellSailDescriptorGetUri(CellSailDescriptorHandle desc, char* uri, u32 maxLe
 #define SAIL_ADAPTER_CLEAR  0x100u
 
 
-static void sail_zero_guest(u32 ea, u32 n)
+static PPU_MEM_NOINLINE void sail_zero_guest_slow(u32 ea, u32 n)
 {
-    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + n > g_ww_lo)) {
+    if (g_ww_hi && ea < g_ww_hi && (u64)ea + n > g_ww_lo) {
         for (u32 i = 0; i < n; i += 4)
             PS3_WW_CHECK(ea + i, 0u, 4);
     }
@@ -623,6 +653,16 @@ static void sail_zero_guest(u32 ea, u32 n)
         for (u32 i = 0; i < n; i += 4)
             ppu_resv_break_store(ea + i);
     }
+}
+
+static inline void sail_zero_guest(u32 ea, u32 n)
+{
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         vm_block_first_reserved(ea, n, NULL))) {
+        sail_zero_guest_slow(ea, n);
+        return;
+    }
+    memset(vm_ptr8(ea), 0, n);
 }
 
 s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
@@ -697,6 +737,15 @@ s32 cellSailGraphicsAdapterSetPreferredFormat(u32 pSelf, u32 pFormat)
     return CELL_OK;
 }
 
+static PPU_MEM_NOINLINE void sail_copy8_reserved(u32 dst_ea, const u8* src,
+                                                 u32 first_hit)
+{
+    spu_lockline_lock();
+    memcpy(vm_ptr8(dst_ea), src, 8u);
+    vm_block_notify_from(first_hit, dst_ea, 8u);
+    spu_lockline_unlock();
+}
+
 s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
                                      CellSailMemAllocatorFuncs* pFuncs)
 {
@@ -721,10 +770,7 @@ s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
         u8* dst = vm_ptr8(alloc_ea);
         uint32_t first_hit = 0;
         if (PPU_MEM_UNLIKELY(vm_block_first_reserved(alloc_ea, 8u, &first_hit))) {
-            spu_lockline_lock();
-            memcpy(dst, raw8, 8u);
-            vm_block_notify_from(first_hit, alloc_ea, 8u);
-            spu_lockline_unlock();
+            sail_copy8_reserved(alloc_ea, raw8, first_hit);
         } else {
             memcpy(dst, raw8, 8u);
         }

@@ -175,14 +175,19 @@ static PPU_MEM_NOINLINE void adec_log_getpcm_item(CellAdecHandle handle, u32 ite
            handle < MAX_ADEC ? s_adec[handle].hasPcm : -1);
 }
 
+static PPU_MEM_NOINLINE void adec_zero_guest_slow(u32 ea, u32 n)
+{
+    for (u32 o = 0; o < n; o += 4)
+        vm_write32(ea + o, 0);
+}
+
 /* Bulk-zero guest memory on the common path; diagnostics, write-watch and
  * reservations keep the exact per-word vm_write32 side effects. */
 static inline void adec_zero_guest(u32 ea, u32 n)
 {
     if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
                          vm_block_first_reserved(ea, n, NULL))) {
-        for (u32 o = 0; o < n; o += 4)
-            vm_write32(ea + o, 0);
+        adec_zero_guest_slow(ea, n);
         return;
     }
     memset(vm_ptr8(ea), 0, n);
@@ -200,6 +205,12 @@ static inline void adec_bswap32_to_buf(u8* dst, const u32* src, u32 count)
         const __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
         _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u),
                          _mm_shuffle_epi8(v, shuf));
+    }
+    if (i + 2u <= count) {
+        const __m128i v = _mm_loadl_epi64((const __m128i*)(const void*)(src + i));
+        _mm_storel_epi64((__m128i*)(void*)(dst + (size_t)i * 4u),
+                         _mm_shuffle_epi8(v, shuf));
+        i += 2u;
     }
 #elif defined(ADEC_SIMD_SSE2)
     for (; i + 4u <= count; i += 4u) {
@@ -220,6 +231,32 @@ static inline void adec_bswap32_to_buf(u8* dst, const u32* src, u32 count)
         const u32 raw = ps3_bswap32(src[i]);
         memcpy(dst + (size_t)i * 4u, &raw, 4);
     }
+}
+
+/* Slow path for DecodeAu's PcmItem/PCM/BSI writes, kept out of line so the
+ * common path does not carry the per-word write-watch/reservation sequence. */
+static PPU_MEM_NOINLINE void adec_write_pcm_slow(CellAdecHandle handle, u32 it,
+                                                 u32 pcm, u32 bsi, u32 au)
+{
+    adec_zero_guest(pcm, ADEC_PCM_BYTES);
+
+    vm_write32(it + PCMITEM_PCM_HANDLE, (u32)handle);
+    vm_write32(it + PCMITEM_STATUS,     0);              /* CELL_OK */
+    vm_write32(it + PCMITEM_START_ADDR, pcm);
+    vm_write32(it + PCMITEM_SIZE,       ADEC_PCM_BYTES);
+    adec_zero_guest(bsi, ADEC_BSI_BYTES);
+    vm_write32(bsi + 0x14, ADEC_PCM_BYTES);
+    vm_write32(it + PCMITEM_BSI_INFO,   bsi);
+    /* Echo the AU back, which is what a real decoder does -- the guest
+     * matches returned PCM against the AU it submitted. */
+    vm_write32(it + PCMITEM_AU_START,
+               vm_read32(au + (u32)offsetof(CellAdecAuInfo, startAddr)));
+    vm_write32(it + PCMITEM_AU_SIZE,
+               vm_read32(au + (u32)offsetof(CellAdecAuInfo, size)));
+    vm_write32(it + PCMITEM_AU_PTS_HI,       vm_read32(au + 0x08));
+    vm_write32(it + PCMITEM_AU_PTS_LO,       vm_read32(au + 0x0C));
+    vm_write32(it + PCMITEM_AU_USERDATA,     vm_read32(au + 0x10));
+    vm_write32(it + PCMITEM_AU_USERDATA + 4, vm_read32(au + 0x14));
 }
 
 /* Fire one guest callback.
@@ -261,9 +298,15 @@ s32 cellAdecQueryAttr(const CellAdecType* type, void* attr)
     u32 ea = (u32)(uintptr_t)attr;
     if (!type || !ea)
         return (s32)CELL_ADEC_ERROR_ARG;
-    vm_write32(ea + 0x0, 0x40000);    /* workMemSize: 256 KB */
-    vm_write32(ea + 0x4, 0x00010000); /* adecVerUpper */
-    vm_write32(ea + 0x8, 0);          /* adecVerLower */
+    const u32 attr_words[3] = { 0x40000u, 0x00010000u, 0u };
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         vm_block_first_reserved(ea, 12u, NULL))) {
+        vm_write32(ea + 0x0, attr_words[0]); /* workMemSize: 256 KB */
+        vm_write32(ea + 0x4, attr_words[1]); /* adecVerUpper */
+        vm_write32(ea + 0x8, attr_words[2]); /* adecVerLower */
+    } else {
+        adec_bswap32_to_buf(vm_ptr8(ea), attr_words, 3u);
+    }
     return CELL_OK;
 }
 
@@ -385,31 +428,13 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
         if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
                              vm_block_first_reserved(it, head_bytes, NULL) ||
                              vm_block_first_reserved(pcm, ADEC_PCM_BYTES, NULL))) {
-            adec_zero_guest(pcm, ADEC_PCM_BYTES);
-
-            vm_write32(it + PCMITEM_PCM_HANDLE, (u32)handle);
-            vm_write32(it + PCMITEM_STATUS,     0);              /* CELL_OK */
-            vm_write32(it + PCMITEM_START_ADDR, pcm);
-            vm_write32(it + PCMITEM_SIZE,       ADEC_PCM_BYTES);
             /* bsiInfo must point at a codec info block, not be null. Resistance:
              * Fall of Man sizes each AC3 block from bsiInfo+0x14; with a null
              * pointer that read address 0x14 and came back 0, so its ring buffer
              * never filled, it never started its audio port, and its movie player
              * waited forever. ponytail: only that output-size word is filled; the
              * rest of the block is zero until a title reads another field. */
-            adec_zero_guest(bsi, ADEC_BSI_BYTES);
-            vm_write32(bsi + 0x14, ADEC_PCM_BYTES);
-            vm_write32(it + PCMITEM_BSI_INFO,   bsi);
-            /* Echo the AU back, which is what a real decoder does -- the guest
-             * matches returned PCM against the AU it submitted. */
-            vm_write32(it + PCMITEM_AU_START,
-                       vm_read32(au + (u32)offsetof(CellAdecAuInfo, startAddr)));
-            vm_write32(it + PCMITEM_AU_SIZE,
-                       vm_read32(au + (u32)offsetof(CellAdecAuInfo, size)));
-            vm_write32(it + PCMITEM_AU_PTS_HI,       vm_read32(au + 0x08));
-            vm_write32(it + PCMITEM_AU_PTS_LO,       vm_read32(au + 0x0C));
-            vm_write32(it + PCMITEM_AU_USERDATA,     vm_read32(au + 0x10));
-            vm_write32(it + PCMITEM_AU_USERDATA + 4, vm_read32(au + 0x14));
+            adec_write_pcm_slow(handle, it, pcm, bsi, au);
         } else {
             memset(vm_ptr8(pcm), 0, ADEC_PCM_BYTES);
             { const u32 head[4] = { (u32)handle, 0u, pcm, ADEC_PCM_BYTES };

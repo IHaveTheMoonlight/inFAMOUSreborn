@@ -23,6 +23,7 @@ priv const SCF_POS_SAFE_MAX: f32 = 4294967296.0f32
 // constant signals reproduce p1 exactly.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn scf_catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
     let t2 = t * t
     let h01 = t2 * (3.0f32 - 2.0f32 * t)
@@ -35,6 +36,7 @@ priv fn scf_catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn scf_downmix51_4_frames(
     src: [f32],
     mut dst: [f32],
@@ -96,6 +98,7 @@ priv fn scf_downmix51_4_frames(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn scf_downmix51_8_frames(
     src: [f32],
     mut dst: [f32],
@@ -159,6 +162,7 @@ priv fn scf_downmix51_8_frames(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn scf_downmix71_4_frames(
     src: [f32],
     mut dst: [f32],
@@ -238,6 +242,7 @@ priv fn scf_downmix71_4_frames(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn scf_downmix71_8_frames(
     src: [f32],
     mut dst: [f32],

@@ -151,6 +151,8 @@ pub fn AudioRuntime.quit(mut rt: AudioRuntime) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn resolve_initial_level(attr: u64, raw_level: f32) -> f32 {
     let finite_level = if std.f32.is_finite(raw_level) { raw_level } else { 1.0f32 }
     if (attr & CELL_AUDIO_PORTATTR_INITLEVEL) != 0u64 {
@@ -668,6 +670,49 @@ pub fn AudioRuntime.unset_personal_device(mut rt: AudioRuntime, stream: i32) -> 
 // Multi-Port Real-Time Audio Mixer (mix_block / mix_one_block)
 // ============================================================================
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mix_ramp_stereo_8_frames(
+    chunk: [u8],
+    mut mix_slice: [f32],
+    chunk_off: u64,
+    s: u64,
+    vf: simd<f32, 8>,
+    vstart8: simd<f32, 8>,
+    vdelta8: simd<f32, 8>,
+    vinv8: simd<f32, 8>,
+    bswap32: simd<u8, 32>,
+) {
+    let lv = std.simd.f32x8.add(
+        vstart8,
+        std.simd.f32x8.mul(vdelta8, std.simd.f32x8.mul(vf, vinv8)),
+    )
+    let l = std.simd.f32x8.to_array(lv)
+    let vlvl0 = std.simd.f32x8.from_array([
+        l[0], l[0], l[1], l[1], l[2], l[2], l[3], l[3],
+    ])
+    let vlvl1 = std.simd.f32x8.from_array([
+        l[4], l[4], l[5], l[5], l[6], l[6], l[7], l[7],
+    ])
+    let in_off = chunk_off + s * 8u64
+    let vs0 = simd_fast_load_be_f32x8(chunk, in_off, bswap32)
+    let vs1 = simd_fast_load_be_f32x8(chunk, in_off + 32u64, bswap32)
+    let out_i = s * 2u64
+    let va0 = std.simd.f32x8.load_slice(mix_slice, out_i)
+    let va1 = std.simd.f32x8.load_slice(mix_slice, out_i + 8u64)
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.fma(vs0, vlvl0, va0),
+        mut mix_slice,
+        out_i,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.fma(vs1, vlvl1, va1),
+        mut mix_slice,
+        out_i + 8u64,
+    )
+}
+
 @overflow(wrap)
 pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u64 {
     let ns = CELL_AUDIO_BLOCK_SAMPLES
@@ -911,7 +956,7 @@ pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u
                     }
                 }
             } else if single_chunk && chunk_slot >= 0i32 && ramping && nch == 2u64 {
-                // Vectorized single-chunk stereo gain ramp (4 frames per iter).
+                // Vectorized single-chunk stereo gain ramp (16 frames per iter).
                 let chunk = vm.chunks[chunk_slot.to_u64()].view_of()
                 let inv_ns = 1.0f32 / ns.to_f32()
                 let delta_lvl = end_lvl - start_lvl
@@ -919,46 +964,34 @@ pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u
                 let vstart8 = std.simd.f32x8.splat(start_lvl)
                 let vdelta8 = std.simd.f32x8.splat(delta_lvl)
                 let vinv8 = std.simd.f32x8.splat(inv_ns)
+                let veight8 = std.simd.f32x8.splat(8.0f32)
+                let vsixteen8 = std.simd.f32x8.splat(16.0f32)
+                let vfbase = std.simd.f32x8.from_array([
+                    1.0f32, 2.0f32, 3.0f32, 4.0f32,
+                    5.0f32, 6.0f32, 7.0f32, 8.0f32,
+                ])
                 let s: u64 = 0u64
+                let end16 = ns & 0xFFFFFFFFFFFFFFF0u64
                 let end8 = ns & 0xFFFFFFFFFFFFFFF8u64
+                while s < end16 {
+                    mix_ramp_stereo_8_frames(
+                        chunk, mut mix_slice, chunk_off, s, vfbase,
+                        vstart8, vdelta8, vinv8, bswap32,
+                    )
+                    mix_ramp_stereo_8_frames(
+                        chunk, mut mix_slice, chunk_off, s + 8u64,
+                        std.simd.f32x8.add(vfbase, veight8),
+                        vstart8, vdelta8, vinv8, bswap32,
+                    )
+                    vfbase = std.simd.f32x8.add(vfbase, vsixteen8)
+                    s = s + 16u64
+                }
                 while s < end8 {
-                    let vf = std.simd.f32x8.from_array([
-                        (s + 1u64).to_f32(),
-                        (s + 2u64).to_f32(),
-                        (s + 3u64).to_f32(),
-                        (s + 4u64).to_f32(),
-                        (s + 5u64).to_f32(),
-                        (s + 6u64).to_f32(),
-                        (s + 7u64).to_f32(),
-                        (s + 8u64).to_f32(),
-                    ])
-                    let lv = std.simd.f32x8.add(
-                        vstart8,
-                        std.simd.f32x8.mul(vdelta8, std.simd.f32x8.mul(vf, vinv8)),
+                    mix_ramp_stereo_8_frames(
+                        chunk, mut mix_slice, chunk_off, s, vfbase,
+                        vstart8, vdelta8, vinv8, bswap32,
                     )
-                    let l = std.simd.f32x8.to_array(lv)
-                    let vlvl0 = std.simd.f32x8.from_array([
-                        l[0], l[0], l[1], l[1], l[2], l[2], l[3], l[3],
-                    ])
-                    let vlvl1 = std.simd.f32x8.from_array([
-                        l[4], l[4], l[5], l[5], l[6], l[6], l[7], l[7],
-                    ])
-                    let in_off = chunk_off + s * 8u64
-                    let vs0 = simd_fast_load_be_f32x8(chunk, in_off, bswap32)
-                    let vs1 = simd_fast_load_be_f32x8(chunk, in_off + 32u64, bswap32)
-                    let out_i = s * 2u64
-                    let va0 = std.simd.f32x8.load_slice(mix_slice, out_i)
-                    let va1 = std.simd.f32x8.load_slice(mix_slice, out_i + 8u64)
-                    std.simd.f32x8.store_slice(
-                        std.simd.f32x8.fma(vs0, vlvl0, va0),
-                        mut mix_slice,
-                        out_i,
-                    )
-                    std.simd.f32x8.store_slice(
-                        std.simd.f32x8.fma(vs1, vlvl1, va1),
-                        mut mix_slice,
-                        out_i + 8u64,
-                    )
+                    vfbase = std.simd.f32x8.add(vfbase, veight8)
                     s = s + 8u64
                 }
                 let vstart = std.simd.f32x4.splat(start_lvl)
@@ -1026,22 +1059,17 @@ pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u
                 let vlfe8 = std.simd.f32x8.splat(lfe_coeff)
                 let vr8 = std.simd.f32x8.splat(r_coeff)
                 let vs8 = std.simd.f32x8.splat(s_coeff)
+                let veight8 = std.simd.f32x8.splat(8.0f32)
+                let vfbase = std.simd.f32x8.from_array([
+                    1.0f32, 2.0f32, 3.0f32, 4.0f32,
+                    5.0f32, 6.0f32, 7.0f32, 8.0f32,
+                ])
                 let s: u64 = 0u64
                 let end8 = ns & 0xFFFFFFFFFFFFFFF8u64
                 while s < end8 {
-                    let vf = std.simd.f32x8.from_array([
-                        (s + 1u64).to_f32(),
-                        (s + 2u64).to_f32(),
-                        (s + 3u64).to_f32(),
-                        (s + 4u64).to_f32(),
-                        (s + 5u64).to_f32(),
-                        (s + 6u64).to_f32(),
-                        (s + 7u64).to_f32(),
-                        (s + 8u64).to_f32(),
-                    ])
                     let lv = std.simd.f32x8.add(
                         vstart8,
-                        std.simd.f32x8.mul(vdelta8, std.simd.f32x8.mul(vf, vinv8)),
+                        std.simd.f32x8.mul(vdelta8, std.simd.f32x8.mul(vfbase, vinv8)),
                     )
                     let l = std.simd.f32x8.to_array(lv)
                     let vlvl0 = std.simd.f32x8.from_array([
@@ -1097,6 +1125,7 @@ pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u
                         mut mix_slice,
                         out_i + 8u64,
                     )
+                    vfbase = std.simd.f32x8.add(vfbase, veight8)
                     s = s + 8u64
                 }
                 let vstart = std.simd.f32x4.splat(start_lvl)

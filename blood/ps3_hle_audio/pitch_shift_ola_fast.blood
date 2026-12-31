@@ -18,6 +18,7 @@ priv const OLA_K_CORR_FLOOR: f32 = -2.0f32
 // Replace NaN with +0.0 while preserving all other values.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ola_k_nan_to_zero(x: f32) -> f32 {
     if std.f32.is_nan(x) { 0.0f32 } else { x }
 }

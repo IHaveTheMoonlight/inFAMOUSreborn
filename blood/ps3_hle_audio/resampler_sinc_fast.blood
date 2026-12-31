@@ -21,6 +21,7 @@ priv const lsnc_k_TWO_OVER_PI2: f32 = 0.20264236728467555f32
 // sinc(x) * sinc(x / 2) elsewhere.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsnc_k_lanczos2_weight(x: f32) -> f32 {
     let ax = std.f32.abs(x)
     if ax < lsnc_k_EPS {
@@ -41,6 +42,7 @@ priv fn lsnc_k_lanczos2_weight(x: f32) -> f32 {
 // sin(pi*f/2) and cos(pi*f/2) instead of evaluating eight sines.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn lsnc_k_lanczos2_weights_interior(f: f32) -> (f32, f32, f32, f32) {
     let pf = lsnc_k_PI * f
     let half_pf = pf * 0.5f32

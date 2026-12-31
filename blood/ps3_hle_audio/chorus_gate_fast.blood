@@ -20,6 +20,7 @@ priv const CHR_TWO_PI_F32: f32 = 6.283185307179586f32
 // Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn chr_flush_f32(x: f32) -> f32 {
     if !std.f32.is_finite(x) {
         return 0.0f32
@@ -33,6 +34,7 @@ priv fn chr_flush_f32(x: f32) -> f32 {
 // Wrap a finite phase into [0, 2*pi). Non-finite intermediates fall back to 0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn chr_wrap_phase(phase: f32) -> f32 {
     let k = std.f32.floor(phase / CHR_TWO_PI_F32)
     let p = phase - k * CHR_TWO_PI_F32

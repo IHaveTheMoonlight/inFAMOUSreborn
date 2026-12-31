@@ -21,6 +21,7 @@ priv const AUD_BQ_PI_OVER_4: f32 = 0.7853981633974483f32
 // Replace non-finite values with +0.0 while preserving finite values.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aud_bq_sanitize_finite(x: f32) -> f32 {
     if std.f32.is_finite(x) { x } else { 0.0f32 }
 }
@@ -28,6 +29,7 @@ priv fn aud_bq_sanitize_finite(x: f32) -> f32 {
 // Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aud_bq_flush_f32(x: f32) -> f32 {
     if !std.f32.is_finite(x) {
         return 0.0f32
@@ -41,6 +43,7 @@ priv fn aud_bq_flush_f32(x: f32) -> f32 {
 // Portable f32x4 version of the finite + denormal flush.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aud_bq_flush_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
     aud_bq_flush_f32x4_with_consts(
         v,
@@ -52,6 +55,7 @@ priv fn aud_bq_flush_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
 // Same flush with loop-invariant zero/epsilon vectors supplied by the caller.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aud_bq_flush_f32x4_with_consts(
     v: simd<f32, 4>,
     vzero: simd<f32, 4>,

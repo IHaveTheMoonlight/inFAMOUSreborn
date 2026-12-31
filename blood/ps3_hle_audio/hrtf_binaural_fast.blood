@@ -22,6 +22,7 @@ priv const AUD_HR_SHADOW_STRENGTH: f64 = 0.15f64
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aud_hr_clamp_dist_f32x4(
     raw: simd<f32, 4>,
     vref: simd<f32, 4>,
@@ -33,6 +34,7 @@ priv fn aud_hr_clamp_dist_f32x4(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aud_hr_clamp_dist_f32x8(
     raw: simd<f32, 8>,
     vref: simd<f32, 8>,
@@ -485,6 +487,11 @@ pub fn native_audio_distance_atten_batch(
         return count.to_i32()
     }
     if rolloff == 0.0f32 {
+        while i < end16 {
+            std.simd.f32x8.store_slice(vone8, mut out_gains, i)
+            std.simd.f32x8.store_slice(vone8, mut out_gains, i + 8u64)
+            i = i + 16u64
+        }
         while i < end8 {
             std.simd.f32x8.store_slice(vone8, mut out_gains, i)
             i = i + 8u64

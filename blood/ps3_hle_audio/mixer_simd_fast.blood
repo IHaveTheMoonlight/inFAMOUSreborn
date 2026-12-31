@@ -13,6 +13,7 @@ priv const SIMD_FAST_I32_MAX: u64 = 2147483647u64
 // Byte-swap permutation for 8 big-endian guest float32 values.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_bswap_mask_32() -> simd<u8, 32> {
     std.simd.u8x32.from_array([
         3u8, 2u8, 1u8, 0u8,
@@ -29,6 +30,7 @@ priv fn simd_fast_bswap_mask_32() -> simd<u8, 32> {
 // Decode 4 big-endian guest float32 values into a portable f32x4 vector.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_load_be_f32x4(bytes: [u8], at: u64) -> simd<f32, 4> {
     let bswap = std.simd.u8x16.from_array([
         3u8, 2u8, 1u8, 0u8,
@@ -45,6 +47,7 @@ priv fn simd_fast_load_be_f32x4(bytes: [u8], at: u64) -> simd<f32, 4> {
 // Decode 8 big-endian guest float32 values into a portable f32x8 vector.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_load_be_f32x8(
     bytes: [u8],
     at: u64,
@@ -59,6 +62,7 @@ priv fn simd_fast_load_be_f32x8(
 // Flush NaN, +/-Inf and denormals to +0.0 while preserving finite normals and -0.0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_sanitize_audio_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
     simd_fast_sanitize_audio_f32x4_with_consts(
         v,
@@ -70,6 +74,7 @@ priv fn simd_fast_sanitize_audio_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
 // Same f32x4 sanitize with loop-invariant constants supplied by the caller.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_sanitize_audio_f32x4_with_consts(
     v: simd<f32, 4>,
     vzero: simd<f32, 4>,
@@ -84,6 +89,7 @@ priv fn simd_fast_sanitize_audio_f32x4_with_consts(
 // Same f32x8 sanitize with loop-invariant constants supplied by the caller.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_sanitize_audio_f32x8_with_consts(
     v: simd<f32, 8>,
     vzero: simd<f32, 8>,
@@ -97,6 +103,7 @@ priv fn simd_fast_sanitize_audio_f32x8_with_consts(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_sanitize_audio_sample(x: f32) -> f32 {
     if !std.f32.is_finite(x) {
         return 0.0f32
@@ -111,6 +118,7 @@ priv fn simd_fast_sanitize_audio_sample(x: f32) -> f32 {
 // Clamp to [-1.0, 1.0] with NaN mapped to 0.0 and +/-Inf saturated to the limits.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_clamp_unit_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
     let vzero = std.simd.f32x4.splat(0.0f32)
     let vlo = std.simd.f32x4.splat(-1.0f32)
@@ -121,6 +129,7 @@ priv fn simd_fast_clamp_unit_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_clamp_unit_f32x8(v: simd<f32, 8>) -> simd<f32, 8> {
     let vzero = std.simd.f32x8.splat(0.0f32)
     let vlo = std.simd.f32x8.splat(-1.0f32)
@@ -131,6 +140,7 @@ priv fn simd_fast_clamp_unit_f32x8(v: simd<f32, 8>) -> simd<f32, 8> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_clamp_unit_sample(x: f32) -> f32 {
     if std.f32.is_nan(x) {
         return 0.0f32
@@ -147,6 +157,7 @@ priv fn simd_fast_clamp_unit_sample(x: f32) -> f32 {
 // ITU-R BS.775 7.1 (FL, FR, C, LFE, RL, RR, SL, SR) -> stereo downmix.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_downmix_frame_itu(
     fl: f32,
     fr: f32,
@@ -165,6 +176,7 @@ priv fn simd_fast_downmix_frame_itu(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_downmix_8_frames(src_8ch: [f32], mut dst_2ch: [f32], frame_base: u64) {
     let b = frame_base * 8u64
     let fl = std.simd.f32x8.from_array([
@@ -226,6 +238,7 @@ priv fn simd_fast_downmix_8_frames(src_8ch: [f32], mut dst_2ch: [f32], frame_bas
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_downmix_4_frames(src_8ch: [f32], mut dst_2ch: [f32], frame_base: u64) {
     let b = frame_base * 8u64
     let fl = std.simd.f32x4.from_array([src_8ch[b], src_8ch[b + 8u64], src_8ch[b + 16u64], src_8ch[b + 24u64]])
@@ -263,6 +276,7 @@ priv fn simd_fast_downmix_4_frames(src_8ch: [f32], mut dst_2ch: [f32], frame_bas
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_pcm16_i32x4(v: simd<f32, 4>) -> simd<i32, 4> {
     let vzero = std.simd.f32x4.splat(0.0f32)
     let vlo = std.simd.f32x4.splat(-1.0f32)
@@ -280,6 +294,7 @@ priv fn simd_fast_pcm16_i32x4(v: simd<f32, 4>) -> simd<i32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_pcm16_sample(x: f32) -> i16 {
     let safe = if std.f32.is_nan(x) { 0.0f32 } else { x }
     let clamped = std.f32.clamp(safe, -1.0f32, 1.0f32)
@@ -290,6 +305,7 @@ priv fn simd_fast_pcm16_sample(x: f32) -> i16 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_pcm16_i32x8_with_consts(
     v: simd<f32, 8>,
     vzero: simd<f32, 8>,
@@ -308,6 +324,7 @@ priv fn simd_fast_pcm16_i32x8_with_consts(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fast_pack_pcm16x8(v: simd<i32, 8>) -> simd<i16, 8> {
     let a = std.simd.i32x8.to_array(v)
     std.simd.i16x8.from_array([

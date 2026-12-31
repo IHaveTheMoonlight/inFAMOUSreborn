@@ -18,6 +18,7 @@ priv const leq_k_denormal_eps: f32 = 1.0e-20f32
 // Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn leq_k_flush_f32(x: f32) -> f32 {
     if !std.f32.is_finite(x) {
         return 0.0f32
@@ -32,6 +33,7 @@ priv fn leq_k_flush_f32(x: f32) -> f32 {
 // +/-Inf saturating to +/-1.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn leq_k_tanh_sample(x: f32, drive: f32) -> f32 {
     let safe = if std.f32.is_nan(x) { 0.0f32 } else { x }
     let xc = std.f32.clamp(safe * drive, -3.0f32, 3.0f32)
@@ -43,6 +45,7 @@ priv fn leq_k_tanh_sample(x: f32, drive: f32) -> f32 {
 // Portable f32x4 finite + denormal flush with loop-invariant constants.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn leq_k_flush_f32x4_with_consts(
     v: simd<f32, 4>,
     vzero: simd<f32, 4>,
@@ -57,6 +60,7 @@ priv fn leq_k_flush_f32x4_with_consts(
 // Portable f32x4 rational Pade tanh: NaN lanes -> 0, +/-Inf saturate +/-1.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn leq_k_tanh_f32x4_with_consts(
     v: simd<f32, 4>,
     vdrive: simd<f32, 4>,
@@ -82,6 +86,7 @@ priv fn leq_k_tanh_f32x4_with_consts(
 // Portable f32x8 rational Pade tanh: NaN lanes -> 0, +/-Inf saturate +/-1.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn leq_k_tanh_f32x8_with_consts(
     v: simd<f32, 8>,
     vdrive: simd<f32, 8>,

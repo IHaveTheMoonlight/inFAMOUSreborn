@@ -16,6 +16,7 @@ priv const FFT_FAST_TWO_PI_F64: f64 = 6.283185307179586476925286766559f64
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fft_fast_is_valid_pow2_n(n: u32) -> bool {
     if n < 2u32 || n > FFT_FAST_MAX_N {
         return false
@@ -26,6 +27,7 @@ priv fn fft_fast_is_valid_pow2_n(n: u32) -> bool {
 // Advance the exact f64 twiddle recurrence once.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fft_fast_step_twiddle(
     wr: f64,
     wi: f64,
@@ -60,6 +62,65 @@ priv fn fft_fast_bitrev_impl(mut re: [f32], mut im: [f32], n: u64) {
     }
 }
 
+// Apply two 8-lane butterfly groups (j..j+15) across every block of a stage.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fft_fast_butterfly16(
+    mut re: [f32],
+    mut im: [f32],
+    n: u64,
+    len: u64,
+    half: u64,
+    j: u64,
+    vwr0: simd<f32, 8>,
+    vwi0: simd<f32, 8>,
+    vwr1: simd<f32, 8>,
+    vwi1: simd<f32, 8>,
+) {
+    let base: u64 = 0u64
+    while base < n {
+        let u0 = base + j
+        let v0 = u0 + half
+        let ur0 = std.simd.f32x8.load_slice(re, u0)
+        let ui0 = std.simd.f32x8.load_slice(im, u0)
+        let vr0_in = std.simd.f32x8.load_slice(re, v0)
+        let vi0_in = std.simd.f32x8.load_slice(im, v0)
+        let vr0 = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(vr0_in, vwr0),
+            std.simd.f32x8.mul(vi0_in, vwi0),
+        )
+        let vi0 = std.simd.f32x8.add(
+            std.simd.f32x8.mul(vr0_in, vwi0),
+            std.simd.f32x8.mul(vi0_in, vwr0),
+        )
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(ur0, vr0), mut re, u0)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(ui0, vi0), mut im, u0)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(ur0, vr0), mut re, v0)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(ui0, vi0), mut im, v0)
+
+        let u1 = u0 + 8u64
+        let v1 = u1 + half
+        let ur1 = std.simd.f32x8.load_slice(re, u1)
+        let ui1 = std.simd.f32x8.load_slice(im, u1)
+        let vr1_in = std.simd.f32x8.load_slice(re, v1)
+        let vi1_in = std.simd.f32x8.load_slice(im, v1)
+        let vr1 = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(vr1_in, vwr1),
+            std.simd.f32x8.mul(vi1_in, vwi1),
+        )
+        let vi1 = std.simd.f32x8.add(
+            std.simd.f32x8.mul(vr1_in, vwi1),
+            std.simd.f32x8.mul(vi1_in, vwr1),
+        )
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(ur1, vr1), mut re, u1)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(ui1, vi1), mut im, u1)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(ur1, vr1), mut re, v1)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(ui1, vi1), mut im, v1)
+        base = base + len
+    }
+}
+
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -77,6 +138,102 @@ priv fn fft_fast_fft_impl(mut re: [f32], mut im: [f32], n: u64, inverse: u32) {
         let wr: f64 = 1.0f64
         let wi: f64 = 0.0f64
         let j: u64 = 0u64
+        while j + 16u64 <= half {
+            let w0r = wr.to_f32()
+            let w0i = wi.to_f32()
+            let (t1r, t1i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t1r
+            wi = t1i
+            let w1r = wr.to_f32()
+            let w1i = wi.to_f32()
+            let (t2r, t2i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t2r
+            wi = t2i
+            let w2r = wr.to_f32()
+            let w2i = wi.to_f32()
+            let (t3r, t3i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t3r
+            wi = t3i
+            let w3r = wr.to_f32()
+            let w3i = wi.to_f32()
+            let (t4r, t4i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t4r
+            wi = t4i
+            let w4r = wr.to_f32()
+            let w4i = wi.to_f32()
+            let (t5r, t5i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t5r
+            wi = t5i
+            let w5r = wr.to_f32()
+            let w5i = wi.to_f32()
+            let (t6r, t6i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t6r
+            wi = t6i
+            let w6r = wr.to_f32()
+            let w6i = wi.to_f32()
+            let (t7r, t7i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t7r
+            wi = t7i
+            let w7r = wr.to_f32()
+            let w7i = wi.to_f32()
+            let (t8r, t8i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t8r
+            wi = t8i
+            let w8r = wr.to_f32()
+            let w8i = wi.to_f32()
+            let (t9r, t9i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t9r
+            wi = t9i
+            let w9r = wr.to_f32()
+            let w9i = wi.to_f32()
+            let (t10r, t10i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t10r
+            wi = t10i
+            let w10r = wr.to_f32()
+            let w10i = wi.to_f32()
+            let (t11r, t11i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t11r
+            wi = t11i
+            let w11r = wr.to_f32()
+            let w11i = wi.to_f32()
+            let (t12r, t12i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t12r
+            wi = t12i
+            let w12r = wr.to_f32()
+            let w12i = wi.to_f32()
+            let (t13r, t13i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t13r
+            wi = t13i
+            let w13r = wr.to_f32()
+            let w13i = wi.to_f32()
+            let (t14r, t14i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t14r
+            wi = t14i
+            let w14r = wr.to_f32()
+            let w14i = wi.to_f32()
+            let (t15r, t15i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t15r
+            wi = t15i
+            let w15r = wr.to_f32()
+            let w15i = wi.to_f32()
+            let (t16r, t16i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t16r
+            wi = t16i
+
+            fft_fast_butterfly16(
+                mut re,
+                mut im,
+                n,
+                len,
+                half,
+                j,
+                std.simd.f32x8.from_array([w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r]),
+                std.simd.f32x8.from_array([w0i, w1i, w2i, w3i, w4i, w5i, w6i, w7i]),
+                std.simd.f32x8.from_array([w8r, w9r, w10r, w11r, w12r, w13r, w14r, w15r]),
+                std.simd.f32x8.from_array([w8i, w9i, w10i, w11i, w12i, w13i, w14i, w15i]),
+            )
+            j = j + 16u64
+        }
         while j + 8u64 <= half {
             let w0r = wr.to_f32()
             let w0i = wi.to_f32()

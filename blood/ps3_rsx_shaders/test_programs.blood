@@ -1,5 +1,14 @@
 namespace ps3_rsx_shaders
 
+// Accept a bool-heavy test-builder flag without exposing bare bool params.
+pub trait TestFlag {
+    fn is_true(a: Self) -> bool
+}
+
+impl TestFlag for bool {
+    fn is_true(a: bool) -> bool { a }
+}
+
 // ============================================================================
 // Hand-assembled NV40 Vertex & Fragment Test Programs
 //
@@ -38,7 +47,7 @@ pub fn test_vp_push_instr(
 }
 
 @overflow(wrap)
-pub fn test_vp_encode_vec_full(
+pub fn test_vp_encode_vec_full<S: TestFlag, V: TestFlag, E: TestFlag>(
     mut out: Vec<u8>,
     vec_op: u32,
     input_src: u32,
@@ -49,13 +58,13 @@ pub fn test_vp_encode_vec_full(
     dst_out: u32,
     dst_tmp: u32,
     vec_mask: u32,
-    saturate: bool,
-    vec_result: bool,
-    is_end: bool,
+    saturate: S,
+    vec_result: V,
+    is_end: E,
 ) {
-    let sat_bit: u32 = if saturate { 1u32 << 26u32 } else { 0u32 }
-    let vr_bit: u32 = if vec_result { 1u32 << 30u32 } else { 0u32 }
-    let end_bit: u32 = if is_end { 1u32 } else { 0u32 }
+    let sat_bit: u32 = if saturate.is_true() { 1u32 << 26u32 } else { 0u32 }
+    let vr_bit: u32 = if vec_result.is_true() { 1u32 << 30u32 } else { 0u32 }
+    let end_bit: u32 = if is_end.is_true() { 1u32 } else { 0u32 }
     let d0 = ((dst_tmp & 0x3Fu32) << 15u32) | sat_bit | vr_bit
     let d1 = (src0 >> 9u32) | ((input_src & 0xFu32) << 8u32) | ((const_src & 0x3FFu32) << 12u32) | ((vec_op & 0x1Fu32) << 22u32)
     let d2 = (src2 >> 11u32) | ((src1 & 0x1FFFFu32) << 6u32) | ((src0 & 0x1FFu32) << 23u32)
@@ -139,9 +148,9 @@ pub fn test_fp_exec_always() -> u32 {
 }
 
 @overflow(wrap)
-pub fn test_fp_src(reg_type: u32, reg: u32, half: bool, swz: u32, neg: bool) -> u32 {
-    let h: u32 = if half { FP_SRC_HALF } else { 0u32 }
-    let n: u32 = if neg { FP_SRC_NEGATE } else { 0u32 }
+pub fn test_fp_src<H: TestFlag, N: TestFlag>(reg_type: u32, reg: u32, half: H, swz: u32, neg: N) -> u32 {
+    let h: u32 = if half.is_true() { FP_SRC_HALF } else { 0u32 }
+    let n: u32 = if neg.is_true() { FP_SRC_NEGATE } else { 0u32 }
     (reg_type & 3u32) | ((reg & 0x3Fu32) << 2u32) | h | swz | n
 }
 
@@ -151,7 +160,6 @@ pub fn test_fp_push_word(mut out: Vec<u8>, host_word: u32) {
     out.push_u32_be(be)
 }
 
-@overflow(wrap)
 pub fn test_fp_push_instr(mut out: Vec<u8>, w0: u32, w1: u32, w2: u32, w3: u32) {
     test_fp_push_word(mut out, w0)
     test_fp_push_word(mut out, w1 | test_fp_exec_always())
@@ -159,7 +167,6 @@ pub fn test_fp_push_instr(mut out: Vec<u8>, w0: u32, w1: u32, w2: u32, w3: u32) 
     test_fp_push_word(mut out, w3)
 }
 
-@overflow(wrap)
 pub fn test_fp_push_instr_raw(mut out: Vec<u8>, w0: u32, w1: u32, w2: u32, w3: u32) {
     test_fp_push_word(mut out, w0)
     test_fp_push_word(mut out, w1)
@@ -175,10 +182,10 @@ pub fn test_fp_push_const(mut out: Vec<u8>, x: f32, y: f32, z: f32, w: f32) {
 }
 
 @overflow(wrap)
-pub fn test_fp_w0(op: u32, dst_idx: u32, dst_half: bool, mask: u32, input_src: u32, tex_unit: u32, sat: bool, is_end: bool) -> u32 {
-    let h: u32 = if dst_half { FP_OUT_HALF } else { 0u32 }
-    let s: u32 = if sat { FP_OUT_SAT } else { 0u32 }
-    let e: u32 = if is_end { FP_END } else { 0u32 }
+pub fn test_fp_w0<H: TestFlag, S: TestFlag, E: TestFlag>(op: u32, dst_idx: u32, dst_half: H, mask: u32, input_src: u32, tex_unit: u32, sat: S, is_end: E) -> u32 {
+    let h: u32 = if dst_half.is_true() { FP_OUT_HALF } else { 0u32 }
+    let s: u32 = if sat.is_true() { FP_OUT_SAT } else { 0u32 }
+    let e: u32 = if is_end.is_true() { FP_END } else { 0u32 }
     ((op & 0x3Fu32) << FP_OPCODE_SHIFT) |
     ((dst_idx & 0x3Fu32) << FP_OUT_REG_SHIFT) |
     ((mask & 0xFu32) << FP_OUT_MASK_SHIFT) |

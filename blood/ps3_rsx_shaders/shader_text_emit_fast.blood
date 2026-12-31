@@ -28,6 +28,27 @@ priv const SHBUF_CHAR_Y: u8 = 121u8
 priv const SHBUF_CHAR_Z: u8 = 122u8
 priv const SHBUF_CHAR_W: u8 = 119u8
 
+priv const SHBUF_SWZ_CHARS: [u8; 4] = [
+    SHBUF_CHAR_X, SHBUF_CHAR_Y, SHBUF_CHAR_Z, SHBUF_CHAR_W,
+]
+
+// Packed ASCII two-digit pairs ("00".."99"), low byte = tens digit.
+priv const SHBUF_DIGIT_PAIRS: [u16; 100] = [
+    0x3030u16, 0x3130u16, 0x3230u16, 0x3330u16, 0x3430u16, 0x3530u16, 0x3630u16, 0x3730u16,
+    0x3830u16, 0x3930u16, 0x3031u16, 0x3131u16, 0x3231u16, 0x3331u16, 0x3431u16, 0x3531u16,
+    0x3631u16, 0x3731u16, 0x3831u16, 0x3931u16, 0x3032u16, 0x3132u16, 0x3232u16, 0x3332u16,
+    0x3432u16, 0x3532u16, 0x3632u16, 0x3732u16, 0x3832u16, 0x3932u16, 0x3033u16, 0x3133u16,
+    0x3233u16, 0x3333u16, 0x3433u16, 0x3533u16, 0x3633u16, 0x3733u16, 0x3833u16, 0x3933u16,
+    0x3034u16, 0x3134u16, 0x3234u16, 0x3334u16, 0x3434u16, 0x3534u16, 0x3634u16, 0x3734u16,
+    0x3834u16, 0x3934u16, 0x3035u16, 0x3135u16, 0x3235u16, 0x3335u16, 0x3435u16, 0x3535u16,
+    0x3635u16, 0x3735u16, 0x3835u16, 0x3935u16, 0x3036u16, 0x3136u16, 0x3236u16, 0x3336u16,
+    0x3436u16, 0x3536u16, 0x3636u16, 0x3736u16, 0x3836u16, 0x3936u16, 0x3037u16, 0x3137u16,
+    0x3237u16, 0x3337u16, 0x3437u16, 0x3537u16, 0x3637u16, 0x3737u16, 0x3837u16, 0x3937u16,
+    0x3038u16, 0x3138u16, 0x3238u16, 0x3338u16, 0x3438u16, 0x3538u16, 0x3638u16, 0x3738u16,
+    0x3838u16, 0x3938u16, 0x3039u16, 0x3139u16, 0x3239u16, 0x3339u16, 0x3439u16, 0x3539u16,
+    0x3639u16, 0x3739u16, 0x3839u16, 0x3939u16,
+]
+
 // ----------------------------------------------------------------------------
 // Map a 2-bit RSX swizzle lane selector to its GLSL/HLSL/WGSL component char:
 //   0 -> 'x', 1 -> 'y', 2 -> 'z', 3 -> 'w'
@@ -35,15 +56,7 @@ priv const SHBUF_CHAR_W: u8 = 119u8
 @inline(always)
 @overflow(wrap)
 priv fn shbuf_swizzle_char(selector: u32) -> u8 {
-    if selector == 0u32 {
-        SHBUF_CHAR_X
-    } else if selector == 1u32 {
-        SHBUF_CHAR_Y
-    } else if selector == 2u32 {
-        SHBUF_CHAR_Z
-    } else {
-        SHBUF_CHAR_W
-    }
+    SHBUF_SWZ_CHARS[(selector & 3u32).to_u64()]
 }
 
 // ----------------------------------------------------------------------------
@@ -70,10 +83,8 @@ pub fn native_rsx_shbuf_append_bytes(
         return SHBUF_ERR_OOB
     }
 
-    let i: u64 = 0u64
-    while i < count {
-        buf[start + i] = src[i]
-        i += 1u64
+    if count != 0u64 {
+        let _ = std.slice.copy_bytes(mut buf[start..end], src[0u64..count])
     }
     end.to_i32()
 }
@@ -95,11 +106,26 @@ pub fn native_rsx_shbuf_append_u32_dec(
 ) -> i32 {
     let start: u64 = cursor.to_u64()
 
-    let digits: u64 = 1u64
-    let probe: u32 = val
-    while probe >= 10u32 {
-        probe = probe / 10u32
-        digits += 1u64
+    let digits: u64 = if val < 10u32 {
+        1u64
+    } else if val < 100u32 {
+        2u64
+    } else if val < 1000u32 {
+        3u64
+    } else if val < 10000u32 {
+        4u64
+    } else if val < 100000u32 {
+        5u64
+    } else if val < 1000000u32 {
+        6u64
+    } else if val < 10000000u32 {
+        7u64
+    } else if val < 100000000u32 {
+        8u64
+    } else if val < 1000000000u32 {
+        9u64
+    } else {
+        10u64
     }
 
     let end: u64 = start + digits
@@ -109,13 +135,17 @@ pub fn native_rsx_shbuf_append_u32_dec(
 
     let pos: u64 = end
     let v: u32 = val
-    let written: u64 = 0u64
-    while written < digits {
+    while v >= 100u32 {
+        pos -= 2u64
+        std.bytes.store_u16_le_slice(mut buf, pos, SHBUF_DIGIT_PAIRS[(v % 100u32).to_u64()])
+        v = v / 100u32
+    }
+    if v < 10u32 {
         pos -= 1u64
-        let digit: u32 = v % 10u32
-        buf[pos] = (48u32 + digit).to_u8()
-        v = v / 10u32
-        written += 1u64
+        buf[pos] = (48u32 + v).to_u8()
+    } else {
+        pos -= 2u64
+        std.bytes.store_u16_le_slice(mut buf, pos, SHBUF_DIGIT_PAIRS[v.to_u64()])
     }
     end.to_i32()
 }

@@ -88,10 +88,12 @@ pub fn SoftTexture.sample_2d(tex: SoftTexture, u_in: f32, v_in: f32) -> Vec4 {
     }
     let fx = u * tex.width.to_f32() - 0.5f32
     let fy = v * tex.height.to_f32() - 0.5f32
-    let x0 = std.f32.floor(fx).to_i32()
-    let y0 = std.f32.floor(fy).to_i32()
-    let tx = fx - std.f32.floor(fx)
-    let ty = fy - std.f32.floor(fy)
+    let fxf = std.f32.floor(fx)
+    let fyf = std.f32.floor(fy)
+    let x0 = fxf.to_i32()
+    let y0 = fyf.to_i32()
+    let tx = fx - fxf
+    let ty = fy - fyf
     let c00 = tex.fetch_texel(x0, y0).to_simd()
     let c10 = tex.fetch_texel(x0 + 1, y0).to_simd()
     let c01 = tex.fetch_texel(x0, y0 + 1).to_simd()

@@ -332,6 +332,7 @@ pub fn fnv1a_64_feed(h: u64, data: [u8]) -> u64 {
     acc
 }
 
+@inline
 @overflow(wrap)
 pub fn fnv1a_64_feed_u32(h: u64, v: u32) -> u64 {
     let acc = h
@@ -355,6 +356,20 @@ pub fn fnv1a_64_feed_be_u32(h: u64, v: u32) -> u64 {
 
 @inline
 @overflow(wrap)
+pub fn fnv1a_64_feed_be_u64(h: u64, q: u64) -> u64 {
+    let acc = h
+    acc = (acc ^ ((q >> 56u64) & 0xFFu64)) * FNV1A_64_PRIME
+    acc = (acc ^ ((q >> 48u64) & 0xFFu64)) * FNV1A_64_PRIME
+    acc = (acc ^ ((q >> 40u64) & 0xFFu64)) * FNV1A_64_PRIME
+    acc = (acc ^ ((q >> 32u64) & 0xFFu64)) * FNV1A_64_PRIME
+    acc = (acc ^ ((q >> 24u64) & 0xFFu64)) * FNV1A_64_PRIME
+    acc = (acc ^ ((q >> 16u64) & 0xFFu64)) * FNV1A_64_PRIME
+    acc = (acc ^ ((q >> 8u64) & 0xFFu64)) * FNV1A_64_PRIME
+    (acc ^ (q & 0xFFu64)) * FNV1A_64_PRIME
+}
+
+@inline
+@overflow(wrap)
 pub fn fnv1a_32_feed_u32(h: u32, v: u32) -> u32 {
     let acc = h
     acc = (acc ^ (v & 0xFFu32)) * FNV1A_32_PRIME
@@ -373,6 +388,20 @@ pub fn fnv1a_32_feed_be_u32(h: u32, v: u32) -> u32 {
     acc = (acc ^ ((v >> 8u32) & 0xFFu32)) * FNV1A_32_PRIME
     acc = (acc ^ (v & 0xFFu32)) * FNV1A_32_PRIME
     acc
+}
+
+@inline
+@overflow(wrap)
+pub fn fnv1a_32_feed_be_u64(h: u32, q: u64) -> u32 {
+    let acc = h
+    acc = (acc ^ ((q >> 56u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 48u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 40u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 32u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 24u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 16u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 8u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    (acc ^ (q & 0xFFu64).to_u32()) * FNV1A_32_PRIME
 }
 
 @overflow(wrap)
@@ -415,20 +444,53 @@ pub fn push_close_dot_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32
     b.push_u32_le(packed)
 }
 
+priv const SWZ_CHAR_LUT: [str; 4] = ["x", "y", "z", "w"]
+
 @inline(always)
 pub fn swz_char(idx: u32) -> str {
-    match idx & 3u32 {
-        0 => "x",
-        1 => "y",
-        2 => "z",
-        _ => "w",
-    }
+    SWZ_CHAR_LUT[(idx & 3u32).to_u64()]
 }
 
+// Prebuilt 4-lane swizzle strings indexed by (sx | sy<<2 | sz<<4 | sw<<6).
+priv const SWZ_LUT: [str; 256] = [
+    "xxxx", "yxxx", "zxxx", "wxxx", "xyxx", "yyxx", "zyxx", "wyxx",
+    "xzxx", "yzxx", "zzxx", "wzxx", "xwxx", "ywxx", "zwxx", "wwxx",
+    "xxyx", "yxyx", "zxyx", "wxyx", "xyyx", "yyyx", "zyyx", "wyyx",
+    "xzyx", "yzyx", "zzyx", "wzyx", "xwyx", "ywyx", "zwyx", "wwyx",
+    "xxzx", "yxzx", "zxzx", "wxzx", "xyzx", "yyzx", "zyzx", "wyzx",
+    "xzzx", "yzzx", "zzzx", "wzzx", "xwzx", "ywzx", "zwzx", "wwzx",
+    "xxwx", "yxwx", "zxwx", "wxwx", "xywx", "yywx", "zywx", "wywx",
+    "xzwx", "yzwx", "zzwx", "wzwx", "xwwx", "ywwx", "zwwx", "wwwx",
+    "xxxy", "yxxy", "zxxy", "wxxy", "xyxy", "yyxy", "zyxy", "wyxy",
+    "xzxy", "yzxy", "zzxy", "wzxy", "xwxy", "ywxy", "zwxy", "wwxy",
+    "xxyy", "yxyy", "zxyy", "wxyy", "xyyy", "yyyy", "zyyy", "wyyy",
+    "xzyy", "yzyy", "zzyy", "wzyy", "xwyy", "ywyy", "zwyy", "wwyy",
+    "xxzy", "yxzy", "zxzy", "wxzy", "xyzy", "yyzy", "zyzy", "wyzy",
+    "xzzy", "yzzy", "zzzy", "wzzy", "xwzy", "ywzy", "zwzy", "wwzy",
+    "xxwy", "yxwy", "zxwy", "wxwy", "xywy", "yywy", "zywy", "wywy",
+    "xzwy", "yzwy", "zzwy", "wzwy", "xwwy", "ywwy", "zwwy", "wwwy",
+    "xxxz", "yxxz", "zxxz", "wxxz", "xyxz", "yyxz", "zyxz", "wyxz",
+    "xzxz", "yzxz", "zzxz", "wzxz", "xwxz", "ywxz", "zwxz", "wwxz",
+    "xxyz", "yxyz", "zxyz", "wxyz", "xyyz", "yyyz", "zyyz", "wyyz",
+    "xzyz", "yzyz", "zzyz", "wzyz", "xwyz", "ywyz", "zwyz", "wwyz",
+    "xxzz", "yxzz", "zxzz", "wxzz", "xyzz", "yyzz", "zyzz", "wyzz",
+    "xzzz", "yzzz", "zzzz", "wzzz", "xwzz", "ywzz", "zwzz", "wwzz",
+    "xxwz", "yxwz", "zxwz", "wxwz", "xywz", "yywz", "zywz", "wywz",
+    "xzwz", "yzwz", "zzwz", "wzwz", "xwwz", "ywwz", "zwwz", "wwwz",
+    "xxxw", "yxxw", "zxxw", "wxxw", "xyxw", "yyxw", "zyxw", "wyxw",
+    "xzxw", "yzxw", "zzxw", "wzxw", "xwxw", "ywxw", "zwxw", "wwxw",
+    "xxyw", "yxyw", "zxyw", "wxyw", "xyyw", "yyyw", "zyyw", "wyyw",
+    "xzyw", "yzyw", "zzyw", "wzyw", "xwyw", "ywyw", "zwyw", "wwyw",
+    "xxzw", "yxzw", "zxzw", "wxzw", "xyzw", "yyzw", "zyzw", "wyzw",
+    "xzzw", "yzzw", "zzzw", "wzzw", "xwzw", "ywzw", "zwzw", "wwzw",
+    "xxww", "yxww", "zxww", "wxww", "xyww", "yyww", "zyww", "wyww",
+    "xzww", "yzww", "zzww", "wzww", "xwww", "ywww", "zwww", "wwww",
+]
+
+@inline(always)
 pub fn swz_str(sx: u32, sy: u32, sz: u32, sw: u32) -> str {
-    let b = std.bytes.Bytes.with_capacity(4u64)
-    push_swz_into(mut b, sx, sy, sz, sw)
-    bytes_to_string(move b)
+    let idx = (sx & 3u32) | ((sy & 3u32) << 2u32) | ((sz & 3u32) << 4u32) | ((sw & 3u32) << 6u32)
+    SWZ_LUT[idx.to_u64()]
 }
 
 pub const MASK_LUT: [str; 16] = [
@@ -488,6 +550,21 @@ pub fn fmt_shader_f32(x: f32) -> str {
     if x == -1.0f32 {
         return "-1.0"
     }
+    if x == 2.0f32 {
+        return "2.0"
+    }
+    if x == 0.5f32 {
+        return "0.5"
+    }
+    if x == 0.25f32 {
+        return "0.25"
+    }
+    if x == 0.125f32 {
+        return "0.125"
+    }
+    if x == 4.0f32 {
+        return "4.0"
+    }
     let s: str = ""
     std.text.push_f32_shortest(mut s, x)
     let raw: [u8] = s
@@ -525,6 +602,18 @@ pub fn push_u32_text(mut b: std.bytes.Bytes, v: u32) {
         let r = rem - d * 10u32
         b.push_byte(48u8 + h.to_u8())
         b.push_u16_le((48u16 + d.to_u16()) | ((48u16 + r.to_u16()) << 8u16))
+    } else if v < 10000u32 {
+        let hi = v / 100u32
+        let lo = v - hi * 100u32
+        let hd = hi / 10u32
+        let hr = hi - hd * 10u32
+        let ld = lo / 10u32
+        let lr = lo - ld * 10u32
+        let packed = (48u32 + hd) |
+            ((48u32 + hr) << 8u32) |
+            ((48u32 + ld) << 16u32) |
+            ((48u32 + lr) << 24u32)
+        b.push_u32_le(packed)
     } else {
         b.push_u64(v.to_u64())
     }
@@ -532,7 +621,11 @@ pub fn push_u32_text(mut b: std.bytes.Bytes, v: u32) {
 
 @inline(always)
 pub fn push_i32_text(mut b: std.bytes.Bytes, v: i32) {
-    b.push_i64(v.to_i64())
+    if v >= 0 {
+        push_u32_text(mut b, v.to_u32())
+    } else {
+        b.push_i64(v.to_i64())
+    }
 }
 
 @inline(always)

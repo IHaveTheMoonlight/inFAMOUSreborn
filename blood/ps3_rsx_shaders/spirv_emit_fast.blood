@@ -166,23 +166,22 @@ pub fn native_rsx_spv_emit_string_op(
     }
 
     let str_base: u64 = op_base + prefix_len
+    let full_words: u64 = text.len() / 4u64
     let wi: u64 = 0u64
-    while wi < str_words {
+    while wi < full_words {
+        out_words[str_base + wi] = std.bytes.load_u32_le(text, wi * 4u64)
+        wi += 1u64
+    }
+    if wi < str_words {
         let byte_base: u64 = wi * 4u64
+        let rem: u64 = text.len() - byte_base
         let packed: u32 = 0u32
         let bi: u64 = 0u64
-        while bi < 4u64 {
-            let byte_index: u64 = byte_base + bi
-            let b: u8 = if byte_index < text.len() {
-                text[byte_index]
-            } else {
-                0u8
-            }
-            packed |= b.to_u32() << (bi.to_u32() * 8u32)
+        while bi < rem {
+            packed |= text[byte_base + bi].to_u32() << (bi.to_u32() * 8u32)
             bi += 1u64
         }
         out_words[str_base + wi] = packed
-        wi += 1u64
     }
     end.to_i32()
 }

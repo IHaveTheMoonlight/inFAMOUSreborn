@@ -122,7 +122,7 @@ test "shader_const_eval_fast VP used consts inputs outputs" {
     let s_in0 = test_vp_src(VP_SRC_INPUT, 0u32, swz, false)
     let s_in1 = test_vp_src(VP_SRC_INPUT, 1u32, swz, false)
     let s_in3 = test_vp_src(VP_SRC_INPUT, 3u32, swz, false)
-    let s_in5 = test_vp_src(VP_SRC_INPUT, 5u32, swz, false)
+    let _s_in5 = test_vp_src(VP_SRC_INPUT, 5u32, swz, false)
     let s_c = test_vp_src(VP_SRC_CONST, 0u32, swz, false)
     let s_t0 = test_vp_src(VP_SRC_TEMP, 0u32, swz, false)
 

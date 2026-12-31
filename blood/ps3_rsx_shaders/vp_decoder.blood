@@ -99,61 +99,28 @@ pub const VP_OUT_TEX6: u32 = 13u32
 pub const VP_OUT_TEX7: u32 = 14u32
 pub const VP_OUT_TEX8: u32 = 15u32
 
+priv const VP_VEC_NAMES: [str; 32] = [
+    "NOP", "MOV", "MUL", "ADD", "MAD", "DP3", "DPH", "DP4",
+    "DST", "MIN", "MAX", "SLT", "SGE", "ARL", "FRC", "FLR",
+    "SEQ", "SFL", "SGT", "SLE", "SNE", "STR", "SSG", "?",
+    "?", "TXL", "?", "?", "?", "?", "?", "?",
+]
+
+priv const VP_SCA_NAMES: [str; 32] = [
+    "NOP", "MOV", "RCP", "RCC", "RSQ", "EXP", "LOG", "LIT",
+    "BRA", "BRI", "CAL", "CLI", "RET", "LG2", "EX2", "SIN",
+    "COS", "BRB", "CLB", "PSH", "POP", "?", "?", "?",
+    "?", "?", "?", "?", "?", "?", "?", "?",
+]
+
+@inline(always)
 pub fn vp_vec_name(op: u32) -> str {
-    match op {
-        0x00 => "NOP",
-        0x01 => "MOV",
-        0x02 => "MUL",
-        0x03 => "ADD",
-        0x04 => "MAD",
-        0x05 => "DP3",
-        0x06 => "DPH",
-        0x07 => "DP4",
-        0x08 => "DST",
-        0x09 => "MIN",
-        0x0A => "MAX",
-        0x0B => "SLT",
-        0x0C => "SGE",
-        0x0D => "ARL",
-        0x0E => "FRC",
-        0x0F => "FLR",
-        0x10 => "SEQ",
-        0x11 => "SFL",
-        0x12 => "SGT",
-        0x13 => "SLE",
-        0x14 => "SNE",
-        0x15 => "STR",
-        0x16 => "SSG",
-        0x19 => "TXL",
-        _ => "?",
-    }
+    if op < 32u32 { VP_VEC_NAMES[op.to_u64()] } else { "?" }
 }
 
+@inline(always)
 pub fn vp_sca_name(op: u32) -> str {
-    match op {
-        0x00 => "NOP",
-        0x01 => "MOV",
-        0x02 => "RCP",
-        0x03 => "RCC",
-        0x04 => "RSQ",
-        0x05 => "EXP",
-        0x06 => "LOG",
-        0x07 => "LIT",
-        0x08 => "BRA",
-        0x09 => "BRI",
-        0x0A => "CAL",
-        0x0B => "CLI",
-        0x0C => "RET",
-        0x0D => "LG2",
-        0x0E => "EX2",
-        0x0F => "SIN",
-        0x10 => "COS",
-        0x11 => "BRB",
-        0x12 => "CLB",
-        0x13 => "PSH",
-        0x14 => "POP",
-        _ => "?",
-    }
+    if op < 32u32 { VP_SCA_NAMES[op.to_u64()] } else { "?" }
 }
 
 @inline(always)
@@ -253,46 +220,46 @@ pub struct VpScanMeta {
 
 @inline(always)
 @overflow(wrap)
-priv fn vp_fnv1a_32_feed_blk16(h: u32, blk: [u8]) -> u32 {
+priv fn vp_fnv1a_32_feed_qwords(h: u32, q0: u64, q1: u64) -> u32 {
     let a = h
-    a = (a ^ blk[0].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[1].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[2].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[3].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[4].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[5].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[6].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[7].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[8].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[9].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[10].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[11].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[12].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[13].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[14].to_u32()) * FNV1A_32_PRIME
-    (a ^ blk[15].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ (q0 & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q0 >> 8u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q0 >> 16u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q0 >> 24u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q0 >> 32u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q0 >> 40u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q0 >> 48u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ (q0 >> 56u64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ (q1 & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q1 >> 8u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q1 >> 16u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q1 >> 24u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q1 >> 32u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q1 >> 40u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    a = (a ^ ((q1 >> 48u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    (a ^ (q1 >> 56u64).to_u32()) * FNV1A_32_PRIME
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn vp_fnv1a_64_feed_blk16(h: u64, blk: [u8]) -> u64 {
+priv fn vp_fnv1a_64_feed_qwords(h: u64, q0: u64, q1: u64) -> u64 {
     let a = h
-    a = (a ^ blk[0].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[1].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[2].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[3].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[4].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[5].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[6].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[7].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[8].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[9].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[10].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[11].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[12].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[13].to_u64()) * FNV1A_64_PRIME
-    a = (a ^ blk[14].to_u64()) * FNV1A_64_PRIME
-    (a ^ blk[15].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ (q0 & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q0 >> 8u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q0 >> 16u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q0 >> 24u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q0 >> 32u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q0 >> 40u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q0 >> 48u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ (q0 >> 56u64)) * FNV1A_64_PRIME
+    a = (a ^ (q1 & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q1 >> 8u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q1 >> 16u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q1 >> 24u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q1 >> 32u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q1 >> 40u64) & 0xFFu64)) * FNV1A_64_PRIME
+    a = (a ^ ((q1 >> 48u64) & 0xFFu64)) * FNV1A_64_PRIME
+    (a ^ (q1 >> 56u64)) * FNV1A_64_PRIME
 }
 
 @inline
@@ -424,9 +391,10 @@ pub fn vp_code_hash(ucode: [u8]) -> u64 {
     let off: u64 = 0u64
     let count: u32 = 0u32
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        h = vp_fnv1a_64_feed_blk16(h, blk)
-        let d3 = std.bytes.load_u32_le(blk, 12u64)
+        let q0 = std.bytes.load_u64_le(ucode, off)
+        let q1 = std.bytes.load_u64_le(ucode, off + 8u64)
+        h = vp_fnv1a_64_feed_qwords(h, q0, q1)
+        let d3 = (q1 >> 32u64).to_u32()
         count += 1u32
         off += 16u64
         if (d3 & 1u32) != 0u32 {
@@ -442,9 +410,10 @@ pub fn vp_code_hash_u32(ucode: [u8]) -> u32 {
     let h: u32 = FNV1A_32_OFFSET
     let off: u64 = 0u64
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        h = vp_fnv1a_32_feed_blk16(h, blk)
-        let d3 = std.bytes.load_u32_le(blk, 12u64)
+        let q0 = std.bytes.load_u64_le(ucode, off)
+        let q1 = std.bytes.load_u64_le(ucode, off + 8u64)
+        h = vp_fnv1a_32_feed_qwords(h, q0, q1)
+        let d3 = (q1 >> 32u64).to_u32()
         off += 16u64
         if (d3 & 1u32) != 0u32 {
             break
@@ -466,14 +435,13 @@ pub fn vp_scan_meta_fast(ucode: [u8]) -> VpScanMeta {
     let len = ucode.len()
 
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let d01 = std.bytes.load_u64_le(blk, 0u64)
-        let d23 = std.bytes.load_u64_le(blk, 8u64)
+        let d01 = std.bytes.load_u64_le(ucode, off)
+        let d23 = std.bytes.load_u64_le(ucode, off + 8u64)
         let d0 = d01.to_u32()
         let d1 = (d01 >> 32u64).to_u32()
         let d2 = d23.to_u32()
         let d3 = (d23 >> 32u64).to_u32()
-        h = vp_fnv1a_32_feed_blk16(h, blk)
+        h = vp_fnv1a_32_feed_qwords(h, d01, d23)
 
         let vec_op = (d1 >> 22u32) & 0x1Fu32
         let sca_op = (d1 >> 27u32) & 0x1Fu32
@@ -547,9 +515,9 @@ pub fn vp_analyze_inputs(ucode: [u8]) -> Result<VpInputAnalysis, str> {
     let len = ucode.len()
     let ended = false
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let d1 = std.bytes.load_u32_le(blk, 4u64)
-        let d23 = std.bytes.load_u64_le(blk, 8u64)
+        let q0 = std.bytes.load_u64_le(ucode, off)
+        let d1 = (q0 >> 32u64).to_u32()
+        let d23 = std.bytes.load_u64_le(ucode, off + 8u64)
         let d2 = d23.to_u32()
         let d3 = (d23 >> 32u64).to_u32()
         off += 16u64
@@ -605,14 +573,13 @@ pub fn vp_decode_program(ucode: [u8], branch_base: u32) -> Result<VpProgram, str
     let h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535056u32)
 
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let d01 = std.bytes.load_u64_le(blk, 0u64)
-        let d23 = std.bytes.load_u64_le(blk, 8u64)
+        let d01 = std.bytes.load_u64_le(ucode, off)
+        let d23 = std.bytes.load_u64_le(ucode, off + 8u64)
         let d0 = d01.to_u32()
         let d1 = (d01 >> 32u64).to_u32()
         let d2 = d23.to_u32()
         let d3 = (d23 >> 32u64).to_u32()
-        h = vp_fnv1a_64_feed_blk16(h, blk)
+        h = vp_fnv1a_64_feed_qwords(h, d01, d23)
         let ins = vp_decode_instr(d0, d1, d2, d3, count, branch_base)
         if ins.is_flow { has_flow = true }
 

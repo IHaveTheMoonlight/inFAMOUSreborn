@@ -146,79 +146,27 @@ pub const FP_BR_LOOP: u32 = 0x03u32
 pub const FP_BR_REP: u32 = 0x04u32
 pub const FP_BR_RET: u32 = 0x05u32
 
+priv const FP_OPCODE_NAMES: [str; 64] = [
+    "NOP", "MOV", "MUL", "ADD", "MAD", "DP3", "DP4", "DST",
+    "MIN", "MAX", "SLT", "SGE", "SLE", "SGT", "SNE", "SEQ",
+    "FRC", "FLR", "KIL", "PK4B", "UP4B", "DDX", "DDY", "TEX",
+    "TXP", "TXD", "RCP", "RSQ", "EX2", "LG2", "LIT", "LRP",
+    "STR", "SFL", "COS", "SIN", "PK2H", "UP2H", "POW", "PK4UB",
+    "UP4UB", "PK2US", "UP2US", "BEM", "PKG", "UPG", "DP2A", "TXL",
+    "?", "TXB", "?", "?", "?", "?", "RFL", "?",
+    "DP2", "NRM", "DIV", "DIVSQ", "LIF", "FENCT", "FENCB", "?",
+]
+
+priv const FP_BRANCH_NAMES: [str; 6] = ["BRK", "CAL", "IFE", "LOOP", "REP", "RET"]
+
+@inline(always)
 pub fn fp_opcode_name(op: u32) -> str {
-    match op {
-        0x00 => "NOP",
-        0x01 => "MOV",
-        0x02 => "MUL",
-        0x03 => "ADD",
-        0x04 => "MAD",
-        0x05 => "DP3",
-        0x06 => "DP4",
-        0x07 => "DST",
-        0x08 => "MIN",
-        0x09 => "MAX",
-        0x0A => "SLT",
-        0x0B => "SGE",
-        0x0C => "SLE",
-        0x0D => "SGT",
-        0x0E => "SNE",
-        0x0F => "SEQ",
-        0x10 => "FRC",
-        0x11 => "FLR",
-        0x12 => "KIL",
-        0x13 => "PK4B",
-        0x14 => "UP4B",
-        0x15 => "DDX",
-        0x16 => "DDY",
-        0x17 => "TEX",
-        0x18 => "TXP",
-        0x19 => "TXD",
-        0x1A => "RCP",
-        0x1B => "RSQ",
-        0x1C => "EX2",
-        0x1D => "LG2",
-        0x1E => "LIT",
-        0x1F => "LRP",
-        0x20 => "STR",
-        0x21 => "SFL",
-        0x22 => "COS",
-        0x23 => "SIN",
-        0x24 => "PK2H",
-        0x25 => "UP2H",
-        0x26 => "POW",
-        0x27 => "PK4UB",
-        0x28 => "UP4UB",
-        0x29 => "PK2US",
-        0x2A => "UP2US",
-        0x2B => "BEM",
-        0x2C => "PKG",
-        0x2D => "UPG",
-        0x2E => "DP2A",
-        0x2F => "TXL",
-        0x31 => "TXB",
-        0x36 => "RFL",
-        0x38 => "DP2",
-        0x39 => "NRM",
-        0x3A => "DIV",
-        0x3B => "DIVSQ",
-        0x3C => "LIF",
-        0x3D => "FENCT",
-        0x3E => "FENCB",
-        _ => "?",
-    }
+    if op < 64u32 { FP_OPCODE_NAMES[op.to_u64()] } else { "?" }
 }
 
+@inline(always)
 pub fn fp_branch_name(op: u32) -> str {
-    match op {
-        0x00 => "BRK",
-        0x01 => "CAL",
-        0x02 => "IFE",
-        0x03 => "LOOP",
-        0x04 => "REP",
-        0x05 => "RET",
-        _ => "?",
-    }
+    if op < 6u32 { FP_BRANCH_NAMES[op.to_u64()] } else { "?" }
 }
 
 @inline
@@ -274,16 +222,13 @@ pub fn fp_scale_factor(res_scale: u32) -> f32 {
     }
 }
 
+priv const FP_SCALE_SUFFIX_LUT: [str; 8] = [
+    "", " * 2.0", " * 4.0", " * 8.0", "", " / 2.0", " / 4.0", " / 8.0",
+]
+
+@inline(always)
 pub fn fp_scale_suffix(res_scale: u32) -> str {
-    match res_scale & 7u32 {
-        1 => " * 2.0",
-        2 => " * 4.0",
-        3 => " * 8.0",
-        5 => " / 2.0",
-        6 => " / 4.0",
-        7 => " / 8.0",
-        _ => "",
-    }
+    FP_SCALE_SUFFIX_LUT[(res_scale & 7u32).to_u64()]
 }
 
 pub const FP_TEX_OP_MASK: u64 = (1u64 << 0x17u64) | (1u64 << 0x18u64) | (1u64 << 0x19u64) | (1u64 << 0x2Fu64) | (1u64 << 0x31u64)
@@ -515,11 +460,12 @@ pub fn fp_program_size(ucode: [u8]) -> u32 {
     let len = ucode.len()
     let off: u64 = 0u64
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let b1 = blk[1]
-        let b5 = blk[5]
-        let b9 = blk[9]
-        let b13 = blk[13]
+        let q0 = std.bytes.load_u64_be(ucode, off)
+        let q1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let b1 = (q0 >> 48u64).to_u8()
+        let b5 = (q0 >> 16u64).to_u8()
+        let b9 = (q1 >> 48u64).to_u8()
+        let b13 = (q1 >> 16u64).to_u8()
         off += 16u64
         if (b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8 {
             if off + 16u64 <= len {
@@ -539,14 +485,15 @@ pub fn fp_texture_mask(ucode: [u8]) -> u32 {
     let off: u64 = 0u64
     let len = ucode.len()
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let b1 = blk[1]
-        let b2 = blk[2]
-        let b3 = blk[3]
-        let b5 = blk[5]
-        let b9 = blk[9]
-        let b10 = blk[10]
-        let b13 = blk[13]
+        let q0 = std.bytes.load_u64_be(ucode, off)
+        let q1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let b1 = (q0 >> 48u64).to_u8()
+        let b2 = (q0 >> 40u64).to_u8()
+        let b3 = (q0 >> 32u64).to_u8()
+        let b5 = (q0 >> 16u64).to_u8()
+        let b9 = (q1 >> 48u64).to_u8()
+        let b10 = (q1 >> 40u64).to_u8()
+        let b13 = (q1 >> 16u64).to_u8()
         if (b10 & 0x80u8) != 0u8 {
             return 0xFFFFu32
         }
@@ -578,11 +525,12 @@ pub fn fp_collect_constants(ucode: [u8]) -> Result<FpConstantBlock, str> {
     let nonfinite_count: u64 = 0u64
     let off: u64 = 0u64
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let b1 = blk[1]
-        let b5 = blk[5]
-        let b9 = blk[9]
-        let b13 = blk[13]
+        let q0 = std.bytes.load_u64_be(ucode, off)
+        let q1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let b1 = (q0 >> 48u64).to_u8()
+        let b5 = (q0 >> 16u64).to_u8()
+        let b9 = (q1 >> 48u64).to_u8()
+        let b13 = (q1 >> 16u64).to_u8()
         off += 16u64
         if (b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8 {
             if off + 16u64 > len || values.len() >= FP_MAX_INLINE_CONSTANTS.to_u64() {
@@ -621,12 +569,13 @@ pub fn fp_extract_consts(ucode: [u8]) -> Vec<Vec4> {
     let out: Vec<Vec4> = Vec.with_capacity(cap_consts)
     let off: u64 = 0u64
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let b1 = blk[1]
-        let b5 = blk[5]
-        let b9 = blk[9]
-        let b10 = blk[10]
-        let b13 = blk[13]
+        let q0 = std.bytes.load_u64_be(ucode, off)
+        let q1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let b1 = (q0 >> 48u64).to_u8()
+        let b5 = (q0 >> 16u64).to_u8()
+        let b9 = (q1 >> 48u64).to_u8()
+        let b10 = (q1 >> 40u64).to_u8()
+        let b13 = (q1 >> 16u64).to_u8()
         off += 16u64
         let is_branch = (b10 & 0x80u8) != 0u8
         if !is_branch && ((b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8) {
@@ -663,19 +612,14 @@ pub fn fp_structural_hash(ucode: [u8], seed: u64) -> u64 {
     let instr_count: u32 = 0u32
     let const_count: u32 = 0u32
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let b1 = blk[1]
-        let b5 = blk[5]
-        let b9 = blk[9]
-        let b13 = blk[13]
-        let be0 = std.bytes.load_u32_be(blk, 0u64)
-        let be1 = std.bytes.load_u32_be(blk, 4u64)
-        let be2 = std.bytes.load_u32_be(blk, 8u64)
-        let be3 = std.bytes.load_u32_be(blk, 12u64)
-        h = fnv1a_64_feed_be_u32(h, be0)
-        h = fnv1a_64_feed_be_u32(h, be1)
-        h = fnv1a_64_feed_be_u32(h, be2)
-        h = fnv1a_64_feed_be_u32(h, be3)
+        let q0 = std.bytes.load_u64_be(ucode, off)
+        let q1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let b1 = (q0 >> 48u64).to_u8()
+        let b5 = (q0 >> 16u64).to_u8()
+        let b9 = (q1 >> 48u64).to_u8()
+        let b13 = (q1 >> 16u64).to_u8()
+        h = fnv1a_64_feed_be_u64(h, q0)
+        h = fnv1a_64_feed_be_u64(h, q1)
         instr_count += 1u32
         off += 16u64
         if (b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8 {
@@ -729,20 +673,15 @@ pub fn fp_code_hash(ucode: [u8]) -> u32 {
     let h: u32 = FNV1A_32_OFFSET
     let off: u64 = 0u64
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let b1 = blk[1]
-        let b5 = blk[5]
-        let b9 = blk[9]
-        let b10 = blk[10]
-        let b13 = blk[13]
-        let be0 = std.bytes.load_u32_be(blk, 0u64)
-        let be1 = std.bytes.load_u32_be(blk, 4u64)
-        let be2 = std.bytes.load_u32_be(blk, 8u64)
-        let be3 = std.bytes.load_u32_be(blk, 12u64)
-        h = fnv1a_32_feed_be_u32(h, be0)
-        h = fnv1a_32_feed_be_u32(h, be1)
-        h = fnv1a_32_feed_be_u32(h, be2)
-        h = fnv1a_32_feed_be_u32(h, be3)
+        let q0 = std.bytes.load_u64_be(ucode, off)
+        let q1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let b1 = (q0 >> 48u64).to_u8()
+        let b5 = (q0 >> 16u64).to_u8()
+        let b9 = (q1 >> 48u64).to_u8()
+        let b10 = (q1 >> 40u64).to_u8()
+        let b13 = (q1 >> 16u64).to_u8()
+        h = fnv1a_32_feed_be_u64(h, q0)
+        h = fnv1a_32_feed_be_u64(h, q1)
         off += 16u64
         let is_branch = (b10 & 0x80u8) != 0u8
         if !is_branch && ((b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8) {
@@ -757,47 +696,25 @@ pub fn fp_code_hash(ucode: [u8]) -> u32 {
 
 @inline(always)
 @overflow(wrap)
-priv fn fnv1a_32_feed_blk16(h: u32, blk: [u8]) -> u32 {
-    let a = h
-    a = (a ^ blk[0].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[1].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[2].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[3].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[4].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[5].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[6].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[7].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[8].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[9].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[10].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[11].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[12].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[13].to_u32()) * FNV1A_32_PRIME
-    a = (a ^ blk[14].to_u32()) * FNV1A_32_PRIME
-    (a ^ blk[15].to_u32()) * FNV1A_32_PRIME
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn fnv1a_32_feed_blk16_pair(h1: u32, h2: u32, blk: [u8]) -> (u32, u32) {
+priv fn fnv1a_32_feed_be_qword_pair(h1: u32, h2: u32, q: u64) -> (u32, u32) {
     let a = h1
     let c = h2
-    let b = blk[0].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[1].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[2].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[3].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[4].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[5].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[6].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[7].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[8].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[9].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[10].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[11].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[12].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[13].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[14].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
-    b = blk[15].to_u32(); a = (a ^ b) * FNV1A_32_PRIME; c = (c ^ b) * FNV1A_32_PRIME
+    let b0 = ((q >> 56u64) & 0xFFu64).to_u32()
+    a = (a ^ b0) * FNV1A_32_PRIME; c = (c ^ b0) * FNV1A_32_PRIME
+    let b1 = ((q >> 48u64) & 0xFFu64).to_u32()
+    a = (a ^ b1) * FNV1A_32_PRIME; c = (c ^ b1) * FNV1A_32_PRIME
+    let b2 = ((q >> 40u64) & 0xFFu64).to_u32()
+    a = (a ^ b2) * FNV1A_32_PRIME; c = (c ^ b2) * FNV1A_32_PRIME
+    let b3 = ((q >> 32u64) & 0xFFu64).to_u32()
+    a = (a ^ b3) * FNV1A_32_PRIME; c = (c ^ b3) * FNV1A_32_PRIME
+    let b4 = ((q >> 24u64) & 0xFFu64).to_u32()
+    a = (a ^ b4) * FNV1A_32_PRIME; c = (c ^ b4) * FNV1A_32_PRIME
+    let b5 = ((q >> 16u64) & 0xFFu64).to_u32()
+    a = (a ^ b5) * FNV1A_32_PRIME; c = (c ^ b5) * FNV1A_32_PRIME
+    let b6 = ((q >> 8u64) & 0xFFu64).to_u32()
+    a = (a ^ b6) * FNV1A_32_PRIME; c = (c ^ b6) * FNV1A_32_PRIME
+    let b7 = (q & 0xFFu64).to_u32()
+    a = (a ^ b7) * FNV1A_32_PRIME; c = (c ^ b7) * FNV1A_32_PRIME
     (a, c)
 }
 
@@ -817,22 +734,25 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
     let len = ucode.len()
 
     while off + 16u64 <= len {
-        let blk = ucode[off..off + 16u64]
-        let b1 = blk[1]
-        let b2 = blk[2]
-        let b3 = blk[3]
-        let b5 = blk[5]
-        let b9 = blk[9]
-        let b10 = blk[10]
-        let b13 = blk[13]
+        let q0 = std.bytes.load_u64_be(ucode, off)
+        let q1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let b1 = (q0 >> 48u64).to_u8()
+        let b2 = (q0 >> 40u64).to_u8()
+        let b3 = (q0 >> 32u64).to_u8()
+        let b5 = (q0 >> 16u64).to_u8()
+        let b9 = (q1 >> 48u64).to_u8()
+        let b10 = (q1 >> 40u64).to_u8()
+        let b13 = (q1 >> 16u64).to_u8()
 
         if const_count == 0u32 {
-            code_h = fnv1a_32_feed_blk16(code_h, blk)
+            code_h = fnv1a_32_feed_be_u64(code_h, q0)
+            code_h = fnv1a_32_feed_be_u64(code_h, q1)
             full_h = code_h
         } else {
-            let (c_next, f_next) = fnv1a_32_feed_blk16_pair(code_h, full_h, blk)
-            code_h = c_next
-            full_h = f_next
+            let (c0, f0) = fnv1a_32_feed_be_qword_pair(code_h, full_h, q0)
+            let (c1, f1) = fnv1a_32_feed_be_qword_pair(c0, f0, q1)
+            code_h = c1
+            full_h = f1
         }
 
         insn_count += 1u32
@@ -850,7 +770,10 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
                 if off + 16u64 > len || const_count >= FP_MAX_INLINE_CONSTANTS {
                     return FpScanMeta { tex_mask: 0xFFFFu32, ..FpScanMeta {} }
                 }
-                full_h = fnv1a_32_feed_blk16(full_h, ucode[off..off + 16u64])
+                let cq0 = std.bytes.load_u64_be(ucode, off)
+                let cq1 = std.bytes.load_u64_be(ucode, off + 8u64)
+                full_h = fnv1a_32_feed_be_u64(full_h, cq0)
+                full_h = fnv1a_32_feed_be_u64(full_h, cq1)
                 const_count += 1u32
                 off += 16u64
             }
@@ -886,8 +809,8 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
     let instrs: Vec<FpInstr> = Vec.with_capacity(cap_instrs)
     let constants: Vec<Vec4> = Vec.with_capacity(cap_consts)
     let nonfinite_constants: u64 = 0u64
-    let wrote_r: [bool; 4] = [false, false, false, false]
-    let wrote_h: [bool; 4] = [false, false, false, false]
+    let wrote_r_mask: u32 = 0u32
+    let wrote_h_mask: u32 = 0u32
     let writes_r1 = false
     let tex_mask: u32 = 0u32
     let has_branch = false
@@ -900,19 +823,18 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
 
     while off + 16u64 <= len {
         let byte_off = off.to_u32()
-        let blk = ucode[off..off + 16u64]
-        let be0 = std.bytes.load_u32_be(blk, 0u64)
-        let be1 = std.bytes.load_u32_be(blk, 4u64)
-        let be2 = std.bytes.load_u32_be(blk, 8u64)
-        let be3 = std.bytes.load_u32_be(blk, 12u64)
+        let q0 = std.bytes.load_u64_be(ucode, off)
+        let q1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let be0 = (q0 >> 32u64).to_u32()
+        let be1 = q0.to_u32()
+        let be2 = (q1 >> 32u64).to_u32()
+        let be3 = q1.to_u32()
         let w0 = fp_swap_half(be0)
         let w1 = fp_swap_half(be1)
         let w2 = fp_swap_half(be2)
         let w3 = fp_swap_half(be3)
-        struct_h = fnv1a_64_feed_be_u32(struct_h, be0)
-        struct_h = fnv1a_64_feed_be_u32(struct_h, be1)
-        struct_h = fnv1a_64_feed_be_u32(struct_h, be2)
-        struct_h = fnv1a_64_feed_be_u32(struct_h, be3)
+        struct_h = fnv1a_64_feed_be_u64(struct_h, q0)
+        struct_h = fnv1a_64_feed_be_u64(struct_h, q1)
         off += 16u64
 
         let opcode = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
@@ -969,9 +891,9 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
                 let target = fp_export_target(dst_idx, dst_half)
                 if target >= 0 {
                     if dst_half {
-                        wrote_h[target.to_u64()] = true
+                        wrote_h_mask |= 1u32 << target.to_u32()
                     } else {
-                        wrote_r[target.to_u64()] = true
+                        wrote_r_mask |= 1u32 << target.to_u32()
                     }
                 }
                 if !dst_half && dst_idx == 1u32 {
@@ -1049,7 +971,7 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
     }
 
     let half_exports: bool = if ctrl == FP_CTRL_AUTO {
-        !(wrote_r[0] || !wrote_h[0])
+        !((wrote_r_mask & 1u32) != 0u32 || (wrote_h_mask & 1u32) == 0u32)
     } else {
         (ctrl & FP_CTRL_32BIT_EXPORTS) == 0u32
     }
@@ -1057,7 +979,11 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
     let target_count: u32 = 1u32
     let t: u32 = 3u32
     while t >= 1u32 {
-        let written = if half_exports { wrote_h[t.to_u64()] } else { wrote_r[t.to_u64()] }
+        let written = if half_exports {
+            (wrote_h_mask & (1u32 << t)) != 0u32
+        } else {
+            (wrote_r_mask & (1u32 << t)) != 0u32
+        }
         if written {
             target_count = t + 1u32
             break

@@ -416,10 +416,6 @@ pub fn fp_decompile_wgsl_ex(ucode: [u8], ctrl: u32, tex_cube_mask: u32, buffered
         let cswz = swz_str(ins.cond_swz_x, ins.cond_swz_y, ins.cond_swz_z, ins.cond_swz_w)
         let cfirst = swz_char(ins.cond_swz_x)
 
-        let a = wgsl_fp_src(ins.src0, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
-        let bb = wgsl_fp_src(ins.src1, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
-        let c = wgsl_fp_src(ins.src2, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
-
         if ins.is_branch {
             let cond: str = if is_uncond { "true" } else if is_never { "false" } else { "cc${ins.cc_read}.$cfirst $cmp_op 0.0" }
             if ins.opcode == FP_BR_IFE && n_blk < FP_MAX_BLOCKS.to_u64() && ins.end_off > ins.next_off {
@@ -442,6 +438,9 @@ pub fn fp_decompile_wgsl_ex(ucode: [u8], ctrl: u32, tex_cube_mask: u32, buffered
             continue
         }
 
+        let a = wgsl_fp_src(ins.src0, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
+        let bb = wgsl_fp_src(ins.src1, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
+        let c = wgsl_fp_src(ins.src2, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
         let tu = ins.tex_unit
         let is_cube = ((tex_cube_mask >> tu) & 1u32) != 0u32
         let coord_swz = if is_cube { "xyz" } else { "xy" }

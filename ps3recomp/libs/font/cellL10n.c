@@ -201,15 +201,28 @@ static inline u32 l10n_ascii_span_u8(const u8* s, u32 limit)
 {
     u32 i = 0;
 #if L10N_HAS_AVX2
+    const __m256i sign256 = _mm256_set1_epi8((char)0x80);
+    for (; i + 64u <= limit; i += 64u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(s + i + 32u));
+        if (!_mm256_testz_si256(_mm256_or_si256(a, b), sign256))
+            break;
+    }
     for (; i + 32u <= limit; i += 32u) {
         __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
-        if (_mm256_movemask_epi8(v) != 0) {
+        if (!_mm256_testz_si256(v, sign256)) {
             while (s[i] < 0x80u) i++;
             return i;
         }
     }
 #endif
 #if L10N_HAS_SSE2
+    for (; i + 32u <= limit; i += 32u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(s + i + 16u));
+        if (_mm_movemask_epi8(_mm_or_si128(a, b)) != 0)
+            break;
+    }
     for (; i + 16u <= limit; i += 16u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
         if (_mm_movemask_epi8(v) != 0) {
@@ -219,6 +232,12 @@ static inline u32 l10n_ascii_span_u8(const u8* s, u32 limit)
     }
 #endif
 #if L10N_HAS_NEON
+    for (; i + 32u <= limit; i += 32u) {
+        uint8x16_t a = vld1q_u8(s + i);
+        uint8x16_t b = vld1q_u8(s + i + 16u);
+        if (vmaxvq_u8(vmaxq_u8(a, b)) >= 0x80u)
+            break;
+    }
     for (; i + 16u <= limit; i += 16u) {
         uint8x16_t v = vld1q_u8(s + i);
         if (vmaxvq_u8(v) >= 0x80u) {
@@ -244,11 +263,15 @@ static inline u32 l10n_ascii_span_u16(const u16* s, u32 limit)
     u32 i = 0;
 #if L10N_HAS_AVX2
     const __m256i mask256 = _mm256_set1_epi16((short)0xFF80);
-    const __m256i zero256 = _mm256_setzero_si256();
+    for (; i + 32u <= limit; i += 32u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(s + i + 16u));
+        if (!_mm256_testz_si256(_mm256_or_si256(a, b), mask256))
+            break;
+    }
     for (; i + 16u <= limit; i += 16u) {
         __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
-        __m256i m = _mm256_cmpeq_epi16(_mm256_and_si256(v, mask256), zero256);
-        if (_mm256_movemask_epi8(m) != -1) {
+        if (!_mm256_testz_si256(v, mask256)) {
             while (s[i] < 0x80u) i++;
             return i;
         }
@@ -257,6 +280,14 @@ static inline u32 l10n_ascii_span_u16(const u16* s, u32 limit)
 #if L10N_HAS_SSE2
     const __m128i mask128 = _mm_set1_epi16((short)0xFF80);
     const __m128i zero128 = _mm_setzero_si128();
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(s + i + 8u));
+        __m128i ma = _mm_cmpeq_epi16(_mm_and_si128(a, mask128), zero128);
+        __m128i mb = _mm_cmpeq_epi16(_mm_and_si128(b, mask128), zero128);
+        if (_mm_movemask_epi8(_mm_and_si128(ma, mb)) != 0xFFFF)
+            break;
+    }
     for (; i + 8u <= limit; i += 8u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
         __m128i m = _mm_cmpeq_epi16(_mm_and_si128(v, mask128), zero128);
@@ -267,6 +298,12 @@ static inline u32 l10n_ascii_span_u16(const u16* s, u32 limit)
     }
 #endif
 #if L10N_HAS_NEON
+    for (; i + 16u <= limit; i += 16u) {
+        uint16x8_t a = vld1q_u16(s + i);
+        uint16x8_t b = vld1q_u16(s + i + 8u);
+        if (vmaxvq_u16(vmaxq_u16(a, b)) >= 0x80u)
+            break;
+    }
     for (; i + 8u <= limit; i += 8u) {
         uint16x8_t v = vld1q_u16(s + i);
         if (vmaxvq_u16(v) >= 0x80u) {
@@ -292,11 +329,15 @@ static inline u32 l10n_ascii_span_u32(const u32* s, u32 limit)
     u32 i = 0;
 #if L10N_HAS_AVX2
     const __m256i mask256 = _mm256_set1_epi32((int)0xFFFFFF80u);
-    const __m256i zero256 = _mm256_setzero_si256();
+    for (; i + 16u <= limit; i += 16u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(s + i + 8u));
+        if (!_mm256_testz_si256(_mm256_or_si256(a, b), mask256))
+            break;
+    }
     for (; i + 8u <= limit; i += 8u) {
         __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
-        __m256i m = _mm256_cmpeq_epi32(_mm256_and_si256(v, mask256), zero256);
-        if (_mm256_movemask_epi8(m) != -1) {
+        if (!_mm256_testz_si256(v, mask256)) {
             while (s[i] < 0x80u) i++;
             return i;
         }
@@ -305,6 +346,14 @@ static inline u32 l10n_ascii_span_u32(const u32* s, u32 limit)
 #if L10N_HAS_SSE2
     const __m128i mask128 = _mm_set1_epi32((int)0xFFFFFF80u);
     const __m128i zero128 = _mm_setzero_si128();
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(s + i + 4u));
+        __m128i ma = _mm_cmpeq_epi32(_mm_and_si128(a, mask128), zero128);
+        __m128i mb = _mm_cmpeq_epi32(_mm_and_si128(b, mask128), zero128);
+        if (_mm_movemask_epi8(_mm_and_si128(ma, mb)) != 0xFFFF)
+            break;
+    }
     for (; i + 4u <= limit; i += 4u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
         __m128i m = _mm_cmpeq_epi32(_mm_and_si128(v, mask128), zero128);
@@ -315,6 +364,12 @@ static inline u32 l10n_ascii_span_u32(const u32* s, u32 limit)
     }
 #endif
 #if L10N_HAS_NEON
+    for (; i + 8u <= limit; i += 8u) {
+        uint32x4_t a = vld1q_u32(s + i);
+        uint32x4_t b = vld1q_u32(s + i + 4u);
+        if (vmaxvq_u32(vmaxq_u32(a, b)) >= 0x80u)
+            break;
+    }
     for (; i + 4u <= limit; i += 4u) {
         uint32x4_t v = vld1q_u32(s + i);
         if (vmaxvq_u32(v) >= 0x80u) {
@@ -339,6 +394,12 @@ static inline void l10n_copy_u8(u8* dst, const u8* src, u32 n)
 {
     u32 i = 0;
 #if L10N_HAS_AVX2
+    for (; i + 64u <= n; i += 64u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + 32u));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i), a);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 32u), b);
+    }
     for (; i + 32u <= n; i += 32u) {
         __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
         _mm256_storeu_si256((__m256i*)(void*)(dst + i), v);
@@ -351,6 +412,10 @@ static inline void l10n_copy_u8(u8* dst, const u8* src, u32 n)
     }
 #endif
 #if L10N_HAS_NEON
+    for (; i + 32u <= n; i += 32u) {
+        vst1q_u8(dst + i, vld1q_u8(src + i));
+        vst1q_u8(dst + i + 16u, vld1q_u8(src + i + 16u));
+    }
     for (; i + 16u <= n; i += 16u) {
         vst1q_u8(dst + i, vld1q_u8(src + i));
     }
@@ -367,6 +432,15 @@ static inline void l10n_widen_u8_u16(u16* dst, const u8* src, u32 n)
 {
     u32 i = 0;
 #if L10N_HAS_AVX2
+    for (; i + 32u <= n; i += 32u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m128i lo = _mm256_castsi256_si128(v);
+        __m128i hi = _mm256_extracti128_si256(v, 1);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+                            _mm256_cvtepu8_epi16(lo));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 16u),
+                            _mm256_cvtepu8_epi16(hi));
+    }
     for (; i + 16u <= n; i += 16u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
         _mm256_storeu_si256((__m256i*)(void*)(dst + i),
@@ -375,6 +449,18 @@ static inline void l10n_widen_u8_u16(u16* dst, const u8* src, u32 n)
 #endif
 #if L10N_HAS_SSE2
     const __m128i zero = _mm_setzero_si128();
+    for (; i + 32u <= n; i += 32u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 16u));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi8(a, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u),
+                         _mm_unpackhi_epi8(a, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 16u),
+                         _mm_unpacklo_epi8(b, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 24u),
+                         _mm_unpackhi_epi8(b, zero));
+    }
     for (; i + 16u <= n; i += 16u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
         _mm_storeu_si128((__m128i*)(void*)(dst + i),
@@ -389,6 +475,14 @@ static inline void l10n_widen_u8_u16(u16* dst, const u8* src, u32 n)
     }
 #endif
 #if L10N_HAS_NEON
+    for (; i + 32u <= n; i += 32u) {
+        uint8x16_t a = vld1q_u8(src + i);
+        uint8x16_t b = vld1q_u8(src + i + 16u);
+        vst1q_u16(dst + i, vmovl_u8(vget_low_u8(a)));
+        vst1q_u16(dst + i + 8u, vmovl_u8(vget_high_u8(a)));
+        vst1q_u16(dst + i + 16u, vmovl_u8(vget_low_u8(b)));
+        vst1q_u16(dst + i + 24u, vmovl_u8(vget_high_u8(b)));
+    }
     for (; i + 16u <= n; i += 16u) {
         uint8x16_t v = vld1q_u8(src + i);
         vst1q_u16(dst + i, vmovl_u8(vget_low_u8(v)));
@@ -405,6 +499,13 @@ static inline void l10n_widen_u8_u32(u32* dst, const u8* src, u32 n)
 {
     u32 i = 0;
 #if L10N_HAS_AVX2
+    for (; i + 16u <= n; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+                            _mm256_cvtepu8_epi32(v));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 8u),
+                            _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8)));
+    }
     for (; i + 8u <= n; i += 8u) {
         __m128i v = _mm_loadl_epi64((const __m128i*)(const void*)(src + i));
         _mm256_storeu_si256((__m256i*)(void*)(dst + i),
@@ -426,6 +527,14 @@ static inline void l10n_widen_u8_u32(u32* dst, const u8* src, u32 n)
         _mm_storeu_si128((__m128i*)(void*)(dst + i + 12u),
                          _mm_unpackhi_epi16(hi, zero));
     }
+    for (; i + 8u <= n; i += 8u) {
+        __m128i v = _mm_loadl_epi64((const __m128i*)(const void*)(src + i));
+        __m128i w = _mm_unpacklo_epi8(v, zero);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi16(w, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u),
+                         _mm_unpackhi_epi16(w, zero));
+    }
     for (; i + 4u <= n; i += 4u) {
         u32 sv;
         memcpy(&sv, src + i, sizeof(sv));
@@ -445,6 +554,11 @@ static inline void l10n_widen_u8_u32(u32* dst, const u8* src, u32 n)
         vst1q_u32(dst + i + 8u,  vmovl_u16(vget_low_u16(hi)));
         vst1q_u32(dst + i + 12u, vmovl_u16(vget_high_u16(hi)));
     }
+    for (; i + 8u <= n; i += 8u) {
+        uint16x8_t w = vmovl_u8(vld1_u8(src + i));
+        vst1q_u32(dst + i,      vmovl_u16(vget_low_u16(w)));
+        vst1q_u32(dst + i + 4u, vmovl_u16(vget_high_u16(w)));
+    }
 #endif
     for (; i < n; i++) dst[i] = (u32)src[i];
 }
@@ -453,6 +567,18 @@ static inline void l10n_widen_u16_u32(u32* dst, const u16* src, u32 n)
 {
     u32 i = 0;
 #if L10N_HAS_AVX2
+    for (; i + 32u <= n; i += 32u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + 16u));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+                            _mm256_cvtepu16_epi32(_mm256_castsi256_si128(a)));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 8u),
+                            _mm256_cvtepu16_epi32(_mm256_extracti128_si256(a, 1)));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 16u),
+                            _mm256_cvtepu16_epi32(_mm256_castsi256_si128(b)));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 24u),
+                            _mm256_cvtepu16_epi32(_mm256_extracti128_si256(b, 1)));
+    }
     for (; i + 16u <= n; i += 16u) {
         __m128i lo = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
         __m128i hi = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 8u));
@@ -471,12 +597,20 @@ static inline void l10n_widen_u16_u32(u32* dst, const u16* src, u32 n)
         _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u),
                          _mm_unpackhi_epi16(v, zero));
     }
+    for (; i + 4u <= n; i += 4u) {
+        __m128i v = _mm_loadl_epi64((const __m128i*)(const void*)(src + i));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi16(v, zero));
+    }
 #endif
 #if L10N_HAS_NEON
     for (; i + 8u <= n; i += 8u) {
         uint16x8_t v = vld1q_u16(src + i);
         vst1q_u32(dst + i,      vmovl_u16(vget_low_u16(v)));
         vst1q_u32(dst + i + 4u, vmovl_u16(vget_high_u16(v)));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        vst1q_u32(dst + i, vmovl_u16(vld1_u16(src + i)));
     }
 #endif
     for (; i < n; i++) dst[i] = src[i];
@@ -486,6 +620,16 @@ static inline void l10n_narrow_u16_u8(u8* dst, const u16* src, u32 n)
 {
     u32 i = 0;
 #if L10N_HAS_AVX2
+    for (; i + 32u <= n; i += 32u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + 16u));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_packus_epi16(_mm256_castsi256_si128(a),
+                                          _mm256_extracti128_si256(a, 1)));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 16u),
+                         _mm_packus_epi16(_mm256_castsi256_si128(b),
+                                          _mm256_extracti128_si256(b, 1)));
+    }
     for (; i + 16u <= n; i += 16u) {
         __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
         __m128i lo = _mm256_castsi256_si128(v);
@@ -521,8 +665,31 @@ static inline void l10n_narrow_u16_u8(u8* dst, const u16* src, u32 n)
 static inline void l10n_narrow_u32_u8(u8* dst, const u32* src, u32 n)
 {
     u32 i = 0;
+#if L10N_HAS_AVX2
+    for (; i + 16u <= n; i += 16u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + 8u));
+        __m128i p16a = _mm_packs_epi32(_mm256_castsi256_si128(a),
+                                       _mm256_extracti128_si256(a, 1));
+        __m128i p16b = _mm_packs_epi32(_mm256_castsi256_si128(b),
+                                       _mm256_extracti128_si256(b, 1));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_packus_epi16(p16a, p16b));
+    }
+    for (; i + 8u <= n; i += 8u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(v),
+                                      _mm256_extracti128_si256(v, 1));
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packus_epi16(p16, p16));
+    }
+#endif
 #if L10N_HAS_SSE2
     const __m128i zero = _mm_setzero_si128();
+    for (; i + 8u <= n; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 4u));
+        __m128i p16 = _mm_packs_epi32(a, b);
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packus_epi16(p16, zero));
+    }
     for (; i + 4u <= n; i += 4u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
         __m128i p16 = _mm_packs_epi32(v, zero);
@@ -532,6 +699,12 @@ static inline void l10n_narrow_u32_u8(u8* dst, const u32* src, u32 n)
     }
 #endif
 #if L10N_HAS_NEON
+    for (; i + 8u <= n; i += 8u) {
+        uint32x4_t a = vld1q_u32(src + i);
+        uint32x4_t b = vld1q_u32(src + i + 4u);
+        uint16x8_t h = vcombine_u16(vqmovn_u32(a), vqmovn_u32(b));
+        vst1_u8(dst + i, vqmovn_u16(h));
+    }
     for (; i + 4u <= n; i += 4u) {
         uint32x4_t v = vld1q_u32(src + i);
         uint16x4_t h = vqmovn_u32(v);
@@ -546,6 +719,24 @@ static inline void l10n_narrow_u32_u8(u8* dst, const u32* src, u32 n)
 static inline void l10n_narrow_u32_u16(u16* dst, const u32* src, u32 n)
 {
     u32 i = 0;
+#if L10N_HAS_AVX2
+    for (; i + 16u <= n; i += 16u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + 8u));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_packs_epi32(_mm256_castsi256_si128(a),
+                                         _mm256_extracti128_si256(a, 1)));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u),
+                         _mm_packs_epi32(_mm256_castsi256_si128(b),
+                                         _mm256_extracti128_si256(b, 1)));
+    }
+    for (; i + 8u <= n; i += 8u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_packs_epi32(_mm256_castsi256_si128(v),
+                                         _mm256_extracti128_si256(v, 1)));
+    }
+#endif
 #if L10N_HAS_SSE2
     const __m128i zero = _mm_setzero_si128();
     for (; i + 8u <= n; i += 8u) {
@@ -564,8 +755,436 @@ static inline void l10n_narrow_u32_u16(u16* dst, const u32* src, u32 n)
         uint32x4_t b = vld1q_u32(src + i + 4u);
         vst1q_u16(dst + i, vcombine_u16(vqmovn_u32(a), vqmovn_u32(b)));
     }
+    for (; i + 4u <= n; i += 4u) {
+        vst1_u16(dst + i, vqmovn_u32(vld1q_u32(src + i)));
+    }
 #endif
     for (; i < n; i++) dst[i] = (u16)src[i];
+}
+
+/* ---------------------------------------------------------------------------
+ * Fused ASCII prefix scanners/conversions
+ *
+ * The conversion loops below convert an ASCII prefix bounded by the output
+ * capacity in one pass: the SIMD main loops widen/narrow/copy while checking
+ * the high bits, then hand any partial chunk to the standalone span + bulk
+ * helpers above.  Returns the number of leading ASCII values converted.
+ * -----------------------------------------------------------------------*/
+
+static inline u32 l10n_ascii_copy_u8(u8* dst, const u8* src, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    const __m256i sign256 = _mm256_set1_epi8((char)0x80);
+    for (; i + 32u <= limit; i += 32u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        if (!_mm256_testz_si256(v, sign256)) break;
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i), v);
+    }
+#endif
+#if L10N_HAS_SSE2
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (_mm_movemask_epi8(v) != 0) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), v);
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 16u <= limit; i += 16u) {
+        uint8x16_t v = vld1q_u8(src + i);
+        if (vmaxvq_u8(v) >= 0x80u) break;
+        vst1q_u8(dst + i, v);
+    }
+#endif
+    u32 rem = limit - i;
+    if (rem) {
+        u32 n = l10n_ascii_span_u8(src + i, rem);
+        if (n) {
+            l10n_copy_u8(dst + i, src + i, n);
+            i += n;
+        }
+    }
+    return i;
+}
+
+static inline u32 l10n_ascii_widen_u8_u16(u16* dst, const u8* src, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    const __m256i sign256 = _mm256_set1_epi8((char)0x80);
+    for (; i + 32u <= limit; i += 32u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        if (!_mm256_testz_si256(v, sign256)) break;
+        __m128i lo = _mm256_castsi256_si128(v);
+        __m128i hi = _mm256_extracti128_si256(v, 1);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i), _mm256_cvtepu8_epi16(lo));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 16u), _mm256_cvtepu8_epi16(hi));
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (_mm_movemask_epi8(v) != 0) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_unpacklo_epi8(v, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u), _mm_unpackhi_epi8(v, zero));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 16u <= limit; i += 16u) {
+        uint8x16_t v = vld1q_u8(src + i);
+        if (vmaxvq_u8(v) >= 0x80u) break;
+        vst1q_u16(dst + i, vmovl_u8(vget_low_u8(v)));
+        vst1q_u16(dst + i + 8u, vmovl_u8(vget_high_u8(v)));
+    }
+#endif
+    u32 rem = limit - i;
+    if (rem) {
+        u32 n = l10n_ascii_span_u8(src + i, rem);
+        if (n) {
+            l10n_widen_u8_u16(dst + i, src + i, n);
+            i += n;
+        }
+    }
+    return i;
+}
+
+static inline u32 l10n_ascii_widen_u8_u32(u32* dst, const u8* src, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (_mm_movemask_epi8(v) != 0) break;
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i), _mm256_cvtepu8_epi32(v));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 8u),
+                            _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8)));
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (_mm_movemask_epi8(v) != 0) break;
+        __m128i lo = _mm_unpacklo_epi8(v, zero);
+        __m128i hi = _mm_unpackhi_epi8(v, zero);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi16(lo, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u),
+                         _mm_unpackhi_epi16(lo, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u),
+                         _mm_unpacklo_epi16(hi, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 12u),
+                         _mm_unpackhi_epi16(hi, zero));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 16u <= limit; i += 16u) {
+        uint8x16_t v = vld1q_u8(src + i);
+        if (vmaxvq_u8(v) >= 0x80u) break;
+        uint16x8_t lo = vmovl_u8(vget_low_u8(v));
+        uint16x8_t hi = vmovl_u8(vget_high_u8(v));
+        vst1q_u32(dst + i, vmovl_u16(vget_low_u16(lo)));
+        vst1q_u32(dst + i + 4u, vmovl_u16(vget_high_u16(lo)));
+        vst1q_u32(dst + i + 8u, vmovl_u16(vget_low_u16(hi)));
+        vst1q_u32(dst + i + 12u, vmovl_u16(vget_high_u16(hi)));
+    }
+#endif
+    u32 rem = limit - i;
+    if (rem) {
+        u32 n = l10n_ascii_span_u8(src + i, rem);
+        if (n) {
+            l10n_widen_u8_u32(dst + i, src + i, n);
+            i += n;
+        }
+    }
+    return i;
+}
+
+static inline u32 l10n_ascii_widen_u16_u32(u32* dst, const u16* src, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    const __m256i mask256 = _mm256_set1_epi16((short)0xFF80);
+    for (; i + 16u <= limit; i += 16u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        if (!_mm256_testz_si256(v, mask256)) break;
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+                            _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v)));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 8u),
+                            _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v, 1)));
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i mask128 = _mm_set1_epi16((short)0xFF80);
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i m = _mm_cmpeq_epi16(_mm_and_si128(v, mask128), zero);
+        if (_mm_movemask_epi8(m) != 0xFFFF) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_unpacklo_epi16(v, zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u), _mm_unpackhi_epi16(v, zero));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 8u <= limit; i += 8u) {
+        uint16x8_t v = vld1q_u16(src + i);
+        if (vmaxvq_u16(v) >= 0x80u) break;
+        vst1q_u32(dst + i, vmovl_u16(vget_low_u16(v)));
+        vst1q_u32(dst + i + 4u, vmovl_u16(vget_high_u16(v)));
+    }
+#endif
+    u32 rem = limit - i;
+    if (rem) {
+        u32 n = l10n_ascii_span_u16(src + i, rem);
+        if (n) {
+            l10n_widen_u16_u32(dst + i, src + i, n);
+            i += n;
+        }
+    }
+    return i;
+}
+
+static inline u32 l10n_ascii_narrow_u16_u8(u8* dst, const u16* src, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    const __m256i mask256 = _mm256_set1_epi16((short)0xFF80);
+    for (; i + 16u <= limit; i += 16u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        if (!_mm256_testz_si256(v, mask256)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_packus_epi16(_mm256_castsi256_si128(v),
+                                          _mm256_extracti128_si256(v, 1)));
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i mask128 = _mm_set1_epi16((short)0xFF80);
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 8u));
+        __m128i ma = _mm_cmpeq_epi16(_mm_and_si128(a, mask128), zero);
+        __m128i mb = _mm_cmpeq_epi16(_mm_and_si128(b, mask128), zero);
+        if (_mm_movemask_epi8(_mm_and_si128(ma, mb)) != 0xFFFF) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_packus_epi16(a, b));
+    }
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i m = _mm_cmpeq_epi16(_mm_and_si128(a, mask128), zero);
+        if (_mm_movemask_epi8(m) != 0xFFFF) break;
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packus_epi16(a, zero));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 16u <= limit; i += 16u) {
+        uint16x8_t a = vld1q_u16(src + i);
+        uint16x8_t b = vld1q_u16(src + i + 8u);
+        if (vmaxvq_u16(vmaxq_u16(a, b)) >= 0x80u) break;
+        vst1q_u8(dst + i, vcombine_u8(vqmovn_u16(a), vqmovn_u16(b)));
+    }
+    for (; i + 8u <= limit; i += 8u) {
+        uint16x8_t a = vld1q_u16(src + i);
+        if (vmaxvq_u16(a) >= 0x80u) break;
+        vst1_u8(dst + i, vqmovn_u16(a));
+    }
+#endif
+    u32 rem = limit - i;
+    if (rem) {
+        u32 n = l10n_ascii_span_u16(src + i, rem);
+        if (n) {
+            l10n_narrow_u16_u8(dst + i, src + i, n);
+            i += n;
+        }
+    }
+    return i;
+}
+
+static inline u32 l10n_ascii_narrow_u32_u8(u8* dst, const u32* src, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    const __m256i mask256 = _mm256_set1_epi32((int)0xFFFFFF80u);
+    for (; i + 16u <= limit; i += 16u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + 8u));
+        if (!_mm256_testz_si256(a, mask256) || !_mm256_testz_si256(b, mask256)) break;
+        __m128i p16a = _mm_packs_epi32(_mm256_castsi256_si128(a),
+                                       _mm256_extracti128_si256(a, 1));
+        __m128i p16b = _mm_packs_epi32(_mm256_castsi256_si128(b),
+                                       _mm256_extracti128_si256(b, 1));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_packus_epi16(p16a, p16b));
+    }
+    for (; i + 8u <= limit; i += 8u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        if (!_mm256_testz_si256(v, mask256)) break;
+        __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(v),
+                                      _mm256_extracti128_si256(v, 1));
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packus_epi16(p16, p16));
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i mask128 = _mm_set1_epi32((int)0xFFFFFF80u);
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 4u));
+        __m128i ma = _mm_cmpeq_epi32(_mm_and_si128(a, mask128), zero);
+        __m128i mb = _mm_cmpeq_epi32(_mm_and_si128(b, mask128), zero);
+        if (_mm_movemask_epi8(_mm_and_si128(ma, mb)) != 0xFFFF) break;
+        __m128i p16 = _mm_packs_epi32(a, b);
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packus_epi16(p16, zero));
+    }
+    for (; i + 4u <= limit; i += 4u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i m = _mm_cmpeq_epi32(_mm_and_si128(v, mask128), zero);
+        if (_mm_movemask_epi8(m) != 0xFFFF) break;
+        __m128i p16 = _mm_packs_epi32(v, zero);
+        __m128i p8 = _mm_packus_epi16(p16, zero);
+        u32 bits = (u32)_mm_cvtsi128_si32(p8);
+        memcpy(dst + i, &bits, sizeof(bits));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 8u <= limit; i += 8u) {
+        uint32x4_t a = vld1q_u32(src + i);
+        uint32x4_t b = vld1q_u32(src + i + 4u);
+        if (vmaxvq_u32(vmaxq_u32(a, b)) >= 0x80u) break;
+        uint16x8_t h = vcombine_u16(vqmovn_u32(a), vqmovn_u32(b));
+        vst1_u8(dst + i, vqmovn_u16(h));
+    }
+    for (; i + 4u <= limit; i += 4u) {
+        uint32x4_t v = vld1q_u32(src + i);
+        if (vmaxvq_u32(v) >= 0x80u) break;
+        uint16x4_t h = vqmovn_u32(v);
+        uint8x8_t b = vqmovn_u16(vcombine_u16(h, vdup_n_u16(0u)));
+        u32 bits = vget_lane_u32(vreinterpret_u32_u8(b), 0);
+        memcpy(dst + i, &bits, sizeof(bits));
+    }
+#endif
+    u32 rem = limit - i;
+    if (rem) {
+        u32 n = l10n_ascii_span_u32(src + i, rem);
+        if (n) {
+            l10n_narrow_u32_u8(dst + i, src + i, n);
+            i += n;
+        }
+    }
+    return i;
+}
+
+static inline u32 l10n_ascii_narrow_u32_u16(u16* dst, const u32* src, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    const __m256i mask256 = _mm256_set1_epi32((int)0xFFFFFF80u);
+    for (; i + 16u <= limit; i += 16u) {
+        __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + 8u));
+        if (!_mm256_testz_si256(a, mask256) || !_mm256_testz_si256(b, mask256)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_packs_epi32(_mm256_castsi256_si128(a),
+                                         _mm256_extracti128_si256(a, 1)));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u),
+                         _mm_packs_epi32(_mm256_castsi256_si128(b),
+                                         _mm256_extracti128_si256(b, 1)));
+    }
+    for (; i + 8u <= limit; i += 8u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+        if (!_mm256_testz_si256(v, mask256)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_packs_epi32(_mm256_castsi256_si128(v),
+                                         _mm256_extracti128_si256(v, 1)));
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i mask128 = _mm_set1_epi32((int)0xFFFFFF80u);
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 4u));
+        __m128i ma = _mm_cmpeq_epi32(_mm_and_si128(a, mask128), zero);
+        __m128i mb = _mm_cmpeq_epi32(_mm_and_si128(b, mask128), zero);
+        if (_mm_movemask_epi8(_mm_and_si128(ma, mb)) != 0xFFFF) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_packs_epi32(a, b));
+    }
+    for (; i + 4u <= limit; i += 4u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i m = _mm_cmpeq_epi32(_mm_and_si128(a, mask128), zero);
+        if (_mm_movemask_epi8(m) != 0xFFFF) break;
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packs_epi32(a, zero));
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 8u <= limit; i += 8u) {
+        uint32x4_t a = vld1q_u32(src + i);
+        uint32x4_t b = vld1q_u32(src + i + 4u);
+        if (vmaxvq_u32(vmaxq_u32(a, b)) >= 0x80u) break;
+        vst1q_u16(dst + i, vcombine_u16(vqmovn_u32(a), vqmovn_u32(b)));
+    }
+    for (; i + 4u <= limit; i += 4u) {
+        uint32x4_t a = vld1q_u32(src + i);
+        if (vmaxvq_u32(a) >= 0x80u) break;
+        vst1_u16(dst + i, vqmovn_u32(a));
+    }
+#endif
+    u32 rem = limit - i;
+    if (rem) {
+        u32 n = l10n_ascii_span_u32(src + i, rem);
+        if (n) {
+            l10n_narrow_u32_u16(dst + i, src + i, n);
+            i += n;
+        }
+    }
+    return i;
+}
+
+static inline u32 l10n_zlen_u16(const u16* s, u32 limit)
+{
+    u32 i = 0;
+#if L10N_HAS_AVX2
+    const __m256i zero256 = _mm256_setzero_si256();
+    for (; i + 16u <= limit; i += 16u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
+        __m256i eq = _mm256_cmpeq_epi16(v, zero256);
+        if (_mm256_movemask_epi8(eq) != 0) {
+            while (s[i] != 0) i++;
+            return i;
+        }
+    }
+#endif
+#if L10N_HAS_SSE2
+    const __m128i zero128 = _mm_setzero_si128();
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        __m128i eq = _mm_cmpeq_epi16(v, zero128);
+        if (_mm_movemask_epi8(eq) != 0) {
+            while (s[i] != 0) i++;
+            return i;
+        }
+    }
+#endif
+#if L10N_HAS_NEON
+    for (; i + 8u <= limit; i += 8u) {
+        uint16x8_t v = vld1q_u16(s + i);
+        if (vminvq_u16(v) == 0u) {
+            while (s[i] != 0) i++;
+            return i;
+        }
+    }
+#endif
+    for (; i + 4u <= limit; i += 4u) {
+        u64 w;
+        memcpy(&w, s + i, sizeof(w));
+        u64 z = ~((((w & 0x7FFF7FFF7FFF7FFFULL) + 0x7FFF7FFF7FFF7FFFULL)
+                    | w) | 0x7FFF7FFF7FFF7FFFULL);
+        if (z & 0x8000800080008000ULL) {
+            while (s[i] != 0) i++;
+            return i;
+        }
+    }
+    while (i < limit && s[i] != 0) i++;
+    return i;
 }
 
 /* ---------------------------------------------------------------------------
@@ -590,8 +1209,7 @@ s32 UTF8toUTF16(const u8* utf8, u32 utf8_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf8_len - in_pos;
             if (run > avail) run = avail;
-            u32 n = l10n_ascii_span_u8(utf8 + in_pos, run);
-            l10n_widen_u8_u16(utf16 + out_pos, utf8 + in_pos, n);
+            u32 n = l10n_ascii_widen_u8_u16(utf16 + out_pos, utf8 + in_pos, run);
             in_pos += n;
             out_pos += n;
             continue;
@@ -632,8 +1250,7 @@ s32 UTF16toUTF8(const u16* utf16, u32 utf16_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf16_len - in_pos;
             if (run > avail) run = avail;
-            u32 n = l10n_ascii_span_u16(utf16 + in_pos, run);
-            l10n_narrow_u16_u8(utf8 + out_pos, utf16 + in_pos, n);
+            u32 n = l10n_ascii_narrow_u16_u8(utf8 + out_pos, utf16 + in_pos, run);
             in_pos += n;
             out_pos += n;
             continue;
@@ -678,8 +1295,7 @@ s32 UTF8toUTF32(const u8* utf8, u32 utf8_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf8_len - in_pos;
             if (run > avail) run = avail;
-            u32 n = l10n_ascii_span_u8(utf8 + in_pos, run);
-            l10n_widen_u8_u32(utf32 + out_pos, utf8 + in_pos, n);
+            u32 n = l10n_ascii_widen_u8_u32(utf32 + out_pos, utf8 + in_pos, run);
             in_pos += n;
             out_pos += n;
             continue;
@@ -719,8 +1335,7 @@ s32 UTF32toUTF8(const u32* utf32, u32 utf32_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf32_len - i;
             if (run > avail) run = avail;
-            u32 n = l10n_ascii_span_u32(utf32 + i, run);
-            l10n_narrow_u32_u8(utf8 + out_pos, utf32 + i, n);
+            u32 n = l10n_ascii_narrow_u32_u8(utf8 + out_pos, utf32 + i, run);
             out_pos += n;
             i += n;
             continue;
@@ -759,8 +1374,7 @@ s32 UTF16toUTF32(const u16* utf16, u32 utf16_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf16_len - in_pos;
             if (run > avail) run = avail;
-            u32 n = l10n_ascii_span_u16(utf16 + in_pos, run);
-            l10n_widen_u16_u32(utf32 + out_pos, utf16 + in_pos, n);
+            u32 n = l10n_ascii_widen_u16_u32(utf32 + out_pos, utf16 + in_pos, run);
             in_pos += n;
             out_pos += n;
             continue;
@@ -800,8 +1414,7 @@ s32 UTF32toUTF16(const u32* utf32, u32 utf32_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf32_len - i;
             if (run > avail) run = avail;
-            u32 n = l10n_ascii_span_u32(utf32 + i, run);
-            l10n_narrow_u32_u16(utf16 + out_pos, utf32 + i, n);
+            u32 n = l10n_ascii_narrow_u32_u16(utf16 + out_pos, utf32 + i, run);
             out_pos += n;
             i += n;
             continue;
@@ -840,8 +1453,7 @@ s32 UTF8toUCS2(const u8* utf8, u32 utf8_len,
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
             u32 run = utf8_len - in_pos;
             if (run > avail) run = avail;
-            u32 n = l10n_ascii_span_u8(utf8 + in_pos, run);
-            l10n_widen_u8_u16(ucs2 + out_pos, utf8 + in_pos, n);
+            u32 n = l10n_ascii_widen_u8_u16(ucs2 + out_pos, utf8 + in_pos, run);
             in_pos += n;
             out_pos += n;
             continue;
@@ -908,9 +1520,7 @@ s32 UTF16stoUTF8s(const u16* utf16, u32* utf16_len,
     if (!utf16 || !utf16_len || !utf8 || !utf8_len)
         return (s32)CELL_L10N_ERROR_INVALID_PARAM;
 
-    u32 src_len = 0;
-    while (src_len < *utf16_len && utf16[src_len] != 0)
-        src_len++;
+    u32 src_len = l10n_zlen_u16(utf16, *utf16_len);
 
     u32 dst_max = *utf8_len;
     s32 rc = UTF16toUTF8(utf16, src_len, utf8, &dst_max);
@@ -1093,8 +1703,7 @@ s32 l10n_convert(u32 src_encoding, const void* src, u32 src_len,
                     return (s32)CELL_L10N_ERROR_INSUFFICIENT;
                 u32 run = src_len - i;
                 if (run > avail) run = avail;
-                u32 n = l10n_ascii_span_u8(s + i, run);
-                l10n_copy_u8(d + out_pos, s + i, n);
+                u32 n = l10n_ascii_copy_u8(d + out_pos, s + i, run);
                 out_pos += n;
                 i += n;
                 continue;

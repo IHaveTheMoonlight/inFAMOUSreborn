@@ -28,6 +28,12 @@
   #include <immintrin.h>
 #endif
 
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+#  define FONT_HAS_AVX2 1
+#else
+#  define FONT_HAS_AVX2 0
+#endif
+
 /* ARM64 NEON glyph blitter; byte-lane select requires little-endian. */
 #if defined(_M_ARM64) || (defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
 #  if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
@@ -460,6 +466,18 @@ static inline void font_blit4_pixels_sse2(__m128i alpha, u8* dst,
 }
 #endif
 
+#if FONT_HAS_AVX2
+static inline void font_blit8_pixels_avx2(__m256i alpha, u8* dst,
+                                          __m256i zero, __m256i hi_mask)
+{
+    __m256i d = _mm256_loadu_si256((const __m256i*)dst);
+    __m256i is_zero = _mm256_cmpeq_epi32(alpha, zero);
+    __m256i low = _mm256_or_si256(alpha, _mm256_and_si256(d, is_zero));
+    __m256i res = _mm256_or_si256(_mm256_and_si256(d, hi_mask), low);
+    _mm256_storeu_si256((__m256i*)dst, res);
+}
+#endif
+
 #if FONT_HAS_NEON
 static inline void font_blit4_pixels_neon(uint32x4_t alpha, u8* dst,
                                           uint32x4_t zero, uint32x4_t hi_mask)
@@ -475,6 +493,24 @@ static inline void font_blit4_pixels_neon(uint32x4_t alpha, u8* dst,
 static inline void font_blit_row_4byte(u8* dst, const u8* src, int count)
 {
     int col = 0;
+#if FONT_HAS_AVX2
+    const __m256i zero256 = _mm256_setzero_si256();
+    const __m256i hi_mask256 = _mm256_set1_epi32((int)0xFFFFFF00u);
+    for (; col + 16 <= count; col += 16) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(src + col));
+        __m256i p0 = _mm256_cvtepu8_epi32(a);
+        __m256i p1 = _mm256_cvtepu8_epi32(_mm_srli_si128(a, 8));
+        u8* d = dst + (size_t)col * 4u;
+        font_blit8_pixels_avx2(p0, d,      zero256, hi_mask256);
+        font_blit8_pixels_avx2(p1, d + 32, zero256, hi_mask256);
+    }
+    if (col + 8 <= count) {
+        __m128i a = _mm_loadl_epi64((const __m128i*)(src + col));
+        __m256i p0 = _mm256_cvtepu8_epi32(a);
+        font_blit8_pixels_avx2(p0, dst + (size_t)col * 4u, zero256, hi_mask256);
+        col += 8;
+    }
+#endif
 #if FONT_HAS_SSE2
     const __m128i zero = _mm_setzero_si128();
     const __m128i hi_mask = _mm_set1_epi32((int)0xFFFFFF00u);
@@ -491,6 +527,16 @@ static inline void font_blit_row_4byte(u8* dst, const u8* src, int count)
         font_blit4_pixels_sse2(p1, d + 16, zero, hi_mask);
         font_blit4_pixels_sse2(p2, d + 32, zero, hi_mask);
         font_blit4_pixels_sse2(p3, d + 48, zero, hi_mask);
+    }
+    if (col + 8 <= count) {
+        __m128i a = _mm_loadl_epi64((const __m128i*)(src + col));
+        __m128i w = _mm_unpacklo_epi8(a, zero);
+        __m128i p0 = _mm_unpacklo_epi16(w, zero);
+        __m128i p1 = _mm_unpackhi_epi16(w, zero);
+        u8* d = dst + (size_t)col * 4u;
+        font_blit4_pixels_sse2(p0, d,      zero, hi_mask);
+        font_blit4_pixels_sse2(p1, d + 16, zero, hi_mask);
+        col += 8;
     }
 #endif
 #if FONT_HAS_NEON
@@ -509,6 +555,13 @@ static inline void font_blit_row_4byte(u8* dst, const u8* src, int count)
         font_blit4_pixels_neon(p1, d + 16, zero, hi_mask);
         font_blit4_pixels_neon(p2, d + 32, zero, hi_mask);
         font_blit4_pixels_neon(p3, d + 48, zero, hi_mask);
+    }
+    if (col + 8 <= count) {
+        uint16x8_t w = vmovl_u8(vld1_u8(src + col));
+        u8* d = dst + (size_t)col * 4u;
+        font_blit4_pixels_neon(vmovl_u16(vget_low_u16(w)), d, zero, hi_mask);
+        font_blit4_pixels_neon(vmovl_u16(vget_high_u16(w)), d + 16, zero, hi_mask);
+        col += 8;
     }
 #endif
     for (; col + 4 <= count; col += 4) {
@@ -537,6 +590,35 @@ enum {
 
 #define FONT_EA(p) ((u32)(uintptr_t)(p))
 
+static inline void font_store_words_be(u8* dst, const u32* words, u32 n)
+{
+#if FONT_HAS_AVX2
+    if (n == 8u) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12,
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)words);
+        _mm256_storeu_si256((__m256i*)(void*)dst, _mm256_shuffle_epi8(v, shuf));
+        return;
+    }
+#endif
+#if FONT_HAS_NEON
+    if (n == 8u) {
+        uint8x16_t a = vreinterpretq_u8_u32(
+            vld1q_u32((const uint32_t*)(const void*)words));
+        uint8x16_t b = vreinterpretq_u8_u32(
+            vld1q_u32((const uint32_t*)(const void*)(words + 4)));
+        vst1q_u8(dst, vrev32q_u8(a));
+        vst1q_u8(dst + 16u, vrev32q_u8(b));
+        return;
+    }
+#endif
+    for (u32 i = 0; i < n; i++) {
+        u32 raw = ps3_bswap32(words[i]);
+        memcpy(dst + (size_t)i * 4u, &raw, 4u);
+    }
+}
+
 /* Batch-store big-endian guest words while preserving WWATCH, SPU coherence
  * and PPU reservation semantics. */
 static void font_store_words(u32 ea, const u32* words, u32 nwords)
@@ -544,17 +626,19 @@ static void font_store_words(u32 ea, const u32* words, u32 nwords)
     if (!ea || !nwords) return;
     while (nwords > 0u) {
         u32 chunk = nwords > 8u ? 8u : nwords;
-        u8 be[32];
-        for (u32 i = 0; i < chunk; i++) {
-            u32 raw = ps3_bswap32(words[i]);
-            memcpy(be + (size_t)i * 4u, &raw, 4u);
-        }
+        size_t len = (size_t)chunk * 4u;
         if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
-                             (u64)ea + (u64)chunk * 4u > g_ww_lo)) {
+                             (u64)ea + (u64)len > g_ww_lo)) {
             for (u32 i = 0; i < chunk; i++)
                 PS3_WW_CHECK(ea + i * 4u, words[i], 4);
         }
-        vm_memcpy_to(ea, be, (size_t)chunk * 4u);
+        if (PPU_MEM_UNLIKELY(vm_block_reserved(ea, len))) {
+            u8 be[32];
+            font_store_words_be(be, words, chunk);
+            vm_memcpy_to(ea, be, len);
+        } else {
+            font_store_words_be(vm_ptr8(ea), words, chunk);
+        }
         if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
             for (u32 i = 0; i < chunk; i++)
                 ppu_resv_break_store(ea + i * 4u);
@@ -937,18 +1021,11 @@ static void font_metrics_for_slot(FontSlot* slot, u32 code,
             me = &cache->metrics[font_hash_code_scale(code, scale_bits)];
             if (FONT_LIKELY(me->valid && me->code == code &&
                                me->scale_bits == scale_bits)) {
-                if (me->glyph == 0) {
-                    metrics->width = 0.0f;
-                    metrics->height = 0.0f;
-                    metrics->h_bearing_x = 0.0f;
-                    metrics->h_bearing_y = 0.0f;
+                *metrics = me->metrics;
+                /* Missing glyphs depend on scale_x, which is not part of the
+                 * cache key; all other fields are cached zeros. */
+                if (PPU_MEM_UNLIKELY(me->glyph == 0))
                     metrics->h_advance = slot->scale_x * 0.5f;
-                    metrics->v_bearing_x = 0.0f;
-                    metrics->v_bearing_y = 0.0f;
-                    metrics->v_advance = 0.0f;
-                } else {
-                    *metrics = me->metrics;
-                }
                 if (out_glyph) *out_glyph = me->glyph;
                 return;
             }

@@ -44,6 +44,14 @@ static PPU_MEM_NOINLINE void freetype_trace_end(void)
     printf("[cellFreeType] End()\n");
 }
 
+static inline void freetype_store_words_be(u8* dst, const u32* words, u32 n)
+{
+    for (u32 i = 0; i < n; i++) {
+        u32 raw = ps3_bswap32(words[i]);
+        memcpy(dst + (size_t)i * 4u, &raw, 4u);
+    }
+}
+
 /* Batch-store big-endian guest words (nwords <= 8 per chunk), preserving
  * WWATCH, SPU coherence and PPU reservation semantics. */
 static void freetype_store_words(u32 ea, const u32* words, u32 nwords)
@@ -51,17 +59,19 @@ static void freetype_store_words(u32 ea, const u32* words, u32 nwords)
     if (!ea || !nwords) return;
     while (nwords > 0u) {
         u32 chunk = nwords > 8u ? 8u : nwords;
-        u8 be[32];
-        for (u32 i = 0; i < chunk; i++) {
-            u32 raw = ps3_bswap32(words[i]);
-            memcpy(be + (size_t)i * 4u, &raw, 4u);
-        }
+        size_t len = (size_t)chunk * 4u;
         if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
-                             (u64)ea + (u64)chunk * 4u > g_ww_lo)) {
+                             (u64)ea + (u64)len > g_ww_lo)) {
             for (u32 i = 0; i < chunk; i++)
                 PS3_WW_CHECK(ea + i * 4u, words[i], 4);
         }
-        vm_memcpy_to(ea, be, (size_t)chunk * 4u);
+        if (PPU_MEM_UNLIKELY(vm_block_reserved(ea, len))) {
+            u8 be[32];
+            freetype_store_words_be(be, words, chunk);
+            vm_memcpy_to(ea, be, len);
+        } else {
+            freetype_store_words_be(vm_ptr8(ea), words, chunk);
+        }
         if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
             for (u32 i = 0; i < chunk; i++)
                 ppu_resv_break_store(ea + i * 4u);

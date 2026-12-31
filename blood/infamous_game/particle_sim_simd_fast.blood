@@ -301,23 +301,57 @@ pub fn native_game_billboard_quads_batch(
         let c3y = std.simd.f32x4.to_array(std.simd.f32x4.add(ly, uys))
         let c3z = std.simd.f32x4.to_array(std.simd.f32x4.add(lz, uzs))
 
-        let lane: u64 = 0u64
-        while lane < 4u64 {
-            let o = (i + lane) * 12u64
-            out_vtx_xyz[o] = c0x[lane]
-            out_vtx_xyz[o + 1u64] = c0y[lane]
-            out_vtx_xyz[o + 2u64] = c0z[lane]
-            out_vtx_xyz[o + 3u64] = c1x[lane]
-            out_vtx_xyz[o + 4u64] = c1y[lane]
-            out_vtx_xyz[o + 5u64] = c1z[lane]
-            out_vtx_xyz[o + 6u64] = c2x[lane]
-            out_vtx_xyz[o + 7u64] = c2y[lane]
-            out_vtx_xyz[o + 8u64] = c2z[lane]
-            out_vtx_xyz[o + 9u64] = c3x[lane]
-            out_vtx_xyz[o + 10u64] = c3y[lane]
-            out_vtx_xyz[o + 11u64] = c3z[lane]
-            lane += 1u64
-        }
+        // Interleave the four per-particle quads into contiguous vector
+        // stores (12 f32 per particle, 48 f32 per block).
+        let o = i * 12u64
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c0x[0], c0y[0], c0z[0], c1x[0]]),
+            mut out_vtx_xyz, o,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c1y[0], c1z[0], c2x[0], c2y[0]]),
+            mut out_vtx_xyz, o + 4u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c2z[0], c3x[0], c3y[0], c3z[0]]),
+            mut out_vtx_xyz, o + 8u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c0x[1], c0y[1], c0z[1], c1x[1]]),
+            mut out_vtx_xyz, o + 12u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c1y[1], c1z[1], c2x[1], c2y[1]]),
+            mut out_vtx_xyz, o + 16u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c2z[1], c3x[1], c3y[1], c3z[1]]),
+            mut out_vtx_xyz, o + 20u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c0x[2], c0y[2], c0z[2], c1x[2]]),
+            mut out_vtx_xyz, o + 24u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c1y[2], c1z[2], c2x[2], c2y[2]]),
+            mut out_vtx_xyz, o + 28u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c2z[2], c3x[2], c3y[2], c3z[2]]),
+            mut out_vtx_xyz, o + 32u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c0x[3], c0y[3], c0z[3], c1x[3]]),
+            mut out_vtx_xyz, o + 36u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c1y[3], c1z[3], c2x[3], c2y[3]]),
+            mut out_vtx_xyz, o + 40u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([c2z[3], c3x[3], c3y[3], c3z[3]]),
+            mut out_vtx_xyz, o + 44u64,
+        )
         i += 4u64
     }
 

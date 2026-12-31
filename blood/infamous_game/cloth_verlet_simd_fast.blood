@@ -227,7 +227,17 @@ pub fn native_game_solve_distance_constraints(
         return -1i32
     }
 
+    let np_u32_v = std.simd.u32x4.splat(np.to_u32())
     let vi: u64 = 0u64
+    while vi + 4u64 <= ne {
+        let av = std.simd.u32x4.load_slice(edge_a, vi)
+        let bv = std.simd.u32x4.load_slice(edge_b, vi)
+        let ok = (av < np_u32_v) & (bv < np_u32_v)
+        if std.simd.boolx4.bitmask(ok) != 15u32 {
+            return -1i32
+        }
+        vi += 4u64
+    }
     while vi < ne {
         if edge_a[vi].to_u64() >= np || edge_b[vi].to_u64() >= np {
             return -1i32
@@ -494,9 +504,9 @@ pub fn native_game_collide_capsules_batch(
             let ax_v = std.simd.f32x4.splat(ax)
             let ay_v = std.simd.f32x4.splat(ay)
             let az_v = std.simd.f32x4.splat(az)
-            let abx_v = std.simd.f32x4.splat(abx)
-            let aby_v = std.simd.f32x4.splat(aby)
-            let abz_v = std.simd.f32x4.splat(abz)
+            let abx_v = std.simd.f32x4.splat(if ab_ok { abx } else { 0.0f32 })
+            let aby_v = std.simd.f32x4.splat(if ab_ok { aby } else { 0.0f32 })
+            let abz_v = std.simd.f32x4.splat(if ab_ok { abz } else { 0.0f32 })
             let denom_v = std.simd.f32x4.splat(denom)
             let r_v = std.simd.f32x4.splat(radius)
             let r2_v = std.simd.f32x4.splat(radius * radius)
@@ -518,17 +528,13 @@ pub fn native_game_collide_capsules_batch(
                     ),
                     std.simd.f32x4.mul(rz, abz_v),
                 )
-                let tv = if ab_ok {
-                    std.simd.f32x4.max(
-                        zero,
-                        std.simd.f32x4.min(
-                            one,
-                            std.simd.f32x4.div(proj, denom_v),
-                        ),
-                    )
-                } else {
-                    zero
-                }
+                let tv = std.simd.f32x4.max(
+                    zero,
+                    std.simd.f32x4.min(
+                        one,
+                        std.simd.f32x4.div(proj, denom_v),
+                    ),
+                )
                 let qx = std.simd.f32x4.add(
                     ax_v,
                     std.simd.f32x4.mul(tv, abx_v),

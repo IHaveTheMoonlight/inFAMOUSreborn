@@ -21,12 +21,90 @@ namespace infamous_game
 // Private helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn prk_k_vec3_finite(v: [f32], base: u64) -> bool {
     std.f32.is_finite(v[base])
         && std.f32.is_finite(v[base + 1u64])
         && std.f32.is_finite(v[base + 2u64])
+}
+
+// Load four contiguous 6-float records and transpose them into six lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+priv fn prk_k_load4_aos6(
+    s: [f32],
+    base: u64,
+) -> (
+    simd<f32, 4>,
+    simd<f32, 4>,
+    simd<f32, 4>,
+    simd<f32, 4>,
+    simd<f32, 4>,
+    simd<f32, 4>,
+) {
+    let r0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base))
+    let r1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 4u64))
+    let r2 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 8u64))
+    let r3 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 12u64))
+    let r4 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 16u64))
+    let r5 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 20u64))
+    (
+        std.simd.f32x4.from_array([r0[0], r1[2], r3[0], r4[2]]),
+        std.simd.f32x4.from_array([r0[1], r1[3], r3[1], r4[3]]),
+        std.simd.f32x4.from_array([r0[2], r2[0], r3[2], r5[0]]),
+        std.simd.f32x4.from_array([r0[3], r2[1], r3[3], r5[1]]),
+        std.simd.f32x4.from_array([r1[0], r2[2], r4[0], r5[2]]),
+        std.simd.f32x4.from_array([r1[1], r2[3], r4[1], r5[3]]),
+    )
+}
+
+// Load four contiguous 3-float records as three lane vectors.
+@inline(always)
+@overflow(wrap)
+priv fn prk_k_load4_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base))
+    let b = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 4u64))
+    let c = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 8u64))
+    (
+        std.simd.f32x4.from_array([a[0], a[3], b[2], c[1]]),
+        std.simd.f32x4.from_array([a[1], b[0], b[3], c[2]]),
+        std.simd.f32x4.from_array([a[2], b[1], c[0], c[3]]),
+    )
+}
+
+// Store three lane vectors as four contiguous 3-float records.
+@inline(always)
+@overflow(wrap)
+priv fn prk_k_store4_aos3(
+    x: simd<f32, 4>,
+    y: simd<f32, 4>,
+    z: simd<f32, 4>,
+    mut out: [f32],
+    base: u64,
+) {
+    let ax = std.simd.f32x4.to_array(x)
+    let ay = std.simd.f32x4.to_array(y)
+    let az = std.simd.f32x4.to_array(z)
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ax[0], ay[0], az[0], ax[1]]),
+        mut out,
+        base,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ay[1], az[1], ax[2], ay[2]]),
+        mut out,
+        base + 4u64,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([az[2], ax[3], ay[3], az[3]]),
+        mut out,
+        base + 8u64,
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -104,7 +182,101 @@ pub fn native_game_ledge_select_best(
     let best_idx: u32 = 0u32
     let best_score: f32 = 0.0f32
 
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let half_v = std.simd.f32x4.splat(0.5f32)
+    let c06_v = std.simd.f32x4.splat(0.6f32)
+    let c04_v = std.simd.f32x4.splat(0.4f32)
+    let min_len_v = std.simd.f32x4.splat(1.0e-6f32)
+    let inf_v = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
+    let max_reach_v = std.simd.f32x4.splat(max_reach)
+    let min_facing_v = std.simd.f32x4.splat(min_facing_cos)
+    let px_v = std.simd.f32x4.splat(px)
+    let py_v = std.simd.f32x4.splat(py)
+    let pz_v = std.simd.f32x4.splat(pz)
+    let fnx_v = std.simd.f32x4.splat(fnx)
+    let fny_v = std.simd.f32x4.splat(fny)
+    let fnz_v = std.simd.f32x4.splat(fnz)
+
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let (lx, ly, lz, nx, ny, nz) = prk_k_load4_aos6(ledges_6f, i * 6u64)
+        let fin = (std.simd.f32x4.abs(lx) < inf_v)
+            & (std.simd.f32x4.abs(ly) < inf_v)
+            & (std.simd.f32x4.abs(lz) < inf_v)
+            & (std.simd.f32x4.abs(nx) < inf_v)
+            & (std.simd.f32x4.abs(ny) < inf_v)
+            & (std.simd.f32x4.abs(nz) < inf_v)
+
+        let dx = std.simd.f32x4.sub(lx, px_v)
+        let dy = std.simd.f32x4.sub(ly, py_v)
+        let dz = std.simd.f32x4.sub(lz, pz_v)
+        let dist = std.simd.f32x4.sqrt(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(dx, dx),
+                    std.simd.f32x4.mul(dy, dy),
+                ),
+                std.simd.f32x4.mul(dz, dz),
+            ),
+        )
+        let nlen = std.simd.f32x4.sqrt(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(nx, nx),
+                    std.simd.f32x4.mul(ny, ny),
+                ),
+                std.simd.f32x4.mul(nz, nz),
+            ),
+        )
+        let nlen_ok = (nlen < inf_v) & (nlen >= min_len_v)
+        let safe_nlen = std.simd.f32x4.select(nlen_ok, nlen, one_v)
+        let inx = std.simd.f32x4.div(nx, safe_nlen)
+        let iny = std.simd.f32x4.div(ny, safe_nlen)
+        let inz = std.simd.f32x4.div(nz, safe_nlen)
+        let facing = std.simd.f32x4.neg(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(fnx_v, inx),
+                    std.simd.f32x4.mul(fny_v, iny),
+                ),
+                std.simd.f32x4.mul(fnz_v, inz),
+            ),
+        )
+        let valid = fin
+            & (dist <= max_reach_v)
+            & nlen_ok
+            & (facing >= min_facing_v)
+        let vbits = std.simd.boolx4.bitmask(valid)
+        if vbits != 0u32 {
+            let dist_term = std.simd.f32x4.sub(
+                one_v,
+                std.simd.f32x4.div(dist, max_reach_v),
+            )
+            let face_term = std.simd.f32x4.mul(
+                std.simd.f32x4.add(facing, one_v),
+                half_v,
+            )
+            let score = std.simd.f32x4.add(
+                std.simd.f32x4.mul(dist_term, c06_v),
+                std.simd.f32x4.mul(face_term, c04_v),
+            )
+            let scores = std.simd.f32x4.to_array(score)
+            let j: u64 = 0u64
+            while j < 4u64 {
+                if (vbits & (1u32 << j.to_u32())) != 0u32 {
+                    let sc = scores[j]
+                    if !found || sc > best_score {
+                        found = true
+                        best_idx = (i + j).to_u32()
+                        best_score = sc
+                    }
+                }
+                j += 1u64
+            }
+        }
+        i += 4u64
+    }
+
     while i < n {
         let base = i * 6u64
         let ledge_ok = prk_k_vec3_finite(ledges_6f, base)
@@ -190,7 +362,77 @@ pub fn native_game_wall_slide_project_batch(
     }
 
     let keep = 1.0f32 - friction
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let keep_v = std.simd.f32x4.splat(keep)
+    let min_len_v = std.simd.f32x4.splat(1.0e-6f32)
+    let inf_v = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
+
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let (vx, vy, vz) = prk_k_load4_aos3(vel_xyz, i * 3u64)
+        let (nx, ny, nz) = prk_k_load4_aos3(wall_norm_xyz, i * 3u64)
+
+        let vel_ok = (std.simd.f32x4.abs(vx) < inf_v)
+            & (std.simd.f32x4.abs(vy) < inf_v)
+            & (std.simd.f32x4.abs(vz) < inf_v)
+            & (std.simd.f32x4.abs(nx) < inf_v)
+            & (std.simd.f32x4.abs(ny) < inf_v)
+            & (std.simd.f32x4.abs(nz) < inf_v)
+
+        let nlen = std.simd.f32x4.sqrt(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(nx, nx),
+                    std.simd.f32x4.mul(ny, ny),
+                ),
+                std.simd.f32x4.mul(nz, nz),
+            ),
+        )
+        let nlen_ok = (nlen < inf_v) & (nlen >= min_len_v)
+        let safe_nlen = std.simd.f32x4.select(nlen_ok, nlen, one_v)
+        let inx = std.simd.f32x4.div(nx, safe_nlen)
+        let iny = std.simd.f32x4.div(ny, safe_nlen)
+        let inz = std.simd.f32x4.div(nz, safe_nlen)
+        let vn = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(vx, inx),
+                std.simd.f32x4.mul(vy, iny),
+            ),
+            std.simd.f32x4.mul(vz, inz),
+        )
+        let moving = vel_ok & nlen_ok & (vn < zero_v)
+        let move_x = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(vx, std.simd.f32x4.mul(vn, inx)),
+            keep_v,
+        )
+        let move_y = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(vy, std.simd.f32x4.mul(vn, iny)),
+            keep_v,
+        )
+        let move_z = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(vz, std.simd.f32x4.mul(vn, inz)),
+            keep_v,
+        )
+        let out_x = std.simd.f32x4.select(
+            vel_ok,
+            std.simd.f32x4.select(moving, move_x, vx),
+            zero_v,
+        )
+        let out_y = std.simd.f32x4.select(
+            vel_ok,
+            std.simd.f32x4.select(moving, move_y, vy),
+            zero_v,
+        )
+        let out_z = std.simd.f32x4.select(
+            vel_ok,
+            std.simd.f32x4.select(moving, move_z, vz),
+            zero_v,
+        )
+        prk_k_store4_aos3(out_x, out_y, out_z, mut out_vel_xyz, i * 3u64)
+        i += 4u64
+    }
+
     while i < n {
         let base = i * 3u64
         let vel_ok = prk_k_vec3_finite(vel_xyz, base)

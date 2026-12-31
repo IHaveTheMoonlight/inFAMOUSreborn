@@ -178,6 +178,19 @@ pub fn native_game_radix_sort_u32_pairs(
     // An odd number of non-uniform passes leaves the result in scratch.
     if in_tmp {
         let ci: u64 = 0u64
+        while ci + 4u64 <= n {
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.load_slice(tmp_keys, ci),
+                mut keys,
+                ci,
+            )
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.load_slice(tmp_vals, ci),
+                mut vals,
+                ci,
+            )
+            ci += 4u64
+        }
         while ci < n {
             keys[ci] = tmp_keys[ci]
             vals[ci] = tmp_vals[ci]
@@ -390,6 +403,19 @@ pub fn native_game_radix_sort_u64_pairs(
     // An odd number of non-uniform passes leaves the result in scratch.
     if in_tmp {
         let ci: u64 = 0u64
+        while ci + 4u64 <= n {
+            std.simd.u64x4.store_slice(
+                std.simd.u64x4.load_slice(tmp_keys, ci),
+                mut keys,
+                ci,
+            )
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.load_slice(tmp_vals, ci),
+                mut vals,
+                ci,
+            )
+            ci += 4u64
+        }
         while ci < n {
             keys[ci] = tmp_keys[ci]
             vals[ci] = tmp_vals[ci]
@@ -416,14 +442,19 @@ pub fn native_game_is_sorted_u32(keys: [u32], count: u32) -> i32 {
     if n <= 1u64 {
         return 1i32
     }
-    let prev = keys[0]
     let i: u64 = 1u64
-    while i < n {
-        let cur = keys[i]
-        if prev > cur {
+    while i + 4u64 <= n {
+        let prev_v = std.simd.u32x4.load_slice(keys, i - 1u64)
+        let cur_v = std.simd.u32x4.load_slice(keys, i)
+        if std.simd.boolx4.bitmask(prev_v > cur_v) != 0u32 {
             return 0i32
         }
-        prev = cur
+        i += 4u64
+    }
+    while i < n {
+        if keys[i - 1u64] > keys[i] {
+            return 0i32
+        }
         i += 1u64
     }
     1i32

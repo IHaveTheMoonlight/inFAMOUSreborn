@@ -21,14 +21,20 @@ namespace infamous_game
 // Private deterministic helpers (prefixed arc_fast_ to stay unique in namespace)
 // ----------------------------------------------------------------------------
 
+// SplitMix64 mixing stage: full-avalanche deterministic 64-bit mix of z.
+@inline(always)
+@overflow(wrap)
+priv fn arc_fast_mix_u64(z: u64) -> u64 {
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
 // SplitMix64 mixing function: full-avalanche deterministic 64-bit hash.
 @inline(always)
 @overflow(wrap)
 priv fn arc_fast_hash_u64(x: u64) -> u64 {
-    let z = x + 0x9E3779B97F4A7C15u64
-    let z1 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
-    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
-    z2 ^ (z2 >> 31u64)
+    arc_fast_mix_u64(x + 0x9E3779B97F4A7C15u64)
 }
 
 // SplitMix64 state advance: returns (next_state, output_word).
@@ -36,11 +42,30 @@ priv fn arc_fast_hash_u64(x: u64) -> u64 {
 @overflow(wrap)
 priv fn arc_fast_splitmix64_next(state: u64) -> (u64, u64) {
     let next_state = state + 0x9E3779B97F4A7C15u64
-    let z = next_state
-    let z1 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
-    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
-    let out = z2 ^ (z2 >> 31u64)
-    (next_state, out)
+    (next_state, arc_fast_mix_u64(next_state))
+}
+
+// Vectorized all-finite check for f32 slices.
+@inline(always)
+@overflow(wrap)
+priv fn arc_fast_all_finite(s: [f32], n: u64) -> bool {
+    let inf_v = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(s, i)
+        let fin = std.simd.f32x4.abs(v) < inf_v
+        if std.simd.boolx4.bitmask(fin) != 15u32 {
+            return false
+        }
+        i += 4u64
+    }
+    while i < n {
+        if !std.f32.is_finite(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 // Map the top 24 bits of a 64-bit word to a signed scalar in [-1, 1).
@@ -332,17 +357,10 @@ pub fn native_game_ribbon_trail_mesh_f32(
     }
 
     // Validate every input scalar before touching outputs.
-    let i: u64 = 0u64
-    while i < n {
-        let base = i * 3u64
-        if !std.f32.is_finite(pts3[base])
-            || !std.f32.is_finite(pts3[base + 1u64])
-            || !std.f32.is_finite(pts3[base + 2u64])
-            || !std.f32.is_finite(widths[i])
-        {
-            return -1i32
-        }
-        i += 1u64
+    if !arc_fast_all_finite(pts3, n * 3u64)
+        || !arc_fast_all_finite(widths, n)
+    {
+        return -1i32
     }
     let eye_x = eye3[0u64]
     let eye_y = eye3[1u64]
@@ -466,11 +484,29 @@ pub fn native_game_prng_uniform_f32_batch(
     }
 
     let st = state2[0u64]
+    let inv24 = 1.0f32 / 16777216.0f32
+    let gamma = 0x9E3779B97F4A7C15u64
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let s1 = st + gamma
+        let s2 = s1 + gamma
+        let s3 = s2 + gamma
+        let s4 = s3 + gamma
+        let w1 = arc_fast_mix_u64(s1)
+        let w2 = arc_fast_mix_u64(s2)
+        let w3 = arc_fast_mix_u64(s3)
+        let w4 = arc_fast_mix_u64(s4)
+        out_f32[i] = (w1 >> 40u64).to_f32() * inv24
+        out_f32[i + 1u64] = (w2 >> 40u64).to_f32() * inv24
+        out_f32[i + 2u64] = (w3 >> 40u64).to_f32() * inv24
+        out_f32[i + 3u64] = (w4 >> 40u64).to_f32() * inv24
+        st = s4
+        i += 4u64
+    }
     while i < n {
         let (next_state, word) = arc_fast_splitmix64_next(st)
         st = next_state
-        out_f32[i] = (word >> 40u64).to_f32() * (1.0f32 / 16777216.0f32)
+        out_f32[i] = (word >> 40u64).to_f32() * inv24
         i += 1u64
     }
     state2[0u64] = st

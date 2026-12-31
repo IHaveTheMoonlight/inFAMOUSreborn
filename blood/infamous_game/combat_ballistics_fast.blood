@@ -19,6 +19,58 @@ namespace infamous_game
 // ============================================================================
 
 // ----------------------------------------------------------------------------
+// Private SIMD helpers (prefixed blst_k_ to stay unique within namespace).
+// ----------------------------------------------------------------------------
+
+// Load four contiguous 3-float records and transpose them into three lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+priv fn blst_k_load4_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base))
+    let b = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 4u64))
+    let c = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 8u64))
+    (
+        std.simd.f32x4.from_array([a[0], a[3], b[2], c[1]]),
+        std.simd.f32x4.from_array([a[1], b[0], b[3], c[2]]),
+        std.simd.f32x4.from_array([a[2], b[1], c[0], c[3]]),
+    )
+}
+
+// Store three lane vectors as four contiguous 3-float records.
+@inline(always)
+@overflow(wrap)
+priv fn blst_k_store4_aos3(
+    x: simd<f32, 4>,
+    y: simd<f32, 4>,
+    z: simd<f32, 4>,
+    mut out: [f32],
+    base: u64,
+) {
+    let ax = std.simd.f32x4.to_array(x)
+    let ay = std.simd.f32x4.to_array(y)
+    let az = std.simd.f32x4.to_array(z)
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ax[0], ay[0], az[0], ax[1]]),
+        mut out,
+        base,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ay[1], az[1], ax[2], ay[2]]),
+        mut out,
+        base + 4u64,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([az[2], ax[3], ay[3], az[3]]),
+        mut out,
+        base + 8u64,
+    )
+}
+
+// ----------------------------------------------------------------------------
 // 1. Radial shockwave impulse batch.
 //
 // For each entity i:
@@ -76,7 +128,58 @@ pub fn native_game_blast_radial_impulse_batch(
     }
 
     let affected: u32 = 0u32
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let eps_v = std.simd.f32x4.splat(1.0e-5f32)
+    let radius_v = std.simd.f32x4.splat(radius)
+    let peak_v = std.simd.f32x4.splat(peak_impulse)
+    let lift_v = std.simd.f32x4.splat(up_lift)
+    let bx_v = std.simd.f32x4.splat(bx)
+    let by_v = std.simd.f32x4.splat(by)
+    let bz_v = std.simd.f32x4.splat(bz)
+
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let (px, py, pz) = blst_k_load4_aos3(ent_pos3, i * 3u64)
+        let dx = std.simd.f32x4.sub(px, bx_v)
+        let dy = std.simd.f32x4.sub(py, by_v)
+        let dz = std.simd.f32x4.sub(pz, bz_v)
+        let dist = std.simd.f32x4.sqrt(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(dx, dx),
+                    std.simd.f32x4.mul(dy, dy),
+                ),
+                std.simd.f32x4.mul(dz, dz),
+            ),
+        )
+        let hit = dist < radius_v
+        let f = std.simd.f32x4.sub(
+            one_v,
+            std.simd.f32x4.div(dist, radius_v),
+        )
+        let w = std.simd.f32x4.mul(f, f)
+        let far = dist > eps_v
+        let safe_dist = std.simd.f32x4.select(far, dist, one_v)
+        let inv = std.simd.f32x4.div(one_v, safe_dist)
+        let ux = std.simd.f32x4.select(far, std.simd.f32x4.mul(dx, inv), zero_v)
+        let uy = std.simd.f32x4.select(far, std.simd.f32x4.mul(dy, inv), one_v)
+        let uz = std.simd.f32x4.select(far, std.simd.f32x4.mul(dz, inv), zero_v)
+        let mag = std.simd.f32x4.mul(peak_v, w)
+        let ox = std.simd.f32x4.select(hit, std.simd.f32x4.mul(ux, mag), zero_v)
+        let oy = std.simd.f32x4.select(
+            hit,
+            std.simd.f32x4.mul(std.simd.f32x4.add(uy, lift_v), mag),
+            zero_v,
+        )
+        let oz = std.simd.f32x4.select(hit, std.simd.f32x4.mul(uz, mag), zero_v)
+        let ofall = std.simd.f32x4.select(hit, w, zero_v)
+        blst_k_store4_aos3(ox, oy, oz, mut out_imp3, i * 3u64)
+        std.simd.f32x4.store_slice(ofall, mut out_falloff, i)
+        affected += std.u32.popcount(std.simd.boolx4.bitmask(hit))
+        i += 4u64
+    }
+
     while i < n {
         let p = i * 3u64
         let dx = ent_pos3[p] - bx
@@ -191,7 +294,73 @@ pub fn native_game_cone_best_target(
     let best_idx: u64 = 0u64
     let best_dist = 0.0f32
     let best_score = 0.0f32
+
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let eps_v = std.simd.f32x4.splat(1.0e-5f32)
+    let quarter_v = std.simd.f32x4.splat(0.25f32)
+    let max_dist_v = std.simd.f32x4.splat(max_dist)
+    let cos_v = std.simd.f32x4.splat(cos_half_angle)
+    let ox_v = std.simd.f32x4.splat(ox)
+    let oy_v = std.simd.f32x4.splat(oy)
+    let oz_v = std.simd.f32x4.splat(oz)
+    let nfx_v = std.simd.f32x4.splat(nfx)
+    let nfy_v = std.simd.f32x4.splat(nfy)
+    let nfz_v = std.simd.f32x4.splat(nfz)
+
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let (px, py, pz) = blst_k_load4_aos3(tgt_pos3, i * 3u64)
+        let dx = std.simd.f32x4.sub(px, ox_v)
+        let dy = std.simd.f32x4.sub(py, oy_v)
+        let dz = std.simd.f32x4.sub(pz, oz_v)
+        let dist = std.simd.f32x4.sqrt(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(dx, dx),
+                    std.simd.f32x4.mul(dy, dy),
+                ),
+                std.simd.f32x4.mul(dz, dz),
+            ),
+        )
+        let qual = (dist > eps_v) & (dist <= max_dist_v)
+        let safe_dist = std.simd.f32x4.select(dist > eps_v, dist, one_v)
+        let inv = std.simd.f32x4.div(one_v, safe_dist)
+        let cos_a = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(std.simd.f32x4.mul(dx, inv), nfx_v),
+                std.simd.f32x4.mul(std.simd.f32x4.mul(dy, inv), nfy_v),
+            ),
+            std.simd.f32x4.mul(std.simd.f32x4.mul(dz, inv), nfz_v),
+        )
+        let valid = qual & (cos_a >= cos_v)
+        let vbits = std.simd.boolx4.bitmask(valid)
+        if vbits != 0u32 {
+            let score = std.simd.f32x4.sub(
+                cos_a,
+                std.simd.f32x4.mul(
+                    quarter_v,
+                    std.simd.f32x4.div(dist, max_dist_v),
+                ),
+            )
+            let scores = std.simd.f32x4.to_array(score)
+            let dists = std.simd.f32x4.to_array(dist)
+            let j: u64 = 0u64
+            while j < 4u64 {
+                if (vbits & (1u32 << j.to_u32())) != 0u32 {
+                    let sc = scores[j]
+                    if !found || sc > best_score {
+                        found = true
+                        best_idx = i + j
+                        best_dist = dists[j]
+                        best_score = sc
+                    }
+                }
+                j += 1u64
+            }
+        }
+        i += 4u64
+    }
+
     while i < n {
         let p = i * 3u64
         let dx = tgt_pos3[p] - ox
@@ -269,14 +438,16 @@ pub fn native_game_ballistic_arc_sample(
         return -1i32
     }
 
+    let half_g = 0.5f32 * g_y
     let s: u64 = 0u64
+    let q: u64 = 0u64
     while s < steps {
         let t = s.to_f32() * dt_step
-        let q = s * 3u64
         out_pts3[q] = px + vx * t
-        out_pts3[q + 1u64] = py + vy * t + 0.5f32 * g_y * t * t
+        out_pts3[q + 1u64] = py + vy * t + half_g * t * t
         out_pts3[q + 2u64] = pz + vz * t
         s += 1u64
+        q += 3u64
     }
 
     step_count.to_i32()

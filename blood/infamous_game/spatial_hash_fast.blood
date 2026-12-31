@@ -24,7 +24,7 @@ priv const SP_HASH_VISITED_CAP: u64 = 1024u64
 // with wrapping 32-bit arithmetic, so negative cell coordinates mix cleanly
 // and the result is always a valid bucket index below table_mask + 1.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_game_spatial_cell_hash(cx: i32, cy: i32, cz: i32, table_mask: u32) -> u32 {
@@ -40,7 +40,7 @@ pub fn native_game_spatial_cell_hash(cx: i32, cy: i32, cz: i32, table_mask: u32)
 
 // A valid table mask is a power-of-two-minus-one and the bucket array must
 // cover every bucket index 0..table_mask inclusive.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sp_hash_mask_ok(table_mask: u32, heads_len: u64) -> bool {
     let m = table_mask.to_u64()
@@ -52,7 +52,7 @@ priv fn sp_hash_mask_ok(table_mask: u32, heads_len: u64) -> bool {
 
 // Scaled cell coordinate must be finite and safely representable as i32
 // after floor (the upper bound is exclusive so floor never reaches 2^31).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sp_hash_scaled_ok(s: f32) -> bool {
     if !std.f32.is_finite(s) {
@@ -65,7 +65,7 @@ priv fn sp_hash_scaled_ok(s: f32) -> bool {
 }
 
 // Floor a validated scaled coordinate to its integer cell index.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sp_hash_cell_of_scaled(s: f32) -> i32 {
     std.f32.to_i32_sat(std.f32.floor(s))
@@ -184,36 +184,54 @@ pub fn native_game_spatial_grid_build(
     }
 
     // Validate every coordinate before mutating heads so error paths are
-    // side-effect free.
+    // side-effect free. The scaled-coordinate range check also rejects NaN
+    // and infinities (all comparisons are false for NaN).
+    let inv_v = std.simd.f32x4.splat(inv_cell_size)
+    let neg_lim_v = std.simd.f32x4.splat(-2147483648.0f32)
+    let pos_lim_v = std.simd.f32x4.splat(2147483648.0f32)
+    let total = n * 3u64
     let i: u64 = 0u64
-    while i < n {
-        let base = i * 3u64
-        if !sp_hash_scaled_ok(pos_xyz[base] * inv_cell_size)
-            || !sp_hash_scaled_ok(pos_xyz[base + 1u64] * inv_cell_size)
-            || !sp_hash_scaled_ok(pos_xyz[base + 2u64] * inv_cell_size)
-        {
+    while i + 4u64 <= total {
+        let sv = std.simd.f32x4.mul(
+            std.simd.f32x4.load_slice(pos_xyz, i),
+            inv_v,
+        )
+        let ok = (sv >= neg_lim_v) & (sv < pos_lim_v)
+        if std.simd.boolx4.bitmask(ok) != 15u32 {
+            return -1i32
+        }
+        i += 4u64
+    }
+    while i < total {
+        if !sp_hash_scaled_ok(pos_xyz[i] * inv_cell_size) {
             return -1i32
         }
         i += 1u64
     }
 
     let table_size = table_mask.to_u64() + 1u64
+    let neg1_v = std.simd.i32x4.splat(-1i32)
     let b: u64 = 0u64
+    while b + 4u64 <= table_size {
+        std.simd.i32x4.store_slice(neg1_v, mut heads, b)
+        b += 4u64
+    }
     while b < table_size {
         heads[b] = -1i32
         b += 1u64
     }
 
     let e: u64 = 0u64
+    let p: u64 = 0u64
     while e < n {
-        let base = e * 3u64
-        let cx = sp_hash_cell_of_scaled(pos_xyz[base] * inv_cell_size)
-        let cy = sp_hash_cell_of_scaled(pos_xyz[base + 1u64] * inv_cell_size)
-        let cz = sp_hash_cell_of_scaled(pos_xyz[base + 2u64] * inv_cell_size)
+        let cx = sp_hash_cell_of_scaled(pos_xyz[p] * inv_cell_size)
+        let cy = sp_hash_cell_of_scaled(pos_xyz[p + 1u64] * inv_cell_size)
+        let cz = sp_hash_cell_of_scaled(pos_xyz[p + 2u64] * inv_cell_size)
         let bucket = native_game_spatial_cell_hash(cx, cy, cz, table_mask).to_u64()
         nexts[e] = heads[bucket]
         heads[bucket] = e.to_i32()
         e += 1u64
+        p += 3u64
     }
     count.to_i32()
 }
@@ -427,7 +445,7 @@ pub fn native_game_spatial_query_sphere(
 // (0x00000000..0x3FFFFFFF) suitable for cache-friendly BVH/entity sorting on
 // any CPU.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sp_hash_quantize_u10(v: f32) -> u32 {
     if std.f32.is_nan(v) {
@@ -438,7 +456,7 @@ priv fn sp_hash_quantize_u10(v: f32) -> u32 {
 }
 
 // Spread the low 10 bits of v into every third bit (bits 0, 3, ..., 27).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sp_hash_spread10(v: u32) -> u32 {
     let x = v & 0x3FFu32
@@ -448,7 +466,7 @@ priv fn sp_hash_spread10(v: u32) -> u32 {
     (c | (c << 2u32)) & 0x09249249u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_game_bvh_morton3d_u30(x01: f32, y01: f32, z01: f32) -> u32 {

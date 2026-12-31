@@ -614,6 +614,7 @@ static u32 g_ld_vp_epoch = 1;
 static u32 g_ld_tex_epoch = 1;
 static u32 g_ld_vtx_epoch = 1;
 static u32 g_ld_pso_epoch = 1;
+static u32 g_ld_draw_state_epoch = 1;
 
 typedef struct {
     u32 epoch;
@@ -624,6 +625,25 @@ static ld_fetch_plan_cache g_ld_fetch_plan_cache;
 
 typedef struct {
     u32 epoch;
+    u32 stride;
+    u32 offsets[RSX_DSP_NUM_VERTEX_ATTR];
+} ld_inline_layout_cache;
+static ld_inline_layout_cache g_ld_inline_layout_cache;
+
+typedef struct {
+    u32 epoch;
+    rsx_dsp_surface desc;
+} ld_surface_snapshot;
+static ld_surface_snapshot g_ld_surface_snapshot;
+
+typedef struct {
+    u32 epoch;
+    rsx_dsp_viewport desc;
+} ld_viewport_snapshot;
+static ld_viewport_snapshot g_ld_viewport_snapshot;
+
+typedef struct {
+    u32 epoch;
     rsx_dsp_texture desc;
     u32 smp_slot;
 } ld_tex_unit_cache;
@@ -631,11 +651,42 @@ static ld_tex_unit_cache g_ld_tex_unit_cache[RSX_DSP_NUM_TEXTURES];
 
 typedef struct {
     u32 epoch;
+    u32 enabled_mask;
     u32 cube_mask;
     u32 unnorm_mask;
     u32 unnorm_dim[16][2];
 } ld_tex_pso_cache;
 static ld_tex_pso_cache g_ld_tex_pso_cache;
+
+static const ld_inline_layout_cache* ld_inline_layout_ensure(void)
+{
+    ld_inline_layout_cache* cache = &g_ld_inline_layout_cache;
+    if (LD_UNLIKELY(cache->epoch != g_ld_vtx_epoch)) {
+        cache->stride = rsx_vertex_inline_layout(&g.rsx, cache->offsets);
+        cache->epoch = g_ld_vtx_epoch;
+    }
+    return cache;
+}
+
+static const rsx_dsp_surface* ld_surface_snapshot_get(void)
+{
+    ld_surface_snapshot* snap = &g_ld_surface_snapshot;
+    if (LD_UNLIKELY(snap->epoch != g_ld_draw_state_epoch)) {
+        rsx_dsp_get_surface(&g.rsx, &snap->desc);
+        snap->epoch = g_ld_draw_state_epoch;
+    }
+    return &snap->desc;
+}
+
+static const rsx_dsp_viewport* ld_viewport_snapshot_get(void)
+{
+    ld_viewport_snapshot* snap = &g_ld_viewport_snapshot;
+    if (LD_UNLIKELY(snap->epoch != g_ld_draw_state_epoch)) {
+        rsx_dsp_get_viewport(&g.rsx, &snap->desc);
+        snap->epoch = g_ld_draw_state_epoch;
+    }
+    return &snap->desc;
+}
 
 #define LD_VERTEX_HOIST_FETCH       (1u << 0)
 #define LD_VERTEX_MASK_SIGNATURE    (1u << 1)
@@ -5053,9 +5104,10 @@ static ID3D12PipelineState* get_pso(
     ld_tex_pso_cache* tex_cache = &g_ld_tex_pso_cache;
     if (tex_cache->epoch != g_ld_tex_epoch) {
         memset(tex_cache->unnorm_dim, 0, sizeof(tex_cache->unnorm_dim));
+        u32 enabled_mask = 0;
         u32 cube_mask = 0;
         u32 unnorm_mask = 0;
-        /* Single pass over texture units (fused cube_mask + unnorm_mask). */
+        /* Single pass over texture units (fused enabled + cube + unnorm). */
         for (u32 unit = 0; unit < RSX_DSP_NUM_TEXTURES; unit++) {
             if (!(rsx_dsp_reg(&g.rsx, M_TEX_OFFSET + unit * 0x20u +
                               M_TEX_CONTROL0) >> 31))
@@ -5063,6 +5115,7 @@ static ID3D12PipelineState* get_pso(
             rsx_dsp_texture texture;
             rsx_dsp_get_texture(&g.rsx, unit, &texture);
             if (!texture.enabled) continue;
+            enabled_mask |= 1u << unit;
             if (texture.cubemap)
                 cube_mask |= 1u << unit;
             if (unit < 16u && (texture.format & TEX_FMT_UNNORM) &&
@@ -5072,6 +5125,7 @@ static ID3D12PipelineState* get_pso(
                 tex_cache->unnorm_dim[unit][1] = texture.height;
             }
         }
+        tex_cache->enabled_mask = enabled_mask;
         tex_cache->cube_mask = cube_mask;
         tex_cache->unnorm_mask = unnorm_mask;
         tex_cache->epoch = g_ld_tex_epoch;
@@ -5738,11 +5792,10 @@ static void fetch_index_span_legacy(
 /* Convert one block of big-endian indices into {vertex_id, base_index} pairs
  * in a single pass. The SIMD forms also have the caller's capacity already
  * reserved, so no per-element bounds check or store-to-load dependency. */
-static LD_ALWAYS_INLINE void ld_pack_refs_u16_block(
-    rsx_vertex_ref* dst, const u8* p, u32 base_index)
-{
 #if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
-    const __m128i raw = _mm_loadu_si128((const __m128i*)(const void*)p);
+static LD_ALWAYS_INLINE void ld_pack_refs_u16_raw(
+    rsx_vertex_ref* dst, __m128i raw, u32 base_index)
+{
     const __m128i shuf = _mm_setr_epi8(
         1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
     const __m256i ids = _mm256_cvtepu16_epi32(_mm_shuffle_epi8(raw, shuf));
@@ -5753,14 +5806,56 @@ static LD_ALWAYS_INLINE void ld_pack_refs_u16_block(
         _mm256_permute2x128_si256(lo, hi, 0x20));
     _mm256_storeu_si256((__m256i*)(void*)(dst + 4u),
         _mm256_permute2x128_si256(lo, hi, 0x31));
+}
+
+static LD_ALWAYS_INLINE void ld_pack_refs_u32_raw(
+    rsx_vertex_ref* dst, __m256i raw, u32 base_index)
+{
+    const __m256i shuf = _mm256_setr_epi8(
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m256i ids = _mm256_shuffle_epi8(raw, shuf);
+    const __m256i base = _mm256_set1_epi32((int)base_index);
+    const __m256i lo = _mm256_unpacklo_epi32(ids, base);
+    const __m256i hi = _mm256_unpackhi_epi32(ids, base);
+    _mm256_storeu_si256((__m256i*)(void*)dst,
+        _mm256_permute2x128_si256(lo, hi, 0x20));
+    _mm256_storeu_si256((__m256i*)(void*)(dst + 4u),
+        _mm256_permute2x128_si256(lo, hi, 0x31));
+}
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
-    const __m128i raw = _mm_loadl_epi64((const __m128i*)(const void*)p);
+static LD_ALWAYS_INLINE void ld_pack_refs_u16_raw(
+    rsx_vertex_ref* dst, __m128i raw, u32 base_index)
+{
     const __m128i shuf = _mm_setr_epi8(
         1, 0, 3, 2, 5, 4, 7, 6, -1, -1, -1, -1, -1, -1, -1, -1);
     const __m128i ids = _mm_cvtepu16_epi32(_mm_shuffle_epi8(raw, shuf));
     const __m128i base = _mm_set1_epi32((int)base_index);
     _mm_storeu_si128((__m128i*)(void*)dst, _mm_unpacklo_epi32(ids, base));
     _mm_storeu_si128((__m128i*)(void*)(dst + 2u), _mm_unpackhi_epi32(ids, base));
+}
+
+static LD_ALWAYS_INLINE void ld_pack_refs_u32_raw(
+    rsx_vertex_ref* dst, __m128i raw, u32 base_index)
+{
+    const __m128i shuf = _mm_setr_epi8(
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m128i ids = _mm_shuffle_epi8(raw, shuf);
+    const __m128i base = _mm_set1_epi32((int)base_index);
+    _mm_storeu_si128((__m128i*)(void*)dst, _mm_unpacklo_epi32(ids, base));
+    _mm_storeu_si128((__m128i*)(void*)(dst + 2u), _mm_unpackhi_epi32(ids, base));
+}
+#endif
+
+static LD_ALWAYS_INLINE void ld_pack_refs_u16_block(
+    rsx_vertex_ref* dst, const u8* p, u32 base_index)
+{
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+    const __m128i raw = _mm_loadu_si128((const __m128i*)(const void*)p);
+    ld_pack_refs_u16_raw(dst, raw, base_index);
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
+    const __m128i raw = _mm_loadl_epi64((const __m128i*)(const void*)p);
+    ld_pack_refs_u16_raw(dst, raw, base_index);
 #else
     for (u32 k = 0; k < LD_IDX_PACK_BLOCK; k++) {
         dst[k].vertex_id = ld_read_be16(p + (size_t)k * 2u);
@@ -5774,25 +5869,10 @@ static LD_ALWAYS_INLINE void ld_pack_refs_u32_block(
 {
 #if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
     const __m256i raw = _mm256_loadu_si256((const __m256i*)(const void*)p);
-    const __m256i shuf = _mm256_setr_epi8(
-        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-    const __m256i ids = _mm256_shuffle_epi8(raw, shuf);
-    const __m256i base = _mm256_set1_epi32((int)base_index);
-    const __m256i lo = _mm256_unpacklo_epi32(ids, base);
-    const __m256i hi = _mm256_unpackhi_epi32(ids, base);
-    _mm256_storeu_si256((__m256i*)(void*)dst,
-        _mm256_permute2x128_si256(lo, hi, 0x20));
-    _mm256_storeu_si256((__m256i*)(void*)(dst + 4u),
-        _mm256_permute2x128_si256(lo, hi, 0x31));
+    ld_pack_refs_u32_raw(dst, raw, base_index);
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
     const __m128i raw = _mm_loadu_si128((const __m128i*)(const void*)p);
-    const __m128i shuf = _mm_setr_epi8(
-        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-    const __m128i ids = _mm_shuffle_epi8(raw, shuf);
-    const __m128i base = _mm_set1_epi32((int)base_index);
-    _mm_storeu_si128((__m128i*)(void*)dst, _mm_unpacklo_epi32(ids, base));
-    _mm_storeu_si128((__m128i*)(void*)(dst + 2u), _mm_unpackhi_epi32(ids, base));
+    ld_pack_refs_u32_raw(dst, raw, base_index);
 #else
     for (u32 k = 0; k < LD_IDX_PACK_BLOCK; k++) {
         dst[k].vertex_id = ld_read_be32(p + (size_t)k * 4u);
@@ -5801,42 +5881,66 @@ static LD_ALWAYS_INLINE void ld_pack_refs_u32_block(
 #endif
 }
 
-static LD_ALWAYS_INLINE int ld_index_block_restart_u16(
-    const u8* p, u32 restart_value)
+/* Fused restart check + packing: one load per index block feeds both the
+ * sentinel compare and the ref expansion. Returns 1 when the block contains a
+ * restart sentinel, leaving the caller to expand it element by element so the
+ * exact cut positions and surviving-reference order are preserved. */
+static LD_ALWAYS_INLINE int ld_pack_refs_u16_block_restart(
+    rsx_vertex_ref* dst, const u8* p, u32 base_index, u32 restart_value)
 {
 #if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
-    const __m128i v = _mm_loadu_si128((const __m128i*)(const void*)p);
+    const __m128i raw = _mm_loadu_si128((const __m128i*)(const void*)p);
     const __m128i c = _mm_set1_epi16((short)ld_bswap16((u16)restart_value));
-    return _mm_movemask_epi8(_mm_cmpeq_epi16(v, c)) != 0;
+    if (LD_UNLIKELY(_mm_movemask_epi8(_mm_cmpeq_epi16(raw, c)) != 0))
+        return 1;
+    ld_pack_refs_u16_raw(dst, raw, base_index);
+    return 0;
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
-    const __m128i v = _mm_loadl_epi64((const __m128i*)(const void*)p);
+    const __m128i raw = _mm_loadl_epi64((const __m128i*)(const void*)p);
     const __m128i c = _mm_set1_epi16((short)ld_bswap16((u16)restart_value));
-    return (_mm_movemask_epi8(_mm_cmpeq_epi16(v, c)) & 0xFF) != 0;
+    if (LD_UNLIKELY((_mm_movemask_epi8(_mm_cmpeq_epi16(raw, c)) & 0xFF) != 0))
+        return 1;
+    ld_pack_refs_u16_raw(dst, raw, base_index);
+    return 0;
 #else
-    for (u32 k = 0; k < LD_IDX_PACK_BLOCK; k++)
-        if (ld_read_be16(p + (size_t)k * 2u) == restart_value)
+    for (u32 k = 0; k < LD_IDX_PACK_BLOCK; k++) {
+        const u32 index = ld_read_be16(p + (size_t)k * 2u);
+        if (LD_UNLIKELY(index == restart_value))
             return 1;
+        dst[k].vertex_id = index;
+        dst[k].base_index = base_index;
+    }
     return 0;
 #endif
 }
 
-static LD_ALWAYS_INLINE int ld_index_block_restart_u32(
-    const u8* p, u32 restart_value)
+static LD_ALWAYS_INLINE int ld_pack_refs_u32_block_restart(
+    rsx_vertex_ref* dst, const u8* p, u32 base_index, u32 restart_value)
 {
 #if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
-    const __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)p);
+    const __m256i raw = _mm256_loadu_si256((const __m256i*)(const void*)p);
     const __m256i c = _mm256_set1_epi32((int)ld_bswap32(restart_value));
-    return _mm256_movemask_ps(_mm256_castsi256_ps(
-        _mm256_cmpeq_epi32(v, c))) != 0;
+    if (LD_UNLIKELY(_mm256_movemask_ps(_mm256_castsi256_ps(
+            _mm256_cmpeq_epi32(raw, c))) != 0))
+        return 1;
+    ld_pack_refs_u32_raw(dst, raw, base_index);
+    return 0;
 #elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
-    const __m128i v = _mm_loadu_si128((const __m128i*)(const void*)p);
+    const __m128i raw = _mm_loadu_si128((const __m128i*)(const void*)p);
     const __m128i c = _mm_set1_epi32((int)ld_bswap32(restart_value));
-    return _mm_movemask_ps(_mm_castsi128_ps(
-        _mm_cmpeq_epi32(v, c))) != 0;
+    if (LD_UNLIKELY(_mm_movemask_ps(_mm_castsi128_ps(
+            _mm_cmpeq_epi32(raw, c))) != 0))
+        return 1;
+    ld_pack_refs_u32_raw(dst, raw, base_index);
+    return 0;
 #else
-    for (u32 k = 0; k < LD_IDX_PACK_BLOCK; k++)
-        if (ld_read_be32(p + (size_t)k * 4u) == restart_value)
+    for (u32 k = 0; k < LD_IDX_PACK_BLOCK; k++) {
+        const u32 index = ld_read_be32(p + (size_t)k * 4u);
+        if (LD_UNLIKELY(index == restart_value))
             return 1;
+        dst[k].vertex_id = index;
+        dst[k].base_index = base_index;
+    }
     return 0;
 #endif
 }
@@ -5871,8 +5975,8 @@ static void push_index_span_hoisted(
         }
         for (; i + LD_IDX_PACK_BLOCK <= count;
              i += LD_IDX_PACK_BLOCK, p += step) {
-            if (LD_LIKELY(!ld_index_block_restart_u32(p, restart_value))) {
-                ld_pack_refs_u32_block(dst + out, p, base_index);
+            if (LD_LIKELY(!ld_pack_refs_u32_block_restart(
+                    dst + out, p, base_index, restart_value))) {
                 out += LD_IDX_PACK_BLOCK;
                 continue;
             }
@@ -5929,8 +6033,8 @@ static void push_index_span_hoisted(
     }
     for (; i + LD_IDX_PACK_BLOCK <= count;
          i += LD_IDX_PACK_BLOCK, p += step) {
-        if (LD_LIKELY(!ld_index_block_restart_u16(p, restart_value))) {
-            ld_pack_refs_u16_block(dst + out, p, base_index);
+        if (LD_LIKELY(!ld_pack_refs_u16_block_restart(
+                dst + out, p, base_index, restart_value))) {
             out += LD_IDX_PACK_BLOCK;
             continue;
         }
@@ -6050,6 +6154,48 @@ static int ld_array_refs_unique(void)
     return 1;
 }
 
+/* Consecutive {first+i, 0} reference runs for DRAW_ARRAYS / INLINE_ARRAY.
+ * SIMD forms emit 4 or 8 refs per iteration with the same 4-byte wrap and
+ * ordering as the scalar tail. */
+static LD_ALWAYS_INLINE void ld_fill_array_refs(
+    rsx_vertex_ref* dst, u32 first, u32 count)
+{
+    u32 i = 0;
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i inc = _mm256_set1_epi32(8);
+    __m256i ids = _mm256_add_epi32(
+        _mm256_set1_epi32((int)first),
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    for (; i + 8u <= count; i += 8u) {
+        const __m256i lo = _mm256_unpacklo_epi32(ids, zero);
+        const __m256i hi = _mm256_unpackhi_epi32(ids, zero);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i),
+            _mm256_permute2x128_si256(lo, hi, 0x20));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + i + 4u),
+            _mm256_permute2x128_si256(lo, hi, 0x31));
+        ids = _mm256_add_epi32(ids, inc);
+    }
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i inc = _mm_set1_epi32(4);
+    __m128i ids = _mm_add_epi32(
+        _mm_set1_epi32((int)first),
+        _mm_setr_epi32(0, 1, 2, 3));
+    for (; i + 4u <= count; i += 4u) {
+        const __m128i lo = _mm_unpacklo_epi32(ids, zero);
+        const __m128i hi = _mm_unpackhi_epi32(ids, zero);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), lo);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 2u), hi);
+        ids = _mm_add_epi32(ids, inc);
+    }
+#endif
+    for (; i < count; i++) {
+        dst[i].vertex_id = first + i;
+        dst[i].base_index = 0;
+    }
+}
+
 static void fetch_batches_hoisted(
     const rsx_vertex_layout_plan* layout, int packed_payload)
 {
@@ -6072,10 +6218,8 @@ static void fetch_batches_hoisted(
         for (u32 batch = 0; batch < dc.n_arr; batch++) {
             const u32 first = dc.arr[batch].first;
             const u32 count = dc.arr[batch].count;
-            for (u32 i = 0; i < count; i++, dst++) {
-                dst->vertex_id = first + i;
-                dst->base_index = 0;
-            }
+            ld_fill_array_refs(dst, first, count);
+            dst += count;
         }
         dc.n_refs = (u32)(dst - dc.refs);
     }
@@ -6155,18 +6299,30 @@ static void fetch_batches_hoisted(
             (rsx_vertex_guest_ptr_fn)g.guest_ptr, g.guest_user);
         g_ld_fetch_plan_cache.mask = layout->mask;
         g_ld_fetch_plan_cache.epoch = g_ld_vtx_epoch;
-    } else {
+    } else if (plan->inline_data) {
         /* prepare() temporarily rewrites the stride of inline attributes to
          * the stream stride; restore the declared stride before reusing the
-         * cached plan for the next draw. */
-        for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; attr++) {
-            rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
+         * cached plan for the next draw. Only accessible attributes were
+         * touched, and only an inline draw changes them. */
+        for (u32 slot = 0; slot < plan->layout.count; slot++) {
+            rsx_vertex_fetch_attr* fetch =
+                &plan->attr[plan->layout.attrs[slot]];
             fetch->stride =
                 fetch->desc.stride ? fetch->desc.stride : fetch->elem_size;
         }
     }
     dc.fetch_plan = plan;
-    rsx_vertex_fetch_plan_set_inline(plan, &g.rsx, dc.inl, dc.inl_bytes);
+    plan->inline_data = NULL;
+    plan->inline_bytes = 0;
+    if (dc.inl && dc.inl_bytes) {
+        const ld_inline_layout_cache* inline_layout =
+            ld_inline_layout_ensure();
+        plan->inline_stride = inline_layout->stride;
+        memcpy(plan->inline_off, inline_layout->offsets,
+               sizeof(plan->inline_off));
+        plan->inline_data = dc.inl;
+        plan->inline_bytes = dc.inl_bytes;
+    }
     rsx_vertex_fetch_plan_prepare(plan, dc.refs, dc.n_refs);
     for (u32 slot = 0; slot < layout->count; slot++) {
         const u32 attr = layout->attrs[slot];
@@ -7181,7 +7337,9 @@ static void sink_inline_array(void* u, const rsx_dispatch* r,
         return;
     }
 
-    const u32 stride = rsx_vertex_inline_layout(&g.rsx, dc.inl_off);
+    const ld_inline_layout_cache* inline_layout = ld_inline_layout_ensure();
+    const u32 stride = inline_layout->stride;
+    memcpy(dc.inl_off, inline_layout->offsets, sizeof(dc.inl_off));
     if (!stride || bytes < stride) { g_ld_stats.packets_queue_full++; return; }
 
     dc.inl = data; dc.inl_bytes = bytes; dc.inl_stride = stride;
@@ -8634,11 +8792,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         return;
     }
 
-    rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    const rsx_dsp_surface* sf = ld_surface_snapshot_get();
     const u32 target = surface_get(
-        sf.color_location[0], sf.color_offset[0], sf.clip_w, sf.clip_h,
-        sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+        sf->color_location[0], sf->color_offset[0], sf->clip_w, sf->clip_h,
+        sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
             ? DXGI_FORMAT_R16G16B16A16_FLOAT
             : DXGI_FORMAT_R8G8B8A8_UNORM);
     if (target == LD_INVALID_SURFACE) {
@@ -8662,21 +8819,19 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     { static u64 skipk = 1;
       if (skipk == 1) { const char* e = getenv("LD_SKIP_PSO"); skipk = e ? _strtoui64(e, 0, 16) : 0; }
       if (skipk && live_legacy_pso_key() == skipk) return; }
-    /* Decode the viewport once per draw; the surface snapshot was decoded
-     * above to resolve the render target and is reused by the MRT setup,
-     * depth lookup and viewport transform below. */
-    rsx_dsp_viewport vp;
-    rsx_dsp_get_viewport(&g.rsx, &vp);
+    /* The surface and viewport snapshots decode once per state epoch; this
+     * draw reuses them for target resolution, MRT setup, depth and transform. */
+    const rsx_dsp_viewport* vp = ld_viewport_snapshot_get();
     /* MRT: colour targets B..D, resolved (and created) here, before any of
      * this draw's commands are recorded. They share A's format and clip. */
     u32 mrt[4] = { target, 0, 0, 0 };
     u32 n_mrt = 1;
     {
-        const u32 want = ld_rt_count(sf.color_target);
+        const u32 want = ld_rt_count(sf->color_target);
         for (u32 r = 1; r < want; r++) {
-            const u32 s = surface_get(sf.color_location[r], sf.color_offset[r],
-                                      sf.clip_w, sf.clip_h,
-                                      sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+            const u32 s = surface_get(sf->color_location[r], sf->color_offset[r],
+                                      sf->clip_w, sf->clip_h,
+                                      sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
                                           ? DXGI_FORMAT_R16G16B16A16_FLOAT
                                           : DXGI_FORMAT_R8G8B8A8_UNORM);
             if (s == LD_INVALID_SURFACE || s == target) break;
@@ -8689,12 +8844,13 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     { static u32 last_target = LD_INVALID_SURFACE;
       if (target != last_target) { ld_trace_target("draw", target, 0); last_target = target; } }
     const u32 current_zslot = g.depth
-        ? zdepth_get(sf.zeta_location, sf.zeta_offset, sf.clip_w, sf.clip_h)
+        ? zdepth_get(sf->zeta_location, sf->zeta_offset, sf->clip_w, sf->clip_h)
         : 0;
     u32 slots[SRV_TABLE_SIZE], smp_slots[SMP_TABLE_SIZE];
     u32 surf_used[SRV_TABLE_SIZE], n_surf_used = 0;
     u32 zdepth_used[SRV_TABLE_SIZE], n_zdepth_used = 0;
-    u32 texture_mask = 0;
+    u32 tex_units = g_ld_tex_pso_cache.enabled_mask;
+    u32 texture_mask = tex_units;
     for (u32 u = 0; u < SRV_TABLE_SIZE; u++) slots[u] = SRV_WHITE;
     for (u32 u = 0; u < SMP_TABLE_SIZE; u++) smp_slots[u] = SMP_DEFAULT;
     if (LD_UNLIKELY(ld_units_enabled()))
@@ -8707,10 +8863,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
 #else
     const int alias_dbg_miss = alias_dbg_hit;
 #endif
-    for (u32 u = 0; u < SRV_TABLE_SIZE; u++) {
-        if (!(rsx_dsp_reg(&g.rsx, M_TEX_OFFSET + u * 0x20u +
-                          M_TEX_CONTROL0) >> 31))
-            continue;
+    while (tex_units) {
+        const u32 u = ld_ctz32(tex_units);
+        tex_units &= tex_units - 1u;
         ld_tex_unit_cache* tcache = &g_ld_tex_unit_cache[u];
         rsx_dsp_texture t;
         u32 smp_slot;
@@ -8738,8 +8893,6 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         if (LD_UNLIKELY(ps1_buf0) && t.location == 1u &&
             t.offset == 0x4003C0u)
             t.offset = 0x400000u;
-        if (!t.enabled) continue;
-        texture_mask |= 1u << u;
         smp_slots[u] = smp_slot;
         /* Pick WHICH surface at this offset to sample.
          *
@@ -8772,7 +8925,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
          * framebuffer. Kept out of line so the per-unit loop stays compact. */
         if (LD_UNLIKELY(uvdbg) && t.location == 1u &&
             t.offset == 0x400000u)
-            ld_uvdbg_emit(u, &t, target, &vp, &sf);
+            ld_uvdbg_emit(u, &t, target, vp, sf);
         if (sampled < 0 && alias_dbg_miss) {
             static u32 n_dbg = 0;
             if ((n_dbg < 24 && n_dbg++ < 24)) {
@@ -8883,7 +9036,18 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             g_ld_vtex_unsupported++;
     }
     const u32 required_srv_tables = 1u + (vtex_mask != 0);
-    const u32 smp_hash = ld_hash_u32x16(smp_slots);
+    static u32 last_smp_slots[SMP_TABLE_SIZE];
+    static u32 last_smp_hash;
+    static int last_smp_valid;
+    const int smp_same = LD_LIKELY(
+        last_smp_valid && ld_u32x16_eq(last_smp_slots, smp_slots));
+    const u32 smp_hash = smp_same
+        ? last_smp_hash : ld_hash_u32x16(smp_slots);
+    if (!smp_same) {
+        memcpy(last_smp_slots, smp_slots, sizeof(last_smp_slots));
+        last_smp_hash = smp_hash;
+        last_smp_valid = 1;
+    }
     if (g.srv_ring_used + required_srv_tables > SRV_RING_TABLES ||
         sampler_table_needs_flush(smp_slots, smp_hash)) {
         /* Every descriptor referenced by the old command list is consumed
@@ -8947,7 +9111,6 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     /* Descriptor signatures are for the recent-draw ring only; reuse the
      * last FNV value when the same descriptor tables are bound again. */
     static u32 sig_slots[SRV_TABLE_SIZE];
-    static u32 sig_smp[SMP_TABLE_SIZE];
     static u32 sig_vtex[SRV_TABLE_SIZE];
     static u32 sig_vtex_mask;
     static u64 sig_value;
@@ -8956,7 +9119,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     if (LD_LIKELY(sig_valid &&
                   sig_vtex_mask == vtex_mask &&
                   ld_u32x16_eq(sig_slots, slots) &&
-                  ld_u32x16_eq(sig_smp, smp_slots) &&
+                  smp_same &&
                   (!vtex_mask || ld_u32x16_eq(sig_vtex, vtex_slots)))) {
         descriptor_signature = sig_value;
     } else {
@@ -8968,7 +9131,6 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             descriptor_signature =
                 ld_fnv1a_u32x16(descriptor_signature, vtex_slots);
         memcpy(sig_slots, slots, sizeof(sig_slots));
-        memcpy(sig_smp, smp_slots, sizeof(sig_smp));
         if (vtex_mask)
             memcpy(sig_vtex, vtex_slots, sizeof(sig_vtex));
         sig_vtex_mask = vtex_mask;
@@ -8976,16 +9138,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         sig_valid = 1;
     }
 
-    const float W = sf.clip_w ? (float)sf.clip_w : (float)g.width;
-    const float H = sf.clip_h ? (float)sf.clip_h : (float)g.height;
+    const float W = sf->clip_w ? (float)sf->clip_w : (float)g.width;
+    const float H = sf->clip_h ? (float)sf->clip_h : (float)g.height;
     float xf[8] = {1, 1, 1, 0, 0, 0, 0, 0};
-    if (vp.scale[0] != 0.0f || vp.translate[0] != 0.0f) {
-        xf[0] = vp.scale[0] / (W * 0.5f);
-        xf[1] = -(vp.scale[1] / (H * 0.5f));
-        xf[2] = vp.scale[2];
-        xf[4] = (vp.translate[0] - W * 0.5f) / (W * 0.5f);
-        xf[5] = -((vp.translate[1] - H * 0.5f) / (H * 0.5f));
-        xf[6] = vp.translate[2];
+    if (vp->scale[0] != 0.0f || vp->translate[0] != 0.0f) {
+        xf[0] = vp->scale[0] / (W * 0.5f);
+        xf[1] = -(vp->scale[1] / (H * 0.5f));
+        xf[2] = vp->scale[2];
+        xf[4] = (vp->translate[0] - W * 0.5f) / (W * 0.5f);
+        xf[5] = -((vp->translate[1] - H * 0.5f) / (H * 0.5f));
+        xf[6] = vp->translate[2];
     }
     u8* cbdst = g.cb_mapped + g.cb_used;
     memcpy(cbdst, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16);
@@ -9071,10 +9233,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         draw->vertices = n_tri;
         draw->target = target;
         draw->zslot = current_zslot;
-        draw->clip_x = sf.clip_x;
-        draw->clip_y = sf.clip_y;
-        draw->clip_w = sf.clip_w;
-        draw->clip_h = sf.clip_h;
+        draw->clip_x = sf->clip_x;
+        draw->clip_y = sf->clip_y;
+        draw->clip_w = sf->clip_w;
+        draw->clip_h = sf->clip_h;
         draw->srv_ring_used = g.srv_ring_used;
         draw->sampler_ring_used = g.smp_ring_used;
         draw->cb_used = g.cb_used;
@@ -9563,9 +9725,13 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     g_ld_tex_epoch++;
     g_ld_vtx_epoch++;
     g_ld_pso_epoch++;
+    g_ld_draw_state_epoch++;
     memset(&g_ld_pso_fast, 0, sizeof(g_ld_pso_fast));
     memset(&g_ld_vp_snapshot, 0, sizeof(g_ld_vp_snapshot));
     memset(&g_ld_fetch_plan_cache, 0, sizeof(g_ld_fetch_plan_cache));
+    memset(&g_ld_inline_layout_cache, 0, sizeof(g_ld_inline_layout_cache));
+    memset(&g_ld_surface_snapshot, 0, sizeof(g_ld_surface_snapshot));
+    memset(&g_ld_viewport_snapshot, 0, sizeof(g_ld_viewport_snapshot));
     memset(&g_ld_tex_pso_cache, 0, sizeof(g_ld_tex_pso_cache));
     memset(g_ld_tex_unit_cache, 0, sizeof(g_ld_tex_unit_cache));
     memset(&g_ld_fp_snapshot, 0, sizeof(g_ld_fp_snapshot));
@@ -9754,6 +9920,7 @@ void rsx_live_draw_seed_registers(const u32* regs, u32 count)
         g_ld_tex_epoch++;
         g_ld_vtx_epoch++;
         g_ld_pso_epoch++;
+        g_ld_draw_state_epoch++;
     }
 }
 void rsx_live_draw_seed_transform_program(const u32* words, u32 count)
@@ -9829,7 +9996,7 @@ static LD_ALWAYS_INLINE void ld_note_method_epochs(u32 method)
         g_ld_tex_epoch++;
     if ((m - 0x1680u) < 0x100u || m == 0x1FC0u ||
         (m - 0x0A80u) < 0x80u || (m - 0x1500u) < 0x100u ||
-        (m - 0x1880u) < 0x180u || (m - 0x1C00u) < 0x40u ||
+        (m - 0x1880u) < 0x180u || (m - 0x1C00u) < 0x100u ||
         (m - 0x1E40u) < 0x40u)
         g_ld_vtx_epoch++;
     /* PSO key/input state not covered by the VP, texture or vertex-fetch
@@ -9842,6 +10009,10 @@ static LD_ALWAYS_INLINE void ld_note_method_epochs(u32 method)
         m == 0x1830u || m == 0x1834u || m == 0x183Cu ||
         (m - 0x0900u) < 0x80u)
         g_ld_pso_epoch++;
+    /* Decoded surface/viewport snapshots: surface color/zeta DMA handles,
+     * geometry and pitch registers, and the viewport scale/translate block. */
+    if ((m - 0x018Cu) < 0x110u || (m - 0x0A00u) < 0x40u)
+        g_ld_draw_state_epoch++;
 }
 
 static LD_NOINLINE void ld_method_serialized(

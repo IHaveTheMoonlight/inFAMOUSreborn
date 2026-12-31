@@ -97,7 +97,9 @@ static uint64_t      s_tsc_per_us = 0;
 
 static inline uint64_t ensure_qpc_freq(void)
 {
-    uint64_t q = __atomic_load_n(&s_qpc_freq_u64, __ATOMIC_ACQUIRE);
+    /* The cached frequency is an independent scalar; a relaxed load avoids an
+     * ldar on ARM64 Windows, and a racing cold miss only rewrites the same QPF. */
+    uint64_t q = __atomic_load_n(&s_qpc_freq_u64, __ATOMIC_RELAXED);
     if (__builtin_expect(q == 0, 0)) {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
@@ -130,6 +132,8 @@ int64_t lv2_usec_deadline(uint64_t usec)
     LARGE_INTEGER now;
     uint64_t q = ensure_qpc_freq();
     QueryPerformanceCounter(&now);
+    if (__builtin_expect(q == 10000000ULL, 1))
+        return now.QuadPart + (int64_t)(usec * 10ULL);
     return now.QuadPart + (int64_t)((usec * q) / 1000000ULL);
 }
 
@@ -752,12 +756,14 @@ static TMR_COLD_NOINLINE TMR_NOIPA int64_t usleep_init_dispatch(ppu_context* ctx
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
-    const uint32_t flags = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
+    const uint32_t flags = __atomic_load_n(&s_usleep_flags, __ATOMIC_RELAXED);
     const uint32_t fast_bits = USLEEP_FLAG_INIT | USLEEP_FLAG_U1_FAST;
 
     /* Ultra-fast cooperative poll yield for usleep(1..10) (e.g. CTaskMgr job wait at lr 0x002D0054).
      * Issue 4 SMT-friendly PAUSE instructions (~100 ns) and return immediately so completed SPU jobs
-     * are noticed up to 10x sooner. PS3_USLEEP1_FAST=0 restores the OS/RDTSC wait. */
+     * are noticed up to 10x sooner. PS3_USLEEP1_FAST=0 restores the OS/RDTSC wait. The fast path
+     * consumes only the immutable flags word itself; the slow/diagnostic path acquires to observe
+     * env-derived state initialized before the release store. */
     if (TMR_LIKELY(usec <= 10u)) {
         if (TMR_LIKELY((flags & fast_bits) == fast_bits)) {
             if (TMR_LIKELY(usec != 0)) usleep_pause_yield();
@@ -766,7 +772,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     }
     if (TMR_UNLIKELY(!(flags & USLEEP_FLAG_INIT)))
         return usleep_init_dispatch(ctx, usec);
-    return usleep_slow(ctx, usec, flags);
+    return usleep_slow(ctx, usec, __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE));
 }
 
 /* ---------------------------------------------------------------------------

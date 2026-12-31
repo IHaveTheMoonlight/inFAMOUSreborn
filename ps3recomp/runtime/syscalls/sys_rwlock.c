@@ -127,8 +127,10 @@ typedef struct rwl_stripe {
 
 /* Each slot starts 128B-aligned, has a 128B-multiple layout, and its reader
  * stripes begin on a 128B boundary:
- *   line 0: active + writer_flag (read by every rlock/runlock)
- *   line 1: writer_tid (written only by the writer; no reader line bounce)
+ *   line 0: active + writer_flag + writer_tid (all hot wlock/rlock state on
+ *           one cache line, matching Windows' ws->writer_tid/srw/active slot,
+ *           so an uncontended writer touches one line instead of two)
+ *   line 1: unused gap preserving the cold-region offset
  *   then the wait_lock/cond/counters, then 128B reader stripes, then tail pad
  *   so adjacent slots never share a cache line or a Zen2 spatial prefetch
  *   pair. On common POSIX ABIs the total slot size is 1024B (power-of-two
@@ -136,9 +138,9 @@ typedef struct rwl_stripe {
 typedef struct rwl_fast_slot {
     int32_t  active;
     uint32_t writer_flag;
-    uint8_t  pad_hot[56];
     uint64_t writer_tid;
-    uint8_t  pad_tid[56];
+    uint8_t  pad_hot[48];
+    uint8_t  pad_line[64];
     pthread_mutex_t wait_lock;
     pthread_cond_t  writer_cv;
     pthread_cond_t  reader_cv;
@@ -160,11 +162,14 @@ static inline uint32_t rwl_stripe_idx(uint64_t tid)
 static inline int rwl_has_readers(const rwl_fast_slot* s)
 {
     /* Called after the writer's SEQ_CST CAS (or under wait_lock), so relaxed
-     * stripe loads are ordered; unrolled OR avoids loop bookkeeping. */
-    return RWL_LOAD_RLX32(&s->stripes[0].count) > 0 ||
-           RWL_LOAD_RLX32(&s->stripes[1].count) > 0 ||
-           RWL_LOAD_RLX32(&s->stripes[2].count) > 0 ||
-           RWL_LOAD_RLX32(&s->stripes[3].count) > 0;
+     * stripe loads are ordered; a branchless OR keeps the four loads
+     * independent instead of a short-circuit branch chain. Striped counts
+     * never go negative, so OR is zero iff every stripe is empty. */
+    int32_t any = RWL_LOAD_RLX32(&s->stripes[0].count) |
+                  RWL_LOAD_RLX32(&s->stripes[1].count) |
+                  RWL_LOAD_RLX32(&s->stripes[2].count) |
+                  RWL_LOAD_RLX32(&s->stripes[3].count);
+    return any > 0;
 }
 
 static RWL_COLD_NOINLINE RWL_NOIPA int64_t rwl_notify_writer(rwl_fast_slot* s)

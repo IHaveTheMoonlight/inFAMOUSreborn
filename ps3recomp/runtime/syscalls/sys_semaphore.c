@@ -177,33 +177,14 @@ static SEM_ALIGN64 sem_fast_slot s_sem_fast[SYS_SEMAPHORE_MAX];
 sys_semaphore_info g_sys_semaphores[SYS_SEMAPHORE_MAX];
 
 #ifdef _WIN32
-static CRITICAL_SECTION s_sem_table_lock;
-static int              s_sem_table_lock_init = 0;
+static SRWLOCK s_sem_table_lock = SRWLOCK_INIT;
+static void sem_table_lock(void)   { AcquireSRWLockExclusive(&s_sem_table_lock); }
+static void sem_table_unlock(void) { ReleaseSRWLockExclusive(&s_sem_table_lock); }
 #else
 static pthread_mutex_t  s_sem_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static void sem_table_lock(void)   { pthread_mutex_lock(&s_sem_table_lock); }
+static void sem_table_unlock(void) { pthread_mutex_unlock(&s_sem_table_lock); }
 #endif
-
-static void sem_table_lock(void)
-{
-#ifdef _WIN32
-    if (!s_sem_table_lock_init) {
-        InitializeCriticalSection(&s_sem_table_lock);
-        s_sem_table_lock_init = 1;
-    }
-    EnterCriticalSection(&s_sem_table_lock);
-#else
-    pthread_mutex_lock(&s_sem_table_lock);
-#endif
-}
-
-static void sem_table_unlock(void)
-{
-#ifdef _WIN32
-    LeaveCriticalSection(&s_sem_table_lock);
-#else
-    pthread_mutex_unlock(&s_sem_table_lock);
-#endif
-}
 
 static inline void write_be32(uint32_t addr, uint32_t val)
 {
@@ -698,8 +679,15 @@ static SEM_NOINLINE int64_t sem_wait_block(uint32_t sem_id, uint64_t timeout_us,
         s->waiters++;
         LeaveCriticalSection(&s->value_lock);
 
-        DWORD ms = (timeout_us == 0) ? INFINITE : 1;
-        WaitForSingleObject(s->sem_handle, ms);
+        if (timeout_us != 0 && timeout_us < 1000) {
+            /* Sub-ms timed waits: zero-timeout drain of any wake token, then
+             * yield, matching the mutex/event sub-ms deadline polling path. */
+            if (WaitForSingleObject(s->sem_handle, 0) != WAIT_OBJECT_0)
+                SwitchToThread();
+        } else {
+            DWORD ms = (timeout_us == 0) ? INFINITE : 1;
+            WaitForSingleObject(s->sem_handle, ms);
+        }
 
         EnterCriticalSection(&s->value_lock);
         if (s->waiters > 0) s->waiters--;
@@ -805,9 +793,13 @@ static SEM_COLD_NOINLINE int64_t sem_wait_slowpath(ppu_context* ctx, int32_t fla
 
 int64_t sys_semaphore_wait(ppu_context* ctx)
 {
-    const int32_t flags = SEM_LOAD_ACQ32(&s_sem_flags);
-    if (SEM_UNLIKELY((flags & (SEM_FLAG_INIT | SEM_DIAG_WAIT_MASK)) != SEM_FLAG_INIT))
-        return sem_wait_slowpath(ctx, flags);
+    /* flags is a single immutable post-once word on the steady-state path;
+     * acquire is only needed when taking the cold/diagnostic slowpath. */
+    const int32_t flags = SEM_LOAD_RLX32(&s_sem_flags);
+    if (SEM_UNLIKELY((flags & (SEM_FLAG_INIT | SEM_DIAG_WAIT_MASK)) != SEM_FLAG_INIT)) {
+        const int32_t sflags = (flags & SEM_FLAG_INIT) ? SEM_LOAD_ACQ32(&s_sem_flags) : flags;
+        return sem_wait_slowpath(ctx, sflags);
+    }
 
     uint32_t sem_id = LV2_ARG_U32(ctx, 0);
     if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX))
@@ -941,9 +933,11 @@ static SEM_COLD_NOINLINE int64_t sem_post_slowpath(ppu_context* ctx, int32_t fla
 
 int64_t sys_semaphore_post(ppu_context* ctx)
 {
-    const int32_t flags = SEM_LOAD_ACQ32(&s_sem_flags);
-    if (SEM_UNLIKELY((flags & (SEM_FLAG_INIT | SEM_DIAG_POST_MASK)) != SEM_FLAG_INIT))
-        return sem_post_slowpath(ctx, flags);
+    const int32_t flags = SEM_LOAD_RLX32(&s_sem_flags);
+    if (SEM_UNLIKELY((flags & (SEM_FLAG_INIT | SEM_DIAG_POST_MASK)) != SEM_FLAG_INIT)) {
+        const int32_t sflags = (flags & SEM_FLAG_INIT) ? SEM_LOAD_ACQ32(&s_sem_flags) : flags;
+        return sem_post_slowpath(ctx, sflags);
+    }
 
     uint32_t sem_id = LV2_ARG_U32(ctx, 0);
     int32_t  count  = LV2_ARG_S32(ctx, 1);
@@ -1007,13 +1001,6 @@ void sys_semaphore_init(lv2_syscall_table* tbl)
     memset(g_sys_semaphores, 0, sizeof(g_sys_semaphores));
     memset(s_sem_fast,       0, sizeof(s_sem_fast));
     s_sem_alloc_hint = 0;
-
-#ifdef _WIN32
-    if (!s_sem_table_lock_init) {
-        InitializeCriticalSection(&s_sem_table_lock);
-        s_sem_table_lock_init = 1;
-    }
-#endif
 
     lv2_syscall_register(tbl, SYS_SEMAPHORE_CREATE,    sys_semaphore_create);
     lv2_syscall_register(tbl, SYS_SEMAPHORE_DESTROY,   sys_semaphore_destroy);

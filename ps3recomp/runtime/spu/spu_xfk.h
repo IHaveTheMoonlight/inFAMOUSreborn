@@ -51,15 +51,23 @@ SPU__XFK_INLINE __m128 spu__xfk_clamp_m(unsigned m, int i, __m128 v)
 }
 SPU__XFK_INLINE u128 spu__xfk_scalar_fma(u128 a, u128 b, u128 c, unsigned m, int neg_b, int neg_c)
 {
+    /* Store each clamped vector to its lane array once; the previous u128
+     * round-trip made the compiler shuf/spill lanes individually around the
+     * four fmaf calls. */
     const __m128 va = spu__xfk_clamp_m(m, 0, spu__xfk_ld(a));
     const __m128 vb = spu__xfk_clamp_m(m, 1, spu__xfk_ld(b));
     const __m128 vc = spu__xfk_clamp_m(m, 2, spu__xfk_ld(c));
-    u128 ra = spu__xfk_st(va), rb = spu__xfk_st(vb), rc = spu__xfk_st(vc), r;
+    float fa[4], fb[4], fc[4], fr[4];
+    _mm_storeu_ps(fa, va);
+    _mm_storeu_ps(fb, vb);
+    _mm_storeu_ps(fc, vc);
     for (int i = 0; i < 4; i++) {
-        const float fb = neg_b ? -rb._f32[i] : rb._f32[i];
-        const float fc = neg_c ? -rc._f32[i] : rc._f32[i];
-        r._f32[i] = fmaf(ra._f32[i], fb, fc);
+        const float y = neg_b ? -fb[i] : fb[i];
+        const float z = neg_c ? -fc[i] : fc[i];
+        fr[i] = fmaf(fa[i], y, z);
     }
+    u128 r;
+    memcpy(&r, fr, sizeof r);
     return r;
 }
 #define spu_fma_k(a, b, c, m)  spu__xfk_scalar_fma((a), (b), (c), (m), 0, 0)

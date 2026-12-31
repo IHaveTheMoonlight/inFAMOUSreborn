@@ -25,7 +25,17 @@
 #define SPU_FASTJMP_H
 #include <stdint.h>
 
-typedef struct spu_fjbuf { uint64_t q[32]; } spu_fjbuf;   /* 256 bytes (= MSVC x64 jmp_buf size) */
+/* 16-byte alignment keeps every xmm slot from straddling a cache line and
+ * makes the buffer layout explicit for the vector save/restore asm. */
+#if defined(_MSC_VER)
+#  define SPU_FJ_ALIGN16 __declspec(align(16))
+#elif defined(__GNUC__) || defined(__clang__)
+#  define SPU_FJ_ALIGN16 __attribute__((aligned(16)))
+#else
+#  define SPU_FJ_ALIGN16
+#endif
+typedef struct SPU_FJ_ALIGN16 spu_fjbuf { uint64_t q[32]; } spu_fjbuf;   /* 256 bytes (= MSVC x64 jmp_buf size) */
+#undef SPU_FJ_ALIGN16
 
 #if defined(__clang__) && defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 #  define SPU_HAVE_FASTJMP 1

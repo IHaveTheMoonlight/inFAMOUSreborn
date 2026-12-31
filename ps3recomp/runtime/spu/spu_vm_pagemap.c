@@ -11,10 +11,12 @@
  * a self-healing cache (miss -> one VirtualQuery -> remember), so a port that
  * never seeds it is correct, just slower on first touch per page. */
 
-/* Cache-line aligned (128 bytes covers both x86 64-byte and Apple/ARM64
- * 128-byte lines): the bitmap is a hot read-mostly table shared by all SPU
- * workers (mfc_ea_range_committed / atomic fast paths); aligning it keeps the
- * 8 KB table from sharing its first/last cache line with unrelated globals. */
+/* Page aligned (also covers x86 64-byte and Apple/ARM64 128-byte cache lines):
+ * the bitmap is a hot read-mostly table shared by all SPU workers
+ * (mfc_ea_range_committed / atomic fast paths). Aligning it keeps the 8 KB
+ * table from sharing its first/last cache line with unrelated globals, and
+ * page alignment makes it span exactly two host pages/TLB entries instead of
+ * possibly three (plus a partial page at each edge). */
 /* Hidden visibility marks the table non-preemptible so the linker can relax
  * PIC/GOT accesses to it in every same-image TU to direct RIP-relative loads
  * (the same trick as the internal SPU fastjmp symbols). */
@@ -23,5 +25,5 @@
 #else
 #  define SPU_PAGEMAP_HIDDEN
 #endif
-_Alignas(128) SPU_PAGEMAP_HIDDEN unsigned char g_vm_page_bitmap[65536 / 8];
+_Alignas(4096) SPU_PAGEMAP_HIDDEN unsigned char g_vm_page_bitmap[65536 / 8];
 #undef SPU_PAGEMAP_HIDDEN

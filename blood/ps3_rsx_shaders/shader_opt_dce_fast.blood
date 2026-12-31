@@ -115,7 +115,7 @@ priv fn shader_opt_dce_reg_valid(reg: u8) -> bool {
 // insn_count, insn_count exceeds i32 range, or any register operand is
 // neither 0xFF nor < 64.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_shader_liveness_dce(

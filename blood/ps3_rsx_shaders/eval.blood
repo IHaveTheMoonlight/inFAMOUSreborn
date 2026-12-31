@@ -74,6 +74,7 @@ pub fn SoftTexture.fetch_texel(tex: SoftTexture, ix: i32, iy: i32) -> Vec4 {
     if idx < tex.pixels.len() { tex.pixels[idx] } else { Vec4.zero() }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn SoftTexture.sample_2d(tex: SoftTexture, u_in: f32, v_in: f32) -> Vec4 {
     if tex.width == 0u32 || tex.height == 0u32 || tex.pixels.len() == 0u64 {
@@ -107,6 +108,7 @@ pub fn SoftTexture.sample_2d(tex: SoftTexture, u_in: f32, v_in: f32) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.fma(std.simd.f32x4.sub(bot, top), sty, top))
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn SoftTexture.sample_cube(tex: SoftTexture, dx: f32, dy: f32, dz: f32) -> Vec4 {
     let ax = std.f32.abs(dx)
@@ -280,17 +282,16 @@ priv fn vp_apply_write(dst: Vec4, val: Vec4, mx: bool, my: bool, mz: bool, mw: b
     if cc_active && ins.cond == VP_COND_FL {
         return dst
     }
+    if !cc_active {
+        let write_mask = std.simd.boolx4.from_array([mx, my, mz, mw])
+        return Vec4.from_simd(std.simd.f32x4.select(write_mask, val.to_simd(), dst.to_simd()))
+    }
     let out = dst
     let ccreg = cc[(ins.cond_sel & 1u32).to_u64()]
     for lane in 0u32..4u32 {
         if !mask_bit(mx, my, mz, mw, lane) { continue }
-        let allow = if !cc_active {
-            true
-        } else {
-            let cc_lane = vp_instr_cc_swz(ins, lane)
-            vp_eval_cond(ccreg.lane(cc_lane), ins.cond)
-        }
-        if allow {
+        let cc_lane = vp_instr_cc_swz(ins, lane)
+        if vp_eval_cond(ccreg.lane(cc_lane), ins.cond) {
             out = out.with_lane(lane, val.lane(lane))
         }
     }

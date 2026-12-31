@@ -518,6 +518,21 @@ pub fn fnv1a_32_feed_be_u32(h: u32, v: u32) -> u32 {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn fnv1a_32_feed_le_u64(h: u32, q: u64) -> u32 {
+    let acc = h
+    acc = (acc ^ (q & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 8u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 16u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 24u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 32u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 40u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    acc = (acc ^ ((q >> 48u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
+    (acc ^ (q >> 56u64).to_u32()) * FNV1A_32_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn fnv1a_32_feed_be_u64(h: u32, q: u64) -> u32 {
     let acc = h
     acc = (acc ^ ((q >> 56u64) & 0xFFu64).to_u32()) * FNV1A_32_PRIME
@@ -536,6 +551,20 @@ pub fn fnv1a_32_feed(h: u32, data: [u8]) -> u32 {
     let acc = h
     let n = data.len()
     let i: u64 = 0u64
+    // Feed 64 bytes per iteration via eight little-endian qword loads before
+    // the 32-byte, 16-byte, 4-byte and scalar tails, halving loop overhead on
+    // long shader source buffers while preserving every sequential FNV step.
+    while i + 64u64 <= n {
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 16u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 24u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 32u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 40u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 48u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 56u64))
+        i += 64u64
+    }
     while i + 32u64 <= n {
         acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i))
         acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 4u64))

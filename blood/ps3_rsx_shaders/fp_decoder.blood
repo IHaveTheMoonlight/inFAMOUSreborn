@@ -639,7 +639,7 @@ pub fn fp_extract_consts(ucode: [u8]) -> Vec<Vec4> {
 }
 
 // Canonical structural hash: hashes instruction bytes only, skipping inline CONST slots.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn fp_structural_hash(ucode: [u8], seed: u64) -> u64 {
@@ -704,7 +704,7 @@ pub fn fp_literal_source_hash(ucode: [u8], seed: u64) -> u64 {
     h
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn fp_code_hash(ucode: [u8]) -> u32 {
@@ -1027,19 +1027,15 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
         (ctrl & FP_CTRL_32BIT_EXPORTS) == 0u32
     }
 
-    let target_count: u32 = 1u32
-    let t: u32 = 3u32
-    while t >= 1u32 {
-        let written = if half_exports {
-            (wrote_h_mask & (1u32 << t)) != 0u32
-        } else {
-            (wrote_r_mask & (1u32 << t)) != 0u32
-        }
-        if written {
-            target_count = t + 1u32
-            break
-        }
-        t -= 1u32
+    let wrote_targets = if half_exports { wrote_h_mask } else { wrote_r_mask }
+    let target_count: u32 = if (wrote_targets & 8u32) != 0u32 {
+        4u32
+    } else if (wrote_targets & 4u32) != 0u32 {
+        3u32
+    } else if (wrote_targets & 2u32) != 0u32 {
+        2u32
+    } else {
+        1u32
     }
 
     let depth_ctrl = (ctrl != FP_CTRL_AUTO) && ((ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)

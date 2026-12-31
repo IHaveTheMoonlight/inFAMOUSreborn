@@ -369,7 +369,7 @@ priv fn hlsl_fp_op_supported(op: u32) -> bool {
 // Vertex Program -> HLSL SM 5.1/6.0 (Zero-IR, Zero-Scratch, Single Alloc)
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn hlsl_vp_emit_src(
     mut b: std.bytes.Bytes,
@@ -2406,7 +2406,7 @@ priv fn hlsl_fp_prescan(ucode: [u8], ctrl: u32) -> Result<HlslFpMeta, str> {
     })
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn hlsl_fp_emit_src(
     mut b: std.bytes.Bytes,

@@ -284,7 +284,7 @@ pub fn vp_decode_src(raw: u32, is_abs: bool) -> VpSrc {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vp_decode_instr(d0: u32, d1: u32, d2: u32, d3: u32, slot: u32, branch_base: u32) -> VpInstr {
@@ -623,7 +623,7 @@ pub fn vp_scan_meta_fast(ucode: [u8]) -> VpScanMeta {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vp_analyze_inputs(ucode: [u8]) -> Result<VpInputAnalysis, str> {

@@ -140,19 +140,18 @@ pub fn native_rsx_gcm_align_tiled_pitch(raw_pitch: u32) -> i32 {
         return -1i32
     }
 
-    let lo: u64 = 0u64
-    let hi: u64 = 32u64
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1u64)
-        let pitch = GCM_TZC_TILED_PITCHES[mid]
-        if pitch < raw_pitch {
-            lo = mid + 1u64
-        } else {
-            hi = mid
+    // All 32 valid tiled pitches live in one sorted table: compare eight
+    // entries per u32x8 vector and pick the first lane >= raw_pitch.
+    let raw8 = std.simd.u32x8.splat(raw_pitch)
+    let chunk: u64 = 0u64
+    while chunk < 32u64 {
+        let pitches = std.simd.u32x8.load_slice(GCM_TZC_TILED_PITCHES, chunk)
+        let ge = std.simd.boolx8.bitmask(pitches >= raw8) & 0xFFu32
+        if ge != 0u32 {
+            let idx = chunk + std.u32.trailing_zeros(ge).to_u64()
+            return GCM_TZC_TILED_PITCHES[idx].to_i32()
         }
-    }
-    if lo < 32u64 {
-        return GCM_TZC_TILED_PITCHES[lo].to_i32()
+        chunk += 8u64
     }
     -1i32
 }

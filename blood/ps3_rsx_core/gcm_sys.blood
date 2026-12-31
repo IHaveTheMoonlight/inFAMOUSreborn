@@ -407,18 +407,16 @@ priv const GCM_TILED_PITCHES: [u32; 32] = [
 @budget(max_heap_allocs: 0)
 priv fn lookup_tiled_pitch(size: u32) -> u32 {
     if size == 0u32 { return 0u32 }
-    let lo: u64 = 0u64
-    let hi: u64 = 32u64
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1u64)
-        if GCM_TILED_PITCHES[mid] < size {
-            lo = mid + 1u64
-        } else {
-            hi = mid
+    let size8 = std.simd.u32x8.splat(size)
+    let chunk: u64 = 0u64
+    while chunk < 32u64 {
+        let pitches = std.simd.u32x8.load_slice(GCM_TILED_PITCHES, chunk)
+        let ge = std.simd.boolx8.bitmask(pitches >= size8) & 0xFFu32
+        if ge != 0u32 {
+            let idx = chunk + std.u32.trailing_zeros(ge).to_u64()
+            return GCM_TILED_PITCHES[idx]
         }
-    }
-    if lo < 32u64 {
-        return GCM_TILED_PITCHES[lo]
+        chunk += 8u64
     }
     0u32
 }

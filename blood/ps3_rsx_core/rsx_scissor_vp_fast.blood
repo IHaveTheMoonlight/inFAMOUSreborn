@@ -307,6 +307,113 @@ pub fn native_rsx_viewport_transform_batch(
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn rsvp_finish_outcodes(
+    lt_all: u32,
+    gt_all: u32,
+    nan_all: u32,
+    w0: f32,
+    w1: f32,
+) -> (u8, u8) {
+    let lt0 = lt_all & 0xFu32
+    let gt0 = gt_all & 0xFu32
+    let code0: u32 = (lt0 & 1u32)
+        | ((gt0 & 1u32) << 1u32)
+        | ((lt0 & 2u32) << 1u32)
+        | ((gt0 & 2u32) << 2u32)
+        | ((lt0 & 4u32) << 2u32)
+        | ((gt0 & 4u32) << 3u32)
+    let final0: u8 = if (nan_all & 0xFu32) != 0u32 || w0 <= 0.0f32 {
+        (code0 | 0x40u32).to_u8()
+    } else {
+        code0.to_u8()
+    }
+
+    let lt1 = (lt_all >> 4u32) & 0xFu32
+    let gt1 = (gt_all >> 4u32) & 0xFu32
+    let code1: u32 = (lt1 & 1u32)
+        | ((gt1 & 1u32) << 1u32)
+        | ((lt1 & 2u32) << 1u32)
+        | ((gt1 & 2u32) << 2u32)
+        | ((lt1 & 4u32) << 2u32)
+        | ((gt1 & 4u32) << 3u32)
+    let final1: u8 = if ((nan_all >> 4u32) & 0xFu32) != 0u32 || w1 <= 0.0f32 {
+        (code1 | 0x40u32).to_u8()
+    } else {
+        code1.to_u8()
+    }
+    (final0, final1)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsvp_outcode_pair_gl(p: simd<f32, 8>, zero8: simd<f32, 8>) -> (u8, u8) {
+    let w0 = p.lane(3u64)
+    let w1 = p.lane(7u64)
+    let wv = std.simd.f32x8.from_array([
+        w0, w0, w0, w0, w1, w1, w1, w1,
+    ])
+    let neg_wv = std.simd.f32x8.sub(zero8, wv)
+    let lt_all = std.simd.boolx8.bitmask(p < neg_wv)
+    let gt_all = std.simd.boolx8.bitmask(p > wv)
+    let nan_all = std.simd.boolx8.bitmask(p != p)
+    rsvp_finish_outcodes(lt_all, gt_all, nan_all, w0, w1)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsvp_outcode_pair_z01(p: simd<f32, 8>, zero8: simd<f32, 8>) -> (u8, u8) {
+    let z_mask8 = std.simd.boolx8.from_array([
+        false, false, true, false, false, false, true, false,
+    ])
+    let w0 = p.lane(3u64)
+    let w1 = p.lane(7u64)
+    let wv = std.simd.f32x8.from_array([
+        w0, w0, w0, w0, w1, w1, w1, w1,
+    ])
+    let neg_wv = std.simd.f32x8.select(z_mask8, zero8, std.simd.f32x8.sub(zero8, wv))
+    let lt_all = std.simd.boolx8.bitmask(p < neg_wv)
+    let gt_all = std.simd.boolx8.bitmask(p > wv)
+    let nan_all = std.simd.boolx8.bitmask(p != p)
+    rsvp_finish_outcodes(lt_all, gt_all, nan_all, w0, w1)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsvp_outcode_single(
+    p: simd<f32, 4>,
+    z_mask4: simd<bool, 4>,
+    zero4: simd<f32, 4>,
+    zero_to_one_z: bool,
+) -> u8 {
+    let w = p.lane(3u64)
+    let wv = std.simd.f32x4.splat(w)
+    let neg_wv = if zero_to_one_z {
+        std.simd.f32x4.select(z_mask4, zero4, std.simd.f32x4.splat(0.0f32 - w))
+    } else {
+        std.simd.f32x4.splat(0.0f32 - w)
+    }
+    let lt = std.simd.boolx4.bitmask(p < neg_wv)
+    let gt = std.simd.boolx4.bitmask(p > wv)
+    let nan = std.simd.boolx4.bitmask(p != p)
+    let code: u32 = (lt & 1u32)
+        | ((gt & 1u32) << 1u32)
+        | ((lt & 2u32) << 1u32)
+        | ((gt & 2u32) << 2u32)
+        | ((lt & 4u32) << 2u32)
+        | ((gt & 4u32) << 3u32)
+    if (nan & 0xFu32) != 0u32 || w <= 0.0f32 {
+        (code | 0x40u32).to_u8()
+    } else {
+        code.to_u8()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_rsx_clip_outcode_batch(
     clip_xyzw: [f32],
     mut out_codes: [u8],
@@ -325,165 +432,71 @@ pub fn native_rsx_clip_outcode_batch(
     let inside: i32 = 0i32
     let i: u64 = 0u64
     let zero8 = std.simd.f32x8.splat(0.0f32)
-    if zero_to_one_z != 0u32 {
-        // Two vertices per f32x8 vector: lanes 0..3 are vertex i and lanes
-        // 4..7 are vertex i+1. The z lanes compare against 0.0 while the
-        // x/y lanes compare against -w, so one pair of vector compares
-        // classifies both vertices against all four clip planes.
-        let z_mask8 = std.simd.boolx8.from_array([
-            false, false, true, false, false, false, true, false,
-        ])
-        let z_mask4 = std.simd.boolx4.from_array([false, false, true, false])
-        let zero4 = std.simd.f32x4.splat(0.0f32)
-        while i + 2u64 <= n {
+    let z_mask4 = std.simd.boolx4.from_array([false, false, true, false])
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let is_z01 = zero_to_one_z != 0u32
+
+    // Four vertices (16 floats) per iteration: two f32x8 loads classify four
+    // vertices at once and four outcodes are packed into one u32 store.
+    if is_z01 {
+        while i + 4u64 <= n {
             let base = i * 4u64
-            let p = std.simd.f32x8.load_slice(clip_xyzw, base)
-            let w0 = p.lane(3u64)
-            let w1 = p.lane(7u64)
-            let wv = std.simd.f32x8.from_array([
-                w0, w0, w0, w0, w1, w1, w1, w1,
-            ])
-            let neg_wv = std.simd.f32x8.select(z_mask8, zero8, std.simd.f32x8.sub(zero8, wv))
-            let lt_all = std.simd.boolx8.bitmask(p < neg_wv)
-            let gt_all = std.simd.boolx8.bitmask(p > wv)
-            let nan_all = std.simd.boolx8.bitmask(p != p)
-
-            let lt0 = lt_all & 0xFu32
-            let gt0 = gt_all & 0xFu32
-            let code0: u32 = (lt0 & 1u32)
-                | ((gt0 & 1u32) << 1u32)
-                | ((lt0 & 2u32) << 1u32)
-                | ((gt0 & 2u32) << 2u32)
-                | ((lt0 & 4u32) << 2u32)
-                | ((gt0 & 4u32) << 3u32)
-            let final0: u8 = if (nan_all & 0xFu32) != 0u32 || w0 <= 0.0f32 {
-                (code0 | 0x40u32).to_u8()
-            } else {
-                code0.to_u8()
-            }
-
-            let lt1 = (lt_all >> 4u32) & 0xFu32
-            let gt1 = (gt_all >> 4u32) & 0xFu32
-            let code1: u32 = (lt1 & 1u32)
-                | ((gt1 & 1u32) << 1u32)
-                | ((lt1 & 2u32) << 1u32)
-                | ((gt1 & 2u32) << 2u32)
-                | ((lt1 & 4u32) << 2u32)
-                | ((gt1 & 4u32) << 3u32)
-            let final1: u8 = if ((nan_all >> 4u32) & 0xFu32) != 0u32 || w1 <= 0.0f32 {
-                (code1 | 0x40u32).to_u8()
-            } else {
-                code1.to_u8()
-            }
-
-            out_codes[i] = final0
-            out_codes[i + 1u64] = final1
-            if final0 == 0u8 { inside += 1i32 }
-            if final1 == 0u8 { inside += 1i32 }
-            i += 2u64
+            let p0 = std.simd.f32x8.load_slice(clip_xyzw, base)
+            let p1 = std.simd.f32x8.load_slice(clip_xyzw, base + 8u64)
+            let (c0, c1) = rsvp_outcode_pair_z01(p0, zero8)
+            let (c2, c3) = rsvp_outcode_pair_z01(p1, zero8)
+            let packed = c0.to_u32()
+                | (c1.to_u32() << 8u32)
+                | (c2.to_u32() << 16u32)
+                | (c3.to_u32() << 24u32)
+            std.bytes.store_u32_le_slice(mut out_codes, i, packed)
+            if c0 == 0u8 { inside += 1i32 }
+            if c1 == 0u8 { inside += 1i32 }
+            if c2 == 0u8 { inside += 1i32 }
+            if c3 == 0u8 { inside += 1i32 }
+            i += 4u64
         }
-        while i < n {
+    } else {
+        while i + 4u64 <= n {
             let base = i * 4u64
-            let p = std.simd.f32x4.load_slice(clip_xyzw, base)
-            let w = p.lane(3u64)
-            let wv = std.simd.f32x4.splat(w)
-            let neg_wv = std.simd.f32x4.select(z_mask4, zero4, std.simd.f32x4.splat(0.0f32 - w))
-            let lt = std.simd.boolx4.bitmask(p < neg_wv)
-            let gt = std.simd.boolx4.bitmask(p > wv)
-            let nan = std.simd.boolx4.bitmask(p != p)
-
-            let code: u32 = (lt & 1u32)
-                | ((gt & 1u32) << 1u32)
-                | ((lt & 2u32) << 1u32)
-                | ((gt & 2u32) << 2u32)
-                | ((lt & 4u32) << 2u32)
-                | ((gt & 4u32) << 3u32)
-            let final_code: u8 = if (nan & 0xFu32) != 0u32 || w <= 0.0f32 {
-                (code | 0x40u32).to_u8()
-            } else {
-                code.to_u8()
-            }
-
-            out_codes[i] = final_code
-            if final_code == 0u8 {
-                inside = inside + 1i32
-            }
-            i = i + 1u64
+            let p0 = std.simd.f32x8.load_slice(clip_xyzw, base)
+            let p1 = std.simd.f32x8.load_slice(clip_xyzw, base + 8u64)
+            let (c0, c1) = rsvp_outcode_pair_gl(p0, zero8)
+            let (c2, c3) = rsvp_outcode_pair_gl(p1, zero8)
+            let packed = c0.to_u32()
+                | (c1.to_u32() << 8u32)
+                | (c2.to_u32() << 16u32)
+                | (c3.to_u32() << 24u32)
+            std.bytes.store_u32_le_slice(mut out_codes, i, packed)
+            if c0 == 0u8 { inside += 1i32 }
+            if c1 == 0u8 { inside += 1i32 }
+            if c2 == 0u8 { inside += 1i32 }
+            if c3 == 0u8 { inside += 1i32 }
+            i += 4u64
         }
-        return inside
     }
 
+    // Two-vertex tail (f32x8 pair).
     while i + 2u64 <= n {
         let base = i * 4u64
         let p = std.simd.f32x8.load_slice(clip_xyzw, base)
-        let w0 = p.lane(3u64)
-        let w1 = p.lane(7u64)
-        let wv = std.simd.f32x8.from_array([
-            w0, w0, w0, w0, w1, w1, w1, w1,
-        ])
-        let neg_wv = std.simd.f32x8.sub(zero8, wv)
-        let lt_all = std.simd.boolx8.bitmask(p < neg_wv)
-        let gt_all = std.simd.boolx8.bitmask(p > wv)
-        let nan_all = std.simd.boolx8.bitmask(p != p)
-
-        let lt0 = lt_all & 0xFu32
-        let gt0 = gt_all & 0xFu32
-        let code0: u32 = (lt0 & 1u32)
-            | ((gt0 & 1u32) << 1u32)
-            | ((lt0 & 2u32) << 1u32)
-            | ((gt0 & 2u32) << 2u32)
-            | ((lt0 & 4u32) << 2u32)
-            | ((gt0 & 4u32) << 3u32)
-        let final0: u8 = if (nan_all & 0xFu32) != 0u32 || w0 <= 0.0f32 {
-            (code0 | 0x40u32).to_u8()
+        let (c0, c1) = if is_z01 {
+            rsvp_outcode_pair_z01(p, zero8)
         } else {
-            code0.to_u8()
+            rsvp_outcode_pair_gl(p, zero8)
         }
-
-        let lt1 = (lt_all >> 4u32) & 0xFu32
-        let gt1 = (gt_all >> 4u32) & 0xFu32
-        let code1: u32 = (lt1 & 1u32)
-            | ((gt1 & 1u32) << 1u32)
-            | ((lt1 & 2u32) << 1u32)
-            | ((gt1 & 2u32) << 2u32)
-            | ((lt1 & 4u32) << 2u32)
-            | ((gt1 & 4u32) << 3u32)
-        let final1: u8 = if ((nan_all >> 4u32) & 0xFu32) != 0u32 || w1 <= 0.0f32 {
-            (code1 | 0x40u32).to_u8()
-        } else {
-            code1.to_u8()
-        }
-
-        out_codes[i] = final0
-        out_codes[i + 1u64] = final1
-        if final0 == 0u8 { inside += 1i32 }
-        if final1 == 0u8 { inside += 1i32 }
+        out_codes[i] = c0
+        out_codes[i + 1u64] = c1
+        if c0 == 0u8 { inside += 1i32 }
+        if c1 == 0u8 { inside += 1i32 }
         i += 2u64
     }
     while i < n {
         let base = i * 4u64
         let p = std.simd.f32x4.load_slice(clip_xyzw, base)
-        let w = p.lane(3u64)
-        let wv = std.simd.f32x4.splat(w)
-        let neg_wv = std.simd.f32x4.splat(0.0f32 - w)
-        let lt = std.simd.boolx4.bitmask(p < neg_wv)
-        let gt = std.simd.boolx4.bitmask(p > wv)
-        let nan = std.simd.boolx4.bitmask(p != p)
-
-        let code: u32 = (lt & 1u32)
-            | ((gt & 1u32) << 1u32)
-            | ((lt & 2u32) << 1u32)
-            | ((gt & 2u32) << 2u32)
-            | ((lt & 4u32) << 2u32)
-            | ((gt & 4u32) << 3u32)
-        let final_code: u8 = if (nan & 0xFu32) != 0u32 || w <= 0.0f32 {
-            (code | 0x40u32).to_u8()
-        } else {
-            code.to_u8()
-        }
-
-        out_codes[i] = final_code
-        if final_code == 0u8 {
+        let code = rsvp_outcode_single(p, z_mask4, zero4, is_z01)
+        out_codes[i] = code
+        if code == 0u8 {
             inside = inside + 1i32
         }
         i = i + 1u64

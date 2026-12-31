@@ -15,19 +15,40 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(__SSE2__) || \
+#if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || \
+     defined(_M_IX86)) && defined(__AVX2__)
+#define FP_HAVE_AVX2 1
+#define FP_HAVE_SSE2 1
+#include <immintrin.h>
+#elif defined(__SSE2__) || \
     (defined(_MSC_VER) && (defined(_M_X64) || \
         (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
 #define FP_HAVE_SSE2 1
 #include <emmintrin.h>
 #endif
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)
+#define FP_HAVE_NEON 1
+#include <arm_neon.h>
+#endif
+
 #if defined(_MSC_VER)
 #define FP_COLD_NOINLINE __declspec(noinline)
+#define FP_FORCEINLINE static __forceinline
 #elif defined(__GNUC__) || defined(__clang__)
 #define FP_COLD_NOINLINE __attribute__((noinline, cold))
+#define FP_FORCEINLINE static inline __attribute__((always_inline))
 #else
 #define FP_COLD_NOINLINE
+#define FP_FORCEINLINE static inline
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FP_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define FP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define FP_LIKELY(x)   (x)
+#define FP_UNLIKELY(x) (x)
 #endif
 
 /* ---- DWORD 0 (OPDEST) --------------------------------------------------- */
@@ -141,7 +162,7 @@ static inline u32 fp_opcode_name_len(u32 op)
 /* Fast internal word reader: the public rsx_fp_read_word is a separate
  * translation-unit entry point, while every scanning loop in this file wants
  * the big-endian load + 16-bit half-word swap inlined. */
-static inline u32 fp_read_word_fast(const u8* p)
+FP_FORCEINLINE u32 fp_read_word_fast(const u8* p)
 {
     u32 be;
     memcpy(&be, p, 4);
@@ -165,17 +186,34 @@ u32 rsx_fp_read_word(const u8* p)
  * The word transform is just a byte swap inside each 16-bit lane, so on SSE2
  * hosts one vector load plus two shifts handles all four words. */
 typedef struct { u32 w0, w1, w2, w3; } fp_words16;
+typedef struct { fp_words16 lo, hi; } fp_words32;
 
-static inline fp_words16 fp_read_words16_fast(const u8* p)
+#if defined(FP_HAVE_SSE2)
+FP_FORCEINLINE fp_words16 fp_words16_from_sse128(__m128i v)
+{
+    fp_words16 r;
+    r.w0 = (u32)_mm_cvtsi128_si32(v);
+    r.w1 = (u32)_mm_cvtsi128_si32(_mm_srli_si128(v, 4));
+    r.w2 = (u32)_mm_cvtsi128_si32(_mm_srli_si128(v, 8));
+    r.w3 = (u32)_mm_cvtsi128_si32(_mm_srli_si128(v, 12));
+    return r;
+}
+#endif
+
+FP_FORCEINLINE fp_words16 fp_read_words16_fast(const u8* p)
 {
     fp_words16 r;
 #if defined(FP_HAVE_SSE2)
     __m128i v = _mm_loadu_si128((const __m128i*)p);
     v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
-    r.w0 = (u32)_mm_cvtsi128_si32(v);
-    r.w1 = (u32)_mm_cvtsi128_si32(_mm_srli_si128(v, 4));
-    r.w2 = (u32)_mm_cvtsi128_si32(_mm_srli_si128(v, 8));
-    r.w3 = (u32)_mm_cvtsi128_si32(_mm_srli_si128(v, 12));
+    r = fp_words16_from_sse128(v);
+#elif defined(FP_HAVE_NEON)
+    const uint8x16_t b = vld1q_u8(p);
+    const uint32x4_t v = vreinterpretq_u32_u8(vrev16q_u8(b));
+    r.w0 = (u32)vgetq_lane_u32(v, 0);
+    r.w1 = (u32)vgetq_lane_u32(v, 1);
+    r.w2 = (u32)vgetq_lane_u32(v, 2);
+    r.w3 = (u32)vgetq_lane_u32(v, 3);
 #else
     r.w0 = fp_read_word_fast(p + 0);
     r.w1 = fp_read_word_fast(p + 4);
@@ -185,17 +223,51 @@ static inline fp_words16 fp_read_words16_fast(const u8* p)
     return r;
 }
 
-static inline int fp_word_is_const(u32 w)
+/* Two consecutive 16-byte chunks decoded in one pass for the scanner loops
+ * that always have at least 32 bytes in flight. AVX2 gets one 256-bit load,
+ * SSE2/NEON two 128-bit loads, scalar hosts eight inlined word swaps. */
+FP_FORCEINLINE fp_words32 fp_read_words32_fast(const u8* p)
+{
+    fp_words32 r;
+#if defined(FP_HAVE_AVX2)
+    __m256i v = _mm256_loadu_si256((const __m256i*)p);
+    v = _mm256_or_si256(_mm256_slli_epi16(v, 8), _mm256_srli_epi16(v, 8));
+    r.lo = fp_words16_from_sse128(_mm256_castsi256_si128(v));
+    r.hi = fp_words16_from_sse128(_mm256_extracti128_si256(v, 1));
+#elif defined(FP_HAVE_SSE2)
+    r.lo = fp_read_words16_fast(p);
+    r.hi = fp_read_words16_fast(p + 16);
+#elif defined(FP_HAVE_NEON)
+    const uint8x16_t b0 = vld1q_u8(p);
+    const uint8x16_t b1 = vld1q_u8(p + 16);
+    const uint32x4_t v0 = vreinterpretq_u32_u8(vrev16q_u8(b0));
+    const uint32x4_t v1 = vreinterpretq_u32_u8(vrev16q_u8(b1));
+    r.lo.w0 = (u32)vgetq_lane_u32(v0, 0);
+    r.lo.w1 = (u32)vgetq_lane_u32(v0, 1);
+    r.lo.w2 = (u32)vgetq_lane_u32(v0, 2);
+    r.lo.w3 = (u32)vgetq_lane_u32(v0, 3);
+    r.hi.w0 = (u32)vgetq_lane_u32(v1, 0);
+    r.hi.w1 = (u32)vgetq_lane_u32(v1, 1);
+    r.hi.w2 = (u32)vgetq_lane_u32(v1, 2);
+    r.hi.w3 = (u32)vgetq_lane_u32(v1, 3);
+#else
+    r.lo = fp_read_words16_fast(p);
+    r.hi = fp_read_words16_fast(p + 16);
+#endif
+    return r;
+}
+
+FP_FORCEINLINE int fp_word_is_const(u32 w)
 {
     return (w & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST;
 }
 
-static inline int fp_instruction_has_constant(u32 w1, u32 w2, u32 w3)
+FP_FORCEINLINE int fp_instruction_has_constant(u32 w1, u32 w2, u32 w3)
 {
     return fp_word_is_const(w1) || fp_word_is_const(w2) || fp_word_is_const(w3);
 }
 
-static inline int fp_word_is_tex_op(u32 op)
+FP_FORCEINLINE int fp_word_is_tex_op(u32 op)
 {
     const u64 mask =
         (1ull << OP_TEX) | (1ull << OP_TXP) | (1ull << OP_TXD) |
@@ -207,7 +279,39 @@ u32 rsx_fp_texture_mask(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0xFFFFu;
     u32 mask = 0;
-    for (u32 off = 0; off + 16 <= max_bytes; ) {
+    u32 off = 0;
+    while (off + 32u <= max_bytes) {
+        const fp_words32 pair = fp_read_words32_fast(ucode + off);
+        const fp_words16 a = pair.lo, b = pair.hi;
+        off += 16u;
+        {
+            const u32 w0 = a.w0, w1 = a.w1, w2 = a.w2, w3 = a.w3;
+            const u32 op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT;
+            if (w2 & FP_BRANCH) return 0xFFFFu;
+            if (fp_word_is_tex_op(op))
+                mask |= 1u << ((w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT);
+            if (fp_instruction_has_constant(w1, w2, w3)) {
+                off += 16u;   /* the second half of the pair is the payload */
+                if (w0 & FP_END) return mask;
+                continue;
+            }
+            if (w0 & FP_END) return mask;
+        }
+        {
+            const u32 w0 = b.w0, w1 = b.w1, w2 = b.w2, w3 = b.w3;
+            const u32 op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT;
+            if (w2 & FP_BRANCH) return 0xFFFFu;
+            if (fp_word_is_tex_op(op))
+                mask |= 1u << ((w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT);
+            off += 16u;
+            if (fp_instruction_has_constant(w1, w2, w3)) {
+                if (off + 16u > max_bytes) return 0xFFFFu;
+                off += 16u;
+            }
+            if (w0 & FP_END) return mask;
+        }
+    }
+    while (off + 16u <= max_bytes) {
         const fp_words16 iw = fp_read_words16_fast(ucode + off);
         const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
         const u32 op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT;
@@ -216,10 +320,10 @@ u32 rsx_fp_texture_mask(const u8* ucode, u32 max_bytes)
         if (w2 & FP_BRANCH) return 0xFFFFu;
         if (fp_word_is_tex_op(op))
             mask |= 1u << ((w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT);
-        off += 16;
+        off += 16u;
         if (fp_instruction_has_constant(w1, w2, w3)) {
-            if (off + 16 > max_bytes) return 0xFFFFu;
-            off += 16;
+            if (off + 16u > max_bytes) return 0xFFFFu;
+            off += 16u;
         }
         if (w0 & FP_END) return mask;
     }
@@ -230,13 +334,29 @@ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;
     u32 off = 0;
-    while (off + 16 <= max_bytes) {
+    while (off + 32u <= max_bytes) {
+        const fp_words32 pair = fp_read_words32_fast(ucode + off);
+        const fp_words16 a = pair.lo, b = pair.hi;
+        off += 16u;
+        if (fp_instruction_has_constant(a.w1, a.w2, a.w3)) {
+            off += 16u;
+            if (a.w0 & FP_END) return off;
+            continue;
+        }
+        if (a.w0 & FP_END) return off;
+        off += 16u;
+        if (fp_instruction_has_constant(b.w1, b.w2, b.w3)) {
+            if (off + 16u <= max_bytes) off += 16u;
+        }
+        if (b.w0 & FP_END) return off;
+    }
+    while (off + 16u <= max_bytes) {
         const fp_words16 iw = fp_read_words16_fast(ucode + off);
         const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
-        off += 16;
+        off += 16u;
         /* A CONST source pulls an inline 16-byte constant slot. */
         if (fp_instruction_has_constant(w1, w2, w3)) {
-            if (off + 16 <= max_bytes) off += 16;
+            if (off + 16u <= max_bytes) off += 16u;
         }
         if (w0 & FP_END) return off;
     }
@@ -249,12 +369,12 @@ unsigned long long g_rsx_fp_nonfinite_constants = 0;
  * poisons every pixel the program touches, which on an FP16 HDR target shows
  * up as a saturated white fill rather than as an obviously broken draw.
  * Substitute zero and count it so the underlying bad read stays visible. */
-static inline u32 fp_sanitize_constant_word(u32 w)
+FP_FORCEINLINE u32 fp_sanitize_constant_word(u32 w)
 {
     /* Exact integer magnitude check for |f| <= 3.0e38f (bits 0x7F61B1E6u):
      * rejects NaN (> 0x7F800000), +-Inf (== 0x7F800000), and |f| > 3.0e38f
      * in a single integer compare with zero FP/XMM domain crossing. */
-    if (__builtin_expect((w & 0x7FFFFFFFu) <= 0x7F61B1E6u, 1))
+    if (FP_LIKELY((w & 0x7FFFFFFFu) <= 0x7F61B1E6u))
         return w;
     g_rsx_fp_nonfinite_constants++;
     return 0;
@@ -275,12 +395,29 @@ int rsx_fp_collect_constants(
     out->count = 0;
 
     u32 off = 0;
-    while (off + 16 <= max_bytes) {
-        const fp_words16 iw = fp_read_words16_fast(ucode + off);
-        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
-        off += 16;
-        if (fp_instruction_has_constant(w1, w2, w3)) {
-            if (off + 16 > max_bytes ||
+    while (off + 32u <= max_bytes) {
+        const fp_words32 pair = fp_read_words32_fast(ucode + off);
+        const fp_words16 a = pair.lo, b = pair.hi;
+        off += 16u;
+        if (fp_instruction_has_constant(a.w1, a.w2, a.w3)) {
+            if (out->count >= RSX_FP_MAX_INLINE_CONSTANTS)
+                return -1;
+            u32* dst = out->values[out->count];
+            dst[0] = fp_sanitize_constant_word(b.w0);
+            dst[1] = fp_sanitize_constant_word(b.w1);
+            dst[2] = fp_sanitize_constant_word(b.w2);
+            dst[3] = fp_sanitize_constant_word(b.w3);
+            out->count++;
+            off += 16u;
+            if (a.w0 & FP_END)
+                return (int)out->count;
+            continue;
+        }
+        if (a.w0 & FP_END)
+            return (int)out->count;
+        off += 16u;
+        if (fp_instruction_has_constant(b.w1, b.w2, b.w3)) {
+            if (off + 16u > max_bytes ||
                 out->count >= RSX_FP_MAX_INLINE_CONSTANTS)
                 return -1;
             u32* dst = out->values[out->count];
@@ -290,7 +427,27 @@ int rsx_fp_collect_constants(
             dst[2] = fp_sanitize_constant_word(cw.w2);
             dst[3] = fp_sanitize_constant_word(cw.w3);
             out->count++;
-            off += 16;
+            off += 16u;
+        }
+        if (b.w0 & FP_END)
+            return (int)out->count;
+    }
+    while (off + 16u <= max_bytes) {
+        const fp_words16 iw = fp_read_words16_fast(ucode + off);
+        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
+        off += 16u;
+        if (fp_instruction_has_constant(w1, w2, w3)) {
+            if (off + 16u > max_bytes ||
+                out->count >= RSX_FP_MAX_INLINE_CONSTANTS)
+                return -1;
+            u32* dst = out->values[out->count];
+            const fp_words16 cw = fp_read_words16_fast(ucode + off);
+            dst[0] = fp_sanitize_constant_word(cw.w0);
+            dst[1] = fp_sanitize_constant_word(cw.w1);
+            dst[2] = fp_sanitize_constant_word(cw.w2);
+            dst[3] = fp_sanitize_constant_word(cw.w3);
+            out->count++;
+            off += 16u;
         }
         if (w0 & FP_END)
             return (int)out->count;
@@ -298,13 +455,13 @@ int rsx_fp_collect_constants(
     return -1;
 }
 
-static inline u64 fp_hash_byte(u64 hash, u8 b)
+FP_FORCEINLINE u64 fp_hash_byte(u64 hash, u8 b)
 {
     return (hash ^ (u64)b) * 1099511628211ull;
 }
 
 /* Load four consecutive bytes as one little-endian word on any host. */
-static inline u32 fp_load_le32(const u8* p)
+FP_FORCEINLINE u32 fp_load_le32(const u8* p)
 {
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
     (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
@@ -322,7 +479,7 @@ static inline u32 fp_load_le32(const u8* p)
 }
 
 /* Load eight consecutive bytes as one little-endian word on any host. */
-static inline u64 fp_load_le64(const u8* p)
+FP_FORCEINLINE u64 fp_load_le64(const u8* p)
 {
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
     (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
@@ -339,7 +496,7 @@ static inline u64 fp_load_le64(const u8* p)
 }
 
 /* Word-wide FNV-1a step: exact same byte sequence as four fp_hash_byte calls. */
-static inline u64 fp_hash_u32_le(u64 hash, u32 w)
+FP_FORCEINLINE u64 fp_hash_u32_le(u64 hash, u32 w)
 {
     hash = fp_hash_byte(hash, (u8)(w & 0xFFu));
     hash = fp_hash_byte(hash, (u8)((w >> 8) & 0xFFu));
@@ -348,7 +505,7 @@ static inline u64 fp_hash_u32_le(u64 hash, u32 w)
     return hash;
 }
 
-static inline u64 fp_hash_u64_le(u64 hash, u64 w)
+FP_FORCEINLINE u64 fp_hash_u64_le(u64 hash, u64 w)
 {
     hash = fp_hash_byte(hash, (u8)(w & 0xFFu));
     hash = fp_hash_byte(hash, (u8)((w >> 8) & 0xFFu));
@@ -361,7 +518,7 @@ static inline u64 fp_hash_u64_le(u64 hash, u64 w)
     return hash;
 }
 
-static inline u32 fp_hash32_u64_le(u32 h, u64 w)
+FP_FORCEINLINE u32 fp_hash32_u64_le(u32 h, u64 w)
 {
     h = (h ^ (u32)(w & 0xFFu)) * 16777619u;
     h = (h ^ (u32)((w >> 8) & 0xFFu)) * 16777619u;
@@ -418,7 +575,7 @@ static const char fp_dig2[201] =
     "90919293949596979899";
 
 /* Append a decimal u32 to a caller-sized cursor buffer. */
-static inline char* fp_append_u32(char* d, u32 v)
+FP_FORCEINLINE char* fp_append_u32(char* d, u32 v)
 {
     if (v < 10u) {
         *d++ = (char)('0' + v);
@@ -455,7 +612,7 @@ static inline char* fp_append_u32(char* d, u32 v)
 /* Emit value / 10^frac_digits (value < 10^precision, no trailing zeros),
  * returning NULL when %g would switch to scientific notation (exponent < -4).
  * Callers only produce values with nd <= precision <= 9 digits. */
-static inline char* fp_emit_scaled_decimal(char* d, u32 value, u32 frac_digits)
+FP_FORCEINLINE char* fp_emit_scaled_decimal(char* d, u32 value, u32 frac_digits)
 {
     char digs[12];
     u32 nd = 0;
@@ -484,7 +641,7 @@ static inline char* fp_emit_scaled_decimal(char* d, u32 value, u32 frac_digits)
  * notation: zero, integral values below 10^precision, and short dyadics such
  * as 0.5/0.25/0.125. Returns -1 for everything else (caller uses snprintf so
  * rounding and exponent spellings stay byte-identical). Writes no NUL. */
-static inline int fp_fmt_f32_g_fast(char* dst, float v, u32 precision)
+FP_FORCEINLINE int fp_fmt_f32_g_fast(char* dst, float v, u32 precision)
 {
     if (precision != 6u && precision != 9u)
         return -1;
@@ -517,10 +674,19 @@ static inline int fp_fmt_f32_g_fast(char* dst, float v, u32 precision)
             return -1;
     } else {
         frac_digits = (u32)(-shift);
+#if defined(__GNUC__) || defined(__clang__)
+        {
+            u32 tz = (u32)__builtin_ctz((unsigned)sig);
+            if (tz > frac_digits) tz = frac_digits;
+            sig >>= tz;
+            frac_digits -= tz;
+        }
+#else
         while (frac_digits > 0u && (sig & 1u) == 0u) {
             sig >>= 1;
             frac_digits--;
         }
+#endif
         value = sig;
         if (frac_digits > 0u) {
             for (u32 i = 0; i < frac_digits; i++) {
@@ -572,7 +738,7 @@ FP_COLD_NOINLINE static int fp_format_float4_slow(char* dst, size_t cap,
 }
 
 /* snprintf-compatible "float4(%g,%g,%g,%g)" builder. */
-static inline int fp_format_float4_literal(char* dst, size_t cap,
+FP_FORCEINLINE int fp_format_float4_literal(char* dst, size_t cap,
                                            const float* k)
 {
     if (cap < 96u)
@@ -602,28 +768,53 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
     u32 off = 0;
     u32 instruction_count = 0;
     u32 constant_count = 0;
-    while (off + 16 <= max_bytes) {
+    while (off + 32u <= max_bytes) {
+        const fp_words32 pair = fp_read_words32_fast(ucode + off);
+        const fp_words16 a = pair.lo, b = pair.hi;
+        hash = fp_hash_16(ucode + off, hash);
+        instruction_count++;
+        off += 16u;
+        if (fp_instruction_has_constant(a.w1, a.w2, a.w3)) {
+            if (constant_count >= RSX_FP_MAX_INLINE_CONSTANTS)
+                return 0;
+            constant_count++;
+            off += 16u;
+            if (a.w0 & FP_END) goto fp_struct_done;
+            continue;
+        }
+        if (a.w0 & FP_END) goto fp_struct_done;
+        hash = fp_hash_16(ucode + off, hash);
+        instruction_count++;
+        off += 16u;
+        if (fp_instruction_has_constant(b.w1, b.w2, b.w3)) {
+            if (off + 16u > max_bytes ||
+                constant_count >= RSX_FP_MAX_INLINE_CONSTANTS)
+                return 0;
+            constant_count++;
+            off += 16u;
+        }
+        if (b.w0 & FP_END) goto fp_struct_done;
+    }
+    while (off + 16u <= max_bytes) {
         const fp_words16 iw = fp_read_words16_fast(ucode + off);
         const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
         hash = fp_hash_16(ucode + off, hash);
         instruction_count++;
-        off += 16;
+        off += 16u;
         if (fp_instruction_has_constant(w1, w2, w3)) {
-            if (off + 16 > max_bytes ||
+            if (off + 16u > max_bytes ||
                 constant_count >= RSX_FP_MAX_INLINE_CONSTANTS)
                 return 0;
             constant_count++;
-            off += 16;
+            off += 16u;
         }
-        if (w0 & FP_END) {
-            hash = fp_hash_bytes(
-                &instruction_count, sizeof(instruction_count), hash);
-            hash = fp_hash_bytes(
-                &constant_count, sizeof(constant_count), hash);
-            return hash;
-        }
+        if (w0 & FP_END) goto fp_struct_done;
     }
     return 0;
+fp_struct_done:
+    hash = fp_hash_bytes(&instruction_count, sizeof(instruction_count), hash);
+    hash = fp_hash_bytes(&constant_count, sizeof(constant_count), hash);
+    return hash;
 }
 
 u64 rsx_fp_literal_source_hash(
@@ -690,7 +881,7 @@ int rsx_vertex_constant_ring_plan(
 typedef struct { char* p; u32 cap; u32 len; int ok; } Out;
 
 /* Short copies inline to fixed-width moves; only long fragments call memcpy. */
-static inline void fp_copy_small(char* d, const char* s, u32 n)
+FP_FORCEINLINE void fp_copy_small(char* d, const char* s, u32 n)
 {
     if (n >= 16u) {
         memcpy(d, s, 16); d += 16; s += 16; n -= 16u;
@@ -709,23 +900,28 @@ static inline void fp_copy_small(char* d, const char* s, u32 n)
 
 /* Once an append overflows, len is latched to cap so every later append fails
  * its existing bounds check without a separate ok-guard branch on hot paths. */
-static inline void out_bytes(Out* o, const char* s, u32 n)
+FP_COLD_NOINLINE static void out_bytes_long(Out* o, const char* s, u32 n)
 {
     const u32 len = o->len;
-    if (len + n + 1u > o->cap) { o->ok = 0; o->len = o->cap; return; }
-    if (n <= 63u)
-        fp_copy_small(o->p + len, s, n);
-    else
-        memcpy(o->p + len, s, n);
+    memcpy(o->p + len, s, n);
+    o->len = len + n;
+}
+
+FP_FORCEINLINE void out_bytes(Out* o, const char* s, u32 n)
+{
+    const u32 len = o->len;
+    if (FP_UNLIKELY(len + n + 1u > o->cap)) { o->ok = 0; o->len = o->cap; return; }
+    if (FP_UNLIKELY(n > 63u)) { out_bytes_long(o, s, n); return; }
+    fp_copy_small(o->p + len, s, n);
     o->len = len + n;
 }
 
 #define out_lit(o, lit) out_bytes((o), "" lit "", (u32)(sizeof("" lit "") - 1u))
 
-static inline void out_ch(Out* o, char ch)
+FP_FORCEINLINE void out_ch(Out* o, char ch)
 {
     const u32 len = o->len;
-    if (len + 2u > o->cap) { o->ok = 0; o->len = o->cap; return; }
+    if (FP_UNLIKELY(len + 2u > o->cap)) { o->ok = 0; o->len = o->cap; return; }
     o->p[len] = ch;
     o->len = len + 1u;
 }
@@ -752,6 +948,30 @@ FP_COLD_NOINLINE static void fp_diag_loop(const char* kind, u32 init,
     }
 }
 
+static int s_fp_kdbg = -1;
+static int s_fp_face_mode = -1;
+static int s_fp_nrm_zero = -1;
+static int s_fp_lerp_select = -1;
+
+FP_COLD_NOINLINE static int fp_env_kdbg(void)
+{
+    const char* e = getenv("FP_KDBG");
+    return e ? atoi(e) : 0;
+}
+
+FP_COLD_NOINLINE static int fp_env_one_unless_zero(const char* name)
+{
+    const char* e = getenv(name);
+    return (e && *e == '0') ? 0 : 1;
+}
+
+FP_COLD_NOINLINE static int fp_env_face_mode(void)
+{
+    const char* e = getenv("FP_FACE");
+    const char* f = getenv("FP_FACE_FLIP");
+    return (e && *e == '0') ? 0 : ((f && *f == '1') ? 2 : 1);
+}
+
 FP_COLD_NOINLINE static void fp_diag_extract_consts(int n, const float* out)
 {
     static int m = 0;
@@ -764,18 +984,18 @@ FP_COLD_NOINLINE static void fp_diag_extract_consts(int n, const float* out)
     }
 }
 
-static inline void out_u32(Out* o, u32 v)
+FP_FORCEINLINE void out_u32(Out* o, u32 v)
 {
     if (v < 10u) {
         const u32 len = o->len;
-        if (len + 2u > o->cap) { o->ok = 0; o->len = o->cap; return; }
+        if (FP_UNLIKELY(len + 2u > o->cap)) { o->ok = 0; o->len = o->cap; return; }
         o->p[len] = (char)('0' + v);
         o->len = len + 1u;
         return;
     }
     if (v < 100u) {
         const u32 len = o->len;
-        if (len + 3u > o->cap) { o->ok = 0; o->len = o->cap; return; }
+        if (FP_UNLIKELY(len + 3u > o->cap)) { o->ok = 0; o->len = o->cap; return; }
         const char* s = fp_dig2 + (v << 1);
         char* d = o->p + len;
         d[0] = s[0]; d[1] = s[1];
@@ -788,7 +1008,7 @@ static inline void out_u32(Out* o, u32 v)
         const char* ls = fp_dig2 + (r << 1);
         if (q < 10u) {
             const u32 len = o->len;
-            if (len + 4u > o->cap) { o->ok = 0; o->len = o->cap; return; }
+            if (FP_UNLIKELY(len + 4u > o->cap)) { o->ok = 0; o->len = o->cap; return; }
             char* d = o->p + len;
             d[0] = (char)('0' + q);
             d[1] = ls[0]; d[2] = ls[1];
@@ -796,7 +1016,7 @@ static inline void out_u32(Out* o, u32 v)
             return;
         }
         const u32 len = o->len;
-        if (len + 5u > o->cap) { o->ok = 0; o->len = o->cap; return; }
+        if (FP_UNLIKELY(len + 5u > o->cap)) { o->ok = 0; o->len = o->cap; return; }
         const char* hs = fp_dig2 + (q << 1);
         char* d = o->p + len;
         d[0] = hs[0]; d[1] = hs[1]; d[2] = ls[0]; d[3] = ls[1];
@@ -810,13 +1030,13 @@ static inline void out_u32(Out* o, u32 v)
         v /= 10u;
     }
     const u32 len = o->len;
-    if (len + n + 1u > o->cap) { o->ok = 0; o->len = o->cap; return; }
+    if (FP_UNLIKELY(len + n + 1u > o->cap)) { o->ok = 0; o->len = o->cap; return; }
     char* d = o->p + len;
     do { *d++ = tmp[--n]; } while (n);
     o->len = (u32)(d - o->p);
 }
 
-static inline void out_i32(Out* o, int v)
+FP_FORCEINLINE void out_i32(Out* o, int v)
 {
     if (v < 0) { out_ch(o, '-'); out_u32(o, (u32)(-(long long)v)); }
     else       { out_u32(o, (u32)v); }
@@ -832,7 +1052,7 @@ typedef struct {
     char swz[4];    /* e.g. "xyzw" */
 } Src;
 
-static inline void decode_src(u32 w, u32 abs_bit, Src* s)
+FP_FORCEINLINE void decode_src(u32 w, u32 abs_bit, Src* s)
 {
     static const char comp[4] = {'x','y','z','w'};
     s->type   = w & FP_REG_TYPE_MASK;
@@ -874,11 +1094,10 @@ static const char* input_expr_len(u32 input_src, u32* out_len)
          * normal -> NaN -> black (v46 made NRM(0)=0 -> wrong, noisy normals = "flicker").
          * FP_FACE=0 -> old constant 0; FP_FACE_FLIP=1 -> inverted sign. */
         if (input_src == 0xE) {
-            static int fm = -1;
-            if (fm < 0) { const char* e = getenv("FP_FACE"); const char* f = getenv("FP_FACE_FLIP");
-                          fm = (e && *e == '0') ? 0 : ((f && *f == '1') ? 2 : 1); }
-            if (fm == 1) FP_RETURN_INPUT_LITERAL("(input.rsx_face ? float4(1,1,1,1) : float4(-1,-1,-1,-1))");
-            if (fm == 2) FP_RETURN_INPUT_LITERAL("(input.rsx_face ? float4(-1,-1,-1,-1) : float4(1,1,1,1))");
+            if (FP_UNLIKELY(s_fp_face_mode < 0))
+                s_fp_face_mode = fp_env_face_mode();
+            if (s_fp_face_mode == 1) FP_RETURN_INPUT_LITERAL("(input.rsx_face ? float4(1,1,1,1) : float4(-1,-1,-1,-1))");
+            if (s_fp_face_mode == 2) FP_RETURN_INPUT_LITERAL("(input.rsx_face ? float4(-1,-1,-1,-1) : float4(1,1,1,1))");
         }
         FP_RETURN_INPUT_LITERAL("float4(0,0,0,0)"); /* TC8/TC9 not plumbed */
     }
@@ -889,7 +1108,7 @@ static const char* input_expr_len(u32 input_src, u32* out_len)
  * The longest expansion (the FACING expression or a truncated literal plus
  * wrapper) is well below the 200-byte scratch buffers callers provide.
  * Returns byte length written. */
-static inline u32 fmt_src_fast(const Src* s, const char* input_text, u32 input_len,
+FP_FORCEINLINE u32 fmt_src_fast(const Src* s, const char* input_text, u32 input_len,
                                const char* const_text, u32 const_len, char* buf)
 {
     char* d = buf;
@@ -940,7 +1159,7 @@ static const u8 fp_dest_mask_len[16] = {
     4, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
 };
 
-static inline const char* dest_mask(u32 op0, u32* out_len)
+FP_FORCEINLINE const char* dest_mask(u32 op0, u32* out_len)
 {
     const u32 m = (op0 >> FP_OUT_MASK_SHIFT) & 0xFu;
     *out_len = fp_dest_mask_len[m];
@@ -989,20 +1208,20 @@ static const char* const fp_cmp_txt[8] = {
 };
 static const u8 fp_cmp_len_tab[8] = { 2, 1, 2, 2, 1, 2, 2, 2 };
 
-static inline void fp_cond_cmp(u32 w1, const char** op, u32* len)
+FP_FORCEINLINE void fp_cond_cmp(u32 w1, const char** op, u32* len)
 {
     const u32 bits = (w1 >> 18) & 7u; /* FP_EXEC_IF_LT/EQ/GR */
     *op = fp_cmp_txt[bits];
     *len = fp_cmp_len_tab[bits];
 }
 
-static inline char fp_cond_swz0(u32 w1)
+FP_FORCEINLINE char fp_cond_swz0(u32 w1)
 {
     static const char comp_c[4] = {'x','y','z','w'};
     return comp_c[(w1 >> FP_COND_SWZ_SHIFT) & 3u];
 }
 
-static inline void fp_cond_swizzle(u32 w1, char cswz[4])
+FP_FORCEINLINE void fp_cond_swizzle(u32 w1, char cswz[4])
 {
     static const char comp_c[4] = {'x','y','z','w'};
     const u32 s = w1 >> FP_COND_SWZ_SHIFT;
@@ -1012,7 +1231,7 @@ static inline void fp_cond_swizzle(u32 w1, char cswz[4])
     cswz[3] = comp_c[(s >> 6) & 3u];
 }
 
-static inline void out_cond_expr(Out* o, u32 w1, int is_uncond, int is_never,
+FP_FORCEINLINE void out_cond_expr(Out* o, u32 w1, int is_uncond, int is_never,
                                  u32 cc_read)
 {
     if (is_uncond) { out_lit(o, "true"); return; }
@@ -1020,13 +1239,17 @@ static inline void out_cond_expr(Out* o, u32 w1, int is_uncond, int is_never,
     const char* cmp_op;
     u32 cmp_len;
     fp_cond_cmp(w1, &cmp_op, &cmp_len);
-    out_lit(o, "cc");
-    out_ch(o, (char)('0' + cc_read));
-    out_ch(o, '.');
-    out_ch(o, fp_cond_swz0(w1));
-    out_ch(o, ' ');
-    out_bytes(o, cmp_op, cmp_len);
-    out_lit(o, " 0.0");
+    char line[64];
+    line[0] = 'c'; line[1] = 'c';
+    line[2] = (char)('0' + cc_read);
+    line[3] = '.';
+    line[4] = fp_cond_swz0(w1);
+    line[5] = ' ';
+    line[6] = cmp_op[0];
+    if (cmp_len == 2u) line[7] = cmp_op[1];
+    char* d = line + 6u + cmp_len;
+    d[0] = ' '; d[1] = '0'; d[2] = '.'; d[3] = '0';
+    out_bytes(o, line, 10u + cmp_len);
 }
 
 /* Bitmask of source operands actually consumed by each opcode (bit0 SRC0,
@@ -1363,9 +1586,9 @@ static int rsx_fp_decompile_internal(
             out_lit(&o, "dot(("); out_bytes(&o, a, alen); out_lit(&o, ").xy, (");
             out_bytes(&o, b, blen); out_lit(&o, ").xy)"); break;
         case OP_NRM: {
-            static int nz = -1;
-            if (nz < 0) { const char* e = getenv("FP_NRM_ZERO"); nz = (e && *e == '0') ? 0 : 1; }
-            if (nz) {
+            if (FP_UNLIKELY(s_fp_nrm_zero < 0))
+                s_fp_nrm_zero = fp_env_one_unless_zero("FP_NRM_ZERO");
+            if (s_fp_nrm_zero) {
                 out_lit(&o, "float4((abs(("); out_bytes(&o, a, alen);
                 out_lit(&o, ").xyz) > 0.0 ? ("); out_bytes(&o, a, alen);
                 out_lit(&o, ").xyz * rsqrt(dot(("); out_bytes(&o, a, alen);
@@ -1524,8 +1747,9 @@ static int rsx_fp_decompile_internal(
                     } else if (is_never) {
                         out_lit(&o, "      /* exec_if=none: write suppressed */\n");
                     } else {
-                        static int s_sel = -1;
-                        if (s_sel < 0) { const char* e = getenv("FP_LERP_SELECT"); s_sel = (e && *e == '0') ? 0 : 1; }
+                        if (FP_UNLIKELY(s_fp_lerp_select < 0))
+                            s_fp_lerp_select = fp_env_one_unless_zero("FP_LERP_SELECT");
+                        const int s_sel = s_fp_lerp_select;
                         const char* cmp_op;
                         u32 cmp_len;
                         char cswz[4];
@@ -1942,15 +2166,37 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
 {
     if (!ucode || !out) return 0;
     u32 off = 0; int n = 0;
-    while (off + 16 <= max_bytes) {
-        const fp_words16 iw = fp_read_words16_fast(ucode + off);
-        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
-        off += 16;
-        const int is_branch = (w2 & FP_BRANCH) != 0;
-        const int has_k = !is_branch &&
-            fp_instruction_has_constant(w1, w2, w3);
-        if (has_k) {
-            if (off + 16 <= max_bytes) {
+    while (off + 32u <= max_bytes) {
+        const fp_words32 pair = fp_read_words32_fast(ucode + off);
+        const fp_words16 a = pair.lo, b = pair.hi;
+        off += 16u;
+        const int is_branch_a = (a.w2 & FP_BRANCH) != 0;
+        const int has_k_a = !is_branch_a &&
+            fp_instruction_has_constant(a.w1, a.w2, a.w3);
+        if (has_k_a) {
+            const u32 c0 = fp_sanitize_constant_word(b.w0);
+            const u32 c1 = fp_sanitize_constant_word(b.w1);
+            const u32 c2 = fp_sanitize_constant_word(b.w2);
+            const u32 c3 = fp_sanitize_constant_word(b.w3);
+            if (n < max_out) {
+                float* dst = out + n * 4;
+                memcpy(dst + 0, &c0, 4);
+                memcpy(dst + 1, &c1, 4);
+                memcpy(dst + 2, &c2, 4);
+                memcpy(dst + 3, &c3, 4);
+                n++;
+            }
+            off += 16u;
+            if (a.w0 & FP_END) return n;
+            continue;
+        }
+        if (a.w0 & FP_END) return n;
+        off += 16u;
+        const int is_branch_b = (b.w2 & FP_BRANCH) != 0;
+        const int has_k_b = !is_branch_b &&
+            fp_instruction_has_constant(b.w1, b.w2, b.w3);
+        if (has_k_b) {
+            if (off + 16u <= max_bytes) {
                 const fp_words16 cw = fp_read_words16_fast(ucode + off);
                 const u32 c0 = fp_sanitize_constant_word(cw.w0);
                 const u32 c1 = fp_sanitize_constant_word(cw.w1);
@@ -1963,16 +2209,41 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
                     memcpy(dst + 2, &c2, 4);
                     memcpy(dst + 3, &c3, 4);
                 }
-                off += 16;
+                off += 16u;
+            }
+            if (n < max_out) n++;
+        }
+        if (b.w0 & FP_END) return n;
+    }
+    while (off + 16u <= max_bytes) {
+        const fp_words16 iw = fp_read_words16_fast(ucode + off);
+        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
+        off += 16u;
+        const int is_branch = (w2 & FP_BRANCH) != 0;
+        const int has_k = !is_branch &&
+            fp_instruction_has_constant(w1, w2, w3);
+        if (has_k) {
+            if (off + 16u <= max_bytes) {
+                const fp_words16 cw = fp_read_words16_fast(ucode + off);
+                const u32 c0 = fp_sanitize_constant_word(cw.w0);
+                const u32 c1 = fp_sanitize_constant_word(cw.w1);
+                const u32 c2 = fp_sanitize_constant_word(cw.w2);
+                const u32 c3 = fp_sanitize_constant_word(cw.w3);
+                if (n < max_out) {
+                    float* dst = out + n * 4;
+                    memcpy(dst + 0, &c0, 4);
+                    memcpy(dst + 1, &c1, 4);
+                    memcpy(dst + 2, &c2, 4);
+                    memcpy(dst + 3, &c3, 4);
+                }
+                off += 16u;
             }
             if (n < max_out) n++;
         }
         if (w0 & FP_END) break;
     }
-    { static int dbg = -1;
-      if (dbg < 0) { const char* e = getenv("FP_KDBG"); dbg = e ? atoi(e) : 0; }
-      if (dbg) fp_diag_extract_consts(n, out);
-    }
+    if (FP_UNLIKELY(s_fp_kdbg < 0)) s_fp_kdbg = fp_env_kdbg();
+    if (FP_UNLIKELY(s_fp_kdbg)) fp_diag_extract_consts(n, out);
     return n;
 }
 
@@ -1986,17 +2257,38 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
     u32 h = 2166136261u;
     if (!ucode) return h;
     u32 off = 0;
-    while (off + 16 <= max_bytes) {
+    while (off + 32u <= max_bytes) {
+        const fp_words32 pair = fp_read_words32_fast(ucode + off);
+        const fp_words16 a = pair.lo, b = pair.hi;
+        const u8* p = ucode + off;
+        h = fp_hash32_u64_le(h, fp_load_le64(p + 0));
+        h = fp_hash32_u64_le(h, fp_load_le64(p + 8));
+        off += 16u;
+        const int ka = (a.w2 & FP_BRANCH) == 0 &&
+            fp_instruction_has_constant(a.w1, a.w2, a.w3);
+        if (ka) off += 16u;              /* skip the constant, do not hash it */
+        if (a.w0 & FP_END) return h;
+        if (ka) continue;
+        p = ucode + off;
+        h = fp_hash32_u64_le(h, fp_load_le64(p + 0));
+        h = fp_hash32_u64_le(h, fp_load_le64(p + 8));
+        off += 16u;
+        const int kb = (b.w2 & FP_BRANCH) == 0 &&
+            fp_instruction_has_constant(b.w1, b.w2, b.w3);
+        if (kb) off += 16u;              /* skip the constant, do not hash it */
+        if (b.w0 & FP_END) return h;
+    }
+    while (off + 16u <= max_bytes) {
         const u8* p = ucode + off;
         const fp_words16 iw = fp_read_words16_fast(p);
         const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
         h = fp_hash32_u64_le(h, fp_load_le64(p + 0));
         h = fp_hash32_u64_le(h, fp_load_le64(p + 8));
-        off += 16;
+        off += 16u;
         const int is_branch = (w2 & FP_BRANCH) != 0;
         const int has_k = !is_branch &&
             fp_instruction_has_constant(w1, w2, w3);
-        if (has_k) off += 16;            /* skip the constant, do not hash it */
+        if (has_k) off += 16u;           /* skip the constant, do not hash it */
         if (w0 & FP_END) break;
     }
     return h;
@@ -2135,8 +2427,12 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
         for (int nidx = 0; nidx < 2; nidx++) {
             const char* needle = needle_ptr[nidx];
             const u32 nlen = needle_len[nidx];
+            /* Resume after each matched call prefix instead of marking and
+             * rewriting the shader: the inserted scale lies past the closing
+             * ')' and cannot create another copy of the needle. */
+            const char* scan = hlsl;
             for (;;) {
-                char* at = strstr(hlsl, needle);
+                char* at = strstr((char*)scan, needle);
                 if (!at) break;
                 /* The '(' of Sample(, then its matching ')'. */
                 char* open = at + nlen - 1;   /* the ',' ... step back to '(' */
@@ -2156,16 +2452,9 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
                 memcpy(p, scale, slen);
                 used += slen;
                 patched++;
-
-                /* Mark this call site done so the next strstr moves past it:
-                 * the inserted text is inside the call, so an unmarked scan
-                 * would find the same site forever. */
-                memcpy(at, "rsx_TEX", 7);
+                scan = (const char*)(at + nlen);
             }
         }
-        /* Restore the marker. */
-        for (char* q = hlsl; (q = strstr(q, "rsx_TEX")) != NULL; )
-            memcpy(q, "rsx_tex", 7);
     }
     return patched;
 }

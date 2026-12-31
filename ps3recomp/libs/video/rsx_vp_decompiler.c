@@ -48,12 +48,28 @@
 #define VP_COLD_NOINLINE
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define VP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define VP_UNLIKELY(x) (x)
+#endif
+
 /* ---- little-endian word read (RPCS3-capture native order) --------------- */
 VP_INLINE u32 rd_le(const u8* p)
 {
     u32 w;
     memcpy(&w, p, 4);
     return w;
+}
+
+/* One 16-byte instruction slot loaded as a block so the compiler can use one
+ * vector/wide load instead of four scalar loads in the decompile loop. */
+typedef struct { u32 d0, d1, d2, d3; } vp_words16;
+VP_INLINE vp_words16 vp_read_words16_fast(const u8* p)
+{
+    vp_words16 r;
+    memcpy(&r, p, sizeof r);
+    return r;
 }
 
 /* ---- opcode names ------------------------------------------------------ */
@@ -78,11 +94,17 @@ u32 rsx_vp_program_size_instrs(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;
     u32 off = 0, instrs = 0;
-    while (off + 16 <= max_bytes) {
-        u32 d3 = rd_le(ucode + off + 12);
+    /* Scan two instruction slots per iteration; only each D3.end bit matters. */
+    while (off + 32u <= max_bytes) {
+        if (rd_le(ucode + off + 12) & 1u) return instrs + 1u;
+        if (rd_le(ucode + off + 28) & 1u) return instrs + 2u;
+        instrs += 2u;
+        off += 32u;
+    }
+    while (off + 16u <= max_bytes) {
         instrs++;
-        off += 16;
-        if (d3 & 1u) return instrs;   /* D3.end */
+        if (rd_le(ucode + off + 12) & 1u) return instrs;   /* D3.end */
+        off += 16u;
     }
     return 0;
 }
@@ -113,7 +135,7 @@ VP_INLINE void copy_small(char* d, const char* s, u32 n)
 
 VP_NOINLINE static void out_long(Out* o, const char* s, u32 n)
 {
-    if (o->len + n >= o->cap) { o->overflow = 1; return; }
+    if (VP_UNLIKELY(o->len + n >= o->cap)) { o->overflow = 1; return; }
     memcpy(o->p + o->len, s, n);
     o->len += n;
 }
@@ -121,7 +143,7 @@ VP_NOINLINE static void out_long(Out* o, const char* s, u32 n)
 VP_INLINE void out_bytes(Out* o, const char* s, u32 n)
 {
     if (n <= 63u) {
-        if (o->len + n >= o->cap) { o->overflow = 1; return; }
+        if (VP_UNLIKELY(o->len + n >= o->cap)) { o->overflow = 1; return; }
         copy_small(o->p + o->len, s, n);
         o->len += n;
     } else {
@@ -133,7 +155,7 @@ VP_INLINE void out_bytes(Out* o, const char* s, u32 n)
 
 VP_INLINE void out_ch(Out* o, char ch)
 {
-    if (o->len + 1u >= o->cap) { o->overflow = 1; return; }
+    if (VP_UNLIKELY(o->len + 1u >= o->cap)) { o->overflow = 1; return; }
     o->p[o->len++] = ch;
 }
 
@@ -187,12 +209,12 @@ VP_INLINE u32 u32_to_str(char* d, u32 v)
 VP_INLINE void out_u32(Out* o, u32 v)
 {
     if (v < 10u) {
-        if (o->len + 1u >= o->cap) { o->overflow = 1; return; }
+        if (VP_UNLIKELY(o->len + 1u >= o->cap)) { o->overflow = 1; return; }
         o->p[o->len++] = (char)('0' + v);
         return;
     }
     if (v < 100u) {
-        if (o->len + 2u >= o->cap) { o->overflow = 1; return; }
+        if (VP_UNLIKELY(o->len + 2u >= o->cap)) { o->overflow = 1; return; }
         const char* s = VP_DIG2 + (v << 1);
         char* d = o->p + o->len;
         d[0] = s[0]; d[1] = s[1];
@@ -204,14 +226,14 @@ VP_INLINE void out_u32(Out* o, u32 v)
         const u32 r = v - q * 100u;
         const char* ls = VP_DIG2 + (r << 1);
         if (q < 10u) {
-            if (o->len + 3u >= o->cap) { o->overflow = 1; return; }
+            if (VP_UNLIKELY(o->len + 3u >= o->cap)) { o->overflow = 1; return; }
             char* d = o->p + o->len;
             d[0] = (char)('0' + q);
             d[1] = ls[0]; d[2] = ls[1];
             o->len += 3u;
             return;
         }
-        if (o->len + 4u >= o->cap) { o->overflow = 1; return; }
+        if (VP_UNLIKELY(o->len + 4u >= o->cap)) { o->overflow = 1; return; }
         const char* hs = VP_DIG2 + (q << 1);
         char* d = o->p + o->len;
         d[0] = hs[0]; d[1] = hs[1]; d[2] = ls[0]; d[3] = ls[1];
@@ -224,7 +246,7 @@ VP_INLINE void out_u32(Out* o, u32 v)
         tmp[n++] = (char)('0' + (v % 10u));
         v /= 10u;
     }
-    if (o->len + n >= o->cap) { o->overflow = 1; return; }
+    if (VP_UNLIKELY(o->len + n >= o->cap)) { o->overflow = 1; return; }
     char* d = o->p + o->len;
     for (u32 i = 0; i < n; i++) d[i] = tmp[n - 1u - i];
     o->len += n;
@@ -376,6 +398,81 @@ VP_INLINE void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len
         out_ch(b, ch);
         out_lit(b, ";\n");
     }
+}
+
+/* Build the FLOW comment into `b` and the state-machine branch snippet into
+ * `term`, returning the snippet length. Outlined cold: flow programs are rare
+ * and this keeps the hot instruction loop small. */
+VP_COLD_NOINLINE static u32 vp_emit_flow(Out* b, char* term, u32 term_cap,
+                                         u32 d0, u32 d2, u32 d3, u32 sca_op,
+                                         u32 cond, int cond_test, int instrs)
+{
+    Out ft = { term, term_cap, 0u, 0 };
+    const u32 tgt = vp_branch_target(d0, d2, d3);
+    out_lit(b, "    /* FLOW ");
+    out_bytes(b, rsx_vp_sca_name(sca_op), vp_sca_name_len(sca_op));
+    out_lit(b, " @");
+    out_i32(b, instrs - 1);
+    out_lit(b, " -> ");
+    out_u32(b, tgt);
+    out_lit(b, " cond=");
+    out_u32(b, cond);
+    out_lit(b, " test=");
+    out_ch(b, (char)('0' + cond_test));
+    out_lit(b, " swz=");
+    out_ch(b, SWZ[(d0 >> 8) & 3]);
+    out_ch(b, SWZ[(d0 >> 6) & 3]);
+    out_ch(b, SWZ[(d0 >> 4) & 3]);
+    out_ch(b, SWZ[(d0 >> 2) & 3]);
+    out_lit(b, " */\n");
+    /* The condition applies whether or not cond_test is set: every branch in
+     * these programs has test=0 with a real cond. */
+    char c[48];
+    Out co = { c, sizeof(c), 0, 0 };
+    if (cond == 7)      out_lit(&co, "true");
+    else if (cond == 0) out_lit(&co, "false");
+    else {
+        out_lit(&co, "(cc[");
+        out_ch(&co, (char)('0' + ((d0 >> 25) & 1u)));
+        out_lit(&co, "].");
+        out_ch(&co, SWZ[(d0 >> 8) & 3]);
+        out_ch(&co, ' ');
+        out_bytes(&co, VP_CMP_TXT[cond], VP_CMP_LEN[cond]);
+        out_lit(&co, " 0.0)");
+    }
+    const int next = instrs;
+    if (sca_op == 0x09 || sca_op == 0x08) {          /* BRI, BRA */
+        out_lit(&ft, "        _pc = ");
+        out_bytes(&ft, c, co.len);
+        out_lit(&ft, " ? ");
+        out_u32(&ft, tgt);
+        out_lit(&ft, " : ");
+        out_i32(&ft, next);
+        out_lit(&ft, ";\n");
+    } else if (sca_op == 0x0A || sca_op == 0x0B) {   /* CAL, CLI */
+        out_lit(&ft, "        if (");
+        out_bytes(&ft, c, co.len);
+        out_lit(&ft, ") { _cs[_csp] = ");
+        out_i32(&ft, next);
+        out_lit(&ft, "; _csp = min(_csp + 1, 7); _pc = ");
+        out_u32(&ft, tgt);
+        out_lit(&ft, "; } else _pc = ");
+        out_i32(&ft, next);
+        out_lit(&ft, ";\n");
+    } else if (sca_op == 0x0C) {                     /* RET */
+        out_lit(&ft, "        if (");
+        out_bytes(&ft, c, co.len);
+        out_lit(&ft, ") { if (_csp > 0) { _csp--; _pc = _cs[_csp]; } else _pc = -1; } else _pc = ");
+        out_i32(&ft, next);
+        out_lit(&ft, ";\n");
+    } else {                                         /* BRB/CLB */
+        out_lit(&ft, "        _pc = ");
+        out_i32(&ft, next);
+        out_lit(&ft, "; /* TODO: ");
+        out_bytes(&ft, rsx_vp_sca_name(sca_op), vp_sca_name_len(sca_op));
+        out_lit(&ft, " not modelled */\n");
+    }
+    return ft.len;
 }
 
 /* Source-use masks indexed by opcode; bit7 = opcode makes analysis inexact.
@@ -536,7 +633,6 @@ static int rsx_vp_decompile_impl(
 
     /* Emit directly into the caller's buffer (no intermediate body copy). */
     Out b = { out, out_size, 0, 0 };
-    int n_cond_skipped = 0, n_flow_skipped = 0;
 
     /* Flow control (BRI/CAL/CLI/RET...). It carries no write mask, so it was
      * dropped and every block ran straight through: a lit shader that
@@ -555,22 +651,31 @@ static int rsx_vp_decompile_impl(
     {
         const u32 n_scan = max_bytes >> 4;
         const u32 lim = n_scan < RSX_VP_MAX_INSTR ? n_scan : RSX_VP_MAX_INSTR;
-        for (u32 k = 0; k < lim; k++) {
-            const u8* ip = ucode + (k << 4);
-            const u32 e3 = rd_le(ip + 12);
-            const u32 so = (rd_le(ip + 4) >> 27) & 0x1F;
-            if (vp_is_flow(so)) {
-                if (!has_flow) {
-                    memset(leader, 0, sizeof leader);
-                    leader[0] = 1;
-                    has_flow = 1;
-                }
-                const u32 t = vp_branch_target(rd_le(ip), rd_le(ip + 8), e3);
-                if (t < RSX_VP_MAX_INSTR) leader[t] = 1;
-                leader[k + 1] = 1;
-            }
-            if (e3 & 1u) break;
+        u32 k = 0;
+#define VP_SCAN_STEP(kk) do { \
+            const u8* ip = ucode + ((kk) << 4); \
+            const u32 e3 = rd_le(ip + 12); \
+            const u32 so = (rd_le(ip + 4) >> 27) & 0x1F; \
+            if (vp_is_flow(so)) { \
+                if (!has_flow) { \
+                    memset(leader, 0, sizeof leader); \
+                    leader[0] = 1; \
+                    has_flow = 1; \
+                } \
+                const u32 t = vp_branch_target(rd_le(ip), rd_le(ip + 8), e3); \
+                if (t < RSX_VP_MAX_INSTR) leader[t] = 1; \
+                leader[(kk) + 1] = 1; \
+            } \
+            if (e3 & 1u) goto vp_scan_done; \
+        } while (0)
+        while (k + 1u < lim) {
+            VP_SCAN_STEP(k);
+            VP_SCAN_STEP(k + 1u);
+            k += 2u;
         }
+        if (k < lim) VP_SCAN_STEP(k);
+#undef VP_SCAN_STEP
+vp_scan_done: ;
     }
     int block_open = 0;
 
@@ -686,8 +791,8 @@ static int rsx_vp_decompile_impl(
 
     u32 off = 0; int instrs = 0;
     while (off + 16 <= max_bytes) {
-        u32 d0 = rd_le(ucode+off+0), d1 = rd_le(ucode+off+4);
-        u32 d2 = rd_le(ucode+off+8), d3 = rd_le(ucode+off+12);
+        const vp_words16 iw = vp_read_words16_fast(ucode + off);
+        u32 d0 = iw.d0, d1 = iw.d1, d2 = iw.d2, d3 = iw.d3;
         if (has_flow && instrs < RSX_VP_MAX_INSTR && leader[instrs]) {
             if (block_open) {
                 out_lit(&b, "        _pc = ");
@@ -749,7 +854,6 @@ static int rsx_vp_decompile_impl(
             cc.swz[2] = SWZ[(d0 >> 4) & 3]; cc.swz[3] = SWZ[(d0 >> 2) & 3];
         }
         const int cc_update = ((d0 >> 14) & 1) && ((d0 >> 29) & 1);
-        if (cc.test) n_cond_skipped++;
 
         /* ---- vector ALU ---- */
         if (vm && vec_op != 0x00) {
@@ -877,7 +981,6 @@ static int rsx_vp_decompile_impl(
                 handled = 0;
                 break;
             default:
-                n_flow_skipped++;
                 out_lit(&b, "    /* TODO: unhandled VP vec op */\n");
                 handled = 0;
                 break;
@@ -902,74 +1005,9 @@ static int rsx_vp_decompile_impl(
          * program branches. */
         char flow_term[256];
         u32 flow_len = 0;
-        if (vp_is_flow(sca_op)) {
-            Out ft = { flow_term, sizeof(flow_term), 0, 0 };
-            const u32 tgt = vp_branch_target(d0, d2, d3);
-            out_lit(&b, "    /* FLOW ");
-            out_bytes(&b, rsx_vp_sca_name(sca_op), vp_sca_name_len(sca_op));
-            out_lit(&b, " @");
-            out_i32(&b, instrs - 1);
-            out_lit(&b, " -> ");
-            out_u32(&b, tgt);
-            out_lit(&b, " cond=");
-            out_u32(&b, cond);
-            out_lit(&b, " test=");
-            out_ch(&b, (char)('0' + cond_test));
-            out_lit(&b, " swz=");
-            out_ch(&b, SWZ[(d0 >> 8) & 3]);
-            out_ch(&b, SWZ[(d0 >> 6) & 3]);
-            out_ch(&b, SWZ[(d0 >> 4) & 3]);
-            out_ch(&b, SWZ[(d0 >> 2) & 3]);
-            out_lit(&b, " */\n");
-            /* The condition applies whether or not cond_test is set: every
-             * branch in these programs has test=0 with a real cond. */
-            char c[48];
-            Out co = { c, sizeof(c), 0, 0 };
-            if (cond == 7)      out_lit(&co, "true");
-            else if (cond == 0) out_lit(&co, "false");
-            else {
-                out_lit(&co, "(cc[");
-                out_ch(&co, (char)('0' + ((d0 >> 25) & 1u)));
-                out_lit(&co, "].");
-                out_ch(&co, SWZ[(d0 >> 8) & 3]);
-                out_ch(&co, ' ');
-                out_bytes(&co, VP_CMP_TXT[cond], VP_CMP_LEN[cond]);
-                out_lit(&co, " 0.0)");
-            }
-            const int next = instrs;
-            if (sca_op == 0x09 || sca_op == 0x08) {          /* BRI, BRA */
-                out_lit(&ft, "        _pc = ");
-                out_bytes(&ft, c, co.len);
-                out_lit(&ft, " ? ");
-                out_u32(&ft, tgt);
-                out_lit(&ft, " : ");
-                out_i32(&ft, next);
-                out_lit(&ft, ";\n");
-            } else if (sca_op == 0x0A || sca_op == 0x0B) {   /* CAL, CLI */
-                out_lit(&ft, "        if (");
-                out_bytes(&ft, c, co.len);
-                out_lit(&ft, ") { _cs[_csp] = ");
-                out_i32(&ft, next);
-                out_lit(&ft, "; _csp = min(_csp + 1, 7); _pc = ");
-                out_u32(&ft, tgt);
-                out_lit(&ft, "; } else _pc = ");
-                out_i32(&ft, next);
-                out_lit(&ft, ";\n");
-            } else if (sca_op == 0x0C) {                     /* RET */
-                out_lit(&ft, "        if (");
-                out_bytes(&ft, c, co.len);
-                out_lit(&ft, ") { if (_csp > 0) { _csp--; _pc = _cs[_csp]; } else _pc = -1; } else _pc = ");
-                out_i32(&ft, next);
-                out_lit(&ft, ";\n");
-            } else {                                         /* BRB/CLB: boolean-register branches */
-                n_flow_skipped++;
-                out_lit(&ft, "        _pc = ");
-                out_i32(&ft, next);
-                out_lit(&ft, "; /* TODO: ");
-                out_bytes(&ft, rsx_vp_sca_name(sca_op), vp_sca_name_len(sca_op));
-                out_lit(&ft, " not modelled */\n");
-            }
-            flow_len = ft.len;
+        if (VP_UNLIKELY(vp_is_flow(sca_op))) {
+            flow_len = vp_emit_flow(&b, flow_term, sizeof(flow_term),
+                                    d0, d2, d3, sca_op, cond, cond_test, instrs);
         }
         /* ---- scalar ALU (reads SRC2) ---- */
         if (sm && sca_op != 0x00) {
@@ -1019,7 +1057,6 @@ static int rsx_vp_decompile_impl(
                 out_bytes(&b, C, Clen); out_lit(&b, ").y, 1e-10))) : 0.0, 1.0)");
                 break;
             default:
-                n_flow_skipped++;
                 out_lit(&b, "    /* TODO: VP flow-control op skipped */\n");
                 sca_handled = 0;
                 break;
@@ -1064,8 +1101,6 @@ static int rsx_vp_decompile_impl(
         "    return Out;\n"
         "}\n");
 
-    (void)n_cond_skipped;
-    (void)n_flow_skipped;
     if (b.overflow) return vp_decompile_fail();
     out[b.len] = '\0';
     return instrs;

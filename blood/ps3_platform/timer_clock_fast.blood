@@ -41,6 +41,10 @@ pub fn native_plat_mul_div_u64(
     }
 
     let w = std.u64.mul_wide(a, b)
+    if w.hi == 0u64 {
+        out_q1[0u64] = w.lo / denom
+        return 0i32
+    }
     if w.hi >= denom {
         return -2i32
     }
@@ -157,22 +161,22 @@ pub fn native_plat_frametime_stats_f32(
         {
             return -1i32
         }
-        min_vec = std.simd.f32x8.select(v0 < min_vec, v0, min_vec)
-        min_vec = std.simd.f32x8.select(v1 < min_vec, v1, min_vec)
-        min_vec = std.simd.f32x8.select(v2 < min_vec, v2, min_vec)
-        min_vec = std.simd.f32x8.select(v3 < min_vec, v3, min_vec)
-        min_vec = std.simd.f32x8.select(v4 < min_vec, v4, min_vec)
-        min_vec = std.simd.f32x8.select(v5 < min_vec, v5, min_vec)
-        min_vec = std.simd.f32x8.select(v6 < min_vec, v6, min_vec)
-        min_vec = std.simd.f32x8.select(v7 < min_vec, v7, min_vec)
-        max_vec = std.simd.f32x8.select(v0 > max_vec, v0, max_vec)
-        max_vec = std.simd.f32x8.select(v1 > max_vec, v1, max_vec)
-        max_vec = std.simd.f32x8.select(v2 > max_vec, v2, max_vec)
-        max_vec = std.simd.f32x8.select(v3 > max_vec, v3, max_vec)
-        max_vec = std.simd.f32x8.select(v4 > max_vec, v4, max_vec)
-        max_vec = std.simd.f32x8.select(v5 > max_vec, v5, max_vec)
-        max_vec = std.simd.f32x8.select(v6 > max_vec, v6, max_vec)
-        max_vec = std.simd.f32x8.select(v7 > max_vec, v7, max_vec)
+        min_vec = std.simd.f32x8.min(min_vec, v0)
+        min_vec = std.simd.f32x8.min(min_vec, v1)
+        min_vec = std.simd.f32x8.min(min_vec, v2)
+        min_vec = std.simd.f32x8.min(min_vec, v3)
+        min_vec = std.simd.f32x8.min(min_vec, v4)
+        min_vec = std.simd.f32x8.min(min_vec, v5)
+        min_vec = std.simd.f32x8.min(min_vec, v6)
+        min_vec = std.simd.f32x8.min(min_vec, v7)
+        max_vec = std.simd.f32x8.max(max_vec, v0)
+        max_vec = std.simd.f32x8.max(max_vec, v1)
+        max_vec = std.simd.f32x8.max(max_vec, v2)
+        max_vec = std.simd.f32x8.max(max_vec, v3)
+        max_vec = std.simd.f32x8.max(max_vec, v4)
+        max_vec = std.simd.f32x8.max(max_vec, v5)
+        max_vec = std.simd.f32x8.max(max_vec, v6)
+        max_vec = std.simd.f32x8.max(max_vec, v7)
         sum = sum + std.simd.f32x8.reduce_add(v0)
         sum = sum + std.simd.f32x8.reduce_add(v1)
         sum = sum + std.simd.f32x8.reduce_add(v2)
@@ -195,14 +199,14 @@ pub fn native_plat_frametime_stats_f32(
         if m0 != 0xFFu32 || m1 != 0xFFu32 || m2 != 0xFFu32 || m3 != 0xFFu32 {
             return -1i32
         }
-        min_vec = std.simd.f32x8.select(v0 < min_vec, v0, min_vec)
-        min_vec = std.simd.f32x8.select(v1 < min_vec, v1, min_vec)
-        min_vec = std.simd.f32x8.select(v2 < min_vec, v2, min_vec)
-        min_vec = std.simd.f32x8.select(v3 < min_vec, v3, min_vec)
-        max_vec = std.simd.f32x8.select(v0 > max_vec, v0, max_vec)
-        max_vec = std.simd.f32x8.select(v1 > max_vec, v1, max_vec)
-        max_vec = std.simd.f32x8.select(v2 > max_vec, v2, max_vec)
-        max_vec = std.simd.f32x8.select(v3 > max_vec, v3, max_vec)
+        min_vec = std.simd.f32x8.min(min_vec, v0)
+        min_vec = std.simd.f32x8.min(min_vec, v1)
+        min_vec = std.simd.f32x8.min(min_vec, v2)
+        min_vec = std.simd.f32x8.min(min_vec, v3)
+        max_vec = std.simd.f32x8.max(max_vec, v0)
+        max_vec = std.simd.f32x8.max(max_vec, v1)
+        max_vec = std.simd.f32x8.max(max_vec, v2)
+        max_vec = std.simd.f32x8.max(max_vec, v3)
         sum = sum + std.simd.f32x8.reduce_add(v0)
         sum = sum + std.simd.f32x8.reduce_add(v1)
         sum = sum + std.simd.f32x8.reduce_add(v2)
@@ -217,10 +221,10 @@ pub fn native_plat_frametime_stats_f32(
         if m0 != 0xFFu32 || m1 != 0xFFu32 {
             return -1i32
         }
-        min_vec = std.simd.f32x8.select(v0 < min_vec, v0, min_vec)
-        min_vec = std.simd.f32x8.select(v1 < min_vec, v1, min_vec)
-        max_vec = std.simd.f32x8.select(v0 > max_vec, v0, max_vec)
-        max_vec = std.simd.f32x8.select(v1 > max_vec, v1, max_vec)
+        min_vec = std.simd.f32x8.min(min_vec, v0)
+        min_vec = std.simd.f32x8.min(min_vec, v1)
+        max_vec = std.simd.f32x8.max(max_vec, v0)
+        max_vec = std.simd.f32x8.max(max_vec, v1)
         sum = sum + std.simd.f32x8.reduce_add(v0)
         sum = sum + std.simd.f32x8.reduce_add(v1)
         i += 16u64
@@ -231,8 +235,8 @@ pub fn native_plat_frametime_stats_f32(
         if ok != 0xFFu32 {
             return -1i32
         }
-        min_vec = std.simd.f32x8.select(v < min_vec, v, min_vec)
-        max_vec = std.simd.f32x8.select(v > max_vec, v, max_vec)
+        min_vec = std.simd.f32x8.min(min_vec, v)
+        max_vec = std.simd.f32x8.max(max_vec, v)
         sum = sum + std.simd.f32x8.reduce_add(v)
         i += 8u64
     }

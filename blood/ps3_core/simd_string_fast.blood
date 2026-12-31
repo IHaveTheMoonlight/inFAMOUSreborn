@@ -28,80 +28,66 @@ pub fn native_core_find_byte_simd(data: [u8], len: u32, needle: u8) -> i32 {
     let needle_v = std.simd.u8x32.splat(needle)
     let i: u64 = 0u64
     while i + 256u64 <= n {
-        let a0 = std.simd.u8x32.load(data, i)
-        let m0 = std.simd.boolx32.bitmask(a0 == needle_v)
-        if m0 != 0u32 {
-            return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32()
-        }
-        let a1 = std.simd.u8x32.load(data, i + 32u64)
-        let m1 = std.simd.boolx32.bitmask(a1 == needle_v)
-        if m1 != 0u32 {
-            return (i + 32u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32()
-        }
-        let a2 = std.simd.u8x32.load(data, i + 64u64)
-        let m2 = std.simd.boolx32.bitmask(a2 == needle_v)
-        if m2 != 0u32 {
-            return (i + 64u64 + std.u32.trailing_zeros(m2).to_u64()).to_i32()
-        }
-        let a3 = std.simd.u8x32.load(data, i + 96u64)
-        let m3 = std.simd.boolx32.bitmask(a3 == needle_v)
-        if m3 != 0u32 {
-            return (i + 96u64 + std.u32.trailing_zeros(m3).to_u64()).to_i32()
-        }
-        let a4 = std.simd.u8x32.load(data, i + 128u64)
-        let m4 = std.simd.boolx32.bitmask(a4 == needle_v)
-        if m4 != 0u32 {
-            return (i + 128u64 + std.u32.trailing_zeros(m4).to_u64()).to_i32()
-        }
-        let a5 = std.simd.u8x32.load(data, i + 160u64)
-        let m5 = std.simd.boolx32.bitmask(a5 == needle_v)
-        if m5 != 0u32 {
-            return (i + 160u64 + std.u32.trailing_zeros(m5).to_u64()).to_i32()
-        }
-        let a6 = std.simd.u8x32.load(data, i + 192u64)
-        let m6 = std.simd.boolx32.bitmask(a6 == needle_v)
-        if m6 != 0u32 {
-            return (i + 192u64 + std.u32.trailing_zeros(m6).to_u64()).to_i32()
-        }
-        let a7 = std.simd.u8x32.load(data, i + 224u64)
-        let m7 = std.simd.boolx32.bitmask(a7 == needle_v)
-        if m7 != 0u32 {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i) == needle_v)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 32u64) == needle_v)
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 64u64) == needle_v)
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 96u64) == needle_v)
+        let m4 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 128u64) == needle_v)
+        let m5 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 160u64) == needle_v)
+        let m6 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 192u64) == needle_v)
+        let m7 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 224u64) == needle_v)
+        if (m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7) != 0u32 {
+            if m0 != 0u32 {
+                return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32()
+            }
+            if m1 != 0u32 {
+                return (i + 32u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32()
+            }
+            if m2 != 0u32 {
+                return (i + 64u64 + std.u32.trailing_zeros(m2).to_u64()).to_i32()
+            }
+            if m3 != 0u32 {
+                return (i + 96u64 + std.u32.trailing_zeros(m3).to_u64()).to_i32()
+            }
+            if m4 != 0u32 {
+                return (i + 128u64 + std.u32.trailing_zeros(m4).to_u64()).to_i32()
+            }
+            if m5 != 0u32 {
+                return (i + 160u64 + std.u32.trailing_zeros(m5).to_u64()).to_i32()
+            }
+            if m6 != 0u32 {
+                return (i + 192u64 + std.u32.trailing_zeros(m6).to_u64()).to_i32()
+            }
             return (i + 224u64 + std.u32.trailing_zeros(m7).to_u64()).to_i32()
         }
         i += 256u64
     }
     while i + 128u64 <= n {
-        let v0 = std.simd.u8x32.load(data, i)
-        let m0 = std.simd.boolx32.bitmask(v0 == needle_v)
-        if m0 != 0u32 {
-            return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32()
-        }
-        let v1 = std.simd.u8x32.load(data, i + 32u64)
-        let m1 = std.simd.boolx32.bitmask(v1 == needle_v)
-        if m1 != 0u32 {
-            return (i + 32u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32()
-        }
-        let v2 = std.simd.u8x32.load(data, i + 64u64)
-        let m2 = std.simd.boolx32.bitmask(v2 == needle_v)
-        if m2 != 0u32 {
-            return (i + 64u64 + std.u32.trailing_zeros(m2).to_u64()).to_i32()
-        }
-        let v3 = std.simd.u8x32.load(data, i + 96u64)
-        let m3 = std.simd.boolx32.bitmask(v3 == needle_v)
-        if m3 != 0u32 {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i) == needle_v)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 32u64) == needle_v)
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 64u64) == needle_v)
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 96u64) == needle_v)
+        if (m0 | m1 | m2 | m3) != 0u32 {
+            if m0 != 0u32 {
+                return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32()
+            }
+            if m1 != 0u32 {
+                return (i + 32u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32()
+            }
+            if m2 != 0u32 {
+                return (i + 64u64 + std.u32.trailing_zeros(m2).to_u64()).to_i32()
+            }
             return (i + 96u64 + std.u32.trailing_zeros(m3).to_u64()).to_i32()
         }
         i += 128u64
     }
     while i + 64u64 <= n {
-        let v0 = std.simd.u8x32.load(data, i)
-        let m0 = std.simd.boolx32.bitmask(v0 == needle_v)
-        if m0 != 0u32 {
-            return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32()
-        }
-        let v1 = std.simd.u8x32.load(data, i + 32u64)
-        let m1 = std.simd.boolx32.bitmask(v1 == needle_v)
-        if m1 != 0u32 {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i) == needle_v)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load(data, i + 32u64) == needle_v)
+        if (m0 | m1) != 0u32 {
+            if m0 != 0u32 {
+                return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32()
+            }
             return (i + 32u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32()
         }
         i += 64u64
@@ -146,40 +132,26 @@ pub fn native_core_ascii_to_lower_simd(src: [u8], mut dst: [u8], len: u32) -> i3
 
     let i: u64 = 0u64
     while i + 256u64 <= n {
-        let a0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i))
-        let a1 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 32u64))
-        let a2 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 64u64))
-        let a3 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 96u64))
-        let a4 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 128u64))
-        let a5 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 160u64))
-        let a6 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 192u64))
-        let a7 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 224u64))
-        std.simd.u8x32.store(a0, mut dst, i)
-        std.simd.u8x32.store(a1, mut dst, i + 32u64)
-        std.simd.u8x32.store(a2, mut dst, i + 64u64)
-        std.simd.u8x32.store(a3, mut dst, i + 96u64)
-        std.simd.u8x32.store(a4, mut dst, i + 128u64)
-        std.simd.u8x32.store(a5, mut dst, i + 160u64)
-        std.simd.u8x32.store(a6, mut dst, i + 192u64)
-        std.simd.u8x32.store(a7, mut dst, i + 224u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i)), mut dst, i)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 32u64)), mut dst, i + 32u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 64u64)), mut dst, i + 64u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 96u64)), mut dst, i + 96u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 128u64)), mut dst, i + 128u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 160u64)), mut dst, i + 160u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 192u64)), mut dst, i + 192u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 224u64)), mut dst, i + 224u64)
         i += 256u64
     }
     while i + 128u64 <= n {
-        let v0 = std.simd.u8x32.load(src, i)
-        let v1 = std.simd.u8x32.load(src, i + 32u64)
-        let v2 = std.simd.u8x32.load(src, i + 64u64)
-        let v3 = std.simd.u8x32.load(src, i + 96u64)
-        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v0), mut dst, i)
-        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v1), mut dst, i + 32u64)
-        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v2), mut dst, i + 64u64)
-        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v3), mut dst, i + 96u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i)), mut dst, i)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 32u64)), mut dst, i + 32u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 64u64)), mut dst, i + 64u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 96u64)), mut dst, i + 96u64)
         i += 128u64
     }
     while i + 64u64 <= n {
-        let v0 = std.simd.u8x32.load(src, i)
-        let v1 = std.simd.u8x32.load(src, i + 32u64)
-        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v0), mut dst, i)
-        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v1), mut dst, i + 32u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i)), mut dst, i)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(src, i + 32u64)), mut dst, i + 32u64)
         i += 64u64
     }
     while i + 32u64 <= n {

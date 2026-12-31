@@ -83,56 +83,80 @@ pub fn native_plat_frame_stats_us(
     }
 
     let sum: u64 = 0u64
+    let mask16 = std.simd.u32x8.splat(0xFFFFu32)
+    let shift16 = std.simd.u32x8.splat(16u32)
     let i: u64 = 0u64
     while i + 64u64 <= n {
+        let lo_acc = std.simd.u32x8.splat(0u32)
+        let hi_acc = std.simd.u32x8.splat(0u32)
         let v0 = std.simd.u32x8.load_slice(samples_us, i)
-        let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
-        let v2 = std.simd.u32x8.load_slice(samples_us, i + 16u64)
-        let v3 = std.simd.u32x8.load_slice(samples_us, i + 24u64)
-        let v4 = std.simd.u32x8.load_slice(samples_us, i + 32u64)
-        let v5 = std.simd.u32x8.load_slice(samples_us, i + 40u64)
-        let v6 = std.simd.u32x8.load_slice(samples_us, i + 48u64)
-        let v7 = std.simd.u32x8.load_slice(samples_us, i + 56u64)
         std.simd.u32x8.store_slice(v0, mut scratch, i)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v0 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v0 >> shift16)
+        let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
         std.simd.u32x8.store_slice(v1, mut scratch, i + 8u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v1 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v1 >> shift16)
+        let v2 = std.simd.u32x8.load_slice(samples_us, i + 16u64)
         std.simd.u32x8.store_slice(v2, mut scratch, i + 16u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v2 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v2 >> shift16)
+        let v3 = std.simd.u32x8.load_slice(samples_us, i + 24u64)
         std.simd.u32x8.store_slice(v3, mut scratch, i + 24u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v3 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v3 >> shift16)
+        let v4 = std.simd.u32x8.load_slice(samples_us, i + 32u64)
         std.simd.u32x8.store_slice(v4, mut scratch, i + 32u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v4 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v4 >> shift16)
+        let v5 = std.simd.u32x8.load_slice(samples_us, i + 40u64)
         std.simd.u32x8.store_slice(v5, mut scratch, i + 40u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v5 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v5 >> shift16)
+        let v6 = std.simd.u32x8.load_slice(samples_us, i + 48u64)
         std.simd.u32x8.store_slice(v6, mut scratch, i + 48u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v6 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v6 >> shift16)
+        let v7 = std.simd.u32x8.load_slice(samples_us, i + 56u64)
         std.simd.u32x8.store_slice(v7, mut scratch, i + 56u64)
-        sum += plat_tr_u32x8_sum64(v0)
-        sum += plat_tr_u32x8_sum64(v1)
-        sum += plat_tr_u32x8_sum64(v2)
-        sum += plat_tr_u32x8_sum64(v3)
-        sum += plat_tr_u32x8_sum64(v4)
-        sum += plat_tr_u32x8_sum64(v5)
-        sum += plat_tr_u32x8_sum64(v6)
-        sum += plat_tr_u32x8_sum64(v7)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v7 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v7 >> shift16)
+        sum += std.simd.u32x8.reduce_add(lo_acc).to_u64()
+            + (std.simd.u32x8.reduce_add(hi_acc).to_u64() << 16u64)
         i += 64u64
     }
     while i + 32u64 <= n {
+        let lo_acc = std.simd.u32x8.splat(0u32)
+        let hi_acc = std.simd.u32x8.splat(0u32)
         let v0 = std.simd.u32x8.load_slice(samples_us, i)
-        let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
-        let v2 = std.simd.u32x8.load_slice(samples_us, i + 16u64)
-        let v3 = std.simd.u32x8.load_slice(samples_us, i + 24u64)
         std.simd.u32x8.store_slice(v0, mut scratch, i)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v0 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v0 >> shift16)
+        let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
         std.simd.u32x8.store_slice(v1, mut scratch, i + 8u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v1 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v1 >> shift16)
+        let v2 = std.simd.u32x8.load_slice(samples_us, i + 16u64)
         std.simd.u32x8.store_slice(v2, mut scratch, i + 16u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v2 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v2 >> shift16)
+        let v3 = std.simd.u32x8.load_slice(samples_us, i + 24u64)
         std.simd.u32x8.store_slice(v3, mut scratch, i + 24u64)
-        sum += plat_tr_u32x8_sum64(v0)
-        sum += plat_tr_u32x8_sum64(v1)
-        sum += plat_tr_u32x8_sum64(v2)
-        sum += plat_tr_u32x8_sum64(v3)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v3 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v3 >> shift16)
+        sum += std.simd.u32x8.reduce_add(lo_acc).to_u64()
+            + (std.simd.u32x8.reduce_add(hi_acc).to_u64() << 16u64)
         i += 32u64
     }
     while i + 16u64 <= n {
         let v0 = std.simd.u32x8.load_slice(samples_us, i)
-        let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
         std.simd.u32x8.store_slice(v0, mut scratch, i)
+        let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
         std.simd.u32x8.store_slice(v1, mut scratch, i + 8u64)
-        sum += plat_tr_u32x8_sum64(v0)
-        sum += plat_tr_u32x8_sum64(v1)
+        let lo_sum = std.simd.u32x8.wrapping_add(v0 & mask16, v1 & mask16)
+        let hi_sum = std.simd.u32x8.wrapping_add(v0 >> shift16, v1 >> shift16)
+        sum += std.simd.u32x8.reduce_add(lo_sum).to_u64()
+            + (std.simd.u32x8.reduce_add(hi_sum).to_u64() << 16u64)
         i += 16u64
     }
     while i + 8u64 <= n {
@@ -160,26 +184,60 @@ pub fn native_plat_frame_stats_us(
     let low_sum: u64 = 0u64
     let low_idx = n - low_count
     while low_idx + 64u64 <= n {
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 8u64))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 16u64))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 24u64))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 32u64))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 40u64))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 48u64))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 56u64))
+        let lo_acc = std.simd.u32x8.splat(0u32)
+        let hi_acc = std.simd.u32x8.splat(0u32)
+        let v0 = std.simd.u32x8.load_slice(scratch, low_idx)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v0 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v0 >> shift16)
+        let v1 = std.simd.u32x8.load_slice(scratch, low_idx + 8u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v1 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v1 >> shift16)
+        let v2 = std.simd.u32x8.load_slice(scratch, low_idx + 16u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v2 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v2 >> shift16)
+        let v3 = std.simd.u32x8.load_slice(scratch, low_idx + 24u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v3 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v3 >> shift16)
+        let v4 = std.simd.u32x8.load_slice(scratch, low_idx + 32u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v4 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v4 >> shift16)
+        let v5 = std.simd.u32x8.load_slice(scratch, low_idx + 40u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v5 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v5 >> shift16)
+        let v6 = std.simd.u32x8.load_slice(scratch, low_idx + 48u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v6 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v6 >> shift16)
+        let v7 = std.simd.u32x8.load_slice(scratch, low_idx + 56u64)
+        lo_acc = std.simd.u32x8.wrapping_add(lo_acc, v7 & mask16)
+        hi_acc = std.simd.u32x8.wrapping_add(hi_acc, v7 >> shift16)
+        low_sum += std.simd.u32x8.reduce_add(lo_acc).to_u64()
+            + (std.simd.u32x8.reduce_add(hi_acc).to_u64() << 16u64)
         low_idx += 64u64
     }
     while low_idx + 32u64 <= n {
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 8u64))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 16u64))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 24u64))
+        let v0 = std.simd.u32x8.load_slice(scratch, low_idx)
+        let v1 = std.simd.u32x8.load_slice(scratch, low_idx + 8u64)
+        let v2 = std.simd.u32x8.load_slice(scratch, low_idx + 16u64)
+        let v3 = std.simd.u32x8.load_slice(scratch, low_idx + 24u64)
+        let lo_sum = std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.wrapping_add(v0 & mask16, v1 & mask16),
+            std.simd.u32x8.wrapping_add(v2 & mask16, v3 & mask16),
+        )
+        let hi_sum = std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.wrapping_add(v0 >> shift16, v1 >> shift16),
+            std.simd.u32x8.wrapping_add(v2 >> shift16, v3 >> shift16),
+        )
+        low_sum += std.simd.u32x8.reduce_add(lo_sum).to_u64()
+            + (std.simd.u32x8.reduce_add(hi_sum).to_u64() << 16u64)
         low_idx += 32u64
     }
     while low_idx + 16u64 <= n {
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx))
-        low_sum += plat_tr_u32x8_sum64(std.simd.u32x8.load_slice(scratch, low_idx + 8u64))
+        let v0 = std.simd.u32x8.load_slice(scratch, low_idx)
+        let v1 = std.simd.u32x8.load_slice(scratch, low_idx + 8u64)
+        let lo_sum = std.simd.u32x8.wrapping_add(v0 & mask16, v1 & mask16)
+        let hi_sum = std.simd.u32x8.wrapping_add(v0 >> shift16, v1 >> shift16)
+        low_sum += std.simd.u32x8.reduce_add(lo_sum).to_u64()
+            + (std.simd.u32x8.reduce_add(hi_sum).to_u64() << 16u64)
         low_idx += 16u64
     }
     while low_idx + 8u64 <= n {
@@ -299,6 +357,9 @@ pub fn native_plat_ticks_to_ns(ticks: u64, freq_hz: u64) -> u64 {
         return 0u64
     }
     let w = std.u64.mul_wide(ticks, PLAT_NS_PER_SEC)
+    if w.hi == 0u64 {
+        return w.lo / freq_hz
+    }
     if w.hi >= freq_hz {
         return 0xFFFFFFFFFFFFFFFFu64
     }

@@ -120,14 +120,15 @@ pub fn LogFilter.parse(spec: str) -> LogFilter {
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn LogFilter.level_for(f: LogFilter, module: str) -> LogLevel {
-    let matched: Option<LogLevel> = .None
-    for i in 0u64..f.rules.len() {
+    let i: u64 = f.rules.len()
+    while i > 0u64 {
+        i -= 1u64
         let r = f.rules[i]
         if std.text.eq_ignore_ascii_case(r.module, module) {
-            matched = .Some(r.level)
+            return r.level
         }
     }
-    matched ?? f.default_level
+    f.default_level
 }
 
 @inline(always)
@@ -730,6 +731,7 @@ pub fn FrontierTrace.progress(mut ft: FrontierTrace, frame: u32, now_qpc: u64) {
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn FrontierTrace.emit(

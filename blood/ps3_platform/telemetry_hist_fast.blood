@@ -274,6 +274,8 @@ pub fn native_plat_stutter_summary(
     }
 
     let sum: u64 = 0u64
+    let mask16 = std.simd.u32x8.splat(0xFFFFu32)
+    let shift16 = std.simd.u32x8.splat(16u32)
     let max_v0 = std.simd.u32x8.splat(0u32)
     let max_v1 = std.simd.u32x8.splat(0u32)
     let max_v2 = std.simd.u32x8.splat(0u32)
@@ -296,14 +298,30 @@ pub fn native_plat_stutter_summary(
         max_v1 = std.simd.u32x8.max(max_v1, v5)
         max_v2 = std.simd.u32x8.max(max_v2, v6)
         max_v3 = std.simd.u32x8.max(max_v3, v7)
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v0))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v1))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v2))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v3))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v4))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v5))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v6))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v7))
+        let lo_sum = std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.wrapping_add(
+                std.simd.u32x8.wrapping_add(v0 & mask16, v1 & mask16),
+                std.simd.u32x8.wrapping_add(v2 & mask16, v3 & mask16),
+            ),
+            std.simd.u32x8.wrapping_add(
+                std.simd.u32x8.wrapping_add(v4 & mask16, v5 & mask16),
+                std.simd.u32x8.wrapping_add(v6 & mask16, v7 & mask16),
+            ),
+        )
+        let hi_sum = std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.wrapping_add(
+                std.simd.u32x8.wrapping_add(v0 >> shift16, v1 >> shift16),
+                std.simd.u32x8.wrapping_add(v2 >> shift16, v3 >> shift16),
+            ),
+            std.simd.u32x8.wrapping_add(
+                std.simd.u32x8.wrapping_add(v4 >> shift16, v5 >> shift16),
+                std.simd.u32x8.wrapping_add(v6 >> shift16, v7 >> shift16),
+            ),
+        )
+        sum = sum.wrapping_add(
+            std.simd.u32x8.reduce_add(lo_sum).to_u64()
+                + (std.simd.u32x8.reduce_add(hi_sum).to_u64() << 16u64),
+        )
         i += 64u64
     }
     while i + 32u64 <= n {
@@ -315,10 +333,18 @@ pub fn native_plat_stutter_summary(
         max_v1 = std.simd.u32x8.max(max_v1, v1)
         max_v2 = std.simd.u32x8.max(max_v2, v2)
         max_v3 = std.simd.u32x8.max(max_v3, v3)
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v0))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v1))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v2))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v3))
+        let lo_sum = std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.wrapping_add(v0 & mask16, v1 & mask16),
+            std.simd.u32x8.wrapping_add(v2 & mask16, v3 & mask16),
+        )
+        let hi_sum = std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.wrapping_add(v0 >> shift16, v1 >> shift16),
+            std.simd.u32x8.wrapping_add(v2 >> shift16, v3 >> shift16),
+        )
+        sum = sum.wrapping_add(
+            std.simd.u32x8.reduce_add(lo_sum).to_u64()
+                + (std.simd.u32x8.reduce_add(hi_sum).to_u64() << 16u64),
+        )
         i += 32u64
     }
     while i + 16u64 <= n {
@@ -326,8 +352,12 @@ pub fn native_plat_stutter_summary(
         let v1 = std.simd.u32x8.load_slice(frame_us, i + 8u64)
         max_v0 = std.simd.u32x8.max(max_v0, v0)
         max_v1 = std.simd.u32x8.max(max_v1, v1)
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v0))
-        sum = sum.wrapping_add(plat_hist_u32x8_sum64(v1))
+        let lo_sum = std.simd.u32x8.wrapping_add(v0 & mask16, v1 & mask16)
+        let hi_sum = std.simd.u32x8.wrapping_add(v0 >> shift16, v1 >> shift16)
+        sum = sum.wrapping_add(
+            std.simd.u32x8.reduce_add(lo_sum).to_u64()
+                + (std.simd.u32x8.reduce_add(hi_sum).to_u64() << 16u64),
+        )
         i += 16u64
     }
     while i + 8u64 <= n {

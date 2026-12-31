@@ -19,6 +19,9 @@ pub const MS_PER_SEC: u64 = 1_000u64
 pub fn mul_div_u64(x: u64, num: u64, den: u64) -> u64 {
     if den == 0u64 { return 0u64 }
     let w = std.u64.mul_wide(x, num)
+    if w.hi == 0u64 {
+        return w.lo / den
+    }
     if w.hi >= den {
         return 0xFFFFFFFFFFFFFFFFu64
     }

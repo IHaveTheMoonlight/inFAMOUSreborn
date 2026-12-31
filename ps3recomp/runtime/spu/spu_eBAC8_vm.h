@@ -38,6 +38,73 @@ static inline __attribute__((always_inline)) __m128 eB_ss(float f) {
 #endif
 }
 
+/* Packed constant vectors share one 32B-aligned base instead of rematerializing
+ * scalar broadcast constants in the vector loops. 8-lane fields also serve the
+ * 128-bit paths through their naturally aligned low half. */
+typedef struct __attribute__((aligned(32))) {
+    uint32_t xfq_hi[8];
+    uint32_t xfq_lo[8];
+    uint32_t fmin[8];
+    uint32_t c190[8];
+    uint32_t c1[8];
+    uint32_t c32[8];
+    uint32_t c_ff[8];
+    uint32_t mask_3f[8];
+    uint32_t mask_fffffc00[8];
+    uint32_t mask_3ff[8];
+    uint32_t mask_7ffff[8];
+    uint32_t flt_one[8];
+    uint32_t flt_half[8];
+    uint32_t c33[8];
+    uint32_t c35[8];
+    uint32_t fix1[8];
+    uint32_t fix33[8];
+    uint32_t fix35[8];
+    uint32_t lut_even[32];
+} eB_consts_t;
+static const eB_consts_t eB_k = {
+    { 0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu,
+      0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu },
+    { 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu,
+      0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu },
+    { 0x00800000u, 0x00800000u, 0x00800000u, 0x00800000u,
+      0x00800000u, 0x00800000u, 0x00800000u, 0x00800000u },
+    { 190u, 190u, 190u, 190u, 190u, 190u, 190u, 190u },
+    { 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u },
+    { 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u },
+    { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu },
+    { 0x3Fu, 0x3Fu, 0x3Fu, 0x3Fu, 0x3Fu, 0x3Fu, 0x3Fu, 0x3Fu },
+    { 0xFFFFFC00u, 0xFFFFFC00u, 0xFFFFFC00u, 0xFFFFFC00u,
+      0xFFFFFC00u, 0xFFFFFC00u, 0xFFFFFC00u, 0xFFFFFC00u },
+    { 0x3FFu, 0x3FFu, 0x3FFu, 0x3FFu, 0x3FFu, 0x3FFu, 0x3FFu, 0x3FFu },
+    { 0x7FFFFu, 0x7FFFFu, 0x7FFFFu, 0x7FFFFu,
+      0x7FFFFu, 0x7FFFFu, 0x7FFFFu, 0x7FFFFu },
+    { 0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u,
+      0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u },
+    { 0x3F000000u, 0x3F000000u, 0x3F000000u, 0x3F000000u,
+      0x3F000000u, 0x3F000000u, 0x3F000000u, 0x3F000000u },
+    { 33u, 33u, 33u, 33u, 33u, 33u, 33u, 33u },
+    { 35u, 35u, 35u, 35u, 35u, 35u, 35u, 35u },
+    { 0x350160u ^ 0x34E954u, 0x350160u ^ 0x34E954u, 0x350160u ^ 0x34E954u, 0x350160u ^ 0x34E954u,
+      0x350160u ^ 0x34E954u, 0x350160u ^ 0x34E954u, 0x350160u ^ 0x34E954u, 0x350160u ^ 0x34E954u },
+    { 0x7FFDF4u ^ 0x7FD1DEu, 0x7FFDF4u ^ 0x7FD1DEu, 0x7FFDF4u ^ 0x7FD1DEu, 0x7FFDF4u ^ 0x7FD1DEu,
+      0x7FFDF4u ^ 0x7FD1DEu, 0x7FFDF4u ^ 0x7FD1DEu, 0x7FFDF4u ^ 0x7FD1DEu, 0x7FFDF4u ^ 0x7FD1DEu },
+    { 0x7859C8u ^ 0x783DBAu, 0x7859C8u ^ 0x783DBAu, 0x7859C8u ^ 0x783DBAu, 0x7859C8u ^ 0x783DBAu,
+      0x7859C8u ^ 0x783DBAu, 0x7859C8u ^ 0x783DBAu, 0x7859C8u ^ 0x783DBAu, 0x7859C8u ^ 0x783DBAu },
+    {
+        0x350160, 0x2F993D, 0x2AA523, 0x26190D, 0x21E4F9, 0x1E00E9, 0x1A5CD9, 0x16F8CB,
+        0x13CCC0, 0x10CCB3, 0x0E00AA, 0x0B58A1, 0x08D498, 0x067491, 0x043089, 0x020C83,
+        0x7FFDF4, 0x7859C8, 0x71559C, 0x6AE57C, 0x64F561, 0x5F7149, 0x5A4D33, 0x55811F,
+        0x51050F, 0x4CC8FE, 0x48D0F0, 0x4510E4, 0x4180D7, 0x3E24CC, 0x3AF4C3, 0x37E8BA
+    }
+};
+
+static inline __attribute__((always_inline)) const eB_consts_t* eB_kp(void) {
+    const eB_consts_t* p = &eB_k;
+    __asm__("" : "+r"(p));
+    return p;
+}
+
 static inline __attribute__((always_inline)) float eB_rd_f32_raw(const uint8_t* p) {
     uint32_t v; memcpy(&v, p, 4);
     v = __builtin_bswap32(v);
@@ -64,8 +131,16 @@ static inline __attribute__((always_inline)) void eB_prefetch_ls(
 /* Pure-XMM SSE4.1 xfloat clamp (zero GPR<->XMM domain-crossing stalls; bit-exact with spu__xfq). */
 static inline __attribute__((always_inline)) __m128 eB_xfq_v(__m128 v) {
     __m128i x = _mm_castps_si128(v);
-    x = _mm_min_epu32(x, _mm_set1_epi32((int)0xFF7FFFFFu));
-    x = _mm_min_epi32(x, _mm_set1_epi32(0x7F7FFFFF));
+#if defined(__AVX2__)
+    /* AVX2 scalar loops keep the two masks in registers; the opaque base
+     * pointer only pays off in the 128-bit vector loops and SSE4.1 code. */
+    x = _mm_min_epu32(x, _mm_load_si128((const __m128i*)eB_k.xfq_hi));
+    x = _mm_min_epi32(x, _mm_load_si128((const __m128i*)eB_k.xfq_lo));
+#else
+    const eB_consts_t* k = eB_kp();
+    x = _mm_min_epu32(x, _mm_load_si128((const __m128i*)k->xfq_hi));
+    x = _mm_min_epi32(x, _mm_load_si128((const __m128i*)k->xfq_lo));
+#endif
     return _mm_castsi128_ps(x);
 }
 
@@ -76,20 +151,48 @@ static inline __attribute__((always_inline)) float eB_xfq1(float f) {
 /* Positive-only xfloat clamp: squares and sums of squares are always
  * nonnegative finite/inf (never NaN), so xfq reduces to one signed-min. */
 static inline __attribute__((always_inline)) float eB_xfq_pos1(float f) {
+    const eB_consts_t* k = eB_kp();
     __m128i x = _mm_castps_si128(eB_ss(f));
-    x = _mm_min_epi32(x, _mm_set1_epi32(0x7F7FFFFF));
+    x = _mm_min_epi32(x, _mm_load_si128((const __m128i*)k->xfq_lo));
     return _mm_cvtss_f32(_mm_castsi128_ps(x));
 }
 static inline __attribute__((always_inline)) __m128 eB_xfq_pos4(__m128 v) {
+    const eB_consts_t* k = eB_kp();
     __m128i x = _mm_castps_si128(v);
-    x = _mm_min_epi32(x, _mm_set1_epi32(0x7F7FFFFF));
+    x = _mm_min_epi32(x, _mm_load_si128((const __m128i*)k->xfq_lo));
     return _mm_castsi128_ps(x);
 }
 #if defined(__AVX2__)
 static inline __attribute__((always_inline)) __m256 eB_xfq_pos8(__m256 v) {
+    const eB_consts_t* k = eB_kp();
     __m256i x = _mm256_castps_si256(v);
-    x = _mm256_min_epi32(x, _mm256_set1_epi32(0x7F7FFFFF));
+    x = _mm256_min_epi32(x, _mm256_load_si256((const __m256i*)k->xfq_lo));
     return _mm256_castsi256_ps(x);
+}
+#endif
+
+/* Exact packed max: GCC 15 lowers _mm_max_ps/_mm256_max_ps to cmp+blend;
+ * force the single hardware max instruction (finite-d2 inputs, bit-identical). */
+static inline __attribute__((always_inline)) __m128 eB_maxps(__m128 a, __m128 b) {
+#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__AVX__)
+    __asm__("vmaxps %1, %0, %0" : "+x"(a) : "x"(b));
+#else
+    __asm__("maxps %1, %0" : "+x"(a) : "x"(b));
+#endif
+    return a;
+#else
+    return _mm_max_ps(a, b);
+#endif
+}
+#if defined(__AVX2__)
+static inline __attribute__((always_inline)) __m256 eB_maxps256(__m256 a, __m256 b) {
+#if defined(__GNUC__) && !defined(__clang__)
+    __asm__("vmaxps %1, %0, %0" : "+x"(a) : "x"(b));
+    return a;
+#else
+    return _mm256_max_ps(a, b);
+#endif
 }
 #endif
 
@@ -274,9 +377,10 @@ static inline __attribute__((always_inline)) float eB_sqrt_d2_exact(float d2) {
 
 #if defined(__AVX2__)
 static inline __attribute__((always_inline)) __m256 eB_xfq8(__m256 v) {
+    const eB_consts_t* k = eB_kp();
     __m256i x = _mm256_castps_si256(v);
-    x = _mm256_min_epu32(x, _mm256_set1_epi32((int)0xFF7FFFFFu));
-    x = _mm256_min_epi32(x, _mm256_set1_epi32(0x7F7FFFFF));
+    x = _mm256_min_epu32(x, _mm256_load_si256((const __m256i*)k->xfq_hi));
+    x = _mm256_min_epi32(x, _mm256_load_si256((const __m256i*)k->xfq_lo));
     return _mm256_castsi256_ps(x);
 }
 #endif
@@ -284,47 +388,49 @@ static inline __attribute__((always_inline)) __m256 eB_xfq8(__m256 v) {
 #if defined(__AVX2__) && defined(__FMA__)
 
 static inline __attribute__((always_inline)) __m256i eB_frsqest_lut8(__m256i idx) {
-    static const __attribute__((aligned(32))) uint32_t k_even[32] = {
-        0x350160, 0x2F993D, 0x2AA523, 0x26190D, 0x21E4F9, 0x1E00E9, 0x1A5CD9, 0x16F8CB,
-        0x13CCC0, 0x10CCB3, 0x0E00AA, 0x0B58A1, 0x08D498, 0x067491, 0x043089, 0x020C83,
-        0x7FFDF4, 0x7859C8, 0x71559C, 0x6AE57C, 0x64F561, 0x5F7149, 0x5A4D33, 0x55811F,
-        0x51050F, 0x4CC8FE, 0x48D0F0, 0x4510E4, 0x4180D7, 0x3E24CC, 0x3AF4C3, 0x37E8BA
-    };
+    const eB_consts_t* k = eB_kp();
     const __m256i idx2 = _mm256_srli_epi32(idx, 1);
-    const __m256 r0 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_even[0]),  idx2);
-    const __m256 r1 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_even[8]),  idx2);
-    const __m256 r2 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_even[16]), idx2);
-    const __m256 r3 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_even[24]), idx2);
+    const __m256 r0 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k->lut_even[0]),  idx2);
+    const __m256 r1 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k->lut_even[8]),  idx2);
+    const __m256 r2 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k->lut_even[16]), idx2);
+    const __m256 r3 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k->lut_even[24]), idx2);
     const __m256 b3 = _mm256_castsi256_ps(_mm256_slli_epi32(idx2, 28));
     const __m256 b4 = _mm256_castsi256_ps(_mm256_slli_epi32(idx2, 27));
     __m256i res = _mm256_castps_si256(_mm256_blendv_ps(
         _mm256_blendv_ps(r0, r1, b3),
         _mm256_blendv_ps(r2, r3, b3), b4));
-    res = _mm256_xor_si256(res, _mm256_and_si256(_mm256_cmpeq_epi32(idx, _mm256_set1_epi32(1)),  _mm256_set1_epi32(0x350160 ^ 0x34E954)));
-    res = _mm256_xor_si256(res, _mm256_and_si256(_mm256_cmpeq_epi32(idx, _mm256_set1_epi32(33)), _mm256_set1_epi32(0x7FFDF4 ^ 0x7FD1DE)));
-    res = _mm256_xor_si256(res, _mm256_and_si256(_mm256_cmpeq_epi32(idx, _mm256_set1_epi32(35)), _mm256_set1_epi32(0x7859C8 ^ 0x783DBA)));
+    res = _mm256_xor_si256(res, _mm256_and_si256(
+        _mm256_cmpeq_epi32(idx, _mm256_load_si256((const __m256i*)k->c1)),
+        _mm256_load_si256((const __m256i*)k->fix1)));
+    res = _mm256_xor_si256(res, _mm256_and_si256(
+        _mm256_cmpeq_epi32(idx, _mm256_load_si256((const __m256i*)k->c33)),
+        _mm256_load_si256((const __m256i*)k->fix33)));
+    res = _mm256_xor_si256(res, _mm256_and_si256(
+        _mm256_cmpeq_epi32(idx, _mm256_load_si256((const __m256i*)k->c35)),
+        _mm256_load_si256((const __m256i*)k->fix35)));
     return res;
 }
 
 /* Branchless 8-lane exact SPU sqrt(d2) matching eB_sqrt_exact for ALL float32 values. */
 static inline __attribute__((always_inline)) __m256 eB_sqrt8_ax(__m256 ax) {
-    const __m256 fmin = _mm256_castsi256_ps(_mm256_set1_epi32(0x00800000));
+    const eB_consts_t* k = eB_kp();
+    const __m256 fmin = _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)k->fmin));
     const __m256 gt   = _mm256_cmp_ps(ax, fmin, _CMP_GT_OQ);
     const __m256i bits = _mm256_castps_si256(ax);
-    const __m256i exp  = _mm256_and_si256(_mm256_srli_epi32(bits, 23), _mm256_set1_epi32(0xFF));
-    const __m256i rexp = _mm256_sub_epi32(_mm256_set1_epi32(190),
-                                          _mm256_srli_epi32(_mm256_add_epi32(exp, _mm256_set1_epi32(1)), 1));
-    const __m256i rfr  = eB_frsqest_lut8(_mm256_and_si256(_mm256_srli_epi32(bits, 18), _mm256_set1_epi32(0x3F)));
+    const __m256i exp  = _mm256_and_si256(_mm256_srli_epi32(bits, 23), _mm256_load_si256((const __m256i*)k->c_ff));
+    const __m256i rexp = _mm256_sub_epi32(_mm256_load_si256((const __m256i*)k->c190),
+                                          _mm256_srli_epi32(_mm256_add_epi32(exp, _mm256_load_si256((const __m256i*)k->c1)), 1));
+    const __m256i rfr  = eB_frsqest_lut8(_mm256_and_si256(_mm256_srli_epi32(bits, 18), _mm256_load_si256((const __m256i*)k->mask_3f)));
     const __m256i est  = _mm256_or_si256(_mm256_slli_epi32(rexp, 23), rfr);
     /* For exp in [1, 254], rexp is strictly in [63, 189] (always inside spu_fi fast range [14, 244]). */
-    const __m256 base = _mm256_castsi256_ps(_mm256_and_si256(est, _mm256_set1_epi32((int)0xFFFFFC00u)));
-    const __m256 p2   = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(rexp, _mm256_set1_epi32(32)), 23));
-    const __m256 step = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(est, _mm256_set1_epi32(0x3FF))), p2);
-    const __m256 fy   = _mm256_cvtepi32_ps(_mm256_and_si256(bits, _mm256_set1_epi32(0x7FFFF)));
+    const __m256 base = _mm256_castsi256_ps(_mm256_and_si256(est, _mm256_load_si256((const __m256i*)k->mask_fffffc00)));
+    const __m256 p2   = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(rexp, _mm256_load_si256((const __m256i*)k->c32)), 23));
+    const __m256 step = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(est, _mm256_load_si256((const __m256i*)k->mask_3ff))), p2);
+    const __m256 fy   = _mm256_cvtepi32_ps(_mm256_and_si256(bits, _mm256_load_si256((const __m256i*)k->mask_7ffff)));
     const __m256 y    = _mm256_sub_ps(base, _mm256_mul_ps(step, fy));
     const __m256 y2   = _mm256_mul_ps(y, y);
-    const __m256 hy   = _mm256_mul_ps(y, _mm256_set1_ps(0.5f));
-    const __m256 err  = _mm256_fnmadd_ps(ax, y2, _mm256_set1_ps(1.0f));
+    const __m256 hy   = _mm256_mul_ps(y, _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)k->flt_half)));
+    const __m256 err  = _mm256_fnmadd_ps(ax, y2, _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)k->flt_one)));
     const __m256 out  = _mm256_mul_ps(_mm256_fmadd_ps(err, hy, y), ax);
     return _mm256_and_ps(gt, out);
 }
@@ -332,35 +438,37 @@ static inline __attribute__((always_inline)) __m256 eB_sqrt8_exact(__m256 d2) {
     return eB_sqrt8_ax(eB_xfq8(d2));
 }
 static inline __attribute__((always_inline)) __m256 eB_sqrt8_d2_exact(__m256 d2) {
+    const eB_consts_t* k = eB_kp();
     const __m256 ax = _mm256_castsi256_ps(
-        _mm256_min_epi32(_mm256_castps_si256(d2), _mm256_set1_epi32(0x7F7FFFFF)));
+        _mm256_min_epi32(_mm256_castps_si256(d2), _mm256_load_si256((const __m256i*)k->xfq_lo)));
     return eB_sqrt8_ax(ax);
 }
 #endif
 
 static inline __attribute__((always_inline)) __m128 eB_sqrt4_ax(__m128 ax) {
-    const __m128 fmin  = _mm_castsi128_ps(_mm_set1_epi32(0x00800000));
+    const eB_consts_t* k = eB_kp();
+    const __m128 fmin  = _mm_castsi128_ps(_mm_load_si128((const __m128i*)k->fmin));
     const __m128 gt    = _mm_cmpgt_ps(ax, fmin);
     const __m128i bits = _mm_castps_si128(ax);
-    const __m128i exp  = _mm_and_si128(_mm_srli_epi32(bits, 23), _mm_set1_epi32(0xFF));
-    const __m128i rexp = _mm_sub_epi32(_mm_set1_epi32(190),
-                                       _mm_srli_epi32(_mm_add_epi32(exp, _mm_set1_epi32(1)), 1));
-    const __m128i ridx = _mm_and_si128(_mm_srli_epi32(bits, 18), _mm_set1_epi32(0x3F));
+    const __m128i exp  = _mm_and_si128(_mm_srli_epi32(bits, 23), _mm_load_si128((const __m128i*)k->c_ff));
+    const __m128i rexp = _mm_sub_epi32(_mm_load_si128((const __m128i*)k->c190),
+                                       _mm_srli_epi32(_mm_add_epi32(exp, _mm_load_si128((const __m128i*)k->c1)), 1));
+    const __m128i ridx = _mm_and_si128(_mm_srli_epi32(bits, 18), _mm_load_si128((const __m128i*)k->mask_3f));
     const __m128i rfr  = _mm_setr_epi32(
         (int)spu_frsqest_fraction_lut[_mm_extract_epi32(ridx, 0)],
         (int)spu_frsqest_fraction_lut[_mm_extract_epi32(ridx, 1)],
         (int)spu_frsqest_fraction_lut[_mm_extract_epi32(ridx, 2)],
         (int)spu_frsqest_fraction_lut[_mm_extract_epi32(ridx, 3)]);
     const __m128i est  = _mm_or_si128(_mm_slli_epi32(rexp, 23), rfr);
-    const __m128 base  = _mm_castsi128_ps(_mm_and_si128(est, _mm_set1_epi32((int)0xFFFFFC00u)));
-    const __m128 p2    = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(rexp, _mm_set1_epi32(32)), 23));
-    const __m128 step  = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(est, _mm_set1_epi32(0x3FF))), p2);
-    const __m128 fy    = _mm_cvtepi32_ps(_mm_and_si128(bits, _mm_set1_epi32(0x7FFFF)));
+    const __m128 base  = _mm_castsi128_ps(_mm_and_si128(est, _mm_load_si128((const __m128i*)k->mask_fffffc00)));
+    const __m128 p2    = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(rexp, _mm_load_si128((const __m128i*)k->c32)), 23));
+    const __m128 step  = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(est, _mm_load_si128((const __m128i*)k->mask_3ff))), p2);
+    const __m128 fy    = _mm_cvtepi32_ps(_mm_and_si128(bits, _mm_load_si128((const __m128i*)k->mask_7ffff)));
     const __m128 y     = _mm_sub_ps(base, _mm_mul_ps(step, fy));
     const __m128 y2    = _mm_mul_ps(y, y);
-    const __m128 hy    = _mm_mul_ps(y, _mm_set1_ps(0.5f));
+    const __m128 hy    = _mm_mul_ps(y, _mm_castsi128_ps(_mm_load_si128((const __m128i*)k->flt_half)));
 #if defined(__FMA__)
-    const __m128 err   = _mm_fnmadd_ps(ax, y2, _mm_set1_ps(1.0f));
+    const __m128 err   = _mm_fnmadd_ps(ax, y2, _mm_castsi128_ps(_mm_load_si128((const __m128i*)k->flt_one)));
     const __m128 out   = _mm_mul_ps(_mm_fmadd_ps(err, hy, y), ax);
 #else
     float fax[4], fy2[4], fhy[4], fyv[4], fout[4];
@@ -377,8 +485,9 @@ static inline __attribute__((always_inline)) __m128 eB_sqrt4_exact(__m128 d2) {
     return eB_sqrt4_ax(spu__xfq(d2));
 }
 static inline __attribute__((always_inline)) __m128 eB_sqrt4_d2_exact(__m128 d2) {
+    const eB_consts_t* k = eB_kp();
     const __m128 ax = _mm_castsi128_ps(
-        _mm_min_epi32(_mm_castps_si128(d2), _mm_set1_epi32(0x7F7FFFFF)));
+        _mm_min_epi32(_mm_castps_si128(d2), _mm_load_si128((const __m128i*)k->xfq_lo)));
     return eB_sqrt4_ax(ax);
 }
 
@@ -609,6 +718,10 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
     if (__builtin_expect(n > 8192u || ptr + n * 8u > SPU_LS_SIZE, 0)) return 0;
 
     const uint8_t* p = ls + ptr;
+    /* Segment lengths are <= sqrt(FLT_MAX) < 2e19 and n <= 8192, so an initial
+     * |acc| < 1e36 guarantees every intermediate |acc| < 1e37: xfq is the
+     * identity throughout the loop. Hoist the guard out of the block loop. */
+    const int fast_acc = fabsf(acc) < 1e36f;
 
 #if defined(__AVX2__) && defined(__FMA__)
     const __m256i v_bswap = _mm256_setr_epi8(
@@ -656,7 +769,7 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
             /* Each segment length is <= sqrt(FLT_MAX) < 2e19, so when |acc| < 1e37
              * no intermediate sum can overflow and xfq is the identity: accumulate
              * in exact sequential order without the per-lane clamp chain. */
-            if (__builtin_expect(fabsf(_mm_cvtss_f32(accv)) < 1e37f, 1)) {
+            if (__builtin_expect(fast_acc, 1)) {
                 accv = _mm_add_ss(accv, lo);
                 accv = _mm_add_ss(accv, _mm_shuffle_ps(lo, lo, 0x55));
                 accv = _mm_add_ss(accv, _mm_shuffle_ps(lo, lo, 0xAA));
@@ -703,7 +816,7 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
         const __m128 lens = eB_sqrt4_d2_exact(d2);
 
         if (__builtin_expect((i_start < i || i_start >= i + 4) && (i_end >= i + 4), 1)) {
-            if (__builtin_expect(fabsf(_mm_cvtss_f32(accv)) < 1e37f, 1)) {
+            if (__builtin_expect(fast_acc, 1)) {
                 accv = _mm_add_ss(accv, lens);
                 accv = _mm_add_ss(accv, _mm_shuffle_ps(lens, lens, 0x55));
                 accv = _mm_add_ss(accv, _mm_shuffle_ps(lens, lens, 0xAA));
@@ -789,7 +902,7 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
         const __m256 d2   = _mm256_add_ps(eB_xfq_pos8(_mm256_mul_ps(dx_x, dx_x)), eB_xfq_pos8(_mm256_mul_ps(dy_x, dy_x)));
         const __m256 d2_x = eB_xfq_pos8(d2);
         v_ovf  = _mm256_or_ps(v_ovf, _mm256_cmp_ps(d2_x, d2, _CMP_NEQ_OQ));
-        v_bmax = _mm256_max_ps(v_bmax, d2_x);
+        v_bmax = eB_maxps256(v_bmax, d2_x);
     }
     if (__builtin_expect(_mm256_movemask_ps(v_ovf) != 0, 0)) {
         p = ls + ptr0 + 4u;
@@ -819,7 +932,7 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
         const __m128 d2   = _mm_add_ps(eB_xfq_pos4(_mm_mul_ps(dx_x, dx_x)), eB_xfq_pos4(_mm_mul_ps(dy_x, dy_x)));
         const __m128 d2_x = eB_xfq_pos4(d2);
         v_ovf  = _mm_or_ps(v_ovf, _mm_cmpneq_ps(d2_x, d2));
-        v_bmax = _mm_max_ps(v_bmax, d2_x);
+        v_bmax = eB_maxps(v_bmax, d2_x);
     }
     if (__builtin_expect(_mm_movemask_ps(v_ovf) != 0, 0)) {
         p = ls + ptr0 + 4u;

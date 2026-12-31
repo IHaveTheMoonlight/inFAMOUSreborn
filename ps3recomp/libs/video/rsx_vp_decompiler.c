@@ -155,6 +155,15 @@ VP_INLINE void out_bytes(Out* o, const char* s, u32 n)
     }
 }
 
+/* Table fragments and write masks are all <= 63 bytes, so the hot emitter can
+ * skip the long-fragment branch and out_long call. */
+VP_INLINE void out_frag(Out* o, const char* s, u32 n)
+{
+    if (VP_UNLIKELY(o->len + n >= o->cap)) { o->overflow = 1; return; }
+    copy_small(o->p + o->len, s, n);
+    o->len += n;
+}
+
 /* Append one formatted source/operand expression from a fixed 40-byte
  * scratch buffer. Head/tail overlapping copies handle short lengths with one
  * or two unaligned moves and never read or write past the logical length, so
@@ -207,6 +216,9 @@ static const char VP_DIG2[201] =
     "80818283848586878889"
     "90919293949596979899";
 
+/* Source operand indices are at most 1023 (10-bit const_src), inputs 15 and
+ * temps 31; the bounded conversion avoids a dead decimal-division loop at
+ * every inlined call site. */
 VP_INLINE u32 u32_to_str(char* d, u32 v)
 {
     if (v < 10u) {
@@ -218,27 +230,32 @@ VP_INLINE u32 u32_to_str(char* d, u32 v)
         d[0] = s[0]; d[1] = s[1];
         return 2u;
     }
-    if (v < 10000u) {
+    if (v < 1000u) {
         const u32 q = v / 100u;
         const u32 r = v - q * 100u;
         const char* ls = VP_DIG2 + (r << 1);
-        if (q < 10u) {
-            d[0] = (char)('0' + q);
-            d[1] = ls[0]; d[2] = ls[1];
-            return 3u;
-        }
-        const char* hs = VP_DIG2 + (q << 1);
-        d[0] = hs[0]; d[1] = hs[1]; d[2] = ls[0]; d[3] = ls[1];
-        return 4u;
+        d[0] = (char)('0' + q);
+        d[1] = ls[0]; d[2] = ls[1];
+        return 3u;
     }
+    /* 1000..1023 */
+    const char* ls = VP_DIG2 + ((v - 1000u) << 1);
+    d[0] = '1'; d[1] = '0'; d[2] = ls[0]; d[3] = ls[1];
+    return 4u;
+}
+
+VP_COLD_NOINLINE static void out_u32_long(Out* o, u32 v)
+{
     char tmp[10];
     u32 n = 0;
     while (v) {
         tmp[n++] = (char)('0' + (v % 10u));
         v /= 10u;
     }
+    if (VP_UNLIKELY(o->len + n >= o->cap)) { o->overflow = 1; return; }
+    char* d = o->p + o->len;
     for (u32 i = 0; i < n; i++) d[i] = tmp[n - 1u - i];
-    return n;
+    o->len += n;
 }
 
 VP_INLINE void out_u32(Out* o, u32 v)
@@ -275,16 +292,7 @@ VP_INLINE void out_u32(Out* o, u32 v)
         o->len += 4u;
         return;
     }
-    char tmp[10];
-    u32 n = 0;
-    while (v) {
-        tmp[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    }
-    if (VP_UNLIKELY(o->len + n >= o->cap)) { o->overflow = 1; return; }
-    char* d = o->p + o->len;
-    for (u32 i = 0; i < n; i++) d[i] = tmp[n - 1u - i];
-    o->len += n;
+    out_u32_long(o, v);
 }
 
 VP_INLINE void out_i32(Out* o, int v)
@@ -758,6 +766,21 @@ int rsx_vp_decompile_compact_ex(
         ucode, max_bytes, vtex_mask, 1, input_mask, out, out_size);
 }
 
+/* First flow-control slot lazily initialises the leader table; marking is
+ * cold (branching VP programs are rare) and kept out of the unrolled scan. */
+VP_COLD_NOINLINE static void vp_mark_flow_slot(u8* leader, int* has_flow,
+                                               u32 slot, const u8* ip, u32 e3)
+{
+    if (!*has_flow) {
+        memset(leader, 0, RSX_VP_MAX_INSTR + 1);
+        leader[0] = 1;
+        *has_flow = 1;
+    }
+    const u32 t = vp_branch_target(rd_le(ip), rd_le(ip + 8), e3);
+    if (t < RSX_VP_MAX_INSTR) leader[t] = 1;
+    leader[slot + 1] = 1;
+}
+
 static int rsx_vp_decompile_impl(
     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
     u32 input_mask, char* out, u32 out_size)
@@ -789,16 +812,8 @@ static int rsx_vp_decompile_impl(
             const u8* ip = ucode + ((kk) << 4); \
             const u32 e3 = rd_le(ip + 12); \
             const u32 so = (rd_le(ip + 4) >> 27) & 0x1F; \
-            if (vp_is_flow(so)) { \
-                if (!has_flow) { \
-                    memset(leader, 0, sizeof leader); \
-                    leader[0] = 1; \
-                    has_flow = 1; \
-                } \
-                const u32 t = vp_branch_target(rd_le(ip), rd_le(ip + 8), e3); \
-                if (t < RSX_VP_MAX_INSTR) leader[t] = 1; \
-                leader[(kk) + 1] = 1; \
-            } \
+            if (vp_is_flow(so)) \
+                vp_mark_flow_slot(leader, &has_flow, (kk), ip, e3); \
             if (e3 & 1u) goto vp_scan_done; \
         } while (0)
         while (k + 3u < lim) {
@@ -964,17 +979,8 @@ vp_scan_done: ;
         char A[40], B[40], C[40];
         u32 Alen = 0, Blen = 0, Clen = 0;
 
-        u32 dst_tmp     = (d0 >> 15) & 0x3F;
-        u32 dst_out     = (d3 >> 2) & 0x1F;
-        u32 sca_dst_tmp = (d3 >> 7) & 0x3F;
-        int vec_result  = (d0 >> 30) & 1;
-
         const u32 vm = (d3 >> 13) & 0xFu;
         const u32 sm = (d3 >> 17) & 0xFu;
-        const char* vmask_str = VP_MASK_STR[vm];
-        const u32 vmask_len = VP_MASK_LEN[vm];
-        const char* smask_str = VP_MASK_STR[sm];
-        const u32 smask_len = VP_MASK_LEN[sm];
 
         /* Condition codes (D0: CC swizzle [2:9], cond [10:12], test [13],
          * update-enable [14] and [29], CC register select [25]). They were
@@ -1019,7 +1025,7 @@ vp_scan_done: ;
                     [0x01]=0, [0x0E]=1, [0x0F]=2, [0x16]=3
                 };
                 const u32 k = slot[vec_op];
-                out_bytes(&b, pre[k].s, pre[k].n);
+                out_frag(&b, pre[k].s, pre[k].n);
                 out_expr(&b, A, Alen);
                 if (k) out_ch(&b, ')');
                 break;
@@ -1050,9 +1056,9 @@ vp_scan_done: ;
                     [0x0B]=5, [0x0C]=6, [0x10]=7, [0x12]=8, [0x13]=9, [0x14]=10
                 };
                 const u32 k = slot[vec_op];
-                out_bytes(&b, pre[k].s, pre[k].n);
+                out_frag(&b, pre[k].s, pre[k].n);
                 out_expr(&b, A, Alen);
-                out_bytes(&b, mid[k].s, mid[k].n);
+                out_frag(&b, mid[k].s, mid[k].n);
                 out_expr(&b, B, Blen); out_lit(&b, "))");
                 break;
             }
@@ -1099,15 +1105,19 @@ vp_scan_done: ;
                 break;
             }
             case 0x0D: /* ARL: address register load, rounds down */
+                {
+                const char* am = VP_MASK_STR[vm];
+                const u32 amlen = VP_MASK_LEN[vm];
                 out_lit(&b, "    { int4 _a = (int4)floor(");
                 out_expr(&b, A, Alen);
                 out_lit(&b, "); a");
                 out_ch(&b, (char)('0' + (addr_sel & 1u)));
                 out_ch(&b, '.');
-                out_bytes(&b, vmask_str, vmask_len);
+                out_frag(&b, am, amlen);
                 out_lit(&b, " = _a.");
-                out_bytes(&b, vmask_str, vmask_len);
+                out_frag(&b, am, amlen);
                 out_lit(&b, "; }\n");
+                }
                 handled = 0;
                 break;
             default:
@@ -1118,7 +1128,11 @@ vp_scan_done: ;
 
             if (handled) {
                 vp_close_alu(&b, saturate);
-                if (vec_result && dst_out != 0x1F)
+                const char* vmask_str = VP_MASK_STR[vm];
+                const u32 vmask_len = VP_MASK_LEN[vm];
+                const u32 dst_out = (d3 >> 2) & 0x1F;
+                const u32 dst_tmp = (d0 >> 15) & 0x3F;
+                if (((d0 >> 30) & 1) && dst_out != 0x1F)
                     emit_store_cc_fast(&b, "o", 1u, dst_out & 15u, vmask_str, vmask_len, &cc);
                 if (dst_tmp != 0x3F)
                     emit_store_cc_fast(&b, "r", 1u, dst_tmp & 31u, vmask_str, vmask_len, &cc);
@@ -1165,9 +1179,9 @@ vp_scan_done: ;
                     [0x06]=5, [0x0D]=5, [0x0E]=4, [0x0F]=6, [0x10]=7
                 };
                 const u32 k = slot[sca_op];
-                out_bytes(&b, pre[k].s, pre[k].n);
+                out_frag(&b, pre[k].s, pre[k].n);
                 out_expr(&b, C, Clen);
-                if (suf[k].n) out_bytes(&b, suf[k].s, suf[k].n);
+                if (suf[k].n) out_frag(&b, suf[k].s, suf[k].n);
                 break;
             }
             case 0x07: /* LIT: (1, max(s.x,0), s.x>0 ? 2^(s.w*log2(max(s.y,eps))) : 0, 1) */
@@ -1186,7 +1200,11 @@ vp_scan_done: ;
                 vp_close_alu(&b, saturate);
                 /* SCA writes the output register when the VEC unit does not
                  * own it; otherwise it targets its own temp. */
-                if (!vec_result && dst_out != 0x1F)
+                const char* smask_str = VP_MASK_STR[sm];
+                const u32 smask_len = VP_MASK_LEN[sm];
+                const u32 dst_out = (d3 >> 2) & 0x1F;
+                const u32 sca_dst_tmp = (d3 >> 7) & 0x3F;
+                if (!((d0 >> 30) & 1) && dst_out != 0x1F)
                     emit_store_cc_fast(&b, "o", 1u, dst_out & 15u, smask_str, smask_len, &cc);
                 if (sca_dst_tmp != 0x3F)
                     emit_store_cc_fast(&b, "r", 1u, sca_dst_tmp & 31u, smask_str, smask_len, &cc);

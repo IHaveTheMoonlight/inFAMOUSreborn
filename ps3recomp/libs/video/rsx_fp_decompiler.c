@@ -195,6 +195,19 @@ u32 rsx_fp_read_word(const u8* p)
 typedef struct { u32 w0, w1, w2, w3; } fp_words16;
 
 #if defined(FP_HAVE_SSE2)
+FP_FORCEINLINE __m128i fp_guest_words16_sse(const u8* p)
+{
+    const __m128i v = _mm_loadu_si128((const __m128i*)p);
+    return _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+}
+
+FP_FORCEINLINE int fp_words16_sse_finite(__m128i v)
+{
+    const __m128i m = _mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF));
+    const __m128i gt = _mm_cmpgt_epi32(m, _mm_set1_epi32(0x7F61B1E6));
+    return _mm_movemask_epi8(gt) == 0;
+}
+
 FP_FORCEINLINE fp_words16 fp_words16_from_sse128(__m128i v)
 {
     fp_words16 r;
@@ -206,20 +219,39 @@ FP_FORCEINLINE fp_words16 fp_words16_from_sse128(__m128i v)
 }
 #endif
 
-FP_FORCEINLINE fp_words16 fp_read_words16_fast(const u8* p)
+#if defined(FP_HAVE_NEON)
+FP_FORCEINLINE uint32x4_t fp_guest_words16_neon(const u8* p)
+{
+    const uint8x16_t b = vld1q_u8(p);
+    return vreinterpretq_u32_u8(vrev16q_u8(b));
+}
+
+FP_FORCEINLINE int fp_words16_neon_finite(uint32x4_t v)
+{
+    const uint32x4_t m = vandq_u32(v, vdupq_n_u32(0x7FFFFFFFu));
+    const uint32x4_t gt = vcgtq_u32(m, vdupq_n_u32(0x7F61B1E6u));
+    return (vgetq_lane_u32(gt, 0) | vgetq_lane_u32(gt, 1) |
+            vgetq_lane_u32(gt, 2) | vgetq_lane_u32(gt, 3)) == 0;
+}
+
+FP_FORCEINLINE fp_words16 fp_words16_from_neon(uint32x4_t v)
 {
     fp_words16 r;
-#if defined(FP_HAVE_SSE2)
-    __m128i v = _mm_loadu_si128((const __m128i*)p);
-    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
-    r = fp_words16_from_sse128(v);
-#elif defined(FP_HAVE_NEON)
-    const uint8x16_t b = vld1q_u8(p);
-    const uint32x4_t v = vreinterpretq_u32_u8(vrev16q_u8(b));
     r.w0 = (u32)vgetq_lane_u32(v, 0);
     r.w1 = (u32)vgetq_lane_u32(v, 1);
     r.w2 = (u32)vgetq_lane_u32(v, 2);
     r.w3 = (u32)vgetq_lane_u32(v, 3);
+    return r;
+}
+#endif
+
+FP_FORCEINLINE fp_words16 fp_read_words16_fast(const u8* p)
+{
+    fp_words16 r;
+#if defined(FP_HAVE_SSE2)
+    r = fp_words16_from_sse128(fp_guest_words16_sse(p));
+#elif defined(FP_HAVE_NEON)
+    r = fp_words16_from_neon(fp_guest_words16_neon(p));
 #else
     r.w0 = fp_read_word_fast(p + 0);
     r.w1 = fp_read_word_fast(p + 4);
@@ -425,37 +457,51 @@ u32 rsx_fp_sanitize_constant_word(u32 w)
 
 FP_FORCEINLINE fp_words16 fp_sanitize_words16(fp_words16 w)
 {
-#if defined(FP_HAVE_SSE2)
-    {
-        const __m128i v = _mm_loadu_si128((const __m128i*)&w);
-        const __m128i m = _mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF));
-        const __m128i gt = _mm_cmpgt_epi32(m, _mm_set1_epi32(0x7F61B1E6));
-        if (FP_LIKELY(_mm_movemask_epi8(gt) == 0))
-            return w;
-    }
-#elif defined(FP_HAVE_NEON)
-    {
-        uint32x4_t v;
-        memcpy(&v, &w, sizeof(v));
-        const uint32x4_t m = vandq_u32(v, vdupq_n_u32(0x7FFFFFFFu));
-        const uint32x4_t gt = vcgtq_u32(m, vdupq_n_u32(0x7F61B1E6u));
-        if (FP_LIKELY((vgetq_lane_u32(gt, 0) | vgetq_lane_u32(gt, 1) |
-                       vgetq_lane_u32(gt, 2) | vgetq_lane_u32(gt, 3)) == 0))
-            return w;
-    }
-#else
     const u32 m = 0x7FFFFFFFu;
     if (FP_LIKELY(((w.w0 & m) <= 0x7F61B1E6u) &&
                   ((w.w1 & m) <= 0x7F61B1E6u) &&
                   ((w.w2 & m) <= 0x7F61B1E6u) &&
                   ((w.w3 & m) <= 0x7F61B1E6u)))
         return w;
-#endif
     w.w0 = fp_sanitize_constant_word(w.w0);
     w.w1 = fp_sanitize_constant_word(w.w1);
     w.w2 = fp_sanitize_constant_word(w.w2);
     w.w3 = fp_sanitize_constant_word(w.w3);
     return w;
+}
+
+#if !defined(FP_HAVE_SSE2) && !defined(FP_HAVE_NEON)
+/* Read an inline constant directly from guest memory, sanitizing all four
+ * lanes. */
+FP_FORCEINLINE fp_words16 fp_read_sanitized_words16(const u8* p)
+{
+    return fp_sanitize_words16(fp_read_words16_fast(p));
+}
+#endif
+
+FP_FORCEINLINE void fp_read_sanitized_float4(const u8* p, float* k)
+{
+#if defined(FP_HAVE_SSE2)
+    const __m128i v = fp_guest_words16_sse(p);
+    if (FP_LIKELY(fp_words16_sse_finite(v))) {
+        _mm_storeu_ps(k, _mm_castsi128_ps(v));
+        return;
+    }
+    const fp_words16 w = fp_sanitize_words16(fp_words16_from_sse128(v));
+#elif defined(FP_HAVE_NEON)
+    const uint32x4_t v = fp_guest_words16_neon(p);
+    if (FP_LIKELY(fp_words16_neon_finite(v))) {
+        vst1q_f32(k, vreinterpretq_f32_u32(v));
+        return;
+    }
+    const fp_words16 w = fp_sanitize_words16(fp_words16_from_neon(v));
+#else
+    const fp_words16 w = fp_read_sanitized_words16(p);
+#endif
+    memcpy(&k[0], &w.w0, 4u);
+    memcpy(&k[1], &w.w1, 4u);
+    memcpy(&k[2], &w.w2, 4u);
+    memcpy(&k[3], &w.w3, 4u);
 }
 
 int rsx_fp_collect_constants(
@@ -637,6 +683,25 @@ static const char fp_dig2[201] =
     "70717273747576777879"
     "80818283848586878889"
     "90919293949596979899";
+
+/* Copy a short string of at most 16 bytes without a libc memcpy call. Used
+ * where the compiler can prove the length bound, so no wider loop is needed. */
+FP_FORCEINLINE void fp_copy_tiny(char* d, const char* s, u32 n)
+{
+    if (FP_UNLIKELY(n > 16u)) n = 16u;
+    if (n >= 8u) {
+        FP_MEMCPY_SMALL(d, s, 8u);
+        if (n != 8u) FP_MEMCPY_SMALL(d + n - 8u, s + n - 8u, 8u);
+    } else if (n >= 4u) {
+        FP_MEMCPY_SMALL(d, s, 4u);
+        FP_MEMCPY_SMALL(d + n - 4u, s + n - 4u, 4u);
+    } else if (n >= 2u) {
+        FP_MEMCPY_SMALL(d, s, 2u);
+        FP_MEMCPY_SMALL(d + n - 2u, s + n - 2u, 2u);
+    } else if (n) {
+        d[0] = s[0];
+    }
+}
 
 /* Append a decimal u32 to a caller-sized cursor buffer. */
 FP_FORCEINLINE char* fp_append_u32(char* d, u32 v)
@@ -842,6 +907,13 @@ static const u64 fp_pow10_u64[10] = {
     100000ull, 1000000ull, 10000000ull, 100000000ull, 1000000000ull
 };
 
+static const u64 fp_pow5_u64[18] = {
+    1ull, 5ull, 25ull, 125ull, 625ull, 3125ull, 15625ull, 78125ull,
+    390625ull, 1953125ull, 9765625ull, 48828125ull, 244140625ull,
+    1220703125ull, 6103515625ull, 30517578125ull, 152587890625ull,
+    762939453125ull
+};
+
 /* floor(log10(value)) estimate from floor(log2(value)); accurate to within
  * one and only used to seed the exact digit loop, which corrects it. */
 FP_FORCEINLINE int fp_log10_floor_approx(int p2)
@@ -949,17 +1021,23 @@ static int fp_round_scaled_u64(u64 m, int e, int k, u64* out)
         const u32 s = (u32)(-shift);
         if (s == 0u || s > 159u) return -1;
         /* Fast u64 multiply for 24-bit float mantissas: typical constants
-         * need k <= 12 and stay far below 64 bits. */
+         * need k <= 12 and stay far below 64 bits. 5^17 * 0xFFFFFF still
+         * fits in u64, so the common range needs no overflow loop. */
         int have64 = 0;
         u64 v = 0;
         if (m <= 0xFFFFFFull) {
-            u64 t = m;
-            int overflow = 0;
-            for (u32 i = 0; i < (u32)k; i++) {
-                if (t > 0x3333333333333333ull) { overflow = 1; break; }
-                t *= 5u;
+            if ((u32)k <= 17u) {
+                v = m * fp_pow5_u64[k];
+                have64 = 1;
+            } else {
+                u64 t = m;
+                int overflow = 0;
+                for (u32 i = 0; i < (u32)k; i++) {
+                    if (t > 0x3333333333333333ull) { overflow = 1; break; }
+                    t *= 5u;
+                }
+                if (!overflow) { v = t; have64 = 1; }
             }
-            if (!overflow) { v = t; have64 = 1; }
         }
 #if defined(__SIZEOF_INT128__)
         if (!have64) {
@@ -1046,9 +1124,11 @@ static int fp_round_scaled_u64(u64 m, int e, int k, u64* out)
 
 static int fp_emit_g_from_q(char* dst, u64 q, u32 p, int E, int neg)
 {
+    if (p == 0u || p > 9u)
+        return -1;
     char* d = dst;
     if (neg) *d++ = '-';
-    char dig[12];
+    char dig[32];
     u64 t = q;
     for (u32 i = p; i-- > 0u; ) {
         dig[i] = (char)('0' + (u32)(t % 10u));
@@ -1061,7 +1141,7 @@ static int fp_emit_g_from_q(char* dst, u64 q, u32 p, int E, int neg)
         if (end > 1u) {
             *d++ = '.';
             const u32 k = end - 1u;
-            fp_copy_inline(d, dig + 1u, k);
+            fp_copy_tiny(d, dig + 1u, k);
             d += k;
         }
         *d++ = 'e';
@@ -1076,14 +1156,14 @@ static int fp_emit_g_from_q(char* dst, u64 q, u32 p, int E, int neg)
         *d++ = (char)('0' + ex % 10);
     } else if (E >= 0) {
         const u32 int_digits = (u32)E + 1u;
-        fp_copy_inline(d, dig, int_digits);
+        fp_copy_tiny(d, dig, int_digits);
         d += int_digits;
         u32 end = p;
         while (end > int_digits && dig[end - 1u] == '0') end--;
         if (end > int_digits) {
             *d++ = '.';
             const u32 k = end - int_digits;
-            fp_copy_inline(d, dig + int_digits, k);
+            fp_copy_tiny(d, dig + int_digits, k);
             d += k;
         }
     } else {
@@ -1091,7 +1171,7 @@ static int fp_emit_g_from_q(char* dst, u64 q, u32 p, int E, int neg)
         d = fp_fill_zeros(d, (u32)(-E - 1));
         u32 end = p;
         while (end > 0u && dig[end - 1u] == '0') end--;
-        fp_copy_inline(d, dig, end);
+        fp_copy_tiny(d, dig, end);
         d += end;
     }
     return (int)(d - dst);
@@ -1495,8 +1575,10 @@ FP_FORCEINLINE void out_bytes(Out* o, const char* s, u32 n)
 /* Append one formatted source/operand expression from a fixed 96-byte
  * scratch buffer. Head/tail overlapping copies handle short lengths with one
  * or two unaligned moves and never read or write past the logical length, so
- * partial output on buffer overflow stays byte-identical as well. */
-FP_FORCEINLINE void out_expr(Out* o, const char* s, u32 n)
+ * partial output on buffer overflow stays byte-identical as well. Outlined so
+ * every opcode emission site shares one compact copy instead of duplicating
+ * the copy ladder across the hot decode loop. */
+FP_NOINLINE static void out_expr(Out* o, const char* s, u32 n)
 {
     const u32 len = o->len;
     if (FP_UNLIKELY(len + n + 1u > o->cap)) {
@@ -1594,6 +1676,21 @@ FP_COLD_NOINLINE static void fp_diag_extract_consts(int n, const float* out)
     }
 }
 
+FP_COLD_NOINLINE static void out_u32_long(Out* o, u32 v)
+{
+    char tmp[10];
+    u32 n = 0;
+    while (v) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    const u32 len = o->len;
+    if (FP_UNLIKELY(len + n + 1u > o->cap)) { o->ok = 0; o->len = o->cap; return; }
+    char* d = o->p + len;
+    do { *d++ = tmp[--n]; } while (n);
+    o->len = (u32)(d - o->p);
+}
+
 FP_FORCEINLINE void out_u32(Out* o, u32 v)
 {
     if (v < 10u) {
@@ -1633,17 +1730,7 @@ FP_FORCEINLINE void out_u32(Out* o, u32 v)
         o->len = len + 4u;
         return;
     }
-    char tmp[10];
-    u32 n = 0;
-    while (v) {
-        tmp[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    }
-    const u32 len = o->len;
-    if (FP_UNLIKELY(len + n + 1u > o->cap)) { o->ok = 0; o->len = o->cap; return; }
-    char* d = o->p + len;
-    do { *d++ = tmp[--n]; } while (n);
-    o->len = (u32)(d - o->p);
+    out_u32_long(o, v);
 }
 
 FP_FORCEINLINE void out_i32(Out* o, int v)
@@ -2336,12 +2423,7 @@ static int rsx_fp_decompile_internal(
                 off += 16;
                 buffered_constant_count++;
             } else if (off + 16 <= max_bytes) {
-                const fp_words16 cw = fp_sanitize_words16(
-                    fp_read_words16_fast(ucode + off));
-                memcpy(&k[0], &cw.w0, 4);
-                memcpy(&k[1], &cw.w1, 4);
-                memcpy(&k[2], &cw.w2, 4);
-                memcpy(&k[3], &cw.w3, 4);
+                fp_read_sanitized_float4(ucode + off, k);
                 off += 16;
             } else {
                 k[0] = 0; k[1] = 0; k[2] = 0; k[3] = 0;
@@ -2436,10 +2518,6 @@ static int rsx_fp_decompile_internal(
         }
 
         const u32 src_mask = fp_src_use_mask[opcode];
-        Src s0, s1, s2;
-        if (src_mask & 1u) decode_src(w1, w1 & FP_SRC0_ABS, &s0);
-        if (src_mask & 2u) decode_src(w2, w2 & FP_SRC1_ABS, &s1);
-        if (src_mask & 4u) decode_src(w3, 0u, &s2);
 
         const char* input_text = NULL;
         u32 input_len = 0;
@@ -2474,23 +2552,37 @@ static int rsx_fp_decompile_internal(
 
         char a[80], b[80], c[80];
         u32 alen = 0, blen = 0, clen = 0;
-        if (src_mask & 1u)
-            alen = fmt_src_fast(&s0, input_text, input_len,
+        if (src_mask & 1u) {
+            Src s;
+            decode_src(w1, w1 & FP_SRC0_ABS, &s);
+            alen = fmt_src_fast(&s, input_text, input_len,
                                 const_text, const_len, a);
-        if (src_mask & 2u)
-            blen = fmt_src_fast(&s1, input_text, input_len,
+        }
+        if (src_mask & 2u) {
+            Src s;
+            decode_src(w2, w2 & FP_SRC1_ABS, &s);
+            blen = fmt_src_fast(&s, input_text, input_len,
                                 const_text, const_len, b);
-        if (src_mask & 4u)
-            clen = fmt_src_fast(&s2, input_text, input_len,
+        }
+        if (src_mask & 4u) {
+            Src s;
+            decode_src(w3, 0u, &s);
+            clen = fmt_src_fast(&s, input_text, input_len,
                                 const_text, const_len, c);
+        }
 
-        /* Detect an r[1] source read before the switch so s0/s1/s2 do not
-         * have to stay live across all of the emission code. */
+        /* Detect an r[1] source read before the switch so the decoded sources
+         * do not have to stay live across all of the emission code. */
+#define FP_WORD_IS_R1_TEMP(w) \
+            (((w) & FP_REG_TYPE_MASK) == FP_REG_TYPE_TEMP && \
+             !((w) & FP_SRC_HALF) && \
+             ((((w) & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT) == 1u))
         const int src_touches_r1 =
             depth_ctrl &&
-            (((src_mask & 1u) && t0 == FP_REG_TYPE_TEMP && !s0.half && s0.index == 1u) ||
-             ((src_mask & 2u) && t1 == FP_REG_TYPE_TEMP && !s1.half && s1.index == 1u) ||
-             ((src_mask & 4u) && t2 == FP_REG_TYPE_TEMP && !s2.half && s2.index == 1u));
+            (((src_mask & 1u) && FP_WORD_IS_R1_TEMP(w1)) ||
+             ((src_mask & 2u) && FP_WORD_IS_R1_TEMP(w2)) ||
+             ((src_mask & 4u) && FP_WORD_IS_R1_TEMP(w3)));
+#undef FP_WORD_IS_R1_TEMP
 
         /* Build the RHS expression directly into the output buffer when handled. */
         int handled = 1;

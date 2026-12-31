@@ -184,12 +184,24 @@ pub fn CarPopState.from_config(cfg: GameConfig) -> CarPopState {
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn CarPopState.is_vehicle_spawner(s: CarPopState, self_ea: u32) -> bool {
-    for i in 0u64..s.pop_nveh {
+    let n = s.pop_nveh
+    let target = std.simd.u32x8.splat(self_ea)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(s.pop_veh, i)
+        if std.simd.boolx8.bitmask(v == target) != 0u32 {
+            return true
+        }
+        i += 8u64
+    }
+    while i < n {
         if s.pop_veh[i] == self_ea {
             return true
         }
+        i += 1u64
     }
     false
 }
@@ -358,10 +370,22 @@ pub fn CarV233State.init_constants(mut s: CarV233State, vm: ps3_vm.GuestVm) -> b
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn CarV233State.is_vmodel(s: CarV233State, model_ea: u32) -> bool {
-    for i in 0u64..s.num_vmodels {
+    let n = s.num_vmodels
+    let target = std.simd.u32x8.splat(model_ea)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(s.vmodels, i)
+        if std.simd.boolx8.bitmask(v == target) != 0u32 {
+            return true
+        }
+        i += 8u64
+    }
+    while i < n {
         if s.vmodels[i] == model_ea { return true }
+        i += 1u64
     }
     false
 }

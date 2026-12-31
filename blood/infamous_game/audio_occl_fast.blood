@@ -519,6 +519,31 @@ pub fn native_game_reverb_zone_weights(
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn aco_voice_insert_pos(
+    scores: [f32],
+    out_selected: [u32],
+    len: u64,
+    score: f32,
+) -> u64 {
+    // Scores are sorted descending; find the first position whose score is
+    // strictly less than the candidate. Existing entries all have lower
+    // indices, so skipping equal scores keeps the lower index first.
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if scores[out_selected[mid].to_u64()] >= score {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn aco_voice_insert(
     scores: [f32],
     mut out_selected: [u32],
@@ -531,10 +556,7 @@ priv fn aco_voice_insert(
     if count < k {
         // Existing entries have lower indices, so insert after any
         // entry with an equal score to keep the lower index first.
-        let pos: u64 = 0u64
-        while pos < count && scores[out_selected[pos].to_u64()] >= score {
-            pos += 1u64
-        }
+        let pos = aco_voice_insert_pos(scores, out_selected, count, score)
         let shift: u64 = count
         while shift > pos {
             out_selected[shift] = out_selected[shift - 1u64]
@@ -545,10 +567,7 @@ priv fn aco_voice_insert(
     } else {
         let worst = scores[out_selected[k - 1u64].to_u64()]
         if score > worst {
-            let pos: u64 = 0u64
-            while pos < k && scores[out_selected[pos].to_u64()] >= score {
-                pos += 1u64
-            }
+            let pos = aco_voice_insert_pos(scores, out_selected, k, score)
             let shift: u64 = k - 1u64
             while shift > pos {
                 out_selected[shift] = out_selected[shift - 1u64]

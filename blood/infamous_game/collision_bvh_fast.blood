@@ -641,6 +641,10 @@ priv fn bvh_tree_valid(
     let pi_len = prim_indices.len()
     let pa_len = prim_aabbs.len()
     let max_prim = pa_len / 6u64
+    let max_prim_fits = max_prim <= 0xFFFFFFFFu64
+    let max_prim32 = if max_prim_fits { max_prim.to_u32() } else { 0u32 }
+    let max_prim_v8 = std.simd.u32x8.splat(max_prim32)
+    let max_prim_v4 = std.simd.u32x4.splat(max_prim32)
     let i: u64 = 0u64
     while i < nc {
         let base = i * BVH_FAST_NODE_WORDS
@@ -660,9 +664,7 @@ priv fn bvh_tree_valid(
                 return false
             }
             let k = first
-            if max_prim <= 0xFFFFFFFFu64 {
-                let max_prim32 = max_prim.to_u32()
-                let max_prim_v8 = std.simd.u32x8.splat(max_prim32)
+            if max_prim_fits {
                 while k + 8u64 <= end {
                     let pv = std.simd.u32x8.load_slice(prim_indices, k)
                     if std.simd.boolx8.bitmask(pv >= max_prim_v8) != 0u32 {
@@ -670,7 +672,6 @@ priv fn bvh_tree_valid(
                     }
                     k += 8u64
                 }
-                let max_prim_v4 = std.simd.u32x4.splat(max_prim32)
                 while k + 4u64 <= end {
                     let pv = std.simd.u32x4.load_slice(prim_indices, k)
                     if std.simd.boolx4.bitmask(pv >= max_prim_v4) != 0u32 {

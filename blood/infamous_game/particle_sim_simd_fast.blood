@@ -221,9 +221,21 @@ pub fn native_game_particle_compact_alive(
         return 0i32
     }
 
+    let zero8 = std.simd.f32x8.splat(0.0f32)
     let alive: u64 = n
     let i: u64 = 0u64
     while i < alive {
+        // Skip blocks where every particle is alive (NaN <= 0 is false, so
+        // NaN lifetimes are treated as alive exactly like the scalar test).
+        if i + 8u64 <= alive {
+            let lv = std.simd.f32x8.load_slice(life, i)
+            let dead_bits = std.simd.boolx8.bitmask(lv <= zero8)
+            if dead_bits == 0u32 {
+                i += 8u64
+                continue
+            }
+            i += std.u32.trailing_zeros(dead_bits).to_u64()
+        }
         if life[i] <= 0.0f32 {
             let last = alive - 1u64
             if i != last {
@@ -355,37 +367,102 @@ pub fn native_game_billboard_quads_batch(
         let c3z = std.simd.f32x8.to_array(std.simd.f32x8.add(lz, uzs))
 
         let o = i * 12u64
-        let k0: u64 = 0u64
-        let q: u64 = 0u64
-        while k0 < 8u64 {
-            let k1 = k0 + 1u64
-            std.simd.f32x8.store_slice(
-                std.simd.f32x8.from_array([
-                    c0x[k0], c0y[k0], c0z[k0], c1x[k0],
-                    c1y[k0], c1z[k0], c2x[k0], c2y[k0],
-                ]),
-                mut out_vtx_xyz,
-                o + q,
-            )
-            std.simd.f32x8.store_slice(
-                std.simd.f32x8.from_array([
-                    c2z[k0], c3x[k0], c3y[k0], c3z[k0],
-                    c0x[k1], c0y[k1], c0z[k1], c1x[k1],
-                ]),
-                mut out_vtx_xyz,
-                o + q + 8u64,
-            )
-            std.simd.f32x8.store_slice(
-                std.simd.f32x8.from_array([
-                    c1y[k1], c1z[k1], c2x[k1], c2y[k1],
-                    c2z[k1], c3x[k1], c3y[k1], c3z[k1],
-                ]),
-                mut out_vtx_xyz,
-                o + q + 16u64,
-            )
-            k0 += 2u64
-            q += 24u64
-        }
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c0x[0], c0y[0], c0z[0], c1x[0],
+                c1y[0], c1z[0], c2x[0], c2y[0],
+            ]),
+            mut out_vtx_xyz,
+            o,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c2z[0], c3x[0], c3y[0], c3z[0],
+                c0x[1], c0y[1], c0z[1], c1x[1],
+            ]),
+            mut out_vtx_xyz,
+            o + 8u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c1y[1], c1z[1], c2x[1], c2y[1],
+                c2z[1], c3x[1], c3y[1], c3z[1],
+            ]),
+            mut out_vtx_xyz,
+            o + 16u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c0x[2], c0y[2], c0z[2], c1x[2],
+                c1y[2], c1z[2], c2x[2], c2y[2],
+            ]),
+            mut out_vtx_xyz,
+            o + 24u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c2z[2], c3x[2], c3y[2], c3z[2],
+                c0x[3], c0y[3], c0z[3], c1x[3],
+            ]),
+            mut out_vtx_xyz,
+            o + 32u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c1y[3], c1z[3], c2x[3], c2y[3],
+                c2z[3], c3x[3], c3y[3], c3z[3],
+            ]),
+            mut out_vtx_xyz,
+            o + 40u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c0x[4], c0y[4], c0z[4], c1x[4],
+                c1y[4], c1z[4], c2x[4], c2y[4],
+            ]),
+            mut out_vtx_xyz,
+            o + 48u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c2z[4], c3x[4], c3y[4], c3z[4],
+                c0x[5], c0y[5], c0z[5], c1x[5],
+            ]),
+            mut out_vtx_xyz,
+            o + 56u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c1y[5], c1z[5], c2x[5], c2y[5],
+                c2z[5], c3x[5], c3y[5], c3z[5],
+            ]),
+            mut out_vtx_xyz,
+            o + 64u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c0x[6], c0y[6], c0z[6], c1x[6],
+                c1y[6], c1z[6], c2x[6], c2y[6],
+            ]),
+            mut out_vtx_xyz,
+            o + 72u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c2z[6], c3x[6], c3y[6], c3z[6],
+                c0x[7], c0y[7], c0z[7], c1x[7],
+            ]),
+            mut out_vtx_xyz,
+            o + 80u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                c1y[7], c1z[7], c2x[7], c2y[7],
+                c2z[7], c3x[7], c3y[7], c3z[7],
+            ]),
+            mut out_vtx_xyz,
+            o + 88u64,
+        )
         i += 8u64
     }
 

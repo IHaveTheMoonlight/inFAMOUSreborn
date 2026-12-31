@@ -738,7 +738,7 @@ pub fn native_game_skin_4bone_batch(
         let k: u64 = 0u64
         while k + 32u64 <= need_w {
             let idx_v = std.simd.u8x32.load_slice(bone_idx4, k)
-            if std.simd.boolx32.bitmask(idx_v < limit_v) != 0u32 {
+            if std.simd.boolx32.bitmask(idx_v >= limit_v) != 0u32 {
                 return -1i32
             }
             k += 32u64

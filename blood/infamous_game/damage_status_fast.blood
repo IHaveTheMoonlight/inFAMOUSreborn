@@ -229,11 +229,14 @@ pub fn native_game_damage_calc_batch(
             let aa = std.simd.f32x8.to_array(armor_v)
             let ra = std.simd.f32x8.to_array(resist_v)
             let ca = std.simd.f32x8.to_array(crit_v)
-            let k: u64 = 0u64
-            while k < 8u64 {
-                out_dmg[i + k] = dmg_k_calc_one(ba[k], aa[k], ra[k], ca[k])
-                k += 1u64
-            }
+            out_dmg[i] = dmg_k_calc_one(ba[0], aa[0], ra[0], ca[0])
+            out_dmg[i + 1u64] = dmg_k_calc_one(ba[1], aa[1], ra[1], ca[1])
+            out_dmg[i + 2u64] = dmg_k_calc_one(ba[2], aa[2], ra[2], ca[2])
+            out_dmg[i + 3u64] = dmg_k_calc_one(ba[3], aa[3], ra[3], ca[3])
+            out_dmg[i + 4u64] = dmg_k_calc_one(ba[4], aa[4], ra[4], ca[4])
+            out_dmg[i + 5u64] = dmg_k_calc_one(ba[5], aa[5], ra[5], ca[5])
+            out_dmg[i + 6u64] = dmg_k_calc_one(ba[6], aa[6], ra[6], ca[6])
+            out_dmg[i + 7u64] = dmg_k_calc_one(ba[7], aa[7], ra[7], ca[7])
         }
         i += 8u64
     }

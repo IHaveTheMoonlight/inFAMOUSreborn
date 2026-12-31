@@ -594,27 +594,135 @@ pub fn native_game_quat_trans_to_mat4_batch(
         let txa = std.simd.f32x8.to_array(tx)
         let tya = std.simd.f32x8.to_array(ty)
         let tza = std.simd.f32x8.to_array(tz)
-        let k: u64 = 0u64
-        while k < 8u64 {
-            let out_base = (i + k) * 16u64
-            std.simd.f32x8.store_slice(
-                std.simd.f32x8.from_array([
-                    r00a[k], r10a[k], r20a[k], 0.0f32,
-                    r01a[k], r11a[k], r21a[k], 0.0f32,
-                ]),
-                mut out_mats16,
-                out_base,
-            )
-            std.simd.f32x8.store_slice(
-                std.simd.f32x8.from_array([
-                    r02a[k], r12a[k], r22a[k], 0.0f32,
-                    txa[k], tya[k], tza[k], 1.0f32,
-                ]),
-                mut out_mats16,
-                out_base + 8u64,
-            )
-            k += 1u64
-        }
+        let out_base = i * 16u64
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[0], r10a[0], r20a[0], 0.0f32,
+                r01a[0], r11a[0], r21a[0], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[0], r12a[0], r22a[0], 0.0f32,
+                txa[0], tya[0], tza[0], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 8u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[1], r10a[1], r20a[1], 0.0f32,
+                r01a[1], r11a[1], r21a[1], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 16u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[1], r12a[1], r22a[1], 0.0f32,
+                txa[1], tya[1], tza[1], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 24u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[2], r10a[2], r20a[2], 0.0f32,
+                r01a[2], r11a[2], r21a[2], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 32u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[2], r12a[2], r22a[2], 0.0f32,
+                txa[2], tya[2], tza[2], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 40u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[3], r10a[3], r20a[3], 0.0f32,
+                r01a[3], r11a[3], r21a[3], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 48u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[3], r12a[3], r22a[3], 0.0f32,
+                txa[3], tya[3], tza[3], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 56u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[4], r10a[4], r20a[4], 0.0f32,
+                r01a[4], r11a[4], r21a[4], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 64u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[4], r12a[4], r22a[4], 0.0f32,
+                txa[4], tya[4], tza[4], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 72u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[5], r10a[5], r20a[5], 0.0f32,
+                r01a[5], r11a[5], r21a[5], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 80u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[5], r12a[5], r22a[5], 0.0f32,
+                txa[5], tya[5], tza[5], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 88u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[6], r10a[6], r20a[6], 0.0f32,
+                r01a[6], r11a[6], r21a[6], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 96u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[6], r12a[6], r22a[6], 0.0f32,
+                txa[6], tya[6], tza[6], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 104u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[7], r10a[7], r20a[7], 0.0f32,
+                r01a[7], r11a[7], r21a[7], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 112u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[7], r12a[7], r22a[7], 0.0f32,
+                txa[7], tya[7], tza[7], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 120u64,
+        )
         i += 8u64
     }
 
@@ -704,27 +812,71 @@ pub fn native_game_quat_trans_to_mat4_batch(
         let txa = std.simd.f32x4.to_array(tx)
         let tya = std.simd.f32x4.to_array(ty)
         let tza = std.simd.f32x4.to_array(tz)
-        let k: u64 = 0u64
-        while k < 4u64 {
-            let out_base = (i + k) * 16u64
-            std.simd.f32x8.store_slice(
-                std.simd.f32x8.from_array([
-                    r00a[k], r10a[k], r20a[k], 0.0f32,
-                    r01a[k], r11a[k], r21a[k], 0.0f32,
-                ]),
-                mut out_mats16,
-                out_base,
-            )
-            std.simd.f32x8.store_slice(
-                std.simd.f32x8.from_array([
-                    r02a[k], r12a[k], r22a[k], 0.0f32,
-                    txa[k], tya[k], tza[k], 1.0f32,
-                ]),
-                mut out_mats16,
-                out_base + 8u64,
-            )
-            k += 1u64
-        }
+        let out_base = i * 16u64
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[0], r10a[0], r20a[0], 0.0f32,
+                r01a[0], r11a[0], r21a[0], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[0], r12a[0], r22a[0], 0.0f32,
+                txa[0], tya[0], tza[0], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 8u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[1], r10a[1], r20a[1], 0.0f32,
+                r01a[1], r11a[1], r21a[1], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 16u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[1], r12a[1], r22a[1], 0.0f32,
+                txa[1], tya[1], tza[1], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 24u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[2], r10a[2], r20a[2], 0.0f32,
+                r01a[2], r11a[2], r21a[2], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 32u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[2], r12a[2], r22a[2], 0.0f32,
+                txa[2], tya[2], tza[2], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 40u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r00a[3], r10a[3], r20a[3], 0.0f32,
+                r01a[3], r11a[3], r21a[3], 0.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 48u64,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                r02a[3], r12a[3], r22a[3], 0.0f32,
+                txa[3], tya[3], tza[3], 1.0f32,
+            ]),
+            mut out_mats16,
+            out_base + 56u64,
+        )
         i += 4u64
     }
 

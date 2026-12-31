@@ -512,55 +512,86 @@ pub fn native_game_ribbon_trail_mesh_f32(
                 )
                 let ua = std.simd.f32x8.to_array(u8)
                 let base = p * 10u64
-                let g: u64 = 0u64
-                while g < 8u64 {
-                    let k0 = g
-                    let k1 = g + 1u64
-                    let k2 = g + 2u64
-                    let k3 = g + 3u64
-                    let o = base + g * 10u64
-                    std.simd.f32x8.store_slice(
-                        std.simd.f32x8.from_array([
-                            lx[k0], ly[k0], lz[k0], ua[k0], 0.0f32,
-                            rx[k0], ry[k0], rz[k0],
-                        ]),
-                        mut out_verts5,
-                        o,
-                    )
-                    std.simd.f32x8.store_slice(
-                        std.simd.f32x8.from_array([
-                            ua[k0], 1.0f32, lx[k1], ly[k1],
-                            lz[k1], ua[k1], 0.0f32, rx[k1],
-                        ]),
-                        mut out_verts5,
-                        o + 8u64,
-                    )
-                    std.simd.f32x8.store_slice(
-                        std.simd.f32x8.from_array([
-                            ry[k1], rz[k1], ua[k1], 1.0f32,
-                            lx[k2], ly[k2], lz[k2], ua[k2],
-                        ]),
-                        mut out_verts5,
-                        o + 16u64,
-                    )
-                    std.simd.f32x8.store_slice(
-                        std.simd.f32x8.from_array([
-                            0.0f32, rx[k2], ry[k2], rz[k2],
-                            ua[k2], 1.0f32, lx[k3], ly[k3],
-                        ]),
-                        mut out_verts5,
-                        o + 24u64,
-                    )
-                    std.simd.f32x8.store_slice(
-                        std.simd.f32x8.from_array([
-                            lz[k3], ua[k3], 0.0f32, rx[k3],
-                            ry[k3], rz[k3], ua[k3], 1.0f32,
-                        ]),
-                        mut out_verts5,
-                        o + 32u64,
-                    )
-                    g += 4u64
-                }
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        lx[0], ly[0], lz[0], ua[0], 0.0f32,
+                        rx[0], ry[0], rz[0],
+                    ]),
+                    mut out_verts5,
+                    base,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        ua[0], 1.0f32, lx[1], ly[1],
+                        lz[1], ua[1], 0.0f32, rx[1],
+                    ]),
+                    mut out_verts5,
+                    base + 8u64,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        ry[1], rz[1], ua[1], 1.0f32,
+                        lx[2], ly[2], lz[2], ua[2],
+                    ]),
+                    mut out_verts5,
+                    base + 16u64,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        0.0f32, rx[2], ry[2], rz[2],
+                        ua[2], 1.0f32, lx[3], ly[3],
+                    ]),
+                    mut out_verts5,
+                    base + 24u64,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        lz[3], ua[3], 0.0f32, rx[3],
+                        ry[3], rz[3], ua[3], 1.0f32,
+                    ]),
+                    mut out_verts5,
+                    base + 32u64,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        lx[4], ly[4], lz[4], ua[4], 0.0f32,
+                        rx[4], ry[4], rz[4],
+                    ]),
+                    mut out_verts5,
+                    base + 40u64,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        ua[4], 1.0f32, lx[5], ly[5],
+                        lz[5], ua[5], 0.0f32, rx[5],
+                    ]),
+                    mut out_verts5,
+                    base + 48u64,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        ry[5], rz[5], ua[5], 1.0f32,
+                        lx[6], ly[6], lz[6], ua[6],
+                    ]),
+                    mut out_verts5,
+                    base + 56u64,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        0.0f32, rx[6], ry[6], rz[6],
+                        ua[6], 1.0f32, lx[7], ly[7],
+                    ]),
+                    mut out_verts5,
+                    base + 64u64,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.from_array([
+                        lz[7], ua[7], 0.0f32, rx[7],
+                        ry[7], rz[7], ua[7], 1.0f32,
+                    ]),
+                    mut out_verts5,
+                    base + 72u64,
+                )
                 p += 8u64
                 continue
             }
@@ -745,10 +776,16 @@ pub fn native_game_prng_uniform_f32_batch(
         let w2 = arc_fast_mix_u64(s2)
         let w3 = arc_fast_mix_u64(s3)
         let w4 = arc_fast_mix_u64(s4)
-        out_f32[i] = (w1 >> 40u64).to_f32() * inv24
-        out_f32[i + 1u64] = (w2 >> 40u64).to_f32() * inv24
-        out_f32[i + 2u64] = (w3 >> 40u64).to_f32() * inv24
-        out_f32[i + 3u64] = (w4 >> 40u64).to_f32() * inv24
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([
+                (w1 >> 40u64).to_f32() * inv24,
+                (w2 >> 40u64).to_f32() * inv24,
+                (w3 >> 40u64).to_f32() * inv24,
+                (w4 >> 40u64).to_f32() * inv24,
+            ]),
+            mut out_f32,
+            i,
+        )
         st = s4
         i += 4u64
     }

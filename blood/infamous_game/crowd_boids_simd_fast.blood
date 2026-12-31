@@ -431,6 +431,39 @@ pub fn native_game_crowd_avoid_circles_2d(
         return -1i32
     }
     let vj: u64 = 0u64
+    let zero_r8 = std.simd.f32x8.splat(0.0f32)
+    let max_r8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    let agent_radius8 = std.simd.f32x8.splat(agent_radius)
+    while vj + 8u64 <= m {
+        let b = vj * 3u64
+        let radii = std.simd.f32x8.from_array([
+            obs3[b + 2u64], obs3[b + 5u64], obs3[b + 8u64], obs3[b + 11u64],
+            obs3[b + 14u64], obs3[b + 17u64], obs3[b + 20u64], obs3[b + 23u64],
+        ])
+        let sum_r = std.simd.f32x8.add(agent_radius8, radii)
+        let ok = (radii >= zero_r8)
+            & (std.simd.f32x8.abs(sum_r) <= max_r8)
+        if std.simd.boolx8.bitmask(ok) != 0xFFu32 {
+            return -1i32
+        }
+        vj += 8u64
+    }
+    let zero_r4 = std.simd.f32x4.splat(0.0f32)
+    let max_r4 = std.simd.f32x4.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    let agent_radius4 = std.simd.f32x4.splat(agent_radius)
+    while vj + 4u64 <= m {
+        let b = vj * 3u64
+        let radii = std.simd.f32x4.from_array([
+            obs3[b + 2u64], obs3[b + 5u64], obs3[b + 8u64], obs3[b + 11u64],
+        ])
+        let sum_r = std.simd.f32x4.add(agent_radius4, radii)
+        let ok = (radii >= zero_r4)
+            & (std.simd.f32x4.abs(sum_r) <= max_r4)
+        if std.simd.boolx4.bitmask(ok) != 15u32 {
+            return -1i32
+        }
+        vj += 4u64
+    }
     while vj < m {
         let radius = obs3[vj * 3u64 + 2u64]
         if radius < 0.0f32 || !std.f32.is_finite(agent_radius + radius) {

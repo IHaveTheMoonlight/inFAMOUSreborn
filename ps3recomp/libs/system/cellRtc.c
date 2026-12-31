@@ -57,8 +57,10 @@ static __forceinline void rtc_store_rlx64(volatile uint64_t* p, uint64_t v) { *p
  * Internal helpers
  * -----------------------------------------------------------------------*/
 
-/* Get current Unix time in microseconds */
-static u64 get_host_time_usec(void)
+/* Get current Unix time split into whole seconds + microseconds. Clock
+ * converters need both parts, so returning them directly avoids the
+ * multiply-by-1e6-then-divide-by-1e6 round trip. */
+static inline void get_host_unix_sec_usec(u64* out_sec, u32* out_usec)
 {
 #ifdef _WIN32
     FILETIME ft;
@@ -70,20 +72,25 @@ static u64 get_host_time_usec(void)
     ULARGE_INTEGER ui;
     ui.LowPart  = ft.dwLowDateTime;
     ui.HighPart = ft.dwHighDateTime;
-    return (u64)(ui.QuadPart / 10ULL) - WIN_UNIX_EPOCH_DIFF_USEC;
+    const u64 us = (u64)(ui.QuadPart / 10ULL) - WIN_UNIX_EPOCH_DIFF_USEC;
+    *out_sec  = us / USEC_PER_SEC;
+    *out_usec = (u32)(us - *out_sec * USEC_PER_SEC);
 #elif defined(CLOCK_REALTIME_COARSE)
     /* 1 ms resolution on Linux (matches Windows _ftime_s), pure vDSO (~5 ns vs ~1218 ns HPET). */
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME_COARSE, &ts);
-    return (u64)ts.tv_sec * USEC_PER_SEC + (u64)(ts.tv_nsec / 1000L);
+    *out_sec  = (u64)ts.tv_sec;
+    *out_usec = (u32)(ts.tv_nsec / 1000L);
 #elif defined(CLOCK_REALTIME)
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    return (u64)ts.tv_sec * USEC_PER_SEC + (u64)(ts.tv_nsec / 1000L);
+    *out_sec  = (u64)ts.tv_sec;
+    *out_usec = (u32)(ts.tv_nsec / 1000L);
 #else
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    return (u64)tv.tv_sec * USEC_PER_SEC + (u64)tv.tv_usec;
+    *out_sec  = (u64)tv.tv_sec;
+    *out_usec = (u32)tv.tv_usec;
 #endif
 }
 
@@ -387,9 +394,10 @@ static void rtc_dt_write(CellRtcDateTime* p, const CellRtcDateTime* v)
 {
     if (rtc_is_guest(p)) {
         uint32_t ea = (uint32_t)(uintptr_t)p;
-        /* Pair the 16-bit fields into big-endian guest stores. An 8-byte store
-         * must not straddle a 128-byte line (vm_write64 checks one line). */
-        if (RTC_LIKELY((ea & 7u) == 0u || (ea & 127u) <= 112u)) {
+        /* Pair the 16-bit fields into big-endian guest stores. Both 8-byte
+         * stores must stay inside one 128-byte line: ea+8..ea+15 stays in the
+         * same line as ea exactly when (ea & 127) <= 112. */
+        if (RTC_LIKELY((ea & 127u) <= 112u)) {
             const uint64_t q0 = ((uint64_t)v->year   << 48) | ((uint64_t)v->month << 32) |
                                 ((uint64_t)v->day    << 16) | (uint64_t)v->hour;
             const uint64_t q1 = ((uint64_t)v->minute << 48) | ((uint64_t)v->second << 32) |
@@ -436,8 +444,11 @@ s32 cellRtcGetCurrentTick(CellRtcTick* pTick)
     if (!pTick)
         return CELL_EINVAL;
 
-    u64 unix_usec = get_host_time_usec();
-    rtc_tick_write(pTick, unix_usec + PS3_UNIX_EPOCH_DIFF * USEC_PER_SEC);
+    u64 unix_sec;
+    u32 usec;
+    get_host_unix_sec_usec(&unix_sec, &usec);
+    rtc_tick_write(pTick, unix_sec * USEC_PER_SEC + usec +
+                          PS3_UNIX_EPOCH_DIFF * USEC_PER_SEC);
 
     return CELL_OK;
 }
@@ -449,9 +460,9 @@ s32 cellRtcGetCurrentClock(CellRtcDateTime* pClock, s32 iTimeZone)
     if (!pClock)
         return CELL_EINVAL;
 
-    u64 host_usec = get_host_time_usec();
-    u64 unix_sec = host_usec / USEC_PER_SEC;
-    u32 usec = (u32)(host_usec - unix_sec * USEC_PER_SEC);
+    u64 unix_sec;
+    u32 usec;
+    get_host_unix_sec_usec(&unix_sec, &usec);
     s64 t = (s64)unix_sec + (s64)iTimeZone * 60;
 
     CellRtcDateTime dt;
@@ -465,9 +476,9 @@ s32 cellRtcGetCurrentClockLocalTime(CellRtcDateTime* pClock)
     if (!pClock)
         return CELL_EINVAL;
 
-    u64 host_usec = get_host_time_usec();
-    u64 unix_sec = host_usec / USEC_PER_SEC;
-    u32 usec = (u32)(host_usec - unix_sec * USEC_PER_SEC);
+    u64 unix_sec;
+    u32 usec;
+    get_host_unix_sec_usec(&unix_sec, &usec);
     s64 t = (s64)unix_sec;
     s64 offset_sec = rtc_local_utc_offset_for(t);
 
@@ -482,9 +493,9 @@ s32 cellRtcGetCurrentClockUtc(CellRtcDateTime* pClock)
     if (!pClock)
         return CELL_EINVAL;
 
-    u64 host_usec = get_host_time_usec();
-    u64 unix_sec = host_usec / USEC_PER_SEC;
-    u32 usec = (u32)(host_usec - unix_sec * USEC_PER_SEC);
+    u64 unix_sec;
+    u32 usec;
+    get_host_unix_sec_usec(&unix_sec, &usec);
 
     CellRtcDateTime dt_u;
     rtc_civil_from_unix_utc((s64)unix_sec, usec, &dt_u, NULL);

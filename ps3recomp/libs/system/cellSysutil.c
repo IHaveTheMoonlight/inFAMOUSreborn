@@ -23,47 +23,6 @@ extern uint8_t* vm_base;
  * -----------------------------------------------------------------------*/
 ps3_guest_caller_fn g_ps3_guest_caller = NULL;
 
-/* ---------------------------------------------------------------------------
- * Internal state
- * -----------------------------------------------------------------------*/
-
-typedef struct {
-    /* Stored as a guest OPD address rather than a host function pointer:
-     * the recompiled game passes its OPD addr through Register, and the
-     * dispatcher hook resolves the OPD when actually invoking. The
-     * CellSysutilCallback typedef maps to a pointer, so we cast through
-     * uintptr_t at the API boundary. */
-    uint32_t            guest_opd;
-    uint32_t            userdata;     /* guest pointer; opaque to the runtime */
-    int                 registered;
-} SysutilCallbackSlot;
-
-static SysutilCallbackSlot s_callbacks[CELL_SYSUTIL_MAX_CALLBACKS];
-
-/* ---------------------------------------------------------------------------
- * Sysutil event queue.
- *
- * The OS would deliver events asynchronously (XMB open/close, drawing
- * begin/end, save-data complete, etc.). Games drain them by calling
- * cellSysutilCheckCallback periodically. We accept queued events from
- * the host side via cellSysutilQueueEvent() and drain them here.
- * -----------------------------------------------------------------------*/
-
-typedef struct {
-    int      slot;
-    uint32_t status;
-    uint32_t param;
-} SysutilEvent;
-
-#define SYSUTIL_EVENT_QUEUE_SIZE 32
-#define SYSUTIL_EVENT_QUEUE_MASK (SYSUTIL_EVENT_QUEUE_SIZE - 1)
-static SysutilEvent s_event_queue[SYSUTIL_EVENT_QUEUE_SIZE];
-static int32_t      s_event_head = 0;  /* next read */
-static int32_t      s_event_tail = 0;  /* next write */
-
-/* Dialog and other one-shot completions carry their own OPD, rather than a
- * registered sysutil slot. Detach one batch before invoking guest code so a
- * callback may safely enqueue another completion for the next poll. */
 #ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
@@ -102,6 +61,49 @@ static pthread_mutex_t s_completion_lock = PTHREAD_MUTEX_INITIALIZER;
 #define SYSUTIL_FETCH_OR32(p,v)  __atomic_fetch_or((p), (v), __ATOMIC_RELEASE)
 #define SYSUTIL_FETCH_AND32(p,v) __atomic_fetch_and((p), (v), __ATOMIC_ACQ_REL)
 #endif
+
+/* ---------------------------------------------------------------------------
+ * Internal state
+ * -----------------------------------------------------------------------*/
+
+typedef struct {
+    /* Stored as a guest OPD address rather than a host function pointer:
+     * the recompiled game passes its OPD addr through Register, and the
+     * dispatcher hook resolves the OPD when actually invoking. The
+     * CellSysutilCallback typedef maps to a pointer, so we cast through
+     * uintptr_t at the API boundary. */
+    uint32_t            guest_opd;
+    uint32_t            userdata;     /* guest pointer; opaque to the runtime */
+    int                 registered;
+} SysutilCallbackSlot;
+
+static SysutilCallbackSlot s_callbacks[CELL_SYSUTIL_MAX_CALLBACKS];
+
+/* ---------------------------------------------------------------------------
+ * Sysutil event queue.
+ *
+ * The OS would deliver events asynchronously (XMB open/close, drawing
+ * begin/end, save-data complete, etc.). Games drain them by calling
+ * cellSysutilCheckCallback periodically. We accept queued events from
+ * the host side via cellSysutilQueueEvent() and drain them here.
+ * -----------------------------------------------------------------------*/
+
+typedef struct {
+    int      slot;
+    uint32_t status;
+    uint32_t param;
+} SysutilEvent;
+
+#define SYSUTIL_EVENT_QUEUE_SIZE 32
+#define SYSUTIL_EVENT_QUEUE_MASK (SYSUTIL_EVENT_QUEUE_SIZE - 1)
+static SysutilEvent s_event_queue[SYSUTIL_EVENT_QUEUE_SIZE];
+/* Producer writes tail, consumer writes head: keep them off one shared line. */
+static SYSUTIL_ALIGN64 int32_t s_event_head = 0;  /* next read */
+static SYSUTIL_ALIGN64 int32_t s_event_tail = 0;  /* next write */
+
+/* Dialog and other one-shot completions carry their own OPD, rather than a
+ * registered sysutil slot. Detach one batch before invoking guest code so a
+ * callback may safely enqueue another completion for the next poll. */
 
 #define SYSUTIL_PENDING_COMPLETION 1
 #define SYSUTIL_PENDING_EVENT      2
@@ -313,7 +315,7 @@ static SYSUTIL_NOINLINE void dispatch_events_slow(void)
     }
 }
 
-static SYSUTIL_NOINLINE void sysutil_check_slow(int32_t pending)
+static SYSUTIL_NOINLINE s32 sysutil_check_slow(int32_t pending)
 {
     if (pending & SYSUTIL_PENDING_COMPLETION)
         drain_guest_completions_slow();
@@ -330,6 +332,7 @@ static SYSUTIL_NOINLINE void sysutil_check_slow(int32_t pending)
     }
     if (SYSUTIL_LOAD_RLX32(&s_pending_mask) & SYSUTIL_PENDING_EVENT)
         dispatch_events_slow();
+    return CELL_OK;
 }
 
 s32 cellSysutilCheckCallback(void)
@@ -338,9 +341,9 @@ s32 cellSysutilCheckCallback(void)
      * its dismissal. Done before the drain so the callback it queues is
      * delivered on this same poll. */
     { extern void cellMsgDialog_tick(void); cellMsgDialog_tick(); }
-    int32_t pending = SYSUTIL_LOAD_ACQ32(&s_pending_mask);
+    const int32_t pending = SYSUTIL_LOAD_ACQ32(&s_pending_mask);
     if (SYSUTIL_UNLIKELY(pending != 0))
-        sysutil_check_slow(pending);
+        return sysutil_check_slow(pending);
     return CELL_OK;
 }
 
@@ -366,11 +369,9 @@ static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_log_lang(s32 resolved, const c
            (int)resolved, (env && *env) ? env : "not set");
 }
 
-static s32 sysutil_lang_from_env(void)
+static int32_t s_sysutil_lang = -1;
+static SYSUTIL_NOINLINE SYSUTIL_COLD s32 sysutil_lang_resolve(void)
 {
-    static int32_t lang = -1;
-    int32_t cached = SYSUTIL_LOAD_RLX32(&lang);
-    if (SYSUTIL_LIKELY(cached >= 0)) return (s32)cached;
     static const struct { const char* n; s32 v; } k[] = {
         { "japanese", 0 }, { "english", 1 }, { "english_us", 1 }, { "french", 2 }, { "spanish", 3 }, { "german", 4 },
         { "italian", 5 }, { "dutch", 6 }, { "portuguese", 7 }, { "portuguese_pt", 7 }, { "russian", 8 }, { "korean", 9 },
@@ -384,9 +385,17 @@ static s32 sysutil_lang_from_env(void)
         if (end && end != e && !*end && n >= 0 && n <= 19) resolved = (s32)n;
         else for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) if (sysutil_lang_eq(e, k[i].n)) { resolved = k[i].v; break; }
     }
-    SYSUTIL_STORE_REL32(&lang, resolved);
+    SYSUTIL_STORE_REL32(&s_sysutil_lang, resolved);
     sysutil_log_lang(resolved, e);
     return resolved;
+}
+/* Keep the env scan out of the hot parameter query so the common cached lookup
+ * stays a single load + branch with no stack protector/spills. */
+static inline s32 sysutil_lang_from_env(void)
+{
+    const int32_t cached = SYSUTIL_LOAD_RLX32(&s_sysutil_lang);
+    if (SYSUTIL_LIKELY(cached >= 0)) return (s32)cached;
+    return sysutil_lang_resolve();
 }
 
 /* value_ea is a GUEST address, and it is spelt as one. It used to be declared
@@ -442,7 +451,16 @@ static inline void sysutil_write_param_string(u32 buf_ea, u32 bufsize,
 {
     const u32 limit = bufsize - 1u;
     const u32 n = (len < limit) ? len : limit;
-    for (u32 i = 0; i < n; i++)
+    u32 i = 0;
+    /* Coalesce four guest bytes into one big-endian word store. */
+    for (; i + 4u <= n; i += 4u) {
+        const uint32_t w = ((uint32_t)(uint8_t)s[i]     << 24) |
+                           ((uint32_t)(uint8_t)s[i + 1] << 16) |
+                           ((uint32_t)(uint8_t)s[i + 2] <<  8) |
+                            (uint32_t)(uint8_t)s[i + 3];
+        vm_write32(buf_ea + i, w);
+    }
+    for (; i < n; i++)
         vm_write8(buf_ea + i, (uint8_t)s[i]);
     vm_write8(buf_ea + n, 0);
 }

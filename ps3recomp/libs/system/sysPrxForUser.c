@@ -30,10 +30,12 @@
 #define HLE_SYS_NOINLINE    __declspec(noinline)
 #define HLE_SYS_FORCEINLINE __forceinline
 #define HLE_SYS_COLD
+#define HLE_SYS_ALIGN64     __declspec(align(64))
 #else
 #define HLE_SYS_NOINLINE    __attribute__((noinline))
 #define HLE_SYS_FORCEINLINE __attribute__((always_inline)) inline
 #define HLE_SYS_COLD        __attribute__((cold))
+#define HLE_SYS_ALIGN64     __attribute__((aligned(64)))
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -59,11 +61,11 @@ static u32 s_lwmutex_next = 0;
  * real host threads. Lock/unlock/signal stay lock-free: they only touch
  * the slot the caller already owns. */
 #ifdef _WIN32
-static SRWLOCK s_slot_lock = SRWLOCK_INIT;
+static HLE_SYS_ALIGN64 SRWLOCK s_slot_lock = SRWLOCK_INIT;
 static HLE_SYS_FORCEINLINE void slot_lock(void)   { AcquireSRWLockExclusive(&s_slot_lock); }
 static HLE_SYS_FORCEINLINE void slot_unlock(void) { ReleaseSRWLockExclusive(&s_slot_lock); }
 #else
-static pthread_mutex_t s_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+static HLE_SYS_ALIGN64 pthread_mutex_t s_slot_lock = PTHREAD_MUTEX_INITIALIZER;
 static HLE_SYS_FORCEINLINE void slot_lock(void)   { pthread_mutex_lock(&s_slot_lock); }
 static HLE_SYS_FORCEINLINE void slot_unlock(void) { pthread_mutex_unlock(&s_slot_lock); }
 #endif
@@ -1142,8 +1144,10 @@ s32 sys_heap_destroy_heap(sys_heap_t heap)
  * guest store/load replaces the old three-word magic/bin/offset header. */
 #define YZ_HEAP_MAGIC 0x595A485u          /* 27-bit 'YZH' tag */
 #define YZ_BINS 32
-static u32 s_heap_bump = 0;
-static u32 s_heap_bin[YZ_BINS];          /* guest EA of each free list head */
+/* Keep the allocator head/bins on their own cache lines away from the slot
+ * lock and the (mostly cold) heap debug flag. */
+static HLE_SYS_ALIGN64 u32 s_heap_bump = 0;
+static HLE_SYS_ALIGN64 u32 s_heap_bin[YZ_BINS];          /* guest EA of each free list head */
 
 static int32_t s_heap_dbg = -1;
 static HLE_SYS_NOINLINE HLE_SYS_COLD int heap_dbg_init(void)
@@ -1206,7 +1210,9 @@ static HLE_SYS_FORCEINLINE int yz_heap_decode_header(u32 user, u32* out_b, u32* 
     return 1;
 }
 
-static u32 yz_heap_alloc(u32 size, u32 align)
+/* Returning the guest EA as void* lets every public allocator forwarder
+ * sibling-tail-call this function (single jmp, no wrapper frame). */
+static void* yz_heap_alloc(u32 size, u32 align)
 {
     if (align < 16) align = 16;
     u32 need = size + align + 16;         /* header + worst-case alignment pad */
@@ -1221,7 +1227,7 @@ static u32 yz_heap_alloc(u32 size, u32 align)
         if (s_heap_bump == 0) s_heap_bump = YZ_HEAP_BASE;
         raw = s_heap_bump;
         s_heap_bump += (1u << b);
-        if (s_heap_bump > YZ_HEAP_END) { slot_unlock(); return 0; }
+        if (s_heap_bump > YZ_HEAP_END) { slot_unlock(); return NULL; }
     }
     slot_unlock();
 
@@ -1230,11 +1236,12 @@ static u32 yz_heap_alloc(u32 size, u32 align)
     if (__builtin_expect(heap_dbg_enabled(), 0))
         heap_dbg_alloc_log(size, align, user, raw, b);
     vm_write64(user - 8, yz_heap_pack(b, off));
-    return user;                          /* guest EA; the flat VM is already backed */
+    return (void*)(uintptr_t)user;        /* guest EA; the flat VM is already backed */
 }
 
-/* Header already validated by the caller. */
-static inline void yz_heap_free_ready(u32 user, u32 b, u32 off)
+/* Header already validated by the caller. Out-of-line and returning s32 so
+ * the free entry points can tail-call it after their inline header decode. */
+static HLE_SYS_NOINLINE s32 yz_heap_free_ready(u32 user, u32 b, u32 off)
 {
     const u32 raw = user - off;
     if (__builtin_expect(heap_dbg_enabled(), 0))
@@ -1244,33 +1251,33 @@ static inline void yz_heap_free_ready(u32 user, u32 b, u32 off)
     vm_write32(raw, s_heap_bin[b]);
     s_heap_bin[b] = raw;
     slot_unlock();
+    return CELL_OK;
 }
 
-static void yz_heap_free(u32 user)
+static inline s32 yz_heap_free(u32 user)
 {
-    if (!user || user < YZ_HEAP_BASE || user >= YZ_HEAP_END) return;
+    if (!user || user < YZ_HEAP_BASE || user >= YZ_HEAP_END) return CELL_OK;
     u32 b, off;
-    if (!yz_heap_decode_header(user, &b, &off)) return;   /* not ours / corrupt */
-    yz_heap_free_ready(user, b, off);
+    if (!yz_heap_decode_header(user, &b, &off)) return CELL_OK;   /* not ours / corrupt */
+    return yz_heap_free_ready(user, b, off);
 }
 
 void* sys_heap_malloc(sys_heap_t heap, u32 size)
 {
     (void)heap;
-    return (void*)(uintptr_t)yz_heap_alloc(size, 16);
+    return yz_heap_alloc(size, 16);
 }
 
 s32 sys_heap_free(sys_heap_t heap, void* ptr)
 {
     (void)heap;
-    yz_heap_free((u32)(uintptr_t)ptr);
-    return CELL_OK;
+    return yz_heap_free((u32)(uintptr_t)ptr);
 }
 
 void* sys_heap_memalign(sys_heap_t heap, u32 align, u32 size)
 {
     (void)heap;
-    return (void*)(uintptr_t)yz_heap_alloc(size, align);
+    return yz_heap_alloc(size, align);
 }
 
 /* _sys_heap_create_heap (libdbgfont / dinkum ABI): RETURNS a non-zero heap id
@@ -1317,36 +1324,36 @@ s32 _sys_heap_delete_heap(sys_heap_t heap)
  * implementation. */
 void* _sys_malloc(u32 size)
 {
-    return (void*)(uintptr_t)yz_heap_alloc(size, 16);
+    return yz_heap_alloc(size, 16);
 }
 
 void* _sys_memalign(u32 align, u32 size)
 {
-    return (void*)(uintptr_t)yz_heap_alloc(size, align);
+    return yz_heap_alloc(size, align);
 }
 
 s32 _sys_free(void* ptr)
 {
-    yz_heap_free((u32)(uintptr_t)ptr);
-    return CELL_OK;
+    return yz_heap_free((u32)(uintptr_t)ptr);
 }
 
 static HLE_SYS_NOINLINE HLE_SYS_COLD void* yz_heap_realloc_move(u32 old, u32 size,
                                                                  u32 b_old, u32 off_old)
 {
-    u32 fresh = yz_heap_alloc(size, 16);
-    if (!fresh) return NULL;
+    void* freshp = yz_heap_alloc(size, 16);
+    if (!freshp) return NULL;
+    const u32 fresh = (u32)(uintptr_t)freshp;
     u32 copy = size;
     if (b_old && (1u << b_old) < copy) copy = (1u << b_old);
     u32 ncopy = copy & ~3u;   /* preserve the original dword-granular copy length */
     if (ncopy) vm_memcpy_to(fresh, vm_base + old, ncopy);
     if (b_old) {
         /* Caller already validated the header and decoded bin/offset. */
-        yz_heap_free_ready(old, b_old, off_old);
+        (void)yz_heap_free_ready(old, b_old, off_old);
     } else {
-        yz_heap_free(old);
+        (void)yz_heap_free(old);
     }
-    return (void*)(uintptr_t)fresh;
+    return freshp;
 }
 
 void* _sys_realloc(void* ptr, u32 size)
@@ -1356,9 +1363,9 @@ void* _sys_realloc(void* ptr, u32 size)
      * entirely. Anything larger moves, and the old block goes back on its free
      * list. The copy length is the SMALLER of the two sizes -- reading the full
      * new size off a short block would walk past it. */
-    if (!ptr) return (void*)(uintptr_t)yz_heap_alloc(size, 16);
+    if (!ptr) return yz_heap_alloc(size, 16);
     u32 old = (u32)(uintptr_t)ptr;
-    if (!size) { yz_heap_free(old); return NULL; }
+    if (!size) { (void)yz_heap_free(old); return NULL; }
     u32 b_old = 0, off_old = 0;
     if (__builtin_expect(old >= YZ_HEAP_BASE && old < YZ_HEAP_END, 1) &&
         yz_heap_decode_header(old, &b_old, &off_old)) {

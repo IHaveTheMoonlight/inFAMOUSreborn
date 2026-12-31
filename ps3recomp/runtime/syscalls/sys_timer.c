@@ -795,26 +795,12 @@ int64_t sys_timer_sleep(ppu_context* ctx)
  * r4 = pointer to receive nanoseconds (u64*)
  * -----------------------------------------------------------------------*/
 #ifndef _WIN32
-typedef struct timer_wallclock {
-    uint64_t sec;
-    uint64_t nsec;
-} timer_wallclock;
-
-static TMR_NOINLINE timer_wallclock timer_wallclock_now(void)
+static TMR_NOINLINE TMR_NOIPA int64_t timer_current_time_wallclock(uint32_t sec_addr, uint32_t nsec_addr)
 {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    timer_wallclock w;
-    w.sec  = (uint64_t)ts.tv_sec;
-    w.nsec = (uint64_t)ts.tv_nsec;
-    return w;
-}
-
-static TMR_NOINLINE TMR_NOIPA int64_t timer_current_time_wallclock(uint32_t sec_addr, uint32_t nsec_addr)
-{
-    timer_wallclock wc = timer_wallclock_now();
-    if (sec_addr != 0) write_be64(sec_addr, wc.sec);
-    if (nsec_addr != 0) write_be64(nsec_addr, wc.nsec);
+    if (sec_addr != 0) write_be64(sec_addr, (uint64_t)ts.tv_sec);
+    if (nsec_addr != 0) write_be64(nsec_addr, (uint64_t)ts.tv_nsec);
     return timer_cold_rc(CELL_OK);
 }
 

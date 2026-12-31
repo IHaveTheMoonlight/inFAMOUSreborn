@@ -20,6 +20,7 @@
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #  define RWL_ALIGN64 __declspec(align(64))
+#  define RWL_ALIGN128 __declspec(align(128))
 #  define RWL_LIKELY(x)   (x)
 #  define RWL_UNLIKELY(x) (x)
 #  define RWL_BSWAP32(x)  _byteswap_ulong((unsigned long)(x))
@@ -27,12 +28,19 @@ static __forceinline int32_t rwl_load_acq32(const volatile int32_t* p) { int32_t
 static __forceinline void rwl_store_rel32(volatile int32_t* p, int32_t v) { _WriteBarrier(); *p = v; }
 static __forceinline uint64_t rwl_load_acq64(const volatile uint64_t* p) { return (uint64_t)InterlockedCompareExchange64((volatile LONG64*)p, 0, 0); }
 static __forceinline void rwl_store_rel64(volatile uint64_t* p, uint64_t v) { _WriteBarrier(); InterlockedExchange64((volatile LONG64*)p, (LONG64)v); }
+/* Ownership diagnostics need only an aligned atomic word load/store; avoid a
+ * locked InterlockedCompareExchange on every wlock/trywlock/wunlock check. */
+static __forceinline uint64_t rwl_load_rlx64(const volatile uint64_t* p) { return (uint64_t)*p; }
+static __forceinline void rwl_store_rlx64(volatile uint64_t* p, uint64_t v) { *p = v; }
 #  define RWL_LOAD_ACQ32(p)     rwl_load_acq32((const volatile int32_t*)(p))
 #  define RWL_STORE_REL32(p, v) rwl_store_rel32((volatile int32_t*)(p), (int32_t)(v))
 #  define RWL_LOAD_ACQ64(p)     rwl_load_acq64((const volatile uint64_t*)(p))
 #  define RWL_STORE_REL64(p, v) rwl_store_rel64((volatile uint64_t*)(p), (uint64_t)(v))
+#  define RWL_LOAD_RLX64(p)     rwl_load_rlx64((const volatile uint64_t*)(p))
+#  define RWL_STORE_RLX64(p, v) rwl_store_rlx64((volatile uint64_t*)(p), (uint64_t)(v))
 #else
 #  define RWL_ALIGN64 __attribute__((aligned(64)))
+#  define RWL_ALIGN128 __attribute__((aligned(128)))
 #  define RWL_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define RWL_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define RWL_BSWAP32(x)  __builtin_bswap32((uint32_t)(x))
@@ -49,7 +57,7 @@ static __forceinline void rwl_store_rel64(volatile uint64_t* p, uint64_t v) { _W
 #  define RWL_CAS_SC32(p, e, d)   __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)
 #  define RWL_ADD_SC32(p, v)      __atomic_add_fetch((p), (v), __ATOMIC_SEQ_CST)
 #  define RWL_FSUB_SC32(p, v)     __atomic_fetch_sub((p), (v), __ATOMIC_SEQ_CST)
-#  define RWL_FOR_SC32(p, v)      __atomic_fetch_or((p), (v), __ATOMIC_SEQ_CST)
+#  define RWL_FOR_REL32(p, v)     __atomic_fetch_or((p), (v), __ATOMIC_RELEASE)
 #  define RWL_FAND_REL32(p, v)    __atomic_fetch_and((p), (v), __ATOMIC_RELEASE)
 #  define RWL_FAND_RLX32(p, v)    __atomic_fetch_and((p), (v), __ATOMIC_RELAXED)
 #endif
@@ -115,10 +123,16 @@ typedef struct rwl_stripe {
     uint8_t pad[124];
 } rwl_stripe;
 
-/* Each slot is a multiple of 64 bytes and starts 64B-aligned:
+#define RWL_WAIT_BYTES (sizeof(pthread_mutex_t) + 2 * sizeof(pthread_cond_t) + 3 * sizeof(int32_t))
+
+/* Each slot starts 128B-aligned, has a 128B-multiple layout, and its reader
+ * stripes begin on a 128B boundary:
  *   line 0: active + writer_flag (read by every rlock/runlock)
  *   line 1: writer_tid (written only by the writer; no reader line bounce)
- *   then the wait_lock/cond/counters and 128B reader stripes. */
+ *   then the wait_lock/cond/counters, then 128B reader stripes, then tail pad
+ *   so adjacent slots never share a cache line or a Zen2 spatial prefetch
+ *   pair. On common POSIX ABIs the total slot size is 1024B (power-of-two
+ *   stride -> shift indexing instead of a multiply in every rwlock syscall). */
 typedef struct rwl_fast_slot {
     int32_t  active;
     uint32_t writer_flag;
@@ -131,11 +145,12 @@ typedef struct rwl_fast_slot {
     int32_t  writer_waiters;
     int32_t  reader_waiters;
     int32_t  initialized;
-    uint8_t  pad_cold[64 - ((sizeof(pthread_mutex_t) + 2 * sizeof(pthread_cond_t) + 3 * sizeof(int32_t)) & 63)];
+    uint8_t  pad_cold[128 - (RWL_WAIT_BYTES & 127)];
     rwl_stripe stripes[RWL_STRIPES];
+    uint8_t  pad_tail[128];
 } rwl_fast_slot;
 
-static RWL_ALIGN64 rwl_fast_slot s_rwl_fast[SYS_RWLOCK_MAX];
+static RWL_ALIGN128 rwl_fast_slot s_rwl_fast[SYS_RWLOCK_MAX];
 
 static inline uint32_t rwl_stripe_idx(uint64_t tid)
 {
@@ -183,7 +198,8 @@ static RWL_COLD_NOINLINE int64_t rwl_rlock_slow(rwl_fast_slot* s, uint32_t strip
     for (;;) {
         pthread_mutex_lock(&s->wait_lock);
         s->reader_waiters++;
-        RWL_FOR_SC32(&s->writer_flag, RWL_READER_WAIT);
+        /* Set under wait_lock; release is enough to publish the waiting bit. */
+        RWL_FOR_REL32(&s->writer_flag, RWL_READER_WAIT);
         while (RWL_LOAD_ACQ32(&s->writer_flag) & (RWL_WRITER_HELD | RWL_WRITER_WAIT)) {
             pthread_cond_wait(&s->reader_cv, &s->wait_lock);
         }
@@ -243,7 +259,7 @@ static RWL_COLD_NOINLINE int64_t rwl_wlock_slow(rwl_fast_slot* s, uint64_t calle
 {
     pthread_mutex_lock(&s->wait_lock);
     s->writer_waiters++;
-    RWL_FOR_SC32(&s->writer_flag, RWL_WRITER_WAIT);
+    RWL_FOR_REL32(&s->writer_flag, RWL_WRITER_WAIT);
     for (;;) {
         uint32_t wf = RWL_LOAD_ACQ32(&s->writer_flag);
         if (!(wf & RWL_WRITER_HELD)) {
@@ -426,7 +442,10 @@ int64_t sys_rwlock_rlock(ppu_context* ctx)
     if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
     uint32_t stripe = rwl_stripe_idx(ctx->thread_id);
-    if (RWL_UNLIKELY(RWL_LOAD_RLX32(&s->writer_flag) != 0))
+    /* Only HELD/WRITER_WAIT block readers; a stale READER_WAIT bit left
+     * while other readers are waking must not push us through the slowpath. */
+    if (RWL_UNLIKELY(RWL_LOAD_RLX32(&s->writer_flag) &
+                     (RWL_WRITER_HELD | RWL_WRITER_WAIT)))
         return rwl_rlock_slowpath(s, stripe, 0);
     RWL_ADD_SC32(&s->stripes[stripe].count, 1);
     if (RWL_UNLIKELY(RWL_LOAD_SC32(&s->writer_flag) & RWL_WRITER_HELD))
@@ -500,10 +519,10 @@ int64_t sys_rwlock_wlock(ppu_context* ctx)
     rwl_win_fast_slot* s = &s_rwl_win_fast[rwlock_id - 1];
     if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
-    if (RWL_LOAD_ACQ64(&s->writer_tid) == ctx->thread_id)
+    if (RWL_LOAD_RLX64(&s->writer_tid) == ctx->thread_id)
         return (int64_t)(int32_t)CELL_EDEADLK;
     AcquireSRWLockExclusive(&s->srw);
-    RWL_STORE_REL64(&s->writer_tid, ctx->thread_id);
+    RWL_STORE_RLX64(&s->writer_tid, ctx->thread_id);
     return CELL_OK;
 #else
     rwl_fast_slot* s = &s_rwl_fast[rwlock_id - 1];
@@ -536,11 +555,11 @@ int64_t sys_rwlock_trywlock(ppu_context* ctx)
     rwl_win_fast_slot* s = &s_rwl_win_fast[rwlock_id - 1];
     if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
-    if (RWL_LOAD_ACQ64(&s->writer_tid) == ctx->thread_id)
+    if (RWL_LOAD_RLX64(&s->writer_tid) == ctx->thread_id)
         return (int64_t)(int32_t)CELL_EDEADLK;
     if (!TryAcquireSRWLockExclusive(&s->srw))
         return (int64_t)(int32_t)CELL_EBUSY;
-    RWL_STORE_REL64(&s->writer_tid, ctx->thread_id);
+    RWL_STORE_RLX64(&s->writer_tid, ctx->thread_id);
     return CELL_OK;
 #else
     rwl_fast_slot* s = &s_rwl_fast[rwlock_id - 1];
@@ -571,9 +590,9 @@ int64_t sys_rwlock_wunlock(ppu_context* ctx)
     rwl_win_fast_slot* s = &s_rwl_win_fast[rwlock_id - 1];
     if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
-    if (RWL_LOAD_ACQ64(&s->writer_tid) != ctx->thread_id)
+    if (RWL_LOAD_RLX64(&s->writer_tid) != ctx->thread_id)
         return (int64_t)(int32_t)CELL_EPERM;
-    RWL_STORE_REL64(&s->writer_tid, 0);
+    RWL_STORE_RLX64(&s->writer_tid, 0);
     ReleaseSRWLockExclusive(&s->srw);
     return CELL_OK;
 #else

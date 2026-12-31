@@ -29,7 +29,7 @@ priv const VCB_BYTES: u64 = 8192u64
 // An invalid range (rlo > rhi or rhi >= 512) marks every word dirty, matching
 // the reference memset(dirty_mask, 0xFF, 64) fallback.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vcb_mark_dirty_range(
@@ -52,6 +52,13 @@ pub fn native_vcb_mark_dirty_range(
         let all_ones = std.simd.u32x8.splat(0xFFFFFFFFu32)
         let total_words = entries.to_u64() * VCB_WORDS.to_u64()
         let w: u64 = 0u64
+        while w + 32u64 <= total_words {
+            std.simd.u32x8.store_slice(all_ones, mut hist_masks, w)
+            std.simd.u32x8.store_slice(all_ones, mut hist_masks, w + 8u64)
+            std.simd.u32x8.store_slice(all_ones, mut hist_masks, w + 16u64)
+            std.simd.u32x8.store_slice(all_ones, mut hist_masks, w + 24u64)
+            w += 32u64
+        }
         while w + 8u64 <= total_words {
             std.simd.u32x8.store_slice(all_ones, mut hist_masks, w)
             w += 8u64
@@ -106,14 +113,15 @@ pub fn native_vcb_mark_dirty_range(
 //
 // For each 32-bit mask word, only the set bits of
 // `(dirty_mask16[w] & used_mask16[w])` are visited using `trailing_zeros`.
-// Four adjacent active slots are compared as two 32-byte pairs, adjacent
-// pairs as one 32-byte compare with `std.simd.u32x8`, and isolated slots use
-// `std.simd.u32x4`. Only slots whose contents differ from `dst` are copied.
+// Eight adjacent active slots are compared as four 32-byte pairs, then four
+// adjacent slots as two pairs, adjacent pairs as one 32-byte compare with
+// `std.simd.u32x8`, and isolated slots use `std.simd.u32x4`. Only slots whose
+// contents differ from `dst` are copied.
 //
 // Returns the number of modified 16-byte constant slots (0 means every active
 // dirty slot already matches `src`, so the caller can skip the WC upload).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vcb_diff_and_copy_masked(
@@ -145,6 +153,15 @@ pub fn native_vcb_diff_and_copy_masked(
     let word_limit = (slot_limit + 31u32) >> 5u32
     let full_words = slot_limit >> 5u32
     let wi: u32 = 0u32
+    while wi + 16u32 <= full_words {
+        let d0 = std.simd.u32x8.load_slice(dirty_mask16, wi.to_u64())
+        let u0 = std.simd.u32x8.load_slice(used_mask16, wi.to_u64())
+        let d1 = std.simd.u32x8.load_slice(dirty_mask16, wi.to_u64() + 8u64)
+        let u1 = std.simd.u32x8.load_slice(used_mask16, wi.to_u64() + 8u64)
+        std.simd.u32x8.store_slice(d0 & u0, mut active, wi.to_u64())
+        std.simd.u32x8.store_slice(d1 & u1, mut active, wi.to_u64() + 8u64)
+        wi += 16u32
+    }
     while wi + 8u32 <= full_words {
         let d = std.simd.u32x8.load_slice(dirty_mask16, wi.to_u64())
         let u = std.simd.u32x8.load_slice(used_mask16, wi.to_u64())
@@ -172,6 +189,49 @@ pub fn native_vcb_diff_and_copy_masked(
             let bit = std.u32.trailing_zeros(bits)
             let slot = (w << 5u32) + bit
             let off = slot.to_u64() << 4u64
+
+            // Eight consecutive slots inside one word become four 32-byte pairs.
+            let eight_adjacent = if bit <= 24u32 {
+                ((bits >> bit) & 0xFFu32) == 0xFFu32
+            } else {
+                false
+            }
+            if eight_adjacent {
+                let sv0 = std.simd.u32x8.load(src, off)
+                let dv0 = std.simd.u32x8.load(dst, off)
+                let diff0 = std.simd.boolx8.bitmask(sv0 != dv0)
+                if diff0 != 0u32 {
+                    std.simd.u32x8.store(sv0, mut dst, off)
+                    if (diff0 & 0x0Fu32) != 0u32 { changed += 1u32 }
+                    if (diff0 & 0xF0u32) != 0u32 { changed += 1u32 }
+                }
+                let sv1 = std.simd.u32x8.load(src, off + 32u64)
+                let dv1 = std.simd.u32x8.load(dst, off + 32u64)
+                let diff1 = std.simd.boolx8.bitmask(sv1 != dv1)
+                if diff1 != 0u32 {
+                    std.simd.u32x8.store(sv1, mut dst, off + 32u64)
+                    if (diff1 & 0x0Fu32) != 0u32 { changed += 1u32 }
+                    if (diff1 & 0xF0u32) != 0u32 { changed += 1u32 }
+                }
+                let sv2 = std.simd.u32x8.load(src, off + 64u64)
+                let dv2 = std.simd.u32x8.load(dst, off + 64u64)
+                let diff2 = std.simd.boolx8.bitmask(sv2 != dv2)
+                if diff2 != 0u32 {
+                    std.simd.u32x8.store(sv2, mut dst, off + 64u64)
+                    if (diff2 & 0x0Fu32) != 0u32 { changed += 1u32 }
+                    if (diff2 & 0xF0u32) != 0u32 { changed += 1u32 }
+                }
+                let sv3 = std.simd.u32x8.load(src, off + 96u64)
+                let dv3 = std.simd.u32x8.load(dst, off + 96u64)
+                let diff3 = std.simd.boolx8.bitmask(sv3 != dv3)
+                if diff3 != 0u32 {
+                    std.simd.u32x8.store(sv3, mut dst, off + 96u64)
+                    if (diff3 & 0x0Fu32) != 0u32 { changed += 1u32 }
+                    if (diff3 & 0xF0u32) != 0u32 { changed += 1u32 }
+                }
+                mut_bits = bits & (0xFFFFFFFFu32 ^ (0xFFu32 << bit))
+                continue
+            }
 
             // Four consecutive slots inside one word become two 32-byte pairs.
             let four_adjacent = if bit <= 28u32 {
@@ -244,12 +304,13 @@ pub fn native_vcb_diff_and_copy_masked(
 // Copy only the active constant slots set in `used_mask16`.
 //
 // Consecutive active slots are coalesced into runs: even pairs are stored with
-// 32-byte `std.simd.u32x8` stores (eight-pair unrolled for long runs, then
-// four-pair), and an odd trailing slot uses a 16-byte `std.simd.u32x4` store.
+// 32-byte `std.simd.u32x8` stores (sixteen-pair unrolled for long runs, then
+// eight-pair and four-pair), and an odd trailing slot uses a 16-byte
+// `std.simd.u32x4` store.
 //
 // Returns the total number of 16-byte constant slots copied.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_vcb_copy_used_consts(
@@ -297,6 +358,42 @@ pub fn native_vcb_copy_used_consts(
         let run_end = if j > slot_limit { slot_limit } else { j }
 
         let s = run_start
+        while s + 32u32 <= run_end {
+            let off = s.to_u64() << 4u64
+            let v0 = std.simd.u32x8.load(src, off)
+            let v1 = std.simd.u32x8.load(src, off + 32u64)
+            let v2 = std.simd.u32x8.load(src, off + 64u64)
+            let v3 = std.simd.u32x8.load(src, off + 96u64)
+            let v4 = std.simd.u32x8.load(src, off + 128u64)
+            let v5 = std.simd.u32x8.load(src, off + 160u64)
+            let v6 = std.simd.u32x8.load(src, off + 192u64)
+            let v7 = std.simd.u32x8.load(src, off + 224u64)
+            let v8 = std.simd.u32x8.load(src, off + 256u64)
+            let v9 = std.simd.u32x8.load(src, off + 288u64)
+            let v10 = std.simd.u32x8.load(src, off + 320u64)
+            let v11 = std.simd.u32x8.load(src, off + 352u64)
+            let v12 = std.simd.u32x8.load(src, off + 384u64)
+            let v13 = std.simd.u32x8.load(src, off + 416u64)
+            let v14 = std.simd.u32x8.load(src, off + 448u64)
+            let v15 = std.simd.u32x8.load(src, off + 480u64)
+            std.simd.u32x8.store(v0, mut dst, off)
+            std.simd.u32x8.store(v1, mut dst, off + 32u64)
+            std.simd.u32x8.store(v2, mut dst, off + 64u64)
+            std.simd.u32x8.store(v3, mut dst, off + 96u64)
+            std.simd.u32x8.store(v4, mut dst, off + 128u64)
+            std.simd.u32x8.store(v5, mut dst, off + 160u64)
+            std.simd.u32x8.store(v6, mut dst, off + 192u64)
+            std.simd.u32x8.store(v7, mut dst, off + 224u64)
+            std.simd.u32x8.store(v8, mut dst, off + 256u64)
+            std.simd.u32x8.store(v9, mut dst, off + 288u64)
+            std.simd.u32x8.store(v10, mut dst, off + 320u64)
+            std.simd.u32x8.store(v11, mut dst, off + 352u64)
+            std.simd.u32x8.store(v12, mut dst, off + 384u64)
+            std.simd.u32x8.store(v13, mut dst, off + 416u64)
+            std.simd.u32x8.store(v14, mut dst, off + 448u64)
+            std.simd.u32x8.store(v15, mut dst, off + 480u64)
+            s += 32u32
+        }
         while s + 16u32 <= run_end {
             let off = s.to_u64() << 4u64
             let v0 = std.simd.u32x8.load(src, off)

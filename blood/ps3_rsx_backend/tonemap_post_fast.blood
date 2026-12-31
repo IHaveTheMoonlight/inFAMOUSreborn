@@ -122,7 +122,7 @@ priv fn tm_post_aces_f32x8(v: simd<f32, 8>, exposure: f32) -> simd<f32, 8> {
 // range or either slice is shorter than 3 * pixel_count floats (destination
 // untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_aces_tonemap_f32x4(
@@ -141,6 +141,15 @@ pub fn native_rsx_aces_tonemap_f32x4(
     }
 
     let i: u64 = 0u64
+    while i + 16u64 <= floats {
+        let v0 = std.simd.f32x8.load_slice(hdr_rgb, i)
+        let v1 = std.simd.f32x8.load_slice(hdr_rgb, i + 8u64)
+        let m0 = tm_post_aces_f32x8(v0, exposure)
+        let m1 = tm_post_aces_f32x8(v1, exposure)
+        std.simd.f32x8.store_slice(m0, mut out_ldr_rgb, i)
+        std.simd.f32x8.store_slice(m1, mut out_ldr_rgb, i + 8u64)
+        i += 16u64
+    }
     while i + 8u64 <= floats {
         let v = std.simd.f32x8.load_slice(hdr_rgb, i)
         let mapped = tm_post_aces_f32x8(v, exposure)
@@ -263,7 +272,7 @@ priv fn tm_post_linear_to_srgb_f32x8(v: simd<f32, 8>) -> simd<f32, 8> {
 // Returns count, or -1 when count exceeds the non-negative i32 range or either
 // slice is shorter than count floats (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_linear_to_srgb_batch(
@@ -280,6 +289,15 @@ pub fn native_rsx_linear_to_srgb_batch(
     }
 
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(lin, i)
+        let v1 = std.simd.f32x8.load_slice(lin, i + 8u64)
+        let m0 = tm_post_linear_to_srgb_f32x8(v0)
+        let m1 = tm_post_linear_to_srgb_f32x8(v1)
+        std.simd.f32x8.store_slice(m0, mut srgb, i)
+        std.simd.f32x8.store_slice(m1, mut srgb, i + 8u64)
+        i += 16u64
+    }
     while i + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(lin, i)
         let mapped = tm_post_linear_to_srgb_f32x8(v)
@@ -297,6 +315,35 @@ pub fn native_rsx_linear_to_srgb_batch(
         i += 1u64
     }
     count.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tm_post_luma_bin(
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    min_log_luma: f32,
+    inv_log_range: f32,
+) -> u64 {
+    let r = if std.f32.is_nan(r0) { 0.0f32 } else { r0 }
+    let g = if std.f32.is_nan(g0) { 0.0f32 } else { g0 }
+    let b = if std.f32.is_nan(b0) { 0.0f32 } else { b0 }
+    let luma = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+    if !(luma > 0.0f32) {
+        0u64
+    } else if std.f32.is_infinite(luma) {
+        63u64
+    } else {
+        let pos = (std.f32.log2(luma) - min_log_luma) * inv_log_range * 64.0f32
+        if !(pos > 0.0f32) {
+            0u64
+        } else if pos >= 64.0f32 {
+            63u64
+        } else {
+            std.f32.to_u32_sat(pos).to_u64()
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -319,7 +366,7 @@ pub fn native_rsx_linear_to_srgb_batch(
 // exceeds the non-negative i32 range, hdr_rgb is too short, or min_log_luma /
 // inv_log_range are invalid (hist_64 untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_luma_histogram_64(
@@ -347,38 +394,49 @@ pub fn native_rsx_luma_histogram_64(
 
     let zero_hist = std.simd.u32x8.splat(0u32)
     let j: u64 = 0u64
+    while j + 32u64 <= 64u64 {
+        std.simd.u32x8.store_slice(zero_hist, mut hist_64, j)
+        std.simd.u32x8.store_slice(zero_hist, mut hist_64, j + 8u64)
+        std.simd.u32x8.store_slice(zero_hist, mut hist_64, j + 16u64)
+        std.simd.u32x8.store_slice(zero_hist, mut hist_64, j + 24u64)
+        j += 32u64
+    }
     while j < 64u64 {
         std.simd.u32x8.store_slice(zero_hist, mut hist_64, j)
         j += 8u64
     }
 
     let i: u64 = 0u64
-    while i < count {
+    while i + 2u64 <= count {
         let base = i * 3u64
-        let r0 = hdr_rgb[base]
-        let g0 = hdr_rgb[base + 1u64]
-        let b0 = hdr_rgb[base + 2u64]
-        let r = if std.f32.is_nan(r0) { 0.0f32 } else { r0 }
-        let g = if std.f32.is_nan(g0) { 0.0f32 } else { g0 }
-        let b = if std.f32.is_nan(b0) { 0.0f32 } else { b0 }
-        let luma = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
-
-        let bin: u64 = if !(luma > 0.0f32) {
-            0u64
-        } else if std.f32.is_infinite(luma) {
-            63u64
-        } else {
-            let pos = (std.f32.log2(luma) - min_log_luma) * inv_log_range * 64.0f32
-            if !(pos > 0.0f32) {
-                0u64
-            } else if pos >= 64.0f32 {
-                63u64
-            } else {
-                std.f32.to_u32_sat(pos).to_u64()
-            }
-        }
+        let bin0 = tm_post_luma_bin(
+            hdr_rgb[base],
+            hdr_rgb[base + 1u64],
+            hdr_rgb[base + 2u64],
+            min_log_luma,
+            inv_log_range,
+        )
+        let bin1 = tm_post_luma_bin(
+            hdr_rgb[base + 3u64],
+            hdr_rgb[base + 4u64],
+            hdr_rgb[base + 5u64],
+            min_log_luma,
+            inv_log_range,
+        )
+        hist_64[bin0] = hist_64[bin0] + 1u32
+        hist_64[bin1] = hist_64[bin1] + 1u32
+        i += 2u64
+    }
+    if i < count {
+        let base = i * 3u64
+        let bin = tm_post_luma_bin(
+            hdr_rgb[base],
+            hdr_rgb[base + 1u64],
+            hdr_rgb[base + 2u64],
+            min_log_luma,
+            inv_log_range,
+        )
         hist_64[bin] = hist_64[bin] + 1u32
-        i += 1u64
     }
     pixel_count.to_i32()
 }
@@ -403,7 +461,7 @@ pub fn native_rsx_luma_histogram_64(
 // out_avg_luma[0] receives 0.0 on empty/all-trimmed input and is untouched on
 // error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_auto_exposure_from_hist(
@@ -431,6 +489,13 @@ pub fn native_rsx_auto_exposure_from_hist(
 
     let total: u64 = 0u64
     let t: u64 = 0u64
+    while t + 4u64 <= 64u64 {
+        total += hist_64[t].to_u64()
+        total += hist_64[t + 1u64].to_u64()
+        total += hist_64[t + 2u64].to_u64()
+        total += hist_64[t + 3u64].to_u64()
+        t += 4u64
+    }
     while t < 64u64 {
         total += hist_64[t].to_u64()
         t += 1u64

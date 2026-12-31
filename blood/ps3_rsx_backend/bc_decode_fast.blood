@@ -108,16 +108,33 @@ priv fn bc_dec_alpha_palette(a0: u32, a1: u32) -> [u32; 8] {
 
 @inline(always)
 @overflow(wrap)
-priv fn bc_dec_pick4(p0: u32, p1: u32, p2: u32, p3: u32, idx: u32) -> u32 {
-    if idx == 0u32 {
-        p0
-    } else if idx == 1u32 {
-        p1
-    } else if idx == 2u32 {
-        p2
-    } else {
-        p3
-    }
+priv fn bc_dec_pick4_vec(
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+    i0: u32,
+    i1: u32,
+    i2: u32,
+    i3: u32,
+) -> simd<u32, 4> {
+    let zero = std.simd.u32x4.splat(0u32)
+    let one = std.simd.u32x4.splat(1u32)
+    let two = std.simd.u32x4.splat(2u32)
+    let idx = std.simd.u32x4.from_array([i0, i1, i2, i3])
+    let lo_odd = (idx & one) != zero
+    let hi_bit = (idx & two) != zero
+    let lo = std.simd.u32x4.select(
+        lo_odd,
+        std.simd.u32x4.splat(p1),
+        std.simd.u32x4.splat(p0),
+    )
+    let hi = std.simd.u32x4.select(
+        lo_odd,
+        std.simd.u32x4.splat(p3),
+        std.simd.u32x4.splat(p2),
+    )
+    std.simd.u32x4.select(hi_bit, hi, lo)
 }
 
 @inline(always)
@@ -129,12 +146,16 @@ priv fn bc_dec_bc1_row(
     p2: u32,
     p3: u32,
 ) -> simd<u32, 4> {
-    std.simd.u32x4.from_array([
-        bc_dec_pick4(p0, p1, p2, p3, byte_bits & 3u32),
-        bc_dec_pick4(p0, p1, p2, p3, (byte_bits >> 2u32) & 3u32),
-        bc_dec_pick4(p0, p1, p2, p3, (byte_bits >> 4u32) & 3u32),
-        bc_dec_pick4(p0, p1, p2, p3, (byte_bits >> 6u32) & 3u32),
-    ])
+    bc_dec_pick4_vec(
+        p0,
+        p1,
+        p2,
+        p3,
+        byte_bits & 3u32,
+        (byte_bits >> 2u32) & 3u32,
+        (byte_bits >> 4u32) & 3u32,
+        (byte_bits >> 6u32) & 3u32,
+    )
 }
 
 @inline(always)
@@ -183,14 +204,22 @@ priv fn bc_dec_bc3_row(
     c3: u32,
     apal: [u32; 8],
 ) -> simd<u32, 4> {
-    let px0 = (bc_dec_pick4(c0, c1, c2, c3, cbits & 3u32) & 0x00FFFFFFu32) |
-        (apal[abits & 7u64] << 24u32)
-    let px1 = (bc_dec_pick4(c0, c1, c2, c3, (cbits >> 2u32) & 3u32) & 0x00FFFFFFu32) |
-        (apal[(abits >> 3u64) & 7u64] << 24u32)
-    let px2 = (bc_dec_pick4(c0, c1, c2, c3, (cbits >> 4u32) & 3u32) & 0x00FFFFFFu32) |
-        (apal[(abits >> 6u64) & 7u64] << 24u32)
-    let px3 = (bc_dec_pick4(c0, c1, c2, c3, (cbits >> 6u32) & 3u32) & 0x00FFFFFFu32) |
-        (apal[(abits >> 9u64) & 7u64] << 24u32)
+    let cs = std.simd.u32x4.to_array(
+        bc_dec_pick4_vec(
+            c0,
+            c1,
+            c2,
+            c3,
+            cbits & 3u32,
+            (cbits >> 2u32) & 3u32,
+            (cbits >> 4u32) & 3u32,
+            (cbits >> 6u32) & 3u32,
+        ),
+    )
+    let px0 = (cs[0] & 0x00FFFFFFu32) | (apal[abits & 7u64] << 24u32)
+    let px1 = (cs[1] & 0x00FFFFFFu32) | (apal[(abits >> 3u64) & 7u64] << 24u32)
+    let px2 = (cs[2] & 0x00FFFFFFu32) | (apal[(abits >> 6u64) & 7u64] << 24u32)
+    let px3 = (cs[3] & 0x00FFFFFFu32) | (apal[(abits >> 9u64) & 7u64] << 24u32)
     std.simd.u32x4.from_array([px0, px1, px2, px3])
 }
 
@@ -350,7 +379,7 @@ priv fn bc_dec_bc3_block_pitched(
 // Returns 16 on success, or -1 when `blk_off + 8` or `out_off + 64` exceeds
 // the corresponding slice (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_decode_bc1_block(
@@ -375,7 +404,7 @@ pub fn native_rsx_decode_bc1_block(
 // Returns 16 on success, or -1 when `blk_off + 16` or `out_off + 64` exceeds
 // the corresponding slice (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_decode_bc3_block(
@@ -482,7 +511,7 @@ priv fn bc_dec_blit_clipped(
 // invalid pitch / slice OOB / i32 pixel-count overflow (nothing is written on
 // error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_decode_bc1_surface(
@@ -520,6 +549,13 @@ pub fn native_rsx_decode_bc1_surface(
         let bx: u64 = 0u64
         let s_off = sy0
         let d_off = drow
+        while bx + 2u64 <= full_bw {
+            bc_dec_bc1_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
+            bc_dec_bc1_block_pitched(src, s_off + 8u64, mut dst_rgba, d_off + 16u64, dp)
+            s_off += 16u64
+            d_off += 32u64
+            bx += 2u64
+        }
         while bx < full_bw {
             bc_dec_bc1_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
             s_off += 8u64
@@ -567,7 +603,7 @@ pub fn native_rsx_decode_bc1_surface(
 // invalid pitch / slice OOB / i32 pixel-count overflow (nothing is written on
 // error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_decode_bc3_surface(
@@ -605,6 +641,13 @@ pub fn native_rsx_decode_bc3_surface(
         let bx: u64 = 0u64
         let s_off = sy0
         let d_off = drow
+        while bx + 2u64 <= full_bw {
+            bc_dec_bc3_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
+            bc_dec_bc3_block_pitched(src, s_off + 16u64, mut dst_rgba, d_off + 16u64, dp)
+            s_off += 32u64
+            d_off += 32u64
+            bx += 2u64
+        }
         while bx < full_bw {
             bc_dec_bc3_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
             s_off += 16u64

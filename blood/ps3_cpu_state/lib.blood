@@ -418,15 +418,22 @@ pub fn SpuContext.ls_write_u32(mut ctx: SpuContext, lsa: u32, val: u32) {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn ls_bswap_u32x4(v: simd<u32, 4>) -> simd<u32, 4> {
+    let r = std.simd.u32x4.rotate_left(v, 16u32)
+    let mask = std.simd.u32x4.splat(0x00FF00FFu32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpuContext.ls_read128(ctx: SpuContext, lsa: u32) -> ps3_core.U128 {
     let a = (lsa & 0x3FFF0u32).to_u64()
     let raw = ctx.ls.view_of()
-    ps3_core.U128 {
-        w0: std.bytes.load_u32_be(raw, a),
-        w1: std.bytes.load_u32_be(raw, a + 4u64),
-        w2: std.bytes.load_u32_be(raw, a + 8u64),
-        w3: std.bytes.load_u32_be(raw, a + 12u64),
-    }
+    // Single 128-bit load; lane byte-swap converts the big-endian local-store
+    // bytes to host-order 32-bit words without scalar loads.
+    let v = ls_bswap_u32x4(std.simd.u32x4.load(raw, a))
+    ps3_core.U128.from_simd_u32x4(v)
 }
 
 @inline(always)
@@ -434,8 +441,7 @@ pub fn SpuContext.ls_read128(ctx: SpuContext, lsa: u32) -> ps3_core.U128 {
 @budget(max_heap_allocs: 0)
 pub fn SpuContext.ls_write128(mut ctx: SpuContext, lsa: u32, val: ps3_core.U128) {
     let a = (lsa & 0x3FFF0u32).to_u64()
-    std.bytes.store_u32_be_slice(mut ctx.ls, a, val.w0)
-    std.bytes.store_u32_be_slice(mut ctx.ls, a + 4u64, val.w1)
-    std.bytes.store_u32_be_slice(mut ctx.ls, a + 8u64, val.w2)
-    std.bytes.store_u32_be_slice(mut ctx.ls, a + 12u64, val.w3)
+    // Single 128-bit store of the big-endian serialized register lanes.
+    let v = ls_bswap_u32x4(val.to_simd_u32x4())
+    std.simd.u32x4.store(v, mut ctx.ls, a)
 }

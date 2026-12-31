@@ -175,6 +175,7 @@ priv fn ctx_snap_store_u32x8_be(
 // `reg_count * 16` would exceed i32. Validation happens before any write, so
 // error paths leave `out_be` untouched.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_cpu_pack_spu_gprs_be(gpr_words: [u32], mut out_be: [u8], reg_count: u32) -> i32 {
@@ -189,6 +190,19 @@ pub fn native_cpu_pack_spu_gprs_be(gpr_words: [u32], mut out_be: [u8], reg_count
     }
     let mask = std.simd.u32x8.splat(0x00FF00FFu32)
     let r: u64 = 0u64
+    while r + 8u64 <= regs {
+        let w = r * 4u64
+        let o = r * 16u64
+        let v0 = std.simd.u32x8.load_slice(gpr_words, w)
+        let v1 = std.simd.u32x8.load_slice(gpr_words, w + 8u64)
+        let v2 = std.simd.u32x8.load_slice(gpr_words, w + 16u64)
+        let v3 = std.simd.u32x8.load_slice(gpr_words, w + 24u64)
+        ctx_snap_store_u32x8_be(v0, mask, mut out_be, o)
+        ctx_snap_store_u32x8_be(v1, mask, mut out_be, o + 32u64)
+        ctx_snap_store_u32x8_be(v2, mask, mut out_be, o + 64u64)
+        ctx_snap_store_u32x8_be(v3, mask, mut out_be, o + 96u64)
+        r += 8u64
+    }
     while r + 4u64 <= regs {
         let w = r * 4u64
         let o = r * 16u64

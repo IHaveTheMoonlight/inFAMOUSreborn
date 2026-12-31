@@ -17,6 +17,8 @@ pub struct LiftOptions {
     pub emit_helpers: bool = true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn LiftOptions.default() -> LiftOptions {
     LiftOptions {
         min_reg_refs: 4u64,

@@ -109,25 +109,48 @@ pub struct SpuImageAnalysis {
 // ELF Header Helpers
 // ============================================================================
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn find_nul_byte(data: [u8], start: u64, limit: u64) -> u64 {
+    let zero = std.simd.u8x32.splat(0u8)
+    let lim = if limit < data.len() { limit } else { data.len() }
+    let pos = start
+    while pos + 32u64 <= lim {
+        let chunk = std.simd.u8x32.load(data, pos)
+        let m = std.simd.boolx32.bitmask(chunk == zero)
+        if m != 0u32 {
+            return pos + std.u32.trailing_zeros(m).to_u64()
+        }
+        pos = pos + 32u64
+    }
+    while pos < lim {
+        if data[pos] == 0u8 {
+            return pos
+        }
+        pos = pos + 1u64
+    }
+    pos
+}
+
 priv fn read_cstr(data: [u8], base_off: u64, limit: u64, name_off: u64) -> str {
     let start = base_off + name_off
     if start >= limit || start >= data.len() {
         return ""
     }
-    let end = start
-    while end < limit && end < data.len() && data[end] != 0u8 {
-        end = end + 1u64
-    }
+    let end = find_nul_byte(data, start, limit)
     let b = std.bytes.Bytes.with_capacity(end - start)
     b.push_bytes(data[start..end])
     b.into_str_lossy()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_spu_elf(data: [u8]) -> bool {
     if data.len() < 0x34u64 {
         return false
     }
-    data[0] == 0x7Fu8 && data[1] == 69u8 && data[2] == 76u8 && data[3] == 70u8
+    std.bytes.load_u32_be(data, 0u64) == 0x7F454C46u32
         && data[4] == 1u8 && data[5] == 2u8
         && ps3_core.read_be_u16(data, 0x12u64) == EM_SPU
 }

@@ -503,6 +503,7 @@ pub fn analyze_xfloat_elision(func_insns: [SpuInsn], block_starts: [u32]) -> Spu
     SpuXfloatPlan { clamp_masks: masks, total_fops: total, elided_checks: elided }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn can_loopback_without_writeback(func_insns: [SpuInsn]) -> bool {
     // True iff all instructions before any indirect self-branch are pure or LS reads/writes

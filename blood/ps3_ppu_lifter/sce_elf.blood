@@ -582,14 +582,63 @@ pub fn elf_read_vaddr_u8(data: [u8], phdrs: [ProgramHeader], vaddr: u32) -> Opti
     .Some(data[off])
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn find_nul_byte_sce(data: [u8], start: u64, limit: u64) -> u64 {
+    let zero = std.simd.u8x32.splat(0u8)
+    let lim = if limit < data.len() { limit } else { data.len() }
+    let pos = start
+    while pos + 32u64 <= lim {
+        let chunk = std.simd.u8x32.load(data, pos)
+        let m = std.simd.boolx32.bitmask(chunk == zero)
+        if m != 0u32 {
+            return pos + std.u32.trailing_zeros(m).to_u64()
+        }
+        pos = pos + 32u64
+    }
+    while pos < lim {
+        if data[pos] == 0u8 {
+            return pos
+        }
+        pos = pos + 1u64
+    }
+    pos
+}
+
 @overflow(wrap)
 pub fn elf_read_vaddr_cstr(data: [u8], phdrs: [ProgramHeader], vaddr: u32, max_len: u64) -> str {
     if vaddr == 0u32 { return "" }
     let b = std.bytes.Bytes.new()
-    for i in 0u64..max_len {
-        let .Some(ch) = elf_read_vaddr_u8(data, phdrs, vaddr + i.to_u32()) else { break }
-        if ch == 0u8 { break }
-        b.push_byte(ch)
+    let remaining = max_len
+    let cur = vaddr
+    while remaining > 0u64 {
+        // Resolve the vaddr to a PT_LOAD once per segment instead of re-scanning
+        // the program headers for every byte, then scan 32 bytes at a time.
+        let cur_va = cur.to_u64()
+        let found = false
+        let off: u64 = 0u64
+        let seg_rem: u64 = 0u64
+        for i in 0u64..phdrs.len() {
+            let ph = phdrs[i]
+            if ph.p_type == PT_LOAD && ph.p_filesz > 0u64 &&
+               cur_va >= ph.p_vaddr && cur_va < ph.p_vaddr + ph.p_filesz {
+                off = ph.p_offset + (cur_va - ph.p_vaddr)
+                seg_rem = (ph.p_vaddr + ph.p_filesz) - cur_va
+                found = true
+                break
+            }
+        }
+        if !found || off >= data.len() { break }
+        let span = if remaining < seg_rem { remaining } else { seg_rem }
+        let data_rem = data.len() - off
+        let avail = if span < data_rem { span } else { data_rem }
+        if avail == 0u64 { break }
+        let end = find_nul_byte_sce(data, off, off + avail)
+        b.push_bytes(data[off..end])
+        if end < off + avail || avail < span { break }
+        cur = cur + avail.to_u32()
+        remaining = remaining - avail
     }
     b.into_str_lossy()
 }

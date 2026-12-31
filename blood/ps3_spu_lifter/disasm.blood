@@ -44,6 +44,8 @@ pub struct SpuInsn {
     pub operands: str = ""
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_channel_name(ch: u8) -> str {
     match ch {
         0u8 => "SPU_RdEventStat",

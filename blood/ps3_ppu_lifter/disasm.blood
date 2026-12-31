@@ -162,6 +162,8 @@ pub fn decode_spr_num(insn: u32) -> u32 {
     ((raw & 0x1Fu32) << 5u32) | ((raw >> 5u32) & 0x1Fu32)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spr_name(spr: u32) -> str {
     match spr {
         1u32 => "XER",

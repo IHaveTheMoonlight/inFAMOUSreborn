@@ -178,7 +178,100 @@ pub fn native_game_reverb_zone_weights(
 
     // Pass 1: raw weights into out_weights and accumulate the total.
     let total: f32 = 0.0f32
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let eps8 = std.simd.f32x8.splat(1.0e-5f32)
+    let lx8 = std.simd.f32x8.splat(lx)
+    let ly8 = std.simd.f32x8.splat(ly)
+    let lz8 = std.simd.f32x8.splat(lz)
     let wi: u64 = 0u64
+    while wi + 8u64 <= n {
+        let b = wi * 7u64
+        let minx = std.simd.f32x8.from_array([
+            zones7[b], zones7[b + 7u64], zones7[b + 14u64], zones7[b + 21u64],
+            zones7[b + 28u64], zones7[b + 35u64], zones7[b + 42u64], zones7[b + 49u64],
+        ])
+        let miny = std.simd.f32x8.from_array([
+            zones7[b + 1u64], zones7[b + 8u64], zones7[b + 15u64], zones7[b + 22u64],
+            zones7[b + 29u64], zones7[b + 36u64], zones7[b + 43u64], zones7[b + 50u64],
+        ])
+        let minz = std.simd.f32x8.from_array([
+            zones7[b + 2u64], zones7[b + 9u64], zones7[b + 16u64], zones7[b + 23u64],
+            zones7[b + 30u64], zones7[b + 37u64], zones7[b + 44u64], zones7[b + 51u64],
+        ])
+        let maxx = std.simd.f32x8.from_array([
+            zones7[b + 3u64], zones7[b + 10u64], zones7[b + 17u64], zones7[b + 24u64],
+            zones7[b + 31u64], zones7[b + 38u64], zones7[b + 45u64], zones7[b + 52u64],
+        ])
+        let maxy = std.simd.f32x8.from_array([
+            zones7[b + 4u64], zones7[b + 11u64], zones7[b + 18u64], zones7[b + 25u64],
+            zones7[b + 32u64], zones7[b + 39u64], zones7[b + 46u64], zones7[b + 53u64],
+        ])
+        let maxz = std.simd.f32x8.from_array([
+            zones7[b + 5u64], zones7[b + 12u64], zones7[b + 19u64], zones7[b + 26u64],
+            zones7[b + 33u64], zones7[b + 40u64], zones7[b + 47u64], zones7[b + 54u64],
+        ])
+        let fade = std.simd.f32x8.from_array([
+            zones7[b + 6u64], zones7[b + 13u64], zones7[b + 20u64], zones7[b + 27u64],
+            zones7[b + 34u64], zones7[b + 41u64], zones7[b + 48u64], zones7[b + 55u64],
+        ])
+        let dx = std.simd.f32x8.select(
+            lx8 < minx,
+            std.simd.f32x8.sub(minx, lx8),
+            std.simd.f32x8.select(
+                lx8 > maxx,
+                std.simd.f32x8.sub(lx8, maxx),
+                zero8,
+            ),
+        )
+        let dy = std.simd.f32x8.select(
+            ly8 < miny,
+            std.simd.f32x8.sub(miny, ly8),
+            std.simd.f32x8.select(
+                ly8 > maxy,
+                std.simd.f32x8.sub(ly8, maxy),
+                zero8,
+            ),
+        )
+        let dz = std.simd.f32x8.select(
+            lz8 < minz,
+            std.simd.f32x8.sub(minz, lz8),
+            std.simd.f32x8.select(
+                lz8 > maxz,
+                std.simd.f32x8.sub(lz8, maxz),
+                zero8,
+            ),
+        )
+        let d = std.simd.f32x8.sqrt(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(dx, dx),
+                    std.simd.f32x8.mul(dy, dy),
+                ),
+                std.simd.f32x8.mul(dz, dz),
+            ),
+        )
+        let is_zero = d == zero8
+        let fade_pos = (fade > eps8) & (d < fade)
+        let safe_fade = std.simd.f32x8.select(fade_pos, fade, one8)
+        let fade_w = std.simd.f32x8.sub(
+            one8,
+            std.simd.f32x8.div(d, safe_fade),
+        )
+        let w = std.simd.f32x8.select(
+            is_zero,
+            one8,
+            std.simd.f32x8.select(fade_pos, fade_w, zero8),
+        )
+        std.simd.f32x8.store_slice(w, mut out_weights, wi)
+        let wa = std.simd.f32x8.to_array(w)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            total = total + wa[k]
+            k += 1u64
+        }
+        wi += 8u64
+    }
     while wi < n {
         let base = wi * 7u64
         let d = aco_point_aabb_dist3(
@@ -207,10 +300,22 @@ pub fn native_game_reverb_zone_weights(
 
     // Pass 2: normalize when the raw sum exceeds 1.0 and count live zones.
     let scale: f32 = if total > 1.0f32 { 1.0f32 / total } else { 1.0f32 }
-    let scale_v = std.simd.f32x4.splat(scale)
-    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let scale8 = std.simd.f32x8.splat(scale)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
     let active: u32 = 0u32
     let oi: u64 = 0u64
+    while oi + 8u64 <= n {
+        let wv = std.simd.f32x8.mul(
+            std.simd.f32x8.load_slice(out_weights, oi),
+            scale8,
+        )
+        std.simd.f32x8.store_slice(wv, mut out_weights, oi)
+        let live = wv > zero8
+        active += std.u32.popcount(std.simd.boolx8.bitmask(live))
+        oi += 8u64
+    }
+    let scale_v = std.simd.f32x4.splat(scale)
+    let zero_v = std.simd.f32x4.splat(0.0f32)
     while oi + 4u64 <= n {
         let wv = std.simd.f32x4.mul(
             std.simd.f32x4.load_slice(out_weights, oi),

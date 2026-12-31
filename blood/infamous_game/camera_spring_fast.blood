@@ -24,54 +24,6 @@ priv fn cam_fast_plane_len(a: f32, b: f32, c: f32) -> f32 {
     std.f32.sqrt(a * a + b * b + c * c)
 }
 
-// Raw (unnormalized) Gribb-Hartmann plane for [0, 1] clip depth from a
-// column-major view-projection matrix. Planes are ordered:
-//   0 left, 1 right, 2 bottom, 3 top, 4 near, 5 far.
-// Rows of a column-major matrix are r_i = [m[0*4+i], m[1*4+i], m[2*4+i], m[3*4+i]].
-@inline(always)
-@overflow(wrap)
-priv fn cam_fast_raw_plane(vp16: [f32], plane: u32) -> (f32, f32, f32, f32) {
-    let r0a = vp16[0u64]
-    let r0b = vp16[4u64]
-    let r0c = vp16[8u64]
-    let r0d = vp16[12u64]
-
-    let r1a = vp16[1u64]
-    let r1b = vp16[5u64]
-    let r1c = vp16[9u64]
-    let r1d = vp16[13u64]
-
-    let r2a = vp16[2u64]
-    let r2b = vp16[6u64]
-    let r2c = vp16[10u64]
-    let r2d = vp16[14u64]
-
-    let r3a = vp16[3u64]
-    let r3b = vp16[7u64]
-    let r3c = vp16[11u64]
-    let r3d = vp16[15u64]
-
-    if plane == 0u32 {
-        // left = r3 + r0
-        (r3a + r0a, r3b + r0b, r3c + r0c, r3d + r0d)
-    } else if plane == 1u32 {
-        // right = r3 - r0
-        (r3a - r0a, r3b - r0b, r3c - r0c, r3d - r0d)
-    } else if plane == 2u32 {
-        // bottom = r3 + r1
-        (r3a + r1a, r3b + r1b, r3c + r1c, r3d + r1d)
-    } else if plane == 3u32 {
-        // top = r3 - r1
-        (r3a - r1a, r3b - r1b, r3c - r1c, r3d - r1d)
-    } else if plane == 4u32 {
-        // near = r2 (z >= 0 in [0, 1] clip space)
-        (r2a, r2b, r2c, r2d)
-    } else {
-        // far = r3 - r2 (z <= w in [0, 1] clip space)
-        (r3a - r2a, r3b - r2b, r3c - r2c, r3d - r2d)
-    }
-}
-
 // ----------------------------------------------------------------------------
 // 1. Analytical critically-damped spring step.
 //
@@ -192,14 +144,16 @@ pub fn native_game_look_at_rh_mat4(
     let tyv = -(ux0 * ex + uy0 * ey + uz0 * ez)
     let tzv = fx * ex + fy * ey + fz * ez
 
-    let c0 = std.simd.f32x4.from_array([sx, ux0, -fx, 0.0f32])
-    let c1 = std.simd.f32x4.from_array([sy, uy0, -fy, 0.0f32])
-    let c2 = std.simd.f32x4.from_array([sz, uz0, -fz, 0.0f32])
-    let c3 = std.simd.f32x4.from_array([txv, tyv, tzv, 1.0f32])
-    std.simd.f32x4.store_slice(c0, mut out_mat16, 0u64)
-    std.simd.f32x4.store_slice(c1, mut out_mat16, 4u64)
-    std.simd.f32x4.store_slice(c2, mut out_mat16, 8u64)
-    std.simd.f32x4.store_slice(c3, mut out_mat16, 12u64)
+    let m_lo = std.simd.f32x8.from_array([
+        sx, ux0, -fx, 0.0f32,
+        sy, uy0, -fy, 0.0f32,
+    ])
+    let m_hi = std.simd.f32x8.from_array([
+        sz, uz0, -fz, 0.0f32,
+        txv, tyv, tzv, 1.0f32,
+    ])
+    std.simd.f32x8.store_slice(m_lo, mut out_mat16, 0u64)
+    std.simd.f32x8.store_slice(m_hi, mut out_mat16, 8u64)
     1i32
 }
 
@@ -256,14 +210,16 @@ pub fn native_game_perspective_rh_zo_mat4(
         return -1i32
     }
 
-    let c0 = std.simd.f32x4.from_array([m0, 0.0f32, 0.0f32, 0.0f32])
-    let c1 = std.simd.f32x4.from_array([0.0f32, m5, 0.0f32, 0.0f32])
-    let c2 = std.simd.f32x4.from_array([0.0f32, 0.0f32, m10, -1.0f32])
-    let c3 = std.simd.f32x4.from_array([0.0f32, 0.0f32, m14, 0.0f32])
-    std.simd.f32x4.store_slice(c0, mut out_mat16, 0u64)
-    std.simd.f32x4.store_slice(c1, mut out_mat16, 4u64)
-    std.simd.f32x4.store_slice(c2, mut out_mat16, 8u64)
-    std.simd.f32x4.store_slice(c3, mut out_mat16, 12u64)
+    let m_lo = std.simd.f32x8.from_array([
+        m0, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, m5, 0.0f32, 0.0f32,
+    ])
+    let m_hi = std.simd.f32x8.from_array([
+        0.0f32, 0.0f32, m10, -1.0f32,
+        0.0f32, 0.0f32, m14, 0.0f32,
+    ])
+    std.simd.f32x8.store_slice(m_lo, mut out_mat16, 0u64)
+    std.simd.f32x8.store_slice(m_hi, mut out_mat16, 8u64)
     1i32
 }
 
@@ -292,11 +248,66 @@ pub fn native_game_extract_frustum_planes_zo(
         i += 1u64
     }
 
-    // First pass: validate every plane normal before touching the output.
+    let r0a = vp16[0u64]
+    let r0b = vp16[4u64]
+    let r0c = vp16[8u64]
+    let r0d = vp16[12u64]
+    let r1a = vp16[1u64]
+    let r1b = vp16[5u64]
+    let r1c = vp16[9u64]
+    let r1d = vp16[13u64]
+    let r2a = vp16[2u64]
+    let r2b = vp16[6u64]
+    let r2c = vp16[10u64]
+    let r2d = vp16[14u64]
+    let r3a = vp16[3u64]
+    let r3b = vp16[7u64]
+    let r3c = vp16[11u64]
+    let r3d = vp16[15u64]
+
+    // Extract all six raw Gribb-Hartmann planes into lanes 0..5 and
+    // validate/normalize them together with f32x8.
+    let av = std.simd.f32x8.from_array([
+        r3a + r0a, r3a - r0a, r3a + r1a,
+        r3a - r1a, r2a, r3a - r2a,
+        0.0f32, 0.0f32,
+    ])
+    let bv = std.simd.f32x8.from_array([
+        r3b + r0b, r3b - r0b, r3b + r1b,
+        r3b - r1b, r2b, r3b - r2b,
+        0.0f32, 0.0f32,
+    ])
+    let cv = std.simd.f32x8.from_array([
+        r3c + r0c, r3c - r0c, r3c + r1c,
+        r3c - r1c, r2c, r3c - r2c,
+        0.0f32, 0.0f32,
+    ])
+    let dv = std.simd.f32x8.from_array([
+        r3d + r0d, r3d - r0d, r3d + r1d,
+        r3d - r1d, r2d, r3d - r2d,
+        0.0f32, 0.0f32,
+    ])
+    let len8 = std.simd.f32x8.sqrt(
+        std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(av, av),
+                std.simd.f32x8.mul(bv, bv),
+            ),
+            std.simd.f32x8.mul(cv, cv),
+        ),
+    )
+    let a_chk = std.simd.f32x8.to_array(av)
+    let b_chk = std.simd.f32x8.to_array(bv)
+    let c_chk = std.simd.f32x8.to_array(cv)
+    let d_chk = std.simd.f32x8.to_array(dv)
+    let l_chk = std.simd.f32x8.to_array(len8)
     let p: u32 = 0u32
     while p < 6u32 {
-        let (a, b, c, d) = cam_fast_raw_plane(vp16, p)
-        let len = cam_fast_plane_len(a, b, c)
+        let a = a_chk[p.to_u64()]
+        let b = b_chk[p.to_u64()]
+        let c = c_chk[p.to_u64()]
+        let d = d_chk[p.to_u64()]
+        let len = l_chk[p.to_u64()]
         if !std.f32.is_finite(a) || !std.f32.is_finite(b)
             || !std.f32.is_finite(c) || !std.f32.is_finite(d)
             || !std.f32.is_finite(len) || len <= 1.0e-8f32
@@ -306,17 +317,23 @@ pub fn native_game_extract_frustum_planes_zo(
         p += 1u32
     }
 
-    // Second pass: normalize and store.
+    let inv_len = std.simd.f32x8.div(
+        std.simd.f32x8.splat(1.0f32),
+        len8,
+    )
+    let a_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(av, inv_len))
+    let b_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(bv, inv_len))
+    let c_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(cv, inv_len))
+    let d_out = std.simd.f32x8.to_array(std.simd.f32x8.mul(dv, inv_len))
     let q: u32 = 0u32
     while q < 6u32 {
-        let (a, b, c, d) = cam_fast_raw_plane(vp16, q)
-        let inv_len = 1.0f32 / cam_fast_plane_len(a, b, c)
-        let base = q.to_u64() * 4u64
+        let qi = q.to_u64()
+        let base = qi * 4u64
         let pv = std.simd.f32x4.from_array([
-            a * inv_len,
-            b * inv_len,
-            c * inv_len,
-            d * inv_len,
+            a_out[qi],
+            b_out[qi],
+            c_out[qi],
+            d_out[qi],
         ])
         std.simd.f32x4.store_slice(pv, mut out_planes24, base)
         q += 1u32

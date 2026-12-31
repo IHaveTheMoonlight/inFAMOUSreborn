@@ -230,14 +230,86 @@ pub fn native_game_crowd_avoid_circles_2d(
     }
 
     let hits: u64 = 0u64
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let eps8 = std.simd.f32x8.splat(1.0e-6f32)
+    let weight8 = std.simd.f32x8.splat(avoid_weight)
+
+    // Vectorize eight agents at a time across the obstacle list, preserving
+    // the ascending obstacle accumulation order of each agent's scalar tail.
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let px_v = std.simd.f32x8.load_slice(pos_x, i)
+        let pz_v = std.simd.f32x8.load_slice(pos_z, i)
+        let sx = std.simd.f32x8.load_slice(steer_x, i)
+        let sz = std.simd.f32x8.load_slice(steer_z, i)
+        let j: u64 = 0u64
+        while j < m {
+            let base = j * 3u64
+            let ox_v = std.simd.f32x8.splat(obs3[base])
+            let oz_v = std.simd.f32x8.splat(obs3[base + 1u64])
+            let obs_r = obs3[base + 2u64]
+            let min_d = agent_radius + obs_r
+            let min_d_v = std.simd.f32x8.splat(min_d)
+            let dx = std.simd.f32x8.sub(px_v, ox_v)
+            let dz = std.simd.f32x8.sub(pz_v, oz_v)
+            let dist_sq = std.simd.f32x8.add(
+                std.simd.f32x8.mul(dx, dx),
+                std.simd.f32x8.mul(dz, dz),
+            )
+            let dist = std.simd.f32x8.sqrt(dist_sq)
+            let hit = dist < min_d_v
+            let hit_bits = std.simd.boolx8.bitmask(hit)
+            if hit_bits != 0u32 {
+                let center = dist < eps8
+                let safe_dist = std.simd.f32x8.select(center, one8, dist)
+                let dirx = std.simd.f32x8.select(
+                    center,
+                    one8,
+                    std.simd.f32x8.div(dx, safe_dist),
+                )
+                let dirz = std.simd.f32x8.select(
+                    center,
+                    zero8,
+                    std.simd.f32x8.div(dz, safe_dist),
+                )
+                let pen = std.simd.f32x8.div(
+                    std.simd.f32x8.sub(min_d_v, dist),
+                    min_d_v,
+                )
+                let delta_x = std.simd.f32x8.mul(
+                    std.simd.f32x8.mul(dirx, pen),
+                    weight8,
+                )
+                let delta_z = std.simd.f32x8.mul(
+                    std.simd.f32x8.mul(dirz, pen),
+                    weight8,
+                )
+                sx = std.simd.f32x8.select(
+                    hit,
+                    std.simd.f32x8.add(sx, delta_x),
+                    sx,
+                )
+                sz = std.simd.f32x8.select(
+                    hit,
+                    std.simd.f32x8.add(sz, delta_z),
+                    sz,
+                )
+                hits += std.u32.popcount(hit_bits).to_u64()
+            }
+            j += 1u64
+        }
+        std.simd.f32x8.store_slice(sx, mut steer_x, i)
+        std.simd.f32x8.store_slice(sz, mut steer_z, i)
+        i += 8u64
+    }
+
     let zero_v = std.simd.f32x4.splat(0.0f32)
     let one_v = std.simd.f32x4.splat(1.0f32)
     let eps_v = std.simd.f32x4.splat(1.0e-6f32)
     let weight_v = std.simd.f32x4.splat(avoid_weight)
 
-    // Vectorize four agents at a time across the obstacle list, preserving the
-    // ascending obstacle accumulation order of each agent's scalar tail.
-    let i: u64 = 0u64
+    // Vectorize four agents at a time for the remaining tail.
     while i + 4u64 <= n {
         let px_v = std.simd.f32x4.load_slice(pos_x, i)
         let pz_v = std.simd.f32x4.load_slice(pos_z, i)
@@ -403,11 +475,61 @@ pub fn native_game_crowd_integrate_2d_f32x4(
         return 0i32
     }
 
+    let max_speed8 = std.simd.f32x8.splat(max_speed)
+    let dt8 = std.simd.f32x8.splat(dt)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vx = std.simd.f32x8.load_slice(vel_x, i)
+        let vz = std.simd.f32x8.load_slice(vel_z, i)
+        let sx = std.simd.f32x8.load_slice(steer_x, i)
+        let sz = std.simd.f32x8.load_slice(steer_z, i)
+
+        let raw_vx = std.simd.f32x8.add(
+            vx,
+            std.simd.f32x8.mul(sx, dt8),
+        )
+        let raw_vz = std.simd.f32x8.add(
+            vz,
+            std.simd.f32x8.mul(sz, dt8),
+        )
+        let speed_sq = std.simd.f32x8.add(
+            std.simd.f32x8.mul(raw_vx, raw_vx),
+            std.simd.f32x8.mul(raw_vz, raw_vz),
+        )
+        let speed = std.simd.f32x8.sqrt(speed_sq)
+        let over = speed > max_speed8
+        let safe_speed = std.simd.f32x8.select(over, speed, one8)
+        let scale = std.simd.f32x8.select(
+            over,
+            std.simd.f32x8.div(max_speed8, safe_speed),
+            one8,
+        )
+        let new_vx = std.simd.f32x8.mul(raw_vx, scale)
+        let new_vz = std.simd.f32x8.mul(raw_vz, scale)
+        std.simd.f32x8.store_slice(new_vx, mut vel_x, i)
+        std.simd.f32x8.store_slice(new_vz, mut vel_z, i)
+
+        let px = std.simd.f32x8.load_slice(pos_x, i)
+        let pz = std.simd.f32x8.load_slice(pos_z, i)
+        let new_px = std.simd.f32x8.add(
+            px,
+            std.simd.f32x8.mul(new_vx, dt8),
+        )
+        let new_pz = std.simd.f32x8.add(
+            pz,
+            std.simd.f32x8.mul(new_vz, dt8),
+        )
+        std.simd.f32x8.store_slice(new_px, mut pos_x, i)
+        std.simd.f32x8.store_slice(new_pz, mut pos_z, i)
+        i += 8u64
+    }
+
     let max_speed_v = std.simd.f32x4.splat(max_speed)
     let dt_v = std.simd.f32x4.splat(dt)
     let one_v = std.simd.f32x4.splat(1.0f32)
 
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let vx = std.simd.f32x4.load_slice(vel_x, i)
         let vz = std.simd.f32x4.load_slice(vel_z, i)

@@ -27,6 +27,19 @@ priv fn dmg_k_finite4(a: f32, b: f32, c: f32, d: f32) -> bool {
 
 @inline(always)
 @overflow(wrap)
+priv fn dmg_k_finite_mask8(v: simd<f32, 8>) -> simd<bool, 8> {
+    let lim = std.simd.f32x8.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    std.simd.f32x8.abs(v) <= lim
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dmg_k_finite8(v: simd<f32, 8>) -> bool {
+    std.simd.boolx8.all(dmg_k_finite_mask8(v))
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn dmg_k_calc_one(
     base_raw: f32,
     armor_raw: f32,
@@ -99,10 +112,64 @@ pub fn native_game_damage_calc_batch(
         return -1i32
     }
 
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let hundred8 = std.simd.f32x8.splat(100.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let p = i * 4u64
+        let base_v = std.simd.f32x8.from_array([
+            in_4f[p], in_4f[p + 4u64], in_4f[p + 8u64], in_4f[p + 12u64],
+            in_4f[p + 16u64], in_4f[p + 20u64], in_4f[p + 24u64], in_4f[p + 28u64],
+        ])
+        let armor_v = std.simd.f32x8.from_array([
+            in_4f[p + 1u64], in_4f[p + 5u64], in_4f[p + 9u64], in_4f[p + 13u64],
+            in_4f[p + 17u64], in_4f[p + 21u64], in_4f[p + 25u64], in_4f[p + 29u64],
+        ])
+        let resist_v = std.simd.f32x8.from_array([
+            in_4f[p + 2u64], in_4f[p + 6u64], in_4f[p + 10u64], in_4f[p + 14u64],
+            in_4f[p + 18u64], in_4f[p + 22u64], in_4f[p + 26u64], in_4f[p + 30u64],
+        ])
+        let crit_v = std.simd.f32x8.from_array([
+            in_4f[p + 3u64], in_4f[p + 7u64], in_4f[p + 11u64], in_4f[p + 15u64],
+            in_4f[p + 19u64], in_4f[p + 23u64], in_4f[p + 27u64], in_4f[p + 31u64],
+        ])
+        if dmg_k_finite8(base_v) && dmg_k_finite8(armor_v)
+            && dmg_k_finite8(resist_v) && dmg_k_finite8(crit_v)
+        {
+            let base = std.simd.f32x8.max(base_v, zero8)
+            let arm = std.simd.f32x8.max(armor_v, zero8)
+            let res = std.simd.f32x8.clamp(resist_v, -1.0f32, 1.0f32)
+            let crit = std.simd.f32x8.max(crit_v, zero8)
+            let ratio = std.simd.f32x8.div(
+                hundred8,
+                std.simd.f32x8.add(hundred8, arm),
+            )
+            let out_v = std.simd.f32x8.mul(
+                std.simd.f32x8.mul(
+                    std.simd.f32x8.mul(base, ratio),
+                    std.simd.f32x8.sub(one8, res),
+                ),
+                crit,
+            )
+            std.simd.f32x8.store_slice(out_v, mut out_dmg, i)
+        } else {
+            let ba = std.simd.f32x8.to_array(base_v)
+            let aa = std.simd.f32x8.to_array(armor_v)
+            let ra = std.simd.f32x8.to_array(resist_v)
+            let ca = std.simd.f32x8.to_array(crit_v)
+            let k: u64 = 0u64
+            while k < 8u64 {
+                out_dmg[i + k] = dmg_k_calc_one(ba[k], aa[k], ra[k], ca[k])
+                k += 1u64
+            }
+        }
+        i += 8u64
+    }
+
     let zero_v = std.simd.f32x4.splat(0.0f32)
     let one_v = std.simd.f32x4.splat(1.0f32)
     let hundred_v = std.simd.f32x4.splat(100.0f32)
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let p = i * 4u64
         let e0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(in_4f, p))
@@ -204,7 +271,58 @@ pub fn native_game_status_timers_step(
     }
 
     let active: u32 = 0u32
+    let zero8 = std.simd.f32x8.splat(0.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let p = i * 3u64
+        let rem_v = std.simd.f32x8.from_array([
+            state_3f[p], state_3f[p + 3u64], state_3f[p + 6u64],
+            state_3f[p + 9u64], state_3f[p + 12u64], state_3f[p + 15u64],
+            state_3f[p + 18u64], state_3f[p + 21u64],
+        ])
+        let acc_v = std.simd.f32x8.from_array([
+            state_3f[p + 1u64], state_3f[p + 4u64], state_3f[p + 7u64],
+            state_3f[p + 10u64], state_3f[p + 13u64], state_3f[p + 16u64],
+            state_3f[p + 19u64], state_3f[p + 22u64],
+        ])
+        let period_v = std.simd.f32x8.from_array([
+            state_3f[p + 2u64], state_3f[p + 5u64], state_3f[p + 8u64],
+            state_3f[p + 11u64], state_3f[p + 14u64], state_3f[p + 17u64],
+            state_3f[p + 20u64], state_3f[p + 23u64],
+        ])
+        let valid = dmg_k_finite_mask8(rem_v) & dmg_k_finite_mask8(acc_v)
+            & dmg_k_finite_mask8(period_v) & (rem_v > zero8)
+        let rem_a = std.simd.f32x8.to_array(rem_v)
+        let acc_a = std.simd.f32x8.to_array(acc_v)
+        let period_a = std.simd.f32x8.to_array(period_v)
+        let valid_a = std.simd.boolx8.to_array(valid)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let q = p + k * 3u64
+            if !valid_a[k] {
+                out_ticks[i + k] = 0u32
+                state_3f[q] = 0.0f32
+            } else {
+                let rem = rem_a[k]
+                let step_dt = std.f32.min(dt, rem)
+                let new_rem = rem - step_dt
+                state_3f[q] = new_rem
+                let period = period_a[k]
+                let ticks: u32 = 0u32
+                if period > 0.0f32 {
+                    let total = acc_a[k] + step_dt
+                    ticks = std.f32.to_u32_sat(std.f32.floor(total / period))
+                    state_3f[q + 1u64] = total - ticks.to_f32() * period
+                }
+                out_ticks[i + k] = ticks
+                if new_rem > 0.0f32 {
+                    active += 1u32
+                }
+            }
+            k += 1u64
+        }
+        i += 8u64
+    }
     while i < n {
         let p = i * 3u64
         let rem = state_3f[p]
@@ -272,9 +390,61 @@ pub fn native_game_energy_regen_batch(
         return -1i32
     }
 
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let dt8 = std.simd.f32x8.splat(dt)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let p = i * 4u64
+        let cur_v = std.simd.f32x8.from_array([
+            state_4f[p], state_4f[p + 4u64], state_4f[p + 8u64], state_4f[p + 12u64],
+            state_4f[p + 16u64], state_4f[p + 20u64], state_4f[p + 24u64], state_4f[p + 28u64],
+        ])
+        let max_v = std.simd.f32x8.from_array([
+            state_4f[p + 1u64], state_4f[p + 5u64], state_4f[p + 9u64], state_4f[p + 13u64],
+            state_4f[p + 17u64], state_4f[p + 21u64], state_4f[p + 25u64], state_4f[p + 29u64],
+        ])
+        let regen_v = std.simd.f32x8.from_array([
+            state_4f[p + 2u64], state_4f[p + 6u64], state_4f[p + 10u64], state_4f[p + 14u64],
+            state_4f[p + 18u64], state_4f[p + 22u64], state_4f[p + 26u64], state_4f[p + 30u64],
+        ])
+        let delay_v = std.simd.f32x8.from_array([
+            state_4f[p + 3u64], state_4f[p + 7u64], state_4f[p + 11u64], state_4f[p + 15u64],
+            state_4f[p + 19u64], state_4f[p + 23u64], state_4f[p + 27u64], state_4f[p + 31u64],
+        ])
+        if dmg_k_finite8(cur_v) && dmg_k_finite8(max_v)
+            && dmg_k_finite8(regen_v) && dmg_k_finite8(delay_v)
+            && std.simd.boolx8.all(max_v > zero8)
+            && std.simd.boolx8.all(delay_v <= zero8)
+        {
+            let sum = std.simd.f32x8.add(
+                cur_v,
+                std.simd.f32x8.mul(regen_v, dt8),
+            )
+            let new_cur = std.simd.f32x8.max(
+                zero8,
+                std.simd.f32x8.min(max_v, sum),
+            )
+            let out = std.simd.f32x8.to_array(new_cur)
+            let k: u64 = 0u64
+            while k < 8u64 {
+                state_4f[p + k * 4u64] = out[k]
+                k += 1u64
+            }
+        } else {
+            dmg_k_energy_step(mut state_4f, p, dt)
+            dmg_k_energy_step(mut state_4f, p + 4u64, dt)
+            dmg_k_energy_step(mut state_4f, p + 8u64, dt)
+            dmg_k_energy_step(mut state_4f, p + 12u64, dt)
+            dmg_k_energy_step(mut state_4f, p + 16u64, dt)
+            dmg_k_energy_step(mut state_4f, p + 20u64, dt)
+            dmg_k_energy_step(mut state_4f, p + 24u64, dt)
+            dmg_k_energy_step(mut state_4f, p + 28u64, dt)
+        }
+        i += 8u64
+    }
+
     let zero_v = std.simd.f32x4.splat(0.0f32)
     let dt_v = std.simd.f32x4.splat(dt)
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let p = i * 4u64
         let e0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(state_4f, p))

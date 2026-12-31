@@ -310,17 +310,31 @@ pub fn native_game_astar_graph(
     }
 
     let inf = std.f32.from_bits(0x7F800000u32)
-    let inf_v = std.simd.f32x4.splat(inf)
-    let neg1_v = std.simd.i32x4.splat(-1i32)
+    let inf8 = std.simd.f32x8.splat(inf)
+    let neg1_8 = std.simd.i32x8.splat(-1i32)
+    let zero8u = std.simd.u8x32.splat(0u8)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        std.simd.f32x4.store_slice(inf_v, mut g_score, i)
-        std.simd.i32x4.store_slice(neg1_v, mut parent, i)
-        closed[i] = 0u8
-        closed[i + 1u64] = 0u8
-        closed[i + 2u64] = 0u8
-        closed[i + 3u64] = 0u8
-        i += 4u64
+    while i + 32u64 <= n {
+        std.simd.f32x8.store_slice(inf8, mut g_score, i)
+        std.simd.f32x8.store_slice(inf8, mut g_score, i + 8u64)
+        std.simd.f32x8.store_slice(inf8, mut g_score, i + 16u64)
+        std.simd.f32x8.store_slice(inf8, mut g_score, i + 24u64)
+        std.simd.i32x8.store_slice(neg1_8, mut parent, i)
+        std.simd.i32x8.store_slice(neg1_8, mut parent, i + 8u64)
+        std.simd.i32x8.store_slice(neg1_8, mut parent, i + 16u64)
+        std.simd.i32x8.store_slice(neg1_8, mut parent, i + 24u64)
+        std.simd.u8x32.store_slice(zero8u, mut closed, i)
+        i += 32u64
+    }
+    while i + 8u64 <= n {
+        std.simd.f32x8.store_slice(inf8, mut g_score, i)
+        std.simd.i32x8.store_slice(neg1_8, mut parent, i)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            closed[i + k] = 0u8
+            k += 1u64
+        }
+        i += 8u64
     }
     while i < n {
         g_score[i] = inf
@@ -463,10 +477,63 @@ pub fn native_game_polyline_len_3d(pts_xyz: [f32], count: u32) -> f32 {
         return 0.0f32
     }
     let total: f32 = 0.0f32
-    let prev_x = pts_xyz[0u64]
-    let prev_y = pts_xyz[1u64]
-    let prev_z = pts_xyz[2u64]
     let i: u64 = 1u64
+    while i + 8u64 <= n {
+        let b = (i - 1u64) * 3u64
+        let xv = std.simd.f32x8.from_array([
+            pts_xyz[b + 3u64], pts_xyz[b + 6u64], pts_xyz[b + 9u64],
+            pts_xyz[b + 12u64], pts_xyz[b + 15u64], pts_xyz[b + 18u64],
+            pts_xyz[b + 21u64], pts_xyz[b + 24u64],
+        ])
+        let yv = std.simd.f32x8.from_array([
+            pts_xyz[b + 4u64], pts_xyz[b + 7u64], pts_xyz[b + 10u64],
+            pts_xyz[b + 13u64], pts_xyz[b + 16u64], pts_xyz[b + 19u64],
+            pts_xyz[b + 22u64], pts_xyz[b + 25u64],
+        ])
+        let zv = std.simd.f32x8.from_array([
+            pts_xyz[b + 5u64], pts_xyz[b + 8u64], pts_xyz[b + 11u64],
+            pts_xyz[b + 14u64], pts_xyz[b + 17u64], pts_xyz[b + 20u64],
+            pts_xyz[b + 23u64], pts_xyz[b + 26u64],
+        ])
+        let pxv = std.simd.f32x8.from_array([
+            pts_xyz[b], pts_xyz[b + 3u64], pts_xyz[b + 6u64],
+            pts_xyz[b + 9u64], pts_xyz[b + 12u64], pts_xyz[b + 15u64],
+            pts_xyz[b + 18u64], pts_xyz[b + 21u64],
+        ])
+        let pyv = std.simd.f32x8.from_array([
+            pts_xyz[b + 1u64], pts_xyz[b + 4u64], pts_xyz[b + 7u64],
+            pts_xyz[b + 10u64], pts_xyz[b + 13u64], pts_xyz[b + 16u64],
+            pts_xyz[b + 19u64], pts_xyz[b + 22u64],
+        ])
+        let pzv = std.simd.f32x8.from_array([
+            pts_xyz[b + 2u64], pts_xyz[b + 5u64], pts_xyz[b + 8u64],
+            pts_xyz[b + 11u64], pts_xyz[b + 14u64], pts_xyz[b + 17u64],
+            pts_xyz[b + 20u64], pts_xyz[b + 23u64],
+        ])
+        let dx = std.simd.f32x8.sub(xv, pxv)
+        let dy = std.simd.f32x8.sub(yv, pyv)
+        let dz = std.simd.f32x8.sub(zv, pzv)
+        let ds = std.simd.f32x8.to_array(
+            std.simd.f32x8.sqrt(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(dx, dx),
+                        std.simd.f32x8.mul(dy, dy),
+                    ),
+                    std.simd.f32x8.mul(dz, dz),
+                ),
+            ),
+        )
+        let k: u64 = 0u64
+        while k < 8u64 {
+            total = total + ds[k]
+            k += 1u64
+        }
+        i += 8u64
+    }
+    let prev_x = pts_xyz[(i - 1u64) * 3u64]
+    let prev_y = pts_xyz[(i - 1u64) * 3u64 + 1u64]
+    let prev_z = pts_xyz[(i - 1u64) * 3u64 + 2u64]
     while i < n {
         let b = i * 3u64
         let x = pts_xyz[b]

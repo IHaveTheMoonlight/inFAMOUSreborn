@@ -211,7 +211,8 @@ pub fn sync_rwm_begin_read(mut vm: ps3_vm.GuestVm, rwm_ea: u32) -> i32 {
     let word = vm.read_u64(rwm_ea)
     if word.to_u32() != 0u32 { return CELL_SYNC_ERROR_BUSY }
     let r = (word >> 32u64).to_u32()
-    vm.write_u32(rwm_ea + 0x00u32, r + 1u32)
+    // writer is known zero; publish readers and writer in one u64 store
+    vm.write_u64(rwm_ea, (r + 1u32).to_u64() << 32u64)
     ps3_core.CELL_OK
 }
 
@@ -228,7 +229,8 @@ pub fn sync_rwm_begin_write(mut vm: ps3_vm.GuestVm, rwm_ea: u32) -> i32 {
     if rwm_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     let word = vm.read_u64(rwm_ea)
     if word != 0u64 { return CELL_SYNC_ERROR_BUSY }
-    vm.write_u32(rwm_ea + 0x04u32, 1u32)
+    // readers are known zero; publish readers=0/writer=1 in one u64 store
+    vm.write_u64(rwm_ea, 1u64)
     ps3_core.CELL_OK
 }
 
@@ -242,8 +244,9 @@ pub fn sync_rwm_try_read(mut vm: ps3_vm.GuestVm, rwm_ea: u32, dst_ea: u32) -> i3
     if rwm_ea == 0u32 || dst_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     let rc = sync_rwm_begin_read(mut vm, rwm_ea)
     if rc != ps3_core.CELL_OK { return rc }
-    let sz = vm.read_u32(rwm_ea + 0x08u32)
-    let buf_ea = vm.read_u32(rwm_ea + 0x0Cu32)
+    let cfg = vm.read_u64(rwm_ea + 0x08u32)
+    let sz = (cfg >> 32u64).to_u32()
+    let buf_ea = cfg.to_u32()
     vm.memcpy(dst_ea, buf_ea, sz.to_u64())
     sync_rwm_end_read(mut vm, rwm_ea)
 }
@@ -256,8 +259,9 @@ pub fn sync_rwm_try_write(mut vm: ps3_vm.GuestVm, rwm_ea: u32, src_ea: u32) -> i
     if rwm_ea == 0u32 || src_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     let rc = sync_rwm_begin_write(mut vm, rwm_ea)
     if rc != ps3_core.CELL_OK { return rc }
-    let sz = vm.read_u32(rwm_ea + 0x08u32)
-    let buf_ea = vm.read_u32(rwm_ea + 0x0Cu32)
+    let cfg = vm.read_u64(rwm_ea + 0x08u32)
+    let sz = (cfg >> 32u64).to_u32()
+    let buf_ea = cfg.to_u32()
     vm.memcpy(buf_ea, src_ea, sz.to_u64())
     sync_rwm_end_write(mut vm, rwm_ea)
 }
@@ -306,7 +310,9 @@ priv fn sq_elem_ea(vm: ps3_vm.GuestVm, q_ea: u32, pos: u32, elem_sz: u32) -> u32
 @budget(max_heap_allocs: 0)
 pub fn sync_queue_try_push(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i32 {
     if q_ea == 0u32 || data_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
-    let depth = vm.read_u32(q_ea + 0x0Cu32)
+    let qcfg = vm.read_u64(q_ea + 0x08u32)
+    let elem_sz = (qcfg >> 32u64).to_u32()
+    let depth = qcfg.to_u32()
     if depth == 0u32 { return CELL_SYNC_ERROR_INVAL }
 
     let epoch = vm.reserve_line(q_ea)
@@ -329,7 +335,6 @@ pub fn sync_queue_try_push(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i
     let new_x4 = (1u32 << 24u32) | (count + 1u32)
     vm.write_u64(q_ea, (new_x0.to_u64() << 32u64) | new_x4.to_u64())
 
-    let elem_sz = vm.read_u32(q_ea + 0x08u32)
     vm.memcpy(sq_elem_ea(vm, q_ea, pos, elem_sz), data_ea, elem_sz.to_u64())
 
     // Clear _push flag
@@ -347,7 +352,9 @@ pub fn sync_queue_push(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> i32 {
 @overflow(wrap)
 priv fn sq_take(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32, consume: bool) -> i32 {
     if q_ea == 0u32 || data_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
-    let depth = vm.read_u32(q_ea + 0x0Cu32)
+    let qcfg = vm.read_u64(q_ea + 0x08u32)
+    let elem_sz = (qcfg >> 32u64).to_u32()
+    let depth = qcfg.to_u32()
     if depth == 0u32 { return CELL_SYNC_ERROR_INVAL }
 
     let epoch = vm.reserve_line(q_ea)
@@ -374,7 +381,6 @@ priv fn sq_take(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32, consume: bool) 
         vm.write_u32(q_ea + 0x00u32, new_x0)
     }
 
-    let elem_sz = vm.read_u32(q_ea + 0x08u32)
     vm.memcpy(data_ea, sq_elem_ea(vm, q_ea, pos, elem_sz), elem_sz.to_u64())
 
     // Clear _pop flag
@@ -507,8 +513,9 @@ pub fn sync_lfqueue_try_push(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) ->
     }
 
     let epoch = vm.reserve_line(q_ea)
-    let push_res = vm.read_u16(q_ea + LFQ_PUSH_RES).to_u32()
-    let pop_pub = vm.read_u16(q_ea + LFQ_POP_PUB).to_u32()
+    let hdr = vm.read_u128(q_ea)
+    let push_res = hdr.w3 & 0xFFFFu32
+    let pop_pub = hdr.w0 >> 16u32
     let mod2 = depth * 2u32
     let used = if push_res >= pop_pub { push_res - pop_pub } else { push_res + mod2 - pop_pub }
     if used >= depth {
@@ -550,8 +557,9 @@ pub fn sync_lfqueue_try_pop(mut vm: ps3_vm.GuestVm, q_ea: u32, data_ea: u32) -> 
     }
 
     let epoch = vm.reserve_line(q_ea)
-    let pop_res = vm.read_u16(q_ea + LFQ_POP_RES).to_u32()
-    let push_pub = vm.read_u16(q_ea + LFQ_PUSH_PUB).to_u32()
+    let hdr = vm.read_u128(q_ea)
+    let pop_res = hdr.w1 & 0xFFFFu32
+    let push_pub = hdr.w2 >> 16u32
     let mod2 = depth * 2u32
     let avail = if push_pub >= pop_res { push_pub - pop_res } else { push_pub + mod2 - pop_res }
     if avail == 0u32 {
@@ -604,10 +612,18 @@ pub fn sync_lfqueue_size(vm: ps3_vm.GuestVm, q_ea: u32) -> u32 {
 
 pub fn sync_lfqueue_clear(mut vm: ps3_vm.GuestVm, q_ea: u32) -> i32 {
     if q_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
-    vm.write_u16(q_ea + LFQ_POP_PUB, 0u16)
-    vm.write_u16(q_ea + LFQ_POP_RES, 0u16)
-    vm.write_u16(q_ea + LFQ_PUSH_PUB, 0u16)
-    vm.write_u16(q_ea + LFQ_PUSH_RES, 0u16)
+    let hdr = vm.read_u128(q_ea)
+    // Clear the four ring index u16 fields inside the first 16 bytes while
+    // preserving the remaining header bytes in a single packed write.
+    vm.write_u128(
+        q_ea,
+        ps3_core.U128.from_u32s(
+            hdr.w0 & 0x0000FFFFu32,
+            hdr.w1 & 0xFFFF0000u32,
+            hdr.w2 & 0x0000FFFFu32,
+            hdr.w3 & 0xFFFF0000u32,
+        ),
+    )
     ps3_core.CELL_OK
 }
 

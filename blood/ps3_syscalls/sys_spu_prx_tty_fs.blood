@@ -4,6 +4,8 @@ namespace ps3_syscalls
 // sys_spu (156..194, 250, 251) & sys_raw_spu (150..154, 160..163)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn find_spu_group(kernel: Lv2Kernel, gid: u32) -> Option<u64> {
     for i in 0u64..kernel.spu_groups.len() {
         if kernel.spu_groups[i].active && kernel.spu_groups[i].id == gid {
@@ -13,6 +15,8 @@ priv fn find_spu_group(kernel: Lv2Kernel, gid: u32) -> Option<u64> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn find_spu_thread(kernel: Lv2Kernel, tid: u32) -> Option<u64> {
     for i in 0u64..kernel.spu_threads.len() {
         if kernel.spu_threads[i].active && kernel.spu_threads[i].tid == tid {
@@ -48,30 +52,33 @@ priv fn spu_parse_elf_into_image(mut kernel: Lv2Kernel, mut vm: ps3_vm.GuestVm, 
     if img_ea == 0u32 || src_ea == 0u32 {
         return ps3_core.CELL_EFAULT
     }
-    let m0 = vm.read_u8(src_ea + 0u32)
-    let m1 = vm.read_u8(src_ea + 1u32)
-    let m2 = vm.read_u8(src_ea + 2u32)
-    let m3 = vm.read_u8(src_ea + 3u32)
-    if !(m0 == 0x7Fu8 && m1 == 0x45u8 && m2 == 0x4Cu8 && m3 == 0x46u8) {
+    // One packed u32 load validates the four ELF magic bytes.
+    if vm.read_u32(src_ea) != 0x7F454C46u32 {
         vm.memset(img_ea, 0u8, 16u64)
         return ps3_core.CELL_ENOEXEC
     }
-    let entry = vm.read_u32(src_ea + 0x18u32)
-    let phoff = vm.read_u32(src_ea + 0x1Cu32)
-    let phentsz_raw = vm.read_u16(src_ea + 0x2Au32).to_u32()
+    // e_entry and e_phoff are adjacent; pack them into a single u64 load.
+    let hdr_entry_ph = vm.read_u64(src_ea + 0x18u32)
+    let entry = (hdr_entry_ph >> 32u64).to_u32()
+    let phoff = hdr_entry_ph.to_u32()
+    // e_phentsize and e_phnum are adjacent u16 fields.
+    let ph_meta = vm.read_u32(src_ea + 0x2Au32)
+    let phentsz_raw = ph_meta >> 16u32
     let phentsz = if phentsz_raw == 0u32 { 0x20u32 } else { phentsz_raw }
-    let phnum = vm.read_u16(src_ea + 0x2Cu32).to_u32()
+    let phnum = ph_meta & 0xFFFFu32
 
     let segs_ea = kernel.spu_seg_bump
     let nsegs: u32 = 0u32
     for i in 0u32..phnum {
         if nsegs >= 32u32 { break }
         let ph = phoff + i * phentsz
-        if vm.read_u32(src_ea + ph) != 1u32 { continue }
-        let p_off = vm.read_u32(src_ea + ph + 0x04u32)
-        let p_va = vm.read_u32(src_ea + ph + 0x08u32)
-        let p_fsz = vm.read_u32(src_ea + ph + 0x10u32)
-        let p_msz = vm.read_u32(src_ea + ph + 0x14u32)
+        let ph_lo = vm.read_u128(src_ea + ph)
+        if ph_lo.w0 != 1u32 { continue }
+        let p_off = ph_lo.w1
+        let p_va = ph_lo.w2
+        let ph_hi = vm.read_u64(src_ea + ph + 0x10u32)
+        let p_fsz = (ph_hi >> 32u64).to_u32()
+        let p_msz = ph_hi.to_u32()
 
         let seg = segs_ea + nsegs * 0x18u32
         let src_addr = src_ea + p_off

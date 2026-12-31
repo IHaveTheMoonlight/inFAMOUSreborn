@@ -59,6 +59,7 @@ pub fn Lv2Kernel.event_queue_find_by_key(kernel: Lv2Kernel, key: u64) -> u32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.event_queue_push_by_id(mut kernel: Lv2Kernel, queue_id: u32, source: u64, data1: u64, data2: u64, data3: u64) -> i32 {
     if queue_id == 0u32 || queue_id.to_u64() > kernel.event_queues.len() {
         return ps3_core.CELL_ESRCH
@@ -80,6 +81,7 @@ pub fn Lv2Kernel.event_queue_push_by_id(mut kernel: Lv2Kernel, queue_id: u32, so
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.event_queue_pop_by_id(mut kernel: Lv2Kernel, queue_id: u32) -> Option<SysEvent> {
     if queue_id == 0u32 || queue_id.to_u64() > kernel.event_queues.len() {
         return .None

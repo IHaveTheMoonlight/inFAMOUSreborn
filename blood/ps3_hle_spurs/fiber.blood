@@ -191,6 +191,7 @@ pub fn FiberRuntime.create_fiber(
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.delete_fiber(mut rt: FiberRuntime, fiber_id: u32) -> i32 {
     if !rt.initialized { return CELL_FIBER_ERROR_STAT }
     let idx = fiber_id.to_u64()
@@ -381,6 +382,7 @@ pub fn FiberRuntime.get_self(rt: FiberRuntime) -> Result<u32, i32> {
     .Ok(rt.current_fiber.to_u32())
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.get_current_fiber(
     rt: FiberRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -406,6 +408,7 @@ pub fn FiberRuntime.get_fiber_state(rt: FiberRuntime, fiber_id: u32) -> Result<u
     .Ok(rt.fibers[idx].state)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FiberRuntime.get_fiber_state_to_guest(
     rt: FiberRuntime,
     mut vm: ps3_vm.GuestVm,

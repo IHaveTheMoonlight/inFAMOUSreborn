@@ -74,8 +74,16 @@ pub fn native_spurs_dag_complete_job(
     let end_idx = end.to_u64()
     let edge_count = end_idx - start_idx
 
-    // Validate every target id before touching any state.
+    // Validate every target id before touching any state, 8-wide via u32x8.
     let v: u64 = start_idx
+    let limit_v = std.simd.u32x8.splat(num_jobs)
+    while v + 8u64 <= end_idx {
+        let targets = std.simd.u32x8.load_slice(edge_targets, v)
+        if !std.simd.boolx8.all(targets < limit_v) {
+            return -1i32
+        }
+        v += 8u64
+    }
     while v < end_idx {
         if edge_targets[v] >= num_jobs {
             return -1i32
@@ -91,10 +99,16 @@ pub fn native_spurs_dag_complete_job(
     if num_jobs <= 128u32 && edge_count >= 16u64 {
         let rem: [u16; 128] = [0u16; 128]
         let d: u32 = 0u32
-        while d < num_jobs {
+        while d + 16u32 <= num_jobs {
             let du = d.to_u64()
-            rem[du] = in_degree[du]
-            d += 1u32
+            let degv = std.simd.u16x16.load_slice(in_degree, du)
+            std.simd.u16x16.store_slice(degv, mut rem, du)
+            d += 16u32
+        }
+        let tail_d = d.to_u64()
+        let n_d = num_jobs.to_u64()
+        for k in tail_d..n_d {
+            rem[k] = in_degree[k]
         }
         let i: u64 = start_idx
         while i < end_idx {

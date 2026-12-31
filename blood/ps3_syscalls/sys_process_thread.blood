@@ -184,10 +184,12 @@ pub fn sys_process_get_paramsfo(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCon
         return set_ret(mut ctx, ps3_core.CELL_EFAULT)
     }
     let n = if kernel.paramsfo.len() < 256u64 { kernel.paramsfo.len() } else { 256u64 }
-    vm.memset(buf_ea, 0u8, 256u64)
     if n > 0u64 {
         let raw = kernel.paramsfo.view_of()
         vm.write_bytes(buf_ea, raw[0u64..n])
+    }
+    if n < 256u64 {
+        vm.memset(buf_ea + n.to_u32(), 0u8, 256u64 - n)
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
 }

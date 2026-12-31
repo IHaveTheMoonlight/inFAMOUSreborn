@@ -514,9 +514,15 @@ pub fn SpursRuntime.cell_spurs_initialize_with_attribute(
     let ppu_prio = (raw_flags >> 16u32).to_i32()
     let plen = vm.read_u32(attr_ea + SPURS_ATTR_PREFIX_SIZE)
     let capped_len = if plen < 16u32 { plen } else { 15u32 }
+    // Load the 16-byte prefix in two packed u64 guest reads, then copy up to
+    // the first NUL exactly as the byte-wise loop did.
+    let pre_lo = vm.read_u64(attr_ea + SPURS_ATTR_PREFIX)
+    let pre_hi = vm.read_u64(attr_ea + SPURS_ATTR_PREFIX + 8u32)
     let prefix: [u8; 16] = [0u8; 16]
     for i in 0u64..15u64 {
-        let b = vm.read_u8(attr_ea + SPURS_ATTR_PREFIX + i.to_u32())
+        let word = if i < 8u64 { pre_lo } else { pre_hi }
+        let shift = if i < 8u64 { 56u64 - i * 8u64 } else { 56u64 - (i - 8u64) * 8u64 }
+        let b = (word >> shift).to_u8()
         prefix[i] = b
         if b == 0u8 { break }
     }

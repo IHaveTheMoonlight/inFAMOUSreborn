@@ -409,6 +409,13 @@ pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) 
 priv fn remove_cond_waiter_at(mut waiters: Vec<CondWaiter>, idx: u64) {
     let last = waiters.len() - 1u64
     let i = idx
+    while i + 4u64 <= last {
+        waiters[i] = waiters[i + 1u64]
+        waiters[i + 1u64] = waiters[i + 2u64]
+        waiters[i + 2u64] = waiters[i + 3u64]
+        waiters[i + 3u64] = waiters[i + 4u64]
+        i = i + 4u64
+    }
     while i < last {
         waiters[i] = waiters[i + 1u64]
         i = i + 1u64
@@ -482,6 +489,7 @@ pub fn sys_cond_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -
     set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn cond_signal_impl(mut kernel: Lv2Kernel, cond_id: u32, all: bool, target_tid: Option<u64>) -> i32 {
     if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {

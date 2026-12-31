@@ -153,9 +153,23 @@ pub fn decode_dma_list_element(raw: u64) -> DmaListEntry {
 pub fn read_dma_list_from_guest(vm: ps3_vm.GuestVm, list_ea: u32, byte_size: u32) -> Vec<DmaListEntry> {
     let count = (byte_size / 8u32).to_u64()
     let out = Vec.with_capacity<DmaListEntry>(count)
-    for i in 0u64..count {
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let off = i.to_u32() * 8u32
+        let r0 = vm.read_u64(list_ea + off)
+        let r1 = vm.read_u64(list_ea + off + 8u32)
+        let r2 = vm.read_u64(list_ea + off + 16u32)
+        let r3 = vm.read_u64(list_ea + off + 24u32)
+        out.push(decode_dma_list_element(r0))
+        out.push(decode_dma_list_element(r1))
+        out.push(decode_dma_list_element(r2))
+        out.push(decode_dma_list_element(r3))
+        i = i + 4u64
+    }
+    while i < count {
         let raw = vm.read_u64(list_ea + i.to_u32() * 8u32)
         out.push(decode_dma_list_element(raw))
+        i = i + 1u64
     }
     out
 }
@@ -172,11 +186,15 @@ pub fn decode_job_descriptor(vm: ps3_vm.GuestVm, job_ea: u32, desc_size: u32) ->
     let ea_bin_raw = vm.read_u64(job_ea + JH_EA_BINARY)
     let ea_binary = (ea_bin_raw & 0xFFFFFFF8u64).to_u32()
     let binary_flags = (ea_bin_raw & 7u64).to_u32()
-    let size_binary = vm.read_u16(job_ea + JH_SIZE_BINARY).to_u32() << 4u32
-    let size_dma_list = vm.read_u16(job_ea + JH_SIZE_DMA_LIST).to_u32()
-    let size_out = vm.read_u32(job_ea + JH_SIZE_OUT)
-    let size_stack = vm.read_u16(job_ea + JH_SIZE_STACK).to_u32()
-    let size_scratch = vm.read_u16(job_ea + JH_SIZE_SCRATCH).to_u32()
+    // Bytes +0x08..+0x0F hold sizeBinary/sizeDmaList/eaHighInput/useInOut.
+    let hdr_sizes = vm.read_u64(job_ea + JH_SIZE_BINARY)
+    let size_binary = ((hdr_sizes >> 48u64) & 0xFFFFu64).to_u32() << 4u32
+    let size_dma_list = ((hdr_sizes >> 32u64) & 0xFFFFu64).to_u32()
+    // Bytes +0x10..+0x17 hold sizeOut/sizeStack/sizeScratch.
+    let hdr_out = vm.read_u64(job_ea + JH_SIZE_OUT)
+    let size_out = (hdr_out >> 32u64).to_u32()
+    let size_stack = ((hdr_out >> 16u64) & 0xFFFFu64).to_u32()
+    let size_scratch = (hdr_out & 0xFFFFu64).to_u32()
     let size_work_area = vm.read_u16(job_ea + JH_SIZE_WORK_AREA).to_u32()
     let job_type = vm.read_u8(job_ea + JH_JOB_TYPE)
 
@@ -287,6 +305,7 @@ pub fn SpursJobChainManager.new() -> SpursJobChainManager {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn find_guard(mgr: SpursJobChainManager, ea: u32) -> i32 {
     let mask = mgr.guard_active_mask
     while mask != 0u32 {
@@ -301,6 +320,7 @@ priv fn find_guard(mgr: SpursJobChainManager, ea: u32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn find_chain(mgr: SpursJobChainManager, jc_ea: u32) -> i32 {
     let mask = mgr.chain_active_mask
     while mask != 0u32 {
@@ -487,7 +507,9 @@ pub fn SpursJobChainManager.job_guard_reset(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_guard_try_pass(
     mut mgr: SpursJobChainManager,
     mut vm: ps3_vm.GuestVm,
@@ -715,7 +737,8 @@ pub struct SpursJobQueueSlot {
     pub completed_max_id: u32
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_queued_job() -> QueuedJob {
     QueuedJob {
         id: 0u32,
@@ -748,6 +771,7 @@ priv fn empty_jq_slot() -> SpursJobQueueSlot {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn jq_next_idx(idx: u32, cap: u32) -> u32 {
     let n = idx + 1u32
     if n >= cap { 0u32 } else { n }
@@ -755,6 +779,7 @@ priv fn jq_next_idx(idx: u32, cap: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn jq_prev_idx(idx: u32, cap: u32) -> u32 {
     if idx == 0u32 { cap - 1u32 } else { idx - 1u32 }
 }
@@ -869,8 +894,9 @@ pub fn SpursJobQueueManager.destroy(mut mgr: SpursJobQueueManager, vm: ps3_vm.Gu
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn jq_record_completed(mut q: SpursJobQueueSlot, id: u32) {
     let ring_mask = (CELL_SPURS_JQ_MAX_JOBS - 1u64).to_u32()
     if q.completed_count < CELL_SPURS_JQ_MAX_JOBS.to_u32() {
@@ -889,8 +915,9 @@ priv fn jq_record_completed(mut q: SpursJobQueueSlot, id: u32) {
     q.complete_count = q.complete_count + 1u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn jq_is_completed(q: SpursJobQueueSlot, id: u32) -> bool {
     if id == 0u32 || q.completed_count == 0u32 || id > q.completed_max_id {
         return false

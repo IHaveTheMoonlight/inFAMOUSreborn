@@ -173,6 +173,7 @@ pub fn spurs_taskset_taskinfo_ea(taskset_ea: u32, task_id: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_bitset_set(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) {
     let word_ea = bitset_ea + (task_id >> 5u32) * 4u32
     let mask = 0x80000000u32 >> (task_id & 31u32)
@@ -181,6 +182,7 @@ pub fn spurs_bitset_set(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_bitset_clear(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) {
     let word_ea = bitset_ea + (task_id >> 5u32) * 4u32
     let mask = 0x80000000u32 >> (task_id & 31u32)
@@ -189,6 +191,7 @@ pub fn spurs_bitset_clear(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) 
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_bitset_test(vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) -> bool {
     let word_ea = bitset_ea + (task_id >> 5u32) * 4u32
     let mask = 0x80000000u32 >> (task_id & 31u32)
@@ -260,21 +263,30 @@ pub fn spurs_taskset_set_exit_handler(
 // ----------------------------------------------------------------------------
 // O(1) 128-bit MSB-first round-robin selection using leading_zeros across the
 // 4 ready & ~running u32 words (at most 8 guest memory reads instead of 256).
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spurs_pm_select_task(vm: ps3_vm.GuestVm, taskset_ea: u32, last_scheduled: u32) -> i32 {
-    let ready_ea = taskset_ea + CSTS_READY
-    let running_ea = taskset_ea + CSTS_RUNNING
+    // Load both 128-bit bitsets as two packed u128 guest reads instead of up
+    // to eight scalar u32 reads, then select MSB-first in wraparound order.
+    let ready = vm.read_u128(taskset_ea + CSTS_READY)
+    let running = vm.read_u128(taskset_ea + CSTS_RUNNING)
+    let avail0 = ready.w0 & (running.w0 ^ 0xFFFFFFFFu32)
+    let avail1 = ready.w1 & (running.w1 ^ 0xFFFFFFFFu32)
+    let avail2 = ready.w2 & (running.w2 ^ 0xFFFFFFFFu32)
+    let avail3 = ready.w3 & (running.w3 ^ 0xFFFFFFFFu32)
+    let any = avail0 | avail1 | avail2 | avail3
+    if any == 0u32 { return -1i32 }
+
     let start = (last_scheduled + 1u32) & 127u32
     let start_w = start >> 5u32
     let start_b = start & 31u32
     let hi_mask = 0xFFFFFFFFu32 >> start_b
+    let avail: [u32; 4] = [avail0, avail1, avail2, avail3]
+    let a0 = avail[start_w.to_u64()]
 
     // Word containing start: check bits start_b..31 first
-    let off0 = start_w * 4u32
-    let avail0 = vm.read_u32(ready_ea + off0) & (vm.read_u32(running_ea + off0) ^ 0xFFFFFFFFu32)
-    let c0 = avail0 & hi_mask
+    let c0 = a0 & hi_mask
     if c0 != 0u32 {
         return ((start_w << 5u32) | std.u32.leading_zeros(c0)).to_i32()
     }
@@ -282,16 +294,15 @@ pub fn spurs_pm_select_task(vm: ps3_vm.GuestVm, taskset_ea: u32, last_scheduled:
     // Remaining 3 words in wraparound order
     for k in 1u32..4u32 {
         let w = (start_w + k) & 3u32
-        let off = w * 4u32
-        let avail = vm.read_u32(ready_ea + off) & (vm.read_u32(running_ea + off) ^ 0xFFFFFFFFu32)
-        if avail != 0u32 {
-            return ((w << 5u32) | std.u32.leading_zeros(avail)).to_i32()
+        let avail_w = avail[w.to_u64()]
+        if avail_w != 0u32 {
+            return ((w << 5u32) | std.u32.leading_zeros(avail_w)).to_i32()
         }
     }
 
     // Wrap back to bits 0..start_b of the starting word
     if start_b != 0u32 {
-        let c_wrap = avail0 & (hi_mask ^ 0xFFFFFFFFu32)
+        let c_wrap = a0 & (hi_mask ^ 0xFFFFFFFFu32)
         if c_wrap != 0u32 {
             return ((start_w << 5u32) | std.u32.leading_zeros(c_wrap)).to_i32()
         }
@@ -299,7 +310,7 @@ pub fn spurs_pm_select_task(vm: ps3_vm.GuestVm, taskset_ea: u32, last_scheduled:
     -1i32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spurs_pm_mark_running(mut vm: ps3_vm.GuestVm, taskset_ea: u32, task_id: u32) {
@@ -406,6 +417,7 @@ priv fn ls_block_range_mask(first: u32, last: u32) -> (u64, u64) {
     (w0, w1)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn task_get_read_only_area_pattern(
     mut vm: ps3_vm.GuestVm,
     pattern_ea: u32,
@@ -416,24 +428,24 @@ pub fn task_get_read_only_area_pattern(
     let w1: u64 = 0u64
 
     if elf_ea != 0u32 {
-        let m0 = vm.read_u8(elf_ea)
-        let m1 = vm.read_u8(elf_ea + 1u32)
-        let m2 = vm.read_u8(elf_ea + 2u32)
-        let m3 = vm.read_u8(elf_ea + 3u32)
-        let cls = vm.read_u8(elf_ea + 4u32)
-        let data = vm.read_u8(elf_ea + 5u32)
-        if m0 == 0x7Fu8 && m1 == 69u8 && m2 == 76u8 && m3 == 70u8 && cls == 1u8 && data == 2u8 {
+        // One u64 guest load validates ELF magic + class/data bytes.
+        let ident = vm.read_u64(elf_ea)
+        if (ident >> 16u64) == 0x7F454C460102u64 {
             let e_phoff = vm.read_u32(elf_ea + 0x1Cu32)
-            let raw_ent = vm.read_u16(elf_ea + 0x2Au32).to_u32()
+            let ph_meta = vm.read_u32(elf_ea + 0x2Au32)
+            let raw_ent = ph_meta >> 16u32
             let e_phentsize = if raw_ent < 0x20u32 { 0x20u32 } else { raw_ent }
-            let e_phnum = vm.read_u16(elf_ea + 0x2Cu32).to_u32()
+            let e_phnum = ph_meta & 0xFFFFu32
             for i in 0u32..e_phnum {
                 let ph = elf_ea + e_phoff + i * e_phentsize
-                let p_type = vm.read_u32(ph + 0x00u32)
-                let p_vaddr = vm.read_u32(ph + 0x08u32)
-                let p_memsz = vm.read_u32(ph + 0x14u32)
-                let p_flags = vm.read_u32(ph + 0x18u32)
-                if p_type != 1u32 || p_memsz == 0u32 { continue }
+                let ph_lo = vm.read_u128(ph)
+                let p_type = ph_lo.w0
+                if p_type != 1u32 { continue }
+                let p_vaddr = ph_lo.w2
+                let ph_hi = vm.read_u128(ph + 0x10u32)
+                let p_memsz = ph_hi.w1
+                let p_flags = ph_hi.w2
+                if p_memsz == 0u32 { continue }
                 if (p_flags & 2u32) != 0u32 { continue } // writable -> must save
                 if p_vaddr.to_u64() + p_memsz.to_u64() > ps3_cpu_state.SPU_LS_SIZE { continue }
                 let first = p_vaddr / SPURS_LS_BLOCK
@@ -450,6 +462,7 @@ pub fn task_get_read_only_area_pattern(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn task_get_context_save_area_size(
     mut vm: ps3_vm.GuestVm,
     size_out_ea: u32,
@@ -572,6 +585,7 @@ pub fn task_restore_context(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn find_taskset(mgr: SpursTasksetManager, ea: u32) -> i32 {
     let mask = mgr.taskset_active_mask & 0xFFFFu32
     while mask != 0u32 {
@@ -586,6 +600,7 @@ priv fn find_taskset(mgr: SpursTasksetManager, ea: u32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn find_task_idx(mgr: SpursTasksetManager, taskset_ea: u32, task_id: u32) -> i32 {
     let n = mgr.tasks.len()
     for i in 0u64..n {
@@ -804,10 +819,17 @@ pub fn SpursTasksetManager.create_task(
     let ts_idx = find_taskset(mgr, taskset_ea)
     if ts_idx < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
 
-    // Find first free task id in 0..127 via MSB-first word scan (1..4 reads)
+    // Find first free task id in 0..127 via one packed u128 bitset read.
+    let enabled = vm.read_u128(taskset_ea + CSTS_ENABLED)
+    let free_words: [u32; 4] = [
+        enabled.w0 ^ 0xFFFFFFFFu32,
+        enabled.w1 ^ 0xFFFFFFFFu32,
+        enabled.w2 ^ 0xFFFFFFFFu32,
+        enabled.w3 ^ 0xFFFFFFFFu32,
+    ]
     let chosen_id: i32 = -1i32
     for w in 0u32..4u32 {
-        let free = vm.read_u32(taskset_ea + CSTS_ENABLED + w * 4u32) ^ 0xFFFFFFFFu32
+        let free = free_words[w.to_u64()]
         if free != 0u32 {
             chosen_id = ((w << 5u32) | std.u32.leading_zeros(free)).to_i32()
             break
@@ -949,7 +971,8 @@ pub fn SpursTasksetManager.yield_task(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpursTasksetManager.send_signal(
     mut mgr: SpursTasksetManager,
     mut vm: ps3_vm.GuestVm,
@@ -967,7 +990,8 @@ pub fn SpursTasksetManager.send_signal(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpursTasksetManager.wait_signal(
     mut mgr: SpursTasksetManager,
     mut vm: ps3_vm.GuestVm,
@@ -994,7 +1018,8 @@ pub fn SpursTasksetManager.wait_signal(
     CELL_SPURS_TASK_ERROR_AGAIN
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpursTasksetManager.poll_task(vm: ps3_vm.GuestVm, taskset_ea: u32, task_id: u32) -> (bool, i32) {
     let has_sig = spurs_bitset_test(vm, taskset_ea + CSTS_SIGNALLED, task_id)
     let next = spurs_pm_select_task(vm, taskset_ea, task_id)

@@ -55,7 +55,7 @@ pub const RSX_FIFO_REC_RET: u32 = 4u32
 // Returns the number of records emitted (>= 0), -2 for an invalid header word
 // with zero records emitted, or -1 on invalid bounds (outputs untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_fifo_scan_commands(
@@ -94,30 +94,37 @@ pub fn native_rsx_fifo_scan_commands(
         }
         if w == 0x00020000u32 {
             let base = emitted * 4u64
-            out_records[base] = RSX_FIFO_REC_RET
-            out_records[base + 1u64] = 0u32
-            out_records[base + 2u64] = cur.to_u32()
-            out_records[base + 3u64] = 0u32
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.from_array([RSX_FIFO_REC_RET, 0u32, cur.to_u32(), 0u32]),
+                mut out_records,
+                base,
+            )
             emitted = emitted + 1u64
             cur = cur + 1u64
             break
         }
         if (w & 0xE0000003u32) == 0x20000000u32 {
             let base = emitted * 4u64
-            out_records[base] = RSX_FIFO_REC_JUMP
-            out_records[base + 1u64] = w & 0x1FFFFFFCu32
-            out_records[base + 2u64] = cur.to_u32()
-            out_records[base + 3u64] = 0u32
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.from_array([
+                    RSX_FIFO_REC_JUMP, w & 0x1FFFFFFCu32, cur.to_u32(), 0u32,
+                ]),
+                mut out_records,
+                base,
+            )
             emitted = emitted + 1u64
             cur = cur + 1u64
             break
         }
         if (w & 0x00000003u32) == 0x00000002u32 {
             let base = emitted * 4u64
-            out_records[base] = RSX_FIFO_REC_CALL
-            out_records[base + 1u64] = w & 0xFFFFFFFCu32
-            out_records[base + 2u64] = cur.to_u32()
-            out_records[base + 3u64] = 0u32
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.from_array([
+                    RSX_FIFO_REC_CALL, w & 0xFFFFFFFCu32, cur.to_u32(), 0u32,
+                ]),
+                mut out_records,
+                base,
+            )
             emitted = emitted + 1u64
             cur = cur + 1u64
             break
@@ -137,10 +144,16 @@ pub fn native_rsx_fifo_scan_commands(
                 RSX_FIFO_REC_NONINC
             }
             let base = emitted * 4u64
-            out_records[base] = kind | (subch << 8u32)
-            out_records[base + 1u64] = method
-            out_records[base + 2u64] = (cur + 1u64).to_u32()
-            out_records[base + 3u64] = count
+            std.simd.u32x4.store_slice(
+                std.simd.u32x4.from_array([
+                    kind | (subch << 8u32),
+                    method,
+                    (cur + 1u64).to_u32(),
+                    count,
+                ]),
+                mut out_records,
+                base,
+            )
             emitted = emitted + 1u64
             cur = cur + 1u64 + payload
             continue
@@ -175,7 +188,7 @@ pub fn native_rsx_fifo_scan_commands(
 // `start_word > end_word`, or `fifo_be` too short for `end_word`) without
 // modifying `out_stats`.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_fifo_count_draws_and_syncs(
@@ -333,7 +346,7 @@ pub fn native_rsx_fifo_count_draws_and_syncs(
 // Returns the new word offset (`word_offset + 1 + args.len()`) as i32, or -1
 // on invalid input without modifying `fifo_be`.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_fifo_pack_method_be(
@@ -378,6 +391,10 @@ pub fn native_rsx_fifo_pack_method_be(
         3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
         11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
     ])
+    let sw16 = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
     let tmp: [u8; 32] = [0u8; 32]
     while i + 8u64 <= n {
         let v = std.simd.u32x8.load_slice(args, i)
@@ -389,6 +406,17 @@ pub fn native_rsx_fifo_pack_method_be(
         )
         i = i + 8u64
         off = off + 32u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.u32x4.load_slice(args, i)
+        std.simd.u32x4.store(v, mut tmp, 0u64)
+        std.simd.u8x16.store_slice(
+            std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0u64), sw16),
+            mut fifo_be,
+            off,
+        )
+        i = i + 4u64
+        off = off + 16u64
     }
     while i + 2u64 <= n {
         let pair = (args[i].to_u64() << 32u64) | args[i + 1u64].to_u64()
@@ -421,7 +449,7 @@ pub fn native_rsx_fifo_pack_method_be(
 // Returns 1 on success, or -1 on an invalid ring state or short `out_span`
 // (output untouched on failure).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_fifo_ring_contiguous_words(

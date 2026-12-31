@@ -55,6 +55,7 @@ priv const SHBUF_DIGIT_PAIRS: [u16; 100] = [
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn shbuf_swizzle_char(selector: u32) -> u8 {
     SHBUF_SWZ_CHARS[(selector & 3u32).to_u64()]
 }
@@ -67,7 +68,7 @@ priv fn shbuf_swizzle_char(selector: u32) -> u8 {
 // Returns the new cursor (cursor + len) as i32, or -1 on OOB with buf
 // untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_shbuf_append_bytes(
@@ -96,7 +97,7 @@ pub fn native_rsx_shbuf_append_bytes(
 // is written (including for 4294967295, the 10-digit u32 maximum). Returns the
 // new cursor, or -1 on OOB with buf untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_shbuf_append_u32_dec(
@@ -161,7 +162,7 @@ pub fn native_rsx_shbuf_append_u32_dec(
 //
 // Returns the new cursor, or -1 on OOB with buf untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_shbuf_append_swizzle(
@@ -184,14 +185,21 @@ pub fn native_rsx_shbuf_append_swizzle(
 
     buf[start] = SHBUF_DOT
     let pos: u64 = start + 1u64
-    let lane: u32 = 0u32
-    while lane < 4u32 {
-        if ((mask >> lane) & 1u32) != 0u32 {
-            let selector: u32 = (swizzle8 >> (lane * 2u32)) & 3u32
-            buf[pos] = shbuf_swizzle_char(selector)
-            pos += 1u64
-        }
-        lane += 1u32
+    if (mask & 1u32) != 0u32 {
+        buf[pos] = shbuf_swizzle_char(swizzle8 & 3u32)
+        pos += 1u64
+    }
+    if (mask & 2u32) != 0u32 {
+        buf[pos] = shbuf_swizzle_char((swizzle8 >> 2u32) & 3u32)
+        pos += 1u64
+    }
+    if (mask & 4u32) != 0u32 {
+        buf[pos] = shbuf_swizzle_char((swizzle8 >> 4u32) & 3u32)
+        pos += 1u64
+    }
+    if (mask & 8u32) != 0u32 {
+        buf[pos] = shbuf_swizzle_char((swizzle8 >> 6u32) & 3u32)
+        pos += 1u64
     }
     end.to_i32()
 }
@@ -210,7 +218,7 @@ pub fn native_rsx_shbuf_append_swizzle(
 // Validates out_slots.len() >= 20 before writing anything. Returns 1 on
 // success, or -1 when out_slots is too short.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_shader_pack_bindings(

@@ -382,8 +382,20 @@ pub fn fnv1a_64_feed(h: u64, data: [u8]) -> u64 {
     let acc = h
     let n = data.len()
     let i: u64 = 0u64
-    // Feed 32 bytes per iteration (four little-endian qwords) before the
-    // 8-byte and scalar tails, cutting loop/bounds overhead on long buffers.
+    // Feed 64 bytes per iteration (eight little-endian qwords) before the
+    // 32-byte, 8-byte and scalar tails, cutting loop/bounds overhead on long
+    // buffers while keeping every sequential FNV dependency intact.
+    while i + 64u64 <= n {
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 16u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 24u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 32u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 40u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 48u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 56u64))
+        i += 64u64
+    }
     while i + 32u64 <= n {
         acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
         acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
@@ -486,6 +498,17 @@ pub fn fnv1a_32_feed(h: u32, data: [u8]) -> u32 {
     let acc = h
     let n = data.len()
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 4u64))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 8u64))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 12u64))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 16u64))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 20u64))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 24u64))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 28u64))
+        i += 32u64
+    }
     while i + 16u64 <= n {
         acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i))
         acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 4u64))
@@ -510,6 +533,7 @@ pub fn fnv1a_32_feed(h: u32, data: [u8]) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn swz_byte(idx: u32) -> u8 {
     ((0x777A7978u32 >> ((idx & 3u32) << 3u32)) & 0xFFu32).to_u8()
 }
@@ -538,6 +562,7 @@ pub fn push_close_dot_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32
 priv const SWZ_CHAR_LUT: [str; 4] = ["x", "y", "z", "w"]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn swz_char(idx: u32) -> str {
     SWZ_CHAR_LUT[(idx & 3u32).to_u64()]
 }
@@ -579,6 +604,7 @@ priv const SWZ_LUT: [str; 256] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn swz_str(sx: u32, sy: u32, sz: u32, sw: u32) -> str {
     let idx = (sx & 3u32) | ((sy & 3u32) << 2u32) | ((sz & 3u32) << 4u32) | ((sw & 3u32) << 6u32)
     SWZ_LUT[idx.to_u64()]
@@ -595,16 +621,19 @@ pub const VP_MASK_LUT: [str; 16] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn mask_str_from_idx(idx: u32) -> str {
     MASK_LUT[(idx & 0xFu32).to_u64()]
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_mask_str_from_raw(raw: u32) -> str {
     VP_MASK_LUT[(raw & 0xFu32).to_u64()]
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn mask_str_from_bits(mx: bool, my: bool, mz: bool, mw: bool) -> str {
     let idx = (if mx { 1u64 } else { 0u64 })
             | (if my { 2u64 } else { 0u64 })
@@ -614,6 +643,7 @@ priv fn mask_str_from_bits(mx: bool, my: bool, mz: bool, mw: bool) -> str {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn mask_bit(mx: bool, my: bool, mz: bool, mw: bool, lane: u32) -> bool {
     match lane & 3u32 {
         0 => mx,
@@ -624,6 +654,7 @@ priv fn mask_bit(mx: bool, my: bool, mz: bool, mw: bool, lane: u32) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn mask_any(mx: bool, my: bool, mz: bool, mw: bool) -> bool {
     mx || my || mz || mw
 }
@@ -730,6 +761,7 @@ pub fn make_buf(cap: u64) -> std.bytes.Bytes {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn shader_cmp_op(cond: u32) -> str {
     match cond {
         1 => "<",

@@ -347,17 +347,20 @@ priv const HLSL_VP_VEC_OK_MASK: u32 = 0x027FDFFEu32
 priv const HLSL_VP_SCA_OK_MASK: u32 = 0x0001E0FEu32
 priv const HLSL_FP_OP_OK_MASK: u64 = 0x1F42C04FFFE3FFFEu64
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn hlsl_vp_vec_op_supported(op: u32) -> bool {
     op < 32u32 && ((HLSL_VP_VEC_OK_MASK >> op) & 1u32) != 0u32
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn hlsl_vp_sca_op_supported(op: u32) -> bool {
     op < 32u32 && ((HLSL_VP_SCA_OK_MASK >> op) & 1u32) != 0u32
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn hlsl_fp_op_supported(op: u32) -> bool {
     op < 64u32 && ((HLSL_FP_OP_OK_MASK >> op.to_u64()) & 1u64) != 0u64
 }
@@ -1168,6 +1171,7 @@ priv const HLSL_FP_EPI_H: str = "    float4 _o = h[0];\n    return (_o == _o) ? 
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_copy_bytes(mut dst: [u8], pos: u64, s: [u8]) -> u64 {
     let n = s.len()
     let i: u64 = 0u64
@@ -1178,6 +1182,14 @@ priv fn raw_copy_bytes(mut dst: [u8], pos: u64, s: [u8]) -> u64 {
     while i + 16u64 <= n {
         std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(s, i), mut dst, pos + i)
         i += 16u64
+    }
+    while i + 8u64 <= n {
+        std.bytes.store_u64_le_slice(mut dst, pos + i, std.bytes.load_u64_le(s, i))
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        std.bytes.store_u32_le_slice(mut dst, pos + i, std.bytes.load_u32_le(s, i))
+        i += 4u64
     }
     while i < n {
         dst[pos + i] = s[i]
@@ -1727,6 +1739,7 @@ priv const VP_ST_OR_1C_32: [u8; 2560] = [
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_vp_src_valid(src_raw: u32, const_idx: u32) -> bool {
     (src_raw & 0x1FF00u32) == 0x1B00u32 && ((src_raw & 3u32) != VP_SRC_CONST || const_idx < 100u32)
 }

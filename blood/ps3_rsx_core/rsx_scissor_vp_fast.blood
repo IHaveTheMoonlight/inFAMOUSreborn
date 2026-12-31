@@ -19,18 +19,21 @@ namespace ps3_rsx_core
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsvp_k_max_i64(a: i64, b: i64) -> i64 {
     if a > b { a } else { b }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsvp_k_min_i64(a: i64, b: i64) -> i64 {
     if a < b { a } else { b }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsvp_k_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
     if x < lo {
         lo
@@ -43,8 +46,72 @@ priv fn rsvp_k_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsvp_k_sanitize_nan(x: f32) -> f32 {
     if std.f32.is_nan(x) { 0.0f32 } else { x }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsvp_scissor_one(
+    rects4: [i32],
+    mut out_rects4: [i32],
+    idx: u64,
+    clip_x64: i64,
+    clip_y64: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+) -> i32 {
+    let base = idx * 4u64
+    let rx = rects4[base].to_i64()
+    let ry = rects4[base + 1u64].to_i64()
+    let rw = rects4[base + 2u64].to_i64()
+    let rh = rects4[base + 3u64].to_i64()
+    let rw_pos = if rw > 0i64 { rw } else { 0i64 }
+    let rh_pos = if rh > 0i64 { rh } else { 0i64 }
+    let x0 = rsvp_k_max_i64(rx, clip_x64)
+    let y0 = rsvp_k_max_i64(ry, clip_y64)
+    let x1 = rsvp_k_min_i64(rx + rw_pos, clip_x1)
+    let y1 = rsvp_k_min_i64(ry + rh_pos, clip_y1)
+    if x1 > x0 && y1 > y0 {
+        out_rects4[base] = x0.to_i32()
+        out_rects4[base + 1u64] = y0.to_i32()
+        out_rects4[base + 2u64] = (x1 - x0).to_i32()
+        out_rects4[base + 3u64] = (y1 - y0).to_i32()
+        1i32
+    } else {
+        out_rects4[base] = 0i32
+        out_rects4[base + 1u64] = 0i32
+        out_rects4[base + 2u64] = 0i32
+        out_rects4[base + 3u64] = 0i32
+        0i32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsvp_viewport_one(
+    ndc_xyz: [f32],
+    mut out_xyz: [f32],
+    idx: u64,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    ox0: f32,
+    oy0: f32,
+    oz0: f32,
+    zmin: f32,
+    zmax: f32,
+) {
+    let base = idx * 3u64
+    let x = rsvp_k_sanitize_nan(ndc_xyz[base])
+    let y = rsvp_k_sanitize_nan(ndc_xyz[base + 1u64])
+    let z = rsvp_k_sanitize_nan(ndc_xyz[base + 2u64])
+    out_xyz[base] = x * sx + ox0
+    out_xyz[base + 1u64] = y * sy + oy0
+    out_xyz[base + 2u64] = rsvp_k_clamp_f32(z * sz + oz0, zmin, zmax)
 }
 
 // ----------------------------------------------------------------------------
@@ -66,7 +133,7 @@ priv fn rsvp_k_sanitize_nan(x: f32) -> f32 {
 // Returns the number of non-empty rectangles, or -1i32 without modifying
 // `out_rects4` when a slice is too short or clip_w/clip_h is negative.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_scissor_intersect_batch(
@@ -97,31 +164,16 @@ pub fn native_rsx_scissor_intersect_batch(
 
     let non_empty: i32 = 0i32
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        non_empty += rsvp_scissor_one(rects4, mut out_rects4, i, clip_x64, clip_y64, clip_x1, clip_y1)
+        non_empty += rsvp_scissor_one(rects4, mut out_rects4, i + 1u64, clip_x64, clip_y64, clip_x1, clip_y1)
+        non_empty += rsvp_scissor_one(rects4, mut out_rects4, i + 2u64, clip_x64, clip_y64, clip_x1, clip_y1)
+        non_empty += rsvp_scissor_one(rects4, mut out_rects4, i + 3u64, clip_x64, clip_y64, clip_x1, clip_y1)
+        i += 4u64
+    }
     while i < n {
-        let base = i * 4u64
-        let rx = rects4[base].to_i64()
-        let ry = rects4[base + 1u64].to_i64()
-        let rw = rects4[base + 2u64].to_i64()
-        let rh = rects4[base + 3u64].to_i64()
-        let rw_pos = if rw > 0i64 { rw } else { 0i64 }
-        let rh_pos = if rh > 0i64 { rh } else { 0i64 }
-        let x0 = rsvp_k_max_i64(rx, clip_x64)
-        let y0 = rsvp_k_max_i64(ry, clip_y64)
-        let x1 = rsvp_k_min_i64(rx + rw_pos, clip_x1)
-        let y1 = rsvp_k_min_i64(ry + rh_pos, clip_y1)
-        if x1 > x0 && y1 > y0 {
-            out_rects4[base] = x0.to_i32()
-            out_rects4[base + 1u64] = y0.to_i32()
-            out_rects4[base + 2u64] = (x1 - x0).to_i32()
-            out_rects4[base + 3u64] = (y1 - y0).to_i32()
-            non_empty = non_empty + 1i32
-        } else {
-            out_rects4[base] = 0i32
-            out_rects4[base + 1u64] = 0i32
-            out_rects4[base + 2u64] = 0i32
-            out_rects4[base + 3u64] = 0i32
-        }
-        i = i + 1u64
+        non_empty += rsvp_scissor_one(rects4, mut out_rects4, i, clip_x64, clip_y64, clip_x1, clip_y1)
+        i += 1u64
     }
     non_empty
 }
@@ -141,7 +193,7 @@ pub fn native_rsx_scissor_intersect_batch(
 //
 // Returns `count`, or -1i32 without modifying `out_xyz` when validation fails.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_viewport_transform_batch(
@@ -187,15 +239,16 @@ pub fn native_rsx_viewport_transform_batch(
     }
 
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        rsvp_viewport_one(ndc_xyz, mut out_xyz, i, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
+        rsvp_viewport_one(ndc_xyz, mut out_xyz, i + 1u64, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
+        rsvp_viewport_one(ndc_xyz, mut out_xyz, i + 2u64, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
+        rsvp_viewport_one(ndc_xyz, mut out_xyz, i + 3u64, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
+        i += 4u64
+    }
     while i < n {
-        let base = i * 3u64
-        let x = rsvp_k_sanitize_nan(ndc_xyz[base])
-        let y = rsvp_k_sanitize_nan(ndc_xyz[base + 1u64])
-        let z = rsvp_k_sanitize_nan(ndc_xyz[base + 2u64])
-        out_xyz[base] = x * sx + ox0
-        out_xyz[base + 1u64] = y * sy + oy0
-        out_xyz[base + 2u64] = rsvp_k_clamp_f32(z * sz + oz0, zmin, zmax)
-        i = i + 1u64
+        rsvp_viewport_one(ndc_xyz, mut out_xyz, i, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
+        i += 1u64
     }
     count.to_i32()
 }
@@ -217,7 +270,7 @@ pub fn native_rsx_viewport_transform_batch(
 // Returns the number of vertices whose final outcode is exactly 0x00, or
 // -1i32 without modifying `out_codes` when a slice is too short.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_clip_outcode_batch(
@@ -240,8 +293,14 @@ pub fn native_rsx_clip_outcode_batch(
     let zero8 = std.simd.f32x8.splat(0.0f32)
     if zero_to_one_z != 0u32 {
         // Two vertices per f32x8 vector: lanes 0..3 are vertex i and lanes
-        // 4..7 are vertex i+1. Shared w/neg-w splats classify both vertices
-        // against all four clip planes with one comparison pair.
+        // 4..7 are vertex i+1. The z lanes compare against 0.0 while the
+        // x/y lanes compare against -w, so one pair of vector compares
+        // classifies both vertices against all four clip planes.
+        let z_mask8 = std.simd.boolx8.from_array([
+            false, false, true, false, false, false, true, false,
+        ])
+        let z_mask4 = std.simd.boolx4.from_array([false, false, true, false])
+        let zero4 = std.simd.f32x4.splat(0.0f32)
         while i + 2u64 <= n {
             let base = i * 4u64
             let p = std.simd.f32x8.load_slice(clip_xyzw, base)
@@ -250,12 +309,10 @@ pub fn native_rsx_clip_outcode_batch(
             let wv = std.simd.f32x8.from_array([
                 w0, w0, w0, w0, w1, w1, w1, w1,
             ])
-            let neg_wv = std.simd.f32x8.sub(zero8, wv)
+            let neg_wv = std.simd.f32x8.select(z_mask8, zero8, std.simd.f32x8.sub(zero8, wv))
             let lt_all = std.simd.boolx8.bitmask(p < neg_wv)
             let gt_all = std.simd.boolx8.bitmask(p > wv)
             let nan_all = std.simd.boolx8.bitmask(p != p)
-            let z0 = p.lane(2u64)
-            let z1 = p.lane(6u64)
 
             let lt0 = lt_all & 0xFu32
             let gt0 = gt_all & 0xFu32
@@ -263,12 +320,12 @@ pub fn native_rsx_clip_outcode_batch(
                 | ((gt0 & 1u32) << 1u32)
                 | ((lt0 & 2u32) << 1u32)
                 | ((gt0 & 2u32) << 2u32)
+                | ((lt0 & 4u32) << 2u32)
                 | ((gt0 & 4u32) << 3u32)
-            let out0: u32 = if z0 < 0.0f32 { code0 | 0x10u32 } else { code0 }
             let final0: u8 = if (nan_all & 0xFu32) != 0u32 || w0 <= 0.0f32 {
-                (out0 | 0x40u32).to_u8()
+                (code0 | 0x40u32).to_u8()
             } else {
-                out0.to_u8()
+                code0.to_u8()
             }
 
             let lt1 = (lt_all >> 4u32) & 0xFu32
@@ -277,12 +334,12 @@ pub fn native_rsx_clip_outcode_batch(
                 | ((gt1 & 1u32) << 1u32)
                 | ((lt1 & 2u32) << 1u32)
                 | ((gt1 & 2u32) << 2u32)
+                | ((lt1 & 4u32) << 2u32)
                 | ((gt1 & 4u32) << 3u32)
-            let out1: u32 = if z1 < 0.0f32 { code1 | 0x10u32 } else { code1 }
             let final1: u8 = if ((nan_all >> 4u32) & 0xFu32) != 0u32 || w1 <= 0.0f32 {
-                (out1 | 0x40u32).to_u8()
+                (code1 | 0x40u32).to_u8()
             } else {
-                out1.to_u8()
+                code1.to_u8()
             }
 
             out_codes[i] = final0
@@ -296,22 +353,21 @@ pub fn native_rsx_clip_outcode_batch(
             let p = std.simd.f32x4.load_slice(clip_xyzw, base)
             let w = p.lane(3u64)
             let wv = std.simd.f32x4.splat(w)
-            let neg_wv = std.simd.f32x4.splat(0.0f32 - w)
+            let neg_wv = std.simd.f32x4.select(z_mask4, zero4, std.simd.f32x4.splat(0.0f32 - w))
             let lt = std.simd.boolx4.bitmask(p < neg_wv)
             let gt = std.simd.boolx4.bitmask(p > wv)
             let nan = std.simd.boolx4.bitmask(p != p)
-            let z = p.lane(2u64)
 
             let code: u32 = (lt & 1u32)
                 | ((gt & 1u32) << 1u32)
                 | ((lt & 2u32) << 1u32)
                 | ((gt & 2u32) << 2u32)
+                | ((lt & 4u32) << 2u32)
                 | ((gt & 4u32) << 3u32)
-            let out_code: u32 = if z < 0.0f32 { code | 0x10u32 } else { code }
             let final_code: u8 = if (nan & 0xFu32) != 0u32 || w <= 0.0f32 {
-                (out_code | 0x40u32).to_u8()
+                (code | 0x40u32).to_u8()
             } else {
-                out_code.to_u8()
+                code.to_u8()
             }
 
             out_codes[i] = final_code

@@ -146,8 +146,9 @@ pub struct RsxDispatch {
     pub record_events: bool
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dsp_dma_to_location(handle: u32) -> u32 {
     if handle == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER {
         RSX_LOCATION_MAIN
@@ -156,14 +157,30 @@ priv fn dsp_dma_to_location(handle: u32) -> u32 {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn mark_class(mut rsx: RsxDispatch, method: u32, count: u64, klass: u8) {
     let base = (method >> 2u32).to_u64()
-    for i in 0u64..count {
-        if base + i < RSX_DSP_NUM_REGS {
-            rsx.klass[base + i] = klass
-        }
+    if base >= RSX_DSP_NUM_REGS || count == 0u64 {
+        return
+    }
+    let avail = RSX_DSP_NUM_REGS - base
+    let n = if count < avail { count } else { avail }
+    let fill32 = std.simd.u8x32.splat(klass)
+    let fill16 = std.simd.u8x16.splat(klass)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        std.simd.u8x32.store_slice(fill32, mut rsx.klass, base + i)
+        i += 32u64
+    }
+    while i + 16u64 <= n {
+        std.simd.u8x16.store_slice(fill16, mut rsx.klass, base + i)
+        i += 16u64
+    }
+    while i < n {
+        rsx.klass[base + i] = klass
+        i += 1u64
     }
 }
 
@@ -319,8 +336,9 @@ pub fn rsx_dispatch_seed_transform_constants(mut rsx: RsxDispatch, words: [u32])
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vtx_const_set(mut rsx: RsxDispatch, attr: u32, c: u32, v: f32) {
     let w = std.f32.to_bits(v)
     let addr = NV4097_SET_VERTEX_DATA4F_M + attr * 0x10u32 + c * 4u32
@@ -600,7 +618,7 @@ pub fn dsp_process_transform_constants_packet(mut rsx: RsxDispatch, method: u32,
     true
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u32, src_be: [u8], src_off: u64) -> bool {
@@ -734,7 +752,7 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
     false
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn dsp_coalesce_draw_index_packet(mut rsx: RsxDispatch, count: u32, start_idx: u32, src_be: [u8], src_off: u64) -> u32 {
     if rsx.current_primitive != RSX_PRIMITIVE_TRIANGLES {

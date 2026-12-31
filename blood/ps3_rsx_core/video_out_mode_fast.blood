@@ -59,7 +59,7 @@ pub const RSX_VO_FLIP_ERR_OP: i32 = -4i32
 // Returns 1 when the ID is known and written, 0 when the ID is unknown
 // (`out_wh` untouched), or -1 when `out_wh` has fewer than 2 slots.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_video_mode_dims(res_id: u32, mut out_wh: [u32]) -> i32 {
@@ -116,7 +116,7 @@ pub fn native_rsx_video_mode_dims(res_id: u32, mut out_wh: [u32]) -> i32 {
 // Returns 0 on success, or -1 without writing output when `out_rect4` has
 // fewer than 4 slots, any dimension is zero, or `scale_mode` is unknown.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_present_rect(
@@ -206,7 +206,7 @@ pub fn native_rsx_compute_present_rect(
 // without writing output when `out_wh` has fewer than 2 slots, a base
 // dimension is zero, `scale_pct` is outside 50..400, or `max_dim < 16`.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_render_scale(
@@ -277,7 +277,7 @@ pub fn native_rsx_compute_render_scale(
 // RSX_VO_FLIP_ERR_OP (-4) for unknown operations. Failed operations never
 // modify `state4`.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_flip_queue_advance(

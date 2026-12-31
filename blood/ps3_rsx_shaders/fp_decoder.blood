@@ -160,16 +160,19 @@ priv const FP_OPCODE_NAMES: [str; 64] = [
 priv const FP_BRANCH_NAMES: [str; 6] = ["BRK", "CAL", "IFE", "LOOP", "REP", "RET"]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_opcode_name(op: u32) -> str {
     if op < 64u32 { FP_OPCODE_NAMES[op.to_u64()] } else { "?" }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_branch_name(op: u32) -> str {
     if op < 6u32 { FP_BRANCH_NAMES[op.to_u64()] } else { "?" }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_export_reg(half: bool, target: u32) -> u32 {
     if !half {
         match target {
@@ -188,7 +191,8 @@ pub fn fp_export_reg(half: bool, target: u32) -> u32 {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_export_target(reg_idx: u32, half: bool) -> i32 {
     if !half {
         match reg_idx {
@@ -209,7 +213,8 @@ pub fn fp_export_target(reg_idx: u32, half: bool) -> i32 {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_scale_factor(res_scale: u32) -> f32 {
     match res_scale & 7u32 {
         1 => 2.0f32,
@@ -227,6 +232,7 @@ priv const FP_SCALE_SUFFIX_LUT: [str; 8] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_scale_suffix(res_scale: u32) -> str {
     FP_SCALE_SUFFIX_LUT[(res_scale & 7u32).to_u64()]
 }
@@ -234,12 +240,14 @@ pub fn fp_scale_suffix(res_scale: u32) -> str {
 pub const FP_TEX_OP_MASK: u64 = (1u64 << 0x17u64) | (1u64 << 0x18u64) | (1u64 << 0x19u64) | (1u64 << 0x2Fu64) | (1u64 << 0x31u64)
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_is_tex_op(op: u32) -> bool {
     op < 64u32 && ((FP_TEX_OP_MASK >> op.to_u64()) & 1u64) != 0u64
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn fp_swap_half(be: u32) -> u32 {
     (be << 16u32) | (be >> 16u32)
 }
@@ -247,6 +255,7 @@ pub fn fp_swap_half(be: u32) -> u32 {
 // Read one FP word from PS3 guest memory: big-endian u32 followed by 16-bit half-word swap.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn fp_read_word(b: [u8], at: u64) -> u32 {
     fp_swap_half(std.bytes.load_u32_be(b, at))
 }
@@ -268,8 +277,9 @@ pub fn fp_read_words4(b: [u8], at: u64) -> (u32, u32, u32, u32) {
 }
 
 // Write one host-order FP word into PS3 guest memory format (16-bit half-word swap + big-endian).
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn fp_write_word(mut b: [u8], at: u64, host_word: u32) {
     let be = (host_word << 16u32) | (host_word >> 16u32)
     ps3_core.write_be_u32(mut b, at, be)
@@ -277,6 +287,7 @@ pub fn fp_write_word(mut b: [u8], at: u64, host_word: u32) {
 
 // Sanitize inline FP constant word: returns (word, was_nonfinite).
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_sanitize_constant_word(w: u32) -> (u32, bool) {
     let f = std.f32.from_bits(w)
     if f == f && f <= 3.0e38f32 && f >= -3.0e38f32 {
@@ -287,6 +298,7 @@ pub fn fp_sanitize_constant_word(w: u32) -> (u32, bool) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_has_const_word(w1: u32, w2: u32, w3: u32) -> bool {
     (w1 & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST ||
     (w2 & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST ||
@@ -396,8 +408,9 @@ pub struct FpProgram {
     pub structural_hash: u64 = 0u64
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn fp_decode_src(w: u32, abs_bit: bool) -> FpSrc {
     FpSrc {
         reg_type: w & FP_REG_TYPE_MASK,
@@ -412,7 +425,8 @@ pub fn fp_decode_src(w: u32, abs_bit: bool) -> FpSrc {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_effective_mask(ins: FpInstr) -> (bool, bool, bool, bool) {
     if !ins.mask_x && !ins.mask_y && !ins.mask_z && !ins.mask_w {
         (true, true, true, true)
@@ -421,16 +435,20 @@ pub fn fp_effective_mask(ins: FpInstr) -> (bool, bool, bool, bool) {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_instr_is_uncond(ins: FpInstr) -> bool {
     ins.exec_lt && ins.exec_eq && ins.exec_gr
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_instr_is_never(ins: FpInstr) -> bool {
     !ins.exec_lt && !ins.exec_eq && !ins.exec_gr
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_instr_cmp_op(ins: FpInstr) -> str {
     if ins.exec_gr && ins.exec_eq {
         ">="
@@ -447,7 +465,8 @@ pub fn fp_instr_cmp_op(ins: FpInstr) -> str {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_instr_cond_bits(ins: FpInstr) -> u32 {
     let b: u32 = 0u32
     if ins.exec_lt { b |= 1u32 }
@@ -456,7 +475,8 @@ pub fn fp_instr_cond_bits(ins: FpInstr) -> u32 {
     b
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_instr_cond_swz(ins: FpInstr, lane: u32) -> u32 {
     match lane & 3u32 {
         0 => ins.cond_swz_x,

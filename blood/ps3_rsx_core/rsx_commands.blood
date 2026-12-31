@@ -1466,7 +1466,7 @@ pub fn process_transform_constants_packet(mut state: RsxState, method: u32, coun
 //   - SET_TRANSFORM_PROGRAM         (0x0B80..0x0BFC)
 // Updates dirty flags once per packet instead of per word while keeping
 // per-word vp_gen bump semantics 100% bit-exact.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, src_be: [u8], src_off: u64) -> bool {
@@ -1495,9 +1495,15 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
         let i: u32 = 0u32
         while i + 8u32 <= count {
             let vals = swizzle_be_u32x8(src_be, src_off + i.to_u64() * 4u64, sw32_32)
-            for j in 0u64..8u64 {
-                state.vertex_attribs[idx0 + i.to_u64() + j].offset = vals[j]
-            }
+            let b0 = idx0 + i.to_u64()
+            state.vertex_attribs[b0].offset = vals[0]
+            state.vertex_attribs[b0 + 1u64].offset = vals[1]
+            state.vertex_attribs[b0 + 2u64].offset = vals[2]
+            state.vertex_attribs[b0 + 3u64].offset = vals[3]
+            state.vertex_attribs[b0 + 4u64].offset = vals[4]
+            state.vertex_attribs[b0 + 5u64].offset = vals[5]
+            state.vertex_attribs[b0 + 6u64].offset = vals[6]
+            state.vertex_attribs[b0 + 7u64].offset = vals[7]
             i = i + 8u32
         }
         while i < count {
@@ -1526,9 +1532,15 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
         let i: u32 = 0u32
         while i + 8u32 <= count {
             let vals = swizzle_be_u32x8(src_be, src_off + i.to_u64() * 4u64, sw32_32)
-            for j in 0u64..8u64 {
-                apply_vertex_attrib_format(mut state, idx0 + i.to_u64() + j, vals[j])
-            }
+            let b0 = idx0 + i.to_u64()
+            apply_vertex_attrib_format(mut state, b0, vals[0])
+            apply_vertex_attrib_format(mut state, b0 + 1u64, vals[1])
+            apply_vertex_attrib_format(mut state, b0 + 2u64, vals[2])
+            apply_vertex_attrib_format(mut state, b0 + 3u64, vals[3])
+            apply_vertex_attrib_format(mut state, b0 + 4u64, vals[4])
+            apply_vertex_attrib_format(mut state, b0 + 5u64, vals[5])
+            apply_vertex_attrib_format(mut state, b0 + 6u64, vals[6])
+            apply_vertex_attrib_format(mut state, b0 + 7u64, vals[7])
             i = i + 8u32
         }
         while i < count {
@@ -1557,10 +1569,22 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
         let i: u32 = 0u32
         while i + 8u32 <= count {
             let vals = swizzle_be_u32x8(src_be, src_off + i.to_u64() * 4u64, sw32_32)
-            for j in 0u64..8u64 {
-                let b = base0 + (i + j.to_u32()) * 4u32
-                apply_texture_reg(mut state, (b >> 5u32).to_u64(), b & 0x1Fu32, vals[j])
-            }
+            let b0 = base0 + i * 4u32
+            apply_texture_reg(mut state, (b0 >> 5u32).to_u64(), b0 & 0x1Fu32, vals[0])
+            let b1 = b0 + 4u32
+            apply_texture_reg(mut state, (b1 >> 5u32).to_u64(), b1 & 0x1Fu32, vals[1])
+            let b2 = b0 + 8u32
+            apply_texture_reg(mut state, (b2 >> 5u32).to_u64(), b2 & 0x1Fu32, vals[2])
+            let b3 = b0 + 12u32
+            apply_texture_reg(mut state, (b3 >> 5u32).to_u64(), b3 & 0x1Fu32, vals[3])
+            let b4 = b0 + 16u32
+            apply_texture_reg(mut state, (b4 >> 5u32).to_u64(), b4 & 0x1Fu32, vals[4])
+            let b5 = b0 + 20u32
+            apply_texture_reg(mut state, (b5 >> 5u32).to_u64(), b5 & 0x1Fu32, vals[5])
+            let b6 = b0 + 24u32
+            apply_texture_reg(mut state, (b6 >> 5u32).to_u64(), b6 & 0x1Fu32, vals[6])
+            let b7 = b0 + 28u32
+            apply_texture_reg(mut state, (b7 >> 5u32).to_u64(), b7 & 0x1Fu32, vals[7])
             i = i + 8u32
         }
         while i < count {
@@ -1592,11 +1616,23 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
         let i: u32 = 0u32
         while i + 8u32 <= count {
             let vals = swizzle_be_u32x8(src_be, src_off + i.to_u64() * 4u64, sw32_32)
-            for j in 0u64..8u64 {
-                let unit = unit0 + i.to_u64() + j
-                state.textures[unit].control3 = vals[j]
-                state.textures[unit].dirty = true
-            }
+            let b0 = unit0 + i.to_u64()
+            state.textures[b0].control3 = vals[0]
+            state.textures[b0].dirty = true
+            state.textures[b0 + 1u64].control3 = vals[1]
+            state.textures[b0 + 1u64].dirty = true
+            state.textures[b0 + 2u64].control3 = vals[2]
+            state.textures[b0 + 2u64].dirty = true
+            state.textures[b0 + 3u64].control3 = vals[3]
+            state.textures[b0 + 3u64].dirty = true
+            state.textures[b0 + 4u64].control3 = vals[4]
+            state.textures[b0 + 4u64].dirty = true
+            state.textures[b0 + 5u64].control3 = vals[5]
+            state.textures[b0 + 5u64].dirty = true
+            state.textures[b0 + 6u64].control3 = vals[6]
+            state.textures[b0 + 6u64].dirty = true
+            state.textures[b0 + 7u64].control3 = vals[7]
+            state.textures[b0 + 7u64].dirty = true
             i = i + 8u32
         }
         while i < count {
@@ -1630,25 +1666,30 @@ pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, s
             let swapped = swizzle_be_u32x4(src_be, src_off + i.to_u64() * 4u64, sw32)
             let b = std.simd.u8x16.to_array(swapped)
             if w + 16u64 <= vp_bytes {
-                let n0 = ps3_core.read_le_u64(b, 0u64)
-                let n1 = ps3_core.read_le_u64(b, 8u64)
-                if ps3_core.read_le_u64(vp, w) == n0 && ps3_core.read_le_u64(vp, w + 8u64) == n1 {
+                let new_words = std.simd.u32x4.load(b, 0u64)
+                let old_words = std.simd.u32x4.load(vp, w)
+                let changed_mask = std.simd.boolx4.bitmask(old_words != new_words)
+                if changed_mask == 0u32 {
                     w = w + 16u64
                     i = i + 4u32
                     any_written = true
                     continue
                 }
-            }
-            for l in 0u64..4u64 {
-                let lw = w + l * 4u64
-                let lb = l * 4u64
-                let changed = (lw + 4u64 > vp_bytes) ||
-                              ps3_core.read_le_u32(vp, lw) != ps3_core.read_le_u32(b, lb)
-                if changed {
-                    gen = gen + 1u32
-                }
-                if lw + 4u64 > vp_bytes {
-                    vp_bytes = lw + 4u64
+                gen = gen + std.u32.popcount(changed_mask)
+            } else {
+                // Partial write past the current tracked byte length: count
+                // each newly written or changed word in order.
+                for l in 0u64..4u64 {
+                    let lw = w + l * 4u64
+                    let lb = l * 4u64
+                    let changed = (lw + 4u64 > vp_bytes) ||
+                                  ps3_core.read_le_u32(vp, lw) != ps3_core.read_le_u32(b, lb)
+                    if changed {
+                        gen = gen + 1u32
+                    }
+                    if lw + 4u64 > vp_bytes {
+                        vp_bytes = lw + 4u64
+                    }
                 }
             }
             std.simd.u8x16.store(swapped, mut vp, w)

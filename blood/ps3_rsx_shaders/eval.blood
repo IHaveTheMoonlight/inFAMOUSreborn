@@ -42,7 +42,8 @@ pub fn SoftTexture.new_checker(width: u32, height: u32, c0: Vec4, c1: Vec4) -> S
     SoftTexture { width, height, pixels, is_cube: false, unnorm: false, wrap_repeat: false, linear: false }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SoftTexture.fetch_texel(tex: SoftTexture, ix: i32, iy: i32) -> Vec4 {
     if tex.width == 0u32 || tex.height == 0u32 || tex.pixels.len() == 0u64 {
         return Vec4.zero()
@@ -73,6 +74,7 @@ pub fn SoftTexture.fetch_texel(tex: SoftTexture, ix: i32, iy: i32) -> Vec4 {
     if idx < tex.pixels.len() { tex.pixels[idx] } else { Vec4.zero() }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn SoftTexture.sample_2d(tex: SoftTexture, u_in: f32, v_in: f32) -> Vec4 {
     if tex.width == 0u32 || tex.height == 0u32 || tex.pixels.len() == 0u64 {
         return Vec4.zero()
@@ -105,6 +107,7 @@ pub fn SoftTexture.sample_2d(tex: SoftTexture, u_in: f32, v_in: f32) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.fma(std.simd.f32x4.sub(bot, top), sty, top))
 }
 
+@budget(max_heap_allocs: 0)
 pub fn SoftTexture.sample_cube(tex: SoftTexture, dx: f32, dy: f32, dz: f32) -> Vec4 {
     let ax = std.f32.abs(dx)
     let ay = std.f32.abs(dy)
@@ -124,7 +127,8 @@ pub fn SoftTexture.sample_cube(tex: SoftTexture, dx: f32, dy: f32, dz: f32) -> V
     tex.sample_2d(u, v)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SoftTexture.sample(tex: SoftTexture, coord: Vec4, projective: bool) -> Vec4 {
     if tex.is_cube {
         tex.sample_cube(coord.x, coord.y, coord.z)
@@ -568,8 +572,9 @@ priv fn fp_nan_guard(v: Vec4) -> Vec4 {
 }
 
 // Pack/unpack helpers for PK4B/UP4B, PK4UB/UP4UB, PK2H/UP2H, PK2US/UP2US, PKG/UPG
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_pk4b(v: Vec4) -> Vec4 {
     let s = std.simd.f32x4.mul(std.simd.f32x4.clamp(v.to_simd(), -1.0f32, 1.0f32), std.simd.f32x4.splat(127.0f32))
     let q = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(s))
@@ -577,8 +582,9 @@ priv fn fp_pk4b(v: Vec4) -> Vec4 {
     Vec4.splat(std.f32.from_bits(bits))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_up4b(x: f32) -> Vec4 {
     let bits = std.f32.to_bits(x)
     let v = std.simd.f32x4.from_array([
@@ -590,8 +596,9 @@ priv fn fp_up4b(x: f32) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.div(v, std.simd.f32x4.splat(127.0f32)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_pk4ub(v: Vec4) -> Vec4 {
     let s = std.simd.f32x4.add(
         std.simd.f32x4.mul(std.simd.f32x4.clamp(v.to_simd(), 0.0f32, 1.0f32), std.simd.f32x4.splat(255.0f32)),
@@ -602,8 +609,9 @@ priv fn fp_pk4ub(v: Vec4) -> Vec4 {
     Vec4.splat(std.f32.from_bits(bits))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_up4ub(x: f32) -> Vec4 {
     let bits = std.f32.to_bits(x)
     let v = std.simd.f32x4.from_array([
@@ -615,16 +623,18 @@ priv fn fp_up4ub(x: f32) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.div(v, std.simd.f32x4.splat(255.0f32)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_pk2h(v: Vec4) -> Vec4 {
     let lo = fp_float_to_half(v.x).to_u32()
     let hi = fp_float_to_half(v.y).to_u32()
     Vec4.splat(std.f32.from_bits(lo | (hi << 16u32)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_up2h(x: f32) -> Vec4 {
     let bits = std.f32.to_bits(x)
     let lo = fp_half_to_float((bits & 0xFFFFu32).to_u16())
@@ -632,16 +642,18 @@ priv fn fp_up2h(x: f32) -> Vec4 {
     Vec4.new(lo, hi, lo, hi)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_pk2us(v: Vec4) -> Vec4 {
     let lo = (std.f32.clamp(v.x, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32).to_u32() & 0xFFFFu32
     let hi = (std.f32.clamp(v.y, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32).to_u32() & 0xFFFFu32
     Vec4.splat(std.f32.from_bits(lo | (hi << 16u32)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_up2us(x: f32) -> Vec4 {
     let bits = std.f32.to_bits(x)
     let lo = (bits & 0xFFFFu32).to_f32() / 65535.0f32

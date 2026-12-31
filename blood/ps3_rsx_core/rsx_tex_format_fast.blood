@@ -35,6 +35,7 @@ priv const RSX_TXF_CUBEMAP_FACES: u64 = 6u64
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_txf_lookup_base(base: u32) -> (u32, u32, u32, u32) {
     match base {
         // B8
@@ -72,7 +73,7 @@ priv fn rsx_txf_lookup_base(base: u32) -> (u32, u32, u32, u32) {
 // Returns 1 when recognized, 0 for an unknown base format, or -1 when
 // `out_info4` has fewer than 4 slots. `out_info4` is untouched on 0 or -1.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_classify_tex_format(raw_fmt: u32, mut out_info4: [u32]) -> i32 {
@@ -91,10 +92,11 @@ pub fn native_rsx_classify_tex_format(raw_fmt: u32, mut out_info4: [u32]) -> i32
     let is_unnorm: u32 = if (raw_fmt & RSX_TXF_UNNORM_BIT) != 0u32 { 1u32 } else { 0u32 }
     let flags = compressed | (is_linear << 1u32) | (is_unnorm << 2u32)
 
-    out_info4[0u64] = bytes_per_unit
-    out_info4[1u64] = block_w
-    out_info4[2u64] = block_h
-    out_info4[3u64] = flags
+    std.simd.u32x4.store_slice(
+        std.simd.u32x4.from_array([bytes_per_unit, block_w, block_h, flags]),
+        mut out_info4,
+        0u64,
+    )
     1i32
 }
 
@@ -115,7 +117,7 @@ pub fn native_rsx_classify_tex_format(raw_fmt: u32, mut out_info4: [u32]) -> i32
 // Returns 1 on success, or -1 without writing when `out_fields8` has fewer
 // than 8 slots.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_unpack_sampler_regs(
@@ -128,14 +130,26 @@ pub fn native_rsx_unpack_sampler_regs(
         return -1i32
     }
 
-    out_fields8[0u64] = addr_reg & 0xFu32
-    out_fields8[1u64] = (addr_reg >> 8u32) & 0xFu32
-    out_fields8[2u64] = (addr_reg >> 16u32) & 0xFu32
-    out_fields8[3u64] = (filter_reg >> 16u32) & 0x7u32
-    out_fields8[4u64] = (filter_reg >> 24u32) & 0x7u32
-    out_fields8[5u64] = (ctrl0_reg >> 4u32) & 0x7u32
-    out_fields8[6u64] = (ctrl0_reg >> RSX_TXF_MIN_LOD_SHIFT) & RSX_TXF_LOD_MASK
-    out_fields8[7u64] = (ctrl0_reg >> RSX_TXF_MAX_LOD_SHIFT) & RSX_TXF_LOD_MASK
+    std.simd.u32x4.store_slice(
+        std.simd.u32x4.from_array([
+            addr_reg & 0xFu32,
+            (addr_reg >> 8u32) & 0xFu32,
+            (addr_reg >> 16u32) & 0xFu32,
+            (filter_reg >> 16u32) & 0x7u32,
+        ]),
+        mut out_fields8,
+        0u64,
+    )
+    std.simd.u32x4.store_slice(
+        std.simd.u32x4.from_array([
+            (filter_reg >> 24u32) & 0x7u32,
+            (ctrl0_reg >> 4u32) & 0x7u32,
+            (ctrl0_reg >> RSX_TXF_MIN_LOD_SHIFT) & RSX_TXF_LOD_MASK,
+            (ctrl0_reg >> RSX_TXF_MAX_LOD_SHIFT) & RSX_TXF_LOD_MASK,
+        ]),
+        mut out_fields8,
+        4u64,
+    )
     1i32
 }
 
@@ -152,7 +166,7 @@ pub fn native_rsx_unpack_sampler_regs(
 // `out_bytes[0]` and returns 1, or returns -1 without writing on invalid
 // input, unknown format or OOB.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_calc_tex_mip_total_bytes(

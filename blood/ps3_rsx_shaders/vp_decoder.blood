@@ -114,22 +114,26 @@ priv const VP_SCA_NAMES: [str; 32] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_vec_name(op: u32) -> str {
     if op < 32u32 { VP_VEC_NAMES[op.to_u64()] } else { "?" }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_sca_name(op: u32) -> str {
     if op < 32u32 { VP_SCA_NAMES[op.to_u64()] } else { "?" }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_is_flow(sca_op: u32) -> bool {
     sca_op < 32u32 && ((0x61F00u32 >> sca_op) & 1u32) != 0u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_branch_target(d0: u32, d2: u32, d3: u32, branch_base: u32) -> u32 {
     let t = (((d0 >> 23u32) & 1u32) << 9u32) | ((d2 & 0x3Fu32) << 3u32) | ((d3 >> 29u32) & 7u32)
     if t >= branch_base { t - branch_base } else { t }
@@ -264,8 +268,9 @@ priv fn vp_fnv1a_64_feed_qwords(h: u64, q0: u64, q1: u64) -> u64 {
     (a ^ (q1 >> 56u64)) * FNV1A_64_PRIME
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_decode_src(raw: u32, is_abs: bool) -> VpSrc {
     VpSrc {
         reg_type: raw & 3u32,
@@ -281,6 +286,7 @@ pub fn vp_decode_src(raw: u32, is_abs: bool) -> VpSrc {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_decode_instr(d0: u32, d1: u32, d2: u32, d3: u32, slot: u32, branch_base: u32) -> VpInstr {
     let vec_op = (d1 >> 22u32) & 0x1Fu32
     let sca_op = (d1 >> 27u32) & 0x1Fu32
@@ -335,7 +341,8 @@ pub fn vp_decode_instr(d0: u32, d1: u32, d2: u32, d3: u32, slot: u32, branch_bas
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_vec_source_use(op: u32) -> (u32, bool) {
     match op {
         0x00 => (0u32, true),
@@ -350,7 +357,8 @@ pub fn vp_vec_source_use(op: u32) -> (u32, bool) {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_sca_source_use(op: u32) -> (u32, bool) {
     match op {
         0x00 => (0u32, true),
@@ -378,6 +386,18 @@ pub fn vp_program_size_instrs(ucode: [u8]) -> u32 {
     let len = ucode.len()
     let off: u64 = 0u64
     let count: u32 = 0u32
+    while off + 32u64 <= len {
+        let d3a = std.bytes.load_u32_le(ucode, off + 12u64)
+        if (d3a & 1u32) != 0u32 {
+            return count + 1u32
+        }
+        let d3b = std.bytes.load_u32_le(ucode, off + 28u64)
+        count += 2u32
+        off += 32u64
+        if (d3b & 1u32) != 0u32 {
+            return count
+        }
+    }
     while off + 16u64 <= len {
         let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         count += 1u32
@@ -397,6 +417,22 @@ pub fn vp_code_hash(ucode: [u8]) -> u64 {
     let h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535056u32) // "VPS1"
     let off: u64 = 0u64
     let count: u32 = 0u32
+    while off + 32u64 <= len {
+        let a0 = std.bytes.load_u64_le(ucode, off)
+        let a1 = std.bytes.load_u64_le(ucode, off + 8u64)
+        h = vp_fnv1a_64_feed_qwords(h, a0, a1)
+        if (((a1 >> 32u64).to_u32() & 1u32) != 0u32) {
+            return fnv1a_64_feed_u32(h, count + 1u32)
+        }
+        let b0 = std.bytes.load_u64_le(ucode, off + 16u64)
+        let b1 = std.bytes.load_u64_le(ucode, off + 24u64)
+        h = vp_fnv1a_64_feed_qwords(h, b0, b1)
+        count += 2u32
+        off += 32u64
+        if (((b1 >> 32u64).to_u32() & 1u32) != 0u32) {
+            return fnv1a_64_feed_u32(h, count)
+        }
+    }
     while off + 16u64 <= len {
         let q0 = std.bytes.load_u64_le(ucode, off)
         let q1 = std.bytes.load_u64_le(ucode, off + 8u64)
@@ -418,6 +454,21 @@ pub fn vp_code_hash_u32(ucode: [u8]) -> u32 {
     let len = ucode.len()
     let h: u32 = FNV1A_32_OFFSET
     let off: u64 = 0u64
+    while off + 32u64 <= len {
+        let a0 = std.bytes.load_u64_le(ucode, off)
+        let a1 = std.bytes.load_u64_le(ucode, off + 8u64)
+        h = vp_fnv1a_32_feed_qwords(h, a0, a1)
+        if (((a1 >> 32u64).to_u32() & 1u32) != 0u32) {
+            return h
+        }
+        let b0 = std.bytes.load_u64_le(ucode, off + 16u64)
+        let b1 = std.bytes.load_u64_le(ucode, off + 24u64)
+        h = vp_fnv1a_32_feed_qwords(h, b0, b1)
+        off += 32u64
+        if (((b1 >> 32u64).to_u32() & 1u32) != 0u32) {
+            return h
+        }
+    }
     while off + 16u64 <= len {
         let q0 = std.bytes.load_u64_le(ucode, off)
         let q1 = std.bytes.load_u64_le(ucode, off + 8u64)
@@ -664,7 +715,8 @@ pub fn vp_decode_program(ucode: [u8], branch_base: u32) -> Result<VpProgram, str
     })
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_instr_cc_swz(ins: VpInstr, lane: u32) -> u32 {
     match lane & 3u32 {
         0 => ins.cc_swz_x,
@@ -674,12 +726,14 @@ pub fn vp_instr_cc_swz(ins: VpInstr, lane: u32) -> u32 {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_instr_vec_mask_lane(ins: VpInstr, lane: u32) -> bool {
     mask_bit(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, lane)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_instr_sca_mask_lane(ins: VpInstr, lane: u32) -> bool {
     mask_bit(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, lane)
 }

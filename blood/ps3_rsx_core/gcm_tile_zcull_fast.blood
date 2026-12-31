@@ -49,7 +49,7 @@ priv const GCM_TZC_TILED_PITCHES: [u32; 32] = [
 // index (0..14). Returns -2 when no tile region covers `vram_offset`, and -1
 // without writing outputs when either slice is too short.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_tile_find_region(
@@ -90,7 +90,7 @@ pub fn native_rsx_tile_find_region(
 // `out_info4[0..4]` and returns the slot index (0..7). Returns -2 when no slot
 // matches, and -1 without writing outputs when either slice is too short.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_zcull_find_region(
@@ -132,7 +132,7 @@ pub fn native_rsx_zcull_find_region(
 // smallest valid tiled pitch `>= raw_pitch`, or -1 when `raw_pitch` is zero or
 // exceeds the largest valid tiled pitch (0x10000).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_gcm_align_tiled_pitch(raw_pitch: u32) -> i32 {
@@ -169,7 +169,7 @@ pub fn native_rsx_gcm_align_tiled_pitch(raw_pitch: u32) -> i32 {
 // Writes `[pitch, size]` to `out_pitch_size2[0..2]` and returns 1, or -1
 // without writing outputs on invalid input or short output slice.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_gcm_surface_byte_size(

@@ -41,7 +41,7 @@ priv const SHADER_CONST_EVAL_ERR_TRUNC: i32 = -2i32
 //
 // Returns 0 on success, -1 on invalid/OOB arguments (nothing is written).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vp_scan_used_consts(
@@ -156,7 +156,7 @@ pub fn native_rsx_vp_scan_used_consts(
 // unterminated program (including a truncated inline constant). Nothing is
 // written to out_meta on error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_fp_scan_tex_and_consts(
@@ -307,34 +307,34 @@ pub fn native_rsx_mask16_range_bounds(
         return SHADER_CONST_EVAL_ERR_ARG
     }
 
-    let found = false
-    let lo: u32 = 0u32
-    let hi: u32 = 0u32
     let zero8 = std.simd.u32x8.splat(0u32)
-    let i: u64 = 0u64
-    while i < SHADER_CONST_EVAL_MASK_WORDS {
-        let words = std.simd.u32x8.load_slice(mask16, i)
-        let nz = std.simd.boolx8.bitmask(words != zero8)
-        if nz != 0u32 {
-            let first_idx = i + std.u32.trailing_zeros(nz).to_u64()
-            let last_idx = i + (31u32 - std.u32.leading_zeros(nz)).to_u64()
-            if !found {
-                lo = (first_idx.to_u32() << 5u32)
-                    + std.u32.trailing_zeros(mask16[first_idx])
-                found = true
-            }
-            let last_bits = mask16[last_idx]
-            let word_hi = (last_idx.to_u32() << 5u32)
-                + (31u32 - std.u32.leading_zeros(last_bits))
-            if word_hi > hi { hi = word_hi }
-        }
-        i += 8u64
-    }
-
-    if !found {
+    let words0 = std.simd.u32x8.load_slice(mask16, 0u64)
+    let words1 = std.simd.u32x8.load_slice(mask16, 8u64)
+    let nz0 = std.simd.boolx8.bitmask(words0 != zero8)
+    let nz1 = std.simd.boolx8.bitmask(words1 != zero8)
+    if nz0 == 0u32 && nz1 == 0u32 {
         out_lo_hi[0] = 0u32
         out_lo_hi[1] = 0u32
         return 0i32
+    }
+
+    let lo: u32 = if nz0 != 0u32 {
+        let first_idx = std.u32.trailing_zeros(nz0).to_u64()
+        (first_idx.to_u32() << 5u32)
+            + std.u32.trailing_zeros(mask16[first_idx])
+    } else {
+        let first_idx = 8u64 + std.u32.trailing_zeros(nz1).to_u64()
+        (first_idx.to_u32() << 5u32)
+            + std.u32.trailing_zeros(mask16[first_idx])
+    }
+    let hi: u32 = if nz1 != 0u32 {
+        let last_idx = 8u64 + (31u32 - std.u32.leading_zeros(nz1)).to_u64()
+        (last_idx.to_u32() << 5u32)
+            + (31u32 - std.u32.leading_zeros(mask16[last_idx]))
+    } else {
+        let last_idx = (31u32 - std.u32.leading_zeros(nz0)).to_u64()
+        (last_idx.to_u32() << 5u32)
+            + (31u32 - std.u32.leading_zeros(mask16[last_idx]))
     }
     out_lo_hi[0] = lo
     out_lo_hi[1] = hi

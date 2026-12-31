@@ -30,6 +30,21 @@ priv const RSX_MM_TABLE_PAGES: u64 = 4096u64
 priv const RSX_MM_UNMAPPED_PAGE: u16 = 0xFFFFu16
 priv const RSX_MM_UNMAPPED_EA: u32 = 0xFFFFFFFFu32
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsx_mm_io_to_ea_one(ea_table: [u16], io: u32, table_len: u64) -> u32 {
+    let page = (io >> RSX_MM_PAGE_SHIFT).to_u64()
+    if page < table_len {
+        let ea_page = ea_table[page]
+        if ea_page != RSX_MM_UNMAPPED_PAGE {
+            return (ea_page.to_u32() << RSX_MM_PAGE_SHIFT)
+                | (io & RSX_MM_PAGE_MASK)
+        }
+    }
+    RSX_MM_UNMAPPED_EA
+}
+
 // ----------------------------------------------------------------------------
 // 1. Batch IO-offset -> EA translation
 //
@@ -40,7 +55,7 @@ priv const RSX_MM_UNMAPPED_EA: u32 = 0xFFFFFFFFu32
 // Returns the number of translated entries (`count`), or -1 when `count`
 // exceeds `io_offsets`/`out_eas` bounds or cannot fit an i32 result.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_io_to_ea_batch(
@@ -59,19 +74,15 @@ pub fn native_rsx_io_to_ea_batch(
 
     let table_len = ea_table.len()
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        out_eas[i] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i], table_len)
+        out_eas[i + 1u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 1u64], table_len)
+        out_eas[i + 2u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 2u64], table_len)
+        out_eas[i + 3u64] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i + 3u64], table_len)
+        i += 4u64
+    }
     while i < n {
-        let io = io_offsets[i]
-        let page = (io >> RSX_MM_PAGE_SHIFT).to_u64()
-        if page < table_len {
-            let ea_page = ea_table[page]
-            if ea_page != RSX_MM_UNMAPPED_PAGE {
-                out_eas[i] = (ea_page.to_u32() << RSX_MM_PAGE_SHIFT)
-                    | (io & RSX_MM_PAGE_MASK)
-                i += 1u64
-                continue
-            }
-        }
-        out_eas[i] = RSX_MM_UNMAPPED_EA
+        out_eas[i] = rsx_mm_io_to_ea_one(ea_table, io_offsets[i], table_len)
         i += 1u64
     }
     n.to_i32()
@@ -86,7 +97,7 @@ pub fn native_rsx_io_to_ea_batch(
 // in `ea_table`. Any other location, an unmapped 0xFFFF page or an out-of-range
 // page returns 0xFFFFFFFF.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_addr_to_ea(
@@ -125,7 +136,7 @@ pub fn native_rsx_addr_to_ea(
 // Returns the number of mapped 1 MiB pages, or -1 on misalignment or OOB
 // (without modifying the table).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_io_map_range(
@@ -169,6 +180,13 @@ pub fn native_rsx_io_map_range(
     }
 
     let i: u64 = 0u64
+    while i + 4u64 <= pages {
+        ea_table[io_page + i] = (ea_page + i).to_u16()
+        ea_table[io_page + i + 1u64] = (ea_page + i + 1u64).to_u16()
+        ea_table[io_page + i + 2u64] = (ea_page + i + 2u64).to_u16()
+        ea_table[io_page + i + 3u64] = (ea_page + i + 3u64).to_u16()
+        i += 4u64
+    }
     while i < pages {
         ea_table[io_page + i] = (ea_page + i).to_u16()
         i += 1u64
@@ -188,7 +206,7 @@ pub fn native_rsx_io_map_range(
 // is linear/untiled, all matching tiles are disabled, or `tile_count` exceeds
 // any descriptor slice.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_find_tile_region(
@@ -206,12 +224,27 @@ pub fn native_rsx_find_tile_region(
         return -1i32
     }
 
-    let off = offset.to_u64()
+    let off_v = std.simd.u32x8.splat(offset)
+    let zero8 = std.simd.u32x8.splat(0u32)
+    let non_en8 = std.simd.u8x32.splat(0u8)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let bases = std.simd.u32x8.load_slice(tile_bases, i)
+        let sizes = std.simd.u32x8.load_slice(tile_sizes, i)
+        let en = std.simd.u8x32.load_tail(tile_en, i, 0u8)
+        let en_mask = std.simd.boolx32.bitmask(en != non_en8) & 0xFFu32
+        let in_range = std.simd.u32x8.wrapping_sub(off_v, bases) < sizes
+        let hit = std.simd.boolx8.bitmask((bases <= off_v) & in_range & (sizes != zero8)) & en_mask
+        if hit != 0u32 {
+            return (i + std.u32.trailing_zeros(hit).to_u64()).to_i32()
+        }
+        i += 8u64
+    }
     while i < n {
         if tile_en[i] != 0u8 {
             let base = tile_bases[i].to_u64()
             let size = tile_sizes[i].to_u64()
+            let off = offset.to_u64()
             if size != 0u64 && off >= base && off - base < size {
                 return i.to_i32()
             }

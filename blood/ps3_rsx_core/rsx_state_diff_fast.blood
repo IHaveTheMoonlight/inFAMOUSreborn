@@ -26,12 +26,14 @@ priv const RSX_SD_TEX_TOTAL_WORDS: u64 = 128u64
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_sd_finite_or_zero(x: f32) -> f32 {
     if std.f32.is_finite(x) { x } else { 0.0f32 }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_sd_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
     if x < lo {
         lo
@@ -44,6 +46,7 @@ priv fn rsx_sd_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_sd_clamp01(x: f32) -> f32 {
     if x < 0.0f32 {
         0.0f32
@@ -75,7 +78,7 @@ priv fn rsx_sd_clamp01(x: f32) -> f32 {
 // Writes out_vp6 = {x, y, width, height, min_depth, max_depth}. Returns 0 on
 // success, or -1 when an input/output slice is too short (out untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_viewport_rect(
@@ -146,7 +149,7 @@ pub fn native_rsx_compute_viewport_rect(
 // Returns 0 on success, or -1 when out_info has fewer than 4 entries or the
 // computed row size overflows 32 bits (out_info is untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_surface_bpp_and_pitch(
@@ -198,13 +201,13 @@ pub fn native_rsx_surface_bpp_and_pitch(
 // Each unit is 8 consecutive u32 words (the 8 NV4097 texture registers
 // OFFSET/FORMAT/ADDRESS/CONTROL0/CONTROL1/FILTER/IMAGE_RECT/BORDER_COLOR =
 // 32 bytes), so all 16 units are 128 u32 words. Every unit is compared with
-// two portable u32x4 SIMD loads per buffer. Bit i of the result is set when
+// one portable u32x8 SIMD load per buffer. Bit i of the result is set when
 // any word of unit i changed.
 //
 // Returns 0xFFFF (all units dirty, conservative rebind) when either input has
 // fewer than 128 words. Words beyond the first 128 are ignored.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_diff_tex_units_16(prev_words: [u32], cur_words: [u32]) -> u32 {
@@ -213,38 +216,72 @@ pub fn native_rsx_diff_tex_units_16(prev_words: [u32], cur_words: [u32]) -> u32 
     }
 
     let dirty: u32 = 0u32
-    let unit: u64 = 0u64
-    // 16 units split into four unrolled groups of four, each group loaded as
-    // eight contiguous u32x8 vectors so the loop branch and bounds checks are
-    // amortized over 32 words.
-    while unit < RSX_SD_TEX_UNITS {
-        let b0 = unit * RSX_SD_TEX_UNIT_WORDS
-        let b1 = b0 + RSX_SD_TEX_UNIT_WORDS
-        let b2 = b0 + RSX_SD_TEX_UNIT_WORDS * 2u64
-        let b3 = b0 + RSX_SD_TEX_UNIT_WORDS * 3u64
-        let p0 = std.simd.u32x8.load_slice(prev_words, b0)
-        let c0 = std.simd.u32x8.load_slice(cur_words, b0)
-        let p1 = std.simd.u32x8.load_slice(prev_words, b1)
-        let c1 = std.simd.u32x8.load_slice(cur_words, b1)
-        let p2 = std.simd.u32x8.load_slice(prev_words, b2)
-        let c2 = std.simd.u32x8.load_slice(cur_words, b2)
-        let p3 = std.simd.u32x8.load_slice(prev_words, b3)
-        let c3 = std.simd.u32x8.load_slice(cur_words, b3)
-        let u = unit.to_u32()
-        if std.simd.boolx8.bitmask(p0 != c0) != 0u32 {
-            dirty |= 1u32 << u
-        }
-        if std.simd.boolx8.bitmask(p1 != c1) != 0u32 {
-            dirty |= 1u32 << (u + 1u32)
-        }
-        if std.simd.boolx8.bitmask(p2 != c2) != 0u32 {
-            dirty |= 1u32 << (u + 2u32)
-        }
-        if std.simd.boolx8.bitmask(p3 != c3) != 0u32 {
-            dirty |= 1u32 << (u + 3u32)
-        }
-        unit += 4u64
-    }
+    // Fixed 16-unit batch: fully unrolled into exact constant u32x8 offsets
+    // so the compiler eliminates all loop control and per-load bounds checks.
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 0u64) !=
+        std.simd.u32x8.load_slice(cur_words, 0u64),
+    ) != 0u32 { dirty |= 1u32 << 0u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 8u64) !=
+        std.simd.u32x8.load_slice(cur_words, 8u64),
+    ) != 0u32 { dirty |= 1u32 << 1u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 16u64) !=
+        std.simd.u32x8.load_slice(cur_words, 16u64),
+    ) != 0u32 { dirty |= 1u32 << 2u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 24u64) !=
+        std.simd.u32x8.load_slice(cur_words, 24u64),
+    ) != 0u32 { dirty |= 1u32 << 3u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 32u64) !=
+        std.simd.u32x8.load_slice(cur_words, 32u64),
+    ) != 0u32 { dirty |= 1u32 << 4u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 40u64) !=
+        std.simd.u32x8.load_slice(cur_words, 40u64),
+    ) != 0u32 { dirty |= 1u32 << 5u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 48u64) !=
+        std.simd.u32x8.load_slice(cur_words, 48u64),
+    ) != 0u32 { dirty |= 1u32 << 6u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 56u64) !=
+        std.simd.u32x8.load_slice(cur_words, 56u64),
+    ) != 0u32 { dirty |= 1u32 << 7u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 64u64) !=
+        std.simd.u32x8.load_slice(cur_words, 64u64),
+    ) != 0u32 { dirty |= 1u32 << 8u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 72u64) !=
+        std.simd.u32x8.load_slice(cur_words, 72u64),
+    ) != 0u32 { dirty |= 1u32 << 9u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 80u64) !=
+        std.simd.u32x8.load_slice(cur_words, 80u64),
+    ) != 0u32 { dirty |= 1u32 << 10u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 88u64) !=
+        std.simd.u32x8.load_slice(cur_words, 88u64),
+    ) != 0u32 { dirty |= 1u32 << 11u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 96u64) !=
+        std.simd.u32x8.load_slice(cur_words, 96u64),
+    ) != 0u32 { dirty |= 1u32 << 12u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 104u64) !=
+        std.simd.u32x8.load_slice(cur_words, 104u64),
+    ) != 0u32 { dirty |= 1u32 << 13u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 112u64) !=
+        std.simd.u32x8.load_slice(cur_words, 112u64),
+    ) != 0u32 { dirty |= 1u32 << 14u32 }
+    if std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(prev_words, 120u64) !=
+        std.simd.u32x8.load_slice(cur_words, 120u64),
+    ) != 0u32 { dirty |= 1u32 << 15u32 }
     dirty
 }
 
@@ -275,12 +312,14 @@ pub fn native_rsx_diff_tex_units_16(prev_words: [u32], cur_words: [u32]) -> u32 
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_sd_bool_bit(value: u32) -> u32 {
     (value | (0u32 - value)) >> 31u32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_sd_blend_factor_code(factor: u32) -> u32 {
     let lo = factor & 0xFu32
     let is_const = (factor >> 15u32) & 1u32
@@ -290,13 +329,14 @@ priv fn rsx_sd_blend_factor_code(factor: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_sd_blend_eq_code(eq: u32) -> u32 {
     let lo = eq & 0xFu32
     let is_signed = (eq >> 12u32) & 1u32
     lo | (is_signed << 4u32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pack_blend_state_key(

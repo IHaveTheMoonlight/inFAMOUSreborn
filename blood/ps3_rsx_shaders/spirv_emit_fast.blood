@@ -36,6 +36,7 @@ priv const SPV_FMIX_C2: u64 = 0xC4CEB9FE1A85EC53u64
 // bytes (least-significant byte first), matching portable byte-stream FNV-1a.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spv_hash_word(h: u64, w: u32) -> u64 {
     let h0 = (h ^ (w & 0xFFu32).to_u64()).wrapping_mul(SPV_FNV1A_PRIME)
     let h1 = (h0 ^ ((w >> 8u32) & 0xFFu32).to_u64()).wrapping_mul(SPV_FNV1A_PRIME)
@@ -54,7 +55,7 @@ priv fn spv_hash_word(h: u64, w: u32) -> u64 {
 // Returns 5 (the next word cursor) on success, or -1 without writing anything
 // when out_words has fewer than 5 words.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_spv_write_header(
@@ -66,10 +67,11 @@ pub fn native_rsx_spv_write_header(
     if out_words.len() < 5u64 {
         return -1i32
     }
-    out_words[0] = SPV_MAGIC
-    out_words[1] = version
-    out_words[2] = generator
-    out_words[3] = bound
+    std.simd.u32x4.store_slice(
+        std.simd.u32x4.from_array([SPV_MAGIC, version, generator, bound]),
+        mut out_words,
+        0u64,
+    )
     out_words[4] = 0u32
     5i32
 }
@@ -87,7 +89,7 @@ pub fn native_rsx_spv_write_header(
 // Returns the new word cursor (cursor + 1 + operands.len()) as i32, or -1 on
 // invalid/OOB arguments with out_words untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_spv_emit_op(
@@ -144,7 +146,7 @@ pub fn native_rsx_spv_emit_op(
 // Returns the new word cursor, or -1 on invalid/OOB arguments with out_words
 // untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_spv_emit_string_op(
@@ -207,10 +209,14 @@ pub fn native_rsx_spv_emit_string_op(
         let byte_base: u64 = wi * 4u64
         let rem: u64 = text.len() - byte_base
         let packed: u32 = 0u32
-        let bi: u64 = 0u64
-        while bi < rem {
-            packed |= text[byte_base + bi].to_u32() << (bi.to_u32() * 8u32)
-            bi += 1u64
+        if rem >= 1u64 {
+            packed |= text[byte_base].to_u32()
+        }
+        if rem >= 2u64 {
+            packed |= text[byte_base + 1u64].to_u32() << 8u32
+        }
+        if rem >= 3u64 {
+            packed |= text[byte_base + 2u64].to_u32() << 16u32
         }
         out_words[str_base + wi] = packed
     }
@@ -238,7 +244,7 @@ pub fn native_rsx_spv_emit_string_op(
 // Returns the instruction count (>= 0) on success, or -1 on invalid/malformed
 // input with out_hash64 untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_spv_validate_and_hash(
@@ -281,6 +287,17 @@ pub fn native_rsx_spv_validate_and_hash(
             return -1i32
         }
         let j: u64 = pos
+        while j + 8u64 <= next {
+            h = spv_hash_word(h, ws[j])
+            h = spv_hash_word(h, ws[j + 1u64])
+            h = spv_hash_word(h, ws[j + 2u64])
+            h = spv_hash_word(h, ws[j + 3u64])
+            h = spv_hash_word(h, ws[j + 4u64])
+            h = spv_hash_word(h, ws[j + 5u64])
+            h = spv_hash_word(h, ws[j + 6u64])
+            h = spv_hash_word(h, ws[j + 7u64])
+            j += 8u64
+        }
         while j + 4u64 <= next {
             h = spv_hash_word(h, ws[j])
             h = spv_hash_word(h, ws[j + 1u64])

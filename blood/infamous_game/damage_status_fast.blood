@@ -44,6 +44,72 @@ priv fn dmg_k_finite8(v: simd<f32, 8>) -> bool {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn dmg_k_store4_aos3(
+    x: simd<f32, 4>,
+    y: simd<f32, 4>,
+    z: simd<f32, 4>,
+    mut out: [f32],
+    base: u64,
+) {
+    let ax = std.simd.f32x4.to_array(x)
+    let ay = std.simd.f32x4.to_array(y)
+    let az = std.simd.f32x4.to_array(z)
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ax[0], ay[0], az[0], ax[1]]),
+        mut out,
+        base,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([ay[1], az[1], ax[2], ay[2]]),
+        mut out,
+        base + 4u64,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([az[2], ax[3], ay[3], az[3]]),
+        mut out,
+        base + 8u64,
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dmg_k_store8_aos3(
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>,
+    mut out: [f32],
+    base: u64,
+) {
+    let ax = std.simd.f32x8.to_array(x)
+    let ay = std.simd.f32x8.to_array(y)
+    let az = std.simd.f32x8.to_array(z)
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ax[0], ay[0], az[0], ax[1], ay[1], az[1], ax[2], ay[2],
+        ]),
+        mut out,
+        base,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            az[2], ax[3], ay[3], az[3], ax[4], ay[4], az[4], ax[5],
+        ]),
+        mut out,
+        base + 8u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ay[5], az[5], ax[6], ay[6], az[6], ax[7], ay[7], az[7],
+        ]),
+        mut out,
+        base + 16u64,
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dmg_k_calc_one(
     base_raw: f32,
     armor_raw: f32,
@@ -324,18 +390,7 @@ pub fn native_game_status_timers_step(
         active += std.u32.popcount(
             std.simd.boolx8.bitmask(valid & (new_rem > zero8)),
         )
-        let rem_a = std.simd.f32x8.to_array(new_rem)
-        let acc_a = std.simd.f32x8.to_array(out_acc)
-        let pp_bits = std.simd.boolx8.bitmask(period_pos)
-        let k: u64 = 0u64
-        while k < 8u64 {
-            let q = p + k * 3u64
-            state_3f[q] = rem_a[k]
-            if (pp_bits & (1u32 << k.to_u32())) != 0u32 {
-                state_3f[q + 1u64] = acc_a[k]
-            }
-            k += 1u64
-        }
+        dmg_k_store8_aos3(new_rem, out_acc, period_v, mut state_3f, p)
         i += 8u64
     }
 
@@ -385,18 +440,7 @@ pub fn native_game_status_timers_step(
         active += std.u32.popcount(
             std.simd.boolx4.bitmask(valid & (new_rem > zero_v)),
         )
-        let rem_a = std.simd.f32x4.to_array(new_rem)
-        let acc_a = std.simd.f32x4.to_array(out_acc)
-        let pp_bits = std.simd.boolx4.bitmask(period_pos)
-        let k: u64 = 0u64
-        while k < 4u64 {
-            let q = p + k * 3u64
-            state_3f[q] = rem_a[k]
-            if (pp_bits & (1u32 << k.to_u32())) != 0u32 {
-                state_3f[q + 1u64] = acc_a[k]
-            }
-            k += 1u64
-        }
+        dmg_k_store4_aos3(new_rem, out_acc, period_v, mut state_3f, p)
         i += 4u64
     }
 
@@ -502,11 +546,14 @@ pub fn native_game_energy_regen_batch(
                 std.simd.f32x8.min(max_v, sum),
             )
             let out = std.simd.f32x8.to_array(new_cur)
-            let k: u64 = 0u64
-            while k < 8u64 {
-                state_4f[p + k * 4u64] = out[k]
-                k += 1u64
-            }
+            state_4f[p] = out[0]
+            state_4f[p + 4u64] = out[1]
+            state_4f[p + 8u64] = out[2]
+            state_4f[p + 12u64] = out[3]
+            state_4f[p + 16u64] = out[4]
+            state_4f[p + 20u64] = out[5]
+            state_4f[p + 24u64] = out[6]
+            state_4f[p + 28u64] = out[7]
         } else {
             dmg_k_energy_step(mut state_4f, p, dt)
             dmg_k_energy_step(mut state_4f, p + 4u64, dt)

@@ -627,6 +627,65 @@ priv fn gm_simd_skin_xform(
     )
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gm_simd_dup2_f32(a: f32, b: f32) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        a, a, a, a, b, b, b, b,
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gm_simd_join_f32x4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
+    let aa = std.simd.f32x4.to_array(a)
+    let bb = std.simd.f32x4.to_array(b)
+    std.simd.f32x8.from_array([
+        aa[0], aa[1], aa[2], aa[3],
+        bb[0], bb[1], bb[2], bb[3],
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gm_simd_skin_xform2(
+    px: simd<f32, 8>,
+    py: simd<f32, 8>,
+    pz: simd<f32, 8>,
+    bone_mats: [f32],
+    mbase_a: u64,
+    mbase_b: u64,
+) -> simd<f32, 8> {
+    let r0 = gm_simd_join_f32x4(
+        std.simd.f32x4.load_slice(bone_mats, mbase_a),
+        std.simd.f32x4.load_slice(bone_mats, mbase_b),
+    )
+    let r1 = gm_simd_join_f32x4(
+        std.simd.f32x4.load_slice(bone_mats, mbase_a + 4u64),
+        std.simd.f32x4.load_slice(bone_mats, mbase_b + 4u64),
+    )
+    let r2 = gm_simd_join_f32x4(
+        std.simd.f32x4.load_slice(bone_mats, mbase_a + 8u64),
+        std.simd.f32x4.load_slice(bone_mats, mbase_b + 8u64),
+    )
+    let r3 = gm_simd_join_f32x4(
+        std.simd.f32x4.load_slice(bone_mats, mbase_a + 12u64),
+        std.simd.f32x4.load_slice(bone_mats, mbase_b + 12u64),
+    )
+    std.simd.f32x8.fma(
+        pz,
+        r2,
+        std.simd.f32x8.fma(
+            py,
+            r1,
+            std.simd.f32x8.fma(px, r0, r3),
+        ),
+    )
+}
+
 // ----------------------------------------------------------------------------
 // 3. 4-bone linear-blend vertex skinning
 //
@@ -700,8 +759,67 @@ pub fn native_game_skin_4bone_batch(
         }
     }
 
-    let zero = std.simd.f32x4.splat(0.0f32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
     let v: u64 = 0u64
+    while v + 2u64 <= nv {
+        let po_a = v * 3u64
+        let po_b = po_a + 3u64
+        let wo_a = v * 4u64
+        let wo_b = wo_a + 4u64
+        let px = gm_simd_dup2_f32(pos_xyz[po_a], pos_xyz[po_b])
+        let py = gm_simd_dup2_f32(pos_xyz[po_a + 1u64], pos_xyz[po_b + 1u64])
+        let pz = gm_simd_dup2_f32(pos_xyz[po_a + 2u64], pos_xyz[po_b + 2u64])
+
+        let ma0 = bone_idx4[wo_a].to_u64() * 16u64
+        let mb0 = bone_idx4[wo_b].to_u64() * 16u64
+        let x0 = gm_simd_skin_xform2(px, py, pz, bone_mats, ma0, mb0)
+        let acc = std.simd.f32x8.fma(
+            x0,
+            gm_simd_dup2_f32(bone_w4[wo_a], bone_w4[wo_b]),
+            zero8,
+        )
+
+        let ma1 = bone_idx4[wo_a + 1u64].to_u64() * 16u64
+        let mb1 = bone_idx4[wo_b + 1u64].to_u64() * 16u64
+        let x1 = gm_simd_skin_xform2(px, py, pz, bone_mats, ma1, mb1)
+        acc = std.simd.f32x8.fma(
+            x1,
+            gm_simd_dup2_f32(bone_w4[wo_a + 1u64], bone_w4[wo_b + 1u64]),
+            acc,
+        )
+
+        let ma2 = bone_idx4[wo_a + 2u64].to_u64() * 16u64
+        let mb2 = bone_idx4[wo_b + 2u64].to_u64() * 16u64
+        let x2 = gm_simd_skin_xform2(px, py, pz, bone_mats, ma2, mb2)
+        acc = std.simd.f32x8.fma(
+            x2,
+            gm_simd_dup2_f32(bone_w4[wo_a + 2u64], bone_w4[wo_b + 2u64]),
+            acc,
+        )
+
+        let ma3 = bone_idx4[wo_a + 3u64].to_u64() * 16u64
+        let mb3 = bone_idx4[wo_b + 3u64].to_u64() * 16u64
+        let x3 = gm_simd_skin_xform2(px, py, pz, bone_mats, ma3, mb3)
+        acc = std.simd.f32x8.fma(
+            x3,
+            gm_simd_dup2_f32(bone_w4[wo_a + 3u64], bone_w4[wo_b + 3u64]),
+            acc,
+        )
+
+        let out_a = std.simd.f32x8.to_array(acc)
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([
+                out_a[0], out_a[1], out_a[2], out_a[4],
+            ]),
+            mut out_xyz,
+            po_a,
+        )
+        out_xyz[po_b + 1u64] = out_a[5]
+        out_xyz[po_b + 2u64] = out_a[6]
+        v += 2u64
+    }
+
+    let zero = std.simd.f32x4.splat(0.0f32)
     while v < nv {
         let po = v * 3u64
         let wo = v * 4u64

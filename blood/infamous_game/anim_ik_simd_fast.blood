@@ -40,7 +40,7 @@ priv fn anik_fk_mul_col2(
     w3: simd<f32, 4>,
     local_mats16: [f32],
     col_base: u64,
-) -> (simd<f32, 4>, simd<f32, 4>) {
+) -> simd<f32, 8> {
     let colpair = std.simd.f32x8.load_slice(local_mats16, col_base)
     let col = std.simd.f32x8.to_array(colpair)
     let a0 = std.simd.f32x4.to_array(w0)
@@ -71,7 +71,7 @@ priv fn anik_fk_mul_col2(
     let l3 = std.simd.f32x8.from_array([
         col[3], col[3], col[3], col[3], col[7], col[7], col[7], col[7],
     ])
-    let res = std.simd.f32x8.fma(
+    std.simd.f32x8.fma(
         l0,
         w0x,
         std.simd.f32x8.fma(
@@ -79,11 +79,6 @@ priv fn anik_fk_mul_col2(
             w1x,
             std.simd.f32x8.fma(l2, w2x, std.simd.f32x8.mul(l3, w3x)),
         ),
-    )
-    let r = std.simd.f32x8.to_array(res)
-    (
-        std.simd.f32x4.from_array([r[0], r[1], r[2], r[3]]),
-        std.simd.f32x4.from_array([r[4], r[5], r[6], r[7]]),
     )
 }
 
@@ -283,14 +278,10 @@ pub fn native_game_skeleton_fk_world_mats(
         let base = i * 16u64
         let p = parent_idx[i]
         if p == -1i32 {
-            let c0 = std.simd.f32x4.load_slice(local_mats16, base)
-            let c1 = std.simd.f32x4.load_slice(local_mats16, base + 4u64)
-            let c2 = std.simd.f32x4.load_slice(local_mats16, base + 8u64)
-            let c3 = std.simd.f32x4.load_slice(local_mats16, base + 12u64)
-            std.simd.f32x4.store_slice(c0, mut world_mats16, base)
-            std.simd.f32x4.store_slice(c1, mut world_mats16, base + 4u64)
-            std.simd.f32x4.store_slice(c2, mut world_mats16, base + 8u64)
-            std.simd.f32x4.store_slice(c3, mut world_mats16, base + 12u64)
+            let c01 = std.simd.f32x8.load_slice(local_mats16, base)
+            let c23 = std.simd.f32x8.load_slice(local_mats16, base + 8u64)
+            std.simd.f32x8.store_slice(c01, mut world_mats16, base)
+            std.simd.f32x8.store_slice(c23, mut world_mats16, base + 8u64)
         } else {
             let pbase = p.to_u64() * 16u64
             let w0 = std.simd.f32x4.load_slice(world_mats16, pbase)
@@ -298,13 +289,11 @@ pub fn native_game_skeleton_fk_world_mats(
             let w2 = std.simd.f32x4.load_slice(world_mats16, pbase + 8u64)
             let w3 = std.simd.f32x4.load_slice(world_mats16, pbase + 12u64)
 
-            let (r0, r1) = anik_fk_mul_col2(w0, w1, w2, w3, local_mats16, base)
-            let (r2, r3) = anik_fk_mul_col2(w0, w1, w2, w3, local_mats16, base + 8u64)
+            let r01 = anik_fk_mul_col2(w0, w1, w2, w3, local_mats16, base)
+            let r23 = anik_fk_mul_col2(w0, w1, w2, w3, local_mats16, base + 8u64)
 
-            std.simd.f32x4.store_slice(r0, mut world_mats16, base)
-            std.simd.f32x4.store_slice(r1, mut world_mats16, base + 4u64)
-            std.simd.f32x4.store_slice(r2, mut world_mats16, base + 8u64)
-            std.simd.f32x4.store_slice(r3, mut world_mats16, base + 12u64)
+            std.simd.f32x8.store_slice(r01, mut world_mats16, base)
+            std.simd.f32x8.store_slice(r23, mut world_mats16, base + 8u64)
         }
         i += 1u64
     }

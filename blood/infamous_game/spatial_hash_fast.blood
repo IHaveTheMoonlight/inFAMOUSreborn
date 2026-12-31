@@ -77,6 +77,7 @@ priv fn sp_hash_cell_of_scaled(s: f32) -> i32 {
 // Fallback duplicate-bucket check used only when a query's cell neighborhood
 // exceeds the fixed on-stack visited cache. Scans cells earlier in the
 // deterministic x/y/z iteration order and compares their hash bucket.
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn sp_hash_bucket_seen_prior(

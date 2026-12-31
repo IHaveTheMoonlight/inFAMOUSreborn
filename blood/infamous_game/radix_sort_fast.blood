@@ -39,6 +39,7 @@ pub fn native_game_f32_to_sortable_u32(v: f32) -> u32 {
 // multi-pass histogram buffer. The histogram's `hist_base` 256-bin window is
 // converted from counts to write offsets, then pairs are scattered stably.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn rdx_sort_scatter_u32(
@@ -218,6 +219,7 @@ pub fn native_game_radix_sort_u32_pairs(
 // Stable 8-bit LSD scatter pass for 64-bit keys from a prebuilt histogram in
 // a flat multi-pass histogram buffer.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn rdx_sort_scatter_u64(

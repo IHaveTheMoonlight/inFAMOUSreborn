@@ -400,12 +400,16 @@ pub fn CarV233State.find_inst(mut s: CarV233State, inst: u32, add: bool) -> Opti
 @inline(always)
 @budget(max_heap_allocs: 0)
 priv fn view_index(mut s: CarV233State, view_ea: u32) -> u64 {
-    for i in 0u64..CAR_MAX_VIEWS {
-        if s.views[i] == view_ea { return i }
-        if s.views[i] == 0u32 {
-            s.views[i] = view_ea
-            return i
+    let vv = std.simd.u32x8.splat(view_ea)
+    let zv = std.simd.u32x8.splat(0u32)
+    let views = std.simd.u32x8.load_slice(s.views, 0u64)
+    let mask = std.simd.boolx8.bitmask((views == vv) | (views == zv))
+    if mask != 0u32 {
+        let idx = std.u32.trailing_zeros(mask).to_u64()
+        if s.views[idx] == 0u32 {
+            s.views[idx] = view_ea
         }
+        return idx
     }
     7u64
 }
@@ -714,8 +718,22 @@ pub fn CarV233State.on_visibility(
 @budget(max_heap_allocs: 0)
 pub fn CarV233State.active_slot_count(s: CarV233State) -> u32 {
     let n = 0u32
-    for i in 0u64..CAR_MAX_SLOTS {
+    let zero_v = std.simd.u32x8.splat(0u32)
+    let zero_v4 = std.simd.u32x4.splat(0u32)
+    let i: u64 = 0u64
+    while i + 8u64 <= CAR_MAX_SLOTS {
+        let v = std.simd.u32x8.load_slice(s.slot_obj, i)
+        n += std.u32.popcount(std.simd.boolx8.bitmask(v != zero_v))
+        i += 8u64
+    }
+    while i + 4u64 <= CAR_MAX_SLOTS {
+        let v = std.simd.u32x4.load_slice(s.slot_obj, i)
+        n += std.u32.popcount(std.simd.boolx4.bitmask(v != zero_v4))
+        i += 4u64
+    }
+    while i < CAR_MAX_SLOTS {
         if s.slot_obj[i] != 0u32 { n = n + 1u32 }
+        i += 1u64
     }
     n
 }

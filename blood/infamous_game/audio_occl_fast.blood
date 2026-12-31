@@ -183,7 +183,76 @@ pub fn native_game_reverb_zone_weights(
     if !aco_all_finite(zones7, n * 7u64) {
         return -1i32
     }
+    let zero_val = std.simd.f32x8.splat(0.0f32)
+    let zero_val4 = std.simd.f32x4.splat(0.0f32)
     let vi: u64 = 0u64
+    while vi + 8u64 <= n {
+        let b = vi * 7u64
+        let minx = std.simd.f32x8.from_array([
+            zones7[b], zones7[b + 7u64], zones7[b + 14u64], zones7[b + 21u64],
+            zones7[b + 28u64], zones7[b + 35u64], zones7[b + 42u64], zones7[b + 49u64],
+        ])
+        let miny = std.simd.f32x8.from_array([
+            zones7[b + 1u64], zones7[b + 8u64], zones7[b + 15u64], zones7[b + 22u64],
+            zones7[b + 29u64], zones7[b + 36u64], zones7[b + 43u64], zones7[b + 50u64],
+        ])
+        let minz = std.simd.f32x8.from_array([
+            zones7[b + 2u64], zones7[b + 9u64], zones7[b + 16u64], zones7[b + 23u64],
+            zones7[b + 30u64], zones7[b + 37u64], zones7[b + 44u64], zones7[b + 51u64],
+        ])
+        let maxx = std.simd.f32x8.from_array([
+            zones7[b + 3u64], zones7[b + 10u64], zones7[b + 17u64], zones7[b + 24u64],
+            zones7[b + 31u64], zones7[b + 38u64], zones7[b + 45u64], zones7[b + 52u64],
+        ])
+        let maxy = std.simd.f32x8.from_array([
+            zones7[b + 4u64], zones7[b + 11u64], zones7[b + 18u64], zones7[b + 25u64],
+            zones7[b + 32u64], zones7[b + 39u64], zones7[b + 46u64], zones7[b + 53u64],
+        ])
+        let maxz = std.simd.f32x8.from_array([
+            zones7[b + 5u64], zones7[b + 12u64], zones7[b + 19u64], zones7[b + 26u64],
+            zones7[b + 33u64], zones7[b + 40u64], zones7[b + 47u64], zones7[b + 54u64],
+        ])
+        let fade = std.simd.f32x8.from_array([
+            zones7[b + 6u64], zones7[b + 13u64], zones7[b + 20u64], zones7[b + 27u64],
+            zones7[b + 34u64], zones7[b + 41u64], zones7[b + 48u64], zones7[b + 55u64],
+        ])
+        let bad = (fade < zero_val) | (minx > maxx)
+            | (miny > maxy) | (minz > maxz)
+        if std.simd.boolx8.bitmask(bad) != 0u32 {
+            return -1i32
+        }
+        vi += 8u64
+    }
+    while vi + 4u64 <= n {
+        let b = vi * 7u64
+        let minx = std.simd.f32x4.from_array([
+            zones7[b], zones7[b + 7u64], zones7[b + 14u64], zones7[b + 21u64],
+        ])
+        let miny = std.simd.f32x4.from_array([
+            zones7[b + 1u64], zones7[b + 8u64], zones7[b + 15u64], zones7[b + 22u64],
+        ])
+        let minz = std.simd.f32x4.from_array([
+            zones7[b + 2u64], zones7[b + 9u64], zones7[b + 16u64], zones7[b + 23u64],
+        ])
+        let maxx = std.simd.f32x4.from_array([
+            zones7[b + 3u64], zones7[b + 10u64], zones7[b + 17u64], zones7[b + 24u64],
+        ])
+        let maxy = std.simd.f32x4.from_array([
+            zones7[b + 4u64], zones7[b + 11u64], zones7[b + 18u64], zones7[b + 25u64],
+        ])
+        let maxz = std.simd.f32x4.from_array([
+            zones7[b + 5u64], zones7[b + 12u64], zones7[b + 19u64], zones7[b + 26u64],
+        ])
+        let fade = std.simd.f32x4.from_array([
+            zones7[b + 6u64], zones7[b + 13u64], zones7[b + 20u64], zones7[b + 27u64],
+        ])
+        let bad = (fade < zero_val4) | (minx > maxx)
+            | (miny > maxy) | (minz > maxz)
+        if std.simd.boolx4.bitmask(bad) != 0u32 {
+            return -1i32
+        }
+        vi += 4u64
+    }
     while vi < n {
         let base = vi * 7u64
         let fade = zones7[base + 6u64]
@@ -286,11 +355,14 @@ pub fn native_game_reverb_zone_weights(
         )
         std.simd.f32x8.store_slice(w, mut out_weights, wi)
         let wa = std.simd.f32x8.to_array(w)
-        let k: u64 = 0u64
-        while k < 8u64 {
-            total = total + wa[k]
-            k += 1u64
-        }
+        total = total + wa[0]
+        total = total + wa[1]
+        total = total + wa[2]
+        total = total + wa[3]
+        total = total + wa[4]
+        total = total + wa[5]
+        total = total + wa[6]
+        total = total + wa[7]
         wi += 8u64
     }
 

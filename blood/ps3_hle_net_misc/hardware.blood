@@ -211,10 +211,8 @@ priv fn cam_fill_bayer_frame(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm) {
     let t = rt.cam_frame
     let bx = (t * 5u32) % (CAM_WIDTH - 96u32)
     let by = (t * 3u32) % (CAM_HEIGHT - 96u32)
-    let row = Vec.with_capacity<u8>(CAM_WIDTH.to_u64())
-    for _i in 0u64..CAM_WIDTH.to_u64() {
-        row.push(0u8)
-    }
+    // Fixed stack row buffer: no per-frame heap allocation.
+    let row: [u8; 640] = [0u8; 640]
     for y in 0u32..CAM_HEIGHT {
         let even_y = (y & 1u32) == 0u32
         let g = (y * 255u32) / CAM_HEIGHT
@@ -231,7 +229,7 @@ priv fn cam_fill_bayer_frame(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm) {
             }
             row[x.to_u64()] = v.to_u8()
         }
-        vm.write_bytes(rt.cam_buffer_ea + y * CAM_WIDTH, row.view_of())
+        vm.write_bytes(rt.cam_buffer_ea + y * CAM_WIDTH, row[0u64..640u64])
     }
 }
 

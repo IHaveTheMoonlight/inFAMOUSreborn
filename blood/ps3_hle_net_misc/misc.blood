@@ -551,6 +551,8 @@ pub fn MiscRuntime.sheap_used_blocks(rt: MiscRuntime, handle: u32) -> u64 {
 // cellKey2char — PS3 HID Keycode to UTF-16/ASCII (with shift, caps, layouts)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn k2c_symbol_us(rawcode: u16, shift: bool) -> u16 {
     match rawcode {
         0x2Du16 => if shift { 95u16 } else { 45u16 },  // _ / -
@@ -569,6 +571,9 @@ priv fn k2c_symbol_us(rawcode: u16, shift: bool) -> u16 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn k2c_number_us(rawcode: u16, shift: bool) -> u16 {
     if !shift {
         return if rawcode == 0x27u16 { 48u16 } else { 49u16 + (rawcode - 0x1Eu16) }
@@ -588,6 +593,8 @@ priv fn k2c_number_us(rawcode: u16, shift: bool) -> u16 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn k2c_remap_letter(arrangement: u32, rawcode: u16) -> u16 {
     // German QWERTZ swaps Y (0x1C) and Z (0x1D)
     if arrangement == CELL_KB_MAPPING_GERMAN_GERMANY {

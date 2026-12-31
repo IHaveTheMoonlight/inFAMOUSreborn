@@ -2,10 +2,14 @@ namespace ps3_hle_net_misc
 
 // Shared pure-Blood byte, string, UTF-16, IPv4, PRNG, and guest-memory helpers.
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn u32_to_i32_bits(v: u32) -> i32 {
     v.to_i32()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn i32_to_u32_bits(v: i32) -> u32 {
     v.to_u32()
 }
@@ -46,16 +50,20 @@ pub fn ascii_lower_byte(c: u8) -> u8 {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ascii_is_alpha(c: u8) -> bool {
     (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ascii_is_digit(c: u8) -> bool {
     c >= 48u8 && c <= 57u8
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ascii_is_alnum(c: u8) -> bool {
     ascii_is_alpha(c) || ascii_is_digit(c)
 }
@@ -88,11 +96,26 @@ pub fn str_to_ascii_lower(s: str) -> str {
 pub fn str_eq_ascii_ci(a: str, b: str) -> bool {
     let ra: [u8] = a
     let rb: [u8] = b
-    if ra.len() != rb.len() { return false }
-    for i in 0u64..ra.len() {
+    let n = ra.len()
+    if n != rb.len() { return false }
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let av = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(ra, i))
+        let bv = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(rb, i))
+        if std.simd.boolx32.bitmask(av == bv) != 0xFFFFFFFFu32 { return false }
+        i += 32u64
+    }
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(ra, i))
+        let bv = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(rb, i))
+        if std.simd.boolx16.bitmask(av == bv) != 0xFFFFu32 { return false }
+        i += 16u64
+    }
+    while i < n {
         if ascii_lower_byte(ra[i]) != ascii_lower_byte(rb[i]) {
             return false
         }
+        i += 1u64
     }
     true
 }
@@ -141,21 +164,24 @@ pub fn trim_ascii_whitespace(s: str) -> str {
     bytes_range_to_str(raw, start, end)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn hex_digit_val(c: u8) -> i32 {
     if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
-    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_i32() }
-    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_i32() }
+    let lc = c | 0x20u8
+    if lc >= 97u8 && lc <= 102u8 { return (lc - 97u8 + 10u8).to_i32() }
     -1i32
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn hex_upper_char(nibble: u8) -> u8 {
     let n = nibble & 0xFu8
     if n < 10u8 { 48u8 + n } else { 55u8 + n }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_rfc3986_unreserved(c: u8) -> bool {
     if ascii_is_alnum(c) { return true }
     c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8 // - _ . ~
@@ -298,14 +324,16 @@ pub fn write_utf16_be_nul(mut vm: ps3_vm.GuestVm, addr: u32, chars: [u16]) {
     vm.write_u16(addr + (chars.len() * 2u64).to_u32(), 0u16)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn splitmix64_next(state: u64) -> u64 {
     let s = state + 0x9E3779B97F4A7C15u64
     s
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn splitmix64_mix(state: u64) -> u64 {
     let z = state
@@ -314,12 +342,14 @@ pub fn splitmix64_mix(state: u64) -> u64 {
     z ^ (z >> 31u64)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn align_up_u32(val: u32, align: u32) -> u32 {
     ps3_vm.align_up(val, align)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_pow2_u32(val: u32) -> bool {
     val != 0u32 && (val & (val - 1u32)) == 0u32
 }

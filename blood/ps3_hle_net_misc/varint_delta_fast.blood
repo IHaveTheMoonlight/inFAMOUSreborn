@@ -44,6 +44,10 @@ pub fn native_misc_uleb128_encode(val: u64, mut dst: [u8], pos: u32) -> i32 {
         return -1i32
     }
 
+    if n == 1u64 {
+        dst[pos64] = val.to_u8()
+        return end.to_i32()
+    }
     let v: u64 = val
     let i: u64 = 0u64
     while i + 1u64 < n {
@@ -125,6 +129,19 @@ pub fn native_misc_sleb128_encode(val: i64, mut dst: [u8], pos: u32) -> i32 {
     let pos64 = pos.to_u64()
     if pos64 > dst.len() {
         return -1i32
+    }
+
+    // Single-byte fast path for the common small signed range.
+    if val >= -64i64 && val <= 63i64 {
+        if pos64 >= dst.len() {
+            return -3i32
+        }
+        let end = pos64 + 1u64
+        if end > 0x7FFFFFFFu64 {
+            return -1i32
+        }
+        dst[pos64] = (val.to_u64() & 0x7Fu64).to_u8()
+        return end.to_i32()
     }
 
     // Encode into a fixed stack buffer first so dst stays untouched on -3.

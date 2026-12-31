@@ -17,6 +17,7 @@ namespace ps3_hle_net_misc
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn lz4f_copy_span(
     mut dst: [u8],
@@ -26,6 +27,13 @@ priv fn lz4f_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 64u64 <= count {
+        let c0 = std.simd.u8x32.load_slice(src, src_pos + k)
+        let c1 = std.simd.u8x32.load_slice(src, src_pos + k + 32u64)
+        std.simd.u8x32.store_slice(c0, mut dst, dst_pos + k)
+        std.simd.u8x32.store_slice(c1, mut dst, dst_pos + k + 32u64)
+        k += 64u64
+    }
     while k + 32u64 <= count {
         let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
         std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
@@ -43,11 +51,17 @@ priv fn lz4f_copy_span(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn lz4f_fill_span(mut dst: [u8], dst_pos: u64, b: u8, count: u64) {
     let fill32 = std.simd.u8x32.splat(b)
     let fill = std.simd.u8x16.splat(b)
     let k: u64 = 0u64
+    while k + 64u64 <= count {
+        std.simd.u8x32.store_slice(fill32, mut dst, dst_pos + k)
+        std.simd.u8x32.store_slice(fill32, mut dst, dst_pos + k + 32u64)
+        k += 64u64
+    }
     while k + 32u64 <= count {
         std.simd.u8x32.store_slice(fill32, mut dst, dst_pos + k)
         k += 32u64
@@ -63,6 +77,7 @@ priv fn lz4f_fill_span(mut dst: [u8], dst_pos: u64, b: u8, count: u64) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn lz4f_match_copy(mut dst: [u8], dst_pos: u64, offset: u64, count: u64) {
     if count == 0u64 {
@@ -76,6 +91,13 @@ priv fn lz4f_match_copy(mut dst: [u8], dst_pos: u64, offset: u64, count: u64) {
     if offset >= 16u64 {
         let k: u64 = 0u64
         if offset >= 32u64 {
+            while k + 64u64 <= count {
+                let c0 = std.simd.u8x32.load_slice(dst, src_pos + k)
+                std.simd.u8x32.store_slice(c0, mut dst, dst_pos + k)
+                let c1 = std.simd.u8x32.load_slice(dst, src_pos + k + 32u64)
+                std.simd.u8x32.store_slice(c1, mut dst, dst_pos + k + 32u64)
+                k += 64u64
+            }
             while k + 32u64 <= count {
                 let chunk = std.simd.u8x32.load_slice(dst, src_pos + k)
                 std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
@@ -291,6 +313,19 @@ pub fn native_misc_lz4_compress_block(
             let lit_len = ip - anchor
             let ml: u64 = 4u64
             let scan_done = false
+            // Widen match extension to 32-byte compares before the 8/1-byte
+            // tails, advancing by the first mismatching lane.
+            while !scan_done && ip + ml + 32u64 <= match_limit {
+                let va = std.simd.u8x32.load_slice(src, candidate + ml)
+                let vb = std.simd.u8x32.load_slice(src, ip + ml)
+                let mask = std.simd.boolx32.bitmask(va == vb)
+                if mask == 0xFFFFFFFFu32 {
+                    ml += 32u64
+                } else {
+                    ml += std.u32.trailing_zeros(mask ^ 0xFFFFFFFFu32).to_u64()
+                    scan_done = true
+                }
+            }
             while !scan_done && ip + ml + 8u64 <= match_limit {
                 let wa = std.bytes.load_u64_le(src, candidate + ml)
                 let wb = std.bytes.load_u64_le(src, ip + ml)

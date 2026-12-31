@@ -53,6 +53,7 @@ priv const md5_s: [u32; 64] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn md5_copy_span(
     mut dst: [u8],
@@ -62,6 +63,13 @@ priv fn md5_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 64u64 <= count {
+        let c0 = std.simd.u8x32.load_slice(src, src_pos + k)
+        let c1 = std.simd.u8x32.load_slice(src, src_pos + k + 32u64)
+        std.simd.u8x32.store_slice(c0, mut dst, dst_pos + k)
+        std.simd.u8x32.store_slice(c1, mut dst, dst_pos + k + 32u64)
+        k += 64u64
+    }
     while k + 32u64 <= count {
         let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
         std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
@@ -79,6 +87,7 @@ priv fn md5_copy_span(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn md5_zero_span(mut dst: [u8], start: u64, end: u64) {
     let z32 = std.simd.u8x32.splat(0u8)
@@ -99,6 +108,7 @@ priv fn md5_zero_span(mut dst: [u8], start: u64, end: u64) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn md5_round(
     a: u32,
@@ -320,6 +330,7 @@ priv fn md5_hash(data: [u8], len: u64, mut out16: [u8]) {
 
 // Portable 256-bit byte swap for eight u32 lanes (SHA-1 big-endian words).
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn sha1_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
     let r = std.simd.u32x8.rotate_left(v, 16u32)
@@ -327,6 +338,7 @@ priv fn sha1_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn sha1_copy_span(
     mut dst: [u8],
@@ -336,6 +348,13 @@ priv fn sha1_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 64u64 <= count {
+        let c0 = std.simd.u8x32.load_slice(src, src_pos + k)
+        let c1 = std.simd.u8x32.load_slice(src, src_pos + k + 32u64)
+        std.simd.u8x32.store_slice(c0, mut dst, dst_pos + k)
+        std.simd.u8x32.store_slice(c1, mut dst, dst_pos + k + 32u64)
+        k += 64u64
+    }
     while k + 32u64 <= count {
         let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
         std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
@@ -353,6 +372,7 @@ priv fn sha1_copy_span(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn sha1_zero_span(mut dst: [u8], start: u64, end: u64) {
     let z32 = std.simd.u8x32.splat(0u8)
@@ -373,6 +393,7 @@ priv fn sha1_zero_span(mut dst: [u8], start: u64, end: u64) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn sha1_round(
     a: u32,

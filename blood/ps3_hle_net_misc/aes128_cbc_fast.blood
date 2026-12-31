@@ -133,6 +133,7 @@ priv const AES_ROT3_IDX: [u8; 16] = [
 // is wrapping_add(x, x) and the conditional 0x1B reduction uses a lane mask.
 // ----------------------------------------------------------------------------
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_xtime_vec(v: simd<u8, 16>) -> simd<u8, 16> {
     let doubled = std.simd.u8x16.wrapping_add(v, v)
@@ -141,6 +142,7 @@ priv fn aes_xtime_vec(v: simd<u8, 16>) -> simd<u8, 16> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_sub_word(w: u32) -> u32 {
     (AES_SBOX[((w >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
@@ -150,67 +152,58 @@ priv fn aes_sub_word(w: u32) -> u32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_sub_bytes(mut s: [u8; 16]) {
-    s[0] = AES_SBOX[s[0].to_u64()]
-    s[1] = AES_SBOX[s[1].to_u64()]
-    s[2] = AES_SBOX[s[2].to_u64()]
-    s[3] = AES_SBOX[s[3].to_u64()]
-    s[4] = AES_SBOX[s[4].to_u64()]
-    s[5] = AES_SBOX[s[5].to_u64()]
-    s[6] = AES_SBOX[s[6].to_u64()]
-    s[7] = AES_SBOX[s[7].to_u64()]
-    s[8] = AES_SBOX[s[8].to_u64()]
-    s[9] = AES_SBOX[s[9].to_u64()]
-    s[10] = AES_SBOX[s[10].to_u64()]
-    s[11] = AES_SBOX[s[11].to_u64()]
-    s[12] = AES_SBOX[s[12].to_u64()]
-    s[13] = AES_SBOX[s[13].to_u64()]
-    s[14] = AES_SBOX[s[14].to_u64()]
-    s[15] = AES_SBOX[s[15].to_u64()]
+priv fn aes_sub_bytes_vec(sv: simd<u8, 16>) -> simd<u8, 16> {
+    let s = std.simd.u8x16.to_array(sv)
+    std.simd.u8x16.from_array([
+        AES_SBOX[s[0].to_u64()], AES_SBOX[s[1].to_u64()],
+        AES_SBOX[s[2].to_u64()], AES_SBOX[s[3].to_u64()],
+        AES_SBOX[s[4].to_u64()], AES_SBOX[s[5].to_u64()],
+        AES_SBOX[s[6].to_u64()], AES_SBOX[s[7].to_u64()],
+        AES_SBOX[s[8].to_u64()], AES_SBOX[s[9].to_u64()],
+        AES_SBOX[s[10].to_u64()], AES_SBOX[s[11].to_u64()],
+        AES_SBOX[s[12].to_u64()], AES_SBOX[s[13].to_u64()],
+        AES_SBOX[s[14].to_u64()], AES_SBOX[s[15].to_u64()],
+    ])
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_inv_sub_bytes(mut s: [u8; 16]) {
-    s[0] = AES_INV_SBOX[s[0].to_u64()]
-    s[1] = AES_INV_SBOX[s[1].to_u64()]
-    s[2] = AES_INV_SBOX[s[2].to_u64()]
-    s[3] = AES_INV_SBOX[s[3].to_u64()]
-    s[4] = AES_INV_SBOX[s[4].to_u64()]
-    s[5] = AES_INV_SBOX[s[5].to_u64()]
-    s[6] = AES_INV_SBOX[s[6].to_u64()]
-    s[7] = AES_INV_SBOX[s[7].to_u64()]
-    s[8] = AES_INV_SBOX[s[8].to_u64()]
-    s[9] = AES_INV_SBOX[s[9].to_u64()]
-    s[10] = AES_INV_SBOX[s[10].to_u64()]
-    s[11] = AES_INV_SBOX[s[11].to_u64()]
-    s[12] = AES_INV_SBOX[s[12].to_u64()]
-    s[13] = AES_INV_SBOX[s[13].to_u64()]
-    s[14] = AES_INV_SBOX[s[14].to_u64()]
-    s[15] = AES_INV_SBOX[s[15].to_u64()]
+priv fn aes_inv_sub_bytes_vec(sv: simd<u8, 16>) -> simd<u8, 16> {
+    let s = std.simd.u8x16.to_array(sv)
+    std.simd.u8x16.from_array([
+        AES_INV_SBOX[s[0].to_u64()], AES_INV_SBOX[s[1].to_u64()],
+        AES_INV_SBOX[s[2].to_u64()], AES_INV_SBOX[s[3].to_u64()],
+        AES_INV_SBOX[s[4].to_u64()], AES_INV_SBOX[s[5].to_u64()],
+        AES_INV_SBOX[s[6].to_u64()], AES_INV_SBOX[s[7].to_u64()],
+        AES_INV_SBOX[s[8].to_u64()], AES_INV_SBOX[s[9].to_u64()],
+        AES_INV_SBOX[s[10].to_u64()], AES_INV_SBOX[s[11].to_u64()],
+        AES_INV_SBOX[s[12].to_u64()], AES_INV_SBOX[s[13].to_u64()],
+        AES_INV_SBOX[s[14].to_u64()], AES_INV_SBOX[s[15].to_u64()],
+    ])
 }
 
 // State layout is column-major: s[r + 4*c] is row r, column c.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_shift_rows(mut s: [u8; 16]) {
-    let sv = std.simd.u8x16.load_slice(s, 0u64)
-    let idx = std.simd.u8x16.from_array(AES_SHIFT_ROWS_IDX)
-    std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(sv, idx), mut s, 0u64)
+priv fn aes_shift_rows_vec(sv: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.swizzle(sv, std.simd.u8x16.from_array(AES_SHIFT_ROWS_IDX))
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_inv_shift_rows(mut s: [u8; 16]) {
-    let sv = std.simd.u8x16.load_slice(s, 0u64)
-    let idx = std.simd.u8x16.from_array(AES_INV_SHIFT_ROWS_IDX)
-    std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(sv, idx), mut s, 0u64)
+priv fn aes_inv_shift_rows_vec(sv: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.swizzle(sv, std.simd.u8x16.from_array(AES_INV_SHIFT_ROWS_IDX))
 }
 
 // Pre-serializes the 44 big-endian round-key words into 176 key bytes once
 // per public call so each block round is a single u8x16 load/XOR.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn aes_expand_round_keys(rk44: [u32], mut rk_b: [u8; 176]) {
     let i: u64 = 0u64
@@ -221,30 +214,27 @@ priv fn aes_expand_round_keys(rk44: [u32], mut rk_b: [u8; 176]) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_add_round_key(mut s: [u8; 16], rk_b: [u8], round: u32) {
-    let off = (round * 16u32).to_u64()
-    let sv = std.simd.u8x16.load_slice(s, 0u64)
-    let kv = std.simd.u8x16.load_slice(rk_b, off)
-    std.simd.u8x16.store_slice(sv ^ kv, mut s, 0u64)
+priv fn aes_xor_round_key(sv: simd<u8, 16>, rk_b: [u8], off: u64) -> simd<u8, 16> {
+    sv ^ std.simd.u8x16.load(rk_b, off)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_mix_columns(mut s: [u8; 16]) {
-    let x0 = std.simd.u8x16.load_slice(s, 0u64)
+priv fn aes_mix_columns_vec(x0: simd<u8, 16>) -> simd<u8, 16> {
     let x1 = std.simd.u8x16.swizzle(x0, std.simd.u8x16.from_array(AES_ROT1_IDX))
     let x2 = std.simd.u8x16.swizzle(x0, std.simd.u8x16.from_array(AES_ROT2_IDX))
     let x3 = std.simd.u8x16.swizzle(x0, std.simd.u8x16.from_array(AES_ROT3_IDX))
     let t = x0 ^ x1 ^ x2 ^ x3
-    let out = x0 ^ t ^ aes_xtime_vec(x0 ^ x1)
-    std.simd.u8x16.store_slice(out, mut s, 0u64)
+    x0 ^ t ^ aes_xtime_vec(x0 ^ x1)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_inv_mix_columns(mut s: [u8; 16]) {
-    let x0 = std.simd.u8x16.load_slice(s, 0u64)
+priv fn aes_inv_mix_columns_vec(x0: simd<u8, 16>) -> simd<u8, 16> {
     let x1 = std.simd.u8x16.swizzle(x0, std.simd.u8x16.from_array(AES_ROT1_IDX))
     let x2 = std.simd.u8x16.swizzle(x0, std.simd.u8x16.from_array(AES_ROT2_IDX))
     let x3 = std.simd.u8x16.swizzle(x0, std.simd.u8x16.from_array(AES_ROT3_IDX))
@@ -264,81 +254,72 @@ priv fn aes_inv_mix_columns(mut s: [u8; 16]) {
 
     // 0e*x = x8 ^ x4 ^ x2, 0b*x = x8 ^ x2 ^ x,
     // 0d*x = x8 ^ x4 ^ x, 09*x = x8 ^ x.
-    let out = (x0_8 ^ x0_4 ^ x0_2)
+    (x0_8 ^ x0_4 ^ x0_2)
         ^ (x1_8 ^ x1_2 ^ x1)
         ^ (x2_8 ^ x2_4 ^ x2)
         ^ (x3_8 ^ x3)
-    std.simd.u8x16.store_slice(out, mut s, 0u64)
 }
 
-// Assumes rk_b has at least 176 bytes and in16/out16 have at least 16 bytes.
-// Copies input to a stack state first so out16 may alias in16.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_encrypt_block_unchecked(rk_b: [u8], in16: [u8], mut out16: [u8]) {
-    let s: [u8; 16] = [0u8; 16]
-    let iv = std.simd.u8x16.load_slice(in16, 0u64)
-    std.simd.u8x16.store_slice(iv, mut s, 0u64)
-
-    aes_add_round_key(mut s, rk_b, 0u32)
-    let round: u32 = 1u32
-    while round < 10u32 {
-        aes_sub_bytes(mut s)
-        aes_shift_rows(mut s)
-        aes_mix_columns(mut s)
-        aes_add_round_key(mut s, rk_b, round)
-        round += 1u32
-    }
-    aes_sub_bytes(mut s)
-    aes_shift_rows(mut s)
-    aes_add_round_key(mut s, rk_b, 10u32)
-
-    let ov = std.simd.u8x16.load_slice(s, 0u64)
-    std.simd.u8x16.store_slice(ov, mut out16, 0u64)
+priv fn aes_encrypt_round(sv: simd<u8, 16>, rk_b: [u8], off: u64) -> simd<u8, 16> {
+    let t = aes_sub_bytes_vec(sv)
+    let t = aes_shift_rows_vec(t)
+    let t = aes_mix_columns_vec(t)
+    aes_xor_round_key(t, rk_b, off)
 }
 
-// Assumes rk_b has at least 176 bytes and in16/out16 have at least 16 bytes.
-// Copies input to a stack state first so out16 may alias in16.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_decrypt_block_unchecked(rk_b: [u8], in16: [u8], mut out16: [u8]) {
-    let s: [u8; 16] = [0u8; 16]
-    let iv = std.simd.u8x16.load_slice(in16, 0u64)
-    std.simd.u8x16.store_slice(iv, mut s, 0u64)
-
-    aes_add_round_key(mut s, rk_b, 10u32)
-    let round: u32 = 9u32
-    while round > 0u32 {
-        aes_inv_shift_rows(mut s)
-        aes_inv_sub_bytes(mut s)
-        aes_add_round_key(mut s, rk_b, round)
-        aes_inv_mix_columns(mut s)
-        round -= 1u32
-    }
-    aes_inv_shift_rows(mut s)
-    aes_inv_sub_bytes(mut s)
-    aes_add_round_key(mut s, rk_b, 0u32)
-
-    let ov = std.simd.u8x16.load_slice(s, 0u64)
-    std.simd.u8x16.store_slice(ov, mut out16, 0u64)
+priv fn aes_decrypt_round(sv: simd<u8, 16>, rk_b: [u8], off: u64) -> simd<u8, 16> {
+    let t = aes_inv_shift_rows_vec(sv)
+    let t = aes_inv_sub_bytes_vec(t)
+    let t = aes_xor_round_key(t, rk_b, off)
+    aes_inv_mix_columns_vec(t)
 }
 
-// Decrypt one CBC block: plaintext = D(ct) XOR prev, then advance prev to ct.
+// Assumes rk_b has at least 176 bytes. Returns the 16-byte encrypted block.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn aes_cbc_decrypt_block_step(
-    rk_b: [u8],
-    ct: [u8; 16],
-    mut prev: [u8; 16],
-    mut out16: [u8; 16],
-) {
-    let pt: [u8; 16] = [0u8; 16]
-    aes_decrypt_block_unchecked(rk_b, ct, mut pt)
-    let pv = std.simd.u8x16.load_slice(pt, 0u64)
-    let prevv = std.simd.u8x16.load_slice(prev, 0u64)
-    std.simd.u8x16.store_slice(pv ^ prevv, mut out16, 0u64)
-    let ctv = std.simd.u8x16.load_slice(ct, 0u64)
-    std.simd.u8x16.store_slice(ctv, mut prev, 0u64)
+priv fn aes_encrypt_block_simd(rk_b: [u8], input: simd<u8, 16>) -> simd<u8, 16> {
+    let s = aes_xor_round_key(input, rk_b, 0u64)
+    // Fully unrolled 9 full rounds + final round with constant key offsets.
+    s = aes_encrypt_round(s, rk_b, 16u64)
+    s = aes_encrypt_round(s, rk_b, 32u64)
+    s = aes_encrypt_round(s, rk_b, 48u64)
+    s = aes_encrypt_round(s, rk_b, 64u64)
+    s = aes_encrypt_round(s, rk_b, 80u64)
+    s = aes_encrypt_round(s, rk_b, 96u64)
+    s = aes_encrypt_round(s, rk_b, 112u64)
+    s = aes_encrypt_round(s, rk_b, 128u64)
+    s = aes_encrypt_round(s, rk_b, 144u64)
+    let t = aes_sub_bytes_vec(s)
+    let t = aes_shift_rows_vec(t)
+    aes_xor_round_key(t, rk_b, 160u64)
+}
+
+// Assumes rk_b has at least 176 bytes. Returns the 16-byte decrypted block.
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_decrypt_block_simd(rk_b: [u8], input: simd<u8, 16>) -> simd<u8, 16> {
+    let s = aes_xor_round_key(input, rk_b, 160u64)
+    // Fully unrolled 9 inverse full rounds (keys 9..1) + final round.
+    s = aes_decrypt_round(s, rk_b, 144u64)
+    s = aes_decrypt_round(s, rk_b, 128u64)
+    s = aes_decrypt_round(s, rk_b, 112u64)
+    s = aes_decrypt_round(s, rk_b, 96u64)
+    s = aes_decrypt_round(s, rk_b, 80u64)
+    s = aes_decrypt_round(s, rk_b, 64u64)
+    s = aes_decrypt_round(s, rk_b, 48u64)
+    s = aes_decrypt_round(s, rk_b, 32u64)
+    s = aes_decrypt_round(s, rk_b, 16u64)
+    let t = aes_inv_shift_rows_vec(s)
+    let t = aes_inv_sub_bytes_vec(t)
+    aes_xor_round_key(t, rk_b, 0u64)
 }
 
 // ----------------------------------------------------------------------------
@@ -396,7 +377,8 @@ pub fn native_misc_aes128_encrypt_block(
     }
     let rk_b: [u8; 176] = [0u8; 176]
     aes_expand_round_keys(rk44, mut rk_b)
-    aes_encrypt_block_unchecked(rk_b, in16, mut out16)
+    let input = std.simd.u8x16.load(in16, 0u64)
+    std.simd.u8x16.store(aes_encrypt_block_simd(rk_b, input), mut out16, 0u64)
     1i32
 }
 
@@ -421,7 +403,8 @@ pub fn native_misc_aes128_decrypt_block(
     }
     let rk_b: [u8; 176] = [0u8; 176]
     aes_expand_round_keys(rk44, mut rk_b)
-    aes_decrypt_block_unchecked(rk_b, in16, mut out16)
+    let input = std.simd.u8x16.load(in16, 0u64)
+    std.simd.u8x16.store(aes_decrypt_block_simd(rk_b, input), mut out16, 0u64)
     1i32
 }
 
@@ -460,14 +443,14 @@ pub fn native_misc_aes128_ctr_xor(
     let ks: [u8; 16] = [0u8; 16]
     let off: u64 = 0u64
     while off < n {
-        aes_encrypt_block_unchecked(rk_b, counter, mut ks)
+        let ctrv = std.simd.u8x16.load(counter, 0u64)
+        std.simd.u8x16.store(aes_encrypt_block_simd(rk_b, ctrv), mut ks, 0u64)
 
         let remaining = n - off
         let take = if remaining < 16u64 { remaining } else { 16u64 }
         if take == 16u64 {
-            let ks_view = ks[0u64..16u64]
             let sv = std.simd.u8x16.load_slice(src, off)
-            let kv = std.simd.u8x16.load_slice(ks_view, 0u64)
+            let kv = std.simd.u8x16.load_slice(ks, 0u64)
             std.simd.u8x16.store_slice(sv ^ kv, mut dst, off)
         } else {
             let j: u64 = 0u64
@@ -478,14 +461,13 @@ pub fn native_misc_aes128_ctr_xor(
         }
 
         // Increment the 128-bit big-endian counter with carry propagation.
-        let ci: u64 = 16u64
-        while ci > 0u64 {
-            ci -= 1u64
-            let nv = counter[ci] + 1u8
-            counter[ci] = nv
-            if nv != 0u8 {
-                break
-            }
+        // The common case (no carry out of the low 64-bit half) avoids the
+        // byte loop entirely.
+        let low = std.bytes.load_u64_be(counter, 8u64) + 1u64
+        std.bytes.store_u64_be_slice(mut counter, 8u64, low)
+        if low == 0u64 {
+            let hi = std.bytes.load_u64_be(counter, 0u64) + 1u64
+            std.bytes.store_u64_be_slice(mut counter, 0u64, hi)
         }
         off += take
     }
@@ -521,20 +503,15 @@ pub fn native_misc_aes128_cbc_decrypt(
 
     let rk_b: [u8; 176] = [0u8; 176]
     aes_expand_round_keys(rk44, mut rk_b)
-    let prev: [u8; 16] = [0u8; 16]
-    let ivv = std.simd.u8x16.load_slice(iv16, 0u64)
-    std.simd.u8x16.store_slice(ivv, mut prev, 0u64)
+    let prev = std.simd.u8x16.load_slice(iv16, 0u64)
 
-    let ct: [u8; 16] = [0u8; 16]
-    let pt: [u8; 16] = [0u8; 16]
     let off: u64 = 0u64
     let b: u32 = 0u32
     while b < block_count {
         let ctv = std.simd.u8x16.load_slice(src, off)
-        std.simd.u8x16.store_slice(ctv, mut ct, 0u64)
-        aes_cbc_decrypt_block_step(rk_b, ct, mut prev, mut pt)
-        let ptv = std.simd.u8x16.load_slice(pt, 0u64)
+        let ptv = aes_decrypt_block_simd(rk_b, ctv) ^ prev
         std.simd.u8x16.store_slice(ptv, mut dst, off)
+        prev = ctv
         off += 16u64
         b += 1u32
     }
@@ -561,20 +538,15 @@ priv fn aes_cbc_decrypt_inplace_core(
 
     let rk_b: [u8; 176] = [0u8; 176]
     aes_expand_round_keys(rk44, mut rk_b)
-    let prev: [u8; 16] = [0u8; 16]
-    let ivv = std.simd.u8x16.load_slice(iv16, 0u64)
-    std.simd.u8x16.store_slice(ivv, mut prev, 0u64)
+    let prev = std.simd.u8x16.load_slice(iv16, 0u64)
 
-    let ct: [u8; 16] = [0u8; 16]
-    let pt: [u8; 16] = [0u8; 16]
     let off: u64 = 0u64
     let b: u32 = 0u32
     while b < block_count {
         let ctv = std.simd.u8x16.load_slice(buf, off)
-        std.simd.u8x16.store_slice(ctv, mut ct, 0u64)
-        aes_cbc_decrypt_block_step(rk_b, ct, mut prev, mut pt)
-        let ptv = std.simd.u8x16.load_slice(pt, 0u64)
+        let ptv = aes_decrypt_block_simd(rk_b, ctv) ^ prev
         std.simd.u8x16.store_slice(ptv, mut buf, off)
+        prev = ctv
         off += 16u64
         b += 1u32
     }

@@ -43,6 +43,7 @@ priv const hmac_sha256_k: [u32; 64] = [
 
 // Portable 256-bit byte swap for eight u32 lanes (SHA-256 big-endian words).
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn hmac_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
     let r = std.simd.u32x8.rotate_left(v, 16u32)
@@ -50,6 +51,7 @@ priv fn hmac_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn hmac_sha256_copy(
     mut dst: [u8],
@@ -59,6 +61,13 @@ priv fn hmac_sha256_copy(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 64u64 <= count {
+        let c0 = std.simd.u8x32.load_slice(src, src_pos + k)
+        let c1 = std.simd.u8x32.load_slice(src, src_pos + k + 32u64)
+        std.simd.u8x32.store_slice(c0, mut dst, dst_pos + k)
+        std.simd.u8x32.store_slice(c1, mut dst, dst_pos + k + 32u64)
+        k += 64u64
+    }
     while k + 32u64 <= count {
         let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
         std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
@@ -76,6 +85,28 @@ priv fn hmac_sha256_copy(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn hmac_sha256_zero_span(mut dst: [u8], start: u64, end: u64) {
+    let z32 = std.simd.u8x32.splat(0u8)
+    let z16 = std.simd.u8x16.splat(0u8)
+    let k: u64 = start
+    while k + 32u64 <= end {
+        std.simd.u8x32.store_slice(z32, mut dst, k)
+        k += 32u64
+    }
+    while k + 16u64 <= end {
+        std.simd.u8x16.store_slice(z16, mut dst, k)
+        k += 16u64
+    }
+    while k < end {
+        dst[k] = 0u8
+        k += 1u64
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn hmac_sha256_round(
     a: u32,
@@ -278,17 +309,11 @@ priv fn hmac_sha256_hash_parts(
     blk[fill] = 0x80u8
     fill += 1u64
     if fill > 56u64 {
-        while fill < 64u64 {
-            blk[fill] = 0u8
-            fill += 1u64
-        }
+        hmac_sha256_zero_span(mut blk, fill, 64u64)
         hmac_sha256_compress(mut h, blk, 0u64, mut w)
         fill = 0u64
     }
-    while fill < 56u64 {
-        blk[fill] = 0u8
-        fill += 1u64
-    }
+    hmac_sha256_zero_span(mut blk, fill, 56u64)
 
     blk[56u64] = (bit_len >> 56u64).to_u8()
     blk[57u64] = (bit_len >> 48u64).to_u8()
@@ -337,13 +362,12 @@ priv fn hmac_sha256_core(
     let opad: [u8; 64] = [0u8; 64]
     let ipad_v = std.simd.u8x32.splat(0x36u8)
     let opad_v = std.simd.u8x32.splat(0x5Cu8)
-    let j: u64 = 0u64
-    while j < 64u64 {
-        let kv = std.simd.u8x32.load_slice(kblock, j)
-        std.simd.u8x32.store_slice(kv ^ ipad_v, mut ipad, j)
-        std.simd.u8x32.store_slice(kv ^ opad_v, mut opad, j)
-        j += 32u64
-    }
+    let k0 = std.simd.u8x32.load_slice(kblock, 0u64)
+    let k1 = std.simd.u8x32.load_slice(kblock, 32u64)
+    std.simd.u8x32.store_slice(k0 ^ ipad_v, mut ipad, 0u64)
+    std.simd.u8x32.store_slice(k1 ^ ipad_v, mut ipad, 32u64)
+    std.simd.u8x32.store_slice(k0 ^ opad_v, mut opad, 0u64)
+    std.simd.u8x32.store_slice(k1 ^ opad_v, mut opad, 32u64)
 
     let inner: [u8; 32] = [0u8; 32]
     hmac_sha256_hash_parts(

@@ -261,6 +261,7 @@ pub fn native_zlib_huff_decode_sym(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn zlibh_copy_span(
     mut dst: [u8],
@@ -270,6 +271,13 @@ priv fn zlibh_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 64u64 <= count {
+        let c0 = std.simd.u8x32.load_slice(src, src_pos + k)
+        let c1 = std.simd.u8x32.load_slice(src, src_pos + k + 32u64)
+        std.simd.u8x32.store_slice(c0, mut dst, dst_pos + k)
+        std.simd.u8x32.store_slice(c1, mut dst, dst_pos + k + 32u64)
+        k += 64u64
+    }
     while k + 32u64 <= count {
         let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
         std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)

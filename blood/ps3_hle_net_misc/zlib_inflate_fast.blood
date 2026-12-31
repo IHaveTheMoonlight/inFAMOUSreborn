@@ -96,6 +96,7 @@ priv const zinf_fixed_dist_syms: [u16; 32] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn zinf_copy_span(
     mut dst: [u8],
@@ -105,6 +106,13 @@ priv fn zinf_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 64u64 <= count {
+        let c0 = std.simd.u8x32.load_slice(src, src_pos + k)
+        let c1 = std.simd.u8x32.load_slice(src, src_pos + k + 32u64)
+        std.simd.u8x32.store_slice(c0, mut dst, dst_pos + k)
+        std.simd.u8x32.store_slice(c1, mut dst, dst_pos + k + 32u64)
+        k += 64u64
+    }
     while k + 32u64 <= count {
         let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
         std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
@@ -122,11 +130,17 @@ priv fn zinf_copy_span(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn zinf_fill_span(mut dst: [u8], dst_pos: u64, b: u8, count: u64) {
     let fill32 = std.simd.u8x32.splat(b)
     let fill = std.simd.u8x16.splat(b)
     let k: u64 = 0u64
+    while k + 64u64 <= count {
+        std.simd.u8x32.store_slice(fill32, mut dst, dst_pos + k)
+        std.simd.u8x32.store_slice(fill32, mut dst, dst_pos + k + 32u64)
+        k += 64u64
+    }
     while k + 32u64 <= count {
         std.simd.u8x32.store_slice(fill32, mut dst, dst_pos + k)
         k += 32u64
@@ -142,6 +156,7 @@ priv fn zinf_fill_span(mut dst: [u8], dst_pos: u64, b: u8, count: u64) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn zinf_match_copy(mut dst: [u8], dst_pos: u64, dist: u64, count: u64) {
     if count == 0u64 {
@@ -155,6 +170,13 @@ priv fn zinf_match_copy(mut dst: [u8], dst_pos: u64, dist: u64, count: u64) {
     if dist >= 16u64 {
         let k: u64 = 0u64
         if dist >= 32u64 {
+            while k + 64u64 <= count {
+                let c0 = std.simd.u8x32.load_slice(dst, src_pos + k)
+                std.simd.u8x32.store_slice(c0, mut dst, dst_pos + k)
+                let c1 = std.simd.u8x32.load_slice(dst, src_pos + k + 32u64)
+                std.simd.u8x32.store_slice(c1, mut dst, dst_pos + k + 32u64)
+                k += 64u64
+            }
             while k + 32u64 <= count {
                 let chunk = std.simd.u8x32.load_slice(dst, src_pos + k)
                 std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
@@ -208,6 +230,7 @@ priv fn zinf_match_copy(mut dst: [u8], dst_pos: u64, dist: u64, count: u64) {
 // and out_val untouched), or -1 on invalid arguments / corrupt state.
 // ----------------------------------------------------------------------------
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn zinf_read_bits_hot(
     src: [u8],
@@ -354,6 +377,7 @@ priv fn zinf_build_huff(
 // invalid slices / state. State and out_sym are untouched on errors.
 // ----------------------------------------------------------------------------
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn zinf_decode_huff_hot(
     src: [u8],
@@ -756,12 +780,8 @@ priv fn zinf_block_dynamic(
                 return -2i32
             }
             let prev = code_lens[idx - 1u64]
-            let j: u64 = 0u64
-            while j < rep {
-                code_lens[idx] = prev
-                idx += 1u64
-                j += 1u64
-            }
+            zinf_fill_span(mut code_lens, idx, prev, rep)
+            idx += rep
         } else if sym == 17u32 {
             if zinf_read_bits_hot(src, src_len, mut state, 3u32, mut bits_box) != 1i32 {
                 return -2i32
@@ -770,12 +790,8 @@ priv fn zinf_block_dynamic(
             if total - idx < rep {
                 return -2i32
             }
-            let j: u64 = 0u64
-            while j < rep {
-                code_lens[idx] = 0u8
-                idx += 1u64
-                j += 1u64
-            }
+            zinf_fill_span(mut code_lens, idx, 0u8, rep)
+            idx += rep
         } else if sym == 18u32 {
             if zinf_read_bits_hot(src, src_len, mut state, 7u32, mut bits_box) != 1i32 {
                 return -2i32
@@ -784,12 +800,8 @@ priv fn zinf_block_dynamic(
             if total - idx < rep {
                 return -2i32
             }
-            let j: u64 = 0u64
-            while j < rep {
-                code_lens[idx] = 0u8
-                idx += 1u64
-                j += 1u64
-            }
+            zinf_fill_span(mut code_lens, idx, 0u8, rep)
+            idx += rep
         } else {
             return -2i32
         }

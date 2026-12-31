@@ -882,6 +882,13 @@ fn lc_fill_span_opaque(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1:
         r, g, b, 255u8, r, g, b, 255u8,
     ])
     let i: u64 = 0u64
+    while i + 128u64 <= nbytes {
+        std.simd.u8x32.store(pat, mut dst, start + i)
+        std.simd.u8x32.store(pat, mut dst, start + i + 32u64)
+        std.simd.u8x32.store(pat, mut dst, start + i + 64u64)
+        std.simd.u8x32.store(pat, mut dst, start + i + 96u64)
+        i += 128u64
+    }
     while i + 64u64 <= nbytes {
         std.simd.u8x32.store(pat, mut dst, start + i)
         std.simd.u8x32.store(pat, mut dst, start + i + 32u64)
@@ -929,6 +936,33 @@ fn lc_blend_span_semi(
     let base = (y.to_u64() * fb.width.to_u64() + x0.to_u64()) * 4u64
     let nbytes = (x1 - x0).to_u64() * 4u64
     let i: u64 = 0u64
+    while i + 128u64 <= nbytes {
+        let dv0 = std.simd.u32x8.load(dst, base + i)
+        let ev_t0 = (src8 & mask_ev) * a8 + (dv0 & mask_ev) * inv8 + r127
+        let ev_q0 = ((ev_t0 + ones + ((ev_t0 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t0 = ((src8 >> 8u32) & mask_ev) * a8 + ((dv0 >> 8u32) & mask_ev) * inv8 + r127
+        let od_q0 = ((od_t0 + ones + ((od_t0 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q0 | (od_q0 << 8u32) | alpha_ff, mut dst, base + i)
+        let dv1 = std.simd.u32x8.load(dst, base + i + 32u64)
+        let ev_t1 = (src8 & mask_ev) * a8 + (dv1 & mask_ev) * inv8 + r127
+        let ev_q1 = ((ev_t1 + ones + ((ev_t1 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t1 = ((src8 >> 8u32) & mask_ev) * a8 + ((dv1 >> 8u32) & mask_ev) * inv8 + r127
+        let od_q1 = ((od_t1 + ones + ((od_t1 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q1 | (od_q1 << 8u32) | alpha_ff, mut dst, base + i + 32u64)
+        let dv2 = std.simd.u32x8.load(dst, base + i + 64u64)
+        let ev_t2 = (src8 & mask_ev) * a8 + (dv2 & mask_ev) * inv8 + r127
+        let ev_q2 = ((ev_t2 + ones + ((ev_t2 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t2 = ((src8 >> 8u32) & mask_ev) * a8 + ((dv2 >> 8u32) & mask_ev) * inv8 + r127
+        let od_q2 = ((od_t2 + ones + ((od_t2 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q2 | (od_q2 << 8u32) | alpha_ff, mut dst, base + i + 64u64)
+        let dv3 = std.simd.u32x8.load(dst, base + i + 96u64)
+        let ev_t3 = (src8 & mask_ev) * a8 + (dv3 & mask_ev) * inv8 + r127
+        let ev_q3 = ((ev_t3 + ones + ((ev_t3 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t3 = ((src8 >> 8u32) & mask_ev) * a8 + ((dv3 >> 8u32) & mask_ev) * inv8 + r127
+        let od_q3 = ((od_t3 + ones + ((od_t3 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q3 | (od_q3 << 8u32) | alpha_ff, mut dst, base + i + 96u64)
+        i += 128u64
+    }
     while i + 64u64 <= nbytes {
         let dv0 = std.simd.u32x8.load(dst, base + i)
         let ev_t0 = (src8 & mask_ev) * a8 + (dv0 & mask_ev) * inv8 + r127
@@ -1112,11 +1146,23 @@ fn lc_conduit_rule_h(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i
     if x1 <= x0 { return }
     let mid = (x0 + x1) / 2i32
     let half = std.num.max(1i32, mid - x0)
-    for x in x0..=x1 {
-        let dist = if x < mid { mid - x } else { x - mid }
-        let fade = half - dist
-        let a = std.num.clamp(38i32 + (fade * 165i32) / half, 0i32, 210i32).to_u32()
-        lc_blend_px(mut fb, x, y, (a << 24u32) | (IC_CYAN & 0x00FFFFFFu32))
+    let fb_w = fb.width.to_i32()
+    let fb_h = fb.height.to_i32()
+    if y >= 0i32 && y < fb_h {
+        let sx0 = std.num.max(x0, 0i32)
+        let sx1 = std.num.min(x1, fb_w - 1i32)
+        if sx0 <= sx1 {
+            let idx = (y.to_u64() * fb.width.to_u64() + sx0.to_u64()) * 4u64
+            let x = sx0
+            while x <= sx1 {
+                let dist = if x < mid { mid - x } else { x - mid }
+                let fade = half - dist
+                let a = std.num.clamp(38i32 + (fade * 165i32) / half, 0i32, 210i32).to_u32()
+                lc_blend_px_idx(mut fb, idx, (a << 24u32) | (IC_CYAN & 0x00FFFFFFu32))
+                idx = idx + 4u64
+                x += 1i32
+            }
+        }
     }
     if with_spark {
         lc_diamond(mut fb, mid, y, 4i32, 0x5538C6FFu32)
@@ -1614,16 +1660,38 @@ fn lc_draw_backdrop(mut fb: ps3_rsx_backend.SoftwareFramebuffer, lay: LauncherLa
     lc_fill_grad_v(mut fb, 0i32, 0i32, lay.win_w, lay.win_h, 0xFF0C182Au32, 0xFF050810u32)
     let cx = lay.rail_w + (lay.stage_w * 68i32) / 100i32
     let cy = (lay.win_h * 34i32) / 100i32
-    for py in 0i32..lay.win_h {
-        let dy = py - cy
-        for px in lay.rail_w..lay.win_w {
-            let dx = px - cx
-            let d2 = (dx * dx) / 3i32 + dy * dy
-            if d2 < 95000i32 {
-                let t = (95000i32 - d2) / 1400i32
-                let a = std.num.clamp(t, 0i32, 68i32).to_u32()
-                lc_blend_px(mut fb, px, py, (a << 24u32) | 0x1E6CA8u32)
+    let fb_w = fb.width.to_i32()
+    let fb_h = fb.height.to_i32()
+    let gy0 = std.num.max(0i32, cy - 308i32)
+    let gy1 = std.num.min(std.num.min(lay.win_h - 1i32, fb_h - 1i32), cy + 308i32)
+    let gx0 = std.num.max(std.num.max(lay.rail_w, 0i32), cx - 533i32)
+    let gx1 = std.num.min(std.num.min(lay.win_w - 1i32, fb_w - 1i32), cx + 533i32)
+    if gy0 <= gy1 && gx0 <= gx1 {
+        let row_idx = (gy0.to_u64() * fb.width.to_u64() + gx0.to_u64()) * 4u64
+        let row_step = fb.width.to_u64() * 4u64
+        let gy = gy0
+        while gy <= gy1 {
+            let dy = gy - cy
+            let dy2 = dy * dy
+            let dx_base = gx0 - cx
+            let gx_span = (gx1 - gx0) + 1i32
+            let x = 0i32
+            let idx = row_idx
+            while x < gx_span {
+                let dx = dx_base + x
+                let d2 = (dx * dx) / 3i32 + dy2
+                if d2 < 95000i32 {
+                    let t = (95000i32 - d2) / 1400i32
+                    let a = std.num.clamp(t, 0i32, 68i32).to_u32()
+                    if a != 0u32 {
+                        lc_blend_px_idx(mut fb, idx, (a << 24u32) | 0x1E6CA8u32)
+                    }
+                }
+                idx = idx + 4u64
+                x += 1i32
             }
+            row_idx = row_idx + row_step
+            gy += 1i32
         }
     }
     let heights: [i32; 7] = [40i32, 53i32, 34i32, 61i32, 48i32, 67i32, 44i32]
@@ -1648,15 +1716,37 @@ fn lc_draw_logo(mut fb: ps3_rsx_backend.SoftwareFramebuffer, lay: LauncherLayout
     if assets.logo.width > 0u32 && assets.logo.height > 0u32 {
         let hcx = lay.rail_w / 2i32
         let hcy = box_y + box_h / 2i32
-        for py in (box_y - 6i32)..(box_y + box_h + 6i32) {
-            let dy = py - hcy
-            for px in (box_x - 4i32)..(box_x + box_w + 4i32) {
-                let dx = px - hcx
-                let d2 = (dx * dx) / 3i32 + dy * dy
-                if d2 < 4600i32 {
-                    let a = std.num.clamp(((4600i32 - d2) * 84i32) / 4600i32, 0i32, 84i32).to_u32()
-                    lc_blend_px(mut fb, px, py, (a << 24u32) | 0x28A8FFu32)
+        let fb_w = fb.width.to_i32()
+        let fb_h = fb.height.to_i32()
+        let gy0 = std.num.max(box_y - 6i32, std.num.max(0i32, hcy - 67i32))
+        let gy1 = std.num.min(box_y + box_h + 5i32, std.num.min(fb_h - 1i32, hcy + 67i32))
+        let gx0 = std.num.max(box_x - 4i32, std.num.max(0i32, hcx - 117i32))
+        let gx1 = std.num.min(box_x + box_w + 3i32, std.num.min(fb_w - 1i32, hcx + 117i32))
+        if gy0 <= gy1 && gx0 <= gx1 {
+            let row_idx = (gy0.to_u64() * fb.width.to_u64() + gx0.to_u64()) * 4u64
+            let row_step = fb.width.to_u64() * 4u64
+            let gy = gy0
+            while gy <= gy1 {
+                let dy = gy - hcy
+                let dy2 = dy * dy
+                let dx_base = gx0 - hcx
+                let gx_span = (gx1 - gx0) + 1i32
+                let x = 0i32
+                let idx = row_idx
+                while x < gx_span {
+                    let dx = dx_base + x
+                    let d2 = (dx * dx) / 3i32 + dy2
+                    if d2 < 4600i32 {
+                        let a = std.num.clamp(((4600i32 - d2) * 84i32) / 4600i32, 0i32, 84i32).to_u32()
+                        if a != 0u32 {
+                            lc_blend_px_idx(mut fb, idx, (a << 24u32) | 0x28A8FFu32)
+                        }
+                    }
+                    idx = idx + 4u64
+                    x += 1i32
                 }
+                row_idx = row_idx + row_step
+                gy += 1i32
             }
         }
         let lw = assets.logo.width.to_i32()

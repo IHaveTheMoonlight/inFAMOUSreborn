@@ -119,6 +119,25 @@ priv fn trophy_find_byte_range(data: [u8], start: u64, end: u64, needle: u8) -> 
     let needle_v = std.simd.u8x32.splat(needle)
     let needle16 = std.simd.u8x16.splat(needle)
     let i = start
+    while i + 128u64 <= end {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == needle_v)
+        if m0 != 0u32 {
+            return (i + std.u32.trailing_zeros(m0).to_u64()).to_i64()
+        }
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 32u64) == needle_v)
+        if m1 != 0u32 {
+            return (i + 32u64 + std.u32.trailing_zeros(m1).to_u64()).to_i64()
+        }
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 64u64) == needle_v)
+        if m2 != 0u32 {
+            return (i + 64u64 + std.u32.trailing_zeros(m2).to_u64()).to_i64()
+        }
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 96u64) == needle_v)
+        if m3 != 0u32 {
+            return (i + 96u64 + std.u32.trailing_zeros(m3).to_u64()).to_i64()
+        }
+        i = i + 128u64
+    }
     while i + 64u64 <= end {
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == needle_v)
         if m0 != 0u32 {
@@ -160,6 +179,14 @@ priv fn trophy_slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
     let n = a.len()
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i) != std.simd.u8x32.load_slice(b, i))
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 32u64) != std.simd.u8x32.load_slice(b, i + 32u64))
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 64u64) != std.simd.u8x32.load_slice(b, i + 64u64))
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 96u64) != std.simd.u8x32.load_slice(b, i + 96u64))
+        if (m0 | m1 | m2 | m3) != 0u32 { return false }
+        i = i + 128u64
+    }
     while i + 64u64 <= n {
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i) != std.simd.u8x32.load_slice(b, i))
         let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 32u64) != std.simd.u8x32.load_slice(b, i + 32u64))
@@ -206,6 +233,7 @@ priv fn find_substr_after(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
     .None
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn parse_u64_at(raw: [u8], start: u64) -> Option<u64> {
     let pos = start

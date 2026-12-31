@@ -195,6 +195,7 @@ pub fn BloodModuleConfig.defaults() -> BloodModuleConfig {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn BloodModuleConfig.blood_count(cfg: BloodModuleConfig) -> u64 {
     let n: u64 = 0u64
     let total = cfg.modules.len()
@@ -208,6 +209,7 @@ pub fn BloodModuleConfig.blood_count(cfg: BloodModuleConfig) -> u64 {
     n
 }
 
+@budget(max_heap_allocs: 0)
 pub fn BloodModuleConfig.is_blood(cfg: BloodModuleConfig, key: str) -> bool {
     let total = cfg.modules.len()
     let i: u64 = 0u64

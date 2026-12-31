@@ -470,6 +470,8 @@ pub fn SysInterruptRuntime.thread_disestablish(mut rt: SysInterruptRuntime, hand
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SysInterruptRuntime.thread_eoi(_rt: SysInterruptRuntime) -> i32 {
     ps3_core.CELL_OK
 }

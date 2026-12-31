@@ -58,16 +58,38 @@ pub fn SystemHle.new() -> SystemHle {
 // Shared Pure-Blood String / Byte / Path Helpers
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn path_sep() -> str {
     if ps3_core.is_windows() { "\\" } else { "/" }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn find_byte_range(data: [u8], start: u64, end: u64, needle: u8) -> i64 {
     let needle_v = std.simd.u8x32.splat(needle)
     let needle16 = std.simd.u8x16.splat(needle)
     let i = start
+    while i + 128u64 <= end {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == needle_v)
+        if m0 != 0u32 {
+            return (i + std.u32.trailing_zeros(m0).to_u64()).to_i64()
+        }
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 32u64) == needle_v)
+        if m1 != 0u32 {
+            return (i + 32u64 + std.u32.trailing_zeros(m1).to_u64()).to_i64()
+        }
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 64u64) == needle_v)
+        if m2 != 0u32 {
+            return (i + 64u64 + std.u32.trailing_zeros(m2).to_u64()).to_i64()
+        }
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 96u64) == needle_v)
+        if m3 != 0u32 {
+            return (i + 96u64 + std.u32.trailing_zeros(m3).to_u64()).to_i64()
+        }
+        i = i + 128u64
+    }
     while i + 64u64 <= end {
         let v0 = std.simd.u8x32.load_slice(data, i)
         let m0 = std.simd.boolx32.bitmask(v0 == needle_v)
@@ -106,10 +128,30 @@ priv fn find_byte_range(data: [u8], start: u64, end: u64, needle: u8) -> i64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn find_byte_ci_range(data: [u8], start: u64, end: u64, needle_lower: u8) -> i64 {
     let needle_v = std.simd.u8x32.splat(needle_lower)
     let needle16 = std.simd.u8x16.splat(needle_lower)
     let i = start
+    while i + 128u64 <= end {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(data, i)) == needle_v)
+        if m0 != 0u32 {
+            return (i + std.u32.trailing_zeros(m0).to_u64()).to_i64()
+        }
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(data, i + 32u64)) == needle_v)
+        if m1 != 0u32 {
+            return (i + 32u64 + std.u32.trailing_zeros(m1).to_u64()).to_i64()
+        }
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(data, i + 64u64)) == needle_v)
+        if m2 != 0u32 {
+            return (i + 64u64 + std.u32.trailing_zeros(m2).to_u64()).to_i64()
+        }
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(data, i + 96u64)) == needle_v)
+        if m3 != 0u32 {
+            return (i + 96u64 + std.u32.trailing_zeros(m3).to_u64()).to_i64()
+        }
+        i = i + 128u64
+    }
     while i + 64u64 <= end {
         let v0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(data, i))
         let m0 = std.simd.boolx32.bitmask(v0 == needle_v)
@@ -148,10 +190,19 @@ priv fn find_byte_ci_range(data: [u8], start: u64, end: u64, needle_lower: u8) -
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
     let n = a.len()
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i) != std.simd.u8x32.load_slice(b, i))
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 32u64) != std.simd.u8x32.load_slice(b, i + 32u64))
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 64u64) != std.simd.u8x32.load_slice(b, i + 64u64))
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 96u64) != std.simd.u8x32.load_slice(b, i + 96u64))
+        if (m0 | m1 | m2 | m3) != 0u32 { return false }
+        i = i + 128u64
+    }
     while i + 64u64 <= n {
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i) != std.simd.u8x32.load_slice(b, i))
         let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 32u64) != std.simd.u8x32.load_slice(b, i + 32u64))
@@ -179,10 +230,27 @@ priv fn slice_eq(a: [u8], b: [u8]) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn slice_eq_ci(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
     let n = a.len()
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let a0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, i))
+        let b0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, i))
+        let a1 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, i + 32u64))
+        let b1 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, i + 32u64))
+        let a2 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, i + 64u64))
+        let b2 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, i + 64u64))
+        let a3 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, i + 96u64))
+        let b3 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, i + 96u64))
+        let m0 = std.simd.boolx32.bitmask(a0 != b0)
+        let m1 = std.simd.boolx32.bitmask(a1 != b1)
+        let m2 = std.simd.boolx32.bitmask(a2 != b2)
+        let m3 = std.simd.boolx32.bitmask(a3 != b3)
+        if (m0 | m1 | m2 | m3) != 0u32 { return false }
+        i = i + 128u64
+    }
     while i + 64u64 <= n {
         let a0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, i))
         let b0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, i))
@@ -214,6 +282,7 @@ priv fn slice_eq_ci(a: [u8], b: [u8]) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn starts_with_bytes(s: str, prefix: str) -> bool {
     let rs: [u8] = s
     let rp: [u8] = prefix
@@ -231,6 +300,17 @@ pub fn normalize_slashes(p: str) -> str {
     let slash_v = std.simd.u8x32.splat(92u8)
     let forward_v = std.simd.u8x32.splat(47u8)
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(raw, i)
+        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+        let v2 = std.simd.u8x32.load_slice(raw, i + 64u64)
+        let v3 = std.simd.u8x32.load_slice(raw, i + 96u64)
+        out.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.select(v0 == slash_v, forward_v, v0)))
+        out.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.select(v1 == slash_v, forward_v, v1)))
+        out.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.select(v2 == slash_v, forward_v, v2)))
+        out.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.select(v3 == slash_v, forward_v, v3)))
+        i = i + 128u64
+    }
     while i + 64u64 <= n {
         let v0 = std.simd.u8x32.load_slice(raw, i)
         let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
@@ -281,12 +361,27 @@ pub fn parent_path(p: str) -> str {
     }
     let idx: i64 = -1i64
     let i = end
-    while i > 0u64 {
-        i = i - 1u64
-        let c = raw[i]
-        if c == 47u8 || c == 92u8 {
-            idx = i.to_i64()
+    let fwd_v = std.simd.u8x32.splat(47u8)
+    let bwd_v = std.simd.u8x32.splat(92u8)
+    while i >= 32u64 {
+        let base = i - 32u64
+        let v = std.simd.u8x32.load_slice(raw, base)
+        let m = std.simd.boolx32.bitmask((v == fwd_v) | (v == bwd_v))
+        if m != 0u32 {
+            let bit = 31u32 - std.u32.leading_zeros(m)
+            idx = (base + bit.to_u64()).to_i64()
             break
+        }
+        i = base
+    }
+    if idx < 0i64 {
+        while i > 0u64 {
+            i = i - 1u64
+            let c = raw[i]
+            if c == 47u8 || c == 92u8 {
+                idx = i.to_i64()
+                break
+            }
         }
     }
     if idx < 0i64 { return "." }
@@ -303,6 +398,7 @@ pub fn ascii_lower_byte(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
     let ab: [u8] = a
@@ -310,11 +406,13 @@ pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
     slice_eq_ci(ab, bb)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn str_starts_with(s: str, prefix: str) -> bool {
     starts_with_bytes(s, prefix)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn str_contains_ci(haystack: str, needle: str) -> bool {
     let hb: [u8] = haystack
@@ -334,6 +432,7 @@ pub fn str_contains_ci(haystack: str, needle: str) -> bool {
     false
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn is_valid_entry_name(name: str, max_len: u64) -> bool {
     let b: [u8] = name
@@ -345,6 +444,18 @@ pub fn is_valid_entry_name(name: str, max_len: u64) -> bool {
     let slash_v = std.simd.u8x32.splat(47u8)
     let backslash_v = std.simd.u8x32.splat(92u8)
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(b, i)
+        let v1 = std.simd.u8x32.load_slice(b, i + 32u64)
+        let v2 = std.simd.u8x32.load_slice(b, i + 64u64)
+        let v3 = std.simd.u8x32.load_slice(b, i + 96u64)
+        let bad0 = std.simd.boolx32.bitmask((v0 == zero_v) | (v0 == slash_v) | (v0 == backslash_v))
+        let bad1 = std.simd.boolx32.bitmask((v1 == zero_v) | (v1 == slash_v) | (v1 == backslash_v))
+        let bad2 = std.simd.boolx32.bitmask((v2 == zero_v) | (v2 == slash_v) | (v2 == backslash_v))
+        let bad3 = std.simd.boolx32.bitmask((v3 == zero_v) | (v3 == slash_v) | (v3 == backslash_v))
+        if (bad0 | bad1 | bad2 | bad3) != 0u32 { return false }
+        i = i + 128u64
+    }
     while i + 64u64 <= n {
         let v0 = std.simd.u8x32.load_slice(b, i)
         let v1 = std.simd.u8x32.load_slice(b, i + 32u64)
@@ -367,6 +478,7 @@ pub fn is_valid_entry_name(name: str, max_len: u64) -> bool {
     true
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn str_cmp_lex(a: str, b: str) -> i32 {
     let ab: [u8] = a
@@ -375,6 +487,33 @@ pub fn str_cmp_lex(a: str, b: str) -> i32 {
     let bl = bb.len()
     let min_len = if al < bl { al } else { bl }
     let i: u64 = 0u64
+    while i + 128u64 <= min_len {
+        let n0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(ab, i) != std.simd.u8x32.load_slice(bb, i))
+        if n0 != 0u32 {
+            let j = i + std.u32.trailing_zeros(n0).to_u64()
+            if ab[j] < bb[j] { return -1i32 }
+            return 1i32
+        }
+        let n1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(ab, i + 32u64) != std.simd.u8x32.load_slice(bb, i + 32u64))
+        if n1 != 0u32 {
+            let j = i + 32u64 + std.u32.trailing_zeros(n1).to_u64()
+            if ab[j] < bb[j] { return -1i32 }
+            return 1i32
+        }
+        let n2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(ab, i + 64u64) != std.simd.u8x32.load_slice(bb, i + 64u64))
+        if n2 != 0u32 {
+            let j = i + 64u64 + std.u32.trailing_zeros(n2).to_u64()
+            if ab[j] < bb[j] { return -1i32 }
+            return 1i32
+        }
+        let n3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(ab, i + 96u64) != std.simd.u8x32.load_slice(bb, i + 96u64))
+        if n3 != 0u32 {
+            let j = i + 96u64 + std.u32.trailing_zeros(n3).to_u64()
+            if ab[j] < bb[j] { return -1i32 }
+            return 1i32
+        }
+        i = i + 128u64
+    }
     while i + 64u64 <= min_len {
         let n0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(ab, i) != std.simd.u8x32.load_slice(bb, i))
         if n0 != 0u32 {
@@ -450,16 +589,45 @@ pub fn write_guest_zero_padded_str(mut vm: ps3_vm.GuestVm, addr: u32, s: str, ca
     write_guest_fixed_str(mut vm, addr, s, cap)
 }
 
+@overflow(wrap)
 pub fn trim_ascii_ws(s: str) -> str {
     let b: [u8] = s
-    let start: u64 = 0u64
-    let end = b.len()
-    while start < end && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 13u8 || b[start] == 10u8) {
-        start = start + 1u64
+    let mut_start: u64 = 0u64
+    let mut_end = b.len()
+    let sp = std.simd.u8x32.splat(32u8)
+    let tab = std.simd.u8x32.splat(9u8)
+    let cr = std.simd.u8x32.splat(13u8)
+    let lf = std.simd.u8x32.splat(10u8)
+    while mut_start + 32u64 <= b.len() {
+        let v = std.simd.u8x32.load_slice(b, mut_start)
+        let m = std.simd.boolx32.bitmask((v == sp) | (v == tab) | (v == cr) | (v == lf))
+        let non = m ^ 0xFFFFFFFFu32
+        if non != 0u32 {
+            mut_start = mut_start + std.u32.trailing_zeros(non).to_u64()
+            break
+        }
+        mut_start = mut_start + 32u64
     }
-    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 13u8 || b[end - 1u64] == 10u8) {
-        end = end - 1u64
+    while mut_start < mut_end && (b[mut_start] == 32u8 || b[mut_start] == 9u8 || b[mut_start] == 13u8 || b[mut_start] == 10u8) {
+        mut_start = mut_start + 1u64
     }
+    while mut_end >= mut_start + 32u64 {
+        let base = mut_end - 32u64
+        let v = std.simd.u8x32.load_slice(b, base)
+        let m = std.simd.boolx32.bitmask((v == sp) | (v == tab) | (v == cr) | (v == lf))
+        let non = m ^ 0xFFFFFFFFu32
+        if non != 0u32 {
+            let bit = 31u32 - std.u32.leading_zeros(non)
+            mut_end = base + bit.to_u64() + 1u64
+            break
+        }
+        mut_end = base
+    }
+    while mut_end > mut_start && (b[mut_end - 1u64] == 32u8 || b[mut_end - 1u64] == 9u8 || b[mut_end - 1u64] == 13u8 || b[mut_end - 1u64] == 10u8) {
+        mut_end = mut_end - 1u64
+    }
+    let start = mut_start
+    let end = mut_end
     if start == 0u64 && end == b.len() {
         return s.clone()
     }

@@ -311,6 +311,8 @@ pub fn CellSysmoduleRuntime.loaded_count(rt: CellSysmoduleRuntime) -> u64 {
     n
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysmoduleRuntime.is_initialized(rt: CellSysmoduleRuntime) -> bool {
     rt.initialized
 }

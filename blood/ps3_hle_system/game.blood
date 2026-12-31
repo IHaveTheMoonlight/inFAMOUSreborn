@@ -99,6 +99,8 @@ pub const CELL_GAME_ERRDIALOG_BROKEN_EXIT_GAMEDATA: i32 = 100i32
 pub const CELL_GAME_ERRDIALOG_BROKEN_EXIT_HDDGAME: i32 = 101i32
 pub const CELL_GAME_ERRDIALOG_NOSPACE_EXIT: i32 = 102i32
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn game_error_dialog_name(dialog_type: i32) -> str {
     match dialog_type {
         0i32 => "BROKEN_GAMEDATA",

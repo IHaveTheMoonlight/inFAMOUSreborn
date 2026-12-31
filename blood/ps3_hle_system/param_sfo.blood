@@ -29,10 +29,30 @@ pub const SFO_MAX_FILE_SIZE: u64 = 1048576u64
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sfo_find_zero_range(data: [u8], start: u64, end: u64) -> u64 {
     let zero_v = std.simd.u8x32.splat(0u8)
     let zero16 = std.simd.u8x16.splat(0u8)
     let i = start
+    while i + 128u64 <= end {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == zero_v)
+        if m0 != 0u32 {
+            return i + std.u32.trailing_zeros(m0).to_u64()
+        }
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 32u64) == zero_v)
+        if m1 != 0u32 {
+            return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 64u64) == zero_v)
+        if m2 != 0u32 {
+            return i + 64u64 + std.u32.trailing_zeros(m2).to_u64()
+        }
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i + 96u64) == zero_v)
+        if m3 != 0u32 {
+            return i + 96u64 + std.u32.trailing_zeros(m3).to_u64()
+        }
+        i = i + 128u64
+    }
     while i + 64u64 <= end {
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(data, i) == zero_v)
         if m0 != 0u32 {
@@ -88,6 +108,7 @@ pub fn ParamSfo.new() -> ParamSfo {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn align_up_u64(v: u64, align: u64) -> u64 {
     if align <= 1u64 { return v }
     let rem = v % align

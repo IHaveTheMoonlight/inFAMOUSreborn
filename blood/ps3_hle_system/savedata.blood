@@ -233,6 +233,14 @@ priv fn sd_slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
     let n = a.len()
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i) != std.simd.u8x32.load_slice(b, i))
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 32u64) != std.simd.u8x32.load_slice(b, i + 32u64))
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 64u64) != std.simd.u8x32.load_slice(b, i + 64u64))
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 96u64) != std.simd.u8x32.load_slice(b, i + 96u64))
+        if (m0 | m1 | m2 | m3) != 0u32 { return false }
+        i = i + 128u64
+    }
     while i + 64u64 <= n {
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i) != std.simd.u8x32.load_slice(b, i))
         let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(a, i + 32u64) != std.simd.u8x32.load_slice(b, i + 32u64))
@@ -268,6 +276,29 @@ priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
     let cr16 = std.simd.u8x16.splat(13u8)
     let n = data.len()
     let i = start
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(data, i)
+        let m0 = std.simd.boolx32.bitmask(v0 == lf_v) | std.simd.boolx32.bitmask(v0 == cr_v)
+        if m0 != 0u32 {
+            return i + std.u32.trailing_zeros(m0).to_u64()
+        }
+        let v1 = std.simd.u8x32.load_slice(data, i + 32u64)
+        let m1 = std.simd.boolx32.bitmask(v1 == lf_v) | std.simd.boolx32.bitmask(v1 == cr_v)
+        if m1 != 0u32 {
+            return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        let v2 = std.simd.u8x32.load_slice(data, i + 64u64)
+        let m2 = std.simd.boolx32.bitmask(v2 == lf_v) | std.simd.boolx32.bitmask(v2 == cr_v)
+        if m2 != 0u32 {
+            return i + 64u64 + std.u32.trailing_zeros(m2).to_u64()
+        }
+        let v3 = std.simd.u8x32.load_slice(data, i + 96u64)
+        let m3 = std.simd.boolx32.bitmask(v3 == lf_v) | std.simd.boolx32.bitmask(v3 == cr_v)
+        if m3 != 0u32 {
+            return i + 96u64 + std.u32.trailing_zeros(m3).to_u64()
+        }
+        i = i + 128u64
+    }
     while i + 64u64 <= n {
         let v0 = std.simd.u8x32.load_slice(data, i)
         let m0 = std.simd.boolx32.bitmask(v0 == lf_v) | std.simd.boolx32.bitmask(v0 == cr_v)
@@ -328,10 +359,14 @@ priv fn sd_has_line(b: [u8], name: [u8]) -> bool {
     false
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn savedata_system_file(name: str) -> bool {
     name == "PARAM.SFO" || name == "PARAM.PFD"
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn savedata_content_type(name: str) -> u32 {
     if name == "ICON0.PNG" { return CELL_SAVEDATA_FILETYPE_CONTENT_ICON0 }
     if name == "ICON1.PAM" { return CELL_SAVEDATA_FILETYPE_CONTENT_ICON1 }
@@ -455,6 +490,8 @@ priv fn read_savedata_sfo(save_path: str) -> SaveDataSystemParam needs { std.sys
     out
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ts_to_sec(ts: std.time.Timestamp) -> i64 {
     ts.ns / 1000000000i64
 }
@@ -770,12 +807,12 @@ priv fn process_guest_file_op(rt: CellSaveDataRuntime, mut vm: ps3_vm.GuestVm, d
     }
 }
 
+@inline(always)
 priv fn marshal_cbresult_init(mut vm: ps3_vm.GuestVm, addr: u32, result: i32, userdata_ea: u32) {
-    vm.write_u32(addr, result.to_u32())
-    vm.write_u32(addr + 4u32, 0u32)
-    vm.write_u32(addr + 8u32, 0u32)
-    vm.write_u32(addr + 12u32, 0u32)
-    vm.write_u32(addr + 16u32, userdata_ea)
+    let buf: [u8; 20] = [0u8; 20]
+    std.bytes.store_u32_be_slice(mut buf, 0u64, result.to_u32())
+    std.bytes.store_u32_be_slice(mut buf, 16u64, userdata_ea)
+    vm.write_bytes(addr, buf)
 }
 
 priv fn read_guest_sysparam(vm: ps3_vm.GuestVm, addr: u32) -> SaveDataSystemParam {
@@ -798,11 +835,22 @@ priv fn write_guest_sysparam(mut vm: ps3_vm.GuestVm, addr: u32, p: SaveDataSyste
 }
 
 priv fn write_guest_dirlist(mut vm: ps3_vm.GuestVm, dst_ea: u32, dirs: [SaveDataDirEntry], count: u64) {
+    if count == 0u64 { return }
+    // Zero the whole list once; each fixed field writes only its live bytes,
+    // leaving terminators and entry padding at zero exactly like per-entry memset.
+    vm.memset(dst_ea, 0u8, count * SAVEDATA_DIRLIST_ENTRY_SIZE.to_u64())
     for i in 0u64..count {
         let addr = dst_ea + (i.to_u32() * SAVEDATA_DIRLIST_ENTRY_SIZE)
-        vm.memset(addr, 0u8, SAVEDATA_DIRLIST_ENTRY_SIZE.to_u64())
-        write_guest_fixed_str(mut vm, addr, dirs[i].dir_name, CELL_SAVEDATA_DIRNAME_SIZE)
-        write_guest_fixed_str(mut vm, addr + 32u32, dirs[i].list_param, CELL_SAVEDATA_SYSP_LPARAM_SIZE)
+        let dn: [u8] = dirs[i].dir_name
+        let dn_n = if dn.len() < CELL_SAVEDATA_DIRNAME_SIZE - 1u64 { dn.len() } else { CELL_SAVEDATA_DIRNAME_SIZE - 1u64 }
+        if dn_n > 0u64 {
+            vm.write_bytes(addr, dn[0u64..dn_n])
+        }
+        let lp: [u8] = dirs[i].list_param
+        let lp_n = if lp.len() < CELL_SAVEDATA_SYSP_LPARAM_SIZE - 1u64 { lp.len() } else { CELL_SAVEDATA_SYSP_LPARAM_SIZE - 1u64 }
+        if lp_n > 0u64 {
+            vm.write_bytes(addr + 32u32, lp[0u64..lp_n])
+        }
     }
 }
 

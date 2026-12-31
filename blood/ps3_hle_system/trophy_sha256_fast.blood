@@ -330,6 +330,18 @@ pub fn native_sys_trophy_bitmap_stats(
     let g4 = std.simd.u8x32.splat(4u8)
     let total_non_plat_pts: u32 = 0u32
     let gi: u64 = 0u64
+    while gi + 64u64 <= total {
+        let ga = std.simd.u8x32.load_slice(grades, gi)
+        let gb = std.simd.u8x32.load_slice(grades, gi + 32u64)
+        let c2a = std.u32.popcount(std.simd.boolx32.bitmask(ga == g2))
+        let c3a = std.u32.popcount(std.simd.boolx32.bitmask(ga == g3))
+        let c4a = std.u32.popcount(std.simd.boolx32.bitmask(ga == g4))
+        let c2b = std.u32.popcount(std.simd.boolx32.bitmask(gb == g2))
+        let c3b = std.u32.popcount(std.simd.boolx32.bitmask(gb == g3))
+        let c4b = std.u32.popcount(std.simd.boolx32.bitmask(gb == g4))
+        total_non_plat_pts += (c2a + c2b) * 90u32 + (c3a + c3b) * 30u32 + (c4a + c4b) * 15u32
+        gi += 64u64
+    }
     while gi + 32u64 <= total {
         let gv = std.simd.u8x32.load_slice(grades, gi)
         let c2 = std.u32.popcount(std.simd.boolx32.bitmask(gv == g2))

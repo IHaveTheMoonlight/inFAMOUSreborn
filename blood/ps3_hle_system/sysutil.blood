@@ -366,10 +366,13 @@ pub fn CellSysutilRuntime.check_callback(mut rt: CellSysutilRuntime, mut out: Ve
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.is_pump_seen(rt: CellSysutilRuntime) -> bool {
     rt.pump_seen
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.query_param_int(rt: CellSysutilRuntime, id: i32) -> i32 {
     match id {
@@ -395,6 +398,7 @@ pub fn CellSysutilRuntime.query_param_int(rt: CellSysutilRuntime, id: i32) -> i3
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.set_param_int(mut rt: CellSysutilRuntime, id: i32, value: i32) -> i32 {
     match id {
@@ -551,15 +555,21 @@ pub fn CellSysutilRuntime.disc_game_unregister_disc_change_callback(mut rt: Cell
 // Misc Utilities & cellSysutilNpEula
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.get_license_area(rt: CellSysutilRuntime) -> i32 {
     rt.license_area
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.is_meeting_app(_rt: CellSysutilRuntime) -> i32 {
     0i32
 }
 
 // cellSysutilNpEulaCheck — returns 1 (already accepted)
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn np_eula_check(_cb_opd: u32, _arg: u32) -> i32 {
     1i32
 }

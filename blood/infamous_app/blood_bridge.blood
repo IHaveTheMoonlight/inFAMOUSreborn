@@ -137,6 +137,21 @@ priv fn hash_shader_ucode(data: [u8]) -> u64 {
         0xBF58476Du32, 0x1CE4E5B9u32,
     ])
     let kstep = std.simd.u32x8.splat(0x9E3779B9u32)
+    while i + 128u64 <= n {
+        let v0 = std.simd.u32x8.load(data, i)
+        let v1 = std.simd.u32x8.load(data, i + 32u64)
+        acc0 = (acc0 ^ (v0 + k0)) * kstep
+        acc1 = (acc1 ^ (v1 + k1)) * kstep
+        k0 = k0 + kstep
+        k1 = k1 + kstep
+        let v2 = std.simd.u32x8.load(data, i + 64u64)
+        let v3 = std.simd.u32x8.load(data, i + 96u64)
+        acc0 = (acc0 ^ (v2 + k0)) * kstep
+        acc1 = (acc1 ^ (v3 + k1)) * kstep
+        k0 = k0 + kstep
+        k1 = k1 + kstep
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let v0 = std.simd.u32x8.load(data, i)
         let v1 = std.simd.u32x8.load(data, i + 32u64)

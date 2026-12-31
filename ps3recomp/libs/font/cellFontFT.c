@@ -14,10 +14,13 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define FONTFT_ALWAYS_INLINE inline __attribute__((always_inline))
+#  define FONTFT_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)
 #  define FONTFT_ALWAYS_INLINE __forceinline
+#  define FONTFT_NOINLINE __declspec(noinline)
 #else
 #  define FONTFT_ALWAYS_INLINE inline
+#  define FONTFT_NOINLINE
 #endif
 
 #if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || \
@@ -174,6 +177,85 @@ static FONTFT_ALWAYS_INLINE void ft_store_words_be(u8* dst, const u32* words, u3
     }
 }
 
+static FONTFT_ALWAYS_INLINE void ft_store_be_word(u8* dst, u32 idx, u32 w)
+{
+    u32 raw = ps3_bswap32(w);
+    memcpy(dst + (size_t)idx * 4u, &raw, 4u);
+}
+
+static FONTFT_ALWAYS_INLINE void ft_store_be_packed(u8* dst, u32 n,
+    u64 p01, u64 p23, u64 p45, u64 p67)
+{
+#if FONTFT_HAS_AVX2
+    if (n >= 8u) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12,
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        __m256i v = _mm256_set_epi64x((long long)p67, (long long)p45,
+                                      (long long)p23, (long long)p01);
+        _mm256_storeu_si256((__m256i*)(void*)dst, _mm256_shuffle_epi8(v, shuf));
+        return;
+    }
+#endif
+#if FONTFT_HAS_SSE4_1 || FONTFT_HAS_SSE2 || FONTFT_HAS_NEON
+    if (n >= 8u) {
+#if FONTFT_HAS_SSE4_1
+        const __m128i shuf = _mm_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        __m128i a = _mm_set_epi64x((long long)p23, (long long)p01);
+        __m128i b = _mm_set_epi64x((long long)p67, (long long)p45);
+        _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(a, shuf));
+        _mm_storeu_si128((__m128i*)(void*)(dst + 16), _mm_shuffle_epi8(b, shuf));
+#elif FONTFT_HAS_SSE2
+        __m128i a = _mm_set_epi64x((long long)p23, (long long)p01);
+        __m128i b = _mm_set_epi64x((long long)p67, (long long)p45);
+        a = _mm_or_si128(_mm_slli_epi16(a, 8), _mm_srli_epi16(a, 8));
+        a = _mm_shufflelo_epi16(a, 0xB1);
+        a = _mm_shufflehi_epi16(a, 0xB1);
+        b = _mm_or_si128(_mm_slli_epi16(b, 8), _mm_srli_epi16(b, 8));
+        b = _mm_shufflelo_epi16(b, 0xB1);
+        b = _mm_shufflehi_epi16(b, 0xB1);
+        _mm_storeu_si128((__m128i*)(void*)dst, a);
+        _mm_storeu_si128((__m128i*)(void*)(dst + 16), b);
+#else
+        uint8x16_t a = vreinterpretq_u8_u32(
+            vcombine_u32(vcreate_u32(p01), vcreate_u32(p23)));
+        uint8x16_t b = vreinterpretq_u8_u32(
+            vcombine_u32(vcreate_u32(p45), vcreate_u32(p67)));
+        vst1q_u8(dst, vrev32q_u8(a));
+        vst1q_u8(dst + 16, vrev32q_u8(b));
+#endif
+        return;
+    }
+    if (n >= 4u) {
+#if FONTFT_HAS_SSE4_1
+        const __m128i shuf = _mm_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        __m128i a = _mm_set_epi64x((long long)p23, (long long)p01);
+        _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(a, shuf));
+#elif FONTFT_HAS_SSE2
+        __m128i a = _mm_set_epi64x((long long)p23, (long long)p01);
+        a = _mm_or_si128(_mm_slli_epi16(a, 8), _mm_srli_epi16(a, 8));
+        a = _mm_shufflelo_epi16(a, 0xB1);
+        a = _mm_shufflehi_epi16(a, 0xB1);
+        _mm_storeu_si128((__m128i*)(void*)dst, a);
+#else
+        uint8x16_t a = vreinterpretq_u8_u32(
+            vcombine_u32(vcreate_u32(p01), vcreate_u32(p23)));
+        vst1q_u8(dst, vrev32q_u8(a));
+#endif
+        if (n == 4u) return;
+        if (n > 4u) ft_store_be_word(dst, 4u, (u32)p45);
+        if (n > 5u) ft_store_be_word(dst, 5u, (u32)(p45 >> 32));
+        if (n > 6u) ft_store_be_word(dst, 6u, (u32)p67);
+        return;
+    }
+#endif
+    if (n > 0u) ft_store_be_word(dst, 0u, (u32)p01);
+    if (n > 1u) ft_store_be_word(dst, 1u, (u32)(p01 >> 32));
+    if (n > 2u) ft_store_be_word(dst, 2u, (u32)p23);
+}
+
 /* Cold path of the guest word store: WWATCH reports, the coherence-locked
  * reserved-line path (which needs a temporary BE buffer), and reservation
  * breaks.  Outlining it keeps the common store frame-free and lets callers
@@ -198,25 +280,66 @@ static PPU_MEM_NOINLINE void ft_store_words_slow(u32 ea, const u32* words, u32 c
     }
 }
 
-/* Batch-store big-endian guest words (nwords <= 8 per chunk), preserving
- * WWATCH, SPU coherence and PPU reservation semantics. */
-static void ft_store_words(u32 ea, const u32* words, u32 nwords)
+static PPU_MEM_NOINLINE void ft_store_words_slow_packed(
+    u32 ea, u32 n, u64 p01, u64 p23, u64 p45, u64 p67)
 {
-    if (!ea || !nwords) return;
-    while (nwords > 0u) {
-        u32 chunk = nwords > 8u ? 8u : nwords;
-        size_t len = (size_t)chunk * 4u;
-        if (PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi &&
-                              (u64)ea + (u64)len > g_ww_lo) ||
-                             g_resv_store_active > 0 ||
-                             vm_block_reserved(ea, len)))
-            ft_store_words_slow(ea, words, chunk);
-        else
-            ft_store_words_be(vm_ptr8(ea), words, chunk);
-        ea += chunk * 4u;
-        words += chunk;
-        nwords -= chunk;
+    u32 words[8];
+    words[0] = (u32)p01;
+    words[1] = (u32)(p01 >> 32);
+    words[2] = (u32)p23;
+    words[3] = (u32)(p23 >> 32);
+    words[4] = (u32)p45;
+    words[5] = (u32)(p45 >> 32);
+    words[6] = (u32)p67;
+    words[7] = (u32)(p67 >> 32);
+    ft_store_words_slow(ea, words, n);
+}
+
+/* Out-of-line fixed-size guest store: shared gate + byte-swapping fast path.
+ * Packed register pairs keep every argument in registers for 7/8-word stores,
+ * so callers never materialise an addressable word array. */
+static FONTFT_NOINLINE void ft_store_words_packed(u32 ea, u32 n,
+    u64 p01, u64 p23, u64 p45, u64 p67)
+{
+    if (!ea || !n) return;
+    size_t len = (size_t)n * 4u;
+    if (PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi &&
+                          (u64)ea + (u64)len > g_ww_lo) ||
+                         g_resv_store_active > 0 ||
+                         vm_block_reserved(ea, len))) {
+        ft_store_words_slow_packed(ea, n, p01, p23, p45, p67);
+        return;
     }
+    ft_store_be_packed(vm_ptr8(ea), n, p01, p23, p45, p67);
+}
+
+static FONTFT_ALWAYS_INLINE void ft_store_words4(u32 ea,
+    u32 w0, u32 w1, u32 w2, u32 w3)
+{
+    ft_store_words_packed(ea, 4u,
+                          (u64)w0 | ((u64)w1 << 32),
+                          (u64)w2 | ((u64)w3 << 32), 0u, 0u);
+}
+
+static FONTFT_ALWAYS_INLINE void ft_store_words7(u32 ea,
+    u32 w0, u32 w1, u32 w2, u32 w3, u32 w4, u32 w5, u32 w6)
+{
+    ft_store_words_packed(ea, 7u,
+                          (u64)w0 | ((u64)w1 << 32),
+                          (u64)w2 | ((u64)w3 << 32),
+                          (u64)w4 | ((u64)w5 << 32),
+                          (u64)w6);
+}
+
+static FONTFT_ALWAYS_INLINE void ft_store_words8(u32 ea,
+    u32 w0, u32 w1, u32 w2, u32 w3,
+    u32 w4, u32 w5, u32 w6, u32 w7)
+{
+    ft_store_words_packed(ea, 8u,
+                          (u64)w0 | ((u64)w1 << 32),
+                          (u64)w2 | ((u64)w3 << 32),
+                          (u64)w4 | ((u64)w5 << 32),
+                          (u64)w6 | ((u64)w7 << 32));
 }
 
 static u32 ft_handle(const CellFontFT* font)
@@ -225,26 +348,18 @@ static u32 ft_handle(const CellFontFT* font)
     return ea ? vm_read32(ea + FT_O_HANDLE) : 0xFFFFFFFFu;
 }
 
-static const u32 ft_zero_words[7] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u };
-
 static void ft_font_store(CellFontFT* font, u32 handle, u32 type, float scale)
 {
     u32 ea = FT_EA(font);
     if (!ea) return;
-    u32 words[7] = {
-        handle,
-        type,
-        ft_float_bits(scale),
-        0u, 0u, 0u, 0u
-    };
-    ft_store_words(ea, words, 7u);
+    ft_store_words7(ea, handle, type, ft_float_bits(scale), 0u, 0u, 0u, 0u);
 }
 
 static void ft_font_clear(CellFontFT* font)
 {
     u32 ea = FT_EA(font);
     if (!ea) return;
-    ft_store_words(ea, ft_zero_words, 7u);
+    ft_store_words7(ea, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
 }
 
 /* Internal state */
@@ -388,12 +503,11 @@ s32 cellFontFTGetFontMetrics(const CellFontFT* font, CellFontFTFontMetrics* metr
     float size = s_fonts[h].size;
 
     /* Fallback metrics based on typical proportions */
-    u32 words[4];
-    words[0] = ft_float_bits(size * 0.8f);   /* ascender   */
-    words[1] = ft_float_bits(size * -0.2f);  /* descender  */
-    words[2] = ft_float_bits(size * 1.2f);   /* lineHeight */
-    words[3] = ft_float_bits(size * 0.6f);   /* maxAdvance */
-    ft_store_words(FT_EA(metrics), words, 4u);
+    ft_store_words4(FT_EA(metrics),
+                    ft_float_bits(size * 0.8f),   /* ascender   */
+                    ft_float_bits(size * -0.2f),  /* descender  */
+                    ft_float_bits(size * 1.2f),   /* lineHeight */
+                    ft_float_bits(size * 0.6f));  /* maxAdvance */
 
     return CELL_OK;
 }
@@ -412,17 +526,16 @@ s32 cellFontFTGetGlyphMetrics(const CellFontFT* font, u32 charCode,
     float size = s_fonts[h].size;
 
     /* Fallback glyph metrics */
-    u32 words[8];
     const float height = size * 0.8f;
-    words[0] = ft_float_bits(size * 0.5f);    /* width     */
-    words[1] = ft_float_bits(height);         /* height    */
-    words[2] = 0u;                            /* hBearingX */
-    words[3] = ft_float_bits(height);         /* hBearingY */
-    words[4] = ft_float_bits(size * 0.6f);    /* hAdvance  */
-    words[5] = ft_float_bits(size * -0.25f);  /* vBearingX */
-    words[6] = ft_float_bits(size * 0.1f);    /* vBearingY */
-    words[7] = ft_float_bits(size * 1.2f);    /* vAdvance  */
-    ft_store_words(FT_EA(metrics), words, 8u);
+    ft_store_words8(FT_EA(metrics),
+                    ft_float_bits(size * 0.5f),    /* width     */
+                    ft_float_bits(height),         /* height    */
+                    0u,                            /* hBearingX */
+                    ft_float_bits(height),         /* hBearingY */
+                    ft_float_bits(size * 0.6f),    /* hAdvance  */
+                    ft_float_bits(size * -0.25f),  /* vBearingX */
+                    ft_float_bits(size * 0.1f),    /* vBearingY */
+                    ft_float_bits(size * 1.2f));   /* vAdvance  */
 
     return CELL_OK;
 }
@@ -447,8 +560,8 @@ s32 cellFontFTRenderGlyph(const CellFontFT* font, u32 charCode,
     if (hh < 1) hh = 1;
 
     u32 img_ea = FT_EA(image);
-    u32 words[4] = { w, hh, w, 0u }; /* width, height, pitch, 8-bit alpha */
-    ft_store_words(img_ea + FTIMG_O_WIDTH, words, 4u);
+    /* width, height, pitch, 8-bit alpha */
+    ft_store_words4(img_ea + FTIMG_O_WIDTH, w, hh, w, 0u);
 
     /* If caller provided a buffer, zero it */
     u32 buf_ea = vm_read32(img_ea + FTIMG_O_BUFFER);

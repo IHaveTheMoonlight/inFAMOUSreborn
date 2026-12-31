@@ -16,16 +16,19 @@
 #  define L10N_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define L10N_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define L10N_NOINLINE    __attribute__((noinline, cold))
+#  define L10N_OUTLINE     __attribute__((noinline))
 #  define L10N_ALWAYS_INLINE inline __attribute__((always_inline))
 #elif defined(_MSC_VER)
 #  define L10N_LIKELY(x)   (x)
 #  define L10N_UNLIKELY(x) (x)
 #  define L10N_NOINLINE    __declspec(noinline)
+#  define L10N_OUTLINE     __declspec(noinline)
 #  define L10N_ALWAYS_INLINE __forceinline
 #else
 #  define L10N_LIKELY(x)   (x)
 #  define L10N_UNLIKELY(x) (x)
 #  define L10N_NOINLINE
+#  define L10N_OUTLINE
 #  define L10N_ALWAYS_INLINE inline
 #endif
 
@@ -1486,16 +1489,18 @@ s32 UTF8stoUTF16s(const u8* utf8, u32* utf8_len,
     if (nul)
         src_len = (u32)(nul - utf8);
 
-    u32 dst_max = *utf16_len;
-    s32 rc = UTF8toUTF16(utf8, src_len, utf16, &dst_max);
+    /* UTF8toUTF16 leaves the capacity untouched on failure and writes the
+     * produced unit count on success, so the caller's output pointer can be
+     * used directly without an addressable stack temporary. */
+    u32 dst_cap = *utf16_len;
+    s32 rc = UTF8toUTF16(utf8, src_len, utf16, utf16_len);
     if (rc != CELL_OK) return rc;
 
     /* Null-terminate if space available */
-    if (dst_max < *utf16_len)
-        utf16[dst_max] = 0;
+    if (*utf16_len < dst_cap)
+        utf16[*utf16_len] = 0;
 
     *utf8_len = src_len;
-    *utf16_len = dst_max;
     return CELL_OK;
 }
 
@@ -1507,15 +1512,14 @@ s32 UTF16stoUTF8s(const u16* utf16, u32* utf16_len,
 
     u32 src_len = l10n_zlen_u16(utf16, *utf16_len);
 
-    u32 dst_max = *utf8_len;
-    s32 rc = UTF16toUTF8(utf16, src_len, utf8, &dst_max);
+    u32 dst_cap = *utf8_len;
+    s32 rc = UTF16toUTF8(utf16, src_len, utf8, utf8_len);
     if (rc != CELL_OK) return rc;
 
-    if (dst_max < *utf8_len)
-        utf8[dst_max] = 0;
+    if (*utf8_len < dst_cap)
+        utf8[*utf8_len] = 0;
 
     *utf16_len = src_len;
-    *utf8_len = dst_max;
     return CELL_OK;
 }
 
@@ -1634,6 +1638,46 @@ s32 l10n_get_converter(u32 src_encoding, u32 dst_encoding)
     return (s32)CELL_L10N_ERROR_NOT_SUPPORTED;
 }
 
+/* Outlined Latin-1 paths keep the l10n_convert dispatcher compact. */
+static L10N_OUTLINE s32 l10n_latin1_to_utf8(
+    const u8* s, u32 src_len, u8* d, u32 dst_max, u32* dst_len)
+{
+    u32 out_pos = 0;
+    u32 i = 0;
+    while (i < src_len) {
+        u8 c = s[i];
+        if (L10N_LIKELY(c < 0x80)) {
+            u32 avail = dst_max - out_pos;
+            if (L10N_UNLIKELY(avail == 0))
+                return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+            u32 run = src_len - i;
+            if (run > avail) run = avail;
+            u32 n = l10n_ascii_copy_u8(d + out_pos, s + i, run);
+            out_pos += n;
+            i += n;
+            continue;
+        }
+        int w = encode_utf8(c, d + out_pos, dst_max - out_pos);
+        if (L10N_UNLIKELY(w == 0))
+            return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+        out_pos += (u32)w;
+        i++;
+    }
+    *dst_len = out_pos;
+    return CELL_OK;
+}
+
+static L10N_OUTLINE s32 l10n_latin1_to_utf16(
+    const u8* s, u32 src_len, u16* d, u32 dst_max, u32* dst_len)
+{
+    u32 max_units = dst_max / sizeof(u16);
+    u32 count = src_len < max_units ? src_len : max_units;
+    /* ISO-8859-1 codepoints = Unicode codepoints */
+    l10n_widen_u8_u16(d, s, count);
+    *dst_len = count * sizeof(u16);
+    return CELL_OK;
+}
+
 s32 l10n_convert(u32 src_encoding, const void* src, u32 src_len,
                  u32 dst_encoding, void* dst, u32 dst_max, u32* dst_len)
 {
@@ -1642,20 +1686,18 @@ s32 l10n_convert(u32 src_encoding, const void* src, u32 src_len,
 
     /* UTF-8 -> UTF-16 */
     if (src_encoding == L10N_UTF8 && dst_encoding == L10N_UTF16) {
-        u32 out_len = dst_max / sizeof(u16);
+        *dst_len = dst_max / sizeof(u16);
         s32 rc = UTF8toUTF16((const u8*)src, src_len,
-                             (u16*)dst, &out_len);
-        *dst_len = out_len * sizeof(u16);
+                             (u16*)dst, dst_len);
+        *dst_len *= sizeof(u16);
         return rc;
     }
 
     /* UTF-16 -> UTF-8 */
     if (src_encoding == L10N_UTF16 && dst_encoding == L10N_UTF8) {
-        u32 out_len = dst_max;
-        s32 rc = UTF16toUTF8((const u16*)src, src_len / sizeof(u16),
-                             (u8*)dst, &out_len);
-        *dst_len = out_len;
-        return rc;
+        *dst_len = dst_max;
+        return UTF16toUTF8((const u16*)src, src_len / sizeof(u16),
+                           (u8*)dst, dst_len);
     }
 
     /* Same encoding - just copy */
@@ -1675,45 +1717,14 @@ s32 l10n_convert(u32 src_encoding, const void* src, u32 src_len,
     }
 
     /* ISO-8859-1 -> UTF-8 */
-    if (src_encoding == L10N_ISO_8859_1 && dst_encoding == L10N_UTF8) {
-        const u8* s = (const u8*)src;
-        u8* d = (u8*)dst;
-        u32 out_pos = 0;
-        u32 i = 0;
-        while (i < src_len) {
-            u8 c = s[i];
-            if (L10N_LIKELY(c < 0x80)) {
-                u32 avail = dst_max - out_pos;
-                if (L10N_UNLIKELY(avail == 0))
-                    return (s32)CELL_L10N_ERROR_INSUFFICIENT;
-                u32 run = src_len - i;
-                if (run > avail) run = avail;
-                u32 n = l10n_ascii_copy_u8(d + out_pos, s + i, run);
-                out_pos += n;
-                i += n;
-                continue;
-            }
-            int w = encode_utf8(c, d + out_pos, dst_max - out_pos);
-            if (L10N_UNLIKELY(w == 0))
-                return (s32)CELL_L10N_ERROR_INSUFFICIENT;
-            out_pos += (u32)w;
-            i++;
-        }
-        *dst_len = out_pos;
-        return CELL_OK;
-    }
+    if (src_encoding == L10N_ISO_8859_1 && dst_encoding == L10N_UTF8)
+        return l10n_latin1_to_utf8((const u8*)src, src_len,
+                                   (u8*)dst, dst_max, dst_len);
 
     /* ISO-8859-1 -> UTF-16 */
-    if (src_encoding == L10N_ISO_8859_1 && dst_encoding == L10N_UTF16) {
-        const u8* s = (const u8*)src;
-        u16* d = (u16*)dst;
-        u32 max_units = dst_max / sizeof(u16);
-        u32 count = src_len < max_units ? src_len : max_units;
-        /* ISO-8859-1 codepoints = Unicode codepoints */
-        l10n_widen_u8_u16(d, s, count);
-        *dst_len = count * sizeof(u16);
-        return CELL_OK;
-    }
+    if (src_encoding == L10N_ISO_8859_1 && dst_encoding == L10N_UTF16)
+        return l10n_latin1_to_utf16((const u8*)src, src_len,
+                                    (u16*)dst, dst_max, dst_len);
 
     if (L10N_UNLIKELY(l10n_trace_on()))
         l10n_trace_unsupported_convert(src_encoding, dst_encoding);

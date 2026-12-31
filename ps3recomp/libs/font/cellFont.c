@@ -16,12 +16,15 @@
 #if defined(__GNUC__) || defined(__clang__)
 #  define FONT_LIKELY(x) __builtin_expect(!!(x), 1)
 #  define FONT_ALWAYS_INLINE inline __attribute__((always_inline))
+#  define FONT_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)
 #  define FONT_LIKELY(x) (x)
 #  define FONT_ALWAYS_INLINE __forceinline
+#  define FONT_NOINLINE __declspec(noinline)
 #else
 #  define FONT_LIKELY(x) (x)
 #  define FONT_ALWAYS_INLINE inline
+#  define FONT_NOINLINE
 #endif
 
 #if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || \
@@ -740,6 +743,14 @@ enum {
 
 #define FONT_EA(p) ((u32)(uintptr_t)(p))
 
+static FONT_ALWAYS_INLINE void font_store_be_word(u8* dst, u32 idx, u32 w)
+{
+    u32 raw = ps3_bswap32(w);
+    memcpy(dst + (size_t)idx * 4u, &raw, 4u);
+}
+
+/* Cold helper: byte-swap a heap/stack word array (only the slow paths have
+ * an addressable array to begin with). */
 static FONT_ALWAYS_INLINE void font_store_words_be(u8* dst, const u32* words, u32 n)
 {
     u32 i = 0;
@@ -816,33 +827,149 @@ static PPU_MEM_NOINLINE void font_store_words_slow(u32 ea, const u32* words, u32
     }
 }
 
-/* Batch-store big-endian guest words while preserving WWATCH, SPU coherence
- * and PPU reservation semantics. */
-static void font_store_words(u32 ea, const u32* words, u32 nwords)
+/* Cold path of a scalar guest word store: materialise the 1..8 source words
+ * on the stack (only here, out of line) and run the shared WWATCH/coherence/
+ * reservation handler. */
+static PPU_MEM_NOINLINE void font_store_words_slow_packed(
+    u32 ea, u32 n, u64 p01, u64 p23, u64 p45, u64 p67)
 {
-    if (!ea || !nwords) return;
-    while (nwords > 0u) {
-        u32 chunk = nwords > 8u ? 8u : nwords;
-        size_t len = (size_t)chunk * 4u;
-        if (PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi &&
-                              (u64)ea + (u64)len > g_ww_lo) ||
-                             g_resv_store_active > 0 ||
-                             vm_block_reserved(ea, len)))
-            font_store_words_slow(ea, words, chunk);
-        else
-            font_store_words_be(vm_ptr8(ea), words, chunk);
-        ea += chunk * 4u;
-        words += chunk;
-        nwords -= chunk;
-    }
+    u32 words[8];
+    words[0] = (u32)p01;
+    words[1] = (u32)(p01 >> 32);
+    words[2] = (u32)p23;
+    words[3] = (u32)(p23 >> 32);
+    words[4] = (u32)p45;
+    words[5] = (u32)(p45 >> 32);
+    words[6] = (u32)p67;
+    words[7] = (u32)(p67 >> 32);
+    font_store_words_slow(ea, words, n);
 }
 
-/* CellFontGlyphMetrics is eight consecutive floats in guest order. */
-static void font_metrics_store(CellFontGlyphMetrics* guest_ea,
-                               const CellFontGlyphMetrics* h)
+static FONT_ALWAYS_INLINE void font_store_be_packed(u8* dst, u32 n,
+    u64 p01, u64 p23, u64 p45, u64 p67)
 {
-    u32 ea = FONT_EA(guest_ea);
-    if (!ea) return;
+#if FONT_HAS_AVX2
+    if (n >= 8u) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12,
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        __m256i v = _mm256_set_epi64x((long long)p67, (long long)p45,
+                                      (long long)p23, (long long)p01);
+        _mm256_storeu_si256((__m256i*)(void*)dst, _mm256_shuffle_epi8(v, shuf));
+        return;
+    }
+#endif
+#if FONT_HAS_SSE4_1 || FONT_HAS_SSE2 || FONT_HAS_NEON
+    if (n >= 8u) {
+#if FONT_HAS_SSE4_1
+        const __m128i shuf = _mm_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        __m128i a = _mm_set_epi64x((long long)p23, (long long)p01);
+        __m128i b = _mm_set_epi64x((long long)p67, (long long)p45);
+        _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(a, shuf));
+        _mm_storeu_si128((__m128i*)(void*)(dst + 16), _mm_shuffle_epi8(b, shuf));
+#elif FONT_HAS_SSE2
+        __m128i a = _mm_set_epi64x((long long)p23, (long long)p01);
+        __m128i b = _mm_set_epi64x((long long)p67, (long long)p45);
+        a = _mm_or_si128(_mm_slli_epi16(a, 8), _mm_srli_epi16(a, 8));
+        a = _mm_shufflelo_epi16(a, 0xB1);
+        a = _mm_shufflehi_epi16(a, 0xB1);
+        b = _mm_or_si128(_mm_slli_epi16(b, 8), _mm_srli_epi16(b, 8));
+        b = _mm_shufflelo_epi16(b, 0xB1);
+        b = _mm_shufflehi_epi16(b, 0xB1);
+        _mm_storeu_si128((__m128i*)(void*)dst, a);
+        _mm_storeu_si128((__m128i*)(void*)(dst + 16), b);
+#else
+        uint8x16_t a = vreinterpretq_u8_u32(
+            vcombine_u32(vcreate_u32(p01), vcreate_u32(p23)));
+        uint8x16_t b = vreinterpretq_u8_u32(
+            vcombine_u32(vcreate_u32(p45), vcreate_u32(p67)));
+        vst1q_u8(dst, vrev32q_u8(a));
+        vst1q_u8(dst + 16, vrev32q_u8(b));
+#endif
+        return;
+    }
+    if (n >= 4u) {
+#if FONT_HAS_SSE4_1
+        const __m128i shuf = _mm_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        __m128i a = _mm_set_epi64x((long long)p23, (long long)p01);
+        _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(a, shuf));
+#elif FONT_HAS_SSE2
+        __m128i a = _mm_set_epi64x((long long)p23, (long long)p01);
+        a = _mm_or_si128(_mm_slli_epi16(a, 8), _mm_srli_epi16(a, 8));
+        a = _mm_shufflelo_epi16(a, 0xB1);
+        a = _mm_shufflehi_epi16(a, 0xB1);
+        _mm_storeu_si128((__m128i*)(void*)dst, a);
+#else
+        uint8x16_t a = vreinterpretq_u8_u32(
+            vcombine_u32(vcreate_u32(p01), vcreate_u32(p23)));
+        vst1q_u8(dst, vrev32q_u8(a));
+#endif
+        if (n == 4u) return;
+        if (n > 4u) font_store_be_word(dst, 4u, (u32)p45);
+        if (n > 5u) font_store_be_word(dst, 5u, (u32)(p45 >> 32));
+        if (n > 6u) font_store_be_word(dst, 6u, (u32)p67);
+        return;
+    }
+#endif
+    if (n > 0u) font_store_be_word(dst, 0u, (u32)p01);
+    if (n > 1u) font_store_be_word(dst, 1u, (u32)(p01 >> 32));
+    if (n > 2u) font_store_be_word(dst, 2u, (u32)p23);
+}
+
+/* Out-of-line fixed-size guest store: shared gate + byte-swapping fast path.
+ * Taking packed register pairs keeps all arguments in registers even for the
+ * 7/8-word stores, so callers never need an addressable word array. */
+static FONT_NOINLINE void font_store_words_packed(u32 ea, u32 n,
+    u64 p01, u64 p23, u64 p45, u64 p67)
+{
+    if (!ea || !n) return;
+    size_t len = (size_t)n * 4u;
+    if (PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi &&
+                          (u64)ea + (u64)len > g_ww_lo) ||
+                         g_resv_store_active > 0 ||
+                         vm_block_reserved(ea, len))) {
+        font_store_words_slow_packed(ea, n, p01, p23, p45, p67);
+        return;
+    }
+    font_store_be_packed(vm_ptr8(ea), n, p01, p23, p45, p67);
+}
+
+static FONT_ALWAYS_INLINE void font_store_words2(u32 ea, u32 w0, u32 w1)
+{
+    font_store_words_packed(ea, 2u, (u64)w0 | ((u64)w1 << 32), 0u, 0u, 0u);
+}
+
+static FONT_ALWAYS_INLINE void font_store_words3(u32 ea,
+    u32 w0, u32 w1, u32 w2)
+{
+    font_store_words_packed(ea, 3u, (u64)w0 | ((u64)w1 << 32),
+                            (u64)w2, 0u, 0u);
+}
+
+static FONT_ALWAYS_INLINE void font_store_words4(u32 ea,
+    u32 w0, u32 w1, u32 w2, u32 w3)
+{
+    font_store_words_packed(ea, 4u,
+                            (u64)w0 | ((u64)w1 << 32),
+                            (u64)w2 | ((u64)w3 << 32), 0u, 0u);
+}
+
+static FONT_ALWAYS_INLINE void font_store_words5(u32 ea,
+    u32 w0, u32 w1, u32 w2, u32 w3, u32 w4)
+{
+    font_store_words_packed(ea, 5u,
+                            (u64)w0 | ((u64)w1 << 32),
+                            (u64)w2 | ((u64)w3 << 32),
+                            (u64)w4, 0u);
+}
+
+/* Cold path of the metrics store: source words are only ever materialised
+ * here, so the hot helper stores the host struct lanes directly. */
+static PPU_MEM_NOINLINE void font_metrics_store_slow(
+    u32 ea, const CellFontGlyphMetrics* h)
+{
     u32 words[8];
     words[0] = font_float_bits(h->width);
     words[1] = font_float_bits(h->height);
@@ -852,7 +979,57 @@ static void font_metrics_store(CellFontGlyphMetrics* guest_ea,
     words[5] = font_float_bits(h->v_bearing_x);
     words[6] = font_float_bits(h->v_bearing_y);
     words[7] = font_float_bits(h->v_advance);
-    font_store_words(ea, words, 8u);
+    font_store_words_slow(ea, words, 8u);
+}
+
+/* CellFontGlyphMetrics is eight consecutive floats in guest order. */
+static FONT_NOINLINE void font_metrics_store(CellFontGlyphMetrics* guest_ea,
+                               const CellFontGlyphMetrics* h)
+{
+    u32 ea = FONT_EA(guest_ea);
+    if (!ea) return;
+    size_t len = 8u * 4u;
+    if (PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi &&
+                          (u64)ea + (u64)len > g_ww_lo) ||
+                         g_resv_store_active > 0 ||
+                         vm_block_reserved(ea, len))) {
+        font_metrics_store_slow(ea, h);
+        return;
+    }
+    u8* dst = vm_ptr8(ea);
+#if FONT_HAS_SSE4_1
+    const __m128i shuf = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+    __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)h);
+    __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)((const u8*)h + 16));
+    _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(v0, shuf));
+    _mm_storeu_si128((__m128i*)(void*)(dst + 16), _mm_shuffle_epi8(v1, shuf));
+#elif FONT_HAS_SSE2
+    __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)h);
+    __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)((const u8*)h + 16));
+    v0 = _mm_or_si128(_mm_slli_epi16(v0, 8), _mm_srli_epi16(v0, 8));
+    v0 = _mm_shufflelo_epi16(v0, 0xB1);
+    v0 = _mm_shufflehi_epi16(v0, 0xB1);
+    v1 = _mm_or_si128(_mm_slli_epi16(v1, 8), _mm_srli_epi16(v1, 8));
+    v1 = _mm_shufflelo_epi16(v1, 0xB1);
+    v1 = _mm_shufflehi_epi16(v1, 0xB1);
+    _mm_storeu_si128((__m128i*)(void*)dst, v0);
+    _mm_storeu_si128((__m128i*)(void*)(dst + 16), v1);
+#elif FONT_HAS_NEON
+    uint8x16_t v0 = vld1q_u8((const u8*)h);
+    uint8x16_t v1 = vld1q_u8((const u8*)h + 16);
+    vst1q_u8(dst, vrev32q_u8(v0));
+    vst1q_u8(dst + 16, vrev32q_u8(v1));
+#else
+    font_store_be_word(dst, 0u, font_float_bits(h->width));
+    font_store_be_word(dst, 1u, font_float_bits(h->height));
+    font_store_be_word(dst, 2u, font_float_bits(h->h_bearing_x));
+    font_store_be_word(dst, 3u, font_float_bits(h->h_bearing_y));
+    font_store_be_word(dst, 4u, font_float_bits(h->h_advance));
+    font_store_be_word(dst, 5u, font_float_bits(h->v_bearing_x));
+    font_store_be_word(dst, 6u, font_float_bits(h->v_bearing_y));
+    font_store_be_word(dst, 7u, font_float_bits(h->v_advance));
+#endif
 }
 
 static void font_surface_load(CellFontRenderSurface* h,
@@ -884,13 +1061,8 @@ static void font_image_store(CellFontGlyphImage* guest_ea,
 {
     u32 ea = FONT_EA(guest_ea);
     if (!ea) return;
-    u32 words[5];
-    words[0] = 0u;
-    words[1] = (u32)widthByte;
-    words[2] = (u32)pixelSizeByte;
-    words[3] = (u32)w;
-    words[4] = (u32)hgt;
-    font_store_words(ea, words, 5u);
+    font_store_words5(ea, 0u, (u32)widthByte, (u32)pixelSizeByte,
+                      (u32)w, (u32)hgt);
 }
 
 static void font_store(CellFont* guest_ea, u32 handle, u32 type,
@@ -898,12 +1070,7 @@ static void font_store(CellFont* guest_ea, u32 handle, u32 type,
 {
     u32 ea = FONT_EA(guest_ea);
     if (!ea) return;
-    u32 words[4];
-    words[0] = handle;
-    words[1] = type;
-    words[2] = font_float_bits(sx);
-    words[3] = font_float_bits(sy);
-    font_store_words(ea, words, 4u);
+    font_store_words4(ea, handle, type, font_float_bits(sx), font_float_bits(sy));
 }
 
 static FontSlot* font_get_slot(CellFont* font)
@@ -1147,10 +1314,8 @@ s32 cellFontSetScalePixel(CellFont* font, float w, float h)
         font_update_stb_scale(slot);
 #endif
     }
-    u32 words[2];
-    words[0] = font_float_bits(w);
-    words[1] = font_float_bits(h);
-    font_store_words(FONT_EA(font) + FONT_O_SCALEX, words, 2u);
+    font_store_words2(FONT_EA(font) + FONT_O_SCALEX,
+                      font_float_bits(w), font_float_bits(h));
 
     return CELL_OK;
 }
@@ -1194,17 +1359,17 @@ s32 cellFontGetHorizontalLayout(CellFont* font, CellFontHorizontalLayout* layout
         effect_height = slot->scale_y;
     }
 
-    u32 words[3];
-    words[0] = font_float_bits(baseline_y);
-    words[1] = font_float_bits(line_height);
-    words[2] = font_float_bits(effect_height);
-    font_store_words(FONT_EA(layout), words, 3u);
+    font_store_words3(FONT_EA(layout),
+                      font_float_bits(baseline_y),
+                      font_float_bits(line_height),
+                      font_float_bits(effect_height));
     return CELL_OK;
 }
 
-/* Fills a HOST metrics struct (and optionally returns the resolved glyph index). */
-static void font_metrics_for_slot(FontSlot* slot, u32 code,
-                                  CellFontGlyphMetrics* metrics, int* out_glyph)
+/* Cold/uncached metrics path: glyph lookup, STB raster metrics and cache
+ * fill.  Keeping it out of line leaves the cached lookup tiny and frame-free. */
+static FONT_NOINLINE void font_metrics_for_slot_slow(
+    FontSlot* slot, u32 code, CellFontGlyphMetrics* metrics, int* out_glyph)
 {
     (void)code;
 #if FONT_HAS_STB
@@ -1212,13 +1377,10 @@ static void font_metrics_for_slot(FontSlot* slot, u32 code,
         u32 scale_bits = slot->stb_scale_bits;
         FontCache* cache = slot->cache;
         FontMetricsEntry* me = NULL;
-        if (FONT_LIKELY(cache != NULL)) {
+        if (cache != NULL) {
             me = &cache->metrics[font_hash_code_scale(code, scale_bits)];
-            if (FONT_LIKELY(me->valid && me->code == code &&
-                               me->scale_bits == scale_bits)) {
+            if (me->valid && me->code == code && me->scale_bits == scale_bits) {
                 *metrics = me->metrics;
-                /* Missing glyphs depend on scale_x, which is not part of the
-                 * cache key; all other fields are cached zeros. */
                 if (PPU_MEM_UNLIKELY(me->glyph == 0))
                     metrics->h_advance = slot->scale_x * 0.5f;
                 if (out_glyph) *out_glyph = me->glyph;
@@ -1274,6 +1436,64 @@ static void font_metrics_for_slot(FontSlot* slot, u32 code,
     metrics->v_advance   = slot->scale_y;
 }
 
+/* Fills a HOST metrics struct (and optionally returns the resolved glyph index). */
+static FONT_NOINLINE void font_metrics_for_slot(FontSlot* slot, u32 code,
+                                  CellFontGlyphMetrics* metrics, int* out_glyph)
+{
+#if FONT_HAS_STB
+    if (FONT_LIKELY(slot->stb_valid)) {
+        FontCache* cache = slot->cache;
+        if (FONT_LIKELY(cache != NULL)) {
+            u32 scale_bits = slot->stb_scale_bits;
+            FontMetricsEntry* me =
+                &cache->metrics[font_hash_code_scale(code, scale_bits)];
+            if (FONT_LIKELY(me->valid && me->code == code &&
+                            me->scale_bits == scale_bits)) {
+                *metrics = me->metrics;
+                /* Missing glyphs depend on scale_x, which is not part of the
+                 * cache key; all other fields are cached zeros. */
+                if (PPU_MEM_UNLIKELY(me->glyph == 0))
+                    metrics->h_advance = slot->scale_x * 0.5f;
+                if (out_glyph) *out_glyph = me->glyph;
+                return;
+            }
+        }
+    }
+#endif
+    font_metrics_for_slot_slow(slot, code, metrics, out_glyph);
+}
+
+/* Vertical metrics are the horizontal block with the bearing/advance pairs
+ * swapped; build packed destination words directly to keep callers free of
+ * an addressable stack struct. */
+static FONT_NOINLINE void font_metrics_store_vertical(
+    CellFontGlyphMetrics* guest_ea, const CellFontGlyphMetrics* h)
+{
+    u32 ea = FONT_EA(guest_ea);
+    if (!ea) return;
+    font_store_words_packed(ea, 8u,
+        (u64)font_float_bits(h->width) |
+            ((u64)font_float_bits(h->height) << 32),
+        (u64)font_float_bits(h->v_bearing_x) |
+            ((u64)font_float_bits(h->v_bearing_y) << 32),
+        (u64)font_float_bits(h->v_advance) |
+            ((u64)font_float_bits(h->h_bearing_x) << 32),
+        (u64)font_float_bits(h->h_bearing_y) |
+            ((u64)font_float_bits(h->h_advance) << 32));
+}
+
+static FONT_NOINLINE s32 font_metrics_get_guest_slow(
+    FontSlot* slot, u32 code, CellFontGlyphMetrics* metrics, int vertical)
+{
+    CellFontGlyphMetrics h;
+    font_metrics_for_slot(slot, code, &h, NULL);
+    if (vertical)
+        font_metrics_store_vertical(metrics, &h);
+    else
+        font_metrics_store(metrics, &h);
+    return CELL_OK;
+}
+
 s32 cellFontGetRenderCharGlyphMetrics(CellFont* font, u32 code,
                                        CellFontGlyphMetrics* metrics)
 {
@@ -1281,10 +1501,23 @@ s32 cellFontGetRenderCharGlyphMetrics(CellFont* font, u32 code,
     if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
     FontSlot* slot = font_get_slot(font);
     if (!slot) return CELL_FONT_ERROR_INVALID_PARAMETER;
-    CellFontGlyphMetrics h;
-    font_metrics_for_slot(slot, code, &h, NULL);
-    font_metrics_store(metrics, &h);
-    return CELL_OK;
+#if FONT_HAS_STB
+    if (FONT_LIKELY(slot->stb_valid)) {
+        FontCache* cache = slot->cache;
+        if (FONT_LIKELY(cache != NULL)) {
+            u32 scale_bits = slot->stb_scale_bits;
+            FontMetricsEntry* me =
+                &cache->metrics[font_hash_code_scale(code, scale_bits)];
+            if (FONT_LIKELY(me->valid && me->code == code &&
+                            me->scale_bits == scale_bits &&
+                            me->glyph != 0)) {
+                font_metrics_store(metrics, &me->metrics);
+                return CELL_OK;
+            }
+        }
+    }
+#endif
+    return font_metrics_get_guest_slow(slot, code, metrics, 0);
 }
 
 s32 cellFontGetRenderCharGlyphMetricsVertical(CellFont* font, u32 code,
@@ -1294,18 +1527,90 @@ s32 cellFontGetRenderCharGlyphMetricsVertical(CellFont* font, u32 code,
     if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
     FontSlot* slot = font_get_slot(font);
     if (!slot) return CELL_FONT_ERROR_INVALID_PARAMETER;
-
-    CellFontGlyphMetrics h;
-    font_metrics_for_slot(slot, code, &h, NULL);
-
-    float tmp;
-    tmp = h.h_bearing_x; h.h_bearing_x = h.v_bearing_x; h.v_bearing_x = tmp;
-    tmp = h.h_bearing_y; h.h_bearing_y = h.v_bearing_y; h.v_bearing_y = tmp;
-    tmp = h.h_advance;   h.h_advance   = h.v_advance;   h.v_advance   = tmp;
-
-    font_metrics_store(metrics, &h);
-    return CELL_OK;
+#if FONT_HAS_STB
+    if (FONT_LIKELY(slot->stb_valid)) {
+        FontCache* cache = slot->cache;
+        if (FONT_LIKELY(cache != NULL)) {
+            u32 scale_bits = slot->stb_scale_bits;
+            FontMetricsEntry* me =
+                &cache->metrics[font_hash_code_scale(code, scale_bits)];
+            if (FONT_LIKELY(me->valid && me->code == code &&
+                            me->scale_bits == scale_bits &&
+                            me->glyph != 0)) {
+                font_metrics_store_vertical(metrics, &me->metrics);
+                return CELL_OK;
+            }
+        }
+    }
+#endif
+    return font_metrics_get_guest_slow(slot, code, metrics, 1);
 }
+
+#if FONT_HAS_STB
+/* Cold/miss bitmap resolution: cache fill, negative cache recording, overflow
+ * fallback and owned rasters all live out of line so the glyph blit hot path
+ * stays compact. */
+static FONT_NOINLINE const u8* font_bitmap_resolve_slow(
+    FontSlot* slot, u32 code, u32 scale_bits, int glyph,
+    int* bw_io, int* bh_io, u8** owned_io)
+{
+    int bw = *bw_io;
+    int bh = *bh_io;
+    const u8* bitmap = NULL;
+    u8* owned = NULL;
+    FontCache* cache = slot->cache;
+
+    if (cache != NULL) {
+        u32 bidx = font_hash_code_scale(code, scale_bits);
+        FontBitmapEntry* be = &cache->bitmaps[bidx];
+        if (bw > 0 && bh > 0 && (u32)bw * (u32)bh <= FONT_BITMAP_MAX) {
+            u32 need = (u32)bw * (u32)bh;
+            if (cache->slab_used + need > FONT_BITMAP_SLAB) {
+                cache->slab_used = 0u;
+                cache->slab_gen++;
+                if (cache->slab_gen == 0u) cache->slab_gen = 1u;
+            }
+            u32 off = cache->slab_used;
+            u8* dst_bmp = cache->slab + off;
+            float scale = slot->stb_scale;
+            stbtt_MakeGlyphBitmap(&slot->stb_info, dst_bmp, bw, bh, bw,
+                                  scale, scale, glyph);
+            cache->slab_used = off + need;
+            be->code = code;
+            be->scale_bits = scale_bits;
+            be->gen = cache->slab_gen;
+            be->off = off;
+            be->bw = bw;
+            be->bh = bh;
+            be->valid = 1u;
+            bitmap = dst_bmp;
+        } else if (bw <= 0 || bh <= 0) {
+            be->code = code;
+            be->scale_bits = scale_bits;
+            be->gen = cache->slab_gen;
+            be->off = 0u;
+            be->bw = 0;
+            be->bh = 0;
+            be->valid = 1u;
+            return NULL;
+        }
+    }
+
+    if (!bitmap) {
+        int bx, by;
+        float scale = slot->stb_scale;
+        owned = stbtt_GetGlyphBitmap(&slot->stb_info, scale, scale,
+                                     glyph, &bw, &bh, &bx, &by);
+        if (!owned) return NULL;
+        bitmap = owned;
+    }
+
+    *bw_io = bw;
+    *bh_io = bh;
+    *owned_io = owned;
+    return bitmap;
+}
+#endif
 
 s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
                                   CellFontRenderSurface* surface,
@@ -1349,43 +1654,13 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
                 bh = be->bh;
                 if (PPU_MEM_UNLIKELY(bw <= 0 || bh <= 0)) goto done;
                 bitmap = cache->slab + be->off;
-            } else if (bw > 0 && bh > 0 && (u32)bw * (u32)bh <= FONT_BITMAP_MAX) {
-                u32 need = (u32)bw * (u32)bh;
-                if (cache->slab_used + need > FONT_BITMAP_SLAB) {
-                    cache->slab_used = 0u;
-                    cache->slab_gen++;
-                    if (cache->slab_gen == 0u) cache->slab_gen = 1u;
-                }
-                u32 off = cache->slab_used;
-                u8* dst_bmp = cache->slab + off;
-                stbtt_MakeGlyphBitmap(&slot->stb_info, dst_bmp, bw, bh, bw, scale, scale, glyph);
-                cache->slab_used = off + need;
-                be->code = code;
-                be->scale_bits = scale_bits;
-                be->gen = cache->slab_gen;
-                be->off = off;
-                be->bw = bw;
-                be->bh = bh;
-                be->valid = 1u;
-                bitmap = dst_bmp;
-            } else if (bw <= 0 || bh <= 0) {
-                be->code = code;
-                be->scale_bits = scale_bits;
-                be->gen = cache->slab_gen;
-                be->off = 0u;
-                be->bw = 0;
-                be->bh = 0;
-                be->valid = 1u;
-                goto done;
             }
         }
 
         if (!bitmap) {
-            int bx, by;
-            owned_bitmap = stbtt_GetGlyphBitmap(&slot->stb_info, scale, scale,
-                                                glyph, &bw, &bh, &bx, &by);
-            if (!owned_bitmap) goto done;
-            bitmap = owned_bitmap;
+            bitmap = font_bitmap_resolve_slow(slot, code, scale_bits, glyph,
+                                              &bw, &bh, &owned_bitmap);
+            if (!bitmap) goto done;
         }
 
         /* Hoist full X/Y clip bounds out of the inner blit loop. */

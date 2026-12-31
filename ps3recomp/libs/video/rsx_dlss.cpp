@@ -48,10 +48,14 @@
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 #  define DLSS_INLINE __forceinline
+#  define DLSS_NOINLINE __declspec(noinline)
+#  define DLSS_COLD
 #  define DLSS_LIKELY(x)   (x)
 #  define DLSS_UNLIKELY(x) (x)
 #else
 #  define DLSS_INLINE inline __attribute__((always_inline))
+#  define DLSS_NOINLINE __attribute__((noinline))
+#  define DLSS_COLD __attribute__((cold))
 #  define DLSS_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define DLSS_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
@@ -98,7 +102,7 @@ inline uint32_t float_bits(float v) { uint32_t b; memcpy(&b, &v, sizeof b); retu
 inline float bits_float(uint32_t b) { float v; memcpy(&v, &b, sizeof v); return v; }
 
 void publish_hot();
-void cfg_load_slow();
+DLSS_NOINLINE DLSS_COLD void cfg_load_slow();
 
 inline void cfg_load()
 {
@@ -283,7 +287,7 @@ DLSS_INLINE float mip_bias_fast()
     return bits_float((uint32_t)v);
 }
 
-void fail(const char* what, long long code)
+DLSS_NOINLINE DLSS_COLD void fail(const char* what, long long code)
 {
     fprintf(stderr, "%s %s failed (0x%llX) -- %s off for this run%c", TAG, what, (unsigned long long)code, g.backend ? "FSR" : "DLSS", 10);
     s_failed = 1;
@@ -384,20 +388,41 @@ inline uint64_t mix64(uint64_t h)
     h ^= h >> 27; h *= 0x94d049bb133111ebULL;
     return h ^ (h >> 31);
 }
+inline uint64_t load_u64(const float* p)
+{
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
 inline uint64_t hash_cam64(const float* c263)
 {
-    uint64_t w[8];
-    memcpy(w, c263, 64);
+    const uint64_t w0 = load_u64(c263 + 0),  w1 = load_u64(c263 + 2),
+                   w2 = load_u64(c263 + 4),  w3 = load_u64(c263 + 6),
+                   w4 = load_u64(c263 + 8),  w5 = load_u64(c263 + 10),
+                   w6 = load_u64(c263 + 12), w7 = load_u64(c263 + 14);
     uint64_t h = 1469598103934665603ULL;
-    for (int i = 0; i < 8; i++) h = (h ^ w[i]) * 1099511628211ULL;
+    h = (h ^ w0) * 1099511628211ULL;
+    h = (h ^ w1) * 1099511628211ULL;
+    h = (h ^ w2) * 1099511628211ULL;
+    h = (h ^ w3) * 1099511628211ULL;
+    h = (h ^ w4) * 1099511628211ULL;
+    h = (h ^ w5) * 1099511628211ULL;
+    h = (h ^ w6) * 1099511628211ULL;
+    h = (h ^ w7) * 1099511628211ULL;
     return mix64(h);
 }
 inline uint64_t hash_obj60(const float* c256, uint32_t vs_hash, uint32_t fp_addr, uint32_t vcount)
 {
-    uint64_t w[6];
-    memcpy(w, c256, 48);
+    const uint64_t w0 = load_u64(c256 + 0), w1 = load_u64(c256 + 2),
+                   w2 = load_u64(c256 + 4), w3 = load_u64(c256 + 6),
+                   w4 = load_u64(c256 + 8), w5 = load_u64(c256 + 10);
     uint64_t h = 1469598103934665603ULL;
-    for (int i = 0; i < 6; i++) h = (h ^ w[i]) * 1099511628211ULL;
+    h = (h ^ w0) * 1099511628211ULL;
+    h = (h ^ w1) * 1099511628211ULL;
+    h = (h ^ w2) * 1099511628211ULL;
+    h = (h ^ w3) * 1099511628211ULL;
+    h = (h ^ w4) * 1099511628211ULL;
+    h = (h ^ w5) * 1099511628211ULL;
     h = (h ^ ((uint64_t)vs_hash | ((uint64_t)fp_addr << 32))) * 1099511628211ULL;
     h = (h ^ (uint64_t)vcount) * 1099511628211ULL;
     return mix64(h);
@@ -615,12 +640,14 @@ void cam_finish(Batch& b)
                 for (int k = 0; k < 3; k++) b.delta[k] = (float)(s[k] / (double)n);
                 b.delta_valid = 1;
             }
-            static int nlog = 0;
-            if (nlog < 12 || (nlog % 600) == 0)
+            static int nlog = 0, nlog_next = 600;
+            const int do_log = nlog < 12 || nlog == nlog_next;
+            if (nlog == nlog_next) nlog_next += 600;
+            nlog++;
+            if (do_log)
                 fprintf(stderr, "[DLSS] camera: %s, moved %s (%.2f %.2f %.2f cm; %zu of %zu matched objects agree)%c",
                         b.cam_valid ? "found" : "NOT found", b.delta_valid ? "ok" : "UNKNOWN",
                         b.delta[0], b.delta[1], b.delta[2], bn, nd, 10);
-            nlog++;
         }
     }
     s_obj_prev.swap(s_obj_cur); s_obj_cur.clear();
@@ -635,7 +662,7 @@ std::vector<ProbeDraw> s_pd;
 std::map<int, std::string> s_pvs;
 uint32_t s_pframe = 0xFFFFFFFFu; uint32_t s_pq = 0; int s_pstate = 0, s_pskip = 0;
 
-void probe_write()
+DLSS_NOINLINE DLSS_COLD void probe_write()
 {
     FILE* f = fopen("dlss_probe.txt", "w");
     if (!f) return;
@@ -658,7 +685,7 @@ void probe_write()
     fprintf(stderr, "[DLSS] probe: wrote dlss_probe.txt (%zu draws) and %zu vertex programs%c", s_pd.size(), s_pvs.size(), 10);
 }
 
-void probe_draw(const rsx_dlss_draw_info* di, int q)
+DLSS_NOINLINE DLSS_COLD void probe_draw(const rsx_dlss_draw_info* di, int q)
 {
     if (di->frame != s_pframe) {
         if (s_pstate == 1 && !s_pd.empty()) { probe_write(); s_pstate = 2; s_pd.clear(); }
@@ -735,19 +762,21 @@ ID3D12Resource* make_tex(DXGI_FORMAT fmt, uint32_t w, uint32_t h, D3D12_RESOURCE
        last frame), .y signed: > 0 = last frame had something nearer there (this point was hidden behind it) */ \
     "float2 zerr(float2 pos, float zq) {\n" \
     "  if (pos.x < 0 || pos.y < 0 || pos.x >= dims.x || pos.y >= dims.y) return float2(-1, 0);\n" \
-    "  int2 i = (int2)floor(pos - 0.5); float2 b = float2(1e9, 0);\n" \
+    "  int2 i = (int2)floor(pos - 0.5);\n" \
+    "  const int2 imax = int2(dims.xy) - 1;\n" \
+    "  float2 b = float2(1e9, 0);\n" \
     "  [unroll] for (int k = 0; k < 4; k++) {\n" \
-    "    float zp = pz.Load(int3(clamp(i + int2(k & 1, k >> 1), int2(0, 0), int2(dims.xy) - 1), 0));\n" \
+    "    float zp = pz.Load(int3(clamp(i + int2(k & 1, k >> 1), int2(0, 0), imax), 0));\n" \
     "    float s = (zq - zp) / max(1.0 - zp, 1e-7);\n" \
-    "    if (abs(s) < b.x) b = float2(abs(s), s);\n" \
+    "    float a = abs(s);\n" \
+    "    if (a < b.x) b = float2(a, s);\n" \
     "  }\n" \
     "  return b;\n" \
     "}\n" \
     /* camera reprojection of the pixel id (depth z): .xy motion (px, last frame - this frame, unjittered), .z the  \
        depth it had last frame, .w 0 if it was behind the camera. The sample at a pixel centre was rasterized with  \
        the jitter added, so its unjittered position is centre - jitter. */ \
-    "float4 reproj(uint2 id, float z) {\n" \
-    "  float2 pc = (float2(id) + 0.5) - dims.zw;\n" \
+    "float4 reproj_pc(float2 pc, float z) {\n" \
     "  float4 p = float4(pc.x / dims.x * 2.0 - 1.0, 1.0 - pc.y / dims.y * 2.0, z, 1.0);\n" \
     "  float4 w = float4(dot(ic0, p), dot(ic1, p), dot(ic2, p), dot(ic3, p));\n" \
     "  float4 q = float4(dot(pv0, w), dot(pv1, w), dot(pv2, w), dot(pv3, w));\n" \
@@ -755,15 +784,18 @@ ID3D12Resource* make_tex(DXGI_FORMAT fmt, uint32_t w, uint32_t h, D3D12_RESOURCE
     "  float2 n = q.xy / q.w;\n" \
     "  return float4(float2((n.x * 0.5 + 0.5) * dims.x, (0.5 - n.y * 0.5) * dims.y) - pc, q.z / q.w, 1);\n" \
     "}\n" \
+    "float4 reproj(uint2 id, float z) {\n" \
+    "  return reproj_pc((float2(id) + 0.5) - dims.zw, z);\n" \
+    "}\n" \
     /* the vector to use: the camera's, unless this point would have been in front of what last frame shows there  \
        (so it moved) while 'moved with the camera' (zero motion, same depth) fits -- the player character the camera \
        follows. Where last frame had something nearer in front, the point is newly visible and the camera's vector \
        is right. .z: 0 camera (fits), 1 zero motion, 2 camera (nothing fits: animated/moving), 3 camera (newly visible) */ \
     "float3 pick(uint2 id, float z) {\n" \
-    "  float4 r = reproj(id, z);\n" \
+    "  float2 pc = (float2(id) + 0.5) - dims.zw;\n" \
+    "  float4 r = reproj_pc(pc, z);\n" \
     "  if (r.w == 0) return float3(0, 0, 2);\n" \
     "  if (z >= 1.0 || opt.x < 1.5) return float3(r.xy, 0);\n" \
-    "  float2 pc = (float2(id) + 0.5) - dims.zw;\n" \
     "  float2 ec = zerr(pc + r.xy + opt.zw, r.z);\n" \
     "  if (ec.x < 0.02) return float3(r.xy, 0);\n" \
     "  if (ec.y > 0.0) return float3(r.xy, 3);\n" \
@@ -781,7 +813,8 @@ const char* kCS =
     "  if (id.x >= (uint)dims.x || id.y >= (uint)dims.y) return;\n"
     "  float z = zt.Load(int3(id.xy, 0));\n"
     "  dz[id.xy] = z;\n"
-    "  mv[id.xy] = opt.x > 0.5 ? pick(id.xy, z).xy : float2(0, 0);\n"
+    "  if (opt.x > 0.5) mv[id.xy] = pick(id.xy, z).xy;\n"
+    "  else mv[id.xy] = float2(0, 0);\n"
     "}\n";
 
 /* DLSS_DEBUG=mv: motion vectors as colour (red = x, green = y, 8 px = full); DLSS_DEBUG=depth: the depth DLSS
@@ -814,7 +847,7 @@ const char* kCSDbg =
     /* this pixel's sample, unjittered, moved by its vector, re-jittered with last frame's jitter (opt.zw) */
     "    float2 m = opt.y > 3.5 ? float2(0, 0) : mv[r];\n"
     "    float2 q = float2(r) + m - dims.zw + opt.zw;\n"
-    "    int2 i = (int2)floor(q); float2 f = q - floor(q);\n"
+    "    float2 qf = floor(q); int2 i = (int2)qf; float2 f = q - qf;\n"
     "    float4 p = lerp(lerp(ld(i), ld(i + int2(1, 0)), f.x), lerp(ld(i + int2(0, 1)), ld(i + int2(1, 1)), f.x), f.y);\n"
     "    o[id.xy] = float4(saturate(abs(sc.Load(int3(r, 0)).rgb - p.rgb) * 4.0), 1);\n"
     "    return;\n"
@@ -836,11 +869,14 @@ const char* kCSMerge =
     "[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
     "  if (id.x >= (uint)outd.x || id.y >= (uint)outd.y) return;\n"
     "  float2 p = (float2(id.xy) + 0.5) * dims.xy / outd.xy - 0.5;\n"
-    "  int2 i = (int2)floor(p); float2 f = p - floor(p);\n"
+    "  float2 pf = floor(p); int2 i = (int2)pf;\n"
+    "  float fx = p.x - pf.x, fy = p.y - pf.y;\n"
+    "  const float wx0 = 1.0 - fx, wx1 = fx, wy0 = 1.0 - fy, wy1 = fy;\n"
+    "  const int2 imax = int2(dims.xy) - 1;\n"
     "  float a = 0.0; float3 c = 0.0;\n"
     "  [unroll] for (int k = 0; k < 4; k++) {\n"
-    "    int2 t = clamp(i + int2(k & 1, k >> 1), int2(0, 0), int2(dims.xy) - 1);\n"
-    "    float w = ((k & 1) ? f.x : 1.0 - f.x) * ((k >> 1) ? f.y : 1.0 - f.y);\n"
+    "    int2 t = clamp(i + int2(k & 1, k >> 1), int2(0, 0), imax);\n"
+    "    float w = ((k & 1) ? wx1 : wx0) * ((k >> 1) ? wy1 : wy0);\n"
     "    float4 s = sc.Load(int3(t, 0)), h = hu.Load(int3(t, 0));\n"
     "    a += any(abs(s.rgb - h.rgb) > 0.5 / 255.0) ? w : 0.0;\n"
     "    c += w * h.rgb;\n"
@@ -857,11 +893,15 @@ const char* kCSBlit =
     "[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
     "  if (id.x >= (uint)outd.x || id.y >= (uint)outd.y) return;\n"
     "  float2 p = (float2(id.xy) + 0.5) * dims.xy / outd.xy - 0.5;\n"
-    "  int2 i = (int2)floor(p); float2 f = p - floor(p);\n"
+    "  float2 pf = floor(p); int2 i = (int2)pf;\n"
+    "  float fx = p.x - pf.x, fy = p.y - pf.y;\n"
+    "  const float wx0 = 1.0 - fx, wx1 = fx, wy0 = 1.0 - fy, wy1 = fy;\n"
+    "  const int2 imax = int2(dims.xy) - 1;\n"
     "  float3 c = 0.0;\n"
     "  [unroll] for (int k = 0; k < 4; k++) {\n"
-    "    int2 t = clamp(i + int2(k & 1, k >> 1), int2(0, 0), int2(dims.xy) - 1);\n"
-    "    c += ((k & 1) ? f.x : 1.0 - f.x) * ((k >> 1) ? f.y : 1.0 - f.y) * hu.Load(int3(t, 0)).rgb;\n"
+    "    int2 t = clamp(i + int2(k & 1, k >> 1), int2(0, 0), imax);\n"
+    "    float w = ((k & 1) ? wx1 : wx0) * ((k >> 1) ? wy1 : wy0);\n"
+    "    c += w * hu.Load(int3(t, 0)).rgb;\n"
     "  }\n"
     "  o[id.xy] = float4(c, 1);\n"
     "}\n";
@@ -1027,7 +1067,7 @@ int s_feat_mode = 0;
 void ffx_message(uint32_t type, const wchar_t* m)
 {
     static int n = 0;
-    if (n++ < 40) fprintf(stderr, "[FSR] %s: %ls%c", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", m, 10);
+    if (n < 40) { n++; fprintf(stderr, "[FSR] %s: %ls%c", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", m, 10); }
 }
 const char* s_ffx_provider = "?";
 int ffx_create()
@@ -1246,7 +1286,7 @@ int rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, uint
 void rsx_dlss_jitter_ndc(float* dx, float* dy)
 {
     if (DLSS_UNLIKELY((s_hot_bits.load(std::memory_order_acquire) & kHotJitter) == 0u)) return;
-    if (DLSS_UNLIKELY(s_ndc_w != s_render_w || s_ndc_h != s_render_h)) ensure_jitter_ndc();
+    if (DLSS_UNLIKELY(((s_ndc_w ^ s_render_w) | (s_ndc_h ^ s_render_h)) != 0u)) ensure_jitter_ndc();
     const uint32_t idx = s_rec_jphase;
     *dx += s_halton_ndc[idx][0];              /* geometry moves +jx px right ...  */
     *dy += s_halton_ndc[idx][1];              /* ... and +jy px down (NDC y is up) */
@@ -1287,7 +1327,7 @@ void rsx_dlss_handoff(int present)
     s_rec.composite = 0xFFFFFFFFu;
     if (present) {
         s_rec_jidx++;
-        s_rec_jphase = s_rec_jidx % s_jphases;
+        if (++s_rec_jphase >= s_jphases) s_rec_jphase = 0;
         s_rec = Batch();
         s_zeta_votes.clear();
     }
@@ -1302,12 +1342,12 @@ static int capture_ok(ID3D12Resource* src, const char* what)
 {
     const D3D12_RESOURCE_DESC d = src->GetDesc();
     if (d.Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
-        static int n = 0; if (n++ < 2) fprintf(stderr, "[DLSS] %s format %d is not RGBA8 -- not used%c", what, (int)d.Format, 10);
+        static int n = 0; if (n < 2) { n++; fprintf(stderr, "[DLSS] %s format %d is not RGBA8 -- not used%c", what, (int)d.Format, 10); }
         return 0;
     }
     if ((uint32_t)d.Width != s_render_w || d.Height != s_render_h) {
-        static int n = 0; if (n++ < 2) fprintf(stderr, "[DLSS] %s is %ux%u, not the render size %ux%u -- not used%c", what,
-                                               (uint32_t)d.Width, d.Height, s_render_w, s_render_h, 10);
+        static int n = 0; if (n < 2) { n++; fprintf(stderr, "[DLSS] %s is %ux%u, not the render size %ux%u -- not used%c", what,
+                                               (uint32_t)d.Width, d.Height, s_render_w, s_render_h, 10); }
         return 0;
     }
     return build_pipeline() && ensure_resources();
@@ -1365,6 +1405,19 @@ namespace {
 int s_hist_ok = 0;   /* DLSS history belongs to an unbroken run of gameplay frames */
 int s_last_reset = 1; float s_last_dt = 16.6f;   /* this frame's upscaler reset flag and frame time, for frame generation */
 
+DLSS_NOINLINE DLSS_COLD void log_first_upscaler_frame(uint32_t qualifying, uint32_t zeta,
+                                                      uint32_t w, uint32_t h, uint32_t ow, uint32_t oh)
+{
+    fprintf(stderr, "%s first %s frame (%u jittered draws, depth 0x%X, %ux%u -> %ux%u)%c",
+            TAG, name_of(s_feat_mode), qualifying, zeta, w, h, ow, oh, 10);
+}
+#ifdef PS3RECOMP_FFX
+DLSS_NOINLINE DLSS_COLD void log_first_fsr_camera(float nearp, float farp, float fov)
+{
+    fprintf(stderr, "[FSR] camera: near %.3f, far %.1f, vertical fov %.1f deg%c", nearp, farp, fov * 57.29578f, 10);
+}
+#endif
+
 void bind_compute(ID3D12GraphicsCommandList* cl, const float* k)
 {
     ID3D12DescriptorHeap* heaps[] = { s_heap };
@@ -1409,7 +1462,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     const uint32_t w = s_render_w, h = s_render_h, ow = s_out_w, oh = s_out_h;
     if (s_exec.qualifying < 50) { s_hist_ok = 0; s_zsnap = 0; return 0; }   /* menus, loading screens, video */
     if (!s_zsnap || !s_zcopy) {
-        static int n = 0; if (n++ < 3) fprintf(stderr, "[DLSS] no scene depth snapshot this frame -- skipped%c", 10);
+        static int n = 0; if (n < 3) { n++; fprintf(stderr, "[DLSS] no scene depth snapshot this frame -- skipped%c", 10); }
         s_hist_ok = 0; return 0;
     }
     if (up && !s_fsnap) { s_hist_ok = 0; return 0; }   /* no finished frame to merge the HUD from */
@@ -1428,7 +1481,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
             barrier(cl, s_hud, s_hud_st, D3D12_RESOURCE_STATE_COPY_SOURCE);
             barrier(cl, s_in, s_in_st, D3D12_RESOURCE_STATE_COPY_DEST);
             cl->CopyResource(s_in, s_hud);
-            static int n = 0; if (n++ < 3) fprintf(stderr, "[DLSS] no pre-HUD snapshot this frame -- HUD included%c", 10);
+            static int n = 0; if (n < 3) { n++; fprintf(stderr, "[DLSS] no pre-HUD snapshot this frame -- HUD included%c", 10); }
         }
         barrier(cl, s_hud, s_hud_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     } else {
@@ -1441,7 +1494,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
         } else {
             barrier(cl, s_in, s_in_st, D3D12_RESOURCE_STATE_COPY_DEST);
             cl->CopyResource(s_in, bb);
-            static int n = 0; if (n++ < 3) fprintf(stderr, "[DLSS] no pre-HUD snapshot this frame -- HUD included%c", 10);
+            static int n = 0; if (n < 3) { n++; fprintf(stderr, "[DLSS] no pre-HUD snapshot this frame -- HUD included%c", 10); }
         }
         barrier(cl, bb, bb_st, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
@@ -1497,7 +1550,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     if (g.backend) {
         float nearp = 10.0f, farp = 100000.0f, fov = 1.0f;
         if (s_exec.cam_valid) cam_planes(s_exec.cam, &nearp, &farp, &fov);
-        { static int n = 0; if (n++ == 0) fprintf(stderr, "[FSR] camera: near %.3f, far %.1f, vertical fov %.1f deg%c", nearp, farp, fov * 57.29578f, 10); }
+        { static int n = 0; if (DLSS_UNLIKELY(n == 0)) { n = 1; log_first_fsr_camera(nearp, farp, fov); } }
         ffxDispatchDescUpscale d = {};
         d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
         d.commandList = cl;
@@ -1516,7 +1569,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
         d.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
         const ffxReturnCode_t r = p_ffxDispatch(&s_ffx, &d.header);
         if (r != FFX_API_RETURN_OK) {
-            static int n = 0; if (n++ < 5) fprintf(stderr, "[FSR] dispatch failed (%u)%c", (unsigned)r, 10);
+            static int n = 0; if (n < 5) { n++; fprintf(stderr, "[FSR] dispatch failed (%u)%c", (unsigned)r, 10); }
             s_hist_ok = 0;
             return 0;
         }
@@ -1534,7 +1587,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
         ep.InFrameTimeDeltaInMsec = dt_ms;
         NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSS_EXT(cl, s_feature, s_params, &ep);
         if (NVSDK_NGX_FAILED(r)) {
-            static int n = 0; if (n++ < 5) fprintf(stderr, "[DLSS] evaluate failed (0x%X)%c", (unsigned)r, 10);
+            static int n = 0; if (n < 5) { n++; fprintf(stderr, "[DLSS] evaluate failed (0x%X)%c", (unsigned)r, 10); }
             s_hist_ok = 0;
             return 0;
         }
@@ -1590,8 +1643,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
 
     if (s_exec.cam_valid) { memcpy(s_prev_cam, s_exec.cam, 64); s_prev_cam_valid = 1; } else s_prev_cam_valid = 0;
     s_hist_ok = 1;
-    { static int n = 0; if (n++ == 0) fprintf(stderr, "%s first %s frame (%u jittered draws, depth 0x%X, %ux%u -> %ux%u)%c",
-                                              TAG, name_of(s_feat_mode), s_exec.qualifying, s_exec.zeta, w, h, ow, oh, 10); }
+    { static int n = 0; if (DLSS_UNLIKELY(n == 0)) { n = 1; log_first_upscaler_frame(s_exec.qualifying, s_exec.zeta, w, h, ow, oh); } }
     return 1;
 }
 } // namespace
@@ -1620,7 +1672,7 @@ void fg_frame(ID3D12GraphicsCommandList* cl, int ran)
     c.generationRect.left = 0; c.generationRect.top = 0; c.generationRect.width = (int32_t)s_out_w; c.generationRect.height = (int32_t)s_out_h;
     c.frameID = s_fg_frame;
     ffxReturnCode_t r = p_ffxConfigure(&s_fg, &c.header);
-    if (r != FFX_API_RETURN_OK) { static int n = 0; if (n++ < 5) fprintf(stderr, "[FSR] frame generation configure failed (%u)%c", (unsigned)r, 10); return; }
+    if (r != FFX_API_RETURN_OK) { static int n = 0; if (n < 5) { n++; fprintf(stderr, "[FSR] frame generation configure failed (%u)%c", (unsigned)r, 10); } return; }
     if (!on) return;
 
     /* the generation inputs: this frame's depth and motion vectors (render size), jitter and camera */
@@ -1650,8 +1702,8 @@ void fg_frame(ID3D12GraphicsCommandList* cl, int ran)
         for (int i = 0; i < 3; i++) d.cameraPosition[i] = s_cam_pos[i];
     }
     r = p_ffxDispatch(&s_fg, &d.header);
-    if (r != FFX_API_RETURN_OK) { static int n = 0; if (n++ < 5) fprintf(stderr, "[FSR] frame generation prepare failed (%u)%c", (unsigned)r, 10); }
-    { static int n = 0; if (n++ == 0) fprintf(stderr, "[FSR] frame generation running (%s, HUD-less image %s)%c", s_fg_provider, s_hudless_ok ? "yes" : "no", 10); }
+    if (r != FFX_API_RETURN_OK) { static int n = 0; if (n < 5) { n++; fprintf(stderr, "[FSR] frame generation prepare failed (%u)%c", (unsigned)r, 10); } }
+    { static int n = 0; if (DLSS_UNLIKELY(n == 0)) { n = 1; fprintf(stderr, "[FSR] frame generation running (%s, HUD-less image %s)%c", s_fg_provider, s_hudless_ok ? "yes" : "no", 10); } }
 }
 } // namespace
 #endif
@@ -1727,7 +1779,7 @@ extern "C" void rsx_dlss_frame_end(ID3D12GraphicsCommandList* cl, ID3D12Resource
     if (!active_fast() || !cl || !bb || !w || !h) return;
     (void)zeta; (void)zeta_state;   /* the frame-end depth is the HUD's; the snapshot holds the scene */
     if (w != s_out_w || h != s_out_h) {
-        static int n = 0; if (n++ < 3) fprintf(stderr, "[DLSS] backbuffer %ux%u is not the output size %ux%u -- skipped%c", w, h, s_out_w, s_out_h, 10);
+        static int n = 0; if (n < 3) { n++; fprintf(stderr, "[DLSS] backbuffer %ux%u is not the output size %ux%u -- skipped%c", w, h, s_out_w, s_out_h, 10); }
         return;
     }
     const int ran = dlss_frame(cl, bb);

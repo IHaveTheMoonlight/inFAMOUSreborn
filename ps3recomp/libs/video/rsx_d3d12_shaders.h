@@ -40,7 +40,6 @@ static const char s_vs_basic_hlsl[] =
 
 static const char s_ps_basic_hlsl[] =
     "struct PSInput {\n"
-    "    float4 position : SV_POSITION;\n"
     "    float4 color    : COLOR;\n"
     "};\n"
     "float4 main(PSInput input) : SV_TARGET {\n"
@@ -96,7 +95,6 @@ static const char s_ps_textured_hlsl[] =
     "Texture2D    tex0 : register(t0);\n"
     "SamplerState samp0 : register(s0);\n"
     "struct PSInput {\n"
-    "    float4 position : SV_POSITION;\n"
     "    float2 texcoord : TEXCOORD;\n"
     "};\n"
     "float4 main(PSInput input) : SV_TARGET {\n"

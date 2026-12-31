@@ -18,6 +18,7 @@
 #  include <intrin.h>
 #  define RSX_GETENV_INLINE __forceinline
 #  define RSX_GETENV_NOINLINE __declspec(noinline)
+#  define RSX_GETENV_ALIGN __declspec(align(64))
 #  define RSX_GETENV_LIKELY(x)   (x)
 #  define RSX_GETENV_UNLIKELY(x) (x)
 static RSX_GETENV_INLINE const char* rsx_env_load_key(const char* volatile* p)
@@ -41,7 +42,8 @@ static RSX_GETENV_INLINE void rsx_env_store_key(const char* volatile* p, const c
 }
 #else
 #  define RSX_GETENV_INLINE inline __attribute__((always_inline))
-#  define RSX_GETENV_NOINLINE __attribute__((noinline, unused))
+#  define RSX_GETENV_NOINLINE __attribute__((noinline, cold, unused))
+#  define RSX_GETENV_ALIGN __attribute__((aligned(64)))
 #  if defined(__GNUC__) || defined(__clang__)
 #    define RSX_GETENV_LIKELY(x)   __builtin_expect(!!(x), 1)
 #    define RSX_GETENV_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -71,8 +73,10 @@ struct RsxEnvEntry {
     const char* volatile key;   /* 0 empty, 1 filling, else literal address */
     char* val;
 };
-/* Zero-initialised, no lazy-init branch; per-TU static (internal linkage). */
-static struct RsxEnvEntry rsx_env_entries[RSX_GETENV_CACHE_SIZE];
+typedef struct RsxEnvEntry RsxEnvEntry;
+/* Zero-initialised, no lazy-init branch; per-TU static (internal linkage) and
+ * cache-line aligned so the first probe never straddles a line. */
+static RSX_GETENV_ALIGN RsxEnvEntry rsx_env_entries[RSX_GETENV_CACHE_SIZE];
 
 /* Cold path: collision probing, first fill, or a full table. Kept out of line
  * so the per-call-site inline probe stays tiny. */
@@ -107,7 +111,7 @@ static RSX_GETENV_INLINE char* rsx_cached_getenv(const char* name)
     /* Multiplicative hash over the whole pointer, using the high product bits:
      * string literals in a translation unit sit close together, so mixing the
      * full address spreads them much better than the low 10 address bits. */
-    const uint32_t h = (uint32_t)((uintptr_t)name * (uintptr_t)2654435761u);
+    const uint32_t h = (uint32_t)(uintptr_t)name * UINT32_C(2654435761);
     const unsigned start = (unsigned)(h >> 22) & (RSX_GETENV_CACHE_SIZE - 1u);
     struct RsxEnvEntry* const e = &rsx_env_entries[start];
     const char* const kk = rsx_env_load_key(&e->key);

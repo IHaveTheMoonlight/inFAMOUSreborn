@@ -23,7 +23,7 @@ static RSX_PARTICLE_INLINE void rsx_particle_size(unsigned* w, unsigned* h, int 
     if (RSX_PARTICLE_LIKELY(!enabled)) return;
     if (RSX_PARTICLE_UNLIKELY(((display_w ^ 1280u) | (display_h ^ 720u) |
                                (*w ^ 512u) | (*h ^ 288u)) != 0u)) return;
-    *w = display_w;
-    *h = display_h;
+    *w = 1280u;
+    *h = 720u;
 }
 #endif

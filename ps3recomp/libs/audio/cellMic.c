@@ -22,10 +22,13 @@
 
 #if defined(_MSC_VER)
   #define MIC_ALIGN64 __declspec(align(64))
+  #define MIC_HOT_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
   #define MIC_ALIGN64 __attribute__((aligned(64)))
+  #define MIC_HOT_NOINLINE __attribute__((noinline))
 #else
   #define MIC_ALIGN64
+  #define MIC_HOT_NOINLINE
 #endif
 
 /* Init flag and cached opt-in trace flag share one cache line. */
@@ -83,11 +86,13 @@ static PPU_MEM_NOINLINE s32 mic_cold_open(int trace, s32 devNum)
     return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
 }
 
-/* Shared out-of-line guest zero store: keeps the probe/read stubs from
- * duplicating the inline vm_write32 coherency path. */
-static PPU_MEM_NOINLINE void mic_store_zero32(u32 ea)
+/* Shared out-of-line guest zero store returning the API status: callers
+ * tail-call it so success paths stay frameless and share one coherency path.
+ * It sits on the ordinary success path, so keep it out of the cold partition. */
+static MIC_HOT_NOINLINE s32 mic_store_zero32_ret(u32 ea, s32 ret)
 {
     vm_write32(ea, 0);
+    return ret;
 }
 
 /* API */
@@ -141,12 +146,11 @@ s32 cellMicStop(s32 devNum)
 
 s32 cellMicRead(s32 devNum, void* data, u32 maxBytes, u32* readBytes)
 {
-    (void)data; (void)maxBytes;
-    /* Same guest zero-store contract as GetSignalState (its status is ignored,
-     * Read still reports DEVICE_NOT_FOUND). */
-    if (readBytes)
-        (void)cellMicGetSignalState(devNum, (s32*)readBytes);
-    return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
+    (void)devNum; (void)data; (void)maxBytes;
+    if (PPU_MEM_UNLIKELY(!readBytes))
+        return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
+    return mic_store_zero32_ret((u32)(uintptr_t)readBytes,
+                                (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND);
 }
 
 s32 cellMicGetDeviceAttr(s32 devNum, CellMicDeviceAttr* attr)
@@ -170,9 +174,11 @@ s32 cellMicIsOpen(s32 devNum)
 
 s32 cellMicGetType(s32 devNum, s32* type)
 {
-    /* Identical stub contract to GetSignalState: both write zero on a valid
-     * out-pointer, so tail-call it instead of duplicating the guest store. */
-    return cellMicGetSignalState(devNum, type);
+    /* Identical stub contract to GetSignalState: write zero on a valid
+     * out-pointer and report success. */
+    (void)devNum;
+    if (PPU_MEM_UNLIKELY(!type)) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
+    return mic_store_zero32_ret((u32)(uintptr_t)type, CELL_OK);
 }
 
 s32 cellMicSetNotifyCallback(CellMicCallback callback, void* arg)
@@ -187,8 +193,7 @@ s32 cellMicGetSignalState(s32 devNum, s32* signalState)
 {
     (void)devNum;
     if (PPU_MEM_UNLIKELY(!signalState)) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
-    mic_store_zero32((u32)(uintptr_t)signalState);
-    return CELL_OK;
+    return mic_store_zero32_ret((u32)(uintptr_t)signalState, CELL_OK);
 }
 
 s32 cellMicSetSignalAttr(s32 devNum, u32 attr, u32 value)

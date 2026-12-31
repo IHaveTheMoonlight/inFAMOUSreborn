@@ -142,12 +142,15 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 #if defined(__GNUC__) || defined(__clang__)
   #define AUDIO_UNUSED __attribute__((unused))
   #define AUDIO_NOINLINE __attribute__((noinline))
+  #define AUDIO_ALWAYS_INLINE inline __attribute__((always_inline))
 #elif defined(_MSC_VER)
   #define AUDIO_UNUSED
   #define AUDIO_NOINLINE __declspec(noinline)
+  #define AUDIO_ALWAYS_INLINE __forceinline
 #else
   #define AUDIO_UNUSED
   #define AUDIO_NOINLINE
+  #define AUDIO_ALWAYS_INLINE inline
 #endif
 
 /* Per-port audio buffer allocated on the host side.
@@ -2118,6 +2121,14 @@ static AUDIO_UNUSED inline void audio_dot_energy_stride2_stereo_d(const float* a
     *out_eb  = r.eb;
 }
 
+/* Only candidates that survive the squared-correlation filter need the
+ * expensive normalised score (and sqrt); keep that tail out of line so the
+ * reject path inlines cheaply into every search loop. */
+static AUDIO_NOINLINE float audio_nc_score(double c, double e, double et, float bestc)
+{
+    const float nc = (float)(c / sqrt(e * et));
+    return nc > bestc ? nc : bestc;
+}
 /* Returns the improved correlation (strictly > bestc) or bestc unchanged.
  * Returning the value avoids an address-taken local at every search step. */
 static inline float audio_nc_better(double c, double e, double et, float bestc)
@@ -2131,8 +2142,7 @@ static inline float audio_nc_better(double c, double e, double et, float bestc)
     } else if (b == 0.0 && c < 0.0) {
         return bestc;
     }
-    const float nc = (float)(c / sqrt(e * et));
-    return nc > bestc ? nc : bestc;
+    return audio_nc_score(c, e, et, bestc);
 }
 
 /* v60 elastic consumption: a port that was playing (non-zero blocks recently) whose
@@ -2230,14 +2240,18 @@ static inline int audio_plc_on(void)
     if (__builtin_expect(on < 0, 0)) return audio_plc_on_resolve(&on);
     return on;
 }
-static PPU_MEM_NOINLINE int audio_plc_mode(void)
+static PPU_MEM_NOINLINE int audio_plc_mode_resolve(int* cache)
+{
+    const char* e = getenv("AUDIO_PLC_MODE"); int m = e ? atoi(e) : 3; if (m < 1 || m > 3) m = 3;
+    *cache = m;
+    fprintf(stderr, "[audio] v147 PLC %s, mode %d (%s)\n", audio_plc_on() ? "on" : "OFF", m,
+            m == 3 ? "block repeat + crossfade" : m == 2 ? "v146 pitch loop" : "v145 reverse fade");
+    return m;
+}
+static inline int audio_plc_mode(void)
 {
     static int m = -1;
-    if (__builtin_expect(m < 0, 0)) {
-        const char* e = getenv("AUDIO_PLC_MODE"); m = e ? atoi(e) : 3; if (m < 1 || m > 3) m = 3;
-        fprintf(stderr, "[audio] v147 PLC %s, mode %d (%s)\n", audio_plc_on() ? "on" : "OFF", m,
-                m == 3 ? "block repeat + crossfade" : m == 2 ? "v146 pitch loop" : "v145 reverse fade");
-    }
+    if (__builtin_expect(m < 0, 0)) return audio_plc_mode_resolve(&m);
     return m;
 }
 /* Diagnostics opt-in; cached once on the mixer thread (no getenv in hot loops). */
@@ -2313,7 +2327,7 @@ static inline u32 audio_cons_block_lag(const AudioPortSlot* port, u32 nblock, u3
 /* Single-pass SIMD classification, packed result: bit 0 = all floats are
  * +0.0 or -0.0 (empty/consumed), bit 1 = all words equal the unwritten BE
  * sentinel (0x80u). Early-outs on the first nonzero sample. */
-static int audio_block_classify_bits(const float* src, u32 nfloats)
+static int audio_block_classify_bits_scan(const float* src, u32 nfloats)
 {
     const u32* w = (const u32*)src;
     u32 i = 0;
@@ -2450,6 +2464,17 @@ static int audio_block_classify_bits(const float* src, u32 nfloats)
     return (not_sent == 0) ? 3 : 1;
 }
 
+/* Common delivered blocks start with a real sample that carries bits outside
+ * the sentinel bit; reject those with one scalar load before any SIMD scan.
+ * Empty input classifies as both empty and unwritten, matching the loop. */
+static AUDIO_ALWAYS_INLINE int audio_block_classify_bits(const float* src, u32 nfloats)
+{
+    if (__builtin_expect(nfloats &&
+            (((const u32*)src)[0] & ~AUDIO_BE_NEG_ZERO_U32) != 0u, 1))
+        return 0;
+    return audio_block_classify_bits_scan(src, nfloats);
+}
+
 /* Compatibility wrapper for callers that only need the empty flag and the
  * optional all-sentinel flag. */
 static AUDIO_UNUSED int audio_block_classify(const float* src, u32 nfloats, int* out_unwritten)
@@ -2492,7 +2517,7 @@ static PPU_MEM_NOINLINE int audio_stall_max(void)
     if (__builtin_expect(m < 0, 0)) { const char* e = getenv("AUDIO_STALL_MAX"); m = e ? atoi(e) : 24; if (m < 0) m = 0; }
     return m;
 }
-static int audio_block_unwritten(const float* src, u32 nfloats)
+static int audio_block_unwritten_scan(const float* src, u32 nfloats)
 {
     const u32* w = (const u32*)src;
     u32 i = 0;
@@ -2596,6 +2621,16 @@ static int audio_block_unwritten(const float* src, u32 nfloats)
 #endif
     for (; i < nfloats; i++) if (w[i] != AUDIO_BE_NEG_ZERO_U32) return 0;
     return 1;
+}
+
+/* Delivered blocks almost always differ from the sentinel in the first word;
+ * avoid an out-of-line SIMD scan on the sentinel-on hot path. */
+static AUDIO_ALWAYS_INLINE int audio_block_unwritten(const float* src, u32 nfloats)
+{
+    if (__builtin_expect(nfloats &&
+            ((const u32*)src)[0] != AUDIO_BE_NEG_ZERO_U32, 1))
+        return 0;
+    return audio_block_unwritten_scan(src, nfloats);
 }
 /* "the producer has not delivered this block": exact with the sentinel, else the old all-zero heuristic */
 static inline int audio_block_missing_sent(const float* src, u32 nfloats, int sent_on)
@@ -3314,16 +3349,25 @@ static long long s_st_tail;           /* absolute input frame where the pending 
 static AUDIO_ALIGN64 float s_st_out[CELL_AUDIO_BLOCK_SAMPLES * 2];
 static int       s_st_outn;
 static AUDIO_ALIGN64 float s_st_tmp[ST_HS * 2];
-static AUDIO_ALIGN64 float s_st_ov_lut[ST_OV];
+/* Stereo-paired raised-cosine weights: each frame weight is stored twice so
+ * every SIMD crossfade path loads already-expanded pairs instead of shuffling
+ * scalars into lanes on every stretched step. */
+static AUDIO_ALIGN64 float s_st_ov_lut[ST_OV * 2];
 static int       s_st_ov_init = 0;
 static unsigned long long s_st_steps, s_st_sx_steps, s_st_added;
-static PPU_MEM_NOINLINE const float* audio_st_ov_lut(void)
+static PPU_MEM_NOINLINE const float* audio_st_ov_lut_init(void)
 {
-    if (__builtin_expect(!s_st_ov_init, 0)) {
-        for (int i = 0; i < ST_OV; i++)
-            s_st_ov_lut[i] = 0.5f - 0.5f * (float)cos(3.14159265358979 * ((double)i + 0.5) / (double)ST_OV);
-        s_st_ov_init = 1;
+    for (int i = 0; i < ST_OV; i++) {
+        const float w = 0.5f - 0.5f * (float)cos(3.14159265358979 * ((double)i + 0.5) / (double)ST_OV);
+        s_st_ov_lut[i * 2 + 0] = w;
+        s_st_ov_lut[i * 2 + 1] = w;
     }
+    s_st_ov_init = 1;
+    return s_st_ov_lut;
+}
+static AUDIO_ALWAYS_INLINE const float* audio_st_ov_lut(void)
+{
+    if (__builtin_expect(!s_st_ov_init, 0)) return audio_st_ov_lut_init();
     return s_st_ov_lut;
 }
 /* Raised-cosine overlap-add of ST_OV stereo frames: dst = T*(1-w) + S*w.
@@ -3334,15 +3378,11 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
     int i = 0;
 #if defined(__AVX2__)
     const __m256 v_one = _mm256_set1_ps(1.0f);
-    const __m256i idx_lo = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
-    const __m256i idx_hi = _mm256_setr_epi32(4,4,5,5,6,6,7,7);
     for (; i + 16 <= ST_OV; i += 16) {
-        __m256 wv0 = _mm256_loadu_ps(lut + i);
-        __m256 wv1 = _mm256_loadu_ps(lut + i + 8);
-        __m256 wa0 = _mm256_permutevar8x32_ps(wv0, idx_lo);
-        __m256 wb0 = _mm256_permutevar8x32_ps(wv0, idx_hi);
-        __m256 wa1 = _mm256_permutevar8x32_ps(wv1, idx_lo);
-        __m256 wb1 = _mm256_permutevar8x32_ps(wv1, idx_hi);
+        __m256 wa0 = _mm256_loadu_ps(lut + i * 2);
+        __m256 wb0 = _mm256_loadu_ps(lut + i * 2 + 8);
+        __m256 wa1 = _mm256_loadu_ps(lut + i * 2 + 16);
+        __m256 wb1 = _mm256_loadu_ps(lut + i * 2 + 24);
         __m256 oma0 = _mm256_sub_ps(v_one, wa0);
         __m256 omb0 = _mm256_sub_ps(v_one, wb0);
         __m256 oma1 = _mm256_sub_ps(v_one, wa1);
@@ -3365,9 +3405,8 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
             _mm256_add_ps(_mm256_mul_ps(vtb1, omb1), _mm256_mul_ps(vsb1, wb1)));
     }
     for (; i + 8 <= ST_OV; i += 8) {
-        __m256 wv = _mm256_loadu_ps(lut + i);
-        __m256 wa = _mm256_permutevar8x32_ps(wv, idx_lo);
-        __m256 wb = _mm256_permutevar8x32_ps(wv, idx_hi);
+        __m256 wa = _mm256_loadu_ps(lut + i * 2);
+        __m256 wb = _mm256_loadu_ps(lut + i * 2 + 8);
         __m256 oma = _mm256_sub_ps(v_one, wa);
         __m256 omb = _mm256_sub_ps(v_one, wb);
         __m256 vta = _mm256_loadu_ps(T + i * 2);
@@ -3380,9 +3419,7 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
             _mm256_add_ps(_mm256_mul_ps(vtb, omb), _mm256_mul_ps(vsb, wb)));
     }
     for (; i + 4 <= ST_OV; i += 4) {
-        __m128 w4 = _mm_loadu_ps(lut + i);
-        __m256 w  = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(w4, w4)),
-                                         _mm_unpackhi_ps(w4, w4), 1);
+        __m256 w  = _mm256_loadu_ps(lut + i * 2);
         __m256 om = _mm256_sub_ps(v_one, w);
         __m256 vt = _mm256_loadu_ps(T + i * 2);
         __m256 vs = _mm256_loadu_ps(S + i * 2);
@@ -3391,12 +3428,10 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
 #elif defined(__SSE2__)
     const __m128 v_one = _mm_set1_ps(1.0f);
     for (; i + 8 <= ST_OV; i += 8) {
-        __m128 w4a = _mm_loadu_ps(lut + i);
-        __m128 w4b = _mm_loadu_ps(lut + i + 4);
-        __m128 wa0 = _mm_unpacklo_ps(w4a, w4a);
-        __m128 wb0 = _mm_unpackhi_ps(w4a, w4a);
-        __m128 wa1 = _mm_unpacklo_ps(w4b, w4b);
-        __m128 wb1 = _mm_unpackhi_ps(w4b, w4b);
+        __m128 wa0 = _mm_loadu_ps(lut + i * 2);
+        __m128 wb0 = _mm_loadu_ps(lut + i * 2 + 4);
+        __m128 wa1 = _mm_loadu_ps(lut + i * 2 + 8);
+        __m128 wb1 = _mm_loadu_ps(lut + i * 2 + 12);
         __m128 oma0 = _mm_sub_ps(v_one, wa0);
         __m128 omb0 = _mm_sub_ps(v_one, wb0);
         __m128 oma1 = _mm_sub_ps(v_one, wa1);
@@ -3419,9 +3454,8 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
             _mm_add_ps(_mm_mul_ps(vtb1, omb1), _mm_mul_ps(vsb1, wb1)));
     }
     for (; i + 4 <= ST_OV; i += 4) {
-        __m128 w4 = _mm_loadu_ps(lut + i);
-        __m128 wa = _mm_unpacklo_ps(w4, w4);
-        __m128 wb = _mm_unpackhi_ps(w4, w4);
+        __m128 wa = _mm_loadu_ps(lut + i * 2);
+        __m128 wb = _mm_loadu_ps(lut + i * 2 + 4);
         __m128 oma = _mm_sub_ps(v_one, wa);
         __m128 omb = _mm_sub_ps(v_one, wb);
         __m128 vta = _mm_loadu_ps(T + i * 2);
@@ -3434,7 +3468,7 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
             _mm_add_ps(_mm_mul_ps(vtb, omb), _mm_mul_ps(vsb, wb)));
     }
     for (; i + 2 <= ST_OV; i += 2) {
-        __m128 w  = _mm_set_ps(lut[i + 1], lut[i + 1], lut[i], lut[i]);
+        __m128 w  = _mm_loadu_ps(lut + i * 2);
         __m128 om = _mm_sub_ps(v_one, w);
         __m128 vt = _mm_loadu_ps(T + i * 2);
         __m128 vs = _mm_loadu_ps(S + i * 2);
@@ -3443,12 +3477,10 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
 #elif AUDIO_NEON
     const float32x4_t v_one = vdupq_n_f32(1.0f);
     for (; i + 8 <= ST_OV; i += 8) {
-        const float32x4_t wv0 = vld1q_f32(lut + i);
-        const float32x4_t wv1 = vld1q_f32(lut + i + 4);
-        const float32x4_t wa0 = vzip1q_f32(wv0, wv0);
-        const float32x4_t wb0 = vzip2q_f32(wv0, wv0);
-        const float32x4_t wa1 = vzip1q_f32(wv1, wv1);
-        const float32x4_t wb1 = vzip2q_f32(wv1, wv1);
+        const float32x4_t wa0 = vld1q_f32(lut + i * 2);
+        const float32x4_t wb0 = vld1q_f32(lut + i * 2 + 4);
+        const float32x4_t wa1 = vld1q_f32(lut + i * 2 + 8);
+        const float32x4_t wb1 = vld1q_f32(lut + i * 2 + 12);
         const float32x4_t oma0 = vsubq_f32(v_one, wa0);
         const float32x4_t omb0 = vsubq_f32(v_one, wb0);
         const float32x4_t oma1 = vsubq_f32(v_one, wa1);
@@ -3471,9 +3503,8 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
             vaddq_f32(vmulq_f32(vtb1, omb1), vmulq_f32(vsb1, wb1)));
     }
     for (; i + 4 <= ST_OV; i += 4) {
-        const float32x4_t wv  = vld1q_f32(lut + i);
-        const float32x4_t wa  = vzip1q_f32(wv, wv);
-        const float32x4_t wb  = vzip2q_f32(wv, wv);
+        const float32x4_t wa  = vld1q_f32(lut + i * 2);
+        const float32x4_t wb  = vld1q_f32(lut + i * 2 + 4);
         const float32x4_t oma = vsubq_f32(v_one, wa);
         const float32x4_t omb = vsubq_f32(v_one, wb);
         const float32x4_t vta = vld1q_f32(T + i * 2);
@@ -3486,7 +3517,7 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
             vaddq_f32(vmulq_f32(vtb, omb), vmulq_f32(vsb, wb)));
     }
     for (; i + 2 <= ST_OV; i += 2) {
-        const float32x4_t w  = vcombine_f32(vdup_n_f32(lut[i]), vdup_n_f32(lut[i + 1]));
+        const float32x4_t w  = vld1q_f32(lut + i * 2);
         const float32x4_t om = vsubq_f32(v_one, w);
         const float32x4_t vt = vld1q_f32(T + i * 2);
         const float32x4_t vs = vld1q_f32(S + i * 2);
@@ -3494,7 +3525,7 @@ static AUDIO_NOINLINE void audio_stretch_crossfade(const float* T, const float* 
     }
 #endif
     for (; i < ST_OV; i++) {
-        const float w = lut[i];
+        const float w = lut[i * 2];
         dst[i * 2 + 0] = T[i * 2 + 0] * (1.0f - w) + S[i * 2 + 0] * w;
         dst[i * 2 + 1] = T[i * 2 + 1] * (1.0f - w) + S[i * 2 + 1] * w;
     }

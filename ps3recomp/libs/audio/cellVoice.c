@@ -23,10 +23,13 @@
 
 #if defined(_MSC_VER)
   #define VOICE_ALIGN64 __declspec(align(64))
+  #define VOICE_HOT_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
   #define VOICE_ALIGN64 __attribute__((aligned(64)))
+  #define VOICE_HOT_NOINLINE __attribute__((noinline))
 #else
   #define VOICE_ALIGN64
+  #define VOICE_HOT_NOINLINE
 #endif
 
 /* Hot init/start/port-bitmap state shares one cache line so idle API probes
@@ -273,8 +276,9 @@ s32 cellVoiceGetPortInfo(CellVoicePortId portId, CellVoicePortParam* param)
 }
 
 /* Shared port probe + zero-length reply for the two I/O stubs.  Keeping it
- * out of line lets both exports be tiny shims and share one coherency path. */
-static PPU_MEM_NOINLINE s32 voice_io_stub(CellVoicePortId portId, u32* size)
+ * out of line lets both exports be tiny shims and share one coherency path;
+ * it is on the success path, so it must not be placed in the cold partition. */
+static VOICE_HOT_NOINLINE s32 voice_io_stub(CellVoicePortId portId, u32* size)
 {
     if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
         return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;

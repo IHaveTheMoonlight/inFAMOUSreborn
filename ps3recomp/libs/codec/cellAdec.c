@@ -16,6 +16,21 @@
 #include "ps3emu/guest_call.h" /* g_ps3_guest_caller -- cbFunc is a GUEST OPD */
 #include "../../runtime/memory/vm.h"     /* VM_HLE_INJECT_BASE */
 
+#if (defined(_M_X64) || defined(__x86_64__) || defined(__i386__)) && defined(__AVX2__)
+  #include <immintrin.h>
+  #define ADEC_SIMD_SSSE3 1
+#elif (defined(_M_X64) || defined(__x86_64__) || defined(__i386__)) && defined(__SSSE3__)
+  #include <tmmintrin.h>
+  #define ADEC_SIMD_SSSE3 1
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+  #include <emmintrin.h>
+  #define ADEC_SIMD_SSE2 1
+#endif
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+  #include <arm_neon.h>
+  #define ADEC_SIMD_NEON 1
+#endif
+
 /* CellAdecPcmItem as the guest reads it, from RPCS3 Modules/cellAdec.h:339.
  * ps1_netemu copies the whole thing out with six 8-byte loads from offsets
  * 0x00..0x28 (at 0x000ED964), and that copy is what confirms these offsets
@@ -80,6 +95,7 @@ static AdecSlot s_adec[MAX_ADEC];
 /* Lazy one-time switches/counters.  Hot entry points only test the cached
  * counters; environment probing and formatted diagnostics stay out of line. */
 static int s_adec_notify_logs;
+static int s_adec_decode_au_logs;
 static int s_adec_getpcm_logs;
 static int s_adec_getpcm_item_logs;
 static int s_adec_who = -1;   /* -1 unprobed, -2 disabled, else log count */
@@ -170,6 +186,40 @@ static inline void adec_zero_guest(u32 ea, u32 n)
         return;
     }
     memset(vm_ptr8(ea), 0, n);
+}
+
+/* Write host-order words as big-endian guest bytes. Called only after the
+ * fast-path gate has ruled out write-watch, reservations and lock-line hits. */
+static inline void adec_bswap32_to_buf(u8* dst, const u32* src, u32 count)
+{
+    u32 i = 0;
+#if defined(ADEC_SIMD_SSSE3)
+    const __m128i shuf = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4, 11,10, 9, 8, 15,14,13,12);
+    for (; i + 4u <= count; i += 4u) {
+        const __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u),
+                         _mm_shuffle_epi8(v, shuf));
+    }
+#elif defined(ADEC_SIMD_SSE2)
+    for (; i + 4u <= count; i += 4u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+        v = _mm_or_si128(_mm_slli_epi32(v, 16), _mm_srli_epi32(v, 16));
+        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u), v);
+    }
+#elif defined(ADEC_SIMD_NEON)
+    for (; i + 4u <= count; i += 4u) {
+        const uint32x4_t v = vld1q_u32((const uint32_t*)(const void*)(src + i));
+        const uint8x16_t b = vrev32q_u8(vreinterpretq_u8_u32(v));
+        vst1q_u32((uint32_t*)(void*)(dst + (size_t)i * 4u),
+                  vreinterpretq_u32_u8(b));
+    }
+#endif
+    for (; i < count; i++) {
+        const u32 raw = ps3_bswap32(src[i]);
+        memcpy(dst + (size_t)i * 4u, &raw, 4);
+    }
 }
 
 /* Fire one guest callback.
@@ -312,7 +362,10 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
     AdecSlot* a = &s_adec[handle];
     const u32 au = GUEST_EA(auInfo);
 
-    adec_log_decode_au(handle, au);
+    if (PPU_MEM_UNLIKELY(s_adec_decode_au_logs < 32)) {
+        s_adec_decode_au_logs++;
+        adec_log_decode_au(handle, au);
+    }
 
     /* Step 1: report the AU consumed. msgData is the AU INFO ADDRESS, not a
      * status -- see RPCS3 Modules/cellAdec.cpp:1345. A decoder that tracks its
@@ -325,32 +378,54 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
     a->auCount++;
     {
         const u32 it = a->itemEa;
-        adec_zero_guest(a->pcmEa, ADEC_PCM_BYTES);
-
-        vm_write32(it + PCMITEM_PCM_HANDLE, (u32)handle);
-        vm_write32(it + PCMITEM_STATUS,     0);              /* CELL_OK */
-        vm_write32(it + PCMITEM_START_ADDR, a->pcmEa);
-        vm_write32(it + PCMITEM_SIZE,       ADEC_PCM_BYTES);
-        /* bsiInfo must point at a codec info block, not be null. Resistance:
-         * Fall of Man sizes each AC3 block from bsiInfo+0x14; with a null
-         * pointer that read address 0x14 and came back 0, so its ring buffer
-         * never filled, it never started its audio port, and its movie player
-         * waited forever. ponytail: only that output-size word is filled; the
-         * rest of the block is zero until a title reads another field. */
+        const u32 pcm = a->pcmEa;
         const u32 bsi = ADEC_BSI_EA(handle);
-        adec_zero_guest(bsi, ADEC_BSI_BYTES);
-        vm_write32(bsi + 0x14, ADEC_PCM_BYTES);
-        vm_write32(it + PCMITEM_BSI_INFO,   bsi);
-        /* Echo the AU back, which is what a real decoder does -- the guest
-         * matches returned PCM against the AU it submitted. */
-        vm_write32(it + PCMITEM_AU_START,
-                   vm_read32(au + (u32)offsetof(CellAdecAuInfo, startAddr)));
-        vm_write32(it + PCMITEM_AU_SIZE,
-                   vm_read32(au + (u32)offsetof(CellAdecAuInfo, size)));
-        vm_write32(it + PCMITEM_AU_PTS_HI,       vm_read32(au + 0x08));
-        vm_write32(it + PCMITEM_AU_PTS_LO,       vm_read32(au + 0x0C));
-        vm_write32(it + PCMITEM_AU_USERDATA,     vm_read32(au + 0x10));
-        vm_write32(it + PCMITEM_AU_USERDATA + 4, vm_read32(au + 0x14));
+        /* item[0..0x10] + gap + bsi[0..0x3f]; check the whole span once. */
+        const u32 head_bytes = (bsi - it) + ADEC_BSI_BYTES;
+        if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                             vm_block_first_reserved(it, head_bytes, NULL) ||
+                             vm_block_first_reserved(pcm, ADEC_PCM_BYTES, NULL))) {
+            adec_zero_guest(pcm, ADEC_PCM_BYTES);
+
+            vm_write32(it + PCMITEM_PCM_HANDLE, (u32)handle);
+            vm_write32(it + PCMITEM_STATUS,     0);              /* CELL_OK */
+            vm_write32(it + PCMITEM_START_ADDR, pcm);
+            vm_write32(it + PCMITEM_SIZE,       ADEC_PCM_BYTES);
+            /* bsiInfo must point at a codec info block, not be null. Resistance:
+             * Fall of Man sizes each AC3 block from bsiInfo+0x14; with a null
+             * pointer that read address 0x14 and came back 0, so its ring buffer
+             * never filled, it never started its audio port, and its movie player
+             * waited forever. ponytail: only that output-size word is filled; the
+             * rest of the block is zero until a title reads another field. */
+            adec_zero_guest(bsi, ADEC_BSI_BYTES);
+            vm_write32(bsi + 0x14, ADEC_PCM_BYTES);
+            vm_write32(it + PCMITEM_BSI_INFO,   bsi);
+            /* Echo the AU back, which is what a real decoder does -- the guest
+             * matches returned PCM against the AU it submitted. */
+            vm_write32(it + PCMITEM_AU_START,
+                       vm_read32(au + (u32)offsetof(CellAdecAuInfo, startAddr)));
+            vm_write32(it + PCMITEM_AU_SIZE,
+                       vm_read32(au + (u32)offsetof(CellAdecAuInfo, size)));
+            vm_write32(it + PCMITEM_AU_PTS_HI,       vm_read32(au + 0x08));
+            vm_write32(it + PCMITEM_AU_PTS_LO,       vm_read32(au + 0x0C));
+            vm_write32(it + PCMITEM_AU_USERDATA,     vm_read32(au + 0x10));
+            vm_write32(it + PCMITEM_AU_USERDATA + 4, vm_read32(au + 0x14));
+        } else {
+            memset(vm_ptr8(pcm), 0, ADEC_PCM_BYTES);
+            { const u32 head[4] = { (u32)handle, 0u, pcm, ADEC_PCM_BYTES };
+              adec_bswap32_to_buf(vm_ptr8(it), head, 4u); }
+            memset(vm_ptr8(bsi), 0, ADEC_BSI_BYTES);
+            { const u32 raw = ps3_bswap32(ADEC_PCM_BYTES);
+              memcpy(vm_ptr8(bsi) + 0x14, &raw, 4); }
+            { const u32 raw = ps3_bswap32(bsi);
+              memcpy(vm_ptr8(it) + PCMITEM_BSI_INFO, &raw, 4); }
+            { const u32 tail[6] = {
+                  vm_read32(au + (u32)offsetof(CellAdecAuInfo, startAddr)),
+                  vm_read32(au + (u32)offsetof(CellAdecAuInfo, size)),
+                  vm_read32(au + 0x08), vm_read32(au + 0x0C),
+                  vm_read32(au + 0x10), vm_read32(au + 0x14) };
+              adec_bswap32_to_buf(vm_ptr8(it) + PCMITEM_AU_START, tail, 6u); }
+        }
     }
     a->hasPcm = 1;
 

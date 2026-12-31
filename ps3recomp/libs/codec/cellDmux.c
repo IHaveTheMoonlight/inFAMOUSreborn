@@ -42,6 +42,30 @@ typedef struct {
 static DmuxSlot s_dmux[CELL_DMUX_MAX_HANDLES];
 static DmuxEsSlot s_es[CELL_DMUX_MAX_ES];
 
+static inline int dmux_ctz32(u32 v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(v);
+#else
+    int n = 0;
+    if ((v & 0xFFFFu) == 0u) { n += 16; v >>= 16; }
+    if ((v & 0xFFu) == 0u)   { n += 8;  v >>= 8;  }
+    if ((v & 0xFu) == 0u)    { n += 4;  v >>= 4;  }
+    if ((v & 0x3u) == 0u)    { n += 2;  v >>= 2;  }
+    if ((v & 0x1u) == 0u)    { n += 1; }
+    return n;
+#endif
+}
+
+/* Per-call trace logs (SetStream/AU_FOUND/Reset/Flush/Disable) are capped on
+ * the hot paths; lifecycle logs stay unconditional. */
+static int s_dmux_set_stream_logs;
+static int s_dmux_au_found_logs;
+static int s_dmux_reset_logs;
+static int s_dmux_flush_logs;
+static int s_dmux_disable_logs;
+#define DMUX_HOT_LOG_CAP 32
+
 /* Cold diagnostic helpers: keep printf formatting/stack out of the dispatch
  * and AU-retrieval hot paths. */
 static PPU_MEM_NOINLINE void dmux_log_open(u32 stream_type)
@@ -185,7 +209,10 @@ s32 cellDmuxEnableEs(CellDmuxHandle handle, const CellDmuxEsFilterId* esFilterId
 
 s32 cellDmuxDisableEs(CellDmuxEsHandle esHandle)
 {
-    dmux_log_disable_es(esHandle);
+    if (PPU_MEM_UNLIKELY(s_dmux_disable_logs < DMUX_HOT_LOG_CAP)) {
+        s_dmux_disable_logs++;
+        dmux_log_disable_es(esHandle);
+    }
 
     if (esHandle >= CELL_DMUX_MAX_ES || !s_es[esHandle].in_use)
         return (s32)CELL_DMUX_ERROR_ARG;
@@ -204,7 +231,10 @@ s32 cellDmuxDisableEs(CellDmuxEsHandle esHandle)
 s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
                        b8 discontinuity, u64 userData)
 {
-    dmux_log_set_stream(handle, streamAddr, streamSize, discontinuity);
+    if (PPU_MEM_UNLIKELY(s_dmux_set_stream_logs < DMUX_HOT_LOG_CAP)) {
+        s_dmux_set_stream_logs++;
+        dmux_log_set_stream(handle, streamAddr, streamSize, discontinuity);
+    }
 
     if (handle >= CELL_DMUX_MAX_HANDLES || !s_dmux[handle].in_use)
         return (s32)CELL_DMUX_ERROR_ARG;
@@ -219,9 +249,11 @@ s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
     if (discontinuity) {
         /* On discontinuity, reset AU sequence and clear pending AUs */
         dmux->auSeqNo = 0;
-        for (int i = 0; i < CELL_DMUX_MAX_ES; i++) {
-            if (dmux->esMask & (1u << i))
-                s_es[i].hasAu = 0;
+        u32 mask = dmux->esMask;
+        while (mask) {
+            const int i = dmux_ctz32(mask);
+            mask &= mask - 1u;
+            s_es[i].hasAu = 0;
         }
     }
 
@@ -232,10 +264,12 @@ s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
      * is sufficient for games that simply shuttle data through the
      * demux -> vdec/adec pipeline.
      */
-    for (int i = 0; i < CELL_DMUX_MAX_ES; i++) {
+    for (u32 i = 0; i < (u32)CELL_DMUX_MAX_ES; ) {
         /* Reload per iteration: a callback may disable/re-enable an ES. */
-        if (!(dmux->esMask & (1u << i)))
-            continue;
+        const u32 active = dmux->esMask & (~0u << i);
+        if (!active)
+            break;
+        i = (u32)dmux_ctz32(active);
 
         DmuxEsSlot* es = &s_es[i];
         const u32 seq = dmux->auSeqNo;
@@ -250,13 +284,17 @@ s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
         es->currentAu.reserved = 0;
         es->hasAu = 1;
 
-        dmux_log_au_found(i, streamAddr, streamSize, es->currentAu.pts);
+        if (PPU_MEM_UNLIKELY(s_dmux_au_found_logs < DMUX_HOT_LOG_CAP)) {
+            s_dmux_au_found_logs++;
+            dmux_log_au_found((int)i, streamAddr, streamSize, es->currentAu.pts);
+        }
 
         /* Fire AU_FOUND callback */
         if (es->esCbFunc)
-            es->esCbFunc(handle, (u32)i,
+            es->esCbFunc(handle, i,
                          CELL_DMUX_ES_MSG_TYPE_AU_FOUND,
                          0, es->esCbArg);
+        i++;
     }
 
     dmux->auSeqNo++;
@@ -271,16 +309,21 @@ s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
 
 s32 cellDmuxResetStream(CellDmuxHandle handle)
 {
-    dmux_log_reset_stream(handle);
+    if (PPU_MEM_UNLIKELY(s_dmux_reset_logs < DMUX_HOT_LOG_CAP)) {
+        s_dmux_reset_logs++;
+        dmux_log_reset_stream(handle);
+    }
 
     if (handle >= CELL_DMUX_MAX_HANDLES || !s_dmux[handle].in_use)
         return (s32)CELL_DMUX_ERROR_ARG;
 
     DmuxSlot* dmux = &s_dmux[handle];
     /* Clear pending AUs from all ES handles and reset stream tracking */
-    for (int i = 0; i < CELL_DMUX_MAX_ES; i++) {
-        if (dmux->esMask & (1u << i))
-            s_es[i].hasAu = 0;
+    u32 mask = dmux->esMask;
+    while (mask) {
+        const int i = dmux_ctz32(mask);
+        mask &= mask - 1u;
+        s_es[i].hasAu = 0;
     }
     dmux->streamAddr = 0;
     dmux->streamSize = 0;
@@ -330,7 +373,10 @@ s32 cellDmuxReleaseAu(CellDmuxEsHandle esHandle)
 
 s32 cellDmuxFlushEs(CellDmuxEsHandle esHandle)
 {
-    dmux_log_flush_es(esHandle);
+    if (PPU_MEM_UNLIKELY(s_dmux_flush_logs < DMUX_HOT_LOG_CAP)) {
+        s_dmux_flush_logs++;
+        dmux_log_flush_es(esHandle);
+    }
 
     if (esHandle >= CELL_DMUX_MAX_ES || !s_es[esHandle].in_use)
         return (s32)CELL_DMUX_ERROR_ARG;

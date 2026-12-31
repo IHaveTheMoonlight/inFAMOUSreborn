@@ -35,6 +35,21 @@ static struct { u32 self_ea, allocator_ea, callback_ea, arg_ea; int in_use; int 
     s_sail_players[CELL_SAIL_PLAYER_MAX];
 static u32 s_sail_in_use_mask = 0;
 
+static inline int sail_ctz32(u32 v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(v);
+#else
+    int n = 0;
+    if ((v & 0xFFFFu) == 0u) { n += 16; v >>= 16; }
+    if ((v & 0xFFu) == 0u)   { n += 8;  v >>= 8;  }
+    if ((v & 0xFu) == 0u)    { n += 4;  v >>= 4;  }
+    if ((v & 0x3u) == 0u)    { n += 2;  v >>= 2;  }
+    if ((v & 0x1u) == 0u)    { n += 1; }
+    return n;
+#endif
+}
+
 /* PS3_NO_SAIL is a startup switch: probe it once and keep the result. */
 static int s_sail_no_sail = -1;
 static inline int sail_no_sail(void)
@@ -183,9 +198,10 @@ static PPU_MEM_NOINLINE void sail_log_mem_allocator_init(u32 alloc_ea, u32 funcs
 static inline int sail_player_slot(u32 self_ea)
 {
     u32 mask = s_sail_in_use_mask;
-    if (!mask) return -1;
-    for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++) {
-        if ((mask & (1u << i)) && s_sail_players[i].self_ea == self_ea)
+    while (mask) {
+        const int i = sail_ctz32(mask);
+        mask &= mask - 1u;
+        if (s_sail_players[i].self_ea == self_ea)
             return i;
     }
     return -1;
@@ -328,7 +344,6 @@ s32 cellSailPlayerStart(CellSailPlayerHandle handle)
     const int _sp = sail_player_slot((u32)handle);
     if (_sp < 0)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_RUNNING;
     /* Immediately signal finished since we don't play anything */
     s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_FINISHED;
     sail_call(_sp, SAIL_CALL_START, SAIL_ST_START_TRANSITION, SAIL_ST_RUNNING);
@@ -465,6 +480,14 @@ typedef struct {
 } SailDescriptor;
 
 static SailDescriptor s_descs[MAX_DESCRIPTORS];
+static u32 s_descs_used_mask;
+
+static inline int sail_alloc_desc(void)
+{
+    const u32 free_mask = ~s_descs_used_mask &
+                          ((1u << MAX_DESCRIPTORS) - 1u);
+    return free_mask ? sail_ctz32(free_mask) : -1;
+}
 
 s32 cellSailPlayerCreateDescriptor(CellSailPlayerHandle handle,
                                      s32 streamType, void* mediaInfo,
@@ -482,15 +505,15 @@ s32 cellSailPlayerCreateDescriptor(CellSailPlayerHandle handle,
     sail_log_create_descriptor(handle, streamType, uri_ea, uri != NULL);
     if (!desc) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
 
-    for (int i = 0; i < MAX_DESCRIPTORS; i++) {
-        if (!s_descs[i].in_use) {
-            s_descs[i].in_use = 1;
-            s_descs[i].streamType = streamType;
-            s_descs[i].player = handle;
-            sail_read_guest_str(uri_ea, s_descs[i].uri, sizeof(s_descs[i].uri));
-            vm_write32((u32)(uintptr_t)desc, (u32)i);   /* guest out-param */
-            return CELL_OK;
-        }
+    const int slot = sail_alloc_desc();
+    if (slot >= 0) {
+        s_descs[slot].in_use = 1;
+        s_descs[slot].streamType = streamType;
+        s_descs[slot].player = handle;
+        sail_read_guest_str(uri_ea, s_descs[slot].uri, sizeof(s_descs[slot].uri));
+        s_descs_used_mask |= (1u << slot);
+        vm_write32((u32)(uintptr_t)desc, (u32)slot);   /* guest out-param */
+        return CELL_OK;
     }
     return (s32)CELL_SAIL_ERROR_OUT_OF_MEMORY;
 }
@@ -502,6 +525,7 @@ s32 cellSailPlayerDestroyDescriptor(CellSailPlayerHandle handle,
     if (desc >= MAX_DESCRIPTORS || !s_descs[desc].in_use)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     s_descs[desc].in_use = 0;
+    s_descs_used_mask &= ~(1u << desc);
     return CELL_OK;
 }
 
@@ -620,16 +644,16 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
 
     sail_zero_guest(pSelf, SAIL_PLAYER_CLEAR);
 
-    for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++) {
-        if (!(s_sail_in_use_mask & (1u << i))) {
-            s_sail_players[i].in_use       = 1;
-            s_sail_players[i].self_ea      = pSelf;
-            s_sail_players[i].allocator_ea = pAllocator;
-            s_sail_players[i].callback_ea  = pCallback;
-            s_sail_players[i].arg_ea       = pUserParam;
-            s_sail_in_use_mask |= (1u << i);
-            break;
-        }
+    const u32 free_mask = ~s_sail_in_use_mask &
+                          ((1u << CELL_SAIL_PLAYER_MAX) - 1u);
+    if (free_mask) {
+        const int i = sail_ctz32(free_mask);
+        s_sail_players[i].in_use       = 1;
+        s_sail_players[i].self_ea      = pSelf;
+        s_sail_players[i].allocator_ea = pAllocator;
+        s_sail_players[i].callback_ea  = pCallback;
+        s_sail_players[i].arg_ea       = pUserParam;
+        s_sail_in_use_mask |= (1u << i);
     }
     return CELL_OK;
 }
@@ -687,14 +711,23 @@ s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
     if (!alloc_ea) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     if (funcs_ea) {
         u8 raw8[8];
-        vm_memcpy_from(raw8, funcs_ea, 8);
+        memcpy(raw8, vm_ptr8(funcs_ea), 8u);
         if (PPU_MEM_UNLIKELY(g_ww_hi && alloc_ea < g_ww_hi && (u64)alloc_ea + 8u > g_ww_lo)) {
             u32 p0, p1;
             memcpy(&p0, raw8 + 0, 4); memcpy(&p1, raw8 + 4, 4);
             PS3_WW_CHECK(alloc_ea + 0, ps3_bswap32(p0), 4);
             PS3_WW_CHECK(alloc_ea + 4, ps3_bswap32(p1), 4);
         }
-        vm_memcpy_to(alloc_ea, raw8, 8);
+        u8* dst = vm_ptr8(alloc_ea);
+        uint32_t first_hit = 0;
+        if (PPU_MEM_UNLIKELY(vm_block_first_reserved(alloc_ea, 8u, &first_hit))) {
+            spu_lockline_lock();
+            memcpy(dst, raw8, 8u);
+            vm_block_notify_from(first_hit, alloc_ea, 8u);
+            spu_lockline_unlock();
+        } else {
+            memcpy(dst, raw8, 8u);
+        }
         if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
             ppu_resv_break_store(alloc_ea + 0);
             ppu_resv_break_store(alloc_ea + 4);

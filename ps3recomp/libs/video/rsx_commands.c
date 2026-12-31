@@ -1730,19 +1730,17 @@ static RSX_FORCEINLINE int rsx_process_tconst_window(u32 method)
            method != 0x1FC0u && method != NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK;
 }
 
+static RSX_NOINLINE RSX_CMD_NOAVX int rsx_state1_rest(rsx_state* state, u32 method, u32 data);
+
 /* Everything below the two hot register blocks. Outlined so the public entry
  * stays a leaf for the overwhelmingly common transform-constant and texture
  * writes instead of paying a prologue/stack frame for rare callback paths. */
 static RSX_NOINLINE int rsx_process_method_rest(rsx_state* state, u32 method, u32 data)
 {
-    /* Fast switch for single-address NV4097/NV406E methods. */
+    /* Execution methods and load-pointer diagnostics stay here; the many
+     * single-address state updaters live in the shared rsx_state1_rest
+     * switch used by both this entry point and the command-buffer loop. */
     switch (method) {
-    case NV4097_SET_INDEX_ARRAY_ADDRESS:
-        if (state->index_array_offset != data) state->index_array_offset = data;
-        return 0;
-    case NV4097_SET_INDEX_ARRAY_DMA:
-        if (state->index_array_dma != data) state->index_array_dma = data;
-        return 0;
     case NV4097_SET_BEGIN_END:
         if (data != 0) {
             if (RSX_UNLIKELY(s_fp_dump_on != 0)) rsx_fp_dump_check(state);
@@ -1775,326 +1773,9 @@ static RSX_NOINLINE int rsx_process_method_rest(rsx_state* state, u32 method, u3
         }
         return 0;
     }
-    case 0x00001FC0:
-        if (state->frequency_divider_op != data) {
-            state->frequency_divider_op = data;
-            g_rsx_vattr_gen++;
-        }
-        return 0;
-    case 0x1D6C:
-        s_sem_off = data;
-        return 0;
-    case 0x1D70:
-        rsx_sem_label_write(data);
-        return 0;
-    case 0x1D74:
-        rsx_sem_write_raw(data);
-        return 0;
-    case NV4097_SET_VIEWPORT_HORIZONTAL: {
-        const u32 vx = data & 0xFFFFu;
-        const u32 vw = (data >> 16) & 0xFFFFu;
-        if (state->viewport_x != vx || state->viewport_w != vw) {
-            state->viewport_x = vx;
-            state->viewport_w = vw;
-            state->viewport_dirty = 1;
-        }
-        return 0;
-    }
-    case NV4097_SET_VIEWPORT_VERTICAL: {
-        const u32 vy = data & 0xFFFFu;
-        const u32 vh = (data >> 16) & 0xFFFFu;
-        if (state->viewport_y != vy || state->viewport_h != vh) {
-            state->viewport_y = vy;
-            state->viewport_h = vh;
-            state->viewport_dirty = 1;
-        }
-        return 0;
-    }
-    case 0x1D7C: {
-        extern u32 g_rsx_aa_control;
-        const int chg = (g_rsx_aa_control != data);
-        if (chg) g_rsx_aa_control = data;
-        if (RSX_UNLIKELY(s_aa_ns < 32 && (chg || s_aa_ns == 0)))
-            rsx_log_aa_control(data, state->shader_program);
-        return 0;
-    }
-    case 0x0370: {
-        const int chg = (state->color_mask_mrt != data || !(state->mrt_seen & 1));
-        if (chg) {
-            state->color_mask_mrt = data;
-            state->mrt_seen |= 1;
-            state->color_mask_dirty = 1;
-        }
-        if (RSX_UNLIKELY(s_mrt_mask_ns < 16 && (chg || s_mrt_mask_ns == 0)))
-            rsx_log_mrt_mask(data, state->shader_program);
-        return 0;
-    }
-    case 0x036C: {
-        const int chg = (state->blend_enable_mrt != data || !(state->mrt_seen & 2));
-        if (chg) {
-            state->blend_enable_mrt = data;
-            state->mrt_seen |= 2;
-            state->blend_dirty = 1;
-        }
-        if (RSX_UNLIKELY(s_mrt_blend_ns < 16 && (chg || s_mrt_blend_ns == 0)))
-            rsx_log_mrt_blend(data, state->blend_enable, state->shader_program);
-        return 0;
-    }
-    case NV4097_SET_COLOR_MASK:
-        if (state->color_mask != data) {
-            state->color_mask = data;
-            state->color_mask_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_ALPHA_TEST_ENABLE: {
-        const int v = data ? 1 : 0;
-        if (state->alpha_test_enable != v) {
-            state->alpha_test_enable = v;
-            state->alpha_dirty = 1;
-        }
-        return 0;
-    }
-    case NV4097_SET_ALPHA_FUNC:
-        if (state->alpha_func != data) {
-            state->alpha_func = data;
-            state->alpha_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_ALPHA_REF:
-        if (state->alpha_ref != data) {
-            state->alpha_ref = data;
-            state->alpha_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_COLOR_CLEAR_VALUE:
-        if (state->color_clear_value != data) state->color_clear_value = data;
-        return 0;
-    case NV4097_SET_ZSTENCIL_CLEAR_VALUE:
-        if (state->zstencil_clear_value != data) state->zstencil_clear_value = data;
-        return 0;
-    case NV4097_CLEAR_SURFACE:
-        rsx_clear_surface(state, data);
-        return 0;
-    case NV4097_SET_BLEND_ENABLE: {
-        const int v = data ? 1 : 0;
-        if (state->blend_enable != v) {
-            state->blend_enable = v;
-            state->blend_dirty = 1;
-        }
-        return 0;
-    }
-    case NV4097_SET_BLEND_FUNC_SFACTOR:
-        if (state->blend_sfactor != data) {
-            state->blend_sfactor = data;
-            state->blend_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_BLEND_FUNC_DFACTOR:
-        if (state->blend_dfactor != data) {
-            state->blend_dfactor = data;
-            state->blend_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_BLEND_EQUATION:
-        if (state->blend_equation != data) {
-            state->blend_equation = data;
-            state->blend_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_DEPTH_TEST_ENABLE: {
-        const int v = data ? 1 : 0;
-        if (state->depth_test_enable != v) {
-            state->depth_test_enable = v;
-            state->depth_dirty = 1;
-        }
-        return 0;
-    }
-    case NV4097_SET_DEPTH_FUNC:
-        if (state->depth_func != data) {
-            state->depth_func = data;
-            state->depth_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_DEPTH_MASK: {
-        const int v = data ? 1 : 0;
-        if (state->depth_mask != v) {
-            state->depth_mask = v;
-            state->depth_dirty = 1;
-        }
-        return 0;
-    }
-    case 0x0394:
-        rsx_store_f32_bits_if_changed(&state->clip_min, data);
-        return 0;
-    case 0x0398: {
-        const int chg = rsx_store_f32_bits_if_changed(&state->clip_max, data);
-        if (RSX_UNLIKELY(s_drange_ns < 16 && (chg || s_drange_ns == 0)))
-            rsx_log_depth_range(state->clip_min, state->clip_max, state->shader_program);
-        return 0;
-    }
-    case 0x0380: {
-        const int v = data ? 1 : 0;
-        const int chg = (state->depth_bounds_enable != v);
-        if (chg) {
-            state->depth_bounds_enable = v;
-            state->depth_dirty = 1;
-        }
-        if (RSX_UNLIKELY(s_dbounds_ns < 16 && (chg || s_dbounds_ns == 0)))
-            rsx_log_depth_bounds(state->depth_bounds_enable, state->depth_bounds_min, state->depth_bounds_max, state->shader_program);
-        return 0;
-    }
-    case 0x0384: {
-        const int chg = rsx_store_f32_bits_if_changed(&state->depth_bounds_min, data);
-        if (chg) state->depth_dirty = 1;
-        if (RSX_UNLIKELY(s_dbounds_ns < 16 && (chg || s_dbounds_ns == 0)))
-            rsx_log_depth_bounds(state->depth_bounds_enable, state->depth_bounds_min, state->depth_bounds_max, state->shader_program);
-        return 0;
-    }
-    case 0x0388: {
-        const int chg = rsx_store_f32_bits_if_changed(&state->depth_bounds_max, data);
-        if (chg) state->depth_dirty = 1;
-        if (RSX_UNLIKELY(s_dbounds_ns < 16 && (chg || s_dbounds_ns == 0)))
-            rsx_log_depth_bounds(state->depth_bounds_enable, state->depth_bounds_min, state->depth_bounds_max, state->shader_program);
-        return 0;
-    }
-    case 0x032C: if (state->stencil_wmask != data) { state->stencil_wmask = data; state->stencil_dirty = 1; } return 0;
-    case 0x0348: { const int v = data ? 1 : 0; if (state->stencil2_enable != v) { state->stencil2_enable = v; state->stencil_dirty = 1; } return 0; }
-    case 0x034C: if (state->bstencil_wmask != data) { state->bstencil_wmask = data; state->stencil_dirty = 1; } return 0;
-    case 0x0350: if (state->bstencil_func != data) { state->bstencil_func = data; state->stencil_dirty = 1; } return 0;
-    case 0x0354: if (state->bstencil_ref != data) { state->bstencil_ref = data; state->stencil_dirty = 1; } return 0;
-    case 0x0358: if (state->bstencil_mask != data) { state->bstencil_mask = data; state->stencil_dirty = 1; } return 0;
-    case 0x035C: if (state->bstencil_op_fail != data) { state->bstencil_op_fail = data; state->stencil_dirty = 1; } return 0;
-    case 0x0360: if (state->bstencil_op_zfail != data) { state->bstencil_op_zfail = data; state->stencil_dirty = 1; } return 0;
-    case 0x0364: if (state->bstencil_op_zpass != data) { state->bstencil_op_zpass = data; state->stencil_dirty = 1; } return 0;
-    case NV4097_SET_STENCIL_TEST_ENABLE: {
-        const int v = data ? 1 : 0;
-        if (state->stencil_test_enable != v) {
-            state->stencil_test_enable = v;
-            state->stencil_dirty = 1;
-        }
-        return 0;
-    }
-    case NV4097_SET_STENCIL_FUNC:
-        if (state->stencil_func != data) {
-            state->stencil_func = data;
-            state->stencil_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_STENCIL_FUNC_REF:
-        if (state->stencil_ref != data) {
-            state->stencil_ref = data;
-            state->stencil_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_STENCIL_FUNC_MASK:
-        if (state->stencil_mask != data) {
-            state->stencil_mask = data;
-            state->stencil_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_STENCIL_OP_FAIL:
-        if (state->stencil_op_fail != data) {
-            state->stencil_op_fail = data;
-            state->stencil_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_STENCIL_OP_ZFAIL:
-        if (state->stencil_op_zfail != data) {
-            state->stencil_op_zfail = data;
-            state->stencil_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_STENCIL_OP_ZPASS:
-        if (state->stencil_op_zpass != data) {
-            state->stencil_op_zpass = data;
-            state->stencil_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_CULL_FACE_ENABLE: {
-        const int v = data ? 1 : 0;
-        if (state->cull_face_enable != v) state->cull_face_enable = v;
-        return 0;
-    }
-    case NV4097_SET_CULL_FACE:
-        if (state->cull_face != data) state->cull_face = data;
-        return 0;
-    case NV4097_SET_FRONT_FACE:
-        if (state->front_face != data) state->front_face = data;
-        return 0;
-    case NV4097_SET_SHADER_PROGRAM:
-        if (state->shader_program != data) {
-            state->shader_program = data;
-            state->fragment_program_addr = data & ~0x3u;
-            state->shader_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_TRANSFORM_PROGRAM_LOAD: {
-        const u32 w = data * 16u;
-        if (state->vp_ucode_write != w) state->vp_ucode_write = w;
-        if (state->transform_program_load != data) {
-            state->transform_program_load = data;
-            state->shader_dirty = 1;
-        }
-        return 0;
-    }
-    case NV4097_SET_TRANSFORM_PROGRAM_START:
-        if (state->transform_program_start != data) {
-            state->transform_program_start = data;
-            state->vp_dirty = 1;
-            state->shader_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK:
-        if (state->vertex_attrib_output_mask != data) state->vertex_attrib_output_mask = data;
-        return 0;
     case NV4097_SET_TRANSFORM_CONSTANT_LOAD:
         if (RSX_UNLIKELY(s_load_dbg_on != 0)) rsx_log_tc_load(data);
         if (state->transform_constant_load != data) state->transform_constant_load = data;
-        return 0;
-    case 0x08CC: {
-        const int chg = (state->fog_mode != data);
-        if (chg) state->fog_mode = data;
-        if (RSX_UNLIKELY(s_fog_ns < 24 && (chg || s_fog_ns == 0)))
-            rsx_log_fog(state->fog_mode, state->fog_param[0], state->fog_param[1]);
-        return 0;
-    }
-    case 0x08D0:
-    case 0x08D4: {
-        const int chg = rsx_store_f32_bits_if_changed(&state->fog_param[(method - 0x08D0) >> 2], data);
-        if (RSX_UNLIKELY(s_fog_ns < 24 && (chg || s_fog_ns == 0)))
-            rsx_log_fog(state->fog_mode, state->fog_param[0], state->fog_param[1]);
-        return 0;
-    }
-    case NV4097_SET_SHADER_CONTROL:
-        if (state->shader_control != data) {
-            state->shader_control = data;
-            state->shader_dirty = 1;
-        }
-        return 0;
-    case NV4097_SET_SCISSOR_HORIZONTAL: {
-        const u32 sx = data & 0xFFFFu;
-        const u32 sw = (data >> 16) & 0xFFFFu;
-        if (state->scissor_x != sx || state->scissor_w != sw) {
-            state->scissor_x = sx;
-            state->scissor_w = sw;
-        }
-        return 0;
-    }
-    case NV4097_SET_SCISSOR_VERTICAL: {
-        const u32 sy = data & 0xFFFFu;
-        const u32 sh = (data >> 16) & 0xFFFFu;
-        if (state->scissor_y != sy || state->scissor_h != sh) {
-            state->scissor_y = sy;
-            state->scissor_h = sh;
-        }
-        return 0;
-    }
-    case 0x0050:
-        if (g_rsx_vtx_sync) g_rsx_vtx_sync();
-        g_rsx_last_reference = data;
-        return 0;
-    case 0xE920:
-    case 0xE924:
         return 0;
     default:
         break;
@@ -2136,16 +1817,6 @@ static RSX_NOINLINE int rsx_process_method_rest(rsx_state* state, u32 method, u3
     case 0x5A: /* 0x1680..0x16BC */
         process_vertex_attrib_offset(state, (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2, data);
         return 0;
-    case 0x28: /* 0x0A00..0x0A3C */
-        if ((method - 0x0A20u) < 0x10u) {
-            rsx_store_f32_bits_if_changed(&state->viewport_offset[(method - 0x0A20u) >> 2], data);
-            return 0;
-        }
-        if ((method - 0x0A30u) < 0x10u) {
-            rsx_store_f32_bits_if_changed(&state->viewport_scale[(method - 0x0A30u) >> 2], data);
-            return 0;
-        }
-        break;
     case 0x62: /* 0x1880..0x18BC */
     case 0x63: /* 0x18C0..0x18FC */
         {
@@ -2198,6 +1869,9 @@ static RSX_NOINLINE int rsx_process_method_rest(rsx_state* state, u32 method, u3
     default:
         break;
     }
+
+    if (rsx_state1_rest(state, method, data))
+        return 0;
 
     if (RSX_UNLIKELY(s_unk_ns < 96)) rsx_log_unknown_method(method, data);
 #ifndef NDEBUG
@@ -2887,6 +2561,88 @@ static RSX_CMD_NOAVX RSX_NOINLINE int rsx_cmd_vtx4ub_block_fast(
     return 0;
 }
 
+static RSX_CMD_NOAVX RSX_NOINLINE int rsx_cmd_tconst_block_fast(
+    rsx_state* state, u32 method, const u32* args, u32 n, u32 last_method)
+{
+    (void)last_method; /* caller validated the transform-constant window */
+    if (RSX_UNLIKELY(s_tconst_block_dbg != 0)) {
+        if (s_tconst_dbg_on < 0 || s_seq_dbg_on < 0 || s_load_dbg_on < 0)
+            rsx_init_tconst_dbg();
+        if (s_tconst_block_dbg != 0)
+            return 0;
+    }
+    u32 i0 = 0u;
+    u32 ld = state->transform_constant_load;
+    if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
+        ld = args[0];
+        i0 = 1u;
+        if (state->transform_constant_load != ld) state->transform_constant_load = ld;
+    }
+    if (RSX_LIKELY(ld < RSX_MAX_VERTEX_CONSTANTS)) {
+        const u32 r0 = (method + i0 * 4u - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
+        const u32 base = ld * 4u + r0;
+        u32 tc_n = n - i0;
+        if (RSX_LIKELY(base < RSX_MAX_VERTEX_CONSTANTS * 4u)) {
+            if (RSX_UNLIKELY(base + tc_n > RSX_MAX_VERTEX_CONSTANTS * 4u))
+                tc_n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
+            if (tc_n != 0u)
+                rsx_diff_copy_tconst_bulk_cmd(state, base, args + i0, tc_n);
+        }
+    }
+    return 1;
+}
+
+static RSX_CMD_NOAVX RSX_NOINLINE int rsx_cmd_surface_block_fast(
+    rsx_state* state, u32 method, const u32* args, u32 n, u32 last_method)
+{
+    /* Caller routed one of the two surface buckets here. */
+    if (method < 0x240u) { /* 0x0200..0x023C: surface A cluster */
+        if (method >= NV4097_SET_SURFACE_CLIP_HORIZONTAL &&
+            last_method <= NV4097_SET_SURFACE_COLOR_TARGET) {
+            for (u32 i = 0; i < n; i++)
+                (void)process_surface_method(state, method + i * 4u, args[i]);
+            return 1;
+        }
+        return 0;
+    }
+    /* 0x0280..0x02BC: surface C/D cluster */
+    if (method >= NV4097_SET_SURFACE_PITCH_C &&
+        last_method <= NV4097_SET_SURFACE_COLOR_DOFFSET) {
+        for (u32 i = 0; i < n; i++)
+            (void)process_surface_method(state, method + i * 4u, args[i]);
+        return 1;
+    }
+    return 0;
+}
+
+static RSX_CMD_NOAVX RSX_NOINLINE int rsx_cmd_viewport_block_fast(
+    rsx_state* state, u32 method, const u32* args, u32 n, u32 last_method)
+{
+    if (method == NV4097_SET_VIEWPORT_HORIZONTAL && last_method == NV4097_SET_VIEWPORT_VERTICAL) {
+        const u32 d0 = args[0], d1 = args[1];
+        const u32 vx = d0 & 0xFFFFu, vw = d0 >> 16;
+        const u32 vy = d1 & 0xFFFFu, vh = d1 >> 16;
+        int chg = 0;
+        if (state->viewport_x != vx || state->viewport_w != vw) {
+            state->viewport_x = vx; state->viewport_w = vw; chg = 1;
+        }
+        if (state->viewport_y != vy || state->viewport_h != vh) {
+            state->viewport_y = vy; state->viewport_h = vh; chg = 1;
+        }
+        if (chg) state->viewport_dirty = 1;
+        return 1;
+    }
+    if (method >= 0x0A20u && last_method < 0x0A30u) {
+        RSX_DCB_U32((u8*)&state->viewport_offset[0] + (method - 0x0A20u), args, n);
+        return 1;
+    }
+    if (method >= 0x0A30u && last_method < 0x0A40u) {
+        RSX_DCB_U32((u8*)&state->viewport_scale[0] + (method - 0x0A30u), args, n);
+        return 1;
+    }
+    return 0;
+}
+
 static RSX_CMD_NOAVX RSX_NOINLINE int rsx_cmd_increasing_block_fast(
     rsx_state* state, u32 method, const u32* args, u32 n)
 {
@@ -2899,54 +2655,17 @@ static RSX_CMD_NOAVX RSX_NOINLINE int rsx_cmd_increasing_block_fast(
                 const u32 last_method = method + (n - 1u) * 4u;
 
                 /* 1. Transform constants (0x1EFC..0x1FBC; strictly below 0x1FC0/0x1FF4). */
-                if (RSX_LIKELY(method >= NV4097_SET_TRANSFORM_CONSTANT_LOAD &&
-                    last_method < 0x1FC0u)) {
-                    if (RSX_UNLIKELY(s_tconst_block_dbg != 0)) {
-                        if (s_tconst_dbg_on < 0 || s_seq_dbg_on < 0 || s_load_dbg_on < 0)
-                            rsx_init_tconst_dbg();
-                        if (s_tconst_block_dbg != 0)
-                            return 0;
-                    }
-                    u32 i0 = 0u;
-                    u32 ld = state->transform_constant_load;
-                    if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
-                        ld = args[0];
-                        i0 = 1u;
-                        if (state->transform_constant_load != ld) state->transform_constant_load = ld;
-                    }
-                    if (RSX_LIKELY(ld < RSX_MAX_VERTEX_CONSTANTS)) {
-                        const u32 r0 = (method + i0 * 4u - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
-                        const u32 base = ld * 4u + r0;
-                        u32 tc_n = n - i0;
-                        if (RSX_LIKELY(base < RSX_MAX_VERTEX_CONSTANTS * 4u)) {
-                            if (RSX_UNLIKELY(base + tc_n > RSX_MAX_VERTEX_CONSTANTS * 4u))
-                                tc_n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
-                            if (tc_n != 0u)
-                                rsx_diff_copy_tconst_bulk_cmd(state, base, args + i0, tc_n);
-                        }
-                    }
-                    return 1;
-                }
+                if (method >= NV4097_SET_TRANSFORM_CONSTANT_LOAD && last_method < 0x1FC0u)
+                    return rsx_cmd_tconst_block_fast(state, method, args, n, last_method);
+
+                /* Surface clusters and viewport blocks own their call-heavy
+                 * bursts so this dispatcher stays a compact leaf. */
+                if ((method >> 6) == 0x08u || (method >> 6) == 0x0Au)
+                    return rsx_cmd_surface_block_fast(state, method, args, n, last_method);
+                if ((method >> 6) == 0x28u)
+                    return rsx_cmd_viewport_block_fast(state, method, args, n, last_method);
 
                 switch (method >> 6) {
-                case 0x08u: /* 0x0200..0x023C: surface A cluster */
-                    if (method >= NV4097_SET_SURFACE_CLIP_HORIZONTAL &&
-                        last_method <= NV4097_SET_SURFACE_COLOR_TARGET) {
-                        for (u32 i = 0; i < n; i++)
-                            (void)process_surface_method(state, method + i * 4u, args[i]);
-                        return 1;
-                    }
-                    return 0;
-
-                case 0x0Au: /* 0x0280..0x02BC: surface C/D cluster */
-                    if (method >= NV4097_SET_SURFACE_PITCH_C &&
-                        last_method <= NV4097_SET_SURFACE_COLOR_DOFFSET) {
-                        for (u32 i = 0; i < n; i++)
-                            (void)process_surface_method(state, method + i * 4u, args[i]);
-                        return 1;
-                    }
-                    return 0;
-
                 case 0x0Cu: /* 0x0300..0x033C: alpha test, blend */
                     if (method >= NV4097_SET_ALPHA_TEST_ENABLE && last_method <= NV4097_SET_ALPHA_REF) {
                         int chg = 0;
@@ -3001,31 +2720,6 @@ static RSX_CMD_NOAVX RSX_NOINLINE int rsx_cmd_increasing_block_fast(
                 case 0x24u:
                 case 0x25u: /* 0x0900..0x097C: vertex texture blocks */
                     return rsx_cmd_vtx_tex_block_fast(state, method, args, n, last_method);
-
-                case 0x28u: /* 0x0A00..0x0A3C: viewport H/V, offset/scale */
-                    if (method == NV4097_SET_VIEWPORT_HORIZONTAL && last_method == NV4097_SET_VIEWPORT_VERTICAL) {
-                        const u32 d0 = args[0], d1 = args[1];
-                        const u32 vx = d0 & 0xFFFFu, vw = d0 >> 16;
-                        const u32 vy = d1 & 0xFFFFu, vh = d1 >> 16;
-                        int chg = 0;
-                        if (state->viewport_x != vx || state->viewport_w != vw) {
-                            state->viewport_x = vx; state->viewport_w = vw; chg = 1;
-                        }
-                        if (state->viewport_y != vy || state->viewport_h != vh) {
-                            state->viewport_y = vy; state->viewport_h = vh; chg = 1;
-                        }
-                        if (chg) state->viewport_dirty = 1;
-                        return 1;
-                    }
-                    if (method >= 0x0A20u && last_method < 0x0A30u) {
-                        RSX_DCB_U32((u8*)&state->viewport_offset[0] + (method - 0x0A20u), args, n);
-                        return 1;
-                    }
-                    if (method >= 0x0A30u && last_method < 0x0A40u) {
-                        RSX_DCB_U32((u8*)&state->viewport_scale[0] + (method - 0x0A30u), args, n);
-                        return 1;
-                    }
-                    return 0;
 
                 case 0x29u: /* 0x0A40..0x0A7C: depth func/mask/test */
                     if (method >= NV4097_SET_DEPTH_FUNC && last_method <= NV4097_SET_DEPTH_TEST_ENABLE) {
@@ -3557,7 +3251,21 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_state1_fast(rsx_state* state, u32 m
     default:
         break;
     }
-    return rsx_state1_rest(state, method, data);
+    return 0;
+}
+
+/* The outlined single-word block buckets served by
+ * rsx_cmd_increasing_one_fast. Kept as a two-word bitmask test so the command
+ * loop can route directly to the right outlined handler instead of paying a
+ * guaranteed-miss call into rsx_state1_rest first. */
+static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_state1_one_fast_bucket(u32 method)
+{
+    const u32 b = method >> 6;
+    if (b < 64u)
+        return (int)((0x0000C03000000000ULL >> b) & 1u);
+    if (b < 128u)
+        return (int)((0x000F002E24000000ULL >> (b - 64u)) & 1u);
+    return 0;
 }
 
 static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_stencil_burst_fast(rsx_state* state, u32 method, const u32* args, u32 n)
@@ -3685,9 +3393,12 @@ static RSX_NOINLINE RSX_CMD_NOAVX int rsx_process_command_buffer_fast(
                      * methods resolve in one inlined call. */
                     if (rsx_state1_fast(state, method, d))
                         continue;
-
-                    if (rsx_cmd_increasing_one_fast(state, method, d))
+                    if (rsx_state1_one_fast_bucket(method)) {
+                        if (rsx_cmd_increasing_one_fast(state, method, d))
+                            continue;
+                    } else if (rsx_state1_rest(state, method, d)) {
                         continue;
+                    }
                     rsx_cmd_slow_increasing(state, method, args, n);
                     continue;
                 }

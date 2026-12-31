@@ -50,18 +50,21 @@
 #define RSX_DSP_FORCEINLINE __attribute__((always_inline)) inline
 #define RSX_DSP_NOINLINE __attribute__((noinline))
 #define RSX_DSP_COLD_NOINLINE __attribute__((noinline, cold))
+#define RSX_DSP_UNUSED __attribute__((unused))
 #define RSX_DSP_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define RSX_DSP_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #elif defined(_MSC_VER)
 #define RSX_DSP_FORCEINLINE __forceinline
 #define RSX_DSP_NOINLINE __declspec(noinline)
 #define RSX_DSP_COLD_NOINLINE __declspec(noinline)
+#define RSX_DSP_UNUSED
 #define RSX_DSP_LIKELY(x)   (x)
 #define RSX_DSP_UNLIKELY(x) (x)
 #else
 #define RSX_DSP_FORCEINLINE inline
 #define RSX_DSP_NOINLINE
 #define RSX_DSP_COLD_NOINLINE
+#define RSX_DSP_UNUSED
 #define RSX_DSP_LIKELY(x)   (x)
 #define RSX_DSP_UNLIKELY(x) (x)
 #endif
@@ -279,7 +282,7 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
  * on every glyph, and 58 draws a frame reached an all-black screen. Fold each
  * variant into the 4F slots rsx_dsp_vertex_default reads. Offsets and packing
  * from the SDK (gcm_implementation_sub.h; x is the LOW byte/half). */
-static RSX_DSP_FORCEINLINE u32 vtx_f32_bits(float v)
+static RSX_DSP_FORCEINLINE RSX_DSP_UNUSED u32 vtx_f32_bits(float v)
 {
     u32 w;
     memcpy(&w, &v, 4);
@@ -317,15 +320,61 @@ static RSX_DSP_FORCEINLINE u32 rsx_dsp_bswap32(u32 v)
  * vec4 slots rsx_dsp_vertex_default reads. */
 #define RSX_DSP_F32_ONE_BITS 0x3F800000u
 
+/* Convert two packed signed 16-bit lanes to two IEEE-754 floats, low lane
+ * first. The SIMD paths use exact int-to-float conversion; the scaled variant
+ * applies the same single-precision multiply as the scalar form. */
+static RSX_DSP_FORCEINLINE void vtx_fold_s16_pair_raw(u32* dst, u32 arg)
+{
+#if defined(RSX_DSP_NEON)
+    const int16x4_t s16 = vreinterpret_s16_u32(vdup_n_u32(arg));
+    const int32x4_t iv = vmovl_s16(s16);
+    const float32x4_t fv = vcvtq_f32_s32(iv);
+    vst1_f32((float*)dst, vget_low_f32(fv));
+#elif defined(RSX_DSP_SSE41)
+    const __m128i iv = _mm_cvtepi16_epi32(_mm_cvtsi32_si128((int)arg));
+    const __m128 fv = _mm_cvtepi32_ps(iv);
+    _mm_storel_epi64((__m128i*)dst, _mm_castps_si128(fv));
+#elif defined(RSX_DSP_SSE2)
+    const __m128i x = _mm_cvtsi32_si128((int)arg);
+    const __m128i iv = _mm_unpacklo_epi16(x, _mm_srai_epi16(x, 15));
+    const __m128 fv = _mm_cvtepi32_ps(iv);
+    _mm_storel_epi64((__m128i*)dst, _mm_castps_si128(fv));
+#else
+    dst[0] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF));
+    dst[1] = vtx_f32_bits((float)(int16_t)(arg >> 16));
+#endif
+}
+
+static RSX_DSP_FORCEINLINE void vtx_fold_s16_pair_scaled(u32* dst, u32 arg)
+{
+    const float k = 1.0f / 32767.0f;
+#if defined(RSX_DSP_NEON)
+    const int16x4_t s16 = vreinterpret_s16_u32(vdup_n_u32(arg));
+    const int32x4_t iv = vmovl_s16(s16);
+    const float32x4_t fv = vmulq_f32(vcvtq_f32_s32(iv), vdupq_n_f32(k));
+    vst1_f32((float*)dst, vget_low_f32(fv));
+#elif defined(RSX_DSP_SSE41)
+    const __m128i iv = _mm_cvtepi16_epi32(_mm_cvtsi32_si128((int)arg));
+    const __m128 fv = _mm_mul_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(k));
+    _mm_storel_epi64((__m128i*)dst, _mm_castps_si128(fv));
+#elif defined(RSX_DSP_SSE2)
+    const __m128i x = _mm_cvtsi32_si128((int)arg);
+    const __m128i iv = _mm_unpacklo_epi16(x, _mm_srai_epi16(x, 15));
+    const __m128 fv = _mm_mul_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(k));
+    _mm_storel_epi64((__m128i*)dst, _mm_castps_si128(fv));
+#else
+    dst[0] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF) * k);
+    dst[1] = vtx_f32_bits((float)(int16_t)(arg >> 16) * k);
+#endif
+}
+
 static RSX_DSP_FORCEINLINE void vtx_const_fold_scaled4s(rsx_dispatch* rsx, u32 m, u32 arg)
 {
     const u32 rel = m - 0x0A80u;
     const u32 attr = rel >> 3;
     const u32 word = (rel >> 2) & 1u;
-    const float k = 1.0f / 32767.0f;
     u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
-    dst[word * 2u + 0u] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF) * k);
-    dst[word * 2u + 1u] = vtx_f32_bits((float)(int16_t)(arg >> 16) * k);
+    vtx_fold_s16_pair_scaled(dst + word * 2u, arg);
 }
 
 static RSX_DSP_FORCEINLINE void vtx_const_fold_data3f(rsx_dispatch* rsx, u32 m, u32 arg)
@@ -352,8 +401,7 @@ static RSX_DSP_FORCEINLINE void vtx_const_fold_data2s(rsx_dispatch* rsx, u32 m, 
 {
     const u32 attr = (m - 0x1900u) >> 2;
     u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
-    dst[0] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF));
-    dst[1] = vtx_f32_bits((float)(int16_t)(arg >> 16));
+    vtx_fold_s16_pair_raw(dst, arg);
     dst[2] = 0u;
     dst[3] = RSX_DSP_F32_ONE_BITS;
 }
@@ -395,8 +443,7 @@ static RSX_DSP_FORCEINLINE void vtx_const_fold_data4s(rsx_dispatch* rsx, u32 m, 
     const u32 attr = rel >> 3;
     const u32 word = (rel >> 2) & 1u;
     u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
-    dst[word * 2u + 0u] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF));
-    dst[word * 2u + 1u] = vtx_f32_bits((float)(int16_t)(arg >> 16));
+    vtx_fold_s16_pair_raw(dst + word * 2u, arg);
 }
 
 static RSX_DSP_FORCEINLINE void vtx_const_fold_data1f(rsx_dispatch* rsx, u32 m, u32 arg)

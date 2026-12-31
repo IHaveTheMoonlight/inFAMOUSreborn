@@ -93,6 +93,13 @@
  *     (one base check + unchecked fast pair stores, cold wrap fallback).
  *   - 10000: AVX2 paired 32B byte-swapped stores for the four outcome rows.
  *
+ * Pass-8 tuning (bit-exact):
+ *   - 8140: keep the command word raw BE in packed items and shift it straight
+ *     into the packet header (removes the BE load bswap and commit bswap).
+ *   - 7298/7020: load the slot word raw, bswap only for the sign test, and
+ *     reuse the raw word in the packet header (removes one bswap per call).
+ *   - B398: use SSE4.1 ptest (testc) for the per-row cache equality chain.
+ *
  * 100% cross-vendor portable (SSE4.1 + FMA3, optional AVX2 DMA copy via
  * spu_nk_dma_copy: AMD, Intel, NVIDIA/any x86-64).
  * 100.000% bit-exact with lifted eDF40 under live SPU MXCSR (FZ+DAZ+RTZ).
@@ -172,6 +179,15 @@ static inline __attribute__((always_inline)) void ed_wr_pkt_hdr(
     memcpy(ls + (addr & 0x3FFFCu), &hdr, 8);
 }
 
+/* Same header when word1 is already in raw LS byte order (avoids a redundant
+ * bswap after a BE word was loaded only for a numeric test). */
+static inline __attribute__((always_inline)) void ed_wr_pkt_hdr_raw(
+    uint8_t* ls, uint32_t addr, uint32_t magic_raw_le, uint32_t word1_raw)
+{
+    const uint64_t hdr = (uint64_t)magic_raw_le | ((uint64_t)word1_raw << 32);
+    memcpy(ls + (addr & 0x3FFFCu), &hdr, 8);
+}
+
 /* Pointer-based LS accessors for loops whose bounds are already proven. */
 static inline __attribute__((always_inline)) uint32_t ed_ld32_be_p(const uint8_t* p) {
     uint32_t v;
@@ -194,6 +210,15 @@ static inline __attribute__((always_inline)) void ed_wr_pkt_hdr_p(
     uint8_t* p, uint32_t magic_raw_le, uint32_t word1)
 {
     const uint64_t hdr = (uint64_t)magic_raw_le | ((uint64_t)__builtin_bswap32(word1) << 32);
+    memcpy(p, &hdr, 8);
+}
+
+/* Emit an 8-byte packet header whose second word is already in raw LS byte
+ * order in the low 32 bits of a packed item (high bits shift out). */
+static inline __attribute__((always_inline)) void ed_wr_pkt_hdr_item_p(
+    uint8_t* p, uint32_t magic_raw_le, uint64_t item)
+{
+    const uint64_t hdr = (uint64_t)magic_raw_le | (item << 32);
     memcpy(p, &hdr, 8);
 }
 
@@ -1040,20 +1065,24 @@ static __attribute__((noinline)) uint64_t spu_nk_eDF40_8140_args(
         }
         if (!emit) continue;
 
-        const uint32_t cmd_id = ed_ld32_be_p(pdesc + 8u);
+        /* Keep the command word in raw LS byte order in packed items: the packet
+         * header copies it verbatim, so this drops the BE load bswap and the
+         * commit-time bswap (one shift of the packed item supplies the high dword). */
+        const uint32_t cmd_raw = ed_ld32_raw_p(pdesc + 8u);
         if (op <= 3u) {
             need += 24u;
-            items[n_emit++] = ((uint64_t)op << 60) | ((uint64_t)src << 42) | (uint64_t)cmd_id;
+            items[n_emit++] = ((uint64_t)op << 60) | ((uint64_t)src << 42) | (uint64_t)cmd_raw;
         } else if (op == 4u) {
             has_op4 = 1;
             need += 40u;
-            items[n_emit++] = ((uint64_t)op << 60) | ((uint64_t)src << 42) | (uint64_t)cmd_id;
+            items[n_emit++] = ((uint64_t)op << 60) | ((uint64_t)src << 42) | (uint64_t)cmd_raw;
         } else if (op == 5u) {
             has_op5 = 1;
             need += 56u;
-            items[n_emit++] = ((uint64_t)op << 60) | ((uint64_t)src << 42) | (uint64_t)cmd_id;
+            items[n_emit++] = ((uint64_t)op << 60) | ((uint64_t)src << 42) | (uint64_t)cmd_raw;
         } else {
             /* op 6, 7, 8, 9: indexed 16-byte scatter into r94 + 10896 */
+            const uint32_t cmd_id = __builtin_bswap32(cmd_raw);
             has_tbl = 1;
             if (__builtin_expect(r94 > SPU_LS_SIZE - 10896u - 4096u, 0)) return 0;
             const uint32_t base_tbl = r94 + 10640u;
@@ -1130,20 +1159,20 @@ static __attribute__((noinline)) uint64_t spu_nk_eDF40_8140_args(
             const __m128i raw1 = _mm_loadu_si128((const __m128i*)(ls + ((it1 >> 42) & 0x3FFFFu)));
             const __m128i raw2 = _mm_loadu_si128((const __m128i*)(ls + ((it2 >> 42) & 0x3FFFFu)));
             const __m128i raw3 = _mm_loadu_si128((const __m128i*)(ls + ((it3 >> 42) & 0x3FFFFu)));
-            ed_wr_pkt_hdr_p(dst,        0xFC1E1400u, (uint32_t)it0);
+            ed_wr_pkt_hdr_item_p(dst,        0xFC1E1400u, it0);
             _mm_storeu_si128((__m128i*)(dst +  8u), raw0);
-            ed_wr_pkt_hdr_p(dst + 24u,  0xFC1E1400u, (uint32_t)it1);
+            ed_wr_pkt_hdr_item_p(dst + 24u,  0xFC1E1400u, it1);
             _mm_storeu_si128((__m128i*)(dst + 32u), raw1);
-            ed_wr_pkt_hdr_p(dst + 48u,  0xFC1E1400u, (uint32_t)it2);
+            ed_wr_pkt_hdr_item_p(dst + 48u,  0xFC1E1400u, it2);
             _mm_storeu_si128((__m128i*)(dst + 56u), raw2);
-            ed_wr_pkt_hdr_p(dst + 72u,  0xFC1E1400u, (uint32_t)it3);
+            ed_wr_pkt_hdr_item_p(dst + 72u,  0xFC1E1400u, it3);
             _mm_storeu_si128((__m128i*)(dst + 80u), raw3);
             dst += 96u;
         }
         for (; j < n_emit; j++) {
             const uint64_t it  = items[j];
             const __m128i raw  = _mm_loadu_si128((const __m128i*)(ls + ((it >> 42) & 0x3FFFFu)));
-            ed_wr_pkt_hdr_p(dst, 0xFC1E1400u, (uint32_t)it);
+            ed_wr_pkt_hdr_item_p(dst, 0xFC1E1400u, it);
             _mm_storeu_si128((__m128i*)(dst + 8u), raw);
             dst += 24u;
         }
@@ -1169,7 +1198,7 @@ static __attribute__((noinline)) uint64_t spu_nk_eDF40_8140_args(
             const uint8_t* psrc = ls + src;
 
             if (op <= 3u) {
-                ed_wr_pkt_hdr_p(dst, 0xFC1E1400u, (uint32_t)it);
+                ed_wr_pkt_hdr_item_p(dst, 0xFC1E1400u, it);
                 __m128i raw = _mm_loadu_si128((const __m128i*)psrc);
                 _mm_storeu_si128((__m128i*)(dst + 8u), raw);
                 dst += 24u;
@@ -1179,7 +1208,7 @@ static __attribute__((noinline)) uint64_t spu_nk_eDF40_8140_args(
                 memcpy(&s1, psrc + 8u, 8);
                 last_op4_s0 = s0;
                 last_op4_s1 = s1;
-                ed_wr_pkt_hdr_p(dst, 0xFC1E2400u, (uint32_t)it);
+                ed_wr_pkt_hdr_item_p(dst, 0xFC1E2400u, it);
                 memcpy(dst +  8u, &s0,   8);
                 memcpy(dst + 16u, &p4_0, 8);
                 memcpy(dst + 24u, &s1,   8);
@@ -1187,7 +1216,7 @@ static __attribute__((noinline)) uint64_t spu_nk_eDF40_8140_args(
                 dst += 40u;
             } else if (op == 5u) {
                 last_op5_src = src;
-                ed_wr_pkt_hdr_p(dst, 0xFC1E3400u, (uint32_t)it);
+                ed_wr_pkt_hdr_item_p(dst, 0xFC1E3400u, it);
                 memcpy(dst +  8u, psrc +  0u, 12);
                 memcpy(dst + 20u, &p5_0,       4);
                 memcpy(dst + 24u, psrc + 12u, 12);
@@ -1250,7 +1279,8 @@ static inline int spu_nk_eDF40_7298(spu_context* ctx) {
     if (__builtin_expect(r82 > 0x3FE94u || r13 > 0x3FFF0u || r83 > 0x3FFF0u ||
                          r1 > 0x3FF40u || r105 > 0x3FFE0u, 0)) return 0;
 
-    const int32_t slot = (int32_t)ed_rd32_be(ls, r82 + 340u);
+    const uint32_t slot_raw = ed_ld32_raw_p(ls + ((r82 + 340u) & 0x3FFFCu));
+    const int32_t slot = (int32_t)__builtin_bswap32(slot_raw);
     if (__builtin_expect(slot < 0, 0)) {
         const u128 next_r89 = spu_ai(ctx->gpr[89], 1);
         ctx->gpr[89] = next_r89;
@@ -1327,7 +1357,7 @@ static inline int spu_nk_eDF40_7298(spu_context* ctx) {
     const __m128i out_be = _mm_shuffle_epi8(_mm_castps_si128(out), ed_bswap_xyz_mask());
     _mm_store_si128((__m128i*)(ls + r1 + 0xB0u), out_be);
 
-    ed_wr_pkt_hdr(ls, cur, 0xFC1E1400u, (uint32_t)slot);
+    ed_wr_pkt_hdr_raw(ls, cur, 0xFC1E1400u, slot_raw);
     _mm_storeu_si128((__m128i*)(ls + cur + 8u), out_be);
     ed_wr32_be(ls, r83 + 8u, next_cur);
 
@@ -1365,7 +1395,8 @@ static inline int spu_nk_eDF40_7020(spu_context* ctx) {
     if (__builtin_expect(((r1 | r83) & 15u) != 0u || ((r13 | r82) & 3u) != 0u, 0)) return 0;
     if (__builtin_expect(r82 > 0x3FE94u || r13 > 0x3FFF8u || r83 > 0x3FFF0u || r1 > 0x3FF30u, 0)) return 0;
 
-    const int32_t slot = (int32_t)ed_rd32_be(ls, r82 + 0x150u);
+    const uint32_t slot_raw = ed_ld32_raw_p(ls + ((r82 + 0x150u) & 0x3FFFCu));
+    const int32_t slot = (int32_t)__builtin_bswap32(slot_raw);
     if (__builtin_expect(slot < 0, 0)) {
         const u128 next_r89 = spu_ai(ctx->gpr[89], 1);
         ctx->gpr[89] = next_r89;
@@ -1413,7 +1444,7 @@ static inline int spu_nk_eDF40_7020(spu_context* ctx) {
     const __m128i out_be = _mm_shuffle_epi8(_mm_castps_si128(out), ed_bswap_mask());
     _mm_store_si128((__m128i*)(ls + r1 + 0xC0u), out_be);
 
-    ed_wr_pkt_hdr(ls, cur, 0xFC1E1400u, (uint32_t)slot);
+    ed_wr_pkt_hdr_raw(ls, cur, 0xFC1E1400u, slot_raw);
     _mm_storeu_si128((__m128i*)(ls + cur + 8u), out_be);
     ed_wr32_be(ls, r83 + 8u, next_cur);
 
@@ -2097,10 +2128,10 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
     const __m128 qA3 = spu__xfq(_mm_castsi128_ps(A3i));
 
     /* Exact SPU fceq check on lanes 0..2 (short-circuits on first unequal row; no pshufd needed). */
-    if ((_mm_movemask_ps(_mm_cmpeq_ps(qA0, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C0r, bswap))))) & 0x7) == 0x7 &&
-        (_mm_movemask_ps(_mm_cmpeq_ps(qA1, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C1r, bswap))))) & 0x7) == 0x7 &&
-        (_mm_movemask_ps(_mm_cmpeq_ps(qA2, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C2r, bswap))))) & 0x7) == 0x7 &&
-        (_mm_movemask_ps(_mm_cmpeq_ps(qA3, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C3r, bswap))))) & 0x7) == 0x7) {
+    if (_mm_testc_si128(_mm_castps_si128(_mm_cmpeq_ps(qA0, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C0r, bswap))))), xyz_mask_i) &&
+        _mm_testc_si128(_mm_castps_si128(_mm_cmpeq_ps(qA1, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C1r, bswap))))), xyz_mask_i) &&
+        _mm_testc_si128(_mm_castps_si128(_mm_cmpeq_ps(qA2, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C2r, bswap))))), xyz_mask_i) &&
+        _mm_testc_si128(_mm_castps_si128(_mm_cmpeq_ps(qA3, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C3r, bswap))))), xyz_mask_i)) {
         return ed_b398_hit_out(ctx, A0i, r18, r88);
     }
 

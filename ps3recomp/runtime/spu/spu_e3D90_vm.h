@@ -64,6 +64,11 @@
  *   Replace movemask+test on the hot frustum-plane and finite-matrix any-lane
  *   predicates with SSE4.1 ptest tests (identical predicate, fewer uops).
  *
+ * Pass-8 tuning (bit-exact):
+ *   Consolidate the three peeled-root deep BSP entry calls into one shared
+ *   inlined traversal per QAABB path, removing ~250-300 instructions of
+ *   duplicated walk_all code and pressure on L1i/spill slots.
+ *
  * Preserves the exact 1-slot double-buffer prefetch visitation order and exact SPU
  * floating-point / rounding semantics (bit-exact under FZ+DAZ+RTZ, RN, RU, and RD).
  */
@@ -582,21 +587,32 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
     const float min_dot = _mm_cvtss_f32(_mm_sub_ss(lo_sum, pd));
     const uint32_t pos_off = wc->bsp_p0_pos_off;
 
+    /* All three peeled-root outcomes enter one inlined deep-loop instance. Keeping a
+     * single call site avoids duplicating the whole traversal body three times per
+     * QAABB path (6 copies in walk_all), cutting L1i pressure and spill slots. */
+    uint32_t next_node;
+    uint32_t stk0 = 0u;
+    uint32_t sp0  = 0u;
     if (min_dot > 0.0f) {
         if (pos_off == 0u) return 1;
-        return e3_test_bsp_deep_ordered(ls, node + pos_off, 0u, 0u, bmin, bmax);
+        next_node = node + pos_off;
+    } else {
+        const __m128 hi = _mm_mul_ps(pl, _mm_blendv_ps(bmax, bmin, pl));
+        const __m128 hi_sum = _mm_add_ss(
+            _mm_add_ss(hi, _mm_shuffle_ps(hi, hi, 0x55)), _mm_shuffle_ps(hi, hi, 0xAA));
+        const float max_dot = _mm_cvtss_f32(_mm_sub_ss(hi_sum, pd));
+        const uint32_t neg_off = wc->bsp_p0_neg_off;
+        if (0.0f > max_dot) {
+            if (neg_off == 0u) return 0;
+            next_node = node + neg_off;
+        } else {
+            if (pos_off == 0u) return 1;
+            next_node = node + pos_off;
+            stk0 = node + neg_off;
+            sp0 = (neg_off != 0u) ? 1u : 0u;
+        }
     }
-    const __m128 hi = _mm_mul_ps(pl, _mm_blendv_ps(bmax, bmin, pl));
-    const __m128 hi_sum = _mm_add_ss(
-        _mm_add_ss(hi, _mm_shuffle_ps(hi, hi, 0x55)), _mm_shuffle_ps(hi, hi, 0xAA));
-    const float max_dot = _mm_cvtss_f32(_mm_sub_ss(hi_sum, pd));
-    const uint32_t neg_off = wc->bsp_p0_neg_off;
-    if (0.0f > max_dot) {
-        if (neg_off == 0u) return 0;
-        return e3_test_bsp_deep_ordered(ls, node + neg_off, 0u, 0u, bmin, bmax);
-    }
-    if (pos_off == 0u) return 1;
-    return e3_test_bsp_deep_ordered(ls, node + pos_off, node + neg_off, (neg_off != 0u) ? 1u : 0u, bmin, bmax);
+    return e3_test_bsp_deep_ordered(ls, next_node, stk0, sp0, bmin, bmax);
 }
 
 static inline __attribute__((always_inline)) int e3_qaabb_vis_cached(

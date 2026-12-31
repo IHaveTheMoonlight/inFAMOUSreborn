@@ -670,6 +670,22 @@ FP_FORCEINLINE char* fp_append_u32(char* d, u32 v)
     return d;
 }
 
+/* Append n '0' characters without a libc memset call. Frac-digit runs are
+ * short (precision <= 9) but the general fixed emitter can pad a few dozen
+ * zeros for tiny values. */
+FP_FORCEINLINE char* fp_fill_zeros(char* d, u32 n)
+{
+    while (n >= 8u) {
+        FP_MEMCPY_SMALL(d, "00000000", 8u);
+        d += 8u;
+        n -= 8u;
+    }
+    if (n >= 4u) { FP_MEMCPY_SMALL(d, "0000", 4u); d += 4u; n -= 4u; }
+    if (n >= 2u) { FP_MEMCPY_SMALL(d, "00", 2u); d += 2u; n -= 2u; }
+    if (n) *d++ = '0';
+    return d;
+}
+
 /* Emit value / 10^frac_digits (value < 10^precision, no trailing zeros),
  * returning NULL when %g would switch to scientific notation (exponent < -4).
  * Callers only produce values with nd <= precision <= 9 digits. */
@@ -687,7 +703,7 @@ FP_FORCEINLINE char* fp_emit_scaled_decimal(char* d, u32 value, u32 frac_digits)
     if (nd <= frac_digits) {
         *d++ = '0';
         *d++ = '.';
-        for (u32 z = nd; z < frac_digits; z++) *d++ = '0';
+        d = fp_fill_zeros(d, frac_digits - nd);
         for (u32 i = nd; i > 0u; i--) *d++ = digs[i - 1u];
     } else {
         for (u32 i = nd; i > frac_digits; i--) *d++ = digs[i - 1u];
@@ -883,26 +899,110 @@ FP_FORCEINLINE u32 fp_u160_any_below(const fp_u160* x, u32 nbits)
     return 0u;
 }
 
+/* Wide fallback for fp_round_scaled_u64 when m * 5^k no longer fits in 64
+ * bits (only tiny subnormal magnitudes reach this; ordinary shader constants
+ * stay on the u64 path). */
+FP_COLD_NOINLINE static int fp_round_scaled_u64_wide(u64 m, int e, int k,
+                                                     u64* out)
+{
+    fp_u160 n;
+    fp_u160_set(&n, m);
+    for (u32 i = 0; i < (u32)k; i++)
+        fp_u160_mul5(&n);
+    const int shift = e + k;
+    if (shift >= 0) {
+        if (shift > 30) return -1;
+        if (n.w[2] | n.w[3] | n.w[4]) return -1;
+        *out = (n.w[0] | ((u64)n.w[1] << 32)) << (u32)shift;
+        return 0;
+    }
+    const u32 s = (u32)(-shift);
+    if (s == 0u || s > 159u) return -1;
+    u64 q = fp_u160_get_bits64(&n, s);
+    const u32 guard = fp_u160_bit(&n, s - 1u);
+    const u32 sticky = fp_u160_any_below(&n, s - 1u);
+    if (guard && (sticky || (q & 1u)))
+        q++;
+    *out = q;
+    return 0;
+}
+
 /* round_half_even(m * 2^e * 10^k) as a u64. Returns -1 if unsupported. */
 static int fp_round_scaled_u64(u64 m, int e, int k, u64* out)
 {
     if (k >= 0) {
-        fp_u160 n;
-        fp_u160_set(&n, m);
-        for (u32 i = 0; i < (u32)k; i++)
-            fp_u160_mul5(&n);
         const int shift = e + k;
         if (shift >= 0) {
+            /* The old 160-bit path rejects scale results above 64 bits. */
             if (shift > 30) return -1;
-            if (n.w[2] | n.w[3] | n.w[4]) return -1;
-            *out = (n.w[0] | ((u64)n.w[1] << 32)) << (u32)shift;
+            u64 v = m;
+            for (u32 i = 0; i < (u32)k; i++) {
+                if (v > 0x3333333333333333ull) return -1;
+                v *= 5u;
+            }
+            *out = v << (u32)shift;
             return 0;
         }
         const u32 s = (u32)(-shift);
         if (s == 0u || s > 159u) return -1;
-        u64 q = fp_u160_get_bits64(&n, s);
-        const u32 guard = fp_u160_bit(&n, s - 1u);
-        const u32 sticky = fp_u160_any_below(&n, s - 1u);
+        /* Fast u64 multiply for 24-bit float mantissas: typical constants
+         * need k <= 12 and stay far below 64 bits. */
+        int have64 = 0;
+        u64 v = 0;
+        if (m <= 0xFFFFFFull) {
+            u64 t = m;
+            int overflow = 0;
+            for (u32 i = 0; i < (u32)k; i++) {
+                if (t > 0x3333333333333333ull) { overflow = 1; break; }
+                t *= 5u;
+            }
+            if (!overflow) { v = t; have64 = 1; }
+        }
+#if defined(__SIZEOF_INT128__)
+        if (!have64) {
+            /* 53-bit double mantissas (reciprocal scales) and tiny floats
+             * fit a 128-bit intermediate; convert to the same 160-bit limbs
+             * the wide path produces so rounding is bit-identical. */
+            __uint128_t w = m;
+            const __uint128_t lim = (~(__uint128_t)0) / 5u;
+            int overflow = 0;
+            for (u32 i = 0; i < (u32)k; i++) {
+                if (w > lim) { overflow = 1; break; }
+                w *= 5u;
+            }
+            if (FP_LIKELY(!overflow)) {
+                fp_u160 n;
+                n.w[0] = (u32)w;
+                n.w[1] = (u32)(w >> 32);
+                n.w[2] = (u32)(w >> 64);
+                n.w[3] = (u32)(w >> 96);
+                n.w[4] = 0u;
+                u64 q = fp_u160_get_bits64(&n, s);
+                const u32 guard = fp_u160_bit(&n, s - 1u);
+                const u32 sticky = fp_u160_any_below(&n, s - 1u);
+                if (guard && (sticky || (q & 1u)))
+                    q++;
+                *out = q;
+                return 0;
+            }
+        }
+#endif
+        if (!have64)
+            return fp_round_scaled_u64_wide(m, e, k, out);
+        u64 q = 0;
+        u32 guard = 0;
+        u32 sticky = 0;
+        if (s < 64u) {
+            q = v >> s;
+            guard = (u32)((v >> (s - 1u)) & 1u);
+            if (s > 1u)
+                sticky = (v & ((1ull << (s - 1u)) - 1ull)) != 0u;
+        } else if (s == 64u) {
+            guard = (u32)((v >> 63) & 1u);
+            sticky = (v & ((1ull << 63) - 1ull)) != 0u;
+        } else {
+            sticky = v != 0u;
+        }
         if (guard && (sticky || (q & 1u)))
             q++;
         *out = q;
@@ -957,8 +1057,8 @@ static int fp_emit_g_from_q(char* dst, u64 q, u32 p, int E, int neg)
         *d++ = dig[0];
         if (end > 1u) {
             *d++ = '.';
-            u32 k = end - 1u;
-            for (u32 i = 0; i < k; i++) d[i] = dig[1u + i];
+            const u32 k = end - 1u;
+            fp_copy_inline(d, dig + 1u, k);
             d += k;
         }
         *d++ = 'e';
@@ -973,23 +1073,22 @@ static int fp_emit_g_from_q(char* dst, u64 q, u32 p, int E, int neg)
         *d++ = (char)('0' + ex % 10);
     } else if (E >= 0) {
         const u32 int_digits = (u32)E + 1u;
-        for (u32 i = 0; i < int_digits; i++)
-            *d++ = dig[i];
+        fp_copy_inline(d, dig, int_digits);
+        d += int_digits;
         u32 end = p;
         while (end > int_digits && dig[end - 1u] == '0') end--;
         if (end > int_digits) {
             *d++ = '.';
             const u32 k = end - int_digits;
-            for (u32 i = 0; i < k; i++) d[i] = dig[int_digits + i];
+            fp_copy_inline(d, dig + int_digits, k);
             d += k;
         }
     } else {
         *d++ = '0'; *d++ = '.';
-        for (int z = 0; z < -E - 1; z++)
-            *d++ = '0';
+        d = fp_fill_zeros(d, (u32)(-E - 1));
         u32 end = p;
         while (end > 0u && dig[end - 1u] == '0') end--;
-        for (u32 i = 0; i < end; i++) d[i] = dig[i];
+        fp_copy_inline(d, dig, end);
         d += end;
     }
     return (int)(d - dst);
@@ -1089,9 +1188,10 @@ FP_FORCEINLINE int fp_format_float4_literal(char* dst, size_t cap,
     d += 7u;
     for (u32 i = 0; i < 4u; i++) {
         if (i) *d++ = ',';
-        const size_t rem = cap - (size_t)(d - dst);
+        /* cap >= 96 covers the worst-case %.6g of a float (12 chars each)
+         * plus the wrapper and commas, so no per-component slack check. */
         const int n = fp_fmt_f32_g_fast(d, k[i], 6u);
-        if (FP_UNLIKELY(n < 0 || (size_t)n + 2u > rem))
+        if (FP_UNLIKELY(n < 0))
             return fp_format_float4_slow(dst, cap, k);
         d += (size_t)n;
     }
@@ -1717,8 +1817,7 @@ FP_FORCEINLINE u32 fmt_src_fast(const Src* s, const char* input_text, u32 input_
     *d++ = ')';
     *d++ = '.';
     {
-        const char* sw = fp_swz_tab[s->swz_idx];
-        d[0] = sw[0]; d[1] = sw[1]; d[2] = sw[2]; d[3] = sw[3];
+        FP_MEMCPY_SMALL(d, fp_swz_tab[s->swz_idx], 4u);
         d += 4;
     }
     if (s->abs)    *d++ = ')';
@@ -1805,6 +1904,197 @@ FP_FORCEINLINE void fp_cond_swizzle(u32 w1, char cswz[4])
     cswz[1] = comp_c[(s >> 2) & 3u];
     cswz[2] = comp_c[(s >> 4) & 3u];
     cswz[3] = comp_c[(s >> 6) & 3u];
+}
+
+/* Predicated / set_cond instruction completion. Outlined cold so the common
+ * unconditional emit loop stays small and does not spill around this path. */
+FP_COLD_NOINLINE static void fp_finish_cond(
+    Out* o, u32 w1, u32 res_scale, int out_sat, int has_dest,
+    int is_uncond, int is_never, int set_cond, char reg_c, u32 dst_idx,
+    const char* mstr, u32 mlen, u32 cc_read, u32 cc_write)
+{
+    out_ch(o, ')');
+    if (fp_scale_len[res_scale])
+        out_bytes(o, fp_scale_txt[res_scale], fp_scale_len[res_scale]);
+    out_ch(o, ';');
+    if (out_sat) out_lit(o, " _v = saturate(_v);");
+    out_ch(o, '\n');
+    if (has_dest) {
+        if (is_uncond) {
+            out_lit(o, "      ");
+            out_ch(o, reg_c);
+            out_ch(o, '[');
+            out_u32(o, dst_idx);
+            out_lit(o, "].");
+            out_bytes(o, mstr, mlen);
+            out_lit(o, " = _v.");
+            out_bytes(o, mstr, mlen);
+            out_lit(o, ";\n");
+        } else if (is_never) {
+            out_lit(o, "      /* exec_if=none: write suppressed */\n");
+        } else {
+            if (FP_UNLIKELY(s_fp_lerp_select < 0))
+                s_fp_lerp_select = fp_env_one_unless_zero("FP_LERP_SELECT");
+            const int s_sel = s_fp_lerp_select;
+            const char* cmp_op;
+            u32 cmp_len;
+            char cswz[4];
+            fp_cond_cmp(w1, &cmp_op, &cmp_len);
+            fp_cond_swizzle(w1, cswz);
+            out_lit(o, "      float4 _p = (float4)((cc");
+            out_ch(o, (char)('0' + cc_read));
+            out_lit(o, ").");
+            out_bytes(o, cswz, 4u);
+            out_ch(o, ' ');
+            out_bytes(o, cmp_op, cmp_len);
+            out_lit(o, " (float4)0.0);\n      ");
+            out_ch(o, reg_c);
+            out_ch(o, '[');
+            out_u32(o, dst_idx);
+            out_lit(o, "].");
+            out_bytes(o, mstr, mlen);
+            if (s_sel) {
+                out_lit(o, " = (_p.");
+                out_bytes(o, mstr, mlen);
+                out_lit(o, " != 0.0) ? _v.");
+                out_bytes(o, mstr, mlen);
+                out_lit(o, " : ");
+                out_ch(o, reg_c);
+                out_ch(o, '[');
+                out_u32(o, dst_idx);
+                out_lit(o, "].");
+                out_bytes(o, mstr, mlen);
+                out_lit(o, ";\n");
+            } else {
+                out_lit(o, " = lerp(");
+                out_ch(o, reg_c);
+                out_ch(o, '[');
+                out_u32(o, dst_idx);
+                out_lit(o, "].");
+                out_bytes(o, mstr, mlen);
+                out_lit(o, ", _v.");
+                out_bytes(o, mstr, mlen);
+                out_lit(o, ", _p.");
+                out_bytes(o, mstr, mlen);
+                out_lit(o, ");\n");
+            }
+        }
+    }
+    if (set_cond) {
+        out_lit(o, "      cc");
+        out_ch(o, (char)('0' + cc_write));
+        out_ch(o, '.');
+        out_bytes(o, mstr, mlen);
+        out_lit(o, " = ");
+        if (has_dest) {
+            out_ch(o, reg_c);
+            out_ch(o, '[');
+            out_u32(o, dst_idx);
+            out_lit(o, "].");
+            out_bytes(o, mstr, mlen);
+        } else {
+            out_lit(o, "_v.");
+            out_bytes(o, mstr, mlen);
+        }
+        out_lit(o, ";\n");
+    }
+    out_lit(o, "    }\n");
+}
+
+/* Emit the export epilogue, build the preamble in its own cold frame (keeps
+ * the 2 KiB scratch buffer out of the per-instruction decompile loop), and
+ * splice the preamble in front of the body. */
+FP_COLD_NOINLINE static int fp_emit_tail_and_preamble(
+    Out* o, u32 out_size, int buffered, u32 buffered_constant_count,
+    u32 tex_cube_mask, u32 half_exports, u32 targets, int depth_out)
+{
+    const char export_c = half_exports ? 'h' : 'r';
+    if (targets == 1 && !depth_out) {
+        out_lit(o, "    float4 _o = ");
+        out_ch(o, export_c);
+        out_lit(o, "[0];\n    return (_o == _o) ? _o : (float4)0;\n}\n");
+    } else {
+        out_lit(o, "    PSOutput _out;\n");
+        for (u32 t = 0; t < targets; t++) {
+            out_lit(o, "    float4 _o");
+            out_u32(o, t);
+            out_lit(o, " = ");
+            out_ch(o, export_c);
+            out_ch(o, '[');
+            out_u32(o, fp_export_reg[half_exports][t]);
+            out_lit(o, "];\n    _out.t");
+            out_u32(o, t);
+            out_lit(o, " = (_o");
+            out_u32(o, t);
+            out_lit(o, " == _o");
+            out_u32(o, t);
+            out_lit(o, ") ? _o");
+            out_u32(o, t);
+            out_lit(o, " : (float4)0;\n");
+        }
+        if (depth_out)
+            out_lit(o, "    float _dz = r[1].z;\n"
+                       "    _out.depth = (_dz == _dz) ? saturate(_dz) : 1.0;\n");
+        out_lit(o, "    return _out;\n}\n");
+    }
+
+    char preamble[2048];
+    Out p = { preamble, sizeof(preamble), 0, 1 };
+    preamble[0] = '\0';
+    out_lit(&p,
+        "struct PSInput {\n"
+        "    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n"
+        "    float4 fog : FOG;\n"
+        "    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;\n"
+        "    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n"
+        "    bool rsx_face : SV_IsFrontFace;\n"
+        "};\n");
+    if (tex_cube_mask == 0) {
+        out_lit(&p, "Texture2D    rsx_tex[16] : register(t0);\n");
+    } else {
+        for (u32 u = 0; u < 16; u++) {
+            if ((tex_cube_mask >> u) & 1u)
+                out_lit(&p, "TextureCube rsx_tex");
+            else
+                out_lit(&p, "Texture2D   rsx_tex");
+            out_u32(&p, u);
+            out_lit(&p, " : register(t");
+            out_u32(&p, u);
+            out_lit(&p, ");\n");
+        }
+    }
+    out_lit(&p, "SamplerState rsx_samp[16] : register(s0);\n");
+    if (buffered) {
+        out_lit(&p, "cbuffer PSConstants : register(b1) {\n"
+                    "    float4 fp_constants[");
+        out_u32(&p, buffered_constant_count ? buffered_constant_count : 1u);
+        out_lit(&p, "];\n"
+                    "    float4 fp_alpha;\n"
+                    "};\n");
+    }
+    if (targets == 1 && !depth_out) {
+        out_lit(&p, "float4 main(PSInput input) : SV_TARGET {\n");
+    } else {
+        out_lit(&p, "struct PSOutput {\n");
+        for (u32 t = 0; t < targets; t++) {
+            out_lit(&p, "    float4 t");
+            out_u32(&p, t);
+            out_lit(&p, " : SV_TARGET");
+            out_u32(&p, t);
+            out_lit(&p, ";\n");
+        }
+        if (depth_out)
+            out_lit(&p, "    float depth : SV_Depth;\n");
+        out_lit(&p, "};\n"
+                    "PSOutput main(PSInput input) {\n");
+    }
+
+    out_terminate(o);
+    if (!o->ok || !p.ok) return -1;
+    if (o->len + p.len + 1 > out_size) return -1;
+    memmove(o->p + p.len, o->p, o->len + 1);
+    memcpy(o->p, preamble, p.len);
+    return 0;
 }
 
 FP_FORCEINLINE void out_cond_expr(Out* o, u32 w1, int is_uncond, int is_never,
@@ -2291,93 +2581,9 @@ static int rsx_fp_decompile_internal(
                 fp_finish_uncond(&o, res_scale, out_sat, reg_c, dst_idx,
                                  mstr, mlen);
             } else {
-                out_ch(&o, ')');
-                if (fp_scale_len[res_scale])
-                    out_bytes(&o, fp_scale_txt[res_scale],
-                              fp_scale_len[res_scale]);
-                out_ch(&o, ';');
-                if (out_sat) out_lit(&o, " _v = saturate(_v);");
-                out_ch(&o, '\n');
-                if (has_dest) {
-                    if (is_uncond) {
-                        out_lit(&o, "      ");
-                        out_ch(&o, reg_c);
-                        out_ch(&o, '[');
-                        out_u32(&o, dst_idx);
-                        out_lit(&o, "].");
-                        out_bytes(&o, mstr, mlen);
-                        out_lit(&o, " = _v.");
-                        out_bytes(&o, mstr, mlen);
-                        out_lit(&o, ";\n");
-                    } else if (is_never) {
-                        out_lit(&o, "      /* exec_if=none: write suppressed */\n");
-                    } else {
-                        if (FP_UNLIKELY(s_fp_lerp_select < 0))
-                            s_fp_lerp_select = fp_env_one_unless_zero("FP_LERP_SELECT");
-                        const int s_sel = s_fp_lerp_select;
-                        const char* cmp_op;
-                        u32 cmp_len;
-                        char cswz[4];
-                        fp_cond_cmp(w1, &cmp_op, &cmp_len);
-                        fp_cond_swizzle(w1, cswz);
-                        out_lit(&o, "      float4 _p = (float4)((cc");
-                        out_ch(&o, (char)('0' + cc_read));
-                        out_lit(&o, ").");
-                        out_bytes(&o, cswz, 4u);
-                        out_ch(&o, ' ');
-                        out_bytes(&o, cmp_op, cmp_len);
-                        out_lit(&o, " (float4)0.0);\n      ");
-                        out_ch(&o, reg_c);
-                        out_ch(&o, '[');
-                        out_u32(&o, dst_idx);
-                        out_lit(&o, "].");
-                        out_bytes(&o, mstr, mlen);
-                        if (s_sel) {
-                            out_lit(&o, " = (_p.");
-                            out_bytes(&o, mstr, mlen);
-                            out_lit(&o, " != 0.0) ? _v.");
-                            out_bytes(&o, mstr, mlen);
-                            out_lit(&o, " : ");
-                            out_ch(&o, reg_c);
-                            out_ch(&o, '[');
-                            out_u32(&o, dst_idx);
-                            out_lit(&o, "].");
-                            out_bytes(&o, mstr, mlen);
-                            out_lit(&o, ";\n");
-                        } else {
-                            out_lit(&o, " = lerp(");
-                            out_ch(&o, reg_c);
-                            out_ch(&o, '[');
-                            out_u32(&o, dst_idx);
-                            out_lit(&o, "].");
-                            out_bytes(&o, mstr, mlen);
-                            out_lit(&o, ", _v.");
-                            out_bytes(&o, mstr, mlen);
-                            out_lit(&o, ", _p.");
-                            out_bytes(&o, mstr, mlen);
-                            out_lit(&o, ");\n");
-                        }
-                    }
-                }
-                if (set_cond) {
-                    out_lit(&o, "      cc");
-                    out_ch(&o, (char)('0' + cc_write));
-                    out_ch(&o, '.');
-                    out_bytes(&o, mstr, mlen);
-                    out_lit(&o, " = ");
-                    if (has_dest) {
-                        out_ch(&o, reg_c);
-                        out_ch(&o, '[');
-                        out_u32(&o, dst_idx);
-                        out_lit(&o, "].");
-                        out_bytes(&o, mstr, mlen);
-                    } else {
-                        out_lit(&o, "_v.");
-                        out_bytes(&o, mstr, mlen);
-                    }
-                    out_lit(&o, ";\n");
-                }
-                out_lit(&o, "    }\n");
+                fp_finish_cond(&o, w1, res_scale, out_sat, has_dest,
+                               is_uncond, is_never, set_cond, reg_c, dst_idx,
+                               mstr, mlen, cc_read, cc_write);
             }
 
             if (has_dest) {
@@ -2402,8 +2608,6 @@ static int rsx_fp_decompile_internal(
     } else {
         half_exports = (ctrl & FP_CTRL_32BIT_EXPORTS) ? 0 : 1;
     }
-    const char export_c = half_exports ? 'h' : 'r';
-
     /* Highest written colour target: bits 1..3 of the mask map to 2..4. */
     static const u8 fp_targets_from_mask[8] = { 1, 2, 3, 3, 4, 4, 4, 4 };
     const u32 targets =
@@ -2411,91 +2615,10 @@ static int rsx_fp_decompile_internal(
 
     /* Depth export: only when the body actually touches r1 (tracked during emit). */
     const int depth_out = depth_ctrl && o.ok && touched_r1;
-    if (targets == 1 && !depth_out) {
-        out_lit(&o, "    float4 _o = ");
-        out_ch(&o, export_c);
-        out_lit(&o, "[0];\n    return (_o == _o) ? _o : (float4)0;\n}\n");
-    } else {
-        out_lit(&o, "    PSOutput _out;\n");
-        for (u32 t = 0; t < targets; t++) {
-            out_lit(&o, "    float4 _o");
-            out_u32(&o, t);
-            out_lit(&o, " = ");
-            out_ch(&o, export_c);
-            out_ch(&o, '[');
-            out_u32(&o, fp_export_reg[half_exports][t]);
-            out_lit(&o, "];\n    _out.t");
-            out_u32(&o, t);
-            out_lit(&o, " = (_o");
-            out_u32(&o, t);
-            out_lit(&o, " == _o");
-            out_u32(&o, t);
-            out_lit(&o, ") ? _o");
-            out_u32(&o, t);
-            out_lit(&o, " : (float4)0;\n");
-        }
-        if (depth_out)
-            out_lit(&o, "    float _dz = r[1].z;\n"
-                        "    _out.depth = (_dz == _dz) ? saturate(_dz) : 1.0;\n");
-        out_lit(&o, "    return _out;\n}\n");
-    }
-
-    char preamble[2048];
-    Out p = { preamble, sizeof(preamble), 0, 1 };
-    preamble[0] = '\0';
-    out_lit(&p,
-        "struct PSInput {\n"
-        "    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n"
-        "    float4 fog : FOG;\n"
-        "    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;\n"
-        "    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n"
-        "    bool rsx_face : SV_IsFrontFace;\n"
-        "};\n");
-    if (tex_cube_mask == 0) {
-        out_lit(&p, "Texture2D    rsx_tex[16] : register(t0);\n");
-    } else {
-        for (u32 u = 0; u < 16; u++) {
-            if ((tex_cube_mask >> u) & 1u)
-                out_lit(&p, "TextureCube rsx_tex");
-            else
-                out_lit(&p, "Texture2D   rsx_tex");
-            out_u32(&p, u);
-            out_lit(&p, " : register(t");
-            out_u32(&p, u);
-            out_lit(&p, ");\n");
-        }
-    }
-    out_lit(&p, "SamplerState rsx_samp[16] : register(s0);\n");
-    if (buffered) {
-        out_lit(&p, "cbuffer PSConstants : register(b1) {\n"
-                    "    float4 fp_constants[");
-        out_u32(&p, buffered_constant_count ? buffered_constant_count : 1u);
-        out_lit(&p, "];\n"
-                    "    float4 fp_alpha;\n"
-                    "};\n");
-    }
-    if (targets == 1 && !depth_out) {
-        out_lit(&p, "float4 main(PSInput input) : SV_TARGET {\n");
-    } else {
-        out_lit(&p, "struct PSOutput {\n");
-        for (u32 t = 0; t < targets; t++) {
-            out_lit(&p, "    float4 t");
-            out_u32(&p, t);
-            out_lit(&p, " : SV_TARGET");
-            out_u32(&p, t);
-            out_lit(&p, ";\n");
-        }
-        if (depth_out)
-            out_lit(&p, "    float depth : SV_Depth;\n");
-        out_lit(&p, "};\n"
-                    "PSOutput main(PSInput input) {\n");
-    }
-
-    out_terminate(&o);
-    if (!o.ok || !p.ok) return fp_decompile_error(NULL, 0);
-    if (o.len + p.len + 1 > out_size) return fp_decompile_error(NULL, 0);
-    memmove(out + p.len, out, o.len + 1);
-    memcpy(out, preamble, p.len);
+    if (fp_emit_tail_and_preamble(&o, out_size, buffered,
+                                  buffered_constant_count, tex_cube_mask,
+                                  half_exports, targets, depth_out) != 0)
+        return fp_decompile_error(NULL, 0);
     return count;
 }
 

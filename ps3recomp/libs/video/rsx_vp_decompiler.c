@@ -481,11 +481,12 @@ typedef struct { int test; u32 cond, sel; char swz[4]; } CondCtx;
 static const char* const VP_CMP_TXT[8] = { 0, "<", "==", "<=", ">", "!=", ">=", 0 };
 static const u8 VP_CMP_LEN[8] = { 0, 1, 2, 2, 1, 2, 2, 0 };
 
-/* Emit the store, predicated per component when a cond test is active. */
-VP_INLINE void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len,
-                                  u32 idx, const char* m, u32 mlen, const CondCtx* cc)
+/* Predicated stores are rare (cc test active); keep the per-component emission
+ * loop out of the hot unconditional store path. */
+VP_COLD_NOINLINE static void emit_store_cc_slow(
+    Out* b, const char* dst_prefix, u32 prefix_len, u32 idx,
+    const char* m, u32 mlen, const CondCtx* cc)
 {
-    if (!cc->test) { emit_store_fast(b, dst_prefix, prefix_len, idx, m, mlen); return; }
     if (cc->cond == 0) return;                      /* FL: never writes */
     for (u32 k = 0; k < mlen; k++) {
         const char ch = m[k];
@@ -506,6 +507,17 @@ VP_INLINE void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len
         out_ch(b, ch);
         out_lit(b, ";\n");
     }
+}
+
+/* Emit the store, predicated per component when a cond test is active. */
+VP_INLINE void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len,
+                                  u32 idx, const char* m, u32 mlen, const CondCtx* cc)
+{
+    if (VP_LIKELY(!cc->test)) {
+        emit_store_fast(b, dst_prefix, prefix_len, idx, m, mlen);
+        return;
+    }
+    emit_store_cc_slow(b, dst_prefix, prefix_len, idx, m, mlen, cc);
 }
 
 /* Build the FLOW comment into `b` and the state-machine branch snippet into
@@ -982,10 +994,14 @@ vp_scan_done: ;
         const int cc_update = ((d0 >> 14) & 1) && ((d0 >> 29) & 1);
 
         /* ---- vector ALU ---- */
+        /* Bitmasks of vector opcodes whose emitted expression consumes SRC0 /
+         * SRC1 (constant-result and unhandled opcodes skip formatting them). */
+        static const u32 VP_VEC_USE_A = 0x025DFFFEu;
+        static const u32 VP_VEC_USE_B = 0x001D1FF4u;
         if (vm && vec_op != 0x00) {
-            Alen = fmt_src_fast(src0, a0, input_src, const_src, index_const, addr_sel, addr_swz, A);
-            if (vec_op != 0x01 && vec_op != 0x03 && vec_op != 0x0D && vec_op != 0x0E &&
-                vec_op != 0x0F && vec_op != 0x11 && vec_op != 0x15 && vec_op != 0x16 && vec_op != 0x19)
+            if (VP_VEC_USE_A & (1u << vec_op))
+                Alen = fmt_src_fast(src0, a0, input_src, const_src, index_const, addr_sel, addr_swz, A);
+            if (VP_VEC_USE_B & (1u << vec_op))
                 Blen = fmt_src_fast(src1, a1, input_src, const_src, index_const, addr_sel, addr_swz, B);
             if (vec_op == 0x03 || vec_op == 0x04)
                 Clen = fmt_src_fast(src2, a2, input_src, const_src, index_const, addr_sel, addr_swz, C);

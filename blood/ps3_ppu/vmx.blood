@@ -7,6 +7,7 @@ namespace ps3_ppu
 
 @overflow(wrap)
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vmx_u128_to_f32x4(v: ps3_core.U128) -> simd<f32, 4> {
     std.simd.f32x4.from_array([
         std.f32.from_bits(v.w0),
@@ -18,6 +19,7 @@ priv fn vmx_u128_to_f32x4(v: ps3_core.U128) -> simd<f32, 4> {
 
 @overflow(wrap)
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vmx_f32x4_to_u128(s: simd<f32, 4>) -> ps3_core.U128 {
     let a = std.simd.f32x4.to_array(s)
     ps3_core.U128 {
@@ -30,6 +32,7 @@ priv fn vmx_f32x4_to_u128(s: simd<f32, 4>) -> ps3_core.U128 {
 
 @overflow(wrap)
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vmx_i8x16_from_be(v: ps3_core.U128) -> simd<i8, 16> {
     let b = v.to_be_bytes()
     std.simd.i8x16.from_array([
@@ -42,6 +45,7 @@ priv fn vmx_i8x16_from_be(v: ps3_core.U128) -> simd<i8, 16> {
 
 @overflow(wrap)
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vmx_u128_from_i8x16(v: simd<i8, 16>) -> ps3_core.U128 {
     let a = std.simd.i8x16.to_array(v)
     ps3_core.U128.from_be_bytes([
@@ -53,14 +57,14 @@ priv fn vmx_u128_from_i8x16(v: simd<i8, 16>) -> ps3_core.U128 {
 }
 
 @overflow(wrap)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vaddfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     vmx_f32x4_to_u128(std.simd.f32x4.add(vmx_u128_to_f32x4(a), vmx_u128_to_f32x4(b)))
 }
 
 @overflow(wrap)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsubfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     vmx_f32x4_to_u128(std.simd.f32x4.sub(vmx_u128_to_f32x4(a), vmx_u128_to_f32x4(b)))
@@ -68,7 +72,7 @@ pub fn vmx_vsubfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 
 // PPC vmaddfp vD, vA, vB, vC: vD = vA * vC + vB (fused multiply-add)
 @overflow(wrap)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vmaddfp(a: ps3_core.U128, c: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     vmx_f32x4_to_u128(
@@ -78,7 +82,7 @@ pub fn vmx_vmaddfp(a: ps3_core.U128, c: ps3_core.U128, b: ps3_core.U128) -> ps3_
 
 // PPC vnmsubfp vD, vA, vB, vC: vD = -(vA * vC - vB) (fused negative multiply-subtract)
 @overflow(wrap)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vnmsubfp(a: ps3_core.U128, c: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     let neg_b = std.simd.f32x4.neg(vmx_u128_to_f32x4(b))
@@ -87,7 +91,7 @@ pub fn vmx_vnmsubfp(a: ps3_core.U128, c: ps3_core.U128, b: ps3_core.U128) -> ps3
 }
 
 // PPC vperm vD, vA, vB, vC: 32-byte big-endian lookup across (vA || vB)
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vperm(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
@@ -101,7 +105,7 @@ pub fn vmx_vperm(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_co
 
 // PPC vsldoi vD, vA, vB, SHB: shift left double by octet immediate
 // Result big-endian bytes = (vA || vB)[shb .. shb + 16]
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsldoi(a: ps3_core.U128, b: ps3_core.U128, shb: u32) -> ps3_core.U128 {
@@ -124,20 +128,20 @@ pub fn vmx_vsldoi(a: ps3_core.U128, b: ps3_core.U128, shb: u32) -> ps3_core.U128
 
 // Merge high/low words, halfwords, bytes
 @overflow(wrap)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vmrghw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 { w0: a.w0, w1: b.w0, w2: a.w1, w3: b.w1 }
 }
 
 @overflow(wrap)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vmrglw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 { w0: a.w2, w1: b.w2, w2: a.w3, w3: b.w3 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vmrghh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -149,7 +153,7 @@ pub fn vmx_vmrghh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vmrglh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -161,7 +165,7 @@ pub fn vmx_vmrglh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vmrghb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -173,7 +177,7 @@ pub fn vmx_vmrghb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vmrglb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -187,13 +191,13 @@ pub fn vmx_vmrglb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 
 // Splats
 @overflow(wrap)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vspltw(b: ps3_core.U128, uimm: u32) -> ps3_core.U128 {
     ps3_core.U128.splat_u32(b.word(uimm.to_u64() & 3u64))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsplth(b: ps3_core.U128, uimm: u32) -> ps3_core.U128 {
@@ -201,7 +205,7 @@ pub fn vmx_vsplth(b: ps3_core.U128, uimm: u32) -> ps3_core.U128 {
     ps3_core.U128.splat_u32((h << 16u32) | h)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vspltb(b: ps3_core.U128, uimm: u32) -> ps3_core.U128 {
@@ -212,19 +216,20 @@ pub fn vmx_vspltb(b: ps3_core.U128, uimm: u32) -> ps3_core.U128 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn signext5(simm: u32) -> i32 {
     let v = simm & 0x1Fu32
     if (v & 0x10u32) != 0u32 { (v | 0xFFFFFFE0u32).to_i32() } else { v.to_i32() }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vspltisw(simm: u32) -> ps3_core.U128 {
     ps3_core.U128.splat_u32(signext5(simm).to_u32())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vspltish(simm: u32) -> ps3_core.U128 {
@@ -232,7 +237,7 @@ pub fn vmx_vspltish(simm: u32) -> ps3_core.U128 {
     ps3_core.U128.splat_u32((h << 16u32) | h)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vspltisb(simm: u32) -> ps3_core.U128 {
@@ -242,14 +247,14 @@ pub fn vmx_vspltisb(simm: u32) -> ps3_core.U128 {
 }
 
 // Bitwise ops
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vand(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 { w0: a.w0 & b.w0, w1: a.w1 & b.w1, w2: a.w2 & b.w2, w3: a.w3 & b.w3 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vandc(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -261,14 +266,14 @@ pub fn vmx_vandc(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vor(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 { w0: a.w0 | b.w0, w1: a.w1 | b.w1, w2: a.w2 | b.w2, w3: a.w3 | b.w3 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vorc(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -280,14 +285,14 @@ pub fn vmx_vorc(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vxor(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 { w0: a.w0 ^ b.w0, w1: a.w1 ^ b.w1, w2: a.w2 ^ b.w2, w3: a.w3 ^ b.w3 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vnor(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -300,7 +305,7 @@ pub fn vmx_vnor(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 }
 
 // PPC vsel vD, vA, vB, vC: (vA & ~vC) | (vB & vC)
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsel(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
@@ -313,7 +318,7 @@ pub fn vmx_vsel(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_cor
 }
 
 // Floating-point comparisons & min/max
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vcmpgtfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -323,7 +328,7 @@ pub fn vmx_vcmpgtfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vcmpgefp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -333,7 +338,7 @@ pub fn vmx_vcmpgefp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vcmpeqfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -343,7 +348,7 @@ pub fn vmx_vcmpeqfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vcmpbfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -364,7 +369,7 @@ pub fn vmx_vcmpbfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_u32x4(std.simd.u32x4.select(nan_b, q, r1))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vcmpequw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -374,7 +379,7 @@ pub fn vmx_vcmpequw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vcmpgtsw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -385,7 +390,7 @@ pub fn vmx_vcmpgtsw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vcmpgtuw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -397,7 +402,7 @@ pub fn vmx_vcmpgtuw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 
 // Record-form CR6 helper for vector comparisons (all-true -> 0x8, all-false -> 0x2, mixed -> 0x0)
 @overflow(wrap)
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vmx_cr6_from_mask(mask_vec: ps3_core.U128) -> u8 {
     let all_t = (mask_vec.w0 & mask_vec.w1 & mask_vec.w2 & mask_vec.w3) == 0xFFFFFFFFu32
@@ -409,7 +414,7 @@ pub fn vmx_cr6_from_mask(mask_vec: ps3_core.U128) -> u8 {
 //   vmax(+0,-0)=+0, vmax(-0,+0)=+0, vmax(-0,-0)=-0
 //   vmin(+0,-0)=-0, vmin(-0,+0)=-0, vmin(+0,+0)=+0
 // NaN priority: quieted a (a+a), then quieted b (b+b).
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vmaxfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -427,7 +432,7 @@ pub fn vmx_vmaxfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_f32x4(std.simd.f32x4.select(a_nan, qa, vmx_u128_to_f32x4(r1)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vminfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -445,7 +450,7 @@ pub fn vmx_vminfp(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 }
 
 // Float estimates & rounding
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vrefp(b: ps3_core.U128) -> ps3_core.U128 {
@@ -453,7 +458,7 @@ pub fn vmx_vrefp(b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_f32x4(std.simd.f32x4.div(one, b.to_simd_f32x4()))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vrsqrtefp(b: ps3_core.U128) -> ps3_core.U128 {
@@ -462,7 +467,7 @@ pub fn vmx_vrsqrtefp(b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_f32x4(std.simd.f32x4.div(one, sq))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vrfim(b: ps3_core.U128) -> ps3_core.U128 {
@@ -474,7 +479,7 @@ pub fn vmx_vrfim(b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vrfin(b: ps3_core.U128) -> ps3_core.U128 {
@@ -486,7 +491,7 @@ pub fn vmx_vrfin(b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vrfip(b: ps3_core.U128) -> ps3_core.U128 {
@@ -498,7 +503,7 @@ pub fn vmx_vrfip(b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vrfiz(b: ps3_core.U128) -> ps3_core.U128 {
@@ -513,6 +518,7 @@ pub fn vmx_vrfiz(b: ps3_core.U128) -> ps3_core.U128 {
 // Fixed <-> float conversions with exact 2^uimm scaling and saturation
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pow2_scale_inv(uimm: u32) -> f32 {
     let e = 127u32 - (uimm & 31u32)
     std.f32.from_bits(e << 23u32)
@@ -520,12 +526,13 @@ priv fn pow2_scale_inv(uimm: u32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pow2_scale(uimm: u32) -> f32 {
     let e = 127u32 + (uimm & 31u32)
     std.f32.from_bits(e << 23u32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vcfux(b: ps3_core.U128, uimm: u32) -> ps3_core.U128 {
@@ -534,7 +541,7 @@ pub fn vmx_vcfux(b: ps3_core.U128, uimm: u32) -> ps3_core.U128 {
     ps3_core.U128.from_simd_f32x4(std.simd.f32x4.mul(f, scale))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vcfsx(b: ps3_core.U128, uimm: u32) -> ps3_core.U128 {
@@ -544,7 +551,7 @@ pub fn vmx_vcfsx(b: ps3_core.U128, uimm: u32) -> ps3_core.U128 {
     ps3_core.U128.from_simd_f32x4(std.simd.f32x4.mul(f, scale))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vctuxs(b: ps3_core.U128, uimm: u32) -> (ps3_core.U128, bool) {
@@ -568,7 +575,7 @@ pub fn vmx_vctuxs(b: ps3_core.U128, uimm: u32) -> (ps3_core.U128, bool) {
     (ps3_core.U128.from_u32s(out[0], out[1], out[2], out[3]), sat)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vctsxs(b: ps3_core.U128, uimm: u32) -> (ps3_core.U128, bool) {
@@ -593,21 +600,21 @@ pub fn vmx_vctsxs(b: ps3_core.U128, uimm: u32) -> (ps3_core.U128, bool) {
 }
 
 // Integer modulo adds / subs
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vaddubm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_u8x16(std.simd.u8x16.wrapping_add(a.to_simd_u8x16(), b.to_simd_u8x16()))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsububm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_u8x16(std.simd.u8x16.wrapping_sub(a.to_simd_u8x16(), b.to_simd_u8x16()))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vadduhm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -620,7 +627,7 @@ pub fn vmx_vadduhm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_u32x4(hi | lo)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsubuhm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -633,14 +640,14 @@ pub fn vmx_vsubuhm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_u32x4(hi | lo)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vadduwm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_u32x4(std.simd.u32x4.wrapping_add(a.to_simd_u32x4(), b.to_simd_u32x4()))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsubuwm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -648,7 +655,7 @@ pub fn vmx_vsubuwm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 }
 
 // Integer saturating adds (returns result + whether VSCR.SAT should be set)
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vaddsbs(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) {
@@ -660,7 +667,7 @@ pub fn vmx_vaddsbs(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) 
     (vmx_u128_from_i8x16(saturated), sat)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsubsbs(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) {
@@ -672,7 +679,7 @@ pub fn vmx_vsubsbs(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) 
     (vmx_u128_from_i8x16(saturated), sat)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vaddsws(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) {
@@ -693,7 +700,7 @@ pub fn vmx_vaddsws(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) 
     (ps3_core.U128.from_u32s(out[0], out[1], out[2], out[3]), sat)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsubsws(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) {
@@ -715,7 +722,7 @@ pub fn vmx_vsubsws(a: ps3_core.U128, b: ps3_core.U128) -> (ps3_core.U128, bool) 
 }
 
 // Shifts / rotates / integer min-max
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vslw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -727,7 +734,7 @@ pub fn vmx_vslw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsrw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -739,7 +746,7 @@ pub fn vmx_vsrw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vsraw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -751,7 +758,7 @@ pub fn vmx_vsraw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_vrlw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -763,7 +770,7 @@ pub fn vmx_vrlw(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_lvsl(ea: u32) -> ps3_core.U128 {
@@ -776,7 +783,7 @@ pub fn vmx_lvsl(ea: u32) -> ps3_core.U128 {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn vmx_lvsr(ea: u32) -> ps3_core.U128 {
@@ -790,7 +797,7 @@ pub fn vmx_lvsr(ea: u32) -> ps3_core.U128 {
 }
 
 // Guest memory vector load/store (16-byte aligned per AltiVec)
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn ppu_lvx(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm, vd: u64, ea: u32) {
@@ -803,7 +810,7 @@ pub fn ppu_stvx(ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, vs: u64, 
     vm.write_u128(ea & 0xFFFFFFF0u32, ctx.vr[vs])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn ppu_vscr_note_sat(mut ctx: ps3_cpu_state.PpuContext, sat: bool) {

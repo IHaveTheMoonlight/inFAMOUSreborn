@@ -108,7 +108,7 @@ pub fn GuestVm.ensure_chunk(mut vm: GuestVm, chunk_idx: u64) -> u64 {
     idx
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.is_mapped(vm: GuestVm, addr: u32) -> bool {
@@ -124,6 +124,7 @@ pub fn GuestVm.committed_bytes(vm: GuestVm) -> u64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fill_u8_slice(mut dst: [u8], val: u8) {
     let n = dst.len()
     let fill32 = std.simd.u8x32.splat(val)
@@ -228,7 +229,7 @@ pub fn GuestVm.alloc_rsx(mut vm: GuestVm, size: u32, align: u32) -> u32 {
 // Primitive Big-Endian Guest Memory Reads & Writes
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u8(vm: GuestVm, addr: u32) -> u8 {
@@ -239,7 +240,7 @@ pub fn GuestVm.read_u8(vm: GuestVm, addr: u32) -> u8 {
     vm.chunks[slot.to_u64()][off]
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn GuestVm.write_u8(mut vm: GuestVm, addr: u32, val: u8) {
     let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
@@ -250,7 +251,7 @@ pub fn GuestVm.write_u8(mut vm: GuestVm, addr: u32, val: u8) {
     invalidate_reservation_at(mut vm, addr)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u16(vm: GuestVm, addr: u32) -> u16 {
@@ -266,7 +267,7 @@ pub fn GuestVm.read_u16(vm: GuestVm, addr: u32) -> u16 {
     (b0 << 8u16) | b1
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn GuestVm.write_u16(mut vm: GuestVm, addr: u32, val: u16) {
     let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
@@ -282,7 +283,7 @@ pub fn GuestVm.write_u16(mut vm: GuestVm, addr: u32, val: u16) {
     vm.write_u8(addr + 1u32, val.to_u8())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u32(vm: GuestVm, addr: u32) -> u32 {
@@ -300,7 +301,7 @@ pub fn GuestVm.read_u32(vm: GuestVm, addr: u32) -> u32 {
     (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn GuestVm.write_u32(mut vm: GuestVm, addr: u32, val: u32) {
     let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
@@ -318,7 +319,7 @@ pub fn GuestVm.write_u32(mut vm: GuestVm, addr: u32, val: u32) {
     vm.write_u8(addr + 3u32, val.to_u8())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u64(vm: GuestVm, addr: u32) -> u64 {
@@ -332,7 +333,7 @@ pub fn GuestVm.read_u64(vm: GuestVm, addr: u32) -> u64 {
     (vm.read_u32(addr).to_u64() << 32u64) | vm.read_u32(addr + 4u32).to_u64()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn GuestVm.write_u64(mut vm: GuestVm, addr: u32, val: u64) {
     let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
@@ -348,24 +349,24 @@ pub fn GuestVm.write_u64(mut vm: GuestVm, addr: u32, val: u64) {
     vm.write_u32(addr + 4u32, val.to_u32())
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.read_f32(vm: GuestVm, addr: u32) -> f32 {
     std.f32.from_bits(vm.read_u32(addr))
 }
 
-@inline
+@inline(always)
 pub fn GuestVm.write_f32(mut vm: GuestVm, addr: u32, val: f32) {
     vm.write_u32(addr, std.f32.to_bits(val))
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.read_f64(vm: GuestVm, addr: u32) -> f64 {
     std.f64.from_bits(vm.read_u64(addr))
 }
 
-@inline
+@inline(always)
 pub fn GuestVm.write_f64(mut vm: GuestVm, addr: u32, val: f64) {
     vm.write_u64(addr, std.f64.to_bits(val))
 }
@@ -402,7 +403,7 @@ priv fn write_u128_alloc(mut vm: GuestVm, ci: u64, off: u64, addr: u32, val: ps3
     invalidate_reservation_at(mut vm, addr)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.read_u128(vm: GuestVm, addr: u32) -> ps3_core.U128 {
@@ -424,7 +425,7 @@ pub fn GuestVm.read_u128(vm: GuestVm, addr: u32) -> ps3_core.U128 {
     read_u128_cross(vm, addr)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn GuestVm.write_u128(mut vm: GuestVm, addr: u32, val: ps3_core.U128) {
     let off = (addr & VM_CHUNK_MASK).to_u64()
@@ -534,6 +535,7 @@ priv fn copy_bytes_simd(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fill_chunk_byte(
     mut vm: GuestVm,
     slot: u64,
@@ -547,6 +549,7 @@ priv fn fill_chunk_byte(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fill_chunk_u32_be(mut chunk: [u8], be_val: u32) {
     let m = chunk.len()
     let fill32 = std.simd.u32x8.splat(be_val)
@@ -574,8 +577,9 @@ priv fn fill_chunk_u32_be(mut chunk: [u8], be_val: u32) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn copy_chunks_simd(
     mut vm: GuestVm,
     dslot: u64,
@@ -938,7 +942,7 @@ pub fn GuestVm.write_cstr(mut vm: GuestVm, addr: u32, s: str) {
 }
 
 // Load-Linked / Store-Conditional reservation helpers (lwarx/stwcx, ldarx/stdcx, MFC GETLLAR/PUTLLC)
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.reserve_line(mut vm: GuestVm, addr: u32) -> u64 {
@@ -948,7 +952,7 @@ pub fn GuestVm.reserve_line(mut vm: GuestVm, addr: u32) -> u64 {
     vm.reservation_epoch
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn GuestVm.check_and_clear_reservation(mut vm: GuestVm, addr: u32, epoch: u64) -> bool {

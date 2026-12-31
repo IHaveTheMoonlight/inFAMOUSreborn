@@ -1,5 +1,19 @@
 namespace ps3_ppu
 
+// Lane-repeated 32-bit byte-swap permutations for 128-bit and 256-bit
+// big-endian guest memory load/store helpers.
+priv const VMX_BATCH_BSWAP32_SWIZZLE16: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
+priv const VMX_BATCH_BSWAP32_SWIZZLE32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 // ============================================================================
 // Portable PPU VMX/AltiVec Batch Math Kernels (Big-Endian Guest Memory)
 //
@@ -21,6 +35,7 @@ priv struct VmxBatchMat4 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_range_ok(vm: [u8], ea: u32, bytes: u64) -> bool {
     let start = ea.to_u64()
     let len = vm.len()
@@ -30,70 +45,65 @@ priv fn vmx_batch_range_ok(vm: [u8], ea: u32, bytes: u64) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_load_f32x4_be(
     vm: [u8],
     off: u64,
 ) -> simd<f32, 4> requires off <= vm.len() && vm.len() - off >= 16u64 {
-    std.simd.f32x4.from_array([
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 4u64)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 8u64)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 12u64)),
-    ])
+    let raw = std.simd.u8x16.load(vm, off)
+    let swizzle = std.simd.u8x16.from_array(VMX_BATCH_BSWAP32_SWIZZLE16)
+    let swapped = std.simd.u8x16.swizzle(raw, swizzle)
+    let host_bytes = std.simd.u8x16.to_array(swapped)
+    std.simd.f32x4.load(host_bytes, 0u64)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_store_f32x4_be(
     mut vm: [u8],
     off: u64,
     v: simd<f32, 4>,
 ) requires off <= vm.len() && vm.len() - off >= 16u64 {
-    let a = std.simd.f32x4.to_array(v)
-    std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(a[0]))
-    std.bytes.store_u32_be_slice(mut vm, off + 4u64, std.f32.to_bits(a[1]))
-    std.bytes.store_u32_be_slice(mut vm, off + 8u64, std.f32.to_bits(a[2]))
-    std.bytes.store_u32_be_slice(mut vm, off + 12u64, std.f32.to_bits(a[3]))
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    let swizzle = std.simd.u8x16.from_array(VMX_BATCH_BSWAP32_SWIZZLE16)
+    let swapped = std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0u64), swizzle)
+    std.simd.u8x16.store(swapped, mut vm, off)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_load_f32x8_be(
     vm: [u8],
     off: u64,
 ) -> simd<f32, 8> requires off <= vm.len() && vm.len() - off >= 32u64 {
-    std.simd.f32x8.from_array([
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 4u64)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 8u64)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 12u64)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 16u64)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 20u64)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 24u64)),
-        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 28u64)),
-    ])
+    let raw = std.simd.u8x32.load(vm, off)
+    let swizzle = std.simd.u8x32.from_array(VMX_BATCH_BSWAP32_SWIZZLE32)
+    let swapped = std.simd.u8x32.swizzle(raw, swizzle)
+    let host_bytes = std.simd.u8x32.to_array(swapped)
+    std.simd.f32x8.load(host_bytes, 0u64)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_store_f32x8_be(
     mut vm: [u8],
     off: u64,
     v: simd<f32, 8>,
 ) requires off <= vm.len() && vm.len() - off >= 32u64 {
-    let a = std.simd.f32x8.to_array(v)
-    std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(a[0]))
-    std.bytes.store_u32_be_slice(mut vm, off + 4u64, std.f32.to_bits(a[1]))
-    std.bytes.store_u32_be_slice(mut vm, off + 8u64, std.f32.to_bits(a[2]))
-    std.bytes.store_u32_be_slice(mut vm, off + 12u64, std.f32.to_bits(a[3]))
-    std.bytes.store_u32_be_slice(mut vm, off + 16u64, std.f32.to_bits(a[4]))
-    std.bytes.store_u32_be_slice(mut vm, off + 20u64, std.f32.to_bits(a[5]))
-    std.bytes.store_u32_be_slice(mut vm, off + 24u64, std.f32.to_bits(a[6]))
-    std.bytes.store_u32_be_slice(mut vm, off + 28u64, std.f32.to_bits(a[7]))
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.f32x8.store(v, mut tmp, 0u64)
+    let swizzle = std.simd.u8x32.from_array(VMX_BATCH_BSWAP32_SWIZZLE32)
+    let swapped = std.simd.u8x32.swizzle(std.simd.u8x32.load(tmp, 0u64), swizzle)
+    std.simd.u8x32.store(swapped, mut vm, off)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_dup_f32x4(v: simd<f32, 4>) -> simd<f32, 8> {
     let a = std.simd.f32x4.to_array(v)
     std.simd.f32x8.from_array([
@@ -104,6 +114,7 @@ priv fn vmx_batch_dup_f32x4(v: simd<f32, 4>) -> simd<f32, 8> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_load_mat4_be(
     vm: [u8],
     off: u64,
@@ -119,6 +130,7 @@ priv fn vmx_batch_load_mat4_be(
 // Row-vector multiply: row * mat = sum_k row[k] * mat.row_k.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_mul_row(row: simd<f32, 4>, m: VmxBatchMat4) -> simd<f32, 4> {
     let x = std.simd.f32x4.lane(row, 0u64)
     let y = std.simd.f32x4.lane(row, 1u64)
@@ -138,6 +150,7 @@ priv fn vmx_batch_mul_row(row: simd<f32, 4>, m: VmxBatchMat4) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_store_mat4_be(
     mut vm: [u8],
     off: u64,
@@ -151,6 +164,7 @@ priv fn vmx_batch_store_mat4_be(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_mat4_mul(a: VmxBatchMat4, b: VmxBatchMat4) -> VmxBatchMat4 {
     VmxBatchMat4 {
         r0: vmx_batch_mul_row(a.r0, b),
@@ -162,6 +176,7 @@ priv fn vmx_batch_mat4_mul(a: VmxBatchMat4, b: VmxBatchMat4) -> VmxBatchMat4 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_mat4_mul_at(
     vm: [u8],
     a_off: u64,
@@ -193,6 +208,7 @@ priv struct VmxBatchParent8 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_prep_parent(a: VmxBatchMat4) -> VmxBatchParent8 {
     let a0 = std.simd.f32x4.to_array(a.r0)
     let a1 = std.simd.f32x4.to_array(a.r1)
@@ -212,6 +228,7 @@ priv fn vmx_batch_prep_parent(a: VmxBatchMat4) -> VmxBatchParent8 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_mul_prepped(
     local: VmxBatchMat4,
     p: VmxBatchParent8,
@@ -240,6 +257,7 @@ priv fn vmx_batch_mul_prepped(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_store_pair_be(
     mut vm: [u8],
     off: u64,
@@ -251,6 +269,7 @@ priv fn vmx_batch_store_pair_be(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_mat4_batch_mul_core(
     mut vm: [u8],
     parent_off: u64,
@@ -275,6 +294,7 @@ priv fn vmx_batch_mat4_batch_mul_core(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_vec4_transform_core(
     vm: [u8],
     mat_off: u64,
@@ -324,6 +344,7 @@ priv fn vmx_batch_vec4_transform_core(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmx_batch_quat_slerp_core(
     vm: [u8],
     qa_base: u64,

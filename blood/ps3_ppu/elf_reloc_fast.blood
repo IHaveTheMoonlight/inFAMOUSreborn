@@ -1,5 +1,18 @@
 namespace ps3_ppu
 
+// Big-endian 32-bit byte-swap permutations for vectorized NID table loads.
+priv const ELF_REL_BSWAP32_SWIZZLE16: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
+priv const ELF_REL_BSWAP32_SWIZZLE32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 // ============================================================================
 // Portable PS3 ELF64 / PRX Validation, Relocation & Stub Kernels
 //
@@ -30,6 +43,7 @@ priv const ELF_REL_PRX_OFF_NID_TABLE: u64 = 20u64
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_read_u16_be(
     buf: [u8],
     off: u64,
@@ -39,6 +53,7 @@ priv fn elf_rel_read_u16_be(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_read_u32_be(
     buf: [u8],
     off: u64,
@@ -48,6 +63,7 @@ priv fn elf_rel_read_u32_be(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_read_u64_be(
     buf: [u8],
     off: u64,
@@ -57,6 +73,7 @@ priv fn elf_rel_read_u64_be(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_write_u16_be(
     mut buf: [u8],
     off: u64,
@@ -67,6 +84,7 @@ priv fn elf_rel_write_u16_be(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_write_u32_be(
     mut buf: [u8],
     off: u64,
@@ -77,6 +95,7 @@ priv fn elf_rel_write_u32_be(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_write_u64_be(
     mut buf: [u8],
     off: u64,
@@ -87,6 +106,7 @@ priv fn elf_rel_write_u64_be(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_range_ok(buf: [u8], ea: u32, bytes: u64) -> bool {
     let start = ea.to_u64()
     let len = buf.len()
@@ -96,6 +116,7 @@ priv fn elf_rel_range_ok(buf: [u8], ea: u32, bytes: u64) -> bool {
 // High-adjusted 16-bit value: compensates for the sign-extended low addi.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_ha16(v: u64) -> u16 {
     let hi = (v >> 16u64) + ((v >> 15u64) & 1u64)
     hi.to_u16()
@@ -103,6 +124,7 @@ priv fn elf_rel_ha16(v: u64) -> u16 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_prx_total_nids(
     vm: [u8],
     rec_off: u64,
@@ -115,6 +137,7 @@ priv fn elf_rel_prx_total_nids(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_validate_core(
     elf_bytes: [u8],
     mut out_hdr: [u64],
@@ -300,6 +323,7 @@ pub fn native_ppu_opd_resolve_be(vm: [u8], opd_ea: u32, mut out_pair: [u32]) -> 
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn elf_rel_emit_nids_core(
     vm: [u8],
     nid_start: u64,
@@ -315,25 +339,29 @@ priv fn elf_rel_emit_nids_core(
     }
     let room = cap - written_start
     let count = if total < room { total } else { room }
+    let swizzle32 = std.simd.u8x32.from_array(ELF_REL_BSWAP32_SWIZZLE32)
+    let swizzle16 = std.simd.u8x16.from_array(ELF_REL_BSWAP32_SWIZZLE16)
     let k: u64 = 0u64
     while k + 8u64 <= count {
         let off = nid_start + k * 4u64
-        out_nids[written_start + k] = std.bytes.load_u32_be(vm, off)
-        out_nids[written_start + k + 1u64] = std.bytes.load_u32_be(vm, off + 4u64)
-        out_nids[written_start + k + 2u64] = std.bytes.load_u32_be(vm, off + 8u64)
-        out_nids[written_start + k + 3u64] = std.bytes.load_u32_be(vm, off + 12u64)
-        out_nids[written_start + k + 4u64] = std.bytes.load_u32_be(vm, off + 16u64)
-        out_nids[written_start + k + 5u64] = std.bytes.load_u32_be(vm, off + 20u64)
-        out_nids[written_start + k + 6u64] = std.bytes.load_u32_be(vm, off + 24u64)
-        out_nids[written_start + k + 7u64] = std.bytes.load_u32_be(vm, off + 28u64)
+        let swapped = std.simd.u8x32.swizzle(std.simd.u8x32.load(vm, off), swizzle32)
+        let host_bytes = std.simd.u8x32.to_array(swapped)
+        std.simd.u32x8.store_slice(
+            std.simd.u32x8.load(host_bytes, 0u64),
+            mut out_nids,
+            written_start + k,
+        )
         k += 8u64
     }
     while k + 4u64 <= count {
         let off = nid_start + k * 4u64
-        out_nids[written_start + k] = std.bytes.load_u32_be(vm, off)
-        out_nids[written_start + k + 1u64] = std.bytes.load_u32_be(vm, off + 4u64)
-        out_nids[written_start + k + 2u64] = std.bytes.load_u32_be(vm, off + 8u64)
-        out_nids[written_start + k + 3u64] = std.bytes.load_u32_be(vm, off + 12u64)
+        let swapped = std.simd.u8x16.swizzle(std.simd.u8x16.load(vm, off), swizzle16)
+        let host_bytes = std.simd.u8x16.to_array(swapped)
+        std.simd.u32x4.store_slice(
+            std.simd.u32x4.load(host_bytes, 0u64),
+            mut out_nids,
+            written_start + k,
+        )
         k += 4u64
     }
     while k < count {

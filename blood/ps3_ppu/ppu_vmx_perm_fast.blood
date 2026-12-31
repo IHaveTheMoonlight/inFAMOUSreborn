@@ -10,12 +10,14 @@ namespace ps3_ppu
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmxp_bytes_ok(buf: [u8], bytes: u64) -> bool {
     bytes <= buf.len()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmxp_sat_i32_to_i16(v: i32) -> i16 {
     if v < -32768i32 {
         -32768i16
@@ -28,6 +30,7 @@ priv fn vmxp_sat_i32_to_i16(v: i32) -> i16 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmxp_sat_i16_to_u8(v: i16) -> u8 {
     if v < 0i16 {
         0u8
@@ -40,6 +43,7 @@ priv fn vmxp_sat_i16_to_u8(v: i16) -> u8 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmxp_vperm_v32(
     av: simd<u8, 32>,
     bv: simd<u8, 32>,
@@ -57,6 +61,7 @@ priv fn vmxp_vperm_v32(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmxp_vperm_v16(
     av: simd<u8, 16>,
     bv: simd<u8, 16>,
@@ -77,6 +82,7 @@ priv fn vmxp_vperm_v16(
 // select the byte lane within that source vector.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmxp_vperm_core(
     va: [u8],
     vb: [u8],
@@ -91,6 +97,81 @@ priv fn vmxp_vperm_core(
     let select_bit32 = std.simd.u8x32.splat(0x10u8)
     let zero32 = std.simd.u8x32.splat(0u8)
     let off: u64 = 0u64
+    while off + 256u64 <= bytes {
+        let out0 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off),
+            std.simd.u8x32.load(vb, off),
+            std.simd.u8x32.load(vc, off),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out1 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 32u64),
+            std.simd.u8x32.load(vb, off + 32u64),
+            std.simd.u8x32.load(vc, off + 32u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out2 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 64u64),
+            std.simd.u8x32.load(vb, off + 64u64),
+            std.simd.u8x32.load(vc, off + 64u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out3 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 96u64),
+            std.simd.u8x32.load(vb, off + 96u64),
+            std.simd.u8x32.load(vc, off + 96u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out4 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 128u64),
+            std.simd.u8x32.load(vb, off + 128u64),
+            std.simd.u8x32.load(vc, off + 128u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out5 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 160u64),
+            std.simd.u8x32.load(vb, off + 160u64),
+            std.simd.u8x32.load(vc, off + 160u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out6 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 192u64),
+            std.simd.u8x32.load(vb, off + 192u64),
+            std.simd.u8x32.load(vc, off + 192u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out7 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 224u64),
+            std.simd.u8x32.load(vb, off + 224u64),
+            std.simd.u8x32.load(vc, off + 224u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        std.simd.u8x32.store(out0, mut vd, off)
+        std.simd.u8x32.store(out1, mut vd, off + 32u64)
+        std.simd.u8x32.store(out2, mut vd, off + 64u64)
+        std.simd.u8x32.store(out3, mut vd, off + 96u64)
+        std.simd.u8x32.store(out4, mut vd, off + 128u64)
+        std.simd.u8x32.store(out5, mut vd, off + 160u64)
+        std.simd.u8x32.store(out6, mut vd, off + 192u64)
+        std.simd.u8x32.store(out7, mut vd, off + 224u64)
+        off += 256u64
+    }
     while off + 128u64 <= bytes {
         let out0 = vmxp_vperm_v32(
             std.simd.u8x32.load(va, off),
@@ -203,6 +284,32 @@ pub fn native_ppu_vperm_batch(
 // Each vector packs 4 big-endian words from va_be followed by 4 from vb_be.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vmxp_vpkswss_vec(
+    va_be: [u8],
+    vb_be: [u8],
+    mut vd_be: [u8],
+    off: u64,
+) requires off <= va_be.len() && va_be.len() - off >= 16u64
+    requires off <= vb_be.len() && vb_be.len() - off >= 16u64
+    requires off <= vd_be.len() && vd_be.len() - off >= 16u64 {
+    let a0 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off)).to_u16().to_u32()
+    let a1 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 4u64)).to_u16().to_u32()
+    let a2 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 8u64)).to_u16().to_u32()
+    let a3 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 12u64)).to_u16().to_u32()
+    let b0 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off)).to_u16().to_u32()
+    let b1 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 4u64)).to_u16().to_u32()
+    let b2 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 8u64)).to_u16().to_u32()
+    let b3 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 12u64)).to_u16().to_u32()
+    std.bytes.store_u32_be_slice(mut vd_be, off, (a0 << 16u32) | a1)
+    std.bytes.store_u32_be_slice(mut vd_be, off + 4u64, (a2 << 16u32) | a3)
+    std.bytes.store_u32_be_slice(mut vd_be, off + 8u64, (b0 << 16u32) | b1)
+    std.bytes.store_u32_be_slice(mut vd_be, off + 12u64, (b2 << 16u32) | b3)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmxp_vpkswss_core(
     va_be: [u8],
     vb_be: [u8],
@@ -212,19 +319,15 @@ priv fn vmxp_vpkswss_core(
     requires vb_be.len() >= bytes
     requires vd_be.len() >= bytes {
     let off: u64 = 0u64
+    while off + 64u64 <= bytes {
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 16u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 32u64)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off + 48u64)
+        off += 64u64
+    }
     while off + 16u64 <= bytes {
-        let a0 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off)).to_u16().to_u32()
-        let a1 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 4u64)).to_u16().to_u32()
-        let a2 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 8u64)).to_u16().to_u32()
-        let a3 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(va_be, off + 12u64)).to_u16().to_u32()
-        let b0 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off)).to_u16().to_u32()
-        let b1 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 4u64)).to_u16().to_u32()
-        let b2 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 8u64)).to_u16().to_u32()
-        let b3 = vmxp_sat_i32_to_i16(std.bytes.load_i32_be(vb_be, off + 12u64)).to_u16().to_u32()
-        std.bytes.store_u32_be_slice(mut vd_be, off, (a0 << 16u32) | a1)
-        std.bytes.store_u32_be_slice(mut vd_be, off + 4u64, (a2 << 16u32) | a3)
-        std.bytes.store_u32_be_slice(mut vd_be, off + 8u64, (b0 << 16u32) | b1)
-        std.bytes.store_u32_be_slice(mut vd_be, off + 12u64, (b2 << 16u32) | b3)
+        vmxp_vpkswss_vec(va_be, vb_be, mut vd_be, off)
         off += 16u64
     }
 }
@@ -251,6 +354,56 @@ pub fn native_ppu_vpkswss_be_batch(
 // Each vector packs 8 big-endian halfwords from va_be then 8 from vb_be.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vmxp_vpkshus_vec(
+    va_be: [u8],
+    vb_be: [u8],
+    mut vd_be: [u8],
+    off: u64,
+) requires off <= va_be.len() && va_be.len() - off >= 16u64
+    requires off <= vb_be.len() && vb_be.len() - off >= 16u64
+    requires off <= vd_be.len() && vd_be.len() - off >= 16u64 {
+    let a0 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off)).to_u32()
+    let a1 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 2u64)).to_u32()
+    let a2 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 4u64)).to_u32()
+    let a3 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 6u64)).to_u32()
+    let a4 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 8u64)).to_u32()
+    let a5 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 10u64)).to_u32()
+    let a6 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 12u64)).to_u32()
+    let a7 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 14u64)).to_u32()
+    let b0 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off)).to_u32()
+    let b1 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 2u64)).to_u32()
+    let b2 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 4u64)).to_u32()
+    let b3 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 6u64)).to_u32()
+    let b4 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 8u64)).to_u32()
+    let b5 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 10u64)).to_u32()
+    let b6 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 12u64)).to_u32()
+    let b7 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 14u64)).to_u32()
+    std.bytes.store_u32_be_slice(
+        mut vd_be,
+        off,
+        (a0 << 24u32) | (a1 << 16u32) | (a2 << 8u32) | a3,
+    )
+    std.bytes.store_u32_be_slice(
+        mut vd_be,
+        off + 4u64,
+        (a4 << 24u32) | (a5 << 16u32) | (a6 << 8u32) | a7,
+    )
+    std.bytes.store_u32_be_slice(
+        mut vd_be,
+        off + 8u64,
+        (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3,
+    )
+    std.bytes.store_u32_be_slice(
+        mut vd_be,
+        off + 12u64,
+        (b4 << 24u32) | (b5 << 16u32) | (b6 << 8u32) | b7,
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmxp_vpkshus_core(
     va_be: [u8],
     vb_be: [u8],
@@ -260,43 +413,15 @@ priv fn vmxp_vpkshus_core(
     requires vb_be.len() >= bytes
     requires vd_be.len() >= bytes {
     let off: u64 = 0u64
+    while off + 64u64 <= bytes {
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 16u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 32u64)
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off + 48u64)
+        off += 64u64
+    }
     while off + 16u64 <= bytes {
-        let a0 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off)).to_u32()
-        let a1 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 2u64)).to_u32()
-        let a2 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 4u64)).to_u32()
-        let a3 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 6u64)).to_u32()
-        let a4 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 8u64)).to_u32()
-        let a5 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 10u64)).to_u32()
-        let a6 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 12u64)).to_u32()
-        let a7 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(va_be, off + 14u64)).to_u32()
-        let b0 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off)).to_u32()
-        let b1 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 2u64)).to_u32()
-        let b2 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 4u64)).to_u32()
-        let b3 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 6u64)).to_u32()
-        let b4 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 8u64)).to_u32()
-        let b5 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 10u64)).to_u32()
-        let b6 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 12u64)).to_u32()
-        let b7 = vmxp_sat_i16_to_u8(std.bytes.load_i16_be(vb_be, off + 14u64)).to_u32()
-        std.bytes.store_u32_be_slice(
-            mut vd_be,
-            off,
-            (a0 << 24u32) | (a1 << 16u32) | (a2 << 8u32) | a3,
-        )
-        std.bytes.store_u32_be_slice(
-            mut vd_be,
-            off + 4u64,
-            (a4 << 24u32) | (a5 << 16u32) | (a6 << 8u32) | a7,
-        )
-        std.bytes.store_u32_be_slice(
-            mut vd_be,
-            off + 8u64,
-            (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3,
-        )
-        std.bytes.store_u32_be_slice(
-            mut vd_be,
-            off + 12u64,
-            (b4 << 24u32) | (b5 << 16u32) | (b6 << 8u32) | b7,
-        )
+        vmxp_vpkshus_vec(va_be, vb_be, mut vd_be, off)
         off += 16u64
     }
 }
@@ -322,6 +447,7 @@ pub fn native_ppu_vpkshus_be_batch(
 // Altivec vsldoi vd, va, vb, shb: byte-shift (va || vb) left by shb & 15.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vmxp_vsldoi_core(
     va: [u8],
     vb: [u8],

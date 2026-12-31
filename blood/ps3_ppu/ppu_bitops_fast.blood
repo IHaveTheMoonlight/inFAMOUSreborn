@@ -20,6 +20,7 @@ namespace ps3_ppu
 // inclusive. Wraparound masks (mb > me) cover bits 0..=me and mb..=31.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pbit_mask32(mb: u32, me: u32) -> u32 {
     let b = mb & 31u32
     let e = me & 31u32
@@ -30,7 +31,7 @@ priv fn pbit_mask32(mb: u32, me: u32) -> u32 {
 
 // Exact PowerPC `rlwinm`: rotate left by sh & 31, then AND with the circular
 // mask from mb & 31 through me & 31.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_rlwinm_u32(val: u32, sh: u32, mb: u32, me: u32) -> u32 {
@@ -41,6 +42,7 @@ pub fn native_ppu_rlwinm_u32(val: u32, sh: u32, mb: u32, me: u32) -> u32 {
 // Returns count as i32, or -1 on out-of-bounds input without writing dst.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pbit_rlwinm_batch_core(
     src: [u32],
     mut dst: [u32],
@@ -50,6 +52,33 @@ priv fn pbit_rlwinm_batch_core(
 ) requires src.len() >= n && dst.len() >= n {
     let mask_v = std.simd.u32x8.splat(mask)
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(src, i)
+        let v1 = std.simd.u32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.u32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.u32x8.load_slice(src, i + 24u64)
+        let v4 = std.simd.u32x8.load_slice(src, i + 32u64)
+        let v5 = std.simd.u32x8.load_slice(src, i + 40u64)
+        let v6 = std.simd.u32x8.load_slice(src, i + 48u64)
+        let v7 = std.simd.u32x8.load_slice(src, i + 56u64)
+        let r0 = std.simd.u32x8.rotate_left(v0, rot) & mask_v
+        let r1 = std.simd.u32x8.rotate_left(v1, rot) & mask_v
+        let r2 = std.simd.u32x8.rotate_left(v2, rot) & mask_v
+        let r3 = std.simd.u32x8.rotate_left(v3, rot) & mask_v
+        let r4 = std.simd.u32x8.rotate_left(v4, rot) & mask_v
+        let r5 = std.simd.u32x8.rotate_left(v5, rot) & mask_v
+        let r6 = std.simd.u32x8.rotate_left(v6, rot) & mask_v
+        let r7 = std.simd.u32x8.rotate_left(v7, rot) & mask_v
+        std.simd.u32x8.store_slice(r0, mut dst, i)
+        std.simd.u32x8.store_slice(r1, mut dst, i + 8u64)
+        std.simd.u32x8.store_slice(r2, mut dst, i + 16u64)
+        std.simd.u32x8.store_slice(r3, mut dst, i + 24u64)
+        std.simd.u32x8.store_slice(r4, mut dst, i + 32u64)
+        std.simd.u32x8.store_slice(r5, mut dst, i + 40u64)
+        std.simd.u32x8.store_slice(r6, mut dst, i + 48u64)
+        std.simd.u32x8.store_slice(r7, mut dst, i + 56u64)
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v0 = std.simd.u32x8.load_slice(src, i)
         let v1 = std.simd.u32x8.load_slice(src, i + 8u64)
@@ -108,7 +137,7 @@ pub fn native_ppu_rlwinm_batch(
 
 // Exact PowerPC64 `rldicl`: rotate left by sh & 63, then AND with a mask of
 // ones from PPC bit mb & 63 through bit 63.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_rldicl_u64(val: u64, sh: u32, mb: u32) -> u64 {
@@ -119,7 +148,7 @@ pub fn native_ppu_rldicl_u64(val: u64, sh: u32, mb: u32) -> u64 {
 
 // Exact PowerPC64 `rldicr`: rotate left by sh & 63, then AND with a mask of
 // ones from PPC bit 0 through bit me & 63.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_rldicr_u64(val: u64, sh: u32, me: u32) -> u64 {
@@ -130,6 +159,7 @@ pub fn native_ppu_rldicr_u64(val: u64, sh: u32, me: u32) -> u64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn pbit_cntlzd_popcntd_core(
     src: [u64],
     mut out_clz: [u8],
@@ -164,14 +194,20 @@ priv fn pbit_cntlzd_popcntd_core(
             i + 4u64,
             c4 | (c5 << 8u32) | (c6 << 16u32) | (c7 << 24u32),
         )
-        let p0 = std.u64.popcount(w0).to_u8().to_u32()
-        let p1 = std.u64.popcount(w1).to_u8().to_u32()
-        let p2 = std.u64.popcount(w2).to_u8().to_u32()
-        let p3 = std.u64.popcount(w3).to_u8().to_u32()
-        let p4 = std.u64.popcount(w4).to_u8().to_u32()
-        let p5 = std.u64.popcount(w5).to_u8().to_u32()
-        let p6 = std.u64.popcount(w6).to_u8().to_u32()
-        let p7 = std.u64.popcount(w7).to_u8().to_u32()
+        let pa = std.simd.u64x4.to_array(
+            std.simd.u64x4.popcount(std.simd.u64x4.load_slice(src, i)),
+        )
+        let pb = std.simd.u64x4.to_array(
+            std.simd.u64x4.popcount(std.simd.u64x4.load_slice(src, i + 4u64)),
+        )
+        let p0 = pa[0].to_u8().to_u32()
+        let p1 = pa[1].to_u8().to_u32()
+        let p2 = pa[2].to_u8().to_u32()
+        let p3 = pa[3].to_u8().to_u32()
+        let p4 = pb[0].to_u8().to_u32()
+        let p5 = pb[1].to_u8().to_u32()
+        let p6 = pb[2].to_u8().to_u32()
+        let p7 = pb[3].to_u8().to_u32()
         std.bytes.store_u32_le_slice(
             mut out_pop,
             i,
@@ -198,10 +234,13 @@ priv fn pbit_cntlzd_popcntd_core(
             i,
             c0 | (c1 << 8u32) | (c2 << 16u32) | (c3 << 24u32),
         )
-        let p0 = std.u64.popcount(w0).to_u8().to_u32()
-        let p1 = std.u64.popcount(w1).to_u8().to_u32()
-        let p2 = std.u64.popcount(w2).to_u8().to_u32()
-        let p3 = std.u64.popcount(w3).to_u8().to_u32()
+        let pa = std.simd.u64x4.to_array(
+            std.simd.u64x4.popcount(std.simd.u64x4.load_slice(src, i)),
+        )
+        let p0 = pa[0].to_u8().to_u32()
+        let p1 = pa[1].to_u8().to_u32()
+        let p2 = pa[2].to_u8().to_u32()
+        let p3 = pa[3].to_u8().to_u32()
         std.bytes.store_u32_le_slice(
             mut out_pop,
             i,

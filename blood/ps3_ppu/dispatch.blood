@@ -146,6 +146,7 @@ pub enum PpuInterpStatus {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn branch_cond_ok(mut ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> bool {
     let ctr_ok = if (bo & 0x04u32) != 0u32 {
         true
@@ -164,6 +165,7 @@ priv fn branch_cond_ok(mut ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> b
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn branch_cond_ok_no_ctr(ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> bool {
     if (bo & 0x10u32) != 0u32 {
         true
@@ -175,12 +177,14 @@ priv fn branch_cond_ok_no_ctr(ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ra_or_zero(ctx: ps3_cpu_state.PpuContext, ra: u64) -> u64 {
     if ra == 0u64 { 0u64 } else { ctx.gpr[ra] }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sign_ext_26(v: u32) -> i64 {
     if (v & 0x02000000u32) != 0u32 {
         (v | 0xFC000000u32).to_i32().to_i64()
@@ -191,6 +195,7 @@ priv fn sign_ext_26(v: u32) -> i64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sign_ext_16(v: u32) -> i64 {
     v.to_u16().to_i16().to_i64()
 }

@@ -283,6 +283,52 @@ priv fn vm_memcmp_core(
     requires out_cmp.len() >= 1u64 {
     let i: u64 = 0u64
     let all_eq = 0xFFFFFFFFFFFFFFFFu64
+    while i + 256u64 <= n {
+        let va0 = std.simd.u8x32.load(vm, a_off + i)
+        let vb0 = std.simd.u8x32.load(vm, b_off + i)
+        let va1 = std.simd.u8x32.load(vm, a_off + i + 32u64)
+        let vb1 = std.simd.u8x32.load(vm, b_off + i + 32u64)
+        let va2 = std.simd.u8x32.load(vm, a_off + i + 64u64)
+        let vb2 = std.simd.u8x32.load(vm, b_off + i + 64u64)
+        let va3 = std.simd.u8x32.load(vm, a_off + i + 96u64)
+        let vb3 = std.simd.u8x32.load(vm, b_off + i + 96u64)
+        let va4 = std.simd.u8x32.load(vm, a_off + i + 128u64)
+        let vb4 = std.simd.u8x32.load(vm, b_off + i + 128u64)
+        let va5 = std.simd.u8x32.load(vm, a_off + i + 160u64)
+        let vb5 = std.simd.u8x32.load(vm, b_off + i + 160u64)
+        let va6 = std.simd.u8x32.load(vm, a_off + i + 192u64)
+        let vb6 = std.simd.u8x32.load(vm, b_off + i + 192u64)
+        let va7 = std.simd.u8x32.load(vm, a_off + i + 224u64)
+        let vb7 = std.simd.u8x32.load(vm, b_off + i + 224u64)
+        let eq0 = std.simd.boolx32.bitmask(va0 == vb0).to_u64()
+        let eq1 = std.simd.boolx32.bitmask(va1 == vb1).to_u64()
+        let eq2 = std.simd.boolx32.bitmask(va2 == vb2).to_u64()
+        let eq3 = std.simd.boolx32.bitmask(va3 == vb3).to_u64()
+        let eq4 = std.simd.boolx32.bitmask(va4 == vb4).to_u64()
+        let eq5 = std.simd.boolx32.bitmask(va5 == vb5).to_u64()
+        let eq6 = std.simd.boolx32.bitmask(va6 == vb6).to_u64()
+        let eq7 = std.simd.boolx32.bitmask(va7 == vb7).to_u64()
+        let eq_lo = eq0 | (eq1 << 32u64)
+        let eq_hi = eq2 | (eq3 << 32u64)
+        let eq_lo2 = eq4 | (eq5 << 32u64)
+        let eq_hi2 = eq6 | (eq7 << 32u64)
+        if ((eq_lo & eq_hi) & (eq_lo2 & eq_hi2)) != all_eq {
+            let pos = if eq_lo != all_eq {
+                i + std.u64.trailing_zeros(eq_lo ^ all_eq)
+            } else if eq_hi != all_eq {
+                i + 64u64 + std.u64.trailing_zeros(eq_hi ^ all_eq)
+            } else if eq_lo2 != all_eq {
+                i + 128u64 + std.u64.trailing_zeros(eq_lo2 ^ all_eq)
+            } else {
+                i + 192u64 + std.u64.trailing_zeros(eq_hi2 ^ all_eq)
+            }
+            let ab = vm[a_off + pos]
+            let bb = vm[b_off + pos]
+            out_cmp[0] = if ab < bb { -1i32 } else { 1i32 }
+            return 0i32
+        }
+        i += 256u64
+    }
     while i + 128u64 <= n {
         let va0 = std.simd.u8x32.load(vm, a_off + i)
         let vb0 = std.simd.u8x32.load(vm, b_off + i)
@@ -408,6 +454,47 @@ priv fn vm_strlen_core(
     let zero32 = std.simd.u8x32.splat(0u8)
     let zero16 = std.simd.u8x16.splat(0u8)
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, off + i) == zero32).to_u64()
+        let m1 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 32u64) == zero32,
+        ).to_u64()
+        let m2 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 64u64) == zero32,
+        ).to_u64()
+        let m3 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 96u64) == zero32,
+        ).to_u64()
+        let m4 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 128u64) == zero32,
+        ).to_u64()
+        let m5 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 160u64) == zero32,
+        ).to_u64()
+        let m6 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 192u64) == zero32,
+        ).to_u64()
+        let m7 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 224u64) == zero32,
+        ).to_u64()
+        let lo = m0 | (m1 << 32u64)
+        let hi = m2 | (m3 << 32u64)
+        let lo2 = m4 | (m5 << 32u64)
+        let hi2 = m6 | (m7 << 32u64)
+        if ((lo | hi) | (lo2 | hi2)) != 0u64 {
+            if lo != 0u64 {
+                return i + std.u64.trailing_zeros(lo)
+            }
+            if hi != 0u64 {
+                return i + 64u64 + std.u64.trailing_zeros(hi)
+            }
+            if lo2 != 0u64 {
+                return i + 128u64 + std.u64.trailing_zeros(lo2)
+            }
+            return i + 192u64 + std.u64.trailing_zeros(hi2)
+        }
+        i += 256u64
+    }
     while i + 128u64 <= n {
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, off + i) == zero32).to_u64()
         let m1 = std.simd.boolx32.bitmask(
@@ -522,10 +609,32 @@ priv fn vm_dirty_page_scan_core(
         }
         w += 1u64
     }
-    // Fully covered words need no mask construction. Skip four empty words per
-    // vector compare so sparse bitsets walk memory at 32 bytes per step.
+    // Fully covered words need no mask construction. Skip eight empty words per
+    // pair of vector compares so sparse bitsets walk memory at 64 bytes per step.
     let full_end = end >> 6u64
     let zero_v = std.simd.u64x4.splat(0u64)
+    while w + 8u64 <= full_end && emitted < cap {
+        let low_v = std.simd.u64x4.load_slice(dirty_bits, w)
+        let high_v = std.simd.u64x4.load_slice(dirty_bits, w + 4u64)
+        let low_nz = std.simd.boolx4.bitmask(low_v != zero_v)
+        let high_nz = std.simd.boolx4.bitmask(high_v != zero_v)
+        if (low_nz | high_nz) == 0u32 {
+            w += 8u64
+            continue
+        }
+        let group_end = w + 8u64
+        while w < group_end && emitted < cap {
+            let word_base = w << 6u64
+            let pending = dirty_bits[w]
+            while pending != 0u64 && emitted < cap {
+                let bit = std.u64.trailing_zeros(pending)
+                out_pages[emitted] = (word_base + bit).to_u32()
+                emitted += 1u64
+                pending = pending & (pending - 1u64)
+            }
+            w += 1u64
+        }
+    }
     while w + 4u64 <= full_end && emitted < cap {
         let words_v = std.simd.u64x4.load_slice(dirty_bits, w)
         if std.simd.boolx4.bitmask(words_v != zero_v) == 0u32 {

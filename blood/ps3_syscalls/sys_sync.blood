@@ -27,6 +27,11 @@ priv fn remove_waiter_at(mut waiters: Vec<u64>, idx: u64) {
     let last = waiters.len() - 1u64
     let i: u64 = idx
     let pos = i
+    while pos + 8u64 <= last {
+        let v = std.simd.u64x8.load_slice(waiters, pos + 1u64)
+        std.simd.u64x8.store_slice(v, mut waiters, pos)
+        pos += 8u64
+    }
     while pos + 4u64 <= last {
         let v = std.simd.u64x4.load_slice(waiters, pos + 1u64)
         std.simd.u64x4.store_slice(v, mut waiters, pos)
@@ -44,10 +49,18 @@ priv fn remove_waiter_at(mut waiters: Vec<u64>, idx: u64) {
 @budget(max_heap_allocs: 0)
 priv fn waiter_index(waiters: Vec<u64>, tid: u64) -> Option<u64> {
     let n = waiters.len()
-    let target = std.simd.u64x4.splat(tid)
+    let target = std.simd.u64x8.splat(tid)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let mask = std.simd.boolx8.bitmask(std.simd.u64x8.load_slice(waiters, i) == target)
+        if mask != 0u32 {
+            return .Some(i + std.u32.trailing_zeros(mask).to_u64())
+        }
+        i += 8u64
+    }
+    let target4 = std.simd.u64x4.splat(tid)
     while i + 4u64 <= n {
-        let mask = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(waiters, i) == target)
+        let mask = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(waiters, i) == target4)
         if mask != 0u32 {
             return .Some(i + std.u32.trailing_zeros(mask).to_u64())
         }

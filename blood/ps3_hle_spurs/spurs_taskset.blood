@@ -248,6 +248,7 @@ pub fn spurs_taskset_add_task(
     spurs_bitset_set(mut vm, taskset_ea + CSTS_READY, task_id)
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spurs_taskset_set_exit_handler(
@@ -291,13 +292,21 @@ pub fn spurs_pm_select_task(vm: ps3_vm.GuestVm, taskset_ea: u32, last_scheduled:
         return ((start_w << 5u32) | std.u32.leading_zeros(c0)).to_i32()
     }
 
-    // Remaining 3 words in wraparound order
-    for k in 1u32..4u32 {
-        let w = (start_w + k) & 3u32
-        let avail_w = avail[w.to_u64()]
-        if avail_w != 0u32 {
-            return ((w << 5u32) | std.u32.leading_zeros(avail_w)).to_i32()
-        }
+    // Remaining 3 words in wraparound order (unrolled, no loop overhead)
+    let w1 = (start_w + 1u32) & 3u32
+    let a1 = avail[w1.to_u64()]
+    if a1 != 0u32 {
+        return ((w1 << 5u32) | std.u32.leading_zeros(a1)).to_i32()
+    }
+    let w2 = (start_w + 2u32) & 3u32
+    let a2 = avail[w2.to_u64()]
+    if a2 != 0u32 {
+        return ((w2 << 5u32) | std.u32.leading_zeros(a2)).to_i32()
+    }
+    let w3 = (start_w + 3u32) & 3u32
+    let a3 = avail[w3.to_u64()]
+    if a3 != 0u32 {
+        return ((w3 << 5u32) | std.u32.leading_zeros(a3)).to_i32()
     }
 
     // Wrap back to bits 0..start_b of the starting word
@@ -465,6 +474,7 @@ pub fn task_get_read_only_area_pattern(
     ps3_core.CELL_OK
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn task_get_context_save_area_size(
@@ -616,6 +626,8 @@ priv fn find_task_idx(mgr: SpursTasksetManager, taskset_ea: u32, task_id: u32) -
     -1i32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spurs_taskset_attribute_initialize(
     mut vm: ps3_vm.GuestVm,
     attr_ea: u32,
@@ -627,6 +639,8 @@ pub fn spurs_taskset_attribute_initialize(
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spurs_taskset_attribute_set_name(
     mut vm: ps3_vm.GuestVm,
     attr_ea: u32,
@@ -637,6 +651,8 @@ pub fn spurs_taskset_attribute_set_name(
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spurs_taskset_attribute_set_size(
     mut vm: ps3_vm.GuestVm,
     attr_ea: u32,
@@ -647,6 +663,8 @@ pub fn spurs_taskset_attribute_set_size(
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spurs_task_attribute_initialize(
     mut vm: ps3_vm.GuestVm,
     attr_ea: u32,
@@ -763,6 +781,8 @@ pub fn SpursTasksetManager.create_taskset_with_attribute(
     rc
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpursTasksetManager.shutdown_taskset(mut mgr: SpursTasksetManager, taskset_ea: u32) -> i32 {
     if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
     let idx = find_taskset(mgr, taskset_ea)
@@ -771,6 +791,8 @@ pub fn SpursTasksetManager.shutdown_taskset(mut mgr: SpursTasksetManager, taskse
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpursTasksetManager.join_taskset(mgr: SpursTasksetManager, taskset_ea: u32) -> i32 {
     if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
     let idx = find_taskset(mgr, taskset_ea)
@@ -827,19 +849,20 @@ pub fn SpursTasksetManager.create_task(
 
     // Find first free task id in 0..127 via one packed u128 bitset read.
     let enabled = vm.read_u128(taskset_ea + CSTS_ENABLED)
-    let free_words: [u32; 4] = [
-        enabled.w0 ^ 0xFFFFFFFFu32,
-        enabled.w1 ^ 0xFFFFFFFFu32,
-        enabled.w2 ^ 0xFFFFFFFFu32,
-        enabled.w3 ^ 0xFFFFFFFFu32,
-    ]
-    let chosen_id: i32 = -1i32
-    for w in 0u32..4u32 {
-        let free = free_words[w.to_u64()]
-        if free != 0u32 {
-            chosen_id = ((w << 5u32) | std.u32.leading_zeros(free)).to_i32()
-            break
-        }
+    let f0 = enabled.w0 ^ 0xFFFFFFFFu32
+    let f1 = enabled.w1 ^ 0xFFFFFFFFu32
+    let f2 = enabled.w2 ^ 0xFFFFFFFFu32
+    let f3 = enabled.w3 ^ 0xFFFFFFFFu32
+    let chosen_id: i32 = if f0 != 0u32 {
+        std.u32.leading_zeros(f0).to_i32()
+    } else if f1 != 0u32 {
+        (32u32 | std.u32.leading_zeros(f1)).to_i32()
+    } else if f2 != 0u32 {
+        (64u32 | std.u32.leading_zeros(f2)).to_i32()
+    } else if f3 != 0u32 {
+        (96u32 | std.u32.leading_zeros(f3)).to_i32()
+    } else {
+        -1i32
     }
     if chosen_id < 0i32 { return CELL_SPURS_TASK_ERROR_NOMEM }
     let tid = chosen_id.to_u32()
@@ -1034,6 +1057,8 @@ pub fn SpursTasksetManager.poll_task(vm: ps3_vm.GuestVm, taskset_ea: u32, task_i
     (has_sig, next)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpursTasksetManager.join_task(
     mgr: SpursTasksetManager,
     mut vm: ps3_vm.GuestVm,

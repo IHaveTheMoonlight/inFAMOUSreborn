@@ -16,6 +16,8 @@ pub const CELL_SYNC_LFQUEUE_DIR_POP: u32 = 1u32
 //   low  u16: m_order (next ticket to issue)
 // Free iff m_freed == m_order.
 // ============================================================================
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_mutex_initialize(mut vm: ps3_vm.GuestVm, mutex_ea: u32) -> i32 {
     if mutex_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     let _ = vm.reserve_line(mutex_ea)
@@ -123,6 +125,8 @@ pub fn sync_mutex_unlock(mut vm: ps3_vm.GuestVm, mutex_ea: u32) -> i32 {
 //   +0x02 u16 total
 //   +0x04 u32 phase
 // ============================================================================
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_barrier_initialize(mut vm: ps3_vm.GuestVm, barrier_ea: u32, total_count: u16) -> i32 {
     if barrier_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     if total_count == 0u16 { return CELL_SYNC_ERROR_INVAL }
@@ -201,6 +205,8 @@ pub fn sync_barrier_arrived(vm: ps3_vm.GuestVm, barrier_ea: u32) -> u16 {
 //   +0x08 u32 size
 //   +0x0C u32 buffer_ea
 // ============================================================================
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_rwm_initialize(mut vm: ps3_vm.GuestVm, rwm_ea: u32, buffer_ea: u32, size: u32) -> i32 {
     if rwm_ea == 0u32 || buffer_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     if size == 0u32 { return CELL_SYNC_ERROR_INVAL }
@@ -208,6 +214,8 @@ pub fn sync_rwm_initialize(mut vm: ps3_vm.GuestVm, rwm_ea: u32, buffer_ea: u32, 
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_rwm_begin_read(mut vm: ps3_vm.GuestVm, rwm_ea: u32) -> i32 {
     if rwm_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     let word = vm.read_u64(rwm_ea)
@@ -218,6 +226,8 @@ pub fn sync_rwm_begin_read(mut vm: ps3_vm.GuestVm, rwm_ea: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_rwm_end_read(mut vm: ps3_vm.GuestVm, rwm_ea: u32) -> i32 {
     if rwm_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     let r = vm.read_u32(rwm_ea + 0x00u32)
@@ -227,6 +237,8 @@ pub fn sync_rwm_end_read(mut vm: ps3_vm.GuestVm, rwm_ea: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_rwm_begin_write(mut vm: ps3_vm.GuestVm, rwm_ea: u32) -> i32 {
     if rwm_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     let word = vm.read_u64(rwm_ea)
@@ -236,6 +248,8 @@ pub fn sync_rwm_begin_write(mut vm: ps3_vm.GuestVm, rwm_ea: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync_rwm_end_write(mut vm: ps3_vm.GuestVm, rwm_ea: u32) -> i32 {
     if rwm_ea == 0u32 { return CELL_SYNC_ERROR_NULL_POINTER }
     vm.write_u32(rwm_ea + 0x04u32, 0u32)
@@ -280,7 +294,9 @@ pub fn sync_rwm_write(mut vm: ps3_vm.GuestVm, rwm_ea: u32, src_ea: u32) -> i32 {
 //   +0x0C u32 depth
 //   +0x10 u64 buffer               (guest EA, 16-byte aligned)
 // ============================================================================
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sync_queue_initialize(
     mut vm: ps3_vm.GuestVm,
     q_ea: u32,
@@ -462,7 +478,9 @@ pub const LFQ_INIT: u32 = 0x2Cu32
 pub const LFQ_EA_SIGNAL: u32 = 0x70u32
 pub const LFQ_LINE_SIZE: u64 = 128u64
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sync_lfqueue_initialize(
     mut vm: ps3_vm.GuestVm,
     q_ea: u32,
@@ -614,8 +632,9 @@ pub fn sync_lfqueue_depth(vm: ps3_vm.GuestVm, q_ea: u32) -> u32 {
 pub fn sync_lfqueue_size(vm: ps3_vm.GuestVm, q_ea: u32) -> u32 {
     let depth = vm.read_u32(q_ea + LFQ_DEPTH)
     if depth == 0u32 { return 0u32 }
-    let push_pub = vm.read_u16(q_ea + LFQ_PUSH_PUB).to_u32()
-    let pop_pub = vm.read_u16(q_ea + LFQ_POP_PUB).to_u32()
+    let hdr = vm.read_u128(q_ea)
+    let pop_pub = hdr.w0 >> 16u32
+    let push_pub = hdr.w2 >> 16u32
     lfq_ring_diff(push_pub, pop_pub, depth)
 }
 
@@ -644,6 +663,8 @@ pub fn sync_lfqueue_clear(mut vm: ps3_vm.GuestVm, q_ea: u32) -> i32 {
 
 // CellSync2Mutex (guest RAM layout):
 //   +0x00 u32 init, +0x04 u32 recursive, +0x08 u32 lock_count, +0x0C u32 owner_tid
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_mutex_attr_init(mut vm: ps3_vm.GuestVm, attr_ea: u32) -> i32 {
     if attr_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     vm.write_u32(attr_ea + 0x00u32, 32u32)
@@ -651,6 +672,8 @@ pub fn sync2_mutex_attr_init(mut vm: ps3_vm.GuestVm, attr_ea: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_mutex_init(mut vm: ps3_vm.GuestVm, mtx_ea: u32, attr_ea: u32) -> i32 {
     if mtx_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     let rec = if attr_ea != 0u32 { vm.read_u8(attr_ea + 0x04u32).to_u32() } else { 0u32 }
@@ -658,6 +681,8 @@ pub fn sync2_mutex_init(mut vm: ps3_vm.GuestVm, mtx_ea: u32, attr_ea: u32) -> i3
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_mutex_try_lock(mut vm: ps3_vm.GuestVm, mtx_ea: u32, thread_id: u32) -> i32 {
     if mtx_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     let v = vm.read_u128(mtx_ea)
@@ -676,6 +701,8 @@ pub fn sync2_mutex_try_lock(mut vm: ps3_vm.GuestVm, mtx_ea: u32, thread_id: u32)
     CELL_SYNC2_ERROR_BUSY
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_mutex_unlock(mut vm: ps3_vm.GuestVm, mtx_ea: u32, thread_id: u32) -> i32 {
     if mtx_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     let v = vm.read_u128(mtx_ea)
@@ -692,12 +719,16 @@ pub fn sync2_mutex_unlock(mut vm: ps3_vm.GuestVm, mtx_ea: u32, thread_id: u32) -
 }
 
 // CellSync2Cond: +0x00 init, +0x04 mutex_ea, +0x08 signal_epoch, +0x0C waiters
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_cond_init(mut vm: ps3_vm.GuestVm, cond_ea: u32, mtx_ea: u32) -> i32 {
     if cond_ea == 0u32 || mtx_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     vm.write_u128(cond_ea, ps3_core.U128.from_u32s(1u32, mtx_ea, 0u32, 0u32))
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_cond_signal(mut vm: ps3_vm.GuestVm, cond_ea: u32) -> i32 {
     if cond_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     let head = vm.read_u128(cond_ea)
@@ -709,6 +740,8 @@ pub fn sync2_cond_signal(mut vm: ps3_vm.GuestVm, cond_ea: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_cond_signal_all(mut vm: ps3_vm.GuestVm, cond_ea: u32) -> i32 {
     if cond_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     let head = vm.read_u128(cond_ea)
@@ -719,6 +752,8 @@ pub fn sync2_cond_signal_all(mut vm: ps3_vm.GuestVm, cond_ea: u32) -> i32 {
 }
 
 // CellSync2Semaphore: +0x00 init, +0x04 value (i32), +0x08 max_value (i32)
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_semaphore_init(mut vm: ps3_vm.GuestVm, sem_ea: u32, initial_value: i32, max_value: i32) -> i32 {
     if sem_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     if initial_value < 0i32 || max_value <= 0i32 || initial_value > max_value {
@@ -729,6 +764,8 @@ pub fn sync2_semaphore_init(mut vm: ps3_vm.GuestVm, sem_ea: u32, initial_value: 
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_semaphore_try_acquire(mut vm: ps3_vm.GuestVm, sem_ea: u32, count: u32) -> i32 {
     if sem_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     let head = vm.read_u64(sem_ea)
@@ -739,6 +776,8 @@ pub fn sync2_semaphore_try_acquire(mut vm: ps3_vm.GuestVm, sem_ea: u32, count: u
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_semaphore_release(mut vm: ps3_vm.GuestVm, sem_ea: u32, count: u32) -> i32 {
     if sem_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     let head = vm.read_u64(sem_ea)
@@ -751,6 +790,8 @@ pub fn sync2_semaphore_release(mut vm: ps3_vm.GuestVm, sem_ea: u32, count: u32) 
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_semaphore_get_value(vm: ps3_vm.GuestVm, sem_ea: u32) -> Result<i32, i32> {
     if sem_ea == 0u32 { return .Err(CELL_SYNC2_ERROR_NULL_POINTER) }
     let head = vm.read_u64(sem_ea)
@@ -761,6 +802,8 @@ pub fn sync2_semaphore_get_value(vm: ps3_vm.GuestVm, sem_ea: u32) -> Result<i32,
 // CellSync2QueueAttribute exact 128-byte BE layout (from cellSync2.h DWARF check):
 //   +0x00 sdkVersion, +0x04 threadTypes, +0x08 elementSize, +0x0C depth,
 //   +0x10 u16 maxPushWaiters, +0x12 u16 maxPopWaiters, +0x14 name[32]
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_queue_attr_init(mut vm: ps3_vm.GuestVm, attr_ea: u32) -> i32 {
     if attr_ea == 0u32 { return CELL_SYNC2_ERROR_NULL_POINTER }
     vm.memset(attr_ea, 0u8, 128u64)
@@ -771,6 +814,8 @@ pub fn sync2_queue_attr_init(mut vm: ps3_vm.GuestVm, attr_ea: u32) -> i32 {
 // CellSync2Queue guest RAM layout:
 //   +0x00 init, +0x04 head, +0x08 tail, +0x0C count,
 //   +0x10 depth, +0x14 elem_size, +0x18 buffer_ea
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sync2_queue_init(
     mut vm: ps3_vm.GuestVm,
     q_ea: u32,

@@ -150,6 +150,7 @@ pub fn sys_event_queue_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuC
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_event_queue_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let qid = ctx.arg(0u64).to_u32()
@@ -302,6 +303,7 @@ pub fn sys_event_port_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCo
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_event_port_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let pid = ctx.arg(0u64).to_u32()
@@ -319,6 +321,7 @@ pub fn sys_event_port_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuC
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_event_port_connect_local(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let pid = ctx.arg(0u64).to_u32()
@@ -341,6 +344,7 @@ pub fn sys_event_port_connect_local(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_stat
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_event_port_disconnect(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let pid = ctx.arg(0u64).to_u32()
@@ -358,6 +362,7 @@ pub fn sys_event_port_disconnect(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.P
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sys_event_port_send(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
     let pid = ctx.arg(0u64).to_u32()

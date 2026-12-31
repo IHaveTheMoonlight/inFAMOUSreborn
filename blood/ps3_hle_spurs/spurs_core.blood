@@ -198,6 +198,7 @@ priv fn find_inst(rt: SpursRuntime, ea: u32) -> i32 {
 // scanning all 64 event-flag slots on every Set/Wait/Check call.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ef_line_bucket(ea: u32) -> u64 {
     let x = (ea >> 7u32)
     x = x ^ (x >> 11u32)
@@ -548,7 +549,9 @@ pub fn SpursRuntime.cell_spurs_initialize_with_attribute(
     )
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cancel_attached_queues(mut rt: SpursRuntime, spurs_ea: u32) {
     let mask = rt.eq_active_mask & 0xFFu32
     while mask != 0u32 {
@@ -1435,7 +1438,9 @@ priv fn ef_check_and_consume(
     if slot < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
 
     let pattern = vm.read_u16(bits_ea)
-    let current = vm.read_u16(flag_ea + EF_EVENTS)
+    let hdr = vm.read_u128(flag_ea)
+    let current = (hdr.w0 >> 16u32).to_u16()
+    let pending = hdr.w0.to_u16()
     let satisfied = if mode == CELL_SPURS_EVENT_FLAG_AND {
         (current & pattern) == pattern
     } else {
@@ -1447,8 +1452,12 @@ priv fn ef_check_and_consume(
 
     vm.write_u16(bits_ea, current)
     let received = if mode == CELL_SPURS_EVENT_FLAG_AND { pattern } else { current & pattern }
-    if vm.read_u8(flag_ea + EF_CLEAR_MODE).to_u32() == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO {
-        vm.write_u16(flag_ea + EF_EVENTS, current & (received ^ 0xFFFFu16))
+    if hdr.w3.to_u8().to_u32() == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO {
+        let next = current & (received ^ 0xFFFFu16)
+        vm.write_u32(
+            flag_ea,
+            (next.to_u32() << 16u32) | pending.to_u32(),
+        )
     }
     ps3_core.CELL_OK
 }
@@ -1487,8 +1496,11 @@ pub fn SpursRuntime.event_flag_clear(
     if flag_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
     let slot = alloc_ef(mut rt, flag_ea)
     if slot < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
-    let cur = vm.read_u16(flag_ea + EF_EVENTS)
-    vm.write_u16(flag_ea + EF_EVENTS, cur & (bits ^ 0xFFFFu16))
+    let hdr = vm.read_u32(flag_ea)
+    let cur = (hdr >> 16u32).to_u16()
+    let pending = hdr.to_u16()
+    let next = cur & (bits ^ 0xFFFFu16)
+    vm.write_u32(flag_ea, (next.to_u32() << 16u32) | pending.to_u32())
     ps3_core.CELL_OK
 }
 

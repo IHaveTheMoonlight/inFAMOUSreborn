@@ -867,10 +867,11 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_rotma(u128 
     const __m128i z0 = _mm_cmpeq_epi32(_mm_and_si128(c, _mm_set1_epi32(15)), zero32);
     const __m128i sel_l = _mm_cmpgt_epi32(c, _mm_set1_epi32(15));
     const __m128i zero = _mm_cmpgt_epi32(c, _mm_set1_epi32(31));
-    const __m128i lr = spu_interp_shr32_core_sse2(va, q, z0, sel_l, zero);
-    const __m128i ones = spu_interp_shr32_core_sse2(_mm_set1_epi32(-1), q, z0, sel_l, zero);
+    /* arithmetic right shift = logical shift of (va ^ sign) ^ sign; one
+     * shrink core instead of running it a second time for the fill mask. */
     const __m128i sign = _mm_srai_epi32(va, 31);
-    const __m128i out = _mm_or_si128(lr, _mm_andnot_si128(ones, sign));
+    const __m128i lr = spu_interp_shr32_core_sse2(_mm_xor_si128(va, sign), q, z0, sel_l, zero);
+    const __m128i out = _mm_xor_si128(lr, sign);
     u128 o; memcpy(&o, &out, 16); return o;
 }
 #else
@@ -1028,28 +1029,27 @@ static const uint8_t spu_interp_shufb_lut_sse2[16] = {
     0,0,0,0, 0,0,0,0, 0,0,0,0, 0xFF,0xFF,0x80,0x80
 };
 static inline __attribute__((always_inline, unused)) u128 spu_interp_shufb_sse2(u128 a, u128 b, u128 c) {
-    uint8_t ab[32], ct[16], r[16];
-    memcpy(ab, &a, 16); memcpy(ab + 16, &b, 16); memcpy(ct, &c, 16);
+    u128 o;
     for (int h = 0; h < 16; h++) {
-        const uint8_t s = ct[h];
-        const uint8_t lo = ab[(s & 0x1Fu) ^ 3u];
+        const uint8_t s = c._u8[h];
+        const uint8_t k = (uint8_t)((s & 0x0Fu) ^ 3u);
+        const uint8_t lo = (s & 0x10u) ? b._u8[k] : a._u8[k];
         const uint8_t hi = spu_interp_shufb_lut_sse2[s >> 4];
         const uint8_t m = (uint8_t)(0u - ((uint32_t)s >> 7));
-        r[h] = (uint8_t)((lo & (uint8_t)~m) | (hi & m));
+        o._u8[h] = (uint8_t)((lo & (uint8_t)~m) | (hi & m));
     }
-    u128 o; memcpy(&o, r, 16); return o;
+    return o;
 }
 static inline __attribute__((always_inline, unused)) u128 spu_interp_shufb_same_sse2(u128 a, u128 c) {
-    uint8_t av[16], ct[16], r[16];
-    memcpy(av, &a, 16); memcpy(ct, &c, 16);
+    u128 o;
     for (int h = 0; h < 16; h++) {
-        const uint8_t s = ct[h];
-        const uint8_t lo = av[(s & 0x0Fu) ^ 3u];
+        const uint8_t s = c._u8[h];
+        const uint8_t lo = a._u8[(s & 0x0Fu) ^ 3u];
         const uint8_t hi = spu_interp_shufb_lut_sse2[s >> 4];
         const uint8_t m = (uint8_t)(0u - ((uint32_t)s >> 7));
-        r[h] = (uint8_t)((lo & (uint8_t)~m) | (hi & m));
+        o._u8[h] = (uint8_t)((lo & (uint8_t)~m) | (hi & m));
     }
-    u128 o; memcpy(&o, r, 16); return o;
+    return o;
 }
 #define spu_interp_shufb(a, b, c) spu_interp_shufb_sse2((a), (b), (c))
 #else
@@ -1134,22 +1134,36 @@ static inline __attribute__((always_inline)) u128 spu_interp_rotqmbyi(u128 a, ui
 #define SPU_INTERP_FMA_CLAMPED 0
 #endif
 #if SPU_INTERP_FMA_CLAMPED
-#define SPU_INTERP_FMA_ATTR static inline __attribute__((always_inline, unused))
+/* Pass-7: keep only the double-intermediate fast path inline; the rare non-RZ
+ * fmaf loop goes out-of-line so fma/fms/fnms do not embed three copies of the
+ * scalar loop and its stack spills in the fast loop. */
+static __attribute__((noinline, unused)) u128 spu_interp_fma_slow(__m128 va, __m128 vb, __m128 vc) {
+    const u128 ba = spu__fst(va), bb = spu__fst(vb), bc = spu__fst(vc);
+    u128 r;
+    for (int i = 0; i < 4; i++) r._f32[i] = fmaf(ba._f32[i], bb._f32[i], bc._f32[i]);
+    return r;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_fma_core(__m128 va, __m128 vb, __m128 vc) {
+    if (__builtin_expect((_mm_getcsr() & 0x6000u) == 0x6000u, 1)) {
+        const __m128d a0 = _mm_cvtps_pd(va), b0 = _mm_cvtps_pd(vb), c0 = _mm_cvtps_pd(vc);
+        const __m128d a1 = _mm_cvtps_pd(_mm_movehl_ps(va, va));
+        const __m128d b1 = _mm_cvtps_pd(_mm_movehl_ps(vb, vb));
+        const __m128d c1 = _mm_cvtps_pd(_mm_movehl_ps(vc, vc));
+        const __m128d r0 = _mm_add_pd(_mm_mul_pd(a0, b0), c0);
+        const __m128d r1 = _mm_add_pd(_mm_mul_pd(a1, b1), c1);
+        return spu__fst(_mm_movelh_ps(_mm_cvtpd_ps(r0), _mm_cvtpd_ps(r1)));
+    }
+    return spu_interp_fma_slow(va, vb, vc);
+}
 #else
 /* On baseline SSE2 the extra gate check in an inlined handler changes GCC's
  * whole-loop register allocation (reloads the TLS base per step); the
  * out-of-line core keeps the dispatch registers intact and still replaces four
  * libm fmaf calls with one call. */
-#define SPU_INTERP_FMA_ATTR static __attribute__((noinline, unused))
-#endif
-SPU_INTERP_FMA_ATTR u128 spu_interp_fma_core(__m128 va, __m128 vb, __m128 vc) {
-#if SPU_INTERP_FMA_CLAMPED
-    const int fast_rz = ((_mm_getcsr() & 0x6000u) == 0x6000u);
-#else
+static __attribute__((noinline, unused)) u128 spu_interp_fma_core(__m128 va, __m128 vb, __m128 vc) {
     /* Unclamped xfloat=0 may pass Inf/NaN operands whose NaN payload the fmaf
      * software fallback could choose differently from the double path. */
     const int fast_rz = ((_mm_getcsr() & 0x6000u) == 0x6000u) && g_spu_xfloat;
-#endif
     if (__builtin_expect(fast_rz, 1)) {
         const __m128d a0 = _mm_cvtps_pd(va), b0 = _mm_cvtps_pd(vb), c0 = _mm_cvtps_pd(vc);
         const __m128d a1 = _mm_cvtps_pd(_mm_movehl_ps(va, va));
@@ -1164,6 +1178,7 @@ SPU_INTERP_FMA_ATTR u128 spu_interp_fma_core(__m128 va, __m128 vb, __m128 vc) {
     for (int i = 0; i < 4; i++) r._f32[i] = fmaf(ba._f32[i], bb._f32[i], bc._f32[i]);
     return r;
 }
+#endif
 static inline __attribute__((always_inline, unused)) u128 spu_interp_fma(u128 a, u128 b, u128 c) {
     return spu_interp_fma_core(spu__xfq(spu__fld(a)), spu__xfq(spu__fld(b)), spu__xfq(spu__fld(c)));
 }
@@ -1182,6 +1197,259 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_fnms(u128 a
 #define spu_interp_fms(a, b, c)  spu_fms((a), (b), (c))
 #define spu_interp_fnms(a, b, c) spu_fnms((a), (b), (c))
 #endif
+
+#if defined(__SSE4_1__) && !defined(SPU_INTERP_NO_VEC) && \
+    !defined(SPU_HELPERS_VEC_DISABLE) && !defined(SPU_HELPERS_V130_DISABLE) && \
+    !defined(SPU_HELPERS_V130_NO_REDIRECT) && SPU__FSIMD
+#define SPU_INTERP_VEC_V130 1
+#else
+#define SPU_INTERP_VEC_V130 0
+#endif
+#if SPU__FSIMD
+/* Pass-7: float->int and fi carry exact scalar fallbacks for NaN/denormal or
+ * out-of-range estimate exponents. Keep those rare scalar loops out-of-line so
+ * the fast loop holds only the vector path and its guard. On SSE4.1+ the
+ * spu_helpers_vec.h v130 redirects are the existing fast paths; mirror them
+ * here so behaviour stays bit-identical. */
+/* Out-of-line per-lane wrapper: keeps the reference scalar sequence (no SLP
+ * lane-vectorization), matching the inlined reference rounding under every
+ * MXCSR mode on both GCC and Clang. */
+static __attribute__((noinline, unused)) float spu_interp_fi_lane(uint32_t ra, uint32_t rb) {
+    return spu_fi_scalar(ra, rb);
+}
+static __attribute__((noinline, unused)) u128 spu_interp_fi_slow(u128 a, u128 b) {
+    u128 r;
+    for (int i = 0; i < 4; i++)
+        r._f32[i] = spu_interp_fi_lane(a._u32[i], b._u32[i]);
+    return r;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_fi(u128 a, u128 b) {
+#if SPU_INTERP_VEC_V130
+    const __m128i VA = spu__vi(a), VB = spu__vi(b);
+    const __m128i eb = _mm_and_si128(VB, _mm_set1_epi32(0x7F800000));
+    const __m128i bad = _mm_or_si128(
+        _mm_sub_epi32(eb, _mm_set1_epi32(14 << 23)),
+        _mm_sub_epi32(_mm_set1_epi32(244 << 23), eb));
+    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0, 0))
+        return spu_interp_fi_slow(a, b);
+    const __m128 base = _mm_castsi128_ps(_mm_and_si128(VB, _mm_set1_epi32((int)0xFFFFFC00u)));
+    const __m128 p2 = _mm_castsi128_ps(_mm_and_si128(
+        _mm_sub_epi32(VB, _mm_set1_epi32(13 << 23)),
+        _mm_set1_epi32((int)0xFF800000u)));
+    const __m128 step = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(VB, _mm_set1_epi32(0x3FF))), p2);
+    const __m128 y = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(VA, _mm_set1_epi32(0x7FFFF))), _mm_set1_ps(1.0f / 524288.0f));
+    __m128 prod = _mm_mul_ps(step, y);
+#if defined(__GNUC__)
+    __asm__("" : "+x"(prod));
+#endif
+    return spu__fst(_mm_sub_ps(base, prod));
+#elif SPU__NEON
+    const uint32x4_t VA = spu__nld_u32(a), VB = spu__nld_u32(b);
+    const uint32x4_t eb = vandq_u32(VB, vdupq_n_u32(0x7F800000u));
+    const uint32x4_t bad = vorrq_u32(
+        vsubq_u32(eb, vdupq_n_u32(14u << 23)),
+        vsubq_u32(vdupq_n_u32(244u << 23), eb));
+    const int32x2_t mn = vpmin_s32(vget_low_s32(vreinterpretq_s32_u32(bad)),
+                                   vget_high_s32(vreinterpretq_s32_u32(bad)));
+    if (__builtin_expect(vget_lane_s32(vpmin_s32(mn, mn), 0) < 0, 0))
+        return spu_interp_fi_slow(a, b);
+    const float32x4_t base = vreinterpretq_f32_u32(vandq_u32(VB, vdupq_n_u32(0xFFFFFC00u)));
+    const float32x4_t p2 = vreinterpretq_f32_u32(vandq_u32(
+        vsubq_u32(VB, vdupq_n_u32(13u << 23)), vdupq_n_u32(0xFF800000u)));
+    const float32x4_t step = vmulq_f32(
+        vcvtq_f32_s32(vreinterpretq_s32_u32(vandq_u32(VB, vdupq_n_u32(0x3FFu)))), p2);
+    const float32x4_t y = vmulq_f32(
+        vcvtq_f32_s32(vreinterpretq_s32_u32(vandq_u32(VA, vdupq_n_u32(0x7FFFFu)))),
+        vdupq_n_f32(1.0f / 524288.0f));
+    float32x4_t prod = vmulq_f32(step, y);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+w"(prod));
+#endif
+    return spu__nst_f32(vsubq_f32(base, prod));
+#else
+    const __m128i VA = spu__ld128(a), VB = spu__ld128(b);
+    const __m128i eb = _mm_and_si128(VB, _mm_set1_epi32(0x7F800000));
+    const __m128i bad = _mm_or_si128(
+        _mm_sub_epi32(eb, _mm_set1_epi32(14 << 23)),
+        _mm_sub_epi32(_mm_set1_epi32(244 << 23), eb));
+    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0, 0))
+        return spu_interp_fi_slow(a, b);
+    const __m128 base = _mm_castsi128_ps(_mm_and_si128(VB, _mm_set1_epi32((int)0xFFFFFC00u)));
+    const __m128 p2 = _mm_castsi128_ps(_mm_and_si128(
+        _mm_sub_epi32(VB, _mm_set1_epi32(13 << 23)),
+        _mm_set1_epi32((int)0xFF800000u)));
+    const __m128 step = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(VB, _mm_set1_epi32(0x3FF))), p2);
+    const __m128 y = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(VA, _mm_set1_epi32(0x7FFFF))), _mm_set1_ps(1.0f / 524288.0f));
+    __m128 prod = _mm_mul_ps(step, y);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+x"(prod));
+#endif
+    return spu__st128(_mm_castps_si128(_mm_sub_ps(base, prod)));
+#endif
+}
+
+#if SPU_INTERP_VEC_V130 || SPU__SIMD || SPU__NEON
+static __attribute__((noinline, unused)) u128 spu_interp_cflts_slow(u128 a, int i8) {
+    u128 r; double f=spu__p2(173-i8); a=spu_xfv(a);
+    for(int i=0;i<4;i++){ double v=(double)a._f32[i]*f; if(v>2147483647.0)v=2147483647.0; if(v<-2147483648.0)v=-2147483648.0; r._s32[i]=(int32_t)v; }
+    return r;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_cflts(u128 a, int i8) {
+#if SPU_INTERP_VEC_V130
+    const __m128 VA = spu__xfq(spu__fld(a));
+#if defined(SPU_XFLOAT_RUNTIME)
+    if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(VA, VA)) != 0, 0))
+        return spu_interp_cflts_slow(a, i8);
+#endif
+    if (__builtin_expect(i8 >= 48 && i8 <= 255, 1)) {
+        const __m128 v = (i8 == 173) ? VA : _mm_mul_ps(VA, spu__v_p2f(173 - i8));
+        const __m128 ov = _mm_cmpge_ps(v, _mm_set1_ps(2147483648.0f));
+        const __m128i r = _mm_cvttps_epi32(v);
+        return spu__vo(_mm_blendv_epi8(r, _mm_set1_epi32(0x7FFFFFFF), _mm_castps_si128(ov)));
+    }
+#if defined(__AVX2__)
+    __m256d d = _mm256_mul_pd(_mm256_cvtps_pd(VA), _mm256_set1_pd(spu__p2(173 - i8)));
+    d = _mm256_max_pd(_mm256_min_pd(d, _mm256_set1_pd(2147483647.0)),
+                      _mm256_set1_pd(-2147483648.0));
+    return spu__vo(_mm256_cvttpd_epi32(d));
+#else
+    return spu_interp_cflts_slow(a, i8);
+#endif
+#elif SPU__NEON
+    float32x4_t VA = spu__nld_f32(a);
+    if (spu__xfloat_on()) VA = spu__xfvq(VA);
+    if (__builtin_expect(vminvq_u32(vceqq_f32(VA, VA)) == 0xFFFFFFFFu, 1)) {
+        const float64x2_t sc = vdupq_n_f64(spu__p2(173 - i8));
+        const float64x2_t mx = vdupq_n_f64(2147483647.0);
+        const float64x2_t mn = vdupq_n_f64(-2147483648.0);
+        const float64x2_t d0 = vmaxq_f64(vminq_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(VA)), sc), mx), mn);
+        const float64x2_t d1 = vmaxq_f64(vminq_f64(vmulq_f64(vcvt_f64_f32(vget_high_f32(VA)), sc), mx), mn);
+        return spu__nst_s32(vcombine_s32(vmovn_s64(vcvtq_s64_f64(d0)),
+                                         vmovn_s64(vcvtq_s64_f64(d1))));
+    }
+    return spu_interp_cflts_slow(a, i8);
+#else
+    __m128 VA = spu__fld(a);
+    if (spu__xfloat_on()) VA = spu__xfvq(VA);
+    if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(VA, VA)) == 0, 1)) {
+        const double sc = spu__p2(173 - i8);
+#if defined(__AVX2__)
+        __m256d d = _mm256_mul_pd(_mm256_cvtps_pd(VA), _mm256_set1_pd(sc));
+        d = _mm256_max_pd(_mm256_min_pd(d, _mm256_set1_pd(2147483647.0)),
+                          _mm256_set1_pd(-2147483648.0));
+        return spu__st128(_mm256_cvttpd_epi32(d));
+#else
+        const __m128d mx = _mm_set1_pd(2147483647.0), mn = _mm_set1_pd(-2147483648.0);
+        __m128d d0 = _mm_mul_pd(_mm_cvtps_pd(VA), _mm_set1_pd(sc));
+        __m128d d1 = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(VA, VA)), _mm_set1_pd(sc));
+        d0 = _mm_max_pd(_mm_min_pd(d0, mx), mn);
+        d1 = _mm_max_pd(_mm_min_pd(d1, mx), mn);
+        return spu__st128(_mm_unpacklo_epi64(_mm_cvttpd_epi32(d0), _mm_cvttpd_epi32(d1)));
+#endif
+    }
+    return spu_interp_cflts_slow(a, i8);
+#endif
+}
+
+static __attribute__((noinline, unused)) u128 spu_interp_cfltu_slow(u128 a, int i8) {
+    u128 r; double f=spu__p2(173-i8); a=spu_xfv(a);
+    for(int i=0;i<4;i++){ double v=(double)a._f32[i]*f; if(v<0)v=0; if(v>4294967295.0)v=4294967295.0; r._u32[i]=(uint32_t)v; }
+    return r;
+}
+static inline __attribute__((always_inline, unused)) u128 spu_interp_cfltu(u128 a, int i8) {
+#if SPU_INTERP_VEC_V130
+    const __m128 VA = spu__xfq(spu__fld(a));
+#if defined(SPU_XFLOAT_RUNTIME)
+    if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(VA, VA)) != 0, 0))
+        return spu_interp_cfltu_slow(a, i8);
+#endif
+    if (__builtin_expect(i8 >= 48 && i8 <= 255, 1)) {
+        const __m128 v = (i8 == 173) ? VA : _mm_mul_ps(VA, spu__v_p2f(173 - i8));
+        const __m128 p231 = _mm_set1_ps(2147483648.0f);
+        const __m128 hi = _mm_cmpge_ps(v, p231);
+        const __m128 ov = _mm_cmpge_ps(v, _mm_set1_ps(4294967296.0f));
+        const __m128 v_adj = _mm_max_ps(_mm_sub_ps(v, _mm_and_ps(hi, p231)), _mm_setzero_ps());
+        __m128i r = _mm_xor_si128(_mm_cvttps_epi32(v_adj),
+                                  _mm_and_si128(_mm_castps_si128(hi), _mm_set1_epi32((int)0x80000000u)));
+        return spu__vo(_mm_or_si128(r, _mm_castps_si128(ov)));
+    }
+#if defined(__AVX2__)
+    __m256d d = _mm256_mul_pd(_mm256_cvtps_pd(VA), _mm256_set1_pd(spu__p2(173 - i8)));
+    const __m256d p231 = _mm256_set1_pd(2147483648.0);
+    d = _mm256_max_pd(_mm256_min_pd(d, _mm256_set1_pd(4294967295.0)), _mm256_setzero_pd());
+    const __m256d hi = _mm256_cmp_pd(d, p231, _CMP_GE_OQ);
+    const __m256d d_adj = _mm256_sub_pd(d, _mm256_and_pd(hi, p231));
+    const __m128i hm = _mm_and_si128(_mm256_cvtpd_epi32(_mm256_and_pd(hi, _mm256_set1_pd(1.0))), _mm_set1_epi32(1));
+    return spu__vo(_mm_xor_si128(_mm256_cvttpd_epi32(d_adj), _mm_slli_epi32(hm, 31)));
+#else
+    return spu_interp_cfltu_slow(a, i8);
+#endif
+#elif SPU__NEON
+    float32x4_t VA = spu__nld_f32(a);
+    if (spu__xfloat_on()) VA = spu__xfvq(VA);
+    if (__builtin_expect(vminvq_u32(vceqq_f32(VA, VA)) == 0xFFFFFFFFu, 1)) {
+        const float64x2_t sc = vdupq_n_f64(spu__p2(173 - i8));
+        const float64x2_t mx = vdupq_n_f64(4294967295.0);
+        const float64x2_t z = vdupq_n_f64(0.0);
+        const float64x2_t d0 = vmaxq_f64(vminq_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(VA)), sc), mx), z);
+        const float64x2_t d1 = vmaxq_f64(vminq_f64(vmulq_f64(vcvt_f64_f32(vget_high_f32(VA)), sc), mx), z);
+        return spu__nst_u32(vcombine_u32(vmovn_u64(vcvtq_u64_f64(d0)),
+                                         vmovn_u64(vcvtq_u64_f64(d1))));
+    }
+    return spu_interp_cfltu_slow(a, i8);
+#else
+    __m128 VA = spu__fld(a);
+    if (spu__xfloat_on()) VA = spu__xfvq(VA);
+    if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(VA, VA)) == 0, 1)) {
+        const double sc = spu__p2(173 - i8);
+#if defined(__AVX2__)
+        __m256d d = _mm256_mul_pd(_mm256_cvtps_pd(VA), _mm256_set1_pd(sc));
+        d = _mm256_max_pd(_mm256_min_pd(d, _mm256_set1_pd(4294967295.0)), _mm256_setzero_pd());
+        const __m256d p231 = _mm256_set1_pd(2147483648.0);
+        const __m256d hi = _mm256_cmp_pd(d, p231, _CMP_GE_OQ);
+        const __m256d adj = _mm256_sub_pd(d, _mm256_and_pd(hi, p231));
+        const __m128i hm = _mm_and_si128(_mm256_cvtpd_epi32(_mm256_and_pd(hi, _mm256_set1_pd(1.0))),
+                                         _mm_set1_epi32(1));
+        return spu__st128(_mm_xor_si128(_mm256_cvttpd_epi32(adj), _mm_slli_epi32(hm, 31)));
+#else
+        const __m128d mx = _mm_set1_pd(4294967295.0), z = _mm_setzero_pd();
+        const __m128d p231 = _mm_set1_pd(2147483648.0);
+        __m128d d0 = _mm_mul_pd(_mm_cvtps_pd(VA), _mm_set1_pd(sc));
+        __m128d d1 = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(VA, VA)), _mm_set1_pd(sc));
+        d0 = _mm_max_pd(_mm_min_pd(d0, mx), z);
+        d1 = _mm_max_pd(_mm_min_pd(d1, mx), z);
+        const __m128d h0 = _mm_cmpge_pd(d0, p231), h1 = _mm_cmpge_pd(d1, p231);
+        __m128i r0 = _mm_cvttpd_epi32(_mm_sub_pd(d0, _mm_and_pd(h0, p231)));
+        __m128i r1 = _mm_cvttpd_epi32(_mm_sub_pd(d1, _mm_and_pd(h1, p231)));
+        const __m128i sgn = _mm_set1_epi32((int)0x80000000u);
+        const __m128i m0 = _mm_and_si128(
+            _mm_shuffle_epi32(_mm_castpd_si128(h0), _MM_SHUFFLE(0, 0, 2, 0)), sgn);
+        const __m128i m1 = _mm_and_si128(
+            _mm_shuffle_epi32(_mm_castpd_si128(h1), _MM_SHUFFLE(0, 0, 2, 0)), sgn);
+        r0 = _mm_xor_si128(r0, m0);
+        r1 = _mm_xor_si128(r1, m1);
+        return spu__st128(_mm_unpacklo_epi64(r0, r1));
+#endif
+    }
+    return spu_interp_cfltu_slow(a, i8);
+#endif
+}
+#else
+/* Default SSE2 keeps the compact inline scalar fallback (the out-of-line call
+ * would add loop-state spills on that build for only ~17B/op saved). */
+#define spu_interp_cflts(a, i8) spu_cflts((a), (i8))
+#define spu_interp_cfltu(a, i8) spu_cfltu((a), (i8))
+#endif
+#else
+#define spu_interp_fi(a, b)    spu_fi((a), (b))
+#define spu_interp_cflts(a, i8) spu_cflts((a), (i8))
+#define spu_interp_cfltu(a, i8) spu_cfltu((a), (i8))
+#endif
+/* Pass-7: the estimate kernels (vector table lookups on SSSE3+/NEON, scalar
+ * LUT loops on default SSE2) are large and comparatively rare; keep them
+ * out-of-line so they do not inflate the fast loop/register pressure. */
+static __attribute__((noinline, unused)) u128 spu_interp_frest(u128 a) { return spu_frest(a); }
+static __attribute__((noinline, unused)) u128 spu_interp_frsqest(u128 a) { return spu_frsqest(a); }
 
 static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
     spu_interp_probe_init();
@@ -1223,7 +1491,10 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
         [SPU_bg] = &&op_bg, [SPU_bgx] = &&op_bgx,
         [SPU_mpyi] = &&op_mpyi, [SPU_mpyui] = &&op_mpyui, [SPU_mpy] = &&op_mpy, [SPU_mpyu] = &&op_mpyu,
         [SPU_mpya] = &&op_mpya, [SPU_mpys] = &&op_mpys, [SPU_mpyh] = &&op_mpyh, [SPU_mpyhh] = &&op_mpyhh,
-        [SPU_mpyhhu] = &&op_mpyhhu, [SPU_mpyhha] = &&op_mpyhha, [SPU_mpyhhau] = &&op_mpyhhau,
+        [SPU_mpyhhu] = &&op_mpyhhu,
+        /* mpyhha/mpyhhau, bit-level quadword shifts, rotate-mask-byte,
+         * register gen-controls, fesd/frds and gbb/gbh are rare enough to share
+         * the out-of-line cold step: keeps the hot dispatch loop compact. */
         [SPU_and] = &&op_and, [SPU_or] = &&op_or, [SPU_xor] = &&op_xor, [SPU_andc] = &&op_andc,
         [SPU_nand] = &&op_nand, [SPU_nor] = &&op_nor, [SPU_orc] = &&op_orc, [SPU_eqv] = &&op_eqv,
         [SPU_andi] = &&op_andi, [SPU_ori] = &&op_ori, [SPU_xori] = &&op_xori,
@@ -1240,17 +1511,13 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
         [SPU_rothm] = &&op_rothm, [SPU_rothmi] = &&op_rothmi, [SPU_rotmah] = &&op_rotmah, [SPU_rotmahi] = &&op_rotmahi,
         [SPU_shlqby] = &&op_shlqby, [SPU_shlqbyi] = &&op_shlqbyi,
         [SPU_rotqby] = &&op_rotqby, [SPU_rotqbyi] = &&op_rotqbyi, [SPU_rotqmbyi] = &&op_rotqmbyi,
-        [SPU_rotqmby] = &&op_rotqmby, [SPU_rotqmbii] = &&op_rotqmbii,
-        [SPU_rotqmbi] = &&op_rotqmbi, [SPU_rotqmbybi] = &&op_rotqmbybi,
-        [SPU_shlqbi] = &&op_shlqbi, [SPU_shlqbii] = &&op_shlqbii, [SPU_rotqbi] = &&op_rotqbi,
-        [SPU_rotqbii] = &&op_rotqbii, [SPU_shlqbybi] = &&op_shlqbybi, [SPU_rotqbybi] = &&op_rotqbybi,
+        [SPU_shlqbybi] = &&op_shlqbybi, [SPU_rotqbybi] = &&op_rotqbybi,
         [SPU_selb] = &&op_selb, [SPU_shufb] = &&op_shufb,
         [SPU_fsm] = &&op_fsm, [SPU_fsmb] = &&op_fsmb, [SPU_fsmh] = &&op_fsmh,
-        [SPU_gb] = &&op_gb, [SPU_gbb] = &&op_gbb, [SPU_gbh] = &&op_gbh,
+        [SPU_gb] = &&op_gb,
         [SPU_clz] = &&op_clz, [SPU_cntb] = &&op_cntb,
         [SPU_absdb] = &&op_absdb, [SPU_avgb] = &&op_avgb, [SPU_sumb] = &&op_sumb,
         [SPU_cbd] = &&op_cbd, [SPU_chd] = &&op_chd, [SPU_cwd] = &&op_cwd, [SPU_cdd] = &&op_cdd,
-        [SPU_cbx] = &&op_cbx, [SPU_chx] = &&op_chx, [SPU_cwx] = &&op_cwx, [SPU_cdx] = &&op_cdx,
         [SPU_xsbh] = &&op_xsbh, [SPU_xshw] = &&op_xshw, [SPU_xswd] = &&op_xswd,
         [SPU_fa] = &&op_fa, [SPU_fs] = &&op_fs, [SPU_fm] = &&op_fm,
         [SPU_fma] = &&op_fma, [SPU_fms] = &&op_fms, [SPU_fnms] = &&op_fnms,
@@ -1258,7 +1525,6 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
         [SPU_cflts] = &&op_cflts, [SPU_cfltu] = &&op_cfltu, [SPU_csflt] = &&op_csflt, [SPU_cuflt] = &&op_cuflt,
         [SPU_frest] = &&op_frest, [SPU_frsqest] = &&op_frsqest,
         [SPU_fi] = &&op_fi,
-        [SPU_fesd] = &&op_fesd, [SPU_frds] = &&op_frds,
         [SPU_nop] = &&op_nop, [SPU_lnop] = &&op_nop, [SPU_hbr] = &&op_nop, [SPU_hbra] = &&op_nop, [SPU_hbrr] = &&op_nop,
         [SPU_sync] = &&op_nop, [SPU_dsync] = &&op_nop, [SPU_mtspr] = &&op_nop, [SPU_mfspr] = &&op_nop,
         [SPU_fscrrd] = &&op_nop, [SPU_fscrwr] = &&op_nop,
@@ -1412,8 +1678,8 @@ op_fcgt:    CG_T = spu_fcgt(CG_A, CG_B); CG_NEXT();
 op_fceq:    CG_T = spu_fceq(CG_A, CG_B); CG_NEXT();
 op_fcmgt:   CG_T = spu_fcmgt(CG_A, CG_B); CG_NEXT();
 op_fcmeq:   CG_T = spu_fcmeq(CG_A, CG_B); CG_NEXT();
-op_cflts:   CG_T = spu_cflts(CG_A, CG_I); CG_NEXT();
-op_cfltu:   CG_T = spu_cfltu(CG_A, CG_I); CG_NEXT();
+op_cflts:   CG_T = spu_interp_cflts(CG_A, CG_I); CG_NEXT();
+op_cfltu:   CG_T = spu_interp_cfltu(CG_A, CG_I); CG_NEXT();
 op_csflt:   CG_T = spu_csflt(CG_A, CG_I); CG_NEXT();
 op_cuflt:   CG_T = spu_cuflt(CG_A, CG_I); CG_NEXT();
 op_nop:     CG_NEXT();
@@ -1472,18 +1738,12 @@ op_rothm:   CG_T = spu_interp_rothm(CG_A, CG_B); CG_NEXT_SHARED();
 op_rothmi:  CG_T = spu_rothmi(CG_A, CG_I); CG_NEXT_SHARED();
 op_rotmah:  CG_T = spu_interp_rothma(CG_A, CG_B); CG_NEXT_SHARED();
 op_rotmahi: CG_T = spu_rotmahi(CG_A, CG_I); CG_NEXT_SHARED();
-op_shlqbi:  CG_T = spu_shlqbi(CG_A, CG_B); CG_NEXT_SHARED();
-op_shlqbii: CG_T = spu_shlqbii(CG_A, (int)CG_I); CG_NEXT_SHARED();
-op_rotqbi:  CG_T = spu_rotqbi(CG_A, CG_B); CG_NEXT_SHARED();
-op_rotqbii: CG_T = spu_rotqbii(CG_A, (int)CG_I); CG_NEXT_SHARED();
 op_shlqbybi:CG_T = spu_interp_shlqbybi(CG_A, CG_B); CG_NEXT_SHARED();
 op_rotqbybi:CG_T = spu_interp_rotqbybi(CG_A, CG_B); CG_NEXT_SHARED();
 op_fsm:     CG_T = spu_fsm(CG_A); CG_NEXT_SHARED();
 op_fsmb:    CG_T = spu_fsmb(CG_A); CG_NEXT_SHARED();
 op_fsmh:    CG_T = spu_fsmh(CG_A); CG_NEXT_SHARED();
 op_gb:      CG_T = spu_gb(CG_A); CG_NEXT_SHARED();
-op_gbb:     CG_T = spu_gbb(CG_A); CG_NEXT_SHARED();
-op_gbh:     CG_T = spu_gbh(CG_A); CG_NEXT_SHARED();
 op_clz:     CG_T = spu_clz(CG_A); CG_NEXT_SHARED();
 op_cntb:    CG_T = spu_cntb(CG_A); CG_NEXT_SHARED();
 op_absdb:   CG_T = spu_absdb(CG_A, CG_B); CG_NEXT_SHARED();
@@ -1492,26 +1752,13 @@ op_sumb:    CG_T = spu_sumb(CG_A, CG_B); CG_NEXT_SHARED();
 op_xsbh:    CG_T = spu_xsbh(CG_A); CG_NEXT_SHARED();
 op_xshw:    CG_T = spu_xshw(CG_A); CG_NEXT_SHARED();
 op_xswd:    CG_T = spu_xswd(CG_A); CG_NEXT_SHARED();
-op_fi:      CG_T = spu_fi(CG_A, CG_B); CG_NEXT_SHARED();
+op_fi:      CG_T = spu_interp_fi(CG_A, CG_B); CG_NEXT_SHARED();
 op_bihz:    CG_JUMP_SHARED(((CG_T._u32[0] & 0xFFFFu) == 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4));
 op_bihnz:   CG_JUMP_SHARED(((CG_T._u32[0] & 0xFFFFu) != 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4));
-/* Remaining quadword rotate/mask, generate-control, multiply-high-accumulate
- * and estimate ops. Kept after the hottest handlers and on the shared fetch
- * site (Clang) so they do not shift the hot dispatch body out of L1i. */
-op_rotqmby: CG_T = spu_interp_rotqmby(CG_A, CG_B); CG_NEXT_SHARED();
-op_rotqmbii:CG_T = spu_rotqmbii(CG_A, (int)CG_I); CG_NEXT_SHARED();
-op_rotqmbi: CG_T = spu_rotqmbi(CG_A, CG_B); CG_NEXT_SHARED();
-op_rotqmbybi:CG_T = spu_interp_rotqmbybi(CG_A, CG_B); CG_NEXT_SHARED();
-op_cbx:     CG_T = spu_cbx(CG_A, CG_B); CG_NEXT_SHARED();
-op_chx:     CG_T = spu_chx(CG_A, CG_B); CG_NEXT_SHARED();
-op_cwx:     CG_T = spu_cwx(CG_A, CG_B); CG_NEXT_SHARED();
-op_cdx:     CG_T = spu_cdx(CG_A, CG_B); CG_NEXT_SHARED();
-op_mpyhha:  CG_T = spu_mpyhha(CG_A, CG_B, CG_T); CG_NEXT_SHARED();
-op_mpyhhau: CG_T = spu_mpyhhau(CG_A, CG_B, CG_T); CG_NEXT_SHARED();
-op_frest:   CG_T = spu_frest(CG_A); CG_NEXT_SHARED();
-op_frsqest: CG_T = spu_frsqest(CG_A); CG_NEXT_SHARED();
-op_fesd:    CG_T = spu_fesd(CG_A); CG_NEXT_SHARED();
-op_frds:    CG_T = spu_frds(CG_A); CG_NEXT_SHARED();
+/* Remaining estimate ops. Kept after the hottest handlers and on the shared
+ * fetch site (Clang) so they do not shift the hot dispatch body out of L1i. */
+op_frest:   CG_T = spu_interp_frest(CG_A); CG_NEXT_SHARED();
+op_frsqest: CG_T = spu_interp_frsqest(CG_A); CG_NEXT_SHARED();
 /* Channel ops keep ctx->pc current across the out-of-line helper (probes/logs
  * read it) and reproduce the dry-run abort the cold path took. */
 #define CG_DRY_STOP() do { \

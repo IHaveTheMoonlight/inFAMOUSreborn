@@ -143,7 +143,55 @@ pub fn native_codec_nv12_bt709_to_rgba8(
         let uv_base = (y >> 1u64) * uvp
         let dst_base = y * dp
         let x: u64 = 0u64
-        while x + 1u64 < w {
+        // 4-pixel fast path: two chroma samples -> one 16-byte RGBA store.
+        while x + 4u64 <= w {
+            let u0 = uv_plane[uv_base + x].to_i32()
+            let v0 = uv_plane[uv_base + x + 1u64].to_i32()
+            let u1 = uv_plane[uv_base + x + 2u64].to_i32()
+            let v1 = uv_plane[uv_base + x + 3u64].to_i32()
+            let d0 = u0 - 128i32
+            let e0 = v0 - 128i32
+            let d1 = u1 - 128i32
+            let e1 = v1 - 128i32
+            let r0_off = 459i32 * e0 + 128i32
+            let g0_off = -55i32 * d0 - 136i32 * e0 + 128i32
+            let b0_off = 541i32 * d0 + 128i32
+            let r1_off = 459i32 * e1 + 128i32
+            let g1_off = -55i32 * d1 - 136i32 * e1 + 128i32
+            let b1_off = 541i32 * d1 + 128i32
+
+            let c0 = y_plane[y_base + x].to_i32() - 16i32
+            let c0_298 = 298i32 * c0
+            let c1 = y_plane[y_base + x + 1u64].to_i32() - 16i32
+            let c1_298 = 298i32 * c1
+            let c2 = y_plane[y_base + x + 2u64].to_i32() - 16i32
+            let c2_298 = 298i32 * c2
+            let c3 = y_plane[y_base + x + 3u64].to_i32() - 16i32
+            let c3_298 = 298i32 * c3
+
+            let pix = std.simd.u8x16.from_array([
+                codec_clamp_u8((c0_298 + r0_off) >> 8i32),
+                codec_clamp_u8((c0_298 + g0_off) >> 8i32),
+                codec_clamp_u8((c0_298 + b0_off) >> 8i32),
+                255u8,
+                codec_clamp_u8((c1_298 + r0_off) >> 8i32),
+                codec_clamp_u8((c1_298 + g0_off) >> 8i32),
+                codec_clamp_u8((c1_298 + b0_off) >> 8i32),
+                255u8,
+                codec_clamp_u8((c2_298 + r1_off) >> 8i32),
+                codec_clamp_u8((c2_298 + g1_off) >> 8i32),
+                codec_clamp_u8((c2_298 + b1_off) >> 8i32),
+                255u8,
+                codec_clamp_u8((c3_298 + r1_off) >> 8i32),
+                codec_clamp_u8((c3_298 + g1_off) >> 8i32),
+                codec_clamp_u8((c3_298 + b1_off) >> 8i32),
+                255u8,
+            ])
+            std.simd.u8x16.store_slice(pix, mut dst_rgba, dst_base + x * 4u64)
+            x += 4u64
+        }
+        // 2-pixel pair step for widths not divisible by four.
+        while x + 2u64 <= w {
             let u = uv_plane[uv_base + x].to_i32()
             let v = uv_plane[uv_base + x + 1u64].to_i32()
             let d = u - 128i32

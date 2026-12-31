@@ -1032,14 +1032,29 @@ pub fn cell_vdec_get_pic_item(st: VdecState, mut vm: ps3_vm.GuestVm, handle: u32
 @inline(always)
 @overflow(wrap)
 priv fn vdec_fill_pattern(mut dst: [u8], byte_len: u64, pat16: [u8; 16]) {
-    let pv = std.simd.u8x16.from_array(pat16)
+    let pv32 = std.simd.u8x32.from_array([
+        pat16[0], pat16[1], pat16[2], pat16[3], pat16[4], pat16[5], pat16[6], pat16[7],
+        pat16[8], pat16[9], pat16[10], pat16[11], pat16[12], pat16[13], pat16[14], pat16[15],
+        pat16[0], pat16[1], pat16[2], pat16[3], pat16[4], pat16[5], pat16[6], pat16[7],
+        pat16[8], pat16[9], pat16[10], pat16[11], pat16[12], pat16[13], pat16[14], pat16[15],
+    ])
+    let pv16 = std.simd.u8x16.from_array(pat16)
     let i: u64 = 0u64
-    while i + 16u64 <= byte_len {
-        std.simd.u8x16.store_slice(pv, mut dst, i)
+    while i + 64u64 <= byte_len {
+        std.simd.u8x32.store_slice(pv32, mut dst, i)
+        std.simd.u8x32.store_slice(pv32, mut dst, i + 32u64)
+        i = i + 64u64
+    }
+    while i + 32u64 <= byte_len {
+        std.simd.u8x32.store_slice(pv32, mut dst, i)
+        i = i + 32u64
+    }
+    if i + 16u64 <= byte_len {
+        std.simd.u8x16.store_slice(pv16, mut dst, i)
         i = i + 16u64
     }
     if i < byte_len {
-        let pa = std.simd.u8x16.to_array(pv)
+        let pa = std.simd.u8x16.to_array(pv16)
         let k: u64 = 0u64
         while i < byte_len {
             dst[i] = pa[k]

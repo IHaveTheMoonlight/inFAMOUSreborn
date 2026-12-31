@@ -3,8 +3,8 @@ namespace ps3_hle_codec
 // ============================================================================
 // Portable MP3/ADPCM/PCM/CRC DSP Kernels for cellAdec / cellDmux
 //
-// 100% hardware-agnostic: only portable `std.simd.f32x4`, `std.bytes` and
-// `std.u32` helpers, with no x86 / AVX2 / NEON intrinsics. Every kernel
+// 100% hardware-agnostic: only portable `std.simd.f32x8` / `f32x4`,
+// `std.bytes` and `std.u32` helpers, with no x86 / AVX2 / NEON intrinsics. Every kernel
 // validates all slice bounds before touching memory, returns -1i32 on OOB
 // without modifying outputs, and performs zero heap allocations
 // (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
@@ -256,9 +256,9 @@ pub fn native_codec_ima_adpcm_decode_mono(
 }
 
 /// Converts `sample_count` big-endian signed 16-bit PCM samples into
-/// normalized f32 (`sample * (1.0 / 32768.0)`). Processes four samples per
-/// portable `std.simd.f32x4` vector with a scalar tail. Returns
-/// `sample_count` on success, or -1i32 on OOB slices.
+/// normalized f32 (`sample * (1.0 / 32768.0)`). Processes eight samples per
+/// portable `std.simd.f32x8` vector with an f32x4 step and a scalar tail.
+/// Returns `sample_count` on success, or -1i32 on OOB slices.
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_codec_pcm16_be_to_f32_batch(
@@ -272,18 +272,33 @@ pub fn native_codec_pcm16_be_to_f32_batch(
         return -1i32
     }
 
-    let scale = std.simd.f32x4.splat(1.0f32 / 32768.0f32)
-    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let scale8 = std.simd.f32x8.splat(1.0f32 / 32768.0f32)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let i: u64 = 0u64
-    while i < end4 {
+    while i < end8 {
+        let off = i * 2u64
+        let s0 = std.bytes.load_u16_be(src_be, off).to_i16().to_f32()
+        let s1 = std.bytes.load_u16_be(src_be, off + 2u64).to_i16().to_f32()
+        let s2 = std.bytes.load_u16_be(src_be, off + 4u64).to_i16().to_f32()
+        let s3 = std.bytes.load_u16_be(src_be, off + 6u64).to_i16().to_f32()
+        let s4 = std.bytes.load_u16_be(src_be, off + 8u64).to_i16().to_f32()
+        let s5 = std.bytes.load_u16_be(src_be, off + 10u64).to_i16().to_f32()
+        let s6 = std.bytes.load_u16_be(src_be, off + 12u64).to_i16().to_f32()
+        let s7 = std.bytes.load_u16_be(src_be, off + 14u64).to_i16().to_f32()
+        let v = std.simd.f32x8.from_array([s0, s1, s2, s3, s4, s5, s6, s7])
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, scale8), mut dst_f32, i)
+        i = i + 8u64
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    if i < end4 {
+        let scale4 = std.simd.f32x4.splat(1.0f32 / 32768.0f32)
         let off = i * 2u64
         let s0 = std.bytes.load_u16_be(src_be, off).to_i16().to_f32()
         let s1 = std.bytes.load_u16_be(src_be, off + 2u64).to_i16().to_f32()
         let s2 = std.bytes.load_u16_be(src_be, off + 4u64).to_i16().to_f32()
         let s3 = std.bytes.load_u16_be(src_be, off + 6u64).to_i16().to_f32()
         let v = std.simd.f32x4.from_array([s0, s1, s2, s3])
-        let scaled = std.simd.f32x4.mul(v, scale)
-        std.simd.f32x4.store_slice(scaled, mut dst_f32, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(v, scale4), mut dst_f32, i)
         i = i + 4u64
     }
     while i < n {

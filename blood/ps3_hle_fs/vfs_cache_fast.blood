@@ -163,37 +163,54 @@ pub fn native_fs_lru4_insert(
     }
     let set_idx = tag.to_u32() & (num_sets - 1u32)
     let base = set_idx.to_u64() * 4u64
+    let slot1 = base + 1u64
+    let slot2 = base + 2u64
+    let slot3 = base + 3u64
 
-    let empty_slot: u64 = 0u64
-    let has_empty = false
-    let way: u64 = 0u64
-    while way < 4u64 {
-        let slot = base + way
-        let cur_tag = tags[slot]
-        if cur_tag == tag {
-            stamps[slot] = tick
-            return slot.to_i32()
-        }
-        if cur_tag == 0u64 && !has_empty {
-            has_empty = true
-            empty_slot = slot
-        }
-        way += 1u64
+    let t0 = tags[base]
+    let t1 = tags[slot1]
+    let t2 = tags[slot2]
+    let t3 = tags[slot3]
+    if t0 == tag {
+        stamps[base] = tick
+        return base.to_i32()
+    }
+    if t1 == tag {
+        stamps[slot1] = tick
+        return slot1.to_i32()
+    }
+    if t2 == tag {
+        stamps[slot2] = tick
+        return slot2.to_i32()
+    }
+    if t3 == tag {
+        stamps[slot3] = tick
+        return slot3.to_i32()
     }
 
-    let victim: u64 = if has_empty { empty_slot } else { base }
-    if !has_empty {
-        let max_age = tick.wrapping_sub(stamps[base])
-        let w: u64 = 1u64
-        while w < 4u64 {
-            let slot = base + w
-            let age = tick.wrapping_sub(stamps[slot])
-            if age > max_age {
-                max_age = age
-                victim = slot
-            }
-            w += 1u64
+    let victim: u64 = if t0 == 0u64 {
+        base
+    } else if t1 == 0u64 {
+        slot1
+    } else if t2 == 0u64 {
+        slot2
+    } else if t3 == 0u64 {
+        slot3
+    } else {
+        let a0 = tick.wrapping_sub(stamps[base])
+        let a1 = tick.wrapping_sub(stamps[slot1])
+        let a2 = tick.wrapping_sub(stamps[slot2])
+        let a3 = tick.wrapping_sub(stamps[slot3])
+        let best = if a0 >= a1 && a0 >= a2 && a0 >= a3 {
+            base
+        } else if a1 >= a2 && a1 >= a3 {
+            slot1
+        } else if a2 >= a3 {
+            slot2
+        } else {
+            slot3
         }
+        best
     }
     tags[victim] = tag
     stamps[victim] = tick
@@ -236,6 +253,17 @@ pub fn native_fs_coalesce_read_spans(
 
     // Sortedness is validated before any span arithmetic or output write.
     let si: u64 = 1u64
+    while si + 4u64 <= n {
+        let p = in_offsets[si - 1u64]
+        let v0 = in_offsets[si]
+        let v1 = in_offsets[si + 1u64]
+        let v2 = in_offsets[si + 2u64]
+        let v3 = in_offsets[si + 3u64]
+        if v0 < p || v1 < v0 || v2 < v1 || v3 < v2 {
+            return -2i32
+        }
+        si += 4u64
+    }
     while si < n {
         if in_offsets[si] < in_offsets[si - 1u64] {
             return -2i32

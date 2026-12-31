@@ -207,8 +207,21 @@ pub fn native_fs_psarc_find_md5_entry(
     let needle_lo = std.bytes.load_u64_be(needle_md5_16, 0u64)
     let needle_hi = std.bytes.load_u64_be(needle_md5_16, 8u64)
     let i: u64 = 0u64
+    let base: u64 = 0u64
+    while i + 2u64 <= count {
+        let lo0 = std.bytes.load_u64_be(toc_buf, base)
+        if lo0 == needle_lo && std.bytes.load_u64_be(toc_buf, base + 8u64) == needle_hi {
+            return i.to_i32()
+        }
+        let base1 = base + es
+        let lo1 = std.bytes.load_u64_be(toc_buf, base1)
+        if lo1 == needle_lo && std.bytes.load_u64_be(toc_buf, base1 + 8u64) == needle_hi {
+            return (i + 1u64).to_i32()
+        }
+        base += es * 2u64
+        i += 2u64
+    }
     while i < count {
-        let base = i * es
         let lo = std.bytes.load_u64_be(toc_buf, base)
         if lo == needle_lo {
             let hi = std.bytes.load_u64_be(toc_buf, base + 8u64)
@@ -216,6 +229,7 @@ pub fn native_fs_psarc_find_md5_entry(
                 return i.to_i32()
             }
         }
+        base += es
         i += 1u64
     }
     -1i32

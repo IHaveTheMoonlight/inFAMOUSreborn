@@ -131,8 +131,12 @@ pub fn native_fs_normalize_ps3_path(
         }
         write_pos -= seg_len
         let k: u64 = 0u64
-        let vec_end = seg_len & 0xFFFFFFFFFFFFFFF0u64
-        while k < vec_end {
+        while k + 32u64 <= seg_len {
+            let chunk = std.simd.u8x32.load_slice(src, seg_start + k)
+            std.simd.u8x32.store_slice(chunk, mut dst, write_pos + k)
+            k += 32u64
+        }
+        if k + 16u64 <= seg_len {
             let chunk = std.simd.u8x16.load_slice(src, seg_start + k)
             std.simd.u8x16.store_slice(chunk, mut dst, write_pos + k)
             k += 16u64

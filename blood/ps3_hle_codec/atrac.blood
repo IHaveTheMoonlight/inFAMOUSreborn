@@ -288,9 +288,7 @@ priv fn atrac_iqmf_run(
         p_off = p_off + 2u64
     }
     let tail = n_in * 2u64
-    for d in 0u64..46u64 {
-        delay_buf[d] = temp[tail + d]
-    }
+    let _ = std.slice.copy_from(mut delay_buf[0u64..46u64], temp[tail..tail + 46u64])
 }
 
 pub fn atrac_iqmf(
@@ -308,6 +306,30 @@ pub fn atrac_iqmf(
         let _ = std.slice.copy_from(mut temp[0u64..46u64], delay_buf[0u64..46u64])
         let ti: u64 = 46u64
         let i: u64 = 0u64
+        while i + 8u64 <= n_in {
+            let lo = std.simd.f32x8.load_slice(inlo, i)
+            let hi = std.simd.f32x8.load_slice(inhi, i)
+            let sa = std.simd.f32x8.to_array(std.simd.f32x8.add(lo, hi))
+            let da = std.simd.f32x8.to_array(std.simd.f32x8.sub(lo, hi))
+            temp[ti] = sa[0]
+            temp[ti + 1u64] = da[0]
+            temp[ti + 2u64] = sa[1]
+            temp[ti + 3u64] = da[1]
+            temp[ti + 4u64] = sa[2]
+            temp[ti + 5u64] = da[2]
+            temp[ti + 6u64] = sa[3]
+            temp[ti + 7u64] = da[3]
+            temp[ti + 8u64] = sa[4]
+            temp[ti + 9u64] = da[4]
+            temp[ti + 10u64] = sa[5]
+            temp[ti + 11u64] = da[5]
+            temp[ti + 12u64] = sa[6]
+            temp[ti + 13u64] = da[6]
+            temp[ti + 14u64] = sa[7]
+            temp[ti + 15u64] = da[7]
+            ti = ti + 16u64
+            i = i + 8u64
+        }
         while i + 4u64 <= n_in {
             let lo = std.simd.f32x4.load_slice(inlo, i)
             let hi = std.simd.f32x4.load_slice(inhi, i)

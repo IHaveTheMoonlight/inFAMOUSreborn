@@ -118,7 +118,22 @@ pub fn native_codec_lpc_restore_fir_i32(
         let acc1: i64 = 0i64
         let acc2: i64 = 0i64
         let acc3: i64 = 0i64
+        let acc4: i64 = 0i64
+        let acc5: i64 = 0i64
+        let acc6: i64 = 0i64
+        let acc7: i64 = 0i64
         let j: u64 = 0u64
+        while j + 8u64 <= ord {
+            acc0 = acc0 + coeffs[j].to_i64() * samples[i - 1u64 - j].to_i64()
+            acc1 = acc1 + coeffs[j + 1u64].to_i64() * samples[i - 2u64 - j].to_i64()
+            acc2 = acc2 + coeffs[j + 2u64].to_i64() * samples[i - 3u64 - j].to_i64()
+            acc3 = acc3 + coeffs[j + 3u64].to_i64() * samples[i - 4u64 - j].to_i64()
+            acc4 = acc4 + coeffs[j + 4u64].to_i64() * samples[i - 5u64 - j].to_i64()
+            acc5 = acc5 + coeffs[j + 5u64].to_i64() * samples[i - 6u64 - j].to_i64()
+            acc6 = acc6 + coeffs[j + 6u64].to_i64() * samples[i - 7u64 - j].to_i64()
+            acc7 = acc7 + coeffs[j + 7u64].to_i64() * samples[i - 8u64 - j].to_i64()
+            j = j + 8u64
+        }
         while j + 4u64 <= ord {
             acc0 = acc0 + coeffs[j].to_i64() * samples[i - 1u64 - j].to_i64()
             acc1 = acc1 + coeffs[j + 1u64].to_i64() * samples[i - 2u64 - j].to_i64()
@@ -126,7 +141,7 @@ pub fn native_codec_lpc_restore_fir_i32(
             acc3 = acc3 + coeffs[j + 3u64].to_i64() * samples[i - 4u64 - j].to_i64()
             j = j + 4u64
         }
-        let acc = (acc0 + acc1) + (acc2 + acc3)
+        let acc = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7))
         while j < ord {
             acc = acc + coeffs[j].to_i64() * samples[i - 1u64 - j].to_i64()
             j = j + 1u64
@@ -160,6 +175,28 @@ pub fn native_codec_stereo_midside_decode_i32(
     }
 
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let s0 = side[i].to_i64()
+        let m0 = (mid[i].to_i64() << 1i64) | (s0 & 1i64)
+        left[i] = ((m0 + s0) >> 1i64).to_i32()
+        right[i] = ((m0 - s0) >> 1i64).to_i32()
+        let d1 = i + 1u64
+        let s1 = side[d1].to_i64()
+        let m1 = (mid[d1].to_i64() << 1i64) | (s1 & 1i64)
+        left[d1] = ((m1 + s1) >> 1i64).to_i32()
+        right[d1] = ((m1 - s1) >> 1i64).to_i32()
+        let d2 = i + 2u64
+        let s2 = side[d2].to_i64()
+        let m2 = (mid[d2].to_i64() << 1i64) | (s2 & 1i64)
+        left[d2] = ((m2 + s2) >> 1i64).to_i32()
+        right[d2] = ((m2 - s2) >> 1i64).to_i32()
+        let d3 = i + 3u64
+        let s3 = side[d3].to_i64()
+        let m3 = (mid[d3].to_i64() << 1i64) | (s3 & 1i64)
+        left[d3] = ((m3 + s3) >> 1i64).to_i32()
+        right[d3] = ((m3 - s3) >> 1i64).to_i32()
+        i = i + 4u64
+    }
     while i < n {
         let s = side[i].to_i64()
         let m = (mid[i].to_i64() << 1i64) | (s & 1i64)

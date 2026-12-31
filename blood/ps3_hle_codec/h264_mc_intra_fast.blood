@@ -188,17 +188,14 @@ pub fn native_codec_h264_intra4x4_predict(
         if !top_avail {
             return -2i32
         }
-        let t0 = top4[0]
-        let t1 = top4[1]
-        let t2 = top4[2]
-        let t3 = top4[3]
+        let t0 = top4[0].to_u32()
+        let t1 = top4[1].to_u32()
+        let t2 = top4[2].to_u32()
+        let t3 = top4[3].to_u32()
+        let row_u32 = t0 | (t1 << 8u32) | (t2 << 16u32) | (t3 << 24u32)
         let y: u64 = 0u64
         while y < 4u64 {
-            let base = y * ds
-            dst[base] = t0
-            dst[base + 1u64] = t1
-            dst[base + 2u64] = t2
-            dst[base + 3u64] = t3
+            std.bytes.store_u32_le_slice(mut dst, y * ds, row_u32)
             y += 1u64
         }
         return 1i32
@@ -210,12 +207,8 @@ pub fn native_codec_h264_intra4x4_predict(
         }
         let y: u64 = 0u64
         while y < 4u64 {
-            let v = left4[y]
-            let base = y * ds
-            dst[base] = v
-            dst[base + 1u64] = v
-            dst[base + 2u64] = v
-            dst[base + 3u64] = v
+            let v = left4[y].to_u32()
+            std.bytes.store_u32_le_slice(mut dst, y * ds, v * 0x01010101u32)
             y += 1u64
         }
         return 1i32
@@ -239,13 +232,10 @@ pub fn native_codec_h264_intra4x4_predict(
         128u8
     }
 
+    let dc_u32 = dc.to_u32() * 0x01010101u32
     let y: u64 = 0u64
     while y < 4u64 {
-        let base = y * ds
-        dst[base] = dc
-        dst[base + 1u64] = dc
-        dst[base + 2u64] = dc
-        dst[base + 3u64] = dc
+        std.bytes.store_u32_le_slice(mut dst, y * ds, dc_u32)
         y += 1u64
     }
 

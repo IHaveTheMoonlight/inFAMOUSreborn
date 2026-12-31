@@ -1320,21 +1320,66 @@ pub fn jpg_encode(pixels: [u8], width: u32, height: u32, channels: u32, quality:
             for py in 0u32..8u32 {
                 let sy = my * 8u32 + py
                 if sy >= height { sy = height - 1u32 }
-                for px in 0u32..8u32 {
-                    let sx = mx * 8u32 + px
-                    if sx >= width { sx = width - 1u32 }
-                    let pi = (sy.to_u64() * width.to_u64() + sx.to_u64()) * channels.to_u64()
-                    let bi = (py * 8u32 + px).to_u64()
-                    if channels == 1u32 {
-                        yb[bi] = pixels[pi].to_f32() - 128.0f32
-                    } else {
-                        let r = pixels[pi].to_f32()
-                        let g = pixels[pi + 1u64].to_f32()
-                        let b = pixels[pi + 2u64].to_f32()
-                        yb[bi] = (0.299f32 * r + 0.587f32 * g + 0.114f32 * b) - 128.0f32
-                        cbb[bi] = (-0.168736f32 * r - 0.331264f32 * g + 0.5f32 * b)
-                        crb[bi] = (0.5f32 * r - 0.418688f32 * g - 0.081312f32 * b)
+                let bi = (py * 8u32).to_u64()
+                let row_base = sy.to_u64() * width.to_u64() * channels.to_u64()
+                if channels == 1u32 {
+                    let arr: [f32; 8] = [0.0f32; 8]
+                    for px in 0u32..8u32 {
+                        let sx = mx * 8u32 + px
+                        let sx_c = if sx >= width { width - 1u32 } else { sx }
+                        arr[px.to_u64()] = pixels[row_base + sx_c.to_u64()].to_f32()
                     }
+                    let v = std.simd.f32x8.sub(
+                        std.simd.f32x8.load_slice(arr, 0u64),
+                        std.simd.f32x8.splat(128.0f32),
+                    )
+                    std.simd.f32x8.store_slice(v, mut yb, bi)
+                } else {
+                    let ra: [f32; 8] = [0.0f32; 8]
+                    let ga: [f32; 8] = [0.0f32; 8]
+                    let ba: [f32; 8] = [0.0f32; 8]
+                    for px in 0u32..8u32 {
+                        let sx = mx * 8u32 + px
+                        let sx_c = if sx >= width { width - 1u32 } else { sx }
+                        let pi = row_base + sx_c.to_u64() * 3u64
+                        ra[px.to_u64()] = pixels[pi].to_f32()
+                        ga[px.to_u64()] = pixels[pi + 1u64].to_f32()
+                        ba[px.to_u64()] = pixels[pi + 2u64].to_f32()
+                    }
+                    let rv = std.simd.f32x8.load_slice(ra, 0u64)
+                    let gv = std.simd.f32x8.load_slice(ga, 0u64)
+                    let bv = std.simd.f32x8.load_slice(ba, 0u64)
+                    let v0299 = std.simd.f32x8.splat(0.299f32)
+                    let v0587 = std.simd.f32x8.splat(0.587f32)
+                    let v0114 = std.simd.f32x8.splat(0.114f32)
+                    let yv = std.simd.f32x8.sub(
+                        std.simd.f32x8.add(
+                            std.simd.f32x8.add(
+                                std.simd.f32x8.mul(rv, v0299),
+                                std.simd.f32x8.mul(gv, v0587),
+                            ),
+                            std.simd.f32x8.mul(bv, v0114),
+                        ),
+                        std.simd.f32x8.splat(128.0f32),
+                    )
+                    let v05 = std.simd.f32x8.splat(0.5f32)
+                    let cbv = std.simd.f32x8.add(
+                        std.simd.f32x8.sub(
+                            std.simd.f32x8.mul(rv, std.simd.f32x8.splat(-0.168736f32)),
+                            std.simd.f32x8.mul(gv, std.simd.f32x8.splat(0.331264f32)),
+                        ),
+                        std.simd.f32x8.mul(bv, v05),
+                    )
+                    let crv = std.simd.f32x8.sub(
+                        std.simd.f32x8.sub(
+                            std.simd.f32x8.mul(rv, v05),
+                            std.simd.f32x8.mul(gv, std.simd.f32x8.splat(0.418688f32)),
+                        ),
+                        std.simd.f32x8.mul(bv, std.simd.f32x8.splat(0.081312f32)),
+                    )
+                    std.simd.f32x8.store_slice(yv, mut yb, bi)
+                    std.simd.f32x8.store_slice(cbv, mut cbb, bi)
+                    std.simd.f32x8.store_slice(crv, mut crb, bi)
                 }
             }
             dc_y = encode_mcu_block(mut bw, yb, inv_qt_y, dc_y, dc_lc, dc_ll, ac_lc, ac_ll)

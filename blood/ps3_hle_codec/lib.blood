@@ -25,19 +25,38 @@ pub fn package_ready() -> bool {
 
 // Portable 4-byte pixel channel swizzles shared by PNG/JPEG/GIF decode output.
 // `codec_swap_rgba_to_argb` turns [r,g,b,a] into [a,r,g,b] in place;
-// `codec_swap_argb_to_rgba` is its inverse. Processes 4 pixels per u8x16.
+// `codec_swap_argb_to_rgba` is its inverse. Processes 8 pixels per u8x32 with
+// a 4-pixel u8x16 step and a scalar tail.
 @inline(always)
 @overflow(wrap)
 priv fn codec_swap_rgba_to_argb(mut px: [u8]) {
     let n = px.len() & 0xFFFFFFFFFFFFFFFCu64
-    let sw = std.simd.u8x16.from_array([
+    let sw32 = std.simd.u8x32.from_array([
+        3u8, 0u8, 1u8, 2u8, 7u8, 4u8, 5u8, 6u8,
+        11u8, 8u8, 9u8, 10u8, 15u8, 12u8, 13u8, 14u8,
+        3u8, 0u8, 1u8, 2u8, 7u8, 4u8, 5u8, 6u8,
+        11u8, 8u8, 9u8, 10u8, 15u8, 12u8, 13u8, 14u8,
+    ])
+    let sw16 = std.simd.u8x16.from_array([
         3u8, 0u8, 1u8, 2u8, 7u8, 4u8, 5u8, 6u8,
         11u8, 8u8, 9u8, 10u8, 15u8, 12u8, 13u8, 14u8,
     ])
     let i: u64 = 0u64
-    while i + 16u64 <= n {
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(px, i)
+        let v1 = std.simd.u8x32.load_slice(px, i + 32u64)
+        std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(v0, sw32), mut px, i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(v1, sw32), mut px, i + 32u64)
+        i = i + 64u64
+    }
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(px, i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(v, sw32), mut px, i)
+        i = i + 32u64
+    }
+    if i + 16u64 <= n {
         let v = std.simd.u8x16.load_slice(px, i)
-        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v, sw), mut px, i)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v, sw16), mut px, i)
         i = i + 16u64
     }
     while i < n {
@@ -57,14 +76,32 @@ priv fn codec_swap_rgba_to_argb(mut px: [u8]) {
 @overflow(wrap)
 priv fn codec_swap_argb_to_rgba(mut px: [u8]) {
     let n = px.len() & 0xFFFFFFFFFFFFFFFCu64
-    let sw = std.simd.u8x16.from_array([
+    let sw32 = std.simd.u8x32.from_array([
+        1u8, 2u8, 3u8, 0u8, 5u8, 6u8, 7u8, 4u8,
+        9u8, 10u8, 11u8, 8u8, 13u8, 14u8, 15u8, 12u8,
+        1u8, 2u8, 3u8, 0u8, 5u8, 6u8, 7u8, 4u8,
+        9u8, 10u8, 11u8, 8u8, 13u8, 14u8, 15u8, 12u8,
+    ])
+    let sw16 = std.simd.u8x16.from_array([
         1u8, 2u8, 3u8, 0u8, 5u8, 6u8, 7u8, 4u8,
         9u8, 10u8, 11u8, 8u8, 13u8, 14u8, 15u8, 12u8,
     ])
     let i: u64 = 0u64
-    while i + 16u64 <= n {
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(px, i)
+        let v1 = std.simd.u8x32.load_slice(px, i + 32u64)
+        std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(v0, sw32), mut px, i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(v1, sw32), mut px, i + 32u64)
+        i = i + 64u64
+    }
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(px, i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(v, sw32), mut px, i)
+        i = i + 32u64
+    }
+    if i + 16u64 <= n {
         let v = std.simd.u8x16.load_slice(px, i)
-        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v, sw), mut px, i)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v, sw16), mut px, i)
         i = i + 16u64
     }
     while i < n {

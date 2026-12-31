@@ -23,6 +23,7 @@
 #  include <windows.h>
 #  include <intrin.h>
 #  define DIALOG_NOINLINE __declspec(noinline)
+#  define DIALOG_COLD     __declspec(noinline)
 #  define DIALOG_LIKELY(x)   (x)
 #  define DIALOG_UNLIKELY(x) (x)
 #  define DIALOG_ALIGN64 __declspec(align(64))
@@ -39,6 +40,7 @@ static __forceinline int32_t dialog_load_rlx32(const volatile int32_t* p) { retu
 static __forceinline void dialog_store_rlx32(volatile int32_t* p, int32_t v) { *p = v; }
 #else
 #  define DIALOG_NOINLINE __attribute__((noinline))
+#  define DIALOG_COLD     __attribute__((noinline, cold))
 #  define DIALOG_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define DIALOG_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define DIALOG_ALIGN64 __attribute__((aligned(64)))
@@ -60,6 +62,14 @@ static inline void dialog_store_rlx32(volatile int32_t* p, int32_t v) {
 #else
 #  define DIALOG_UNUSED
 #endif
+
+/* Keep monotonic-clock stack/timekeeping out of the hot tick/open frames.
+ * The helper is only invoked when a deadline or overlay age is actually
+ * needed, not on every dialog-open poll. */
+static DIALOG_NOINLINE ULONGLONG dialog_now_ms(void)
+{
+    return GetTickCount64();
+}
 
 /* Pointer parameters here are GUEST addresses, and the dialog callback is a
  * guest OPD -- the HLE ABI adapter passes both straight through as guest
@@ -149,7 +159,7 @@ static ULONGLONG s_overlay_open_ms = 0;
 
 
 static int32_t s_nobutton_grace_ms = -1;
-static DIALOG_NOINLINE unsigned nobutton_grace_ms_init(void)
+static DIALOG_COLD unsigned nobutton_grace_ms_init(void)
 {
     const char* e = getenv("MSGDIALOG_AUTODISMISS_MS");
     int ms = e ? atoi(e) : 2000;
@@ -225,7 +235,7 @@ static int msg_offers_save_before_load(const char* msg)
  * "box" mode (a blocking Win32 MessageBox) is deliberately gone: an OS prompt
  * can end up hidden behind the fullscreen game and stalls the PPU thread. */
 static int32_t s_native_dialog_mode = -1;
-static DIALOG_NOINLINE int native_dialog_mode_init(void)
+static DIALOG_COLD int native_dialog_mode_init(void)
 {
     const char* e = getenv("MSGDIALOG_NATIVE");
     int mode = (!e || !e[0] || e[0] == '0') ? 0 : 1;
@@ -250,7 +260,7 @@ static inline int native_dialogs_enabled(void)
 }
 
 static int32_t s_nobutton_waits = -1;
-static DIALOG_NOINLINE int nobutton_waits_init(void)
+static DIALOG_COLD int nobutton_waits_init(void)
 {
     int v = getenv("MSGDIALOG_NOBUTTON_WAITS") ? 1 : 0;
     dialog_store_rlx32(&s_nobutton_waits, v);
@@ -265,7 +275,7 @@ static inline int nobutton_waits_enabled(void)
 }
 
 static int32_t s_dialog_answer_forced = -1;
-static DIALOG_NOINLINE int dialog_answer_forced_init(void)
+static DIALOG_COLD int dialog_answer_forced_init(void)
 {
     const char* e = getenv("MSGDIALOG_ANSWER");
     int forced;
@@ -419,7 +429,7 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
             uiov_dialog_open(s_overlay_msg, button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO ? 2 : 1,
                              (type & CELL_MSGDIALOG_TYPE_DEFAULT_CURSOR_NO) ? 1 : 0);
             s_overlay = 1;
-            s_overlay_open_ms = GetTickCount64();
+            s_overlay_open_ms = dialog_now_ms();
             printf("[cellMsgDialog] shown in-game; waiting for the player\n");
             return CELL_OK;                  /* s_dialog_open stays 1; the tick delivers the answer */
         }
@@ -436,7 +446,7 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
         printf("[cellMsgDialog] %s dialog opened (waits for Close/Abort)\n",
                has_progress ? "Progress bar" : "No-button");
         const unsigned grace = has_progress ? 0u : nobutton_grace_ms();
-        s_nobutton_deadline = grace ? GetTickCount64() + grace : 0;
+        s_nobutton_deadline = grace ? dialog_now_ms() + grace : 0;
     }
 
     return CELL_OK;
@@ -583,40 +593,22 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
 /* Called from cellSysutilCheckCallback each time the title polls sysutil.
  * Dismisses a no-button dialog the title has left open past its grace period;
  * see s_nobutton_deadline for why this cannot be decided at open time. */
-static DIALOG_NOINLINE void cellMsgDialog_tick_slow(void)
+static DIALOG_NOINLINE void cellMsgDialog_tick_overlay(void)
 {
-    if (!dialog_is_open()) return;
-    if (s_overlay) {
-        /* Poll controller/keyboard here too: a title that stops presenting
-         * frames while its modal dialog is up still pumps sysutil, so this is
-         * what lets the player dismiss the dialog instead of freezing on the
-         * dimmed backdrop. */
-        uiov_dialog_poll();
-        int r = uiov_dialog_result();
-        if (!r && !uiov_dialog_was_drawn() &&
-            GetTickCount64() - s_overlay_open_ms > 2000) {
-            /* The overlay never rendered (no font/renderer): auto-answer rather
-             * than popping a blocking Windows MessageBox or stalling forever. */
-            printf("[cellMsgDialog] overlay never drawn -> auto-answering\n");
-            uiov_dialog_close();
-            s_overlay = 0; dialog_set_open(0);
-            s32 result = auto_answer_dialog(s_type, s_overlay_msg);
-            if (s_callback) {
-                CellMsgDialogCallback cb = s_callback;
-                s_callback = NULL;
-                queue_dialog_callback(cb, result, s_userdata);
-            }
-            return;
-        }
-        if (!r) return;
+    /* Poll controller/keyboard here too: a title that stops presenting
+     * frames while its modal dialog is up still pumps sysutil, so this is
+     * what lets the player dismiss the dialog instead of freezing on the
+     * dimmed backdrop. */
+    uiov_dialog_poll();
+    int r = uiov_dialog_result();
+    if (!r && !uiov_dialog_was_drawn() &&
+        dialog_now_ms() - s_overlay_open_ms > 2000) {
+        /* The overlay never rendered (no font/renderer): auto-answer rather
+         * than popping a blocking Windows MessageBox or stalling forever. */
+        printf("[cellMsgDialog] overlay never drawn -> auto-answering\n");
         uiov_dialog_close();
         s_overlay = 0; dialog_set_open(0);
-        const u32 bt = s_type & 0x00000030;
-        s32 result = (bt == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO)
-                   ? (r == 2 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES)
-                   : CELL_MSGDIALOG_BUTTON_OK;
-        printf("[cellMsgDialog] in-game answer: %s\n",
-               result == CELL_MSGDIALOG_BUTTON_YES ? "YES" : result == CELL_MSGDIALOG_BUTTON_NO ? "NO" : "OK");
+        s32 result = auto_answer_dialog(s_type, s_overlay_msg);
         if (s_callback) {
             CellMsgDialogCallback cb = s_callback;
             s_callback = NULL;
@@ -624,8 +616,25 @@ static DIALOG_NOINLINE void cellMsgDialog_tick_slow(void)
         }
         return;
     }
-    if (!s_nobutton_deadline) return;
-    if (GetTickCount64() < s_nobutton_deadline) return;
+    if (!r) return;
+    uiov_dialog_close();
+    s_overlay = 0; dialog_set_open(0);
+    const u32 bt = s_type & 0x00000030;
+    s32 result = (bt == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO)
+               ? (r == 2 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES)
+               : CELL_MSGDIALOG_BUTTON_OK;
+    printf("[cellMsgDialog] in-game answer: %s\n",
+           result == CELL_MSGDIALOG_BUTTON_YES ? "YES" : result == CELL_MSGDIALOG_BUTTON_NO ? "NO" : "OK");
+    if (s_callback) {
+        CellMsgDialogCallback cb = s_callback;
+        s_callback = NULL;
+        queue_dialog_callback(cb, result, s_userdata);
+    }
+}
+
+static DIALOG_NOINLINE void cellMsgDialog_tick_nobutton(void)
+{
+    if (dialog_now_ms() < s_nobutton_deadline) return;
     s_nobutton_deadline = 0;
     dialog_set_open(0);
     printf("[cellMsgDialog] no-button dialog auto-dismissed after %u ms\n",
@@ -643,5 +652,13 @@ void cellMsgDialog_tick(void)
      * observed yet, the next poll picks it up; the slow path rechecks with
      * acquire before touching dialog state. */
     if (DIALOG_LIKELY(dialog_load_rlx32(&s_dialog_open) == 0)) return;
-    cellMsgDialog_tick_slow();
+    if (!dialog_is_open()) return;
+    /* An open progress dialog with no overlay/deadline needs no work: stay
+     * out of the slower helpers until there is something to advance. */
+    if (s_overlay) {
+        cellMsgDialog_tick_overlay();
+        return;
+    }
+    if (s_nobutton_deadline)
+        cellMsgDialog_tick_nobutton();
 }

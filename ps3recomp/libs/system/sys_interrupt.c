@@ -16,6 +16,7 @@
 #  include <windows.h>
 #  include <intrin.h>
 #  define INTR_NOINLINE __declspec(noinline)
+#  define INTR_COLD     __declspec(noinline)
 #  define INTR_LIKELY(x)   (x)
 #  define INTR_UNLIKELY(x) (x)
 #  define INTR_ALIGN64 __declspec(align(64))
@@ -32,6 +33,7 @@ static __forceinline int intr_cas32(volatile u32* p, u32 expected, u32 desired, 
 }
 #else
 #  define INTR_NOINLINE __attribute__((noinline))
+#  define INTR_COLD     __attribute__((noinline, cold))
 #  define INTR_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define INTR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define INTR_ALIGN64 __attribute__((aligned(64)))
@@ -93,7 +95,7 @@ static INTR_ALIGN64 u32 s_thread_inuse = 0;
 /* Cache the verbose logging switch (one-time env/console probe). */
 static INTR_ALIGN64 u32 s_intr_verbose = 0xFFFFFFFFu;
 
-static INTR_NOINLINE int intr_verbose_init(void)
+static INTR_COLD int intr_verbose_init(void)
 {
     int v = ps3_log_verbose() ? 1 : 0;
     intr_store_rlx32(&s_intr_verbose, (u32)v);
@@ -108,34 +110,50 @@ static inline int intr_log_verbose(void)
     return (int)v;
 }
 
-static INTR_NOINLINE void intr_log_tag_create(u32 classId)
+static INTR_COLD void intr_log_tag_create(u32 classId)
 {
     printf("[sys_interrupt] tag_create(class=%u)\n", classId);
 }
 
-static INTR_NOINLINE void intr_log_tag_destroy(sys_interrupt_tag_t tag)
+static INTR_COLD void intr_log_tag_destroy(sys_interrupt_tag_t tag)
 {
     printf("[sys_interrupt] tag_destroy(%u)\n", tag);
 }
 
-static INTR_NOINLINE void intr_log_thread_establish(sys_interrupt_tag_t tag)
+static INTR_COLD void intr_log_thread_establish(sys_interrupt_tag_t tag)
 {
     printf("[sys_interrupt] thread_establish(tag=%u)\n", tag);
 }
 
-static INTR_NOINLINE void intr_log_thread_disestablish(sys_interrupt_thread_handle_t handle)
+static INTR_COLD void intr_log_thread_disestablish(sys_interrupt_thread_handle_t handle)
 {
     printf("[sys_interrupt] thread_disestablish(%u)\n", handle);
 }
 
+/* Guest 32-bit store with a tail-called slow path.  Matches vm_write32's
+ * gate condition and delegates the rare slow path to the same helper, but
+ * returns the API status directly so callers need no stack frame or spill
+ * around the cold call. */
+static INTR_NOINLINE s32 intr_store_guest32_slow(uint32_t ea, u32 val)
+{
+    vm_write32_slow_(ea, val);
+    return CELL_OK;
+}
+
+static inline s32 intr_store_guest32(uint32_t ea, u32 val)
+{
+    if (INTR_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                      ppu_mem_coh_maybe_(ea)))
+        return intr_store_guest32_slow(ea, val);
+    const u32 raw = ps3_bswap32(val);
+    memcpy(vm_base + ea, &raw, 4);
+    return CELL_OK;
+}
+
 /* Tags */
 
-s32 sys_interrupt_tag_create(sys_interrupt_tag_t* tag, u32 intrtag, u32 classId)
+static inline s32 intr_tag_create_impl(sys_interrupt_tag_t* tag, u32 classId)
 {
-    (void)intrtag;
-    if (INTR_UNLIKELY(intr_log_verbose()))
-        intr_log_tag_create(classId);
-
     if (!tag) return (s32)CELL_INTERRUPT_ERROR_INVAL;
 
     u32 mask = intr_load_rlx32(&s_tag_inuse);
@@ -148,17 +166,14 @@ s32 sys_interrupt_tag_create(sys_interrupt_tag_t* tag, u32 intrtag, u32 classId)
         u32 prev;
         if (INTR_LIKELY(intr_cas32(&s_tag_inuse, mask, mask | bit, &prev))) {
             s_tags[i].classId = classId;
-            vm_write32((u32)(uintptr_t)tag, (u32)i);
-            return CELL_OK;
+            return intr_store_guest32((u32)(uintptr_t)tag, (u32)i);
         }
         mask = prev;
     }
 }
 
-s32 sys_interrupt_tag_destroy(sys_interrupt_tag_t tag)
+static inline s32 intr_tag_destroy_impl(sys_interrupt_tag_t tag)
 {
-    if (INTR_UNLIKELY(intr_log_verbose()))
-        intr_log_tag_destroy(tag);
     if (tag >= SYS_INTERRUPT_TAG_MAX)
         return (s32)CELL_INTERRUPT_ERROR_NOT_FOUND;
 
@@ -169,15 +184,41 @@ s32 sys_interrupt_tag_destroy(sys_interrupt_tag_t tag)
     return CELL_OK;
 }
 
+static INTR_COLD s32 intr_tag_create_slow(sys_interrupt_tag_t* tag, u32 classId)
+{
+    if (intr_log_verbose())
+        intr_log_tag_create(classId);
+    return intr_tag_create_impl(tag, classId);
+}
+
+static INTR_COLD s32 intr_tag_destroy_slow(sys_interrupt_tag_t tag)
+{
+    if (intr_log_verbose())
+        intr_log_tag_destroy(tag);
+    return intr_tag_destroy_impl(tag);
+}
+
+s32 sys_interrupt_tag_create(sys_interrupt_tag_t* tag, u32 intrtag, u32 classId)
+{
+    (void)intrtag;
+    if (INTR_UNLIKELY(intr_load_rlx32(&s_intr_verbose) != 0))
+        return intr_tag_create_slow(tag, classId);
+    return intr_tag_create_impl(tag, classId);
+}
+
+s32 sys_interrupt_tag_destroy(sys_interrupt_tag_t tag)
+{
+    if (INTR_UNLIKELY(intr_load_rlx32(&s_intr_verbose) != 0))
+        return intr_tag_destroy_slow(tag);
+    return intr_tag_destroy_impl(tag);
+}
+
 /* Interrupt threads */
 
-s32 sys_interrupt_thread_establish(sys_interrupt_thread_handle_t* handle,
-                                     sys_interrupt_tag_t tag,
-                                     u64 intrthread, u64 arg)
+static inline s32 intr_thread_establish_impl(sys_interrupt_thread_handle_t* handle,
+                                              sys_interrupt_tag_t tag,
+                                              u64 intrthread, u64 arg)
 {
-    if (INTR_UNLIKELY(intr_log_verbose()))
-        intr_log_thread_establish(tag);
-
     if (!handle) return (s32)CELL_INTERRUPT_ERROR_INVAL;
     /* The tag bit is the whole tag state; relaxed coherence is enough. */
     if (tag >= SYS_INTERRUPT_TAG_MAX ||
@@ -196,17 +237,14 @@ s32 sys_interrupt_thread_establish(sys_interrupt_thread_handle_t* handle,
             s_threads[i].tag = tag;
             s_threads[i].intrthread = intrthread;
             s_threads[i].arg = arg;
-            vm_write32((u32)(uintptr_t)handle, (u32)i);
-            return CELL_OK;
+            return intr_store_guest32((u32)(uintptr_t)handle, (u32)i);
         }
         mask = prev;
     }
 }
 
-s32 sys_interrupt_thread_disestablish(sys_interrupt_thread_handle_t handle)
+static inline s32 intr_thread_disestablish_impl(sys_interrupt_thread_handle_t handle)
 {
-    if (INTR_UNLIKELY(intr_log_verbose()))
-        intr_log_thread_disestablish(handle);
     if (handle >= SYS_INTERRUPT_THREAD_MAX)
         return (s32)CELL_INTERRUPT_ERROR_NOT_FOUND;
 
@@ -215,6 +253,38 @@ s32 sys_interrupt_thread_disestablish(sys_interrupt_thread_handle_t handle)
     if (!(old & bit))
         return (s32)CELL_INTERRUPT_ERROR_NOT_FOUND;
     return CELL_OK;
+}
+
+static INTR_COLD s32 intr_thread_establish_slow(sys_interrupt_thread_handle_t* handle,
+                                                sys_interrupt_tag_t tag,
+                                                u64 intrthread, u64 arg)
+{
+    if (intr_log_verbose())
+        intr_log_thread_establish(tag);
+    return intr_thread_establish_impl(handle, tag, intrthread, arg);
+}
+
+static INTR_COLD s32 intr_thread_disestablish_slow(sys_interrupt_thread_handle_t handle)
+{
+    if (intr_log_verbose())
+        intr_log_thread_disestablish(handle);
+    return intr_thread_disestablish_impl(handle);
+}
+
+s32 sys_interrupt_thread_establish(sys_interrupt_thread_handle_t* handle,
+                                     sys_interrupt_tag_t tag,
+                                     u64 intrthread, u64 arg)
+{
+    if (INTR_UNLIKELY(intr_load_rlx32(&s_intr_verbose) != 0))
+        return intr_thread_establish_slow(handle, tag, intrthread, arg);
+    return intr_thread_establish_impl(handle, tag, intrthread, arg);
+}
+
+s32 sys_interrupt_thread_disestablish(sys_interrupt_thread_handle_t handle)
+{
+    if (INTR_UNLIKELY(intr_load_rlx32(&s_intr_verbose) != 0))
+        return intr_thread_disestablish_slow(handle);
+    return intr_thread_disestablish_impl(handle);
 }
 
 s32 sys_interrupt_thread_eoi(void)

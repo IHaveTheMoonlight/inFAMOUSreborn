@@ -19,6 +19,7 @@
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #  define GAME_NOINLINE __declspec(noinline)
+#  define GAME_COLD     __declspec(noinline)
 #  define GAME_ALIGN64 __declspec(align(64))
 #  define GAME_LIKELY(x)   (x)
 #  define GAME_UNLIKELY(x) (x)
@@ -37,6 +38,7 @@ static __forceinline void game_store_rel32(volatile int32_t* p, int32_t v) {
 #  define GAME_STORE_REL32(p,v) game_store_rel32((volatile int32_t*)(p), (int32_t)(v))
 #else
 #  define GAME_NOINLINE __attribute__((noinline))
+#  define GAME_COLD     __attribute__((noinline, cold))
 #  define GAME_ALIGN64 __attribute__((aligned(64)))
 #  define GAME_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define GAME_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -47,7 +49,7 @@ static __forceinline void game_store_rel32(volatile int32_t* p, int32_t v) {
 #endif
 
 static GAME_ALIGN64 int32_t s_game_verbose = -1;
-static GAME_NOINLINE int game_log_verbose_init(void)
+static GAME_COLD int game_log_verbose_init(void)
 {
     const char* e = getenv("PS3_VERBOSE");
     int v;
@@ -88,6 +90,30 @@ static inline size_t game_copy_str(char* dst, size_t cap, const char* src)
     memcpy(dst, src, n);
     dst[n] = '\0';
     return n;
+}
+
+/* Marshals the three big-endian fields of CellGameContentSize into guest
+ * memory with a single watch/coherence gate check on the common all-clear
+ * path.  The slow path still routes each field through vm_write32_slow_ so
+ * watch, SPU lock-line and reservation semantics match three vm_write32
+ * calls exactly. */
+static inline void game_write_size_ea(uint32_t ea, u32 free_kb)
+{
+    const u32 notcalc = (u32)CELL_GAME_SIZEKB_NOTCALC;
+    if (GAME_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                      ppu_mem_coh_maybe_(ea) ||
+                      ppu_mem_coh_maybe_(ea + 8u))) {
+        vm_write32_slow_(ea + 0u, free_kb);
+        vm_write32_slow_(ea + 4u, notcalc);
+        vm_write32_slow_(ea + 8u, 0u);
+        return;
+    }
+    const u32 w0 = ps3_bswap32(free_kb);
+    const u32 w1 = ps3_bswap32(notcalc);
+    const u32 w2 = 0u;
+    memcpy(vm_base + ea + 0u, &w0, 4);
+    memcpy(vm_base + ea + 4u, &w1, 4);
+    memcpy(vm_base + ea + 8u, &w2, 4);
 }
 
 #ifdef _WIN32
@@ -154,7 +180,7 @@ static GAME_ALIGN64 int32_t s_content_path_state = 0;
  * stripped, which is what ppu_fs does to the guest path. */
 extern const char* ppu_vfs_root;
 
-static GAME_NOINLINE void game_log_content_root(const char* root)
+static GAME_COLD void game_log_content_root(const char* root)
 {
     printf("[cellGame] content root (host /dev_hdd0/game): %s\n", root);
 }
@@ -208,11 +234,8 @@ static size_t s_check_dir_len = 0;
 
 static int dir_exists(const char* path);
 
-static void ensure_dirs(const char* path)
+static GAME_NOINLINE void ensure_dirs_create(const char* path)
 {
-    /* Fast path: avoid walking parent mkdir() syscalls when directory already exists. */
-    if (dir_exists(path)) return;
-
     char tmp[CELL_GAME_PATH_MAX];
     size_t len = strnlen(path, sizeof(tmp) - 1);
     memcpy(tmp, path, len);
@@ -227,6 +250,14 @@ static void ensure_dirs(const char* path)
         }
     }
     HOST_MKDIR(tmp);
+}
+
+static inline void ensure_dirs(const char* path)
+{
+    /* Fast path: avoid building a stack copy and walking parent mkdir()
+     * syscalls when the directory already exists. */
+    if (dir_exists(path)) return;
+    ensure_dirs_create(path);
 }
 
 static int dir_exists(const char* path)
@@ -431,12 +462,12 @@ static unsigned sfo_read_multi(const char* sfo_path, const SfoKeyOut* reqs, unsi
     return found_mask;
 }
 
-static GAME_NOINLINE void game_log_sfo_title(const char* path, const char* title_id)
+static GAME_COLD void game_log_sfo_title(const char* path, const char* title_id)
 {
     printf("[cellGame] title id from PARAM.SFO ('%s'): '%s'\n", path, title_id);
 }
 
-static GAME_NOINLINE void game_log_sfo_missing(const char* path, const char* title_id)
+static GAME_COLD void game_log_sfo_missing(const char* path, const char* title_id)
 {
     printf("[cellGame] PARAM.SFO not read ('%s'); keeping title id '%s'\n",
            path, title_id);
@@ -475,12 +506,12 @@ void cellGame_init_from_paramsfo(const char* sfo_path)
 /* Central title-id accessor so other modules (cellSysutil etc.) don't hardcode it. */
 const char* cellGame_get_title_id(void) { return s_title_id; }
 
-static GAME_NOINLINE void game_log_boot_check(void)
+static GAME_COLD void game_log_boot_check(void)
 {
     printf("[cellGame] BootCheck()\n");
 }
 
-static GAME_NOINLINE void game_log_boot_check_result(u32 type, const char* title_id)
+static GAME_COLD void game_log_boot_check_result(u32 type, const char* title_id)
 {
     printf("[cellGame] BootCheck: type=%u, titleId='%s'\n", type, title_id);
 }
@@ -520,11 +551,8 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
     if (type_ea) vm_write32(type_ea, (uint32_t)s_game_type);
     if (attr_ea) vm_write32(attr_ea, 0);
 
-    if (size_ea) {
-        vm_write32(size_ea + 0, (u32)content_free_kb());
-        vm_write32(size_ea + 4, (uint32_t)CELL_GAME_SIZEKB_NOTCALC);
-        vm_write32(size_ea + 8, 0);                           /* sysSizeKB */
-    }
+    if (size_ea)
+        game_write_size_ea(size_ea, (u32)content_free_kb());
 
     if (dir_ea) {
         size_t len = tlen;
@@ -542,10 +570,36 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
     return CELL_OK;
 }
 
-static GAME_NOINLINE void game_log_content_permit(int is_disc)
+static GAME_COLD void game_log_content_permit(int is_disc)
 {
     printf("[cellGame] ContentPermit() -> %s\n",
            is_disc ? "/dev_bdvd/PS3_GAME" : "game-data dir");
+}
+
+/* Out-of-line host directory setup for ContentPermit's game-data branch;
+ * keeps the large path scratch buffer and syscall path off the disc permit
+ * path's frame. */
+static GAME_NOINLINE void content_permit_make_host_dirs(size_t clen)
+{
+    /* Ensure directories exist. IMPORTANT: also create them at the SAME host
+     * location the VFS (ppu_fs.cpp host_path) maps /dev_hdd0/game/<title>/ to,
+     * i.e. $ppu_vfs_root/game/<title>/. cellGame historically only created
+     * ./gamedata/dev_hdd0/game/... which cellFs never looks at, so a game that
+     * polls cellFsStat for its game-data USRDIR (LBP's boot bringup stage) stalls
+     * forever and exits. Create it where cellFs will actually find it. */
+    ensure_dirs(s_content_info_path);
+    ensure_dirs(s_usrdir_path);
+    {
+        const char* vroot = ppu_vfs_root ? ppu_vfs_root : ".";
+        char vpath[CELL_GAME_PATH_MAX];
+        size_t vlen = game_copy_path(vpath, sizeof vpath,
+                                     vroot, strlen(vroot),
+                                     "/game/", 6,
+                                     s_check_dir, clen);
+        game_copy_path(vpath + vlen, sizeof(vpath) - vlen,
+                       "/USRDIR", 7, NULL, 0, NULL, 0);
+        ensure_dirs(vpath);
+    }
 }
 
 s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
@@ -554,27 +608,8 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
         game_log_content_permit(s_check_is_disc);
 
     size_t clen = s_check_dir_len;
-    if (!s_check_is_disc) {
-        /* Ensure directories exist. IMPORTANT: also create them at the SAME host
-         * location the VFS (ppu_fs.cpp host_path) maps /dev_hdd0/game/<title>/ to,
-         * i.e. $ppu_vfs_root/game/<title>/. cellGame historically only created
-         * ./gamedata/dev_hdd0/game/... which cellFs never looks at, so a game that
-         * polls cellFsStat for its game-data USRDIR (LBP's boot bringup stage) stalls
-         * forever and exits. Create it where cellFs will actually find it. */
-        ensure_dirs(s_content_info_path);
-        ensure_dirs(s_usrdir_path);
-        {
-            const char* vroot = ppu_vfs_root ? ppu_vfs_root : ".";
-            char vpath[CELL_GAME_PATH_MAX];
-            size_t vlen = game_copy_path(vpath, sizeof vpath,
-                                         vroot, strlen(vroot),
-                                         "/game/", 6,
-                                         s_check_dir, clen);
-            game_copy_path(vpath + vlen, sizeof(vpath) - vlen,
-                           "/USRDIR", 7, NULL, 0, NULL, 0);
-            ensure_dirs(vpath);
-        }
-    }
+    if (!s_check_is_disc)
+        content_permit_make_host_dirs(clen);
 
     /* Both paths are GUEST addresses; write directly through vm_base.
      * The paths must match the content the current session checked: the disc
@@ -603,9 +638,29 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
     return CELL_OK;
 }
 
-static GAME_NOINLINE void game_log_data_check(u32 type, const char* dir)
+static GAME_COLD void game_log_data_check(u32 type, const char* dir)
 {
     printf("[cellGame] DataCheck(type=%u, dir='%s')\n", type, dir);
+}
+
+/* Non-disc DataCheck path: host directory probe/write.  Out-of-line so a
+ * disc DataCheck returns without allocating a path scratch buffer. */
+static GAME_NOINLINE s32 datacheck_nondisc(uint32_t size_ea, size_t dlen)
+{
+    const char* root = content_root();
+    char path[CELL_GAME_PATH_MAX];
+    game_copy_path(path, sizeof(path), root, s_content_path_len, "/", 1, s_check_dir, dlen);
+
+    if (dir_exists(path))
+        return CELL_OK;
+
+    /* Missing game-data dir is NOT an error: firmware (and RPCS3) return
+     * CELL_GAME_RET_NONE (2) so the title knows to cellGameCreateGameData.
+     * Returning ERROR_NOTFOUND here made LBP treat first boot as fatal and
+     * exit(0) politely. sizeKB must read 0 (not NOTCALC) for the no-data case. */
+    if (size_ea)
+        vm_write32(size_ea + 4, 0);   /* sizeKB = 0 (no data yet) */
+    return CELL_GAME_RET_NONE;
 }
 
 s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
@@ -626,11 +681,8 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
     const size_t dlen = s_check_dir_len;
 
     uint32_t size_ea = (uint32_t)(uintptr_t)size;
-    if (size_ea) {
-        vm_write32(size_ea + 0, (u32)content_free_kb());
-        vm_write32(size_ea + 4, (uint32_t)CELL_GAME_SIZEKB_NOTCALC);
-        vm_write32(size_ea + 8, 0);
-    }
+    if (size_ea)
+        game_write_size_ea(size_ea, (u32)content_free_kb());
 
     /* Disc-content check (type 1 = CELL_GAME_GAMETYPE_DISC): the disc is
      * inherently present (mounted via the VFS root); a NOTFOUND here makes
@@ -638,21 +690,7 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
     if (is_disc)
         return CELL_OK;
 
-    const char* root = content_root();
-    char path[CELL_GAME_PATH_MAX];
-    game_copy_path(path, sizeof(path), root, s_content_path_len, "/", 1, check_dir, dlen);
-
-    if (dir_exists(path)) {
-        return CELL_OK;
-    }
-
-    /* Missing game-data dir is NOT an error: firmware (and RPCS3) return
-     * CELL_GAME_RET_NONE (2) so the title knows to cellGameCreateGameData.
-     * Returning ERROR_NOTFOUND here made LBP treat first boot as fatal and
-     * exit(0) politely. sizeKB must read 0 (not NOTCALC) for the no-data case. */
-    if (size_ea)
-        vm_write32(size_ea + 4, 0);   /* sizeKB = 0 (no data yet) */
-    return CELL_GAME_RET_NONE;
+    return datacheck_nondisc(size_ea, dlen);
 }
 
 /* cellGameDataCheckCreate2 (NID 0xC9645C41) -- check/prepare game data, invoking the
@@ -679,14 +717,14 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
  *
  * Returns the callback's cbResult->result (0 when there is no guest caller to
  * run, which both callers treat as success). */
-static GAME_NOINLINE void game_log_gamedata_stat(const char* tag, u32 version,
+static GAME_COLD void game_log_gamedata_stat(const char* tag, u32 version,
                                                  const char* dir, uint32_t func_opd)
 {
     printf("[cellGame] %s(version=%u dir='%s' funcStat=0x%08X)\n",
            tag, version, dir, func_opd);
 }
 
-static GAME_NOINLINE void game_log_gamedata_result(const char* tag, s32 result)
+static GAME_COLD void game_log_gamedata_result(const char* tag, s32 result)
 {
     printf("[cellGame] %s: funcStat returned result=%d\n", tag, result);
 }
@@ -760,7 +798,7 @@ s32 cellGameDataCheckCreate2(u32 version, const char* dirName, u32 errDialog,
  * Registering only Create2 meant a title on the older API got the unresolved-NID
  * default, its funcStat callback never fired, and its game-data check never
  * completed. Virtua Fighter 5 calls this once during its load and stops there. */
-static GAME_NOINLINE void game_log_datacheck_create_legacy(void)
+static GAME_COLD void game_log_datacheck_create_legacy(void)
 {
     printf("[cellGame] DataCheckCreate -> Create2%c", 10);
 }
@@ -812,12 +850,12 @@ s32 cellHddGameCheck(u32 version, const char* dirName, u32 errDialog,
  * returns what the title wrote. ponytail: in memory only, not persisted to a
  * PARAM.SFO on disk. Add that when a title is found that writes the data, exits,
  * and expects to read it back on the next run. */
-static GAME_NOINLINE void game_log_set_param_unknown(s32 id)
+static GAME_COLD void game_log_set_param_unknown(s32 id)
 {
     printf("[cellGame] SetParamString: unknown param id %d (ignored)\n", id);
 }
 
-static GAME_NOINLINE void game_log_set_param(s32 id, const char* value)
+static GAME_COLD void game_log_set_param(s32 id, const char* value)
 {
     printf("[cellGame] SetParamString(id=%d) = \"%s\"\n", id, value);
 }
@@ -853,12 +891,12 @@ s32 cellGameSetParamString(s32 id, const char* buf)
     return CELL_OK;
 }
 
-static GAME_NOINLINE void game_log_get_param_int(s32 id)
+static GAME_COLD void game_log_get_param_int(s32 id)
 {
     printf("[cellGame] GetParamInt(id=%d)\n", id);
 }
 
-static GAME_NOINLINE void game_log_unknown_param_int(s32 id)
+static GAME_COLD void game_log_unknown_param_int(s32 id)
 {
     printf("[cellGame] WARNING: unknown param int id %d\n", id);
 }
@@ -890,12 +928,12 @@ s32 cellGameGetParamInt(s32 id, s32* value)
     return CELL_OK;
 }
 
-static GAME_NOINLINE void game_log_get_param_string(s32 id, u32 bufsize)
+static GAME_COLD void game_log_get_param_string(s32 id, u32 bufsize)
 {
     printf("[cellGame] GetParamString(id=%d, bufsize=%u)\n", id, bufsize);
 }
 
-static GAME_NOINLINE void game_log_unknown_param_string(s32 id)
+static GAME_COLD void game_log_unknown_param_string(s32 id)
 {
     printf("[cellGame] WARNING: unknown param string id %d\n", id);
 }
@@ -933,7 +971,7 @@ s32 cellGameGetParamString(s32 id, char* buf, u32 bufsize)
     return CELL_OK;
 }
 
-static GAME_NOINLINE void game_log_create_game_data(void)
+static GAME_COLD void game_log_create_game_data(void)
 {
     printf("[cellGame] CreateGameData()\n");
 }
@@ -969,10 +1007,10 @@ s32 cellGameCreateGameData(CellGameSetInitParams* init, char* tmp_contentInfoPat
                                  "/", 1, create_dir, dlen);
     ensure_dirs(path);
 
-    /* Also create USRDIR */
-    char usrdir[CELL_GAME_PATH_MAX];
-    game_copy_path(usrdir, sizeof(usrdir), path, plen, "/USRDIR", 7, NULL, 0);
-    ensure_dirs(usrdir);
+    /* Also create USRDIR; append in-place to avoid a second path scratch
+     * buffer with identical truncation behaviour. */
+    game_copy_path(path + plen, sizeof(path) - plen, "/USRDIR", 7, NULL, 0, NULL, 0);
+    ensure_dirs(path);
 
     /* Host paths are only for host filesystem access. Guest code feeds these
      * results back to cellFs, which resolves PS3 virtual paths through VFS. */
@@ -990,12 +1028,12 @@ s32 cellGameCreateGameData(CellGameSetInitParams* init, char* tmp_contentInfoPat
     return CELL_OK;
 }
 
-static GAME_NOINLINE void game_log_delete_game_data(const char* dir)
+static GAME_COLD void game_log_delete_game_data(const char* dir)
 {
     printf("[cellGame] DeleteGameData(dir='%s')\n", dir ? dir : "<null>");
 }
 
-static GAME_NOINLINE void game_log_delete_game_data_safety(void)
+static GAME_COLD void game_log_delete_game_data_safety(void)
 {
     printf("[cellGame] WARNING: DeleteGameData not performing recursive delete for safety\n");
 }
@@ -1019,7 +1057,7 @@ s32 cellGameDeleteGameData(const char* dirName)
 /* cellGameSetExitParam is implemented in cellGameExec.c with the correct
  * PS3 SDK signature (CellGameExecBootParam*). Not duplicated here. */
 
-static GAME_NOINLINE void game_log_get_size_kb(void)
+static GAME_COLD void game_log_get_size_kb(void)
 {
     printf("[cellGame] GetSizeKB()\n");
 }
@@ -1037,7 +1075,7 @@ s32 cellGameGetSizeKB(s32* sizeKB)
     return CELL_OK;
 }
 
-static GAME_NOINLINE void game_log_get_local_web_path(void)
+static GAME_COLD void game_log_get_local_web_path(void)
 {
     printf("[cellGame] GetLocalWebContentPath()\n");
 }
@@ -1073,7 +1111,7 @@ s32 cellGameGetLocalWebContentPath(char* path)
  *
  * Returning CELL_OK is correct: firmware returns success for "the dialog was
  * shown". It does not mean the underlying content problem went away. */
-static GAME_NOINLINE void game_log_content_error(s32 type, const char* what,
+static GAME_COLD void game_log_content_error(s32 type, const char* what,
                                                  const char* dir, s32 errNeedSizeKB)
 {
     printf("[cellGame] *** ContentErrorDialog: %s (type=%d) dir='%s' needSizeKB=%d\n",

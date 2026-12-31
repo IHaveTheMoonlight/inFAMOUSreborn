@@ -9,7 +9,7 @@
 #ifdef _MSC_VER
 #  include <windows.h>
 #  include <intrin.h>
-#  define SYSMOD_NOINLINE __declspec(noinline)
+#  define SYSMOD_COLD     __declspec(noinline)
 #  define SYSMOD_LIKELY(x)   (x)
 #  define SYSMOD_UNLIKELY(x) (x)
 #  define SYSMOD_ALIGN64 __declspec(align(64))
@@ -22,7 +22,7 @@ static __forceinline u32 sysmodule_fetch_and32(volatile u32* p, u32 v) {
     return (u32)InterlockedAnd((volatile LONG*)p, (LONG)v);
 }
 #else
-#  define SYSMOD_NOINLINE __attribute__((noinline))
+#  define SYSMOD_COLD     __attribute__((noinline, cold))
 #  define SYSMOD_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define SYSMOD_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define SYSMOD_ALIGN64 __attribute__((aligned(64)))
@@ -33,10 +33,12 @@ static inline void sysmodule_store_rlx32(volatile u32* p, u32 v) {
     __atomic_store_n(p, v, __ATOMIC_RELAXED);
 }
 static inline u32 sysmodule_fetch_or32(volatile u32* p, u32 v) {
-    return __atomic_fetch_or(p, v, __ATOMIC_RELEASE);
+    /* The bitmap itself is the whole state: relaxed RMW keeps every bit
+     * update atomic and ordered on the single object. */
+    return __atomic_fetch_or(p, v, __ATOMIC_RELAXED);
 }
 static inline u32 sysmodule_fetch_and32(volatile u32* p, u32 v) {
-    return __atomic_fetch_and(p, v, __ATOMIC_ACQ_REL);
+    return __atomic_fetch_and(p, v, __ATOMIC_RELAXED);
 }
 #endif
 
@@ -67,7 +69,7 @@ static inline u32 sysmodule_lookup(u16 id, u32* word_index)
     return 1u << (slot & 31u);
 }
 
-static const char* sysmodule_id_to_name(u16 id)
+static SYSMOD_COLD const char* sysmodule_id_to_name(u16 id)
 {
     switch (id) {
     case CELL_SYSMODULE_NET:           return "CELL_SYSMODULE_NET";
@@ -123,7 +125,7 @@ static const char* sysmodule_id_to_name(u16 id)
 /* Cache the verbose logging switch (one-time env/console probe). */
 static SYSMOD_ALIGN64 u32 s_sysmodule_verbose = 0xFFFFFFFFu;
 
-static SYSMOD_NOINLINE int sysmodule_verbose_init(void)
+static SYSMOD_COLD int sysmodule_verbose_init(void)
 {
     int v = ps3_log_verbose() ? 1 : 0;
     sysmodule_store_rlx32(&s_sysmodule_verbose, (u32)v);
@@ -138,19 +140,19 @@ static inline int sysmodule_log_verbose(void)
     return (int)v;
 }
 
-static SYSMOD_NOINLINE void sysmodule_log_load(u16 id)
+static SYSMOD_COLD void sysmodule_log_load(u16 id)
 {
     printf("[cellSysmodule] LoadModule(id=0x%04X '%s')\n",
            id, sysmodule_id_to_name(id));
 }
 
-static SYSMOD_NOINLINE void sysmodule_log_unload(u16 id)
+static SYSMOD_COLD void sysmodule_log_unload(u16 id)
 {
     printf("[cellSysmodule] UnloadModule(id=0x%04X '%s')\n",
            id, sysmodule_id_to_name(id));
 }
 
-static SYSMOD_NOINLINE void sysmodule_log_is_loaded(u16 id)
+static SYSMOD_COLD void sysmodule_log_is_loaded(u16 id)
 {
     printf("[cellSysmodule] IsLoaded(id=0x%04X '%s')\n",
            id, sysmodule_id_to_name(id));
@@ -165,11 +167,8 @@ static SYSMOD_NOINLINE void sysmodule_log_is_loaded(u16 id)
 s32 cellSysmoduleInitialize(void) { return CELL_OK; }
 s32 cellSysmoduleFinalize(void)   { return CELL_OK; }
 
-s32 cellSysmoduleLoadModule(u16 id)
+static inline s32 sysmodule_load_impl(u16 id)
 {
-    if (SYSMOD_UNLIKELY(sysmodule_log_verbose()))
-        sysmodule_log_load(id);
-
     u32 word;
     const u32 bit = sysmodule_lookup(id, &word);
     if (SYSMOD_UNLIKELY(!bit))
@@ -179,12 +178,8 @@ s32 cellSysmoduleLoadModule(u16 id)
     return CELL_OK;  /* Already loaded also returns CELL_OK (some games treat DUPLICATED as fatal) */
 }
 
-/* NID: 0x112A5EE9 */
-s32 cellSysmoduleUnloadModule(u16 id)
+static inline s32 sysmodule_unload_impl(u16 id)
 {
-    if (SYSMOD_UNLIKELY(sysmodule_log_verbose()))
-        sysmodule_log_unload(id);
-
     u32 word;
     const u32 bit = sysmodule_lookup(id, &word);
     if (SYSMOD_UNLIKELY(!bit))
@@ -197,12 +192,8 @@ s32 cellSysmoduleUnloadModule(u16 id)
     return CELL_OK;
 }
 
-/* NID: 0x5A59E258 */
-s32 cellSysmoduleIsLoaded(u16 id)
+static inline s32 sysmodule_is_loaded_impl(u16 id)
 {
-    if (SYSMOD_UNLIKELY(sysmodule_log_verbose()))
-        sysmodule_log_is_loaded(id);
-
     u32 word;
     const u32 bit = sysmodule_lookup(id, &word);
     if (SYSMOD_UNLIKELY(!bit))
@@ -212,4 +203,51 @@ s32 cellSysmoduleIsLoaded(u16 id)
      * coherence without paying an acquire barrier on ARM. */
     return (sysmodule_load_rlx32(&s_module_loaded_bits[word]) & bit)
          ? CELL_OK : CELL_SYSMODULE_ERROR_UNLOADED;
+}
+
+/* Verbose logging is off in normal runs.  Keep init/logging in cold
+ * tail-called wrappers so the cached-verbose==0 path stays a leaf with no
+ * prologue spills. */
+static SYSMOD_COLD s32 sysmodule_load_slow(u16 id)
+{
+    if (sysmodule_log_verbose())
+        sysmodule_log_load(id);
+    return sysmodule_load_impl(id);
+}
+
+static SYSMOD_COLD s32 sysmodule_unload_slow(u16 id)
+{
+    if (sysmodule_log_verbose())
+        sysmodule_log_unload(id);
+    return sysmodule_unload_impl(id);
+}
+
+static SYSMOD_COLD s32 sysmodule_is_loaded_slow(u16 id)
+{
+    if (sysmodule_log_verbose())
+        sysmodule_log_is_loaded(id);
+    return sysmodule_is_loaded_impl(id);
+}
+
+s32 cellSysmoduleLoadModule(u16 id)
+{
+    if (SYSMOD_UNLIKELY(sysmodule_load_rlx32(&s_sysmodule_verbose) != 0))
+        return sysmodule_load_slow(id);
+    return sysmodule_load_impl(id);
+}
+
+/* NID: 0x112A5EE9 */
+s32 cellSysmoduleUnloadModule(u16 id)
+{
+    if (SYSMOD_UNLIKELY(sysmodule_load_rlx32(&s_sysmodule_verbose) != 0))
+        return sysmodule_unload_slow(id);
+    return sysmodule_unload_impl(id);
+}
+
+/* NID: 0x5A59E258 */
+s32 cellSysmoduleIsLoaded(u16 id)
+{
+    if (SYSMOD_UNLIKELY(sysmodule_load_rlx32(&s_sysmodule_verbose) != 0))
+        return sysmodule_is_loaded_slow(id);
+    return sysmodule_is_loaded_impl(id);
 }

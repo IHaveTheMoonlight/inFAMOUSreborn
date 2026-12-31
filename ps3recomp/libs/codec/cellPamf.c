@@ -12,27 +12,32 @@
 #include <stdlib.h>   /* getenv */
 #include <string.h>
 
-/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs.
+ * Resolving the env var is outlined so hot entry frames only test one int. */
 static int s_pamf_verbose = -1;
+
+static PPU_MEM_NOINLINE int pamf_trace_resolve(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&s_pamf_verbose, v, __ATOMIC_RELAXED);
+#else
+    s_pamf_verbose = v;
+#endif
+    return v;
+}
+
 static inline int pamf_trace_on(void)
 {
 #if defined(__GNUC__) || defined(__clang__)
-    int v = __atomic_load_n(&s_pamf_verbose, __ATOMIC_RELAXED);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        __atomic_store_n(&s_pamf_verbose, v, __ATOMIC_RELAXED);
-    }
-    return v;
+    const int v = __atomic_load_n(&s_pamf_verbose, __ATOMIC_RELAXED);
 #else
-    int v = s_pamf_verbose;
-    if (v < 0) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        s_pamf_verbose = v;
-    }
-    return v;
+    const int v = s_pamf_verbose;
 #endif
+    if (PPU_MEM_UNLIKELY(v < 0))
+        return pamf_trace_resolve();
+    return v;
 }
 
 /* ---------------------------------------------------------------------------
@@ -365,7 +370,41 @@ s32 cellPamfReaderSetStreamWithType(CellPamfReader* reader, u8 streamType, u32 s
     const u8 raw_want = sdk_code_to_raw_type(want_code);
     const u8* desc = (const u8*)reader->pamfAddr + reader->streamTableOffset;
     u32 found = 0;
-    for (u32 i = 0; i < count_streams; i++, desc += PAMF_STREAM_DESC_SIZE) {
+    u32 i = 0;
+    /* Peel four descriptors to cut loop control in the stream lookup. */
+    while (i + 4u <= count_streams) {
+        if (desc[0] == raw_want) {
+            if (found == streamIndex) {
+                reader->currentStream = (u8)i;
+                return CELL_OK;
+            }
+            found++;
+        }
+        if (desc[24] == raw_want) {
+            if (found == streamIndex) {
+                reader->currentStream = (u8)(i + 1u);
+                return CELL_OK;
+            }
+            found++;
+        }
+        if (desc[48] == raw_want) {
+            if (found == streamIndex) {
+                reader->currentStream = (u8)(i + 2u);
+                return CELL_OK;
+            }
+            found++;
+        }
+        if (desc[72] == raw_want) {
+            if (found == streamIndex) {
+                reader->currentStream = (u8)(i + 3u);
+                return CELL_OK;
+            }
+            found++;
+        }
+        desc += 4u * PAMF_STREAM_DESC_SIZE;
+        i += 4u;
+    }
+    for (; i < count_streams; i++, desc += PAMF_STREAM_DESC_SIZE) {
         if (desc[0] == raw_want) {
             if (found == streamIndex) {
                 reader->currentStream = (u8)i;

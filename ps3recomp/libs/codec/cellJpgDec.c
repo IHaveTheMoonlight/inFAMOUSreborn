@@ -50,8 +50,10 @@
 
 #if defined(__GNUC__) || defined(__clang__)
   #define JPGDEC_ALWAYS_INLINE inline __attribute__((always_inline))
+  #define JPGDEC_NOINLINE __attribute__((noinline))
 #else
   #define JPGDEC_ALWAYS_INLINE inline
+  #define JPGDEC_NOINLINE
 #endif
 
 #if JPGDEC_BIG_ENDIAN
@@ -342,27 +344,32 @@ static inline int jpgdec_output_components(u32 color_space)
     }
 }
 
-/* Cached opt-in trace flag: PS3_VERBOSE truthy enables the per-call logs. */
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables the per-call logs.
+ * Resolving the env var is outlined so hot entry frames only test one int. */
 static int s_jpgdec_verbose = -1;
+
+static PPU_MEM_NOINLINE int jpgdec_trace_resolve(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&s_jpgdec_verbose, v, __ATOMIC_RELAXED);
+#else
+    s_jpgdec_verbose = v;
+#endif
+    return v;
+}
+
 static inline int jpgdec_trace_on(void)
 {
 #if defined(__GNUC__) || defined(__clang__)
-    int v = __atomic_load_n(&s_jpgdec_verbose, __ATOMIC_RELAXED);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        __atomic_store_n(&s_jpgdec_verbose, v, __ATOMIC_RELAXED);
-    }
-    return v;
+    const int v = __atomic_load_n(&s_jpgdec_verbose, __ATOMIC_RELAXED);
 #else
-    int v = s_jpgdec_verbose;
-    if (v < 0) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        s_jpgdec_verbose = v;
-    }
-    return v;
+    const int v = s_jpgdec_verbose;
 #endif
+    if (PPU_MEM_UNLIKELY(v < 0))
+        return jpgdec_trace_resolve();
+    return v;
 }
 
 /* vm_base: base pointer for the PS3 guest address space */
@@ -510,6 +517,53 @@ static PPU_MEM_NOINLINE void jpgdec_log_trace_close(u32 sub_handle)
  * Helper: load source data into host memory
  * -----------------------------------------------------------------------*/
 
+/* File-source loading is outlined so the common BUFFER path (and the loader
+ * frame itself) never pay for the 1 KiB host path buffer. */
+static JPGDEC_NOINLINE int jpgdec_load_file_source(JpgDecSubState* sub)
+{
+    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+    if (cellfs_translate_path(sub->src.fileName, host_path, sizeof(host_path)) != 0) {
+        jpgdec_log_translate_fail(sub->src.fileName);
+        return -1;
+    }
+
+    FILE* f = fopen(host_path, "rb");
+    if (!f) {
+        jpgdec_log_open_fail(sub->src.fileName, host_path);
+        return -1;
+    }
+
+    fseek(f, 0, SEEK_END);
+    long total_size = ftell(f);
+
+    long read_offset = (long)sub->src.fileOffset;
+    long read_size;
+
+    if (sub->src.fileSize > 0 && (long)sub->src.fileSize < (total_size - read_offset))
+        read_size = (long)sub->src.fileSize;
+    else
+        read_size = total_size - read_offset;
+
+    if (read_size <= 0) {
+        fclose(f);
+        jpgdec_log_empty_file(host_path);
+        return -1;
+    }
+
+    fseek(f, read_offset, SEEK_SET);
+
+    sub->src_data = (u8*)malloc((size_t)read_size);
+    if (!sub->src_data) { fclose(f); return -1; }
+
+    sub->src_size = (u32)fread(sub->src_data, 1, (size_t)read_size, f);
+    sub->src_allocated = 1;
+    fclose(f);
+
+    if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
+        jpgdec_log_loaded(sub->src_size, host_path);
+    return 0;
+}
+
 static int jpgdec_load_source(JpgDecSubState* sub)
 {
     if (sub->src_data) return 0;
@@ -527,49 +581,8 @@ static int jpgdec_load_source(JpgDecSubState* sub)
         return 0;
     }
 
-    if (sub->src.srcSelect == CELL_JPGDEC_FILE) {
-        char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-        if (cellfs_translate_path(sub->src.fileName, host_path, sizeof(host_path)) != 0) {
-            jpgdec_log_translate_fail(sub->src.fileName);
-            return -1;
-        }
-
-        FILE* f = fopen(host_path, "rb");
-        if (!f) {
-            jpgdec_log_open_fail(sub->src.fileName, host_path);
-            return -1;
-        }
-
-        fseek(f, 0, SEEK_END);
-        long total_size = ftell(f);
-
-        long read_offset = (long)sub->src.fileOffset;
-        long read_size;
-
-        if (sub->src.fileSize > 0 && (long)sub->src.fileSize < (total_size - read_offset))
-            read_size = (long)sub->src.fileSize;
-        else
-            read_size = total_size - read_offset;
-
-        if (read_size <= 0) {
-            fclose(f);
-            jpgdec_log_empty_file(host_path);
-            return -1;
-        }
-
-        fseek(f, read_offset, SEEK_SET);
-
-        sub->src_data = (u8*)malloc((size_t)read_size);
-        if (!sub->src_data) { fclose(f); return -1; }
-
-        sub->src_size = (u32)fread(sub->src_data, 1, (size_t)read_size, f);
-        sub->src_allocated = 1;
-        fclose(f);
-
-        if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-            jpgdec_log_loaded(sub->src_size, host_path);
-        return 0;
-    }
+    if (sub->src.srcSelect == CELL_JPGDEC_FILE)
+        return jpgdec_load_file_source(sub);
 
     return -1;
 }
@@ -685,6 +698,125 @@ static void jpgdec_out_param_store(u32 ea, const CellJpgDecOutParam* h)
         for (u32 i = 0; i < 7; i++)
             ppu_resv_break_store(ea + 8 + i * 4u);
     }
+}
+
+#if JPGDEC_HAS_STB
+/* Outlined stb helpers keep fallback decode/header locals out of the hot
+ * native-Block entry frames. */
+static JPGDEC_NOINLINE s32 jpgdec_header_stbi(JpgDecSubState* sub, u32 info_ea)
+{
+    int w, h, comp;
+    if (!stbi_info_from_memory(sub->src_data, (int)sub->src_size, &w, &h, &comp)) {
+        jpgdec_log_stbi_info_fail();
+        return CELL_JPGDEC_ERROR_HEADER;
+    }
+
+    sub->info.imageWidth    = (u32)w;
+    sub->info.imageHeight   = (u32)h;
+    sub->info.numComponents = (u32)comp;
+
+    switch (comp) {
+        case 1: sub->info.colorSpace = CELL_JPGDEC_GRAYSCALE; break;
+        case 3: sub->info.colorSpace = CELL_JPGDEC_RGB;       break;
+        default: sub->info.colorSpace = CELL_JPGDEC_RGB;      break;
+    }
+
+    if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
+        jpgdec_log_trace_info_stbi((u32)w, (u32)h, (u32)comp);
+
+    sub->header_read = 1;
+    jpgdec_info_store(info_ea, &sub->info);
+    return CELL_OK;
+}
+
+static JPGDEC_NOINLINE s32 jpgdec_decode_stbi(JpgDecSubState* sub, u32 data_addr,
+                                               u32 desired_comp, int swizzle_argb,
+                                               u32 datainfo_addr)
+{
+    int w, h, comp;
+
+    u8* pixels = stbi_load_from_memory(sub->src_data, (int)sub->src_size,
+                                        &w, &h, &comp, (int)desired_comp);
+    if (!pixels) {
+        jpgdec_log_stbi_load_fail();
+        if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_STOP);
+        return CELL_JPGDEC_ERROR_STREAM_FORMAT;
+    }
+
+    u32 total = (u32)w * (u32)h * desired_comp;
+    u8* data_host = vm_base + data_addr;
+
+    /* Single-pass fused RGBA->ARGB swizzle + copy (PS3 native ARGB order). */
+    if (swizzle_argb)
+        jpgdec_copy_rgba_to_argb(data_host, pixels, total);
+    else
+        memcpy(data_host, pixels, total);
+    stbi_image_free(pixels);
+
+    if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
+        jpgdec_log_trace_decoded_stbi((u32)w, (u32)h, total, data_addr);
+
+    if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
+    return CELL_OK;
+}
+#endif
+
+/* Outlined native decode path: keeps address-taken stack locals (and the
+ * stack-protector canary they pull into the entry frame) out of DecodeData.
+ * Returns 1 when the native decoder handled the image. */
+static JPGDEC_NOINLINE int jpgdec_decode_native(JpgDecSubState* sub, u32 data_addr,
+                                                 u32 desired_comp, int swizzle_argb,
+                                                 u32 datainfo_addr)
+{
+    if (!(blood_hybrid_enabled(BLOOD_MOD_HLE_CODEC) &&
+          sub->info.imageWidth > 0 && sub->info.imageHeight > 0))
+        return 0;
+    const u64 total_cap = (u64)sub->info.imageWidth * (u64)sub->info.imageHeight *
+                          (u64)desired_comp;
+    if (total_cap == 0 || total_cap > (64ULL * 1024ULL * 1024ULL))
+        return 0;
+
+    u8* data_host = vm_base + data_addr;
+    const int src_disjoint = sub->src_allocated ||
+                             (data_host + total_cap <= sub->src_data) ||
+                             (sub->src_data + sub->src_size <= data_host);
+    if (src_disjoint) {
+        /* Zero-copy direct decode into guest buffer (avoids malloc/mmap + memcpy). */
+        u32 bw = 0, bh = 0;
+        if (blood_hybrid_jpg_decode_rgba(sub->src_data, sub->src_size, desired_comp,
+                                         data_host, (u32)total_cap, &bw, &bh)) {
+            u32 total = bw * bh * desired_comp;
+            if (swizzle_argb)
+                jpgdec_rgba_to_argb_inplace(data_host, total);
+            if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
+                jpgdec_log_trace_decoded_native(bw, bh, total, data_addr);
+            if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
+            return 1;
+        }
+        blood_hybrid_note_fallback(BLOOD_MOD_HLE_CODEC, "jpg_decode");
+        return 0;
+    }
+
+    u8* pixels = (u8*)malloc((size_t)total_cap);
+    if (pixels) {
+        u32 bw = 0, bh = 0;
+        if (blood_hybrid_jpg_decode_rgba(sub->src_data, sub->src_size, desired_comp,
+                                         pixels, (u32)total_cap, &bw, &bh)) {
+            u32 total = bw * bh * desired_comp;
+            if (swizzle_argb)
+                jpgdec_copy_rgba_to_argb(data_host, pixels, total);
+            else
+                memcpy(data_host, pixels, total);
+            free(pixels);
+            if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
+                jpgdec_log_trace_decoded_native(bw, bh, total, data_addr);
+            if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
+            return 1;
+        }
+        free(pixels);
+        blood_hybrid_note_fallback(BLOOD_MOD_HLE_CODEC, "jpg_decode");
+    }
+    return 0;
 }
 
 s32 cellJpgDecCreate(CellJpgDecMainHandle* mainHandle,
@@ -808,30 +940,7 @@ s32 cellJpgDecReadHeader(CellJpgDecMainHandle mainHandle,
     }
 
 #if JPGDEC_HAS_STB
-    {
-        int w, h, comp;
-        if (!stbi_info_from_memory(sub->src_data, (int)sub->src_size, &w, &h, &comp)) {
-            jpgdec_log_stbi_info_fail();
-            return CELL_JPGDEC_ERROR_HEADER;
-        }
-
-        sub->info.imageWidth    = (u32)w;
-        sub->info.imageHeight   = (u32)h;
-        sub->info.numComponents = (u32)comp;
-
-        switch (comp) {
-            case 1: sub->info.colorSpace = CELL_JPGDEC_GRAYSCALE; break;
-            case 3: sub->info.colorSpace = CELL_JPGDEC_RGB;       break;
-            default: sub->info.colorSpace = CELL_JPGDEC_RGB;      break;
-        }
-
-        if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-            jpgdec_log_trace_info_stbi((u32)w, (u32)h, (u32)comp);
-
-        sub->header_read = 1;
-        jpgdec_info_store(JPG_EA(info), &sub->info);
-        return CELL_OK;
-    }
+    return jpgdec_header_stbi(sub, JPG_EA(info));
 #else
     /* Fallback: minimal JPEG header parsing — look for SOI and SOF0 */
     if (sub->src_size < 4 || sub->src_data[0] != 0xFF || sub->src_data[1] != 0xD8)
@@ -955,84 +1064,17 @@ s32 cellJpgDecDecodeData(CellJpgDecMainHandle mainHandle,
     u32 data_addr     = (u32)(uintptr_t)data;
     u32 datainfo_addr = (u32)(uintptr_t)dataInfo;
     if (!vm_base) return CELL_JPGDEC_ERROR_ARG;
-    u8* data_host = vm_base + data_addr;
 
     const int to_argb = (sub->in_param.outputColorSpace == CELL_JPGDEC_ARGB);
     const u32 desired_comp = (u32)jpgdec_output_components(sub->in_param.outputColorSpace);
     const int swizzle_argb = to_argb && desired_comp == 4u;
 
     /* Native Blood v5 JPEG decoder (ps3_hle_codec, Module #16, zero shims) */
-    if (blood_hybrid_enabled(BLOOD_MOD_HLE_CODEC) && sub->info.imageWidth > 0 && sub->info.imageHeight > 0) {
-        u64 total_cap = (u64)sub->info.imageWidth * (u64)sub->info.imageHeight * (u64)desired_comp;
-        if (total_cap > 0 && total_cap <= (64ULL * 1024ULL * 1024ULL)) {
-            const int src_disjoint = sub->src_allocated ||
-                                     (data_host + total_cap <= sub->src_data) ||
-                                     (sub->src_data + sub->src_size <= data_host);
-            if (src_disjoint) {
-                /* Zero-copy direct decode into guest buffer (avoids malloc/mmap + memcpy). */
-                u32 bw = 0, bh = 0;
-                if (blood_hybrid_jpg_decode_rgba(sub->src_data, sub->src_size, desired_comp,
-                                                 data_host, (u32)total_cap, &bw, &bh)) {
-                    u32 total = bw * bh * desired_comp;
-                    if (swizzle_argb)
-                        jpgdec_rgba_to_argb_inplace(data_host, total);
-                    if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-                        jpgdec_log_trace_decoded_native(bw, bh, total, data_addr);
-                    if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
-                    return CELL_OK;
-                }
-                blood_hybrid_note_fallback(BLOOD_MOD_HLE_CODEC, "jpg_decode");
-            } else {
-                u8* pixels = (u8*)malloc((size_t)total_cap);
-                if (pixels) {
-                    u32 bw = 0, bh = 0;
-                    if (blood_hybrid_jpg_decode_rgba(sub->src_data, sub->src_size, desired_comp,
-                                                     pixels, (u32)total_cap, &bw, &bh)) {
-                        u32 total = bw * bh * desired_comp;
-                        if (swizzle_argb)
-                            jpgdec_copy_rgba_to_argb(data_host, pixels, total);
-                        else
-                            memcpy(data_host, pixels, total);
-                        free(pixels);
-                        if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-                            jpgdec_log_trace_decoded_native(bw, bh, total, data_addr);
-                        if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
-                        return CELL_OK;
-                    }
-                    free(pixels);
-                    blood_hybrid_note_fallback(BLOOD_MOD_HLE_CODEC, "jpg_decode");
-                }
-            }
-        }
-    }
+    if (jpgdec_decode_native(sub, data_addr, desired_comp, swizzle_argb, datainfo_addr))
+        return CELL_OK;
 
 #if JPGDEC_HAS_STB
-    {
-        int w, h, comp;
-
-        u8* pixels = stbi_load_from_memory(sub->src_data, (int)sub->src_size,
-                                            &w, &h, &comp, (int)desired_comp);
-        if (!pixels) {
-            jpgdec_log_stbi_load_fail();
-            if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_STOP);
-            return CELL_JPGDEC_ERROR_STREAM_FORMAT;
-        }
-
-        u32 total = (u32)w * (u32)h * desired_comp;
-
-        /* Single-pass fused RGBA->ARGB swizzle + copy (PS3 native ARGB order). */
-        if (swizzle_argb)
-            jpgdec_copy_rgba_to_argb(data_host, pixels, total);
-        else
-            memcpy(data_host, pixels, total);
-        stbi_image_free(pixels);
-
-        if (PPU_MEM_UNLIKELY(jpgdec_trace_on()))
-            jpgdec_log_trace_decoded_stbi((u32)w, (u32)h, total, data_addr);
-
-        if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
-        return CELL_OK;
-    }
+    return jpgdec_decode_stbi(sub, data_addr, desired_comp, swizzle_argb, datainfo_addr);
 #else
     jpgdec_log_no_stb();
     if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_STOP);

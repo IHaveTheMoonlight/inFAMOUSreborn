@@ -14,6 +14,12 @@
 #include "ps3emu/guest_call.h" /* g_ps3_guest_caller -- cbFunc is a GUEST OPD */
 #include "../../runtime/memory/vm.h"     /* VM_HLE_INJECT_BASE */
 
+#if defined(__GNUC__) || defined(__clang__)
+  #define VDEC_NOINLINE __attribute__((noinline))
+#else
+  #define VDEC_NOINLINE
+#endif
+
 /* ---------------------------------------------------------------------------
  * Internal state
  * -----------------------------------------------------------------------*/
@@ -34,27 +40,32 @@ typedef struct {
 
 static VdecSlot s_vdec[MAX_VDEC];
 
-/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs.
+ * Resolving the env var is outlined so hot entry frames only test one int. */
 static int s_vdec_verbose = -1;
+
+static PPU_MEM_NOINLINE int vdec_trace_resolve(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&s_vdec_verbose, v, __ATOMIC_RELAXED);
+#else
+    s_vdec_verbose = v;
+#endif
+    return v;
+}
+
 static inline int vdec_trace_on(void)
 {
 #if defined(__GNUC__) || defined(__clang__)
-    int v = __atomic_load_n(&s_vdec_verbose, __ATOMIC_RELAXED);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        __atomic_store_n(&s_vdec_verbose, v, __ATOMIC_RELAXED);
-    }
-    return v;
+    const int v = __atomic_load_n(&s_vdec_verbose, __ATOMIC_RELAXED);
 #else
-    int v = s_vdec_verbose;
-    if (v < 0) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        s_vdec_verbose = v;
-    }
-    return v;
+    const int v = s_vdec_verbose;
 #endif
+    if (PPU_MEM_UNLIKELY(v < 0))
+        return vdec_trace_resolve();
+    return v;
 }
 
 /* Cold trace helpers keep formatting/code size out of the hot frames. */
@@ -136,9 +147,9 @@ static void vdec_store_fill(u32 ea, u8 val, size_t nbytes)
 /* Fill a 4-byte-aligned guest range with a repeated big-endian 32-bit word.
  * Streams a pre-repeated scratch block so a whole contiguous plane is one
  * sequence of large block stores instead of per-row stores; WWATCH and
- * reservation breaks are still reported word-for-word in byte order. */
-static void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes,
-                                 u8* scratch, size_t scratch_bytes)
+ * reservation breaks are still reported word-for-word in byte order.
+ * The scratch block lives here so the GetPicture entry frame stays tiny. */
+static VDEC_NOINLINE void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes)
 {
     if (!nbytes)
         return;
@@ -146,7 +157,8 @@ static void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes,
         for (size_t off = 0; off < nbytes; off += 4u)
             PS3_WW_CHECK(ea + (u32)off, word, 4);
     }
-    size_t chunk = nbytes < scratch_bytes ? nbytes : scratch_bytes;
+    u8 scratch[16384];
+    size_t chunk = nbytes < sizeof(scratch) ? nbytes : sizeof(scratch);
     chunk &= ~(size_t)3u;
     if (!chunk)
         return;
@@ -174,6 +186,20 @@ static void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes,
         for (size_t r = 0; r < nbytes; r += 4u)
             ppu_resv_break_store(ea + (u32)r);
     }
+}
+
+/* Outlined odd-width UYVY fallback: builds one repeated row once and stores
+ * it per scanline, keeping the 16 KiB row scratch out of GetPicture. */
+static VDEC_NOINLINE void vdec_store_uyvy_rows(u32 dst, u32 rowlen, u32 nwords,
+                                                 u32 h, u32 be_pattern)
+{
+    u32 row_words[4096];
+    for (u32 x = 0; x < nwords; x++)
+        row_words[x] = be_pattern;
+    const u8* row = (const u8*)row_words;
+    const size_t store_bytes = (size_t)nwords * 4u;
+    for (u32 y = 0; y < h; y++)
+        vdec_store_be(dst + (u64)y * rowlen, row, store_bytes);
 }
 
 /* Deliver a vdec message to the guest callback (handle, msgType, msgData,
@@ -416,34 +442,27 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
     u32 type  = vm_read32(fmt_ea + 0);
     u8  alpha = vm_read8(fmt_ea + 8);
     u32 w = v->lastPic.width, h = v->lastPic.height;
-    u32 row_words[4096];
-    u8* row = (u8*)row_words;
-    u32 rowlen;
-    size_t store_bytes;
     switch (type) {
     case 0: case 1: {                                  /* ARGB32 / RGBA32 */
-        rowlen = w * 4u;
+        const u32 rowlen = w * 4u;
         const u32 pattern = (type == 0) ? (u32)alpha : ((u32)alpha << 24);
         if (pattern == 0) {
             vdec_store_fill(dst, 0, (size_t)rowlen * (size_t)h);
             return CELL_OK;
         }
-        vdec_store_pattern32(dst, pattern, (size_t)rowlen * (size_t)h,
-                             row, sizeof(row_words));
+        vdec_store_pattern32(dst, pattern, (size_t)rowlen * (size_t)h);
         return CELL_OK; }
     case 2: {                                          /* UYVY: U Y V Y */
-        rowlen = w * 2u;
+        const u32 rowlen = w * 2u;
         const u32 nwords = rowlen >> 2;
-        store_bytes = (size_t)nwords * 4u;
+        const size_t store_bytes = (size_t)nwords * 4u;
         if (store_bytes == (size_t)rowlen) {
             vdec_store_pattern32(dst, 0x10801080u,
-                                 store_bytes * (size_t)h,
-                                 row, sizeof(row_words));
+                                 store_bytes * (size_t)h);
             return CELL_OK;
         }
-        const u32 be_pattern = ps3_bswap32(0x10801080u);
-        for (u32 x = 0; x < nwords; x++) row_words[x] = be_pattern;
-        break; }
+        vdec_store_uyvy_rows(dst, rowlen, nwords, h, ps3_bswap32(0x10801080u));
+        return CELL_OK; }
     default: {                                         /* YUV420 planar */
         const u32 lwords = w >> 2;
         const size_t luma_bytes = (size_t)lwords * 4u;
@@ -465,9 +484,6 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
         }
         return CELL_OK; }
     }
-    for (u32 y = 0; y < h; y++)
-        vdec_store_be(dst + (u64)y * rowlen, row, store_bytes);
-    return CELL_OK;
 }
 
 s32 cellVdecSetFrameRate(CellVdecHandle handle, u32 frameRateCode)

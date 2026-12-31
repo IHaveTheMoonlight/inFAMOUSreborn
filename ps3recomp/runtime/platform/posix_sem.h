@@ -116,7 +116,9 @@ PS3_SEM_COLD int ps3_sem_post_slow(ps3_sem_impl* p)
     if (__atomic_load_n(&p->waiters, __ATOMIC_RELAXED) != 0u)
         pthread_cond_signal(&p->c);
     pthread_mutex_unlock(&p->m);
-    return 0;
+    int rc = 0;
+    __asm__("" : "+r"(rc));     /* keep the return opaque so callers tail-call */
+    return rc;
 }
 
 static inline int ps3_sem_post(ps3_sem_t* s)
@@ -128,7 +130,7 @@ static inline int ps3_sem_post(ps3_sem_t* s)
     return ps3_sem_post_slow(p);
 }
 
-PS3_SEM_COLD void ps3_sem_wait_slow(ps3_sem_impl* p)
+PS3_SEM_COLD int ps3_sem_wait_slow(ps3_sem_impl* p)
 {
     pthread_mutex_lock(&p->m);
     /* A relaxed load gates the CAS: the slow path is usually entered with the
@@ -136,7 +138,7 @@ PS3_SEM_COLD void ps3_sem_wait_slow(ps3_sem_impl* p)
     unsigned c = __atomic_load_n(&p->count, __ATOMIC_RELAXED);
     if (c != 0u && ps3_sem_try_dec_val(p, c)) {
         pthread_mutex_unlock(&p->m);
-        return;
+        return 0;
     }
     /* Publish ourselves before the SEQ_CST count re-check so a post that does
      * not see the count stolen sees waiters != 0. */
@@ -147,6 +149,9 @@ PS3_SEM_COLD void ps3_sem_wait_slow(ps3_sem_impl* p)
     }
     __atomic_fetch_sub(&p->waiters, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&p->m);
+    int rc = 0;
+    __asm__("" : "+r"(rc));     /* keep the return opaque so callers tail-call */
+    return rc;
 }
 
 static inline int ps3_sem_wait(ps3_sem_t* s)
@@ -154,17 +159,23 @@ static inline int ps3_sem_wait(ps3_sem_t* s)
     ps3_sem_impl* p = s->p;
     if (__builtin_expect(ps3_sem_try_dec(p), 1))
         return 0;
-    ps3_sem_wait_slow(p);
-    return 0;
+    return ps3_sem_wait_slow(p);
+}
+
+PS3_SEM_COLD int ps3_sem_trywait_slow(void)
+{
+    errno = EAGAIN;
+    int rc = -1;
+    __asm__("" : "+r"(rc));     /* keep the return opaque so callers tail-call */
+    return rc;
 }
 
 static inline int ps3_sem_trywait(ps3_sem_t* s)
 {
     ps3_sem_impl* p = s->p;
-    if (ps3_sem_try_dec(p))
+    if (__builtin_expect(ps3_sem_try_dec(p), 1))
         return 0;
-    errno = EAGAIN;
-    return -1;
+    return ps3_sem_trywait_slow();
 }
 
 static inline int ps3_sem_getvalue(ps3_sem_t* s, int* value)

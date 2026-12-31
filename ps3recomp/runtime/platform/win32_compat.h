@@ -624,12 +624,12 @@ static PS3__ALWAYS_INLINE void ps3__cv_wake(CONDITION_VARIABLE* c, int all)
 {
     /* If the pointer is still NULL no waiter can have registered yet: the
      * waiter publishes the object before incrementing waiters. When it is
-     * present, the fence pairs with SleepConditionVariable*'s waiters++
-     * (SEQ_CST) before unlocking the caller's lock, letting the common
-     * no-waiter wake skip the mutex and cond signal entirely. */
+     * present, a waiter increments waiters before releasing the caller's lock
+     * and a waker changes the predicate under that lock, so the lock's
+     * release/acquire pair already orders the relaxed waiter load. The common
+     * no-waiter wake can therefore skip both the fence and mutex/signal. */
     ps3_condvar* cv = (ps3_condvar*)__atomic_load_n((void**)c, __ATOMIC_ACQUIRE);
     if (__builtin_expect(cv == NULL, 0)) return;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(__atomic_load_n(&cv->waiters, __ATOMIC_RELAXED) == 0u, 1)) return;
     ps3__cv_wake_slow(cv, all);
 }
@@ -810,15 +810,19 @@ static PS3__ALWAYS_INLINE BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_F
  * that do not link win32_compat.c still compile and fall back cleanly. */
 extern unsigned long long ps3_mono_ns_fast(void) __attribute__((weak));
 #endif
+static PS3__NOINLINE unsigned long long ps3__mono_ns_slow(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
 static PS3__ALWAYS_INLINE unsigned long long ps3__mono_ns(void)
 {
 #if defined(__linux__) && defined(__x86_64__)
     if (__builtin_expect(ps3_mono_ns_fast != NULL, 1))
         return ps3_mono_ns_fast();
 #endif
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+    return ps3__mono_ns_slow();
 }
 /* QPC is defined as a fixed 1 GHz (nanosecond) clock, so both frequency and
  * counter need no per-call frequency query or reciprocal scaling. */

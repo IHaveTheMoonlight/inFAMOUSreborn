@@ -96,7 +96,7 @@ static int             s_w32_tsc_mode   = 0;   /* 0 = uninit, 1 = active, -1 = f
 static uint64_t        s_w32_tsc_ns_q32 = 0;   /* (1e9 << 32) / tsc_hz */
 static pthread_once_t  s_w32_tsc_once   = PTHREAD_ONCE_INIT;
 static pthread_mutex_t s_w32_anchor_lk  = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local unsigned long long t_w32_last_mono_ns = 0;
+static __thread unsigned long long t_w32_last_mono_ns = 0;
 
 static int w32_clocksource_is_tsc(void)
 {
@@ -193,32 +193,54 @@ static const ps3_w32_cpu_anchor* w32_anchor_init_cpu(unsigned int cpu_slot, uint
     return a;
 }
 
-unsigned long long ps3_mono_ns_fast(void)
+static PS3__NOINLINE unsigned long long w32_mono_ns_scalar_slow(int mode)
 {
-    int mode = __atomic_load_n(&s_w32_tsc_mode, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(mode == 0, 0)) {
+    if (mode == 0) {
         pthread_once(&s_w32_tsc_once, w32_tsc_calibrate);
         mode = __atomic_load_n(&s_w32_tsc_mode, __ATOMIC_ACQUIRE);
-    }
-    if (__builtin_expect(mode > 0, 1)) {
-        unsigned int aux = 0;
-        uint64_t now_tsc = (uint64_t)__rdtscp(&aux);
-        unsigned int cpu = aux & (PS3_W32_CPU_ANCHOR_MAX - 1u);
-        const ps3_w32_cpu_anchor* a = &s_w32_cpu_anchors[cpu];
-        if (__builtin_expect(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE), 0))
-            a = w32_anchor_init_cpu(cpu, &now_tsc);
-        uint64_t dt = __builtin_expect(now_tsc >= a->tsc0, 1)
-                    ? (now_tsc - a->tsc0) : 0ull;
-        unsigned long long ns = (unsigned long long)a->mono0_ns
-                              + (unsigned long long)(((__uint128_t)dt * s_w32_tsc_ns_q32) >> 32);
-        unsigned long long last = t_w32_last_mono_ns;
-        if (__builtin_expect(ns < last, 0)) return last;
-        t_w32_last_mono_ns = ns;
-        return ns;
+        if (mode > 0) return ps3_mono_ns_fast();
     }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+
+static PS3__NOINLINE unsigned long long w32_mono_ns_anchor_slow(unsigned int cpu,
+                                                               uint64_t now_tsc)
+{
+    const ps3_w32_cpu_anchor* a = w32_anchor_init_cpu(cpu, &now_tsc);
+    uint64_t dt = __builtin_expect(now_tsc >= a->tsc0, 1)
+                ? (now_tsc - a->tsc0) : 0ull;
+    unsigned long long ns = (unsigned long long)a->mono0_ns
+                          + (unsigned long long)(((__uint128_t)dt * s_w32_tsc_ns_q32) >> 32);
+    unsigned long long last = t_w32_last_mono_ns;
+    if (__builtin_expect(ns < last, 0)) return last;
+    t_w32_last_mono_ns = ns;
+    return ns;
+}
+
+unsigned long long ps3_mono_ns_fast(void)
+{
+    int mode = __atomic_load_n(&s_w32_tsc_mode, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(mode <= 0, 0))
+        return w32_mono_ns_scalar_slow(mode);
+    /* Inline RDTSCP keeps aux in a register; __rdtscp(&aux) takes the address
+     * of a local and forces a stack frame/canary on the hot path under GCC. */
+    unsigned int lo, hi, aux;
+    __asm__ __volatile__("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+    uint64_t now_tsc = ((uint64_t)hi << 32) | lo;
+    unsigned int cpu = aux & (PS3_W32_CPU_ANCHOR_MAX - 1u);
+    const ps3_w32_cpu_anchor* a = &s_w32_cpu_anchors[cpu];
+    if (__builtin_expect(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE), 0))
+        return w32_mono_ns_anchor_slow(cpu, now_tsc);
+    uint64_t dt = __builtin_expect(now_tsc >= a->tsc0, 1)
+                ? (now_tsc - a->tsc0) : 0ull;
+    unsigned long long ns = (unsigned long long)a->mono0_ns
+                          + (unsigned long long)(((__uint128_t)dt * s_w32_tsc_ns_q32) >> 32);
+    unsigned long long last = t_w32_last_mono_ns;
+    if (__builtin_expect(ns < last, 0)) return last;
+    t_w32_last_mono_ns = ns;
+    return ns;
 }
 #endif
 
@@ -297,7 +319,7 @@ static void wait_conds_init(void)
     __atomic_store_n(&s_multi_ready, 1, __ATOMIC_RELEASE);
 }
 
-static _Thread_local ps3_obj* t_current_thread;   /* set by the trampoline */
+static __thread ps3_obj* t_current_thread;   /* set by the trampoline */
 
 static ps3_obj* obj_new(int kind)
 {

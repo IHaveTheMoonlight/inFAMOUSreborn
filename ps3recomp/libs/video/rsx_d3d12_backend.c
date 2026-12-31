@@ -8723,26 +8723,29 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
           if (++used > budget) return -1;   /* try again next frame */
       } }
     extern uint8_t* vm_base;
-
-    if (!off || !w || !h || !vm_base || !s_d3d.srv_heap) return -1;
-    const u32 basef = fmt & 0x9Fu;
-    const u32 face_stride = cube ? rsx_texture_cube_face_stride(fmt, w, h, mips, 0) : 0;
     const u32 key_off = off;         /* lookup key: the offset as bound */
     /* Hashed hints: L1 direct-mapped cache for slots already bound (used==1) this frame,
      * backed by v227A's 4-way s_tex_assoc table and an authoritative scan over [0, hwm).
      * Wave 30: probe the cache BEFORE calling rsx_texture_layout so already-bound
      * (c->used) and TEX_RWATCH-clean hits bypass format layout decoding completely.
      * Wave 58: the L1 index only needs the guest offset, so L1 hits skip the
-     * six-multiply full tex_assoc_hash (computed only on an L1 miss). */
+     * six-multiply full tex_assoc_hash (computed only on an L1 miss).
+     * Wave 59: probe before the argument/heap validity checks and derive the cube
+     * face stride only when the rest of the entry already matches: a valid L1 hit
+     * proves the caller's fields and the heap were valid when the entry was stored. */
     {
         const VPTexL1Ent* l1 = &s_vp_tex_l1[tex_l1_bucket(key_off)];
         if (__builtin_expect(l1->frame == s_tex_frame && s_tex_frame != 0u &&
                              l1->key == key_off && l1->w == w && l1->h == h &&
-                             l1->fmt == fmt && l1->cube == cube && l1->fs == face_stride, 1)) {
+                             l1->fmt == fmt && l1->cube == cube &&
+                             (!cube || l1->fs == rsx_texture_cube_face_stride(fmt, w, h, mips, 0)), 1)) {
             s_tex_assoc_l1++;
             return l1->slot;
         }
     }
+    if (!off || !w || !h || !vm_base || !s_d3d.srv_heap) return -1;
+    const u32 basef = fmt & 0x9Fu;
+    const u32 face_stride = cube ? rsx_texture_cube_face_stride(fmt, w, h, mips, 0) : 0;
     const u32 hh = tex_assoc_hash(key_off, w, h, fmt, cube, face_stride);
     int _kg_k = -1;   /* v193: one read per call (bind check and stored checksum agree) */
     /* Sparse checksum of a texture's source bytes -- enough to notice an
@@ -9247,18 +9250,22 @@ static inline int coarse_bias_level(void)
 }
 static void lod_sky_apply(D3D12DrawRecord* dr, const u8* uc)
 {
+    /* Wave 59: reject draws that can never be coarse-world candidates before reading
+     * the cached LOD config globals (most draws fail the depth-test+write check). */
+    if (!dr->is_vp || dr->blend) return;
+    if ((dr->cull & 0x8300u) != 0x8300u) return;            /* guest depth present, test + write */
+    if ((dr->cull >> 24) & 1u) return;                        /* the guest already bounds it */
     const int lsk_mode = lod_sky_on();
     const int lsk_use = lsk_mode && !(lsk_mode == 1 && !dbt_on());
     const int cz = coarse_bias_level();   /* v244 */
-    if ((!lsk_use && !cz) || !uc || dr->blend || !dr->is_vp) return;
-    if ((dr->cull & 0x8300u) != 0x8300u) return;            /* guest depth present, test + write */
-    if ((dr->cull >> 24) & 1u) return;                        /* the guest already bounds it */
+    if ((!lsk_use && !cz) || !uc) return;
     extern int rsx_fp_decompile_ex(const u8*, u32, u32, u32, char*, u32);
-    static u32 keys[1024]; static u8 vals[1024];
+    /* Wave 59: key + 1-bit result in one 64-bit entry (single load on the hot path). */
+    static u64 keys[1024];
     u32 k = dr->fp_uh ? dr->fp_uh : dr->fp_addr;
     u32 i = (k * 2654435761u) >> 22;
     int is;
-    if (k && keys[i] == k) is = vals[i];
+    if (k && (u32)keys[i] == k) is = (int)(keys[i] >> 32);
     else {
         static char hl[65536];
         int n = rsx_fp_decompile_ex(uc, 4096, 0u, 0u, hl, sizeof hl);
@@ -9269,7 +9276,7 @@ static void lod_sky_apply(D3D12DrawRecord* dr, const u8* uc)
             const char* tx = strstr(hl, "rsx_tex[0].Sample(");
             if (s1 && s2 && tx && tx > s1 && tx < s2 && !strstr(s2, ".Sample(")) is = 1;
         }
-        keys[i] = k; vals[i] = (u8)is;
+        keys[i] = (u64)k | ((u64)(u32)is << 32);
         if (is) { static int _n = 0; if ((_n < 8 && _n++ < 8))
             fprintf(stderr, "[LODSKY] fp=0x%X (fph %08X): coarse-world pass -> only where stored depth is far%c",
                     dr->fp_addr, dr->fp_uh, 10); }
@@ -9306,9 +9313,10 @@ static void glass_apply(D3D12DrawRecord* dr)
      * hide, and the signature also matched the Sasha boss arena's TAR floor (blended, RGB mask, depth write, few verts):
      * it was dropped wherever nothing was drawn underneath it -> "see straight through the ground". It also caught the
      * cloud dome (fph 4C75F513/4AC2CFBA logged as [GLASS] in play_pgo.err.log). 1 = old always-on rule, 0 = off. */
+    /* Wave 35/59: test the draw-local fields before any config read. */
+    if (!dr->is_vp || !dr->blend || dr->cmask != 0x7u) return;
     const int on = glass_mode();
-    /* Wave 35: test the draw-local fields before the dbt config read. */
-    if (!on || !dr->is_vp || !dr->blend || dr->cmask != 0x7u || !dbt_on()) return;
+    if (!on || !dbt_on()) return;
     if (on == 2 && !lod_sky_on()) return;
     if ((dr->cull & 0x8300u) != 0x8300u || ((dr->cull >> 24) & 1u)) return;
     if (dr->rt_mrt[0]) return;                                  /* single colour target only */
@@ -9977,13 +9985,23 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         static u32 s_vp_proj_fix = 0u;     /* VP_FIXPROJ */
         static int s_wvs = -2, s_wvn = 0; static int s_wvl[8];
         static float s_zoom_k = 1.0f, s_zoom_cx = 0.0f, s_zoom_cy = 0.0f;
-        static u32 s_vcb_slot = 0, s_vcb_frame = 0xFFFFFFFFu, s_vcb_batch = 0xFFFFFFFFu; static int s_vcb_par = -1, s_vcb_vs = -9;
-        static u32 s_vcb_alloc = 0, s_vcb_alloc_fr = 0xFFFFFFFFu, s_vcb_alloc_ba = 0xFFFFFFFFu;
-        if (__builtin_expect(s_vcb_alloc_fr != s_frame_no || s_vcb_alloc_ba != s_batch_epoch, 0)) {
-            s_vcb_alloc = 0; s_vcb_alloc_fr = s_frame_no; s_vcb_alloc_ba = s_batch_epoch;
+        /* Wave 59: last VP constant-slot identity and per-frame allocation cursor on one
+         * 64 B cache line (all compared on every VCB_DEDUP hit). */
+        typedef struct {
+            const void* ve;
+            u64 z0, z1;
+            u32 hash, slot, frame, batch;
+            u32 alloc, alloc_fr, alloc_ba;
+            int par, vs, dq;
+        } VcbLastState;
+        _Static_assert(sizeof(VcbLastState) == 64, "VcbLastState must be one 64B cache line");
+        static D3D12_ALIGN64 VcbLastState s_vcb_last = {
+            NULL, 0, 0, 0, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, -1, -9, -1
+        };
+        if (__builtin_expect(s_vcb_last.alloc_fr != s_frame_no || s_vcb_last.alloc_ba != s_batch_epoch, 0)) {
+            s_vcb_last.alloc = 0; s_vcb_last.alloc_fr = s_frame_no; s_vcb_last.alloc_ba = s_batch_epoch;
         }
-        static const void* s_vcb_ve = NULL; static u32 s_vcb_hash = 0; static u64 s_vcb_z0 = 0, s_vcb_z1 = 0; static u64 s_vcb_hit = 0, s_vcb_full = 0; static u32 s_vcb_rep_next = 600u;
-        static int s_vcb_dq = -1;
+        static u64 s_vcb_hit = 0, s_vcb_full = 0; static u32 s_vcb_rep_next = 600u;
         /* Wave 48B: 16-entry dirty_mask CBV history eliminates alternating-shader WC writes (30-32x faster). */
         typedef struct {
             const void* ve;
@@ -10090,9 +10108,9 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         if (dd && dr && !(abx & 0x8000000u) && ve) {
             int reuse = 0;
             if (__builtin_expect(!cchg, 1)) {
-                if (s_vcb_ve == (const void*)ve && s_vcb_hash == ve->hash && s_vcb_vs == vs_idx &&
-                    s_vcb_slot < s_vcb_alloc && s_vcb_frame == s_frame_no && s_vcb_batch == s_batch_epoch && s_vcb_par == (int)par &&
-                    vcb_zeq(zin0, zin1, s_vcb_z0, s_vcb_z1) && s_vcb_dq == dlss_q) {
+                if (s_vcb_last.ve == (const void*)ve && s_vcb_last.hash == ve->hash && s_vcb_last.vs == vs_idx &&
+                    s_vcb_last.slot < s_vcb_last.alloc && s_vcb_last.frame == s_frame_no && s_vcb_last.batch == s_batch_epoch && s_vcb_last.par == (int)par &&
+                    vcb_zeq(zin0, zin1, s_vcb_last.z0, s_vcb_last.z1) && s_vcb_last.dq == dlss_q) {
                     reuse = 1;
                 } else {
                     /* Wave 48B/57: scan 16-entry dirty_mask history newest-first (exact, zero byte
@@ -10102,7 +10120,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                         const u32 hi = (s_vcb_hpos - 1u - k) & 15u;
                         const VcbHistEnt* he = &s_vcb_hist[hi];
                         if (he->ve != (const void*)ve || he->hash != ve->hash || he->vs_idx != vs_idx ||
-                            he->dlss_q != dlss_q || he->vslot >= s_vcb_alloc || !vcb_zeq(zin0, zin1, he->z0, he->z1))
+                            he->dlss_q != dlss_q || he->vslot >= s_vcb_last.alloc || !vcb_zeq(zin0, zin1, he->z0, he->z1))
                             continue;
                         int clean = 1;
                         if (use_cuse) {
@@ -10120,26 +10138,26 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                             for (u32 wi = 0; wi < 16u; wi++) if (he->dirty_mask[wi]) { clean = 0; break; }
                         }
                         if (clean) {
-                            if (s_vcb_slot != he->vslot) s_vcb_sh_ok = 0;
-                            s_vcb_slot = he->vslot; s_vcb_frame = s_frame_no; s_vcb_batch = s_batch_epoch;
-                            s_vcb_par = (int)par; s_vcb_vs = vs_idx; s_vcb_ve = ve; s_vcb_hash = ve->hash;
-                            s_vcb_z0 = zin0; s_vcb_z1 = zin1; s_vcb_dq = dlss_q;
+                            if (s_vcb_last.slot != he->vslot) s_vcb_sh_ok = 0;
+                            s_vcb_last.slot = he->vslot; s_vcb_last.frame = s_frame_no; s_vcb_last.batch = s_batch_epoch;
+                            s_vcb_last.par = (int)par; s_vcb_last.vs = vs_idx; s_vcb_last.ve = ve; s_vcb_last.hash = ve->hash;
+                            s_vcb_last.z0 = zin0; s_vcb_last.z1 = zin1; s_vcb_last.dq = dlss_q;
                             reuse = 1;
                             break;
                         }
                     }
                 }
             } else if (s_vcb_cmp > 0 && s_vcb_sh_ok && ve->cvalid && !ve->crel && !(abx & 0x40000000u) &&
-                       s_vcb_ve == (const void*)ve && s_vcb_hash == ve->hash && s_vcb_vs == vs_idx &&
-                       s_vcb_slot < s_vcb_alloc && s_vcb_frame == s_frame_no && s_vcb_batch == s_batch_epoch && s_vcb_par == (int)par &&
-                       vcb_zeq(zin0, zin1, s_vcb_z0, s_vcb_z1) && s_vcb_dq == dlss_q && vcb_runs_equal(ve, st)) {
+                       s_vcb_last.ve == (const void*)ve && s_vcb_last.hash == ve->hash && s_vcb_last.vs == vs_idx &&
+                       s_vcb_last.slot < s_vcb_last.alloc && s_vcb_last.frame == s_frame_no && s_vcb_last.batch == s_batch_epoch && s_vcb_last.par == (int)par &&
+                       vcb_zeq(zin0, zin1, s_vcb_last.z0, s_vcb_last.z1) && s_vcb_last.dq == dlss_q && vcb_runs_equal(ve, st)) {
                 /* VCB_CMP=1: same constants re-sent with identical bytes -> keep last slot.
                  * The dirty history cannot be clean once cchg is set: the current dirty range was
                  * OR'ed into every entry above, so skip the futile 16-entry mask scan. */
                 reuse = 1;
             }
             if (reuse) {
-                ((D3D12DrawRecord*)dr)->vcb_slot = s_vcb_slot;
+                ((D3D12DrawRecord*)dr)->vcb_slot = s_vcb_last.slot;
                 s_vcb_hit++;
                 if (__builtin_expect(s_frame_no >= s_vcb_rep_next, 0)) {
                     s_vcb_rep_next = (s_frame_no / 600u + 1u) * 600u;
@@ -10150,11 +10168,11 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             }
         }
         s_vcb_full++;
-        const u32 vslot = (dr && s_vcb_alloc < s_max_draws) ? s_vcb_alloc++ : slot;
+        const u32 vslot = (dr && s_vcb_last.alloc < s_max_draws) ? s_vcb_last.alloc++ : slot;
         if (dr) ((D3D12DrawRecord*)dr)->vcb_slot = vslot;
-        s_vcb_slot = vslot; s_vcb_frame = s_frame_no; s_vcb_batch = s_batch_epoch; s_vcb_par = (int)par; s_vcb_vs = vs_idx; s_vcb_ve = ve; s_vcb_hash = ve ? ve->hash : 0;
-        s_vcb_z0 = zin0; s_vcb_z1 = zin1;
-        s_vcb_dq = dlss_q;
+        s_vcb_last.slot = vslot; s_vcb_last.frame = s_frame_no; s_vcb_last.batch = s_batch_epoch; s_vcb_last.par = (int)par; s_vcb_last.vs = vs_idx; s_vcb_last.ve = ve; s_vcb_last.hash = ve ? ve->hash : 0;
+        s_vcb_last.z0 = zin0; s_vcb_last.z1 = zin1;
+        s_vcb_last.dq = dlss_q;
         if (dr && ve && vslot < s_max_draws) {
             VcbHistEnt* he = &s_vcb_hist[s_vcb_hpos & 15u];
             s_vcb_hpos++;
@@ -12422,7 +12440,7 @@ static const u64 k_vstr_rec[17] = {
 #define RMTF_VP        (1u << 0)
 #define RMTF_CLEAR     (1u << 1)
 #define RMTF_SLOW      (1u << 2)
-#define RMTF_MRT       (1u << 3)
+#define RMTF_BC        (1u << 3)   /* Wave 59: precomputed record batch-continuation eligibility */
 #define RMTF_ZS_DIRTY  (1u << 4)
 #define RMTF_DB        (1u << 5)
 #define RMTF_SHKEY     (1u << 6)
@@ -12779,10 +12797,11 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
 } while (0)
 
     const u32 d_end = jb->d1;
+    const RmtRec* const recs = s_rmt_recs;
     for (u32 d = jb->d0; d < d_end; d++) {
         if (__builtin_expect(d + 4u < d_end, 1))
-            __builtin_prefetch(&s_rmt_recs[d + 4u], 0, 1);
-        const RmtRec* r = &s_rmt_recs[d];
+            __builtin_prefetch(&recs[d + 4u], 0, 1);
+        const RmtRec* r = &recs[d];
         const u16 f = r->flags;
         /* Wave 39E / Wave 46 / Wave 55: consecutive identical-state indexed draw fast-path (skips all 12 state compares).
          * Process the whole contiguous BATCH_CONT run in a tight inner loop: no per-draw BATCH_CONT/bc_ok retest,
@@ -12802,24 +12821,24 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     do {
                         /* No per-draw prefetch here: records stream sequentially (HW prefetcher
                          * covers it) and the run head was prefetched by the outer loop. */
-                        const RmtRec* const rr = &s_rmt_recs[d];
+                        const RmtRec* const rr = &recs[d];
                         rmt_mdi_write_zero_vbase(dst++, rr, d);
                         rlen++;
                         d++;
-                    } while (d < d_end && (s_rmt_recs[d].flags & RMTF_BATCH_CONT));
+                    } while (d < d_end && (recs[d].flags & RMTF_BATCH_CONT));
                 } else {
                     do {
-                        const RmtRec* const rr = &s_rmt_recs[d];
+                        const RmtRec* const rr = &recs[d];
                         rmt_mdi_write_zero_vbase(dst++, rr, rr->vcb_slot);
                         rlen++;
                         d++;
-                    } while (d < d_end && (s_rmt_recs[d].flags & RMTF_BATCH_CONT));
+                    } while (d < d_end && (recs[d].flags & RMTF_BATCH_CONT));
                 }
                 mdi_dst = dst;
                 mdi_run_len = rlen;
             } else {
                 do {
-                    const RmtRec* const rr = &s_rmt_recs[d];
+                    const RmtRec* const rr = &recs[d];
                     if (rr->vcb_slot != cur_vcb_slot) {
                         clvt->SetGraphicsRootConstantBufferView(cl, 0,
                             vcb_frame_base + (u64)rr->vcb_slot * VP_CB_STRIDE);
@@ -12828,7 +12847,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     }
                     clvt->DrawIndexedInstanced(cl, rr->draw_count, 1, rr->ib_first, 0, 0);
                     d++;
-                } while (d < d_end && (s_rmt_recs[d].flags & RMTF_BATCH_CONT));
+                } while (d < d_end && (recs[d].flags & RMTF_BATCH_CONT));
             }
             const u32 nrun = d - run_d0;
             if (telem_on) { st_batch_cb += nrun; st_draws += nrun; if (!mdi_on) st_exec_calls += nrun; }
@@ -13258,9 +13277,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     rmt_mdi_write_vbase(mdi_dst++, r, (INT)vbase, sinst);
                     mdi_run_len++;
                 }
-                bc_ok = (vc_gpu_va != 0 && rs.vb_chunk == VC_CHUNK_ID &&
-                         !(f & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
-                                RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
+                bc_ok = (vc_gpu_va != 0 && (f & RMTF_BC) != 0);
             } else {
                 RMT_FLUSH_MDI();
                 const UINT sinst = bt_on ? d : (mdi_on ? r->vcb_slot : 0u);
@@ -13274,9 +13291,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     clvt->DrawIndexedInstanced(cl, r->draw_count, 1, r->ib_first, (INT)vbase, sinst);
                     if (telem_on) st_exec_calls++;
                 } else {
-                    bc_ok = (!mdi_on && vc_gpu_va != 0 && rs.vb_chunk == VC_CHUNK_ID &&
-                             !(f & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
-                                    RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
+                    bc_ok = (!mdi_on && vc_gpu_va != 0 && (f & RMTF_BC) != 0);
                 }
             }
         } else {
@@ -13525,10 +13540,7 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
         const u32 mrt_k = rmt_mrt_key(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1,
                                       dr->rt_mrt[1] ? dr->mrt_slot[1] : -1,
                                       dr->rt_mrt[2] ? dr->mrt_slot[2] : -1);
-        if (mrt_k != 0u) {
-            fl |= RMTF_MRT;
-            cost += 2u;
-        }
+        if (mrt_k != 0u) cost += 2u;
         if (want != prev_want || wz != prev_zs || (mrt_k != 0u) != prev_has_mrt) {
             cost += 24u;
             prev_want = want; prev_zs = wz; prev_has_mrt = (mrt_k != 0u);
@@ -13642,6 +13654,7 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
             const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
                 !(fl & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                         RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
+            if (bc_elig) fl |= RMTF_BC;
             const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY | RMTF_DISP_REC));
             if (bc_elig && p1_bc_ok && want == p1_want_bc && wz == p1_zs_bc && mrt_k == p1_bc_mrt &&
                 pso_use == p1_pso && srv_s == p1_srv && st_ == p1_samp &&
@@ -13742,14 +13755,23 @@ rmt_pass1_done:
         memcpy(jb->zs_dirty, zs_dirty, sizeof zs_dirty);
         memcpy(jb->zs_need_init, zs_need_init, sizeof zs_need_init);
         memcpy(jb->lsk_marked, lsk_marked, sizeof lsk_marked);
+        const RmtRec* const recs = s_rmt_recs;
         for (u32 d = d0; d < d1; d++) {
-        const RmtRec* r = &s_rmt_recs[d];
+        const RmtRec* r = &recs[d];
         const u16 f = r->flags;
-        if (__builtin_expect((f & RMTF_BATCH_CONT) != 0, 1)) continue;
+        if (__builtin_expect((f & RMTF_BATCH_CONT) != 0, 1)) {
+            /* Wave 59: BATCH_CONT carries no state transitions; skip the whole run. */
+            do { d++; } while (d < d1 && (recs[d].flags & RMTF_BATCH_CONT));
+            d--;
+            continue;
+        }
         if (__builtin_expect(!(f & RMTF_VP), 0)) continue;
 
-        const int want_zs = (int)r->zs_slot;
-        const int want = (int)r->rt_slot;
+        /* Wave 59: one 64-bit load for the packed sref/zs/rt/ib/vb_chunk/mrt byte tail. */
+        u64 sb;
+        memcpy(&sb, &r->sref, 8);
+        const int want_zs = (int)(s8)((sb >> 8) & 0xFFu);
+        const int want = (int)(s8)((sb >> 16) & 0xFFu);
 
         if (__builtin_expect((f & (RMTF_ZSAMP | RMTF_LSK_C)) != 0, 0)) {
             const D3D12DrawRecord* dr = &sh->draws[d];
@@ -13782,7 +13804,7 @@ rmt_pass1_done:
             lsk_prev = 0; lsk_prev_zs = want_zs;
         }
 
-        const u32 mk = (u32)r->mrt0 | ((u32)r->mrt1 << 8) | ((u32)r->mrt2 << 16);
+        const u32 mk = (u32)((sb >> 40) & 0xFFFFFFu);
         if (want != cur_rt || mk != cur_mk || want_zs != cur_zs) {
             const int wm0 = (int)(mk & 0xFFu) - 1;
             const int wm1 = (int)((mk >> 8) & 0xFFu) - 1;
@@ -14379,12 +14401,12 @@ static void render_frame_exec(void)
     const D3D12DrawRecord* _srv_mru_dr[2] = { NULL, NULL };
     u32 _srv_mru_gen[2] = { 0u, 0u };
     const u32 _cur_vp_gen = s_d3d.vp_gen;
-    /* Wave 56: 4-entry MRU PSO key memo (register/stack-resident, no hash on steady-state
-     * hits). Wave 56B: single-word tag precheck + true last-hit index; the 256x2 L1
-     * and s_fpi still back working sets larger than four states. */
-    PsoL1Key _p_keys[4];
-    ID3D12PipelineState* _p_psos[4] = { NULL, NULL, NULL, NULL };
-    u32 _p_tags[4] = { 0u, 0u, 0u, 0u };
+    /* Wave 56/59: 4-entry MRU PSO key memo, now one 64 B PsoL1Ent per slot so
+     * tag, key and PSO share a single cache line on a state switch (no hash on
+     * steady-state hits). Wave 56B: single-word tag precheck + true last-hit
+     * index; the 256x2 L1 and s_fpi still back larger working sets. */
+    PsoL1Ent _p_l1[4];
+    for (int _pi = 0; _pi < 4; _pi++) { _p_l1[_pi].pso = NULL; _p_l1[_pi].tag = 0u; }
     u32 _p_next = 0u;
     int _p_mru = 0;
     /* Wave 34 Phase 3B: Fuse RmtRec Pass 1 packing directly into prepass while dr is hot in L1! */
@@ -14488,7 +14510,6 @@ static void render_frame_exec(void)
                                                       dr->rt_mrt[1] ? dr->mrt_slot[1] : -1,
                                                       dr->rt_mrt[2] ? dr->mrt_slot[2] : -1);
                         u16 fl = RMTF_VP | RMTF_CLEAR | RMTF_SLOW;
-                        if (mrt_k != 0u) fl |= RMTF_MRT;
                         if (want != _pp_want || wz != _pp_zs || (mrt_k != 0u) != _pp_mrt) {
                             _pp_wsum += 6u; _pp_want = want; _pp_zs = wz; _pp_mrt = (mrt_k != 0u);
                         }
@@ -15031,7 +15052,7 @@ bt_skip_srv:
                 };
                 int _mru_i = -1;
                 u32 _tag = 0u;
-                if (_p_psos[_p_mru] && pso_l1_key_eq(&_p_keys[_p_mru], &_ck)) {
+                if (_p_l1[_p_mru].pso && pso_l1_key_eq(&_p_l1[_p_mru].key, &_ck)) {
                     _mru_i = _p_mru;
                 } else {
                     /* Steady-state consecutive draws hit the first compare above
@@ -15039,13 +15060,13 @@ bt_skip_srv:
                      * tag precheck over the other slots / L1 ways. */
                     _tag = pso_key_tag(&_ck);
                     for (int _mi = 0; _mi < 4; _mi++) {
-                        if (_mi != _p_mru && _p_tags[_mi] == _tag && _p_psos[_mi] &&
-                            pso_l1_key_eq(&_p_keys[_mi], &_ck)) { _mru_i = _mi; break; }
+                        if (_mi != _p_mru && _p_l1[_mi].tag == _tag && _p_l1[_mi].pso &&
+                            pso_l1_key_eq(&_p_l1[_mi].key, &_ck)) { _mru_i = _mi; break; }
                     }
                 }
                 if (__builtin_expect(_mru_i >= 0, 1)) {
                     _p_mru = _mru_i;
-                    dr->pso_memo = _p_psos[_mru_i];
+                    dr->pso_memo = _p_l1[_mru_i].pso;
                 } else {
                     /* Tag already mixes every key field; reuse it to pick the
                      * 256-set L1 bucket instead of re-hashing 12 words. */
@@ -15082,9 +15103,9 @@ bt_skip_srv:
                     }
                     dr->pso_memo = _res;
                     if (__builtin_expect(_res != NULL, 1)) {
-                        _p_keys[_p_next] = _ck;
-                        _p_tags[_p_next] = _tag;
-                        _p_psos[_p_next] = _res;
+                        _p_l1[_p_next].key = _ck;
+                        _p_l1[_p_next].pso = _res;
+                        _p_l1[_p_next].tag = _tag;
                         _p_mru = (int)_p_next;
                         _p_next = (_p_next + 1u) & 3u;
                     }
@@ -15156,9 +15177,10 @@ bt_skip_srv:
                 /* Native cbuffer(b0) recording emits one draw call per draw, so
                  * per-draw cost dominates the state-change weights. */
                 u32 cost = _pre_mdi_on ? 1u : 8u;
-                if (__builtin_expect((dr->rt_mrt[0] | dr->rt_mrt[1] | dr->rt_mrt[2]) != 0u, 0)) { fl |= RMTF_MRT; cost += 2u; }
-                if (want != _pp_want || wz != _pp_zs || ((fl & RMTF_MRT) != 0) != _pp_mrt) {
-                    cost += 24u; _pp_want = want; _pp_zs = wz; _pp_mrt = (fl & RMTF_MRT) != 0;
+                const int has_mrt = (dr->rt_mrt[0] | dr->rt_mrt[1] | dr->rt_mrt[2]) != 0u;
+                if (__builtin_expect(has_mrt, 0)) cost += 2u;
+                if (want != _pp_want || wz != _pp_zs || has_mrt != _pp_mrt) {
+                    cost += 24u; _pp_want = want; _pp_zs = wz; _pp_mrt = has_mrt;
                 }
                 if (__builtin_expect(dr->zsamp_zs >= 0 && dr->zsamp_rt >= 0, 0)) { _pp_need_zconv = 1; fl |= RMTF_ZSAMP | RMTF_SLOW; cost += 16u; }
                 if (__builtin_expect(_pre_has_lsk && lsk_is_coarse(dr), 0)) { _pp_need_lsk = 1; fl |= RMTF_LSK_C | RMTF_SLOW; cost += 10u; }
@@ -15225,6 +15247,7 @@ bt_skip_srv:
                 const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
                     !(fl & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                             RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
+                if (bc_elig) fl |= RMTF_BC;
                 const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY | RMTF_BTEX | RMTF_DISP_REC));
                 const int srv_fcb_same = _bt_ok ? 1 : (srv_s == _pp_bc_srv && dr->fcb_slot == _pp_bc_fcb);
                 if (bc_elig && _pp_bc_ok && want == _pp_bc_want && wz == _pp_bc_zs && mrt_k == _pp_bc_mrt &&
@@ -18234,9 +18257,13 @@ static inline int ic_ready(void)
     if (__builtin_expect(s_ic_map[s_ic_bank] != NULL, 1)) return 1;
     return ic_ready_impl();
 }
-/* Dedupe table (open addressing, generation-stamped so it is never cleared). */
+/* Dedupe table (open addressing, generation-stamped so it is never cleared).
+ * Wave 59: one 16 B entry per slot (gen/key/val/pad) keeps a probe in a single
+ * cache line instead of touching three separate 4 MB arrays. */
 #define VIB_HT_MAX (1u << 20)
-static u32 *s_vht_key, *s_vht_val, *s_vht_gen; static u32 s_vht_g = 0;
+typedef struct { u32 gen, key, val, pad; } VibHtEnt;
+_Static_assert(sizeof(VibHtEnt) == 16, "VibHtEnt must be 16 bytes");
+static VibHtEnt* s_vht = NULL; static u32 s_vht_g = 0;
 /* Convert the unique guest indices of L[0..n) into out (stride s_vpk slots) and
  * write ib[j] = bias + local index. Returns the unique count (0 = failed). */
 /* v33 VTX_ASYNC=<workers> (default 3, 0 = off): the RSX thread was 90% busy and ~35% of
@@ -18561,7 +18588,8 @@ static inline int vib_range_on(void)
 }
 static u32 vib_build(const rsx_state* st, const u32* L, u32 n, VPSlot* out, u32* ib, u32 bias)
 {
-    if (vib_range_on() && n && va_on() > 0 && s_vf_ok && !st->imm_active) {   /* v46 */
+    const int va_n = va_on();
+    if (vib_range_on() && n && va_n > 0 && s_vf_ok && !st->imm_active) {   /* v46 */
         u32 mn, mx;
         if (__builtin_expect(L == s_vc_hint_L && n == s_vc_hint_n, 0)) {
             mn = s_vc_hint_mn; mx = s_vc_hint_mx;
@@ -18590,31 +18618,31 @@ static u32 vib_build(const rsx_state* st, const u32* L, u32 n, VPSlot* out, u32*
         }
     }
     s_vib_hash_hits++;
-    if (!s_vht_key) {
-        s_vht_key = (u32*)malloc(VIB_HT_MAX * sizeof(u32));
-        s_vht_val = (u32*)malloc(VIB_HT_MAX * sizeof(u32));
-        s_vht_gen = (u32*)calloc(VIB_HT_MAX, sizeof(u32));
-        if (!s_vht_key || !s_vht_val || !s_vht_gen) return 0;
+    if (!s_vht) {
+        s_vht = (VibHtEnt*)calloc(VIB_HT_MAX, sizeof(VibHtEnt));
+        if (!s_vht) return 0;
     }
     u32 sz = 1024; while (sz < 2 * n && sz < VIB_HT_MAX) sz <<= 1;
     if (sz < 2 * n) return 0;                       /* too big for the table: old path */
-    if (++s_vht_g == 0) { memset(s_vht_gen, 0, VIB_HT_MAX * sizeof(u32)); s_vht_g = 1; }
+    if (++s_vht_g == 0) { memset(s_vht, 0, (size_t)VIB_HT_MAX * sizeof(VibHtEnt)); s_vht_g = 1; }
     const u32 g = s_vht_g, mask = sz - 1;
     VFAttr vfa[16]; memcpy(vfa, s_vfa, sizeof vfa);
-    int async = (va_on() > 0 && s_vf_ok && !st->imm_active && n <= (1u << 20));
+    int async = (va_n > 0 && s_vf_ok && !st->imm_active && n <= (1u << 20));
+    VibHtEnt* const vh = s_vht;
     u32 u = 0;
     for (u32 j = 0; j < n; j++) {
         u32 vi = L[j];
         u32 h = (vi * 0x9E3779B1u) & mask;
         for (;;) {
-            if (s_vht_gen[h] != g) {                /* new vertex */
-                s_vht_gen[h] = g; s_vht_key[h] = vi; s_vht_val[h] = u;
+            VibHtEnt* const e = &vh[h];
+            if (e->gen != g) {                      /* new vertex */
+                e->gen = g; e->key = vi; e->val = u;
                 if (async) s_va_uniq[u] = vi;       /* v33: converted by the workers */
                 else read_vp_vertex_fast_p(st, vfa, vi, &out[(size_t)u * s_vpk]);
                 ib[j] = bias + u; u++;
                 break;
             }
-            if (s_vht_key[h] == vi) { ib[j] = bias + s_vht_val[h]; break; }
+            if (e->key == vi) { ib[j] = bias + e->val; break; }
             h = (h + 1) & mask;
         }
     }
@@ -20400,8 +20428,8 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
     vcw_drain();   /* sync path below owns the cache state now */
     int e = -1; u32 hit_data = 0;
     VcFk* m_save = NULL;
-    if (keyed && (vc_fk_active() | swd_use())) {   /* v198 VC_FASTKEY: reuse the last full key when nothing visible changed */
-        const int sw = swd_use();     /* v220 VC_SWD: software page-dirty map (no poll, no sampling); v243C phase-gated */
+    const int sw = keyed ? swd_use() : 0;   /* Wave 59: evaluate the phase-gated SWD switch once */
+    if (keyed && (vc_fk_active() | sw)) {   /* v198 VC_FASTKEY: reuse the last full key when nothing visible changed */
         const int ww = sw ? 0 : ww_active();   /* v219: exact page write tracking instead of the 16-probe sample */
         SwdSeq* swq = NULL;
         if (sw) {   /* v220b frame-order prefetch */

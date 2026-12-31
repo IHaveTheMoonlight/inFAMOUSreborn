@@ -133,6 +133,42 @@ static void vdec_store_fill(u32 ea, u8 val, size_t nbytes)
     }
 }
 
+/* Fill a 4-byte-aligned guest range with a repeated big-endian 32-bit word.
+ * Streams a pre-repeated scratch block so a whole contiguous plane is one
+ * sequence of large block stores instead of per-row stores; WWATCH and
+ * reservation breaks are still reported word-for-word in byte order. */
+static void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes,
+                                 u8* scratch, size_t scratch_bytes)
+{
+    if (!nbytes)
+        return;
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + nbytes > g_ww_lo)) {
+        for (size_t off = 0; off < nbytes; off += 4u)
+            PS3_WW_CHECK(ea + (u32)off, word, 4);
+    }
+    size_t chunk = nbytes < scratch_bytes ? nbytes : scratch_bytes;
+    chunk &= ~(size_t)3u;
+    if (!chunk)
+        return;
+    const u32 be = ps3_bswap32(word);
+    const u64 pair = ((u64)be << 32) | (u64)be;
+    for (size_t off = 0; off + 8u <= chunk; off += 8u)
+        memcpy(scratch + off, &pair, 8u);
+    if (chunk & 4u)
+        memcpy(scratch + (chunk & ~(size_t)7u), &be, 4u);
+    size_t off = 0;
+    while (nbytes - off > chunk) {
+        vm_memcpy_to(ea + (u32)off, scratch, chunk);
+        off += chunk;
+    }
+    if (off < nbytes)
+        vm_memcpy_to(ea + (u32)off, scratch, nbytes - off);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        for (size_t r = 0; r < nbytes; r += 4u)
+            ppu_resv_break_store(ea + (u32)r);
+    }
+}
+
 /* Deliver a vdec message to the guest callback (handle, msgType, msgData,
  * cbArg). It is a guest OPD, so it goes through g_ps3_guest_caller; this used
  * to call it as a host function pointer, which crashes the first time a
@@ -264,11 +300,12 @@ s32 cellVdecDecodeAu(CellVdecHandle handle, s32 mode, const CellVdecAuInfo* auIn
     u32 raw[8];
     vm_memcpy_from(raw, au_ea, sizeof(raw));
     CellVdecAuInfo au;
+    u64 raw64;
     au.startAddr = ps3_bswap32(raw[0]);
     au.size      = ps3_bswap32(raw[1]);
-    au.pts       = ((u64)ps3_bswap32(raw[2]) << 32) | (u64)ps3_bswap32(raw[3]);
-    au.dts       = ((u64)ps3_bswap32(raw[4]) << 32) | (u64)ps3_bswap32(raw[5]);
-    au.userData  = ((u64)ps3_bswap32(raw[6]) << 32) | (u64)ps3_bswap32(raw[7]);
+    memcpy(&raw64, raw + 2, sizeof(raw64)); au.pts      = ps3_bswap64(raw64);
+    memcpy(&raw64, raw + 4, sizeof(raw64)); au.dts      = ps3_bswap64(raw64);
+    memcpy(&raw64, raw + 6, sizeof(raw64)); au.userData = ps3_bswap64(raw64);
 
     if (PPU_MEM_UNLIKELY(vdec_trace_on()))
         vdec_trace_decode_au(handle, au.startAddr, au.size, au.pts);
@@ -384,16 +421,21 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
             vdec_store_fill(dst, 0, (size_t)rowlen * (size_t)h);
             return CELL_OK;
         }
-        const u32 be_pattern = ps3_bswap32(pattern);
-        for (u32 x = 0; x < w; x++) row_words[x] = be_pattern;
-        store_bytes = rowlen;
-        break; }
+        vdec_store_pattern32(dst, pattern, (size_t)rowlen * (size_t)h,
+                             row, sizeof(row_words));
+        return CELL_OK; }
     case 2: {                                          /* UYVY: U Y V Y */
         rowlen = w * 2u;
         const u32 nwords = rowlen >> 2;
+        store_bytes = (size_t)nwords * 4u;
+        if (store_bytes == (size_t)rowlen) {
+            vdec_store_pattern32(dst, 0x10801080u,
+                                 store_bytes * (size_t)h,
+                                 row, sizeof(row_words));
+            return CELL_OK;
+        }
         const u32 be_pattern = ps3_bswap32(0x10801080u);
         for (u32 x = 0; x < nwords; x++) row_words[x] = be_pattern;
-        store_bytes = (size_t)nwords * 4u;
         break; }
     default: {                                         /* YUV420 planar */
         const u32 lwords = w >> 2;

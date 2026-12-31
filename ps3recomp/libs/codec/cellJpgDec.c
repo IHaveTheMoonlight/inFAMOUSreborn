@@ -197,7 +197,33 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         i += 16u;
     }
 #elif defined(JPGDEC_SSE2)
-    for (; i + 64u <= nbytes; i += 64u) {
+    for (; i + 128u <= nbytes; i += 128u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
+        __m128i v4 = _mm_loadu_si128((const __m128i*)(src + i + 64u));
+        __m128i v5 = _mm_loadu_si128((const __m128i*)(src + i + 80u));
+        __m128i v6 = _mm_loadu_si128((const __m128i*)(src + i + 96u));
+        __m128i v7 = _mm_loadu_si128((const __m128i*)(src + i + 112u));
+        v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
+        v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
+        v2 = _mm_or_si128(_mm_slli_epi32(v2, 8), _mm_srli_epi32(v2, 24));
+        v3 = _mm_or_si128(_mm_slli_epi32(v3, 8), _mm_srli_epi32(v3, 24));
+        v4 = _mm_or_si128(_mm_slli_epi32(v4, 8), _mm_srli_epi32(v4, 24));
+        v5 = _mm_or_si128(_mm_slli_epi32(v5, 8), _mm_srli_epi32(v5, 24));
+        v6 = _mm_or_si128(_mm_slli_epi32(v6, 8), _mm_srli_epi32(v6, 24));
+        v7 = _mm_or_si128(_mm_slli_epi32(v7, 8), _mm_srli_epi32(v7, 24));
+        _mm_storeu_si128((__m128i*)(dst + i),        v0);
+        _mm_storeu_si128((__m128i*)(dst + i + 16u),  v1);
+        _mm_storeu_si128((__m128i*)(dst + i + 32u),  v2);
+        _mm_storeu_si128((__m128i*)(dst + i + 48u),  v3);
+        _mm_storeu_si128((__m128i*)(dst + i + 64u),  v4);
+        _mm_storeu_si128((__m128i*)(dst + i + 80u),  v5);
+        _mm_storeu_si128((__m128i*)(dst + i + 96u),  v6);
+        _mm_storeu_si128((__m128i*)(dst + i + 112u), v7);
+    }
+    if (i + 64u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
         __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
         __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
@@ -210,6 +236,7 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         _mm_storeu_si128((__m128i*)(dst + i + 16u), v1);
         _mm_storeu_si128((__m128i*)(dst + i + 32u), v2);
         _mm_storeu_si128((__m128i*)(dst + i + 48u), v3);
+        i += 64u;
     }
     if (i + 32u <= nbytes) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));

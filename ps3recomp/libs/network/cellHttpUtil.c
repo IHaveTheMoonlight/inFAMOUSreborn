@@ -108,6 +108,165 @@ static const s8 s_hex_val[256] = {
      -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
 };
 
+/* Offset of the first NUL or one delimiter byte. */
+static inline u32 http_util_scan_stop1(const char* s, unsigned char a)
+{
+    u32 i = 0;
+#if defined(HTTP_UTIL_X86_SIMD) || defined(HTTP_UTIL_NEON)
+#  if defined(HTTP_UTIL_X86_SIMD) && defined(__AVX2__)
+    while (((uintptr_t)(s + i) & 31u) != 0u) {
+        const unsigned char ch = (unsigned char)s[i];
+        if (!ch || ch == a)
+            return i;
+        i++;
+    }
+    {
+        const __m256i va = _mm256_set1_epi8((char)a);
+        const __m256i vz = _mm256_setzero_si256();
+        for (;;) {
+            const __m256i v = _mm256_load_si256((const __m256i*)(s + i));
+            const __m256i eq = _mm256_or_si256(_mm256_cmpeq_epi8(v, va),
+                                               _mm256_cmpeq_epi8(v, vz));
+            const u32 mask = (u32)_mm256_movemask_epi8(eq);
+            if (mask)
+                return i + http_util_ctz32(mask);
+            i += 32u;
+        }
+    }
+#  elif defined(HTTP_UTIL_X86_SIMD)
+    while (((uintptr_t)(s + i) & 15u) != 0u) {
+        const unsigned char ch = (unsigned char)s[i];
+        if (!ch || ch == a)
+            return i;
+        i++;
+    }
+    {
+        const __m128i va = _mm_set1_epi8((char)a);
+        const __m128i vz = _mm_setzero_si128();
+        for (;;) {
+            const __m128i v = _mm_load_si128((const __m128i*)(s + i));
+            const __m128i eq = _mm_or_si128(_mm_cmpeq_epi8(v, va),
+                                            _mm_cmpeq_epi8(v, vz));
+            const u32 mask = (u32)_mm_movemask_epi8(eq);
+            if (mask)
+                return i + http_util_ctz32(mask);
+            i += 16u;
+        }
+    }
+#  else
+    while (((uintptr_t)(s + i) & 15u) != 0u) {
+        const unsigned char ch = (unsigned char)s[i];
+        if (!ch || ch == a)
+            return i;
+        i++;
+    }
+    {
+        const uint8x16_t va = vdupq_n_u8((u8)a);
+        const uint8x16_t vz = vdupq_n_u8(0);
+        for (;;) {
+            const uint8x16_t v = vld1q_u8((const u8*)(s + i));
+            const uint8x16_t eq = vorrq_u8(vceqq_u8(v, va), vceqq_u8(v, vz));
+            const u32 mask = http_util_neon_movemask(eq);
+            if (mask)
+                return i + http_util_ctz32(mask);
+            i += 16u;
+        }
+    }
+#  endif
+#else
+    for (;;) {
+        const unsigned char ch = (unsigned char)s[i];
+        if (!ch || ch == a)
+            return i;
+        i++;
+    }
+#endif
+}
+
+/* Offset of the first NUL or either of two delimiter bytes. */
+static inline u32 http_util_scan_stop2(const char* s, unsigned char a,
+                                       unsigned char b)
+{
+    u32 i = 0;
+#if defined(HTTP_UTIL_X86_SIMD) || defined(HTTP_UTIL_NEON)
+#  if defined(HTTP_UTIL_X86_SIMD) && defined(__AVX2__)
+    while (((uintptr_t)(s + i) & 31u) != 0u) {
+        const unsigned char ch = (unsigned char)s[i];
+        if (!ch || ch == a || ch == b)
+            return i;
+        i++;
+    }
+    {
+        const __m256i va = _mm256_set1_epi8((char)a);
+        const __m256i vb = _mm256_set1_epi8((char)b);
+        const __m256i vz = _mm256_setzero_si256();
+        for (;;) {
+            const __m256i v = _mm256_load_si256((const __m256i*)(s + i));
+            const __m256i eq = _mm256_or_si256(
+                _mm256_cmpeq_epi8(v, va),
+                _mm256_or_si256(_mm256_cmpeq_epi8(v, vb),
+                                _mm256_cmpeq_epi8(v, vz)));
+            const u32 mask = (u32)_mm256_movemask_epi8(eq);
+            if (mask)
+                return i + http_util_ctz32(mask);
+            i += 32u;
+        }
+    }
+#  elif defined(HTTP_UTIL_X86_SIMD)
+    while (((uintptr_t)(s + i) & 15u) != 0u) {
+        const unsigned char ch = (unsigned char)s[i];
+        if (!ch || ch == a || ch == b)
+            return i;
+        i++;
+    }
+    {
+        const __m128i va = _mm_set1_epi8((char)a);
+        const __m128i vb = _mm_set1_epi8((char)b);
+        const __m128i vz = _mm_setzero_si128();
+        for (;;) {
+            const __m128i v = _mm_load_si128((const __m128i*)(s + i));
+            const __m128i eq = _mm_or_si128(
+                _mm_cmpeq_epi8(v, va),
+                _mm_or_si128(_mm_cmpeq_epi8(v, vb), _mm_cmpeq_epi8(v, vz)));
+            const u32 mask = (u32)_mm_movemask_epi8(eq);
+            if (mask)
+                return i + http_util_ctz32(mask);
+            i += 16u;
+        }
+    }
+#  else
+    while (((uintptr_t)(s + i) & 15u) != 0u) {
+        const unsigned char ch = (unsigned char)s[i];
+        if (!ch || ch == a || ch == b)
+            return i;
+        i++;
+    }
+    {
+        const uint8x16_t va = vdupq_n_u8((u8)a);
+        const uint8x16_t vb = vdupq_n_u8((u8)b);
+        const uint8x16_t vz = vdupq_n_u8(0);
+        for (;;) {
+            const uint8x16_t v = vld1q_u8((const u8*)(s + i));
+            const uint8x16_t eq = vorrq_u8(
+                vorrq_u8(vceqq_u8(v, va), vceqq_u8(v, vb)),
+                vceqq_u8(v, vz));
+            const u32 mask = http_util_neon_movemask(eq);
+            if (mask)
+                return i + http_util_ctz32(mask);
+            i += 16u;
+        }
+    }
+#  endif
+#else
+    for (;;) {
+        const unsigned char ch = (unsigned char)s[i];
+        if (!ch || ch == a || ch == b)
+            return i;
+        i++;
+    }
+#endif
+}
+
 /* Offset of the first NUL or one of three delimiter bytes. */
 static inline u32 http_util_scan_stop3(const char* s, unsigned char a,
                                        unsigned char b, unsigned char c)
@@ -364,7 +523,7 @@ s32 cellHttpUtilParseUri(CellHttpUtilUri* uri, const char* url,
 
     /* Path */
     if (*p == '/') {
-        const char* path_end = p + http_util_scan_stop3(p, '?', '#', 0);
+        const char* path_end = p + http_util_scan_stop2(p, '?', '#');
         u32 plen = (u32)(path_end - p);
         if (plen >= sizeof(uri->path)) plen = sizeof(uri->path) - 1;
         memcpy(uri->path, p, plen);
@@ -378,7 +537,7 @@ s32 cellHttpUtilParseUri(CellHttpUtilUri* uri, const char* url,
     /* Query */
     if (*p == '?') {
         p++;
-        const size_t qlen = (size_t)http_util_scan_stop3(p, '#', 0, 0);
+        const size_t qlen = (size_t)http_util_scan_stop1(p, '#');
         const char* q_end = p + qlen;
         size_t qcopy = qlen;
         if (qcopy >= sizeof(uri->query)) qcopy = sizeof(uri->query) - 1;
@@ -545,6 +704,47 @@ static inline uint8x16_t http_util_unreserved128_neon(uint8x16_t v)
 }
 #endif
 
+#if defined(HTTP_UTIL_X86_SIMD) || defined(HTTP_UTIL_NEON)
+/* Emit one vector chunk using its precomputed unreserved-character mask.
+ * Processing the whole chunk from one mask avoids reloading and re-testing
+ * the same vector once per escaped byte while preserving scalar output
+ * truncation at the exact same byte on NO_BUFFER. */
+static inline s32 http_escape_emit_chunk(char* out, u32 outSize, u32* pos,
+                                         const u8* src, u32 unreserved_mask,
+                                         u32 width)
+{
+    const u32 full = (width == 32u) ? 0xFFFFFFFFu : 0xFFFFu;
+    u32 bit = 0;
+    while (bit < width) {
+        const u32 inv = (~unreserved_mask) & full & (~0u << bit);
+        const u32 k = inv ? http_util_ctz32(inv) : width;
+        if (k > bit) {
+            const u32 run = k - bit;
+            const u32 avail = (*pos < outSize) ? (outSize - *pos) : 0u;
+            if (run > avail) {
+                if (avail)
+                    memcpy(out + *pos, src + bit, avail);
+                *pos += avail;
+                return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+            }
+            memcpy(out + *pos, src + bit, run);
+            *pos += run;
+        }
+        if (k >= width)
+            break;
+        if (*pos + 3u > outSize)
+            return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+        const u8 c = src[k];
+        out[*pos]      = '%';
+        out[*pos + 1u] = s_hex[(c >> 4) & 0xF];
+        out[*pos + 2u] = s_hex[c & 0xF];
+        *pos += 3u;
+        bit = k + 1u;
+    }
+    return CELL_OK;
+}
+#endif
+
 /* Host-pointer core, shared by the guest entry point and by
  * cellHttpUtilFormUrlEncode.
  *
@@ -568,19 +768,11 @@ static s32 http_escape_uri_host(char* out, u32 outSize,
         const __m256i v = _mm256_loadu_si256((const __m256i*)(src + i));
         const u32 m = (u32)_mm256_movemask_epi8(http_util_unreserved256(v));
         if (m != 0xFFFFFFFFu) {
-            const u32 k = http_util_ctz32(~m);
-            if (k) {
-                memcpy(out + pos, src + i, k);
-                i += k;
-                pos += k;
-            }
-            if (pos + 3u > outSize)
-                return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
-            const u8 c = src[i];
-            out[pos++] = '%';
-            out[pos++] = s_hex[(c >> 4) & 0xF];
-            out[pos++] = s_hex[c & 0xF];
-            i++;
+            const s32 rc = http_escape_emit_chunk(out, outSize, &pos,
+                                                  src + i, m, 32u);
+            if (rc != CELL_OK)
+                return rc;
+            i += 32u;
             continue;
         }
         _mm256_storeu_si256((__m256i*)(out + pos), v);
@@ -593,19 +785,11 @@ static s32 http_escape_uri_host(char* out, u32 outSize,
         const __m128i v = _mm_loadu_si128((const __m128i*)(src + i));
         const u32 m = (u32)_mm_movemask_epi8(http_util_unreserved128(v));
         if (m != 0xFFFFu) {
-            const u32 k = http_util_ctz32(~m);
-            if (k) {
-                memcpy(out + pos, src + i, k);
-                i += k;
-                pos += k;
-            }
-            if (pos + 3u > outSize)
-                return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
-            const u8 c = src[i];
-            out[pos++] = '%';
-            out[pos++] = s_hex[(c >> 4) & 0xF];
-            out[pos++] = s_hex[c & 0xF];
-            i++;
+            const s32 rc = http_escape_emit_chunk(out, outSize, &pos,
+                                                  src + i, m, 16u);
+            if (rc != CELL_OK)
+                return rc;
+            i += 16u;
             continue;
         }
         _mm_storeu_si128((__m128i*)(out + pos), v);
@@ -618,19 +802,11 @@ static s32 http_escape_uri_host(char* out, u32 outSize,
         const uint8x16_t v = vld1q_u8(src + i);
         const u32 m = http_util_neon_movemask(http_util_unreserved128_neon(v));
         if (m != 0xFFFFu) {
-            const u32 k = http_util_ctz32((u32)(~m) & 0xFFFFu);
-            if (k) {
-                memcpy(out + pos, src + i, k);
-                i += k;
-                pos += k;
-            }
-            if (pos + 3u > outSize)
-                return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
-            const u8 c = src[i];
-            out[pos++] = '%';
-            out[pos++] = s_hex[(c >> 4) & 0xF];
-            out[pos++] = s_hex[c & 0xF];
-            i++;
+            const s32 rc = http_escape_emit_chunk(out, outSize, &pos,
+                                                  src + i, m, 16u);
+            if (rc != CELL_OK)
+                return rc;
+            i += 16u;
             continue;
         }
         vst1q_u8((u8*)(out + pos), v);
@@ -1011,6 +1187,22 @@ s32 cellHttpUtilBase64Encode(char* out, u32 outSize,
     u32 pos = 0;
     u32 i = 0;
 #if defined(HTTP_UTIL_X86_SIMD) && defined(__AVX2__)
+    while (i + 48u <= dataSize && pos + 64u <= outSize) {
+        const __m128i a0 = http_util_load12(data + i);
+        const __m128i b0 = http_util_load12(data + i + 12);
+        const __m128i a1 = http_util_load12(data + i + 24);
+        const __m128i b1 = http_util_load12(data + i + 36);
+        const __m256i in0 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(a0), b0, 1);
+        const __m256i in1 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(a1), b1, 1);
+        _mm256_storeu_si256((__m256i*)(out + pos),
+                            http_util_b64_encode32(in0));
+        _mm256_storeu_si256((__m256i*)(out + pos + 32),
+                            http_util_b64_encode32(in1));
+        i += 48u;
+        pos += 64u;
+    }
     while (i + 24u <= dataSize && pos + 32u <= outSize) {
         const __m128i a = http_util_load12(data + i);
         const __m128i b = http_util_load12(data + i + 12);
@@ -1081,6 +1273,32 @@ s32 cellHttpUtilBase64Decode(u8* out, u32 outSize,
     u32 i = 0;
     while (i < encodedLen) {
 #if defined(HTTP_UTIL_X86_SIMD) && defined(__AVX2__)
+        if (i + 64u <= encodedLen && pos + 48u <= outSize) {
+            __m256i valid0, valid1;
+            const __m256i c0 = _mm256_loadu_si256(
+                (const __m256i*)(encoded + i));
+            const __m256i c1 = _mm256_loadu_si256(
+                (const __m256i*)(encoded + i + 32));
+            const __m256i idx0 = http_util_b64_map32(c0, &valid0);
+            const __m256i idx1 = http_util_b64_map32(c1, &valid1);
+            const u32 allvalid = (u32)_mm256_movemask_epi8(
+                _mm256_and_si256(valid0, valid1));
+            if (allvalid == 0xFFFFFFFFu) {
+                const __m256i packed0 = http_util_b64_pack32(idx0);
+                const __m256i packed1 = http_util_b64_pack32(idx1);
+                http_util_store12(out + pos,
+                    _mm256_castsi256_si128(packed0));
+                http_util_store12(out + pos + 12,
+                    _mm256_extracti128_si256(packed0, 1));
+                http_util_store12(out + pos + 24,
+                    _mm256_castsi256_si128(packed1));
+                http_util_store12(out + pos + 36,
+                    _mm256_extracti128_si256(packed1, 1));
+                pos += 48u;
+                i += 64u;
+                continue;
+            }
+        }
         if (i + 32u <= encodedLen && pos + 24u <= outSize) {
             __m256i valid;
             const __m256i c = _mm256_loadu_si256(

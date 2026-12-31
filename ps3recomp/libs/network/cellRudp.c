@@ -27,7 +27,7 @@ static PPU_MEM_NOINLINE int rudp_trace_resolve(void)
     RUDP_STORE_RLX32(&s_rudp_trace, v);
     return v;
 }
-static inline int rudp_trace_on(void)
+static PPU_FORCEINLINE int rudp_trace_on(void)
 {
     const int v = RUDP_LOAD_RLX32(&s_rudp_trace);
     if (PPU_MEM_UNLIKELY(v < 0))

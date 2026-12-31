@@ -28,7 +28,7 @@ static PPU_MEM_NOINLINE int net_trace_resolve(void)
     NET_STORE_RLX32(&s_net_trace, v);
     return v;
 }
-static inline int net_trace_on(void)
+static PPU_FORCEINLINE int net_trace_on(void)
 {
     const int v = NET_LOAD_RLX32(&s_net_trace);
     if (PPU_MEM_UNLIKELY(v < 0))

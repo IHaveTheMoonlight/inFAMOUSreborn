@@ -34,7 +34,7 @@
     static inline u32 http_ctz32(u32 x) { u32 n = 0; while ((x & 1u) == 0u) { x >>= 1; n++; } return n; }
     #endif
   #else
-    static inline u32 http_ctz32(u32 x) { return (u32)__builtin_ctz(x); }
+    static PPU_FORCEINLINE u32 http_ctz32(u32 x) { return (u32)__builtin_ctz(x); }
   #endif
 #endif
 
@@ -158,7 +158,7 @@ static PPU_MEM_NOINLINE int http_trace_resolve(void)
     HTTP_STORE_RLX32(&s_http_trace, v);
     return v;
 }
-static inline int http_trace_on(void)
+static PPU_FORCEINLINE int http_trace_on(void)
 {
     const int v = HTTP_LOAD_RLX32(&s_http_trace);
     if (PPU_MEM_UNLIKELY(v < 0))
@@ -325,7 +325,7 @@ static PPU_MEM_NOINLINE void http_trace_abort_transaction(u32 transId)
  * -----------------------------------------------------------------------*/
 
 /* Apply a timeout (in microseconds) to the transaction's socket. */
-static void http_apply_timeout(http_socket_t sock, int send, u32 usec)
+static inline void http_apply_timeout(http_socket_t sock, int send, u32 usec)
 {
     if (sock == HTTP_INVALID_SOCKET)
         return;
@@ -365,8 +365,17 @@ static void http_close_slot_socket(HttpTransSlot* t)
     t->body_overflow_len = 0;
 }
 
+/* Cold failure cleanup for the response-header receive path. */
+static PPU_MEM_NOINLINE s32 http_recv_fail_close(HttpTransSlot* t, u32* received)
+{
+    http_close_slot_socket(t);
+    if (received)
+        vm_write32((u32)(uintptr_t)received, (u32)0);
+    return CELL_HTTP_ERROR_RECV_FAILED;
+}
+
 /* Bounds + single relaxed flag load for transaction/client lookups. */
-static inline HttpTransSlot* http_trans_lookup(CellHttpTransId transId)
+static PPU_FORCEINLINE HttpTransSlot* http_trans_lookup(CellHttpTransId transId)
 {
     if (PPU_MEM_UNLIKELY(transId >= CELL_HTTP_MAX_TRANSACTIONS))
         return NULL;
@@ -376,7 +385,7 @@ static inline HttpTransSlot* http_trans_lookup(CellHttpTransId transId)
     return t;
 }
 
-static inline int http_client_active(CellHttpClientId clientId)
+static PPU_FORCEINLINE int http_client_active(CellHttpClientId clientId)
 {
     if (PPU_MEM_UNLIKELY(clientId >= CELL_HTTP_MAX_CLIENTS))
         return 0;
@@ -407,7 +416,7 @@ static void http_copy_cstr(char* dst, size_t cap, const char* src)
 }
 
 /* Bounds-checked append helpers for HTTP request/URL formatting. */
-static size_t http_buf_append_bytes(char* dst, size_t cap, size_t pos, const char* s, size_t n)
+static inline size_t http_buf_append_bytes(char* dst, size_t cap, size_t pos, const char* s, size_t n)
 {
     if (pos + 1 >= cap) return pos;
     size_t avail = cap - 1 - pos;
@@ -416,12 +425,12 @@ static size_t http_buf_append_bytes(char* dst, size_t cap, size_t pos, const cha
     return pos + n;
 }
 
-static size_t http_buf_append_cstr(char* dst, size_t cap, size_t pos, const char* s)
+static inline size_t http_buf_append_cstr(char* dst, size_t cap, size_t pos, const char* s)
 {
     return s ? http_buf_append_bytes(dst, cap, pos, s, strlen(s)) : pos;
 }
 
-static size_t http_buf_append_u64(char* dst, size_t cap, size_t pos, u64 v)
+static inline size_t http_buf_append_u64(char* dst, size_t cap, size_t pos, u64 v)
 {
     char tmp[24];
     size_t i = sizeof(tmp);
@@ -502,7 +511,7 @@ static const char* http_find_header_end(const char* buf, u32 len)
     return NULL;
 }
 
-static inline unsigned char http_ascii_lower(unsigned char c)
+static PPU_FORCEINLINE unsigned char http_ascii_lower(unsigned char c)
 {
     return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
 }
@@ -606,7 +615,7 @@ static const char* http_memcasestr(const char* hay, u32 hay_len,
     return NULL;
 }
 
-static inline int http_memcaseeq_lower(const char* hay, const char* needle, u32 n)
+static PPU_FORCEINLINE int http_memcaseeq_lower(const char* hay, const char* needle, u32 n)
 {
     for (u32 i = 0; i < n; i++) {
         if (http_ascii_lower((unsigned char)hay[i]) != (unsigned char)needle[i])
@@ -615,17 +624,75 @@ static inline int http_memcaseeq_lower(const char* hay, const char* needle, u32 
     return 1;
 }
 
-static inline void http_find_fields_at(const char* buf, u32 len, u32 pos,
-                                       const char** cl, const char** conn)
+#if defined(HTTP_X86_SIMD) && defined(__AVX2__)
+/* Case-insensitive "con" candidate mask: both response fields start with it. */
+static inline u32 http_find_con_mask256(const char* p)
 {
-    if (pos + 1u >= len)
+    const __m256i v0 = _mm256_loadu_si256((const __m256i*)p);
+    const __m256i v1 = _mm256_loadu_si256((const __m256i*)(p + 1));
+    const __m256i v2 = _mm256_loadu_si256((const __m256i*)(p + 2));
+    const __m256i c = _mm256_or_si256(
+        _mm256_cmpeq_epi8(v0, _mm256_set1_epi8('c')),
+        _mm256_cmpeq_epi8(v0, _mm256_set1_epi8('C')));
+    const __m256i o = _mm256_or_si256(
+        _mm256_cmpeq_epi8(v1, _mm256_set1_epi8('o')),
+        _mm256_cmpeq_epi8(v1, _mm256_set1_epi8('O')));
+    const __m256i n = _mm256_or_si256(
+        _mm256_cmpeq_epi8(v2, _mm256_set1_epi8('n')),
+        _mm256_cmpeq_epi8(v2, _mm256_set1_epi8('N')));
+    return (u32)_mm256_movemask_epi8(
+        _mm256_and_si256(_mm256_and_si256(c, o), n));
+}
+#endif
+
+#if defined(HTTP_X86_SIMD)
+static inline u32 http_find_con_mask128(const char* p)
+{
+    const __m128i v0 = _mm_loadu_si128((const __m128i*)p);
+    const __m128i v1 = _mm_loadu_si128((const __m128i*)(p + 1));
+    const __m128i v2 = _mm_loadu_si128((const __m128i*)(p + 2));
+    const __m128i c = _mm_or_si128(
+        _mm_cmpeq_epi8(v0, _mm_set1_epi8('c')),
+        _mm_cmpeq_epi8(v0, _mm_set1_epi8('C')));
+    const __m128i o = _mm_or_si128(
+        _mm_cmpeq_epi8(v1, _mm_set1_epi8('o')),
+        _mm_cmpeq_epi8(v1, _mm_set1_epi8('O')));
+    const __m128i n = _mm_or_si128(
+        _mm_cmpeq_epi8(v2, _mm_set1_epi8('n')),
+        _mm_cmpeq_epi8(v2, _mm_set1_epi8('N')));
+    return (u32)_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(c, o), n));
+}
+#endif
+
+#if defined(HTTP_NEON)
+static inline u32 http_find_con_mask_neon(const char* p)
+{
+    const uint8x16_t v0 = vld1q_u8((const u8*)p);
+    const uint8x16_t v1 = vld1q_u8((const u8*)(p + 1));
+    const uint8x16_t v2 = vld1q_u8((const u8*)(p + 2));
+    const uint8x16_t c = vorrq_u8(vceqq_u8(v0, vdupq_n_u8('c')),
+                                  vceqq_u8(v0, vdupq_n_u8('C')));
+    const uint8x16_t o = vorrq_u8(vceqq_u8(v1, vdupq_n_u8('o')),
+                                  vceqq_u8(v1, vdupq_n_u8('O')));
+    const uint8x16_t n = vorrq_u8(vceqq_u8(v2, vdupq_n_u8('n')),
+                                  vceqq_u8(v2, vdupq_n_u8('N')));
+    return http_neon_movemask(vandq_u8(vandq_u8(c, o), n));
+}
+#endif
+
+static PPU_FORCEINLINE void http_find_fields_at(const char* buf, u32 len, u32 pos,
+                                                const char** cl, const char** conn)
+{
+    if (pos + 3u >= len)
         return;
-    if (http_ascii_lower((unsigned char)buf[pos + 1]) != 'o')
+    if (http_ascii_lower((unsigned char)buf[pos + 1]) != 'o' ||
+        http_ascii_lower((unsigned char)buf[pos + 2]) != 'n')
         return;
-    if (!*cl && pos + 15u <= len &&
+    const unsigned char c3 = http_ascii_lower((unsigned char)buf[pos + 3]);
+    if (!*cl && c3 == 't' && pos + 15u <= len &&
         http_memcaseeq_lower(buf + pos, "content-length:", 15))
         *cl = buf + pos;
-    if (!*conn && pos + 11u <= len &&
+    if (!*conn && c3 == 'n' && pos + 11u <= len &&
         http_memcaseeq_lower(buf + pos, "connection:", 11))
         *conn = buf + pos;
 }
@@ -646,72 +713,51 @@ static void http_find_response_fields(const char* buf, u32 len,
     u32 i = 0;
 
 #if defined(HTTP_X86_SIMD) && defined(__AVX2__)
-    {
-        const __m256i c_lo = _mm256_set1_epi8('c');
-        const __m256i c_hi = _mm256_set1_epi8('C');
-        while (i + 32u <= len) {
-            const __m256i v = _mm256_loadu_si256((const __m256i*)(buf + i));
-            const __m256i eq = _mm256_or_si256(_mm256_cmpeq_epi8(v, c_lo),
-                                               _mm256_cmpeq_epi8(v, c_hi));
-            u32 mask = (u32)_mm256_movemask_epi8(eq);
-            while (mask) {
-                const u32 pos = i + http_ctz32(mask);
-                http_find_fields_at(buf, len, pos, &cl, &conn);
-                if (cl && conn) {
-                    *cl_out = cl;
-                    *conn_out = conn;
-                    return;
-                }
-                mask &= mask - 1u;
+    while (i + 34u <= len) {
+        u32 mask = http_find_con_mask256(buf + i);
+        while (mask) {
+            const u32 pos = i + http_ctz32(mask);
+            http_find_fields_at(buf, len, pos, &cl, &conn);
+            if (cl && conn) {
+                *cl_out = cl;
+                *conn_out = conn;
+                return;
             }
-            i += 32u;
+            mask &= mask - 1u;
         }
+        i += 32u;
     }
 #endif
 #if defined(HTTP_X86_SIMD)
-    {
-        const __m128i c128_lo = _mm_set1_epi8('c');
-        const __m128i c128_hi = _mm_set1_epi8('C');
-        while (i + 16u <= len) {
-            const __m128i v = _mm_loadu_si128((const __m128i*)(buf + i));
-            const __m128i eq = _mm_or_si128(_mm_cmpeq_epi8(v, c128_lo),
-                                            _mm_cmpeq_epi8(v, c128_hi));
-            u32 mask = (u32)_mm_movemask_epi8(eq);
-            while (mask) {
-                const u32 pos = i + http_ctz32(mask);
-                http_find_fields_at(buf, len, pos, &cl, &conn);
-                if (cl && conn) {
-                    *cl_out = cl;
-                    *conn_out = conn;
-                    return;
-                }
-                mask &= mask - 1u;
+    while (i + 18u <= len) {
+        u32 mask = http_find_con_mask128(buf + i);
+        while (mask) {
+            const u32 pos = i + http_ctz32(mask);
+            http_find_fields_at(buf, len, pos, &cl, &conn);
+            if (cl && conn) {
+                *cl_out = cl;
+                *conn_out = conn;
+                return;
             }
-            i += 16u;
+            mask &= mask - 1u;
         }
+        i += 16u;
     }
 #endif
 #if defined(HTTP_NEON)
-    {
-        const uint8x16_t c_lo = vdupq_n_u8('c');
-        const uint8x16_t c_hi = vdupq_n_u8('C');
-        while (i + 16u <= len) {
-            const uint8x16_t v = vld1q_u8((const u8*)(buf + i));
-            const uint8x16_t eq = vorrq_u8(vceqq_u8(v, c_lo),
-                                           vceqq_u8(v, c_hi));
-            u32 mask = http_neon_movemask(eq);
-            while (mask) {
-                const u32 pos = i + http_ctz32(mask);
-                http_find_fields_at(buf, len, pos, &cl, &conn);
-                if (cl && conn) {
-                    *cl_out = cl;
-                    *conn_out = conn;
-                    return;
-                }
-                mask &= mask - 1u;
+    while (i + 18u <= len) {
+        u32 mask = http_find_con_mask_neon(buf + i);
+        while (mask) {
+            const u32 pos = i + http_ctz32(mask);
+            http_find_fields_at(buf, len, pos, &cl, &conn);
+            if (cl && conn) {
+                *cl_out = cl;
+                *conn_out = conn;
+                return;
             }
-            i += 16u;
+            mask &= mask - 1u;
         }
+        i += 16u;
     }
 #endif
     for (; i < len; i++) {
@@ -793,10 +839,23 @@ static u64 http_parse_u64_len(const char* p, const char* end)
     return http_parse_u64_slow(p, end);
 }
 
+/* Cold move of already-read body bytes out of the header buffer. */
+static PPU_MEM_NOINLINE void http_stash_body_overflow(HttpTransSlot* t,
+                                                       const char* hdr_end,
+                                                       u32 leftover)
+{
+    t->body_overflow = (char*)malloc(leftover);
+    if (t->body_overflow) {
+        memcpy(t->body_overflow, hdr_end, leftover);
+        t->body_overflow_len = leftover;
+    }
+}
+
 /* Parse the response headers that have been accumulated in hdr_buf.
  * Extracts status code, Content-Length, Connection: close.
  * Returns 0 on success, -1 on parse failure. */
-static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end)
+static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end,
+                                       int trace)
 {
     u32 hdr_len = (u32)(hdr_end - t->hdr_buf);
     if (hdr_len >= HTTP_HDR_BUF_SIZE)
@@ -804,12 +863,12 @@ static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end)
 
     s32 status = 0;
     if (http_parse_status_line(t->hdr_buf, hdr_len, &status) != 0) {
-        if (PPU_MEM_UNLIKELY(http_trace_on()))
+        if (trace)
             http_trace_parse_status_failed();
         return -1;
     }
     t->status_code = status;
-    if (PPU_MEM_UNLIKELY(http_trace_on()))
+    if (trace)
         http_trace_response_status(status);
 
     const char* buf_end = t->hdr_buf + hdr_len;
@@ -823,7 +882,7 @@ static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end)
     if (cl) {
         t->content_length = http_parse_u64_len(cl + 15, buf_end);
         t->content_length_known = 1;
-        if (PPU_MEM_UNLIKELY(http_trace_on()))
+        if (trace)
             http_trace_content_length(t->content_length);
     }
 
@@ -839,13 +898,8 @@ static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end)
     u32 total_in_buf = t->hdr_buf_len;
     u32 body_start   = (u32)(hdr_end - t->hdr_buf);
     u32 leftover     = total_in_buf - body_start;
-    if (leftover > 0) {
-        t->body_overflow = (char*)malloc(leftover);
-        if (t->body_overflow) {
-            memcpy(t->body_overflow, hdr_end, leftover);
-            t->body_overflow_len = leftover;
-        }
-    }
+    if (leftover > 0)
+        http_stash_body_overflow(t, hdr_end, leftover);
 
     t->headers_parsed = 1;
     return 0;
@@ -1073,13 +1127,14 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     if (!t)
         return CELL_HTTP_ERROR_NOT_FOUND;
 
+    const int trace = PPU_MEM_UNLIKELY(http_trace_on());
     if (PPU_MEM_UNLIKELY(HTTP_LOAD_RLX32(&t->aborted))) {
-        if (PPU_MEM_UNLIKELY(http_trace_on()))
+        if (trace)
             http_trace_send_aborted(transId);
         return CELL_HTTP_ERROR_ABORTED;
     }
 
-    if (PPU_MEM_UNLIKELY(http_trace_on()))
+    if (trace)
         http_trace_send_request(transId, t->method, t->url, size);
 
     /* Close any previously open socket (re-send scenario) */
@@ -1099,7 +1154,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     struct addrinfo* result = NULL;
     int gai = getaddrinfo(t->hostname, port_str, &hints, &result);
     if (gai != 0 || !result) {
-        if (PPU_MEM_UNLIKELY(http_trace_on()))
+        if (trace)
             http_trace_getaddrinfo_failed(t->hostname, gai);
         if (result) freeaddrinfo(result);
         if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
@@ -1110,7 +1165,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     http_socket_t sock = socket(result->ai_family, result->ai_socktype,
                                 result->ai_protocol);
     if (sock == HTTP_INVALID_SOCKET) {
-        if (PPU_MEM_UNLIKELY(http_trace_on()))
+        if (trace)
             http_trace_socket_failed();
         freeaddrinfo(result);
         if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
@@ -1123,7 +1178,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     http_apply_timeout(sock, 0, c->recv_timeout);
 
     if (connect(sock, result->ai_addr, (int)result->ai_addrlen) != 0) {
-        if (PPU_MEM_UNLIKELY(http_trace_on()))
+        if (trace)
             http_trace_connect_failed(t->hostname, t->port);
         http_closesocket(sock);
         freeaddrinfo(result);
@@ -1132,7 +1187,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     }
 
     freeaddrinfo(result);
-    if (PPU_MEM_UNLIKELY(http_trace_on()))
+    if (trace)
         http_trace_connected(t->hostname, t->port);
 
     /* ---- Format HTTP request ---- */
@@ -1171,7 +1226,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
 
     /* ---- Send header ---- */
     if (http_send_all(sock, req_buf, (u32)req_len) != 0) {
-        if (PPU_MEM_UNLIKELY(http_trace_on()))
+        if (trace)
             http_trace_send_headers_failed();
         http_closesocket(sock);
         if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
@@ -1181,7 +1236,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     /* ---- Send body if provided ---- */
     if (buf && size > 0) {
         if (http_send_all(sock, (const char*)buf, size) != 0) {
-            if (PPU_MEM_UNLIKELY(http_trace_on()))
+            if (trace)
                 http_trace_send_body_failed();
             http_closesocket(sock);
             if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
@@ -1189,7 +1244,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
         }
     }
 
-    if (PPU_MEM_UNLIKELY(http_trace_on()))
+    if (trace)
         http_trace_request_sent(req_len, size);
 
     /* Store socket for recv */
@@ -1233,7 +1288,8 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
 
     /* ---- Parse response headers on first call ---- */
     if (!t->headers_parsed) {
-        if (PPU_MEM_UNLIKELY(http_trace_on()))
+        const int trace = PPU_MEM_UNLIKELY(http_trace_on());
+        if (trace)
             http_trace_recv_headers(transId);
 
         /* Read until we find \r\n\r\n (incremental scan avoids O(N^2) rescans). */
@@ -1242,11 +1298,9 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
             int n = recv(t->sock, t->hdr_buf + prev_len,
                          (int)(HTTP_HDR_BUF_SIZE - 1 - prev_len), 0);
             if (n <= 0) {
-                if (PPU_MEM_UNLIKELY(http_trace_on()))
+                if (trace)
                     http_trace_recv_header_failed(n);
-                http_close_slot_socket(t);
-                if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
-                return CELL_HTTP_ERROR_RECV_FAILED;
+                return http_recv_fail_close(t, received);
             }
             t->hdr_buf_len = prev_len + (u32)n;
 
@@ -1254,21 +1308,16 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
             const char* hdr_end = http_find_header_end(t->hdr_buf + scan_off,
                                                        t->hdr_buf_len - scan_off);
             if (hdr_end) {
-                if (http_parse_response_headers(t, hdr_end) != 0) {
-                    http_close_slot_socket(t);
-                    if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
-                    return CELL_HTTP_ERROR_RECV_FAILED;
-                }
+                if (http_parse_response_headers(t, hdr_end, trace) != 0)
+                    return http_recv_fail_close(t, received);
                 break;
             }
         }
 
         if (!t->headers_parsed) {
-            if (PPU_MEM_UNLIKELY(http_trace_on()))
+            if (trace)
                 http_trace_header_overflow();
-            http_close_slot_socket(t);
-            if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
-            return CELL_HTTP_ERROR_RECV_FAILED;
+            return http_recv_fail_close(t, received);
         }
     }
 
@@ -1278,13 +1327,9 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         return CELL_OK;
     }
 
-    /* Check if we've already received all expected body bytes */
-    if (t->content_length_known && t->body_received >= t->content_length) {
-        if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
-        return CELL_OK;
-    }
-
-    if (t->eof_reached) {
+    /* Idle poll: complete content-length body or peer EOF both mean no data. */
+    if ((t->content_length_known && t->body_received >= t->content_length) ||
+        t->eof_reached) {
         if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
         return CELL_OK;
     }

@@ -28,7 +28,7 @@ static PPU_MEM_NOINLINE int ssl_trace_resolve(void)
     SSL_STORE_RLX32(&s_ssl_trace, v);
     return v;
 }
-static inline int ssl_trace_on(void)
+static PPU_FORCEINLINE int ssl_trace_on(void)
 {
     const int v = SSL_LOAD_RLX32(&s_ssl_trace);
     if (PPU_MEM_UNLIKELY(v < 0))
@@ -79,6 +79,21 @@ static PPU_MEM_NOINLINE void ssl_fill_pseudo(u8* buf, u32 size)
     for (u32 i = 0; i < size; i++)
         buf[i] = (u8)(i * 37 + 13);
 }
+
+#ifndef _WIN32
+/* Cold /dev/urandom + pseudo fallback kept out of the getrandom hot path. */
+static PPU_MEM_NOINLINE void ssl_fill_fallback(u8* buf, u32 filled, u32 size)
+{
+    const int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t ignored = read(fd, buf + filled, (size_t)(size - filled));
+        (void)ignored;
+        close(fd);
+    } else {
+        ssl_fill_pseudo(buf + filled, size - filled);
+    }
+}
+#endif
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -201,16 +216,8 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
 #else
     u32 filled = 0;
 #endif
-    if (filled < size) {
-        const int fd = open("/dev/urandom", O_RDONLY);
-        if (fd >= 0) {
-            ssize_t ignored = read(fd, buf + filled, (size_t)(size - filled));
-            (void)ignored;
-            close(fd);
-        } else {
-            ssl_fill_pseudo(buf + filled, size - filled);
-        }
-    }
+    if (PPU_MEM_UNLIKELY(filled < size))
+        ssl_fill_fallback(buf, filled, size);
 #endif
 
     return CELL_OK;

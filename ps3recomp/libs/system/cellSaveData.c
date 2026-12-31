@@ -435,20 +435,16 @@ static s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
     return marshal_cbresult_read_result(cb_ea);
 }
 
-static void marshal_statget_init(uint32_t addr, int is_new, const char* dirName,
-                                  s32 sizeKB, u32 fileNum)
+static void marshal_statget_init(uint32_t addr, int is_new, const char* dirName)
 {
-    /* Scratch is already zeroed by scratch_alloc(): only the non-zero fields
-     * and the string need marshalling here. */
-    vm_write32(addr + 0,    1024 * 1024);    /* hddFreeSizeKB = 1 GB */
-    vm_write32(addr + 4,    is_new ? 1 : 0); /* isNewData */
+    /* Scratch is already zeroed by scratch_alloc(): only isNewData and the
+     * directory name are needed here; the caller fills the rest from input. */
+    vm_write32(addr + 4, is_new ? 1 : 0);    /* isNewData */
     if (dirName) {
         size_t len = strnlen(dirName, CELL_SAVEDATA_DIRNAME_SIZE - 1);
         memcpy(vm_base + addr + 32, dirName, len);
         ((char*)vm_base)[addr + 32 + len] = 0;
     }
-    vm_write32(addr + 1620, (uint32_t)sizeKB); /* sizeKB */
-    vm_write32(addr + 1628, fileNum);        /* fileNum */
 }
 
 /* Dispatch funcStat callback via the guest-caller hook.
@@ -470,7 +466,7 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
     }
 
     marshal_cbresult_init(cb_ea, CELL_SAVEDATA_CBRESULT_OK_NEXT, *userdata_ea);
-    marshal_statget_init(get_ea, is_new, dirName, 0, 0);
+    marshal_statget_init(get_ea, is_new, dirName);
     if (input) {
         vm_write32(get_ea, (u32)input->hddFreeSizeKB);
         vm_write64(get_ea + 8, (u64)input->dir.st_atime);
@@ -488,13 +484,23 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
         vm_write32(get_ea + 1636, files);
         for (u32 i = 0; i < input->fileListNum; i++) {
             const CellSaveDataFileStat* f = input->fileList + i;
-            u32 dst = files + i * 56;
-            vm_write32(dst, f->fileType); vm_write64(dst + 8, f->st_size);
-            vm_write64(dst + 16, (u64)f->st_atime);
-            vm_write64(dst + 24, (u64)f->st_mtime);
-            vm_write64(dst + 32, (u64)f->st_ctime);
-            memcpy(vm_base + dst + 40, f->fileName, CELL_SAVEDATA_FILENAME_SIZE);
+            unsigned char rec[56];
+            memset(rec, 0, sizeof(rec));
+            u32 v32 = ps3_bswap32(f->fileType);
+            memcpy(rec, &v32, 4);
+            u64 v64 = ps3_bswap64(f->st_size);
+            memcpy(rec + 8, &v64, 8);
+            v64 = ps3_bswap64((u64)f->st_atime);
+            memcpy(rec + 16, &v64, 8);
+            v64 = ps3_bswap64((u64)f->st_mtime);
+            memcpy(rec + 24, &v64, 8);
+            v64 = ps3_bswap64((u64)f->st_ctime);
+            memcpy(rec + 32, &v64, 8);
+            memcpy(rec + 40, f->fileName, CELL_SAVEDATA_FILENAME_SIZE);
+            vm_memcpy_to(files + i * 56, rec, sizeof(rec));
         }
+    } else {
+        vm_write32(get_ea + 0, 1024 * 1024);    /* hddFreeSizeKB = 1 GB */
     }
     /* StatSet zero-init by scratch_alloc */
 
@@ -723,8 +729,8 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
                 continue;
             if (entries && kept < max) {
                 memset(&entries[kept], 0, sizeof(SavedataEnumEntry));
-                strncpy(entries[kept].item.dirName, fd.cFileName,
-                        CELL_SAVEDATA_DIRNAME_SIZE - 1);
+                const size_t nlen = strnlen(fd.cFileName, CELL_SAVEDATA_DIRNAME_SIZE - 1);
+                memcpy(entries[kept].item.dirName, fd.cFileName, nlen);
                 read_param_sfo_list_param(full, entries[kept].item.listParam);
                 entries[kept].mtime = has_hst ? (s64)hst.st_mtime : 0;
                 kept++;
@@ -768,8 +774,8 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
                 continue;
             if (entries && kept < max) {
                 memset(&entries[kept], 0, sizeof(SavedataEnumEntry));
-                strncpy(entries[kept].item.dirName, de->d_name,
-                        CELL_SAVEDATA_DIRNAME_SIZE - 1);
+                const size_t nlen = strnlen(de->d_name, CELL_SAVEDATA_DIRNAME_SIZE - 1);
+                memcpy(entries[kept].item.dirName, de->d_name, nlen);
                 read_param_sfo_list_param(full, entries[kept].item.listParam);
 #if defined(__APPLE__)
                 entries[kept].mtime = has_hst ? (s64)hst.st_mtimespec.tv_sec : 0;
@@ -1212,11 +1218,100 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
     fclose(fp);
 }
 
+/* A valid simplified PARAM.SFO is well under 4 KB even when every field needs
+ * escaping, so the common read path is one fread + an in-memory line scan.
+ * Larger or unreadable files fall back to the streaming line reader. */
+static int sfo_read_small(const char* path, char* buf, size_t cap, size_t* out_len)
+{
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return 0;
+    size_t got = fread(buf, 1, cap - 1, fp);
+    int ok = !ferror(fp);
+    if (ok && got == cap - 1) {
+        int ch = fgetc(fp);
+        if (ch != EOF || ferror(fp)) ok = 0;
+    }
+    fclose(fp);
+    if (!ok) return -1;
+    *out_len = got;
+    return 1;
+}
+
+static const char* sfo_next_line(const char* p, const char* end, size_t* out_len)
+{
+    const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
+    const char* le = nl ? nl : end;
+    size_t len = (size_t)(le - p);
+    const char* nul = (const char*)memchr(p, '\0', len);
+    if (nul) len = (size_t)(nul - p);
+    while (len > 0 && p[len - 1] == '\r') len--;
+    *out_len = len;
+    return nl ? nl + 1 : end;
+}
+
+static void sfo_parse_param_line(const char* line, size_t len,
+                                 CellSaveDataSystemFileParam* param)
+{
+    if (!len) return;
+    switch (line[0]) {
+    case 'T':
+        if (len >= 6 && memcmp(line, "TITLE=", 6) == 0)
+            sfo_read_unescaped(line + 6, len - 6, param->title, CELL_SAVEDATA_SYSP_TITLE_SIZE);
+        break;
+    case 'S':
+        if (len >= 10 && memcmp(line, "SUB_TITLE=", 10) == 0)
+            sfo_read_unescaped(line + 10, len - 10, param->subTitle, CELL_SAVEDATA_SYSP_SUBTITLE_SIZE);
+        break;
+    case 'D':
+        if (len >= 7 && memcmp(line, "DETAIL=", 7) == 0)
+            sfo_read_unescaped(line + 7, len - 7, param->detail, CELL_SAVEDATA_SYSP_DETAIL_SIZE);
+        break;
+    case 'A':
+        if (len >= 10 && memcmp(line, "ATTRIBUTE=", 10) == 0)
+            param->attribute = (u32)atoi(line + 10);
+        break;
+    case 'L':
+        if (len >= 11 && memcmp(line, "LIST_PARAM=", 11) == 0) {
+            char tmp[CELL_SAVEDATA_SYSP_LPARAM_SIZE + 1] = {0};
+            sfo_read_unescaped(line + 11, len - 11, tmp, sizeof(tmp));
+            memcpy(param->listParam, tmp, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void sfo_parse_list_line(const char* line, size_t len,
+                                char out[CELL_SAVEDATA_SYSP_LPARAM_SIZE])
+{
+    if (len < 11 || line[0] != 'L' || memcmp(line, "LIST_PARAM=", 11) != 0) return;
+    char tmp[CELL_SAVEDATA_SYSP_LPARAM_SIZE + 1] = {0};
+    sfo_read_unescaped(line + 11, len - 11, tmp, sizeof(tmp));
+    memcpy(out, tmp, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
+}
+
 /* Read simplified PARAM.SFO into an already zeroed destination. */
 static void read_param_sfo_raw(const char* save_path, CellSaveDataSystemFileParam* param)
 {
     char sfo_path[1024];
     sd_join_path(sfo_path, sizeof(sfo_path), save_path, strlen(save_path), "PARAM.SFO", 9);
+
+    char small[4096];
+    size_t slen = 0;
+    const int sr = sfo_read_small(sfo_path, small, sizeof(small), &slen);
+    if (sr == 0) return;
+    if (sr == 1) {
+        const char* p = small;
+        const char* end = small + slen;
+        while (p < end) {
+            size_t len = 0;
+            const char* next = sfo_next_line(p, end, &len);
+            if (len) sfo_parse_param_line(p, len, param);
+            p = next;
+        }
+        return;
+    }
 
     FILE* fp = fopen(sfo_path, "rb");
     if (!fp) return;
@@ -1229,35 +1324,7 @@ static void read_param_sfo_raw(const char* save_path, CellSaveDataSystemFilePara
         size_t len = strlen(line);
         while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r'))
             line[--len] = '\0';
-        if (!len) continue;
-
-        switch (line[0]) {
-        case 'T':
-            if (len >= 6 && memcmp(line, "TITLE=", 6) == 0)
-                sfo_read_unescaped(line + 6, len - 6, param->title, CELL_SAVEDATA_SYSP_TITLE_SIZE);
-            break;
-        case 'S':
-            if (len >= 10 && memcmp(line, "SUB_TITLE=", 10) == 0)
-                sfo_read_unescaped(line + 10, len - 10, param->subTitle, CELL_SAVEDATA_SYSP_SUBTITLE_SIZE);
-            break;
-        case 'D':
-            if (len >= 7 && memcmp(line, "DETAIL=", 7) == 0)
-                sfo_read_unescaped(line + 7, len - 7, param->detail, CELL_SAVEDATA_SYSP_DETAIL_SIZE);
-            break;
-        case 'A':
-            if (len >= 10 && memcmp(line, "ATTRIBUTE=", 10) == 0)
-                param->attribute = (u32)atoi(line + 10);
-            break;
-        case 'L':
-            if (len >= 11 && memcmp(line, "LIST_PARAM=", 11) == 0) {
-                char tmp[CELL_SAVEDATA_SYSP_LPARAM_SIZE + 1] = {0};
-                sfo_read_unescaped(line + 11, len - 11, tmp, sizeof(tmp));
-                memcpy(param->listParam, tmp, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
-            }
-            break;
-        default:
-            break;
-        }
+        sfo_parse_param_line(line, len, param);
     }
     fclose(fp);
 }
@@ -1281,6 +1348,22 @@ static void read_param_sfo_list_param(const char* save_path,
     char sfo_path[1024];
     sd_join_path(sfo_path, sizeof(sfo_path), save_path, strlen(save_path), "PARAM.SFO", 9);
 
+    char small[4096];
+    size_t slen = 0;
+    const int sr = sfo_read_small(sfo_path, small, sizeof(small), &slen);
+    if (sr == 0) return;
+    if (sr == 1) {
+        const char* p = small;
+        const char* end = small + slen;
+        while (p < end) {
+            size_t len = 0;
+            const char* next = sfo_next_line(p, end, &len);
+            if (len >= 11) sfo_parse_list_line(p, len, out);
+            p = next;
+        }
+        return;
+    }
+
     FILE* fp = fopen(sfo_path, "rb");
     if (!fp) return;
     char fbuf[4096];
@@ -1292,11 +1375,7 @@ static void read_param_sfo_list_param(const char* save_path,
         size_t len = strlen(line);
         while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r'))
             line[--len] = '\0';
-        if (len >= 11 && memcmp(line, "LIST_PARAM=", 11) == 0) {
-            char tmp[CELL_SAVEDATA_SYSP_LPARAM_SIZE + 1] = {0};
-            sfo_read_unescaped(line + 11, len - 11, tmp, sizeof(tmp));
-            memcpy(out, tmp, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
-        }
+        sfo_parse_list_line(line, len, out);
     }
     fclose(fp);
 }

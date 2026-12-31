@@ -84,6 +84,8 @@ static unsigned s_t_mask, s_i_mask;
 static const UGlyph*   s_space_gl;
 static const UGlyphUV* s_space_uv;
 static float    s_ascii_adv[128];        /* precomputed advances (space fallback baked in) */
+static const UGlyph*   s_ascii_gl[128];  /* direct ASCII glyph / UV pointers (space fallback baked in) */
+static const UGlyphUV* s_ascii_uv[128];
 static float    s_space_adv;
 static float    s_white_u, s_white_v;
 static unsigned char* s_pix;             /* RGBA8 atlas (freed after upload) */
@@ -160,7 +162,15 @@ static UIOV_NOINLINE UIOV_COLD int font_try(const char* path)
     s_space_adv = s_space_gl ? (float)s_space_gl->adv : 0.0f;
     for (unsigned i = 0; i < 128u; i++) {
         const unsigned short ai = s_ascii_idx[i];
-        s_ascii_adv[i] = ai != 0xFFFFu ? (float)s_gl[ai].adv : s_space_adv;
+        if (ai != 0xFFFFu) {
+            s_ascii_adv[i] = (float)s_gl[ai].adv;
+            s_ascii_gl[i] = &s_gl[ai];
+            s_ascii_uv[i] = &s_gl_uv[ai];
+        } else {
+            s_ascii_adv[i] = s_space_adv;
+            s_ascii_gl[i] = s_space_gl;
+            s_ascii_uv[i] = s_space_uv;
+        }
     }
     fprintf(stderr, "[uiov] dialog font loaded: %s (%u text + %u icon glyphs)\n", path, s_nt, s_ni);
     return 1;
@@ -217,6 +227,15 @@ UIOV_INLINE int glyph_idx(unsigned code, int icon)
     return -1;
 }
 
+UIOV_INLINE void uiov_copy_str(char* dst, size_t cap, const char* src)
+{
+    if (!cap) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t len = strnlen(src, cap - 1);
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 /* ---------------- dialog state ---------------- */
 static CRITICAL_SECTION s_cs;
 static volatile LONG s_cs_ready;
@@ -264,8 +283,7 @@ unsigned long long uiov_last_draw_ms(void) { return s_last_draw_ms; }
 void uiov_dialog_open(const char* msg, int kind, int default_no)
 {
     lock();
-    memset(D.msg, 0, sizeof D.msg);
-    if (msg) strncpy(D.msg, msg, sizeof D.msg - 1);
+    uiov_copy_str(D.msg, sizeof D.msg, msg);
     if (kind != 1 && kind != 2) kind = 1;
     if (!D.msg[0]) {
         /* An empty dialog has nothing to draw or read: never let it own the
@@ -377,8 +395,7 @@ void uiov_toast(const char* msg, int duration_ms)
     if (duration_ms < 500) duration_ms = 500;
     if (duration_ms > 10000) duration_ms = 10000;
     lock();
-    strncpy(T.msg, msg, sizeof(T.msg) - 1);
-    T.msg[sizeof(T.msg) - 1] = '\0';
+    uiov_copy_str(T.msg, sizeof T.msg, msg);
     T.t_start = GetTickCount64();
     T.duration = (ULONGLONG)duration_ms;
     T.active = 1;
@@ -397,18 +414,21 @@ int uiov_savedata_pick(int is_save, const char* const* titles,
     if (!uiov_dialog_available()) return default_idx;
 
     lock();
-    memset(&S, 0, sizeof(S));
     S.is_save = is_save ? 1 : 0;
     S.count = count;
     S.sel = default_idx;
     S.scroll = default_idx >= 7 ? default_idx - 6 : 0;
     S.result = -2;
+    S.drawn = 0;
+    S.held = 0;
+    S.need_clear = 0;
     S.prev = 0xFFFFFFFFu;
     S.t_open = GetTickCount64();
+    S.t_close = 0;
     for (int i = 0; i < count; i++) {
-        if (titles[i])    { strncpy(S.title[i], titles[i], sizeof(S.title[i]) - 1); S.title[i][sizeof(S.title[i]) - 1] = '\0'; }
-        if (subtitles && subtitles[i]) { strncpy(S.sub[i], subtitles[i], sizeof(S.sub[i]) - 1); S.sub[i][sizeof(S.sub[i]) - 1] = '\0'; }
-        if (dates && dates[i]) { strncpy(S.date[i], dates[i], sizeof(S.date[i]) - 1); S.date[i][sizeof(S.date[i]) - 1] = '\0'; }
+        uiov_copy_str(S.title[i], sizeof(S.title[i]), titles[i]);
+        uiov_copy_str(S.sub[i], sizeof(S.sub[i]), subtitles ? subtitles[i] : NULL);
+        uiov_copy_str(S.date[i], sizeof(S.date[i]), dates ? dates[i] : NULL);
     }
     S.active = 1;
     s_sd_busy = 1;
@@ -597,7 +617,8 @@ static void text_draw(const char* s, int n, float x, float y, float size, const 
 {
     const float sc = size / s_tline; float pen = x;
     const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
-    const unsigned short* const ascii = s_ascii_idx;
+    const UGlyph* const* const agl = s_ascii_gl;
+    const UGlyphUV* const* const auv = s_ascii_uv;
     const UGlyph* const gl = s_gl;
     const UGlyphUV* const uvtab = s_gl_uv;
     while (p < e && *p) {
@@ -605,9 +626,7 @@ static void text_draw(const char* s, int n, float x, float y, float size, const 
         const UGlyph* g; const UGlyphUV* uv;
         if (UIOV_LIKELY(ch < 0x80u)) {
             p++;
-            const unsigned short ai = ascii[ch];
-            if (UIOV_LIKELY(ai != 0xFFFFu)) { g = &gl[ai]; uv = &uvtab[ai]; }
-            else { g = s_space_gl; uv = s_space_uv; }
+            g = agl[ch]; uv = auv[ch];
         } else {
             const int gi = glyph_idx(map_char(utf8_next(&p)), 0);
             if (gi >= 0) { g = &gl[gi]; uv = &uvtab[gi]; }
@@ -1092,13 +1111,17 @@ static UIOV_NOINLINE void build_watermark(void)
 }
 static UIOV_NOINLINE void build_hint(void)
 {
-    const char* t = "Back   Settings & Quit";
-    float sz = 22.0f, w = text_width(t, (int)strlen(t), sz), x1 = s_vw - 40.0f, x0 = x1 - w - 32.0f, y0 = 30.0f, y1 = y0 + 40.0f;   /* top-right: the game's pause screen keeps that black bar empty */
+    static const char t[] = "Back   Settings & Quit";
+    static float w = -1.0f;
+    const int tlen = (int)sizeof(t) - 1;
+    const float sz = 22.0f;
+    if (w < 0.0f) w = text_width(t, tlen, sz);
+    float x1 = s_vw - 40.0f, x0 = x1 - w - 32.0f, y0 = 30.0f, y1 = y0 + 40.0f;   /* top-right: the game's pause screen keeps that black bar empty */
     float c0[4], c1[4], wt[4];
     rgba(c0, 0, 0, 0, 0.55f); rect(x0, y0, x1, y1, c0, c0, 0);
     rgba(c1, 0.36f, 0.72f, 1.0f, 0.9f); rect(x0, y1 - 2, x1, y1, c1, c1, 0);
     rgba(wt, 0.95f, 0.95f, 0.95f, 1.0f);
-    text_draw(t, (int)strlen(t), x0 + 16.0f, y0 + 20.0f - sz * 0.62f, sz, wt);
+    text_draw(t, tlen, x0 + 16.0f, y0 + 20.0f - sz * 0.62f, sz, wt);
     s_hint_r[0] = x0; s_hint_r[1] = y0; s_hint_r[2] = x1; s_hint_r[3] = y1;
 }
 static UIOV_NOINLINE void build_menu(void)

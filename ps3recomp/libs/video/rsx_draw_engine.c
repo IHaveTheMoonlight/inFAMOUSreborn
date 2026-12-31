@@ -69,9 +69,11 @@ static inline uint32x4_t rsx_de_neon_tbl2_u32(
 #if defined(__GNUC__) || defined(__clang__)
 #define RSX_DE_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define RSX_DE_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define RSX_DE_NOINLINE    __attribute__((noinline))
 #else
 #define RSX_DE_LIKELY(x)   (x)
 #define RSX_DE_UNLIKELY(x) (x)
+#define RSX_DE_NOINLINE
 #endif
 
 static inline u32 rsx_de_rd_be32(const u8* p)
@@ -689,57 +691,12 @@ u32 rsx_draw_engine_topology_index_count(u32 primitive, u32 source_refs,
     }
 }
 
-void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
-                                            const u32* cuts, u32 cut_count,
-                                            const u32* occurrence_to_unique,
-                                            u32* indices)
+static RSX_DE_NOINLINE void eng_write_strip_indices(
+    u32 source_refs, const u32* cuts, u32 cut_count,
+    const u32* occurrence_to_unique, u32* indices)
 {
     u32 write = 0;
-    const u32 segments = cut_count + 1;
-    switch (primitive) {
-    case RSX_PRIMITIVE_TRIANGLES: {
-        const u32 count = source_refs - source_refs % 3u;
-        if (occurrence_to_unique) {
-            memcpy(indices, occurrence_to_unique, (size_t)count * sizeof(u32));
-        } else {
-            u32 o = 0;
-#ifdef RSX_DE_AVX2
-            {
-                __m256i v = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-                const __m256i step = _mm256_set1_epi32(8);
-                for (; o + 8u <= count; o += 8u) {
-                    _mm256_storeu_si256((__m256i*)(void*)(indices + o), v);
-                    v = _mm256_add_epi32(v, step);
-                }
-            }
-#endif
-#if defined(RSX_DE_SSE2)
-            {
-                __m128i v = _mm_add_epi32(
-                    _mm_set1_epi32((int)o),
-                    _mm_setr_epi32(0, 1, 2, 3));
-                const __m128i step = _mm_set1_epi32(4);
-                for (; o + 4u <= count; o += 4u) {
-                    _mm_storeu_si128((__m128i*)(void*)(indices + o), v);
-                    v = _mm_add_epi32(v, step);
-                }
-            }
-#elif defined(RSX_DE_NEON)
-            {
-                uint32x4_t v = rsx_de_neon_u32x4(o, o + 1u, o + 2u, o + 3u);
-                const uint32x4_t step = vdupq_n_u32(4u);
-                for (; o + 4u <= count; o += 4u) {
-                    vst1q_u32(indices + o, v);
-                    v = vaddq_u32(v, step);
-                }
-            }
-#endif
-            for (; o < count; o++)
-                indices[o] = o;
-        }
-        break;
-    }
-    case RSX_PRIMITIVE_TRIANGLE_STRIP: {
+    const u32 segments = cut_count + 1u;
         u32 begin = 0;
         for (u32 s = 0; s < segments; s++) {
             const u32 end = s < cut_count ? cuts[s] : source_refs;
@@ -928,12 +885,14 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
             }
             begin = end;
         }
-        break;
-    }
-    /* A polygon is a convex fan around its own first vertex, which is what
-     * both of this tree's other renderers make of one. */
-    case RSX_PRIMITIVE_TRIANGLE_FAN:
-    case RSX_PRIMITIVE_POLYGON: {
+}
+
+static RSX_DE_NOINLINE void eng_write_fan_indices(
+    u32 source_refs, const u32* cuts, u32 cut_count,
+    const u32* occurrence_to_unique, u32* indices)
+{
+    u32 write = 0;
+    const u32 segments = cut_count + 1u;
         u32 begin = 0;
         for (u32 s = 0; s < segments; s++) {
             const u32 end = s < cut_count ? cuts[s] : source_refs;
@@ -1174,9 +1133,14 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
             }
             begin = end;
         }
-        break;
-    }
-    case RSX_PRIMITIVE_QUAD_STRIP: {
+}
+
+static RSX_DE_NOINLINE void eng_write_quad_strip_indices(
+    u32 source_refs, const u32* cuts, u32 cut_count,
+    const u32* occurrence_to_unique, u32* indices)
+{
+    u32 write = 0;
+    const u32 segments = cut_count + 1u;
         u32 begin = 0;
         for (u32 s = 0; s < segments; s++) {
             const u32 end = s < cut_count ? cuts[s] : source_refs;
@@ -1347,9 +1311,12 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
             }
             begin = end;
         }
-        break;
-    }
-    case RSX_PRIMITIVE_QUADS: {
+}
+
+static RSX_DE_NOINLINE void eng_write_quads_indices(
+    u32 source_refs, const u32* occurrence_to_unique, u32* indices)
+{
+    u32 write = 0;
         const u32 nquads = source_refs / 4u;
         if (!occurrence_to_unique) {
             u32 q = 0;
@@ -1501,13 +1468,78 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
                 write += 6u;
             }
         }
+}
+
+void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
+                                            const u32* cuts, u32 cut_count,
+                                            const u32* occurrence_to_unique,
+                                            u32* indices)
+{
+    switch (primitive) {
+    case RSX_PRIMITIVE_TRIANGLES: {
+        const u32 count = source_refs - source_refs % 3u;
+        if (occurrence_to_unique) {
+            memcpy(indices, occurrence_to_unique, (size_t)count * sizeof(u32));
+        } else {
+            u32 o = 0;
+#ifdef RSX_DE_AVX2
+            {
+                __m256i v = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+                const __m256i step = _mm256_set1_epi32(8);
+                for (; o + 8u <= count; o += 8u) {
+                    _mm256_storeu_si256((__m256i*)(void*)(indices + o), v);
+                    v = _mm256_add_epi32(v, step);
+                }
+            }
+#endif
+#if defined(RSX_DE_SSE2)
+            {
+                __m128i v = _mm_add_epi32(
+                    _mm_set1_epi32((int)o),
+                    _mm_setr_epi32(0, 1, 2, 3));
+                const __m128i step = _mm_set1_epi32(4);
+                for (; o + 4u <= count; o += 4u) {
+                    _mm_storeu_si128((__m128i*)(void*)(indices + o), v);
+                    v = _mm_add_epi32(v, step);
+                }
+            }
+#elif defined(RSX_DE_NEON)
+            {
+                uint32x4_t v = rsx_de_neon_u32x4(o, o + 1u, o + 2u, o + 3u);
+                const uint32x4_t step = vdupq_n_u32(4u);
+                for (; o + 4u <= count; o += 4u) {
+                    vst1q_u32(indices + o, v);
+                    v = vaddq_u32(v, step);
+                }
+            }
+#endif
+            for (; o < count; o++)
+                indices[o] = o;
+        }
         break;
     }
+    case RSX_PRIMITIVE_TRIANGLE_STRIP:
+        eng_write_strip_indices(source_refs, cuts, cut_count,
+                                occurrence_to_unique, indices);
+        break;
+    /* A polygon is a convex fan around its own first vertex, which is what
+     * both of this tree's other renderers make of one. */
+    case RSX_PRIMITIVE_TRIANGLE_FAN:
+    case RSX_PRIMITIVE_POLYGON:
+        eng_write_fan_indices(source_refs, cuts, cut_count,
+                              occurrence_to_unique, indices);
+        break;
+    case RSX_PRIMITIVE_QUAD_STRIP:
+        eng_write_quad_strip_indices(source_refs, cuts, cut_count,
+                                     occurrence_to_unique, indices);
+        break;
+    case RSX_PRIMITIVE_QUADS:
+        eng_write_quads_indices(source_refs, occurrence_to_unique, indices);
+        break;
     default:
         break;
     }
 }
-
 /* Does this primitive become an indexed triangle list, and is the index buffer
  * needed at all? rsx_vertex_topology_plan answers that for the reference
  * engine, whose own expansion stops at quads. Quad strips and polygons are
@@ -2226,7 +2258,8 @@ int rsx_vertex_fetch_batch(const rsx_vertex_fetch_plan* plan,
  * than fetching a phantom vertex wherever the restart sentinel appears, then
  * collapse repeated references and fetch each unique vertex once.
  * rsx_live_draw.c's fetch_batches_hoisted (4165-4292). */
-static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+static RSX_DE_NOINLINE void dc_fetch(const rsx_vertex_layout_plan* layout,
+                                     int allow_remap)
 {
     for (u32 b = 0; b < dc.n_arr; b++) {
         const u32 count = dc.arr[b].count;

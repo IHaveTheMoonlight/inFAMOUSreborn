@@ -21,26 +21,39 @@
 
 /* Internal state */
 
-static int s_initialized = 0;
-static int s_started = 0;
+#if defined(_MSC_VER)
+  #define VOICE_ALIGN64 __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+  #define VOICE_ALIGN64 __attribute__((aligned(64)))
+#else
+  #define VOICE_ALIGN64
+#endif
 
+static VOICE_ALIGN64 int s_initialized = 0;
+static VOICE_ALIGN64 int s_started = 0;
+
+/* One cache line per port slot so idle port probes touch one line. */
 typedef struct {
     int in_use;
     CellVoicePortParam param;
+    u8 _pad_cacheline[24];   /* 40 -> 64 bytes */
 } VoicePort;
 
-static VoicePort s_ports[CELL_VOICE_PORT_MAX];
+static VOICE_ALIGN64 VoicePort s_ports[CELL_VOICE_PORT_MAX];
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
 static int s_voice_trace = -1;
+static PPU_MEM_NOINLINE int voice_trace_resolve(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    VOICE_STORE_RLX32(&s_voice_trace, v);
+    return v;
+}
 static inline int voice_trace_on(void)
 {
-    int v = VOICE_LOAD_RLX32(&s_voice_trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        VOICE_STORE_RLX32(&s_voice_trace, v);
-    }
+    const int v = VOICE_LOAD_RLX32(&s_voice_trace);
+    if (PPU_MEM_UNLIKELY(v < 0)) return voice_trace_resolve();
     return v;
 }
 

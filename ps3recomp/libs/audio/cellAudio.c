@@ -130,11 +130,28 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
  * Internal state
  * -----------------------------------------------------------------------*/
 
+/* Portable 64-byte alignment for Zen 2 cache-line alignment. */
+#if defined(_MSC_VER)
+  #define AUDIO_ALIGN64 __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+  #define AUDIO_ALIGN64 __attribute__((aligned(64)))
+#else
+  #define AUDIO_ALIGN64
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+  #define AUDIO_UNUSED __attribute__((unused))
+#else
+  #define AUDIO_UNUSED
+#endif
+
 /* Per-port audio buffer allocated on the host side.
  * In a full emulator these would be in guest VM memory; here we allocate
  * host buffers and expose their addresses through portAddr/readIndexAddr. */
 #define AUDIO_PORT_BUF_MAX  (CELL_AUDIO_BLOCK_32 * CELL_AUDIO_BLOCK_SAMPLES * CELL_AUDIO_PORT_8CH)
 
+/* 64-byte cache-line padded so each hot port slot owns its own line(s) when
+ * the mixer thread walks s_ports under s_audio_mutex. */
 typedef struct {
     int                  in_use;
     int                  running;
@@ -146,10 +163,11 @@ typedef struct {
     /* For address reporting to guest */
     u64                  port_addr;      /* guest-visible buffer address */
     u64                  read_idx_addr;  /* guest-visible read index address */
+    u8                   _pad_cacheline[40]; /* pad 88 -> 128 bytes (2 cache lines) */
 } AudioPortSlot;
 
 static int            s_audio_initialized = 0;
-static AudioPortSlot  s_ports[CELL_AUDIO_PORT_MAX];
+static AUDIO_ALIGN64 AudioPortSlot s_ports[CELL_AUDIO_PORT_MAX];
 
 /* Event queue notification */
 typedef struct {
@@ -174,22 +192,7 @@ static thread_t      s_mix_thread;
  * pthread_t has no such value, so carry the flag. */
 static int           s_mix_thread_live = 0;
 #endif
-static mutex_t       s_audio_mutex;
-
-/* Portable 64-byte alignment for Zen 2 cache-line alignment. */
-#if defined(_MSC_VER)
-  #define AUDIO_ALIGN64 __declspec(align(64))
-#elif defined(__GNUC__) || defined(__clang__)
-  #define AUDIO_ALIGN64 __attribute__((aligned(64)))
-#else
-  #define AUDIO_ALIGN64
-#endif
-
-#if defined(__GNUC__) || defined(__clang__)
-  #define AUDIO_UNUSED __attribute__((unused))
-#else
-  #define AUDIO_UNUSED
-#endif
+static AUDIO_ALIGN64 mutex_t s_audio_mutex;
 
 /* Output mix buffer (stereo, one block worth) */
 static AUDIO_ALIGN64 float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
@@ -675,17 +678,38 @@ static AUDIO_UNUSED void audio_mix_port_be_f32_fast(const float* src, u32 nch, f
             3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
         const __m256 v_lvl = _mm256_set1_ps(level);
         const u32 nfloats = nsamples * 2u;
-        for (u32 i = 0; i < nfloats; i += 8) {
+        u32 i = 0;
+        for (; i + 16 <= nfloats; i += 16) {
+            __m256 v0 = _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + i)), shuf));
+            __m256 v1 = _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + i + 8)), shuf));
+            _mm256_storeu_ps(dst + i,     _mm256_mul_ps(v0, v_lvl));
+            _mm256_storeu_ps(dst + i + 8, _mm256_mul_ps(v1, v_lvl));
+        }
+        for (; i + 8 <= nfloats; i += 8) {
             __m256 v = _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + i)), shuf));
             _mm256_storeu_ps(dst + i, _mm256_mul_ps(v, v_lvl));
         }
         return;
     }
     if (nch <= 1 && (nsamples & 3u) == 0) {
-        const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
-        const __m128 v_lvl = _mm_set1_ps(level);
-        for (u32 s = 0; s < nsamples; s += 4) {
-            __m128 v = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + s)), shuf)), v_lvl);
+        const __m256i shuf = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128i shuf4 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256 v_lvl = _mm256_set1_ps(level);
+        const __m128 v_lvl4 = _mm_set1_ps(level);
+        u32 s = 0;
+        for (; s + 8 <= nsamples; s += 8) {
+            __m256 v = _mm256_mul_ps(
+                _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + s)), shuf)),
+                v_lvl);
+            __m256 lo = _mm256_unpacklo_ps(v, v);
+            __m256 hi = _mm256_unpackhi_ps(v, v);
+            _mm256_storeu_ps(dst + s * 2u + 0, _mm256_permute2f128_ps(lo, hi, 0x20));
+            _mm256_storeu_ps(dst + s * 2u + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+        }
+        for (; s < nsamples; s += 4) {
+            __m128 v = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + s)), shuf4)), v_lvl4);
             _mm_storeu_ps(dst + s * 2u + 0, _mm_unpacklo_ps(v, v));
             _mm_storeu_ps(dst + s * 2u + 4, _mm_unpackhi_ps(v, v));
         }
@@ -718,7 +742,14 @@ static AUDIO_UNUSED void audio_mix_port_be_f32_fast(const float* src, u32 nch, f
         const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
         const __m128 v_lvl = _mm_set1_ps(level);
         const u32 nfloats = nsamples * 2u;
-        for (u32 i = 0; i < nfloats; i += 4) {
+        u32 i = 0;
+        for (; i + 8 <= nfloats; i += 8) {
+            __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + i)), shuf));
+            __m128 v1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + i + 4)), shuf));
+            _mm_storeu_ps(dst + i,     _mm_mul_ps(v0, v_lvl));
+            _mm_storeu_ps(dst + i + 4, _mm_mul_ps(v1, v_lvl));
+        }
+        for (; i + 4 <= nfloats; i += 4) {
             __m128 v = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + i)), shuf));
             _mm_storeu_ps(dst + i, _mm_mul_ps(v, v_lvl));
         }
@@ -751,7 +782,14 @@ static AUDIO_UNUSED void audio_mix_port_be_f32_fast(const float* src, u32 nch, f
     }
     if (nch == 2 && (nsamples & 1u) == 0) {
         const float32x4_t v_lvl = vdupq_n_f32(level);
-        for (u32 s = 0; s < nsamples; s += 2) {
+        u32 s = 0;
+        for (; s + 4 <= nsamples; s += 4) {
+            const float32x4_t v0 = vmulq_f32(audio_neon_ld_be_f32x4(src + s * 2u), v_lvl);
+            const float32x4_t v1 = vmulq_f32(audio_neon_ld_be_f32x4(src + s * 2u + 4), v_lvl);
+            vst1q_f32(dst + s * 2u,     v0);
+            vst1q_f32(dst + s * 2u + 4, v1);
+        }
+        for (; s < nsamples; s += 2) {
             const float32x4_t v = vmulq_f32(audio_neon_ld_be_f32x4(src + s * 2u), v_lvl);
             vst1q_f32(dst + s * 2u, v);
         }
@@ -759,7 +797,16 @@ static AUDIO_UNUSED void audio_mix_port_be_f32_fast(const float* src, u32 nch, f
     }
     if (nch <= 1 && (nsamples & 3u) == 0) {
         const float32x4_t v_lvl = vdupq_n_f32(level);
-        for (u32 s = 0; s < nsamples; s += 4) {
+        u32 s = 0;
+        for (; s + 8 <= nsamples; s += 8) {
+            const float32x4_t v0 = vmulq_f32(audio_neon_ld_be_f32x4(src + s), v_lvl);
+            const float32x4_t v1 = vmulq_f32(audio_neon_ld_be_f32x4(src + s + 4), v_lvl);
+            vst1q_f32(dst + s * 2u + 0, vzip1q_f32(v0, v0));
+            vst1q_f32(dst + s * 2u + 4, vzip2q_f32(v0, v0));
+            vst1q_f32(dst + s * 2u + 8, vzip1q_f32(v1, v1));
+            vst1q_f32(dst + s * 2u + 12, vzip2q_f32(v1, v1));
+        }
+        for (; s < nsamples; s += 4) {
             const float32x4_t v = vmulq_f32(audio_neon_ld_be_f32x4(src + s), v_lvl);
             vst1q_f32(dst + s * 2u + 0, vzip1q_f32(v, v));
             vst1q_f32(dst + s * 2u + 4, vzip2q_f32(v, v));
@@ -771,7 +818,16 @@ static AUDIO_UNUSED void audio_mix_port_be_f32_fast(const float* src, u32 nch, f
     if (nch == 1 && (nsamples & 3u) == 0) {
         const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
         const __m128 v_lvl = _mm_set1_ps(level);
-        for (u32 s = 0; s < nsamples; s += 4) {
+        u32 s = 0;
+        for (; s + 8 <= nsamples; s += 8) {
+            __m128 v0 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + s)), shuf)), v_lvl);
+            __m128 v1 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + s + 4)), shuf)), v_lvl);
+            _mm_storeu_ps(dst + s * 2u + 0,  _mm_unpacklo_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 4,  _mm_unpackhi_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 8,  _mm_unpacklo_ps(v1, v1));
+            _mm_storeu_ps(dst + s * 2u + 12, _mm_unpackhi_ps(v1, v1));
+        }
+        for (; s < nsamples; s += 4) {
             __m128 v = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + s)), shuf)), v_lvl);
             _mm_storeu_ps(dst + s * 2u + 0, _mm_unpacklo_ps(v, v));
             _mm_storeu_ps(dst + s * 2u + 4, _mm_unpackhi_ps(v, v));
@@ -871,11 +927,52 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
         const __m256i v_fill = _mm256_set1_epi32((int)fill_u32);
         const __m256 v_lvl = _mm256_set1_ps(level);
         const u32 nfloats = nsamples * 2u;
-        for (u32 i = 0; i < nfloats; i += 8) {
+        u32 i = 0;
+        for (; i + 16 <= nfloats; i += 16) {
+            const __m256i r0 = _mm256_loadu_si256((const __m256i*)(src + i));
+            const __m256i r1 = _mm256_loadu_si256((const __m256i*)(src + i + 8));
+            _mm256_storeu_si256((__m256i*)(src + i),     v_fill);
+            _mm256_storeu_si256((__m256i*)(src + i + 8), v_fill);
+            __m256 v0 = _mm256_castsi256_ps(_mm256_shuffle_epi8(r0, shuf));
+            __m256 v1 = _mm256_castsi256_ps(_mm256_shuffle_epi8(r1, shuf));
+            _mm256_storeu_ps(dst + i,     _mm256_mul_ps(v0, v_lvl));
+            _mm256_storeu_ps(dst + i + 8, _mm256_mul_ps(v1, v_lvl));
+        }
+        for (; i + 8 <= nfloats; i += 8) {
             const __m256i r = _mm256_loadu_si256((const __m256i*)(src + i));
             _mm256_storeu_si256((__m256i*)(src + i), v_fill);
             __m256 v = _mm256_castsi256_ps(_mm256_shuffle_epi8(r, shuf));
             _mm256_storeu_ps(dst + i, _mm256_mul_ps(v, v_lvl));
+        }
+        return;
+    }
+    if (nch <= 1 && (nsamples & 3u) == 0) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128i shuf4 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256i v_fill = _mm256_set1_epi32((int)fill_u32);
+        const __m128i v_fill4 = _mm_set1_epi32((int)fill_u32);
+        const __m256 v_lvl = _mm256_set1_ps(level);
+        const __m128 v_lvl4 = _mm_set1_ps(level);
+        u32 s = 0;
+        for (; s + 8 <= nsamples; s += 8) {
+            const __m256i raw = _mm256_loadu_si256((const __m256i*)(src + s));
+            _mm256_storeu_si256((__m256i*)(src + s), v_fill);
+            __m256 v = _mm256_mul_ps(
+                _mm256_castsi256_ps(_mm256_shuffle_epi8(raw, shuf)), v_lvl);
+            __m256 lo = _mm256_unpacklo_ps(v, v);
+            __m256 hi = _mm256_unpackhi_ps(v, v);
+            _mm256_storeu_ps(dst + s * 2u + 0, _mm256_permute2f128_ps(lo, hi, 0x20));
+            _mm256_storeu_ps(dst + s * 2u + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+        }
+        for (; s < nsamples; s += 4) {
+            const __m128i raw = _mm_loadu_si128((const __m128i*)(src + s));
+            _mm_storeu_si128((__m128i*)(src + s), v_fill4);
+            __m128 v = _mm_mul_ps(
+                _mm_castsi128_ps(_mm_shuffle_epi8(raw, shuf4)), v_lvl4);
+            _mm_storeu_ps(dst + s * 2u + 0, _mm_unpacklo_ps(v, v));
+            _mm_storeu_ps(dst + s * 2u + 4, _mm_unpackhi_ps(v, v));
         }
         return;
     }
@@ -916,11 +1013,48 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
         const __m128i v_fill = _mm_set1_epi32((int)fill_u32);
         const __m128 v_lvl = _mm_set1_ps(level);
         const u32 nfloats = nsamples * 2u;
-        for (u32 i = 0; i < nfloats; i += 4) {
+        u32 i = 0;
+        for (; i + 8 <= nfloats; i += 8) {
+            const __m128i r0 = _mm_loadu_si128((const __m128i*)(src + i));
+            const __m128i r1 = _mm_loadu_si128((const __m128i*)(src + i + 4));
+            _mm_storeu_si128((__m128i*)(src + i),     v_fill);
+            _mm_storeu_si128((__m128i*)(src + i + 4), v_fill);
+            __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(r0, shuf));
+            __m128 v1 = _mm_castsi128_ps(_mm_shuffle_epi8(r1, shuf));
+            _mm_storeu_ps(dst + i,     _mm_mul_ps(v0, v_lvl));
+            _mm_storeu_ps(dst + i + 4, _mm_mul_ps(v1, v_lvl));
+        }
+        for (; i + 4 <= nfloats; i += 4) {
             const __m128i r = _mm_loadu_si128((const __m128i*)(src + i));
             _mm_storeu_si128((__m128i*)(src + i), v_fill);
             __m128 v = _mm_castsi128_ps(_mm_shuffle_epi8(r, shuf));
             _mm_storeu_ps(dst + i, _mm_mul_ps(v, v_lvl));
+        }
+        return;
+    }
+    if (nch <= 1 && (nsamples & 3u) == 0) {
+        const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128i v_fill = _mm_set1_epi32((int)fill_u32);
+        const __m128 v_lvl = _mm_set1_ps(level);
+        u32 s = 0;
+        for (; s + 8 <= nsamples; s += 8) {
+            const __m128i r0 = _mm_loadu_si128((const __m128i*)(src + s));
+            const __m128i r1 = _mm_loadu_si128((const __m128i*)(src + s + 4));
+            _mm_storeu_si128((__m128i*)(src + s),     v_fill);
+            _mm_storeu_si128((__m128i*)(src + s + 4), v_fill);
+            __m128 v0 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r0, shuf)), v_lvl);
+            __m128 v1 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r1, shuf)), v_lvl);
+            _mm_storeu_ps(dst + s * 2u + 0,  _mm_unpacklo_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 4,  _mm_unpackhi_ps(v0, v0));
+            _mm_storeu_ps(dst + s * 2u + 8,  _mm_unpacklo_ps(v1, v1));
+            _mm_storeu_ps(dst + s * 2u + 12, _mm_unpackhi_ps(v1, v1));
+        }
+        for (; s < nsamples; s += 4) {
+            const __m128i r = _mm_loadu_si128((const __m128i*)(src + s));
+            _mm_storeu_si128((__m128i*)(src + s), v_fill);
+            __m128 v = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r, shuf)), v_lvl);
+            _mm_storeu_ps(dst + s * 2u + 0, _mm_unpacklo_ps(v, v));
+            _mm_storeu_ps(dst + s * 2u + 4, _mm_unpackhi_ps(v, v));
         }
         return;
     }
@@ -962,7 +1096,16 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
         const uint32x4_t v_fill = vdupq_n_u32(fill_u32);
         const float32x4_t v_lvl = vdupq_n_f32(level);
         const u32 nfloats = nsamples * 2u;
-        for (u32 i = 0; i < nfloats; i += 4) {
+        u32 i = 0;
+        for (; i + 8 <= nfloats; i += 8) {
+            const float32x4_t v0 = audio_neon_ld_be_f32x4(src + i);
+            const float32x4_t v1 = audio_neon_ld_be_f32x4(src + i + 4);
+            audio_neon_st_fill_u32x4(src + i,     v_fill);
+            audio_neon_st_fill_u32x4(src + i + 4, v_fill);
+            vst1q_f32(dst + i,     vmulq_f32(v0, v_lvl));
+            vst1q_f32(dst + i + 4, vmulq_f32(v1, v_lvl));
+        }
+        for (; i + 4 <= nfloats; i += 4) {
             const float32x4_t v = audio_neon_ld_be_f32x4(src + i);
             audio_neon_st_fill_u32x4(src + i, v_fill);
             vst1q_f32(dst + i, vmulq_f32(v, v_lvl));
@@ -972,7 +1115,18 @@ static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
     if (nch <= 1 && (nsamples & 3u) == 0) {
         const uint32x4_t v_fill = vdupq_n_u32(fill_u32);
         const float32x4_t v_lvl = vdupq_n_f32(level);
-        for (u32 s = 0; s < nsamples; s += 4) {
+        u32 s = 0;
+        for (; s + 8 <= nsamples; s += 8) {
+            const float32x4_t v0 = vmulq_f32(audio_neon_ld_be_f32x4(src + s), v_lvl);
+            const float32x4_t v1 = vmulq_f32(audio_neon_ld_be_f32x4(src + s + 4), v_lvl);
+            audio_neon_st_fill_u32x4(src + s,     v_fill);
+            audio_neon_st_fill_u32x4(src + s + 4, v_fill);
+            vst1q_f32(dst + s * 2u + 0,  vzip1q_f32(v0, v0));
+            vst1q_f32(dst + s * 2u + 4,  vzip2q_f32(v0, v0));
+            vst1q_f32(dst + s * 2u + 8,  vzip1q_f32(v1, v1));
+            vst1q_f32(dst + s * 2u + 12, vzip2q_f32(v1, v1));
+        }
+        for (; s < nsamples; s += 4) {
             const float32x4_t v = vmulq_f32(audio_neon_ld_be_f32x4(src + s), v_lvl);
             audio_neon_st_fill_u32x4(src + s, v_fill);
             vst1q_f32(dst + s * 2u + 0, vzip1q_f32(v, v));
@@ -1041,6 +1195,20 @@ static void audio_accumulate_f32_fast(float* acc, const float* src, u32 count)
 {
     u32 i = 0;
 #if defined(__AVX2__)
+    for (; i + 32 <= count; i += 32) {
+        __m256 a0 = _mm256_loadu_ps(acc + i);
+        __m256 b0 = _mm256_loadu_ps(src + i);
+        __m256 a1 = _mm256_loadu_ps(acc + i + 8);
+        __m256 b1 = _mm256_loadu_ps(src + i + 8);
+        __m256 a2 = _mm256_loadu_ps(acc + i + 16);
+        __m256 b2 = _mm256_loadu_ps(src + i + 16);
+        __m256 a3 = _mm256_loadu_ps(acc + i + 24);
+        __m256 b3 = _mm256_loadu_ps(src + i + 24);
+        _mm256_storeu_ps(acc + i,      _mm256_add_ps(a0, b0));
+        _mm256_storeu_ps(acc + i + 8,  _mm256_add_ps(a1, b1));
+        _mm256_storeu_ps(acc + i + 16, _mm256_add_ps(a2, b2));
+        _mm256_storeu_ps(acc + i + 24, _mm256_add_ps(a3, b3));
+    }
     for (; i + 16 <= count; i += 16) {
         __m256 a0 = _mm256_loadu_ps(acc + i);
         __m256 b0 = _mm256_loadu_ps(src + i);
@@ -1055,6 +1223,20 @@ static void audio_accumulate_f32_fast(float* acc, const float* src, u32 count)
         _mm256_storeu_ps(acc + i, _mm256_add_ps(a, b));
     }
 #elif defined(__SSE2__)
+    for (; i + 16 <= count; i += 16) {
+        __m128 a0 = _mm_loadu_ps(acc + i);
+        __m128 b0 = _mm_loadu_ps(src + i);
+        __m128 a1 = _mm_loadu_ps(acc + i + 4);
+        __m128 b1 = _mm_loadu_ps(src + i + 4);
+        __m128 a2 = _mm_loadu_ps(acc + i + 8);
+        __m128 b2 = _mm_loadu_ps(src + i + 8);
+        __m128 a3 = _mm_loadu_ps(acc + i + 12);
+        __m128 b3 = _mm_loadu_ps(src + i + 12);
+        _mm_storeu_ps(acc + i,      _mm_add_ps(a0, b0));
+        _mm_storeu_ps(acc + i + 4,  _mm_add_ps(a1, b1));
+        _mm_storeu_ps(acc + i + 8,  _mm_add_ps(a2, b2));
+        _mm_storeu_ps(acc + i + 12, _mm_add_ps(a3, b3));
+    }
     for (; i + 8 <= count; i += 8) {
         __m128 a0 = _mm_loadu_ps(acc + i);
         __m128 b0 = _mm_loadu_ps(src + i);
@@ -1069,6 +1251,20 @@ static void audio_accumulate_f32_fast(float* acc, const float* src, u32 count)
         _mm_storeu_ps(acc + i, _mm_add_ps(a, b));
     }
 #elif AUDIO_NEON
+    for (; i + 16 <= count; i += 16) {
+        const float32x4_t a0 = vld1q_f32(acc + i);
+        const float32x4_t b0 = vld1q_f32(src + i);
+        const float32x4_t a1 = vld1q_f32(acc + i + 4);
+        const float32x4_t b1 = vld1q_f32(src + i + 4);
+        const float32x4_t a2 = vld1q_f32(acc + i + 8);
+        const float32x4_t b2 = vld1q_f32(src + i + 8);
+        const float32x4_t a3 = vld1q_f32(acc + i + 12);
+        const float32x4_t b3 = vld1q_f32(src + i + 12);
+        vst1q_f32(acc + i,      vaddq_f32(a0, b0));
+        vst1q_f32(acc + i + 4,  vaddq_f32(a1, b1));
+        vst1q_f32(acc + i + 8,  vaddq_f32(a2, b2));
+        vst1q_f32(acc + i + 12, vaddq_f32(a3, b3));
+    }
     for (; i + 8 <= count; i += 8) {
         const float32x4_t a0 = vld1q_f32(acc + i);
         const float32x4_t b0 = vld1q_f32(src + i);
@@ -1092,6 +1288,24 @@ static void audio_clamp_f32_fast(float* buf, u32 count)
 #if defined(__AVX2__)
     const __m256 v_hi = _mm256_set1_ps(1.0f);
     const __m256 v_lo = _mm256_set1_ps(-1.0f);
+    for (; i + 32 <= count; i += 32) {
+        __m256 v0 = _mm256_loadu_ps(buf + i);
+        __m256 v1 = _mm256_loadu_ps(buf + i + 8);
+        __m256 v2 = _mm256_loadu_ps(buf + i + 16);
+        __m256 v3 = _mm256_loadu_ps(buf + i + 24);
+        v0 = _mm256_min_ps(v_hi, v0);
+        v1 = _mm256_min_ps(v_hi, v1);
+        v2 = _mm256_min_ps(v_hi, v2);
+        v3 = _mm256_min_ps(v_hi, v3);
+        v0 = _mm256_max_ps(v_lo, v0);
+        v1 = _mm256_max_ps(v_lo, v1);
+        v2 = _mm256_max_ps(v_lo, v2);
+        v3 = _mm256_max_ps(v_lo, v3);
+        _mm256_storeu_ps(buf + i,      v0);
+        _mm256_storeu_ps(buf + i + 8,  v1);
+        _mm256_storeu_ps(buf + i + 16, v2);
+        _mm256_storeu_ps(buf + i + 24, v3);
+    }
     for (; i + 16 <= count; i += 16) {
         __m256 v0 = _mm256_loadu_ps(buf + i);
         __m256 v1 = _mm256_loadu_ps(buf + i + 8);
@@ -1112,6 +1326,24 @@ static void audio_clamp_f32_fast(float* buf, u32 count)
 #elif defined(__SSE2__)
     const __m128 v_hi = _mm_set1_ps(1.0f);
     const __m128 v_lo = _mm_set1_ps(-1.0f);
+    for (; i + 16 <= count; i += 16) {
+        __m128 v0 = _mm_loadu_ps(buf + i);
+        __m128 v1 = _mm_loadu_ps(buf + i + 4);
+        __m128 v2 = _mm_loadu_ps(buf + i + 8);
+        __m128 v3 = _mm_loadu_ps(buf + i + 12);
+        v0 = _mm_min_ps(v_hi, v0);
+        v1 = _mm_min_ps(v_hi, v1);
+        v2 = _mm_min_ps(v_hi, v2);
+        v3 = _mm_min_ps(v_hi, v3);
+        v0 = _mm_max_ps(v_lo, v0);
+        v1 = _mm_max_ps(v_lo, v1);
+        v2 = _mm_max_ps(v_lo, v2);
+        v3 = _mm_max_ps(v_lo, v3);
+        _mm_storeu_ps(buf + i,      v0);
+        _mm_storeu_ps(buf + i + 4,  v1);
+        _mm_storeu_ps(buf + i + 8,  v2);
+        _mm_storeu_ps(buf + i + 12, v3);
+    }
     for (; i + 8 <= count; i += 8) {
         __m128 v0 = _mm_loadu_ps(buf + i);
         __m128 v1 = _mm_loadu_ps(buf + i + 4);
@@ -1133,6 +1365,24 @@ static void audio_clamp_f32_fast(float* buf, u32 count)
     const float32x4_t v_lo = vdupq_n_f32(-1.0f);
     /* Compare+select matches the scalar if-checks exactly (NaN and -0.0 are
      * left untouched, unlike vmin/vmax which canonicalise NaN/zero signs). */
+    for (; i + 16 <= count; i += 16) {
+        float32x4_t v0 = vld1q_f32(buf + i);
+        float32x4_t v1 = vld1q_f32(buf + i + 4);
+        float32x4_t v2 = vld1q_f32(buf + i + 8);
+        float32x4_t v3 = vld1q_f32(buf + i + 12);
+        v0 = vbslq_f32(vcgtq_f32(v0, v_hi), v_hi, v0);
+        v1 = vbslq_f32(vcgtq_f32(v1, v_hi), v_hi, v1);
+        v2 = vbslq_f32(vcgtq_f32(v2, v_hi), v_hi, v2);
+        v3 = vbslq_f32(vcgtq_f32(v3, v_hi), v_hi, v3);
+        v0 = vbslq_f32(vcltq_f32(v0, v_lo), v_lo, v0);
+        v1 = vbslq_f32(vcltq_f32(v1, v_lo), v_lo, v1);
+        v2 = vbslq_f32(vcltq_f32(v2, v_lo), v_lo, v2);
+        v3 = vbslq_f32(vcltq_f32(v3, v_lo), v_lo, v3);
+        vst1q_f32(buf + i,      v0);
+        vst1q_f32(buf + i + 4,  v1);
+        vst1q_f32(buf + i + 8,  v2);
+        vst1q_f32(buf + i + 12, v3);
+    }
     for (; i + 8 <= count; i += 8) {
         float32x4_t v0 = vld1q_f32(buf + i);
         float32x4_t v1 = vld1q_f32(buf + i + 4);
@@ -1349,9 +1599,9 @@ static float s_plc_dc[CELL_AUDIO_PORT_MAX][2];
 static AUDIO_ALIGN64 float s_port_tmp[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2];
 static int s_plc_run[CELL_AUDIO_PORT_MAX], s_plc_have[CELL_AUDIO_PORT_MAX];
 static unsigned long long s_n_plc_conceal, s_n_plc_fadein;
-static float s_plc3_xf_lut[128];
+static AUDIO_ALIGN64 float s_plc3_xf_lut[128];
 static int   s_plc3_xf_init = 0;
-static inline const float* audio_plc3_xf_lut(void)
+static PPU_MEM_NOINLINE const float* audio_plc3_xf_lut(void)
 {
     if (__builtin_expect(!s_plc3_xf_init, 0)) {
         for (u32 s = 0; s < 128; s++)
@@ -1366,7 +1616,7 @@ static inline int audio_plc_on(void)
     if (__builtin_expect(on < 0, 0)) { const char* e = getenv("AUDIO_PLC"); on = (e && *e == '0') ? 0 : 1; }
     return on;
 }
-static int audio_plc_mode(void)
+static PPU_MEM_NOINLINE int audio_plc_mode(void)
 {
     static int m = -1;
     if (__builtin_expect(m < 0, 0)) {
@@ -1442,6 +1692,17 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
     const __m256i v_sent     = _mm256_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
     const __m256i v_nz_mask  = _mm256_set1_epi32((int)~AUDIO_BE_NEG_ZERO_U32);
     __m256i v_diff = _mm256_setzero_si256();
+    for (; i + 16 <= nfloats; i += 16) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)(w + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(w + i + 8));
+        if (!_mm256_testz_si256(_mm256_or_si256(v0, v1), v_nz_mask)) {
+            if (out_unwritten) *out_unwritten = 0;
+            return 0;
+        }
+        v_diff = _mm256_or_si256(v_diff,
+                    _mm256_or_si256(_mm256_xor_si256(v0, v_sent),
+                                    _mm256_xor_si256(v1, v_sent)));
+    }
     for (; i + 8 <= nfloats; i += 8) {
         __m256i v = _mm256_loadu_si256((const __m256i*)(w + i));
         if (!_mm256_testz_si256(v, v_nz_mask)) {
@@ -1455,6 +1716,17 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
     const __m128i v_sent     = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
     const __m128i v_nz_mask  = _mm_set1_epi32((int)~AUDIO_BE_NEG_ZERO_U32);
     __m128i v_diff = _mm_setzero_si128();
+    for (; i + 8 <= nfloats; i += 8) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(w + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(w + i + 4));
+        if (!_mm_testz_si128(_mm_or_si128(v0, v1), v_nz_mask)) {
+            if (out_unwritten) *out_unwritten = 0;
+            return 0;
+        }
+        v_diff = _mm_or_si128(v_diff,
+                    _mm_or_si128(_mm_xor_si128(v0, v_sent),
+                                 _mm_xor_si128(v1, v_sent)));
+    }
     for (; i + 4 <= nfloats; i += 4) {
         __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
         if (!_mm_testz_si128(v, v_nz_mask)) {
@@ -1469,6 +1741,18 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
     const __m128i v_nz_mask  = _mm_set1_epi32((int)~AUDIO_BE_NEG_ZERO_U32);
     const __m128i v_zero     = _mm_setzero_si128();
     __m128i v_diff = v_zero;
+    for (; i + 8 <= nfloats; i += 8) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(w + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(w + i + 4));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(
+                _mm_and_si128(_mm_or_si128(v0, v1), v_nz_mask), v_zero)) != 0xFFFF) {
+            if (out_unwritten) *out_unwritten = 0;
+            return 0;
+        }
+        v_diff = _mm_or_si128(v_diff,
+                    _mm_or_si128(_mm_xor_si128(v0, v_sent),
+                                 _mm_xor_si128(v1, v_sent)));
+    }
     for (; i + 4 <= nfloats; i += 4) {
         __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
         if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(v, v_nz_mask), v_zero)) != 0xFFFF) {
@@ -1482,6 +1766,16 @@ static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritte
     const uint32x4_t v_sent    = vdupq_n_u32(AUDIO_BE_NEG_ZERO_U32);
     const uint32x4_t v_nz_mask = vdupq_n_u32(~AUDIO_BE_NEG_ZERO_U32);
     uint32x4_t v_diff = vdupq_n_u32(0);
+    for (; i + 8 <= nfloats; i += 8) {
+        const uint32x4_t v0 = vld1q_u32(w + i);
+        const uint32x4_t v1 = vld1q_u32(w + i + 4);
+        if (vmaxvq_u32(vandq_u32(vorrq_u32(v0, v1), v_nz_mask)) != 0) {
+            if (out_unwritten) *out_unwritten = 0;
+            return 0;
+        }
+        v_diff = vorrq_u32(v_diff, vorrq_u32(veorq_u32(v0, v_sent),
+                                             veorq_u32(v1, v_sent)));
+    }
     for (; i + 4 <= nfloats; i += 4) {
         const uint32x4_t v = vld1q_u32(w + i);
         if (vmaxvq_u32(vandq_u32(v, v_nz_mask)) != 0) {
@@ -1525,7 +1819,7 @@ static inline int audio_sent_on(void)
     if (__builtin_expect(s_sent < 0, 0)) { const char* e = getenv("AUDIO_SENTINEL"); s_sent = (e && *e == '0') ? 0 : 1; }
     return s_sent;
 }
-static int audio_stall_max(void)
+static PPU_MEM_NOINLINE int audio_stall_max(void)
 {
     static int m = -1;
     if (__builtin_expect(m < 0, 0)) { const char* e = getenv("AUDIO_STALL_MAX"); m = e ? atoi(e) : 24; if (m < 0) m = 0; }
@@ -1537,11 +1831,19 @@ static int audio_block_unwritten(const float* src, u32 nfloats)
     u32 i = 0;
 #if defined(__AVX2__)
     const __m256i v_sent = _mm256_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+    for (; i + 32 <= nfloats; i += 32) {
+        __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + i)), v_sent);
+        __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + i + 8)), v_sent);
+        __m256i d2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + i + 16)), v_sent);
+        __m256i d3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + i + 24)), v_sent);
+        __m256i any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+        if (!_mm256_testz_si256(any, any)) return 0;
+    }
     for (; i + 16 <= nfloats; i += 16) {
         __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + i)), v_sent);
-        if (!_mm256_testz_si256(d0, d0)) return 0;
         __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + i + 8)), v_sent);
-        if (!_mm256_testz_si256(d1, d1)) return 0;
+        __m256i any = _mm256_or_si256(d0, d1);
+        if (!_mm256_testz_si256(any, any)) return 0;
     }
     for (; i + 8 <= nfloats; i += 8) {
         __m256i d = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + i)), v_sent);
@@ -1549,11 +1851,19 @@ static int audio_block_unwritten(const float* src, u32 nfloats)
     }
 #elif defined(__SSE4_1__)
     const __m128i v_sent = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+    for (; i + 16 <= nfloats; i += 16) {
+        __m128i d0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i)), v_sent);
+        __m128i d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i + 4)), v_sent);
+        __m128i d2 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i + 8)), v_sent);
+        __m128i d3 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i + 12)), v_sent);
+        __m128i any = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+        if (!_mm_testz_si128(any, any)) return 0;
+    }
     for (; i + 8 <= nfloats; i += 8) {
         __m128i d0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i)), v_sent);
-        if (!_mm_testz_si128(d0, d0)) return 0;
         __m128i d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i + 4)), v_sent);
-        if (!_mm_testz_si128(d1, d1)) return 0;
+        __m128i any = _mm_or_si128(d0, d1);
+        if (!_mm_testz_si128(any, any)) return 0;
     }
     for (; i + 4 <= nfloats; i += 4) {
         __m128i d = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i)), v_sent);
@@ -1561,11 +1871,20 @@ static int audio_block_unwritten(const float* src, u32 nfloats)
     }
 #elif defined(__SSE2__)
     const __m128i v_sent = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+    const __m128i v_zero = _mm_setzero_si128();
+    for (; i + 16 <= nfloats; i += 16) {
+        __m128i d0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i)), v_sent);
+        __m128i d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i + 4)), v_sent);
+        __m128i d2 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i + 8)), v_sent);
+        __m128i d3 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i + 12)), v_sent);
+        __m128i any = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(any, v_zero)) != 0xFFFF) return 0;
+    }
     for (; i + 8 <= nfloats; i += 8) {
-        __m128i v0 = _mm_loadu_si128((const __m128i*)(w + i));
-        if (_mm_movemask_epi8(_mm_cmpeq_epi32(v0, v_sent)) != 0xFFFF) return 0;
-        __m128i v1 = _mm_loadu_si128((const __m128i*)(w + i + 4));
-        if (_mm_movemask_epi8(_mm_cmpeq_epi32(v1, v_sent)) != 0xFFFF) return 0;
+        __m128i d0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i)), v_sent);
+        __m128i d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i + 4)), v_sent);
+        __m128i any = _mm_or_si128(d0, d1);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(any, v_zero)) != 0xFFFF) return 0;
     }
     for (; i + 4 <= nfloats; i += 4) {
         __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
@@ -1573,9 +1892,17 @@ static int audio_block_unwritten(const float* src, u32 nfloats)
     }
 #elif AUDIO_NEON
     const uint32x4_t v_sent = vdupq_n_u32(AUDIO_BE_NEG_ZERO_U32);
+    for (; i + 16 <= nfloats; i += 16) {
+        uint32x4_t d0 = veorq_u32(vld1q_u32(w + i), v_sent);
+        uint32x4_t d1 = veorq_u32(vld1q_u32(w + i + 4), v_sent);
+        uint32x4_t d2 = veorq_u32(vld1q_u32(w + i + 8), v_sent);
+        uint32x4_t d3 = veorq_u32(vld1q_u32(w + i + 12), v_sent);
+        if (vmaxvq_u32(vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3))) != 0) return 0;
+    }
     for (; i + 8 <= nfloats; i += 8) {
-        if (vmaxvq_u32(veorq_u32(vld1q_u32(w + i), v_sent)) != 0) return 0;
-        if (vmaxvq_u32(veorq_u32(vld1q_u32(w + i + 4), v_sent)) != 0) return 0;
+        uint32x4_t d0 = veorq_u32(vld1q_u32(w + i), v_sent);
+        uint32x4_t d1 = veorq_u32(vld1q_u32(w + i + 4), v_sent);
+        if (vmaxvq_u32(vorrq_u32(d0, d1)) != 0) return 0;
     }
     for (; i + 4 <= nfloats; i += 4) {
         if (vmaxvq_u32(veorq_u32(vld1q_u32(w + i), v_sent)) != 0) return 0;
@@ -1596,6 +1923,12 @@ static void audio_block_clear(float* src, u32 nfloats)
         u32 i = 0;
 #if defined(__AVX2__)
         const __m256i v_sent = _mm256_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+        for (; i + 32 <= nfloats; i += 32) {
+            _mm256_storeu_si256((__m256i*)(w + i),      v_sent);
+            _mm256_storeu_si256((__m256i*)(w + i + 8),  v_sent);
+            _mm256_storeu_si256((__m256i*)(w + i + 16), v_sent);
+            _mm256_storeu_si256((__m256i*)(w + i + 24), v_sent);
+        }
         for (; i + 16 <= nfloats; i += 16) {
             _mm256_storeu_si256((__m256i*)(w + i), v_sent);
             _mm256_storeu_si256((__m256i*)(w + i + 8), v_sent);
@@ -1665,6 +1998,11 @@ typedef struct {
     u64          read_index;
     u32          block_idx;
 } AudioRingDiag;
+
+/* Rare diagnostic snapshots live in static mixer-thread-only storage instead of
+ * on every audio_mix_one_block stack frame. */
+static AudioStoppedProbe s_probe_buf[CELL_AUDIO_PORT_MAX];
+static AudioRingDiag    s_ring_diag_buf[CELL_AUDIO_PORT_MAX];
 
 static PPU_MEM_NOINLINE void audio_diag_ring_map(const AudioRingDiag* d)
 {
@@ -1776,9 +2114,9 @@ static void audio_mix_one_block(void)
      * opened-but-never-started port does not cost a probe on every mix tick. */
     static unsigned long long probe_tick = 0;
     const int do_probe = ((probe_tick++ & 31ull) == 0ull);
-    AudioStoppedProbe probes[CELL_AUDIO_PORT_MAX];
+    AudioStoppedProbe* const probes = s_probe_buf;
+    AudioRingDiag* const ring_diags = s_ring_diag_buf;
     int n_probes = 0;
-    AudioRingDiag ring_diags[CELL_AUDIO_PORT_MAX];
     int n_ring_diags = 0;
 
     mutex_lock(&s_audio_mutex);
@@ -2145,7 +2483,7 @@ static void audio_sleep_short(uint64_t ns_left)
  * period-sized chunks; the FIFO absorbs that. Target fill: ~3 blocks. */
 #define AUDIO_FIFO_BLOCKS 64          /* v148: 32 -> 64 (deeper AUDIO_AHEAD_BLOCKS allowed, up to 40) */
 #define AUDIO_FIFO_DROP   48u         /* v148: drift-drop threshold 24 -> 48 blocks */
-static float    s_fifo[AUDIO_FIFO_BLOCKS][CELL_AUDIO_BLOCK_SAMPLES * 2];
+static AUDIO_ALIGN64 float s_fifo[AUDIO_FIFO_BLOCKS][CELL_AUDIO_BLOCK_SAMPLES * 2];
 static unsigned s_fifo_r, s_fifo_w;          /* block counters, mixer thread only */
 static unsigned long long s_n_pads, s_n_drops;
 
@@ -2174,17 +2512,17 @@ static void audio_fifo_push(const float* blk)
 #define ST_OV   256                   /* crossfade length */
 #define ST_SEEK 256                   /* search radius */
 #define ST_INCAP 8192                 /* input frames held (history + lookahead) */
-static float     s_st_in[ST_INCAP * 2];
+static AUDIO_ALIGN64 float s_st_in[ST_INCAP * 2];
 static long long s_st_base;           /* absolute input frame index of s_st_in[0] */
 static int       s_st_len;            /* frames held */
 static long long s_st_tail;           /* absolute input frame where the pending natural continuation starts */
-static float     s_st_out[CELL_AUDIO_BLOCK_SAMPLES * 2];
+static AUDIO_ALIGN64 float s_st_out[CELL_AUDIO_BLOCK_SAMPLES * 2];
 static int       s_st_outn;
-static float     s_st_tmp[ST_HS * 2];
-static float     s_st_ov_lut[ST_OV];
+static AUDIO_ALIGN64 float s_st_tmp[ST_HS * 2];
+static AUDIO_ALIGN64 float s_st_ov_lut[ST_OV];
 static int       s_st_ov_init = 0;
 static unsigned long long s_st_steps, s_st_sx_steps, s_st_added;
-static inline const float* audio_st_ov_lut(void)
+static PPU_MEM_NOINLINE const float* audio_st_ov_lut(void)
 {
     if (__builtin_expect(!s_st_ov_init, 0)) {
         for (int i = 0; i < ST_OV; i++)
@@ -2193,6 +2531,95 @@ static inline const float* audio_st_ov_lut(void)
     }
     return s_st_ov_lut;
 }
+/* Raised-cosine overlap-add of ST_OV stereo frames: dst = T*(1-w) + S*w.
+ * 2x/4x unrolled per ISA with an exact scalar tail; bit-identical to scalar. */
+static void audio_stretch_crossfade(const float* T, const float* S,
+                                    const float* lut, float* dst)
+{
+    int i = 0;
+#if defined(__AVX2__)
+    const __m256 v_one = _mm256_set1_ps(1.0f);
+    for (; i + 8 <= ST_OV; i += 8) {
+        __m128 w4a = _mm_loadu_ps(lut + i);
+        __m128 w4b = _mm_loadu_ps(lut + i + 4);
+        __m256 wa = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(w4a, w4a)),
+                                          _mm_unpackhi_ps(w4a, w4a), 1);
+        __m256 wb = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(w4b, w4b)),
+                                          _mm_unpackhi_ps(w4b, w4b), 1);
+        __m256 oma = _mm256_sub_ps(v_one, wa);
+        __m256 omb = _mm256_sub_ps(v_one, wb);
+        __m256 vta = _mm256_loadu_ps(T + i * 2);
+        __m256 vsa = _mm256_loadu_ps(S + i * 2);
+        __m256 vtb = _mm256_loadu_ps(T + i * 2 + 8);
+        __m256 vsb = _mm256_loadu_ps(S + i * 2 + 8);
+        _mm256_storeu_ps(dst + i * 2,
+            _mm256_add_ps(_mm256_mul_ps(vta, oma), _mm256_mul_ps(vsa, wa)));
+        _mm256_storeu_ps(dst + i * 2 + 8,
+            _mm256_add_ps(_mm256_mul_ps(vtb, omb), _mm256_mul_ps(vsb, wb)));
+    }
+    for (; i + 4 <= ST_OV; i += 4) {
+        __m128 w4 = _mm_loadu_ps(lut + i);
+        __m256 w  = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(w4, w4)),
+                                         _mm_unpackhi_ps(w4, w4), 1);
+        __m256 om = _mm256_sub_ps(v_one, w);
+        __m256 vt = _mm256_loadu_ps(T + i * 2);
+        __m256 vs = _mm256_loadu_ps(S + i * 2);
+        _mm256_storeu_ps(dst + i * 2, _mm256_add_ps(_mm256_mul_ps(vt, om), _mm256_mul_ps(vs, w)));
+    }
+#elif defined(__SSE2__)
+    const __m128 v_one = _mm_set1_ps(1.0f);
+    for (; i + 4 <= ST_OV; i += 4) {
+        __m128 wa = _mm_set_ps(lut[i + 1], lut[i + 1], lut[i], lut[i]);
+        __m128 wb = _mm_set_ps(lut[i + 3], lut[i + 3], lut[i + 2], lut[i + 2]);
+        __m128 oma = _mm_sub_ps(v_one, wa);
+        __m128 omb = _mm_sub_ps(v_one, wb);
+        __m128 vta = _mm_loadu_ps(T + i * 2);
+        __m128 vsa = _mm_loadu_ps(S + i * 2);
+        __m128 vtb = _mm_loadu_ps(T + i * 2 + 4);
+        __m128 vsb = _mm_loadu_ps(S + i * 2 + 4);
+        _mm_storeu_ps(dst + i * 2,
+            _mm_add_ps(_mm_mul_ps(vta, oma), _mm_mul_ps(vsa, wa)));
+        _mm_storeu_ps(dst + i * 2 + 4,
+            _mm_add_ps(_mm_mul_ps(vtb, omb), _mm_mul_ps(vsb, wb)));
+    }
+    for (; i + 2 <= ST_OV; i += 2) {
+        __m128 w  = _mm_set_ps(lut[i + 1], lut[i + 1], lut[i], lut[i]);
+        __m128 om = _mm_sub_ps(v_one, w);
+        __m128 vt = _mm_loadu_ps(T + i * 2);
+        __m128 vs = _mm_loadu_ps(S + i * 2);
+        _mm_storeu_ps(dst + i * 2, _mm_add_ps(_mm_mul_ps(vt, om), _mm_mul_ps(vs, w)));
+    }
+#elif AUDIO_NEON
+    const float32x4_t v_one = vdupq_n_f32(1.0f);
+    for (; i + 4 <= ST_OV; i += 4) {
+        const float32x4_t wa  = vcombine_f32(vdup_n_f32(lut[i]), vdup_n_f32(lut[i + 1]));
+        const float32x4_t wb  = vcombine_f32(vdup_n_f32(lut[i + 2]), vdup_n_f32(lut[i + 3]));
+        const float32x4_t oma = vsubq_f32(v_one, wa);
+        const float32x4_t omb = vsubq_f32(v_one, wb);
+        const float32x4_t vta = vld1q_f32(T + i * 2);
+        const float32x4_t vsa = vld1q_f32(S + i * 2);
+        const float32x4_t vtb = vld1q_f32(T + i * 2 + 4);
+        const float32x4_t vsb = vld1q_f32(S + i * 2 + 4);
+        vst1q_f32(dst + i * 2,
+            vaddq_f32(vmulq_f32(vta, oma), vmulq_f32(vsa, wa)));
+        vst1q_f32(dst + i * 2 + 4,
+            vaddq_f32(vmulq_f32(vtb, omb), vmulq_f32(vsb, wb)));
+    }
+    for (; i + 2 <= ST_OV; i += 2) {
+        const float32x4_t w  = vcombine_f32(vdup_n_f32(lut[i]), vdup_n_f32(lut[i + 1]));
+        const float32x4_t om = vsubq_f32(v_one, w);
+        const float32x4_t vt = vld1q_f32(T + i * 2);
+        const float32x4_t vs = vld1q_f32(S + i * 2);
+        vst1q_f32(dst + i * 2, vaddq_f32(vmulq_f32(vt, om), vmulq_f32(vs, w)));
+    }
+#endif
+    for (; i < ST_OV; i++) {
+        const float w = lut[i];
+        dst[i * 2 + 0] = T[i * 2 + 0] * (1.0f - w) + S[i * 2 + 0] * w;
+        dst[i * 2 + 1] = T[i * 2 + 1] * (1.0f - w) + S[i * 2 + 1] * w;
+    }
+}
+
 static double    s_st_rsum;
 static float     s_st_rmax;
 static inline int audio_stretch_on(void)
@@ -2201,7 +2628,7 @@ static inline int audio_stretch_on(void)
     if (__builtin_expect(on < 0, 0)) { const char* e = getenv("AUDIO_STRETCH"); on = (e && *e == '0') ? 0 : 1; }
     return on;
 }
-static float audio_stretch_max(void)
+static PPU_MEM_NOINLINE float audio_stretch_max(void)
 {
     static float m = -1.0f;
     if (__builtin_expect(m < 0.0f, 0)) {
@@ -2273,42 +2700,7 @@ static void audio_stretch_push(const float* blk, long q, long lo, long mn, int a
             const float* T = &s_st_in[(s_st_tail - s_st_base) * 2];
             const float* S = &s_st_in[(Q - s_st_base) * 2];
             const float* lut = audio_st_ov_lut();
-            int i = 0;
-#if defined(__AVX2__)
-            const __m256 v_one = _mm256_set1_ps(1.0f);
-            for (; i + 4 <= ST_OV; i += 4) {
-                __m128 w4 = _mm_loadu_ps(lut + i);
-                __m256 w  = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(w4, w4)),
-                                                 _mm_unpackhi_ps(w4, w4), 1);
-                __m256 om = _mm256_sub_ps(v_one, w);
-                __m256 vt = _mm256_loadu_ps(T + i * 2);
-                __m256 vs = _mm256_loadu_ps(S + i * 2);
-                _mm256_storeu_ps(s_st_tmp + i * 2, _mm256_add_ps(_mm256_mul_ps(vt, om), _mm256_mul_ps(vs, w)));
-            }
-#elif defined(__SSE2__)
-            const __m128 v_one = _mm_set1_ps(1.0f);
-            for (; i + 2 <= ST_OV; i += 2) {
-                __m128 w  = _mm_set_ps(lut[i + 1], lut[i + 1], lut[i], lut[i]);
-                __m128 om = _mm_sub_ps(v_one, w);
-                __m128 vt = _mm_loadu_ps(T + i * 2);
-                __m128 vs = _mm_loadu_ps(S + i * 2);
-                _mm_storeu_ps(s_st_tmp + i * 2, _mm_add_ps(_mm_mul_ps(vt, om), _mm_mul_ps(vs, w)));
-            }
-#elif AUDIO_NEON
-            const float32x4_t v_one = vdupq_n_f32(1.0f);
-            for (; i + 2 <= ST_OV; i += 2) {
-                const float32x4_t w  = vcombine_f32(vdup_n_f32(lut[i]), vdup_n_f32(lut[i + 1]));
-                const float32x4_t om = vsubq_f32(v_one, w);
-                const float32x4_t vt = vld1q_f32(T + i * 2);
-                const float32x4_t vs = vld1q_f32(S + i * 2);
-                vst1q_f32(s_st_tmp + i * 2, vaddq_f32(vmulq_f32(vt, om), vmulq_f32(vs, w)));
-            }
-#endif
-            for (; i < ST_OV; i++) {
-                const float w = lut[i];
-                s_st_tmp[i * 2 + 0] = T[i * 2 + 0] * (1.0f - w) + S[i * 2 + 0] * w;
-                s_st_tmp[i * 2 + 1] = T[i * 2 + 1] * (1.0f - w) + S[i * 2 + 1] * w;
-            }
+            audio_stretch_crossfade(T, S, lut, s_st_tmp);
             memcpy(&s_st_tmp[ST_OV * 2], &S[ST_OV * 2], (size_t)(ST_HS - ST_OV) * 2 * sizeof(float));
             st_emit(s_st_tmp, ST_HS);
             s_st_sx_steps++; s_st_added += (unsigned long long)(s_st_tail - Q);

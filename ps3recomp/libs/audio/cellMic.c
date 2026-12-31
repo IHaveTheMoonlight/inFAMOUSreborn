@@ -20,18 +20,29 @@
 
 /* Internal state */
 
-static int s_initialized = 0;
+#if defined(_MSC_VER)
+  #define MIC_ALIGN64 __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+  #define MIC_ALIGN64 __attribute__((aligned(64)))
+#else
+  #define MIC_ALIGN64
+#endif
+
+static MIC_ALIGN64 int s_initialized = 0;
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
-static int s_mic_trace = -1;
+static MIC_ALIGN64 int s_mic_trace = -1;
+static PPU_MEM_NOINLINE int mic_trace_resolve(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    const int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    MIC_STORE_RLX32(&s_mic_trace, v);
+    return v;
+}
 static inline int mic_trace_on(void)
 {
-    int v = MIC_LOAD_RLX32(&s_mic_trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        MIC_STORE_RLX32(&s_mic_trace, v);
-    }
+    const int v = MIC_LOAD_RLX32(&s_mic_trace);
+    if (PPU_MEM_UNLIKELY(v < 0)) return mic_trace_resolve();
     return v;
 }
 

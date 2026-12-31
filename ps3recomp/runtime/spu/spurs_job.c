@@ -39,6 +39,7 @@
 #include "spu_workload.h"
 #include "spu_context.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -383,11 +384,17 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* Build the job directly in its execution context's local store: the
-     * context init zero-fills LS once, then regions are staged in place. This
+     * non-LS context fields are zeroed, the LS tail beyond the binary is
+     * zero-filled once, then regions are staged in place. The binary bytes
+     * themselves are copied over, so don't clear that prefix first. This
      * replaces the old calloc'd staging buffer (a second full LS clear, a
      * 256 KB copy into ctx and a free) without changing any final LS byte. */
     spu_context ctx;
-    spu_context_init(&ctx, 0);
+    const size_t ls_off = offsetof(spu_context, ls_store);
+    memset(&ctx, 0, ls_off);
+    memset((uint8_t*)&ctx + ls_off + SPU_LS_SIZE, 0,
+           sizeof(ctx) - ls_off - SPU_LS_SIZE);
+    ctx.ls = ctx.ls_store;
     uint8_t* const ls = ctx.ls;
     /* One first-4 gate for both capped logs below (layout + enter), taken
      * here so io_used can skip its steady-state accumulation: it is only
@@ -398,6 +405,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm + ea_bin, size_bin);
+    memset(ls + size_bin, 0, SPU_LS_SIZE - size_bin);
 
     /* ---- regions, following _cellSpursCheckJob's own arithmetic --------- */
     uint32_t p         = ALIGN1024(size_bin);
@@ -466,9 +474,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     memcpy(ls + desc_ls, jd, dsz);
 
     /* CellSpursJobContext2's fields tile the full 48 B (0x00..0x2F) with no
-     * gaps and every byte is written below, so build it in one stack block
-     * and publish with a single copy instead of thirteen scattered LS stores. */
-    { uint8_t jc[JC_SIZE];
+     * gaps and every byte is written below, so write it straight into LS
+     * instead of staging a stack block and copying it in. */
+    { uint8_t* const jc = ls + ctx_ls;
       ls32(jc, JC_IO_BUFFER, io_ls);
       for (int i = 0; i < 4; i++)
           ls32(jc, JC_CACHE_BUFFER + (uint32_t)i * 4u, cache_ls[i]);
@@ -483,7 +491,6 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       ls32(jc, JC_DMA_TAG,  JOB_DMA_TAG);
       ls32(jc, JC_EA_JOB_DESCRIPTOR,     0);
       ls32(jc, JC_EA_JOB_DESCRIPTOR + 4, job_ea);
-      memcpy(ls + ctx_ls, jc, JC_SIZE);
     }
 
     /* ---- enter the job -------------------------------------------------- */

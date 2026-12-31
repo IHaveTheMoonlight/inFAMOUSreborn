@@ -43,6 +43,39 @@ static inline uint32_t spu_job_be32(const uint8_t* p)
 #endif
 }
 
+/* A guest sys_spu_thread_argument u64 is big-endian; the SPU ABI wants its low
+ * word in the preferred lane (_u32[0]) and its high word in lane 1, with the
+ * rest of the register zero. One 64-bit load+bswap replaces two 32-bit
+ * loads+bswaps, and the lane pair is written together. */
+static inline uint64_t spu_job_be64(const uint8_t* p)
+{
+    uint64_t v;
+    memcpy(&v, p, 8);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return v;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap64(v);
+#elif defined(_MSC_VER)
+    return _byteswap_uint64(v);
+#else
+    return ((uint64_t)spu_job_be32(p) << 32) | (uint64_t)spu_job_be32(p + 4);
+#endif
+}
+static inline u128 spu_job_ld_arg(const uint8_t* p)
+{
+    const uint64_t v = spu_job_be64(p);
+    u128 r;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    r._u64[0] = ((uint64_t)(uint32_t)v << 32) | (uint32_t)(v >> 32);
+#else
+    r._u64[0] = v;
+#endif
+    r._u64[1] = 0;
+    return r;
+}
+
 /* Per-TU diagnostic/A-B switches, resolved once. Keeping the getenv calls in a
  * cold out-of-line initializer leaves the job dispatchers with one cached load. */
 enum {
@@ -77,26 +110,29 @@ static inline void spu_job_context_init_ls(spu_context* ctx,
                                            const uint8_t* local_store,
                                            uint32_t spu_id)
 {
-    const size_t ls_off = offsetof(spu_context, ls_store);
-    memset(ctx, 0, ls_off);
-    memset((uint8_t*)ctx + ls_off + SPU_LS_SIZE, 0,
-           sizeof(*ctx) - ls_off - SPU_LS_SIZE);
+    if (local_store) {
+        const size_t ls_off = offsetof(spu_context, ls_store);
+        memset(ctx, 0, ls_off);
+        memset((uint8_t*)ctx + ls_off + SPU_LS_SIZE, 0,
+               sizeof(*ctx) - ls_off - SPU_LS_SIZE);
+        memcpy(ctx->ls_store, local_store, SPU_LS_SIZE);
+    } else {
+        memset(ctx, 0, sizeof(*ctx));
+    }
     ctx->ls     = ctx->ls_store;
     ctx->spu_id = spu_id;
     ctx->status = SPU_STATUS_STOPPED;
-    if (local_store) memcpy(ctx->ls_store, local_store, SPU_LS_SIZE);
-    else             memset(ctx->ls_store, 0, SPU_LS_SIZE);
 }
 
-/* A fresh context's channel is private until publish, so its first mailbox value
- * can be installed without the producer/consumer spinlock spu_channel_write
- * takes (state is identical to the empty-channel push). */
+/* A fresh context's channel is private until publish, and spu_job_context_init_ls
+ * already zeroed head/lock, so its first mailbox value can be installed without
+ * the producer/consumer spinlock spu_channel_write takes. The adjacent
+ * value/count pair is written together. */
 static inline void spu_job_channel_seed(spu_channel* ch, uint32_t val)
 {
-    ch->q[0]  = val;
     ch->value = val;
-    ch->head  = 0;
     ch->count = 1;
+    ch->q[0]  = val;
 }
 
 static __attribute__((noinline, cold, unused)) void spu_job_log_interp_ctx(
@@ -179,14 +215,9 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
      * word1 -- NOT the plain big-endian doubleword order (which would put the EA
      * in word1 and trip the assert on any real pointer arg). */
     if (args_ea && vm_base) {
-        const uint8_t* const vm = vm_base;
-        const uint8_t* p = vm + args_ea;
-        for (int i = 0; i < 4; i++, p += 8) {
-            uint32_t hi = spu_job_be32(p);
-            uint32_t lo = spu_job_be32(p + 4);
-            ctx.gpr[3 + i]._u32[0] = lo;
-            ctx.gpr[3 + i]._u32[1] = hi;
-        }
+        const uint8_t* p = vm_base + args_ea;
+        for (int i = 0; i < 4; i++, p += 8)
+            ctx.gpr[3 + i] = spu_job_ld_arg(p);
     } else {
         ctx.gpr[3]._u32[0] = args_ea;
     }
@@ -274,13 +305,13 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
 {
     if (!entry) return -1;
     const unsigned jcfg = spu_job_cfg();
+    const uint32_t spu_id = opts ? opts->spu_id : 0;
     spu_context ctx;
-    spu_job_context_init_ls(&ctx, local_store, 0);
+    spu_job_context_init_ls(&ctx, local_store, spu_id);
     if (__builtin_expect((jcfg & SPU_JOB_CFG_CTX_LOG) != 0, 0))
         spu_job_log_lifted_ctx((const void*)&ctx, image_id);
     ctx.image_id = image_id;     /* select this image's indirect-branch table */
     if (opts) {
-        ctx.spu_id              = opts->spu_id;
         ctx.spu_group_id        = opts->group_id;
         ctx.park_on_empty_inmbox = opts->park_on_empty;
         if (opts->inmbox_val) spu_job_channel_seed(&ctx.ch_in_mbox, opts->inmbox_val);
@@ -295,7 +326,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
          * init and consumes the next command as though it were a startup
          * parameter. */
         extern void spu_thread_publish_ctx(uint32_t tid, void* c);
-        if (opts->spu_id) spu_thread_publish_ctx(opts->spu_id, &ctx);
+        if (spu_id) spu_thread_publish_ctx(spu_id, &ctx);
     }
     /* Initialize the SPU stack pointer to the top of local store (the SPU ABI
      * expects r1 = top-16, 16-byte aligned, with a NULL back-chain). Without
@@ -371,14 +402,9 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
          * mixer ran ~12 hops of CRT, touched no channels at all, and returned
          * (branch to LS 0) without ever reaching its service loop. */
         if (opts && args_ea && vm_base) {
-            const uint8_t* const vm = vm_base;
-            const uint8_t* p_ = vm + args_ea;
-            for (int i = 0; i < 4; i++, p_ += 8) {
-                uint32_t hi = spu_job_be32(p_);
-                uint32_t lo = spu_job_be32(p_ + 4);
-                ctx.gpr[3 + i]._u32[0] = lo;
-                ctx.gpr[3 + i]._u32[1] = hi;
-            }
+            const uint8_t* p_ = vm_base + args_ea;
+            for (int i = 0; i < 4; i++, p_ += 8)
+                ctx.gpr[3 + i] = spu_job_ld_arg(p_);
         } else {
             ctx.gpr[3]._u32[0] = args_ea;                       /* simple-job arg -> r3 */
         }
@@ -428,9 +454,9 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
         if (g_spu_out_mbox_hook)
             g_spu_out_mbox_hook(ctx.spu_group_id, ctx.spu_id, 1, ctx.ch_out_mbox.value);
     }
-    if (opts && opts->spu_id) {
+    if (opts && spu_id) {
         extern void spu_thread_publish_ctx(uint32_t tid, void* c);
-        spu_thread_publish_ctx(opts->spu_id, 0);   /* run over: ctx is a stack local */
+        spu_thread_publish_ctx(spu_id, 0);   /* run over: ctx is a stack local */
     }
     /* ctx is a stack local that may have taken a lock-line reservation; left
      * in the reserver set it is walked by the next PPU store to that line.

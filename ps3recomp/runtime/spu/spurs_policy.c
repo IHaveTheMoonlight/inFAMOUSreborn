@@ -72,6 +72,24 @@ static inline unsigned sp_ctz32(uint32_t x)
     return n;
 #endif
 }
+/* Big-endian 64-bit local-store store: folds a paired kernel-context field
+ * write into one host word store (and one byte swap). */
+static inline __attribute__((always_inline)) void ls_wr_be64(uint8_t* p, uint64_t v)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    memcpy(p, &v, 8);
+#elif defined(__GNUC__) || defined(__clang__)
+    v = __builtin_bswap64(v);
+    memcpy(p, &v, 8);
+#elif defined(_MSC_VER)
+    v = _byteswap_uint64(v);
+    memcpy(p, &v, 8);
+#else
+    spu__ls_wr32(p,     (uint32_t)(v >> 32));
+    spu__ls_wr32(p + 4, (uint32_t)v);
+#endif
+}
 /* Environment / diagnostic switches for the policy-module dispatcher, resolved
  * once into a single bitmask. The hot dispatch reads one cached word instead of
  * retesting separate statics (and the env cache) per run; the parser and every
@@ -336,6 +354,12 @@ typedef struct {
     volatile unsigned char lc_active;   /* LANECONC per-lane flag (plain byte store, zero LOCK XADD) */
     uint32_t stack_slot;      /* cached lqa $1,<slot> from PM prologue (0xFFFFFFFF = none) */
     uint32_t stack_prologue;
+    /* Register-cached twin of the PM entry, keyed by source fn and the rc A/B
+     * bit (g_ab_mask & 1). The PM entry is fixed for a lane, so this avoids a
+     * spu_rc_select call + hash probe on every dispatch. */
+    spu_lifted_entry_fn rc_entry_src;
+    spu_lifted_entry_fn rc_entry_sel;
+    int rc_entry_bit;
 } SpursPmLaneSlot;
 static SpursPmLaneSlot s_pm_lanes[16][6];
 
@@ -737,7 +761,6 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* SpursKernelContext at LS 0x100 (fields big-endian, like all guest data). */
-#define KBE32(off, v) spu__ls_wr32(ls + (off), (uint32_t)(v))
     /* wklCurrentAddr is a 64-BIT pointer (vm::bcptr<void,u64>), so it occupies
      * 0x1D0..0x1D7 and everything after it sits 4 bytes higher than a u32 would
      * put it. Writing it as a u32 shifted the whole tail of the struct:
@@ -749,18 +772,20 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * branched to 0 for every select. It also tests wklCurrentId (0x1DC) against
      * 1, which only reads sensibly at the correct offset. */
     /* The ten fields are contiguous (0x1C0..0x1E7): write them straight to
-     * LS as big-endian words (constants fold, no stack staging block). */
-    KBE32(0x1C0, 0);                     /* spurs EA hi32 (u64 ptr)  */
-    KBE32(0x1C4, spurs_ea);              /* spurs EA lo32            */
-    KBE32(0x1C8, spu_num);               /* spuNum (virtual SPU / lane row) */
-    KBE32(0x1CC, 8);                     /* dmaTagId (kernel's tag)  */
-    KBE32(0x1D0, 0);                     /* wklCurrentAddr hi32 (u64 ptr) */
-    KBE32(0x1D4, 0xA00);                 /* wklCurrentAddr lo32 = PM load base */
-    KBE32(0x1D8, wid);                   /* wklCurrentUniqueId       */
-    KBE32(0x1DC, wid);                   /* wklCurrentId             */
-    KBE32(0x1E0, SPURS_PM_EXIT_TO_KERNEL_LS);
-    KBE32(0x1E4, SPURS_PM_SELECT_WORKLOAD_LS);
-#undef KBE32
+     * LS. The spurs EA pointer and the trailing constant pair go out as one
+     * big-endian 64-bit store each; the word fields keep their cheapest forms
+     * (the compiler folds adjacent constants). */
+    { uint8_t* const kc = ls + 0x1C0;
+      ls_wr_be64(kc + 0x00, spurs_ea);          /* spurs EA u64 ptr        */
+      spu__ls_wr32(kc + 0x08, spu_num);         /* spuNum (virtual SPU)    */
+      spu__ls_wr32(kc + 0x0C, 8u);              /* dmaTagId (kernel tag)   */
+      spu__ls_wr32(kc + 0x10, 0u);              /* wklCurrentAddr hi32     */
+      spu__ls_wr32(kc + 0x14, 0xA00u);          /* wklCurrentAddr lo32     */
+      spu__ls_wr32(kc + 0x18, wid);             /* wklCurrentUniqueId      */
+      spu__ls_wr32(kc + 0x1C, wid);             /* wklCurrentId            */
+      ls_wr_be64(kc + 0x20, ((uint64_t)SPURS_PM_EXIT_TO_KERNEL_LS << 32) |
+                            (uint64_t)SPURS_PM_SELECT_WORKLOAD_LS);
+    }
 
     /* Entry registers per cellSpursModuleEntry. */
     ctx->gpr[0]._u32[0] = SPURS_PM_EXIT_TO_KERNEL_LS;  /* return-to-kernel link */
@@ -903,7 +928,14 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
             runwatched = spurs_runwatch_begin(ctx, wid, spu_num);
     }
     { extern spu_lifted_entry_fn spu_rc_select(spu_lifted_entry_fn f);   /* v95: register-cached twin */
-      entry = spu_rc_select(entry); }
+      extern volatile int g_ab_mask;
+      const int rc_bit = g_ab_mask & 1;
+      if (pms->rc_entry_src != entry || pms->rc_entry_bit != rc_bit) {
+          pms->rc_entry_sel = spu_rc_select(entry);
+          pms->rc_entry_src = entry;
+          pms->rc_entry_bit = rc_bit;
+      }
+      entry = pms->rc_entry_sel; }
     /* v96a [LANEPROF]: time this run and the helpers inside it (nest-safe).
      * Only save/restore the ~432B TLS struct when nested, and only zero it on sampled runs. */
     spu_laneprof_tls lp_saved; unsigned long long lp_t0 = 0; int lp_w = 0, lp_nested = 0;

@@ -35,6 +35,21 @@ static inline uint32_t rd_be32_at(const uint8_t* p)
     return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
 #endif
 }
+static inline uint64_t rd_be64_at(const uint8_t* p)
+{
+    uint64_t v;
+    memcpy(&v, p, 8);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return v;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap64(v);
+#elif defined(_MSC_VER)
+    return _byteswap_uint64(v);
+#else
+    return ((uint64_t)rd_be32_at(p) << 32) | (uint64_t)rd_be32_at(p + 4);
+#endif
+}
 
 /* Lay a sys_spu_image's segments into a local store.
  *
@@ -60,12 +75,14 @@ static void spu_deploy_image(spu_context* ctx, uint32_t img_ea)
     uint8_t* const ls = ctx->ls;
     const uint8_t* sp = vm + segs_ea;
     for (int32_t i = 0; i < nsegs; i++, sp += 0x18u) {
-        uint32_t type = rd_be32_at(sp + 0x00);
+        const uint64_t th = rd_be64_at(sp + 0x00);   /* type | ls_start */
+        const uint32_t type = (uint32_t)(th >> 32);
         if (type != 1 && type != 2) continue;   /* INFO and unknown are metadata */
-        uint32_t ls_off = rd_be32_at(sp + 0x04) & SPU_LS_MASK;
+        uint32_t ls_off = (uint32_t)th & SPU_LS_MASK;
         uint32_t size   = rd_be32_at(sp + 0x08);
-        uint32_t src    = rd_be32_at(sp + 0x10);
-        if (!src) src = rd_be32_at(sp + 0x14);
+        const uint64_t s64 = rd_be64_at(sp + 0x10);
+        uint32_t src    = (uint32_t)(s64 >> 32);
+        if (!src) src = (uint32_t)s64;
         if (size > SPU_LS_SIZE - ls_off) size = SPU_LS_SIZE - ls_off;
         if (!size) continue;
         if (type == 1) {

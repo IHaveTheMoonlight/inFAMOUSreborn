@@ -93,6 +93,41 @@ pub fn native_nid_hash_probe_u32(
     let mask_u64 = mask.to_u64()
     let slot = ((needle * NID_FAST_HASH_MULTIPLIER) & mask).to_u64()
     let remaining = cap
+    while remaining >= 8u64 {
+        let p0 = keys[slot]
+        if p0 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if p0 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let p1 = keys[slot]
+        if p1 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if p1 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let p2 = keys[slot]
+        if p2 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if p2 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let p3 = keys[slot]
+        if p3 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if p3 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let p4 = keys[slot]
+        if p4 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if p4 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let p5 = keys[slot]
+        if p5 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if p5 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let p6 = keys[slot]
+        if p6 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if p6 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        let p7 = keys[slot]
+        if p7 == needle { out_val[0] = vals[slot]; return 1i32 }
+        if p7 == 0u32 { return 0i32 }
+        slot = (slot + 1u64) & mask_u64
+        remaining -= 8u64
+    }
     while remaining >= 4u64 {
         let k0 = keys[slot]
         if k0 == needle { out_val[0] = vals[slot]; return 1i32 }
@@ -153,6 +188,41 @@ pub fn native_nid_hash_insert_u32(
     let mask_u64 = mask.to_u64()
     let slot = ((key * NID_FAST_HASH_MULTIPLIER) & mask).to_u64()
     let remaining = cap
+    while remaining >= 8u64 {
+        let i0 = keys[slot]
+        if i0 == key { vals[slot] = val; return 1i32 }
+        if i0 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let i1 = keys[slot]
+        if i1 == key { vals[slot] = val; return 1i32 }
+        if i1 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let i2 = keys[slot]
+        if i2 == key { vals[slot] = val; return 1i32 }
+        if i2 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let i3 = keys[slot]
+        if i3 == key { vals[slot] = val; return 1i32 }
+        if i3 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let i4 = keys[slot]
+        if i4 == key { vals[slot] = val; return 1i32 }
+        if i4 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let i5 = keys[slot]
+        if i5 == key { vals[slot] = val; return 1i32 }
+        if i5 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let i6 = keys[slot]
+        if i6 == key { vals[slot] = val; return 1i32 }
+        if i6 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        let i7 = keys[slot]
+        if i7 == key { vals[slot] = val; return 1i32 }
+        if i7 == 0u32 { keys[slot] = key; vals[slot] = val; return 1i32 }
+        slot = (slot + 1u64) & mask_u64
+        remaining -= 8u64
+    }
     while remaining >= 4u64 {
         let e0 = keys[slot]
         if e0 == key { vals[slot] = val; return 1i32 }

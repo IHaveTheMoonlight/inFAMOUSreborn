@@ -40,6 +40,8 @@ pub enum TomlValue {
     Table(TomlTable)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TomlTable.new() -> TomlTable {
     TomlTable { entries: [] }
 }
@@ -71,6 +73,7 @@ pub fn TomlTable.find_index(t: TomlTable, key: str) -> Option<u64> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TomlTable.contains(t: TomlTable, key: str) -> bool {
     t.find_index(key) is .Some(_)
 }
@@ -215,6 +218,7 @@ priv fn Parser.starts_with(p: Parser, lit: str) -> bool {
     infamous_installer.util.bytes_eq(p.bytes.view_of()[p.pos..(p.pos + llen)], lraw)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn Parser.ws(mut p: Parser) {
     let src = p.bytes.view_of()
@@ -224,6 +228,22 @@ priv fn Parser.ws(mut p: Parser) {
     let cr_v = std.simd.u8x32.splat(13u8)
     let i = p.pos
     while i < n {
+        if i + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, i)
+            let v1 = std.simd.u8x32.load_slice(src, i + 32u64)
+            let ws0 = std.simd.boolx32.bitmask((v0 == space_v) | (v0 == tab_v) | (v0 == cr_v))
+            let ws1 = std.simd.boolx32.bitmask((v1 == space_v) | (v1 == tab_v) | (v1 == cr_v))
+            if (ws0 & ws1) == 0xFFFFFFFFu32 {
+                i += 64u64
+                continue
+            }
+            if ws0 != 0xFFFFFFFFu32 {
+                i += std.u32.trailing_zeros(ws0 ^ 0xFFFFFFFFu32).to_u64()
+            } else {
+                i += 32u64 + std.u32.trailing_zeros(ws1 ^ 0xFFFFFFFFu32).to_u64()
+            }
+            break
+        }
         if i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(src, i)
             let ws = (v == space_v) | (v == tab_v) | (v == cr_v)
@@ -245,12 +265,26 @@ priv fn Parser.ws(mut p: Parser) {
     p.pos = i
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn Parser.comment(mut p: Parser) {
     let src = p.bytes.view_of()
     let n = src.len()
     let nl_v = std.simd.u8x32.splat(10u8)
     let i = p.pos
+    while i + 64u64 <= n {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(src, i) == nl_v)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(src, i + 32u64) == nl_v)
+        if (m0 | m1) != 0u32 {
+            if m0 != 0u32 {
+                p.pos = i + std.u32.trailing_zeros(m0).to_u64()
+            } else {
+                p.pos = i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+            }
+            return
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(src, i) == nl_v)
         if mask != 0u32 {
@@ -279,6 +313,31 @@ priv fn Parser.ws_nl(mut p: Parser) {
             continue
         }
         let i = p.pos
+        while i + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, i)
+            let v1 = std.simd.u8x32.load_slice(src, i + 32u64)
+            let ws0 = std.simd.boolx32.bitmask((v0 == space_v) | (v0 == tab_v) | (v0 == cr_v) | (v0 == nl_v))
+            let ws1 = std.simd.boolx32.bitmask((v1 == space_v) | (v1 == tab_v) | (v1 == cr_v) | (v1 == nl_v))
+            let nl0 = std.simd.boolx32.bitmask(v0 == nl_v)
+            let nl1 = std.simd.boolx32.bitmask(v1 == nl_v)
+            if (ws0 & ws1) != 0xFFFFFFFFu32 {
+                if ws0 != 0xFFFFFFFFu32 {
+                    let stop = std.u32.trailing_zeros(ws0 ^ 0xFFFFFFFFu32)
+                    let prefix_mask = if stop == 0u32 { 0u32 } else { (1u32 << stop) - 1u32 }
+                    p.line += std.u32.popcount(nl0 & prefix_mask).to_u64()
+                    i += stop.to_u64()
+                } else {
+                    p.line += std.u32.popcount(nl0).to_u64()
+                    let stop = std.u32.trailing_zeros(ws1 ^ 0xFFFFFFFFu32)
+                    let prefix_mask = if stop == 0u32 { 0u32 } else { (1u32 << stop) - 1u32 }
+                    p.line += std.u32.popcount(nl1 & prefix_mask).to_u64()
+                    i += 32u64 + stop.to_u64()
+                }
+                break
+            }
+            p.line += std.u32.popcount(nl0).to_u64() + std.u32.popcount(nl1).to_u64()
+            i += 64u64
+        }
         while i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(src, i)
             let ws = (v == space_v) | (v == tab_v) | (v == cr_v) | (v == nl_v)
@@ -396,6 +455,22 @@ priv fn Parser.basic_string(mut p: Parser) -> str fails { TomlError } {
     }
     while i < n {
         let run_start = i
+        while i + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, i)
+            let v1 = std.simd.u8x32.load_slice(src, i + 32u64)
+            let m0 = std.simd.boolx32.bitmask((v0 == quote_v) | (v0 == slash_v) | (v0 == nl_v))
+            let m1 = std.simd.boolx32.bitmask((v1 == quote_v) | (v1 == slash_v) | (v1 == nl_v))
+            if (m0 | m1) == 0u32 {
+                i += 64u64
+                continue
+            }
+            if m0 != 0u32 {
+                i += std.u32.trailing_zeros(m0).to_u64()
+            } else {
+                i += 32u64 + std.u32.trailing_zeros(m1).to_u64()
+            }
+            break
+        }
         while i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(src, i)
             let mask = std.simd.boolx32.bitmask((v == quote_v) | (v == slash_v) | (v == nl_v))
@@ -470,6 +545,31 @@ priv fn Parser.multiline_basic_string(mut p: Parser) -> str fails { TomlError } 
     let nl_v = std.simd.u8x32.splat(10u8)
     while p.pos < n {
         let run_start = p.pos
+        while p.pos + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, p.pos)
+            let v1 = std.simd.u8x32.load_slice(src, p.pos + 32u64)
+            let sp0 = std.simd.boolx32.bitmask((v0 == quote_v) | (v0 == slash_v))
+            let sp1 = std.simd.boolx32.bitmask((v1 == quote_v) | (v1 == slash_v))
+            let nl0 = std.simd.boolx32.bitmask(v0 == nl_v)
+            let nl1 = std.simd.boolx32.bitmask(v1 == nl_v)
+            if (sp0 | sp1) != 0u32 {
+                if sp0 != 0u32 {
+                    let stop = std.u32.trailing_zeros(sp0)
+                    let prefix_mask = if stop == 0u32 { 0u32 } else { (1u32 << stop) - 1u32 }
+                    p.line += std.u32.popcount(nl0 & prefix_mask).to_u64()
+                    p.pos += stop.to_u64()
+                } else {
+                    p.line += std.u32.popcount(nl0).to_u64()
+                    let stop = std.u32.trailing_zeros(sp1)
+                    let prefix_mask = if stop == 0u32 { 0u32 } else { (1u32 << stop) - 1u32 }
+                    p.line += std.u32.popcount(nl1 & prefix_mask).to_u64()
+                    p.pos += 32u64 + stop.to_u64()
+                }
+                break
+            }
+            p.line += std.u32.popcount(nl0).to_u64() + std.u32.popcount(nl1).to_u64()
+            p.pos += 64u64
+        }
         while p.pos + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(src, p.pos)
             let special = std.simd.boolx32.bitmask((v == quote_v) | (v == slash_v))
@@ -554,6 +654,22 @@ priv fn Parser.literal_string(mut p: Parser) -> str fails { TomlError } {
     let i = p.pos
     let closed = false
     while i < n {
+        while i + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, i)
+            let v1 = std.simd.u8x32.load_slice(src, i + 32u64)
+            let m0 = std.simd.boolx32.bitmask((v0 == quote_v) | (v0 == nl_v))
+            let m1 = std.simd.boolx32.bitmask((v1 == quote_v) | (v1 == nl_v))
+            if (m0 | m1) == 0u32 {
+                i += 64u64
+                continue
+            }
+            if m0 != 0u32 {
+                i += std.u32.trailing_zeros(m0).to_u64()
+            } else {
+                i += 32u64 + std.u32.trailing_zeros(m1).to_u64()
+            }
+            break
+        }
         while i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(src, i)
             let mask = std.simd.boolx32.bitmask((v == quote_v) | (v == nl_v))
@@ -601,6 +717,31 @@ priv fn Parser.multiline_literal_string(mut p: Parser) -> str fails { TomlError 
     let quote_v = std.simd.u8x32.splat(39u8)
     let nl_v = std.simd.u8x32.splat(10u8)
     while p.pos < n {
+        while p.pos + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, p.pos)
+            let v1 = std.simd.u8x32.load_slice(src, p.pos + 32u64)
+            let q0 = std.simd.boolx32.bitmask(v0 == quote_v)
+            let q1 = std.simd.boolx32.bitmask(v1 == quote_v)
+            let nl0 = std.simd.boolx32.bitmask(v0 == nl_v)
+            let nl1 = std.simd.boolx32.bitmask(v1 == nl_v)
+            if q0 != 0u32 {
+                let stop = std.u32.trailing_zeros(q0)
+                let prefix_mask = if stop == 0u32 { 0u32 } else { (1u32 << stop) - 1u32 }
+                p.line += std.u32.popcount(nl0 & prefix_mask).to_u64()
+                p.pos += stop.to_u64()
+                break
+            }
+            if q1 != 0u32 {
+                p.line += std.u32.popcount(nl0).to_u64()
+                let stop = std.u32.trailing_zeros(q1)
+                let prefix_mask = if stop == 0u32 { 0u32 } else { (1u32 << stop) - 1u32 }
+                p.line += std.u32.popcount(nl1 & prefix_mask).to_u64()
+                p.pos += 32u64 + stop.to_u64()
+                break
+            }
+            p.line += std.u32.popcount(nl0).to_u64() + std.u32.popcount(nl1).to_u64()
+            p.pos += 64u64
+        }
         while p.pos + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(src, p.pos)
             let q_bits = std.simd.boolx32.bitmask(v == quote_v)
@@ -657,6 +798,31 @@ priv fn Parser.single_key(mut p: Parser) -> str fails { TomlError } {
             let lower_a = std.simd.u8x32.splat(97u8)
             let lower_z = std.simd.u8x32.splat(122u8)
             let i = p.pos
+            while i + 64u64 <= n {
+                let v0 = std.simd.u8x32.load_slice(src, i)
+                let v1 = std.simd.u8x32.load_slice(src, i + 32u64)
+                let ok0 = std.simd.boolx32.bitmask(
+                    ((v0 >= upper_a) & (v0 <= upper_z))
+                        | ((v0 >= lower_a) & (v0 <= lower_z))
+                        | ((v0 >= zero_v) & (v0 <= nine_v))
+                        | (v0 == underscore_v) | (v0 == dash_v)
+                )
+                if ok0 != 0xFFFFFFFFu32 {
+                    i += std.u32.trailing_zeros(ok0 ^ 0xFFFFFFFFu32).to_u64()
+                    break
+                }
+                let ok1 = std.simd.boolx32.bitmask(
+                    ((v1 >= upper_a) & (v1 <= upper_z))
+                        | ((v1 >= lower_a) & (v1 <= lower_z))
+                        | ((v1 >= zero_v) & (v1 <= nine_v))
+                        | (v1 == underscore_v) | (v1 == dash_v)
+                )
+                if ok1 != 0xFFFFFFFFu32 {
+                    i += 32u64 + std.u32.trailing_zeros(ok1 ^ 0xFFFFFFFFu32).to_u64()
+                    break
+                }
+                i += 64u64
+            }
             while i + 32u64 <= n {
                 let v = std.simd.u8x32.load_slice(src, i)
                 let ok = ((v >= upper_a) & (v <= upper_z))
@@ -709,6 +875,31 @@ priv fn Parser.parse_int(mut p: Parser) -> i64 fails { TomlError } {
     let upper_z = std.simd.u8x32.splat(90u8)
     let lower_a = std.simd.u8x32.splat(97u8)
     let lower_z = std.simd.u8x32.splat(122u8)
+    while p.pos + 64u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(src, p.pos)
+        let ok0 = std.simd.boolx32.bitmask(
+            ((v0 >= upper_a) & (v0 <= upper_z))
+                | ((v0 >= lower_a) & (v0 <= lower_z))
+                | ((v0 >= zero_v) & (v0 <= nine_v))
+                | (v0 == underscore_v)
+        )
+        if ok0 != 0xFFFFFFFFu32 {
+            p.pos += std.u32.trailing_zeros(ok0 ^ 0xFFFFFFFFu32).to_u64()
+            break
+        }
+        let v1 = std.simd.u8x32.load_slice(src, p.pos + 32u64)
+        let ok1 = std.simd.boolx32.bitmask(
+            ((v1 >= upper_a) & (v1 <= upper_z))
+                | ((v1 >= lower_a) & (v1 <= lower_z))
+                | ((v1 >= zero_v) & (v1 <= nine_v))
+                | (v1 == underscore_v)
+        )
+        if ok1 != 0xFFFFFFFFu32 {
+            p.pos += 32u64 + std.u32.trailing_zeros(ok1 ^ 0xFFFFFFFFu32).to_u64()
+            break
+        }
+        p.pos += 64u64
+    }
     while p.pos + 32u64 <= n {
         let v = std.simd.u8x32.load_slice(src, p.pos)
         let ok = ((v >= upper_a) & (v <= upper_z))
@@ -1053,6 +1244,22 @@ priv fn is_plain_key(k: str) -> bool {
     let lower_a = std.simd.u8x32.splat(97u8)
     let lower_z = std.simd.u8x32.splat(122u8)
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(raw, i)
+        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+        let ok0 = ((v0 >= upper_a) & (v0 <= upper_z))
+            | ((v0 >= lower_a) & (v0 <= lower_z))
+            | ((v0 >= zero_v) & (v0 <= nine_v))
+            | (v0 == underscore_v) | (v0 == dash_v)
+        let ok1 = ((v1 >= upper_a) & (v1 <= upper_z))
+            | ((v1 >= lower_a) & (v1 <= lower_z))
+            | ((v1 >= zero_v) & (v1 <= nine_v))
+            | (v1 == underscore_v) | (v1 == dash_v)
+        if (std.simd.boolx32.bitmask(ok0) & std.simd.boolx32.bitmask(ok1)) != 0xFFFFFFFFu32 {
+            return false
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load_slice(raw, i)
         let ok = ((v >= upper_a) & (v <= upper_z))
@@ -1087,6 +1294,35 @@ pub fn escape_basic_string(s: str) -> str {
     let ff_v = std.simd.u8x32.splat(12u8)
     let i: u64 = 0u64
     while i < n {
+        if i + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(raw, i)
+            let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+            let m0 = std.simd.boolx32.bitmask(
+                (v0 == q_v) | (v0 == bs_v) | (v0 == nl_v) | (v0 == cr_v)
+                    | (v0 == tab_v) | (v0 == bs_ch) | (v0 == ff_v)
+            )
+            let m1 = std.simd.boolx32.bitmask(
+                (v1 == q_v) | (v1 == bs_v) | (v1 == nl_v) | (v1 == cr_v)
+                    | (v1 == tab_v) | (v1 == bs_ch) | (v1 == ff_v)
+            )
+            if (m0 | m1) == 0u32 {
+                b.push_bytes(raw[i..(i + 64u64)])
+                i += 64u64
+                continue
+            }
+            if m0 == 0u32 {
+                let stop = i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+                b.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+            let stop0 = i + std.u32.trailing_zeros(m0).to_u64()
+            if stop0 > i {
+                b.push_bytes(raw[i..stop0])
+                i = stop0
+                continue
+            }
+        }
         if i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(raw, i)
             let mask = std.simd.boolx32.bitmask(

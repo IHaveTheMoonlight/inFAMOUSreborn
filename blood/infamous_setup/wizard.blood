@@ -442,6 +442,19 @@ priv fn wz_last_newline_end(text: str) -> u64 {
     let n = raw.len()
     let nl_v = std.simd.u8x32.splat(10u8)
     let i = n
+    while i >= 64u64 {
+        let lo = i - 64u64
+        let hi = i - 32u64
+        let mh = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, hi) == nl_v)
+        if mh != 0u32 {
+            return hi + (31u32 - std.u32.leading_zeros(mh)).to_u64() + 1u64
+        }
+        let ml = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, lo) == nl_v)
+        if ml != 0u32 {
+            return lo + (31u32 - std.u32.leading_zeros(ml)).to_u64() + 1u64
+        }
+        i = lo
+    }
     while i >= 32u64 {
         let start = i - 32u64
         let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, start) == nl_v)

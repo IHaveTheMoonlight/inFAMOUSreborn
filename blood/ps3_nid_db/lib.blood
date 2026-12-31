@@ -55,6 +55,7 @@ pub fn ModuleCategory.name(cat: ModuleCategory) -> str {
 }
 
 /// Classify a PS3 PRX module name into its subsystem category.
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn classify_module(module: str) -> ModuleCategory {
     match module {

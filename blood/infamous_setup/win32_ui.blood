@@ -179,6 +179,27 @@ pub fn read_cstr_from_buf(buf: [u8]) -> str {
     let limit = buf.len()
     let zero32 = std.simd.u8x32.splat(0u8)
     let i: u64 = 0u64
+    while i + 128u64 <= limit {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(buf, i) == zero32)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(buf, i + 32u64) == zero32)
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(buf, i + 64u64) == zero32)
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(buf, i + 96u64) == zero32)
+        if (m0 | m1 | m2 | m3) != 0u32 {
+            let n = if m0 != 0u32 {
+                i + std.u32.trailing_zeros(m0).to_u64()
+            } else if m1 != 0u32 {
+                i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+            } else if m2 != 0u32 {
+                i + 64u64 + std.u32.trailing_zeros(m2).to_u64()
+            } else {
+                i + 96u64 + std.u32.trailing_zeros(m3).to_u64()
+            }
+            let b = std.bytes.Bytes.with_capacity(n)
+            b.push_bytes(buf[0u64..n])
+            return b.into_str_lossy()
+        }
+        i += 128u64
+    }
     while i + 64u64 <= limit {
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(buf, i) == zero32)
         if m0 != 0u32 {
@@ -226,6 +247,8 @@ pub fn read_cstr_from_buf(buf: [u8]) -> str {
     b.into_str_lossy()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn heap_write_bytes(addr: u64, data: [u8]) needs { std.Unsafe } {
     let p = std.ffi.MutPtr.from_raw<u8>(addr)
     let n = data.len()
@@ -265,6 +288,7 @@ priv fn heap_read_cstr(addr: u64, max_len: u64) -> str needs { std.Unsafe } {
     out.into_str_lossy()
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn make_bmi_topdown(w: i32, h: i32) -> [u8; 40] {
     let bmi: [u8; 40] = [0u8; 40]
@@ -294,6 +318,25 @@ pub fn rgba_to_bgra(src: [u8], mut dst: Vec<u8>) {
     ])
     let d = dst.items.slice_mut(0u64, n)
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let w0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i), sw) | alpha_mask
+        std.simd.u8x32.store(w0, mut d, i)
+        let w1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i + 32u64), sw) | alpha_mask
+        std.simd.u8x32.store(w1, mut d, i + 32u64)
+        let w2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i + 64u64), sw) | alpha_mask
+        std.simd.u8x32.store(w2, mut d, i + 64u64)
+        let w3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i + 96u64), sw) | alpha_mask
+        std.simd.u8x32.store(w3, mut d, i + 96u64)
+        let w4 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i + 128u64), sw) | alpha_mask
+        std.simd.u8x32.store(w4, mut d, i + 128u64)
+        let w5 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i + 160u64), sw) | alpha_mask
+        std.simd.u8x32.store(w5, mut d, i + 160u64)
+        let w6 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i + 192u64), sw) | alpha_mask
+        std.simd.u8x32.store(w6, mut d, i + 192u64)
+        let w7 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i + 224u64), sw) | alpha_mask
+        std.simd.u8x32.store(w7, mut d, i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
         let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i), sw) | alpha_mask
         std.simd.u8x32.store(v0, mut d, i)
@@ -309,6 +352,12 @@ pub fn rgba_to_bgra(src: [u8], mut dst: Vec<u8>) {
         let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i), sw) | alpha_mask
         std.simd.u8x32.store(v, mut d, i)
         i += 32u64
+    }
+    if i < n && n >= 32u64 && (n & 3u64) == 0u64 {
+        let tail = n - 32u64
+        let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, tail), sw) | alpha_mask
+        std.simd.u8x32.store(v, mut d, tail)
+        return
     }
     while i + 3u64 < n {
         d[i] = src[i + 2u64]

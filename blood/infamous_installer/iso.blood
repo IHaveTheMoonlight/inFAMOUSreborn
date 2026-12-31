@@ -543,7 +543,24 @@ priv fn decode_utf16_be(raw: [u8]) -> str {
     let n = raw.len()
     let sw = std.simd.u8x32.from_array(UTF16BE_ASCII_LO)
     let zero_v = std.simd.u8x32.splat(0u8)
+    let tmp: [u8; 32] = [0u8; 32]
     let i: u64 = 0
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(raw, i)
+        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+        let z0 = std.simd.boolx32.bitmask(v0 == zero_v)
+        let z1 = std.simd.boolx32.bitmask(v1 == zero_v)
+        if (z0 & 0x55555555u32) != 0x55555555u32 || (z1 & 0x55555555u32) != 0x55555555u32 {
+            break
+        }
+        let lows0 = std.simd.u8x32.swizzle(v0, sw)
+        std.simd.u8x32.store(lows0, mut tmp, 0u64)
+        out.push_bytes(tmp[0u64..16u64])
+        let lows1 = std.simd.u8x32.swizzle(v1, sw)
+        std.simd.u8x32.store(lows1, mut tmp, 0u64)
+        out.push_bytes(tmp[0u64..16u64])
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load_slice(raw, i)
         let z = std.simd.boolx32.bitmask(v == zero_v)
@@ -551,7 +568,6 @@ priv fn decode_utf16_be(raw: [u8]) -> str {
             break
         }
         let lows = std.simd.u8x32.swizzle(v, sw)
-        let tmp: [u8; 32] = [0u8; 32]
         std.simd.u8x32.store(lows, mut tmp, 0u64)
         out.push_bytes(tmp[0u64..16u64])
         i += 32u64

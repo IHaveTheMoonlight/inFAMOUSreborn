@@ -191,6 +191,7 @@ priv fn lfont_adv_byte(style: u32, ch: u8) -> i32 {
     ((m >> 24u32) & 63u32).to_i32()
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
     let raw: [u8] = text
@@ -231,6 +232,7 @@ pub fn lfont_measure(style: u32, text: str, tracking: i32) -> i32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn lfont_div255_round(x: u32) -> u32 {
     (x + 1u32 + (x >> 8u32)) >> 8u32
@@ -259,6 +261,7 @@ fn lfont_blend_px(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, r
     fb.color[idx + 3u64] = 255u8
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 fn lfont_draw_pass(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
@@ -277,6 +280,9 @@ fn lfont_draw_pass(
     let pix = lfont_pix_str(style)
     let pix_raw: [u8] = pix
     let text_raw: [u8] = text
+    let fw = fb.width.to_i32()
+    let fh = fb.height.to_i32()
+    let fw_u = fw.to_u64()
     let cx = x
     let n = text_raw.len()
     let i: u64 = 0u64
@@ -290,19 +296,42 @@ fn lfont_draw_pass(
         let yoff = ((m >> 18u32) & 63u32).to_i32() - 32i32
         let adv = ((m >> 24u32) & 63u32).to_i32()
         let p = off.to_u64()
+        let row_x = cx + xoff
+        let gx_lo = if row_x < 0i32 { 0i32 - row_x } else { 0i32 }
+        let gx_hi = if row_x + gw > fw { fw - row_x } else { gw }
         let gy = 0i32
         while gy < gh {
             let dy = y + yoff + gy
-            let gx = 0i32
-            while gx < gw {
-                let bch = pix_raw[p]
-                p = p + 1u64
-                if bch != 48u8 {
-                    let q: u32 = if bch <= 57u8 { (bch - 48u8).to_u32() } else { (bch - 87u8).to_u32() }
-                    let a = lfont_div255_round(q * 17u32 * base_a + 127u32)
-                    lfont_blend_px(mut fb, cx + xoff + gx, dy, cr, cg, cb, a)
+            let row_p = p
+            p = p + gw.to_u64()
+            if dy >= 0i32 && dy < fh && gx_lo < gx_hi {
+                let di0 = (dy.to_u64() * fw_u + (row_x + gx_lo).to_u64()) * 4u64
+                let gx = gx_lo
+                let di = di0
+                while gx < gx_hi {
+                    let bch = pix_raw[row_p + gx.to_u64()]
+                    if bch != 48u8 {
+                        let q: u32 = if bch <= 57u8 { (bch - 48u8).to_u32() } else { (bch - 87u8).to_u32() }
+                        let a = lfont_div255_round(q * 17u32 * base_a + 127u32)
+                        if a >= 255u32 {
+                            fb.color[di] = cr.to_u8()
+                            fb.color[di + 1u64] = cg.to_u8()
+                            fb.color[di + 2u64] = cb.to_u8()
+                            fb.color[di + 3u64] = 255u8
+                        } else if a != 0u32 {
+                            let inv = 255u32 - a
+                            let dr = fb.color[di].to_u32()
+                            let dg = fb.color[di + 1u64].to_u32()
+                            let db = fb.color[di + 2u64].to_u32()
+                            fb.color[di] = lfont_div255_round(cr * a + dr * inv + 127u32).to_u8()
+                            fb.color[di + 1u64] = lfont_div255_round(cg * a + dg * inv + 127u32).to_u8()
+                            fb.color[di + 2u64] = lfont_div255_round(cb * a + db * inv + 127u32).to_u8()
+                            fb.color[di + 3u64] = 255u8
+                        }
+                    }
+                    gx += 1i32
+                    di += 4u64
                 }
-                gx += 1i32
             }
             gy += 1i32
         }

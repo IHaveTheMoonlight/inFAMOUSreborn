@@ -349,6 +349,22 @@ priv fn JsonParser.ws(mut p: JsonParser) {
     let cr_v = std.simd.u8x32.splat(13u8)
     let i = p.i
     while i < n {
+        if i + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, i)
+            let v1 = std.simd.u8x32.load_slice(src, i + 32u64)
+            let ws0 = std.simd.boolx32.bitmask((v0 == space_v) | (v0 == tab_v) | (v0 == nl_v) | (v0 == cr_v))
+            let ws1 = std.simd.boolx32.bitmask((v1 == space_v) | (v1 == tab_v) | (v1 == nl_v) | (v1 == cr_v))
+            if (ws0 & ws1) == 0xFFFFFFFFu32 {
+                i += 64u64
+                continue
+            }
+            if ws0 != 0xFFFFFFFFu32 {
+                i += std.u32.trailing_zeros(ws0 ^ 0xFFFFFFFFu32).to_u64()
+            } else {
+                i += 32u64 + std.u32.trailing_zeros(ws1 ^ 0xFFFFFFFFu32).to_u64()
+            }
+            break
+        }
         if i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(src, i)
             let ws = (v == space_v) | (v == tab_v) | (v == nl_v) | (v == cr_v)
@@ -404,6 +420,30 @@ priv fn JsonParser.parse_str(mut p: JsonParser) -> str fails { infamous_installe
             fail p.fail_at("unterminated string")
         }
         let run_start = p.i
+        while p.i + 128u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, p.i)
+            let v1 = std.simd.u8x32.load_slice(src, p.i + 32u64)
+            let v2 = std.simd.u8x32.load_slice(src, p.i + 64u64)
+            let v3 = std.simd.u8x32.load_slice(src, p.i + 96u64)
+            let m0 = std.simd.boolx32.bitmask((v0 == quote_v) | (v0 == slash_v))
+            let m1 = std.simd.boolx32.bitmask((v1 == quote_v) | (v1 == slash_v))
+            let m2 = std.simd.boolx32.bitmask((v2 == quote_v) | (v2 == slash_v))
+            let m3 = std.simd.boolx32.bitmask((v3 == quote_v) | (v3 == slash_v))
+            if (m0 | m1 | m2 | m3) == 0u32 {
+                p.i += 128u64
+                continue
+            }
+            if m0 != 0u32 {
+                p.i += std.u32.trailing_zeros(m0).to_u64()
+            } else if m1 != 0u32 {
+                p.i += 32u64 + std.u32.trailing_zeros(m1).to_u64()
+            } else if m2 != 0u32 {
+                p.i += 64u64 + std.u32.trailing_zeros(m2).to_u64()
+            } else {
+                p.i += 96u64 + std.u32.trailing_zeros(m3).to_u64()
+            }
+            break
+        }
         while p.i + 64u64 <= n {
             let v0 = std.simd.u8x32.load_slice(src, p.i)
             let m0 = std.simd.boolx32.bitmask((v0 == quote_v) | (v0 == slash_v))
@@ -579,6 +619,27 @@ priv fn JsonParser.parse_val(mut p: JsonParser) -> JsonVal fails { infamous_inst
         let e_hi_v = std.simd.u8x32.splat(69u8)
         let zero_v = std.simd.u8x32.splat(48u8)
         let nine_v = std.simd.u8x32.splat(57u8)
+        while p.i + 64u64 <= n {
+            let v0 = std.simd.u8x32.load_slice(src, p.i)
+            let ok0 = (v0 == minus_v) | (v0 == plus_v) | (v0 == dot_v)
+                | (v0 == e_lo_v) | (v0 == e_hi_v)
+                | ((v0 >= zero_v) & (v0 <= nine_v))
+            let ok0m = std.simd.boolx32.bitmask(ok0)
+            if ok0m != 0xFFFFFFFFu32 {
+                p.i += std.u32.trailing_zeros(ok0m ^ 0xFFFFFFFFu32).to_u64()
+                break
+            }
+            let v1 = std.simd.u8x32.load_slice(src, p.i + 32u64)
+            let ok1 = (v1 == minus_v) | (v1 == plus_v) | (v1 == dot_v)
+                | (v1 == e_lo_v) | (v1 == e_hi_v)
+                | ((v1 >= zero_v) & (v1 <= nine_v))
+            let ok1m = std.simd.boolx32.bitmask(ok1)
+            if ok1m != 0xFFFFFFFFu32 {
+                p.i += 32u64 + std.u32.trailing_zeros(ok1m ^ 0xFFFFFFFFu32).to_u64()
+                break
+            }
+            p.i += 64u64
+        }
         while p.i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(src, p.i)
             let ok = (v == minus_v) | (v == plus_v) | (v == dot_v)
@@ -792,6 +853,34 @@ priv fn has_crlf_bytes(d: [u8]) -> bool {
     let n = d.len()
     let cr_v = std.simd.u8x32.splat(13u8)
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let bits0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, i) == cr_v)
+        let bits1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, i + 32u64) == cr_v)
+        if (bits0 | bits1) != 0u32 {
+            if bits0 != 0u32 {
+                let b0 = bits0
+                while b0 != 0u32 {
+                    let pos0 = i + std.u32.trailing_zeros(b0).to_u64()
+                    if pos0 + 1u64 < n && d[pos0 + 1u64] == 10u8 {
+                        return true
+                    }
+                    b0 = b0 & (b0 - 1u32)
+                }
+            }
+            if bits1 != 0u32 {
+                let base1 = i + 32u64
+                let b1 = bits1
+                while b1 != 0u32 {
+                    let pos1 = base1 + std.u32.trailing_zeros(b1).to_u64()
+                    if pos1 + 1u64 < n && d[pos1 + 1u64] == 10u8 {
+                        return true
+                    }
+                    b1 = b1 & (b1 - 1u32)
+                }
+            }
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load_slice(d, i)
         let cr_bits = std.simd.boolx32.bitmask(v == cr_v)

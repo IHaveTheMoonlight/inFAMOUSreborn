@@ -86,7 +86,31 @@ priv fn compress_block(mut h: [u32; 8], b: [u8], at: u64) {
         let s1_3 = std.u32.rotate_right(x2_3, 17u32) ^ std.u32.rotate_right(x2_3, 19u32) ^ (x2_3 >> 10u32)
         w[wi + 3u64] = w[wi - 13u64] + s0_3 + w[wi - 4u64] + s1_3
 
-        wi += 4u64
+        let x15_4 = w[wi - 11u64]
+        let s0_4 = std.u32.rotate_right(x15_4, 7u32) ^ std.u32.rotate_right(x15_4, 18u32) ^ (x15_4 >> 3u32)
+        let x2_4 = w[wi + 2u64]
+        let s1_4 = std.u32.rotate_right(x2_4, 17u32) ^ std.u32.rotate_right(x2_4, 19u32) ^ (x2_4 >> 10u32)
+        w[wi + 4u64] = w[wi - 12u64] + s0_4 + w[wi - 3u64] + s1_4
+
+        let x15_5 = w[wi - 10u64]
+        let s0_5 = std.u32.rotate_right(x15_5, 7u32) ^ std.u32.rotate_right(x15_5, 18u32) ^ (x15_5 >> 3u32)
+        let x2_5 = w[wi + 3u64]
+        let s1_5 = std.u32.rotate_right(x2_5, 17u32) ^ std.u32.rotate_right(x2_5, 19u32) ^ (x2_5 >> 10u32)
+        w[wi + 5u64] = w[wi - 11u64] + s0_5 + w[wi - 2u64] + s1_5
+
+        let x15_6 = w[wi - 9u64]
+        let s0_6 = std.u32.rotate_right(x15_6, 7u32) ^ std.u32.rotate_right(x15_6, 18u32) ^ (x15_6 >> 3u32)
+        let x2_6 = w[wi + 4u64]
+        let s1_6 = std.u32.rotate_right(x2_6, 17u32) ^ std.u32.rotate_right(x2_6, 19u32) ^ (x2_6 >> 10u32)
+        w[wi + 6u64] = w[wi - 10u64] + s0_6 + w[wi - 1u64] + s1_6
+
+        let x15_7 = w[wi - 8u64]
+        let s0_7 = std.u32.rotate_right(x15_7, 7u32) ^ std.u32.rotate_right(x15_7, 18u32) ^ (x15_7 >> 3u32)
+        let x2_7 = w[wi + 5u64]
+        let s1_7 = std.u32.rotate_right(x2_7, 17u32) ^ std.u32.rotate_right(x2_7, 19u32) ^ (x2_7 >> 10u32)
+        w[wi + 7u64] = w[wi - 9u64] + s0_7 + w[wi] + s1_7
+
+        wi += 8u64
     }
     let a = h[0]
     let bv = h[1]
@@ -223,7 +247,12 @@ pub fn Sha256.finish(mut st: Sha256) -> [u8; 32] {
         std.simd.u8x32.store(z32, mut st.buf, 0u64)
         std.simd.u8x32.store(z32, mut st.buf, 32u64)
     } else {
+        let z16 = std.simd.u8x16.splat(0u8)
         let zi = next
+        while zi + 16u64 <= 56u64 {
+            std.simd.u8x16.store(z16, mut st.buf, zi)
+            zi += 16u64
+        }
         while zi < 56u64 {
             st.buf[zi] = 0u8
             zi += 1u64
@@ -276,6 +305,8 @@ pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { infamous_insta
     std.enc.hex_32(st.finish())
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn sha1_bytes(data: [u8]) -> [u8; 20] {
     ps3_core.sha1_digest(data)
 }

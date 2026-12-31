@@ -522,6 +522,7 @@ priv struct GenItem {
     pub ctx_aware: bool
 }
 
+@budget(max_heap_allocs: 0)
 priv fn sort_gen_items(mut items: Vec<GenItem>) {
     let n = items.len()
     let gap = n >> 1u64

@@ -89,6 +89,19 @@ priv fn ci_bytes_eq(a: [u8], b: [u8]) -> bool {
         return false
     }
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let a0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, i))
+        let b0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, i))
+        if std.simd.boolx32.bitmask(a0 != b0) != 0u32 {
+            return false
+        }
+        let a1 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, i + 32u64))
+        let b1 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, i + 32u64))
+        if std.simd.boolx32.bitmask(a1 != b1) != 0u32 {
+            return false
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let av = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(a, i))
         let bv = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(b, i))
@@ -137,6 +150,38 @@ pub fn contains_ci(hay: str, needle: str) -> bool {
     let limit = hlen - nlen + 1u64
     let i: u64 = 0u64
     while i < limit {
+        if i + 64u64 <= limit {
+            let v0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(hb, i))
+            let v1 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(hb, i + 32u64))
+            let bits0 = std.simd.boolx32.bitmask(v0 == first)
+            let bits1 = std.simd.boolx32.bitmask(v1 == first)
+            if (bits0 | bits1) == 0u32 {
+                i += 64u64
+                continue
+            }
+            if bits0 != 0u32 {
+                let base0 = i
+                let m0 = bits0
+                while m0 != 0u32 {
+                    let pos0 = base0 + std.u32.trailing_zeros(m0).to_u64()
+                    if nlen == 1u64 || ci_bytes_eq(hb[pos0..(pos0 + nlen)], nb) {
+                        return true
+                    }
+                    m0 = m0 & (m0 - 1u32)
+                }
+            }
+            let base1 = i + 32u64
+            let m1 = bits1
+            while m1 != 0u32 {
+                let pos1 = base1 + std.u32.trailing_zeros(m1).to_u64()
+                if nlen == 1u64 || ci_bytes_eq(hb[pos1..(pos1 + nlen)], nb) {
+                    return true
+                }
+                m1 = m1 & (m1 - 1u32)
+            }
+            i += 64u64
+            continue
+        }
         if i + 32u64 <= limit {
             let v = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(hb, i))
             let bits = std.simd.boolx32.bitmask(v == first)
@@ -294,6 +339,35 @@ pub fn bytes_contains_sub(hay: [u8], needle: [u8]) -> bool {
     let b0v = std.simd.u8x32.splat(b0)
     let limit = last + 1u64
     let i: u64 = 0u64
+    while i + 64u64 <= limit {
+        let bits0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(hay, i) == b0v)
+        let bits1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(hay, i + 32u64) == b0v)
+        if (bits0 | bits1) == 0u32 {
+            i += 64u64
+            continue
+        }
+        if bits0 != 0u32 {
+            let base0 = i
+            let m0 = bits0
+            while m0 != 0u32 {
+                let pos0 = base0 + std.u32.trailing_zeros(m0).to_u64()
+                if nlen == 1u64 || bytes_eq(hay[pos0..(pos0 + nlen)], needle) {
+                    return true
+                }
+                m0 = m0 & (m0 - 1u32)
+            }
+        }
+        let base1 = i + 32u64
+        let m1 = bits1
+        while m1 != 0u32 {
+            let pos1 = base1 + std.u32.trailing_zeros(m1).to_u64()
+            if nlen == 1u64 || bytes_eq(hay[pos1..(pos1 + nlen)], needle) {
+                return true
+            }
+            m1 = m1 & (m1 - 1u32)
+        }
+        i += 64u64
+    }
     while i + 32u64 <= limit {
         let v = std.simd.u8x32.load_slice(hay, i)
         let bits = std.simd.boolx32.bitmask(v == b0v)
@@ -370,6 +444,20 @@ pub fn trim_trailing_cr(s: str) -> str {
     let n = raw.len()
     let cr_v = std.simd.u8x32.splat(13u8)
     let e = n
+    while e >= 64u64 {
+        let base = e - 64u64
+        let hi_neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, base + 32u64) != cr_v)
+        if hi_neq != 0u32 {
+            let last = 31u32 - std.u32.leading_zeros(hi_neq)
+            return s[0u64..(base + 33u64 + last.to_u64())]
+        }
+        let lo_neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, base) != cr_v)
+        if lo_neq != 0u32 {
+            let last = 31u32 - std.u32.leading_zeros(lo_neq)
+            return s[0u64..(base + 1u64 + last.to_u64())]
+        }
+        e = base
+    }
     while e >= 32u64 {
         let start = e - 32u64
         let neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, start) != cr_v)
@@ -392,6 +480,20 @@ pub fn trim_trailing_char(s: str, ch: u8) -> str {
     let n = raw.len()
     let ch_v = std.simd.u8x32.splat(ch)
     let e = n
+    while e >= 64u64 {
+        let base = e - 64u64
+        let hi_neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, base + 32u64) != ch_v)
+        if hi_neq != 0u32 {
+            let last = 31u32 - std.u32.leading_zeros(hi_neq)
+            return s[0u64..(base + 33u64 + last.to_u64())]
+        }
+        let lo_neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, base) != ch_v)
+        if lo_neq != 0u32 {
+            let last = 31u32 - std.u32.leading_zeros(lo_neq)
+            return s[0u64..(base + 1u64 + last.to_u64())]
+        }
+        e = base
+    }
     while e >= 32u64 {
         let start = e - 32u64
         let neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, start) != ch_v)
@@ -414,6 +516,17 @@ pub fn trim_leading_char(s: str, ch: u8) -> str {
     let n = raw.len()
     let ch_v = std.simd.u8x32.splat(ch)
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let neq0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i) != ch_v)
+        if neq0 != 0u32 {
+            return s[(i + std.u32.trailing_zeros(neq0).to_u64())..n]
+        }
+        let neq1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i + 32u64) != ch_v)
+        if neq1 != 0u32 {
+            return s[(i + 32u64 + std.u32.trailing_zeros(neq1).to_u64())..n]
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i) != ch_v)
         if neq != 0u32 {
@@ -427,6 +540,7 @@ pub fn trim_leading_char(s: str, ch: u8) -> str {
     s[i..n]
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
     let n = xs.len()
@@ -438,6 +552,7 @@ pub fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
     false
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn vec_contains_str_ci(xs: Vec<str>, target: str) -> bool {
     let n = xs.len()
@@ -515,6 +630,27 @@ pub fn strip_underscores(s: str) -> str {
     let us_v = std.simd.u8x32.splat(95u8)
     let i: u64 = 0u64
     while i < n {
+        if i + 64u64 <= n {
+            let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i) == us_v)
+            let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i + 32u64) == us_v)
+            if (m0 | m1) == 0u32 {
+                b.push_bytes(raw[i..(i + 64u64)])
+                i += 64u64
+                continue
+            }
+            if m0 == 0u32 {
+                let stop = i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+                b.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+            let stop0 = i + std.u32.trailing_zeros(m0).to_u64()
+            if stop0 > i {
+                b.push_bytes(raw[i..stop0])
+                i = stop0
+                continue
+            }
+        }
         if i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(raw, i)
             let mask = std.simd.boolx32.bitmask(v == us_v)
@@ -577,6 +713,21 @@ priv fn find_last_sep(raw: [u8], end: u64) -> Option<u64> {
     let fwd = std.simd.u8x32.splat(47u8)
     let bwd = std.simd.u8x32.splat(92u8)
     let i = end
+    while i >= 64u64 {
+        let lo = i - 64u64
+        let hi = i - 32u64
+        let vh = std.simd.u8x32.load_slice(raw, hi)
+        let mh = std.simd.boolx32.bitmask((vh == fwd) | (vh == bwd))
+        if mh != 0u32 {
+            return .Some(hi + (31u32 - std.u32.leading_zeros(mh)).to_u64())
+        }
+        let vl = std.simd.u8x32.load_slice(raw, lo)
+        let ml = std.simd.boolx32.bitmask((vl == fwd) | (vl == bwd))
+        if ml != 0u32 {
+            return .Some(lo + (31u32 - std.u32.leading_zeros(ml)).to_u64())
+        }
+        i = lo
+    }
     while i >= 32u64 {
         let base = i - 32u64
         let v = std.simd.u8x32.load_slice(raw, base)
@@ -600,6 +751,19 @@ priv fn find_last_sep(raw: [u8], end: u64) -> Option<u64> {
 priv fn find_last_byte(raw: [u8], end: u64, target: u8) -> Option<u64> {
     let tv = std.simd.u8x32.splat(target)
     let i = end
+    while i >= 64u64 {
+        let lo = i - 64u64
+        let hi = i - 32u64
+        let mh = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, hi) == tv)
+        if mh != 0u32 {
+            return .Some(hi + (31u32 - std.u32.leading_zeros(mh)).to_u64())
+        }
+        let ml = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, lo) == tv)
+        if ml != 0u32 {
+            return .Some(lo + (31u32 - std.u32.leading_zeros(ml)).to_u64())
+        }
+        i = lo
+    }
     while i >= 32u64 {
         let base = i - 32u64
         let m = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, base) == tv)
@@ -624,6 +788,27 @@ pub fn to_forward_slashes(p: str) -> str {
     let bs_v = std.simd.u8x32.splat(92u8)
     let i: u64 = 0u64
     while i < n {
+        if i + 64u64 <= n {
+            let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i) == bs_v)
+            let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i + 32u64) == bs_v)
+            if (m0 | m1) == 0u32 {
+                b.push_bytes(raw[i..(i + 64u64)])
+                i += 64u64
+                continue
+            }
+            if m0 == 0u32 {
+                let stop = i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+                b.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+            let stop0 = i + std.u32.trailing_zeros(m0).to_u64()
+            if stop0 > i {
+                b.push_bytes(raw[i..stop0])
+                i = stop0
+                continue
+            }
+        }
         if i + 32u64 <= n {
             let v = std.simd.u8x32.load_slice(raw, i)
             let mask = std.simd.boolx32.bitmask(v == bs_v)
@@ -1342,6 +1527,14 @@ pub fn env_entry_ok(k: str, v: str) -> bool {
     }
     let zero32 = std.simd.u8x32.splat(0u8)
     let ki: u64 = 0u64
+    while ki + 64u64 <= kn {
+        let z0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(kb, ki) == zero32)
+        let z1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(kb, ki + 32u64) == zero32)
+        if (z0 | z1) != 0u32 {
+            return false
+        }
+        ki += 64u64
+    }
     while ki + 32u64 <= kn {
         if std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(kb, ki) == zero32) != 0u32 {
             return false
@@ -1354,6 +1547,14 @@ pub fn env_entry_ok(k: str, v: str) -> bool {
     }
     let vn = vb.len()
     let vi: u64 = 0u64
+    while vi + 64u64 <= vn {
+        let z0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(vb, vi) == zero32)
+        let z1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(vb, vi + 32u64) == zero32)
+        if (z0 | z1) != 0u32 {
+            return false
+        }
+        vi += 64u64
+    }
     while vi + 32u64 <= vn {
         if std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(vb, vi) == zero32) != 0u32 {
             return false

@@ -140,8 +140,24 @@ pub fn native_rsx_shader_liveness_dce(
     }
 
     // Validate every register operand up front so an error never leaves a
-    // partially written out_keep buffer.
+    // partially written out_keep buffer. Widen 64 bytes per iteration with
+    // u8x64 loads, then finish with 32-byte and scalar tails.
     let check: u64 = 0u64
+    let none64 = std.simd.u8x64.splat(SHADER_OPT_DCE_REG_NONE)
+    while check + 64u64 <= n {
+        let d = std.simd.u8x64.load_slice(def_reg, check)
+        let a = std.simd.u8x64.load_slice(use_a, check)
+        let b = std.simd.u8x64.load_slice(use_b, check)
+        let c = std.simd.u8x64.load_slice(use_c, check)
+        let valid = (std.simd.u8x64.in_range(d, 0u8, 63u8) | (d == none64))
+            & (std.simd.u8x64.in_range(a, 0u8, 63u8) | (a == none64))
+            & (std.simd.u8x64.in_range(b, 0u8, 63u8) | (b == none64))
+            & (std.simd.u8x64.in_range(c, 0u8, 63u8) | (c == none64))
+        if !std.simd.boolx64.all(valid) {
+            return -1i32
+        }
+        check += 64u64
+    }
     let none8 = std.simd.u8x32.splat(SHADER_OPT_DCE_REG_NONE)
     while check + 32u64 <= n {
         let d = std.simd.u8x32.load_slice(def_reg, check)

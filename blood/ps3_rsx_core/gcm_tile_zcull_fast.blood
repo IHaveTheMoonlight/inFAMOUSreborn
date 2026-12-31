@@ -141,17 +141,36 @@ pub fn native_rsx_gcm_align_tiled_pitch(raw_pitch: u32) -> i32 {
     }
 
     // All 32 valid tiled pitches live in one sorted table: compare eight
-    // entries per u32x8 vector and pick the first lane >= raw_pitch.
+    // entries per u32x8 vector (four unrolled loads) and pick the first
+    // lane >= raw_pitch with no loop overhead.
     let raw8 = std.simd.u32x8.splat(raw_pitch)
-    let chunk: u64 = 0u64
-    while chunk < 32u64 {
-        let pitches = std.simd.u32x8.load_slice(GCM_TZC_TILED_PITCHES, chunk)
-        let ge = std.simd.boolx8.bitmask(pitches >= raw8) & 0xFFu32
-        if ge != 0u32 {
-            let idx = chunk + std.u32.trailing_zeros(ge).to_u64()
-            return GCM_TZC_TILED_PITCHES[idx].to_i32()
-        }
-        chunk += 8u64
+    let ge0 = std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(GCM_TZC_TILED_PITCHES, 0u64) >= raw8,
+    ) & 0xFFu32
+    if ge0 != 0u32 {
+        let idx = std.u32.trailing_zeros(ge0).to_u64()
+        return GCM_TZC_TILED_PITCHES[idx].to_i32()
+    }
+    let ge1 = std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(GCM_TZC_TILED_PITCHES, 8u64) >= raw8,
+    ) & 0xFFu32
+    if ge1 != 0u32 {
+        let idx = 8u64 + std.u32.trailing_zeros(ge1).to_u64()
+        return GCM_TZC_TILED_PITCHES[idx].to_i32()
+    }
+    let ge2 = std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(GCM_TZC_TILED_PITCHES, 16u64) >= raw8,
+    ) & 0xFFu32
+    if ge2 != 0u32 {
+        let idx = 16u64 + std.u32.trailing_zeros(ge2).to_u64()
+        return GCM_TZC_TILED_PITCHES[idx].to_i32()
+    }
+    let ge3 = std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(GCM_TZC_TILED_PITCHES, 24u64) >= raw8,
+    ) & 0xFFu32
+    if ge3 != 0u32 {
+        let idx = 24u64 + std.u32.trailing_zeros(ge3).to_u64()
+        return GCM_TZC_TILED_PITCHES[idx].to_i32()
     }
     -1i32
 }

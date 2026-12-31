@@ -480,6 +480,7 @@ priv fn hlsl_vp_store_reg_fast(mut b: std.bytes.Bytes, prefix_str: str, reg_idx:
     }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn hlsl_vp_emit_vec_rhs_raw(
     mut b: std.bytes.Bytes,
@@ -655,6 +656,7 @@ priv fn hlsl_vp_emit_vec_rhs_raw(
     }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn hlsl_vp_emit_sca_rhs_raw(mut b: std.bytes.Bytes, op: u32, d0: u32, d1: u32, d2: u32, d3: u32) {
     let input_src = (d1 >> 8u32) & 0xFu32
@@ -771,7 +773,7 @@ priv fn hlsl_vp_emit_prologue(mut out: std.bytes.Bytes, vtex_mask: u32, compact_
     out.push_str(HLSL_VP_REGS_INIT)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn hlsl_vp_emit_alu_instr(mut out: std.bytes.Bytes, d0: u32, d1: u32, d2: u32, d3: u32, vec_op: u32, sca_op: u32, vtex_mask: u32) {
     let vm_raw = (d3 >> 13u32) & 0xFu32
@@ -1175,6 +1177,11 @@ priv const HLSL_FP_EPI_H: str = "    float4 _o = h[0];\n    return (_o == _o) ? 
 priv fn raw_copy_bytes(mut dst: [u8], pos: u64, s: [u8]) -> u64 {
     let n = s.len()
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(s, i), mut dst, pos + i)
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(s, i + 32u64), mut dst, pos + i + 32u64)
+        i += 64u64
+    }
     while i + 32u64 <= n {
         std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(s, i), mut dst, pos + i)
         i += 32u64
@@ -2024,6 +2031,7 @@ priv fn hlsl_vp_emit_slow_into(
     .Ok(())
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn raw_vp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> (u64, u32) {
@@ -2489,6 +2497,7 @@ priv fn hlsl_fp_push_tex_name(mut b: std.bytes.Bytes, tu: u32, tex_cube_mask: u3
     }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn hlsl_fp_emit_rhs_raw(
     mut b: std.bytes.Bytes,
@@ -2869,7 +2878,7 @@ priv fn hlsl_fp_emit_rhs_other(
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn hlsl_fp_emit_alu_instr(
     mut out: std.bytes.Bytes,
@@ -3392,6 +3401,7 @@ priv fn raw_fp_emit_fast_instr(
     p + 4u64
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn raw_fp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> (u64, u32, u64) {

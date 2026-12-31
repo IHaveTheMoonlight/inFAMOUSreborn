@@ -414,15 +414,35 @@ priv fn fnv1a_64_feed_le_u64(h: u64, q: u64) -> u64 {
     (acc ^ (q >> 56u64)) * FNV1A_64_PRIME
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn fnv1a_64_feed(h: u64, data: [u8]) -> u64 {
     let acc = h
     let n = data.len()
     let i: u64 = 0u64
-    // Feed 64 bytes per iteration (eight little-endian qwords) before the
-    // 32-byte, 8-byte and scalar tails, cutting loop/bounds overhead on long
-    // buffers while keeping every sequential FNV dependency intact.
+    // Feed 128 bytes per iteration (sixteen little-endian qwords) before the
+    // 64-byte, 32-byte, 8-byte and scalar tails, cutting loop/bounds overhead
+    // on long buffers while keeping every sequential FNV dependency intact.
+    while i + 128u64 <= n {
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 16u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 24u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 32u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 40u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 48u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 56u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 64u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 72u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 80u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 88u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 96u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 104u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 112u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 120u64))
+        i += 128u64
+    }
     while i + 64u64 <= n {
         acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
         acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
@@ -545,15 +565,36 @@ pub fn fnv1a_32_feed_be_u64(h: u32, q: u64) -> u32 {
     (acc ^ (q & 0xFFu64).to_u32()) * FNV1A_32_PRIME
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn fnv1a_32_feed(h: u32, data: [u8]) -> u32 {
     let acc = h
     let n = data.len()
     let i: u64 = 0u64
-    // Feed 64 bytes per iteration via eight little-endian qword loads before
-    // the 32-byte, 16-byte, 4-byte and scalar tails, halving loop overhead on
-    // long shader source buffers while preserving every sequential FNV step.
+    // Feed 128 bytes per iteration via sixteen little-endian qword loads
+    // before the 64-byte, 32-byte, 16-byte, 4-byte and scalar tails, cutting
+    // loop overhead on long shader source buffers while preserving every
+    // sequential FNV step.
+    while i + 128u64 <= n {
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 16u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 24u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 32u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 40u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 48u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 56u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 64u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 72u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 80u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 88u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 96u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 104u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 112u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 120u64))
+        i += 128u64
+    }
     while i + 64u64 <= n {
         acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
         acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
@@ -566,21 +607,15 @@ pub fn fnv1a_32_feed(h: u32, data: [u8]) -> u32 {
         i += 64u64
     }
     while i + 32u64 <= n {
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 4u64))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 8u64))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 12u64))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 16u64))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 20u64))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 24u64))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 28u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 16u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 24u64))
         i += 32u64
     }
     while i + 16u64 <= n {
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 4u64))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 8u64))
-        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 12u64))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
+        acc = fnv1a_32_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
         i += 16u64
     }
     while i + 4u64 <= n {
@@ -607,6 +642,7 @@ pub fn swz_byte(idx: u32) -> u8 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn push_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32, sw: u32) {
     let packed = swz_byte(sx).to_u32()
         | (swz_byte(sy).to_u32() << 8u32)
@@ -617,6 +653,7 @@ pub fn push_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32, sw: u32)
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn push_close_dot_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32, sw: u32) {
     b.push_u16_le(0x2E29u16) // ")."
     let packed = swz_byte(sx).to_u32()
@@ -777,6 +814,7 @@ pub fn fmt_shader_f32_precise(x: f32) -> str {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn push_u32_text(mut b: std.bytes.Bytes, v: u32) {
     if v < 10u32 {
         b.push_byte(48u8 + v.to_u8())
@@ -809,6 +847,8 @@ pub fn push_u32_text(mut b: std.bytes.Bytes, v: u32) {
 }
 
 @inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn push_i32_text(mut b: std.bytes.Bytes, v: i32) {
     if v >= 0 {
         push_u32_text(mut b, v.to_u32())

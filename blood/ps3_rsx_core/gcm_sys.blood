@@ -382,8 +382,9 @@ pub fn GcmState.new() -> GcmState {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn next_timestamp_ns(mut gcm: GcmState) -> u64 {
     if gcm.use_deterministic_clock {
         gcm.clock_ns = gcm.clock_ns + 16666667u64
@@ -404,19 +405,34 @@ priv const GCM_TILED_PITCHES: [u32; 32] = [
 ]
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn lookup_tiled_pitch(size: u32) -> u32 {
     if size == 0u32 { return 0u32 }
     let size8 = std.simd.u32x8.splat(size)
-    let chunk: u64 = 0u64
-    while chunk < 32u64 {
-        let pitches = std.simd.u32x8.load_slice(GCM_TILED_PITCHES, chunk)
-        let ge = std.simd.boolx8.bitmask(pitches >= size8) & 0xFFu32
-        if ge != 0u32 {
-            let idx = chunk + std.u32.trailing_zeros(ge).to_u64()
-            return GCM_TILED_PITCHES[idx]
-        }
-        chunk += 8u64
+    let ge0 = std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(GCM_TILED_PITCHES, 0u64) >= size8,
+    ) & 0xFFu32
+    if ge0 != 0u32 {
+        return GCM_TILED_PITCHES[std.u32.trailing_zeros(ge0).to_u64()]
+    }
+    let ge1 = std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(GCM_TILED_PITCHES, 8u64) >= size8,
+    ) & 0xFFu32
+    if ge1 != 0u32 {
+        return GCM_TILED_PITCHES[8u64 + std.u32.trailing_zeros(ge1).to_u64()]
+    }
+    let ge2 = std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(GCM_TILED_PITCHES, 16u64) >= size8,
+    ) & 0xFFu32
+    if ge2 != 0u32 {
+        return GCM_TILED_PITCHES[16u64 + std.u32.trailing_zeros(ge2).to_u64()]
+    }
+    let ge3 = std.simd.boolx8.bitmask(
+        std.simd.u32x8.load_slice(GCM_TILED_PITCHES, 24u64) >= size8,
+    ) & 0xFFu32
+    if ge3 != 0u32 {
+        return GCM_TILED_PITCHES[24u64 + std.u32.trailing_zeros(ge3).to_u64()]
     }
     0u32
 }
@@ -513,6 +529,7 @@ priv fn clear_offset_table(mut gcm: GcmState, ea: u32, io: u32, size: u32) {
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn find_mapping_by_ea(gcm: GcmState, ea: u32) -> Option<u64> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
@@ -524,6 +541,7 @@ priv fn find_mapping_by_ea(gcm: GcmState, ea: u32) -> Option<u64> {
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn find_mapping_by_io(gcm: GcmState, io: u32) -> Option<u64> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
@@ -535,6 +553,7 @@ priv fn find_mapping_by_io(gcm: GcmState, io: u32) -> Option<u64> {
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn find_free_mapping(gcm: GcmState) -> Option<u64> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
@@ -1662,7 +1681,9 @@ pub fn GcmState.forget_spu_blocks(mut gcm: GcmState) {
     gcm.spu_blk_w = 0u64
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ea_to_io_range(gcm: GcmState, ea: u32) -> Option<(u32, u32)> {
     for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
         let m = gcm.io_mappings[i]
@@ -1690,7 +1711,9 @@ pub fn GcmState.note_spu_put(mut gcm: GcmState, ea: u32, size: u32) {
     gcm.spu_blk_w = (gcm.spu_blk_w + 1u64) % 16u64
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_block_for_put(gcm: GcmState, put: u32) -> u32 {
     let best: u32 = 0xFFFFFFFFu32
     let best_end: u32 = 0u32

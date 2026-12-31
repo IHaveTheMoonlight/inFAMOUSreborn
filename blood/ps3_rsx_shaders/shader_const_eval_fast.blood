@@ -57,9 +57,8 @@ pub fn native_rsx_vp_scan_used_consts(
         return SHADER_CONST_EVAL_ERR_ARG
     }
 
-    let zero8 = std.simd.u32x8.splat(0u32)
-    std.simd.u32x8.store_slice(zero8, mut out_mask16, 0u64)
-    std.simd.u32x8.store_slice(zero8, mut out_mask16, 8u64)
+    let zero16 = std.simd.u32x16.splat(0u32)
+    std.simd.u32x16.store_slice(zero16, mut out_mask16, 0u64)
 
     let input_mask: u32 = 0u32
     let output_mask: u32 = 0u32
@@ -272,13 +271,8 @@ pub fn native_rsx_mask16_popcount(mask16: [u32]) -> u32 {
     }
     let total: u32 = 0u32
     if n == SHADER_CONST_EVAL_MASK_WORDS {
-        let v0 = std.simd.u32x8.load_slice(mask16, 0u64)
-        let v1 = std.simd.u32x8.load_slice(mask16, 8u64)
-        let bits = std.simd.u32x8.wrapping_add(
-            std.simd.u32x8.popcount(v0),
-            std.simd.u32x8.popcount(v1),
-        )
-        return std.simd.u32x8.reduce_add(bits)
+        let v = std.simd.u32x16.load_slice(mask16, 0u64)
+        return std.simd.u32x16.reduce_add(std.simd.u32x16.popcount(v))
     }
     let i: u64 = 0u64
     while i + 8u64 <= n {

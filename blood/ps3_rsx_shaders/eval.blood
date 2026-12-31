@@ -43,6 +43,7 @@ pub fn SoftTexture.new_checker(width: u32, height: u32, c0: Vec4, c1: Vec4) -> S
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SoftTexture.fetch_texel(tex: SoftTexture, ix: i32, iy: i32) -> Vec4 {
     if tex.width == 0u32 || tex.height == 0u32 || tex.pixels.len() == 0u64 {
@@ -75,6 +76,7 @@ pub fn SoftTexture.fetch_texel(tex: SoftTexture, ix: i32, iy: i32) -> Vec4 {
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SoftTexture.sample_2d(tex: SoftTexture, u_in: f32, v_in: f32) -> Vec4 {
     if tex.width == 0u32 || tex.height == 0u32 || tex.pixels.len() == 0u64 {
@@ -109,6 +111,7 @@ pub fn SoftTexture.sample_2d(tex: SoftTexture, u_in: f32, v_in: f32) -> Vec4 {
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SoftTexture.sample_cube(tex: SoftTexture, dx: f32, dy: f32, dz: f32) -> Vec4 {
     let ax = std.f32.abs(dx)
@@ -130,6 +133,7 @@ pub fn SoftTexture.sample_cube(tex: SoftTexture, dx: f32, dy: f32, dz: f32) -> V
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn SoftTexture.sample(tex: SoftTexture, coord: Vec4, projective: bool) -> Vec4 {
     if tex.is_cube {
@@ -273,6 +277,7 @@ priv fn vp_read_src(
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn vp_apply_write(dst: Vec4, val: Vec4, mx: bool, my: bool, mz: bool, mw: bool, ins: VpInstr, cc: [Vec4; 2]) -> Vec4 {
     let cc_active = ins.cond_test && ins.cond != VP_COND_TR
@@ -282,20 +287,33 @@ priv fn vp_apply_write(dst: Vec4, val: Vec4, mx: bool, my: bool, mz: bool, mw: b
     if cc_active && ins.cond == VP_COND_FL {
         return dst
     }
+    let write_mask = std.simd.boolx4.from_array([mx, my, mz, mw])
     if !cc_active {
-        let write_mask = std.simd.boolx4.from_array([mx, my, mz, mw])
         return Vec4.from_simd(std.simd.f32x4.select(write_mask, val.to_simd(), dst.to_simd()))
     }
-    let out = dst
     let ccreg = cc[(ins.cond_sel & 1u32).to_u64()]
-    for lane in 0u32..4u32 {
-        if !mask_bit(mx, my, mz, mw, lane) { continue }
-        let cc_lane = vp_instr_cc_swz(ins, lane)
-        if vp_eval_cond(ccreg.lane(cc_lane), ins.cond) {
-            out = out.with_lane(lane, val.lane(lane))
-        }
+    let ccv = std.simd.f32x4.from_array([
+        ccreg.lane(ins.cc_swz_x),
+        ccreg.lane(ins.cc_swz_y),
+        ccreg.lane(ins.cc_swz_z),
+        ccreg.lane(ins.cc_swz_w),
+    ])
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let cond_mask: simd<bool, 4> = match ins.cond {
+        1u32 => ccv < zero,
+        2u32 => ccv == zero,
+        3u32 => ccv <= zero,
+        4u32 => ccv > zero,
+        5u32 => ccv != zero,
+        6u32 => ccv >= zero,
+        7u32 => zero == zero,
+        _ => zero != zero,
     }
-    out
+    Vec4.from_simd(std.simd.f32x4.select(
+        write_mask & cond_mask,
+        val.to_simd(),
+        dst.to_simd(),
+    ))
 }
 
 pub fn eval_vp(
@@ -528,6 +546,9 @@ pub struct FpInput {
     pub ddy_val: Vec4 = Vec4 {}
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn vp_to_fp_input(vp_out: VpOutput, front_face: bool) -> FpInput {
     let tc: [Vec4; 8] = [
         vp_out.tex[0], vp_out.tex[1], vp_out.tex[2], vp_out.tex[3],
@@ -593,12 +614,44 @@ priv fn fp_read_src(
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn fp_nan_guard(v: Vec4) -> Vec4 {
-    if std.f32.is_nan(v.x) || std.f32.is_nan(v.y) || std.f32.is_nan(v.z) || std.f32.is_nan(v.w) {
+    let s = v.to_simd()
+    if std.simd.boolx4.bitmask(s != s) != 0u32 {
         Vec4.zero()
     } else {
         v
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fp_cond_swz_vec4(ccv: Vec4, sx: u32, sy: u32, sz: u32, sw: u32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        ccv.lane(sx),
+        ccv.lane(sy),
+        ccv.lane(sz),
+        ccv.lane(sw),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fp_cond_mask4(ccv: simd<f32, 4>, cmp_bits: u32) -> simd<bool, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    match cmp_bits & 7u32 {
+        1u32 => ccv < zero,
+        2u32 => ccv == zero,
+        3u32 => ccv <= zero,
+        4u32 => ccv > zero,
+        // Bitwise lt|gt excludes NaN, matching fp_eval_cond.
+        5u32 => (ccv < zero) | (ccv > zero),
+        6u32 => ccv >= zero,
+        7u32 => zero == zero,
+        _ => zero != zero,
     }
 }
 
@@ -871,11 +924,12 @@ pub fn eval_fp(
             if is_uncond {
                 killed = true
             } else if !is_never {
-                for lane in 0u32..4u32 {
-                    let cl = fp_instr_cond_swz(ins, lane)
-                    if fp_eval_cond(cc_read.lane(cl), cmp_bits) {
-                        killed = true
-                    }
+                let ccv = fp_cond_swz_vec4(
+                    cc_read,
+                    ins.cond_swz_x, ins.cond_swz_y, ins.cond_swz_z, ins.cond_swz_w,
+                )
+                if std.simd.boolx4.any(fp_cond_mask4(ccv, cmp_bits)) {
+                    killed = true
                 }
             }
             if ins.is_end { break }
@@ -998,19 +1052,20 @@ pub fn eval_fp(
                     if ins.dst_half { h[di] = v } else { r[di] = v }
                 } else {
                     let cur = if ins.dst_half { h[di] } else { r[di] }
-                    for lane in 0u32..4u32 {
-                        if !mask_bit(mx, my, mz, mw, lane) { continue }
-                        let pass = if is_uncond {
-                            true
-                        } else {
-                            let cl = fp_instr_cond_swz(ins, lane)
-                            fp_eval_cond(cc_read.lane(cl), cmp_bits)
-                        }
-                        if pass {
-                            cur = cur.with_lane(lane, v.lane(lane))
-                        }
+                    let write_mask = std.simd.boolx4.from_array([mx, my, mz, mw])
+                    let final_mask: simd<bool, 4> = if is_uncond {
+                        write_mask
+                    } else {
+                        let ccv = fp_cond_swz_vec4(
+                            cc_read,
+                            ins.cond_swz_x, ins.cond_swz_y, ins.cond_swz_z, ins.cond_swz_w,
+                        )
+                        write_mask & fp_cond_mask4(ccv, cmp_bits)
                     }
-                    if ins.dst_half { h[di] = cur } else { r[di] = cur }
+                    let next = Vec4.from_simd(std.simd.f32x4.select(
+                        final_mask, v.to_simd(), cur.to_simd(),
+                    ))
+                    if ins.dst_half { h[di] = next } else { r[di] = next }
                 }
             }
             if ins.set_cond {
@@ -1023,11 +1078,10 @@ pub fn eval_fp(
                 if mx && my && mz && mw {
                     cc[ci] = src_cc
                 } else {
-                    for lane in 0u32..4u32 {
-                        if mask_bit(mx, my, mz, mw, lane) {
-                            cc[ci] = cc[ci].with_lane(lane, src_cc.lane(lane))
-                        }
-                    }
+                    let write_mask = std.simd.boolx4.from_array([mx, my, mz, mw])
+                    cc[ci] = Vec4.from_simd(std.simd.f32x4.select(
+                        write_mask, src_cc.to_simd(), cc[ci].to_simd(),
+                    ))
                 }
             }
         }

@@ -188,10 +188,11 @@ pub fn native_rsx_surface_bpp_and_pitch(
     let min_pitch = min_pitch_u64.to_u32()
     let effective_pitch = if raw_pitch >= min_pitch { raw_pitch } else { min_pitch }
 
-    out_info[0] = bpp
-    out_info[1] = effective_pitch
-    out_info[2] = is_float
-    out_info[3] = 0u32
+    std.simd.u32x4.store_slice(
+        std.simd.u32x4.from_array([bpp, effective_pitch, is_float, 0u32]),
+        mut out_info,
+        0u64,
+    )
     0i32
 }
 
@@ -207,13 +208,26 @@ priv fn rsx_sd_nonzero_bit(mask: u32) -> u32 {
 //
 // Each unit is 8 consecutive u32 words (the 8 NV4097 texture registers
 // OFFSET/FORMAT/ADDRESS/CONTROL0/CONTROL1/FILTER/IMAGE_RECT/BORDER_COLOR =
-// 32 bytes), so all 16 units are 128 u32 words. Every unit is compared with
-// one portable u32x8 SIMD load per buffer. Bit i of the result is set when
-// any word of unit i changed.
+// 32 bytes), so all 16 units are 128 u32 words. Two units are compared per
+// portable u32x16 SIMD load per buffer. Bit i of the result is set when any
+// word of unit i changed.
 //
 // Returns 0xFFFF (all units dirty, conservative rebind) when either input has
 // fewer than 128 words. Words beyond the first 128 are ignored.
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rsx_sd_pair_dirty(prev_words: [u32], cur_words: [u32], at: u64) -> u32 {
+    let m = std.simd.boolx16.bitmask(
+        std.simd.u32x16.load_slice(prev_words, at) !=
+        std.simd.u32x16.load_slice(cur_words, at),
+    )
+    let lo = rsx_sd_nonzero_bit(m & 0xFFu32)
+    let hi = rsx_sd_nonzero_bit((m >> 8u32) & 0xFFu32)
+    lo | (hi << 1u32)
+}
+
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -222,71 +236,17 @@ pub fn native_rsx_diff_tex_units_16(prev_words: [u32], cur_words: [u32]) -> u32 
         return 0xFFFFu32
     }
 
+    // One u32x16 compare covers two 8-word texture units at once: halve the
+    // load count and fold each 8-bit lane mask into one dirty bit per unit.
     let dirty: u32 = 0u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 0u64) !=
-        std.simd.u32x8.load_slice(cur_words, 0u64),
-    )) << 0u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 8u64) !=
-        std.simd.u32x8.load_slice(cur_words, 8u64),
-    )) << 1u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 16u64) !=
-        std.simd.u32x8.load_slice(cur_words, 16u64),
-    )) << 2u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 24u64) !=
-        std.simd.u32x8.load_slice(cur_words, 24u64),
-    )) << 3u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 32u64) !=
-        std.simd.u32x8.load_slice(cur_words, 32u64),
-    )) << 4u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 40u64) !=
-        std.simd.u32x8.load_slice(cur_words, 40u64),
-    )) << 5u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 48u64) !=
-        std.simd.u32x8.load_slice(cur_words, 48u64),
-    )) << 6u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 56u64) !=
-        std.simd.u32x8.load_slice(cur_words, 56u64),
-    )) << 7u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 64u64) !=
-        std.simd.u32x8.load_slice(cur_words, 64u64),
-    )) << 8u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 72u64) !=
-        std.simd.u32x8.load_slice(cur_words, 72u64),
-    )) << 9u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 80u64) !=
-        std.simd.u32x8.load_slice(cur_words, 80u64),
-    )) << 10u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 88u64) !=
-        std.simd.u32x8.load_slice(cur_words, 88u64),
-    )) << 11u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 96u64) !=
-        std.simd.u32x8.load_slice(cur_words, 96u64),
-    )) << 12u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 104u64) !=
-        std.simd.u32x8.load_slice(cur_words, 104u64),
-    )) << 13u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 112u64) !=
-        std.simd.u32x8.load_slice(cur_words, 112u64),
-    )) << 14u32
-    dirty |= rsx_sd_nonzero_bit(std.simd.boolx8.bitmask(
-        std.simd.u32x8.load_slice(prev_words, 120u64) !=
-        std.simd.u32x8.load_slice(cur_words, 120u64),
-    )) << 15u32
+    dirty |= rsx_sd_pair_dirty(prev_words, cur_words, 0u64) << 0u32
+    dirty |= rsx_sd_pair_dirty(prev_words, cur_words, 16u64) << 2u32
+    dirty |= rsx_sd_pair_dirty(prev_words, cur_words, 32u64) << 4u32
+    dirty |= rsx_sd_pair_dirty(prev_words, cur_words, 48u64) << 6u32
+    dirty |= rsx_sd_pair_dirty(prev_words, cur_words, 64u64) << 8u32
+    dirty |= rsx_sd_pair_dirty(prev_words, cur_words, 80u64) << 10u32
+    dirty |= rsx_sd_pair_dirty(prev_words, cur_words, 96u64) << 12u32
+    dirty |= rsx_sd_pair_dirty(prev_words, cur_words, 112u64) << 14u32
     dirty
 }
 

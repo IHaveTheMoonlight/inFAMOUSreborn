@@ -88,9 +88,10 @@ pub fn native_rsx_classify_tex_format(raw_fmt: u32, mut out_info4: [u32]) -> i32
         return 0i32
     }
 
-    let is_linear: u32 = if (raw_fmt & RSX_TXF_LINEAR_BIT) != 0u32 { 1u32 } else { 0u32 }
-    let is_unnorm: u32 = if (raw_fmt & RSX_TXF_UNNORM_BIT) != 0u32 { 1u32 } else { 0u32 }
-    let flags = compressed | (is_linear << 1u32) | (is_unnorm << 2u32)
+    // Extract the linear/unnorm flag bits branchlessly into flag bits 1/2.
+    let flags = compressed
+        | ((raw_fmt >> 4u32) & 2u32)
+        | ((raw_fmt >> 4u32) & 4u32)
 
     std.simd.u32x4.store_slice(
         std.simd.u32x4.from_array([bytes_per_unit, block_w, block_h, flags]),
@@ -239,8 +240,43 @@ pub fn native_rsx_calc_tex_mip_total_bytes(
     let cur_d = depth.to_u64()
     let total: u64 = 0u64
     let level: u64 = 0u64
-    // Four levels per iteration: the helper is inlined and still halves the
+    // Eight levels per iteration: the helper is inlined and still halves the
     // dimensions in exact level order, keeping the recurrence bit-identical.
+    while level + 8u64 <= levels {
+        total = total + rsx_txf_mip_level_bytes(
+            mut cur_w, mut cur_h, mut cur_d,
+            bw_mask, bh_mask, bw_shift64, bh_shift64, bpu,
+        )
+        total = total + rsx_txf_mip_level_bytes(
+            mut cur_w, mut cur_h, mut cur_d,
+            bw_mask, bh_mask, bw_shift64, bh_shift64, bpu,
+        )
+        total = total + rsx_txf_mip_level_bytes(
+            mut cur_w, mut cur_h, mut cur_d,
+            bw_mask, bh_mask, bw_shift64, bh_shift64, bpu,
+        )
+        total = total + rsx_txf_mip_level_bytes(
+            mut cur_w, mut cur_h, mut cur_d,
+            bw_mask, bh_mask, bw_shift64, bh_shift64, bpu,
+        )
+        total = total + rsx_txf_mip_level_bytes(
+            mut cur_w, mut cur_h, mut cur_d,
+            bw_mask, bh_mask, bw_shift64, bh_shift64, bpu,
+        )
+        total = total + rsx_txf_mip_level_bytes(
+            mut cur_w, mut cur_h, mut cur_d,
+            bw_mask, bh_mask, bw_shift64, bh_shift64, bpu,
+        )
+        total = total + rsx_txf_mip_level_bytes(
+            mut cur_w, mut cur_h, mut cur_d,
+            bw_mask, bh_mask, bw_shift64, bh_shift64, bpu,
+        )
+        total = total + rsx_txf_mip_level_bytes(
+            mut cur_w, mut cur_h, mut cur_d,
+            bw_mask, bh_mask, bw_shift64, bh_shift64, bpu,
+        )
+        level = level + 8u64
+    }
     while level + 4u64 <= levels {
         total = total + rsx_txf_mip_level_bytes(
             mut cur_w, mut cur_h, mut cur_d,

@@ -75,16 +75,19 @@ priv fn rsvp_scissor_one(
     let x1 = rsvp_k_min_i64(rx + rw_pos, clip_x1)
     let y1 = rsvp_k_min_i64(ry + rh_pos, clip_y1)
     if x1 > x0 && y1 > y0 {
-        out_rects4[base] = x0.to_i32()
-        out_rects4[base + 1u64] = y0.to_i32()
-        out_rects4[base + 2u64] = (x1 - x0).to_i32()
-        out_rects4[base + 3u64] = (y1 - y0).to_i32()
+        std.simd.i32x4.store_slice(
+            std.simd.i32x4.from_array([
+                x0.to_i32(),
+                y0.to_i32(),
+                (x1 - x0).to_i32(),
+                (y1 - y0).to_i32(),
+            ]),
+            mut out_rects4,
+            base,
+        )
         1i32
     } else {
-        out_rects4[base] = 0i32
-        out_rects4[base + 1u64] = 0i32
-        out_rects4[base + 2u64] = 0i32
-        out_rects4[base + 3u64] = 0i32
+        std.simd.i32x4.store_slice(std.simd.i32x4.splat(0i32), mut out_rects4, base)
         0i32
     }
 }
@@ -273,11 +276,37 @@ pub fn native_rsx_viewport_transform_batch(
         std.simd.f32x8.store_slice(std.simd.f32x8.select(zm2, c2, t2), mut out_xyz, base + 16u64)
         i += 8u64
     }
+    // Four-vertex (12-float) tail: three f32x4 vectors cover the exact same
+    // modulo-3 scale/offset/z phases as the 8-vertex batch.
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let zmin4 = std.simd.f32x4.splat(zmin)
+    let zmax4 = std.simd.f32x4.splat(zmax)
+    let sc0_4 = std.simd.f32x4.from_array([sx, sy, sz, sx])
+    let sc1_4 = std.simd.f32x4.from_array([sy, sz, sx, sy])
+    let sc2_4 = std.simd.f32x4.from_array([sz, sx, sy, sz])
+    let of0_4 = std.simd.f32x4.from_array([ox0, oy0, oz0, ox0])
+    let of1_4 = std.simd.f32x4.from_array([oy0, oz0, ox0, oy0])
+    let of2_4 = std.simd.f32x4.from_array([oz0, ox0, oy0, oz0])
+    let zm0_4 = std.simd.boolx4.from_array([false, false, true, false])
+    let zm1_4 = std.simd.boolx4.from_array([false, true, false, false])
+    let zm2_4 = std.simd.boolx4.from_array([true, false, false, true])
     while i + 4u64 <= n {
-        rsvp_viewport_one(ndc_xyz, mut out_xyz, i, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
-        rsvp_viewport_one(ndc_xyz, mut out_xyz, i + 1u64, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
-        rsvp_viewport_one(ndc_xyz, mut out_xyz, i + 2u64, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
-        rsvp_viewport_one(ndc_xyz, mut out_xyz, i + 3u64, sx, sy, sz, ox0, oy0, oz0, zmin, zmax)
+        let base = i * 3u64
+        let p0 = std.simd.f32x4.load_slice(ndc_xyz, base)
+        let p1 = std.simd.f32x4.load_slice(ndc_xyz, base + 4u64)
+        let p2 = std.simd.f32x4.load_slice(ndc_xyz, base + 8u64)
+        let v0 = std.simd.f32x4.select(p0 == p0, p0, zero4)
+        let v1 = std.simd.f32x4.select(p1 == p1, p1, zero4)
+        let v2 = std.simd.f32x4.select(p2 == p2, p2, zero4)
+        let t0 = std.simd.f32x4.add(std.simd.f32x4.mul(v0, sc0_4), of0_4)
+        let t1 = std.simd.f32x4.add(std.simd.f32x4.mul(v1, sc1_4), of1_4)
+        let t2 = std.simd.f32x4.add(std.simd.f32x4.mul(v2, sc2_4), of2_4)
+        let c0 = std.simd.f32x4.select(t0 < zmin4, zmin4, std.simd.f32x4.select(t0 > zmax4, zmax4, t0))
+        let c1 = std.simd.f32x4.select(t1 < zmin4, zmin4, std.simd.f32x4.select(t1 > zmax4, zmax4, t1))
+        let c2 = std.simd.f32x4.select(t2 < zmin4, zmin4, std.simd.f32x4.select(t2 > zmax4, zmax4, t2))
+        std.simd.f32x4.store_slice(std.simd.f32x4.select(zm0_4, c0, t0), mut out_xyz, base)
+        std.simd.f32x4.store_slice(std.simd.f32x4.select(zm1_4, c1, t1), mut out_xyz, base + 4u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.select(zm2_4, c2, t2), mut out_xyz, base + 8u64)
         i += 4u64
     }
     while i < n {
@@ -436,9 +465,39 @@ pub fn native_rsx_clip_outcode_batch(
     let zero4 = std.simd.f32x4.splat(0.0f32)
     let is_z01 = zero_to_one_z != 0u32
 
-    // Four vertices (16 floats) per iteration: two f32x8 loads classify four
-    // vertices at once and four outcodes are packed into one u32 store.
+    // Eight vertices (32 floats) per iteration: four f32x8 loads classify
+    // eight vertices at once and two packed u32 stores write all outcodes.
     if is_z01 {
+        while i + 8u64 <= n {
+            let base = i * 4u64
+            let p0 = std.simd.f32x8.load_slice(clip_xyzw, base)
+            let p1 = std.simd.f32x8.load_slice(clip_xyzw, base + 8u64)
+            let p2 = std.simd.f32x8.load_slice(clip_xyzw, base + 16u64)
+            let p3 = std.simd.f32x8.load_slice(clip_xyzw, base + 24u64)
+            let (c0, c1) = rsvp_outcode_pair_z01(p0, zero8)
+            let (c2, c3) = rsvp_outcode_pair_z01(p1, zero8)
+            let (c4, c5) = rsvp_outcode_pair_z01(p2, zero8)
+            let (c6, c7) = rsvp_outcode_pair_z01(p3, zero8)
+            let packed0 = c0.to_u32()
+                | (c1.to_u32() << 8u32)
+                | (c2.to_u32() << 16u32)
+                | (c3.to_u32() << 24u32)
+            let packed1 = c4.to_u32()
+                | (c5.to_u32() << 8u32)
+                | (c6.to_u32() << 16u32)
+                | (c7.to_u32() << 24u32)
+            std.bytes.store_u32_le_slice(mut out_codes, i, packed0)
+            std.bytes.store_u32_le_slice(mut out_codes, i + 4u64, packed1)
+            if c0 == 0u8 { inside += 1i32 }
+            if c1 == 0u8 { inside += 1i32 }
+            if c2 == 0u8 { inside += 1i32 }
+            if c3 == 0u8 { inside += 1i32 }
+            if c4 == 0u8 { inside += 1i32 }
+            if c5 == 0u8 { inside += 1i32 }
+            if c6 == 0u8 { inside += 1i32 }
+            if c7 == 0u8 { inside += 1i32 }
+            i += 8u64
+        }
         while i + 4u64 <= n {
             let base = i * 4u64
             let p0 = std.simd.f32x8.load_slice(clip_xyzw, base)
@@ -457,6 +516,36 @@ pub fn native_rsx_clip_outcode_batch(
             i += 4u64
         }
     } else {
+        while i + 8u64 <= n {
+            let base = i * 4u64
+            let p0 = std.simd.f32x8.load_slice(clip_xyzw, base)
+            let p1 = std.simd.f32x8.load_slice(clip_xyzw, base + 8u64)
+            let p2 = std.simd.f32x8.load_slice(clip_xyzw, base + 16u64)
+            let p3 = std.simd.f32x8.load_slice(clip_xyzw, base + 24u64)
+            let (c0, c1) = rsvp_outcode_pair_gl(p0, zero8)
+            let (c2, c3) = rsvp_outcode_pair_gl(p1, zero8)
+            let (c4, c5) = rsvp_outcode_pair_gl(p2, zero8)
+            let (c6, c7) = rsvp_outcode_pair_gl(p3, zero8)
+            let packed0 = c0.to_u32()
+                | (c1.to_u32() << 8u32)
+                | (c2.to_u32() << 16u32)
+                | (c3.to_u32() << 24u32)
+            let packed1 = c4.to_u32()
+                | (c5.to_u32() << 8u32)
+                | (c6.to_u32() << 16u32)
+                | (c7.to_u32() << 24u32)
+            std.bytes.store_u32_le_slice(mut out_codes, i, packed0)
+            std.bytes.store_u32_le_slice(mut out_codes, i + 4u64, packed1)
+            if c0 == 0u8 { inside += 1i32 }
+            if c1 == 0u8 { inside += 1i32 }
+            if c2 == 0u8 { inside += 1i32 }
+            if c3 == 0u8 { inside += 1i32 }
+            if c4 == 0u8 { inside += 1i32 }
+            if c5 == 0u8 { inside += 1i32 }
+            if c6 == 0u8 { inside += 1i32 }
+            if c7 == 0u8 { inside += 1i32 }
+            i += 8u64
+        }
         while i + 4u64 <= n {
             let base = i * 4u64
             let p0 = std.simd.f32x8.load_slice(clip_xyzw, base)

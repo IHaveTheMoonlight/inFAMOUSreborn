@@ -44,15 +44,28 @@
 #  define TROPHY_STORE_RLX32(p,v)   (*(volatile int*)(p) = (int)(v))
 #endif
 
-/* True when any 128-byte SPU coherence line overlapped by [ea, ea+len)
- * is reserved; mirrors vm_write32's per-address gate without 5 cross-TU
- * calls on the common single-line range. */
-static inline int trophy_range_reserved(u32 ea, u32 len)
+/* True when the 16-byte flags range or the count word overlaps a reserved
+ * SPU coherence line.  One armed-gate load covers both probes instead of
+ * reloading the volatile gate per address; non-ELF builds keep the generic
+ * per-address probes. */
+static inline int trophy_state_reserved(u32 flags_ea, u32 count_ea)
 {
-    if (ppu_mem_coh_maybe_(ea)) return 1;
-    if (((ea & 0x7Fu) + len) > 0x80u)
-        return ppu_mem_coh_maybe_(ea + (len - 1u));
-    return 0;
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
+    int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(armed <= 0)) {
+        if (PPU_MEM_UNLIKELY(armed < 0)) return 1;
+        return 0;
+    }
+    if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(flags_ea))) return 1;
+    if (((flags_ea & 0x7Fu) + 16u) > 0x80u &&
+        PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(flags_ea + 15u))) return 1;
+    return PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(count_ea));
+#else
+    if (ppu_mem_coh_maybe_(flags_ea)) return 1;
+    if (((flags_ea & 0x7Fu) + 16u) > 0x80u &&
+        ppu_mem_coh_maybe_(flags_ea + 15u)) return 1;
+    return ppu_mem_coh_maybe_(count_ea);
+#endif
 }
 
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
@@ -536,6 +549,14 @@ s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
     return CELL_OK;
 }
 
+static PPU_MEM_NOINLINE s32 trophy_queue_completion(u32 statusCb, s32 context,
+                                                   u32 arg)
+{
+    const u64 completion[8] = {(u32)context, SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE,
+                               0, 0, arg, 0, 0, 0};
+    return cellSysutilQueueGuestCallbackArgs(statusCb, completion);
+}
+
 s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
                                SceNpTrophyHandle handle,
                                u32 statusCb,
@@ -578,9 +599,7 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
     if (PPU_MEM_UNLIKELY(!s_handles[handle].in_use))
         return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
-    const u64 completion[8] = {(u32)context, SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE,
-                               0, 0, arg, 0, 0, 0};
-    if (cellSysutilQueueGuestCallbackArgs(statusCb, completion) != CELL_OK) {
+    if (trophy_queue_completion(statusCb, context, arg) != CELL_OK) {
         s_contexts[context].registered = 0;
         return SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY;
     }
@@ -788,8 +807,7 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
     u32 flags_ea = (u32)(uintptr_t)flags;
     u32 count_ea = (u32)(uintptr_t)count;
     if (TROPHY_LIKELY((g_ww_hi | (u32)g_resv_store_active) == 0u &&
-                      !trophy_range_reserved(flags_ea, 16u) &&
-                      !ppu_mem_coh_maybe_(count_ea))) {
+                      !trophy_state_reserved(flags_ea, count_ea))) {
         const u32* bits = ctx->unlocked_bits;
         u8* dst = vm_ptr8(flags_ea);
         if (TROPHY_LIKELY((bits[0] | bits[1] | bits[2] | bits[3]) == 0u)) {

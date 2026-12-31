@@ -791,97 +791,120 @@ int32_t sys_net_bnet_getpeername(int32_t s, sys_net_sockaddr* addr, uint32_t* ad
 
 #define NET_POLL_MAX 64
 
-/* Run host poll over n guest fds. Invalid fds come back POLLNVAL without
+/* Host/guest poll event mappings. Invalid fds come back POLLNVAL without
  * reaching the host (WSAPoll rejects the whole call over one bad handle). */
-static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, int timeout_ms)
+static inline short net_poll_host_events(short ev)
 {
-    host_pollfd hp[NET_POLL_MAX];
-    uint8_t map[NET_POLL_MAX];
-    int nh = 0, nval = 0;
+    return (short)(((ev & SYS_NET_POLLIN) ? POLLIN : 0) |
+                   ((ev & SYS_NET_POLLOUT) ? POLLOUT : 0));
+}
 
-    for (int i = 0; i < n; i++) {
-        int32_t gfd_i = gfd[i];
-        if (PPU_MEM_UNLIKELY(!valid_socket(gfd_i))) {
-            grev[i] = SYS_NET_POLLNVAL;
-            nval++;
-            continue;
+static inline short net_poll_guest_revents(short h)
+{
+    return (short)(((h & POLLIN) ? SYS_NET_POLLIN : 0) |
+                   ((h & POLLOUT) ? SYS_NET_POLLOUT : 0) |
+                   ((h & POLLERR) ? SYS_NET_POLLERR : 0) |
+                   ((h & POLLHUP) ? SYS_NET_POLLHUP : 0) |
+                   ((h & POLLNVAL) ? SYS_NET_POLLNVAL : 0));
+}
+
+static PPU_MEM_NOINLINE int32_t poll_write_revents_slow(
+    uint32_t base, const host_pollfd* hp, const int8_t* hidx,
+    uint32_t nfds, int32_t ready)
+{
+    for (uint32_t i = 0; i < nfds; i++) {
+        int k = hidx[i];
+        short rv;
+        if (k < 0) {
+            rv = SYS_NET_POLLNVAL;
+        } else {
+            rv = net_poll_guest_revents(hp[k].revents);
+            ready += (rv != 0);
         }
-        short ev = gev[i];
-        hp[nh].fd = s_sockets[gfd_i].host_fd;
-        hp[nh].events = (short)(((ev & SYS_NET_POLLIN) ? POLLIN : 0) |
-                                ((ev & SYS_NET_POLLOUT) ? POLLOUT : 0));
-        hp[nh].revents = 0;
-        map[nh++] = (uint8_t)i;
-    }
-    if (PPU_MEM_UNLIKELY(nval)) timeout_ms = 0;
-    if (PPU_MEM_UNLIKELY(nh == 0)) { sleep_ms(timeout_ms); return nval; }
-
-    int r = host_poll(hp, (unsigned)nh, timeout_ms);
-    if (PPU_MEM_UNLIKELY(r == HOST_SOCKET_ERROR)) return host_fail();
-
-    int ready = nval;
-    for (int k = 0; k < nh; k++) {
-        short h = hp[k].revents;
-        short rv = (short)(((h & POLLIN) ? SYS_NET_POLLIN : 0) |
-                           ((h & POLLOUT) ? SYS_NET_POLLOUT : 0) |
-                           ((h & POLLERR) ? SYS_NET_POLLERR : 0) |
-                           ((h & POLLHUP) ? SYS_NET_POLLHUP : 0) |
-                           ((h & POLLNVAL) ? SYS_NET_POLLNVAL : 0));
-        grev[map[k]] = rv;
-        ready += (rv != 0);
+        vm_write16(base + i * 8u + 6u, (uint16_t)rv);
     }
     return ready;
 }
 
-static PPU_MEM_NOINLINE int32_t poll_write_revents_slow(
-    uint32_t base, const short* revs, uint32_t nfds, int32_t ret)
-{
-    for (uint32_t i = 0; i < nfds; i++)
-        vm_write16(base + i * 8u + 6u, (uint16_t)revs[i]);
-    return ret;
-}
-
 int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms)
 {
-    int32_t gfd[NET_POLL_MAX];
-    short revs[NET_POLL_MAX];   /* input events -> output revents */
+    host_pollfd hp[NET_POLL_MAX];
+    int8_t hidx[NET_POLL_MAX];   /* guest index -> host pollfd index, or -1 */
     uint32_t base = EA(fds);
     if (PPU_MEM_UNLIKELY(nfds > NET_POLL_MAX)) return fail(SYS_NET_EINVAL);
     if (PPU_MEM_UNLIKELY(!base && nfds)) return fail(SYS_NET_EINVAL);
     if (nfds == 0) {
-        sleep_ms(timeout_ms);
+        if (timeout_ms > 0) sleep_ms(timeout_ms);
         return 0;
     }
 
     const uint8_t* src = vm_ptr8(base);
+    int nh = 0, nval = 0;
     for (uint32_t i = 0; i < nfds; i++) {
         uint32_t raw_fd;
         uint16_t raw_ev;
         memcpy(&raw_fd, src + i * 8u, 4);
         memcpy(&raw_ev, src + i * 8u + 4u, 2);
-        gfd[i] = (int32_t)ps3_bswap32(raw_fd);
-        revs[i] = (short)ps3_bswap16(raw_ev);
+        int32_t gfd_i = (int32_t)ps3_bswap32(raw_fd);
+        if (PPU_MEM_UNLIKELY(!valid_socket(gfd_i))) {
+            hidx[i] = -1;
+            nval++;
+            continue;
+        }
+        short ev = (short)ps3_bswap16(raw_ev);
+        hp[nh].fd = s_sockets[gfd_i].host_fd;
+        hp[nh].events = net_poll_host_events(ev);
+        hp[nh].revents = 0;
+        hidx[i] = (int8_t)nh;
+        nh++;
     }
-    int r = run_poll(gfd, revs, revs, (int)nfds, timeout_ms);
-    if (r < 0) return r;
+    if (PPU_MEM_UNLIKELY(nval)) timeout_ms = 0;
+    if (nh == 0) {
+        if (timeout_ms > 0) sleep_ms(timeout_ms);
+    } else {
+        int r = host_poll(hp, (unsigned)nh, timeout_ms);
+        if (PPU_MEM_UNLIKELY(r == HOST_SOCKET_ERROR)) return host_fail();
+    }
+
+    int ready = nval;
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_reserved(base, nfds * 8u)))
-        return poll_write_revents_slow(base, revs, nfds, r);
+        return poll_write_revents_slow(base, hp, hidx, nfds, ready);
 
     uint8_t* dst = vm_ptr8(base);
     for (uint32_t i = 0; i < nfds; i++) {
-        uint16_t raw = ps3_bswap16((uint16_t)revs[i]);
+        int k = hidx[i];
+        short rv;
+        if (k < 0) {
+            rv = SYS_NET_POLLNVAL;
+        } else {
+            rv = net_poll_guest_revents(hp[k].revents);
+            ready += (rv != 0);
+        }
+        uint16_t raw = ps3_bswap16((uint16_t)rv);
         memcpy(dst + i * 8u + 6u, &raw, 2);
     }
-    return r;
+    return ready;
 }
 
 static inline int fdset_range_reserved(uint32_t ea)
 {
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
+    int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(armed <= 0)) {
+        if (PPU_MEM_UNLIKELY(armed < 0)) return 1;
+        return 0;
+    }
+    if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(ea))) return 1;
+    if ((ea & 0x7Fu) != 0u &&
+        PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(ea + 127u))) return 1;
+    return 0;
+#else
     if (ppu_mem_coh_maybe_(ea)) return 1;
     if ((ea & 0x7Fu) != 0u)
         return ppu_mem_coh_maybe_(ea + 127u);
     return 0;
+#endif
 }
 
 static PPU_MEM_NOINLINE void write_fdset_slow(uint32_t ea, const uint32_t* words,
@@ -917,9 +940,9 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
                             void* exceptfds, void* timeout)
 {
     uint32_t rd = EA(readfds), wr = EA(writefds), ex = EA(exceptfds), tv = EA(timeout);
-    int32_t gfd[NET_POLL_MAX];
-    short gev[NET_POLL_MAX], grev[NET_POLL_MAX];
-    int n = 0;
+    host_pollfd hp[NET_POLL_MAX];
+    uint16_t meta[NET_POLL_MAX];   /* (guest fd << 2) | requested IN/OUT */
+    int n = 0, nh = 0, nval = 0;
     if (nfds > 1024) nfds = 1024;
 
     uint32_t nwords = (nfds > 0) ? (((uint32_t)nfds + 31u) >> 5) : 0u;
@@ -949,10 +972,21 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
             uint32_t bit = 1u << b;
             mask &= mask - 1u;
             if (PPU_MEM_UNLIKELY(n == NET_POLL_MAX)) return fail(SYS_NET_EINVAL);
-            gfd[n] = (int32_t)(w * 32u + b);
-            gev[n] = (short)(((rw & bit) ? SYS_NET_POLLIN : 0) |
-                             ((ww & bit) ? SYS_NET_POLLOUT : 0));
+            int32_t fd = (int32_t)(w * 32u + b);
             n++;
+            if (PPU_MEM_UNLIKELY(!valid_socket(fd))) {
+                nval++;
+                continue;
+            }
+            short ev = (short)(((rw & bit) ? SYS_NET_POLLIN : 0) |
+                               ((ww & bit) ? SYS_NET_POLLOUT : 0));
+            hp[nh].fd = s_sockets[fd].host_fd;
+            hp[nh].events = net_poll_host_events(ev);
+            hp[nh].revents = 0;
+            meta[nh] = (uint16_t)(((uint32_t)fd << 2) |
+                                  ((ev & SYS_NET_POLLIN) ? 1u : 0u) |
+                                  ((ev & SYS_NET_POLLOUT) ? 2u : 0u));
+            nh++;
         }
     }
 
@@ -962,7 +996,7 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
         timeout_ms = (int)((us + 999) / 1000);
     }
     if (n == 0) {
-        sleep_ms(timeout_ms);
+        if (timeout_ms > 0) sleep_ms(timeout_ms);
         /* Rewrite the sets to hold only what is ready; nothing can be. */
         if (ex) write_fdset(ex, NULL, nwords, 0);
         if (rd && rd == wr) {
@@ -973,21 +1007,29 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
         }
         return 0;
     }
-    int r = run_poll(gfd, gev, grev, n, timeout_ms);
-    if (r < 0) return r;
+    if (PPU_MEM_UNLIKELY(nval)) timeout_ms = 0;
+    if (nh == 0) {
+        if (timeout_ms > 0) sleep_ms(timeout_ms);
+    } else {
+        int r = host_poll(hp, (unsigned)nh, timeout_ms);
+        if (PPU_MEM_UNLIKELY(r == HOST_SOCKET_ERROR)) return host_fail();
+    }
 
     uint32_t out_rd[32], out_wr[32];
     memset(out_rd, 0, nwords * sizeof(uint32_t));
     memset(out_wr, 0, nwords * sizeof(uint32_t));
     int any_rd = 0, any_wr = 0, count = 0;
     const short in_ready = SYS_NET_POLLIN | SYS_NET_POLLHUP | SYS_NET_POLLERR;
-    for (int i = 0; i < n; i++) {
-        uint32_t wi = (uint32_t)gfd[i] >> 5;
-        uint32_t bit = 1u << (gfd[i] & 31);
-        if ((gev[i] & SYS_NET_POLLIN) && (grev[i] & in_ready)) {
+    for (int k = 0; k < nh; k++) {
+        short rv = net_poll_guest_revents(hp[k].revents);
+        uint16_t m = meta[k];
+        uint32_t fd = m >> 2;
+        uint32_t wi = fd >> 5;
+        uint32_t bit = 1u << (fd & 31u);
+        if ((m & 1u) && (rv & in_ready)) {
             out_rd[wi] |= bit; any_rd = 1; count++;
         }
-        if ((gev[i] & SYS_NET_POLLOUT) && (grev[i] & (SYS_NET_POLLOUT | SYS_NET_POLLERR))) {
+        if ((m & 2u) && (rv & (SYS_NET_POLLOUT | SYS_NET_POLLERR))) {
             out_wr[wi] |= bit; any_wr = 1; count++;
         }
     }

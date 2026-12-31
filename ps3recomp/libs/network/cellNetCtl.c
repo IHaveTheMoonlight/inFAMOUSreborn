@@ -326,30 +326,8 @@ s32 cellNetCtlGetState(s32* state)
     return online ? CELL_OK : CELL_NET_CTL_ERROR_NOT_INITIALIZED;
 }
 
-static PPU_MEM_NOINLINE s32 netctl_get_info_link_cold(CellNetCtlInfo* info, s32 code)
+static PPU_FORCEINLINE s32 netctl_fill_info_basic(s32 code, CellNetCtlInfo* info)
 {
-    info->link = ps3_bswap32((u32)(netctl_online() ? CELL_NET_CTL_LINK_CONNECTED
-                                                   : CELL_NET_CTL_LINK_DISCONNECTED));
-    return netctl_trace_get_info_ok(code);
-}
-
-static PPU_MEM_NOINLINE s32 netctl_get_info_ip_cold(CellNetCtlInfo* info, s32 code)
-{
-    memset(info->ip_address, 0, sizeof(info->ip_address));
-    netctl_get_host_ip(info->ip_address, sizeof(info->ip_address));
-    return netctl_trace_get_info_ok(code);
-}
-
-s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
-{
-    if (PPU_MEM_UNLIKELY(!NETCTL_LOAD_RLX32(&s_netctl_initialized)))
-        return CELL_NET_CTL_ERROR_NOT_INITIALIZED;
-
-    if (PPU_MEM_UNLIKELY(!info))
-        return CELL_NET_CTL_ERROR_INVALID_ADDR;
-
-    info = GUEST_PTR(info, CellNetCtlInfo*);
-
     switch (code)
     {
     case CELL_NET_CTL_INFO_DEVICE:
@@ -365,15 +343,9 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         info->mtu = ps3_bswap32(1500u);
         break;
 
-    case CELL_NET_CTL_INFO_LINK:
-        return netctl_get_info_link_cold(info, code);
-
     case CELL_NET_CTL_INFO_LINK_TYPE:
         info->link_type = ps3_bswap32((u32)CELL_NET_CTL_LINK_TYPE_1000BASE_FULL);
         break;
-
-    case CELL_NET_CTL_INFO_IP_ADDRESS:
-        return netctl_get_info_ip_cold(info, code);
 
     case CELL_NET_CTL_INFO_NETMASK:
         memcpy(info->netmask, k_netctl_netmask, sizeof(info->netmask));
@@ -405,14 +377,50 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
 
     default:
         memset(info, 0, sizeof(CellNetCtlInfo));
-        if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
-            return netctl_trace_get_info_unknown(code);
         return CELL_NET_CTL_ERROR_INVALID_CODE;
     }
-
-    if (PPU_MEM_UNLIKELY(NETCTL_TRACE_PENDING()))
-        return netctl_trace_get_info_ok(code);
     return CELL_OK;
+}
+
+static PPU_MEM_NOINLINE s32 netctl_get_info_cold(s32 code, CellNetCtlInfo* info)
+{
+    s32 ret;
+    if (code == CELL_NET_CTL_INFO_LINK) {
+        info->link = ps3_bswap32((u32)(netctl_online() ? CELL_NET_CTL_LINK_CONNECTED
+                                                       : CELL_NET_CTL_LINK_DISCONNECTED));
+        ret = CELL_OK;
+    } else if (code == CELL_NET_CTL_INFO_IP_ADDRESS) {
+        memset(info->ip_address, 0, sizeof(info->ip_address));
+        netctl_get_host_ip(info->ip_address, sizeof(info->ip_address));
+        ret = CELL_OK;
+    } else {
+        ret = netctl_fill_info_basic(code, info);
+    }
+    if (NETCTL_TRACE_PENDING()) {
+        if (ret == CELL_OK)
+            return netctl_trace_get_info_ok(code);
+        if (code != CELL_NET_CTL_INFO_LINK &&
+            code != CELL_NET_CTL_INFO_IP_ADDRESS)
+            return netctl_trace_get_info_unknown(code);
+    }
+    return ret;
+}
+
+s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
+{
+    if (PPU_MEM_UNLIKELY(!NETCTL_LOAD_RLX32(&s_netctl_initialized)))
+        return CELL_NET_CTL_ERROR_NOT_INITIALIZED;
+
+    if (PPU_MEM_UNLIKELY(!info))
+        return CELL_NET_CTL_ERROR_INVALID_ADDR;
+
+    info = GUEST_PTR(info, CellNetCtlInfo*);
+    if (PPU_MEM_UNLIKELY(code == CELL_NET_CTL_INFO_LINK ||
+                         code == CELL_NET_CTL_INFO_IP_ADDRESS ||
+                         NETCTL_TRACE_PENDING()))
+        return netctl_get_info_cold(code, info);
+
+    return netctl_fill_info_basic(code, info);
 }
 
 s32 cellNetCtlGetNatInfo(CellNetCtlNatInfo* natInfo)

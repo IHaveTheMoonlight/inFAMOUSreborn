@@ -194,7 +194,6 @@ s32 sceNpGetNpId(s32 userId, SceNpId* npId)
 
 s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
 {
-    onlineId = GUEST_PTR(onlineId, SceNpOnlineId*);
     (void)userId;
 
     if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
@@ -203,6 +202,7 @@ s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
     if (PPU_MEM_UNLIKELY(!onlineId))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
+    onlineId = GUEST_PTR(onlineId, SceNpOnlineId*);
     memcpy(onlineId, &s_fake_online_id, sizeof(*onlineId));
 
     if (PPU_MEM_UNLIKELY(NP_TRACE_PENDING()))
@@ -212,7 +212,6 @@ s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
 
 s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
 {
-    onlineName = GUEST_PTR(onlineName, SceNpOnlineName*);
     (void)userId;
 
     if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
@@ -221,6 +220,7 @@ s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
     if (PPU_MEM_UNLIKELY(!onlineName))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
+    onlineName = GUEST_PTR(onlineName, SceNpOnlineName*);
     memcpy(onlineName, &s_fake_online_name, sizeof(*onlineName));
 
     if (PPU_MEM_UNLIKELY(NP_TRACE_PENDING()))
@@ -230,7 +230,6 @@ s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
 
 s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
 {
-    userInfo = GUEST_PTR(userInfo, SceNpUserInfo*);
     (void)userId;
 
     if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
@@ -239,6 +238,7 @@ s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
     if (PPU_MEM_UNLIKELY(!userInfo))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
+    userInfo = GUEST_PTR(userInfo, SceNpUserInfo*);
     /* Cached profile template already carries the empty avatar URL. */
     memcpy(userInfo, &s_fake_user_info, sizeof(*userInfo));
 
@@ -302,10 +302,22 @@ s32 sceNpGetAccountAge(s32 userId, s32* age)
 
 static inline int np_range_reserved(u32 ea, u32 len)
 {
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
+    int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(armed <= 0)) {
+        if (PPU_MEM_UNLIKELY(armed < 0)) return 1;
+        return 0;
+    }
+    if (PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(ea))) return 1;
+    if (((ea & 0x7Fu) + len) > 0x80u &&
+        PPU_MEM_UNLIKELY(ppu_mem_coh_bit_(ea + (len - 1u)))) return 1;
+    return 0;
+#else
     if (ppu_mem_coh_maybe_(ea)) return 1;
     if (((ea & 0x7Fu) + len) > 0x80u)
         return ppu_mem_coh_maybe_(ea + (len - 1u));
     return 0;
+#endif
 }
 
 static PPU_MEM_NOINLINE s32 np_languages_slow(u32 langs_ea)

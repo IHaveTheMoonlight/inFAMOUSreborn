@@ -58,14 +58,17 @@ extern "C" { const char* ppu_vfs_root = "."; }
 #  define FS_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define FS_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define FS_NOINLINE    __attribute__((noinline))
+#  define FS_ALWAYS_INLINE inline __attribute__((always_inline))
 #elif defined(_MSC_VER)
 #  define FS_LIKELY(x)   (x)
 #  define FS_UNLIKELY(x) (x)
 #  define FS_NOINLINE    __declspec(noinline)
+#  define FS_ALWAYS_INLINE __forceinline
 #else
 #  define FS_LIKELY(x)   (x)
 #  define FS_UNLIKELY(x) (x)
 #  define FS_NOINLINE
+#  define FS_ALWAYS_INLINE inline
 #endif
 
 /* SPU lock-line coherence check; consumers that link without the SPU runtime
@@ -86,7 +89,16 @@ extern "C" int g_resv_store_active;
  * ppu_memory.h: one armed-gate load + bitmap bits instead of a cross-TU call
  * per cache line on every cellFsStat/cellFsFstat. Handles the weak sentinel
  * (-1) exactly as ppu_memory.h does so a standalone test that only stubs
- * spu_coh_is_reserved never dereferences an absent bitmap. */
+ * spu_coh_is_reserved never dereferences an absent bitmap.
+ *
+ * Cold probe used when the weak coherence gate is absent or holds that -1
+ * sentinel; kept out of line so the hot stat store stays small. */
+static FS_NOINLINE int fs_coh_stat_reserved_fallback_(uint32_t l0, uint32_t l1)
+{
+    return spu_coh_is_reserved ? (spu_coh_is_reserved(l0) ||
+            (l1 != l0 && spu_coh_is_reserved(l1))) : 0;
+}
+
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
 extern "C" {
 extern unsigned char s_coh_bitmap[] __attribute__((weak));
@@ -97,13 +109,11 @@ static inline int fs_coh_stat_reserved(uint32_t sb)
     const uint32_t l0 = sb & ~127u;
     const uint32_t l1 = (sb + 51u) & ~127u;
     if (FS_UNLIKELY((uintptr_t)(const void*)&s_coh_armed == 0))
-        return spu_coh_is_reserved ? (spu_coh_is_reserved(l0) ||
-                (l1 != l0 && spu_coh_is_reserved(l1))) : 0;
+        return fs_coh_stat_reserved_fallback_(l0, l1);
     const int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
     if (FS_UNLIKELY(armed <= 0)) {
         if (FS_UNLIKELY(armed < 0))
-            return spu_coh_is_reserved ? (spu_coh_is_reserved(l0) ||
-                    (l1 != l0 && spu_coh_is_reserved(l1))) : 0;
+            return fs_coh_stat_reserved_fallback_(l0, l1);
         return 0;
     }
     const uint32_t line0 = l0 >> 7;
@@ -123,8 +133,7 @@ static inline int fs_coh_stat_reserved(uint32_t sb)
 {
     const uint32_t l0 = sb & ~127u;
     const uint32_t l1 = (sb + 51u) & ~127u;
-    return spu_coh_is_reserved ? (spu_coh_is_reserved(l0) ||
-            (l1 != l0 && spu_coh_is_reserved(l1))) : 0;
+    return fs_coh_stat_reserved_fallback_(l0, l1);
 }
 #endif
 
@@ -735,10 +744,25 @@ static int fd_alloc_dir(DIR* d)
 }
 
 /* ---- handlers ---- */
+/* Per-thread open scratch: the open handler never nests into itself, so its
+ * 2 KB path buffers and stat/magic probes can live in TLS instead of forcing
+ * a 2.3 KB stack frame and stack canary on every open. */
+struct FsOpenScratch {
+    char gpath[1024];
+    char hpath[1100];
+    unsigned char magic[4];
+#ifdef _WIN32
+    struct __stat64 st64;
+#endif
+    struct stat st;
+};
+static thread_local FsOpenScratch s_open_scratch;
+
 static void cellFsOpen(ppu_context* ctx)
 {
-    char gpath[1024], hpath[1100];
-    size_t glen = guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    char* const gpath = s_open_scratch.gpath;
+    char* const hpath = s_open_scratch.hpath;
+    size_t glen = guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof s_open_scratch.gpath);
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     const FsEnvCfg* env = fs_env();
@@ -765,10 +789,10 @@ static void cellFsOpen(ppu_context* ctx)
          * only probe the fallback if the direct path fails. Then detect NPD
          * from the fd we just opened instead of edat_is_npd's extra
          * fopen/fread/fclose pair. */
-        host_path_base_env(hpath, sizeof hpath, gpath, glen, env);
+        host_path_base_env(hpath, sizeof s_open_scratch.hpath, gpath, glen, env);
         hfd = open(hpath, oflags | O_BINARY, 0666);
         if (hfd < 0 && fs_path_needs_fallback(hpath)) {
-            ps3_vfs_ps3game_fallback(hpath, sizeof hpath);
+            ps3_vfs_ps3game_fallback(hpath, sizeof s_open_scratch.hpath);
             hfd = open(hpath, oflags | O_BINARY, 0666);
         }
         if (hfd < 0) {
@@ -778,8 +802,8 @@ static void cellFsOpen(ppu_context* ctx)
             }
 #ifdef _WIN32
             {
-                struct stat _dst;
-                if (stat(hpath, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+                struct stat* const _dst = &s_open_scratch.st;
+                if (stat(hpath, _dst) == 0 && (_dst->st_mode & S_IFMT) == S_IFDIR) {
                     ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
                     return;
                 }
@@ -787,11 +811,11 @@ static void cellFsOpen(ppu_context* ctx)
 #endif
             fs_open_fail_(gpath, hpath, ctx); return;
         }
-        unsigned char magic[4];
+        unsigned char* const magic = s_open_scratch.magic;
         int got = fs_read_magic4(hfd, magic);
         if (got == 4 && magic[0]=='N' && magic[1]=='P' && magic[2]=='D' && magic[3]==0) {
             close(hfd);
-            fs_edat_resolve_path_(hpath, sizeof hpath);
+            fs_edat_resolve_path_(hpath, sizeof s_open_scratch.hpath);
             fs_stat_gen_bump_();
             hfd = open(hpath, oflags | O_BINARY, 0666);
             if (hfd < 0) {
@@ -801,8 +825,8 @@ static void cellFsOpen(ppu_context* ctx)
                 }
 #ifdef _WIN32
                 {
-                    struct stat _dst;
-                    if (stat(hpath, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+                    struct stat* const _dst = &s_open_scratch.st;
+                    if (stat(hpath, _dst) == 0 && (_dst->st_mode & S_IFMT) == S_IFDIR) {
                         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
                         return;
                     }
@@ -818,15 +842,15 @@ static void cellFsOpen(ppu_context* ctx)
         const uint32_t fstat_gen = fs_stat_gen_load_();
 #ifdef _WIN32
         {
-            struct __stat64 _dst;
-            if (_fstat64(hfd, &_dst) == 0) {
-                if ((_dst.st_mode & S_IFMT) == S_IFDIR) {
+            struct __stat64* const _dst = &s_open_scratch.st64;
+            if (_fstat64(hfd, _dst) == 0) {
+                if ((_dst->st_mode & S_IFMT) == S_IFDIR) {
                     close(hfd);
                     ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
                     return;
                 }
                 if (fs_stat_gen_load_() == fstat_gen) {
-                    open_size = (uint64_t)_dst.st_size;
+                    open_size = (uint64_t)_dst->st_size;
                     open_size_gen = fstat_gen;
                     have_open_size = 1;
                 }
@@ -834,15 +858,15 @@ static void cellFsOpen(ppu_context* ctx)
         }
 #else
         {
-            struct stat _dst;
-            if (fstat(hfd, &_dst) == 0) {
-                if ((_dst.st_mode & S_IFMT) == S_IFDIR) {
+            struct stat* const _dst = &s_open_scratch.st;
+            if (fstat(hfd, _dst) == 0) {
+                if ((_dst->st_mode & S_IFMT) == S_IFDIR) {
                     close(hfd);
                     ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
                     return;
                 }
                 if (fs_stat_gen_load_() == fstat_gen) {
-                    open_size = (uint64_t)_dst.st_size;
+                    open_size = (uint64_t)_dst->st_size;
                     open_size_gen = fstat_gen;
                     have_open_size = 1;
                 }
@@ -852,8 +876,8 @@ static void cellFsOpen(ppu_context* ctx)
     } else {
         /* Mutating/create paths keep the eager fallback so CREAT cannot create a
          * shadow file when the PS3_GAME/USRDIR alternate already exists. */
-        host_path_env(hpath, sizeof hpath, gpath, glen, env);
-        fs_edat_resolve_path_(hpath, sizeof hpath);
+        host_path_env(hpath, sizeof s_open_scratch.hpath, gpath, glen, env);
+        fs_edat_resolve_path_(hpath, sizeof s_open_scratch.hpath);
         /* A bare device root ("/dev_bdvd") resolves to a DIRECTORY, and open() on a
          * directory fails on Windows. Real cellFsOpen answers EISDIR there, and a
          * title reads that as "the medium is mounted" -- YDKJ probes the disc this
@@ -863,8 +887,8 @@ static void cellFsOpen(ppu_context* ctx)
          * On POSIX, avoid a second path lookup by checking errno/fstat on the open fd. */
 #ifdef _WIN32
         {
-            struct stat _dst;
-            if (stat(hpath, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+            struct stat* const _dst = &s_open_scratch.st;
+            if (stat(hpath, _dst) == 0 && (_dst->st_mode & S_IFMT) == S_IFDIR) {
                 ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
                 return;
             }
@@ -883,8 +907,8 @@ static void cellFsOpen(ppu_context* ctx)
             fs_open_fail_(gpath, hpath, ctx); return;
         }
         {
-            struct stat _dst;
-            if (fstat(hfd, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+            struct stat* const _dst = &s_open_scratch.st;
+            if (fstat(hfd, _dst) == 0 && (_dst->st_mode & S_IFMT) == S_IFDIR) {
                 close(hfd);
                 ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
                 return;
@@ -910,8 +934,8 @@ static void cellFsOpen(ppu_context* ctx)
     if ((diag & FS_DIAG_READS_ANY) && strstr(gpath, ".usm") != nullptr)
         fflags |= FD_FLAG_USM;
     int movie = fs_classify_movie(gpath);
-    if (movie == 1) { fflags |= FD_FLAG_CUT; g_fs_cutscene_open++; }
-    else if (movie == 2) { fflags |= FD_FLAG_INTRO; g_fs_intro_fmv_open++; }
+    if (movie == 1) { fflags |= FD_FLAG_CUT; g_fs_cutscene_open = g_fs_cutscene_open + 1; }
+    else if (movie == 2) { fflags |= FD_FLAG_INTRO; g_fs_intro_fmv_open = g_fs_intro_fmv_open + 1; }
     if (have_open_size) {
         fflags |= FD_FLAG_SIZEVALID;
         g_fds[fd].cached_size = open_size;
@@ -1058,8 +1082,8 @@ static void cellFsClose(ppu_context* ctx)
             fs_close_usm_diag_(fd);
         fclose(slot->f); slot->f = nullptr; slot->flags = 0;
         if (fflags & FD_FLAG_DIRTY) fs_stat_gen_bump_();
-        if (fflags & FD_FLAG_CUT)   { if (g_fs_cutscene_open > 0) g_fs_cutscene_open--; }
-        if (fflags & FD_FLAG_INTRO) { if (g_fs_intro_fmv_open > 0) g_fs_intro_fmv_open--; }
+        if (fflags & FD_FLAG_CUT)   { if (g_fs_cutscene_open > 0) g_fs_cutscene_open = g_fs_cutscene_open - 1; }
+        if (fflags & FD_FLAG_INTRO) { if (g_fs_intro_fmv_open > 0) g_fs_intro_fmv_open = g_fs_intro_fmv_open - 1; }
         if (fd < g_fd_hint) g_fd_hint = fd;
     }
     ctx->gpr[3] = CELL_OK;
@@ -1365,9 +1389,10 @@ static FS_NOINLINE void write_stat_slow_(uint32_t sb, uint32_t mode, uint64_t si
     vm_write64(sb + 0x2C, 0x200);        /* blksize */
 }
 
-static inline void write_stat(uint32_t sb, uint32_t mode, uint64_t size)
+static FS_ALWAYS_INLINE void write_stat(uint32_t sb, uint32_t mode, uint64_t size)
 {
-    /* Single bulk guest store instead of eight out-of-line vm_write calls.
+    /* Bulk guest stores instead of eight out-of-line vm_write calls, without
+     * a local 52-byte array (which forced a stack frame + canary in callers).
      * Fall back to the field-wise path when out of range, on the null page,
      * while write-watch/reservation diagnostics are active, or when an SPU
      * reservation covers either cache line so coherence stays exact. */
@@ -1378,14 +1403,19 @@ static inline void write_stat(uint32_t sb, uint32_t mode, uint64_t size)
         write_stat_slow_(sb, mode, size);
         return;
     }
-    uint8_t raw[52] = {0};
+    uint8_t* dst = vm_base + sb;
     uint32_t m  = ps3_bswap32(mode);
     uint64_t s  = ps3_bswap64(size);
     uint64_t bs = ps3_bswap64(0x200);
-    memcpy(raw + 0x00, &m, sizeof(m));
-    memcpy(raw + 0x24, &s, sizeof(s));
-    memcpy(raw + 0x2C, &bs, sizeof(bs));
-    memcpy(vm_base + sb, raw, sizeof(raw));
+    uint64_t z  = 0;
+    memcpy(dst + 0x00, &m,  sizeof(m));   /* mode */
+    memcpy(dst + 0x04, &z,  4);           /* uid */
+    memcpy(dst + 0x08, &z,  4);           /* gid */
+    memcpy(dst + 0x0C, &z,  sizeof(z));   /* atime */
+    memcpy(dst + 0x14, &z,  sizeof(z));   /* mtime */
+    memcpy(dst + 0x1C, &z,  sizeof(z));   /* ctime */
+    memcpy(dst + 0x24, &s,  sizeof(s));   /* size */
+    memcpy(dst + 0x2C, &bs, sizeof(bs));  /* blksize */
 }
 
 static FS_NOINLINE void fs_stat_diag_(const FsEnvCfg* env, const char* gpath, const struct stat* st)
@@ -1473,7 +1503,7 @@ static void cellFsStat(ppu_context* ctx)
     fs_stat_slow_(ctx, sb, gsrc, glen, h, cacheable, env, stat_gen, root);
 }
 
-static FS_NOINLINE void fs_fstat_diag_(const FsEnvCfg* env, int fd, uint64_t* szp)
+static FS_NOINLINE uint64_t fs_fstat_diag_(const FsEnvCfg* env, int fd, uint64_t sz)
 {
     const uint32_t diag = env->diag;
     if (diag & FS_DIAG_CALLER) {
@@ -1482,18 +1512,19 @@ static FS_NOINLINE void fs_fstat_diag_(const FsEnvCfg* env, int fd, uint64_t* sz
         fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w);
     }
     /* FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. */
-    if ((diag & FS_DIAG_FSTAT_CAP) && env->fstat_cap > 0 && *szp > (uint64_t)env->fstat_cap) {
+    if ((diag & FS_DIAG_FSTAT_CAP) && env->fstat_cap > 0 && sz > (uint64_t)env->fstat_cap) {
         if (!env->fstat_cap_path || !*env->fstat_cap_path ||
             (g_fd_path[fd][0] && strstr(g_fd_path[fd], env->fstat_cap_path))) {
             fprintf(stderr, "[fs] fstat fd=%d size %llu -> capped %ld (FS_FSTAT_CAP)\n",
-                    fd, (unsigned long long)*szp, env->fstat_cap);
-            *szp = (uint64_t)env->fstat_cap;
+                    fd, (unsigned long long)sz, env->fstat_cap);
+            sz = (uint64_t)env->fstat_cap;
         }
     }
     if (diag & FS_DIAG_LOG) {
         static int _n=0;
-        if((_n < 12 && _n++ < 12)) fprintf(stderr,"[FSDBG] cellFsFstat(fd=%d) -> size=0x%llX\n",fd,(unsigned long long)*szp);
+        if((_n < 12 && _n++ < 12)) fprintf(stderr,"[FSDBG] cellFsFstat(fd=%d) -> size=0x%llX\n",fd,(unsigned long long)sz);
     }
+    return sz;
 }
 
 /* Cold fstat path: flush, host fstat / seek fallback, read-only cache fill
@@ -1550,7 +1581,7 @@ static FS_NOINLINE void fs_fstat_slow_(ppu_context* ctx, int fd, FsFdSlot* slot,
         }
     }
     if (FS_UNLIKELY(env->diag != 0))
-        fs_fstat_diag_(env, fd, &sz);
+        sz = fs_fstat_diag_(env, fd, sz);
     if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, sz);
     ctx->gpr[3] = CELL_OK;
 }
@@ -1569,7 +1600,7 @@ static void cellFsFstat(ppu_context* ctx)
         if (slot->size_gen == fstat_gen) {
             uint64_t sz = slot->cached_size;
             if (FS_UNLIKELY(env->diag != 0))
-                fs_fstat_diag_(env, fd, &sz);
+                sz = fs_fstat_diag_(env, fd, sz);
             if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, sz);
             ctx->gpr[3] = CELL_OK;
             return;
@@ -1606,6 +1637,21 @@ static void cellFsOpendir(ppu_context* ctx)
     ctx->gpr[3] = CELL_OK;
 }
 
+/* Cold readdir type probe for filesystems whose dirent d_type is unknown.
+ * Out of line so the common DT_DIR/DT_REG path does not reserve the 1300-byte
+ * path stack buffer or its stack canary. */
+static FS_NOINLINE uint8_t fs_dirent_type_stat_(int fd, const char* name, size_t nl)
+{
+    char full[1300]; struct stat st;
+    size_t pos = 0;
+    fs_copy_norm_len_(full, &pos, sizeof full, g_dir_path[fd], g_dir_len[fd]);
+    if (pos < sizeof full - 1) full[pos++] = '/';
+    fs_copy_norm_len_(full, &pos, sizeof full, name, nl);
+    full[pos] = 0;
+    return (stat(full, &st) == 0 && (st.st_mode & S_IFDIR))
+           ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
+}
+
 /* CellFsDirent: d_type(1) d_namlen(1) d_name[256]; total 0x102. */
 static void cellFsReaddir(ppu_context* ctx)
 {
@@ -1623,21 +1669,14 @@ static void cellFsReaddir(ppu_context* ctx)
     else if (e->d_type == DT_REG) { type = CELL_FS_TYPE_REG; need_stat = 0; }
 #endif
     size_t nl = strlen(e->d_name);
-    if (need_stat) {
-        char full[1300]; struct stat st;
-        size_t pos = 0;
-        fs_copy_norm_len_(full, &pos, sizeof full, g_dir_path[fd], g_dir_len[fd]);
-        if (pos < sizeof full - 1) full[pos++] = '/';
-        fs_copy_norm_len_(full, &pos, sizeof full, e->d_name, nl);
-        full[pos] = 0;
-        type = (stat(full, &st) == 0 && (st.st_mode & S_IFDIR))
-               ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
-    }
+    if (FS_UNLIKELY(need_stat))
+        type = fs_dirent_type_stat_(fd, e->d_name, nl);
     if (nl > 255) nl = 255;
-    vm_base[dirent + 0] = type;
-    vm_base[dirent + 1] = (uint8_t)nl;
-    if (nl) memcpy(vm_base + dirent + 2, e->d_name, nl);
-    vm_base[dirent + 2 + nl] = 0;
+    uint8_t* const vb = vm_base;
+    vb[dirent + 0] = type;
+    vb[dirent + 1] = (uint8_t)nl;
+    if (nl) memcpy(vb + dirent + 2, e->d_name, nl);
+    vb[dirent + 2 + nl] = 0;
     if (nread_ptr) vm_write64(nread_ptr, 0x102);
     ctx->gpr[3] = CELL_OK;
 }

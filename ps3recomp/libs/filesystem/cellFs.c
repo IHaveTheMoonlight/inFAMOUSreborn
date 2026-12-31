@@ -1053,6 +1053,12 @@ static inline s64 cfs_ftell64(FILE* f) { return (s64)ftello(f); }
 #endif
 
 /* NID: 0x718BF5F8 */
+typedef struct {
+    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+    int  is_ro;
+} FsOpenScratch;
+static CFS_THREAD_LOCAL FsOpenScratch s_open_scratch;
+
 s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 size)
 {
     (void)arg; (void)size;
@@ -1064,15 +1070,19 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
     if (!path || !fd || !gp)
         return CELL_EFAULT;
 
-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    int is_ro = 0;
-    if (translate_path_ex(gp, host_path, sizeof(host_path), &is_ro, NULL, 0) != 0) {
+    /* Per-thread scratch: open does not nest, so the 1 KB path buffer and
+     * the is_ro out-param need not sit on the stack or arm a stack canary. */
+    char* const host_path = s_open_scratch.host_path;
+    s_open_scratch.is_ro = 0;
+    if (translate_path_ex(gp, host_path, sizeof s_open_scratch.host_path,
+                          &s_open_scratch.is_ro, NULL, 0) != 0) {
         /* gpath(), not the raw parameter: `path` is a GUEST address, and
          * printing it as a host string faults. */
         if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
             cellfs_open_nomap_diag_(gp);
         return (s32)CELL_ENOENT;
     }
+    const int is_ro = s_open_scratch.is_ro;
 
     const int may_mutate = (flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC)) != 0 ||
                            (flags & CELL_FS_O_ACCMODE) != CELL_FS_O_RDONLY;
@@ -1449,11 +1459,9 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
     if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
         cellfs_stat_diag_log_(gp);
 
-    if (!path || !sb || !gp)
-        return CELL_EFAULT;
-
     CellFsStat* dst = (CellFsStat*)gptr(sb);
-    if (!dst) return CELL_EFAULT;
+    if (!path || !sb || !gp || !dst)
+        return CELL_EFAULT;
 
     size_t plen = 0;
     const u64 h = fs_hash_path(gp, &plen);
@@ -1657,10 +1665,34 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
     return CELL_OK;
 }
 
+#ifndef _WIN32
+/* Cold dirent type probe for filesystems that report DT_UNKNOWN. Kept out of
+ * line so the common DT_DIR/DT_REG readdir path reserves no 1 KB path buffer
+ * or stack canary. */
+static CFS_NOINLINE u8 cellfs_dirent_type_stat_(CellFsDir fd, const char* name,
+                                                size_t name_len)
+{
+    char full_path[CELL_FS_MAX_FS_PATH_LENGTH];
+    size_t hp_len = s_dirs[fd].host_path_len;
+    if (hp_len > sizeof(full_path) - 2) hp_len = sizeof(full_path) - 2;
+    memcpy(full_path, s_dirs[fd].host_path, hp_len);
+    size_t fp_len = hp_len;
+    full_path[fp_len++] = '/';
+    size_t copy = name_len;
+    if (copy > sizeof(full_path) - 1 - fp_len) copy = sizeof(full_path) - 1 - fp_len;
+    memcpy(full_path + fp_len, name, copy);
+    full_path[fp_len + copy] = '\0';
+    HOST_STAT_T hst;
+    if (HOST_STAT(full_path, &hst) == 0 && (hst.st_mode & S_IFDIR))
+        return CELL_FS_TYPE_DIRECTORY;
+    return CELL_FS_TYPE_REGULAR;
+}
+#endif
+
 /* NID: 0x9F951810 */
 s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
 {
-    if (fd < 0 || fd >= MAX_OPEN_DIRS || !s_dirs[fd].in_use)
+    if ((u32)fd >= (u32)MAX_OPEN_DIRS || !s_dirs[fd].in_use)
         return CELL_FS_ERROR_EBADF;
 
     if (!entry || !nread)
@@ -1714,21 +1746,7 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
     } else
 #endif
     {
-        char full_path[CELL_FS_MAX_FS_PATH_LENGTH];
-        size_t hp_len = s_dirs[fd].host_path_len;
-        if (hp_len > sizeof(full_path) - 2) hp_len = sizeof(full_path) - 2;
-        memcpy(full_path, s_dirs[fd].host_path, hp_len);
-        size_t fp_len = hp_len;
-        full_path[fp_len++] = '/';
-        size_t copy = name_len;
-        if (copy > sizeof(full_path) - 1 - fp_len) copy = sizeof(full_path) - 1 - fp_len;
-        memcpy(full_path + fp_len, de->d_name, copy);
-        full_path[fp_len + copy] = '\0';
-        HOST_STAT_T hst;
-        if (HOST_STAT(full_path, &hst) == 0 && (hst.st_mode & S_IFDIR))
-            ent->d_type = CELL_FS_TYPE_DIRECTORY;
-        else
-            ent->d_type = CELL_FS_TYPE_REGULAR;
+        ent->d_type = cellfs_dirent_type_stat_(fd, de->d_name, name_len);
     }
     {
         if (nl > CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1)

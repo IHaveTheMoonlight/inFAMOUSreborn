@@ -54,6 +54,12 @@ static __forceinline void rwl_store_rel64(volatile uint64_t* p, uint64_t v) { _W
 #  define RWL_FAND_RLX32(p, v)    __atomic_fetch_and((p), (v), __ATOMIC_RELAXED)
 #endif
 
+#if defined(_MSC_VER)
+#  define RWL_COLD_NOINLINE __declspec(noinline)
+#else
+#  define RWL_COLD_NOINLINE __attribute__((cold, noinline))
+#endif
+
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
@@ -64,6 +70,16 @@ static int s_rwl_alloc_hint = 0;
 static SRWLOCK s_rwl_table_lock = SRWLOCK_INIT;
 static void rwl_table_lock(void)   { AcquireSRWLockExclusive(&s_rwl_table_lock); }
 static void rwl_table_unlock(void) { ReleaseSRWLockExclusive(&s_rwl_table_lock); }
+
+/* 64-byte-padded Windows hot slots keep adjacent rwlocks' SRWLOCK/owner
+ * words off each other's cache lines. */
+typedef struct rwl_win_fast_slot {
+    uint64_t writer_tid;
+    SRWLOCK  srw;
+    int32_t  active;
+    uint8_t  pad[64 - ((sizeof(uint64_t) + sizeof(SRWLOCK) + sizeof(int32_t)) & 63)];
+} rwl_win_fast_slot;
+static RWL_ALIGN64 rwl_win_fast_slot s_rwl_win_fast[SYS_RWLOCK_MAX];
 #else
 static pthread_mutex_t s_rwl_table_lock = PTHREAD_MUTEX_INITIALIZER;
 static void rwl_table_lock(void)   { pthread_mutex_lock(&s_rwl_table_lock); }
@@ -83,18 +99,23 @@ typedef struct rwl_stripe {
     uint8_t pad[124];
 } rwl_stripe;
 
+/* Each slot is a multiple of 64 bytes and starts 64B-aligned:
+ *   line 0: active + writer_flag (read by every rlock/runlock)
+ *   line 1: writer_tid (written only by the writer; no reader line bounce)
+ *   then the wait_lock/cond/counters and 128B reader stripes. */
 typedef struct rwl_fast_slot {
     int32_t  active;
-    int32_t  initialized;
     uint32_t writer_flag;
-    int32_t  writer_waiters;
+    uint8_t  pad_hot[56];
     uint64_t writer_tid;
-    int32_t  reader_waiters;
-    uint8_t  pad0[36];
+    uint8_t  pad_tid[56];
     pthread_mutex_t wait_lock;
     pthread_cond_t  writer_cv;
     pthread_cond_t  reader_cv;
-    uint8_t  pad1[64 - ((sizeof(pthread_mutex_t) + 2 * sizeof(pthread_cond_t)) & 63)];
+    int32_t  writer_waiters;
+    int32_t  reader_waiters;
+    int32_t  initialized;
+    uint8_t  pad_cold[64 - ((sizeof(pthread_mutex_t) + 2 * sizeof(pthread_cond_t) + 3 * sizeof(int32_t)) & 63)];
     rwl_stripe stripes[RWL_STRIPES];
 } rwl_fast_slot;
 
@@ -113,7 +134,7 @@ static inline int rwl_has_readers(const rwl_fast_slot* s)
     return 0;
 }
 
-static void rwl_notify_writer(rwl_fast_slot* s)
+static RWL_COLD_NOINLINE void rwl_notify_writer(rwl_fast_slot* s)
 {
     pthread_mutex_lock(&s->wait_lock);
     /* Broadcast (not signal): both a draining writer and queued writers share
@@ -122,7 +143,7 @@ static void rwl_notify_writer(rwl_fast_slot* s)
     pthread_mutex_unlock(&s->wait_lock);
 }
 
-static void rwl_wake_waiters(rwl_fast_slot* s)
+static RWL_COLD_NOINLINE void rwl_wake_waiters(rwl_fast_slot* s)
 {
     pthread_mutex_lock(&s->wait_lock);
     if (s->writer_waiters > 0)      pthread_cond_signal(&s->writer_cv);
@@ -130,7 +151,7 @@ static void rwl_wake_waiters(rwl_fast_slot* s)
     pthread_mutex_unlock(&s->wait_lock);
 }
 
-static int64_t rwl_rlock_slow(rwl_fast_slot* s, uint32_t stripe)
+static RWL_COLD_NOINLINE int64_t rwl_rlock_slow(rwl_fast_slot* s, uint32_t stripe)
 {
     for (;;) {
         pthread_mutex_lock(&s->wait_lock);
@@ -154,7 +175,7 @@ static int64_t rwl_rlock_slow(rwl_fast_slot* s, uint32_t stripe)
     }
 }
 
-static int64_t rwl_wlock_drain(rwl_fast_slot* s, uint64_t caller_tid)
+static RWL_COLD_NOINLINE int64_t rwl_wlock_drain(rwl_fast_slot* s, uint64_t caller_tid)
 {
     pthread_mutex_lock(&s->wait_lock);
     s->writer_waiters++;
@@ -168,7 +189,7 @@ static int64_t rwl_wlock_drain(rwl_fast_slot* s, uint64_t caller_tid)
     return CELL_OK;
 }
 
-static int64_t rwl_wlock_slow(rwl_fast_slot* s, uint64_t caller_tid)
+static RWL_COLD_NOINLINE int64_t rwl_wlock_slow(rwl_fast_slot* s, uint64_t caller_tid)
 {
     pthread_mutex_lock(&s->wait_lock);
     s->writer_waiters++;
@@ -242,7 +263,7 @@ int64_t sys_rwlock_create(ppu_context* ctx)
         int i = start + k;
         if (i >= SYS_RWLOCK_MAX) i -= SYS_RWLOCK_MAX;
 #ifdef _WIN32
-        if (!RWL_LOAD_ACQ32(&g_sys_rwlocks[i].active)) { slot = i; break; }
+        if (!RWL_LOAD_ACQ32(&s_rwl_win_fast[i].active)) { slot = i; break; }
 #else
         if (!RWL_LOAD_RLX32(&s_rwl_fast[i].active)) { slot = i; break; }
 #endif
@@ -258,6 +279,10 @@ int64_t sys_rwlock_create(ppu_context* ctx)
     memcpy(r->name, name, 8);
 
 #ifdef _WIN32
+    rwl_win_fast_slot* ws = &s_rwl_win_fast[slot];
+    InitializeSRWLock(&ws->srw);
+    RWL_STORE_REL64(&ws->writer_tid, 0);
+    RWL_STORE_REL32(&ws->active, 1);
     InitializeSRWLock(&r->srw);
     r->readers = 0;
     r->writer  = 0;
@@ -303,10 +328,12 @@ int64_t sys_rwlock_destroy(ppu_context* ctx)
 
     sys_rwlock_info* r = &g_sys_rwlocks[slot];
 #ifdef _WIN32
-    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&r->active))) {
+    rwl_win_fast_slot* ws = &s_rwl_win_fast[slot];
+    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&ws->active))) {
         rwl_table_unlock();
         return (int64_t)(int32_t)CELL_ESRCH;
     }
+    RWL_STORE_REL32(&ws->active, 0);
     RWL_STORE_REL32(&r->active, 0);
 #else
     rwl_fast_slot* s = &s_rwl_fast[slot];
@@ -332,10 +359,10 @@ int64_t sys_rwlock_rlock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
 #ifdef _WIN32
-    sys_rwlock_info* r = &g_sys_rwlocks[rwlock_id - 1];
-    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&r->active)))
+    rwl_win_fast_slot* s = &s_rwl_win_fast[rwlock_id - 1];
+    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
-    AcquireSRWLockShared(&r->srw);
+    AcquireSRWLockShared(&s->srw);
     return CELL_OK;
 #else
     rwl_fast_slot* s = &s_rwl_fast[rwlock_id - 1];
@@ -364,10 +391,10 @@ int64_t sys_rwlock_tryrlock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
 #ifdef _WIN32
-    sys_rwlock_info* r = &g_sys_rwlocks[rwlock_id - 1];
-    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&r->active)))
+    rwl_win_fast_slot* s = &s_rwl_win_fast[rwlock_id - 1];
+    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
-    if (!TryAcquireSRWLockShared(&r->srw))
+    if (!TryAcquireSRWLockShared(&s->srw))
         return (int64_t)(int32_t)CELL_EBUSY;
     return CELL_OK;
 #else
@@ -397,10 +424,10 @@ int64_t sys_rwlock_runlock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
 #ifdef _WIN32
-    sys_rwlock_info* r = &g_sys_rwlocks[rwlock_id - 1];
-    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&r->active)))
+    rwl_win_fast_slot* s = &s_rwl_win_fast[rwlock_id - 1];
+    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
-    ReleaseSRWLockShared(&r->srw);
+    ReleaseSRWLockShared(&s->srw);
     return CELL_OK;
 #else
     rwl_fast_slot* s = &s_rwl_fast[rwlock_id - 1];
@@ -423,13 +450,13 @@ int64_t sys_rwlock_wlock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
 #ifdef _WIN32
-    sys_rwlock_info* r = &g_sys_rwlocks[rwlock_id - 1];
-    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&r->active)))
+    rwl_win_fast_slot* s = &s_rwl_win_fast[rwlock_id - 1];
+    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
-    if (RWL_LOAD_ACQ64(&r->writer_tid) == ctx->thread_id)
+    if (RWL_LOAD_ACQ64(&s->writer_tid) == ctx->thread_id)
         return (int64_t)(int32_t)CELL_EDEADLK;
-    AcquireSRWLockExclusive(&r->srw);
-    RWL_STORE_REL64(&r->writer_tid, ctx->thread_id);
+    AcquireSRWLockExclusive(&s->srw);
+    RWL_STORE_REL64(&s->writer_tid, ctx->thread_id);
     return CELL_OK;
 #else
     rwl_fast_slot* s = &s_rwl_fast[rwlock_id - 1];
@@ -461,14 +488,14 @@ int64_t sys_rwlock_trywlock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
 #ifdef _WIN32
-    sys_rwlock_info* r = &g_sys_rwlocks[rwlock_id - 1];
-    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&r->active)))
+    rwl_win_fast_slot* s = &s_rwl_win_fast[rwlock_id - 1];
+    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
-    if (RWL_LOAD_ACQ64(&r->writer_tid) == ctx->thread_id)
+    if (RWL_LOAD_ACQ64(&s->writer_tid) == ctx->thread_id)
         return (int64_t)(int32_t)CELL_EDEADLK;
-    if (!TryAcquireSRWLockExclusive(&r->srw))
+    if (!TryAcquireSRWLockExclusive(&s->srw))
         return (int64_t)(int32_t)CELL_EBUSY;
-    RWL_STORE_REL64(&r->writer_tid, ctx->thread_id);
+    RWL_STORE_REL64(&s->writer_tid, ctx->thread_id);
     return CELL_OK;
 #else
     rwl_fast_slot* s = &s_rwl_fast[rwlock_id - 1];
@@ -499,13 +526,13 @@ int64_t sys_rwlock_wunlock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
 #ifdef _WIN32
-    sys_rwlock_info* r = &g_sys_rwlocks[rwlock_id - 1];
-    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&r->active)))
+    rwl_win_fast_slot* s = &s_rwl_win_fast[rwlock_id - 1];
+    if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
-    if (RWL_LOAD_ACQ64(&r->writer_tid) != ctx->thread_id)
+    if (RWL_LOAD_ACQ64(&s->writer_tid) != ctx->thread_id)
         return (int64_t)(int32_t)CELL_EPERM;
-    RWL_STORE_REL64(&r->writer_tid, 0);
-    ReleaseSRWLockExclusive(&r->srw);
+    RWL_STORE_REL64(&s->writer_tid, 0);
+    ReleaseSRWLockExclusive(&s->srw);
     return CELL_OK;
 #else
     rwl_fast_slot* s = &s_rwl_fast[rwlock_id - 1];

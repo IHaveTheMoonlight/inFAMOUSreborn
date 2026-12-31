@@ -61,6 +61,12 @@ static __forceinline int sem_cas_sc32(volatile int32_t* p, int32_t* exp, int32_t
 #  define SEM_FAND_RLX32(p, v)    __atomic_fetch_and((p), (v), __ATOMIC_RELAXED)
 #endif
 
+#if defined(_MSC_VER)
+#  define SEM_COLD_NOINLINE __declspec(noinline)
+#else
+#  define SEM_COLD_NOINLINE __attribute__((cold, noinline))
+#endif
+
 /* All diagnostic environment checks are resolved once into a single bitmask:
  * steady-state wait/post/trywait paths only touch one cached word (and the
  * POST_LOG bit even self-clears after its first-40 / 60000 line budget). */
@@ -81,7 +87,7 @@ static int32_t s_sem_flags = 0;
 static int32_t s_sem_post_log_n = 0;
 static int s_sem_alloc_hint = 0;
 
-static void sem_init_flags_impl(void)
+static SEM_COLD_NOINLINE void sem_init_flags_impl(void)
 {
     int32_t f = SEM_FLAG_INIT | SEM_FLAG_POST_LOG;
     if (getenv("SEM_ERRDBG"))      f |= SEM_FLAG_ERRDBG;
@@ -132,11 +138,17 @@ static inline int32_t sem_get_flags(void)
 }
 #endif
 
-/* 64-byte-aligned waiter counts for lock-free fast-path semaphores:
- * zero Zen 2 false sharing and zero mutex/futex traffic when uncontended. */
+/* 64-byte-aligned hot semaphore slots: the canonical count/limits and the
+ * Dekker waiter word live in the cache-line-padded sidecar, so adjacent
+ * semaphores never bounce the public g_sys_semaphores[] metadata lines on
+ * the lock-free wait/post/trywait fast paths. g_sys_semaphores[].value is
+ * kept as a diagnostic mirror (updated on create/get_value and contention). */
 typedef struct sem_fast_slot {
+    int32_t value;
+    int32_t active;
+    int32_t max_value;
     int32_t waiters;
-    uint8_t pad[60];
+    uint8_t pad[48];
 } sem_fast_slot;
 static SEM_ALIGN64 sem_fast_slot s_sem_fast[SYS_SEMAPHORE_MAX];
 
@@ -227,17 +239,21 @@ void lbp_hang_census(void)
         for (uint32_t o = 0; o <= 0x34; o += 4) fprintf(stderr, " +%02X=%08X", o, read_be32(q + o));
         fprintf(stderr, "\n");
         if (sem >= 1 && sem <= SYS_SEMAPHORE_MAX) {
-            sys_semaphore_info* qs = &g_sys_semaphores[sem - 1];
+            sem_fast_slot* qf = &s_sem_fast[sem - 1];
+            int32_t qv = SEM_LOAD_RLX32(&qf->value);
             fprintf(stderr, "[HANGCENSUS]   sem=%u runtime: active=%d value=%d max=%d\n",
-                    sem, qs->active, qs->value, qs->max_value);
+                    sem, SEM_LOAD_RLX32(&qf->active), qv, SEM_LOAD_RLX32(&qf->max_value));
 #ifdef _WIN32
+            sys_semaphore_info* qs = &g_sys_semaphores[sem - 1];
             /* POKESEM experiment: if the guest queue holds more items than the
              * semaphore has been posted for, the wakeup was lost -- post the
              * deficit and see whether the consumer drains it and the load proceeds. */
-            if (poke && qs->active && (int)cnt > qs->value) {
-                int deficit = (int)cnt - qs->value;
+            if (poke && SEM_LOAD_RLX32(&qf->active) && (int)cnt > qv) {
+                int deficit = (int)cnt - qv;
                 EnterCriticalSection(&qs->value_lock);
-                qs->value += deficit;
+                qv = SEM_LOAD_SC32(&qf->value) + deficit;
+                SEM_STORE_REL32(&qf->value, qv);
+                SEM_STORE_REL32(&qs->value, qv);
                 LeaveCriticalSection(&qs->value_lock);
                 ReleaseSemaphore(qs->sem_handle, deficit, NULL);
                 fprintf(stderr, "[HANGCENSUS]   *** POKED sem=%u by %d (count=%u > value) ***\n",
@@ -255,9 +271,14 @@ void lbp_hang_census(void)
         static int done_pk = 0;
         if (!done_pk) { done_pk = 1;
           int id = atoi(pk);
-          if (id >= 1 && id <= SYS_SEMAPHORE_MAX && g_sys_semaphores[id-1].active) {
+          if (id >= 1 && id <= SYS_SEMAPHORE_MAX && SEM_LOAD_RLX32(&s_sem_fast[id-1].active)) {
+            sem_fast_slot* pf = &s_sem_fast[id-1];
             sys_semaphore_info* ps = &g_sys_semaphores[id-1];
-            EnterCriticalSection(&ps->value_lock); ps->value += 1; LeaveCriticalSection(&ps->value_lock);
+            EnterCriticalSection(&ps->value_lock);
+            int32_t nv = SEM_LOAD_SC32(&pf->value) + 1;
+            SEM_STORE_REL32(&pf->value, nv);
+            SEM_STORE_REL32(&ps->value, nv);
+            LeaveCriticalSection(&ps->value_lock);
             ReleaseSemaphore(ps->sem_handle, 1, NULL);
             fprintf(stderr, "[HANGCENSUS] *** FORCE-POSTED sem=%d by 1 (POKE7 test) ***\n", id);
           }
@@ -291,20 +312,31 @@ void lbp_unstick_once(void)
         uint32_t q   = read_be32(mgr + qoff[i]);
         uint32_t cnt = read_be32(q + 0x04);
         uint32_t sem = read_be32(q + 0x30);
-        if (sem >= 1 && sem <= SYS_SEMAPHORE_MAX && g_sys_semaphores[sem-1].active) {
+        if (sem >= 1 && sem <= SYS_SEMAPHORE_MAX && SEM_LOAD_RLX32(&s_sem_fast[sem-1].active)) {
+            sem_fast_slot* pf = &s_sem_fast[sem-1];
             sys_semaphore_info* ps = &g_sys_semaphores[sem-1];
-            if ((int)cnt > ps->value) {
-                int d = (int)cnt - ps->value;
-                EnterCriticalSection(&ps->value_lock); ps->value += d; LeaveCriticalSection(&ps->value_lock);
+            int32_t pv = SEM_LOAD_RLX32(&pf->value);
+            if ((int)cnt > pv) {
+                int d = (int)cnt - pv;
+                EnterCriticalSection(&ps->value_lock);
+                pv = SEM_LOAD_SC32(&pf->value) + d;
+                SEM_STORE_REL32(&pf->value, pv);
+                SEM_STORE_REL32(&ps->value, pv);
+                LeaveCriticalSection(&ps->value_lock);
                 ReleaseSemaphore(ps->sem_handle, d, NULL);
             }
         }
     }
     /* nudge the completion sem (id 7) so tid0 re-evaluates the load predicate */
-    if (g_sys_semaphores[7-1].active) {
+    if (SEM_LOAD_RLX32(&s_sem_fast[7-1].active)) {
+        sem_fast_slot* pf = &s_sem_fast[7-1];
         sys_semaphore_info* ps = &g_sys_semaphores[7-1];
-        if (ps->value < 2) {
-            EnterCriticalSection(&ps->value_lock); ps->value += 1; LeaveCriticalSection(&ps->value_lock);
+        if (SEM_LOAD_RLX32(&pf->value) < 2) {
+            EnterCriticalSection(&ps->value_lock);
+            int32_t nv = SEM_LOAD_SC32(&pf->value) + 1;
+            SEM_STORE_REL32(&pf->value, nv);
+            SEM_STORE_REL32(&ps->value, nv);
+            LeaveCriticalSection(&ps->value_lock);
             ReleaseSemaphore(ps->sem_handle, 1, NULL);
         }
     }
@@ -323,7 +355,7 @@ void lbp_unstick_once(void)
  * itself says nothing; what matters is where the guest READ it from, so dump the
  * caller and every register that looks like a guest pointer. Deduped by (id, lr)
  * because such a caller is invariably spinning. */
-static void sem_report_bad_id(ppu_context* ctx, uint32_t sem_id, const char* op, int32_t flags)
+static SEM_COLD_NOINLINE void sem_report_bad_id(ppu_context* ctx, uint32_t sem_id, const char* op, int32_t flags)
 {
     if (!(flags & SEM_FLAG_BADID)) return;
     static uint64_t seen[32]; static int nseen = 0;
@@ -368,7 +400,7 @@ int64_t sys_semaphore_create(ppu_context* ctx)
     int start = s_sem_alloc_hint;
     for (int n = 0; n < SYS_SEMAPHORE_MAX; n++) {
         int i = (start + n) & (SYS_SEMAPHORE_MAX - 1);
-        if (!g_sys_semaphores[i].active) { slot = i; break; }
+        if (!SEM_LOAD_RLX32(&s_sem_fast[i].active)) { slot = i; break; }
     }
     if (slot < 0) {
         sem_table_unlock();
@@ -377,8 +409,12 @@ int64_t sys_semaphore_create(ppu_context* ctx)
     s_sem_alloc_hint = (slot + 1) & (SYS_SEMAPHORE_MAX - 1);
 
     sys_semaphore_info* s = &g_sys_semaphores[slot];
+    sem_fast_slot* fs = &s_sem_fast[slot];
     memset(s, 0, sizeof(*s));
-    SEM_STORE_REL32(&s_sem_fast[slot].waiters, 0);
+    SEM_STORE_RLX32(&fs->active, 0);
+    SEM_STORE_RLX32(&fs->waiters, 0);
+    SEM_STORE_RLX32(&fs->max_value, max_val);
+    SEM_STORE_REL32(&fs->value, initial);
     SEM_STORE_REL32(&s->value, initial);
     s->max_value = max_val;
     s->protocol = protocol;
@@ -396,6 +432,7 @@ int64_t sys_semaphore_create(ppu_context* ctx)
     pthread_mutex_init(&s->mtx, NULL);
     pthread_cond_init(&s->cv, NULL);
 #endif
+    SEM_STORE_REL32(&fs->active, 1);
     SEM_STORE_REL32(&s->active, 1);
 
     uint32_t sem_id = (uint32_t)(slot + 1);
@@ -433,11 +470,13 @@ int64_t sys_semaphore_destroy(ppu_context* ctx)
 
     int slot = (int)(sem_id - 1);
     sys_semaphore_info* s = &g_sys_semaphores[slot];
-    if (!s->active) {
+    sem_fast_slot* fs = &s_sem_fast[slot];
+    if (!SEM_LOAD_RLX32(&fs->active)) {
         sem_table_unlock();
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
+    SEM_STORE_REL32(&fs->active, 0);
     SEM_STORE_REL32(&s->active, 0);
     if (slot < s_sem_alloc_hint) s_sem_alloc_hint = slot;
 #ifdef _WIN32
@@ -458,97 +497,160 @@ int64_t sys_semaphore_destroy(ppu_context* ctx)
  * r3 = sem_id
  * r4 = timeout_usec (0 = infinite)
  * -----------------------------------------------------------------------*/
+static SEM_COLD_NOINLINE void sem_diag_wait_err(ppu_context* ctx, int64_t r)
+{
+    static int n = 0;
+    if (SEM_LOAD_RLX32(&n) < 12 && SEM_FADD_RLX32(&n, 1) < 12)
+        fprintf(stderr, "[sem] wait(sem=%u) -> %lld%c",
+                (unsigned)ctx->gpr[3], (long long)r, 10);
+}
+
+static SEM_COLD_NOINLINE void sem_diag_waitdbg(ppu_context* ctx)
+{
+    static int _n = 0;
+    if (SEM_LOAD_RLX32(&_n) < 20 && SEM_FADD_RLX32(&_n, 1) < 20)
+        fprintf(stderr, "[sem] wait(id=%u) tid=%llu%c", (unsigned)ctx->gpr[3],
+                (unsigned long long)ctx->thread_id, 10);
+}
+
+static SEM_COLD_NOINLINE void sem_diag_wait_enter(ppu_context* ctx, uint32_t sem_id,
+                                                  uint64_t timeout_us, int32_t flags)
+{
+    if (flags & SEM_FLAG_TID) {
+        static int _n = 0;
+        if (SEM_LOAD_RLX32(&_n) < 60000 && SEM_FADD_RLX32(&_n, 1) < 60000)
+            fprintf(stderr, "[WAIT tid=%llu] semaphore_wait(sem=%u timeout=%llu cia=0x%08X lr=0x%08X)\n",
+                    (unsigned long long)ctx->thread_id, sem_id, (unsigned long long)timeout_us,
+                    (unsigned)ctx->cia, (unsigned)ctx->lr);
+    } else if (flags & SEM_FLAG_VERBOSE) {
+        fprintf(stderr, "[WAIT] semaphore_wait(sem=%u timeout=%llu)\n", sem_id, (unsigned long long)timeout_us);
+    }
+    if (flags & SEM_FLAG_BC) {
+        static int w = 0;
+        if ((SEM_FADD_RLX32(&w, 1) + 1) % 500 == 0) {
+            extern void lbp_breadcrumb_dump(const char*);
+            lbp_breadcrumb_dump("semwait");
+        }
+    }
+    if (sem_id == 7 && ctx->thread_id == 0 && (flags & SEM_FLAG_CHAIN)) {
+        static int _c = 0;
+        if (SEM_LOAD_RLX32(&_c) < 2 && SEM_FADD_RLX32(&_c, 1) < 2) {
+            extern void ppu_log_host_chain(const char*);
+            ppu_log_host_chain("sem7-wait-tid0");
+        }
+    }
+}
+
+static SEM_COLD_NOINLINE void sem_diag_trywait_inactive(uint32_t sem_id, int32_t value, int32_t max_value)
+{
+    static int _n = 0;
+    if (SEM_LOAD_RLX32(&_n) < 6 && SEM_FADD_RLX32(&_n, 1) < 6)
+        fprintf(stderr, "[sem] post(id=%u) -> ESRCH: slot inactive"
+                        " (value=%d max=%d)%c",
+                sem_id, value, max_value, 10);
+}
+
+static SEM_COLD_NOINLINE void sem_diag_post(ppu_context* ctx, uint32_t sem_id,
+                                            int32_t count, int32_t flags)
+{
+    if (flags & SEM_FLAG_POST_LOG) {
+        const int tid_on = (flags & SEM_FLAG_TID) != 0;
+        const int limit  = tid_on ? 60000 : 40;
+        int idx = SEM_FADD_RLX32(&s_sem_post_log_n, 1);
+        if (SEM_LIKELY(idx < limit)) {
+            if (tid_on)
+                fprintf(stderr, "[WAKE tid=%llu] semaphore_post(sem=%u count=%d)\n",
+                        (unsigned long long)ctx->thread_id, sem_id, count);
+            else
+                fprintf(stderr, "[WAKE] semaphore_post(sem=%u count=%d)\n", sem_id, count);
+        } else {
+            SEM_FAND_RLX32(&s_sem_flags, ~(int32_t)SEM_FLAG_POST_LOG);
+        }
+    }
+    if (sem_id == 3 && (flags & SEM_FLAG_CHAIN)) {
+        static int _c = 0;
+        if (SEM_LOAD_RLX32(&_c) < 3 && SEM_FADD_RLX32(&_c, 1) < 3) {
+            extern void ppu_log_host_chain(const char*);
+            fprintf(stderr, "[SEMCHAIN] sem=3 post by tid=%llu\n", (unsigned long long)ctx->thread_id);
+            ppu_log_host_chain("sem3-post");
+        }
+    }
+}
+
+static SEM_COLD_NOINLINE void sem_diag_overflow(uint32_t sem_id, int32_t v,
+                                                int32_t count, int32_t max_v)
+{
+    static int _n = 0;
+    if (SEM_LOAD_RLX32(&_n) < 6 && SEM_FADD_RLX32(&_n, 1) < 6)
+        fprintf(stderr, "[SEMTRACE] post OVERFLOW id=%u value=%d+%d > max=%d\n",
+                sem_id, v, count, max_v);
+}
+
 static int64_t sys_semaphore_wait_impl(ppu_context* ctx, int32_t flags);
 int64_t sys_semaphore_wait(ppu_context* ctx)
 {
     const int32_t flags = sem_get_flags();
     int64_t r = sys_semaphore_wait_impl(ctx, flags);
-    if (SEM_UNLIKELY((flags & SEM_FLAG_ERRDBG) && r)) {
-        static int n = 0;
-        if (SEM_LOAD_RLX32(&n) < 12 && SEM_FADD_RLX32(&n, 1) < 12)
-            fprintf(stderr, "[sem] wait(sem=%u) -> %lld%c",
-                    (unsigned)ctx->gpr[3], (long long)r, 10);
-    }
+    if (SEM_UNLIKELY((flags & SEM_FLAG_ERRDBG) && r))
+        sem_diag_wait_err(ctx, r);
     return r;
 }
 static int64_t sys_semaphore_wait_impl(ppu_context* ctx, int32_t flags)
 {
-    if (SEM_UNLIKELY(flags & SEM_FLAG_WAITDBG)) {
-        static int _n = 0;
-        if (SEM_LOAD_RLX32(&_n) < 20 && SEM_FADD_RLX32(&_n, 1) < 20)
-            fprintf(stderr, "[sem] wait(id=%u) tid=%llu%c", (unsigned)ctx->gpr[3],
-                    (unsigned long long)ctx->thread_id, 10);
-    }
+    if (SEM_UNLIKELY(flags & SEM_FLAG_WAITDBG))
+        sem_diag_waitdbg(ctx);
     uint32_t sem_id     = LV2_ARG_U32(ctx, 0);
     uint64_t timeout_us = LV2_ARG_U64(ctx, 1);
-    { extern void ps3_spu_job_complete_pending(void); ps3_spu_job_complete_pending(); }
-    if (SEM_UNLIKELY(flags & (SEM_FLAG_TID | SEM_FLAG_VERBOSE | SEM_FLAG_BC | SEM_FLAG_CHAIN))) {
-        if (flags & SEM_FLAG_TID) {
-            static int _n = 0;
-            if (SEM_LOAD_RLX32(&_n) < 60000 && SEM_FADD_RLX32(&_n, 1) < 60000)
-                fprintf(stderr, "[WAIT tid=%llu] semaphore_wait(sem=%u timeout=%llu cia=0x%08X lr=0x%08X)\n",
-                        (unsigned long long)ctx->thread_id, sem_id, (unsigned long long)timeout_us,
-                        (unsigned)ctx->cia, (unsigned)ctx->lr);
-        } else if (flags & SEM_FLAG_VERBOSE) {
-            fprintf(stderr, "[WAIT] semaphore_wait(sem=%u timeout=%llu)\n", sem_id, (unsigned long long)timeout_us);
-        }
-        if (flags & SEM_FLAG_BC) {
-            static int w = 0;
-            if ((SEM_FADD_RLX32(&w, 1) + 1) % 500 == 0) {
-                extern void lbp_breadcrumb_dump(const char*);
-                lbp_breadcrumb_dump("semwait");
-            }
-        }
-        if (sem_id == 7 && ctx->thread_id == 0 && (flags & SEM_FLAG_CHAIN)) {
-            static int _c = 0;
-            if (SEM_LOAD_RLX32(&_c) < 2 && SEM_FADD_RLX32(&_c, 1) < 2) {
-                extern void ppu_log_host_chain(const char*);
-                ppu_log_host_chain("sem7-wait-tid0");
-            }
-        }
-    }
+    if (SEM_UNLIKELY(flags & (SEM_FLAG_TID | SEM_FLAG_VERBOSE | SEM_FLAG_BC | SEM_FLAG_CHAIN)))
+        sem_diag_wait_enter(ctx, sem_id, timeout_us, flags);
     if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX)) {
         sem_report_bad_id(ctx, sem_id, "wait", flags);
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
-    sys_semaphore_info* s = &g_sys_semaphores[sem_id - 1];
-    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&s->active)))
+    sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
+    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
 
     /* Lock-free fast path: acquire a token directly without touching mtx/cv. */
     {
-        int32_t v = SEM_LOAD_RLX32(&s->value);
+        int32_t v = SEM_LOAD_RLX32(&fs->value);
         while (v > 0) {
-            if (SEM_CAS_AR32(&s->value, &v, v - 1))
+            if (SEM_CAS_AR32(&fs->value, &v, v - 1))
                 return CELL_OK;
         }
         /* Brief read-only pause spin catches active cross-core producers without
          * paying a futex_wait/futex_wake roundtrip (~1.2 us on Zen 2). */
         for (int sp = 0; sp < 32; sp++) {
             SEM_PAUSE();
-            v = SEM_LOAD_RLX32(&s->value);
-            if (v > 0 && SEM_CAS_AR32(&s->value, &v, v - 1))
+            v = SEM_LOAD_RLX32(&fs->value);
+            if (v > 0 && SEM_CAS_AR32(&fs->value, &v, v - 1))
                 return CELL_OK;
         }
     }
 
-    sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
+    /* Slow path only: let a port complete pending SPU jobs and refresh the
+     * public diagnostic mirror; the uncontended fast path stays call-free. */
+    { extern void ps3_spu_job_complete_pending(void); ps3_spu_job_complete_pending(); }
+    sys_semaphore_info* s = &g_sys_semaphores[sem_id - 1];
+    SEM_STORE_REL32(&s->value, SEM_LOAD_RLX32(&fs->value));
 #ifdef _WIN32
     int64_t deadline = (timeout_us > 0) ? lv2_usec_deadline(timeout_us) : 0;
     for (;;) {
         EnterCriticalSection(&s->value_lock);
         SEM_ADD_SC32(&fs->waiters, 1);
-        int32_t v = SEM_LOAD_SC32(&s->value);
+        int32_t v = SEM_LOAD_SC32(&fs->value);
         while (v > 0) {
-            if (SEM_CAS_AR32(&s->value, &v, v - 1)) {
+            if (SEM_CAS_AR32(&fs->value, &v, v - 1)) {
                 SEM_SUB_REL32(&fs->waiters, 1);
+                SEM_STORE_REL32(&s->value, SEM_LOAD_RLX32(&fs->value));
                 LeaveCriticalSection(&s->value_lock);
                 return CELL_OK;
             }
         }
         if (timeout_us > 0 && lv2_deadline_passed(deadline)) {
             SEM_SUB_REL32(&fs->waiters, 1);
+            SEM_STORE_REL32(&s->value, SEM_LOAD_RLX32(&fs->value));
             LeaveCriticalSection(&s->value_lock);
             return (int64_t)(int32_t)CELL_ETIMEDOUT;
         }
@@ -570,9 +672,9 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx, int32_t flags)
 
     if (timeout_us == 0) {
         for (;;) {
-            int32_t v = SEM_LOAD_SC32(&s->value);
+            int32_t v = SEM_LOAD_SC32(&fs->value);
             if (v > 0) {
-                if (SEM_CAS_AR32(&s->value, &v, v - 1))
+                if (SEM_CAS_AR32(&fs->value, &v, v - 1))
                     break;
                 continue;
             }
@@ -588,9 +690,9 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx, int32_t flags)
             ts.tv_nsec -= 1000000000L;
         }
         for (;;) {
-            int32_t v = SEM_LOAD_SC32(&s->value);
+            int32_t v = SEM_LOAD_SC32(&fs->value);
             if (v > 0) {
-                if (SEM_CAS_AR32(&s->value, &v, v - 1))
+                if (SEM_CAS_AR32(&fs->value, &v, v - 1))
                     break;
                 continue;
             }
@@ -598,6 +700,7 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx, int32_t flags)
             if (rc == ETIMEDOUT) {
                 s->waiters--;
                 SEM_SUB_REL32(&fs->waiters, 1);
+                SEM_STORE_REL32(&s->value, SEM_LOAD_RLX32(&fs->value));
                 pthread_mutex_unlock(&s->mtx);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
@@ -606,6 +709,7 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx, int32_t flags)
 
     s->waiters--;
     SEM_SUB_REL32(&fs->waiters, 1);
+    SEM_STORE_REL32(&s->value, SEM_LOAD_RLX32(&fs->value));
     pthread_mutex_unlock(&s->mtx);
 #endif
 
@@ -620,29 +724,28 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx, int32_t flags)
 int64_t sys_semaphore_trywait(ppu_context* ctx)
 {
     uint32_t sem_id = LV2_ARG_U32(ctx, 0);
-    { extern void ps3_spu_job_complete_pending(void); ps3_spu_job_complete_pending(); }
 
     if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX)) {
         sem_report_bad_id(ctx, sem_id, "trywait", sem_get_flags());
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
-    sys_semaphore_info* s = &g_sys_semaphores[sem_id - 1];
-    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&s->active))) {
-        static int _n = 0;
-        if (SEM_LOAD_RLX32(&_n) < 6 && SEM_FADD_RLX32(&_n, 1) < 6)
-            fprintf(stderr, "[sem] post(id=%u) -> ESRCH: slot inactive"
-                            " (value=%d max=%d)%c",
-                    sem_id, SEM_LOAD_RLX32(&s->value), s->max_value, 10);
+    sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
+    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active))) {
+        sem_diag_trywait_inactive(sem_id, SEM_LOAD_RLX32(&fs->value),
+                                  SEM_LOAD_RLX32(&fs->max_value));
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
     /* Fully lock-free trywait: single CAS when token available, zero lock on empty. */
-    int32_t v = SEM_LOAD_RLX32(&s->value);
+    int32_t v = SEM_LOAD_RLX32(&fs->value);
     while (v > 0) {
-        if (SEM_CAS_AR32(&s->value, &v, v - 1))
+        if (SEM_CAS_AR32(&fs->value, &v, v - 1))
             return CELL_OK;
     }
+    /* Failed poll: let a port complete pending SPU jobs; the success path
+     * above stays free of the external hook call. */
+    { extern void ps3_spu_job_complete_pending(void); ps3_spu_job_complete_pending(); }
     return (int64_t)(int32_t)CELL_EBUSY;
 }
 
@@ -658,28 +761,8 @@ int64_t sys_semaphore_post(ppu_context* ctx)
     int32_t  count  = LV2_ARG_S32(ctx, 1);
     const int32_t flags = sem_get_flags();
 
-    if (SEM_UNLIKELY(flags & SEM_FLAG_POST_LOG)) {
-        const int tid_on = (flags & SEM_FLAG_TID) != 0;
-        const int limit  = tid_on ? 60000 : 40;
-        int idx = SEM_FADD_RLX32(&s_sem_post_log_n, 1);
-        if (SEM_LIKELY(idx < limit)) {
-            if (tid_on)
-                fprintf(stderr, "[WAKE tid=%llu] semaphore_post(sem=%u count=%d)\n",
-                        (unsigned long long)ctx->thread_id, sem_id, count);
-            else
-                fprintf(stderr, "[WAKE] semaphore_post(sem=%u count=%d)\n", sem_id, count);
-        } else {
-            SEM_FAND_RLX32(&s_sem_flags, ~(int32_t)SEM_FLAG_POST_LOG);
-        }
-    }
-    if (SEM_UNLIKELY(sem_id == 3 && (flags & SEM_FLAG_CHAIN))) {
-        static int _c = 0;
-        if (SEM_LOAD_RLX32(&_c) < 3 && SEM_FADD_RLX32(&_c, 1) < 3) {
-            extern void ppu_log_host_chain(const char*);
-            fprintf(stderr, "[SEMCHAIN] sem=3 post by tid=%llu\n", (unsigned long long)ctx->thread_id);
-            ppu_log_host_chain("sem3-post");
-        }
-    }
+    if (SEM_UNLIKELY(flags & (SEM_FLAG_POST_LOG | SEM_FLAG_CHAIN)))
+        sem_diag_post(ctx, sem_id, count, flags);
 
     if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX)) {
         sem_report_bad_id(ctx, sem_id, "post", flags);
@@ -689,30 +772,29 @@ int64_t sys_semaphore_post(ppu_context* ctx)
     if (SEM_UNLIKELY(count <= 0))
         return (int64_t)(int32_t)CELL_EINVAL;
 
-    sys_semaphore_info* s = &g_sys_semaphores[sem_id - 1];
-    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&s->active)))
+    sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
+    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
 
     /* Lock-free Dekker-ordered post: CAS value with SEQ_CST, then check
      * sidecar waiter count with SEQ_CST. Mutex is only entered if waiters > 0. */
-    int32_t max_v = s->max_value;
-    int32_t v = SEM_LOAD_RLX32(&s->value);
+    int32_t max_v = SEM_LOAD_RLX32(&fs->max_value);
+    int32_t v = SEM_LOAD_RLX32(&fs->value);
     for (;;) {
         if (SEM_UNLIKELY(v > max_v - count)) {
-            if (SEM_UNLIKELY(flags & SEM_FLAG_TRACE)) {
-                static int _n = 0;
-                if (SEM_LOAD_RLX32(&_n) < 6 && SEM_FADD_RLX32(&_n, 1) < 6)
-                    fprintf(stderr, "[SEMTRACE] post OVERFLOW id=%u value=%d+%d > max=%d\n",
-                            sem_id, v, count, max_v);
-            }
+            if (SEM_UNLIKELY(flags & SEM_FLAG_TRACE))
+                sem_diag_overflow(sem_id, v, count, max_v);
             return (int64_t)(int32_t)CELL_EBUSY;
         }
-        if (SEM_CAS_SC32(&s->value, &v, v + count))
+        if (SEM_CAS_SC32(&fs->value, &v, v + count))
             break;
     }
 
-    int32_t w = SEM_LOAD_SC32(&s_sem_fast[sem_id - 1].waiters);
+    int32_t w = SEM_LOAD_SC32(&fs->waiters);
     if (SEM_UNLIKELY(w > 0)) {
+        sys_semaphore_info* s = &g_sys_semaphores[sem_id - 1];
+        /* Contention only: refresh the public diagnostic mirror. */
+        SEM_STORE_REL32(&s->value, SEM_LOAD_RLX32(&fs->value));
 #ifdef _WIN32
         EnterCriticalSection(&s->value_lock);
         int wake = (count < s->waiters) ? count : s->waiters;
@@ -748,11 +830,14 @@ int64_t sys_semaphore_get_value(ppu_context* ctx)
     if (SEM_UNLIKELY(sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX))
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    sys_semaphore_info* s = &g_sys_semaphores[sem_id - 1];
-    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&s->active)))
+    sem_fast_slot* fs = &s_sem_fast[sem_id - 1];
+    if (SEM_UNLIKELY(!SEM_LOAD_ACQ32(&fs->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    int32_t val = SEM_LOAD_ACQ32(&s->value);
+    int32_t val = SEM_LOAD_ACQ32(&fs->value);
+    sys_semaphore_info* s = &g_sys_semaphores[sem_id - 1];
+    if (SEM_LOAD_RLX32(&s->value) != val)
+        SEM_STORE_REL32(&s->value, val);
     if (out_addr != 0)
         write_be32(out_addr, (uint32_t)val);
 

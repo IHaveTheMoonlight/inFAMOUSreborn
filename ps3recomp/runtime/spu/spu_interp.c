@@ -702,12 +702,17 @@ static __attribute__((noinline)) spu_dc_ent* spu_dc_refill(spu_context* ctx, uin
     return ce;
 }
 
-static __attribute__((noinline)) int spu_fast_handle_flags(spu_context* ctx, uint32_t* ppc, uint32_t stop_lsa, uint32_t fl, uint64_t steps, uint32_t* ret_out) {
-    const uint32_t pc = *ppc;
+/* Pass-8: return (pc << 2) | action instead of taking out-param pointers. The
+ * old &_pc / &_ret locals were address-taken stack slots, which forced a
+ * stack-protector canary and spill slots into the fast loop on GCC. The packed
+ * result fits in one register (LS PCs are <= 0x40000):
+ * action 0 = continue unchanged pc, 1 = return new_pc (the stop/rejoin PC),
+ * 2 = continue at new_pc (taskset-syscall resume). */
+static __attribute__((noinline)) uint32_t spu_fast_handle_flags(spu_context* ctx, uint32_t pc, uint32_t stop_lsa, uint32_t fl, uint64_t steps) {
     const uint8_t* const ls = ctx->ls;
     ctx->pc = pc;
     if (fl & SPU_DCF_A70) {
-        if (t_spu_dry) { t_spu_dry_abort = 1; ctx->status = SPU_STATUS_STOPPED_BY_HALT; *ret_out = 0; return 1; }
+        if (t_spu_dry) { t_spu_dry_abort = 1; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1u; }
         uint32_t sc = ((uint32_t)ls[0x27C4]<<24)|((uint32_t)ls[0x27C5]<<16)
                     | ((uint32_t)ls[0x27C6]<<8) | ls[0x27C7];
         if (ctx->image_id == 22 || (ctx->policy_mode && sc == 0xA70u)) {
@@ -715,27 +720,28 @@ static __attribute__((noinline)) int spu_fast_handle_flags(spu_context* ctx, uin
             int _save = ctx->image_id; ctx->image_id = 22;
             spu_spurs_taskset_syscall(ctx);
             ctx->image_id = _save;
-            *ppc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
-            ctx->pc = *ppc;
-            return 2; /* continue */
+            const uint32_t npc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+            ctx->pc = npc;
+            return (npc << 2) | 2u; /* continue */
         }
     }
     if (((stop_lsa && pc == stop_lsa) || ((fl & SPU_DCF_LIFTED) && spu_lifted_lookup(ctx, pc))) &&
         ctx->image_id >= 0) {
-        g_spu_interp_steps = steps; g_spu_interp_last_pc = pc; *ret_out = pc; return 1;
+        g_spu_interp_steps = steps; g_spu_interp_last_pc = pc;
+        return (pc << 2) | 1u;
     }
     if ((fl & SPU_DCF_PLUG) && steps && (g_abx & 0x10) && ctx->image_id >= 0) {
         g_spu_plug_rejoins++;
-        g_spu_interp_steps = steps; g_spu_interp_last_pc = pc; *ret_out = pc; return 1;
+        g_spu_interp_steps = steps; g_spu_interp_last_pc = pc;
+        return (pc << 2) | 1u;
     }
-    return 0;
+    return pc << 2;
 }
 
-static __attribute__((noinline, unused)) int spu_step_cold_fast(spu_context* ctx, uint32_t* ppc, uint32_t insn, spu_ins d) {
-    ctx->pc = *ppc;
-    int stopped = spu_step_impl(ctx, *ppc, insn, d, 1);
-    *ppc = ctx->pc;
-    return stopped;
+static __attribute__((noinline, unused)) uint32_t spu_step_cold_fast(spu_context* ctx, uint32_t pc, uint32_t insn, spu_ins d) {
+    ctx->pc = pc;
+    const int stopped = spu_step_impl(ctx, pc, insn, d, 1);
+    return (ctx->pc << 2) | (uint32_t)stopped;
 }
 
 /* Probe-free LS access uses the shared spu_context.h lowering, which selects
@@ -797,17 +803,23 @@ static void spu_interp_probe_init(void) {
     }
 }
 
-#if SPU__SSE2 && !defined(__AVX2__) && !SPU__NEON && SPU__SIMD
-/* Pass-6: variable per-lane word shift/rotate kernels for the SSE4.1 fast loop.
- * SSSE3/SSE4.1 has no per-lane variable shifts; the pshufb/multiply emulation in
- * spu_helpers_vec.h is large and spills in the interpreter handlers. Build the
- * per-lane 2^k factor with a float exponent (exact for k=0..15 in every MXCSR
- * mode), then shift via pmullw/pmulhuw. For 32-bit lanes the two halfword
- * halves are combined with the same factor: low/high halves are shifted
- * directly and the cross-halfword carry is the high product of the swapped
- * halves. Bit-identical to spu_helpers.h over all counts. */
+#if SPU__SSE2 && !defined(__AVX2__) && !SPU__NEON
+/* Pass-6/Pass-8: variable per-lane word shift/rotate kernels for the SSE2,
+ * SSSE3 and SSE4.1 fast loop. SSE2/SSSE3/SSE4.1 has no per-lane variable
+ * shifts; the pshufb/multiply emulation in spu_helpers_vec.h is large and
+ * spills in the interpreter handlers, and the scalar baseline-SSE2 helpers
+ * bloat each handler and spill as well. Build the per-lane 2^k factor with a
+ * float exponent (exact for k=0..15 in every MXCSR mode), then shift via
+ * pmullw/pmulhuw. For 32-bit lanes the two halfword halves are combined with
+ * the same factor: low/high halves are shifted directly and the cross-halfword
+ * carry is the high product of the swapped halves. Bit-identical to
+ * spu_helpers.h over all counts. */
 static inline __attribute__((always_inline)) __m128i spu_interp_sel128(__m128i a, __m128i b, __m128i m) {
+#if defined(__SSE4_1__)
+    return _mm_blendv_epi8(a, b, m);
+#else
     return _mm_or_si128(_mm_and_si128(m, b), _mm_andnot_si128(m, a));
+#endif
 }
 static inline __attribute__((always_inline)) __m128i spu_interp_pow2_w32(__m128i c) {
     const __m128i n = _mm_and_si128(c, _mm_set1_epi32(15));
@@ -886,9 +898,6 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_rotma(u128 
  * spills; the same exact 2^k multiply decomposition stays in registers. GCC
  * keeps the compact scalar helpers here (measured faster than the vector form),
  * while SSSE3+/AVX2/NEON keep their native helpers. */
-static inline __attribute__((always_inline)) __m128i spu_interp_sel128(__m128i a, __m128i b, __m128i m) {
-    return _mm_or_si128(_mm_and_si128(m, b), _mm_andnot_si128(m, a));
-}
 static inline __attribute__((always_inline)) __m128i spu_interp_pow2_h16(__m128i c) {
     const __m128i z = _mm_setzero_si128();
     const __m128i n = _mm_and_si128(c, _mm_set1_epi16(0x000F));
@@ -988,7 +997,7 @@ static inline __attribute__((always_inline)) __m128i spu_interp_sse2_shl_bytes(_
     const __m128i b = _mm_srl_epi64(lo, _mm_cvtsi32_si128(64 - k * 8));
     return _mm_or_si128(a, b);
 }
-static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqbyi_sse2(u128 a, uint32_t sh) {
+static __attribute__((noinline, unused)) u128 spu_interp_rotqbyi_sse2(u128 a, uint32_t sh) {
     sh &= 0x0Fu;
     if (sh == 0u) return a;
     const __m128i v = spu_interp_sse2_spuorder(a);
@@ -996,13 +1005,13 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqbyi_sse
                                    spu_interp_sse2_shl_bytes(v, 16 - (int)sh));
     return spu_interp_sse2_hostorder(r);
 }
-static inline __attribute__((always_inline, unused)) u128 spu_interp_shlqbyi_sse2(u128 a, uint32_t sh) {
+static __attribute__((noinline, unused)) u128 spu_interp_shlqbyi_sse2(u128 a, uint32_t sh) {
     sh &= 0x1Fu;
     if (sh >= 16u) return spu_zero();
     const __m128i r = spu_interp_sse2_shr_bytes(spu_interp_sse2_spuorder(a), (int)sh);
     return spu_interp_sse2_hostorder(r);
 }
-static inline __attribute__((always_inline, unused)) u128 spu_interp_rotqmbyi_sse2(u128 a, uint32_t sh) {
+static __attribute__((noinline, unused)) u128 spu_interp_rotqmbyi_sse2(u128 a, uint32_t sh) {
     if (sh >= 16u) return spu_zero();
     const __m128i r = spu_interp_sse2_shl_bytes(spu_interp_sse2_spuorder(a), (int)sh);
     return spu_interp_sse2_hostorder(r);
@@ -1223,20 +1232,25 @@ static __attribute__((noinline, unused)) u128 spu_interp_fi_slow(u128 a, u128 b)
         r._f32[i] = spu_interp_fi_lane(a._u32[i], b._u32[i]);
     return r;
 }
-static inline __attribute__((always_inline, unused)) u128 spu_interp_fi(u128 a, u128 b) {
+static inline __attribute__((always_inline, unused)) u128 spu_interp_fi(const u128* pa, const u128* pb) {
 #if SPU_INTERP_VEC_V130
-    const __m128i VA = spu__vi(a), VB = spu__vi(b);
+    /* Pass-8: take the register-file slots directly. The rare slow fallback
+     * reloads the originals from memory instead of forcing the vector fast
+     * path to keep a spilled copy live across the guard. B's intermediates are
+     * built before loading A so A's live range stays short. */
+    const __m128i VB = spu__vi(*pb);
     const __m128i eb = _mm_and_si128(VB, _mm_set1_epi32(0x7F800000));
     const __m128i bad = _mm_or_si128(
         _mm_sub_epi32(eb, _mm_set1_epi32(14 << 23)),
         _mm_sub_epi32(_mm_set1_epi32(244 << 23), eb));
     if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0, 0))
-        return spu_interp_fi_slow(a, b);
+        return spu_interp_fi_slow(*pa, *pb);
     const __m128 base = _mm_castsi128_ps(_mm_and_si128(VB, _mm_set1_epi32((int)0xFFFFFC00u)));
     const __m128 p2 = _mm_castsi128_ps(_mm_and_si128(
         _mm_sub_epi32(VB, _mm_set1_epi32(13 << 23)),
         _mm_set1_epi32((int)0xFF800000u)));
     const __m128 step = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(VB, _mm_set1_epi32(0x3FF))), p2);
+    const __m128i VA = spu__vi(*pa);
     const __m128 y = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(VA, _mm_set1_epi32(0x7FFFF))), _mm_set1_ps(1.0f / 524288.0f));
     __m128 prod = _mm_mul_ps(step, y);
 #if defined(__GNUC__)
@@ -1244,7 +1258,7 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_fi(u128 a, 
 #endif
     return spu__fst(_mm_sub_ps(base, prod));
 #elif SPU__NEON
-    const uint32x4_t VA = spu__nld_u32(a), VB = spu__nld_u32(b);
+    const uint32x4_t VB = spu__nld_u32(*pb);
     const uint32x4_t eb = vandq_u32(VB, vdupq_n_u32(0x7F800000u));
     const uint32x4_t bad = vorrq_u32(
         vsubq_u32(eb, vdupq_n_u32(14u << 23)),
@@ -1252,12 +1266,13 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_fi(u128 a, 
     const int32x2_t mn = vpmin_s32(vget_low_s32(vreinterpretq_s32_u32(bad)),
                                    vget_high_s32(vreinterpretq_s32_u32(bad)));
     if (__builtin_expect(vget_lane_s32(vpmin_s32(mn, mn), 0) < 0, 0))
-        return spu_interp_fi_slow(a, b);
+        return spu_interp_fi_slow(*pa, *pb);
     const float32x4_t base = vreinterpretq_f32_u32(vandq_u32(VB, vdupq_n_u32(0xFFFFFC00u)));
     const float32x4_t p2 = vreinterpretq_f32_u32(vandq_u32(
         vsubq_u32(VB, vdupq_n_u32(13u << 23)), vdupq_n_u32(0xFF800000u)));
     const float32x4_t step = vmulq_f32(
         vcvtq_f32_s32(vreinterpretq_s32_u32(vandq_u32(VB, vdupq_n_u32(0x3FFu)))), p2);
+    const uint32x4_t VA = spu__nld_u32(*pa);
     const float32x4_t y = vmulq_f32(
         vcvtq_f32_s32(vreinterpretq_s32_u32(vandq_u32(VA, vdupq_n_u32(0x7FFFFu)))),
         vdupq_n_f32(1.0f / 524288.0f));
@@ -1267,18 +1282,19 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_fi(u128 a, 
 #endif
     return spu__nst_f32(vsubq_f32(base, prod));
 #else
-    const __m128i VA = spu__ld128(a), VB = spu__ld128(b);
+    const __m128i VB = spu__ld128(*pb);
     const __m128i eb = _mm_and_si128(VB, _mm_set1_epi32(0x7F800000));
     const __m128i bad = _mm_or_si128(
         _mm_sub_epi32(eb, _mm_set1_epi32(14 << 23)),
         _mm_sub_epi32(_mm_set1_epi32(244 << 23), eb));
     if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0, 0))
-        return spu_interp_fi_slow(a, b);
+        return spu_interp_fi_slow(*pa, *pb);
     const __m128 base = _mm_castsi128_ps(_mm_and_si128(VB, _mm_set1_epi32((int)0xFFFFFC00u)));
     const __m128 p2 = _mm_castsi128_ps(_mm_and_si128(
         _mm_sub_epi32(VB, _mm_set1_epi32(13 << 23)),
         _mm_set1_epi32((int)0xFF800000u)));
     const __m128 step = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(VB, _mm_set1_epi32(0x3FF))), p2);
+    const __m128i VA = spu__ld128(*pa);
     const __m128 y = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(VA, _mm_set1_epi32(0x7FFFF))), _mm_set1_ps(1.0f / 524288.0f));
     __m128 prod = _mm_mul_ps(step, y);
 #if defined(__GNUC__) || defined(__clang__)
@@ -1288,18 +1304,30 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_fi(u128 a, 
 #endif
 }
 
-#if SPU_INTERP_VEC_V130 || SPU__SIMD || SPU__NEON
+#if SPU_INTERP_VEC_V130 || SPU__SIMD || SPU__NEON || SPU__SSE2
 static __attribute__((noinline, unused)) u128 spu_interp_cflts_slow(u128 a, int i8) {
     u128 r; double f=spu__p2(173-i8); a=spu_xfv(a);
     for(int i=0;i<4;i++){ double v=(double)a._f32[i]*f; if(v>2147483647.0)v=2147483647.0; if(v<-2147483648.0)v=-2147483648.0; r._s32[i]=(int32_t)v; }
     return r;
 }
-static inline __attribute__((always_inline, unused)) u128 spu_interp_cflts(u128 a, int i8) {
-#if SPU_INTERP_VEC_V130
+#if SPU_INTERP_VEC_V130 && defined(__AVX2__)
+/* Pass-8: the out-of-range RI8 scale branch is rare; keep its AVX2 wide
+ * conversion out of the fast loop (like the SSE4.1 scalar fallback) while
+ * preserving the exact xfq-clamped semantics, including SPU_XFLOAT=0. */
+static __attribute__((noinline, unused)) u128 spu_interp_cflts_wide(u128 a, int i8) {
     const __m128 VA = spu__xfq(spu__fld(a));
+    __m256d d = _mm256_mul_pd(_mm256_cvtps_pd(VA), _mm256_set1_pd(spu__p2(173 - i8)));
+    d = _mm256_max_pd(_mm256_min_pd(d, _mm256_set1_pd(2147483647.0)),
+                      _mm256_set1_pd(-2147483648.0));
+    return spu__vo(_mm256_cvttpd_epi32(d));
+}
+#endif
+static inline __attribute__((always_inline, unused)) u128 spu_interp_cflts(const u128* pa, int i8) {
+#if SPU_INTERP_VEC_V130
+    const __m128 VA = spu__xfq(spu__fld(*pa));
 #if defined(SPU_XFLOAT_RUNTIME)
     if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(VA, VA)) != 0, 0))
-        return spu_interp_cflts_slow(a, i8);
+        return spu_interp_cflts_slow(*pa, i8);
 #endif
     if (__builtin_expect(i8 >= 48 && i8 <= 255, 1)) {
         const __m128 v = (i8 == 173) ? VA : _mm_mul_ps(VA, spu__v_p2f(173 - i8));
@@ -1308,15 +1336,12 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_cflts(u128 
         return spu__vo(_mm_blendv_epi8(r, _mm_set1_epi32(0x7FFFFFFF), _mm_castps_si128(ov)));
     }
 #if defined(__AVX2__)
-    __m256d d = _mm256_mul_pd(_mm256_cvtps_pd(VA), _mm256_set1_pd(spu__p2(173 - i8)));
-    d = _mm256_max_pd(_mm256_min_pd(d, _mm256_set1_pd(2147483647.0)),
-                      _mm256_set1_pd(-2147483648.0));
-    return spu__vo(_mm256_cvttpd_epi32(d));
+    return spu_interp_cflts_wide(*pa, i8);
 #else
-    return spu_interp_cflts_slow(a, i8);
+    return spu_interp_cflts_slow(*pa, i8);
 #endif
 #elif SPU__NEON
-    float32x4_t VA = spu__nld_f32(a);
+    float32x4_t VA = spu__nld_f32(*pa);
     if (spu__xfloat_on()) VA = spu__xfvq(VA);
     if (__builtin_expect(vminvq_u32(vceqq_f32(VA, VA)) == 0xFFFFFFFFu, 1)) {
         const float64x2_t sc = vdupq_n_f64(spu__p2(173 - i8));
@@ -1327,9 +1352,9 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_cflts(u128 
         return spu__nst_s32(vcombine_s32(vmovn_s64(vcvtq_s64_f64(d0)),
                                          vmovn_s64(vcvtq_s64_f64(d1))));
     }
-    return spu_interp_cflts_slow(a, i8);
+    return spu_interp_cflts_slow(*pa, i8);
 #else
-    __m128 VA = spu__fld(a);
+    __m128 VA = spu__fld(*pa);
     if (spu__xfloat_on()) VA = spu__xfvq(VA);
     if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(VA, VA)) == 0, 1)) {
         const double sc = spu__p2(173 - i8);
@@ -1347,7 +1372,7 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_cflts(u128 
         return spu__st128(_mm_unpacklo_epi64(_mm_cvttpd_epi32(d0), _mm_cvttpd_epi32(d1)));
 #endif
     }
-    return spu_interp_cflts_slow(a, i8);
+    return spu_interp_cflts_slow(*pa, i8);
 #endif
 }
 
@@ -1356,12 +1381,24 @@ static __attribute__((noinline, unused)) u128 spu_interp_cfltu_slow(u128 a, int 
     for(int i=0;i<4;i++){ double v=(double)a._f32[i]*f; if(v<0)v=0; if(v>4294967295.0)v=4294967295.0; r._u32[i]=(uint32_t)v; }
     return r;
 }
-static inline __attribute__((always_inline, unused)) u128 spu_interp_cfltu(u128 a, int i8) {
-#if SPU_INTERP_VEC_V130
+#if SPU_INTERP_VEC_V130 && defined(__AVX2__)
+static __attribute__((noinline, unused)) u128 spu_interp_cfltu_wide(u128 a, int i8) {
     const __m128 VA = spu__xfq(spu__fld(a));
+    __m256d d = _mm256_mul_pd(_mm256_cvtps_pd(VA), _mm256_set1_pd(spu__p2(173 - i8)));
+    const __m256d p231 = _mm256_set1_pd(2147483648.0);
+    d = _mm256_max_pd(_mm256_min_pd(d, _mm256_set1_pd(4294967295.0)), _mm256_setzero_pd());
+    const __m256d hi = _mm256_cmp_pd(d, p231, _CMP_GE_OQ);
+    const __m256d d_adj = _mm256_sub_pd(d, _mm256_and_pd(hi, p231));
+    const __m128i hm = _mm_and_si128(_mm256_cvtpd_epi32(_mm256_and_pd(hi, _mm256_set1_pd(1.0))), _mm_set1_epi32(1));
+    return spu__vo(_mm_xor_si128(_mm256_cvttpd_epi32(d_adj), _mm_slli_epi32(hm, 31)));
+}
+#endif
+static inline __attribute__((always_inline, unused)) u128 spu_interp_cfltu(const u128* pa, int i8) {
+#if SPU_INTERP_VEC_V130
+    const __m128 VA = spu__xfq(spu__fld(*pa));
 #if defined(SPU_XFLOAT_RUNTIME)
     if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(VA, VA)) != 0, 0))
-        return spu_interp_cfltu_slow(a, i8);
+        return spu_interp_cfltu_slow(*pa, i8);
 #endif
     if (__builtin_expect(i8 >= 48 && i8 <= 255, 1)) {
         const __m128 v = (i8 == 173) ? VA : _mm_mul_ps(VA, spu__v_p2f(173 - i8));
@@ -1374,18 +1411,12 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_cfltu(u128 
         return spu__vo(_mm_or_si128(r, _mm_castps_si128(ov)));
     }
 #if defined(__AVX2__)
-    __m256d d = _mm256_mul_pd(_mm256_cvtps_pd(VA), _mm256_set1_pd(spu__p2(173 - i8)));
-    const __m256d p231 = _mm256_set1_pd(2147483648.0);
-    d = _mm256_max_pd(_mm256_min_pd(d, _mm256_set1_pd(4294967295.0)), _mm256_setzero_pd());
-    const __m256d hi = _mm256_cmp_pd(d, p231, _CMP_GE_OQ);
-    const __m256d d_adj = _mm256_sub_pd(d, _mm256_and_pd(hi, p231));
-    const __m128i hm = _mm_and_si128(_mm256_cvtpd_epi32(_mm256_and_pd(hi, _mm256_set1_pd(1.0))), _mm_set1_epi32(1));
-    return spu__vo(_mm_xor_si128(_mm256_cvttpd_epi32(d_adj), _mm_slli_epi32(hm, 31)));
+    return spu_interp_cfltu_wide(*pa, i8);
 #else
-    return spu_interp_cfltu_slow(a, i8);
+    return spu_interp_cfltu_slow(*pa, i8);
 #endif
 #elif SPU__NEON
-    float32x4_t VA = spu__nld_f32(a);
+    float32x4_t VA = spu__nld_f32(*pa);
     if (spu__xfloat_on()) VA = spu__xfvq(VA);
     if (__builtin_expect(vminvq_u32(vceqq_f32(VA, VA)) == 0xFFFFFFFFu, 1)) {
         const float64x2_t sc = vdupq_n_f64(spu__p2(173 - i8));
@@ -1396,9 +1427,9 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_cfltu(u128 
         return spu__nst_u32(vcombine_u32(vmovn_u64(vcvtq_u64_f64(d0)),
                                          vmovn_u64(vcvtq_u64_f64(d1))));
     }
-    return spu_interp_cfltu_slow(a, i8);
+    return spu_interp_cfltu_slow(*pa, i8);
 #else
-    __m128 VA = spu__fld(a);
+    __m128 VA = spu__fld(*pa);
     if (spu__xfloat_on()) VA = spu__xfvq(VA);
     if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(VA, VA)) == 0, 1)) {
         const double sc = spu__p2(173 - i8);
@@ -1431,19 +1462,19 @@ static inline __attribute__((always_inline, unused)) u128 spu_interp_cfltu(u128 
         return spu__st128(_mm_unpacklo_epi64(r0, r1));
 #endif
     }
-    return spu_interp_cfltu_slow(a, i8);
+    return spu_interp_cfltu_slow(*pa, i8);
 #endif
 }
 #else
 /* Default SSE2 keeps the compact inline scalar fallback (the out-of-line call
  * would add loop-state spills on that build for only ~17B/op saved). */
-#define spu_interp_cflts(a, i8) spu_cflts((a), (i8))
-#define spu_interp_cfltu(a, i8) spu_cfltu((a), (i8))
+#define spu_interp_cflts(pa, i8) spu_cflts(*(pa), (i8))
+#define spu_interp_cfltu(pa, i8) spu_cfltu(*(pa), (i8))
 #endif
 #else
-#define spu_interp_fi(a, b)    spu_fi((a), (b))
-#define spu_interp_cflts(a, i8) spu_cflts((a), (i8))
-#define spu_interp_cfltu(a, i8) spu_cfltu((a), (i8))
+#define spu_interp_fi(pa, pb)    spu_fi(*(pa), *(pb))
+#define spu_interp_cflts(pa, i8) spu_cflts(*(pa), (i8))
+#define spu_interp_cfltu(pa, i8) spu_cfltu(*(pa), (i8))
 #endif
 /* Pass-7: the estimate kernels (vector table lookups on SSSE3+/NEON, scalar
  * LUT loops on default SSE2) are large and comparatively rare; keep them
@@ -1678,8 +1709,8 @@ op_fcgt:    CG_T = spu_fcgt(CG_A, CG_B); CG_NEXT();
 op_fceq:    CG_T = spu_fceq(CG_A, CG_B); CG_NEXT();
 op_fcmgt:   CG_T = spu_fcmgt(CG_A, CG_B); CG_NEXT();
 op_fcmeq:   CG_T = spu_fcmeq(CG_A, CG_B); CG_NEXT();
-op_cflts:   CG_T = spu_interp_cflts(CG_A, CG_I); CG_NEXT();
-op_cfltu:   CG_T = spu_interp_cfltu(CG_A, CG_I); CG_NEXT();
+op_cflts:   CG_T = spu_interp_cflts(&CG_A, CG_I); CG_NEXT();
+op_cfltu:   CG_T = spu_interp_cfltu(&CG_A, CG_I); CG_NEXT();
 op_csflt:   CG_T = spu_csflt(CG_A, CG_I); CG_NEXT();
 op_cuflt:   CG_T = spu_cuflt(CG_A, CG_I); CG_NEXT();
 op_nop:     CG_NEXT();
@@ -1752,7 +1783,7 @@ op_sumb:    CG_T = spu_sumb(CG_A, CG_B); CG_NEXT_SHARED();
 op_xsbh:    CG_T = spu_xsbh(CG_A); CG_NEXT_SHARED();
 op_xshw:    CG_T = spu_xshw(CG_A); CG_NEXT_SHARED();
 op_xswd:    CG_T = spu_xswd(CG_A); CG_NEXT_SHARED();
-op_fi:      CG_T = spu_interp_fi(CG_A, CG_B); CG_NEXT_SHARED();
+op_fi:      CG_T = spu_interp_fi(&CG_A, &CG_B); CG_NEXT_SHARED();
 op_bihz:    CG_JUMP_SHARED(((CG_T._u32[0] & 0xFFFFu) == 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4));
 op_bihnz:   CG_JUMP_SHARED(((CG_T._u32[0] & 0xFFFFu) != 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4));
 /* Remaining estimate ops. Kept after the hottest handlers and on the shared
@@ -1766,25 +1797,34 @@ op_frsqest: CG_T = spu_interp_frsqest(CG_A); CG_NEXT_SHARED();
         ctx->status = SPU_STATUS_STOPPED_BY_HALT; \
         g_spu_interp_steps = steps; g_spu_interp_last_pc = pc; return 0; \
     } while (0)
+/* Channel ops keep ctx->pc current across the out-of-line helper (probes/logs
+ * read it). On GCC route their refetch through the shared fetch site instead
+ * of triplicating the decoder block (Clang keeps its per-op successor site). */
+#if defined(__clang__)
+#define CG_CH_FETCH() do { pc += 4; ctx->pc = pc; CG_FETCH(); } while (0)
+#else
+#define CG_CH_FETCH() do { pc += 4; ctx->pc = pc; goto cg_fetch_shared; } while (0)
+#endif
 op_wrch: {
     if (__builtin_expect(t_spu_dry, 0)) CG_DRY_STOP();
-    ctx->pc = pc; spu_wrch(ctx, ce->ra >> 1, CG_T); pc += 4; ctx->pc = pc; CG_FETCH();
+    ctx->pc = pc; spu_wrch(ctx, ce->ra >> 1, CG_T); CG_CH_FETCH();
 }
 op_rdch: {
     if (__builtin_expect(t_spu_dry, 0)) CG_DRY_STOP();
-    ctx->pc = pc; CG_T = spu_rdch(ctx, ce->ra >> 1); pc += 4; ctx->pc = pc; CG_FETCH();
+    ctx->pc = pc; CG_T = spu_rdch(ctx, ce->ra >> 1); CG_CH_FETCH();
 }
 op_rchcnt: {
     if (__builtin_expect(t_spu_dry, 0)) CG_DRY_STOP();
-    ctx->pc = pc; CG_T = spu_splat_u32(spu_rchcnt(ctx, ce->ra >> 1)); pc += 4; ctx->pc = pc; CG_FETCH();
+    ctx->pc = pc; CG_T = spu_splat_u32(spu_rchcnt(ctx, ce->ra >> 1)); CG_CH_FETCH();
 }
+#undef CG_CH_FETCH
 #undef CG_DRY_STOP
 /* Clean-tag stop_lsa hit: tag/insn already matched with no slow flags. */
 cg_stop: {
-    uint32_t _pc = pc, _ret = 0;
-    const int _frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, 0u, steps, &_ret);
-    pc = _pc;
-    if (_frc == 1) return _ret;
+    const uint32_t _fr = spu_fast_handle_flags(ctx, pc, stop_lsa, 0u, steps);
+    const uint32_t _frc = _fr & 3u;
+    pc = _fr >> 2;
+    if (_frc == 1) return pc;
     if (_frc == 2) goto cg_top;
     steps++;
     goto *s_disp[ce->op];
@@ -1804,10 +1844,10 @@ cg_cold: {
         _tag = ce->tag_flags;
     }
     if (__builtin_expect((_tag & SPU_DC_FLAG_MASK) != 0u || pc == stop_cmp, 0)) {
-        uint32_t _pc = pc, _ret = 0;
-        const int _frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, SPU_DC_SLOW_FLAGS(ce), steps, &_ret);
-        pc = _pc;
-        if (_frc == 1) return _ret;
+        const uint32_t _fr = spu_fast_handle_flags(ctx, pc, stop_lsa, SPU_DC_SLOW_FLAGS(ce), steps);
+        const uint32_t _frc = _fr & 3u;
+        pc = _fr >> 2;
+        if (_frc == 1) return pc;
         if (_frc == 2) goto cg_top;
     }
     steps++;
@@ -1815,11 +1855,12 @@ cg_cold: {
 }
 op_cold: {
     spu_ins d;
-    uint32_t _pc = pc;
     d.op = ce->op;
     d.rt = ce->rt >> 1; d.ra = ce->ra >> 1; d.rb = ce->rb >> 1; d.rc = ce->rc >> 1;
     d.u.tgt = ce->u.tgt;
-    if (__builtin_expect(spu_step_cold_fast(ctx, &_pc, spu_bswap32(spu_fetch_raw32(ls, pc)), d) != 0, 0)) {
+    const uint32_t _sr = spu_step_cold_fast(ctx, pc, spu_bswap32(spu_fetch_raw32(ls, pc)), d);
+    const uint32_t _pc = _sr >> 2;
+    if (__builtin_expect((_sr & 3u) != 0u, 0)) {
         pc = _pc;
         if (ctx->stop_code == 0x110 && s_spu_pending_evt_valid && !t_spu_dry_abort) {
             spu_channel_read(&ctx->ch_out_mbox);
@@ -1866,10 +1907,10 @@ op_cold: {
             }
         }
         if (__builtin_expect((ce->tag_flags & SPU_DC_FLAG_MASK) != 0u || pc == stop_cmp, 0)) {
-            uint32_t _pc = pc, ret = 0;
-            int frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, SPU_DC_SLOW_FLAGS(ce), steps, &ret);
-            pc = _pc;
-            if (frc == 1) return ret;
+            const uint32_t fr = spu_fast_handle_flags(ctx, pc, stop_lsa, SPU_DC_SLOW_FLAGS(ce), steps);
+            const uint32_t frc = fr & 3u;
+            pc = fr >> 2;
+            if (frc == 1) return pc;
             if (frc == 2) continue;
         }
         steps++;

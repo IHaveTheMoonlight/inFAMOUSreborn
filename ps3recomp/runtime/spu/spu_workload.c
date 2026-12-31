@@ -234,21 +234,29 @@ uint64_t spu_workload_fingerprint(const void* data, size_t n)
     const uint8_t* p = (const uint8_t*)data;
     const uint64_t prime = 1099511628211ULL;       /* FNV prime */
     uint64_t h = 1469598103934665603ULL;           /* FNV offset basis */
-    size_t i = 0;
-    /* Unroll 4x (same serial FNV-1a sequence): cuts loop-control uops on
-     * compilers that do not unroll the byte loop at -O2. */
-#if defined(_MSC_VER) && !defined(__clang__)
-    for (; i + 4u <= n; i += 4u) {
-        h = (h ^ p[i])      * prime;
-        h = (h ^ p[i + 1u]) * prime;
-        h = (h ^ p[i + 2u]) * prime;
-        h = (h ^ p[i + 3u]) * prime;
+    if (!n) return h;
+    const uint8_t* const end = p + n;
+    /* Manual 8x unroll (same serial FNV-1a sequence): cuts loop control on
+     * every compiler without GCC's branchy residual dispatch. The final
+     * <8 byte tail stays a simple byte loop (no auto-unroll expansion). */
+    while ((size_t)(end - p) >= 8u) {
+        h = (h ^ p[0]) * prime;
+        h = (h ^ p[1]) * prime;
+        h = (h ^ p[2]) * prime;
+        h = (h ^ p[3]) * prime;
+        h = (h ^ p[4]) * prime;
+        h = (h ^ p[5]) * prime;
+        h = (h ^ p[6]) * prime;
+        h = (h ^ p[7]) * prime;
+        p += 8;
     }
-#elif defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 4
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
 #endif
-    for (; i < n; i++)
-        h = (h ^ p[i]) * prime;
+    while (p < end)
+        h = (h ^ *p++) * prime;
     return h;
 }
 
@@ -284,21 +292,21 @@ static inline uint32_t wl_hash_slot(uint64_t fp)
 
 /* One-entry per-thread hit cache in front of the hash: jobchains dispatch the
  * same image thousands of times per second, and registry entries are static
- * storage that is updated in place (never moved/removed), so a cached entry
- * pointer stays valid across idempotent re-registration. Misses are not cached
- * so a late registration is observed immediately. */
+ * storage that is updated in place (never moved/removed) with an immutable fp,
+ * so a cached entry pointer stays valid across idempotent re-registration.
+ * Validating the entry's own immutable fp removes the second TLS word from
+ * every lookup hit. Misses are not cached so a late registration is observed
+ * immediately. */
 #if defined(_MSC_VER)
 static __declspec(thread) spu_workload_entry* s_wl_last_hit;
-static __declspec(thread) uint64_t             s_wl_last_fp;
 #else
 static __thread spu_workload_entry*            s_wl_last_hit;
-static __thread uint64_t                       s_wl_last_fp;
 #endif
 
 static inline spu_workload_entry* wl_find(uint64_t fingerprint)
 {
     spu_workload_entry* hit = s_wl_last_hit;
-    if (__builtin_expect(hit && s_wl_last_fp == fingerprint, 1)) return hit;
+    if (__builtin_expect(hit && hit->fp == fingerprint, 1)) return hit;
 
     uint32_t k = wl_hash_slot(fingerprint);
     for (uint32_t n = 0; n < SPU_WORKLOAD_HASH_N; n++) {
@@ -307,7 +315,6 @@ static inline spu_workload_entry* wl_find(uint64_t fingerprint)
         spu_workload_entry* e = &s_registry[v - 1u];
         if (e->fp == fingerprint) {
             s_wl_last_hit = e;
-            s_wl_last_fp  = fingerprint;
             return e;
         }
         k = (k + 1u) & (SPU_WORKLOAD_HASH_N - 1u);
@@ -738,6 +745,97 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
     ts_unlock();
 }
 
+/* Cold LS dump (SPU_LS_DUMP): owns its 512-byte path buffer so the async
+ * task frame does not pay for it on every task run. */
+static SPU_WL_NOINLINE void spu_async_ls_dump_slow(const uint8_t* ls, int image_id)
+{
+    const char* pfx = s_wl_ls_dump_pfx;
+    char path[512];
+    snprintf(path, sizeof path, "%s_img%d.bin", pfx, image_id);
+    FILE* f = fopen(path, "wb");
+    if (f) { fwrite(ls, 1, SPU_LS_SIZE, f); fclose(f);
+        fprintf(stderr, "[spu_workload] wrote local store -> %s\n", path); }
+}
+
+/* Cold Bink-layer descriptor probe + optional real-policy LS diff for image 3.
+ * Kept out of spu_async_run so its 256-byte descriptor words and 384-byte
+ * policy context buffer never inflate the common async task frame. */
+static SPU_WL_NOINLINE void spu_async_bink_probe_slow(uint8_t* ls, uint32_t args_ea,
+                                                      uint32_t taskid, uint32_t taskset_ea,
+                                                      int wl_cfg)
+{
+    extern uint8_t* vm_base;
+    uint32_t arg = args_ea;
+    /* SPU DMA maps EAs as vm_base + (uint32_t)ea with NO masking
+     * (spu_dma.h:186); vm_base spans the full 4GB so VRAM 0xC0000000+
+     * is directly addressable. (The earlier &0x0FFFFFFF mask read main
+     * code at 0x10B88 instead of the real VRAM descriptor.) */
+    #define RDBE32(base, off) (((uint32_t)(base)[(off)]<<24)|((uint32_t)(base)[(off)+1]<<16)| \
+                               ((uint32_t)(base)[(off)+2]<<8)|(base)[(off)+3])
+    if (vm_base && arg >= 0x10000) {
+        const uint8_t* d = vm_base + arg;         /* FULL EA, no mask */
+        fprintf(stderr, "[bink-desc] arg=0x%08X 256B work-descriptor:", arg);
+        uint32_t words[64];
+        for (int i = 0; i < 256; i += 16) {
+            fprintf(stderr, "\n   +%03X:", i);
+            for (int k = 0; k < 16; k += 4) {
+                uint32_t w = RDBE32(d, i+k); words[(i+k)/4] = w;
+                fprintf(stderr, " %08X", w);
+            }
+        }
+        fprintf(stderr, "\n");
+        /* Follow each plausible pointer one level: dump +0x00..+0x60 so
+         * the output-plane EA + the plane+0x50 "needs-decode" gate show. */
+        for (int wi = 0; wi < 64; wi++) {
+            uint32_t p = words[wi];
+            if (p < 0x10000 || (p >= 0x50000000u && p < 0xC0000000u)) continue;
+            const uint8_t* q = vm_base + p;
+            fprintf(stderr, "  [desc+%02X]=0x%08X -> +00:%08X +40:%08X +50:%08X(gate) +54:%08X\n",
+                    wi*4, p, RDBE32(q,0), RDBE32(q,0x40), RDBE32(q,0x50), RDBE32(q,0x54));
+        }
+        fflush(stderr);
+    }
+    if ((wl_cfg & SPU_WL_CFG_REAL_POLICY) && taskset_ea) {
+        extern int spurs_run_taskset_policy_probe(uint32_t,uint32_t,uint32_t,
+                                                  uint64_t,uint32_t,uint8_t*,uint32_t);
+        /* spurs EA from the taskset header lo32 @ +0x64 (be64 @0x60). */
+        uint32_t ts = taskset_ea;
+        uint32_t spurs_ea = 0;
+        if (vm_base) { const uint8_t* t = vm_base + ts;
+            spurs_ea = RDBE32(t, 0x64);
+            /* Why did the policy exit without dispatching? Dump the task
+             * bitsets it reads (task N = bit 127-N; task 2 = bit 125). */
+            fprintf(stderr, "[taskset-bits] RUNNING=%08X%08X READY=%08X%08X ENABLED=%08X%08X SIGNALLED=%08X%08X WAITING=%08X%08X\n",
+                    RDBE32(t,0x00),RDBE32(t,0x04), RDBE32(t,0x10),RDBE32(t,0x14),
+                    RDBE32(t,0x30),RDBE32(t,0x34), RDBE32(t,0x40),RDBE32(t,0x44),
+                    RDBE32(t,0x50),RDBE32(t,0x54)); }
+        uint8_t real2700[0x180];
+        int st = spurs_run_taskset_policy_probe(ts, taskid, spurs_ea,
+                                                (uint64_t)ts, 3, real2700, sizeof real2700);
+        fprintf(stderr, "[real-pm] status=0x%X -- LS 0x2700 diff (build_context vs real policy):\n", st);
+        for (uint32_t o = 0; o < sizeof real2700; o += 4) {
+            uint32_t bc = ((uint32_t)ls[0x2700+o]<<24)|((uint32_t)ls[0x2700+o+1]<<16)|
+                          ((uint32_t)ls[0x2700+o+2]<<8)|ls[0x2700+o+3];
+            uint32_t rp = ((uint32_t)real2700[o]<<24)|((uint32_t)real2700[o+1]<<16)|
+                          ((uint32_t)real2700[o+2]<<8)|real2700[o+3];
+            if (bc != rp)
+                fprintf(stderr, "   0x%04X: build=%08X real=%08X\n", 0x2700+o, bc, rp);
+        }
+        /* EMPIRICAL TEST (LBP_POLICY_CTX): overlay the REAL policy's
+         * SpursTasksetContext onto binkspu's LS 0x2700, replacing the C
+         * reimpl, then let binkspu run with it. If the movie plane fills
+         * (not green) the policy's fuller ctx is the fix (H1); if still
+         * green, the frame-output gate is Bink-layer (H2). Keeps the
+         * build_context 0x100 kernel ctx (moduleId "TK") intact. */
+        if (wl_cfg & SPU_WL_CFG_POLICY_CTX) {
+            memcpy(ls + 0x2700, real2700, sizeof real2700);
+            fprintf(stderr, "[real-pm] OVERLAID policy ctx onto binkspu LS 0x2700 (LBP_POLICY_CTX)\n");
+        }
+        fflush(stderr);
+    }
+    #undef RDBE32
+}
+
 static void spu_async_run(spu_async_job* j)
 {
     const int wl_cfg = spu_wl_cfg_get();
@@ -962,88 +1060,9 @@ static void spu_async_run(spu_async_job* j)
                     }
                 }
             }
-            /* ---- Bink-layer probe + real-policy A/B (image 3 = binkspu) ----
-             * (1) dump binkspu's Bink work-descriptor at its arg EA so we can see
-             *     the output-plane EAs and the plane+0x50 "needs-decode" gate that
-             *     gates the frame-output PUT (all prior PUTs went to the 0x927E80
-             *     control block, never a plane). This tells us whether the missing
-             *     output EA is a Bink/PPU-layer field (this descriptor) or a SPURS
-             *     taskset-context field (LS 0x2700, below).
-             * (2) LBP_REAL_POLICY: run the REAL lifted taskset policy to build its
-             *     SpursTasksetContext and diff it against the C reimpl build_context
-             *     planted in `ls` -- shows exactly which fields differ. */
-            if (__builtin_expect(image_id == 3, 0)) {
-                extern uint8_t* vm_base;
-                uint32_t arg = args_ea;
-                /* SPU DMA maps EAs as vm_base + (uint32_t)ea with NO masking
-                 * (spu_dma.h:186); vm_base spans the full 4GB so VRAM 0xC0000000+
-                 * is directly addressable. (The earlier &0x0FFFFFFF mask read main
-                 * code at 0x10B88 instead of the real VRAM descriptor.) */
-                #define RDBE32(base, off) (((uint32_t)(base)[(off)]<<24)|((uint32_t)(base)[(off)+1]<<16)| \
-                                           ((uint32_t)(base)[(off)+2]<<8)|(base)[(off)+3])
-                if (vm_base && arg >= 0x10000) {
-                    const uint8_t* d = vm_base + arg;         /* FULL EA, no mask */
-                    fprintf(stderr, "[bink-desc] arg=0x%08X 256B work-descriptor:", arg);
-                    uint32_t words[64];
-                    for (int i = 0; i < 256; i += 16) {
-                        fprintf(stderr, "\n   +%03X:", i);
-                        for (int k = 0; k < 16; k += 4) {
-                            uint32_t w = RDBE32(d, i+k); words[(i+k)/4] = w;
-                            fprintf(stderr, " %08X", w);
-                        }
-                    }
-                    fprintf(stderr, "\n");
-                    /* Follow each plausible pointer one level: dump +0x00..+0x60 so
-                     * the output-plane EA + the plane+0x50 "needs-decode" gate show. */
-                    for (int wi = 0; wi < 64; wi++) {
-                        uint32_t p = words[wi];
-                        if (p < 0x10000 || (p >= 0x50000000u && p < 0xC0000000u)) continue;
-                        const uint8_t* q = vm_base + p;
-                        fprintf(stderr, "  [desc+%02X]=0x%08X -> +00:%08X +40:%08X +50:%08X(gate) +54:%08X\n",
-                                wi*4, p, RDBE32(q,0), RDBE32(q,0x40), RDBE32(q,0x50), RDBE32(q,0x54));
-                    }
-                    fflush(stderr);
-                }
-                if ((wl_cfg & SPU_WL_CFG_REAL_POLICY) && taskset_ea) {
-                    extern int spurs_run_taskset_policy_probe(uint32_t,uint32_t,uint32_t,
-                                                              uint64_t,uint32_t,uint8_t*,uint32_t);
-                    /* spurs EA from the taskset header lo32 @ +0x64 (be64 @0x60). */
-                    uint32_t ts = taskset_ea;
-                    uint32_t spurs_ea = 0;
-                    if (vm_base) { const uint8_t* t = vm_base + ts;
-                        spurs_ea = RDBE32(t, 0x64);
-                        /* Why did the policy exit without dispatching? Dump the task
-                         * bitsets it reads (task N = bit 127-N; task 2 = bit 125). */
-                        fprintf(stderr, "[taskset-bits] RUNNING=%08X%08X READY=%08X%08X ENABLED=%08X%08X SIGNALLED=%08X%08X WAITING=%08X%08X\n",
-                                RDBE32(t,0x00),RDBE32(t,0x04), RDBE32(t,0x10),RDBE32(t,0x14),
-                                RDBE32(t,0x30),RDBE32(t,0x34), RDBE32(t,0x40),RDBE32(t,0x44),
-                                RDBE32(t,0x50),RDBE32(t,0x54)); }
-                    uint8_t real2700[0x180];
-                    int st = spurs_run_taskset_policy_probe(ts, taskid, spurs_ea,
-                                                            (uint64_t)ts, 3, real2700, sizeof real2700);
-                    fprintf(stderr, "[real-pm] status=0x%X -- LS 0x2700 diff (build_context vs real policy):\n", st);
-                    for (uint32_t o = 0; o < sizeof real2700; o += 4) {
-                        uint32_t bc = ((uint32_t)ls[0x2700+o]<<24)|((uint32_t)ls[0x2700+o+1]<<16)|
-                                      ((uint32_t)ls[0x2700+o+2]<<8)|ls[0x2700+o+3];
-                        uint32_t rp = ((uint32_t)real2700[o]<<24)|((uint32_t)real2700[o+1]<<16)|
-                                      ((uint32_t)real2700[o+2]<<8)|real2700[o+3];
-                        if (bc != rp)
-                            fprintf(stderr, "   0x%04X: build=%08X real=%08X\n", 0x2700+o, bc, rp);
-                    }
-                    /* EMPIRICAL TEST (LBP_POLICY_CTX): overlay the REAL policy's
-                     * SpursTasksetContext onto binkspu's LS 0x2700, replacing the C
-                     * reimpl, then let binkspu run with it. If the movie plane fills
-                     * (not green) the policy's fuller ctx is the fix (H1); if still
-                     * green, the frame-output gate is Bink-layer (H2). Keeps the
-                     * build_context 0x100 kernel ctx (moduleId "TK") intact. */
-                    if (wl_cfg & SPU_WL_CFG_POLICY_CTX) {
-                        memcpy(ls + 0x2700, real2700, sizeof real2700);
-                        fprintf(stderr, "[real-pm] OVERLAID policy ctx onto binkspu LS 0x2700 (LBP_POLICY_CTX)\n");
-                    }
-                    fflush(stderr);
-                }
-                #undef RDBE32
-            }
+            /* Bink-layer probe + real-policy A/B (image 3 = binkspu), cold. */
+            if (__builtin_expect(image_id == 3, 0))
+                spu_async_bink_probe_slow(ls, args_ea, taskid, taskset_ea, wl_cfg);
             if (wl_cfg & SPU_WL_CFG_SERIAL) spu_serial_lock_raw();   /* one SPU task runs at a time (LBP_SPU_SERIAL) */
             int32_t rc = spu_run_lifted_job_abi(fn, ls, args_ea, image_id,
                                                 1, r3, 0);
@@ -1091,14 +1110,8 @@ static void spu_async_run(spu_async_job* j)
              * ends. A reference dump from real hardware is a full local store,
              * so the only way to ask "what ELSE is different" -- rather than
              * checking one guessed word at a time -- is to diff all 256 KB. */
-            if (wl_cfg & SPU_WL_CFG_LS_DUMP) {
-                const char* pfx = s_wl_ls_dump_pfx;
-                char path[512];
-                snprintf(path, sizeof path, "%s_img%d.bin", pfx, image_id);
-                FILE* f = fopen(path, "wb");
-                if (f) { fwrite(ls, 1, SPU_LS_SIZE, f); fclose(f);
-                    fprintf(stderr, "[spu_workload] wrote local store -> %s\n", path); }
-            }
+            if (wl_cfg & SPU_WL_CFG_LS_DUMP)
+                spu_async_ls_dump_slow(ls, image_id);
             fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
                     "(job ran to completion, did not loop)\n", image_id, rc);
             if (wl_cfg & SPU_WL_CFG_SERIAL) spu_serial_unlock_raw();
@@ -1387,14 +1400,14 @@ static spu_wl_cl_int s_efbits_n;        /* lock-free fast-path gate */
 /* Per-thread last-hit slot hint: a task/flag repeatedly posts to or takes
  * from the same object, so validate-and-hit avoids hashing and probing the
  * rest of the table; every hit re-checks the stored owner so a recycled slot
- * falls back to the full lookup. */
+ * falls back to the full lookup. Packed (obj << 32 | slot) in one TLS word so
+ * every post/take load reads one TLS slot instead of two. */
 #if defined(_MSC_VER)
-static __declspec(thread) uint32_t s_efbits_hint_obj;
-static __declspec(thread) unsigned s_efbits_hint_idx;
+static __declspec(thread) uint64_t s_efbits_hint;
 #else
-static __thread uint32_t s_efbits_hint_obj;
-static __thread unsigned s_efbits_hint_idx;
+static __thread uint64_t s_efbits_hint;
 #endif
+#define EFBITS_HINT(obj, i) (((uint64_t)(uint32_t)(obj) << 32) | (uint32_t)(i))
 
 /* Hash the object EA to a probe start so several live wait objects do not all
  * probe slot 0..N in lockstep (each slot is its own cache line). */
@@ -1416,12 +1429,12 @@ static SPU_WL_NOINLINE void spu_ef_bits_post_slow(uint32_t obj, uint16_t bits)
             const uint32_t owner = (uint32_t)(w >> 32);
             if (owner == obj) {
                 if (((uint16_t)(w & 0xFFFFu) & bits) == bits) {
-                    s_efbits_hint_obj = obj; s_efbits_hint_idx = i;
+                    s_efbits_hint = EFBITS_HINT(obj, i);
                     return;   /* already owed */
                 }
                 if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, w | (uint64_t)bits,
                                                 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    s_efbits_hint_obj = obj; s_efbits_hint_idx = i;
+                    s_efbits_hint = EFBITS_HINT(obj, i);
                     return;
                 }
                 continue;   /* word changed; re-evaluate this slot */
@@ -1430,7 +1443,7 @@ static SPU_WL_NOINLINE void spu_ef_bits_post_slow(uint32_t obj, uint16_t bits)
                 if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, want_new,
                                                 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     __atomic_add_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
-                    s_efbits_hint_obj = obj; s_efbits_hint_idx = i;
+                    s_efbits_hint = EFBITS_HINT(obj, i);
                     return;
                 }
                 continue;
@@ -1443,8 +1456,9 @@ static SPU_WL_NOINLINE void spu_ef_bits_post_slow(uint32_t obj, uint16_t bits)
 void spu_ef_bits_post(uint32_t obj, uint16_t bits)
 {
     if (!obj || !bits) return;
-    if (__builtin_expect(obj == s_efbits_hint_obj, 1)) {
-        const unsigned i = s_efbits_hint_idx & (SPU_EFBITS_MAX - 1u);
+    const uint64_t hint = s_efbits_hint;
+    if (__builtin_expect((uint32_t)(hint >> 32) == obj, 1)) {
+        const unsigned i = (unsigned)hint & (SPU_EFBITS_MAX - 1u);
         uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_RELAXED);
         if ((uint32_t)(w >> 32) == obj) {
             for (;;) {
@@ -1470,8 +1484,9 @@ void spu_ef_bits_post(uint32_t obj, uint16_t bits)
 uint16_t spu_ef_bits_take(uint32_t obj)
 {
     if (!obj || __builtin_expect(spu_wl_load_int_acq(&s_efbits_n.v) == 0, 1)) return 0;
-    if (__builtin_expect(obj == s_efbits_hint_obj, 1)) {
-        const unsigned i = s_efbits_hint_idx & (SPU_EFBITS_MAX - 1u);
+    const uint64_t hint = s_efbits_hint;
+    if (__builtin_expect((uint32_t)(hint >> 32) == obj, 1)) {
+        const unsigned i = (unsigned)hint & (SPU_EFBITS_MAX - 1u);
         uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_RELAXED);
         while (w) {
             if ((uint32_t)(w >> 32) != obj) break;
@@ -1492,7 +1507,7 @@ uint16_t spu_ef_bits_take(uint32_t obj)
             if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, 0ull,
                                             0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 __atomic_sub_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
-                s_efbits_hint_obj = obj; s_efbits_hint_idx = i;
+                s_efbits_hint = EFBITS_HINT(obj, i);
                 return (uint16_t)(w & 0xFFFFu);
             }
             /* changed (e.g. post merged more bits): retry with new value */
@@ -1713,16 +1728,24 @@ static inline unsigned spu_sig_shadow_home(uint32_t ts, uint32_t task)
     x ^= x >> 15;
     return x & (SPU_SIG_SHADOW_HASH - 1u);
 }
-static SPU_WL_NOINLINE int spu_sig_shadow_slot(uint32_t ts, uint32_t task, int create)
+/* Inline per-thread hit validation so signal/wait fast paths avoid the
+ * out-of-line slot-search call whenever the cached entry still matches. */
+static inline int spu_sig_shadow_hint_slot(uint32_t ts, uint32_t task)
 {
-    /* Open-addressed lookup (no entries are ever removed): O(1) probes
-     * instead of a linear scan of every shadowed task on each signal/wait. */
     const uint32_t hint1 = s_shadow_hint_slot1;
     if (__builtin_expect(hint1 != 0, 1)) {
         const int hi = (int)hint1 - 1;
         if (s_shadow_ts[hi] == ts && s_shadow_task[hi] == (uint8_t)task)
             return hi;
     }
+    return -1;
+}
+static SPU_WL_NOINLINE int spu_sig_shadow_slot(uint32_t ts, uint32_t task, int create)
+{
+    /* Open-addressed lookup (no entries are ever removed): O(1) probes
+     * instead of a linear scan of every shadowed task on each signal/wait. */
+    const int hint = spu_sig_shadow_hint_slot(ts, task);
+    if (hint >= 0) return hint;
     const unsigned h = spu_sig_shadow_home(ts, task);
     for (unsigned n = 0; n < SPU_SIG_SHADOW_HASH; n++) {
         const unsigned p = (h + n) & (SPU_SIG_SHADOW_HASH - 1u);
@@ -1748,13 +1771,10 @@ static SPU_WL_NOINLINE int spu_sig_shadow_slot(uint32_t ts, uint32_t task, int c
 /* Caller holds s_sig_lock and checks SPU_WL_CFG_SIG_SHADOW. */
 static void spu_sig_shadow_set(uint32_t ts, uint32_t task)
 {
-    const uint32_t hint1 = s_shadow_hint_slot1;
-    if (__builtin_expect(hint1 != 0, 1)) {
-        const int hi = (int)hint1 - 1;
-        if (s_shadow_ts[hi] == ts && s_shadow_task[hi] == (uint8_t)task) {
-            s_shadow_pend[hi] = 1;
-            return;
-        }
+    const int hi = spu_sig_shadow_hint_slot(ts, task);
+    if (__builtin_expect(hi >= 0, 1)) {
+        s_shadow_pend[hi] = 1;
+        return;
     }
     int i = spu_sig_shadow_slot(ts, task, 1);
     if (i >= 0) {
@@ -2178,9 +2198,9 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
 #endif
     {
         int satisfied = spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId);
-        int sh_slot = -1;
+        int sh_slot = shadow_on ? spu_sig_shadow_hint_slot(taskset_ea, taskId) : -1;
         if (!satisfied && shadow_on) {
-            sh_slot = spu_sig_shadow_slot(taskset_ea, taskId, 0);
+            if (sh_slot < 0) sh_slot = spu_sig_shadow_slot(taskset_ea, taskId, 0);
             if (sh_slot >= 0 && s_shadow_pend[sh_slot]) satisfied = 1;
         }
         if (__builtin_expect(satisfied, 1)) {

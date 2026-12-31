@@ -5534,6 +5534,82 @@ static SPURS_NOINLINE void spurs_kern_poke_scan(int slot, const char* prefix, u3
         }
     }
 }
+/* Cold concurrent multi-lane dispatch (maxContention > 1). Out of line so the
+ * kernel pass loop does not carry the worker array / thread handles in its
+ * stack frame on the common maxContention <= 1 path. */
+static SPURS_NOINLINE void spurs_run_wkl_multi(spu_lifted_entry_fn fn, int image_id,
+                                               const uint8_t* pm, uint32_t sz,
+                                               uint64_t arg, u32 wid, u32 ea, u8 maxcont)
+{
+    HANDLE th[8]; struct spurs_pm_worker_arg wa[8];
+    unsigned nth = 0;
+    for (u32 sn = 1; sn < maxcont && nth < 7; sn++, nth++) {
+        wa[nth].fn = fn; wa[nth].image_id = image_id;
+        wa[nth].pm = pm; wa[nth].pm_size = sz;
+        wa[nth].arg = arg; wa[nth].wid = wid; wa[nth].ea = ea;
+        wa[nth].spu_num = sn;
+        th[nth] = CreateThread(NULL, 1u << 20, spurs_pm_worker, &wa[nth], 0, NULL);
+    }
+    spu_run_policy_module(fn, image_id, pm, sz, arg, wid, ea, 0);
+    if (nth) {
+        WaitForMultipleObjects(nth, th, TRUE, INFINITE);
+        for (unsigned k = 0; k < nth; k++) CloseHandle(th[k]);
+    }
+}
+/* Cold SPURS_KERN_WATCH=1 instance shadow state, kept out of the kernel thread's
+ * stack frame. Only k_part == 0 touches it (one watcher per instance slot). */
+#define SPURS_WATCH_LEN 0xC0u
+static unsigned char s_kern_watch_shadow[MAX_SPURS_INST][SPURS_WATCH_LEN];
+static int s_kern_watch_primed[MAX_SPURS_INST];
+static int s_kern_watch_logged[MAX_SPURS_INST];
+static SPURS_NOINLINE void spurs_kern_watch_check(int slot, const char* prefix, u32 ea)
+{
+    const unsigned char* live = (const unsigned char*)vm_base + ea;
+    unsigned char* sh = s_kern_watch_shadow[slot];
+    if (!s_kern_watch_primed[slot]) { memcpy(sh, live, SPURS_WATCH_LEN); s_kern_watch_primed[slot] = 1; return; }
+    if (memcmp(sh, live, SPURS_WATCH_LEN) == 0) return;
+    for (u32 o = 0; o < SPURS_WATCH_LEN; o++) {
+        if (sh[o] == live[o]) continue;
+        if (s_kern_watch_logged[slot] < 200) {
+            s_kern_watch_logged[slot]++;
+            fprintf(stderr, "[spurs-kern] \"%s\" INSTANCE +0x%02X: %02X -> %02X%s\n",
+                    prefix, o, sh[o], live[o],
+                    o < 16                    ? "  (wklReadyCount1)" :
+                    o >= 0x70 && o < 0x76     ? "  (wklSignal1)"     :
+                    o >= 0x80 && o < 0x90     ? "  (wklState1)"      :
+                    o >= 0xB0 && o < 0xB4     ? "  (wklEnabled)"     : "");
+        }
+    }
+    memcpy(sh, live, SPURS_WATCH_LEN);
+    fflush(stderr);
+}
+/* Per-workload PM timing accumulators (SPURS_PMTIME). The 10 s report body
+ * owns the snapshot arrays, keeping them out of the kernel thread's frame. */
+typedef struct {
+    _Alignas(128) LONGLONG tsum, tmax;
+    unsigned runs, busy;
+    unsigned long long spin;
+} SpursPmTimeSlot;
+static SpursPmTimeSlot s_pmt[MAX_SPURS_INST][16];
+static LONGLONG s_pmt_last_rep[MAX_SPURS_INST];   /* v29: per instance */
+static SPURS_NOINLINE void spurs_pmt_report_slow(int sl, u32 ea, u32 k_nparts,
+                                                 int solo, double win, LONGLONG k_freq)
+{
+    unsigned runs_snap[16], busy_snap[16];
+    for (int w2 = 0; w2 < 16; w2++) { runs_snap[w2] = s_pmt[sl][w2].runs; busy_snap[w2] = s_pmt[sl][w2].busy; }
+    spurs_wkl_quiet_report(sl, ea, runs_snap, busy_snap, win);   /* v102 [WKL-QUIET] */
+    fprintf(stderr, "[pm-time] inst %d, last %.1fs (%u threads, %s):", sl, win, k_nparts, solo ? "solo+wid%n" : "wid%n");
+    for (int w2 = 0; w2 < 16; w2++) if (s_pmt[sl][w2].runs) {
+        SpursPmTimeSlot* q = &s_pmt[sl][w2];
+        fprintf(stderr, " | w%d t%u %.0fms(%.0f%%) %ur/%ub max%.1fms spin%lluk", w2, spurs_wkl_part((u32)w2, k_nparts, solo),
+                1000.0 * q->tsum / k_freq, 100.0 * q->tsum / k_freq / win,
+                q->runs, q->busy, 1000.0 * q->tmax / k_freq,
+                q->spin / 1000ull);
+        q->tsum = 0; q->tmax = 0; q->runs = 0; q->busy = 0; q->spin = 0;
+    }
+    fprintf(stderr, "%c", 10);
+    if (sl == 0) spurs_lanes_report(win);
+}
 static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 {
 #ifdef _WIN32
@@ -5617,11 +5693,14 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
      * 1 ms and has never once seen them nonzero, across whole runs. Rather than
      * guess again, shadow the head of the instance and report EVERY byte the
      * title changes. Whatever the real kick is, it has to land in here. */
-    static const u32 WATCH_LEN = 0xC0;
-    unsigned char shadow[0xC0];
-    int shadow_primed = 0;
-    int watch = kc.watch;
-    int changes_logged = 0;
+    const int watch = kc.watch;
+    if (watch && k_part == 0) {
+        const int pslot = (int)(si - s_inst);
+        if (pslot >= 0 && pslot < MAX_SPURS_INST) {
+            s_kern_watch_primed[pslot] = 0;
+            s_kern_watch_logged[pslot] = 0;
+        }
+    }
     /* v127 PCORE_UNPIN_PHASE (default 12): while g_ab_mask == that phase, the instance-1 kernel thread (w3, ~95% busy,
      * pinned by v112 SPURS_INST1_PCORE during the freeze hunt) runs on all CPUs at NORMAL priority instead of the
      * P-cores -> in-run A/B of freeing a P-core for the main thread. Checked once per kernel pass (int compare). */
@@ -5635,6 +5714,46 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 #ifdef _WIN32
     int k_w0_pin = -1;   /* v132 ABX 0x01: -1 n/a, else current pin state of the w0 kernel (inst 0 part 0) */
     { const char* e = getenv("PS3_SPURS_PCORE"); if ((int)(si - s_inst) == 0 && k_part == 0 && e && *e && *e != '0') k_w0_pin = 1; }
+#endif
+    /* Immutable kernel-loop configuration / per-thread state resolved once
+     * before the pass loop instead of re-loading statics/TLS every pass. */
+    const LONGLONG k_freq = spurs_tsc_freq();
+    LONGLONG k_spin_ticks;
+    { const char* e = getenv("SPURS_SPIN_US"); long us = e ? atol(e) : 500;
+      k_spin_ticks = (LONGLONG)us * k_freq / 1000000; }
+    const char* k_tm_e = getenv("PS3_TELEM");
+    const int k_tm = (k_tm_e && *k_tm_e == '0') ? 0 : 1;
+    int k_hot = 0;
+    if ((int)(si - s_inst) == 1 && k_part == 0 && spurs_inst1_hot()) k_hot = 1;
+    static int s_inst1_nap = -1;
+    if (s_inst1_nap < 0) {
+        const char* e = getenv("SPURS_INST1_NAP");
+        s_inst1_nap = (e && *e == '1') ? 1 : 0;
+        fprintf(stderr, "[spurs-kern] v182 audio kernel naps: %s (SPURS_INST1_NAP)\n",
+                s_inst1_nap ? "after 2 ms idle (old)" : "never (spin)");
+    }
+    const int k_inst1_nap = s_inst1_nap;
+    {   /* v242A V242A_LLSPIN -> spu_channels.c */
+        extern volatile unsigned g_v242a_ll_cv, g_v242a_ll_y;
+        static int s_ll_init = 0;
+        if (__builtin_expect(!s_ll_init, 0)) {
+            const char* a = getenv("V242A_LLSPIN_CV"); const char* b = getenv("V242A_LLSPIN_Y");
+            g_v242a_ll_cv = (a && *a) ? (unsigned)atol(a) : 1000u;
+            g_v242a_ll_y = (b && *b) ? (unsigned)atol(b) : 100u;
+            s_ll_init = 1;
+        }
+    }
+    LONGLONG t_last_busy = 0;
+    u32 k_hot_idle = 0;
+    LONGLONG t_pass0 = 0, t_win0 = 0, t_busy = 0, t_idle = 0;
+    LONGLONG t_kr = 0;
+    LONGLONG hot_idle_us = -1;
+    LONGLONG wait_us_cfg = -1;
+    LONGLONG lean_spin_t = -1;
+    LONGLONG audspin_ticks = -1;
+    LONGLONG nap_after = -1, nap_us = 1000;
+#ifdef _WIN32
+    HANDLE t_tm = NULL; int t_tm_tried = 0;
 #endif
     for (;;) {
         /* v221A: publish the wids the pass that just ended dispatched (ps3_spurs_kick_wid's atomic owner bitmask) */
@@ -5673,22 +5792,13 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
          * on them -- each dependency hop of a CTaskMgr chain (often across
          * workloads/threads) paid a >= 1 ms Sleep. =0 -> old behaviour. */
         {
-            static LONGLONG s_freq = 0, s_spin_ticks = -1;
-            if (__builtin_expect(!s_freq, 0)) s_freq = spurs_tsc_freq();
-            if (__builtin_expect(s_spin_ticks < 0, 0)) { const char* e = getenv("SPURS_SPIN_US"); long us = e ? atol(e) : 500;   /* v28: 4000 -> 30000; v67: 2000; v68: 500 (play66/67 A/B) */
-                                    s_spin_ticks = (LONGLONG)us * s_freq / 1000000; }
-            static SPU_PM_TLS LONGLONG t_last_busy = 0;
-            static SPU_PM_TLS u32 k_hot_idle = 0;
             const LONGLONG now_q = spurs_tsc_now();
             /* v60b telemetry: share of wall time this kernel thread spent in passes that
              * found work vs passes that found nothing (spin). PS3_TELEM=0 off. */
-            static SPU_PM_TLS LONGLONG t_pass0 = 0, t_win0 = 0, t_busy = 0, t_idle = 0;
-            static int s_tm = -1;
-            if (__builtin_expect(s_tm < 0, 0)) { const char* e = getenv("PS3_TELEM"); s_tm = (e && *e == '0') ? 0 : 1; }
-            if (s_tm) {
+            if (k_tm) {
                 if (t_pass0) { if (k_busy_pass) t_busy += now_q - t_pass0; else t_idle += now_q - t_pass0; }
                 if (!t_win0) t_win0 = now_q;
-                if (now_q - t_win0 >= s_freq * 10) {
+                if (now_q - t_win0 >= k_freq * 10) {
                     double w = (double)(now_q - t_win0);
                     fprintf(stderr, "[SPURS-TELEM] \"%s\" part %u hosttid %lu: work passes %.0f%%, empty passes %.0f%%, asleep %.0f%%\n",
                             si->prefix, k_part, (unsigned long)GetCurrentThreadId(), 100.0 * t_busy / w, 100.0 * t_idle / w,
@@ -5697,9 +5807,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 }
             }
             if (kick_slot == 0) {   /* v82: one [SPURS-KICK] line per 10 s */
-                static LONGLONG t_kr = 0;
                 if (!t_kr) t_kr = now_q;
-                else if (now_q - t_kr >= s_freq * 10) {
+                else if (now_q - t_kr >= k_freq * 10) {
                     long w = InterlockedExchange(&s_kick_woke, 0), c = InterlockedExchange(&s_kick_calls, 0);
                     fprintf(stderr, "[SPURS-KICK] 10s: %ld polls woke %ld parked kernel threads (%ld threads registered, ab phase %d)\n",
                             c, w, s_kick_n, g_ab_mask);
@@ -5717,20 +5826,13 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                     if (g_tw_wid_n[w] > 0) { tw_spin = 1; break; }
                 }
             }
-            const int k_hot = ((int)(si - s_inst) == 1 && k_part == 0 && spurs_inst1_hot());   /* v140 */
             /* v182 SPURS_INST1_NAP (default 0; 1 = v140 behaviour): the hot audio kernel never naps. perf182 heavy-action
              * windows (w3 busy 94-96 %, 120-230 late audio holes per 5 s) still had 5 % of its samples in the timed
              * 250 us nap (WaitForMultipleObjects after 2 ms without work): each nap adds timer-slop latency to the next
              * mixer job at the moment it is the bottleneck. The thread owns a reserved physical core (v141
              * ps3_audio_core_claim), so spinning costs nothing elsewhere. */
-            static int s_inst1_nap = -1;
-            if (s_inst1_nap < 0) { const char* e = getenv("SPURS_INST1_NAP"); s_inst1_nap = (e && *e == '1') ? 1 : 0;
-                                   fprintf(stderr, "[spurs-kern] v182 audio kernel naps: %s (SPURS_INST1_NAP)\n", s_inst1_nap ? "after 2 ms idle (old)" : "never (spin)"); }
             {   /* v242A V242A_LLSPIN -> spu_channels.c */
-                extern volatile int g_v242a_llspin; extern volatile unsigned g_v242a_ll_cv, g_v242a_ll_y;
-                static int s_ll_init = 0;
-                if (__builtin_expect(!s_ll_init, 0)) { const char* a = getenv("V242A_LLSPIN_CV"); const char* b = getenv("V242A_LLSPIN_Y");
-                    g_v242a_ll_cv = (a && *a) ? (unsigned)atol(a) : 1000u; g_v242a_ll_y = (b && *b) ? (unsigned)atol(b) : 100u; s_ll_init = 1; }
+                extern volatile int g_v242a_llspin;
                 const int ll = v242a_feat(&s_v242a_llspin, 0);   /* default 0 (b951 F +0.9, b953 FF with SERIAL -2.6 fps) */
                 if (g_v242a_llspin != ll) g_v242a_llspin = ll;
             }
@@ -5740,13 +5842,13 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             LONGLONG k_aud_t = 0;
             if (k_hot) {
                 k_lean_aud = v242a_lean_bit(0x02);
-                k_aud_t = k_lean_aud ? s_freq / 3333 : s_freq / 500;
+                k_aud_t = k_lean_aud ? k_freq / 3333 : k_freq / 500;
                 if (k_lean_aud && v242a_feat(&s_v242a_audspin, 0)) {   /* v242A V242A_AUDSPIN */
-                    static LONGLONG s_as = -1; if (s_as < 0) { const char* e = getenv("V242A_AUDSPIN_US"); long us = e ? atol(e) : 50; if (us < 0) us = 0; s_as = (LONGLONG)us * s_freq / 1000000; }
-                    k_aud_t = s_as;
+                    if (audspin_ticks < 0) { const char* e = getenv("V242A_AUDSPIN_US"); long us = e ? atol(e) : 50; if (us < 0) us = 0; audspin_ticks = (LONGLONG)us * k_freq / 1000000; }
+                    k_aud_t = audspin_ticks;
                 }
             }
-            if (k_hot && (k_busy_pass || (!s_inst1_nap && !k_lean_aud) || now_q - t_last_busy < k_aud_t)) {
+            if (k_hot && (k_busy_pass || (!k_inst1_nap && !k_lean_aud) || now_q - t_last_busy < k_aud_t)) {
                 if (k_busy_pass) {
                     t_last_busy = now_q;
                     k_hot_idle = 0;
@@ -5755,20 +5857,19 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                      * Cuts ~315k/s empty w3 pm_wwsjob/getllar/DMA spins & L3 coherence thrash across ALL CPUs
                      * while keeping wakeup latency <= 50 us (<2% of a 2.67 ms 128-sample audio frame).
                      * SPURS_INST1_IDLE_US=0 restores legacy flat 32-PAUSE spin. */
-                    static long s_hot_idle_us = -1;
-                    if (__builtin_expect(s_hot_idle_us < 0, 0)) {
+                    if (__builtin_expect(hot_idle_us < 0, 0)) {
                         const char* e = getenv("SPURS_INST1_IDLE_US");
                         long v = e ? atol(e) : 50;
                         if (v < 0) v = 0;
                         if (v > 250) v = 250;
-                        s_hot_idle_us = v;
+                        hot_idle_us = v;
                         fprintf(stderr, "[spurs-kern] w52 audio kernel idle PAUSE backoff max: %ld us (SPURS_INST1_IDLE_US)\n", v);
                     }
-                    if (s_hot_idle_us > 0) {
+                    if (hot_idle_us > 0) {
                         if (k_hot_idle < 64u) k_hot_idle++;
-                        long target_us = (k_hot_idle < 2u) ? 2 : (k_hot_idle < 4u) ? 4 : (k_hot_idle < 8u) ? 8 : (k_hot_idle < 16u) ? 16 : (k_hot_idle < 32u) ? 32 : s_hot_idle_us;
-                        if (target_us > s_hot_idle_us) target_us = s_hot_idle_us;
-                        const LONGLONG wait_t = (LONGLONG)target_us * s_freq / 1000000;
+                        long target_us = (k_hot_idle < 2u) ? 2 : (k_hot_idle < 4u) ? 4 : (k_hot_idle < 8u) ? 8 : (k_hot_idle < 16u) ? 16 : (k_hot_idle < 32u) ? 32 : hot_idle_us;
+                        if (target_us > hot_idle_us) target_us = hot_idle_us;
+                        const LONGLONG wait_t = (LONGLONG)target_us * k_freq / 1000000;
                         do {
                             for (int z = 0; z < 32; z++) YieldProcessor();
                         } while (spurs_tsc_now() - now_q < wait_t);
@@ -5789,25 +5890,22 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 static const int ab_spin[5] = { -1, -1, -1, 2000, -1 }, ab_wait[5] = { -1, -1, -1, 50, -1 };   /* v93: phase 3 = boost owner + 2 ms spin / 50 us naps */   /* v83: PS3_AB phases select TASKWAIT_BOOST modes, idle policy fixed */
                 const int k_lean = v241a_lean();   /* v241A */
                 const int k_lean_spin = v242a_lean_bit_with_lean(0x01, k_lean);   /* v242A component 01 */
-                static LONGLONG s_wait_us = -1;
-                if (s_wait_us < 0) { const char* e = getenv("SPURS_IDLE_WAIT_US"); s_wait_us = e ? atol(e) : 250; }
+                if (wait_us_cfg < 0) { const char* e = getenv("SPURS_IDLE_WAIT_US"); wait_us_cfg = e ? atol(e) : 250; }
                 const int ph = g_ab_mask; /* phase index 0..4 under PS3_AB, else 0 */
-                LONGLONG spin_t = (ph > 0 && ph < 5 && ab_spin[ph] >= 0) ? (LONGLONG)ab_spin[ph] * s_freq / 1000000 : s_spin_ticks;
-                if ((g_abx & 0x08) && spin_t > s_freq / 10000) spin_t = s_freq / 10000;   /* v132 ABX 0x08: kernel spin window 500 -> 100 us */
+                LONGLONG spin_t = (ph > 0 && ph < 5 && ab_spin[ph] >= 0) ? (LONGLONG)ab_spin[ph] * k_freq / 1000000 : k_spin_ticks;
+                if ((g_abx & 0x08) && spin_t > k_freq / 10000) spin_t = k_freq / 10000;   /* v132 ABX 0x08: kernel spin window 500 -> 100 us */
                 if (k_lean_spin) {   /* v241A lean: short kernel spin window (v242A: component 01) */
-                    static LONGLONG s_lean_t = -1;
-                    if (s_lean_t < 0) { const char* e = getenv("V241A_LEAN_SPIN_US"); long us = e ? atol(e) : 50; if (us < 0) us = 0; s_lean_t = (LONGLONG)us * s_freq / 1000000; }
-                    if (spin_t > s_lean_t) spin_t = s_lean_t;
+                    if (lean_spin_t < 0) { const char* e = getenv("V241A_LEAN_SPIN_US"); long us = e ? atol(e) : 50; if (us < 0) us = 0; lean_spin_t = (LONGLONG)us * k_freq / 1000000; }
+                    if (spin_t > lean_spin_t) spin_t = lean_spin_t;
                 }
-                LONGLONG wait_us = (ph > 0 && ph < 5 && ab_wait[ph] >= 0) ? ab_wait[ph] : s_wait_us;
+                LONGLONG wait_us = (ph > 0 && ph < 5 && ab_wait[ph] >= 0) ? ab_wait[ph] : wait_us_cfg;
                 if (k_lean && kick_slot >= 0 && v242a_feat(&s_v242a_nap, 0)) {   /* v242A V242A_NAP: long-idle kernels park longer (kick still wakes) */
-                    static LONGLONG s_nap_after = -1, s_nap_us = 1000;
-                    if (s_nap_after < 0) { const char* a = getenv("V242A_NAP_AFTER_US"); const char* u = getenv("V242A_NAP_US");
-                        long av = a ? atol(a) : 3000; if (av < 0) av = 0; s_nap_after = (LONGLONG)av * s_freq / 1000000;
-                        if (u) s_nap_us = atol(u);
-                        if (s_nap_us < 0) s_nap_us = 0;
-                        if (s_nap_us > 16000) s_nap_us = 16000; }
-                    if (now_q - t_last_busy >= s_nap_after && wait_us < s_nap_us) wait_us = s_nap_us;
+                    if (nap_after < 0) { const char* a = getenv("V242A_NAP_AFTER_US"); const char* u = getenv("V242A_NAP_US");
+                        long av = a ? atol(a) : 3000; if (av < 0) av = 0; nap_after = (LONGLONG)av * k_freq / 1000000;
+                        if (u) nap_us = atol(u);
+                        if (nap_us < 0) nap_us = 0;
+                        if (nap_us > 16000) nap_us = 16000; }
+                    if (now_q - t_last_busy >= nap_after && wait_us < nap_us) wait_us = nap_us;
                 }
                 if (now_q - t_last_busy < spin_t) SwitchToThread();
                 else if (kick_slot >= 0 && wait_us > 0)
@@ -5815,7 +5913,6 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 else if (wait_us >= 1000) Sleep((DWORD)(wait_us / 1000));
                 else {
 #ifdef _WIN32
-                    static SPU_PM_TLS HANDLE t_tm = NULL; static SPU_PM_TLS int t_tm_tried = 0;
                     if (!t_tm_tried) { t_tm_tried = 1; t_tm = CreateWaitableTimerExW(NULL, NULL, 0x00000002, 0x1F0003); }
                     if (t_tm && wait_us > 0) { LARGE_INTEGER due; due.QuadPart = -(wait_us * 10); SetWaitableTimer(t_tm, &due, 0, NULL, NULL, FALSE); WaitForSingleObject(t_tm, INFINITE); }
                     else if (wait_us > 0) Sleep(1); else SwitchToThread();
@@ -5824,7 +5921,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 #endif
                 }
             }
-            if (s_tm) t_pass0 = spurs_tsc_now();
+            if (k_tm) t_pass0 = spurs_tsc_now();
         }
         k_busy_pass = 0;
         k_owned = k_owned_new; k_owned_new = 0;   /* v132 */
@@ -5834,24 +5931,9 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         if (!ea || kc.pm_off) continue;
 
         if (watch && k_part == 0) {
-            const unsigned char* live = (const unsigned char*)vm_base + ea;
-            if (!shadow_primed) { memcpy(shadow, live, WATCH_LEN); shadow_primed = 1; }
-            else if (memcmp(shadow, live, WATCH_LEN) != 0) {
-                for (u32 o = 0; o < WATCH_LEN; o++) {
-                    if (shadow[o] == live[o]) continue;
-                    if (changes_logged < 200) {
-                        changes_logged++;
-                        fprintf(stderr, "[spurs-kern] \"%s\" INSTANCE +0x%02X: %02X -> %02X%s\n",
-                                si->prefix, o, shadow[o], live[o],
-                                o < 16                    ? "  (wklReadyCount1)" :
-                                o >= 0x70 && o < 0x76     ? "  (wklSignal1)"     :
-                                o >= 0x80 && o < 0x90     ? "  (wklState1)"      :
-                                o >= 0xB0 && o < 0xB4     ? "  (wklEnabled)"     : "");
-                    }
-                }
-                memcpy(shadow, live, WATCH_LEN);
-                fflush(stderr);
-            }
+            const int pslot = (int)(si - s_inst);
+            if (pslot >= 0 && pslot < MAX_SPURS_INST)
+                spurs_kern_watch_check(pslot, si->prefix, ea);
         }
 
         u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
@@ -6047,20 +6129,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                      * spurs_pm_worker): each lane advances in parallel so the
                      * cross-SPU barrier resolves. Spawn maxcont-1 workers for
                      * lanes 1..N-1 and run lane 0 on this thread, then join. */
-                    HANDLE th[8]; struct spurs_pm_worker_arg wa[8];
-                    unsigned nth = 0;
-                    for (u32 sn = 1; sn < maxcont && nth < 7; sn++, nth++) {
-                        wa[nth].fn = r->fn; wa[nth].image_id = r->image_id;
-                        wa[nth].pm = pm; wa[nth].pm_size = sz;
-                        wa[nth].arg = arg; wa[nth].wid = wid; wa[nth].ea = ea;
-                        wa[nth].spu_num = sn;
-                        th[nth] = CreateThread(NULL, 1u << 20, spurs_pm_worker, &wa[nth], 0, NULL);
-                    }
-                    spu_run_policy_module(r->fn, r->image_id, pm, sz, arg, wid, ea, 0);
-                    if (nth) {
-                        WaitForMultipleObjects(nth, th, TRUE, INFINITE);
-                        for (unsigned k = 0; k < nth; k++) CloseHandle(th[k]);
-                    }
+                    spurs_run_wkl_multi(r->fn, r->image_id, pm, sz, arg, wid, ea, maxcont);
                 }
             }
             *(vm_base + ea + SPURS_WKL_CURCONT + wid) = 0;
@@ -6072,41 +6141,20 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
              * kernel thread (one thread at ~92% while the rest idle). */
             {
                 if (wl_stats) {
-                    typedef struct {
-                        _Alignas(128) LONGLONG tsum, tmax;
-                        unsigned runs, busy;
-                        unsigned long long spin;
-                    } PmTimeSlot;
-                    static PmTimeSlot s_pmt[MAX_SPURS_INST][16];
-                    static LONGLONG s_freq2 = 0, s_last_rep[MAX_SPURS_INST];   /* v29: per instance (shared one starved inst 0's report: its sums spanned ~12 windows) */
                     const LONGLONG t1_q = spurs_tsc_now();
-                    if (__builtin_expect(!s_freq2, 0)) s_freq2 = spurs_tsc_freq();
                     int sl = (int)(si - s_inst);
-                    if (!s_last_rep[sl]) s_last_rep[sl] = t1_q;
+                    if (!s_pmt_last_rep[sl]) s_pmt_last_rep[sl] = t1_q;
                     LONGLONG d = t1_q - _pmt0;
-                    PmTimeSlot* pmts = &s_pmt[sl][wid];
+                    SpursPmTimeSlot* pmts = &s_pmt[sl][wid];
                     pmts->tsum += d; pmts->runs++;
                     if (d > pmts->tmax) pmts->tmax = d;
                     if (g_spurs_pm_polls) pmts->busy++;
-                    if (sl < 2 && __builtin_expect(s_fr_on, 0)) { g_fr_runs[sl][wid]++; if (g_spurs_pm_polls) g_fr_busy_us[sl][wid] += d * 1000000 / s_freq2; }   /* v113 */
+                    if (sl < 2 && __builtin_expect(s_fr_on, 0)) { g_fr_runs[sl][wid]++; if (g_spurs_pm_polls) g_fr_busy_us[sl][wid] += d * 1000000 / k_freq; }   /* v113 */
                     pmts->spin += g_spu_spin_polls - _spin0;
-                    if (k_part == 0 && t1_q - s_last_rep[sl] > 10 * s_freq2) {
-                        double win = (double)(t1_q - s_last_rep[sl]) / (double)s_freq2;
-                        s_last_rep[sl] = t1_q;
-                        unsigned runs_snap[16], busy_snap[16];
-                        for (int w2 = 0; w2 < 16; w2++) { runs_snap[w2] = s_pmt[sl][w2].runs; busy_snap[w2] = s_pmt[sl][w2].busy; }
-                        spurs_wkl_quiet_report(sl, ea, runs_snap, busy_snap, win);   /* v102 [WKL-QUIET] */
-                        fprintf(stderr, "[pm-time] inst %d, last %.1fs (%u threads, %s):", sl, win, k_nparts, si->solo ? "solo+wid%n" : "wid%n");
-                        for (int w2 = 0; w2 < 16; w2++) if (s_pmt[sl][w2].runs) {
-                            PmTimeSlot* q = &s_pmt[sl][w2];
-                            fprintf(stderr, " | w%d t%u %.0fms(%.0f%%) %ur/%ub max%.1fms spin%lluk", w2, spurs_wkl_part((u32)w2, k_nparts, si->solo),
-                                    1000.0 * q->tsum / s_freq2, 100.0 * q->tsum / s_freq2 / win,
-                                    q->runs, q->busy, 1000.0 * q->tmax / s_freq2,
-                                    q->spin / 1000ull);
-                            q->tsum = 0; q->tmax = 0; q->runs = 0; q->busy = 0; q->spin = 0;
-                        }
-                        fprintf(stderr, "%c", 10);
-                        if (sl == 0) spurs_lanes_report(win);
+                    if (k_part == 0 && t1_q - s_pmt_last_rep[sl] > 10 * k_freq) {
+                        double win = (double)(t1_q - s_pmt_last_rep[sl]) / (double)k_freq;
+                        s_pmt_last_rep[sl] = t1_q;
+                        spurs_pmt_report_slow(sl, ea, k_nparts, si->solo, win, k_freq);
                     }
                 }
             }

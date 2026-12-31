@@ -2435,15 +2435,58 @@ static __attribute__((noinline)) void spu_put_post_copy_slow(
  * Pass 4: plain GET/PUT, atomic, and list paths are separate tail-called
  * helpers, so the top dispatcher is call-free (all edges are tail jumps) and
  * GETLLAR/PUTLLC/PUTLLUC execute without a dispatcher call/prologue. */
-static __attribute__((noinline)) void spu_wrch_mfc_plain_fast(
+/* Pass 5: GET and PUT bodies are separate tail-called helpers so each keeps
+ * its own smaller frame/code footprint (the GET path has no coherence fence,
+ * the PUT path has no overlay validation). Shared validation stays in the
+ * tiny leaf dispatcher below, which needs no frame. */
+static __attribute__((noinline)) void spu_wrch_mfc_plain_get_fast(
+    spu_context* ctx, uint32_t v)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    extern int g_spu_ovl_fast_skip;
+    extern volatile int g_occ_live;
+    const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    const uint32_t ea = ctx->mfc_eal;
+    const uint32_t sz = ctx->mfc_size;
+    if (__builtin_expect(
+            (sz < 512u || m_lsa >= 0x8000u) &&
+            !spu_rc_overlaps_lsa(ctx, m_lsa, sz) &&
+            !(ctx->image_id == 2 && m_lsa == 0xC00u) &&
+            ((g_spu_ovl_fast_skip ^ 1) | g_occ_live) == 0, 1) &&
+        __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
+        spu_ch_dma_copy(ctx->ls + m_lsa, vm_base + ea, sz);
+        return;
+    }
+    spu_wrch_mfc_cmd_slow(ctx, v);
+}
+static __attribute__((noinline)) void spu_wrch_mfc_plain_put_fast(
     spu_context* ctx, uint32_t v, uint32_t cfg)
 {
     extern uint8_t g_vm_page_bitmap[65536 / 8];
-    extern int g_spu_dma_fast;
-    extern int g_spu_ovl_fast_skip;
-    extern volatile int g_occ_live;
-    extern int g_spu_ls_watch_n;
     extern uint32_t g_barrier_sync_watch;
+    const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    const uint32_t ea = ctx->mfc_eal;
+    const uint32_t sz = ctx->mfc_size;
+    if (__builtin_expect(g_barrier_sync_watch == 0u && spu_fast_runtime_cfg(cfg), 1)) {
+        const uint32_t a0 = ea & ~127u;
+        const uint32_t a1 = (ea + sz - 1u) & ~127u;
+        if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1) &&
+            __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
+            spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            const int need_notify = spu_coh_range_reserved_fast(a0, a1);
+            if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0))
+                spu_put_post_copy_slow(ctx, ea, sz, a0, a1, need_notify);
+            return;
+        }
+    }
+    spu_wrch_mfc_cmd_slow(ctx, v);
+}
+static __attribute__((noinline)) void spu_wrch_mfc_plain_fast(
+    spu_context* ctx, uint32_t v, uint32_t cfg)
+{
+    extern int g_spu_dma_fast;
+    extern int g_spu_ls_watch_n;
     const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
     const uint32_t ea = ctx->mfc_eal;
     const uint32_t sz = ctx->mfc_size;
@@ -2455,35 +2498,11 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_fast(
             (ctx->mfc_eah | ctx->list_stall_mask) == 0u &&
             vm_base != NULL &&
             ((g_spu_dma_fast ^ 1) | g_spu_ls_watch_n) == 0, 1)) {
-        if ((v - 0x40u) <= 2u) {
-            if (__builtin_expect(
-                    (sz < 512u || m_lsa >= 0x8000u) &&
-                    !spu_rc_overlaps_lsa(ctx, m_lsa, sz) &&
-                    !(ctx->image_id == 2 && m_lsa == 0xC00u) &&
-                    ((g_spu_ovl_fast_skip ^ 1) | g_occ_live) == 0, 1)) {
-                if (__builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
-                    spu_ch_dma_copy(ctx->ls + m_lsa, vm_base + ea, sz);
-                    return;
-                }
-            }
-        } else {
-            if (__builtin_expect(g_barrier_sync_watch == 0u && spu_fast_runtime_cfg(cfg), 1)) {
-                const uint32_t a0 = ea & ~127u;
-                const uint32_t a1 = (ea + sz - 1u) & ~127u;
-                if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1)) {
-                    if (__builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
-                        spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
-                        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                        const int need_notify = spu_coh_range_reserved_fast(a0, a1);
-                        if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0)) {
-                            spu_put_post_copy_slow(ctx, ea, sz, a0, a1, need_notify);
-                            return;
-                        }
-                        return;
-                    }
-                }
-            }
-        }
+        if ((v - 0x40u) <= 2u)
+            spu_wrch_mfc_plain_get_fast(ctx, v);
+        else
+            spu_wrch_mfc_plain_put_fast(ctx, v, cfg);
+        return;
     }
     spu_wrch_mfc_cmd_slow(ctx, v);
 }
@@ -2544,135 +2563,160 @@ static inline __attribute__((always_inline)) void spu_list_prefetch_next(
         }
     }
 }
+/* Pass 5: split the GETL and PUTL loops into their own tail-called helpers.
+ * Each keeps a single copy of the inline DMA copy (instead of both loops
+ * sharing one large frame), while the shared validation stays in the leaf
+ * dispatcher below. */
+static __attribute__((noinline)) void spu_wrch_mfc_list_get_fast(
+    spu_context* ctx, uint32_t v)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    extern int g_spu_dmastat_enabled;
+    const uint32_t list_lsa = ctx->mfc_eal & SPU_LS_MASK;
+    const uint32_t num_elements = ctx->mfc_size >> 3;
+    const int dmastat = __builtin_expect(g_spu_dmastat_enabled, 0);
+    if (__builtin_expect(dmastat, 0)) g_spu_dmastat.n_list++;
+    if (__builtin_expect(num_elements == 0u, 0)) return;
+    const int rc_any = (ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
+                        ctx->resident_code[2].image_id | ctx->resident_code[3].image_id) != 0;
+    uint32_t dest_lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    const uint32_t base_cmd = v & ~0x04u;
+    uint8_t* const ls_base = ctx->ls;
+    uint8_t* const vm = vm_base;
+    const uint8_t* const pg_bm = g_vm_page_bitmap;
+    const int img_is_2 = (ctx->image_id == 2);
+    const uint8_t* ep = ls_base + list_lsa;
+    for (uint32_t i = 0; i < num_elements; i++, ep += 8u) {
+        spu_list_prefetch_next(ep, i, num_elements, vm);
+        uint32_t sf_be, eal_be;
+        __builtin_memcpy(&sf_be, ep, 4);
+        __builtin_memcpy(&eal_be, ep + 4, 4);
+        const uint32_t size_and_flags = __builtin_bswap32(sf_be);
+        const uint32_t eal = __builtin_bswap32(eal_be);
+        const uint32_t xfer_size = size_and_flags & 0x7FFFu;
+        const int stall_notify = (int)(size_and_flags >> 31);
+        if (xfer_size) {
+            const uint32_t transfer_lsa = ((dest_lsa & ~15u) | (eal & 15u)) & SPU_LS_MASK;
+            int done = 0;
+            if (__builtin_expect(
+                    xfer_size <= 16384u &&
+                    transfer_lsa + xfer_size <= SPU_LS_SIZE &&
+                    (uint32_t)(eal - 0x10000u) <= (0xFFFF0000u - xfer_size) &&
+                    (eal >> 28) != 0xCu &&
+                    (xfer_size < 512u || transfer_lsa >= 0x8000u) &&
+                    !(img_is_2 && transfer_lsa == 0xC00u) &&
+                    (!rc_any || !spu_rc_overlaps_lsa_any(ctx, transfer_lsa, xfer_size)) &&
+                    mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
+                spu_ch_dma_copy(ls_base + transfer_lsa, vm + eal, xfer_size);
+                if (__builtin_expect(dmastat, 0)) {
+                    g_spu_dmastat.n_get++;
+                    g_spu_dmastat.b_get += xfer_size;
+                }
+                done = 1;
+            }
+            if (__builtin_expect(!done, 0)) {
+                int rc = mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
+                if (rc != 0) return;
+            }
+            dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
+        }
+        if (__builtin_expect(stall_notify != 0, 0)) {
+            spu_list_stall_park_slow(ctx, list_lsa + (i + 1u) * 8u,
+                                     num_elements - i - 1u, dest_lsa, base_cmd);
+            return;
+        }
+    }
+}
+static __attribute__((noinline)) void spu_wrch_mfc_list_put_fast(
+    spu_context* ctx, uint32_t v)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    extern int g_spu_dmastat_enabled;
+    extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+    const uint32_t list_lsa = ctx->mfc_eal & SPU_LS_MASK;
+    const uint32_t num_elements = ctx->mfc_size >> 3;
+    const int dmastat = __builtin_expect(g_spu_dmastat_enabled, 0);
+    if (__builtin_expect(dmastat, 0)) g_spu_dmastat.n_list++;
+    if (__builtin_expect(num_elements == 0u, 0)) return;
+    uint32_t dest_lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    const uint32_t base_cmd = v & ~0x04u;
+    uint8_t* const ls_base = ctx->ls;
+    uint8_t* const vm = vm_base;
+    const uint8_t* const pg_bm = g_vm_page_bitmap;
+    void (*const put_hook)(uint32_t, uint32_t) = g_spu_put_hook;
+    const uint8_t* ep = ls_base + list_lsa;
+    for (uint32_t i = 0; i < num_elements; i++, ep += 8u) {
+        spu_list_prefetch_next(ep, i, num_elements, vm);
+        uint32_t sf_be, eal_be;
+        __builtin_memcpy(&sf_be, ep, 4);
+        __builtin_memcpy(&eal_be, ep + 4, 4);
+        const uint32_t size_and_flags = __builtin_bswap32(sf_be);
+        const uint32_t eal = __builtin_bswap32(eal_be);
+        const uint32_t xfer_size = size_and_flags & 0x7FFFu;
+        const int stall_notify = (int)(size_and_flags >> 31);
+        if (xfer_size) {
+            const uint32_t transfer_lsa = ((dest_lsa & ~15u) | (eal & 15u)) & SPU_LS_MASK;
+            int done = 0;
+            if (__builtin_expect(
+                    xfer_size <= 16384u &&
+                    transfer_lsa + xfer_size <= SPU_LS_SIZE &&
+                    (uint32_t)(eal - 0x10000u) <= (0xFFFF0000u - xfer_size) &&
+                    (eal >> 28) != 0xCu &&
+                    mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
+                const uint32_t a0 = eal & ~127u;
+                const uint32_t a1 = (eal + xfer_size - 1u) & ~127u;
+                if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1)) {
+                    spu_ch_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0))
+                        spu_coh_notify_span_slow(ctx, a0, a1);
+                    if (__builtin_expect(dmastat, 0)) {
+                        g_spu_dmastat.n_put++;
+                        g_spu_dmastat.b_put += xfer_size;
+                    }
+                    if (__builtin_expect(put_hook != NULL, 0))
+                        put_hook(eal, xfer_size);
+                    done = 1;
+                }
+            }
+            if (__builtin_expect(!done, 0)) {
+                int rc = mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
+                if (rc != 0) return;
+            }
+            dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
+        }
+        if (__builtin_expect(stall_notify != 0, 0)) {
+            spu_list_stall_park_slow(ctx, list_lsa + (i + 1u) * 8u,
+                                     num_elements - i - 1u, dest_lsa, base_cmd);
+            return;
+        }
+    }
+}
 static __attribute__((noinline)) void spu_wrch_mfc_list_fast(spu_context* ctx, uint32_t v, uint32_t cfg)
 {
-                    /* Wave 30: fast inline SIMD DMA-list path for MFC_GETL/GETLB/GETLF & PUTL/PUTLB/PUTLF.
-                     * Specialized GETL vs PUTL loops hoist invariants and keep I-cache tight.
-                     * Validation fallthrough tail-calls slow itself so callers tail-jump here. */
-                    extern uint8_t g_vm_page_bitmap[65536 / 8];
-                    extern int g_spu_dma_fast;
-                    extern int g_spu_ovl_fast_skip;
-                    extern volatile int g_occ_live;
-                    extern int g_spu_ls_watch_n;
-                    extern uint32_t g_barrier_sync_watch;
-                    extern int g_spu_dmastat_enabled;
-                    extern int g_v246c_dmapf;
-                    extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
-                    const int is_get = (v >= 0x44u);
-                    const uint32_t list_lsa = ctx->mfc_eal & SPU_LS_MASK;
-                    const uint32_t num_elements = ctx->mfc_size >> 3;
-                    if (__builtin_expect(
-                            (ctx->mfc_eah | ctx->list_stall_mask | g_barrier_sync_watch) == 0u &&
-                            ctx->mfc_size <= SPU_LS_SIZE &&
-                            list_lsa + (num_elements << 3) <= SPU_LS_SIZE &&
-                            vm_base != NULL &&
-                            ((g_spu_dma_fast ^ 1) | g_spu_ls_watch_n | g_v246c_dmapf) == 0 &&
-                            spu_fast_runtime_cfg(cfg) &&
-                            (!is_get || (((g_spu_ovl_fast_skip ^ 1) | g_occ_live) == 0)), 1)) {
-                        const int dmastat = __builtin_expect(g_spu_dmastat_enabled, 0);
-                        const int rc_any = (ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
-                                            ctx->resident_code[2].image_id | ctx->resident_code[3].image_id) != 0;
-                        if (__builtin_expect(dmastat, 0)) g_spu_dmastat.n_list++;
-                        if (__builtin_expect(num_elements == 0u, 0)) return;
-                        uint32_t dest_lsa = ctx->mfc_lsa & SPU_LS_MASK;
-                        const uint32_t base_cmd = v & ~0x04u;
-                        uint8_t* const ls_base = ctx->ls;
-                        uint8_t* const vm = vm_base;
-                        const uint8_t* const pg_bm = g_vm_page_bitmap;
-                        const int img_is_2 = (ctx->image_id == 2);
-                        void (*const put_hook)(uint32_t, uint32_t) = g_spu_put_hook;
-                        const uint8_t* ep = ls_base + list_lsa;
-                        if (is_get) {
-                            for (uint32_t i = 0; i < num_elements; i++, ep += 8u) {
-                                spu_list_prefetch_next(ep, i, num_elements, vm);
-                                uint32_t sf_be, eal_be;
-                                __builtin_memcpy(&sf_be, ep, 4);
-                                __builtin_memcpy(&eal_be, ep + 4, 4);
-                                const uint32_t size_and_flags = __builtin_bswap32(sf_be);
-                                const uint32_t eal = __builtin_bswap32(eal_be);
-                                const uint32_t xfer_size = size_and_flags & 0x7FFFu;
-                                const int stall_notify = (int)(size_and_flags >> 31);
-                                if (xfer_size) {
-                                    const uint32_t transfer_lsa = ((dest_lsa & ~15u) | (eal & 15u)) & SPU_LS_MASK;
-                                    int done = 0;
-                                    if (__builtin_expect(
-                                            xfer_size <= 16384u &&
-                                            transfer_lsa + xfer_size <= SPU_LS_SIZE &&
-                                            (uint32_t)(eal - 0x10000u) <= (0xFFFF0000u - xfer_size) &&
-                                            (eal >> 28) != 0xCu &&
-                                            (xfer_size < 512u || transfer_lsa >= 0x8000u) &&
-                                            !(img_is_2 && transfer_lsa == 0xC00u) &&
-                                            (!rc_any || !spu_rc_overlaps_lsa_any(ctx, transfer_lsa, xfer_size)) &&
-                                            mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
-                                        spu_ch_dma_copy(ls_base + transfer_lsa, vm + eal, xfer_size);
-                                        if (__builtin_expect(dmastat, 0)) {
-                                            g_spu_dmastat.n_get++;
-                                            g_spu_dmastat.b_get += xfer_size;
-                                        }
-                                        done = 1;
-                                    }
-                                    if (__builtin_expect(!done, 0)) {
-                                        int rc = mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
-                                        if (rc != 0) return;
-                                    }
-                                    dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
-                                }
-                                if (__builtin_expect(stall_notify != 0, 0)) {
-                                    spu_list_stall_park_slow(ctx, list_lsa + (i + 1u) * 8u,
-                                                             num_elements - i - 1u, dest_lsa, base_cmd);
-                                    return;
-                                }
-                            }
-                        } else {
-                            for (uint32_t i = 0; i < num_elements; i++, ep += 8u) {
-                                spu_list_prefetch_next(ep, i, num_elements, vm);
-                                uint32_t sf_be, eal_be;
-                                __builtin_memcpy(&sf_be, ep, 4);
-                                __builtin_memcpy(&eal_be, ep + 4, 4);
-                                const uint32_t size_and_flags = __builtin_bswap32(sf_be);
-                                const uint32_t eal = __builtin_bswap32(eal_be);
-                                const uint32_t xfer_size = size_and_flags & 0x7FFFu;
-                                const int stall_notify = (int)(size_and_flags >> 31);
-                                if (xfer_size) {
-                                    const uint32_t transfer_lsa = ((dest_lsa & ~15u) | (eal & 15u)) & SPU_LS_MASK;
-                                    int done = 0;
-                                    if (__builtin_expect(
-                                            xfer_size <= 16384u &&
-                                            transfer_lsa + xfer_size <= SPU_LS_SIZE &&
-                                            (uint32_t)(eal - 0x10000u) <= (0xFFFF0000u - xfer_size) &&
-                                            (eal >> 28) != 0xCu &&
-                                            mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
-                                        const uint32_t a0 = eal & ~127u;
-                                        const uint32_t a1 = (eal + xfer_size - 1u) & ~127u;
-                                        if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1)) {
-                                            spu_ch_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
-                                            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                                            if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0))
-                                                spu_coh_notify_span_slow(ctx, a0, a1);
-                                            if (__builtin_expect(dmastat, 0)) {
-                                                g_spu_dmastat.n_put++;
-                                                g_spu_dmastat.b_put += xfer_size;
-                                            }
-                                            if (__builtin_expect(put_hook != NULL, 0))
-                                                put_hook(eal, xfer_size);
-                                            done = 1;
-                                        }
-                                    }
-                                    if (__builtin_expect(!done, 0)) {
-                                        int rc = mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
-                                        if (rc != 0) return;
-                                    }
-                                    dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
-                                }
-                                if (__builtin_expect(stall_notify != 0, 0)) {
-                                    spu_list_stall_park_slow(ctx, list_lsa + (i + 1u) * 8u,
-                                                             num_elements - i - 1u, dest_lsa, base_cmd);
-                                    return;
-                                }
-                            }
-                        }
-                        return;
-                    }
+    extern int g_spu_dma_fast;
+    extern int g_spu_ovl_fast_skip;
+    extern volatile int g_occ_live;
+    extern int g_spu_ls_watch_n;
+    extern uint32_t g_barrier_sync_watch;
+    extern int g_v246c_dmapf;
+    const int is_get = (v >= 0x44u);
+    const uint32_t list_lsa = ctx->mfc_eal & SPU_LS_MASK;
+    const uint32_t num_elements = ctx->mfc_size >> 3;
+    if (__builtin_expect(
+            (ctx->mfc_eah | ctx->list_stall_mask | g_barrier_sync_watch) == 0u &&
+            ctx->mfc_size <= SPU_LS_SIZE &&
+            list_lsa + (num_elements << 3) <= SPU_LS_SIZE &&
+            vm_base != NULL &&
+            ((g_spu_dma_fast ^ 1) | g_spu_ls_watch_n | g_v246c_dmapf) == 0 &&
+            spu_fast_runtime_cfg(cfg) &&
+            (!is_get || (((g_spu_ovl_fast_skip ^ 1) | g_occ_live) == 0)), 1)) {
+        if (is_get)
+            spu_wrch_mfc_list_get_fast(ctx, v);
+        else
+            spu_wrch_mfc_list_put_fast(ctx, v);
+        return;
+    }
     spu_wrch_mfc_cmd_slow(ctx, v);
 }
 
@@ -2771,9 +2815,11 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
         /* Outbound mailbox writes are one of the most frequent channel ops in
          * SPU workers. Handle the plain (non-diagnostic, non-LANEPROF) case here
          * instead of paying the slow frame + per-channel cold diagnostics; the
-         * raw-SPU backpressure loop is kept identical. */
+         * raw-SPU backpressure loop is kept identical. One TLS read covers both
+         * mailbox channels below. */
+        const int lp_on = g_spu_lp.on;
         if (channel == SPU_WrOutMbox) {
-            if (__builtin_expect(!(cfg & SPU_CH_CFG_MBOX_DIAG) && !g_spu_lp.on, 1)) {
+            if (__builtin_expect(!(cfg & SPU_CH_CFG_MBOX_DIAG) && !lp_on, 1)) {
                 if (__builtin_expect(ctx->ls != ctx->ls_store, 0)) {
                     spu_wrch_outmbox_raw(ctx, v);
                     return;
@@ -2783,7 +2829,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
             }
         }
         if (channel == SPU_WrOutIntrMbox) {
-            if (__builtin_expect(!(cfg & SPU_CH_CFG_MBOXTRACE) && !g_spu_lp.on, 1)) {
+            if (__builtin_expect(!(cfg & SPU_CH_CFG_MBOXTRACE) && !lp_on, 1)) {
                 if (__builtin_expect(g_spu_user_event_hook == NULL &&
                                      g_spu_out_mbox_hook == NULL, 1)) {
                     spu_channel_write(&ctx->ch_out_intr_mbox, v);
@@ -2997,6 +3043,11 @@ long long spu_task_last_change_us(int set)
 void spu_ch_wake(spu_context* ctx)
 {
     if (!ctx) return;
+    /* No waiter has ever published a wait block on this CV: skip the wake
+     * entirely (the default non-blocking channel mode never creates one, and
+     * LR events on parked SPURS workers are the common notify path). */
+    if (__builtin_expect(__atomic_load_n((void**)&ctx->ch_wait_cv, __ATOMIC_ACQUIRE) == NULL, 1))
+        return;
     WakeAllConditionVariable((CONDITION_VARIABLE*)&ctx->ch_wait_cv);
 }
 
@@ -3128,8 +3179,11 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
          * taking the slow frame even with no diagnostics active. Keep the
          * LANEPROF and empty-blocking cases on the old path; already-ready reads
          * (including raw SPU threads with forced channel blocking) stay here. */
+        /* One TLS read covers the three producer-fed reads below; the MFC and
+         * decrementer returns above never touch it. */
+        const int lp_on = g_spu_lp.on;
         if (channel == SPU_RdEventStat) {
-            if (__builtin_expect(!g_spu_lp.on, 1)) {
+            if (__builtin_expect(!lp_on, 1)) {
                 if (__builtin_expect((ctx->event_mask & 0x400u) != 0u && ctx->resv_valid != 0, 0))
                     return spu_rdch_eventstat_slow(ctx, cfg);
                 if (__builtin_expect(!spu_ch_block_active(cfg) ||
@@ -3138,7 +3192,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             }
         }
         if (channel == SPU_RdInMbox) {
-            if (__builtin_expect(!g_spu_lp.on &&
+            if (__builtin_expect(!lp_on &&
                 (!spu_ch_block_active(cfg) ||
                  ctx->rcv_evt_n > 0 || ctx->ch_in_mbox.count != 0), 1)) {
                 uint32_t v;
@@ -3148,7 +3202,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             }
         }
         if (channel == SPU_RdSigNotify1 || channel == SPU_RdSigNotify2) {
-            if (__builtin_expect(!g_spu_lp.on &&
+            if (__builtin_expect(!lp_on &&
                 (!spu_ch_block_active(cfg) ||
                  ctx->ch_sig_notify[channel - SPU_RdSigNotify1].count != 0), 1))
                 return spu_ch_ret_u32(spu_channel_read(&ctx->ch_sig_notify[channel - SPU_RdSigNotify1]));

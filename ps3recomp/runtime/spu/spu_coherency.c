@@ -499,7 +499,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
         v243a_mirror(line);
     }
 
-    if (!ctx) return;
+    if (__builtin_expect(!ctx, 0)) return;
     if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
         const int s0 = t_coh_slots[0].slot;
         if (__builtin_expect(s0 >= 0 && s0 < SPU_COH_MAX_CTX &&
@@ -545,6 +545,34 @@ void spu_coh_release(spu_context* ctx)
     coh_release_slow(ctx);
 }
 
+/* Slow half of spu_coh_release_locked: ctx was not in the TLS MRU slot (a
+ * different host thread or rotated cache), so find its slot and still drop
+ * both its private rline and its bit in ea's stripe mask. Without the mask
+ * clear the next notify on this stripe would rescan a stale bit. */
+static __attribute__((noinline)) void coh_release_locked_slow(spu_context* ctx, uint32_t ea)
+{
+    int s = coh_find_slot_tls(ctx);
+    if (s < 0) {
+        int hi = __atomic_load_n(&s_coh_hi, __ATOMIC_ACQUIRE);
+        if (hi > SPU_COH_MAX_CTX) hi = SPU_COH_MAX_CTX;
+        for (int i = 0; i < hi; i++)
+            if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE) == ctx) {
+                s = i;
+                coh_cache_slot_mru(ctx, s);
+                break;
+            }
+    }
+    if (s < 0) return;
+    CohRline* const rline = &s_coh_rline[s];
+    if (__atomic_load_n(&rline->v, __ATOMIC_RELAXED) != 0u)
+        __atomic_store_n(&rline->v, 0u, __ATOMIC_RELEASE);
+    const unsigned st = (ea >> SPU_COH_LINE_SHIFT) &
+                        __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED);
+    const uint64_t bit = 1ull << (s & 63);
+    if (g_ll[st].resv_mask[s >> 6] & bit)
+        g_ll[st].resv_mask[s >> 6] &= ~bit;
+}
+
 /* Internal variant for PUTLLC/PUTLLUC, which call it while holding `ea`'s
  * stripe lock. In addition to clearing the slot's private rline it drops the
  * slot's bit from that stripe's resv_mask immediately, so the following
@@ -567,7 +595,7 @@ void spu_coh_release_locked(spu_context* ctx, uint32_t ea)
             return;
         }
     }
-    coh_release_slow(ctx);
+    coh_release_locked_slow(ctx, ea);
 }
 
 /* Drop a context from the reserving set.
@@ -680,7 +708,7 @@ int spu_coh_is_reserved(uint32_t addr)
 {
     if (__builtin_expect(!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED), 0)) return 0;
     uint32_t line = addr >> SPU_COH_LINE_SHIFT;
-    return (__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1u;
+    return __builtin_expect((__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1u, 0);
 }
 
 static int s_putllc_why = -1;

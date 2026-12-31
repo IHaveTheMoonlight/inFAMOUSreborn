@@ -358,9 +358,9 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
     const uint32_t ea_f = (uint32_t)(ua >> 52) & 0x7FFu;
     const uint32_t eb_f = (uint32_t)(ub >> 52) & 0x7FFu;
     const uint32_t ec_f = (uint32_t)(uc >> 52) & 0x7FFu;
-    /* NaN / Inf anywhere: outlined so the hot path stays small. */
-    if (V242B_UNLIKELY((unsigned)(ea_f == 0x7FFu) | (unsigned)(eb_f == 0x7FFu) |
-                       (unsigned)(ec_f == 0x7FFu)))
+    /* NaN / Inf anywhere: exp 0x7FF is the only value whose +1 sets bit 11,
+     * so one OR keeps the three range checks branchless. Outlined handler. */
+    if (V242B_UNLIKELY(((ea_f + 1u) | (eb_f + 1u) | (ec_f + 1u)) & 0x800u))
         return v242b__fma_special(a, b, c);
     /* Exact (signed) zero product or zero addend: one rounding, outlined. */
     if (V242B_UNLIKELY(!(ua << 1) || !(ub << 1) || !(uc << 1)))
@@ -410,14 +410,25 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
     const int xl = p_ge_c ? xp : xc;
     const unsigned sign = p_ge_c ? sp : sc;
     const int d = dx < 0 ? -dx : dx;   /* >= 0; d == 0 leaves S unchanged below */
-    const unsigned __int128 S = ((unsigned __int128)shi << 64) | slo;
-    unsigned __int128 Ss = S;
-    if (V242B_UNLIKELY(d >= 127)) Ss = 1;
-    else {
-        const unsigned __int128 lost = S & (((unsigned __int128)1 << d) - 1);
-        Ss = (S >> d) | (unsigned)(lost != 0);
+    /* Right-align S in two 64-bit limbs with a sticky bit. The explicit limb
+     * paths keep the common d==0/d<64 cases to constant shifts instead of a
+     * generic 128-bit variable-shift sequence. */
+    uint64_t sslo = slo, sshi = shi;
+    if (V242B_UNLIKELY(d >= 127)) {
+        sslo = 1; sshi = 0;
+    } else if (d != 0) {
+        if (d < 64) {
+            const unsigned sh = (unsigned)d;
+            const uint64_t lost = slo & ((1ull << sh) - 1u);
+            sslo = (slo >> sh) | (shi << (64u - sh)) | (uint64_t)(lost != 0);
+            sshi = shi >> sh;
+        } else {
+            const unsigned sh = (unsigned)(d - 64);
+            const uint64_t lost = slo | (shi & ((1ull << sh) - 1u));
+            sslo = (shi >> sh) | (uint64_t)(lost != 0);
+            sshi = 0;
+        }
     }
-    const uint64_t sslo = (uint64_t)Ss, sshi = (uint64_t)(Ss >> 64);
     const uint64_t neglo = (uint64_t)0 - sslo;
     const uint64_t neghi = (uint64_t)0 - sshi - (uint64_t)(sslo != 0);
     const uint64_t same_mask = (uint64_t)0 - (uint64_t)(sp == sc);
@@ -460,9 +471,9 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
     if (V242B_UNLIKELY(Q >> 53)) { Q >>= 1; xe++; }
     uint64_t bits;
     if (V242B_UNLIKELY(xe > 1023)) {   /* overflow */
-        const int to_inf = (rc == 0) || (rc == 2 && !sign) || (rc == 1 && sign);
+        const int to_inf = (rc == 0) | (rc == 2u - sign);
         bits = to_inf ? 0x7FF0000000000000ull : 0x7FEFFFFFFFFFFFFFull;
-    } else bits = ((uint64_t)(xe + 1023) << 52) | (Q & 0xFFFFFFFFFFFFFull);
+    } else bits = ((uint64_t)(xe + 1022) << 52) + Q;   /* Q carries the hidden bit */
     bits |= (uint64_t)sign << 63;
     double r; memcpy(&r, &bits, 8);
     return r;

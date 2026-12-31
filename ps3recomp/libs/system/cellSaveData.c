@@ -90,8 +90,6 @@ static inline int savedata_overlay_enabled(void)
     }
     return m != 0;
 }
-#else
-static inline int savedata_overlay_enabled(void) { return 0; }
 #endif
 
 static SD_NOINLINE void savedata_log_save_root(const char* root)
@@ -118,9 +116,19 @@ static inline void save_root_init(void)
 /* Ensure directory (and parents) exist */
 static void ensure_dirs(const char* path)
 {
+    HOST_STAT_T st;
+    if (HOST_STAT(path, &st) == 0) {
+#ifdef _WIN32
+        if (st.st_mode & _S_IFDIR) return;
+#else
+        if (S_ISDIR(st.st_mode)) return;
+#endif
+    }
+
     char tmp[1024];
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
+    size_t len = strnlen(path, sizeof(tmp) - 1);
+    memcpy(tmp, path, len);
+    tmp[len] = '\0';
 
     for (char* p = tmp + 1; *p; p++) {
         if (*p == '/' || *p == '\\') {
@@ -164,7 +172,8 @@ static size_t sd_join_path(char* dst, size_t cap,
 static void build_save_path(char* buf, size_t buf_size, const char* dirName)
 {
     save_root_init();
-    sd_join_path(buf, buf_size, s_save_root, strlen(s_save_root),
+    const size_t root_len = strlen(s_save_root);
+    sd_join_path(buf, buf_size, s_save_root, root_len,
                  dirName, strlen(dirName));
 }
 
@@ -272,10 +281,9 @@ static uint32_t scratch_alloc(uint32_t size)
  * reached its own handler at all. */
 static void marshal_cbresult_init(uint32_t addr, s32 result, uint32_t userdata_ea)
 {
+    /* The callback struct comes from zeroed scratch; only the live fields
+     * need explicit stores (the other three stay zero). */
     vm_write32(addr + 0,  (uint32_t)result);     /* result */
-    vm_write32(addr + 4,  0);                    /* progressBarInc */
-    vm_write32(addr + 8,  0);                    /* errNeedSizeKB */
-    vm_write32(addr + 12, 0);                    /* invalidMsg = NULL */
     vm_write32(addr + 16, userdata_ea);          /* userdata (echoed back) */
 }
 
@@ -430,23 +438,17 @@ static s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
 static void marshal_statget_init(uint32_t addr, int is_new, const char* dirName,
                                   s32 sizeKB, u32 fileNum)
 {
+    /* Scratch is already zeroed by scratch_alloc(): only the non-zero fields
+     * and the string need marshalling here. */
     vm_write32(addr + 0,    1024 * 1024);    /* hddFreeSizeKB = 1 GB */
     vm_write32(addr + 4,    is_new ? 1 : 0); /* isNewData */
-    vm_write64(addr + 8,    0);              /* dir.st_atime */
-    vm_write64(addr + 16,   0);              /* dir.st_mtime */
-    vm_write64(addr + 24,   0);              /* dir.st_ctime */
     if (dirName) {
         size_t len = strnlen(dirName, CELL_SAVEDATA_DIRNAME_SIZE - 1);
         memcpy(vm_base + addr + 32, dirName, len);
         ((char*)vm_base)[addr + 32 + len] = 0;
     }
-    /* getParam (+64..+1615) left zero — no PARAM.SFO data */
-    vm_write32(addr + 1616, 0);              /* bind */
     vm_write32(addr + 1620, (uint32_t)sizeKB); /* sizeKB */
-    vm_write32(addr + 1624, 0);              /* sysSizeKB */
     vm_write32(addr + 1628, fileNum);        /* fileNum */
-    vm_write32(addr + 1632, 0);              /* fileListNum */
-    vm_write32(addr + 1636, 0);              /* fileList ptr (NULL — no files) */
 }
 
 /* Dispatch funcStat callback via the guest-caller hook.
@@ -555,12 +557,14 @@ static void sd_read_guest_str(uint32_t ea, char* out, size_t cap)
     if (!cap) return;
     out[0] = '\0';
     if (!ea) return;
-    for (size_t i = 0; i + 1 < cap; i++) {
-        char c = (char)vm_read8(ea + (uint32_t)i);
-        out[i] = c;
-        if (!c) return;
+    const char* src = (const char*)vm_base + ea;
+    size_t max = cap - 1;
+    size_t len = 0;
+    while (len < max && src[len]) {
+        out[len] = src[len];
+        len++;
     }
-    out[cap - 1] = '\0';
+    out[len] = '\0';
 }
 
 static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* dirList,
@@ -574,18 +578,22 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
 
     scratch_reset();
     uint32_t cb_ea  = scratch_alloc(SAVEDATA_CBRESULT_SIZE);
-    uint32_t get_ea = scratch_alloc(SAVEDATA_STATGET_SIZE);
+    /* CellSaveDataListGet is 76 bytes: dirNum, dirListNum, dirList*, reserved[64]. */
+    uint32_t get_ea = scratch_alloc(0x4Cu);
     /* CellSaveDataListSet is 24 bytes (focusPosition, focusDirName,
      * fixedListNum, fixedList, newData, reserved). */
     uint32_t set_ea = scratch_alloc(24u);
     if (!cb_ea || !get_ea || !set_ea) return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
-    vm_memset(set_ea, 0, 24u);
     /* Firmware seeds the list with the list head focused before funcList. */
     vm_write32(set_ea + 0, CELL_SAVEDATA_FOCUSPOS_LISTHEAD);
 
-    uint32_t buf_ea = setBuf_ea ? vm_read32(setBuf_ea + 36) : 0;
-    uint32_t cap = setBuf_ea ? vm_read32(setBuf_ea + 32) / 48u : 0;
-    if (setBuf_ea && vm_read32(setBuf_ea + 0) < cap) cap = vm_read32(setBuf_ea + 0);
+    uint32_t buf_ea = 0, cap = 0;
+    if (setBuf_ea) {
+        buf_ea = vm_read32(setBuf_ea + 36);
+        cap = vm_read32(setBuf_ea + 32) / 48u;
+        uint32_t dir_max = vm_read32(setBuf_ea + 0);
+        if (dir_max < cap) cap = dir_max;
+    }
     uint32_t listed = buf_ea ? (dirCount < cap ? dirCount : cap) : 0;
     if (listed)
         vm_memcpy_to(buf_ea, dirList, (size_t)listed * 48u);
@@ -667,7 +675,8 @@ static int sd_enum_cmp(const void* a, const void* b)
     return (s_enum_sort_order == CELL_SAVEDATA_SORTORDER_ASCENT) ? cmp : -cmp;
 }
 
-static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* param);
+static void read_param_sfo_list_param(const char* save_path,
+                                      char out[CELL_SAVEDATA_SYSP_LPARAM_SIZE]);
 
 /* Enumerate valid save directories (containing PARAM.SFO) matching a prefix,
  * populate listParam, and sort by sortType/sortOrder. */
@@ -680,7 +689,9 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
     save_root_init();
     const size_t root_len = strlen(s_save_root);
     SavedataEnumEntry* entries = (dirList && max > 0)
-        ? (SavedataEnumEntry*)calloc(max, sizeof(SavedataEnumEntry)) : NULL;
+        ? (SavedataEnumEntry*)malloc((size_t)max * sizeof(SavedataEnumEntry)) : NULL;
+    if (!entries && dirList && max > 0)
+        memset(dirList, 0, (size_t)max * sizeof(CellSaveDataDirList));
     u32 kept = 0;
 
 #ifdef _WIN32
@@ -714,9 +725,7 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
                 memset(&entries[kept], 0, sizeof(SavedataEnumEntry));
                 strncpy(entries[kept].item.dirName, fd.cFileName,
                         CELL_SAVEDATA_DIRNAME_SIZE - 1);
-                CellSaveDataSystemFileParam p;
-                read_param_sfo(full, &p);
-                memcpy(entries[kept].item.listParam, p.listParam, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
+                read_param_sfo_list_param(full, entries[kept].item.listParam);
                 entries[kept].mtime = has_hst ? (s64)hst.st_mtime : 0;
                 kept++;
             }
@@ -741,6 +750,13 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
         while ((de = readdir(dp)) != NULL) {
             if (de->d_name[0] == '.')
                 continue;
+#if defined(DT_DIR) && defined(DT_LNK) && defined(DT_UNKNOWN)
+            /* Skip entries that cannot be directories without a stat; unknown
+             * and symlinks still take the full probe path. */
+            if (de->d_type != DT_DIR && de->d_type != DT_LNK &&
+                de->d_type != DT_UNKNOWN)
+                continue;
+#endif
             if (prefix_len && strncmp(de->d_name, prefix, prefix_len) != 0)
                 continue;
             char full[1024];
@@ -754,9 +770,7 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
                 memset(&entries[kept], 0, sizeof(SavedataEnumEntry));
                 strncpy(entries[kept].item.dirName, de->d_name,
                         CELL_SAVEDATA_DIRNAME_SIZE - 1);
-                CellSaveDataSystemFileParam p;
-                read_param_sfo(full, &p);
-                memcpy(entries[kept].item.listParam, p.listParam, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
+                read_param_sfo_list_param(full, entries[kept].item.listParam);
 #if defined(__APPLE__)
                 entries[kept].mtime = has_hst ? (s64)hst.st_mtimespec.tv_sec : 0;
 #else
@@ -786,15 +800,26 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
 /* System metadata belongs to the service, not the guest file list. */
 static int savedata_system_file(const char* name)
 {
+    if (name[0] != 'P') return 0;
     return !strcmp(name, "PARAM.SFO") || !strcmp(name, "PARAM.PFD");
 }
 
 static u32 savedata_content_type(const char* name)
 {
-    if (!strcmp(name, "ICON0.PNG")) return CELL_SAVEDATA_FILETYPE_CONTENT_ICON0;
-    if (!strcmp(name, "ICON1.PAM")) return CELL_SAVEDATA_FILETYPE_CONTENT_ICON1;
-    if (!strcmp(name, "PIC1.PNG")) return CELL_SAVEDATA_FILETYPE_CONTENT_PIC1;
-    if (!strcmp(name, "SND0.AT3")) return CELL_SAVEDATA_FILETYPE_CONTENT_SND0;
+    switch (name[0]) {
+    case 'I':
+        if (!strcmp(name, "ICON0.PNG")) return CELL_SAVEDATA_FILETYPE_CONTENT_ICON0;
+        if (!strcmp(name, "ICON1.PAM")) return CELL_SAVEDATA_FILETYPE_CONTENT_ICON1;
+        break;
+    case 'P':
+        if (!strcmp(name, "PIC1.PNG")) return CELL_SAVEDATA_FILETYPE_CONTENT_PIC1;
+        break;
+    case 'S':
+        if (!strcmp(name, "SND0.AT3")) return CELL_SAVEDATA_FILETYPE_CONTENT_SND0;
+        break;
+    default:
+        break;
+    }
     /* Secure-file metadata is not persisted by this simplified backend yet. */
     return CELL_SAVEDATA_FILETYPE_NORMALFILE;
 }
@@ -842,6 +867,8 @@ static int pfd_cache_has(SavedataPfdCache* c, const char* save_path, const char*
         pfd_path(save_path, path, sizeof(path));
         FILE* fp = fopen(path, "rb");
         if (!fp) return 0;
+        char fbuf[4096];
+        setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
         fseek(fp, 0, SEEK_END);
         long sz = ftell(fp);
         fseek(fp, 0, SEEK_SET);
@@ -865,13 +892,14 @@ static int pfd_cache_has(SavedataPfdCache* c, const char* save_path, const char*
         c->has_entries = 1;
     }
     if (!c->has_entries) return 0;
+    const size_t name_len = strlen(name);
     size_t pos = 0;
     while (pos < c->len) {
         while (pos < c->len && c->data[pos] == '\0') pos++;
         if (pos >= c->len) break;
         const char* line = c->data + pos;
         size_t llen = strlen(line);
-        if (strcmp(line, name) == 0) return 1;
+        if (llen == name_len && memcmp(line, name, llen) == 0) return 1;
         pos += llen + 1;
     }
     return 0;
@@ -892,7 +920,12 @@ static void pfd_add(const char* save_path, const char* name)
     char path[1024];
     pfd_path(save_path, path, sizeof(path));
     FILE* fp = fopen(path, "ab");
-    if (fp) { fprintf(fp, "%s\n", name); fclose(fp); }
+    if (fp) {
+        char fbuf[512];
+        setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
+        fprintf(fp, "%s\n", name);
+        fclose(fp);
+    }
 }
 
 /* Enumerate files in a save directory. Returns count, fills fileList up to max. */
@@ -1010,16 +1043,25 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
     case CELL_SAVEDATA_FILETYPE_NORMALFILE: break;
     default: return CELL_SAVEDATA_ERROR_PARAM;
     }
-    if (!name || !name[0] || strnlen(name, CELL_SAVEDATA_FILENAME_SIZE) == CELL_SAVEDATA_FILENAME_SIZE ||
-        strchr(name, '/') || strchr(name, '\\') || !strcmp(name, ".") || !strcmp(name, "..") ||
-        (set->fileOperation != CELL_SAVEDATA_FILEOP_DELETE && !set->fileBuf &&
-         (set->fileSize || set->fileBufSize)))   /* inFamous writes ICON0 with buf NULL, size 0: an empty
-                                                  * request, not an error -- failing it aborted every
-                                                  * autosave before STATE was written (2026-10-06) */
+    if (!name) return CELL_SAVEDATA_ERROR_PARAM;
+    size_t name_len = 0;
+    while (name_len < CELL_SAVEDATA_FILENAME_SIZE && name[name_len]) {
+        char c = name[name_len];
+        if (c == '/' || c == '\\') return CELL_SAVEDATA_ERROR_PARAM;
+        name_len++;
+    }
+    if (!name_len || name_len == CELL_SAVEDATA_FILENAME_SIZE) return CELL_SAVEDATA_ERROR_PARAM;
+    if ((name_len == 1 && name[0] == '.') ||
+        (name_len == 2 && name[0] == '.' && name[1] == '.'))
+        return CELL_SAVEDATA_ERROR_PARAM;
+    if (set->fileOperation != CELL_SAVEDATA_FILEOP_DELETE && !set->fileBuf &&
+        (set->fileSize || set->fileBufSize))   /* inFamous writes ICON0 with buf NULL, size 0: an empty
+                                               * request, not an error -- failing it aborted every
+                                               * autosave before STATE was written (2026-10-06) */
         return CELL_SAVEDATA_ERROR_PARAM;
     char file_path[1024];
     sd_join_path(file_path, sizeof(file_path), save_path, strlen(save_path),
-                 name, strlen(name));
+                 name, name_len);
 
     switch (set->fileOperation) {
     case CELL_SAVEDATA_FILEOP_READ: {
@@ -1028,6 +1070,8 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
             savedata_log_file_open_fail("read", file_path);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
+        /* One direct read/write: avoid stdio's buffer allocation and copy. */
+        setvbuf(fp, NULL, _IONBF, 0);
         if (set->fileOffset > 0) {
 #ifdef _MSC_VER
             _fseeki64(fp, (long long)set->fileOffset, SEEK_SET);
@@ -1037,7 +1081,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         }
         size_t read_size = (size_t)set->fileSize;
         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
-        size_t got = fread(set->fileBuf, 1, read_size, fp);
+        size_t got = read_size ? fread(set->fileBuf, 1, read_size, fp) : 0;
         int failed = ferror(fp);
         if (fclose(fp) != 0) failed = 1;
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)got;
@@ -1045,25 +1089,23 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
 
     case CELL_SAVEDATA_FILEOP_WRITE:
     case CELL_SAVEDATA_FILEOP_WRITE_NOTRUNC: {
-        const char* mode;
-        if (set->fileOperation == CELL_SAVEDATA_FILEOP_WRITE && set->fileOffset == 0) {
-            mode = "wb";
-        } else {
-            mode = "r+b";
-        }
+        const int truncate_new = (set->fileOperation == CELL_SAVEDATA_FILEOP_WRITE &&
+                                  set->fileOffset == 0);
+        const char* mode = truncate_new ? "wb" : "r+b";
         FILE* fp = fopen(file_path, mode);
-        if (!fp) {
+        if (!fp && !truncate_new) {
             fp = fopen(file_path, "wb");
         }
         if (!fp && errno == ENOENT) {
             ensure_dirs(save_path);
             fp = fopen(file_path, mode);
-            if (!fp) fp = fopen(file_path, "wb");
+            if (!fp && !truncate_new) fp = fopen(file_path, "wb");
         }
         if (!fp) {
             savedata_log_file_open_fail("write", file_path);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
+        setvbuf(fp, NULL, _IONBF, 0);
         if (set->fileOffset > 0) {
 #ifdef _MSC_VER
             _fseeki64(fp, (long long)set->fileOffset, SEEK_SET);
@@ -1073,7 +1115,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         }
         size_t write_size = (size_t)set->fileSize;
         if (write_size > set->fileBufSize) write_size = set->fileBufSize;
-        size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
+        size_t wrote = write_size ? fwrite(set->fileBuf, 1, write_size, fp) : 0;
         int failed = wrote != write_size;
         if (fclose(fp) != 0) failed = 1;
         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
@@ -1093,15 +1135,24 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
 /* Write an escaped single-line string value into simplified PARAM.SFO. */
 static void sfo_write_escaped(FILE* fp, const char* key, const char* val, size_t max_len)
 {
-    fprintf(fp, "%s=", key);
+    fputs(key, fp);
+    fputc('=', fp);
     if (val) {
-        for (size_t i = 0; i < max_len && val[i]; i++) {
+        const char* run = val;
+        size_t i = 0;
+        for (; i < max_len && val[i]; i++) {
             unsigned char c = (unsigned char)val[i];
-            if (c == '\\')      fputs("\\\\", fp);
-            else if (c == '\n') fputs("\\n", fp);
-            else if (c == '\r') fputs("\\r", fp);
-            else                fputc(c, fp);
+            if (c == '\\' || c == '\n' || c == '\r') {
+                size_t run_len = (size_t)((val + i) - run);
+                if (run_len) fwrite(run, 1, run_len, fp);
+                if (c == '\\')      fwrite("\\\\", 1, 2, fp);
+                else if (c == '\n') fwrite("\\n", 1, 2, fp);
+                else                fwrite("\\r", 1, 2, fp);
+                run = val + i + 1;
+            }
         }
+        size_t run_len = (size_t)((val + i) - run);
+        if (run_len) fwrite(run, 1, run_len, fp);
     }
     fputc('\n', fp);
 }
@@ -1109,15 +1160,31 @@ static void sfo_write_escaped(FILE* fp, const char* key, const char* val, size_t
 static void sfo_read_unescaped(const char* src, size_t src_len, char* dst, size_t dst_cap)
 {
     if (!dst_cap) return;
-    size_t o = 0;
-    for (size_t i = 0; i < src_len && o + 1 < dst_cap; i++) {
-        if (src[i] == '\\' && i + 1 < src_len) {
-            char nx = src[i + 1];
-            if (nx == 'n')      { dst[o++] = '\n'; i++; continue; }
-            else if (nx == 'r') { dst[o++] = '\r'; i++; continue; }
-            else if (nx == '\\'){ dst[o++] = '\\'; i++; continue; }
+    size_t i = 0, o = 0;
+    while (i < src_len && o + 1 < dst_cap) {
+        const char* bs = (const char*)memchr(src + i, '\\', src_len - i);
+        size_t run_end = bs ? (size_t)(bs - src) : src_len;
+        size_t run_len = run_end - i;
+        size_t room = dst_cap - 1 - o;
+        if (run_len > room) {
+            memcpy(dst + o, src + i, room);
+            o += room;
+            break;
         }
-        dst[o++] = src[i];
+        if (run_len) {
+            memcpy(dst + o, src + i, run_len);
+            o += run_len;
+            i = run_end;
+        }
+        if (!bs || o + 1 >= dst_cap) break;
+        if (i + 1 < src_len) {
+            char nx = src[i + 1];
+            if (nx == 'n')       { dst[o++] = '\n'; i += 2; continue; }
+            else if (nx == 'r')  { dst[o++] = '\r'; i += 2; continue; }
+            else if (nx == '\\') { dst[o++] = '\\'; i += 2; continue; }
+        }
+        dst[o++] = '\\';
+        i++;
     }
     dst[o] = '\0';
 }
@@ -1132,6 +1199,8 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
 
     FILE* fp = fopen(sfo_path, "wb");
     if (!fp) return;
+    char fbuf[4096];
+    setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
 
     /* Write a simplified text-based PARAM.SFO for easy debugging.
        Games don't read this directly - our stat callback fills it from here. */
@@ -1143,17 +1212,16 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
     fclose(fp);
 }
 
-/* Read simplified PARAM.SFO */
-static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* param)
+/* Read simplified PARAM.SFO into an already zeroed destination. */
+static void read_param_sfo_raw(const char* save_path, CellSaveDataSystemFileParam* param)
 {
-    if (!param) return;
-    memset(param, 0, sizeof(CellSaveDataSystemFileParam));
-
     char sfo_path[1024];
     sd_join_path(sfo_path, sizeof(sfo_path), save_path, strlen(save_path), "PARAM.SFO", 9);
 
     FILE* fp = fopen(sfo_path, "rb");
     if (!fp) return;
+    char fbuf[4096];
+    setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
 
     char line[4096];
     while (fgets(line, sizeof(line), fp)) {
@@ -1161,19 +1229,73 @@ static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* p
         size_t len = strlen(line);
         while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r'))
             line[--len] = '\0';
+        if (!len) continue;
 
-        if (len >= 6 && memcmp(line, "TITLE=", 6) == 0) {
-            sfo_read_unescaped(line + 6, len - 6, param->title, CELL_SAVEDATA_SYSP_TITLE_SIZE);
-        } else if (len >= 10 && memcmp(line, "SUB_TITLE=", 10) == 0) {
-            sfo_read_unescaped(line + 10, len - 10, param->subTitle, CELL_SAVEDATA_SYSP_SUBTITLE_SIZE);
-        } else if (len >= 7 && memcmp(line, "DETAIL=", 7) == 0) {
-            sfo_read_unescaped(line + 7, len - 7, param->detail, CELL_SAVEDATA_SYSP_DETAIL_SIZE);
-        } else if (len >= 10 && memcmp(line, "ATTRIBUTE=", 10) == 0) {
-            param->attribute = (u32)atoi(line + 10);
-        } else if (len >= 11 && memcmp(line, "LIST_PARAM=", 11) == 0) {
-            char tmp[CELL_SAVEDATA_SYSP_LPARAM_SIZE + 1];
+        switch (line[0]) {
+        case 'T':
+            if (len >= 6 && memcmp(line, "TITLE=", 6) == 0)
+                sfo_read_unescaped(line + 6, len - 6, param->title, CELL_SAVEDATA_SYSP_TITLE_SIZE);
+            break;
+        case 'S':
+            if (len >= 10 && memcmp(line, "SUB_TITLE=", 10) == 0)
+                sfo_read_unescaped(line + 10, len - 10, param->subTitle, CELL_SAVEDATA_SYSP_SUBTITLE_SIZE);
+            break;
+        case 'D':
+            if (len >= 7 && memcmp(line, "DETAIL=", 7) == 0)
+                sfo_read_unescaped(line + 7, len - 7, param->detail, CELL_SAVEDATA_SYSP_DETAIL_SIZE);
+            break;
+        case 'A':
+            if (len >= 10 && memcmp(line, "ATTRIBUTE=", 10) == 0)
+                param->attribute = (u32)atoi(line + 10);
+            break;
+        case 'L':
+            if (len >= 11 && memcmp(line, "LIST_PARAM=", 11) == 0) {
+                char tmp[CELL_SAVEDATA_SYSP_LPARAM_SIZE + 1] = {0};
+                sfo_read_unescaped(line + 11, len - 11, tmp, sizeof(tmp));
+                memcpy(param->listParam, tmp, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    fclose(fp);
+}
+
+#ifdef _WIN32
+/* Read simplified PARAM.SFO (only the native overlay paths need all fields). */
+static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* param)
+{
+    if (!param) return;
+    memset(param, 0, sizeof(CellSaveDataSystemFileParam));
+    read_param_sfo_raw(save_path, param);
+}
+#endif
+
+/* Directory enumeration only needs LIST_PARAM from each PARAM.SFO. */
+static void read_param_sfo_list_param(const char* save_path,
+                                      char out[CELL_SAVEDATA_SYSP_LPARAM_SIZE])
+{
+    memset(out, 0, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
+
+    char sfo_path[1024];
+    sd_join_path(sfo_path, sizeof(sfo_path), save_path, strlen(save_path), "PARAM.SFO", 9);
+
+    FILE* fp = fopen(sfo_path, "rb");
+    if (!fp) return;
+    char fbuf[4096];
+    setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
+
+    char line[4096];
+    while (fgets(line, sizeof(line), fp)) {
+        if (line[0] != 'L') continue;
+        size_t len = strlen(line);
+        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r'))
+            line[--len] = '\0';
+        if (len >= 11 && memcmp(line, "LIST_PARAM=", 11) == 0) {
+            char tmp[CELL_SAVEDATA_SYSP_LPARAM_SIZE + 1] = {0};
             sfo_read_unescaped(line + 11, len - 11, tmp, sizeof(tmp));
-            memcpy(param->listParam, tmp, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
+            memcpy(out, tmp, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
         }
     }
     fclose(fp);
@@ -1218,7 +1340,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
     u32 fileNum = 0;
 
     if (file_list_max > 0) {
-        fileList = (CellSaveDataFileStat*)calloc(file_list_max, sizeof(CellSaveDataFileStat));
+        fileList = (CellSaveDataFileStat*)malloc((size_t)file_list_max * sizeof(CellSaveDataFileStat));
         if (!fileList) return CELL_SAVEDATA_ERROR_INTERNAL;
         if (!is_new) {
             fileNum = enumerate_save_files(save_path, fileList, file_list_max);
@@ -1248,7 +1370,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
             statGet.dir.st_ctime = (s64)hst.st_ctim.tv_sec;
 #endif
         }
-        read_param_sfo(save_path, &statGet.getParam);
+        read_param_sfo_raw(save_path, &statGet.getParam);
     }
 
     statGet.fileNum = fileNum;
@@ -1266,7 +1388,6 @@ static s32 savedata_execute(const char* dirName, int is_save,
 
     /* Call stat callback */
     CellSaveDataCBResult cbResult;
-    memset(&cbResult, 0, sizeof(cbResult));
     cbResult.result = CELL_SAVEDATA_CBRESULT_OK_NEXT;
 
     CellSaveDataStatSet statSet;
@@ -1473,7 +1594,7 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
      * and CellSaveDataSetBuf starts with u32 dirListMax -- guest layout. */
     u32 dir_max = vm_read32((u32)(uintptr_t)setBuf + 0);
     if (dir_max == 0) dir_max = CELL_SAVEDATA_DIRLIST_MAX;
-    CellSaveDataDirList* dirList = (CellSaveDataDirList*)calloc(dir_max, sizeof(CellSaveDataDirList));
+    CellSaveDataDirList* dirList = (CellSaveDataDirList*)malloc((size_t)dir_max * sizeof(CellSaveDataDirList));
     if (!dirList) return CELL_SAVEDATA_ERROR_INTERNAL;
 
     u32 sortType  = vm_read32((u32)(uintptr_t)setList + 0);
@@ -1527,7 +1648,7 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
 
     u32 dir_max = vm_read32((u32)(uintptr_t)setBuf + 0);
     if (dir_max == 0) dir_max = CELL_SAVEDATA_DIRLIST_MAX;
-    CellSaveDataDirList* dirList = (CellSaveDataDirList*)calloc(dir_max, sizeof(CellSaveDataDirList));
+    CellSaveDataDirList* dirList = (CellSaveDataDirList*)malloc((size_t)dir_max * sizeof(CellSaveDataDirList));
     if (!dirList) return CELL_SAVEDATA_ERROR_INTERNAL;
 
     u32 sortType  = vm_read32((u32)(uintptr_t)setList + 0);
@@ -1598,7 +1719,7 @@ static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
     u32 dir_max = vm_read32((u32)(uintptr_t)setBuf);
     if (dir_max > CELL_SAVEDATA_DIRLIST_MAX)
         SAVEDATA_REJECT(CELL_SAVEDATA_ERROR_PARAM, "dirListMax over CELL_SAVEDATA_DIRLIST_MAX");
-    CellSaveDataDirList* dirs = dir_max ? calloc(dir_max, sizeof(*dirs)) : NULL;
+    CellSaveDataDirList* dirs = dir_max ? (CellSaveDataDirList*)malloc((size_t)dir_max * sizeof(*dirs)) : NULL;
     if (dir_max && !dirs) return CELL_SAVEDATA_ERROR_INTERNAL;
     u32 sortType  = vm_read32((u32)(uintptr_t)setList + 0);
     u32 sortOrder = vm_read32((u32)(uintptr_t)setList + 4);

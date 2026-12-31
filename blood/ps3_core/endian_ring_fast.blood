@@ -29,7 +29,8 @@ pub fn native_core_spsc_ring_write(
         return -1i32
     }
     let cap = cap_pow2.to_u64()
-    if ring.len() < cap || head_tail2.len() < 2u64 || src.len() < len.to_u64() {
+    let n = len.to_u64()
+    if ring.len() < cap || head_tail2.len() < 2u64 || src.len() < n {
         return -1i32
     }
 
@@ -40,7 +41,6 @@ pub fn native_core_spsc_ring_write(
         return -1i32
     }
     let free = cap - used
-    let n = len.to_u64()
     if n > free {
         return -2i32
     }
@@ -79,7 +79,8 @@ pub fn native_core_spsc_ring_read(
         return -1i32
     }
     let cap = cap_pow2.to_u64()
-    if ring.len() < cap || head_tail2.len() < 2u64 || dst.len() < max_len.to_u64() {
+    let max_n = max_len.to_u64()
+    if ring.len() < cap || head_tail2.len() < 2u64 || dst.len() < max_n {
         return -1i32
     }
 
@@ -89,7 +90,6 @@ pub fn native_core_spsc_ring_read(
     if used > cap {
         return -1i32
     }
-    let max_n = max_len.to_u64()
     let n = if max_n < used { max_n } else { used }
 
     // Two-chunk wrap copy: contiguous run from the tail to the end, then 0.
@@ -135,6 +135,17 @@ pub fn native_core_bitwriter_put_msb(
     }
 
     let p: u64 = bit_pos.to_u64()
+    if (p & 7u64) == 0u64 && (nbits & 7u32) == 0u32 {
+        let byte_index = p >> 3u64
+        let full = nbits >> 3u32
+        let k: u32 = 0u32
+        while k < full {
+            let shift = nbits - (k + 1u32) * 8u32
+            dst[byte_index + k.to_u64()] = (value >> shift).to_u8()
+            k += 1u32
+        }
+        return end_bits.to_i32()
+    }
     while p < end_bits {
         let byte_index = p >> 3u64
         let bit_off = (p & 7u64).to_u32()
@@ -178,6 +189,17 @@ pub fn native_core_bitreader_get_msb(
 
     let acc: u32 = 0u32
     let p: u64 = bit_pos.to_u64()
+    if (p & 7u64) == 0u64 && (nbits & 7u32) == 0u32 {
+        let byte_index = p >> 3u64
+        let full = nbits >> 3u32
+        let k: u32 = 0u32
+        while k < full {
+            acc = (acc << 8u32) | src[byte_index + k.to_u64()].to_u32()
+            k += 1u32
+        }
+        out_val1[0] = acc
+        return end_bits.to_i32()
+    }
     while p < end_bits {
         let byte_index = p >> 3u64
         let bit_off = (p & 7u64).to_u32()

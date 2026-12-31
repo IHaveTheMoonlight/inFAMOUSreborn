@@ -73,20 +73,19 @@ pub fn native_plat_frame_stats_us(
 
     let sum: u64 = 0u64
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let v0 = samples_us[i]
-        let v1 = samples_us[i + 1u64]
-        let v2 = samples_us[i + 2u64]
-        let v3 = samples_us[i + 3u64]
-        scratch[i] = v0
-        scratch[i + 1u64] = v1
-        scratch[i + 2u64] = v2
-        scratch[i + 3u64] = v3
-        sum += v0.to_u64()
-        sum += v1.to_u64()
-        sum += v2.to_u64()
-        sum += v3.to_u64()
-        i += 4u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(samples_us, i)
+        std.simd.u32x8.store_slice(v, mut scratch, i)
+        let a = std.simd.u32x8.to_array(v)
+        sum += a[0].to_u64()
+        sum += a[1].to_u64()
+        sum += a[2].to_u64()
+        sum += a[3].to_u64()
+        sum += a[4].to_u64()
+        sum += a[5].to_u64()
+        sum += a[6].to_u64()
+        sum += a[7].to_u64()
+        i += 8u64
     }
     while i < n {
         let v = samples_us[i]
@@ -106,12 +105,17 @@ pub fn native_plat_frame_stats_us(
     let low_count = (n + 99u64) / 100u64
     let low_sum: u64 = 0u64
     let low_idx = n - low_count
-    while low_idx + 4u64 <= n {
-        low_sum += scratch[low_idx].to_u64()
-        low_sum += scratch[low_idx + 1u64].to_u64()
-        low_sum += scratch[low_idx + 2u64].to_u64()
-        low_sum += scratch[low_idx + 3u64].to_u64()
-        low_idx += 4u64
+    while low_idx + 8u64 <= n {
+        let a = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx))
+        low_sum += a[0].to_u64()
+        low_sum += a[1].to_u64()
+        low_sum += a[2].to_u64()
+        low_sum += a[3].to_u64()
+        low_sum += a[4].to_u64()
+        low_sum += a[5].to_u64()
+        low_sum += a[6].to_u64()
+        low_sum += a[7].to_u64()
+        low_idx += 8u64
     }
     while low_idx < n {
         low_sum += scratch[low_idx].to_u64()

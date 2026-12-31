@@ -283,15 +283,18 @@ pub fn U128.to_be_bytes(v: U128) -> [u8; 16] {
     out
 }
 
+@inline(always)
 pub fn U128.to_simd_u32x4(v: U128) -> simd<u32, 4> {
     std.simd.u32x4.from_array([v.w0, v.w1, v.w2, v.w3])
 }
 
+@inline(always)
 pub fn U128.from_simd_u32x4(s: simd<u32, 4>) -> U128 {
     let a = std.simd.u32x4.to_array(s)
     U128 { w0: a[0], w1: a[1], w2: a[2], w3: a[3] }
 }
 
+@inline(always)
 pub fn U128.to_simd_f32x4(v: U128) -> simd<f32, 4> {
     std.simd.f32x4.from_array([
         std.f32.from_bits(v.w0),
@@ -301,15 +304,18 @@ pub fn U128.to_simd_f32x4(v: U128) -> simd<f32, 4> {
     ])
 }
 
+@inline(always)
 pub fn U128.from_simd_f32x4(s: simd<f32, 4>) -> U128 {
     let a = std.simd.f32x4.to_array(s)
     U128.from_f32s(a[0], a[1], a[2], a[3])
 }
 
+@inline(always)
 pub fn U128.to_simd_u8x16(v: U128) -> simd<u8, 16> {
     std.simd.u8x16.from_array(v.to_be_bytes())
 }
 
+@inline(always)
 pub fn U128.from_simd_u8x16(s: simd<u8, 16>) -> U128 {
     U128.from_be_bytes(std.simd.u8x16.to_array(s))
 }
@@ -431,6 +437,17 @@ pub fn fnv1a_32(data: [u8]) -> u32 {
     let h: u32 = 2166136261u32
     let n = data.len()
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        h = (h ^ data[i].to_u32()) * 16777619u32
+        h = (h ^ data[i + 1u64].to_u32()) * 16777619u32
+        h = (h ^ data[i + 2u64].to_u32()) * 16777619u32
+        h = (h ^ data[i + 3u64].to_u32()) * 16777619u32
+        h = (h ^ data[i + 4u64].to_u32()) * 16777619u32
+        h = (h ^ data[i + 5u64].to_u32()) * 16777619u32
+        h = (h ^ data[i + 6u64].to_u32()) * 16777619u32
+        h = (h ^ data[i + 7u64].to_u32()) * 16777619u32
+        i += 8u64
+    }
     while i + 4u64 <= n {
         h = (h ^ data[i].to_u32()) * 16777619u32
         h = (h ^ data[i + 1u64].to_u32()) * 16777619u32
@@ -452,6 +469,17 @@ pub fn fnv1a_64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
     let n = data.len()
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 1u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 2u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 3u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 4u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 5u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 6u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 7u64].to_u64()) * 1099511628211u64
+        i += 8u64
+    }
     while i + 4u64 <= n {
         h = (h ^ data[i].to_u64()) * 1099511628211u64
         h = (h ^ data[i + 1u64].to_u64()) * 1099511628211u64

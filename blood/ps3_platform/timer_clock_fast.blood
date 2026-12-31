@@ -127,40 +127,45 @@ pub fn native_plat_frametime_stats_f32(
     }
 
     // First pass: validate samples, accumulate mean sum, find min/max.
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
     let sum: f32 = 0.0f32
     let min_v: f32 = samples_ms[0]
     let max_v: f32 = min_v
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let s0 = samples_ms[i]
-        let s1 = samples_ms[i + 1u64]
-        let s2 = samples_ms[i + 2u64]
-        let s3 = samples_ms[i + 3u64]
-        if !std.f32.is_finite(s0) || s0 < 0.0f32 {
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(samples_ms, i)
+        let ge0 = std.simd.boolx8.bitmask(v >= zero_v)
+        let ltinf = std.simd.boolx8.bitmask(v < inf_v)
+        if (ge0 & ltinf) != 0xFFu32 {
             return -1i32
         }
-        if !std.f32.is_finite(s1) || s1 < 0.0f32 {
-            return -1i32
-        }
-        if !std.f32.is_finite(s2) || s2 < 0.0f32 {
-            return -1i32
-        }
-        if !std.f32.is_finite(s3) || s3 < 0.0f32 {
-            return -1i32
-        }
-        if s0 < min_v { min_v = s0 }
-        if s0 > max_v { max_v = s0 }
-        if s1 < min_v { min_v = s1 }
-        if s1 > max_v { max_v = s1 }
-        if s2 < min_v { min_v = s2 }
-        if s2 > max_v { max_v = s2 }
-        if s3 < min_v { min_v = s3 }
-        if s3 > max_v { max_v = s3 }
-        sum = sum + s0
-        sum = sum + s1
-        sum = sum + s2
-        sum = sum + s3
-        i += 4u64
+        let a = std.simd.f32x8.to_array(v)
+        if a[0] < min_v { min_v = a[0] }
+        if a[0] > max_v { max_v = a[0] }
+        if a[1] < min_v { min_v = a[1] }
+        if a[1] > max_v { max_v = a[1] }
+        if a[2] < min_v { min_v = a[2] }
+        if a[2] > max_v { max_v = a[2] }
+        if a[3] < min_v { min_v = a[3] }
+        if a[3] > max_v { max_v = a[3] }
+        if a[4] < min_v { min_v = a[4] }
+        if a[4] > max_v { max_v = a[4] }
+        if a[5] < min_v { min_v = a[5] }
+        if a[5] > max_v { max_v = a[5] }
+        if a[6] < min_v { min_v = a[6] }
+        if a[6] > max_v { max_v = a[6] }
+        if a[7] < min_v { min_v = a[7] }
+        if a[7] > max_v { max_v = a[7] }
+        sum = sum + a[0]
+        sum = sum + a[1]
+        sum = sum + a[2]
+        sum = sum + a[3]
+        sum = sum + a[4]
+        sum = sum + a[5]
+        sum = sum + a[6]
+        sum = sum + a[7]
+        i += 8u64
     }
     while i < n {
         let s = samples_ms[i]
@@ -181,18 +186,23 @@ pub fn native_plat_frametime_stats_f32(
     let mean = sum / n_f
 
     // Second pass: population variance around the mean.
+    let mean_v = std.simd.f32x8.splat(mean)
     let var_sum: f32 = 0.0f32
     let j: u64 = 0u64
-    while j + 4u64 <= n {
-        let d0 = samples_ms[j] - mean
-        var_sum = var_sum + d0 * d0
-        let d1 = samples_ms[j + 1u64] - mean
-        var_sum = var_sum + d1 * d1
-        let d2 = samples_ms[j + 2u64] - mean
-        var_sum = var_sum + d2 * d2
-        let d3 = samples_ms[j + 3u64] - mean
-        var_sum = var_sum + d3 * d3
-        j += 4u64
+    while j + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(samples_ms, j)
+        let d = v - mean_v
+        let sq = d * d
+        let a = std.simd.f32x8.to_array(sq)
+        var_sum = var_sum + a[0]
+        var_sum = var_sum + a[1]
+        var_sum = var_sum + a[2]
+        var_sum = var_sum + a[3]
+        var_sum = var_sum + a[4]
+        var_sum = var_sum + a[5]
+        var_sum = var_sum + a[6]
+        var_sum = var_sum + a[7]
+        j += 8u64
     }
     while j < n {
         let d = samples_ms[j] - mean

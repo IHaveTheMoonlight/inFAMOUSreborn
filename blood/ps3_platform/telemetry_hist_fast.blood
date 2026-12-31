@@ -90,15 +90,15 @@ pub fn native_plat_log_hist_percentile(
         return -1i32
     }
 
-    let total: u64 = 0u64
+    let total_acc = std.simd.u64x4.splat(0u64)
     let i: u64 = 0u64
     while i < 64u64 {
-        total = total.wrapping_add(buckets64[i])
-            .wrapping_add(buckets64[i + 1u64])
-            .wrapping_add(buckets64[i + 2u64])
-            .wrapping_add(buckets64[i + 3u64])
+        total_acc = total_acc.wrapping_add(std.simd.u64x4.load_slice(buckets64, i))
         i += 4u64
     }
+    let total_lanes = std.simd.u64x4.to_array(total_acc)
+    let total = total_lanes[0].wrapping_add(total_lanes[1])
+        .wrapping_add(total_lanes[2]).wrapping_add(total_lanes[3])
 
     if total == 0u64 {
         out_upper_val[0u64] = 0u64
@@ -252,23 +252,23 @@ pub fn native_plat_stutter_summary(
     }
 
     let sum: u64 = 0u64
-    let max_us: u32 = 0u32
+    let max_v = std.simd.u32x8.splat(0u32)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let f0 = frame_us[i]
-        let f1 = frame_us[i + 1u64]
-        let f2 = frame_us[i + 2u64]
-        let f3 = frame_us[i + 3u64]
-        sum = sum.wrapping_add(f0.to_u64())
-        sum = sum.wrapping_add(f1.to_u64())
-        sum = sum.wrapping_add(f2.to_u64())
-        sum = sum.wrapping_add(f3.to_u64())
-        if f0 > max_us { max_us = f0 }
-        if f1 > max_us { max_us = f1 }
-        if f2 > max_us { max_us = f2 }
-        if f3 > max_us { max_us = f3 }
-        i += 4u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(frame_us, i)
+        max_v = std.simd.u32x8.max(max_v, v)
+        let a = std.simd.u32x8.to_array(v)
+        sum = sum.wrapping_add(a[0].to_u64())
+        sum = sum.wrapping_add(a[1].to_u64())
+        sum = sum.wrapping_add(a[2].to_u64())
+        sum = sum.wrapping_add(a[3].to_u64())
+        sum = sum.wrapping_add(a[4].to_u64())
+        sum = sum.wrapping_add(a[5].to_u64())
+        sum = sum.wrapping_add(a[6].to_u64())
+        sum = sum.wrapping_add(a[7].to_u64())
+        i += 8u64
     }
+    let max_us = std.simd.u32x8.reduce_max(max_v)
     while i < n {
         let f = frame_us[i]
         sum = sum.wrapping_add(f.to_u64())
@@ -289,28 +289,23 @@ pub fn native_plat_stutter_summary(
 
     let threshold = avg_u64 * stutter_mult_x10.to_u64()
     let stutters: u32 = 0u32
-    let j: u64 = 0u64
-    while j + 4u64 <= n {
-        if frame_us[j].to_u64() * 10u64 > threshold {
-            stutters = stutters.wrapping_add(1u32)
+    let cutoff = threshold / 10u64
+    let jj: u64 = 0u64
+    if cutoff < 0xFFFFFFFFu64 {
+        let cutoff_v = std.simd.u32x8.splat(cutoff.to_u32())
+        while jj + 8u64 <= n {
+            let v = std.simd.u32x8.load_slice(frame_us, jj)
+            let m = std.simd.boolx8.bitmask(v > cutoff_v)
+            stutters = stutters.wrapping_add(std.u32.popcount(m))
+            jj += 8u64
         }
-        if frame_us[j + 1u64].to_u64() * 10u64 > threshold {
-            stutters = stutters.wrapping_add(1u32)
-        }
-        if frame_us[j + 2u64].to_u64() * 10u64 > threshold {
-            stutters = stutters.wrapping_add(1u32)
-        }
-        if frame_us[j + 3u64].to_u64() * 10u64 > threshold {
-            stutters = stutters.wrapping_add(1u32)
-        }
-        j += 4u64
     }
-    while j < n {
-        let scaled = frame_us[j].to_u64() * 10u64
+    while jj < n {
+        let scaled = frame_us[jj].to_u64() * 10u64
         if scaled > threshold {
             stutters = stutters.wrapping_add(1u32)
         }
-        j += 1u64
+        jj += 1u64
     }
 
     out_stats4[0u64] = avg_us

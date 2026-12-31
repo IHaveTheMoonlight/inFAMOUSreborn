@@ -625,12 +625,8 @@ pub fn FrameTimeTracker.new() -> FrameTimeTracker {
 }
 
 pub fn FrameTimeTracker.reset(mut t: FrameTimeTracker) {
-    for i in 0u64..FRAME_SAMPLE_CAP {
-        t.samples[i] = 0u64
-    }
-    for i in 0u64..FRAME_HIST_BUCKETS {
-        t.histogram[i] = 0u64
-    }
+    std.slice.fill(mut t.samples.view_of_mut(), 0u64)
+    std.slice.fill(mut t.histogram, 0u64)
     t.write_pos = 0u64
     t.sample_count = 0u64
     t.total_frames = 0u64
@@ -723,13 +719,13 @@ pub fn FrameTimeTracker.p99_9_ns(t: FrameTimeTracker) -> u64 {
 pub fn FrameTimeTracker.spike_count(t: FrameTimeTracker, threshold_ns: u64) -> u64 {
     let n = t.sample_count
     let s = t.samples.view_of()
-    let threshold_v = std.simd.u64x4.splat(threshold_ns)
+    let threshold_v = std.simd.u64x8.splat(threshold_ns)
     let c: u64 = 0u64
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let v = std.simd.u64x4.load_slice(s, i)
-        c += std.u32.popcount(std.simd.boolx4.bitmask(v > threshold_v)).to_u64()
-        i += 4u64
+    while i + 8u64 <= n {
+        let v = std.simd.u64x8.load_slice(s, i)
+        c += std.u32.popcount(std.simd.boolx8.bitmask(v > threshold_v)).to_u64()
+        i += 8u64
     }
     while i < n {
         if s[i] > threshold_ns {

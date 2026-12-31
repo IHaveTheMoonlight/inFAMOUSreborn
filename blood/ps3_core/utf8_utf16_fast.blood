@@ -17,21 +17,31 @@ namespace ps3_core
 // U+10FFFF, or truncated at `n`.
 @inline(always)
 @overflow(wrap)
-priv fn utf_k_skip_ascii16(src: [u8], n: u64, start: u64) -> (u64, u32) {
+priv fn utf_k_skip_ascii32(src: [u8], n: u64, start: u64) -> (u64, u32) {
     let scan = start
     let ascii: u32 = 0u32
-    while scan + 32u64 <= n {
-        let v0 = std.simd.u8x16.load(src, scan)
-        let m0 = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v0, 0x80u8, 0xFFu8))
+    while scan + 64u64 <= n {
+        let v0 = std.simd.u8x32.load(src, scan)
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v0, 0x80u8, 0xFFu8))
         if m0 != 0u32 {
             let k = std.u32.trailing_zeros(m0).to_u64()
             return (scan + k, ascii + k.to_u32())
         }
-        let v1 = std.simd.u8x16.load(src, scan + 16u64)
-        let m1 = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v1, 0x80u8, 0xFFu8))
+        let v1 = std.simd.u8x32.load(src, scan + 32u64)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v1, 0x80u8, 0xFFu8))
         if m1 != 0u32 {
             let k = std.u32.trailing_zeros(m1).to_u64()
-            return (scan + 16u64 + k, ascii + 16u32 + k.to_u32())
+            return (scan + 32u64 + k, ascii + 32u32 + k.to_u32())
+        }
+        scan += 64u64
+        ascii += 64u32
+    }
+    while scan + 32u64 <= n {
+        let v = std.simd.u8x32.load(src, scan)
+        let mask = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 0x80u8, 0xFFu8))
+        if mask != 0u32 {
+            let k = std.u32.trailing_zeros(mask).to_u64()
+            return (scan + k, ascii + k.to_u32())
         }
         scan += 32u64
         ascii += 32u32
@@ -137,7 +147,7 @@ pub fn native_core_utf8_validate(src: [u8], len: u32) -> i32 {
     let pos: u64 = 0u64
     let count: u32 = 0u32
     while pos < n {
-        let (ascii_end, ascii) = utf_k_skip_ascii16(src, n, pos)
+        let (ascii_end, ascii) = utf_k_skip_ascii32(src, n, pos)
         if ascii > 0u32 {
             pos = ascii_end
             count += ascii
@@ -174,7 +184,7 @@ pub fn native_core_utf8_to_utf16(src: [u8], len: u32, mut dst: [u16], dst_cap: u
     let scan: u64 = 0u64
     let required: u64 = 0u64
     while scan < n {
-        let (ascii_end, ascii) = utf_k_skip_ascii16(src, n, scan)
+        let (ascii_end, ascii) = utf_k_skip_ascii32(src, n, scan)
         if ascii > 0u32 {
             scan = ascii_end
             required += ascii.to_u64()
@@ -200,15 +210,19 @@ pub fn native_core_utf8_to_utf16(src: [u8], len: u32, mut dst: [u16], dst_cap: u
     let pos: u64 = 0u64
     let out_pos: u64 = 0u64
     while pos < n {
-        let (ascii_end, ascii) = utf_k_skip_ascii16(src, n, pos)
+        let (ascii_end, ascii) = utf_k_skip_ascii32(src, n, pos)
         if ascii > 0u32 {
-            while pos + 4u64 <= ascii_end {
+            while pos + 8u64 <= ascii_end {
                 dst[out_pos] = src[pos].to_u16()
                 dst[out_pos + 1u64] = src[pos + 1u64].to_u16()
                 dst[out_pos + 2u64] = src[pos + 2u64].to_u16()
                 dst[out_pos + 3u64] = src[pos + 3u64].to_u16()
-                out_pos += 4u64
-                pos += 4u64
+                dst[out_pos + 4u64] = src[pos + 4u64].to_u16()
+                dst[out_pos + 5u64] = src[pos + 5u64].to_u16()
+                dst[out_pos + 6u64] = src[pos + 6u64].to_u16()
+                dst[out_pos + 7u64] = src[pos + 7u64].to_u16()
+                out_pos += 8u64
+                pos += 8u64
             }
             while pos < ascii_end {
                 dst[out_pos] = src[pos].to_u16()
@@ -254,7 +268,36 @@ pub fn native_core_utf16_to_utf8(src: [u16], len: u32, mut dst: [u8], dst_cap: u
     let required: u64 = 0u64
     let ascii16 = std.simd.u16x16.splat(0x7Fu16)
     while scan < n {
-        if scan + 16u64 <= n {
+        if scan + 32u64 <= n {
+            let v0 = std.simd.u16x16.load_slice(src, scan)
+            let m0 = std.simd.boolx16.bitmask(v0 <= ascii16)
+            if m0 == 0xFFFFu32 {
+                let v1 = std.simd.u16x16.load_slice(src, scan + 16u64)
+                let m1 = std.simd.boolx16.bitmask(v1 <= ascii16)
+                if m1 == 0xFFFFu32 {
+                    required += 32u64
+                    scan += 32u64
+                    continue
+                }
+                let non_ascii1 = (~m1) & 0xFFFFu32
+                let k1 = std.u32.trailing_zeros(non_ascii1).to_u64()
+                if k1 > 0u64 {
+                    required += 16u64 + k1
+                    scan += 16u64 + k1
+                    continue
+                }
+                required += 16u64
+                scan += 16u64
+                continue
+            }
+            let non_ascii = (~m0) & 0xFFFFu32
+            let k = std.u32.trailing_zeros(non_ascii).to_u64()
+            if k > 0u64 {
+                required += k
+                scan += k
+                continue
+            }
+        } else if scan + 16u64 <= n {
             let v = std.simd.u16x16.load_slice(src, scan)
             let mask = std.simd.boolx16.bitmask(v <= ascii16)
             if mask == 0xFFFFu32 {
@@ -301,6 +344,28 @@ pub fn native_core_utf16_to_utf8(src: [u16], len: u32, mut dst: [u8], dst_cap: u
     let i: u64 = 0u64
     let out_pos: u64 = 0u64
     while i < n {
+        if i + 8u64 <= n
+            && src[i] <= 0x7Fu16
+            && src[i + 1u64] <= 0x7Fu16
+            && src[i + 2u64] <= 0x7Fu16
+            && src[i + 3u64] <= 0x7Fu16
+            && src[i + 4u64] <= 0x7Fu16
+            && src[i + 5u64] <= 0x7Fu16
+            && src[i + 6u64] <= 0x7Fu16
+            && src[i + 7u64] <= 0x7Fu16
+        {
+            dst[out_pos] = src[i].to_u8()
+            dst[out_pos + 1u64] = src[i + 1u64].to_u8()
+            dst[out_pos + 2u64] = src[i + 2u64].to_u8()
+            dst[out_pos + 3u64] = src[i + 3u64].to_u8()
+            dst[out_pos + 4u64] = src[i + 4u64].to_u8()
+            dst[out_pos + 5u64] = src[i + 5u64].to_u8()
+            dst[out_pos + 6u64] = src[i + 6u64].to_u8()
+            dst[out_pos + 7u64] = src[i + 7u64].to_u8()
+            out_pos += 8u64
+            i += 8u64
+            continue
+        }
         if i + 4u64 <= n
             && src[i] <= 0x7Fu16
             && src[i + 1u64] <= 0x7Fu16

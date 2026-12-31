@@ -16,23 +16,39 @@ priv const CORE_ES_BSWAP16_SWIZZLE: [u8; 16] = [
     9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
 ]
 
+// Lane-repeated 256-bit 16-bit byte-swap shuffle (16 words per u8x32).
+priv const CORE_ES_BSWAP16_SWIZZLE32: [u8; 32] = [
+    1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+    9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+    1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+    9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+]
+
 // 64-bit byte-swap shuffle for two qword lanes in one 128-bit vector (u64x2).
 priv const CORE_ES_BSWAP64_SWIZZLE: [u8; 16] = [
     7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8,
     15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8,
 ]
 
-// Portable 128-bit byte swap for four u32 lanes (two rotate/mask steps).
+// Lane-repeated 256-bit 64-bit byte-swap shuffle (4 qwords per u8x32).
+priv const CORE_ES_BSWAP64_SWIZZLE32: [u8; 32] = [
+    7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8,
+    15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8,
+    7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8,
+    15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8,
+]
+
+// Portable 256-bit byte swap for eight u32 lanes (two rotate/mask steps).
 @inline(always)
 @overflow(wrap)
-priv fn core_es_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
-    let r = std.simd.u32x4.rotate_left(v, 16u32)
+priv fn core_es_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
+    let r = std.simd.u32x8.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
 }
 
 // Byte-swap `count` 16-bit words from `src` into `dst`.
-// Processes four 128-bit u16x8 vectors (32 words) per unrolled iteration,
-// then an 8-word vector tail and a scalar word tail.
+// Processes four 256-bit u16x16 vectors (64 words) per unrolled iteration,
+// then 16-word and 8-word vector tails and a scalar word tail.
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_bswap_u16_slice(src: [u8], mut dst: [u8], count: u32) -> i32 {
@@ -45,23 +61,30 @@ pub fn native_core_bswap_u16_slice(src: [u8], mut dst: [u8], count: u32) -> i32 
         return -1i32
     }
 
-    let swizzle = std.simd.u8x16.from_array(CORE_ES_BSWAP16_SWIZZLE)
+    let swizzle = std.simd.u8x32.from_array(CORE_ES_BSWAP16_SWIZZLE32)
+    let swizzle16 = std.simd.u8x16.from_array(CORE_ES_BSWAP16_SWIZZLE)
     let i: u64 = 0u64
-    while i + 32u64 <= n {
+    while i + 64u64 <= n {
         let off = i * 2u64
-        let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off), swizzle)
-        let v1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off + 16u64), swizzle)
-        let v2 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off + 32u64), swizzle)
-        let v3 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off + 48u64), swizzle)
-        std.simd.u8x16.store(v0, mut dst, off)
-        std.simd.u8x16.store(v1, mut dst, off + 16u64)
-        std.simd.u8x16.store(v2, mut dst, off + 32u64)
-        std.simd.u8x16.store(v3, mut dst, off + 48u64)
-        i += 32u64
+        let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
+        let v1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 32u64), swizzle)
+        let v2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 64u64), swizzle)
+        let v3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 96u64), swizzle)
+        std.simd.u8x32.store(v0, mut dst, off)
+        std.simd.u8x32.store(v1, mut dst, off + 32u64)
+        std.simd.u8x32.store(v2, mut dst, off + 64u64)
+        std.simd.u8x32.store(v3, mut dst, off + 96u64)
+        i += 64u64
+    }
+    while i + 16u64 <= n {
+        let off = i * 2u64
+        let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
+        std.simd.u8x32.store(v, mut dst, off)
+        i += 16u64
     }
     while i + 8u64 <= n {
         let off = i * 2u64
-        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off), swizzle)
+        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off), swizzle16)
         std.simd.u8x16.store(v, mut dst, off)
         i += 8u64
     }
@@ -74,8 +97,8 @@ pub fn native_core_bswap_u16_slice(src: [u8], mut dst: [u8], count: u32) -> i32 
 }
 
 // Byte-swap `count` 32-bit words from `src` into `dst`.
-// Processes four 128-bit u32x4 vectors (16 words) per unrolled iteration,
-// then a 4-word vector tail and a scalar word tail.
+// Processes four 256-bit u32x8 vectors (32 words) per unrolled iteration,
+// then an 8-word vector tail and a scalar word tail.
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_bswap_u32_slice(src: [u8], mut dst: [u8], count: u32) -> i32 {
@@ -88,25 +111,25 @@ pub fn native_core_bswap_u32_slice(src: [u8], mut dst: [u8], count: u32) -> i32 
         return -1i32
     }
 
-    let mask = std.simd.u32x4.splat(0x00FF00FFu32)
+    let mask = std.simd.u32x8.splat(0x00FF00FFu32)
     let i: u64 = 0u64
-    while i + 16u64 <= n {
+    while i + 32u64 <= n {
         let off = i * 4u64
-        let v0 = core_es_bswap_u32x4(std.simd.u32x4.load(src, off), mask)
-        let v1 = core_es_bswap_u32x4(std.simd.u32x4.load(src, off + 16u64), mask)
-        let v2 = core_es_bswap_u32x4(std.simd.u32x4.load(src, off + 32u64), mask)
-        let v3 = core_es_bswap_u32x4(std.simd.u32x4.load(src, off + 48u64), mask)
-        std.simd.u32x4.store(v0, mut dst, off)
-        std.simd.u32x4.store(v1, mut dst, off + 16u64)
-        std.simd.u32x4.store(v2, mut dst, off + 32u64)
-        std.simd.u32x4.store(v3, mut dst, off + 48u64)
-        i += 16u64
+        let v0 = core_es_bswap_u32x8(std.simd.u32x8.load(src, off), mask)
+        let v1 = core_es_bswap_u32x8(std.simd.u32x8.load(src, off + 32u64), mask)
+        let v2 = core_es_bswap_u32x8(std.simd.u32x8.load(src, off + 64u64), mask)
+        let v3 = core_es_bswap_u32x8(std.simd.u32x8.load(src, off + 96u64), mask)
+        std.simd.u32x8.store(v0, mut dst, off)
+        std.simd.u32x8.store(v1, mut dst, off + 32u64)
+        std.simd.u32x8.store(v2, mut dst, off + 64u64)
+        std.simd.u32x8.store(v3, mut dst, off + 96u64)
+        i += 32u64
     }
-    while i + 4u64 <= n {
+    while i + 8u64 <= n {
         let off = i * 4u64
-        let v = core_es_bswap_u32x4(std.simd.u32x4.load(src, off), mask)
-        std.simd.u32x4.store(v, mut dst, off)
-        i += 4u64
+        let v = core_es_bswap_u32x8(std.simd.u32x8.load(src, off), mask)
+        std.simd.u32x8.store(v, mut dst, off)
+        i += 8u64
     }
     while i < n {
         let off = i * 4u64
@@ -117,8 +140,8 @@ pub fn native_core_bswap_u32_slice(src: [u8], mut dst: [u8], count: u32) -> i32 
 }
 
 // Byte-swap `count` 64-bit words from `src` into `dst`.
-// Processes eight qwords (four 128-bit vectors) per unrolled iteration,
-// then a two-qword vector tail and a scalar qword tail.
+// Processes sixteen qwords (four 256-bit vectors) per unrolled iteration,
+// then four-qword and two-qword vector tails and a scalar qword tail.
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_bswap_u64_slice(src: [u8], mut dst: [u8], count: u32) -> i32 {
@@ -131,23 +154,30 @@ pub fn native_core_bswap_u64_slice(src: [u8], mut dst: [u8], count: u32) -> i32 
         return -1i32
     }
 
-    let swizzle = std.simd.u8x16.from_array(CORE_ES_BSWAP64_SWIZZLE)
+    let swizzle = std.simd.u8x32.from_array(CORE_ES_BSWAP64_SWIZZLE32)
+    let swizzle16 = std.simd.u8x16.from_array(CORE_ES_BSWAP64_SWIZZLE)
     let i: u64 = 0u64
-    while i + 8u64 <= n {
+    while i + 16u64 <= n {
         let off = i * 8u64
-        let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off), swizzle)
-        let v1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off + 16u64), swizzle)
-        let v2 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off + 32u64), swizzle)
-        let v3 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off + 48u64), swizzle)
-        std.simd.u8x16.store(v0, mut dst, off)
-        std.simd.u8x16.store(v1, mut dst, off + 16u64)
-        std.simd.u8x16.store(v2, mut dst, off + 32u64)
-        std.simd.u8x16.store(v3, mut dst, off + 48u64)
-        i += 8u64
+        let v0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
+        let v1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 32u64), swizzle)
+        let v2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 64u64), swizzle)
+        let v3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off + 96u64), swizzle)
+        std.simd.u8x32.store(v0, mut dst, off)
+        std.simd.u8x32.store(v1, mut dst, off + 32u64)
+        std.simd.u8x32.store(v2, mut dst, off + 64u64)
+        std.simd.u8x32.store(v3, mut dst, off + 96u64)
+        i += 16u64
+    }
+    while i + 4u64 <= n {
+        let off = i * 8u64
+        let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, off), swizzle)
+        std.simd.u8x32.store(v, mut dst, off)
+        i += 4u64
     }
     while i + 2u64 <= n {
         let off = i * 8u64
-        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off), swizzle)
+        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off), swizzle16)
         std.simd.u8x16.store(v, mut dst, off)
         i += 2u64
     }

@@ -61,7 +61,7 @@ static __attribute__((noinline, cold)) int mfc_ea_commit_page_slow(uint32_t pg)
     return 1;
 }
 
-static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
+static inline __attribute__((always_inline)) int mfc_ea_range_committed(uint64_t ea, uint32_t size)
 {
     const uint32_t e = (uint32_t)ea;
     /* Reject empty/spilling ranges in 32-bit arithmetic: (e + size - 1) wrapping
@@ -254,7 +254,9 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
      * straight-line guarded SIMD moves with no redundant overlapping reloads and no
      * libc memcpy call; other sizes keep the overlap path.
      * Pass 3: guarded ARM64 NEON equivalents (16B q-register moves, 64B unrolled
-     * large-copy loop) preserve the same source/destination bounds. */
+     * large-copy loop) preserve the same source/destination bounds.
+     * Pass 6: exact 112B path on all SIMD targets (hot GEMM/audio GET size) and
+     * NEON exact 48/80/96/112B paths with no overlapping reloads. */
     if (__builtin_expect(n <= 128u, 1)) {
 #if SPU_DMA_NEON
         if (n == 16u) {
@@ -278,6 +280,79 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             vst1q_u8(d + 16u, v1);
             vst1q_u8(d + 32u, v2);
             vst1q_u8(d + 48u, v3);
+            return;
+        }
+        if (n == 128u) {
+            uint8x16_t v0 = vld1q_u8(s +   0u);
+            uint8x16_t v1 = vld1q_u8(s +  16u);
+            uint8x16_t v2 = vld1q_u8(s +  32u);
+            uint8x16_t v3 = vld1q_u8(s +  48u);
+            uint8x16_t v4 = vld1q_u8(s +  64u);
+            uint8x16_t v5 = vld1q_u8(s +  80u);
+            uint8x16_t v6 = vld1q_u8(s +  96u);
+            uint8x16_t v7 = vld1q_u8(s + 112u);
+            vst1q_u8(d +   0u, v0);
+            vst1q_u8(d +  16u, v1);
+            vst1q_u8(d +  32u, v2);
+            vst1q_u8(d +  48u, v3);
+            vst1q_u8(d +  64u, v4);
+            vst1q_u8(d +  80u, v5);
+            vst1q_u8(d +  96u, v6);
+            vst1q_u8(d + 112u, v7);
+            return;
+        }
+        if (n == 48u) {
+            uint8x16_t v0 = vld1q_u8(s +  0u);
+            uint8x16_t v1 = vld1q_u8(s + 16u);
+            uint8x16_t v2 = vld1q_u8(s + 32u);
+            vst1q_u8(d +  0u, v0);
+            vst1q_u8(d + 16u, v1);
+            vst1q_u8(d + 32u, v2);
+            return;
+        }
+        if (n == 80u) {
+            uint8x16_t v0 = vld1q_u8(s +  0u);
+            uint8x16_t v1 = vld1q_u8(s + 16u);
+            uint8x16_t v2 = vld1q_u8(s + 32u);
+            uint8x16_t v3 = vld1q_u8(s + 48u);
+            uint8x16_t v4 = vld1q_u8(s + 64u);
+            vst1q_u8(d +  0u, v0);
+            vst1q_u8(d + 16u, v1);
+            vst1q_u8(d + 32u, v2);
+            vst1q_u8(d + 48u, v3);
+            vst1q_u8(d + 64u, v4);
+            return;
+        }
+        if (n == 96u) {
+            uint8x16_t v0 = vld1q_u8(s +  0u);
+            uint8x16_t v1 = vld1q_u8(s + 16u);
+            uint8x16_t v2 = vld1q_u8(s + 32u);
+            uint8x16_t v3 = vld1q_u8(s + 48u);
+            uint8x16_t v4 = vld1q_u8(s + 64u);
+            uint8x16_t v5 = vld1q_u8(s + 80u);
+            vst1q_u8(d +  0u, v0);
+            vst1q_u8(d + 16u, v1);
+            vst1q_u8(d + 32u, v2);
+            vst1q_u8(d + 48u, v3);
+            vst1q_u8(d + 64u, v4);
+            vst1q_u8(d + 80u, v5);
+            return;
+        }
+        if (n == 112u) {
+            uint8x16_t v0 = vld1q_u8(s +   0u);
+            uint8x16_t v1 = vld1q_u8(s +  16u);
+            uint8x16_t v2 = vld1q_u8(s +  32u);
+            uint8x16_t v3 = vld1q_u8(s +  48u);
+            uint8x16_t v4 = vld1q_u8(s +  64u);
+            uint8x16_t v5 = vld1q_u8(s +  80u);
+            uint8x16_t v6 = vld1q_u8(s +  96u);
+            vst1q_u8(d +   0u, v0);
+            vst1q_u8(d +  16u, v1);
+            vst1q_u8(d +  32u, v2);
+            vst1q_u8(d +  48u, v3);
+            vst1q_u8(d +  64u, v4);
+            vst1q_u8(d +  80u, v5);
+            vst1q_u8(d +  96u, v6);
             return;
         }
         if (n >= 64u) {
@@ -377,6 +452,17 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
             _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
             _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
+            return;
+        }
+        if (n == 112u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 64u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 96u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + 96u), v3);
             return;
         }
         if (n >= 64u) {
@@ -490,6 +576,23 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             _mm_storeu_si128((__m128i*)(void*)(d + 48u), v3);
             _mm_storeu_si128((__m128i*)(void*)(d + 64u), v4);
             _mm_storeu_si128((__m128i*)(void*)(d + 80u), v5);
+            return;
+        }
+        if (n == 112u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +   0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s +  16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s +  32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s +  48u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s +  64u));
+            __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s +  80u));
+            __m128i v6 = _mm_loadu_si128((const __m128i*)(const void*)(s +  96u));
+            _mm_storeu_si128((__m128i*)(void*)(d +   0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d +  16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d +  32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d +  48u), v3);
+            _mm_storeu_si128((__m128i*)(void*)(d +  64u), v4);
+            _mm_storeu_si128((__m128i*)(void*)(d +  80u), v5);
+            _mm_storeu_si128((__m128i*)(void*)(d +  96u), v6);
             return;
         }
         if (n >= 64u) {
@@ -1690,8 +1793,9 @@ static inline __attribute__((always_inline)) void mfc_putl_flush_dekker(
     *pending_n = 0u;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(!spu_coh_armed_fast(), 0)) return;
+    /* s_coh_armed is monotonic; it was just observed set above. */
     for (uint32_t k = 0; k < n; k++) {
-        if (__builtin_expect(spu_coh_range_reserved_fast(pending[k].a0, pending[k].a1), 0))
+        if (__builtin_expect(spu_coh_range_reserved_armed_fast(pending[k].a0, pending[k].a1), 0))
             spu_coh_notify_span_slow(spu, pending[k].a0, pending[k].a1);
     }
 }
@@ -1715,9 +1819,12 @@ static inline __attribute__((always_inline)) void mfc_list_prefetch_elem(
     const uint32_t nsf = (uint32_t)(nel >> 32);
     const uint32_t neal = (uint32_t)nel;
     const uint32_t nsz = nsf & 0x7FFFu;
-    if (__builtin_expect(nsz != 0u && nsz <= 16384u &&
-                         (uint32_t)(neal - 0x10000u) <= (0xFFFF0000u - nsz) &&
-                         (neal >> 28) != 0xCu, 1)) {
+    const uint32_t bad =
+        (uint32_t)(nsz == 0u) |
+        (uint32_t)(nsz > 16384u) |
+        (uint32_t)((uint32_t)(neal - 0x10000u) > (0xFFFF0000u - nsz)) |
+        (uint32_t)((neal >> 28) == 0xCu);
+    if (__builtin_expect(bad == 0u, 1)) {
         if (for_write) {
             __builtin_prefetch((const void*)(vm + neal), 1, 3);
             if (nsz > 64u) __builtin_prefetch((const void*)(vm + neal + 64u), 1, 3);
@@ -1881,6 +1988,7 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                spu->resident_code[2].image_id | spu->resident_code[3].image_id) == 0;
     const int list_fast_put = fast_env && is_put && !g_barrier_sync_watch;
     const uint32_t img2_block = (spu->image_id == 2) ? 0xC00u : 0xFFFFFFFFu;
+    const uint64_t ea_hi = ea_base & 0xFFFFFFFF00000000ull;
     uint8_t* const ls_base = spu->ls;
     uint8_t* const vm = vm_base;
     const uint8_t* const pg_bm = g_vm_page_bitmap;
@@ -1937,7 +2045,7 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
 
         if (__builtin_expect(xfer_size != 0u, 1)) {
             uint32_t transfer_lsa = dest_lsa | (eal & 15u);
-            uint64_t ea = (ea_base & 0xFFFFFFFF00000000ull) | eal;
+            uint64_t ea = ea_hi | eal;
             int done = 0;
             if (list_fast_get && v246c_d != 0u &&
                 xfer_size <= 16384u &&

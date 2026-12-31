@@ -152,19 +152,22 @@ static SPU_THREAD_LOCAL int s_slot_hint = -1;
 static int ls_find_slot(spu_context* ctx)
 {
     const int h = s_slot_hint;
-    if (h >= 0 && h < s_ring_count && s_ring[h].active && s_ring[h].ctx == ctx)
+    if (__builtin_expect(h >= 0 && h < s_ring_count &&
+                         s_ring[h].active && s_ring[h].ctx == ctx, 1))
         return h;
-    for (int i = 0; i < s_ring_count; i++)
+    const int count = s_ring_count;
+    for (int i = 0; i < count; i++)
         if (s_ring[i].active && s_ring[i].ctx == ctx) { s_slot_hint = i; return i; }
     return -1;
 }
 
 static spu_context* ls_next_runnable_after(int after)
 {
-    if (s_ring_count <= 0 || after < 0) return 0;
+    const int count = s_ring_count;
+    if (count <= 0 || after < 0) return 0;
     int i = after;
-    for (int step = 1; step < s_ring_count; step++) {
-        if (++i >= s_ring_count) i = 0;   /* clockwise ring walk without integer divide */
+    for (int step = 1; step < count; step++) {
+        if (++i >= count) i = 0;   /* clockwise ring walk without integer divide */
         if (s_ring[i].active && s_ring[i].runnable) return s_ring[i].ctx;
     }
     return 0;
@@ -172,7 +175,8 @@ static spu_context* ls_next_runnable_after(int after)
 
 static int ls_any_other_active(int after)
 {
-    for (int i = 0; i < s_ring_count; i++)
+    const int count = s_ring_count;
+    for (int i = 0; i < count; i++)
         if (i != after && s_ring[i].active) return 1;
     return 0;
 }

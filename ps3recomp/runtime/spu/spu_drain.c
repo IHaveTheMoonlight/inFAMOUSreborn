@@ -452,16 +452,17 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
         /* The iret completed below the frame that took the interrupt:
          * abandon the handler's host frames and resume there. */
         spu_irq_frame* f = spu_irq_frame_live_head(ctx);
-        if (f && ctx->host_depth <= f->depth)
-            ctx->irq_frame = f->prev;      /* returned to its loop the ordinary way */
-        if (f && ctx->host_depth > f->depth) {
-            if (spu_irqtrace_on()) spu_irq_log_iret_frame(ctx, f->depth);
+        if (__builtin_expect(f != 0, 1)) {
+            if (ctx->host_depth <= f->depth) {
+                ctx->irq_frame = f->prev;      /* returned to its loop the ordinary way */
+            } else {
+                if (spu_irqtrace_on()) spu_irq_log_iret_frame(ctx, f->depth);
 #if SPU_HAVE_FASTJMP
-            if (f->fast) spu_fj_jump(&f->fj, 1);   /* v157 */
+                if (f->fast) spu_fj_jump(&f->fj, 1);   /* v157 */
 #endif
-            longjmp(f->env, 1);
-        }
-        if (!f && ctx->host_depth > 0) {
+                longjmp(f->env, 1);
+            }
+        } else if (ctx->host_depth > 0) {
             /* Taken by the top-level driver loop (depth 0), which
              * keeps no frame: the driver's own restart re-enters at
              * srr0 with the host stack empty, which is that frame. */
@@ -547,7 +548,8 @@ void (*spu_take_interrupt(spu_context* ctx,
     ctx->srr0 = ctx->pc;             /* resume point for iret */
     ctx->int_enable = 0;
     spu_irq_regs_save(ctx);          /* hardware contract: handler preserves regs */
-    if (spu_irqtrace_on() && s_irq_log_take_n < 200) spu_irq_log_take(ctx);
+    if (__builtin_expect(spu_irqtrace_on() && s_irq_log_take_n < 200, 0))
+        spu_irq_log_take(ctx);
     ctx->pc = target & SPU_LS_MASK;
     if (__builtin_expect(s_irq_take_diag_n < 200, 0)) spu_irq_take_diag(ctx);
     return spu_indirect_branch;
@@ -684,6 +686,18 @@ static __attribute__((noinline, cold)) void spu_drain_resume_diag_lookup(
             (int)ctx->resident_ovl);
 }
 
+static __attribute__((noinline, cold)) spu_drain_fn spu_drain_resume_lookup_slow(
+    spu_context* ctx, uint32_t ret_pc, uint32_t pc)
+{
+    { extern void spu_wws_job_refresh_ovl(spu_context*, uint32_t);
+      if (pc >= 0x4000) spu_wws_job_refresh_ovl(ctx, pc); }
+    spu_drain_fn rfn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
+    if (!rfn) rfn = spu_lookup(pc, ctx->image_id);
+    if (rfn && __builtin_expect(s_drain_resume_diag_lookup_n < 8, 0))
+        spu_drain_resume_diag_lookup(ctx, ret_pc, pc);
+    return rfn;
+}
+
 static __attribute__((noinline, cold)) void spu_drain_call_slow(spu_context* ctx, uint32_t ret_pc, void (*fn)(spu_context*))
 {
     /* The frame an interrupt taken in THIS loop returns to. Lazily initialized
@@ -770,13 +784,8 @@ run_fn:
                   goto run_fn;
               } }
 #endif
-            { extern void spu_wws_job_refresh_ovl(spu_context*, uint32_t);
-              if (pc >= 0x4000) spu_wws_job_refresh_ovl(ctx, pc); }
-            spu_drain_fn rfn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
-            if (!rfn) rfn = spu_lookup(pc, ctx->image_id);
+            spu_drain_fn rfn = spu_drain_resume_lookup_slow(ctx, ret_pc, pc);
             if (rfn) {
-                if (__builtin_expect(s_drain_resume_diag_lookup_n < 8, 0))
-                    spu_drain_resume_diag_lookup(ctx, ret_pc, pc);
                 fn = spu_indirect_branch;
                 g_spu_trampoline_fn = fn;
                 continue;

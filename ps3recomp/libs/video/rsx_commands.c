@@ -224,7 +224,7 @@ static int s_surfdbg_on = -1;
 static int s_rtt_dump_on = -1;
 
 #if defined(__GNUC__) || defined(__clang__)
-#define RSX_COLD_NOINLINE __attribute__((noinline))
+#define RSX_COLD_NOINLINE __attribute__((noinline, cold))
 #else
 #define RSX_COLD_NOINLINE
 #endif
@@ -573,9 +573,10 @@ static RSX_FORCEINLINE int rsx_diff_copy_bytes_u32(u8* dst, const u32* src, u32 
     for (; k + 4u <= n; k += 4u) {
         const __m128i nv = _mm_loadu_si128((const __m128i*)(src + k));
         const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k * 4u));
-        const __m128i diff = _mm_xor_si128(nv, ov);
-        if (!_mm_testz_si128(diff, diff)) {
-            const u32 eqm = (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(nv, ov)));
+        /* One compare + movemask serves both the unchanged test and the
+         * changed-word count (no extra compare on the changed path). */
+        const u32 eqm = (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(nv, ov)));
+        if (eqm != 0xFu) {
             _mm_storeu_si128((__m128i*)(dst + k * 4u), nv);
             chg += (int)(4u - rsx_popcount4(eqm));
         }
@@ -1131,6 +1132,19 @@ static RSX_COLD_NOINLINE void rsx_log_clear(const rsx_state* state, u32 data)
                 state->color_clear_value, state->zstencil_clear_value);
 }
 
+/* Shared clear dispatch used by both rsx_process_method and the
+ * command-buffer single-word fast path (exact same log + backend call). */
+static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_clear_surface(rsx_state* state, u32 data)
+{
+    if (RSX_UNLIKELY(s_clear_n < 12 || s_clear_log_on != 0)) rsx_log_clear(state, data);
+    rsx_backend* const bk = s_backend;
+    if (bk && bk->clear) {
+        const float depth = (float)(state->zstencil_clear_value >> 8) / (float)0xFFFFFF;
+        const u8 stencil = (u8)(state->zstencil_clear_value & 0xFF);
+        bk->clear(bk->userdata, data, state->color_clear_value, depth, stencil);
+    }
+}
+
 static RSX_COLD_NOINLINE void rsx_log_depth_range(float mn, float mx, u32 fp)
 {
     static float seen[16][2];
@@ -1315,6 +1329,17 @@ static RSX_COLD_NOINLINE void rsx_log_unknown_method(u32 method, u32 data)
     fprintf(stderr, "[RSX-UNK] method 0x%04X = 0x%08X (first time)\n", method, data);
 }
 
+#ifndef NDEBUG
+static RSX_COLD_NOINLINE void rsx_log_unknown_method_dbg(u32 method, u32 data)
+{
+    static int s_unknown_count = 0;
+    if (s_unknown_count < 50) {
+        printf("[RSX] unknown method 0x%04X = 0x%08X\n", method, data);
+        s_unknown_count++;
+    }
+}
+#endif
+
 /* v221C DCOAL (see cellGcmSys.c gcm_dcoal_*): one DRAW_INDEX_ARRAY RUN = the contiguous (first, 256) arguments of ONE
  * non-incrementing DRAW_INDEX_ARRAY packet, handed to the back end as a single draw_indexed(first, total). Nothing can
  * change state between the arguments of one packet, so this is exactly the per-argument handler below with the counts
@@ -1425,19 +1450,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
                 float f; memcpy(&f, &data, 4);
                 rsx_log_tconst(state->transform_constant_load, slot, lane, f);
             }
-            u32 old_bits;
-            memcpy(&old_bits, &state->vertex_constants[slot][lane], 4);
-            if (old_bits != data) {
-                memcpy(&state->vertex_constants[slot][lane], &data, 4);
-                if (!state->vertex_constants_dirty) {
-                    state->vertex_constants_lo = slot;
-                    state->vertex_constants_hi = slot;
-                    state->vertex_constants_dirty = 1;
-                } else {
-                    if (slot < state->vertex_constants_lo) state->vertex_constants_lo = slot;
-                    if (slot > state->vertex_constants_hi) state->vertex_constants_hi = slot;
-                }
-            }
+            rsx_tconst_store_word(state, slot, lane, data);
         }
         return 0;
     }
@@ -1591,13 +1604,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         if (state->zstencil_clear_value != data) state->zstencil_clear_value = data;
         return 0;
     case NV4097_CLEAR_SURFACE:
-        if (RSX_UNLIKELY(s_clear_n < 12 || s_clear_log_on != 0)) rsx_log_clear(state, data);
-        if (s_backend && s_backend->clear) {
-            const float depth = (float)(state->zstencil_clear_value >> 8) / (float)0xFFFFFF;
-            const u8 stencil = state->zstencil_clear_value & 0xFF;
-            s_backend->clear(s_backend->userdata, data,
-                             state->color_clear_value, depth, stencil);
-        }
+        rsx_clear_surface(state, data);
         return 0;
     case NV4097_SET_BLEND_ENABLE: {
         const int v = data ? 1 : 0;
@@ -1839,19 +1846,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
                     float f; memcpy(&f, &data, 4);
                     rsx_log_tconst(state->transform_constant_load, slot, lane, f);
                 }
-                u32 old_bits;
-                memcpy(&old_bits, &state->vertex_constants[slot][lane], 4);
-                if (old_bits != data) {
-                    memcpy(&state->vertex_constants[slot][lane], &data, 4);
-                    if (!state->vertex_constants_dirty) {
-                        state->vertex_constants_lo = slot;
-                        state->vertex_constants_hi = slot;
-                        state->vertex_constants_dirty = 1;
-                    } else {
-                        if (slot < state->vertex_constants_lo) state->vertex_constants_lo = slot;
-                        if (slot > state->vertex_constants_hi) state->vertex_constants_hi = slot;
-                    }
-                }
+                rsx_tconst_store_word(state, slot, lane, data);
             }
             return 0;
         }
@@ -1955,11 +1950,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
 
     if (RSX_UNLIKELY(s_unk_ns < 96)) rsx_log_unknown_method(method, data);
 #ifndef NDEBUG
-    static int s_unknown_count = 0;
-    if (s_unknown_count < 50) {
-        printf("[RSX] unknown method 0x%04X = 0x%08X\n", method, data);
-        s_unknown_count++;
-    }
+    rsx_log_unknown_method_dbg(method, data);
 #endif
 
     return -1;
@@ -1999,8 +1990,8 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_diff_copy_bytes_u32_sse(u8* dst, co
     for (; k + 4u <= n; k += 4u) {
         const rsx_v16b nv = rsx_ld16(src + k);
         const rsx_v16b ov = rsx_ld16(dst + k * 4u);
-        if (!rsx_diff_zero16(nv ^ ov)) {
-            const u32 eqm = rsx_cmpeq_mask4(nv, ov);
+        const u32 eqm = rsx_cmpeq_mask4(nv, ov);
+        if (eqm != 0xFu) {
             rsx_st16(dst + k * 4u, nv);
             chg += (int)(4u - rsx_popcount4(eqm));
         }
@@ -2437,6 +2428,9 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_state1_fast(rsx_state* state, u32 m
     case NV4097_SET_ZSTENCIL_CLEAR_VALUE:
         if (state->zstencil_clear_value != data) state->zstencil_clear_value = data;
         return 1;
+    case NV4097_CLEAR_SURFACE:
+        rsx_clear_surface(state, data);
+        return 1;
     case NV4097_SET_TRANSFORM_PROGRAM_START:
         if (state->transform_program_start != data) {
             state->transform_program_start = data;
@@ -2533,15 +2527,29 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                                 rsx_draw_index_run(state, first, count_v);
                             }
                         } else {
+                            rsx_backend* const bk = s_backend;
+                            void (*const draw_indexed_fn)(void*, u32, u32, u32) =
+                                (bk != NULL) ? bk->draw_indexed : NULL;
+                            void* const ud = (bk != NULL) ? bk->userdata : NULL;
                             for (u32 i = 0; i < n; i++) {
                                 const u32 d = args[i];
-                                rsx_draw_index_run(state, d & 0xFFFFFFu, (d >> 24) + 1u);
+                                const u32 first = d & 0xFFFFFFu;
+                                const u32 count_v = (d >> 24) + 1u;
+                                RSX_FVA_CMD(state, count_v);
+                                ps3_ms_fast("rsx:draw_indexed");
+                                if (RSX_LIKELY(draw_indexed_fn != NULL)) {
+                                    RSX_SLOG_CMD(state);
+                                    draw_indexed_fn(ud, state->primitive_type, first, count_v);
+                                }
                             }
                         }
                         continue;
                     }
                     if (method == NV4097_DRAW_ARRAYS) {
                         rsx_backend* const bk = s_backend;
+                        void (*const draw_arrays_fn)(void*, u32, u32, u32) =
+                            (bk != NULL) ? bk->draw_arrays : NULL;
+                        void* const ud = (bk != NULL) ? bk->userdata : NULL;
                         for (u32 i = 0; i < n; i++) {
                             const u32 d = args[i];
                             const u32 first = d & 0xFFFFFFu;
@@ -2550,9 +2558,9 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                                 rsx_log_draw_arrays(state, first, count_v);
                             RSX_FVA_CMD(state, count_v);
                             ps3_ms_fast("rsx:draw_arrays");
-                            if (RSX_LIKELY(bk != NULL && bk->draw_arrays != NULL)) {
+                            if (RSX_LIKELY(draw_arrays_fn != NULL)) {
                                 RSX_SLOG_CMD(state);
-                                bk->draw_arrays(bk->userdata, state->primitive_type, first, count_v);
+                                draw_arrays_fn(ud, state->primitive_type, first, count_v);
                             }
                         }
                         continue;
@@ -2596,8 +2604,10 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                         }
                         continue;
                     }
-                    if (rsx_state1_fast(state, method, d))
-                        continue;
+                    /* Transform-constant single-word uploads are the hottest
+                     * method class; check that window before the sparse state
+                     * switch. 0x1FC0 / 0x1FF4 are single-address state methods
+                     * inside the window and stay with rsx_state1_fast. */
                     if (method >= NV4097_SET_TRANSFORM_CONSTANT &&
                         method < NV4097_SET_TRANSFORM_CONSTANT + 64u * 4u &&
                         method != 0x1FC0u && method != NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK) {
@@ -2614,26 +2624,52 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                             rsx_tconst_store_word(state, slot, lane, d);
                         continue;
                     }
-                    if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
-                        method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4u) {
-                        process_texture_control3(state, method, d);
+                    if (rsx_state1_fast(state, method, d))
                         continue;
-                    }
-                    if ((method - NV4097_SET_VERTEX_TEXTURE_OFFSET) < RSX_MAX_VERTEX_TEXTURES * 0x20u) {
+
+                    /* Every remaining structured window is a whole 64-byte
+                     * method block, so one bucket switch dispatches them all
+                     * without a chain of range checks. */
+                    switch (method >> 6) {
+                    case 0x24u: /* 0x0900..0x093C: vertex texture 0/1 */
+                    case 0x25u: /* 0x0940..0x097C: vertex texture 2/3 */
                         process_vertex_texture_method(state, method, d);
                         continue;
+
+                    case 0x2Eu: /* 0x0B80..0x0BBC */
+                    case 0x2Fu: /* 0x0BC0..0x0BFC: transform program upload */
+                    {
+                        const u32 w = state->vp_ucode_write;
+                        if (RSX_LIKELY(w <= sizeof(state->vp_ucode) - 4u)) {
+                            u32 old;
+                            RSX_CMD_MEMCPY(&old, &state->vp_ucode[w], 4u);
+                            const int grew = (w + 4u > state->vp_ucode_bytes);
+                            if (old != d || grew) {
+                                RSX_CMD_MEMCPY(&state->vp_ucode[w], &d, 4u);
+                                if (grew) state->vp_ucode_bytes = w + 4u;
+                                g_rsx_vp_gen++;
+                                state->vp_dirty = 1;
+                            }
+                            state->vp_ucode_write = w + 4u;
+                        }
+                        continue;
                     }
-                    if (method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
-                        method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+
+                    case 0x5Au: /* 0x1680..0x16BC: vertex attribute offsets */
                         process_vertex_attrib_offset(state, (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2, d);
                         continue;
-                    }
-                    if (method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT &&
-                        method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+
+                    case 0x5Du: /* 0x1740..0x177C: vertex attribute formats */
                         process_vertex_attrib_format(state, (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2, d);
                         continue;
-                    }
-                    if (method >= 0x1880u && method < 0x1880u + RSX_MAX_VERTEX_ATTRIBS * 8u) {
+
+                    case 0x61u: /* 0x1840..0x187C: texture CONTROL3 */
+                        process_texture_control3(state, method, d);
+                        continue;
+
+                    case 0x62u: /* 0x1880..0x18BC */
+                    case 0x63u: /* 0x18C0..0x18FC: constant vertex attributes 2f/2s */
+                    {
                         const u32 idx  = (method - 0x1880u) >> 3;
                         const u32 lane = ((method - 0x1880u) >> 2) & 1u;
                         u32 old_bits;
@@ -2658,36 +2694,27 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                                            sizeof(state->vertex_data4f));
                         continue;
                     }
-                    if (method >= 0x1C00u && method < 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u &&
-                        !state->in_begin_end) {
-                        if (RSX_UNLIKELY(s_vdata_dbg_on != 0)) {
-                            if (s_vdata_dbg_on < 0) rsx_init_vdata_dbg();
-                            if (s_vdata_dbg_on != 0) goto slow_increasing;
-                        }
-                        const u32 idx  = (method - 0x1C00u) >> 4;
-                        const u32 lane = ((method - 0x1C00u) >> 2) & 3u;
-                        if (rsx_store_f32_bits_if_changed(&state->vertex_data4f[idx][lane], d))
-                            g_rsx_vattr_gen++;
-                        continue;
-                    }
-                    if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
-                        method < NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u) {
-                        const u32 w = state->vp_ucode_write;
-                        if (RSX_LIKELY(w <= sizeof(state->vp_ucode) - 4u)) {
-                            u32 old;
-                            RSX_CMD_MEMCPY(&old, &state->vp_ucode[w], 4u);
-                            const int grew = (w + 4u > state->vp_ucode_bytes);
-                            if (old != d || grew) {
-                                RSX_CMD_MEMCPY(&state->vp_ucode[w], &d, 4u);
-                                if (grew) state->vp_ucode_bytes = w + 4u;
-                                g_rsx_vp_gen++;
-                                state->vp_dirty = 1;
+
+                    case 0x70u: /* 0x1C00..0x1C3C */
+                    case 0x71u: /* 0x1C40..0x1C7C */
+                    case 0x72u: /* 0x1C80..0x1CBC */
+                    case 0x73u: /* 0x1CC0..0x1CFC: constant vertex attributes 4f */
+                        if (RSX_LIKELY(!state->in_begin_end)) {
+                            if (RSX_UNLIKELY(s_vdata_dbg_on != 0)) {
+                                if (s_vdata_dbg_on < 0) rsx_init_vdata_dbg();
+                                if (s_vdata_dbg_on != 0) goto slow_increasing;
                             }
-                            state->vp_ucode_write = w + 4u;
+                            const u32 idx  = (method - 0x1C00u) >> 4;
+                            const u32 lane = ((method - 0x1C00u) >> 2) & 3u;
+                            if (rsx_store_f32_bits_if_changed(&state->vertex_data4f[idx][lane], d))
+                                g_rsx_vattr_gen++;
+                            continue;
                         }
-                        continue;
+                        goto slow_increasing;
+
+                    default:
+                        goto slow_increasing;
                     }
-                    goto slow_increasing;
                 }
 
                 if (n == 2u && method == NV4097_SET_INDEX_ARRAY_ADDRESS) {
@@ -2992,6 +3019,10 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                 case 0x6Fu: /* 0x1A00..0x1BFC: fragment texture blocks */
                     if (method >= NV4097_SET_TEXTURE_OFFSET &&
                         last_method < NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u) {
+                        /* Neither the dirty mask nor the B8 probe flag can change
+                         * inside this packet; snapshot them once. */
+                        const u32 dirty_mask0 = state->texture_dirty_mask;
+                        const int b8_maybe = g_rsx_tex_b8_maybe;
                         if (((method - NV4097_SET_TEXTURE_OFFSET) & 0x1Fu) == 0u && (n & 7u) == 0u) {
                             const u32 unit0 = (method - NV4097_SET_TEXTURE_OFFSET) >> 5;
                             const u32 units = n >> 3;
@@ -3000,10 +3031,10 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                                 const u32 unit = unit0 + u;
                                 const u32 umask = 1u << unit;
                                 rsx_texture_state* const tex = &state->textures[unit];
-                                if (state->texture_dirty_mask & umask) {
+                                if (dirty_mask0 & umask) {
                                     RSX_ST_TEX8(tex, args + u * 8u);
                                 } else if (RSX_DC_TEX8(tex, args + u * 8u) ||
-                                           RSX_UNLIKELY(g_rsx_tex_b8_maybe || ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
+                                           RSX_UNLIKELY(b8_maybe || ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
                                     tex->dirty = 1;
                                     dmask |= umask;
                                 }
@@ -3025,7 +3056,7 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                             const u32 take = (rem < space) ? rem : space;
                             rsx_texture_state* const tex = &state->textures[unit];
                             const u32 umask = 1u << unit;
-                            if (state->texture_dirty_mask & umask) {
+                            if (dirty_mask0 & umask) {
                                 /* Unit already queued for bind: overwrite without
                                  * change detection; dirty flags are already set. */
                                 if (take == 8u && reg == 0u) {
@@ -3042,7 +3073,7 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                             } else {
                                 uchg = RSX_DCB_U32((u8*)(&tex->offset + (reg >> 2)), args + i, take);
                             }
-                            if (uchg || RSX_UNLIKELY(g_rsx_tex_b8_maybe || ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
+                            if (uchg || RSX_UNLIKELY(b8_maybe || ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
                                 tex->dirty = 1;
                                 dmask |= umask;
                             }

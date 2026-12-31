@@ -43,28 +43,28 @@ priv struct EmitCtx {
     pub is_multiblock: bool
 }
 
-@inline
+@inline(always)
 priv fn push_indent(mut b: std.bytes.Bytes, depth: u64) {
     for _i in 0u64..depth {
         b.push_str("    ")
     }
 }
 
-@inline
+@inline(always)
 priv fn push_u32_hex(mut b: std.bytes.Bytes, v: u32) {
     b.push_str("0x")
     b.push_hex(v.to_u64(), 8u64, .Upper)
     b.push_str("u32")
 }
 
-@inline
+@inline(always)
 priv fn push_u64_hex(mut b: std.bytes.Bytes, v: u64) {
     b.push_str("0x")
     b.push_hex(v, 16u64, .Upper)
     b.push_str("u64")
 }
 
-@inline
+@inline(always)
 priv fn push_i64_lit(mut b: std.bytes.Bytes, v: i64) {
     if v < 0i64 {
         b.push_str("(")
@@ -76,7 +76,7 @@ priv fn push_i64_lit(mut b: std.bytes.Bytes, v: i64) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn push_gpr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     let idx = r & 31u8
@@ -91,7 +91,7 @@ priv fn push_gpr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn push_fpr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     let idx = r & 31u8
@@ -106,7 +106,7 @@ priv fn push_fpr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn push_vr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     let idx = r & 31u8
@@ -121,7 +121,7 @@ priv fn push_vr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     }
 }
 
-@inline
+@inline(always)
 priv fn push_ea_disp(mut b: std.bytes.Bytes, ec: EmitCtx, ra: u8, disp: i32) {
     if ra == 0u8 {
         push_u32_hex(mut b, disp.to_u32())
@@ -1643,9 +1643,10 @@ pub fn lift_function_with_known(
 
     if !ec.is_multiblock {
         let terminated = false
-        for i in 0u64..insns.len() {
-            if terminated { break }
+        let i: u64 = 0u64
+        while i < insns.len() && !terminated {
             terminated = emit_insn_blood(mut b, insns[i], ec, jump_tables, known_funcs, 1u64)
+            i = i + 1u64
         }
         if !terminated {
             emit_spill_cached(mut b, ec, 1u64)
@@ -1662,9 +1663,10 @@ pub fn lift_function_with_known(
             push_u32_hex(mut b, blk.start)
             b.push_str(" => {\n")
             let terminated = false
-            for k in blk.insn_start..blk.insn_end {
-                if terminated { break }
+            let k = blk.insn_start
+            while k < blk.insn_end && !terminated {
                 terminated = emit_insn_blood(mut b, insns[k], ec, jump_tables, known_funcs, 4u64)
+                k = k + 1u64
             }
             if !terminated {
                 if bi + 1u64 < nb {

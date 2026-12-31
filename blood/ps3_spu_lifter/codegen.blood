@@ -108,7 +108,7 @@ priv fn push_disp_u32_expr(mut out: std.bytes.Bytes, disp: i32) {
     }
 }
 
-@inline
+@inline(always)
 priv fn push_reg_expr(mut out: std.bytes.Bytes, reg: u8, cached: bool) {
     if cached {
         out.push_byte(114u8) // 'r'
@@ -121,6 +121,7 @@ priv fn push_reg_expr(mut out: std.bytes.Bytes, reg: u8, cached: bool) {
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn spu_codegen_lower_bound_insn(insns: [SpuInsn], addr: u32) -> u64 {
     let lo: u64 = 0u64
@@ -146,7 +147,7 @@ priv fn contains_sorted_u32(xs: [u32], v: u32) -> bool {
     false
 }
 
-@inline
+@inline(always)
 priv fn push_func_name(mut out: std.bytes.Bytes, pfx: str, addr: u32) {
     out.push_str(pfx)
     out.push_str("spu_func_")
@@ -406,11 +407,9 @@ priv fn lift_spu_function_internal(
     let start_i = spu_codegen_lower_bound_insn(insns, start)
     let i = start_i
     while i < insns.len() {
-        let a = insns[i].addr
-        if a >= end { break }
-        if a >= start {
-            fin.push(clone_spu_insn(insns[i]))
-        }
+        let ins = insns[i]
+        if ins.addr >= end { break }
+        fin.push(clone_spu_insn(ins))
         i += 1u64
     }
 

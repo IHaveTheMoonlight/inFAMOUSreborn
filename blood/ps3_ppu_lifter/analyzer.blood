@@ -109,6 +109,7 @@ priv fn fast_is_uncond_end(f: PpuInsnFast) -> bool {
 }
 
 @inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn abs_simm(s: i32) -> u32 {
     if s < 0i32 { (0i64 - s.to_i64()).to_u32() } else { s.to_u32() }
@@ -260,8 +261,8 @@ priv fn read_jump_table_from_base(
     flat_base: u32,
     use_flat: bool,
 ) -> Vec<u32> {
-    let targets: Vec<u32> = []
     let limit = if has_bound && bound + 1u32 < max_entries { bound + 1u32 } else { max_entries }
+    let targets: Vec<u32> = Vec.with_capacity<u32>(limit.to_u64())
     for k in 0u32..limit {
         let ea = base_addr + k * 4u32
         let word_opt: Option<u32> = if use_flat {
@@ -700,14 +701,12 @@ priv fn is_covered_by(starts: [u32], ends: [u32], addr: u32) -> bool {
 }
 
 priv fn sorted_starts_and_ends(fmap: Map<u32, FuncRec>) -> (Vec<u32>, Vec<u32>) {
-    let keys_u64: Vec<u64> = Vec.with_capacity<u64>(fmap.len())
-    fmap.for_each({ k, _v => keys_u64.push(k.to_u64()) })
-    keys_u64.sort_u64()
-    let starts: Vec<u32> = Vec.with_capacity<u32>(keys_u64.len())
-    let ends: Vec<u32> = Vec.with_capacity<u32>(keys_u64.len())
-    for i in 0u64..keys_u64.len() {
-        let s = keys_u64[i].to_u32()
-        starts.push(s)
+    let starts: Vec<u32> = Vec.with_capacity<u32>(fmap.len())
+    fmap.for_each({ k, _v => starts.push(k) })
+    std.slice.sort_u32(mut starts.slice_mut(0u64, starts.len()))
+    let ends: Vec<u32> = Vec.with_capacity<u32>(starts.len())
+    for i in 0u64..starts.len() {
+        let s = starts[i]
         let end_v = match fmap.get_view(s) {
             .Some(r) => r.end,
             .None => s + 4u32,
@@ -763,15 +762,20 @@ pub fn analyze_elf_functions(elf_bytes: [u8]) -> Result<ElfAnalysis, str> {
             let safe_words = if words < avail_words { words } else { avail_words }
             let fo = off_start
             let addr = base
-            for _wi in 0u64..safe_words {
-                let raw = if be {
-                    ps3_core.read_be_u32(elf_bytes, fo)
-                } else {
-                    ps3_core.read_le_u32(elf_bytes, fo)
+            if be {
+                for _wi in 0u64..safe_words {
+                    let raw = std.bytes.load_u32_be(elf_bytes, fo)
+                    all_insns.push(decode_ppu_fast(raw, addr))
+                    fo = fo + 4u64
+                    addr = addr + 4u32
                 }
-                all_insns.push(decode_ppu_fast(raw, addr))
-                fo = fo + 4u64
-                addr = addr + 4u32
+            } else {
+                for _wi in 0u64..safe_words {
+                    let raw = std.bytes.load_u32_le(elf_bytes, fo)
+                    all_insns.push(decode_ppu_fast(raw, addr))
+                    fo = fo + 4u64
+                    addr = addr + 4u32
+                }
             }
         }
     }
@@ -920,14 +924,12 @@ pub fn analyze_elf_functions(elf_bytes: [u8]) -> Result<ElfAnalysis, str> {
 
     // Pass 3: OPD & entry seeds + drop prologue slivers
     if !seeds.is_empty() {
-        let all_s_u64: Vec<u64> = []
-        fmap.for_each({ k, _v => all_s_u64.push(k.to_u64()) })
+        let all_s: Vec<u32> = Vec.with_capacity<u32>(fmap.len() + seeds.len())
+        fmap.for_each({ k, _v => all_s.push(k) })
         seeds.for_each({ k =>
-            if !fmap.contains(k) { all_s_u64.push(k.to_u64()) }
+            if !fmap.contains(k) { all_s.push(k) }
         })
-        all_s_u64.sort_u64()
-        let all_s: Vec<u32> = Vec.with_capacity<u32>(all_s_u64.len())
-        for k in 0u64..all_s_u64.len() { all_s.push(all_s_u64[k].to_u32()) }
+        std.slice.sort_u32(mut all_s.slice_mut(0u64, all_s.len()))
         let all_s_view = all_s.view_of()
 
         seeds.for_each({ s =>
@@ -954,11 +956,9 @@ pub fn analyze_elf_functions(elf_bytes: [u8]) -> Result<ElfAnalysis, str> {
         })
 
         // Drop heuristic-only prologue slivers sitting <= 32 bytes after a seed
-        let seed_u64: Vec<u64> = []
-        seeds.for_each({ s => seed_u64.push(s.to_u64()) })
-        seed_u64.sort_u64()
-        let seed_sorted: Vec<u32> = Vec.with_capacity<u32>(seed_u64.len())
-        for k in 0u64..seed_u64.len() { seed_sorted.push(seed_u64[k].to_u32()) }
+        let seed_sorted: Vec<u32> = Vec.with_capacity<u32>(seeds.len())
+        seeds.for_each({ s => seed_sorted.push(s) })
+        std.slice.sort_u32(mut seed_sorted.slice_mut(0u64, seed_sorted.len()))
         let seed_view = seed_sorted.view_of()
 
         let drop_list: Vec<u32> = []
@@ -1114,9 +1114,9 @@ pub fn analyze_elf_functions(elf_bytes: [u8]) -> Result<ElfAnalysis, str> {
 
 @overflow(wrap)
 pub fn extract_func_insns(elf_bytes: [u8], analysis: ElfAnalysis, func_idx: u64) -> Vec<PpuInsn> {
-    let out: Vec<PpuInsn> = []
-    if func_idx >= analysis.functions.len() { return out }
+    if func_idx >= analysis.functions.len() { return [] }
     let f = analysis.functions[func_idx]
+    let out: Vec<PpuInsn> = Vec.with_capacity<PpuInsn>(((f.end - f.start) / 4u32).to_u64())
     let be = analysis.elf.header.big_endian
     let phs = analysis.elf.program_headers.view_of()
     let va = f.start

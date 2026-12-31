@@ -81,6 +81,7 @@ pub fn native_cpu_cr_set_field_u32(cr: u32, field: u32, a: u32, b: u32, so: u32)
 // FNV-1a-style per-word mix followed by a splitmix64 finalizer for full
 // avalanche across all 64 output bits. Zero heap allocation.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_cpu_gpr32_hash64(gprs: [u64], count: u32) -> u64 {
@@ -89,6 +90,17 @@ pub fn native_cpu_gpr32_hash64(gprs: [u64], count: u32) -> u64 {
     let n = if requested < avail { requested } else { avail }
     let h: u64 = CTX_SNAP_HASH_OFFSET_BASIS
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        h = (h ^ gprs[i]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 1u64]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 2u64]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 3u64]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 4u64]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 5u64]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 6u64]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 7u64]) * CTX_SNAP_HASH_PRIME
+        i += 8u64
+    }
     while i + 4u64 <= n {
         h = (h ^ gprs[i]) * CTX_SNAP_HASH_PRIME
         h = (h ^ gprs[i + 1u64]) * CTX_SNAP_HASH_PRIME
@@ -120,17 +132,13 @@ priv fn ctx_snap_bswap_u32x4(v: simd<u32, 4>) -> simd<u32, 4> {
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
 }
 
-// Store 4 words as 16 big-endian bytes. Lanes are byte-swapped in the u32x4
-// register, then written with explicit little-endian stores, so the emitted
-// byte order is big-endian on every host architecture.
+// Store 4 words as 16 big-endian bytes in one 128-bit lane store. Lanes are
+// byte-swapped in the u32x4 register first, matching the native lane store
+// convention used by ps3_core.
 @inline(always)
 @overflow(wrap)
 priv fn ctx_snap_store_u32x4_be(v: simd<u32, 4>, mut out_be: [u8], at: u64) {
-    let lanes = std.simd.u32x4.to_array(ctx_snap_bswap_u32x4(v))
-    std.bytes.store_u32_le_slice(mut out_be, at, lanes[0])
-    std.bytes.store_u32_le_slice(mut out_be, at + 4u64, lanes[1])
-    std.bytes.store_u32_le_slice(mut out_be, at + 8u64, lanes[2])
-    std.bytes.store_u32_le_slice(mut out_be, at + 12u64, lanes[3])
+    std.simd.u32x4.store(ctx_snap_bswap_u32x4(v), mut out_be, at)
 }
 
 // Portable 256-bit byte swap for eight u32 lanes (two rotate/mask steps).
@@ -144,8 +152,7 @@ priv fn ctx_snap_bswap_u32x8(
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
 }
 
-// Store eight words as 32 big-endian bytes using explicit little-endian
-// stores so the byte order is identical on every host architecture.
+// Store eight words as 32 big-endian bytes in one 256-bit lane store.
 @inline(always)
 @overflow(wrap)
 priv fn ctx_snap_store_u32x8_be(
@@ -154,15 +161,7 @@ priv fn ctx_snap_store_u32x8_be(
     mut out_be: [u8],
     at: u64,
 ) {
-    let lanes = std.simd.u32x8.to_array(ctx_snap_bswap_u32x8(v, mask))
-    std.bytes.store_u32_le_slice(mut out_be, at, lanes[0])
-    std.bytes.store_u32_le_slice(mut out_be, at + 4u64, lanes[1])
-    std.bytes.store_u32_le_slice(mut out_be, at + 8u64, lanes[2])
-    std.bytes.store_u32_le_slice(mut out_be, at + 12u64, lanes[3])
-    std.bytes.store_u32_le_slice(mut out_be, at + 16u64, lanes[4])
-    std.bytes.store_u32_le_slice(mut out_be, at + 20u64, lanes[5])
-    std.bytes.store_u32_le_slice(mut out_be, at + 24u64, lanes[6])
-    std.bytes.store_u32_le_slice(mut out_be, at + 28u64, lanes[7])
+    std.simd.u32x8.store(ctx_snap_bswap_u32x8(v, mask), mut out_be, at)
 }
 
 // ----------------------------------------------------------------------------

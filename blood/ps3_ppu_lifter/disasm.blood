@@ -260,6 +260,8 @@ pub fn cr_bit_name(bi: u32) -> str {
 }
 
 // Returns (cond_suffix, has_cond, uses_cr_prefix, cr_field)
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn branch_cond_parts(bo: u8, bi: u8) -> (str, bool, bool, u8) {
     let cr = bi >> 2u8
     let cond = bi & 3u8
@@ -349,6 +351,8 @@ priv fn bc_mnemonic_full(bo: u8, bi: u8, aa: bool, lk: bool, suffix_kind: u8) ->
     bytes_to_str(move b)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn xo_arith_2op_mne(xo9: u32, oe: bool, rc: bool) -> str {
     match xo9 {
         202u32 => if oe { if rc { "addzeo." } else { "addzeo" } } else { if rc { "addze." } else { "addze" } },
@@ -360,6 +364,8 @@ priv fn xo_arith_2op_mne(xo9: u32, oe: bool, rc: bool) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn xo_arith_3op_mne(xo9: u32, oe: bool, rc: bool) -> str {
     match xo9 {
         266u32 => if oe { if rc { "addo." } else { "addo" } } else { if rc { "add." } else { "add" } },
@@ -382,6 +388,8 @@ priv fn xo_arith_3op_mne(xo9: u32, oe: bool, rc: bool) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn x_logical_mne(xo: u32, rc: bool) -> str {
     match xo {
         28u32  => if rc { "and." } else { "and" },
@@ -401,6 +409,8 @@ priv fn x_logical_mne(xo: u32, rc: bool) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn x_shift_mne(xo: u32, rc: bool) -> str {
     match xo {
         24u32  => if rc { "slw." } else { "slw" },
@@ -416,6 +426,8 @@ priv fn x_shift_mne(xo: u32, rc: bool) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vmx_va_mne(xo6: u32) -> str {
     match xo6 {
         32u32 => "vmhaddshs",
@@ -436,6 +448,8 @@ priv fn vmx_va_mne(xo6: u32) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vmx_cmp_mne(base_xo: u32, rc: bool) -> str {
     match base_xo {
         6u32   => if rc { "vcmpequb." } else { "vcmpequb" },
@@ -455,6 +469,8 @@ priv fn vmx_cmp_mne(base_xo: u32, rc: bool) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vmx_vx_mne(xo: u32) -> str {
     match xo {
         10u32   => "vaddfp",
@@ -1635,10 +1651,22 @@ pub fn format_ppu_insn(insn: PpuInsn) -> str {
 pub fn disassemble_bytes(data: [u8], base_addr: u32, big_endian: bool) -> Vec<PpuInsn> {
     let count = data.len() / 4u64
     let out = Vec.with_capacity<PpuInsn>(count)
-    for i in 0u64..count {
-        let off = i * 4u64
-        let raw = if big_endian { ps3_core.read_be_u32(data, off) } else { ps3_core.read_le_u32(data, off) }
-        out.push(decode_ppu_insn(raw, base_addr + off.to_u32()))
+    let off: u64 = 0u64
+    let addr = base_addr
+    if big_endian {
+        while off + 4u64 <= count * 4u64 {
+            let raw = std.bytes.load_u32_be(data, off)
+            out.push(decode_ppu_insn(raw, addr))
+            off = off + 4u64
+            addr = addr + 4u32
+        }
+    } else {
+        while off + 4u64 <= count * 4u64 {
+            let raw = std.bytes.load_u32_le(data, off)
+            out.push(decode_ppu_insn(raw, addr))
+            off = off + 4u64
+            addr = addr + 4u32
+        }
     }
     out
 }

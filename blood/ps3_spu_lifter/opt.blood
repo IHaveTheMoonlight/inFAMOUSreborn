@@ -32,6 +32,7 @@ pub fn spu_is_pure_insn(ins: SpuInsn) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn reg_mask_set(mut m: [u64; 2], r: u8) {
     let idx = (r & 127u8).to_u64()
     m[idx >> 6u64] = m[idx >> 6u64] | (1u64 << (idx & 63u64))
@@ -39,6 +40,7 @@ priv fn reg_mask_set(mut m: [u64; 2], r: u8) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn reg_mask_clear(mut m: [u64; 2], r: u8) {
     let idx = (r & 127u8).to_u64()
     m[idx >> 6u64] = m[idx >> 6u64] & ((1u64 << (idx & 63u64)) ^ 0xFFFFFFFFFFFFFFFFu64)
@@ -46,6 +48,7 @@ priv fn reg_mask_clear(mut m: [u64; 2], r: u8) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn reg_mask_test_raw(m: [u64; 2], r: u8) -> bool {
     let idx = r.to_u64()
     ((m[idx >> 6u64] >> (idx & 63u64)) & 1u64) != 0u64
@@ -53,6 +56,7 @@ priv fn reg_mask_test_raw(m: [u64; 2], r: u8) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn reg_mask_set_raw(mut m: [u64; 2], r: u8) {
     let idx = r.to_u64()
     let w = idx >> 6u64
@@ -61,6 +65,7 @@ priv fn reg_mask_set_raw(mut m: [u64; 2], r: u8) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn reg_mask_clear_raw(mut m: [u64; 2], r: u8) {
     let idx = r.to_u64()
     let w = idx >> 6u64
@@ -157,7 +162,8 @@ priv fn mask_to_sorted_vec(m: [u64; 2]) -> Vec<u8> {
     if (w0 | w1) == 0u64 {
         return []
     }
-    let v = Vec.with_capacity<u8>(8u64)
+    let cap = std.u64.popcount(w0) + std.u64.popcount(w1)
+    let v = Vec.with_capacity<u8>(cap)
     let b0 = w0
     let base: u8 = 0u8
     while b0 != 0u64 {
@@ -395,12 +401,8 @@ pub fn build_ibfast_table(entries: [u32]) -> SpuIbFastTable {
         cap = cap << 1u32
         bits = bits + 1u32
     }
-    let keys = Vec.with_capacity<u32>(cap.to_u64())
-    let vals = Vec.with_capacity<u16>(cap.to_u64())
-    for _i in 0u64..cap.to_u64() {
-        keys.push(0xFFFFFFFFu32)
-        vals.push(0u16)
-    }
+    let keys = Vec.filled<u32>(cap.to_u64(), 0xFFFFFFFFu32)
+    let vals = Vec.filled<u16>(cap.to_u64(), 0u16)
     let mask = cap - 1u32
     let shift = 32u32 - bits
     for i in 0u64..count {
@@ -428,10 +430,11 @@ pub fn ibfast_lookup(table: SpuIbFastTable, pc: u32) -> Option<u32> {
     if table.slot_count == 0u32 || (pc & 3u32) != 0u32 || pc > SPU_LS_MASK {
         return .None
     }
-    let mask = table.slot_count - 1u32
+    let slot_count = table.slot_count
+    let mask = slot_count - 1u32
     let shift = 32u32 - table.hash_bits
     let h = (((pc >> 2u32) * 0x9E3779B1u32) >> shift).to_u64()
-    for _step in 0u64..table.slot_count.to_u64() {
+    for _step in 0u64..slot_count.to_u64() {
         let v = table.vals[h]
         if v == 0u16 {
             return .None

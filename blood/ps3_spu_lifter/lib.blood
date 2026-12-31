@@ -28,6 +28,8 @@ pub const SPU_LS_SIZE: u32 = 262144u32
 pub const SPU_LS_MASK: u32 = 0x3FFFFu32
 pub const SPU_LS_ALIGN16_MASK: u32 = 0x3FFF0u32
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn package_ready() -> bool {
     true
 }
@@ -118,6 +120,13 @@ pub fn ascii_to_lower(s: str) -> str {
     let n = s.len()
     let b = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x32.load(s, i)
+        let v1 = std.simd.u8x32.load(s, i + 32u64)
+        b.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.to_ascii_lower(v0)))
+        b.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.to_ascii_lower(v1)))
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load(s, i)
         let lower = std.simd.u8x32.to_array(std.simd.u8x32.to_ascii_lower(v))
@@ -166,10 +175,21 @@ pub fn push_unique_u8(mut xs: Vec<u8>, v: u8) {
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn contains_u8(xs: [u8], v: u8) -> bool {
-    for i in 0u64..xs.len() {
+    let n = xs.len()
+    let target = std.simd.u8x32.splat(v)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let chunk = std.simd.u8x32.load(xs, i)
+        if std.simd.boolx32.bitmask(chunk == target) != 0u32 {
+            return true
+        }
+        i += 32u64
+    }
+    while i < n {
         if xs[i] == v {
             return true
         }
+        i += 1u64
     }
     false
 }
@@ -177,10 +197,21 @@ pub fn contains_u8(xs: [u8], v: u8) -> bool {
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn contains_u32(xs: [u32], v: u32) -> bool {
-    for i in 0u64..xs.len() {
+    let n = xs.len()
+    let target = std.simd.u32x8.splat(v)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let chunk = std.simd.u32x8.load_slice(xs, i)
+        if std.simd.boolx8.bitmask(chunk == target) != 0u32 {
+            return true
+        }
+        i += 8u64
+    }
+    while i < n {
         if xs[i] == v {
             return true
         }
+        i += 1u64
     }
     false
 }

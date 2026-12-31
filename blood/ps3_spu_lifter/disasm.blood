@@ -188,6 +188,8 @@ priv fn fmt_hex_reg(a: u32, r: u8) -> str {
     b.into_str_lossy()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn decode_rrr_mnemonic(op4: u32) -> Option<str> {
     match op4 {
         0x8u32 => .Some("selb"),
@@ -200,6 +202,8 @@ priv fn decode_rrr_mnemonic(op4: u32) -> Option<str> {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn decode_ri18_mnemonic(op7: u32) -> Option<str> {
     match op7 {
         0x21u32 => .Some("ila"),
@@ -209,6 +213,8 @@ priv fn decode_ri18_mnemonic(op7: u32) -> Option<str> {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn decode_ri16_mnemonic(op9: u32) -> Option<str> {
     match op9 {
         0x081u32 => .Some("il"),
@@ -232,6 +238,8 @@ priv fn decode_ri16_mnemonic(op9: u32) -> Option<str> {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn decode_ri10_mnemonic(op8: u32) -> Option<str> {
     match op8 {
         0x34u32 => .Some("lqd"),
@@ -267,6 +275,8 @@ priv fn decode_ri10_mnemonic(op8: u32) -> Option<str> {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn decode_ri8_mnemonic(op10: u32) -> Option<str> {
     match op10 {
         0x1D8u32 => .Some("cflts"),
@@ -277,6 +287,8 @@ priv fn decode_ri8_mnemonic(op10: u32) -> Option<str> {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn decode_rr_mnemonic(op11: u32) -> Option<str> {
     match op11 {
         // control
@@ -413,6 +425,8 @@ priv fn decode_rr_mnemonic(op11: u32) -> Option<str> {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn decode_ri7_mnemonic(op11: u32) -> Option<str> {
     match op11 {
         0x078u32 => .Some("roti"),
@@ -828,11 +842,13 @@ pub fn decode_spu_insn(word: u32, addr: u32) -> SpuInsn {
 pub fn disassemble_spu(data: [u8], base_addr: u32) -> Vec<SpuInsn> {
     let n = data.len() / 4u64
     let out = Vec.with_capacity<SpuInsn>(n)
-    for i in 0u64..n {
-        let off = i * 4u64
-        let raw = ps3_core.read_be_u32(data, off)
-        let addr = base_addr + off.to_u32()
+    let off: u64 = 0u64
+    let addr = base_addr
+    while off + 4u64 <= n * 4u64 {
+        let raw = std.bytes.load_u32_be(data, off)
         out.push(decode_spu_insn(raw, addr))
+        off = off + 4u64
+        addr = addr + 4u32
     }
     out
 }

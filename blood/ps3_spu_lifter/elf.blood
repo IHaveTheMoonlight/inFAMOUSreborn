@@ -615,16 +615,16 @@ priv fn collect_all_seeds(
     let n = insns.len()
 
     for i in 0u64..n {
-        let mn = insns[i].mnemonic
-        let addr = insns[i].addr
-        let rt = insns[i].rt
-        let ra = insns[i].ra
-        let imm = insns[i].imm
-        let uimm = insns[i].uimm
+        let ins = insns[i]
+        let mn = ins.mnemonic
+        let rt = ins.rt
+        let ra = ins.ra
+        let imm = ins.imm
+        let uimm = ins.uimm
 
         // Direct branches
-        if insns[i].has_target && spu_is_direct_branch(mn) {
-            let t = insns[i].target
+        if ins.has_target && spu_is_direct_branch(mn) {
+            let t = ins.target
             if is_valid_code_addr(t, code_start, code_end) {
                 seeds.push(t)
                 br_targets.push(t)
@@ -646,9 +646,10 @@ priv fn collect_all_seeds(
             let j = i
             while j > lo_j {
                 j = j - 1u64
-                let wmn = insns[j].mnemonic
-                if (wmn == "il" || wmn == "ila") && insns[j].rt == ra {
-                    let cand = if wmn == "ila" { insns[j].uimm } else { insns[j].imm.to_u32() }
+                let w = insns[j]
+                let wmn = w.mnemonic
+                if (wmn == "il" || wmn == "ila") && w.rt == ra {
+                    let cand = if wmn == "ila" { w.uimm } else { w.imm.to_u32() }
                     if is_valid_code_addr(cand, code_start, code_end) {
                         seeds.push(cand)
                         ind_targets.push(cand)
@@ -670,7 +671,7 @@ priv fn collect_all_seeds(
                     if o + 4u64 > code.len() {
                         break
                     }
-                    let wrd = ps3_core.read_be_u32(code, o)
+                    let wrd = std.bytes.load_u32_be(code, o)
                     if (wrd & 3u32) != 0u32 {
                         break
                     }
@@ -722,12 +723,13 @@ priv fn collect_all_seeds(
             let acc_imm: i32 = 0i32
             while j > lo_j {
                 j = j - 1u64
-                let wmn = insns[j].mnemonic
-                if wmn == "ai" && insns[j].rt == ra && insns[j].ra == ra {
-                    acc_imm = acc_imm + insns[j].imm
-                } else if (wmn == "brsl" || wmn == "brasl") && insns[j].rt == ra {
-                    if insns[j].has_target && insns[j].target == insns[j].addr + 4u32 {
-                        link_addr = insns[j].addr + 4u32
+                let w = insns[j]
+                let wmn = w.mnemonic
+                if wmn == "ai" && w.rt == ra && w.ra == ra {
+                    acc_imm = acc_imm + w.imm
+                } else if (wmn == "brsl" || wmn == "brasl") && w.rt == ra {
+                    if w.has_target && w.target == w.addr + 4u32 {
+                        link_addr = w.addr + 4u32
                         has_link = true
                     }
                     break
@@ -746,8 +748,6 @@ priv fn collect_all_seeds(
                 }
             }
         }
-        // Suppress unused-local lint on addr if not referenced below
-        let _ = addr
     }
 
     // 10. Data function-pointer tables across all PT_LOAD segments
@@ -821,17 +821,22 @@ priv fn find_func_end(start: u32, insns: [SpuInsn], base: u32, sorted_starts: [u
     }
     let next_start = if i < sorted_starts.len() { sorted_starts[i] } else { code_end }
 
-    let pc = start
-    while pc < next_start && pc < code_end {
-        let .Some(idx) = insn_index_by_addr(insns, base, pc) else { break }
-        let mn = insns[idx].mnemonic
-        if spu_is_return_r0(insns[idx]) {
-            return pc + 4u32
+    let idx_opt = insn_index_by_addr(insns, base, start)
+    if idx_opt is .Some(si) {
+        let idx = si
+        while idx < insns.len() {
+            let ins = insns[idx]
+            let pc = ins.addr
+            if pc >= next_start || pc >= code_end { break }
+            if spu_is_return_r0(ins) {
+                return pc + 4u32
+            }
+            let mn = ins.mnemonic
+            if mn == "stop" || mn == "stopd" || mn == "br" || mn == "bra" || mn == "iret" {
+                return pc + 4u32
+            }
+            idx = idx + 1u64
         }
-        if mn == "stop" || mn == "stopd" || mn == "br" || mn == "bra" || mn == "iret" {
-            return pc + 4u32
-        }
-        pc = pc + 4u32
     }
     if next_start < code_end { next_start } else { code_end }
 }
@@ -965,9 +970,10 @@ pub fn compute_bi_r0_jumps(insns: [SpuInsn], bounds: [SpuFuncRange]) -> Vec<u32>
         let s = bounds[bi].start
         let e = bounds[bi].end
         for idx in lower_bound_insn_addr(insns, s)..n {
-            let a = insns[idx].addr
+            let ins = insns[idx]
+            let a = ins.addr
             if a >= e { break }
-            let .Some(tr) = spu_bi_target_reg(insns[idx]) else { continue }
+            let .Some(tr) = spu_bi_target_reg(ins) else { continue }
             if tr != 0u8 { continue }
 
             let decided = false
@@ -975,11 +981,12 @@ pub fn compute_bi_r0_jumps(insns: [SpuInsn], bounds: [SpuFuncRange]) -> Vec<u32>
             let j = idx
             while j > 0u64 {
                 j = j - 1u64
-                if insns[j].addr < s { break }
-                let wmn = insns[j].mnemonic
+                let w = insns[j]
+                if w.addr < s { break }
+                let wmn = w.mnemonic
                 if spu_is_terminator(wmn) { break }
-                if spu_is_no_rt_write(wmn) || spu_dest_reg(insns[j]) != 0u8 { continue }
-                if spu_is_identity_move(insns[j]) {
+                if spu_is_no_rt_write(wmn) || spu_dest_reg(w) != 0u8 { continue }
+                if spu_is_identity_move(w) {
                     only_identity = true
                     continue
                 }
@@ -995,8 +1002,9 @@ pub fn compute_bi_r0_jumps(insns: [SpuInsn], bounds: [SpuFuncRange]) -> Vec<u32>
             let g = idx
             while g > lo {
                 g = g - 1u64
-                let wmn = insns[g].mnemonic
-                if spu_is_no_rt_write(wmn) || spu_dest_reg(insns[g]) != 0u8 || spu_is_identity_move(insns[g]) {
+                let w = insns[g]
+                let wmn = w.mnemonic
+                if spu_is_no_rt_write(wmn) || spu_dest_reg(w) != 0u8 || spu_is_identity_move(w) {
                     continue
                 }
                 if wmn == "il" || wmn == "ila" {
@@ -1038,9 +1046,10 @@ pub fn compute_link_returns(insns: [SpuInsn], bounds: [SpuFuncRange]) -> Vec<u32
         let s = bounds[bi].start
         let e = bounds[bi].end
         for idx in lower_bound_insn_addr(insns, s)..n {
-            let a = insns[idx].addr
+            let ins = insns[idx]
+            let a = ins.addr
             if a >= e { break }
-            let .Some(rn) = spu_bi_target_reg(insns[idx]) else { continue }
+            let .Some(rn) = spu_bi_target_reg(ins) else { continue }
             if rn == 0u8 || !link_regs.contains(rn) { continue }
 
             let written = false
@@ -1048,14 +1057,15 @@ pub fn compute_link_returns(insns: [SpuInsn], bounds: [SpuFuncRange]) -> Vec<u32
             let j = idx
             while j > 0u64 {
                 j = j - 1u64
-                let wmn = insns[j].mnemonic
+                let w = insns[j]
+                let wmn = w.mnemonic
                 if spu_is_terminator(wmn) {
                     if j + 1u64 < n {
                         block_start = insns[j + 1u64].addr
                     }
                     break
                 }
-                if !spu_is_no_rt_write(wmn) && spu_dest_reg(insns[j]) == rn && !spu_is_identity_move(insns[j]) {
+                if !spu_is_no_rt_write(wmn) && spu_dest_reg(w) == rn && !spu_is_identity_move(w) {
                     written = true
                     break
                 }
@@ -1073,9 +1083,10 @@ pub fn compute_link_returns(insns: [SpuInsn], bounds: [SpuFuncRange]) -> Vec<u32
                         let pj = k
                         while pj > lo {
                             pj = pj - 1u64
-                            let wmn = insns[pj].mnemonic
+                            let w = insns[pj]
+                            let wmn = w.mnemonic
                             if spu_is_terminator(wmn) { break }
-                            if !spu_is_no_rt_write(wmn) && spu_dest_reg(insns[pj]) == rn && !spu_is_identity_move(insns[pj]) {
+                            if !spu_is_no_rt_write(wmn) && spu_dest_reg(w) == rn && !spu_is_identity_move(w) {
                                 computed_in = true
                                 break
                             }

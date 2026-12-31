@@ -29,6 +29,7 @@ priv const PPU_REGALLOC_UNUSED: u32 = 0xFFFFFFFFu32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_regalloc_succ_valid(succ: i32, block_count_i32: i32) -> bool {
     succ >= -1i32 && succ < block_count_i32
 }
@@ -90,9 +91,8 @@ pub fn native_ppu_cfg_rpo_order(
     let sp: u32 = 1u32
     stack_node[0] = entry_block.to_u16()
     stack_state[0] = 0u8
-    visited[(entry_block >> 6u32).to_u64()] =
-        visited[(entry_block >> 6u32).to_u64()] |
-        (1u64 << (entry_block & 63u32).to_u64())
+    let entry_word = (entry_block >> 6u32).to_u64()
+    visited[entry_word] = visited[entry_word] | (1u64 << (entry_block & 63u32).to_u64())
     let post_count: u32 = 0u32
 
     while sp > 0u32 {
@@ -115,8 +115,9 @@ pub fn native_ppu_cfg_rpo_order(
                 let cu = child.to_u32()
                 let cw = (cu >> 6u32).to_u64()
                 let cb = 1u64 << (cu & 63u32).to_u64()
-                if (visited[cw] & cb) == 0u64 {
-                    visited[cw] = visited[cw] | cb
+                let vw = visited[cw]
+                if (vw & cb) == 0u64 {
+                    visited[cw] = vw | cb
                     stack_node[sp.to_u64()] = cu.to_u16()
                     stack_state[sp.to_u64()] = 0u8
                     sp += 1u32
@@ -223,7 +224,9 @@ pub fn native_ppu_liveness_dataflow_gpr32(
             let new_out = out0 | out1
             let keep = kill_mask[bu] ^ 0xFFFFFFFFu32
             let new_in = gen_mask[bu] | (new_out & keep)
-            if new_out != live_out[bu] || new_in != live_in[bu] {
+            let old_out = live_out[bu]
+            let old_in = live_in[bu]
+            if new_out != old_out || new_in != old_in {
                 live_out[bu] = new_out
                 live_in[bu] = new_in
                 changed = true

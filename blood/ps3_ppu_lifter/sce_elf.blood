@@ -64,6 +64,17 @@ priv fn elf_copy_forward(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 128u64 <= count {
+        let v0 = std.simd.u8x32.load(src, src_off + k)
+        let v1 = std.simd.u8x32.load(src, src_off + k + 32u64)
+        let v2 = std.simd.u8x32.load(src, src_off + k + 64u64)
+        let v3 = std.simd.u8x32.load(src, src_off + k + 96u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + k)
+        std.simd.u8x32.store(v1, mut dst, dst_off + k + 32u64)
+        std.simd.u8x32.store(v2, mut dst, dst_off + k + 64u64)
+        std.simd.u8x32.store(v3, mut dst, dst_off + k + 96u64)
+        k += 128u64
+    }
     while k + 64u64 <= count {
         let v0 = std.simd.u8x32.load(src, src_off + k)
         let v1 = std.simd.u8x32.load(src, src_off + k + 32u64)
@@ -154,7 +165,7 @@ pub fn is_sce_self(data: [u8]) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn is_elf_magic(data: [u8], off: u64) -> bool {
     if off + 4u64 > data.len() { return false }
-    data[off] == 0x7Fu8 && data[off + 1u64] == 0x45u8 && data[off + 2u64] == 0x4Cu8 && data[off + 3u64] == 0x46u8
+    std.bytes.load_u32_be(data, off) == 0x7F454C46u32
 }
 
 @overflow(wrap)
@@ -235,7 +246,7 @@ pub fn SceSelfHeader.tail_delta(h: SceSelfHeader) -> i64 {
 }
 
 pub fn parse_sce_segments(data: [u8], hdr: SceSelfHeader) -> Vec<SceSegmentInfo> {
-    let out: Vec<SceSegmentInfo> = []
+    let out: Vec<SceSegmentInfo> = Vec.with_capacity<SceSegmentInfo>(hdr.e_phnum.to_u64())
     for i in 0u64..hdr.e_phnum.to_u64() {
         let so = hdr.seginfo_off + i * 0x20u64
         let po = hdr.phdr_off + i * 0x38u64
@@ -264,9 +275,9 @@ pub fn parse_sce_segments(data: [u8], hdr: SceSelfHeader) -> Vec<SceSegmentInfo>
 }
 
 pub fn parse_sce_sections(data: [u8], hdr: SceSelfHeader) -> Vec<SceSectionInfo> {
-    let out: Vec<SceSectionInfo> = []
     let es = hdr.e_shentsize.to_u64()
-    if es < 0x28u64 { return out }
+    if es < 0x28u64 { return [] }
+    let out: Vec<SceSectionInfo> = Vec.with_capacity<SceSectionInfo>(hdr.e_shnum.to_u64())
     for i in 0u64..hdr.e_shnum.to_u64() {
         let o = hdr.shdr_off + i * es
         if o + 0x28u64 > data.len() { break }
@@ -614,22 +625,21 @@ priv fn find_opd_section(shdrs: [SectionHeader], entry: u64) -> Option<(u32, u32
 
 @overflow(wrap)
 pub fn parse_elf_imports(data: [u8], phdrs: [ProgramHeader], be: bool) -> Vec<ElfImportEntry> {
-    let out: Vec<ElfImportEntry> = []
     let pp_opt: Option<u32> = for i in 0u64..phdrs.len() {
         if phdrs[i].p_type == PT_PROC_PRX_PARAM {
             break .Some(phdrs[i].p_vaddr.to_u32())
         }
     } else { .None }
-    let .Some(pp) = pp_opt else { return out }
-    let .Some(magic) = elf_read_vaddr_u32(data, phdrs, pp + 4u32, be) else { return out }
-    if magic != PROC_PRX_PARAM_MAGIC { return out }
-    let .Some(libstub_start) = elf_read_vaddr_u32(data, phdrs, pp + 24u32, be) else { return out }
-    let .Some(libstub_end) = elf_read_vaddr_u32(data, phdrs, pp + 28u32, be) else { return out }
+    let .Some(pp) = pp_opt else { return [] }
+    let .Some(magic) = elf_read_vaddr_u32(data, phdrs, pp + 4u32, be) else { return [] }
+    if magic != PROC_PRX_PARAM_MAGIC { return [] }
+    let .Some(libstub_start) = elf_read_vaddr_u32(data, phdrs, pp + 24u32, be) else { return [] }
+    let .Some(libstub_end) = elf_read_vaddr_u32(data, phdrs, pp + 28u32, be) else { return [] }
 
-    let lib_names: Vec<str> = []
-    let lib_nfuncs: Vec<u32> = []
-    let lib_nids: Vec<u32> = []
-    let lib_stubs: Vec<u32> = []
+    let lib_names: Vec<str> = Vec.with_capacity<str>(16u64)
+    let lib_nfuncs: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    let lib_nids: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    let lib_stubs: Vec<u32> = Vec.with_capacity<u32>(16u64)
 
     let va = libstub_start
     let guard: u32 = 0u32
@@ -694,6 +704,11 @@ pub fn parse_elf_imports(data: [u8], phdrs: [ProgramHeader], be: bool) -> Vec<El
         }
     }
 
+    let total_imports: u64 = 0u64
+    for i in 0u64..lib_nfuncs.len() {
+        total_imports = total_imports + lib_nfuncs[i].to_u64()
+    }
+    let out: Vec<ElfImportEntry> = Vec.with_capacity<ElfImportEntry>(total_imports)
     for i in 0u64..lib_nfuncs.len() {
         let count = lib_nfuncs[i]
         let nt = lib_nids[i]
@@ -716,7 +731,7 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
     }
     let be = hdr.big_endian
 
-    let phdrs: Vec<ProgramHeader> = []
+    let phdrs: Vec<ProgramHeader> = Vec.with_capacity<ProgramHeader>(hdr.e_phnum.to_u64())
     if hdr.e_phentsize >= 56u16 {
         for i in 0u64..hdr.e_phnum.to_u64() {
             let off = hdr.e_phoff + i * hdr.e_phentsize.to_u64()
@@ -734,7 +749,7 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
         }
     }
 
-    let shdrs: Vec<SectionHeader> = []
+    let shdrs: Vec<SectionHeader> = Vec.with_capacity<SectionHeader>(hdr.e_shnum.to_u64())
     if hdr.e_shentsize >= 64u16 && hdr.e_shoff > 0u64 {
         for i in 0u64..hdr.e_shnum.to_u64() {
             let off = hdr.e_shoff + i * hdr.e_shentsize.to_u64()
@@ -777,7 +792,7 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
         }
     }
 
-    let cranges: Vec<AddrRange> = []
+    let cranges: Vec<AddrRange> = Vec.with_capacity<AddrRange>(phdrs.len())
     for i in 0u64..phdrs.len() {
         let ph = phdrs[i]
         if ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0u32 && ph.p_filesz > 0u64 {
@@ -805,7 +820,7 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
     }
 
     // Parse OPD descriptors from section if present, else heuristic TOC frequency scan
-    let opd_entries: Vec<OpdEntry> = []
+    let opd_entries: Vec<OpdEntry> = Vec.with_capacity<OpdEntry>(64u64)
     let module_toc: u32 = 0u32
     let opd_base: u32 = 0u32
     let opd_size: u32 = 0u32
@@ -997,24 +1012,19 @@ pub fn relocate_prx_image(data: [u8], base: u32) -> Result<PrxRelocResult, str> 
         let value = (base.to_i64() + loads[symbol_seg].p_vaddr.to_i64() + r.r_addend).to_u32()
         if r.r_type == R_PPC64_ADDR32 {
             if off + 4u64 <= img.len() {
-                img[off] = (value >> 24u32).to_u8()
-                img[off + 1u64] = (value >> 16u32).to_u8()
-                img[off + 2u64] = (value >> 8u32).to_u8()
-                img[off + 3u64] = value.to_u8()
+                std.bytes.store_u32_be_slice(mut img, off, value)
             }
             c32 = c32 + 1u32
         } else if r.r_type == R_PPC64_ADDR16_LO {
             let lo = (value & 0xFFFFu32).to_u16()
             if off + 2u64 <= img.len() {
-                img[off] = (lo >> 8u16).to_u8()
-                img[off + 1u64] = lo.to_u8()
+                std.bytes.store_u16_be_slice(mut img, off, lo)
             }
             clo = clo + 1u32
         } else if r.r_type == R_PPC64_ADDR16_HA {
             let ha = ppc_ha16(value)
             if off + 2u64 <= img.len() {
-                img[off] = (ha >> 8u16).to_u8()
-                img[off + 1u64] = ha.to_u8()
+                std.bytes.store_u16_be_slice(mut img, off, ha)
             }
             cha = cha + 1u32
         } else {

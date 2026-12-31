@@ -171,6 +171,7 @@ priv fn spu_dec_fast_branch_kind_target(insn: u32, pc: u32) -> (u32, u32) {
     (SPU_BRANCH_KIND_NONE, 0u32)
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_decode_branch_info(
@@ -246,22 +247,55 @@ pub fn native_spu_scan_superblock_ends(
     // Bit i is set iff instruction i is the last instruction of a block.
     let ends: [u64; 1024] = [0u64; 1024]
 
+    let zero_v = std.simd.u8x32.splat(0x00u8)
+    let v25 = std.simd.u8x32.splat(0x25u8)
+    let v28 = std.simd.u8x32.splat(0x28u8)
+    let v35 = std.simd.u8x32.splat(0x35u8)
     let i: u32 = 0u32
     let off: u64 = 0u64
     let pc: u32 = base_pc
     while i < insn_count {
-        // Skip eight consecutive non-branch instructions at once with a
-        // u8x32 leading-byte filter. Candidate branch/terminator leading
+        // Skip 32 consecutive non-branch instructions at once with four
+        // u8x32 leading-byte filters. Candidate branch/terminator leading
         // opcode bytes are 0x00, 0x20..0x23, 0x25, 0x28, 0x30..0x33, 0x35.
+        if i + 32u32 <= insn_count {
+            let c0 = std.simd.u8x32.load(ls_code_be, off)
+            let c1 = std.simd.u8x32.load(ls_code_be, off + 32u64)
+            let c2 = std.simd.u8x32.load(ls_code_be, off + 64u64)
+            let c3 = std.simd.u8x32.load(ls_code_be, off + 96u64)
+            let m0 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c0, 0x20u8, 0x23u8)
+                    | std.simd.u8x32.in_range(c0, 0x30u8, 0x33u8)
+                    | (c0 == zero_v) | (c0 == v25) | (c0 == v28) | (c0 == v35)
+            )
+            let m1 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c1, 0x20u8, 0x23u8)
+                    | std.simd.u8x32.in_range(c1, 0x30u8, 0x33u8)
+                    | (c1 == zero_v) | (c1 == v25) | (c1 == v28) | (c1 == v35)
+            )
+            let m2 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c2, 0x20u8, 0x23u8)
+                    | std.simd.u8x32.in_range(c2, 0x30u8, 0x33u8)
+                    | (c2 == zero_v) | (c2 == v25) | (c2 == v28) | (c2 == v35)
+            )
+            let m3 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c3, 0x20u8, 0x23u8)
+                    | std.simd.u8x32.in_range(c3, 0x30u8, 0x33u8)
+                    | (c3 == zero_v) | (c3 == v25) | (c3 == v28) | (c3 == v35)
+            )
+            if ((m0 | m1 | m2 | m3) & 0x11111111u32) == 0u32 {
+                i += 32u32
+                off += 128u64
+                pc += 128u32
+                continue
+            }
+        }
         if i + 8u32 <= insn_count {
             let chunk = std.simd.u8x32.load(ls_code_be, off)
             let hit = std.simd.boolx32.bitmask(
                 std.simd.u8x32.in_range(chunk, 0x20u8, 0x23u8)
                     | std.simd.u8x32.in_range(chunk, 0x30u8, 0x33u8)
-                    | (chunk == std.simd.u8x32.splat(0x00u8))
-                    | (chunk == std.simd.u8x32.splat(0x25u8))
-                    | (chunk == std.simd.u8x32.splat(0x28u8))
-                    | (chunk == std.simd.u8x32.splat(0x35u8))
+                    | (chunk == zero_v) | (chunk == v25) | (chunk == v28) | (chunk == v35)
             )
             if (hit & 0x11111111u32) == 0u32 {
                 i += 8u32

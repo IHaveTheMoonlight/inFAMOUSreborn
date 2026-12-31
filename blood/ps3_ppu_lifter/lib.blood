@@ -10,10 +10,14 @@ namespace ps3_ppu_lifter
 //   - blood_codegen.blood: Native Blood v0.0.21 code generator & dispatch router
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn package_ready() -> bool {
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn toolchain_name() -> str {
     "ps3_ppu_lifter (pure Blood v0.0.21)"
 }
@@ -29,6 +33,8 @@ pub struct ToolchainSummary {
     pub entry_code: u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn summarize_analysis(a: ElfAnalysis) -> ToolchainSummary {
     ToolchainSummary {
         function_count: a.functions.len(),

@@ -525,6 +525,7 @@ priv fn find_jt_for_addr(jump_tables: [JumpTable], addr: u32) -> Option<u64> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn lookup_bb(addr_to_bb: Map<u32, u64>, addr: u32) -> i32 {
     if (try addr_to_bb.get(addr)) is .Ok(id) {
         return id.to_i32()
@@ -843,8 +844,9 @@ pub fn analyze_regcache(cfg: FuncCfg, insns: [PpuInsn], min_ref: u64, enable_vr:
     let xer_rd = false
     let xer_wr = false
 
-    let effs: Vec<InsnRegEffects> = Vec.with_capacity<InsnRegEffects>(insns.len())
-    for i in 0u64..insns.len() {
+    let insn_count = insns.len()
+    let effs: Vec<InsnRegEffects> = Vec.with_capacity<InsnRegEffects>(insn_count)
+    for i in 0u64..insn_count {
         let e = insn_reg_effects(insns[i])
         // Walk only the set bits of each register mask instead of scanning
         // all 32 register slots for every instruction.

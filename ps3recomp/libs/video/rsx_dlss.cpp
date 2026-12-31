@@ -25,6 +25,8 @@
 #include <immintrin.h>
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#include <arm_neon.h>
 #endif
 
 #ifdef PS3RECOMP_NGX
@@ -407,6 +409,41 @@ inline uint64_t load_u64(const float* p)
     memcpy(&v, p, sizeof v);
     return v;
 }
+/* Bitwise 64-byte equality (matches memcmp == 0, including -0.0 vs +0.0 and
+ * NaN payloads) without a libc call on Clang. Guarded SIMD paths with a
+ * portable 64-bit fallback for every other target. */
+DLSS_INLINE int raw_eq64(const float* a, const float* b)
+{
+#if defined(__AVX2__)
+    const __m256 x0 = _mm256_xor_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b));
+    const __m256 x1 = _mm256_xor_ps(_mm256_loadu_ps(a + 8), _mm256_loadu_ps(b + 8));
+    const __m256i z = _mm256_castps_si256(_mm256_or_ps(x0, x1));
+    return _mm256_testz_si256(z, z) != 0;
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+    const __m128 x0 = _mm_xor_ps(_mm_loadu_ps(a + 0), _mm_loadu_ps(b + 0));
+    const __m128 x1 = _mm_xor_ps(_mm_loadu_ps(a + 4), _mm_loadu_ps(b + 4));
+    const __m128 x2 = _mm_xor_ps(_mm_loadu_ps(a + 8), _mm_loadu_ps(b + 8));
+    const __m128 x3 = _mm_xor_ps(_mm_loadu_ps(a + 12), _mm_loadu_ps(b + 12));
+    const __m128i z = _mm_castps_si128(_mm_or_ps(_mm_or_ps(x0, x1), _mm_or_ps(x2, x3)));
+    return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(z, _mm_setzero_si128()))) == 15;
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    const uint32x4_t x0 = veorq_u32(vreinterpretq_u32_f32(vld1q_f32(a + 0)),
+                                    vreinterpretq_u32_f32(vld1q_f32(b + 0)));
+    const uint32x4_t x1 = veorq_u32(vreinterpretq_u32_f32(vld1q_f32(a + 4)),
+                                    vreinterpretq_u32_f32(vld1q_f32(b + 4)));
+    const uint32x4_t x2 = veorq_u32(vreinterpretq_u32_f32(vld1q_f32(a + 8)),
+                                    vreinterpretq_u32_f32(vld1q_f32(b + 8)));
+    const uint32x4_t x3 = veorq_u32(vreinterpretq_u32_f32(vld1q_f32(a + 12)),
+                                    vreinterpretq_u32_f32(vld1q_f32(b + 12)));
+    const uint32x4_t z = vorrq_u32(vorrq_u32(x0, x1), vorrq_u32(x2, x3));
+    return vmaxvq_u32(z) == 0;
+#else
+    return ((load_u64(a + 0) ^ load_u64(b + 0)) | (load_u64(a + 2) ^ load_u64(b + 2)) |
+            (load_u64(a + 4) ^ load_u64(b + 4)) | (load_u64(a + 6) ^ load_u64(b + 6)) |
+            (load_u64(a + 8) ^ load_u64(b + 8)) | (load_u64(a + 10) ^ load_u64(b + 10)) |
+            (load_u64(a + 12) ^ load_u64(b + 12)) | (load_u64(a + 14) ^ load_u64(b + 14))) == 0;
+#endif
+}
 /* Eight FNV-folded words in four independent lanes: the two rounds per lane run in
  * parallel, then mix64 gives the final avalanche for the low-bit table index. */
 DLSS_INLINE uint64_t hash_fnv8(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
@@ -447,9 +484,9 @@ struct CamSlot {
 };
 struct CamTable {
     std::vector<CamSlot> slots;
+    CamSlot* last = nullptr;
     size_t count = 0;
     uint32_t gen = 1;
-    size_t last_idx = (size_t)-1;
     DLSS_NOINLINE DLSS_COLD void grow() {
         const size_t ncap = slots.empty() ? 64u : slots.size() * 2u;
         std::vector<CamSlot> ns(ncap);
@@ -461,15 +498,15 @@ struct CamTable {
             ns[i] = s;
         }
         slots.swap(ns);
-        last_idx = (size_t)-1;
+        last = nullptr;
     }
-    void add(const float* c263, float zs, float zo) {
-        if (last_idx != (size_t)-1 && slots[last_idx].gen == gen &&
-            memcmp(slots[last_idx].raw, c263, 64) == 0) {
-            slots[last_idx].n++;
-            return;
+    DLSS_INLINE bool touch(const float* c263) {
+        CamSlot* const s = last;
+        if (DLSS_LIKELY(s != nullptr) && raw_eq64(s->raw, c263)) {
+            s->n++;
+            return true;
         }
-        add_slow(c263, zs, zo);
+        return false;
     }
     DLSS_NOINLINE DLSS_COLD void add_slow(const float* c263, float zs, float zo) {
         if ((count + 1u) * 2u > slots.size()) grow();
@@ -483,19 +520,19 @@ struct CamTable {
                 memcpy(s.raw, c263, 64);
                 s.zs = zs; s.zo = zo;
                 count++;
-                last_idx = i;
+                last = &s;
                 return;
             }
-            if (s.h == h && memcmp(s.raw, c263, 64) == 0) {
+            if (s.h == h && raw_eq64(s.raw, c263)) {
                 s.n++;
-                last_idx = i;
+                last = &s;
                 return;
             }
             i = (i + 1u) & mask;
         }
     }
     void clear() {
-        count = 0; last_idx = (size_t)-1;
+        count = 0; last = nullptr;
         if (++gen == 0) { gen = 1; for (auto& s : slots) s.gen = 0; }
     }
 };
@@ -567,7 +604,9 @@ void cam_note(const rsx_dlss_draw_info* di)
     const uint32_t cu8 = di->cuse[8];
     const float* c = di->consts;
     if ((cu8 & 0x00000780u) == 0x00000780u) {              /* c263..c266 */
-        s_cam_votes.add(c + 263 * 4, di->posscale[2], di->posoffset[2]);
+        const float* const m = c + 263 * 4;
+        if (DLSS_UNLIKELY(!s_cam_votes.touch(m)))
+            s_cam_votes.add_slow(m, di->posscale[2], di->posoffset[2]);
     }
     if ((cu8 & 0x0000000Fu) == 0x0000000Fu && c[259 * 4 + 3] == 1.0f) {  /* c256..c259 */
         const uint64_t h = hash_obj60(c + 256 * 4, di->vs_hash, di->fp_addr, di->vcount);
@@ -584,7 +623,7 @@ DLSS_NOINLINE DLSS_COLD void log_cam_finish(int cam_valid, int delta_valid, cons
 }
 
 /* The frame's camera and its movement since the previous presented frame. */
-void cam_finish(Batch& b)
+DLSS_NOINLINE void cam_finish(Batch& b)
 {
     b.cam_valid = 0; b.delta_valid = 0;
     const CamSlot* best = nullptr; uint32_t total = 0;
@@ -1315,13 +1354,14 @@ float rsx_dlss_mip_bias(void) { return mip_bias_fast(); }
 int rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, uint32_t zh, uint32_t rt_off,
                             uint32_t rt_w, uint32_t rt_h, uint32_t vp_w, uint32_t vp_h, uint32_t guest_w, uint32_t guest_h)
 {
-    const unsigned base_ok = (unsigned)(depth_test != 0) & (unsigned)(zeta_off != 0u) &
-                             (unsigned)(rt_off != 0u);                         /* off-screen scene with depth only */
-    const unsigned size_ok = (unsigned)((((zw ^ guest_w) | (zh ^ guest_h) |
-                                          (rt_w ^ guest_w) | (rt_h ^ guest_h)) == 0u));
-    const unsigned vp_ok = (unsigned)(vp_w == 0u) | (unsigned)(vp_h == 0u) |
-                           (unsigned)(((vp_w ^ guest_w) | (vp_h ^ guest_h)) == 0u);   /* no sub-viewport passes */
-    return (int)(base_ok & size_ok & vp_ok);
+    /* Early-out form: rejected draws skip the size/viewport XORs and no callee
+     * saved registers are needed for the five stack-passed arguments. */
+    if (DLSS_UNLIKELY(!depth_test || !zeta_off || !rt_off)) return 0;  /* off-screen scene with depth only */
+    if (DLSS_UNLIKELY(((zw ^ guest_w) | (zh ^ guest_h) |
+                       (rt_w ^ guest_w) | (rt_h ^ guest_h)) != 0u)) return 0;
+    if (DLSS_LIKELY(vp_w == 0u || vp_h == 0u ||
+                    (((vp_w ^ guest_w) | (vp_h ^ guest_h)) == 0u))) return 1;   /* no sub-viewport passes */
+    return 0;
 }
 
 void rsx_dlss_jitter_ndc(float* dx, float* dy)
@@ -1371,7 +1411,11 @@ void rsx_dlss_handoff(int present)
         if (++s_rec_jphase >= s_jphases) s_rec_jphase = 0;
         s_ndc_jx = s_halton_ndc[s_rec_jphase][0];
         s_ndc_jy = s_halton_ndc[s_rec_jphase][1];
-        s_rec = Batch();
+        /* Only the live record fields need clearing: jx/jy/zeta are overwritten
+         * by the next handoff, and cam/delta are gated by their valid flags. */
+        s_rec.qualifying = 0;
+        s_rec.cam_valid = 0;
+        s_rec.delta_valid = 0;
         s_zeta_votes.clear();
     }
 }

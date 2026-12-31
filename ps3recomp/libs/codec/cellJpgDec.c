@@ -162,7 +162,7 @@ static JPGDEC_ALWAYS_INLINE void jpgdec_swizzle_block(u8* dst, const u8* src)
 #endif
 
 /* Copy RGBA pixels to ARGB (PS3 native) in a single pass. */
-static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
+static JPGDEC_NOINLINE void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
 {
     size_t i = 0;
 #if defined(JPGDEC_AVX2)
@@ -174,46 +174,12 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         jpgdec_swizzle_block(dst + i + 256u, src + i + 256u, shuf);
     }
     if (i + 256u <= nbytes) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
-        __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
-        __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64u));
-        __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + i + 96u));
-        __m256i v4 = _mm256_loadu_si256((const __m256i*)(src + i + 128u));
-        __m256i v5 = _mm256_loadu_si256((const __m256i*)(src + i + 160u));
-        __m256i v6 = _mm256_loadu_si256((const __m256i*)(src + i + 192u));
-        __m256i v7 = _mm256_loadu_si256((const __m256i*)(src + i + 224u));
-        _mm256_storeu_si256((__m256i*)(dst + i),        _mm256_shuffle_epi8(v0, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 32u),  _mm256_shuffle_epi8(v1, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 64u),  _mm256_shuffle_epi8(v2, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 96u),  _mm256_shuffle_epi8(v3, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 128u), _mm256_shuffle_epi8(v4, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 160u), _mm256_shuffle_epi8(v5, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 192u), _mm256_shuffle_epi8(v6, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 224u), _mm256_shuffle_epi8(v7, shuf));
+        jpgdec_swizzle_block(dst + i, src + i, shuf);
         i += 256u;
     }
-    if (i + 128u <= nbytes) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
-        __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
-        __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64u));
-        __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + i + 96u));
-        _mm256_storeu_si256((__m256i*)(dst + i),        _mm256_shuffle_epi8(v0, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 32u),  _mm256_shuffle_epi8(v1, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 64u),  _mm256_shuffle_epi8(v2, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 96u),  _mm256_shuffle_epi8(v3, shuf));
-        i += 128u;
-    }
-    if (i + 64u <= nbytes) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
-        __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
-        _mm256_storeu_si256((__m256i*)(dst + i),       _mm256_shuffle_epi8(v0, shuf));
-        _mm256_storeu_si256((__m256i*)(dst + i + 32u), _mm256_shuffle_epi8(v1, shuf));
-        i += 64u;
-    }
-    if (i + 32u <= nbytes) {
+    for (; i + 32u <= nbytes; i += 32u) {
         __m256i v = _mm256_loadu_si256((const __m256i*)(src + i));
         _mm256_storeu_si256((__m256i*)(dst + i), _mm256_shuffle_epi8(v, shuf));
-        i += 32u;
     }
 #elif defined(JPGDEC_SSSE3)
     const __m128i shuf = _mm_setr_epi8(
@@ -222,28 +188,9 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         jpgdec_swizzle_block(dst + i, src + i, shuf);
         jpgdec_swizzle_block(dst + i + 128u, src + i + 128u, shuf);
     }
-    if (i + 64u <= nbytes) {
-        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
-        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
-        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
-        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
-        _mm_storeu_si128((__m128i*)(dst + i),       _mm_shuffle_epi8(v0, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 16u), _mm_shuffle_epi8(v1, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 32u), _mm_shuffle_epi8(v2, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 48u), _mm_shuffle_epi8(v3, shuf));
-        i += 64u;
-    }
-    if (i + 32u <= nbytes) {
-        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
-        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
-        _mm_storeu_si128((__m128i*)(dst + i),       _mm_shuffle_epi8(v0, shuf));
-        _mm_storeu_si128((__m128i*)(dst + i + 16u), _mm_shuffle_epi8(v1, shuf));
-        i += 32u;
-    }
-    if (i + 16u <= nbytes) {
+    for (; i + 16u <= nbytes; i += 16u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(src + i));
         _mm_storeu_si128((__m128i*)(dst + i), _mm_shuffle_epi8(v, shuf));
-        i += 16u;
     }
 #elif defined(JPGDEC_NEON)
     const uint8x16_t shuf = vld1q_u8(jpgdec_neon_rgba_argb);
@@ -251,63 +198,19 @@ static void jpgdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
         jpgdec_swizzle_block(dst + i, src + i, shuf);
         jpgdec_swizzle_block(dst + i + 128u, src + i + 128u, shuf);
     }
-    if (i + 64u <= nbytes) {
-        uint8x16_t v0 = vld1q_u8(src + i);
-        uint8x16_t v1 = vld1q_u8(src + i + 16u);
-        uint8x16_t v2 = vld1q_u8(src + i + 32u);
-        uint8x16_t v3 = vld1q_u8(src + i + 48u);
-        vst1q_u8(dst + i,       vqtbl1q_u8(v0, shuf));
-        vst1q_u8(dst + i + 16u, vqtbl1q_u8(v1, shuf));
-        vst1q_u8(dst + i + 32u, vqtbl1q_u8(v2, shuf));
-        vst1q_u8(dst + i + 48u, vqtbl1q_u8(v3, shuf));
-        i += 64u;
-    }
-    if (i + 32u <= nbytes) {
-        uint8x16_t v0 = vld1q_u8(src + i);
-        uint8x16_t v1 = vld1q_u8(src + i + 16u);
-        vst1q_u8(dst + i,       vqtbl1q_u8(v0, shuf));
-        vst1q_u8(dst + i + 16u, vqtbl1q_u8(v1, shuf));
-        i += 32u;
-    }
-    if (i + 16u <= nbytes) {
+    for (; i + 16u <= nbytes; i += 16u) {
         uint8x16_t v = vld1q_u8(src + i);
         vst1q_u8(dst + i, vqtbl1q_u8(v, shuf));
-        i += 16u;
     }
 #elif defined(JPGDEC_SSE2)
     for (; i + 256u <= nbytes; i += 256u) {
         jpgdec_swizzle_block(dst + i, src + i);
         jpgdec_swizzle_block(dst + i + 128u, src + i + 128u);
     }
-    if (i + 64u <= nbytes) {
-        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
-        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
-        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32u));
-        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48u));
-        v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
-        v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
-        v2 = _mm_or_si128(_mm_slli_epi32(v2, 8), _mm_srli_epi32(v2, 24));
-        v3 = _mm_or_si128(_mm_slli_epi32(v3, 8), _mm_srli_epi32(v3, 24));
-        _mm_storeu_si128((__m128i*)(dst + i),       v0);
-        _mm_storeu_si128((__m128i*)(dst + i + 16u), v1);
-        _mm_storeu_si128((__m128i*)(dst + i + 32u), v2);
-        _mm_storeu_si128((__m128i*)(dst + i + 48u), v3);
-        i += 64u;
-    }
-    if (i + 32u <= nbytes) {
-        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
-        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
-        v0 = _mm_or_si128(_mm_slli_epi32(v0, 8), _mm_srli_epi32(v0, 24));
-        v1 = _mm_or_si128(_mm_slli_epi32(v1, 8), _mm_srli_epi32(v1, 24));
-        _mm_storeu_si128((__m128i*)(dst + i),       v0);
-        _mm_storeu_si128((__m128i*)(dst + i + 16u), v1);
-        i += 32u;
-    }
-    if (i + 16u <= nbytes) {
+    for (; i + 16u <= nbytes; i += 16u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(src + i));
         v = _mm_or_si128(_mm_slli_epi32(v, 8), _mm_srli_epi32(v, 24));
         _mm_storeu_si128((__m128i*)(dst + i), v);
-        i += 16u;
     }
 #endif
 #if !JPGDEC_BIG_ENDIAN
@@ -655,6 +558,12 @@ static JPGDEC_ALWAYS_INLINE void jpgdec_put_be32(u8* p, u32 v)
     memcpy(p, &w, 4);
 }
 
+static JPGDEC_ALWAYS_INLINE void jpgdec_put_be64(u8* p, u64 v)
+{
+    const u64 w = ps3_bswap64(v);
+    memcpy(p, &w, 8);
+}
+
 /* CellJpgDecInfo is four consecutive u32. */
 static JPGDEC_NOINLINE void jpgdec_info_store(u32 ea, const CellJpgDecInfo* h)
 {
@@ -667,10 +576,10 @@ static JPGDEC_NOINLINE void jpgdec_info_store(u32 ea, const CellJpgDecInfo* h)
         PS3_WW_CHECK(ea + 8u, h->numComponents, 4);
         PS3_WW_CHECK(ea + 12u, h->colorSpace, 4);
     }
-    jpgdec_put_be32(be_buf + 0u, h->imageWidth);
-    jpgdec_put_be32(be_buf + 4u, h->imageHeight);
-    jpgdec_put_be32(be_buf + 8u, h->numComponents);
-    jpgdec_put_be32(be_buf + 12u, h->colorSpace);
+    jpgdec_put_be64(be_buf + 0u,
+                    ((u64)h->imageWidth << 32) | (u64)h->imageHeight);
+    jpgdec_put_be64(be_buf + 8u,
+                    ((u64)h->numComponents << 32) | (u64)h->colorSpace);
     vm_memcpy_to(ea, be_buf, sizeof(be_buf));
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
         ppu_resv_break_store(ea + 0u);
@@ -690,20 +599,17 @@ static JPGDEC_NOINLINE void jpgdec_out_param_store(u32 ea, u64 outputWidthByte,
 {
     if (!ea)
         return;
-    const u64 be_wb = ps3_bswap64(outputWidthByte);
-    u32 words[7];
-    words[0] = outputWidth;
-    words[1] = outputHeight;
-    words[2] = outputComponents;
-    words[3] = outputMode;
-    words[4] = outputColorSpace;
-    words[5] = downScale;
-    words[6] = useMemorySpace;
     u8 be_buf[36];
-    memcpy(be_buf, &be_wb, 8);
-    for (u32 i = 0; i < 7; i++)
-        jpgdec_put_be32(be_buf + 8u + (size_t)i * 4u, words[i]);
+    jpgdec_put_be64(be_buf + 0u, outputWidthByte);
+    jpgdec_put_be64(be_buf + 8u, ((u64)outputWidth << 32) | (u64)outputHeight);
+    jpgdec_put_be64(be_buf + 16u, ((u64)outputComponents << 32) | (u64)outputMode);
+    jpgdec_put_be64(be_buf + 24u, ((u64)outputColorSpace << 32) | (u64)downScale);
+    jpgdec_put_be32(be_buf + 32u, useMemorySpace);
     if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + sizeof(be_buf) > g_ww_lo)) {
+        const u32 words[7] = {
+            outputWidth, outputHeight, outputComponents, outputMode,
+            outputColorSpace, downScale, useMemorySpace
+        };
         PS3_WW_CHECK(ea + 0u, outputWidthByte, 8);
         for (u32 i = 0; i < 7; i++)
             PS3_WW_CHECK(ea + 8u + i * 4u, words[i], 4);
@@ -1030,12 +936,17 @@ s32 cellJpgDecSetParameter(CellJpgDecMainHandle mainHandle,
     sub->param_set = 1;
 
     u32 out_cs = sub->in_param.outputColorSpace;
-    const u32 out_comp = (u32)jpgdec_output_components(out_cs);
-    if (out_cs != CELL_JPGDEC_GRAYSCALE &&
-        out_cs != CELL_JPGDEC_RGB &&
-        out_cs != CELL_JPGDEC_RGBA &&
-        out_cs != CELL_JPGDEC_ARGB)
-        out_cs = CELL_JPGDEC_RGB;
+    u32 out_comp;
+    if (out_cs == CELL_JPGDEC_GRAYSCALE) {
+        out_comp = 1;
+    } else if (out_cs == CELL_JPGDEC_RGBA ||
+               out_cs == CELL_JPGDEC_ARGB) {
+        out_comp = 4;
+    } else {
+        out_comp = 3;
+        if (out_cs != CELL_JPGDEC_RGB)
+            out_cs = CELL_JPGDEC_RGB;
+    }
 
     const u32 ds = (sub->in_param.downScale > 0) ? sub->in_param.downScale : 1;
     u32 out_w = sub->info.imageWidth / ds;

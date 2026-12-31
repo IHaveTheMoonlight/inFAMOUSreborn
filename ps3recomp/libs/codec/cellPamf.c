@@ -265,8 +265,9 @@ s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
 {
     reader = pamf_host(reader);
     (void)attribute;
+    const int trace = pamf_trace_on();
 
-    if (PPU_MEM_UNLIKELY(pamf_trace_on()))
+    if (PPU_MEM_UNLIKELY(trace))
         pamf_trace_reader_init(pamfAddr, pamfSize);
 
     if (!reader || !pamfAddr || pamfSize < PAMF_MIN_HEADER_SIZE)
@@ -287,11 +288,12 @@ s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
     reader->dataOffset = be32(base + PAMF_OFF_DATA_OFFSET);
     reader->dataSize = be32(base + PAMF_OFF_DATA_SIZE);
     reader->streamTableOffset = be32(base + PAMF_OFF_STREAM_TABLE);
-    reader->numStreams = (u8)be16(base + PAMF_OFF_NUM_STREAMS);
+    /* The u16 field is narrowed to u8, i.e. its big-endian low byte (+1). */
+    reader->numStreams = base[PAMF_OFF_NUM_STREAMS + 1u];
     reader->currentStream = 0;
     reader->currentEP = 0;
 
-    if (PPU_MEM_UNLIKELY(pamf_trace_on()))
+    if (PPU_MEM_UNLIKELY(trace))
         pamf_trace_header(base, reader);
 
     return CELL_OK;
@@ -504,7 +506,7 @@ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize
     case CELL_PAMF_STREAM_TYPE_AVC:
         if (infoSize >= sizeof(CellPamfAvcInfo)) {
             CellPamfAvcInfo* avc = (CellPamfAvcInfo*)info;
-            memset(avc, 0, sizeof(*avc));
+            /* Every field is assigned; skip the redundant zero-fill. */
             avc->profileIdc            = desc[2];
             avc->levelIdc              = desc[3];
             avc->frameMbsOnlyFlag      = (desc[4] >> 7) & 1;

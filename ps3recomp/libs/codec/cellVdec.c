@@ -165,30 +165,34 @@ static VDEC_NOINLINE void vdec_store_pattern32(u32 ea, u32 word, size_t nbytes,
         for (size_t off = 0; off < nbytes; off += 4u)
             PS3_WW_CHECK(ea + (u32)off, word, 4);
     }
-    size_t chunk = nbytes < 16384u ? nbytes : 16384u;
-    chunk &= ~(size_t)3u;
-    if (!chunk)
+    if (nbytes < 4u)
         return;
     const u32 be = ps3_bswap32(word);
     const u64 pair = ((u64)be << 32) | (u64)be;
-    size_t fill = 0;
-    for (; fill + 32u <= chunk; fill += 32u) {
-        memcpy(scratch + fill,        &pair, 8u);
-        memcpy(scratch + fill + 8u,   &pair, 8u);
-        memcpy(scratch + fill + 16u,  &pair, 8u);
-        memcpy(scratch + fill + 24u,  &pair, 8u);
-    }
-    for (; fill + 8u <= chunk; fill += 8u)
-        memcpy(scratch + fill, &pair, 8u);
-    if (chunk & 4u)
-        memcpy(scratch + (chunk & ~(size_t)7u), &be, 4u);
+    /* Round the scratch fill up to a whole pattern word so a short final
+     * tail can reuse the same block with a single store loop below. */
+    const size_t fill = (nbytes < 16384u)
+        ? ((nbytes + 3u) & ~(size_t)3u)
+        : 16384u;
     size_t off = 0;
-    while (nbytes - off > chunk) {
-        vm_memcpy_to(ea + (u32)off, scratch, chunk);
-        off += chunk;
+    for (; off + 32u <= fill; off += 32u) {
+        memcpy(scratch + off,        &pair, 8u);
+        memcpy(scratch + off + 8u,   &pair, 8u);
+        memcpy(scratch + off + 16u,  &pair, 8u);
+        memcpy(scratch + off + 24u,  &pair, 8u);
     }
-    if (off < nbytes)
-        vm_memcpy_to(ea + (u32)off, scratch, nbytes - off);
+    for (; off + 8u <= fill; off += 8u)
+        memcpy(scratch + off, &pair, 8u);
+    if (fill & 4u)
+        memcpy(scratch + (fill & ~(size_t)7u), &be, 4u);
+    off = 0;
+    while (off < nbytes) {
+        size_t len = nbytes - off;
+        if (len > 16384u)
+            len = 16384u;
+        vm_memcpy_to(ea + (u32)off, scratch, len);
+        off += len;
+    }
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
         for (size_t r = 0; r < nbytes; r += 4u)
             ppu_resv_break_store(ea + (u32)r);

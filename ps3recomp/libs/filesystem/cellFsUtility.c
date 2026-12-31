@@ -39,11 +39,7 @@ s32 cellFsUtilMkdirAll(const char* path, u32 mode)
     /* Fast path: a single mkdir either creates the leaf directly or tells us
      * the whole path already exists (the common repeat-call case). Paths with
      * backslashes keep the old separator-normalisation path below. */
-    int has_backslash = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (path[i] == '\\') { has_backslash = 1; break; }
-    }
-    if (!has_backslash && (mkdir_p(path, mode) == 0 || errno == EEXIST))
+    if (!strchr(path, '\\') && (mkdir_p(path, mode) == 0 || errno == EEXIST))
         return CELL_OK;
 
     memcpy(tmp, path, len + 1);
@@ -124,7 +120,9 @@ s32 cellFsUtilCopyFile(const char* srcPath, const char* dstPath)
         off_t off = 0;
         int ok = 1, retry_stdio = 0;
         for (;;) {
-            ssize_t n = sendfile(dfd, sfd, &off, (size_t)1 << 20);
+            /* A single large request lets the kernel splice the whole regular
+             * file (up to ~2 GiB per syscall) instead of stopping every 1 MiB. */
+            ssize_t n = sendfile(dfd, sfd, &off, (size_t)0x7ffff000u);
             if (n > 0) continue;
             if (n == 0) break;
             if (errno == EINTR) continue;

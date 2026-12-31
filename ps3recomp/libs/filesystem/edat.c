@@ -188,10 +188,11 @@ static inline void put_be64(uint8_t* p, uint64_t v)
 }
 
 static inline uint32_t rol32(uint32_t v, int c) { return (v << c) | (v >> (32 - c)); }
-static inline uint32_t ror32(uint32_t v, int c) { return (v >> c) | (v << (32 - c)); }
 
 /* ---------------------------------------------------------------------------
- * AES-128 tables (const in .rodata -> thread-safe, 2.5 KiB total in L1d)
+ * AES-128 tables (const in .rodata -> thread-safe, ~8.5 KiB total in L1d:
+ * S-box + forward/inverse T-tables T0..T3 so the portable cipher needs no
+ * per-round rotates)
  * -----------------------------------------------------------------------*/
 
 static const uint8_t AES_SBOX[256] = {
@@ -298,6 +299,215 @@ static const uint32_t AES_TD0[256] = {
 0xcaaff381u,0xb968c43eu,0x3824342cu,0xc2a3405fu,0x161dc372u,0xbce2250cu,0x283c498bu,0xff0d9541u,
 0x39a80171u,0x080cb3deu,0xd8b4e49cu,0x6456c190u,0x7bcb8461u,0xd532b670u,0x486c5c74u,0xd0b85742u };
 
+static const uint32_t AES_TE1[256] = {
+0xa5c66363u,0x84f87c7cu,0x99ee7777u,0x8df67b7bu,0x0dfff2f2u,0xbdd66b6bu,0xb1de6f6fu,0x5491c5c5u,
+0x50603030u,0x03020101u,0xa9ce6767u,0x7d562b2bu,0x19e7fefeu,0x62b5d7d7u,0xe64dababu,0x9aec7676u,
+0x458fcacau,0x9d1f8282u,0x4089c9c9u,0x87fa7d7du,0x15effafau,0xebb25959u,0xc98e4747u,0x0bfbf0f0u,
+0xec41adadu,0x67b3d4d4u,0xfd5fa2a2u,0xea45afafu,0xbf239c9cu,0xf753a4a4u,0x96e47272u,0x5b9bc0c0u,
+0xc275b7b7u,0x1ce1fdfdu,0xae3d9393u,0x6a4c2626u,0x5a6c3636u,0x417e3f3fu,0x02f5f7f7u,0x4f83ccccu,
+0x5c683434u,0xf451a5a5u,0x34d1e5e5u,0x08f9f1f1u,0x93e27171u,0x73abd8d8u,0x53623131u,0x3f2a1515u,
+0x0c080404u,0x5295c7c7u,0x65462323u,0x5e9dc3c3u,0x28301818u,0xa1379696u,0x0f0a0505u,0xb52f9a9au,
+0x090e0707u,0x36241212u,0x9b1b8080u,0x3ddfe2e2u,0x26cdebebu,0x694e2727u,0xcd7fb2b2u,0x9fea7575u,
+0x1b120909u,0x9e1d8383u,0x74582c2cu,0x2e341a1au,0x2d361b1bu,0xb2dc6e6eu,0xeeb45a5au,0xfb5ba0a0u,
+0xf6a45252u,0x4d763b3bu,0x61b7d6d6u,0xce7db3b3u,0x7b522929u,0x3edde3e3u,0x715e2f2fu,0x97138484u,
+0xf5a65353u,0x68b9d1d1u,0x00000000u,0x2cc1ededu,0x60402020u,0x1fe3fcfcu,0xc879b1b1u,0xedb65b5bu,
+0xbed46a6au,0x468dcbcbu,0xd967bebeu,0x4b723939u,0xde944a4au,0xd4984c4cu,0xe8b05858u,0x4a85cfcfu,
+0x6bbbd0d0u,0x2ac5efefu,0xe54faaaau,0x16edfbfbu,0xc5864343u,0xd79a4d4du,0x55663333u,0x94118585u,
+0xcf8a4545u,0x10e9f9f9u,0x06040202u,0x81fe7f7fu,0xf0a05050u,0x44783c3cu,0xba259f9fu,0xe34ba8a8u,
+0xf3a25151u,0xfe5da3a3u,0xc0804040u,0x8a058f8fu,0xad3f9292u,0xbc219d9du,0x48703838u,0x04f1f5f5u,
+0xdf63bcbcu,0xc177b6b6u,0x75afdadau,0x63422121u,0x30201010u,0x1ae5ffffu,0x0efdf3f3u,0x6dbfd2d2u,
+0x4c81cdcdu,0x14180c0cu,0x35261313u,0x2fc3ececu,0xe1be5f5fu,0xa2359797u,0xcc884444u,0x392e1717u,
+0x5793c4c4u,0xf255a7a7u,0x82fc7e7eu,0x477a3d3du,0xacc86464u,0xe7ba5d5du,0x2b321919u,0x95e67373u,
+0xa0c06060u,0x98198181u,0xd19e4f4fu,0x7fa3dcdcu,0x66442222u,0x7e542a2au,0xab3b9090u,0x830b8888u,
+0xca8c4646u,0x29c7eeeeu,0xd36bb8b8u,0x3c281414u,0x79a7dedeu,0xe2bc5e5eu,0x1d160b0bu,0x76addbdbu,
+0x3bdbe0e0u,0x56643232u,0x4e743a3au,0x1e140a0au,0xdb924949u,0x0a0c0606u,0x6c482424u,0xe4b85c5cu,
+0x5d9fc2c2u,0x6ebdd3d3u,0xef43acacu,0xa6c46262u,0xa8399191u,0xa4319595u,0x37d3e4e4u,0x8bf27979u,
+0x32d5e7e7u,0x438bc8c8u,0x596e3737u,0xb7da6d6du,0x8c018d8du,0x64b1d5d5u,0xd29c4e4eu,0xe049a9a9u,
+0xb4d86c6cu,0xfaac5656u,0x07f3f4f4u,0x25cfeaeau,0xafca6565u,0x8ef47a7au,0xe947aeaeu,0x18100808u,
+0xd56fbabau,0x88f07878u,0x6f4a2525u,0x725c2e2eu,0x24381c1cu,0xf157a6a6u,0xc773b4b4u,0x5197c6c6u,
+0x23cbe8e8u,0x7ca1ddddu,0x9ce87474u,0x213e1f1fu,0xdd964b4bu,0xdc61bdbdu,0x860d8b8bu,0x850f8a8au,
+0x90e07070u,0x427c3e3eu,0xc471b5b5u,0xaacc6666u,0xd8904848u,0x05060303u,0x01f7f6f6u,0x121c0e0eu,
+0xa3c26161u,0x5f6a3535u,0xf9ae5757u,0xd069b9b9u,0x91178686u,0x5899c1c1u,0x273a1d1du,0xb9279e9eu,
+0x38d9e1e1u,0x13ebf8f8u,0xb32b9898u,0x33221111u,0xbbd26969u,0x70a9d9d9u,0x89078e8eu,0xa7339494u,
+0xb62d9b9bu,0x223c1e1eu,0x92158787u,0x20c9e9e9u,0x4987ceceu,0xffaa5555u,0x78502828u,0x7aa5dfdfu,
+0x8f038c8cu,0xf859a1a1u,0x80098989u,0x171a0d0du,0xda65bfbfu,0x31d7e6e6u,0xc6844242u,0xb8d06868u,
+0xc3824141u,0xb0299999u,0x775a2d2du,0x111e0f0fu,0xcb7bb0b0u,0xfca85454u,0xd66dbbbbu,0x3a2c1616u,
+};
+
+static const uint32_t AES_TE2[256] = {
+0x63a5c663u,0x7c84f87cu,0x7799ee77u,0x7b8df67bu,0xf20dfff2u,0x6bbdd66bu,0x6fb1de6fu,0xc55491c5u,
+0x30506030u,0x01030201u,0x67a9ce67u,0x2b7d562bu,0xfe19e7feu,0xd762b5d7u,0xabe64dabu,0x769aec76u,
+0xca458fcau,0x829d1f82u,0xc94089c9u,0x7d87fa7du,0xfa15effau,0x59ebb259u,0x47c98e47u,0xf00bfbf0u,
+0xadec41adu,0xd467b3d4u,0xa2fd5fa2u,0xafea45afu,0x9cbf239cu,0xa4f753a4u,0x7296e472u,0xc05b9bc0u,
+0xb7c275b7u,0xfd1ce1fdu,0x93ae3d93u,0x266a4c26u,0x365a6c36u,0x3f417e3fu,0xf702f5f7u,0xcc4f83ccu,
+0x345c6834u,0xa5f451a5u,0xe534d1e5u,0xf108f9f1u,0x7193e271u,0xd873abd8u,0x31536231u,0x153f2a15u,
+0x040c0804u,0xc75295c7u,0x23654623u,0xc35e9dc3u,0x18283018u,0x96a13796u,0x050f0a05u,0x9ab52f9au,
+0x07090e07u,0x12362412u,0x809b1b80u,0xe23ddfe2u,0xeb26cdebu,0x27694e27u,0xb2cd7fb2u,0x759fea75u,
+0x091b1209u,0x839e1d83u,0x2c74582cu,0x1a2e341au,0x1b2d361bu,0x6eb2dc6eu,0x5aeeb45au,0xa0fb5ba0u,
+0x52f6a452u,0x3b4d763bu,0xd661b7d6u,0xb3ce7db3u,0x297b5229u,0xe33edde3u,0x2f715e2fu,0x84971384u,
+0x53f5a653u,0xd168b9d1u,0x00000000u,0xed2cc1edu,0x20604020u,0xfc1fe3fcu,0xb1c879b1u,0x5bedb65bu,
+0x6abed46au,0xcb468dcbu,0xbed967beu,0x394b7239u,0x4ade944au,0x4cd4984cu,0x58e8b058u,0xcf4a85cfu,
+0xd06bbbd0u,0xef2ac5efu,0xaae54faau,0xfb16edfbu,0x43c58643u,0x4dd79a4du,0x33556633u,0x85941185u,
+0x45cf8a45u,0xf910e9f9u,0x02060402u,0x7f81fe7fu,0x50f0a050u,0x3c44783cu,0x9fba259fu,0xa8e34ba8u,
+0x51f3a251u,0xa3fe5da3u,0x40c08040u,0x8f8a058fu,0x92ad3f92u,0x9dbc219du,0x38487038u,0xf504f1f5u,
+0xbcdf63bcu,0xb6c177b6u,0xda75afdau,0x21634221u,0x10302010u,0xff1ae5ffu,0xf30efdf3u,0xd26dbfd2u,
+0xcd4c81cdu,0x0c14180cu,0x13352613u,0xec2fc3ecu,0x5fe1be5fu,0x97a23597u,0x44cc8844u,0x17392e17u,
+0xc45793c4u,0xa7f255a7u,0x7e82fc7eu,0x3d477a3du,0x64acc864u,0x5de7ba5du,0x192b3219u,0x7395e673u,
+0x60a0c060u,0x81981981u,0x4fd19e4fu,0xdc7fa3dcu,0x22664422u,0x2a7e542au,0x90ab3b90u,0x88830b88u,
+0x46ca8c46u,0xee29c7eeu,0xb8d36bb8u,0x143c2814u,0xde79a7deu,0x5ee2bc5eu,0x0b1d160bu,0xdb76addbu,
+0xe03bdbe0u,0x32566432u,0x3a4e743au,0x0a1e140au,0x49db9249u,0x060a0c06u,0x246c4824u,0x5ce4b85cu,
+0xc25d9fc2u,0xd36ebdd3u,0xacef43acu,0x62a6c462u,0x91a83991u,0x95a43195u,0xe437d3e4u,0x798bf279u,
+0xe732d5e7u,0xc8438bc8u,0x37596e37u,0x6db7da6du,0x8d8c018du,0xd564b1d5u,0x4ed29c4eu,0xa9e049a9u,
+0x6cb4d86cu,0x56faac56u,0xf407f3f4u,0xea25cfeau,0x65afca65u,0x7a8ef47au,0xaee947aeu,0x08181008u,
+0xbad56fbau,0x7888f078u,0x256f4a25u,0x2e725c2eu,0x1c24381cu,0xa6f157a6u,0xb4c773b4u,0xc65197c6u,
+0xe823cbe8u,0xdd7ca1ddu,0x749ce874u,0x1f213e1fu,0x4bdd964bu,0xbddc61bdu,0x8b860d8bu,0x8a850f8au,
+0x7090e070u,0x3e427c3eu,0xb5c471b5u,0x66aacc66u,0x48d89048u,0x03050603u,0xf601f7f6u,0x0e121c0eu,
+0x61a3c261u,0x355f6a35u,0x57f9ae57u,0xb9d069b9u,0x86911786u,0xc15899c1u,0x1d273a1du,0x9eb9279eu,
+0xe138d9e1u,0xf813ebf8u,0x98b32b98u,0x11332211u,0x69bbd269u,0xd970a9d9u,0x8e89078eu,0x94a73394u,
+0x9bb62d9bu,0x1e223c1eu,0x87921587u,0xe920c9e9u,0xce4987ceu,0x55ffaa55u,0x28785028u,0xdf7aa5dfu,
+0x8c8f038cu,0xa1f859a1u,0x89800989u,0x0d171a0du,0xbfda65bfu,0xe631d7e6u,0x42c68442u,0x68b8d068u,
+0x41c38241u,0x99b02999u,0x2d775a2du,0x0f111e0fu,0xb0cb7bb0u,0x54fca854u,0xbbd66dbbu,0x163a2c16u,
+};
+
+static const uint32_t AES_TE3[256] = {
+0x6363a5c6u,0x7c7c84f8u,0x777799eeu,0x7b7b8df6u,0xf2f20dffu,0x6b6bbdd6u,0x6f6fb1deu,0xc5c55491u,
+0x30305060u,0x01010302u,0x6767a9ceu,0x2b2b7d56u,0xfefe19e7u,0xd7d762b5u,0xababe64du,0x76769aecu,
+0xcaca458fu,0x82829d1fu,0xc9c94089u,0x7d7d87fau,0xfafa15efu,0x5959ebb2u,0x4747c98eu,0xf0f00bfbu,
+0xadadec41u,0xd4d467b3u,0xa2a2fd5fu,0xafafea45u,0x9c9cbf23u,0xa4a4f753u,0x727296e4u,0xc0c05b9bu,
+0xb7b7c275u,0xfdfd1ce1u,0x9393ae3du,0x26266a4cu,0x36365a6cu,0x3f3f417eu,0xf7f702f5u,0xcccc4f83u,
+0x34345c68u,0xa5a5f451u,0xe5e534d1u,0xf1f108f9u,0x717193e2u,0xd8d873abu,0x31315362u,0x15153f2au,
+0x04040c08u,0xc7c75295u,0x23236546u,0xc3c35e9du,0x18182830u,0x9696a137u,0x05050f0au,0x9a9ab52fu,
+0x0707090eu,0x12123624u,0x80809b1bu,0xe2e23ddfu,0xebeb26cdu,0x2727694eu,0xb2b2cd7fu,0x75759feau,
+0x09091b12u,0x83839e1du,0x2c2c7458u,0x1a1a2e34u,0x1b1b2d36u,0x6e6eb2dcu,0x5a5aeeb4u,0xa0a0fb5bu,
+0x5252f6a4u,0x3b3b4d76u,0xd6d661b7u,0xb3b3ce7du,0x29297b52u,0xe3e33eddu,0x2f2f715eu,0x84849713u,
+0x5353f5a6u,0xd1d168b9u,0x00000000u,0xeded2cc1u,0x20206040u,0xfcfc1fe3u,0xb1b1c879u,0x5b5bedb6u,
+0x6a6abed4u,0xcbcb468du,0xbebed967u,0x39394b72u,0x4a4ade94u,0x4c4cd498u,0x5858e8b0u,0xcfcf4a85u,
+0xd0d06bbbu,0xefef2ac5u,0xaaaae54fu,0xfbfb16edu,0x4343c586u,0x4d4dd79au,0x33335566u,0x85859411u,
+0x4545cf8au,0xf9f910e9u,0x02020604u,0x7f7f81feu,0x5050f0a0u,0x3c3c4478u,0x9f9fba25u,0xa8a8e34bu,
+0x5151f3a2u,0xa3a3fe5du,0x4040c080u,0x8f8f8a05u,0x9292ad3fu,0x9d9dbc21u,0x38384870u,0xf5f504f1u,
+0xbcbcdf63u,0xb6b6c177u,0xdada75afu,0x21216342u,0x10103020u,0xffff1ae5u,0xf3f30efdu,0xd2d26dbfu,
+0xcdcd4c81u,0x0c0c1418u,0x13133526u,0xecec2fc3u,0x5f5fe1beu,0x9797a235u,0x4444cc88u,0x1717392eu,
+0xc4c45793u,0xa7a7f255u,0x7e7e82fcu,0x3d3d477au,0x6464acc8u,0x5d5de7bau,0x19192b32u,0x737395e6u,
+0x6060a0c0u,0x81819819u,0x4f4fd19eu,0xdcdc7fa3u,0x22226644u,0x2a2a7e54u,0x9090ab3bu,0x8888830bu,
+0x4646ca8cu,0xeeee29c7u,0xb8b8d36bu,0x14143c28u,0xdede79a7u,0x5e5ee2bcu,0x0b0b1d16u,0xdbdb76adu,
+0xe0e03bdbu,0x32325664u,0x3a3a4e74u,0x0a0a1e14u,0x4949db92u,0x06060a0cu,0x24246c48u,0x5c5ce4b8u,
+0xc2c25d9fu,0xd3d36ebdu,0xacacef43u,0x6262a6c4u,0x9191a839u,0x9595a431u,0xe4e437d3u,0x79798bf2u,
+0xe7e732d5u,0xc8c8438bu,0x3737596eu,0x6d6db7dau,0x8d8d8c01u,0xd5d564b1u,0x4e4ed29cu,0xa9a9e049u,
+0x6c6cb4d8u,0x5656faacu,0xf4f407f3u,0xeaea25cfu,0x6565afcau,0x7a7a8ef4u,0xaeaee947u,0x08081810u,
+0xbabad56fu,0x787888f0u,0x25256f4au,0x2e2e725cu,0x1c1c2438u,0xa6a6f157u,0xb4b4c773u,0xc6c65197u,
+0xe8e823cbu,0xdddd7ca1u,0x74749ce8u,0x1f1f213eu,0x4b4bdd96u,0xbdbddc61u,0x8b8b860du,0x8a8a850fu,
+0x707090e0u,0x3e3e427cu,0xb5b5c471u,0x6666aaccu,0x4848d890u,0x03030506u,0xf6f601f7u,0x0e0e121cu,
+0x6161a3c2u,0x35355f6au,0x5757f9aeu,0xb9b9d069u,0x86869117u,0xc1c15899u,0x1d1d273au,0x9e9eb927u,
+0xe1e138d9u,0xf8f813ebu,0x9898b32bu,0x11113322u,0x6969bbd2u,0xd9d970a9u,0x8e8e8907u,0x9494a733u,
+0x9b9bb62du,0x1e1e223cu,0x87879215u,0xe9e920c9u,0xcece4987u,0x5555ffaau,0x28287850u,0xdfdf7aa5u,
+0x8c8c8f03u,0xa1a1f859u,0x89898009u,0x0d0d171au,0xbfbfda65u,0xe6e631d7u,0x4242c684u,0x6868b8d0u,
+0x4141c382u,0x9999b029u,0x2d2d775au,0x0f0f111eu,0xb0b0cb7bu,0x5454fca8u,0xbbbbd66du,0x16163a2cu,
+};
+
+static const uint32_t AES_TD1[256] = {
+0x5051f4a7u,0x537e4165u,0xc31a17a4u,0x963a275eu,0xcb3bab6bu,0xf11f9d45u,0xabacfa58u,0x934be303u,
+0x552030fau,0xf6ad766du,0x9188cc76u,0x25f5024cu,0xfc4fe5d7u,0xd7c52acbu,0x80263544u,0x8fb562a3u,
+0x49deb15au,0x6725ba1bu,0x9845ea0eu,0xe15dfec0u,0x02c32f75u,0x12814cf0u,0xa38d4697u,0xc66bd3f9u,
+0xe7038f5fu,0x9515929cu,0xebbf6d7au,0xda955259u,0x2dd4be83u,0xd3587421u,0x2949e069u,0x448ec9c8u,
+0x6a75c289u,0x78f48e79u,0x6b99583eu,0xdd27b971u,0xb6bee14fu,0x17f088adu,0x66c920acu,0xb47dce3au,
+0x1863df4au,0x82e51a31u,0x60975133u,0x4562537fu,0xe0b16477u,0x84bb6baeu,0x1cfe81a0u,0x94f9082bu,
+0x58704868u,0x198f45fdu,0x8794de6cu,0xb7527bf8u,0x23ab73d3u,0xe2724b02u,0x57e31f8fu,0x2a6655abu,
+0x07b2eb28u,0x032fb5c2u,0x9a86c57bu,0xa5d33708u,0xf2302887u,0xb223bfa5u,0xba02036au,0x5ced1682u,
+0x2b8acf1cu,0x92a779b4u,0xf0f307f2u,0xa14e69e2u,0xcd65daf4u,0xd50605beu,0x1fd13462u,0x8ac4a6feu,
+0x9d342e53u,0xa0a2f355u,0x32058ae1u,0x75a4f6ebu,0x390b83ecu,0xaa4060efu,0x065e719fu,0x51bd6e10u,
+0xf93e218au,0x3d96dd06u,0xaedd3e05u,0x464de6bdu,0xb591548du,0x0571c45du,0x6f0406d4u,0xff605015u,
+0x241998fbu,0x97d6bde9u,0xcc894043u,0x7767d99eu,0xbdb0e842u,0x8807898bu,0x38e7195bu,0xdb79c8eeu,
+0x47a17c0au,0xe97c420fu,0xc9f8841eu,0x00000000u,0x83098086u,0x48322bedu,0xac1e1170u,0x4e6c5a72u,
+0xfbfd0effu,0x560f8538u,0x1e3daed5u,0x27362d39u,0x640a0fd9u,0x21685ca6u,0xd19b5b54u,0x3a24362eu,
+0xb10c0a67u,0x0f9357e7u,0xd2b4ee96u,0x9e1b9b91u,0x4f80c0c5u,0xa261dc20u,0x695a774bu,0x161c121au,
+0x0ae293bau,0xe5c0a02au,0x433c22e0u,0x1d121b17u,0x0b0e090du,0xadf28bc7u,0xb92db6a8u,0xc8141ea9u,
+0x8557f119u,0x4caf7507u,0xbbee99ddu,0xfda37f60u,0x9ff70126u,0xbc5c72f5u,0xc544663bu,0x345bfb7eu,
+0x768b4329u,0xdccb23c6u,0x68b6edfcu,0x63b8e4f1u,0xcad731dcu,0x10426385u,0x40139722u,0x2084c611u,
+0x7d854a24u,0xf8d2bb3du,0x11aef932u,0x6dc729a1u,0x4b1d9e2fu,0xf3dcb230u,0xec0d8652u,0xd077c1e3u,
+0x6c2bb316u,0x99a970b9u,0xfa119448u,0x2247e964u,0xc4a8fc8cu,0x1aa0f03fu,0xd8567d2cu,0xef223390u,
+0xc787494eu,0xc1d938d1u,0xfe8ccaa2u,0x3698d40bu,0xcfa6f581u,0x28a57adeu,0x26dab78eu,0xa43fadbfu,
+0xe42c3a9du,0x0d507892u,0x9b6a5fccu,0x62547e46u,0xc2f68d13u,0xe890d8b8u,0x5e2e39f7u,0xf582c3afu,
+0xbe9f5d80u,0x7c69d093u,0xa96fd52du,0xb3cf2512u,0x3bc8ac99u,0xa710187du,0x6ee89c63u,0x7bdb3bbbu,
+0x09cd2678u,0xf46e5918u,0x01ec9ab7u,0xa8834f9au,0x65e6956eu,0x7eaaffe6u,0x0821bccfu,0xe6ef15e8u,
+0xd9bae79bu,0xce4a6f36u,0xd4ea9f09u,0xd629b07cu,0xaf31a4b2u,0x312a3f23u,0x30c6a594u,0xc035a266u,
+0x37744ebcu,0xa6fc82cau,0xb0e090d0u,0x1533a7d8u,0x4af10498u,0xf741ecdau,0x0e7fcd50u,0x2f1791f6u,
+0x8d764dd6u,0x4d43efb0u,0x54ccaa4du,0xdfe49604u,0xe39ed1b5u,0x1b4c6a88u,0xb8c12c1fu,0x7f466551u,
+0x049d5eeau,0x5d018c35u,0x73fa8774u,0x2efb0b41u,0x5ab3671du,0x5292dbd2u,0x33e91056u,0x136dd647u,
+0x8c9ad761u,0x7a37a10cu,0x8e59f814u,0x89eb133cu,0xeecea927u,0x35b761c9u,0xede11ce5u,0x3c7a47b1u,
+0x599cd2dfu,0x3f55f273u,0x791814ceu,0xbf73c737u,0xea53f7cdu,0x5b5ffdaau,0x14df3d6fu,0x867844dbu,
+0x81caaff3u,0x3eb968c4u,0x2c382434u,0x5fc2a340u,0x72161dc3u,0x0cbce225u,0x8b283c49u,0x41ff0d95u,
+0x7139a801u,0xde080cb3u,0x9cd8b4e4u,0x906456c1u,0x617bcb84u,0x70d532b6u,0x74486c5cu,0x42d0b857u,
+};
+
+static const uint32_t AES_TD2[256] = {
+0xa75051f4u,0x65537e41u,0xa4c31a17u,0x5e963a27u,0x6bcb3babu,0x45f11f9du,0x58abacfau,0x03934be3u,
+0xfa552030u,0x6df6ad76u,0x769188ccu,0x4c25f502u,0xd7fc4fe5u,0xcbd7c52au,0x44802635u,0xa38fb562u,
+0x5a49deb1u,0x1b6725bau,0x0e9845eau,0xc0e15dfeu,0x7502c32fu,0xf012814cu,0x97a38d46u,0xf9c66bd3u,
+0x5fe7038fu,0x9c951592u,0x7aebbf6du,0x59da9552u,0x832dd4beu,0x21d35874u,0x692949e0u,0xc8448ec9u,
+0x896a75c2u,0x7978f48eu,0x3e6b9958u,0x71dd27b9u,0x4fb6bee1u,0xad17f088u,0xac66c920u,0x3ab47dceu,
+0x4a1863dfu,0x3182e51au,0x33609751u,0x7f456253u,0x77e0b164u,0xae84bb6bu,0xa01cfe81u,0x2b94f908u,
+0x68587048u,0xfd198f45u,0x6c8794deu,0xf8b7527bu,0xd323ab73u,0x02e2724bu,0x8f57e31fu,0xab2a6655u,
+0x2807b2ebu,0xc2032fb5u,0x7b9a86c5u,0x08a5d337u,0x87f23028u,0xa5b223bfu,0x6aba0203u,0x825ced16u,
+0x1c2b8acfu,0xb492a779u,0xf2f0f307u,0xe2a14e69u,0xf4cd65dau,0xbed50605u,0x621fd134u,0xfe8ac4a6u,
+0x539d342eu,0x55a0a2f3u,0xe132058au,0xeb75a4f6u,0xec390b83u,0xefaa4060u,0x9f065e71u,0x1051bd6eu,
+0x8af93e21u,0x063d96ddu,0x05aedd3eu,0xbd464de6u,0x8db59154u,0x5d0571c4u,0xd46f0406u,0x15ff6050u,
+0xfb241998u,0xe997d6bdu,0x43cc8940u,0x9e7767d9u,0x42bdb0e8u,0x8b880789u,0x5b38e719u,0xeedb79c8u,
+0x0a47a17cu,0x0fe97c42u,0x1ec9f884u,0x00000000u,0x86830980u,0xed48322bu,0x70ac1e11u,0x724e6c5au,
+0xfffbfd0eu,0x38560f85u,0xd51e3daeu,0x3927362du,0xd9640a0fu,0xa621685cu,0x54d19b5bu,0x2e3a2436u,
+0x67b10c0au,0xe70f9357u,0x96d2b4eeu,0x919e1b9bu,0xc54f80c0u,0x20a261dcu,0x4b695a77u,0x1a161c12u,
+0xba0ae293u,0x2ae5c0a0u,0xe0433c22u,0x171d121bu,0x0d0b0e09u,0xc7adf28bu,0xa8b92db6u,0xa9c8141eu,
+0x198557f1u,0x074caf75u,0xddbbee99u,0x60fda37fu,0x269ff701u,0xf5bc5c72u,0x3bc54466u,0x7e345bfbu,
+0x29768b43u,0xc6dccb23u,0xfc68b6edu,0xf163b8e4u,0xdccad731u,0x85104263u,0x22401397u,0x112084c6u,
+0x247d854au,0x3df8d2bbu,0x3211aef9u,0xa16dc729u,0x2f4b1d9eu,0x30f3dcb2u,0x52ec0d86u,0xe3d077c1u,
+0x166c2bb3u,0xb999a970u,0x48fa1194u,0x642247e9u,0x8cc4a8fcu,0x3f1aa0f0u,0x2cd8567du,0x90ef2233u,
+0x4ec78749u,0xd1c1d938u,0xa2fe8ccau,0x0b3698d4u,0x81cfa6f5u,0xde28a57au,0x8e26dab7u,0xbfa43fadu,
+0x9de42c3au,0x920d5078u,0xcc9b6a5fu,0x4662547eu,0x13c2f68du,0xb8e890d8u,0xf75e2e39u,0xaff582c3u,
+0x80be9f5du,0x937c69d0u,0x2da96fd5u,0x12b3cf25u,0x993bc8acu,0x7da71018u,0x636ee89cu,0xbb7bdb3bu,
+0x7809cd26u,0x18f46e59u,0xb701ec9au,0x9aa8834fu,0x6e65e695u,0xe67eaaffu,0xcf0821bcu,0xe8e6ef15u,
+0x9bd9bae7u,0x36ce4a6fu,0x09d4ea9fu,0x7cd629b0u,0xb2af31a4u,0x23312a3fu,0x9430c6a5u,0x66c035a2u,
+0xbc37744eu,0xcaa6fc82u,0xd0b0e090u,0xd81533a7u,0x984af104u,0xdaf741ecu,0x500e7fcdu,0xf62f1791u,
+0xd68d764du,0xb04d43efu,0x4d54ccaau,0x04dfe496u,0xb5e39ed1u,0x881b4c6au,0x1fb8c12cu,0x517f4665u,
+0xea049d5eu,0x355d018cu,0x7473fa87u,0x412efb0bu,0x1d5ab367u,0xd25292dbu,0x5633e910u,0x47136dd6u,
+0x618c9ad7u,0x0c7a37a1u,0x148e59f8u,0x3c89eb13u,0x27eecea9u,0xc935b761u,0xe5ede11cu,0xb13c7a47u,
+0xdf599cd2u,0x733f55f2u,0xce791814u,0x37bf73c7u,0xcdea53f7u,0xaa5b5ffdu,0x6f14df3du,0xdb867844u,
+0xf381caafu,0xc43eb968u,0x342c3824u,0x405fc2a3u,0xc372161du,0x250cbce2u,0x498b283cu,0x9541ff0du,
+0x017139a8u,0xb3de080cu,0xe49cd8b4u,0xc1906456u,0x84617bcbu,0xb670d532u,0x5c74486cu,0x5742d0b8u,
+};
+
+static const uint32_t AES_TD3[256] = {
+0xf4a75051u,0x4165537eu,0x17a4c31au,0x275e963au,0xab6bcb3bu,0x9d45f11fu,0xfa58abacu,0xe303934bu,
+0x30fa5520u,0x766df6adu,0xcc769188u,0x024c25f5u,0xe5d7fc4fu,0x2acbd7c5u,0x35448026u,0x62a38fb5u,
+0xb15a49deu,0xba1b6725u,0xea0e9845u,0xfec0e15du,0x2f7502c3u,0x4cf01281u,0x4697a38du,0xd3f9c66bu,
+0x8f5fe703u,0x929c9515u,0x6d7aebbfu,0x5259da95u,0xbe832dd4u,0x7421d358u,0xe0692949u,0xc9c8448eu,
+0xc2896a75u,0x8e7978f4u,0x583e6b99u,0xb971dd27u,0xe14fb6beu,0x88ad17f0u,0x20ac66c9u,0xce3ab47du,
+0xdf4a1863u,0x1a3182e5u,0x51336097u,0x537f4562u,0x6477e0b1u,0x6bae84bbu,0x81a01cfeu,0x082b94f9u,
+0x48685870u,0x45fd198fu,0xde6c8794u,0x7bf8b752u,0x73d323abu,0x4b02e272u,0x1f8f57e3u,0x55ab2a66u,
+0xeb2807b2u,0xb5c2032fu,0xc57b9a86u,0x3708a5d3u,0x2887f230u,0xbfa5b223u,0x036aba02u,0x16825cedu,
+0xcf1c2b8au,0x79b492a7u,0x07f2f0f3u,0x69e2a14eu,0xdaf4cd65u,0x05bed506u,0x34621fd1u,0xa6fe8ac4u,
+0x2e539d34u,0xf355a0a2u,0x8ae13205u,0xf6eb75a4u,0x83ec390bu,0x60efaa40u,0x719f065eu,0x6e1051bdu,
+0x218af93eu,0xdd063d96u,0x3e05aeddu,0xe6bd464du,0x548db591u,0xc45d0571u,0x06d46f04u,0x5015ff60u,
+0x98fb2419u,0xbde997d6u,0x4043cc89u,0xd99e7767u,0xe842bdb0u,0x898b8807u,0x195b38e7u,0xc8eedb79u,
+0x7c0a47a1u,0x420fe97cu,0x841ec9f8u,0x00000000u,0x80868309u,0x2bed4832u,0x1170ac1eu,0x5a724e6cu,
+0x0efffbfdu,0x8538560fu,0xaed51e3du,0x2d392736u,0x0fd9640au,0x5ca62168u,0x5b54d19bu,0x362e3a24u,
+0x0a67b10cu,0x57e70f93u,0xee96d2b4u,0x9b919e1bu,0xc0c54f80u,0xdc20a261u,0x774b695au,0x121a161cu,
+0x93ba0ae2u,0xa02ae5c0u,0x22e0433cu,0x1b171d12u,0x090d0b0eu,0x8bc7adf2u,0xb6a8b92du,0x1ea9c814u,
+0xf1198557u,0x75074cafu,0x99ddbbeeu,0x7f60fda3u,0x01269ff7u,0x72f5bc5cu,0x663bc544u,0xfb7e345bu,
+0x4329768bu,0x23c6dccbu,0xedfc68b6u,0xe4f163b8u,0x31dccad7u,0x63851042u,0x97224013u,0xc6112084u,
+0x4a247d85u,0xbb3df8d2u,0xf93211aeu,0x29a16dc7u,0x9e2f4b1du,0xb230f3dcu,0x8652ec0du,0xc1e3d077u,
+0xb3166c2bu,0x70b999a9u,0x9448fa11u,0xe9642247u,0xfc8cc4a8u,0xf03f1aa0u,0x7d2cd856u,0x3390ef22u,
+0x494ec787u,0x38d1c1d9u,0xcaa2fe8cu,0xd40b3698u,0xf581cfa6u,0x7ade28a5u,0xb78e26dau,0xadbfa43fu,
+0x3a9de42cu,0x78920d50u,0x5fcc9b6au,0x7e466254u,0x8d13c2f6u,0xd8b8e890u,0x39f75e2eu,0xc3aff582u,
+0x5d80be9fu,0xd0937c69u,0xd52da96fu,0x2512b3cfu,0xac993bc8u,0x187da710u,0x9c636ee8u,0x3bbb7bdbu,
+0x267809cdu,0x5918f46eu,0x9ab701ecu,0x4f9aa883u,0x956e65e6u,0xffe67eaau,0xbccf0821u,0x15e8e6efu,
+0xe79bd9bau,0x6f36ce4au,0x9f09d4eau,0xb07cd629u,0xa4b2af31u,0x3f23312au,0xa59430c6u,0xa266c035u,
+0x4ebc3774u,0x82caa6fcu,0x90d0b0e0u,0xa7d81533u,0x04984af1u,0xecdaf741u,0xcd500e7fu,0x91f62f17u,
+0x4dd68d76u,0xefb04d43u,0xaa4d54ccu,0x9604dfe4u,0xd1b5e39eu,0x6a881b4cu,0x2c1fb8c1u,0x65517f46u,
+0x5eea049du,0x8c355d01u,0x877473fau,0x0b412efbu,0x671d5ab3u,0xdbd25292u,0x105633e9u,0xd647136du,
+0xd7618c9au,0xa10c7a37u,0xf8148e59u,0x133c89ebu,0xa927eeceu,0x61c935b7u,0x1ce5ede1u,0x47b13c7au,
+0xd2df599cu,0xf2733f55u,0x14ce7918u,0xc737bf73u,0xf7cdea53u,0xfdaa5b5fu,0x3d6f14dfu,0x44db8678u,
+0xaff381cau,0x68c43eb9u,0x24342c38u,0xa3405fc2u,0x1dc37216u,0xe2250cbcu,0x3c498b28u,0x0d9541ffu,
+0xa8017139u,0x0cb3de08u,0xb4e49cd8u,0x56c19064u,0xcb84617bu,0x32b670d5u,0x6c5c7448u,0xb85742d0u,
+};
 /* ---------------------------------------------------------------------------
  * Portable fast AES-128 (T-tables + Equivalent Inverse Cipher)
  * -----------------------------------------------------------------------*/
@@ -339,9 +549,9 @@ static void aes128_prepare_dec_sw(const uint8_t rk[176], uint32_t dw[44])
         for (int c = 0; c < 4; c++) {
             uint32_t v = be32(p + c * 4);
             o[c] = AES_TD0[AES_SBOX[(v >> 24) & 0xFF]] ^
-                   ror32(AES_TD0[AES_SBOX[(v >> 16) & 0xFF]], 8) ^
-                   ror32(AES_TD0[AES_SBOX[(v >>  8) & 0xFF]], 16) ^
-                   ror32(AES_TD0[AES_SBOX[ v        & 0xFF]], 24);
+                   AES_TD1[AES_SBOX[(v >> 16) & 0xFF]] ^
+                   AES_TD2[AES_SBOX[(v >>  8) & 0xFF]] ^
+                   AES_TD3[AES_SBOX[ v        & 0xFF]];
         }
     }
     for (int i = 0; i < 4; i++) dw[40 + i] = be32(rk + i * 4);
@@ -356,14 +566,14 @@ static EDAT_FORCEINLINE void aes128_encrypt_rounds_sw(const uint32_t w[44],
 {
     for (int r = 1; r <= 9; r++) {
         const uint32_t* k = w + r * 4;
-        uint32_t t0 = AES_TE0[(s0 >> 24) & 0xFF] ^ ror32(AES_TE0[(s1 >> 16) & 0xFF], 8) ^
-                      ror32(AES_TE0[(s2 >>  8) & 0xFF], 16) ^ ror32(AES_TE0[s3 & 0xFF], 24) ^ k[0];
-        uint32_t t1 = AES_TE0[(s1 >> 24) & 0xFF] ^ ror32(AES_TE0[(s2 >> 16) & 0xFF], 8) ^
-                      ror32(AES_TE0[(s3 >>  8) & 0xFF], 16) ^ ror32(AES_TE0[s0 & 0xFF], 24) ^ k[1];
-        uint32_t t2 = AES_TE0[(s2 >> 24) & 0xFF] ^ ror32(AES_TE0[(s3 >> 16) & 0xFF], 8) ^
-                      ror32(AES_TE0[(s0 >>  8) & 0xFF], 16) ^ ror32(AES_TE0[s1 & 0xFF], 24) ^ k[2];
-        uint32_t t3 = AES_TE0[(s3 >> 24) & 0xFF] ^ ror32(AES_TE0[(s0 >> 16) & 0xFF], 8) ^
-                      ror32(AES_TE0[(s1 >>  8) & 0xFF], 16) ^ ror32(AES_TE0[s2 & 0xFF], 24) ^ k[3];
+        uint32_t t0 = AES_TE0[(s0 >> 24) & 0xFF] ^ AES_TE1[(s1 >> 16) & 0xFF] ^
+                      AES_TE2[(s2 >>  8) & 0xFF] ^ AES_TE3[s3 & 0xFF] ^ k[0];
+        uint32_t t1 = AES_TE0[(s1 >> 24) & 0xFF] ^ AES_TE1[(s2 >> 16) & 0xFF] ^
+                      AES_TE2[(s3 >>  8) & 0xFF] ^ AES_TE3[s0 & 0xFF] ^ k[1];
+        uint32_t t2 = AES_TE0[(s2 >> 24) & 0xFF] ^ AES_TE1[(s3 >> 16) & 0xFF] ^
+                      AES_TE2[(s0 >>  8) & 0xFF] ^ AES_TE3[s1 & 0xFF] ^ k[2];
+        uint32_t t3 = AES_TE0[(s3 >> 24) & 0xFF] ^ AES_TE1[(s0 >> 16) & 0xFF] ^
+                      AES_TE2[(s1 >>  8) & 0xFF] ^ AES_TE3[s2 & 0xFF] ^ k[3];
         s0 = t0; s1 = t1; s2 = t2; s3 = t3;
     }
     const uint32_t* kf = w + 40;
@@ -383,14 +593,14 @@ static EDAT_FORCEINLINE void aes128_decrypt_rounds_sw(const uint32_t dw[44],
 {
     for (int r = 1; r <= 9; r++) {
         const uint32_t* k = dw + r * 4;
-        uint32_t t0 = AES_TD0[(s0 >> 24) & 0xFF] ^ ror32(AES_TD0[(s3 >> 16) & 0xFF], 8) ^
-                      ror32(AES_TD0[(s2 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[s1 & 0xFF], 24) ^ k[0];
-        uint32_t t1 = AES_TD0[(s1 >> 24) & 0xFF] ^ ror32(AES_TD0[(s0 >> 16) & 0xFF], 8) ^
-                      ror32(AES_TD0[(s3 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[s2 & 0xFF], 24) ^ k[1];
-        uint32_t t2 = AES_TD0[(s2 >> 24) & 0xFF] ^ ror32(AES_TD0[(s1 >> 16) & 0xFF], 8) ^
-                      ror32(AES_TD0[(s0 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[s3 & 0xFF], 24) ^ k[2];
-        uint32_t t3 = AES_TD0[(s3 >> 24) & 0xFF] ^ ror32(AES_TD0[(s2 >> 16) & 0xFF], 8) ^
-                      ror32(AES_TD0[(s1 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[s0 & 0xFF], 24) ^ k[3];
+        uint32_t t0 = AES_TD0[(s0 >> 24) & 0xFF] ^ AES_TD1[(s3 >> 16) & 0xFF] ^
+                      AES_TD2[(s2 >>  8) & 0xFF] ^ AES_TD3[s1 & 0xFF] ^ k[0];
+        uint32_t t1 = AES_TD0[(s1 >> 24) & 0xFF] ^ AES_TD1[(s0 >> 16) & 0xFF] ^
+                      AES_TD2[(s3 >>  8) & 0xFF] ^ AES_TD3[s2 & 0xFF] ^ k[1];
+        uint32_t t2 = AES_TD0[(s2 >> 24) & 0xFF] ^ AES_TD1[(s1 >> 16) & 0xFF] ^
+                      AES_TD2[(s0 >>  8) & 0xFF] ^ AES_TD3[s3 & 0xFF] ^ k[2];
+        uint32_t t3 = AES_TD0[(s3 >> 24) & 0xFF] ^ AES_TD1[(s2 >> 16) & 0xFF] ^
+                      AES_TD2[(s1 >>  8) & 0xFF] ^ AES_TD3[s0 & 0xFF] ^ k[3];
         s0 = t0; s1 = t1; s2 = t2; s3 = t3;
     }
     const uint32_t* kf = dw + 40;
@@ -443,22 +653,22 @@ static EDAT_FORCEINLINE void aes128_decrypt2_sw(const uint32_t dw[44],
     uint32_t b2 = b[2] ^ dw[2], b3 = b[3] ^ dw[3];
     for (int r = 1; r <= 9; r++) {
         const uint32_t* k = dw + r * 4;
-        uint32_t ta0 = AES_TD0[(a0 >> 24) & 0xFF] ^ ror32(AES_TD0[(a3 >> 16) & 0xFF], 8) ^
-                       ror32(AES_TD0[(a2 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[a1 & 0xFF], 24) ^ k[0];
-        uint32_t tb0 = AES_TD0[(b0 >> 24) & 0xFF] ^ ror32(AES_TD0[(b3 >> 16) & 0xFF], 8) ^
-                       ror32(AES_TD0[(b2 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[b1 & 0xFF], 24) ^ k[0];
-        uint32_t ta1 = AES_TD0[(a1 >> 24) & 0xFF] ^ ror32(AES_TD0[(a0 >> 16) & 0xFF], 8) ^
-                       ror32(AES_TD0[(a3 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[a2 & 0xFF], 24) ^ k[1];
-        uint32_t tb1 = AES_TD0[(b1 >> 24) & 0xFF] ^ ror32(AES_TD0[(b0 >> 16) & 0xFF], 8) ^
-                       ror32(AES_TD0[(b3 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[b2 & 0xFF], 24) ^ k[1];
-        uint32_t ta2 = AES_TD0[(a2 >> 24) & 0xFF] ^ ror32(AES_TD0[(a1 >> 16) & 0xFF], 8) ^
-                       ror32(AES_TD0[(a0 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[a3 & 0xFF], 24) ^ k[2];
-        uint32_t tb2 = AES_TD0[(b2 >> 24) & 0xFF] ^ ror32(AES_TD0[(b1 >> 16) & 0xFF], 8) ^
-                       ror32(AES_TD0[(b0 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[b3 & 0xFF], 24) ^ k[2];
-        uint32_t ta3 = AES_TD0[(a3 >> 24) & 0xFF] ^ ror32(AES_TD0[(a2 >> 16) & 0xFF], 8) ^
-                       ror32(AES_TD0[(a1 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[a0 & 0xFF], 24) ^ k[3];
-        uint32_t tb3 = AES_TD0[(b3 >> 24) & 0xFF] ^ ror32(AES_TD0[(b2 >> 16) & 0xFF], 8) ^
-                       ror32(AES_TD0[(b1 >>  8) & 0xFF], 16) ^ ror32(AES_TD0[b0 & 0xFF], 24) ^ k[3];
+        uint32_t ta0 = AES_TD0[(a0 >> 24) & 0xFF] ^ AES_TD1[(a3 >> 16) & 0xFF] ^
+                       AES_TD2[(a2 >>  8) & 0xFF] ^ AES_TD3[a1 & 0xFF] ^ k[0];
+        uint32_t tb0 = AES_TD0[(b0 >> 24) & 0xFF] ^ AES_TD1[(b3 >> 16) & 0xFF] ^
+                       AES_TD2[(b2 >>  8) & 0xFF] ^ AES_TD3[b1 & 0xFF] ^ k[0];
+        uint32_t ta1 = AES_TD0[(a1 >> 24) & 0xFF] ^ AES_TD1[(a0 >> 16) & 0xFF] ^
+                       AES_TD2[(a3 >>  8) & 0xFF] ^ AES_TD3[a2 & 0xFF] ^ k[1];
+        uint32_t tb1 = AES_TD0[(b1 >> 24) & 0xFF] ^ AES_TD1[(b0 >> 16) & 0xFF] ^
+                       AES_TD2[(b3 >>  8) & 0xFF] ^ AES_TD3[b2 & 0xFF] ^ k[1];
+        uint32_t ta2 = AES_TD0[(a2 >> 24) & 0xFF] ^ AES_TD1[(a1 >> 16) & 0xFF] ^
+                       AES_TD2[(a0 >>  8) & 0xFF] ^ AES_TD3[a3 & 0xFF] ^ k[2];
+        uint32_t tb2 = AES_TD0[(b2 >> 24) & 0xFF] ^ AES_TD1[(b1 >> 16) & 0xFF] ^
+                       AES_TD2[(b0 >>  8) & 0xFF] ^ AES_TD3[b3 & 0xFF] ^ k[2];
+        uint32_t ta3 = AES_TD0[(a3 >> 24) & 0xFF] ^ AES_TD1[(a2 >> 16) & 0xFF] ^
+                       AES_TD2[(a1 >>  8) & 0xFF] ^ AES_TD3[a0 & 0xFF] ^ k[3];
+        uint32_t tb3 = AES_TD0[(b3 >> 24) & 0xFF] ^ AES_TD1[(b2 >> 16) & 0xFF] ^
+                       AES_TD2[(b1 >>  8) & 0xFF] ^ AES_TD3[b0 & 0xFF] ^ k[3];
         a0 = ta0; a1 = ta1; a2 = ta2; a3 = ta3;
         b0 = tb0; b1 = tb1; b2 = tb2; b3 = tb3;
     }
@@ -561,6 +771,17 @@ static void cmac_shift_left(const uint8_t in[16], uint8_t out[16])
     (x0) = _co0; (x1) = _co1; (x2) = _co2; (x3) = _co3; \
 } while (0)
 
+/* Same CMAC step when the block words have already been byte-swapped for the
+ * CBC decrypt pass, so the shared ciphertext is loaded/converted once. */
+#define AES_CMAC_STEP_W(w, b0, b1, b2, b3, x0, x1, x2, x3) do { \
+    uint32_t _co0, _co1, _co2, _co3; \
+    aes128_encrypt_rounds_sw((w), \
+        ((x0) ^ (b0)) ^ (w)[0], ((x1) ^ (b1)) ^ (w)[1], \
+        ((x2) ^ (b2)) ^ (w)[2], ((x3) ^ (b3)) ^ (w)[3], \
+        &_co0, &_co1, &_co2, &_co3); \
+    (x0) = _co0; (x1) = _co1; (x2) = _co2; (x3) = _co3; \
+} while (0)
+
 static void aes128_cmac_rk_sw(const uint8_t rk[176], const uint8_t* msg, size_t len, uint8_t mac[16])
 {
     uint32_t w[44];
@@ -629,36 +850,31 @@ static void aes128_cmac_cbc_rk_sw(const uint8_t rk[176], const uint8_t iv[16],
     uint32_t p2 = be32(iv +  8), p3 = be32(iv + 12);
     size_t i = 0;
 
-    for (; i + 4 <= prefix; i += 4) {
-        const uint8_t* q = in + i * 16;
-        AES_CMAC_STEP_SW(w, q +  0, x0, x1, x2, x3);
-        AES_CMAC_STEP_SW(w, q + 16, x0, x1, x2, x3);
-        AES_CMAC_STEP_SW(w, q + 32, x0, x1, x2, x3);
-        AES_CMAC_STEP_SW(w, q + 48, x0, x1, x2, x3);
-        for (int half = 0; half < 2; half++) {
-            const uint8_t* h = q + half * 32;
-            uint32_t c0 = be32(h +  0), c1 = be32(h +  4), c2 = be32(h +  8), c3 = be32(h + 12);
-            uint32_t d0 = be32(h + 16), d1 = be32(h + 20), d2 = be32(h + 24), d3 = be32(h + 28);
-            uint32_t a[4] = { c0, c1, c2, c3 };
-            uint32_t b[4] = { d0, d1, d2, d3 };
-            aes128_decrypt2_sw(dw, a, b);
-            uint8_t* o = out + (i + (size_t)half * 2) * 16;
-            put_be32(o +  0, a[0] ^ p0);
-            put_be32(o +  4, a[1] ^ p1);
-            put_be32(o +  8, a[2] ^ p2);
-            put_be32(o + 12, a[3] ^ p3);
-            put_be32(o + 16, b[0] ^ c0);
-            put_be32(o + 20, b[1] ^ c1);
-            put_be32(o + 24, b[2] ^ c2);
-            put_be32(o + 28, b[3] ^ c3);
-            p0 = d0; p1 = d1; p2 = d2; p3 = d3;
-        }
-    }
-
-    for (; i < prefix; i++) {
+    for (; i + 2 <= prefix; i += 2) {
         const uint8_t* q = in + i * 16;
         uint32_t c0 = be32(q +  0), c1 = be32(q +  4), c2 = be32(q +  8), c3 = be32(q + 12);
-        AES_CMAC_STEP_SW(w, q, x0, x1, x2, x3);
+        uint32_t d0 = be32(q + 16), d1 = be32(q + 20), d2 = be32(q + 24), d3 = be32(q + 28);
+        AES_CMAC_STEP_W(w, c0, c1, c2, c3, x0, x1, x2, x3);
+        AES_CMAC_STEP_W(w, d0, d1, d2, d3, x0, x1, x2, x3);
+        uint32_t a[4] = { c0, c1, c2, c3 };
+        uint32_t b[4] = { d0, d1, d2, d3 };
+        aes128_decrypt2_sw(dw, a, b);
+        uint8_t* o = out + i * 16;
+        put_be32(o +  0, a[0] ^ p0);
+        put_be32(o +  4, a[1] ^ p1);
+        put_be32(o +  8, a[2] ^ p2);
+        put_be32(o + 12, a[3] ^ p3);
+        put_be32(o + 16, b[0] ^ c0);
+        put_be32(o + 20, b[1] ^ c1);
+        put_be32(o + 24, b[2] ^ c2);
+        put_be32(o + 28, b[3] ^ c3);
+        p0 = d0; p1 = d1; p2 = d2; p3 = d3;
+    }
+
+    if (i < prefix) {
+        const uint8_t* q = in + i * 16;
+        uint32_t c0 = be32(q +  0), c1 = be32(q +  4), c2 = be32(q +  8), c3 = be32(q + 12);
+        AES_CMAC_STEP_W(w, c0, c1, c2, c3, x0, x1, x2, x3);
         uint32_t o0, o1, o2, o3;
         aes128_decrypt_rounds_sw(dw,
             c0 ^ dw[0], c1 ^ dw[1], c2 ^ dw[2], c3 ^ dw[3],
@@ -756,6 +972,37 @@ static EDAT_FORCEINLINE __m128i aes128_enc_m128(const __m128i k[11], __m128i x)
     x = _mm_aesenc_si128(x, k[8]);
     x = _mm_aesenc_si128(x, k[9]);
     return _mm_aesenclast_si128(x, k[10]);
+}
+
+/* One AES encryption round pair and one inverse-cipher round pair issued
+ * together.  In the fused CMAC+CBC loop the CMAC chain is latency-bound on
+ * AESENC while the CBC blocks are independent, so pairing the two chains lets
+ * out-of-order cores execute the CBC AESDEC work in the CMAC shadow. */
+EDAT_TARGET_AES
+static EDAT_FORCEINLINE __m128i aes128_enc_dec_m128(const __m128i k[11], __m128i x,
+                                                    const __m128i d[11], __m128i s,
+                                                    __m128i* dec_out)
+{
+    x = _mm_xor_si128(x, k[0]);
+    s = _mm_xor_si128(s, d[0]);
+#define EDAT_AES_ENC_DEC_PAIR(r) do { \
+        x = _mm_aesenc_si128(x, k[r]); \
+        s = _mm_aesdec_si128(s, d[r]); \
+    } while (0)
+    EDAT_AES_ENC_DEC_PAIR(1);
+    EDAT_AES_ENC_DEC_PAIR(2);
+    EDAT_AES_ENC_DEC_PAIR(3);
+    EDAT_AES_ENC_DEC_PAIR(4);
+    EDAT_AES_ENC_DEC_PAIR(5);
+    EDAT_AES_ENC_DEC_PAIR(6);
+    EDAT_AES_ENC_DEC_PAIR(7);
+    EDAT_AES_ENC_DEC_PAIR(8);
+    EDAT_AES_ENC_DEC_PAIR(9);
+#undef EDAT_AES_ENC_DEC_PAIR
+    x = _mm_aesenclast_si128(x, k[10]);
+    s = _mm_aesdeclast_si128(s, d[10]);
+    *dec_out = s;
+    return x;
 }
 
 EDAT_TARGET_AES
@@ -929,61 +1176,39 @@ static void aes128_cmac_cbc_rk_hw(const uint8_t rk[176], const uint8_t iv[16],
     const size_t prefix = n - 1;
 
     __m128i x = _mm_setzero_si128();
-    __m128i prev = _mm_loadu_si128((const __m128i*)iv);
-    size_t i = 0;
+    __m128i cbc_chain = _mm_loadu_si128((const __m128i*)iv);
 
-    for (; i + 4 <= prefix; i += 4) {
-        __m128i c0 = _mm_loadu_si128((const __m128i*)(in + (i + 0) * 16));
-        __m128i c1 = _mm_loadu_si128((const __m128i*)(in + (i + 1) * 16));
-        __m128i c2 = _mm_loadu_si128((const __m128i*)(in + (i + 2) * 16));
-        __m128i c3 = _mm_loadu_si128((const __m128i*)(in + (i + 3) * 16));
+    if (prefix != 0) {
+        __m128i prev_ct = _mm_loadu_si128((const __m128i*)in);
+        x = aes128_enc_m128(k, _mm_xor_si128(x, prev_ct));
 
-        x = aes128_enc_m128(k, _mm_xor_si128(x, c0));
-        x = aes128_enc_m128(k, _mm_xor_si128(x, c1));
-        x = aes128_enc_m128(k, _mm_xor_si128(x, c2));
-        x = aes128_enc_m128(k, _mm_xor_si128(x, c3));
-
-        __m128i s0 = _mm_xor_si128(c0, d[0]);
-        __m128i s1 = _mm_xor_si128(c1, d[0]);
-        __m128i s2 = _mm_xor_si128(c2, d[0]);
-        __m128i s3 = _mm_xor_si128(c3, d[0]);
-        for (int r = 1; r <= 9; r++) {
-            __m128i dk = d[r];
-            s0 = _mm_aesdec_si128(s0, dk);
-            s1 = _mm_aesdec_si128(s1, dk);
-            s2 = _mm_aesdec_si128(s2, dk);
-            s3 = _mm_aesdec_si128(s3, dk);
+        /* Software-pipeline adjacent blocks: CMAC over block i is issued with
+         * the CBC decryption of block i-1, hiding the inverse-cipher chain
+         * behind the serial CMAC recurrence. */
+        for (size_t i = 1; i < prefix; i++) {
+            __m128i ci = _mm_loadu_si128((const __m128i*)(in + i * 16));
+            __m128i dec;
+            x = aes128_enc_dec_m128(k, _mm_xor_si128(x, ci), d, prev_ct, &dec);
+            _mm_storeu_si128((__m128i*)(out + (i - 1) * 16),
+                             _mm_xor_si128(dec, cbc_chain));
+            cbc_chain = prev_ct;
+            prev_ct = ci;
         }
-        s0 = _mm_xor_si128(_mm_aesdeclast_si128(s0, d[10]), prev);
-        s1 = _mm_xor_si128(_mm_aesdeclast_si128(s1, d[10]), c0);
-        s2 = _mm_xor_si128(_mm_aesdeclast_si128(s2, d[10]), c1);
-        s3 = _mm_xor_si128(_mm_aesdeclast_si128(s3, d[10]), c2);
-        prev = c3;
 
-        _mm_storeu_si128((__m128i*)(out + (i + 0) * 16), s0);
-        _mm_storeu_si128((__m128i*)(out + (i + 1) * 16), s1);
-        _mm_storeu_si128((__m128i*)(out + (i + 2) * 16), s2);
-        _mm_storeu_si128((__m128i*)(out + (i + 3) * 16), s3);
-    }
-
-    for (; i < prefix; i++) {
-        __m128i c = _mm_loadu_si128((const __m128i*)(in + i * 16));
-        x = aes128_enc_m128(k, _mm_xor_si128(x, c));
-        __m128i s = _mm_xor_si128(c, d[0]);
+        __m128i s = _mm_xor_si128(prev_ct, d[0]);
         for (int r = 1; r <= 9; r++) s = _mm_aesdec_si128(s, d[r]);
-        s = _mm_xor_si128(_mm_aesdeclast_si128(s, d[10]), prev);
-        prev = c;
-        _mm_storeu_si128((__m128i*)(out + i * 16), s);
+        s = _mm_xor_si128(_mm_aesdeclast_si128(s, d[10]), cbc_chain);
+        _mm_storeu_si128((__m128i*)(out + (prefix - 1) * 16), s);
+        cbc_chain = prev_ct;
     }
 
     if (complete) {
         __m128i c = _mm_loadu_si128((const __m128i*)(in + prefix * 16));
         __m128i last = _mm_xor_si128(c, _mm_loadu_si128((const __m128i*)K1));
-        x = aes128_enc_m128(k, _mm_xor_si128(x, last));
-        __m128i s = _mm_xor_si128(c, d[0]);
-        for (int r = 1; r <= 9; r++) s = _mm_aesdec_si128(s, d[r]);
-        s = _mm_xor_si128(_mm_aesdeclast_si128(s, d[10]), prev);
-        _mm_storeu_si128((__m128i*)(out + prefix * 16), s);
+        __m128i dec;
+        x = aes128_enc_dec_m128(k, _mm_xor_si128(x, last), d, c, &dec);
+        _mm_storeu_si128((__m128i*)(out + prefix * 16),
+                         _mm_xor_si128(dec, cbc_chain));
     } else {
         uint8_t blk[16];
         const size_t rem = len & 15;
@@ -1020,6 +1245,35 @@ static EDAT_FORCEINLINE uint8x16_t aes128_dec_m128_arm(const uint8x16_t d[11], u
     for (int r = 1; r <= 9; r++)
         x = vaesdq_u8(vaesimcq_u8(x), d[r]);
     return veorq_u8(x, d[10]);
+}
+
+EDAT_TARGET_AES
+static EDAT_FORCEINLINE uint8x16_t aes128_enc_dec_m128_arm(const uint8x16_t k[11],
+                                                           uint8x16_t x,
+                                                           const uint8x16_t d[11],
+                                                           uint8x16_t s,
+                                                           uint8x16_t* dec_out)
+{
+    x = vaeseq_u8(x, k[0]);
+    s = vaesdq_u8(s, d[0]);
+#define EDAT_ARM_AES_ENC_DEC_PAIR(r) do { \
+        x = vaeseq_u8(vaesmcq_u8(x), k[r]); \
+        s = vaesdq_u8(vaesimcq_u8(s), d[r]); \
+    } while (0)
+    EDAT_ARM_AES_ENC_DEC_PAIR(1);
+    EDAT_ARM_AES_ENC_DEC_PAIR(2);
+    EDAT_ARM_AES_ENC_DEC_PAIR(3);
+    EDAT_ARM_AES_ENC_DEC_PAIR(4);
+    EDAT_ARM_AES_ENC_DEC_PAIR(5);
+    EDAT_ARM_AES_ENC_DEC_PAIR(6);
+    EDAT_ARM_AES_ENC_DEC_PAIR(7);
+    EDAT_ARM_AES_ENC_DEC_PAIR(8);
+    EDAT_ARM_AES_ENC_DEC_PAIR(9);
+#undef EDAT_ARM_AES_ENC_DEC_PAIR
+    x = veorq_u8(x, k[10]);
+    s = veorq_u8(s, d[10]);
+    *dec_out = s;
+    return x;
 }
 
 EDAT_TARGET_AES
@@ -1166,59 +1420,35 @@ static void aes128_cmac_cbc_rk_hw(const uint8_t rk[176], const uint8_t iv[16],
     const size_t prefix = n - 1;
 
     uint8x16_t x = vdupq_n_u8(0);
-    uint8x16_t prev = vld1q_u8(iv);
-    size_t i = 0;
-    for (; i + 4 <= prefix; i += 4) {
-        uint8x16_t c0 = vld1q_u8(in + (i + 0) * 16);
-        uint8x16_t c1 = vld1q_u8(in + (i + 1) * 16);
-        uint8x16_t c2 = vld1q_u8(in + (i + 2) * 16);
-        uint8x16_t c3 = vld1q_u8(in + (i + 3) * 16);
-        x = aes128_enc_m128_arm(k, veorq_u8(x, c0));
-        x = aes128_enc_m128_arm(k, veorq_u8(x, c1));
-        x = aes128_enc_m128_arm(k, veorq_u8(x, c2));
-        x = aes128_enc_m128_arm(k, veorq_u8(x, c3));
+    uint8x16_t cbc_chain = vld1q_u8(iv);
 
-        uint8x16_t s0 = vaesdq_u8(c0, d[0]);
-        uint8x16_t s1 = vaesdq_u8(c1, d[0]);
-        uint8x16_t s2 = vaesdq_u8(c2, d[0]);
-        uint8x16_t s3 = vaesdq_u8(c3, d[0]);
-        for (int r = 1; r <= 9; r++) {
-            uint8x16_t dk = d[r];
-            s0 = vaesdq_u8(vaesimcq_u8(s0), dk);
-            s1 = vaesdq_u8(vaesimcq_u8(s1), dk);
-            s2 = vaesdq_u8(vaesimcq_u8(s2), dk);
-            s3 = vaesdq_u8(vaesimcq_u8(s3), dk);
+    if (prefix != 0) {
+        uint8x16_t prev_ct = vld1q_u8(in);
+        x = aes128_enc_m128_arm(k, veorq_u8(x, prev_ct));
+
+        for (size_t i = 1; i < prefix; i++) {
+            uint8x16_t ci = vld1q_u8(in + i * 16);
+            uint8x16_t dec;
+            x = aes128_enc_dec_m128_arm(k, veorq_u8(x, ci), d, prev_ct, &dec);
+            vst1q_u8(out + (i - 1) * 16, veorq_u8(dec, cbc_chain));
+            cbc_chain = prev_ct;
+            prev_ct = ci;
         }
-        s0 = veorq_u8(veorq_u8(s0, d[10]), prev);
-        s1 = veorq_u8(veorq_u8(s1, d[10]), c0);
-        s2 = veorq_u8(veorq_u8(s2, d[10]), c1);
-        s3 = veorq_u8(veorq_u8(s3, d[10]), c2);
-        prev = c3;
-        vst1q_u8(out + (i + 0) * 16, s0);
-        vst1q_u8(out + (i + 1) * 16, s1);
-        vst1q_u8(out + (i + 2) * 16, s2);
-        vst1q_u8(out + (i + 3) * 16, s3);
-    }
-    for (; i < prefix; i++) {
-        uint8x16_t c = vld1q_u8(in + i * 16);
-        x = aes128_enc_m128_arm(k, veorq_u8(x, c));
-        uint8x16_t s = vaesdq_u8(c, d[0]);
+
+        uint8x16_t s = vaesdq_u8(prev_ct, d[0]);
         for (int r = 1; r <= 9; r++)
             s = vaesdq_u8(vaesimcq_u8(s), d[r]);
-        s = veorq_u8(veorq_u8(s, d[10]), prev);
-        prev = c;
-        vst1q_u8(out + i * 16, s);
+        s = veorq_u8(veorq_u8(s, d[10]), cbc_chain);
+        vst1q_u8(out + (prefix - 1) * 16, s);
+        cbc_chain = prev_ct;
     }
 
     if (complete) {
         uint8x16_t c = vld1q_u8(in + prefix * 16);
         uint8x16_t last = veorq_u8(c, vld1q_u8(K1));
-        x = aes128_enc_m128_arm(k, veorq_u8(x, last));
-        uint8x16_t s = vaesdq_u8(c, d[0]);
-        for (int r = 1; r <= 9; r++)
-            s = vaesdq_u8(vaesimcq_u8(s), d[r]);
-        s = veorq_u8(veorq_u8(s, d[10]), prev);
-        vst1q_u8(out + prefix * 16, s);
+        uint8x16_t dec;
+        x = aes128_enc_dec_m128_arm(k, veorq_u8(x, last), d, c, &dec);
+        vst1q_u8(out + prefix * 16, veorq_u8(dec, cbc_chain));
     } else {
         uint8_t blk[16];
         const size_t rem = len & 15;
@@ -1650,105 +1880,108 @@ static void sha1_init(sha1_ctx* c)
     c->len = 0; c->n = 0;
 }
 
-static void sha1_update_fn(sha1_ctx* c, const uint8_t* p, size_t n,
-                           void (*blocks_fn)(uint32_t[5], const uint8_t*, size_t))
-{
-    c->len += n;
-    if (c->n > 0) {
-        size_t take = 64 - c->n;
-        if (take > n) {
-            memcpy(c->buf + c->n, p, n);
-            c->n += n;
-            return;
-        }
-        memcpy(c->buf + c->n, p, take);
-        blocks_fn(c->h, c->buf, 1);
-        c->n = 0;
-        p += take;
-        n -= take;
-    }
-    if (n >= 64) {
-        size_t nblk = n >> 6;
-        blocks_fn(c->h, p, nblk);
-        p += nblk << 6;
-        n &= 63;
-    }
-    if (n > 0) {
-        memcpy(c->buf, p, n);
-        c->n = n;
-    }
+/* Generate direct-call SHA-1/HMAC variants so the compiler sees the concrete
+ * block kernel (no indirect call through a function pointer on every chunk and
+ * finalisation). */
+#define EDAT_DEFINE_SHA1_FUNCS(suffix) \
+static void sha1_update_##suffix(sha1_ctx* c, const uint8_t* p, size_t n) \
+{ \
+    c->len += n; \
+    if (c->n > 0) { \
+        size_t take = 64 - c->n; \
+        if (take > n) { \
+            memcpy(c->buf + c->n, p, n); \
+            c->n += n; \
+            return; \
+        } \
+        memcpy(c->buf + c->n, p, take); \
+        sha1_blocks_##suffix(c->h, c->buf, 1); \
+        c->n = 0; \
+        p += take; \
+        n -= take; \
+    } \
+    if (n >= 64) { \
+        size_t nblk = n >> 6; \
+        sha1_blocks_##suffix(c->h, p, nblk); \
+        p += nblk << 6; \
+        n &= 63; \
+    } \
+    if (n > 0) { \
+        memcpy(c->buf, p, n); \
+        c->n = n; \
+    } \
+} \
+static void sha1_final_##suffix(sha1_ctx* c, uint8_t out[20]) \
+{ \
+    uint64_t bits = c->len * 8; \
+    size_t n = c->n; \
+    c->buf[n++] = 0x80; \
+    if (n > 56) { \
+        if (n < 64) memset(c->buf + n, 0, 64 - n); \
+        sha1_blocks_##suffix(c->h, c->buf, 1); \
+        n = 0; \
+    } \
+    if (n < 56) memset(c->buf + n, 0, 56 - n); \
+    put_be64(c->buf + 56, bits); \
+    sha1_blocks_##suffix(c->h, c->buf, 1); \
+    for (int i = 0; i < 5; i++) put_be32(out + i * 4, c->h[i]); \
+} \
+/* HMAC-SHA1. The EDAT key lengths (0x10, 0x14) are both under the 64-byte \
+ * block size, so the key is only zero-padded, never hashed down. */ \
+static void hmac_sha1_##suffix(const uint8_t* key, size_t keylen, \
+                               const uint8_t* msg, size_t msglen, uint8_t out[20]) \
+{ \
+    uint64_t k[8] = {0}, ipad[8], opad[8]; \
+    uint8_t inner[20]; \
+    if (keylen > 64) { \
+        sha1_ctx t; \
+        sha1_init(&t); \
+        sha1_update_##suffix(&t, key, keylen); \
+        sha1_final_##suffix(&t, (uint8_t*)k); \
+    } else if (keylen > 0) { \
+        memcpy(k, key, keylen); \
+    } \
+    for (int i = 0; i < 8; i++) { \
+        ipad[i] = k[i] ^ 0x3636363636363636ull; \
+        opad[i] = k[i] ^ 0x5C5C5C5C5C5C5C5Cull; \
+    } \
+    sha1_ctx c; \
+    sha1_init(&c); \
+    c.len = 64; \
+    sha1_blocks_##suffix(c.h, (const uint8_t*)ipad, 1); \
+    sha1_update_##suffix(&c, msg, msglen); \
+    sha1_final_##suffix(&c, inner); \
+    sha1_init(&c); \
+    c.len = 64 + 20; \
+    sha1_blocks_##suffix(c.h, (const uint8_t*)opad, 1); \
+    memcpy(c.buf, inner, 20); \
+    c.buf[20] = 0x80; \
+    memset(c.buf + 21, 0, 35); \
+    put_be64(c.buf + 56, (64ull + 20ull) * 8ull); \
+    sha1_blocks_##suffix(c.h, c.buf, 1); \
+    for (int i = 0; i < 5; i++) put_be32(out + i * 4, c.h[i]); \
 }
 
-static void sha1_final_fn(sha1_ctx* c, uint8_t out[20],
-                          void (*blocks_fn)(uint32_t[5], const uint8_t*, size_t))
-{
-    uint64_t bits = c->len * 8;
-    size_t n = c->n;
-    c->buf[n++] = 0x80;
-    if (n > 56) {
-        if (n < 64) memset(c->buf + n, 0, 64 - n);
-        blocks_fn(c->h, c->buf, 1);
-        n = 0;
-    }
-    if (n < 56) memset(c->buf + n, 0, 56 - n);
-    put_be64(c->buf + 56, bits);
-    blocks_fn(c->h, c->buf, 1);
-    for (int i = 0; i < 5; i++) put_be32(out + i * 4, c->h[i]);
-}
+EDAT_DEFINE_SHA1_FUNCS(sw)
+#if EDAT_HW_SHA
+EDAT_DEFINE_SHA1_FUNCS(hw)
+#endif
+#undef EDAT_DEFINE_SHA1_FUNCS
 
 static void sha1_update(sha1_ctx* c, const uint8_t* p, size_t n)
 {
 #if EDAT_HW_SHA
-    if (edat_cpu_features() & EDAT_CPU_SHA) { sha1_update_fn(c, p, n, sha1_blocks_hw); return; }
+    if (edat_cpu_features() & EDAT_CPU_SHA) { sha1_update_hw(c, p, n); return; }
 #endif
-    sha1_update_fn(c, p, n, sha1_blocks_sw);
+    sha1_update_sw(c, p, n);
 }
 
 static void sha1_final(sha1_ctx* c, uint8_t out[20])
 {
 #if EDAT_HW_SHA
-    if (edat_cpu_features() & EDAT_CPU_SHA) { sha1_final_fn(c, out, sha1_blocks_hw); return; }
+    if (edat_cpu_features() & EDAT_CPU_SHA) { sha1_final_hw(c, out); return; }
 #endif
-    sha1_final_fn(c, out, sha1_blocks_sw);
-}
-
-/* HMAC-SHA1. The EDAT key lengths (0x10, 0x14) are both under the 64-byte block
- * size, so the key is only zero-padded, never hashed down. */
-static void hmac_sha1_fn(const uint8_t* key, size_t keylen,
-                         const uint8_t* msg, size_t msglen, uint8_t out[20],
-                         void (*blocks_fn)(uint32_t[5], const uint8_t*, size_t))
-{
-    uint64_t k[8] = {0}, ipad[8], opad[8];
-    uint8_t inner[20];
-    if (keylen > 64) {
-        sha1_ctx t;
-        sha1_init(&t);
-        sha1_update_fn(&t, key, keylen, blocks_fn);
-        sha1_final_fn(&t, (uint8_t*)k, blocks_fn);
-    } else if (keylen > 0) {
-        memcpy(k, key, keylen);
-    }
-    for (int i = 0; i < 8; i++) {
-        ipad[i] = k[i] ^ 0x3636363636363636ull;
-        opad[i] = k[i] ^ 0x5C5C5C5C5C5C5C5Cull;
-    }
-
-    sha1_ctx c;
-    sha1_init(&c);
-    c.len = 64;
-    blocks_fn(c.h, (const uint8_t*)ipad, 1);
-    sha1_update_fn(&c, msg, msglen, blocks_fn);
-    sha1_final_fn(&c, inner, blocks_fn);
-
-    sha1_init(&c);
-    c.len = 64 + 20;
-    blocks_fn(c.h, (const uint8_t*)opad, 1);
-    memcpy(c.buf, inner, 20);
-    c.buf[20] = 0x80;
-    memset(c.buf + 21, 0, 35);
-    put_be64(c.buf + 56, (64ull + 20ull) * 8ull);
-    blocks_fn(c.h, c.buf, 1);
-    for (int i = 0; i < 5; i++) put_be32(out + i * 4, c.h[i]);
+    sha1_final_sw(c, out);
 }
 
 static void hmac_sha1(const uint8_t* key, size_t keylen,
@@ -1756,11 +1989,11 @@ static void hmac_sha1(const uint8_t* key, size_t keylen,
 {
 #if EDAT_HW_SHA
     if (edat_cpu_features() & EDAT_CPU_SHA) {
-        hmac_sha1_fn(key, keylen, msg, msglen, out, sha1_blocks_hw);
+        hmac_sha1_hw(key, keylen, msg, msglen, out);
         return;
     }
 #endif
-    hmac_sha1_fn(key, keylen, msg, msglen, out, sha1_blocks_sw);
+    hmac_sha1_sw(key, keylen, msg, msglen, out);
 }
 
 /* ---------------------------------------------------------------------------
@@ -2120,10 +2353,10 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
             }
         } else {
 #if EDAT_HW_SHA
-            if (use_sha_hw) hmac_sha1_fn(hkey, hmac_key_len, enc, (size_t)padded, mac, sha1_blocks_hw);
+            if (use_sha_hw) hmac_sha1_hw(hkey, hmac_key_len, enc, (size_t)padded, mac);
             else
 #endif
-                hmac_sha1_fn(hkey, hmac_key_len, enc, (size_t)padded, mac, sha1_blocks_sw);
+                hmac_sha1_sw(hkey, hmac_key_len, enc, (size_t)padded, mac);
         }
         if (memcmp(mac, block_hash, 16) != 0) {
             fprintf(stderr, "[edat] block %u hash mismatch -- wrong key or corrupt "

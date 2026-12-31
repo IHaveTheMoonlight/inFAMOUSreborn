@@ -1081,6 +1081,7 @@ typedef struct {
 #define VP_TEX_SLOTS 4096  /* v32f: was 1024 (cutscene cuts thrashed it: 2326 creates/10 s); 96, 256; inFamous' city frame binds > 256 distinct textures: slots were
                             * recycled (resource recreated + re-uploaded) every frame, which also reset
                             * the SRV dedupe each frame. 2026-10-04 evening. */
+_Static_assert(BT_NULL_TEX_SLOT == 0x0FFFu, "BT_NULL_TEX_SLOT pattern fill expects 0x0FFF");
 
 /* Decompiled-VS cache: one entry per distinct vertex-program ucode seen at
  * draw time (hashed). Apps switch VPs between draws (gcm/cube: its MVP cube VP
@@ -6886,6 +6887,67 @@ static u32 tex_csum_dense_avx2(const u8* base, u32 nbytes, u32 step)
 }
 #endif
 
+/* Wave 57B: four independent FNV lanes for dirty-detection checksums whose
+ * exact value is only compared against the slot's own previous checksum.
+ * Keeps the exact same sample positions as tex_csum_step() (so changes are
+ * noticed in the same places), but breaks the 3-cycle serial FNV dependency
+ * chain into four parallel lanes (4x fewer cycles per sampled word). */
+static u32 tex_csum_fast_step(const u8* base, u32 nbytes, u32 step)
+{
+    const u32 P = 16777619u;
+    u32 h0 = 2166136261u;
+    u32 h1 = h0 ^ 0x9E3779B9u;
+    u32 h2 = h0 ^ 0x85EBCA6Bu;
+    u32 h3 = h0 ^ 0xC2B2AE35u;
+    u32 i = 0;
+    if (step == 4u) {
+        for (; i + 32u <= nbytes; i += 32u) {
+            u64 q0, q1, q2, q3;
+            memcpy(&q0, base + i,       sizeof q0);
+            memcpy(&q1, base + i +  8u, sizeof q1);
+            memcpy(&q2, base + i + 16u, sizeof q2);
+            memcpy(&q3, base + i + 24u, sizeof q3);
+            h0 = (h0 ^ (u32)q0)        * P;
+            h1 = (h1 ^ (u32)(q0 >> 32)) * P;
+            h2 = (h2 ^ (u32)q1)        * P;
+            h3 = (h3 ^ (u32)(q1 >> 32)) * P;
+            h0 = (h0 ^ (u32)q2)        * P;
+            h1 = (h1 ^ (u32)(q2 >> 32)) * P;
+            h2 = (h2 ^ (u32)q3)        * P;
+            h3 = (h3 ^ (u32)(q3 >> 32)) * P;
+        }
+    } else {
+        const u64 span = (u64)step * 7u + 3u;
+        for (; (u64)i + span < nbytes; i += step * 8u) {
+            u32 w0, w1, w2, w3, w4, w5, w6, w7;
+            memcpy(&w0, base + i,            sizeof w0);
+            memcpy(&w1, base + i + step,     sizeof w1);
+            memcpy(&w2, base + i + step * 2, sizeof w2);
+            memcpy(&w3, base + i + step * 3, sizeof w3);
+            memcpy(&w4, base + i + step * 4, sizeof w4);
+            memcpy(&w5, base + i + step * 5, sizeof w5);
+            memcpy(&w6, base + i + step * 6, sizeof w6);
+            memcpy(&w7, base + i + step * 7, sizeof w7);
+            h0 = (h0 ^ w0) * P; h1 = (h1 ^ w1) * P;
+            h2 = (h2 ^ w2) * P; h3 = (h3 ^ w3) * P;
+            h0 = (h0 ^ w4) * P; h1 = (h1 ^ w5) * P;
+            h2 = (h2 ^ w6) * P; h3 = (h3 ^ w7) * P;
+        }
+    }
+    for (; i + 3u < nbytes; i += step) {
+        u32 w; memcpy(&w, base + i, sizeof w);
+        h0 = (h0 ^ w) * P;
+    }
+    u32 out = (h0 ^ (h1 * 0x9E3779B9u)) ^ ((h2 * 0x85EBCA6Bu) + (h3 * 0xC2B2AE35u));
+    out ^= out >> 16; out *= 0x7FEB352Du;
+    out ^= out >> 15; out *= 0x846CA68Bu;
+    out ^= out >> 16;
+    return out;
+}
+static u32 tex_csum_fast(const u8* base, u32 nbytes)
+{
+    return tex_csum_fast_step(base, nbytes, nbytes > 4096u ? nbytes / 1024u : 4u);
+}
 static u32 tex_csum_dense(const u8* base, u32 nbytes)
 {
     u32 step = nbytes > 65536u ? (nbytes / 16384u) & ~3u : 4u;
@@ -6893,7 +6955,7 @@ static u32 tex_csum_dense(const u8* base, u32 nbytes)
 #if defined(__AVX2__)
     return tex_csum_dense_avx2(base, nbytes, step);
 #else
-    return tex_csum_step(base, nbytes, step);
+    return tex_csum_fast_step(base, nbytes, step);
 #endif
 }
 
@@ -6905,6 +6967,30 @@ static u32 tex_csum_faces(const u8* base, u32 nbytes, u32 face_stride)
     if (face_stride) for (u32 f = 1; f < 6; f++)
         h = (h ^ tex_csum(base + f * face_stride, nbytes)) * 16777619u;
     return h;
+}
+static u32 tex_csum_faces_fast(const u8* base, u32 nbytes, u32 face_stride)
+{
+    u32 h = tex_csum_fast(base, nbytes);
+    if (face_stride) for (u32 f = 1; f < 6; f++)
+        h = (h ^ tex_csum_fast(base + f * face_stride, nbytes)) * 16777619u;
+    return h;
+}
+/* Wave 57B: KBM prompt replacement (kg_hit) matches precomputed checksums of
+ * 0x88 textures whose width is 512 or 32 and that are not cubes. Every other
+ * texture's checksum is only compared with its own previous value, so it can
+ * use the 4-lane fast hash (same samples, independent lanes). */
+static inline u32 tex_csum_kind(u32 bf, u32 w, int cube, int kg_k)
+{
+    if (bf == 0x81u) return 1u;
+    if (kg_k && bf == 0x88u && !cube && (w == 512u || w == 32u)) return 0u;
+    return 2u;
+}
+static u32 tex_csum_slot(u32 bf, u32 w, int cube, int kg_k, const u8* base, u32 nb, u32 fs)
+{
+    const u32 kind = tex_csum_kind(bf, w, cube, kg_k);
+    if (kind == 1u) return tex_csum_dense(base, nb);
+    if (kind == 0u) return tex_csum_faces(base, nb, fs);
+    return tex_csum_faces_fast(base, nb, fs);
 }
 
 /* v227A TEX_ASSOC: vp_upload_tex_slot used one hash hint for each of 8192
@@ -7482,7 +7568,7 @@ static inline int kg_hit(u32 w, u32 h, u32 basef, int cube, u32 cs)
  * TEXCS_EARLY=1: build + publish the jobs before the render thread's GPU wait, harvest at the prepass (tcs_kick).
  * [TEXCS] every 600 frames. TEXCS unset/0 = old path exactly. Harness: tools/bench/texcs_harness.c. */
 #define TEXCS_MAXJ 8192
-typedef struct { const u8* base; u32 nb, fs, dense; int slot; volatile LONG64 res; } TexCsJob;
+typedef struct { const u8* base; u32 nb, fs, dense, fast; int slot; volatile LONG64 res; } TexCsJob;
 static TexCsJob s_tcj[2][TEXCS_MAXJ];            /* two arrays by generation parity (stragglers never see a refill) */
 static u32 s_tcj_n[2];
 static volatile LONG64 s_tcj_ctr = 0;            /* gen (bits 40..63) | n (bits 20..39) | next (bits 0..19) */
@@ -7495,7 +7581,9 @@ static int s_tcs_cfg = -1, s_tcs_phase = -1, s_tcs_div = 1, s_tcs_nthr = 4;
 static u64 s_tcs_frames, s_tcs_jobs, s_tcs_byw, s_tcs_take, s_tcs_skip_in, s_tcs_tsc;
 static u32 tcs_compute(const TexCsJob* j)
 {
-    return j->dense ? tex_csum_dense(j->base, j->nb) : tex_csum_faces(j->base, j->nb, j->fs);
+    if (j->dense) return tex_csum_dense(j->base, j->nb);
+    if (j->fast) return tex_csum_faces_fast(j->base, j->nb, j->fs);
+    return tex_csum_faces(j->base, j->nb, j->fs);
 }
 /* claim the next job of generation gen; -1 = none left (or the generation moved on) */
 static int tcs_claim(u32 gen)
@@ -7575,10 +7663,10 @@ static int tcs_on(void)
     return s_tcs_cfg && (s_tcs_phase < 0 || (((g_ab_phase / s_tcs_div) & 1) == s_tcs_phase));
 }
 /* The per-draw path asks for slot i's checksum; 1 = precomputed this frame for exactly these inputs */
-static inline int tcs_take(int i, u32 off, u32 nb, u32 fs, int dense, u32* cs)
+static inline int tcs_take(int i, u32 off, u32 nb, u32 fs, int kind, u32* cs)
 {
     if (s_pcs_frame[i] != s_tex_frame || s_pcs_off[i] != off || s_pcs_nb[i] != nb || s_pcs_fs[i] != fs ||
-        s_pcs_dense[i] != (u8)dense) return 0;
+        s_pcs_dense[i] != (u8)kind) return 0;
     *cs = s_pcs_val[i]; s_pcs_frame[i] = 0; s_tcs_take++;
     return 1;
 }
@@ -7716,7 +7804,8 @@ static u32 tcs_scan_publish(const D3D12DrawRecord* draws, u32 count, u32 g, u32 
     const int assoc = tex_assoc_on();
     const int nway = assoc ? TEX_ASSOC_WAYS : 1;
     const int rw_on = tex_rwatch_on() && rsx_watch_on() && rsx_watch_ready();
-    const int kg_k = rw_on ? kg_want_kbm() : 0;
+    const int kg_mode = kg_want_kbm();
+    const int kg_k = rw_on ? kg_mode : 0;
     const u32 f_now = rw_on ? *(volatile u32*)&s_frame_no : 0u;
     u32 p_off[RSX_D3D_TEX_UNITS] = {0}, p_w[RSX_D3D_TEX_UNITS], p_h[RSX_D3D_TEX_UNITS];
     u32 p_fmt[RSX_D3D_TEX_UNITS], p_mips[RSX_D3D_TEX_UNITS];
@@ -7776,10 +7865,12 @@ static u32 tcs_scan_publish(const D3D12DrawRecord* draws, u32 count, u32 g, u32 
             const VPTexSlot* c = &s_d3d.vp_tex[slot];
             const u32 nb = tex_fast_nbytes(fmt, w, h);
             if (rw_on && tex_rwatch_clean_ro(slot, c, nb, fs, bf, kg_k, stamp, f_now)) continue;
+            const u32 ck_kind = tex_csum_kind(bf, w, cube, kg_mode);
             TexCsJob* j = &a[n++];
-            j->base = vm_base + c->off; j->nb = nb; j->fs = fs; j->dense = (bf == 0x81); j->slot = slot;
+            j->base = vm_base + c->off; j->nb = nb; j->fs = fs;
+            j->dense = (ck_kind == 1u); j->fast = (ck_kind == 2u); j->slot = slot;
             j->res = 0;
-            s_pcs_off[slot] = c->off; s_pcs_nb[slot] = nb; s_pcs_fs[slot] = fs; s_pcs_dense[slot] = (u8)(bf == 0x81);
+            s_pcs_off[slot] = c->off; s_pcs_nb[slot] = nb; s_pcs_fs[slot] = fs; s_pcs_dense[slot] = (u8)ck_kind;
             s_pcs_frame[slot] = 0;
         }
     }
@@ -8607,8 +8698,7 @@ static D3D12_NOINLINE int vp_upload_tex_slow(u32 p_off, u32 p_w, u32 p_h, u32 p_
     t->rw_gen = 0; t->rw_kg = (u8)_kg_k;
     if (was_miss || t->rw_state != 3u) t->rw_state = 0u;   /* keep dynamic textures disarmed */
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
-      t->csum = ((fmt & 0x9F) == 0x81) ? tex_csum_dense(vm_base + off, nb)
-                                       : tex_csum_faces(vm_base + off, nb, face_stride);
+      t->csum = tex_csum_slot(basef, w, cube, _kg_k, vm_base + off, nb, face_stride);
       if (_kg_k && kg_hit(w, h, basef, cube, t->csum)) t->csum ^= KG_CSUM_KBM; }   /* v193: same rule as the bind check */
     return slot;
 }
@@ -8714,9 +8804,11 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
             }
             if (_rw_active) s_rw_tex_hash++;
             u32 cs;
-            if (!tcs_take(i, c->off, nb, face_stride, basef == 0x81, &cs))   /* v228 TEXCS: precomputed this frame? */
-                cs = (basef == 0x81) ? tex_csum_dense(vm_base + c->off, nb)
-                                     : tex_csum_faces(vm_base + c->off, nb, face_stride);
+            const u32 ck_kind = tex_csum_kind(basef, w, cube, _kg_k);
+            if (!tcs_take(i, c->off, nb, face_stride, (int)ck_kind, &cs))   /* v228 TEXCS: precomputed this frame? */
+                cs = (ck_kind == 1u) ? tex_csum_dense(vm_base + c->off, nb)
+                   : (ck_kind == 0u) ? tex_csum_faces(vm_base + c->off, nb, face_stride)
+                                     : tex_csum_faces_fast(vm_base + c->off, nb, face_stride);
             if (_kg_k && kg_hit(w, h, basef, cube, cs)) cs ^= KG_CSUM_KBM;   /* v193: KBM icons are a different image */
             if (cs == c->csum) {
                 if (_rw_active && tex_rwatch_eligible(basef, nb, face_stride)) {
@@ -13402,7 +13494,7 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
             continue;
         }
         u16 fl = RMTF_VP;
-        u32 cost = 2u;
+        u32 cost = s_mdi_on ? 1u : 8u;
         int wz = -1;
         if (zs_on_f && dr->zeta_off) {
             if (dr->zeta_off == last_zoff && dr->zw == last_zw && dr->zh == last_zh) {
@@ -14172,6 +14264,8 @@ static void render_frame_exec(void)
 
     /* Render-to-texture pre-pass: make sure an offscreen RT resource exists for
      * every non-display surface targeted this frame (1-entry memo skips ~99.7% of scans). */
+    const u32 _rf_cnt = s_rf_count;
+    D3D12DrawRecord* const _rf_drw = s_rf_draws;
     for (int _i = 0; _i < MAX_OFF_RTS; _i++) s_d3d.off_rt[_i].used = 0;
     {
         const int _dar = disp_as_rt();
@@ -14249,7 +14343,7 @@ static void render_frame_exec(void)
     }
     if (__builtin_expect(s_tex_frame == 1u, 0)) memset(s_vp_tex_l1, 0, sizeof s_vp_tex_l1);
     srv_alias_barrier();   /* v57: new frame, no descriptor window can cross it */
-    tcs_prepare(s_rf_draws, s_rf_count);   /* v228 TEXCS: this frame's cached-texture checksums in parallel */
+    tcs_prepare(_rf_drw, _rf_cnt);   /* v228 TEXCS: this frame's cached-texture checksums in parallel */
     static int _srv_alias = -1;
     if (_srv_alias < 0) { const char* e = getenv("SRV_ALIAS"); _srv_alias = (e && *e == '0') ? 0 : 1; }
     static const char* _rtt_viewrt = (const char*)1;
@@ -14267,9 +14361,10 @@ static void render_frame_exec(void)
     const int _pso_use_kaddr = (_pso_kaddr || s_bis_kaddr);
     const int _srv_dedupe_frame = srv_dedupe_on();
     u64 _srv_aliased = 0, _srv_filled = 0;
-    /* Wave 32: 1-entry tex_gen O(1) fast-alias (skips hash + memcmp on consecutive same-material draws) */
-    const D3D12DrawRecord* _prev_srv_dr = NULL;
-    u32 _prev_srv_gen = 0;
+    /* Wave 32/57B: 2-entry tex_gen O(1) fast-alias (consecutive same-material
+     * draws and A/B material alternation both skip hash + memcmp + tgen L1). */
+    const D3D12DrawRecord* _srv_mru_dr[2] = { NULL, NULL };
+    u32 _srv_mru_gen[2] = { 0u, 0u };
     const u32 _cur_vp_gen = s_d3d.vp_gen;
     /* Wave 56: 4-entry MRU PSO key memo (register/stack-resident, no hash on steady-state
      * hits). Wave 56B: single-word tag precheck + true last-hit index; the 256x2 L1
@@ -14280,7 +14375,7 @@ static void render_frame_exec(void)
     u32 _p_next = 0u;
     int _p_mru = 0;
     /* Wave 34 Phase 3B: Fuse RmtRec Pass 1 packing directly into prepass while dr is hot in L1! */
-    int _pre_pack = (s_rmt_ready && s_rf_count >= 512u && !s_rf_legacy_draws);
+    int _pre_pack = (s_rmt_ready && _rf_cnt >= 512u && !s_rf_legacy_draws);
     const int _pre_disp_rt = disp_as_rt();
     const int _pre_zconv_st = zconv_stencil_on();
     const int _pre_has_lsk = (s_lsk_stk != 0);
@@ -14336,16 +14431,16 @@ static void render_frame_exec(void)
     if (_pre_pack) memset(_pp_rt_wh_have, 0, sizeof _pp_rt_wh_have);
     s_rmt_prepacked = 0;
 
-    for (u32 _d = 0; _d < s_rf_count && _d < MAX_DRAWS; _d++) {
-        if (__builtin_expect(_d + 4u < s_rf_count, 1)) {
-            const char* pf = (const char*)&s_rf_draws[_d + 4u];
+    for (u32 _d = 0; _d < _rf_cnt && _d < MAX_DRAWS; _d++) {
+        if (__builtin_expect(_d + 4u < _rf_cnt, 1)) {
+            const char* pf = (const char*)&_rf_drw[_d + 4u];
             __builtin_prefetch(pf +   0, 0, 1);
             __builtin_prefetch(pf +  64, 0, 1);
             __builtin_prefetch(pf + 128, 0, 1);
             __builtin_prefetch(pf + 192, 0, 1);
             __builtin_prefetch(pf + 256, 0, 1);
         }
-        D3D12DrawRecord* dr = &s_rf_draws[_d];
+        D3D12DrawRecord* dr = &_rf_drw[_d];
         if (!dr->is_vp || dr->is_clear) {
             /* A clear of an alias also makes it the offset's current surface. */
             if (dr->is_vp) {
@@ -14496,7 +14591,10 @@ static void render_frame_exec(void)
                 else {
                 u32 _bm = _dr_unit_mask;
                 u16 _tslots[RSX_D3D_TEX_UNITS];
-                for (int _ti = 0; _ti < RSX_D3D_TEX_UNITS; _ti++) _tslots[_ti] = (u16)BT_NULL_TEX_SLOT;
+                {
+                    const u64 _tf = 0x0FFF0FFF0FFF0FFFull;
+                    for (int _ti = 0; _ti < 4; _ti++) memcpy(&_tslots[_ti * 4], &_tf, 8);
+                }
                 if (__builtin_expect(!_dr_snap->unit_srvinfo_ok, 0)) tex_snap_fill_srvinfo(_dr_snap);
                 if (__builtin_expect(_snap_ok, 1)) tex_snap_slots_prepare(_dr_snap, s_tex_frame);
                 int _all_ok = 1;
@@ -14548,8 +14646,12 @@ static void render_frame_exec(void)
                 }
                 if (_all_ok) {
                     _bt_dst[1] = dr->fcb_slot;
-                    for (int _pi = 0; _pi < 8; _pi++)
-                        _bt_dst[2 + _pi] = (u32)_tslots[_pi * 2] | ((u32)_tslots[_pi * 2 + 1] << 16);
+                    for (int _pi = 0; _pi < 4; _pi++) {
+                        const u32 _p0 = (u32)_tslots[_pi * 4] | ((u32)_tslots[_pi * 4 + 1] << 16);
+                        const u32 _p1 = (u32)_tslots[_pi * 4 + 2] | ((u32)_tslots[_pi * 4 + 3] << 16);
+                        const u64 _pair = (u64)_p0 | ((u64)_p1 << 32);
+                        memcpy(&_bt_dst[2 + _pi * 2], &_pair, 8);
+                    }
                     _bt_ok = 1;
                     _bt_st_ok++;
                     _srv_aliased++;
@@ -14583,10 +14685,22 @@ bt_legacy_fallback:
         /* Wave 32: O(1) fast-alias when tex_gen & pass targets match (zero hash, zero memcmp!).
          * Disabled under RTT_VIEWRT which mutates dr->tex[0] without bumping tex_gen. */
         if (__builtin_expect(_srv_alias && !_rtt_viewrt && dr->tex_gen, 1)) {
-            if (_prev_srv_dr && _prev_srv_gen == s_srv_alias_generation &&
-                srv_alias_tgen_ok(_prev_srv_dr, dr, _dr_unit_mask, &_aliased_subset)) {
-                srv_alias_copy(dr, _prev_srv_dr);
+            const D3D12DrawRecord* _hit_sp = NULL;
+            int _hit_k = -1;
+            for (int _mk = 0; _mk < 2; _mk++) {
+                const D3D12DrawRecord* sp = _srv_mru_dr[_mk];
+                if (sp && _srv_mru_gen[_mk] == s_srv_alias_generation &&
+                    srv_alias_tgen_ok(sp, dr, _dr_unit_mask, &_aliased_subset)) {
+                    _hit_sp = sp; _hit_k = _mk; break;
+                }
+            }
+            if (_hit_k >= 0) {
+                srv_alias_copy(dr, _hit_sp);
                 _aliased = 1; _tgen_fast_hit = 1; _srv_aliased++;
+                if (!_aliased_subset && _hit_k != 0) {
+                    _srv_mru_dr[1] = _srv_mru_dr[0]; _srv_mru_gen[1] = _srv_mru_gen[0];
+                    _srv_mru_dr[0] = _hit_sp; _srv_mru_gen[0] = s_srv_alias_generation;
+                }
                 if (_sf_telem) s_srv_assoc_way0++;
             } else {
                 /* Wave 39E: 4-way LRU L1 tex_gen lookup (single 64 B cache line). */
@@ -14594,11 +14708,14 @@ bt_legacy_fallback:
                 for (int _tk = 0; _tk < (int)TGEN_ALIAS_WAYS; _tk++) {
                     const TexGenAliasEntry* te = &tw[_tk];
                     if (te->generation == s_srv_alias_generation && te->tex_gen == dr->tex_gen && te->draw < _d) {
-                        const D3D12DrawRecord* sp = &s_rf_draws[te->draw];
+                        const D3D12DrawRecord* sp = &_rf_drw[te->draw];
                         if (srv_alias_tgen_ok(sp, dr, _dr_unit_mask, &_aliased_subset)) {
                             srv_alias_copy(dr, sp);
                             _aliased = 1; _tgen_fast_hit = 1; _srv_aliased++;
-                            if (!_aliased_subset) { _prev_srv_dr = sp; _prev_srv_gen = s_srv_alias_generation; }
+                            if (!_aliased_subset && sp != _srv_mru_dr[0]) {
+                                _srv_mru_dr[1] = _srv_mru_dr[0]; _srv_mru_gen[1] = _srv_mru_gen[0];
+                                _srv_mru_dr[0] = sp; _srv_mru_gen[0] = s_srv_alias_generation;
+                            }
                             if (_tk > 0) {
                                 const TexGenAliasEntry hit = *te;
                                 for (int _tj = _tk; _tj > 0; _tj--) tw[_tj] = tw[_tj - 1];
@@ -14620,7 +14737,7 @@ bt_legacy_fallback:
             for (int _way = 0; _way < _ways && !_aliased; _way++) {
                 const SRVAliasEntry* ce = &_ways_ptr[_way];
                 if (ce->generation == s_srv_alias_generation && ce->hash == _srv_hash && ce->draw < _d) {
-                    const D3D12DrawRecord* sp = &s_rf_draws[ce->draw];
+                    const D3D12DrawRecord* sp = &_rf_drw[ce->draw];
                     /* Verify the full key: hash collisions are never accepted. */
                     if (srv_alias_same(sp, dr, _dr_unit_mask)) {
                         srv_alias_copy(dr, sp);
@@ -14854,7 +14971,10 @@ bt_legacy_fallback:
             srv_alias_note((u32)_srv_hash & (SRV_ALIAS_CACHE - 1u), ent, _srv_assoc);
         }
         if (_srv_alias && !_tgen_fast_hit && !_rtt_viewrt && !_aliased_subset && dr->tex_gen) {
-            _prev_srv_dr = dr; _prev_srv_gen = s_srv_alias_generation;
+            if (_srv_mru_dr[0] != dr) {
+                _srv_mru_dr[1] = _srv_mru_dr[0]; _srv_mru_gen[1] = _srv_mru_gen[0];
+                _srv_mru_dr[0] = dr; _srv_mru_gen[0] = s_srv_alias_generation;
+            }
             tgen_alias_note(dr->tex_gen, _d, s_srv_alias_generation);
         }
 bt_skip_srv:
@@ -15020,7 +15140,9 @@ bt_skip_srv:
             } else {
                 RmtRec* r = &s_rmt_recs[_d];
                 u16 fl = RMTF_VP;
-                u32 cost = _pre_mdi_on ? 1u : 2u;
+                /* Native cbuffer(b0) recording emits one draw call per draw, so
+                 * per-draw cost dominates the state-change weights. */
+                u32 cost = _pre_mdi_on ? 1u : 8u;
                 if (__builtin_expect((dr->rt_mrt[0] | dr->rt_mrt[1] | dr->rt_mrt[2]) != 0u, 0)) { fl |= RMTF_MRT; cost += 2u; }
                 if (want != _pp_want || wz != _pp_zs || ((fl & RMTF_MRT) != 0) != _pp_mrt) {
                     cost += 24u; _pp_want = want; _pp_zs = wz; _pp_mrt = (fl & RMTF_MRT) != 0;
@@ -15082,54 +15204,55 @@ bt_skip_srv:
                 u64 zmm; memcpy(&zmm, &dr->zmin, 8);
                 const u64 vp_xywh = (u64)(u16)dr->vp_x | ((u64)(u16)dr->vp_y << 16) |
                                     ((u64)(u16)dr->vp_w << 32) | ((u64)(u16)dr->vp_h << 48);
-                r->pso = pso_use;
-                r->vcb_slot = dr->vcb_slot;
-                r->fcb_slot = dr->fcb_slot;
-                r->srv_src = srv_s;
-                r->vb_byte_offset = dr->vb_byte_offset;
-                r->draw_count = (ib_kind >= 0) ? dr->index_count : dr->vertex_count;
-                r->ib_first = (ib_kind >= 0) ? (dr->ib_off >> 2) : 0u;
-                r->sref = (u8)dr->sref;
-                memcpy(&r->zmin_b, &zmm, 8);
-                memcpy(&r->vp_x, &vp_xywh, 8);
-                r->zs_slot = (s8)wz;
-                r->samp_tbl = (u16)st_;
-                r->vb_stride = vb_stride_c;
-                r->rt_slot = (s8)want;
-                r->vb_chunk = (u8)dr->vb_chunk;
-                r->ib_kind = (s8)ib_kind;
-                r->pad = 0;
-                {
-                    /* MRT draws can batch too: pack the 3 optional target slots (0 = unbound,
-                     * slot+1 otherwise) and require equality with the previous draw. */
-                    const u32 mrt_k = rmt_mrt_key(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1,
-                                                  dr->rt_mrt[1] ? dr->mrt_slot[1] : -1,
-                                                  dr->rt_mrt[2] ? dr->mrt_slot[2] : -1);
-                    r->mrt0 = (u8)mrt_k; r->mrt1 = (u8)(mrt_k >> 8); r->mrt2 = (u8)(mrt_k >> 16);
-                    const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
-                        !(fl & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
-                                RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
-                    const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY | RMTF_BTEX | RMTF_DISP_REC));
-                    const int srv_fcb_same = _bt_ok ? 1 : (srv_s == _pp_bc_srv && dr->fcb_slot == _pp_bc_fcb);
-                    if (bc_elig && _pp_bc_ok && want == _pp_bc_want && wz == _pp_bc_zs && mrt_k == _pp_bc_mrt &&
-                        pso_use == _pp_bc_pso && srv_fcb_same && st_ == _pp_bc_samp &&
-                        vb_stride_c == _pp_bc_stride &&
-                        dr->sref == _pp_bc_sref && ib_kind == _pp_bc_ib &&
-                        vp_xywh == _pp_bc_xywh && zmm == _pp_bc_zmm && bc_fl == _pp_bc_fl) {
-                        fl |= RMTF_BATCH_CONT;
-                    } else {
-                        cost += 8u;
-                    }
-                    _pp_bc_ok = bc_elig;
-                    _pp_bc_want = want; _pp_bc_zs = wz; _pp_bc_mrt = mrt_k;
-                    _pp_bc_pso = pso_use;
-                    if (!_bt_ok) { _pp_bc_srv = srv_s; _pp_bc_fcb = dr->fcb_slot; }
-                    _pp_bc_samp = st_;
-                    _pp_bc_stride = vb_stride_c;
-                    _pp_bc_sref = dr->sref; _pp_bc_ib = ib_kind;
-                    _pp_bc_xywh = vp_xywh; _pp_bc_zmm = zmm; _pp_bc_fl = bc_fl;
+                /* MRT draws can batch too: pack the 3 optional target slots (0 = unbound,
+                 * slot+1 otherwise) and require equality with the previous draw. */
+                const u32 mrt_k = rmt_mrt_key(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1,
+                                              dr->rt_mrt[1] ? dr->mrt_slot[1] : -1,
+                                              dr->rt_mrt[2] ? dr->mrt_slot[2] : -1);
+                const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
+                    !(fl & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
+                            RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
+                const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY | RMTF_BTEX | RMTF_DISP_REC));
+                const int srv_fcb_same = _bt_ok ? 1 : (srv_s == _pp_bc_srv && dr->fcb_slot == _pp_bc_fcb);
+                if (bc_elig && _pp_bc_ok && want == _pp_bc_want && wz == _pp_bc_zs && mrt_k == _pp_bc_mrt &&
+                    pso_use == _pp_bc_pso && srv_fcb_same && st_ == _pp_bc_samp &&
+                    vb_stride_c == _pp_bc_stride &&
+                    dr->sref == _pp_bc_sref && ib_kind == _pp_bc_ib &&
+                    vp_xywh == _pp_bc_xywh && zmm == _pp_bc_zmm && bc_fl == _pp_bc_fl) {
+                    fl |= RMTF_BATCH_CONT;
+                } else {
+                    cost += 8u;
                 }
-                r->flags = fl;
+                _pp_bc_ok = bc_elig;
+                _pp_bc_want = want; _pp_bc_zs = wz; _pp_bc_mrt = mrt_k;
+                _pp_bc_pso = pso_use;
+                if (!_bt_ok) { _pp_bc_srv = srv_s; _pp_bc_fcb = dr->fcb_slot; }
+                _pp_bc_samp = st_;
+                _pp_bc_stride = vb_stride_c;
+                _pp_bc_sref = dr->sref; _pp_bc_ib = ib_kind;
+                _pp_bc_xywh = vp_xywh; _pp_bc_zmm = zmm; _pp_bc_fl = bc_fl;
+                /* Wave 57B: write the 64 B RmtRec as eight aligned 8-byte stores. */
+                {
+                    const u64 vf = (u64)(u32)dr->vcb_slot | ((u64)(u32)dr->fcb_slot << 32);
+                    const u64 sb = (u64)srv_s | ((u64)dr->vb_byte_offset << 32);
+                    const u64 di = (u64)(u32)((ib_kind >= 0) ? dr->index_count : dr->vertex_count)
+                                 | ((u64)(u32)((ib_kind >= 0) ? (dr->ib_off >> 2) : 0u) << 32);
+                    const u64 tail = (u64)vb_stride_c | ((u64)fl << 16) | ((u64)(u16)st_ << 32);
+                    const u64 sm = (u64)(u8)dr->sref
+                                 | ((u64)(u8)(s8)wz << 8)
+                                 | ((u64)(u8)(s8)want << 16)
+                                 | ((u64)(u8)(s8)ib_kind << 24)
+                                 | ((u64)(u8)dr->vb_chunk << 32)
+                                 | ((u64)mrt_k << 40);
+                    r->pso = pso_use;
+                    memcpy(&r->vcb_slot, &vf, 8);
+                    memcpy(&r->srv_src, &sb, 8);
+                    memcpy(&r->draw_count, &di, 8);
+                    memcpy(&r->zmin_b, &zmm, 8);
+                    memcpy(&r->vp_x, &vp_xywh, 8);
+                    memcpy(&r->vb_stride, &tail, 8);
+                    memcpy(&r->sref, &sm, 8);
+                }
                 _pp_wsum += cost;
                 s_rmt_wsum[_d] = _pp_wsum;
             }

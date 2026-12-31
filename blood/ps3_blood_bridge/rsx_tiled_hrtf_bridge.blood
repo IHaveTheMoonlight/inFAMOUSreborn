@@ -300,6 +300,7 @@ pub fn blood_rsx5_rgba8_downsample_2x2_fast(
 }
 
 @export("blood_rsx_tiled_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_tiled_fast_kernel_addr(slot: u32) -> u64 needs { RsxTiledHrtfFastKernels } {
     match slot {
         0u32 => RsxTiledHrtfFastKernels.hiz_minmax_downsample_2x2_fast().raw(),
@@ -319,6 +320,7 @@ pub fn blood_rsx_tiled_fast_kernel_addr(slot: u32) -> u64 needs { RsxTiledHrtfFa
 }
 
 @export("blood_rsx_tiled_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_tiled_fast_kernel_count() -> u32 {
     12u32
 }

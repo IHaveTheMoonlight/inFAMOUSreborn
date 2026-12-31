@@ -293,6 +293,7 @@ pub fn rsx7_br_unsharp_mask_row_fast(
 // Raw C function pointer lookup for C/C++ callers (fetch once at init).
 // ----------------------------------------------------------------------------
 @export("blood_rsx_fx_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_fx_fast_kernel_addr(slot: u32) -> u64 needs { RsxBloomDecalFastKernels } {
     match slot {
         0u32 => RsxBloomDecalFastKernels.bloom_prefilter_fast().raw(),
@@ -312,6 +313,7 @@ pub fn blood_rsx_fx_fast_kernel_addr(slot: u32) -> u64 needs { RsxBloomDecalFast
 }
 
 @export("blood_rsx_fx_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_fx_fast_kernel_count() -> u32 {
     12u32
 }

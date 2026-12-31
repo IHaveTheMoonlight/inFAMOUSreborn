@@ -478,6 +478,7 @@ pub fn gfxp_br_rigid_integrate_batch(
 // ----------------------------------------------------------------------------
 
 @export("blood_game_fx_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_game_fx_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { GameFxPhysFastKernels } {
@@ -503,6 +504,7 @@ pub fn blood_game_fx_fast_kernel_addr(
 }
 
 @export("blood_game_fx_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_game_fx_fast_kernel_count() -> u32 {
     16u32
 }

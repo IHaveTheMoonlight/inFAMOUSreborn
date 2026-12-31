@@ -367,6 +367,7 @@ pub fn skoct_br_audio_3band_eq_split_mono(
 // ----------------------------------------------------------------------------
 
 @export("blood_skin_oct_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_skin_oct_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { RsxSkinOctFastKernels } {
@@ -392,6 +393,7 @@ pub fn blood_skin_oct_fast_kernel_addr(
 }
 
 @export("blood_skin_oct_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_skin_oct_fast_kernel_count() -> u32 {
     16u32
 }

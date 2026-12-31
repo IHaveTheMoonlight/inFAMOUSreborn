@@ -192,6 +192,7 @@ pub fn vdec_br_audio_stereo_width_mix_f32x4_fast(
 }
 
 @export("blood_vdec_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_vdec_fast_kernel_addr(slot: u32) -> u64 needs { CodecVdecFastKernels } {
     match slot {
         0u32 => CodecVdecFastKernels.h264_idct4x4_add_fast().raw(),
@@ -211,6 +212,7 @@ pub fn blood_vdec_fast_kernel_addr(slot: u32) -> u64 needs { CodecVdecFastKernel
 }
 
 @export("blood_vdec_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_vdec_fast_kernel_count() -> u32 {
     12u32
 }

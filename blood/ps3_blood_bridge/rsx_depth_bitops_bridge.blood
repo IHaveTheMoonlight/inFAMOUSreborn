@@ -184,6 +184,7 @@ pub fn dbit_br_scan_prx_stubs_fast(
 }
 
 @export("blood_depth_bitops_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_depth_bitops_fast_kernel_addr(slot: u32) -> u64 needs { DepthBitopsFastKernels } {
     match slot {
         0u32 => DepthBitopsFastKernels.f32_to_u16_unorm_batch_fast().raw(),
@@ -203,6 +204,7 @@ pub fn blood_depth_bitops_fast_kernel_addr(slot: u32) -> u64 needs { DepthBitops
 }
 
 @export("blood_depth_bitops_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_depth_bitops_fast_kernel_count() -> u32 {
     12u32
 }

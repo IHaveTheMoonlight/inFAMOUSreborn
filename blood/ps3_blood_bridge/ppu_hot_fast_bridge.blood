@@ -179,6 +179,7 @@ pub fn blood_ppu_hot_00362588_queue_fast_impl(
 }
 
 @export("blood_ppu_hot_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_hot_fast_kernel_addr(slot: u32) -> u64 needs { PpuHotFastKernels } {
     match slot {
         0u32 => PpuHotFastKernels.ppu_hot_003d6130_emit_fast().raw(),
@@ -198,6 +199,7 @@ pub fn blood_ppu_hot_fast_kernel_addr(slot: u32) -> u64 needs { PpuHotFastKernel
 }
 
 @export("blood_ppu_hot_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_hot_fast_kernel_count() -> u32 {
     12u32
 }

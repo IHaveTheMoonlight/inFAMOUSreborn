@@ -188,6 +188,7 @@ pub fn mfx_br_pack_spu_gprs_be_fast(
 // ----------------------------------------------------------------------------
 
 @export("blood_math_fxaa_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_math_fxaa_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { CoreFxaaMathFastKernels } {
@@ -209,6 +210,7 @@ pub fn blood_math_fxaa_fast_kernel_addr(
 }
 
 @export("blood_math_fxaa_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_math_fxaa_fast_kernel_count() -> u32 {
     12u32
 }

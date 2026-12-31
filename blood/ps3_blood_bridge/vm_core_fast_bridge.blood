@@ -245,6 +245,7 @@ pub fn blood_vmcore_ppu_vec4_batch_transform_be_fast_impl(
 }
 
 @export("blood_vmcore_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_vmcore_fast_kernel_addr(slot: u32) -> u64 needs { VmCoreFastKernels } {
     match slot {
         0u32 => VmCoreFastKernels.vm_memset_simd_fast().raw(),
@@ -268,6 +269,7 @@ pub fn blood_vmcore_fast_kernel_addr(slot: u32) -> u64 needs { VmCoreFastKernels
 }
 
 @export("blood_vmcore_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_vmcore_fast_kernel_count() -> u32 {
     16u32
 }

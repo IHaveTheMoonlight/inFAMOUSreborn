@@ -249,6 +249,7 @@ pub fn rmem_br_compute_render_scale_fast(
 // ----------------------------------------------------------------------------
 
 @export("blood_rsx_mem_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_mem_fast_kernel_addr(slot: u32) -> u64 needs { RsxMemFastKernels } {
     match slot {
         0u32 => RsxMemFastKernels.vram_fl_init_fast().raw(),
@@ -268,6 +269,7 @@ pub fn blood_rsx_mem_fast_kernel_addr(slot: u32) -> u64 needs { RsxMemFastKernel
 }
 
 @export("blood_rsx_mem_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_mem_fast_kernel_count() -> u32 {
     12u32
 }

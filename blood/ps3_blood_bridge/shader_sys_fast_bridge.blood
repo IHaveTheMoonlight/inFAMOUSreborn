@@ -216,6 +216,7 @@ pub fn shs_br_sfo_find_key_fast(
 }
 
 @export("blood_shsys_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_shsys_fast_kernel_addr(slot: u32) -> u64 needs { ShaderSysFastKernels } {
     match slot {
         0u32 => ShaderSysFastKernels.vp_scan_used_consts_fast().raw(),
@@ -235,6 +236,7 @@ pub fn blood_shsys_fast_kernel_addr(slot: u32) -> u64 needs { ShaderSysFastKerne
 }
 
 @export("blood_shsys_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_shsys_fast_kernel_count() -> u32 {
     12u32
 }

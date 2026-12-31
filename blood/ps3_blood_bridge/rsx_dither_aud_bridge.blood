@@ -278,6 +278,7 @@ pub fn daud_br_game_ai_alertness_step_batch_fast(
 // ----------------------------------------------------------------------------
 
 @export("blood_dither_aud_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_dither_aud_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { DitherAudFastKernels } {
@@ -299,6 +300,7 @@ pub fn blood_dither_aud_fast_kernel_addr(
 }
 
 @export("blood_dither_aud_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_dither_aud_fast_kernel_count() -> u32 {
     12u32
 }

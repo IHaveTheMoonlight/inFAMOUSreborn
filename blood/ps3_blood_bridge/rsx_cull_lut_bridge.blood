@@ -259,6 +259,7 @@ pub fn blood_rsx3_sys_sha256_hash_fast_impl(
 }
 
 @export("blood_rsx_cull_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_cull_fast_kernel_addr(slot: u32) -> u64 needs { RsxCullLutFastKernels } {
     match slot {
         0u32 => RsxCullLutFastKernels.occ_clear_depth_f32x4_fast().raw(),
@@ -278,6 +279,7 @@ pub fn blood_rsx_cull_fast_kernel_addr(slot: u32) -> u64 needs { RsxCullLutFastK
 }
 
 @export("blood_rsx_cull_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_cull_fast_kernel_count() -> u32 {
     12u32
 }

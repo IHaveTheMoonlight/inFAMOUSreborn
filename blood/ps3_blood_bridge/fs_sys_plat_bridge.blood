@@ -276,6 +276,7 @@ pub fn fsys_br_font_emit_glyph_quads_f32(
 // ----------------------------------------------------------------------------
 
 @export("blood_fs_sys_plat_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_fs_sys_plat_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { FsSysPlatFastKernels } {
@@ -301,6 +302,7 @@ pub fn blood_fs_sys_plat_fast_kernel_addr(
 }
 
 @export("blood_fs_sys_plat_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_fs_sys_plat_fast_kernel_count() -> u32 {
     16u32
 }

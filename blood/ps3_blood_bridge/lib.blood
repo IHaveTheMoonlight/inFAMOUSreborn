@@ -21,11 +21,13 @@ namespace ps3_blood_bridge
 // ============================================================================
 
 @export("blood_bridge_version")
+@budget(max_heap_allocs: 0)
 pub fn blood_bridge_version() -> u32 {
     6u32
 }
 
 @export("blood_bridge_module_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_bridge_module_count() -> u32 {
     18u32
 }
@@ -36,12 +38,14 @@ pub fn blood_bridge_module_count() -> u32 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sha1_digest_zero_alloc(data: [u8], suffix: [u8], mut out20: [u8]) {
     ps3_core.sha1_digest_with_suffix_into(data, suffix, mut out20)
 }
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn copy_norm_path_seg(mut out: [u8], w_in: u64, src: [u8], sep: u8) -> u64 {
     let w = w_in
     let n = src.len()
@@ -73,6 +77,7 @@ priv fn copy_norm_path_seg(mut out: [u8], w_in: u64, src: [u8], sep: u8) -> u64 
 
 @export("blood_compute_ps3_nid")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_compute_ps3_nid(name: [u8]) -> u32 {
     if name.len() == 0u64 { return 0u32 }
     let valid: bool = try {
@@ -104,6 +109,7 @@ pub fn blood_resolve_nid_name(nid: u32, mut out: [u8]) -> i32 {
 }
 
 @export("blood_sha1_hash")
+@budget(max_heap_allocs: 0)
 pub fn blood_sha1_hash(data: [u8], mut out20: [u8]) -> i32 {
     if out20.len() < 20u64 { return -1i32 }
     let empty: [u8; 0] = []
@@ -116,12 +122,12 @@ pub fn blood_sha1_hash(data: [u8], mut out20: [u8]) -> i32 {
 // ============================================================================
 
 @export("blood_rsx_vp_analyze_inputs")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_vp_analyze_inputs(
     ucode: [u8],
     mut out_mask: [u32],
     mut out_exact: [u32],
 ) -> i32 {
-    if ucode.len() < 16u64 { return -1i32 }
     match ps3_rsx_shaders.vp_analyze_inputs(ucode) {
         .Ok(a) => {
             if out_mask.len() >= 1u64 { out_mask[0] = a.input_mask }
@@ -206,6 +212,7 @@ pub fn blood_rsx_fp_decompile_hlsl(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn audio_mix_port_be_f32_impl(
     src_be: [u8],
     nch: u32,
@@ -238,7 +245,6 @@ pub fn audio_mix_port_be_f32_impl(
         let k_lfe = level * ps3_hle_audio.LEGACY_COEFF_LFE
         let k_r = level * ps3_hle_audio.LEGACY_COEFF_REAR
         let k_s = level * ps3_hle_audio.LEGACY_COEFF_SIDE
-        let v_lvl = std.simd.f32x4.splat(level)
         let v_kr = std.simd.f32x4.splat(k_r)
         let v_ks = std.simd.f32x4.splat(k_s)
         let v_kc = std.simd.f32x4.splat(k_c)
@@ -268,14 +274,14 @@ pub fn audio_mix_port_be_f32_impl(
             let lfe0  = std.simd.f32x4.from_array([std.simd.f32x4.lane(a0, 3u64), std.simd.f32x4.lane(a0, 3u64), std.simd.f32x4.lane(b0, 3u64), std.simd.f32x4.lane(b0, 3u64)])
             let rlrr0 = std.simd.f32x4.from_array([std.simd.f32x4.lane(a1, 0u64), std.simd.f32x4.lane(a1, 1u64), std.simd.f32x4.lane(b1, 0u64), std.simd.f32x4.lane(b1, 1u64)])
             let slsr0 = std.simd.f32x4.from_array([std.simd.f32x4.lane(a1, 2u64), std.simd.f32x4.lane(a1, 3u64), std.simd.f32x4.lane(b1, 2u64), std.simd.f32x4.lane(b1, 3u64)])
-            let acc0 = std.simd.f32x4.fma(lfe0, v_klfe, std.simd.f32x4.fma(cc0, v_kc, std.simd.f32x4.fma(slsr0, v_ks, std.simd.f32x4.fma(rlrr0, v_kr, std.simd.f32x4.fma(flfr0, v_lvl, vzero4)))))
+            let acc0 = std.simd.f32x4.fma(lfe0, v_klfe, std.simd.f32x4.fma(cc0, v_kc, std.simd.f32x4.fma(slsr0, v_ks, std.simd.f32x4.fma(rlrr0, v_kr, std.simd.f32x4.fma(flfr0, vlevel, vzero4)))))
 
             let flfr1 = std.simd.f32x4.from_array([std.simd.f32x4.lane(c0, 0u64), std.simd.f32x4.lane(c0, 1u64), std.simd.f32x4.lane(d0, 0u64), std.simd.f32x4.lane(d0, 1u64)])
             let cc1   = std.simd.f32x4.from_array([std.simd.f32x4.lane(c0, 2u64), std.simd.f32x4.lane(c0, 2u64), std.simd.f32x4.lane(d0, 2u64), std.simd.f32x4.lane(d0, 2u64)])
             let lfe1  = std.simd.f32x4.from_array([std.simd.f32x4.lane(c0, 3u64), std.simd.f32x4.lane(c0, 3u64), std.simd.f32x4.lane(d0, 3u64), std.simd.f32x4.lane(d0, 3u64)])
             let rlrr1 = std.simd.f32x4.from_array([std.simd.f32x4.lane(c1, 0u64), std.simd.f32x4.lane(c1, 1u64), std.simd.f32x4.lane(d1, 0u64), std.simd.f32x4.lane(d1, 1u64)])
             let slsr1 = std.simd.f32x4.from_array([std.simd.f32x4.lane(c1, 2u64), std.simd.f32x4.lane(c1, 3u64), std.simd.f32x4.lane(d1, 2u64), std.simd.f32x4.lane(d1, 3u64)])
-            let acc1 = std.simd.f32x4.fma(lfe1, v_klfe, std.simd.f32x4.fma(cc1, v_kc, std.simd.f32x4.fma(slsr1, v_ks, std.simd.f32x4.fma(rlrr1, v_kr, std.simd.f32x4.fma(flfr1, v_lvl, vzero4)))))
+            let acc1 = std.simd.f32x4.fma(lfe1, v_klfe, std.simd.f32x4.fma(cc1, v_kc, std.simd.f32x4.fma(slsr1, v_ks, std.simd.f32x4.fma(rlrr1, v_kr, std.simd.f32x4.fma(flfr1, vlevel, vzero4)))))
 
             std.simd.f32x4.store_slice(acc0, mut dst_stereo, s * 2u64)
             std.simd.f32x4.store_slice(acc1, mut dst_stereo, s * 2u64 + 4u64)
@@ -362,6 +368,7 @@ pub fn audio_mix_port_be_f32_impl(
 
 @export("blood_audio_mix_port_be_f32")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_audio_mix_port_be_f32(
     src_be: [u8],
     nch: u32,
@@ -373,11 +380,13 @@ pub fn blood_audio_mix_port_be_f32(
 }
 
 @export("blood_audio_accumulate_f32x4")
+@budget(max_heap_allocs: 0)
 pub fn blood_audio_accumulate_f32x4(mut acc: [f32], src: [f32]) {
     ps3_hle_audio.mix_add_scaled_f32x4(mut acc, src, 1.0f32)
 }
 
 @export("blood_audio_clamp_f32x4")
+@budget(max_heap_allocs: 0)
 pub fn blood_audio_clamp_f32x4(mut buf: [f32]) -> u64 {
     ps3_hle_audio.clamp_hard_f32x4(mut buf)
 }
@@ -387,31 +396,37 @@ pub fn blood_audio_clamp_f32x4(mut buf: [f32]) -> u64 {
 // ============================================================================
 
 @export("blood_rtc_is_leap_year")
+@budget(max_heap_allocs: 0)
 pub fn blood_rtc_is_leap_year(year: i32) -> i32 {
     if ps3_hle_system.rtc_is_leap_year(year) { 1i32 } else { 0i32 }
 }
 
 @export("blood_rtc_get_days_in_month")
+@budget(max_heap_allocs: 0)
 pub fn blood_rtc_get_days_in_month(year: i32, month: i32) -> i32 {
     ps3_hle_system.rtc_get_days_in_month(year, month)
 }
 
 @export("blood_rtc_get_day_of_week")
+@budget(max_heap_allocs: 0)
 pub fn blood_rtc_get_day_of_week(year: i32, month: i32, day: i32) -> i32 {
     ps3_hle_system.rtc_get_day_of_week(year, month, day)
 }
 
 @export("blood_rtc_unix_to_tick")
+@budget(max_heap_allocs: 0)
 pub fn blood_rtc_unix_to_tick(unix_sec: i64) -> u64 {
     ps3_hle_system.rtc_unix_to_tick(unix_sec)
 }
 
 @export("blood_rtc_tick_to_unix")
+@budget(max_heap_allocs: 0)
 pub fn blood_rtc_tick_to_unix(tick: u64) -> i64 {
     ps3_hle_system.rtc_tick_to_unix(tick)
 }
 
 @export("blood_rtc_tick_to_datetime")
+@budget(max_heap_allocs: 0)
 pub fn blood_rtc_tick_to_datetime(tick: u64, mut out_fields: [u32]) -> i32 {
     if out_fields.len() < 7u64 { return -1i32 }
     let dt = ps3_hle_system.rtc_tick_to_datetime(tick)
@@ -426,6 +441,7 @@ pub fn blood_rtc_tick_to_datetime(tick: u64, mut out_fields: [u32]) -> i32 {
 }
 
 @export("blood_rtc_datetime_to_tick")
+@budget(max_heap_allocs: 0)
 pub fn blood_rtc_datetime_to_tick(
     year: u32,
     month: u32,
@@ -476,12 +492,14 @@ pub fn blood_param_sfo_get_u32(sfo_raw: [u8], key: [u8], mut out_val: [u32]) -> 
 // ============================================================================
 
 @export("blood_native_pm_wwsjob_alloc_dma_tag")
+@budget(max_heap_allocs: 0)
 pub fn blood_native_pm_wwsjob_alloc_dma_tag(mut ls: [u8]) -> i32 {
     if ls.len() < 0x1294u64 { return -1i32 }
     infamous_recompiled.native_pm_wwsjob_alloc_dma_tag(mut ls)
 }
 
 @export("blood_native_rsx_vtx_bswap_simd")
+@budget(max_heap_allocs: 0)
 pub fn blood_native_rsx_vtx_bswap_simd(src_be: [u8], mut dst_le: [u8], vec4_count: u64) {
     let need = vec4_count * 16u64
     if src_be.len() < need || dst_le.len() < need { return }
@@ -489,6 +507,7 @@ pub fn blood_native_rsx_vtx_bswap_simd(src_be: [u8], mut dst_le: [u8], vec4_coun
 }
 
 @export("blood_native_rsx_index16_bswap_simd")
+@budget(max_heap_allocs: 0)
 pub fn blood_native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], count: u64) {
     if src_be.len() < count * 2u64 || dst_u32.len() < count { return }
     infamous_recompiled.native_rsx_index16_bswap_simd(src_be, mut dst_u32, count)
@@ -500,6 +519,7 @@ pub fn blood_native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], cou
 
 @export("blood_vfs_join_normalize_path")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_vfs_join_normalize_path(
     root: [u8],
     host_rel: [u8],
@@ -527,6 +547,7 @@ pub fn blood_vfs_join_normalize_path(
 
 @export("blood_pad_stick_to_u8")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_pad_stick_to_u8(raw: i32, deadzone: i32) -> u8 {
     let dz = if deadzone < 0i32 { 0i32 } else if deadzone >= 32767i32 { 32766i32 } else { deadzone }
     let norm: f32 = if raw > dz {
@@ -546,6 +567,7 @@ pub fn blood_pad_stick_to_u8(raw: i32, deadzone: i32) -> u8 {
 
 @export("blood_spu_aabb_unpack_be")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_aabb_unpack_be(src8: [u8], mut out_minmax: [f32]) -> i32 {
     if src8.len() < 8u64 || out_minmax.len() < 8u64 { return -1i32 }
     let sh_c = src8[0].to_u32() & 0x3Fu32
@@ -590,6 +612,7 @@ pub fn blood_spu_aabb_unpack_be(src8: [u8], mut out_minmax: [f32]) -> i32 {
 // ============================================================================
 
 @export("blood_spurs_event_flag_match")
+@budget(max_heap_allocs: 0)
 pub fn blood_spurs_event_flag_match(current: u16, pattern: u16, mode: u32) -> i32 {
     // CELL_SPURS_EVENT_FLAG_AND = 1, CELL_SPURS_EVENT_FLAG_OR = 0
     if mode == 1u32 {
@@ -600,6 +623,7 @@ pub fn blood_spurs_event_flag_match(current: u16, pattern: u16, mode: u32) -> i3
 }
 
 @export("blood_spurs_event_flag_received")
+@budget(max_heap_allocs: 0)
 pub fn blood_spurs_event_flag_received(current: u16, pattern: u16, mode: u32) -> u16 {
     if mode == 1u32 { pattern } else { current & pattern }
 }
@@ -609,6 +633,7 @@ pub fn blood_spurs_event_flag_received(current: u16, pattern: u16, mode: u32) ->
 // ============================================================================
 
 @export("blood_lv2_event_flag_match")
+@budget(max_heap_allocs: 0)
 pub fn blood_lv2_event_flag_match(pattern: u64, bitpat: u64, mode: u32) -> i32 {
     // SYS_EVENT_FLAG_WAIT_AND = 0x01
     if (mode & 1u32) != 0u32 {
@@ -620,6 +645,7 @@ pub fn blood_lv2_event_flag_match(pattern: u64, bitpat: u64, mode: u32) -> i32 {
 
 @export("blood_lv2_timebase_us_to_ticks")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_lv2_timebase_us_to_ticks(usec: u64) -> u64 {
     // PS3 Cell BE timebase = 79.8 MHz = 798 / 10 ticks per microsecond
     (usec * 798u64) / 10u64
@@ -630,6 +656,7 @@ pub fn blood_lv2_timebase_us_to_ticks(usec: u64) -> u64 {
 // ============================================================================
 
 @export("blood_png_decode_info")
+@budget(max_heap_allocs: 0)
 pub fn blood_png_decode_info(data: [u8], mut out_whcb: [u32]) -> i32 {
     if out_whcb.len() < 4u64 { return -1i32 }
     match ps3_hle_codec.png_decode_info(data) {
@@ -662,6 +689,7 @@ pub fn blood_png_decode_rgba(data: [u8], desired_channels: u32, mut out_pixels: 
 }
 
 @export("blood_jpg_decode_info")
+@budget(max_heap_allocs: 0)
 pub fn blood_jpg_decode_info(data: [u8], mut out_whc: [u32]) -> i32 {
     if out_whc.len() < 3u64 { return -1i32 }
     match ps3_hle_codec.jpg_decode_info(data) {
@@ -698,6 +726,7 @@ pub fn blood_jpg_decode_rgba(data: [u8], desired_channels: u32, mut out_pixels: 
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_hash_render_state_impl(fields29: [u32], seed: u64) -> u64 {
     if fields29.len() < 29u64 { return seed }
     let p: u64 = 1099511628211u64
@@ -724,16 +753,19 @@ pub fn rsx_hash_render_state_impl(fields29: [u32], seed: u64) -> u64 {
 
 @export("blood_rsx_hash_render_state")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_hash_render_state(fields29: [u32], seed: u64) -> u64 {
     rsx_hash_render_state_impl(fields29, seed)
 }
 
 @export("blood_rsx_topology_index_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_topology_index_count(primitive: u32, source_refs: u32, cuts: [u32]) -> u32 {
     ps3_rsx_backend.topology_index_count(primitive, source_refs, cuts)
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 priv fn seg_bounds_local(cuts: [u32], source_refs: u32, seg_idx: u64) -> (u32, u32) {
     let begin: u32 = if seg_idx == 0u64 { 0u32 } else { cuts[seg_idx - 1u64] }
     let end: u32 = if seg_idx < cuts.len() { cuts[seg_idx] } else { source_refs }
@@ -747,6 +779,7 @@ priv fn seg_bounds_local(cuts: [u32], source_refs: u32, seg_idx: u64) -> (u32, u
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 priv fn map_occ_local(occ_to_unique: [u32], occ_len: u64, occ: u32) -> u32 {
     if occ_len > occ.to_u64() {
         occ_to_unique[occ.to_u64()]
@@ -757,6 +790,7 @@ priv fn map_occ_local(occ_to_unique: [u32], occ_len: u64, occ: u32) -> u32 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn topology_index_count_local(primitive: u32, source_refs: u32, cuts: [u32]) -> u32 {
     let segments = cuts.len() + 1u64
     match primitive {
@@ -784,6 +818,7 @@ priv fn topology_index_count_local(primitive: u32, source_refs: u32, cuts: [u32]
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_expand_topology_indices_impl(
     primitive: u32,
     source_refs: u32,
@@ -999,6 +1034,7 @@ pub fn rsx_expand_topology_indices_impl(
 
 @export("blood_rsx_expand_topology_indices")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_expand_topology_indices(
     primitive: u32,
     source_refs: u32,
@@ -1010,6 +1046,7 @@ pub fn blood_rsx_expand_topology_indices(
 }
 
 @export("blood_rsx_particle_size")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_particle_size(
     w: u32,
     h: u32,
@@ -1026,7 +1063,7 @@ pub fn blood_rsx_particle_size(
 }
 
 @export("blood_rsx_surface_format_from_rsx")
-@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_surface_format_from_rsx(color_format: u32) -> u32 {
     // Inlined from ps3_rsx_backend.surface_format_from_rsx to keep export leaf/setjmp-free.
     match color_format & 0x1Fu32 {
@@ -1038,16 +1075,19 @@ pub fn blood_rsx_surface_format_from_rsx(color_format: u32) -> u32 {
 }
 
 @export("blood_rsx_log2_ceil")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_log2_ceil(v: u32) -> u32 {
     ps3_rsx_core.rsx_log2_ceil(v)
 }
 
 @export("blood_rsx_swizzle_offset")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_swizzle_offset(x: u32, y: u32, log2w: u32, log2h: u32) -> u32 {
     ps3_rsx_core.rsx_swizzle_offset(x, y, log2w, log2h)
 }
 
 @export("blood_rsx_texture_layout_pitched")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_texture_layout_pitched(
     rsx_fmt: u32,
     w: u32,
@@ -1087,6 +1127,7 @@ pub fn blood_rsx_texture_layout_pitched(
 }
 
 @export("blood_rsx_texture_cube_face_stride")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_texture_cube_face_stride(
     rsx_fmt: u32,
     w: u32,
@@ -1098,6 +1139,7 @@ pub fn blood_rsx_texture_cube_face_stride(
 }
 
 @export("blood_rsx_texture_decode")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_texture_decode(
     rsx_fmt: u32,
     w: u32,
@@ -1124,6 +1166,7 @@ pub fn blood_rsx_texture_decode(
 
 @export("blood_rsx_vertex_attrib_size")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_vertex_attrib_size(vtype: u32, num_components: u32) -> u32 {
     // Inlined from ps3_rsx_core.rsx_vertex_attrib_size to eliminate cross-package call & setjmp frame.
     if vtype == 6u32 { return 4u32 } // RSX_VERTEX_TYPE_CMP
@@ -1137,6 +1180,7 @@ pub fn blood_rsx_vertex_attrib_size(vtype: u32, num_components: u32) -> u32 {
 }
 
 @export("blood_rsx_vertex_element_index")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_vertex_element_index(
     vertex_id: u32,
     base_index: u32,
@@ -1147,6 +1191,7 @@ pub fn blood_rsx_vertex_element_index(
 }
 
 @export("blood_rsx_vertex_decode_element")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_vertex_decode_element(
     vtype: u32,
     size: u32,
@@ -1167,7 +1212,7 @@ pub fn blood_rsx_vertex_decode_element(
 }
 
 @export("blood_rsx_vertex_decode_batch")
-@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_vertex_decode_batch(
     vtype: u32,
     size: u32,
@@ -1189,6 +1234,7 @@ pub fn blood_rsx_vertex_decode_batch(
 
 @export("blood_rsx_tc_packet_upload")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_tc_packet_upload(
     method: u32,
     count: u32,
@@ -1245,6 +1291,7 @@ pub fn blood_rsx_tc_packet_upload(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_get_tiled_pitch_size_impl(size: u32) -> u32 {
     if size == 0u32 || size > 0x10000u32 { return 0u32 }
     if size <= 0x1C00u32 {
@@ -1304,6 +1351,7 @@ pub fn rsx_get_tiled_pitch_size_impl(size: u32) -> u32 {
 
 @export("blood_rsx_get_tiled_pitch_size")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_get_tiled_pitch_size(size: u32) -> u32 {
     rsx_get_tiled_pitch_size_impl(size)
 }
@@ -1314,6 +1362,7 @@ pub fn blood_rsx_get_tiled_pitch_size(size: u32) -> u32 {
 
 @export("blood_ppu_mem_line_flags")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_mem_line_flags(addr: u32, fifo_put_addr: u32, spu_reserved: u32) -> u8 {
     // Matches ps3_ppu.PpuMemLean.line_flags (inlined constants to keep export setjmp-free).
     let line = addr >> 7u32
@@ -1325,6 +1374,7 @@ pub fn blood_ppu_mem_line_flags(addr: u32, fifo_put_addr: u32, spu_reserved: u32
 
 @export("blood_ppu_mem_is_fast_store")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_mem_is_fast_store(
     addr: u32,
     width_bytes: u32,
@@ -1341,22 +1391,25 @@ pub fn blood_ppu_mem_is_fast_store(
 }
 
 @export("blood_ppu_mem_is_fast_load32")
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_mem_is_fast_load32(addr: u32, fifo_get_addr: u32) -> i32 {
     if addr <= 0xDFFFFFFCu32 && addr != fifo_get_addr { 1i32 } else { 0i32 }
 }
 
 @export("blood_ppu_rlwinm")
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_rlwinm(v: u32, sh: u32, mb: u32, me: u32) -> u64 {
     ps3_ppu.rlwinm(v, sh, mb, me)
 }
 
 @export("blood_ppu_cntlzw")
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_cntlzw(v: u32) -> u64 {
     ps3_ppu.cntlzw(v)
 }
 
 @export("blood_spu_mfc_classify")
-@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_mfc_classify(cmd: u32) -> u32 {
     // Bitmask: 0x01=GET, 0x02=PUT, 0x04=LIST, 0x08=BARRIER, 0x10=FENCE, 0x20=ATOMIC.
     // Inlined from ps3_spu.mfc_is_* to eliminate cross-package call & setjmp frame.
@@ -1371,7 +1424,7 @@ pub fn blood_spu_mfc_classify(cmd: u32) -> u32 {
 }
 
 @export("blood_spu_channel_is_mfc")
-@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_channel_is_mfc(ch: u32) -> i32 {
     // Inlined from ps3_spu.spu_channel_is_mfc (9, 12, or 16..=27) to stay setjmp-free.
     if ch == 9u32 || ch == 12u32 || (ch >= 16u32 && ch <= 27u32) { 1i32 } else { 0i32 }
@@ -1379,6 +1432,7 @@ pub fn blood_spu_channel_is_mfc(ch: u32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spu_shufb_impl(a16: [u8], b16: [u8], pat16: [u8], mut out16: [u8]) -> i32 {
     if a16.len() < 16u64 || b16.len() < 16u64 || pat16.len() < 16u64 || out16.len() < 16u64 {
         return -1i32
@@ -1402,6 +1456,7 @@ pub fn spu_shufb_impl(a16: [u8], b16: [u8], pat16: [u8], mut out16: [u8]) -> i32
 
 @export("blood_spu_shufb")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_shufb(a16: [u8], b16: [u8], pat16: [u8], mut out16: [u8]) -> i32 {
     spu_shufb_impl(a16, b16, pat16, mut out16)
 }
@@ -1418,6 +1473,7 @@ pub fn blood_spu_shufb(a16: [u8], b16: [u8], pat16: [u8], mut out16: [u8]) -> i3
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spu_eC2C0_F620_impl(
     mut ls: [u8],
     addr: u32,
@@ -1459,7 +1515,7 @@ pub fn spu_eC2C0_F620_impl(
         }
     }
     if out_state.len() >= 2u64 {
-        out_state[0] = size_bytes.wrapping_sub(size_bytes)
+        out_state[0] = 0u32
         out_state[1] = addr.wrapping_add(size_bytes)
     }
     1i32
@@ -1467,6 +1523,7 @@ pub fn spu_eC2C0_F620_impl(
 
 @export("blood_spu_eC2C0_F620")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_eC2C0_F620(
     mut ls: [u8],
     addr: u32,
@@ -1479,6 +1536,7 @@ pub fn blood_spu_eC2C0_F620(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_47B898_table_search_impl(data_be: [u8], count: u32, needle: u32) -> i32 {
     if count == 0u32 { return -1i32 }
     let n64 = count.to_u64()
@@ -1525,12 +1583,14 @@ pub fn ppu_47B898_table_search_impl(data_be: [u8], count: u32, needle: u32) -> i
 
 @export("blood_ppu_47B898_table_search")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_47B898_table_search(data_be: [u8], count: u32, needle: u32) -> i32 {
     ppu_47B898_table_search_impl(data_be, count, needle)
 }
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_0041D028_impl(slot16: [u8], target: u32) -> u32 {
     if slot16.len() < 16u64 { return 0u32 }
     let w0 = std.u32.swap_bytes(std.bytes.load_u32_le(slot16, 0u64))
@@ -1555,12 +1615,14 @@ pub fn ppu_0041D028_impl(slot16: [u8], target: u32) -> u32 {
 
 @export("blood_ppu_0041D028")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_0041D028(slot16: [u8], target: u32) -> u32 {
     ppu_0041D028_impl(slot16, target)
 }
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_004BCB70_impl(mut dst: [u8], count: u32, val: u32) -> i32 {
     let n = count.to_u64()
     if n == 0u64 { return 0i32 }
@@ -1593,12 +1655,14 @@ pub fn ppu_004BCB70_impl(mut dst: [u8], count: u32, val: u32) -> i32 {
 
 @export("blood_ppu_004BCB70")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_004BCB70(mut dst: [u8], count: u32, val: u32) -> i32 {
     ppu_004BCB70_impl(mut dst, count, val)
 }
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_28F0_full(ls16: [u8], mut out_words: [u32]) -> i32 {
     if out_words.len() >= 8u64 {
         let w1 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 4u64))
@@ -1615,6 +1679,7 @@ priv fn spu_28F0_full(ls16: [u8], mut out_words: [u32]) -> i32 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spu_28F0_impl(mut ls16: [u8], mut out_words: [u32]) -> i32 {
     if ls16.len() < 16u64 { return -1i32 }
     // Process lane 0 first and guard lanes 1..3 stores individually so LLVM emits
@@ -1669,6 +1734,7 @@ pub fn spu_28F0_impl(mut ls16: [u8], mut out_words: [u32]) -> i32 {
 
 @export("blood_spu_28F0")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_28F0(mut ls16: [u8], mut out_words: [u32]) -> i32 {
     spu_28F0_impl(mut ls16, mut out_words)
 }
@@ -1678,6 +1744,7 @@ pub fn blood_spu_28F0(mut ls16: [u8], mut out_words: [u32]) -> i32 {
 /// Returns (updated_word, last_allocated_bit_or_0xFFFFFFFF_if_overflowed_during_steps).
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_28F0_fill_word(w_in: u32, steps: u32) -> (u32, u32) {
     if steps == 0u32 { return (w_in, 0xFFFFFFFFu32) }
     if w_in == 0xFFFFFFFFu32 { return (0xFFFFFFFFu32, 0xFFFFFFFFu32) }
@@ -1712,6 +1779,7 @@ priv fn spu_28F0_fill_word(w_in: u32, steps: u32) -> (u32, u32) {
 /// final 4 updated words + 4 indices into `out_words` when `out_words.len() >= 8`.
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spu_28F0_batch_impl(mut ls16: [u8], count: u32, mut out_words: [u32]) -> i32 {
     if ls16.len() < 16u64 || count == 0u32 { return -1i32 }
     let w0 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 0u64))
@@ -1748,12 +1816,14 @@ pub fn spu_28F0_batch_impl(mut ls16: [u8], count: u32, mut out_words: [u32]) -> 
 
 @export("blood_spu_28F0_batch")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_28F0_batch(mut ls16: [u8], count: u32, mut out_words: [u32]) -> i32 {
     spu_28F0_batch_impl(mut ls16, count, mut out_words)
 }
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bridge_be_mask64_range(start: u32, end: u32, seg_base: u32) -> u64 {
     let seg_end = seg_base + 64u32
     if end <= seg_base || start >= seg_end {
@@ -1771,6 +1841,7 @@ priv fn bridge_be_mask64_range(start: u32, end: u32, seg_base: u32) -> u64 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spu_2930_impl(start_bit: u32, bit_len: u32, mut out8: [u32]) -> i32 {
     if out8.len() < 8u64 { return -1i32 }
     let end_bit = start_bit + bit_len
@@ -1791,6 +1862,7 @@ pub fn spu_2930_impl(start_bit: u32, bit_len: u32, mut out8: [u32]) -> i32 {
 
 @export("blood_spu_2930")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_2930(start_bit: u32, bit_len: u32, mut out8: [u32]) -> i32 {
     spu_2930_impl(start_bit, bit_len, mut out8)
 }
@@ -1801,6 +1873,7 @@ pub fn blood_spu_2930(start_bit: u32, bit_len: u32, mut out8: [u32]) -> i32 {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_vtx_bswap_unpack_impl(src_be: [u8], mut dst_le: [u8], vec4_count: u64) -> i32 {
     let min_len = if src_be.len() < dst_le.len() { src_be.len() } else { dst_le.len() }
     if vec4_count > (min_len >> 4u64) { return -1i32 }
@@ -1810,24 +1883,28 @@ pub fn rsx_vtx_bswap_unpack_impl(src_be: [u8], mut dst_le: [u8], vec4_count: u64
 
 @export("blood_rsx_vtx_bswap_unpack")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_vtx_bswap_unpack(src_be: [u8], mut dst_le: [u8], vec4_count: u64) -> i32 {
     rsx_vtx_bswap_unpack_impl(src_be, mut dst_le, vec4_count)
 }
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rsx_count_key_transitions_impl(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
     ps3_rsx_backend.count_split_key_transitions_simd(lo, hi, init_prev)
 }
 
 @export("blood_rsx_count_key_transitions")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_count_key_transitions(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
     rsx_count_key_transitions_impl(lo, hi, init_prev)
 }
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spu_e3D90_4210_sort_impl(
     inn: [u8],
     mut out: [u8],
@@ -1910,6 +1987,7 @@ pub fn spu_e3D90_4210_sort_impl(
 
 @export("blood_spu_e3D90_4210_sort")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_e3D90_4210_sort(
     inn: [u8],
     mut out: [u8],
@@ -1921,6 +1999,7 @@ pub fn blood_spu_e3D90_4210_sort(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spu_5334_qaabb_cull_impl(
     planes16: [f32],
     mat16: [f32],
@@ -1948,6 +2027,7 @@ pub fn spu_5334_qaabb_cull_impl(
 
 @export("blood_spu_5334_qaabb_cull")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_5334_qaabb_cull(
     planes16: [f32],
     mat16: [f32],
@@ -1959,7 +2039,7 @@ pub fn blood_spu_5334_qaabb_cull(
 }
 
 @export("blood_ppu_drawlist_sort")
-@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_drawlist_sort(
     mut vm: [u8],
     list_ea: u32,
@@ -1978,6 +2058,7 @@ pub fn blood_ppu_drawlist_sort(
 
 @export("blood_ppu_spurs_stamp_and_zero_done")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_spurs_stamp_and_zero_done(
     mut vm: [u8],
     ptrs_ea: u32,
@@ -1989,6 +2070,7 @@ pub fn blood_ppu_spurs_stamp_and_zero_done(
 
 @export("blood_ppu_spurs_scan_done_window")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_spurs_scan_done_window(
     vm: [u8],
     done_ea: u32,
@@ -2000,6 +2082,7 @@ pub fn blood_ppu_spurs_scan_done_window(
 
 @export("blood_ppu_spurs_topo_pack_chain")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_spurs_topo_pack_chain(
     mut vm: [u8],
     slot_jobs_ea: u32,
@@ -2015,7 +2098,7 @@ pub fn blood_ppu_spurs_topo_pack_chain(
 }
 
 @export("blood_spu_e3d90_walk_all")
-@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_e3d90_walk_all(
     mut ls: [u8],
     vm: [u8],
@@ -2026,6 +2109,7 @@ pub fn blood_spu_e3d90_walk_all(
 
 @export("blood_rsx_vcb_mark_dirty_range")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_vcb_mark_dirty_range(
     mut hist_masks: [u32],
     hist_count: u32,
@@ -2037,6 +2121,7 @@ pub fn blood_rsx_vcb_mark_dirty_range(
 
 @export("blood_rsx_vcb_diff_and_copy_masked")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_vcb_diff_and_copy_masked(
     src: [u8],
     mut dst: [u8],
@@ -2048,6 +2133,7 @@ pub fn blood_rsx_vcb_diff_and_copy_masked(
 
 @export("blood_rsx_vcb_copy_used_consts")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_vcb_copy_used_consts(
     src: [u8],
     mut dst: [u8],
@@ -2058,12 +2144,14 @@ pub fn blood_rsx_vcb_copy_used_consts(
 
 @export("blood_rsx_gcm_bswap_u32_batch")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_gcm_bswap_u32_batch(src_be: [u8], mut dst_le: [u32], count: u64) -> i32 {
     ps3_rsx_backend.native_gcm_bswap_u32_batch(src_be, mut dst_le, count)
 }
 
 @export("blood_rsx_gcm_upload_transform_consts_be")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_gcm_upload_transform_consts_be(
     src_be: [u8],
     start_slot: u32,
@@ -2075,6 +2163,7 @@ pub fn blood_rsx_gcm_upload_transform_consts_be(
 
 @export("blood_rsx_gcm_prescan_packets")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_gcm_prescan_packets(
     fifo_be: [u8],
     start_off: u32,
@@ -2087,6 +2176,7 @@ pub fn blood_rsx_gcm_prescan_packets(
 
 @export("blood_ppu_scene_bucket_drain")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_scene_bucket_drain(
     mut vm: [u8],
     buckets_ea: u32,
@@ -2099,6 +2189,7 @@ pub fn blood_ppu_scene_bucket_drain(
 
 @export("blood_ppu_scene_intrusive_unlink_walk")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_scene_intrusive_unlink_walk(
     mut vm: [u8],
     list_head_ea: u32,
@@ -2112,6 +2203,7 @@ pub fn blood_ppu_scene_intrusive_unlink_walk(
 
 @export("blood_ppu_scene_sphere_dist_batch")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_ppu_scene_sphere_dist_batch(
     vm: [u8],
     ref_x: f32,
@@ -2130,6 +2222,7 @@ pub fn blood_ppu_scene_sphere_dist_batch(
 
 @export("blood_spu_edf40_stream_loop")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_edf40_stream_loop(
     mut ls: [u8],
     vm: [u8],
@@ -2140,6 +2233,7 @@ pub fn blood_spu_edf40_stream_loop(
 
 @export("blood_spu_edf40_10318_fused")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_edf40_10318_fused(
     mut ls: [u8],
     vm: [u8],
@@ -2150,6 +2244,7 @@ pub fn blood_spu_edf40_10318_fused(
 
 @export("blood_spu_edf40_102e0_fused")
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_edf40_102e0_fused(
     mut ls: [u8],
     vm: [u8],
@@ -2232,6 +2327,7 @@ pub fn blood_spu_e3d90_walk_all_fast_impl(
 }
 
 @export("blood_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_fast_kernel_addr(slot: u32) -> u64 needs { FastKernels } {
     match slot {
         0u32 => FastKernels.edf40_stream_loop_fast().raw(),

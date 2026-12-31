@@ -378,6 +378,7 @@ pub fn blood_rsx2_spv_validate_hash_fast_impl(
 // Raw C function pointer lookup for C/C++ callers (fetch once at init).
 // ----------------------------------------------------------------------------
 @export("blood_rsx_post_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_post_fast_kernel_addr(slot: u32) -> u64 needs { RsxPostFastKernels } {
     match slot {
         0u32 => RsxPostFastKernels.mip_box_fast().raw(),
@@ -401,6 +402,7 @@ pub fn blood_rsx_post_fast_kernel_addr(slot: u32) -> u64 needs { RsxPostFastKern
 }
 
 @export("blood_rsx_post_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_post_fast_kernel_count() -> u32 {
     16u32
 }

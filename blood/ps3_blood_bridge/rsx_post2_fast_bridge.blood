@@ -362,6 +362,7 @@ pub fn rsx9_br_depth_dilate_min_3x3(
 // ----------------------------------------------------------------------------
 
 @export("blood_rsx_post2_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_post2_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { RsxPost2FastKernels } {
@@ -387,6 +388,7 @@ pub fn blood_rsx_post2_fast_kernel_addr(
 }
 
 @export("blood_rsx_post2_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_post2_fast_kernel_count() -> u32 {
     16u32
 }

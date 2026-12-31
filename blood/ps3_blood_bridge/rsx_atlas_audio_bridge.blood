@@ -233,6 +233,7 @@ pub fn blood_ataud_dc_block_f32_fast(
 }
 
 @export("blood_atlas_aud_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_atlas_aud_fast_kernel_addr(slot: u32) -> u64 needs { AtlasAudioFastKernels } {
     match slot {
         0u32 => AtlasAudioFastKernels.atlas_shelf_init_fast().raw(),
@@ -252,6 +253,7 @@ pub fn blood_atlas_aud_fast_kernel_addr(slot: u32) -> u64 needs { AtlasAudioFast
 }
 
 @export("blood_atlas_aud_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_atlas_aud_fast_kernel_count() -> u32 {
     12u32
 }

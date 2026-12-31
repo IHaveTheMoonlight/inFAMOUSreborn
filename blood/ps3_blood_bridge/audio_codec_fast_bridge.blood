@@ -182,6 +182,7 @@ pub fn aud_br_pcm16_be_to_f32_batch_fast(
 }
 
 @export("blood_audio_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_audio_fast_kernel_addr(slot: u32) -> u64 needs { AudioFastKernels } {
     match slot {
         0u32 => AudioFastKernels.mix_be_f32_add_fast().raw(),
@@ -201,6 +202,7 @@ pub fn blood_audio_fast_kernel_addr(slot: u32) -> u64 needs { AudioFastKernels }
 }
 
 @export("blood_audio_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_audio_fast_kernel_count() -> u32 {
     12u32
 }

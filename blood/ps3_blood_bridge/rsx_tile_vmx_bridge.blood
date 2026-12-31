@@ -184,6 +184,7 @@ pub fn tvmx_br_sys_crc32_ieee_fast(data: [u8], len: u32, seed: u32) -> u32 {
 }
 
 @export("blood_tile_vmx_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_tile_vmx_fast_kernel_addr(slot: u32) -> u64 needs { TileVmxFastKernels } {
     match slot {
         0u32 => TileVmxFastKernels.tile_find_region_fast().raw(),
@@ -203,6 +204,7 @@ pub fn blood_tile_vmx_fast_kernel_addr(slot: u32) -> u64 needs { TileVmxFastKern
 }
 
 @export("blood_tile_vmx_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_tile_vmx_fast_kernel_count() -> u32 {
     12u32
 }

@@ -195,6 +195,7 @@ pub fn blood_spu_ls_zero_range_simd_fast_impl(
 // ----------------------------------------------------------------------------
 
 @export("blood_spu_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_fast_kernel_addr(slot: u32) -> u64 needs { SpuFastKernels } {
     match slot {
         0u32 => SpuFastKernels.e5bb8_loop_fast().raw(),
@@ -218,6 +219,7 @@ pub fn blood_spu_fast_kernel_addr(slot: u32) -> u64 needs { SpuFastKernels } {
 }
 
 @export("blood_spu_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_spu_fast_kernel_count() -> u32 {
     16u32
 }

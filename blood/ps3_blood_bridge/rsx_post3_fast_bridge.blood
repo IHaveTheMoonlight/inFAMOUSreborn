@@ -385,6 +385,7 @@ pub fn rsx10_br_dequantize_pos_u16_batch(
 // ----------------------------------------------------------------------------
 
 @export("blood_rsx_post3_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_post3_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { RsxPost3FastKernels } {
@@ -410,6 +411,7 @@ pub fn blood_rsx_post3_fast_kernel_addr(
 }
 
 @export("blood_rsx_post3_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_post3_fast_kernel_count() -> u32 {
     16u32
 }

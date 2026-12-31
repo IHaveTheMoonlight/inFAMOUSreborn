@@ -324,6 +324,7 @@ pub fn lflt_br_plat_log_hist_percentile(
 // ----------------------------------------------------------------------------
 
 @export("blood_lifter_telem_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_lifter_telem_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { LifterTelemFastKernels } {
@@ -349,6 +350,7 @@ pub fn blood_lifter_telem_fast_kernel_addr(
 }
 
 @export("blood_lifter_telem_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_lifter_telem_fast_kernel_count() -> u32 {
     16u32
 }

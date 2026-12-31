@@ -212,6 +212,7 @@ pub fn pbr_br_h264_intra4x4_predict_fast(
 }
 
 @export("blood_pbr_mblur_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_pbr_mblur_fast_kernel_addr(slot: u32) -> u64 needs { RsxPbrMblurFastKernels } {
     match slot {
         0u32 => RsxPbrMblurFastKernels.hammersley_2d_fast().raw(),
@@ -229,6 +230,7 @@ pub fn blood_pbr_mblur_fast_kernel_addr(slot: u32) -> u64 needs { RsxPbrMblurFas
 }
 
 @export("blood_pbr_mblur_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_pbr_mblur_fast_kernel_count() -> u32 {
     10u32
 }

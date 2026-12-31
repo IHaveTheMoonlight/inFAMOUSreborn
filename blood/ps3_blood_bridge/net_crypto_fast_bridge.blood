@@ -350,6 +350,7 @@ pub fn ncry_br_adler32(data: [u8], len: u32, seed: u32) -> u32 {
 // ----------------------------------------------------------------------------
 
 @export("blood_net_crypto_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_net_crypto_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { NetCryptoFastKernels } {
@@ -375,6 +376,7 @@ pub fn blood_net_crypto_fast_kernel_addr(
 }
 
 @export("blood_net_crypto_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_net_crypto_fast_kernel_count() -> u32 {
     16u32
 }

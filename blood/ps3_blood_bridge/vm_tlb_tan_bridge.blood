@@ -209,6 +209,7 @@ pub fn blood_tlbt_spu_csflt_batch_fast_impl(
 }
 
 @export("blood_tlb_tan_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_tlb_tan_fast_kernel_addr(slot: u32) -> u64 needs { VmTlbTanFastKernels } {
     match slot {
         0u32 => VmTlbTanFastKernels.vm_tlb_insert_fast().raw(),
@@ -228,6 +229,7 @@ pub fn blood_tlb_tan_fast_kernel_addr(slot: u32) -> u64 needs { VmTlbTanFastKern
 }
 
 @export("blood_tlb_tan_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_tlb_tan_fast_kernel_count() -> u32 {
     12u32
 }

@@ -227,6 +227,7 @@ pub fn pco_br_bezier_sample_by_dist(
 // ----------------------------------------------------------------------------
 
 @export("blood_pad_crc_ola_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_pad_crc_ola_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { PadCrcOlaFastKernels } {
@@ -248,6 +249,7 @@ pub fn blood_pad_crc_ola_fast_kernel_addr(
 }
 
 @export("blood_pad_crc_ola_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_pad_crc_ola_fast_kernel_count() -> u32 {
     12u32
 }

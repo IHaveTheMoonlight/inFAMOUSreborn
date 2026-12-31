@@ -326,6 +326,7 @@ pub fn blood_rsx8_calc_tex_mip_total_bytes_fast_impl(
 // ----------------------------------------------------------------------------
 
 @export("blood_rsx_env_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_env_fast_kernel_addr(
     slot: u32,
 ) -> u64 needs { RsxEnvTaaFastKernels } {
@@ -351,6 +352,7 @@ pub fn blood_rsx_env_fast_kernel_addr(
 }
 
 @export("blood_rsx_env_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_rsx_env_fast_kernel_count() -> u32 {
     16u32
 }

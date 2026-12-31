@@ -179,6 +179,7 @@ pub fn cdbg_br_spu_rotqby_batch_fast(
 // ----------------------------------------------------------------------------
 
 @export("blood_cpu_dbg_fast_kernel_addr")
+@budget(max_heap_allocs: 0)
 pub fn blood_cpu_dbg_fast_kernel_addr(slot: u32) -> u64 needs { CpuDbgFastKernels } {
     match slot {
         0u32 => CpuDbgFastKernels.watchpoint_match_fast().raw(),
@@ -196,6 +197,7 @@ pub fn blood_cpu_dbg_fast_kernel_addr(slot: u32) -> u64 needs { CpuDbgFastKernel
 }
 
 @export("blood_cpu_dbg_fast_kernel_count")
+@budget(max_heap_allocs: 0)
 pub fn blood_cpu_dbg_fast_kernel_count() -> u32 {
     10u32
 }

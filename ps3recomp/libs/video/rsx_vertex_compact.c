@@ -894,7 +894,7 @@ RSX_CMP_ALWAYS_INLINE static inline void rsx_compact_decode_cmp(const u8* source
     out[0] = f0; out[1] = f1; out[2] = f2; out[3] = 1.0f;
 }
 
-#ifdef RSX_CMP_SSSE3
+#ifdef RSX_CMP_SSE2
 static inline __m128i rsx_cmp_half_lanes_to_f32(__m128i h)
 {
     const __m128i sgn     = _mm_slli_epi32(_mm_and_si128(h, _mm_set1_epi32(0x8000)), 16);
@@ -922,7 +922,53 @@ static inline void rsx_cmp_store_3f(float out[4], __m128 v)
     _mm_store_ss(out + 2, _mm_movehl_ps(v, v));
 #endif
 }
+#endif
 
+#if defined(RSX_CMP_SSE2) && !defined(RSX_CMP_SSSE3)
+/* Default x86-64 baseline: big-endian byte swap without SSSE3 pshufb. */
+static inline __m128i rsx_cmp_bswap32x4_sse2(__m128i v)
+{
+    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+    v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+    return _mm_shufflehi_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+}
+
+static inline __m128i rsx_cmp_bswap16x8_sse2(__m128i v)
+{
+    return _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+}
+
+static inline __m128i rsx_cmp_load_4x_u16_be_sse2(const u8* p)
+{
+    return rsx_cmp_bswap16x8_sse2(
+        _mm_loadl_epi64((const __m128i*)p));
+}
+
+static inline __m128i rsx_cmp_load_3x_u16_be_sse2(const u8* p)
+{
+    u32 lo;
+    u16 hi;
+    memcpy(&lo, p, 4);
+    memcpy(&hi, p + 4, 2);
+    return rsx_cmp_bswap16x8_sse2(
+        _mm_unpacklo_epi32(_mm_cvtsi32_si128((int)lo),
+                           _mm_cvtsi32_si128((int)hi)));
+}
+
+static inline __m128i rsx_cmp_load_2x_u16_be_sse2(const u8* p)
+{
+    u32 lo;
+    memcpy(&lo, p, 4);
+    return rsx_cmp_bswap16x8_sse2(_mm_cvtsi32_si128((int)lo));
+}
+
+static inline __m128i rsx_cmp_s16_lanes_sse2(__m128i swapped)
+{
+    return _mm_unpacklo_epi16(swapped, _mm_srai_epi16(swapped, 15));
+}
+#endif
+
+#ifdef RSX_CMP_SSSE3
 static inline __m128i rsx_cmp_load_4x_s16_be(const u8* p)
 {
     const __m128i shuf_hi = _mm_setr_epi8(
@@ -1111,6 +1157,9 @@ static inline int rsx_vertex_decode_element_core(
             3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
         _mm_storeu_si128((__m128i*)out,
             _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)source), bs32));
+#elif defined(RSX_CMP_SSE2)
+        _mm_storeu_si128((__m128i*)out, rsx_cmp_bswap32x4_sse2(
+            _mm_loadu_si128((const __m128i*)source)));
 #elif defined(RSX_CMP_NEON)
         vst1q_u8((u8*)out, vrev32q_u8(vld1q_u8(source)));
 #else
@@ -1162,6 +1211,23 @@ static inline int rsx_vertex_decode_element_core(
             return 1;
         }
 #endif
+#endif
+#if defined(RSX_CMP_SSE2) && !defined(RSX_CMP_SSSE3)
+        if (n == 2u) {
+            _mm_storel_epi64((__m128i*)out, rsx_cmp_bswap32x4_sse2(
+                _mm_loadl_epi64((const __m128i*)source)));
+            return 1;
+        }
+        if (n == 3u) {
+            u32 w2;
+            memcpy(&w2, source + 8, 4);
+            __m128i v = _mm_unpacklo_epi64(
+                _mm_loadl_epi64((const __m128i*)source),
+                _mm_cvtsi32_si128((int)w2));
+            v = rsx_cmp_bswap32x4_sse2(v);
+            rsx_cmp_store_3f(out, _mm_castsi128_ps(v));
+            return 1;
+        }
 #endif
 #ifdef RSX_CMP_NEON
         if (n == 2u) {
@@ -1216,6 +1282,32 @@ static inline int rsx_vertex_decode_element_core(
             return 1;
         }
 #endif
+#if defined(RSX_CMP_SSE2) && !defined(RSX_CMP_SSSE3)
+        if (n == 4u) {
+            const __m128i h = _mm_unpacklo_epi16(
+                rsx_cmp_load_4x_u16_be_sse2(source),
+                _mm_setzero_si128());
+            _mm_storeu_si128((__m128i*)out,
+                rsx_cmp_half_lanes_to_f32(h));
+            return 1;
+        }
+        if (n == 3u) {
+            const __m128i h = _mm_unpacklo_epi16(
+                rsx_cmp_load_3x_u16_be_sse2(source),
+                _mm_setzero_si128());
+            rsx_cmp_store_3f(out, _mm_castsi128_ps(
+                rsx_cmp_half_lanes_to_f32(h)));
+            return 1;
+        }
+        if (n == 2u) {
+            const __m128i h = _mm_unpacklo_epi16(
+                rsx_cmp_load_2x_u16_be_sse2(source),
+                _mm_setzero_si128());
+            _mm_storel_pi((__m64*)out, _mm_castsi128_ps(
+                rsx_cmp_half_lanes_to_f32(h)));
+            return 1;
+        }
+#endif
 #ifdef RSX_CMP_NEON
         if (n == 4u) {
             rsx_cmp_store_4f_neon(out, rsx_cmp_half_load4_be_neon(source));
@@ -1265,6 +1357,32 @@ static inline int rsx_vertex_decode_element_core(
             const __m128i iv = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)raw), shuf);
 #endif
             _mm_storel_pi((__m64*)out, rsx_cmp_scale_4x_i32(iv, 255.0f));
+            return 1;
+        }
+#endif
+#if defined(RSX_CMP_SSE2) && !defined(RSX_CMP_SSSE3)
+        if (n == 4u || n == 3u || n == 2u) {
+            u32 raw;
+            if (n == 4u) {
+                memcpy(&raw, source, 4);
+            } else if (n == 3u) {
+                raw = (u32)source[0] | ((u32)source[1] << 8) |
+                      ((u32)source[2] << 16);
+            } else {
+                raw = (u32)source[0] | ((u32)source[1] << 8);
+            }
+            const __m128i zero = _mm_setzero_si128();
+            __m128i iv = _mm_cvtsi32_si128((int)raw);
+            iv = _mm_unpacklo_epi8(iv, zero);
+            iv = _mm_unpacklo_epi16(iv, zero);
+            const __m128 fv = rsx_cmp_scale_4x_i32(iv, 255.0f);
+            if (n == 4u) {
+                _mm_storeu_ps(out, fv);
+            } else if (n == 3u) {
+                rsx_cmp_store_3f(out, fv);
+            } else {
+                _mm_storel_pi((__m64*)out, fv);
+            }
             return 1;
         }
 #endif
@@ -1325,6 +1443,32 @@ static inline int rsx_vertex_decode_element_core(
             return 1;
         }
 #endif
+#if defined(RSX_CMP_SSE2) && !defined(RSX_CMP_SSSE3)
+        if (n == 4u || n == 3u || n == 2u) {
+            u32 raw;
+            if (n == 4u) {
+                memcpy(&raw, source, 4);
+            } else if (n == 3u) {
+                raw = (u32)source[0] | ((u32)source[1] << 8) |
+                      ((u32)source[2] << 16);
+            } else {
+                raw = (u32)source[0] | ((u32)source[1] << 8);
+            }
+            const __m128i zero = _mm_setzero_si128();
+            __m128i iv = _mm_cvtsi32_si128((int)raw);
+            iv = _mm_unpacklo_epi8(iv, zero);
+            iv = _mm_unpacklo_epi16(iv, zero);
+            const __m128 fv = _mm_cvtepi32_ps(iv);
+            if (n == 4u) {
+                _mm_storeu_ps(out, fv);
+            } else if (n == 3u) {
+                rsx_cmp_store_3f(out, fv);
+            } else {
+                _mm_storel_pi((__m64*)out, fv);
+            }
+            return 1;
+        }
+#endif
 #ifdef RSX_CMP_NEON
         if (n == 4u) {
             u32 raw;
@@ -1374,6 +1518,26 @@ static inline int rsx_vertex_decode_element_core(
             return 1;
         }
 #endif
+#if defined(RSX_CMP_SSE2) && !defined(RSX_CMP_SSSE3)
+        if (n == 4u) {
+            const __m128i iv = rsx_cmp_s16_lanes_sse2(
+                rsx_cmp_load_4x_u16_be_sse2(source));
+            _mm_storeu_ps(out, rsx_cmp_scale_4x_i32(iv, 32767.0f));
+            return 1;
+        }
+        if (n == 3u) {
+            const __m128i iv = rsx_cmp_s16_lanes_sse2(
+                rsx_cmp_load_3x_u16_be_sse2(source));
+            rsx_cmp_store_3f(out, rsx_cmp_scale_4x_i32(iv, 32767.0f));
+            return 1;
+        }
+        if (n == 2u) {
+            const __m128i iv = rsx_cmp_s16_lanes_sse2(
+                rsx_cmp_load_2x_u16_be_sse2(source));
+            _mm_storel_pi((__m64*)out, rsx_cmp_scale_4x_i32(iv, 32767.0f));
+            return 1;
+        }
+#endif
 #ifdef RSX_CMP_NEON
         if (n == 4u) {
             rsx_cmp_store_4f_neon(out, rsx_cmp_snorm16_4_bits_neon(
@@ -1418,6 +1582,26 @@ static inline int rsx_vertex_decode_element_core(
         if (n == 2u) {
             _mm_storel_pi((__m64*)out,
                 _mm_cvtepi32_ps(rsx_cmp_load_2x_s16_be(source)));
+            return 1;
+        }
+#endif
+#if defined(RSX_CMP_SSE2) && !defined(RSX_CMP_SSSE3)
+        if (n == 4u) {
+            const __m128i iv = rsx_cmp_s16_lanes_sse2(
+                rsx_cmp_load_4x_u16_be_sse2(source));
+            _mm_storeu_ps(out, _mm_cvtepi32_ps(iv));
+            return 1;
+        }
+        if (n == 3u) {
+            const __m128i iv = rsx_cmp_s16_lanes_sse2(
+                rsx_cmp_load_3x_u16_be_sse2(source));
+            rsx_cmp_store_3f(out, _mm_cvtepi32_ps(iv));
+            return 1;
+        }
+        if (n == 2u) {
+            const __m128i iv = rsx_cmp_s16_lanes_sse2(
+                rsx_cmp_load_2x_u16_be_sse2(source));
+            _mm_storel_pi((__m64*)out, _mm_cvtepi32_ps(iv));
             return 1;
         }
 #endif
@@ -1681,12 +1865,26 @@ void rsx_vertex_fetch_plan_prepare(
             last = base_last;
         } else {
             const int modulo = (int)((plan->divider_mask >> attr) & 1u);
-            for (u32 i = 0; i < count; i++) {
-                const u32 vertex_id = refs[i].vertex_id;
-                const u32 element = modulo
-                    ? vertex_id % frequency : vertex_id / frequency;
-                if (element < first) first = element;
-                if (element > last) last = element;
+            if ((frequency & (frequency - 1u)) == 0u) {
+                /* Power-of-two instanced frequency: mask/shift exactly like
+                 * rsx_vertex_element_index, but hoisted out of the loop. */
+                const u32 mask = frequency - 1u;
+                const u32 shift = rsx_vertex_ctz32(frequency);
+                for (u32 i = 0; i < count; i++) {
+                    const u32 vertex_id = refs[i].vertex_id;
+                    const u32 element = modulo
+                        ? (vertex_id & mask) : (vertex_id >> shift);
+                    if (element < first) first = element;
+                    if (element > last) last = element;
+                }
+            } else {
+                for (u32 i = 0; i < count; i++) {
+                    const u32 vertex_id = refs[i].vertex_id;
+                    const u32 element = modulo
+                        ? vertex_id % frequency : vertex_id / frequency;
+                    if (element < first) first = element;
+                    if (element > last) last = element;
+                }
             }
         }
 
@@ -2037,7 +2235,7 @@ RSX_CMP_ALWAYS_INLINE static inline int rsx_cmp_decode_pair_avx2(
 
 #endif
 
-#if defined(RSX_CMP_AVX2) || defined(RSX_CMP_SSSE3) || defined(RSX_CMP_NEON)
+#if defined(RSX_CMP_SSE2) || defined(RSX_CMP_NEON)
 #define RSX_CMP_PAIR_BATCH 1
 RSX_CMP_ALWAYS_INLINE static inline int rsx_vertex_fetch_pair(
     const rsx_vertex_fetch_plan* plan,

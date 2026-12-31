@@ -1096,6 +1096,44 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
                         write += 12u;
                     }
                 }
+#elif defined(RSX_DE_SSE2)
+                {
+                    const __m128i C = _mm_set1_epi32((int)v0);
+                    const __m128i m03 = _mm_setr_epi32(-1, 0, 0, -1);
+                    const __m128i m1 = _mm_setr_epi32(0, -1, 0, 0);
+                    const __m128i m2 = _mm_setr_epi32(0, 0, -1, 0);
+                    const __m128i m3 = _mm_setr_epi32(0, 0, 0, -1);
+                    for (; j + 4u <= tris; j += 4u) {
+                        const u32 b = begin + 1u + j;
+                        const __m128i L = _mm_loadu_si128(
+                            (const __m128i*)(const void*)(occ + b));
+                        const __m128i H = _mm_set1_epi32(
+                            (int)occ[b + 4u]);
+                        const __m128i s0 = _mm_shuffle_epi32(
+                            L, _MM_SHUFFLE(0, 1, 0, 0));
+                        const __m128i s1 = _mm_shuffle_epi32(
+                            L, _MM_SHUFFLE(2, 0, 2, 1));
+                        const __m128i s2 = _mm_shuffle_epi32(
+                            L, _MM_SHUFFLE(0, 3, 0, 3));
+                        const __m128i v0v = _mm_or_si128(
+                            _mm_and_si128(m03, C),
+                            _mm_andnot_si128(m03, s0));
+                        const __m128i v1v = _mm_or_si128(
+                            _mm_and_si128(m2, C),
+                            _mm_andnot_si128(m2, s1));
+                        __m128i v2v = _mm_or_si128(
+                            _mm_and_si128(m1, C),
+                            _mm_andnot_si128(m1, s2));
+                        v2v = _mm_or_si128(
+                            _mm_and_si128(m3, H),
+                            _mm_andnot_si128(m3, v2v));
+                        u32* out = indices + write;
+                        _mm_storeu_si128((__m128i*)(void*)out, v0v);
+                        _mm_storeu_si128((__m128i*)(void*)(out + 4u), v1v);
+                        _mm_storeu_si128((__m128i*)(void*)(out + 8u), v2v);
+                        write += 12u;
+                    }
+                }
 #elif defined(RSX_DE_NEON)
                 {
                     static const u8 kF0[16] = {
@@ -2355,8 +2393,25 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
     dc.n_source_refs = dc.n_refs;
     /* Only a topology this engine rebuilds through an index buffer may share
      * repeated references. A line strip or a point list is drawn in the order
-     * it arrived, so collapsing duplicates would reorder it. */
-    if (allow_remap && dc.n_refs > 1) {
+     * it arrived, so collapsing duplicates would reorder it. Draw-array
+     * batches are already consecutive and have the same base_index, so when
+     * their ranges are non-overlapping there is nothing to collapse and the
+     * hash-build can be skipped entirely. */
+    int refs_unique = 0;
+    if (allow_remap && dc.n_refs > 1 && !dc.n_idx && dc.n_arr <= 32u) {
+        refs_unique = 1;
+        for (u32 i = 0; i < dc.n_arr && refs_unique; i++) {
+            const u64 a0 = dc.arr[i].first;
+            const u64 a1 = a0 + dc.arr[i].count;
+            if (a1 > 0x100000000ull) { refs_unique = 0; break; }
+            for (u32 j = 0; j < i; j++) {
+                const u64 b0 = dc.arr[j].first;
+                const u64 b1 = b0 + dc.arr[j].count;
+                if (a0 < b1 && b0 < a1) { refs_unique = 0; break; }
+            }
+        }
+    }
+    if (allow_remap && dc.n_refs > 1 && !refs_unique) {
         u32 unique = dc.n_refs;
         if (rsx_vertex_remap_build(&dc.ref_remap, dc.refs, dc.n_refs, &unique)) {
             dc.refs_remapped = unique < dc.n_refs;

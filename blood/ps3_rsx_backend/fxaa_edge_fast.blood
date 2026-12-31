@@ -20,6 +20,7 @@ namespace ps3_rsx_backend
 // NaN maps to 0, values outside [0, 255] saturate (matches scalar round).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fxaa_edge_blend_rgb(
     c0: u8,
     c1: u8,
@@ -68,9 +69,62 @@ priv fn fxaa_edge_blend_rgb(
     )
 }
 
+// Blend one channel for eight pixels, matching fxaa_edge_blend_rgb lane-for-lane.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fxaa_edge_blend_channel8(
+    c: simd<f32, 8>,
+    a: simd<f32, 8>,
+    b: simd<f32, 8>,
+    weight: simd<f32, 8>,
+    zero: simd<f32, 8>,
+    half: simd<f32, 8>,
+) -> simd<u32, 8> {
+    let avg = std.simd.f32x8.mul(std.simd.f32x8.add(a, b), half)
+    let v = std.simd.f32x8.add(
+        c,
+        std.simd.f32x8.mul(std.simd.f32x8.sub(avg, c), weight),
+    )
+    let safe = std.simd.f32x8.select(v != v, zero, v)
+    let clamped = std.simd.f32x8.clamp(safe, 0.0f32, 255.0f32)
+    std.simd.f32x8.to_u32(std.simd.f32x8.add(clamped, half))
+}
+
+// Blend eight packed RGBA8 center pixels toward the average of two packed
+// neighbor pixel planes. Alpha is copied through bit-exact.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fxaa_edge_blend_words8(
+    cw: simd<u32, 8>,
+    n0w: simd<u32, 8>,
+    n1w: simd<u32, 8>,
+    weight: simd<f32, 8>,
+    zero: simd<f32, 8>,
+    half: simd<f32, 8>,
+    mask8: simd<u32, 8>,
+    alpha_mask8: simd<u32, 8>,
+) -> simd<u32, 8> {
+    let cr = std.simd.u32x8.to_f32(cw & mask8)
+    let cg = std.simd.u32x8.to_f32((cw >> 8u32) & mask8)
+    let cb = std.simd.u32x8.to_f32((cw >> 16u32) & mask8)
+    let n0r = std.simd.u32x8.to_f32(n0w & mask8)
+    let n0g = std.simd.u32x8.to_f32((n0w >> 8u32) & mask8)
+    let n0b = std.simd.u32x8.to_f32((n0w >> 16u32) & mask8)
+    let n1r = std.simd.u32x8.to_f32(n1w & mask8)
+    let n1g = std.simd.u32x8.to_f32((n1w >> 8u32) & mask8)
+    let n1b = std.simd.u32x8.to_f32((n1w >> 16u32) & mask8)
+    let r = fxaa_edge_blend_channel8(cr, n0r, n1r, weight, zero, half)
+    let g = fxaa_edge_blend_channel8(cg, n0g, n1g, weight, zero, half)
+    let b = fxaa_edge_blend_channel8(cb, n0b, n1b, weight, zero, half)
+    r | (g << 8u32) | (b << 16u32) | (cw & alpha_mask8)
+}
+
 // Classify one interior luma pixel into FXAA direction 0 / 1 / 2.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fxaa_edge_classify_pixel(
     c: u32,
     n: u32,
@@ -98,6 +152,7 @@ priv fn fxaa_edge_classify_pixel(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fxaa_edge_min_u32(a: u32, b: u32) -> u32 {
     if a < b {
         a
@@ -108,6 +163,7 @@ priv fn fxaa_edge_min_u32(a: u32, b: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fxaa_edge_max_u32(a: u32, b: u32) -> u32 {
     if a > b {
         a
@@ -118,6 +174,7 @@ priv fn fxaa_edge_max_u32(a: u32, b: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fxaa_edge_absdiff_u32(a: u32, b: u32) -> u32 {
     if a >= b {
         a - b
@@ -138,7 +195,7 @@ priv fn fxaa_edge_absdiff_u32(a: u32, b: u32) -> u32 {
 // Returns pixel_count, or -1 when pixel_count overflows the non-negative i32
 // range or either slice is too short (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rgba8_to_luma_u8_batch(
@@ -236,7 +293,7 @@ pub fn native_rsx_rgba8_to_luma_u8_batch(
 // dimension is zero, the pixel count overflows i32, or a slice is too short
 // (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_fxaa_detect_edges_2d(
@@ -422,7 +479,7 @@ pub fn native_rsx_fxaa_detect_edges_2d(
 // overflows i32, blend_weight is NaN/non-finite/outside [0.0, 0.5], or a slice
 // is too short (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_fxaa_blend_2d_rgba8(
@@ -454,6 +511,11 @@ pub fn native_rsx_fxaa_blend_2d_rgba8(
     }
 
     let row_bytes = w * 4u64
+    let mask8 = std.simd.u32x8.splat(0xFFu32)
+    let alpha_mask8 = std.simd.u32x8.splat(0xFF000000u32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let half8 = std.simd.f32x8.splat(0.5f32)
+    let weight8 = std.simd.f32x8.splat(blend_weight)
     let y: u32 = 0u32
     while y < height {
         let row = y.to_u64() * w
@@ -484,6 +546,50 @@ pub fn native_rsx_fxaa_blend_2d_rgba8(
                 let up_off = row_off - w * 4u64
                 let dn_off = row_off + w * 4u64
                 let x: u64 = 1u64
+                while x + 8u64 < w {
+                    let idx = row + x
+                    let off = row_off + x * 4u64
+                    let da = std.simd.u8x16.to_array(
+                        std.simd.u8x16.load_tail(edge_dir, idx, 0u8),
+                    )
+                    let is_v = std.simd.boolx8.from_array([
+                        da[0] == 1u8, da[1] == 1u8,
+                        da[2] == 1u8, da[3] == 1u8,
+                        da[4] == 1u8, da[5] == 1u8,
+                        da[6] == 1u8, da[7] == 1u8,
+                    ])
+                    let is_h = std.simd.boolx8.from_array([
+                        da[0] == 2u8, da[1] == 2u8,
+                        da[2] == 2u8, da[3] == 2u8,
+                        da[4] == 2u8, da[5] == 2u8,
+                        da[6] == 2u8, da[7] == 2u8,
+                    ])
+                    let cw = std.simd.u32x8.load(src_rgba, off)
+                    if std.simd.boolx8.bitmask(is_v | is_h) == 0u32 {
+                        std.simd.u32x8.store(cw, mut dst_rgba, off)
+                    } else {
+                        let uw = std.simd.u32x8.load(
+                            src_rgba, up_off + x * 4u64,
+                        )
+                        let dw = std.simd.u32x8.load(
+                            src_rgba, dn_off + x * 4u64,
+                        )
+                        let vert = fxaa_edge_blend_words8(
+                            cw, uw, dw, weight8, zero8, half8,
+                            mask8, alpha_mask8,
+                        )
+                        let lw = std.simd.u32x8.load(src_rgba, off - 4u64)
+                        let rw = std.simd.u32x8.load(src_rgba, off + 4u64)
+                        let horiz = fxaa_edge_blend_words8(
+                            cw, lw, rw, weight8, zero8, half8,
+                            mask8, alpha_mask8,
+                        )
+                        let with_v = std.simd.u32x8.select(is_v, vert, cw)
+                        let out = std.simd.u32x8.select(is_h, horiz, with_v)
+                        std.simd.u32x8.store(out, mut dst_rgba, off)
+                    }
+                    x += 8u64
+                }
                 while x + 1u64 < w {
                     let idx = row + x
                     let off = row_off + x * 4u64

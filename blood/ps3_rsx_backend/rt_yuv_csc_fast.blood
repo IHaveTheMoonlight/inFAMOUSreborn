@@ -20,6 +20,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ycsc_k_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     if v < lo {
         lo
@@ -35,6 +36,7 @@ priv fn ycsc_k_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ycsc_k_sq_diff_u8(a: u8, b: u8) -> u64 {
     let av = a.to_i32()
     let bv = b.to_i32()
@@ -48,6 +50,7 @@ priv fn ycsc_k_sq_diff_u8(a: u8, b: u8) -> u64 {
 // Matches `x >> 8` (floor division by 256, including negatives) bit-exactly.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ycsc_k_shift8_f32x4(num: simd<f32, 4>) -> simd<i32, 4> {
     let zero = std.simd.f32x4.splat(0.0f32)
     let q = std.simd.f32x4.mul(num, std.simd.f32x4.splat(1.0f32 / 256.0f32))
@@ -66,6 +69,7 @@ priv fn ycsc_k_shift8_f32x4(num: simd<f32, 4>) -> simd<i32, 4> {
 // Arithmetic right shift by 8 on eight exact small integer values held in f32.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ycsc_k_shift8_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)
     let q = std.simd.f32x8.mul(num, std.simd.f32x8.splat(1.0f32 / 256.0f32))
@@ -79,6 +83,30 @@ priv fn ycsc_k_shift8_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
         std.simd.i32x8.wrapping_sub(t, dec),
         t,
     )
+}
+
+// Finish one full 2x2 chroma block from the four-pixel RGB sums (sum / 4) and
+// write clamped Cb/Cr bytes at `cidx`.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ycsc_k_store_chroma_full_block(
+    sum_r: i32,
+    sum_g: i32,
+    sum_b: i32,
+    mut out_cb: [u8],
+    mut out_cr: [u8],
+    cidx: u64,
+) {
+    let avg_r = sum_r >> 2i32
+    let avg_g = sum_g >> 2i32
+    let avg_b = sum_b >> 2i32
+    let cb_raw = ((-26i32 * avg_r - 87i32 * avg_g + 112i32 * avg_b + 128i32) >> 8i32) + 128i32
+    let cr_raw = ((112i32 * avg_r - 102i32 * avg_g - 10i32 * avg_b + 128i32) >> 8i32) + 128i32
+    let cb_val = ycsc_k_clamp_i32(cb_raw, 16i32, 240i32)
+    let cr_val = ycsc_k_clamp_i32(cr_raw, 16i32, 240i32)
+    out_cb[cidx] = cb_val.to_u32().to_u8()
+    out_cr[cidx] = cr_val.to_u32().to_u8()
 }
 
 // ----------------------------------------------------------------------------
@@ -217,11 +245,91 @@ pub fn native_rsx_rgba8_to_ycbcr709_420(
         y += 1u32
     }
 
+    // Chroma block swizzle masks. Each mask gathers two pixels' RGB bytes from
+    // one row into eight 4-byte usdot groups (R,G,B per block, one spare lane),
+    // covering two 2x2 blocks per u8x32 mask pair.
+    let top_pat01 = std.simd.u8x32.from_array([
+        0u8, 4u8, 0x80u8, 0x80u8,
+        1u8, 5u8, 0x80u8, 0x80u8,
+        2u8, 6u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        8u8, 12u8, 0x80u8, 0x80u8,
+        9u8, 13u8, 0x80u8, 0x80u8,
+        10u8, 14u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let bot_pat01 = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 0u8, 4u8,
+        0x80u8, 0x80u8, 1u8, 5u8,
+        0x80u8, 0x80u8, 2u8, 6u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 8u8, 12u8,
+        0x80u8, 0x80u8, 9u8, 13u8,
+        0x80u8, 0x80u8, 10u8, 14u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let top_pat23 = std.simd.u8x32.from_array([
+        16u8, 20u8, 0x80u8, 0x80u8,
+        17u8, 21u8, 0x80u8, 0x80u8,
+        18u8, 22u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        24u8, 28u8, 0x80u8, 0x80u8,
+        25u8, 29u8, 0x80u8, 0x80u8,
+        26u8, 30u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let bot_pat23 = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 16u8, 20u8,
+        0x80u8, 0x80u8, 17u8, 21u8,
+        0x80u8, 0x80u8, 18u8, 22u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 24u8, 28u8,
+        0x80u8, 0x80u8, 25u8, 29u8,
+        0x80u8, 0x80u8, 26u8, 30u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let ones32 = std.simd.i8x32.splat(1i8)
+    let zero_i32x8 = std.simd.i32x8.splat(0i32)
+    let chroma_full4 = w64 >> 1u64
+
     let by: u64 = 0u64
     while by < ch {
         let y0 = by * 2u64
         let y_end = if y0 + 2u64 <= h64 { y0 + 2u64 } else { h64 }
         let bx: u64 = 0u64
+        if y0 + 2u64 <= h64 {
+            while bx + 4u64 <= chroma_full4 {
+                let x0 = bx * 2u64
+                let top_off = (y0 * w64 + x0) * 4u64
+                let bot_off = ((y0 + 1u64) * w64 + x0) * 4u64
+                let top = std.simd.u8x32.load(src_rgba, top_off)
+                let bot = std.simd.u8x32.load(src_rgba, bot_off)
+                let comb01 = std.simd.u8x32.swizzle(top, top_pat01) |
+                    std.simd.u8x32.swizzle(bot, bot_pat01)
+                let s01 = std.simd.i32x8.to_array(
+                    std.simd.u8x32.usdot(zero_i32x8, comb01, ones32),
+                )
+                let comb23 = std.simd.u8x32.swizzle(top, top_pat23) |
+                    std.simd.u8x32.swizzle(bot, bot_pat23)
+                let s23 = std.simd.i32x8.to_array(
+                    std.simd.u8x32.usdot(zero_i32x8, comb23, ones32),
+                )
+                let cidx = by * cw + bx
+                ycsc_k_store_chroma_full_block(
+                    s01[0], s01[1], s01[2], mut out_cb, mut out_cr, cidx,
+                )
+                ycsc_k_store_chroma_full_block(
+                    s01[4], s01[5], s01[6], mut out_cb, mut out_cr, cidx + 1u64,
+                )
+                ycsc_k_store_chroma_full_block(
+                    s23[0], s23[1], s23[2], mut out_cb, mut out_cr, cidx + 2u64,
+                )
+                ycsc_k_store_chroma_full_block(
+                    s23[4], s23[5], s23[6], mut out_cb, mut out_cr, cidx + 3u64,
+                )
+                bx += 4u64
+            }
+        }
         while bx < cw {
             let x0 = bx * 2u64
             let x_end = if x0 + 2u64 <= w64 { x0 + 2u64 } else { w64 }

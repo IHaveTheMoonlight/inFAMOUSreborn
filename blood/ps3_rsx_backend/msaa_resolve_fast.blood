@@ -21,6 +21,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_halton(index: u32, base: u32) -> f32 {
     if index == 0u32 || base <= 1u32 {
         return 0.0f32
@@ -78,6 +79,7 @@ pub fn native_rsx_halton_2_3_jitter(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_avg4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32
 }
@@ -87,6 +89,7 @@ priv fn msaa_r_avg4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_resolve_px(
     v: simd<u8, 16>,
     gather: simd<u8, 16>,
@@ -108,26 +111,22 @@ priv fn msaa_r_resolve_px(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_resolve_pair_px(
     v: simd<u8, 32>,
     gather32: simd<u8, 32>,
     ones32: simd<i8, 32>,
     zero_i32x8: simd<i32, 8>,
-    round_bias8: simd<u32, 8>,
+    round_bias8: simd<i32, 8>,
 ) -> (u32, u32) {
     let grouped = std.simd.u8x32.swizzle(v, gather32)
     let sums = std.simd.u8x32.usdot(zero_i32x8, grouped, ones32)
-    let si = std.simd.i32x8.to_array(sums)
-    let sums_u = std.simd.u32x8.from_array([
-        si[0].to_u32(), si[1].to_u32(), si[2].to_u32(), si[3].to_u32(),
-        si[4].to_u32(), si[5].to_u32(), si[6].to_u32(), si[7].to_u32(),
-    ])
-    let avg = std.simd.u32x8.wrapping_add(sums_u, round_bias8) >> 2u32
-    let lanes = std.simd.u32x8.to_array(avg)
-    let p0 = lanes[0] | (lanes[1] << 8u32) |
-        (lanes[2] << 16u32) | (lanes[3] << 24u32)
-    let p1 = lanes[4] | (lanes[5] << 8u32) |
-        (lanes[6] << 16u32) | (lanes[7] << 24u32)
+    let avg = std.simd.i32x8.wrapping_add(sums, round_bias8) >> 2i32
+    let lanes = std.simd.i32x8.to_array(avg)
+    let p0 = lanes[0].to_u32() | (lanes[1].to_u32() << 8u32) |
+        (lanes[2].to_u32() << 16u32) | (lanes[3].to_u32() << 24u32)
+    let p1 = lanes[4].to_u32() | (lanes[5].to_u32() << 8u32) |
+        (lanes[6].to_u32() << 16u32) | (lanes[7].to_u32() << 24u32)
     (p0, p1)
 }
 
@@ -185,7 +184,7 @@ pub fn native_rsx_msaa4x_resolve_rgba8(
     ])
     let ones32 = std.simd.i8x32.splat(1i8)
     let zero_i32x8 = std.simd.i32x8.splat(0i32)
-    let round_bias8 = std.simd.u32x8.splat(2u32)
+    let round_bias8 = std.simd.i32x8.splat(2i32)
     let p: u64 = 0u64
     while p + 8u64 <= count {
         let s = p * 16u64
@@ -288,6 +287,7 @@ pub fn native_rsx_bilateral_luma_weights_f32x4(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_load_rgba_f32x4(row: [u8], off: u64) -> simd<f32, 4> {
     std.simd.f32x4.from_array([
         row[off].to_f32(),
@@ -302,6 +302,7 @@ priv fn msaa_r_load_rgba_f32x4(row: [u8], off: u64) -> simd<f32, 4> {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_f32_to_u8(v: f32) -> u8 {
     let c = std.f32.clamp(v, 0.0f32, 255.0f32)
     std.f32.to_u32_sat(c + 0.5f32).to_u8()
@@ -312,6 +313,7 @@ priv fn msaa_r_f32_to_u8(v: f32) -> u8 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_load_lane8(row: [u8], off: u64, ch: u64) -> simd<f32, 8> {
     std.simd.f32x8.from_array([
         row[off + ch].to_f32(),
@@ -327,6 +329,7 @@ priv fn msaa_r_load_lane8(row: [u8], off: u64, ch: u64) -> simd<f32, 8> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_unsharp_one_channel(
     c: simd<f32, 8>,
     l: simd<f32, 8>,
@@ -368,6 +371,7 @@ priv fn msaa_r_unsharp_one_channel(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn msaa_r_unsharp_px(
     prev_row: [u8],
     cur_row: [u8],

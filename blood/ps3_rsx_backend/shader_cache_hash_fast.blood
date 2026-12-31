@@ -42,12 +42,14 @@ priv const RSX_PSO_DOMAIN: u64 = 0x50534F4B45594831u64
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_wymix(a: u64, b: u64) -> u64 {
     a.wrapping_mul(b) ^ std.u64.mul_hi(a, b)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_avalanche(v: u64) -> u64 {
     let x = v ^ (v >> 33u64)
     let y = x.wrapping_mul(0xFF51AFD7ED558CCDu64)
@@ -79,6 +81,7 @@ priv struct RsxHashState {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_hash_absorb16(mut st: RsxHashState, bytes: [u8], at: u64) {
     let lo = std.bytes.load_u64_le(bytes, at)
     let hi = std.bytes.load_u64_le(bytes, at + 8u64)
@@ -100,6 +103,7 @@ priv fn rsx_hash_absorb16(mut st: RsxHashState, bytes: [u8], at: u64) {
 // as two consecutive rsx_hash_absorb16 calls for both pending parities.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_hash_absorb32(mut st: RsxHashState, bytes: [u8], at: u64) {
     let l0 = std.bytes.load_u64_le(bytes, at)
     let h0 = std.bytes.load_u64_le(bytes, at + 8u64)
@@ -125,6 +129,7 @@ priv fn rsx_hash_absorb32(mut st: RsxHashState, bytes: [u8], at: u64) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_hash_absorb8(mut st: RsxHashState, bytes: [u8], at: u64) {
     let w = std.bytes.load_u64_le(bytes, at)
     st.s2 = rsx_wymix(st.s2 ^ w, RSX_WY_K2)
@@ -133,18 +138,22 @@ priv fn rsx_hash_absorb8(mut st: RsxHashState, bytes: [u8], at: u64) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_load_tail_le(bytes: [u8], at: u64, rem: u64) -> u64 {
     let v: u64 = 0u64
-    let k: u64 = 0u64
-    while k < rem {
-        v |= bytes[at + k].to_u64() << (k * 8u64)
-        k += 1u64
-    }
+    if rem >= 1u64 { v |= bytes[at].to_u64() }
+    if rem >= 2u64 { v |= bytes[at + 1u64].to_u64() << 8u64 }
+    if rem >= 3u64 { v |= bytes[at + 2u64].to_u64() << 16u64 }
+    if rem >= 4u64 { v |= bytes[at + 3u64].to_u64() << 24u64 }
+    if rem >= 5u64 { v |= bytes[at + 4u64].to_u64() << 32u64 }
+    if rem >= 6u64 { v |= bytes[at + 5u64].to_u64() << 40u64 }
+    if rem >= 7u64 { v |= bytes[at + 6u64].to_u64() << 48u64 }
     v
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_hash_absorb_tail(mut st: RsxHashState, bytes: [u8], at: u64, rem: u64) {
     let tail = rsx_load_tail_le(bytes, at, rem)
     st.s3 = rsx_wymix(st.s3 ^ tail, RSX_WY_K3 ^ rem)
@@ -153,6 +162,7 @@ priv fn rsx_hash_absorb_tail(mut st: RsxHashState, bytes: [u8], at: u64, rem: u6
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rsx_hash_finish(st: RsxHashState) -> u64 {
     let s0 = if st.has_pending {
         rsx_wymix(st.s0 ^ st.pending_lo, RSX_WY_K0)

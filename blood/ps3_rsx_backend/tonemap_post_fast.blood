@@ -26,6 +26,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tm_post_aces_scalar(v: f32, exposure: f32) -> f32 {
     let safe_v = if std.f32.is_nan(v) { 0.0f32 } else { v }
     let safe_e = if std.f32.is_nan(exposure) { 1.0f32 } else { exposure }
@@ -50,6 +51,7 @@ priv fn tm_post_aces_scalar(v: f32, exposure: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tm_post_aces_f32x4(v: simd<f32, 4>, exposure: f32) -> simd<f32, 4> {
     let zero = std.simd.f32x4.splat(0.0f32)
     let one = std.simd.f32x4.splat(1.0f32)
@@ -82,6 +84,7 @@ priv fn tm_post_aces_f32x4(v: simd<f32, 4>, exposure: f32) -> simd<f32, 4> {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tm_post_aces_f32x8(v: simd<f32, 8>, exposure: f32) -> simd<f32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)
     let one = std.simd.f32x8.splat(1.0f32)
@@ -178,6 +181,7 @@ pub fn native_rsx_aces_tonemap_f32x4(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tm_post_linear_to_srgb_scalar(v: f32) -> f32 {
     if std.f32.is_nan(v) {
         return 0.0f32
@@ -207,6 +211,7 @@ priv fn tm_post_linear_to_srgb_scalar(v: f32) -> f32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tm_post_linear_to_srgb_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
     let zero = std.simd.f32x4.splat(0.0f32)
     let one = std.simd.f32x4.splat(1.0f32)
@@ -235,6 +240,7 @@ priv fn tm_post_linear_to_srgb_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tm_post_linear_to_srgb_f32x8(v: simd<f32, 8>) -> simd<f32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)
     let one = std.simd.f32x8.splat(1.0f32)
@@ -319,6 +325,7 @@ pub fn native_rsx_linear_to_srgb_batch(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn tm_post_luma_bin(
     r0: f32,
     g0: f32,
@@ -407,21 +414,39 @@ pub fn native_rsx_luma_histogram_64(
     }
 
     let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let base = i * 3u64
+        let bin0 = tm_post_luma_bin(
+            hdr_rgb[base], hdr_rgb[base + 1u64],
+            hdr_rgb[base + 2u64], min_log_luma, inv_log_range,
+        )
+        let bin1 = tm_post_luma_bin(
+            hdr_rgb[base + 3u64], hdr_rgb[base + 4u64],
+            hdr_rgb[base + 5u64], min_log_luma, inv_log_range,
+        )
+        let bin2 = tm_post_luma_bin(
+            hdr_rgb[base + 6u64], hdr_rgb[base + 7u64],
+            hdr_rgb[base + 8u64], min_log_luma, inv_log_range,
+        )
+        let bin3 = tm_post_luma_bin(
+            hdr_rgb[base + 9u64], hdr_rgb[base + 10u64],
+            hdr_rgb[base + 11u64], min_log_luma, inv_log_range,
+        )
+        hist_64[bin0] = hist_64[bin0] + 1u32
+        hist_64[bin1] = hist_64[bin1] + 1u32
+        hist_64[bin2] = hist_64[bin2] + 1u32
+        hist_64[bin3] = hist_64[bin3] + 1u32
+        i += 4u64
+    }
     while i + 2u64 <= count {
         let base = i * 3u64
         let bin0 = tm_post_luma_bin(
-            hdr_rgb[base],
-            hdr_rgb[base + 1u64],
-            hdr_rgb[base + 2u64],
-            min_log_luma,
-            inv_log_range,
+            hdr_rgb[base], hdr_rgb[base + 1u64],
+            hdr_rgb[base + 2u64], min_log_luma, inv_log_range,
         )
         let bin1 = tm_post_luma_bin(
-            hdr_rgb[base + 3u64],
-            hdr_rgb[base + 4u64],
-            hdr_rgb[base + 5u64],
-            min_log_luma,
-            inv_log_range,
+            hdr_rgb[base + 3u64], hdr_rgb[base + 4u64],
+            hdr_rgb[base + 5u64], min_log_luma, inv_log_range,
         )
         hist_64[bin0] = hist_64[bin0] + 1u32
         hist_64[bin1] = hist_64[bin1] + 1u32
@@ -430,11 +455,8 @@ pub fn native_rsx_luma_histogram_64(
     if i < count {
         let base = i * 3u64
         let bin = tm_post_luma_bin(
-            hdr_rgb[base],
-            hdr_rgb[base + 1u64],
-            hdr_rgb[base + 2u64],
-            min_log_luma,
-            inv_log_range,
+            hdr_rgb[base], hdr_rgb[base + 1u64],
+            hdr_rgb[base + 2u64], min_log_luma, inv_log_range,
         )
         hist_64[bin] = hist_64[bin] + 1u32
     }

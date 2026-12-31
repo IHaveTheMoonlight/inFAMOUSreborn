@@ -29,6 +29,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn taa_variance_clamp_rgb(
     neigh9_rgb: [f32],
     gamma: f32,
@@ -36,19 +37,51 @@ priv fn taa_variance_clamp_rgb(
 ) -> simd<f32, 4> {
     let sum = std.simd.f32x4.splat(0.0f32)
     let sum_sq = std.simd.f32x4.splat(0.0f32)
-    let i: u64 = 0u64
-    while i < 9u64 {
-        let o = i * 3u64
-        let x = std.simd.f32x4.from_array([
-            neigh9_rgb[o],
-            neigh9_rgb[o + 1u64],
-            neigh9_rgb[o + 2u64],
-            0.0f32,
-        ])
-        sum = std.simd.f32x4.add(sum, x)
-        sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x, x))
-        i += 1u64
-    }
+    let x0 = std.simd.f32x4.from_array([
+        neigh9_rgb[0u64], neigh9_rgb[1u64], neigh9_rgb[2u64], 0.0f32,
+    ])
+    sum = std.simd.f32x4.add(sum, x0)
+    sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x0, x0))
+    let x1 = std.simd.f32x4.from_array([
+        neigh9_rgb[3u64], neigh9_rgb[4u64], neigh9_rgb[5u64], 0.0f32,
+    ])
+    sum = std.simd.f32x4.add(sum, x1)
+    sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x1, x1))
+    let x2 = std.simd.f32x4.from_array([
+        neigh9_rgb[6u64], neigh9_rgb[7u64], neigh9_rgb[8u64], 0.0f32,
+    ])
+    sum = std.simd.f32x4.add(sum, x2)
+    sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x2, x2))
+    let x3 = std.simd.f32x4.from_array([
+        neigh9_rgb[9u64], neigh9_rgb[10u64], neigh9_rgb[11u64], 0.0f32,
+    ])
+    sum = std.simd.f32x4.add(sum, x3)
+    sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x3, x3))
+    let x4 = std.simd.f32x4.from_array([
+        neigh9_rgb[12u64], neigh9_rgb[13u64], neigh9_rgb[14u64], 0.0f32,
+    ])
+    sum = std.simd.f32x4.add(sum, x4)
+    sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x4, x4))
+    let x5 = std.simd.f32x4.from_array([
+        neigh9_rgb[15u64], neigh9_rgb[16u64], neigh9_rgb[17u64], 0.0f32,
+    ])
+    sum = std.simd.f32x4.add(sum, x5)
+    sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x5, x5))
+    let x6 = std.simd.f32x4.from_array([
+        neigh9_rgb[18u64], neigh9_rgb[19u64], neigh9_rgb[20u64], 0.0f32,
+    ])
+    sum = std.simd.f32x4.add(sum, x6)
+    sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x6, x6))
+    let x7 = std.simd.f32x4.from_array([
+        neigh9_rgb[21u64], neigh9_rgb[22u64], neigh9_rgb[23u64], 0.0f32,
+    ])
+    sum = std.simd.f32x4.add(sum, x7)
+    sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x7, x7))
+    let x8 = std.simd.f32x4.from_array([
+        neigh9_rgb[24u64], neigh9_rgb[25u64], neigh9_rgb[26u64], 0.0f32,
+    ])
+    sum = std.simd.f32x4.add(sum, x8)
+    sum_sq = std.simd.f32x4.add(sum_sq, std.simd.f32x4.mul(x8, x8))
     let inv9 = 1.0f32 / 9.0f32
     let m1 = std.simd.f32x4.mul(sum, std.simd.f32x4.splat(inv9))
     let m2 = std.simd.f32x4.mul(sum_sq, std.simd.f32x4.splat(inv9))

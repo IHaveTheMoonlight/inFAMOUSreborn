@@ -23,12 +23,14 @@ priv const VERTEX_UNPACK_BSWAP16_SWIZZLE: [u8; 16] = [
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vertex_unpack_read_be_u16(bytes: [u8], at: u64) -> u16 {
     std.bytes.load_u16_be(bytes, at)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vertex_unpack_read_be_u32(bytes: [u8], at: u64) -> u32 {
     std.bytes.load_u32_be(bytes, at)
 }
@@ -36,6 +38,7 @@ priv fn vertex_unpack_read_be_u32(bytes: [u8], at: u64) -> u32 {
 // Portable byte swap for four 32-bit lanes (two rotate/mask steps).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vertex_unpack_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
     let r = std.simd.u32x4.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
@@ -43,6 +46,7 @@ priv fn vertex_unpack_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vertex_unpack_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
     let r = std.simd.u32x8.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
@@ -51,12 +55,14 @@ priv fn vertex_unpack_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u
 // Branchless sign extension for RSX CMP packed 11-bit and 10-bit components.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vertex_unpack_s11(v: u32) -> i32 {
     (((v & 0x7FFu32) ^ 0x400u32) - 0x400u32).to_i32()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vertex_unpack_s10(v: u32) -> i32 {
     (((v & 0x3FFu32) ^ 0x200u32) - 0x200u32).to_i32()
 }
@@ -635,6 +641,7 @@ pub fn native_rsx_unpack_s16n_to_f32_batch(
 // normalized vectors.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vertex_unpack_store_u8n16(
     src: [u8],
     at: u64,

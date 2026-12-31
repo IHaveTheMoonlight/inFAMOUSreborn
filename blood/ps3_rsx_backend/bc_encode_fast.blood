@@ -27,6 +27,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bc_enc_pack_rgb565(r: u32, g: u32, b: u32) -> u16 {
     let r5 = (r * 31u32 + 127u32) / 255u32
     let g6 = (g * 63u32 + 127u32) / 255u32
@@ -40,6 +41,7 @@ priv fn bc_enc_pack_rgb565(r: u32, g: u32, b: u32) -> u16 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bc_enc_unpack_rgb565(c: u16) -> (u32, u32, u32) {
     let v = c.to_u32()
     let r5 = (v >> 11u32) & 0x1Fu32
@@ -56,6 +58,7 @@ priv fn bc_enc_unpack_rgb565(c: u16) -> (u32, u32, u32) {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bc_enc_reduce_min_u8x16(v: simd<u8, 16>) -> u8 {
     let m0 = std.simd.u8x16.min(
         v,
@@ -90,6 +93,7 @@ priv fn bc_enc_reduce_min_u8x16(v: simd<u8, 16>) -> u8 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bc_enc_reduce_max_u8x16(v: simd<u8, 16>) -> u8 {
     let m0 = std.simd.u8x16.max(
         v,
@@ -122,6 +126,60 @@ priv fn bc_enc_reduce_max_u8x16(v: simd<u8, 16>) -> u8 {
     std.simd.u8x16.lane(m3, 0u64)
 }
 
+// Pick the nearest of four broadcast palette entries for four RGBA8 pixels,
+// returning the four 2-bit selectors packed into one byte (pixel 0 in bits 0..1).
+// Ties resolve to the lowest palette index, matching the scalar selector loop.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bc_enc_pick4_selector_byte(
+    pix: simd<u8, 16>,
+    pal0: simd<u8, 16>,
+    pal1: simd<u8, 16>,
+    pal2: simd<u8, 16>,
+    pal3: simd<u8, 16>,
+) -> u32 {
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let d0 = std.simd.u8x16.wrapping_sub(
+        std.simd.u8x16.max(pal0, pix),
+        std.simd.u8x16.min(pal0, pix),
+    )
+    let d1 = std.simd.u8x16.wrapping_sub(
+        std.simd.u8x16.max(pal1, pix),
+        std.simd.u8x16.min(pal1, pix),
+    )
+    let d2 = std.simd.u8x16.wrapping_sub(
+        std.simd.u8x16.max(pal2, pix),
+        std.simd.u8x16.min(pal2, pix),
+    )
+    let d3 = std.simd.u8x16.wrapping_sub(
+        std.simd.u8x16.max(pal3, pix),
+        std.simd.u8x16.min(pal3, pix),
+    )
+    let dist0 = std.simd.u8x16.udot(zero32, d0, d0)
+    let dist1 = std.simd.u8x16.udot(zero32, d1, d1)
+    let dist2 = std.simd.u8x16.udot(zero32, d2, d2)
+    let dist3 = std.simd.u8x16.udot(zero32, d3, d3)
+    let zero_i = std.simd.u32x4.splat(0u32)
+    let one_i = std.simd.u32x4.splat(1u32)
+    let two_i = std.simd.u32x4.splat(2u32)
+    let three_i = std.simd.u32x4.splat(3u32)
+    let min01 = std.simd.u32x4.min(dist0, dist1)
+    let best01 = std.simd.u32x4.select(
+        dist1 < dist0, one_i, zero_i,
+    )
+    let min012 = std.simd.u32x4.min(min01, dist2)
+    let best012 = std.simd.u32x4.select(
+        dist2 < min01, two_i, best01,
+    )
+    let best = std.simd.u32x4.select(
+        dist3 < min012, three_i, best012,
+    )
+    let lanes = std.simd.u32x4.to_array(best)
+    lanes[0] | (lanes[1] << 2u32) |
+        (lanes[2] << 4u32) | (lanes[3] << 6u32)
+}
+
 // ----------------------------------------------------------------------------
 // BC1/DXT1 opaque block encoder (16 RGBA8 pixels, row-major 4x4).
 //
@@ -132,7 +190,7 @@ priv fn bc_enc_reduce_max_u8x16(v: simd<u8, 16>) -> u8 {
 // selector word 0. Returns 1 on success, or -1 if either slice is too short
 // (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bc1_encode_block(rgba16: [u8], mut out_block: [u8]) -> i32 {
@@ -209,36 +267,54 @@ pub fn native_rsx_bc1_encode_block(rgba16: [u8], mut out_block: [u8]) -> i32 {
             (b0 + 2u32 * b1 + 1u32) / 3u32,
         ]
 
-        let pal16 = std.simd.u8x16.from_array([
+        let pal0 = std.simd.u8x16.from_array([
             pal_r[0].to_u8(), pal_g[0].to_u8(), pal_b[0].to_u8(), 0u8,
+            pal_r[0].to_u8(), pal_g[0].to_u8(), pal_b[0].to_u8(), 0u8,
+            pal_r[0].to_u8(), pal_g[0].to_u8(), pal_b[0].to_u8(), 0u8,
+            pal_r[0].to_u8(), pal_g[0].to_u8(), pal_b[0].to_u8(), 0u8,
+        ])
+        let pal1 = std.simd.u8x16.from_array([
             pal_r[1].to_u8(), pal_g[1].to_u8(), pal_b[1].to_u8(), 0u8,
+            pal_r[1].to_u8(), pal_g[1].to_u8(), pal_b[1].to_u8(), 0u8,
+            pal_r[1].to_u8(), pal_g[1].to_u8(), pal_b[1].to_u8(), 0u8,
+            pal_r[1].to_u8(), pal_g[1].to_u8(), pal_b[1].to_u8(), 0u8,
+        ])
+        let pal2 = std.simd.u8x16.from_array([
             pal_r[2].to_u8(), pal_g[2].to_u8(), pal_b[2].to_u8(), 0u8,
+            pal_r[2].to_u8(), pal_g[2].to_u8(), pal_b[2].to_u8(), 0u8,
+            pal_r[2].to_u8(), pal_g[2].to_u8(), pal_b[2].to_u8(), 0u8,
+            pal_r[2].to_u8(), pal_g[2].to_u8(), pal_b[2].to_u8(), 0u8,
+        ])
+        let pal3 = std.simd.u8x16.from_array([
+            pal_r[3].to_u8(), pal_g[3].to_u8(), pal_b[3].to_u8(), 0u8,
+            pal_r[3].to_u8(), pal_g[3].to_u8(), pal_b[3].to_u8(), 0u8,
+            pal_r[3].to_u8(), pal_g[3].to_u8(), pal_b[3].to_u8(), 0u8,
             pal_r[3].to_u8(), pal_g[3].to_u8(), pal_b[3].to_u8(), 0u8,
         ])
-        let zero32 = std.simd.u32x4.splat(0u32)
-        let k: u64 = 0u64
-        while k < 16u64 {
-            let off = k * 4u64
-            let pr = rgba16[off]
-            let pg = rgba16[off + 1u64]
-            let pb = rgba16[off + 2u64]
-            let pix16 = std.simd.u8x16.from_array([
-                pr, pg, pb, 0u8, pr, pg, pb, 0u8,
-                pr, pg, pb, 0u8, pr, pg, pb, 0u8,
-            ])
-            let diff = std.simd.u8x16.wrapping_sub(
-                std.simd.u8x16.max(pal16, pix16),
-                std.simd.u8x16.min(pal16, pix16),
-            )
-            let dists = std.simd.u8x16.udot(zero32, diff, diff)
-            let min_d = std.simd.u32x4.reduce_min(dists)
-            let eq = std.simd.boolx4.bitmask(
-                dists == std.simd.u32x4.splat(min_d),
-            )
-            let best_i = std.u32.trailing_zeros(eq)
-            selector_word = selector_word | (best_i << (k.to_u32() * 2u32))
-            k += 1u64
-        }
+        let rgb_mask = std.simd.u8x16.from_array([
+            0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+        ])
+        let pix0 = std.simd.u8x16.load(rgba16, 0u64) & rgb_mask
+        let pix1 = std.simd.u8x16.load(rgba16, 16u64) & rgb_mask
+        let pix2 = std.simd.u8x16.load(rgba16, 32u64) & rgb_mask
+        let pix3 = std.simd.u8x16.load(rgba16, 48u64) & rgb_mask
+        let s0 = bc_enc_pick4_selector_byte(
+            pix0, pal0, pal1, pal2, pal3,
+        )
+        let s1 = bc_enc_pick4_selector_byte(
+            pix1, pal0, pal1, pal2, pal3,
+        )
+        let s2 = bc_enc_pick4_selector_byte(
+            pix2, pal0, pal1, pal2, pal3,
+        )
+        let s3 = bc_enc_pick4_selector_byte(
+            pix3, pal0, pal1, pal2, pal3,
+        )
+        selector_word = s0 | (s1 << 8u32) |
+            (s2 << 16u32) | (s3 << 24u32)
     }
 
     let word = c0.to_u64() | (c1.to_u64() << 16u64) |
@@ -256,7 +332,7 @@ pub fn native_rsx_bc1_encode_block(rgba16: [u8], mut out_block: [u8]) -> i32 {
 // `src_pitch` bytes per row. Returns the number of blocks written, 0 for an
 // empty image, or -1 on invalid/OOB inputs (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bc1_encode_rgba8_rect(
@@ -362,7 +438,7 @@ pub fn native_rsx_bc1_encode_rgba8_rect(
 // a0 == a1 with an all-zero index stream. Returns 1 on success, or -1 if
 // either slice is too short (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bc4_encode_block(vals16: [u8], mut out_block: [u8]) -> i32 {
@@ -451,7 +527,7 @@ pub fn native_rsx_bc4_encode_block(vals16: [u8], mut out_block: [u8]) -> i32 {
 // pixels; the alpha channel is ignored. Returns -1 if either slice has fewer
 // than pixel_count * 4 bytes.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rgba8_sse_error(

@@ -52,6 +52,7 @@ pub const RSX_DS_KEY_BITS: u32 = 37u32
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ds_fast_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
     let r = std.simd.u32x4.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
@@ -59,6 +60,7 @@ priv fn ds_fast_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4>
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ds_fast_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
     let r = std.simd.u32x8.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
@@ -67,6 +69,7 @@ priv fn ds_fast_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8>
 // Unpack four big-endian Z24S8 words at `i` into f32 depth + packed u8 stencil.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ds_fast_unpack_z24s8_4(
     src_be: [u8],
     mut dst_d32f: [f32],
@@ -90,6 +93,7 @@ priv fn ds_fast_unpack_z24s8_4(
 // Unpack eight big-endian Z24S8 words at `i` into f32 depth + packed u8 stencil.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ds_fast_unpack_z24s8_8(
     src_be: [u8],
     mut dst_d32f: [f32],
@@ -114,6 +118,7 @@ priv fn ds_fast_unpack_z24s8_8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ds_fast_bool_bit(value: u32) -> u32 {
     (value | (0u32 - value)) >> 31u32
 }
@@ -126,6 +131,7 @@ priv fn ds_fast_bool_bit(value: u32) -> u32 {
 // masking on the nonzero flag keeps ZERO distinct from KEEP without branches.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ds_fast_stencil_op_code(op: u32) -> u32 {
     let nz = ds_fast_bool_bit(op)
     (((op & 0xFu32) + 1u32) & 0xFu32) & (0u32 - nz)
@@ -170,7 +176,15 @@ pub fn native_rsx_unpack_z24s8_be_to_f32_u8(
     let denom_scalar = RSX_Z24_MAX.to_f32()
 
     let i: u64 = 0u64
-    while i + 8u64 <= n {
+    while i + 16u64 <= n {
+        ds_fast_unpack_z24s8_8(src_be, mut dst_d32f, mut dst_s8, i, mask8, s8_mask8, denom8)
+        ds_fast_unpack_z24s8_8(
+            src_be, mut dst_d32f, mut dst_s8, i + 8u64,
+            mask8, s8_mask8, denom8,
+        )
+        i += 16u64
+    }
+    if i + 8u64 <= n {
         ds_fast_unpack_z24s8_8(src_be, mut dst_d32f, mut dst_s8, i, mask8, s8_mask8, denom8)
         i += 8u64
     }

@@ -437,7 +437,6 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
     for (; idx < n_avail; idx++) {
         const u8* p = ucode + (idx << 4);
         const u32 d1 = rd_le(p + 4);
-        const u32 d2 = rd_le(p + 8);
         const u32 d3 = rd_le(p + 12);
         instrs++;
 
@@ -453,6 +452,7 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
         }
         const u32 use = vm | sm;
         if (use) {
+            const u32 d2 = rd_le(p + 8);
             const u32 input_src = (d1 >> 8) & 0xF;
             const u32 src0 = ((d2 >> 23) & 0x1FF) | ((d1 & 0xFF) << 9);
             const u32 src1 = (d2 >> 6) & 0x1FFFF;
@@ -674,7 +674,8 @@ static int rsx_vp_decompile_impl(
     static int s_iters = -1;
     if (has_flow) {
         if (s_iters < 0) { const char* e = getenv("VP_FLOW_ITERS");
-                           s_iters = (e && atoi(e) > 0) ? atoi(e) : 16384; }
+                           const int v = e ? atoi(e) : 0;
+                           s_iters = v > 0 ? v : 16384; }
         out_lit(&b, "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
                     "    [loop] for (int _it = 0; _it < ");
         out_i32(&b, s_iters);
@@ -739,7 +740,10 @@ static int rsx_vp_decompile_impl(
          * the vertex colour with a material constant under a CC test, so its
          * text took that constant's alpha of 0 and the alpha test discarded
          * every glyph. */
-        CondCtx cc = { cond_test && cond != 7, cond, (d0 >> 25) & 1, {0} };
+        CondCtx cc;
+        cc.test = cond_test && cond != 7;
+        cc.cond = cond;
+        cc.sel = (d0 >> 25) & 1;
         if (cc.test && cond != 0) {
             cc.swz[0] = SWZ[(d0 >> 8) & 3]; cc.swz[1] = SWZ[(d0 >> 6) & 3];
             cc.swz[2] = SWZ[(d0 >> 4) & 3]; cc.swz[3] = SWZ[(d0 >> 2) & 3];

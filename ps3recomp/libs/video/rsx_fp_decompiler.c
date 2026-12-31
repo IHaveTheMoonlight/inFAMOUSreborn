@@ -15,6 +15,13 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(__SSE2__) || \
+    (defined(_MSC_VER) && (defined(_M_X64) || \
+        (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
+#define FP_HAVE_SSE2 1
+#include <emmintrin.h>
+#endif
+
 #if defined(_MSC_VER)
 #define FP_COLD_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
@@ -154,6 +161,30 @@ u32 rsx_fp_read_word(const u8* p)
     return fp_read_word_fast(p);
 }
 
+/* Four consecutive guest instruction/constant words in one 16-byte chunk.
+ * The word transform is just a byte swap inside each 16-bit lane, so on SSE2
+ * hosts one vector load plus two shifts handles all four words. */
+typedef struct { u32 w0, w1, w2, w3; } fp_words16;
+
+static inline fp_words16 fp_read_words16_fast(const u8* p)
+{
+    fp_words16 r;
+#if defined(FP_HAVE_SSE2)
+    __m128i v = _mm_loadu_si128((const __m128i*)p);
+    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+    r.w0 = (u32)_mm_cvtsi128_si32(v);
+    r.w1 = (u32)_mm_cvtsi128_si32(_mm_srli_si128(v, 4));
+    r.w2 = (u32)_mm_cvtsi128_si32(_mm_srli_si128(v, 8));
+    r.w3 = (u32)_mm_cvtsi128_si32(_mm_srli_si128(v, 12));
+#else
+    r.w0 = fp_read_word_fast(p + 0);
+    r.w1 = fp_read_word_fast(p + 4);
+    r.w2 = fp_read_word_fast(p + 8);
+    r.w3 = fp_read_word_fast(p + 12);
+#endif
+    return r;
+}
+
 static inline int fp_word_is_const(u32 w)
 {
     return (w & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST;
@@ -177,10 +208,8 @@ u32 rsx_fp_texture_mask(const u8* ucode, u32 max_bytes)
     if (!ucode) return 0xFFFFu;
     u32 mask = 0;
     for (u32 off = 0; off + 16 <= max_bytes; ) {
-        const u32 w0 = fp_read_word_fast(ucode + off);
-        const u32 w1 = fp_read_word_fast(ucode + off + 4);
-        const u32 w2 = fp_read_word_fast(ucode + off + 8);
-        const u32 w3 = fp_read_word_fast(ucode + off + 12);
+        const fp_words16 iw = fp_read_words16_fast(ucode + off);
+        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
         const u32 op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT;
         /* Branch destinations may extend past the first END instruction.
          * Keep all bindings for flow-control programs until CFG analysis exists. */
@@ -202,10 +231,8 @@ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
     if (!ucode) return 0;
     u32 off = 0;
     while (off + 16 <= max_bytes) {
-        const u32 w0 = fp_read_word_fast(ucode + off + 0);
-        const u32 w1 = fp_read_word_fast(ucode + off + 4);
-        const u32 w2 = fp_read_word_fast(ucode + off + 8);
-        const u32 w3 = fp_read_word_fast(ucode + off + 12);
+        const fp_words16 iw = fp_read_words16_fast(ucode + off);
+        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
         off += 16;
         /* A CONST source pulls an inline 16-byte constant slot. */
         if (fp_instruction_has_constant(w1, w2, w3)) {
@@ -249,24 +276,19 @@ int rsx_fp_collect_constants(
 
     u32 off = 0;
     while (off + 16 <= max_bytes) {
-        const u32 w0 = fp_read_word_fast(ucode + off + 0);
-        const u32 w1 = fp_read_word_fast(ucode + off + 4);
-        const u32 w2 = fp_read_word_fast(ucode + off + 8);
-        const u32 w3 = fp_read_word_fast(ucode + off + 12);
+        const fp_words16 iw = fp_read_words16_fast(ucode + off);
+        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
         off += 16;
         if (fp_instruction_has_constant(w1, w2, w3)) {
             if (off + 16 > max_bytes ||
                 out->count >= RSX_FP_MAX_INLINE_CONSTANTS)
                 return -1;
             u32* dst = out->values[out->count];
-            dst[0] = fp_sanitize_constant_word(
-                fp_read_word_fast(ucode + off + 0));
-            dst[1] = fp_sanitize_constant_word(
-                fp_read_word_fast(ucode + off + 4));
-            dst[2] = fp_sanitize_constant_word(
-                fp_read_word_fast(ucode + off + 8));
-            dst[3] = fp_sanitize_constant_word(
-                fp_read_word_fast(ucode + off + 12));
+            const fp_words16 cw = fp_read_words16_fast(ucode + off);
+            dst[0] = fp_sanitize_constant_word(cw.w0);
+            dst[1] = fp_sanitize_constant_word(cw.w1);
+            dst[2] = fp_sanitize_constant_word(cw.w2);
+            dst[3] = fp_sanitize_constant_word(cw.w3);
             out->count++;
             off += 16;
         }
@@ -299,6 +321,23 @@ static inline u32 fp_load_le32(const u8* p)
 #endif
 }
 
+/* Load eight consecutive bytes as one little-endian word on any host. */
+static inline u64 fp_load_le64(const u8* p)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    u64 w;
+    memcpy(&w, p, 8u);
+    return w;
+#elif defined(_MSC_VER) || defined(_WIN32)
+    u64 w;
+    memcpy(&w, p, 8u);
+    return w;
+#else
+    return (u64)fp_load_le32(p) | ((u64)fp_load_le32(p + 4) << 32);
+#endif
+}
+
 /* Word-wide FNV-1a step: exact same byte sequence as four fp_hash_byte calls. */
 static inline u64 fp_hash_u32_le(u64 hash, u32 w)
 {
@@ -309,21 +348,36 @@ static inline u64 fp_hash_u32_le(u64 hash, u32 w)
     return hash;
 }
 
-static inline u32 fp_hash32_u32_le(u32 h, u32 w)
+static inline u64 fp_hash_u64_le(u64 hash, u64 w)
 {
-    h = (h ^ (w & 0xFFu)) * 16777619u;
-    h = (h ^ ((w >> 8) & 0xFFu)) * 16777619u;
-    h = (h ^ ((w >> 16) & 0xFFu)) * 16777619u;
-    h = (h ^ (w >> 24)) * 16777619u;
+    hash = fp_hash_byte(hash, (u8)(w & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)((w >> 8) & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)((w >> 16) & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)((w >> 24) & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)((w >> 32) & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)((w >> 40) & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)((w >> 48) & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)(w >> 56));
+    return hash;
+}
+
+static inline u32 fp_hash32_u64_le(u32 h, u64 w)
+{
+    h = (h ^ (u32)(w & 0xFFu)) * 16777619u;
+    h = (h ^ (u32)((w >> 8) & 0xFFu)) * 16777619u;
+    h = (h ^ (u32)((w >> 16) & 0xFFu)) * 16777619u;
+    h = (h ^ (u32)((w >> 24) & 0xFFu)) * 16777619u;
+    h = (h ^ (u32)((w >> 32) & 0xFFu)) * 16777619u;
+    h = (h ^ (u32)((w >> 40) & 0xFFu)) * 16777619u;
+    h = (h ^ (u32)((w >> 48) & 0xFFu)) * 16777619u;
+    h = (h ^ (u32)(w >> 56)) * 16777619u;
     return h;
 }
 
 static inline u64 fp_hash_16(const u8* p, u64 h)
 {
-    h = fp_hash_u32_le(h, fp_load_le32(p + 0));
-    h = fp_hash_u32_le(h, fp_load_le32(p + 4));
-    h = fp_hash_u32_le(h, fp_load_le32(p + 8));
-    h = fp_hash_u32_le(h, fp_load_le32(p + 12));
+    h = fp_hash_u64_le(h, fp_load_le64(p + 0));
+    h = fp_hash_u64_le(h, fp_load_le64(p + 8));
     return h;
 }
 
@@ -331,12 +385,18 @@ static u64 fp_hash_bytes(const void* data, u32 size, u64 hash)
 {
     const u8* bytes = (const u8*)data;
     u32 i = 0;
-    for (; i + 16u <= size; i += 16u) {
-        hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i + 0u));
-        hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i + 4u));
-        hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i + 8u));
-        hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i + 12u));
+    for (; i + 32u <= size; i += 32u) {
+        hash = fp_hash_u64_le(hash, fp_load_le64(bytes + i + 0u));
+        hash = fp_hash_u64_le(hash, fp_load_le64(bytes + i + 8u));
+        hash = fp_hash_u64_le(hash, fp_load_le64(bytes + i + 16u));
+        hash = fp_hash_u64_le(hash, fp_load_le64(bytes + i + 24u));
     }
+    for (; i + 16u <= size; i += 16u) {
+        hash = fp_hash_u64_le(hash, fp_load_le64(bytes + i + 0u));
+        hash = fp_hash_u64_le(hash, fp_load_le64(bytes + i + 8u));
+    }
+    for (; i + 8u <= size; i += 8u)
+        hash = fp_hash_u64_le(hash, fp_load_le64(bytes + i));
     for (; i + 4u <= size; i += 4u)
         hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i));
     for (; i < size; ++i)
@@ -543,10 +603,8 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
     u32 instruction_count = 0;
     u32 constant_count = 0;
     while (off + 16 <= max_bytes) {
-        const u32 w0 = fp_read_word_fast(ucode + off + 0);
-        const u32 w1 = fp_read_word_fast(ucode + off + 4);
-        const u32 w2 = fp_read_word_fast(ucode + off + 8);
-        const u32 w3 = fp_read_word_fast(ucode + off + 12);
+        const fp_words16 iw = fp_read_words16_fast(ucode + off);
+        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
         hash = fp_hash_16(ucode + off, hash);
         instruction_count++;
         off += 16;
@@ -649,11 +707,12 @@ static inline void fp_copy_small(char* d, const char* s, u32 n)
     if (n) d[0] = s[0];
 }
 
+/* Once an append overflows, len is latched to cap so every later append fails
+ * its existing bounds check without a separate ok-guard branch on hot paths. */
 static inline void out_bytes(Out* o, const char* s, u32 n)
 {
-    if (!o->ok) return;
     const u32 len = o->len;
-    if (len + n + 1u > o->cap) { o->ok = 0; return; }
+    if (len + n + 1u > o->cap) { o->ok = 0; o->len = o->cap; return; }
     if (n <= 63u)
         fp_copy_small(o->p + len, s, n);
     else
@@ -665,9 +724,8 @@ static inline void out_bytes(Out* o, const char* s, u32 n)
 
 static inline void out_ch(Out* o, char ch)
 {
-    if (!o->ok) return;
     const u32 len = o->len;
-    if (len + 2u > o->cap) { o->ok = 0; return; }
+    if (len + 2u > o->cap) { o->ok = 0; o->len = o->cap; return; }
     o->p[len] = ch;
     o->len = len + 1u;
 }
@@ -708,17 +766,16 @@ FP_COLD_NOINLINE static void fp_diag_extract_consts(int n, const float* out)
 
 static inline void out_u32(Out* o, u32 v)
 {
-    if (!o->ok) return;
     if (v < 10u) {
         const u32 len = o->len;
-        if (len + 2u > o->cap) { o->ok = 0; return; }
+        if (len + 2u > o->cap) { o->ok = 0; o->len = o->cap; return; }
         o->p[len] = (char)('0' + v);
         o->len = len + 1u;
         return;
     }
     if (v < 100u) {
         const u32 len = o->len;
-        if (len + 3u > o->cap) { o->ok = 0; return; }
+        if (len + 3u > o->cap) { o->ok = 0; o->len = o->cap; return; }
         const char* s = fp_dig2 + (v << 1);
         char* d = o->p + len;
         d[0] = s[0]; d[1] = s[1];
@@ -731,7 +788,7 @@ static inline void out_u32(Out* o, u32 v)
         const char* ls = fp_dig2 + (r << 1);
         if (q < 10u) {
             const u32 len = o->len;
-            if (len + 4u > o->cap) { o->ok = 0; return; }
+            if (len + 4u > o->cap) { o->ok = 0; o->len = o->cap; return; }
             char* d = o->p + len;
             d[0] = (char)('0' + q);
             d[1] = ls[0]; d[2] = ls[1];
@@ -739,7 +796,7 @@ static inline void out_u32(Out* o, u32 v)
             return;
         }
         const u32 len = o->len;
-        if (len + 5u > o->cap) { o->ok = 0; return; }
+        if (len + 5u > o->cap) { o->ok = 0; o->len = o->cap; return; }
         const char* hs = fp_dig2 + (q << 1);
         char* d = o->p + len;
         d[0] = hs[0]; d[1] = hs[1]; d[2] = ls[0]; d[3] = ls[1];
@@ -753,7 +810,7 @@ static inline void out_u32(Out* o, u32 v)
         v /= 10u;
     }
     const u32 len = o->len;
-    if (len + n + 1u > o->cap) { o->ok = 0; return; }
+    if (len + n + 1u > o->cap) { o->ok = 0; o->len = o->cap; return; }
     char* d = o->p + len;
     do { *d++ = tmp[--n]; } while (n);
     o->len = (u32)(d - o->p);
@@ -844,10 +901,11 @@ static inline u32 fmt_src_fast(const Src* s, const char* input_text, u32 input_l
     if (s->type == FP_REG_TYPE_TEMP) {
         *d++ = s->half ? 'h' : 'r';
         *d++ = '[';
-        const u32 index = s->index;
+        const u32 index = s->index & 0x3Fu;
         if (index >= 10u) {
-            *d++ = (char)('0' + index / 10u);
-            *d++ = (char)('0' + index % 10u);
+            const char* ds = fp_dig2 + (index << 1);
+            *d++ = ds[0];
+            *d++ = ds[1];
         } else {
             *d++ = (char)('0' + index);
         }
@@ -1060,10 +1118,8 @@ static int rsx_fp_decompile_internal(
                 blk_else[n_blk - 1] = 0;
             }
         }
-        const u32 w0 = fp_read_word_fast(ucode + off + 0);
-        const u32 w1 = fp_read_word_fast(ucode + off + 4);
-        const u32 w2 = fp_read_word_fast(ucode + off + 8);
-        const u32 w3 = fp_read_word_fast(ucode + off + 12);
+        const fp_words16 iw = fp_read_words16_fast(ucode + off);
+        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
         off += 16;
         count++;
 
@@ -1099,14 +1155,11 @@ static int rsx_fp_decompile_internal(
                 off += 16;
                 buffered_constant_count++;
             } else if (off + 16 <= max_bytes) {
-                const u32 c0 = fp_sanitize_constant_word(
-                    fp_read_word_fast(ucode + off + 0));
-                const u32 c1 = fp_sanitize_constant_word(
-                    fp_read_word_fast(ucode + off + 4));
-                const u32 c2 = fp_sanitize_constant_word(
-                    fp_read_word_fast(ucode + off + 8));
-                const u32 c3 = fp_sanitize_constant_word(
-                    fp_read_word_fast(ucode + off + 12));
+                const fp_words16 cw = fp_read_words16_fast(ucode + off);
+                const u32 c0 = fp_sanitize_constant_word(cw.w0);
+                const u32 c1 = fp_sanitize_constant_word(cw.w1);
+                const u32 c2 = fp_sanitize_constant_word(cw.w2);
+                const u32 c3 = fp_sanitize_constant_word(cw.w3);
                 memcpy(&k[0], &c0, 4);
                 memcpy(&k[1], &c1, 4);
                 memcpy(&k[2], &c2, 4);
@@ -1890,24 +1943,19 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
     if (!ucode || !out) return 0;
     u32 off = 0; int n = 0;
     while (off + 16 <= max_bytes) {
-        const u32 w0 = fp_read_word_fast(ucode + off + 0);
-        const u32 w1 = fp_read_word_fast(ucode + off + 4);
-        const u32 w2 = fp_read_word_fast(ucode + off + 8);
-        const u32 w3 = fp_read_word_fast(ucode + off + 12);
+        const fp_words16 iw = fp_read_words16_fast(ucode + off);
+        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
         off += 16;
         const int is_branch = (w2 & FP_BRANCH) != 0;
         const int has_k = !is_branch &&
             fp_instruction_has_constant(w1, w2, w3);
         if (has_k) {
             if (off + 16 <= max_bytes) {
-                const u32 c0 = fp_sanitize_constant_word(
-                    fp_read_word_fast(ucode + off + 0));
-                const u32 c1 = fp_sanitize_constant_word(
-                    fp_read_word_fast(ucode + off + 4));
-                const u32 c2 = fp_sanitize_constant_word(
-                    fp_read_word_fast(ucode + off + 8));
-                const u32 c3 = fp_sanitize_constant_word(
-                    fp_read_word_fast(ucode + off + 12));
+                const fp_words16 cw = fp_read_words16_fast(ucode + off);
+                const u32 c0 = fp_sanitize_constant_word(cw.w0);
+                const u32 c1 = fp_sanitize_constant_word(cw.w1);
+                const u32 c2 = fp_sanitize_constant_word(cw.w2);
+                const u32 c3 = fp_sanitize_constant_word(cw.w3);
                 if (n < max_out) {
                     float* dst = out + n * 4;
                     memcpy(dst + 0, &c0, 4);
@@ -1939,15 +1987,11 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
     if (!ucode) return h;
     u32 off = 0;
     while (off + 16 <= max_bytes) {
-        const u32 w0 = fp_read_word_fast(ucode + off + 0);
-        const u32 w1 = fp_read_word_fast(ucode + off + 4);
-        const u32 w2 = fp_read_word_fast(ucode + off + 8);
-        const u32 w3 = fp_read_word_fast(ucode + off + 12);
         const u8* p = ucode + off;
-        h = fp_hash32_u32_le(h, fp_load_le32(p + 0));
-        h = fp_hash32_u32_le(h, fp_load_le32(p + 4));
-        h = fp_hash32_u32_le(h, fp_load_le32(p + 8));
-        h = fp_hash32_u32_le(h, fp_load_le32(p + 12));
+        const fp_words16 iw = fp_read_words16_fast(p);
+        const u32 w0 = iw.w0, w1 = iw.w1, w2 = iw.w2, w3 = iw.w3;
+        h = fp_hash32_u64_le(h, fp_load_le64(p + 0));
+        h = fp_hash32_u64_le(h, fp_load_le64(p + 8));
         off += 16;
         const int is_branch = (w2 & FP_BRANCH) != 0;
         const int has_k = !is_branch &&

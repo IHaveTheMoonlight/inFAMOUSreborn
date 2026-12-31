@@ -22,7 +22,10 @@
  *   - ELF (Linux/BSD) GCC/Clang: __thread with initial-exec, which resolves the
  *     offset from the thread pointer instead of calling __tls_get_addr from
  *     -fPIC lifted code. The runtime/executable is statically linked, so IE is
- *     safe; layout is unchanged.
+ *     safe; layout is unchanged. Non-PIC/non-PIE executable builds (where the
+ *     module is known to be the main executable) can use the cheaper local-exec
+ *     model: a direct TP-relative offset with no GOT slot load. PIC/PIE builds
+ *     keep initial-exec so shared objects stay valid.
  *   - macOS (Mach-O): __thread uses the native TLV access; tls_model is ELF-only
  *     and is deliberately not applied.
  *   - Windows clang (gnu target): __declspec(thread) selects native TLS rather
@@ -48,9 +51,17 @@
       * C++ also asserts constant initialization here, dropping the TLS-init
       * guard for the same reason clang-cl needs it above. */
 #    if defined(__clang__) && defined(__cplusplus)
-#      define PPU_THREAD_LOCAL __attribute__((require_constant_initialization)) __thread __attribute__((tls_model("initial-exec")))
+#      if defined(__PIC__) || defined(__PIE__)
+#        define PPU_THREAD_LOCAL __attribute__((require_constant_initialization)) __thread __attribute__((tls_model("initial-exec")))
+#      else
+#        define PPU_THREAD_LOCAL __attribute__((require_constant_initialization)) __thread __attribute__((tls_model("local-exec")))
+#      endif
 #    else
-#      define PPU_THREAD_LOCAL __thread __attribute__((tls_model("initial-exec")))
+#      if defined(__PIC__) || defined(__PIE__)
+#        define PPU_THREAD_LOCAL __thread __attribute__((tls_model("initial-exec")))
+#      else
+#        define PPU_THREAD_LOCAL __thread __attribute__((tls_model("local-exec")))
+#      endif
 #    endif
 #  elif defined(_WIN32) && defined(__clang__)
 #    define PPU_THREAD_LOCAL __declspec(thread)

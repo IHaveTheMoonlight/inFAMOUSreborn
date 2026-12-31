@@ -146,24 +146,17 @@ static V242B_ALWAYS_INLINE void v242b__setcsr(unsigned csr)
     v242b__write_fpsr(fpsr);
 }
 #else
+/* v264: use the compiler intrinsics rather than inline-asm memory operands.
+ * GCC's -fstack-protector-strong treats an address-taken local as needing a
+ * canary, which put a stack frame and canary check in front of every soft FMA. */
 static V242B_ALWAYS_INLINE unsigned v242b__getcsr(void)
 {
-#  if defined(_MSC_VER)
     return _mm_getcsr();
-#  else
-    unsigned csr;
-    __asm__ volatile("stmxcsr %0" : "=m"(csr));
-    return csr;
-#  endif
 }
 
 static V242B_ALWAYS_INLINE void v242b__setcsr(unsigned csr)
 {
-#  if defined(_MSC_VER)
     _mm_setcsr(csr);
-#  else
-    __asm__ volatile("ldmxcsr %0" :: "m"(csr));
-#  endif
 }
 #endif
 
@@ -214,24 +207,23 @@ static V242B_ALWAYS_INLINE float v242b_fmaf(float a, float b, float c)
     __asm__ volatile("" : "+x"(a), "+x"(b), "+x"(c) : "r"(csr));
 #  endif
     /* conversions + product in the caller's mode: DAZ applies to the float inputs; the product is exact */
-    const __m128d p  = _mm_mul_sd(_mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(a)),
-                                  _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(b)));
-    const __m128d cd = _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(c));
+    __m128d p  = _mm_mul_sd(_mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(a)),
+                            _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(b)));
+    __m128d cd = _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(c));
     if ((csr & 0x6000u) == 0x6000u)   /* RZ: RZ_float(RZ_double(x)) == RZ_float(x) */
         return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), _mm_add_sd(p, cd)));
 #  if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
-    /* Round-to-odd: do the add in RZ and restore the caller's mode in one ordered
-     * block so the compiler cannot move the add or the final conversion across the
-     * MXCSR mode switches. */
+    /* Round-to-odd: do the add in RZ and restore the caller's mode with ordered
+     * intrinsics + compiler barriers so the compiler cannot move the add or the
+     * final conversion across the MXCSR mode switches. */
     const unsigned rzcsr = (csr & ~0x603Fu) | 0x6000u;
-    unsigned flags;
-    __m128d s = p;
-    __asm__ volatile("ldmxcsr %2\n\t"
-                     "addsd %3, %0\n\t"
-                     "stmxcsr %1\n\t"
-                     "ldmxcsr %4"
-                     : "+x"(s), "=&m"(flags)
-                     : "m"(rzcsr), "x"(cd), "m"(csr));
+    v242b__setcsr(rzcsr);
+    __asm__ volatile("" : "+x"(p), "+x"(cd) : "r"(rzcsr) : "memory");
+    __m128d s = _mm_add_sd(p, cd);
+    __asm__ volatile("" : "+x"(s) :: "memory");
+    const unsigned flags = v242b__getcsr();
+    v242b__setcsr(csr);
+    __asm__ volatile("" : "+x"(s) :: "memory");
     if (flags & 0x20u) s = _mm_castsi128_pd(_mm_or_si128(_mm_castpd_si128(s), _mm_cvtsi32_si128(1)));
     /* RD: the RZ add produced +0 for an exact cancellation / opposite-sign zeros;
      * IEEE FMA in RD returns -0 there unless both product and c are +0. */
@@ -331,6 +323,18 @@ static V242B_NOINL double v242b__fma_special(double a, double b, double c)
     const __m128d p = _mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b));
     return _mm_cvtsd_f64(_mm_add_sd(p, _mm_set_sd(c)));
 }
+
+/* Outlined exact-zero-product and zero-addend cases: one rounding, but rare
+ * enough in normal data that keeping them out of the main frame helps. */
+static V242B_NOINL double v242b__fma_zero_prod(double a, double b, double c)
+{
+    const __m128d p = _mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b));
+    return _mm_cvtsd_f64(_mm_add_sd(p, _mm_set_sd(c)));
+}
+static V242B_NOINL double v242b__fma_zero_c(double a, double b)
+{
+    return _mm_cvtsd_f64(_mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b)));
+}
 #endif
 
 #if V242B_HW_FMA
@@ -358,12 +362,10 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
     if (V242B_UNLIKELY(ea_f == 0x7FFu || eb_f == 0x7FFu || ec_f == 0x7FFu))
         return v242b__fma_special(a, b, c);
     const int a0 = !(ua << 1), b0 = !(ub << 1), c0 = !(uc << 1);
-    if (V242B_UNLIKELY(a0 || b0)) {   /* exact (signed) zero product: one rounding */
-        const __m128d p = _mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b));
-        return _mm_cvtsd_f64(_mm_add_sd(p, _mm_set_sd(c)));
-    }
+    if (V242B_UNLIKELY(a0 || b0))   /* exact (signed) zero product: one rounding */
+        return v242b__fma_zero_prod(a, b, c);
     if (V242B_UNLIKELY(c0))   /* fma(a,b,+-0) = round(a*b) for a nonzero product */
-        return _mm_cvtsd_f64(_mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b)));
+        return v242b__fma_zero_c(a, b);
     /* Normalise subnormals branchlessly: value = m * 2^e. */
     const uint64_t ma = (ua & 0x000FFFFFFFFFFFFFull) | ((uint64_t)(ea_f != 0) << 52);
     const uint64_t mb = (ub & 0x000FFFFFFFFFFFFFull) | ((uint64_t)(eb_f != 0) << 52);
@@ -378,8 +380,15 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
     { const int sh = v242b__clz64(mc) + 62;
       const unsigned __int128 C = (unsigned __int128)mc << sh;
       xc -= sh;
-      /* Pick the larger magnitude and the signs branchlessly. */
-      const unsigned p_ge_c = (unsigned)(xp > xc || (xp == xc && P >= C));
+      /* Pick the larger magnitude and the signs branchlessly. Keep the 128-bit
+       * magnitude compare out of short-circuit control flow too: exponents are
+       * data-dependent and a mispredict here costs more than the setcc chain. */
+      const uint64_t ph = (uint64_t)(P >> 64), pl = (uint64_t)P;
+      const uint64_t ch = (uint64_t)(C >> 64), cl = (uint64_t)C;
+      const unsigned p_ge_c = (unsigned)(((xp > xc) ? 1u : 0u) |
+          (((xp == xc) ? 1u : 0u) &
+           (((ph > ch) ? 1u : 0u) |
+            (((ph == ch) ? 1u : 0u) & ((pl >= cl) ? 1u : 0u)))));
       const unsigned __int128 mask = (unsigned __int128)0 - (unsigned __int128)p_ge_c;
       const unsigned __int128 diff = (P ^ C) & mask;
       const unsigned __int128 L = C ^ diff;

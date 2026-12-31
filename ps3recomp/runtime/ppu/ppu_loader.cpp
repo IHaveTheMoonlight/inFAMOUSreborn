@@ -1204,11 +1204,9 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
     if (__builtin_expect(self && self->reserve_addr != (uint32_t)ea, 0)) { resv_unlock(L); return 0; }   /* reservation lost */
     /* Inline SPU reservation bitmap check (avoids cross-TU spu_coh_is_reserved on every PPU CAS). */
     extern unsigned char s_coh_bitmap[];
-    extern volatile int s_coh_armed;
     const uint32_t ea32 = (uint32_t)ea;
     const uint32_t coh_line = ea32 >> 7;
-    const int coh = (__builtin_expect(s_coh_armed != 0, 1))
-                  ? ((s_coh_bitmap[coh_line >> 3] >> (coh_line & 7u)) & 1u) : 0;
+    const int coh = (s_coh_bitmap[coh_line >> 3] >> (coh_line & 7u)) & 1u;
     if (__builtin_expect(coh, 0)) {
         static int s_w = -1;
         if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
@@ -1250,10 +1248,8 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
     resv_lock(L);
     if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }
     extern unsigned char s_coh_bitmap[];
-    extern volatile int s_coh_armed;
     const uint32_t coh_line = ((uint32_t)ea) >> 7;
-    const int coh = (__builtin_expect(s_coh_armed != 0, 1))
-                  ? ((s_coh_bitmap[coh_line >> 3] >> (coh_line & 7u)) & 1u) : 0;
+    const int coh = (s_coh_bitmap[coh_line >> 3] >> (coh_line & 7u)) & 1u;
     if (coh) spu_lockline_lock_ea((uint32_t)ea);   /* v32d stripe */
     int ok = __atomic_compare_exchange_n((uint64_t*)(vm_base + ea), &exp_raw, new_raw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
     if (coh) {
@@ -1675,10 +1671,11 @@ static void pt_restore(uint32_t addr) { for (int i=0;i<g_pt_n;i++) if (g_pt_addr
  * them, until SPU code runs) it is the plain memcpy it replaced. */
 /* v28: inline spu_coh_is_reserved (was a cross-TU call on EVERY guest store). */
 extern "C" unsigned char s_coh_bitmap[];
-extern "C" volatile int s_coh_armed;
 static inline int vm_coh_reserved(uint32_t ea)
 {
-    if (__builtin_expect(!s_coh_armed, 0)) return 0;
+    /* v264: match ppu_hle/ppu_sysprx/inline stores -- one bitmap load instead of
+     * an s_coh_armed pre-test branch on every store. The bitmap is zero until a
+     * reservation is installed, so the result is identical while unarmed too. */
     uint32_t line = ea >> 7;   /* SPU_COH_LINE_SHIFT */
     return (s_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
 }
@@ -1767,6 +1764,7 @@ static void gcm_putstat(uint32_t put)
     }
 }
 static int g_vm_fast = -1;
+static uint64_t g_vm_ldlim = 0, g_vm_ld32lim = 0, g_vm_stlim = 0, g_vm_st32lim = 0;
 /* v30c: gate for the INLINE loads in the lifted PPU code (recompiled/ppu_recomp.h).
  * 0 until the first out-of-line accessor runs vm_fast_init; then 1 only on the
  * fast path and unless PPU_INLINE_LOADS=0. */
@@ -1802,6 +1800,20 @@ extern "C" void ppu_vm_gate_update(void)
      * 32-bit access goes out of line instead (vm_read32/vm_write32 use the live variable). */
     if (ppu_hle_inject_base != (uint32_t)PPU_INJECT_BASE_C) { g_ppu_ld32_lim = 0; g_ppu_st32_lim2 = 0; }
     g_ppu_ld_lim = ld; g_ppu_st_lim2 = st; g_ppu_vst_lim2 = s_dep ? 0 : st;
+    /* v264: fold the out-of-line accessors' bounds and diagnostic gates into one
+     * precomputed limit each, so a leaf load/store no longer reloads five flags
+     * and redoes the bounds test itself. */
+    const int vfast = g_vm_fast > 0;
+    const uint64_t vld = ppu_vm_size ? (uint64_t)ppu_vm_size : 0x100000000ull;
+    uint64_t vst = ppu_vm_size
+                 ? (ppu_vm_size > 0x1000u ? (uint64_t)ppu_vm_size - 0x1000u : 0ull)
+                 : 0xFFFFF000ull;
+    g_vm_ldlim = vfast ? vld : 0;
+    g_vm_ld32lim = vfast ? (vld < 0xE0000000ull ? vld : 0xE0000000ull) : 0;
+    if (!vfast || g_null_sweep_hi || g_barrier_sync_watch || s_atom || s_dep || g_dep_trace_enabled)
+        vst = 0;
+    g_vm_stlim = vst;
+    g_vm_st32lim = vst < 0xDFFFF000ull ? vst : 0xDFFFF000ull;
 }
 static int vm_fast_init(void)
 {
@@ -1906,9 +1918,12 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
 
 static PS3L_NOINLINE PS3L_COLD uint8_t vm_read8_cold(uint64_t a, void* ra)
 {
-    if (g_vm_fast < 0 && vm_fast_init()) return vm_base[(uint32_t)a];
-    vm_hotmap((uint32_t)a,1);
-    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 1, ra);
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(vm_oob(ea, 1), 0)) return 0;
+    if (g_vm_fast < 0 && vm_fast_init()) return vm_base[ea];
+    if (g_vm_fast > 0) return vm_base[ea];
+    vm_hotmap(ea,1);
+    if (ea < 0x10000u) ppu_null_read_report(ea, 1, ra);
 #ifdef VM_SAMPLE_READS
     { static uint64_t c=0; if ((++c % 2000000ull)==0) fprintf(stderr, "[sample] read8  0x%08X ra0=%p ra1=%p\n", (uint32_t)a, ra, __builtin_return_address(1)); }
 #endif
@@ -1942,28 +1957,34 @@ static PS3L_NOINLINE PS3L_COLD uint8_t vm_read8_cold(uint64_t a, void* ra)
                   ppu_prof_resolve_host(ra));
           n=0; } }
       else { last=(uint32_t)a; n=0; } }
-    return vm_base[(uint32_t)a];
+    return vm_base[ea];
 }
 uint8_t  vm_read8 (uint64_t a) {
-    if (__builtin_expect(vm_oob((uint32_t)a, 1), 0)) return 0;
-    if (__builtin_expect(g_vm_fast > 0, 1)) return vm_base[(uint32_t)a];
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect((uint64_t)ea + 1u <= g_vm_ldlim, 1)) return vm_base[ea];
     return vm_read8_cold(a, __builtin_return_address(0));
 }
 static PS3L_NOINLINE PS3L_COLD uint16_t vm_read16_cold(uint64_t a, void* ra)
 {
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(vm_oob(ea, 2), 0)) return 0;
     if (g_vm_fast < 0 && vm_fast_init()) {
-        uint16_t fv; memcpy(&fv, vm_base + (uint32_t)a, 2);
+        uint16_t fv; memcpy(&fv, vm_base + ea, 2);
         return __builtin_bswap16(fv);
     }
-    ppu_rwatch_hit((uint32_t)a, 2, ra); vm_hotmap((uint32_t)a,2); uint16_t v; memcpy(&v, vm_base + (uint32_t)a, 2);
+    if (g_vm_fast > 0) {
+        uint16_t fv; memcpy(&fv, vm_base + ea, 2);
+        return __builtin_bswap16(fv);
+    }
+    ppu_rwatch_hit(ea, 2, ra); vm_hotmap(ea,2); uint16_t v; memcpy(&v, vm_base + ea, 2);
     { static PPU_THREAD_LOCAL uint32_t last=0xFFFFFFFFu; static PPU_THREAD_LOCAL uint32_t n=0;
-      if ((uint32_t)a==last) { if (++n==200000) { fprintf(stderr, "[HOTREAD16] spinning on 0x%08X\n", (uint32_t)a); n=0; } } else { last=(uint32_t)a; n=0; } }
+      if (ea==last) { if (++n==200000) { fprintf(stderr, "[HOTREAD16] spinning on 0x%08X\n", ea); n=0; } } else { last=ea; n=0; } }
     return __builtin_bswap16(v);
 }
 uint16_t vm_read16(uint64_t a) {
-    if (__builtin_expect(vm_oob((uint32_t)a, 2), 0)) return 0;
-    if (__builtin_expect(g_vm_fast > 0, 1)) {
-        uint16_t fv; memcpy(&fv, vm_base + (uint32_t)a, 2);
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect((uint64_t)ea + 2u <= g_vm_ldlim, 1)) {
+        uint16_t fv; memcpy(&fv, vm_base + ea, 2);
         return __builtin_bswap16(fv);
     }
     return vm_read16_cold(a, __builtin_return_address(0));
@@ -1978,16 +1999,20 @@ static PS3L_NOINLINE PS3L_COLD uint32_t vm_read32_spu(uint32_t ea)
 static PS3L_NOINLINE PS3L_COLD uint32_t vm_read32_cold(uint64_t a, void* ra)
 {
     const uint32_t ea = (uint32_t)a;
-    if (g_vm_fast < 0 && vm_fast_init() && ea != (VM_HLE_INJECT_BASE + 0x2008u)) {
-        if (spu_raw_is_reg(ea)) {
-            uint32_t rv;
-            if (spu_raw_reg_load(ea, &rv)) return rv;
-        }
+    if (__builtin_expect(vm_oob(ea, 4), 0)) return 0;
+    const uint32_t inject_rd = VM_HLE_INJECT_BASE + 0x2008u;
+    if (g_vm_fast < 0 && vm_fast_init() && ea != inject_rd) {
+        if (spu_raw_is_reg(ea)) return vm_read32_spu(ea);
         uint32_t fv; memcpy(&fv, vm_base + ea, 4);
         return __builtin_bswap32(fv);
     }
-    ppu_rwatch_hit((uint32_t)a, 4, ra);
-    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 4, ra);
+    if (g_vm_fast > 0 && ea != inject_rd) {
+        if (spu_raw_is_reg(ea)) return vm_read32_spu(ea);
+        uint32_t fv; memcpy(&fv, vm_base + ea, 4);
+        return __builtin_bswap32(fv);
+    }
+    ppu_rwatch_hit(ea, 4, ra);
+    if (ea < 0x10000u) ppu_null_read_report(ea, 4, ra);
     /* Raw SPU problem state: reading the outbound mailbox POPS it, so that one
      * cannot be served out of memory. Everything else in the window the SPU
      * thread keeps current, so it falls through to the plain load. */
@@ -2103,9 +2128,8 @@ static PS3L_NOINLINE PS3L_COLD uint32_t vm_read32_cold(uint64_t a, void* ra)
 }
 uint32_t vm_read32(uint64_t a) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect(vm_oob(ea, 4), 0)) return 0;
-    if (__builtin_expect(g_vm_fast > 0 && ea != (VM_HLE_INJECT_BASE + 0x2008u), 1)) {
-        if (__builtin_expect(spu_raw_is_reg(ea), 0)) return vm_read32_spu(ea);
+    if (__builtin_expect((uint64_t)ea + 4u <= g_vm_ld32lim &&
+                         ea != (VM_HLE_INJECT_BASE + 0x2008u), 1)) {
         uint32_t fv; memcpy(&fv, vm_base + ea, 4);
         return __builtin_bswap32(fv);
     }
@@ -2113,13 +2137,19 @@ uint32_t vm_read32(uint64_t a) {
 }
 static PS3L_NOINLINE PS3L_COLD uint64_t vm_read64_cold(uint64_t a, void* ra)
 {
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(vm_oob(ea, 8), 0)) return 0;
     if (g_vm_fast < 0 && vm_fast_init()) {
-        uint64_t fv; memcpy(&fv, vm_base + (uint32_t)a, 8);
+        uint64_t fv; memcpy(&fv, vm_base + ea, 8);
         return __builtin_bswap64(fv);
     }
-    vm_hotmap((uint32_t)a,8);
-    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 8, ra);
-    uint64_t v; memcpy(&v, vm_base + (uint32_t)a, 8);
+    if (g_vm_fast > 0) {
+        uint64_t fv; memcpy(&fv, vm_base + ea, 8);
+        return __builtin_bswap64(fv);
+    }
+    vm_hotmap(ea,8);
+    if (ea < 0x10000u) ppu_null_read_report(ea, 8, ra);
+    uint64_t v; memcpy(&v, vm_base + ea, 8);
 #ifdef VM_SAMPLE_READS
     { static uint64_t c=0; if ((++c % 2000000ull)==0) fprintf(stderr, "[sample] read64 0x%08X\n", (uint32_t)a); }
 #endif
@@ -2148,9 +2178,9 @@ static PS3L_NOINLINE PS3L_COLD uint64_t vm_read64_cold(uint64_t a, void* ra)
     return __builtin_bswap64(v);
 }
 uint64_t vm_read64(uint64_t a) {
-    if (__builtin_expect(vm_oob((uint32_t)a, 8), 0)) return 0;
-    if (__builtin_expect(g_vm_fast > 0, 1)) {
-        uint64_t fv; memcpy(&fv, vm_base + (uint32_t)a, 8);
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect((uint64_t)ea + 8u <= g_vm_ldlim, 1)) {
+        uint64_t fv; memcpy(&fv, vm_base + ea, 8);
         return __builtin_bswap64(fv);
     }
     return vm_read64_cold(a, __builtin_return_address(0));
@@ -2339,10 +2369,8 @@ static PS3L_NOINLINE PS3L_COLD void vm_write8_cold(uint64_t a, uint8_t v, void* 
 }
 void vm_write8 (uint64_t a, uint8_t  v) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect(g_vm_fast > 0 && !g_barrier_sync_watch &&
-                         ea >= 0x1000u && g_null_sweep_hi == 0 &&
-                         (ppu_vm_size == 0 || (uint64_t)ea + 1u <= ppu_vm_size) &&
-                         g_dep_trace_enabled == 0 && !vm_coh_reserved(ea), 1)) {
+    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) + 1u <= g_vm_stlim &&
+                         !vm_coh_reserved(ea), 1)) {
         vm_base[ea] = v;
         return;
     }
@@ -2359,10 +2387,8 @@ static PS3L_NOINLINE PS3L_COLD void vm_write16_cold(uint64_t a, uint16_t v, void
 }
 void vm_write16(uint64_t a, uint16_t v) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect(g_vm_fast > 0 && !g_barrier_sync_watch &&
-                         ea >= 0x1000u && g_null_sweep_hi == 0 &&
-                         (ppu_vm_size == 0 || (uint64_t)ea + 2u <= ppu_vm_size) &&
-                         g_dep_trace_enabled == 0 && !vm_coh_reserved(ea), 1)) {
+    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) + 2u <= g_vm_stlim &&
+                         !vm_coh_reserved(ea), 1)) {
         const uint16_t rv = __builtin_bswap16(v);
         __builtin_memcpy(vm_base + ea, &rv, 2);
         return;
@@ -2371,14 +2397,23 @@ void vm_write16(uint64_t a, uint16_t v) {
 }
 static PS3L_NOINLINE PS3L_COLD void vm_write32_cold(uint64_t a, uint32_t v, void* ra)
 {
+    const uint32_t ea = (uint32_t)a;
     if (g_vm_fast < 0 && vm_fast_init() && !g_barrier_sync_watch) {
-        if (vm_oob((uint32_t)a, 4) || vm_null_store((uint32_t)a, v, 4, ra)) return;
+        if (vm_oob(ea, 4) || vm_null_store(ea, v, 4, ra)) return;
         const uint32_t rv = __builtin_bswap32(v); VM_WRITE_COH(a, &rv, 4);
-        if (spu_raw_is_reg((uint32_t)a)) spu_raw_reg_store((uint32_t)a, v, 4);
-        if ((uint32_t)a == (VM_HLE_INJECT_BASE + 0x2000u)) { if (s_putstat) gcm_putstat(v); cellGcm_put_kick(); }
+        if (spu_raw_is_reg(ea)) spu_raw_reg_store(ea, v, 4);
+        if (ea == (VM_HLE_INJECT_BASE + 0x2000u)) { if (s_putstat) gcm_putstat(v); cellGcm_put_kick(); }
         return;
     }
-    barrier_watch_hit((uint32_t)a, v, 4, ra); if (vm_oob((uint32_t)a,4) || vm_null_store((uint32_t)a, v, 4, ra)) return;
+    if (g_vm_fast > 0 && !g_barrier_sync_watch && g_null_sweep_hi == 0 &&
+        ea >= 0x1000u && g_dep_trace_enabled == 0 && !vm_coh_reserved(ea) &&
+        (ppu_vm_size == 0 || (uint64_t)ea + 4u <= ppu_vm_size) &&
+        !spu_raw_is_reg(ea) && ea != (VM_HLE_INJECT_BASE + 0x2000u)) {
+        const uint32_t rv = __builtin_bswap32(v);
+        __builtin_memcpy(vm_base + ea, &rv, 4);
+        return;
+    }
+    barrier_watch_hit(ea, v, 4, ra); if (vm_oob(ea,4) || vm_null_store(ea, v, 4, ra)) return;
 #ifdef _WIN32
     /* PT restore: a full-word store of a valid pointer (high byte set) to a
      * previously-truncated slot clears the record (that truncation was transient). */
@@ -2403,11 +2438,8 @@ void vm_write32(uint64_t a, uint32_t v) {
         vm_write32_observed(a, v, __builtin_return_address(0));
         return;
     }
-    if (__builtin_expect(g_vm_fast > 0 && !g_barrier_sync_watch &&
-                         ea >= 0x1000u && g_null_sweep_hi == 0 &&
-                         (ppu_vm_size == 0 || (uint64_t)ea + 4u <= ppu_vm_size) &&
-                         g_dep_trace_enabled == 0 && !vm_coh_reserved(ea) &&
-                         !spu_raw_is_reg(ea) &&
+    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) + 4u <= g_vm_st32lim &&
+                         !vm_coh_reserved(ea) &&
                          ea != (VM_HLE_INJECT_BASE + 0x2000u), 1)) {
         const uint32_t rv = __builtin_bswap32(v);
         __builtin_memcpy(vm_base + ea, &rv, 4);
@@ -2496,10 +2528,8 @@ static PS3L_NOINLINE PS3L_COLD void vm_write64_cold(uint64_t a, uint64_t v, void
 }
 void vm_write64(uint64_t a, uint64_t v) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect(g_vm_fast > 0 && !g_barrier_sync_watch &&
-                         ea >= 0x1000u && g_null_sweep_hi == 0 &&
-                         (ppu_vm_size == 0 || (uint64_t)ea + 8u <= ppu_vm_size) &&
-                         g_dep_trace_enabled == 0 && !vm_coh_reserved(ea), 1)) {
+    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) + 8u <= g_vm_stlim &&
+                         !vm_coh_reserved(ea), 1)) {
         const uint64_t rv = __builtin_bswap64(v);
         __builtin_memcpy(vm_base + ea, &rv, 8);
         return;
@@ -5498,19 +5528,16 @@ extern "C" uint32_t ppu_load_elf(const char* path)
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
     if (sz < 0) { fclose(f); return 0; }
-    const size_t file_sz = (size_t)sz;
-    uint8_t* file = (uint8_t*)malloc(file_sz ? file_sz : 1);
-    if (!file || (file_sz && fread(file, 1, file_sz, f) != file_sz)) { fclose(f); free(file); return 0; }
-    fclose(f);
-
     const uint64_t fsz = (uint64_t)sz;
-    if (fsz < 64 || memcmp(file, "\x7F""ELF", 4) != 0 || file[4] != 2 /*ELFCLASS64*/ || file[5] != 2 /*MSB*/) {
-        fprintf(stderr, "[ppu] not a 64-bit big-endian ELF\n"); free(file); return 0;
+    uint8_t eh[64];
+    if (fsz < 64 || fread(eh, 1, 64, f) != 64 ||
+        memcmp(eh, "\x7F""ELF", 4) != 0 || eh[4] != 2 /*ELFCLASS64*/ || eh[5] != 2 /*MSB*/) {
+        fprintf(stderr, "[ppu] not a 64-bit big-endian ELF\n"); fclose(f); return 0;
     }
-    const uint32_t entry = (uint32_t)be64(file + 24);
-    const uint64_t phoff = be64(file + 32);
-    const uint16_t phentsize = be16(file + 54);
-    const uint16_t phnum = be16(file + 56);
+    const uint32_t entry = (uint32_t)be64(eh + 24);
+    const uint64_t phoff = be64(eh + 32);
+    const uint16_t phentsize = be16(eh + 54);
+    const uint16_t phnum = be16(eh + 56);
     uint8_t* const vm = vm_base;
     const uint32_t vm_size = ppu_vm_size;
 
@@ -5518,7 +5545,8 @@ extern "C" uint32_t ppu_load_elf(const char* path)
     uint64_t ph_off = phoff;
     for (uint16_t i = 0; i < phnum; i++, ph_off += phentsize) {
         if (ph_off > fsz || fsz - ph_off < 56) break;   /* program header itself out of the file */
-        const uint8_t* ph = file + ph_off;
+        uint8_t ph[56];
+        if (fseek(f, (long)ph_off, SEEK_SET) != 0 || fread(ph, 1, 56, f) != 56) break;
         const uint32_t p_type = be32(ph + 0);
         if (p_type == 7 /*PT_TLS*/) {
             /* The thread-local template: its initialised bytes live in vm_base
@@ -5552,12 +5580,21 @@ extern "C" uint32_t ppu_load_elf(const char* path)
             continue;
         }
         uint8_t* const dst = vm + (uint32_t)p_vaddr;
-        if (p_filesz) memcpy(dst, file + p_offset, (size_t)p_filesz);
+        /* v264: stream each PT_LOAD straight from the file into guest memory
+         * instead of buffering the whole EBOOT and copying it a second time. */
+        if (p_filesz) {
+            if (fseek(f, (long)p_offset, SEEK_SET) != 0 ||
+                fread(dst, 1, (size_t)p_filesz, f) != (size_t)p_filesz) {
+                fprintf(stderr, "[ppu] segment %u read failed at 0x%llX+0x%llX, skipped\n",
+                        i, (unsigned long long)p_offset, (unsigned long long)p_filesz);
+                continue;
+            }
+        }
         if (p_memsz > p_filesz)
             memset(dst + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
         loaded++;
     }
-    free(file);
+    fclose(f);
     fprintf(stderr, "[ppu] loaded %d PT_LOAD segments, entry OPD 0x%08X\n", loaded, entry);
 
     /* Arm PPU_GUARD_EA here as well as in lv2_syscall. The syscall path only
@@ -5665,8 +5702,16 @@ extern "C" uint32_t ppu_load_elf(const char* path)
 /* Resolve an OPD descriptor {u32 func, u32 toc}. */
 extern "C" int ppu_opd_resolve(uint32_t opd, uint32_t* code, uint32_t* toc)
 {
-    uint32_t c = vm_read32(opd);
-    uint32_t t = vm_read32(opd + 4);
+    uint32_t c, t;
+    if (__builtin_expect((uint64_t)opd + 8u <= g_vm_ldlim, 1)) {
+        uint64_t raw; memcpy(&raw, vm_base + opd, 8);
+        const uint64_t v = __builtin_bswap64(raw);
+        c = (uint32_t)(v >> 32);
+        t = (uint32_t)v;
+    } else {
+        c = vm_read32(opd);
+        t = vm_read32(opd + 4u);
+    }
     if (code) *code = c;
     if (toc)  *toc  = t;
     return c != 0;

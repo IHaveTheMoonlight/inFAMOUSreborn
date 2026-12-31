@@ -24,6 +24,18 @@
 #include <immintrin.h>
 #endif
 
+/* Low-lane scalar vector: clang skips the zeroing blend that _mm_set_ss emits
+ * for every scalar op (only the low lane is consumed). GCC keeps _mm_set_ss. */
+static inline __attribute__((always_inline)) __m128 e2_ss(float f) {
+#if defined(__clang__)
+    __m128 v;
+    memcpy(&v, &f, 4);
+    return v;
+#else
+    return _mm_set_ss(f);
+#endif
+}
+
 static inline __attribute__((always_inline)) float e2_rd_f32(const uint8_t* ls, uint32_t addr) {
     uint32_t v = spu_nk_rd32_be(ls, addr);
     float f; memcpy(&f, &v, 4);
@@ -63,7 +75,7 @@ static inline __attribute__((always_inline)) __m256 e2_xfq8(__m256 v) {
 
 /* Pure-XMM SSE4.1 xfloat clamp (zero GPR<->XMM domain-crossing stalls; bit-exact with spu__xfq). */
 static inline __attribute__((always_inline)) float e2_xfq1(float f) {
-    __m128i x = _mm_castps_si128(_mm_set_ss(f));
+    __m128i x = _mm_castps_si128(e2_ss(f));
     x = _mm_min_epu32(x, _mm_set1_epi32((int)0xFF7FFFFFu));
     x = _mm_min_epi32(x, _mm_set1_epi32(0x7F7FFFFF));
     return _mm_cvtss_f32(_mm_castsi128_ps(x));
@@ -119,14 +131,20 @@ static inline __attribute__((always_inline)) float e2_fi_fast(
     float base; memcpy(&base, &base_bits, 4);
     const uint32_t sb = (est_exp - 32u) << 23;
     float scale; memcpy(&scale, &sb, 4);
-    float step = (float)(est_u & 0x3FFu) * scale;
+    /* est_exp is in [33,244] here, so base is finite and nonzero: its sign bit
+     * is the step sign (avoids compare+blend under directed MXCSR modes). */
+    const __m128 base_v = e2_ss(base);
+    const __m128 signmask = _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u));
+    __m128 step_v = _mm_mul_ss(
+        _mm_cvtsi32_ss(_mm_setzero_ps(), (int)(est_u & 0x3FFu)),
+        e2_ss(scale));
+    step_v = _mm_xor_ps(step_v, _mm_and_ps(base_v, signmask));
     const float fy = (float)(bits & 0x7FFFFu);
-    if (base < 0.0f) step = -step;
-    __m128 prod = _mm_mul_ss(_mm_set_ss(step), _mm_set_ss(fy));
+    __m128 prod = _mm_mul_ss(step_v, e2_ss(fy));
 #if defined(__GNUC__)
     __asm__("" : "+x"(prod));
 #endif
-    return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(base), prod));
+    return _mm_cvtss_f32(_mm_sub_ss(base_v, prod));
 }
 
 /* Fast/slow fi selection shared by rcp, rsqrt, and 5AE0. */
@@ -216,13 +234,17 @@ static inline __attribute__((always_inline)) float e2_dot3_exact(__m128 a, __m12
 
 /* Exact SPU 5AE0 vector length clamp: if dot3(v,v) > max_spd^2, scale v to max_spd.
  * Note 5AE0 uses 0x3F800001 (1.0f + 1 ulp) in its sqrt NR step! */
-static inline __attribute__((always_inline)) __m128 e2_5AE0_clamp(__m128 v, __m128 v_max) {
+static inline __attribute__((always_inline)) __m128 e2_5AE0_clamp(
+    __m128 v, __m128 v_max, __m128* out_xfq) {
     const __m128 vx = spu__xfq(v);
     const __m128 mx = spu__xfq(v_max);
     const float d2 = e2_dot3_exact(vx, vx);
     const float m0 = _mm_cvtss_f32(mx);
     const float m2 = m0 * m0;
-    if (__builtin_expect(!(d2 > m2), 1)) return vx;
+    if (__builtin_expect(!(d2 > m2), 1)) {
+        *out_xfq = vx;
+        return vx;
+    }
 
     uint32_t bits; memcpy(&bits, &d2, 4);
     uint32_t exp = (bits >> 23) & 0xFFu;
@@ -236,7 +258,11 @@ static inline __attribute__((always_inline)) __m128 e2_5AE0_clamp(__m128 v, __m1
     float r17 = e2_xfq1(r16 * 0.5f);
     float len = e2_fma1(r15, r17, r16);
     float scale = e2_rcp_exact(len) * m0;
-    return _mm_mul_ps(_mm_set1_ps(scale), vx);
+    const __m128 raw = _mm_mul_ps(_mm_set1_ps(scale), vx);
+    /* Fast path already returned clamped vx; the rare scaled path still needs
+     * xfq before the integration FMA, while LS keeps the raw 5AE0 result. */
+    *out_xfq = spu__xfq(raw);
+    return raw;
 }
 
 static inline __attribute__((always_inline)) int e2_constants_ok(
@@ -289,7 +315,7 @@ static __attribute__((noinline)) void e2_narrowphase_5128(
     if (!(f_eps > den)) {
         const float t = e2_rcp_exact(den) * num;
         /* Branchless exact clamp matching: if (t > 1) t = 1; if (!(t > 0)) t = 0; */
-        const __m128 ts = _mm_min_ss(_mm_max_ss(_mm_set_ss(t), v_zero), _mm_set_ss(1.0f));
+        const __m128 ts = _mm_min_ss(_mm_max_ss(e2_ss(t), v_zero), e2_ss(1.0f));
         s = _mm_cvtss_f32(ts);
     }
     e2_wr_f32(ls, r1 + 48u, s);
@@ -545,7 +571,6 @@ static inline __attribute__((always_inline)) void e2_phase_50E8(
 /* Inline phase 5040: clamp velocity (5AE0), integrate pos, rebuild padded AABB (5848). */
 static inline __attribute__((always_inline)) void e2_phase_5040(
     uint8_t* __restrict ls, uint32_t r108, int32_t r88, float r94_f) {
-    const __m128 mask_z = _mm_castsi128_ps(_mm_setr_epi32(0, 0, -1, 0)); /* fsmbi(0xF0) */
     const __m128 pad = _mm_setr_ps(r94_f, r94_f, 0.0f, r94_f);
     if (__builtin_expect((uint64_t)(uint32_t)r88 * 208ull <= (uint64_t)(SPU_LS_SIZE - r108), 1)) {
         uint8_t* p = ls + r108;
@@ -559,17 +584,18 @@ static inline __attribute__((always_inline)) void e2_phase_5040(
             const __m128 v80  = _mm256_castps256_ps128(x);
             const __m128 v90  = _mm256_extractf128_ps(x, 1);
             const __m128 hdr  = spu_nk_ld_f4_raw(p, 0x10u); /* word0 = max_spd, word2 = dt */
-            const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), _mm_shuffle_ps(hdr, hdr, 0x00));
+            __m128 clamped_x;
+            const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), _mm_shuffle_ps(hdr, hdr, 0x00), &clamped_x);
             spu_nk_st_f4_raw(p, 0x80u, clamped);
 
             const __m128 v_dt = spu__xfq(_mm_shuffle_ps(hdr, hdr, 0xAA));
             const __m128 p0   = spu__xfq(spu_nk_ld_f4_raw(p, 0x30u));
             const __m128 zval = _mm_set1_ps(e2_rd_f32_raw(p, 0x20u));
-            const __m128 p1   = e2_fma(v_dt, spu__xfq(clamped), p0);
-            const __m128 r87x = spu__xfq(_mm_blendv_ps(p1, zval, mask_z));
-            const __m128 gt   = _mm_cmpgt_ps(r87x, p0);
-            const __m128 bmax = _mm_blendv_ps(p0, r87x, gt);
-            const __m128 bmin = _mm_blendv_ps(r87x, p0, gt);
+            const __m128 p1   = e2_fma(v_dt, clamped_x, p0);
+            /* p0 and xfq-clamped r87x are finite: max/min match the strict blend. */
+            const __m128 r87x = spu__xfq(_mm_blend_ps(p1, zval, 4));
+            const __m128 bmax = _mm_max_ps(r87x, p0);
+            const __m128 bmin = _mm_min_ps(p0, r87x);
             const __m256 om = _mm256_castps128_ps256(_mm_sub_ps(bmin, pad));
             const __m256 omh = _mm256_insertf128_ps(om, _mm_add_ps(bmax, pad), 1);
             _mm256_storeu_si256((__m256i*)(p + 0xB0u),
@@ -581,17 +607,18 @@ static inline __attribute__((always_inline)) void e2_phase_5040(
             const __m128 v80  = spu__xfq(spu_nk_ld_f4_raw(p, 0x80u));
             const __m128 v90  = spu__xfq(spu_nk_ld_f4_raw(p, 0x90u));
             const __m128 hdr  = spu_nk_ld_f4_raw(p, 0x10u); /* word0 = max_spd, word2 = dt */
-            const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), _mm_shuffle_ps(hdr, hdr, 0x00));
+            __m128 clamped_x;
+            const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), _mm_shuffle_ps(hdr, hdr, 0x00), &clamped_x);
             spu_nk_st_f4_raw(p, 0x80u, clamped);
 
             const __m128 v_dt = spu__xfq(_mm_shuffle_ps(hdr, hdr, 0xAA));
             const __m128 p0   = spu__xfq(spu_nk_ld_f4_raw(p, 0x30u));
             const __m128 zval = _mm_set1_ps(e2_rd_f32_raw(p, 0x20u));
-            const __m128 p1   = e2_fma(v_dt, spu__xfq(clamped), p0);
-            const __m128 r87x = spu__xfq(_mm_blendv_ps(p1, zval, mask_z));
-            const __m128 gt   = _mm_cmpgt_ps(r87x, p0);
-            const __m128 bmax = _mm_blendv_ps(p0, r87x, gt);
-            const __m128 bmin = _mm_blendv_ps(r87x, p0, gt);
+            const __m128 p1   = e2_fma(v_dt, clamped_x, p0);
+            /* p0 and xfq-clamped r87x are finite: max/min match the strict blend. */
+            const __m128 r87x = spu__xfq(_mm_blend_ps(p1, zval, 4));
+            const __m128 bmax = _mm_max_ps(r87x, p0);
+            const __m128 bmin = _mm_min_ps(p0, r87x);
             spu_nk_st_f4_raw(p, 0xB0u, _mm_sub_ps(bmin, pad));
             spu_nk_st_f4_raw(p, 0xC0u, _mm_add_ps(bmax, pad));
         }
@@ -604,17 +631,18 @@ static inline __attribute__((always_inline)) void e2_phase_5040(
             const __m128 v90 = spu__xfq(spu_nk_ld_f4(ls, b + 0x90u));
             const __m128 sum = _mm_add_ps(v80, v90);
             const __m128 v_max = _mm_set1_ps(e2_rd_f32(ls, b + 0x10u));
-            const __m128 clamped = e2_5AE0_clamp(sum, v_max);
+            __m128 clamped_x;
+            const __m128 clamped = e2_5AE0_clamp(sum, v_max, &clamped_x);
             spu_nk_st_f4(ls, b + 0x80u, clamped);
 
             const __m128 v_dt = _mm_set1_ps(e2_rd_f32(ls, b + 24u));
             const __m128 p0   = spu__xfq(spu_nk_ld_f4(ls, b + 0x30u));
             const __m128 zval = _mm_set1_ps(e2_rd_f32(ls, b + 0x20u));
-            const __m128 p1   = e2_fma(spu__xfq(v_dt), spu__xfq(clamped), p0);
-            const __m128 r87x = spu__xfq(_mm_blendv_ps(p1, zval, mask_z));
-            const __m128 gt   = _mm_cmpgt_ps(r87x, p0);
-            const __m128 bmax = _mm_blendv_ps(p0, r87x, gt);
-            const __m128 bmin = _mm_blendv_ps(r87x, p0, gt);
+            const __m128 p1   = e2_fma(spu__xfq(v_dt), clamped_x, p0);
+            /* p0 and xfq-clamped r87x are finite: max/min match the strict blend. */
+            const __m128 r87x = spu__xfq(_mm_blend_ps(p1, zval, 4));
+            const __m128 bmax = _mm_max_ps(r87x, p0);
+            const __m128 bmin = _mm_min_ps(p0, r87x);
             spu_nk_st_f4(ls, b + 0xB0u, _mm_sub_ps(bmin, pad));
             spu_nk_st_f4(ls, b + 0xC0u, _mm_add_ps(bmax, pad));
         }
@@ -657,7 +685,6 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
                          (r1 + 64u <= r108 || r1 >= r108 + total_bytes), 1)) {
         __attribute__((aligned(32))) float minx[512], miny[512], minz[512];
         __attribute__((aligned(32))) float maxx[512], maxy[512], maxz[512];
-        const __m128 mask_z = _mm_castsi128_ps(_mm_setr_epi32(0, 0, -1, 0));
         const __m128 pad    = _mm_setr_ps(r94_f, r94_f, 0.0f, r94_f);
 
         /* Populate SoA AABBs once before iteration 0; pad tail to multiple of 8 with empty boxes. */
@@ -826,17 +853,18 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
                 const __m128 v90  = spu__xfq(spu_nk_ld_f4_raw(p5040, 0x90u));
 #endif
                 const __m128 hdr  = spu_nk_ld_f4_raw(p5040, 0x10u);
-                const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), _mm_shuffle_ps(hdr, hdr, 0x00));
+                __m128 clamped_x;
+                const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), _mm_shuffle_ps(hdr, hdr, 0x00), &clamped_x);
                 spu_nk_st_f4_raw(p5040, 0x80u, clamped);
 
                 const __m128 v_dt = spu__xfq(_mm_shuffle_ps(hdr, hdr, 0xAA));
                 const __m128 p0   = spu__xfq(spu_nk_ld_f4_raw(p5040, 0x30u));
                 const __m128 zval = _mm_set1_ps(e2_rd_f32_raw(p5040, 0x20u));
-                const __m128 p1   = e2_fma(v_dt, spu__xfq(clamped), p0);
-                const __m128 r87x = spu__xfq(_mm_blendv_ps(p1, zval, mask_z));
-                const __m128 gt   = _mm_cmpgt_ps(r87x, p0);
-                const __m128 bmax = _mm_blendv_ps(p0, r87x, gt);
-                const __m128 bmin = _mm_blendv_ps(r87x, p0, gt);
+                const __m128 p1   = e2_fma(v_dt, clamped_x, p0);
+                /* p0 and xfq-clamped r87x are finite: max/min match the strict blend. */
+                const __m128 r87x = spu__xfq(_mm_blend_ps(p1, zval, 4));
+                const __m128 bmax = _mm_max_ps(r87x, p0);
+                const __m128 bmin = _mm_min_ps(p0, r87x);
                 const __m128 out_min = _mm_sub_ps(bmin, pad);
                 const __m128 out_max = _mm_add_ps(bmax, pad);
 #if defined(__AVX2__)

@@ -19,6 +19,18 @@
 #include <immintrin.h>
 #endif
 
+/* Low-lane scalar vector: clang skips the zeroing blend that _mm_set_ss emits
+ * for every scalar op (only the low lane is consumed). GCC keeps _mm_set_ss. */
+static inline __attribute__((always_inline)) __m128 e5_ss(float f) {
+#if defined(__clang__)
+    __m128 v;
+    memcpy(&v, &f, 4);
+    return v;
+#else
+    return _mm_set_ss(f);
+#endif
+}
+
 static inline __attribute__((always_inline)) float e5_rd_f32(const uint8_t* ls, uint32_t addr) {
     uint32_t v = spu_nk_rd32_be(ls, addr);
     float f; memcpy(&f, &v, 4);
@@ -138,14 +150,20 @@ static inline __attribute__((always_inline)) float e5_rcp_exact(float a) {
         float base; memcpy(&base, &base_bits, 4);
         const uint32_t sb = (est_exp - 32u) << 23;
         float scale; memcpy(&scale, &sb, 4);
-        float step = (float)(est_u & 0x3FFu) * scale;
+        /* est_exp is in [33,244] here, so base is finite and nonzero: its sign
+         * bit is the step sign (avoids compare+blend under directed MXCSR). */
+        const __m128 base_v = e5_ss(base);
+        const __m128 signmask = _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u));
+        __m128 step_v = _mm_mul_ss(
+            _mm_cvtsi32_ss(_mm_setzero_ps(), (int)(est_u & 0x3FFu)),
+            e5_ss(scale));
+        step_v = _mm_xor_ps(step_v, _mm_and_ps(base_v, signmask));
         const float fy = (float)(bits & 0x7FFFFu);
-        if (base < 0.0f) step = -step;
-        __m128 prod = _mm_mul_ss(_mm_set_ss(step), _mm_set_ss(fy));
+        __m128 prod = _mm_mul_ss(step_v, e5_ss(fy));
 #if defined(__GNUC__)
         __asm__("" : "+x"(prod));
 #endif
-        y0 = _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(base), prod));
+        y0 = _mm_cvtss_f32(_mm_sub_ss(base_v, prod));
     } else {
         y0 = e5_rcp_fi_slow(bits, est_u);
     }
@@ -253,7 +271,7 @@ static __attribute__((noinline)) int e5_visible_exit(
         if (q1 & 2u) c = -c;
 
         const __m128 vs    = _mm_set1_ps(s);
-        const __m128 vc    = _mm_set_ss(c);
+        const __m128 vc    = e5_ss(c);
         const __m128 omc   = _mm_set1_ps(1.0f - c);
         const __m128 ax_s  = _mm_mul_ps(v_rot_axis, vs);
         const __m128 nax_s = _mm_xor_ps(ax_s, _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u)));
@@ -337,9 +355,9 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
     const __m128 v_dt = spu__xfq(spu__fld(ctx->gpr[111]));
 
     /* Size quadratic curve coeffs (already xfq-clamped scalars). */
-    const float sc0 = _mm_cvtss_f32(spu__xfq(_mm_set_ss(e5_rd_f32(ls, r85 + 0x164u))));
-    const float sc1 = _mm_cvtss_f32(spu__xfq(_mm_set_ss(e5_rd_f32(ls, r85 + 0x168u))));
-    const float sc2 = _mm_cvtss_f32(spu__xfq(_mm_set_ss(e5_rd_f32(ls, r85 + 0x16Cu))));
+    const float sc0 = _mm_cvtss_f32(spu__xfq(e5_ss(e5_rd_f32(ls, r85 + 0x164u))));
+    const float sc1 = _mm_cvtss_f32(spu__xfq(e5_ss(e5_rd_f32(ls, r85 + 0x168u))));
+    const float sc2 = _mm_cvtss_f32(spu__xfq(e5_ss(e5_rd_f32(ls, r85 + 0x16Cu))));
 
     const float spin_min = e5_rd_f32(ls, r85 + 0x1D0u);
     const float spin_max = e5_rd_f32(ls, r85 + 0x1D4u);
@@ -440,23 +458,28 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
             goto next_particle;
         }
 
-        /* Age & normalized t = (r108_time - birth_t) * k_inv_1440 * prev_inv_life. */
-        const int32_t age_ticks = (int32_t)((uint32_t)r108_time - (uint32_t)birth_t);
-        const float age_sec = (float)age_ticks * k_inv_1440;
-        const float t  = prev_inv_life * age_sec;
-        const float t2 = t * t;
-
-        /* Quadratic size evaluation: exact non-contracted ((sc0 + t * sc1) + t2 * sc2) * base_size. */
-        const __m128 v_sa = e5_fp16x4_be_hi_to_f32(q1_raw);
-        const float base_size = _mm_cvtss_f32(v_sa);
-        const __m128 s_sum = _mm_add_ss(
-            _mm_add_ss(_mm_set_ss(sc0), _mm_mul_ss(_mm_set_ss(t), _mm_set_ss(sc1))),
-            _mm_mul_ss(_mm_set_ss(t2), _mm_set_ss(sc2)));
-        const float size_f = base_size * _mm_cvtss_f32(s_sum);
-
+        /* Age & normalized t = (r108_time - birth_t) * k_inv_1440 * prev_inv_life.
+         * Keep the scalar size/angle work off the culled hot path for non-7548 modes;
+         * visible particles compute the exact same values before leaving. */
+        float age_sec = 0.0f;
+        float t = 0.0f;
+        float size_f = 0.0f;
         float ang0 = 0.0f;
         float cull_size = 0.0f;
         if (do_7548) {
+            const int32_t age_ticks = (int32_t)((uint32_t)r108_time - (uint32_t)birth_t);
+            age_sec = (float)age_ticks * k_inv_1440;
+            t  = prev_inv_life * age_sec;
+            const float t2 = t * t;
+
+            /* Quadratic size evaluation: exact non-contracted ((sc0 + t * sc1) + t2 * sc2) * base_size. */
+            const __m128 v_sa = e5_fp16x4_be_hi_to_f32(q1_raw);
+            const float base_size = _mm_cvtss_f32(v_sa);
+            const __m128 s_sum = _mm_add_ss(
+                _mm_add_ss(e5_ss(sc0), _mm_mul_ss(e5_ss(t), e5_ss(sc1))),
+                _mm_mul_ss(e5_ss(t2), e5_ss(sc2)));
+            size_f = base_size * _mm_cvtss_f32(s_sum);
+
             ang0 = _mm_cvtss_f32(_mm_shuffle_ps(v_sa, v_sa, 0x55));
             const uint32_t u8_spin = (uint32_t)(uint8_t)_mm_extract_epi8(q1_raw, 12);
             const float u8_norm    = (float)u8_spin * k_inv_255;
@@ -482,6 +505,18 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
         const int culled   = (_mm_movemask_ps(_mm_cmplt_ps(dist, _mm_setzero_ps())) != 0);
 
         if (__builtin_expect(!culled, 0)) {
+            if (!do_7548) {
+                const int32_t age_ticks = (int32_t)((uint32_t)r108_time - (uint32_t)birth_t);
+                age_sec = (float)age_ticks * k_inv_1440;
+                t  = prev_inv_life * age_sec;
+                const float t2 = t * t;
+                const __m128 v_sa = e5_fp16x4_be_hi_to_f32(q1_raw);
+                const float base_size = _mm_cvtss_f32(v_sa);
+                const __m128 s_sum = _mm_add_ss(
+                    _mm_add_ss(e5_ss(sc0), _mm_mul_ss(e5_ss(t), e5_ss(sc1))),
+                    _mm_mul_ss(e5_ss(t2), e5_ss(sc2)));
+                size_f = base_size * _mm_cvtss_f32(s_sum);
+            }
             const uint32_t sub_idx = (uint32_t)(uint8_t)_mm_extract_epi8(q1_raw, 14);
             return e5_visible_exit(ctx, ls, r1, r85, r84, r89, r112, r86,
                                    do_7548, ang0, size_f, t, age_sec, v_newpos, v_vel, sub_idx);

@@ -25,6 +25,19 @@
 #include <immintrin.h>
 #endif
 
+/* Low-lane scalar vector: clang keeps upper lanes undefined and skips the
+ * zeroing blend that _mm_set_ss emits on every scalar op (low lane only is
+ * ever consumed). GCC keeps _mm_set_ss. */
+static inline __attribute__((always_inline)) __m128 eB_ss(float f) {
+#if defined(__clang__)
+    __m128 v;
+    memcpy(&v, &f, 4);
+    return v;
+#else
+    return _mm_set_ss(f);
+#endif
+}
+
 static inline __attribute__((always_inline)) float eB_rd_f32_raw(const uint8_t* p) {
     uint32_t v; memcpy(&v, p, 4);
     v = __builtin_bswap32(v);
@@ -57,22 +70,51 @@ static inline __attribute__((always_inline)) __m128 eB_xfq_v(__m128 v) {
 }
 
 static inline __attribute__((always_inline)) float eB_xfq1(float f) {
-    return _mm_cvtss_f32(eB_xfq_v(_mm_set_ss(f)));
+    return _mm_cvtss_f32(eB_xfq_v(eB_ss(f)));
 }
+
+/* Positive-only xfloat clamp: squares and sums of squares are always
+ * nonnegative finite/inf (never NaN), so xfq reduces to one signed-min. */
+static inline __attribute__((always_inline)) float eB_xfq_pos1(float f) {
+    __m128i x = _mm_castps_si128(eB_ss(f));
+    x = _mm_min_epi32(x, _mm_set1_epi32(0x7F7FFFFF));
+    return _mm_cvtss_f32(_mm_castsi128_ps(x));
+}
+static inline __attribute__((always_inline)) __m128 eB_xfq_pos4(__m128 v) {
+    __m128i x = _mm_castps_si128(v);
+    x = _mm_min_epi32(x, _mm_set1_epi32(0x7F7FFFFF));
+    return _mm_castsi128_ps(x);
+}
+#if defined(__AVX2__)
+static inline __attribute__((always_inline)) __m256 eB_xfq_pos8(__m256 v) {
+    __m256i x = _mm256_castps_si256(v);
+    x = _mm256_min_epi32(x, _mm256_set1_epi32(0x7F7FFFFF));
+    return _mm256_castsi256_ps(x);
+}
+#endif
 
 /* Unfused scalar mul/sub used where the lifted SPU sequence does separate fm/fi ops. */
 static inline __attribute__((always_inline)) float eB_mulsub_unfused(float a, float b, float c) {
-    __m128 prod = _mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b));
+    __m128 prod = _mm_mul_ss(eB_ss(a), eB_ss(b));
 #if defined(__GNUC__)
     __asm__("" : "+x"(prod));
 #endif
-    return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(c), prod));
+    return _mm_cvtss_f32(_mm_sub_ss(eB_ss(c), prod));
+}
+
+static inline __attribute__((always_inline)) __m128 eB_mulsubv_unfused(
+    __m128 a, __m128 b, __m128 c) {
+    __m128 prod = _mm_mul_ss(a, b);
+#if defined(__GNUC__)
+    __asm__("" : "+x"(prod));
+#endif
+    return _mm_sub_ss(c, prod);
 }
 
 /* Unfused d2 = dx*dx + dy*dy (each product rounded before the add). */
 static inline __attribute__((always_inline)) float eB_d2_unfused(float dx, float dy) {
-    __m128 x2 = _mm_mul_ss(_mm_set_ss(dx), _mm_set_ss(dx));
-    __m128 y2 = _mm_mul_ss(_mm_set_ss(dy), _mm_set_ss(dy));
+    __m128 x2 = _mm_mul_ss(eB_ss(dx), eB_ss(dx));
+    __m128 y2 = _mm_mul_ss(eB_ss(dy), eB_ss(dy));
 #if defined(__GNUC__)
     __asm__("" : "+x"(x2));
     __asm__("" : "+x"(y2));
@@ -134,15 +176,21 @@ static inline __attribute__((always_inline)) float eB_rcp_core(uint32_t bits, fl
     const uint32_t est_exp = (est_u >> 23) & 0xFFu;
     float y;
     if (__builtin_expect(est_exp >= 33u && est_exp <= 244u, 1)) {
-        /* Exact fast-path spu_nk_fi_exact: base/step finite, y never needs xfq. */
+        /* Exact fast-path spu_nk_fi_exact: base/step finite, y never needs xfq.
+         * est_exp in [33,244] makes base finite/nonzero, so its sign bit is the
+         * step sign (no compare/blend under directed MXCSR modes). */
         const uint32_t base_bits = est_u & 0xFFFFFC00u;
         float base; memcpy(&base, &base_bits, 4);
         const uint32_t sb = (est_exp - 32u) << 23;
         float scale; memcpy(&scale, &sb, 4);
-        float step = (float)(est_u & 0x3FFu) * scale;
+        const __m128 base_v = eB_ss(base);
+        const __m128 signmask = _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u));
+        __m128 step_v = _mm_mul_ss(
+            _mm_cvtsi32_ss(_mm_setzero_ps(), (int)(est_u & 0x3FFu)),
+            eB_ss(scale));
+        step_v = _mm_xor_ps(step_v, _mm_and_ps(base_v, signmask));
         const float fy = (float)(bits & 0x7FFFFu);
-        if (base < 0.0f) step = -step;
-        y = eB_mulsub_unfused(step, fy, base);
+        y = _mm_cvtss_f32(eB_mulsubv_unfused(step_v, eB_ss(fy), base_v));
     } else {
         y = eB_rcp_fi_slow(bits, est_u);
     }
@@ -220,7 +268,7 @@ static inline __attribute__((always_inline)) float eB_sqrt_exact(float a) {
 static inline __attribute__((always_inline)) float eB_sqrt_d2_exact(float d2) {
     uint32_t k_max = 0x7F7FFFFFu;
     float fmax; memcpy(&fmax, &k_max, 4);
-    const float ax = _mm_cvtss_f32(_mm_min_ss(_mm_set_ss(d2), _mm_set_ss(fmax)));
+    const float ax = _mm_cvtss_f32(_mm_min_ss(eB_ss(d2), eB_ss(fmax)));
     return eB_sqrt_ax(ax);
 }
 
@@ -567,6 +615,7 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
     uint32_t pf_off = ptr + 128u;
+    __m128 accv = eB_ss(acc);
     for (; i + 8 <= i_end + 1; i += 8, p += 64u, pf_off += 64u) {
         eB_prefetch_ls(ls, pf_off);
         /* Paired 128b half loads (0,32)/(16,48) eliminate 2 vpermpds; vpalignr replaces vpermps. */
@@ -584,40 +633,60 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
         const __m256i v_nx_i = _mm256_castps_si256(v_nx);
         const __m256i v_ny_i = _mm256_castps_si256(v_ny);
         const __m256i v_px_hi = _mm256_permute2x128_si256(
-            _mm256_castsi128_si256(_mm_slli_si128(_mm_castps_si128(_mm_set_ss(px_x)), 12)), v_nx_i, 0x20);
+            _mm256_castsi128_si256(_mm_slli_si128(_mm_castps_si128(eB_ss(px_x)), 12)), v_nx_i, 0x20);
         const __m256i v_py_hi = _mm256_permute2x128_si256(
-            _mm256_castsi128_si256(_mm_slli_si128(_mm_castps_si128(_mm_set_ss(py_x)), 12)), v_ny_i, 0x20);
+            _mm256_castsi128_si256(_mm_slli_si128(_mm_castps_si128(eB_ss(py_x)), 12)), v_ny_i, 0x20);
         const __m256 v_px = _mm256_castsi256_ps(_mm256_alignr_epi8(v_nx_i, v_px_hi, 12));
         const __m256 v_py = _mm256_castsi256_ps(_mm256_alignr_epi8(v_ny_i, v_py_hi, 12));
         const __m256 dx   = eB_xfq8(_mm256_sub_ps(v_px, v_nx));
         const __m256 dy   = eB_xfq8(_mm256_sub_ps(v_py, v_ny));
+        /* Retire v_nx/v_ny into the scalar tail vertex before the sqrt LUT block
+         * to keep the loop's 32-byte temporaries from spilling. */
+        const __m128 nx_hi = _mm256_extractf128_ps(v_nx, 1);
+        const __m128 ny_hi = _mm256_extractf128_ps(v_ny, 1);
+        px_x = _mm_cvtss_f32(_mm_shuffle_ps(nx_hi, nx_hi, 0xFF));
+        py_x = _mm_cvtss_f32(_mm_shuffle_ps(ny_hi, ny_hi, 0xFF));
+
         const __m256 d2   = _mm256_add_ps(eB_mul8_unfused(dx, dx), eB_mul8_unfused(dy, dy));
         const __m256 lens = eB_sqrt8_d2_exact(d2);
 
         if (__builtin_expect((i_start < i || i_start >= i + 8) && (i_end >= i + 8), 1)) {
             const __m128 lo = _mm256_castps256_ps128(lens);
             const __m128 hi = _mm256_extractf128_ps(lens, 1);
-            __m128 accv = _mm_set_ss(acc);
-            accv = eB_acc_lane0(accv, lo);
-            accv = eB_acc_lane1(accv, lo);
-            accv = eB_acc_lane2(accv, lo);
-            accv = eB_acc_lane3(accv, lo);
-            accv = eB_acc_lane0(accv, hi);
-            accv = eB_acc_lane1(accv, hi);
-            accv = eB_acc_lane2(accv, hi);
-            accv = eB_acc_lane3(accv, hi);
-            acc = _mm_cvtss_f32(accv);
+            /* Each segment length is <= sqrt(FLT_MAX) < 2e19, so when |acc| < 1e37
+             * no intermediate sum can overflow and xfq is the identity: accumulate
+             * in exact sequential order without the per-lane clamp chain. */
+            if (__builtin_expect(fabsf(_mm_cvtss_f32(accv)) < 1e37f, 1)) {
+                accv = _mm_add_ss(accv, lo);
+                accv = _mm_add_ss(accv, _mm_shuffle_ps(lo, lo, 0x55));
+                accv = _mm_add_ss(accv, _mm_shuffle_ps(lo, lo, 0xAA));
+                accv = _mm_add_ss(accv, _mm_shuffle_ps(lo, lo, 0xFF));
+                accv = _mm_add_ss(accv, hi);
+                accv = _mm_add_ss(accv, _mm_shuffle_ps(hi, hi, 0x55));
+                accv = _mm_add_ss(accv, _mm_shuffle_ps(hi, hi, 0xAA));
+                accv = _mm_add_ss(accv, _mm_shuffle_ps(hi, hi, 0xFF));
+            } else {
+                accv = eB_acc_lane0(accv, lo);
+                accv = eB_acc_lane1(accv, lo);
+                accv = eB_acc_lane2(accv, lo);
+                accv = eB_acc_lane3(accv, lo);
+                accv = eB_acc_lane0(accv, hi);
+                accv = eB_acc_lane1(accv, hi);
+                accv = eB_acc_lane2(accv, hi);
+                accv = eB_acc_lane3(accv, hi);
+            }
         } else {
             __attribute__((aligned(32))) float la[8];
             _mm256_store_ps(la, lens);
-            acc = eB_accum_slow(acc, la, 8, i, i_start, i_end, w_sta_x, w_end_x);
+            acc = eB_accum_slow(_mm_cvtss_f32(accv), la, 8, i, i_start, i_end, w_sta_x, w_end_x);
+            accv = eB_ss(acc);
         }
-        px_x = _mm_cvtss_f32(_mm_shuffle_ps(_mm256_extractf128_ps(v_nx, 1), _mm256_extractf128_ps(v_nx, 1), 0xFF));
-        py_x = _mm_cvtss_f32(_mm_shuffle_ps(_mm256_extractf128_ps(v_ny, 1), _mm256_extractf128_ps(v_ny, 1), 0xFF));
     }
+    acc = _mm_cvtss_f32(accv);
 #else
     const __m128i v_bswap = spu_nk_bswap32_mask();
     uint32_t pf_off = ptr + 128u;
+    __m128 accv = eB_ss(acc);
     for (; i + 4 <= i_end + 1; i += 4, p += 32u, pf_off += 32u) {
         eB_prefetch_ls(ls, pf_off);
         const __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 0)), v_bswap));
@@ -628,24 +697,31 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
         const __m128 v_py = _mm_castsi128_ps(_mm_alignr_epi8(_mm_castps_si128(v_ny), _mm_castps_si128(_mm_set1_ps(py_x)), 12));
         const __m128 dx   = spu__xfq(_mm_sub_ps(v_px, v_nx));
         const __m128 dy   = spu__xfq(_mm_sub_ps(v_py, v_ny));
+        px_x = _mm_cvtss_f32(_mm_shuffle_ps(v_nx, v_nx, 0xFF));
+        py_x = _mm_cvtss_f32(_mm_shuffle_ps(v_ny, v_ny, 0xFF));
         const __m128 d2   = _mm_add_ps(eB_mul4_unfused(dx, dx), eB_mul4_unfused(dy, dy));
         const __m128 lens = eB_sqrt4_d2_exact(d2);
 
         if (__builtin_expect((i_start < i || i_start >= i + 4) && (i_end >= i + 4), 1)) {
-            __m128 accv = _mm_set_ss(acc);
-            accv = eB_acc_lane0(accv, lens);
-            accv = eB_acc_lane1(accv, lens);
-            accv = eB_acc_lane2(accv, lens);
-            accv = eB_acc_lane3(accv, lens);
-            acc = _mm_cvtss_f32(accv);
+            if (__builtin_expect(fabsf(_mm_cvtss_f32(accv)) < 1e37f, 1)) {
+                accv = _mm_add_ss(accv, lens);
+                accv = _mm_add_ss(accv, _mm_shuffle_ps(lens, lens, 0x55));
+                accv = _mm_add_ss(accv, _mm_shuffle_ps(lens, lens, 0xAA));
+                accv = _mm_add_ss(accv, _mm_shuffle_ps(lens, lens, 0xFF));
+            } else {
+                accv = eB_acc_lane0(accv, lens);
+                accv = eB_acc_lane1(accv, lens);
+                accv = eB_acc_lane2(accv, lens);
+                accv = eB_acc_lane3(accv, lens);
+            }
         } else {
             float la[4];
             _mm_storeu_ps(la, lens);
-            acc = eB_accum_slow(acc, la, 4, i, i_start, i_end, w_sta_x, w_end_x);
+            acc = eB_accum_slow(_mm_cvtss_f32(accv), la, 4, i, i_start, i_end, w_sta_x, w_end_x);
+            accv = eB_ss(acc);
         }
-        px_x = _mm_cvtss_f32(_mm_shuffle_ps(v_nx, v_nx, 0xFF));
-        py_x = _mm_cvtss_f32(_mm_shuffle_ps(v_ny, v_ny, 0xFF));
     }
+    acc = _mm_cvtss_f32(accv);
 #endif
 
     {
@@ -710,8 +786,8 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
         const __m256 v_py = eB_xfq8(_mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1)));
         const __m256 dx_x = eB_xfq8(_mm256_sub_ps(v_px, v_qx));
         const __m256 dy_x = eB_xfq8(_mm256_sub_ps(v_py, v_qy));
-        const __m256 d2   = _mm256_add_ps(eB_xfq8(_mm256_mul_ps(dx_x, dx_x)), eB_xfq8(_mm256_mul_ps(dy_x, dy_x)));
-        const __m256 d2_x = eB_xfq8(d2);
+        const __m256 d2   = _mm256_add_ps(eB_xfq_pos8(_mm256_mul_ps(dx_x, dx_x)), eB_xfq_pos8(_mm256_mul_ps(dy_x, dy_x)));
+        const __m256 d2_x = eB_xfq_pos8(d2);
         v_ovf  = _mm256_or_ps(v_ovf, _mm256_cmp_ps(d2_x, d2, _CMP_NEQ_OQ));
         v_bmax = _mm256_max_ps(v_bmax, d2_x);
     }
@@ -740,8 +816,8 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
         const __m128 v_py = spu__xfq(_mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1)));
         const __m128 dx_x = spu__xfq(_mm_sub_ps(v_px, v_qx));
         const __m128 dy_x = spu__xfq(_mm_sub_ps(v_py, v_qy));
-        const __m128 d2   = _mm_add_ps(spu__xfq(_mm_mul_ps(dx_x, dx_x)), spu__xfq(_mm_mul_ps(dy_x, dy_x)));
-        const __m128 d2_x = spu__xfq(d2);
+        const __m128 d2   = _mm_add_ps(eB_xfq_pos4(_mm_mul_ps(dx_x, dx_x)), eB_xfq_pos4(_mm_mul_ps(dy_x, dy_x)));
+        const __m128 d2_x = eB_xfq_pos4(d2);
         v_ovf  = _mm_or_ps(v_ovf, _mm_cmpneq_ps(d2_x, d2));
         v_bmax = _mm_max_ps(v_bmax, d2_x);
     }
@@ -766,8 +842,8 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
             const float py = eB_xfq1(fy);
             const float dx = eB_xfq1(px - qx);
             const float dy = eB_xfq1(py - qy);
-            const float d2 = eB_xfq1(dx * dx) + eB_xfq1(dy * dy);
-            const float d2_x = eB_xfq1(d2);
+            const float d2 = eB_xfq_pos1(dx * dx) + eB_xfq_pos1(dy * dy);
+            const float d2_x = eB_xfq_pos1(d2);
             if (!(best_x > d2_x)) { best = d2; best_x = d2_x; }
         }
     }

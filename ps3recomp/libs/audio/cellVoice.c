@@ -55,8 +55,10 @@ static VOICE_ALIGN64 VoicePort s_ports[CELL_VOICE_PORT_MAX];
 
 static inline int voice_port_in_use(CellVoicePortId portId)
 {
+    /* Shift the mask instead of materialising 1u << portId: the guarded
+     * bound keeps the variable shift well-defined and trims every probe. */
     return portId < CELL_VOICE_PORT_MAX &&
-           (s_state.ports_used & (1u << portId)) != 0u;
+           ((s_state.ports_used >> portId) & 1u) != 0u;
 }
 
 static inline int voice_first_free_port(u32 used)
@@ -207,10 +209,8 @@ s32 cellVoiceConnectIPortToOPort(CellVoicePortId inPortId, CellVoicePortId outPo
 
 s32 cellVoiceDisconnectIPortFromOPort(CellVoicePortId inPortId, CellVoicePortId outPortId)
 {
-    (void)inPortId; (void)outPortId;
-    if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
-        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
-    return CELL_OK;
+    /* Identical init-check stub contract to ConnectIPortToOPort. */
+    return cellVoiceConnectIPortToOPort(inPortId, outPortId);
 }
 
 s32 cellVoiceStart(void)
@@ -256,11 +256,8 @@ s32 cellVoiceSetMuteFlag(CellVoicePortId portId, u32 muteFlag)
 s32 cellVoiceSetVolume(CellVoicePortId portId, float volume)
 {
     (void)volume;
-    if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
-        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
-    if (PPU_MEM_UNLIKELY(!voice_port_in_use(portId)))
-        return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
-    return CELL_OK;
+    /* Same validation-only contract as SetMuteFlag. */
+    return cellVoiceSetMuteFlag(portId, 0u);
 }
 
 s32 cellVoiceGetPortInfo(CellVoicePortId portId, CellVoicePortParam* param)
@@ -275,34 +272,33 @@ s32 cellVoiceGetPortInfo(CellVoicePortId portId, CellVoicePortParam* param)
     return CELL_OK;
 }
 
-s32 cellVoiceWriteToIPort(CellVoicePortId portId, const void* data, u32* size)
+/* Shared port probe + zero-length reply for the two I/O stubs.  Keeping it
+ * out of line lets both exports be tiny shims and share one coherency path. */
+static PPU_MEM_NOINLINE s32 voice_io_stub(CellVoicePortId portId, u32* size)
 {
-    (void)data;
     if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
         return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
     if (PPU_MEM_UNLIKELY(!voice_port_in_use(portId)))
         return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
-    /* Accept and discard voice data */
     if (size) vm_write32((u32)(uintptr_t)size, 0);
     return CELL_OK;
 }
 
+s32 cellVoiceWriteToIPort(CellVoicePortId portId, const void* data, u32* size)
+{
+    (void)data;   /* Accept and discard voice data */
+    return voice_io_stub(portId, size);
+}
+
 s32 cellVoiceReadFromOPort(CellVoicePortId portId, void* data, u32* size)
 {
-    (void)data;
-    if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
-        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
-    if (PPU_MEM_UNLIKELY(!voice_port_in_use(portId)))
-        return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
-    /* No voice data to return */
-    if (size) vm_write32((u32)(uintptr_t)size, 0);
-    return CELL_OK;
+    (void)data;   /* No voice data to return */
+    return voice_io_stub(portId, size);
 }
 
 s32 cellVoiceSetCallback(CellVoiceEventCallback callback, void* arg)
 {
     (void)callback; (void)arg;
-    if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
-        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
-    return CELL_OK;
+    /* Identical init-check contract to SetNotifyEventType. */
+    return cellVoiceSetNotifyEventType(0u, 0u);
 }

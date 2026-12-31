@@ -83,6 +83,13 @@ static PPU_MEM_NOINLINE s32 mic_cold_open(int trace, s32 devNum)
     return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
 }
 
+/* Shared out-of-line guest zero store: keeps the probe/read stubs from
+ * duplicating the inline vm_write32 coherency path. */
+static PPU_MEM_NOINLINE void mic_store_zero32(u32 ea)
+{
+    vm_write32(ea, 0);
+}
+
 /* API */
 
 s32 cellMicInit(void)
@@ -134,10 +141,11 @@ s32 cellMicStop(s32 devNum)
 
 s32 cellMicRead(s32 devNum, void* data, u32 maxBytes, u32* readBytes)
 {
-    (void)devNum; (void)data; (void)maxBytes;
-    if (PPU_MEM_UNLIKELY(!readBytes))
-        return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
-    vm_write32((u32)(uintptr_t)readBytes, 0);
+    (void)data; (void)maxBytes;
+    /* Same guest zero-store contract as GetSignalState (its status is ignored,
+     * Read still reports DEVICE_NOT_FOUND). */
+    if (readBytes)
+        (void)cellMicGetSignalState(devNum, (s32*)readBytes);
     return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
 }
 
@@ -179,7 +187,7 @@ s32 cellMicGetSignalState(s32 devNum, s32* signalState)
 {
     (void)devNum;
     if (PPU_MEM_UNLIKELY(!signalState)) return (s32)CELL_MIC_ERROR_INVALID_ARGUMENT;
-    vm_write32((u32)(uintptr_t)signalState, 0);
+    mic_store_zero32((u32)(uintptr_t)signalState);
     return CELL_OK;
 }
 

@@ -2837,16 +2837,21 @@ static PPU_MEM_NOINLINE void audio_plc_process_non_direct(int p, int hole, int b
             }
             if (s_plc_have[p] && s_plc_L[p]) {
                 const u32 Lp = s_plc_L[p];
+                const u32 pos0 = s_plc_pos[p];
+                /* Advance the wrapped ring index once per frame instead of
+                 * re-wrapping a growing offset on every sample. */
+                u32 src_i = HN - Lp + pos0;
+                while (src_i >= HN) src_i -= Lp;
                 for (u32 s = 0; s < NS; s++) {
-                    const u32 pos = s_plc_pos[p] + s;
-                    u32 src_i = HN - Lp + pos; while (src_i >= HN) src_i -= Lp;
+                    const u32 pos = pos0 + s;
                     const float g = plc3_gain((float)k + (float)s / (float)NS);
                     float d0 = 0, d1 = 0;
                     if (pos < 32) { const float w = 1.0f - (float)pos / 32.0f; d0 = s_plc_dc[p][0] * w; d1 = s_plc_dc[p][1] * w; }
                     port_out[s * 2 + 0] = (H[src_i * 2 + 0] + d0) * g;
                     port_out[s * 2 + 1] = (H[src_i * 2 + 1] + d1) * g;
+                    if (++src_i >= HN) src_i -= Lp;
                 }
-                s_plc_pos[p] += NS;
+                s_plc_pos[p] = pos0 + NS;
             }
         } else if (mode == 2) {
             /* v146 pitch-period loop over the last 2 blocks (A/B only; see s_plc_hist) */
@@ -2872,14 +2877,18 @@ static PPU_MEM_NOINLINE void audio_plc_process_non_direct(int p, int hole, int b
             }
             if (s_plc_have[p] && s_plc_L[p]) {
                 const u32 Lp = s_plc_L[p];
+                /* Keep the loop position modulo Lp; one compare per frame
+                 * instead of an integer modulo, exact same sample order. */
+                u32 pos_mod = s_plc_pos[p] % Lp;
                 for (u32 s = 0; s < NS; s++) {
                     const float t = (float)k + (float)s / (float)NS;
                     const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
-                    const u32 src_i = HN - Lp + (s_plc_pos[p] % Lp);
+                    const u32 src_i = HN - Lp + pos_mod;
                     port_out[s * 2 + 0] = H[src_i * 2 + 0] * g;
                     port_out[s * 2 + 1] = H[src_i * 2 + 1] * g;
-                    s_plc_pos[p]++;
+                    if (++pos_mod == Lp) pos_mod = 0;
                 }
+                s_plc_pos[p] += NS;
             }
         } else {
             /* v145: last block time-reversed with a fade to zero, further missing blocks silent */
@@ -2901,27 +2910,37 @@ static PPU_MEM_NOINLINE void audio_plc_process_non_direct(int p, int hole, int b
             if (mode == 3) {
                 const u32 XF = 128;
                 const float* lut = audio_plc3_xf_lut();
+                const int have = (s_plc_have[p] && Lp) != 0;
+                u32 src_i = 0;
+                if (have) {
+                    src_i = HN - Lp + s_plc_pos[p];
+                    while (src_i >= HN) src_i -= Lp;
+                }
                 for (u32 s = 0; s < XF; s++) {
                     const float a = lut[s];
                     float c0 = 0, c1 = 0;
-                    if (s_plc_have[p] && Lp) {
-                        u32 src_i = HN - Lp + s_plc_pos[p] + s; while (src_i >= HN) src_i -= Lp;
+                    if (have) {
                         const float g = plc3_gain(t0 + (float)s / (float)NS);
                         c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
+                        if (++src_i >= HN) src_i -= Lp;
                     }
                     port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
                     port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
                 }
             } else if (mode == 2) {
                 const u32 XF = 96;
+                const int have = (s_plc_have[p] && Lp) != 0;
+                u32 pos_mod = 0;
+                if (have) pos_mod = s_plc_pos[p] % Lp;
                 for (u32 s = 0; s < XF; s++) {
                     const float a = (float)(s + 1) / (float)(XF + 1);
                     float c0 = 0, c1 = 0;
-                    if (s_plc_have[p] && Lp) {
+                    if (have) {
                         const float t = t0 + (float)s / (float)NS;
                         const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
-                        const u32 src_i = HN - Lp + ((s_plc_pos[p] + s) % Lp);
+                        const u32 src_i = HN - Lp + pos_mod;
                         c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
+                        if (++pos_mod == Lp) pos_mod = 0;
                     }
                     port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
                     port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);

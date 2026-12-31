@@ -299,13 +299,14 @@ pub fn ParamSfo.encode(sfo: ParamSfo) -> Vec<u8> {
     let key_table_off = SFO_HEADER_SIZE + n * SFO_ENTRY_SIZE
     let data_table_off = key_table_off + key_table.len()
 
-    // Build data table & record data offsets
-    let data_table = std.bytes.Bytes.new()
+    // Build data table & record data offsets. Compute the exact total size
+    // first so the data table is allocated once instead of growing/copying.
     let data_offsets = Vec.with_capacity<u32>(n)
     let max_lens = Vec.with_capacity<u32>(n)
+    let total_data_len: u64 = 0u64
     for i in 0u64..n {
         let e = sfo.entries[order[i]]
-        data_offsets.push(data_table.len().to_u32())
+        data_offsets.push(total_data_len.to_u32())
         let raw_max = if e.data_max_len.to_u64() >= e.data.len() {
             e.data_max_len.to_u64()
         } else {
@@ -313,12 +314,18 @@ pub fn ParamSfo.encode(sfo: ParamSfo) -> Vec<u8> {
         }
         let padded_max = align_up_u64(raw_max, 4u64)
         max_lens.push(padded_max.to_u32())
-        let copy_n = if e.data.len() < padded_max { e.data.len() } else { padded_max }
+        total_data_len += padded_max
+    }
+    let data_table = std.bytes.Bytes.with_capacity(total_data_len)
+    for i in 0u64..n {
+        let e = sfo.entries[order[i]]
+        let pad_len = max_lens[i].to_u64()
+        let copy_n = if e.data.len() < pad_len { e.data.len() } else { pad_len }
         if copy_n > 0u64 {
             data_table.push_bytes(e.data[0u64..copy_n])
         }
-        if padded_max > copy_n {
-            data_table.resize(data_table.len() + (padded_max - copy_n), 0u8)
+        if pad_len > copy_n {
+            data_table.resize(data_table.len() + (pad_len - copy_n), 0u8)
         }
     }
 

@@ -79,6 +79,25 @@ priv fn trophy_count_unlocked(ctx: TrophyContext) -> u32 {
     let count: u32 = 0u32
     let limit = ctx.total_trophies.to_u64()
     let i: u64 = 0u64
+    while i + 16u64 <= limit {
+        if ctx.unlocked[i] { count += 1u32 }
+        if ctx.unlocked[i + 1u64] { count += 1u32 }
+        if ctx.unlocked[i + 2u64] { count += 1u32 }
+        if ctx.unlocked[i + 3u64] { count += 1u32 }
+        if ctx.unlocked[i + 4u64] { count += 1u32 }
+        if ctx.unlocked[i + 5u64] { count += 1u32 }
+        if ctx.unlocked[i + 6u64] { count += 1u32 }
+        if ctx.unlocked[i + 7u64] { count += 1u32 }
+        if ctx.unlocked[i + 8u64] { count += 1u32 }
+        if ctx.unlocked[i + 9u64] { count += 1u32 }
+        if ctx.unlocked[i + 10u64] { count += 1u32 }
+        if ctx.unlocked[i + 11u64] { count += 1u32 }
+        if ctx.unlocked[i + 12u64] { count += 1u32 }
+        if ctx.unlocked[i + 13u64] { count += 1u32 }
+        if ctx.unlocked[i + 14u64] { count += 1u32 }
+        if ctx.unlocked[i + 15u64] { count += 1u32 }
+        i += 16u64
+    }
     while i + 8u64 <= limit {
         if ctx.unlocked[i] { count += 1u32 }
         if ctx.unlocked[i + 1u64] { count += 1u32 }

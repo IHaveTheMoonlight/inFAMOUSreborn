@@ -321,6 +321,25 @@ pub fn CellSysmoduleRuntime.loaded_count(rt: CellSysmoduleRuntime) -> u64 {
     let n: u64 = 0u64
     let total = rt.loaded.len()
     let i: u64 = 0u64
+    while i + 16u64 <= total {
+        if rt.loaded[i] { n += 1u64 }
+        if rt.loaded[i + 1u64] { n += 1u64 }
+        if rt.loaded[i + 2u64] { n += 1u64 }
+        if rt.loaded[i + 3u64] { n += 1u64 }
+        if rt.loaded[i + 4u64] { n += 1u64 }
+        if rt.loaded[i + 5u64] { n += 1u64 }
+        if rt.loaded[i + 6u64] { n += 1u64 }
+        if rt.loaded[i + 7u64] { n += 1u64 }
+        if rt.loaded[i + 8u64] { n += 1u64 }
+        if rt.loaded[i + 9u64] { n += 1u64 }
+        if rt.loaded[i + 10u64] { n += 1u64 }
+        if rt.loaded[i + 11u64] { n += 1u64 }
+        if rt.loaded[i + 12u64] { n += 1u64 }
+        if rt.loaded[i + 13u64] { n += 1u64 }
+        if rt.loaded[i + 14u64] { n += 1u64 }
+        if rt.loaded[i + 15u64] { n += 1u64 }
+        i += 16u64
+    }
     while i + 8u64 <= total {
         if rt.loaded[i] { n += 1u64 }
         if rt.loaded[i + 1u64] { n += 1u64 }

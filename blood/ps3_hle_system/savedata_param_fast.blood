@@ -583,6 +583,17 @@ pub fn native_sys_crc32_ieee(data: [u8], len: u32, seed: u32) -> u32 {
 
     let crc = seed ^ 0xFFFFFFFFu32
     let i: u64 = 0u64
+    while i + 64u64 <= limit {
+        crc = sfo_crc32_step8(data, i, crc)
+        crc = sfo_crc32_step8(data, i + 8u64, crc)
+        crc = sfo_crc32_step8(data, i + 16u64, crc)
+        crc = sfo_crc32_step8(data, i + 24u64, crc)
+        crc = sfo_crc32_step8(data, i + 32u64, crc)
+        crc = sfo_crc32_step8(data, i + 40u64, crc)
+        crc = sfo_crc32_step8(data, i + 48u64, crc)
+        crc = sfo_crc32_step8(data, i + 56u64, crc)
+        i += 64u64
+    }
     while i + 32u64 <= limit {
         crc = sfo_crc32_step8(data, i, crc)
         crc = sfo_crc32_step8(data, i + 8u64, crc)

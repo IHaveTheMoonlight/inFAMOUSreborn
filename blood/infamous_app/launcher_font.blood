@@ -283,10 +283,12 @@ priv fn lfont_blend_rgba_u32x8(mut fb: ps3_rsx_backend.SoftwareFramebuffer, idx:
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-priv fn lfont_coverage_px(bch: u8, a_lut: [u32; 16], r: u32, g: u32, b: u32) -> u32 {
-    let q: u32 = if bch <= 57u8 { (bch - 48u8).to_u32() } else { (bch - 87u8).to_u32() }
-    let a = a_lut[q.to_u64()]
-    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+priv fn lfont_coverage_px(bch: u8, col_lut: [u32; 16]) -> u32 {
+    // Hex coverage digits are '0'..'9' (0x30) or 'a'..'f' (0x61):
+    // (bch & 15) maps both ranges to 0..9 / 1..6, and bit 6 adds +9
+    // for lowercase letters. Branchless and exact for all glyph pixels.
+    let q: u64 = (bch & 15u8).to_u64() + ((bch >> 6u8).to_u64() * 9u64)
+    col_lut[q]
 }
 
 @inline(always)
@@ -344,11 +346,17 @@ fn lfont_draw_pass(
     let fb_w = fb.width.to_u64()
     let fb_w_i = fb.width.to_i32()
     let fb_h_i = fb.height.to_i32()
-    // Precompute the 4-bit coverage -> 8-bit alpha ramp once per text run.
+    // Precompute the 4-bit coverage -> 8-bit alpha ramp and packed RGB+A
+    // source pixels once per text run, so inner glyph loops only index.
     let a_lut: [u32; 16] = [0u32; 16]
+    let col_lut: [u32; 16] = [0u32; 16]
+    let rgb_lane = cr | (cg << 8u32) | (cb << 16u32)
+    col_lut[0u64] = rgb_lane
     let qi: u32 = 1u32
     while qi < 16u32 {
-        a_lut[qi.to_u64()] = (qi * 17u32 * base_a + 127u32) / 255u32
+        let a = (qi * 17u32 * base_a + 127u32) / 255u32
+        a_lut[qi.to_u64()] = a
+        col_lut[qi.to_u64()] = rgb_lane | (a << 24u32)
         qi += 1u32
     }
     let cx = x
@@ -381,14 +389,14 @@ fn lfont_draw_pass(
                 let gx = gx_start
                 while gx + 8i32 <= gx_end {
                     let cols: [u32; 8] = [
-                        lfont_coverage_px(pix_raw[p], a_lut, cr, cg, cb),
-                        lfont_coverage_px(pix_raw[p + 1u64], a_lut, cr, cg, cb),
-                        lfont_coverage_px(pix_raw[p + 2u64], a_lut, cr, cg, cb),
-                        lfont_coverage_px(pix_raw[p + 3u64], a_lut, cr, cg, cb),
-                        lfont_coverage_px(pix_raw[p + 4u64], a_lut, cr, cg, cb),
-                        lfont_coverage_px(pix_raw[p + 5u64], a_lut, cr, cg, cb),
-                        lfont_coverage_px(pix_raw[p + 6u64], a_lut, cr, cg, cb),
-                        lfont_coverage_px(pix_raw[p + 7u64], a_lut, cr, cg, cb),
+                        lfont_coverage_px(pix_raw[p], col_lut),
+                        lfont_coverage_px(pix_raw[p + 1u64], col_lut),
+                        lfont_coverage_px(pix_raw[p + 2u64], col_lut),
+                        lfont_coverage_px(pix_raw[p + 3u64], col_lut),
+                        lfont_coverage_px(pix_raw[p + 4u64], col_lut),
+                        lfont_coverage_px(pix_raw[p + 5u64], col_lut),
+                        lfont_coverage_px(pix_raw[p + 6u64], col_lut),
+                        lfont_coverage_px(pix_raw[p + 7u64], col_lut),
                     ]
                     lfont_blend_rgba_u32x8(mut fb, idx, std.simd.u32x8.from_array(cols))
                     idx = idx + 32u64
@@ -398,8 +406,8 @@ fn lfont_draw_pass(
                 while gx < gx_end {
                     let bch = pix_raw[p]
                     if bch != 48u8 {
-                        let q: u32 = if bch <= 57u8 { (bch - 48u8).to_u32() } else { (bch - 87u8).to_u32() }
-                        lfont_blend_idx(mut fb, idx, cr, cg, cb, a_lut[q.to_u64()])
+                        let q: u64 = (bch & 15u8).to_u64() + ((bch >> 6u8).to_u64() * 9u64)
+                        lfont_blend_idx(mut fb, idx, cr, cg, cb, a_lut[q])
                     }
                     idx = idx + 4u64
                     p = p + 1u64

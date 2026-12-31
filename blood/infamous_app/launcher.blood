@@ -909,18 +909,35 @@ priv fn lc_glow_chunk8(
     lc_blend_u32x8(mut fb, idx, std.simd.u32x8.from_array(cols))
 }
 
+// Exact reciprocal for small non-negative divisions: for d <= 65536 and
+// n <= 255*d, floor(n/d) == ((n * ceil(2^40/d)) >> 40).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn lc_recip40(d: u32) -> u64 {
+    let du = d.to_u64()
+    ((1u64 << 40u64) + du - 1u64) / du
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn lc_lerp_argb_rcp(c0: u32, c1: u32, num: i32, den: i32, rcp: u64) -> u32 {
+    let t = std.num.clamp(num, 0i32, den).to_u32()
+    let d = den.to_u32()
+    let inv = d - t
+    let a = (((((c0 >> 24u32) & 0xFFu32) * inv + ((c1 >> 24u32) & 0xFFu32) * t).to_u64() * rcp) >> 40u64).to_u32() & 0xFFu32
+    let r = (((((c0 >> 16u32) & 0xFFu32) * inv + ((c1 >> 16u32) & 0xFFu32) * t).to_u64() * rcp) >> 40u64).to_u32() & 0xFFu32
+    let g = (((((c0 >> 8u32) & 0xFFu32) * inv + ((c1 >> 8u32) & 0xFFu32) * t).to_u64() * rcp) >> 40u64).to_u32() & 0xFFu32
+    let b = ((((c0 & 0xFFu32) * inv + (c1 & 0xFFu32) * t).to_u64() * rcp) >> 40u64).to_u32() & 0xFFu32
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
 @inline(always)
 @budget(max_heap_allocs: 0)
 fn lc_lerp_argb(c0: u32, c1: u32, num: i32, den: i32) -> u32 {
     if den <= 0i32 { return c0 }
-    let t = std.num.clamp(num, 0i32, den).to_u32()
-    let d = den.to_u32()
-    let inv = d - t
-    let a = ((((c0 >> 24u32) & 0xFFu32) * inv + ((c1 >> 24u32) & 0xFFu32) * t) / d) & 0xFFu32
-    let r = ((((c0 >> 16u32) & 0xFFu32) * inv + ((c1 >> 16u32) & 0xFFu32) * t) / d) & 0xFFu32
-    let g = ((((c0 >> 8u32) & 0xFFu32) * inv + ((c1 >> 8u32) & 0xFFu32) * t) / d) & 0xFFu32
-    let b = (((c0 & 0xFFu32) * inv + (c1 & 0xFFu32) * t) / d) & 0xFFu32
-    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+    lc_lerp_argb_rcp(c0, c1, num, den, lc_recip40(den.to_u32()))
 }
 
 // Smooth 0..100 triangular pulse used for subtle electric border breathing
@@ -1113,8 +1130,9 @@ fn lc_fill_grad_v(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w
     let y1 = std.num.min(fb.height.to_i32(), y + h)
     if x0 >= x1 || y0 >= y1 { return }
     let den = std.num.max(1i32, h - 1i32)
+    let rcp = lc_recip40(den.to_u32())
     for py in y0..y1 {
-        let col = lc_lerp_argb(top, bot, py - y, den)
+        let col = lc_lerp_argb_rcp(top, bot, py - y, den, rcp)
         lc_fill_span(mut fb, x0, x1, py, col)
     }
 }
@@ -1128,19 +1146,20 @@ fn lc_fill_grad_h(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w
     let y1 = std.num.min(fb.height.to_i32(), y + h)
     if x0 >= x1 || y0 >= y1 { return }
     let den = std.num.max(1i32, w - 1i32)
+    let rcp = lc_recip40(den.to_u32())
     let row_step = fb.width.to_u64() * 4u64
     let col_base = (y0.to_u64() * fb.width.to_u64() + x0.to_u64()) * 4u64
     let px = x0
     while px + 8i32 <= x1 {
         let cols: [u32; 8] = [
-            lc_lerp_argb(left, right, px - x, den),
-            lc_lerp_argb(left, right, px + 1i32 - x, den),
-            lc_lerp_argb(left, right, px + 2i32 - x, den),
-            lc_lerp_argb(left, right, px + 3i32 - x, den),
-            lc_lerp_argb(left, right, px + 4i32 - x, den),
-            lc_lerp_argb(left, right, px + 5i32 - x, den),
-            lc_lerp_argb(left, right, px + 6i32 - x, den),
-            lc_lerp_argb(left, right, px + 7i32 - x, den),
+            lc_lerp_argb_rcp(left, right, px - x, den, rcp),
+            lc_lerp_argb_rcp(left, right, px + 1i32 - x, den, rcp),
+            lc_lerp_argb_rcp(left, right, px + 2i32 - x, den, rcp),
+            lc_lerp_argb_rcp(left, right, px + 3i32 - x, den, rcp),
+            lc_lerp_argb_rcp(left, right, px + 4i32 - x, den, rcp),
+            lc_lerp_argb_rcp(left, right, px + 5i32 - x, den, rcp),
+            lc_lerp_argb_rcp(left, right, px + 6i32 - x, den, rcp),
+            lc_lerp_argb_rcp(left, right, px + 7i32 - x, den, rcp),
         ]
         let src8 = std.simd.u32x8.from_array(cols)
         let idx = col_base + ((px - x0).to_u64() * 4u64)
@@ -1153,7 +1172,7 @@ fn lc_fill_grad_h(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w
         px += 8i32
     }
     while px < x1 {
-        let col = lc_lerp_argb(left, right, px - x, den)
+        let col = lc_lerp_argb_rcp(left, right, px - x, den, rcp)
         let a = (col >> 24u32) & 0xFFu32
         if a != 0u32 {
             let idx = col_base + ((px - x0).to_u64() * 4u64)
@@ -1224,15 +1243,49 @@ fn lc_draw_bolt_seg(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, y0: i3
     let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
     let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
     let steps = std.num.max(1i32, std.num.max(dx, dy))
+    let sx = if x1 >= x0 { 1i32 } else { -1i32 }
+    let sy = if y1 >= y0 { 1i32 } else { -1i32 }
+    // Exact incremental interpolation replaces the two per-step divisions;
+    // floor(|delta|*i/steps) == |trunc(delta*i/steps)|.
+    let qx: i32 = 0i32
+    let rx: i32 = 0i32
+    let qy: i32 = 0i32
+    let ry: i32 = 0i32
     for i in 0i32..=steps {
-        let px = x0 + ((x1 - x0) * i) / steps
-        let py = y0 + ((y1 - y0) * i) / steps
+        let px = x0 + sx * qx
+        let py = y0 + sy * qy
         lc_blend_px(mut fb, px - 1i32, py, glow)
         lc_blend_px(mut fb, px + 1i32, py, glow)
         lc_blend_px(mut fb, px, py - 1i32, glow)
         lc_blend_px(mut fb, px, py + 1i32, glow)
         lc_blend_px(mut fb, px, py, core)
+        if i < steps {
+            rx = rx + dx
+            if rx >= steps {
+                rx = rx - steps
+                qx = qx + 1i32
+            }
+            ry = ry + dy
+            if ry >= steps {
+                ry = ry - steps
+                qy = qy + 1i32
+            }
+        }
     }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn lc_rule_alpha(x: i32, mid: i32, half: i32, rcp: u64) -> u32 {
+    let dist = if x < mid { mid - x } else { x - mid }
+    let fade = half - dist
+    let neg = fade < 0i32
+    let mag = (if neg { -fade } else { fade }).to_u64()
+    let q = ((mag * 165u64 * rcp) >> 40u64).to_i32()
+    let v = 38i32 + (if neg { -q } else { q })
+    let a = std.num.clamp(v, 0i32, 210i32).to_u32()
+    (a << 24u32) | (IC_CYAN & 0x00FFFFFFu32)
 }
 
 // Tapered electric-cyan energy divider with glowing Conduit spark node
@@ -1240,6 +1293,7 @@ fn lc_conduit_rule_h(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i
     if x1 <= x0 { return }
     let mid = (x0 + x1) / 2i32
     let half = std.num.max(1i32, mid - x0)
+    let rcp = lc_recip40(half.to_u32())
     let fb_w = fb.width.to_i32()
     let fb_h = fb.height.to_i32()
     if y >= 0i32 && y < fb_h {
@@ -1250,24 +1304,21 @@ fn lc_conduit_rule_h(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i
             let x = sx0
             while x + 8i32 <= sx1 + 1i32 {
                 let cols: [u32; 8] = [
-                    ((std.num.clamp(38i32 + ((half - (if x < mid { mid - x } else { x - mid })) * 165i32) / half, 0i32, 210i32).to_u32()) << 24u32) | (IC_CYAN & 0x00FFFFFFu32),
-                    ((std.num.clamp(38i32 + ((half - (if x + 1i32 < mid { mid - (x + 1i32) } else { x + 1i32 - mid })) * 165i32) / half, 0i32, 210i32).to_u32()) << 24u32) | (IC_CYAN & 0x00FFFFFFu32),
-                    ((std.num.clamp(38i32 + ((half - (if x + 2i32 < mid { mid - (x + 2i32) } else { x + 2i32 - mid })) * 165i32) / half, 0i32, 210i32).to_u32()) << 24u32) | (IC_CYAN & 0x00FFFFFFu32),
-                    ((std.num.clamp(38i32 + ((half - (if x + 3i32 < mid { mid - (x + 3i32) } else { x + 3i32 - mid })) * 165i32) / half, 0i32, 210i32).to_u32()) << 24u32) | (IC_CYAN & 0x00FFFFFFu32),
-                    ((std.num.clamp(38i32 + ((half - (if x + 4i32 < mid { mid - (x + 4i32) } else { x + 4i32 - mid })) * 165i32) / half, 0i32, 210i32).to_u32()) << 24u32) | (IC_CYAN & 0x00FFFFFFu32),
-                    ((std.num.clamp(38i32 + ((half - (if x + 5i32 < mid { mid - (x + 5i32) } else { x + 5i32 - mid })) * 165i32) / half, 0i32, 210i32).to_u32()) << 24u32) | (IC_CYAN & 0x00FFFFFFu32),
-                    ((std.num.clamp(38i32 + ((half - (if x + 6i32 < mid { mid - (x + 6i32) } else { x + 6i32 - mid })) * 165i32) / half, 0i32, 210i32).to_u32()) << 24u32) | (IC_CYAN & 0x00FFFFFFu32),
-                    ((std.num.clamp(38i32 + ((half - (if x + 7i32 < mid { mid - (x + 7i32) } else { x + 7i32 - mid })) * 165i32) / half, 0i32, 210i32).to_u32()) << 24u32) | (IC_CYAN & 0x00FFFFFFu32),
+                    lc_rule_alpha(x, mid, half, rcp),
+                    lc_rule_alpha(x + 1i32, mid, half, rcp),
+                    lc_rule_alpha(x + 2i32, mid, half, rcp),
+                    lc_rule_alpha(x + 3i32, mid, half, rcp),
+                    lc_rule_alpha(x + 4i32, mid, half, rcp),
+                    lc_rule_alpha(x + 5i32, mid, half, rcp),
+                    lc_rule_alpha(x + 6i32, mid, half, rcp),
+                    lc_rule_alpha(x + 7i32, mid, half, rcp),
                 ]
                 lc_blend_u32x8(mut fb, idx, std.simd.u32x8.from_array(cols))
                 idx = idx + 32u64
                 x += 8i32
             }
             while x <= sx1 {
-                let dist = if x < mid { mid - x } else { x - mid }
-                let fade = half - dist
-                let a = std.num.clamp(38i32 + (fade * 165i32) / half, 0i32, 210i32).to_u32()
-                lc_blend_px_idx(mut fb, idx, (a << 24u32) | (IC_CYAN & 0x00FFFFFFu32))
+                lc_blend_px_idx(mut fb, idx, lc_rule_alpha(x, mid, half, rcp))
                 idx = idx + 4u64
                 x += 1i32
             }
@@ -1591,7 +1642,12 @@ fn lc_blit_rgba_bilinear(
             let w10 = wx * iwy
             let w01 = iwx * wy
             let w11 = wx * wy
-            let a_raw = (rgba[o00 + 3u64].to_u32() * w00 + rgba[o10 + 3u64].to_u32() * w10 + rgba[o01 + 3u64].to_u32() * w01 + rgba[o11 + 3u64].to_u32() * w11 + 32768u32) >> 16u32
+            // Load each 4-byte source texel once and unpack channels.
+            let p00 = std.bytes.load_u32_le(rgba, o00)
+            let p10 = std.bytes.load_u32_le(rgba, o10)
+            let p01 = std.bytes.load_u32_le(rgba, o01)
+            let p11 = std.bytes.load_u32_le(rgba, o11)
+            let a_raw = ((((p00 >> 24u32) & 0xFFu32) * w00 + ((p10 >> 24u32) & 0xFFu32) * w10 + ((p01 >> 24u32) & 0xFFu32) * w01 + ((p11 >> 24u32) & 0xFFu32) * w11 + 32768u32) >> 16u32)
             if a_raw != 0u32 {
                 let a = if use_alpha_direct { a_raw } else { (a_raw * alpha_scale + 127u32) / 255u32 }
                 if a != 0u32 {
@@ -1599,9 +1655,9 @@ fn lc_blit_rgba_bilinear(
                         let sa = (a * 150u32) / 255u32
                         lc_blend_px(mut fb, px + 2i32, py + 3i32, (sa << 24u32) | 0x02060Cu32)
                     }
-                    let r = (rgba[o00 + 0u64].to_u32() * w00 + rgba[o10 + 0u64].to_u32() * w10 + rgba[o01 + 0u64].to_u32() * w01 + rgba[o11 + 0u64].to_u32() * w11 + 32768u32) >> 16u32
-                    let g = (rgba[o00 + 1u64].to_u32() * w00 + rgba[o10 + 1u64].to_u32() * w10 + rgba[o01 + 1u64].to_u32() * w01 + rgba[o11 + 1u64].to_u32() * w11 + 32768u32) >> 16u32
-                    let b = (rgba[o00 + 2u64].to_u32() * w00 + rgba[o10 + 2u64].to_u32() * w10 + rgba[o01 + 2u64].to_u32() * w01 + rgba[o11 + 2u64].to_u32() * w11 + 32768u32) >> 16u32
+                    let r = (((p00 & 0xFFu32) * w00 + (p10 & 0xFFu32) * w10 + (p01 & 0xFFu32) * w01 + (p11 & 0xFFu32) * w11 + 32768u32) >> 16u32)
+                    let g = ((((p00 >> 8u32) & 0xFFu32) * w00 + ((p10 >> 8u32) & 0xFFu32) * w10 + ((p01 >> 8u32) & 0xFFu32) * w01 + ((p11 >> 8u32) & 0xFFu32) * w11 + 32768u32) >> 16u32)
+                    let b = ((((p00 >> 16u32) & 0xFFu32) * w00 + ((p10 >> 16u32) & 0xFFu32) * w10 + ((p01 >> 16u32) & 0xFFu32) * w01 + ((p11 >> 16u32) & 0xFFu32) * w11 + 32768u32) >> 16u32)
                     lc_blend_px_idx(mut fb, fb_idx, (a << 24u32) | (r << 16u32) | (g << 8u32) | b)
                 }
             }
@@ -1714,9 +1770,13 @@ priv fn bake_pic1_backdrop(src: RgbaImage, tw: i32, th: i32) -> Vec<u8> {
             let w10 = wx * iwy
             let w01 = iwx * wy
             let w11 = wx * wy
-            let r = (px[o00 + 0u64].to_u32() * w00 + px[o10 + 0u64].to_u32() * w10 + px[o01 + 0u64].to_u32() * w01 + px[o11 + 0u64].to_u32() * w11 + 32768u32) >> 16u32
-            let g = (px[o00 + 1u64].to_u32() * w00 + px[o10 + 1u64].to_u32() * w10 + px[o01 + 1u64].to_u32() * w01 + px[o11 + 1u64].to_u32() * w11 + 32768u32) >> 16u32
-            let b = (px[o00 + 2u64].to_u32() * w00 + px[o10 + 2u64].to_u32() * w10 + px[o01 + 2u64].to_u32() * w01 + px[o11 + 2u64].to_u32() * w11 + 32768u32) >> 16u32
+            let p00 = std.bytes.load_u32_le(px, o00)
+            let p10 = std.bytes.load_u32_le(px, o10)
+            let p01 = std.bytes.load_u32_le(px, o01)
+            let p11 = std.bytes.load_u32_le(px, o11)
+            let r = (((p00 & 0xFFu32) * w00 + (p10 & 0xFFu32) * w10 + (p01 & 0xFFu32) * w01 + (p11 & 0xFFu32) * w11 + 32768u32) >> 16u32)
+            let g = ((((p00 >> 8u32) & 0xFFu32) * w00 + ((p10 >> 8u32) & 0xFFu32) * w10 + ((p01 >> 8u32) & 0xFFu32) * w01 + ((p11 >> 8u32) & 0xFFu32) * w11 + 32768u32) >> 16u32)
+            let b = ((((p00 >> 16u32) & 0xFFu32) * w00 + ((p10 >> 16u32) & 0xFFu32) * w10 + ((p01 >> 16u32) & 0xFFu32) * w01 + ((p11 >> 16u32) & 0xFFu32) * w11 + 32768u32) >> 16u32)
             let rr = std.num.min(255u32, (r * 96u32) / 100u32)
             let gg = std.num.min(255u32, (g * 97u32) / 100u32 + 2u32)
             let bb = std.num.min(255u32, (b * 102u32) / 100u32 + 6u32)
@@ -2248,10 +2308,11 @@ priv fn overview_state_sig(ui: InfamousUi, rows: [LauncherRow]) -> u64 {
     h = (h ^ (if ui.exe_ok { 1u64 } else { 0u64 })).wrapping_mul(1099511628211u64)
     h = (h ^ (if ui.elf_ok { 1u64 } else { 0u64 })).wrapping_mul(1099511628211u64)
     h = (h ^ ui.pad_count.to_u64()).wrapping_mul(1099511628211u64)
-    let vn = ui.update_ver.len()
+    let vb: [u8] = ui.update_ver
+    let vn = vb.len()
     let i: u64 = 0u64
     while i < vn {
-        h = (h ^ ui.update_ver.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+        h = (h ^ vb[i].to_u64()).wrapping_mul(1099511628211u64)
         i += 1u64
     }
     h

@@ -78,7 +78,31 @@ priv fn trp_sha256_compress(
         let x2d = w[i + 1u64]
         let s1d = std.u32.rotate_right(x2d, 17u32) ^ std.u32.rotate_right(x2d, 19u32) ^ (x2d >> 10u32)
         w[i + 3u64] = w[i - 13u64] + s0d + w[i - 4u64] + s1d
-        i += 4u64
+
+        let x15e = w[i - 11u64]
+        let s0e = std.u32.rotate_right(x15e, 7u32) ^ std.u32.rotate_right(x15e, 18u32) ^ (x15e >> 3u32)
+        let x2e = w[i + 2u64]
+        let s1e = std.u32.rotate_right(x2e, 17u32) ^ std.u32.rotate_right(x2e, 19u32) ^ (x2e >> 10u32)
+        w[i + 4u64] = w[i - 12u64] + s0e + w[i - 3u64] + s1e
+
+        let x15f = w[i - 10u64]
+        let s0f = std.u32.rotate_right(x15f, 7u32) ^ std.u32.rotate_right(x15f, 18u32) ^ (x15f >> 3u32)
+        let x2f = w[i + 3u64]
+        let s1f = std.u32.rotate_right(x2f, 17u32) ^ std.u32.rotate_right(x2f, 19u32) ^ (x2f >> 10u32)
+        w[i + 5u64] = w[i - 11u64] + s0f + w[i - 2u64] + s1f
+
+        let x15g = w[i - 9u64]
+        let s0g = std.u32.rotate_right(x15g, 7u32) ^ std.u32.rotate_right(x15g, 18u32) ^ (x15g >> 3u32)
+        let x2g = w[i + 4u64]
+        let s1g = std.u32.rotate_right(x2g, 17u32) ^ std.u32.rotate_right(x2g, 19u32) ^ (x2g >> 10u32)
+        w[i + 6u64] = w[i - 10u64] + s0g + w[i - 1u64] + s1g
+
+        let x15h = w[i - 8u64]
+        let s0h = std.u32.rotate_right(x15h, 7u32) ^ std.u32.rotate_right(x15h, 18u32) ^ (x15h >> 3u32)
+        let x2h = w[i + 5u64]
+        let s1h = std.u32.rotate_right(x2h, 17u32) ^ std.u32.rotate_right(x2h, 19u32) ^ (x2h >> 10u32)
+        w[i + 7u64] = w[i - 9u64] + s0h + w[i] + s1h
+        i += 8u64
     }
 
     // Eight rounds per block with register-name rotation: no per-round
@@ -233,6 +257,11 @@ pub fn native_sys_sha256_hash(data: [u8], len: u32, mut out_digest32: [u8]) -> i
         let chunk = std.simd.u8x32.load_slice(data, pos + i)
         std.simd.u8x32.store(chunk, mut tail, i)
         i += 32u64
+    }
+    if i + 16u64 <= rem {
+        let chunk16 = std.simd.u8x16.load_slice(data, pos + i)
+        std.simd.u8x16.store(chunk16, mut tail, i)
+        i += 16u64
     }
     while i < rem {
         tail[i] = data[pos + i]

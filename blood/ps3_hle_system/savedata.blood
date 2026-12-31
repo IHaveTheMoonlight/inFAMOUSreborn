@@ -282,22 +282,22 @@ priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
     let i = start
     while i + 128u64 <= n {
         let v0 = std.simd.u8x32.load_slice(data, i)
-        let m0 = std.simd.boolx32.bitmask(v0 == lf_v) | std.simd.boolx32.bitmask(v0 == cr_v)
+        let m0 = std.simd.boolx32.bitmask((v0 == lf_v) | (v0 == cr_v))
         if m0 != 0u32 {
             return i + std.u32.trailing_zeros(m0).to_u64()
         }
         let v1 = std.simd.u8x32.load_slice(data, i + 32u64)
-        let m1 = std.simd.boolx32.bitmask(v1 == lf_v) | std.simd.boolx32.bitmask(v1 == cr_v)
+        let m1 = std.simd.boolx32.bitmask((v1 == lf_v) | (v1 == cr_v))
         if m1 != 0u32 {
             return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
         }
         let v2 = std.simd.u8x32.load_slice(data, i + 64u64)
-        let m2 = std.simd.boolx32.bitmask(v2 == lf_v) | std.simd.boolx32.bitmask(v2 == cr_v)
+        let m2 = std.simd.boolx32.bitmask((v2 == lf_v) | (v2 == cr_v))
         if m2 != 0u32 {
             return i + 64u64 + std.u32.trailing_zeros(m2).to_u64()
         }
         let v3 = std.simd.u8x32.load_slice(data, i + 96u64)
-        let m3 = std.simd.boolx32.bitmask(v3 == lf_v) | std.simd.boolx32.bitmask(v3 == cr_v)
+        let m3 = std.simd.boolx32.bitmask((v3 == lf_v) | (v3 == cr_v))
         if m3 != 0u32 {
             return i + 96u64 + std.u32.trailing_zeros(m3).to_u64()
         }
@@ -305,12 +305,12 @@ priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
     }
     while i + 64u64 <= n {
         let v0 = std.simd.u8x32.load_slice(data, i)
-        let m0 = std.simd.boolx32.bitmask(v0 == lf_v) | std.simd.boolx32.bitmask(v0 == cr_v)
+        let m0 = std.simd.boolx32.bitmask((v0 == lf_v) | (v0 == cr_v))
         if m0 != 0u32 {
             return i + std.u32.trailing_zeros(m0).to_u64()
         }
         let v1 = std.simd.u8x32.load_slice(data, i + 32u64)
-        let m1 = std.simd.boolx32.bitmask(v1 == lf_v) | std.simd.boolx32.bitmask(v1 == cr_v)
+        let m1 = std.simd.boolx32.bitmask((v1 == lf_v) | (v1 == cr_v))
         if m1 != 0u32 {
             return i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
         }
@@ -318,7 +318,7 @@ priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
     }
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load_slice(data, i)
-        let mask = std.simd.boolx32.bitmask(v == lf_v) | std.simd.boolx32.bitmask(v == cr_v)
+        let mask = std.simd.boolx32.bitmask((v == lf_v) | (v == cr_v))
         if mask != 0u32 {
             return i + std.u32.trailing_zeros(mask).to_u64()
         }
@@ -326,7 +326,7 @@ priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
     }
     if i + 16u64 <= n {
         let v = std.simd.u8x16.load_slice(data, i)
-        let mask = std.simd.boolx16.bitmask(v == lf16) | std.simd.boolx16.bitmask(v == cr16)
+        let mask = std.simd.boolx16.bitmask((v == lf16) | (v == cr16))
         if mask != 0u32 {
             return i + std.u32.trailing_zeros(mask).to_u64()
         }
@@ -414,13 +414,14 @@ priv fn pfd_add(save_path: str, name: str) needs { std.sys.Fs } {
     let _ = (try std.sys.Fs.write(pfd, buf.into_vec())).ok()
 }
 
-priv fn savedata_file_type(save_path: str, name: str) -> u32 needs { std.sys.Fs } {
-    let t = savedata_content_type(name)
-    if t == CELL_SAVEDATA_FILETYPE_NORMALFILE && pfd_has(save_path, name) {
-        CELL_SAVEDATA_FILETYPE_SECUREFILE
-    } else {
-        t
-    }
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pfd_text_has_line(pfd_text: str, name: str) -> bool {
+    if pfd_text.len() == 0u64 { return false }
+    let b: [u8] = pfd_text
+    let nb: [u8] = name
+    sd_has_line(b, nb)
 }
 
 priv fn dir_has_save(save_path: str) -> bool needs { std.sys.Fs } {
@@ -566,6 +567,9 @@ priv fn enumerate_save_files(save_path: str, max_files: u32) -> (u32, Vec<SaveDa
     let list_res = try std.sys.Fs.list(save_path)
     let .Ok(entries) = list_res else { return (0u32, move out) }
     let total: u32 = 0u32
+    // Read PARAM.PFD at most once per enumeration instead of once per file.
+    let pfd_loaded = false
+    let pfd_text: str = ""
     for i in 0u64..entries.len() {
         let e = entries[i]
         if e.name == "." || e.name == ".." || savedata_system_file(e.name) { continue }
@@ -576,8 +580,26 @@ priv fn enumerate_save_files(save_path: str, max_files: u32) -> (u32, Vec<SaveDa
         if out.len() < max_files.to_u64() {
             let sec = ts_to_sec(st.modified)
             let csec = ts_to_sec(st.changed)
+            let t = savedata_content_type(e.name)
+            let ftype = if t == CELL_SAVEDATA_FILETYPE_NORMALFILE {
+                if !pfd_loaded {
+                    pfd_loaded = true
+                    let pfd = path_join(save_path, "PARAM.PFD")
+                    let res: Option<str> = try std.sys.Fs.read_text(pfd)
+                    if res is .Some(text) {
+                        pfd_text = text
+                    }
+                }
+                if pfd_text_has_line(pfd_text, e.name) {
+                    CELL_SAVEDATA_FILETYPE_SECUREFILE
+                } else {
+                    t
+                }
+            } else {
+                t
+            }
             out.push(SaveDataFileStat {
-                file_type: savedata_file_type(save_path, e.name),
+                file_type: ftype,
                 size: st.len,
                 atime: sec,
                 mtime: sec,

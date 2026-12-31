@@ -706,7 +706,7 @@ priv fn fp_texture_mask_fast(ucode: [u8]) -> u32 {
 }
 
 @cold
-priv fn dispatch_into_l1_or_miss(
+priv fn dispatch_into_shader_miss(
     mut st: BridgeState,
     is_vp: bool,
     ckey: u64,
@@ -716,19 +716,6 @@ priv fn dispatch_into_l1_or_miss(
     payload: [u8],
     mut frame_out: std.bytes.Bytes,
 ) -> u64 {
-    let s = l1_shader_idx(ckey)
-    let slot = st.l1_slot[s]
-    if slot != 0xFFFFFFFFu32 && st.l1_ckey[s] == ckey && st.l1_len[s] == payload.len() && st.l1_hash[s] == phash {
-        st.cache_hits += 1u64
-        let lv = st.l1_frames[slot.to_u64()].view_of()
-        st.last_shader_frame.clear()
-        st.last_shader_frame.push_bytes(lv)
-        st.last_shader_ckey = ckey
-        st.last_shader_hash = phash
-        st.last_shader_len = payload.len()
-        st.last_shader_valid = true
-        return write_cached_frame(mut frame_out, lv)
-    }
     if is_vp {
         return dispatch_into_vp_miss(mut st, ckey, phash, arg0, arg1, payload, mut frame_out)
     }
@@ -756,7 +743,23 @@ pub fn BridgeState.dispatch_into(
             st.cache_hits += 1u64
             return write_cached_frame(mut frame_out, st.last_shader_frame.view_of())
         }
-        return dispatch_into_l1_or_miss(mut st, is_vp, ckey, phash, arg0, arg1, payload, mut frame_out)
+        // Alternating VP/FP programs constantly miss the single-entry L0 slot;
+        // keep the 64-slot L1 hit on the inline fast path and outline only
+        // decompile/cache-insert misses.
+        let s = l1_shader_idx(ckey)
+        let slot = st.l1_slot[s]
+        if slot != 0xFFFFFFFFu32 && st.l1_ckey[s] == ckey && st.l1_len[s] == payload.len() && st.l1_hash[s] == phash {
+            st.cache_hits += 1u64
+            let lv = st.l1_frames[slot.to_u64()].view_of()
+            st.last_shader_frame.clear()
+            st.last_shader_frame.push_bytes(lv)
+            st.last_shader_ckey = ckey
+            st.last_shader_hash = phash
+            st.last_shader_len = payload.len()
+            st.last_shader_valid = true
+            return write_cached_frame(mut frame_out, lv)
+        }
+        return dispatch_into_shader_miss(mut st, is_vp, ckey, phash, arg0, arg1, payload, mut frame_out)
     }
     if op == BH_OP_RSX_FP_TEXMASK {
         st.total_calls += 1u64

@@ -60,12 +60,12 @@ static u32 s_lwmutex_next = 0;
  * the slot the caller already owns. */
 #ifdef _WIN32
 static SRWLOCK s_slot_lock = SRWLOCK_INIT;
-static void slot_lock(void)   { AcquireSRWLockExclusive(&s_slot_lock); }
-static void slot_unlock(void) { ReleaseSRWLockExclusive(&s_slot_lock); }
+static HLE_SYS_FORCEINLINE void slot_lock(void)   { AcquireSRWLockExclusive(&s_slot_lock); }
+static HLE_SYS_FORCEINLINE void slot_unlock(void) { ReleaseSRWLockExclusive(&s_slot_lock); }
 #else
 static pthread_mutex_t s_slot_lock = PTHREAD_MUTEX_INITIALIZER;
-static void slot_lock(void)   { pthread_mutex_lock(&s_slot_lock); }
-static void slot_unlock(void) { pthread_mutex_unlock(&s_slot_lock); }
+static HLE_SYS_FORCEINLINE void slot_lock(void)   { pthread_mutex_lock(&s_slot_lock); }
+static HLE_SYS_FORCEINLINE void slot_unlock(void) { pthread_mutex_unlock(&s_slot_lock); }
 #endif
 
 /* Reset all lwmutex/lwcond state — call before CRT redirect to game main */
@@ -746,7 +746,7 @@ static HLE_SYS_NOINLINE HLE_SYS_COLD s32 lwmutex_ensure_registered_slow(sys_lwmu
  * mutex has flags in attribute but has never called the create import.
  * Serialize the first use so competing threads share one host mutex.
  * Returns the validated sleep_queue in *out_queue to avoid a second read. */
-static inline s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex, u32* out_queue)
+static HLE_SYS_FORCEINLINE s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex, u32* out_queue)
 {
     u32 sq = __atomic_load_n(&lwmutex->sleep_queue, __ATOMIC_ACQUIRE);
     if (__builtin_expect(sq == 0u, 0)) {
@@ -1131,14 +1131,16 @@ s32 sys_heap_destroy_heap(sys_heap_t heap)
  * bigger window.
  *
  * Block layout, all relative to the address handed to the guest:
- *   user-4   offset back to the raw block start
- *   user-8   bin index
- *   user-12  magic (so free() can tell our blocks from a foreign pointer)
- * The free-list link lives at the raw block start, which is dead space while
- * the block is free. */
+ *   user-8   packed header: magic(27) | bin(5) | offset back to raw block start
+ *   raw      free-list link (dead space while the block is allocated; raw is
+ *            <= user-16, so it never overlaps the header. The old magic check
+ *            at user-12 and bin/offset fields are folded into this one word.) */
 #define YZ_HEAP_BASE 0x50000000u
 #define YZ_HEAP_END  0x58000000u
-#define YZ_HEAP_MAGIC 0x595A4850u        /* 'YZHP' */
+/* Packed 64-bit header at user-8: [tag:27 | bin:5] in the high word and the
+ * byte offset back to the raw block start in the low word. One big-endian
+ * guest store/load replaces the old three-word magic/bin/offset header. */
+#define YZ_HEAP_MAGIC 0x595A485u          /* 27-bit 'YZH' tag */
 #define YZ_BINS 32
 static u32 s_heap_bump = 0;
 static u32 s_heap_bin[YZ_BINS];          /* guest EA of each free list head */
@@ -1184,6 +1186,26 @@ static inline u32 yz_bin_for(u32 need)
 #endif
 }
 
+static HLE_SYS_FORCEINLINE u64 yz_heap_pack(u32 b, u32 off)
+{
+    return ((u64)((YZ_HEAP_MAGIC << 5) | b) << 32) | (u64)off;
+}
+
+/* Validate the packed header and decode bin + raw-block offset in one guest
+ * word load. Returns 0 for foreign/corrupt pointers. */
+static HLE_SYS_FORCEINLINE int yz_heap_decode_header(u32 user, u32* out_b, u32* out_off)
+{
+    const u64 h = vm_read64(user - 8);
+    const u32 hi = (u32)(h >> 32);
+    if ((hi >> 5) != YZ_HEAP_MAGIC) return 0;
+    const u32 b = hi & 31u;
+    const u32 off = (u32)h;
+    if (b < 4u || b >= YZ_BINS || off < 16u || off > (1u << b)) return 0;
+    *out_b = b;
+    *out_off = off;
+    return 1;
+}
+
 static u32 yz_heap_alloc(u32 size, u32 align)
 {
     if (align < 16) align = 16;
@@ -1204,11 +1226,10 @@ static u32 yz_heap_alloc(u32 size, u32 align)
     slot_unlock();
 
     u32 user = (raw + 16 + align - 1) & ~(align - 1);
+    const u32 off = user - raw;
     if (__builtin_expect(heap_dbg_enabled(), 0))
         heap_dbg_alloc_log(size, align, user, raw, b);
-    vm_write32(user - 4,  user - raw);
-    vm_write32(user - 8,  b);
-    vm_write32(user - 12, YZ_HEAP_MAGIC);
+    vm_write64(user - 8, yz_heap_pack(b, off));
     return user;                          /* guest EA; the flat VM is already backed */
 }
 
@@ -1218,7 +1239,7 @@ static inline void yz_heap_free_ready(u32 user, u32 b, u32 off)
     const u32 raw = user - off;
     if (__builtin_expect(heap_dbg_enabled(), 0))
         heap_dbg_free_log(user, b);
-    vm_write32(user - 12, 0);                            /* poison: catch double free */
+    vm_write64(user - 8, 0);                             /* poison: catch double free */
     slot_lock();
     vm_write32(raw, s_heap_bin[b]);
     s_heap_bin[b] = raw;
@@ -1228,10 +1249,8 @@ static inline void yz_heap_free_ready(u32 user, u32 b, u32 off)
 static void yz_heap_free(u32 user)
 {
     if (!user || user < YZ_HEAP_BASE || user >= YZ_HEAP_END) return;
-    if (vm_read32(user - 12) != YZ_HEAP_MAGIC) return;   /* not one of ours */
-    u32 b   = vm_read32(user - 8);
-    u32 off = vm_read32(user - 4);
-    if (b >= YZ_BINS || off > (1u << b)) return;         /* corrupt header */
+    u32 b, off;
+    if (!yz_heap_decode_header(user, &b, &off)) return;   /* not ours / corrupt */
     yz_heap_free_ready(user, b, off);
 }
 
@@ -1312,21 +1331,18 @@ s32 _sys_free(void* ptr)
     return CELL_OK;
 }
 
-static HLE_SYS_NOINLINE HLE_SYS_COLD void* yz_heap_realloc_move(u32 old, u32 size, u32 b_old)
+static HLE_SYS_NOINLINE HLE_SYS_COLD void* yz_heap_realloc_move(u32 old, u32 size,
+                                                                 u32 b_old, u32 off_old)
 {
     u32 fresh = yz_heap_alloc(size, 16);
     if (!fresh) return NULL;
     u32 copy = size;
-    if (b_old && b_old < YZ_BINS && (1u << b_old) < copy) copy = (1u << b_old);
+    if (b_old && (1u << b_old) < copy) copy = (1u << b_old);
     u32 ncopy = copy & ~3u;   /* preserve the original dword-granular copy length */
     if (ncopy) vm_memcpy_to(fresh, vm_base + old, ncopy);
-    if (b_old && b_old < YZ_BINS) {
-        /* Caller verified range, magic and bin; reuse that header read for free. */
-        const u32 off = vm_read32(old - 4);
-        if (__builtin_expect(off <= (1u << b_old), 1))
-            yz_heap_free_ready(old, b_old, off);
-        else
-            yz_heap_free(old);
+    if (b_old) {
+        /* Caller already validated the header and decoded bin/offset. */
+        yz_heap_free_ready(old, b_old, off_old);
     } else {
         yz_heap_free(old);
     }
@@ -1343,14 +1359,16 @@ void* _sys_realloc(void* ptr, u32 size)
     if (!ptr) return (void*)(uintptr_t)yz_heap_alloc(size, 16);
     u32 old = (u32)(uintptr_t)ptr;
     if (!size) { yz_heap_free(old); return NULL; }
-    u32 b_old = (old >= YZ_HEAP_BASE && old < YZ_HEAP_END &&
-                 vm_read32(old - 12) == YZ_HEAP_MAGIC) ? vm_read32(old - 8) : 0;
-    if (b_old && b_old < YZ_BINS) {
+    u32 b_old = 0, off_old = 0;
+    if (__builtin_expect(old >= YZ_HEAP_BASE && old < YZ_HEAP_END, 1) &&
+        yz_heap_decode_header(old, &b_old, &off_old)) {
         u32 need = size + 32u;   /* 16-byte alignment + block header */
         if (need >= size && yz_bin_for(need) <= b_old)
             return ptr;
+    } else {
+        b_old = 0;
     }
-    return yz_heap_realloc_move(old, size, b_old);
+    return yz_heap_realloc_move(old, size, b_old, off_old);
 }
 
 void* _sys_heap_malloc(sys_heap_t heap, u32 size)

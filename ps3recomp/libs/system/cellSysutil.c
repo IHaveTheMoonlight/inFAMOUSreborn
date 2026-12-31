@@ -150,7 +150,10 @@ s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8])
     if (s_completion_tail) s_completion_tail->next = item;
     else s_completion_head = item;
     s_completion_tail = item;
-    SYSUTIL_FETCH_OR32(&s_pending_mask, SYSUTIL_PENDING_COMPLETION);
+    /* The consumer clears this bit under the same lock, so while we hold it
+     * an already-set bit stays set and still covers this item. */
+    if (!(SYSUTIL_LOAD_RLX32(&s_pending_mask) & SYSUTIL_PENDING_COMPLETION))
+        SYSUTIL_FETCH_OR32(&s_pending_mask, SYSUTIL_PENDING_COMPLETION);
     COMPLETION_UNLOCK();
     return CELL_OK;
 }
@@ -280,15 +283,19 @@ static SYSUTIL_NOINLINE void dispatch_events_slow(void)
     if (SYSUTIL_UNLIKELY(event_draining)) return;
     event_draining = 1;
     for (;;) {
+        /* Clear before sampling tail: a producer that enqueues after this
+         * clear publishes the bit again, and one that enqueued before it is
+         * covered by the tail load below. Each consumed event already
+         * published head with release semantics. */
         SYSUTIL_FETCH_AND32(&s_pending_mask, ~SYSUTIL_PENDING_EVENT);
         int32_t head = SYSUTIL_LOAD_RLX32(&s_event_head);
         int32_t tail = SYSUTIL_LOAD_ACQ32(&s_event_tail);
-        while (head != tail) {
+        while (SYSUTIL_LIKELY(head != tail)) {
             SysutilEvent e = s_event_queue[head];
             head = (head + 1) & SYSUTIL_EVENT_QUEUE_MASK;
             SYSUTIL_STORE_REL32(&s_event_head, head);
 
-            if (e.slot >= 0 && e.slot < CELL_SYSUTIL_MAX_CALLBACKS) {
+            if (SYSUTIL_LIKELY(e.slot >= 0 && e.slot < CELL_SYSUTIL_MAX_CALLBACKS)) {
                 const SysutilCallbackSlot* cb = &s_callbacks[e.slot];
                 if (cb->registered && cb->guest_opd && g_ps3_guest_caller) {
                     g_ps3_guest_caller(cb->guest_opd,
@@ -298,14 +305,11 @@ static SYSUTIL_NOINLINE void dispatch_events_slow(void)
                                        0, 0, 0, 0, 0);
                 }
             }
-            tail = SYSUTIL_LOAD_ACQ32(&s_event_tail);
         }
-        /* Each consumed event already published head with release semantics. */
-        if (SYSUTIL_LOAD_ACQ32(&s_event_tail) == head) {
+        if (SYSUTIL_LIKELY(SYSUTIL_LOAD_ACQ32(&s_event_tail) == head)) {
             event_draining = 0;
             return;
         }
-        SYSUTIL_FETCH_OR32(&s_pending_mask, SYSUTIL_PENDING_EVENT);
     }
 }
 

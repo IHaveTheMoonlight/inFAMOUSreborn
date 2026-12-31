@@ -355,10 +355,9 @@ static RTC_NOINLINE RTC_COLD void rtc_format_rfc3339_slow(char* dst, const CellR
  * pointer translation is not enough — each field store must byte-swap.
  * Discriminate by value: guest EAs are < 4GB, host pointers are not.
  * -----------------------------------------------------------------------*/
-static int rtc_is_guest(const void* p)
+static inline int rtc_is_guest(const void* p)
 {
-    uintptr_t v = (uintptr_t)p;
-    return v && v < 0x100000000ull;
+    return (uintptr_t)p - 1u < 0xFFFFFFFFull;
 }
 static char* rtc_str(char* p)
 {
@@ -373,18 +372,39 @@ static void rtc_tick_write(CellRtcTick* p, u64 t)
     if (rtc_is_guest(p)) vm_write64((uint32_t)(uintptr_t)p, t);
     else                 p->tick = t;
 }
+/* Read one tick from either guest or host storage, add delta, write it back. */
+static inline void rtc_tick_add(CellRtcTick* pOut, const CellRtcTick* pIn, u64 delta)
+{
+    if (RTC_LIKELY(rtc_is_guest(pOut) && rtc_is_guest(pIn))) {
+        const u32 ea_out = (u32)(uintptr_t)pOut;
+        const u32 ea_in  = (u32)(uintptr_t)pIn;
+        vm_write64(ea_out, vm_read64(ea_in) + delta);
+        return;
+    }
+    rtc_tick_write(pOut, rtc_tick_read(pIn) + delta);
+}
 static void rtc_dt_write(CellRtcDateTime* p, const CellRtcDateTime* v)
 {
     if (rtc_is_guest(p)) {
         uint32_t ea = (uint32_t)(uintptr_t)p;
-        /* Pair the 16-bit fields into big-endian 32-bit guest stores. */
-        const uint32_t w0 = ((uint32_t)v->year   << 16) | (uint32_t)v->month;
-        const uint32_t w1 = ((uint32_t)v->day    << 16) | (uint32_t)v->hour;
-        const uint32_t w2 = ((uint32_t)v->minute << 16) | (uint32_t)v->second;
-        vm_write32(ea + 0,  w0);
-        vm_write32(ea + 4,  w1);
-        vm_write32(ea + 8,  w2);
-        vm_write32(ea + 12, v->microsecond);
+        /* Pair the 16-bit fields into big-endian guest stores. An 8-byte store
+         * must not straddle a 128-byte line (vm_write64 checks one line). */
+        if (RTC_LIKELY((ea & 7u) == 0u || (ea & 127u) <= 112u)) {
+            const uint64_t q0 = ((uint64_t)v->year   << 48) | ((uint64_t)v->month << 32) |
+                                ((uint64_t)v->day    << 16) | (uint64_t)v->hour;
+            const uint64_t q1 = ((uint64_t)v->minute << 48) | ((uint64_t)v->second << 32) |
+                                (uint64_t)v->microsecond;
+            vm_write64(ea + 0, q0);
+            vm_write64(ea + 8, q1);
+        } else {
+            const uint32_t w0 = ((uint32_t)v->year   << 16) | (uint32_t)v->month;
+            const uint32_t w1 = ((uint32_t)v->day    << 16) | (uint32_t)v->hour;
+            const uint32_t w2 = ((uint32_t)v->minute << 16) | (uint32_t)v->second;
+            vm_write32(ea + 0,  w0);
+            vm_write32(ea + 4,  w1);
+            vm_write32(ea + 8,  w2);
+            vm_write32(ea + 12, v->microsecond);
+        }
     } else {
         *p = *v;
     }
@@ -393,16 +413,15 @@ static void rtc_dt_read(const CellRtcDateTime* p, CellRtcDateTime* v)
 {
     if (rtc_is_guest(p)) {
         uint32_t ea = (uint32_t)(uintptr_t)p;
-        uint32_t w0 = vm_read32(ea + 0);
-        uint32_t w1 = vm_read32(ea + 4);
-        uint32_t w2 = vm_read32(ea + 8);
-        v->year        = (u16)(w0 >> 16);
-        v->month       = (u16)w0;
-        v->day         = (u16)(w1 >> 16);
-        v->hour        = (u16)w1;
-        v->minute      = (u16)(w2 >> 16);
-        v->second      = (u16)w2;
-        v->microsecond = vm_read32(ea + 12);
+        const uint64_t q0 = vm_read64(ea + 0);
+        const uint64_t q1 = vm_read64(ea + 8);
+        v->year        = (u16)(q0 >> 48);
+        v->month       = (u16)(q0 >> 32);
+        v->day         = (u16)(q0 >> 16);
+        v->hour        = (u16)q0;
+        v->minute      = (u16)(q1 >> 48);
+        v->second      = (u16)(q1 >> 32);
+        v->microsecond = (u32)q1;
     } else {
         *v = *p;
     }
@@ -541,7 +560,7 @@ s32 cellRtcTickAddDays(CellRtcTick* pTick0, const CellRtcTick* pTick1, s32 iAdd)
     if (!pTick0 || !pTick1)
         return CELL_EINVAL;
 
-    rtc_tick_write(pTick0, rtc_tick_read(pTick1) + (u64)((s64)iAdd * 24LL * 3600LL * USEC_PER_SEC));
+    rtc_tick_add(pTick0, pTick1, (u64)((s64)iAdd * 24LL * 3600LL * USEC_PER_SEC));
     return CELL_OK;
 }
 
@@ -550,7 +569,7 @@ s32 cellRtcTickAddHours(CellRtcTick* pTick0, const CellRtcTick* pTick1, s32 iAdd
     if (!pTick0 || !pTick1)
         return CELL_EINVAL;
 
-    rtc_tick_write(pTick0, rtc_tick_read(pTick1) + (u64)((s64)iAdd * 3600LL * USEC_PER_SEC));
+    rtc_tick_add(pTick0, pTick1, (u64)((s64)iAdd * 3600LL * USEC_PER_SEC));
     return CELL_OK;
 }
 
@@ -559,7 +578,7 @@ s32 cellRtcTickAddMinutes(CellRtcTick* pTick0, const CellRtcTick* pTick1, s32 iA
     if (!pTick0 || !pTick1)
         return CELL_EINVAL;
 
-    rtc_tick_write(pTick0, rtc_tick_read(pTick1) + (u64)((s64)iAdd * 60LL * USEC_PER_SEC));
+    rtc_tick_add(pTick0, pTick1, (u64)((s64)iAdd * 60LL * USEC_PER_SEC));
     return CELL_OK;
 }
 
@@ -568,7 +587,7 @@ s32 cellRtcTickAddSeconds(CellRtcTick* pTick0, const CellRtcTick* pTick1, s64 iA
     if (!pTick0 || !pTick1)
         return CELL_EINVAL;
 
-    rtc_tick_write(pTick0, rtc_tick_read(pTick1) + (u64)(iAdd * (s64)USEC_PER_SEC));
+    rtc_tick_add(pTick0, pTick1, (u64)(iAdd * (s64)USEC_PER_SEC));
     return CELL_OK;
 }
 
@@ -577,7 +596,7 @@ s32 cellRtcTickAddMicroseconds(CellRtcTick* pTick0, const CellRtcTick* pTick1, s
     if (!pTick0 || !pTick1)
         return CELL_EINVAL;
 
-    rtc_tick_write(pTick0, rtc_tick_read(pTick1) + (u64)iAdd);
+    rtc_tick_add(pTick0, pTick1, (u64)iAdd);
     return CELL_OK;
 }
 

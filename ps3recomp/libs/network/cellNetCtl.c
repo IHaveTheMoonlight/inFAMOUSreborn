@@ -131,6 +131,37 @@ typedef struct {
 
 static NetCtlHandlerSlot s_handlers[CELL_NET_CTL_HANDLER_MAX];
 
+static char* netctl_put_octet(char* p, unsigned v)
+{
+    if (v >= 100u) {
+        unsigned q = v / 100u;
+        v -= q * 100u;
+        *p++ = (char)('0' + q);
+        *p++ = (char)('0' + v / 10u);
+        *p++ = (char)('0' + v % 10u);
+    } else if (v >= 10u) {
+        *p++ = (char)('0' + v / 10u);
+        *p++ = (char)('0' + v % 10u);
+    } else {
+        *p++ = (char)('0' + v);
+    }
+    return p;
+}
+
+static void netctl_format_ipv4(char* buf, size_t buflen, const u8* ip)
+{
+    if (!buflen) return;
+    char tmp[16];
+    char* p = netctl_put_octet(tmp, ip[0]); *p++ = '.';
+    p = netctl_put_octet(p, ip[1]); *p++ = '.';
+    p = netctl_put_octet(p, ip[2]); *p++ = '.';
+    p = netctl_put_octet(p, ip[3]);
+    size_t n = (size_t)(p - tmp);
+    if (n >= buflen) n = buflen - 1;
+    memcpy(buf, tmp, n);
+    buf[n] = '\0';
+}
+
 /* Try to get the host machine's IP address */
 static int netctl_get_host_ip(char* buf, size_t buflen)
 {
@@ -160,8 +191,7 @@ static int netctl_get_host_ip(char* buf, size_t buflen)
 
     {
         struct sockaddr_in* addr = (struct sockaddr_in*)res->ai_addr;
-        u8* ip = (u8*)&addr->sin_addr;
-        snprintf(buf, buflen, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+        netctl_format_ipv4(buf, buflen, (const u8*)&addr->sin_addr);
     }
     freeaddrinfo(res);
     /* Don't WSACleanup here -- we may need it later */
@@ -184,15 +214,17 @@ static int netctl_get_host_ip(char* buf, size_t buflen)
 
     {
         struct sockaddr_in* addr = (struct sockaddr_in*)res->ai_addr;
-        u8* ip = (u8*)&addr->sin_addr;
-        snprintf(buf, buflen, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+        netctl_format_ipv4(buf, buflen, (const u8*)&addr->sin_addr);
     }
     freeaddrinfo(res);
     return 1;
 #endif
 
 fallback:
-    snprintf(buf, buflen, "192.168.1.100");
+    {
+        static const u8 k_fallback[4] = { 192, 168, 1, 100 };
+        netctl_format_ipv4(buf, buflen, k_fallback);
+    }
     return 0;
 }
 
@@ -266,15 +298,12 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         info->device = ps3_bswap32((u32)CELL_NET_CTL_DEVICE_WIRED);
         break;
 
-    case CELL_NET_CTL_INFO_ETHER_ADDR:
+    case CELL_NET_CTL_INFO_ETHER_ADDR: {
         /* Fake PS3-like MAC: 00:04:1F:xx:xx:xx (Sony OUI) */
-        info->ether_addr.data[0] = 0x00;
-        info->ether_addr.data[1] = 0x04;
-        info->ether_addr.data[2] = 0x1F;
-        info->ether_addr.data[3] = 0xAB;
-        info->ether_addr.data[4] = 0xCD;
-        info->ether_addr.data[5] = 0xEF;
+        static const u8 k_mac[6] = { 0x00, 0x04, 0x1F, 0xAB, 0xCD, 0xEF };
+        memcpy(info->ether_addr.data, k_mac, sizeof(k_mac));
         break;
+    }
 
     case CELL_NET_CTL_INFO_MTU:
         info->mtu = ps3_bswap32(1500u);
@@ -294,21 +323,20 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         break;
 
     case CELL_NET_CTL_INFO_NETMASK:
-        strncpy(info->netmask, "255.255.255.0", sizeof(info->netmask) - 1);
+        memcpy(info->netmask, "255.255.255.0", sizeof("255.255.255.0"));
         break;
 
     case CELL_NET_CTL_INFO_DEFAULT_ROUTE:
-        strncpy(info->default_route, "192.168.1.1",
-                sizeof(info->default_route) - 1);
+        memcpy(info->default_route, "192.168.1.1",
+               sizeof("192.168.1.1"));
         break;
 
     case CELL_NET_CTL_INFO_PRIMARY_DNS:
-        strncpy(info->primary_dns, "8.8.8.8", sizeof(info->primary_dns) - 1);
+        memcpy(info->primary_dns, "8.8.8.8", sizeof("8.8.8.8"));
         break;
 
     case CELL_NET_CTL_INFO_SECONDARY_DNS:
-        strncpy(info->secondary_dns, "8.8.4.4",
-                sizeof(info->secondary_dns) - 1);
+        memcpy(info->secondary_dns, "8.8.4.4", sizeof("8.8.4.4"));
         break;
 
     case CELL_NET_CTL_INFO_IP_CONFIG:
@@ -359,7 +387,7 @@ s32 cellNetCtlAddHandler(cellNetCtlHandler handler, void* arg, s32* hid)
     if (PPU_MEM_UNLIKELY(!NETCTL_LOAD_RLX32(&s_netctl_initialized)))
         return CELL_NET_CTL_ERROR_NOT_INITIALIZED;
 
-    if (!handler || !hid)
+    if (PPU_MEM_UNLIKELY(!handler || !hid))
         return CELL_NET_CTL_ERROR_INVALID_ADDR;
 
     for (s32 i = 0; i < CELL_NET_CTL_HANDLER_MAX; i++) {
@@ -382,10 +410,10 @@ s32 cellNetCtlDelHandler(s32 hid)
     if (PPU_MEM_UNLIKELY(!NETCTL_LOAD_RLX32(&s_netctl_initialized)))
         return CELL_NET_CTL_ERROR_NOT_INITIALIZED;
 
-    if (hid < 0 || hid >= CELL_NET_CTL_HANDLER_MAX)
+    if (PPU_MEM_UNLIKELY(hid < 0 || hid >= CELL_NET_CTL_HANDLER_MAX))
         return CELL_NET_CTL_ERROR_INVALID_ID;
 
-    if (!s_handlers[hid].in_use)
+    if (PPU_MEM_UNLIKELY(!s_handlers[hid].in_use))
         return CELL_NET_CTL_ERROR_ID_NOT_FOUND;
 
     s_handlers[hid].in_use  = 0;

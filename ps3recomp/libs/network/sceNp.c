@@ -76,6 +76,7 @@ static PPU_MEM_NOINLINE void np_trace_manager_register_callback(void)
 static int  s_np_initialized = 0;
 static int  s_score_initialized = 0;
 static char s_fake_username[SCE_NP_ONLINEID_MAX_LENGTH + 1] = "PS3Player";
+static size_t s_fake_username_len = sizeof("PS3Player") - 1;
 
 /* ---------------------------------------------------------------------------
  * Configuration
@@ -89,24 +90,25 @@ void sceNpSetFakeUsername(const char* username)
             size_t n = strnlen(src, SCE_NP_ONLINEID_MAX_LENGTH);
             memset(s_fake_username, 0, sizeof(s_fake_username));
             memcpy(s_fake_username, src, n);
+            s_fake_username_len = n;
         }
     }
 }
 
-/* Copy the configured username into an already zeroed fixed-size field. */
-static void np_copy_username(char* dst, size_t cap)
+/* Copy the configured username into a fixed-size field; returns bytes copied. */
+static size_t np_copy_username(char* dst, size_t cap)
 {
-    size_t n = strnlen(s_fake_username, sizeof(s_fake_username) - 1);
+    size_t n = s_fake_username_len;
     if (n > cap) n = cap;
     memcpy(dst, s_fake_username, n);
+    return n;
 }
 
 /* Build a fake NP ID from the current username */
 static void np_build_fake_id(SceNpId* npId)
 {
-    memset(npId, 0, sizeof(SceNpId));
-    np_copy_username(npId->handle.data, SCE_NP_ONLINEID_MAX_LENGTH);
-    npId->handle.term = '\0';
+    size_t n = np_copy_username(npId->handle.data, SCE_NP_ONLINEID_MAX_LENGTH);
+    memset(npId->handle.data + n, 0, sizeof(SceNpId) - n);
 }
 
 /* ---------------------------------------------------------------------------
@@ -144,10 +146,10 @@ s32 sceNpGetNpId(s32 userId, SceNpId* npId)
 {
     (void)userId;
 
-    if (!NP_LOAD_RLX32(&s_np_initialized))
+    if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
-    if (!npId)
+    if (PPU_MEM_UNLIKELY(!npId))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     np_build_fake_id(npId);
@@ -161,15 +163,14 @@ s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
     onlineId = GUEST_PTR(onlineId, SceNpOnlineId*);
     (void)userId;
 
-    if (!NP_LOAD_RLX32(&s_np_initialized))
+    if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
-    if (!onlineId)
+    if (PPU_MEM_UNLIKELY(!onlineId))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
-    memset(onlineId, 0, sizeof(SceNpOnlineId));
-    np_copy_username(onlineId->data, SCE_NP_ONLINEID_MAX_LENGTH);
-    onlineId->term = '\0';
+    size_t n = np_copy_username(onlineId->data, SCE_NP_ONLINEID_MAX_LENGTH);
+    memset(onlineId->data + n, 0, sizeof(*onlineId) - n);
 
     if (PPU_MEM_UNLIKELY(np_trace_on()))
         np_trace_identity("GetOnlineId", userId, s_fake_username);
@@ -181,14 +182,15 @@ s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
     onlineName = GUEST_PTR(onlineName, SceNpOnlineName*);
     (void)userId;
 
-    if (!NP_LOAD_RLX32(&s_np_initialized))
+    if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
-    if (!onlineName)
+    if (PPU_MEM_UNLIKELY(!onlineName))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
-    memset(onlineName, 0, sizeof(SceNpOnlineName));
-    np_copy_username(onlineName->data, SCE_NP_ONLINENAME_MAX_LENGTH - 1);
+    size_t n = np_copy_username(onlineName->data,
+                                SCE_NP_ONLINENAME_MAX_LENGTH - 1);
+    memset(onlineName->data + n, 0, sizeof(*onlineName) - n);
 
     if (PPU_MEM_UNLIKELY(np_trace_on()))
         np_trace_identity("GetOnlineName", userId, s_fake_username);
@@ -200,17 +202,19 @@ s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
     userInfo = GUEST_PTR(userInfo, SceNpUserInfo*);
     (void)userId;
 
-    if (!NP_LOAD_RLX32(&s_np_initialized))
+    if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
-    if (!userInfo)
+    if (PPU_MEM_UNLIKELY(!userInfo))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
-    memset(userInfo, 0, sizeof(SceNpUserInfo));
     np_build_fake_id(&userInfo->npId);
-    np_copy_username(userInfo->onlineName.data,
-                     SCE_NP_ONLINENAME_MAX_LENGTH - 1);
+    size_t n = np_copy_username(userInfo->onlineName.data,
+                                SCE_NP_ONLINENAME_MAX_LENGTH - 1);
+    memset(userInfo->onlineName.data + n, 0,
+           sizeof(userInfo->onlineName) - n);
     /* Leave avatar URL empty */
+    memset(&userInfo->avatarUrl, 0, sizeof(userInfo->avatarUrl));
 
     if (PPU_MEM_UNLIKELY(np_trace_on()))
         np_trace_identity("GetUserProfile", userId, s_fake_username);
@@ -221,10 +225,10 @@ s32 sceNpGetAccountRegion(s32 userId, u32* region)
 {
     (void)userId;
 
-    if (!NP_LOAD_RLX32(&s_np_initialized))
+    if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
-    if (!region)
+    if (PPU_MEM_UNLIKELY(!region))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     /* Region: US (SCEA) = 0x5553 ('US') */
@@ -239,10 +243,10 @@ s32 sceNpGetAccountAge(s32 userId, s32* age)
 {
     (void)userId;
 
-    if (!NP_LOAD_RLX32(&s_np_initialized))
+    if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
-    if (!age)
+    if (PPU_MEM_UNLIKELY(!age))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     vm_write32((u32)(uintptr_t)age, 25); /* default adult age */
@@ -253,10 +257,10 @@ s32 sceNpGetAccountAge(s32 userId, s32* age)
 
 s32 sceNpGetMyLanguages(SceNpMyLanguages* langs)
 {
-    if (!NP_LOAD_RLX32(&s_np_initialized))
+    if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
-    if (!langs)
+    if (PPU_MEM_UNLIKELY(!langs))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     u32 langs_ea = (u32)(uintptr_t)langs;
@@ -300,7 +304,7 @@ s32 sceNpManagerGetStatus(s32* status)
 
 s32 sceNpManagerRegisterCallback(SceNpManagerCallback callback, void* arg)
 {
-    if (!NP_LOAD_RLX32(&s_np_initialized))
+    if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
         return SCE_NP_ERROR_NOT_INITIALIZED;
     /* Stored for bookkeeping; we never transition online so never fire it. */
     s_npmgr_cb     = callback;

@@ -193,7 +193,7 @@ static void net_startup(void)
 static int alloc_slot(host_socket_t fd)
 {
     int start = s_alloc_hint;
-    if (start < 1 || start >= SYS_NET_MAX_SOCKETS) start = 1;
+    if ((uint32_t)start - 1u >= (uint32_t)(SYS_NET_MAX_SOCKETS - 1)) start = 1;
     for (int k = 0; k < SYS_NET_MAX_SOCKETS - 1; k++) {
         int i = start + k;
         if (i >= SYS_NET_MAX_SOCKETS) i -= (SYS_NET_MAX_SOCKETS - 1);
@@ -210,7 +210,8 @@ static int alloc_slot(host_socket_t fd)
 
 static int valid_socket(int32_t s)
 {
-    return s > 0 && s < SYS_NET_MAX_SOCKETS && s_sockets[s].in_use;
+    return (uint32_t)s - 1u < (uint32_t)(SYS_NET_MAX_SOCKETS - 1) &&
+           s_sockets[s].in_use;
 }
 
 static int read_sockaddr(uint32_t ea, struct sockaddr_in* out)
@@ -227,12 +228,12 @@ static int read_sockaddr(uint32_t ea, struct sockaddr_in* out)
 static void write_sockaddr(uint32_t ea, uint32_t len_ea, const struct sockaddr_in* in)
 {
     if (ea) {
-        uint8_t tmp[16] = {0};
-        tmp[0] = 16;
-        tmp[1] = SYS_NET_AF_INET;
-        memcpy(tmp + 2, &in->sin_port, 2);
-        memcpy(tmp + 4, &in->sin_addr, 4);
-        memcpy(vm_ptr8(ea), tmp, 16);
+        uint8_t* p = vm_ptr8(ea);
+        p[0] = 16;
+        p[1] = SYS_NET_AF_INET;
+        memcpy(p + 2, &in->sin_port, 2);
+        memcpy(p + 4, &in->sin_addr, 4);
+        memset(p + 8, 0, 8);
     }
     if (len_ea) vm_write32(len_ea, 16);
 }
@@ -724,8 +725,11 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
     int map[NET_POLL_MAX], nh = 0, nval = 0;
 
     for (int i = 0; i < n; i++) {
-        grev[i] = 0;
-        if (!valid_socket(gfd[i])) { grev[i] = SYS_NET_POLLNVAL; nval++; continue; }
+        if (PPU_MEM_UNLIKELY(!valid_socket(gfd[i]))) {
+            grev[i] = SYS_NET_POLLNVAL;
+            nval++;
+            continue;
+        }
         short ev = gev[i];
         hp[nh].fd = s_sockets[gfd[i]].host_fd;
         hp[nh].events = (short)(((ev & SYS_NET_POLLIN) ? POLLIN : 0) |
@@ -733,11 +737,11 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
         hp[nh].revents = 0;
         map[nh++] = i;
     }
-    if (nval) timeout_ms = 0;
-    if (nh == 0) { sleep_ms(timeout_ms); return nval; }
+    if (PPU_MEM_UNLIKELY(nval)) timeout_ms = 0;
+    if (PPU_MEM_UNLIKELY(nh == 0)) { sleep_ms(timeout_ms); return nval; }
 
     int r = host_poll(hp, (unsigned)nh, timeout_ms);
-    if (r == HOST_SOCKET_ERROR) return host_fail();
+    if (PPU_MEM_UNLIKELY(r == HOST_SOCKET_ERROR)) return host_fail();
 
     int ready = nval;
     for (int k = 0; k < nh; k++) {
@@ -775,10 +779,18 @@ int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms
     return r;
 }
 
+static inline int fdset_range_reserved(uint32_t ea)
+{
+    if (spu_coh_is_reserved(ea)) return 1;
+    if (((ea & 0x7Fu) + 128u) > 0x80u)
+        return spu_coh_is_reserved(ea + 127u);
+    return 0;
+}
+
 static void write_fdset(uint32_t ea, const uint32_t* words, int any_set)
 {
     if (PPU_MEM_UNLIKELY(g_ww_hi || g_resv_store_active > 0 ||
-                         spu_coh_is_reserved(ea) || spu_coh_is_reserved(ea + 127))) {
+                         fdset_range_reserved(ea))) {
         for (uint32_t w = 0; w < 32; w++)
             vm_write32(ea + w * 4, (any_set && words) ? words[w] : 0u);
         return;
@@ -819,7 +831,7 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
             uint32_t b = net_ctz32(mask);
             uint32_t bit = 1u << b;
             mask &= mask - 1u;
-            if (n == NET_POLL_MAX) return fail(SYS_NET_EINVAL);
+            if (PPU_MEM_UNLIKELY(n == NET_POLL_MAX)) return fail(SYS_NET_EINVAL);
             gfd[n] = (int32_t)(w * 32u + b);
             gev[n] = (short)(((rw & bit) ? SYS_NET_POLLIN : 0) |
                              ((ww & bit) ? SYS_NET_POLLOUT : 0));
@@ -932,7 +944,8 @@ uint32_t sys_net_bnet_gethostbyname(const char* name)
     vm_write32(h + 16, h + 40);           /* h_addr_list -> { &addr, NULL } */
     vm_write32(h + 40, h + 48);
     memcpy(vm_ptr8(h + 48), &sa->sin_addr, 4);
-    strncpy((char*)vm_ptr8(h + 64), host, HOSTENT_SCRATCH - 65);
+    memcpy(vm_ptr8(h + 64), host,
+           strnlen(host, HOSTENT_SCRATCH - 65));
 
     if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
         sysnet_trace_gethostbyname_ok(host, &sa->sin_addr);

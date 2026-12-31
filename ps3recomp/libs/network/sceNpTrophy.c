@@ -159,6 +159,18 @@ typedef struct {
 static TrophyContext s_contexts[SCE_NP_TROPHY_MAX_CONTEXTS + 1];
 static TrophyHandle  s_handles[SCE_NP_TROPHY_MAX_HANDLES + 1];
 
+static inline int trophy_valid_context(s32 context)
+{
+    return (u32)context - 1u < (u32)SCE_NP_TROPHY_MAX_CONTEXTS &&
+           s_contexts[context].in_use;
+}
+
+static inline int trophy_valid_handle(s32 handle)
+{
+    return (u32)handle - 1u < (u32)SCE_NP_TROPHY_MAX_HANDLES &&
+           s_handles[handle].in_use;
+}
+
 /* ---------------------------------------------------------------------------
  * Persistent storage helpers
  * -----------------------------------------------------------------------*/
@@ -394,7 +406,7 @@ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (!context || !commId)
+    if (PPU_MEM_UNLIKELY(!context || !commId))
         return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
     const SceNpCommunicationId* commId_h = GUEST_PTR(commId, const SceNpCommunicationId*);
 
@@ -419,8 +431,7 @@ s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (context <= 0 || context > SCE_NP_TROPHY_MAX_CONTEXTS ||
-        !s_contexts[context].in_use)
+    if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
     if (s_contexts[context].registered)
@@ -437,7 +448,7 @@ s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle)
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (!handle)
+    if (PPU_MEM_UNLIKELY(!handle))
         return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
 
     for (s32 i = 1; i <= SCE_NP_TROPHY_MAX_HANDLES; i++) {
@@ -458,8 +469,7 @@ s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (handle <= 0 || handle > SCE_NP_TROPHY_MAX_HANDLES ||
-        !s_handles[handle].in_use)
+    if (PPU_MEM_UNLIKELY(!trophy_valid_handle(handle)))
         return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
 
     s_handles[handle].in_use = 0;
@@ -479,19 +489,17 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (context <= 0 || context > SCE_NP_TROPHY_MAX_CONTEXTS ||
-        !s_contexts[context].in_use)
+    if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
-    if (handle <= 0 || handle > SCE_NP_TROPHY_MAX_HANDLES ||
-        !s_handles[handle].in_use)
+    if (PPU_MEM_UNLIKELY(!trophy_valid_handle(handle)))
         return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
 
-    if (s_contexts[context].registered)
+    if (PPU_MEM_UNLIKELY(s_contexts[context].registered))
         return SCE_NP_TROPHY_ERROR_CONTEXT_ALREADY_REG;
 
-    if (!statusCb) return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
-    if (!g_ps3_guest_caller) return SCE_NP_TROPHY_ERROR_UNKNOWN;
+    if (PPU_MEM_UNLIKELY(!statusCb)) return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
+    if (PPU_MEM_UNLIKELY(!g_ps3_guest_caller)) return SCE_NP_TROPHY_ERROR_UNKNOWN;
 
     /* Load any previously saved trophy data */
     trophy_load(&s_contexts[context]);
@@ -506,9 +514,12 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
      * Intermediate firmware installation progress is not simulated here. */
     g_ps3_guest_caller(statusCb, (u32)context, SCE_NP_TROPHY_STATUS_INSTALLED,
                        0, 0, arg, 0, 0, 0);
-    if (!TROPHY_LOAD_RLX32(&s_trophy_initialized)) return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
-    if (!s_contexts[context].in_use) return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
-    if (!s_handles[handle].in_use) return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
+    if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
+        return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
+    if (PPU_MEM_UNLIKELY(!s_contexts[context].in_use))
+        return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
+    if (PPU_MEM_UNLIKELY(!s_handles[handle].in_use))
+        return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
     const u64 completion[8] = {(u32)context, SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE,
                                0, 0, arg, 0, 0, 0};
     if (cellSysutilQueueGuestCallbackArgs(statusCb, completion) != CELL_OK) {
@@ -528,11 +539,10 @@ s32 sceNpTrophyGetRequiredDiskSpace(SceNpTrophyContext context,
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (context <= 0 || context > SCE_NP_TROPHY_MAX_CONTEXTS ||
-        !s_contexts[context].in_use)
+    if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
-    if (!reqSpace)
+    if (PPU_MEM_UNLIKELY(!reqSpace))
         return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
     reqSpace = GUEST_PTR(reqSpace, u64*);
 
@@ -559,11 +569,10 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (context <= 0 || context > SCE_NP_TROPHY_MAX_CONTEXTS ||
-        !s_contexts[context].in_use)
+    if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
-    if (!s_contexts[context].registered)
+    if (PPU_MEM_UNLIKELY(!s_contexts[context].registered))
         return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED;
     details = GUEST_PTR(details, SceNpTrophyGameDetails*);
     data = GUEST_PTR(data, SceNpTrophyGameData*);
@@ -580,7 +589,6 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
     }
 
     if (data) {
-        memset(data, 0, sizeof(SceNpTrophyGameData));
         data->unlockedTrophies = trophy_count_unlocked(&s_contexts[context]);
         /* Count by grade would require per-trophy grade data;
          * return conservative estimates */
@@ -606,14 +614,14 @@ s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (context <= 0 || context > SCE_NP_TROPHY_MAX_CONTEXTS ||
-        !s_contexts[context].in_use)
+    if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
-    if (!s_contexts[context].registered)
+    if (PPU_MEM_UNLIKELY(!s_contexts[context].registered))
         return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED;
 
-    if (trophyId < 0 || (u32)trophyId >= s_contexts[context].total_trophies)
+    if (PPU_MEM_UNLIKELY(trophyId < 0 ||
+                         (u32)trophyId >= s_contexts[context].total_trophies))
         return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
     details = GUEST_PTR(details, SceNpTrophyDetails*);
     data = GUEST_PTR(data, SceNpTrophyData*);
@@ -650,17 +658,17 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (context <= 0 || context > SCE_NP_TROPHY_MAX_CONTEXTS ||
-        !s_contexts[context].in_use)
+    if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
-    if (!s_contexts[context].registered)
+    if (PPU_MEM_UNLIKELY(!s_contexts[context].registered))
         return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED;
 
-    if (trophyId < 0 || (u32)trophyId >= s_contexts[context].total_trophies)
+    if (PPU_MEM_UNLIKELY(trophyId < 0 ||
+                         (u32)trophyId >= s_contexts[context].total_trophies))
         return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
 
-    if (s_contexts[context].unlocked[trophyId])
+    if (PPU_MEM_UNLIKELY(s_contexts[context].unlocked[trophyId]))
         return SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED;
 
     /* Unlock the trophy */
@@ -694,8 +702,7 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (PPU_MEM_UNLIKELY(context <= 0 || context > SCE_NP_TROPHY_MAX_CONTEXTS ||
-                         !s_contexts[context].in_use))
+    if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
     if (PPU_MEM_UNLIKELY(!s_contexts[context].registered))
@@ -735,20 +742,25 @@ s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
     if (PPU_MEM_UNLIKELY(!TROPHY_LOAD_RLX32(&s_trophy_initialized)))
         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
 
-    if (context <= 0 || context > SCE_NP_TROPHY_MAX_CONTEXTS ||
-        !s_contexts[context].in_use)
+    if (PPU_MEM_UNLIKELY(!trophy_valid_context(context)))
         return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
 
-    if (!s_contexts[context].registered)
+    if (PPU_MEM_UNLIKELY(!s_contexts[context].registered))
         return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED;
 
-    if (!percentage)
+    if (PPU_MEM_UNLIKELY(!percentage))
         return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
 
     u32 total = s_contexts[context].total_trophies;
     u32 unlocked = trophy_count_unlocked(&s_contexts[context]);
 
-    s32 pct = total > 0 ? (s32)((unlocked * 100) / total) : 0;
+    s32 pct = 0;
+    if (total > 0) {
+        if (total == SCE_NP_TROPHY_MAX_NUM_TROPHIES)
+            pct = (s32)((unlocked * 100u) >> 7);
+        else
+            pct = (s32)((unlocked * 100u) / total);
+    }
     vm_write32(GUEST_EA(percentage), (u32)pct);
 
     if (PPU_MEM_UNLIKELY(trophy_trace_on()))

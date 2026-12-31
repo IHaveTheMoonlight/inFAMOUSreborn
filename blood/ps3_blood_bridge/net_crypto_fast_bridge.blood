@@ -75,9 +75,6 @@ pub fn ncry_br_zlib_inflate_raw_deflate(
     dst_cap: u32,
     mut out_written: [u32],
 ) -> i32 {
-    if out_written.len() < 1u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_zlib_inflate_raw_deflate(
         src,
         src_len,
@@ -95,9 +92,6 @@ pub fn ncry_br_zlib_inflate_stream(
     dst_cap: u32,
     mut out_written: [u32],
 ) -> i32 {
-    if out_written.len() < 1u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_zlib_inflate_stream(
         src,
         src_len,
@@ -119,9 +113,6 @@ pub fn ncry_br_lz4_decompress_block(
     dst_cap: u32,
     mut out_written: [u32],
 ) -> i32 {
-    if out_written.len() < 1u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_lz4_decompress_block(
         src,
         src_len,
@@ -139,9 +130,6 @@ pub fn ncry_br_lz4_compress_block(
     dst_cap: u32,
     mut out_written: [u32],
 ) -> i32 {
-    if out_written.len() < 1u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_lz4_compress_block(
         src,
         src_len,
@@ -164,9 +152,6 @@ pub fn ncry_br_chacha20_xor(
     mut dst: [u8],
     len: u32,
 ) -> i32 {
-    if key32.len() < 32u64 || nonce12.len() < 12u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_chacha20_xor(
         key32,
         nonce12,
@@ -184,9 +169,6 @@ pub fn ncry_br_xxhash64(
     seed: u64,
     mut out_hash: [u64],
 ) -> i32 {
-    if out_hash.len() < 1u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_xxhash64(data, len, seed, mut out_hash)
 }
 
@@ -198,9 +180,6 @@ pub fn ncry_br_siphash24(
     k1: u64,
     mut out_hash: [u64],
 ) -> i32 {
-    if out_hash.len() < 1u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_siphash24(data, len, k0, k1, mut out_hash)
 }
 
@@ -213,9 +192,6 @@ pub fn ncry_br_aes128_expand_key(
     key16: [u8],
     mut rk44: [u32],
 ) -> i32 {
-    if key16.len() < 16u64 || rk44.len() < 44u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_aes128_expand_key(key16, mut rk44)
 }
 
@@ -227,9 +203,6 @@ pub fn ncry_br_aes128_ctr_xor(
     mut dst: [u8],
     len: u32,
 ) -> i32 {
-    if rk44.len() < 44u64 || iv16.len() < 16u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_aes128_ctr_xor(
         rk44,
         iv16,
@@ -247,9 +220,6 @@ pub fn ncry_br_aes128_cbc_decrypt(
     mut dst: [u8],
     block_count: u32,
 ) -> i32 {
-    if rk44.len() < 44u64 || iv16.len() < 16u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_aes128_cbc_decrypt(
         rk44,
         iv16,
@@ -271,9 +241,6 @@ pub fn ncry_br_hmac_sha256(
     msg_len: u32,
     mut out_mac32: [u8],
 ) -> i32 {
-    if out_mac32.len() < 32u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_hmac_sha256(
         key,
         key_len,
@@ -291,9 +258,6 @@ pub fn ncry_br_hkdf_sha256_extract(
     ikm_len: u32,
     mut out_prk32: [u8],
 ) -> i32 {
-    if out_prk32.len() < 32u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_hkdf_sha256_extract(
         salt,
         salt_len,
@@ -318,9 +282,6 @@ pub fn ncry_br_md5_hash(
     len: u32,
     mut out_digest16: [u8],
 ) -> i32 {
-    if out_digest16.len() < 16u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_md5_hash(data, len, mut out_digest16)
 }
 
@@ -330,9 +291,6 @@ pub fn ncry_br_sha1_hash(
     len: u32,
     mut out_digest20: [u8],
 ) -> i32 {
-    if out_digest20.len() < 20u64 {
-        return -1i32
-    }
     ps3_hle_net_misc.native_misc_sha1_hash(data, len, mut out_digest20)
 }
 

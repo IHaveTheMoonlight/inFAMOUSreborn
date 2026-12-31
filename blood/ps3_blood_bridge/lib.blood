@@ -36,7 +36,7 @@ pub fn blood_bridge_module_count() -> u32 {
 // Internal Zero-Alloc Helpers (SHA-1, FNV-1a, Copy, PPU Flags)
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn sha1_digest_zero_alloc(data: [u8], suffix: [u8], mut out20: [u8]) {
@@ -464,7 +464,6 @@ pub fn blood_rtc_datetime_to_tick(
 
 @export("blood_param_sfo_get_str")
 pub fn blood_param_sfo_get_str(sfo_raw: [u8], key: [u8], mut out: [u8]) -> i32 {
-    if key.len() == 0u64 { return -1i32 }
     let k = (try std.text.from_utf8_slice(key)).ok() ?? ""
     if k.len() == 0u64 { return -1i32 }
     let .Ok(sfo) = ps3_hle_system.ParamSfo.decode(sfo_raw) else { return -1i32 }
@@ -478,7 +477,7 @@ pub fn blood_param_sfo_get_str(sfo_raw: [u8], key: [u8], mut out: [u8]) -> i32 {
 
 @export("blood_param_sfo_get_u32")
 pub fn blood_param_sfo_get_u32(sfo_raw: [u8], key: [u8], mut out_val: [u32]) -> i32 {
-    if key.len() == 0u64 || out_val.len() < 1u64 { return -1i32 }
+    if out_val.len() < 1u64 { return -1i32 }
     let k = (try std.text.from_utf8_slice(key)).ok() ?? ""
     if k.len() == 0u64 { return -1i32 }
     let .Ok(sfo) = ps3_hle_system.ParamSfo.decode(sfo_raw) else { return -1i32 }
@@ -501,8 +500,6 @@ pub fn blood_native_pm_wwsjob_alloc_dma_tag(mut ls: [u8]) -> i32 {
 @export("blood_native_rsx_vtx_bswap_simd")
 @budget(max_heap_allocs: 0)
 pub fn blood_native_rsx_vtx_bswap_simd(src_be: [u8], mut dst_le: [u8], vec4_count: u64) {
-    let need = vec4_count * 16u64
-    if src_be.len() < need || dst_le.len() < need { return }
     infamous_recompiled.native_rsx_vtx_bswap_unpack_simd(src_be, mut dst_le, vec4_count)
 }
 
@@ -724,7 +721,7 @@ pub fn blood_jpg_decode_rgba(data: [u8], desired_channels: u32, mut out_pixels: 
 // 12. RSX Renderer & Texture/Vertex Core (ps3_rsx_backend + ps3_rsx_core — Module #17 Native Blood)
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn rsx_hash_render_state_impl(fields29: [u32], seed: u64) -> u64 {
@@ -764,7 +761,7 @@ pub fn blood_rsx_topology_index_count(primitive: u32, source_refs: u32, cuts: [u
     ps3_rsx_backend.topology_index_count(primitive, source_refs, cuts)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn seg_bounds_local(cuts: [u32], source_refs: u32, seg_idx: u64) -> (u32, u32) {
     let begin: u32 = if seg_idx == 0u64 { 0u32 } else { cuts[seg_idx - 1u64] }
@@ -778,7 +775,7 @@ priv fn seg_bounds_local(cuts: [u32], source_refs: u32, seg_idx: u64) -> (u32, u
     }
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn map_occ_local(occ_to_unique: [u32], occ_len: u64, occ: u32) -> u32 {
     if occ_len > occ.to_u64() {
@@ -848,7 +845,6 @@ pub fn rsx_expand_topology_indices_impl(
             }
         }
         6u32 => { // RSX_PRIMITIVE_TRIANGLE_STRIP
-            let out_len = out_indices.len()
             if occ_len == 0u64 {
                 let step8 = std.simd.u32x8.splat(8u32)
                 let step16 = std.simd.u32x8.splat(16u32)
@@ -858,7 +854,6 @@ pub fn rsx_expand_topology_indices_impl(
                     let tris = count - 2u32
                     let seg_need = tris.to_u64() * 3u64
                     let end_w = w + seg_need
-                    if end_w > out_len || end_w < w { return -2i32 }
                     let i: u32 = 0u32
                     if tris >= 8u32 {
                         let v0 = std.simd.u32x8.from_array([
@@ -1534,7 +1529,7 @@ pub fn blood_spu_eC2C0_F620(
     spu_eC2C0_F620_impl(mut ls, addr, size_bytes, pat16, mut out_state)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn ppu_47B898_table_search_impl(data_be: [u8], count: u32, needle: u32) -> i32 {
@@ -1588,7 +1583,7 @@ pub fn blood_ppu_47B898_table_search(data_be: [u8], count: u32, needle: u32) -> 
     ppu_47B898_table_search_impl(data_be, count, needle)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn ppu_0041D028_impl(slot16: [u8], target: u32) -> u32 {
@@ -1620,7 +1615,7 @@ pub fn blood_ppu_0041D028(slot16: [u8], target: u32) -> u32 {
     ppu_0041D028_impl(slot16, target)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn ppu_004BCB70_impl(mut dst: [u8], count: u32, val: u32) -> i32 {
@@ -1660,7 +1655,7 @@ pub fn blood_ppu_004BCB70(mut dst: [u8], count: u32, val: u32) -> i32 {
     ppu_004BCB70_impl(mut dst, count, val)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn spu_28F0_full(ls16: [u8], mut out_words: [u32]) -> i32 {
@@ -1677,7 +1672,7 @@ priv fn spu_28F0_full(ls16: [u8], mut out_words: [u32]) -> i32 {
     -1i32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spu_28F0_impl(mut ls16: [u8], mut out_words: [u32]) -> i32 {
@@ -1742,7 +1737,7 @@ pub fn blood_spu_28F0(mut ls16: [u8], mut out_words: [u32]) -> i32 {
 /// Helper: apply `steps` MSB-first bit allocations to one 32-bit word.
 /// O(1) for contiguous trailing zeros (common case), exact loop fallback otherwise.
 /// Returns (updated_word, last_allocated_bit_or_0xFFFFFFFF_if_overflowed_during_steps).
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn spu_28F0_fill_word(w_in: u32, steps: u32) -> (u32, u32) {
@@ -1777,7 +1772,7 @@ priv fn spu_28F0_fill_word(w_in: u32, steps: u32) -> (u32, u32) {
 /// across `count` allocations (1 load at entry, 1 store at exit, O(1) fast path per word).
 /// Returns the last allocated tag index (or -1 if lane 0 filled up), and writes the
 /// final 4 updated words + 4 indices into `out_words` when `out_words.len() >= 8`.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spu_28F0_batch_impl(mut ls16: [u8], count: u32, mut out_words: [u32]) -> i32 {
@@ -1821,7 +1816,7 @@ pub fn blood_spu_28F0_batch(mut ls16: [u8], count: u32, mut out_words: [u32]) ->
     spu_28F0_batch_impl(mut ls16, count, mut out_words)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn bridge_be_mask64_range(start: u32, end: u32, seg_base: u32) -> u64 {
@@ -1839,7 +1834,7 @@ priv fn bridge_be_mask64_range(start: u32, end: u32, seg_base: u32) -> u64 {
     top_ones >> lo.to_u64()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spu_2930_impl(start_bit: u32, bit_len: u32, mut out8: [u32]) -> i32 {
@@ -1871,7 +1866,7 @@ pub fn blood_spu_2930(start_bit: u32, bit_len: u32, mut out8: [u32]) -> i32 {
 // Wave 43E: 4 Additional Pure-Blood SIMD Runtime Exports (zero-alloc)
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn rsx_vtx_bswap_unpack_impl(src_be: [u8], mut dst_le: [u8], vec4_count: u64) -> i32 {
@@ -1888,7 +1883,7 @@ pub fn blood_rsx_vtx_bswap_unpack(src_be: [u8], mut dst_le: [u8], vec4_count: u6
     rsx_vtx_bswap_unpack_impl(src_be, mut dst_le, vec4_count)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn rsx_count_key_transitions_impl(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
@@ -1997,7 +1992,7 @@ pub fn blood_spu_e3D90_4210_sort(
     spu_e3D90_4210_sort_impl(inn, mut out, mut hdr240, count)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spu_5334_qaabb_cull_impl(

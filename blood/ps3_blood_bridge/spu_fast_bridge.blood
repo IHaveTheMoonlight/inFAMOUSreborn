@@ -228,8 +228,9 @@ pub fn blood_spu_fast_kernel_count() -> u32 {
 // Tests
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_br_bytes_equal(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {
         return false

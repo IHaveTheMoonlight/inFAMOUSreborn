@@ -208,14 +208,16 @@ pub fn blood_ppu_hot_fast_kernel_count() -> u32 {
 // Test helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppuh_br_put_be32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppuh_br_get_be32(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(vm, off)
 }

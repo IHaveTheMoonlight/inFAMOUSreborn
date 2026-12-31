@@ -30,6 +30,7 @@ namespace ps3_spu
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
     let tmp: [u8; 16] = [0u8; 16]
@@ -38,6 +39,7 @@ priv fn spu_fm_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
     let tmp: [u8; 16] = [0u8; 16]
@@ -46,6 +48,7 @@ priv fn spu_fm_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_i32x4_to_u32x4(v: simd<i32, 4>) -> simd<u32, 4> {
     let tmp: [u8; 16] = [0u8; 16]
@@ -54,6 +57,7 @@ priv fn spu_fm_i32x4_to_u32x4(v: simd<i32, 4>) -> simd<u32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_u32x4_to_i32x4(v: simd<u32, 4>) -> simd<i32, 4> {
     let tmp: [u8; 16] = [0u8; 16]
@@ -62,6 +66,7 @@ priv fn spu_fm_u32x4_to_i32x4(v: simd<u32, 4>) -> simd<i32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_f32x8_to_u32x8(v: simd<f32, 8>) -> simd<u32, 8> {
     let tmp: [u8; 32] = [0u8; 32]
@@ -70,6 +75,7 @@ priv fn spu_fm_f32x8_to_u32x8(v: simd<f32, 8>) -> simd<u32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_u32x8_to_f32x8(v: simd<u32, 8>) -> simd<f32, 8> {
     let tmp: [u8; 32] = [0u8; 32]
@@ -78,6 +84,7 @@ priv fn spu_fm_u32x8_to_f32x8(v: simd<u32, 8>) -> simd<f32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_i32x8_to_u32x8(v: simd<i32, 8>) -> simd<u32, 8> {
     let tmp: [u8; 32] = [0u8; 32]
@@ -86,6 +93,7 @@ priv fn spu_fm_i32x8_to_u32x8(v: simd<i32, 8>) -> simd<u32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_u32x8_to_i32x8(v: simd<u32, 8>) -> simd<i32, 8> {
     let tmp: [u8; 32] = [0u8; 32]
@@ -104,6 +112,7 @@ priv fn spu_fm_u32x8_to_i32x8(v: simd<u32, 8>) -> simd<i32, 8> {
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_rcp_x4(v: simd<f32, 4>) -> simd<f32, 4> {
     let bits = spu_fm_f32x4_to_u32x4(v)
@@ -210,6 +219,7 @@ priv fn spu_fm_rcp_x4(v: simd<f32, 4>) -> simd<f32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_rcp_x8(v: simd<f32, 8>) -> simd<f32, 8> {
     let bits = spu_fm_f32x8_to_u32x8(v)
@@ -374,6 +384,7 @@ pub fn native_spu_rcp_nr_batch_f32x4(
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_rsqrt_x4(v: simd<f32, 4>) -> simd<f32, 4> {
     let raw = spu_fm_f32x4_to_u32x4(v)
@@ -454,6 +465,7 @@ priv fn spu_fm_rsqrt_x4(v: simd<f32, 4>) -> simd<f32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_rsqrt_x8(v: simd<f32, 8>) -> simd<f32, 8> {
     let raw = spu_fm_f32x8_to_u32x8(v)
@@ -592,6 +604,7 @@ pub fn native_spu_rsqrt_nr_batch_f32x4(
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_cflts_saturate_x4(v: simd<f32, 4>) -> simd<i32, 4> {
     let bits = spu_fm_f32x4_to_u32x4(v)
@@ -607,14 +620,15 @@ priv fn spu_fm_cflts_saturate_x4(v: simd<f32, 4>) -> simd<i32, 4> {
         std.simd.u32x4.splat(0x7FFFFFFFu32),
     )
     let res_bits = std.simd.u32x4.select(
-        is_zero,
+        is_zero | is_nan,
         std.simd.u32x4.splat(0u32),
-        std.simd.u32x4.select(is_nan, std.simd.u32x4.splat(0u32), sat),
+        sat,
     )
     spu_fm_u32x4_to_i32x4(res_bits)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_cflts_saturate_x8(v: simd<f32, 8>) -> simd<i32, 8> {
     let bits = spu_fm_f32x8_to_u32x8(v)
@@ -630,14 +644,15 @@ priv fn spu_fm_cflts_saturate_x8(v: simd<f32, 8>) -> simd<i32, 8> {
         std.simd.u32x8.splat(0x7FFFFFFFu32),
     )
     let res_bits = std.simd.u32x8.select(
-        is_zero,
+        is_zero | is_nan,
         std.simd.u32x8.splat(0u32),
-        std.simd.u32x8.select(is_nan, std.simd.u32x8.splat(0u32), sat),
+        sat,
     )
     spu_fm_u32x8_to_i32x8(res_bits)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_cflts_scaled_x4(v: simd<f32, 4>, lo: simd<f32, 4>, hi: simd<f32, 4>) -> simd<i32, 4> {
     let scaled = std.simd.f32x4.mul(std.simd.f32x4.mul(v, lo), hi)
@@ -645,6 +660,7 @@ priv fn spu_fm_cflts_scaled_x4(v: simd<f32, 4>, lo: simd<f32, 4>, hi: simd<f32, 
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_cflts_scaled_x8(v: simd<f32, 8>, lo: simd<f32, 8>, hi: simd<f32, 8>) -> simd<i32, 8> {
     let scaled = std.simd.f32x8.mul(std.simd.f32x8.mul(v, lo), hi)
@@ -775,29 +791,30 @@ pub fn native_spu_cflts_batch(
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_csflt_x4(v: simd<i32, 4>, scale: f64) -> simd<f32, 4> {
     let a = std.simd.i32x4.to_array(v)
-    let scale_v = std.simd.f64x2.splat(scale)
-    let lo = std.simd.f64x2.mul(
-        std.simd.f64x2.from_array([a[0].to_f64(), a[1].to_f64()]),
-        scale_v,
+    let scaled = std.simd.f64x4.mul(
+        std.simd.f64x4.from_array([
+            a[0].to_f64(),
+            a[1].to_f64(),
+            a[2].to_f64(),
+            a[3].to_f64(),
+        ]),
+        std.simd.f64x4.splat(scale),
     )
-    let hi = std.simd.f64x2.mul(
-        std.simd.f64x2.from_array([a[2].to_f64(), a[3].to_f64()]),
-        scale_v,
-    )
-    let l = std.simd.f64x2.to_array(lo)
-    let h = std.simd.f64x2.to_array(hi)
+    let q = std.simd.f64x4.to_array(scaled)
     std.simd.f32x4.from_array([
-        l[0].to_f32(),
-        l[1].to_f32(),
-        h[0].to_f32(),
-        h[1].to_f32(),
+        q[0].to_f32(),
+        q[1].to_f32(),
+        q[2].to_f32(),
+        q[3].to_f32(),
     ])
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_csflt_x8(v: simd<i32, 8>, scale: f64) -> simd<f32, 8> {
     let a = std.simd.i32x8.to_array(v)
@@ -835,6 +852,7 @@ priv fn spu_fm_csflt_x8(v: simd<i32, 8>, scale: f64) -> simd<f32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_csflt_underflow_x4(v: simd<i32, 4>) -> simd<f32, 4> {
     let u = spu_fm_i32x4_to_u32x4(v)
@@ -843,6 +861,7 @@ priv fn spu_fm_csflt_underflow_x4(v: simd<i32, 4>) -> simd<f32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_fm_csflt_underflow_x8(v: simd<i32, 8>) -> simd<f32, 8> {
     let u = spu_fm_i32x8_to_u32x8(v)

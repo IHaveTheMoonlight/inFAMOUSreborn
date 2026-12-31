@@ -37,18 +37,21 @@ priv const SPU_ELF_F_FNV_OFFSET: u64 = 14695981039346656037u64
 priv const SPU_ELF_F_FNV_PRIME: u64 = 1099511628211u64
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_elf_f_read_u16_be(buf: [u8], off: u64) -> u16 {
     std.bytes.load_u16_be(buf, off)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_elf_f_read_u32_be(buf: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(buf, off)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_elf_f_range_ok(buf_len: u64, start: u64, len: u64) -> bool {
     if start > buf_len {
@@ -60,6 +63,7 @@ priv fn spu_elf_f_range_ok(buf_len: u64, start: u64, len: u64) -> bool {
 // Validates an SPU Local Store byte range against both the supplied slice and
 // the architectural 256 KiB Local Store limit.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_elf_f_ls_range_ok(ls_len: u64, start_lsa: u32, byte_len: u32) -> bool {
     let cap = if ls_len < SPU_ELF_F_LS_SIZE { ls_len } else { SPU_ELF_F_LS_SIZE }
@@ -74,6 +78,7 @@ priv fn spu_elf_f_ls_range_ok(ls_len: u64, start_lsa: u32, byte_len: u32) -> boo
 // 8x/4x-unrolled 256/128-byte u8x32 copy, then 64/32/16-byte loops and scalar tail.
 // Callers must have validated both source and destination ranges.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_elf_f_copy_u8x16(
     mut dst: [u8],
@@ -139,6 +144,7 @@ priv fn spu_elf_f_copy_u8x16(
 // 8x/4x-unrolled 256/128-byte u8x32 zero fill with 64/32/16-byte loops and scalar tail.
 // Callers must have validated the destination range.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_elf_f_zero_bytes(mut dst: [u8], dst_off: u64, len: u64) {
     let z32 = std.simd.u8x32.splat(0u8)

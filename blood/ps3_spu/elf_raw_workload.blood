@@ -11,6 +11,7 @@ pub const ELF_PT_LOAD: u32 = 1u32
 pub const ELF_SHT_NOBITS: u32 = 8u32
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn raw_copy_bytes_simd(
     mut dst: [u8],
@@ -77,6 +78,7 @@ priv fn raw_copy_bytes_simd(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn raw_zero_bytes_simd(mut dst: [u8], dst_off: u64, len: u64) {
     if len == 0u64 {
@@ -124,6 +126,7 @@ priv fn raw_zero_bytes_simd(mut dst: [u8], dst_off: u64, len: u64) {
 
 // Copies guest memory into Local Store; unmapped source bytes read as zero.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn raw_vm_copy_to_ls(
     vm: ps3_vm.GuestVm,
@@ -159,6 +162,7 @@ priv fn raw_vm_copy_to_ls(
 // Copies Local Store into guest memory, allocating chunks as needed and
 // invalidating any reservation line touched by the written range.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn raw_vm_write_from_ls(
     mut vm: ps3_vm.GuestVm,
@@ -330,6 +334,7 @@ pub fn SpuWorkloadRegistry.new() -> SpuWorkloadRegistry {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn wl_hash_slot(fp: u64) -> u64 {
     let h0 = fp ^ (fp >> 33u64)
@@ -363,6 +368,7 @@ priv fn wl_find_index(reg: SpuWorkloadRegistry, fingerprint: u64) -> Option<u64>
     }
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn wl_hash_publish(mut reg: SpuWorkloadRegistry, fingerprint: u64, idx: u64) {
     let slot = wl_hash_slot(fingerprint)
@@ -502,6 +508,7 @@ pub fn spu_classify_stop(spu: ps3_cpu_state.SpuContext) -> SpuLiftedThreadResult
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_in_mbox_free(count: u32) -> u32 {
     if count >= ps3_cpu_state.SPU_IN_MBOX_HW_DEPTH {
@@ -679,6 +686,7 @@ pub fn RawSpuManager.image_load_from_vm(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn raw_slot_index(ea: u32) -> Option<(u64, u32)> {
     let off = ea - SPU_RAW_BASE

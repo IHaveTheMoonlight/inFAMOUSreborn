@@ -40,6 +40,7 @@ priv const SPU_ARITH_BSWAP8: [u8; 32] = [
 ]
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_arith_load_be_u32x4(buf: [u8], off: u64) -> simd<u32, 4> {
     let sw = std.simd.u8x16.from_array(SPU_ARITH_BSWAP4)
@@ -50,6 +51,7 @@ priv fn spu_arith_load_be_u32x4(buf: [u8], off: u64) -> simd<u32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_arith_store_be_u32x4(mut buf: [u8], off: u64, v: simd<u32, 4>) {
     let sw = std.simd.u8x16.from_array(SPU_ARITH_BSWAP4)
@@ -60,6 +62,7 @@ priv fn spu_arith_store_be_u32x4(mut buf: [u8], off: u64, v: simd<u32, 4>) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_arith_load_be_u32x8(buf: [u8], off: u64) -> simd<u32, 8> {
     let sw = std.simd.u8x32.from_array(SPU_ARITH_BSWAP8)
@@ -70,6 +73,7 @@ priv fn spu_arith_load_be_u32x8(buf: [u8], off: u64) -> simd<u32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_arith_store_be_u32x8(mut buf: [u8], off: u64, v: simd<u32, 8>) {
     let sw = std.simd.u8x32.from_array(SPU_ARITH_BSWAP8)
@@ -80,6 +84,7 @@ priv fn spu_arith_store_be_u32x8(mut buf: [u8], off: u64, v: simd<u32, 8>) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_arith_sx16(v: simd<u32, 4>) -> simd<u32, 4> {
     let lo = v & std.simd.u32x4.splat(0xFFFFu32)
@@ -90,6 +95,7 @@ priv fn spu_arith_sx16(v: simd<u32, 4>) -> simd<u32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_arith_sx16_x8(v: simd<u32, 8>) -> simd<u32, 8> {
     let lo = v & std.simd.u32x8.splat(0xFFFFu32)
@@ -100,6 +106,7 @@ priv fn spu_arith_sx16_x8(v: simd<u32, 8>) -> simd<u32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn spu_arith_i32x8_to_u32x8(v: simd<i32, 8>) -> simd<u32, 8> {
     let tmp: [u8; 32] = [0u8; 32]
@@ -252,6 +259,24 @@ pub fn native_spu_avgb_batch(
         q += 8u64
         off += 128u64
     }
+    while q + 4u64 <= n {
+        let a0 = std.simd.u8x32.load(a, off)
+        let b0 = std.simd.u8x32.load(b, off)
+        let a1 = std.simd.u8x32.load(a, off + 32u64)
+        let b1 = std.simd.u8x32.load(b, off + 32u64)
+        std.simd.u8x32.store(
+            std.simd.u8x32.wrapping_sub(a0 | b0, (a0 ^ b0) >> shift1),
+            mut out,
+            off,
+        )
+        std.simd.u8x32.store(
+            std.simd.u8x32.wrapping_sub(a1 | b1, (a1 ^ b1) >> shift1),
+            mut out,
+            off + 32u64,
+        )
+        q += 4u64
+        off += 64u64
+    }
     while q + 2u64 <= n {
         let av = std.simd.u8x32.load(a, off)
         let bv = std.simd.u8x32.load(b, off)
@@ -308,6 +333,14 @@ pub fn native_spu_cntb_batch(
         std.simd.u8x32.store(std.simd.u8x32.popcount(v3), mut out, off + 96u64)
         q += 8u64
         off += 128u64
+    }
+    while q + 4u64 <= n {
+        let v0 = std.simd.u8x32.load(a, off)
+        let v1 = std.simd.u8x32.load(a, off + 32u64)
+        std.simd.u8x32.store(std.simd.u8x32.popcount(v0), mut out, off)
+        std.simd.u8x32.store(std.simd.u8x32.popcount(v1), mut out, off + 32u64)
+        q += 4u64
+        off += 64u64
     }
     while q + 2u64 <= n {
         let v = std.simd.u8x32.load(a, off)

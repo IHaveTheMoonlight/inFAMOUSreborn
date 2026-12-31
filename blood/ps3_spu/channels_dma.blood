@@ -230,6 +230,7 @@ pub fn spu_channel_is_mfc(ch: u32) -> bool {
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_simd_copy_bytes(
     mut dst: [u8],
@@ -293,6 +294,7 @@ priv fn mfc_simd_copy_bytes(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn copy_line_128(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64) {
     let v0 = std.simd.u8x32.load(src, src_off)
@@ -306,6 +308,7 @@ priv fn copy_line_128(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn copy_line_128_dual(
     mut ls: [u8],
@@ -329,6 +332,7 @@ priv fn copy_line_128_dual(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn copy_line_128_if_eq(
     mut ls: [u8],
@@ -353,6 +357,7 @@ priv fn copy_line_128_if_eq(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn zero_line_128(mut dst: [u8], dst_off: u64) {
     let z = std.simd.u8x32.splat(0u8)
@@ -363,6 +368,7 @@ priv fn zero_line_128(mut dst: [u8], dst_off: u64) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn line_128_eq_chunk(chunk: [u8], chunk_off: u64, snap: [u8]) -> bool {
     if !std.simd.boolx32.all(std.simd.u8x32.load(chunk, chunk_off) == std.simd.u8x32.load(snap, 0u64)) { return false }
@@ -372,6 +378,7 @@ priv fn line_128_eq_chunk(chunk: [u8], chunk_off: u64, snap: [u8]) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn invalidate_vm_reservation_range(mut vm: ps3_vm.GuestVm, ea: u32, size: u32) {
     if vm.reservation_valid {
@@ -386,6 +393,7 @@ priv fn invalidate_vm_reservation_range(mut vm: ps3_vm.GuestVm, ea: u32, size: u
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_ea_range_mapped(vm: ps3_vm.GuestVm, ea: u32, size: u32) -> bool {
     if size == 0u32 { return false }
@@ -405,6 +413,7 @@ priv fn mfc_ea_range_mapped(vm: ps3_vm.GuestVm, ea: u32, size: u32) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_line_matches_snapshot(vm: ps3_vm.GuestVm, ea: u32, snap: [u8]) -> bool {
     let chunk_off = (ea & ps3_vm.VM_CHUNK_MASK).to_u64()
@@ -415,21 +424,31 @@ priv fn mfc_line_matches_snapshot(vm: ps3_vm.GuestVm, ea: u32, snap: [u8]) -> bo
             return line_128_eq_chunk(chunk, chunk_off, snap)
         }
     }
-    for i in 0u64..128u64 {
-        if vm.read_u8(ea + i.to_u32()) != snap[i] {
-            return false
-        }
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let b = ea.wrapping_add(i.to_u32())
+        if vm.read_u8(b) != snap[i] { return false }
+        if vm.read_u8(b.wrapping_add(1u32)) != snap[i + 1u64] { return false }
+        if vm.read_u8(b.wrapping_add(2u32)) != snap[i + 2u64] { return false }
+        if vm.read_u8(b.wrapping_add(3u32)) != snap[i + 3u64] { return false }
+        if vm.read_u8(b.wrapping_add(4u32)) != snap[i + 4u64] { return false }
+        if vm.read_u8(b.wrapping_add(5u32)) != snap[i + 5u64] { return false }
+        if vm.read_u8(b.wrapping_add(6u32)) != snap[i + 6u64] { return false }
+        if vm.read_u8(b.wrapping_add(7u32)) != snap[i + 7u64] { return false }
+        i += 8u64
     }
     true
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn line_128_eq_pair(a: [u8], b: [u8]) -> bool {
     line_128_eq_chunk(a, 0u64, b)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn getllar_backoff_common(mut rt: SpuRuntimeState, ea: u32, same: bool) {
     if same {
@@ -444,6 +463,7 @@ priv fn getllar_backoff_common(mut rt: SpuRuntimeState, ea: u32, same: bool) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn getllar_backoff_fast(mut rt: SpuRuntimeState, ea: u32) {
     let same = rt.llb_valid && rt.llb_ea == ea
@@ -451,6 +471,7 @@ priv fn getllar_backoff_fast(mut rt: SpuRuntimeState, ea: u32) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn getllar_backoff_slow(mut rt: SpuRuntimeState, ea: u32) {
     let same = rt.llb_valid && rt.llb_ea == ea && line_128_eq_pair(rt.llb_line, rt.resv_line)
@@ -458,6 +479,7 @@ priv fn getllar_backoff_slow(mut rt: SpuRuntimeState, ea: u32) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_do_transfer(
     mut spu: ps3_cpu_state.SpuContext,
@@ -559,6 +581,7 @@ priv fn mfc_do_transfer(
 // ============================================================================
 
 @inline(never)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_execute_atomic(
     mut spu: ps3_cpu_state.SpuContext,
@@ -673,6 +696,7 @@ priv fn mfc_execute_atomic(
 // ============================================================================
 
 @inline(never)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_run_list(
     mut spu: ps3_cpu_state.SpuContext,

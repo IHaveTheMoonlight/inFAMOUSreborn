@@ -34,6 +34,7 @@ const MFC_DMA_FAST_ADDR_LIMIT: u64 = 0x100000000u64
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_fast_copy_bytes(
     mut dst: [u8],
@@ -124,18 +125,21 @@ pub fn native_spu_mfc_copy_aligned16(
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_fast_transfer_lsa(dest_lsa: u32, eal: u32) -> u32 {
     (dest_lsa & 0xFFFFFFF0u32) | (eal & 0xFu32)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_fast_next_lsa(dest_lsa: u32, xfer_size: u32) -> u32 {
     (dest_lsa & 0xFFFFFFF0u32) + ((xfer_size + 15u32) & 0xFFFFFFF0u32)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_fast_check_transfer(
     ls_len: u64,
@@ -342,6 +346,7 @@ pub fn native_spu_mfc_exec_put_list(
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn mfc_fast_eq_mask(a: u32, b: u32) -> u32 {
     let x = a ^ b

@@ -129,10 +129,13 @@ static RSX_TEX_FORCE_INLINE u32 rsx_texture_bpp(u32 format)
     return format < 256u ? (u32)rsx_texture_bpp_lut[format] : 32u;
 }
 
-/* Check if an RSX texture format is 4x4 block-compressed (DXT1/3/5). */
+/* Check if an RSX texture format is 4x4 block-compressed (DXT1/3/5).
+ * The three compressed codes are contiguous (0x86..0x88), so a single
+ * unsigned range test replaces the table load and bounds check. */
 static RSX_TEX_FORCE_INLINE int rsx_texture_is_compressed(u32 format)
 {
-    return format < 256u && rsx_texture_block_bytes_lut[format] != 0u;
+    return format - (u32)RSX_TEXTURE_COMPRESSED_DXT1 <=
+           (u32)(RSX_TEXTURE_COMPRESSED_DXT45 - RSX_TEXTURE_COMPRESSED_DXT1);
 }
 
 /* Bytes in one 4x4 compressed block (8 for DXT1, 16 for DXT3/5, else 0). */

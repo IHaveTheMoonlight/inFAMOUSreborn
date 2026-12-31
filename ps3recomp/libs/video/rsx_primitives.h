@@ -62,13 +62,9 @@ typedef enum {
  * should revisit this, and the test says so. */
 static RSX_PRIM_ALWAYS_INLINE int rsx_primitive_needs_expansion(u32 rsx_prim)
 {
-    /* 16-entry mask: indices 7..10 (FAN, QUADS, QUAD_STRIP, POLYGON) expand.
-     * The range check is folded into a single comparison so unknown values
-     * never index past the table. */
-    static const u8 k_expand[16] = {
-        0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0
-    };
-    return rsx_prim < 16u ? (int)k_expand[rsx_prim] : 0;
+    /* Bits 7..10 (FAN, QUADS, QUAD_STRIP, POLYGON) expand. A single range
+     * check plus a shift-and-mask avoids a rodata load in the draw path. */
+    return rsx_prim < 16u ? (int)((0x780u >> rsx_prim) & 1u) : 0;
 }
 
 /* The topology this primitive is DRAWN as, after any expansion above.
@@ -149,7 +145,7 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_fan_indices(
     const u32 triangles = count - 2u;
     u32* p = out;
     u32 i = 1u;
-    for (; i < count - 2u; i += 2u) {
+    for (; i < triangles; i += 2u) {
         const u32 v = first + i;
         p[0] = first; p[1] = v;      p[2] = v + 1u;
         p[3] = first; p[4] = v + 1u; p[5] = v + 2u;

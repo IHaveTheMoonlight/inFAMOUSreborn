@@ -47,8 +47,11 @@ static RSX_VTX_FORCE_INLINE u32 rsx_vertex_type_size(u32 type)
 static RSX_VTX_FORCE_INLINE u32 rsx_vertex_attrib_size(u32 type,
                                                        u32 num_components)
 {
-    if (type == RSX_VERTEX_TYPE_CMP) return 4; /* always 4 bytes packed */
-    return rsx_vertex_type_size(type) * num_components;
+    if (type >= 8u)
+        return 0u;
+    if (type == RSX_VERTEX_TYPE_CMP)
+        return 4u; /* always 4 bytes packed, independent of components */
+    return (u32)rsx_vertex_type_size_lut[type] * num_components;
 }
 
 /* Resolve one attribute's element under

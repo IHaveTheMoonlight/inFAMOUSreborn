@@ -24,8 +24,8 @@
 
 /* Optional guarded SIMD paths for the hot no-restart index scans. Guest index
  * arrays are read as big-endian bytes, so each lane is compared against the
- * byte-swapped sentinel on little-endian x86. Every build also has an exact
- * portable SWAR/scalar fallback below. */
+ * byte-swapped sentinel on little-endian x86 and little-endian AArch64 NEON.
+ * Every build also has an exact portable SWAR/scalar fallback below. */
 #if !defined(RSX_RESTART_SCALAR_ONLY) && \
     (defined(__x86_64__) || defined(_M_X64) || \
      defined(__i386__) || defined(_M_IX86))
@@ -38,6 +38,12 @@
 #include <emmintrin.h>
 #define RSX_CUT_SSE2 1
 #endif
+#endif
+
+#if !defined(RSX_RESTART_SCALAR_ONLY) && \
+    defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+#include <arm_neon.h>
+#define RSX_CUT_NEON 1
 #endif
 
 #if defined(_MSC_VER)
@@ -182,6 +188,26 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u16(
         }
     }
 #endif
+#if defined(RSX_CUT_NEON)
+    {
+        const uint16x8_t cmp = vdupq_n_u16((uint16_t)rsx_cut_bswap16(want));
+        for (; i + 8u <= count; i += 8u) {
+            const uint16x8_t v = vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)i * 2u));
+            const uint16x8_t eq = vceqq_u16(v, cmp);
+            if (RSX_CUT_UNLIKELY(vmaxvq_u16(eq) != 0u)) {
+                if (vgetq_lane_u16(eq, 0) != 0u) return i;
+                if (vgetq_lane_u16(eq, 1) != 0u) return i + 1u;
+                if (vgetq_lane_u16(eq, 2) != 0u) return i + 2u;
+                if (vgetq_lane_u16(eq, 3) != 0u) return i + 3u;
+                if (vgetq_lane_u16(eq, 4) != 0u) return i + 4u;
+                if (vgetq_lane_u16(eq, 5) != 0u) return i + 5u;
+                if (vgetq_lane_u16(eq, 6) != 0u) return i + 6u;
+                return i + 7u;
+            }
+        }
+    }
+#endif
     {
         const u64 rep = (u64)want * 0x0001000100010001ULL;
         for (; i + 4u <= count; i += 4u) {
@@ -233,6 +259,22 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u32(
             const int mask = _mm_movemask_epi8(_mm_cmpeq_epi32(v, cmp));
             if (RSX_CUT_UNLIKELY(mask != 0))
                 return i + (rsx_cut_ctz32((u32)mask) >> 2);
+        }
+    }
+#endif
+#if defined(RSX_CUT_NEON)
+    {
+        const uint32x4_t cmp = vdupq_n_u32(rsx_cut_bswap32(restart_value));
+        for (; i + 4u <= count; i += 4u) {
+            const uint32x4_t v = vreinterpretq_u32_u8(
+                vld1q_u8(indices + (size_t)i * 4u));
+            const uint32x4_t eq = vceqq_u32(v, cmp);
+            if (RSX_CUT_UNLIKELY(vmaxvq_u32(eq) != 0u)) {
+                if (vgetq_lane_u32(eq, 0) != 0u) return i;
+                if (vgetq_lane_u32(eq, 1) != 0u) return i + 1u;
+                if (vgetq_lane_u32(eq, 2) != 0u) return i + 2u;
+                return i + 3u;
+            }
         }
     }
 #endif

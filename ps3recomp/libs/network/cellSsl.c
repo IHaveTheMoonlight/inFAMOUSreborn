@@ -8,7 +8,52 @@
 #include "cellSsl.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 -- out-params are guest EAs */
 #include <stdio.h>
+#include <stdlib.h>   /* getenv */
 #include <string.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define SSL_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define SSL_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#else
+#  define SSL_LOAD_RLX32(p)    (*(const volatile int*)(p))
+#  define SSL_STORE_RLX32(p,v) (*(volatile int*)(p) = (int)(v))
+#endif
+
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+static int s_ssl_trace = -1;
+static inline int ssl_trace_on(void)
+{
+    int v = SSL_LOAD_RLX32(&s_ssl_trace);
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        SSL_STORE_RLX32(&s_ssl_trace, v);
+    }
+    return v;
+}
+
+/* Cold trace helpers keep formatting/code size out of the hot frames. */
+static PPU_MEM_NOINLINE void ssl_trace_init(u32 poolSize)
+{
+    printf("[cellSsl] Init(poolSize=%u)\n", poolSize);
+}
+static PPU_MEM_NOINLINE void ssl_trace_end(void)
+{
+    printf("[cellSsl] End()\n");
+}
+static PPU_MEM_NOINLINE void ssl_trace_cert_loader(u64 flags)
+{
+    printf("[cellSsl] CertificateLoader(flags=0x%llX)\n",
+           (unsigned long long)flags);
+}
+static PPU_MEM_NOINLINE void ssl_trace_cert_serial(void)
+{
+    printf("[cellSsl] CertGetSerialNumber()\n");
+}
+static PPU_MEM_NOINLINE void ssl_trace_cert_public_key(void)
+{
+    printf("[cellSsl] CertGetPublicKey()\n");
+}
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -33,31 +78,33 @@ static int s_ssl_initialized = 0;
 s32 cellSslInit(void* pool, u32 poolSize)
 {
     (void)pool;
-    (void)poolSize;
-    printf("[cellSsl] Init(poolSize=%u)\n", poolSize);
+    if (PPU_MEM_UNLIKELY(ssl_trace_on()))
+        ssl_trace_init(poolSize);
 
-    if (s_ssl_initialized)
+    if (SSL_LOAD_RLX32(&s_ssl_initialized))
         return (s32)CELL_SSL_ERROR_ALREADY_INITIALIZED;
 
-    s_ssl_initialized = 1;
+    SSL_STORE_RLX32(&s_ssl_initialized, 1);
     return CELL_OK;
 }
 
 s32 cellSslEnd(void)
 {
-    printf("[cellSsl] End()\n");
+    if (PPU_MEM_UNLIKELY(ssl_trace_on()))
+        ssl_trace_end();
 
-    if (!s_ssl_initialized)
+    if (!SSL_LOAD_RLX32(&s_ssl_initialized))
         return (s32)CELL_SSL_ERROR_NOT_INITIALIZED;
 
-    s_ssl_initialized = 0;
+    SSL_STORE_RLX32(&s_ssl_initialized, 0);
     return CELL_OK;
 }
 
 s32 cellSslCertificateLoader(u64 flags, char* buffer, u32 size, u32* required)
 {
     (void)buffer; (void)size;
-    printf("[cellSsl] CertificateLoader(flags=0x%llX)\n", (unsigned long long)flags);
+    if (PPU_MEM_UNLIKELY(ssl_trace_on()))
+        ssl_trace_cert_loader(flags);
     if (required)
         vm_write32((uint32_t)(uintptr_t)required, 0);  /* required is a guest EA -> write guest mem, not host deref */
     return CELL_OK;
@@ -66,7 +113,8 @@ s32 cellSslCertificateLoader(u64 flags, char* buffer, u32 size, u32* required)
 s32 cellSslCertGetSerialNumber(CellSslCertId certId, u8* serial, u32* serialSize)
 {
     (void)certId;
-    printf("[cellSsl] CertGetSerialNumber()\n");
+    if (PPU_MEM_UNLIKELY(ssl_trace_on()))
+        ssl_trace_cert_serial();
 
     if (!serial || !serialSize)
         return (s32)CELL_SSL_ERROR_INVALID_ARG;
@@ -86,7 +134,8 @@ s32 cellSslCertGetPublicKey(CellSslCertId certId, u8* key, u32* keySize)
 {
     (void)certId;
     (void)key;
-    printf("[cellSsl] CertGetPublicKey()\n");
+    if (PPU_MEM_UNLIKELY(ssl_trace_on()))
+        ssl_trace_cert_public_key();
 
     if (keySize)
         vm_write32((u32)(uintptr_t)keySize, (u32)0);
@@ -97,7 +146,7 @@ s32 cellSslCertGetPublicKey(CellSslCertId certId, u8* key, u32* keySize)
 s32 cellSslCertGetNotBefore(CellSslCertId certId, u64* time)
 {
     (void)certId;
-    if (!time) return (s32)CELL_SSL_ERROR_INVALID_ARG;
+    if (PPU_MEM_UNLIKELY(!time)) return (s32)CELL_SSL_ERROR_INVALID_ARG;
     vm_write64((u32)(uintptr_t)time, (u64)0);
     return CELL_OK;
 }
@@ -105,14 +154,14 @@ s32 cellSslCertGetNotBefore(CellSslCertId certId, u64* time)
 s32 cellSslCertGetNotAfter(CellSslCertId certId, u64* time)
 {
     (void)certId;
-    if (!time) return (s32)CELL_SSL_ERROR_INVALID_ARG;
+    if (PPU_MEM_UNLIKELY(!time)) return (s32)CELL_SSL_ERROR_INVALID_ARG;
     vm_write64((u32)(uintptr_t)time, (u64)0xFFFFFFFFFFFFFFFFULL);
     return CELL_OK;
 }
 
 s32 cellSslGetRandomNumber(u8* buf, u32 size)
 {
-    if (!buf || size == 0)
+    if (PPU_MEM_UNLIKELY(!buf || size == 0))
         return (s32)CELL_SSL_ERROR_INVALID_ARG;
 
 #ifdef _WIN32
@@ -126,7 +175,8 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
 #else
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
-        read(fd, buf, size);
+        ssize_t ignored = read(fd, buf, size);
+        (void)ignored;
         close(fd);
     } else {
         for (u32 i = 0; i < size; i++)

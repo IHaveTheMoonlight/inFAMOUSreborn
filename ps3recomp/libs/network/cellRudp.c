@@ -6,8 +6,52 @@
 
 #include "cellRudp.h"
 #include <stdio.h>
+#include <stdlib.h>   /* getenv */
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define RUDP_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define RUDP_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#else
+#  define RUDP_LOAD_RLX32(p)    (*(const volatile int*)(p))
+#  define RUDP_STORE_RLX32(p,v) (*(volatile int*)(p) = (int)(v))
+#endif
+
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+static int s_rudp_trace = -1;
+static inline int rudp_trace_on(void)
+{
+    int v = RUDP_LOAD_RLX32(&s_rudp_trace);
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        RUDP_STORE_RLX32(&s_rudp_trace, v);
+    }
+    return v;
+}
+
+/* Cold trace helpers keep formatting/code size out of the hot frames. */
+static PPU_MEM_NOINLINE void rudp_trace_init(void)
+{
+    printf("[cellRudp] Init()\n");
+}
+static PPU_MEM_NOINLINE void rudp_trace_end(void)
+{
+    printf("[cellRudp] End()\n");
+}
+static PPU_MEM_NOINLINE void rudp_trace_create_context(void)
+{
+    printf("[cellRudp] CreateContext()\n");
+}
+static PPU_MEM_NOINLINE void rudp_trace_destroy_context(CellRudpCtxId ctxId)
+{
+    printf("[cellRudp] DestroyContext(%u)\n", ctxId);
+}
+static PPU_MEM_NOINLINE void rudp_trace_connect_offline(void)
+{
+    printf("[cellRudp] Connect() - offline\n");
+}
 
 /* Internal state */
 
@@ -22,23 +66,36 @@ typedef struct {
 
 static RudpCtx s_ctx[CELL_RUDP_CTX_MAX];
 
+/* Bounds + single relaxed flag load for the context lookup fast path. */
+static inline RudpCtx* rudp_ctx_get(CellRudpCtxId ctxId)
+{
+    if (PPU_MEM_UNLIKELY(ctxId >= CELL_RUDP_CTX_MAX))
+        return NULL;
+    RudpCtx* c = &s_ctx[ctxId];
+    if (PPU_MEM_UNLIKELY(!RUDP_LOAD_RLX32(&c->in_use)))
+        return NULL;
+    return c;
+}
+
 /* API */
 
 s32 cellRudpInit(u32 maxContexts)
 {
     (void)maxContexts;
-    printf("[cellRudp] Init()\n");
-    if (s_initialized)
+    if (PPU_MEM_UNLIKELY(rudp_trace_on()))
+        rudp_trace_init();
+    if (RUDP_LOAD_RLX32(&s_initialized))
         return (s32)CELL_RUDP_ERROR_ALREADY_INITIALIZED;
     memset(s_ctx, 0, sizeof(s_ctx));
-    s_initialized = 1;
+    RUDP_STORE_RLX32(&s_initialized, 1);
     return CELL_OK;
 }
 
 s32 cellRudpEnd(void)
 {
-    printf("[cellRudp] End()\n");
-    s_initialized = 0;
+    if (PPU_MEM_UNLIKELY(rudp_trace_on()))
+        rudp_trace_end();
+    RUDP_STORE_RLX32(&s_initialized, 0);
     return CELL_OK;
 }
 
@@ -47,18 +104,19 @@ s32 cellRudpCreateContext(const CellRudpOption* option,
                             void* arg, CellRudpCtxId* ctxId)
 {
     (void)option;
-    printf("[cellRudp] CreateContext()\n");
+    if (PPU_MEM_UNLIKELY(rudp_trace_on()))
+        rudp_trace_create_context();
 
-    if (!s_initialized) return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
+    if (!RUDP_LOAD_RLX32(&s_initialized)) return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
     if (!ctxId) return (s32)CELL_RUDP_ERROR_INVALID_ARGUMENT;
 
     for (int i = 0; i < CELL_RUDP_CTX_MAX; i++) {
-        if (!s_ctx[i].in_use) {
+        if (!RUDP_LOAD_RLX32(&s_ctx[i].in_use)) {
             memset(&s_ctx[i], 0, sizeof(RudpCtx));
-            s_ctx[i].in_use = 1;
-            s_ctx[i].state = CELL_RUDP_STATE_IDLE;
+            RUDP_STORE_RLX32(&s_ctx[i].state, CELL_RUDP_STATE_IDLE);
             s_ctx[i].handler = handler;
             s_ctx[i].handlerArg = arg;
+            RUDP_STORE_RLX32(&s_ctx[i].in_use, 1);
             vm_write32((u32)(uintptr_t)ctxId, (u32)i);
             return CELL_OK;
         }
@@ -68,17 +126,19 @@ s32 cellRudpCreateContext(const CellRudpOption* option,
 
 s32 cellRudpDestroyContext(CellRudpCtxId ctxId)
 {
-    printf("[cellRudp] DestroyContext(%u)\n", ctxId);
-    if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
+    if (PPU_MEM_UNLIKELY(rudp_trace_on()))
+        rudp_trace_destroy_context(ctxId);
+    RudpCtx* c = rudp_ctx_get(ctxId);
+    if (!c)
         return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
-    s_ctx[ctxId].in_use = 0;
+    RUDP_STORE_RLX32(&c->in_use, 0);
     return CELL_OK;
 }
 
 s32 cellRudpBind(CellRudpCtxId ctxId, u16 port)
 {
     (void)port;
-    if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
+    if (!rudp_ctx_get(ctxId))
         return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
     return CELL_OK;
 }
@@ -86,24 +146,26 @@ s32 cellRudpBind(CellRudpCtxId ctxId, u16 port)
 s32 cellRudpConnect(CellRudpCtxId ctxId, u32 addr, u16 port)
 {
     (void)addr; (void)port;
-    printf("[cellRudp] Connect() - offline\n");
-    if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
+    if (PPU_MEM_UNLIKELY(rudp_trace_on()))
+        rudp_trace_connect_offline();
+    if (!rudp_ctx_get(ctxId))
         return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
     return (s32)CELL_RUDP_ERROR_NOT_CONNECTED;
 }
 
 s32 cellRudpClose(CellRudpCtxId ctxId)
 {
-    if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
+    RudpCtx* c = rudp_ctx_get(ctxId);
+    if (!c)
         return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
-    s_ctx[ctxId].state = CELL_RUDP_STATE_IDLE;
+    RUDP_STORE_RLX32(&c->state, CELL_RUDP_STATE_IDLE);
     return CELL_OK;
 }
 
 s32 cellRudpSend(CellRudpCtxId ctxId, const void* data, u32 size)
 {
     (void)data; (void)size;
-    if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
+    if (!rudp_ctx_get(ctxId))
         return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
     return (s32)CELL_RUDP_ERROR_NOT_CONNECTED;
 }
@@ -111,7 +173,7 @@ s32 cellRudpSend(CellRudpCtxId ctxId, const void* data, u32 size)
 s32 cellRudpRecv(CellRudpCtxId ctxId, void* data, u32 size, u32* received)
 {
     (void)data; (void)size;
-    if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
+    if (!rudp_ctx_get(ctxId))
         return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
     if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
     return (s32)CELL_RUDP_ERROR_NOT_CONNECTED;
@@ -119,16 +181,17 @@ s32 cellRudpRecv(CellRudpCtxId ctxId, void* data, u32 size, u32* received)
 
 s32 cellRudpGetState(CellRudpCtxId ctxId, s32* state)
 {
-    if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
+    RudpCtx* c = rudp_ctx_get(ctxId);
+    if (!c)
         return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
     if (!state) return (s32)CELL_RUDP_ERROR_INVALID_ARGUMENT;
-    vm_write32((u32)(uintptr_t)state, (u32)s_ctx[ctxId].state);
+    vm_write32((u32)(uintptr_t)state, (u32)RUDP_LOAD_RLX32(&c->state));
     return CELL_OK;
 }
 
 s32 cellRudpFlush(CellRudpCtxId ctxId)
 {
-    if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
+    if (!rudp_ctx_get(ctxId))
         return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
     return CELL_OK;
 }
@@ -136,7 +199,7 @@ s32 cellRudpFlush(CellRudpCtxId ctxId)
 s32 cellRudpPoll(CellRudpCtxId ctxId, s32 events, s32* revents, u32 timeoutMs)
 {
     (void)events; (void)timeoutMs;
-    if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
+    if (PPU_MEM_UNLIKELY(!rudp_ctx_get(ctxId)))
         return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
     if (revents) vm_write32((u32)(uintptr_t)revents, (u32)0);
     return CELL_OK;

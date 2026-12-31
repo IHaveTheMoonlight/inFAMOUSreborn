@@ -320,6 +320,104 @@ volatile int g_uiov_menu_open = 0;              /* read by cellPad.c (free the m
 static volatile int s_tr_open = 0;              /* F10 trainer page (render thread owns it) */
 static volatile ULONGLONG s_tr_close_ms = 0;
 static volatile int s_tr_need_clear = 0;
+
+/* In-game Save/Load slot picker & HUD toast state (protected by s_cs). */
+#define UIOV_SD_MAX 64
+static struct {
+    int active;
+    int is_save;
+    int count;
+    int sel;
+    int scroll;
+    int result;         /* -2 = pending, -1 = cancelled, 0..count-1 = chosen */
+    int drawn;
+    int held;
+    int need_clear;
+    unsigned prev;
+    ULONGLONG t_open;
+    ULONGLONG t_close;
+    char title[UIOV_SD_MAX][128];
+    char sub[UIOV_SD_MAX][128];
+    char date[UIOV_SD_MAX][64];
+} S;
+static volatile LONG s_sd_busy;
+static volatile LONG s_sd_gate_busy;
+static BtnRect s_sd_br[8];
+static int s_sd_nb;
+
+static struct {
+    int active;
+    char msg[192];
+    ULONGLONG t_start;
+    ULONGLONG duration;
+} T;
+static volatile LONG s_toast_busy;
+
+void uiov_toast(const char* msg, int duration_ms)
+{
+    if (!msg || !msg[0]) return;
+    if (duration_ms < 500) duration_ms = 500;
+    if (duration_ms > 10000) duration_ms = 10000;
+    lock();
+    strncpy(T.msg, msg, sizeof(T.msg) - 1);
+    T.msg[sizeof(T.msg) - 1] = '\0';
+    T.t_start = GetTickCount64();
+    T.duration = (ULONGLONG)duration_ms;
+    T.active = 1;
+    s_toast_busy = 1;
+    unlock();
+}
+
+int uiov_savedata_pick(int is_save, const char* const* titles,
+                       const char* const* subtitles,
+                       const char* const* dates,
+                       int count, int default_idx)
+{
+    if (count <= 0 || !titles) return -1;
+    if (count > UIOV_SD_MAX) count = UIOV_SD_MAX;
+    if (default_idx < 0 || default_idx >= count) default_idx = 0;
+    if (!uiov_dialog_available()) return default_idx;
+
+    lock();
+    memset(&S, 0, sizeof(S));
+    S.is_save = is_save ? 1 : 0;
+    S.count = count;
+    S.sel = default_idx;
+    S.scroll = default_idx >= 7 ? default_idx - 6 : 0;
+    S.result = -2;
+    S.prev = 0xFFFFFFFFu;
+    S.t_open = GetTickCount64();
+    for (int i = 0; i < count; i++) {
+        if (titles[i])    { strncpy(S.title[i], titles[i], sizeof(S.title[i]) - 1); S.title[i][sizeof(S.title[i]) - 1] = '\0'; }
+        if (subtitles && subtitles[i]) { strncpy(S.sub[i], subtitles[i], sizeof(S.sub[i]) - 1); S.sub[i][sizeof(S.sub[i]) - 1] = '\0'; }
+        if (dates && dates[i]) { strncpy(S.date[i], dates[i], sizeof(S.date[i]) - 1); S.date[i][sizeof(S.date[i]) - 1] = '\0'; }
+    }
+    S.active = 1;
+    s_sd_busy = 1;
+    s_sd_gate_busy = 1;
+    unlock();
+    fprintf(stderr, "[uiov] savedata %s picker opened (%d slots, default=%d)\n",
+            is_save ? "save" : "load", count, default_idx);
+
+    for (;;) {
+        Sleep(8);
+        ULONGLONG now = GetTickCount64();
+        lock();
+        int res = S.result;
+        if (res == -2 && !S.drawn && now - S.t_open > 2000) {
+            /* Renderer stopped presenting while save thread blocked: auto-pick default so we never stall. */
+            S.result = default_idx;
+            S.active = 0;
+            S.t_close = now;
+            S.need_clear = 1;
+            res = default_idx;
+            fprintf(stderr, "[uiov] savedata picker not drawn in 2s -> auto-picked slot %d\n", default_idx);
+        }
+        unlock();
+        if (res != -2) return res;
+    }
+}
+
 int uiov_pad_gate(void)
 {
     if (s_menu_open) return 1;                   /* v194: the settings menu owns the pad */
@@ -329,6 +427,16 @@ int uiov_pad_gate(void)
     if (s_tr_need_clear) { s_tr_need_clear = 0; return 2; }
     if (s_menu_close_ms) { if (!now) now = GetTickCount64(); if (now - s_menu_close_ms < 250) return 1; }
     if (s_menu_need_clear) { s_menu_need_clear = 0; return 2; }
+    if (s_sd_gate_busy && s_cs_ready == 2) {
+        lock();
+        int sg = 0;
+        if (!now) now = GetTickCount64();
+        if (S.active || (S.held && now - S.t_close < 3000) || (S.t_close && now - S.t_close < 300)) sg = 1;
+        else if (S.need_clear) { S.need_clear = 0; sg = 2; }
+        if (sg != 1) s_sd_gate_busy = 0;
+        unlock();
+        if (sg) return sg;
+    }
     if (s_cs_ready != 2 || !s_dialog_gate_busy) return 0;
     lock();
     int g = 0;
@@ -1307,14 +1415,160 @@ static void fps_build(void)
         s_nv += s_fps_nv;
     }
 }
-static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
-static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, int font_ok)
+static void toast_build(ULONGLONG now)
 {
-    if (!g_uiov_show_fps || !font_ok || !gfx_init(dev, rtfmt)) return;
+    if (s_cs_ready != 2 || !s_toast_busy) return;
+    char msg[192];
+    float alpha = 0.0f;
+    lock();
+    if (!T.active) { s_toast_busy = 0; unlock(); return; }
+    ULONGLONG elapsed = now >= T.t_start ? (now - T.t_start) : 0;
+    if (elapsed >= T.duration) {
+        T.active = 0; s_toast_busy = 0; unlock(); return;
+    }
+    if (elapsed < 150) alpha = (float)elapsed / 150.0f;
+    else if (T.duration - elapsed < 300) alpha = (float)(T.duration - elapsed) / 300.0f;
+    else alpha = 1.0f;
+    memcpy(msg, T.msg, sizeof(msg));
+    unlock();
+
+    const int len = (int)strlen(msg);
+    if (!len || alpha <= 0.0f) return;
+    const float sz = 21.0f;
+    const float tw = text_width(msg, len, sz);
+    const float bw = tw + 44.0f, bh = 42.0f;
+    const float x0 = (s_vw - bw) * 0.5f, y0 = UIOV_VW_H - 84.0f;
+    float bg[4], bd[4], fg[4];
+    rgba(bg, 0.05f, 0.08f, 0.13f, 0.86f * alpha);
+    rgba(bd, 0.28f, 0.72f, 1.0f, 0.85f * alpha);
+    rgba(fg, 0.94f, 0.97f, 1.0f, alpha);
+    rect(x0, y0, x0 + bw, y0 + bh, bg, bd, 1.5f);
+    text_draw(msg, len, x0 + 22.0f, y0 + bh * 0.5f - sz * 0.60f, sz, fg);
+}
+
+static void sd_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
+{
+    if (!S.active && !S.held) return;
+    const int fg = hwnd && GetForegroundWindow() == hwnd;
+    unsigned in = read_input_fg(fg);
+    if (!S.active && S.held && (!(in & (IN_OK | IN_BACK)) || now - S.t_close > 3000)) S.held = 0;
+    if (S.active && now - S.t_open > 180) {
+        unsigned prev = S.prev == 0xFFFFFFFFu ? in : S.prev;
+        unsigned dn = in & ~prev;
+        S.prev = in;
+        if (dn & IN_UP)   { S.sel = (S.sel > 0) ? (S.sel - 1) : (S.count - 1); }
+        if (dn & IN_DOWN) { S.sel = (S.sel + 1 < S.count) ? (S.sel + 1) : 0; }
+        if (S.sel < S.scroll) S.scroll = S.sel;
+        if (S.sel >= S.scroll + 7) S.scroll = S.sel - 6;
+
+        int chosen = -2;
+        if (dn & IN_OK)   chosen = S.sel;
+        if (dn & IN_BACK) chosen = -1;
+
+        static int s_sd_lbtn;
+        int lb = (fg && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ? 1 : 0;
+        POINT pt; RECT rc;
+        if (hwnd && bbw && bbh && s_sd_nb > 0 && GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) &&
+            GetClientRect(hwnd, &rc) && rc.bottom > 0 && rc.right > 0) {
+            float vx = pt.x * (UIOV_VW_H / (float)rc.bottom), vy = pt.y * (UIOV_VW_H / (float)rc.bottom);
+            vx *= ((float)rc.bottom / rc.right) * ((float)bbw / bbh);
+            for (int i = 0; i < s_sd_nb; i++) {
+                if (vx >= s_sd_br[i].x0 && vx <= s_sd_br[i].x1 && vy >= s_sd_br[i].y0 && vy <= s_sd_br[i].y1) {
+                    int idx = S.scroll + i;
+                    if (idx >= 0 && idx < S.count) {
+                        static POINT s_sd_last;
+                        if (pt.x != s_sd_last.x || pt.y != s_sd_last.y) S.sel = idx;
+                        s_sd_last = pt;
+                        if (lb && !s_sd_lbtn) chosen = idx;
+                    }
+                }
+            }
+        }
+        s_sd_lbtn = lb;
+
+        if (chosen != -2) {
+            S.result = chosen;
+            S.active = 0;
+            S.t_close = now;
+            S.need_clear = 1;
+            S.held = 1;
+            s_sd_nb = 0;
+            s_sd_gate_busy = 1;
+        }
+    } else if (S.active) {
+        S.prev = S.prev == 0xFFFFFFFFu ? in : S.prev;
+    }
+}
+
+static void build_savedata_picker(int is_save, int count, int sel, int scroll,
+                                  const char titles[][128], const char subs[][128],
+                                  const char dates[][64], float alpha,
+                                  BtnRect out_br[8], int* out_nb)
+{
+    float dim[4], bg[4], bd[4], hdr[4], row_bg[4], row_sel[4], row_bd[4], fg[4], sub_c[4], dim_c[4];
+    rgba(dim, 0, 0, 0, 0.58f * alpha);
+    rect(0, 0, s_vw, UIOV_VW_H, dim, dim, 0);
+
+    const int vis = count < 7 ? count : 7;
+    const float row_h = 56.0f, row_gap = 6.0f;
+    const float pw = 660.0f;
+    const float ph = 112.0f + vis * (row_h + row_gap) + 38.0f;
+    const float px = (s_vw - pw) * 0.5f, py = (UIOV_VW_H - ph) * 0.5f;
+
+    rgba(bg, 0.05f, 0.07f, 0.12f, 0.94f * alpha);
+    rgba(bd, 0.30f, 0.68f, 1.0f, 0.80f * alpha);
+    rgba(hdr, 0.42f, 0.84f, 1.0f, alpha);
+    rgba(fg, 0.95f, 0.97f, 1.0f, alpha);
+    rgba(sub_c, 0.68f, 0.76f, 0.86f, alpha);
+    rgba(dim_c, 0.56f, 0.64f, 0.74f, alpha);
+    rgba(row_bg, 0.10f, 0.13f, 0.20f, 0.78f * alpha);
+    rgba(row_sel, 0.14f, 0.34f, 0.54f, 0.92f * alpha);
+    rgba(row_bd, 0.44f, 0.84f, 1.0f, 0.95f * alpha);
+
+    rect(px, py, px + pw, py + ph, bg, bd, 2.0f);
+    const char* heading = is_save ? "SAVE GAME" : "LOAD GAME";
+    text_draw(heading, (int)strlen(heading), px + 26.0f, py + 24.0f, 26.0f, hdr);
+    const char* subh = is_save ? "Select a slot to save or create a new save" : "Select a saved game to load";
+    text_draw(subh, (int)strlen(subh), px + 26.0f, py + 58.0f, 16.0f, sub_c);
+
+    int nb = 0;
+    float ry = py + 94.0f;
+    for (int i = 0; i < vis && scroll + i < count; i++) {
+        const int idx = scroll + i;
+        const int is_cur = (idx == sel);
+        const float rx0 = px + 22.0f, rx1 = px + pw - 22.0f;
+        rect(rx0, ry, rx1, ry + row_h, is_cur ? row_sel : row_bg, is_cur ? row_bd : row_bg, is_cur ? 1.8f : 0.0f);
+        out_br[nb].x0 = rx0; out_br[nb].y0 = ry; out_br[nb].x1 = rx1; out_br[nb].y1 = ry + row_h;
+        nb++;
+
+        const int tlen = (int)strlen(titles[idx]);
+        text_draw(titles[idx], tlen, rx0 + 16.0f, ry + 10.0f, 20.0f, fg);
+        if (subs[idx][0]) {
+            const int slen = (int)strlen(subs[idx]);
+            text_draw(subs[idx], slen, rx0 + 16.0f, ry + 34.0f, 14.0f, sub_c);
+        }
+        if (dates[idx][0]) {
+            const int dlen = (int)strlen(dates[idx]);
+            const float dw = text_width(dates[idx], dlen, 14.0f);
+            text_draw(dates[idx], dlen, rx1 - dw - 16.0f, ry + 20.0f, 14.0f, dim_c);
+        }
+        ry += row_h + row_gap;
+    }
+
+    const char* foot = "D-Pad / Arrows: Select    Cross / Enter: Confirm    Circle / Esc: Cancel";
+    text_draw(foot, (int)strlen(foot), px + 26.0f, py + ph - 32.0f, 15.0f, dim_c);
+    *out_nb = nb;
+}
+
+static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
+static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, int font_ok, ULONGLONG now)
+{
+    if ((!g_uiov_show_fps && !s_toast_busy) || !font_ok || !gfx_init(dev, rtfmt)) return;
     s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
     s_vbi = (s_vbi + 1) % UIOV_FRAMES;
     s_v = s_vbmap[s_vbi]; s_nv = 0;
     fps_build();
+    toast_build(now);
     if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
 }
 /* Shared input handling for the modal dialog; caller holds s_cs. */
@@ -1372,6 +1626,42 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     if (bbw && bbh) { s_last_bbw = bbw; s_last_bbh = bbh; }
     const int font_ok = font_load();
     const ULONGLONG now = GetTickCount64();
+    /* In-game Save/Load slot picker takes priority over pause/trainer menus. */
+    if (s_cs_ready == 2 && s_sd_busy) {
+        s_last_draw_ms = now;
+        lock();
+        if (S.active || S.held) sd_poll_input_locked(hwnd, bbw, bbh, now);
+        int sd_active = S.active;
+        if (!sd_active) {
+            if (!S.held) s_sd_busy = 0;
+            unlock();
+        } else {
+            int is_save = S.is_save, count = S.count, sel = S.sel, scroll = S.scroll;
+            char titles[UIOV_SD_MAX][128], subs[UIOV_SD_MAX][128], dates[UIOV_SD_MAX][64];
+            memcpy(titles, S.title, (size_t)count * sizeof(titles[0]));
+            memcpy(subs, S.sub, (size_t)count * sizeof(subs[0]));
+            memcpy(dates, S.date, (size_t)count * sizeof(dates[0]));
+            float t = (now - S.t_open) / 160.0f; if (t > 1.0f) t = 1.0f;
+            float alpha = 1.0f - (1.0f - t) * (1.0f - t);
+            unlock();
+            if (font_ok && gfx_init(dev, rtfmt)) {
+                s_vbi = (s_vbi + 1) % UIOV_FRAMES;
+                s_v = s_vbmap[s_vbi]; s_nv = 0;
+                s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
+                BtnRect br[8]; int nb = 0;
+                build_savedata_picker(is_save, count, sel, scroll, titles, subs, dates, alpha, br, &nb);
+                lock();
+                if (S.active) S.drawn = 1;
+                s_sd_nb = (S.active && nb > 0) ? nb : 0;
+                if (s_sd_nb) memcpy(s_sd_br, br, sizeof(BtnRect) * (size_t)s_sd_nb);
+                unlock();
+                fps_build();
+                toast_build(now);
+                if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
+            }
+            return;
+        }
+    }
     /* v194: settings menu / pause hint (when no system dialog is up) */
     if (!D.active && font_ok) {
         const int fg = hwnd && GetForegroundWindow() == hwnd;
@@ -1386,12 +1676,13 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
             else if (s_menu_open) build_menu();
             else { if (s_hint_on) build_hint(); if (s_wm_on) build_watermark(); else tr_hud_build(); }   /* v238 */
             fps_build();   /* v212 */
+            toast_build(now);
             if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
             return;
         }
     }
     s_last_draw_ms = now;
-    if (s_cs_ready != 2 || !s_dialog_busy) { fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok); return; }   /* no dialog was ever opened / idle */
+    if (s_cs_ready != 2 || !s_dialog_busy) { fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok, now); return; }   /* no dialog was ever opened / idle */
     lock();
     int active = D.active;
     float a_close = 0.0f;
@@ -1401,7 +1692,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     }
     /* v168: nothing on screen and no answering key to wait for -> no input polling (XInputGetState on empty
      * slots is slow and this runs every frame). */
-    if (!active && !D.held && a_close <= 0.0f) { s_dialog_busy = 0; unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok); return; }
+    if (!active && !D.held && a_close <= 0.0f) { s_dialog_busy = 0; unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok, now); return; }
     if (active || D.held) dialog_poll_input_locked(hwnd, bbw, bbh, now);
     active = D.active;
     a_close = 0.0f;
@@ -1411,7 +1702,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     }
     if (!active && a_close <= 0.0f) {
         if (!D.held) s_dialog_busy = 0;
-        unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok); return;
+        unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok, now); return;
     }
     char msg[2048]; int kind, sel; float alpha;
     if (active) {
@@ -1433,6 +1724,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     if (s_nb) memcpy(s_br, br, sizeof(BtnRect) * s_nb);
     unlock();
     fps_build();   /* v212 */
+    toast_build(now);
     if (!s_nv) return;
     uiov_draw_list(cl, rtv, bbw, bbh);
 }
@@ -1482,4 +1774,8 @@ void uiov_dialog_close(void) {}
 void uiov_dialog_poll(void) {}
 int  uiov_dialog_was_drawn(void) { return 0; }
 int  uiov_pad_gate(void) { return 0; }
+void uiov_toast(const char* m, int d) { (void)m; (void)d; }
+int  uiov_savedata_pick(int is_save, const char* const* t, const char* const* s,
+                        const char* const* dt, int n, int def)
+{ (void)is_save; (void)t; (void)s; (void)dt; return (n > 0 && def >= 0 && def < n) ? def : -1; }
 #endif

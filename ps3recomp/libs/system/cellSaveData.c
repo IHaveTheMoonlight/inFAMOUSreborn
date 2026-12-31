@@ -482,22 +482,30 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
         u32 files = input->fileListNum ? scratch_alloc(input->fileListNum * 56) : 0;
         if (input->fileListNum && !files) return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
         vm_write32(get_ea + 1636, files);
-        for (u32 i = 0; i < input->fileListNum; i++) {
-            const CellSaveDataFileStat* f = input->fileList + i;
-            unsigned char rec[56];
-            memset(rec, 0, sizeof(rec));
-            u32 v32 = ps3_bswap32(f->fileType);
-            memcpy(rec, &v32, 4);
-            u64 v64 = ps3_bswap64(f->st_size);
-            memcpy(rec + 8, &v64, 8);
-            v64 = ps3_bswap64((u64)f->st_atime);
-            memcpy(rec + 16, &v64, 8);
-            v64 = ps3_bswap64((u64)f->st_mtime);
-            memcpy(rec + 24, &v64, 8);
-            v64 = ps3_bswap64((u64)f->st_ctime);
-            memcpy(rec + 32, &v64, 8);
-            memcpy(rec + 40, f->fileName, CELL_SAVEDATA_FILENAME_SIZE);
-            vm_memcpy_to(files + i * 56, rec, sizeof(rec));
+        /* Build contiguous 56-byte big-endian records in a small stack block
+         * and commit each block to guest memory with one vm_memcpy_to. */
+        unsigned char recs[64 * 56];
+        for (u32 done = 0; done < input->fileListNum; ) {
+            u32 n = input->fileListNum - done;
+            if (n > 64) n = 64;
+            for (u32 k = 0; k < n; k++) {
+                const CellSaveDataFileStat* f = input->fileList + done + k;
+                unsigned char* rec = recs + (size_t)k * 56u;
+                memset(rec, 0, 56u);
+                u32 v32 = ps3_bswap32(f->fileType);
+                memcpy(rec, &v32, 4);
+                u64 v64 = ps3_bswap64(f->st_size);
+                memcpy(rec + 8, &v64, 8);
+                v64 = ps3_bswap64((u64)f->st_atime);
+                memcpy(rec + 16, &v64, 8);
+                v64 = ps3_bswap64((u64)f->st_mtime);
+                memcpy(rec + 24, &v64, 8);
+                v64 = ps3_bswap64((u64)f->st_ctime);
+                memcpy(rec + 32, &v64, 8);
+                memcpy(rec + 40, f->fileName, CELL_SAVEDATA_FILENAME_SIZE);
+            }
+            vm_memcpy_to(files + done * 56u, recs, (size_t)n * 56u);
+            done += n;
         }
     } else {
         vm_write32(get_ea + 0, 1024 * 1024);    /* hddFreeSizeKB = 1 GB */
@@ -564,12 +572,8 @@ static void sd_read_guest_str(uint32_t ea, char* out, size_t cap)
     out[0] = '\0';
     if (!ea) return;
     const char* src = (const char*)vm_base + ea;
-    size_t max = cap - 1;
-    size_t len = 0;
-    while (len < max && src[len]) {
-        out[len] = src[len];
-        len++;
-    }
+    size_t len = strnlen(src, cap - 1);
+    if (len) memcpy(out, src, len);
     out[len] = '\0';
 }
 
@@ -629,12 +633,9 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
     if (fixed_n && fixed_ea) {
         u32 n = fixed_n < SAVEDATA_PICK_MAX ? fixed_n : SAVEDATA_PICK_MAX;
         for (u32 i = 0; i < n; i++) {
-            char tmp[CELL_SAVEDATA_DIRNAME_SIZE];
-            sd_read_guest_str(fixed_ea + i * 48u, tmp, sizeof(tmp));
-            if (tmp[0]) {
-                memcpy(out->fixed_dirs[out->fixed_count], tmp, sizeof(tmp));
-                out->fixed_count++;
-            }
+            char* dst = out->fixed_dirs[out->fixed_count];
+            sd_read_guest_str(fixed_ea + i * 48u, dst, CELL_SAVEDATA_DIRNAME_SIZE);
+            if (dst[0]) out->fixed_count++;
         }
     }
 
@@ -694,10 +695,18 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
 
     save_root_init();
     const size_t root_len = strlen(s_save_root);
-    SavedataEnumEntry* entries = (dirList && max > 0)
-        ? (SavedataEnumEntry*)malloc((size_t)max * sizeof(SavedataEnumEntry)) : NULL;
-    if (!entries && dirList && max > 0)
-        memset(dirList, 0, (size_t)max * sizeof(CellSaveDataDirList));
+    SavedataEnumEntry stack_entries[32];
+    SavedataEnumEntry* entries = NULL;
+    int entries_heap = 0;
+    if (dirList && max > 0) {
+        if (max <= 32) {
+            entries = stack_entries;
+        } else {
+            entries = (SavedataEnumEntry*)malloc((size_t)max * sizeof(SavedataEnumEntry));
+            if (entries) entries_heap = 1;
+            else memset(dirList, 0, (size_t)max * sizeof(CellSaveDataDirList));
+        }
+    }
     u32 kept = 0;
 
 #ifdef _WIN32
@@ -709,7 +718,7 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
         WIN32_FIND_DATAA fd;
         HANDLE hFind = FindFirstFileA(search, &fd);
         if (hFind == INVALID_HANDLE_VALUE) {
-            free(entries);
+            if (entries_heap) free(entries);
             return 0;
         }
 
@@ -748,7 +757,7 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
             dp = opendir(s_save_root);
         }
         if (!dp) {
-            free(entries);
+            if (entries_heap) free(entries);
             return 0;
         }
 
@@ -798,7 +807,7 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
         }
         for (u32 i = 0; i < kept; i++)
             dirList[i] = entries[i].item;
-        free(entries);
+        if (entries_heap) free(entries);
     }
     return count;
 }
@@ -1225,6 +1234,8 @@ static int sfo_read_small(const char* path, char* buf, size_t cap, size_t* out_l
 {
     FILE* fp = fopen(path, "rb");
     if (!fp) return 0;
+    char fbuf[512];
+    setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
     size_t got = fread(buf, 1, cap - 1, fp);
     int ok = !ferror(fp);
     if (ok && got == cap - 1) {
@@ -1415,15 +1426,20 @@ static s32 savedata_execute(const char* dirName, int is_save,
      * the dirListMax read below already does. fileListMax is at +4. */
     u32 file_list_max = setBuf ? vm_read32((u32)(uintptr_t)setBuf + 4) : 64;
     if (file_list_max > CELL_SAVEDATA_LISTITEM_MAX) return CELL_SAVEDATA_ERROR_PARAM;
+    CellSaveDataFileStat stack_files[16];
     CellSaveDataFileStat* fileList = NULL;
+    int file_list_heap = 0;
     u32 fileNum = 0;
 
-    if (file_list_max > 0) {
-        fileList = (CellSaveDataFileStat*)malloc((size_t)file_list_max * sizeof(CellSaveDataFileStat));
-        if (!fileList) return CELL_SAVEDATA_ERROR_INTERNAL;
-        if (!is_new) {
-            fileNum = enumerate_save_files(save_path, fileList, file_list_max);
+    if (!is_new && file_list_max > 0) {
+        if (file_list_max <= 16) {
+            fileList = stack_files;
+        } else {
+            fileList = (CellSaveDataFileStat*)malloc((size_t)file_list_max * sizeof(CellSaveDataFileStat));
+            if (!fileList) return CELL_SAVEDATA_ERROR_INTERNAL;
+            file_list_heap = 1;
         }
+        fileNum = enumerate_save_files(save_path, fileList, file_list_max);
     }
 
     CellSaveDataStatGet statGet;
@@ -1482,7 +1498,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
 
     if (cbResult.result < 0) {
         savedata_log_stat_error(cbResult.result);
-        free(fileList);
+        if (file_list_heap) free(fileList);
         if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
             return CELL_SAVEDATA_ERROR_NODATA;
         return CELL_SAVEDATA_ERROR_CBRESULT;
@@ -1517,12 +1533,12 @@ static s32 savedata_execute(const char* dirName, int is_save,
             if (cbResult.result != CELL_SAVEDATA_CBRESULT_OK_NEXT) break;
             s32 exc = process_file_op(save_path, &fileSet);
             savedata_log_file_op(&fileSet, exc);
-            if (exc < 0) { free(fileList); return exc; }
+            if (exc < 0) { if (file_list_heap) free(fileList); return exc; }
             exc_size = (u32)exc;
         }
     }
 
-    free(fileList);
+    if (file_list_heap) free(fileList);
 
     if (cbResult.result < 0) {
         if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
@@ -1673,8 +1689,16 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
      * and CellSaveDataSetBuf starts with u32 dirListMax -- guest layout. */
     u32 dir_max = vm_read32((u32)(uintptr_t)setBuf + 0);
     if (dir_max == 0) dir_max = CELL_SAVEDATA_DIRLIST_MAX;
-    CellSaveDataDirList* dirList = (CellSaveDataDirList*)malloc((size_t)dir_max * sizeof(CellSaveDataDirList));
-    if (!dirList) return CELL_SAVEDATA_ERROR_INTERNAL;
+    CellSaveDataDirList stack_dirs[16];
+    CellSaveDataDirList* dirList;
+    int dir_list_heap = 0;
+    if (dir_max <= 16) {
+        dirList = stack_dirs;
+    } else {
+        dirList = (CellSaveDataDirList*)malloc((size_t)dir_max * sizeof(CellSaveDataDirList));
+        if (!dirList) return CELL_SAVEDATA_ERROR_INTERNAL;
+        dir_list_heap = 1;
+    }
 
     u32 sortType  = vm_read32((u32)(uintptr_t)setList + 0);
     u32 sortOrder = vm_read32((u32)(uintptr_t)setList + 4);
@@ -1690,23 +1714,23 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
 
     if (cb_res == CELL_SAVEDATA_CBRESULT_OK_LAST ||
         cb_res == CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM) {
-        free(dirList);
+        if (dir_list_heap) free(dirList);
         return CELL_OK;
     }
     if (cb_res < 0) {
-        free(dirList);
+        if (dir_list_heap) free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
     char selectedDir[CELL_SAVEDATA_DIRNAME_SIZE];
     if (!savedata_pick_slot(1, &sel, dirList, listedCount, selectedDir)) {
-        free(dirList);
+        if (dir_list_heap) free(dirList);
         return CELL_SAVEDATA_RET_CANCEL;
     }
 
     s32 result = savedata_execute(selectedDir, 1, setBuf, funcStat, funcFile,
                                   (void*)(uintptr_t)cb_userdata);
-    free(dirList);
+    if (dir_list_heap) free(dirList);
     if (result == CELL_OK)
         savedata_notify_toast("Game Saved", selectedDir);
     return result;
@@ -1727,8 +1751,16 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
 
     u32 dir_max = vm_read32((u32)(uintptr_t)setBuf + 0);
     if (dir_max == 0) dir_max = CELL_SAVEDATA_DIRLIST_MAX;
-    CellSaveDataDirList* dirList = (CellSaveDataDirList*)malloc((size_t)dir_max * sizeof(CellSaveDataDirList));
-    if (!dirList) return CELL_SAVEDATA_ERROR_INTERNAL;
+    CellSaveDataDirList stack_dirs[16];
+    CellSaveDataDirList* dirList;
+    int dir_list_heap = 0;
+    if (dir_max <= 16) {
+        dirList = stack_dirs;
+    } else {
+        dirList = (CellSaveDataDirList*)malloc((size_t)dir_max * sizeof(CellSaveDataDirList));
+        if (!dirList) return CELL_SAVEDATA_ERROR_INTERNAL;
+        dir_list_heap = 1;
+    }
 
     u32 sortType  = vm_read32((u32)(uintptr_t)setList + 0);
     u32 sortOrder = vm_read32((u32)(uintptr_t)setList + 4);
@@ -1744,23 +1776,23 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
 
     if (cb_res == CELL_SAVEDATA_CBRESULT_OK_LAST ||
         cb_res == CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM) {
-        free(dirList);
+        if (dir_list_heap) free(dirList);
         return CELL_OK;
     }
     if (cb_res < 0) {
-        free(dirList);
+        if (dir_list_heap) free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
     char selectedDir[CELL_SAVEDATA_DIRNAME_SIZE];
     if (!savedata_pick_slot(0, &sel, dirList, listedCount, selectedDir)) {
-        free(dirList);
+        if (dir_list_heap) free(dirList);
         return CELL_SAVEDATA_RET_CANCEL;
     }
 
     s32 result = savedata_execute(selectedDir, 0, setBuf, funcStat, funcFile,
                                   (void*)(uintptr_t)cb_userdata);
-    free(dirList);
+    if (dir_list_heap) free(dirList);
     if (result == CELL_SAVEDATA_ERROR_NODATA)
         return CELL_SAVEDATA_RET_CANCEL;
     if (result == CELL_OK) {
@@ -1798,8 +1830,18 @@ static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
     u32 dir_max = vm_read32((u32)(uintptr_t)setBuf);
     if (dir_max > CELL_SAVEDATA_DIRLIST_MAX)
         SAVEDATA_REJECT(CELL_SAVEDATA_ERROR_PARAM, "dirListMax over CELL_SAVEDATA_DIRLIST_MAX");
-    CellSaveDataDirList* dirs = dir_max ? (CellSaveDataDirList*)malloc((size_t)dir_max * sizeof(*dirs)) : NULL;
-    if (dir_max && !dirs) return CELL_SAVEDATA_ERROR_INTERNAL;
+    CellSaveDataDirList stack_dirs[16];
+    CellSaveDataDirList* dirs = NULL;
+    int dirs_heap = 0;
+    if (dir_max) {
+        if (dir_max <= 16) {
+            dirs = stack_dirs;
+        } else {
+            dirs = (CellSaveDataDirList*)malloc((size_t)dir_max * sizeof(*dirs));
+            if (!dirs) return CELL_SAVEDATA_ERROR_INTERNAL;
+            dirs_heap = 1;
+        }
+    }
     u32 sortType  = vm_read32((u32)(uintptr_t)setList + 0);
     u32 sortOrder = vm_read32((u32)(uintptr_t)setList + 4);
     u32 prefix = vm_read32((u32)(uintptr_t)setList + 8);
@@ -1811,12 +1853,13 @@ static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
     u32 set = scratch_alloc(12);   /* dirName, newIcon, option */
     u32 list = listed ? scratch_alloc(listed * 48) : 0;
     if (!cb || !get || !set || (listed && !list)) {
-        free(dirs); return CELL_SAVEDATA_ERROR_INTERNAL;
+        if (dirs_heap) free(dirs);
+        return CELL_SAVEDATA_ERROR_INTERNAL;
     }
     marshal_cbresult_init(cb, CELL_SAVEDATA_CBRESULT_OK_NEXT, (u32)(uintptr_t)userdata);
     vm_write32(get, count); vm_write32(get + 4, listed); vm_write32(get + 8, list);
-    if (listed) memcpy(vm_base + list, dirs, listed * 48);
-    free(dirs);
+    if (listed) vm_memcpy_to(list, dirs, (size_t)listed * 48u);
+    if (dirs_heap) free(dirs);
     savedata_log_fixed_call((u32)(uintptr_t)funcFixed, listed, count);
     g_ps3_guest_caller((u32)(uintptr_t)funcFixed, cb, get, set, 0, 0, 0, 0, 0);
     s32 result = marshal_cbresult_read_result(cb);

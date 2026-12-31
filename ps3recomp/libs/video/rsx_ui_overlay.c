@@ -549,20 +549,17 @@ UIOV_INLINE void quad_uv(float x0, float y0, float x1, float y1, float u0, float
                          const float c0[4], const float c1[4], int horiz)
 {
     if (UIOV_UNLIKELY(s_nv + 6 > s_vcap)) return;
-    /* c0 at top/left, c1 at bottom/right; write directly to vertex buffer without stack temp */
+    /* c0 at top/left, c1 at bottom/right; pack vertices so the compiler can
+     * emit whole-struct / vector stores and reuse the shared corners. */
     const float* tl = c0; const float* tr = horiz ? c1 : c0; const float* bl = horiz ? c0 : c1; const float* br = c1;
+    const UVert v0 = { x0, y0, u0, v0, tl[0], tl[1], tl[2], tl[3] };
+    const UVert v1 = { x1, y0, u1, v0, tr[0], tr[1], tr[2], tr[3] };
+    const UVert v2 = { x0, y1, u0, v1, bl[0], bl[1], bl[2], bl[3] };
+    const UVert v3 = { x1, y1, u1, v1, br[0], br[1], br[2], br[3] };
     UVert* o = s_v + s_nv;
-    o[0].x = x0; o[0].y = y0; o[0].u = u0; o[0].v = v0; o[0].r = tl[0]; o[0].g = tl[1]; o[0].b = tl[2]; o[0].a = tl[3];
-    o[1].x = x1; o[1].y = y0; o[1].u = u1; o[1].v = v0; o[1].r = tr[0]; o[1].g = tr[1]; o[1].b = tr[2]; o[1].a = tr[3];
-    o[2].x = x0; o[2].y = y1; o[2].u = u0; o[2].v = v1; o[2].r = bl[0]; o[2].g = bl[1]; o[2].b = bl[2]; o[2].a = bl[3];
-    o[3] = o[2];
-    o[4] = o[1];
-    o[5].x = x1; o[5].y = y1; o[5].u = u1; o[5].v = v1; o[5].r = br[0]; o[5].g = br[1]; o[5].b = br[2]; o[5].a = br[3];
+    o[0] = v0; o[1] = v1; o[2] = v2;
+    o[3] = v2; o[4] = v1; o[5] = v3;
     s_nv += 6;
-}
-UIOV_INLINE void rect(float x0, float y0, float x1, float y1, const float c0[4], const float c1[4], int horiz)
-{
-    quad_uv(x0, y0, x1, y1, s_white_u, s_white_v, s_white_u, s_white_v, c0, c1, horiz);
 }
 /* Single-colour textured quad (glyphs/icons): same vertex layout as quad_uv with c0==c1, horiz=0. */
 UIOV_INLINE void quad_solid(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
@@ -570,14 +567,22 @@ UIOV_INLINE void quad_solid(float x0, float y0, float x1, float y1, float u0, fl
 {
     if (UIOV_UNLIKELY(s_nv + 6 > s_vcap)) return;
     const float r = c[0], g = c[1], b = c[2], a = c[3];
+    const UVert v0 = { x0, y0, u0, v0, r, g, b, a };
+    const UVert v1 = { x1, y0, u1, v0, r, g, b, a };
+    const UVert v2 = { x0, y1, u0, v1, r, g, b, a };
+    const UVert v3 = { x1, y1, u1, v1, r, g, b, a };
     UVert* o = s_v + s_nv;
-    o[0].x = x0; o[0].y = y0; o[0].u = u0; o[0].v = v0; o[0].r = r; o[0].g = g; o[0].b = b; o[0].a = a;
-    o[1].x = x1; o[1].y = y0; o[1].u = u1; o[1].v = v0; o[1].r = r; o[1].g = g; o[1].b = b; o[1].a = a;
-    o[2].x = x0; o[2].y = y1; o[2].u = u0; o[2].v = v1; o[2].r = r; o[2].g = g; o[2].b = b; o[2].a = a;
-    o[3] = o[2];
-    o[4] = o[1];
-    o[5].x = x1; o[5].y = y1; o[5].u = u1; o[5].v = v1; o[5].r = r; o[5].g = g; o[5].b = b; o[5].a = a;
+    o[0] = v0; o[1] = v1; o[2] = v2;
+    o[3] = v2; o[4] = v1; o[5] = v3;
     s_nv += 6;
+}
+UIOV_INLINE void rect(float x0, float y0, float x1, float y1, const float c0[4], const float c1[4], int horiz)
+{
+    if (c0 == c1) {   /* common solid panel/row/toast quad: skip per-corner colour reads */
+        quad_solid(x0, y0, x1, y1, s_white_u, s_white_v, s_white_u, s_white_v, c0);
+        return;
+    }
+    quad_uv(x0, y0, x1, y1, s_white_u, s_white_v, s_white_u, s_white_v, c0, c1, horiz);
 }
 UIOV_INLINE void rgba(float o[4], float r, float g, float b, float a) { o[0] = r; o[1] = g; o[2] = b; o[3] = a; }
 
@@ -653,16 +658,32 @@ static float icon_draw(unsigned code, float x, float y, float size, float alpha)
 static UIOV_NOINLINE int wrap(const char* msg, float size, float maxw, int st[12], int ln[12])
 {
     int n = 0, len = (int)strlen(msg), i = 0;
+    const float* const aadv = s_ascii_adv;
     while (i < len && n < 12) {
         while (i < len && msg[i] == ' ') i++;
         int start = i, last_ok = -1, j = i;
+        float w = 0.0f;
         while (j <= len) {
             if (j == len || msg[j] == ' ' || msg[j] == '\n') {
-                if (last_ok >= 0 && text_width(msg + start, j - start, size) > maxw) break;
+                if (last_ok >= 0 && w * size / s_tline > maxw) break;
                 last_ok = j;
                 if (j == len || msg[j] == '\n') break;
             }
-            j++;
+            if (j < len) {
+                const unsigned char ch = (unsigned char)msg[j];
+                if (UIOV_LIKELY(ch < 0x80u)) {
+                    w += aadv[ch];
+                    j++;
+                } else {
+                    const unsigned char* p = (const unsigned char*)msg + j;
+                    const int gi = glyph_idx(map_char(utf8_next(&p)), 0);
+                    const UGlyph* g = gi >= 0 ? &s_gl[gi] : s_space_gl;
+                    if (g) w += g->adv;
+                    j = (int)((const char*)p - msg);
+                }
+            } else {
+                j++;
+            }
         }
         if (last_ok < 0) last_ok = j;
         st[n] = start; ln[n] = last_ok - start; n++;
@@ -993,11 +1014,12 @@ static int mouse_virt(HWND hwnd, unsigned bbw, unsigned bbh, float* vx, float* v
     return 1;
 }
 /* returns 1 when the menu (or the hint) wants to draw this frame */
-static UIOV_NOINLINE int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG now)
+static UIOV_NOINLINE int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
 {
     if (!s_menu_inited) menu_init(hwnd);
     static int f10_was, sel_was, lb_was, rb_was;
     const int f10 = 0;   /* F10 = trainer page now; Settings opens from the pause menu (g_uiov_request) */
+    int fg = -1;         /* resolved lazily: idle frames never call GetForegroundWindow */
     if (!s_menu_open) {
         const int paused = g_uiov_paused_fn ? g_uiov_paused_fn() : 0;
         int open = f10 && !f10_was;
@@ -1016,6 +1038,7 @@ static UIOV_NOINLINE int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg
           const ULONGLONG built = g_pause_menu_built_ms;
           s_wm_on = paused && built && built + 2000 >= t_pause && !D.active && !g_fs_cutscene_open; }
         if (s_hint_on) {
+            fg = hwnd && GetForegroundWindow() == hwnd;
             unsigned in = read_input_fg(fg);   /* only polled while paused (XInput on empty slots is slow) */
             if ((in & IN_SELECT) && !sel_was) open = 1;
             sel_was = (in & IN_SELECT) != 0;
@@ -1032,6 +1055,7 @@ static UIOV_NOINLINE int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg
         }
         else return s_hint_on || s_wm_on;
     }
+    if (fg < 0) fg = hwnd && GetForegroundWindow() == hwnd;
     /* ---- menu input ---- */
     unsigned in = read_input_fg(fg);
     if (s_menu_prev == 0xFFFFFFFFu) s_menu_prev = in;   /* keys held at open are ignored */
@@ -1238,11 +1262,12 @@ static UIOV_NOINLINE void tr_close(void)
     fprintf(stderr, "[trainer] closed\n");
 }
 /* returns 1 when the page (or the active-cheat line) wants to draw this frame */
-static UIOV_NOINLINE int tr_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG now)
+static UIOV_NOINLINE int tr_tick(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
 {
     const uiov_trainer_api* t = g_uiov_trainer;
     static int f10_was, lb_was, rb_was;
     if (!t) { s_tr_hud_on = 0; if (s_tr_open) tr_close(); return 0; }
+    const int fg = hwnd && GetForegroundWindow() == hwnd;
     const int f10 = fg && (GetAsyncKeyState(VK_F10) & 0x8000);
     const int press = f10 && !f10_was;
     f10_was = f10;
@@ -1736,9 +1761,8 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     }
     /* v194: settings menu / pause hint (when no system dialog is up) */
     if (!D.active && font_ok) {
-        const int fg = hwnd && GetForegroundWindow() == hwnd;
-        int want = s_menu_open ? 0 : tr_tick(hwnd, bbw, bbh, fg, now);   /* F10 trainer page / active-cheat line */
-        if (!s_tr_open) want |= menu_tick(hwnd, bbw, bbh, fg, now);
+        int want = s_menu_open ? 0 : tr_tick(hwnd, bbw, bbh, now);   /* F10 trainer page / active-cheat line */
+        if (!s_tr_open) want |= menu_tick(hwnd, bbw, bbh, now);
         if (want && gfx_ready(dev, rtfmt)) {
             s_last_draw_ms = now;
             s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;

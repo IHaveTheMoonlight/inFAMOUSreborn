@@ -445,6 +445,16 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
 #define SPU_LS_SIMD 0
 #endif
 
+/* ARM64 NEON: the same per-word byte reverse is one vrev32q_u8. Guarded to
+ * little-endian AArch64 so the lane layout matches the SSE pshufb above. */
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#include <arm_neon.h>
+#define SPU_LS_NEON 1
+#else
+#define SPU_LS_NEON 0
+#endif
+
 /* Always-inline raw LS word/quadword access. Diagnostics live out of line in
  * the *_diag helpers below; keeping these primitives call-free is what lets a
  * lifted function's hot path stay in registers instead of spilling around a
@@ -495,7 +505,11 @@ static inline __attribute__((always_inline)) void spu__ls_wr32(uint8_t* p, uint3
  * scalar path with the same per-lane _u32 semantics. */
 static inline __attribute__((always_inline)) u128 spu__ls_ld128(const uint8_t* p)
 {
-#if SPU_LS_SIMD
+#if SPU_LS_NEON
+    u128 v;
+    vst1q_u8(v._u8, vrev32q_u8(vld1q_u8(p)));
+    return v;
+#elif SPU_LS_SIMD
     __m128i x = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p),
                                  _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12));
     u128 v;
@@ -522,7 +536,9 @@ static inline __attribute__((always_inline)) u128 spu__ls_ld128(const uint8_t* p
 
 static inline __attribute__((always_inline)) void spu__ls_st128(uint8_t* p, u128 val)
 {
-#if SPU_LS_SIMD
+#if SPU_LS_NEON
+    vst1q_u8(p, vrev32q_u8(vld1q_u8(val._u8)));
+#elif SPU_LS_SIMD
     __m128i x;
     memcpy(&x, &val, 16);
     _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(x,
@@ -728,8 +744,7 @@ static inline __attribute__((always_inline)) void spu_ls_write128(spu_context* c
 {
     lsa &= SPU_LS_MASK & ~0xFu;
     uint8_t* p = &ctx->ls[lsa];
-    const int diag = g_spu_ls_wr_diag | (lsa == 0x1320);
-    if (__builtin_expect(diag != 0, 0)) {
+    if (__builtin_expect(g_spu_ls_wr_diag != 0 || lsa == 0x1320, 0)) {
         spu_ls_write128_diag(ctx, lsa, val);
         return;
     }
@@ -744,22 +759,22 @@ static inline __attribute__((always_inline)) void spu_ls_write128(spu_context* c
  * For word operations, preferred slot = element 0 of the _u32 array
  * (since our u128 stores big-endian element order).
  * -----------------------------------------------------------------------*/
-static inline uint32_t spu_preferred_u32(const u128* reg)
+static inline __attribute__((always_inline)) uint32_t spu_preferred_u32(const u128* reg)
 {
     return reg->_u32[0];
 }
 
-static inline int32_t spu_preferred_s32(const u128* reg)
+static inline __attribute__((always_inline)) int32_t spu_preferred_s32(const u128* reg)
 {
     return reg->_s32[0];
 }
 
-static inline float spu_preferred_f32(const u128* reg)
+static inline __attribute__((always_inline)) float spu_preferred_f32(const u128* reg)
 {
     return reg->_f32[0];
 }
 
-static inline uint64_t spu_preferred_u64(const u128* reg)
+static inline __attribute__((always_inline)) uint64_t spu_preferred_u64(const u128* reg)
 {
     return reg->_u64[0];
 }

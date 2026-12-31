@@ -285,13 +285,17 @@ static PPU_FORCEINLINE int ppu_mem_store_slow_(uint32_t extra_gate, uint32_t add
 {
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
     int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
-    if (armed > 0)
-        return (int)(extra_gate | (uint32_t)ppu_mem_coh_bit_(addr));
+    /* Once an SPU reserves its first line, armed stays 1 for the rest of the
+     * run.  Keep that bitmap probe as the fall-through path and outline the
+     * idle/weak-sentinel return so GCC does not take a jump per store. */
+    if (PPU_MEM_UNLIKELY(armed <= 0)) {
 #if !defined(SPU_COHERENCY_H)
-    return (int)(extra_gate | (uint32_t)(armed < 0)); /* weak sentinel -> slow */
+        return (int)(extra_gate | (uint32_t)(armed < 0)); /* weak sentinel -> slow */
 #else
-    return (int)extra_gate;
+        return (int)extra_gate;
 #endif
+    }
+    return (int)(extra_gate | (uint32_t)ppu_mem_coh_bit_(addr));
 #else
     return extra_gate != 0u || spu_coh_is_reserved(addr);
 #endif

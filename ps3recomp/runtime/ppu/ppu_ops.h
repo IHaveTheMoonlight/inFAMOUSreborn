@@ -319,7 +319,7 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
 } while(0)
 
 #define PPU_SUBF(ctx, rd, ra, rb) \
-    (ctx)->gpr[rd] = (ctx)->gpr[rb] - (ctx)->gpr[ra]
+    (ctx)->gpr[rd] = PPU_OPS_ASSOC_((ctx)->gpr[rb]) - (ctx)->gpr[ra]
 
 /* Carry (no-borrow) for b - a is exactly (b-a) <= b in unsigned wrap
  * arithmetic; computing it from the result lets GCC reuse the subtract's own
@@ -356,7 +356,7 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
 } while(0)
 
 #define PPU_NEG(ctx, rd, ra) \
-    (ctx)->gpr[rd] = 0ULL - (ctx)->gpr[ra]
+    (ctx)->gpr[rd] = 0ULL - PPU_OPS_ASSOC_((ctx)->gpr[ra])
 
 /* 32-bit multiply / divide (PPC32 carry-over, results truncated to 32 bits) */
 #define PPU_MULLW(ctx, rd, ra, rb) \
@@ -371,7 +371,7 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
         (((uint64_t)(uint32_t)(ctx)->gpr[ra] * (uint64_t)(uint32_t)(ctx)->gpr[rb]) >> 32)
 
 #define PPU_MULLD(ctx, rd, ra, rb) \
-    (ctx)->gpr[rd] = (ctx)->gpr[ra] * (ctx)->gpr[rb]
+    (ctx)->gpr[rd] = PPU_OPS_ASSOC_((ctx)->gpr[ra]) * (ctx)->gpr[rb]
 
 /* One hot-path branch for both divide-by-zero and INT_MIN/-1: the only bad
  * divisors are 0 and -1, detected at the operand width by (unsigned)b + 1 <= 1. */
@@ -1074,10 +1074,21 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 } while(0)
 #else
 /* Portable fallback: copy the 32-byte source table into a contiguous u128
- * pair (no char-array stack copy / memcpy call) and permute bytes with a
- * tight indexed loop that compilers can unroll or vectorize. */
-static PPU_FORCEINLINE void ppu_ops_vperm_(ppu_context* ctx, int vd, int va,
-                                           int vb, int vc)
+ * pair and permute bytes with a compact indexed loop.  Keep it out of line:
+ * inlining the 16-iteration gather at every VMX site bloats lifted TUs and
+ * makes GCC allocate a stack frame + stack-protector canary around it.  The
+ * attribute keeps the function frame canary-free where supported. */
+#if defined(_MSC_VER)
+#  define PPU_OPS_VPERM_ATTR static PPU_OPS_UNUSED __declspec(noinline)
+#elif defined(__clang__) || (defined(__GNUC__) && (__GNUC__ >= 11))
+#  define PPU_OPS_VPERM_ATTR static PPU_OPS_UNUSED __attribute__((noinline, no_stack_protector))
+#elif defined(__GNUC__)
+#  define PPU_OPS_VPERM_ATTR static PPU_OPS_UNUSED __attribute__((noinline))
+#else
+#  define PPU_OPS_VPERM_ATTR static PPU_OPS_UNUSED
+#endif
+PPU_OPS_VPERM_ATTR void ppu_ops_vperm_(ppu_context* ctx, int vd, int va,
+                                       int vb, int vc)
 {
     u128 _ab[2];
     _ab[0] = ctx->vr[va];
@@ -1098,6 +1109,7 @@ static PPU_FORCEINLINE void ppu_ops_vperm_(ppu_context* ctx, int vd, int va,
         _tmp._u8[_i] = _table[_ctrl->_u8[_i] & 0x1Fu];
     ctx->vr[vd] = _tmp;
 }
+#undef PPU_OPS_VPERM_ATTR
 #define PPU_VPERM(ctx, vd, va, vb, vc) \
     ppu_ops_vperm_((ctx), (vd), (va), (vb), (vc))
 #endif

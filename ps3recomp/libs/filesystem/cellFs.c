@@ -409,7 +409,16 @@ static inline u64 fs_hash_path(const char* s, size_t* out_len)
     }
     if (rem > 0) {
         u64 tail = 0;
-        memcpy(&tail, p, rem);
+        switch (rem) {
+        case 7: tail |= (u64)p[6] << 48; /* fall through */
+        case 6: tail |= (u64)p[5] << 40; /* fall through */
+        case 5: tail |= (u64)p[4] << 32; /* fall through */
+        case 4: tail |= (u64)p[3] << 24; /* fall through */
+        case 3: tail |= (u64)p[2] << 16; /* fall through */
+        case 2: tail |= (u64)p[1] << 8;  /* fall through */
+        case 1: tail |= (u64)p[0];       break;
+        default: break;
+        }
         h = (h ^ tail) * 0x94D049BB133111EBULL;
     }
     h ^= h >> 31;
@@ -668,14 +677,20 @@ static CFS_NOINLINE int translate_path_slow(const char* ps3_path, char* host_buf
         }
         hlen = pos;
 
-        /* Normalize slashes */
-        for (size_t i = 0; i < hlen; i++) {
+        /* Normalize slashes (memchr skips the common already-normalized case). */
 #ifdef _WIN32
-            if (host_buf[i] == '/') host_buf[i] = '\\';
-#else
-            if (host_buf[i] == '\\') host_buf[i] = '/';
-#endif
+        for (char* q = memchr(host_buf, '/', hlen); q; ) {
+            *q = '\\';
+            size_t rem = (size_t)(host_buf + hlen - q) - 1;
+            q = rem ? memchr(q + 1, '/', rem) : NULL;
         }
+#else
+        for (char* q = memchr(host_buf, '\\', hlen); q; ) {
+            *q = '/';
+            size_t rem = (size_t)(host_buf + hlen - q) - 1;
+            q = rem ? memchr(q + 1, '\\', rem) : NULL;
+        }
+#endif
     } else {
         hlen = strlen(host_buf);
     }
@@ -911,10 +926,10 @@ static int        s_fd_alloc_hint = 3;
 
 static inline FsFileSlot* cfs_file_slot(CellFsFd fd)
 {
-    if ((u32)fd >= (u32)MAX_OPEN_FILES)
+    if (CFS_UNLIKELY((u32)fd >= (u32)MAX_OPEN_FILES))
         return NULL;
     FsFileSlot* sf = &s_files[fd];
-    return (sf->flags & CFS_SLOT_INUSE) ? sf : NULL;
+    return CFS_LIKELY(sf->flags & CFS_SLOT_INUSE) ? sf : NULL;
 }
 
 static CellFsFd alloc_fd(void)
@@ -1129,7 +1144,7 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
     u64 bytes_read = 0;
     void* hbuf = gptr(buf);
 
-    if (sf->host_fp) {
+    if (CFS_LIKELY(sf->host_fp)) {
         /* gptr(buf): the DATA buffer is a guest address like every other
          * pointer parameter. The nread out-param below was already translated,
          * which made this look handled -- but the file contents were being read
@@ -1166,7 +1181,7 @@ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
     u64 bytes_written = 0;
     void* hbuf = gptr((void*)buf);
 
-    if (sf->host_fp) {
+    if (CFS_LIKELY(sf->host_fp)) {
         bytes_written = (u64)fwrite(hbuf, 1, (size_t)nbytes, sf->host_fp);
         fflush(sf->host_fp);
         const u8 flags = sf->flags;
@@ -1189,7 +1204,7 @@ s32 cellFsLseek(CellFsFd fd, s64 offset, s32 whence, u64* pos)
     if (!sf)
         return CELL_FS_ERROR_EBADF;
 
-    if (sf->host_fp) {
+    if (CFS_LIKELY(sf->host_fp)) {
         const u8 flags = sf->flags;
         const int fd_ro = (flags & CFS_FD_RO) != 0;
         int pos_valid = (flags & CFS_POS_VALID) != 0;
@@ -1260,7 +1275,7 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
     CellFsStat* sbh = (CellFsStat*)gptr(sb);
     if (!sbh) return CELL_EFAULT;
 
-    if (sf->host_fp) {
+    if (CFS_LIKELY(sf->host_fp)) {
 #ifdef _WIN32
         int file_no = _fileno(sf->host_fp);
         HOST_STAT_T hst;
@@ -1621,6 +1636,8 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
         return CELL_OK;
     }
 
+    size_t nl = strlen(de->d_name);
+    const size_t name_len = nl;
 #if defined(DT_DIR) && defined(DT_REG)
     if (de->d_type == DT_DIR) {
         ent->d_type = CELL_FS_TYPE_DIRECTORY;
@@ -1630,7 +1647,15 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
 #endif
     {
         char full_path[CELL_FS_MAX_FS_PATH_LENGTH];
-        snprintf(full_path, sizeof(full_path), "%s/%s", s_dirs[fd].host_path, de->d_name);
+        size_t hp_len = strlen(s_dirs[fd].host_path);
+        if (hp_len > sizeof(full_path) - 2) hp_len = sizeof(full_path) - 2;
+        memcpy(full_path, s_dirs[fd].host_path, hp_len);
+        size_t fp_len = hp_len;
+        full_path[fp_len++] = '/';
+        size_t copy = name_len;
+        if (copy > sizeof(full_path) - 1 - fp_len) copy = sizeof(full_path) - 1 - fp_len;
+        memcpy(full_path + fp_len, de->d_name, copy);
+        full_path[fp_len + copy] = '\0';
         HOST_STAT_T hst;
         if (HOST_STAT(full_path, &hst) == 0 && (hst.st_mode & S_IFDIR))
             ent->d_type = CELL_FS_TYPE_DIRECTORY;
@@ -1638,7 +1663,6 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
             ent->d_type = CELL_FS_TYPE_REGULAR;
     }
     {
-        size_t nl = strlen(de->d_name);
         if (nl > CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1)
             nl = CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1;
         memcpy(ent->d_name, de->d_name, nl);

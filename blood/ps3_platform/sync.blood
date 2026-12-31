@@ -150,7 +150,6 @@ pub fn Ps3Condvar.waiter_count(cv: Ps3Condvar) -> u64 {
     cv.waiters.load(.Acquire)
 }
 
-@overflow(wrap)
 pub fn Ps3Condvar.signal(cv: Ps3Condvar) {
     let _ = cv.seq.fetch_add(1u64, .AcqRel)
     if cv.waiters.load(.Acquire) > 0u64 {
@@ -158,7 +157,6 @@ pub fn Ps3Condvar.signal(cv: Ps3Condvar) {
     }
 }
 
-@overflow(wrap)
 pub fn Ps3Condvar.broadcast(cv: Ps3Condvar) {
     let _ = cv.seq.fetch_add(1u64, .AcqRel)
     let w = cv.waiters.load(.Acquire)
@@ -212,9 +210,15 @@ pub struct Ps3Event {
     pub cv: Ps3Condvar
 }
 
-pub fn Ps3Event.new(manual_reset: bool, initial_state: bool) -> Ps3Event {
+@derive(Copy, Eq)
+pub enum Ps3EventReset {
+    Auto
+    Manual
+}
+
+pub fn Ps3Event.new(reset: Ps3EventReset, initial_state: bool) -> Ps3Event {
     Ps3Event {
-        manual_reset,
+        manual_reset: reset is .Manual,
         signaled: std.sync.Atomic.new(if initial_state { 1u32 } else { 0u32 }),
         cv: Ps3Condvar.new(),
     }
@@ -314,7 +318,6 @@ pub fn Ps3EventFlag.clear_mask(ef: Ps3EventFlag, keep_mask: u64) -> i32 {
 }
 
 // Convenience helper: clears specified bits (pattern &= ~bits_to_clear)
-@overflow(wrap)
 pub fn Ps3EventFlag.clear_bits(ef: Ps3EventFlag, bits_to_clear: u64) -> i32 {
     let _ = ef.pattern.fetch_and(bits_to_clear ^ 0xFFFFFFFFFFFFFFFFu64, .AcqRel)
     ps3_core.CELL_OK
@@ -329,7 +332,6 @@ pub fn Ps3EventFlag.reset_cancel(ef: Ps3EventFlag) {
     ef.canceled.store(0u32, .Release)
 }
 
-@overflow(wrap)
 priv fn event_flag_matches(pat: u64, bitptn: u64, mode: u32) -> bool {
     let wait_mode = mode & SYS_EVENT_FLAG_WAIT_MODE_MASK
     if wait_mode == SYS_EVENT_FLAG_WAIT_AND {
@@ -342,7 +344,6 @@ priv fn event_flag_matches(pat: u64, bitptn: u64, mode: u32) -> bool {
 }
 
 // Atomically tests and optionally clears according to mode. Returns (CELL_OK|CELL_EBUSY, observed_pattern).
-@overflow(wrap)
 pub fn Ps3EventFlag.poll(ef: Ps3EventFlag, bitptn: u64, mode: u32) -> (i32, u64) {
     let wait_mode = mode & SYS_EVENT_FLAG_WAIT_MODE_MASK
     if wait_mode != SYS_EVENT_FLAG_WAIT_AND && wait_mode != SYS_EVENT_FLAG_WAIT_OR {
@@ -557,6 +558,7 @@ pub fn Ps3SpinLock.unlock(sl: Ps3SpinLock) {
 // Waitable Timer (ports win32_compat.c SetWaitableTimer / CancelWaitableTimer)
 // ============================================================================
 
+@derive(Copy)
 pub struct WaitableTimer {
     pub manual_reset: bool
     pub active: bool
@@ -812,8 +814,10 @@ pub fn ThreadRegistry.mark_exited(mut reg: ThreadRegistry, tid: u64, exit_code: 
 
 pub fn ThreadRegistry.unregister(mut reg: ThreadRegistry, tid: u64) -> bool {
     let .Some(i) = find_thread_index(reg, tid) else { return false }
-    let _ = try reg.threads.remove(i)
-    true
+    match try reg.threads.remove(i) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
 }
 
 pub fn ThreadRegistry.active_count(reg: ThreadRegistry) -> u64 {

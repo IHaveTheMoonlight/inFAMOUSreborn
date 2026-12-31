@@ -138,11 +138,15 @@ pub fn native_core_bitwriter_put_msb(
     if (p & 7u64) == 0u64 && (nbits & 7u32) == 0u32 {
         let byte_index = p >> 3u64
         let full = nbits >> 3u32
-        let k: u32 = 0u32
-        while k < full {
-            let shift = nbits - (k + 1u32) * 8u32
-            dst[byte_index + k.to_u64()] = (value >> shift).to_u8()
-            k += 1u32
+        if full == 4u32 {
+            std.bytes.store_u32_be_slice(mut dst, byte_index, value)
+        } else if full == 3u32 {
+            std.bytes.store_u16_be_slice(mut dst, byte_index, (value >> 8u32).to_u16())
+            dst[byte_index + 2u64] = value.to_u8()
+        } else if full == 2u32 {
+            std.bytes.store_u16_be_slice(mut dst, byte_index, value.to_u16())
+        } else {
+            dst[byte_index] = value.to_u8()
         }
         return end_bits.to_i32()
     }
@@ -192,10 +196,15 @@ pub fn native_core_bitreader_get_msb(
     if (p & 7u64) == 0u64 && (nbits & 7u32) == 0u32 {
         let byte_index = p >> 3u64
         let full = nbits >> 3u32
-        let k: u32 = 0u32
-        while k < full {
-            acc = (acc << 8u32) | src[byte_index + k.to_u64()].to_u32()
-            k += 1u32
+        if full == 4u32 {
+            acc = std.bytes.load_u32_be(src, byte_index)
+        } else if full == 3u32 {
+            acc = (std.bytes.load_u16_be(src, byte_index).to_u32() << 8u32)
+                | src[byte_index + 2u64].to_u32()
+        } else if full == 2u32 {
+            acc = std.bytes.load_u16_be(src, byte_index).to_u32()
+        } else {
+            acc = src[byte_index].to_u32()
         }
         out_val1[0] = acc
         return end_bits.to_i32()

@@ -20,6 +20,34 @@ namespace ps3_core
 priv fn utf_k_skip_ascii32(src: [u8], n: u64, start: u64) -> (u64, u32) {
     let scan = start
     let ascii: u32 = 0u32
+    while scan + 128u64 <= n {
+        let v0 = std.simd.u8x32.load(src, scan)
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v0, 0x80u8, 0xFFu8))
+        if m0 != 0u32 {
+            let k = std.u32.trailing_zeros(m0).to_u64()
+            return (scan + k, ascii + k.to_u32())
+        }
+        let v1 = std.simd.u8x32.load(src, scan + 32u64)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v1, 0x80u8, 0xFFu8))
+        if m1 != 0u32 {
+            let k = std.u32.trailing_zeros(m1).to_u64()
+            return (scan + 32u64 + k, ascii + 32u32 + k.to_u32())
+        }
+        let v2 = std.simd.u8x32.load(src, scan + 64u64)
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v2, 0x80u8, 0xFFu8))
+        if m2 != 0u32 {
+            let k = std.u32.trailing_zeros(m2).to_u64()
+            return (scan + 64u64 + k, ascii + 64u32 + k.to_u32())
+        }
+        let v3 = std.simd.u8x32.load(src, scan + 96u64)
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v3, 0x80u8, 0xFFu8))
+        if m3 != 0u32 {
+            let k = std.u32.trailing_zeros(m3).to_u64()
+            return (scan + 96u64 + k, ascii + 96u32 + k.to_u32())
+        }
+        scan += 128u64
+        ascii += 128u32
+    }
     while scan + 64u64 <= n {
         let v0 = std.simd.u8x32.load(src, scan)
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v0, 0x80u8, 0xFFu8))
@@ -344,6 +372,32 @@ pub fn native_core_utf16_to_utf8(src: [u16], len: u32, mut dst: [u8], dst_cap: u
     let i: u64 = 0u64
     let out_pos: u64 = 0u64
     while i < n {
+        if i + 16u64 <= n {
+            let v = std.simd.u16x16.load_slice(src, i)
+            let mask = std.simd.boolx16.bitmask(v <= ascii16)
+            if mask == 0xFFFFu32 {
+                let a = std.simd.u16x16.to_array(v)
+                dst[out_pos] = a[0].to_u8()
+                dst[out_pos + 1u64] = a[1].to_u8()
+                dst[out_pos + 2u64] = a[2].to_u8()
+                dst[out_pos + 3u64] = a[3].to_u8()
+                dst[out_pos + 4u64] = a[4].to_u8()
+                dst[out_pos + 5u64] = a[5].to_u8()
+                dst[out_pos + 6u64] = a[6].to_u8()
+                dst[out_pos + 7u64] = a[7].to_u8()
+                dst[out_pos + 8u64] = a[8].to_u8()
+                dst[out_pos + 9u64] = a[9].to_u8()
+                dst[out_pos + 10u64] = a[10].to_u8()
+                dst[out_pos + 11u64] = a[11].to_u8()
+                dst[out_pos + 12u64] = a[12].to_u8()
+                dst[out_pos + 13u64] = a[13].to_u8()
+                dst[out_pos + 14u64] = a[14].to_u8()
+                dst[out_pos + 15u64] = a[15].to_u8()
+                out_pos += 16u64
+                i += 16u64
+                continue
+            }
+        }
         if i + 8u64 <= n
             && src[i] <= 0x7Fu16
             && src[i + 1u64] <= 0x7Fu16

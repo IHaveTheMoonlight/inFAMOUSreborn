@@ -5,7 +5,7 @@ namespace ps3_platform
 // Ports: include/ps3emu/yz_runtime_config.h + env-driven host config
 // ============================================================================
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct RuntimeConfig {
     pub movie_hle: i32 = 0i32
     pub auto_start: i32 = 0i32

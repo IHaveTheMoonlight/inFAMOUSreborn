@@ -150,7 +150,7 @@ pub fn GuestStubState.in_write_watch(s: GuestStubState, addr: u32) -> bool {
     s.ww_hi > s.ww_lo && addr >= s.ww_lo && addr < s.ww_hi
 }
 
-@inline
+@inline(always)
 pub fn GuestStubState.record_write_watch(mut s: GuestStubState, addr: u32, val: u64, width: i32) {
     s.ww_report_calls = s.ww_report_calls + 1u64
     s.last_ww_addr = addr
@@ -173,7 +173,7 @@ pub fn package_ready() -> bool {
     true
 }
 
-@inline
+@inline(always)
 pub fn host_os_name() -> str {
     ps3_core.target_name()
 }

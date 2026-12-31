@@ -167,7 +167,7 @@ pub fn U128.splat_u32(x: u32) -> U128 {
     U128 { w0: x, w1: x, w2: x, w3: x }
 }
 
-@inline
+@inline(always)
 pub fn U128.from_f32s(f0: f32, f1: f32, f2: f32, f3: f32) -> U128 {
     U128 {
         w0: std.f32.to_bits(f0),
@@ -177,7 +177,7 @@ pub fn U128.from_f32s(f0: f32, f1: f32, f2: f32, f3: f32) -> U128 {
     }
 }
 
-@inline
+@inline(always)
 pub fn U128.splat_f32(f: f32) -> U128 {
     let b = std.f32.to_bits(f)
     U128 { w0: b, w1: b, w2: b, w3: b }
@@ -651,14 +651,17 @@ pub fn compute_ps3_nid(name: str) -> u32 {
 // Target OS Detection (Linux testing now, Windows / Wine builds later)
 // ============================================================================
 
+@inline(always)
 pub fn is_linux() -> bool {
     std.os.target() is .Linux
 }
 
+@inline(always)
 pub fn is_windows() -> bool {
     std.os.target() is .Windows
 }
 
+@inline(always)
 pub fn target_name() -> str {
     match std.os.target() {
         .Linux => "linux",

@@ -205,6 +205,7 @@ pub fn DiagLogger.count(lg: DiagLogger) -> u64 {
     lg.ring.len()
 }
 
+@derive(Copy, Eq)
 pub struct HeartbeatTracker {
     pub interval_ns: u64
     pub last_beat_ns: u64
@@ -623,7 +624,17 @@ pub struct FrontierTrace {
     pub qpc_frequency: u64
 }
 
-pub fn FrontierTrace.new(mode: u32, capacity: u64, dump_prefix: str, compact: bool, parity_only: bool, tsv_enabled: bool) -> FrontierTrace {
+@derive(Copy, Eq)
+pub struct FrontierTraceFlags {
+    pub compact: bool = false
+    pub parity_only: bool = false
+    pub tsv_enabled: bool = false
+}
+
+pub fn FrontierTrace.new(mode: u32, capacity: u64, dump_prefix: str, flags: FrontierTraceFlags) -> FrontierTrace {
+    let compact = flags.compact
+    let parity_only = flags.parity_only
+    let tsv_enabled = flags.tsv_enabled
     let cap = next_pow2_min2(if capacity == 0u64 { 1024u64 } else { capacity })
     let recs = Vec.with_capacity<FrontierRecord>(cap)
     for _i in 0u64..cap {
@@ -661,9 +672,11 @@ pub fn FrontierTrace.from_config(cfg: PlatformConfig, capacity: u64) -> Frontier
         cfg.frontier_mode,
         capacity,
         cfg.frontier_path,
-        cfg.frontier_compact,
-        cfg.frontier_parity,
-        cfg.frontier_tsv,
+        FrontierTraceFlags {
+            compact: cfg.frontier_compact,
+            parity_only: cfg.frontier_parity,
+            tsv_enabled: cfg.frontier_tsv,
+        },
     )
 }
 
@@ -885,11 +898,17 @@ pub fn FrontierTrace.dump(mut ft: FrontierTrace, reason: u32) -> FrontierDump {
 pub fn FrontierTrace.dump_to_disk(mut ft: FrontierTrace, reason: u32) -> Result<FrontierDump, std.sys.IoError> needs { std.sys.Fs } {
     let d = ft.dump(reason)
     if !d.performed { return .Ok(d) }
-    try std.sys.Fs.write(d.binary_path, d.binary_bytes.clone())
+    match try std.sys.Fs.write(d.binary_path, d.binary_bytes) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
     if d.tsv_text.len() > 0u64 {
         let tb = std.bytes.Bytes.with_capacity(d.tsv_text.len())
         tb.push_str(d.tsv_text)
-        try std.sys.Fs.write(d.text_path, tb.into_vec())
+        match try std.sys.Fs.write(d.text_path, tb.into_vec()) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
     }
     .Ok(d)
 }

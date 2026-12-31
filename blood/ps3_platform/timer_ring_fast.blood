@@ -73,6 +73,31 @@ pub fn native_plat_frame_stats_us(
 
     let sum: u64 = 0u64
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(samples_us, i)
+        let v1 = std.simd.u32x8.load_slice(samples_us, i + 8u64)
+        std.simd.u32x8.store_slice(v0, mut scratch, i)
+        std.simd.u32x8.store_slice(v1, mut scratch, i + 8u64)
+        let a0 = std.simd.u32x8.to_array(v0)
+        let a1 = std.simd.u32x8.to_array(v1)
+        sum += a0[0].to_u64()
+        sum += a0[1].to_u64()
+        sum += a0[2].to_u64()
+        sum += a0[3].to_u64()
+        sum += a0[4].to_u64()
+        sum += a0[5].to_u64()
+        sum += a0[6].to_u64()
+        sum += a0[7].to_u64()
+        sum += a1[0].to_u64()
+        sum += a1[1].to_u64()
+        sum += a1[2].to_u64()
+        sum += a1[3].to_u64()
+        sum += a1[4].to_u64()
+        sum += a1[5].to_u64()
+        sum += a1[6].to_u64()
+        sum += a1[7].to_u64()
+        i += 16u64
+    }
     while i + 8u64 <= n {
         let v = std.simd.u32x8.load_slice(samples_us, i)
         std.simd.u32x8.store_slice(v, mut scratch, i)
@@ -105,6 +130,27 @@ pub fn native_plat_frame_stats_us(
     let low_count = (n + 99u64) / 100u64
     let low_sum: u64 = 0u64
     let low_idx = n - low_count
+    while low_idx + 16u64 <= n {
+        let a0 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx))
+        let a1 = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx + 8u64))
+        low_sum += a0[0].to_u64()
+        low_sum += a0[1].to_u64()
+        low_sum += a0[2].to_u64()
+        low_sum += a0[3].to_u64()
+        low_sum += a0[4].to_u64()
+        low_sum += a0[5].to_u64()
+        low_sum += a0[6].to_u64()
+        low_sum += a0[7].to_u64()
+        low_sum += a1[0].to_u64()
+        low_sum += a1[1].to_u64()
+        low_sum += a1[2].to_u64()
+        low_sum += a1[3].to_u64()
+        low_sum += a1[4].to_u64()
+        low_sum += a1[5].to_u64()
+        low_sum += a1[6].to_u64()
+        low_sum += a1[7].to_u64()
+        low_idx += 16u64
+    }
     while low_idx + 8u64 <= n {
         let a = std.simd.u32x8.to_array(std.simd.u32x8.load_slice(scratch, low_idx))
         low_sum += a[0].to_u64()
@@ -186,7 +232,7 @@ pub fn native_plat_pace_sleep_us(
 // Returns 0 for a non-power-of-two/zero capacity or an inconsistent counter
 // pair (occupancy > capacity).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_spsc_avail_write(head: u32, tail: u32, cap_pow2: u32) -> u32 {
@@ -200,7 +246,7 @@ pub fn native_plat_spsc_avail_write(head: u32, tail: u32, cap_pow2: u32) -> u32 
     cap_pow2 - used
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_spsc_avail_read(head: u32, tail: u32, cap_pow2: u32) -> u32 {
@@ -221,7 +267,7 @@ pub fn native_plat_spsc_avail_read(head: u32, tail: u32, cap_pow2: u32) -> u32 {
 // product so no u64 multiplication overflow can occur. Returns 0 when
 // `freq_hz == 0`, and saturates to u64 max when the result cannot fit in u64.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_ticks_to_ns(ticks: u64, freq_hz: u64) -> u64 {

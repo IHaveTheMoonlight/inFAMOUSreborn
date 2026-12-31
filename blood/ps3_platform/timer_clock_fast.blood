@@ -133,6 +133,66 @@ pub fn native_plat_frametime_stats_f32(
     let min_v: f32 = samples_ms[0]
     let max_v: f32 = min_v
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(samples_ms, i)
+        let v1 = std.simd.f32x8.load_slice(samples_ms, i + 8u64)
+        let ok0 = (std.simd.boolx8.bitmask(v0 >= zero_v) & std.simd.boolx8.bitmask(v0 < inf_v)) == 0xFFu32
+        let ok1 = (std.simd.boolx8.bitmask(v1 >= zero_v) & std.simd.boolx8.bitmask(v1 < inf_v)) == 0xFFu32
+        if !ok0 || !ok1 {
+            return -1i32
+        }
+        let a0 = std.simd.f32x8.to_array(v0)
+        let a1 = std.simd.f32x8.to_array(v1)
+        if a0[0] < min_v { min_v = a0[0] }
+        if a0[0] > max_v { max_v = a0[0] }
+        if a0[1] < min_v { min_v = a0[1] }
+        if a0[1] > max_v { max_v = a0[1] }
+        if a0[2] < min_v { min_v = a0[2] }
+        if a0[2] > max_v { max_v = a0[2] }
+        if a0[3] < min_v { min_v = a0[3] }
+        if a0[3] > max_v { max_v = a0[3] }
+        if a0[4] < min_v { min_v = a0[4] }
+        if a0[4] > max_v { max_v = a0[4] }
+        if a0[5] < min_v { min_v = a0[5] }
+        if a0[5] > max_v { max_v = a0[5] }
+        if a0[6] < min_v { min_v = a0[6] }
+        if a0[6] > max_v { max_v = a0[6] }
+        if a0[7] < min_v { min_v = a0[7] }
+        if a0[7] > max_v { max_v = a0[7] }
+        if a1[0] < min_v { min_v = a1[0] }
+        if a1[0] > max_v { max_v = a1[0] }
+        if a1[1] < min_v { min_v = a1[1] }
+        if a1[1] > max_v { max_v = a1[1] }
+        if a1[2] < min_v { min_v = a1[2] }
+        if a1[2] > max_v { max_v = a1[2] }
+        if a1[3] < min_v { min_v = a1[3] }
+        if a1[3] > max_v { max_v = a1[3] }
+        if a1[4] < min_v { min_v = a1[4] }
+        if a1[4] > max_v { max_v = a1[4] }
+        if a1[5] < min_v { min_v = a1[5] }
+        if a1[5] > max_v { max_v = a1[5] }
+        if a1[6] < min_v { min_v = a1[6] }
+        if a1[6] > max_v { max_v = a1[6] }
+        if a1[7] < min_v { min_v = a1[7] }
+        if a1[7] > max_v { max_v = a1[7] }
+        sum = sum + a0[0]
+        sum = sum + a0[1]
+        sum = sum + a0[2]
+        sum = sum + a0[3]
+        sum = sum + a0[4]
+        sum = sum + a0[5]
+        sum = sum + a0[6]
+        sum = sum + a0[7]
+        sum = sum + a1[0]
+        sum = sum + a1[1]
+        sum = sum + a1[2]
+        sum = sum + a1[3]
+        sum = sum + a1[4]
+        sum = sum + a1[5]
+        sum = sum + a1[6]
+        sum = sum + a1[7]
+        i += 16u64
+    }
     while i + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(samples_ms, i)
         let ge0 = std.simd.boolx8.bitmask(v >= zero_v)
@@ -189,6 +249,31 @@ pub fn native_plat_frametime_stats_f32(
     let mean_v = std.simd.f32x8.splat(mean)
     let var_sum: f32 = 0.0f32
     let j: u64 = 0u64
+    while j + 16u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(samples_ms, j)
+        let v1 = std.simd.f32x8.load_slice(samples_ms, j + 8u64)
+        let d0 = v0 - mean_v
+        let d1 = v1 - mean_v
+        let a0 = std.simd.f32x8.to_array(d0 * d0)
+        let a1 = std.simd.f32x8.to_array(d1 * d1)
+        var_sum = var_sum + a0[0]
+        var_sum = var_sum + a0[1]
+        var_sum = var_sum + a0[2]
+        var_sum = var_sum + a0[3]
+        var_sum = var_sum + a0[4]
+        var_sum = var_sum + a0[5]
+        var_sum = var_sum + a0[6]
+        var_sum = var_sum + a0[7]
+        var_sum = var_sum + a1[0]
+        var_sum = var_sum + a1[1]
+        var_sum = var_sum + a1[2]
+        var_sum = var_sum + a1[3]
+        var_sum = var_sum + a1[4]
+        var_sum = var_sum + a1[5]
+        var_sum = var_sum + a1[6]
+        var_sum = var_sum + a1[7]
+        j += 16u64
+    }
     while j + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(samples_ms, j)
         let d = v - mean_v

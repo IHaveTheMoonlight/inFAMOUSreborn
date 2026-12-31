@@ -366,7 +366,7 @@ test "sync primitives semaphore waitflag condvar event eventflag rwlock spinlock
     assert(cv.wait_timeout_ns(tok, 1_000_000u64))
 
     // Event: auto-reset vs manual-reset
-    let auto_ev = Ps3Event.new(false, false)
+    let auto_ev = Ps3Event.new(.Auto, false)
     assert(auto_ev.wait_timeout_ms(0u64) == WAIT_TIMEOUT)
     auto_ev.set()
     assert(auto_ev.wait_timeout_ms(0u64) == WAIT_OBJECT_0)
@@ -374,7 +374,7 @@ test "sync primitives semaphore waitflag condvar event eventflag rwlock spinlock
     auto_ev.pulse()
     assert(!auto_ev.is_signaled())
 
-    let man_ev = Ps3Event.new(true, true)
+    let man_ev = Ps3Event.new(.Manual, true)
     assert(man_ev.wait_timeout_ms(0u64) == WAIT_OBJECT_0)
     assert(man_ev.wait_timeout_ms(0u64) == WAIT_OBJECT_0)
     man_ev.reset()
@@ -533,7 +533,7 @@ test "frontier trace modes filtering wrap binary header and tsv" {
     assert(frontier_event_name(999u32) == "unknown")
 
     // Mode 2: armed at init, stall dump gated until progress >= 300, compact drops FIFO_PARK/SPU_HALT
-    let ft = FrontierTrace.new(2u32, 4u64, "scratch/test_ring", true, false, true)
+    let ft = FrontierTrace.new(2u32, 4u64, "scratch/test_ring", FrontierTraceFlags { compact: true, parity_only: false, tsv_enabled: true })
     assert(ft.enabled && ft.armed)
     ft.emit(YZ_FT_FIFO_PARK, 1u32, 0x100u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 100u64)
     ft.emit(YZ_FT_SPU_HALT, 2u32, 0x200u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 101u64)
@@ -576,7 +576,7 @@ test "frontier trace modes filtering wrap binary header and tsv" {
     assert(str_contains(dumped.tsv_text, "parity-flip"))
 
     // Mode 3: dormant until progress >= 300, parity_only filter
-    let ft3 = FrontierTrace.new(3u32, 8u64, "scratch/p3", false, true, false)
+    let ft3 = FrontierTrace.new(3u32, 8u64, "scratch/p3", FrontierTraceFlags { compact: false, parity_only: true, tsv_enabled: false })
     assert(ft3.enabled && !ft3.armed)
     ft3.progress(100u32, 10u64)
     assert(!ft3.armed)

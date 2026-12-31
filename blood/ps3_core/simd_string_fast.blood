@@ -32,6 +32,29 @@ pub fn native_core_find_byte_simd(data: [u8], len: u32, needle: u8) -> i32 {
 
     let needle_v = std.simd.u8x32.splat(needle)
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load(data, i)
+        let m0 = std.simd.boolx32.bitmask(v0 == needle_v)
+        if m0 != 0u32 {
+            return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32()
+        }
+        let v1 = std.simd.u8x32.load(data, i + 32u64)
+        let m1 = std.simd.boolx32.bitmask(v1 == needle_v)
+        if m1 != 0u32 {
+            return (i + 32u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32()
+        }
+        let v2 = std.simd.u8x32.load(data, i + 64u64)
+        let m2 = std.simd.boolx32.bitmask(v2 == needle_v)
+        if m2 != 0u32 {
+            return (i + 64u64 + std.u32.trailing_zeros(m2).to_u64()).to_i32()
+        }
+        let v3 = std.simd.u8x32.load(data, i + 96u64)
+        let m3 = std.simd.boolx32.bitmask(v3 == needle_v)
+        if m3 != 0u32 {
+            return (i + 96u64 + std.u32.trailing_zeros(m3).to_u64()).to_i32()
+        }
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let v0 = std.simd.u8x32.load(data, i)
         let m0 = std.simd.boolx32.bitmask(v0 == needle_v)
@@ -84,6 +107,17 @@ pub fn native_core_ascii_to_lower_simd(src: [u8], mut dst: [u8], len: u32) -> i3
     }
 
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load(src, i)
+        let v1 = std.simd.u8x32.load(src, i + 32u64)
+        let v2 = std.simd.u8x32.load(src, i + 64u64)
+        let v3 = std.simd.u8x32.load(src, i + 96u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v0), mut dst, i)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v1), mut dst, i + 32u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v2), mut dst, i + 64u64)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v3), mut dst, i + 96u64)
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let v0 = std.simd.u8x32.load(src, i)
         let v1 = std.simd.u8x32.load(src, i + 32u64)

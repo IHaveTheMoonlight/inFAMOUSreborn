@@ -191,6 +191,17 @@ pub fn native_spu_rcp_nr_batch_f32x4(
         return -1i32
     }
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.f32x4.load_slice(src, i)
+        let v1 = std.simd.f32x4.load_slice(src, i + 4u64)
+        let v2 = std.simd.f32x4.load_slice(src, i + 8u64)
+        let v3 = std.simd.f32x4.load_slice(src, i + 12u64)
+        std.simd.f32x4.store_slice(spu_fm_rcp_x4(v0), mut dst, i)
+        std.simd.f32x4.store_slice(spu_fm_rcp_x4(v1), mut dst, i + 4u64)
+        std.simd.f32x4.store_slice(spu_fm_rcp_x4(v2), mut dst, i + 8u64)
+        std.simd.f32x4.store_slice(spu_fm_rcp_x4(v3), mut dst, i + 12u64)
+        i += 16u64
+    }
     while i + 4u64 <= n {
         let v = std.simd.f32x4.load_slice(src, i)
         std.simd.f32x4.store_slice(spu_fm_rcp_x4(v), mut dst, i)
@@ -318,6 +329,17 @@ pub fn native_spu_rsqrt_nr_batch_f32x4(
         return -1i32
     }
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.f32x4.load_slice(src, i)
+        let v1 = std.simd.f32x4.load_slice(src, i + 4u64)
+        let v2 = std.simd.f32x4.load_slice(src, i + 8u64)
+        let v3 = std.simd.f32x4.load_slice(src, i + 12u64)
+        std.simd.f32x4.store_slice(spu_fm_rsqrt_x4(v0), mut dst, i)
+        std.simd.f32x4.store_slice(spu_fm_rsqrt_x4(v1), mut dst, i + 4u64)
+        std.simd.f32x4.store_slice(spu_fm_rsqrt_x4(v2), mut dst, i + 8u64)
+        std.simd.f32x4.store_slice(spu_fm_rsqrt_x4(v3), mut dst, i + 12u64)
+        i += 16u64
+    }
     while i + 4u64 <= n {
         let v = std.simd.f32x4.load_slice(src, i)
         std.simd.f32x4.store_slice(spu_fm_rsqrt_x4(v), mut dst, i)
@@ -584,6 +606,17 @@ pub fn native_spu_csflt_batch(
 
     let scale = std.f64.from_bits(((1023u32 - scale_exp).to_u64()) << 52u64)
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.i32x4.load_slice(src_i32, i)
+        let v1 = std.simd.i32x4.load_slice(src_i32, i + 4u64)
+        let v2 = std.simd.i32x4.load_slice(src_i32, i + 8u64)
+        let v3 = std.simd.i32x4.load_slice(src_i32, i + 12u64)
+        std.simd.f32x4.store_slice(spu_fm_csflt_x4(v0, scale), mut dst, i)
+        std.simd.f32x4.store_slice(spu_fm_csflt_x4(v1, scale), mut dst, i + 4u64)
+        std.simd.f32x4.store_slice(spu_fm_csflt_x4(v2, scale), mut dst, i + 8u64)
+        std.simd.f32x4.store_slice(spu_fm_csflt_x4(v3, scale), mut dst, i + 12u64)
+        i += 16u64
+    }
     while i + 4u64 <= n {
         let v = std.simd.i32x4.load_slice(src_i32, i)
         std.simd.f32x4.store_slice(spu_fm_csflt_x4(v, scale), mut dst, i)

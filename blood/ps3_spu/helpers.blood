@@ -141,12 +141,13 @@ pub fn spu_xf(x: f32) -> f32 {
 @inline(always)
 @overflow(wrap)
 pub fn spu_xfv(a: ps3_core.U128) -> ps3_core.U128 {
-    ps3_core.U128 {
-        w0: if (a.w0 & 0x7F800000u32) == 0x7F800000u32 { (a.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w0 },
-        w1: if (a.w1 & 0x7F800000u32) == 0x7F800000u32 { (a.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w1 },
-        w2: if (a.w2 & 0x7F800000u32) == 0x7F800000u32 { (a.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w2 },
-        w3: if (a.w3 & 0x7F800000u32) == 0x7F800000u32 { (a.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w3 },
-    }
+    let bits = u128_to_u32x4(a)
+    let exp_mask = std.simd.u32x4.splat(0x7F800000u32)
+    let sign_mask = std.simd.u32x4.splat(0x80000000u32)
+    let max_fin = std.simd.u32x4.splat(0x7F7FFFFFu32)
+    let nonfinite = (bits & exp_mask) == exp_mask
+    let clamped = (bits & sign_mask) | max_fin
+    u32x4_to_u128(std.simd.u32x4.select(nonfinite, clamped, bits))
 }
 
 @inline(always)
@@ -331,90 +332,101 @@ pub fn spu_fsmb(a: ps3_core.U128) -> ps3_core.U128 {
     spu_fsmbi((a.w0 & 0xFFFFu32).to_i32())
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn cbd_pos(pos: i32) -> ps3_core.U128 {
-    let out: [u8; 16] = [
-        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
-        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
-    ]
-    let p = (pos.to_u32() & 0xFu32).to_u64()
-    out[p] = 0x03u8
-    ps3_core.U128.from_be_bytes(out)
+    let p = pos.to_u32() & 0xFu32
+    let sh = (3u32 - (p & 3u32)) << 3u32
+    let mask = (0xFFu32 << sh) ^ 0xFFFFFFFFu32
+    let repl = 0x03u32 << sh
+    match p >> 2u32 {
+        0u32 => ps3_core.U128 { w0: (0x10111213u32 & mask) | repl, w1: 0x14151617u32, w2: 0x18191A1Bu32, w3: 0x1C1D1E1Fu32 },
+        1u32 => ps3_core.U128 { w0: 0x10111213u32, w1: (0x14151617u32 & mask) | repl, w2: 0x18191A1Bu32, w3: 0x1C1D1E1Fu32 },
+        2u32 => ps3_core.U128 { w0: 0x10111213u32, w1: 0x14151617u32, w2: (0x18191A1Bu32 & mask) | repl, w3: 0x1C1D1E1Fu32 },
+        _ => ps3_core.U128 { w0: 0x10111213u32, w1: 0x14151617u32, w2: 0x18191A1Bu32, w3: (0x1C1D1E1Fu32 & mask) | repl },
+    }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn chd_pos(pos: i32) -> ps3_core.U128 {
-    let out: [u8; 16] = [
-        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
-        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
-    ]
-    let p = (pos.to_u32() & 0xEu32).to_u64()
-    out[p] = 0x02u8
-    out[p + 1u64] = 0x03u8
-    ps3_core.U128.from_be_bytes(out)
+    let p = pos.to_u32() & 0xEu32
+    let sh = if (p & 2u32) == 0u32 { 16u32 } else { 0u32 }
+    let mask = (0xFFFFu32 << sh) ^ 0xFFFFFFFFu32
+    let repl = 0x0203u32 << sh
+    match p >> 2u32 {
+        0u32 => ps3_core.U128 { w0: (0x10111213u32 & mask) | repl, w1: 0x14151617u32, w2: 0x18191A1Bu32, w3: 0x1C1D1E1Fu32 },
+        1u32 => ps3_core.U128 { w0: 0x10111213u32, w1: (0x14151617u32 & mask) | repl, w2: 0x18191A1Bu32, w3: 0x1C1D1E1Fu32 },
+        2u32 => ps3_core.U128 { w0: 0x10111213u32, w1: 0x14151617u32, w2: (0x18191A1Bu32 & mask) | repl, w3: 0x1C1D1E1Fu32 },
+        _ => ps3_core.U128 { w0: 0x10111213u32, w1: 0x14151617u32, w2: 0x18191A1Bu32, w3: (0x1C1D1E1Fu32 & mask) | repl },
+    }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn cwd_pos(pos: i32) -> ps3_core.U128 {
-    let out: [u8; 16] = [
-        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
-        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
-    ]
-    let p = (pos.to_u32() & 0xCu32).to_u64()
-    out[p] = 0x00u8
-    out[p + 1u64] = 0x01u8
-    out[p + 2u64] = 0x02u8
-    out[p + 3u64] = 0x03u8
-    ps3_core.U128.from_be_bytes(out)
+    let p = pos.to_u32() & 0xCu32
+    match p >> 2u32 {
+        0u32 => ps3_core.U128 { w0: 0x00010203u32, w1: 0x14151617u32, w2: 0x18191A1Bu32, w3: 0x1C1D1E1Fu32 },
+        1u32 => ps3_core.U128 { w0: 0x10111213u32, w1: 0x00010203u32, w2: 0x18191A1Bu32, w3: 0x1C1D1E1Fu32 },
+        2u32 => ps3_core.U128 { w0: 0x10111213u32, w1: 0x14151617u32, w2: 0x00010203u32, w3: 0x1C1D1E1Fu32 },
+        _ => ps3_core.U128 { w0: 0x10111213u32, w1: 0x14151617u32, w2: 0x18191A1Bu32, w3: 0x00010203u32 },
+    }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn cdd_pos(pos: i32) -> ps3_core.U128 {
-    let out: [u8; 16] = [
-        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
-        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
-    ]
-    let p = (pos.to_u32() & 0x8u32).to_u64()
-    for k in 0u64..8u64 {
-        out[p + k] = k.to_u8()
+    if (pos.to_u32() & 0x8u32) == 0u32 {
+        ps3_core.U128 { w0: 0x00010203u32, w1: 0x04050607u32, w2: 0x18191A1Bu32, w3: 0x1C1D1E1Fu32 }
+    } else {
+        ps3_core.U128 { w0: 0x10111213u32, w1: 0x14151617u32, w2: 0x00010203u32, w3: 0x04050607u32 }
     }
-    ps3_core.U128.from_be_bytes(out)
 }
 
+@inline
 @overflow(wrap)
 pub fn spu_cbd(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
     cbd_pos((a.w0 + i7.to_u32()).to_i32())
 }
 
+@inline
 @overflow(wrap)
 pub fn spu_chd(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
     chd_pos((a.w0 + i7.to_u32()).to_i32())
 }
 
+@inline
 @overflow(wrap)
 pub fn spu_cwd(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
     cwd_pos((a.w0 + i7.to_u32()).to_i32())
 }
 
+@inline
 @overflow(wrap)
 pub fn spu_cdd(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
     cdd_pos((a.w0 + i7.to_u32()).to_i32())
 }
 
+@inline
 @overflow(wrap)
 pub fn spu_cbx(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     cbd_pos((a.w0 + b.w0).to_i32())
 }
 
+@inline
 @overflow(wrap)
 pub fn spu_chx(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     chd_pos((a.w0 + b.w0).to_i32())
 }
 
+@inline
 @overflow(wrap)
 pub fn spu_cwx(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     cwd_pos((a.w0 + b.w0).to_i32())
 }
 
+@inline
 @overflow(wrap)
 pub fn spu_cdx(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     cdd_pos((a.w0 + b.w0).to_i32())
@@ -690,15 +702,14 @@ pub fn spu_eqv(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_selb(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
-    ps3_core.U128 {
-        w0: (a.w0 & (c.w0 ^ 0xFFFFFFFFu32)) | (b.w0 & c.w0),
-        w1: (a.w1 & (c.w1 ^ 0xFFFFFFFFu32)) | (b.w1 & c.w1),
-        w2: (a.w2 & (c.w2 ^ 0xFFFFFFFFu32)) | (b.w2 & c.w2),
-        w3: (a.w3 & (c.w3 ^ 0xFFFFFFFFu32)) | (b.w3 & c.w3),
-    }
+    let ua = u128_to_u32x4(a)
+    let ub = u128_to_u32x4(b)
+    let uc = u128_to_u32x4(c)
+    let not_c = uc ^ std.simd.u32x4.splat(0xFFFFFFFFu32)
+    u32x4_to_u128((ua & not_c) | (ub & uc))
 }
 
 @inline
@@ -945,26 +956,23 @@ pub fn spu_xswd(a: ps3_core.U128) -> ps3_core.U128 {
 // Comparisons (all-ones / all-zeros per lane)
 // ============================================================================
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn spu_ceq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    ps3_core.U128 {
-        w0: if a.w0 == b.w0 { 0xFFFFFFFFu32 } else { 0u32 },
-        w1: if a.w1 == b.w1 { 0xFFFFFFFFu32 } else { 0u32 },
-        w2: if a.w2 == b.w2 { 0xFFFFFFFFu32 } else { 0u32 },
-        w3: if a.w3 == b.w3 { 0xFFFFFFFFu32 } else { 0u32 },
-    }
+    let av = u128_to_u32x4(a)
+    let bv = u128_to_u32x4(b)
+    let ones = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let zeros = std.simd.u32x4.splat(0u32)
+    u32x4_to_u128(std.simd.u32x4.select(av == bv, ones, zeros))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_ceqi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
-    let m = imm.to_u32()
-    ps3_core.U128 {
-        w0: if a.w0 == m { 0xFFFFFFFFu32 } else { 0u32 },
-        w1: if a.w1 == m { 0xFFFFFFFFu32 } else { 0u32 },
-        w2: if a.w2 == m { 0xFFFFFFFFu32 } else { 0u32 },
-        w3: if a.w3 == m { 0xFFFFFFFFu32 } else { 0u32 },
-    }
+    let av = u128_to_u32x4(a)
+    let ones = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let zeros = std.simd.u32x4.splat(0u32)
+    u32x4_to_u128(std.simd.u32x4.select(av == std.simd.u32x4.splat(imm.to_u32()), ones, zeros))
 }
 
 @inline(always)
@@ -998,26 +1006,23 @@ pub fn spu_ceqbi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
     spu_ceqb(a, spu_splat_u8(imm.to_u8()))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_cgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    ps3_core.U128 {
-        w0: if a.w0.to_i32() > b.w0.to_i32() { 0xFFFFFFFFu32 } else { 0u32 },
-        w1: if a.w1.to_i32() > b.w1.to_i32() { 0xFFFFFFFFu32 } else { 0u32 },
-        w2: if a.w2.to_i32() > b.w2.to_i32() { 0xFFFFFFFFu32 } else { 0u32 },
-        w3: if a.w3.to_i32() > b.w3.to_i32() { 0xFFFFFFFFu32 } else { 0u32 },
-    }
+    let av = u32x4_to_i32x4(u128_to_u32x4(a))
+    let bv = u32x4_to_i32x4(u128_to_u32x4(b))
+    let ones = std.simd.i32x4.splat(-1i32)
+    let zeros = std.simd.i32x4.splat(0i32)
+    u32x4_to_u128(i32x4_to_u32x4(std.simd.i32x4.select(av > bv, ones, zeros)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_cgti(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
-    ps3_core.U128 {
-        w0: if a.w0.to_i32() > imm { 0xFFFFFFFFu32 } else { 0u32 },
-        w1: if a.w1.to_i32() > imm { 0xFFFFFFFFu32 } else { 0u32 },
-        w2: if a.w2.to_i32() > imm { 0xFFFFFFFFu32 } else { 0u32 },
-        w3: if a.w3.to_i32() > imm { 0xFFFFFFFFu32 } else { 0u32 },
-    }
+    let av = u32x4_to_i32x4(u128_to_u32x4(a))
+    let ones = std.simd.i32x4.splat(-1i32)
+    let zeros = std.simd.i32x4.splat(0i32)
+    u32x4_to_u128(i32x4_to_u32x4(std.simd.i32x4.select(av > std.simd.i32x4.splat(imm), ones, zeros)))
 }
 
 @inline(always)
@@ -1051,26 +1056,23 @@ pub fn spu_cgtbi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
     spu_cgtb(a, spu_splat_u8(imm.to_i8().to_u8()))
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn spu_clgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    ps3_core.U128 {
-        w0: if a.w0 > b.w0 { 0xFFFFFFFFu32 } else { 0u32 },
-        w1: if a.w1 > b.w1 { 0xFFFFFFFFu32 } else { 0u32 },
-        w2: if a.w2 > b.w2 { 0xFFFFFFFFu32 } else { 0u32 },
-        w3: if a.w3 > b.w3 { 0xFFFFFFFFu32 } else { 0u32 },
-    }
+    let av = u128_to_u32x4(a)
+    let bv = u128_to_u32x4(b)
+    let ones = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let zeros = std.simd.u32x4.splat(0u32)
+    u32x4_to_u128(std.simd.u32x4.select(av > bv, ones, zeros))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_clgti(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
-    let m = imm.to_u32()
-    ps3_core.U128 {
-        w0: if a.w0 > m { 0xFFFFFFFFu32 } else { 0u32 },
-        w1: if a.w1 > m { 0xFFFFFFFFu32 } else { 0u32 },
-        w2: if a.w2 > m { 0xFFFFFFFFu32 } else { 0u32 },
-        w3: if a.w3 > m { 0xFFFFFFFFu32 } else { 0u32 },
-    }
+    let av = u128_to_u32x4(a)
+    let ones = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let zeros = std.simd.u32x4.splat(0u32)
+    u32x4_to_u128(std.simd.u32x4.select(av > std.simd.u32x4.splat(imm.to_u32()), ones, zeros))
 }
 
 @inline(always)
@@ -1794,41 +1796,50 @@ pub fn spu_mfspr() -> ps3_core.U128 {
 // Doubleword 0 = (w0, w1); Doubleword 1 = (w2, w3).
 // ============================================================================
 
+@inline(always)
 priv fn to_f64x2(v: ps3_core.U128) -> simd<f64, 2> {
     std.simd.f64x2.from_array([v.f64_lane(0u64), v.f64_lane(1u64)])
 }
 
+@inline(always)
 priv fn from_f64x2(s: simd<f64, 2>) -> ps3_core.U128 {
     let a = std.simd.f64x2.to_array(s)
     ps3_core.U128.from_u64s(std.f64.to_bits(a[0]), std.f64.to_bits(a[1]))
 }
 
+@inline
 pub fn spu_dfa(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     from_f64x2(std.simd.f64x2.add(to_f64x2(a), to_f64x2(b)))
 }
 
+@inline
 pub fn spu_dfs(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     from_f64x2(std.simd.f64x2.sub(to_f64x2(a), to_f64x2(b)))
 }
 
+@inline
 pub fn spu_dfm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     from_f64x2(std.simd.f64x2.mul(to_f64x2(a), to_f64x2(b)))
 }
 
+@inline
 pub fn spu_dfma(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
     from_f64x2(std.simd.f64x2.fma(to_f64x2(a), to_f64x2(b), to_f64x2(t)))
 }
 
+@inline
 pub fn spu_dfms(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
     let nt = std.simd.f64x2.neg(to_f64x2(t))
     from_f64x2(std.simd.f64x2.fma(to_f64x2(a), to_f64x2(b), nt))
 }
 
+@inline
 pub fn spu_dfnms(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
     let nb = std.simd.f64x2.neg(to_f64x2(b))
     from_f64x2(std.simd.f64x2.fma(to_f64x2(a), nb, to_f64x2(t)))
 }
 
+@inline
 pub fn spu_dfnma(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
     let sum = std.simd.f64x2.fma(to_f64x2(a), to_f64x2(b), to_f64x2(t))
     from_f64x2(std.simd.f64x2.neg(sum))

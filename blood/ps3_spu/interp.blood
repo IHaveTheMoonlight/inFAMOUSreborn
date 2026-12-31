@@ -697,31 +697,36 @@ priv fn ls_fetch_u32(ls: [u8], pc: u32) -> u32 {
     std.bytes.load_u32_be(ls, pc.to_u64())
 }
 
+// Per-word byte reversal swizzle for SPU LS big-endian quadwords.
+priv const INTERP_BSWAP4: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 @inline(always)
 @overflow(wrap)
 priv fn ls_load_u128(ls: [u8], lsa: u32) -> ps3_core.U128 {
     let a = (lsa & 0x3FFF0u32).to_u64()
-    let v = std.simd.u32x4.load(ls, a)
-    let arr = std.simd.u32x4.to_array(v)
-    ps3_core.U128 {
-        w0: std.u32.swap_bytes(arr[0]),
-        w1: std.u32.swap_bytes(arr[1]),
-        w2: std.u32.swap_bytes(arr[2]),
-        w3: std.u32.swap_bytes(arr[3]),
-    }
+    let bswap = std.simd.u8x16.from_array(INTERP_BSWAP4)
+    let sw = std.simd.u8x16.swizzle(std.simd.u8x16.load(ls, a), bswap)
+    let bytes = std.simd.u8x16.to_array(sw)
+    let arr = std.simd.u32x4.to_array(std.simd.u32x4.load(bytes, 0u64))
+    ps3_core.U128 { w0: arr[0], w1: arr[1], w2: arr[2], w3: arr[3] }
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn ls_store_u128(mut ls: [u8], lsa: u32, val: ps3_core.U128) {
     let a = (lsa & 0x3FFF0u32).to_u64()
-    let v = std.simd.u32x4.from_array([
-        std.u32.swap_bytes(val.w0),
-        std.u32.swap_bytes(val.w1),
-        std.u32.swap_bytes(val.w2),
-        std.u32.swap_bytes(val.w3),
-    ])
-    std.simd.u32x4.store(v, mut ls, a)
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(
+        std.simd.u32x4.from_array([val.w0, val.w1, val.w2, val.w3]),
+        mut tmp,
+        0u64,
+    )
+    let bswap = std.simd.u8x16.from_array(INTERP_BSWAP4)
+    let sw = std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0u64), bswap)
+    std.simd.u8x16.store(sw, mut ls, a)
 }
 
 @inline

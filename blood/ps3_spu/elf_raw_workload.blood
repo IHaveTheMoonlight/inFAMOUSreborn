@@ -34,6 +34,13 @@ priv fn raw_copy_bytes_simd(
         std.simd.u8x32.store(v3, mut dst, dst_off + i + 96u64)
         i += 128u64
     }
+    while i + 64u64 <= len {
+        let v0 = std.simd.u8x32.load(src, src_off + i)
+        let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + i)
+        std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
+        i += 64u64
+    }
     while i + 32u64 <= len {
         let v = std.simd.u8x32.load(src, src_off + i)
         std.simd.u8x32.store(v, mut dst, dst_off + i)
@@ -65,6 +72,11 @@ priv fn raw_zero_bytes_simd(mut dst: [u8], dst_off: u64, len: u64) {
         std.simd.u8x32.store(z32, mut dst, dst_off + i + 64u64)
         std.simd.u8x32.store(z32, mut dst, dst_off + i + 96u64)
         i += 128u64
+    }
+    while i + 64u64 <= len {
+        std.simd.u8x32.store(z32, mut dst, dst_off + i)
+        std.simd.u8x32.store(z32, mut dst, dst_off + i + 32u64)
+        i += 64u64
     }
     while i + 32u64 <= len {
         std.simd.u8x32.store(z32, mut dst, dst_off + i)
@@ -128,6 +140,22 @@ priv fn raw_vm_write_from_ls(
     if len == 0u64 {
         return
     }
+    // Invalidate a matching reservation once for the full write range.
+    if vm.reservation_valid {
+        let res_line = vm.reservation_addr & 0xFFFFFF80u32
+        let first_line = dst_ea & 0xFFFFFF80u32
+        let last_addr = dst_ea.wrapping_add(len.to_u32()).wrapping_sub(1u32)
+        let last_line = last_addr & 0xFFFFFF80u32
+        let hit = if first_line <= last_line {
+            res_line >= first_line && res_line <= last_line
+        } else {
+            res_line >= first_line || res_line <= last_line
+        }
+        if hit {
+            vm.reservation_valid = false
+            vm.reservation_epoch = vm.reservation_epoch + 1u64
+        }
+    }
     let rem = len
     let cur = dst_ea
     let src = lsa_off
@@ -139,21 +167,6 @@ priv fn raw_vm_write_from_ls(
         let slot = vm.ensure_chunk(ci)
         let chunk = vm.chunks[slot].items.slice_mut(off, off + n)
         raw_copy_bytes_simd(mut chunk, 0u64, ls, src, n)
-        if vm.reservation_valid {
-            let res_line = vm.reservation_addr & 0xFFFFFF80u32
-            let first_line = cur & 0xFFFFFF80u32
-            let last_addr = (cur + n.to_u32()).wrapping_sub(1u32)
-            let last_line = last_addr & 0xFFFFFF80u32
-            let hit = if first_line <= last_line {
-                res_line >= first_line && res_line <= last_line
-            } else {
-                res_line >= first_line || res_line <= last_line
-            }
-            if hit {
-                vm.reservation_valid = false
-                vm.reservation_epoch = vm.reservation_epoch + 1u64
-            }
-        }
         cur = cur + n.to_u32()
         src = src + n
         rem = rem - n
@@ -416,9 +429,10 @@ pub fn spu_lifted_thread_setup(
 
 @budget(max_heap_allocs: 0)
 pub fn spu_classify_stop(spu: ps3_cpu_state.SpuContext) -> SpuLiftedThreadResult {
+    let exit_code = spu.gpr[3].w0.to_i32()
     if (spu.status & ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT) != 0u32 {
         return SpuLiftedThreadResult {
-            exit_status: spu.gpr[3].w0.to_i32(),
+            exit_status: exit_code,
             group_exit: false,
             group_status: 0i32,
             faulted: true,
@@ -428,13 +442,13 @@ pub fn spu_classify_stop(spu: ps3_cpu_state.SpuContext) -> SpuLiftedThreadResult
         return SpuLiftedThreadResult {
             exit_status: 0i32,
             group_exit: true,
-            group_status: spu.gpr[3].w0.to_i32(),
+            group_status: exit_code,
             faulted: false,
         }
     }
     if spu.stop_code == SPU_STOP_THREAD_EXIT || spu.stop_code == 0u32 {
         return SpuLiftedThreadResult {
-            exit_status: spu.gpr[3].w0.to_i32(),
+            exit_status: exit_code,
             group_exit: false,
             group_status: 0i32,
             faulted: false,
@@ -632,9 +646,10 @@ pub fn RawSpuManager.image_load_from_vm(
 priv fn raw_slot_index(ea: u32) -> Option<(u64, u32)> {
     let off = ea - SPU_RAW_BASE
     if off >= SPU_RAW_SPAN { return .None }
-    let n = off / SPU_RAW_STRIDE
+    // SPU_RAW_STRIDE is 0x100000 (1 MiB): shift/mask replaces div/mul.
+    let n = off >> 20u32
     if n >= SPU_RAW_COUNT { return .None }
-    let reg_off = off - n * SPU_RAW_STRIDE
+    let reg_off = off & (SPU_RAW_STRIDE - 1u32)
     .Some((n.to_u64(), reg_off))
 }
 

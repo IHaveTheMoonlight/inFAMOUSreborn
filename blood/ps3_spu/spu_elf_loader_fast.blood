@@ -94,6 +94,13 @@ priv fn spu_elf_f_copy_u8x16(
         std.simd.u8x32.store(v3, mut dst, dst_off + i + 96u64)
         i += 128u64
     }
+    while i + 64u64 <= len {
+        let v0 = std.simd.u8x32.load(src, src_off + i)
+        let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + i)
+        std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
+        i += 64u64
+    }
     while i + 32u64 <= len {
         let v = std.simd.u8x32.load(src, src_off + i)
         std.simd.u8x32.store(v, mut dst, dst_off + i)
@@ -124,6 +131,11 @@ priv fn spu_elf_f_zero_bytes(mut dst: [u8], dst_off: u64, len: u64) {
         std.simd.u8x32.store(z32, mut dst, dst_off + i + 64u64)
         std.simd.u8x32.store(z32, mut dst, dst_off + i + 96u64)
         i += 128u64
+    }
+    while i + 64u64 <= len {
+        std.simd.u8x32.store(z32, mut dst, dst_off + i)
+        std.simd.u8x32.store(z32, mut dst, dst_off + i + 32u64)
+        i += 64u64
     }
     while i + 32u64 <= len {
         std.simd.u8x32.store(z32, mut dst, dst_off + i)

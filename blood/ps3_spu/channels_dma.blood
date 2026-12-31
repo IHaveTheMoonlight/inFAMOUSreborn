@@ -231,6 +231,50 @@ pub fn spu_channel_is_mfc(ch: u32) -> bool {
 
 @inline(always)
 @overflow(wrap)
+priv fn mfc_simd_copy_bytes(
+    mut dst: [u8],
+    dst_off: u64,
+    src: [u8],
+    src_off: u64,
+    len: u64,
+) {
+    let i: u64 = 0u64
+    while i + 128u64 <= len {
+        let v0 = std.simd.u8x32.load(src, src_off + i)
+        let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+        let v2 = std.simd.u8x32.load(src, src_off + i + 64u64)
+        let v3 = std.simd.u8x32.load(src, src_off + i + 96u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + i)
+        std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
+        std.simd.u8x32.store(v2, mut dst, dst_off + i + 64u64)
+        std.simd.u8x32.store(v3, mut dst, dst_off + i + 96u64)
+        i += 128u64
+    }
+    while i + 64u64 <= len {
+        let v0 = std.simd.u8x32.load(src, src_off + i)
+        let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + i)
+        std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
+        i += 64u64
+    }
+    while i + 32u64 <= len {
+        let v = std.simd.u8x32.load(src, src_off + i)
+        std.simd.u8x32.store(v, mut dst, dst_off + i)
+        i += 32u64
+    }
+    while i + 16u64 <= len {
+        let v = std.simd.u8x16.load(src, src_off + i)
+        std.simd.u8x16.store(v, mut dst, dst_off + i)
+        i += 16u64
+    }
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn copy_line_128(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64) {
     let v0 = std.simd.u8x32.load(src, src_off)
     let v1 = std.simd.u8x32.load(src, src_off + 32u64)
@@ -330,17 +374,20 @@ priv fn mfc_ea_range_mapped(vm: ps3_vm.GuestVm, ea: u32, size: u32) -> bool {
     let last = ea + size - 1u32
     let p0 = ea >> 16u32
     let p1 = last >> 16u32
-    for p in p0..=p1 {
-        if !vm.is_mapped(p << 16u32) {
-            return false
-        }
+    // All callers transfer at most one MFC_MAX_DMA_SIZE (16 KiB) line, so the
+    // range spans at most two 64 KiB VM chunks. Avoid the generic page loop.
+    if !vm.is_mapped(p0 << 16u32) {
+        return false
+    }
+    if p1 != p0 && !vm.is_mapped(p1 << 16u32) {
+        return false
     }
     true
 }
 
 @inline
 @overflow(wrap)
-priv fn mfc_line_matches_snapshot(vm: ps3_vm.GuestVm, ea: u32, snap: [u8; 128]) -> bool {
+priv fn mfc_line_matches_snapshot(vm: ps3_vm.GuestVm, ea: u32, snap: [u8]) -> bool {
     let chunk_off = (ea & ps3_vm.VM_CHUNK_MASK).to_u64()
     if chunk_off + 128u64 <= ps3_vm.VM_CHUNK_SIZE {
         let slot = vm.page_dir[(ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
@@ -359,7 +406,7 @@ priv fn mfc_line_matches_snapshot(vm: ps3_vm.GuestVm, ea: u32, snap: [u8; 128]) 
 
 @inline(always)
 @overflow(wrap)
-priv fn line_128_eq_pair(a: [u8; 128], b: [u8; 128]) -> bool {
+priv fn line_128_eq_pair(a: [u8], b: [u8]) -> bool {
     line_128_eq_chunk(a, 0u64, b)
 }
 
@@ -433,12 +480,12 @@ priv fn mfc_do_transfer(
         let slot_idx = slot.to_u64()
         if mfc_is_get(cmd) {
             let src = vm.chunks[slot_idx].view_of()
-            std.buf.copy_from_slice(mut spu.ls.items, ls_base, src, chunk_off, sz)
+            mfc_simd_copy_bytes(mut spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE), ls_base, src, chunk_off, sz)
             rt.dma_get_count = rt.dma_get_count + 1u64
             rt.dma_get_bytes = rt.dma_get_bytes + sz
         } else if mfc_is_put(cmd) {
             let src = spu.ls.view_of()
-            std.buf.copy_from_slice(mut vm.chunks[slot_idx].items, chunk_off, src, ls_base, sz)
+            mfc_simd_copy_bytes(mut vm.chunks[slot_idx].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE), chunk_off, src, ls_base, sz)
             invalidate_vm_reservation_range(mut vm, ea, size)
             rt.dma_put_count = rt.dma_put_count + 1u64
             rt.dma_put_bytes = rt.dma_put_bytes + sz
@@ -462,7 +509,7 @@ priv fn mfc_do_transfer(
             let n = if rem < avail { rem } else { avail }
             let s = vm.page_dir[(cur_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()].to_u64()
             let src = vm.chunks[s].view_of()
-            std.buf.copy_from_slice(mut spu.ls.items, ls_base + done, src, coff, n)
+            mfc_simd_copy_bytes(mut spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE), ls_base + done, src, coff, n)
             cur_ea = cur_ea + n.to_u32()
             done = done + n
             rem = rem - n
@@ -476,7 +523,7 @@ priv fn mfc_do_transfer(
             let avail = ps3_vm.VM_CHUNK_SIZE - coff
             let n = if rem < avail { rem } else { avail }
             let s = vm.page_dir[(cur_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()].to_u64()
-            std.buf.copy_from_slice(mut vm.chunks[s].items, coff, src, ls_base + done, n)
+            mfc_simd_copy_bytes(mut vm.chunks[s].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE), coff, src, ls_base + done, n)
             cur_ea = cur_ea + n.to_u32()
             done = done + n
             rem = rem - n
@@ -758,6 +805,7 @@ pub fn mfc_execute_cmd(
 // Lost-Reservation Poll (raises SPU_EVENT_LR on external write to reserved line)
 // ============================================================================
 
+@inline(always)
 @overflow(wrap)
 pub fn spu_poll_reservation_lost(
     mut spu: ps3_cpu_state.SpuContext,
@@ -780,25 +828,25 @@ pub fn spu_poll_reservation_lost(
 // External Host <-> SPU Mailbox & Signal Helpers
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_in_mbox_push(mut spu: ps3_cpu_state.SpuContext, val: u32) -> bool {
     spu.ch_in_mbox.push(val)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_out_mbox_pop(mut spu: ps3_cpu_state.SpuContext) -> Option<u32> {
     spu.ch_out_mbox.pop()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_out_intr_mbox_pop(mut spu: ps3_cpu_state.SpuContext) -> Option<u32> {
     spu.ch_out_intr_mbox.pop()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_sig_push(mut spu: ps3_cpu_state.SpuContext, which: u32, val: u32) -> bool {
     if which == 0u32 {
@@ -812,7 +860,7 @@ pub fn spu_sig_push(mut spu: ps3_cpu_state.SpuContext, which: u32, val: u32) -> 
 // SPU Channel Write / Read / Count (spu_wrch, spu_rdch, spu_rchcnt)
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_wrch_at(
     mut spu: ps3_cpu_state.SpuContext,
@@ -859,7 +907,7 @@ pub fn spu_wrch_at(
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_wrch(
     mut spu: ps3_cpu_state.SpuContext,
@@ -871,7 +919,7 @@ pub fn spu_wrch(
     spu_wrch_at(mut spu, mut rt, mut vm, channel, value, rt.now_ns)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_rdch_at(
     mut spu: ps3_cpu_state.SpuContext,
@@ -931,7 +979,7 @@ pub fn spu_rdch_at(
     spu_pref_u32(v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_rdch(
     mut spu: ps3_cpu_state.SpuContext,
@@ -942,7 +990,7 @@ pub fn spu_rdch(
     spu_rdch_at(mut spu, mut rt, vm, channel, rt.now_ns)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_rchcnt(
     mut spu: ps3_cpu_state.SpuContext,

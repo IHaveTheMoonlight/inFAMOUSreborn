@@ -30,8 +30,7 @@ const MFC_DMA_FAST_ADDR_LIMIT: u64 = 0x100000000u64
 // Portable 16-byte aligned copy
 //
 // Copies `size_bytes` from `src[src_off..]` to `dst[dst_off..]` using a 4x
-// unrolled 64-byte u8x16 loop, a 16-byte loop, and a scalar tail.  Returns the
-// copied byte count (0..=16384), or -1 on out-of-bounds / unsupported size.
+// unrolled 128-byte u8x32 loop, 64/32/16-byte loops, and a scalar tail.
 // ----------------------------------------------------------------------------
 
 @inline(always)
@@ -54,6 +53,13 @@ priv fn mfc_fast_copy_bytes(
         std.simd.u8x32.store(v2, mut dst, d + i + 64u64)
         std.simd.u8x32.store(v3, mut dst, d + i + 96u64)
         i += 128u64
+    }
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x32.load(src, s + i)
+        let v1 = std.simd.u8x32.load(src, s + i + 32u64)
+        std.simd.u8x32.store(v0, mut dst, d + i)
+        std.simd.u8x32.store(v1, mut dst, d + i + 32u64)
+        i += 64u64
     }
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load(src, s + i)
@@ -183,8 +189,9 @@ pub fn native_spu_mfc_exec_get_list(
     let i: u32 = 0u32
     let entry_off = list_lsa.to_u64()
     while i < num_entries {
-        let size_and_flags = std.bytes.load_u32_be(ls, entry_off)
-        let eal = std.bytes.load_u32_be(ls, entry_off + 4u64)
+        let ent = std.bytes.load_u64_be(ls, entry_off)
+        let size_and_flags = (ent >> 32u64).to_u32()
+        let eal = ent.to_u32()
         let xfer_size = size_and_flags & 0x7FFFu32
         let stall_notify = (size_and_flags >> 31u32) != 0u32
 
@@ -262,8 +269,9 @@ pub fn native_spu_mfc_exec_put_list(
     let i: u32 = 0u32
     let entry_off = list_lsa.to_u64()
     while i < num_entries {
-        let size_and_flags = std.bytes.load_u32_be(ls, entry_off)
-        let eal = std.bytes.load_u32_be(ls, entry_off + 4u64)
+        let ent = std.bytes.load_u64_be(ls, entry_off)
+        let size_and_flags = (ent >> 32u64).to_u32()
+        let eal = ent.to_u32()
         let xfer_size = size_and_flags & 0x7FFFu32
         let stall_notify = (size_and_flags >> 31u32) != 0u32
 

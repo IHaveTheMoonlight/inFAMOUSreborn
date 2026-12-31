@@ -138,6 +138,11 @@ priv fn nk_fill_bytes_simd(
         std.simd.u8x32.store_slice(pat32, mut dst, pos + 96u64)
         pos += 128u64
     }
+    while pos + 64u64 <= byte_len {
+        std.simd.u8x32.store_slice(pat32, mut dst, pos)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 32u64)
+        pos += 64u64
+    }
     while pos + 32u64 <= byte_len {
         std.simd.u8x32.store_slice(pat32, mut dst, pos)
         pos += 32u64
@@ -519,8 +524,7 @@ pub fn spu_nk_e3D90_4210(mut ctx: ps3_cpu_state.SpuContext) -> bool {
         let c = cnt[b.to_u64()].to_u32()
         offs[b.to_u64()] = running
         running = running + c
-        ls[hb] = (running >> 8u32).to_u8()
-        ls[hb + 1u64] = running.to_u8()
+        std.bytes.store_u16_be_slice(mut ls, hb, running.to_u16())
         hb += 2u64
         b = b + 1u32
     }
@@ -538,10 +542,12 @@ pub fn spu_nk_e3D90_4210(mut ctx: ps3_cpu_state.SpuContext) -> bool {
             cur_idx = offs[k.to_u64()]
             dst = out_base + cur_idx.to_u64() * 12u64
         }
-        let v_lo = ps3_core.read_be_u64(ls, src + 4u64)
-        let v_hi = ps3_core.read_be_u32(ls, src + 12u64)
-        ps3_core.write_be_u64(mut ls, dst, v_lo)
-        ps3_core.write_be_u32(mut ls, dst + 8u64, v_hi)
+        // Payload is copied verbatim; native-width little-endian load/store
+        // pairs round-trip identical bytes without four endian swaps.
+        let v_lo = std.bytes.load_u64_le(ls, src + 4u64)
+        let v_hi = std.bytes.load_u32_le(ls, src + 12u64)
+        std.bytes.store_u64_le_slice(mut ls, dst, v_lo)
+        std.bytes.store_u32_le_slice(mut ls, dst + 8u64, v_hi)
         cur_idx = cur_idx + 1u32
         src += 16u64
         dst += 12u64

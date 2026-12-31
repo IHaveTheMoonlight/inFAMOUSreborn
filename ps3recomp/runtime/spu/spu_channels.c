@@ -521,7 +521,11 @@ static inline __attribute__((always_inline)) uint64_t spu_line_eq_diff32_128(
 static __attribute__((noinline)) void spu_ch_dma_copy_large(uint8_t* d, const uint8_t* s, uint32_t n)
 {
     if (__builtin_expect((n & 15u) == 0u, 1)) {
+#if defined(SPU_DMA_COPY_OLD)
         spu_dma_copy(d, s, n);
+#else
+        spu_dma_copy_large(d, s, n);   /* n > 128 (caller's <=128 path is inline) */
+#endif
         return;
     }
     uint32_t off = 0u;
@@ -2552,18 +2556,75 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_get_fast(
     spu_wrch_mfc_cmd_slow(ctx, v);
 }
 static __attribute__((noinline)) void spu_wrch_mfc_plain_put_span_fast(
-    spu_context* ctx, uint32_t v, uint32_t ea, uint32_t sz, uint32_t a0, uint32_t a1)
+    spu_context* ctx, uint32_t v)
 {
     extern uint8_t g_vm_page_bitmap[65536 / 8];
-    if (__builtin_expect(!spu_ch_range_reserved_fast(a0, a1), 1) &&
-        __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
-        const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
-        spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
-        spu_seq_cst_fence();
-        const int need_notify = spu_ch_range_reserved_fast(a0, a1);
-        if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0))
-            spu_put_post_copy_slow(ctx, ea, sz, a0, a1, need_notify);
-        return;
+    {
+        const uint32_t ea = ctx->mfc_eal;
+        const uint32_t sz = ctx->mfc_size;
+        const uint32_t a0 = ea & ~127u;
+        const uint32_t a1 = (ea + sz - 1u) & ~127u;
+        if (__builtin_expect(!spu_ch_range_reserved_multi(a0, a1), 1)) {
+            const uint32_t cea = ctx->mfc_eal;
+            const uint32_t csz = ctx->mfc_size;
+            if (__builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, cea, csz), 1)) {
+                const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
+                if (__builtin_expect(csz <= 128u, 1))
+                    spu_dma_copy(vm_base + cea, ctx->ls + m_lsa, csz);
+                else
+                    spu_ch_dma_copy_large(vm_base + cea, ctx->ls + m_lsa, csz);
+                spu_seq_cst_fence();
+                const uint32_t ea2 = ctx->mfc_eal;
+                const uint32_t sz2 = ctx->mfc_size;
+                const uint32_t b0 = ea2 & ~127u;
+                const uint32_t b1 = (ea2 + sz2 - 1u) & ~127u;
+                const int need_notify = spu_ch_range_reserved_multi(b0, b1);
+                if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0)) {
+                    const uint32_t ea3 = ctx->mfc_eal;
+                    const uint32_t sz3 = ctx->mfc_size;
+                    spu_put_post_copy_slow(ctx, ea3, sz3, ea3 & ~127u,
+                                           (ea3 + sz3 - 1u) & ~127u, need_notify);
+                }
+                return;
+            }
+        }
+    }
+    spu_wrch_mfc_cmd_slow(ctx, v);
+}
+/* Pass-8: >128 B PUT spans always occupy at least two lines and use the
+ * out-of-line large-copy loop; keep them out of the <=128 B cross-line helper
+ * so neither path carries the other's frame or spills. Reloading EA/size from
+ * ctx after the copy keeps only ctx/v live across the helper call. */
+static __attribute__((noinline)) void spu_wrch_mfc_plain_put_large_fast(
+    spu_context* ctx, uint32_t v)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    {
+        const uint32_t ea = ctx->mfc_eal;
+        const uint32_t sz = ctx->mfc_size;
+        const uint32_t a0 = ea & ~127u;
+        const uint32_t a1 = (ea + sz - 1u) & ~127u;
+        if (__builtin_expect(!spu_ch_range_reserved_multi(a0, a1), 1)) {
+            const uint32_t cea = ctx->mfc_eal;
+            const uint32_t csz = ctx->mfc_size;
+            if (__builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, cea, csz), 1)) {
+                const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
+                spu_ch_dma_copy_large(vm_base + cea, ctx->ls + m_lsa, csz);
+                spu_seq_cst_fence();
+                const uint32_t ea2 = ctx->mfc_eal;
+                const uint32_t sz2 = ctx->mfc_size;
+                const uint32_t b0 = ea2 & ~127u;
+                const uint32_t b1 = (ea2 + sz2 - 1u) & ~127u;
+                const int need_notify = spu_ch_range_reserved_multi(b0, b1);
+                if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0)) {
+                    const uint32_t ea3 = ctx->mfc_eal;
+                    const uint32_t sz3 = ctx->mfc_size;
+                    spu_put_post_copy_slow(ctx, ea3, sz3, ea3 & ~127u,
+                                           (ea3 + sz3 - 1u) & ~127u, need_notify);
+                }
+                return;
+            }
+        }
     }
     spu_wrch_mfc_cmd_slow(ctx, v);
 }
@@ -2581,7 +2642,8 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_put_fast(
          * validated ea + sz <= 2^32), but keeping it lets the compiler fold
          * the inlined spu_dma_copy's n <= 128 check here. */
         if (__builtin_expect(a0 != a1 || sz > 128u, 0)) {
-            spu_wrch_mfc_plain_put_span_fast(ctx, v, ea, sz, a0, a1);
+            if (sz > 128u) spu_wrch_mfc_plain_put_large_fast(ctx, v);
+            else spu_wrch_mfc_plain_put_span_fast(ctx, v);
             return;
         }
         if (__builtin_expect(!spu_ch_line_reserved_fast(a0), 1) &&
@@ -3258,8 +3320,9 @@ static __attribute__((noinline)) u128 spu_rdch_cfg0(spu_context* ctx, uint32_t c
     spu_ch_cfg_init();
     return spu_rdch(ctx, channel);
 }
-static __attribute__((noinline)) u128 spu_rddec_slow(spu_context* ctx)
+static __attribute__((noinline)) u128 spu_rddec_slow(spu_context* ctx, uint32_t cfg)
 {
+    (void)cfg;
     uint64_t now = spu_host_ns();
     if (__builtin_expect(!ctx->dec_base_ns, 0)) ctx->dec_base_ns = now;
     uint64_t elapsed = now - ctx->dec_base_ns;
@@ -3274,12 +3337,22 @@ static __attribute__((noinline)) u128 spu_rdch_eventstat_slow(spu_context* ctx, 
     return spu_rdch_slow(ctx, SPU_RdEventStat);
 }
 
+/* Tail-call the out-of-line slow helpers under clang on non-Windows targets:
+ * otherwise clang merges their full-width u128 return into the fast paths'
+ * zero-high-half epilogue and emits an unconditional `push %rax` stack-
+ * alignment frame on every rdch. The Win64/ThinLTO indirect-return hazard
+ * noted below only applies to clang-cl, so keep the attribute off Windows. */
+#if defined(__clang__) && !defined(_WIN32) && !defined(_MSC_VER)
+#  define SPU_RDCH_TAIL(expr) __attribute__((musttail)) return expr
+#else
+#  define SPU_RDCH_TAIL(expr) return expr
+#endif
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
     /* MFC status reads only touch spu_context fields (mfc_channel_read ignores mfc).
      * Skip LANEPROF rdtsc, spu_ch_wait, channel_is_mfc and mfc_for when no trace is active. */
     const uint32_t cfg = (uint32_t)spu_ch_load_int(&s_spu_ch_cfg);
-    if (__builtin_expect(cfg == 0u, 0)) return spu_rdch_cfg0(ctx, channel);
+    if (__builtin_expect(cfg == 0u, 0)) SPU_RDCH_TAIL(spu_rdch_cfg0(ctx, channel));
     if (__builtin_expect((cfg & SPU_CH_CFG_RDCH_FAST) != 0u, 1)) {
         /* Split the fast reads into small channel ranges instead of one dense
          * 8..27 if-chain, so both GCC and clang keep this a direct compare tree
@@ -3305,7 +3378,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
                     return spu_ch_ret_u32(ctx->decrementer - ticks);
                 }
 #endif
-                return spu_rddec_slow(ctx);
+                SPU_RDCH_TAIL(spu_rddec_slow(ctx, cfg));
             }
         } else {
             /* SPU_RdEventStat and the producer-fed mailbox/signal reads were still
@@ -3317,7 +3390,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             if (channel == SPU_RdEventStat) {
                 if (__builtin_expect(!lp_on, 1)) {
                     if (__builtin_expect((ctx->event_mask & 0x400u) != 0u && ctx->resv_valid != 0, 0))
-                        return spu_rdch_eventstat_slow(ctx, cfg);
+                        SPU_RDCH_TAIL(spu_rdch_eventstat_slow(ctx, cfg));
                     if (__builtin_expect(!spu_ch_block_active(cfg) ||
                                          (ctx->event_status & ctx->event_mask) != 0u, 1))
                         return spu_ch_ret_u32(ctx->event_status);
@@ -3339,9 +3412,10 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             }
         }
     }
-    /* Do NOT use __attribute__((musttail)) here (same Win64 x64 indirect u128
-     * return-value + ThinLTO inliner hazard as spu_wrch above). */
-    return spu_rdch_slow(ctx, channel);
+    /* Win64 keeps the plain tail call: do NOT use __attribute__((musttail))
+     * here (same clang-cl indirect u128 return-value + ThinLTO inliner hazard
+     * as spu_wrch above); SPU_RDCH_TAIL is empty there. */
+    SPU_RDCH_TAIL(spu_rdch_slow(ctx, channel));
 }
 static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel)
 {

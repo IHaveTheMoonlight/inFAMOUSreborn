@@ -104,6 +104,11 @@ priv fn sw_fill_row(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i3
             r, g, b, 255u8, r, g, b, 255u8,
         ])
         let i: u64 = 0u64
+        while i + 64u64 <= nbytes {
+            std.simd.u8x32.store(pat, mut dst, base + i)
+            std.simd.u8x32.store(pat, mut dst, base + i + 32u64)
+            i += 64u64
+        }
         while i + 32u64 <= nbytes {
             std.simd.u8x32.store(pat, mut dst, base + i)
             i += 32u64
@@ -128,6 +133,21 @@ priv fn sw_fill_row(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i3
     let r127 = std.simd.u32x8.splat(0x007F007Fu32)
     let alpha_ff = std.simd.u32x8.splat(0xFF000000u32)
     let i: u64 = 0u64
+    while i + 64u64 <= nbytes {
+        let dv0 = std.simd.u32x8.load(dst, base + i)
+        let ev_t0 = (src8 & mask_ev) * a8 + (dv0 & mask_ev) * inv8 + r127
+        let ev_q0 = ((ev_t0 + ones + ((ev_t0 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t0 = ((src8 >> 8u32) & mask_ev) * a8 + ((dv0 >> 8u32) & mask_ev) * inv8 + r127
+        let od_q0 = ((od_t0 + ones + ((od_t0 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q0 | (od_q0 << 8u32) | alpha_ff, mut dst, base + i)
+        let dv1 = std.simd.u32x8.load(dst, base + i + 32u64)
+        let ev_t1 = (src8 & mask_ev) * a8 + (dv1 & mask_ev) * inv8 + r127
+        let ev_q1 = ((ev_t1 + ones + ((ev_t1 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        let od_t1 = ((src8 >> 8u32) & mask_ev) * a8 + ((dv1 >> 8u32) & mask_ev) * inv8 + r127
+        let od_q1 = ((od_t1 + ones + ((od_t1 >> 8u32) & mask_ev)) >> 8u32) & mask_ev
+        std.simd.u32x8.store(ev_q1 | (od_q1 << 8u32) | alpha_ff, mut dst, base + i + 32u64)
+        i += 64u64
+    }
     while i + 32u64 <= nbytes {
         let dv = std.simd.u32x8.load(dst, base + i)
         let ev_t = (src8 & mask_ev) * a8 + (dv & mask_ev) * inv8 + r127

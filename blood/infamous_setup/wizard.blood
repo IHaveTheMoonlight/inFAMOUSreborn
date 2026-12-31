@@ -321,15 +321,35 @@ priv fn wz_set_input(mut st: WizardState, which: i32, val: str) needs { std.sys.
 }
 
 priv fn wz_quote_win_arg(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    let raw: [u8] = s
+    let n = raw.len()
+    let b = std.bytes.Bytes.with_capacity(n + 4u64)
     b.push_byte('"')
-    for i in 0u64..s.len() {
-        let ch = s.byte(i)
-        if ch == '"' {
+    let quote_v = std.simd.u8x32.splat(34u8)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(raw, i)
+            let mask = std.simd.boolx32.bitmask(v == quote_v)
+            if mask == 0u32 {
+                b.push_bytes(raw[i..(i + 32u64)])
+                i += 32u64
+                continue
+            }
+            let stop = i + std.u32.trailing_zeros(mask).to_u64()
+            if stop > i {
+                b.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+        }
+        let ch = raw[i]
+        if ch == 34u8 {
             b.push_str("\\\"")
         } else {
             b.push_byte(ch)
         }
+        i += 1u64
     }
     b.push_byte('"')
     b.into_str_lossy()
@@ -393,6 +413,30 @@ priv fn wz_parse_ninja_line(mut st: WizardState, line: str) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn wz_last_newline_end(text: str) -> u64 {
+    let raw: [u8] = text
+    let n = raw.len()
+    let nl_v = std.simd.u8x32.splat(10u8)
+    let i = n
+    while i >= 32u64 {
+        let start = i - 32u64
+        let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, start) == nl_v)
+        if mask != 0u32 {
+            return start + (31u32 - std.u32.leading_zeros(mask)).to_u64() + 1u64
+        }
+        i = start
+    }
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == 10u8 {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
 priv fn wz_pump_log_file(mut st: WizardState) needs { std.sys.Fs } {
     if st.log_file.len() == 0u64 { return }
     let data = std.sys.Fs.read(st.log_file) catch { std.sys.IoError { .. } => return }
@@ -401,18 +445,8 @@ priv fn wz_pump_log_file(mut st: WizardState) needs { std.sys.Fs } {
     slice_b.push_bytes(data[st.log_byte_pos..data.len()])
     let text = slice_b.into_str_lossy()
     // Only consume up to the last newline so partial lines aren't split.
-    let last_nl: u64 = 0u64
-    let has_nl = false
-    let ti = text.len()
-    while ti > 0u64 {
-        ti -= 1u64
-        if text.byte(ti) == '\n' {
-            last_nl = ti + 1u64
-            has_nl = true
-            break
-        }
-    }
-    if !has_nl { return }
+    let last_nl = wz_last_newline_end(text)
+    if last_nl == 0u64 { return }
     st.log_byte_pos += last_nl
     let chunk: str = text[0u64..last_nl]
     let lines = std.text.lines(chunk)

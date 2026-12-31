@@ -215,23 +215,54 @@ priv fn Parser.starts_with(p: Parser, lit: str) -> bool {
     infamous_installer.util.bytes_eq(p.bytes.view_of()[p.pos..(p.pos + llen)], lraw)
 }
 
+@budget(max_heap_allocs: 0)
 priv fn Parser.ws(mut p: Parser) {
-    while p.peek() is .Some(c) {
-        if c == ' ' || c == '\t' || c == '\r' {
-            let _ = p.bump()
+    let src = p.bytes.view_of()
+    let n = src.len()
+    let space_v = std.simd.u8x32.splat(32u8)
+    let tab_v = std.simd.u8x32.splat(9u8)
+    let cr_v = std.simd.u8x32.splat(13u8)
+    let i = p.pos
+    while i < n {
+        if i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let ws = (v == space_v) | (v == tab_v) | (v == cr_v)
+            let nonws = std.simd.boolx32.bitmask(ws) ^ 0xFFFFFFFFu32
+            if nonws == 0u32 {
+                i += 32u64
+                continue
+            }
+            i += std.u32.trailing_zeros(nonws).to_u64()
+            break
+        }
+        let c = src[i]
+        if c == 32u8 || c == 9u8 || c == 13u8 {
+            i += 1u64
         } else {
             break
         }
     }
+    p.pos = i
 }
 
+@budget(max_heap_allocs: 0)
 priv fn Parser.comment(mut p: Parser) {
-    while p.peek() is .Some(c) {
-        if c == '\n' {
-            break
+    let src = p.bytes.view_of()
+    let n = src.len()
+    let nl_v = std.simd.u8x32.splat(10u8)
+    let i = p.pos
+    while i + 32u64 <= n {
+        let mask = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(src, i) == nl_v)
+        if mask != 0u32 {
+            p.pos = i + std.u32.trailing_zeros(mask).to_u64()
+            return
         }
-        let _ = p.bump()
+        i += 32u64
     }
+    while i < n && src[i] != 10u8 {
+        i += 1u64
+    }
+    p.pos = i
 }
 
 priv fn Parser.ws_nl(mut p: Parser) {
@@ -304,17 +335,45 @@ priv fn Parser.hex8(mut p: Parser) -> u32 fails { TomlError } {
 priv fn Parser.basic_string(mut p: Parser) -> str fails { TomlError } {
     let _ = p.bump()
     let out = std.bytes.Bytes.new()
-    loop {
-        match p.peek() {
-            .None => fail p.fail_here("unterminated string"),
-            .Some('\n') => fail p.fail_here("unterminated string"),
-            _ => {}
+    let src = p.bytes.view_of()
+    let n = src.len()
+    let quote_v = std.simd.u8x32.splat(34u8)
+    let slash_v = std.simd.u8x32.splat(92u8)
+    let nl_v = std.simd.u8x32.splat(10u8)
+    let i = p.pos
+    if i >= n {
+        fail p.fail_here("unterminated string")
+    }
+    while i < n {
+        let run_start = i
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let mask = std.simd.boolx32.bitmask((v == quote_v) | (v == slash_v) | (v == nl_v))
+            if mask != 0u32 {
+                i += std.u32.trailing_zeros(mask).to_u64()
+                break
+            }
+            i += 32u64
         }
-        let .Some(c) = p.bump() else { fail p.fail_here("unterminated string") }
-        if c == '"' {
+        if i > run_start {
+            out.push_bytes(src[run_start..i])
+        }
+        if i >= n {
+            p.pos = i
+            fail p.fail_here("unterminated string")
+        }
+        let c = src[i]
+        if c == 10u8 {
+            p.pos = i
+            fail p.fail_here("unterminated string")
+        }
+        if c == 34u8 {
+            p.pos = i + 1u64
             break
         }
-        if c == '\\' {
+        if c == 92u8 {
+            p.pos = i
+            let _ = p.bump()
             let .Some(esc) = p.bump() else { fail p.fail_here("unterminated escape") }
             match esc {
                 '"' => out.push_byte('"'),
@@ -334,9 +393,12 @@ priv fn Parser.basic_string(mut p: Parser) -> str fails { TomlError } {
                 }
                 _ => fail p.fail_here("unknown escape in string"),
             }
-        } else {
-            out.push_byte(c)
+            i = p.pos
+            continue
         }
+        out.push_byte(c)
+        i += 1u64
+        p.pos = i
     }
     out.to_str() catch { std.Malformed => fail p.fail_here("string is not UTF-8") }
 }
@@ -398,18 +460,43 @@ priv fn Parser.multiline_basic_string(mut p: Parser) -> str fails { TomlError } 
 priv fn Parser.literal_string(mut p: Parser) -> str fails { TomlError } {
     let _ = p.bump()
     let start = p.pos
-    loop {
-        match p.peek() {
-            .None => fail p.fail_here("unterminated string"),
-            .Some('\n') => fail p.fail_here("unterminated string"),
-            _ => {}
+    let src = p.bytes.view_of()
+    let n = src.len()
+    let quote_v = std.simd.u8x32.splat(39u8)
+    let nl_v = std.simd.u8x32.splat(10u8)
+    let i = p.pos
+    let closed = false
+    while i < n {
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let mask = std.simd.boolx32.bitmask((v == quote_v) | (v == nl_v))
+            if mask != 0u32 {
+                i += std.u32.trailing_zeros(mask).to_u64()
+                break
+            }
+            i += 32u64
         }
-        let .Some(c) = p.bump() else { fail p.fail_here("unterminated string") }
-        if c == '\'' {
+        if i >= n {
+            p.pos = i
+            fail p.fail_here("unterminated string")
+        }
+        let c = src[i]
+        if c == 10u8 {
+            p.pos = i
+            fail p.fail_here("unterminated string")
+        }
+        if c == 39u8 {
+            p.pos = i + 1u64
+            closed = true
             break
         }
+        i += 1u64
     }
-    let slice = p.bytes.view_range(start, p.pos - 1)
+    if !closed {
+        p.pos = i
+        fail p.fail_here("unterminated string")
+    }
+    let slice = p.bytes.view_range(start, p.pos - 1u64)
     std.text.from_utf8_lossy(slice)
 }
 
@@ -446,13 +533,34 @@ priv fn Parser.single_key(mut p: Parser) -> str fails { TomlError } {
         .Some('\'') => p.literal_string()?,
         _ => {
             let start = p.pos
-            while p.peek() is .Some(c) {
-                if is_bare_key_char(c) {
-                    let _ = p.bump()
-                } else {
+            let src = p.bytes.view_of()
+            let n = src.len()
+            let dash_v = std.simd.u8x32.splat(45u8)
+            let underscore_v = std.simd.u8x32.splat(95u8)
+            let zero_v = std.simd.u8x32.splat(48u8)
+            let nine_v = std.simd.u8x32.splat(57u8)
+            let upper_a = std.simd.u8x32.splat(65u8)
+            let upper_z = std.simd.u8x32.splat(90u8)
+            let lower_a = std.simd.u8x32.splat(97u8)
+            let lower_z = std.simd.u8x32.splat(122u8)
+            let i = p.pos
+            while i + 32u64 <= n {
+                let v = std.simd.u8x32.load_slice(src, i)
+                let ok = ((v >= upper_a) & (v <= upper_z))
+                    | ((v >= lower_a) & (v <= lower_z))
+                    | ((v >= zero_v) & (v <= nine_v))
+                    | (v == underscore_v) | (v == dash_v)
+                let bad = std.simd.boolx32.bitmask(ok) ^ 0xFFFFFFFFu32
+                if bad != 0u32 {
+                    i += std.u32.trailing_zeros(bad).to_u64()
                     break
                 }
+                i += 32u64
             }
+            while i < n && is_bare_key_char(src[i]) {
+                i += 1u64
+            }
+            p.pos = i
             if start == p.pos {
                 fail p.fail_here("expected a key")
             }
@@ -800,7 +908,26 @@ priv fn is_plain_key(k: str) -> bool {
     if n == 0 {
         return false
     }
+    let dash_v = std.simd.u8x32.splat(45u8)
+    let underscore_v = std.simd.u8x32.splat(95u8)
+    let zero_v = std.simd.u8x32.splat(48u8)
+    let nine_v = std.simd.u8x32.splat(57u8)
+    let upper_a = std.simd.u8x32.splat(65u8)
+    let upper_z = std.simd.u8x32.splat(90u8)
+    let lower_a = std.simd.u8x32.splat(97u8)
+    let lower_z = std.simd.u8x32.splat(122u8)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let ok = ((v >= upper_a) & (v <= upper_z))
+            | ((v >= lower_a) & (v <= lower_z))
+            | ((v >= zero_v) & (v <= nine_v))
+            | (v == underscore_v) | (v == dash_v)
+        if std.simd.boolx32.bitmask(ok) != 0xFFFFFFFFu32 {
+            return false
+        }
+        i += 32u64
+    }
     while i < n {
         if !is_bare_key_char(raw[i]) {
             return false
@@ -811,10 +938,38 @@ priv fn is_plain_key(k: str) -> bool {
 }
 
 pub fn escape_basic_string(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    let raw: [u8] = s
+    let n = raw.len()
+    let b = std.bytes.Bytes.with_capacity(n + 2u64)
     b.push_byte('"')
-    for i in 0u64..s.len() {
-        let c = s.byte(i)
+    let q_v = std.simd.u8x32.splat(34u8)
+    let bs_v = std.simd.u8x32.splat(92u8)
+    let nl_v = std.simd.u8x32.splat(10u8)
+    let cr_v = std.simd.u8x32.splat(13u8)
+    let tab_v = std.simd.u8x32.splat(9u8)
+    let bs_ch = std.simd.u8x32.splat(8u8)
+    let ff_v = std.simd.u8x32.splat(12u8)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(raw, i)
+            let mask = std.simd.boolx32.bitmask(
+                (v == q_v) | (v == bs_v) | (v == nl_v) | (v == cr_v)
+                    | (v == tab_v) | (v == bs_ch) | (v == ff_v)
+            )
+            if mask == 0u32 {
+                b.push_bytes(raw[i..(i + 32u64)])
+                i += 32u64
+                continue
+            }
+            let stop = i + std.u32.trailing_zeros(mask).to_u64()
+            if stop > i {
+                b.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+        }
+        let c = raw[i]
         match c {
             '"' => b.push_str("\\\""),
             '\\' => b.push_str("\\\\"),
@@ -825,6 +980,7 @@ pub fn escape_basic_string(s: str) -> str {
             12u8 => b.push_str("\\f"),
             _ => b.push_byte(c),
         }
+        i += 1u64
     }
     b.push_byte('"')
     b.into_str_lossy()

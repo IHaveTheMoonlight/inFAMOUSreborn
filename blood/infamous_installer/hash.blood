@@ -79,21 +79,67 @@ priv fn compress_block(mut h: [u32; 8], b: [u8], at: u64) {
     let hh = h[7]
     let i: u64 = 0u64
     while i < 64u64 {
-        let s1 = std.u32.rotate_right(e, 6u32) ^ std.u32.rotate_right(e, 11u32) ^ std.u32.rotate_right(e, 25u32)
-        let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
-        let t1 = hh + s1 + ch + K256[i] + w[i]
-        let s0 = std.u32.rotate_right(a, 2u32) ^ std.u32.rotate_right(a, 13u32) ^ std.u32.rotate_right(a, 22u32)
-        let maj = (a & bv) ^ (a & c) ^ (bv & c)
-        let t2 = s0 + maj
+        let s1_0 = std.u32.rotate_right(e, 6u32) ^ std.u32.rotate_right(e, 11u32) ^ std.u32.rotate_right(e, 25u32)
+        let ch0 = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+        let t1_0 = hh + s1_0 + ch0 + K256[i] + w[i]
+        let s0_0 = std.u32.rotate_right(a, 2u32) ^ std.u32.rotate_right(a, 13u32) ^ std.u32.rotate_right(a, 22u32)
+        let maj0 = (a & bv) ^ (a & c) ^ (bv & c)
+        let t2_0 = s0_0 + maj0
         hh = g
         g = f
         f = e
-        e = d + t1
+        e = d + t1_0
         d = c
         c = bv
         bv = a
-        a = t1 + t2
-        i += 1u64
+        a = t1_0 + t2_0
+
+        let s1_1 = std.u32.rotate_right(e, 6u32) ^ std.u32.rotate_right(e, 11u32) ^ std.u32.rotate_right(e, 25u32)
+        let ch1 = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+        let t1_1 = hh + s1_1 + ch1 + K256[i + 1u64] + w[i + 1u64]
+        let s0_1 = std.u32.rotate_right(a, 2u32) ^ std.u32.rotate_right(a, 13u32) ^ std.u32.rotate_right(a, 22u32)
+        let maj1 = (a & bv) ^ (a & c) ^ (bv & c)
+        let t2_1 = s0_1 + maj1
+        hh = g
+        g = f
+        f = e
+        e = d + t1_1
+        d = c
+        c = bv
+        bv = a
+        a = t1_1 + t2_1
+
+        let s1_2 = std.u32.rotate_right(e, 6u32) ^ std.u32.rotate_right(e, 11u32) ^ std.u32.rotate_right(e, 25u32)
+        let ch2 = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+        let t1_2 = hh + s1_2 + ch2 + K256[i + 2u64] + w[i + 2u64]
+        let s0_2 = std.u32.rotate_right(a, 2u32) ^ std.u32.rotate_right(a, 13u32) ^ std.u32.rotate_right(a, 22u32)
+        let maj2 = (a & bv) ^ (a & c) ^ (bv & c)
+        let t2_2 = s0_2 + maj2
+        hh = g
+        g = f
+        f = e
+        e = d + t1_2
+        d = c
+        c = bv
+        bv = a
+        a = t1_2 + t2_2
+
+        let s1_3 = std.u32.rotate_right(e, 6u32) ^ std.u32.rotate_right(e, 11u32) ^ std.u32.rotate_right(e, 25u32)
+        let ch3 = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+        let t1_3 = hh + s1_3 + ch3 + K256[i + 3u64] + w[i + 3u64]
+        let s0_3 = std.u32.rotate_right(a, 2u32) ^ std.u32.rotate_right(a, 13u32) ^ std.u32.rotate_right(a, 22u32)
+        let maj3 = (a & bv) ^ (a & c) ^ (bv & c)
+        let t2_3 = s0_3 + maj3
+        hh = g
+        g = f
+        f = e
+        e = d + t1_3
+        d = c
+        c = bv
+        bv = a
+        a = t1_3 + t2_3
+
+        i += 4u64
     }
     h[0] += a
     h[1] += bv
@@ -241,6 +287,23 @@ pub fn is_hex_string(s: str) -> bool {
     let lo_lower = std.simd.u8x32.splat(97u8)
     let hi_lower = std.simd.u8x32.splat(102u8)
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x32.load_slice(raw, i)
+        let ok0 = ((v0 >= lo_digit) & (v0 <= hi_digit))
+            | ((v0 >= lo_upper) & (v0 <= hi_upper))
+            | ((v0 >= lo_lower) & (v0 <= hi_lower))
+        if std.simd.boolx32.bitmask(ok0) != 0xFFFFFFFFu32 {
+            return false
+        }
+        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
+        let ok1 = ((v1 >= lo_digit) & (v1 <= hi_digit))
+            | ((v1 >= lo_upper) & (v1 <= hi_upper))
+            | ((v1 >= lo_lower) & (v1 <= hi_lower))
+        if std.simd.boolx32.bitmask(ok1) != 0xFFFFFFFFu32 {
+            return false
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load_slice(raw, i)
         let ok = ((v >= lo_digit) & (v <= hi_digit))
@@ -250,6 +313,14 @@ pub fn is_hex_string(s: str) -> bool {
             return false
         }
         i += 32u64
+    }
+    if i < n && n >= 32u64 {
+        let tail = n - 32u64
+        let v = std.simd.u8x32.load_slice(raw, tail)
+        let ok = ((v >= lo_digit) & (v <= hi_digit))
+            | ((v >= lo_upper) & (v <= hi_upper))
+            | ((v >= lo_lower) & (v <= hi_lower))
+        return std.simd.boolx32.bitmask(ok) == 0xFFFFFFFFu32
     }
     while i < n {
         if !std.text.is_ascii_hexdigit(raw[i]) {

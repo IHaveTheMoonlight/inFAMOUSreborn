@@ -717,8 +717,28 @@ priv fn span_eq_str(data: [u8], sp: LineSpan, lit: str) -> bool {
 @inline(always)
 @budget(max_heap_allocs: 0)
 priv fn span_is_blank(data: [u8], sp: LineSpan) -> bool {
-    let i: u64 = sp.start
-    while i < sp.end {
+    let end = sp.end
+    let space_v = std.simd.u8x32.splat(32u8)
+    let tab_v = std.simd.u8x32.splat(9u8)
+    let nl_v = std.simd.u8x32.splat(10u8)
+    let cr_v = std.simd.u8x32.splat(13u8)
+    let i = sp.start
+    while i + 32u64 <= end {
+        let v = std.simd.u8x32.load_slice(data, i)
+        let ok = (v == space_v) | (v == tab_v) | (v == nl_v) | (v == cr_v)
+        if std.simd.boolx32.bitmask(ok) != 0xFFFFFFFFu32 {
+            let j = i
+            while j < end {
+                if !std.text.is_ascii_space(data[j]) {
+                    return false
+                }
+                j += 1u64
+            }
+            return true
+        }
+        i += 32u64
+    }
+    while i < end {
         if !std.text.is_ascii_space(data[i]) {
             return false
         }

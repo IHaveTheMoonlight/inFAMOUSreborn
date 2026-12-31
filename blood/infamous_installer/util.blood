@@ -111,6 +111,19 @@ pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
         return false
     }
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let av0 = std.simd.u8x32.load_slice(a, i)
+        let bv0 = std.simd.u8x32.load_slice(b, i)
+        if std.simd.boolx32.bitmask(av0 != bv0) != 0u32 {
+            return false
+        }
+        let av1 = std.simd.u8x32.load_slice(a, i + 32u64)
+        let bv1 = std.simd.u8x32.load_slice(b, i + 32u64)
+        if std.simd.boolx32.bitmask(av1 != bv1) != 0u32 {
+            return false
+        }
+        i += 64u64
+    }
     while i + 32u64 <= n {
         let av = std.simd.u8x32.load_slice(a, i)
         let bv = std.simd.u8x32.load_slice(b, i)
@@ -118,6 +131,15 @@ pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
             return false
         }
         i += 32u64
+    }
+    if i < n && n >= 32u64 {
+        let tail = n - 32u64
+        let av = std.simd.u8x32.load_slice(a, tail)
+        let bv = std.simd.u8x32.load_slice(b, tail)
+        if std.simd.boolx32.bitmask(av != bv) != 0u32 {
+            return false
+        }
+        return true
     }
     while i < n {
         if a[i] != b[i] {
@@ -143,6 +165,15 @@ pub fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
             return false
         }
         i += 32u64
+    }
+    if i < plen && plen >= 32u64 {
+        let tail = plen - 32u64
+        let dv = std.simd.u8x32.load_slice(data, tail)
+        let pv = std.simd.u8x32.load_slice(prefix, tail)
+        if std.simd.boolx32.bitmask(dv != pv) != 0u32 {
+            return false
+        }
+        return true
     }
     while i + 16u64 <= plen {
         let dv = std.simd.u8x16.load_slice(data, i)
@@ -230,30 +261,68 @@ pub fn trim_quotes(s: str) -> str {
 }
 
 pub fn trim_trailing_cr(s: str) -> str {
-    let n = s.len()
-    while n > 0 && s.byte(n - 1) == '\r' {
-        n -= 1
+    let raw: [u8] = s
+    let n = raw.len()
+    let cr_v = std.simd.u8x32.splat(13u8)
+    let e = n
+    while e >= 32u64 {
+        let start = e - 32u64
+        let neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, start) != cr_v)
+        if neq != 0u32 {
+            let last = 31u32 - std.u32.leading_zeros(neq)
+            return s[0u64..(start + last.to_u64() + 1u64)]
+        }
+        e = start
     }
-    s[0..n]
+    let n2 = e
+    while n2 > 0 && raw[n2 - 1u64] == 13u8 {
+        n2 -= 1
+    }
+    s[0u64..n2]
 }
 
+@inline(always)
 pub fn trim_trailing_char(s: str, ch: u8) -> str {
-    let n = s.len()
-    while n > 0 && s.byte(n - 1) == ch {
-        n -= 1
+    let raw: [u8] = s
+    let n = raw.len()
+    let ch_v = std.simd.u8x32.splat(ch)
+    let e = n
+    while e >= 32u64 {
+        let start = e - 32u64
+        let neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, start) != ch_v)
+        if neq != 0u32 {
+            let last = 31u32 - std.u32.leading_zeros(neq)
+            return s[0u64..(start + last.to_u64() + 1u64)]
+        }
+        e = start
     }
-    s[0..n]
+    let n2 = e
+    while n2 > 0 && raw[n2 - 1u64] == ch {
+        n2 -= 1
+    }
+    s[0u64..n2]
 }
 
+@inline(always)
 pub fn trim_leading_char(s: str, ch: u8) -> str {
-    let n = s.len()
-    let i: u64 = 0
-    while i < n && s.byte(i) == ch {
-        i += 1
+    let raw: [u8] = s
+    let n = raw.len()
+    let ch_v = std.simd.u8x32.splat(ch)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let neq = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i) != ch_v)
+        if neq != 0u32 {
+            return s[(i + std.u32.trailing_zeros(neq).to_u64())..n]
+        }
+        i += 32u64
+    }
+    while i < n && raw[i] == ch {
+        i += 1u64
     }
     s[i..n]
 }
 
+@budget(max_heap_allocs: 0)
 pub fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
     let n = xs.len()
     for i in 0u64..n {
@@ -264,6 +333,7 @@ pub fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
     false
 }
 
+@budget(max_heap_allocs: 0)
 pub fn vec_contains_str_ci(xs: Vec<str>, target: str) -> bool {
     let n = xs.len()
     for i in 0u64..n {
@@ -441,6 +511,8 @@ pub fn strip_win_verbatim(p: str) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_abs_path(p: str) -> bool {
     let n = p.len()
     if n == 0 {

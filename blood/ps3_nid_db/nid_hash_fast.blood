@@ -181,78 +181,275 @@ priv fn nid_fast_sha1_compress(h: [u32; 5], block: [u8], base: u64) -> [u32; 5] 
 
     let i: u64 = 0u64
     while i < 16u64 {
-        let wi = w[i]
-        let t = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + wi
+        let w0 = w[i]
+        let t0 = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + w0
         e = d
         d = c
         c = std.u32.rotate_left(b, 30u32)
         b = a
-        a = t
-        i += 1u64
+        a = t0
+
+        let w1 = w[i + 1u64]
+        let t1 = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + w1
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t1
+
+        let w2 = w[i + 2u64]
+        let t2 = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + w2
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t2
+
+        let w3 = w[i + 3u64]
+        let t3 = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + w3
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t3
+
+        i += 4u64
     }
     while i < 20u64 {
-        let j = i & 15u64
-        let wi = std.u32.rotate_left(
-            w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^
-                w[(j + 2u64) & 15u64] ^ w[j],
+        let j0 = i & 15u64
+        let wi0 = std.u32.rotate_left(
+            w[(j0 + 13u64) & 15u64] ^ w[(j0 + 8u64) & 15u64] ^
+                w[(j0 + 2u64) & 15u64] ^ w[j0],
             1u32,
         )
-        w[j] = wi
-        let t = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + wi
+        w[j0] = wi0
+        let t0 = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + wi0
         e = d
         d = c
         c = std.u32.rotate_left(b, 30u32)
         b = a
-        a = t
-        i += 1u64
+        a = t0
+
+        let j1 = (i + 1u64) & 15u64
+        let wi1 = std.u32.rotate_left(
+            w[(j1 + 13u64) & 15u64] ^ w[(j1 + 8u64) & 15u64] ^
+                w[(j1 + 2u64) & 15u64] ^ w[j1],
+            1u32,
+        )
+        w[j1] = wi1
+        let t1 = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + wi1
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t1
+
+        let j2 = (i + 2u64) & 15u64
+        let wi2 = std.u32.rotate_left(
+            w[(j2 + 13u64) & 15u64] ^ w[(j2 + 8u64) & 15u64] ^
+                w[(j2 + 2u64) & 15u64] ^ w[j2],
+            1u32,
+        )
+        w[j2] = wi2
+        let t2 = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + wi2
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t2
+
+        let j3 = (i + 3u64) & 15u64
+        let wi3 = std.u32.rotate_left(
+            w[(j3 + 13u64) & 15u64] ^ w[(j3 + 8u64) & 15u64] ^
+                w[(j3 + 2u64) & 15u64] ^ w[j3],
+            1u32,
+        )
+        w[j3] = wi3
+        let t3 = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + wi3
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t3
+
+        i += 4u64
     }
     while i < 40u64 {
-        let j = i & 15u64
-        let wi = std.u32.rotate_left(
-            w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^
-                w[(j + 2u64) & 15u64] ^ w[j],
+        let j0 = i & 15u64
+        let wi0 = std.u32.rotate_left(
+            w[(j0 + 13u64) & 15u64] ^ w[(j0 + 8u64) & 15u64] ^
+                w[(j0 + 2u64) & 15u64] ^ w[j0],
             1u32,
         )
-        w[j] = wi
-        let t = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0x6ED9EBA1u32 + wi
+        w[j0] = wi0
+        let t0 = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0x6ED9EBA1u32 + wi0
         e = d
         d = c
         c = std.u32.rotate_left(b, 30u32)
         b = a
-        a = t
-        i += 1u64
+        a = t0
+
+        let j1 = (i + 1u64) & 15u64
+        let wi1 = std.u32.rotate_left(
+            w[(j1 + 13u64) & 15u64] ^ w[(j1 + 8u64) & 15u64] ^
+                w[(j1 + 2u64) & 15u64] ^ w[j1],
+            1u32,
+        )
+        w[j1] = wi1
+        let t1 = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0x6ED9EBA1u32 + wi1
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t1
+
+        let j2 = (i + 2u64) & 15u64
+        let wi2 = std.u32.rotate_left(
+            w[(j2 + 13u64) & 15u64] ^ w[(j2 + 8u64) & 15u64] ^
+                w[(j2 + 2u64) & 15u64] ^ w[j2],
+            1u32,
+        )
+        w[j2] = wi2
+        let t2 = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0x6ED9EBA1u32 + wi2
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t2
+
+        let j3 = (i + 3u64) & 15u64
+        let wi3 = std.u32.rotate_left(
+            w[(j3 + 13u64) & 15u64] ^ w[(j3 + 8u64) & 15u64] ^
+                w[(j3 + 2u64) & 15u64] ^ w[j3],
+            1u32,
+        )
+        w[j3] = wi3
+        let t3 = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0x6ED9EBA1u32 + wi3
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t3
+
+        i += 4u64
     }
     while i < 60u64 {
-        let j = i & 15u64
-        let wi = std.u32.rotate_left(
-            w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^
-                w[(j + 2u64) & 15u64] ^ w[j],
+        let j0 = i & 15u64
+        let wi0 = std.u32.rotate_left(
+            w[(j0 + 13u64) & 15u64] ^ w[(j0 + 8u64) & 15u64] ^
+                w[(j0 + 2u64) & 15u64] ^ w[j0],
             1u32,
         )
-        w[j] = wi
-        let t = std.u32.rotate_left(a, 5u32) + ((b & (c | d)) | (c & d)) + e + 0x8F1BBCDCu32 + wi
+        w[j0] = wi0
+        let t0 = std.u32.rotate_left(a, 5u32) + ((b & (c | d)) | (c & d)) + e + 0x8F1BBCDCu32 + wi0
         e = d
         d = c
         c = std.u32.rotate_left(b, 30u32)
         b = a
-        a = t
-        i += 1u64
+        a = t0
+
+        let j1 = (i + 1u64) & 15u64
+        let wi1 = std.u32.rotate_left(
+            w[(j1 + 13u64) & 15u64] ^ w[(j1 + 8u64) & 15u64] ^
+                w[(j1 + 2u64) & 15u64] ^ w[j1],
+            1u32,
+        )
+        w[j1] = wi1
+        let t1 = std.u32.rotate_left(a, 5u32) + ((b & (c | d)) | (c & d)) + e + 0x8F1BBCDCu32 + wi1
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t1
+
+        let j2 = (i + 2u64) & 15u64
+        let wi2 = std.u32.rotate_left(
+            w[(j2 + 13u64) & 15u64] ^ w[(j2 + 8u64) & 15u64] ^
+                w[(j2 + 2u64) & 15u64] ^ w[j2],
+            1u32,
+        )
+        w[j2] = wi2
+        let t2 = std.u32.rotate_left(a, 5u32) + ((b & (c | d)) | (c & d)) + e + 0x8F1BBCDCu32 + wi2
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t2
+
+        let j3 = (i + 3u64) & 15u64
+        let wi3 = std.u32.rotate_left(
+            w[(j3 + 13u64) & 15u64] ^ w[(j3 + 8u64) & 15u64] ^
+                w[(j3 + 2u64) & 15u64] ^ w[j3],
+            1u32,
+        )
+        w[j3] = wi3
+        let t3 = std.u32.rotate_left(a, 5u32) + ((b & (c | d)) | (c & d)) + e + 0x8F1BBCDCu32 + wi3
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t3
+
+        i += 4u64
     }
     while i < 80u64 {
-        let j = i & 15u64
-        let wi = std.u32.rotate_left(
-            w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^
-                w[(j + 2u64) & 15u64] ^ w[j],
+        let j0 = i & 15u64
+        let wi0 = std.u32.rotate_left(
+            w[(j0 + 13u64) & 15u64] ^ w[(j0 + 8u64) & 15u64] ^
+                w[(j0 + 2u64) & 15u64] ^ w[j0],
             1u32,
         )
-        w[j] = wi
-        let t = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0xCA62C1D6u32 + wi
+        w[j0] = wi0
+        let t0 = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0xCA62C1D6u32 + wi0
         e = d
         d = c
         c = std.u32.rotate_left(b, 30u32)
         b = a
-        a = t
-        i += 1u64
+        a = t0
+
+        let j1 = (i + 1u64) & 15u64
+        let wi1 = std.u32.rotate_left(
+            w[(j1 + 13u64) & 15u64] ^ w[(j1 + 8u64) & 15u64] ^
+                w[(j1 + 2u64) & 15u64] ^ w[j1],
+            1u32,
+        )
+        w[j1] = wi1
+        let t1 = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0xCA62C1D6u32 + wi1
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t1
+
+        let j2 = (i + 2u64) & 15u64
+        let wi2 = std.u32.rotate_left(
+            w[(j2 + 13u64) & 15u64] ^ w[(j2 + 8u64) & 15u64] ^
+                w[(j2 + 2u64) & 15u64] ^ w[j2],
+            1u32,
+        )
+        w[j2] = wi2
+        let t2 = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0xCA62C1D6u32 + wi2
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t2
+
+        let j3 = (i + 3u64) & 15u64
+        let wi3 = std.u32.rotate_left(
+            w[(j3 + 13u64) & 15u64] ^ w[(j3 + 8u64) & 15u64] ^
+                w[(j3 + 2u64) & 15u64] ^ w[j3],
+            1u32,
+        )
+        w[j3] = wi3
+        let t3 = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0xCA62C1D6u32 + wi3
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t3
+
+        i += 4u64
     }
     [h[0] + a, h[1] + b, h[2] + c, h[3] + d, h[4] + e]
 }

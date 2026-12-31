@@ -351,11 +351,30 @@ pub fn parse_key(data: [u8]) -> [u8; 16] fails { infamous_installer.util.Install
         }
     }
     let hex = std.bytes.Bytes.with_capacity(32)
-    for i in 0u64..data.len() {
+    let dn = data.len()
+    let low_v = std.simd.u8x32.splat(32u8)
+    let i: u64 = 0u64
+    while i < dn {
+        if i + 32u64 <= dn {
+            let v = std.simd.u8x32.load_slice(data, i)
+            let low = std.simd.boolx32.bitmask(v <= low_v)
+            if low == 0u32 {
+                hex.push_bytes(data[i..(i + 32u64)])
+                i += 32u64
+                continue
+            }
+            let stop = i + std.u32.trailing_zeros(low).to_u64()
+            if stop > i {
+                hex.push_bytes(data[i..stop])
+                i = stop
+                continue
+            }
+        }
         let b = data[i]
         if !std.text.is_ascii_space(b) {
             hex.push_byte(b)
         }
+        i += 1u64
     }
     if hex.len() != 32 {
         fail infamous_installer.util.err("a disc key is 32 hexadecimal digits")

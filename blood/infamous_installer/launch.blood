@@ -210,6 +210,7 @@ priv const FSR_NEEDLE: [u8; 12] = [
     105u8, 116u8, 121u8, 0u8,
 ]
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn scan_features_bytes(data: [u8]) -> Features {
     let dlss_nd: [u8] = DLSS_NEEDLE

@@ -338,15 +338,36 @@ struct JsonParser {
     i: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn JsonParser.ws(mut p: JsonParser) {
-    while p.i < p.bytes.len() {
-        let b = p.bytes.byte(p.i)
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-            p.i += 1
+    let src = p.bytes.view_of()
+    let n = src.len()
+    let space_v = std.simd.u8x32.splat(32u8)
+    let tab_v = std.simd.u8x32.splat(9u8)
+    let nl_v = std.simd.u8x32.splat(10u8)
+    let cr_v = std.simd.u8x32.splat(13u8)
+    let i = p.i
+    while i < n {
+        if i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let ws = (v == space_v) | (v == tab_v) | (v == nl_v) | (v == cr_v)
+            let nonws = std.simd.boolx32.bitmask(ws) ^ 0xFFFFFFFFu32
+            if nonws == 0u32 {
+                i += 32u64
+                continue
+            }
+            i += std.u32.trailing_zeros(nonws).to_u64()
+            break
+        }
+        let b = src[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
         } else {
             break
         }
     }
+    p.i = i
 }
 
 priv fn JsonParser.fail_at(p: JsonParser, what: str) -> infamous_installer.util.InstallError {

@@ -247,6 +247,30 @@ static inline __attribute__((always_inline)) __m256i e4_frsqest_lut8(__m256i idx
 #endif
 }
 
+/* 4810 helper: load 32 contiguous bytes (four 8-byte = two-float chunks) from
+ * each of four row pointers, byte-swap, and transpose the four 64-bit chunks
+ * so out[k] holds the 8 consecutive pixels for y-offset 8*k across the 4 rows.
+ * Equivalent to four per-chunk loadl/unpack/insert/bswap sequences, but uses
+ * 4 YMM loads + 8 lane shuffles instead of 16 loads + 8 inserts. */
+static inline __attribute__((always_inline)) void e4_4810_ld4x4(
+    const uint8_t* __restrict r0, const uint8_t* __restrict r1,
+    const uint8_t* __restrict r2, const uint8_t* __restrict r3,
+    uint32_t yoff, __m256i bsw, __m256* out0, __m256* out1, __m256* out2, __m256* out3)
+{
+    const __m256i a0 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(r0 + yoff)), bsw);
+    const __m256i a1 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(r1 + yoff)), bsw);
+    const __m256i a2 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(r2 + yoff)), bsw);
+    const __m256i a3 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(r3 + yoff)), bsw);
+    const __m256i t0 = _mm256_unpacklo_epi64(a0, a1);
+    const __m256i t1 = _mm256_unpackhi_epi64(a0, a1);
+    const __m256i t2 = _mm256_unpacklo_epi64(a2, a3);
+    const __m256i t3 = _mm256_unpackhi_epi64(a2, a3);
+    *out0 = _mm256_castsi256_ps(_mm256_permute2x128_si256(t0, t2, 0x20));
+    *out1 = _mm256_castsi256_ps(_mm256_permute2x128_si256(t1, t3, 0x20));
+    *out2 = _mm256_castsi256_ps(_mm256_permute2x128_si256(t0, t2, 0x31));
+    *out3 = _mm256_castsi256_ps(_mm256_permute2x128_si256(t1, t3, 0x31));
+}
+
 /* Unchecked 8-lane spu_fi for guaranteed exp in [32, 244] (4810 fast path: len2 >= 1.0f). */
 static inline __attribute__((always_inline)) __m256 e4_fi8_pos_unchecked(__m256i ra, __m256i rb, __m256i e) {
     const __m256 base = _mm256_castsi256_ps(_mm256_and_si256(rb, _mm256_set1_epi32((int)0xFFFFFC00u)));
@@ -682,13 +706,63 @@ static __attribute__((noinline)) int spu_nk_e4E10_4810(spu_context* ctx) {
         4,4,5,5,4,4,5,5, 6,6,7,7,6,6,7,7, 4,4,5,5,4,4,5,5, 6,6,7,7,6,6,7,7
     };
 
-    /* Hoist the 64 row pointers and check bounds once (zero masking in hot loop). */
-    uint32_t ptr_dx[64], ptr_dy[64];
+    /* Hoist the 64 row pointers and check bounds once (zero masking in hot loop).
+     * The 512-byte pointer-table window is contiguous when r92+0x8200 does not
+     * wrap LS, which lets the AVX2/SSE4.1 paths bswap+mask 4/8 rows at a time. */
+    __attribute__((aligned(32))) uint32_t ptr_dx[64], ptr_dy[64];
     int ptrs_safe = 1;
-    for (uint32_t i = 0; i < 64u; i++) {
-        ptr_dx[i] = spu_nk_rd32_be(ls, r92 + 0x8000u + (i << 2)) & SPU_LS_MASK;
-        ptr_dy[i] = spu_nk_rd32_be(ls, r92 + 0x8100u + (i << 2)) & SPU_LS_MASK;
-        if (ptr_dx[i] + 256u > SPU_LS_SIZE || ptr_dy[i] + 256u > SPU_LS_SIZE) ptrs_safe = 0;
+    if (__builtin_expect(r92 + 0x8200u <= SPU_LS_SIZE, 1)) {
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256i bsw = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256i lsm = _mm256_set1_epi32((int)SPU_LS_MASK);
+        const __m256i maxm = _mm256_set1_epi32((int)(SPU_LS_SIZE - 256u));
+        __m256i bad = _mm256_setzero_si256();
+        const uint8_t* px = ls + r92 + 0x8000u;
+        const uint8_t* py = ls + r92 + 0x8100u;
+        for (uint32_t i = 0; i < 64u; i += 8u) {
+            const __m256i vx = _mm256_and_si256(_mm256_shuffle_epi8(
+                _mm256_loadu_si256((const __m256i*)(px + i * 4u)), bsw), lsm);
+            const __m256i vy = _mm256_and_si256(_mm256_shuffle_epi8(
+                _mm256_loadu_si256((const __m256i*)(py + i * 4u)), bsw), lsm);
+            _mm256_store_si256((__m256i*)&ptr_dx[i], vx);
+            _mm256_store_si256((__m256i*)&ptr_dy[i], vy);
+            bad = _mm256_or_si256(bad, _mm256_cmpgt_epi32(vx, maxm));
+            bad = _mm256_or_si256(bad, _mm256_cmpgt_epi32(vy, maxm));
+        }
+        if (!_mm256_testz_si256(bad, bad)) ptrs_safe = 0;
+#elif defined(__SSE4_1__)
+        const __m128i bsw = spu_nk_bswap32_mask();
+        const __m128i lsm = _mm_set1_epi32((int)SPU_LS_MASK);
+        const __m128i maxm = _mm_set1_epi32((int)(SPU_LS_SIZE - 256u));
+        __m128i bad = _mm_setzero_si128();
+        const uint8_t* px = ls + r92 + 0x8000u;
+        const uint8_t* py = ls + r92 + 0x8100u;
+        for (uint32_t i = 0; i < 64u; i += 4u) {
+            const __m128i vx = _mm_and_si128(_mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)(px + i * 4u)), bsw), lsm);
+            const __m128i vy = _mm_and_si128(_mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)(py + i * 4u)), bsw), lsm);
+            _mm_store_si128((__m128i*)&ptr_dx[i], vx);
+            _mm_store_si128((__m128i*)&ptr_dy[i], vy);
+            bad = _mm_or_si128(bad, _mm_cmpgt_epi32(vx, maxm));
+            bad = _mm_or_si128(bad, _mm_cmpgt_epi32(vy, maxm));
+        }
+        if (!_mm_testz_si128(bad, bad)) ptrs_safe = 0;
+#else
+        for (uint32_t i = 0; i < 64u; i++) {
+            ptr_dx[i] = spu_nk_rd32_be(ls, r92 + 0x8000u + (i << 2)) & SPU_LS_MASK;
+            ptr_dy[i] = spu_nk_rd32_be(ls, r92 + 0x8100u + (i << 2)) & SPU_LS_MASK;
+            if (ptr_dx[i] + 256u > SPU_LS_SIZE || ptr_dy[i] + 256u > SPU_LS_SIZE) ptrs_safe = 0;
+        }
+#endif
+    } else {
+        for (uint32_t i = 0; i < 64u; i++) {
+            ptr_dx[i] = spu_nk_rd32_be(ls, r92 + 0x8000u + (i << 2)) & SPU_LS_MASK;
+            ptr_dy[i] = spu_nk_rd32_be(ls, r92 + 0x8100u + (i << 2)) & SPU_LS_MASK;
+            if (ptr_dx[i] + 256u > SPU_LS_SIZE || ptr_dy[i] + 256u > SPU_LS_SIZE) ptrs_safe = 0;
+        }
     }
 
 #if defined(__AVX2__) && defined(__FMA__)
@@ -708,74 +782,94 @@ static __attribute__((noinline)) int spu_nk_e4E10_4810(spu_context* ctx) {
             3,2,1,0, 11,10,9,8, 7,6,5,4, 15,14,13,12);
         const __m256i v_ff = _mm256_set1_epi32(0xFF);
 
-        for (uint32_t idx = 0; idx < 4096u; idx += 8u) {
-            const uint32_t hi  = idx >> 6;
-            const uint32_t lo  = idx & 63u;
-            const uint32_t xb  = (uint32_t)k_m_even[lo] | ((uint32_t)k_m_even[hi] << 3);
-            const uint32_t yb4 = ((uint32_t)k_m_odd[lo] | ((uint32_t)k_m_odd[hi] << 3)) << 2;
+        /* One 2x2x2 Morton block (8 pixels) from pre-hoisted row bases.  The
+         * four x rows and four y rows are shared by the four y-offsets of each
+         * x-half, so hoisting them per hi row removes 75% of the pointer-table
+         * loads that the per-8px pattern previously re-read every iteration. */
+        #define E4_4810_AVX2_BLOCK(idx_, yb4_, vdx_, vdy_) do { \
+            const uint32_t _idx = (idx_); \
+            const uint32_t _yb4 = (yb4_); \
+            const __m256 v_dx = (vdx_); \
+            const __m256 v_dy = (vdy_); \
+            const __m256 v_len2 = _mm256_fmadd_ps(v_dy, v_dy, _mm256_fmadd_ps(v_dx, v_dx, v_one)); \
+            const __m256i v_l2i = _mm256_castps_si256(v_len2); \
+            const __m256i v_l2e = _mm256_and_si256(_mm256_srli_epi32(v_l2i, 23), v_ff); \
+            if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps( \
+                    _mm256_cmpeq_epi32(v_l2e, v_ff))) != 0, 0)) { \
+                e4_4810_fallback_batch(ls, ptr_dx, ptr_dy, p1_base, p2_base, _idx, \
+                    (uint32_t)k_m_even[_idx & 63u] | ((uint32_t)k_m_even[_idx >> 6] << 3), \
+                    _yb4, 8u); \
+            } else { \
+                const __m256i v_rfr  = e4_frsqest_lut8(_mm256_and_si256( \
+                    _mm256_srli_epi32(v_l2i, 18), _mm256_set1_epi32(0x3F))); \
+                const __m256i v_rexp = _mm256_sub_epi32(_mm256_set1_epi32(190), \
+                    _mm256_srli_epi32(_mm256_add_epi32(v_l2e, _mm256_set1_epi32(1)), 1)); \
+                const __m256 v_yr   = e4_fi8_pos_unchecked(v_l2i, \
+                    _mm256_or_si256(_mm256_slli_epi32(v_rexp, 23), v_rfr), v_rexp); \
+                const __m256 v_yr2  = _mm256_mul_ps(v_yr, v_yr); \
+                const __m256 v_hyr  = _mm256_mul_ps(v_yr, v_half); \
+                const __m256 v_rerr = _mm256_fnmadd_ps(v_len2, v_yr2, v_one); \
+                const __m256 v_yr1  = _mm256_fmadd_ps(v_rerr, v_hyr, v_yr); \
+                const __m256 v_len  = _mm256_mul_ps(v_yr1, v_len2); \
+                const __m256i v_li   = _mm256_castps_si256(v_len); \
+                const __m256i v_le   = _mm256_and_si256(_mm256_srli_epi32(v_li, 23), v_ff); \
+                const __m256i v_cfr  = e4_frest_lut8(_mm256_and_si256( \
+                    _mm256_srli_epi32(v_li, 18), _mm256_set1_epi32(0x1F))); \
+                const __m256i v_cexp = _mm256_sub_epi32(_mm256_set1_epi32(253), v_le); \
+                const __m256 v_y0   = e4_fi8_pos_unchecked(v_li, \
+                    _mm256_or_si256(_mm256_slli_epi32(v_cexp, 23), v_cfr), v_cexp); \
+                const __m256 v_inv  = _mm256_fmadd_ps( \
+                    _mm256_fnmadd_ps(v_y0, v_len, v_one), v_y0, v_y0); \
+                const __m256 v_fx = _mm256_fmadd_ps( \
+                    _mm256_mul_ps(v_inv, _mm256_xor_ps(v_dy, v_sign)), v_32767, v_32768); \
+                const __m256 v_fy = _mm256_fmadd_ps( \
+                    _mm256_mul_ps(v_inv, _mm256_xor_ps(v_dx, v_sign)), v_32767, v_32768); \
+                const __m256i v_ux = _mm256_cvttps_epi32(_mm256_max_ps(v_fx, v_zero)); \
+                const __m256i v_uy = _mm256_cvttps_epi32(_mm256_max_ps(v_fy, v_zero)); \
+                const __m256i v_pk = _mm256_shuffle_epi8( \
+                    _mm256_blend_epi16(v_uy, _mm256_slli_epi32(v_ux, 16), 0xAA), v_pk_unswap); \
+                const uint32_t _off4 = _idx << 2; \
+                _mm256_storeu_si256((__m256i*)(ls + p1_base + _off4), v_pk); \
+                _mm256_storeu_si256((__m256i*)(ls + p2_base + _off4), v_pk); \
+            } \
+        } while (0)
 
-            /* 2x2x2 Morton block = 4 rows x 2 contiguous floats (8 bytes each). */
-            const __m128i dx01 = _mm_unpacklo_epi64(
-                _mm_loadl_epi64((const __m128i*)(ls + ptr_dx[xb + 0u] + yb4)),
-                _mm_loadl_epi64((const __m128i*)(ls + ptr_dx[xb + 1u] + yb4)));
-            const __m128i dx23 = _mm_unpacklo_epi64(
-                _mm_loadl_epi64((const __m128i*)(ls + ptr_dx[xb + 2u] + yb4)),
-                _mm_loadl_epi64((const __m128i*)(ls + ptr_dx[xb + 3u] + yb4)));
-            const __m128i dy01 = _mm_unpacklo_epi64(
-                _mm_loadl_epi64((const __m128i*)(ls + ptr_dy[xb + 0u] + yb4)),
-                _mm_loadl_epi64((const __m128i*)(ls + ptr_dy[xb + 1u] + yb4)));
-            const __m128i dy23 = _mm_unpacklo_epi64(
-                _mm_loadl_epi64((const __m128i*)(ls + ptr_dy[xb + 2u] + yb4)),
-                _mm_loadl_epi64((const __m128i*)(ls + ptr_dy[xb + 3u] + yb4)));
-
-            const __m256 v_dx = _mm256_castsi256_ps(_mm256_shuffle_epi8(
-                _mm256_inserti128_si256(_mm256_castsi128_si256(dx01), dx23, 1), v_bswap));
-            const __m256 v_dy = _mm256_castsi256_ps(_mm256_shuffle_epi8(
-                _mm256_inserti128_si256(_mm256_castsi128_si256(dy01), dy23, 1), v_bswap));
-
-            const __m256 v_len2 = _mm256_fmadd_ps(v_dy, v_dy, _mm256_fmadd_ps(v_dx, v_dx, v_one));
-            const __m256i v_l2i = _mm256_castps_si256(v_len2);
-            const __m256i v_l2e = _mm256_and_si256(_mm256_srli_epi32(v_l2i, 23), v_ff);
-
-            /* Guard against extreme overflow / Inf / NaN (len2 exp == 255).
-             * For all finite dx, dy: len2 >= 1.0f (exp in [127, 254]), so rexp in [63, 126]
-             * and cexp in [62, 127] -- both strictly positive and inside spu_fi's [14, 244] fast range. */
-            if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps(
-                    _mm256_cmpeq_epi32(v_l2e, v_ff))) != 0, 0)) {
-                e4_4810_fallback_batch(ls, ptr_dx, ptr_dy, p1_base, p2_base, idx, xb, yb4, 8u);
-                continue;
-            }
-
-            /* Pure-YMM 8-lane SPU frsqest + fi + NR (zero GPR crossings, zero stack spills!). */
-            const __m256i v_rfr  = e4_frsqest_lut8(_mm256_and_si256(_mm256_srli_epi32(v_l2i, 18), _mm256_set1_epi32(0x3F)));
-            const __m256i v_rexp = _mm256_sub_epi32(_mm256_set1_epi32(190),
-                                                    _mm256_srli_epi32(_mm256_add_epi32(v_l2e, _mm256_set1_epi32(1)), 1));
-            const __m256 v_yr   = e4_fi8_pos_unchecked(v_l2i, _mm256_or_si256(_mm256_slli_epi32(v_rexp, 23), v_rfr), v_rexp);
-            const __m256 v_yr2  = _mm256_mul_ps(v_yr, v_yr);
-            const __m256 v_hyr  = _mm256_mul_ps(v_yr, v_half);
-            const __m256 v_rerr = _mm256_fnmadd_ps(v_len2, v_yr2, v_one);
-            const __m256 v_yr1  = _mm256_fmadd_ps(v_rerr, v_hyr, v_yr);
-            const __m256 v_len  = _mm256_mul_ps(v_yr1, v_len2);
-
-            /* Pure-YMM 8-lane SPU frest + fi + NR (zero GPR crossings, zero stack spills!). */
-            const __m256i v_li   = _mm256_castps_si256(v_len);
-            const __m256i v_le   = _mm256_and_si256(_mm256_srli_epi32(v_li, 23), v_ff);
-            const __m256i v_cfr  = e4_frest_lut8(_mm256_and_si256(_mm256_srli_epi32(v_li, 18), _mm256_set1_epi32(0x1F)));
-            const __m256i v_cexp = _mm256_sub_epi32(_mm256_set1_epi32(253), v_le);
-            const __m256 v_y0   = e4_fi8_pos_unchecked(v_li, _mm256_or_si256(_mm256_slli_epi32(v_cexp, 23), v_cfr), v_cexp);
-            const __m256 v_inv  = _mm256_fmadd_ps(_mm256_fnmadd_ps(v_y0, v_len, v_one), v_y0, v_y0);
-
-            const __m256 v_fx = _mm256_fmadd_ps(_mm256_mul_ps(v_inv, _mm256_xor_ps(v_dy, v_sign)), v_32767, v_32768);
-            const __m256 v_fy = _mm256_fmadd_ps(_mm256_mul_ps(v_inv, _mm256_xor_ps(v_dx, v_sign)), v_32767, v_32768);
-            const __m256i v_ux = _mm256_cvttps_epi32(_mm256_max_ps(v_fx, v_zero));
-            const __m256i v_uy = _mm256_cvttps_epi32(_mm256_max_ps(v_fy, v_zero));
-            const __m256i v_pk = _mm256_shuffle_epi8(
-                _mm256_blend_epi16(v_uy, _mm256_slli_epi32(v_ux, 16), 0xAA), v_pk_unswap);
-
-            const uint32_t off4 = idx << 2;
-            _mm256_storeu_si256((__m256i*)(ls + p1_base + off4), v_pk);
-            _mm256_storeu_si256((__m256i*)(ls + p2_base + off4), v_pk);
+        for (uint32_t hi = 0; hi < 64u; hi++) {
+            const uint32_t bxo = (uint32_t)k_m_even[hi] << 3;
+            const uint32_t by  = (uint32_t)k_m_odd[hi] << 3;
+            const uint32_t idx0 = hi << 6;
+            const uint32_t yoff = by << 2;
+            const uint8_t* xa0 = ls + ptr_dx[bxo + 0u];
+            const uint8_t* xa1 = ls + ptr_dx[bxo + 1u];
+            const uint8_t* xa2 = ls + ptr_dx[bxo + 2u];
+            const uint8_t* xa3 = ls + ptr_dx[bxo + 3u];
+            const uint8_t* ya0 = ls + ptr_dy[bxo + 0u];
+            const uint8_t* ya1 = ls + ptr_dy[bxo + 1u];
+            const uint8_t* ya2 = ls + ptr_dy[bxo + 2u];
+            const uint8_t* ya3 = ls + ptr_dy[bxo + 3u];
+            __m256 xg0, xg1, xg2, xg3, yg0, yg1, yg2, yg3;
+            e4_4810_ld4x4(xa0, xa1, xa2, xa3, yoff, v_bswap, &xg0, &xg1, &xg2, &xg3);
+            e4_4810_ld4x4(ya0, ya1, ya2, ya3, yoff, v_bswap, &yg0, &yg1, &yg2, &yg3);
+            E4_4810_AVX2_BLOCK(idx0 + 0u,  yoff + 0u,  xg0, yg0);
+            E4_4810_AVX2_BLOCK(idx0 + 8u,  yoff + 8u,  xg1, yg1);
+            E4_4810_AVX2_BLOCK(idx0 + 32u, yoff + 16u, xg2, yg2);
+            E4_4810_AVX2_BLOCK(idx0 + 40u, yoff + 24u, xg3, yg3);
+            const uint8_t* xb0 = ls + ptr_dx[bxo + 4u];
+            const uint8_t* xb1 = ls + ptr_dx[bxo + 5u];
+            const uint8_t* xb2 = ls + ptr_dx[bxo + 6u];
+            const uint8_t* xb3 = ls + ptr_dx[bxo + 7u];
+            const uint8_t* yb0 = ls + ptr_dy[bxo + 4u];
+            const uint8_t* yb1 = ls + ptr_dy[bxo + 5u];
+            const uint8_t* yb2 = ls + ptr_dy[bxo + 6u];
+            const uint8_t* yb3 = ls + ptr_dy[bxo + 7u];
+            e4_4810_ld4x4(xb0, xb1, xb2, xb3, yoff, v_bswap, &xg0, &xg1, &xg2, &xg3);
+            e4_4810_ld4x4(yb0, yb1, yb2, yb3, yoff, v_bswap, &yg0, &yg1, &yg2, &yg3);
+            E4_4810_AVX2_BLOCK(idx0 + 16u, yoff + 0u,  xg0, yg0);
+            E4_4810_AVX2_BLOCK(idx0 + 24u, yoff + 8u,  xg1, yg1);
+            E4_4810_AVX2_BLOCK(idx0 + 48u, yoff + 16u, xg2, yg2);
+            E4_4810_AVX2_BLOCK(idx0 + 56u, yoff + 24u, xg3, yg3);
         }
+        #undef E4_4810_AVX2_BLOCK
         ctx->gpr[25] = spu_il(4096);
         ctx->gpr[24] = e4_pref_u32(r24 + 16384u);
         return 1;
@@ -912,21 +1006,6 @@ static inline void e4_cft_make_w(e4_cft_w pw[16], const float* __restrict w) {
 }
 
 #if defined(__AVX2__) && defined(__FMA__)
-static inline __attribute__((always_inline)) void e4_bitrev_row32_avx(
-    __m256 rr[32], __m256 ri[32]) {
-#define E4_BR32_AVX(i, j) do { \
-    const int _i = (i), _j = (j); \
-    const __m256 tr = rr[_i], ti = ri[_i]; \
-    rr[_i] = rr[_j]; ri[_i] = ri[_j]; \
-    rr[_j] = tr; ri[_j] = ti; \
-} while (0)
-    E4_BR32_AVX(1,16); E4_BR32_AVX(2,8);  E4_BR32_AVX(3,24);
-    E4_BR32_AVX(5,20); E4_BR32_AVX(6,12); E4_BR32_AVX(7,28);
-    E4_BR32_AVX(9,18); E4_BR32_AVX(11,26); E4_BR32_AVX(13,22);
-    E4_BR32_AVX(15,30); E4_BR32_AVX(19,25); E4_BR32_AVX(23,29);
-#undef E4_BR32_AVX
-}
-
 static inline __attribute__((always_inline)) void e4_transpose8x8_avx(__m256 r[8]) {
     const __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]);
     const __m256 t1 = _mm256_unpackhi_ps(r[0], r[1]);
@@ -1027,21 +1106,6 @@ static inline __attribute__((always_inline)) void e4_cftbsub_soa_avx(
     }
 }
 #elif defined(__SSE4_1__)
-static inline __attribute__((always_inline)) void e4_bitrev_row32_sse(
-    __m128 rr[32], __m128 ri[32]) {
-#define E4_BR32_SSE(i, j) do { \
-    const int _i = (i), _j = (j); \
-    const __m128 tr = rr[_i], ti = ri[_i]; \
-    rr[_i] = rr[_j]; ri[_i] = ri[_j]; \
-    rr[_j] = tr; ri[_j] = ti; \
-} while (0)
-    E4_BR32_SSE(1,16); E4_BR32_SSE(2,8);  E4_BR32_SSE(3,24);
-    E4_BR32_SSE(5,20); E4_BR32_SSE(6,12); E4_BR32_SSE(7,28);
-    E4_BR32_SSE(9,18); E4_BR32_SSE(11,26); E4_BR32_SSE(13,22);
-    E4_BR32_SSE(15,30); E4_BR32_SSE(19,25); E4_BR32_SSE(23,29);
-#undef E4_BR32_SSE
-}
-
 static inline __attribute__((always_inline)) void e4_cftbsub_soa_sse(
     int ncplx, __m128* __restrict ar, __m128* __restrict ai,
     const e4_cft_w* __restrict pw) {
@@ -1331,6 +1395,13 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     /* Load + byte-swap + deinterleave straight into bit-reversed column
      * batches.  Paired 128-bit half loads (0,32)/(16,48) avoid all vpermpd. */
     for (int r = 0; r < 64; r++) {
+        if (r + 2 < 64) {
+            const uint8_t* pf = ls + row_off[r + 2];
+            _mm_prefetch((const char*)(pf + 0),   _MM_HINT_T0);
+            _mm_prefetch((const char*)(pf + 64),  _MM_HINT_T0);
+            _mm_prefetch((const char*)(pf + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(pf + 192), _MM_HINT_T0);
+        }
         const uint8_t* p = ls + row_off[r];
         const int rb = e4_k_rev6[r];
         for (int c = 0; c < 32; c += 8) {
@@ -1407,25 +1478,28 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             }
             e4_transpose8x8_avx(tr);
             e4_transpose8x8_avx(ti);
+            /* Store directly in bit-reversed column order so the following
+             * rftbsub and 32-pt cftbsub avoid the separate bitrev swap pass. */
             for (int k = 0; k < 8; k++) {
-                rr[cb + k] = tr[k];
-                ri[cb + k] = ti[k];
+                const int rb = e4_k_rev5[cb + k];
+                rr[rb] = tr[k];
+                ri[rb] = ti[k];
             }
         }
         for (int jc = 15; jc >= 1; jc--) {
             const int kc = 32 - jc;
+            const int ij = e4_k_rev5[jc], ik = e4_k_rev5[kc];
             const __m256 wkr = _mm256_broadcast_ss(&row_wkr[jc]);
             const __m256 wki = _mm256_broadcast_ss(&row_wki[jc]);
-            const __m256 xr = _mm256_sub_ps(rr[jc], rr[kc]);
-            const __m256 xi = _mm256_add_ps(ri[jc], ri[kc]);
+            const __m256 xr = _mm256_sub_ps(rr[ij], rr[ik]);
+            const __m256 xi = _mm256_add_ps(ri[ij], ri[ik]);
             const __m256 yr = _mm256_fmadd_ps(wkr, xr, _mm256_mul_ps(wki, xi));
             const __m256 yi = _mm256_fmsub_ps(wkr, xi, _mm256_mul_ps(wki, xr));
-            rr[jc] = _mm256_sub_ps(rr[jc], yr);
-            ri[jc] = _mm256_sub_ps(ri[jc], yi);
-            rr[kc] = _mm256_add_ps(rr[kc], yr);
-            ri[kc] = _mm256_sub_ps(ri[kc], yi);
+            rr[ij] = _mm256_sub_ps(rr[ij], yr);
+            ri[ij] = _mm256_sub_ps(ri[ij], yi);
+            rr[ik] = _mm256_add_ps(rr[ik], yr);
+            ri[ik] = _mm256_sub_ps(ri[ik], yi);
         }
-        e4_bitrev_row32_avx(rr, ri);
         e4_cftbsub_soa_avx(32, rr, ri, cftw);
         for (int cb = 0; cb < 32; cb += 8) {
             __m256 tr[8], ti[8];
@@ -1456,6 +1530,13 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     const __m128i bswap4 = spu_nk_bswap32_mask();
 
     for (int r = 0; r < 64; r++) {
+        if (r + 2 < 64) {
+            const uint8_t* pf = ls + row_off[r + 2];
+            _mm_prefetch((const char*)(pf + 0),   _MM_HINT_T0);
+            _mm_prefetch((const char*)(pf + 64),  _MM_HINT_T0);
+            _mm_prefetch((const char*)(pf + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(pf + 192), _MM_HINT_T0);
+        }
         const uint8_t* p = ls + row_off[r];
         const int rb = e4_k_rev6[r];
         for (int c = 0; c < 32; c += 4) {
@@ -1513,24 +1594,26 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             __m128 r0 = bre[b][r + 0], r1 = bre[b][r + 1];
             __m128 r2 = bre[b][r + 2], r3 = bre[b][r + 3];
             _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-            rr[cb + 0] = r0; rr[cb + 1] = r1; rr[cb + 2] = r2; rr[cb + 3] = r3;
             __m128 i0 = bim[b][r + 0], i1 = bim[b][r + 1];
             __m128 i2 = bim[b][r + 2], i3 = bim[b][r + 3];
             _MM_TRANSPOSE4_PS(i0, i1, i2, i3);
-            ri[cb + 0] = i0; ri[cb + 1] = i1; ri[cb + 2] = i2; ri[cb + 3] = i3;
+            const int rb0 = e4_k_rev5[cb + 0], rb1 = e4_k_rev5[cb + 1];
+            const int rb2 = e4_k_rev5[cb + 2], rb3 = e4_k_rev5[cb + 3];
+            rr[rb0] = r0; rr[rb1] = r1; rr[rb2] = r2; rr[rb3] = r3;
+            ri[rb0] = i0; ri[rb1] = i1; ri[rb2] = i2; ri[rb3] = i3;
         }
         for (int jc = 15; jc >= 1; jc--) {
             const int kc = 32 - jc;
+            const int ij = e4_k_rev5[jc], ik = e4_k_rev5[kc];
             const __m128 wkr = _mm_set1_ps(row_wkr[jc]);
             const __m128 wki = _mm_set1_ps(row_wki[jc]);
-            const __m128 xr = _mm_sub_ps(rr[jc], rr[kc]);
-            const __m128 xi = _mm_add_ps(ri[jc], ri[kc]);
+            const __m128 xr = _mm_sub_ps(rr[ij], rr[ik]);
+            const __m128 xi = _mm_add_ps(ri[ij], ri[ik]);
             const __m128 yr = e4_fma4(wkr, xr, _mm_mul_ps(wki, xi));
             const __m128 yi = e4_fms4(wkr, xi, _mm_mul_ps(wki, xr));
-            rr[jc] = _mm_sub_ps(rr[jc], yr); ri[jc] = _mm_sub_ps(ri[jc], yi);
-            rr[kc] = _mm_add_ps(rr[kc], yr); ri[kc] = _mm_sub_ps(ri[kc], yi);
+            rr[ij] = _mm_sub_ps(rr[ij], yr); ri[ij] = _mm_sub_ps(ri[ij], yi);
+            rr[ik] = _mm_add_ps(rr[ik], yr); ri[ik] = _mm_sub_ps(ri[ik], yi);
         }
-        e4_bitrev_row32_sse(rr, ri);
         e4_cftbsub_soa_sse(32, rr, ri, cftw);
         for (int cb = 0; cb < 32; cb += 4) {
             __m128 r0 = rr[cb + 0], r1 = rr[cb + 1], r2 = rr[cb + 2], r3 = rr[cb + 3];

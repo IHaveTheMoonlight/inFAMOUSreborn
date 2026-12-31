@@ -48,14 +48,19 @@ typedef struct {
     __m128i special;  /* LUT result for special selectors */
 } ec_shufb_pre;
 
-static inline __attribute__((always_inline)) ec_shufb_pre ec_make_pre(__m128i c) {
-    const __m128i lut = _mm_setr_epi8(0,0,0,0, 0,0,0,0, 0,0,0,0,
-                                      (char)0xFF,(char)0xFF,(char)0x80,(char)0x80);
+static inline __attribute__((always_inline)) ec_shufb_pre ec_make_pre(
+    __m128i c, int need_special) {
     ec_shufb_pre p;
     p.idx = _mm_xor_si128(c, _mm_set1_epi8(0x03));
     p.blend = _mm_slli_epi16(c, 3);
-    p.special = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(c, 4),
-                                                    _mm_set1_epi8(0x0F)));
+    if (need_special) {
+        const __m128i lut = _mm_setr_epi8(0,0,0,0, 0,0,0,0, 0,0,0,0,
+                                          (char)0xFF,(char)0xFF,(char)0x80,(char)0x80);
+        p.special = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(c, 4),
+                                                        _mm_set1_epi8(0x0F)));
+    } else {
+        p.special = _mm_setzero_si128();
+    }
     return p;
 }
 
@@ -181,17 +186,17 @@ static inline __attribute__((always_inline)) int ec_f8c0_run(
 
     /* Precompute all 11 invariant shufb controls once per call (r29 is
      * also used as the control for the 4 rotated dynamic shufb calls). */
-    const ec_shufb_pre p6  = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[6]));
-    const ec_shufb_pre p7  = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[7]));
-    const ec_shufb_pre p14 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[14]));
-    const ec_shufb_pre p15 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[15]));
-    const ec_shufb_pre p17 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[17]));
-    const ec_shufb_pre p18 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[18]));
-    const ec_shufb_pre p28 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[28]));
-    const ec_shufb_pre p32 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[32]));
-    const ec_shufb_pre p40 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[40]));
-    const ec_shufb_pre p57 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[57]));
-    const ec_shufb_pre p29 = ec_make_pre(r29);
+    const ec_shufb_pre p6  = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[6]), has_special);
+    const ec_shufb_pre p7  = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[7]), has_special);
+    const ec_shufb_pre p14 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[14]), has_special);
+    const ec_shufb_pre p15 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[15]), has_special);
+    const ec_shufb_pre p17 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[17]), has_special);
+    const ec_shufb_pre p18 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[18]), has_special);
+    const ec_shufb_pre p28 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[28]), has_special);
+    const ec_shufb_pre p32 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[32]), has_special);
+    const ec_shufb_pre p40 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[40]), has_special);
+    const ec_shufb_pre p57 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[57]), has_special);
+    const ec_shufb_pre p29 = ec_make_pre(r29, has_special);
 
     /* Precompute the invariant spu_shlqby mask from r33.word0 & 0x1F. */
     const uint32_t shl_sh = r33_w0 & 0x1Fu;
@@ -516,18 +521,25 @@ static __attribute__((noinline)) int spu_nk_eC2C0_F8C0(spu_context* ctx) {
      * control is loop-invariant, so the two versions differ only by the rare
      * special-byte OR.  Clang does not unswitch this automatically. */
     const __m128i r29 = _mm_loadu_si128((const __m128i*)&ctx->gpr[29]);
-    const int has_special =
-        (_mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[6]))  |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[7]))  |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[14])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[15])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[17])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[18])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[28])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[32])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[40])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[57])) |
-         _mm_movemask_epi8(r29)) != 0;
+    /* Bit 7 of any control byte selects an SPU shufb special byte.
+     * OR the controls first, then extract one movemask instead of ten
+     * movemask + scalar OR pairs. */
+    const __m128i sp0 = _mm_or_si128(
+        _mm_or_si128(_mm_loadu_si128((const __m128i*)&ctx->gpr[6]),
+                     _mm_loadu_si128((const __m128i*)&ctx->gpr[7])),
+        _mm_or_si128(_mm_loadu_si128((const __m128i*)&ctx->gpr[14]),
+                     _mm_loadu_si128((const __m128i*)&ctx->gpr[15])));
+    const __m128i sp1 = _mm_or_si128(
+        _mm_or_si128(_mm_loadu_si128((const __m128i*)&ctx->gpr[17]),
+                     _mm_loadu_si128((const __m128i*)&ctx->gpr[18])),
+        _mm_or_si128(_mm_loadu_si128((const __m128i*)&ctx->gpr[28]),
+                     _mm_loadu_si128((const __m128i*)&ctx->gpr[32])));
+    const __m128i sp2 = _mm_or_si128(
+        _mm_or_si128(_mm_loadu_si128((const __m128i*)&ctx->gpr[40]),
+                     _mm_loadu_si128((const __m128i*)&ctx->gpr[57])),
+        r29);
+    const int has_special = _mm_movemask_epi8(
+        _mm_or_si128(_mm_or_si128(sp0, sp1), sp2)) != 0;
     /* Instantiate the constant-folded no-special and rare-special loops
      * explicitly so neither compiler relies on loop unswitching. */
     if (__builtin_expect(!has_special, 1))

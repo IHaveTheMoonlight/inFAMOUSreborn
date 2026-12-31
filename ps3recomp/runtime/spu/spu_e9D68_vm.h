@@ -1369,58 +1369,33 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
     static const __attribute__((aligned(16))) uint32_t k_r8[4] = {
         0x801C800Cu, 0x80188008u, 0x80148004u, 0x80108000u
     };
-    static const __attribute__((aligned(16))) uint32_t k_r24_idx[5][4] = {
+    typedef struct __attribute__((aligned(16))) {
+        uint32_t k_r24_idx[5][4];
+        uint32_t k_r24_b4[5][4];
+        uint32_t k_r10_idx_be[16][4];
+        uint32_t k_r10_b4_be[16][4];
+        uint32_t k_r14_shr_be[16][4];
+        uint32_t k_r17_rot[16][4];
+        uint32_t k_r6_rot[16][4];
+        uint8_t k_pc4[16];
+        int8_t k_shl_win[32];
+    } e9_7cc0_tables;
+    static const e9_7cc0_tables k_t = {
+        {
         { 0x831F830Fu, 0x831B830Bu, 0x83178307u, 0x83138303u }, /* c=0  */
         { 0x83238313u, 0x831F830Fu, 0x831B830Bu, 0x83178307u }, /* c=4  */
         { 0x83278317u, 0x83238313u, 0x831F830Fu, 0x831B830Bu }, /* c=8  */
         { 0x832B831Bu, 0x83278317u, 0x83238313u, 0x831F830Fu }, /* c=12 */
         { 0x832F831Fu, 0x832B831Bu, 0x83278317u, 0x83238313u }, /* c=16 */
-    };
-    static const __attribute__((aligned(16))) uint32_t k_r24_b4[5][4] = {
+    },
+        {
         { 0x00E00060u, 0x00C00040u, 0x00A00020u, 0x00800000u }, /* c=0  */
         { 0x00000080u, 0x00E00060u, 0x00C00040u, 0x00A00020u }, /* c=4  */
         { 0x002000A0u, 0x00000080u, 0x00E00060u, 0x00C00040u }, /* c=8  */
         { 0x004000C0u, 0x002000A0u, 0x00000080u, 0x00E00060u }, /* c=12 */
         { 0x006000E0u, 0x004000C0u, 0x002000A0u, 0x00000080u }, /* c=16 */
-    };
-    static const __attribute__((aligned(16))) uint32_t k_r6_rot[16][4] = {
-        { 0x00000000u, 0xFFFFFF03u, 0xFF030302u, 0x03020101u },
-        { 0x000000FFu, 0xFFFF03FFu, 0x03030203u, 0x02010100u },
-        { 0x0000FFFFu, 0xFF03FF03u, 0x03020302u, 0x01010000u },
-        { 0x00FFFFFFu, 0x03FF0303u, 0x02030201u, 0x01000000u },
-        { 0xFFFFFF03u, 0xFF030302u, 0x03020101u, 0x00000000u },
-        { 0xFFFF03FFu, 0x03030203u, 0x02010100u, 0x000000FFu },
-        { 0xFF03FF03u, 0x03020302u, 0x01010000u, 0x0000FFFFu },
-        { 0x03FF0303u, 0x02030201u, 0x01000000u, 0x00FFFFFFu },
-        { 0xFF030302u, 0x03020101u, 0x00000000u, 0xFFFFFF03u },
-        { 0x03030203u, 0x02010100u, 0x000000FFu, 0xFFFF03FFu },
-        { 0x03020302u, 0x01010000u, 0x0000FFFFu, 0xFF03FF03u },
-        { 0x02030201u, 0x01000000u, 0x00FFFFFFu, 0x03FF0303u },
-        { 0x03020101u, 0x00000000u, 0xFFFFFF03u, 0xFF030302u },
-        { 0x02010100u, 0x000000FFu, 0xFFFF03FFu, 0x03030203u },
-        { 0x01010000u, 0x0000FFFFu, 0xFF03FF03u, 0x03020302u },
-        { 0x01000000u, 0x00FFFFFFu, 0x03FF0303u, 0x02030201u },
-    };
-    static const __attribute__((aligned(16))) uint32_t k_r17_rot[16][4] = {
-        { 0x04040404u, 0xFFFFFF07u, 0xFF070706u, 0x07060505u },
-        { 0x040404FFu, 0xFFFF07FFu, 0x07070607u, 0x06050504u },
-        { 0x0404FFFFu, 0xFF07FF07u, 0x07060706u, 0x05050404u },
-        { 0x04FFFFFFu, 0x07FF0707u, 0x06070605u, 0x05040404u },
-        { 0xFFFFFF07u, 0xFF070706u, 0x07060505u, 0x04040404u },
-        { 0xFFFF07FFu, 0x07070607u, 0x06050504u, 0x040404FFu },
-        { 0xFF07FF07u, 0x07060706u, 0x05050404u, 0x0404FFFFu },
-        { 0x07FF0707u, 0x06070605u, 0x05040404u, 0x04FFFFFFu },
-        { 0xFF070706u, 0x07060505u, 0x04040404u, 0xFFFFFF07u },
-        { 0x07070607u, 0x06050504u, 0x040404FFu, 0xFFFF07FFu },
-        { 0x07060706u, 0x05050404u, 0x0404FFFFu, 0xFF07FF07u },
-        { 0x06070605u, 0x05040404u, 0x04FFFFFFu, 0x07FF0707u },
-        { 0x07060505u, 0x04040404u, 0xFFFFFF07u, 0xFF070706u },
-        { 0x06050504u, 0x040404FFu, 0xFFFF07FFu, 0x07070607u },
-        { 0x05050404u, 0x0404FFFFu, 0xFF07FF07u, 0x07060706u },
-        { 0x05040404u, 0x04FFFFFFu, 0x07FF0707u, 0x06070605u },
-    };
-    /* Pre-bswapped k_r10_idx/k_r10_b4 produce r32_be directly (saves 1 vpshufb/iter). */
-    static const __attribute__((aligned(16))) uint32_t k_r10_idx_be[16][4] = {
+    },
+        {
         { 0x04050001u, 0x0C0D0809u, 0x14151011u, 0x1C1D1819u },
         { 0x09040500u, 0x110C0D08u, 0x19141510u, 0x011C1D18u },
         { 0x08090405u, 0x10110C0Du, 0x18191415u, 0x00011C1Du },
@@ -1437,8 +1412,8 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         { 0x011C1D18u, 0x09040500u, 0x110C0D08u, 0x19141510u },
         { 0x00011C1Du, 0x08090405u, 0x10110C0Du, 0x18191415u },
         { 0x0500011Cu, 0x0D080904u, 0x1510110Cu, 0x1D181914u },
-    };
-    static const __attribute__((aligned(16))) uint32_t k_r10_b4_be[16][4] = {
+    },
+        {
         { 0x00000000u, 0x00000000u, 0x80808080u, 0x80808080u },
         { 0x00000000u, 0x80000000u, 0x80808080u, 0x00808080u },
         { 0x00000000u, 0x80800000u, 0x80808080u, 0x00008080u },
@@ -1455,6 +1430,66 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         { 0x00808080u, 0x00000000u, 0x80000000u, 0x80808080u },
         { 0x00008080u, 0x00000000u, 0x80800000u, 0x80808080u },
         { 0x00000080u, 0x00000000u, 0x80808000u, 0x80808080u },
+    },
+        {
+        { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0xFFFFFF00u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0xFFFF0000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0xFF000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0x00000000u, 0xFFFFFF00u, 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0x00000000u, 0xFFFF0000u, 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0x00000000u, 0xFF000000u, 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0x00000000u, 0x00000000u, 0xFFFFFF00u, 0xFFFFFFFFu },
+        { 0x00000000u, 0x00000000u, 0xFFFF0000u, 0xFFFFFFFFu },
+        { 0x00000000u, 0x00000000u, 0xFF000000u, 0xFFFFFFFFu },
+        { 0x00000000u, 0x00000000u, 0x00000000u, 0xFFFFFFFFu },
+        { 0x00000000u, 0x00000000u, 0x00000000u, 0xFFFFFF00u },
+        { 0x00000000u, 0x00000000u, 0x00000000u, 0xFFFF0000u },
+        { 0x00000000u, 0x00000000u, 0x00000000u, 0xFF000000u },
+    },
+        {
+        { 0x04040404u, 0xFFFFFF07u, 0xFF070706u, 0x07060505u },
+        { 0x040404FFu, 0xFFFF07FFu, 0x07070607u, 0x06050504u },
+        { 0x0404FFFFu, 0xFF07FF07u, 0x07060706u, 0x05050404u },
+        { 0x04FFFFFFu, 0x07FF0707u, 0x06070605u, 0x05040404u },
+        { 0xFFFFFF07u, 0xFF070706u, 0x07060505u, 0x04040404u },
+        { 0xFFFF07FFu, 0x07070607u, 0x06050504u, 0x040404FFu },
+        { 0xFF07FF07u, 0x07060706u, 0x05050404u, 0x0404FFFFu },
+        { 0x07FF0707u, 0x06070605u, 0x05040404u, 0x04FFFFFFu },
+        { 0xFF070706u, 0x07060505u, 0x04040404u, 0xFFFFFF07u },
+        { 0x07070607u, 0x06050504u, 0x040404FFu, 0xFFFF07FFu },
+        { 0x07060706u, 0x05050404u, 0x0404FFFFu, 0xFF07FF07u },
+        { 0x06070605u, 0x05040404u, 0x04FFFFFFu, 0x07FF0707u },
+        { 0x07060505u, 0x04040404u, 0xFFFFFF07u, 0xFF070706u },
+        { 0x06050504u, 0x040404FFu, 0xFFFF07FFu, 0x07070607u },
+        { 0x05050404u, 0x0404FFFFu, 0xFF07FF07u, 0x07060706u },
+        { 0x05040404u, 0x04FFFFFFu, 0x07FF0707u, 0x06070605u },
+    },
+        {
+        { 0x00000000u, 0xFFFFFF03u, 0xFF030302u, 0x03020101u },
+        { 0x000000FFu, 0xFFFF03FFu, 0x03030203u, 0x02010100u },
+        { 0x0000FFFFu, 0xFF03FF03u, 0x03020302u, 0x01010000u },
+        { 0x00FFFFFFu, 0x03FF0303u, 0x02030201u, 0x01000000u },
+        { 0xFFFFFF03u, 0xFF030302u, 0x03020101u, 0x00000000u },
+        { 0xFFFF03FFu, 0x03030203u, 0x02010100u, 0x000000FFu },
+        { 0xFF03FF03u, 0x03020302u, 0x01010000u, 0x0000FFFFu },
+        { 0x03FF0303u, 0x02030201u, 0x01000000u, 0x00FFFFFFu },
+        { 0xFF030302u, 0x03020101u, 0x00000000u, 0xFFFFFF03u },
+        { 0x03030203u, 0x02010100u, 0x000000FFu, 0xFFFF03FFu },
+        { 0x03020302u, 0x01010000u, 0x0000FFFFu, 0xFF03FF03u },
+        { 0x02030201u, 0x01000000u, 0x00FFFFFFu, 0x03FF0303u },
+        { 0x03020101u, 0x00000000u, 0xFFFFFF03u, 0xFF030302u },
+        { 0x02010100u, 0x000000FFu, 0xFFFF03FFu, 0x03030203u },
+        { 0x01010000u, 0x0000FFFFu, 0xFF03FF03u, 0x03020302u },
+        { 0x01000000u, 0x00FFFFFFu, 0x03FF0303u, 0x02030201u },
+    },
+        { 0,1,1,2, 1,2,2,3, 1,2,2,3, 2,3,3,4 },
+        {
+        -1,-1,-1,-1, -1,-1,-1,-1, -1,-1,-1,-1, -1,-1,-1,-1,
+         0, 1, 2, 3,  4, 5, 6, 7,  8, 9,10,11, 12,13,14,15
+    }
     };
     static const __attribute__((aligned(16))) uint32_t k_r14_shr[16][4] = {
         { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
@@ -1474,31 +1509,6 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         { 0x00000000u, 0x00000000u, 0x00000000u, 0x0000FFFFu },
         { 0x00000000u, 0x00000000u, 0x00000000u, 0x000000FFu },
     };
-    /* Raw-BE byte-order twin of k_r14_shr for zero-bswap blendv on LS quadwords. */
-    static const __attribute__((aligned(16))) uint32_t k_r14_shr_be[16][4] = {
-        { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
-        { 0xFFFFFF00u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
-        { 0xFFFF0000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
-        { 0xFF000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
-        { 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
-        { 0x00000000u, 0xFFFFFF00u, 0xFFFFFFFFu, 0xFFFFFFFFu },
-        { 0x00000000u, 0xFFFF0000u, 0xFFFFFFFFu, 0xFFFFFFFFu },
-        { 0x00000000u, 0xFF000000u, 0xFFFFFFFFu, 0xFFFFFFFFu },
-        { 0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu },
-        { 0x00000000u, 0x00000000u, 0xFFFFFF00u, 0xFFFFFFFFu },
-        { 0x00000000u, 0x00000000u, 0xFFFF0000u, 0xFFFFFFFFu },
-        { 0x00000000u, 0x00000000u, 0xFF000000u, 0xFFFFFFFFu },
-        { 0x00000000u, 0x00000000u, 0x00000000u, 0xFFFFFFFFu },
-        { 0x00000000u, 0x00000000u, 0x00000000u, 0xFFFFFF00u },
-        { 0x00000000u, 0x00000000u, 0x00000000u, 0xFFFF0000u },
-        { 0x00000000u, 0x00000000u, 0x00000000u, 0xFF000000u },
-    };
-    static const uint8_t k_pc4[16] = { 0,1,1,2, 1,2,2,3, 1,2,2,3, 2,3,3,4 };
-    static const int8_t k_shl_win[32] = {
-        -1,-1,-1,-1, -1,-1,-1,-1, -1,-1,-1,-1, -1,-1,-1,-1,
-         0, 1, 2, 3,  4, 5, 6, 7,  8, 9,10,11, 12,13,14,15
-    };
-
     const __m128i bswap    = e9_bswap_mask();
     const __m128i r9_shuf  = _mm_setr_epi8(0,1,0,1, 0,1,0,1, 0,1,0,1, 0,1,0,1);
     const __m128i r11_shuf = _mm_setr_epi8(0,-1,0,-1, 0,-1,0,-1, 0,-1,0,-1, 0,-1,0,-1);
@@ -1549,7 +1559,7 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         __m128i r24_eff = _mm_add_epi32(r24_0, _mm_load_si128((const __m128i*)k_r8));
         r20 = e9_shufb_m(r21, r20, r24_eff);
 
-        uint32_t pc_hi   = (uint32_t)k_pc4[b0 >> 4];
+        uint32_t pc_hi   = (uint32_t)k_t.k_pc4[b0 >> 4];
         uint32_t r28_cnt = pc_hi << 2;
         uint32_t clz_in  = 32767u & gbb;
         uint32_t shift_bytes = (uint32_t)__builtin_clz((clz_in << 1) | 1u) - 15u;
@@ -1559,10 +1569,10 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         __m128i r25_ah = r20;
         uint32_t r30_w0 = b0 >> 5;
         r31_be = _mm_load_si128((const __m128i*)(ls + (r5_w0 & 0x3FFF0u)));
-        __m128i r27_be = _mm_load_si128((const __m128i*)k_r14_shr_be[r5_w0 & 15u]);
+        __m128i r27_be = _mm_load_si128((const __m128i*)k_t.k_r14_shr_be[r5_w0 & 15u]);
 
-        __m128i r10_idx = _mm_load_si128((const __m128i*)k_r10_idx_be[r5_neg]);
-        __m128i r10_b4  = _mm_load_si128((const __m128i*)k_r10_b4_be[r5_neg]);
+        __m128i r10_idx = _mm_load_si128((const __m128i*)k_t.k_r10_idx_be[r5_neg]);
+        __m128i r10_b4  = _mm_load_si128((const __m128i*)k_t.k_r10_b4_be[r5_neg]);
         r32_be = _mm_blendv_epi8(_mm_shuffle_epi8(r22, r10_idx), _mm_shuffle_epi8(r23, r10_idx), r10_b4);
 
         {
@@ -1572,12 +1582,12 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
             r23 = _mm_mullo_epi32(lo16, _mm_set1_epi32(48));
         }
 
-        r20 = _mm_load_si128((const __m128i*)k_r17_rot[r28_w0_pre]);
-        r4_rev = _mm_shuffle_epi8(r4_rev, _mm_loadu_si128((const __m128i*)(k_shl_win + (16u - shift_bytes))));
+        r20 = _mm_load_si128((const __m128i*)k_t.k_r17_rot[r28_w0_pre]);
+        r4_rev = _mm_shuffle_epi8(r4_rev, _mm_loadu_si128((const __m128i*)(k_t.k_shl_win + (16u - shift_bytes))));
         uint32_t r21_sh = (r30_w0 - r28_cnt) & 15u;
         r25_be = _mm_blendv_epi8(r31_be, r32_be, r27_be);
         _mm_store_si128((__m128i*)(ls + ((r5_w0 + 0x10u) & 0x3FFF0u)), r32_be);
-        r21 = _mm_load_si128((const __m128i*)k_r6_rot[r21_sh]);
+        r21 = _mm_load_si128((const __m128i*)k_t.k_r6_rot[r21_sh]);
         _mm_store_si128((__m128i*)(ls + (r5_w0 & 0x3FFF0u)), r25_be);
 
         r13  = _mm_add_epi8(
@@ -1602,11 +1612,11 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         uint32_t r5_neg = (0u - r5_w0) & 15u;
         uint32_t r28_w0_pre = (b0 >> 1) & 7u;
 
-        __m128i idx24 = _mm_load_si128((const __m128i*)k_r24_idx[prev_pc_hi]);
-        __m128i b4_24 = _mm_load_si128((const __m128i*)k_r24_b4[prev_pc_hi]);
+        __m128i idx24 = _mm_load_si128((const __m128i*)k_t.k_r24_idx[prev_pc_hi]);
+        __m128i b4_24 = _mm_load_si128((const __m128i*)k_t.k_r24_b4[prev_pc_hi]);
         r20 = _mm_blendv_epi8(_mm_shuffle_epi8(r21, idx24), _mm_shuffle_epi8(r20, idx24), b4_24);
 
-        uint32_t pc_hi   = (uint32_t)k_pc4[b0 >> 4];
+        uint32_t pc_hi   = (uint32_t)k_t.k_pc4[b0 >> 4];
         uint32_t r28_cnt = pc_hi << 2;
         uint32_t clz_in  = 32767u & gbb;
         uint32_t shift_bytes = (uint32_t)__builtin_clz((clz_in << 1) | 1u) - 15u;
@@ -1617,10 +1627,10 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         __m128i r25_ah = _mm_add_epi16(r20, r16);
         uint32_t r30_w0 = b0 >> 5;
         r31_be = _mm_load_si128((const __m128i*)(ls + (r5_w0 & 0x3FFF0u)));
-        __m128i r27_be = _mm_load_si128((const __m128i*)k_r14_shr_be[r5_w0 & 15u]);
+        __m128i r27_be = _mm_load_si128((const __m128i*)k_t.k_r14_shr_be[r5_w0 & 15u]);
 
-        __m128i r10_idx = _mm_load_si128((const __m128i*)k_r10_idx_be[r5_neg]);
-        __m128i r10_b4  = _mm_load_si128((const __m128i*)k_r10_b4_be[r5_neg]);
+        __m128i r10_idx = _mm_load_si128((const __m128i*)k_t.k_r10_idx_be[r5_neg]);
+        __m128i r10_b4  = _mm_load_si128((const __m128i*)k_t.k_r10_b4_be[r5_neg]);
         r32_be = _mm_blendv_epi8(_mm_shuffle_epi8(r22, r10_idx), _mm_shuffle_epi8(r23, r10_idx), r10_b4);
 
         {
@@ -1630,14 +1640,14 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
             r23 = _mm_mullo_epi32(lo16, _mm_set1_epi32(48));
         }
 
-        r20 = _mm_load_si128((const __m128i*)k_r17_rot[r28_w0_pre]);
-        r4_rev = _mm_shuffle_epi8(r4_rev, _mm_loadu_si128((const __m128i*)(k_shl_win + (16u - shift_bytes))));
+        r20 = _mm_load_si128((const __m128i*)k_t.k_r17_rot[r28_w0_pre]);
+        r4_rev = _mm_shuffle_epi8(r4_rev, _mm_loadu_si128((const __m128i*)(k_t.k_shl_win + (16u - shift_bytes))));
         uint32_t r21_sh = (r30_w0 - r28_cnt) & 15u;
         r25_be = _mm_blendv_epi8(r31_be, r32_be, r27_be);
         _mm_store_si128((__m128i*)(ls + ((r5_w0 + 0x10u) & 0x3FFF0u)), r32_be);
         base_hw = (uint16_t)(base_hw + (uint16_t)(prev_shift << 3));
         r16 = _mm_set1_epi16((int16_t)base_hw);
-        r21 = _mm_load_si128((const __m128i*)k_r6_rot[r21_sh]);
+        r21 = _mm_load_si128((const __m128i*)k_t.k_r6_rot[r21_sh]);
         _mm_store_si128((__m128i*)(ls + (r5_w0 & 0x3FFF0u)), r25_be);
 
         r5_v = _mm_add_epi32(r18, r5_v);

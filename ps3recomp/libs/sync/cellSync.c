@@ -45,7 +45,15 @@
 #  endif
 #  define SYNC_LIKELY(x)      __builtin_expect(!!(x), 1)
 #  define SYNC_UNLIKELY(x)    __builtin_expect(!!(x), 0)
-#  define SYNC_NOINLINE       __attribute__((noinline))
+#  if defined(__clang__)
+#    define SYNC_NOINLINE     __attribute__((noinline))
+#  elif defined(__GNUC__) && __GNUC__ >= 8
+#    define SYNC_NOINLINE     __attribute__((noinline, noipa))
+#  elif defined(__GNUC__)
+#    define SYNC_NOINLINE     __attribute__((noinline))
+#  else
+#    define SYNC_NOINLINE
+#  endif
 static inline uint32_t sync_bswap32(uint32_t v)
 {
     return __builtin_bswap32(v);
@@ -56,18 +64,33 @@ static inline uint64_t sync_bswap64(uint64_t v)
 }
 #endif
 
-/* Bounded exponential PAUSE backoff (Zen 2 SMT-friendly) before yielding. */
-static inline void sync_backoff(unsigned* pause_cnt, unsigned* rounds)
+/* Keep noinline helper return values opaque so compilers still tail-call
+ * them instead of folding a constant success/failure return. */
+static inline s32 sync_ret_opaque(s32 v)
 {
-    unsigned n = *pause_cnt;
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(_MSC_VER)
+    __asm__ __volatile__("" : "+r"(v));
+#endif
+    return v;
+}
+
+/* Bounded exponential PAUSE backoff (Zen 2 SMT-friendly) before yielding.
+ * State packs the pause count in the low byte and the yield round count above
+ * it and is passed/returned by value, so blocking loops keep it in a register
+ * instead of spilling address-taken locals. */
+static inline uint32_t sync_backoff(uint32_t state)
+{
+    unsigned n = state & 0xFFu;
+    unsigned rounds = state >> 8;
     for (unsigned i = 0; i < n; i++)
         SYNC_PAUSE();
     if (n < 16u)
-        *pause_cnt = n << 1;
-    if (++(*rounds) >= 64u) {
+        n <<= 1;
+    if (++rounds >= 64u) {
         SYNC_YIELD();
-        *rounds = 0u;
+        rounds = 0u;
     }
+    return n | (rounds << 8);
 }
 
 /* =========================================================================
@@ -100,6 +123,11 @@ static inline int sync_trace(void)
 {
     int v = atomic_load_explicit(&s_sync_trace, memory_order_relaxed);
     return SYNC_UNLIKELY(v < 0) ? sync_trace_init() : v;
+}
+/* Non-calling check: true while tracing may need lazy init or logging. */
+static inline int sync_trace_pending(void)
+{
+    return atomic_load_explicit(&s_sync_trace, memory_order_relaxed) != 0;
 }
 
 #ifdef _WIN32
@@ -134,10 +162,24 @@ static SYNC_NOINLINE void sync_watch_log(const char* op, uint32_t ea,
                 sync_bswap32(atomic_load_explicit(&m->lock, memory_order_relaxed)),
                 SYNC_TID());
 }
+/* Non-calling watch gate: true on lazy init or when ea matches the watch EA. */
+static inline int sync_watch_wanted(uint32_t ea)
+{
+    int64_t v = atomic_load_explicit(&s_sync_watch, memory_order_relaxed);
+    if (SYNC_UNLIKELY(v == -2))
+        return 1;
+    return v >= 0 && ea && (uint32_t)v == ea;
+}
+static SYNC_NOINLINE void sync_watch_checked_log(const char* op, uint32_t ea,
+                                                 CellSyncMutex* m)
+{
+    uint32_t w = sync_watch();
+    if (ea && ea == w)
+        sync_watch_log(op, ea, m);
+}
 #define SYNC_WATCH_LOG(op, ea, m) do { \
-    uint32_t _w = sync_watch(); \
-    if (SYNC_UNLIKELY((ea) && (ea) == _w)) \
-        sync_watch_log((op), (ea), (m)); \
+    if (SYNC_UNLIKELY(sync_watch_wanted(ea))) \
+        sync_watch_checked_log((op), (ea), (m)); \
     } while (0)
 
 /* Cold diagnostic helpers: keep the formatting/stdio code out of the hot
@@ -155,6 +197,20 @@ static SYNC_NOINLINE void sync_trace_unlock_log(uint32_t ea)
 {
     fprintf(stderr, "[SYNC] UNLOCK  ea=0x%08X tid=%lu\n", ea, SYNC_TID());
 }
+/* Tail-callable trace wrappers keep the no-call fast path free of a stack
+ * frame on compilers that do not shrink-wrap cold calls. */
+static SYNC_NOINLINE s32 sync_trace_lock_ok(uint32_t ea, unsigned ticket)
+{
+    if (sync_trace())
+        sync_trace_lock_log(ea, ticket);
+    return sync_ret_opaque(CELL_OK);
+}
+static SYNC_NOINLINE s32 sync_trace_trylock_ok(uint32_t ea)
+{
+    if (sync_trace())
+        sync_trace_trylock_log(ea);
+    return sync_ret_opaque(CELL_OK);
+}
 
 /* The mutex word is shared with SPU code that takes it with GETLLAR/PUTLLC.
  * A PUTLLC compares its snapshot and then copies the whole 128-byte line,
@@ -167,6 +223,49 @@ extern void spu_lockline_lock_ea(uint32_t ea);
 extern void spu_lockline_unlock_ea(uint32_t ea);
 extern int  spu_coh_is_reserved(uint32_t ea);
 extern void spu_coh_notify_write(uint32_t ea);
+
+/* Inline reservation probe with the weak-symbol fallback kept whole-function:
+ * armed < 0 is the stand-alone-test sentinel (no spu_coherency linked) and
+ * reports "reserved" so the operation takes the exact slow path, which calls
+ * ppu_mem_coh_is_ -> spu_coh_is_reserved. No cross-TU call appears on the
+ * ordinary PPU-only fast path. */
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+static inline int sync_coh_is_(uint32_t ea)
+{
+    int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (SYNC_UNLIKELY(armed <= 0))
+        return armed < 0;
+    uint32_t line = ea >> 7;
+    return (int)((__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED)
+                  >> (line & 7u)) & 1u);
+}
+static inline int sync_block_coh_is_(uint32_t ea, uint32_t len)
+{
+    int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (SYNC_UNLIKELY(armed <= 0))
+        return armed < 0;
+    uint32_t line = ea >> 7;
+    uint32_t last = (ea + (len - 1u)) >> 7;
+    for (;;) {
+        if (SYNC_UNLIKELY((__atomic_load_n(&s_coh_bitmap[line >> 3],
+                                           __ATOMIC_RELAXED)
+                           >> (line & 7u)) & 1u))
+            return 1;
+        if (line == last) break;
+        line++;
+    }
+    return 0;
+}
+#else
+static inline int sync_coh_is_(uint32_t ea)
+{
+    return ppu_mem_coh_is_(ea);
+}
+static inline int sync_block_coh_is_(uint32_t ea, uint32_t len)
+{
+    return vm_block_first_reserved(ea, len, NULL);
+}
+#endif
 
 /* The stripe lock only has to serialize against an SPU PUTLLC on the line.
  * ppu_mem_coh_is_() is the inline bitmap probe the PPU store fast paths use:
@@ -190,24 +289,28 @@ static SYNC_NOINLINE int sync_cas_coh_slow(CellSyncMutex* m, uint32_t ea,
     return ok;
 }
 
-static inline int sync_cas(CellSyncMutex* m, uint32_t ea, uint32_t* expected, uint32_t desired)
+static SYNC_NOINLINE s32 sync_mutex_init_coh(CellSyncMutex* mutex, uint32_t ea)
 {
-    if (SYNC_LIKELY(!ppu_mem_coh_is_(ea)))
-        return atomic_compare_exchange_strong_explicit(
-            &m->lock, expected, desired,
-            memory_order_acq_rel, memory_order_relaxed);
-    return sync_cas_coh_slow(m, ea, expected, desired, 0);
+    spu_lockline_lock_ea(ea);
+    atomic_store_explicit(&mutex->lock, 0u, memory_order_release);
+    if (SYNC_UNLIKELY(ppu_mem_coh_is_(ea)))
+        spu_coh_notify_write(ea);
+    spu_lockline_unlock_ea(ea);
+    return sync_ret_opaque(CELL_OK);
 }
 
-/* Unlock only needs release ordering; a failed CAS does not read protected data. */
-static inline int sync_cas_release(CellSyncMutex* m, uint32_t ea,
-                                   uint32_t* expected, uint32_t desired)
+static inline s32 sync_mutex_init_body(CellSyncMutex* mutex, uint32_t ea)
 {
-    if (SYNC_LIKELY(!ppu_mem_coh_is_(ea)))
-        return atomic_compare_exchange_strong_explicit(
-            &m->lock, expected, desired,
-            memory_order_release, memory_order_relaxed);
-    return sync_cas_coh_slow(m, ea, expected, desired, 1);
+    if (SYNC_UNLIKELY(sync_coh_is_(ea)))
+        return sync_mutex_init_coh(mutex, ea);
+    atomic_store_explicit(&mutex->lock, 0u, memory_order_release);   /* m_freed = m_order = 0 -> free */
+    return CELL_OK;
+}
+
+static SYNC_NOINLINE s32 sync_mutex_init_watched(CellSyncMutex* mutex, uint32_t ea)
+{
+    sync_watch_checked_log("INIT", ea, mutex);
+    return sync_mutex_init_body(mutex, ea);
 }
 
 s32 cellSyncMutexInitialize(CellSyncMutex* mutex)
@@ -216,18 +319,108 @@ s32 cellSyncMutexInitialize(CellSyncMutex* mutex)
     mutex = GUEST_PTR(mutex, CellSyncMutex*);
     if (!mutex)
         return CELL_SYNC_ERROR_NULL_POINTER;
+    if (SYNC_UNLIKELY(sync_watch_wanted(_ea)))
+        return sync_mutex_init_watched(mutex, _ea);
+    return sync_mutex_init_body(mutex, _ea);
+}
 
-    SYNC_WATCH_LOG("INIT", _ea, mutex);
-    if (SYNC_LIKELY(!ppu_mem_coh_is_(_ea))) {
-        atomic_store_explicit(&mutex->lock, 0u, memory_order_release);   /* m_freed = m_order = 0 -> free */
-        return CELL_OK;
+static SYNC_NOINLINE s32 sync_mutex_wait_ticket(CellSyncMutex* mutex, uint32_t ea,
+                                                uint16_t ticket)
+{
+    uint32_t state = 1u;
+    const uint16_t ticket_be = (uint16_t)(sync_bswap32((uint32_t)ticket) >> 16);
+    for (;;) {
+        uint32_t raw_w = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
+        if ((uint16_t)raw_w == ticket_be) {
+            atomic_thread_fence(memory_order_acquire);
+            if (SYNC_UNLIKELY(sync_trace_pending()))
+                return sync_trace_lock_ok(ea, ticket);
+            return sync_ret_opaque(CELL_OK);
+        }
+        state = sync_backoff(state);
     }
-    spu_lockline_lock_ea(_ea);
-    atomic_store_explicit(&mutex->lock, 0u, memory_order_release);
-    if (SYNC_UNLIKELY(ppu_mem_coh_is_(_ea)))
-        spu_coh_notify_write(_ea);
-    spu_lockline_unlock_ea(_ea);
-    return CELL_OK;
+}
+
+static SYNC_NOINLINE s32 sync_mutex_lock_coh(CellSyncMutex* mutex, uint32_t ea,
+                                             uint32_t raw)
+{
+    uint32_t state = 1u;
+    uint16_t ticket = 0u, freed = 0u;
+    for (;;) {
+        uint32_t g = sync_bswap32(raw);
+        ticket = (uint16_t)g;                       /* m_order */
+        freed  = (uint16_t)(g >> 16);               /* m_freed */
+        uint32_t ng = (g & 0xFFFF0000u) | (uint16_t)(ticket + 1u);
+        uint32_t expected = raw;
+        if (SYNC_LIKELY(sync_cas_coh_slow(mutex, ea, &expected,
+                                          sync_bswap32(ng), 0)))
+            break;
+        raw = expected;
+        state = sync_backoff(state);
+    }
+    if (freed == ticket) {
+        if (SYNC_UNLIKELY(sync_trace_pending()))
+            return sync_trace_lock_ok(ea, ticket);
+        return sync_ret_opaque(CELL_OK);
+    }
+    return sync_mutex_wait_ticket(mutex, ea, ticket);
+}
+
+static SYNC_NOINLINE s32 sync_mutex_lock_retry(CellSyncMutex* mutex, uint32_t ea,
+                                               uint32_t raw)
+{
+    uint32_t state = 1u;
+    for (;;) {
+        state = sync_backoff(state);
+        if (SYNC_UNLIKELY(sync_coh_is_(ea)))
+            return sync_mutex_lock_coh(mutex, ea, raw);
+        uint32_t g = sync_bswap32(raw);
+        uint16_t ticket = (uint16_t)g;
+        uint16_t freed  = (uint16_t)(g >> 16);
+        uint32_t ng = (g & 0xFFFF0000u) | (uint16_t)(ticket + 1u);
+        uint32_t expected = raw;
+        if (atomic_compare_exchange_strong_explicit(
+                &mutex->lock, &expected, sync_bswap32(ng),
+                memory_order_acq_rel, memory_order_relaxed)) {
+            if (freed == ticket) {
+                if (SYNC_UNLIKELY(sync_trace_pending()))
+                    return sync_trace_lock_ok(ea, ticket);
+                return sync_ret_opaque(CELL_OK);
+            }
+            return sync_mutex_wait_ticket(mutex, ea, ticket);
+        }
+        raw = expected;
+    }
+}
+
+static inline s32 sync_mutex_lock_body(CellSyncMutex* mutex, uint32_t ea)
+{
+    uint32_t raw = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
+    uint32_t g = sync_bswap32(raw);
+    uint16_t ticket = (uint16_t)g;                  /* m_order */
+    uint16_t freed  = (uint16_t)(g >> 16);          /* m_freed */
+    uint32_t ng = (g & 0xFFFF0000u) | (uint16_t)(ticket + 1u);
+    uint32_t desired = sync_bswap32(ng);
+    if (SYNC_UNLIKELY(sync_coh_is_(ea)))
+        return sync_mutex_lock_coh(mutex, ea, raw);
+    uint32_t expected = raw;
+    if (SYNC_LIKELY(atomic_compare_exchange_strong_explicit(
+            &mutex->lock, &expected, desired,
+            memory_order_acq_rel, memory_order_relaxed))) {
+        if (SYNC_LIKELY(freed == ticket)) {
+            if (SYNC_UNLIKELY(sync_trace_pending()))
+                return sync_trace_lock_ok(ea, ticket);
+            return CELL_OK;
+        }
+        return sync_mutex_wait_ticket(mutex, ea, ticket);
+    }
+    return sync_mutex_lock_retry(mutex, ea, expected);
+}
+
+static SYNC_NOINLINE s32 sync_mutex_lock_watched(CellSyncMutex* mutex, uint32_t ea)
+{
+    sync_watch_checked_log("LOCK", ea, mutex);
+    return sync_mutex_lock_body(mutex, ea);
 }
 
 s32 cellSyncMutexLock(CellSyncMutex* mutex)
@@ -236,44 +429,52 @@ s32 cellSyncMutexLock(CellSyncMutex* mutex)
     mutex = GUEST_PTR(mutex, CellSyncMutex*);
     if (!mutex)
         return CELL_SYNC_ERROR_NULL_POINTER;
-    SYNC_WATCH_LOG("LOCK", _ea, mutex);
+    if (SYNC_UNLIKELY(sync_watch_wanted(_ea)))
+        return sync_mutex_lock_watched(mutex, _ea);
+    return sync_mutex_lock_body(mutex, _ea);
+}
 
-    /* Take a ticket. */
-    uint32_t raw = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
-    uint16_t ticket, freed;
-    unsigned pause_cnt = 1u, rounds = 0u;
-    for (;;) {
-        uint32_t g = sync_bswap32(raw);
-        ticket = (uint16_t)g;                       /* m_order */
-        freed  = (uint16_t)(g >> 16);               /* m_freed */
-        uint32_t ng = (g & 0xFFFF0000u) | (uint16_t)(ticket + 1u);
-        if (SYNC_LIKELY(sync_cas(mutex, _ea, &raw, sync_bswap32(ng))))
-            break;
-        /* Failed CAS already wrote the observed word back into raw. */
-        sync_backoff(&pause_cnt, &rounds);
+static SYNC_NOINLINE s32 sync_mutex_trylock_coh(CellSyncMutex* mutex, uint32_t ea,
+                                                uint32_t raw)
+{
+    uint32_t g  = sync_bswap32(raw);
+    uint32_t ng = (g & 0xFFFF0000u) | (uint16_t)(g + 1u);
+    uint32_t expected = raw;
+    if (sync_cas_coh_slow(mutex, ea, &expected, sync_bswap32(ng), 0)) {
+        if (SYNC_UNLIKELY(sync_trace_pending()))
+            return sync_trace_trylock_ok(ea);
+        return sync_ret_opaque(CELL_OK);
     }
-    /* Fast path: mutex was free when our acq_rel CAS took the ticket. */
-    if (SYNC_LIKELY(freed == ticket)) {
-        if (SYNC_UNLIKELY(sync_trace()))
-            sync_trace_lock_log(_ea, ticket);
+    return CELL_SYNC_ERROR_BUSY;
+}
+
+static inline s32 sync_mutex_trylock_body(CellSyncMutex* mutex, uint32_t ea)
+{
+    uint32_t raw = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
+    /* freed/order are the two halves of the guest word, so bswap32 preserves
+     * their equality; reject a held mutex before swapping. */
+    if ((uint16_t)(raw >> 16) != (uint16_t)raw)      /* someone holds it */
+        return CELL_SYNC_ERROR_BUSY;
+    uint32_t g  = sync_bswap32(raw);
+    uint32_t ng = (g & 0xFFFF0000u) | (uint16_t)(g + 1u);
+    uint32_t desired = sync_bswap32(ng);
+    if (SYNC_UNLIKELY(sync_coh_is_(ea)))
+        return sync_mutex_trylock_coh(mutex, ea, raw);
+    uint32_t expected = raw;
+    if (atomic_compare_exchange_strong_explicit(
+            &mutex->lock, &expected, desired,
+            memory_order_acq_rel, memory_order_relaxed)) {
+        if (SYNC_UNLIKELY(sync_trace_pending()))
+            return sync_trace_trylock_ok(ea);
         return CELL_OK;
     }
-    /* Wait until our ticket is served (relaxed spin; acquire once served).
-     * Compare the raw word's freed half directly: byteswapping the ticket
-     * once keeps bswap out of the spin loop. */
-    pause_cnt = 1u;
-    rounds = 0u;
-    const uint16_t ticket_be = (uint16_t)(sync_bswap32((uint32_t)ticket) >> 16);
-    for (;;) {
-        uint32_t raw_w = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
-        if ((uint16_t)raw_w == ticket_be) {
-            atomic_thread_fence(memory_order_acquire);
-            if (SYNC_UNLIKELY(sync_trace()))
-                sync_trace_lock_log(_ea, ticket);
-            return CELL_OK;
-        }
-        sync_backoff(&pause_cnt, &rounds);
-    }
+    return CELL_SYNC_ERROR_BUSY;                    /* lost the race */
+}
+
+static SYNC_NOINLINE s32 sync_mutex_trylock_watched(CellSyncMutex* mutex, uint32_t ea)
+{
+    sync_watch_checked_log("TRYLOCK", ea, mutex);
+    return sync_mutex_trylock_body(mutex, ea);
 }
 
 s32 cellSyncMutexTryLock(CellSyncMutex* mutex)
@@ -282,22 +483,75 @@ s32 cellSyncMutexTryLock(CellSyncMutex* mutex)
     mutex = GUEST_PTR(mutex, CellSyncMutex*);
     if (!mutex)
         return CELL_SYNC_ERROR_NULL_POINTER;
-    SYNC_WATCH_LOG("TRYLOCK", _ea, mutex);
+    if (SYNC_UNLIKELY(sync_watch_wanted(_ea)))
+        return sync_mutex_trylock_watched(mutex, _ea);
+    return sync_mutex_trylock_body(mutex, _ea);
+}
 
-    uint32_t raw = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
-    /* freed/order are the two halves of the guest word, so bswap32 preserves
-     * their equality; reject a held mutex before swapping. */
-    if ((uint16_t)(raw >> 16) != (uint16_t)raw)      /* someone holds it */
-        return CELL_SYNC_ERROR_BUSY;
-
-    uint32_t g  = sync_bswap32(raw);
-    uint32_t ng = (g & 0xFFFF0000u) | (uint16_t)(g + 1u);
-    if (sync_cas(mutex, _ea, &raw, sync_bswap32(ng))) {
-        if (SYNC_UNLIKELY(sync_trace()))
-            sync_trace_trylock_log(_ea);
-        return CELL_OK;
+static SYNC_NOINLINE s32 sync_mutex_unlock_coh(CellSyncMutex* mutex, uint32_t ea,
+                                               uint32_t raw)
+{
+    uint32_t state = 1u;
+    for (;;) {
+        uint32_t g  = sync_bswap32(raw);
+        uint32_t ng = ((uint32_t)(uint16_t)((g >> 16) + 1u) << 16) | (uint16_t)g;
+        uint32_t expected = raw;
+        if (SYNC_LIKELY(sync_cas_coh_slow(mutex, ea, &expected,
+                                          sync_bswap32(ng), 1)))
+            return sync_ret_opaque(CELL_OK);
+        raw = expected;
+        state = sync_backoff(state);
     }
-    return CELL_SYNC_ERROR_BUSY;                    /* lost the race */
+}
+
+static SYNC_NOINLINE s32 sync_mutex_unlock_retry(CellSyncMutex* mutex, uint32_t ea,
+                                                 uint32_t raw)
+{
+    uint32_t state = 1u;
+    for (;;) {
+        state = sync_backoff(state);
+        if (SYNC_UNLIKELY(sync_coh_is_(ea)))
+            return sync_mutex_unlock_coh(mutex, ea, raw);
+        uint32_t g  = sync_bswap32(raw);
+        uint32_t ng = ((uint32_t)(uint16_t)((g >> 16) + 1u) << 16) | (uint16_t)g;
+        uint32_t expected = raw;
+        if (atomic_compare_exchange_strong_explicit(
+                &mutex->lock, &expected, sync_bswap32(ng),
+                memory_order_release, memory_order_relaxed))
+            return sync_ret_opaque(CELL_OK);
+        raw = expected;
+    }
+}
+
+static inline s32 sync_mutex_unlock_body(CellSyncMutex* mutex, uint32_t ea)
+{
+    uint32_t raw = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
+    uint32_t g  = sync_bswap32(raw);
+    uint32_t ng = ((uint32_t)(uint16_t)((g >> 16) + 1u) << 16) | (uint16_t)g;
+    uint32_t desired = sync_bswap32(ng);
+    if (SYNC_UNLIKELY(sync_coh_is_(ea)))
+        return sync_mutex_unlock_coh(mutex, ea, raw);
+    uint32_t expected = raw;
+    if (SYNC_LIKELY(atomic_compare_exchange_strong_explicit(
+            &mutex->lock, &expected, desired,
+            memory_order_release, memory_order_relaxed)))
+        return CELL_OK;
+    return sync_mutex_unlock_retry(mutex, ea, expected);
+}
+
+static SYNC_NOINLINE s32 sync_mutex_unlock_traced(CellSyncMutex* mutex, uint32_t ea)
+{
+    if (sync_trace())
+        sync_trace_unlock_log(ea);
+    return sync_mutex_unlock_body(mutex, ea);
+}
+
+static SYNC_NOINLINE s32 sync_mutex_unlock_watched(CellSyncMutex* mutex, uint32_t ea)
+{
+    sync_watch_checked_log("UNLOCK", ea, mutex);
+    if (SYNC_UNLIKELY(sync_trace_pending()))
+        return sync_mutex_unlock_traced(mutex, ea);
+    return sync_mutex_unlock_body(mutex, ea);
 }
 
 s32 cellSyncMutexUnlock(CellSyncMutex* mutex)
@@ -306,21 +560,11 @@ s32 cellSyncMutexUnlock(CellSyncMutex* mutex)
     mutex = GUEST_PTR(mutex, CellSyncMutex*);
     if (!mutex)
         return CELL_SYNC_ERROR_NULL_POINTER;
-    SYNC_WATCH_LOG("UNLOCK", _ea, mutex);
-
-    if (SYNC_UNLIKELY(sync_trace()))
-        sync_trace_unlock_log(_ea);
-
-    uint32_t raw = atomic_load_explicit(&mutex->lock, memory_order_relaxed);
-    unsigned pause_cnt = 1u, rounds = 0u;
-    for (;;) {                                      /* m_freed++ */
-        uint32_t g  = sync_bswap32(raw);
-        uint32_t ng = ((uint32_t)(uint16_t)((g >> 16) + 1u) << 16) | (uint16_t)g;
-        if (SYNC_LIKELY(sync_cas_release(mutex, _ea, &raw, sync_bswap32(ng))))
-            return CELL_OK;
-        /* Failed CAS already wrote the observed word back into raw. */
-        sync_backoff(&pause_cnt, &rounds);
-    }
+    if (SYNC_UNLIKELY(sync_watch_wanted(_ea)))
+        return sync_mutex_unlock_watched(mutex, _ea);
+    if (SYNC_UNLIKELY(sync_trace_pending()))
+        return sync_mutex_unlock_traced(mutex, _ea);
+    return sync_mutex_unlock_body(mutex, _ea);
 }
 
 /* =========================================================================
@@ -376,6 +620,17 @@ s32 cellSyncBarrierTryNotify(CellSyncBarrier* barrier)
     return cellSyncBarrierNotify(barrier);
 }
 
+static SYNC_NOINLINE s32 sync_barrier_wait_slow(CellSyncBarrier* barrier,
+                                                unsigned int phase)
+{
+    uint32_t state = 1u;
+    do {
+        state = sync_backoff(state);
+    } while (atomic_load_explicit(&barrier->phase, memory_order_relaxed) == phase);
+    atomic_thread_fence(memory_order_acquire);
+    return sync_ret_opaque(CELL_OK);
+}
+
 s32 cellSyncBarrierWait(CellSyncBarrier* barrier)
 {
     barrier = GUEST_PTR(barrier, CellSyncBarrier*);
@@ -383,13 +638,9 @@ s32 cellSyncBarrierWait(CellSyncBarrier* barrier)
         return CELL_SYNC_ERROR_NULL_POINTER;
 
     unsigned int phase = atomic_load_explicit(&barrier->phase, memory_order_acquire);
-    unsigned pause_cnt = 1u, rounds = 0u;
-
-    /* Wait until the phase changes (all have arrived); acquire once it does. */
-    while (atomic_load_explicit(&barrier->phase, memory_order_relaxed) == phase)
-        sync_backoff(&pause_cnt, &rounds);
+    if (SYNC_UNLIKELY(atomic_load_explicit(&barrier->phase, memory_order_relaxed) == phase))
+        return sync_barrier_wait_slow(barrier, phase);
     atomic_thread_fence(memory_order_acquire);
-
     return CELL_OK;
 }
 
@@ -428,6 +679,31 @@ s32 cellSyncRwmInitialize(CellSyncRwm* rwm, void* buffer, u32 size)
     return CELL_OK;
 }
 
+static SYNC_NOINLINE s32 sync_rwm_read_slow(CellSyncRwm* rwm, void* dst)
+{
+    uint32_t state = 1u;
+    /* Wait until no writer is active (relaxed spin, no RFO traffic) */
+    while (atomic_load_explicit(&rwm->writer, memory_order_relaxed) != 0u)
+        state = sync_backoff(state);
+
+    /* Dekker entry pair: seq_cst readers++ vs seq_cst writer load. */
+    atomic_fetch_add_explicit(&rwm->readers, 1, memory_order_seq_cst);
+
+    for (;;) {
+        if (atomic_load_explicit(&rwm->writer, memory_order_seq_cst) == 0u)
+            break;
+        atomic_fetch_sub_explicit(&rwm->readers, 1, memory_order_release);
+        while (atomic_load_explicit(&rwm->writer, memory_order_relaxed) != 0u)
+            state = sync_backoff(state);
+        atomic_fetch_add_explicit(&rwm->readers, 1, memory_order_seq_cst);
+    }
+
+    const u32 sz = rwm->size;
+    memcpy(dst, rwm->buffer, sz);
+    atomic_fetch_sub_explicit(&rwm->readers, 1, memory_order_release);
+    return sync_ret_opaque(CELL_OK);
+}
+
 s32 cellSyncRwmRead(CellSyncRwm* rwm, void* dst)
 {
     rwm = GUEST_PTR(rwm, CellSyncRwm*);
@@ -435,20 +711,13 @@ s32 cellSyncRwmRead(CellSyncRwm* rwm, void* dst)
     if (!rwm || !dst)
         return CELL_SYNC_ERROR_NULL_POINTER;
 
-    unsigned pause_cnt = 1u, rounds = 0u;
+    if (SYNC_UNLIKELY(atomic_load_explicit(&rwm->writer, memory_order_relaxed) != 0u))
+        return sync_rwm_read_slow(rwm, dst);
 
-    /* Wait until no writer is active (relaxed spin, no RFO traffic) */
-    while (SYNC_UNLIKELY(atomic_load_explicit(&rwm->writer, memory_order_relaxed) != 0u))
-        sync_backoff(&pause_cnt, &rounds);
-
-    /* Dekker entry pair: seq_cst readers++ vs seq_cst writer load. */
     atomic_fetch_add_explicit(&rwm->readers, 1, memory_order_seq_cst);
-
-    while (SYNC_UNLIKELY(atomic_load_explicit(&rwm->writer, memory_order_seq_cst) != 0u)) {
+    if (SYNC_UNLIKELY(atomic_load_explicit(&rwm->writer, memory_order_seq_cst) != 0u)) {
         atomic_fetch_sub_explicit(&rwm->readers, 1, memory_order_release);
-        while (atomic_load_explicit(&rwm->writer, memory_order_relaxed) != 0u)
-            sync_backoff(&pause_cnt, &rounds);
-        atomic_fetch_add_explicit(&rwm->readers, 1, memory_order_seq_cst);
+        return sync_rwm_read_slow(rwm, dst);
     }
 
     const u32 sz = rwm->size;
@@ -482,6 +751,50 @@ s32 cellSyncRwmTryRead(CellSyncRwm* rwm, void* dst)
     return CELL_OK;
 }
 
+static SYNC_NOINLINE s32 sync_rwm_write_wait_copy_slow(CellSyncRwm* rwm,
+                                                       const void* src)
+{
+    uint32_t state = 1u;
+    while (atomic_load_explicit(&rwm->readers, memory_order_relaxed) > 0)
+        state = sync_backoff(state);
+    atomic_thread_fence(memory_order_acquire);
+    const u32 sz = rwm->size;
+    memcpy(rwm->buffer, src, sz);
+    atomic_store_explicit(&rwm->writer, 0u, memory_order_release);
+    return sync_ret_opaque(CELL_OK);
+}
+
+static SYNC_NOINLINE s32 sync_rwm_write_slow(CellSyncRwm* rwm, const void* src)
+{
+    /* Acquire write lock (TTAS + Dekker seq_cst CAS) */
+    uint32_t state = 1u;
+    for (;;) {
+        state = sync_backoff(state);
+        if (atomic_load_explicit(&rwm->writer, memory_order_relaxed) == 0u) {
+            unsigned int expected = 0u;
+            if (atomic_compare_exchange_weak_explicit(
+                    &rwm->writer, &expected, 1u,
+                    memory_order_seq_cst, memory_order_relaxed))
+                break;
+        }
+    }
+
+    /* Wait for all readers to finish.  The first seq_cst check completes the
+     * Dekker pair with RwmRead; the spin is relaxed and acquires once the
+     * reader count reaches zero. */
+    if (atomic_load_explicit(&rwm->readers, memory_order_seq_cst) > 0) {
+        state = 1u;
+        while (atomic_load_explicit(&rwm->readers, memory_order_relaxed) > 0)
+            state = sync_backoff(state);
+        atomic_thread_fence(memory_order_acquire);
+    }
+
+    const u32 sz = rwm->size;
+    memcpy(rwm->buffer, src, sz);
+    atomic_store_explicit(&rwm->writer, 0u, memory_order_release);
+    return sync_ret_opaque(CELL_OK);
+}
+
 s32 cellSyncRwmWrite(CellSyncRwm* rwm, const void* src)
 {
     rwm = GUEST_PTR(rwm, CellSyncRwm*);
@@ -489,30 +802,23 @@ s32 cellSyncRwmWrite(CellSyncRwm* rwm, const void* src)
     if (!rwm || !src)
         return CELL_SYNC_ERROR_NULL_POINTER;
 
-    unsigned pause_cnt = 1u, rounds = 0u;
-
     /* Acquire write lock (TTAS + Dekker seq_cst CAS) */
-    for (;;) {
-        if (SYNC_LIKELY(atomic_load_explicit(&rwm->writer, memory_order_relaxed) == 0u)) {
-            unsigned int expected = 0u;
-            if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
-                    &rwm->writer, &expected, 1u,
-                    memory_order_seq_cst, memory_order_relaxed)))
-                break;
-        }
-        sync_backoff(&pause_cnt, &rounds);
+    int locked = 0;
+    if (SYNC_LIKELY(atomic_load_explicit(&rwm->writer, memory_order_relaxed) == 0u)) {
+        unsigned int expected = 0u;
+        if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
+                &rwm->writer, &expected, 1u,
+                memory_order_seq_cst, memory_order_relaxed)))
+            locked = 1;
     }
+    if (SYNC_UNLIKELY(!locked))
+        return sync_rwm_write_slow(rwm, src);
 
     /* Wait for all readers to finish.  The first seq_cst check completes the
      * Dekker pair with RwmRead; the spin is relaxed and acquires once the
      * reader count reaches zero. */
-    if (SYNC_UNLIKELY(atomic_load_explicit(&rwm->readers, memory_order_seq_cst) > 0)) {
-        pause_cnt = 1u;
-        rounds = 0u;
-        while (atomic_load_explicit(&rwm->readers, memory_order_relaxed) > 0)
-            sync_backoff(&pause_cnt, &rounds);
-        atomic_thread_fence(memory_order_acquire);
-    }
+    if (SYNC_UNLIKELY(atomic_load_explicit(&rwm->readers, memory_order_seq_cst) > 0))
+        return sync_rwm_write_wait_copy_slow(rwm, src);
 
     const u32 sz = rwm->size;
     memcpy(rwm->buffer, src, sz);
@@ -568,6 +874,21 @@ s32 cellSyncRwmTryWrite(CellSyncRwm* rwm, const void* src)
  * so ctrl updates run under spu_lockline_lock_ea(q) and notify only that line.
  * =====================================================================*/
 
+static SYNC_NOINLINE void queue_spinlock_acquire_slow(atomic_uint* lock)
+{
+    uint32_t state = 1u;
+    for (;;) {
+        while (atomic_load_explicit(lock, memory_order_relaxed) != 0u)
+            state = sync_backoff(state);
+        unsigned int expected = 0u;
+        if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
+                lock, &expected, 1u,
+                memory_order_acquire, memory_order_relaxed)))
+            return;
+        state = sync_backoff(state);
+    }
+}
+
 static inline void queue_spinlock_acquire(atomic_uint* lock)
 {
     if (SYNC_LIKELY(atomic_load_explicit(lock, memory_order_relaxed) == 0u)) {
@@ -577,17 +898,7 @@ static inline void queue_spinlock_acquire(atomic_uint* lock)
                 memory_order_acquire, memory_order_relaxed)))
             return;
     }
-    unsigned pause_cnt = 1u, rounds = 0u;
-    for (;;) {
-        while (atomic_load_explicit(lock, memory_order_relaxed) != 0u)
-            sync_backoff(&pause_cnt, &rounds);
-        unsigned int expected = 0u;
-        if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
-                lock, &expected, 1u,
-                memory_order_acquire, memory_order_relaxed)))
-            return;
-        sync_backoff(&pause_cnt, &rounds);
-    }
+    queue_spinlock_acquire_slow(lock);
 }
 
 static inline void queue_spinlock_release(atomic_uint* lock)
@@ -616,6 +927,10 @@ static inline int sq_trace(void)
     int v = atomic_load_explicit(&s_sq_trace, memory_order_relaxed);
     return SYNC_UNLIKELY(v < 0) ? sq_trace_init() : v;
 }
+static inline int sq_trace_pending(void)
+{
+    return atomic_load_explicit(&s_sq_trace, memory_order_relaxed) != 0;
+}
 
 /* The two control words are adjacent in one guest line; load/store them as
  * one big-endian u64: (x0 << 32) | x4. Saves a load, a bswap and (for the
@@ -630,8 +945,10 @@ static inline void sq_store_be64(uint32_t ea, uint64_t val, memory_order ord)
     atomic_store_explicit((_Atomic(uint64_t)*)vm_ptr64(ea), sync_bswap64(val), ord);
 }
 
-/* Apply op to ctrl atomically; op returns 0 to leave ctrl untouched. */
-typedef int (*sq_op)(uint32_t* x0, uint32_t* x4, uint32_t depth, uint32_t* pos);
+/* Apply an operation to the control pair atomically. Returns the old
+ * big-endian-decoded control word on success so callers can recover `pos`
+ * without an out-parameter escaping to the stack. */
+enum { SQ_OP_PUSH = 0, SQ_OP_POP = 1, SQ_OP_PEEK = 2, SQ_OP_CLEAR = 3 };
 
 static inline int sq_can_push(uint32_t q, uint32_t depth)
 {
@@ -656,6 +973,46 @@ static inline int sq_can_clear(uint32_t q)
     return !((x0 >> 24) || (x4 >> 24));
 }
 
+typedef struct {
+    uint64_t ctrl;
+    int ok;
+} sq_upd;
+
+typedef struct {
+    uint64_t old_ctrl;
+    int ok;
+} sq_res;
+
+static inline sq_upd sq_update(uint64_t ctrl, uint32_t depth, int op)
+{
+    uint32_t x0 = (uint32_t)(ctrl >> 32), x4 = (uint32_t)ctrl;
+    uint32_t next = x0 & 0xFFFFFFu, pop = x0 >> 24;
+    uint32_t count = x4 & 0xFFFFFFu, push = x4 >> 24;
+    switch (op) {
+    case SQ_OP_PUSH:
+        if (push || count + pop >= depth) return (sq_upd){0ull, 0};
+        next = (next + 1u != depth) ? (next + 1u) : 0u;
+        x0 = (pop << 24) | next;
+        x4 = (1u << 24) | (count + 1u);
+        break;
+    case SQ_OP_POP:
+        if (pop || count <= push) return (sq_upd){0ull, 0};
+        x0 = (1u << 24) | next;
+        x4 = (push << 24) | (count - 1u);
+        break;
+    case SQ_OP_PEEK:
+        if (pop || count <= push) return (sq_upd){0ull, 0};
+        x0 = (1u << 24) | next;
+        break;
+    default: /* SQ_OP_CLEAR */
+        if (pop || push) return (sq_upd){0ull, 0};
+        x0 = 0u;
+        x4 = 0u;
+        break;
+    }
+    return (sq_upd){((uint64_t)x0 << 32) | x4, 1};
+}
+
 static SYNC_NOINLINE void sq_trace_init_log(uint32_t q, uint32_t b,
                                             u32 size, u32 depth)
 {
@@ -670,53 +1027,72 @@ static SYNC_NOINLINE void sq_trace_take_log(const char* op, uint32_t q, uint32_t
 {
     fprintf(stderr, "[SYNCQ] %s q=0x%08X pos=%u\n", op, q, pos);
 }
-
-static inline int sq_apply_depth(uint32_t q, uint32_t depth, sq_op op, uint32_t* pos)
+static SYNC_NOINLINE s32 sq_trace_init_ok(uint32_t q, uint32_t b, u32 size, u32 depth)
 {
-    /* PPU-only queue control line: an atomic 64-bit CAS is enough; the
-     * stripe lock is only needed to serialize against an SPU PUTLLC. */
-    if (SYNC_LIKELY(!ppu_mem_coh_is_(q))) {
-        _Atomic(uint64_t)* ctrlp = (_Atomic(uint64_t)*)vm_ptr64(q);
-        uint64_t raw = atomic_load_explicit(ctrlp, memory_order_acquire);
-        for (;;) {
-            uint64_t ctrl = sync_bswap64(raw);
-            uint32_t x0 = (uint32_t)(ctrl >> 32), x4 = (uint32_t)ctrl;
-            if (!op(&x0, &x4, depth, pos))
-                return 0;
-            uint64_t nraw = sync_bswap64(((uint64_t)x0 << 32) | x4);
-            if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
-                    ctrlp, &raw, nraw,
-                    memory_order_acq_rel, memory_order_acquire)))
-                return 1;
-            SYNC_PAUSE();
-        }
-    }
+    if (sq_trace())
+        sq_trace_init_log(q, b, size, depth);
+    return sync_ret_opaque(CELL_OK);
+}
+static SYNC_NOINLINE s32 sq_trace_push_ok(uint32_t q, uint32_t pos)
+{
+    if (sq_trace())
+        sq_trace_push_log(q, pos);
+    return sync_ret_opaque(CELL_OK);
+}
+static SYNC_NOINLINE s32 sq_trace_take_ok(const char* op, uint32_t q, uint32_t pos)
+{
+    if (sq_trace())
+        sq_trace_take_log(op, q, pos);
+    return sync_ret_opaque(CELL_OK);
+}
+
+static SYNC_NOINLINE sq_res sq_apply_depth_coh(uint32_t q, uint32_t depth, int op)
+{
     spu_lockline_lock_ea(q);
     uint64_t ctrl = sq_load_be64(q, memory_order_acquire);
-    uint32_t x0 = (uint32_t)(ctrl >> 32), x4 = (uint32_t)ctrl;
-    int ok = op(&x0, &x4, depth, pos);
-    if (ok) {
-        sq_store_be64(q, ((uint64_t)x0 << 32) | x4, memory_order_release);
+    sq_upd u = sq_update(ctrl, depth, op);
+    if (u.ok) {
+        sq_store_be64(q, u.ctrl, memory_order_release);
         if (SYNC_UNLIKELY(ppu_mem_coh_is_(q)))
             spu_coh_notify_write(q);
     }
     spu_lockline_unlock_ea(q);
-    return ok;
+    return (sq_res){u.ok ? ctrl : 0ull, u.ok};
+}
+
+static inline sq_res sq_apply_depth_fast(uint32_t q, uint32_t depth, int op)
+{
+    _Atomic(uint64_t)* ctrlp = (_Atomic(uint64_t)*)vm_ptr64(q);
+    uint64_t raw = atomic_load_explicit(ctrlp, memory_order_acquire);
+    for (;;) {
+        uint64_t ctrl = sync_bswap64(raw);
+        sq_upd u = sq_update(ctrl, depth, op);
+        if (!u.ok)
+            return (sq_res){0ull, 0};
+        uint64_t nraw = sync_bswap64(u.ctrl);
+        if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
+                ctrlp, &raw, nraw,
+                memory_order_acq_rel, memory_order_acquire)))
+            return (sq_res){ctrl, 1};
+        SYNC_PAUSE();
+    }
+}
+
+static inline sq_res sq_apply_depth(uint32_t q, uint32_t depth, int op)
+{
+    /* PPU-only queue control line: an atomic 64-bit CAS is enough; the
+     * stripe lock is only needed to serialize against an SPU PUTLLC. */
+    if (SYNC_LIKELY(!sync_coh_is_(q)))
+        return sq_apply_depth_fast(q, depth, op);
+    return sq_apply_depth_coh(q, depth, op);
 }
 
 /* Clear _push (off=4) or _pop (off=0) flag word. The guest flag is the high
  * byte of its big-endian u32, i.e. the low byte of the host word, so no
  * byteswap is needed. PPU-only lines clear it with one 64-bit RMW that cannot
  * race the 64-bit CAS above. */
-static inline void sq_clear_flag_word(uint32_t q, uint32_t off)
+static SYNC_NOINLINE void sq_clear_flag_coh(uint32_t q, uint32_t off)
 {
-    if (SYNC_LIKELY(!ppu_mem_coh_is_(q))) {
-        uint64_t mask = (off == 0u) ? 0xFFFFFFFFFFFFFF00ull
-                                    : 0xFFFFFF00FFFFFFFFull;
-        atomic_fetch_and_explicit((_Atomic(uint64_t)*)vm_ptr64(q), mask,
-                                  memory_order_release);
-        return;
-    }
     spu_lockline_lock_ea(q);
     _Atomic(uint32_t)* p = (_Atomic(uint32_t)*)vm_ptr32(q + off);
     uint32_t w = atomic_load_explicit(p, memory_order_relaxed);
@@ -726,18 +1102,56 @@ static inline void sq_clear_flag_word(uint32_t q, uint32_t off)
     spu_lockline_unlock_ea(q);
 }
 
-static inline void sq_clear_both(uint32_t q)
+static inline void sq_clear_flag_fast(uint32_t q, uint32_t off)
 {
-    if (SYNC_LIKELY(!ppu_mem_coh_is_(q))) {
-        atomic_store_explicit((_Atomic(uint64_t)*)vm_ptr64(q), 0ull,
+    uint64_t mask = (off == 0u) ? 0xFFFFFFFFFFFFFF00ull
+                                : 0xFFFFFF00FFFFFFFFull;
+    atomic_fetch_and_explicit((_Atomic(uint64_t)*)vm_ptr64(q), mask,
                               memory_order_release);
+}
+
+static inline void sq_clear_flag_word(uint32_t q, uint32_t off)
+{
+    if (SYNC_LIKELY(!sync_coh_is_(q))) {
+        sq_clear_flag_fast(q, off);
         return;
     }
+    sq_clear_flag_coh(q, off);
+}
+
+static SYNC_NOINLINE s32 sq_clear_push_ok(uint32_t q, uint32_t pos)
+{
+    sq_clear_flag_coh(q, 4u);
+    if (SYNC_UNLIKELY(sq_trace_pending()))
+        sq_trace_push_ok(q, pos);
+    return sync_ret_opaque(CELL_OK);
+}
+
+static SYNC_NOINLINE s32 sq_clear_take_ok(uint32_t q, uint32_t pos, int op)
+{
+    sq_clear_flag_coh(q, 0u);
+    if (SYNC_UNLIKELY(sq_trace_pending()))
+        sq_trace_take_ok(op == SQ_OP_POP ? "pop " : "peek", q, pos);
+    return sync_ret_opaque(CELL_OK);
+}
+
+static SYNC_NOINLINE void sq_clear_both_coh(uint32_t q)
+{
     spu_lockline_lock_ea(q);
     sq_store_be64(q, 0ull, memory_order_release);
     if (SYNC_UNLIKELY(ppu_mem_coh_is_(q)))
         spu_coh_notify_write(q);
     spu_lockline_unlock_ea(q);
+}
+
+static inline void sq_clear_both(uint32_t q)
+{
+    if (SYNC_LIKELY(!sync_coh_is_(q))) {
+        atomic_store_explicit((_Atomic(uint64_t)*)vm_ptr64(q), 0ull,
+                              memory_order_release);
+        return;
+    }
+    sq_clear_both_coh(q);
 }
 
 static inline uint32_t sq_wrap_sub(uint32_t next, uint32_t depth, uint32_t count)
@@ -748,57 +1162,114 @@ static inline uint32_t sq_wrap_sub(uint32_t next, uint32_t depth, uint32_t count
     return idx;
 }
 
-static inline int sq_push_begin(uint32_t* x0, uint32_t* x4, uint32_t depth, uint32_t* pos)
+/* Cold finish for variable-size elements or a reserved data-buffer line: use
+ * the general coherence path and then release the in-progress flag. */
+static SYNC_NOINLINE s32 sq_push_finish_copy(uint32_t q, uint32_t pos, uint32_t n,
+                                             uint32_t buf_ea, uint32_t d)
 {
-    uint32_t next = *x0 & 0xFFFFFFu, pop = *x0 >> 24;
-    uint32_t count = *x4 & 0xFFFFFFu, push = *x4 >> 24;
-    if (push || count + pop >= depth) return 0;
-    *pos = next;
-    next = (next + 1u != depth) ? (next + 1u) : 0u;
-    *x0 = (pop << 24) | next;
-    *x4 = (1u << 24) | (count + 1u);
-    return 1;
+    vm_memcpy_to(buf_ea + pos * n, vm_ptr8(d), n);
+    sq_clear_flag_word(q, 4u);
+    if (SYNC_UNLIKELY(sq_trace_pending()))
+        sq_trace_push_ok(q, pos);
+    return sync_ret_opaque(CELL_OK);
 }
 
-static inline int sq_pop_begin(uint32_t* x0, uint32_t* x4, uint32_t depth, uint32_t* pos)
+static SYNC_NOINLINE s32 sq_take_finish_copy(uint32_t q, uint32_t pos, uint32_t n,
+                                             uint32_t buf_ea, uint32_t d, int op)
 {
-    uint32_t next = *x0 & 0xFFFFFFu, pop = *x0 >> 24;
-    uint32_t count = *x4 & 0xFFFFFFu, push = *x4 >> 24;
-    if (pop || count <= push) return 0;
-    *pos = sq_wrap_sub(next, depth, count);
-    *x0 = (1u << 24) | next;
-    *x4 = (push << 24) | (count - 1u);
-    return 1;
+    vm_memcpy_to(d, vm_ptr8(buf_ea + pos * n), n);
+    sq_clear_flag_word(q, 0u);
+    if (SYNC_UNLIKELY(sq_trace_pending()))
+        sq_trace_take_ok(op == SQ_OP_POP ? "pop " : "peek", q, pos);
+    return sync_ret_opaque(CELL_OK);
 }
 
-static inline int sq_peek_begin(uint32_t* x0, uint32_t* x4, uint32_t depth, uint32_t* pos)
+/* Fully coherent one-shot operations: the control line has an SPU
+ * reservation, so every control update runs under its stripe lock. */
+static SYNC_NOINLINE s32 sq_try_push_coh(uint32_t q, uint32_t d, uint32_t depth)
 {
-    uint32_t next = *x0 & 0xFFFFFFu, pop = *x0 >> 24;
-    uint32_t count = *x4 & 0xFFFFFFu, push = *x4 >> 24;
-    if (pop || count <= push) return 0;
-    *pos = sq_wrap_sub(next, depth, count);
-    *x0 = (1u << 24) | next;
-    return 1;
+    sq_res r = sq_apply_depth_coh(q, depth, SQ_OP_PUSH);
+    if (!r.ok) return CELL_SYNC_ERROR_BUSY;
+    uint32_t pos = (uint32_t)(r.old_ctrl >> 32) & 0xFFFFFFu;
+    uint32_t n = vm_read32(q + 0x08);
+    uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
+    vm_memcpy_to(buf_ea + pos * n, vm_ptr8(d), n);
+    sq_clear_flag_coh(q, 4u);
+    if (SYNC_UNLIKELY(sq_trace_pending()))
+        sq_trace_push_ok(q, pos);
+    return sync_ret_opaque(CELL_OK);
 }
 
-/* One-pass clear: wait until neither a push nor a pop is in progress, then
- * zero both control words together (same final state as the old three-lock
- * _pop flag / _push flag / both-clear sequence). */
-static inline int sq_clear_all(uint32_t* x0, uint32_t* x4, uint32_t d, uint32_t* p)
+static SYNC_NOINLINE s32 sq_try_take_coh(uint32_t q, uint32_t d, uint32_t depth, int op)
 {
-    (void)d; (void)p;
-    if (((*x0) >> 24) || ((*x4) >> 24)) return 0;
-    *x0 = 0u;
-    *x4 = 0u;
-    return 1;
+    sq_res r = sq_apply_depth_coh(q, depth, op);
+    if (!r.ok) return CELL_SYNC_ERROR_BUSY;
+    uint32_t x0 = (uint32_t)(r.old_ctrl >> 32), x4 = (uint32_t)r.old_ctrl;
+    uint32_t pos = sq_wrap_sub(x0 & 0xFFFFFFu, depth, x4 & 0xFFFFFFu);
+    uint32_t n = vm_read32(q + 0x08);
+    uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
+    vm_memcpy_to(d, vm_ptr8(buf_ea + pos * n), n);
+    sq_clear_flag_coh(q, 0u);
+    if (SYNC_UNLIKELY(sq_trace_pending()))
+        sq_trace_take_ok(op == SQ_OP_POP ? "pop " : "peek", q, pos);
+    return sync_ret_opaque(CELL_OK);
 }
 
-static inline void sq_copy_elem_to_vm(uint32_t dst_ea, const uint8_t* src, uint32_t n)
+/* Cold blocking loops. */
+static SYNC_NOINLINE s32 sq_push_block_slow(uint32_t q, uint32_t d, uint32_t depth)
 {
-    if (SYNC_LIKELY(n == 16u))
-        vm_memcpy_to(dst_ea, src, 16u);
-    else
-        vm_memcpy_to(dst_ea, src, n);
+    uint32_t state = 1u;
+    for (;;) {
+        sq_res r = sq_apply_depth(q, depth, SQ_OP_PUSH);
+        if (r.ok) {
+            uint32_t pos = (uint32_t)(r.old_ctrl >> 32) & 0xFFFFFFu;
+            uint32_t n = vm_read32(q + 0x08);
+            uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
+            vm_memcpy_to(buf_ea + pos * n, vm_ptr8(d), n);
+            sq_clear_flag_word(q, 4u);
+            if (SYNC_UNLIKELY(sq_trace_pending()))
+                return sq_trace_push_ok(q, pos);
+            return sync_ret_opaque(CELL_OK);
+        }
+        do {
+            state = sync_backoff(state);
+        } while (!sq_can_push(q, depth));
+    }
+}
+
+static SYNC_NOINLINE s32 sq_take_block_slow(uint32_t q, uint32_t d, uint32_t depth,
+                                            int op)
+{
+    uint32_t state = 1u;
+    for (;;) {
+        sq_res r = sq_apply_depth(q, depth, op);
+        if (r.ok) {
+            uint32_t x0 = (uint32_t)(r.old_ctrl >> 32), x4 = (uint32_t)r.old_ctrl;
+            uint32_t pos = sq_wrap_sub(x0 & 0xFFFFFFu, depth, x4 & 0xFFFFFFu);
+            uint32_t n = vm_read32(q + 0x08);
+            uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
+            vm_memcpy_to(d, vm_ptr8(buf_ea + pos * n), n);
+            sq_clear_flag_word(q, 0u);
+            if (SYNC_UNLIKELY(sq_trace_pending()))
+                return sq_trace_take_ok(op == SQ_OP_POP ? "pop " : "peek", q, pos);
+            return sync_ret_opaque(CELL_OK);
+        }
+        do {
+            state = sync_backoff(state);
+        } while (!sq_can_pop(q));
+    }
+}
+
+static SYNC_NOINLINE s32 sq_clear_block_slow(uint32_t q)
+{
+    uint32_t state = 1u;
+    for (;;) {
+        if (SYNC_LIKELY(sq_apply_depth(q, 0u, SQ_OP_CLEAR).ok))
+            return sync_ret_opaque(CELL_OK);
+        do {
+            state = sync_backoff(state);
+        } while (!sq_can_clear(q));
+    }
 }
 
 s32 cellSyncQueueInitialize(CellSyncQueue* queue, void* buffer,
@@ -815,8 +1286,8 @@ s32 cellSyncQueueInitialize(CellSyncQueue* queue, void* buffer,
     vm_write64(q + 0x10, b);
     vm_write64(q + 0x18, 0);
     sq_clear_both(q);
-    if (SYNC_UNLIKELY(sq_trace()))
-        sq_trace_init_log(q, b, size, depth);
+    if (SYNC_UNLIKELY(sq_trace_pending()))
+        return sq_trace_init_ok(q, b, size, depth);
     return CELL_OK;
 }
 
@@ -825,16 +1296,24 @@ s32 cellSyncQueueTryPush(CellSyncQueue* queue, const void* data)
     uint32_t q = (uint32_t)(uintptr_t)queue, d = (uint32_t)(uintptr_t)data;
     if (!q || !d) return CELL_SYNC_ERROR_NULL_POINTER;
     uint32_t depth = vm_read32(q + 0x0C);
-    if (!sq_can_push(q, depth)) return CELL_SYNC_ERROR_BUSY;
-    uint32_t pos;
-    if (!sq_apply_depth(q, depth, sq_push_begin, &pos)) return CELL_SYNC_ERROR_BUSY;
+    if (SYNC_UNLIKELY(sync_coh_is_(q)))
+        return sq_try_push_coh(q, d, depth);
+    sq_res r = sq_apply_depth_fast(q, depth, SQ_OP_PUSH);
+    if (!r.ok) return CELL_SYNC_ERROR_BUSY;
+    uint32_t pos = (uint32_t)(r.old_ctrl >> 32) & 0xFFFFFFu;
     uint32_t n = vm_read32(q + 0x08);
     uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
-    sq_copy_elem_to_vm(buf_ea + pos * n, vm_ptr8(d), n);
-    sq_clear_flag_word(q, 4u);                      /* clear _push */
-    if (SYNC_UNLIKELY(sq_trace()))
-        sq_trace_push_log(q, pos);
-    return CELL_OK;
+    uint32_t dst_ea = buf_ea + pos * n;
+    if (SYNC_LIKELY(n == 16u && !sync_block_coh_is_(dst_ea, 16u))) {
+        memcpy(vm_ptr8(dst_ea), vm_ptr8(d), 16u);
+        if (SYNC_UNLIKELY(sync_coh_is_(q)))
+            return sq_clear_push_ok(q, pos);
+        sq_clear_flag_fast(q, 4u);                  /* clear _push */
+        if (SYNC_UNLIKELY(sq_trace_pending()))
+            return sq_trace_push_ok(q, pos);
+        return CELL_OK;
+    }
+    return sq_push_finish_copy(q, pos, n, buf_ea, d);
 }
 
 s32 cellSyncQueuePush(CellSyncQueue* queue, const void* data)
@@ -842,73 +1321,85 @@ s32 cellSyncQueuePush(CellSyncQueue* queue, const void* data)
     uint32_t q = (uint32_t)(uintptr_t)queue, d = (uint32_t)(uintptr_t)data;
     if (!q || !d) return CELL_SYNC_ERROR_NULL_POINTER;
     uint32_t depth = vm_read32(q + 0x0C);
-    unsigned pause_cnt = 1u, rounds = 0u;
-    for (;;) {
-        uint32_t pos;
-        if (SYNC_LIKELY(sq_apply_depth(q, depth, sq_push_begin, &pos))) {
-            uint32_t n = vm_read32(q + 0x08);
-            uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
-            sq_copy_elem_to_vm(buf_ea + pos * n, vm_ptr8(d), n);
-            sq_clear_flag_word(q, 4u);              /* clear _push */
-            if (SYNC_UNLIKELY(sq_trace()))
-                sq_trace_push_log(q, pos);
-            return CELL_OK;
-        }
-        /* Full or a slot is busy: poll the lock-free precheck before taking
-         * the stripe lock again. */
-        do {
-            sync_backoff(&pause_cnt, &rounds);
-        } while (!sq_can_push(q, depth));
-    }
-}
-
-static inline s32 sq_take(CellSyncQueue* queue, void* data, sq_op op)
-{
-    uint32_t q = (uint32_t)(uintptr_t)queue, d = (uint32_t)(uintptr_t)data;
-    if (!q || !d) return CELL_SYNC_ERROR_NULL_POINTER;
-    if (!sq_can_pop(q)) return CELL_SYNC_ERROR_BUSY;
-    uint32_t depth = vm_read32(q + 0x0C);
-    uint32_t pos;
-    if (!sq_apply_depth(q, depth, op, &pos)) return CELL_SYNC_ERROR_BUSY;
+    if (SYNC_UNLIKELY(sync_coh_is_(q)))
+        return sq_push_block_slow(q, d, depth);
+    sq_res r = sq_apply_depth_fast(q, depth, SQ_OP_PUSH);
+    if (SYNC_UNLIKELY(!r.ok))
+        return sq_push_block_slow(q, d, depth);
+    uint32_t pos = (uint32_t)(r.old_ctrl >> 32) & 0xFFFFFFu;
     uint32_t n = vm_read32(q + 0x08);
     uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
-    sq_copy_elem_to_vm(d, vm_ptr8(buf_ea + pos * n), n);
-    sq_clear_flag_word(q, 0u);                      /* clear _pop */
-    if (SYNC_UNLIKELY(sq_trace()))
-        sq_trace_take_log(op == sq_pop_begin ? "pop " : "peek", q, pos);
-    return CELL_OK;
+    uint32_t dst_ea = buf_ea + pos * n;
+    if (SYNC_LIKELY(n == 16u && !sync_block_coh_is_(dst_ea, 16u))) {
+        memcpy(vm_ptr8(dst_ea), vm_ptr8(d), 16u);
+        if (SYNC_UNLIKELY(sync_coh_is_(q)))
+            return sq_clear_push_ok(q, pos);
+        sq_clear_flag_fast(q, 4u);                  /* clear _push */
+        if (SYNC_UNLIKELY(sq_trace_pending()))
+            return sq_trace_push_ok(q, pos);
+        return CELL_OK;
+    }
+    return sq_push_finish_copy(q, pos, n, buf_ea, d);
 }
 
-static inline s32 sq_take_blocking(CellSyncQueue* queue, void* data, sq_op op)
+static inline s32 sq_take(CellSyncQueue* queue, void* data, int op)
 {
     uint32_t q = (uint32_t)(uintptr_t)queue, d = (uint32_t)(uintptr_t)data;
     if (!q || !d) return CELL_SYNC_ERROR_NULL_POINTER;
     uint32_t depth = vm_read32(q + 0x0C);
-    unsigned pause_cnt = 1u, rounds = 0u;
-    for (;;) {
-        uint32_t pos;
-        if (SYNC_LIKELY(sq_apply_depth(q, depth, op, &pos))) {
-            uint32_t n = vm_read32(q + 0x08);
-            uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
-            sq_copy_elem_to_vm(d, vm_ptr8(buf_ea + pos * n), n);
-            sq_clear_flag_word(q, 0u);              /* clear _pop */
-            if (SYNC_UNLIKELY(sq_trace()))
-                sq_trace_take_log(op == sq_pop_begin ? "pop " : "peek", q, pos);
-            return CELL_OK;
-        }
-        /* Empty or a slot is busy: poll the lock-free precheck before taking
-         * the stripe lock again. */
-        do {
-            sync_backoff(&pause_cnt, &rounds);
-        } while (!sq_can_pop(q));
+    if (SYNC_UNLIKELY(sync_coh_is_(q)))
+        return sq_try_take_coh(q, d, depth, op);
+    sq_res r = sq_apply_depth_fast(q, depth, op);
+    if (!r.ok) return CELL_SYNC_ERROR_BUSY;
+    uint32_t x0 = (uint32_t)(r.old_ctrl >> 32), x4 = (uint32_t)r.old_ctrl;
+    uint32_t pos = sq_wrap_sub(x0 & 0xFFFFFFu, depth, x4 & 0xFFFFFFu);
+    uint32_t n = vm_read32(q + 0x08);
+    uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
+    uint32_t src_ea = buf_ea + pos * n;
+    if (SYNC_LIKELY(n == 16u && !sync_block_coh_is_(src_ea, 16u))) {
+        memcpy(vm_ptr8(d), vm_ptr8(src_ea), 16u);
+        if (SYNC_UNLIKELY(sync_coh_is_(q)))
+            return sq_clear_take_ok(q, pos, op);
+        sq_clear_flag_fast(q, 0u);                  /* clear _pop */
+        if (SYNC_UNLIKELY(sq_trace_pending()))
+            return sq_trace_take_ok(op == SQ_OP_POP ? "pop " : "peek", q, pos);
+        return CELL_OK;
     }
+    return sq_take_finish_copy(q, pos, n, buf_ea, d, op);
 }
 
-s32 cellSyncQueueTryPop(CellSyncQueue* queue, void* data) { return sq_take(queue, data, sq_pop_begin); }
+static inline s32 sq_take_blocking(CellSyncQueue* queue, void* data, int op)
+{
+    uint32_t q = (uint32_t)(uintptr_t)queue, d = (uint32_t)(uintptr_t)data;
+    if (!q || !d) return CELL_SYNC_ERROR_NULL_POINTER;
+    uint32_t depth = vm_read32(q + 0x0C);
+    if (SYNC_UNLIKELY(sync_coh_is_(q)))
+        return sq_take_block_slow(q, d, depth, op);
+    sq_res r = sq_apply_depth_fast(q, depth, op);
+    if (SYNC_UNLIKELY(!r.ok))
+        return sq_take_block_slow(q, d, depth, op);
+    uint32_t x0 = (uint32_t)(r.old_ctrl >> 32), x4 = (uint32_t)r.old_ctrl;
+    uint32_t pos = sq_wrap_sub(x0 & 0xFFFFFFu, depth, x4 & 0xFFFFFFu);
+    uint32_t n = vm_read32(q + 0x08);
+    uint32_t buf_ea = (uint32_t)vm_read64(q + 0x10);
+    uint32_t src_ea = buf_ea + pos * n;
+    if (SYNC_LIKELY(n == 16u && !sync_block_coh_is_(src_ea, 16u))) {
+        memcpy(vm_ptr8(d), vm_ptr8(src_ea), 16u);
+        if (SYNC_UNLIKELY(sync_coh_is_(q)))
+            return sq_clear_take_ok(q, pos, op);
+        sq_clear_flag_fast(q, 0u);                  /* clear _pop */
+        if (SYNC_UNLIKELY(sq_trace_pending()))
+            return sq_trace_take_ok(op == SQ_OP_POP ? "pop " : "peek", q, pos);
+        return CELL_OK;
+    }
+    return sq_take_finish_copy(q, pos, n, buf_ea, d, op);
+}
 
-s32 cellSyncQueuePop(CellSyncQueue* queue, void* data) { return sq_take_blocking(queue, data, sq_pop_begin); }
+s32 cellSyncQueueTryPop(CellSyncQueue* queue, void* data) { return sq_take(queue, data, SQ_OP_POP); }
 
-s32 cellSyncQueuePeek(CellSyncQueue* queue, void* data) { return sq_take_blocking(queue, data, sq_peek_begin); }
+s32 cellSyncQueuePop(CellSyncQueue* queue, void* data) { return sq_take_blocking(queue, data, SQ_OP_POP); }
+
+s32 cellSyncQueuePeek(CellSyncQueue* queue, void* data) { return sq_take_blocking(queue, data, SQ_OP_PEEK); }
 
 s32 cellSyncQueueSize(CellSyncQueue* queue, u32* size)
 {
@@ -926,16 +1417,13 @@ s32 cellSyncQueueSize(CellSyncQueue* queue, u32* size)
 
 s32 cellSyncQueueClear(CellSyncQueue* queue)
 {
-    uint32_t q = (uint32_t)(uintptr_t)queue, p;
+    uint32_t q = (uint32_t)(uintptr_t)queue;
     if (!q) return CELL_SYNC_ERROR_NULL_POINTER;
-    unsigned pause_cnt = 1u, rounds = 0u;
-    for (;;) {
-        if (SYNC_LIKELY(sq_apply_depth(q, 0u, sq_clear_all, &p)))
-            return CELL_OK;
-        do {
-            sync_backoff(&pause_cnt, &rounds);
-        } while (!sq_can_clear(q));
-    }
+    if (SYNC_UNLIKELY(sync_coh_is_(q)))
+        return sq_clear_block_slow(q);
+    if (SYNC_LIKELY(sq_apply_depth_fast(q, 0u, SQ_OP_CLEAR).ok))
+        return CELL_OK;
+    return sq_clear_block_slow(q);
 }
 
 /* =========================================================================
@@ -983,17 +1471,26 @@ s32 cellSyncLFQueueInitialize(CellSyncLFQueue* queue, void* buffer,
     return CELL_OK;
 }
 
-s32 cellSyncLFQueuePush(CellSyncLFQueue* queue, const void* data)
+static SYNC_NOINLINE s32 sync_lfq_push_var_locked(CellSyncLFQueue* queue,
+                                                  const void* data,
+                                                  u32 c, u32 tail, u32 depth)
 {
-    queue = GUEST_PTR(queue, CellSyncLFQueue*);
-    data = GUEST_PTR(data, const void*);
-    if (!queue || !data)
-        return CELL_SYNC_ERROR_NULL_POINTER;
+    const u32 elemSize = queue->elemSize;
+    u8* dst = queue->buffer + (size_t)tail * elemSize;
+    memcpy(dst, data, elemSize);
+    if (++tail >= depth) tail = 0u;
+    atomic_store_explicit(&queue->tail, tail, memory_order_relaxed);
+    atomic_store_explicit(&queue->count, c + 1u, memory_order_release);
+    queue_spinlock_release(&queue->lock);
+    return sync_ret_opaque(CELL_OK);
+}
 
+static SYNC_NOINLINE s32 sync_lfq_push_slow(CellSyncLFQueue* queue, const void* data)
+{
     const u32 depth    = queue->depth;
     const u32 elemSize = queue->elemSize;
     u8* const buf      = queue->buffer;
-    unsigned pause_cnt = 1u, rounds = 0u;
+    uint32_t state     = 1u;
 
     for (;;) {
         queue_spinlock_acquire(&queue->lock);
@@ -1009,14 +1506,46 @@ s32 cellSyncLFQueuePush(CellSyncLFQueue* queue, const void* data)
             atomic_store_explicit(&queue->tail, tail, memory_order_relaxed);
             atomic_store_explicit(&queue->count, c + 1u, memory_order_release);
             queue_spinlock_release(&queue->lock);
-            return CELL_OK;
+            return sync_ret_opaque(CELL_OK);
         }
         queue_spinlock_release(&queue->lock);
         /* Full: poll the lock-free count before taking the spinlock again. */
         do {
-            sync_backoff(&pause_cnt, &rounds);
+            state = sync_backoff(state);
         } while (atomic_load_explicit(&queue->count, memory_order_relaxed) >= depth);
     }
+}
+
+s32 cellSyncLFQueuePush(CellSyncLFQueue* queue, const void* data)
+{
+    queue = GUEST_PTR(queue, CellSyncLFQueue*);
+    data = GUEST_PTR(data, const void*);
+    if (!queue || !data)
+        return CELL_SYNC_ERROR_NULL_POINTER;
+
+    if (SYNC_LIKELY(atomic_load_explicit(&queue->lock, memory_order_relaxed) == 0u)) {
+        unsigned int expected = 0u;
+        if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
+                &queue->lock, &expected, 1u,
+                memory_order_acquire, memory_order_relaxed))) {
+            const u32 depth = queue->depth;
+            u32 c = atomic_load_explicit(&queue->count, memory_order_relaxed);
+            if (SYNC_LIKELY(c < depth)) {
+                u32 tail = atomic_load_explicit(&queue->tail, memory_order_relaxed);
+                if (SYNC_UNLIKELY(queue->elemSize != 16u))
+                    return sync_lfq_push_var_locked(queue, data, c, tail, depth);
+                u8* dst = queue->buffer + (size_t)tail * 16u;
+                memcpy(dst, data, 16u);
+                if (++tail >= depth) tail = 0u;
+                atomic_store_explicit(&queue->tail, tail, memory_order_relaxed);
+                atomic_store_explicit(&queue->count, c + 1u, memory_order_release);
+                queue_spinlock_release(&queue->lock);
+                return CELL_OK;
+            }
+            queue_spinlock_release(&queue->lock);
+        }
+    }
+    return sync_lfq_push_slow(queue, data);
 }
 
 s32 cellSyncLFQueueTryPush(CellSyncLFQueue* queue, const void* data)
@@ -1039,13 +1568,11 @@ s32 cellSyncLFQueueTryPush(CellSyncLFQueue* queue, const void* data)
         return CELL_SYNC_ERROR_OVERFLOW;
     }
 
-    const u32 elemSize = queue->elemSize;
     u32 tail = atomic_load_explicit(&queue->tail, memory_order_relaxed);
-    u8* dst = queue->buffer + (size_t)tail * elemSize;
-    if (SYNC_LIKELY(elemSize == 16u))
-        memcpy(dst, data, 16u);
-    else
-        memcpy(dst, data, elemSize);
+    if (SYNC_UNLIKELY(queue->elemSize != 16u))
+        return sync_lfq_push_var_locked(queue, data, c, tail, depth);
+    u8* dst = queue->buffer + (size_t)tail * 16u;
+    memcpy(dst, data, 16u);
     if (++tail >= depth) tail = 0u;
     atomic_store_explicit(&queue->tail, tail, memory_order_relaxed);
     atomic_store_explicit(&queue->count, c + 1u, memory_order_release);
@@ -1054,17 +1581,26 @@ s32 cellSyncLFQueueTryPush(CellSyncLFQueue* queue, const void* data)
     return CELL_OK;
 }
 
-s32 cellSyncLFQueuePop(CellSyncLFQueue* queue, void* data)
+static SYNC_NOINLINE s32 sync_lfq_pop_var_locked(CellSyncLFQueue* queue,
+                                                 void* data,
+                                                 u32 c, u32 head, u32 depth)
 {
-    queue = GUEST_PTR(queue, CellSyncLFQueue*);
-    data = GUEST_PTR(data, void*);
-    if (!queue || !data)
-        return CELL_SYNC_ERROR_NULL_POINTER;
+    const u32 elemSize = queue->elemSize;
+    const u8* src = queue->buffer + (size_t)head * elemSize;
+    memcpy(data, src, elemSize);
+    if (++head >= depth) head = 0u;
+    atomic_store_explicit(&queue->head, head, memory_order_relaxed);
+    atomic_store_explicit(&queue->count, c - 1u, memory_order_release);
+    queue_spinlock_release(&queue->lock);
+    return sync_ret_opaque(CELL_OK);
+}
 
+static SYNC_NOINLINE s32 sync_lfq_pop_slow(CellSyncLFQueue* queue, void* data)
+{
     const u32 depth    = queue->depth;
     const u32 elemSize = queue->elemSize;
     u8* const buf      = queue->buffer;
-    unsigned pause_cnt = 1u, rounds = 0u;
+    uint32_t state     = 1u;
 
     for (;;) {
         queue_spinlock_acquire(&queue->lock);
@@ -1080,14 +1616,46 @@ s32 cellSyncLFQueuePop(CellSyncLFQueue* queue, void* data)
             atomic_store_explicit(&queue->head, head, memory_order_relaxed);
             atomic_store_explicit(&queue->count, c - 1u, memory_order_release);
             queue_spinlock_release(&queue->lock);
-            return CELL_OK;
+            return sync_ret_opaque(CELL_OK);
         }
         queue_spinlock_release(&queue->lock);
         /* Empty: poll the lock-free count before taking the spinlock again. */
         do {
-            sync_backoff(&pause_cnt, &rounds);
+            state = sync_backoff(state);
         } while (atomic_load_explicit(&queue->count, memory_order_relaxed) == 0u);
     }
+}
+
+s32 cellSyncLFQueuePop(CellSyncLFQueue* queue, void* data)
+{
+    queue = GUEST_PTR(queue, CellSyncLFQueue*);
+    data = GUEST_PTR(data, void*);
+    if (!queue || !data)
+        return CELL_SYNC_ERROR_NULL_POINTER;
+
+    if (SYNC_LIKELY(atomic_load_explicit(&queue->lock, memory_order_relaxed) == 0u)) {
+        unsigned int expected = 0u;
+        if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
+                &queue->lock, &expected, 1u,
+                memory_order_acquire, memory_order_relaxed))) {
+            const u32 depth = queue->depth;
+            u32 c = atomic_load_explicit(&queue->count, memory_order_relaxed);
+            if (SYNC_LIKELY(c != 0u)) {
+                u32 head = atomic_load_explicit(&queue->head, memory_order_relaxed);
+                if (SYNC_UNLIKELY(queue->elemSize != 16u))
+                    return sync_lfq_pop_var_locked(queue, data, c, head, depth);
+                const u8* src = queue->buffer + (size_t)head * 16u;
+                memcpy(data, src, 16u);
+                if (++head >= depth) head = 0u;
+                atomic_store_explicit(&queue->head, head, memory_order_relaxed);
+                atomic_store_explicit(&queue->count, c - 1u, memory_order_release);
+                queue_spinlock_release(&queue->lock);
+                return CELL_OK;
+            }
+            queue_spinlock_release(&queue->lock);
+        }
+    }
+    return sync_lfq_pop_slow(queue, data);
 }
 
 s32 cellSyncLFQueueTryPop(CellSyncLFQueue* queue, void* data)
@@ -1109,14 +1677,12 @@ s32 cellSyncLFQueueTryPop(CellSyncLFQueue* queue, void* data)
         return CELL_SYNC_ERROR_EMPTY;
     }
 
-    const u32 depth    = queue->depth;
-    const u32 elemSize = queue->elemSize;
+    const u32 depth = queue->depth;
     u32 head = atomic_load_explicit(&queue->head, memory_order_relaxed);
-    const u8* src = queue->buffer + (size_t)head * elemSize;
-    if (SYNC_LIKELY(elemSize == 16u))
-        memcpy(data, src, 16u);
-    else
-        memcpy(data, src, elemSize);
+    if (SYNC_UNLIKELY(queue->elemSize != 16u))
+        return sync_lfq_pop_var_locked(queue, data, c, head, depth);
+    const u8* src = queue->buffer + (size_t)head * 16u;
+    memcpy(data, src, 16u);
     if (++head >= depth) head = 0u;
     atomic_store_explicit(&queue->head, head, memory_order_relaxed);
     atomic_store_explicit(&queue->count, c - 1u, memory_order_release);
@@ -1158,17 +1724,33 @@ s32 cellSyncLFQueueSize(CellSyncLFQueue* queue, u32* size)
     return CELL_OK;
 }
 
+static SYNC_NOINLINE s32 sync_lfq_clear_slow(CellSyncLFQueue* queue)
+{
+    queue_spinlock_acquire(&queue->lock);
+    atomic_store_explicit(&queue->head, 0u, memory_order_relaxed);
+    atomic_store_explicit(&queue->tail, 0u, memory_order_relaxed);
+    atomic_store_explicit(&queue->count, 0u, memory_order_release);
+    queue_spinlock_release(&queue->lock);
+    return sync_ret_opaque(CELL_OK);
+}
+
 s32 cellSyncLFQueueClear(CellSyncLFQueue* queue)
 {
     queue = GUEST_PTR(queue, CellSyncLFQueue*);
     if (!queue)
         return CELL_SYNC_ERROR_NULL_POINTER;
 
-    queue_spinlock_acquire(&queue->lock);
-    atomic_store_explicit(&queue->head, 0u, memory_order_relaxed);
-    atomic_store_explicit(&queue->tail, 0u, memory_order_relaxed);
-    atomic_store_explicit(&queue->count, 0u, memory_order_release);
-    queue_spinlock_release(&queue->lock);
-
-    return CELL_OK;
+    if (SYNC_LIKELY(atomic_load_explicit(&queue->lock, memory_order_relaxed) == 0u)) {
+        unsigned int expected = 0u;
+        if (SYNC_LIKELY(atomic_compare_exchange_weak_explicit(
+                &queue->lock, &expected, 1u,
+                memory_order_acquire, memory_order_relaxed))) {
+            atomic_store_explicit(&queue->head, 0u, memory_order_relaxed);
+            atomic_store_explicit(&queue->tail, 0u, memory_order_relaxed);
+            atomic_store_explicit(&queue->count, 0u, memory_order_release);
+            queue_spinlock_release(&queue->lock);
+            return CELL_OK;
+        }
+    }
+    return sync_lfq_clear_slow(queue);
 }

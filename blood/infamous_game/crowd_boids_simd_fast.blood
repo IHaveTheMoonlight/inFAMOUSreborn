@@ -28,7 +28,7 @@ namespace infamous_game
 
 // Clamp a raw grid coordinate to [0, max_coord]. NaN fails the >= 0.0 test
 // and therefore maps to 0.0; +inf clamps to max_coord and -inf to 0.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn crowd_fast_clamp_grid_coord(raw: f32, max_coord: f32) -> f32 {
     if raw >= 0.0f32 {
@@ -230,7 +230,80 @@ pub fn native_game_crowd_avoid_circles_2d(
     }
 
     let hits: u64 = 0u64
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let eps_v = std.simd.f32x4.splat(1.0e-6f32)
+    let weight_v = std.simd.f32x4.splat(avoid_weight)
+
+    // Vectorize four agents at a time across the obstacle list, preserving the
+    // ascending obstacle accumulation order of each agent's scalar tail.
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let px_v = std.simd.f32x4.load_slice(pos_x, i)
+        let pz_v = std.simd.f32x4.load_slice(pos_z, i)
+        let sx = std.simd.f32x4.load_slice(steer_x, i)
+        let sz = std.simd.f32x4.load_slice(steer_z, i)
+        let j: u64 = 0u64
+        while j < m {
+            let base = j * 3u64
+            let ox_v = std.simd.f32x4.splat(obs3[base])
+            let oz_v = std.simd.f32x4.splat(obs3[base + 1u64])
+            let obs_r = obs3[base + 2u64]
+            let min_d = agent_radius + obs_r
+            let min_d_v = std.simd.f32x4.splat(min_d)
+            let dx = std.simd.f32x4.sub(px_v, ox_v)
+            let dz = std.simd.f32x4.sub(pz_v, oz_v)
+            let dist_sq = std.simd.f32x4.add(
+                std.simd.f32x4.mul(dx, dx),
+                std.simd.f32x4.mul(dz, dz),
+            )
+            let dist = std.simd.f32x4.sqrt(dist_sq)
+            let hit = dist < min_d_v
+            let hit_bits = std.simd.boolx4.bitmask(hit)
+            if hit_bits != 0u32 {
+                let center = dist < eps_v
+                let safe_dist = std.simd.f32x4.select(center, one_v, dist)
+                let dirx = std.simd.f32x4.select(
+                    center,
+                    one_v,
+                    std.simd.f32x4.div(dx, safe_dist),
+                )
+                let dirz = std.simd.f32x4.select(
+                    center,
+                    zero_v,
+                    std.simd.f32x4.div(dz, safe_dist),
+                )
+                let pen = std.simd.f32x4.div(
+                    std.simd.f32x4.sub(min_d_v, dist),
+                    min_d_v,
+                )
+                let delta_x = std.simd.f32x4.mul(
+                    std.simd.f32x4.mul(dirx, pen),
+                    weight_v,
+                )
+                let delta_z = std.simd.f32x4.mul(
+                    std.simd.f32x4.mul(dirz, pen),
+                    weight_v,
+                )
+                sx = std.simd.f32x4.select(
+                    hit,
+                    std.simd.f32x4.add(sx, delta_x),
+                    sx,
+                )
+                sz = std.simd.f32x4.select(
+                    hit,
+                    std.simd.f32x4.add(sz, delta_z),
+                    sz,
+                )
+                hits += std.u32.popcount(hit_bits).to_u64()
+            }
+            j += 1u64
+        }
+        std.simd.f32x4.store_slice(sx, mut steer_x, i)
+        std.simd.f32x4.store_slice(sz, mut steer_z, i)
+        i += 4u64
+    }
+
     while i < n {
         let px = pos_x[i]
         let pz = pos_z[i]
@@ -386,16 +459,13 @@ pub fn native_game_crowd_integrate_2d_f32x4(
         let raw_vz = vel_z[i] + steer_z[i] * dt
         let speed_sq = raw_vx * raw_vx + raw_vz * raw_vz
         let speed = std.f32.sqrt(speed_sq)
-        let new_vx = if speed > max_speed {
-            raw_vx * (max_speed / speed)
+        let scale = if speed > max_speed {
+            max_speed / speed
         } else {
-            raw_vx
+            1.0f32
         }
-        let new_vz = if speed > max_speed {
-            raw_vz * (max_speed / speed)
-        } else {
-            raw_vz
-        }
+        let new_vx = raw_vx * scale
+        let new_vz = raw_vz * scale
         vel_x[i] = new_vx
         vel_z[i] = new_vz
         pos_x[i] = pos_x[i] + new_vx * dt

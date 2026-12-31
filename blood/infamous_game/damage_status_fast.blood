@@ -4,8 +4,8 @@ namespace infamous_game
 // Portable Damage, Status Timer & Energy Regen Kernels (Blood 0.0.28)
 //
 // Hardware-agnostic, zero-allocation game-state kernels built only from
-// portable scalar std.f32 / std.u32 operations. No x86, AVX, NEON, GPU-vendor,
-// or backend-specific intrinsics are used.
+// portable scalar std.f32 / std.u32 and std.simd.f32x4 operations. No x86, AVX,
+// NEON, GPU-vendor, or backend-specific intrinsics are used.
 //
 //   - Batch damage calculation with armor, resistance and crit multipliers
 //   - Periodic status/DoT timer stepping with exact expiration clamping
@@ -15,6 +15,60 @@ namespace infamous_game
 // validates all slice bounds and numeric parameters up front, and returns
 // -1i32 without modifying outputs on invalid/OOB input.
 // ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn dmg_k_finite4(a: f32, b: f32, c: f32, d: f32) -> bool {
+    std.f32.is_finite(a)
+        && std.f32.is_finite(b)
+        && std.f32.is_finite(c)
+        && std.f32.is_finite(d)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dmg_k_calc_one(
+    base_raw: f32,
+    armor_raw: f32,
+    resist_raw: f32,
+    crit_raw: f32,
+) -> f32 {
+    if !dmg_k_finite4(base_raw, armor_raw, resist_raw, crit_raw) {
+        return 0.0f32
+    }
+    let base = std.f32.max(base_raw, 0.0f32)
+    let arm = std.f32.max(armor_raw, 0.0f32)
+    let res = std.f32.clamp(resist_raw, -1.0f32, 1.0f32)
+    let crit = std.f32.max(crit_raw, 0.0f32)
+    base * (100.0f32 / (100.0f32 + arm)) * (1.0f32 - res) * crit
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dmg_k_energy_step(mut state_4f: [f32], p: u64, dt: f32) {
+    let cur = state_4f[p]
+    let max_e = state_4f[p + 1u64]
+    let regen = state_4f[p + 2u64]
+    let delay = state_4f[p + 3u64]
+    if std.f32.is_finite(cur)
+        && std.f32.is_finite(max_e)
+        && std.f32.is_finite(regen)
+        && std.f32.is_finite(delay)
+        && max_e > 0.0f32
+    {
+        if delay > 0.0f32 {
+            if dt <= delay {
+                state_4f[p + 3u64] = delay - dt
+            } else {
+                let regen_dt = dt - delay
+                state_4f[p + 3u64] = 0.0f32
+                state_4f[p] = std.f32.clamp(cur + regen * regen_dt, 0.0f32, max_e)
+            }
+        } else {
+            state_4f[p] = std.f32.clamp(cur + regen * dt, 0.0f32, max_e)
+        }
+    }
+}
 
 // ----------------------------------------------------------------------------
 // 1. Batch damage calculation.
@@ -45,26 +99,66 @@ pub fn native_game_damage_calc_batch(
         return -1i32
     }
 
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let hundred_v = std.simd.f32x4.splat(100.0f32)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let p = i * 4u64
+        let e0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(in_4f, p))
+        let e1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(in_4f, p + 4u64))
+        let e2 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(in_4f, p + 8u64))
+        let e3 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(in_4f, p + 12u64))
+        if dmg_k_finite4(e0[0u64], e0[1u64], e0[2u64], e0[3u64])
+            && dmg_k_finite4(e1[0u64], e1[1u64], e1[2u64], e1[3u64])
+            && dmg_k_finite4(e2[0u64], e2[1u64], e2[2u64], e2[3u64])
+            && dmg_k_finite4(e3[0u64], e3[1u64], e3[2u64], e3[3u64])
+        {
+            let base_v = std.simd.f32x4.from_array([
+                e0[0u64], e1[0u64], e2[0u64], e3[0u64],
+            ])
+            let armor_v = std.simd.f32x4.from_array([
+                e0[1u64], e1[1u64], e2[1u64], e3[1u64],
+            ])
+            let resist_v = std.simd.f32x4.from_array([
+                e0[2u64], e1[2u64], e2[2u64], e3[2u64],
+            ])
+            let crit_v = std.simd.f32x4.from_array([
+                e0[3u64], e1[3u64], e2[3u64], e3[3u64],
+            ])
+            let base = std.simd.f32x4.max(base_v, zero_v)
+            let arm = std.simd.f32x4.max(armor_v, zero_v)
+            let res = std.simd.f32x4.clamp(resist_v, -1.0f32, 1.0f32)
+            let crit = std.simd.f32x4.max(crit_v, zero_v)
+            let ratio = std.simd.f32x4.div(
+                hundred_v,
+                std.simd.f32x4.add(hundred_v, arm),
+            )
+            let out_v = std.simd.f32x4.mul(
+                std.simd.f32x4.mul(
+                    std.simd.f32x4.mul(base, ratio),
+                    std.simd.f32x4.sub(one_v, res),
+                ),
+                crit,
+            )
+            std.simd.f32x4.store_slice(out_v, mut out_dmg, i)
+        } else {
+            out_dmg[i] = dmg_k_calc_one(e0[0u64], e0[1u64], e0[2u64], e0[3u64])
+            out_dmg[i + 1u64] = dmg_k_calc_one(e1[0u64], e1[1u64], e1[2u64], e1[3u64])
+            out_dmg[i + 2u64] = dmg_k_calc_one(e2[0u64], e2[1u64], e2[2u64], e2[3u64])
+            out_dmg[i + 3u64] = dmg_k_calc_one(e3[0u64], e3[1u64], e3[2u64], e3[3u64])
+        }
+        i += 4u64
+    }
+
     while i < n {
         let p = i * 4u64
-        let base_raw = in_4f[p]
-        let armor_raw = in_4f[p + 1u64]
-        let resist_raw = in_4f[p + 2u64]
-        let crit_raw = in_4f[p + 3u64]
-        if !std.f32.is_finite(base_raw)
-            || !std.f32.is_finite(armor_raw)
-            || !std.f32.is_finite(resist_raw)
-            || !std.f32.is_finite(crit_raw)
-        {
-            out_dmg[i] = 0.0f32
-        } else {
-            let base = std.f32.max(base_raw, 0.0f32)
-            let arm = std.f32.max(armor_raw, 0.0f32)
-            let res = std.f32.clamp(resist_raw, -1.0f32, 1.0f32)
-            let crit = std.f32.max(crit_raw, 0.0f32)
-            out_dmg[i] = base * (100.0f32 / (100.0f32 + arm)) * (1.0f32 - res) * crit
-        }
+        out_dmg[i] = dmg_k_calc_one(
+            in_4f[p],
+            in_4f[p + 1u64],
+            in_4f[p + 2u64],
+            in_4f[p + 3u64],
+        )
         i += 1u64
     }
 
@@ -178,31 +272,58 @@ pub fn native_game_energy_regen_batch(
         return -1i32
     }
 
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let dt_v = std.simd.f32x4.splat(dt)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let p = i * 4u64
+        let e0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(state_4f, p))
+        let e1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(state_4f, p + 4u64))
+        let e2 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(state_4f, p + 8u64))
+        let e3 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(state_4f, p + 12u64))
+        if dmg_k_finite4(e0[0u64], e0[1u64], e0[2u64], e0[3u64])
+            && dmg_k_finite4(e1[0u64], e1[1u64], e1[2u64], e1[3u64])
+            && dmg_k_finite4(e2[0u64], e2[1u64], e2[2u64], e2[3u64])
+            && dmg_k_finite4(e3[0u64], e3[1u64], e3[2u64], e3[3u64])
+            && e0[1u64] > 0.0f32 && e1[1u64] > 0.0f32
+            && e2[1u64] > 0.0f32 && e3[1u64] > 0.0f32
+            && e0[3u64] <= 0.0f32 && e1[3u64] <= 0.0f32
+            && e2[3u64] <= 0.0f32 && e3[3u64] <= 0.0f32
+        {
+            let cur_v = std.simd.f32x4.from_array([
+                e0[0u64], e1[0u64], e2[0u64], e3[0u64],
+            ])
+            let max_v = std.simd.f32x4.from_array([
+                e0[1u64], e1[1u64], e2[1u64], e3[1u64],
+            ])
+            let regen_v = std.simd.f32x4.from_array([
+                e0[2u64], e1[2u64], e2[2u64], e3[2u64],
+            ])
+            let sum = std.simd.f32x4.add(
+                cur_v,
+                std.simd.f32x4.mul(regen_v, dt_v),
+            )
+            let new_cur = std.simd.f32x4.max(
+                zero_v,
+                std.simd.f32x4.min(max_v, sum),
+            )
+            let out = std.simd.f32x4.to_array(new_cur)
+            state_4f[p] = out[0u64]
+            state_4f[p + 4u64] = out[1u64]
+            state_4f[p + 8u64] = out[2u64]
+            state_4f[p + 12u64] = out[3u64]
+        } else {
+            dmg_k_energy_step(mut state_4f, p, dt)
+            dmg_k_energy_step(mut state_4f, p + 4u64, dt)
+            dmg_k_energy_step(mut state_4f, p + 8u64, dt)
+            dmg_k_energy_step(mut state_4f, p + 12u64, dt)
+        }
+        i += 4u64
+    }
+
     while i < n {
         let p = i * 4u64
-        let cur = state_4f[p]
-        let max_e = state_4f[p + 1u64]
-        let regen = state_4f[p + 2u64]
-        let delay = state_4f[p + 3u64]
-        if std.f32.is_finite(cur)
-            && std.f32.is_finite(max_e)
-            && std.f32.is_finite(regen)
-            && std.f32.is_finite(delay)
-            && max_e > 0.0f32
-        {
-            if delay > 0.0f32 {
-                if dt <= delay {
-                    state_4f[p + 3u64] = delay - dt
-                } else {
-                    let regen_dt = dt - delay
-                    state_4f[p + 3u64] = 0.0f32
-                    state_4f[p] = std.f32.clamp(cur + regen * regen_dt, 0.0f32, max_e)
-                }
-            } else {
-                state_4f[p] = std.f32.clamp(cur + regen * dt, 0.0f32, max_e)
-            }
-        }
+        dmg_k_energy_step(mut state_4f, p, dt)
         i += 1u64
     }
 

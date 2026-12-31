@@ -5,9 +5,9 @@ namespace infamous_game
 // Quaternion Integration Kernels (Blood 0.0.28)
 //
 // Hardware-agnostic, zero-allocation vehicle dynamics built only from portable
-// scalar std.f32 / std.u32 operations. No x86, AVX, NEON, GPU-vendor, or
-// backend-specific intrinsics are used: the same code runs on every CPU and
-// GPU backend Blood targets.
+// scalar std.f32 / std.u32 and std.simd.f32x4 operations. No x86, AVX, NEON,
+// GPU-vendor, or backend-specific intrinsics are used: the same code runs on
+// every CPU and GPU backend Blood targets.
 //
 //   - Spring-damper wheel suspension batch (clamped compression + force)
 //   - Combined-slip tire force with radial friction-ellipse clamping
@@ -17,6 +17,62 @@ namespace infamous_game
 // validates all slice bounds and input values up front, and returns -1i32
 // without modifying outputs on out-of-bounds, non-finite, or invalid input.
 // ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn veh_k_suspension_one(
+    hd: f32,
+    mut prev_comp: [f32],
+    mut out_force: [f32],
+    i: u64,
+    rest_len: f32,
+    stiffness: f32,
+    damping: f32,
+    max_force: f32,
+    dt: f32,
+) -> u32 {
+    let comp: f32 = if std.f32.is_nan(hd) || hd >= rest_len {
+        0.0f32
+    } else {
+        let raw_comp = rest_len - hd
+        if raw_comp <= 0.0f32 {
+            0.0f32
+        } else if raw_comp >= rest_len {
+            rest_len
+        } else {
+            raw_comp
+        }
+    }
+
+    let prev = prev_comp[i]
+    let comp_vel = (comp - prev) / dt
+    let f = 0.0f32
+    let grounded: u32 = 0u32
+    if comp > 0.0f32 {
+        let raw_force = stiffness * comp + damping * comp_vel
+        if !std.f32.is_finite(raw_force) {
+            if std.f32.is_nan(raw_force) {
+                raw_force = 0.0f32
+            } else if raw_force > 0.0f32 {
+                raw_force = max_force
+            } else {
+                raw_force = 0.0f32
+            }
+        }
+        if raw_force <= 0.0f32 {
+            f = 0.0f32
+        } else if raw_force >= max_force {
+            f = max_force
+        } else {
+            f = raw_force
+        }
+        grounded = 1u32
+    }
+
+    prev_comp[i] = comp
+    out_force[i] = f
+    grounded
+}
 
 // ----------------------------------------------------------------------------
 // 1. Spring-damper wheel suspension batch.
@@ -72,48 +128,56 @@ pub fn native_game_wheel_suspension_batch(
     }
 
     let grounded: u32 = 0u32
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let rest_v = std.simd.f32x4.splat(rest_len)
+    let dt_v = std.simd.f32x4.splat(dt)
+    let stiffness_v = std.simd.f32x4.splat(stiffness)
+    let damping_v = std.simd.f32x4.splat(damping)
+    let max_force_v = std.simd.f32x4.splat(max_force)
+
     let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let hd = std.simd.f32x4.load_slice(hit_dist, i)
+        let air = (hd >= rest_v) | (hd != hd)
+        let raw_comp = std.simd.f32x4.sub(rest_v, hd)
+        let c0 = std.simd.f32x4.select(raw_comp <= zero_v, zero_v, raw_comp)
+        let c1 = std.simd.f32x4.select(c0 >= rest_v, rest_v, c0)
+        let comp_v = std.simd.f32x4.select(air, zero_v, c1)
+
+        let prev_v = std.simd.f32x4.load_slice(prev_comp, i)
+        let comp_vel = std.simd.f32x4.div(
+            std.simd.f32x4.sub(comp_v, prev_v),
+            dt_v,
+        )
+        let raw_force = std.simd.f32x4.add(
+            std.simd.f32x4.mul(stiffness_v, comp_v),
+            std.simd.f32x4.mul(damping_v, comp_vel),
+        )
+        let force_nan = raw_force != raw_force
+        let f0 = std.simd.f32x4.select(raw_force <= zero_v, zero_v, raw_force)
+        let f1 = std.simd.f32x4.select(f0 >= max_force_v, max_force_v, f0)
+        let f_clamped = std.simd.f32x4.select(force_nan, zero_v, f1)
+        let grounded_mask = comp_v > zero_v
+        let f_v = std.simd.f32x4.select(grounded_mask, f_clamped, zero_v)
+
+        std.simd.f32x4.store_slice(comp_v, mut prev_comp, i)
+        std.simd.f32x4.store_slice(f_v, mut out_force, i)
+        grounded += std.u32.popcount(std.simd.boolx4.bitmask(grounded_mask))
+        i += 4u64
+    }
+
     while i < count {
-        let hd = hit_dist[i]
-        let comp: f32 = if std.f32.is_nan(hd) || hd >= rest_len {
-            0.0f32
-        } else {
-            let raw_comp = rest_len - hd
-            if raw_comp <= 0.0f32 {
-                0.0f32
-            } else if raw_comp >= rest_len {
-                rest_len
-            } else {
-                raw_comp
-            }
-        }
-
-        let prev = prev_comp[i]
-        let comp_vel = (comp - prev) / dt
-        let f = 0.0f32
-        if comp > 0.0f32 {
-            let raw_force = stiffness * comp + damping * comp_vel
-            if !std.f32.is_finite(raw_force) {
-                if std.f32.is_nan(raw_force) {
-                    raw_force = 0.0f32
-                } else if raw_force > 0.0f32 {
-                    raw_force = max_force
-                } else {
-                    raw_force = 0.0f32
-                }
-            }
-            if raw_force <= 0.0f32 {
-                f = 0.0f32
-            } else if raw_force >= max_force {
-                f = max_force
-            } else {
-                f = raw_force
-            }
-            grounded += 1u32
-        }
-
-        prev_comp[i] = comp
-        out_force[i] = f
+        grounded += veh_k_suspension_one(
+            hit_dist[i],
+            mut prev_comp,
+            mut out_force,
+            i,
+            rest_len,
+            stiffness,
+            damping,
+            max_force,
+            dt,
+        )
         i += 1u64
     }
 
@@ -290,6 +354,9 @@ pub fn native_game_rigid_integrate_batch(
         ang_factor_raw
     }
 
+    let gx_dt = gx * dt
+    let gy_dt = gy * dt
+    let gz_dt = gz * dt
     let i: u64 = 0u64
     while i < count {
         let m = inv_mass[i]
@@ -298,9 +365,9 @@ pub fn native_game_rigid_integrate_batch(
             let q = i * 4u64
 
             // Linear velocity and position (semi-implicit Euler).
-            let nvx = (lin_vel3[p] + gx * dt) * lin_factor
-            let nvy = (lin_vel3[p + 1u64] + gy * dt) * lin_factor
-            let nvz = (lin_vel3[p + 2u64] + gz * dt) * lin_factor
+            let nvx = (lin_vel3[p] + gx_dt) * lin_factor
+            let nvy = (lin_vel3[p + 1u64] + gy_dt) * lin_factor
+            let nvz = (lin_vel3[p + 2u64] + gz_dt) * lin_factor
             lin_vel3[p] = nvx
             lin_vel3[p + 1u64] = nvy
             lin_vel3[p + 2u64] = nvz

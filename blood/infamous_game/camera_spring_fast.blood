@@ -18,7 +18,7 @@ namespace infamous_game
 // without modifying outputs on out-of-bounds, non-finite, or degenerate input.
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn cam_fast_plane_len(a: f32, b: f32, c: f32) -> f32 {
     std.f32.sqrt(a * a + b * b + c * c)
@@ -28,7 +28,7 @@ priv fn cam_fast_plane_len(a: f32, b: f32, c: f32) -> f32 {
 // column-major view-projection matrix. Planes are ordered:
 //   0 left, 1 right, 2 bottom, 3 top, 4 near, 5 far.
 // Rows of a column-major matrix are r_i = [m[0*4+i], m[1*4+i], m[2*4+i], m[3*4+i]].
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn cam_fast_raw_plane(vp16: [f32], plane: u32) -> (f32, f32, f32, f32) {
     let r0a = vp16[0u64]
@@ -192,26 +192,14 @@ pub fn native_game_look_at_rh_mat4(
     let tyv = -(ux0 * ex + uy0 * ey + uz0 * ez)
     let tzv = fx * ex + fy * ey + fz * ez
 
-    // Column 0.
-    out_mat16[0u64] = sx
-    out_mat16[1u64] = ux0
-    out_mat16[2u64] = -fx
-    out_mat16[3u64] = 0.0f32
-    // Column 1.
-    out_mat16[4u64] = sy
-    out_mat16[5u64] = uy0
-    out_mat16[6u64] = -fy
-    out_mat16[7u64] = 0.0f32
-    // Column 2.
-    out_mat16[8u64] = sz
-    out_mat16[9u64] = uz0
-    out_mat16[10u64] = -fz
-    out_mat16[11u64] = 0.0f32
-    // Column 3 (translation).
-    out_mat16[12u64] = txv
-    out_mat16[13u64] = tyv
-    out_mat16[14u64] = tzv
-    out_mat16[15u64] = 1.0f32
+    let c0 = std.simd.f32x4.from_array([sx, ux0, -fx, 0.0f32])
+    let c1 = std.simd.f32x4.from_array([sy, uy0, -fy, 0.0f32])
+    let c2 = std.simd.f32x4.from_array([sz, uz0, -fz, 0.0f32])
+    let c3 = std.simd.f32x4.from_array([txv, tyv, tzv, 1.0f32])
+    std.simd.f32x4.store_slice(c0, mut out_mat16, 0u64)
+    std.simd.f32x4.store_slice(c1, mut out_mat16, 4u64)
+    std.simd.f32x4.store_slice(c2, mut out_mat16, 8u64)
+    std.simd.f32x4.store_slice(c3, mut out_mat16, 12u64)
     1i32
 }
 
@@ -268,17 +256,14 @@ pub fn native_game_perspective_rh_zo_mat4(
         return -1i32
     }
 
-    // Zero the matrix, then fill the non-zero entries.
-    let i: u64 = 0u64
-    while i < 16u64 {
-        out_mat16[i] = 0.0f32
-        i += 1u64
-    }
-    out_mat16[0u64] = m0
-    out_mat16[5u64] = m5
-    out_mat16[10u64] = m10
-    out_mat16[11u64] = -1.0f32
-    out_mat16[14u64] = m14
+    let c0 = std.simd.f32x4.from_array([m0, 0.0f32, 0.0f32, 0.0f32])
+    let c1 = std.simd.f32x4.from_array([0.0f32, m5, 0.0f32, 0.0f32])
+    let c2 = std.simd.f32x4.from_array([0.0f32, 0.0f32, m10, -1.0f32])
+    let c3 = std.simd.f32x4.from_array([0.0f32, 0.0f32, m14, 0.0f32])
+    std.simd.f32x4.store_slice(c0, mut out_mat16, 0u64)
+    std.simd.f32x4.store_slice(c1, mut out_mat16, 4u64)
+    std.simd.f32x4.store_slice(c2, mut out_mat16, 8u64)
+    std.simd.f32x4.store_slice(c3, mut out_mat16, 12u64)
     1i32
 }
 
@@ -327,10 +312,13 @@ pub fn native_game_extract_frustum_planes_zo(
         let (a, b, c, d) = cam_fast_raw_plane(vp16, q)
         let inv_len = 1.0f32 / cam_fast_plane_len(a, b, c)
         let base = q.to_u64() * 4u64
-        out_planes24[base] = a * inv_len
-        out_planes24[base + 1u64] = b * inv_len
-        out_planes24[base + 2u64] = c * inv_len
-        out_planes24[base + 3u64] = d * inv_len
+        let pv = std.simd.f32x4.from_array([
+            a * inv_len,
+            b * inv_len,
+            c * inv_len,
+            d * inv_len,
+        ])
+        std.simd.f32x4.store_slice(pv, mut out_planes24, base)
         q += 1u32
     }
     1i32

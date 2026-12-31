@@ -23,13 +23,13 @@ namespace infamous_game
 // Internal helpers (prefixed anik_ to stay unique within the namespace).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn anik_finite3(x: f32, y: f32, z: f32) -> bool {
     std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn anik_fk_mul_col(
     w0: simd<f32, 4>,
@@ -40,11 +40,10 @@ priv fn anik_fk_mul_col(
     col_base: u64,
 ) -> simd<f32, 4> {
     let col = std.simd.f32x4.load_slice(local_mats16, col_base)
-    let a = std.simd.f32x4.to_array(col)
-    let l0 = std.simd.f32x4.splat(a[0])
-    let l1 = std.simd.f32x4.splat(a[1])
-    let l2 = std.simd.f32x4.splat(a[2])
-    let l3 = std.simd.f32x4.splat(a[3])
+    let l0 = std.simd.f32x4.splat(std.simd.f32x4.lane(col, 0u64))
+    let l1 = std.simd.f32x4.splat(std.simd.f32x4.lane(col, 1u64))
+    let l2 = std.simd.f32x4.splat(std.simd.f32x4.lane(col, 2u64))
+    let l3 = std.simd.f32x4.splat(std.simd.f32x4.lane(col, 3u64))
     std.simd.f32x4.fma(
         l0,
         w0,
@@ -97,42 +96,20 @@ pub fn native_game_pose_blend_trs(
     while i < n {
         let base = i * 10u64
 
-        // Translation: [tx, ty, tz].
-        let ta = std.simd.f32x4.from_array([
-            pose_a[base],
-            pose_a[base + 1u64],
-            pose_a[base + 2u64],
-            0.0f32,
-        ])
-        let tb = std.simd.f32x4.from_array([
-            pose_b[base],
-            pose_b[base + 1u64],
-            pose_b[base + 2u64],
-            0.0f32,
-        ])
+        // Translation: [tx, ty, tz]. The fourth lane is overwritten by the
+        // quaternion store below, so a single contiguous load/store suffices.
+        let ta = std.simd.f32x4.load_slice(pose_a, base)
+        let tb = std.simd.f32x4.load_slice(pose_b, base)
         let t = std.simd.f32x4.add(
             std.simd.f32x4.mul(ta, wa),
             std.simd.f32x4.mul(tb, wb),
         )
-        let t_arr = std.simd.f32x4.to_array(t)
-        out_pose[base] = t_arr[0]
-        out_pose[base + 1u64] = t_arr[1]
-        out_pose[base + 2u64] = t_arr[2]
+        std.simd.f32x4.store_slice(t, mut out_pose, base)
 
         // Quaternion: shortest-arc nlerp.
         let qbase = base + 3u64
-        let qa = std.simd.f32x4.from_array([
-            pose_a[qbase],
-            pose_a[qbase + 1u64],
-            pose_a[qbase + 2u64],
-            pose_a[qbase + 3u64],
-        ])
-        let qb_raw = std.simd.f32x4.from_array([
-            pose_b[qbase],
-            pose_b[qbase + 1u64],
-            pose_b[qbase + 2u64],
-            pose_b[qbase + 3u64],
-        ])
+        let qa = std.simd.f32x4.load_slice(pose_a, qbase)
+        let qb_raw = std.simd.f32x4.load_slice(pose_b, qbase)
         let dot = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(qa, qb_raw))
         let qb = if dot < 0.0f32 {
             std.simd.f32x4.neg(qb_raw)
@@ -150,16 +127,12 @@ pub fn native_game_pose_blend_trs(
             + q_arr[3] * q_arr[3]
         let norm = std.f32.sqrt(norm_sq)
         if !(norm >= 1.0e-6f32) {
-            out_pose[qbase] = 0.0f32
-            out_pose[qbase + 1u64] = 0.0f32
-            out_pose[qbase + 2u64] = 0.0f32
-            out_pose[qbase + 3u64] = 1.0f32
+            let ident = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            std.simd.f32x4.store_slice(ident, mut out_pose, qbase)
         } else {
-            let inv = 1.0f32 / norm
-            out_pose[qbase] = q_arr[0] * inv
-            out_pose[qbase + 1u64] = q_arr[1] * inv
-            out_pose[qbase + 2u64] = q_arr[2] * inv
-            out_pose[qbase + 3u64] = q_arr[3] * inv
+            let inv_v = std.simd.f32x4.splat(1.0f32 / norm)
+            let q_out = std.simd.f32x4.mul(q, inv_v)
+            std.simd.f32x4.store_slice(q_out, mut out_pose, qbase)
         }
 
         // Scale: [sx, sy, sz].
@@ -332,17 +305,18 @@ pub fn native_game_ik_two_bone_solve(
     }
 
     // Orthonormal root->target direction with deterministic fallback.
-    let dirx: f32 = if raw_dist > 1.0e-8f32 {
+    let has_dir = raw_dist > 1.0e-8f32
+    let dirx: f32 = if has_dir {
         dx_raw / raw_dist
     } else {
         1.0f32
     }
-    let diry: f32 = if raw_dist > 1.0e-8f32 {
+    let diry: f32 = if has_dir {
         dy_raw / raw_dist
     } else {
         0.0f32
     }
-    let dirz: f32 = if raw_dist > 1.0e-8f32 {
+    let dirz: f32 = if has_dir {
         dz_raw / raw_dist
     } else {
         0.0f32

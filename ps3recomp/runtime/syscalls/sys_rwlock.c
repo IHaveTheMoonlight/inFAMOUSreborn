@@ -59,6 +59,7 @@ static __forceinline void rwl_store_rlx64(volatile uint64_t* p, uint64_t v) { *p
 #  define RWL_FSUB_SC32(p, v)     __atomic_fetch_sub((p), (v), __ATOMIC_SEQ_CST)
 #  define RWL_FOR_REL32(p, v)     __atomic_fetch_or((p), (v), __ATOMIC_RELEASE)
 #  define RWL_FAND_REL32(p, v)    __atomic_fetch_and((p), (v), __ATOMIC_RELEASE)
+#  define RWL_FAND_AR32(p, v)     __atomic_fetch_and((p), (v), __ATOMIC_ACQ_REL)
 #  define RWL_FAND_RLX32(p, v)    __atomic_fetch_and((p), (v), __ATOMIC_RELAXED)
 #endif
 
@@ -95,15 +96,15 @@ static SRWLOCK s_rwl_table_lock = SRWLOCK_INIT;
 static void rwl_table_lock(void)   { AcquireSRWLockExclusive(&s_rwl_table_lock); }
 static void rwl_table_unlock(void) { ReleaseSRWLockExclusive(&s_rwl_table_lock); }
 
-/* 64-byte-padded Windows hot slots keep adjacent rwlocks' SRWLOCK/owner
- * words off each other's cache lines. */
+/* 128-byte-strided Windows hot slots keep adjacent rwlocks' SRWLOCK/owner
+ * words off each other's 64B cache lines and 128B prefetch pairs. */
 typedef struct rwl_win_fast_slot {
     uint64_t writer_tid;
     SRWLOCK  srw;
     int32_t  active;
-    uint8_t  pad[64 - ((sizeof(uint64_t) + sizeof(SRWLOCK) + sizeof(int32_t)) & 63)];
+    uint8_t  pad[128 - ((sizeof(uint64_t) + sizeof(SRWLOCK) + sizeof(int32_t)) & 127)];
 } rwl_win_fast_slot;
-static RWL_ALIGN64 rwl_win_fast_slot s_rwl_win_fast[SYS_RWLOCK_MAX];
+static RWL_ALIGN128 rwl_win_fast_slot s_rwl_win_fast[SYS_RWLOCK_MAX];
 #else
 static pthread_mutex_t s_rwl_table_lock = PTHREAD_MUTEX_INITIALIZER;
 static void rwl_table_lock(void)   { pthread_mutex_lock(&s_rwl_table_lock); }
@@ -607,8 +608,10 @@ int64_t sys_rwlock_wunlock(ppu_context* ctx)
     if (RWL_UNLIKELY(RWL_LOAD_RLX64(&s->writer_tid) != ctx->thread_id))
         return (int64_t)(int32_t)CELL_EPERM;
     RWL_STORE_RLX64(&s->writer_tid, 0);
-    uint32_t prev = RWL_FAND_REL32(&s->writer_flag, ~RWL_WRITER_HELD);
-    if (RWL_UNLIKELY(prev & (RWL_WRITER_WAIT | RWL_READER_WAIT))) {
+    /* Clear HELD without consuming the old word (x86 lock-and instead of a
+     * CAS retry loop); the acquire RMW orders the waiter-bit load below. */
+    (void)RWL_FAND_AR32(&s->writer_flag, ~RWL_WRITER_HELD);
+    if (RWL_UNLIKELY(RWL_LOAD_RLX32(&s->writer_flag) & (RWL_WRITER_WAIT | RWL_READER_WAIT))) {
         return rwl_wake_waiters(s);
     }
     return CELL_OK;

@@ -13,6 +13,7 @@
 #  include <intrin.h>
 #  define SEM_PAUSE() YieldProcessor()
 #  define SEM_ALIGN64 __declspec(align(64))
+#  define SEM_ALIGN128 __declspec(align(128))
 #  define SEM_LIKELY(x)   (x)
 #  define SEM_UNLIKELY(x) (x)
 #  define SEM_BSWAP32(x)  _byteswap_ulong((unsigned long)(x))
@@ -46,6 +47,7 @@ static __forceinline int sem_cas_sc32(volatile int32_t* p, int32_t* exp, int32_t
 #    define SEM_PAUSE() ((void)0)
 #  endif
 #  define SEM_ALIGN64 __attribute__((aligned(64)))
+#  define SEM_ALIGN128 __attribute__((aligned(128)))
 #  define SEM_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define SEM_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define SEM_BSWAP32(x)  __builtin_bswap32((uint32_t)(x))
@@ -93,7 +95,13 @@ enum {
     SEM_FLAG_POST_LOG = 1u << 9
 };
 
-static int32_t s_sem_flags = 0;
+/* Keep the hot flags word on its own 128B line: create/destroy touch the
+ * alloc hint and the post diagnostic counter nearby on cold paths. */
+typedef struct sem_flags_line {
+    int32_t value;
+    uint8_t pad[124];
+} sem_flags_line;
+static SEM_ALIGN128 sem_flags_line s_sem_flags = {0};
 static int32_t s_sem_post_log_n = 0;
 static int s_sem_alloc_hint = 0;
 
@@ -123,7 +131,7 @@ static SEM_COLD_NOINLINE void sem_init_flags_impl(void)
     else   verbose = !PS3_ISATTY_STDERR();
     if (verbose) f |= SEM_FLAG_VERBOSE;
 
-    SEM_STORE_REL32(&s_sem_flags, f);
+    SEM_STORE_REL32(&s_sem_flags.value, f);
 }
 
 #ifdef _WIN32
@@ -137,39 +145,42 @@ static BOOL CALLBACK sem_init_flags_once_cb(PINIT_ONCE once, PVOID param, PVOID*
 static SEM_COLD_NOINLINE int32_t sem_init_flags_once(void)
 {
     InitOnceExecuteOnce(&s_sem_flags_once, sem_init_flags_once_cb, NULL, NULL);
-    return SEM_LOAD_ACQ32(&s_sem_flags);
+    return SEM_LOAD_ACQ32(&s_sem_flags.value);
 }
 #else
 static pthread_once_t s_sem_flags_once = PTHREAD_ONCE_INIT;
 static SEM_COLD_NOINLINE int32_t sem_init_flags_once(void)
 {
     pthread_once(&s_sem_flags_once, sem_init_flags_impl);
-    return SEM_LOAD_ACQ32(&s_sem_flags);
+    return SEM_LOAD_ACQ32(&s_sem_flags.value);
 }
 #endif
 
 static inline int32_t sem_get_flags(void)
 {
-    int32_t f = SEM_LOAD_ACQ32(&s_sem_flags);
+    int32_t f = SEM_LOAD_ACQ32(&s_sem_flags.value);
     if (SEM_UNLIKELY(!(f & SEM_FLAG_INIT)))
         f = sem_init_flags_once();
     return f;
 }
 
-/* 64-byte-aligned hot semaphore slots: the canonical count/limits and the
+/* 128-byte-aligned hot semaphore slots: the canonical count/limits and the
  * Dekker waiter word live in the cache-line-padded sidecar, so adjacent
  * semaphores never bounce the public g_sys_semaphores[] metadata lines on
- * the lock-free wait/post/trywait/get_value fast paths. g_sys_semaphores[].value
- * is kept only as a diagnostic mirror (updated on create and contention); the
- * hot get_value syscall no longer dirties that unpadded public table line. */
+ * the lock-free wait/post/trywait/get_value fast paths. The 128B stride also
+ * keeps neighbouring semaphores out of one 128B adjacent-line prefetch pair
+ * (Zen 2 / Apple Silicon) as well as off each other's 64B cache lines.
+ * g_sys_semaphores[].value is kept only as a diagnostic mirror (updated on
+ * create and contention); the hot get_value syscall no longer dirties that
+ * unpadded public table line. */
 typedef struct sem_fast_slot {
     int32_t value;
     int32_t active;
     int32_t max_value;
     int32_t waiters;
-    uint8_t pad[48];
+    uint8_t pad[112];
 } sem_fast_slot;
-static SEM_ALIGN64 sem_fast_slot s_sem_fast[SYS_SEMAPHORE_MAX];
+static SEM_ALIGN128 sem_fast_slot s_sem_fast[SYS_SEMAPHORE_MAX];
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -581,7 +592,7 @@ static SEM_COLD_NOINLINE void sem_diag_post(ppu_context* ctx, uint32_t sem_id,
             else
                 fprintf(stderr, "[WAKE] semaphore_post(sem=%u count=%d)\n", sem_id, count);
         } else {
-            SEM_FAND_RLX32(&s_sem_flags, ~(int32_t)SEM_FLAG_POST_LOG);
+            SEM_FAND_RLX32(&s_sem_flags.value, ~(int32_t)SEM_FLAG_POST_LOG);
         }
     }
     if (sem_id == 3 && (flags & SEM_FLAG_CHAIN)) {
@@ -795,9 +806,9 @@ int64_t sys_semaphore_wait(ppu_context* ctx)
 {
     /* flags is a single immutable post-once word on the steady-state path;
      * acquire is only needed when taking the cold/diagnostic slowpath. */
-    const int32_t flags = SEM_LOAD_RLX32(&s_sem_flags);
+    const int32_t flags = SEM_LOAD_RLX32(&s_sem_flags.value);
     if (SEM_UNLIKELY((flags & (SEM_FLAG_INIT | SEM_DIAG_WAIT_MASK)) != SEM_FLAG_INIT)) {
-        const int32_t sflags = (flags & SEM_FLAG_INIT) ? SEM_LOAD_ACQ32(&s_sem_flags) : flags;
+        const int32_t sflags = (flags & SEM_FLAG_INIT) ? SEM_LOAD_ACQ32(&s_sem_flags.value) : flags;
         return sem_wait_slowpath(ctx, sflags);
     }
 
@@ -933,9 +944,9 @@ static SEM_COLD_NOINLINE int64_t sem_post_slowpath(ppu_context* ctx, int32_t fla
 
 int64_t sys_semaphore_post(ppu_context* ctx)
 {
-    const int32_t flags = SEM_LOAD_RLX32(&s_sem_flags);
+    const int32_t flags = SEM_LOAD_RLX32(&s_sem_flags.value);
     if (SEM_UNLIKELY((flags & (SEM_FLAG_INIT | SEM_DIAG_POST_MASK)) != SEM_FLAG_INIT)) {
-        const int32_t sflags = (flags & SEM_FLAG_INIT) ? SEM_LOAD_ACQ32(&s_sem_flags) : flags;
+        const int32_t sflags = (flags & SEM_FLAG_INIT) ? SEM_LOAD_ACQ32(&s_sem_flags.value) : flags;
         return sem_post_slowpath(ctx, sflags);
     }
 

@@ -34,12 +34,14 @@ namespace infamous_recompiled
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_003f_ld32(vm: [u8], base_ea: u32, off: u32) -> u32 {
     std.bytes.load_u32_be(vm, base_ea.to_u64() + off.to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_003f_st32(mut vm: [u8], base_ea: u32, off: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, base_ea.to_u64() + off.to_u64(), value)
 }
@@ -69,6 +71,7 @@ pub struct Ppu003f2ea0Hooks {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_003f2ea0_bump_counter(mut vm: [u8], obj_ea: u32) -> i32 {
     let old = ppu_003f_ld32(vm, obj_ea, 0x78u32)
     // ppc_rlwinm r9, 0, 1, 31 clears bit 0 (the MSB), then + 1 wraps.
@@ -271,6 +274,7 @@ pub fn native_ppu_003F2EA0_capacity_check(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_003f3890_step(
     mut vm: [u8],
     obj_ea: u32,

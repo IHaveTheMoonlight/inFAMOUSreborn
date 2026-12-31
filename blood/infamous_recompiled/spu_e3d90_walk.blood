@@ -55,6 +55,13 @@ const LS_ALIGN4: u32 = 0x3FFFCu32
 const E3_OUT_CAP: u32 = 1792u32
 const E3_MAT_MAX: u64 = 516u64
 
+priv const E3_WALK_BSWAP32_32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 priv struct E3WalkCache {
     fp_x: simd<f32, 4>,
     fp_y: simd<f32, 4>,
@@ -97,6 +104,7 @@ priv struct E3Stack {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn xfq_bits(u: u32) -> u32 {
     if (u & 0x7F800000u32) == 0x7F800000u32 {
         (u & 0x80000000u32) | 0x7F7FFFFFu32
@@ -118,6 +126,7 @@ priv fn f32x4_bits(v: simd<f32, 4>) -> simd<u32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn xfq_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.f32x4.store(v, mut tmp, 0u64)
@@ -134,18 +143,21 @@ priv fn xfq_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sse_max_ps(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(a > b, a, b)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sse_min_ps(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(a < b, a, b)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sign_mask4(v: simd<f32, 4>) -> simd<bool, 4> {
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.f32x4.store(v, mut tmp, 0u64)
@@ -157,18 +169,21 @@ priv fn sign_mask4(v: simd<f32, 4>) -> simd<bool, 4> {
 // Exact _mm_blendv_ps(a, b, mask): select b when mask's sign bit is set.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn blendv_f32x4(a: simd<f32, 4>, b: simd<f32, 4>, mask: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(sign_mask4(mask), b, a)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
     std.simd.f32x4.splat(std.simd.f32x4.lane(v, lane))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ls_ld_f32x4_be_aligned(ls: [u8], addr: u32) -> simd<f32, 4> {
     let off = (addr & LS_ALIGN16).to_u64()
     let bswap = std.simd.u8x16.from_array([
@@ -184,6 +199,7 @@ priv fn ls_ld_f32x4_be_aligned(ls: [u8], addr: u32) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ls_ld_f32x4_be_unaligned(ls: [u8], off: u32) -> simd<f32, 4> {
     let bswap = std.simd.u8x16.from_array([
         3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
@@ -198,6 +214,18 @@ priv fn ls_ld_f32x4_be_unaligned(ls: [u8], off: u32) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ls_ld_f32x8_be(ls: [u8], off: u64) -> simd<f32, 8> {
+    let bswap = std.simd.u8x32.from_array(E3_WALK_BSWAP32_32)
+    let sw = std.simd.u8x32.swizzle(std.simd.u8x32.load(ls, off), bswap)
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(sw, mut tmp, 0u64)
+    std.simd.f32x8.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn cmd_ld_f32x4_be(cmd: [u8], off: u64) -> simd<f32, 4> {
     let bswap = std.simd.u8x16.from_array([
         3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
@@ -212,12 +240,14 @@ priv fn cmd_ld_f32x4_be(cmd: [u8], off: u64) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ls_wr_u8(mut ls: [u8], off: u32, v: u8) {
     ls[(off & SPU_LS_MASK).to_u64()] = v
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn emit_draw_rec(
     mut rec: [u8],
     marker: u8,
@@ -233,24 +263,28 @@ priv fn emit_draw_rec(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ls_rd_f32(ls: [u8], off: u32) -> f32 {
     std.f32.from_bits(std.bytes.load_u32_be(ls, off.to_u64()))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn rd32_be_aligned4(ls: [u8], addr: u32) -> u32 {
     std.bytes.load_u32_be(ls, (addr & LS_ALIGN4).to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn shl_i32_bits(v: i32, sh: u32) -> i32 {
     if sh >= 32u32 { 0i32 } else { (v.to_u32() << sh).to_i32() }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn shl_u32_bits(v: u32, sh: u32) -> u32 {
     if sh >= 32u32 { 0u32 } else { v << sh }
 }
@@ -629,6 +663,7 @@ priv fn test_frustum_bsp_unordered(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn test_frustum_bsp_cached(
     ls: [u8],
     wc: E3WalkCache,
@@ -695,6 +730,7 @@ priv fn test_frustum_bsp_cached(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn qaabb_vis_cached(
     ls: [u8],
     cmd: [u8],
@@ -722,6 +758,7 @@ priv fn qaabb_vis_cached(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn qw_overlaps(lo: u32, hi: u32, qw: u32) -> bool {
     (qw.wrapping_add(16u32) > lo) && (qw < hi)
 }
@@ -775,9 +812,23 @@ priv fn load_cache(
         wc.bsp_p0_pos_off = 0u32
     }
 
-    for i in 0u64..8u64 {
-        let th = ls_rd_f32(ls, r87_72.wrapping_add((i.to_u32()) << 2u32) & SPU_LS_MASK)
-        wc.lod_th_sq[i] = th * th
+    let lod_th_lo = r87_72 & SPU_LS_MASK
+    if lod_th_lo <= SPU_LS_SIZE - 32u32 {
+        let th8 = ls_ld_f32x8_be(ls, lod_th_lo.to_u64())
+        let sq = std.simd.f32x8.to_array(std.simd.f32x8.mul(th8, th8))
+        wc.lod_th_sq[0] = sq[0]
+        wc.lod_th_sq[1] = sq[1]
+        wc.lod_th_sq[2] = sq[2]
+        wc.lod_th_sq[3] = sq[3]
+        wc.lod_th_sq[4] = sq[4]
+        wc.lod_th_sq[5] = sq[5]
+        wc.lod_th_sq[6] = sq[6]
+        wc.lod_th_sq[7] = sq[7]
+    } else {
+        for i in 0u64..8u64 {
+            let th = ls_rd_f32(ls, r87_72.wrapping_add((i.to_u32()) << 2u32) & SPU_LS_MASK)
+            wc.lod_th_sq[i] = th * th
+        }
     }
 
     let out_lo = r104 & SPU_LS_MASK
@@ -813,6 +864,7 @@ priv fn load_cache(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn mat_frame_store(
     mut frames: [E3MatFrame; 516],
     mut mat_fin_arr: [u8; 516],
@@ -834,6 +886,7 @@ priv fn mat_frame_store(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn state_get(out_state: [u32], idx: u64) -> u32 {
     if idx < out_state.len() {
         out_state[idx]
@@ -844,6 +897,7 @@ priv fn state_get(out_state: [u32], idx: u64) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn state_set(mut out_state: [u32], idx: u64, v: u32) {
     if idx < out_state.len() {
         out_state[idx] = v
@@ -852,6 +906,7 @@ priv fn state_set(mut out_state: [u32], idx: u64, v: u32) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn push_same(
     mut stk: E3Stack,
     sp: u32,
@@ -878,12 +933,14 @@ priv fn push_same(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ea_ok_fast(ea: u32, sz: u32) -> bool {
     sz > 0u32 && sz <= 0x4000u32 && (ea & 15u32) == 0u32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ea_ok(ea: u32, sz: u32, vm_len: u64) -> bool {
     if !ea_ok_fast(ea, sz) {
         return false
@@ -893,6 +950,7 @@ priv fn ea_ok(ea: u32, sz: u32, vm_len: u64) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ea_ok_cached(ea: u32, sz: u32, mut cached_pg: u32, vm_len: u64) -> bool {
     if !ea_ok_fast(ea, sz) {
         return false

@@ -238,6 +238,42 @@ pub fn native_jobmod_69f0_f16_to_f32_bits_x8(h: simd<u32, 8>) -> simd<u32, 8> {
     sign | exp_bits | mant
 }
 
+// Convert 16 FP16 inputs at `off` into 16 FP32 outputs (2x u32x8/f32x8).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn jobmod69f0_f16_to_f32_16(
+    src_h: [u16],
+    mut dst_f32: [f32],
+    off: u64,
+) {
+    let ha = std.simd.u16x16.to_array(std.simd.u16x16.load_slice(src_h, off))
+    let hv0 = std.simd.u32x8.from_array([
+        ha[0].to_u32(), ha[1].to_u32(), ha[2].to_u32(), ha[3].to_u32(),
+        ha[4].to_u32(), ha[5].to_u32(), ha[6].to_u32(), ha[7].to_u32(),
+    ])
+    let hv1 = std.simd.u32x8.from_array([
+        ha[8].to_u32(), ha[9].to_u32(), ha[10].to_u32(), ha[11].to_u32(),
+        ha[12].to_u32(), ha[13].to_u32(), ha[14].to_u32(), ha[15].to_u32(),
+    ])
+    let fv0 = std.simd.u32x8.to_array(native_jobmod_69f0_f16_to_f32_bits_x8(hv0))
+    let fv1 = std.simd.u32x8.to_array(native_jobmod_69f0_f16_to_f32_bits_x8(hv1))
+    let out0 = std.simd.f32x8.from_array([
+        std.f32.from_bits(fv0[0]), std.f32.from_bits(fv0[1]),
+        std.f32.from_bits(fv0[2]), std.f32.from_bits(fv0[3]),
+        std.f32.from_bits(fv0[4]), std.f32.from_bits(fv0[5]),
+        std.f32.from_bits(fv0[6]), std.f32.from_bits(fv0[7]),
+    ])
+    let out1 = std.simd.f32x8.from_array([
+        std.f32.from_bits(fv1[0]), std.f32.from_bits(fv1[1]),
+        std.f32.from_bits(fv1[2]), std.f32.from_bits(fv1[3]),
+        std.f32.from_bits(fv1[4]), std.f32.from_bits(fv1[5]),
+        std.f32.from_bits(fv1[6]), std.f32.from_bits(fv1[7]),
+    ])
+    std.simd.f32x8.store_slice(out0, mut dst_f32, off)
+    std.simd.f32x8.store_slice(out1, mut dst_f32, off + 8u64)
+}
+
 // Zero-alloc 8-wide batch f16 -> f32 conversion matching 0x00009390 bit-for-bit.
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -247,33 +283,15 @@ pub fn native_jobmod_69f0_f16_to_f32_batch_simd(
     count: u64,
 ) {
     let i: u64 = 0u64
+    // 32-wide (2x u16x16) unrolled fast path feeding four u32x8/f32x8 conversions.
+    while i + 32u64 <= count {
+        jobmod69f0_f16_to_f32_16(src_h, mut dst_f32, i)
+        jobmod69f0_f16_to_f32_16(src_h, mut dst_f32, i + 16u64)
+        i += 32u64
+    }
     // 16-wide load (one u16x16 vector) feeding two u32x8/f32x8 conversions.
     while i + 16u64 <= count {
-        let ha = std.simd.u16x16.to_array(std.simd.u16x16.load_slice(src_h, i))
-        let hv0 = std.simd.u32x8.from_array([
-            ha[0].to_u32(), ha[1].to_u32(), ha[2].to_u32(), ha[3].to_u32(),
-            ha[4].to_u32(), ha[5].to_u32(), ha[6].to_u32(), ha[7].to_u32(),
-        ])
-        let hv1 = std.simd.u32x8.from_array([
-            ha[8].to_u32(), ha[9].to_u32(), ha[10].to_u32(), ha[11].to_u32(),
-            ha[12].to_u32(), ha[13].to_u32(), ha[14].to_u32(), ha[15].to_u32(),
-        ])
-        let fv0 = std.simd.u32x8.to_array(native_jobmod_69f0_f16_to_f32_bits_x8(hv0))
-        let fv1 = std.simd.u32x8.to_array(native_jobmod_69f0_f16_to_f32_bits_x8(hv1))
-        let out0 = std.simd.f32x8.from_array([
-            std.f32.from_bits(fv0[0]), std.f32.from_bits(fv0[1]),
-            std.f32.from_bits(fv0[2]), std.f32.from_bits(fv0[3]),
-            std.f32.from_bits(fv0[4]), std.f32.from_bits(fv0[5]),
-            std.f32.from_bits(fv0[6]), std.f32.from_bits(fv0[7]),
-        ])
-        let out1 = std.simd.f32x8.from_array([
-            std.f32.from_bits(fv1[0]), std.f32.from_bits(fv1[1]),
-            std.f32.from_bits(fv1[2]), std.f32.from_bits(fv1[3]),
-            std.f32.from_bits(fv1[4]), std.f32.from_bits(fv1[5]),
-            std.f32.from_bits(fv1[6]), std.f32.from_bits(fv1[7]),
-        ])
-        std.simd.f32x8.store_slice(out0, mut dst_f32, i)
-        std.simd.f32x8.store_slice(out1, mut dst_f32, i + 8u64)
+        jobmod69f0_f16_to_f32_16(src_h, mut dst_f32, i)
         i += 16u64
     }
     while i + 8u64 <= count {
@@ -364,6 +382,49 @@ pub fn native_jobmod_69f0_xform_and_recip_simd(
     let inv1440 = std.f32.from_bits(0x3A360B60u32)
     let i: u64 = 0u64
     let off: u64 = 0u64
+    // Two independent vertices per iteration keep both FMA/reciprocal chains
+    // in flight without changing any per-lane evaluation order.
+    while i + 2u64 <= count {
+        let px0 = std.simd.f32x4.splat(pts[off])
+        let py0 = std.simd.f32x4.splat(pts[off + 1u64])
+        let pz0 = std.simd.f32x4.splat(pts[off + 2u64])
+        let vb0 = std.simd.f32x4.load_slice(bias, off)
+        let t00 = std.simd.f32x4.mul(m.r0, px0)
+        let t10 = std.simd.f32x4.fma(m.r1, py0, t00)
+        let t20 = std.simd.f32x4.fma(m.r2, pz0, t10)
+        let w0 = std.simd.f32x4.add(t20, m.r3)
+        let pos0 = std.simd.f32x4.fma(w0, dir_scale, vb0)
+        std.simd.f32x4.store_slice(pos0, mut out_pos, off)
+        let d0 = denom[i]
+        let r_scale0 = std.f32.from_bits(0x36800000u32) * delta_i32[i].to_f32()
+        let scaled0 = r_scale0 * inv1440
+        let y00 = 1.0f32 / d0
+        let err0 = std.f32.fma(-y00, d0, 1.0f32)
+        let y10 = std.f32.fma(err0, y00, y00)
+        out_t[i] = y10 * scaled0
+
+        let off1 = off + 4u64
+        let px1 = std.simd.f32x4.splat(pts[off1])
+        let py1 = std.simd.f32x4.splat(pts[off1 + 1u64])
+        let pz1 = std.simd.f32x4.splat(pts[off1 + 2u64])
+        let vb1 = std.simd.f32x4.load_slice(bias, off1)
+        let t01 = std.simd.f32x4.mul(m.r0, px1)
+        let t11 = std.simd.f32x4.fma(m.r1, py1, t01)
+        let t21 = std.simd.f32x4.fma(m.r2, pz1, t11)
+        let w1 = std.simd.f32x4.add(t21, m.r3)
+        let pos1 = std.simd.f32x4.fma(w1, dir_scale, vb1)
+        std.simd.f32x4.store_slice(pos1, mut out_pos, off1)
+        let d1 = denom[i + 1u64]
+        let r_scale1 = std.f32.from_bits(0x36800000u32) * delta_i32[i + 1u64].to_f32()
+        let scaled1 = r_scale1 * inv1440
+        let y01 = 1.0f32 / d1
+        let err1 = std.f32.fma(-y01, d1, 1.0f32)
+        let y11 = std.f32.fma(err1, y01, y01)
+        out_t[i + 1u64] = y11 * scaled1
+
+        off += 8u64
+        i += 2u64
+    }
     while i < count {
         let px = std.simd.f32x4.splat(pts[off])
         let py = std.simd.f32x4.splat(pts[off + 1u64])
@@ -498,12 +559,14 @@ pub fn native_jobmod_b668_cross3_det_simd(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn write_be_u32_checked(mut dst: [u8], off: u64, v: u32) {
     std.bytes.store_u32_be_slice(mut dst, off, v)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn store_f32x4_be_words(mut dst: [u8], off: u64, v: simd<f32, 4>) {
     let bswap = std.simd.u8x16.from_array([
         3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
@@ -518,6 +581,7 @@ priv fn store_f32x4_be_words(mut dst: [u8], off: u64, v: simd<f32, 4>) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn store_f32x4_pair_be_words(
     mut dst: [u8],
     off: u64,
@@ -542,7 +606,7 @@ priv fn store_f32x4_pair_be_words(
 //   [+0x00] = 0x00441EFC (record header magic)
 //   [+0x04] = tag_word
 //   [+0x08..+0x48] = 4x4 f32 matrix in big-endian word order
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_jobmod_b668_pack_record72(
@@ -570,6 +634,7 @@ pub fn native_jobmod_b668_pack_record72(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_shl_u32(val: u32, shift: u32) -> u32 {
     if shift >= 32u32 { 0u32 } else { val << shift }
 }
@@ -669,6 +734,7 @@ priv fn cull_qaabb_batch8_slow(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn qaabb_gather_i8_f32x8(
     q_lo: simd<u8, 32>,
     q_hi: simd<u8, 32>,
@@ -685,6 +751,7 @@ priv fn qaabb_gather_i8_f32x8(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn qaabb_gather_u8_f32x8(
     q_lo: simd<u8, 32>,
     q_hi: simd<u8, 32>,
@@ -699,6 +766,7 @@ priv fn qaabb_gather_u8_f32x8(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn qaabb_eval_plane(
     cx: simd<f32, 8>, cy: simd<f32, 8>, cz: simd<f32, 8>,
     ex: simd<f32, 8>, ey: simd<f32, 8>, ez: simd<f32, 8>,

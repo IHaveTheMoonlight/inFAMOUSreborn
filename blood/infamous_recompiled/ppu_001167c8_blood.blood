@@ -132,30 +132,35 @@ priv const JOB_SLOT_ALT_OFF: u32 = 0x450u32
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_u32_ok(vm: [u8], ea: u32) -> bool {
     ea.to_u64() + 4u64 <= vm.len()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_u16_ok(vm: [u8], ea: u32) -> bool {
     ea.to_u64() + 2u64 <= vm.len()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_ld32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_ld16(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u16_be(vm, ea.to_u64()).to_u32()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_st32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
@@ -163,6 +168,7 @@ priv fn job_st32(mut vm: [u8], ea: u32, value: u32) {
 // PPC rlwinm r9, r3, 13, 19, 30
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_rlwinm_13_19_30(value: u32) -> u32 {
     std.u32.rotate_left(value, 13u32) & 0x00001FFEu32
 }
@@ -170,6 +176,7 @@ priv fn job_rlwinm_13_19_30(value: u32) -> u32 {
 // PPC rlwimi r10, r0, 20, 0, 11
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_rlwimi_20_0_11(ra: u32, rs: u32) -> u32 {
     let rotated = std.u32.rotate_left(rs, 20u32)
     let mask = 0xFFF00000u32
@@ -178,12 +185,14 @@ priv fn job_rlwimi_20_0_11(ra: u32, rs: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_signext32(value: u32) -> u64 {
     value.to_i32().to_i64().to_u64()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_indexed_ea(base: u32, idx: u32, off: u32) -> u32 {
     base
         .wrapping_add(idx.wrapping_mul(JOB_SLOT_STRIDE))
@@ -195,6 +204,7 @@ priv fn job_indexed_ea(base: u32, idx: u32, off: u32) -> u32 {
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_call0(code: i32) -> Ppujob1167c8Call {
     Ppujob1167c8Call {
         code,
@@ -210,6 +220,7 @@ priv fn job_call0(code: i32) -> Ppujob1167c8Call {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_call1(code: i32, arg0: u64) -> Ppujob1167c8Call {
     Ppujob1167c8Call {
         code,
@@ -225,6 +236,7 @@ priv fn job_call1(code: i32, arg0: u64) -> Ppujob1167c8Call {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_call2(code: i32, arg0: u64, arg1: u64) -> Ppujob1167c8Call {
     Ppujob1167c8Call {
         code,
@@ -240,6 +252,7 @@ priv fn job_call2(code: i32, arg0: u64, arg1: u64) -> Ppujob1167c8Call {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_call3(
     code: i32,
     arg0: u64,
@@ -260,6 +273,7 @@ priv fn job_call3(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_call5(
     code: i32,
     arg0: u64,
@@ -282,6 +296,7 @@ priv fn job_call5(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_call_aux10(
     code: i32,
     arg0: u64,
@@ -303,6 +318,7 @@ priv fn job_call_aux10(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_wait_call() -> Ppujob1167c8Call {
     Ppujob1167c8Call {
         code: PPU_001167C8_WAIT_SYSCALL,
@@ -318,12 +334,14 @@ priv fn job_wait_call() -> Ppujob1167c8Call {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_oob_call() -> Ppujob1167c8Call {
     job_call0(PPU_001167C8_OOB)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn job_done_call() -> Ppujob1167c8Call {
     job_call0(PPU_001167C8_DONE)
 }

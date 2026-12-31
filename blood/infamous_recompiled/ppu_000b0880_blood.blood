@@ -112,18 +112,21 @@ pub const B0880_CLEANUP_FINALIZE: u32 = 8u32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0880_ld32(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(vm, off)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0880_st32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0880_range_ok(vm: [u8], ea: u32, bytes: u64) -> bool {
     ea.to_u64() + bytes <= vm.len()
 }
@@ -483,6 +486,7 @@ pub fn native_000b0880_secondary_value(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0880_vtable_dispatch_plan(
     vm: [u8],
     obj_ea: u32,

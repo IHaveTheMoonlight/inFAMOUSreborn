@@ -91,7 +91,7 @@ priv const DMA_TAG_LUT: [u16; 256] = [
 ]
 
 @budget(max_heap_allocs: 0)
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn native_pm_wwsjob_alloc_dma_tag(mut ls: [u8]) -> i32 {
     if ls.len() < 0x1294u64 {
@@ -127,7 +127,7 @@ pub fn native_pm_wwsjob_alloc_dma_tag(mut ls: [u8]) -> i32 {
 
 // Exact SpuContext ABI wrapper (matches pmwws_spu_func_000028F0 bit-for-bit)
 @budget(max_heap_allocs: 0)
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn pmwws_native_000028F0(mut ctx: ps3_cpu_state.SpuContext) -> bool {
     let ls = ctx.ls.items.slice_mut(0x1290u64, 0x12A0u64)
@@ -214,6 +214,7 @@ pub fn pmwws_native_000028F0(mut ctx: ps3_cpu_state.SpuContext) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn be_mask64_range(start: u32, end: u32, seg_base: u32) -> u64 {
     let seg_end = seg_base + 64u32
     if end <= seg_base || start >= seg_end {
@@ -562,7 +563,7 @@ pub fn ppu_native_004D3EC0(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
 // ----------------------------------------------------------------------------
 
 @budget(max_heap_allocs: 0)
-@inline
+@inline(always)
 pub fn native_mat4_mul_simd(a: Mat4, b: Mat4) -> Mat4 {
     // Row-major 4x4 matrix multiply: 16 fused multiply-adds (zero scalar loops)
     let a0 = std.simd.f32x4.to_array(a.r0)
@@ -679,6 +680,7 @@ pub fn native_vec4_transform_batch_simd(mvp: Mat4, src: [f32], mut dst: [f32], c
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn mat_pair_row(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
     let aa = std.simd.f32x4.to_array(a)
     let ba = std.simd.f32x4.to_array(b)
@@ -815,6 +817,7 @@ pub fn native_skin_verts_4bone_simd(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn pvert_plane_sd8_sel(
     px: simd<f32, 8>, py: simd<f32, 8>, pz: simd<f32, 8>, pd: simd<f32, 8>,
     sx: simd<bool, 8>, sy: simd<bool, 8>, sz: simd<bool, 8>,
@@ -829,6 +832,7 @@ priv fn pvert_plane_sd8_sel(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn transpose_4_xyz_f32x4(src: [f32]) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
     let a0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(src, 0u64))
     let a1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(src, 4u64))
@@ -846,6 +850,7 @@ priv fn transpose_4_xyz_f32x4(src: [f32]) -> (simd<f32, 4>, simd<f32, 4>, simd<f
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn join_f32x4_pair(lo: simd<f32, 4>, hi: simd<f32, 4>) -> simd<f32, 8> {
     let a = std.simd.f32x4.to_array(lo)
     let b = std.simd.f32x4.to_array(hi)
@@ -853,6 +858,7 @@ priv fn join_f32x4_pair(lo: simd<f32, 4>, hi: simd<f32, 4>) -> simd<f32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn transpose_8_xyz_inlane(src: [f32]) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
     let (x0, y0, z0) = transpose_4_xyz_f32x4(src[0u64..16u64])
     let (x1, y1, z1) = transpose_4_xyz_f32x4(src[16u64..32u64])
@@ -991,11 +997,38 @@ pub fn native_rsx_vtx_bswap_unpack_simd(src_be: [u8], mut dst_le: [u8], vec4_cou
 pub fn native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], count: u64)
     requires count <= src_be.len() / 2u64 && count <= dst_u32.len()
 {
+    let sw32 = std.simd.u8x32.from_array([
+        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+    ])
     let sw16 = std.simd.u8x16.from_array([
         1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
         9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
     ])
     let i: u64 = 0u64
+    while i + 16u64 <= count {
+        let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, i * 2u64), sw32)
+        let b = std.simd.u8x32.to_array(v)
+        dst_u32[i] = b[0].to_u32() | (b[1].to_u32() << 8u32)
+        dst_u32[i + 1u64] = b[2].to_u32() | (b[3].to_u32() << 8u32)
+        dst_u32[i + 2u64] = b[4].to_u32() | (b[5].to_u32() << 8u32)
+        dst_u32[i + 3u64] = b[6].to_u32() | (b[7].to_u32() << 8u32)
+        dst_u32[i + 4u64] = b[8].to_u32() | (b[9].to_u32() << 8u32)
+        dst_u32[i + 5u64] = b[10].to_u32() | (b[11].to_u32() << 8u32)
+        dst_u32[i + 6u64] = b[12].to_u32() | (b[13].to_u32() << 8u32)
+        dst_u32[i + 7u64] = b[14].to_u32() | (b[15].to_u32() << 8u32)
+        dst_u32[i + 8u64] = b[16].to_u32() | (b[17].to_u32() << 8u32)
+        dst_u32[i + 9u64] = b[18].to_u32() | (b[19].to_u32() << 8u32)
+        dst_u32[i + 10u64] = b[20].to_u32() | (b[21].to_u32() << 8u32)
+        dst_u32[i + 11u64] = b[22].to_u32() | (b[23].to_u32() << 8u32)
+        dst_u32[i + 12u64] = b[24].to_u32() | (b[25].to_u32() << 8u32)
+        dst_u32[i + 13u64] = b[26].to_u32() | (b[27].to_u32() << 8u32)
+        dst_u32[i + 14u64] = b[28].to_u32() | (b[29].to_u32() << 8u32)
+        dst_u32[i + 15u64] = b[30].to_u32() | (b[31].to_u32() << 8u32)
+        i += 16u64
+    }
     while i + 8u64 <= count {
         let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, i * 2u64), sw16)
         let b = std.simd.u8x16.to_array(v)
@@ -1024,6 +1057,25 @@ pub fn native_fnv1a64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
     let n = data.len()
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 1u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 2u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 3u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 4u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 5u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 6u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 7u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 8u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 9u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 10u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 11u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 12u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 13u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 14u64].to_u64()) * 1099511628211u64
+        h = (h ^ data[i + 15u64].to_u64()) * 1099511628211u64
+        i += 16u64
+    }
     while i + 8u64 <= n {
         h = (h ^ data[i].to_u64()) * 1099511628211u64
         h = (h ^ data[i + 1u64].to_u64()) * 1099511628211u64

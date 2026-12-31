@@ -62,24 +62,28 @@ priv const PACKET_FIXED_OVERHEAD: u32 = 0xCu32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn packet_load_be16(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u16_be(vm, off).to_u32()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn packet_load_be32(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(vm, off)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn packet_store_be32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn packet_copy_bytes(mut vm: [u8], dst_off: u64, src_off: u64, count: u64) {
     let i: u64 = 0u64
     while i + 128u64 <= count {
@@ -228,7 +232,7 @@ priv const SPURS_INFO_READY_COUNT_OFF: u64 = 0x23u64
 priv const SPURS_INFO_CONTENTION_OFF: u64 = 0x20u64
 priv const SPURS_INFO_SIZE: u64 = 0x30u64
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_0041dc00_drain_poll(

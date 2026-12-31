@@ -20,8 +20,16 @@ namespace infamous_recompiled
 // ----------------------------------------------------------------------------
 // Private low-level bit-exact VMX / PPC helpers
 // ----------------------------------------------------------------------------
+priv const PPU_HOT_BSWAP32_32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn u128_to_f32x4(v: ps3_core.U128) -> simd<f32, 4> {
     std.simd.f32x4.from_array([
         std.f32.from_bits(v.w0),
@@ -32,6 +40,7 @@ priv fn u128_to_f32x4(v: ps3_core.U128) -> simd<f32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn f32x4_to_u128(v: simd<f32, 4>) -> ps3_core.U128 {
     let a = std.simd.f32x4.to_array(v)
     ps3_core.U128 {
@@ -43,6 +52,7 @@ priv fn f32x4_to_u128(v: simd<f32, 4>) -> ps3_core.U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn f32x4_splat_w(v: ps3_core.U128, lane: u32) -> simd<f32, 4> {
     let w = match lane {
         0u32 => v.w0,
@@ -54,6 +64,7 @@ priv fn f32x4_splat_w(v: ps3_core.U128, lane: u32) -> simd<f32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn u128_vsel(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 {
         w0: (a.w0 & (c.w0 ^ 0xFFFFFFFFu32)) | (b.w0 & c.w0),
@@ -64,6 +75,7 @@ priv fn u128_vsel(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_c
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn u128_from_bytes(b: [u8; 16]) -> ps3_core.U128 {
     ps3_core.U128 {
         w0: (b[0].to_u32() << 24u32) | (b[1].to_u32() << 16u32) | (b[2].to_u32() << 8u32) | b[3].to_u32(),
@@ -75,6 +87,7 @@ priv fn u128_from_bytes(b: [u8; 16]) -> ps3_core.U128 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn u128_to_bytes(v: ps3_core.U128) -> [u8; 16] {
     let out: [u8; 16] = [0u8; 16]
     std.bytes.store_u32_be_slice(mut out, 0u64, v.w0)
@@ -86,6 +99,7 @@ priv fn u128_to_bytes(v: ps3_core.U128) -> [u8; 16] {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn u128_vperm(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
     let av = std.simd.u8x16.from_array(u128_to_bytes(a))
     let bv = std.simd.u8x16.from_array(u128_to_bytes(b))
@@ -105,6 +119,7 @@ priv fn u128_vperm(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sraw_i32(rs: i32, sh_in: u32) -> (i32, u32) {
     let sh = sh_in & 0x3Fu32
     let u = rs.to_u32()
@@ -122,6 +137,7 @@ priv fn sraw_i32(rs: i32, sh_in: u32) -> (i32, u32) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bsp_node_ea_base(nodes_base: u32, max_node_ea: u32, raw_idx: u16) -> u32 {
     let idx = raw_idx.to_i16()
     if idx < 0i16 { return 0u32 }
@@ -131,6 +147,7 @@ priv fn bsp_node_ea_base(nodes_base: u32, max_node_ea: u32, raw_idx: u16) -> u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn dot3_f32(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
     let p = std.simd.f32x4.to_array(std.simd.f32x4.mul(a, b))
     (p[0] + p[1]) + p[2]
@@ -138,11 +155,13 @@ priv fn dot3_f32(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_quiet_f32_local(x: f32) -> f32 {
     std.f32.from_bits(std.f32.to_bits(x) | 0x00400000u32)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu_fp_bin_f32_local(a: f32, b: f32, r: f32) -> f32 {
     if a != a { return ppu_quiet_f32_local(a) }
     if b != b { return ppu_quiet_f32_local(b) }
@@ -151,18 +170,21 @@ priv fn ppu_fp_bin_f32_local(a: f32, b: f32, r: f32) -> f32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu_fsub_f32_local(a: f32, b: f32) -> f32 {
     let r = a - b
     if r != r { ppu_fp_bin_f32_local(a, b, r) } else { r }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu_fdiv_f32_local(a: f32, b: f32) -> f32 {
     let r = a / b
     if r != r { ppu_fp_bin_f32_local(a, b, r) } else { r }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn bsp_interp_f4(
     p0: simd<f32, 4>,
     p1: simd<f32, 4>,
@@ -176,6 +198,7 @@ priv fn bsp_interp_f4(
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn broadcast_scalar_via_vperm(val: f32, perm: ps3_core.U128) -> simd<f32, 4> {
     // Matches PPC: stfs sp+0x2070; lvewx (lane 0); vperm(0, tmp, vr19); vspltw 0
     let tmp = ps3_core.U128 {
@@ -190,6 +213,7 @@ priv fn broadcast_scalar_via_vperm(val: f32, perm: ps3_core.U128) -> simd<f32, 4
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn bsp_record_count(out_ptr: u32, out_base: u32, inv7: i32) -> i32 {
     let diff = (out_ptr - out_base).to_i32()
     let (shifted, _ca) = sraw_i32(diff, 4u32)
@@ -750,7 +774,28 @@ pub fn ppu_native_00287058_stamp_indices(mut vm: ps3_vm.GuestVm, ptrs_ea: u32, c
     if off + n * 4u64 <= ps3_vm.VM_CHUNK_SIZE {
         let slot = vm.page_dir[ci]
         if slot >= 0i32 {
+            let bswap32 = std.simd.u8x32.from_array(PPU_HOT_BSWAP32_32)
+            let tmp: [u8; 32] = [0u8; 32]
             let i: u64 = 0u64
+            while i + 8u64 <= n {
+                let sw = std.simd.u8x32.swizzle(
+                    std.simd.u8x32.load(
+                        vm.chunks[slot.to_u64()].view_of(), off + i * 4u64,
+                    ),
+                    bswap32,
+                )
+                std.simd.u8x32.store(sw, mut tmp, 0u64)
+                let ptrs = std.simd.u32x8.to_array(std.simd.u32x8.load(tmp, 0u64))
+                vm.write_u32(ptrs[0] + 4u32, i.to_u32())
+                vm.write_u32(ptrs[1] + 4u32, (i + 1u64).to_u32())
+                vm.write_u32(ptrs[2] + 4u32, (i + 2u64).to_u32())
+                vm.write_u32(ptrs[3] + 4u32, (i + 3u64).to_u32())
+                vm.write_u32(ptrs[4] + 4u32, (i + 4u64).to_u32())
+                vm.write_u32(ptrs[5] + 4u32, (i + 5u64).to_u32())
+                vm.write_u32(ptrs[6] + 4u32, (i + 6u64).to_u32())
+                vm.write_u32(ptrs[7] + 4u32, (i + 7u64).to_u32())
+                i += 8u64
+            }
             while i < n {
                 let item_ea = std.bytes.load_u32_be(
                     vm.chunks[slot.to_u64()].view_of(), off + i * 4u64,
@@ -793,7 +838,33 @@ pub fn ppu_native_00287058_find_unvisited(
                 let zero16 = std.simd.u8x16.splat(0u8)
                 while i < count {
                     let pos = off + (i - start_idx).to_u64()
-                    if i + 64i32 <= count {
+                    if i + 128i32 <= count {
+                        let m0 = std.simd.boolx32.bitmask(
+                            std.simd.u8x32.load(done_view, pos) == zero32,
+                        )
+                        let m1 = std.simd.boolx32.bitmask(
+                            std.simd.u8x32.load(done_view, pos + 32u64) == zero32,
+                        )
+                        let m2 = std.simd.boolx32.bitmask(
+                            std.simd.u8x32.load(done_view, pos + 64u64) == zero32,
+                        )
+                        let m3 = std.simd.boolx32.bitmask(
+                            std.simd.u8x32.load(done_view, pos + 96u64) == zero32,
+                        )
+                        if (m0 | m1 | m2 | m3) == 0u32 {
+                            i += 128i32
+                            continue
+                        }
+                        if m0 != 0u32 {
+                            i += std.u32.trailing_zeros(m0).to_i32()
+                        } else if m1 != 0u32 {
+                            i += 32i32 + std.u32.trailing_zeros(m1).to_i32()
+                        } else if m2 != 0u32 {
+                            i += 64i32 + std.u32.trailing_zeros(m2).to_i32()
+                        } else {
+                            i += 96i32 + std.u32.trailing_zeros(m3).to_i32()
+                        }
+                    } else if i + 64i32 <= count {
                         let m0 = std.simd.boolx32.bitmask(
                             std.simd.u8x32.load(done_view, pos) == zero32,
                         )
@@ -1120,6 +1191,7 @@ pub fn ppu_native_004A1068(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
 // ----------------------------------------------------------------------------
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn hsum3_f4(v: simd<f32, 4>) -> f32 {
     let a = std.simd.f32x4.to_array(v)
     (a[0] + a[1]) + a[2]

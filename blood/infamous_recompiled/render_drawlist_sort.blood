@@ -49,18 +49,21 @@ priv struct DrawlistKey {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_load_be32(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(vm, off)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_store_be32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_load_key(vm: [u8], obj_ea: u32) -> DrawlistKey {
     let obj_base = obj_ea.to_u64()
     let vt_base = drawlist_load_be32(vm, obj_base).to_u64()
@@ -74,6 +77,7 @@ priv fn drawlist_load_key(vm: [u8], obj_ea: u32) -> DrawlistKey {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_element_key(vm: [u8], elem_off: u64) -> DrawlistKey {
     let obj_ea = drawlist_load_be32(vm, elem_off)
     drawlist_load_key(vm, obj_ea)
@@ -81,6 +85,7 @@ priv fn drawlist_element_key(vm: [u8], elem_off: u64) -> DrawlistKey {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_key_compare(a: DrawlistKey, b: DrawlistKey) -> i32 {
     let d0 = a.k0.wrapping_sub(b.k0)
     if d0 != 0u32 { return d0.to_i32() }
@@ -95,6 +100,7 @@ priv fn drawlist_key_compare(a: DrawlistKey, b: DrawlistKey) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_median3(a: DrawlistKey, b: DrawlistKey, c: DrawlistKey) -> DrawlistKey {
     let lo = a
     let mid = b
@@ -119,6 +125,7 @@ priv fn drawlist_median3(a: DrawlistKey, b: DrawlistKey, c: DrawlistKey) -> Draw
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_floor_log2(value: u32) -> u32 {
     if value == 0u32 {
         0u32
@@ -131,6 +138,7 @@ priv fn drawlist_floor_log2(value: u32) -> u32 {
 // chunks on the validated fast path, falling back to the original byte loop.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_copy_vm_to_slice(
     vm: [u8],
     src: u64,
@@ -176,6 +184,7 @@ priv fn drawlist_copy_vm_to_slice(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_copy_slice_to_vm(
     mut vm: [u8],
     dst: u64,
@@ -221,6 +230,7 @@ priv fn drawlist_copy_slice_to_vm(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_copy_vm_range(
     mut vm: [u8],
     dst: u64,
@@ -266,6 +276,7 @@ priv fn drawlist_copy_vm_range(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_swap_elements(
     mut vm: [u8],
     list_off: u64,
@@ -327,6 +338,7 @@ priv fn drawlist_swap_elements(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_insertion_sort(
     mut vm: [u8],
     list_off: u64,
@@ -361,6 +373,7 @@ priv fn drawlist_insertion_sort(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_sift_down(
     mut vm: [u8],
     list_off: u64,
@@ -408,6 +421,7 @@ priv fn drawlist_sift_down(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_heapsort(
     mut vm: [u8],
     list_off: u64,
@@ -432,6 +446,7 @@ priv fn drawlist_heapsort(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn drawlist_pivot_key(
     vm: [u8],
     list_off: u64,

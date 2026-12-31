@@ -220,42 +220,49 @@ pub struct Ppu00355b10Epilogue {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_range_ok(vm: [u8], ea: u32, width: u64) -> bool {
     ea.to_u64() + width <= vm.len()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_ld32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_st32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_ld64(vm: [u8], ea: u32) -> u64 {
     std.bytes.load_u64_be(vm, ea.to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_st64(mut vm: [u8], ea: u32, value: u64) {
     std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_align16(ea: u32) -> u32 {
     ea & 0xFFFFFFF0u32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_load_vec16(vm: [u8], ea: u32) -> ps3_core.U128 {
     let aligned = ppu00355_align16(ea)
     let off = aligned.to_u64()
@@ -269,6 +276,7 @@ priv fn ppu00355_load_vec16(vm: [u8], ea: u32) -> ps3_core.U128 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_store_vec16(mut vm: [u8], ea: u32, value: ps3_core.U128) {
     let aligned = ppu00355_align16(ea)
     let off = aligned.to_u64()
@@ -279,6 +287,7 @@ priv fn ppu00355_store_vec16(mut vm: [u8], ea: u32, value: ps3_core.U128) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_u128_to_f32x4(v: ps3_core.U128) -> simd<f32, 4> {
     std.simd.f32x4.from_array([
         std.f32.from_bits(v.w0),
@@ -289,6 +298,7 @@ priv fn ppu00355_u128_to_f32x4(v: ps3_core.U128) -> simd<f32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_f32x4_to_u128(v: simd<f32, 4>) -> ps3_core.U128 {
     let lanes = std.simd.f32x4.to_array(v)
     ps3_core.U128 {
@@ -302,6 +312,7 @@ priv fn ppu00355_f32x4_to_u128(v: simd<f32, 4>) -> ps3_core.U128 {
 // Exact unfused lane-wise float32 add (`_mm_add_ps` on raw big-endian lanes).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_add_f32_lanes(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     let fa = ppu00355_u128_to_f32x4(a)
     let fb = ppu00355_u128_to_f32x4(b)
@@ -310,6 +321,7 @@ priv fn ppu00355_add_f32_lanes(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U
 
 // `_mm_shuffle_epi32(v, 0x00)`: splat the raw big-endian word at lane 0.
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_splat_lane0(v: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 {
         w0: v.w0,
@@ -321,6 +333,7 @@ priv fn ppu00355_splat_lane0(v: ps3_core.U128) -> ps3_core.U128 {
 
 // `(v & ~mask_lane3) | (splat_w & mask_lane3)`.
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_blend_lane3(v: ps3_core.U128, word: u32) -> ps3_core.U128 {
     ps3_core.U128 {
         w0: v.w0,
@@ -332,6 +345,7 @@ priv fn ppu00355_blend_lane3(v: ps3_core.U128, word: u32) -> ps3_core.U128 {
 
 // `v & mask_lanes012`: zero lane 3 bits while keeping lanes 0..2 exact.
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_mask_lanes012(v: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 {
         w0: v.w0,
@@ -342,6 +356,7 @@ priv fn ppu00355_mask_lanes012(v: ps3_core.U128) -> ps3_core.U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_zero_vec() -> ps3_core.U128 {
     ps3_core.U128 {
         w0: 0u32,
@@ -352,6 +367,7 @@ priv fn ppu00355_zero_vec() -> ps3_core.U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_lane3_mask() -> ps3_core.U128 {
     ps3_core.U128 {
         w0: 0u32,
@@ -362,6 +378,7 @@ priv fn ppu00355_lane3_mask() -> ps3_core.U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_lanes012_mask() -> ps3_core.U128 {
     ps3_core.U128 {
         w0: 0xFFFFFFFFu32,
@@ -373,6 +390,7 @@ priv fn ppu00355_lanes012_mask() -> ps3_core.U128 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_cr0_s32(value: u32) -> u32 {
     if (value & 0x80000000u32) != 0u32 {
         PPU00355B10_CR0_LT
@@ -385,6 +403,7 @@ priv fn ppu00355_cr0_s32(value: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_sign_extend_32(value: u32) -> u64 {
     if (value & 0x80000000u32) != 0u32 {
         0xFFFFFFFF00000000u64 | value.to_u64()
@@ -394,6 +413,7 @@ priv fn ppu00355_sign_extend_32(value: u32) -> u64 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn ppu00355_empty_vec_state() -> Ppu00355b10VecState {
     let z = ppu00355_zero_vec()
     Ppu00355b10VecState {

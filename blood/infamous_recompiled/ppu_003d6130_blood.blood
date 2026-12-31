@@ -32,6 +32,7 @@ namespace infamous_recompiled
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn emit_word0_for_selector(selector: u16) -> u32 {
     let shifted = (selector.to_u32() << 2u32) & 0xFFFFFFFCu32
     (shifted + 0x1740u32) | 0x00040000u32
@@ -39,6 +40,7 @@ priv fn emit_word0_for_selector(selector: u16) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn emit_word0_for_mask_bit(bit: u32) -> u32 {
     (0x1740u32 + (bit << 2u32)) | 0x00040000u32
 }
@@ -78,6 +80,19 @@ pub fn native_ppu_003d6130_emit(
     // exact number of 8-byte commands to emit before touching guest memory.
     let mask: u32 = 0u32
     let i: u64 = 0u64
+    // 2 records (8 bytes) per big-endian load; halves the preflight loads.
+    while i + 2u64 <= count {
+        let q = std.bytes.load_u64_be(vm, src_off + i * 4u64)
+        let s0 = ((q >> 48u64) & 0xFFFFu64).to_u32()
+        let s1 = ((q >> 16u64) & 0xFFFFu64).to_u32()
+        if (s0 & 0x20u32) == 0u32 {
+            mask = mask | (1u32 << (s0 & 0x1Fu32))
+        }
+        if (s1 & 0x20u32) == 0u32 {
+            mask = mask | (1u32 << (s1 & 0x1Fu32))
+        }
+        i += 2u64
+    }
     while i < count {
         let selector = std.bytes.load_u16_be(vm, src_off + i * 4u64)
         if (selector.to_u32() & 0x20u32) == 0u32 {
@@ -104,6 +119,24 @@ pub fn native_ppu_003d6130_emit(
 
     // First loop: one 8-byte command per source record, in source order.
     let j: u64 = 0u64
+    while j + 2u64 <= count {
+        let q = std.bytes.load_u64_be(vm, src_off + j * 4u64)
+        let sel0 = ((q >> 48u64) & 0xFFFFu64).to_u16()
+        let pay0 = (q >> 32u64) & 0xFFFFu64
+        let sel1 = ((q >> 16u64) & 0xFFFFu64).to_u16()
+        let pay1 = q & 0xFFFFu64
+        let word0a = emit_word0_for_selector(sel0).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (word0a << 32u64) | pay0,
+        )
+        cursor = cursor + 8u32
+        let word0b = emit_word0_for_selector(sel1).to_u64()
+        std.bytes.store_u64_be_slice(
+            mut vm, cursor.to_u64(), (word0b << 32u64) | pay1,
+        )
+        cursor = cursor + 8u32
+        j += 2u64
+    }
     while j < count {
         let entry_off = src_off + j * 4u64
         let selector = std.bytes.load_u16_be(vm, entry_off)

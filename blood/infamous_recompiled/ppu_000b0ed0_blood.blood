@@ -189,50 +189,56 @@ priv const B0ED0_PH_INNER_AFTER_EMIT: u32 = 24u32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_range_ok(vm: [u8], ea: u32, len: u32) -> bool {
     ea.to_u64() + len.to_u64() <= vm.len()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_load32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_store32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_store16(mut vm: [u8], ea: u32, value: u16) {
     std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_store64(mut vm: [u8], ea: u32, value: u64) {
-    b0ed0_store32(mut vm, ea, (value >> 32u64).to_u32())
-    b0ed0_store32(mut vm, ea.wrapping_add(4u32), value.to_u32())
+    std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_load64(vm: [u8], ea: u32) -> u64 {
-    (b0ed0_load32(vm, ea).to_u64() << 32u64)
-        | b0ed0_load32(vm, ea.wrapping_add(4u32)).to_u64()
+    std.bytes.load_u64_be(vm, ea.to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_sign_hi(value: u32) -> u32 {
     if value.to_i32() < 0i32 { 0xFFFFFFFFu32 } else { 0u32 }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_sdiv_i32(num: i32, den: i32) -> i32 {
     if den == 0i32 { return 0i32 }
     if num == -2147483648i32 && den == -1i32 { return 0i32 }
@@ -245,15 +251,27 @@ priv fn b0ed0_sdiv_i32(num: i32, den: i32) -> i32 {
 priv fn b0ed0_zero_weights(mut vm: [u8], weights_ea: u32) {
     let zero32 = std.simd.u8x32.splat(0u8)
     let off = weights_ea.to_u64()
-    let i: u64 = 0u64
-    while i < 15u64 {
-        std.simd.u8x32.store(zero32, mut vm, off + i * 32u64)
-        i += 1u64
-    }
+    // 0x1E0 bytes = 15 x 32B: 3 unrolled 128B stores + 3 x 32B stores.
+    std.simd.u8x32.store(zero32, mut vm, off)
+    std.simd.u8x32.store(zero32, mut vm, off + 32u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 64u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 96u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 128u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 160u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 192u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 224u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 256u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 288u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 320u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 352u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 384u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 416u64)
+    std.simd.u8x32.store(zero32, mut vm, off + 448u64)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn b0ed0_clear_args(mut state: [u32]) {
     state[B0ED0_ST_ARG3] = 0u32
     state[B0ED0_ST_ARG4] = 0u32
@@ -558,6 +576,11 @@ pub fn native_ppu_000b0ed0_init(
     }
     let i: u64 = 0u64
     let zero8 = std.simd.u32x8.splat(0u32)
+    while i + 16u64 <= B0ED0_STATE_WORDS {
+        std.simd.u32x8.store_slice(zero8, mut state, i)
+        std.simd.u32x8.store_slice(zero8, mut state, i + 8u64)
+        i += 16u64
+    }
     while i + 8u64 <= B0ED0_STATE_WORDS {
         std.simd.u32x8.store_slice(zero8, mut state, i)
         i += 8u64

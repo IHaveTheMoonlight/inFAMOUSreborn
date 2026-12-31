@@ -39,36 +39,42 @@ pub const PPU0025_STATUS_OOB: i32 = -1i32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_range_ok(vm: [u8], ea: u32, width: u64) -> bool {
     ea.to_u64() + width <= vm.len()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_ld_u8(vm: [u8], ea: u32) -> u8 {
     vm[ea.to_u64()]
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_ld_u16(vm: [u8], ea: u32) -> u16 {
     std.bytes.load_u16_be(vm, ea.to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_ld_u32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_ld_u64(vm: [u8], ea: u32) -> u64 {
     std.bytes.load_u64_be(vm, ea.to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_st_u32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
@@ -76,6 +82,7 @@ priv fn ppu0025_st_u32(mut vm: [u8], ea: u32, value: u32) {
 // PPC CR0 field encoding for cmpwi/cmpw: LT=8, GT=4, EQ=2, SO=1.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_cr_s32(a: i32, b: i32) -> u32 {
     if a < b {
         8u32
@@ -419,6 +426,7 @@ pub struct Ppu0025B9C8Hooks {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_f32_bits_to_f64_bits(bits: u32) -> u64 {
     let sign = (bits >> 31u32).to_u64() << 63u64
     let exp = (bits >> 23u32) & 0xFFu32
@@ -452,12 +460,14 @@ priv fn ppu0025_f32_bits_to_f64_bits(bits: u32) -> u64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_fp_quiet_f64_bits(bits: u64) -> u64 {
     bits | 0x0008000000000000u64
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_fp_single_f64_bits(bits: u64) -> u64 {
     let value = std.f64.from_bits(bits)
     if std.f64.is_nan(value) {
@@ -469,6 +479,7 @@ priv fn ppu0025_fp_single_f64_bits(bits: u64) -> u64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_frsp_f64_bits(bits: u64) -> u64 {
     let value = std.f64.from_bits(bits)
     if std.f64.is_nan(value) {
@@ -480,6 +491,7 @@ priv fn ppu0025_frsp_f64_bits(bits: u64) -> u64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu0025_fmul_f_f64_bits(a_bits: u64, b_bits: u64) -> u64 {
     let a = std.f64.from_bits(a_bits)
     let b = std.f64.from_bits(b_bits)

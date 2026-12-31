@@ -40,6 +40,7 @@ priv const E5BB8H_GPR5_W0: u64 = 20u64
 // Exact SPU xfloat clamp (spu__xfq): exponent 255 is clamped to +-FLT_MAX.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_xfq_bits(u: u32) -> u32 {
     if (u & 0x7F800000u32) == 0x7F800000u32 {
         (u & 0x80000000u32) | 0x7F7FFFFFu32
@@ -51,6 +52,7 @@ priv fn e5bb8h_xfq_bits(u: u32) -> u32 {
 // Branchless 4-lane form of the same clamp (bit-exact across all u32 patterns).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_xfq_u32x4(v: simd<u32, 4>) -> simd<u32, 4> {
     let exp_mask = std.simd.u32x4.splat(0x7F800000u32)
     let sign_mask = std.simd.u32x4.splat(0x80000000u32)
@@ -62,6 +64,7 @@ priv fn e5bb8h_xfq_u32x4(v: simd<u32, 4>) -> simd<u32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
     let a = std.simd.f32x4.to_array(v)
     std.simd.u32x4.from_array([
@@ -74,6 +77,7 @@ priv fn e5bb8h_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
     let a = std.simd.u32x4.to_array(v)
     std.simd.f32x4.from_array([
@@ -89,6 +93,7 @@ priv fn e5bb8h_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
 // Blood's std.f32.to_i32 saturates instead, so guard the out-of-range cases.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_f32_to_i32_cvtt(x: f32) -> i32 {
     if x >= -2147483648.0f32 && x < 2147483648.0f32 {
         std.f32.to_i32(x)
@@ -101,6 +106,7 @@ priv fn e5bb8h_f32_to_i32_cvtt(x: f32) -> i32 {
 // Matches spu_nk_e5BB8_9888 / spu_nk_e5BB8_9390 bit-for-bit.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_f16x3_to_f32_bits_x4(h0: u16, h1: u16, h2: u16) -> simd<u32, 4> {
     let h = std.simd.u32x4.from_array([
         h0.to_u32(),
@@ -121,6 +127,7 @@ priv fn e5bb8h_f16x3_to_f32_bits_x4(h0: u16, h1: u16, h2: u16) -> simd<u32, 4> {
 // Matches spu_nk_e5BB8_9640 / spu_nk_f32_to_fp16_u16 bit-for-bit.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_f32x4_to_fp16_bits_x4(vu: simd<u32, 4>) -> simd<u32, 4> {
     let sign = (vu >> std.simd.u32x4.splat(16u32)) & std.simd.u32x4.splat(0x8000u32)
     let vr = (vu >> std.simd.u32x4.splat(13u32)) | (vu << std.simd.u32x4.splat(19u32))
@@ -147,6 +154,7 @@ priv fn e5bb8h_f32x4_to_fp16_bits_x4(vu: simd<u32, 4>) -> simd<u32, 4> {
 // Big-endian u16 read/write with per-byte Local Store wrap.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_ls_read_u16_be_wrapped(ls: [u8], addr: u32) -> u16 {
     let hi = ls[(addr & E5BB8H_LS_MASK).to_u64()].to_u32()
     let lo = ls[((addr + 1u32) & E5BB8H_LS_MASK).to_u64()].to_u32()
@@ -155,6 +163,7 @@ priv fn e5bb8h_ls_read_u16_be_wrapped(ls: [u8], addr: u32) -> u16 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_ls_write_u16_be_wrapped(mut ls: [u8], addr: u32, value: u16) {
     let v = value.to_u32()
     ls[(addr & E5BB8H_LS_MASK).to_u64()] = (v >> 8u32).to_u8()
@@ -165,6 +174,7 @@ priv fn e5bb8h_ls_write_u16_be_wrapped(mut ls: [u8], addr: u32, value: u16) {
 // 16-byte-aligned Local Store address (matches spu_nk_st_f4/_raw).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_ls_store_f32x4_be(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
     let off = (addr & E5BB8H_LS_ALIGN16_MASK).to_u64()
     let bswap = std.simd.u8x16.from_array([
@@ -180,6 +190,7 @@ priv fn e5bb8h_ls_store_f32x4_be(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5bb8h_ls_store_f32x4_pair_be(
     mut ls: [u8],
     off: u64,
@@ -231,7 +242,14 @@ pub fn spu_nk_e5BB8_9888(mut ls: [u8], mut gpr: [u32]) {
         return
     }
     let addr = gpr[E5BB8H_GPR3_W0] & E5BB8H_LS_MASK
-    let (h0, h1, h2) = if addr <= E5BB8H_LS_SIZE - 6u32 {
+    let (h0, h1, h2) = if addr <= E5BB8H_LS_SIZE - 8u32 {
+        let q = std.u64.swap_bytes(std.bytes.load_u64_le(ls, addr.to_u64()))
+        (
+            ((q >> 48u64) & 0xFFFFu64).to_u16(),
+            ((q >> 32u64) & 0xFFFFu64).to_u16(),
+            ((q >> 16u64) & 0xFFFFu64).to_u16(),
+        )
+    } else if addr <= E5BB8H_LS_SIZE - 6u32 {
         let off = addr.to_u64()
         (
             std.bytes.load_u16_be(ls, off),

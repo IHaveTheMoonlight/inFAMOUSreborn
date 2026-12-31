@@ -76,6 +76,7 @@ priv const EDF40K_BSWAP32_32: [u8; 32] = [
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_state_ok(ls: [u8], gpr: [u32]) -> bool {
     ls.len() >= EDF40K_LS_SIZE && gpr.len() >= EDF40K_GPR_WORDS
 }
@@ -84,6 +85,7 @@ priv fn edf40k_state_ok(ls: [u8], gpr: [u32]) -> bool {
 // big-endian 32-bit lanes (lane i = BE u32 at base + 4*i).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_ld128(ls: [u8], addr: u32) -> simd<u32, 4> {
     let base = (addr & EDF40K_LS_ALIGN16).to_u64()
     let bswap = std.simd.u8x16.from_array(EDF40K_BSWAP32_16)
@@ -98,6 +100,7 @@ priv fn edf40k_ld128(ls: [u8], addr: u32) -> simd<u32, 4> {
 // (addr & 0x3FFF0).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_st128(mut ls: [u8], addr: u32, v: simd<u32, 4>) {
     let base = (addr & EDF40K_LS_ALIGN16).to_u64()
     let bswap = std.simd.u8x16.from_array(EDF40K_BSWAP32_16)
@@ -138,24 +141,28 @@ priv fn edf40k_st128_pair(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_gpr_load(gpr: [u32], reg: u64) -> simd<u32, 4> {
     std.simd.u32x4.load_slice(gpr, reg * 4u64)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_gpr_store(mut gpr: [u32], reg: u64, v: simd<u32, 4>) {
     std.simd.u32x4.store_slice(v, mut gpr, reg * 4u64)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_gpr_lane0(gpr: [u32], reg: u64) -> u32 {
     gpr[reg * 4u64]
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_lane0(v: simd<u32, 4>) -> u32 {
     std.simd.u32x4.lane(v, 0u64)
 }
@@ -167,6 +174,7 @@ priv fn edf40k_lane0(v: simd<u32, 4>) -> u32 {
 // Exact SPU rotqbyi(..., 8): rotate the 16-byte quadword left by 8 bytes.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_rotqbyi8(v: simd<u32, 4>) -> simd<u32, 4> {
     let a = std.simd.u32x4.to_array(v)
     std.simd.u32x4.from_array([a[2], a[3], a[0], a[1]])
@@ -175,6 +183,7 @@ priv fn edf40k_rotqbyi8(v: simd<u32, 4>) -> simd<u32, 4> {
 // Exact SPU rotqbyi(..., 4): rotate the 16-byte quadword left by 4 bytes.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_rotqbyi4(v: simd<u32, 4>) -> simd<u32, 4> {
     let a = std.simd.u32x4.to_array(v)
     std.simd.u32x4.from_array([a[1], a[2], a[3], a[0]])
@@ -185,6 +194,7 @@ priv fn edf40k_rotqbyi4(v: simd<u32, 4>) -> simd<u32, 4> {
 // avoid the byte-array/index-loop/swizzle path on this hot call.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_rotqby(v: simd<u32, 4>, sh: u32) -> simd<u32, 4> {
     let w = std.simd.u32x4.to_array(v)
     let s = sh & 15u32
@@ -219,6 +229,7 @@ priv fn edf40k_rotqby(v: simd<u32, 4>, sh: u32) -> simd<u32, 4> {
 // from zero, step one ULP toward zero.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_f64_to_f32_rtz_bits(p: f64) -> u32 {
     if std.f64.is_nan(p) {
         return std.f32.to_bits(p.to_f32())
@@ -238,12 +249,14 @@ priv fn edf40k_f64_to_f32_rtz_bits(p: f64) -> u32 {
 // unsigned 32-bit integer -> single conversion under round-toward-zero.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_cuflt_155_lane(v: u32) -> u32 {
     edf40k_f64_to_f32_rtz_bits(v.to_f64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_cuflt_155(v: simd<u32, 4>) -> simd<u32, 4> {
     let a = std.simd.u32x4.to_array(v)
     std.simd.u32x4.from_array([
@@ -258,6 +271,7 @@ priv fn edf40k_cuflt_155(v: simd<u32, 4>) -> simd<u32, 4> {
 // two f32 significands has at most 48 bits, so the f64 product is exact.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_fm_rtz_bits(a_bits: u32, b_bits: u32) -> u32 {
     let p = std.f32.from_bits(a_bits).to_f64() * std.f32.from_bits(b_bits).to_f64()
     edf40k_f64_to_f32_rtz_bits(p)
@@ -265,6 +279,7 @@ priv fn edf40k_fm_rtz_bits(a_bits: u32, b_bits: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_fm_rtz(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     let x = std.simd.u32x4.to_array(a)
     let y = std.simd.u32x4.to_array(b)
@@ -282,12 +297,14 @@ priv fn edf40k_fm_rtz(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_9450_alias(i: u32) -> bool {
     i <= 0x70u32 && ((0xBDu32 >> (i >> 4u32)) & 1u32) != 0u32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40k_9450_save_stack(
     mut ls: [u8],
     base: u32,

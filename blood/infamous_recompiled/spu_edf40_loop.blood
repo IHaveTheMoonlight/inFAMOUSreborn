@@ -182,6 +182,7 @@ priv fn edf40_save_state(mut regs: [u32], s: Edf40State) {
 // Big-endian 32-bit LS load with the lifted 4-byte alignment mask.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn edf40_rd32_be(ls: [u8], addr: u32) -> u32 {
     std.bytes.load_u32_be(ls, (addr & EDF40_LS_ALIGN4).to_u64())
 }

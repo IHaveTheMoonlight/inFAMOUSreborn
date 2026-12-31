@@ -42,12 +42,14 @@ namespace infamous_recompiled
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn p00207_in_bounds(vm: [u8], ea: u32, size: u64) -> bool {
     ea.to_u64() + size <= vm.len()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn p00207_sraw2(v: u32) -> u32 {
     (v.to_i32() >> 2i32).to_u32()
 }
@@ -56,6 +58,7 @@ priv fn p00207_sraw2(v: u32) -> u32 {
 // 0x4 GT, 0x2 EQ.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn p00207_cr_f32(a: f32, b: f32) -> u32 {
     if a != a || b != b {
         1u32
@@ -89,6 +92,18 @@ priv fn p00207_memmove_raw(
     }
     if dst_ea > src_ea && dst_ea < (src_ea + byte_len) {
         let rem = n
+        while rem >= 128u64 {
+            let k = rem - 128u64
+            let v0 = std.simd.u8x32.load(vm, src + k)
+            let v1 = std.simd.u8x32.load(vm, src + k + 32u64)
+            let v2 = std.simd.u8x32.load(vm, src + k + 64u64)
+            let v3 = std.simd.u8x32.load(vm, src + k + 96u64)
+            std.simd.u8x32.store(v3, mut vm, dst + k + 96u64)
+            std.simd.u8x32.store(v2, mut vm, dst + k + 64u64)
+            std.simd.u8x32.store(v1, mut vm, dst + k + 32u64)
+            std.simd.u8x32.store(v0, mut vm, dst + k)
+            rem -= 128u64
+        }
         while rem >= 64u64 {
             let k = rem - 64u64
             let v1 = std.simd.u8x32.load(vm, src + k + 32u64)

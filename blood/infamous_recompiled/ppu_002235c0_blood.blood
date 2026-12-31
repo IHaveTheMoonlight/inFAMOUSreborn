@@ -44,12 +44,14 @@ namespace infamous_recompiled
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00223_in_range(vm: [u8], ea: u32, width: u64) -> bool {
     ea.to_u64() + width <= vm.len()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00223_ld_u8(vm: [u8], ea: u32) -> (bool, u8) {
     if !ppu00223_in_range(vm, ea, 1u64) {
         return (false, 0u8)
@@ -59,6 +61,7 @@ priv fn ppu00223_ld_u8(vm: [u8], ea: u32) -> (bool, u8) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00223_ld_u16(vm: [u8], ea: u32) -> (bool, u16) {
     if !ppu00223_in_range(vm, ea, 2u64) {
         return (false, 0u16)
@@ -68,6 +71,7 @@ priv fn ppu00223_ld_u16(vm: [u8], ea: u32) -> (bool, u16) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00223_ld_u32(vm: [u8], ea: u32) -> (bool, u32) {
     if !ppu00223_in_range(vm, ea, 4u64) {
         return (false, 0u32)
@@ -77,6 +81,7 @@ priv fn ppu00223_ld_u32(vm: [u8], ea: u32) -> (bool, u32) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00223_st_u16(mut vm: [u8], ea: u32, value: u16) -> bool {
     if !ppu00223_in_range(vm, ea, 2u64) {
         return false
@@ -87,6 +92,7 @@ priv fn ppu00223_st_u16(mut vm: [u8], ea: u32, value: u16) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00223_st_u32(mut vm: [u8], ea: u32, value: u32) -> bool {
     if !ppu00223_in_range(vm, ea, 4u64) {
         return false
@@ -98,6 +104,7 @@ priv fn ppu00223_st_u32(mut vm: [u8], ea: u32, value: u32) -> bool {
 // PPC CR0 field encoding for cmpwi a, 0 (LT=8, GT=4, EQ=2, SO=1).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00223_cr0_s32(value: u32) -> u32 {
     if (value & 0x80000000u32) != 0u32 {
         8u32
@@ -146,6 +153,7 @@ pub struct Ppu002235C0Result {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00223_002235c0_empty() -> Ppu002235C0Result {
     Ppu002235C0Result {
         ok: false,
@@ -164,6 +172,7 @@ priv fn ppu00223_002235c0_empty() -> Ppu002235C0Result {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu00223_append_entry(
     mut vm: [u8],
     out_base: u32,

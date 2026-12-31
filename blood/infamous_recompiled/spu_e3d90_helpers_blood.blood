@@ -54,6 +54,7 @@ priv const E3H_BSWAP32_32: [u8; 32] = [
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.f32x4.store(v, mut tmp, 0u64)
@@ -62,6 +63,7 @@ priv fn e3h_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.u32x4.store(v, mut tmp, 0u64)
@@ -73,6 +75,7 @@ priv fn e3h_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
 // through unchanged.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_xfq(v: simd<f32, 4>) -> simd<f32, 4> {
     let u = e3h_f32x4_to_u32x4(v)
     let exp_mask = std.simd.u32x4.splat(0x7F800000u32)
@@ -86,6 +89,7 @@ priv fn e3h_xfq(v: simd<f32, 4>) -> simd<f32, 4> {
 // Exact _mm_max_ps(a, b): (a > b) ? a : b (returns b on equality or NaN).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_max_ps(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(a > b, a, b)
 }
@@ -93,12 +97,14 @@ priv fn e3h_max_ps(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
 // Exact _mm_min_ps(a, b): (a < b) ? a : b (returns b on equality or NaN).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_min_ps(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(a < b, a, b)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
     std.simd.f32x4.splat(std.simd.f32x4.lane(v, lane))
 }
@@ -133,6 +139,7 @@ priv fn e3h_ld_f4x2_raw(ls: [u8], off: u64) -> (simd<f32, 4>, simd<f32, 4>) {
 // (matches spu_nk_ld_f4).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_ld_f4(ls: [u8], addr: u32) -> simd<f32, 4> {
     e3h_ld_f4_raw(ls, (addr & E3H_LS_ALIGN16).to_u64())
 }
@@ -154,6 +161,7 @@ priv fn e3h_st_f4_raw(mut ls: [u8], off: u64, v: simd<f32, 4>) {
 // (matches spu_nk_st_f4; wraps past the 256 KiB boundary).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_st_f4(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
     e3h_st_f4_raw(mut ls, (addr & E3H_LS_ALIGN16).to_u64(), v)
 }
@@ -162,6 +170,7 @@ priv fn e3h_st_f4(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
 // spu_nk_rd32_be).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_rd32_be(ls: [u8], addr: u32) -> u32 {
     std.bytes.load_u32_be(ls, (addr & E3H_LS_ALIGN4).to_u64())
 }
@@ -169,6 +178,7 @@ priv fn e3h_rd32_be(ls: [u8], addr: u32) -> u32 {
 // Read one u32 lane of a GPR (lane 0 is the low-addressed word).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_gpr_u32(gpr: [u32], reg: u64) -> u32 {
     gpr[reg * 4u64]
 }
@@ -199,6 +209,7 @@ priv fn e3h_set_gpr_splat(mut gpr: [u32], reg: u64, value: u32) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_st_f4x2_raw(
     mut ls: [u8],
     off: u64,
@@ -218,6 +229,7 @@ priv fn e3h_st_f4x2_raw(
 // 16-byte wrap-around slow path used by 7AE0 and 7598.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_store_aabb(
     mut ls: [u8],
     dst_m: u32,
@@ -234,12 +246,14 @@ priv fn e3h_store_aabb(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_gpr_lanes_ok(gpr: [u32]) -> bool {
     gpr.len() >= E3H_GPR_WORDS
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e3h_ls_ok(ls: [u8]) -> bool {
     ls.len() >= E3H_LS_SIZE.to_u64()
 }

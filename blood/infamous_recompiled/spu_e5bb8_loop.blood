@@ -53,6 +53,7 @@ const E5_FREST_FRAC: [u32; 32] = [
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_xfq_bits(u: u32) -> u32 {
     if (u & 0x7F800000u32) == 0x7F800000u32 {
         (u & 0x80000000u32) | 0x7F7FFFFFu32
@@ -63,12 +64,14 @@ priv fn e5_xfq_bits(u: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_xfq1(v: f32) -> f32 {
     std.f32.from_bits(e5_xfq_bits(std.f32.to_bits(v)))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_xfq4(v: simd<f32, 4>) -> simd<f32, 4> {
     let u = e5_f32x4_to_bits(v)
     let exp_mask = std.simd.u32x4.splat(0x7F800000u32)
@@ -81,6 +84,7 @@ priv fn e5_xfq4(v: simd<f32, 4>) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_neg(v: f32) -> f32 {
     std.f32.from_bits(std.f32.to_bits(v) ^ 0x80000000u32)
 }
@@ -105,6 +109,7 @@ priv fn e5_f32x4_from_bits(v: simd<u32, 4>) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_mask_xyz(v: simd<f32, 4>) -> simd<f32, 4> {
     let m = std.simd.u32x4.from_array([
         0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32,
@@ -114,6 +119,7 @@ priv fn e5_mask_xyz(v: simd<f32, 4>) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
     std.simd.f32x4.splat(std.simd.f32x4.lane(v, lane))
 }
@@ -124,24 +130,28 @@ priv fn e5_splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_rd32_be(ls: [u8], addr: u32) -> u32 {
     std.bytes.load_u32_be(ls, (addr & E5_LS_ALIGN4).to_u64())
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_rd_f32(ls: [u8], addr: u32) -> f32 {
     std.f32.from_bits(e5_rd32_be(ls, addr))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_wr_f32(mut ls: [u8], addr: u32, v: f32) {
     std.bytes.store_u32_be_slice(mut ls, (addr & E5_LS_ALIGN4).to_u64(), std.f32.to_bits(v))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_ld_f4(ls: [u8], addr: u32) -> simd<f32, 4> {
     let off = (addr & E5_LS_ALIGN16).to_u64()
     let bswap = std.simd.u8x16.from_array([
@@ -157,6 +167,7 @@ priv fn e5_ld_f4(ls: [u8], addr: u32) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_st_f4(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
     let off = (addr & E5_LS_ALIGN16).to_u64()
     let bswap = std.simd.u8x16.from_array([
@@ -172,6 +183,7 @@ priv fn e5_st_f4(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_ls_load16(ls: [u8], off: u32) -> [u8; 16] {
     let v = std.simd.u8x16.load(ls, (off & E5_LS_MASK).to_u64())
     std.simd.u8x16.to_array(v)
@@ -179,6 +191,7 @@ priv fn e5_ls_load16(ls: [u8], off: u32) -> [u8; 16] {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_ls_store16(mut ls: [u8], off: u32, b: [u8; 16]) {
     let v = std.simd.u8x16.from_array(b)
     std.simd.u8x16.store(v, mut ls, (off & E5_LS_MASK).to_u64())
@@ -186,24 +199,28 @@ priv fn e5_ls_store16(mut ls: [u8], off: u32, b: [u8; 16]) {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_put_u16_be_at(mut b: [u8], off: u64, v: u16) {
     std.bytes.store_u16_be_slice(mut b, off, v)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_put_u32_be_at(mut b: [u8], off: u64, v: u32) {
     std.bytes.store_u32_be_slice(mut b, off, v)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_get_u16_be_at(b: [u8], off: u64) -> u16 {
     std.bytes.load_u16_be(b, off)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_get_u32_be_at(b: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(b, off)
 }
@@ -214,6 +231,7 @@ priv fn e5_get_u32_be_at(b: [u8], off: u64) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_fp16_to_f32_bits(h: u32) -> u32 {
     let s = (h & 0x8000u32) << 16u32
     let e = (h >> 10u32) & 0x1Fu32
@@ -230,6 +248,7 @@ pub fn native_e5bb8_fp16_to_f32_bits(h: u16) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_fp16x4_be_to_f32(q: [u8], off: u64) -> simd<f32, 4> {
     let raw = std.bytes.load_u64_le(q, off)
     let h = std.simd.u32x4.from_array([
@@ -254,6 +273,7 @@ priv fn e5_fp16x4_be_to_f32(q: [u8], off: u64) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_f32_bits_to_fp16(u: u32) -> u16 {
     let sign = (u >> 16u32) & 0x8000u32
     let exp8 = (u >> 23u32) & 0xFFu32
@@ -280,6 +300,7 @@ pub fn native_e5bb8_f32_to_fp16_u16(bits: u32) -> u16 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_frest_bits(bits: u32) -> u32 {
     let sign = bits & 0x80000000u32
     let exp = (bits >> 23u32) & 0xFFu32
@@ -294,6 +315,7 @@ priv fn e5_frest_bits(bits: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_fi_exact(ra: u32, rb: u32) -> f32 {
     let exp = (rb >> 23u32) & 0xFFu32
     let base = std.f32.from_bits(rb & 0xFFFFFC00u32)
@@ -324,6 +346,7 @@ priv fn e5_fi_exact(ra: u32, rb: u32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_fi_scalar(ra: u32, rb: u32) -> f32 {
     let exp = (rb >> 23u32) & 0xFFu32
     let base = std.f32.from_bits(rb & 0xFFFFFC00u32)
@@ -352,6 +375,7 @@ priv fn e5_fi_scalar(ra: u32, rb: u32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_rcp_exact(a: f32) -> f32 {
     let bits = std.f32.to_bits(a)
     let sign = bits & 0x80000000u32
@@ -381,48 +405,56 @@ pub fn native_e5bb8_rcp_exact(a: f32) -> f32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_spu_fa(a: f32, b: f32) -> f32 {
     e5_xfq1(a) + e5_xfq1(b)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_spu_fs(a: f32, b: f32) -> f32 {
     e5_xfq1(a) - e5_xfq1(b)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_spu_fm(a: f32, b: f32) -> f32 {
     e5_xfq1(a) * e5_xfq1(b)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_spu_fma(a: f32, b: f32, c: f32) -> f32 {
     std.f32.fma(e5_xfq1(a), e5_xfq1(b), e5_xfq1(c))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_spu_fnms(a: f32, b: f32, c: f32) -> f32 {
     std.f32.fma(e5_neg(e5_xfq1(a)), e5_xfq1(b), e5_xfq1(c))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_spu_fcgt(a: f32, b: f32) -> bool {
     e5_xfq1(a) > e5_xfq1(b)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_spu_fcmgt(a: f32, b: f32) -> bool {
     std.f32.abs(e5_xfq1(a)) > std.f32.abs(e5_xfq1(b))
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_cflts_173(bits: u32) -> u32 {
     let d = e5_xfq1(std.f32.from_bits(bits)).to_f64()
     if std.f64.is_nan(d) {
@@ -440,6 +472,7 @@ priv fn e5_cflts_173(bits: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn e5_csflt_155(bits: u32) -> f32 {
     std.u32.cast_signed(bits).to_f32()
 }

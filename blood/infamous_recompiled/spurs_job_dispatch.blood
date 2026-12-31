@@ -19,6 +19,28 @@ namespace infamous_recompiled
 //       0 = unvisited, 1 = visiting (on DFS stack), 2 = done/emitted.
 // ============================================================================
 
+priv const SPURS_BSWAP32_32: [u8; 32] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn spurs_stamp_one(
+    mut vm: [u8],
+    len: u64,
+    job_ea: u32,
+    idx: u64,
+) -> bool {
+    let stamp_off = job_ea.to_u64() + 4u64
+    if stamp_off + 4u64 > len { return false }
+    std.bytes.store_u32_be_slice(mut vm, stamp_off, idx.to_u32())
+    true
+}
+
 // ----------------------------------------------------------------------------
 // 1. Stamp job indices and zero the completion array.
 //
@@ -51,12 +73,31 @@ pub fn native_spurs_stamp_and_zero_done(
     if ptrs_end > len || done_end > len { return -1i32 }
 
     // Stamp each job record's +4 field with its big-endian sequence index.
+    // Process eight table pointers per 32-byte BE-swizzle load; if any job
+    // pointer is out of bounds, earlier stamps remain committed exactly like
+    // the scalar loop's early return.
+    let bswap32 = std.simd.u8x32.from_array(SPURS_BSWAP32_32)
+    let tmp: [u8; 32] = [0u8; 32]
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let sw = std.simd.u8x32.swizzle(
+            std.simd.u8x32.load(vm, ptrs_off + i * 4u64), bswap32,
+        )
+        std.simd.u8x32.store(sw, mut tmp, 0u64)
+        let ptrs = std.simd.u32x8.to_array(std.simd.u32x8.load(tmp, 0u64))
+        if !spurs_stamp_one(mut vm, len, ptrs[0], i) { return -1i32 }
+        if !spurs_stamp_one(mut vm, len, ptrs[1], i + 1u64) { return -1i32 }
+        if !spurs_stamp_one(mut vm, len, ptrs[2], i + 2u64) { return -1i32 }
+        if !spurs_stamp_one(mut vm, len, ptrs[3], i + 3u64) { return -1i32 }
+        if !spurs_stamp_one(mut vm, len, ptrs[4], i + 4u64) { return -1i32 }
+        if !spurs_stamp_one(mut vm, len, ptrs[5], i + 5u64) { return -1i32 }
+        if !spurs_stamp_one(mut vm, len, ptrs[6], i + 6u64) { return -1i32 }
+        if !spurs_stamp_one(mut vm, len, ptrs[7], i + 7u64) { return -1i32 }
+        i += 8u64
+    }
     while i < n {
         let job_ea = std.bytes.load_u32_be(vm, ptrs_off + i * 4u64)
-        let stamp_off = job_ea.to_u64() + 4u64
-        if stamp_off + 4u64 > len { return -1i32 }
-        std.bytes.store_u32_be_slice(mut vm, stamp_off, i.to_u32())
+        if !spurs_stamp_one(mut vm, len, job_ea, i) { return -1i32 }
         i += 1u64
     }
 
@@ -126,6 +167,33 @@ pub fn native_spurs_scan_done_window(
     let found: bool = false
 
     let i = mut_i
+    while i + 128u64 <= n {
+        let pos = done_off + i
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos) == zero32).to_u64()
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos + 32u64) == zero32).to_u64()
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos + 64u64) == zero32).to_u64()
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos + 96u64) == zero32).to_u64()
+        let mask_lo = m0 | (m1 << 32u64)
+        let mask_hi = m2 | (m3 << 32u64)
+        if (mask_lo | mask_hi) != 0u64 {
+            if !found {
+                if mask_lo != 0u64 {
+                    first = i + std.u64.trailing_zeros(mask_lo)
+                } else {
+                    first = i + 64u64 + std.u64.trailing_zeros(mask_hi)
+                }
+                found = true
+            }
+            if mask_hi != 0u64 {
+                let highest = 63u64 - std.u64.leading_zeros(mask_hi)
+                end = i + 64u64 + highest + 1u64
+            } else {
+                let highest = 63u64 - std.u64.leading_zeros(mask_lo)
+                end = i + highest + 1u64
+            }
+        }
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let pos = done_off + i
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, pos) == zero32).to_u64()
@@ -244,6 +312,13 @@ pub fn native_spurs_topo_pack_chain(
     let zero32 = std.simd.u8x32.splat(0u8)
     let zero16 = std.simd.u8x16.splat(0u8)
     let si: u64 = 0u64
+    while si + 128u64 <= n {
+        std.simd.u8x32.store(zero32, mut vm, state_off + si)
+        std.simd.u8x32.store(zero32, mut vm, state_off + si + 32u64)
+        std.simd.u8x32.store(zero32, mut vm, state_off + si + 64u64)
+        std.simd.u8x32.store(zero32, mut vm, state_off + si + 96u64)
+        si += 128u64
+    }
     while si + 64u64 <= n {
         std.simd.u8x32.store(zero32, mut vm, state_off + si)
         std.simd.u8x32.store(zero32, mut vm, state_off + si + 32u64)
@@ -262,6 +337,17 @@ pub fn native_spurs_topo_pack_chain(
         si += 1u64
     }
     let ci: u64 = 0u64
+    while ci + 128u64 <= words {
+        let v0 = std.simd.u8x32.load(vm, slot_off + ci)
+        let v1 = std.simd.u8x32.load(vm, slot_off + ci + 32u64)
+        let v2 = std.simd.u8x32.load(vm, slot_off + ci + 64u64)
+        let v3 = std.simd.u8x32.load(vm, slot_off + ci + 96u64)
+        std.simd.u8x32.store(v0, mut vm, ptrs_off + ci)
+        std.simd.u8x32.store(v1, mut vm, ptrs_off + ci + 32u64)
+        std.simd.u8x32.store(v2, mut vm, ptrs_off + ci + 64u64)
+        std.simd.u8x32.store(v3, mut vm, ptrs_off + ci + 96u64)
+        ci += 128u64
+    }
     while ci + 64u64 <= words {
         let v0 = std.simd.u8x32.load(vm, slot_off + ci)
         let v1 = std.simd.u8x32.load(vm, slot_off + ci + 32u64)
@@ -345,6 +431,17 @@ pub fn native_spurs_topo_pack_chain(
 
     // Publish the packed pointer order into ptrs_ea as well (raw byte copy).
     let j: u64 = 0u64
+    while j + 128u64 <= words {
+        let v0 = std.simd.u8x32.load(vm, slot_off + j)
+        let v1 = std.simd.u8x32.load(vm, slot_off + j + 32u64)
+        let v2 = std.simd.u8x32.load(vm, slot_off + j + 64u64)
+        let v3 = std.simd.u8x32.load(vm, slot_off + j + 96u64)
+        std.simd.u8x32.store(v0, mut vm, ptrs_off + j)
+        std.simd.u8x32.store(v1, mut vm, ptrs_off + j + 32u64)
+        std.simd.u8x32.store(v2, mut vm, ptrs_off + j + 64u64)
+        std.simd.u8x32.store(v3, mut vm, ptrs_off + j + 96u64)
+        j += 128u64
+    }
     while j + 64u64 <= words {
         let v0 = std.simd.u8x32.load(vm, slot_off + j)
         let v1 = std.simd.u8x32.load(vm, slot_off + j + 32u64)

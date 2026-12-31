@@ -220,6 +220,24 @@ pub fn native_spu_decode_branch_info(
 // Returns the number of end indices written, 0 for an empty scan or zero
 // output capacity, or -1 for OOB/invalid arguments (out_ends untouched).
 // ----------------------------------------------------------------------------
+// Bitmask of leading instruction bytes that could begin a branch/terminator.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn spu_dec_fast_branch_byte_mask(
+    c: simd<u8, 32>,
+    zero_v: simd<u8, 32>,
+    v25: simd<u8, 32>,
+    v28: simd<u8, 32>,
+    v35: simd<u8, 32>,
+) -> u32 {
+    std.simd.boolx32.bitmask(
+        std.simd.u8x32.in_range(c, 0x20u8, 0x23u8)
+            | std.simd.u8x32.in_range(c, 0x30u8, 0x33u8)
+            | (c == zero_v) | (c == v25) | (c == v28) | (c == v35)
+    )
+}
+
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_scan_superblock_ends(
@@ -255,34 +273,30 @@ pub fn native_spu_scan_superblock_ends(
     let off: u64 = 0u64
     let pc: u32 = base_pc
     while i < insn_count {
-        // Skip 32 consecutive non-branch instructions at once with four
+        // Skip 64 consecutive non-branch instructions at once with eight
         // u8x32 leading-byte filters. Candidate branch/terminator leading
         // opcode bytes are 0x00, 0x20..0x23, 0x25, 0x28, 0x30..0x33, 0x35.
+        if i + 64u32 <= insn_count {
+            let m0 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off), zero_v, v25, v28, v35)
+            let m1 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 32u64), zero_v, v25, v28, v35)
+            let m2 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 64u64), zero_v, v25, v28, v35)
+            let m3 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 96u64), zero_v, v25, v28, v35)
+            let m4 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 128u64), zero_v, v25, v28, v35)
+            let m5 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 160u64), zero_v, v25, v28, v35)
+            let m6 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 192u64), zero_v, v25, v28, v35)
+            let m7 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 224u64), zero_v, v25, v28, v35)
+            if ((m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7) & 0x11111111u32) == 0u32 {
+                i += 64u32
+                off += 256u64
+                pc += 256u32
+                continue
+            }
+        }
         if i + 32u32 <= insn_count {
-            let c0 = std.simd.u8x32.load(ls_code_be, off)
-            let c1 = std.simd.u8x32.load(ls_code_be, off + 32u64)
-            let c2 = std.simd.u8x32.load(ls_code_be, off + 64u64)
-            let c3 = std.simd.u8x32.load(ls_code_be, off + 96u64)
-            let m0 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c0, 0x20u8, 0x23u8)
-                    | std.simd.u8x32.in_range(c0, 0x30u8, 0x33u8)
-                    | (c0 == zero_v) | (c0 == v25) | (c0 == v28) | (c0 == v35)
-            )
-            let m1 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c1, 0x20u8, 0x23u8)
-                    | std.simd.u8x32.in_range(c1, 0x30u8, 0x33u8)
-                    | (c1 == zero_v) | (c1 == v25) | (c1 == v28) | (c1 == v35)
-            )
-            let m2 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c2, 0x20u8, 0x23u8)
-                    | std.simd.u8x32.in_range(c2, 0x30u8, 0x33u8)
-                    | (c2 == zero_v) | (c2 == v25) | (c2 == v28) | (c2 == v35)
-            )
-            let m3 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(c3, 0x20u8, 0x23u8)
-                    | std.simd.u8x32.in_range(c3, 0x30u8, 0x33u8)
-                    | (c3 == zero_v) | (c3 == v25) | (c3 == v28) | (c3 == v35)
-            )
+            let m0 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off), zero_v, v25, v28, v35)
+            let m1 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 32u64), zero_v, v25, v28, v35)
+            let m2 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 64u64), zero_v, v25, v28, v35)
+            let m3 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 96u64), zero_v, v25, v28, v35)
             if ((m0 | m1 | m2 | m3) & 0x11111111u32) == 0u32 {
                 i += 32u32
                 off += 128u64
@@ -291,18 +305,8 @@ pub fn native_spu_scan_superblock_ends(
             }
         }
         if i + 16u32 <= insn_count {
-            let d0 = std.simd.u8x32.load(ls_code_be, off)
-            let d1 = std.simd.u8x32.load(ls_code_be, off + 32u64)
-            let k0 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(d0, 0x20u8, 0x23u8)
-                    | std.simd.u8x32.in_range(d0, 0x30u8, 0x33u8)
-                    | (d0 == zero_v) | (d0 == v25) | (d0 == v28) | (d0 == v35)
-            )
-            let k1 = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(d1, 0x20u8, 0x23u8)
-                    | std.simd.u8x32.in_range(d1, 0x30u8, 0x33u8)
-                    | (d1 == zero_v) | (d1 == v25) | (d1 == v28) | (d1 == v35)
-            )
+            let k0 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off), zero_v, v25, v28, v35)
+            let k1 = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off + 32u64), zero_v, v25, v28, v35)
             if ((k0 | k1) & 0x11111111u32) == 0u32 {
                 i += 16u32
                 off += 64u64
@@ -311,12 +315,7 @@ pub fn native_spu_scan_superblock_ends(
             }
         }
         if i + 8u32 <= insn_count {
-            let chunk = std.simd.u8x32.load(ls_code_be, off)
-            let hit = std.simd.boolx32.bitmask(
-                std.simd.u8x32.in_range(chunk, 0x20u8, 0x23u8)
-                    | std.simd.u8x32.in_range(chunk, 0x30u8, 0x33u8)
-                    | (chunk == zero_v) | (chunk == v25) | (chunk == v28) | (chunk == v35)
-            )
+            let hit = spu_dec_fast_branch_byte_mask(std.simd.u8x32.load(ls_code_be, off), zero_v, v25, v28, v35)
             if (hit & 0x11111111u32) == 0u32 {
                 i += 8u32
                 off += 32u64

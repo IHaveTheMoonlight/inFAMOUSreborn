@@ -116,6 +116,49 @@ priv fn find_nul_byte(data: [u8], start: u64, limit: u64) -> u64 {
     let zero = std.simd.u8x32.splat(0u8)
     let lim = if limit < data.len() { limit } else { data.len() }
     let pos = start
+    while pos + 256u64 <= lim {
+        let c0 = std.simd.u8x32.load(data, pos)
+        let c1 = std.simd.u8x32.load(data, pos + 32u64)
+        let c2 = std.simd.u8x32.load(data, pos + 64u64)
+        let c3 = std.simd.u8x32.load(data, pos + 96u64)
+        let c4 = std.simd.u8x32.load(data, pos + 128u64)
+        let c5 = std.simd.u8x32.load(data, pos + 160u64)
+        let c6 = std.simd.u8x32.load(data, pos + 192u64)
+        let c7 = std.simd.u8x32.load(data, pos + 224u64)
+        let m0 = std.simd.boolx32.bitmask(c0 == zero)
+        let m1 = std.simd.boolx32.bitmask(c1 == zero)
+        let m2 = std.simd.boolx32.bitmask(c2 == zero)
+        let m3 = std.simd.boolx32.bitmask(c3 == zero)
+        let m4 = std.simd.boolx32.bitmask(c4 == zero)
+        let m5 = std.simd.boolx32.bitmask(c5 == zero)
+        let m6 = std.simd.boolx32.bitmask(c6 == zero)
+        let m7 = std.simd.boolx32.bitmask(c7 == zero)
+        if m0 != 0u32 {
+            return pos + std.u32.trailing_zeros(m0).to_u64()
+        }
+        if m1 != 0u32 {
+            return pos + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+        }
+        if m2 != 0u32 {
+            return pos + 64u64 + std.u32.trailing_zeros(m2).to_u64()
+        }
+        if m3 != 0u32 {
+            return pos + 96u64 + std.u32.trailing_zeros(m3).to_u64()
+        }
+        if m4 != 0u32 {
+            return pos + 128u64 + std.u32.trailing_zeros(m4).to_u64()
+        }
+        if m5 != 0u32 {
+            return pos + 160u64 + std.u32.trailing_zeros(m5).to_u64()
+        }
+        if m6 != 0u32 {
+            return pos + 192u64 + std.u32.trailing_zeros(m6).to_u64()
+        }
+        if m7 != 0u32 {
+            return pos + 224u64 + std.u32.trailing_zeros(m7).to_u64()
+        }
+        pos = pos + 256u64
+    }
     while pos + 128u64 <= lim {
         let c0 = std.simd.u8x32.load(data, pos)
         let c1 = std.simd.u8x32.load(data, pos + 32u64)

@@ -58,12 +58,8 @@ pub fn bits_be(insn: u32, hi: u32, lo: u32) -> u32 {
 
 pub fn push_hex_upper(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
     let digits = "0123456789ABCDEF"
-    let digit_count: u64 = 1u64
-    let probe = val >> 4u64
-    while probe > 0u64 {
-        digit_count = digit_count + 1u64
-        probe = probe >> 4u64
-    }
+    let bits = 64u64 - std.u64.leading_zeros(val)
+    let digit_count: u64 = if val == 0u64 { 1u64 } else { (bits + 3u64) >> 2u64 }
     let width = if min_width > digit_count { min_width } else { digit_count }
     let k: u64 = 0u64
     while k < width {
@@ -81,12 +77,8 @@ pub fn push_hex_upper(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
 
 pub fn push_hex_lower(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
     let digits = "0123456789abcdef"
-    let digit_count: u64 = 1u64
-    let probe = val >> 4u64
-    while probe > 0u64 {
-        digit_count = digit_count + 1u64
-        probe = probe >> 4u64
-    }
+    let bits = 64u64 - std.u64.leading_zeros(val)
+    let digit_count: u64 = if val == 0u64 { 1u64 } else { (bits + 3u64) >> 2u64 }
     let width = if min_width > digit_count { min_width } else { digit_count }
     let k: u64 = 0u64
     while k < width {
@@ -109,9 +101,12 @@ pub fn hex_u32(val: u32, width: u64) -> str {
 }
 
 pub fn hex_digest_lower(digest: [u8; 20]) -> str {
+    let digits = "0123456789abcdef"
     let b = std.bytes.Bytes.with_capacity(40u64)
     for i in 0u64..20u64 {
-        push_hex_lower(mut b, digest[i].to_u64(), 2u64)
+        let v = digest[i]
+        b.push_byte(std.text.byte(digits, (v >> 4u8).to_u64()))
+        b.push_byte(std.text.byte(digits, (v & 0x0Fu8).to_u64()))
     }
     b.into_str_lossy()
 }
@@ -120,6 +115,17 @@ pub fn ascii_to_lower(s: str) -> str {
     let n = s.len()
     let b = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load(s, i)
+        let v1 = std.simd.u8x32.load(s, i + 32u64)
+        let v2 = std.simd.u8x32.load(s, i + 64u64)
+        let v3 = std.simd.u8x32.load(s, i + 96u64)
+        b.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.to_ascii_lower(v0)))
+        b.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.to_ascii_lower(v1)))
+        b.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.to_ascii_lower(v2)))
+        b.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.to_ascii_lower(v3)))
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let v0 = std.simd.u8x32.load(s, i)
         let v1 = std.simd.u8x32.load(s, i + 32u64)

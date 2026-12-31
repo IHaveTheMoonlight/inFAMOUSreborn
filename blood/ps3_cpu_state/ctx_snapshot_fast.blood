@@ -228,6 +228,31 @@ priv fn ctx_snap_store_u32x8_be(
     std.simd.u32x8.store(ctx_snap_bswap_u32x8(v, mask), mut out_be, at)
 }
 
+// Portable 512-bit byte swap for sixteen u32 lanes (two rotate/mask steps).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ctx_snap_bswap_u32x16(
+    v: simd<u32, 16>,
+    mask: simd<u32, 16>,
+) -> simd<u32, 16> {
+    let r = std.simd.u32x16.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
+// Store sixteen words as 64 big-endian bytes in one 512-bit lane store.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ctx_snap_store_u32x16_be(
+    v: simd<u32, 16>,
+    mask: simd<u32, 16>,
+    mut out_be: [u8],
+    at: u64,
+) {
+    std.simd.u32x16.store(ctx_snap_bswap_u32x16(v, mask), mut out_be, at)
+}
+
 // ----------------------------------------------------------------------------
 // Portable SIMD u32x4 big-endian serialization of `reg_count` 128-bit SPU
 // registers for save-state/debug dumps.
@@ -253,48 +278,35 @@ pub fn native_cpu_pack_spu_gprs_be(gpr_words: [u32], mut out_be: [u8], reg_count
         return -1i32
     }
     let mask = std.simd.u32x8.splat(0x00FF00FFu32)
+    let mask16 = std.simd.u32x16.splat(0x00FF00FFu32)
     let r: u64 = 0u64
     while r + 16u64 <= regs {
         let w = r * 4u64
         let o = r * 16u64
-        let v0 = std.simd.u32x8.load_slice(gpr_words, w)
-        let v1 = std.simd.u32x8.load_slice(gpr_words, w + 8u64)
-        let v2 = std.simd.u32x8.load_slice(gpr_words, w + 16u64)
-        let v3 = std.simd.u32x8.load_slice(gpr_words, w + 24u64)
-        let v4 = std.simd.u32x8.load_slice(gpr_words, w + 32u64)
-        let v5 = std.simd.u32x8.load_slice(gpr_words, w + 40u64)
-        let v6 = std.simd.u32x8.load_slice(gpr_words, w + 48u64)
-        let v7 = std.simd.u32x8.load_slice(gpr_words, w + 56u64)
-        ctx_snap_store_u32x8_be(v0, mask, mut out_be, o)
-        ctx_snap_store_u32x8_be(v1, mask, mut out_be, o + 32u64)
-        ctx_snap_store_u32x8_be(v2, mask, mut out_be, o + 64u64)
-        ctx_snap_store_u32x8_be(v3, mask, mut out_be, o + 96u64)
-        ctx_snap_store_u32x8_be(v4, mask, mut out_be, o + 128u64)
-        ctx_snap_store_u32x8_be(v5, mask, mut out_be, o + 160u64)
-        ctx_snap_store_u32x8_be(v6, mask, mut out_be, o + 192u64)
-        ctx_snap_store_u32x8_be(v7, mask, mut out_be, o + 224u64)
+        let v0 = std.simd.u32x16.load_slice(gpr_words, w)
+        let v1 = std.simd.u32x16.load_slice(gpr_words, w + 16u64)
+        let v2 = std.simd.u32x16.load_slice(gpr_words, w + 32u64)
+        let v3 = std.simd.u32x16.load_slice(gpr_words, w + 48u64)
+        ctx_snap_store_u32x16_be(v0, mask16, mut out_be, o)
+        ctx_snap_store_u32x16_be(v1, mask16, mut out_be, o + 64u64)
+        ctx_snap_store_u32x16_be(v2, mask16, mut out_be, o + 128u64)
+        ctx_snap_store_u32x16_be(v3, mask16, mut out_be, o + 192u64)
         r += 16u64
     }
     while r + 8u64 <= regs {
         let w = r * 4u64
         let o = r * 16u64
-        let v0 = std.simd.u32x8.load_slice(gpr_words, w)
-        let v1 = std.simd.u32x8.load_slice(gpr_words, w + 8u64)
-        let v2 = std.simd.u32x8.load_slice(gpr_words, w + 16u64)
-        let v3 = std.simd.u32x8.load_slice(gpr_words, w + 24u64)
-        ctx_snap_store_u32x8_be(v0, mask, mut out_be, o)
-        ctx_snap_store_u32x8_be(v1, mask, mut out_be, o + 32u64)
-        ctx_snap_store_u32x8_be(v2, mask, mut out_be, o + 64u64)
-        ctx_snap_store_u32x8_be(v3, mask, mut out_be, o + 96u64)
+        let v0 = std.simd.u32x16.load_slice(gpr_words, w)
+        let v1 = std.simd.u32x16.load_slice(gpr_words, w + 16u64)
+        ctx_snap_store_u32x16_be(v0, mask16, mut out_be, o)
+        ctx_snap_store_u32x16_be(v1, mask16, mut out_be, o + 64u64)
         r += 8u64
     }
     while r + 4u64 <= regs {
         let w = r * 4u64
         let o = r * 16u64
-        let v0 = std.simd.u32x8.load_slice(gpr_words, w)
-        let v1 = std.simd.u32x8.load_slice(gpr_words, w + 8u64)
-        ctx_snap_store_u32x8_be(v0, mask, mut out_be, o)
-        ctx_snap_store_u32x8_be(v1, mask, mut out_be, o + 32u64)
+        let v0 = std.simd.u32x16.load_slice(gpr_words, w)
+        ctx_snap_store_u32x16_be(v0, mask16, mut out_be, o)
         r += 4u64
     }
     while r + 2u64 <= regs {

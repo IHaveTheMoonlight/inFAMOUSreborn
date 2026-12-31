@@ -192,9 +192,65 @@ pub fn native_ppu_scan_basic_blocks(
         if emitted >= cap {
             return emitted.to_i32()
         }
-        // Skip 32 consecutive instructions in four u8x32 scans when none of
+        // Skip 64 consecutive instructions in eight u8x32 scans when none of
         // their leading opcode bytes can be a terminator candidate. Opcode
         // values 2/3 => byte 8..15, 16..19 => 64..79, 31 => 124..127.
+        if i + 64u64 <= count {
+            let c0 = std.simd.u8x32.load(code_be, off)
+            let c1 = std.simd.u8x32.load(code_be, off + 32u64)
+            let c2 = std.simd.u8x32.load(code_be, off + 64u64)
+            let c3 = std.simd.u8x32.load(code_be, off + 96u64)
+            let c4 = std.simd.u8x32.load(code_be, off + 128u64)
+            let c5 = std.simd.u8x32.load(code_be, off + 160u64)
+            let c6 = std.simd.u8x32.load(code_be, off + 192u64)
+            let c7 = std.simd.u8x32.load(code_be, off + 224u64)
+            let h0 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c0, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(c0, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(c0, 124u8, 127u8)
+            )
+            let h1 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c1, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(c1, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(c1, 124u8, 127u8)
+            )
+            let h2 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c2, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(c2, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(c2, 124u8, 127u8)
+            )
+            let h3 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c3, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(c3, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(c3, 124u8, 127u8)
+            )
+            let h4 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c4, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(c4, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(c4, 124u8, 127u8)
+            )
+            let h5 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c5, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(c5, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(c5, 124u8, 127u8)
+            )
+            let h6 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c6, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(c6, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(c6, 124u8, 127u8)
+            )
+            let h7 = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(c7, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(c7, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(c7, 124u8, 127u8)
+            )
+            if ((h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7) & 0x11111111u32) == 0u32 {
+                i += 64u64
+                off += 256u64
+                last_was_end = false
+                continue
+            }
+        }
         if i + 32u64 <= count {
             let c0 = std.simd.u8x32.load(code_be, off)
             let c1 = std.simd.u8x32.load(code_be, off + 32u64)
@@ -599,6 +655,30 @@ pub fn native_ppu_insn_gpr_rw_masks(insn: u32, mut out_rw: [u32]) -> i32 {
 // insn_count exceeds the non-negative i32 range, or code_be is too short for
 // insn_count instructions (hist_64 untouched on error).
 // ----------------------------------------------------------------------------
+// Accumulate eight big-endian instruction leading bytes into the 64-bin
+// primary-opcode histogram (bytes 0, 4, ..., 28 are each word's opcode byte).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ppu_decode_hist_add8(mut hist_64: [u32], bytes: [u8; 32]) {
+    let o0 = (bytes[0u64] >> 2u8).to_u64()
+    let o1 = (bytes[4u64] >> 2u8).to_u64()
+    let o2 = (bytes[8u64] >> 2u8).to_u64()
+    let o3 = (bytes[12u64] >> 2u8).to_u64()
+    let o4 = (bytes[16u64] >> 2u8).to_u64()
+    let o5 = (bytes[20u64] >> 2u8).to_u64()
+    let o6 = (bytes[24u64] >> 2u8).to_u64()
+    let o7 = (bytes[28u64] >> 2u8).to_u64()
+    hist_64[o0] = hist_64[o0] + 1u32
+    hist_64[o1] = hist_64[o1] + 1u32
+    hist_64[o2] = hist_64[o2] + 1u32
+    hist_64[o3] = hist_64[o3] + 1u32
+    hist_64[o4] = hist_64[o4] + 1u32
+    hist_64[o5] = hist_64[o5] + 1u32
+    hist_64[o6] = hist_64[o6] + 1u32
+    hist_64[o7] = hist_64[o7] + 1u32
+}
+
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_count_opcodes_hist(
@@ -614,151 +694,43 @@ pub fn native_ppu_count_opcodes_hist(
         return -1i32
     }
 
-    let zero8 = std.simd.u32x8.splat(0u32)
-    std.simd.u32x8.store_slice(zero8, mut hist_64, 0u64)
-    std.simd.u32x8.store_slice(zero8, mut hist_64, 8u64)
-    std.simd.u32x8.store_slice(zero8, mut hist_64, 16u64)
-    std.simd.u32x8.store_slice(zero8, mut hist_64, 24u64)
-    std.simd.u32x8.store_slice(zero8, mut hist_64, 32u64)
-    std.simd.u32x8.store_slice(zero8, mut hist_64, 40u64)
-    std.simd.u32x8.store_slice(zero8, mut hist_64, 48u64)
-    std.simd.u32x8.store_slice(zero8, mut hist_64, 56u64)
+    let zero16 = std.simd.u32x16.splat(0u32)
+    std.simd.u32x16.store_slice(zero16, mut hist_64, 0u64)
+    std.simd.u32x16.store_slice(zero16, mut hist_64, 16u64)
+    std.simd.u32x16.store_slice(zero16, mut hist_64, 32u64)
+    std.simd.u32x16.store_slice(zero16, mut hist_64, 48u64)
 
     let i: u64 = 0u64
     let off: u64 = 0u64
+    while i + 64u64 <= count {
+        // Eight 32-byte loads cover sixty-four big-endian instructions.
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 32u64)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 64u64)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 96u64)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 128u64)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 160u64)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 192u64)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 224u64)))
+        i += 64u64
+        off += 256u64
+    }
     while i + 32u64 <= count {
-        // Four 32-byte loads cover thirty-two big-endian instructions.
-        let a = std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off))
-        let b = std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 32u64))
-        let c = std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 64u64))
-        let d = std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 96u64))
-        let o0 = (a[0u64] >> 2u8).to_u64()
-        let o1 = (a[4u64] >> 2u8).to_u64()
-        let o2 = (a[8u64] >> 2u8).to_u64()
-        let o3 = (a[12u64] >> 2u8).to_u64()
-        let o4 = (a[16u64] >> 2u8).to_u64()
-        let o5 = (a[20u64] >> 2u8).to_u64()
-        let o6 = (a[24u64] >> 2u8).to_u64()
-        let o7 = (a[28u64] >> 2u8).to_u64()
-        let o8 = (b[0u64] >> 2u8).to_u64()
-        let o9 = (b[4u64] >> 2u8).to_u64()
-        let o10 = (b[8u64] >> 2u8).to_u64()
-        let o11 = (b[12u64] >> 2u8).to_u64()
-        let o12 = (b[16u64] >> 2u8).to_u64()
-        let o13 = (b[20u64] >> 2u8).to_u64()
-        let o14 = (b[24u64] >> 2u8).to_u64()
-        let o15 = (b[28u64] >> 2u8).to_u64()
-        let o16 = (c[0u64] >> 2u8).to_u64()
-        let o17 = (c[4u64] >> 2u8).to_u64()
-        let o18 = (c[8u64] >> 2u8).to_u64()
-        let o19 = (c[12u64] >> 2u8).to_u64()
-        let o20 = (c[16u64] >> 2u8).to_u64()
-        let o21 = (c[20u64] >> 2u8).to_u64()
-        let o22 = (c[24u64] >> 2u8).to_u64()
-        let o23 = (c[28u64] >> 2u8).to_u64()
-        let o24 = (d[0u64] >> 2u8).to_u64()
-        let o25 = (d[4u64] >> 2u8).to_u64()
-        let o26 = (d[8u64] >> 2u8).to_u64()
-        let o27 = (d[12u64] >> 2u8).to_u64()
-        let o28 = (d[16u64] >> 2u8).to_u64()
-        let o29 = (d[20u64] >> 2u8).to_u64()
-        let o30 = (d[24u64] >> 2u8).to_u64()
-        let o31 = (d[28u64] >> 2u8).to_u64()
-        hist_64[o0] = hist_64[o0] + 1u32
-        hist_64[o1] = hist_64[o1] + 1u32
-        hist_64[o2] = hist_64[o2] + 1u32
-        hist_64[o3] = hist_64[o3] + 1u32
-        hist_64[o4] = hist_64[o4] + 1u32
-        hist_64[o5] = hist_64[o5] + 1u32
-        hist_64[o6] = hist_64[o6] + 1u32
-        hist_64[o7] = hist_64[o7] + 1u32
-        hist_64[o8] = hist_64[o8] + 1u32
-        hist_64[o9] = hist_64[o9] + 1u32
-        hist_64[o10] = hist_64[o10] + 1u32
-        hist_64[o11] = hist_64[o11] + 1u32
-        hist_64[o12] = hist_64[o12] + 1u32
-        hist_64[o13] = hist_64[o13] + 1u32
-        hist_64[o14] = hist_64[o14] + 1u32
-        hist_64[o15] = hist_64[o15] + 1u32
-        hist_64[o16] = hist_64[o16] + 1u32
-        hist_64[o17] = hist_64[o17] + 1u32
-        hist_64[o18] = hist_64[o18] + 1u32
-        hist_64[o19] = hist_64[o19] + 1u32
-        hist_64[o20] = hist_64[o20] + 1u32
-        hist_64[o21] = hist_64[o21] + 1u32
-        hist_64[o22] = hist_64[o22] + 1u32
-        hist_64[o23] = hist_64[o23] + 1u32
-        hist_64[o24] = hist_64[o24] + 1u32
-        hist_64[o25] = hist_64[o25] + 1u32
-        hist_64[o26] = hist_64[o26] + 1u32
-        hist_64[o27] = hist_64[o27] + 1u32
-        hist_64[o28] = hist_64[o28] + 1u32
-        hist_64[o29] = hist_64[o29] + 1u32
-        hist_64[o30] = hist_64[o30] + 1u32
-        hist_64[o31] = hist_64[o31] + 1u32
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 32u64)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 64u64)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 96u64)))
         i += 32u64
         off += 128u64
     }
     while i + 16u64 <= count {
-        // Two 32-byte loads cover sixteen big-endian instructions; only the
-        // first byte of each word contributes to the 6-bit opcode.
-        let a = std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off))
-        let b = std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 32u64))
-        let o0 = (a[0u64] >> 2u8).to_u64()
-        let o1 = (a[4u64] >> 2u8).to_u64()
-        let o2 = (a[8u64] >> 2u8).to_u64()
-        let o3 = (a[12u64] >> 2u8).to_u64()
-        let o4 = (a[16u64] >> 2u8).to_u64()
-        let o5 = (a[20u64] >> 2u8).to_u64()
-        let o6 = (a[24u64] >> 2u8).to_u64()
-        let o7 = (a[28u64] >> 2u8).to_u64()
-        let o8 = (b[0u64] >> 2u8).to_u64()
-        let o9 = (b[4u64] >> 2u8).to_u64()
-        let o10 = (b[8u64] >> 2u8).to_u64()
-        let o11 = (b[12u64] >> 2u8).to_u64()
-        let o12 = (b[16u64] >> 2u8).to_u64()
-        let o13 = (b[20u64] >> 2u8).to_u64()
-        let o14 = (b[24u64] >> 2u8).to_u64()
-        let o15 = (b[28u64] >> 2u8).to_u64()
-        hist_64[o0] = hist_64[o0] + 1u32
-        hist_64[o1] = hist_64[o1] + 1u32
-        hist_64[o2] = hist_64[o2] + 1u32
-        hist_64[o3] = hist_64[o3] + 1u32
-        hist_64[o4] = hist_64[o4] + 1u32
-        hist_64[o5] = hist_64[o5] + 1u32
-        hist_64[o6] = hist_64[o6] + 1u32
-        hist_64[o7] = hist_64[o7] + 1u32
-        hist_64[o8] = hist_64[o8] + 1u32
-        hist_64[o9] = hist_64[o9] + 1u32
-        hist_64[o10] = hist_64[o10] + 1u32
-        hist_64[o11] = hist_64[o11] + 1u32
-        hist_64[o12] = hist_64[o12] + 1u32
-        hist_64[o13] = hist_64[o13] + 1u32
-        hist_64[o14] = hist_64[o14] + 1u32
-        hist_64[o15] = hist_64[o15] + 1u32
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off)))
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off + 32u64)))
         i += 16u64
         off += 64u64
     }
     while i + 8u64 <= count {
-        // One 32-byte load covers eight big-endian instructions; only the
-        // first byte of each word contributes to the 6-bit opcode.
-        let bytes = std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off))
-        let op0 = (bytes[0u64] >> 2u8).to_u64()
-        let op1 = (bytes[4u64] >> 2u8).to_u64()
-        let op2 = (bytes[8u64] >> 2u8).to_u64()
-        let op3 = (bytes[12u64] >> 2u8).to_u64()
-        let op4 = (bytes[16u64] >> 2u8).to_u64()
-        let op5 = (bytes[20u64] >> 2u8).to_u64()
-        let op6 = (bytes[24u64] >> 2u8).to_u64()
-        let op7 = (bytes[28u64] >> 2u8).to_u64()
-        hist_64[op0] = hist_64[op0] + 1u32
-        hist_64[op1] = hist_64[op1] + 1u32
-        hist_64[op2] = hist_64[op2] + 1u32
-        hist_64[op3] = hist_64[op3] + 1u32
-        hist_64[op4] = hist_64[op4] + 1u32
-        hist_64[op5] = hist_64[op5] + 1u32
-        hist_64[op6] = hist_64[op6] + 1u32
-        hist_64[op7] = hist_64[op7] + 1u32
+        ppu_decode_hist_add8(mut hist_64, std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off)))
         i += 8u64
         off += 32u64
     }

@@ -1275,6 +1275,33 @@ pub fn extract_func_insns(elf_bytes: [u8], analysis: ElfAnalysis, func_idx: u64)
         if avail_words == 0u64 { break }
         let wi: u64 = 0u64
         if be {
+            while wi + 16u64 <= avail_words {
+                let base_off = off + wi * 4u64
+                let wa = unpack_ppu_words_be(
+                    std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, base_off))
+                )
+                let wb = unpack_ppu_words_be(
+                    std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, base_off + 32u64))
+                )
+                let a = va + (wi * 4u64).to_u32()
+                out.push(decode_ppu_insn(wa[0], a))
+                out.push(decode_ppu_insn(wa[1], a + 4u32))
+                out.push(decode_ppu_insn(wa[2], a + 8u32))
+                out.push(decode_ppu_insn(wa[3], a + 12u32))
+                out.push(decode_ppu_insn(wa[4], a + 16u32))
+                out.push(decode_ppu_insn(wa[5], a + 20u32))
+                out.push(decode_ppu_insn(wa[6], a + 24u32))
+                out.push(decode_ppu_insn(wa[7], a + 28u32))
+                out.push(decode_ppu_insn(wb[0], a + 32u32))
+                out.push(decode_ppu_insn(wb[1], a + 36u32))
+                out.push(decode_ppu_insn(wb[2], a + 40u32))
+                out.push(decode_ppu_insn(wb[3], a + 44u32))
+                out.push(decode_ppu_insn(wb[4], a + 48u32))
+                out.push(decode_ppu_insn(wb[5], a + 52u32))
+                out.push(decode_ppu_insn(wb[6], a + 56u32))
+                out.push(decode_ppu_insn(wb[7], a + 60u32))
+                wi += 16u64
+            }
             while wi + 8u64 <= avail_words {
                 let words = unpack_ppu_words_be(
                     std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, off + wi * 4u64))
@@ -1296,6 +1323,33 @@ pub fn extract_func_insns(elf_bytes: [u8], analysis: ElfAnalysis, func_idx: u64)
                 wi += 1u64
             }
         } else {
+            while wi + 16u64 <= avail_words {
+                let base_off = off + wi * 4u64
+                let wa = unpack_ppu_words_le(
+                    std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, base_off))
+                )
+                let wb = unpack_ppu_words_le(
+                    std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, base_off + 32u64))
+                )
+                let a = va + (wi * 4u64).to_u32()
+                out.push(decode_ppu_insn(wa[0], a))
+                out.push(decode_ppu_insn(wa[1], a + 4u32))
+                out.push(decode_ppu_insn(wa[2], a + 8u32))
+                out.push(decode_ppu_insn(wa[3], a + 12u32))
+                out.push(decode_ppu_insn(wa[4], a + 16u32))
+                out.push(decode_ppu_insn(wa[5], a + 20u32))
+                out.push(decode_ppu_insn(wa[6], a + 24u32))
+                out.push(decode_ppu_insn(wa[7], a + 28u32))
+                out.push(decode_ppu_insn(wb[0], a + 32u32))
+                out.push(decode_ppu_insn(wb[1], a + 36u32))
+                out.push(decode_ppu_insn(wb[2], a + 40u32))
+                out.push(decode_ppu_insn(wb[3], a + 44u32))
+                out.push(decode_ppu_insn(wb[4], a + 48u32))
+                out.push(decode_ppu_insn(wb[5], a + 52u32))
+                out.push(decode_ppu_insn(wb[6], a + 56u32))
+                out.push(decode_ppu_insn(wb[7], a + 60u32))
+                wi += 16u64
+            }
             while wi + 8u64 <= avail_words {
                 let words = unpack_ppu_words_le(
                     std.simd.u8x32.to_array(std.simd.u8x32.load(elf_bytes, off + wi * 4u64))

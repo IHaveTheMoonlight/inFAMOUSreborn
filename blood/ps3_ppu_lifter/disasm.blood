@@ -1664,6 +1664,33 @@ pub fn disassemble_bytes(data: [u8], base_addr: u32, big_endian: bool) -> Vec<Pp
     let off: u64 = 0u64
     let addr = base_addr
     if big_endian {
+        while wi + 16u64 <= count {
+            let wa = unpack_ppu_words_be(
+                std.simd.u8x32.to_array(std.simd.u8x32.load(data, off))
+            )
+            let wb = unpack_ppu_words_be(
+                std.simd.u8x32.to_array(std.simd.u8x32.load(data, off + 32u64))
+            )
+            out.push(decode_ppu_insn(wa[0], addr))
+            out.push(decode_ppu_insn(wa[1], addr + 4u32))
+            out.push(decode_ppu_insn(wa[2], addr + 8u32))
+            out.push(decode_ppu_insn(wa[3], addr + 12u32))
+            out.push(decode_ppu_insn(wa[4], addr + 16u32))
+            out.push(decode_ppu_insn(wa[5], addr + 20u32))
+            out.push(decode_ppu_insn(wa[6], addr + 24u32))
+            out.push(decode_ppu_insn(wa[7], addr + 28u32))
+            out.push(decode_ppu_insn(wb[0], addr + 32u32))
+            out.push(decode_ppu_insn(wb[1], addr + 36u32))
+            out.push(decode_ppu_insn(wb[2], addr + 40u32))
+            out.push(decode_ppu_insn(wb[3], addr + 44u32))
+            out.push(decode_ppu_insn(wb[4], addr + 48u32))
+            out.push(decode_ppu_insn(wb[5], addr + 52u32))
+            out.push(decode_ppu_insn(wb[6], addr + 56u32))
+            out.push(decode_ppu_insn(wb[7], addr + 60u32))
+            wi += 16u64
+            off = off + 64u64
+            addr = addr + 64u32
+        }
         while wi + 8u64 <= count {
             let words = unpack_ppu_words_be(
                 std.simd.u8x32.to_array(std.simd.u8x32.load(data, off))
@@ -1687,6 +1714,33 @@ pub fn disassemble_bytes(data: [u8], base_addr: u32, big_endian: bool) -> Vec<Pp
             addr = addr + 4u32
         }
     } else {
+        while wi + 16u64 <= count {
+            let wa = unpack_ppu_words_le(
+                std.simd.u8x32.to_array(std.simd.u8x32.load(data, off))
+            )
+            let wb = unpack_ppu_words_le(
+                std.simd.u8x32.to_array(std.simd.u8x32.load(data, off + 32u64))
+            )
+            out.push(decode_ppu_insn(wa[0], addr))
+            out.push(decode_ppu_insn(wa[1], addr + 4u32))
+            out.push(decode_ppu_insn(wa[2], addr + 8u32))
+            out.push(decode_ppu_insn(wa[3], addr + 12u32))
+            out.push(decode_ppu_insn(wa[4], addr + 16u32))
+            out.push(decode_ppu_insn(wa[5], addr + 20u32))
+            out.push(decode_ppu_insn(wa[6], addr + 24u32))
+            out.push(decode_ppu_insn(wa[7], addr + 28u32))
+            out.push(decode_ppu_insn(wb[0], addr + 32u32))
+            out.push(decode_ppu_insn(wb[1], addr + 36u32))
+            out.push(decode_ppu_insn(wb[2], addr + 40u32))
+            out.push(decode_ppu_insn(wb[3], addr + 44u32))
+            out.push(decode_ppu_insn(wb[4], addr + 48u32))
+            out.push(decode_ppu_insn(wb[5], addr + 52u32))
+            out.push(decode_ppu_insn(wb[6], addr + 56u32))
+            out.push(decode_ppu_insn(wb[7], addr + 60u32))
+            wi += 16u64
+            off = off + 64u64
+            addr = addr + 64u32
+        }
         while wi + 8u64 <= count {
             let words = unpack_ppu_words_le(
                 std.simd.u8x32.to_array(std.simd.u8x32.load(data, off))

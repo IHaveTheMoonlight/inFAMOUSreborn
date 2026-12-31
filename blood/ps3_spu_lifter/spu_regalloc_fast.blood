@@ -139,24 +139,43 @@ pub fn native_spu_live_intervals_build(
         return -1i32
     }
 
-    let neg1 = std.simd.i32x8.splat(-1i32)
+    let neg1 = std.simd.i32x16.splat(-1i32)
     let r: u32 = 0u32
     while r < SPU_RA_FAST_REG_COUNT {
         let idx = r.to_u64()
-        std.simd.i32x8.store_slice(neg1, mut out_start128, idx)
-        std.simd.i32x8.store_slice(neg1, mut out_start128, idx + 8u64)
-        std.simd.i32x8.store_slice(neg1, mut out_start128, idx + 16u64)
-        std.simd.i32x8.store_slice(neg1, mut out_start128, idx + 24u64)
-        std.simd.i32x8.store_slice(neg1, mut out_end128, idx)
-        std.simd.i32x8.store_slice(neg1, mut out_end128, idx + 8u64)
-        std.simd.i32x8.store_slice(neg1, mut out_end128, idx + 16u64)
-        std.simd.i32x8.store_slice(neg1, mut out_end128, idx + 24u64)
+        std.simd.i32x16.store_slice(neg1, mut out_start128, idx)
+        std.simd.i32x16.store_slice(neg1, mut out_start128, idx + 16u64)
+        std.simd.i32x16.store_slice(neg1, mut out_end128, idx)
+        std.simd.i32x16.store_slice(neg1, mut out_end128, idx + 16u64)
         r += 32u32
     }
 
     let pc: u32 = 0u32
+    while pc + 16u32 <= insn_count {
+        // Two 256-bit loads cover sixteen packed 4-byte register tuples.
+        let base_off = pc.to_u64() * 4u64
+        let ta = std.simd.u8x32.to_array(std.simd.u8x32.load(insns4, base_off))
+        let tb = std.simd.u8x32.to_array(std.simd.u8x32.load(insns4, base_off + 32u64))
+        let pc_i32 = pc.to_i32()
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, ta[0], ta[1], ta[2], ta[3], pc_i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, ta[4], ta[5], ta[6], ta[7], pc_i32 + 1i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, ta[8], ta[9], ta[10], ta[11], pc_i32 + 2i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, ta[12], ta[13], ta[14], ta[15], pc_i32 + 3i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, ta[16], ta[17], ta[18], ta[19], pc_i32 + 4i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, ta[20], ta[21], ta[22], ta[23], pc_i32 + 5i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, ta[24], ta[25], ta[26], ta[27], pc_i32 + 6i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, ta[28], ta[29], ta[30], ta[31], pc_i32 + 7i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, tb[0], tb[1], tb[2], tb[3], pc_i32 + 8i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, tb[4], tb[5], tb[6], tb[7], pc_i32 + 9i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, tb[8], tb[9], tb[10], tb[11], pc_i32 + 10i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, tb[12], tb[13], tb[14], tb[15], pc_i32 + 11i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, tb[16], tb[17], tb[18], tb[19], pc_i32 + 12i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, tb[20], tb[21], tb[22], tb[23], pc_i32 + 13i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, tb[24], tb[25], tb[26], tb[27], pc_i32 + 14i32)
+        spu_ra_fast_touch_insn(mut out_start128, mut out_end128, tb[28], tb[29], tb[30], tb[31], pc_i32 + 15i32)
+        pc += 16u32
+    }
     while pc + 8u32 <= insn_count {
-        // One 256-bit load covers eight packed 4-byte register tuples.
         let t = std.simd.u8x32.to_array(std.simd.u8x32.load(insns4, pc.to_u64() * 4u64))
         let pc_i32 = pc.to_i32()
         spu_ra_fast_touch_insn(mut out_start128, mut out_end128, t[0], t[1], t[2], t[3], pc_i32)
@@ -181,18 +200,15 @@ pub fn native_spu_live_intervals_build(
         pc += 1u32
     }
 
-    // Count active intervals with 8-lane signed comparisons and popcount.
-    let zero_i32x8 = std.simd.i32x8.splat(0i32)
+    // Count active intervals with 16-lane signed comparisons and popcount.
+    let zero_i32x16 = std.simd.i32x16.splat(0i32)
     let active: i32 = 0i32
     let i: u32 = 0u32
     while i + 32u32 <= SPU_RA_FAST_REG_COUNT {
         let base = i.to_u64()
-        let m0 = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(out_start128, base) >= zero_i32x8)
-        let m1 = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(out_start128, base + 8u64) >= zero_i32x8)
-        let m2 = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(out_start128, base + 16u64) >= zero_i32x8)
-        let m3 = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(out_start128, base + 24u64) >= zero_i32x8)
-        active += (std.u32.popcount(m0) + std.u32.popcount(m1)
-            + std.u32.popcount(m2) + std.u32.popcount(m3)).to_i32()
+        let m0 = std.simd.boolx16.bitmask(std.simd.i32x16.load_slice(out_start128, base) >= zero_i32x16)
+        let m1 = std.simd.boolx16.bitmask(std.simd.i32x16.load_slice(out_start128, base + 16u64) >= zero_i32x16)
+        active += (std.u32.popcount(m0) + std.u32.popcount(m1)).to_i32()
         i += 32u32
     }
     while i < SPU_RA_FAST_REG_COUNT {
@@ -237,37 +253,35 @@ pub fn native_spu_linear_scan_alloc(
         return -1i32
     }
 
-    // Initialize all 128 output slots to UNUSED with 256-bit stores.
-    let unused8 = std.simd.u32x8.splat(SPU_RA_FAST_UNUSED)
+    // Initialize all 128 output slots to UNUSED with 512-bit stores.
+    let unused16 = std.simd.u32x16.splat(SPU_RA_FAST_UNUSED)
     let init_i: u32 = 0u32
     while init_i < SPU_RA_FAST_REG_COUNT {
         let idx = init_i.to_u64()
-        std.simd.u32x8.store_slice(unused8, mut out_assign128, idx)
-        std.simd.u32x8.store_slice(unused8, mut out_assign128, idx + 8u64)
-        std.simd.u32x8.store_slice(unused8, mut out_assign128, idx + 16u64)
-        std.simd.u32x8.store_slice(unused8, mut out_assign128, idx + 24u64)
+        std.simd.u32x16.store_slice(unused16, mut out_assign128, idx)
+        std.simd.u32x16.store_slice(unused16, mut out_assign128, idx + 16u64)
         init_i += 32u32
     }
 
-    // Collect active interval register indices into a stack array. Eight-lane
+    // Collect active interval register indices into a stack array. Sixteen-lane
     // comparisons produce a bitmask whose set bits are appended in ascending
     // register order.
     let order: [u8; 128] = [0u8; 128]
     let n: u32 = 0u32
-    let zero_i32x8 = std.simd.i32x8.splat(0i32)
+    let zero_i32x16 = std.simd.i32x16.splat(0i32)
     let i: u32 = 0u32
     while i < SPU_RA_FAST_REG_COUNT {
         let base = i.to_u64()
-        let s = std.simd.i32x8.load_slice(start128, base)
-        let e = std.simd.i32x8.load_slice(end128, base)
-        let active_bits = std.simd.boolx8.bitmask((s >= zero_i32x8) & (e >= s))
+        let s = std.simd.i32x16.load_slice(start128, base)
+        let e = std.simd.i32x16.load_slice(end128, base)
+        let active_bits = std.simd.boolx16.bitmask((s >= zero_i32x16) & (e >= s))
         while active_bits != 0u32 {
             let bit = std.u32.trailing_zeros(active_bits)
             order[n.to_u64()] = (i + bit).to_u8()
             n += 1u32
             active_bits = active_bits & (active_bits - 1u32)
         }
-        i += 8u32
+        i += 16u32
     }
 
     // Insertion sort by (start, end, reg) using the stack index array.

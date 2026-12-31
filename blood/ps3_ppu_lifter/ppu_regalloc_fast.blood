@@ -34,8 +34,8 @@ priv fn ppu_regalloc_succ_valid(succ: i32, block_count_i32: i32) -> bool {
     succ >= -1i32 && succ < block_count_i32
 }
 
-// Validate every successor pair using eight-lane signed range checks, with a
-// scalar tail for non-multiple-of-eight block counts.
+// Validate every successor pair using sixteen-lane signed range checks, with
+// scalar tails for non-multiple-of-sixteen block counts.
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -45,9 +45,22 @@ priv fn ppu_regalloc_succ_arrays_valid(
     block_count: u32,
 ) -> bool {
     let bc_i32 = block_count.to_i32()
+    let lo16 = std.simd.i32x16.splat(-1i32)
+    let hi16 = std.simd.i32x16.splat(bc_i32)
+    let b: u32 = 0u32
+    while b + 16u32 <= block_count {
+        let bu = b.to_u64()
+        let v0 = std.simd.i32x16.load_slice(succ0, bu)
+        let v1 = std.simd.i32x16.load_slice(succ1, bu)
+        let ok0 = (v0 >= lo16) & (v0 < hi16)
+        let ok1 = (v1 >= lo16) & (v1 < hi16)
+        if !std.simd.boolx16.all(ok0 & ok1) {
+            return false
+        }
+        b += 16u32
+    }
     let lo = std.simd.i32x8.splat(-1i32)
     let hi = std.simd.i32x8.splat(bc_i32)
-    let b: u32 = 0u32
     while b + 8u32 <= block_count {
         let bu = b.to_u64()
         let v0 = std.simd.i32x8.load_slice(succ0, bu)
@@ -203,14 +216,21 @@ pub fn native_ppu_liveness_dataflow_gpr32(
         return -1i32
     }
 
+    let zero16 = std.simd.u32x16.splat(0u32)
     let zero8 = std.simd.u32x8.splat(0u32)
     let b: u32 = 0u32
+    while b + 32u32 <= block_count {
+        let bu = b.to_u64()
+        std.simd.u32x16.store_slice(zero16, mut live_in, bu)
+        std.simd.u32x16.store_slice(zero16, mut live_in, bu + 16u64)
+        std.simd.u32x16.store_slice(zero16, mut live_out, bu)
+        std.simd.u32x16.store_slice(zero16, mut live_out, bu + 16u64)
+        b += 32u32
+    }
     while b + 16u32 <= block_count {
         let bu = b.to_u64()
-        std.simd.u32x8.store_slice(zero8, mut live_in, bu)
-        std.simd.u32x8.store_slice(zero8, mut live_in, bu + 8u64)
-        std.simd.u32x8.store_slice(zero8, mut live_out, bu)
-        std.simd.u32x8.store_slice(zero8, mut live_out, bu + 8u64)
+        std.simd.u32x16.store_slice(zero16, mut live_in, bu)
+        std.simd.u32x16.store_slice(zero16, mut live_out, bu)
         b += 16u32
     }
     while b + 8u32 <= block_count {
@@ -299,12 +319,10 @@ pub fn native_ppu_linear_scan_gpr32(
         return -1i32
     }
 
-    // Initialize all 32 output slots to UNUSED up front with u32x8 stores.
-    let unused8 = std.simd.u32x8.splat(PPU_REGALLOC_UNUSED)
-    std.simd.u32x8.store_slice(unused8, mut out_assign32, 0u64)
-    std.simd.u32x8.store_slice(unused8, mut out_assign32, 8u64)
-    std.simd.u32x8.store_slice(unused8, mut out_assign32, 16u64)
-    std.simd.u32x8.store_slice(unused8, mut out_assign32, 24u64)
+    // Initialize all 32 output slots to UNUSED up front with u32x16 stores.
+    let unused16 = std.simd.u32x16.splat(PPU_REGALLOC_UNUSED)
+    std.simd.u32x16.store_slice(unused16, mut out_assign32, 0u64)
+    std.simd.u32x16.store_slice(unused16, mut out_assign32, 16u64)
 
     // Collect active intervals sorted by (start ascending, register ascending).
     let ord_start: [i32; 32] = [0i32; 32]

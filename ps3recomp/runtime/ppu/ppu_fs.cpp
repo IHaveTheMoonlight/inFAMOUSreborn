@@ -71,6 +71,33 @@ extern "C" { const char* ppu_vfs_root = "."; }
 #  define FS_ALWAYS_INLINE inline
 #endif
 
+/* Hardware-agnostic SIMD capability gates for the hot length-known path
+ * compare/copy helpers: x86-64 SSE2/SSE4.1/AVX2, ARM64 NEON, or portable C++.
+ * MSVC's ARM64 intrinsics live in arm64_neon.h; clang-cl uses arm_neon.h. */
+#if defined(__AVX2__)
+#  define FS_SIMD_AVX2 1
+#endif
+#if defined(__SSE4_1__)
+#  define FS_SIMD_SSE41 1
+#endif
+#if defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
+#  define FS_SIMD_SSE2 1
+#endif
+#if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)) && \
+    (defined(FS_SIMD_AVX2) || defined(FS_SIMD_SSE2))
+#  include <immintrin.h>
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  if defined(__ARM_NEON) || defined(_M_ARM64)
+#    if defined(_MSC_VER) && !defined(__clang__)
+#      include <arm64_neon.h>
+#    else
+#      include <arm_neon.h>
+#    endif
+#    define FS_SIMD_NEON 1
+#  endif
+#endif
+
 /* SPU lock-line coherence check; consumers that link without the SPU runtime
  * leave the weak symbol null and the bulk stat store uses the plain path. */
 #ifdef _WIN32
@@ -482,12 +509,93 @@ static inline uint64_t fs_hash_path(const char* s, size_t len)
 
 /* Length-known inline compare/copy: the cache hot paths validate and copy
  * paths whose length is already part of the key, so avoiding libc calls
- * removes argument spills and stack frames without any over-read. */
+ * removes argument spills and stack frames without any over-read. Wide
+ * loads/stores are overlapped inside [0, n), so every byte touched stays
+ * within the exact path length even when the destination has no slack. */
+#if defined(FS_SIMD_AVX2)
+static inline int fs_eq32_(const unsigned char* x, const unsigned char* y)
+{
+    const __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)x);
+    const __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)y);
+    return _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) == -1;
+}
+static inline void fs_copy32_(char* d, const char* s)
+{
+    _mm256_storeu_si256((__m256i*)(void*)d,
+                        _mm256_loadu_si256((const __m256i*)(const void*)s));
+}
+#endif
+#if defined(FS_SIMD_SSE2)
+static inline int fs_eq16_(const unsigned char* x, const unsigned char* y)
+{
+    const __m128i a = _mm_loadu_si128((const __m128i*)(const void*)x);
+    const __m128i b = _mm_loadu_si128((const __m128i*)(const void*)y);
+    const __m128i eq = _mm_cmpeq_epi8(a, b);
+#if defined(FS_SIMD_SSE41)
+    return _mm_testc_si128(eq, _mm_set1_epi8(-1)) != 0;
+#else
+    return _mm_movemask_epi8(eq) == 0xFFFF;
+#endif
+}
+static inline void fs_copy16_(char* d, const char* s)
+{
+    _mm_storeu_si128((__m128i*)(void*)d,
+                     _mm_loadu_si128((const __m128i*)(const void*)s));
+}
+#endif
+#if defined(FS_SIMD_NEON)
+static inline int fs_neon_eq16_(const unsigned char* x, const unsigned char* y)
+{
+    const uint8x16_t a = vld1q_u8((const uint8_t*)(const void*)x);
+    const uint8x16_t b = vld1q_u8((const uint8_t*)(const void*)y);
+    return vminvq_u8(vceqq_u8(a, b)) != 0;
+}
+static inline void fs_neon_copy16_(char* d, const char* s)
+{
+    vst1q_u8((uint8_t*)(void*)d, vld1q_u8((const uint8_t*)(const void*)s));
+}
+#endif
+
 static inline int fs_memeq_(const void* a, const void* b, size_t n)
 {
     const unsigned char* x = (const unsigned char*)a;
     const unsigned char* y = (const unsigned char*)b;
     size_t i = 0;
+#if defined(FS_SIMD_AVX2)
+    if (n >= 32) {
+        for (; i + 32 <= n; i += 32)
+            if (!fs_eq32_(x + i, y + i)) return 0;
+        if (i < n) return fs_eq32_(x + n - 32, y + n - 32);
+        return 1;
+    }
+#endif
+#if defined(FS_SIMD_SSE2)
+    if (n >= 16) {
+        for (; i + 16 <= n; i += 16)
+            if (!fs_eq16_(x + i, y + i)) return 0;
+        if (i < n) return fs_eq16_(x + n - 16, y + n - 16);
+        return 1;
+    }
+#elif defined(FS_SIMD_NEON)
+    if (n >= 16) {
+        for (; i + 16 <= n; i += 16)
+            if (!fs_neon_eq16_(x + i, y + i)) return 0;
+        if (i < n) return fs_neon_eq16_(x + n - 16, y + n - 16);
+        return 1;
+    }
+#endif
+#if defined(FS_SIMD_AVX2) || defined(FS_SIMD_SSE2) || defined(FS_SIMD_NEON)
+    if (n >= 8) {
+        uint64_t u, v;
+        memcpy(&u, x, 8);
+        memcpy(&v, y, 8);
+        if (u != v) return 0;
+        if (n == 8) return 1;
+        memcpy(&u, x + n - 8, 8);
+        memcpy(&v, y + n - 8, 8);
+        return u == v;
+    }
+#else
     if (n >= 8) {
         for (; i + 8 <= n; i += 8) {
             uint64_t u, v;
@@ -503,6 +611,7 @@ static inline int fs_memeq_(const void* a, const void* b, size_t n)
         }
         return 1;
     }
+#endif
     for (; i < n; i++)
         if (x[i] != y[i]) return 0;
     return 1;
@@ -511,6 +620,37 @@ static inline int fs_memeq_(const void* a, const void* b, size_t n)
 static inline void fs_path_copy_(char* dst, const char* src, size_t n)
 {
     size_t i = 0;
+#if defined(FS_SIMD_AVX2)
+    if (n >= 32) {
+        for (; i + 32 <= n; i += 32) fs_copy32_(dst + i, src + i);
+        if (i < n) fs_copy32_(dst + n - 32, src + n - 32);
+        return;
+    }
+#endif
+#if defined(FS_SIMD_SSE2)
+    if (n >= 16) {
+        for (; i + 16 <= n; i += 16) fs_copy16_(dst + i, src + i);
+        if (i < n) fs_copy16_(dst + n - 16, src + n - 16);
+        return;
+    }
+#elif defined(FS_SIMD_NEON)
+    if (n >= 16) {
+        for (; i + 16 <= n; i += 16) fs_neon_copy16_(dst + i, src + i);
+        if (i < n) fs_neon_copy16_(dst + n - 16, src + n - 16);
+        return;
+    }
+#endif
+#if defined(FS_SIMD_AVX2) || defined(FS_SIMD_SSE2) || defined(FS_SIMD_NEON)
+    if (n >= 8) {
+        uint64_t w;
+        memcpy(&w, src, 8);
+        memcpy(dst, &w, 8);
+        if (n == 8) return;
+        memcpy(&w, src + n - 8, 8);
+        memcpy(dst + n - 8, &w, 8);
+        return;
+    }
+#else
     if (n >= 8) {
         for (; i + 8 <= n; i += 8) {
             uint64_t w;
@@ -524,6 +664,7 @@ static inline void fs_path_copy_(char* dst, const char* src, size_t n)
         }
         return;
     }
+#endif
     for (; i < n; i++) dst[i] = src[i];
 }
 
@@ -1491,32 +1632,34 @@ static FS_NOINLINE void fs_stat_diag_(const FsEnvCfg* env, const char* gpath, co
 
 /* Cold stat path: host path translation, host stat and fallback, cache fill.
  * Out of line so the TLS hit path does not carry the 2 KB path buffers, the
- * stack canary and the fallback scan. */
+ * stack canary and the fallback scan; the path scratch itself is TLS so the
+ * slow path has no stack canary or large frame either. */
 static FS_NOINLINE void fs_stat_slow_(ppu_context* ctx, uint32_t sb,
                                       const char* gsrc, size_t glen,
                                       uint64_t h, int cacheable,
                                       const FsEnvCfg* env, uint32_t stat_gen,
                                       const char* root)
 {
-    char gpath[1024], hpath[1100];
+    char* const gpath = s_open_scratch.gpath;
+    char* const hpath = s_open_scratch.hpath;
     if (glen) memcpy(gpath, gsrc, glen);
     gpath[glen] = 0;
 
-    host_path_base_env_h(hpath, sizeof hpath, gpath, glen, env, h, cacheable);
-    struct stat st;
-    int rc = stat(hpath, &st);
+    host_path_base_env_h(hpath, sizeof s_open_scratch.hpath, gpath, glen, env, h, cacheable);
+    struct stat* const st = &s_open_scratch.st;
+    int rc = stat(hpath, st);
     if (rc != 0 && fs_path_needs_fallback(hpath)) {
-        ps3_vfs_ps3game_fallback(hpath, sizeof hpath);
-        rc = stat(hpath, &st);
+        ps3_vfs_ps3game_fallback(hpath, sizeof s_open_scratch.hpath);
+        rc = stat(hpath, st);
     }
     if (FS_UNLIKELY(env->diag != 0))
-        fs_stat_diag_(env, gpath, rc == 0 ? &st : nullptr);
+        fs_stat_diag_(env, gpath, rc == 0 ? st : nullptr);
     if (rc != 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
-    uint32_t mode = (st.st_mode & S_IFDIR) ? (CELL_FS_S_IFDIR | 0x1FF)
-                                           : (CELL_FS_S_IFREG | 0x1B6);
-    uint64_t size = (uint64_t)st.st_size;
+    uint32_t mode = (st->st_mode & S_IFDIR) ? (CELL_FS_S_IFDIR | 0x1FF)
+                                            : (CELL_FS_S_IFREG | 0x1B6);
+    uint64_t size = (uint64_t)st->st_size;
     if (sb) write_stat(sb, mode, size);
     if (cacheable && fs_stat_gen_load_() == stat_gen) {
         FsStatCacheEntry* sc = &s_tls_stat_cache[h & (FS_STAT_CACHE_SLOTS - 1)];
@@ -1614,15 +1757,15 @@ static FS_NOINLINE void fs_fstat_slow_(ppu_context* ctx, int fd, FsFdSlot* slot,
     }
     if (!have_sz) {
 #ifdef _WIN32
-        struct _stat64 st;
-        if (_fstat64(_fileno(f), &st) == 0 && st.st_size >= 0) {
-            sz = (uint64_t)st.st_size;
+        struct _stat64* const st = &s_open_scratch.st64;
+        if (_fstat64(_fileno(f), st) == 0 && st->st_size >= 0) {
+            sz = (uint64_t)st->st_size;
             have_sz = 1;
         }
 #else
-        struct stat st;
-        if (fstat(fileno(f), &st) == 0 && st.st_size >= 0) {
-            sz = (uint64_t)st.st_size;
+        struct stat* const st = &s_open_scratch.st;
+        if (fstat(fileno(f), st) == 0 && st->st_size >= 0) {
+            sz = (uint64_t)st->st_size;
             have_sz = 1;
         }
 #endif
@@ -1778,18 +1921,25 @@ static void cellFsClosedir(ppu_context* ctx)
 #endif
 
 /* Create `path` and any missing parent dirs on the host. Returns 0 on
- * success or if the directory already exists. */
-static int host_mkdir_p(const char* path)
+ * success or if the directory already exists. Operates in place on the
+ * thread-local path buffer (restoring every separator) so the caller needs
+ * no second 1 KB stack copy or snprintf. */
+static int host_mkdir_p(char* path)
 {
-    char tmp[1100];
-    snprintf(tmp, sizeof tmp, "%s", path);
-    size_t len = strlen(tmp);
-    while (len > 1 && (tmp[len-1] == '/' || tmp[len-1] == '\\')) tmp[--len] = 0;
-    for (char* p = tmp + 1; *p; p++) {
-        if (*p == '/' || *p == '\\') { char c = *p; *p = 0; HOST_MKDIR(tmp); *p = c; }
+    size_t len = strlen(path);
+    if (len == 0) return HOST_MKDIR(path);
+    while (len > 1 && (path[len-1] == '/' || path[len-1] == '\\')) len--;
+    const char saved = path[len];
+    path[len] = 0;
+    for (char* p = path + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') { char c = *p; *p = 0; HOST_MKDIR(path); *p = c; }
     }
-    int r = HOST_MKDIR(tmp);
-    if (r != 0) { struct stat st; if (stat(tmp, &st) == 0 && (st.st_mode & S_IFDIR)) r = 0; }
+    int r = HOST_MKDIR(path);
+    if (r != 0) {
+        struct stat* const st = &s_open_scratch.st;
+        if (stat(path, st) == 0 && (st->st_mode & S_IFDIR)) r = 0;
+    }
+    path[len] = saved;
     return r;
 }
 
@@ -1803,10 +1953,11 @@ static FS_NOINLINE void fs_mkdir_diag_(const char* gpath, const char* hpath, int
 
 static void cellFsMkdir(ppu_context* ctx)
 {
-    char gpath[1024], hpath[1100];
-    size_t glen = guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    char* const gpath = s_open_scratch.gpath;
+    char* const hpath = s_open_scratch.hpath;
+    size_t glen = guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof s_open_scratch.gpath);
     const FsEnvCfg* env = fs_env();
-    host_path_env(hpath, sizeof hpath, gpath, glen, env);
+    host_path_env(hpath, sizeof s_open_scratch.hpath, gpath, glen, env);
     int r = host_mkdir_p(hpath);
     if (r == 0) fs_stat_gen_bump_();
     if (FS_UNLIKELY(env->diag & FS_DIAG_LOG))

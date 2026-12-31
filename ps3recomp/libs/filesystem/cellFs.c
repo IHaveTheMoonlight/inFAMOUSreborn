@@ -97,6 +97,33 @@ static inline void cfs_store_rel32(u32* p, u32 v) { _WriteBarrier(); *(volatile 
 #  define CFS_STORE_REL32(p, v) (*(volatile u32*)(p) = (u32)(v))
 #endif
 
+/* Hardware-agnostic SIMD capability gates for the hot length-known path
+ * compare/copy helpers: x86-64 SSE2/SSE4.1/AVX2, ARM64 NEON, or portable C.
+ * MSVC's ARM64 intrinsics live in arm64_neon.h; clang-cl uses arm_neon.h. */
+#if defined(__AVX2__)
+#  define CFS_SIMD_AVX2 1
+#endif
+#if defined(__SSE4_1__)
+#  define CFS_SIMD_SSE41 1
+#endif
+#if defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
+#  define CFS_SIMD_SSE2 1
+#endif
+#if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)) && \
+    (defined(CFS_SIMD_AVX2) || defined(CFS_SIMD_SSE2))
+#  include <immintrin.h>
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  if defined(__ARM_NEON) || defined(_M_ARM64)
+#    if defined(_MSC_VER) && !defined(__clang__)
+#      include <arm64_neon.h>
+#    else
+#      include <arm_neon.h>
+#    endif
+#    define CFS_SIMD_NEON 1
+#  endif
+#endif
+
 /* All cellFs per-call tracing (and the open backtrace) collapses into one
  * cached bitmask so hot paths only pay a single load-and-test. Set
  * PS3_FSLOG, CELLFS_LOG or PS3_FSLOG_BT to re-enable the chatty traces. */
@@ -431,12 +458,93 @@ static inline u64 fs_hash_path(const char* s, size_t* out_len)
 }
 
 /* Length-known inline compare/copy: cache keys already carry the path length,
- * so validating/copying a hit needs no libc call and no argument spills. */
+ * so validating/copying a hit needs no libc call and no argument spills.
+ * Wide loads/stores are overlapped within [0, n) so every access stays inside
+ * the exact path length, even when the caller's buffer has no slack. */
+#if defined(CFS_SIMD_AVX2)
+static inline int cfs_eq32_(const unsigned char* x, const unsigned char* y)
+{
+    const __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)x);
+    const __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)y);
+    return _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) == -1;
+}
+static inline void cfs_copy32_(char* d, const char* s)
+{
+    _mm256_storeu_si256((__m256i*)(void*)d,
+                        _mm256_loadu_si256((const __m256i*)(const void*)s));
+}
+#endif
+#if defined(CFS_SIMD_SSE2)
+static inline int cfs_eq16_(const unsigned char* x, const unsigned char* y)
+{
+    const __m128i a = _mm_loadu_si128((const __m128i*)(const void*)x);
+    const __m128i b = _mm_loadu_si128((const __m128i*)(const void*)y);
+    const __m128i eq = _mm_cmpeq_epi8(a, b);
+#if defined(CFS_SIMD_SSE41)
+    return _mm_testc_si128(eq, _mm_set1_epi8(-1)) != 0;
+#else
+    return _mm_movemask_epi8(eq) == 0xFFFF;
+#endif
+}
+static inline void cfs_copy16_(char* d, const char* s)
+{
+    _mm_storeu_si128((__m128i*)(void*)d,
+                     _mm_loadu_si128((const __m128i*)(const void*)s));
+}
+#endif
+#if defined(CFS_SIMD_NEON)
+static inline int cfs_neon_eq16_(const unsigned char* x, const unsigned char* y)
+{
+    const uint8x16_t a = vld1q_u8((const uint8_t*)(const void*)x);
+    const uint8x16_t b = vld1q_u8((const uint8_t*)(const void*)y);
+    return vminvq_u8(vceqq_u8(a, b)) != 0;
+}
+static inline void cfs_neon_copy16_(char* d, const char* s)
+{
+    vst1q_u8((uint8_t*)(void*)d, vld1q_u8((const uint8_t*)(const void*)s));
+}
+#endif
+
 static inline int cfs_memeq_(const void* a, const void* b, size_t n)
 {
     const unsigned char* x = (const unsigned char*)a;
     const unsigned char* y = (const unsigned char*)b;
     size_t i = 0;
+#if defined(CFS_SIMD_AVX2)
+    if (n >= 32) {
+        for (; i + 32 <= n; i += 32)
+            if (!cfs_eq32_(x + i, y + i)) return 0;
+        if (i < n) return cfs_eq32_(x + n - 32, y + n - 32);
+        return 1;
+    }
+#endif
+#if defined(CFS_SIMD_SSE2)
+    if (n >= 16) {
+        for (; i + 16 <= n; i += 16)
+            if (!cfs_eq16_(x + i, y + i)) return 0;
+        if (i < n) return cfs_eq16_(x + n - 16, y + n - 16);
+        return 1;
+    }
+#elif defined(CFS_SIMD_NEON)
+    if (n >= 16) {
+        for (; i + 16 <= n; i += 16)
+            if (!cfs_neon_eq16_(x + i, y + i)) return 0;
+        if (i < n) return cfs_neon_eq16_(x + n - 16, y + n - 16);
+        return 1;
+    }
+#endif
+#if defined(CFS_SIMD_AVX2) || defined(CFS_SIMD_SSE2) || defined(CFS_SIMD_NEON)
+    if (n >= 8) {
+        u64 u, v;
+        memcpy(&u, x, 8);
+        memcpy(&v, y, 8);
+        if (u != v) return 0;
+        if (n == 8) return 1;
+        memcpy(&u, x + n - 8, 8);
+        memcpy(&v, y + n - 8, 8);
+        return u == v;
+    }
+#else
     if (n >= 8) {
         for (; i + 8 <= n; i += 8) {
             u64 u, v;
@@ -452,6 +560,7 @@ static inline int cfs_memeq_(const void* a, const void* b, size_t n)
         }
         return 1;
     }
+#endif
     for (; i < n; i++)
         if (x[i] != y[i]) return 0;
     return 1;
@@ -460,6 +569,37 @@ static inline int cfs_memeq_(const void* a, const void* b, size_t n)
 static inline void cfs_path_copy_(char* dst, const char* src, size_t n)
 {
     size_t i = 0;
+#if defined(CFS_SIMD_AVX2)
+    if (n >= 32) {
+        for (; i + 32 <= n; i += 32) cfs_copy32_(dst + i, src + i);
+        if (i < n) cfs_copy32_(dst + n - 32, src + n - 32);
+        return;
+    }
+#endif
+#if defined(CFS_SIMD_SSE2)
+    if (n >= 16) {
+        for (; i + 16 <= n; i += 16) cfs_copy16_(dst + i, src + i);
+        if (i < n) cfs_copy16_(dst + n - 16, src + n - 16);
+        return;
+    }
+#elif defined(CFS_SIMD_NEON)
+    if (n >= 16) {
+        for (; i + 16 <= n; i += 16) cfs_neon_copy16_(dst + i, src + i);
+        if (i < n) cfs_neon_copy16_(dst + n - 16, src + n - 16);
+        return;
+    }
+#endif
+#if defined(CFS_SIMD_AVX2) || defined(CFS_SIMD_SSE2) || defined(CFS_SIMD_NEON)
+    if (n >= 8) {
+        u64 w;
+        memcpy(&w, src, 8);
+        memcpy(dst, &w, 8);
+        if (n == 8) return;
+        memcpy(&w, src + n - 8, 8);
+        memcpy(dst + n - 8, &w, 8);
+        return;
+    }
+#else
     if (n >= 8) {
         for (; i + 8 <= n; i += 8) {
             u64 w;
@@ -473,6 +613,7 @@ static inline void cfs_path_copy_(char* dst, const char* src, size_t n)
         }
         return;
     }
+#endif
     for (; i < n; i++) dst[i] = src[i];
 }
 
@@ -616,8 +757,6 @@ static CFS_NOINLINE int translate_path_slow(const char* ps3_path, char* host_buf
                                              int skip_fallback)
 {
     const int cacheable = (plen < CELL_FS_MAX_FS_PATH_LENGTH);
-    char root_snap[CELL_FS_MAX_FS_PATH_LENGTH];
-    char mapped_host[CELL_FS_MAX_FS_PATH_LENGTH];
     size_t best_len = 0;
     int is_ro = 0;
     u32 cfg_gen = 0;
@@ -697,12 +836,6 @@ static CFS_NOINLINE int translate_path_slow(const char* ps3_path, char* host_buf
     is_ro = s_path_mappings[best].is_readonly;
     const size_t root_len   = s_root_len;
     const size_t mapped_len = s_path_mappings[best].host_path_len;
-    memcpy(root_snap, s_root_path, root_len + 1);
-    memcpy(mapped_host, s_path_mappings[best].host_path, mapped_len + 1);
-    fs_unlock();
-
-    const char* remainder = ps3_path + best_len;
-    const size_t rem_len  = plen - best_len;
 #ifdef _WIN32
     const char sep = '\\';
 #else
@@ -711,14 +844,21 @@ static CFS_NOINLINE int translate_path_slow(const char* ps3_path, char* host_buf
     /* Direct length-checked join: same byte-for-byte result as the Blood
      * canonicalizer (copy root + mapped + remainder, fold separators, trim
      * trailing separators), without the per-miss cross-module dispatch and
-     * three extra strlen calls. */
+     * three extra strlen calls. Copy root+mapped straight into host_buf under
+     * the lock (same work as the old stack snapshots) so the 2 KB snapshot
+     * buffers and stack canary disappear; the remainder is appended after
+     * unlock because guest_path is immutable caller memory. */
     size_t pos = 0;
     const size_t cap = buf_size - 1;
     size_t n = root_len < cap ? root_len : cap;
-    memcpy(host_buf, root_snap, n); pos += n;
+    memcpy(host_buf, s_root_path, n); pos += n;
     if (pos < cap) host_buf[pos++] = sep;
     n = mapped_len < (cap - pos) ? mapped_len : (cap - pos);
-    memcpy(host_buf + pos, mapped_host, n); pos += n;
+    memcpy(host_buf + pos, s_path_mappings[best].host_path, n); pos += n;
+    fs_unlock();
+
+    const char* remainder = ps3_path + best_len;
+    const size_t rem_len  = plen - best_len;
     n = rem_len < (cap - pos) ? rem_len : (cap - pos);
     memcpy(host_buf + pos, remainder, n); pos += n;
     host_buf[pos] = '\0';
@@ -912,15 +1052,10 @@ static void fill_cellfs_stat(CellFsStat* sb, const HOST_STAT_T* hst)
     else
         sb->st_mode = CELL_FS_S_IFREG;
 
-    if (hst->st_mode & S_IRUSR) sb->st_mode |= CELL_FS_S_IRUSR;
-    if (hst->st_mode & S_IWUSR) sb->st_mode |= CELL_FS_S_IWUSR;
-    if (hst->st_mode & S_IXUSR) sb->st_mode |= CELL_FS_S_IXUSR;
-    if (hst->st_mode & S_IRGRP) sb->st_mode |= CELL_FS_S_IRGRP;
-    if (hst->st_mode & S_IWGRP) sb->st_mode |= CELL_FS_S_IWGRP;
-    if (hst->st_mode & S_IXGRP) sb->st_mode |= CELL_FS_S_IXGRP;
-    if (hst->st_mode & S_IROTH) sb->st_mode |= CELL_FS_S_IROTH;
-    if (hst->st_mode & S_IWOTH) sb->st_mode |= CELL_FS_S_IWOTH;
-    if (hst->st_mode & S_IXOTH) sb->st_mode |= CELL_FS_S_IXOTH;
+    /* POSIX permission bits and the CellFsStat S_I* constants are the same
+     * octal values (0400/0200/0100 ...), so all nine set/clear tests fold
+     * into one mask instead of nine branches. */
+    sb->st_mode |= (s32)((u32)hst->st_mode & 0777u);
 #endif
 
     sb->st_uid   = 0;
@@ -1065,40 +1200,52 @@ static const char* flags_to_mode(s32 flags)
     }
 }
 
-/* Recursively create directories for a path (like mkdir -p) */
-static void ensure_parent_dirs(const char* path)
+/* NID: 0x718BF5F8 */
+typedef struct {
+    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+    char host_path2[CELL_FS_MAX_FS_PATH_LENGTH];  /* rename destination */
+#ifdef _WIN32
+    char search_path[CELL_FS_MAX_FS_PATH_LENGTH];
+#endif
+    HOST_STAT_T host_st;   /* keeps stat/fstat off the stack (no canary) */
+    int  is_ro;
+} FsOpenScratch;
+static CFS_THREAD_LOCAL FsOpenScratch s_open_scratch;
+
+/* Recursively create directories for a path (like mkdir -p). Works in place
+ * on the caller's thread-local path scratch and restores every byte, so no
+ * 1 KB temporary (and no stack canary) is needed. */
+static void ensure_parent_dirs(char* path)
 {
-    char tmp[CELL_FS_MAX_FS_PATH_LENGTH];
     const size_t path_len = strlen(path);
-    size_t n = (path_len < sizeof(tmp) - 1) ? path_len : sizeof(tmp) - 1;
-    memcpy(tmp, path, n);
-    tmp[n] = '\0';
+    if (path_len == 0) return;
 
     /* Find last separator without a second full scan or strncpy zero-fill. */
-    size_t i = n;
-    while (i > 0 && tmp[i - 1] != '/' && tmp[i - 1] != '\\')
+    size_t i = path_len;
+    while (i > 0 && path[i - 1] != '/' && path[i - 1] != '\\')
         i--;
     if (i == 0) return;
-    tmp[i - 1] = '\0';
+    const char sep_saved = path[i - 1];
+    path[i - 1] = '\0';
 
     /* Fast path: parent directory already exists (1 stat instead of N mkdirs). */
-    if (tmp[0] == '\0') return;
-    {
-        HOST_STAT_T st;
-        if (HOST_STAT(tmp, &st) == 0) return;
-    }
-
-    /* Create each component */
-    for (char* p = tmp; *p; p++) {
-        if (*p == '/' || *p == '\\') {
-            if (p == tmp) continue;
-            char saved = *p;
-            *p = '\0';
-            HOST_MKDIR(tmp);
-            *p = saved;
+    if (path[0] != '\0') {
+        HOST_STAT_T* const st = &s_open_scratch.host_st;
+        if (HOST_STAT(path, st) != 0) {
+            /* Create each component */
+            for (char* p = path; *p; p++) {
+                if (*p == '/' || *p == '\\') {
+                    if (p == path) continue;
+                    char saved = *p;
+                    *p = '\0';
+                    HOST_MKDIR(path);
+                    *p = saved;
+                }
+            }
+            HOST_MKDIR(path);
         }
     }
-    HOST_MKDIR(tmp);
+    path[i - 1] = sep_saved;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1112,16 +1259,6 @@ static inline s64 cfs_ftell64(FILE* f) { return _ftelli64(f); }
 static inline int cfs_fseek64(FILE* f, s64 off, int wh) { return fseeko(f, (off_t)off, wh); }
 static inline s64 cfs_ftell64(FILE* f) { return (s64)ftello(f); }
 #endif
-
-/* NID: 0x718BF5F8 */
-typedef struct {
-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-#ifdef _WIN32
-    char search_path[CELL_FS_MAX_FS_PATH_LENGTH];
-#endif
-    int  is_ro;
-} FsOpenScratch;
-static CFS_THREAD_LOCAL FsOpenScratch s_open_scratch;
 
 s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 size)
 {
@@ -1354,12 +1491,12 @@ static CFS_NOINLINE s32 cellfs_fstat_slow_(CellFsFd fd, FsFileSlot* sf,
 {
     const int fd_ro = (flags & CFS_FD_RO) != 0;
     const u32 gen_now = fd_ro ? CFS_LOAD_ACQ32(&s_stat_gen_pub) : 0;
+    HOST_STAT_T* const hst = &s_open_scratch.host_st;
 #ifdef _WIN32
     int file_no = _fileno(sf->host_fp);
-    HOST_STAT_T hst;
-    if (HOST_FSTAT(file_no, &hst) == 0) {
+    if (HOST_FSTAT(file_no, hst) == 0) {
         CellFsStat tmp;
-        fill_cellfs_stat(&tmp, &hst);
+        fill_cellfs_stat(&tmp, hst);
         memcpy(sbh, &tmp, sizeof(tmp));
         if (fd_ro && CFS_LOAD_ACQ32(&s_stat_gen_pub) == gen_now) {
             s_fstat_cache[fd].stat = tmp;
@@ -1370,10 +1507,9 @@ static CFS_NOINLINE s32 cellfs_fstat_slow_(CellFsFd fd, FsFileSlot* sf,
     }
 #else
     int file_no = fileno(sf->host_fp);
-    HOST_STAT_T hst;
-    if (HOST_FSTAT(file_no, &hst) == 0) {
+    if (HOST_FSTAT(file_no, hst) == 0) {
         CellFsStat tmp;
-        fill_cellfs_stat(&tmp, &hst);
+        fill_cellfs_stat(&tmp, hst);
         memcpy(sbh, &tmp, sizeof(tmp));
         if (fd_ro && CFS_LOAD_ACQ32(&s_stat_gen_pub) == gen_now) {
             s_fstat_cache[fd].stat = tmp;
@@ -1461,19 +1597,19 @@ static CFS_NOINLINE s32 cellfs_stat_slow_(const char* gp, CellFsStat* dst,
         }
     }
 
-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+    char* const host_path = s_open_scratch.host_path;
     int is_ro = 0, needs_fb = 0;
-    if (translate_path_ex_h(gp, host_path, sizeof(host_path), &is_ro, &needs_fb, 1,
+    if (translate_path_ex_h(gp, host_path, sizeof s_open_scratch.host_path, &is_ro, &needs_fb, 1,
                             h, plen) != 0)
         return (s32)CELL_ENOENT;
 
-    HOST_STAT_T hst;
-    if (HOST_STAT(host_path, &hst) != 0) {
+    HOST_STAT_T* const hst = &s_open_scratch.host_st;
+    if (HOST_STAT(host_path, hst) != 0) {
         if (needs_fb) {
             extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
-            ps3_vfs_ps3game_fallback(host_path, sizeof(host_path));
+            ps3_vfs_ps3game_fallback(host_path, sizeof s_open_scratch.host_path);
         }
-        if (!needs_fb || HOST_STAT(host_path, &hst) != 0) {
+        if (!needs_fb || HOST_STAT(host_path, hst) != 0) {
             if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
                 cellfs_stat_fail_diag_(host_path, errno);
             return (s32)CELL_ENOENT;
@@ -1483,7 +1619,7 @@ static CFS_NOINLINE s32 cellfs_stat_slow_(const char* gp, CellFsStat* dst,
     /* Fill a host-local struct, then copy into guest memory: `sb` is a guest
      * address, so fill_cellfs_stat writing through it directly faults. */
     CellFsStat tmp;
-    fill_cellfs_stat(&tmp, &hst);
+    fill_cellfs_stat(&tmp, hst);
     memcpy(dst, &tmp, sizeof(tmp));
 
     /* Cache positive stats strictly for read-only mounts (/dev_bdvd/, /dev_flash/). */
@@ -1553,8 +1689,8 @@ s32 cellFsTruncate(const char* path, u64 size)
     if (!path)
         return CELL_EFAULT;
 
-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gp, host_path, sizeof(host_path)) != 0)
+    char* const host_path = s_open_scratch.host_path;
+    if (translate_path(gp, host_path, sizeof s_open_scratch.host_path) != 0)
         return (s32)CELL_ENOENT;
 
 #ifdef _WIN32
@@ -1876,8 +2012,8 @@ s32 cellFsMkdir(const char* path, s32 mode)
     if (!path)
         return CELL_EFAULT;
 
-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gp, host_path, sizeof(host_path)) != 0)
+    char* const host_path = s_open_scratch.host_path;
+    if (translate_path(gp, host_path, sizeof s_open_scratch.host_path) != 0)
         return (s32)CELL_ENOENT;
 
     ensure_parent_dirs(host_path);
@@ -1909,12 +2045,12 @@ s32 cellFsRename(const char* from, const char* to)
     if (!from || !to || !gfrom || !gto)
         return CELL_EFAULT;
 
-    char host_from[CELL_FS_MAX_FS_PATH_LENGTH];
-    char host_to[CELL_FS_MAX_FS_PATH_LENGTH];
+    char* const host_from = s_open_scratch.host_path;
+    char* const host_to   = s_open_scratch.host_path2;
 
-    if (translate_path(gfrom, host_from, sizeof(host_from)) != 0)
+    if (translate_path(gfrom, host_from, sizeof s_open_scratch.host_path) != 0)
         return (s32)CELL_ENOENT;
-    if (translate_path(gto, host_to, sizeof(host_to)) != 0)
+    if (translate_path(gto, host_to, sizeof s_open_scratch.host_path2) != 0)
         return (s32)CELL_ENOENT;
 
     ensure_parent_dirs(host_to);
@@ -1941,8 +2077,8 @@ s32 cellFsUnlink(const char* path)
     if (!path || !gp)
         return CELL_EFAULT;
 
-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gp, host_path, sizeof(host_path)) != 0)
+    char* const host_path = s_open_scratch.host_path;
+    if (translate_path(gp, host_path, sizeof s_open_scratch.host_path) != 0)
         return (s32)CELL_ENOENT;
 
     if (remove(host_path) != 0) {

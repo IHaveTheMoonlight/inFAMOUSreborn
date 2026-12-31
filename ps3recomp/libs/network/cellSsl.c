@@ -195,7 +195,7 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
 #ifdef _WIN32
     NTSTATUS status = BCryptGenRandom(NULL, buf, size,
                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    if (status != 0) {
+    if (PPU_MEM_UNLIKELY(status != 0)) {
         /* Fallback: fill with pseudo-random */
         ssl_fill_pseudo(buf, size);
     }
@@ -204,13 +204,12 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
     u32 got = 0;
     while (got < size) {
         const ssize_t r = getrandom(buf + got, (size_t)(size - got), 0);
-        if (r > 0) {
-            got += (u32)r;
-            continue;
+        if (PPU_MEM_UNLIKELY(r <= 0)) {
+            if (r < 0 && errno == EINTR)
+                continue;
+            break;
         }
-        if (r < 0 && errno == EINTR)
-            continue;
-        break;
+        got += (u32)r;
     }
     u32 filled = got;
 #else

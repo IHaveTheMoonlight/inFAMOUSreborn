@@ -357,55 +357,6 @@ static inline u32 http_util_scan_stop3(const char* s, unsigned char a,
 #endif
 }
 
-/* Offset of the first target byte within s[0..len), or len when absent. */
-static inline u32 http_util_find_byte(const char* s, u32 len,
-                                      unsigned char target)
-{
-    u32 i = 0;
-#if defined(HTTP_UTIL_X86_SIMD) && defined(__AVX2__)
-    {
-        const __m256i vt = _mm256_set1_epi8((char)target);
-        while (i + 32u <= len) {
-            const __m256i v = _mm256_loadu_si256((const __m256i*)(s + i));
-            const u32 mask = (u32)_mm256_movemask_epi8(
-                _mm256_cmpeq_epi8(v, vt));
-            if (mask)
-                return i + http_util_ctz32(mask);
-            i += 32u;
-        }
-    }
-#endif
-#if defined(HTTP_UTIL_X86_SIMD)
-    {
-        const __m128i vt = _mm_set1_epi8((char)target);
-        while (i + 16u <= len) {
-            const __m128i v = _mm_loadu_si128((const __m128i*)(s + i));
-            const u32 mask = (u32)_mm_movemask_epi8(_mm_cmpeq_epi8(v, vt));
-            if (mask)
-                return i + http_util_ctz32(mask);
-            i += 16u;
-        }
-    }
-#endif
-#if defined(HTTP_UTIL_NEON)
-    {
-        const uint8x16_t vt = vdupq_n_u8((u8)target);
-        while (i + 16u <= len) {
-            const uint8x16_t v = vld1q_u8((const u8*)(s + i));
-            const u32 mask = http_util_neon_movemask(vceqq_u8(v, vt));
-            if (mask)
-                return i + http_util_ctz32(mask);
-            i += 16u;
-        }
-    }
-#endif
-    for (; i < len; i++) {
-        if ((unsigned char)s[i] == target)
-            return i;
-    }
-    return len;
-}
-
 /* ---------------------------------------------------------------------------
  * URL parsing
  * -----------------------------------------------------------------------*/
@@ -433,8 +384,22 @@ s32 cellHttpUtilParseUri(CellHttpUtilUri* uri, const char* url,
 
     const char* p = url;
 
-    /* Scheme (http, https, etc.) */
-    const char* colon = strstr(p, "://");
+    /* Scheme (http, https, etc.): scan straight to the first "://" instead
+     * of a second full-string strstr pass. */
+    const char* colon = NULL;
+    {
+        const char* q = p;
+        for (;;) {
+            const u32 k = http_util_scan_stop1(q, ':');
+            if (q[k] != ':')
+                break;
+            if (q[k + 1] == '/' && q[k + 2] == '/') {
+                colon = q + k;
+                break;
+            }
+            q += k + 1u;
+        }
+    }
     if (colon) {
         u32 scheme_len = (u32)(colon - p);
         if (scheme_len >= sizeof(uri->scheme))
@@ -642,12 +607,12 @@ s32 cellHttpUtilBuildUri(char* urlBuf, u32 urlBufSize,
 #if defined(HTTP_UTIL_X86_SIMD)
 static inline __m128i http_util_range128(__m128i v, char lo, char hi)
 {
+    /* Unsigned range test via wrapping subtract + saturating compare:
+     * (u8)(v - lo) <= (u8)(hi - lo). Three SSE ops instead of five. */
     const __m128i zero = _mm_setzero_si128();
-    const __m128i ge = _mm_cmpeq_epi8(
-        _mm_subs_epu8(_mm_set1_epi8(lo), v), zero);
-    const __m128i le = _mm_cmpeq_epi8(
-        _mm_subs_epu8(v, _mm_set1_epi8(hi)), zero);
-    return _mm_and_si128(ge, le);
+    const __m128i d = _mm_sub_epi8(v, _mm_set1_epi8(lo));
+    const __m128i width = _mm_set1_epi8((char)((u8)hi - (u8)lo));
+    return _mm_cmpeq_epi8(_mm_subs_epu8(d, width), zero);
 }
 
 static inline __m128i http_util_unreserved128(__m128i v)
@@ -667,11 +632,9 @@ static inline __m128i http_util_unreserved128(__m128i v)
 static inline __m256i http_util_range256(__m256i v, char lo, char hi)
 {
     const __m256i zero = _mm256_setzero_si256();
-    const __m256i ge = _mm256_cmpeq_epi8(
-        _mm256_subs_epu8(_mm256_set1_epi8(lo), v), zero);
-    const __m256i le = _mm256_cmpeq_epi8(
-        _mm256_subs_epu8(v, _mm256_set1_epi8(hi)), zero);
-    return _mm256_and_si256(ge, le);
+    const __m256i d = _mm256_sub_epi8(v, _mm256_set1_epi8(lo));
+    const __m256i width = _mm256_set1_epi8((char)((u8)hi - (u8)lo));
+    return _mm256_cmpeq_epi8(_mm256_subs_epu8(d, width), zero);
 }
 
 static inline __m256i http_util_unreserved256(__m256i v)
@@ -859,51 +822,45 @@ s32 cellHttpUtilUnescapeUri(u8* out, u32 outSize,
     if (!out && !required)
         return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
 
-    u32 srcSize = (u32)strlen(src);
     u32 pos = 0;
-    u32 i = 0;
-    while (i < srcSize) {
-        const u32 run = http_util_find_byte(src + i, srcSize - i, '%');
+    const char* p = src;
+    for (;;) {
+        const u32 run = http_util_scan_stop1(p, '%');
         if (run) {
             if (out) {
                 const u32 avail = (pos < outSize) ? outSize - pos : 0u;
                 if (run > avail) {
                     if (avail)
-                        memcpy(out + pos, src + i, avail);
+                        memcpy(out + pos, p, avail);
                     pos += avail;
                     return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
                 }
-                memcpy(out + pos, src + i, run);
+                memcpy(out + pos, p, run);
             }
             pos += run;
-            i += run;
-            if (i >= srcSize)
-                break;
+            p += run;
         }
+        if (*p == '\0')
+            break;
 
         if (out && pos >= outSize)
             return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
 
-        const u8 c = (u8)src[i];
-        u8 decoded;
+        u8 decoded = '%';
         u32 step = 1;
-        if (c == '%' && i + 2 < srcSize) {
-            int hi = s_hex_val[(u8)src[i + 1]];
-            int lo = s_hex_val[(u8)src[i + 2]];
+        if (p[1] != '\0' && p[2] != '\0') {
+            const int hi = s_hex_val[(u8)p[1]];
+            const int lo = s_hex_val[(u8)p[2]];
             if (hi >= 0 && lo >= 0) {
                 decoded = (u8)((hi << 4) | lo);
                 step = 3;
-            } else {
-                decoded = c;
             }
-        } else {
-            decoded = c;
         }
 
         if (out)
             out[pos] = decoded;
         pos++;
-        i += step;
+        p += step;
     }
 
     if (required)

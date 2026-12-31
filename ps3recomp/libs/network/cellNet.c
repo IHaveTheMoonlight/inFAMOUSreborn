@@ -145,11 +145,12 @@ s32 cellNetResolverCreate(u32* resolver_id)
     if (!resolver_id)
         return (s32)CELL_NET_ERROR_INVALID_ARG;
 
-    for (int i = 0; i < MAX_RESOLVERS; i++) {
-        if (!NET_LOAD_RLX32(&s_resolvers[i].flags)) {
-            s_resolvers[i].resolved_addr = 0;
-            NET_STORE_RLX32(&s_resolvers[i].flags, NET_RES_IN_USE);
-            vm_write32((u32)(uintptr_t)resolver_id, (u32)i);
+    ResolverSlot* slot = s_resolvers;
+    for (u32 i = 0; i < MAX_RESOLVERS; i++, slot++) {
+        if (!NET_LOAD_RLX32(&slot->flags)) {
+            slot->resolved_addr = 0;
+            NET_STORE_RLX32(&slot->flags, NET_RES_IN_USE);
+            vm_write32((u32)(uintptr_t)resolver_id, i);
             return CELL_OK;
         }
     }
@@ -198,25 +199,25 @@ s32 cellNetResolverStartAsynDNS(u32 resolver_id, const char* hostname,
     hints.ai_socktype = SOCK_STREAM;
 
     int rc = getaddrinfo(hostname, NULL, &hints, &result);
-    if (rc == 0 && result) {
-        struct sockaddr_in* sin = (struct sockaddr_in*)result->ai_addr;
-        u32 resolved = sin->sin_addr.s_addr;
-        vm_write32((u32)(uintptr_t)addr, resolved);
-        s_resolvers[resolver_id].resolved_addr = resolved;
+    if (PPU_MEM_UNLIKELY(rc != 0 || !result)) {
+        if (PPU_MEM_UNLIKELY(trace))
+            net_trace_resolve_failed(hostname);
         NET_STORE_RLX32(&s_resolvers[resolver_id].flags,
                         (flags & NET_RES_IN_USE) | NET_RES_DONE);
-        freeaddrinfo(result);
-
-        if (PPU_MEM_UNLIKELY(trace))
-            net_trace_resolved(hostname, resolved);
-        return CELL_OK;
+        return (s32)CELL_NET_ERROR_INVALID_ARG;
     }
 
-    if (PPU_MEM_UNLIKELY(trace))
-        net_trace_resolve_failed(hostname);
+    struct sockaddr_in* sin = (struct sockaddr_in*)result->ai_addr;
+    u32 resolved = sin->sin_addr.s_addr;
+    vm_write32((u32)(uintptr_t)addr, resolved);
+    s_resolvers[resolver_id].resolved_addr = resolved;
     NET_STORE_RLX32(&s_resolvers[resolver_id].flags,
                     (flags & NET_RES_IN_USE) | NET_RES_DONE);
-    return (s32)CELL_NET_ERROR_INVALID_ARG;
+    freeaddrinfo(result);
+
+    if (PPU_MEM_UNLIKELY(trace))
+        net_trace_resolved(hostname, resolved);
+    return CELL_OK;
 }
 
 s32 cellNetResolverPollDNS(u32 resolver_id, s32* result)

@@ -111,17 +111,20 @@ s32 cellRudpCreateContext(const CellRudpOption* option,
     if (PPU_MEM_UNLIKELY(rudp_trace_on()))
         rudp_trace_create_context();
 
-    if (!RUDP_LOAD_RLX32(&s_initialized)) return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
-    if (!ctxId) return (s32)CELL_RUDP_ERROR_INVALID_ARGUMENT;
+    if (PPU_MEM_UNLIKELY(!RUDP_LOAD_RLX32(&s_initialized)))
+        return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
+    if (PPU_MEM_UNLIKELY(!ctxId))
+        return (s32)CELL_RUDP_ERROR_INVALID_ARGUMENT;
 
-    for (int i = 0; i < CELL_RUDP_CTX_MAX; i++) {
-        if (!RUDP_LOAD_RLX32(&s_ctx[i].in_use)) {
+    RudpCtx* c = s_ctx;
+    for (u32 i = 0; i < CELL_RUDP_CTX_MAX; i++, c++) {
+        if (!RUDP_LOAD_RLX32(&c->in_use)) {
             /* Every field is written below; no full-slot memset needed. */
-            s_ctx[i].handler = handler;
-            s_ctx[i].handlerArg = arg;
-            RUDP_STORE_RLX32(&s_ctx[i].state, CELL_RUDP_STATE_IDLE);
-            RUDP_STORE_RLX32(&s_ctx[i].in_use, 1);
-            vm_write32((u32)(uintptr_t)ctxId, (u32)i);
+            c->handler = handler;
+            c->handlerArg = arg;
+            RUDP_STORE_RLX32(&c->state, CELL_RUDP_STATE_IDLE);
+            RUDP_STORE_RLX32(&c->in_use, 1);
+            vm_write32((u32)(uintptr_t)ctxId, i);
             return CELL_OK;
         }
     }

@@ -374,6 +374,16 @@ static PPU_MEM_NOINLINE s32 http_recv_fail_close(HttpTransSlot* t, u32* received
     return CELL_HTTP_ERROR_RECV_FAILED;
 }
 
+/* Cold body-read failure path, kept out of the receive loop. */
+static PPU_MEM_NOINLINE s32 http_recv_body_failed(u32* received)
+{
+    if (PPU_MEM_UNLIKELY(http_trace_on()))
+        http_trace_recv_body_error();
+    if (received)
+        vm_write32((u32)(uintptr_t)received, (u32)0);
+    return CELL_HTTP_ERROR_RECV_FAILED;
+}
+
 /* Bounds + single relaxed flag load for transaction/client lookups. */
 static PPU_FORCEINLINE HttpTransSlot* http_trans_lookup(CellHttpTransId transId)
 {
@@ -452,18 +462,32 @@ static const char* http_find_header_end(const char* buf, u32 len)
 #if defined(HTTP_X86_SIMD) && defined(__AVX2__)
     {
         const __m256i cr256 = _mm256_set1_epi8('\r');
-        while (i + 32 <= limit) {
-            const __m256i v = _mm256_loadu_si256((const __m256i*)(buf + i));
-            u32 mask = (u32)_mm256_movemask_epi8(
-                _mm256_cmpeq_epi8(v, cr256));
-            while (mask) {
-                const u32 pos = i + http_ctz32(mask);
-                if (buf[pos + 1] == '\n' && buf[pos + 2] == '\r' &&
-                    buf[pos + 3] == '\n')
-                    return buf + pos + 4;
-                mask &= mask - 1u;
+        const __m256i lf256 = _mm256_set1_epi8('\n');
+        /* Two vectors cover 64 bytes; mask the full CRLFCRLF pattern across
+         * them, then overlap-advance by 61 bytes so no start position is
+         * skipped and no inner candidate loop is needed. */
+        while (i + 64u <= limit) {
+            const __m256i v0 = _mm256_loadu_si256(
+                (const __m256i*)(buf + i));
+            const __m256i v1 = _mm256_loadu_si256(
+                (const __m256i*)(buf + i + 32));
+            const u64 cr = (u64)(u32)_mm256_movemask_epi8(
+                               _mm256_cmpeq_epi8(v0, cr256)) |
+                           ((u64)(u32)_mm256_movemask_epi8(
+                               _mm256_cmpeq_epi8(v1, cr256)) << 32);
+            const u64 lf = (u64)(u32)_mm256_movemask_epi8(
+                               _mm256_cmpeq_epi8(v0, lf256)) |
+                           ((u64)(u32)_mm256_movemask_epi8(
+                               _mm256_cmpeq_epi8(v1, lf256)) << 32);
+            const u64 pat = cr & (lf >> 1) & (cr >> 2) & (lf >> 3) &
+                            ((1ULL << 61) - 1ULL);
+            if (pat) {
+                const u32 off = (u32)pat
+                    ? http_ctz32((u32)pat)
+                    : 32u + http_ctz32((u32)(pat >> 32));
+                return buf + i + off + 4;
             }
-            i += 32u;
+            i += 61u;
         }
     }
 #endif
@@ -625,21 +649,20 @@ static PPU_FORCEINLINE int http_memcaseeq_lower(const char* hay, const char* nee
 }
 
 #if defined(HTTP_X86_SIMD) && defined(__AVX2__)
-/* Case-insensitive "con" candidate mask: both response fields start with it. */
+/* Case-insensitive "con" candidate mask: both response fields start with it.
+ * OR 0x20 folds ASCII case for letters, so one compare per byte suffices. */
 static inline u32 http_find_con_mask256(const char* p)
 {
-    const __m256i v0 = _mm256_loadu_si256((const __m256i*)p);
-    const __m256i v1 = _mm256_loadu_si256((const __m256i*)(p + 1));
-    const __m256i v2 = _mm256_loadu_si256((const __m256i*)(p + 2));
-    const __m256i c = _mm256_or_si256(
-        _mm256_cmpeq_epi8(v0, _mm256_set1_epi8('c')),
-        _mm256_cmpeq_epi8(v0, _mm256_set1_epi8('C')));
-    const __m256i o = _mm256_or_si256(
-        _mm256_cmpeq_epi8(v1, _mm256_set1_epi8('o')),
-        _mm256_cmpeq_epi8(v1, _mm256_set1_epi8('O')));
-    const __m256i n = _mm256_or_si256(
-        _mm256_cmpeq_epi8(v2, _mm256_set1_epi8('n')),
-        _mm256_cmpeq_epi8(v2, _mm256_set1_epi8('N')));
+    const __m256i bit = _mm256_set1_epi8(0x20);
+    const __m256i v0 = _mm256_or_si256(
+        _mm256_loadu_si256((const __m256i*)p), bit);
+    const __m256i v1 = _mm256_or_si256(
+        _mm256_loadu_si256((const __m256i*)(p + 1)), bit);
+    const __m256i v2 = _mm256_or_si256(
+        _mm256_loadu_si256((const __m256i*)(p + 2)), bit);
+    const __m256i c = _mm256_cmpeq_epi8(v0, _mm256_set1_epi8('c'));
+    const __m256i o = _mm256_cmpeq_epi8(v1, _mm256_set1_epi8('o'));
+    const __m256i n = _mm256_cmpeq_epi8(v2, _mm256_set1_epi8('n'));
     return (u32)_mm256_movemask_epi8(
         _mm256_and_si256(_mm256_and_si256(c, o), n));
 }
@@ -648,18 +671,13 @@ static inline u32 http_find_con_mask256(const char* p)
 #if defined(HTTP_X86_SIMD)
 static inline u32 http_find_con_mask128(const char* p)
 {
-    const __m128i v0 = _mm_loadu_si128((const __m128i*)p);
-    const __m128i v1 = _mm_loadu_si128((const __m128i*)(p + 1));
-    const __m128i v2 = _mm_loadu_si128((const __m128i*)(p + 2));
-    const __m128i c = _mm_or_si128(
-        _mm_cmpeq_epi8(v0, _mm_set1_epi8('c')),
-        _mm_cmpeq_epi8(v0, _mm_set1_epi8('C')));
-    const __m128i o = _mm_or_si128(
-        _mm_cmpeq_epi8(v1, _mm_set1_epi8('o')),
-        _mm_cmpeq_epi8(v1, _mm_set1_epi8('O')));
-    const __m128i n = _mm_or_si128(
-        _mm_cmpeq_epi8(v2, _mm_set1_epi8('n')),
-        _mm_cmpeq_epi8(v2, _mm_set1_epi8('N')));
+    const __m128i bit = _mm_set1_epi8(0x20);
+    const __m128i v0 = _mm_or_si128(_mm_loadu_si128((const __m128i*)p), bit);
+    const __m128i v1 = _mm_or_si128(_mm_loadu_si128((const __m128i*)(p + 1)), bit);
+    const __m128i v2 = _mm_or_si128(_mm_loadu_si128((const __m128i*)(p + 2)), bit);
+    const __m128i c = _mm_cmpeq_epi8(v0, _mm_set1_epi8('c'));
+    const __m128i o = _mm_cmpeq_epi8(v1, _mm_set1_epi8('o'));
+    const __m128i n = _mm_cmpeq_epi8(v2, _mm_set1_epi8('n'));
     return (u32)_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(c, o), n));
 }
 #endif
@@ -667,15 +685,13 @@ static inline u32 http_find_con_mask128(const char* p)
 #if defined(HTTP_NEON)
 static inline u32 http_find_con_mask_neon(const char* p)
 {
-    const uint8x16_t v0 = vld1q_u8((const u8*)p);
-    const uint8x16_t v1 = vld1q_u8((const u8*)(p + 1));
-    const uint8x16_t v2 = vld1q_u8((const u8*)(p + 2));
-    const uint8x16_t c = vorrq_u8(vceqq_u8(v0, vdupq_n_u8('c')),
-                                  vceqq_u8(v0, vdupq_n_u8('C')));
-    const uint8x16_t o = vorrq_u8(vceqq_u8(v1, vdupq_n_u8('o')),
-                                  vceqq_u8(v1, vdupq_n_u8('O')));
-    const uint8x16_t n = vorrq_u8(vceqq_u8(v2, vdupq_n_u8('n')),
-                                  vceqq_u8(v2, vdupq_n_u8('N')));
+    const uint8x16_t bit = vdupq_n_u8(0x20);
+    const uint8x16_t v0 = vorrq_u8(vld1q_u8((const u8*)p), bit);
+    const uint8x16_t v1 = vorrq_u8(vld1q_u8((const u8*)(p + 1)), bit);
+    const uint8x16_t v2 = vorrq_u8(vld1q_u8((const u8*)(p + 2)), bit);
+    const uint8x16_t c = vceqq_u8(v0, vdupq_n_u8('c'));
+    const uint8x16_t o = vceqq_u8(v1, vdupq_n_u8('o'));
+    const uint8x16_t n = vceqq_u8(v2, vdupq_n_u8('n'));
     return http_neon_movemask(vandq_u8(vandq_u8(c, o), n));
 }
 #endif
@@ -1322,13 +1338,10 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
     }
 
     /* ---- Return body data ---- */
-    if (!buf || size == 0) {
-        if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
-        return CELL_OK;
-    }
-
-    /* Idle poll: complete content-length body or peer EOF both mean no data. */
-    if ((t->content_length_known && t->body_received >= t->content_length) ||
+    /* Idle poll: no buffer, complete content-length body, or peer EOF all
+     * mean no data this call. Check them together to share one exit path. */
+    if (!buf || size == 0 ||
+        (t->content_length_known && t->body_received >= t->content_length) ||
         t->eof_reached) {
         if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
         return CELL_OK;
@@ -1358,12 +1371,15 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         }
     }
 
-    /* Read more from socket if caller wants more */
+    /* Read more from socket if caller wants more. Cache content-length state
+     * locally; it only changes on peer EOF, which breaks out of the loop. */
+    int cl_known = t->content_length_known;
+    u64 clen = t->content_length;
     while (filled < size) {
         /* If content-length known, don't read past it */
         u32 want = size - filled;
-        if (t->content_length_known) {
-            u64 remaining = t->content_length - t->body_received;
+        if (cl_known) {
+            const u64 remaining = clen - t->body_received;
             if (remaining == 0)
                 break;
             if (want > remaining)
@@ -1378,17 +1394,16 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
             /* Error - if we already have some data, return it */
             if (filled > 0)
                 break;
-            if (PPU_MEM_UNLIKELY(http_trace_on()))
-                http_trace_recv_body_error();
-            if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
-            return CELL_HTTP_ERROR_RECV_FAILED;
+            return http_recv_body_failed(received);
         }
         if (n == 0) {
             /* Connection closed by peer */
             t->eof_reached = 1;
-            if (!t->content_length_known) {
+            if (!cl_known) {
                 /* For Connection: close responses, EOF is normal end */
-                t->content_length = t->body_received;
+                clen = t->body_received;
+                cl_known = 1;
+                t->content_length = clen;
                 t->content_length_known = 1;
             }
             break;

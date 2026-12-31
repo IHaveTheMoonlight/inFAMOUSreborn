@@ -20,29 +20,32 @@
 #define mkdir_p(path, mode) mkdir(path, mode)
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define FSU_NOINLINE __attribute__((noinline))
+#define FSU_COLD __attribute__((cold, noinline))
+#elif defined(_MSC_VER)
+#define FSU_NOINLINE __declspec(noinline)
+#define FSU_COLD __declspec(noinline)
+#else
+#define FSU_NOINLINE
+#define FSU_COLD
+#endif
+
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/sendfile.h>
 #include <sys/types.h>
 #endif
 
-/* Create directory and all parents */
-s32 cellFsUtilMkdirAll(const char* path, u32 mode)
+#define CELL_FS_UTIL_PATH_MAX 1024
+
+/* Cold half of mkdirAll: copy the guest path and create parents one by one.
+ * Keeping its 1 KiB buffer and stack canary out of the common fast path makes
+ * repeated cellFsUtilMkdirAll calls on an existing directory cheap. */
+static FSU_COLD void cellFsUtilMkdirAllSlow(const char* path, size_t len,
+                                            u32 mode, int has_backslash)
 {
-    path = GUEST_PTR(path, const char*);
-    if (!path) return (s32)CELL_FS_UTIL_ERROR_INVALID_ARGUMENT;
-
-    char tmp[1024];
-    size_t len = strlen(path);
-    if (len >= sizeof(tmp)) return (s32)CELL_FS_UTIL_ERROR_INVALID_ARGUMENT;
-
-    /* Fast path: a single mkdir either creates the leaf directly or tells us
-     * the whole path already exists (the common repeat-call case). Paths with
-     * backslashes keep the old separator-normalisation path below. */
-    const int has_backslash = memchr(path, '\\', len) != NULL;
-    if (!has_backslash && (mkdir_p(path, mode) == 0 || errno == EEXIST))
-        return CELL_OK;
-
+    char tmp[CELL_FS_UTIL_PATH_MAX];
     memcpy(tmp, path, len + 1);
 
     if (has_backslash) {
@@ -68,6 +71,25 @@ s32 cellFsUtilMkdirAll(const char* path, u32 mode)
     /* A trailing separator was already created by the scan above. */
     if (len == 0 || tmp[len - 1] != '/')
         mkdir_p(tmp, mode);
+}
+
+/* Create directory and all parents */
+s32 cellFsUtilMkdirAll(const char* path, u32 mode)
+{
+    path = GUEST_PTR(path, const char*);
+    if (!path) return (s32)CELL_FS_UTIL_ERROR_INVALID_ARGUMENT;
+
+    size_t len = strlen(path);
+    if (len >= CELL_FS_UTIL_PATH_MAX) return (s32)CELL_FS_UTIL_ERROR_INVALID_ARGUMENT;
+
+    /* Fast path: a single mkdir either creates the leaf directly or tells us
+     * the whole path already exists (the common repeat-call case). Paths with
+     * backslashes keep the separator-normalisation path. */
+    const int has_backslash = memchr(path, '\\', len) != NULL;
+    if (!has_backslash && (mkdir_p(path, mode) == 0 || errno == EEXIST))
+        return CELL_OK;
+
+    cellFsUtilMkdirAllSlow(path, len, mode, has_backslash);
     return CELL_OK;
 }
 
@@ -116,6 +138,30 @@ s32 cellFsUtilWriteFile(const char* path, const void* buf, u64 size, u64* bytesW
     return CELL_OK;
 }
 
+/* Portable fallback copy. Outlined so the Linux regular-file sendfile path
+ * does not carry its 64 KiB buffer, stack probe, and canary on every call. */
+static FSU_NOINLINE s32 cellFsUtilCopyFileStdio(const char* srcPath, const char* dstPath)
+{
+    FILE* src = fopen(srcPath, "rb");
+    if (!src) return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;
+
+    FILE* dst = fopen(dstPath, "wb");
+    if (!dst) { fclose(src); return (s32)CELL_FS_UTIL_ERROR_IO; }
+
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
+        if (fwrite(buf, 1, n, dst) != n) {
+            fclose(src); fclose(dst);
+            return (s32)CELL_FS_UTIL_ERROR_IO;
+        }
+    }
+
+    fclose(src);
+    fclose(dst);
+    return CELL_OK;
+}
+
 s32 cellFsUtilCopyFile(const char* srcPath, const char* dstPath)
 {
     dstPath = GUEST_PTR(dstPath, const char*);
@@ -154,24 +200,7 @@ s32 cellFsUtilCopyFile(const char* srcPath, const char* dstPath)
     }
 #endif
 
-    FILE* src = fopen(srcPath, "rb");
-    if (!src) return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;
-
-    FILE* dst = fopen(dstPath, "wb");
-    if (!dst) { fclose(src); return (s32)CELL_FS_UTIL_ERROR_IO; }
-
-    char buf[65536];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
-        if (fwrite(buf, 1, n, dst) != n) {
-            fclose(src); fclose(dst);
-            return (s32)CELL_FS_UTIL_ERROR_IO;
-        }
-    }
-
-    fclose(src);
-    fclose(dst);
-    return CELL_OK;
+    return cellFsUtilCopyFileStdio(srcPath, dstPath);
 }
 
 s32 cellFsUtilExists(const char* path)

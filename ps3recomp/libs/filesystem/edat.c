@@ -15,7 +15,7 @@
  *
  * AES-128, AES-CMAC, and SHA-1/HMAC-SHA1 are implemented here with runtime-dispatched
  * x86-64 AES-NI / SHA-NI kernels, ARMv8 Crypto Extensions kernels, and fast
- * L1d-resident portable T-table/unrolled fallbacks (including a fused portable
+ * L1d-resident portable T-table/unrolled fallbacks (including a shared-key portable
  * CMAC+CBC pass) so the runtime keeps no external crypto dependency. edat_selftest()
  * checks all primitives against their standard vectors before anything is decrypted.
  */
@@ -680,6 +680,7 @@ static void aes128_decrypt_words_sw(const uint32_t dw[44], const uint8_t in[16],
     put_be32(out + 12, o3);
 }
 
+#if !defined(__clang__)
 /* Two independent blocks through the same inverse round keys, interleaved so
  * the T-table load latency of one block overlaps the other. Inputs are the
  * ciphertext words and outputs are the decrypted words (CBC chaining is left
@@ -710,6 +711,7 @@ static EDAT_FORCEINLINE void aes128_decrypt2_sw(const uint32_t dw[44],
     b[3] = (((uint32_t)AES_ISBOX[(b3 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(b2 >> 16) & 0xFF] << 16) |
             ((uint32_t)AES_ISBOX[(b1 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ b0        & 0xFF]) ^ kf[3];
 }
+#endif
 
 #undef AES_UNROLL9
 #undef AES_DEC2_ROUND_SW
@@ -739,14 +741,35 @@ static inline void xor16(uint8_t out[16], const uint8_t a[16], const uint8_t b[1
     memcpy(out, &a0, 8); memcpy(out + 8, &a1, 8);
 }
 
-static void aes128_cbc_decrypt_rk_sw(const uint8_t rk[176], const uint8_t iv[16],
-                                     const uint8_t* in, uint8_t* out, size_t len)
+/* CBC decrypt with an already prepared inverse schedule. Kept separate from key
+ * preparation so the portable fused CMAC+CBC path shares the schedule and runs
+ * the two passes sequentially (the CMAC chain is latency-bound; interleaving
+ * the T-table decrypt inside it spills both schedules on x86-64). Clang's
+ * register allocator does best with one fully unrolled T-table block at a
+ * time, while GCC keeps the 2-block interleave spill-free. */
+static EDAT_FORCEINLINE void aes128_cbc_decrypt_dw_sw(const uint32_t dw[44],
+                                                      const uint8_t iv[16],
+                                                      const uint8_t* in, uint8_t* out,
+                                                      size_t len)
 {
-    uint32_t dw[44];
-    aes128_prepare_dec_sw(rk, dw);
     uint32_t p0 = be32(iv +  0), p1 = be32(iv +  4);
     uint32_t p2 = be32(iv +  8), p3 = be32(iv + 12);
     size_t off = 0;
+#if defined(__clang__)
+    for (; off + 16 <= len; off += 16) {
+        const uint32_t c0 = be32(in + off +  0), c1 = be32(in + off +  4);
+        const uint32_t c2 = be32(in + off +  8), c3 = be32(in + off + 12);
+        uint32_t o0, o1, o2, o3;
+        aes128_decrypt_rounds_sw(dw,
+            c0 ^ dw[0], c1 ^ dw[1], c2 ^ dw[2], c3 ^ dw[3],
+            &o0, &o1, &o2, &o3);
+        put_be32(out + off +  0, o0 ^ p0);
+        put_be32(out + off +  4, o1 ^ p1);
+        put_be32(out + off +  8, o2 ^ p2);
+        put_be32(out + off + 12, o3 ^ p3);
+        p0 = c0; p1 = c1; p2 = c2; p3 = c3;
+    }
+#else
     for (; off + 32 <= len; off += 32) {
         const uint8_t* q = in + off;
         uint32_t ca[4] = { be32(q +  0), be32(q +  4), be32(q +  8), be32(q + 12) };
@@ -777,10 +800,19 @@ static void aes128_cbc_decrypt_rk_sw(const uint8_t rk[176], const uint8_t iv[16]
         put_be32(out + off + 12, o3 ^ p3);
         p0 = c0; p1 = c1; p2 = c2; p3 = c3;
     }
+#endif
+}
+
+static void aes128_cbc_decrypt_rk_sw(const uint8_t rk[176], const uint8_t iv[16],
+                                     const uint8_t* in, uint8_t* out, size_t len)
+{
+    uint32_t dw[44];
+    aes128_prepare_dec_sw(rk, dw);
+    aes128_cbc_decrypt_dw_sw(dw, iv, in, out, len);
 }
 
 /* AES-CMAC (RFC 4493). */
-static void cmac_shift_left(const uint8_t in[16], uint8_t out[16])
+static EDAT_FORCEINLINE void cmac_shift_left(const uint8_t in[16], uint8_t out[16])
 {
     const uint64_t hi = be64(in), lo = be64(in + 8);
     put_be64(out, (hi << 1) | (lo >> 63));
@@ -792,17 +824,6 @@ static void cmac_shift_left(const uint8_t in[16], uint8_t out[16])
     aes128_encrypt_rounds_sw((w), \
         ((x0) ^ be32((p) +  0)) ^ (w)[0], ((x1) ^ be32((p) +  4)) ^ (w)[1], \
         ((x2) ^ be32((p) +  8)) ^ (w)[2], ((x3) ^ be32((p) + 12)) ^ (w)[3], \
-        &_co0, &_co1, &_co2, &_co3); \
-    (x0) = _co0; (x1) = _co1; (x2) = _co2; (x3) = _co3; \
-} while (0)
-
-/* Same CMAC step when the block words have already been byte-swapped for the
- * CBC decrypt pass, so the shared ciphertext is loaded/converted once. */
-#define AES_CMAC_STEP_W(w, b0, b1, b2, b3, x0, x1, x2, x3) do { \
-    uint32_t _co0, _co1, _co2, _co3; \
-    aes128_encrypt_rounds_sw((w), \
-        ((x0) ^ (b0)) ^ (w)[0], ((x1) ^ (b1)) ^ (w)[1], \
-        ((x2) ^ (b2)) ^ (w)[2], ((x3) ^ (b3)) ^ (w)[3], \
         &_co0, &_co1, &_co2, &_co3); \
     (x0) = _co0; (x1) = _co1; (x2) = _co2; (x3) = _co3; \
 } while (0)
@@ -851,15 +872,16 @@ static void aes128_cmac_rk_sw(const uint8_t rk[176], const uint8_t* msg, size_t 
     put_be32(mac + 12, o3);
 }
 
-/* Portable fused CMAC+CBC decrypt: same result as aes128_cmac_rk_sw followed
- * by aes128_cbc_decrypt_rk_sw, but expands the key once, reads the ciphertext
- * once, and overlaps 2-block CBC interleaving with the CMAC chain. */
+/* Portable CMAC+CBC decrypt: same result as aes128_cmac_rk_sw followed by
+ * aes128_cbc_decrypt_rk_sw, but shares the expanded round key and runs CMAC
+ * then CBC with one inverse-key preparation. The CMAC recurrence is serial, so
+ * running the two T-table passes back-to-back is faster and far smaller than
+ * interleaving them in one loop. */
 static void aes128_cmac_cbc_rk_sw(const uint8_t rk[176], const uint8_t iv[16],
                                   const uint8_t* in, uint8_t* out, size_t len, uint8_t mac[16])
 {
-    uint32_t w[44], dw[44];
+    uint32_t w[44];
     aes128_load_rk_words(rk, w);
-    aes128_prepare_dec_sw(rk, dw);
     uint8_t zero[16] = {0}, L[16], K1[16], K2[16], blk[16];
     aes128_encrypt_words_sw(w, zero, L);
     cmac_shift_left(L, K1);  if (L[0]  & 0x80) K1[15] ^= 0x87;
@@ -871,47 +893,9 @@ static void aes128_cmac_cbc_rk_sw(const uint8_t rk[176], const uint8_t iv[16],
     const size_t prefix = n - 1;
 
     uint32_t x0 = 0, x1 = 0, x2 = 0, x3 = 0;
-    uint32_t p0 = be32(iv +  0), p1 = be32(iv +  4);
-    uint32_t p2 = be32(iv +  8), p3 = be32(iv + 12);
-    size_t i = 0;
-
-    for (; i + 2 <= prefix; i += 2) {
-        const uint8_t* q = in + i * 16;
-        uint32_t c0 = be32(q +  0), c1 = be32(q +  4), c2 = be32(q +  8), c3 = be32(q + 12);
-        uint32_t d0 = be32(q + 16), d1 = be32(q + 20), d2 = be32(q + 24), d3 = be32(q + 28);
-        AES_CMAC_STEP_W(w, c0, c1, c2, c3, x0, x1, x2, x3);
-        AES_CMAC_STEP_W(w, d0, d1, d2, d3, x0, x1, x2, x3);
-        uint32_t a[4] = { c0, c1, c2, c3 };
-        uint32_t b[4] = { d0, d1, d2, d3 };
-        aes128_decrypt2_sw(dw, a, b);
-        uint8_t* o = out + i * 16;
-        put_be32(o +  0, a[0] ^ p0);
-        put_be32(o +  4, a[1] ^ p1);
-        put_be32(o +  8, a[2] ^ p2);
-        put_be32(o + 12, a[3] ^ p3);
-        put_be32(o + 16, b[0] ^ c0);
-        put_be32(o + 20, b[1] ^ c1);
-        put_be32(o + 24, b[2] ^ c2);
-        put_be32(o + 28, b[3] ^ c3);
-        p0 = d0; p1 = d1; p2 = d2; p3 = d3;
-    }
-
-    if (i < prefix) {
-        const uint8_t* q = in + i * 16;
-        uint32_t c0 = be32(q +  0), c1 = be32(q +  4), c2 = be32(q +  8), c3 = be32(q + 12);
-        AES_CMAC_STEP_W(w, c0, c1, c2, c3, x0, x1, x2, x3);
-        uint32_t o0, o1, o2, o3;
-        aes128_decrypt_rounds_sw(dw,
-            c0 ^ dw[0], c1 ^ dw[1], c2 ^ dw[2], c3 ^ dw[3],
-            &o0, &o1, &o2, &o3);
-        put_be32(out + i * 16 +  0, o0 ^ p0);
-        put_be32(out + i * 16 +  4, o1 ^ p1);
-        put_be32(out + i * 16 +  8, o2 ^ p2);
-        put_be32(out + i * 16 + 12, o3 ^ p3);
-        p0 = c0; p1 = c1; p2 = c2; p3 = c3;
-    }
-
-    const uint8_t* p = in + prefix * 16;
+    const uint8_t* p = in;
+    for (size_t i = 0; i < prefix; i++, p += 16)
+        AES_CMAC_STEP_SW(w, p, x0, x1, x2, x3);
     uint32_t b0, b1, b2, b3;
     if (complete) {
         b0 = be32(p +  0) ^ be32(K1 +  0);
@@ -938,16 +922,9 @@ static void aes128_cmac_cbc_rk_sw(const uint8_t rk[176], const uint8_t iv[16],
     put_be32(mac +  8, o2);
     put_be32(mac + 12, o3);
 
-    if (complete) {
-        uint32_t c0 = be32(p +  0), c1 = be32(p +  4), c2 = be32(p +  8), c3 = be32(p + 12);
-        aes128_decrypt_rounds_sw(dw,
-            c0 ^ dw[0], c1 ^ dw[1], c2 ^ dw[2], c3 ^ dw[3],
-            &o0, &o1, &o2, &o3);
-        put_be32(out + prefix * 16 +  0, o0 ^ p0);
-        put_be32(out + prefix * 16 +  4, o1 ^ p1);
-        put_be32(out + prefix * 16 +  8, o2 ^ p2);
-        put_be32(out + prefix * 16 + 12, o3 ^ p3);
-    }
+    uint32_t dw[44];
+    aes128_prepare_dec_sw(rk, dw);
+    aes128_cbc_decrypt_dw_sw(dw, iv, in, out, len);
 }
 
 /* ---------------------------------------------------------------------------

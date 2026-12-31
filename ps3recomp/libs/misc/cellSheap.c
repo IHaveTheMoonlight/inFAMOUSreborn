@@ -44,6 +44,15 @@ static PPU_MEM_NOINLINE void sheap_trace_finalize(u32 handle)
     printf("[cellSheap] Finalize(%u)\n", handle);
 }
 
+/* Portable noinline without moving the shared query body to the cold section. */
+#if defined(_MSC_VER)
+#define SHEAP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define SHEAP_NOINLINE __attribute__((noinline))
+#else
+#define SHEAP_NOINLINE
+#endif
+
 /* API */
 
 s32 cellSheapInitialize(const CellSheapAttr* attr, CellSheapHandle* handle)
@@ -193,13 +202,13 @@ static inline s32 sheap_query_max_impl(CellSheapHandle handle, u32* maxFree)
     return CELL_OK;
 }
 
-s32 cellSheapQueryMax(CellSheapHandle handle, u32* maxFree)
+SHEAP_NOINLINE s32 cellSheapQueryMax(CellSheapHandle handle, u32* maxFree)
 {
     return sheap_query_max_impl(handle, maxFree);
 }
 
 s32 cellSheapQueryFree(CellSheapHandle handle, u32* freeBytes)
 {
-    /* Same as QueryMax for bump allocator */
-    return sheap_query_max_impl(handle, freeBytes);
+    /* Same as QueryMax for bump allocator; tail-call the shared query body. */
+    return cellSheapQueryMax(handle, freeBytes);
 }

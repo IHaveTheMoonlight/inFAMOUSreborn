@@ -184,10 +184,11 @@ static PPU_MEM_NOINLINE void osk_trace_default_response(const char* response)
     printf("[cellOskDialog] Returning default response: \"%s\"\n", response);
 }
 
-/* Swap bytes within each 16-bit lane, four units per 64-bit store. */
-static PPU_FORCEINLINE void osk_put_guest_utf16(u8* dst,
-                                                const CellOskDialogChar* src,
-                                                u32 count)
+/* Swap bytes within each 16-bit lane, four units per 64-bit store.  Keep one
+ * out-of-line copy so the reserved, weak and guarded store arms share it and
+ * can tail-jump here; compilers may still vectorize the loop. */
+static OSK_NOINLINE void osk_put_guest_utf16(
+    u8* dst, const CellOskDialogChar* src, u32 count)
 {
     u32 i = 0;
     for (; i + 4u <= count; i += 4u) {
@@ -346,12 +347,12 @@ static OSK_NOINLINE s32 osk_write_guest_result(
                                          res_ea + OSKRET_O_NUMCHARS)))
         return osk_write_guest_result_slow(res_ea, result_code);
 
-    const u32 result_raw = ps3_bswap32(result_code);
     const u32 len = s_result_length;
-    const u32 len_raw = ps3_bswap32(len);
+    const uint64_t pair = ((uint64_t)result_code << 32) | (uint64_t)len;
+    const uint64_t pair_raw = ps3_bswap64(pair);
     u8* const base = vm_base;
-    memcpy(base + res_ea + OSKRET_O_RESULT, &result_raw, sizeof(result_raw));
-    memcpy(base + res_ea + OSKRET_O_NUMCHARS, &len_raw, sizeof(len_raw));
+    /* result and numCharsResultString are adjacent guest u32 fields. */
+    memcpy(base + res_ea + OSKRET_O_RESULT, &pair_raw, sizeof(pair_raw));
     u32 str_raw;
     memcpy(&str_raw, base + res_ea + OSKRET_O_PRESULTSTRING, sizeof(str_raw));
     const u32 str_ea = ps3_bswap32(str_raw);

@@ -55,7 +55,9 @@ typedef struct {
     s32  mode; /* 0 = normal, 1 = dead-key compose */
 } K2CContext;
 
-static K2CContext s_contexts[MAX_K2C_HANDLES];
+/* One extra permanently-zero slot lets the query paths clamp an invalid handle
+ * with a cmov instead of taking a bounds branch before indexing. */
+static K2CContext s_contexts[MAX_K2C_HANDLES + 1];
 
 /* US-101 layout tables, indexed by [HID usage - HID_KEY_A][mode].
  * mode = shift | (caps << 1), so the hot path is one lea and one load
@@ -171,8 +173,8 @@ s32 cellKey2CharKeyCodeToChar(CellKey2CharHandle handle,
                                u32 mkey, u32 led, u16 rawcode,
                                u16* charCode, u32* charNum)
 {
-    const int handle_ok = handle < MAX_K2C_HANDLES &&
-                          s_contexts[handle].in_use;
+    const u32 slot = handle < MAX_K2C_HANDLES ? handle : MAX_K2C_HANDLES;
+    const int handle_ok = s_contexts[slot].in_use;
     if (PPU_MEM_UNLIKELY(!handle_ok || !charCode || !charNum))
         return k2c_arg_error(handle_ok);
 
@@ -199,10 +201,11 @@ s32 cellKey2CharSetMode(CellKey2CharHandle handle, s32 mode)
 
 s32 cellKey2CharGetMode(CellKey2CharHandle handle, s32* mode)
 {
-    const int handle_ok = handle < MAX_K2C_HANDLES &&
-                          s_contexts[handle].in_use;
+    const u32 slot = handle < MAX_K2C_HANDLES ? handle : MAX_K2C_HANDLES;
+    const K2CContext* const c = &s_contexts[slot];
+    const int handle_ok = c->in_use;
     if (PPU_MEM_UNLIKELY(!handle_ok || !mode))
         return k2c_arg_error(handle_ok);
 
-    return k2c_store32((u32)(uintptr_t)mode, (u32)s_contexts[handle].mode);
+    return k2c_store32((u32)(uintptr_t)mode, (u32)c->mode);
 }

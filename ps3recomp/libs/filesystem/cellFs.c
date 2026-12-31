@@ -115,6 +115,77 @@ static inline u32 cellfs_diag(void)
     return (u32)v;
 }
 
+/* Cold cellFs diagnostics live out of line so the hot open/read/stat paths do
+ * not reserve their stack frames or spill arguments on the common diag==0 path. */
+static void* gptr(const void* guest);
+
+static CFS_NOINLINE void cellfs_open_diag_slow_(const char* gp, s32 flags, u32 diag)
+{
+    if (diag & CFS_DIAG_LOG)
+        printf("[cellFs] Open(path='%s', flags=0x%X)\n", gp ? gp : "<null>", flags);
+    if (diag & CFS_DIAG_BT) {
+        extern unsigned int ppu_prof_resolve_host(void*);
+        void* fr[24]; unsigned short n = RtlCaptureStackBackTrace(0,24,fr,0);
+        char ln[600]; int p = snprintf(ln,sizeof ln,"[FSBT]"); unsigned int prev = 0;
+        for(unsigned short i=0;i<n;i++){
+            unsigned int g = ppu_prof_resolve_host(fr[i]);
+            if(g && g != prev){ prev = g; p += snprintf(ln+p,sizeof(ln)-p," %08X",g); }
+        }
+        fprintf(stderr,"%s%c",ln,10);
+    }
+}
+
+static CFS_NOINLINE void cellfs_open_nomap_diag_(const char* gp)
+{
+    printf("[cellFs] Open: no path mapping for '%s'\n", gp);
+}
+
+static CFS_NOINLINE void cellfs_open_fail_diag_(const char* host_path, const char* mode, int err)
+{
+    printf("[cellFs] Open: fopen('%s', '%s') failed: %s\n", host_path, mode, strerror(err));
+}
+
+static CFS_NOINLINE void cellfs_open_ok_diag_(CellFsFd slot, const char* host_path)
+{
+    printf("[cellFs] Open: fd=%d -> '%s'\n", slot, host_path);
+}
+
+static CFS_NOINLINE void cellfs_read_diag_slow_(CellFsFd fd, const void* buf,
+                                                u64 nbytes, u64 bytes_read)
+{
+    static int _n = 0;
+    if ((_n < 32 && _n++ < 32)) {
+        printf("[cellFs] Read(fd=%d, buf=0x%08X, %llu bytes) -> %llu", fd,
+               (uint32_t)(uintptr_t)buf,
+               (unsigned long long)nbytes, (unsigned long long)bytes_read);
+        /* First bytes as they landed in GUEST memory. Confirms the data
+         * really arrived where the title will parse it, which is not the
+         * same question as whether fread returned the right count. */
+        const unsigned char* g = (const unsigned char*)gptr(buf);
+        if (g && bytes_read) {
+            printf("  guest[0..15]:");
+            for (int k = 0; k < 16 && (u64)k < bytes_read; k++)
+                printf(" %02X", g[k]);
+        }
+        printf("\n");
+    }
+}
+
+static CFS_NOINLINE void cellfs_fstat_diag_log_(CellFsFd fd)
+{
+    printf("[cellFs] Fstat(fd=%d)\n", fd);
+}
+
+static CFS_NOINLINE void cellfs_stat_diag_log_(const char* gp)
+{
+    printf("[cellFs] Stat(path='%s')\n", gp ? gp : "<null>");
+}
+
+static CFS_NOINLINE void cellfs_stat_fail_diag_(const char* host_path, int err)
+{
+    printf("[cellFs] Stat: host stat('%s') failed: %s\n", host_path, strerror(err));
+}
+
 /* ---------------------------------------------------------------------------
  * Lightweight cache/mapping lock (never held across host I/O syscalls)
  * -----------------------------------------------------------------------*/
@@ -239,6 +310,15 @@ static inline int fs_prefix_is_readonly(const char* ps3_prefix)
 {
     return strcmp(ps3_prefix, "/dev_bdvd/") == 0 ||
            strcmp(ps3_prefix, "/dev_flash/") == 0;
+}
+
+/* Positive stats are cached only for the two read-only mount prefixes above.
+ * Checking the guest path first lets writable mounts skip the shared
+ * stat-cache mutex entirely on every TLS miss. */
+static inline int fs_ps3_path_could_be_readonly(const char* p)
+{
+    if (p[0] != '/' || p[1] != 'd') return 0;
+    return strncmp(p, "/dev_bdvd", 9) == 0 || strncmp(p, "/dev_flash", 10) == 0;
 }
 
 /* ps3_vfs_ps3game_fallback() only inspects paths containing PS3_GAME/ or
@@ -820,20 +900,8 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
     (void)arg; (void)size;
     const char* gp = gpath(path);
     const u32 diag = cellfs_diag();
-    if (CFS_UNLIKELY(diag != 0)) {
-        if (diag & CFS_DIAG_LOG)
-            printf("[cellFs] Open(path='%s', flags=0x%X)\n", gp ? gp : "<null>", flags);
-        if (diag & CFS_DIAG_BT) {
-            extern unsigned int ppu_prof_resolve_host(void*);
-            void* fr[24]; unsigned short n = RtlCaptureStackBackTrace(0,24,fr,0);
-            char ln[600]; int p = snprintf(ln,sizeof ln,"[FSBT]"); unsigned int prev = 0;
-            for(unsigned short i=0;i<n;i++){
-                unsigned int g = ppu_prof_resolve_host(fr[i]);
-                if(g && g != prev){ prev = g; p += snprintf(ln+p,sizeof(ln)-p," %08X",g); }
-            }
-            fprintf(stderr,"%s%c",ln,10);
-        }
-    }
+    if (CFS_UNLIKELY(diag != 0))
+        cellfs_open_diag_slow_(gp, flags, diag);
 
     if (!path || !fd || !gp)
         return CELL_EFAULT;
@@ -844,7 +912,7 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
         /* gpath(), not the raw parameter: `path` is a GUEST address, and
          * printing it as a host string faults. */
         if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
-            printf("[cellFs] Open: no path mapping for '%s'\n", gp);
+            cellfs_open_nomap_diag_(gp);
         return (s32)CELL_ENOENT;
     }
 
@@ -867,7 +935,7 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
     if (!fp) {
         int err = errno;
         if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
-            printf("[cellFs] Open: fopen('%s', '%s') failed: %s\n", host_path, mode, strerror(err));
+            cellfs_open_fail_diag_(host_path, mode, err);
         if (err == ENOENT) return (s32)CELL_ENOENT;
         if (err == EACCES) return (s32)CELL_EPERM;
         return (s32)CELL_ENOENT;
@@ -892,7 +960,7 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
 
     *(CellFsFd*)gptr(fd) = (CellFsFd)ps3_bswap32((u32)slot);   /* guest reads the fd big-endian */
     if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
-        printf("[cellFs] Open: fd=%d -> '%s'\n", slot, host_path);
+        cellfs_open_ok_diag_(slot, host_path);
     return CELL_OK;
 }
 
@@ -929,6 +997,7 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
 
     FsFileSlot* sf = &s_files[fd];
     u64 bytes_read = 0;
+    void* hbuf = gptr(buf);
 
     if (sf->host_fp) {
         /* gptr(buf): the DATA buffer is a guest address like every other
@@ -936,7 +1005,7 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
          * which made this look handled -- but the file contents were being read
          * to a raw guest address interpreted as a host one, so nothing the
          * title loaded ever landed in guest memory. */
-        bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, sf->host_fp);
+        bytes_read = (u64)fread(hbuf, 1, (size_t)nbytes, sf->host_fp);
         if (bytes_read > 0) {
             extern void rsx_watch_on_write(uint32_t, uint32_t);
             rsx_watch_on_write((uint32_t)(uintptr_t)buf, (uint32_t)bytes_read);
@@ -945,24 +1014,8 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
             sf->pos += (s64)bytes_read;
     }
 
-    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG)) {
-        static int _n = 0;
-        if ((_n < 32 && _n++ < 32)) {
-            printf("[cellFs] Read(fd=%d, buf=0x%08X, %llu bytes) -> %llu", fd,
-                   (uint32_t)(uintptr_t)buf,
-                   (unsigned long long)nbytes, (unsigned long long)bytes_read);
-            /* First bytes as they landed in GUEST memory. Confirms the data
-             * really arrived where the title will parse it, which is not the
-             * same question as whether fread returned the right count. */
-            const unsigned char* g = (const unsigned char*)gptr(buf);
-            if (g && bytes_read) {
-                printf("  guest[0..15]:");
-                for (int k = 0; k < 16 && (u64)k < bytes_read; k++)
-                    printf(" %02X", g[k]);
-            }
-            printf("\n");
-        }
-    }
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        cellfs_read_diag_slow_(fd, buf, nbytes, bytes_read);
 
     if (nread)
         *(u64*)gptr(nread) = ps3_bswap64(bytes_read);
@@ -981,9 +1034,10 @@ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
 
     FsFileSlot* sf = &s_files[fd];
     u64 bytes_written = 0;
+    void* hbuf = gptr((void*)buf);
 
     if (sf->host_fp) {
-        bytes_written = (u64)fwrite(gptr((void*)buf), 1, (size_t)nbytes, sf->host_fp);
+        bytes_written = (u64)fwrite(hbuf, 1, (size_t)nbytes, sf->host_fp);
         fflush(sf->host_fp);
         if (sf->fd_readonly)
             sf->pos += (s64)bytes_written;
@@ -1060,7 +1114,7 @@ s32 cellFsLseek(CellFsFd fd, s64 offset, s32 whence, u64* pos)
 s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
 {
     if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
-        printf("[cellFs] Fstat(fd=%d)\n", fd);
+        cellfs_fstat_diag_log_(fd);
 
     if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
         return CELL_FS_ERROR_EBADF;
@@ -1103,7 +1157,7 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
 {
     const char* gp = gpath(path);
     if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
-        printf("[cellFs] Stat(path='%s')\n", gp ? gp : "<null>");
+        cellfs_stat_diag_log_(gp);
 
     if (!path || !sb || !gp)
         return CELL_EFAULT;
@@ -1126,26 +1180,30 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
             memcpy(dst, &ts->stat, sizeof(CellFsStat));
             return CELL_OK;
         }
-        fs_lock();
-        init_default_mappings_locked();
-        cfg_gen  = s_cfg_gen;
-        stat_gen = s_stat_gen;
-        FsStatCacheEntry* se = &s_stat_cache[h & (FS_STAT_CACHE_SIZE - 1)];
-        if (se->valid && se->cfg_gen == cfg_gen && se->stat_gen == stat_gen &&
-            se->hash == h && se->ps3_len == (u16)plen &&
-            memcmp(se->ps3_path, gp, plen + 1) == 0) {
-            memcpy(dst, &se->stat, sizeof(CellFsStat));
-            ts->hash     = h;
-            ts->cfg_gen  = cfg_gen;
-            ts->stat_gen = stat_gen;
-            ts->ps3_len  = (u16)plen;
-            ts->valid    = 1;
-            ts->stat     = se->stat;
-            memcpy(ts->ps3_path, gp, plen + 1);
+        /* Positive stats are only ever stored for the read-only mounts, so
+         * writable mounts skip the shared cache lock on every TLS miss. */
+        if (fs_ps3_path_could_be_readonly(gp)) {
+            fs_lock();
+            init_default_mappings_locked();
+            cfg_gen  = s_cfg_gen;
+            stat_gen = s_stat_gen;
+            FsStatCacheEntry* se = &s_stat_cache[h & (FS_STAT_CACHE_SIZE - 1)];
+            if (se->valid && se->cfg_gen == cfg_gen && se->stat_gen == stat_gen &&
+                se->hash == h && se->ps3_len == (u16)plen &&
+                memcmp(se->ps3_path, gp, plen + 1) == 0) {
+                memcpy(dst, &se->stat, sizeof(CellFsStat));
+                ts->hash     = h;
+                ts->cfg_gen  = cfg_gen;
+                ts->stat_gen = stat_gen;
+                ts->ps3_len  = (u16)plen;
+                ts->valid    = 1;
+                ts->stat     = se->stat;
+                memcpy(ts->ps3_path, gp, plen + 1);
+                fs_unlock();
+                return CELL_OK;
+            }
             fs_unlock();
-            return CELL_OK;
         }
-        fs_unlock();
     }
 
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
@@ -1161,7 +1219,7 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
         }
         if (!needs_fb || HOST_STAT(host_path, &hst) != 0) {
             if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
-                printf("[cellFs] Stat: host stat('%s') failed: %s\n", host_path, strerror(errno));
+                cellfs_stat_fail_diag_(host_path, errno);
             return (s32)CELL_ENOENT;
         }
     }
@@ -1250,7 +1308,9 @@ s32 cellFsFtruncate(CellFsFd fd, u64 size)
         _chsize_s(file_no, (long long)size);
 #else
         int file_no = fileno(sf->host_fp);
-        ftruncate(file_no, (off_t)size);
+        if (ftruncate(file_no, (off_t)size) != 0) {
+            /* Best-effort, matching the historical behaviour. */
+        }
 #endif
         if (sf->is_readonly)
             fs_bump_stat_gen();
@@ -1342,8 +1402,12 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
     if (slot < 0)
         return CELL_FS_ERROR_EMFILE;
 
-    strncpy(s_dirs[slot].host_path, host_path, CELL_FS_MAX_FS_PATH_LENGTH - 1);
-    s_dirs[slot].host_path[CELL_FS_MAX_FS_PATH_LENGTH - 1] = '\0';
+    {
+        size_t hplen = strlen(host_path);
+        if (hplen >= CELL_FS_MAX_FS_PATH_LENGTH) hplen = CELL_FS_MAX_FS_PATH_LENGTH - 1;
+        memcpy(s_dirs[slot].host_path, host_path, hplen);
+        s_dirs[slot].host_path[hplen] = '\0';
+    }
 
 #ifdef _WIN32
     {

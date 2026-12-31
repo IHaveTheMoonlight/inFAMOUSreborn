@@ -166,14 +166,6 @@ static inline __attribute__((always_inline)) __m128 eB_xfq_pos4(__m128 v) {
     x = _mm_min_epi32(x, _mm_load_si128((const __m128i*)k->xfq_lo));
     return _mm_castsi128_ps(x);
 }
-#if defined(__AVX2__)
-static inline __attribute__((always_inline)) __m256 eB_xfq_pos8(__m256 v) {
-    const eB_consts_t* k = eB_kp();
-    __m256i x = _mm256_castps_si256(v);
-    x = _mm256_min_epi32(x, _mm256_load_si256((const __m256i*)k->xfq_lo));
-    return _mm256_castsi256_ps(x);
-}
-#endif
 
 /* Exact packed max: GCC 15 lowers _mm_max_ps/_mm256_max_ps to cmp+blend;
  * force the single hardware max instruction (finite-d2 inputs, bit-identical). */
@@ -333,6 +325,12 @@ static inline __attribute__((always_inline)) float eB_rcp_exact_clamped(float a)
     return eB_rcp_core(bits, a);
 }
 
+/* Outlined rare rcp path for degenerate/out-of-range segment lengths. */
+static __attribute__((noinline)) float eB_rcp_len_slow(float a) {
+    uint32_t bits; memcpy(&bits, &a, 4);
+    return eB_xfq1(eB_rcp_core(bits, a));
+}
+
 /* Exact rcp for the segment lengths produced by eB_sqrt_d2_exact: either +0
  * (degenerate segment, rare fallback) or a positive normal in [~2^-63, ~2^64]
  * whose frest exponent is always inside the [33,244] fast range. */
@@ -342,7 +340,7 @@ static inline __attribute__((always_inline)) float eB_rcp_len_clamped(float a) {
     /* Out-of-range (zero/degenerate or unexpected) path preserves raw rcp result
      * with the same xfq the callers applied before. */
     if (__builtin_expect(exp < 64u || exp > 191u, 0)) {
-        return eB_xfq1(eB_rcp_core(bits, a));
+        return eB_rcp_len_slow(a);
     }
     const uint32_t rexp = 253u - exp;
     const uint32_t est_u = (rexp << 23) |
@@ -612,7 +610,9 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
         {
             const __m128 nx_xy = eB_ld_xfq2_raw(ls + off);
             off += 8u;
-            const __m128 dxdy = eB_xfq_v(_mm_sub_ps(prev_xy, nx_xy));
+            /* Endpoints are xfq-clamped finite; a difference can only overflow to
+             * +-inf, and the squared sum is clamped to FLT_MAX before sqrt anyway. */
+            const __m128 dxdy = _mm_sub_ps(prev_xy, nx_xy);
             prev_xy = nx_xy;
             const float d2 = eB_d2_xfq2(dxdy);
             const float seg_len = eB_sqrt_d2_exact(d2);
@@ -632,7 +632,9 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
         for (; idx < max_seg; idx++, off += 8u) {
             eB_prefetch_ls(ls, off + 64u);
             const __m128 nx_xy = eB_ld_xfq2_raw(ls + off);
-            const __m128 dxdy = eB_xfq_v(_mm_sub_ps(prev_xy, nx_xy));
+            /* Endpoints are xfq-clamped finite; a difference can only overflow to
+             * +-inf, and the squared sum is clamped to FLT_MAX before sqrt anyway. */
+            const __m128 dxdy = _mm_sub_ps(prev_xy, nx_xy);
             prev_xy = nx_xy;
             const float d2 = eB_d2_xfq2(dxdy);
             const float seg_len = eB_sqrt_d2_exact(d2);
@@ -672,7 +674,9 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
             const float frac_x = frac;
             const __m128 nx_xy = eB_ld_xfq2_raw(ls + off);
             off -= 8u;
-            const __m128 dxdy = eB_xfq_v(_mm_sub_ps(prev_xy, nx_xy));
+            /* Endpoints are xfq-clamped finite; a difference can only overflow to
+             * +-inf, and the squared sum is clamped to FLT_MAX before sqrt anyway. */
+            const __m128 dxdy = _mm_sub_ps(prev_xy, nx_xy);
             prev_xy = nx_xy;
             const float d2 = eB_d2_xfq2(dxdy);
             const float seg_len = eB_sqrt_d2_exact(d2);
@@ -692,7 +696,9 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
         for (; idx >= 0; idx--, off -= 8u) {
             eB_prefetch_ls(ls, off - 64u);
             const __m128 nx_xy = eB_ld_xfq2_raw(ls + off);
-            const __m128 dxdy = eB_xfq_v(_mm_sub_ps(prev_xy, nx_xy));
+            /* Endpoints are xfq-clamped finite; a difference can only overflow to
+             * +-inf, and the squared sum is clamped to FLT_MAX before sqrt anyway. */
+            const __m128 dxdy = _mm_sub_ps(prev_xy, nx_xy);
             prev_xy = nx_xy;
             const float d2 = eB_d2_xfq2(dxdy);
             const float seg_len = eB_sqrt_d2_exact(d2);
@@ -788,8 +794,10 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
             _mm256_castsi128_si256(_mm_slli_si128(_mm_castps_si128(eB_ss(py_x)), 12)), v_ny_i, 0x20);
         const __m256 v_px = _mm256_castsi256_ps(_mm256_alignr_epi8(v_nx_i, v_px_hi, 12));
         const __m256 v_py = _mm256_castsi256_ps(_mm256_alignr_epi8(v_ny_i, v_py_hi, 12));
-        const __m256 dx   = eB_xfq8(_mm256_sub_ps(v_px, v_nx));
-        const __m256 dy   = eB_xfq8(_mm256_sub_ps(v_py, v_ny));
+        /* Clamped finite endpoints: overflow to +-inf is absorbed by the
+         * FLT_MAX clamp in eB_sqrt8_d2_exact. */
+        const __m256 dx   = _mm256_sub_ps(v_px, v_nx);
+        const __m256 dy   = _mm256_sub_ps(v_py, v_ny);
         /* Retire v_nx/v_ny into the scalar tail vertex before the sqrt LUT block
          * to keep the loop's 32-byte temporaries from spilling. */
         const __m128 nx_hi = _mm256_extractf128_ps(v_nx, 1);
@@ -852,8 +860,8 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
         const __m128 v_ny = spu__xfq(_mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1)));
         const __m128 v_px = _mm_castsi128_ps(_mm_alignr_epi8(_mm_castps_si128(v_nx), _mm_castps_si128(_mm_set1_ps(px_x)), 12));
         const __m128 v_py = _mm_castsi128_ps(_mm_alignr_epi8(_mm_castps_si128(v_ny), _mm_castps_si128(_mm_set1_ps(py_x)), 12));
-        const __m128 dx   = spu__xfq(_mm_sub_ps(v_px, v_nx));
-        const __m128 dy   = spu__xfq(_mm_sub_ps(v_py, v_ny));
+        const __m128 dx   = _mm_sub_ps(v_px, v_nx);
+        const __m128 dy   = _mm_sub_ps(v_py, v_ny);
         px_x = _mm_cvtss_f32(_mm_shuffle_ps(v_nx, v_nx, 0xFF));
         py_x = _mm_cvtss_f32(_mm_shuffle_ps(v_ny, v_ny, 0xFF));
         const __m128 d2   = _mm_add_ps(eB_mul4_unfused(dx, dx), eB_mul4_unfused(dy, dy));
@@ -886,7 +894,7 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
         __m128 prev_xy = eB_pack_xfq2(px_x, py_x);
         for (; i <= i_end; i++, off += 8u) {
             const __m128 nx_xy = eB_ld_xfq2_raw(ls + off);
-            const __m128 dxdy  = eB_xfq_v(_mm_sub_ps(prev_xy, nx_xy));
+            const __m128 dxdy  = _mm_sub_ps(prev_xy, nx_xy);
             prev_xy = nx_xy;
             const float d2    = eB_d2_xfq2(dxdy);
             const float len_x = eB_sqrt_d2_exact(d2);
@@ -925,6 +933,8 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
     const __m256i v_bswap = _mm256_setr_epi8(
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+    const eB_consts_t* k = eB_kp();
+    const __m256i xfq_lo = _mm256_load_si256((const __m256i*)k->xfq_lo);
     const __m256 v_qx = _mm256_set1_ps(qx);
     const __m256 v_qy = _mm256_set1_ps(qy);
     __m256 v_bmax = _mm256_set1_ps(orig_best_x);
@@ -936,13 +946,17 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
             _mm256_loadu_si256((const __m256i*)(p + 0)), v_bswap));
         const __m256 v1 = _mm256_castsi256_ps(_mm256_shuffle_epi8(
             _mm256_loadu_si256((const __m256i*)(p + 32)), v_bswap));
-        const __m256 v_px = eB_xfq8(_mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0)));
-        const __m256 v_py = eB_xfq8(_mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1)));
-        const __m256 dx_x = eB_xfq8(_mm256_sub_ps(v_px, v_qx));
-        const __m256 dy_x = eB_xfq8(_mm256_sub_ps(v_py, v_qy));
-        const __m256 d2   = _mm256_add_ps(eB_xfq_pos8(_mm256_mul_ps(dx_x, dx_x)), eB_xfq_pos8(_mm256_mul_ps(dy_x, dy_x)));
-        const __m256 d2_x = eB_xfq_pos8(d2);
-        v_ovf  = _mm256_or_ps(v_ovf, _mm256_cmp_ps(d2_x, d2, _CMP_NEQ_OQ));
+        const __m256 v_px = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0));
+        const __m256 v_py = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1));
+        const __m256 dx_x = _mm256_sub_ps(v_px, v_qx);
+        const __m256 dy_x = _mm256_sub_ps(v_py, v_qy);
+        /* Every xfloat clamp in this scan is an identity on finite results;
+         * any inf/NaN (overflow, exponent-255 input) makes d2 non-finite and
+         * trips the unordered != overflow guard below, which reruns the exact
+         * scalar tail (with its per-square clamps) from the original vertices. */
+        const __m256 d2   = _mm256_add_ps(eB_mul8_unfused(dx_x, dx_x), eB_mul8_unfused(dy_x, dy_x));
+        const __m256 d2_x = _mm256_castsi256_ps(_mm256_min_epi32(_mm256_castps_si256(d2), xfq_lo));
+        v_ovf  = _mm256_or_ps(v_ovf, _mm256_cmp_ps(d2_x, d2, _CMP_NEQ_UQ));
         v_bmax = eB_maxps256(v_bmax, d2_x);
     }
     if (__builtin_expect(_mm256_movemask_ps(v_ovf) != 0, 0)) {
@@ -966,11 +980,13 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
         eB_prefetch_ls(ls, pf_off);
         const __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 0)), v_bswap));
         const __m128 v1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 16)), v_bswap));
-        const __m128 v_px = spu__xfq(_mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0)));
-        const __m128 v_py = spu__xfq(_mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1)));
-        const __m128 dx_x = spu__xfq(_mm_sub_ps(v_px, v_qx));
-        const __m128 dy_x = spu__xfq(_mm_sub_ps(v_py, v_qy));
-        const __m128 d2   = _mm_add_ps(eB_xfq_pos4(_mm_mul_ps(dx_x, dx_x)), eB_xfq_pos4(_mm_mul_ps(dy_x, dy_x)));
+        const __m128 v_px = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0));
+        const __m128 v_py = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1));
+        const __m128 dx_x = _mm_sub_ps(v_px, v_qx);
+        const __m128 dy_x = _mm_sub_ps(v_py, v_qy);
+        /* Same deferred-clamp contract as the AVX2 loop above: non-finite d2
+         * trips _mm_cmpneq_ps (unordered) and reruns the exact scalar tail. */
+        const __m128 d2   = _mm_add_ps(eB_mul4_unfused(dx_x, dx_x), eB_mul4_unfused(dy_x, dy_x));
         const __m128 d2_x = eB_xfq_pos4(d2);
         v_ovf  = _mm_or_ps(v_ovf, _mm_cmpneq_ps(d2_x, d2));
         v_bmax = eB_maxps(v_bmax, d2_x);
@@ -992,7 +1008,8 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
         const __m128 qxy = eB_pack_xfq2(qx, qy);
         for (; i < cnt; i++, off += 8u) {
             const __m128 vxy  = eB_ld_xfq2_raw(ls + off);
-            const __m128 dxdy = eB_xfq_v(_mm_sub_ps(vxy, qxy));
+            /* Squares are xfq_pos-clamped below, absorbing any difference overflow. */
+            const __m128 dxdy = _mm_sub_ps(vxy, qxy);
             const __m128 sq   = eB_xfq_pos4(_mm_mul_ps(dxdy, dxdy));
             const float d2 = _mm_cvtss_f32(_mm_add_ss(sq, _mm_shuffle_ps(sq, sq, 0x55)));
             const float d2_x = eB_xfq_pos1(d2);

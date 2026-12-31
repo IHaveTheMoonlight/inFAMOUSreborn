@@ -480,8 +480,11 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
     const float k_npi      = -3.14159274f;    /* 0xC0490FDA */
     const __m128i bswap4   = _mm_load_si128((const __m128i*)e5_k.bswap4);
     const __m128i vel_pk_m = _mm_load_si128((const __m128i*)e5_k.vel_pk);
-    uint32_t prev_life_bits = 0xFFFFFFFFu; /* fp16->f32 always has low 13 bits == 0 */
-    uint32_t prev_rcp_bits  = 0xFFFFFFFFu;
+    /* Cache raw big-endian fp16 life halfword (the fp16->f32 map is injective,
+     * so equality matches the converted f32 bits) and unpack velocity only for
+     * live particles, keeping expired particles off the fp16x4 path. */
+    uint32_t prev_life_h = 0x10000u; /* outside the 16-bit fp16 range */
+    uint32_t prev_rcp_h  = 0x10000u;
     float prev_inv_life = 0.0f;
     int32_t prev_life_ticks = 0;
     uint32_t r86_off = (r88 + (r112 << 5)) & SPU_LS_MASK;
@@ -506,11 +509,11 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
 #else
         const __m128i q1_raw = _mm_loadu_si128((const __m128i*)(ls + ((r84m + 16u) & SPU_LS_MASK)));
 #endif
-        const __m128 v_lv = e5_fp16x4_be_to_f32(q1_raw, k); /* (f_life, vx, vy, vz) */
-        const float f_life = _mm_cvtss_f32(v_lv);
-        uint32_t life_bits; memcpy(&life_bits, &f_life, 4);
-        if (__builtin_expect(life_bits != prev_life_bits, 0)) {
-            prev_life_bits = life_bits;
+        const uint32_t life_h = (uint32_t)__builtin_bswap16(
+            (uint16_t)_mm_extract_epi16(q1_raw, 0));
+        if (__builtin_expect(life_h != prev_life_h, 0)) {
+            prev_life_h = life_h;
+            const float f_life = e5_fp16_f32((uint16_t)life_h);
             const float life_ticks_f = e5_fma1(f_life, 1440.0f, 0.5f);
             prev_life_ticks = (life_ticks_f >= 2147483648.0f) ? 0x7FFFFFFF :
                               (life_ticks_f < -2147483648.0f) ? (int32_t)0x80000000 : (int32_t)life_ticks_f;
@@ -525,9 +528,10 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
         if ((int32_t)((uint32_t)life_ticks + (uint32_t)birth_t) <= cur_time) {
             goto next_particle;
         }
-        if (__builtin_expect(life_bits != prev_rcp_bits, 0)) {
-            prev_rcp_bits = life_bits;
-            prev_inv_life = e5_rcp_exact(f_life, k);
+        const __m128 v_lv = e5_fp16x4_be_to_f32(q1_raw, k); /* (f_life, vx, vy, vz) */
+        if (__builtin_expect(life_h != prev_rcp_h, 0)) {
+            prev_rcp_h = life_h;
+            prev_inv_life = e5_rcp_exact(_mm_cvtss_f32(v_lv), k);
         }
 
         const uint32_t r86   = r86_off;

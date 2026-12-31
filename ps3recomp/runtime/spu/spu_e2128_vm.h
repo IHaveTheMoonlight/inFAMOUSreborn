@@ -328,6 +328,26 @@ static inline __attribute__((always_inline)) float e2_dot3_exact(__m128 a, __m12
     return _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(p, py), pz));
 }
 
+/* Outlined cold path for 5AE0 when velocity exceeds max_spd. Keeps the
+ * rsqrt/fi/rcp sequence out of the phase-5040 loops' hot register allocation
+ * and I-cache footprint. */
+static __attribute__((noinline)) __m128 e2_5AE0_scale_slow(
+    __m128 vx, float m0, float d2) {
+    uint32_t bits; memcpy(&bits, &d2, 4);
+    uint32_t exp = (bits >> 23) & 0xFFu;
+    uint32_t rexp = (exp == 0u) ? 0xFFu : (190u - (exp + 1u) / 2u);
+    uint32_t est_u = (rexp << 23) | (spu_frsqest_fraction_lut[(bits >> 18) & 0x3Fu] & 0x7FFFFFu);
+    float y = e2_fi_select(bits, est_u, rexp);
+    uint32_t u_1p1 = 0x3F800001u;
+    float f_1p1; memcpy(&f_1p1, &u_1p1, 4);
+    float r16 = e2_xfq1(y * d2);
+    float r15 = e2_xfq1(e2_fnms1(y, r16, f_1p1));
+    float r17 = e2_xfq1(r16 * 0.5f);
+    float len = e2_fma1(r15, r17, r16);
+    float scale = e2_rcp_exact(len) * m0;
+    return _mm_mul_ps(_mm_set1_ps(scale), vx);
+}
+
 /* Exact SPU 5AE0 vector length clamp: if dot3(v,v) > max_spd^2, scale v to max_spd.
  * Note 5AE0 uses 0x3F800001 (1.0f + 1 ulp) in its sqrt NR step!
  * v_max_x is the already-xfq-clamped body header; lane 0 is max_spd (shared
@@ -343,19 +363,7 @@ static inline __attribute__((always_inline)) __m128 e2_5AE0_clamp(
         return vx;
     }
 
-    uint32_t bits; memcpy(&bits, &d2, 4);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    uint32_t rexp = (exp == 0u) ? 0xFFu : (190u - (exp + 1u) / 2u);
-    uint32_t est_u = (rexp << 23) | (spu_frsqest_fraction_lut[(bits >> 18) & 0x3Fu] & 0x7FFFFFu);
-    float y = e2_fi_select(bits, est_u, rexp);
-    uint32_t u_1p1 = 0x3F800001u;
-    float f_1p1; memcpy(&f_1p1, &u_1p1, 4);
-    float r16 = e2_xfq1(y * d2);
-    float r15 = e2_xfq1(e2_fnms1(y, r16, f_1p1));
-    float r17 = e2_xfq1(r16 * 0.5f);
-    float len = e2_fma1(r15, r17, r16);
-    float scale = e2_rcp_exact(len) * m0;
-    const __m128 raw = _mm_mul_ps(_mm_set1_ps(scale), vx);
+    const __m128 raw = e2_5AE0_scale_slow(vx, m0, d2);
     /* Fast path already returned clamped vx; the rare scaled path still needs
      * xfq before the integration FMA, while LS keeps the raw 5AE0 result. */
     *out_xfq = e2_xfq_v(raw);
@@ -1005,16 +1013,16 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
                 e2_st_f4_raw(p5040, 0xC0u, out_max);
 #endif
 
-                if (iter < 9) {
-                    const __m128 cmn = e2_xfq_v(out_min);
-                    const __m128 cmx = e2_xfq_v(out_max);
-                    minx[k] = _mm_cvtss_f32(cmn);
-                    miny[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmn, cmn, 0x55));
-                    minz[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmn, cmn, 0xAA));
-                    maxx[k] = _mm_cvtss_f32(cmx);
-                    maxy[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmx, cmx, 0x55));
-                    maxz[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmx, cmx, 0xAA));
-                }
+                /* Cache writes on the final iteration are dead (arrays leave
+                 * scope); always updating removes the per-body iter<9 branch. */
+                const __m128 cmn = e2_xfq_v(out_min);
+                const __m128 cmx = e2_xfq_v(out_max);
+                minx[k] = _mm_cvtss_f32(cmn);
+                miny[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmn, cmn, 0x55));
+                minz[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmn, cmn, 0xAA));
+                maxx[k] = _mm_cvtss_f32(cmx);
+                maxy[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmx, cmx, 0x55));
+                maxz[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmx, cmx, 0xAA));
             }
         }
         ctx->gpr[107] = spu_il(10);

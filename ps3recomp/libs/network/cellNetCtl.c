@@ -49,7 +49,7 @@ static int s_netctl_initialized = 0;
  * their offline path (verified against LBP's working RPCS3 boot, where
  * GetState never reported a connection). PS3_NET_ONLINE=1 restores the old
  * fake-connected behaviour for online experiments. */
-static int netctl_online(void)
+static inline int netctl_online(void)
 {
     static int v = -1;
     int cached = NETCTL_LOAD_RLX32(&v);
@@ -163,7 +163,7 @@ static void netctl_format_ipv4(char* buf, size_t buflen, const u8* ip)
 }
 
 /* Try to get the host machine's IP address */
-static int netctl_get_host_ip(char* buf, size_t buflen)
+static PPU_MEM_NOINLINE int netctl_get_host_ip(char* buf, size_t buflen)
 {
 #ifdef _WIN32
     WSADATA wsa;
@@ -290,7 +290,6 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         return CELL_NET_CTL_ERROR_INVALID_ADDR;
 
     info = GUEST_PTR(info, CellNetCtlInfo*);
-    memset(info, 0, sizeof(CellNetCtlInfo));
 
     switch (code)
     {
@@ -301,6 +300,7 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
     case CELL_NET_CTL_INFO_ETHER_ADDR: {
         /* Fake PS3-like MAC: 00:04:1F:xx:xx:xx (Sony OUI) */
         static const u8 k_mac[6] = { 0x00, 0x04, 0x1F, 0xAB, 0xCD, 0xEF };
+        memset(&info->ether_addr, 0, sizeof(info->ether_addr));
         memcpy(info->ether_addr.data, k_mac, sizeof(k_mac));
         break;
     }
@@ -319,23 +319,28 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         break;
 
     case CELL_NET_CTL_INFO_IP_ADDRESS:
+        memset(info->ip_address, 0, sizeof(info->ip_address));
         netctl_get_host_ip(info->ip_address, sizeof(info->ip_address));
         break;
 
     case CELL_NET_CTL_INFO_NETMASK:
+        memset(info->netmask, 0, sizeof(info->netmask));
         memcpy(info->netmask, "255.255.255.0", sizeof("255.255.255.0"));
         break;
 
     case CELL_NET_CTL_INFO_DEFAULT_ROUTE:
+        memset(info->default_route, 0, sizeof(info->default_route));
         memcpy(info->default_route, "192.168.1.1",
                sizeof("192.168.1.1"));
         break;
 
     case CELL_NET_CTL_INFO_PRIMARY_DNS:
+        memset(info->primary_dns, 0, sizeof(info->primary_dns));
         memcpy(info->primary_dns, "8.8.8.8", sizeof("8.8.8.8"));
         break;
 
     case CELL_NET_CTL_INFO_SECONDARY_DNS:
+        memset(info->secondary_dns, 0, sizeof(info->secondary_dns));
         memcpy(info->secondary_dns, "8.8.4.4", sizeof("8.8.4.4"));
         break;
 
@@ -352,6 +357,7 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         break;
 
     default:
+        memset(info, 0, sizeof(CellNetCtlInfo));
         if (PPU_MEM_UNLIKELY(netctl_trace_on()))
             netctl_trace_get_info_unknown(code);
         return CELL_NET_CTL_ERROR_INVALID_CODE;
@@ -410,7 +416,7 @@ s32 cellNetCtlDelHandler(s32 hid)
     if (PPU_MEM_UNLIKELY(!NETCTL_LOAD_RLX32(&s_netctl_initialized)))
         return CELL_NET_CTL_ERROR_NOT_INITIALIZED;
 
-    if (PPU_MEM_UNLIKELY(hid < 0 || hid >= CELL_NET_CTL_HANDLER_MAX))
+    if (PPU_MEM_UNLIKELY((u32)hid >= (u32)CELL_NET_CTL_HANDLER_MAX))
         return CELL_NET_CTL_ERROR_INVALID_ID;
 
     if (PPU_MEM_UNLIKELY(!s_handlers[hid].in_use))

@@ -141,7 +141,7 @@ static int32_t fail(int32_t err)
     return -1;
 }
 
-static int32_t host_fail(void)
+static PPU_MEM_NOINLINE int32_t host_fail(void)
 {
 #ifdef _WIN32
     int e = WSAGetLastError();
@@ -174,9 +174,8 @@ static int32_t host_fail(void)
 #endif
 }
 
-static void net_startup(void)
+static PPU_MEM_NOINLINE void net_startup_slow(void)
 {
-    if (SYSNET_LOAD_RLX32(&s_net_initialized)) return;
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -187,6 +186,12 @@ static void net_startup(void)
     }
     s_alloc_hint = 1;
     SYSNET_STORE_RLX32(&s_net_initialized, 1);
+}
+
+static inline void net_startup(void)
+{
+    if (PPU_MEM_UNLIKELY(!SYSNET_LOAD_RLX32(&s_net_initialized)))
+        net_startup_slow();
 }
 
 /* fd 0 is never handed out: titles use 0 as "no socket" in their own tables. */
@@ -208,7 +213,7 @@ static int alloc_slot(host_socket_t fd)
     return -1;
 }
 
-static int valid_socket(int32_t s)
+static inline int valid_socket(int32_t s)
 {
     return (uint32_t)s - 1u < (uint32_t)(SYS_NET_MAX_SOCKETS - 1) &&
            s_sockets[s].in_use;
@@ -441,7 +446,7 @@ int32_t sys_net_bnet_socket(int32_t domain, int32_t type, int32_t protocol)
 
 int32_t sys_net_bnet_close(int32_t s)
 {
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     host_closesocket(s_sockets[s].host_fd);
     s_sockets[s].in_use = 0;
     if (s < s_alloc_hint) s_alloc_hint = s;
@@ -452,7 +457,7 @@ int32_t sys_net_bnet_bind(int32_t s, const sys_net_sockaddr* addr, uint32_t addr
 {
     (void)addrlen;
     struct sockaddr_in a;
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (read_sockaddr(EA(addr), &a)) return fail(SYS_NET_EINVAL);
     if (bind(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR)
         return host_fail();
@@ -463,7 +468,7 @@ int32_t sys_net_bnet_bind(int32_t s, const sys_net_sockaddr* addr, uint32_t addr
 
 int32_t sys_net_bnet_listen(int32_t s, int32_t backlog)
 {
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (listen(s_sockets[s].host_fd, backlog) == HOST_SOCKET_ERROR) return host_fail();
     return 0;
 }
@@ -472,7 +477,7 @@ int32_t sys_net_bnet_accept(int32_t s, sys_net_sockaddr* addr, uint32_t* addrlen
 {
     struct sockaddr_in a;
     socklen_t len = sizeof(a);
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
 
     host_socket_t fd = accept(s_sockets[s].host_fd, (struct sockaddr*)&a, &len);
     if (fd == HOST_INVALID_SOCKET) return host_fail();
@@ -490,7 +495,7 @@ int32_t sys_net_bnet_connect(int32_t s, const sys_net_sockaddr* addr, uint32_t a
 {
     (void)addrlen;
     struct sockaddr_in a;
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (read_sockaddr(EA(addr), &a)) return fail(SYS_NET_EINVAL);
 
     if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
@@ -506,7 +511,7 @@ int32_t sys_net_bnet_connect(int32_t s, const sys_net_sockaddr* addr, uint32_t a
 
 int32_t sys_net_bnet_shutdown(int32_t s, int32_t how)
 {
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (shutdown(s_sockets[s].host_fd, how) == HOST_SOCKET_ERROR) return host_fail();
     return 0;
 }
@@ -525,7 +530,7 @@ static int host_recv_flags(int32_t flags)
 
 int32_t sys_net_bnet_send(int32_t s, const void* buf, uint32_t len, int32_t flags)
 {
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
     int n = send(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0);
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
@@ -536,7 +541,7 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
 {
     (void)tolen;
     struct sockaddr_in a;
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (!to) return sys_net_bnet_send(s, buf, len, flags);   /* connected socket */
     if (read_sockaddr(EA(to), &a)) return fail(SYS_NET_EINVAL);
     if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
@@ -547,7 +552,7 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
 
 int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
 {
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
     int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
@@ -558,7 +563,7 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
 {
     struct sockaddr_in a;
     socklen_t alen = sizeof(a);
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
 
     memset(&a, 0, sizeof(a));
@@ -591,7 +596,7 @@ int32_t sys_net_bnet_setsockopt(int32_t s, int32_t level, int32_t optname,
                                 const void* optval, uint32_t optlen)
 {
     uint32_t v_ea = EA(optval);
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     host_socket_t fd = s_sockets[s].host_fd;
     int val = (v_ea && optlen >= 4) ? (int)vm_read32(v_ea) : 0;
     int ret = 0;
@@ -646,7 +651,7 @@ int32_t sys_net_bnet_getsockopt(int32_t s, int32_t level, int32_t optname,
                                 void* optval, uint32_t* optlen)
 {
     uint32_t v_ea = EA(optval), len_ea = EA(optlen);
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     host_socket_t fd = s_sockets[s].host_fd;
     int val = 0;
     socklen_t hl = sizeof(val);
@@ -689,7 +694,7 @@ int32_t sys_net_bnet_getsockname(int32_t s, sys_net_sockaddr* addr, uint32_t* ad
 {
     struct sockaddr_in a;
     socklen_t len = sizeof(a);
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (getsockname(s_sockets[s].host_fd, (struct sockaddr*)&a, &len) == HOST_SOCKET_ERROR)
         return host_fail();
     write_sockaddr(EA(addr), EA(addrlen), &a);
@@ -700,7 +705,7 @@ int32_t sys_net_bnet_getpeername(int32_t s, sys_net_sockaddr* addr, uint32_t* ad
 {
     struct sockaddr_in a;
     socklen_t len = sizeof(a);
-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+    if (PPU_MEM_UNLIKELY(!valid_socket(s))) return fail(SYS_NET_EBADF);
     if (getpeername(s_sockets[s].host_fd, (struct sockaddr*)&a, &len) == HOST_SOCKET_ERROR)
         return host_fail();
     write_sockaddr(EA(addr), EA(addrlen), &a);
@@ -722,7 +727,8 @@ int32_t sys_net_bnet_getpeername(int32_t s, sys_net_sockaddr* addr, uint32_t* ad
 static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, int timeout_ms)
 {
     host_pollfd hp[NET_POLL_MAX];
-    int map[NET_POLL_MAX], nh = 0, nval = 0;
+    uint8_t map[NET_POLL_MAX];
+    int nh = 0, nval = 0;
 
     for (int i = 0; i < n; i++) {
         if (PPU_MEM_UNLIKELY(!valid_socket(gfd[i]))) {
@@ -735,7 +741,7 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
         hp[nh].events = (short)(((ev & SYS_NET_POLLIN) ? POLLIN : 0) |
                                 ((ev & SYS_NET_POLLOUT) ? POLLOUT : 0));
         hp[nh].revents = 0;
-        map[nh++] = i;
+        map[nh++] = (uint8_t)i;
     }
     if (PPU_MEM_UNLIKELY(nval)) timeout_ms = 0;
     if (PPU_MEM_UNLIKELY(nh == 0)) { sleep_ms(timeout_ms); return nval; }
@@ -769,13 +775,28 @@ int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms
         return 0;
     }
 
+    const uint8_t* src = vm_ptr8(base);
     for (uint32_t i = 0; i < nfds; i++) {
-        gfd[i] = (int32_t)vm_read32(base + i * 8);
-        gev[i] = (short)vm_read16(base + i * 8 + 4);
+        uint32_t raw_fd;
+        uint16_t raw_ev;
+        memcpy(&raw_fd, src + i * 8u, 4);
+        memcpy(&raw_ev, src + i * 8u + 4u, 2);
+        gfd[i] = (int32_t)ps3_bswap32(raw_fd);
+        gev[i] = (short)ps3_bswap16(raw_ev);
     }
     int r = run_poll(gfd, gev, grev, (int)nfds, timeout_ms);
     if (r < 0) return r;
-    for (uint32_t i = 0; i < nfds; i++) vm_write16(base + i * 8 + 6, (uint16_t)grev[i]);
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         vm_block_reserved(base, nfds * 8u))) {
+        for (uint32_t i = 0; i < nfds; i++)
+            vm_write16(base + i * 8u + 6u, (uint16_t)grev[i]);
+    } else {
+        uint8_t* dst = vm_ptr8(base);
+        for (uint32_t i = 0; i < nfds; i++) {
+            uint16_t raw = ps3_bswap16((uint16_t)grev[i]);
+            memcpy(dst + i * 8u + 6u, &raw, 2);
+        }
+    }
     return r;
 }
 
@@ -817,9 +838,20 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
     if (nfds > 1024) nfds = 1024;
 
     uint32_t nwords = (nfds > 0) ? (((uint32_t)nfds + 31u) >> 5) : 0u;
+    const uint8_t* rd_p = rd ? vm_ptr8(rd) : NULL;
+    const uint8_t* wr_p = wr ? vm_ptr8(wr) : NULL;
     for (uint32_t w = 0; w < nwords; w++) {
-        uint32_t rw = rd ? vm_read32(rd + w * 4) : 0u;
-        uint32_t ww = wr ? vm_read32(wr + w * 4) : 0u;
+        uint32_t rw = 0u, ww = 0u;
+        if (rd_p) {
+            uint32_t raw;
+            memcpy(&raw, rd_p + w * 4u, 4);
+            rw = ps3_bswap32(raw);
+        }
+        if (wr_p) {
+            uint32_t raw;
+            memcpy(&raw, wr_p + w * 4u, 4);
+            ww = ps3_bswap32(raw);
+        }
         uint32_t mask = rw | ww;
         if (w + 1 == nwords && (nfds & 31)) {
             uint32_t valid_bits = (1u << (nfds & 31)) - 1u;

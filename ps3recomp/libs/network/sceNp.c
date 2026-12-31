@@ -73,10 +73,18 @@ static PPU_MEM_NOINLINE void np_trace_manager_register_callback(void)
  * Internal state
  * -----------------------------------------------------------------------*/
 
+#define NP_DEFAULT_USERNAME "PS3Player"
+
 static int  s_np_initialized = 0;
 static int  s_score_initialized = 0;
-static char s_fake_username[SCE_NP_ONLINEID_MAX_LENGTH + 1] = "PS3Player";
-static size_t s_fake_username_len = sizeof("PS3Player") - 1;
+static char s_fake_username[SCE_NP_ONLINEID_MAX_LENGTH + 1] = NP_DEFAULT_USERNAME;
+
+/* Cached guest-facing templates so the identity getters are one memcpy. */
+static SceNpOnlineId s_fake_online_id = { { NP_DEFAULT_USERNAME }, 0, { 0, 0, 0 } };
+static SceNpId s_fake_np_id = {
+    { { NP_DEFAULT_USERNAME }, 0, { 0, 0, 0 } }, { 0 }, { 0 }
+};
+static SceNpOnlineName s_fake_online_name = { NP_DEFAULT_USERNAME };
 
 /* ---------------------------------------------------------------------------
  * Configuration
@@ -90,25 +98,21 @@ void sceNpSetFakeUsername(const char* username)
             size_t n = strnlen(src, SCE_NP_ONLINEID_MAX_LENGTH);
             memset(s_fake_username, 0, sizeof(s_fake_username));
             memcpy(s_fake_username, src, n);
-            s_fake_username_len = n;
+
+            memset(&s_fake_online_id, 0, sizeof(s_fake_online_id));
+            memcpy(s_fake_online_id.data, s_fake_username, n);
+            memset(&s_fake_np_id, 0, sizeof(s_fake_np_id));
+            memcpy(s_fake_np_id.handle.data, s_fake_username, n);
+            memset(&s_fake_online_name, 0, sizeof(s_fake_online_name));
+            memcpy(s_fake_online_name.data, s_fake_username, n);
         }
     }
 }
 
-/* Copy the configured username into a fixed-size field; returns bytes copied. */
-static size_t np_copy_username(char* dst, size_t cap)
-{
-    size_t n = s_fake_username_len;
-    if (n > cap) n = cap;
-    memcpy(dst, s_fake_username, n);
-    return n;
-}
-
 /* Build a fake NP ID from the current username */
-static void np_build_fake_id(SceNpId* npId)
+static inline void np_build_fake_id(SceNpId* npId)
 {
-    size_t n = np_copy_username(npId->handle.data, SCE_NP_ONLINEID_MAX_LENGTH);
-    memset(npId->handle.data + n, 0, sizeof(SceNpId) - n);
+    memcpy(npId, &s_fake_np_id, sizeof(*npId));
 }
 
 /* ---------------------------------------------------------------------------
@@ -151,6 +155,7 @@ s32 sceNpGetNpId(s32 userId, SceNpId* npId)
 
     if (PPU_MEM_UNLIKELY(!npId))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
+    npId = GUEST_PTR(npId, SceNpId*);
 
     np_build_fake_id(npId);
     if (PPU_MEM_UNLIKELY(np_trace_on()))
@@ -169,8 +174,7 @@ s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
     if (PPU_MEM_UNLIKELY(!onlineId))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
-    size_t n = np_copy_username(onlineId->data, SCE_NP_ONLINEID_MAX_LENGTH);
-    memset(onlineId->data + n, 0, sizeof(*onlineId) - n);
+    memcpy(onlineId, &s_fake_online_id, sizeof(*onlineId));
 
     if (PPU_MEM_UNLIKELY(np_trace_on()))
         np_trace_identity("GetOnlineId", userId, s_fake_username);
@@ -188,9 +192,7 @@ s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
     if (PPU_MEM_UNLIKELY(!onlineName))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
-    size_t n = np_copy_username(onlineName->data,
-                                SCE_NP_ONLINENAME_MAX_LENGTH - 1);
-    memset(onlineName->data + n, 0, sizeof(*onlineName) - n);
+    memcpy(onlineName, &s_fake_online_name, sizeof(*onlineName));
 
     if (PPU_MEM_UNLIKELY(np_trace_on()))
         np_trace_identity("GetOnlineName", userId, s_fake_username);
@@ -209,10 +211,8 @@ s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     np_build_fake_id(&userInfo->npId);
-    size_t n = np_copy_username(userInfo->onlineName.data,
-                                SCE_NP_ONLINENAME_MAX_LENGTH - 1);
-    memset(userInfo->onlineName.data + n, 0,
-           sizeof(userInfo->onlineName) - n);
+    memcpy(&userInfo->onlineName, &s_fake_online_name,
+           sizeof(userInfo->onlineName));
     /* Leave avatar URL empty */
     memset(&userInfo->avatarUrl, 0, sizeof(userInfo->avatarUrl));
 

@@ -1894,16 +1894,16 @@ static inline __m256i rsx_half_lanes_to_f32_bits_avx2(__m256i h)
 /* Cold diagnostic for an unknown vertex type: kept out of line so the decode
  * switch in rsx_fetch_attrib stays small and register-friendly. */
 static RSX_VTX_NOINLINE void rsx_vtx_report_unhandled_type(
-    const rsx_vertex_attrib* a, int idx)
+    u32 type, u32 size, u32 stride, int idx)
 {
     static int t = -1;
     if (__builtin_expect(t < 0, 0)) t = getenv("VTX_TYPEDBG") ? 1 : 0;
     if (__builtin_expect(t, 0)) {
         static u32 seen = 0;
-        if (!(seen & (1u << (a->type & 31)))) {
-            seen |= 1u << (a->type & 31);
+        if (!(seen & (1u << (type & 31)))) {
+            seen |= 1u << (type & 31);
             fprintf(stderr, "[VTXTYPE] UNHANDLED type=%u attr=%d size=%u stride=%u\n",
-                    a->type, idx, a->size, a->stride);
+                    type, idx, size, stride);
         }
     }
 }
@@ -1948,23 +1948,16 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
                      : (vi / a->frequency);     /* DIVIDE: per-instance */
     }
 
-    /* Bit 31 of the vertex-array OFFSET selects the context DMA: 0 = LOCAL
-     * (VRAM), 1 = MAIN (IO-mapped system memory). Resolve LOCAL as local --
-     * routing it through cellGcmResolveOffset lets the IO table win for any
-     * offset whose page the IO region also covers. One title's vertex arrays
-     * sit at offsets like 0x4480, shadowed by its 1MB IO window at 0x11100000:
-     * the array was uploaded to VRAM 0xC0004480 but resolved to main
-     * 0x11104480, which is empty -- so every INDEXED mesh fetched zeros and
-     * collapsed to the origin, while non-indexed geometry whose arrays lie
-     * outside the shadowed pages drew fine. */
-    const u32 off = (a->offset & 0x7FFFFFFFu) + ei * a->stride;
-    /* Bit 31 set = MAIN (0), clear = LOCAL (1); branchless select. */
-    const int loc = (int)((a->offset >> 31) ^ 1u);
-    const u8* p = vm_base + cellGcmResolveLocated(loc, off);
-
-    u32 n = a->size;
+    /* Keep the attribute fields in locals before the resolver call so the
+     * hot decode switch does not need to keep `st` and the attribute pointer
+     * live across it (which spilled them to the stack on clang). */
+    const u32 size_raw = a->size;
+    const u32 type = a->type;
+    const u32 stride = a->stride;
+    const u32 offset = a->offset;
+    u32 n = size_raw;
     if (__builtin_expect((n - 1u) >= 4u, 0)) n = 4u;
-    if (__builtin_expect(n < 4u, 0) && a->type != 6u) {
+    if (__builtin_expect(n < 4u, 0) && type != 6u) {
         /* Copy only the tail components not overwritten by the array fetch. */
         const float* def = st->vertex_data4f[idx];
         switch (n) {
@@ -1974,9 +1967,24 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         }
     }
 
+    /* Bit 31 of the vertex-array OFFSET selects the context DMA: 0 = LOCAL
+     * (VRAM), 1 = MAIN (IO-mapped system memory). Resolve LOCAL as local --
+     * routing it through cellGcmResolveOffset lets the IO table win for any
+     * offset whose page the IO region also covers. One title's vertex arrays
+     * sit at offsets like 0x4480, shadowed by its 1MB IO window at 0x11100000:
+     * the array was uploaded to VRAM 0xC0004480 but resolved to main
+     * 0x11104480, which is empty -- so every INDEXED mesh fetched zeros and
+     * collapsed to the origin, while non-indexed geometry whose arrays lie
+     * outside the shadowed pages drew fine. */
+    const u32 off = (offset & 0x7FFFFFFFu) + ei * stride;
+    /* Bit 31 set = MAIN (0), clear = LOCAL (1); branchless select. */
+    const int loc = (int)((offset >> 31) ^ 1u);
+    const u32 resolved = cellGcmResolveLocated(loc, off);
+    const u8* p = vm_base + resolved;
+
     /* Decode per-vertex attributes inline (SSSE3/SSE4.1/scalar) rather than
      * crossing the ps3_blood_bridge.dll FFI boundary per single element. */
-    switch (a->type) {
+    switch (type) {
     case 2: /* CELL_GCM_VERTEX_F: float32 BE */
 #ifdef RSX_VTX_SSSE3
         if (n == 4u) {
@@ -2296,7 +2304,7 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         rsx_vtx_cmp_decode_lut(p, out);
         break;
     default:
-        rsx_vtx_report_unhandled_type(a, idx);
+        rsx_vtx_report_unhandled_type(type, size_raw, stride, idx);
 #ifdef RSX_VTX_SSSE3
         if (n == 4u) {
             const __m128i bswap32 = _mm_setr_epi8(

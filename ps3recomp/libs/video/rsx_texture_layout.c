@@ -2017,6 +2017,18 @@ static void rsx_decode_linear_y16x16_rgba8_span(const rsx_tex_layout* tl, u8* d,
     (void)tl;
     u32 x = 0;
 #ifdef RSX_TEX_AVX2
+    for (; x + 32u <= n; x += 32u) {
+        const u8* sp = s + (size_t)x * 4u;
+        u8* dp = d + (size_t)x * 4u;
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sp));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sp + 32u));
+        const __m256i v2 = _mm256_loadu_si256((const __m256i*)(sp + 64u));
+        const __m256i v3 = _mm256_loadu_si256((const __m256i*)(sp + 96u));
+        _mm256_storeu_si256((__m256i*)(dp),        rsx_y16x16_8x_avx2(v0));
+        _mm256_storeu_si256((__m256i*)(dp + 32u),  rsx_y16x16_8x_avx2(v1));
+        _mm256_storeu_si256((__m256i*)(dp + 64u),  rsx_y16x16_8x_avx2(v2));
+        _mm256_storeu_si256((__m256i*)(dp + 96u),  rsx_y16x16_8x_avx2(v3));
+    }
     for (; x + 16u <= n; x += 16u) {
         const u8* sp = s + (size_t)x * 4u;
         u8* dp = d + (size_t)x * 4u;
@@ -2122,6 +2134,18 @@ static void rsx_decode_linear_depth24_span(const rsx_tex_layout* tl, u8* d,
     (void)tl;
     u32 x = 0;
 #ifdef RSX_TEX_AVX2
+    for (; x + 32u <= n; x += 32u) {
+        const u8* sp = s + (size_t)x * 4u;
+        u8* dp = d + (size_t)x * 4u;
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(sp));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(sp + 32u));
+        const __m256i v2 = _mm256_loadu_si256((const __m256i*)(sp + 64u));
+        const __m256i v3 = _mm256_loadu_si256((const __m256i*)(sp + 96u));
+        _mm256_storeu_si256((__m256i*)(dp),        rsx_depth24_8x_avx2(v0));
+        _mm256_storeu_si256((__m256i*)(dp + 32u),  rsx_depth24_8x_avx2(v1));
+        _mm256_storeu_si256((__m256i*)(dp + 64u),  rsx_depth24_8x_avx2(v2));
+        _mm256_storeu_si256((__m256i*)(dp + 96u),  rsx_depth24_8x_avx2(v3));
+    }
     for (; x + 16u <= n; x += 16u) {
         const u8* sp = s + (size_t)x * 4u;
         u8* dp = d + (size_t)x * 4u;

@@ -305,6 +305,7 @@ float s_halton_px[64][2];
 float s_halton_ndc[64][2];
 int s_halton_ready = 0;
 uint32_t s_ndc_w = 0, s_ndc_h = 0;
+float s_ndc_jx = 0.0f, s_ndc_jy = 0.0f;  /* current phase's NDC jitter, cached for per-draw use */
 uint32_t s_rec_jidx = 0;                 /* presented frames handed off so far (record side) */
 uint32_t s_rec_jphase = 0;               /* s_rec_jidx % s_jphases, updated once per presented frame */
 void init_halton_px()
@@ -319,14 +320,17 @@ void init_halton_px()
 void ensure_jitter_ndc()
 {
     init_halton_px();
-    if (s_ndc_w == s_render_w && s_ndc_h == s_render_h) return;
-    const float fw = (float)s_render_w, fh = (float)s_render_h;
-    for (int i = 0; i < 64; i++) {
-        s_halton_ndc[i][0] = 2.0f * s_halton_px[i][0] / fw;
-        s_halton_ndc[i][1] = -2.0f * s_halton_px[i][1] / fh;
+    if (s_ndc_w != s_render_w || s_ndc_h != s_render_h) {
+        const float fw = (float)s_render_w, fh = (float)s_render_h;
+        for (int i = 0; i < 64; i++) {
+            s_halton_ndc[i][0] = 2.0f * s_halton_px[i][0] / fw;
+            s_halton_ndc[i][1] = -2.0f * s_halton_px[i][1] / fh;
+        }
+        s_ndc_w = s_render_w;
+        s_ndc_h = s_render_h;
     }
-    s_ndc_w = s_render_w;
-    s_ndc_h = s_render_h;
+    s_ndc_jx = s_halton_ndc[s_rec_jphase][0];
+    s_ndc_jy = s_halton_ndc[s_rec_jphase][1];
 }
 inline void jitter_px_idx(uint32_t idx, float* jx, float* jy)
 {
@@ -355,7 +359,9 @@ struct ZetaVotes {
     uint32_t inline_n = 0;
     std::vector<Entry> overflow;
     void add(uint32_t off) {
-        for (uint32_t i = 0; i < inline_n; i++)
+        /* the main depth surface is almost always the first entry */
+        if (inline_n != 0u && inline_e[0].off == off) { inline_e[0].count++; return; }
+        for (uint32_t i = 1; i < inline_n; i++)
             if (inline_e[i].off == off) { inline_e[i].count++; return; }
         if (inline_n < 16) { inline_e[inline_n++] = { off, 1u }; return; }
         for (auto& e : overflow)
@@ -558,6 +564,14 @@ void cam_note(const rsx_dlss_draw_info* di)
     }
 }
 
+DLSS_NOINLINE DLSS_COLD void log_cam_finish(int cam_valid, int delta_valid, const float* delta,
+                                            size_t bn, size_t nd)
+{
+    fprintf(stderr, "[DLSS] camera: %s, moved %s (%.2f %.2f %.2f cm; %zu of %zu matched objects agree)%c",
+            cam_valid ? "found" : "NOT found", delta_valid ? "ok" : "UNKNOWN",
+            delta[0], delta[1], delta[2], bn, nd, 10);
+}
+
 /* The frame's camera and its movement since the previous presented frame. */
 void cam_finish(Batch& b)
 {
@@ -644,10 +658,7 @@ void cam_finish(Batch& b)
             const int do_log = nlog < 12 || nlog == nlog_next;
             if (nlog == nlog_next) nlog_next += 600;
             nlog++;
-            if (do_log)
-                fprintf(stderr, "[DLSS] camera: %s, moved %s (%.2f %.2f %.2f cm; %zu of %zu matched objects agree)%c",
-                        b.cam_valid ? "found" : "NOT found", b.delta_valid ? "ok" : "UNKNOWN",
-                        b.delta[0], b.delta[1], b.delta[2], bn, nd, 10);
+            if (do_log) log_cam_finish(b.cam_valid, b.delta_valid, b.delta, bn, nd);
         }
     }
     s_obj_prev.swap(s_obj_cur); s_obj_cur.clear();
@@ -764,13 +775,25 @@ ID3D12Resource* make_tex(DXGI_FORMAT fmt, uint32_t w, uint32_t h, D3D12_RESOURCE
     "  if (pos.x < 0 || pos.y < 0 || pos.x >= dims.x || pos.y >= dims.y) return float2(-1, 0);\n" \
     "  int2 i = (int2)floor(pos - 0.5);\n" \
     "  const int2 imax = int2(dims.xy) - 1;\n" \
+    "  const int2 i0 = clamp(i, int2(0, 0), imax);\n" \
+    "  const int2 i1 = clamp(i + int2(1, 1), int2(0, 0), imax);\n" \
     "  float2 b = float2(1e9, 0);\n" \
-    "  [unroll] for (int k = 0; k < 4; k++) {\n" \
-    "    float zp = pz.Load(int3(clamp(i + int2(k & 1, k >> 1), int2(0, 0), imax), 0));\n" \
-    "    float s = (zq - zp) / max(1.0 - zp, 1e-7);\n" \
-    "    float a = abs(s);\n" \
-    "    if (a < b.x) b = float2(a, s);\n" \
-    "  }\n" \
+    "  float zp0 = pz.Load(int3(i0.x, i0.y, 0));\n" \
+    "  float s0 = (zq - zp0) / max(1.0 - zp0, 1e-7);\n" \
+    "  float a0 = abs(s0);\n" \
+    "  if (a0 < b.x) b = float2(a0, s0);\n" \
+    "  float zp1 = pz.Load(int3(i1.x, i0.y, 0));\n" \
+    "  float s1 = (zq - zp1) / max(1.0 - zp1, 1e-7);\n" \
+    "  float a1 = abs(s1);\n" \
+    "  if (a1 < b.x) b = float2(a1, s1);\n" \
+    "  float zp2 = pz.Load(int3(i0.x, i1.y, 0));\n" \
+    "  float s2 = (zq - zp2) / max(1.0 - zp2, 1e-7);\n" \
+    "  float a2 = abs(s2);\n" \
+    "  if (a2 < b.x) b = float2(a2, s2);\n" \
+    "  float zp3 = pz.Load(int3(i1.x, i1.y, 0));\n" \
+    "  float s3 = (zq - zp3) / max(1.0 - zp3, 1e-7);\n" \
+    "  float a3 = abs(s3);\n" \
+    "  if (a3 < b.x) b = float2(a3, s3);\n" \
     "  return b;\n" \
     "}\n" \
     /* camera reprojection of the pixel id (depth z): .xy motion (px, last frame - this frame, unjittered), .z the  \
@@ -873,14 +896,18 @@ const char* kCSMerge =
     "  float fx = p.x - pf.x, fy = p.y - pf.y;\n"
     "  const float wx0 = 1.0 - fx, wx1 = fx, wy0 = 1.0 - fy, wy1 = fy;\n"
     "  const int2 imax = int2(dims.xy) - 1;\n"
-    "  float a = 0.0; float3 c = 0.0;\n"
-    "  [unroll] for (int k = 0; k < 4; k++) {\n"
-    "    int2 t = clamp(i + int2(k & 1, k >> 1), int2(0, 0), imax);\n"
-    "    float w = ((k & 1) ? wx1 : wx0) * ((k >> 1) ? wy1 : wy0);\n"
-    "    float4 s = sc.Load(int3(t, 0)), h = hu.Load(int3(t, 0));\n"
-    "    a += any(abs(s.rgb - h.rgb) > 0.5 / 255.0) ? w : 0.0;\n"
-    "    c += w * h.rgb;\n"
-    "  }\n"
+    "  const int2 i0 = clamp(i, int2(0, 0), imax);\n"
+    "  const int2 i1 = clamp(i + int2(1, 1), int2(0, 0), imax);\n"
+    "  const float w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;\n"
+    "  float a = 0.0; float3 c = 0.0; float4 s, h;\n"
+    "  s = sc.Load(int3(i0.x, i0.y, 0)); h = hu.Load(int3(i0.x, i0.y, 0));\n"
+    "  a += any(abs(s.rgb - h.rgb) > 0.5 / 255.0) ? w00 : 0.0; c += w00 * h.rgb;\n"
+    "  s = sc.Load(int3(i1.x, i0.y, 0)); h = hu.Load(int3(i1.x, i0.y, 0));\n"
+    "  a += any(abs(s.rgb - h.rgb) > 0.5 / 255.0) ? w10 : 0.0; c += w10 * h.rgb;\n"
+    "  s = sc.Load(int3(i0.x, i1.y, 0)); h = hu.Load(int3(i0.x, i1.y, 0));\n"
+    "  a += any(abs(s.rgb - h.rgb) > 0.5 / 255.0) ? w01 : 0.0; c += w01 * h.rgb;\n"
+    "  s = sc.Load(int3(i1.x, i1.y, 0)); h = hu.Load(int3(i1.x, i1.y, 0));\n"
+    "  a += any(abs(s.rgb - h.rgb) > 0.5 / 255.0) ? w11 : 0.0; c += w11 * h.rgb;\n"
     "  if (a > 0.0) o[id.xy] = float4(a >= 1.0 ? c : lerp(o[id.xy].rgb, c, a), 1);\n"
     "}\n";
 
@@ -897,12 +924,14 @@ const char* kCSBlit =
     "  float fx = p.x - pf.x, fy = p.y - pf.y;\n"
     "  const float wx0 = 1.0 - fx, wx1 = fx, wy0 = 1.0 - fy, wy1 = fy;\n"
     "  const int2 imax = int2(dims.xy) - 1;\n"
+    "  const int2 i0 = clamp(i, int2(0, 0), imax);\n"
+    "  const int2 i1 = clamp(i + int2(1, 1), int2(0, 0), imax);\n"
+    "  const float w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;\n"
     "  float3 c = 0.0;\n"
-    "  [unroll] for (int k = 0; k < 4; k++) {\n"
-    "    int2 t = clamp(i + int2(k & 1, k >> 1), int2(0, 0), imax);\n"
-    "    float w = ((k & 1) ? wx1 : wx0) * ((k >> 1) ? wy1 : wy0);\n"
-    "    c += w * hu.Load(int3(t, 0)).rgb;\n"
-    "  }\n"
+    "  c += w00 * hu.Load(int3(i0.x, i0.y, 0)).rgb;\n"
+    "  c += w10 * hu.Load(int3(i1.x, i0.y, 0)).rgb;\n"
+    "  c += w01 * hu.Load(int3(i0.x, i1.y, 0)).rgb;\n"
+    "  c += w11 * hu.Load(int3(i1.x, i1.y, 0)).rgb;\n"
     "  o[id.xy] = float4(c, 1);\n"
     "}\n";
 
@@ -1286,10 +1315,10 @@ int rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, uint
 void rsx_dlss_jitter_ndc(float* dx, float* dy)
 {
     if (DLSS_UNLIKELY((s_hot_bits.load(std::memory_order_acquire) & kHotJitter) == 0u)) return;
-    if (DLSS_UNLIKELY(((s_ndc_w ^ s_render_w) | (s_ndc_h ^ s_render_h)) != 0u)) ensure_jitter_ndc();
-    const uint32_t idx = s_rec_jphase;
-    *dx += s_halton_ndc[idx][0];              /* geometry moves +jx px right ...  */
-    *dy += s_halton_ndc[idx][1];              /* ... and +jy px down (NDC y is up) */
+    /* ensure_jitter_ndc() ran for this render size before kHotJitter was set;
+     * the phase's NDC pair is cached so this per-draw hook is just two adds. */
+    *dx += s_ndc_jx;                          /* geometry moves +jx px right ...  */
+    *dy += s_ndc_jy;                          /* ... and +jy px down (NDC y is up) */
 }
 
 void rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies)
@@ -1328,6 +1357,8 @@ void rsx_dlss_handoff(int present)
     if (present) {
         s_rec_jidx++;
         if (++s_rec_jphase >= s_jphases) s_rec_jphase = 0;
+        s_ndc_jx = s_halton_ndc[s_rec_jphase][0];
+        s_ndc_jy = s_halton_ndc[s_rec_jphase][1];
         s_rec = Batch();
         s_zeta_votes.clear();
     }

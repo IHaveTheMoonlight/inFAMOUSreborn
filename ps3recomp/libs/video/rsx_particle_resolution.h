@@ -21,8 +21,10 @@ static RSX_PARTICLE_INLINE void rsx_particle_size(unsigned* w, unsigned* h, int 
 {
     /* opt-in: disabled is the common case */
     if (RSX_PARTICLE_LIKELY(!enabled)) return;
-    if (RSX_PARTICLE_UNLIKELY(((display_w ^ 1280u) | (display_h ^ 720u) |
-                               (*w ^ 512u) | (*h ^ 288u)) != 0u)) return;
+    /* Check the half-res target size first: it rejects most enabled calls
+     * without touching the (normally 1280x720) display check. */
+    if (RSX_PARTICLE_UNLIKELY(((*w ^ 512u) | (*h ^ 288u)) != 0u)) return;
+    if (RSX_PARTICLE_UNLIKELY(((display_w ^ 1280u) | (display_h ^ 720u)) != 0u)) return;
     *w = 1280u;
     *h = 720u;
 }

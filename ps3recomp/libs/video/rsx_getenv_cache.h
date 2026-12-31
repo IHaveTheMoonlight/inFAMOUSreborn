@@ -108,11 +108,11 @@ static RSX_GETENV_NOINLINE char* rsx_env_lookup_slow(const char* name, unsigned 
 
 static RSX_GETENV_INLINE char* rsx_cached_getenv(const char* name)
 {
-    /* Multiplicative hash over the whole pointer, using the high product bits:
+    /* Multiplicative hash over the pointer, using the high product bits:
      * string literals in a translation unit sit close together, so mixing the
-     * full address spreads them much better than the low 10 address bits. */
+     * address spreads them much better than the low 10 address bits. */
     const uint32_t h = (uint32_t)(uintptr_t)name * UINT32_C(2654435761);
-    const unsigned start = (unsigned)(h >> 22) & (RSX_GETENV_CACHE_SIZE - 1u);
+    const unsigned start = (unsigned)(h >> 22);   /* top 10 bits of the 32-bit product */
     struct RsxEnvEntry* const e = &rsx_env_entries[start];
     const char* const kk = rsx_env_load_key(&e->key);
     if (RSX_GETENV_LIKELY(kk == name)) {

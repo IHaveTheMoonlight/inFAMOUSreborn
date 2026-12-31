@@ -62,6 +62,14 @@ static __forceinline int evt_cas64(volatile uint64_t* p, uint64_t* exp, uint64_t
 #  define EVT_CAS64(p, e, d)       __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
 #endif
 
+#if defined(_MSC_VER)
+#  define EVT_NOINLINE __declspec(noinline)
+#  define EVT_COLD     __declspec(noinline)
+#else
+#  define EVT_NOINLINE __attribute__((noinline))
+#  define EVT_COLD     __attribute__((noinline, cold))
+#endif
+
 static inline uint64_t evt_atomic_or64(uint64_t* p, uint64_t v)
 {
     uint64_t old = EVT_LOAD_ACQ64(p);
@@ -171,22 +179,44 @@ void (*g_spurs_kernel_hook)(uint32_t) = 0;
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
-sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
-sys_event_port_info  g_sys_event_ports[SYS_EVENT_PORT_MAX];
-sys_event_flag_info  g_sys_event_flags[SYS_EVENT_FLAG_MAX];
+EVT_ALIGN64 sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
+EVT_ALIGN64 sys_event_port_info  g_sys_event_ports[SYS_EVENT_PORT_MAX];
+EVT_ALIGN64 sys_event_flag_info  g_sys_event_flags[SYS_EVENT_FLAG_MAX];
 
-/* 64-byte-aligned sidecar waiter counts + persistent-init flags: eliminates
- * Zen 2 false sharing and lets event_queue_push / event_flag_set skip
- * futex/condvar wake syscalls when no threads are parked. Native mutex/cond
- * pairs are initialized once per slot and survive queue/flag recycling, just
- * like sys_mutex.c/sys_cond.c. */
-typedef struct evt_waiter_slot {
-    int32_t waiters;
-    int32_t initialized;
-    uint8_t pad[56];
-} evt_waiter_slot;
-static EVT_ALIGN64 evt_waiter_slot s_queue_waiters[SYS_EVENT_QUEUE_MAX];
-static EVT_ALIGN64 evt_waiter_slot s_flag_waiters[SYS_EVENT_FLAG_MAX];
+/* 64-byte-aligned sidecar: each line holds one slot's waiter count +
+ * persistent-init flag, its native mutex and its native condvar on separate
+ * 64B lines. This eliminates Zen 2 false sharing across the public
+ * g_sys_event_queues[] (4208B stride) and g_sys_event_flags[] (120B stride)
+ * arrays, lets event_queue_push / event_flag_set skip futex/condvar wake
+ * syscalls when no threads are parked, and keeps native primitives initialized
+ * once per slot across queue/flag recycling, just like sys_mutex.c/sys_cond.c. */
+#ifdef _WIN32
+typedef CRITICAL_SECTION   evt_lock_t;
+typedef CONDITION_VARIABLE evt_cond_t;
+#else
+typedef pthread_mutex_t    evt_lock_t;
+typedef pthread_cond_t     evt_cond_t;
+#endif
+
+typedef union evt_native_line {
+    evt_lock_t lock;
+    evt_cond_t cv;
+    uint8_t    pad[64];
+} evt_native_line;
+
+typedef struct evt_fast_slot {
+    int32_t         waiters;
+    int32_t         initialized;
+    uint8_t         pad0[56];
+    evt_native_line lock_line;
+    evt_native_line cv_line;
+} evt_fast_slot;
+
+static EVT_ALIGN64 evt_fast_slot s_queue_fast[SYS_EVENT_QUEUE_MAX];
+static EVT_ALIGN64 evt_fast_slot s_flag_fast[SYS_EVENT_FLAG_MAX];
+
+static inline evt_lock_t* evt_lock(evt_fast_slot* s) { return &s->lock_line.lock; }
+static inline evt_cond_t* evt_cond(evt_fast_slot* s) { return &s->cv_line.cv; }
 
 /* O(1) ipc_key -> queue_id hash map (256 slots, 4 KiB total, fits in L1d). */
 #define EVT_KEY_MAP_SIZE 256u
@@ -333,40 +363,40 @@ static inline void evt_deadline_from_usec(uint64_t usec, struct timespec* ts)
 }
 #endif
 
-static void evt_init_queue_locks(sys_event_queue_info* q)
+static EVT_NOINLINE void evt_init_queue_locks(evt_fast_slot* ws)
 {
 #ifdef _WIN32
-    InitializeCriticalSection(&q->lock);
-    InitializeConditionVariable(&q->not_empty);
+    InitializeCriticalSection(evt_lock(ws));
+    InitializeConditionVariable(evt_cond(ws));
 #else
-    pthread_mutex_init(&q->lock, NULL);
+    pthread_mutex_init(evt_lock(ws), NULL);
 #if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
     pthread_condattr_t cattr;
     pthread_condattr_init(&cattr);
     pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-    pthread_cond_init(&q->not_empty, &cattr);
+    pthread_cond_init(evt_cond(ws), &cattr);
     pthread_condattr_destroy(&cattr);
 #else
-    pthread_cond_init(&q->not_empty, NULL);
+    pthread_cond_init(evt_cond(ws), NULL);
 #endif
 #endif
 }
 
-static void evt_init_flag_locks(sys_event_flag_info* f)
+static EVT_NOINLINE void evt_init_flag_locks(evt_fast_slot* ws)
 {
 #ifdef _WIN32
-    InitializeCriticalSection(&f->lock);
-    InitializeConditionVariable(&f->cv);
+    InitializeCriticalSection(evt_lock(ws));
+    InitializeConditionVariable(evt_cond(ws));
 #else
-    pthread_mutex_init(&f->lock, NULL);
+    pthread_mutex_init(evt_lock(ws), NULL);
 #if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
     pthread_condattr_t cattr;
     pthread_condattr_init(&cattr);
     pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-    pthread_cond_init(&f->cv, &cattr);
+    pthread_cond_init(evt_cond(ws), &cattr);
     pthread_condattr_destroy(&cattr);
 #else
-    pthread_cond_init(&f->cv, NULL);
+    pthread_cond_init(evt_cond(ws), NULL);
 #endif
 #endif
 }
@@ -406,18 +436,18 @@ uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size)
     s_queue_alloc_hint = (slot + 1) & (SYS_EVENT_QUEUE_MAX - 1);
 
     sys_event_queue_info* q = &g_sys_event_queues[slot];
-    evt_waiter_slot* ws = &s_queue_waiters[slot];
+    evt_fast_slot* ws = &s_queue_fast[slot];
     if (!ws->initialized) {
-        evt_init_queue_locks(q);
+        evt_init_queue_locks(ws);
         ws->initialized = 1;
     }
 
     /* Only the small metadata area is reset; the 4 KiB event ring and the
      * persistent host lock/condvar are deliberately left untouched. */
 #ifdef _WIN32
-    EnterCriticalSection(&q->lock);
+    EnterCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(evt_lock(ws));
 #endif
     ws->waiters = 0;
     q->protocol = 0;
@@ -431,9 +461,9 @@ uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size)
     q->cancelled = 0;
     EVT_STORE_REL32(&q->active, 1);
 #ifdef _WIN32
-    LeaveCriticalSection(&q->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_unlock(&q->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
 
     evt_key_map_insert(key, (uint32_t)(slot + 1));
@@ -479,16 +509,16 @@ int64_t sys_event_queue_create(ppu_context* ctx)
     s_queue_alloc_hint = (slot + 1) & (SYS_EVENT_QUEUE_MAX - 1);
 
     sys_event_queue_info* q = &g_sys_event_queues[slot];
-    evt_waiter_slot* ws = &s_queue_waiters[slot];
+    evt_fast_slot* ws = &s_queue_fast[slot];
     if (!ws->initialized) {
-        evt_init_queue_locks(q);
+        evt_init_queue_locks(ws);
         ws->initialized = 1;
     }
 
 #ifdef _WIN32
-    EnterCriticalSection(&q->lock);
+    EnterCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(evt_lock(ws));
 #endif
     ws->waiters = 0;
     q->protocol = proto;
@@ -502,9 +532,9 @@ int64_t sys_event_queue_create(ppu_context* ctx)
     q->cancelled = 0;
     EVT_STORE_REL32(&q->active, 1);
 #ifdef _WIN32
-    LeaveCriticalSection(&q->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_unlock(&q->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
 
     uint32_t queue_id = (uint32_t)(slot + 1);
@@ -529,21 +559,22 @@ int64_t sys_event_queue_destroy(ppu_context* ctx)
     evt_table_lock();
 
     sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
+    evt_fast_slot* ws = &s_queue_fast[queue_id - 1];
     if (!EVT_LOAD_ACQ32(&q->active)) {
         evt_table_unlock();
         return (evt_env_mask() & EVT_ENV_YDKJ_EVT_LENIENT) ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;
     }
 
 #ifdef _WIN32
-    EnterCriticalSection(&q->lock);
+    EnterCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(evt_lock(ws));
 #endif
-    if (EVT_UNLIKELY(s_queue_waiters[queue_id - 1].waiters > 0)) {
+    if (EVT_UNLIKELY(ws->waiters > 0)) {
 #ifdef _WIN32
-        LeaveCriticalSection(&q->lock);
+        LeaveCriticalSection(evt_lock(ws));
 #else
-        pthread_mutex_unlock(&q->lock);
+        pthread_mutex_unlock(evt_lock(ws));
 #endif
         evt_table_unlock();
         return (int64_t)(int32_t)CELL_EBUSY;
@@ -551,9 +582,9 @@ int64_t sys_event_queue_destroy(ppu_context* ctx)
     uint64_t old_key = q->key;
     EVT_STORE_REL32(&q->active, 0);
 #ifdef _WIN32
-    LeaveCriticalSection(&q->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_unlock(&q->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
     evt_key_map_remove(old_key, queue_id);
 
@@ -575,25 +606,26 @@ void sys_event_queue_uncancel_by_id(uint32_t queue_id)
 {
     if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX) return;
     sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
+    evt_fast_slot* ws = &s_queue_fast[queue_id - 1];
     if (!EVT_LOAD_ACQ32(&q->active) || !q->cancelled) return;
 #ifdef _WIN32
-    EnterCriticalSection(&q->lock);
+    EnterCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(evt_lock(ws));
 #endif
     if (!EVT_LOAD_RLX32(&q->active)) {
 #ifdef _WIN32
-        LeaveCriticalSection(&q->lock);
+        LeaveCriticalSection(evt_lock(ws));
 #else
-        pthread_mutex_unlock(&q->lock);
+        pthread_mutex_unlock(evt_lock(ws));
 #endif
         return;
     }
     q->cancelled = 0;
 #ifdef _WIN32
-    LeaveCriticalSection(&q->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_unlock(&q->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
     fprintf(stderr, "[evt] queue %u un-cancelled (producer attached again)\n", queue_id);
 }
@@ -602,64 +634,42 @@ void sys_event_queue_cancel_by_id(uint32_t queue_id)
 {
     if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX) return;
     sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
+    evt_fast_slot* ws = &s_queue_fast[queue_id - 1];
     if (!EVT_LOAD_ACQ32(&q->active)) return;
 
 #ifdef _WIN32
-    EnterCriticalSection(&q->lock);
+    EnterCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(evt_lock(ws));
 #endif
     if (!EVT_LOAD_RLX32(&q->active)) {
 #ifdef _WIN32
-        LeaveCriticalSection(&q->lock);
+        LeaveCriticalSection(evt_lock(ws));
 #else
-        pthread_mutex_unlock(&q->lock);
+        pthread_mutex_unlock(evt_lock(ws));
 #endif
         return;
     }
     q->cancelled = 1;
-    if (s_queue_waiters[queue_id - 1].waiters > 0) {
+    if (ws->waiters > 0) {
 #ifdef _WIN32
-        WakeAllConditionVariable(&q->not_empty);   /* every waiter, not one */
+        WakeAllConditionVariable(evt_cond(ws));   /* every waiter, not one */
 #else
-        pthread_cond_broadcast(&q->not_empty);
+        pthread_cond_broadcast(evt_cond(ws));
 #endif
     }
 #ifdef _WIN32
-    LeaveCriticalSection(&q->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_unlock(&q->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
     fprintf(stderr, "[evt] queue %u cancelled (producer gone) -- waiters released\n",
             queue_id);
 }
 
-int64_t sys_event_queue_receive(ppu_context* ctx)
+static EVT_COLD void evt_queue_recv_diag(ppu_context* ctx, uint32_t queue_id,
+                                          uint64_t timeout_us, uint32_t env)
 {
-    uint32_t queue_id    = LV2_ARG_U32(ctx, 0);
-    uint32_t event_addr  = LV2_ARG_PTR(ctx, 1);
-    uint64_t timeout_us  = LV2_ARG_U64(ctx, 2);
-    uint32_t env         = evt_env_mask();
-    /* v59 audio: the thread that waits on a cellAudio notify queue is the game's audio loop
-     * (it refills the block just ahead of the read index every 5.33 ms). At normal host
-     * priority it woke late whenever the frame was busy -> missed blocks = stutter. Boost it
-     * once to HIGHEST (it sleeps between events, so it cannot starve anything). AUDIO_BOOST=0 off. */
-#ifdef _WIN32
-    { static __declspec(thread) int t_boosted = 0;
-      if (!t_boosted && queue_id >= 1 && queue_id <= SYS_EVENT_QUEUE_MAX) {
-          extern int cellAudio_is_notify_key(uint64_t key);
-          static int on = -1; if (on < 0) { const char* e = getenv("AUDIO_BOOST"); on = (e && *e == '0') ? 0 : 1; }
-          if (on && g_sys_event_queues[queue_id - 1].active && cellAudio_is_notify_key(g_sys_event_queues[queue_id - 1].key)) {
-              t_boosted = 1;
-              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-              fprintf(stderr, "[cellAudio] audio loop thread (guest tid %llu, queue %u) boosted to HIGHEST\n",
-                      (unsigned long long)ctx->thread_id, queue_id);
-          } } }
-#endif
-    /* PPU_THREADGATE: the creating thread is now blocking -> workers may run
-     * (PS3 priority semantics). Their job objects are fully initialized by now. */
-    { extern void ydkj_release_pending_threads(void); ydkj_release_pending_threads(); }
-    if (EVT_UNLIKELY(env & EVT_ENV_RECV_DIAG)) {
     if (EVT_UNLIKELY(env & EVT_ENV_VERBOSE))
         fprintf(stderr, "[WAIT] event_queue_receive(q=%u timeout=%llu) tid=%llu cia=0x%08X lr=0x%08X\n",
                 queue_id, (unsigned long long)timeout_us,
@@ -677,58 +687,39 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
             ppu_dump_guest_stack(ctx, tag);
         }
     }
-    }
+}
 
-    /* A guest that receives on a queue id it never initialised gets ESRCH
-     * straight back and, if it does not check, spins on it. That is the
-     * guest's bug, but returning instantly makes it ours: GT5P's Job Manager
-     * handler hit this and issued 2,323,673 receives in a 45-second boot,
-     * pinning a core and starving the very threads that would have made
-     * progress. Yield before answering -- it costs a mis-behaving caller
-     * nothing it was entitled to, and stops one bad loop deciding how much
-     * CPU every other thread gets. */
-    if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX) {
+static EVT_COLD void evt_queue_invalid_id_yield(ppu_context* ctx, uint32_t queue_id)
+{
 #ifdef _WIN32
-        SwitchToThread();
+    SwitchToThread();
 #else
-        sched_yield();
+    sched_yield();
 #endif
     /* WAITBT_EVERY=<n>: the same dump, but every nth wait per (tid,queue)
      * instead of once. The one-shot above names where a thread FIRST parks,
      * which is a boot-time answer; when a title runs for a while and then stops
      * doing something, the question is where it is parked at the END, and the
      * last dump in the log answers that. */
-    { static int every = -1;
-      if (every < 0) { const char* e = getenv("WAITBT_EVERY"); every = e ? atoi(e) : 0; }
-      if (every > 0) {
-          static unsigned n[8][8] = {{0}};
-          unsigned t = (unsigned)ctx->thread_id & 7, qk = queue_id & 7;
-          if ((n[t][qk]++ % (unsigned)every) == 0) {
-              extern void ppu_dump_guest_stack(ppu_context*, const char*);
-              char tag[64];
-              snprintf(tag, sizeof tag, "wait#%u tid=%u q=%u",
-                       n[t][qk] - 1u, t, queue_id);
-              ppu_dump_guest_stack(ctx, tag);
-          }
-      } }
-
-    if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX)
-        return (int64_t)(int32_t)CELL_ESRCH;
+    static int every = -1;
+    if (every < 0) { const char* e = getenv("WAITBT_EVERY"); every = e ? atoi(e) : 0; }
+    if (every > 0) {
+        static unsigned n[8][8] = {{0}};
+        unsigned t = (unsigned)ctx->thread_id & 7, qk = queue_id & 7;
+        if ((n[t][qk]++ % (unsigned)every) == 0) {
+            extern void ppu_dump_guest_stack(ppu_context*, const char*);
+            char tag[64];
+            snprintf(tag, sizeof tag, "wait#%u tid=%u q=%u",
+                     n[t][qk] - 1u, t, queue_id);
+            ppu_dump_guest_stack(ctx, tag);
+        }
     }
+}
 
-    sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
-    if (EVT_UNLIKELY(!EVT_LOAD_ACQ32(&q->active))) {
-#ifdef _WIN32
-        SwitchToThread();
-#else
-        sched_yield();
-#endif
-        return (int64_t)(int32_t)CELL_ESRCH;
-    }
-
-    if (EVT_UNLIKELY(env & (EVT_ENV_YDKJ_SPUTASK | EVT_ENV_YDKJ_SPURS_READY |
-                            EVT_ENV_YDKJ_FAKECOMPLETE | EVT_ENV_YDKJ_HLE_DRAW |
-                            EVT_ENV_YDKJ_Q23STACK))) {
+static EVT_COLD int evt_queue_recv_ydkj_shim(uint32_t queue_id, uint32_t event_addr,
+                                             uint64_t timeout_us, uint32_t env,
+                                             sys_event_queue_info* q)
+{
     if (EVT_UNLIKELY(env & EVT_ENV_YDKJ_SPUTASK) && timeout_us == 0 && g_ydkj_spurs_ctx_ea) {
         static int s_fired = 0;
         if (!s_fired) {
@@ -759,7 +750,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
             }
             fprintf(stderr, "[ydkj] SPURS_READY: synthesized ready event on q=%u (#%d)\n",
                     queue_id, s_fire[queue_id]);
-            return CELL_OK;
+            return 1;
         }
     }
 
@@ -767,7 +758,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         if (event_addr != 0) {
             memset(vm_to_host(event_addr), 0, 32);
         }
-        return CELL_OK;
+        return 1;
     }
     if (EVT_UNLIKELY(env & EVT_ENV_YDKJ_HLE_DRAW) && queue_id == 1 && timeout_us == 0 && EVT_LOAD_RLX32(&q->count) == 0) {
         static int s_n1 = 0;
@@ -775,7 +766,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
             if (event_addr != 0) {
                 memset(vm_to_host(event_addr), 0, 32);
             }
-            return CELL_OK;
+            return 1;
         }
     }
     if (EVT_UNLIKELY((env & EVT_ENV_YDKJ_Q23STACK) && (queue_id == 2 || queue_id == 3))) {
@@ -789,33 +780,123 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         }
 #endif
     }
+    return 0;
+}
+
+static EVT_COLD void evt_queue_recv_trace(uint32_t queue_id, const sys_event_t* evt)
+{
+    static int _r = 0;
+    if (EVT_LOAD_RLX32(&_r) < 60 && EVT_FADD_I32(&_r, 1) < 60)
+        fprintf(stderr,
+            "[RECV] q=%u source=0x%llX data1=0x%llX data2=0x%llX\n", queue_id,
+            (unsigned long long)evt->source, (unsigned long long)evt->data1,
+            (unsigned long long)evt->data2);
+}
+
+static EVT_COLD void evt_queue_recv_sel_trace(ppu_context* ctx, uint32_t queue_id,
+                                               int32_t q_count_after,
+                                               const sys_event_t* evt)
+{
+    static int _r = 0;
+    if (EVT_LOAD_RLX32(&_r) < 64) {
+        int prev = EVT_FADD_I32(&_r, 1);
+        if (prev < 64)
+            fprintf(stderr, "[evt] q=%u receive RETURNED to tid=%llu: src=0x%llX d1=0x%llX d2=0x%llX d3=0x%llX (qcount now %u)\n",
+                    queue_id,
+                    (unsigned long long)ctx->thread_id, (unsigned long long)evt->source,
+                    (unsigned long long)evt->data1, (unsigned long long)evt->data2,
+                    (unsigned long long)evt->data3, (unsigned)q_count_after);
+        if (prev >= 63) EVT_STORE_RLX32(&s_ps3_evt_recv_sel, 0);
+    }
+}
+
+int64_t sys_event_queue_receive(ppu_context* ctx)
+{
+    uint32_t queue_id    = LV2_ARG_U32(ctx, 0);
+    uint32_t event_addr  = LV2_ARG_PTR(ctx, 1);
+    uint64_t timeout_us  = LV2_ARG_U64(ctx, 2);
+    uint32_t env         = evt_env_mask();
+    /* v59 audio: the thread that waits on a cellAudio notify queue is the game's audio loop
+     * (it refills the block just ahead of the read index every 5.33 ms). At normal host
+     * priority it woke late whenever the frame was busy -> missed blocks = stutter. Boost it
+     * once to HIGHEST (it sleeps between events, so it cannot starve anything). AUDIO_BOOST=0 off. */
+#ifdef _WIN32
+    { static __declspec(thread) int t_boosted = 0;
+      if (!t_boosted && queue_id >= 1 && queue_id <= SYS_EVENT_QUEUE_MAX) {
+          extern int cellAudio_is_notify_key(uint64_t key);
+          static int on = -1; if (on < 0) { const char* e = getenv("AUDIO_BOOST"); on = (e && *e == '0') ? 0 : 1; }
+          if (on && g_sys_event_queues[queue_id - 1].active && cellAudio_is_notify_key(g_sys_event_queues[queue_id - 1].key)) {
+              t_boosted = 1;
+              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+              fprintf(stderr, "[cellAudio] audio loop thread (guest tid %llu, queue %u) boosted to HIGHEST\n",
+                      (unsigned long long)ctx->thread_id, queue_id);
+          } } }
+#endif
+    if (EVT_UNLIKELY(env & EVT_ENV_RECV_DIAG))
+        evt_queue_recv_diag(ctx, queue_id, timeout_us, env);
+
+    /* A guest that receives on a queue id it never initialised gets ESRCH
+     * straight back and, if it does not check, spins on it. That is the
+     * guest's bug, but returning instantly makes it ours: GT5P's Job Manager
+     * handler hit this and issued 2,323,673 receives in a 45-second boot,
+     * pinning a core and starving the very threads that would have made
+     * progress. Yield before answering -- it costs a mis-behaving caller
+     * nothing it was entitled to, and stops one bad loop deciding how much
+     * CPU every other thread gets. */
+    if (EVT_UNLIKELY(queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX)) {
+        evt_queue_invalid_id_yield(ctx, queue_id);
+        return (int64_t)(int32_t)CELL_ESRCH;
     }
 
-    if (timeout_us == 0 && EVT_LOAD_RLX32(&q->count) == 0) {
-        extern int spu_dispatch_frame_by_queue(uint32_t, uint32_t);
-        spu_dispatch_frame_by_queue(queue_id, 0);
+    sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
+    if (EVT_UNLIKELY(!EVT_LOAD_ACQ32(&q->active))) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+        return (int64_t)(int32_t)CELL_ESRCH;
+    }
+
+    if (EVT_UNLIKELY(env & (EVT_ENV_YDKJ_SPUTASK | EVT_ENV_YDKJ_SPURS_READY |
+                            EVT_ENV_YDKJ_FAKECOMPLETE | EVT_ENV_YDKJ_HLE_DRAW |
+                            EVT_ENV_YDKJ_Q23STACK))) {
+        if (evt_queue_recv_ydkj_shim(queue_id, event_addr, timeout_us, env, q))
+            return CELL_OK;
+    }
+
+    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&q->count) == 0)) {
+        /* PPU_THREADGATE: the creating thread is about to block -> workers may
+         * run (PS3 priority semantics). Their job objects are fully initialized
+         * by now; non-blocking receives skip this entirely. */
+        extern void ydkj_release_pending_threads(void);
+        ydkj_release_pending_threads();
+        if (timeout_us == 0) {
+            extern int spu_dispatch_frame_by_queue(uint32_t, uint32_t);
+            spu_dispatch_frame_by_queue(queue_id, 0);
+        }
     }
 
     int32_t q_count_after = 0;
-    evt_waiter_slot* ws = &s_queue_waiters[queue_id - 1];
+    evt_fast_slot* ws = &s_queue_fast[queue_id - 1];
 #ifdef _WIN32
-    EnterCriticalSection(&q->lock);
+    EnterCriticalSection(evt_lock(ws));
 
     if (timeout_us == 0) {
         if (q->count == 0 && q->active && !q->cancelled) {
             ws->waiters++;
             while (q->count == 0 && q->active && !q->cancelled) {
-                SleepConditionVariableCS(&q->not_empty, &q->lock, INFINITE);
+                SleepConditionVariableCS(evt_cond(ws), evt_lock(ws), INFINITE);
             }
             ws->waiters--;
         }
         if (q->count == 0 && q->cancelled) {
-            LeaveCriticalSection(&q->lock);
+            LeaveCriticalSection(evt_lock(ws));
             return (int64_t)(int32_t)CELL_ECANCELED;
         }
     } else if (timeout_us < 1000) {
         if (q->count == 0 || !q->active) {
-            LeaveCriticalSection(&q->lock);
+            LeaveCriticalSection(evt_lock(ws));
             return (int64_t)(int32_t)CELL_ETIMEDOUT;
         }
     } else {
@@ -823,10 +904,10 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         if (q->count == 0 && q->active && !q->cancelled) {
             ws->waiters++;
             while (q->count == 0 && q->active && !q->cancelled) {
-                if (!SleepConditionVariableCS(&q->not_empty, &q->lock, ms)) {
+                if (!SleepConditionVariableCS(evt_cond(ws), evt_lock(ws), ms)) {
                     if (GetLastError() == ERROR_TIMEOUT) {
                         ws->waiters--;
-                        LeaveCriticalSection(&q->lock);
+                        LeaveCriticalSection(evt_lock(ws));
                         return (int64_t)(int32_t)CELL_ETIMEDOUT;
                     }
                 }
@@ -836,11 +917,11 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     }
 
     if (q->count == 0 && q->cancelled) {
-        LeaveCriticalSection(&q->lock);
+        LeaveCriticalSection(evt_lock(ws));
         return (int64_t)(int32_t)CELL_ECANCELED;
     }
     if (!q->active || q->count == 0) {
-        LeaveCriticalSection(&q->lock);
+        LeaveCriticalSection(evt_lock(ws));
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
@@ -849,15 +930,15 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     q_count_after = q->count - 1;
     EVT_STORE_RLX32(&q->count, q_count_after);
 
-    LeaveCriticalSection(&q->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(evt_lock(ws));
 
     if (timeout_us == 0) {
         if (q->count == 0 && q->active && !q->cancelled) {
             ws->waiters++;
             while (q->count == 0 && q->active && !q->cancelled) {
-                pthread_cond_wait(&q->not_empty, &q->lock);
+                pthread_cond_wait(evt_cond(ws), evt_lock(ws));
             }
             ws->waiters--;
         }
@@ -867,10 +948,10 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
             evt_deadline_from_usec(timeout_us, &ts);
             ws->waiters++;
             while (q->count == 0 && q->active && !q->cancelled) {
-                int rc = pthread_cond_timedwait(&q->not_empty, &q->lock, &ts);
+                int rc = pthread_cond_timedwait(evt_cond(ws), evt_lock(ws), &ts);
                 if (rc == ETIMEDOUT) {
                     ws->waiters--;
-                    pthread_mutex_unlock(&q->lock);
+                    pthread_mutex_unlock(evt_lock(ws));
                     return (int64_t)(int32_t)CELL_ETIMEDOUT;
                 }
             }
@@ -879,11 +960,11 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     }
 
     if (q->count == 0 && q->cancelled) {
-        pthread_mutex_unlock(&q->lock);
+        pthread_mutex_unlock(evt_lock(ws));
         return (int64_t)(int32_t)CELL_ECANCELED;
     }
     if (!q->active || q->count == 0) {
-        pthread_mutex_unlock(&q->lock);
+        pthread_mutex_unlock(evt_lock(ws));
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
@@ -892,21 +973,15 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     q_count_after = q->count - 1;
     EVT_STORE_RLX32(&q->count, q_count_after);
 
-    pthread_mutex_unlock(&q->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
 
     ctx->gpr[4] = evt.source;
     ctx->gpr[5] = evt.data1;
     ctx->gpr[6] = evt.data2;
     ctx->gpr[7] = evt.data3;
-    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVT_RECV_TRACE)) {
-        static int _r = 0;
-        if (EVT_LOAD_RLX32(&_r) < 60 && EVT_FADD_I32(&_r, 1) < 60)
-            fprintf(stderr,
-                "[RECV] q=%u source=0x%llX data1=0x%llX data2=0x%llX\n", queue_id,
-                (unsigned long long)evt.source, (unsigned long long)evt.data1,
-                (unsigned long long)evt.data2);
-    }
+    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVT_RECV_TRACE))
+        evt_queue_recv_trace(queue_id, &evt);
 
     if (event_addr != 0) {
         uint8_t* out = (uint8_t*)vm_to_host(event_addr);
@@ -917,21 +992,55 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     }
     {
         int sel = EVT_LOAD_RLX32(&s_ps3_evt_recv_sel);
-        if (EVT_UNLIKELY(sel == -1 || (int)queue_id == sel)) {
-            static int _r = 0;
-            if (EVT_LOAD_RLX32(&_r) < 64) {
-                int prev = EVT_FADD_I32(&_r, 1);
-                if (prev < 64)
-                    fprintf(stderr, "[evt] q=%u receive RETURNED to tid=%llu: src=0x%llX d1=0x%llX d2=0x%llX d3=0x%llX (qcount now %u)\n",
-                            queue_id,
-                            (unsigned long long)ctx->thread_id, (unsigned long long)evt.source,
-                            (unsigned long long)evt.data1, (unsigned long long)evt.data2,
-                            (unsigned long long)evt.data3, (unsigned)q_count_after);
-                if (prev >= 63) EVT_STORE_RLX32(&s_ps3_evt_recv_sel, 0);
-            }
-        }
+        if (EVT_UNLIKELY(sel == -1 || (int)queue_id == sel))
+            evt_queue_recv_sel_trace(ctx, queue_id, q_count_after, &evt);
     }
 
+    return CELL_OK;
+}
+
+static EVT_NOINLINE int64_t evt_queue_tryreceive_slow(sys_event_queue_info* q,
+                                                       evt_fast_slot* ws,
+                                                       uint32_t event_addr,
+                                                       int32_t max_count,
+                                                       uint32_t count_addr)
+{
+    sys_event_t local[SYS_EVENT_QUEUE_BUF_MAX];
+    int32_t received = 0;
+
+#ifdef _WIN32
+    EnterCriticalSection(evt_lock(ws));
+#else
+    pthread_mutex_lock(evt_lock(ws));
+#endif
+
+    while (received < max_count && q->count > 0) {
+        local[received] = q->buffer[q->head];
+        q->head = evt_ring_next(q->head, q->capacity);
+        received++;
+    }
+    if (received > 0) {
+        EVT_STORE_RLX32(&q->count, q->count - received);
+    }
+
+#ifdef _WIN32
+    LeaveCriticalSection(evt_lock(ws));
+#else
+    pthread_mutex_unlock(evt_lock(ws));
+#endif
+
+    if (event_addr != 0) {
+        for (int32_t i = 0; i < received; i++) {
+            uint8_t* out = (uint8_t*)vm_to_host(event_addr + (uint32_t)(i * 32));
+            evt_write_be64_ptr(out + 0,  local[i].source);
+            evt_write_be64_ptr(out + 8,  local[i].data1);
+            evt_write_be64_ptr(out + 16, local[i].data2);
+            evt_write_be64_ptr(out + 24, local[i].data3);
+        }
+    }
+    if (count_addr != 0) {
+        write_be32(count_addr, (uint32_t)received);
+    }
     return CELL_OK;
 }
 
@@ -959,44 +1068,8 @@ int64_t sys_event_queue_tryreceive(ppu_context* ctx)
         return CELL_OK;
     }
 
-    sys_event_t local[SYS_EVENT_QUEUE_BUF_MAX];
-    int32_t received = 0;
-
-#ifdef _WIN32
-    EnterCriticalSection(&q->lock);
-#else
-    pthread_mutex_lock(&q->lock);
-#endif
-
-    while (received < max_count && q->count > 0) {
-        local[received] = q->buffer[q->head];
-        q->head = evt_ring_next(q->head, q->capacity);
-        received++;
-    }
-    if (received > 0) {
-        EVT_STORE_RLX32(&q->count, q->count - received);
-    }
-
-#ifdef _WIN32
-    LeaveCriticalSection(&q->lock);
-#else
-    pthread_mutex_unlock(&q->lock);
-#endif
-
-    if (event_addr != 0) {
-        for (int32_t i = 0; i < received; i++) {
-            uint8_t* out = (uint8_t*)vm_to_host(event_addr + (uint32_t)(i * 32));
-            evt_write_be64_ptr(out + 0,  local[i].source);
-            evt_write_be64_ptr(out + 8,  local[i].data1);
-            evt_write_be64_ptr(out + 16, local[i].data2);
-            evt_write_be64_ptr(out + 24, local[i].data3);
-        }
-    }
-    if (count_addr != 0) {
-        write_be32(count_addr, (uint32_t)received);
-    }
-
-    return CELL_OK;
+    return evt_queue_tryreceive_slow(q, &s_queue_fast[queue_id - 1],
+                                     event_addr, max_count, count_addr);
 }
 
 int64_t sys_event_queue_drain(ppu_context* ctx)
@@ -1007,21 +1080,22 @@ int64_t sys_event_queue_drain(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
+    evt_fast_slot* ws = &s_queue_fast[queue_id - 1];
     if (!EVT_LOAD_ACQ32(&q->active))
         return (int64_t)(int32_t)CELL_ESRCH;
 
 #ifdef _WIN32
-    EnterCriticalSection(&q->lock);
+    EnterCriticalSection(evt_lock(ws));
     q->head = 0;
     q->tail = 0;
     EVT_STORE_RLX32(&q->count, 0);
-    LeaveCriticalSection(&q->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(evt_lock(ws));
     q->head = 0;
     q->tail = 0;
     EVT_STORE_RLX32(&q->count, 0);
-    pthread_mutex_unlock(&q->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
 
     return CELL_OK;
@@ -1049,18 +1123,18 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt, uin
             fprintf(stderr, "\n"); fflush(stderr);
         }
     }
-    evt_waiter_slot* ws = &s_queue_waiters[qi];
+    evt_fast_slot* ws = &s_queue_fast[qi];
 #ifdef _WIN32
-    EnterCriticalSection(&q->lock);
+    EnterCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(evt_lock(ws));
 #endif
 
     if (EVT_UNLIKELY(q->count >= q->capacity)) {
 #ifdef _WIN32
-        LeaveCriticalSection(&q->lock);
+        LeaveCriticalSection(evt_lock(ws));
 #else
-        pthread_mutex_unlock(&q->lock);
+        pthread_mutex_unlock(evt_lock(ws));
 #endif
         return -1; /* full */
     }
@@ -1071,11 +1145,11 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt, uin
     int wake = (ws->waiters > 0);
 
 #ifdef _WIN32
-    if (wake) WakeConditionVariable(&q->not_empty);
-    LeaveCriticalSection(&q->lock);
+    if (wake) WakeConditionVariable(evt_cond(ws));
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    if (wake) pthread_cond_signal(&q->not_empty);
-    pthread_mutex_unlock(&q->lock);
+    if (wake) pthread_cond_signal(evt_cond(ws));
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
 
     return 0;
@@ -1090,45 +1164,45 @@ int sys_event_queue_receive_host(uint32_t queue_id, sys_event_t* out, uint32_t t
     if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX || !out) return -1;
     sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
     if (!EVT_LOAD_ACQ32(&q->active)) return -1;
-    evt_waiter_slot* ws = &s_queue_waiters[queue_id - 1];
+    evt_fast_slot* ws = &s_queue_fast[queue_id - 1];
 #ifdef _WIN32
-    EnterCriticalSection(&q->lock);
+    EnterCriticalSection(evt_lock(ws));
     if (q->count == 0 && q->active && !q->cancelled) {
         ws->waiters++;
         while (q->count == 0 && q->active && !q->cancelled) {
-            if (!SleepConditionVariableCS(&q->not_empty, &q->lock,
+            if (!SleepConditionVariableCS(evt_cond(ws), evt_lock(ws),
                                           timeout_ms ? timeout_ms : INFINITE)) {
-                if (GetLastError() == ERROR_TIMEOUT) { ws->waiters--; LeaveCriticalSection(&q->lock); return 1; }
+                if (GetLastError() == ERROR_TIMEOUT) { ws->waiters--; LeaveCriticalSection(evt_lock(ws)); return 1; }
             }
         }
         ws->waiters--;
     }
-    if (q->count == 0 || !q->active) { LeaveCriticalSection(&q->lock); return -1; }
+    if (q->count == 0 || !q->active) { LeaveCriticalSection(evt_lock(ws)); return -1; }
     *out = q->buffer[q->head];
     q->head = evt_ring_next(q->head, q->capacity);
     EVT_STORE_RLX32(&q->count, q->count - 1);
-    LeaveCriticalSection(&q->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(evt_lock(ws));
     if (q->count == 0 && q->active && !q->cancelled) {
         struct timespec ts;
         if (timeout_ms) evt_deadline_from_usec((uint64_t)timeout_ms * 1000ULL, &ts);
         ws->waiters++;
         while (q->count == 0 && q->active && !q->cancelled) {
             if (timeout_ms) {
-                if (pthread_cond_timedwait(&q->not_empty, &q->lock, &ts) == ETIMEDOUT) {
-                    ws->waiters--; pthread_mutex_unlock(&q->lock); return 1; }
+                if (pthread_cond_timedwait(evt_cond(ws), evt_lock(ws), &ts) == ETIMEDOUT) {
+                    ws->waiters--; pthread_mutex_unlock(evt_lock(ws)); return 1; }
             } else {
-                pthread_cond_wait(&q->not_empty, &q->lock);
+                pthread_cond_wait(evt_cond(ws), evt_lock(ws));
             }
         }
         ws->waiters--;
     }
-    if (q->count == 0 || !q->active) { pthread_mutex_unlock(&q->lock); return -1; }
+    if (q->count == 0 || !q->active) { pthread_mutex_unlock(evt_lock(ws)); return -1; }
     *out = q->buffer[q->head];
     q->head = evt_ring_next(q->head, q->capacity);
     EVT_STORE_RLX32(&q->count, q->count - 1);
-    pthread_mutex_unlock(&q->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
     return 0;
 }
@@ -1308,6 +1382,27 @@ uint32_t sys_event_find_queue_by_key(uint64_t key)
     return 0;
 }
 
+static EVT_COLD void evt_port_send_diag(ppu_context* ctx, uint32_t port_id,
+                                         uint64_t data1, uint64_t data2,
+                                         uint64_t data3, uint32_t env)
+{
+    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVT_SEND_STACK)) {
+        static unsigned char seen[8]={0}; unsigned pk=port_id&7;
+        if(!seen[pk]){ seen[pk]=1; extern void ppu_dump_guest_stack(ppu_context*,const char*);
+            char tag[40]; snprintf(tag,sizeof tag,"port_send producer port=%u",port_id); ppu_dump_guest_stack(ctx,tag); }
+    }
+    if (EVT_UNLIKELY(env & EVT_ENV_VERBOSE))
+        fprintf(stderr, "[evt] port_send(port=%u data=0x%llX/0x%llX/0x%llX)\n",
+                port_id, (unsigned long long)data1, (unsigned long long)data2, (unsigned long long)data3);
+}
+
+static EVT_COLD void evt_port_send_connected_log(uint32_t port_id, int32_t qidx,
+                                                  uint64_t name)
+{
+    fprintf(stderr, "[evt] port_send(port=%u) -> queue id=%d (source=0x%llX)\n",
+            port_id, qidx, (unsigned long long)name);
+}
+
 int64_t sys_event_port_send(ppu_context* ctx)
 {
     uint32_t port_id = LV2_ARG_U32(ctx, 0);
@@ -1315,13 +1410,8 @@ int64_t sys_event_port_send(ppu_context* ctx)
     uint64_t data2   = LV2_ARG_U64(ctx, 2);
     uint64_t data3   = LV2_ARG_U64(ctx, 3);
     uint32_t env     = evt_env_mask();
-    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVT_SEND_STACK)) {
-        static unsigned char seen[8]={0}; unsigned pk=port_id&7;
-        if(!seen[pk]){ seen[pk]=1; extern void ppu_dump_guest_stack(ppu_context*,const char*);
-            char tag[40]; snprintf(tag,sizeof tag,"port_send producer port=%u",port_id); ppu_dump_guest_stack(ctx,tag); }
-    }
-    if (EVT_UNLIKELY(env & EVT_ENV_VERBOSE)) fprintf(stderr, "[evt] port_send(port=%u data=0x%llX/0x%llX/0x%llX)\n",
-            port_id, (unsigned long long)data1, (unsigned long long)data2, (unsigned long long)data3);
+    if (EVT_UNLIKELY(env & (EVT_ENV_PS3_EVT_SEND_STACK | EVT_ENV_VERBOSE)))
+        evt_port_send_diag(ctx, port_id, data1, data2, data3, env);
 
     if (EVT_UNLIKELY(port_id == 0 || port_id > SYS_EVENT_PORT_MAX))
         return (int64_t)(int32_t)CELL_ESRCH;
@@ -1346,8 +1436,8 @@ int64_t sys_event_port_send(ppu_context* ctx)
         fprintf(stderr, "[evt] port_send(port=%u): NOT CONNECTED to any queue\n", port_id);
         return (int64_t)(int32_t)CELL_ENOTCONN;
     }
-    if (EVT_UNLIKELY(env & EVT_ENV_VERBOSE)) fprintf(stderr, "[evt] port_send(port=%u) -> queue id=%d (source=0x%llX)\n",
-            port_id, qidx, (unsigned long long)p->name);
+    if (EVT_UNLIKELY(env & EVT_ENV_VERBOSE))
+        evt_port_send_connected_log(port_id, qidx, p->name);
 
     if (EVT_UNLIKELY(qidx < 0 || qidx > SYS_EVENT_QUEUE_MAX))
         return (int64_t)(int32_t)CELL_ESRCH;
@@ -1415,9 +1505,9 @@ int64_t sys_event_flag_create(ppu_context* ctx)
     s_flag_alloc_hint = (slot + 1) & (SYS_EVENT_FLAG_MAX - 1);
 
     sys_event_flag_info* f = &g_sys_event_flags[slot];
-    evt_waiter_slot* ws = &s_flag_waiters[slot];
+    evt_fast_slot* ws = &s_flag_fast[slot];
     if (!ws->initialized) {
-        evt_init_flag_locks(f);
+        evt_init_flag_locks(ws);
         ws->initialized = 1;
     }
     EVT_STORE_RLX32(&ws->waiters, 0);
@@ -1450,29 +1540,30 @@ int64_t sys_event_flag_destroy(ppu_context* ctx)
     evt_table_lock();
 
     sys_event_flag_info* f = &g_sys_event_flags[flag_id - 1];
+    evt_fast_slot* ws = &s_flag_fast[flag_id - 1];
     if (!EVT_LOAD_ACQ32(&f->active)) {
         evt_table_unlock();
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 #ifdef _WIN32
-    EnterCriticalSection(&f->lock);
+    EnterCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_lock(&f->lock);
+    pthread_mutex_lock(evt_lock(ws));
 #endif
-    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&s_flag_waiters[flag_id - 1].waiters) > 0)) {
+    if (EVT_UNLIKELY(ws->waiters > 0)) {
 #ifdef _WIN32
-        LeaveCriticalSection(&f->lock);
+        LeaveCriticalSection(evt_lock(ws));
 #else
-        pthread_mutex_unlock(&f->lock);
+        pthread_mutex_unlock(evt_lock(ws));
 #endif
         evt_table_unlock();
         return (int64_t)(int32_t)CELL_EBUSY;
     }
     EVT_STORE_REL32(&f->active, 0);
 #ifdef _WIN32
-    LeaveCriticalSection(&f->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_unlock(&f->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
 
     evt_table_unlock();
@@ -1490,6 +1581,120 @@ static inline int flag_check(uint64_t pattern, uint64_t bitpat, uint32_t mode)
     }
 }
 
+static void evt_flag_wake_locked(evt_fast_slot* ws)
+{
+#ifdef _WIN32
+    if (EVT_LOAD_RLX32(&ws->waiters) == 1) WakeConditionVariable(evt_cond(ws));
+    else WakeAllConditionVariable(evt_cond(ws));
+#else
+    if (EVT_LOAD_RLX32(&ws->waiters) == 1) pthread_cond_signal(evt_cond(ws));
+    else pthread_cond_broadcast(evt_cond(ws));
+#endif
+}
+
+static EVT_NOINLINE void evt_flag_wake_slow(evt_fast_slot* ws)
+{
+#ifdef _WIN32
+    EnterCriticalSection(evt_lock(ws));
+    if (EVT_LOAD_RLX32(&ws->waiters) > 0) evt_flag_wake_locked(ws);
+    LeaveCriticalSection(evt_lock(ws));
+#else
+    pthread_mutex_lock(evt_lock(ws));
+    if (EVT_LOAD_RLX32(&ws->waiters) > 0) evt_flag_wake_locked(ws);
+    pthread_mutex_unlock(evt_lock(ws));
+#endif
+}
+
+/* Cold event-flag diagnostics kept out of the wait/set fast paths. */
+static int s_flag_wait_trace_head = 0;
+static int s_flag_wait_trace_bits = 0;
+static int s_flag_wait_trace_zero = 0;
+static int s_flag_wait_trace_range = 0;
+static int s_flag_wait_trace_missing = 0;
+static int s_flag_wait_trace_notactive = 0;
+static int s_flag_wait_trace_active = 0;
+static int s_flag_wait_trace_force = 0;
+static int s_flag_set_trace = 0;
+
+static EVT_COLD void evt_flag_wait_trace_head_log(uint32_t flag_id, uint64_t bitpat, uint32_t mode)
+{
+    if (EVT_FADD_I32(&s_flag_wait_trace_head, 1) < 30)
+        fprintf(stderr, "[WAIT] event_flag_wait(flag=%u pat=0x%llX mode=%u)\n",
+                flag_id, (unsigned long long)bitpat, mode);
+}
+
+static EVT_COLD void evt_flag_wait_trace_bits_log(uint32_t flag_id, uint64_t bitpat, uint64_t timeout_us)
+{
+    if (EVT_FADD_I32(&s_flag_wait_trace_bits, 1) < 40)
+        fprintf(stderr, "[WAIT] event_flag_wait(flag=%u bits=0x%llX timeout=%llu)\n",
+                flag_id, (unsigned long long)bitpat, (unsigned long long)timeout_us);
+}
+
+static EVT_COLD void evt_flag_zero_bitpat_shim(ppu_context* ctx, uint32_t flag_id)
+{
+    uint32_t obj = (uint32_t)ctx->gpr[29];
+    uint8_t* tgt = (uint8_t*)vm_to_host(obj);
+    uint8_t* cur = (uint8_t*)vm_to_host(obj + 0x24);
+    if (EVT_LOAD_RLX32(&s_flag_wait_trace_zero) < 12 &&
+        EVT_FADD_I32(&s_flag_wait_trace_zero, 1) < 12)
+        fprintf(stderr, "[evt] SPU-completion shim: flag=%u r29=0x%08X target=%02X%02X%02X%02X cur=%02X%02X%02X%02X -> satisfied\n",
+                flag_id, obj, tgt[0],tgt[1],tgt[2],tgt[3], cur[0],cur[1],cur[2],cur[3]);
+    cur[0]=tgt[0]; cur[1]=tgt[1]; cur[2]=tgt[2]; cur[3]=tgt[3];
+}
+
+static EVT_COLD void evt_flag_wait_range_log(uint32_t flag_id)
+{
+    if (EVT_LOAD_RLX32(&s_flag_wait_trace_range) < 8 &&
+        EVT_FADD_I32(&s_flag_wait_trace_range, 1) < 8)
+        fprintf(stderr, "[evt] flag_wait flag=%u OUT-OF-RANGE (max=%d) -> ESRCH\n",
+                flag_id, SYS_EVENT_FLAG_MAX);
+}
+
+static EVT_COLD void evt_flag_wait_missing_log(uint32_t flag_id)
+{
+    if (EVT_LOAD_RLX32(&s_flag_wait_trace_missing) < 4 &&
+        EVT_FADD_I32(&s_flag_wait_trace_missing, 1) < 4)
+        fprintf(stderr, "[evt] PS3_EVF_OK_IF_MISSING: flag=%u -> return CELL_OK (break spin)\n", flag_id);
+}
+
+static EVT_COLD void evt_flag_wait_notactive_dump(ppu_context* ctx, uint32_t flag_id)
+{
+    if (EVT_LOAD_RLX32(&s_flag_wait_trace_notactive) < 8 &&
+        EVT_FADD_I32(&s_flag_wait_trace_notactive, 1) < 8) {
+        uint32_t r29=(uint32_t)ctx->gpr[29], r30=(uint32_t)ctx->gpr[30], r31=(uint32_t)ctx->gpr[31], r3g=(uint32_t)ctx->gpr[3];
+        fprintf(stderr,"[evt] flag_wait flag=%u NOT ACTIVE -> ESRCH; r3=0x%08X r29=0x%08X r30=0x%08X r31=0x%08X\n", flag_id, r3g, r29, r30, r31);
+        /* dump the loop's likely counter object (r29-relative, like the flag=1000 shim's *(r29) / *(r29+0x24)) */
+        if (r29 && r29 < 0x10000000u) { uint8_t* p=(uint8_t*)vm_to_host(r29);
+          fprintf(stderr,"     [r29+0x00..0x30]:"); for(int i=0;i<0x34;i+=4) fprintf(stderr," %02X%02X%02X%02X",p[i],p[i+1],p[i+2],p[i+3]); fprintf(stderr,"\n"); }
+    }
+}
+
+static EVT_COLD void evt_flag_wait_active_log(uint32_t flag_id, uint64_t pattern, uint64_t bitpat)
+{
+    if (EVT_FADD_I32(&s_flag_wait_trace_active, 1) < 8)
+        fprintf(stderr, "[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\n",
+                flag_id, (unsigned long long)pattern, (unsigned long long)bitpat);
+}
+
+static EVT_COLD void evt_flag_force_satisfy(sys_event_flag_info* f, uint32_t flag_id,
+                                            uint64_t bitpat, uint32_t mode)
+{
+    if (EVT_LOAD_ACQ32(&f->active) && !flag_check(EVT_LOAD_ACQ64(&f->pattern), bitpat, mode)) {
+        if (EVT_LOAD_RLX32(&s_flag_wait_trace_force) < 20 &&
+            EVT_FADD_I32(&s_flag_wait_trace_force, 1) < 20)
+            fprintf(stderr, "[evt] PS3_EVF_FORCE: force-satisfy flag=%u bits=0x%llX mode=%u\n",
+                    flag_id, (unsigned long long)bitpat, mode);
+        evt_atomic_or64(&f->pattern, bitpat);
+    }
+}
+
+static EVT_COLD void evt_flag_set_trace_log(uint32_t flag_id, uint64_t bitpat)
+{
+    if (EVT_FADD_I32(&s_flag_set_trace, 1) < 200)
+        fprintf(stderr, "[evt] flag_set(flag=%u bits=0x%llX)\n",
+                flag_id, (unsigned long long)bitpat);
+}
+
 /* ---------------------------------------------------------------------------
  * sys_event_flag_wait
  *
@@ -1505,44 +1710,30 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     uint64_t bitpat     = LV2_ARG_U64(ctx, 1);
     uint32_t mode       = LV2_ARG_U32(ctx, 2);
     uint32_t result_addr = LV2_ARG_PTR(ctx, 3);
-    { static int n = 0; if (EVT_UNLIKELY(EVT_LOAD_RLX32(&n) < 30 && EVT_FADD_I32(&n, 1) < 30))
-        fprintf(stderr, "[WAIT] event_flag_wait(flag=%u pat=0x%llX mode=%u)\n", flag_id, (unsigned long long)bitpat, mode); }
+    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&s_flag_wait_trace_head) < 30))
+        evt_flag_wait_trace_head_log(flag_id, bitpat, mode);
     uint64_t timeout_us = LV2_ARG_U64(ctx, 4);
-    { static int _w = 0; if (EVT_UNLIKELY(EVT_LOAD_RLX32(&_w) < 40 && EVT_FADD_I32(&_w, 1) < 40))
-        fprintf(stderr, "[WAIT] event_flag_wait(flag=%u bits=0x%llX timeout=%llu)\n", flag_id, (unsigned long long)bitpat, (unsigned long long)timeout_us); }
+    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&s_flag_wait_trace_bits) < 40))
+        evt_flag_wait_trace_bits_log(flag_id, bitpat, timeout_us);
     if (EVT_UNLIKELY(bitpat == 0)) {
-        uint32_t obj = (uint32_t)ctx->gpr[29];
-        uint8_t* tgt = (uint8_t*)vm_to_host(obj);
-        uint8_t* cur = (uint8_t*)vm_to_host(obj + 0x24);
-        static int _n = 0; if (EVT_LOAD_RLX32(&_n) < 12 && EVT_FADD_I32(&_n, 1) < 12)
-            fprintf(stderr, "[evt] SPU-completion shim: flag=%u r29=0x%08X target=%02X%02X%02X%02X cur=%02X%02X%02X%02X -> satisfied\n",
-                    flag_id, obj, tgt[0],tgt[1],tgt[2],tgt[3], cur[0],cur[1],cur[2],cur[3]);
-        cur[0]=tgt[0]; cur[1]=tgt[1]; cur[2]=tgt[2]; cur[3]=tgt[3];
+        evt_flag_zero_bitpat_shim(ctx, flag_id);
         return CELL_OK;
     }
 
     if (EVT_UNLIKELY(flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)) {
-        static int _e = 0; if (EVT_LOAD_RLX32(&_e) < 8 && EVT_FADD_I32(&_e, 1) < 8)
-            fprintf(stderr, "[evt] flag_wait flag=%u OUT-OF-RANGE (max=%d) -> ESRCH\n", flag_id, SYS_EVENT_FLAG_MAX);
+        evt_flag_wait_range_log(flag_id);
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
     uint32_t env = evt_env_mask();
     if (EVT_UNLIKELY((env & EVT_ENV_PS3_EVF_OK_IF_MISSING) && !EVT_LOAD_ACQ32(&g_sys_event_flags[flag_id - 1].active))) {
-        static int _n = 0; if (EVT_LOAD_RLX32(&_n) < 4 && EVT_FADD_I32(&_n, 1) < 4)
-            fprintf(stderr, "[evt] PS3_EVF_OK_IF_MISSING: flag=%u -> return CELL_OK (break spin)\n", flag_id);
+        evt_flag_wait_missing_log(flag_id);
         if (result_addr != 0) { evt_write_be64_ptr((uint8_t*)vm_to_host(result_addr), bitpat); }
         return CELL_OK;
     }
     sys_event_flag_info* f = &g_sys_event_flags[flag_id - 1];
     if (EVT_UNLIKELY(!EVT_LOAD_ACQ32(&f->active))) {
-        static int _e = 0; if (EVT_LOAD_RLX32(&_e) < 8 && EVT_FADD_I32(&_e, 1) < 8) {
-            uint32_t r29=(uint32_t)ctx->gpr[29], r30=(uint32_t)ctx->gpr[30], r31=(uint32_t)ctx->gpr[31], r3g=(uint32_t)ctx->gpr[3];
-            fprintf(stderr,"[evt] flag_wait flag=%u NOT ACTIVE -> ESRCH; r3=0x%08X r29=0x%08X r30=0x%08X r31=0x%08X\n", flag_id, r3g, r29, r30, r31);
-            /* dump the loop's likely counter object (r29-relative, like the flag=1000 shim's *(r29) / *(r29+0x24)) */
-            if (r29 && r29 < 0x10000000u) { uint8_t* p=(uint8_t*)vm_to_host(r29);
-              fprintf(stderr,"     [r29+0x00..0x30]:"); for(int i=0;i<0x34;i+=4) fprintf(stderr," %02X%02X%02X%02X",p[i],p[i+1],p[i+2],p[i+3]); fprintf(stderr,"\n"); }
-        }
+        evt_flag_wait_notactive_dump(ctx, flag_id);
 #ifdef _WIN32
         SwitchToThread();
 #else
@@ -1550,18 +1741,11 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
 #endif
         return (int64_t)(int32_t)CELL_ESRCH;
     }
-    { static int _a = 0; if (EVT_UNLIKELY(EVT_LOAD_RLX32(&_a) < 8 && EVT_FADD_I32(&_a, 1) < 8))
-        fprintf(stderr, "[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\n",
-                flag_id, (unsigned long long)EVT_LOAD_ACQ64(&f->pattern), (unsigned long long)bitpat); }
+    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&s_flag_wait_trace_active) < 8))
+        evt_flag_wait_active_log(flag_id, EVT_LOAD_ACQ64(&f->pattern), bitpat);
 
-    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVF_FORCE)) {
-        if (EVT_LOAD_ACQ32(&f->active) && !flag_check(EVT_LOAD_ACQ64(&f->pattern), bitpat, mode)) {
-            static int _n = 0; if (EVT_LOAD_RLX32(&_n) < 20 && EVT_FADD_I32(&_n, 1) < 20)
-                fprintf(stderr, "[evt] PS3_EVF_FORCE: force-satisfy flag=%u bits=0x%llX mode=%u\n",
-                        flag_id, (unsigned long long)bitpat, mode);
-            evt_atomic_or64(&f->pattern, bitpat);
-        }
-    }
+    if (EVT_UNLIKELY(env & EVT_ENV_PS3_EVF_FORCE))
+        evt_flag_force_satisfy(f, flag_id, bitpat, mode);
 
     const uint32_t clear_mode = mode & (SYS_EVENT_FLAG_WAIT_CLEAR | SYS_EVENT_FLAG_WAIT_CLEAR_ALL);
 
@@ -1582,17 +1766,17 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
         }
     }
 
-    evt_waiter_slot* ws = &s_flag_waiters[flag_id - 1];
+    evt_fast_slot* ws = &s_flag_fast[flag_id - 1];
     uint64_t result = 0;
     int32_t ret = CELL_OK;
     int counted = 0;
 #ifdef _WIN32
     int64_t deadline = timeout_us ? lv2_usec_deadline(timeout_us) : 0;
-    EnterCriticalSection(&f->lock);
+    EnterCriticalSection(evt_lock(ws));
 #else
     struct timespec deadline;
     if (timeout_us) evt_deadline_from_usec(timeout_us, &deadline);
-    pthread_mutex_lock(&f->lock);
+    pthread_mutex_lock(evt_lock(ws));
 #endif
 
     for (;;) {
@@ -1626,15 +1810,15 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                 break;
             }
             if (timeout_us < 1000) {
-                LeaveCriticalSection(&f->lock);
+                LeaveCriticalSection(evt_lock(ws));
                 SwitchToThread();
-                EnterCriticalSection(&f->lock);
+                EnterCriticalSection(evt_lock(ws));
                 continue;
             }
             DWORD ms = (timeout_us >= 1000000ULL) ? 1000 : (DWORD)((timeout_us + 999) / 1000);
-            SleepConditionVariableCS(&f->cv, &f->lock, ms);
+            SleepConditionVariableCS(evt_cond(ws), evt_lock(ws), ms);
 #else
-            int rc = pthread_cond_timedwait(&f->cv, &f->lock, &deadline);
+            int rc = pthread_cond_timedwait(evt_cond(ws), evt_lock(ws), &deadline);
             if (rc == ETIMEDOUT) {
                 uint64_t p2 = EVT_LOAD_ACQ64(&f->pattern);
                 if (!flag_check(p2, bitpat, mode) && EVT_LOAD_ACQ32(&f->active)) {
@@ -1646,18 +1830,18 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
 #endif
         } else {
 #ifdef _WIN32
-            SleepConditionVariableCS(&f->cv, &f->lock, INFINITE);
+            SleepConditionVariableCS(evt_cond(ws), evt_lock(ws), INFINITE);
 #else
-            pthread_cond_wait(&f->cv, &f->lock);
+            pthread_cond_wait(evt_cond(ws), evt_lock(ws));
 #endif
         }
     }
 
     if (counted) EVT_FADD_SC32(&ws->waiters, -1);
 #ifdef _WIN32
-    LeaveCriticalSection(&f->lock);
+    LeaveCriticalSection(evt_lock(ws));
 #else
-    pthread_mutex_unlock(&f->lock);
+    pthread_mutex_unlock(evt_lock(ws));
 #endif
 
     if (result_addr != 0)
@@ -1707,9 +1891,8 @@ int64_t sys_event_flag_set(ppu_context* ctx)
     uint32_t flag_id = LV2_ARG_U32(ctx, 0);
     uint64_t bitpat  = LV2_ARG_U64(ctx, 1);
 
-    { static int _n = 0; if (EVT_UNLIKELY(EVT_LOAD_RLX32(&_n) < 200 && EVT_FADD_I32(&_n, 1) < 200))
-        fprintf(stderr, "[evt] flag_set(flag=%u bits=0x%llX)\n",
-                flag_id, (unsigned long long)bitpat); }
+    if (EVT_UNLIKELY(EVT_LOAD_RLX32(&s_flag_set_trace) < 200))
+        evt_flag_set_trace_log(flag_id, bitpat);
 
     if (EVT_UNLIKELY(flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX))
         return (int64_t)(int32_t)CELL_ESRCH;
@@ -1719,7 +1902,7 @@ int64_t sys_event_flag_set(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     /* Lock-free fast path: if every requested bit is already set, return
-     * immediately without touching the pattern or f->lock. */
+     * immediately without touching the pattern or the sidecar. */
     uint64_t snap = EVT_LOAD_ACQ64(&f->pattern);
     for (;;) {
         uint64_t nw = snap | bitpat;
@@ -1730,18 +1913,9 @@ int64_t sys_event_flag_set(ppu_context* ctx)
     /* Atomic OR publishes the bits before the seq_cst waiters load below:
      * waiters add themselves with a seq_cst RMW before rechecking pattern, so
      * either they see the new bits or we see waiters > 0 and wake them. */
-    evt_waiter_slot* ws = &s_flag_waiters[flag_id - 1];
-    if (EVT_UNLIKELY(EVT_LOAD_SC32(&ws->waiters) > 0)) {
-#ifdef _WIN32
-        EnterCriticalSection(&f->lock);
-        if (EVT_LOAD_RLX32(&ws->waiters) > 0) WakeAllConditionVariable(&f->cv);
-        LeaveCriticalSection(&f->lock);
-#else
-        pthread_mutex_lock(&f->lock);
-        if (EVT_LOAD_RLX32(&ws->waiters) > 0) pthread_cond_broadcast(&f->cv);
-        pthread_mutex_unlock(&f->lock);
-#endif
-    }
+    evt_fast_slot* ws = &s_flag_fast[flag_id - 1];
+    if (EVT_UNLIKELY(EVT_LOAD_SC32(&ws->waiters) > 0))
+        evt_flag_wake_slow(ws);
 
     return CELL_OK;
 }
@@ -1752,18 +1926,9 @@ void ydkj_wake_all_event_flags(void)
         sys_event_flag_info* f = &g_sys_event_flags[i];
         if (!EVT_LOAD_ACQ32(&f->active)) continue;
         evt_atomic_or64(&f->pattern, 0xFFFFFFFFFFFFFFFFull);
-        evt_waiter_slot* ws = &s_flag_waiters[i];
-        if (EVT_LOAD_SC32(&ws->waiters) > 0) {
-#ifdef _WIN32
-            EnterCriticalSection(&f->lock);
-            if (EVT_LOAD_RLX32(&ws->waiters) > 0) WakeAllConditionVariable(&f->cv);
-            LeaveCriticalSection(&f->lock);
-#else
-            pthread_mutex_lock(&f->lock);
-            if (EVT_LOAD_RLX32(&ws->waiters) > 0) pthread_cond_broadcast(&f->cv);
-            pthread_mutex_unlock(&f->lock);
-#endif
-        }
+        evt_fast_slot* ws = &s_flag_fast[i];
+        if (EVT_LOAD_SC32(&ws->waiters) > 0)
+            evt_flag_wake_slow(ws);
     }
 }
 
@@ -1827,7 +1992,7 @@ void sys_event_init(lv2_syscall_table* tbl)
         q->tail = 0;
         EVT_STORE_RLX32(&q->count, 0);
         q->cancelled = 0;
-        s_queue_waiters[i].waiters = 0;
+        s_queue_fast[i].waiters = 0;
     }
     memset(g_sys_event_ports, 0, sizeof(g_sys_event_ports));
     for (int i = 0; i < SYS_EVENT_FLAG_MAX; i++) {
@@ -1837,7 +2002,7 @@ void sys_event_init(lv2_syscall_table* tbl)
         f->type = 0;
         memset(f->name, 0, sizeof(f->name));
         EVT_STORE_REL32(&f->pattern, 0);
-        EVT_STORE_RLX32(&s_flag_waiters[i].waiters, 0);
+        EVT_STORE_RLX32(&s_flag_fast[i].waiters, 0);
     }
     memset(s_queue_key_map, 0, sizeof(s_queue_key_map));
     s_queue_alloc_hint = 0;

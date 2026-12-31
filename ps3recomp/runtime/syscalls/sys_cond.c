@@ -52,6 +52,12 @@ static __forceinline int32_t cond_add_sc32(volatile int32_t* p, int32_t v) { ret
 #  define COND_ADD_SC32(p, v)    __atomic_add_fetch((p), (v), __ATOMIC_SEQ_CST)
 #endif
 
+#if defined(_MSC_VER)
+#  define COND_NOINLINE __declspec(noinline)
+#else
+#  define COND_NOINLINE __attribute__((noinline))
+#endif
+
 /* Keep `next` as the first field (sys_ppu_thread.c diagnostic walker casts
  * nodes to `struct sys_cond_waiter**`). */
 struct sys_cond_waiter {
@@ -63,14 +69,33 @@ struct sys_cond_waiter {
 COND_ALIGN64 sys_cond_info g_sys_conds[SYS_COND_MAX];
 uint32_t g_cond_id_addr[SYS_COND_MAX + 1];
 
-/* 64-byte-aligned sidecar per condition variable */
+/* 64-byte-aligned sidecar per condition variable: line 0 holds all hot
+ * metadata/counters (separate from the 120B public sys_cond_info layout whose
+ * native primitives false-share across slots), and the persistent native
+ * signal mutex/condvar each occupy their own 64B line. */
+#ifdef _WIN32
+typedef union cond_native_line {
+    CRITICAL_SECTION   lock;
+    CONDITION_VARIABLE cv;
+    uint8_t            pad[64];
+} cond_native_line;
+#else
+typedef union cond_native_line {
+    pthread_mutex_t    lock;
+    pthread_cond_t     cv;
+    uint8_t            pad[64];
+} cond_native_line;
+#endif
+
 typedef struct cond_fast_slot {
     int32_t                 active;
     uint32_t                mutex_id;
     int32_t                 waiters;      /* live waiter count (seq_cst published before guest mutex unlock) */
     int32_t                 initialized;
-    struct sys_cond_waiter* tail;         /* protected by c->signal_lock */
-    uint8_t                 pad[64 - 16 - sizeof(void*)];
+    struct sys_cond_waiter* tail;         /* protected by the sidecar signal lock */
+    uint8_t                 pad0[64 - 16 - sizeof(void*)];
+    cond_native_line        lock_line;
+    cond_native_line        cv_line;
 } cond_fast_slot;
 
 static COND_ALIGN64 cond_fast_slot s_cond_fast[SYS_COND_MAX];
@@ -113,7 +138,7 @@ static int      s_cond_synclog = 0;
 static uint32_t s_cond_peek_ea = 0;
 static uint64_t s_cond_spurious_us = 0;
 
-static void cond_init_env_impl(void)
+static COND_NOINLINE void cond_init_env_impl(void)
 {
     s_cond_synclog = (getenv("PS3_SYNCLOG") || getenv("YDKJ_SYNCLOG")) ? 1 : 0;
     const char* peek = getenv("PS3_COND_PEEK");
@@ -126,6 +151,27 @@ static void cond_init_env_impl(void)
     s_cond_spurious_us = 0;
 #endif
     COND_STORE_REL32(&s_cond_env_init, 1);
+}
+
+/* Cold wait diagnostics kept out of sys_cond_wait's hot path. */
+static COND_NOINLINE void cond_peek_log(uint32_t cond_id)
+{
+    const uint8_t* p = vm_to_host(s_cond_peek_ea);
+    uint32_t value = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                     ((uint32_t)p[2] << 8) | p[3];
+    fprintf(stderr, "[PEEK] [0x%08X]=%u (0x%08X) at cond_wait(cond=%u)\n",
+            s_cond_peek_ea, value, value, cond_id);
+}
+
+static COND_NOINLINE void cond_create_synclog(uint32_t id, uint64_t name64,
+                                               uint32_t mid, uint32_t out,
+                                               uint32_t lr)
+{
+    char name[9];
+    memcpy(name, &name64, 8);
+    name[8] = 0;
+    fprintf(stderr, "[SYNC] cond_create id=%u name='%s' mutex=%u id_at=0x%08X lr=0x%08X\n",
+            id, name, mid, out, lr);
 }
 
 #ifdef _WIN32
@@ -144,9 +190,10 @@ static inline void cond_ensure_env(void)
 static SRWLOCK s_table_lock = SRWLOCK_INIT;
 static void table_lock(void) { AcquireSRWLockExclusive(&s_table_lock); }
 static void table_unlock(void) { ReleaseSRWLockExclusive(&s_table_lock); }
-static void cond_lock(sys_cond_info* c) { EnterCriticalSection(&c->signal_lock); }
-static void cond_unlock(sys_cond_info* c) { LeaveCriticalSection(&c->signal_lock); }
-static void cond_wake(sys_cond_info* c) { WakeAllConditionVariable(&c->cv); }
+static void cond_lock(cond_fast_slot* fs) { EnterCriticalSection(&fs->lock_line.lock); }
+static void cond_unlock(cond_fast_slot* fs) { LeaveCriticalSection(&fs->lock_line.lock); }
+static void cond_wake(cond_fast_slot* fs) { WakeAllConditionVariable(&fs->cv_line.cv); }
+static void cond_wake_one(cond_fast_slot* fs) { WakeConditionVariable(&fs->cv_line.cv); }
 #else
 static pthread_once_t s_cond_env_once = PTHREAD_ONCE_INIT;
 static inline void cond_ensure_env(void)
@@ -157,10 +204,34 @@ static inline void cond_ensure_env(void)
 static pthread_mutex_t s_table_lock = PTHREAD_MUTEX_INITIALIZER;
 static void table_lock(void) { pthread_mutex_lock(&s_table_lock); }
 static void table_unlock(void) { pthread_mutex_unlock(&s_table_lock); }
-static void cond_lock(sys_cond_info* c) { pthread_mutex_lock(&c->signal_lock); }
-static void cond_unlock(sys_cond_info* c) { pthread_mutex_unlock(&c->signal_lock); }
-static void cond_wake(sys_cond_info* c) { pthread_cond_broadcast(&c->cv); }
+static void cond_lock(cond_fast_slot* fs) { pthread_mutex_lock(&fs->lock_line.lock); }
+static void cond_unlock(cond_fast_slot* fs) { pthread_mutex_unlock(&fs->lock_line.lock); }
+static void cond_wake(cond_fast_slot* fs) { pthread_cond_broadcast(&fs->cv_line.cv); }
+static void cond_wake_one(cond_fast_slot* fs) { pthread_cond_signal(&fs->cv_line.cv); }
 #endif
+
+static COND_NOINLINE int cond_init_native(cond_fast_slot* fs)
+{
+#ifdef _WIN32
+    InitializeCriticalSection(&fs->lock_line.lock);
+    InitializeConditionVariable(&fs->cv_line.cv);
+    return 0;
+#else
+    int rc = pthread_mutex_init(&fs->lock_line.lock, NULL);
+    if (rc) return rc;
+#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    rc = pthread_cond_init(&fs->cv_line.cv, &cattr);
+    pthread_condattr_destroy(&cattr);
+#else
+    rc = pthread_cond_init(&fs->cv_line.cv, NULL);
+#endif
+    if (rc) pthread_mutex_destroy(&fs->lock_line.lock);
+    return rc;
+#endif
+}
 
 /* Native locks survive slot recycling, so once initialized we can lock the
  * per-cond signal_lock directly without touching the global s_table_lock. */
@@ -174,9 +245,9 @@ static sys_cond_info* acquire_cond(uint32_t id, cond_fast_slot** out_fs)
     if (COND_UNLIKELY(!COND_LOAD_ACQ32(&fs->active)))
         return NULL;
     sys_cond_info* c = &g_sys_conds[id - 1];
-    cond_lock(c);
+    cond_lock(fs);
     if (COND_UNLIKELY(!COND_LOAD_RLX32(&fs->active))) {
-        cond_unlock(c);
+        cond_unlock(fs);
         return NULL;
     }
     if (out_fs) *out_fs = fs;
@@ -223,10 +294,17 @@ int64_t sys_cond_create(ppu_context* ctx)
                 table_unlock(); return (int32_t)CELL_EAGAIN;
             }
 #endif
+            if (cond_init_native(fs)) {
+#ifndef _WIN32
+                pthread_cond_destroy(&c->cv);
+                pthread_mutex_destroy(&c->signal_lock);
+#endif
+                table_unlock(); return (int32_t)CELL_EAGAIN;
+            }
             c->initialized = 1;
             COND_STORE_REL32(&fs->initialized, 1);
         }
-        cond_lock(c);
+        cond_lock(fs);
         c->mutex_id = mid;
         c->waiters = NULL;
         fs->mutex_id = mid;
@@ -235,7 +313,7 @@ int64_t sys_cond_create(ppu_context* ctx)
         memcpy(c->name, &name64, 8);
         c->active = 1;
         COND_STORE_REL32(&fs->active, 1);
-        cond_unlock(c);
+        cond_unlock(fs);
 
         uint32_t id = (uint32_t)(i + 1);
         g_cond_id_addr[id] = out;
@@ -246,11 +324,8 @@ int64_t sys_cond_create(ppu_context* ctx)
             p[0] = (uint8_t)(id >> 24); p[1] = (uint8_t)(id >> 16);
             p[2] = (uint8_t)(id >> 8); p[3] = (uint8_t)id;
         }
-        if (COND_UNLIKELY(s_cond_synclog)) {
-            char name[9]; memcpy(name, &name64, 8); name[8] = 0;
-            fprintf(stderr, "[SYNC] cond_create id=%u name='%s' mutex=%u id_at=0x%08X lr=0x%08X\n",
-                    id, name, mid, out, (uint32_t)ctx->lr);
-        }
+        if (COND_UNLIKELY(s_cond_synclog))
+            cond_create_synclog(id, name64, mid, out, (uint32_t)ctx->lr);
         return CELL_OK;
     }
     table_unlock();
@@ -266,7 +341,7 @@ int64_t sys_cond_destroy(ppu_context* ctx)
     table_lock();
     if (COND_UNLIKELY(!COND_LOAD_RLX32(&fs->active))) { table_unlock(); return (int32_t)CELL_ESRCH; }
     sys_cond_info* c = &g_sys_conds[slot];
-    cond_lock(c);
+    cond_lock(fs);
     int32_t result = CELL_OK;
     if (c->waiters) result = (int32_t)CELL_EBUSY;
     else {
@@ -275,30 +350,26 @@ int64_t sys_cond_destroy(ppu_context* ctx)
         g_cond_id_addr[id] = 0;
         if (slot < s_cond_alloc_hint) s_cond_alloc_hint = slot;
     }
-    cond_unlock(c);
+    cond_unlock(fs);
     table_unlock();
     return result;
 }
 
 int64_t sys_cond_wait(ppu_context* ctx)
 {
+    uint32_t cond_id = LV2_ARG_U32(ctx, 0);
     uint64_t timeout = LV2_ARG_U64(ctx, 1);
     cond_ensure_env();
     /* Preserve upstream's opt-in wait diagnostics with cached env vars. */
-    if (COND_UNLIKELY(s_cond_peek_ea != 0)) {
-        const uint8_t* p = vm_to_host(s_cond_peek_ea);
-        uint32_t value = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-                         ((uint32_t)p[2] << 8) | p[3];
-        fprintf(stderr, "[PEEK] [0x%08X]=%u (0x%08X) at cond_wait(cond=%u)\n",
-                s_cond_peek_ea, value, value, LV2_ARG_U32(ctx, 0));
-    }
+    if (COND_UNLIKELY(s_cond_peek_ea != 0))
+        cond_peek_log(cond_id);
 #ifdef _WIN32
     if (COND_UNLIKELY(s_cond_spurious_us > 0 && !timeout)) timeout = s_cond_spurious_us;
 #endif
     if (timeout > ((1ull << 48) - 1)) timeout = (1ull << 48) - 1;
 
     cond_fast_slot* fs = NULL;
-    sys_cond_info* c = acquire_cond(LV2_ARG_U32(ctx, 0), &fs);
+    sys_cond_info* c = acquire_cond(cond_id, &fs);
     if (COND_UNLIKELY(!c)) return (int32_t)CELL_ESRCH;
 
     /* Register waiter & publish fs->waiters (SEQ_CST) BEFORE releasing the
@@ -314,7 +385,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
     if (COND_UNLIKELY(prep_rc != CELL_OK)) {
         cond_unlink_waiter(c, fs, &waiter);
         COND_ADD_SC32(&fs->waiters, -1);
-        cond_unlock(c);
+        cond_unlock(fs);
         return prep_rc;
     }
 
@@ -330,7 +401,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
             uint64_t remaining = duration - elapsed;
             ms = remaining >= INFINITE ? INFINITE - 1 : (DWORD)remaining;
         }
-        BOOL ok = SleepConditionVariableCS(&c->cv, &c->signal_lock, ms);
+        BOOL ok = SleepConditionVariableCS(&fs->cv_line.cv, &fs->lock_line.lock, ms);
         if (!ok && GetLastError() != ERROR_TIMEOUT && !waiter.signalled) {
             result = (int32_t)CELL_EFAULT; break;
         }
@@ -350,8 +421,8 @@ int64_t sys_cond_wait(ppu_context* ctx)
         }
     }
     while (!waiter.signalled) {
-        int rc = timeout ? pthread_cond_timedwait(&c->cv, &c->signal_lock, &deadline)
-                         : pthread_cond_wait(&c->cv, &c->signal_lock);
+        int rc = timeout ? pthread_cond_timedwait(&fs->cv_line.cv, &fs->lock_line.lock, &deadline)
+                         : pthread_cond_wait(&fs->cv_line.cv, &fs->lock_line.lock);
         if (rc && !waiter.signalled) {
             result = (int32_t)(rc == ETIMEDOUT ? CELL_ETIMEDOUT : CELL_EFAULT);
             break;
@@ -360,7 +431,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
 #endif
     cond_unlink_waiter(c, fs, &waiter);
     COND_ADD_SC32(&fs->waiters, -1);
-    cond_unlock(c);
+    cond_unlock(fs);
 
     sys_mutex_fast_cond_reacquire(mid, ctx->thread_id, depth);
     return result;
@@ -375,8 +446,12 @@ static int64_t signal_cond(uint32_t id, int all)
      * syscall when no waiters are registered. */
     if (COND_LIKELY(COND_LOAD_SC32(&fs->waiters) == 0)) return CELL_OK;
 
-    sys_cond_info* c = acquire_cond(id, NULL);
-    if (COND_UNLIKELY(!c)) return (int32_t)CELL_ESRCH;
+    sys_cond_info* c = &g_sys_conds[id - 1];
+    cond_lock(fs);
+    if (COND_UNLIKELY(!COND_LOAD_RLX32(&fs->active))) {
+        cond_unlock(fs);
+        return (int32_t)CELL_ESRCH;
+    }
     int selected = 0;
     for (struct sys_cond_waiter* w = c->waiters; w; w = w->next) {
         if (w->signalled) continue;
@@ -384,10 +459,15 @@ static int64_t signal_cond(uint32_t id, int all)
         selected = 1;
         if (!all) break;
     }
-    /* Broadcast the host CV: only selected records return to the guest.
-     * Waking an arbitrary host waiter could leave the selected one asleep. */
-    if (selected) cond_wake(c);
-    cond_unlock(c);
+    /* A single registered waiter can take a targeted signal. With more than
+     * one waiter the shared host CV must broadcast because only selected
+     * records return to the guest; waking an arbitrary host waiter could
+     * leave the selected one asleep. */
+    if (selected) {
+        if (COND_LOAD_RLX32(&fs->waiters) <= 1) cond_wake_one(fs);
+        else cond_wake(fs);
+    }
+    cond_unlock(fs);
     return CELL_OK;
 }
 

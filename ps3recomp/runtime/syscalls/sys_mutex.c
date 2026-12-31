@@ -86,6 +86,12 @@ static __forceinline int32_t mtx_xchg_acq32(volatile int32_t* p, int32_t v) {
 #  define MTX_XCHG_REL32(p, v)   __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
 #endif
 
+#if defined(_MSC_VER)
+#  define MTX_NOINLINE __declspec(noinline)
+#else
+#  define MTX_NOINLINE __attribute__((noinline))
+#endif
+
 /* ---------------------------------------------------------------------------
  * Globals & 64B-aligned sidecar
  * -----------------------------------------------------------------------*/
@@ -95,8 +101,23 @@ MTX_ALIGN64 sys_mutex_info g_sys_mutexes[SYS_MUTEX_MAX];
  *   0 = unlocked
  *   1 = locked, no waiters
  *   2 = locked, possibly waiters parked on wait_cv
- * First 64B line holds all hot fields accessed on the fast path; wait_lock
- * and wait_cv live in the trailing line(s) and are touched only on contention. */
+ * First 64B line holds all hot fields accessed on the fast path. Each native
+ * primitive gets its own 64B line (via a 64B-sized union), so wait_cv never
+ * straddles two lines and slots remain a multiple of 64B apart. */
+#ifdef _WIN32
+typedef union mtx_native_line {
+    SRWLOCK            lock;
+    CONDITION_VARIABLE cv;
+    uint8_t            pad[64];
+} mtx_native_line;
+#else
+typedef union mtx_native_line {
+    pthread_mutex_t    lock;
+    pthread_cond_t     cv;
+    uint8_t            pad[64];
+} mtx_native_line;
+#endif
+
 typedef struct mtx_fast_slot {
     int32_t  state;
     int32_t  active;
@@ -106,15 +127,8 @@ typedef struct mtx_fast_slot {
     int32_t  waiters;
     int32_t  initialized;
     uint8_t  pad0[32];
-#ifdef _WIN32
-    SRWLOCK            wait_lock;
-    CONDITION_VARIABLE wait_cv;
-    uint8_t            pad1[48];
-#else
-    pthread_mutex_t    wait_lock;
-    pthread_cond_t     wait_cv;
-    uint8_t            pad1[40];
-#endif
+    mtx_native_line wait_lock_line;
+    mtx_native_line wait_cv_line;
 } mtx_fast_slot;
 
 static MTX_ALIGN64 mtx_fast_slot s_mtx_fast[SYS_MUTEX_MAX];
@@ -164,22 +178,22 @@ static inline void write_be32(uint32_t addr, uint32_t val)
     memcpy(vm_to_host(addr), &val, sizeof(val));
 }
 
-static void mtx_init_slot_sync(mtx_fast_slot* s)
+static MTX_NOINLINE void mtx_init_slot_sync(mtx_fast_slot* s)
 {
     if (s->initialized) return;
 #ifdef _WIN32
-    InitializeSRWLock(&s->wait_lock);
-    InitializeConditionVariable(&s->wait_cv);
+    InitializeSRWLock(&s->wait_lock_line.lock);
+    InitializeConditionVariable(&s->wait_cv_line.cv);
 #else
-    pthread_mutex_init(&s->wait_lock, NULL);
+    pthread_mutex_init(&s->wait_lock_line.lock, NULL);
 #if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
     pthread_condattr_t cattr;
     pthread_condattr_init(&cattr);
     pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-    pthread_cond_init(&s->wait_cv, &cattr);
+    pthread_cond_init(&s->wait_cv_line.cv, &cattr);
     pthread_condattr_destroy(&cattr);
 #else
-    pthread_cond_init(&s->wait_cv, NULL);
+    pthread_cond_init(&s->wait_cv_line.cv, NULL);
 #endif
 #endif
     MTX_STORE_REL32(&s->initialized, 1);
@@ -188,20 +202,20 @@ static void mtx_init_slot_sync(mtx_fast_slot* s)
 /* State was already released with XCHG (0/1/2 -> 0). Wake one parked waiter
  * only after acquiring wait_lock so a waiter cannot miss the transition
  * between its XCHG(state,2) and cond_wait. */
-static void mtx_wake_waiters(mtx_fast_slot* s)
+static MTX_NOINLINE void mtx_wake_waiters(mtx_fast_slot* s)
 {
 #ifdef _WIN32
-    AcquireSRWLockExclusive(&s->wait_lock);
-    if (s->waiters > 0) WakeConditionVariable(&s->wait_cv);
-    ReleaseSRWLockExclusive(&s->wait_lock);
+    AcquireSRWLockExclusive(&s->wait_lock_line.lock);
+    if (s->waiters > 0) WakeConditionVariable(&s->wait_cv_line.cv);
+    ReleaseSRWLockExclusive(&s->wait_lock_line.lock);
 #else
-    pthread_mutex_lock(&s->wait_lock);
-    if (s->waiters > 0) pthread_cond_signal(&s->wait_cv);
-    pthread_mutex_unlock(&s->wait_lock);
+    pthread_mutex_lock(&s->wait_lock_line.lock);
+    if (s->waiters > 0) pthread_cond_signal(&s->wait_cv_line.cv);
+    pthread_mutex_unlock(&s->wait_lock_line.lock);
 #endif
 }
 
-static int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t caller_tid, uint64_t timeout_us)
+static MTX_NOINLINE int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t caller_tid, uint64_t timeout_us)
 {
     /* Bounded read-only spin on Zen 2 before sleeping: avoids OS park/wake
      * for short critical sections without hammering RFO traffic. */
@@ -219,30 +233,30 @@ static int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t caller_tid, uint64_t tim
 
 #ifdef _WIN32
     int64_t deadline = (timeout_us > 0) ? lv2_usec_deadline(timeout_us) : 0;
-    AcquireSRWLockExclusive(&s->wait_lock);
+    AcquireSRWLockExclusive(&s->wait_lock_line.lock);
     s->waiters++;
     while (MTX_XCHG_ACQ32(&s->state, 2) != 0) {
         if (timeout_us == 0) {
-            SleepConditionVariableSRW(&s->wait_cv, &s->wait_lock, INFINITE, 0);
+            SleepConditionVariableSRW(&s->wait_cv_line.cv, &s->wait_lock_line.lock, INFINITE, 0);
         } else {
             if (lv2_deadline_passed(deadline)) {
                 s->waiters--;
-                ReleaseSRWLockExclusive(&s->wait_lock);
+                ReleaseSRWLockExclusive(&s->wait_lock_line.lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
             if (timeout_us < 1000) {
-                ReleaseSRWLockExclusive(&s->wait_lock);
+                ReleaseSRWLockExclusive(&s->wait_lock_line.lock);
                 SwitchToThread();
-                AcquireSRWLockExclusive(&s->wait_lock);
+                AcquireSRWLockExclusive(&s->wait_lock_line.lock);
             } else {
                 DWORD ms = (timeout_us >= 1000000ULL) ? 1000 : (DWORD)((timeout_us + 999) / 1000);
-                SleepConditionVariableSRW(&s->wait_cv, &s->wait_lock, ms, 0);
+                SleepConditionVariableSRW(&s->wait_cv_line.cv, &s->wait_lock_line.lock, ms, 0);
             }
         }
     }
     s->waiters--;
     if (s->waiters == 0) MTX_STORE_RLX32(&s->state, 1);
-    ReleaseSRWLockExclusive(&s->wait_lock);
+    ReleaseSRWLockExclusive(&s->wait_lock_line.lock);
 #else
     struct timespec deadline;
     if (timeout_us > 0) {
@@ -258,25 +272,25 @@ static int64_t mtx_lock_slow(mtx_fast_slot* s, uint64_t caller_tid, uint64_t tim
             deadline.tv_nsec -= 1000000000L;
         }
     }
-    pthread_mutex_lock(&s->wait_lock);
+    pthread_mutex_lock(&s->wait_lock_line.lock);
     s->waiters++;
     while (MTX_XCHG_ACQ32(&s->state, 2) != 0) {
         if (timeout_us == 0) {
-            pthread_cond_wait(&s->wait_cv, &s->wait_lock);
+            pthread_cond_wait(&s->wait_cv_line.cv, &s->wait_lock_line.lock);
         } else {
-            int rc = pthread_cond_timedwait(&s->wait_cv, &s->wait_lock, &deadline);
+            int rc = pthread_cond_timedwait(&s->wait_cv_line.cv, &s->wait_lock_line.lock, &deadline);
             if (rc == ETIMEDOUT) {
                 /* One final acquisition attempt before declaring timeout. */
                 if (MTX_XCHG_ACQ32(&s->state, 2) == 0) break;
                 s->waiters--;
-                pthread_mutex_unlock(&s->wait_lock);
+                pthread_mutex_unlock(&s->wait_lock_line.lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
         }
     }
     s->waiters--;
     if (s->waiters == 0) MTX_STORE_RLX32(&s->state, 1);
-    pthread_mutex_unlock(&s->wait_lock);
+    pthread_mutex_unlock(&s->wait_lock_line.lock);
 #endif
 
     MTX_STORE_RLX64(&s->owner_tid, caller_tid);

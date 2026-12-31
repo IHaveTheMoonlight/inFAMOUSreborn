@@ -689,7 +689,7 @@ static inline __attribute__((always_inline)) u128 spu__v_fi(u128 a, u128 b) {
     const __m128i bad = _mm_or_si128(
         _mm_sub_epi32(eb, _mm_set1_epi32(14 << 23)),
         _mm_sub_epi32(_mm_set1_epi32(244 << 23), eb));
-    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0, 0)) return spu_fi(a, b);
+    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0, 0)) return spu__fi_ref_cold(a, b);
     const __m128 base = _mm_castsi128_ps(_mm_and_si128(B, _mm_set1_epi32((int)0xFFFFFC00u)));
     const __m128 p2 = _mm_castsi128_ps(_mm_and_si128(
         _mm_sub_epi32(B, _mm_set1_epi32(13 << 23)),

@@ -769,12 +769,11 @@ static __attribute__((noinline, cold)) void spu_ls_write128_diag(spu_context* ct
 static inline __attribute__((always_inline)) void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
 {
     lsa &= SPU_LS_MASK & ~0xFu;
-    uint8_t* p = &ctx->ls[lsa];
     if (__builtin_expect(g_spu_ls_wr_diag != 0 || lsa == 0x1320, 0)) {
         spu_ls_write128_diag(ctx, lsa, val);
         return;
     }
-    spu__ls_st128(p, val);
+    spu__ls_st128(&ctx->ls[lsa], val);
 }
 
 /* ---------------------------------------------------------------------------

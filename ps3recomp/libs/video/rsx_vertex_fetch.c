@@ -568,9 +568,14 @@ static inline u64 rsx_vtx_swap16_pairs64(u64 x)
 }
 
 #if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+static inline __m128i rsx_vtx_bswap16x8_sse2(__m128i v)
+{
+    return _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+}
+
 static inline __m128i rsx_vtx_bswap32x4_sse2(__m128i v)
 {
-    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+    v = rsx_vtx_bswap16x8_sse2(v);
     v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
     return _mm_shufflehi_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
 }
@@ -579,6 +584,50 @@ static inline __m128i rsx_vtx_xyz1_i32_sse2(__m128i v)
 {
     return _mm_or_si128(_mm_and_si128(v, _mm_setr_epi32(-1, -1, -1, 0)),
                         _mm_setr_epi32(0, 0, 0, (int)0x3F800000));
+}
+
+/* SSE2 baseline twin of rsx_half_lanes_to_f32. */
+static inline __m128i rsx_vtx_half_lanes_to_f32_sse2(__m128i h)
+{
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i sgn = _mm_slli_epi32(
+        _mm_and_si128(h, _mm_set1_epi32(0x8000)), 16);
+    const __m128i exp_man = _mm_slli_epi32(
+        _mm_and_si128(h, _mm_set1_epi32(0x7FFF)), 13);
+    const __m128i exp = _mm_and_si128(exp_man, _mm_set1_epi32(0x0F800000));
+    const __m128i is_zero = _mm_cmpeq_epi32(exp, zero);
+    const __m128i is_inf = _mm_cmpeq_epi32(exp, _mm_set1_epi32(0x0F800000));
+    __m128i body = _mm_add_epi32(exp_man, _mm_set1_epi32(0x38000000));
+    body = _mm_or_si128(body,
+        _mm_and_si128(is_inf, _mm_set1_epi32(0x7F800000)));
+    body = _mm_andnot_si128(is_zero, body);
+    return _mm_or_si128(sgn, body);
+}
+
+static inline __m128i rsx_vtx_s16x4_low_sse2(__m128i v)
+{
+    return _mm_srai_epi32(
+        _mm_unpacklo_epi16(_mm_setzero_si128(), v), 16);
+}
+
+static inline __m128i rsx_vtx_s16x4_high_sse2(__m128i v)
+{
+    return _mm_srai_epi32(
+        _mm_unpackhi_epi16(_mm_setzero_si128(), v), 16);
+}
+
+static inline __m128i rsx_vtx_load_4x_s16_be_sse2(const u8* p)
+{
+    const __m128i v = rsx_vtx_bswap16x8_sse2(
+        _mm_loadl_epi64((const __m128i*)p));
+    return rsx_vtx_s16x4_low_sse2(v);
+}
+
+static inline __m128i rsx_vtx_zeroext_u8x4_sse2(u32 raw)
+{
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i b = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)raw), zero);
+    return _mm_unpacklo_epi16(b, zero);
 }
 #endif
 
@@ -1592,27 +1641,56 @@ static inline void rsx_vtx_decode_f32_4_out(const u8* p, float out[4])
 
 static inline void rsx_vtx_decode_f16_4_out(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    const __m128i v = rsx_vtx_bswap16x8_sse2(
+        _mm_loadl_epi64((const __m128i*)p));
+    const __m128i h = _mm_unpacklo_epi16(v, _mm_setzero_si128());
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_half_lanes_to_f32_sse2(h));
+#else
     rsx_vtx_decode_f16_generic(4u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_snorm16_4_out(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    const __m128i iv = rsx_vtx_load_4x_s16_be_sse2(p);
+    _mm_storeu_ps(out, _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(32767.0f)));
+#else
     rsx_vtx_decode_snorm16_generic(4u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_unorm8_4_out(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    u32 raw;
+    memcpy(&raw, p, 4);
+    const __m128i iv = rsx_vtx_zeroext_u8x4_sse2(raw);
+    _mm_storeu_ps(out, _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f)));
+#else
     rsx_vtx_decode_unorm8_generic(4u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_sint16_4_out(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    _mm_storeu_ps(out, _mm_cvtepi32_ps(rsx_vtx_load_4x_s16_be_sse2(p)));
+#else
     rsx_vtx_decode_sint16_generic(4u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_uint8_4_out(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    u32 raw;
+    memcpy(&raw, p, 4);
+    _mm_storeu_ps(out, _mm_cvtepi32_ps(rsx_vtx_zeroext_u8x4_sse2(raw)));
+#else
     rsx_vtx_decode_uint8_generic(4u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_f32_3_alpha(const u8* p, float out[4])
@@ -1642,64 +1720,158 @@ static inline void rsx_vtx_decode_f32_2_alpha(const u8* p, float out[4])
 #endif
 }
 
+#if defined(RSX_VTX_SSE2)
+static inline __m128i rsx_vtx_raw3_sse2(const u8* p)
+{
+    u32 lo4; u16 hi2;
+    memcpy(&lo4, p, 4);
+    memcpy(&hi2, p + 4, 2);
+    return _mm_unpacklo_epi32(_mm_cvtsi32_si128((int)lo4),
+                              _mm_cvtsi32_si128((int)hi2));
+}
+#endif
+
 static inline void rsx_vtx_decode_f16_3_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    const __m128i v = rsx_vtx_bswap16x8_sse2(rsx_vtx_raw3_sse2(p));
+    const __m128i h = _mm_unpacklo_epi16(v, _mm_setzero_si128());
+    const __m128i fv = rsx_vtx_half_lanes_to_f32_sse2(h);
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(fv));
+#else
     out[3] = 1.0f;
     rsx_vtx_decode_f16_generic(3u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_f16_2_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    u32 lo4;
+    memcpy(&lo4, p, 4);
+    const __m128i v = rsx_vtx_bswap16x8_sse2(
+        _mm_cvtsi32_si128((int)lo4));
+    const __m128i h = _mm_unpacklo_epi16(v, _mm_setzero_si128());
+    const __m128i fv = rsx_vtx_half_lanes_to_f32_sse2(h);
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(fv));
+#else
     out[2] = 0.0f; out[3] = 1.0f;
     rsx_vtx_decode_f16_generic(2u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_snorm16_3_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    const __m128i v = rsx_vtx_bswap16x8_sse2(rsx_vtx_raw3_sse2(p));
+    const __m128i iv = rsx_vtx_s16x4_low_sse2(v);
+    const __m128i fv = _mm_castps_si128(
+        _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(32767.0f)));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(fv));
+#else
     out[3] = 1.0f;
     rsx_vtx_decode_snorm16_generic(3u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_snorm16_2_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    u32 lo4;
+    memcpy(&lo4, p, 4);
+    const __m128i v = rsx_vtx_bswap16x8_sse2(
+        _mm_cvtsi32_si128((int)lo4));
+    const __m128i iv = rsx_vtx_s16x4_low_sse2(v);
+    const __m128i fv = _mm_castps_si128(
+        _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(32767.0f)));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(fv));
+#else
     out[2] = 0.0f; out[3] = 1.0f;
     rsx_vtx_decode_snorm16_generic(2u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_sint16_3_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    const __m128i v = rsx_vtx_bswap16x8_sse2(rsx_vtx_raw3_sse2(p));
+    const __m128i iv = rsx_vtx_s16x4_low_sse2(v);
+    const __m128i fv = _mm_castps_si128(_mm_cvtepi32_ps(iv));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(fv));
+#else
     out[3] = 1.0f;
     rsx_vtx_decode_sint16_generic(3u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_sint16_2_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    u32 lo4;
+    memcpy(&lo4, p, 4);
+    const __m128i v = rsx_vtx_bswap16x8_sse2(
+        _mm_cvtsi32_si128((int)lo4));
+    const __m128i iv = rsx_vtx_s16x4_low_sse2(v);
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(
+        _mm_castps_si128(_mm_cvtepi32_ps(iv))));
+#else
     out[2] = 0.0f; out[3] = 1.0f;
     rsx_vtx_decode_sint16_generic(2u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_unorm8_3_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16);
+    const __m128i iv = rsx_vtx_zeroext_u8x4_sse2(raw);
+    const __m128i fv = _mm_castps_si128(
+        _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f)));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(fv));
+#else
     out[3] = 1.0f;
     rsx_vtx_decode_unorm8_generic(3u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_unorm8_2_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8);
+    const __m128i iv = rsx_vtx_zeroext_u8x4_sse2(raw);
+    const __m128i fv = _mm_castps_si128(
+        _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f)));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(fv));
+#else
     out[2] = 0.0f; out[3] = 1.0f;
     rsx_vtx_decode_unorm8_generic(2u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_uint8_3_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16);
+    const __m128i iv = rsx_vtx_zeroext_u8x4_sse2(raw);
+    const __m128i fv = _mm_castps_si128(_mm_cvtepi32_ps(iv));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(fv));
+#else
     out[3] = 1.0f;
     rsx_vtx_decode_uint8_generic(3u, p, out);
+#endif
 }
 
 static inline void rsx_vtx_decode_uint8_2_alpha(const u8* p, float out[4])
 {
+#if defined(RSX_VTX_SSE2)
+    const u32 raw = (u32)p[0] | ((u32)p[1] << 8);
+    const __m128i iv = rsx_vtx_zeroext_u8x4_sse2(raw);
+    const __m128i fv = _mm_castps_si128(_mm_cvtepi32_ps(iv));
+    _mm_storeu_si128((__m128i*)out, rsx_vtx_xyz1_i32_sse2(fv));
+#else
     out[2] = 0.0f; out[3] = 1.0f;
     rsx_vtx_decode_uint8_generic(2u, p, out);
+#endif
 }
 #endif
 
@@ -1928,6 +2100,12 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
             break;
         }
 #endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+        if (n == 4u) {
+            rsx_vtx_decode_f16_4_out(p, out);
+            break;
+        }
+#endif
         rsx_vtx_decode_f16_generic(n, p, out);
         break;
     case 4: /* UB: u8 normalized [0,1] */
@@ -1964,6 +2142,12 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         if (n == 3u) {
             const u32 raw = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16);
             rsx_store_3f_bits_neon(out, rsx_unorm8_4_bits_neon(raw));
+            break;
+        }
+#endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+        if (n == 4u) {
+            rsx_vtx_decode_unorm8_4_out(p, out);
             break;
         }
 #endif
@@ -2008,6 +2192,12 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
             break;
         }
 #endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+        if (n == 4u) {
+            rsx_vtx_decode_snorm16_4_out(p, out);
+            break;
+        }
+#endif
         rsx_vtx_decode_snorm16_generic(n, p, out);
         break;
     case 5: /* S32K: s16 integer */
@@ -2049,6 +2239,12 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
             break;
         }
 #endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+        if (n == 4u) {
+            rsx_vtx_decode_sint16_4_out(p, out);
+            break;
+        }
+#endif
         rsx_vtx_decode_sint16_generic(n, p, out);
         break;
     case 7: /* UB256: u8 unnormalized */
@@ -2085,6 +2281,12 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         if (n == 3u) {
             const u32 raw = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16);
             rsx_store_3f_bits_neon(out, rsx_uint8_4_bits_neon(raw));
+            break;
+        }
+#endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+        if (n == 4u) {
+            rsx_vtx_decode_uint8_4_out(p, out);
             break;
         }
 #endif
@@ -2400,6 +2602,36 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+            if (stride == 8u) {
+                const __m128i zero = _mm_setzero_si128();
+                for (; i + 4u <= limit; i += 4u) {
+                    const u8* sp = src + (size_t)i * 8u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m128i a = rsx_vtx_bswap16x8_sse2(
+                        _mm_loadu_si128((const __m128i*)(sp)));
+                    const __m128i b = rsx_vtx_bswap16x8_sse2(
+                        _mm_loadu_si128((const __m128i*)(sp + 16u)));
+                    _mm_storeu_si128((__m128i*)(op),
+                        rsx_vtx_half_lanes_to_f32_sse2(_mm_unpacklo_epi16(a, zero)));
+                    _mm_storeu_si128((__m128i*)(op + 4u),
+                        rsx_vtx_half_lanes_to_f32_sse2(_mm_unpackhi_epi16(a, zero)));
+                    _mm_storeu_si128((__m128i*)(op + 8u),
+                        rsx_vtx_half_lanes_to_f32_sse2(_mm_unpacklo_epi16(b, zero)));
+                    _mm_storeu_si128((__m128i*)(op + 12u),
+                        rsx_vtx_half_lanes_to_f32_sse2(_mm_unpackhi_epi16(b, zero)));
+                }
+                for (; i + 2u <= limit; i += 2u) {
+                    const __m128i a = rsx_vtx_bswap16x8_sse2(
+                        _mm_loadu_si128((const __m128i*)(src + (size_t)i * 8u)));
+                    float* op = dst + (size_t)i * 4u;
+                    _mm_storeu_si128((__m128i*)(op),
+                        rsx_vtx_half_lanes_to_f32_sse2(_mm_unpacklo_epi16(a, zero)));
+                    _mm_storeu_si128((__m128i*)(op + 4u),
+                        rsx_vtx_half_lanes_to_f32_sse2(_mm_unpackhi_epi16(a, zero)));
+                }
+            }
+#endif
             for (; i < limit; i++) {
                 rsx_vtx_decode_f16_4_out(src + (size_t)i * stride,
                                          dst + (size_t)i * 4u);
@@ -2515,6 +2747,36 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+            if (stride == 8u) {
+                const __m128 denom = _mm_set1_ps(32767.0f);
+                for (; i + 4u <= limit; i += 4u) {
+                    const u8* sp = src + (size_t)i * 8u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m128i a = rsx_vtx_bswap16x8_sse2(
+                        _mm_loadu_si128((const __m128i*)(sp)));
+                    const __m128i b = rsx_vtx_bswap16x8_sse2(
+                        _mm_loadu_si128((const __m128i*)(sp + 16u)));
+                    _mm_storeu_ps(op, _mm_div_ps(_mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_low_sse2(a)), denom));
+                    _mm_storeu_ps(op + 4u, _mm_div_ps(_mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_high_sse2(a)), denom));
+                    _mm_storeu_ps(op + 8u, _mm_div_ps(_mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_low_sse2(b)), denom));
+                    _mm_storeu_ps(op + 12u, _mm_div_ps(_mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_high_sse2(b)), denom));
+                }
+                for (; i + 2u <= limit; i += 2u) {
+                    const __m128i a = rsx_vtx_bswap16x8_sse2(
+                        _mm_loadu_si128((const __m128i*)(src + (size_t)i * 8u)));
+                    float* op = dst + (size_t)i * 4u;
+                    _mm_storeu_ps(op, _mm_div_ps(_mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_low_sse2(a)), denom));
+                    _mm_storeu_ps(op + 4u, _mm_div_ps(_mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_high_sse2(a)), denom));
+                }
+            }
+#endif
             for (; i < limit; i++) {
                 rsx_vtx_decode_snorm16_4_out(src + (size_t)i * stride,
                                              dst + (size_t)i * 4u);
@@ -2612,6 +2874,37 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                     const __m128i v1 = rsx_zeroext_4x_u8(_mm_srli_si128(raw, 4));
                     _mm_storeu_ps(op,      _mm_div_ps(_mm_cvtepi32_ps(v0), denom));
                     _mm_storeu_ps(op + 4u, _mm_div_ps(_mm_cvtepi32_ps(v1), denom));
+                }
+            }
+#endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+            if (stride == 4u) {
+                const __m128i zero = _mm_setzero_si128();
+                const __m128 denom = _mm_set1_ps(255.0f);
+                for (; i + 4u <= limit; i += 4u) {
+                    const u8* sp = src + (size_t)i * 4u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m128i raw = _mm_loadu_si128((const __m128i*)(sp));
+                    const __m128i lo = _mm_unpacklo_epi8(raw, zero);
+                    const __m128i hi = _mm_unpackhi_epi8(raw, zero);
+                    _mm_storeu_ps(op, _mm_div_ps(_mm_cvtepi32_ps(
+                        _mm_unpacklo_epi16(lo, zero)), denom));
+                    _mm_storeu_ps(op + 4u, _mm_div_ps(_mm_cvtepi32_ps(
+                        _mm_unpackhi_epi16(lo, zero)), denom));
+                    _mm_storeu_ps(op + 8u, _mm_div_ps(_mm_cvtepi32_ps(
+                        _mm_unpacklo_epi16(hi, zero)), denom));
+                    _mm_storeu_ps(op + 12u, _mm_div_ps(_mm_cvtepi32_ps(
+                        _mm_unpackhi_epi16(hi, zero)), denom));
+                }
+                for (; i + 2u <= limit; i += 2u) {
+                    const __m128i raw = _mm_loadl_epi64(
+                        (const __m128i*)(src + (size_t)i * 4u));
+                    const __m128i lo = _mm_unpacklo_epi8(raw, zero);
+                    float* op = dst + (size_t)i * 4u;
+                    _mm_storeu_ps(op, _mm_div_ps(_mm_cvtepi32_ps(
+                        _mm_unpacklo_epi16(lo, zero)), denom));
+                    _mm_storeu_ps(op + 4u, _mm_div_ps(_mm_cvtepi32_ps(
+                        _mm_unpackhi_epi16(lo, zero)), denom));
                 }
             }
 #endif
@@ -2721,6 +3014,33 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+            if (stride == 8u) {
+                for (; i + 4u <= limit; i += 4u) {
+                    const u8* sp = src + (size_t)i * 8u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m128i a = rsx_vtx_bswap16x8_sse2(
+                        _mm_loadu_si128((const __m128i*)(sp)));
+                    const __m128i b = rsx_vtx_bswap16x8_sse2(
+                        _mm_loadu_si128((const __m128i*)(sp + 16u)));
+                    _mm_storeu_ps(op, _mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_low_sse2(a)));
+                    _mm_storeu_ps(op + 4u, _mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_high_sse2(a)));
+                    _mm_storeu_ps(op + 8u, _mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_low_sse2(b)));
+                    _mm_storeu_ps(op + 12u, _mm_cvtepi32_ps(
+                        rsx_vtx_s16x4_high_sse2(b)));
+                }
+                for (; i + 2u <= limit; i += 2u) {
+                    const __m128i a = rsx_vtx_bswap16x8_sse2(
+                        _mm_loadu_si128((const __m128i*)(src + (size_t)i * 8u)));
+                    float* op = dst + (size_t)i * 4u;
+                    _mm_storeu_ps(op, _mm_cvtepi32_ps(rsx_vtx_s16x4_low_sse2(a)));
+                    _mm_storeu_ps(op + 4u, _mm_cvtepi32_ps(rsx_vtx_s16x4_high_sse2(a)));
+                }
+            }
+#endif
             for (; i < limit; i++)
                 rsx_vtx_decode_sint16_4_out(src + (size_t)i * stride,
                                             dst + (size_t)i * 4u);
@@ -2811,6 +3131,36 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+            if (stride == 4u) {
+                const __m128i zero = _mm_setzero_si128();
+                for (; i + 4u <= limit; i += 4u) {
+                    const u8* sp = src + (size_t)i * 4u;
+                    float* op = dst + (size_t)i * 4u;
+                    const __m128i raw = _mm_loadu_si128((const __m128i*)(sp));
+                    const __m128i lo = _mm_unpacklo_epi8(raw, zero);
+                    const __m128i hi = _mm_unpackhi_epi8(raw, zero);
+                    _mm_storeu_ps(op, _mm_cvtepi32_ps(
+                        _mm_unpacklo_epi16(lo, zero)));
+                    _mm_storeu_ps(op + 4u, _mm_cvtepi32_ps(
+                        _mm_unpackhi_epi16(lo, zero)));
+                    _mm_storeu_ps(op + 8u, _mm_cvtepi32_ps(
+                        _mm_unpacklo_epi16(hi, zero)));
+                    _mm_storeu_ps(op + 12u, _mm_cvtepi32_ps(
+                        _mm_unpackhi_epi16(hi, zero)));
+                }
+                for (; i + 2u <= limit; i += 2u) {
+                    const __m128i raw = _mm_loadl_epi64(
+                        (const __m128i*)(src + (size_t)i * 4u));
+                    const __m128i lo = _mm_unpacklo_epi8(raw, zero);
+                    float* op = dst + (size_t)i * 4u;
+                    _mm_storeu_ps(op, _mm_cvtepi32_ps(
+                        _mm_unpacklo_epi16(lo, zero)));
+                    _mm_storeu_ps(op + 4u, _mm_cvtepi32_ps(
+                        _mm_unpackhi_epi16(lo, zero)));
+                }
+            }
+#endif
             for (; i < limit; i++)
                 rsx_vtx_decode_uint8_4_out(src + (size_t)i * stride,
                                            dst + (size_t)i * 4u);
@@ -2895,6 +3245,30 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
             for (; i + 4u <= limit; i += 4u) {
                 const __m128i be = _mm_shuffle_epi8(
                     _mm_loadu_si128((const __m128i*)(src + (size_t)i * 4u)), bs32);
+                const __m128i xi = _mm_srai_epi32(_mm_slli_epi32(be, 21), 21);
+                const __m128i yi = _mm_srai_epi32(_mm_slli_epi32(be, 10), 21);
+                const __m128i zi = _mm_srai_epi32(be, 22);
+                const __m128 fx = _mm_div_ps(_mm_cvtepi32_ps(xi), d11);
+                const __m128 fy = _mm_div_ps(_mm_cvtepi32_ps(yi), d11);
+                const __m128 fz = _mm_div_ps(_mm_cvtepi32_ps(zi), d10);
+                const __m128 t0 = _mm_unpacklo_ps(fx, fy);
+                const __m128 t1 = _mm_unpackhi_ps(fx, fy);
+                const __m128 t2 = _mm_unpacklo_ps(fz, one);
+                const __m128 t3 = _mm_unpackhi_ps(fz, one);
+                float* const o = dst + (size_t)i * 4u;
+                _mm_storeu_ps(o,       _mm_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0)));
+                _mm_storeu_ps(o + 4u,  _mm_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2)));
+                _mm_storeu_ps(o + 8u,  _mm_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0)));
+                _mm_storeu_ps(o + 12u, _mm_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2)));
+            }
+#endif
+#if defined(RSX_VTX_SSE2) && !defined(RSX_VTX_SSSE3)
+            const __m128 d11 = _mm_set1_ps(1023.0f);
+            const __m128 d10 = _mm_set1_ps(511.0f);
+            const __m128 one = _mm_set1_ps(1.0f);
+            for (; i + 4u <= limit; i += 4u) {
+                const __m128i be = rsx_vtx_bswap32x4_sse2(
+                    _mm_loadu_si128((const __m128i*)(src + (size_t)i * 4u)));
                 const __m128i xi = _mm_srai_epi32(_mm_slli_epi32(be, 21), 21);
                 const __m128i yi = _mm_srai_epi32(_mm_slli_epi32(be, 10), 21);
                 const __m128i zi = _mm_srai_epi32(be, 22);

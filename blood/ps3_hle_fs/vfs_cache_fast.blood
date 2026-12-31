@@ -17,12 +17,14 @@ priv const VFSC_I32_MAX_U64: u64 = 0x7FFFFFFFu64
 priv const VFSC_U32_MAX_U64: u64 = 0xFFFFFFFFu64
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn vfsc_ascii_lower(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn vfsc_sat_add_u64(a: u64, b: u64) -> u64 {
     if a > VFSC_U64_MAX - b { VFSC_U64_MAX } else { a + b }

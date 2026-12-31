@@ -65,7 +65,8 @@ priv const JPEG_ZIGZAG: [u64; 64] = [
     53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
 ]
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn jpeg_zigzag(idx: u64) -> u64 {
     JPEG_ZIGZAG[idx]
 }
@@ -191,12 +192,16 @@ priv const DCT_F32_HS2: f32 = 0.19134172f32
 priv const DCT_F32_HS3: f32 = 0.27778512f32
 priv const DCT_F32_HA: f32 = 0.35355339f32
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn clamp_round_u8_f32(x: f32) -> i32 {
     if x <= 0.0f32 { 0i32 } else if x >= 255.0f32 { 255i32 } else { (x + 0.5f32).to_i32() }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 priv fn ycbcr_to_rgb_i32(y_val: i32, cb_val: i32, cr_val: i32) -> (u8, u8, u8) {
     // Exact Q16 ITU-T T.871 fixed-point conversion (zero float ops, zero libm calls):
     //   1.402    * 65536 = 91881
@@ -213,6 +218,7 @@ priv fn ycbcr_to_rgb_i32(y_val: i32, cb_val: i32, cr_val: i32) -> (u8, u8, u8) {
 
 // Arithmetic right shift by 16 on eight exact small values held in f32.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn jpeg_shift16_f32x8(num: simd<f32, 8>) -> simd<i32, 8> {
     let zero = std.simd.f32x8.splat(0.0f32)
@@ -470,7 +476,8 @@ priv fn JpgBitReader.new(start: u64) -> JpgBitReader {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn JpgBitReader.fill(mut br: JpgBitReader, data: [u8]) {
     let dlen = data.len()
@@ -509,7 +516,8 @@ priv fn JpgBitReader.fill(mut br: JpgBitReader, data: [u8]) {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn JpgBitReader.read_bit(mut br: JpgBitReader, data: [u8]) -> u32 {
     if br.bit_cnt == 0u32 {
@@ -522,7 +530,8 @@ priv fn JpgBitReader.read_bit(mut br: JpgBitReader, data: [u8]) -> u32 {
     ((br.bit_buf >> br.bit_cnt.to_u64()) & 1u64).to_u32()
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn JpgBitReader.read_bits(mut br: JpgBitReader, data: [u8], n: u32) -> u32 {
     if n == 0u32 { return 0u32 }
@@ -566,7 +575,8 @@ priv fn JpgBitReader.align_restart(mut br: JpgBitReader, data: [u8]) {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn huff_decode_sym(mut br: JpgBitReader, data: [u8], tbl: JpgHuffTable) -> Result<u8, i32> {
     if !tbl.valid {
@@ -605,7 +615,8 @@ priv fn huff_decode_sym(mut br: JpgBitReader, data: [u8], tbl: JpgHuffTable) -> 
     .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn jpeg_extend(val: u32, nbits: u32) -> i32 {
     if nbits == 0u32 { return 0i32 }
@@ -628,7 +639,8 @@ struct JpgCompInfo {
     pub dc_pred: i32 = 0i32
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn clamp_u8(v: i32) -> u8 {
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
 }
@@ -1138,7 +1150,7 @@ priv fn JpgBitWriter.new_with_capacity(cap: u64) -> JpgBitWriter {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn JpgBitWriter.emit_byte(mut bw: JpgBitWriter, b: u8) {
     bw.out.push_byte(b)
@@ -1147,7 +1159,7 @@ priv fn JpgBitWriter.emit_byte(mut bw: JpgBitWriter, b: u8) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn JpgBitWriter.write_bits(mut bw: JpgBitWriter, code: u32, nbits: u32) {
     if nbits == 0u32 { return }
@@ -1168,7 +1180,8 @@ priv fn JpgBitWriter.flush(mut bw: JpgBitWriter) {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn jpeg_category(val: i32) -> (u32, u32) {
     if val == 0i32 { return (0u32, 0u32) }
     let abs_v = if val < 0i32 { (0i32 - val).to_u32() } else { val.to_u32() }
@@ -1274,7 +1287,8 @@ priv fn write_dht(mut out: std.bytes.Bytes, tc_th: u8, bits: [u8; 16], vals: [u8
     out.push_bytes(vals)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn round_i32_f32(x: f32) -> i32 {
     if x >= 0.0f32 { (x + 0.5f32).to_i32() } else { (x - 0.5f32).to_i32() }
 }

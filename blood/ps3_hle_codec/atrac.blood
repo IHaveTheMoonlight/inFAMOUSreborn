@@ -254,7 +254,8 @@ pub fn atrac_qmf_window() -> [f32; 48] {
 }
 
 /// Pure-Blood two-subband 48-tap inverse QMF synthesis filterbank (matches ff_atrac_iqmf).
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn atrac_iqmf_run(
     temp: [f32],
@@ -530,6 +531,7 @@ pub fn atrac_sine_window(n_full: u64) -> Vec<f32> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn clamp_pcm(x: f32) -> f32 {
     if std.f32.is_nan(x) || std.f32.is_infinite(x) {

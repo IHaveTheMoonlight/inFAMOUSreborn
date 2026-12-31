@@ -166,20 +166,24 @@ pub fn NpdHeader.content_id_str(hdr: NpdHeader) -> str {
     b.into_str_lossy()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn compute_npd_dev_hash(hdr96: [u8], klic: [u8; 16]) -> [u8; 16] {
     let ck: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        ck[i] = klic[i] ^ NP_OMAC_KEY_2[i]
-    }
+    let kv = std.simd.u8x16.load_slice(klic, 0u64)
+    let ov = std.simd.u8x16.load_slice(NP_OMAC_KEY_2, 0u64)
+    std.simd.u8x16.store_slice(kv ^ ov, mut ck, 0u64)
     aes128_cmac(ck, hdr96)
 }
 
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn verify_dev_hash(hdr_bytes: [u8], klic: [u8; 16]) -> bool {
     if hdr_bytes.len() < 0x70u64 { return false }
     let expected: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        expected[i] = hdr_bytes[0x60u64 + i]
-    }
+    let ev = std.simd.u8x16.load_slice(hdr_bytes, 0x60u64)
+    std.simd.u8x16.store_slice(ev, mut expected, 0u64)
     bytes_eq_16(compute_npd_dev_hash(hdr_bytes[0u64..0x60u64], klic), expected)
 }
 
@@ -204,9 +208,7 @@ priv fn derive_block_keys(
 ) -> ([u8; 16], [u8; 20]) {
     let bk: [u8; 16] = [0u8; 16]
     if version > 1u32 {
-        for i in 0u64..12u64 {
-            bk[i] = dev_hash[i]
-        }
+        let _ = std.slice.copy_from(mut bk[0u64..12u64], dev_hash[0u64..12u64])
     }
     bk[12] = (block_idx >> 24u32).to_u8()
     bk[13] = (block_idx >> 16u32).to_u8()
@@ -229,19 +231,21 @@ priv fn derive_block_keys(
     if enc_key {
         let kc = aes128_cbc_decrypt(erk, zero_iv, kres)
         let kh = aes128_cbc_decrypt(erk, zero_iv, hseed)
-        for i in 0u64..16u64 {
-            ckey[i] = kc[i]
-            hkey[i] = kh[i]
-        }
+        let kcv = std.simd.u8x16.load_slice(kc.view_of(), 0u64)
+        let khv = std.simd.u8x16.load_slice(kh.view_of(), 0u64)
+        std.simd.u8x16.store_slice(kcv, mut ckey, 0u64)
+        std.simd.u8x16.store_slice(khv, mut hkey, 0u64)
     } else {
-        for i in 0u64..16u64 {
-            ckey[i] = kres[i]
-            hkey[i] = hseed[i]
-        }
+        let kv = std.simd.u8x16.load_slice(kres, 0u64)
+        let hv = std.simd.u8x16.load_slice(hseed, 0u64)
+        std.simd.u8x16.store_slice(kv, mut ckey, 0u64)
+        std.simd.u8x16.store_slice(hv, mut hkey, 0u64)
     }
     (ckey, hkey)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn edat_hash_alg(flags: u32) -> i32 {
     let alg = if (flags & EDAT_FLAG_0x10) == 0u32 {
@@ -254,21 +258,18 @@ priv fn edat_hash_alg(flags: u32) -> i32 {
     alg.wrapping_add(0i32)
 }
 
-@overflow(wrap)
 priv fn compute_block_mac(hash_alg: i32, hkey: [u8; 20], enc_block: [u8]) -> [u8; 16] {
     if hash_alg == 2i32 {
         let k16: [u8; 16] = [0u8; 16]
-        for i in 0u64..16u64 {
-            k16[i] = hkey[i]
-        }
+        let hv = std.simd.u8x16.load_slice(hkey, 0u64)
+        std.simd.u8x16.store_slice(hv, mut k16, 0u64)
         return aes128_cmac(k16, enc_block)
     }
     let key_len: u64 = if hash_alg == 1i32 { 20u64 } else { 16u64 }
     let digest = hmac_sha1(hkey[0u64..key_len], enc_block)
     let mac16: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        mac16[i] = digest[i]
-    }
+    let dv = std.simd.u8x16.load_slice(digest, 0u64)
+    std.simd.u8x16.store_slice(dv, mut mac16, 0u64)
     mac16
 }
 
@@ -292,9 +293,9 @@ pub fn decrypt_sdata_bytes(data: [u8]) -> Vec<u8> fails { EdatError } {
 
     let meta_0x20 = (hdr.flags & EDAT_FLAG_0x20) != 0u32
     let crypt_key: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        crypt_key[i] = hdr.dev_hash[i] ^ SDAT_KEY[i]
-    }
+    let dhv = std.simd.u8x16.load_slice(hdr.dev_hash, 0u64)
+    let skv = std.simd.u8x16.load_slice(SDAT_KEY, 0u64)
+    std.simd.u8x16.store_slice(dhv ^ skv, mut crypt_key, 0u64)
     let rk_file = aes128_expand_key(crypt_key)
     let bsz = hdr.block_size.to_u64()
     let total_blocks = (hdr.file_size + bsz - 1u64) / bsz
@@ -343,9 +344,9 @@ pub fn decrypt_edat_bytes(data: [u8], rif_key: Option<[u8; 16]>) -> Vec<u8> fail
     let key: [u8; 16] = [0u8; 16]
     let have_key = false
     if hdr.is_sdat() {
-        for i in 0u64..16u64 {
-            key[i] = hdr.dev_hash[i] ^ SDAT_KEY[i]
-        }
+        let dhv = std.simd.u8x16.load_slice(hdr.dev_hash, 0u64)
+        let skv = std.simd.u8x16.load_slice(SDAT_KEY, 0u64)
+        std.simd.u8x16.store_slice(dhv ^ skv, mut key, 0u64)
         have_key = true
     } else {
         let found = find_klicensee(data)
@@ -388,13 +389,12 @@ pub fn decrypt_edat_bytes(data: [u8], rif_key: Option<[u8; 16]>) -> Vec<u8> fail
         }
         let block_hash: [u8; 16] = [0u8; 16]
         if meta_size == 0x20u64 {
-            for k in 0u64..16u64 {
-                block_hash[k] = data[meta_off + k] ^ data[meta_off + 16u64 + k]
-            }
+            let h0 = std.simd.u8x16.load_slice(data, meta_off)
+            let h1 = std.simd.u8x16.load_slice(data, meta_off + 16u64)
+            std.simd.u8x16.store_slice(h0 ^ h1, mut block_hash, 0u64)
         } else {
-            for k in 0u64..16u64 {
-                block_hash[k] = data[meta_off + k]
-            }
+            let h0 = std.simd.u8x16.load_slice(data, meta_off)
+            std.simd.u8x16.store_slice(h0, mut block_hash, 0u64)
         }
 
         let len = if b == total_blocks - 1u64 && (hdr.file_size % bsz) != 0u64 {

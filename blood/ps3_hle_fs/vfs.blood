@@ -25,18 +25,21 @@ pub struct VfsManager {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn norm_slash_byte(b: u8) -> u8 {
     if b == 92u8 { 47u8 } else { b }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn is_slash_byte(b: u8) -> bool {
     b == 47u8 || b == 92u8
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn has_backslash(raw: [u8]) -> bool {
     let n = raw.len()

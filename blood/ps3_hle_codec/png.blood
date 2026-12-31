@@ -226,6 +226,7 @@ priv const CRC32_T3: [u32; 256] = [
     0x43D23E48u32, 0xFB6E592Du32, 0xE9DBF6C3u32, 0x516791A6u32, 0xCCB0A91Fu32, 0x740CCE7Au32, 0x66B96194u32, 0xDE0506F1u32,
 ]
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn crc32_update(crc_init: u32, data: [u8]) -> u32 {
     let crc = crc_init
@@ -260,6 +261,8 @@ pub fn crc32_update(crc_init: u32, data: [u8]) -> u32 {
     crc
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn crc32_bytes(data: [u8]) -> u32 {
     let v = crc32_update(0xFFFFFFFFu32, data) ^ 0xFFFFFFFFu32
@@ -323,6 +326,17 @@ priv fn unfilter_scanline_into(filter: u8, bpp: u64, row: [u8], prev: [u8], has_
         1 => {
             let _ = std.slice.copy_from(mut dst[0u64..first], row[0u64..first])
             let i = first
+            while i + 8u64 <= n {
+                dst[i] = row[i] + dst[i - bpp]
+                dst[i + 1u64] = row[i + 1u64] + dst[i + 1u64 - bpp]
+                dst[i + 2u64] = row[i + 2u64] + dst[i + 2u64 - bpp]
+                dst[i + 3u64] = row[i + 3u64] + dst[i + 3u64 - bpp]
+                dst[i + 4u64] = row[i + 4u64] + dst[i + 4u64 - bpp]
+                dst[i + 5u64] = row[i + 5u64] + dst[i + 5u64 - bpp]
+                dst[i + 6u64] = row[i + 6u64] + dst[i + 6u64 - bpp]
+                dst[i + 7u64] = row[i + 7u64] + dst[i + 7u64 - bpp]
+                i = i + 8u64
+            }
             while i + 4u64 <= n {
                 dst[i] = row[i] + dst[i - bpp]
                 dst[i + 1u64] = row[i + 1u64] + dst[i + 1u64 - bpp]
@@ -370,6 +384,17 @@ priv fn unfilter_scanline_into(filter: u8, bpp: u64, row: [u8], prev: [u8], has_
                 dst[i] = row[i] + (prev[i] >> 1u8)
             }
             let i = first
+            while i + 8u64 <= n {
+                dst[i] = row[i] + (((dst[i - bpp].to_u32() + prev[i].to_u32()) >> 1u32).to_u8())
+                dst[i + 1u64] = row[i + 1u64] + (((dst[i + 1u64 - bpp].to_u32() + prev[i + 1u64].to_u32()) >> 1u32).to_u8())
+                dst[i + 2u64] = row[i + 2u64] + (((dst[i + 2u64 - bpp].to_u32() + prev[i + 2u64].to_u32()) >> 1u32).to_u8())
+                dst[i + 3u64] = row[i + 3u64] + (((dst[i + 3u64 - bpp].to_u32() + prev[i + 3u64].to_u32()) >> 1u32).to_u8())
+                dst[i + 4u64] = row[i + 4u64] + (((dst[i + 4u64 - bpp].to_u32() + prev[i + 4u64].to_u32()) >> 1u32).to_u8())
+                dst[i + 5u64] = row[i + 5u64] + (((dst[i + 5u64 - bpp].to_u32() + prev[i + 5u64].to_u32()) >> 1u32).to_u8())
+                dst[i + 6u64] = row[i + 6u64] + (((dst[i + 6u64 - bpp].to_u32() + prev[i + 6u64].to_u32()) >> 1u32).to_u8())
+                dst[i + 7u64] = row[i + 7u64] + (((dst[i + 7u64 - bpp].to_u32() + prev[i + 7u64].to_u32()) >> 1u32).to_u8())
+                i = i + 8u64
+            }
             while i + 4u64 <= n {
                 dst[i] = row[i] + (((dst[i - bpp].to_u32() + prev[i].to_u32()) >> 1u32).to_u8())
                 dst[i + 1u64] = row[i + 1u64] + (((dst[i + 1u64 - bpp].to_u32() + prev[i + 1u64].to_u32()) >> 1u32).to_u8())
@@ -426,6 +451,18 @@ priv fn unfilter_scanline_in_buf(
         1 => {
             let _ = std.slice.copy_from(mut buf[cur_off..cur_off + first], row[0u64..first])
             let i = first
+            while i + 8u64 <= n {
+                let d = cur_off + i
+                buf[d] = row[i] + buf[d - bpp]
+                buf[d + 1u64] = row[i + 1u64] + buf[d + 1u64 - bpp]
+                buf[d + 2u64] = row[i + 2u64] + buf[d + 2u64 - bpp]
+                buf[d + 3u64] = row[i + 3u64] + buf[d + 3u64 - bpp]
+                buf[d + 4u64] = row[i + 4u64] + buf[d + 4u64 - bpp]
+                buf[d + 5u64] = row[i + 5u64] + buf[d + 5u64 - bpp]
+                buf[d + 6u64] = row[i + 6u64] + buf[d + 6u64 - bpp]
+                buf[d + 7u64] = row[i + 7u64] + buf[d + 7u64 - bpp]
+                i = i + 8u64
+            }
             while i + 4u64 <= n {
                 let d = cur_off + i
                 buf[d] = row[i] + buf[d - bpp]
@@ -478,6 +515,19 @@ priv fn unfilter_scanline_in_buf(
                 buf[cur_off + i] = row[i] + (buf[prev_off + i] >> 1u8)
             }
             let i = first
+            while i + 8u64 <= n {
+                let d = cur_off + i
+                let p = prev_off + i
+                buf[d] = row[i] + (((buf[d - bpp].to_u32() + buf[p].to_u32()) >> 1u32).to_u8())
+                buf[d + 1u64] = row[i + 1u64] + (((buf[d + 1u64 - bpp].to_u32() + buf[p + 1u64].to_u32()) >> 1u32).to_u8())
+                buf[d + 2u64] = row[i + 2u64] + (((buf[d + 2u64 - bpp].to_u32() + buf[p + 2u64].to_u32()) >> 1u32).to_u8())
+                buf[d + 3u64] = row[i + 3u64] + (((buf[d + 3u64 - bpp].to_u32() + buf[p + 3u64].to_u32()) >> 1u32).to_u8())
+                buf[d + 4u64] = row[i + 4u64] + (((buf[d + 4u64 - bpp].to_u32() + buf[p + 4u64].to_u32()) >> 1u32).to_u8())
+                buf[d + 5u64] = row[i + 5u64] + (((buf[d + 5u64 - bpp].to_u32() + buf[p + 5u64].to_u32()) >> 1u32).to_u8())
+                buf[d + 6u64] = row[i + 6u64] + (((buf[d + 6u64 - bpp].to_u32() + buf[p + 6u64].to_u32()) >> 1u32).to_u8())
+                buf[d + 7u64] = row[i + 7u64] + (((buf[d + 7u64 - bpp].to_u32() + buf[p + 7u64].to_u32()) >> 1u32).to_u8())
+                i = i + 8u64
+            }
             while i + 4u64 <= n {
                 let d = cur_off + i
                 let p = prev_off + i
@@ -522,14 +572,16 @@ priv fn unfilter_scanline_in_buf(
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn abs_diff_u8(x: u8, pred: u8) -> u64 {
     let s = (x - pred).to_i8().to_i32()
     if s < 0i32 { (0i32 - s).to_u64() } else { s.to_u64() }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn abs_i8_u8(x: u8) -> u64 {
     let s = x.to_i8().to_i32()
@@ -1201,15 +1253,33 @@ priv fn encode_filtered_into(
                 for i in 0u64..lead {
                     dst[out_off + i] = cur_v[i] - (prev_v[i] >> 1u8)
                 }
-                for i in lead..row_bytes {
+                let i = lead
+                while i + 4u64 <= row_bytes {
+                    dst[out_off + i] = cur_v[i] - (((cur_v[i - bpp].to_u32() + prev_v[i].to_u32()) >> 1u32).to_u8())
+                    dst[out_off + i + 1u64] = cur_v[i + 1u64] - (((cur_v[i + 1u64 - bpp].to_u32() + prev_v[i + 1u64].to_u32()) >> 1u32).to_u8())
+                    dst[out_off + i + 2u64] = cur_v[i + 2u64] - (((cur_v[i + 2u64 - bpp].to_u32() + prev_v[i + 2u64].to_u32()) >> 1u32).to_u8())
+                    dst[out_off + i + 3u64] = cur_v[i + 3u64] - (((cur_v[i + 3u64 - bpp].to_u32() + prev_v[i + 3u64].to_u32()) >> 1u32).to_u8())
+                    i = i + 4u64
+                }
+                while i < row_bytes {
                     let a = cur_v[i - bpp]
                     let b = prev_v[i]
                     dst[out_off + i] = cur_v[i] - (((a.to_u32() + b.to_u32()) >> 1u32).to_u8())
+                    i = i + 1u64
                 }
             } else {
                 let _ = std.slice.copy_from(mut dst[out_off..out_off + lead], cur_v[0u64..lead])
-                for i in lead..row_bytes {
+                let i = lead
+                while i + 4u64 <= row_bytes {
                     dst[out_off + i] = cur_v[i] - (cur_v[i - bpp] >> 1u8)
+                    dst[out_off + i + 1u64] = cur_v[i + 1u64] - (cur_v[i + 1u64 - bpp] >> 1u8)
+                    dst[out_off + i + 2u64] = cur_v[i + 2u64] - (cur_v[i + 2u64 - bpp] >> 1u8)
+                    dst[out_off + i + 3u64] = cur_v[i + 3u64] - (cur_v[i + 3u64 - bpp] >> 1u8)
+                    i = i + 4u64
+                }
+                while i < row_bytes {
+                    dst[out_off + i] = cur_v[i] - (cur_v[i - bpp] >> 1u8)
+                    i = i + 1u64
                 }
             }
         } else if f == 4u8 {
@@ -1218,13 +1288,31 @@ priv fn encode_filtered_into(
                 for i in 0u64..lead {
                     dst[out_off + i] = cur_v[i] - prev_v[i]
                 }
-                for i in lead..row_bytes {
+                let i = lead
+                while i + 4u64 <= row_bytes {
                     dst[out_off + i] = cur_v[i] - paeth_predictor(cur_v[i - bpp], prev_v[i], prev_v[i - bpp])
+                    dst[out_off + i + 1u64] = cur_v[i + 1u64] - paeth_predictor(cur_v[i + 1u64 - bpp], prev_v[i + 1u64], prev_v[i + 1u64 - bpp])
+                    dst[out_off + i + 2u64] = cur_v[i + 2u64] - paeth_predictor(cur_v[i + 2u64 - bpp], prev_v[i + 2u64], prev_v[i + 2u64 - bpp])
+                    dst[out_off + i + 3u64] = cur_v[i + 3u64] - paeth_predictor(cur_v[i + 3u64 - bpp], prev_v[i + 3u64], prev_v[i + 3u64 - bpp])
+                    i = i + 4u64
+                }
+                while i < row_bytes {
+                    dst[out_off + i] = cur_v[i] - paeth_predictor(cur_v[i - bpp], prev_v[i], prev_v[i - bpp])
+                    i = i + 1u64
                 }
             } else {
                 let _ = std.slice.copy_from(mut dst[out_off..out_off + lead], cur_v[0u64..lead])
-                for i in lead..row_bytes {
+                let i = lead
+                while i + 4u64 <= row_bytes {
                     dst[out_off + i] = cur_v[i] - cur_v[i - bpp]
+                    dst[out_off + i + 1u64] = cur_v[i + 1u64] - cur_v[i + 1u64 - bpp]
+                    dst[out_off + i + 2u64] = cur_v[i + 2u64] - cur_v[i + 2u64 - bpp]
+                    dst[out_off + i + 3u64] = cur_v[i + 3u64] - cur_v[i + 3u64 - bpp]
+                    i = i + 4u64
+                }
+                while i < row_bytes {
+                    dst[out_off + i] = cur_v[i] - cur_v[i - bpp]
+                    i = i + 1u64
                 }
             }
         } else {

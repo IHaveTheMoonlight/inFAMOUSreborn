@@ -13,12 +13,14 @@ priv const FS_FAST_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
 priv const FS_FAST_FNV64_PRIME: u64 = 0x100000001b3u64
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn fs_fast_is_sep(b: u8) -> bool {
     b == 47u8 || b == 92u8
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn fs_fast_ascii_lower(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
@@ -220,6 +222,7 @@ pub fn native_fs_bsearch_u64_toc(sorted_hashes: [u64], count: u32, needle: u64) 
 // (e.g. `/dev_usb000`). Returns 0 (UNKNOWN) for no match or OOB length.
 // ----------------------------------------------------------------------------
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn fs_fast_match_root_ci(path: [u8], start: u64, n: u64, lit: [u8]) -> bool {
     let m = lit.len()
@@ -237,6 +240,7 @@ priv fn fs_fast_match_root_ci(path: [u8], start: u64, n: u64, lit: [u8]) -> bool
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn fs_fast_root_boundary(path: [u8], at: u64, n: u64, allow_digit: bool) -> bool {
     if at >= n {

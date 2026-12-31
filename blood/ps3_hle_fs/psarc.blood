@@ -85,7 +85,7 @@ priv fn read_be_u40(b: [u8], at: u64) -> u64 {
     (std.bytes.load_u32_be(b, at).to_u64() << 8u64) | b[at + 4u64].to_u64()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn write_be_u40(mut out: std.bytes.Bytes, v: u64) {
     out.push_byte((v >> 32u64).to_u8())
@@ -95,7 +95,8 @@ priv fn write_be_u40(mut out: std.bytes.Bytes, v: u64) {
     out.push_byte(v.to_u8())
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn read_be_var(b: [u8], at: u64, width: u64) -> u32 {
     if width == 2u64 {
@@ -114,7 +115,7 @@ priv fn read_be_var(b: [u8], at: u64, width: u64) -> u32 {
     val
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn write_be_var(mut out: std.bytes.Bytes, val: u32, width: u64) {
     if width == 2u64 {
@@ -138,7 +139,8 @@ priv fn write_be_var(mut out: std.bytes.Bytes, val: u32, width: u64) {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn psarc_block_width(block_size: u32) -> u64 {
     if block_size <= 0x10000u32 {
         2u64
@@ -149,7 +151,8 @@ priv fn psarc_block_width(block_size: u32) -> u64 {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_zlib_header(b: [u8]) -> bool {
     if b.len() < 2u64 || b[0] != 0x78u8 {
         return false
@@ -158,7 +161,8 @@ priv fn is_zlib_header(b: [u8]) -> bool {
     cmf == 0xDAu8 || cmf == 0x9Cu8 || cmf == 0x01u8 || cmf == 0x5Eu8
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_zlib_header_strict(b: [u8]) -> bool {
     if b.len() < 2u64 || b[0] != 0x78u8 {
         return false
@@ -168,6 +172,7 @@ priv fn is_zlib_header_strict(b: [u8]) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn md5_cmp_16(a: [u8; 16], b: [u8; 16]) -> i32 {
     let a_lo = std.bytes.load_u64_be(a, 0u64)
@@ -283,9 +288,19 @@ pub fn PsarcArchive.parse(raw: [u8]) -> PsarcArchive fails { PsarcError } {
     let block_sizes = Vec.with_capacity<u32>(z_count)
     let z_pos = z_start
     if bs_width == 2u64 {
-        for _i in 0u64..z_count {
+        let zi: u64 = 0u64
+        while zi + 4u64 <= z_count {
+            block_sizes.push((raw[z_pos].to_u32() << 8u32) | raw[z_pos + 1u64].to_u32())
+            block_sizes.push((raw[z_pos + 2u64].to_u32() << 8u32) | raw[z_pos + 3u64].to_u32())
+            block_sizes.push((raw[z_pos + 4u64].to_u32() << 8u32) | raw[z_pos + 5u64].to_u32())
+            block_sizes.push((raw[z_pos + 6u64].to_u32() << 8u32) | raw[z_pos + 7u64].to_u32())
+            z_pos = z_pos + 8u64
+            zi = zi + 4u64
+        }
+        while zi < z_count {
             block_sizes.push((raw[z_pos].to_u32() << 8u32) | raw[z_pos + 1u64].to_u32())
             z_pos = z_pos + 2u64
+            zi = zi + 1u64
         }
     } else {
         for _i in 0u64..z_count {

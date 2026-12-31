@@ -18,6 +18,7 @@ namespace ps3_hle_fs
 // '\' (92) -> '/' (47). Other bytes, including high bytes, are unchanged.
 // ----------------------------------------------------------------------------
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn fs_gbf_fold(b: u8) -> u8 {
     if b == 92u8 {

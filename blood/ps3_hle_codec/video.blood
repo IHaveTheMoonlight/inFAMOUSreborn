@@ -461,6 +461,7 @@ pub fn DmuxState.new() -> DmuxState {
 
 // Decodes a 33-bit 90 kHz MPEG-PS PTS or DTS timestamp from 5 bytes
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn parse_mpeg_ts(b: [u8], at: u64) -> u64 {
     let p0 = ((b[at] >> 1u8) & 0x07u8).to_u64() << 30u64
@@ -1030,6 +1031,7 @@ pub fn cell_vdec_get_pic_item(st: VdecState, mut vm: ps3_vm.GuestVm, handle: u32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn vdec_fill_pattern(mut dst: [u8], byte_len: u64, pat16: [u8; 16]) {
     let pv32 = std.simd.u8x32.from_array([
@@ -1225,6 +1227,7 @@ pub const CELL_VPOST_PIC_FMT_RGBA8888: u32 = 2u32
 pub const CELL_VPOST_PIC_FMT_ARGB8888: u32 = 3u32
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn vpost_clamp_u8(v: i32) -> u8 {
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
@@ -1245,6 +1248,7 @@ pub fn vpost_yuv_to_rgb(y_b: u8, u_b: u8, v_b: u8) -> (u8, u8, u8) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn vpost_sample_plane(src: [u8], base: u64, w: u32, h: u32, x: u32, y: u32) -> u8 {
     let cx = if x >= w { w - 1u32 } else { x }
@@ -1254,6 +1258,7 @@ priv fn vpost_sample_plane(src: [u8], base: u64, w: u32, h: u32, x: u32, y: u32)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn vpost_bilinear_plane(src: [u8], base: u64, sw: u32, sh: u32, fx: f64, fy: f64) -> u8 {
     let x0 = std.f64.floor(fx).to_i32()

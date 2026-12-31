@@ -73,6 +73,7 @@ priv fn TrophyContext.empty() -> TrophyContext {
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn trophy_count_unlocked(ctx: TrophyContext) -> u32 {
     let count: u32 = 0u32

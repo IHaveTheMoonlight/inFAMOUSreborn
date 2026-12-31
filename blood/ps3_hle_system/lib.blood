@@ -589,9 +589,10 @@ pub fn write_guest_zero_padded_str(mut vm: ps3_vm.GuestVm, addr: u32, s: str, ca
     write_guest_fixed_str(mut vm, addr, s, cap)
 }
 
+@inline(always)
 @overflow(wrap)
-pub fn trim_ascii_ws(s: str) -> str {
-    let b: [u8] = s
+@budget(max_heap_allocs: 0)
+priv fn trim_ws_bounds(b: [u8]) -> (u64, u64) {
     let mut_start: u64 = 0u64
     let mut_end = b.len()
     let sp = std.simd.u8x32.splat(32u8)
@@ -626,8 +627,13 @@ pub fn trim_ascii_ws(s: str) -> str {
     while mut_end > mut_start && (b[mut_end - 1u64] == 32u8 || b[mut_end - 1u64] == 9u8 || b[mut_end - 1u64] == 13u8 || b[mut_end - 1u64] == 10u8) {
         mut_end = mut_end - 1u64
     }
-    let start = mut_start
-    let end = mut_end
+    (mut_start, mut_end)
+}
+
+@overflow(wrap)
+pub fn trim_ascii_ws(s: str) -> str {
+    let b: [u8] = s
+    let (start, end) = trim_ws_bounds(b)
     if start == 0u64 && end == b.len() {
         return s.clone()
     }
@@ -639,17 +645,11 @@ pub fn trim_ascii_ws(s: str) -> str {
     (try out.into_str()).ok() ?? ""
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn parse_u64_ascii(s: str) -> Option<u64> {
     let raw: [u8] = s
-    let mut_start: u64 = 0u64
-    let mut_end = raw.len()
-    while mut_start < mut_end && (raw[mut_start] == 32u8 || raw[mut_start] == 9u8 || raw[mut_start] == 13u8 || raw[mut_start] == 10u8) {
-        mut_start = mut_start + 1u64
-    }
-    while mut_end > mut_start && (raw[mut_end - 1u64] == 32u8 || raw[mut_end - 1u64] == 9u8 || raw[mut_end - 1u64] == 13u8 || raw[mut_end - 1u64] == 10u8) {
-        mut_end = mut_end - 1u64
-    }
+    let (mut_start, mut_end) = trim_ws_bounds(raw)
     if mut_start >= mut_end { return .None }
     let acc: u64 = 0u64
     for i in mut_start..mut_end {
@@ -662,17 +662,11 @@ pub fn parse_u64_ascii(s: str) -> Option<u64> {
     .Some(acc)
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn parse_i32_ascii(s: str) -> Option<i32> {
     let raw: [u8] = s
-    let mut_start: u64 = 0u64
-    let mut_end = raw.len()
-    while mut_start < mut_end && (raw[mut_start] == 32u8 || raw[mut_start] == 9u8 || raw[mut_start] == 13u8 || raw[mut_start] == 10u8) {
-        mut_start = mut_start + 1u64
-    }
-    while mut_end > mut_start && (raw[mut_end - 1u64] == 32u8 || raw[mut_end - 1u64] == 9u8 || raw[mut_end - 1u64] == 13u8 || raw[mut_end - 1u64] == 10u8) {
-        mut_end = mut_end - 1u64
-    }
+    let (mut_start, mut_end) = trim_ws_bounds(raw)
     if mut_start >= mut_end { return .None }
     let neg = false
     let start = mut_start

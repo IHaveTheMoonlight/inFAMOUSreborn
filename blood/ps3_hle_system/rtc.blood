@@ -153,6 +153,7 @@ pub fn rtc_tick_to_unix(tick: u64) -> i64 {
     (tick / CELL_RTC_USEC_PER_SEC).to_i64() - CELL_RTC_UNIX_EPOCH_OFFSET.to_i64()
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn rtc_datetime_to_tick(dt: CellRtcDateTime) -> u64 {
     let days_from_unix = rtc_days_from_civil(dt.year.to_i64(), dt.month.to_i64(), dt.day.to_i64())
@@ -165,6 +166,7 @@ pub fn rtc_datetime_to_tick(dt: CellRtcDateTime) -> u64 {
     total_sec.to_u64() * CELL_RTC_USEC_PER_SEC + dt.microsecond.to_u64()
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn rtc_tick_to_datetime(tick: u64) -> CellRtcDateTime {
@@ -192,6 +194,7 @@ pub fn rtc_tick_to_datetime(tick: u64) -> CellRtcDateTime {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn dow_name(dow: i32) -> str {
     match dow {
         0i32 => "Sun",
@@ -206,6 +209,7 @@ priv fn dow_name(dow: i32) -> str {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn month_name(m: u16) -> str {
     match m {
         1u16 => "Jan",
@@ -354,6 +358,7 @@ pub fn rtc_format_rfc3339(tick: u64, tz_minutes: i32) -> str {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn write_guest_dt(mut vm: ps3_vm.GuestVm, ea: u32, dt: CellRtcDateTime) {
     // Pack the 16-byte big-endian CellRtcDateTime once and copy it as a range
     // instead of issuing seven individual guest writes.

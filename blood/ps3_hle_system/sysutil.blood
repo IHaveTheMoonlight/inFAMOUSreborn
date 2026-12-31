@@ -458,11 +458,15 @@ pub fn CellSysutilRuntime.set_param_string(mut rt: CellSysutilRuntime, id: i32, 
 // BGM Playback Control
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.enable_bgm_playback(mut rt: CellSysutilRuntime) -> i32 {
     rt.bgm_enabled = 1i32
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.disable_bgm_playback(mut rt: CellSysutilRuntime) -> i32 {
     rt.bgm_enabled = 0i32
     rt.bgm_status = CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP
@@ -483,15 +487,21 @@ pub fn CellSysutilRuntime.get_bgm_playback_status(rt: CellSysutilRuntime, mut vm
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.set_bgm_playback_extra_param(_rt: CellSysutilRuntime, _param_ea: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.enable_bgm_playback_ex(mut rt: CellSysutilRuntime, _param: i32) -> i32 {
     rt.bgm_enabled = 1i32
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.disable_bgm_playback_ex(mut rt: CellSysutilRuntime) -> i32 {
     rt.bgm_enabled = 0i32
     rt.bgm_status = CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP
@@ -518,6 +528,8 @@ pub fn CellSysutilRuntime.sys_cache_mount(mut rt: CellSysutilRuntime, mut vm: ps
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.sys_cache_clear(mut rt: CellSysutilRuntime) -> i32 {
     rt.cache_mounted = false
     rt.cache_path = ""
@@ -539,12 +551,16 @@ pub fn CellSysutilRuntime.disc_game_get_boot_disc_info(rt: CellSysutilRuntime, m
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.disc_game_register_disc_change_callback(mut rt: CellSysutilRuntime, cb_opd: u32, arg: u32) -> i32 {
     rt.disc_change_cb = cb_opd
     rt.disc_change_arg = arg
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.disc_game_unregister_disc_change_callback(mut rt: CellSysutilRuntime) -> i32 {
     rt.disc_change_cb = 0u32
     rt.disc_change_arg = 0u32

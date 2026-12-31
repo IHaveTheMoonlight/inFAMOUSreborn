@@ -120,12 +120,14 @@ priv fn sys_sfo_slice_eq(a: [u8], b: [u8]) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sys_sfo_read_u16(buf: [u8], off: u64) -> u16 {
     std.bytes.load_u16_le(buf, off)
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sys_sfo_read_u32(buf: [u8], off: u64) -> u32 {
     std.bytes.load_u32_le(buf, off)
 }
@@ -554,6 +556,22 @@ priv const SYS_SFO_CRC32_T7: [u32; 256] = [
     0xFF6B144Au32, 0x33C114D4u32, 0xBD4E1337u32, 0x71E413A9u32, 0x7B211AB0u32, 0xB78B1A2Eu32, 0x39041DCDu32, 0xF5AE1D53u32,
     0x2C8E0FFFu32, 0xE0240F61u32, 0x6EAB0882u32, 0xA201081Cu32, 0xA8C40105u32, 0x646E019Bu32, 0xEAE10678u32, 0x264B06E6u32,
 ]
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn sfo_crc32_step8(data: [u8], off: u64, crc: u32) -> u32 {
+    let c = crc ^ std.bytes.load_u32_le(data, off)
+    let d = std.bytes.load_u32_le(data, off + 4u64)
+    SYS_SFO_CRC32_T7[(c & 0xFFu32).to_u64()]
+        ^ SYS_SFO_CRC32_T6[((c >> 8u32) & 0xFFu32).to_u64()]
+        ^ SYS_SFO_CRC32_T5[((c >> 16u32) & 0xFFu32).to_u64()]
+        ^ SYS_SFO_CRC32_T4[(c >> 24u32).to_u64()]
+        ^ SYS_SFO_CRC32_T3[(d & 0xFFu32).to_u64()]
+        ^ SYS_SFO_CRC32_T2[((d >> 8u32) & 0xFFu32).to_u64()]
+        ^ SYS_SFO_CRC32_T1[((d >> 16u32) & 0xFFu32).to_u64()]
+        ^ SYS_SFO_CRC32_T0[(d >> 24u32).to_u64()]
+}
+
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_sys_crc32_ieee(data: [u8], len: u32, seed: u32) -> u32 {
@@ -563,17 +581,13 @@ pub fn native_sys_crc32_ieee(data: [u8], len: u32, seed: u32) -> u32 {
 
     let crc = seed ^ 0xFFFFFFFFu32
     let i: u64 = 0u64
+    while i + 16u64 <= limit {
+        crc = sfo_crc32_step8(data, i, crc)
+        crc = sfo_crc32_step8(data, i + 8u64, crc)
+        i += 16u64
+    }
     while i + 8u64 <= limit {
-        let c = crc ^ std.bytes.load_u32_le(data, i)
-        let d = std.bytes.load_u32_le(data, i + 4u64)
-        crc = SYS_SFO_CRC32_T7[(c & 0xFFu32).to_u64()]
-            ^ SYS_SFO_CRC32_T6[((c >> 8u32) & 0xFFu32).to_u64()]
-            ^ SYS_SFO_CRC32_T5[((c >> 16u32) & 0xFFu32).to_u64()]
-            ^ SYS_SFO_CRC32_T4[(c >> 24u32).to_u64()]
-            ^ SYS_SFO_CRC32_T3[(d & 0xFFu32).to_u64()]
-            ^ SYS_SFO_CRC32_T2[((d >> 8u32) & 0xFFu32).to_u64()]
-            ^ SYS_SFO_CRC32_T1[((d >> 16u32) & 0xFFu32).to_u64()]
-            ^ SYS_SFO_CRC32_T0[(d >> 24u32).to_u64()]
+        crc = sfo_crc32_step8(data, i, crc)
         i += 8u64
     }
     while i + 4u64 <= limit {

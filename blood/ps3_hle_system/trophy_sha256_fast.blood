@@ -32,6 +32,7 @@ priv const TRP_SHA256_K: [u32; 64] = [
 // Portable 256-bit byte swap for eight u32 lanes.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn trp_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
     let r = std.simd.u32x8.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
@@ -266,6 +267,7 @@ pub fn native_sys_sha256_hash(data: [u8], len: u32, mut out_digest32: [u8]) -> i
 // set, 0 when it was already set, or -1 on invalid/OOB arguments without
 // modifying the bitmap.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_sys_trophy_unlock_set(

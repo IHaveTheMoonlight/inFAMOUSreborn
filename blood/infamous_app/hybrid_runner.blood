@@ -340,10 +340,11 @@ priv fn build_child_env(defaults: [(str, str)], overrides: [(str, str)]) -> Vec<
 
 pub fn host_path_parent(p: str) -> str {
     let end = p.len()
+    let raw: [u8] = p
     while end > 1u64 {
-        let last = p.byte(end - 1u64)
+        let last = raw[end - 1u64]
         if last == 47u8 || last == 92u8 {
-            if end == 3u64 && p.byte(1u64) == 58u8 { break }
+            if end == 3u64 && raw[1u64] == 58u8 { break }
             end -= 1u64
         } else {
             break
@@ -352,18 +353,34 @@ pub fn host_path_parent(p: str) -> str {
     let sep_idx: u64 = end
     let found = false
     let i = end
-    while i > 0u64 {
-        i -= 1u64
-        let c = p.byte(i)
-        if c == 47u8 || c == 92u8 {
-            sep_idx = i
+    let fwd = std.simd.u8x32.splat(47u8)
+    let bwd = std.simd.u8x32.splat(92u8)
+    while i >= 32u64 {
+        let base = i - 32u64
+        let v = std.simd.u8x32.load_slice(raw, base)
+        let m = std.simd.boolx32.bitmask((v == fwd) | (v == bwd))
+        if m != 0u32 {
+            let bit = 31u32 - std.u32.leading_zeros(m)
+            sep_idx = base + bit.to_u64()
             found = true
             break
+        }
+        i = base
+    }
+    if !found {
+        while i > 0u64 {
+            i -= 1u64
+            let c = raw[i]
+            if c == 47u8 || c == 92u8 {
+                sep_idx = i
+                found = true
+                break
+            }
         }
     }
     if !found { return "" }
     if sep_idx == 0u64 { return p[0u64..1u64].clone() }
-    if sep_idx == 2u64 && p.byte(1u64) == 58u8 { return p[0u64..3u64].clone() }
+    if sep_idx == 2u64 && raw[1u64] == 58u8 { return p[0u64..3u64].clone() }
     p[0u64..sep_idx].clone()
 }
 

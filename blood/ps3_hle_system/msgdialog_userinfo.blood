@@ -50,12 +50,14 @@ pub struct ProgressBarState {
     pub message: str
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn msg_offers_to_abort(msg: str) -> bool {
     if msg.len() == 0u64 { return false }
     str_contains_ci(msg, "cancel") || str_contains_ci(msg, "quit") || str_contains_ci(msg, "abort")
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn msg_offers_save_before_load(msg: str) -> bool {
     if msg.len() == 0u64 { return false }
@@ -229,6 +231,8 @@ pub fn CellMsgDialogRuntime.progress_bar_set_msg(mut rt: CellMsgDialogRuntime, v
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellMsgDialogRuntime.progress_bar_reset(mut rt: CellMsgDialogRuntime, idx: u32) -> i32 {
     if idx.to_u64() >= MAX_PROGRESS_BARS { return CELL_MSGDIALOG_ERROR_PARAM }
     if !rt.dialog_open { return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED }
@@ -236,6 +240,8 @@ pub fn CellMsgDialogRuntime.progress_bar_reset(mut rt: CellMsgDialogRuntime, idx
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellMsgDialogRuntime.progress_bar_inc(mut rt: CellMsgDialogRuntime, idx: u32, delta: u32) -> i32 {
     if idx.to_u64() >= MAX_PROGRESS_BARS { return CELL_MSGDIALOG_ERROR_PARAM }
     if !rt.dialog_open { return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED }
@@ -373,6 +379,8 @@ pub fn CellUserInfoRuntime.select_user_list_get(rt: CellUserInfoRuntime, mut vm:
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn CellUserInfoRuntime.enable_overlay(mut rt: CellUserInfoRuntime, enable: i32) -> i32 {
     rt.overlay_enabled = enable != 0i32
     ps3_core.CELL_OK
@@ -439,6 +447,8 @@ pub fn SysInterruptRuntime.tag_create(mut rt: SysInterruptRuntime, mut vm: ps3_v
     CELL_INTERRUPT_ERROR_OVERFLOW
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SysInterruptRuntime.tag_destroy(mut rt: SysInterruptRuntime, tag: u32) -> i32 {
     if tag.to_u64() >= SYS_INTERRUPT_TAG_MAX || !rt.tags[tag.to_u64()].in_use {
         return CELL_INTERRUPT_ERROR_NOT_FOUND
@@ -462,6 +472,8 @@ pub fn SysInterruptRuntime.thread_establish(mut rt: SysInterruptRuntime, mut vm:
     CELL_INTERRUPT_ERROR_OVERFLOW
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SysInterruptRuntime.thread_disestablish(mut rt: SysInterruptRuntime, handle: u32) -> i32 {
     if handle.to_u64() >= SYS_INTERRUPT_THREAD_MAX || !rt.threads[handle.to_u64()].in_use {
         return CELL_INTERRUPT_ERROR_NOT_FOUND

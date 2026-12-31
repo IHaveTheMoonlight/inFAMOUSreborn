@@ -188,15 +188,21 @@ priv fn clamp_fixup_f32x8(mut out: [f32], end8: u64) -> u64 {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn simd_load_f32x4_be(chunk: [u8], at: u64) -> simd<f32, 4> {
-    let bswap4 = std.simd.u8x16.from_array([
+priv fn simd_bswap_mask_16() -> simd<u8, 16> {
+    std.simd.u8x16.from_array([
         3u8, 2u8, 1u8, 0u8,
         7u8, 6u8, 5u8, 4u8,
         11u8, 10u8, 9u8, 8u8,
         15u8, 14u8, 13u8, 12u8,
     ])
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn simd_load_f32x4_be(chunk: [u8], at: u64, bswap16: simd<u8, 16>) -> simd<f32, 4> {
     let raw = std.simd.u8x16.load_slice(chunk, at)
-    let sw = std.simd.u8x16.swizzle(raw, bswap4)
+    let sw = std.simd.u8x16.swizzle(raw, bswap16)
     let bytes = std.simd.u8x16.to_array(sw)
     std.simd.f32x4.load(bytes, 0u64)
 }
@@ -207,8 +213,16 @@ priv fn simd_load_f32x4_be(chunk: [u8], at: u64) -> simd<f32, 4> {
 priv fn simd_zero_f32_slice(mut buf: [f32]) {
     let n = buf.len()
     let vzero8 = std.simd.f32x8.splat(0.0f32)
+    let end32 = n & 0xFFFFFFFFFFFFFFE0u64
     let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let i: u64 = 0u64
+    while i < end32 {
+        std.simd.f32x8.store_slice(vzero8, mut buf, i)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i + 8u64)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i + 16u64)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i + 24u64)
+        i = i + 32u64
+    }
     while i < end16 {
         std.simd.f32x8.store_slice(vzero8, mut buf, i)
         std.simd.f32x8.store_slice(vzero8, mut buf, i + 8u64)
@@ -1850,6 +1864,7 @@ priv fn apply_plc(
         return (false, false)
     }
     let ns = CELL_AUDIO_BLOCK_SAMPLES
+    let inv_ns = 1.0f32 / ns.to_f32()
     let hn = AUDIO_PLC_HIST_BLOCKS * ns
     let concealed = false
     let faded_in = false
@@ -1877,7 +1892,7 @@ priv fn apply_plc(
                     let src = hn - lp + (plc.replay_pos % lp)
                     let s: u64 = 0u64
                     while s < ns {
-                        let g = plc3_gain(k.to_f32() + s.to_f32() / ns.to_f32())
+                        let g = plc3_gain(k.to_f32() + s.to_f32() * inv_ns)
                         let d0: f32 = 0.0f32
                         let d1: f32 = 0.0f32
                         if pos < 32u64 {
@@ -1909,7 +1924,7 @@ priv fn apply_plc(
                     let src = hn - lp + (plc.replay_pos % lp)
                     let s: u64 = 0u64
                     while s < ns {
-                        let t = k.to_f32() + s.to_f32() / ns.to_f32()
+                        let t = k.to_f32() + s.to_f32() * inv_ns
                         let g: f32 = if t < 2.0f32 {
                             1.0f32
                         } else if t >= 6.0f32 {
@@ -1932,7 +1947,7 @@ priv fn apply_plc(
                 if k == 0u32 && plc.has_history {
                     let last_base = (hn - ns) * 2u64
                     for s in 0u64..ns {
-                        let g = 1.0f32 - (s + 1u64).to_f32() / ns.to_f32()
+                        let g = 1.0f32 - (s + 1u64).to_f32() * inv_ns
                         let rev = (ns - 1u64 - s) * 2u64
                         block[s * 2u64] = plc.history[last_base + rev] * g
                         block[s * 2u64 + 1u64] = plc.history[last_base + rev + 1u64] * g
@@ -1956,14 +1971,15 @@ priv fn apply_plc(
                     } else {
                         0u64
                     }
+                    let inv_xf = 1.0f64 / xf.to_f64()
                     let s: u64 = 0u64
                     while s < xf {
-                        let phase = std.f64.PI * (s.to_f64() + 0.5f64) / xf.to_f64()
+                        let phase = std.f64.PI * (s.to_f64() + 0.5f64) * inv_xf
                         let a = (0.5f64 - 0.5f64 * std.f64.cos(phase)).to_f32()
                         let c0: f32 = 0.0f32
                         let c1: f32 = 0.0f32
                         if has_src {
-                            let g = plc3_gain(t0 + s.to_f32() / ns.to_f32())
+                            let g = plc3_gain(t0 + s.to_f32() * inv_ns)
                             c0 = plc.history[src * 2u64] * g
                             c1 = plc.history[src * 2u64 + 1u64] * g
                             src = src + 1u64
@@ -1990,7 +2006,7 @@ priv fn apply_plc(
                         let c0: f32 = 0.0f32
                         let c1: f32 = 0.0f32
                         if has_src {
-                            let t = t0 + s.to_f32() / ns.to_f32()
+                            let t = t0 + s.to_f32() * inv_ns
                             let g: f32 = if t < 2.0f32 {
                                 1.0f32
                             } else if t >= 6.0f32 {
@@ -2032,15 +2048,9 @@ priv fn apply_plc(
 
 pub fn WsolaStretchState.new() -> WsolaStretchState {
     let cap = AUDIO_STRETCH_INCAP * 2u64
-    let input = Vec.with_capacity<f32>(cap)
-    for _i in 0u64..cap {
-        input.push(0.0f32)
-    }
+    let input = Vec.filled<f32>(cap, 0.0f32)
     let out_len = CELL_AUDIO_BLOCK_SAMPLES * 2u64
-    let out_block = Vec.with_capacity<f32>(out_len)
-    for _i in 0u64..out_len {
-        out_block.push(0.0f32)
-    }
+    let out_block = Vec.filled<f32>(out_len, 0.0f32)
     WsolaStretchState {
         enabled: false,
         max_ratio: 1.5f32,

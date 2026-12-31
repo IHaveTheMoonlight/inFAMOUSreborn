@@ -69,6 +69,41 @@ priv fn scf_catmull_rom_f32x4(
     )
 }
 
+// Portable f32x8 version of the 4-tap Catmull-Rom kernel: lane-wise operation
+// order matches the scalar helper exactly.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn scf_catmull_rom_f32x8(
+    p0: simd<f32, 8>,
+    p1: simd<f32, 8>,
+    p2: simd<f32, 8>,
+    p3: simd<f32, 8>,
+    t: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let vone = std.simd.f32x8.splat(1.0f32)
+    let vtwo = std.simd.f32x8.splat(2.0f32)
+    let vthree = std.simd.f32x8.splat(3.0f32)
+    let vhalf = std.simd.f32x8.splat(0.5f32)
+    let t2 = std.simd.f32x8.mul(t, t)
+    let one_minus_t = std.simd.f32x8.sub(vone, t)
+    let h01 = std.simd.f32x8.mul(
+        t2,
+        std.simd.f32x8.sub(vthree, std.simd.f32x8.mul(vtwo, t)),
+    )
+    let h10 = std.simd.f32x8.mul(std.simd.f32x8.mul(t, one_minus_t), one_minus_t)
+    let h11 = std.simd.f32x8.mul(t2, std.simd.f32x8.sub(t, vone))
+    let m0 = std.simd.f32x8.mul(vhalf, std.simd.f32x8.sub(p2, p0))
+    let m1 = std.simd.f32x8.mul(vhalf, std.simd.f32x8.sub(p3, p1))
+    let term1 = std.simd.f32x8.mul(std.simd.f32x8.sub(p2, p1), h01)
+    let term2 = std.simd.f32x8.mul(m0, h10)
+    let term3 = std.simd.f32x8.mul(m1, h11)
+    std.simd.f32x8.add(
+        std.simd.f32x8.add(std.simd.f32x8.add(p1, term1), term2),
+        term3,
+    )
+}
+
 // Evaluate one output sample of the 4-tap Catmull-Rom cubic resampler.
 @inline(always)
 @overflow(wrap)
@@ -565,6 +600,90 @@ pub fn native_audio_resample_cubic_mono_f32(
     }
     let last = sl - 1u64
     let i: u64 = 0u64
+    while i + 8u64 <= oc {
+        let pos0 = start_pos + i.to_f32() * step_ratio
+        let pos1 = start_pos + (i + 1u64).to_f32() * step_ratio
+        let pos2 = start_pos + (i + 2u64).to_f32() * step_ratio
+        let pos3 = start_pos + (i + 3u64).to_f32() * step_ratio
+        let pos4 = start_pos + (i + 4u64).to_f32() * step_ratio
+        let pos5 = start_pos + (i + 5u64).to_f32() * step_ratio
+        let pos6 = start_pos + (i + 6u64).to_f32() * step_ratio
+        let pos7 = start_pos + (i + 7u64).to_f32() * step_ratio
+        if pos0 < SCF_POS_SAFE_MAX && pos1 < SCF_POS_SAFE_MAX &&
+            pos2 < SCF_POS_SAFE_MAX && pos3 < SCF_POS_SAFE_MAX &&
+            pos4 < SCF_POS_SAFE_MAX && pos5 < SCF_POS_SAFE_MAX &&
+            pos6 < SCF_POS_SAFE_MAX && pos7 < SCF_POS_SAFE_MAX {
+            let idx0_f = std.f32.floor(pos0)
+            let idx1_f = std.f32.floor(pos1)
+            let idx2_f = std.f32.floor(pos2)
+            let idx3_f = std.f32.floor(pos3)
+            let idx4_f = std.f32.floor(pos4)
+            let idx5_f = std.f32.floor(pos5)
+            let idx6_f = std.f32.floor(pos6)
+            let idx7_f = std.f32.floor(pos7)
+            let idx0 = idx0_f.to_u64()
+            let idx1 = idx1_f.to_u64()
+            let idx2 = idx2_f.to_u64()
+            let idx3 = idx3_f.to_u64()
+            let idx4 = idx4_f.to_u64()
+            let idx5 = idx5_f.to_u64()
+            let idx6 = idx6_f.to_u64()
+            let idx7 = idx7_f.to_u64()
+            if idx0 >= 1u64 && idx0 + 2u64 <= last &&
+                idx1 >= 1u64 && idx1 + 2u64 <= last &&
+                idx2 >= 1u64 && idx2 + 2u64 <= last &&
+                idx3 >= 1u64 && idx3 + 2u64 <= last &&
+                idx4 >= 1u64 && idx4 + 2u64 <= last &&
+                idx5 >= 1u64 && idx5 + 2u64 <= last &&
+                idx6 >= 1u64 && idx6 + 2u64 <= last &&
+                idx7 >= 1u64 && idx7 + 2u64 <= last {
+                let vp0 = std.simd.f32x8.from_array([
+                    src[idx0 - 1u64], src[idx1 - 1u64], src[idx2 - 1u64], src[idx3 - 1u64],
+                    src[idx4 - 1u64], src[idx5 - 1u64], src[idx6 - 1u64], src[idx7 - 1u64],
+                ])
+                let vp1 = std.simd.f32x8.from_array([
+                    src[idx0], src[idx1], src[idx2], src[idx3],
+                    src[idx4], src[idx5], src[idx6], src[idx7],
+                ])
+                let vp2 = std.simd.f32x8.from_array([
+                    src[idx0 + 1u64], src[idx1 + 1u64], src[idx2 + 1u64], src[idx3 + 1u64],
+                    src[idx4 + 1u64], src[idx5 + 1u64], src[idx6 + 1u64], src[idx7 + 1u64],
+                ])
+                let vp3 = std.simd.f32x8.from_array([
+                    src[idx0 + 2u64], src[idx1 + 2u64], src[idx2 + 2u64], src[idx3 + 2u64],
+                    src[idx4 + 2u64], src[idx5 + 2u64], src[idx6 + 2u64], src[idx7 + 2u64],
+                ])
+                let vt = std.simd.f32x8.from_array([
+                    pos0 - idx0_f, pos1 - idx1_f, pos2 - idx2_f, pos3 - idx3_f,
+                    pos4 - idx4_f, pos5 - idx5_f, pos6 - idx6_f, pos7 - idx7_f,
+                ])
+                std.simd.f32x8.store_slice(
+                    scf_catmull_rom_f32x8(vp0, vp1, vp2, vp3, vt),
+                    mut dst,
+                    i,
+                )
+            } else {
+                dst[i] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i)
+                dst[i + 1u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 1u64)
+                dst[i + 2u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 2u64)
+                dst[i + 3u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 3u64)
+                dst[i + 4u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 4u64)
+                dst[i + 5u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 5u64)
+                dst[i + 6u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 6u64)
+                dst[i + 7u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 7u64)
+            }
+        } else {
+            dst[i] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i)
+            dst[i + 1u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 1u64)
+            dst[i + 2u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 2u64)
+            dst[i + 3u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 3u64)
+            dst[i + 4u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 4u64)
+            dst[i + 5u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 5u64)
+            dst[i + 6u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 6u64)
+            dst[i + 7u64] = scf_cubic_sample_at(src, last, start_pos, step_ratio, i + 7u64)
+        }
+        i = i + 8u64
+    }
     while i + 4u64 <= oc {
         let pos0 = start_pos + i.to_f32() * step_ratio
         let pos1 = start_pos + (i + 1u64).to_f32() * step_ratio

@@ -56,6 +56,22 @@ priv fn dyn_comp_flush_f32x4_with_consts(
     std.simd.f32x4.select(small, vzero, clean)
 }
 
+// Portable f32x2 version of the finite + denormal flush with loop-invariant
+// zero/epsilon vectors supplied by the caller.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dyn_comp_flush_f32x2_with_consts(
+    v: simd<f32, 2>,
+    vzero: simd<f32, 2>,
+    veps: simd<f32, 2>,
+) -> simd<f32, 2> {
+    let finite = std.simd.f32x2.sub(v, v) == vzero
+    let clean = std.simd.f32x2.select(finite, v, vzero)
+    let small = std.simd.f32x2.abs(clean) < veps
+    std.simd.f32x2.select(small, vzero, clean)
+}
+
 // Portable f32x8 version of the finite + denormal flush.
 @inline(always)
 @overflow(wrap)
@@ -167,11 +183,19 @@ pub fn native_audio_compressor_stereo_f32(
     let attack_scale = one - attack_coeff
     let release_scale = one - release_coeff
     let env: f32 = dyn_comp_flush_f32(state[0u64])
+    let vzero2 = std.simd.f32x2.splat(0.0f32)
+    let veps2 = std.simd.f32x2.splat(DYN_COMP_DENORMAL_EPS)
     let f: u64 = 0u64
     while f < n {
         let o = f * 2u64
-        let l = dyn_comp_flush_f32(interleaved_lr[o])
-        let r = dyn_comp_flush_f32(interleaved_lr[o + 1u64])
+        let vx = dyn_comp_flush_f32x2_with_consts(
+            std.simd.f32x2.load_slice(interleaved_lr, o),
+            vzero2,
+            veps2,
+        )
+        let lr = std.simd.f32x2.to_array(vx)
+        let l = lr[0]
+        let r = lr[1]
         let al = std.f32.abs(l)
         let ar = std.f32.abs(r)
         let peak = if al > ar { al } else { ar }
@@ -184,8 +208,16 @@ pub fn native_audio_compressor_stereo_f32(
             let target_env = threshold_lin + (env - threshold_lin) / ratio
             gain = (target_env / env) * makeup_gain
         }
-        interleaved_lr[o] = dyn_comp_flush_f32(l * gain)
-        interleaved_lr[o + 1u64] = dyn_comp_flush_f32(r * gain)
+        let vg = std.simd.f32x2.splat(gain)
+        std.simd.f32x2.store_slice(
+            dyn_comp_flush_f32x2_with_consts(
+                std.simd.f32x2.mul(vx, vg),
+                vzero2,
+                veps2,
+            ),
+            mut interleaved_lr,
+            o,
+        )
         f = f + 1u64
     }
     state[0u64] = env

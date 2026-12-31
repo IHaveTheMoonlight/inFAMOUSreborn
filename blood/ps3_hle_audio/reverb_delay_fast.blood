@@ -85,20 +85,27 @@ pub fn native_audio_comb_filter_block(
     let pos = start_pos
     let lp = aud_rv_flush_denormal(lp_box[0])
     let i: u64 = 0u64
+    // Process contiguous delay-line runs so the inner loop has no wrap branch.
     while i < n {
-        let delayed = aud_rv_flush_denormal(delay_buf[pos])
-        let lp_next = aud_rv_flush_denormal(
-            std.f32.fma(delayed, one_minus_damp, lp * dp),
-        )
-        let stored = aud_rv_flush_denormal(std.f32.fma(lp_next, fb, input[i]))
-        delay_buf[pos] = stored
-        out_accum[i] = out_accum[i] + delayed
-        lp = lp_next
-        pos = pos + 1u64
+        let seg = dlen - pos
+        let rem = n - i
+        let run = if rem < seg { rem } else { seg }
+        let end_i = i + run
+        while i < end_i {
+            let delayed = aud_rv_flush_denormal(delay_buf[pos])
+            let lp_next = aud_rv_flush_denormal(
+                std.f32.fma(delayed, one_minus_damp, lp * dp),
+            )
+            let stored = aud_rv_flush_denormal(std.f32.fma(lp_next, fb, input[i]))
+            delay_buf[pos] = stored
+            out_accum[i] = out_accum[i] + delayed
+            lp = lp_next
+            pos = pos + 1u64
+            i = i + 1u64
+        }
         if pos >= dlen {
             pos = 0u64
         }
-        i = i + 1u64
     }
     pos_box[0] = pos.to_u32()
     lp_box[0] = lp
@@ -139,20 +146,28 @@ pub fn native_audio_allpass_filter_block(
         return 0i32
     }
     let g = aud_rv_sanitize_param(feedback)
+    let neg_g = 0.0f32 - g
     let pos = start_pos
     let i: u64 = 0u64
+    // Process contiguous delay-line runs so the inner loop has no wrap branch.
     while i < n {
-        let x = buf[i]
-        let delayed = aud_rv_flush_denormal(delay_buf[pos])
-        let y = aud_rv_flush_denormal(std.f32.fma(0.0f32 - g, x, delayed))
-        let stored = aud_rv_flush_denormal(std.f32.fma(g, y, x))
-        delay_buf[pos] = stored
-        buf[i] = y
-        pos = pos + 1u64
+        let seg = dlen - pos
+        let rem = n - i
+        let run = if rem < seg { rem } else { seg }
+        let end_i = i + run
+        while i < end_i {
+            let x = buf[i]
+            let delayed = aud_rv_flush_denormal(delay_buf[pos])
+            let y = aud_rv_flush_denormal(std.f32.fma(neg_g, x, delayed))
+            let stored = aud_rv_flush_denormal(std.f32.fma(g, y, x))
+            delay_buf[pos] = stored
+            buf[i] = y
+            pos = pos + 1u64
+            i = i + 1u64
+        }
         if pos >= dlen {
             pos = 0u64
         }
-        i = i + 1u64
     }
     pos_box[0] = pos.to_u32()
     count.to_i32()

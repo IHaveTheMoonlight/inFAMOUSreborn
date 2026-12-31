@@ -155,13 +155,13 @@ pub fn native_audio_resample_linear_stereo(
         phase = phase + step_fp
 
         let e0 = if pos0 < last_frame { pos0 * 2u64 } else { last_base }
-        let e1 = if pos0 < last_frame { pos0 * 2u64 + 2u64 } else { last_base }
+        let e1 = if pos0 < last_frame { e0 + 2u64 } else { last_base }
         let e2 = if pos1 < last_frame { pos1 * 2u64 } else { last_base }
-        let e3 = if pos1 < last_frame { pos1 * 2u64 + 2u64 } else { last_base }
+        let e3 = if pos1 < last_frame { e2 + 2u64 } else { last_base }
         let e4 = if pos2 < last_frame { pos2 * 2u64 } else { last_base }
-        let e5 = if pos2 < last_frame { pos2 * 2u64 + 2u64 } else { last_base }
+        let e5 = if pos2 < last_frame { e4 + 2u64 } else { last_base }
         let e6 = if pos3 < last_frame { pos3 * 2u64 } else { last_base }
-        let e7 = if pos3 < last_frame { pos3 * 2u64 + 2u64 } else { last_base }
+        let e7 = if pos3 < last_frame { e6 + 2u64 } else { last_base }
 
         let s0 = std.simd.f32x8.from_array([
             src[e0], src[e0 + 1u64], src[e2], src[e2 + 1u64],
@@ -279,10 +279,30 @@ pub fn native_audio_gain_ramp_f32x4(
         0.0f32, 1.0f32, 2.0f32, 3.0f32,
         4.0f32, 5.0f32, 6.0f32, 7.0f32,
     ])
+    let end32 = last & 0xFFFFFFFFFFFFFFE0u64
     let end16 = last & 0xFFFFFFFFFFFFFFF0u64
     let end8 = last & 0xFFFFFFFFFFFFFFF8u64
     let end4 = last & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end32 {
+        let vg0 = std.simd.f32x8.fma(vi8, vstep8, vstart8)
+        let v0 = std.simd.f32x8.load_slice(buf, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v0, vg0), mut buf, i)
+        vi8 = std.simd.f32x8.add(vi8, veight8)
+        let vg1 = std.simd.f32x8.fma(vi8, vstep8, vstart8)
+        let v1 = std.simd.f32x8.load_slice(buf, i + 8u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v1, vg1), mut buf, i + 8u64)
+        vi8 = std.simd.f32x8.add(vi8, veight8)
+        let vg2 = std.simd.f32x8.fma(vi8, vstep8, vstart8)
+        let v2 = std.simd.f32x8.load_slice(buf, i + 16u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v2, vg2), mut buf, i + 16u64)
+        vi8 = std.simd.f32x8.add(vi8, veight8)
+        let vg3 = std.simd.f32x8.fma(vi8, vstep8, vstart8)
+        let v3 = std.simd.f32x8.load_slice(buf, i + 24u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v3, vg3), mut buf, i + 24u64)
+        vi8 = std.simd.f32x8.add(vi8, veight8)
+        i = i + 32u64
+    }
     while i < end16 {
         let vg0 = std.simd.f32x8.fma(vi8, vstep8, vstart8)
         let v0 = std.simd.f32x8.load_slice(buf, i)

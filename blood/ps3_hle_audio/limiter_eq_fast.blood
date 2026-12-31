@@ -42,19 +42,19 @@ priv fn leq_k_tanh_sample(x: f32, drive: f32) -> f32 {
     std.f32.clamp(y, -1.0f32, 1.0f32)
 }
 
-// Portable f32x4 finite + denormal flush with loop-invariant constants.
+// Portable f32x2 finite + denormal flush with loop-invariant constants.
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn leq_k_flush_f32x4_with_consts(
-    v: simd<f32, 4>,
-    vzero: simd<f32, 4>,
-    veps: simd<f32, 4>,
-) -> simd<f32, 4> {
-    let finite = std.simd.f32x4.sub(v, v) == vzero
-    let clean = std.simd.f32x4.select(finite, v, vzero)
-    let small = std.simd.f32x4.abs(clean) < veps
-    std.simd.f32x4.select(small, vzero, clean)
+priv fn leq_k_flush_f32x2_with_consts(
+    v: simd<f32, 2>,
+    vzero: simd<f32, 2>,
+    veps: simd<f32, 2>,
+) -> simd<f32, 2> {
+    let finite = std.simd.f32x2.sub(v, v) == vzero
+    let clean = std.simd.f32x2.select(finite, v, vzero)
+    let small = std.simd.f32x2.abs(clean) < veps
+    std.simd.f32x2.select(small, vzero, clean)
 }
 
 // Portable f32x4 rational Pade tanh: NaN lanes -> 0, +/-Inf saturate +/-1.
@@ -306,15 +306,11 @@ pub fn native_audio_3band_eq_split_mono(
     if !std.f32.is_finite(high_gain) || high_gain < 0.0f32 {
         return -1i32
     }
-    let vzero = std.simd.f32x4.splat(0.0f32)
-    let veps = std.simd.f32x4.splat(leq_k_denormal_eps)
-    let valpha = std.simd.f32x4.from_array([
-        low_alpha, high_alpha, 0.0f32, 0.0f32,
-    ])
-    let vstate = leq_k_flush_f32x4_with_consts(
-        std.simd.f32x4.from_array([
-            state2[0u64], state2[1u64], 0.0f32, 0.0f32,
-        ]),
+    let vzero = std.simd.f32x2.splat(0.0f32)
+    let veps = std.simd.f32x2.splat(leq_k_denormal_eps)
+    let valpha = std.simd.f32x2.from_array([low_alpha, high_alpha])
+    let vstate = leq_k_flush_f32x2_with_consts(
+        std.simd.f32x2.from_array([state2[0u64], state2[1u64]]),
         vzero,
         veps,
     )
@@ -323,11 +319,11 @@ pub fn native_audio_3band_eq_split_mono(
     if unity {
         while i < n {
             let x = leq_k_flush_f32(src[i])
-            let vx = std.simd.f32x4.from_array([x, x, 0.0f32, 0.0f32])
-            vstate = leq_k_flush_f32x4_with_consts(
-                std.simd.f32x4.add(
+            let vx = std.simd.f32x2.from_array([x, x])
+            vstate = leq_k_flush_f32x2_with_consts(
+                std.simd.f32x2.add(
                     vstate,
-                    std.simd.f32x4.mul(valpha, std.simd.f32x4.sub(vx, vstate)),
+                    std.simd.f32x2.mul(valpha, std.simd.f32x2.sub(vx, vstate)),
                 ),
                 vzero,
                 veps,
@@ -338,17 +334,17 @@ pub fn native_audio_3band_eq_split_mono(
     } else {
         while i < n {
             let x = leq_k_flush_f32(src[i])
-            let vx = std.simd.f32x4.from_array([x, x, 0.0f32, 0.0f32])
-            vstate = leq_k_flush_f32x4_with_consts(
-                std.simd.f32x4.add(
+            let vx = std.simd.f32x2.from_array([x, x])
+            vstate = leq_k_flush_f32x2_with_consts(
+                std.simd.f32x2.add(
                     vstate,
-                    std.simd.f32x4.mul(valpha, std.simd.f32x4.sub(vx, vstate)),
+                    std.simd.f32x2.mul(valpha, std.simd.f32x2.sub(vx, vstate)),
                 ),
                 vzero,
                 veps,
             )
-            let lp_low = std.simd.f32x4.lane(vstate, 0u64)
-            let lp_high = std.simd.f32x4.lane(vstate, 1u64)
+            let lp_low = std.simd.f32x2.lane(vstate, 0u64)
+            let lp_high = std.simd.f32x2.lane(vstate, 1u64)
             let low = lp_low
             let mid = lp_high - lp_low
             let high = x - lp_high
@@ -357,7 +353,7 @@ pub fn native_audio_3band_eq_split_mono(
             i = i + 1u64
         }
     }
-    state2[0u64] = std.simd.f32x4.lane(vstate, 0u64)
-    state2[1u64] = std.simd.f32x4.lane(vstate, 1u64)
+    state2[0u64] = std.simd.f32x2.lane(vstate, 0u64)
+    state2[1u64] = std.simd.f32x2.lane(vstate, 1u64)
     frames.to_i32()
 }

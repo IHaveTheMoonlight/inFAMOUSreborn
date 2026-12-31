@@ -44,6 +44,37 @@ priv fn aud_hr_clamp_dist_f32x8(
     std.simd.f32x8.min(std.simd.f32x8.max(safe, vref), vmax)
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn aud_hr_exp_atten_f32x8(
+    raw: simd<f32, 8>,
+    vref8: simd<f32, 8>,
+    vmax8: simd<f32, 8>,
+    neg_roll: f32,
+) -> simd<f32, 8> {
+    let d = aud_hr_clamp_dist_f32x8(raw, vref8, vmax8)
+    let ratios = std.simd.f32x8.to_array(std.simd.f32x8.div(d, vref8))
+    let e0 = std.f32.pow(ratios[0], neg_roll)
+    let e1 = std.f32.pow(ratios[1], neg_roll)
+    let e2 = std.f32.pow(ratios[2], neg_roll)
+    let e3 = std.f32.pow(ratios[3], neg_roll)
+    let e4 = std.f32.pow(ratios[4], neg_roll)
+    let e5 = std.f32.pow(ratios[5], neg_roll)
+    let e6 = std.f32.pow(ratios[6], neg_roll)
+    let e7 = std.f32.pow(ratios[7], neg_roll)
+    std.simd.f32x8.from_array([
+        if std.f32.is_finite(e0) { e0 } else { 0.0f32 },
+        if std.f32.is_finite(e1) { e1 } else { 0.0f32 },
+        if std.f32.is_finite(e2) { e2 } else { 0.0f32 },
+        if std.f32.is_finite(e3) { e3 } else { 0.0f32 },
+        if std.f32.is_finite(e4) { e4 } else { 0.0f32 },
+        if std.f32.is_finite(e5) { e5 } else { 0.0f32 },
+        if std.f32.is_finite(e6) { e6 } else { 0.0f32 },
+        if std.f32.is_finite(e7) { e7 } else { 0.0f32 },
+    ])
+}
+
 // ============================================================================
 // Public Kernels
 // ============================================================================
@@ -540,29 +571,37 @@ pub fn native_audio_distance_atten_batch(
         return count.to_i32()
     }
     let neg_roll = 0.0f32 - rolloff
-    while i < end8 {
-        let raw = std.simd.f32x8.load_slice(dists, i)
-        let d = aud_hr_clamp_dist_f32x8(raw, vref8, vmax8)
-        let ratios = std.simd.f32x8.to_array(std.simd.f32x8.div(d, vref8))
-        let e0 = std.f32.pow(ratios[0], neg_roll)
-        let e1 = std.f32.pow(ratios[1], neg_roll)
-        let e2 = std.f32.pow(ratios[2], neg_roll)
-        let e3 = std.f32.pow(ratios[3], neg_roll)
-        let e4 = std.f32.pow(ratios[4], neg_roll)
-        let e5 = std.f32.pow(ratios[5], neg_roll)
-        let e6 = std.f32.pow(ratios[6], neg_roll)
-        let e7 = std.f32.pow(ratios[7], neg_roll)
+    while i < end16 {
         std.simd.f32x8.store_slice(
-            std.simd.f32x8.from_array([
-                if std.f32.is_finite(e0) { e0 } else { 0.0f32 },
-                if std.f32.is_finite(e1) { e1 } else { 0.0f32 },
-                if std.f32.is_finite(e2) { e2 } else { 0.0f32 },
-                if std.f32.is_finite(e3) { e3 } else { 0.0f32 },
-                if std.f32.is_finite(e4) { e4 } else { 0.0f32 },
-                if std.f32.is_finite(e5) { e5 } else { 0.0f32 },
-                if std.f32.is_finite(e6) { e6 } else { 0.0f32 },
-                if std.f32.is_finite(e7) { e7 } else { 0.0f32 },
-            ]),
+            aud_hr_exp_atten_f32x8(
+                std.simd.f32x8.load_slice(dists, i),
+                vref8,
+                vmax8,
+                neg_roll,
+            ),
+            mut out_gains,
+            i,
+        )
+        std.simd.f32x8.store_slice(
+            aud_hr_exp_atten_f32x8(
+                std.simd.f32x8.load_slice(dists, i + 8u64),
+                vref8,
+                vmax8,
+                neg_roll,
+            ),
+            mut out_gains,
+            i + 8u64,
+        )
+        i = i + 16u64
+    }
+    while i < end8 {
+        std.simd.f32x8.store_slice(
+            aud_hr_exp_atten_f32x8(
+                std.simd.f32x8.load_slice(dists, i),
+                vref8,
+                vmax8,
+                neg_roll,
+            ),
             mut out_gains,
             i,
         )
@@ -580,7 +619,7 @@ pub fn native_audio_distance_atten_batch(
             raw
         }
         let ratio = d / ref_dist
-        let exp = std.f32.pow(ratio, 0.0f32 - rolloff)
+        let exp = std.f32.pow(ratio, neg_roll)
         out_gains[i] = if std.f32.is_finite(exp) { exp } else { 0.0f32 }
         i = i + 1u64
     }

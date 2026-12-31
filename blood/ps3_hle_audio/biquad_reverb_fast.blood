@@ -40,31 +40,20 @@ priv fn aud_bq_flush_f32(x: f32) -> f32 {
     x
 }
 
-// Portable f32x4 version of the finite + denormal flush.
+// Portable f32x2 version of the finite + denormal flush with loop-invariant
+// zero/epsilon vectors supplied by the caller.
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn aud_bq_flush_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
-    aud_bq_flush_f32x4_with_consts(
-        v,
-        std.simd.f32x4.splat(0.0f32),
-        std.simd.f32x4.splat(AUD_BQ_DENORMAL_EPS),
-    )
-}
-
-// Same flush with loop-invariant zero/epsilon vectors supplied by the caller.
-@inline(always)
-@overflow(wrap)
-@budget(max_heap_allocs: 0)
-priv fn aud_bq_flush_f32x4_with_consts(
-    v: simd<f32, 4>,
-    vzero: simd<f32, 4>,
-    veps: simd<f32, 4>,
-) -> simd<f32, 4> {
-    let finite = std.simd.f32x4.sub(v, v) == vzero
-    let clean = std.simd.f32x4.select(finite, v, vzero)
-    let small = std.simd.f32x4.abs(clean) < veps
-    std.simd.f32x4.select(small, vzero, clean)
+priv fn aud_bq_flush_f32x2_with_consts(
+    v: simd<f32, 2>,
+    vzero: simd<f32, 2>,
+    veps: simd<f32, 2>,
+) -> simd<f32, 2> {
+    let finite = std.simd.f32x2.sub(v, v) == vzero
+    let clean = std.simd.f32x2.select(finite, v, vzero)
+    let small = std.simd.f32x2.abs(clean) < veps
+    std.simd.f32x2.select(small, vzero, clean)
 }
 
 // ============================================================================
@@ -137,48 +126,45 @@ pub fn native_audio_biquad_process_stereo(
     if n == 0u64 {
         return 0i32
     }
-    let vb0 = std.simd.f32x4.splat(aud_bq_sanitize_finite(coeffs5[0u64]))
-    let vb1 = std.simd.f32x4.splat(aud_bq_sanitize_finite(coeffs5[1u64]))
-    let vb2 = std.simd.f32x4.splat(aud_bq_sanitize_finite(coeffs5[2u64]))
-    let vna1 = std.simd.f32x4.splat(0.0f32 - aud_bq_sanitize_finite(coeffs5[3u64]))
-    let vna2 = std.simd.f32x4.splat(0.0f32 - aud_bq_sanitize_finite(coeffs5[4u64]))
-    // Lanes 0 and 1 hold left and right; lanes 2 and 3 stay zero.
-    let vz0 = aud_bq_flush_f32x4(std.simd.f32x4.from_array([
-        z_state4[0u64],
-        z_state4[2u64],
-        0.0f32,
-        0.0f32,
-    ]))
-    let vz1 = aud_bq_flush_f32x4(std.simd.f32x4.from_array([
-        z_state4[1u64],
-        z_state4[3u64],
-        0.0f32,
-        0.0f32,
-    ]))
-    let vzero = std.simd.f32x4.splat(0.0f32)
-    let veps = std.simd.f32x4.splat(AUD_BQ_DENORMAL_EPS)
+    let vb0 = std.simd.f32x2.splat(aud_bq_sanitize_finite(coeffs5[0u64]))
+    let vb1 = std.simd.f32x2.splat(aud_bq_sanitize_finite(coeffs5[1u64]))
+    let vb2 = std.simd.f32x2.splat(aud_bq_sanitize_finite(coeffs5[2u64]))
+    let vna1 = std.simd.f32x2.splat(0.0f32 - aud_bq_sanitize_finite(coeffs5[3u64]))
+    let vna2 = std.simd.f32x2.splat(0.0f32 - aud_bq_sanitize_finite(coeffs5[4u64]))
+    // Lane 0 holds left and lane 1 holds right.
+    let vzero = std.simd.f32x2.splat(0.0f32)
+    let veps = std.simd.f32x2.splat(AUD_BQ_DENORMAL_EPS)
+    let vz0 = aud_bq_flush_f32x2_with_consts(
+        std.simd.f32x2.from_array([z_state4[0u64], z_state4[2u64]]),
+        vzero,
+        veps,
+    )
+    let vz1 = aud_bq_flush_f32x2_with_consts(
+        std.simd.f32x2.from_array([z_state4[1u64], z_state4[3u64]]),
+        vzero,
+        veps,
+    )
     let f: u64 = 0u64
     while f < n {
         let o = f * 2u64
-        let vx = aud_bq_flush_f32x4_with_consts(
-            std.simd.f32x4.from_array([buf[o], buf[o + 1u64], 0.0f32, 0.0f32]),
+        let vx = aud_bq_flush_f32x2_with_consts(
+            std.simd.f32x2.load_slice(buf, o),
             vzero,
             veps,
         )
-        let vy = aud_bq_flush_f32x4_with_consts(
-            std.simd.f32x4.fma(vb0, vx, vz0),
+        let vy = aud_bq_flush_f32x2_with_consts(
+            std.simd.f32x2.fma(vb0, vx, vz0),
             vzero,
             veps,
         )
-        buf[o] = std.simd.f32x4.lane(vy, 0u64)
-        buf[o + 1u64] = std.simd.f32x4.lane(vy, 1u64)
-        let nz0 = aud_bq_flush_f32x4_with_consts(
-            std.simd.f32x4.fma(vna1, vy, std.simd.f32x4.fma(vb1, vx, vz1)),
+        std.simd.f32x2.store_slice(vy, mut buf, o)
+        let nz0 = aud_bq_flush_f32x2_with_consts(
+            std.simd.f32x2.fma(vna1, vy, std.simd.f32x2.fma(vb1, vx, vz1)),
             vzero,
             veps,
         )
-        let nz1 = aud_bq_flush_f32x4_with_consts(
-            std.simd.f32x4.fma(vna2, vy, std.simd.f32x4.mul(vb2, vx)),
+        let nz1 = aud_bq_flush_f32x2_with_consts(
+            std.simd.f32x2.fma(vna2, vy, std.simd.f32x2.mul(vb2, vx)),
             vzero,
             veps,
         )
@@ -186,10 +172,12 @@ pub fn native_audio_biquad_process_stereo(
         vz1 = nz1
         f = f + 1u64
     }
-    z_state4[0u64] = std.simd.f32x4.lane(vz0, 0u64)
-    z_state4[1u64] = std.simd.f32x4.lane(vz1, 0u64)
-    z_state4[2u64] = std.simd.f32x4.lane(vz0, 1u64)
-    z_state4[3u64] = std.simd.f32x4.lane(vz1, 1u64)
+    let z0a = std.simd.f32x2.to_array(vz0)
+    let z1a = std.simd.f32x2.to_array(vz1)
+    z_state4[0u64] = z0a[0]
+    z_state4[1u64] = z1a[0]
+    z_state4[2u64] = z0a[1]
+    z_state4[3u64] = z1a[1]
     frames.to_i32()
 }
 

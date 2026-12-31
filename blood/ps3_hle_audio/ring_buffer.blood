@@ -11,10 +11,7 @@ pub fn AudioRingBuffer.new(capacity_frames: u64) -> AudioRingBuffer {
         capacity_frames
     }
     let total_samples = cap * 2u64
-    let data = Vec.with_capacity<f32>(total_samples)
-    for _i in 0u64..total_samples {
-        data.push(0.0f32)
-    }
+    let data = Vec.filled<f32>(total_samples, 0.0f32)
     AudioRingBuffer {
         data,
         capacity_frames: cap,
@@ -243,7 +240,7 @@ pub fn AudioRingBuffer.peek_into(rb: AudioRingBuffer, mut dst: [f32]) -> u64 {
 @overflow(wrap)
 pub fn AudioRingBuffer.pop_frames(mut rb: AudioRingBuffer, max_frames: u64) -> Vec<f32> {
     let n = if max_frames < rb.count_frames { max_frames } else { rb.count_frames }
-    let out = Vec.with_capacity<f32>(n * 2u64)
+    let out = Vec.filled<f32>(n * 2u64, 0.0f32)
     if n == 0u64 {
         return out
     }
@@ -253,12 +250,10 @@ pub fn AudioRingBuffer.pop_frames(mut rb: AudioRingBuffer, max_frames: u64) -> V
     let second = n - first
     let start1 = rb.read_pos * 2u64
     let len1 = first * 2u64
-    for i in 0u64..len1 {
-        out.push(rb.data[start1 + i])
-    }
-    let len2 = second * 2u64
-    for i in 0u64..len2 {
-        out.push(rb.data[i])
+    let dst = out.items.slice_mut(0u64, n * 2u64)
+    copy_f32_range(mut dst, 0u64, rb.data.view_of(), start1, len1)
+    if second > 0u64 {
+        copy_f32_range(mut dst, len1, rb.data.view_of(), 0u64, second * 2u64)
     }
     rb.read_pos = rb_advance_pos(rb.read_pos, n, cap)
     rb.count_frames = rb.count_frames - n
@@ -274,7 +269,7 @@ pub fn AudioRingBuffer.drain_all(mut rb: AudioRingBuffer) -> Vec<f32> {
 @overflow(wrap)
 pub fn AudioRingBuffer.peek_all(rb: AudioRingBuffer) -> Vec<f32> {
     let n = rb.count_frames
-    let out = Vec.with_capacity<f32>(n * 2u64)
+    let out = Vec.filled<f32>(n * 2u64, 0.0f32)
     if n == 0u64 {
         return out
     }
@@ -284,12 +279,10 @@ pub fn AudioRingBuffer.peek_all(rb: AudioRingBuffer) -> Vec<f32> {
     let second = n - first
     let start1 = rb.read_pos * 2u64
     let len1 = first * 2u64
-    for i in 0u64..len1 {
-        out.push(rb.data[start1 + i])
-    }
-    let len2 = second * 2u64
-    for i in 0u64..len2 {
-        out.push(rb.data[i])
+    let dst = out.items.slice_mut(0u64, n * 2u64)
+    copy_f32_range(mut dst, 0u64, rb.data.view_of(), start1, len1)
+    if second > 0u64 {
+        copy_f32_range(mut dst, len1, rb.data.view_of(), 0u64, second * 2u64)
     }
     out
 }

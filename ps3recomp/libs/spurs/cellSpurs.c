@@ -439,7 +439,10 @@ static SPURS_ALWAYS_INLINE void ef_line_begin(uint32_t ea)
 static SPURS_ALWAYS_INLINE void ef_line_end(uint32_t ea)
 {
     const uint32_t line = ea & ~127u;
-    if (spu_coh_is_reserved(line)) spu_coh_notify_write(line);
+    /* Same reservation probe as the inline guest stores (ppu_memory.h): avoids
+     * a cross-TU call on every EventFlag line end while keeping the exact
+     * bitmap/weak-fallback semantics. */
+    if (ppu_mem_coh_is_(line)) spu_coh_notify_write(line);
     spu_lockline_unlock_ea(line);
 }
 static SPURS_ALWAYS_INLINE void ef_line_unlock(uint32_t ea)
@@ -6234,11 +6237,18 @@ s32 cellSpursEventFlagSet(CellSpursEventFlag* eventFlag, u16 bits)
     return CELL_OK;
 }
 
-static int ef_stats_on(void)
+static _Alignas(64) int s_ef_stats_on = -1;
+static SPURS_NOINLINE int ef_stats_on_slow(void)
 {
-    static int on = -1;
-    if (__builtin_expect(on < 0, 0)) on = getenv("SPURS_EF_STATS") ? 1 : 0;
-    return on;
+    const int v = getenv("SPURS_EF_STATS") ? 1 : 0;
+    __atomic_store_n(&s_ef_stats_on, v, __ATOMIC_RELEASE);
+    return v;
+}
+static SPURS_ALWAYS_INLINE int ef_stats_on(void)
+{
+    int v = __atomic_load_n(&s_ef_stats_on, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v < 0, 0)) v = ef_stats_on_slow();
+    return v;
 }
 /* SPURS_EF_STATS=1: per flag, how many PPU waits completed in the last 5 s
  * and their mean / max duration -- one SPU task round trip each. */
@@ -6328,18 +6338,22 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
     u16 pattern = vm_read16(bits_ea);
     { const uint32_t fl = ftl_line(); if (fl && (ea & ~127u) == fl) ps3_ftl(8, ea, pattern); }   /* v115 */
 
+    u16 pre_cur = 0;
+    int pre_met = 0;
     if (ef_presp_us() > 0) {
         u16 cur = ef_r16(ea + EF_EVENTS);
-        const int met = is_and ? ((cur & pattern) == pattern) : ((cur & pattern) != 0);
+        int met = is_and ? ((cur & pattern) == pattern) : ((cur & pattern) != 0);
         if (!met && !v242a_lean_bit(0x10)) {   /* v241A lean: no pre-spin (v242A: component 10) */
             const LONGLONG dl = spurs_tsc_now() + s_ef_presp_ticks;
             for (unsigned it = 0;; it++) {
                 YieldProcessor();
                 cur = ef_r16(ea + EF_EVENTS);
-                if (is_and ? ((cur & pattern) == pattern) : ((cur & pattern) != 0)) break;
+                met = is_and ? ((cur & pattern) == pattern) : ((cur & pattern) != 0);
+                if (met) break;
                 if ((it & 63) == 63) { if (spurs_tsc_now() >= dl) break; }
             }
         }
+        if (met) { pre_cur = cur; pre_met = 1; }
     }
 
     /* Block until the requested bit pattern is satisfied in the GUEST struct
@@ -6385,8 +6399,11 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
         } else {
             /* Already-satisfied fast path: skip the waiter registration on the
              * shared s_ef_ppu_waiters line (read by every SPU line commit) and
-             * the per-flag waiters word. Register only when actually blocking. */
-            current = ef_r16(ea + EF_EVENTS);
+             * the per-flag waiters word. Register only when actually blocking.
+             * Reuse the observation the pre-spin just made instead of reading
+             * the guest events word a second time. */
+            current = pre_met ? pre_cur : ef_r16(ea + EF_EVENTS);
+            pre_met = 0;
             if (!(is_and ? ((current & pattern) == pattern) : ((current & pattern) != 0))) {
                 if (!sync) {
                     sync = ef_sync_get_fast(ea);

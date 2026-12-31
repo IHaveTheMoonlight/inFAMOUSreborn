@@ -1234,6 +1234,14 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId);  /* defined 
 static uint64_t s_parked[SPU_PARKED_MAX];   /* (taskset<<32)|(taskId+1), 0 = free */
 static uint32_t s_parked_obj[SPU_PARKED_MAX];  /* LS[0x2FD0] wait object, 0 = unknown */
 static uint64_t s_parked_mask = 0;             /* occupied bits in s_parked[0..63] */
+/* Per-thread last parked slot (index+1, 0 = none): a task parks and unparks
+ * its own entry in sequence, so the unpark validates-and-hits without scanning
+ * the parked mask. Recycled/short entries fall back to the full scan. */
+#if defined(_MSC_VER)
+static __declspec(thread) uint32_t s_parked_hint1;
+#else
+static __thread uint32_t s_parked_hint1;
+#endif
 
 /* Object-addressed queue wakeups may race the task's transition into PARKED.
  * Keep a one-shot object latch, analogous to s_wake_latch below but usable by
@@ -1296,6 +1304,7 @@ void spu_taskset_parked_add(uint32_t taskset_ea, uint32_t taskId, uint32_t wait_
                  * coherence and diagnostics must not block parked_add/del. */
                 if (!spu_wl_fast_runtime(wl_cfg))
                     fprintf(stderr, "[spu_workload] consumed object wake obj=0x%08X\n", wait_obj);
+                s_parked_hint1 = 0;
                 spu_taskset_signal_task(taskset_ea, taskId);
                 return;
             }
@@ -1307,6 +1316,9 @@ void spu_taskset_parked_add(uint32_t taskset_ea, uint32_t taskId, uint32_t wait_
         s_parked_obj[i] = wait_obj;
         s_parked[i] = key;
         s_parked_mask |= (1ULL << i);
+        s_parked_hint1 = (uint32_t)i + 1u;
+    } else {
+        s_parked_hint1 = 0;
     }
     PARK_UNLOCK();
 }
@@ -1315,6 +1327,17 @@ void spu_taskset_parked_del(uint32_t taskset_ea, uint32_t taskId)
 {
     uint64_t key = ((uint64_t)taskset_ea << 32) | (uint64_t)(taskId + 1);
     PARK_LOCK();
+    const uint32_t hint = s_parked_hint1;
+    if (__builtin_expect(hint != 0 && hint <= SPU_PARKED_MAX, 1)) {
+        const int i = (int)hint - 1;
+        if (s_parked[i] == key) {
+            s_parked[i] = 0;
+            s_parked_mask &= ~(1ULL << i);
+            s_parked_hint1 = 0;
+            PARK_UNLOCK();
+            return;
+        }
+    }
     uint64_t pm = s_parked_mask;
     while (pm) {
         int i = spu_wl_ctz64(pm);
@@ -1325,6 +1348,7 @@ void spu_taskset_parked_del(uint32_t taskset_ea, uint32_t taskId)
             break;
         }
     }
+    s_parked_hint1 = 0;
     PARK_UNLOCK();
 }
 
@@ -1365,7 +1389,6 @@ static inline unsigned efbits_home(uint32_t obj)
 void spu_ef_bits_post(uint32_t obj, uint16_t bits)
 {
     if (!obj || !bits) return;
-    const uint64_t want_new = ((uint64_t)obj << 32) | (uint32_t)bits;
     if (__builtin_expect(obj == s_efbits_hint_obj, 1)) {
         const unsigned i = s_efbits_hint_idx & (SPU_EFBITS_MAX - 1u);
         uint64_t w = __atomic_load_n(&s_efbits[i].w, __ATOMIC_RELAXED);
@@ -1378,6 +1401,7 @@ void spu_ef_bits_post(uint32_t obj, uint16_t bits)
                 if ((uint32_t)(w >> 32) != obj) break;   /* recycled: full lookup */
             }
         } else if (w == 0) {
+            const uint64_t want_new = ((uint64_t)obj << 32) | (uint32_t)bits;
             if (__atomic_compare_exchange_n(&s_efbits[i].w, &w, want_new,
                                             0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 __atomic_add_fetch(&s_efbits_n.v, 1, __ATOMIC_RELEASE);
@@ -1385,6 +1409,7 @@ void spu_ef_bits_post(uint32_t obj, uint16_t bits)
             }
         }
     }
+    const uint64_t want_new = ((uint64_t)obj << 32) | (uint32_t)bits;
     const unsigned start = efbits_home(obj);
     for (unsigned n = 0; n < SPU_EFBITS_MAX; n++) {
         const unsigned i = (start + n) & (SPU_EFBITS_MAX - 1u);
@@ -1626,6 +1651,14 @@ static uint8_t  s_shadow_task[SPU_SIG_SHADOW_MAX];
 static uint8_t  s_shadow_pend[SPU_SIG_SHADOW_MAX];
 static uint8_t  s_shadow_hash[SPU_SIG_SHADOW_HASH];   /* slot + 1, 0 = empty */
 static int      s_shadow_n = 0;
+/* Per-thread last-hit shadow slot (index+1, 0 = none). Entries are never
+ * removed and their (ts, task) key never changes once created, so validating
+ * the key skips the hash/probe on repeated signals and waits. */
+#if defined(_MSC_VER)
+static __declspec(thread) uint32_t s_shadow_hint_slot1;
+#else
+static __thread uint32_t s_shadow_hint_slot1;
+#endif
 static inline unsigned spu_sig_shadow_home(uint32_t ts, uint32_t task)
 {
     uint32_t x = ts ^ (task * 2654435761u);
@@ -1638,6 +1671,12 @@ static int spu_sig_shadow_slot(uint32_t ts, uint32_t task, int create)
 {
     /* Open-addressed lookup (no entries are ever removed): O(1) probes
      * instead of a linear scan of every shadowed task on each signal/wait. */
+    const uint32_t hint1 = s_shadow_hint_slot1;
+    if (__builtin_expect(hint1 != 0, 1)) {
+        const int hi = (int)hint1 - 1;
+        if (s_shadow_ts[hi] == ts && s_shadow_task[hi] == (uint8_t)task)
+            return hi;
+    }
     const unsigned h = spu_sig_shadow_home(ts, task);
     for (unsigned n = 0; n < SPU_SIG_SHADOW_HASH; n++) {
         const unsigned p = (h + n) & (SPU_SIG_SHADOW_HASH - 1u);
@@ -1649,18 +1688,33 @@ static int spu_sig_shadow_slot(uint32_t ts, uint32_t task, int create)
             s_shadow_task[i] = (uint8_t)task;
             s_shadow_pend[i] = 0;
             s_shadow_hash[p] = (uint8_t)(i + 1);
+            s_shadow_hint_slot1 = (uint32_t)i + 1u;
             return i;
         }
         const int i = (int)v - 1;
-        if (s_shadow_ts[i] == ts && s_shadow_task[i] == (uint8_t)task) return i;
+        if (s_shadow_ts[i] == ts && s_shadow_task[i] == (uint8_t)task) {
+            s_shadow_hint_slot1 = (uint32_t)i + 1u;
+            return i;
+        }
     }
     return -1;
 }
 /* Caller holds s_sig_lock and checks SPU_WL_CFG_SIG_SHADOW. */
 static void spu_sig_shadow_set(uint32_t ts, uint32_t task)
 {
+    const uint32_t hint1 = s_shadow_hint_slot1;
+    if (__builtin_expect(hint1 != 0, 1)) {
+        const int hi = (int)hint1 - 1;
+        if (s_shadow_ts[hi] == ts && s_shadow_task[hi] == (uint8_t)task) {
+            s_shadow_pend[hi] = 1;
+            return;
+        }
+    }
     int i = spu_sig_shadow_slot(ts, task, 1);
-    if (i >= 0) s_shadow_pend[i] = 1;
+    if (i >= 0) {
+        s_shadow_pend[i] = 1;
+        s_shadow_hint_slot1 = (uint32_t)i + 1u;
+    }
 }
 
 /* ---- v106 SPU_TASK_STATS=1: SPURS task timing per 1 s window -------------

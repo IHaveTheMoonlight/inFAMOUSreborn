@@ -4211,25 +4211,15 @@ extern volatile int g_ab_mask;
 #ifdef _WIN32
 static HANDLE s_kick_ev[SPURS_KICK_MAX];
 #endif
-/* Per-kernel-thread wake state, one 64-byte line per slot so parking or being
- * kicked never false-shares another kernel thread:
- *   gen     POSIX WaitOnAddress compare word; advanced only when a parked slot
- *           is actually claimed by a kick (so the futex wake cannot be missed).
- *   pending kick latch: set on every kick targeting this slot and consumed when
- *           the thread next tries to park. Closing the kick-before-park race
- *           with a single seq_cst store avoids bumping a shared epoch on every
- *           kick or reading a global clock on every kernel dispatch pass.
- *   parked  bit exchanged to 0 by the winning kicker; pair with pending via
- *           SEQ_CST Dekker ordering (kick: pending=1 then load parked; park:
- *           parked=1 then exchange pending). Either the parker sees pending or
- *           the kicker sees parked, so a kick racing park entry never sleeps. */
-typedef struct {
-    _Alignas(64) volatile LONG gen;
-    volatile LONG pending;
-    volatile LONG parked;
-} SpursKickSlot;
-static SpursKickSlot s_kick_slots[SPURS_KICK_MAX];
+/* Per-kernel-thread wake epoch. Every kick bumps the epoch of the targeted
+ * slot(s) before inspecting the parked mask; the kernel thread snapshots its
+ * epoch before a dispatch pass and rechecks it when parking. A kick that
+ * races the park (or lands while the thread is still computing its idle wait)
+ * is therefore seen immediately instead of sleeping a full idle-wait quantum.
+ * On POSIX the epoch is also the WaitOnAddress wake word. */
+static struct { _Alignas(64) volatile LONG gen; } s_kick_gen[SPURS_KICK_MAX];
 static _Alignas(64) volatile uint64_t s_kick_reg_mask = 0;       /* bit slot = kernel thread registered */
+static _Alignas(64) volatile uint64_t s_kick_parked_mask = 0;   /* bit slot = kernel thread parked */
 static _Alignas(64) volatile uint64_t s_kick_wid_mask[16];      /* bit slot = kernel thread owns wid */
 static volatile long s_kick_n = 0;
 static volatile long s_kick_woke = 0, s_kick_calls = 0;
@@ -4994,9 +4984,7 @@ void ps3_taskwait_spin(void)
              * the unconditional one.  Long waits get 32, then 64 total.  This reduces
              * issue/cache pressure on the SPU lane which must finish the list without
              * the scheduler hand-off that regressed TASKWAIT_EVENT. */
-            /* Once cached as disabled (the default on >=12 CPU configs) this
-             * whole block is one TLS test per spin, not a policy re-evaluation. */
-            if (k > 256 && t_tw_adapt_on != 0) {
+            if (k > 256) {
                 int adapt = t_tw_adapt_on;
                 if (__builtin_expect(adapt < 0, 0)) { adapt = taskwait_adapt_active(); t_tw_adapt_on = adapt; }
                 if (adapt) {
@@ -5118,32 +5106,38 @@ void ps3_taskwait_end(void)
         s_tw_n = s_tw_us = s_tw_max = s_tw_fast = s_tw_spins = 0; s_tw_win0 = now;
     }
 }
-/* Request one dispatch pass on kernel slot `i` and wake it if parked. Returns
- * 1 if a sleeping thread was actually woken. The pending latch is a plain
- * seq_cst store (not an RMW on a broadcast line), and the per-slot gen word is
- * only advanced on an actual parked wake. */
-static SPURS_ALWAYS_INLINE long spurs_kick_slot_notify(unsigned i)
+static SPURS_ALWAYS_INLINE void spurs_kick_slot_bump(unsigned i)
 {
-    SpursKickSlot* ks = &s_kick_slots[i];
-    __atomic_store_n(&ks->pending, 1, __ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&ks->parked, __ATOMIC_SEQ_CST)) return 0;
-    if (!__atomic_exchange_n(&ks->parked, 0, __ATOMIC_SEQ_CST)) return 0;
+    __atomic_add_fetch(&s_kick_gen[i].gen, 1, __ATOMIC_SEQ_CST);
+}
+static SPURS_ALWAYS_INLINE void spurs_kick_slot_wake(unsigned i)
+{
+    /* The epoch was already bumped for every registered slot before the parked
+     * mask was claimed; waking must not bump it a second time. */
 #ifdef _WIN32
     SetEvent(s_kick_ev[i]);
 #else
-    __atomic_add_fetch(&ks->gen, 1, __ATOMIC_SEQ_CST);
-    WakeByAddressAll((PVOID)&ks->gen);
+    WakeByAddressAll((PVOID)&s_kick_gen[i].gen);
 #endif
-    return 1;
 }
 void ps3_spurs_kick(void)
 {
     uint64_t reg = __atomic_load_n(&s_kick_reg_mask, __ATOMIC_ACQUIRE);
-    long woke = 0;
     while (reg) {
         unsigned i = spurs_ctz64(reg);
         reg &= reg - 1;
-        woke += spurs_kick_slot_notify(i);
+        spurs_kick_slot_bump(i);
+    }
+    uint64_t parked = __atomic_load_n(&s_kick_parked_mask, __ATOMIC_ACQUIRE);
+    if (!parked) return;
+    uint64_t claimed = __atomic_fetch_and(&s_kick_parked_mask, ~parked, __ATOMIC_SEQ_CST) & parked;
+    if (!claimed) return;
+    long woke = 0;
+    while (claimed) {
+        unsigned i = spurs_ctz64(claimed);
+        claimed &= claimed - 1;
+        spurs_kick_slot_wake(i);
+        woke++;
     }
     if (woke) { InterlockedExchangeAdd(&s_kick_woke, woke); InterlockedIncrement(&s_kick_calls); }
 }
@@ -5156,11 +5150,22 @@ static long ps3_spurs_kick_wid(int w)
     uint64_t owners = __atomic_load_n(&s_kick_wid_mask[w], __ATOMIC_ACQUIRE);
     if (!owners) { InterlockedIncrement(&s_kt_fallback); ps3_spurs_kick(); return 0; }
     uint64_t reg = owners & __atomic_load_n(&s_kick_reg_mask, __ATOMIC_ACQUIRE);
+    for (uint64_t m = reg; m; ) {   /* epoch bump wakes a racing park even with no parked bit */
+        unsigned i = spurs_ctz64(m);
+        m &= m - 1;
+        spurs_kick_slot_bump(i);
+    }
+    uint64_t parked = __atomic_load_n(&s_kick_parked_mask, __ATOMIC_ACQUIRE);
     long woke = 0;
-    while (reg) {
-        unsigned i = spurs_ctz64(reg);
-        reg &= reg - 1;
-        woke += spurs_kick_slot_notify(i);
+    uint64_t target = parked & owners;
+    if (target) {
+        uint64_t claimed = __atomic_fetch_and(&s_kick_parked_mask, ~target, __ATOMIC_SEQ_CST) & target;
+        while (claimed) {
+            unsigned i = spurs_ctz64(claimed);
+            claimed &= claimed - 1;
+            spurs_kick_slot_wake(i);
+            woke++;
+        }
     }
     InterlockedIncrement(&s_kt_calls);
     if (woke) InterlockedExchangeAdd(&s_kt_woke, woke);
@@ -5182,21 +5187,23 @@ static int spurs_inst1_hot(void)
 
 /* Park a kernel thread for up to wait_us microseconds, waking immediately on a
  * targeted PPU kick. Returns 1 if a kick was pending/woke it, 0 on timeout. */
-static int spurs_kernel_park(int kick_slot, LONGLONG wait_us)
+static int spurs_kernel_park(int kick_slot, LONG kgen_pass, LONGLONG wait_us)
 {
     if (kick_slot < 0 || wait_us <= 0) return 1;
-    SpursKickSlot* ks = &s_kick_slots[kick_slot];
-    /* Publish parked, then consume any kick that raced with us (SEQ_CST Dekker
-     * against spurs_kick_slot_notify's pending=1 -> load parked). */
-    __atomic_store_n(&ks->parked, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_exchange_n(&ks->pending, 0, __ATOMIC_SEQ_CST)) {
-        __atomic_store_n(&ks->parked, 0, __ATOMIC_SEQ_CST);
-        return 1;
-    }
+    const uint64_t kbit = 1ull << (unsigned)kick_slot;
 #ifdef _WIN32
-    /* v82: timed wait that a guest completion poll can cut short. */
+    /* v82: timed wait that a guest completion poll can cut short (single atomic bitmask) */
     static SPU_PM_TLS HANDLE t_tm2 = NULL; static SPU_PM_TLS int t_tm2_tried = 0;
     if (!t_tm2_tried) { t_tm2_tried = 1; t_tm2 = CreateWaitableTimerExW(NULL, NULL, 0x00000002, 0x1F0003); }
+    __atomic_fetch_or(&s_kick_parked_mask, kbit, __ATOMIC_SEQ_CST);
+    const int kicked = (__atomic_load_n(&s_kick_gen[kick_slot].gen, __ATOMIC_SEQ_CST) != kgen_pass) ||
+                       !(__atomic_load_n(&s_kick_parked_mask, __ATOMIC_SEQ_CST) & kbit);
+    if (kicked) {
+        /* A kick arrived while we parked: run one pass now instead of sleeping. */
+        __atomic_fetch_and(&s_kick_parked_mask, ~kbit, __ATOMIC_SEQ_CST);
+        WaitForSingleObject(s_kick_ev[kick_slot], 0);
+        return 1;
+    }
     DWORD r;
     if (t_tm2) {
         LARGE_INTEGER due; due.QuadPart = -(wait_us * 10);
@@ -5209,33 +5216,38 @@ static int spurs_kernel_park(int kick_slot, LONGLONG wait_us)
     /* kicked (WAIT_OBJECT_0): run ONE pass now; only a pass that finds work restarts the
      * spin window, so a long PPU poll does not turn the parked threads into spinners. */
     if (r != WAIT_OBJECT_0) {
-        if (!__atomic_exchange_n(&ks->parked, 0, __ATOMIC_SEQ_CST)) {
+        if (!(__atomic_fetch_and(&s_kick_parked_mask, ~kbit, __ATOMIC_SEQ_CST) & kbit)) {
             /* a kicker claimed the slot after the timer fired: drain its SetEvent */
             WaitForSingleObject(s_kick_ev[kick_slot], 0);
         }
-        __atomic_store_n(&ks->pending, 0, __ATOMIC_RELAXED);   /* the dispatch pass that follows covers any concurrent kick */
         return 0;
     }
-    __atomic_store_n(&ks->pending, 0, __ATOMIC_RELAXED);   /* the dispatch pass that follows covers any concurrent kick */
-    __atomic_store_n(&ks->parked, 0, __ATOMIC_SEQ_CST);
+    if (__builtin_expect((__atomic_load_n(&s_kick_parked_mask, __ATOMIC_RELAXED) & kbit) != 0, 0)) {
+        /* Stale SetEvent from a previous timeout race completed before our bit was cleared */
+        __atomic_fetch_and(&s_kick_parked_mask, ~kbit, __ATOMIC_SEQ_CST);
+    }
     return 1;
 #else
-    /* POSIX: WaitOnAddress on this slot's wake generation. The compare word is
-     * read after pending was consumed and before re-checking parked: if a kick
-     * claimed parked after the re-check it advances gen strictly after this
-     * snapshot, so WaitOnAddress sees the mismatch or the wake. */
-    const LONG g0 = __atomic_load_n(&ks->gen, __ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&ks->parked, __ATOMIC_SEQ_CST)) {
-        __atomic_store_n(&ks->pending, 0, __ATOMIC_RELAXED);   /* the dispatch pass that follows covers any concurrent kick */
+    /* POSIX: WaitOnAddress on this kernel slot's wake generation; woken by
+     * ps3_spurs_kick(_wid), or after wait_us if no kick arrives. */
+    volatile LONG* gp = &s_kick_gen[kick_slot].gen;
+    __atomic_fetch_or(&s_kick_parked_mask, kbit, __ATOMIC_SEQ_CST);
+    int kicked = (__atomic_load_n(gp, __ATOMIC_SEQ_CST) != kgen_pass);
+    LONG g0 = 0;
+    if (!kicked) {
+        g0 = __atomic_load_n(gp, __ATOMIC_SEQ_CST);
+        if (!(__atomic_load_n(&s_kick_parked_mask, __ATOMIC_SEQ_CST) & kbit)) kicked = 1;
+    }
+    if (kicked) {
+        __atomic_fetch_and(&s_kick_parked_mask, ~kbit, __ATOMIC_SEQ_CST);
         return 1;
     }
     /* WaitOnAddress timeout is in ms: round the us quantum up to 1 ms.
      * A targeted kick still wakes immediately through the epoch word. */
     DWORD ms = (DWORD)((wait_us + 999) / 1000);
     if (ms == 0) ms = 1;
-    BOOL woken = WaitOnAddress((volatile VOID*)&ks->gen, (PVOID)&g0, sizeof(g0), ms);
-    __atomic_store_n(&ks->pending, 0, __ATOMIC_RELAXED);   /* the dispatch pass that follows covers any concurrent kick */
-    __atomic_store_n(&ks->parked, 0, __ATOMIC_SEQ_CST);
+    BOOL woken = WaitOnAddress((volatile VOID*)gp, &g0, sizeof(g0), ms);
+    __atomic_fetch_and(&s_kick_parked_mask, ~kbit, __ATOMIC_SEQ_CST);
     return woken ? 1 : 0;
 #endif
 }
@@ -5352,6 +5364,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
     u32 k_pass_no = 0;          /* per-thread pass counter (idle cadence) */
     u32 k_owned = 0, k_owned_new = 0, k_owned_pub = 0;   /* v132: wids this kernel thread dispatched last pass */
     int k_busy_pass = 0;        /* last pass ran a module that found work */
+    LONG kgen_pass = kick_slot >= 0 ? __atomic_load_n(&s_kick_gen[kick_slot].gen, __ATOMIC_SEQ_CST) : 0;   /* kick epoch before the previous dispatch pass */
     /* SPURS_WKL_THREADS partition (v29: + SOLO/MAP). The partition is static
      * per (wid, nparts, solo); precompute this thread's owned wids in the
      * guest wklEnabled bit order so the dispatch loop needs no per-wid modulo
@@ -5568,7 +5581,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 }
                 if (now_q - t_last_busy < spin_t) SwitchToThread();
                 else if (kick_slot >= 0 && wait_us > 0)
-                    (void)spurs_kernel_park(kick_slot, wait_us);
+                    (void)spurs_kernel_park(kick_slot, kgen_pass, wait_us);
                 else if (wait_us >= 1000) Sleep((DWORD)(wait_us / 1000));
                 else {
 #ifdef _WIN32
@@ -5586,6 +5599,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         k_busy_pass = 0;
         k_owned = k_owned_new; k_owned_new = 0;   /* v132 */
         k_pass_no++;
+        if (kick_slot >= 0) kgen_pass = __atomic_load_n(&s_kick_gen[kick_slot].gen, __ATOMIC_SEQ_CST);
         u32 ea = si->ea;
         if (!ea || kc.pm_off) continue;
 

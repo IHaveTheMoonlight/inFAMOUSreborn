@@ -112,19 +112,14 @@ static inline int ps3_sem_post(ps3_sem_t* s)
 static inline void ps3_sem_wait_slow(ps3_sem_impl* p)
 {
     pthread_mutex_lock(&p->m);
-    int registered = 0;
+    if (ps3_sem_try_dec(p)) {
+        pthread_mutex_unlock(&p->m);
+        return;
+    }
+    /* Publish ourselves before the SEQ_CST count re-check so a post that does
+     * not see the count stolen sees waiters != 0. */
+    __atomic_fetch_add(&p->waiters, 1u, __ATOMIC_SEQ_CST);
     for (;;) {
-        if (!registered) {
-            if (ps3_sem_try_dec(p)) {
-                pthread_mutex_unlock(&p->m);
-                return;
-            }
-            /* Publish ourselves before the SEQ_CST count re-check so a post
-             * that does not see the count stolen sees waiters != 0. */
-            __atomic_fetch_add(&p->waiters, 1u, __ATOMIC_SEQ_CST);
-            registered = 1;
-            continue;
-        }
         if (ps3_sem_try_dec_seq(p)) break;
         pthread_cond_wait(&p->c, &p->m);
     }
@@ -165,24 +160,21 @@ static inline int ps3_sem_timedwait(ps3_sem_t* s, const struct timespec* abs_dea
         return 0;
 
     pthread_mutex_lock(&p->m);
-    int registered = 0;
+    if (ps3_sem_try_dec_seq(p)) {
+        pthread_mutex_unlock(&p->m);
+        return 0;
+    }
+    __atomic_fetch_add(&p->waiters, 1u, __ATOMIC_SEQ_CST);
     int rc = 0;
     int ok = 0;
     for (;;) {
-        if (!registered) {
-            if (ps3_sem_try_dec_seq(p)) { ok = 1; break; }
-            __atomic_fetch_add(&p->waiters, 1u, __ATOMIC_SEQ_CST);
-            registered = 1;
-            continue;
-        }
         /* Check count before and after the timeout return: a post that raced
          * the deadline still counts, as before. */
         if (ps3_sem_try_dec_seq(p)) { ok = 1; break; }
         if (rc != 0) break;
         rc = pthread_cond_timedwait(&p->c, &p->m, abs_deadline);
     }
-    if (registered)
-        __atomic_fetch_sub(&p->waiters, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&p->waiters, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&p->m);
     if (!ok) { errno = ETIMEDOUT; return -1; }
     return 0;

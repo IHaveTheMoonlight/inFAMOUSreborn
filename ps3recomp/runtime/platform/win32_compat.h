@@ -1307,10 +1307,12 @@ static inline BOOL IsDebuggerPresent(void)      { return FALSE; }
 static inline void DebugBreak(void)             { __builtin_trap(); }
 static inline DWORD GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
 {
+    /* Live lookup every call: the process environment is mutable at runtime
+     * through putenv/setenv, and callers rely on seeing the current value. */
     const char* v = name ? getenv(name) : NULL;
     if (!v) return 0;
     size_t n = strlen(v);
-    if (!buf || size == 0 || n + 1 > size) return (DWORD)(n + 1);
+    if (!buf || size <= n) return (DWORD)(n + 1);
     memcpy(buf, v, n + 1);
     return (DWORD)n;
 }

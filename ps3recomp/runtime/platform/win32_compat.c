@@ -207,12 +207,13 @@ unsigned long long ps3_mono_ns_fast(void)
         const ps3_w32_cpu_anchor* a = &s_w32_cpu_anchors[cpu];
         if (__builtin_expect(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE), 0))
             a = w32_anchor_init_cpu(cpu, &now_tsc);
-        uint64_t dt = (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0ull;
+        uint64_t dt = __builtin_expect(now_tsc >= a->tsc0, 1)
+                    ? (now_tsc - a->tsc0) : 0ull;
         unsigned long long ns = (unsigned long long)a->mono0_ns
                               + (unsigned long long)(((__uint128_t)dt * s_w32_tsc_ns_q32) >> 32);
         unsigned long long last = t_w32_last_mono_ns;
-        if (ns < last) ns = last;
-        else t_w32_last_mono_ns = ns;
+        if (__builtin_expect(ns < last, 0)) return last;
+        t_w32_last_mono_ns = ns;
         return ns;
     }
     struct timespec ts;
@@ -383,8 +384,17 @@ static void obj_consume_locked(ps3_obj* o, unsigned long long now)
     case OBJ_TIMER:
         if (o->period_ns) {
             /* Periodic: advance past now so a late waiter does not see a
-             * burst of stale periods, but keep the phase. */
-            do o->due_ns += o->period_ns; while (o->due_ns <= now);
+             * burst of stale periods, but keep the phase. The common case is
+             * one period behind; skip the divide when that is so. */
+            unsigned long long due = o->due_ns, p = o->period_ns;
+            if (due <= now) {
+                unsigned long long behind = now - due;
+                if (behind < p) due += p;
+                else            due += (behind / p + 1ull) * p;
+            } else {
+                due += p;
+            }
+            o->due_ns = due;
         } else if (!o->manual) {
             o->timer_set = 0;
         }
@@ -1438,15 +1448,25 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
     ps3_obj* o = obj_of(h);
     if (!o) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     int is_timer = (o->kind == OBJ_TIMER);
-    unsigned long long deadline = (ms == 0 || ms == INFINITE) ? 0ull : deadline_from_ms(ms);
     DWORD result = WAIT_TIMEOUT;
 
+    if (ms == 0) {
+        /* Polling needs no reference: the object cannot go away while s_lock
+         * is held and the lock is never dropped. */
+        pthread_mutex_lock(&s_lock);
+        unsigned long long now = is_timer ? mono_ns() : 0ull;
+        if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; }
+        pthread_mutex_unlock(&s_lock);
+        if (result == WAIT_TIMEOUT) SetLastError(ERROR_TIMEOUT);
+        return result;
+    }
+
+    unsigned long long deadline = (ms == INFINITE) ? 0ull : deadline_from_ms(ms);
     pthread_mutex_lock(&s_lock);
     o->refs++;                   /* the object must outlive the wait even if closed meanwhile */
     for (;;) {
         unsigned long long now = is_timer ? mono_ns() : 0ull;
         if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; break; }
-        if (ms == 0) break;
         o->waiters++;
         int wrc = wait_until_locked(&o->cv, deadline, obj_next_due_locked(o));
         o->waiters--;
@@ -1466,10 +1486,32 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
 DWORD WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable)
 { (void)alertable; return WaitForSingleObject(h, ms); }
 
+/* Check the objects and consume a ready set. Call with s_lock held. */
+static inline BOOL wait_check_locked(ps3_obj* const* objs, DWORD count, BOOL wait_all,
+                                     unsigned long long now, DWORD* result)
+{
+    if (wait_all) {
+        DWORD i = 0;
+        for (; i < count; i++)
+            if (!obj_signaled_locked(objs[i], now)) return FALSE;
+        for (i = 0; i < count; i++) obj_consume_locked(objs[i], now);
+        *result = WAIT_OBJECT_0;
+        return TRUE;
+    }
+    for (DWORD i = 0; i < count; i++)
+        if (obj_signaled_locked(objs[i], now)) {
+            obj_consume_locked(objs[i], now);
+            *result = WAIT_OBJECT_0 + i;
+            return TRUE;
+        }
+    return FALSE;
+}
+
 DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, DWORD ms)
 {
     enum { MAX_WAIT = 64 };   /* MAXIMUM_WAIT_OBJECTS */
     if (count == 0 || count > MAX_WAIT || !handles) { SetLastError(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
+    if (count == 1) return WaitForSingleObject(handles[0], ms);
     ps3_obj* objs[MAX_WAIT];
     int has_timer = 0;
     for (DWORD i = 0; i < count; i++) {
@@ -1477,8 +1519,17 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
         if (!objs[i]) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
         if (objs[i]->kind == OBJ_TIMER) has_timer = 1;
     }
-    unsigned long long deadline = (ms == 0 || ms == INFINITE) ? 0ull : deadline_from_ms(ms);
     DWORD result = WAIT_TIMEOUT;
+    if (ms == 0) {
+        pthread_mutex_lock(&s_lock);
+        unsigned long long now = has_timer ? mono_ns() : 0ull;
+        (void)wait_check_locked(objs, count, wait_all, now, &result);
+        pthread_mutex_unlock(&s_lock);
+        if (result == WAIT_TIMEOUT) SetLastError(ERROR_TIMEOUT);
+        return result;
+    }
+
+    unsigned long long deadline = (ms == INFINITE) ? 0ull : deadline_from_ms(ms);
     pthread_once(&s_wait_once, wait_conds_init);
 
     pthread_mutex_lock(&s_lock);
@@ -1486,21 +1537,7 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
     s_multi_waiters++;
     for (;;) {
         unsigned long long now = has_timer ? mono_ns() : 0ull;
-        if (wait_all) {
-            DWORD ready = 0;
-            for (DWORD i = 0; i < count; i++) ready += obj_signaled_locked(objs[i], now) ? 1 : 0;
-            if (ready == count) {
-                for (DWORD i = 0; i < count; i++) obj_consume_locked(objs[i], now);
-                result = WAIT_OBJECT_0;
-                break;
-            }
-        } else {
-            DWORD hit = count;
-            for (DWORD i = 0; i < count; i++)
-                if (obj_signaled_locked(objs[i], now)) { hit = i; break; }
-            if (hit < count) { obj_consume_locked(objs[hit], now); result = WAIT_OBJECT_0 + hit; break; }
-        }
-        if (ms == 0) break;
+        if (wait_check_locked(objs, count, wait_all, now, &result)) break;
         unsigned long long due = 0;
         if (has_timer) {
             for (DWORD i = 0; i < count; i++) {
@@ -1583,24 +1620,24 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    unsigned b = pl_bucket(address);
-
 #if defined(__linux__)
     /* Fast path: aligned 4-byte WaitOnAddress uses Linux futex directly. */
     if (__builtin_expect(size == 4 && (((uintptr_t)address & 3u) == 0), 1)) {
         uint32_t exp;
         memcpy(&exp, compare, 4);
-        if (__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE) != exp)
+        const volatile uint32_t* addr32 = (const volatile uint32_t*)address;
+        if (__atomic_load_n(addr32, __ATOMIC_ACQUIRE) != exp)
             return TRUE;
         if (ms == 0) {
             SetLastError(ERROR_TIMEOUT);
             return FALSE;
         }
+        unsigned b = pl_bucket(address);
         unsigned long long deadline = (ms == INFINITE) ? 0ull : deadline_from_ms(ms);
         __atomic_fetch_add(&s_pl_w[b].packed, 1ull, __ATOMIC_SEQ_CST);
         BOOL ok = TRUE;
         for (;;) {
-            if (__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE) != exp)
+            if (__atomic_load_n(addr32, __ATOMIC_ACQUIRE) != exp)
                 break;
             struct timespec rel;
             struct timespec* ptimeout = NULL;
@@ -1616,15 +1653,15 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
                              (int)exp, ptimeout, NULL, 0);
             if (r == 0 || errno == EAGAIN) {
                 /* Re-read with ACQUIRE so callers/TSan observe waker's publish. */
-                (void)__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE);
+                (void)__atomic_load_n(addr32, __ATOMIC_ACQUIRE);
                 break;
             }
             if (errno == ETIMEDOUT) {
-                ok = (__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE) != exp);
+                ok = (__atomic_load_n(addr32, __ATOMIC_ACQUIRE) != exp);
                 break;
             }
             if (errno != EINTR) {
-                (void)__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE);
+                (void)__atomic_load_n(addr32, __ATOMIC_ACQUIRE);
                 break;
             }
             /* EINTR: retry until deadline */
@@ -1635,6 +1672,7 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
     }
 #endif
 
+    unsigned b = pl_bucket(address);
     pthread_once(&s_pl_once, pl_init);
     pthread_mutex_lock(&s_pl[b].m);
     BOOL ok = TRUE;

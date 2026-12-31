@@ -226,6 +226,69 @@ priv fn scratch_alloc(mut rt: CellSaveDataRuntime, mut vm: ps3_vm.GuestVm, size:
     addr
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn sd_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let n = a.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.load_slice(a, i)
+        let bv = std.simd.u8x16.load_slice(b, i)
+        if !std.simd.boolx16.all(av == bv) { return false }
+        i = i + 16u64
+    }
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sd_find_eol(data: [u8], start: u64) -> u64 {
+    let lf_v = std.simd.u8x16.splat(10u8)
+    let cr_v = std.simd.u8x16.splat(13u8)
+    let n = data.len()
+    let i = start
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(data, i)
+        let mask = std.simd.boolx16.bitmask(v == lf_v) | std.simd.boolx16.bitmask(v == cr_v)
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i = i + 16u64
+    }
+    while i < n {
+        if data[i] == 10u8 || data[i] == 13u8 { return i }
+        i = i + 1u64
+    }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sd_line_has_prefix(data: [u8], start: u64, end: u64, prefix: [u8]) -> bool {
+    if end - start < prefix.len() { return false }
+    sd_slice_eq(data[start..start + prefix.len()], prefix)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sd_has_line(b: [u8], name: [u8]) -> bool {
+    let start: u64 = 0u64
+    while true {
+        let end = sd_find_eol(b, start)
+        if end > start && end - start == name.len() && sd_slice_eq(b[start..end], name) {
+            return true
+        }
+        if end >= b.len() { return false }
+        start = end + 1u64
+    }
+    false
+}
+
 priv fn savedata_system_file(name: str) -> bool {
     name == "PARAM.SFO" || name == "PARAM.PFD"
 }
@@ -255,29 +318,22 @@ priv fn pfd_has(save_path: str, name: str) -> bool needs { std.sys.Fs } {
     let res: Option<str> = try std.sys.Fs.read_text(pfd)
     let .Some(text) = res else { return false }
     let b: [u8] = text
-    let start: u64 = 0u64
-    for i in 0u64..=b.len() {
-        if i == b.len() || b[i] == 10u8 || b[i] == 13u8 {
-            if i > start {
-                let line = str_slice_bytes(b, start, i)
-                if line == name { return true }
-            }
-            start = i + 1u64
-        }
-    }
-    false
+    let nb: [u8] = name
+    sd_has_line(b, nb)
 }
 
 priv fn pfd_add(save_path: str, name: str) needs { std.sys.Fs } {
     if pfd_has(save_path, name) { return }
     let pfd = path_join(save_path, "PARAM.PFD")
-    let buf = std.bytes.Bytes.new()
-    if (try std.sys.Fs.read(pfd)) is .Ok(existing) {
+    let existing_res = try std.sys.Fs.read(pfd)
+    let cap = if existing_res is .Ok(existing) { existing.len() + name.len() + 1u64 } else { name.len() + 1u64 }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    if existing_res is .Ok(existing) {
         buf.push_bytes(existing.view_of())
     }
     buf.push_str(name)
     buf.push_byte(10u8)
-    let _ = try std.sys.Fs.write(pfd, buf.into_vec())
+    let _ = (try std.sys.Fs.write(pfd, buf.into_vec())).ok()
 }
 
 priv fn savedata_file_type(save_path: str, name: str) -> u32 needs { std.sys.Fs } {
@@ -331,27 +387,31 @@ priv fn read_savedata_sfo(save_path: str) -> SaveDataSystemParam needs { std.sys
     }
 
     // Fallback: legacy text key=value PARAM.SFO format
+    let title_pfx: [u8] = "TITLE="
+    let sub_pfx: [u8] = "SUB_TITLE="
+    let detail_pfx: [u8] = "DETAIL="
+    let attr_pfx: [u8] = "ATTRIBUTE="
+    let lp_pfx: [u8] = "LIST_PARAM="
     let start: u64 = 0u64
-    for i in 0u64..=view.len() {
-        if i == view.len() || view[i] == 10u8 || view[i] == 13u8 {
-            if i > start {
-                let line = str_slice_bytes(view, start, i)
-                if str_starts_with(line, "TITLE=") {
-                    out.title = str_slice_bytes(view, start + 6u64, i)
-                } else if str_starts_with(line, "SUB_TITLE=") {
-                    out.subtitle = str_slice_bytes(view, start + 10u64, i)
-                } else if str_starts_with(line, "DETAIL=") {
-                    out.detail = str_slice_bytes(view, start + 7u64, i)
-                } else if str_starts_with(line, "ATTRIBUTE=") {
-                    if parse_u64_ascii(str_slice_bytes(view, start + 10u64, i)) is .Some(n) {
-                        out.attribute = n.to_u32()
-                    }
-                } else if str_starts_with(line, "LIST_PARAM=") {
-                    out.list_param = str_slice_bytes(view, start + 11u64, i)
+    while true {
+        let end = sd_find_eol(view, start)
+        if end > start {
+            if sd_line_has_prefix(view, start, end, title_pfx) {
+                out.title = str_slice_bytes(view, start + 6u64, end)
+            } else if sd_line_has_prefix(view, start, end, sub_pfx) {
+                out.subtitle = str_slice_bytes(view, start + 10u64, end)
+            } else if sd_line_has_prefix(view, start, end, detail_pfx) {
+                out.detail = str_slice_bytes(view, start + 7u64, end)
+            } else if sd_line_has_prefix(view, start, end, attr_pfx) {
+                if parse_u64_ascii(str_slice_bytes(view, start + 10u64, end)) is .Some(n) {
+                    out.attribute = n.to_u32()
                 }
+            } else if sd_line_has_prefix(view, start, end, lp_pfx) {
+                out.list_param = str_slice_bytes(view, start + 11u64, end)
             }
-            start = i + 1u64
         }
+        if end >= view.len() { break }
+        start = end + 1u64
     }
     out
 }
@@ -397,7 +457,7 @@ pub fn CellSaveDataRuntime.enumerate_dirs(rt: CellSaveDataRuntime, prefix: str, 
         let cur = clone_dir_entry(out[i])
         let j = i
         while j > 0u64 {
-            let prev = clone_dir_entry(out[j - 1u64])
+            let prev = out[j - 1u64]
             let cmp = if sort_type == CELL_SAVEDATA_SORTTYPE_SUBTITLE {
                 str_cmp_lex(prev.subtitle, cur.subtitle)
             } else {
@@ -409,7 +469,7 @@ pub fn CellSaveDataRuntime.enumerate_dirs(rt: CellSaveDataRuntime, prefix: str, 
                 cmp < 0i32
             }
             if !swap { break }
-            out[j] = move prev
+            out[j] = clone_dir_entry(prev)
             j = j - 1u64
         }
         out[j] = move cur
@@ -527,11 +587,11 @@ pub fn CellSaveDataRuntime.file_op(
             }
             let avail = all.len() - offset
             let want = if max_len < avail { max_len } else { avail }
-            let out = Vec.with_capacity<u8>(want)
-            for i in 0u64..want {
-                out.push(all[offset + i])
-            }
-            .Ok(move out)
+            if want == 0u64 { return .Ok([]) }
+            let out = std.bytes.Bytes.with_capacity(want)
+            let all_view = all.view_of()
+            out.push_bytes(all_view[offset..offset + want])
+            .Ok(out.into_vec())
         }
         1u32 => { // WRITE
             if !fs_make_dir_all(save_path) {
@@ -543,20 +603,22 @@ pub fn CellSaveDataRuntime.file_op(
                 if (try std.sys.Fs.read(file_path)) is .Ok(existing) {
                     buf.push_bytes(existing.view_of())
                 }
-                while buf.len() < offset {
-                    buf.push_byte(0u8)
+                if buf.len() < offset {
+                    buf.resize(offset, 0u8)
                 }
-                for i in 0u64..write_len {
-                    if offset + i < buf.len() {
-                        buf.set(offset + i, data[i])
-                    } else {
-                        buf.push_byte(data[i])
-                    }
-                }
+            }
+            let old_len = buf.len()
+            let overlap = if offset < old_len {
+                let room = old_len - offset
+                if write_len < room { write_len } else { room }
             } else {
-                for i in 0u64..write_len {
-                    buf.push_byte(data[i])
-                }
+                0u64
+            }
+            for i in 0u64..overlap {
+                buf.set(offset + i, data[i])
+            }
+            if write_len > overlap {
+                buf.push_bytes(data[overlap..write_len])
             }
             let out_len = write_len
             let wres = try std.sys.Fs.write(file_path, buf.into_vec())
@@ -566,11 +628,11 @@ pub fn CellSaveDataRuntime.file_op(
             if file_type == CELL_SAVEDATA_FILETYPE_SECUREFILE {
                 pfd_add(save_path, resolved)
             }
-            let count_buf = Vec.with_capacity<u8>(out_len)
-            for i in 0u64..out_len {
-                count_buf.push(data[i])
+            let count_buf = std.bytes.Bytes.with_capacity(out_len)
+            if out_len > 0u64 {
+                count_buf.push_bytes(data[0u64..out_len])
             }
-            .Ok(move count_buf)
+            .Ok(count_buf.into_vec())
         }
         3u32 => { // WRITE_NOTRUNC
             if !fs_make_dir_all(save_path) {
@@ -581,15 +643,21 @@ pub fn CellSaveDataRuntime.file_op(
             if (try std.sys.Fs.read(file_path)) is .Ok(existing) {
                 buf.push_bytes(existing.view_of())
             }
-            while buf.len() < offset {
-                buf.push_byte(0u8)
+            if buf.len() < offset {
+                buf.resize(offset, 0u8)
             }
-            for i in 0u64..write_len {
-                if offset + i < buf.len() {
-                    buf.set(offset + i, data[i])
-                } else {
-                    buf.push_byte(data[i])
-                }
+            let old_len = buf.len()
+            let overlap = if offset < old_len {
+                let room = old_len - offset
+                if write_len < room { write_len } else { room }
+            } else {
+                0u64
+            }
+            for i in 0u64..overlap {
+                buf.set(offset + i, data[i])
+            }
+            if write_len > overlap {
+                buf.push_bytes(data[overlap..write_len])
             }
             let wres = try std.sys.Fs.write(file_path, buf.into_vec())
             if wres.is_err() {
@@ -598,14 +666,14 @@ pub fn CellSaveDataRuntime.file_op(
             if file_type == CELL_SAVEDATA_FILETYPE_SECUREFILE {
                 pfd_add(save_path, resolved)
             }
-            let count_buf = Vec.with_capacity<u8>(write_len)
-            for i in 0u64..write_len {
-                count_buf.push(data[i])
+            let count_buf = std.bytes.Bytes.with_capacity(write_len)
+            if write_len > 0u64 {
+                count_buf.push_bytes(data[0u64..write_len])
             }
-            .Ok(move count_buf)
+            .Ok(count_buf.into_vec())
         }
         2u32 => { // DELETE
-            let _ = try std.sys.Fs.remove(file_path)
+            let _ = (try std.sys.Fs.remove(file_path)).ok()
             .Ok([])
         }
         _ => .Ok([]),
@@ -815,10 +883,26 @@ pub fn CellSaveDataRuntime.execute(
                 break
             }
             let name_ea = vm.read_u32(fset + 28u32)
-            let sec_id: [u8; 16] = [0u8; 16]
-            for b in 0u64..16u64 {
-                sec_id[b] = vm.read_u8(fset + 12u32 + b.to_u32())
-            }
+            let sid0 = vm.read_u64(fset + 12u32)
+            let sid1 = vm.read_u64(fset + 20u32)
+            let sec_id: [u8; 16] = [
+                (sid0 >> 56u64).to_u8(),
+                (sid0 >> 48u64).to_u8(),
+                (sid0 >> 40u64).to_u8(),
+                (sid0 >> 32u64).to_u8(),
+                (sid0 >> 24u64).to_u8(),
+                (sid0 >> 16u64).to_u8(),
+                (sid0 >> 8u64).to_u8(),
+                sid0.to_u8(),
+                (sid1 >> 56u64).to_u8(),
+                (sid1 >> 48u64).to_u8(),
+                (sid1 >> 40u64).to_u8(),
+                (sid1 >> 32u64).to_u8(),
+                (sid1 >> 24u64).to_u8(),
+                (sid1 >> 16u64).to_u8(),
+                (sid1 >> 8u64).to_u8(),
+                sid1.to_u8(),
+            ]
             let req = SaveDataFileRequest {
                 file_op: vm.read_u32(fset),
                 file_type: vm.read_u32(fset + 8u32),

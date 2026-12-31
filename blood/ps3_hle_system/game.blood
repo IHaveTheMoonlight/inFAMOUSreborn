@@ -279,7 +279,7 @@ pub fn CellGameRuntime.init_from_paramsfo(mut rt: CellGameRuntime, sfo_path: str
 pub fn CellGameRuntime.boot_check(mut rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, type_ea: u32, attr_ea: u32, size_ea: u32, dir_ea: u32) -> i32 {
     rt.content_info_path = path_join(rt.content_path, rt.title_id)
     rt.usrdir_path = path_join(rt.content_info_path, "USRDIR")
-    let tmp_name = std.bytes.Bytes.new()
+    let tmp_name = std.bytes.Bytes.with_capacity(rt.title_id.len() + 4u64)
     tmp_name.push_str(rt.title_id)
     tmp_name.push_str("_TMP")
     rt.tmp_path = path_join(rt.content_path, tmp_name.into_str_lossy())
@@ -314,21 +314,16 @@ pub fn CellGameRuntime.content_permit(rt: CellGameRuntime, mut vm: ps3_vm.GuestV
         let _ = fs_make_dir_all(host_usr)
     }
 
-    if cip_ea != 0u32 {
-        let guest_cip = if rt.check_is_disc {
-            "/dev_bdvd/PS3_GAME"
-        } else {
-            path_join("/dev_hdd0/game", dir)
+    if cip_ea != 0u32 || usr_ea != 0u32 {
+        let guest_dir = if rt.check_is_disc { "" } else { path_join("/dev_hdd0/game", dir) }
+        if cip_ea != 0u32 {
+            let guest_cip = if rt.check_is_disc { "/dev_bdvd/PS3_GAME" } else { guest_dir }
+            write_guest_fixed_str(mut vm, cip_ea, guest_cip, CELL_GAME_PATH_MAX)
         }
-        write_guest_fixed_str(mut vm, cip_ea, guest_cip, CELL_GAME_PATH_MAX)
-    }
-    if usr_ea != 0u32 {
-        let guest_usr = if rt.check_is_disc {
-            "/dev_bdvd/PS3_GAME/USRDIR"
-        } else {
-            path_join(path_join("/dev_hdd0/game", dir), "USRDIR")
+        if usr_ea != 0u32 {
+            let guest_usr = if rt.check_is_disc { "/dev_bdvd/PS3_GAME/USRDIR" } else { path_join(guest_dir, "USRDIR") }
+            write_guest_fixed_str(mut vm, usr_ea, guest_usr, CELL_GAME_PATH_MAX)
         }
-        write_guest_fixed_str(mut vm, usr_ea, guest_usr, CELL_GAME_PATH_MAX)
     }
     ps3_core.CELL_OK
 }
@@ -374,8 +369,9 @@ priv fn gamedata_prepare_cb_structs(rt: CellGameRuntime, mut vm: ps3_vm.GuestVm,
     // CellGameDataStatGet layout (RPCS3-verified)
     vm.write_u32(get + 0x000u32, rt.hdd_free_kb.to_u32())
     vm.write_u32(get + 0x004u32, is_new_data)
-    write_guest_fixed_str(mut vm, get + 0x008u32, path_join("/dev_hdd0/game", dir), 96u64)
-    write_guest_fixed_str(mut vm, get + 0x427u32, path_join(path_join("/dev_hdd0/game", dir), "USRDIR"), 96u64)
+    let guest_dir = path_join("/dev_hdd0/game", dir)
+    write_guest_fixed_str(mut vm, get + 0x008u32, guest_dir, 96u64)
+    write_guest_fixed_str(mut vm, get + 0x427u32, path_join(guest_dir, "USRDIR"), 96u64)
     vm.write_u32(get + 0xB9Cu32, 0xFFFFFFFFu32) // sizeKB = NOTCALC
     vm.write_u32(get + 0xBA0u32, 0u32)          // sysSizeKB
 
@@ -518,11 +514,14 @@ pub fn CellGameRuntime.create_game_data(rt: CellGameRuntime, mut vm: ps3_vm.Gues
         return CELL_GAME_ERROR_ACCESS_ERROR
     }
 
-    if tmp_cip_ea != 0u32 {
-        write_guest_fixed_str(mut vm, tmp_cip_ea, path_join("/dev_hdd0/game", create_dir), CELL_GAME_PATH_MAX)
-    }
-    if tmp_usr_ea != 0u32 {
-        write_guest_fixed_str(mut vm, tmp_usr_ea, path_join(path_join("/dev_hdd0/game", create_dir), "USRDIR"), CELL_GAME_PATH_MAX)
+    if tmp_cip_ea != 0u32 || tmp_usr_ea != 0u32 {
+        let guest_dir = path_join("/dev_hdd0/game", create_dir)
+        if tmp_cip_ea != 0u32 {
+            write_guest_fixed_str(mut vm, tmp_cip_ea, guest_dir, CELL_GAME_PATH_MAX)
+        }
+        if tmp_usr_ea != 0u32 {
+            write_guest_fixed_str(mut vm, tmp_usr_ea, path_join(guest_dir, "USRDIR"), CELL_GAME_PATH_MAX)
+        }
     }
     ps3_core.CELL_OK
 }

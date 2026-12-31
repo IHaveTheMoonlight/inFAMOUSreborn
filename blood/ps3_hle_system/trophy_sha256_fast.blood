@@ -40,11 +40,7 @@ priv fn trp_sha256_compress(
 ) {
     let i: u64 = 0u64
     while i < 16u64 {
-        let o = at + i * 4u64
-        w[i] = (block[o].to_u32() << 24u32)
-            | (block[o + 1u64].to_u32() << 16u32)
-            | (block[o + 2u64].to_u32() << 8u32)
-            | block[o + 3u64].to_u32()
+        w[i] = std.bytes.load_u32_be(block, at + i * 4u64)
         i += 1u64
     }
     while i < 64u64 {
@@ -151,24 +147,13 @@ pub fn native_sys_sha256_hash(data: [u8], len: u32, mut out_digest32: [u8]) -> i
 
     // Append the 64-bit big-endian bit length.
     let bit_len = n * 8u64
-    tail[56u64] = (bit_len >> 56u64).to_u8()
-    tail[57u64] = (bit_len >> 48u64).to_u8()
-    tail[58u64] = (bit_len >> 40u64).to_u8()
-    tail[59u64] = (bit_len >> 32u64).to_u8()
-    tail[60u64] = (bit_len >> 24u64).to_u8()
-    tail[61u64] = (bit_len >> 16u64).to_u8()
-    tail[62u64] = (bit_len >> 8u64).to_u8()
-    tail[63u64] = bit_len.to_u8()
+    std.bytes.store_u64_be_slice(mut tail, 56u64, bit_len)
     trp_sha256_compress(mut h, tail, 0u64, mut w)
 
     // Emit the state as 32 big-endian bytes.
     let k: u64 = 0u64
     while k < 8u64 {
-        let word = h[k]
-        out_digest32[k * 4u64] = (word >> 24u32).to_u8()
-        out_digest32[k * 4u64 + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
-        out_digest32[k * 4u64 + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
-        out_digest32[k * 4u64 + 3u64] = (word & 0xFFu32).to_u8()
+        std.bytes.store_u32_be_slice(mut out_digest32, k * 4u64, h[k])
         k += 1u64
     }
     1i32

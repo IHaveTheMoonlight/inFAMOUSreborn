@@ -62,16 +62,96 @@ pub fn path_sep() -> str {
     if ps3_core.is_windows() { "\\" } else { "/" }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn find_byte_range(data: [u8], start: u64, end: u64, needle: u8) -> i64 {
+    let needle_v = std.simd.u8x16.splat(needle)
+    let i = start
+    while i + 16u64 <= end {
+        let v = std.simd.u8x16.load_slice(data, i)
+        let mask = std.simd.boolx16.bitmask(v == needle_v)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_i64()
+        }
+        i = i + 16u64
+    }
+    while i < end {
+        if data[i] == needle { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn find_byte_ci_range(data: [u8], start: u64, end: u64, needle_lower: u8) -> i64 {
+    let needle_v = std.simd.u8x16.splat(needle_lower)
+    let i = start
+    while i + 16u64 <= end {
+        let v = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(data, i))
+        let mask = std.simd.boolx16.bitmask(v == needle_v)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_i64()
+        }
+        i = i + 16u64
+    }
+    while i < end {
+        if ascii_lower_byte(data[i]) == needle_lower { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let n = a.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.load_slice(a, i)
+        let bv = std.simd.u8x16.load_slice(b, i)
+        if !std.simd.boolx16.all(av == bv) { return false }
+        i = i + 16u64
+    }
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slice_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let n = a.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(a, i))
+        let bv = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(b, i))
+        if !std.simd.boolx16.all(av == bv) { return false }
+        i = i + 16u64
+    }
+    while i < n {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn starts_with_bytes(s: str, prefix: str) -> bool {
+    let rs: [u8] = s
+    let rp: [u8] = prefix
+    if rp.len() > rs.len() { return false }
+    slice_eq(rs[0u64..rp.len()], rp)
+}
+
 pub fn normalize_slashes(p: str) -> str {
     let raw: [u8] = p
-    let has_bs = false
-    for i in 0u64..raw.len() {
-        if raw[i] == 92u8 {
-            has_bs = true
-            break
-        }
-    }
-    if !has_bs {
+    if find_byte_range(raw, 0u64, raw.len(), 92u8) < 0i64 {
         return p.clone()
     }
     let out = std.bytes.Bytes.with_capacity(raw.len())
@@ -123,55 +203,49 @@ pub fn parent_path(p: str) -> str {
     (try out.into_str()).ok() ?? "."
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ascii_lower_byte(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
     let ab: [u8] = a
     let bb: [u8] = b
-    if ab.len() != bb.len() { return false }
-    for i in 0u64..ab.len() {
-        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
-            return false
-        }
-    }
-    true
+    slice_eq_ci(ab, bb)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn str_starts_with(s: str, prefix: str) -> bool {
-    let sb: [u8] = s
-    let pb: [u8] = prefix
-    if pb.len() > sb.len() { return false }
-    for i in 0u64..pb.len() {
-        if sb[i] != pb[i] { return false }
-    }
-    true
+    starts_with_bytes(s, prefix)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn str_contains_ci(haystack: str, needle: str) -> bool {
     let hb: [u8] = haystack
     let nb: [u8] = needle
     if nb.len() == 0u64 { return true }
     if nb.len() > hb.len() { return false }
-    let limit = hb.len() - nb.len() + 1u64
-    for i in 0u64..limit {
-        let matched = true
-        for j in 0u64..nb.len() {
-            if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
-                matched = false
-                break
-            }
-        }
-        if matched { return true }
+    let limit = hb.len() - nb.len()
+    let first = ascii_lower_byte(nb[0u64])
+    let i: u64 = 0u64
+    while i <= limit {
+        let found = find_byte_ci_range(hb, i, limit + 1u64, first)
+        if found < 0i64 { return false }
+        let at = found.to_u64()
+        if slice_eq_ci(hb[at..at + nb.len()], nb) { return true }
+        i = at + 1u64
     }
     false
 }
 
+@budget(max_heap_allocs: 0)
 pub fn is_valid_entry_name(name: str, max_len: u64) -> bool {
     let b: [u8] = name
     if b.len() == 0u64 || b.len() >= max_len { return false }
-    if name == "." || name == ".." { return false }
+    let dots: [u8] = ".."
+    if name == "." || slice_eq(b, dots) { return false }
     for i in 0u64..b.len() {
         let c = b[i]
         if c == 0u8 || c == 47u8 || c == 92u8 { return false }
@@ -179,15 +253,31 @@ pub fn is_valid_entry_name(name: str, max_len: u64) -> bool {
     true
 }
 
+@budget(max_heap_allocs: 0)
 pub fn str_cmp_lex(a: str, b: str) -> i32 {
     let ab: [u8] = a
     let bb: [u8] = b
-    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
-    for i in 0u64..min_len {
+    let al = ab.len()
+    let bl = bb.len()
+    let min_len = if al < bl { al } else { bl }
+    let i: u64 = 0u64
+    while i + 16u64 <= min_len {
+        let av = std.simd.u8x16.load_slice(ab, i)
+        let bv = std.simd.u8x16.load_slice(bb, i)
+        let neq = std.simd.boolx16.bitmask(av != bv)
+        if neq != 0u32 {
+            let j = i + std.u32.trailing_zeros(neq).to_u64()
+            if ab[j] < bb[j] { return -1i32 }
+            return 1i32
+        }
+        i = i + 16u64
+    }
+    while i < min_len {
         if ab[i] < bb[i] { return -1i32 }
         if ab[i] > bb[i] { return 1i32 }
+        i = i + 1u64
     }
-    if ab.len() < bb.len() { -1i32 } else if ab.len() > bb.len() { 1i32 } else { 0i32 }
+    if al < bl { -1i32 } else if al > bl { 1i32 } else { 0i32 }
 }
 
 pub fn str_slice_bytes(b: [u8], from: u64, to: u64) -> str {
@@ -196,13 +286,8 @@ pub fn str_slice_bytes(b: [u8], from: u64, to: u64) -> str {
 }
 
 pub fn bytes_to_str_nul(b: [u8]) -> str {
-    let end = b.len()
-    for i in 0u64..b.len() {
-        if b[i] == 0u8 {
-            end = i
-            break
-        }
-    }
+    let found = find_byte_range(b, 0u64, b.len(), 0u8)
+    let end = if found < 0i64 { b.len() } else { found.to_u64() }
     if end == 0u64 { return "" }
     let out = std.bytes.Bytes.with_capacity(end)
     out.push_bytes(b[0u64..end])
@@ -213,8 +298,8 @@ pub fn write_guest_fixed_str(mut vm: ps3_vm.GuestVm, addr: u32, s: str, cap: u64
     if cap == 0u64 { return }
     let raw: [u8] = s
     let n = if raw.len() < cap - 1u64 { raw.len() } else { cap - 1u64 }
-    for i in 0u64..n {
-        vm.write_u8(addr + i.to_u32(), raw[i])
+    if n > 0u64 {
+        vm.write_bytes(addr, raw[0u64..n])
     }
     vm.write_u8(addr + n.to_u32(), 0u8)
 }
@@ -246,12 +331,21 @@ pub fn trim_ascii_ws(s: str) -> str {
     (try out.into_str()).ok() ?? ""
 }
 
+@budget(max_heap_allocs: 0)
 pub fn parse_u64_ascii(s: str) -> Option<u64> {
-    let b: [u8] = trim_ascii_ws(s)
-    if b.len() == 0u64 { return .None }
+    let raw: [u8] = s
+    let mut_start: u64 = 0u64
+    let mut_end = raw.len()
+    while mut_start < mut_end && (raw[mut_start] == 32u8 || raw[mut_start] == 9u8 || raw[mut_start] == 13u8 || raw[mut_start] == 10u8) {
+        mut_start = mut_start + 1u64
+    }
+    while mut_end > mut_start && (raw[mut_end - 1u64] == 32u8 || raw[mut_end - 1u64] == 9u8 || raw[mut_end - 1u64] == 13u8 || raw[mut_end - 1u64] == 10u8) {
+        mut_end = mut_end - 1u64
+    }
+    if mut_start >= mut_end { return .None }
     let acc: u64 = 0u64
-    for i in 0u64..b.len() {
-        let c = b[i]
+    for i in mut_start..mut_end {
+        let c = raw[i]
         if c < 48u8 || c > 57u8 { return .None }
         let d = (c - 48u8).to_u64()
         if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
@@ -260,21 +354,30 @@ pub fn parse_u64_ascii(s: str) -> Option<u64> {
     .Some(acc)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn parse_i32_ascii(s: str) -> Option<i32> {
-    let b: [u8] = trim_ascii_ws(s)
-    if b.len() == 0u64 { return .None }
-    let neg = false
-    let start: u64 = 0u64
-    if b[0u64] == 45u8 {
-        neg = true
-        start = 1u64
-    } else if b[0u64] == 43u8 {
-        start = 1u64
+    let raw: [u8] = s
+    let mut_start: u64 = 0u64
+    let mut_end = raw.len()
+    while mut_start < mut_end && (raw[mut_start] == 32u8 || raw[mut_start] == 9u8 || raw[mut_start] == 13u8 || raw[mut_start] == 10u8) {
+        mut_start = mut_start + 1u64
     }
-    if start >= b.len() { return .None }
+    while mut_end > mut_start && (raw[mut_end - 1u64] == 32u8 || raw[mut_end - 1u64] == 9u8 || raw[mut_end - 1u64] == 13u8 || raw[mut_end - 1u64] == 10u8) {
+        mut_end = mut_end - 1u64
+    }
+    if mut_start >= mut_end { return .None }
+    let neg = false
+    let start = mut_start
+    if raw[start] == 45u8 {
+        neg = true
+        mut_start = start + 1u64
+    } else if raw[start] == 43u8 {
+        mut_start = start + 1u64
+    }
+    if mut_start >= mut_end { return .None }
     let acc: i64 = 0i64
-    for i in start..b.len() {
-        let c = b[i]
+    for i in mut_start..mut_end {
+        let c = raw[i]
         if c < 48u8 || c > 57u8 { return .None }
         acc = acc * 10i64 + (c - 48u8).to_i64()
         if acc > 2147483648i64 { return .None }

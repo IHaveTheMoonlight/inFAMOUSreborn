@@ -18,13 +18,52 @@ pub const SFO_FAST_MAGIC_3: u8 = 0x46u8
 pub const SFO_FAST_HEADER_SIZE: u64 = 20u64
 pub const SFO_FAST_ENTRY_SIZE: u64 = 16u64
 
-@inline
+@inline(always)
+@overflow(wrap)
+priv fn sys_sfo_find_zero_range(data: [u8], start: u64, end: u64) -> u64 {
+    let zero_v = std.simd.u8x16.splat(0u8)
+    let i = start
+    while i + 16u64 <= end {
+        let v = std.simd.u8x16.load_slice(data, i)
+        let mask = std.simd.boolx16.bitmask(v == zero_v)
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i = i + 16u64
+    }
+    while i < end {
+        if data[i] == 0u8 { return i }
+        i = i + 1u64
+    }
+    end
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sys_sfo_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let n = a.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.load_slice(a, i)
+        let bv = std.simd.u8x16.load_slice(b, i)
+        if !std.simd.boolx16.all(av == bv) { return false }
+        i = i + 16u64
+    }
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn sys_sfo_read_u16(buf: [u8], off: u64) -> u16 {
     buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sys_sfo_read_u32(buf: [u8], off: u64) -> u32 {
     buf[off].to_u32()
@@ -141,10 +180,7 @@ pub fn native_sys_sfo_find_key(
             return -1i32
         }
         let key_abs = key_off + key_rel
-        let key_scan = key_abs
-        while key_scan < n && buf[key_scan] != 0u8 {
-            key_scan += 1u64
-        }
+        let key_scan = sys_sfo_find_zero_range(buf, key_abs, n)
         if key_scan >= n {
             return -1i32
         }
@@ -169,21 +205,9 @@ pub fn native_sys_sfo_find_key(
         let data_rel = sys_sfo_read_u32(buf, base + 12u64).to_u64()
         let key_abs = key_off + key_rel
 
-        let key_end = key_abs
-        while buf[key_end] != 0u8 {
-            key_end += 1u64
-        }
+        let key_end = sys_sfo_find_zero_range(buf, key_abs, n)
         if key_end - key_abs == klen {
-            let same = true
-            let j: u64 = 0u64
-            while j < klen {
-                if buf[key_abs + j] != key[j] {
-                    same = false
-                    break
-                }
-                j += 1u64
-            }
-            if same {
+            if sys_sfo_slice_eq(buf[key_abs..key_end], key[0u64..klen]) {
                 let data_abs = data_off + data_rel
                 out_val_span[0u64] = data_abs.to_u32()
                 out_val_span[1u64] = data_len
@@ -204,26 +228,12 @@ pub fn native_sys_sfo_find_key(
 // chunk. `len` is clamped to `data.len()` so reads never go out of bounds.
 // Uses only a 16-entry constant table and scalar byte ops (zero heap).
 // ----------------------------------------------------------------------------
-@inline
-@overflow(wrap)
-priv fn sys_sfo_crc32_nibble(idx: u32) -> u32 {
-    if idx == 0u32 { return 0x00000000u32 }
-    if idx == 1u32 { return 0x1DB71064u32 }
-    if idx == 2u32 { return 0x3B6E20C8u32 }
-    if idx == 3u32 { return 0x26D930ACu32 }
-    if idx == 4u32 { return 0x76DC4190u32 }
-    if idx == 5u32 { return 0x6B6B51F4u32 }
-    if idx == 6u32 { return 0x4DB26158u32 }
-    if idx == 7u32 { return 0x5005713Cu32 }
-    if idx == 8u32 { return 0xEDB88320u32 }
-    if idx == 9u32 { return 0xF00F9344u32 }
-    if idx == 10u32 { return 0xD6D6A3E8u32 }
-    if idx == 11u32 { return 0xCB61B38Cu32 }
-    if idx == 12u32 { return 0x9B64C2B0u32 }
-    if idx == 13u32 { return 0x86D3D2D4u32 }
-    if idx == 14u32 { return 0xA00AE278u32 }
-    0xBDBDF21Cu32
-}
+priv const SYS_SFO_CRC32_NIBBLE: [u32; 16] = [
+    0x00000000u32, 0x1DB71064u32, 0x3B6E20C8u32, 0x26D930ACu32,
+    0x76DC4190u32, 0x6B6B51F4u32, 0x4DB26158u32, 0x5005713Cu32,
+    0xEDB88320u32, 0xF00F9344u32, 0xD6D6A3E8u32, 0xCB61B38Cu32,
+    0x9B64C2B0u32, 0x86D3D2D4u32, 0xA00AE278u32, 0xBDBDF21Cu32,
+]
 
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -236,8 +246,8 @@ pub fn native_sys_crc32_ieee(data: [u8], len: u32, seed: u32) -> u32 {
     let i: u64 = 0u64
     while i < limit {
         crc = crc ^ data[i].to_u32()
-        crc = (crc >> 4u32) ^ sys_sfo_crc32_nibble(crc & 0xFu32)
-        crc = (crc >> 4u32) ^ sys_sfo_crc32_nibble(crc & 0xFu32)
+        crc = (crc >> 4u32) ^ SYS_SFO_CRC32_NIBBLE[(crc & 0xFu32).to_u64()]
+        crc = (crc >> 4u32) ^ SYS_SFO_CRC32_NIBBLE[(crc & 0xFu32).to_u64()]
         i += 1u64
     }
     crc ^ 0xFFFFFFFFu32

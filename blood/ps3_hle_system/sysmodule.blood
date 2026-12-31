@@ -111,7 +111,9 @@ pub const CELL_SYSMODULE_ERROR_UNKNOWN: i32 = -2147409918     // 0x80012002
 pub const CELL_SYSMODULE_ERROR_UNLOADED: i32 = -2147409917    // 0x80012003
 pub const CELL_SYSMODULE_ERROR_FATAL: i32 = -2147409665       // 0x800120FF
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sysmodule_slot(id: u16) -> i32 {
     let v = id.to_u64()
     if v < CELL_SYSMODULE_MAX_ID {

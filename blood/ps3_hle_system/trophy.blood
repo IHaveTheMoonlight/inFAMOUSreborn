@@ -77,6 +77,7 @@ priv fn TrophyContext.empty() -> TrophyContext {
     }
 }
 
+@budget(max_heap_allocs: 0)
 priv fn trophy_count_unlocked(ctx: TrophyContext) -> u32 {
     let count: u32 = 0u32
     let limit = ctx.total_trophies.to_u64()
@@ -89,7 +90,7 @@ priv fn trophy_count_unlocked(ctx: TrophyContext) -> u32 {
 }
 
 priv fn trophy_json_path(storage_path: str, comm_id: str) -> str {
-    let fname = std.bytes.Bytes.new()
+    let fname = std.bytes.Bytes.with_capacity(comm_id.len() + 5u64)
     fname.push_str(comm_id)
     fname.push_str(".json")
     path_join(storage_path, fname.into_str_lossy())
@@ -115,26 +116,67 @@ priv fn trophy_encode_json(ctx: TrophyContext) -> Vec<u8> {
     out.into_vec()
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn trophy_find_byte_range(data: [u8], start: u64, end: u64, needle: u8) -> i64 {
+    let needle_v = std.simd.u8x16.splat(needle)
+    let i = start
+    while i + 16u64 <= end {
+        let v = std.simd.u8x16.load_slice(data, i)
+        let mask = std.simd.boolx16.bitmask(v == needle_v)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_i64()
+        }
+        i = i + 16u64
+    }
+    while i < end {
+        if data[i] == needle { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn trophy_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let n = a.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.load_slice(a, i)
+        let bv = std.simd.u8x16.load_slice(b, i)
+        if !std.simd.boolx16.all(av == bv) { return false }
+        i = i + 16u64
+    }
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
 priv fn find_substr_after(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
     if needle.len() == 0u64 || start + needle.len() > hay.len() {
         return .None
     }
-    let limit = hay.len() - needle.len() + 1u64
-    for i in start..limit {
-        let ok = true
-        for j in 0u64..needle.len() {
-            if hay[i + j] != needle[j] {
-                ok = false
-                break
-            }
+    let nlen = needle.len()
+    let limit = hay.len() - nlen
+    let first = needle[0u64]
+    let i: u64 = start
+    while i <= limit {
+        let found = trophy_find_byte_range(hay, i, limit + 1u64, first)
+        if found < 0i64 { return .None }
+        let at = found.to_u64()
+        if trophy_slice_eq(hay[at..at + nlen], needle) {
+            return .Some(at + nlen)
         }
-        if ok {
-            return .Some(i + needle.len())
-        }
+        i = at + 1u64
     }
     .None
 }
 
+@budget(max_heap_allocs: 0)
 priv fn parse_u64_at(raw: [u8], start: u64) -> Option<u64> {
     let pos = start
     while pos < raw.len() && (raw[pos] == 32u8 || raw[pos] == 9u8) {
@@ -453,14 +495,18 @@ pub fn CellTrophyRuntime.get_trophy_unlock_state(rt: CellTrophyRuntime, mut vm: 
     if flags_ea == 0u32 || count_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
 
     vm.memset(flags_ea, 0u8, 16u64)
+    let bits: [u32; 4] = [0u32; 4]
     let limit = rt.contexts[idx].total_trophies.to_u64()
     for i in 0u64..limit {
         if rt.contexts[idx].unlocked[i] {
-            let word_ea = flags_ea + ((i / 32u64).to_u32() * 4u32)
-            let cur = vm.read_u32(word_ea)
-            vm.write_u32(word_ea, cur | (1u32 << (i % 32u64).to_u32()))
+            let word = i / 32u64
+            bits[word] = bits[word] | (1u32 << (i % 32u64).to_u32())
         }
     }
+    vm.write_u32(flags_ea, bits[0u64])
+    vm.write_u32(flags_ea + 4u32, bits[1u64])
+    vm.write_u32(flags_ea + 8u32, bits[2u64])
+    vm.write_u32(flags_ea + 12u32, bits[3u64])
     vm.write_u32(count_ea, rt.contexts[idx].total_trophies)
     ps3_core.CELL_OK
 }

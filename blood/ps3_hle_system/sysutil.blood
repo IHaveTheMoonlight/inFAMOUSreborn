@@ -109,7 +109,7 @@ pub struct SysutilEvent {
     pub param: u32
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct GuestCompletion {
     pub opd: u32
     pub args: [u64; 8]
@@ -118,7 +118,7 @@ pub struct GuestCompletion {
 // Unified callback dispatch record returned by check_callback_drain.
 // For slot events: is_completion = false, args = [status, param, userdata, 0...].
 // For deferred guest completions: is_completion = true, args = queued 8 regs.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct DispatchedCallback {
     pub opd: u32
     pub args: [u64; 8]
@@ -175,10 +175,12 @@ pub fn CellSysutilRuntime.new() -> CellSysutilRuntime {
     for _i in 0u64..CELL_SYSUTIL_MAX_CALLBACKS {
         slots.push(SysutilCallbackSlot { guest_opd: 0u32, userdata: 0u32, registered: false })
     }
+    let events = Vec.with_capacity<SysutilEvent>(SYSUTIL_EVENT_QUEUE_SIZE)
+    let completions = Vec.with_capacity<GuestCompletion>(8u64)
     CellSysutilRuntime {
         callbacks: slots,
-        events: [],
-        completions: [],
+        events,
+        completions,
         pump_seen: false,
         draining: false,
         lang: CELL_SYSUTIL_LANG_ENGLISH_US,
@@ -300,8 +302,8 @@ pub fn CellSysutilRuntime.queue_guest_callback(mut rt: CellSysutilRuntime, opd: 
 // Detaches one batch of deferred guest completions and all currently queued
 // sysutil slot events so callbacks may safely enqueue work for the next poll.
 pub fn CellSysutilRuntime.check_callback_drain(mut rt: CellSysutilRuntime) -> Vec<DispatchedCallback> {
-    let batch: Vec<DispatchedCallback> = []
     if rt.draining {
+        let batch: Vec<DispatchedCallback> = []
         return batch
     }
     rt.draining = true
@@ -309,6 +311,8 @@ pub fn CellSysutilRuntime.check_callback_drain(mut rt: CellSysutilRuntime) -> Ve
 
     // 1. Detach deferred guest completions
     let comp_count = rt.completions.len()
+    let ev_count = rt.events.len()
+    let batch = Vec.with_capacity<DispatchedCallback>(comp_count + ev_count)
     for i in 0u64..comp_count {
         let c = rt.completions[i]
         batch.push(DispatchedCallback {
@@ -321,7 +325,6 @@ pub fn CellSysutilRuntime.check_callback_drain(mut rt: CellSysutilRuntime) -> Ve
     rt.completions.clear()
 
     // 2. Detach queued slot events and resolve against registered slots
-    let ev_count = rt.events.len()
     for i in 0u64..ev_count {
         let e = rt.events[i]
         if e.slot < 0i32 || e.slot.to_u64() >= CELL_SYSUTIL_MAX_CALLBACKS {
@@ -354,8 +357,11 @@ pub fn CellSysutilRuntime.check_callback_drain(mut rt: CellSysutilRuntime) -> Ve
 // each guest OPD outside the runtime borrow.
 pub fn CellSysutilRuntime.check_callback(mut rt: CellSysutilRuntime, mut out: Vec<DispatchedCallback>) -> i32 {
     let drained = rt.check_callback_drain()
-    for i in 0u64..drained.len() {
-        out.push(drained[i])
+    if drained.len() > 0u64 {
+        out.reserve(drained.len())
+        for d in move drained {
+            out.push(move d)
+        }
     }
     ps3_core.CELL_OK
 }
@@ -364,6 +370,7 @@ pub fn CellSysutilRuntime.is_pump_seen(rt: CellSysutilRuntime) -> bool {
     rt.pump_seen
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.query_param_int(rt: CellSysutilRuntime, id: i32) -> i32 {
     match id {
         0x0111i32 => rt.lang,
@@ -388,6 +395,7 @@ pub fn CellSysutilRuntime.query_param_int(rt: CellSysutilRuntime, id: i32) -> i3
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn CellSysutilRuntime.set_param_int(mut rt: CellSysutilRuntime, id: i32, value: i32) -> i32 {
     match id {
         0x0111i32 => { rt.lang = value; ps3_core.CELL_OK }
@@ -465,9 +473,9 @@ pub fn CellSysutilRuntime.get_bgm_playback_status(rt: CellSysutilRuntime, mut vm
     //   +0x00 u8  playerState
     //   +0x08 char contentId[16]
     //   +0x20 s32 currentFadeRatio
-    vm.memset(out_ea, 0u8, 0x28u64)
-    vm.write_u8(out_ea, rt.bgm_status.to_u8())
-    vm.write_u32(out_ea + 0x20u32, 0u32)
+    let buf: [u8; 40] = [0u8; 40]
+    buf[0u64] = rt.bgm_status.to_u8()
+    vm.write_bytes(out_ea, buf)
     ps3_core.CELL_OK
 }
 

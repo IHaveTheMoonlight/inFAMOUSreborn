@@ -74,7 +74,7 @@ pub struct CellMsgDialogRuntime {
 }
 
 pub fn CellMsgDialogRuntime.new() -> CellMsgDialogRuntime {
-    let progress: Vec<ProgressBarState> = []
+    let progress = Vec.with_capacity<ProgressBarState>(MAX_PROGRESS_BARS)
     for _i in 0u64..MAX_PROGRESS_BARS {
         progress.push(ProgressBarState { value: 0u32, message: "" })
     }
@@ -417,8 +417,8 @@ pub struct SysInterruptRuntime {
 }
 
 pub fn SysInterruptRuntime.new() -> SysInterruptRuntime {
-    let tags: Vec<InterruptTag> = []
-    let threads: Vec<InterruptThread> = []
+    let tags = Vec.with_capacity<InterruptTag>(SYS_INTERRUPT_TAG_MAX)
+    let threads = Vec.with_capacity<InterruptThread>(SYS_INTERRUPT_THREAD_MAX)
     for _i in 0u64..SYS_INTERRUPT_TAG_MAX {
         tags.push(InterruptTag { in_use: false, class_id: 0u32 })
     }

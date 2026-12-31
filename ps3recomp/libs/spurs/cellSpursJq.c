@@ -44,6 +44,15 @@ static inline JqState* jq_lookup_slot(u32 slot)
     return q;
 }
 
+/* Queue slot for callers that don't need the per-slot state (or only read a
+ * late field): validate against the queue-used bitmap instead of touching the
+ * slot's cache line, leaving the lookup to a bit test. */
+static inline int jq_slot_used(u32 slot)
+{
+    return slot < CELL_SPURS_JQ_MAX_QUEUES &&
+           ((s_queues_used >> slot) & 1u) != 0u;
+}
+
 /* Resolve a non-null guest queue-handle pointer to its state. */
 static inline JqState* jq_lookup_guest_nonnull(const void* guest_jq)
 {
@@ -56,6 +65,13 @@ static inline JqState* jq_lookup_guest(const void* guest_jq)
 {
     if (PPU_MEM_UNLIKELY(!guest_jq)) return NULL;
     return jq_lookup_guest_nonnull(guest_jq);
+}
+
+static inline JqState* jq_lookup_guest_nonnull_used(const void* guest_jq)
+{
+    const u32 slot = *(const u32*)(vm_base + (u32)(uintptr_t)guest_jq);
+    if (PPU_MEM_UNLIKELY(!jq_slot_used(slot))) return NULL;
+    return &s_queues[slot];
 }
 
 /* Check whether a job ID has completed in the given queue. The retained
@@ -216,7 +232,7 @@ s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
     if (PPU_MEM_UNLIKELY(!jq)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
     u32 slot = *(const u32*)(vm_base + (u32)(uintptr_t)jq);
-    if (PPU_MEM_UNLIKELY(slot >= CELL_SPURS_JQ_MAX_QUEUES || !s_queues[slot].in_use))
+    if (PPU_MEM_UNLIKELY(!jq_slot_used(slot)))
         return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
     return jq_destroy_commit(slot);
@@ -351,7 +367,7 @@ s32 cellSpursJobQueueTryWait(CellSpursJobQueue* jq, CellSpursJobId id)
 s32 cellSpursJobQueueGetCount(CellSpursJobQueue* jq, u32* count)
 {
     if (PPU_MEM_UNLIKELY(!jq || !count)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
-    const JqState* q = jq_lookup_guest_nonnull(jq);
+    const JqState* q = jq_lookup_guest_nonnull_used(jq);
     if (PPU_MEM_UNLIKELY(!q)) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
 
     const u32 ea = (u32)(uintptr_t)count;

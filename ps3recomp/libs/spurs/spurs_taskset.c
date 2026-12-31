@@ -115,6 +115,19 @@ static PPU_FORCEINLINE int ts_coh_blocked(uint32_t addr)
 #endif
 }
 
+/* Cold per-store wrappers for the rare hook/reservation paths. Each keeps one
+ * copy of the gated vm_write* inline body instead of duplicating it at every
+ * slow-path call site, keeping the cold code compact. */
+static PPU_MEM_NOINLINE void ts_gated_write32(uint32_t ea, uint32_t val)
+{
+    vm_write32(ea, val);
+}
+
+static PPU_MEM_NOINLINE void ts_gated_write64(uint32_t ea, uint64_t val)
+{
+    vm_write64(ea, val);
+}
+
 /* Three 32-byte clears: GCC lowers a single 96-byte memset to rep stosq here,
  * while 32-byte chunks stay in vector stores on both GCC and Clang. */
 static inline void ts_zero_header(uint8_t* p)
@@ -134,19 +147,19 @@ static PPU_MEM_NOINLINE void ts_init_slow(uint32_t taskset_ea, uint32_t spurs_ea
     /* clear running/ready/pending_ready/enabled/signalled/waiting */
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u)) {
         for (uint32_t off = CSTS_RUNNING; off <= CSTS_WAITING; off += 0x10) {
-            vm_write64(taskset_ea + off + 0, 0);
-            vm_write64(taskset_ea + off + 8, 0);
+            ts_gated_write64(taskset_ea + off + 0, 0);
+            ts_gated_write64(taskset_ea + off + 8, 0);
         }
     } else {
         vm_memset(taskset_ea + CSTS_RUNNING, 0, CSTS_SPURS - CSTS_RUNNING);
     }
-    vm_write64(taskset_ea + CSTS_SPURS, (uint64_t)spurs_ea); /* CellSpurs* (be u64) */
-    vm_write64(taskset_ea + CSTS_ARGS,  args);
-    vm_write32(taskset_ea + CSTS_WID,   wid);
-    vm_write64(taskset_ea + CSTS_X78,   0);                  /* on-exit handler EA */
-    vm_write32(taskset_ea + CSTS_SIZE_FIELD,     size);
-    vm_write32(taskset_ea + CSTS_EVENT_FLAG_ID1, evf1);
-    vm_write32(taskset_ea + CSTS_EVENT_FLAG_ID2, evf2);
+    ts_gated_write64(taskset_ea + CSTS_SPURS, (uint64_t)spurs_ea); /* CellSpurs* (be u64) */
+    ts_gated_write64(taskset_ea + CSTS_ARGS,  args);
+    ts_gated_write32(taskset_ea + CSTS_WID,   wid);
+    ts_gated_write64(taskset_ea + CSTS_X78,   0);                  /* on-exit handler EA */
+    ts_gated_write32(taskset_ea + CSTS_SIZE_FIELD,     size);
+    ts_gated_write32(taskset_ea + CSTS_EVENT_FLAG_ID1, evf1);
+    ts_gated_write32(taskset_ea + CSTS_EVENT_FLAG_ID2, evf2);
 }
 
 /* Initialize a fresh taskset: clear all task bitsets and write the header fields.
@@ -196,8 +209,8 @@ void spurs_taskset_init(uint32_t taskset_ea, uint32_t spurs_ea, uint64_t args,
 static PPU_MEM_NOINLINE void ts_add_task_bitset_slow(uint32_t enabled_ea,
                                                      uint32_t ready_ea, uint32_t mask)
 {
-    vm_write32(enabled_ea, vm_read32(enabled_ea) | mask);
-    vm_write32(ready_ea,   vm_read32(ready_ea)   | mask);
+    ts_gated_write32(enabled_ea, vm_read32(enabled_ea) | mask);
+    ts_gated_write32(ready_ea,   vm_read32(ready_ea)   | mask);
 }
 
 /* Rare path of add_task: hooks/reservations active on the TaskInfo record.
@@ -211,11 +224,13 @@ static PPU_MEM_NOINLINE void ts_add_task_slow(uint32_t taskset_ea, uint32_t task
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u)) {
         /* Preserve per-store PPU reservation breaks / watch hooks on the rare
          * diagnostic/atomic paths. */
-        for (int i = 0; i < 4; i++) vm_write32(ti + TI_ARGS + i * 4, arg ? arg[i] : 0);
-        vm_write64(ti + TI_ELF, elf_ea);
-        vm_write64(ti + TI_CONTEXT, context);
         for (int i = 0; i < 4; i++)
-            vm_write32(ti + TI_LS_PATTERN + i * 4, ls_pattern ? ls_pattern[i] : 0);
+            ts_gated_write32(ti + TI_ARGS + i * 4, arg ? arg[i] : 0);
+        ts_gated_write64(ti + TI_ELF, elf_ea);
+        ts_gated_write64(ti + TI_CONTEXT, context);
+        for (int i = 0; i < 4; i++)
+            ts_gated_write32(ti + TI_LS_PATTERN + i * 4,
+                             ls_pattern ? ls_pattern[i] : 0);
     } else {
         /* Reserved line: keep the single coherent block-copy side effects. */
         uint8_t buf[TI_SIZE];
@@ -240,8 +255,8 @@ static PPU_MEM_NOINLINE void ts_add_task_slow(uint32_t taskset_ea, uint32_t task
     uint32_t mask = 0x80000000u >> (taskId & 31u);
     uint32_t enabled_ea = taskset_ea + CSTS_ENABLED + word_off;
     uint32_t ready_ea   = taskset_ea + CSTS_READY   + word_off;
-    vm_write32(enabled_ea, vm_read32(enabled_ea) | mask);
-    vm_write32(ready_ea,   vm_read32(ready_ea)   | mask);
+    ts_gated_write32(enabled_ea, vm_read32(enabled_ea) | mask);
+    ts_gated_write32(ready_ea,   vm_read32(ready_ea)   | mask);
 }
 
 /* Register a task: write task_info[taskId] (args/elf/context/ls_pattern) and mark the

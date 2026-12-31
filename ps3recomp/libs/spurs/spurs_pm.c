@@ -99,24 +99,19 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
      * then the other half, then wrap to the pre-start tasks. Mask the raw
      * big-endian pair before swapping: byte swap commutes with bitwise
      * and/not, so each half pays one swap instead of two. */
-    uint64_t tail = 0;
-    const uint64_t rawA = pm_load_raw64(ready + base);
-    if (rawA != 0ull) {
-        const uint64_t availA = ps3_bswap64(rawA & ~pm_load_raw64(running + base));
-        const uint64_t head_mask = ~0ull >> off;
-        const uint64_t c = availA & head_mask;
-        if (c != 0ull)
-            return (int)task_base + (int)pm_clz64(c);
-        /* off == 0 makes ~head_mask zero, so no separate wrap test. */
-        tail = availA & ~head_mask;
-    }
+    const uint64_t availA = ps3_bswap64(
+        pm_load_raw64(ready + base) & ~pm_load_raw64(running + base));
+    const uint64_t head_mask = ~0ull >> off;
+    const uint64_t head = availA & head_mask;
+    if (head != 0ull)
+        return (int)task_base + (int)pm_clz64(head);
+    /* off == 0 makes ~head_mask zero, so no separate wrap test. */
+    const uint64_t tail = availA & ~head_mask;
     const uint32_t base2 = base ^ 8u;
-    const uint64_t rawB = pm_load_raw64(ready + base2);
-    if (rawB != 0ull) {
-        const uint64_t c = ps3_bswap64(rawB & ~pm_load_raw64(running + base2));
-        if (c != 0ull)
-            return (int)(task_base ^ 64u) + (int)pm_clz64(c);
-    }
+    const uint64_t availB = ps3_bswap64(
+        pm_load_raw64(ready + base2) & ~pm_load_raw64(running + base2));
+    if (availB != 0ull)
+        return (int)(task_base ^ 64u) + (int)pm_clz64(availB);
     if (tail != 0ull)
         return (int)task_base + (int)pm_clz64(tail);
     return -1;

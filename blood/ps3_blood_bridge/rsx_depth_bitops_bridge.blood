@@ -51,25 +51,716 @@ extern service DepthBitopsFastKernels {
     fn scan_prx_stubs_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u32], u32) -> i32>
 }
 
+// Local inlined kernels (pass-8): ported from ps3_rsx_backend/rt_depth_copy_fast
+// and ps3_ppu/ppu_bitops_fast to avoid cross-package calls on the hot path.
+// ----------------------------------------------------------------------------
+// Clamp a depth value to [0, 1] and quantize to U16UNORM. NaN maps to 0,
+// values below 0 saturate to 0, values above 1 saturate to 65535.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dcp_f32_to_u16_unorm(v: f32) -> u16 {
+    let safe = if std.f32.is_nan(v) { 0.0f32 } else { v }
+    let clamped = std.f32.clamp(safe, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(std.f32.round(clamped * 65535.0f32)).to_u16()
+}
+
+// ----------------------------------------------------------------------------
+// Normalize a U16UNORM depth value into f32 [0, 1].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dcp_u16_unorm_to_f32(v: u16) -> f32 {
+    v.to_f32() * (1.0f32 / 65535.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Sanitize a texel before averaging: NaN contributes 0.0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dcp_finite_or_zero(v: f32) -> f32 {
+    if std.f32.is_nan(v) { 0.0f32 } else { v }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: batch f32 -> U16UNORM depth conversion.
+//
+// Each source value is sanitized (NaN -> 0.0), clamped to [0.0, 1.0], and
+// converted with round(v * 65535.0) to u16. Returns `count`, or -1 when
+// `count` overflows i32 or either slice is shorter than `count` (destination
+// untouched on error).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn dbit_br_f32_to_u16_unorm_batch_fast_impl(
+    src: [f32],
+    count: u32,
+    mut dst: [u16],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if src.len() < n || dst.len() < n {
+        return -1i32
+    }
+
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let scale = std.simd.f32x8.splat(65535.0f32)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let s0raw = std.simd.f32x8.select(v0 == v0, v0, zero)
+        let s1raw = std.simd.f32x8.select(v1 == v1, v1, zero)
+        let c0 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(s0raw, 0.0f32, 1.0f32), scale,
+        )
+        let c1 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(s1raw, 0.0f32, 1.0f32), scale,
+        )
+        let a0 = std.simd.f32x8.to_array(c0)
+        let a1 = std.simd.f32x8.to_array(c1)
+        let packed = std.simd.u16x16.from_array([
+            std.f32.to_u32_sat(std.f32.round(a0[0])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[1])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[2])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[3])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[4])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[5])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[6])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[7])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[0])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[1])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[2])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[3])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[4])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[5])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[6])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[7])).to_u16(),
+        ])
+        std.simd.u16x16.store_slice(packed, mut dst, i)
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let s0raw = std.simd.f32x8.select(v0 == v0, v0, zero)
+        let c0 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(s0raw, 0.0f32, 1.0f32), scale,
+        )
+        let a0 = std.simd.f32x8.to_array(c0)
+        dst[i] = std.f32.to_u32_sat(std.f32.round(a0[0])).to_u16()
+        dst[i + 1u64] = std.f32.to_u32_sat(std.f32.round(a0[1])).to_u16()
+        dst[i + 2u64] = std.f32.to_u32_sat(std.f32.round(a0[2])).to_u16()
+        dst[i + 3u64] = std.f32.to_u32_sat(std.f32.round(a0[3])).to_u16()
+        dst[i + 4u64] = std.f32.to_u32_sat(std.f32.round(a0[4])).to_u16()
+        dst[i + 5u64] = std.f32.to_u32_sat(std.f32.round(a0[5])).to_u16()
+        dst[i + 6u64] = std.f32.to_u32_sat(std.f32.round(a0[6])).to_u16()
+        dst[i + 7u64] = std.f32.to_u32_sat(std.f32.round(a0[7])).to_u16()
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        dst[i] = dcp_f32_to_u16_unorm(src[i])
+        dst[i + 1u64] = dcp_f32_to_u16_unorm(src[i + 1u64])
+        dst[i + 2u64] = dcp_f32_to_u16_unorm(src[i + 2u64])
+        dst[i + 3u64] = dcp_f32_to_u16_unorm(src[i + 3u64])
+        i += 4u64
+    }
+    while i < n {
+        dst[i] = dcp_f32_to_u16_unorm(src[i])
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: batch U16UNORM -> f32 depth conversion.
+//
+// Each source value is converted as `src[i] as f32 * (1.0 / 65535.0)`.
+// Returns `count`, or -1 when `count` overflows i32 or either slice is
+// shorter than `count` (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn dbit_br_u16_unorm_to_f32_batch_fast_impl(
+    src: [u16],
+    count: u32,
+    mut dst: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if src.len() < n || dst.len() < n {
+        return -1i32
+    }
+
+    let inv = std.simd.f32x8.splat(1.0f32 / 65535.0f32)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let raw = std.simd.u16x16.load_slice(src, i)
+        let a = std.simd.u16x16.to_array(raw)
+        let v0 = std.simd.f32x8.from_array([
+            a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+            a[4].to_f32(), a[5].to_f32(), a[6].to_f32(), a[7].to_f32(),
+        ])
+        let v1 = std.simd.f32x8.from_array([
+            a[8].to_f32(), a[9].to_f32(), a[10].to_f32(), a[11].to_f32(),
+            a[12].to_f32(), a[13].to_f32(), a[14].to_f32(), a[15].to_f32(),
+        ])
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v0, inv), mut dst, i)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.mul(v1, inv), mut dst, i + 8u64,
+        )
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let v0 = std.simd.f32x8.from_array([
+            src[i].to_f32(), src[i + 1u64].to_f32(),
+            src[i + 2u64].to_f32(), src[i + 3u64].to_f32(),
+            src[i + 4u64].to_f32(), src[i + 5u64].to_f32(),
+            src[i + 6u64].to_f32(), src[i + 7u64].to_f32(),
+        ])
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v0, inv), mut dst, i)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        dst[i] = dcp_u16_unorm_to_f32(src[i])
+        dst[i + 1u64] = dcp_u16_unorm_to_f32(src[i + 1u64])
+        dst[i + 2u64] = dcp_u16_unorm_to_f32(src[i + 2u64])
+        dst[i + 3u64] = dcp_u16_unorm_to_f32(src[i + 3u64])
+        i += 4u64
+    }
+    while i < n {
+        dst[i] = dcp_u16_unorm_to_f32(src[i])
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: stencil read-mask match bitmask extraction.
+//
+// Zeroes the `ceil(count / 64)` required `out_bits` words, then sets bit `i`
+// iff `(stencil[i] & read_mask) == (ref_val & read_mask)`. Returns the number
+// of matching pixels (`>= 0`), or -1 when `count` overflows i32, `stencil` is
+// shorter than `count`, or `out_bits` is shorter than `ceil(count / 64)`
+// (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn dbit_br_stencil_match_bitmask_fast_impl(
+    stencil: [u8],
+    count: u32,
+    ref_val: u8,
+    read_mask: u8,
+    mut out_bits: [u64],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let words = (n + 63u64) >> 6u64
+    if stencil.len() < n || out_bits.len() < words {
+        return -1i32
+    }
+
+    let ref_masked = ref_val & read_mask
+    let mask_v16 = std.simd.u8x16.splat(read_mask)
+    let ref_v16 = std.simd.u8x16.splat(ref_masked)
+    let mask_v32 = std.simd.u8x32.splat(read_mask)
+    let ref_v32 = std.simd.u8x32.splat(ref_masked)
+    let matches: u64 = 0u64
+    let w: u64 = 0u64
+    let base: u64 = 0u64
+    while w < words {
+        let word_end = if base + 64u64 < n { base + 64u64 } else { n }
+        let bits: u64 = 0u64
+        let bitpos: u64 = 0u64
+        let pos = base
+        while pos + 32u64 <= word_end {
+            let v = std.simd.u8x32.load(stencil, pos)
+            let m = std.simd.boolx32.bitmask((v & mask_v32) == ref_v32)
+            let mu = m.to_u64()
+            bits = bits | (mu << bitpos)
+            matches += std.u64.popcount(mu)
+            pos += 32u64
+            bitpos += 32u64
+        }
+        while pos + 16u64 <= word_end {
+            let v = std.simd.u8x16.load(stencil, pos)
+            let m = std.simd.boolx16.bitmask((v & mask_v16) == ref_v16)
+            let mu = m.to_u64()
+            bits = bits | (mu << bitpos)
+            matches += std.u64.popcount(mu)
+            pos += 16u64
+            bitpos += 16u64
+        }
+        while pos < word_end {
+            if (stencil[pos] & read_mask) == ref_masked {
+                bits = bits | (1u64 << bitpos)
+                matches += 1u64
+            }
+            pos += 1u64
+            bitpos += 1u64
+        }
+        out_bits[w] = bits
+        base += 64u64
+        w += 1u64
+    }
+    matches.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: R32F 2x2 box downsample.
+//
+// Destination dimensions are `dst_w = max(1, src_w >> 1)` and
+// `dst_h = max(1, src_h >> 1)`. Each destination texel averages the four
+// source texels at `(x0, y0)`, `(x1, y0)`, `(x0, y1)`, `(x1, y1)` where
+// `x0 = 2x`, `x1 = min(2x + 1, src_w - 1)`, `y0 = 2y`,
+// `y1 = min(2y + 1, src_h - 1)`. Odd trailing rows/columns beyond the
+// floor-sized destination are ignored; 1-pixel dimensions clamp the partner
+// index to 0. NaN texels are treated as 0.0 and the result is
+// `0.25 * (a + b + c + d)`.
+//
+// Returns `dst_w * dst_h`, or -1 on zero dimensions, OOB slices or i32
+// count overflow (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn dbit_br_r32f_box_downsample_2x2_fast_impl(
+    src: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst: [f32],
+) -> i32 {
+    if src_w == 0u32 || src_h == 0u32 {
+        return -1i32
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dst_w_u32 = if src_w >= 2u32 { src_w >> 1u32 } else { 1u32 }
+    let dst_h_u32 = if src_h >= 2u32 { src_h >> 1u32 } else { 1u32 }
+    let dw = dst_w_u32.to_u64()
+    let dh = dst_h_u32.to_u64()
+    let src_texels = sw * sh
+    let dst_texels = dw * dh
+    if dst_texels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src.len() < src_texels || dst.len() < dst_texels {
+        return -1i32
+    }
+
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let quarter8 = std.simd.f32x8.splat(0.25f32)
+    let y: u64 = 0u64
+    while y < dh {
+        let y0 = y << 1u64
+        let row0 = y0 * sw
+        // For sh >= 2 every destination row pairs (2y, 2y + 1); only a 1-row
+        // source clamps the partner row back to 0.
+        let row1 = if sh > 1u64 { row0 + sw } else { row0 }
+        let dst_row = y * dw
+        if sw > 1u64 {
+            // For sw >= 2 every destination column pairs (2x, 2x + 1).
+            let x: u64 = 0u64
+            let s0 = row0
+            let s1 = row1
+            let d_off = dst_row
+            while x + 8u64 <= dw {
+                let p00 = std.simd.f32x8.load_slice(src, s0)
+                let p01 = std.simd.f32x8.load_slice(src, s0 + 8u64)
+                let p10 = std.simd.f32x8.load_slice(src, s1)
+                let p11 = std.simd.f32x8.load_slice(src, s1 + 8u64)
+                let a0 = std.simd.f32x8.from_array([
+                    std.simd.f32x8.lane(p00, 0u64),
+                    std.simd.f32x8.lane(p00, 2u64),
+                    std.simd.f32x8.lane(p00, 4u64),
+                    std.simd.f32x8.lane(p00, 6u64),
+                    std.simd.f32x8.lane(p01, 0u64),
+                    std.simd.f32x8.lane(p01, 2u64),
+                    std.simd.f32x8.lane(p01, 4u64),
+                    std.simd.f32x8.lane(p01, 6u64),
+                ])
+                let b0 = std.simd.f32x8.from_array([
+                    std.simd.f32x8.lane(p00, 1u64),
+                    std.simd.f32x8.lane(p00, 3u64),
+                    std.simd.f32x8.lane(p00, 5u64),
+                    std.simd.f32x8.lane(p00, 7u64),
+                    std.simd.f32x8.lane(p01, 1u64),
+                    std.simd.f32x8.lane(p01, 3u64),
+                    std.simd.f32x8.lane(p01, 5u64),
+                    std.simd.f32x8.lane(p01, 7u64),
+                ])
+                let c0 = std.simd.f32x8.from_array([
+                    std.simd.f32x8.lane(p10, 0u64),
+                    std.simd.f32x8.lane(p10, 2u64),
+                    std.simd.f32x8.lane(p10, 4u64),
+                    std.simd.f32x8.lane(p10, 6u64),
+                    std.simd.f32x8.lane(p11, 0u64),
+                    std.simd.f32x8.lane(p11, 2u64),
+                    std.simd.f32x8.lane(p11, 4u64),
+                    std.simd.f32x8.lane(p11, 6u64),
+                ])
+                let d0 = std.simd.f32x8.from_array([
+                    std.simd.f32x8.lane(p10, 1u64),
+                    std.simd.f32x8.lane(p10, 3u64),
+                    std.simd.f32x8.lane(p10, 5u64),
+                    std.simd.f32x8.lane(p10, 7u64),
+                    std.simd.f32x8.lane(p11, 1u64),
+                    std.simd.f32x8.lane(p11, 3u64),
+                    std.simd.f32x8.lane(p11, 5u64),
+                    std.simd.f32x8.lane(p11, 7u64),
+                ])
+                let a = std.simd.f32x8.select(a0 == a0, a0, zero8)
+                let b = std.simd.f32x8.select(b0 == b0, b0, zero8)
+                let c = std.simd.f32x8.select(c0 == c0, c0, zero8)
+                let d = std.simd.f32x8.select(d0 == d0, d0, zero8)
+                let sum = std.simd.f32x8.mul(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.add(std.simd.f32x8.add(a, b), c), d,
+                    ),
+                    quarter8,
+                )
+                std.simd.f32x8.store_slice(sum, mut dst, d_off)
+                x += 8u64
+                s0 += 16u64
+                s1 += 16u64
+                d_off += 8u64
+            }
+            while x < dw {
+                let a = dcp_finite_or_zero(src[s0])
+                let b = dcp_finite_or_zero(src[s0 + 1u64])
+                let c = dcp_finite_or_zero(src[s1])
+                let d = dcp_finite_or_zero(src[s1 + 1u64])
+                dst[d_off] = 0.25f32 * (((a + b) + c) + d)
+                x += 1u64
+                s0 += 2u64
+                s1 += 2u64
+                d_off += 1u64
+            }
+        } else {
+            let a = dcp_finite_or_zero(src[row0])
+            let c = dcp_finite_or_zero(src[row1])
+            dst[dst_row] = 0.25f32 * (((a + a) + c) + c)
+        }
+        y += 1u64
+    }
+    dst_texels.to_i32()
+}
+
+// Build a 32-bit circular mask from PPC MSB-0 bit `mb` through `me`
+// inclusive. Wraparound masks (mb > me) cover bits 0..=me and mb..=31.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pbit_mask32(mb: u32, me: u32) -> u32 {
+    let b = mb & 31u32
+    let e = me & 31u32
+    let lo = 0xFFFFFFFFu32 >> b
+    let hi = 0xFFFFFFFFu32 << (31u32 - e)
+    if b <= e { lo & hi } else { lo | hi }
+}
+
+// Batch `rlwinm` over `count` words. The mask is computed once and reused.
+// Returns count as i32, or -1 on out-of-bounds input without writing dst.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pbit_rlwinm_batch_core(
+    src: [u32],
+    mut dst: [u32],
+    n: u64,
+    rot: u32,
+    mask: u32,
+) requires src.len() >= n && dst.len() >= n {
+    let mask_v = std.simd.u32x8.splat(mask)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(src, i)
+        let v1 = std.simd.u32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.u32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.u32x8.load_slice(src, i + 24u64)
+        let v4 = std.simd.u32x8.load_slice(src, i + 32u64)
+        let v5 = std.simd.u32x8.load_slice(src, i + 40u64)
+        let v6 = std.simd.u32x8.load_slice(src, i + 48u64)
+        let v7 = std.simd.u32x8.load_slice(src, i + 56u64)
+        let r0 = std.simd.u32x8.rotate_left(v0, rot) & mask_v
+        let r1 = std.simd.u32x8.rotate_left(v1, rot) & mask_v
+        let r2 = std.simd.u32x8.rotate_left(v2, rot) & mask_v
+        let r3 = std.simd.u32x8.rotate_left(v3, rot) & mask_v
+        let r4 = std.simd.u32x8.rotate_left(v4, rot) & mask_v
+        let r5 = std.simd.u32x8.rotate_left(v5, rot) & mask_v
+        let r6 = std.simd.u32x8.rotate_left(v6, rot) & mask_v
+        let r7 = std.simd.u32x8.rotate_left(v7, rot) & mask_v
+        std.simd.u32x8.store_slice(r0, mut dst, i)
+        std.simd.u32x8.store_slice(r1, mut dst, i + 8u64)
+        std.simd.u32x8.store_slice(r2, mut dst, i + 16u64)
+        std.simd.u32x8.store_slice(r3, mut dst, i + 24u64)
+        std.simd.u32x8.store_slice(r4, mut dst, i + 32u64)
+        std.simd.u32x8.store_slice(r5, mut dst, i + 40u64)
+        std.simd.u32x8.store_slice(r6, mut dst, i + 48u64)
+        std.simd.u32x8.store_slice(r7, mut dst, i + 56u64)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(src, i)
+        let v1 = std.simd.u32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.u32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.u32x8.load_slice(src, i + 24u64)
+        let r0 = std.simd.u32x8.rotate_left(v0, rot) & mask_v
+        let r1 = std.simd.u32x8.rotate_left(v1, rot) & mask_v
+        let r2 = std.simd.u32x8.rotate_left(v2, rot) & mask_v
+        let r3 = std.simd.u32x8.rotate_left(v3, rot) & mask_v
+        std.simd.u32x8.store_slice(r0, mut dst, i)
+        std.simd.u32x8.store_slice(r1, mut dst, i + 8u64)
+        std.simd.u32x8.store_slice(r2, mut dst, i + 16u64)
+        std.simd.u32x8.store_slice(r3, mut dst, i + 24u64)
+        i += 32u64
+    }
+    while i + 16u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(src, i)
+        let v1 = std.simd.u32x8.load_slice(src, i + 8u64)
+        let r0 = std.simd.u32x8.rotate_left(v0, rot) & mask_v
+        let r1 = std.simd.u32x8.rotate_left(v1, rot) & mask_v
+        std.simd.u32x8.store_slice(r0, mut dst, i)
+        std.simd.u32x8.store_slice(r1, mut dst, i + 8u64)
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(src, i)
+        let r = std.simd.u32x8.rotate_left(v, rot) & mask_v
+        std.simd.u32x8.store_slice(r, mut dst, i)
+        i += 8u64
+    }
+    while i < n {
+        dst[i] = std.u32.rotate_left(src[i], rot) & mask
+        i += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn dbit_br_ppu_rlwinm_batch_fast_impl(
+    src: [u32],
+    count: u32,
+    sh: u32,
+    mb: u32,
+    me: u32,
+    mut dst: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > src.len() || n > dst.len() {
+        return -1i32
+    }
+    let rot = sh & 31u32
+    let mask = pbit_mask32(mb, me)
+    pbit_rlwinm_batch_core(src, mut dst, n, rot, mask)
+    count.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pbit_emit_clz_pop8(
+    src: [u64],
+    mut out_clz: [u8],
+    mut out_pop: [u8],
+    i: u64,
+) requires i + 8u64 <= src.len()
+    requires i + 8u64 <= out_clz.len()
+    requires i + 8u64 <= out_pop.len() {
+    let w0 = src[i]
+    let w1 = src[i + 1u64]
+    let w2 = src[i + 2u64]
+    let w3 = src[i + 3u64]
+    let w4 = src[i + 4u64]
+    let w5 = src[i + 5u64]
+    let w6 = src[i + 6u64]
+    let w7 = src[i + 7u64]
+    let c0 = std.u64.leading_zeros(w0)
+    let c1 = std.u64.leading_zeros(w1)
+    let c2 = std.u64.leading_zeros(w2)
+    let c3 = std.u64.leading_zeros(w3)
+    let c4 = std.u64.leading_zeros(w4)
+    let c5 = std.u64.leading_zeros(w5)
+    let c6 = std.u64.leading_zeros(w6)
+    let c7 = std.u64.leading_zeros(w7)
+    let clz_packed = c0
+        | (c1 << 8u64)
+        | (c2 << 16u64)
+        | (c3 << 24u64)
+        | (c4 << 32u64)
+        | (c5 << 40u64)
+        | (c6 << 48u64)
+        | (c7 << 56u64)
+    std.bytes.store_u64_le_slice(mut out_clz, i, clz_packed)
+    let pa = std.simd.u64x8.to_array(
+        std.simd.u64x8.popcount(std.simd.u64x8.load_slice(src, i)),
+    )
+    let p0 = pa[0]
+    let p1 = pa[1]
+    let p2 = pa[2]
+    let p3 = pa[3]
+    let p4 = pa[4]
+    let p5 = pa[5]
+    let p6 = pa[6]
+    let p7 = pa[7]
+    let pop_packed = p0
+        | (p1 << 8u64)
+        | (p2 << 16u64)
+        | (p3 << 24u64)
+        | (p4 << 32u64)
+        | (p5 << 40u64)
+        | (p6 << 48u64)
+        | (p7 << 56u64)
+    std.bytes.store_u64_le_slice(mut out_pop, i, pop_packed)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pbit_cntlzd_popcntd_core(
+    src: [u64],
+    mut out_clz: [u8],
+    mut out_pop: [u8],
+    n: u64,
+) requires src.len() >= n && out_clz.len() >= n && out_pop.len() >= n {
+    let i: u64 = 0u64
+    while i + 128u64 <= n {
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 8u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 16u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 24u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 32u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 40u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 48u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 56u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 64u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 72u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 80u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 88u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 96u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 104u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 112u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 120u64)
+        i += 128u64
+    }
+    while i + 64u64 <= n {
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 8u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 16u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 24u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 32u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 40u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 48u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 56u64)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 8u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 16u64)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 24u64)
+        i += 32u64
+    }
+    while i + 16u64 <= n {
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i + 8u64)
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        pbit_emit_clz_pop8(src, mut out_clz, mut out_pop, i)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let w0 = src[i]
+        let w1 = src[i + 1u64]
+        let w2 = src[i + 2u64]
+        let w3 = src[i + 3u64]
+        let c0 = std.u64.leading_zeros(w0).to_u8().to_u32()
+        let c1 = std.u64.leading_zeros(w1).to_u8().to_u32()
+        let c2 = std.u64.leading_zeros(w2).to_u8().to_u32()
+        let c3 = std.u64.leading_zeros(w3).to_u8().to_u32()
+        std.bytes.store_u32_le_slice(
+            mut out_clz,
+            i,
+            c0 | (c1 << 8u32) | (c2 << 16u32) | (c3 << 24u32),
+        )
+        let pa = std.simd.u64x4.to_array(
+            std.simd.u64x4.popcount(std.simd.u64x4.load_slice(src, i)),
+        )
+        let p0 = pa[0].to_u8().to_u32()
+        let p1 = pa[1].to_u8().to_u32()
+        let p2 = pa[2].to_u8().to_u32()
+        let p3 = pa[3].to_u8().to_u32()
+        std.bytes.store_u32_le_slice(
+            mut out_pop,
+            i,
+            p0 | (p1 << 8u32) | (p2 << 16u32) | (p3 << 24u32),
+        )
+        i += 4u64
+    }
+    while i < n {
+        let w = src[i]
+        out_clz[i] = std.u64.leading_zeros(w).to_u8()
+        out_pop[i] = std.u64.popcount(w).to_u8()
+        i += 1u64
+    }
+}
+
+// Batch `cntlzd` / `popcntd` over `count` 64-bit words using portable
+// leading-zero and popcount primitives. Returns count as i32, or -1 on OOB
+// without writing either output slice.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn dbit_br_ppu_cntlzd_popcntd_batch_fast_impl(
+    src: [u64],
+    count: u32,
+    mut out_clz: [u8],
+    mut out_pop: [u8],
+) -> i32 {
+    let n = count.to_u64()
+    if n > src.len() || n > out_clz.len() || n > out_pop.len() {
+        return -1i32
+    }
+    pbit_cntlzd_popcntd_core(src, mut out_clz, mut out_pop, n)
+    count.to_i32()
+}
+
 @c_fn("blood_dbit_f32_to_u16_unorm_batch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn dbit_br_f32_to_u16_unorm_batch_fast(
     src: [f32],
     count: u32,
     mut dst: [u16],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_f32_to_u16_unorm_batch(src, count, mut dst)
+    dbit_br_f32_to_u16_unorm_batch_fast_impl(src, count, mut dst)
 }
 
 @c_fn("blood_dbit_u16_unorm_to_f32_batch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn dbit_br_u16_unorm_to_f32_batch_fast(
     src: [u16],
     count: u32,
     mut dst: [f32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_u16_unorm_to_f32_batch(src, count, mut dst)
+    dbit_br_u16_unorm_to_f32_batch_fast_impl(src, count, mut dst)
 }
 
 @c_fn("blood_dbit_stencil_match_bitmask_fast", signal_safe: true)
+@overflow(wrap)
 pub fn dbit_br_stencil_match_bitmask_fast(
     stencil: [u8],
     count: u32,
@@ -77,7 +768,7 @@ pub fn dbit_br_stencil_match_bitmask_fast(
     read_mask: u8,
     mut out_bits: [u64],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_stencil_match_bitmask(
+    dbit_br_stencil_match_bitmask_fast_impl(
         stencil,
         count,
         ref_val,
@@ -87,13 +778,14 @@ pub fn dbit_br_stencil_match_bitmask_fast(
 }
 
 @c_fn("blood_dbit_r32f_box_downsample_2x2_fast", signal_safe: true)
+@overflow(wrap)
 pub fn dbit_br_r32f_box_downsample_2x2_fast(
     src: [f32],
     src_w: u32,
     src_h: u32,
     mut dst: [f32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_r32f_box_downsample_2x2(src, src_w, src_h, mut dst)
+    dbit_br_r32f_box_downsample_2x2_fast_impl(src, src_w, src_h, mut dst)
 }
 
 @c_fn("blood_dbit_ppu_rlwinm_u32_fast", signal_safe: true)
@@ -114,6 +806,7 @@ pub fn dbit_br_ppu_rlwinm_u32_fast(
 }
 
 @c_fn("blood_dbit_ppu_rlwinm_batch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn dbit_br_ppu_rlwinm_batch_fast(
     src: [u32],
     count: u32,
@@ -122,7 +815,7 @@ pub fn dbit_br_ppu_rlwinm_batch_fast(
     me: u32,
     mut dst: [u32],
 ) -> i32 {
-    ps3_ppu.native_ppu_rlwinm_batch(src, count, sh, mb, me, mut dst)
+    dbit_br_ppu_rlwinm_batch_fast_impl(src, count, sh, mb, me, mut dst)
 }
 
 @c_fn("blood_dbit_ppu_rldicl_u64_fast", signal_safe: true)
@@ -142,13 +835,14 @@ pub fn dbit_br_ppu_rldicr_u64_fast(val: u64, sh: u32, me: u32) -> u64 {
 }
 
 @c_fn("blood_dbit_ppu_cntlzd_popcntd_batch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn dbit_br_ppu_cntlzd_popcntd_batch_fast(
     src: [u64],
     count: u32,
     mut out_clz: [u8],
     mut out_pop: [u8],
 ) -> i32 {
-    ps3_ppu.native_ppu_cntlzd_popcntd_batch(src, count, mut out_clz, mut out_pop)
+    dbit_br_ppu_cntlzd_popcntd_batch_fast_impl(src, count, mut out_clz, mut out_pop)
 }
 
 @c_fn("blood_dbit_elf64_validate_be_fast", signal_safe: true)

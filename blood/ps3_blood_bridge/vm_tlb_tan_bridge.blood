@@ -113,6 +113,1282 @@ pub fn blood_tlbt_vm_dirty_bitset_drain_fast_impl(
     ps3_vm.native_vm_dirty_bitset_drain(mut bitset, total_pages, mut out_vpns, max_out)
 }
 
+// Local inlined kernels (pass-8): SNORM 10_10_10_2 packing ported from
+// ps3_rsx_backend/tangent_frame_fast and SIMD SPU float math ported from
+// ps3_spu/spu_float_math_fast to remove cross-package calls.
+
+priv const TNG_EPSILON: f32 = 1e-12f32
+priv const TNG_SNORM10_MAX: f32 = 511.0f32
+
+// ----------------------------------------------------------------------------
+// Clamp a component to [-1, 1], mapping NaN to 0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tng_sanitize_snorm(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        std.f32.clamp(v, -1.0f32, 1.0f32)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Quantize a component to signed 10-bit SNORM (two's-complement bits, 0..1023).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tng_quantize_snorm10(v: f32) -> u32 {
+    let s = tng_sanitize_snorm(v)
+    let q = std.f32.round(s * TNG_SNORM10_MAX).to_i32()
+    let c: i32 = if q < -511i32 {
+        -511i32
+    } else if q > 511i32 {
+        511i32
+    } else {
+        q
+    }
+    (c & 0x3FFi32).to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// Quantize a component to signed 2-bit SNORM (two's-complement bits, 0..3).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tng_quantize_snorm2(v: f32) -> u32 {
+    let s = tng_sanitize_snorm(v)
+    let q = std.f32.round(s).to_i32()
+    let c: i32 = if q < -1i32 {
+        -1i32
+    } else if q > 1i32 {
+        1i32
+    } else {
+        q
+    }
+    (c & 0x3i32).to_u32()
+}
+
+// Eight-lane tng_sanitize_snorm: NaN -> 0, otherwise clamp to [-1, 1].
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tng_sanitize_snorm_x8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let clamped = std.simd.f32x8.clamp(v, -1.0f32, 1.0f32)
+    std.simd.f32x8.select(v != v, zero, clamped)
+}
+
+// Eight-lane rounding matching std.f32.round for values with |v| < 2^23:
+// truncate with f32->i32, then bump by +/-1 on a half-or-larger fraction.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tng_round_to_i32_x8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let w_i = std.simd.f32x8.to_i32(v)
+    let w_f = std.simd.i32x8.to_f32(w_i)
+    let frac = std.simd.f32x8.sub(v, w_f)
+    let up = frac >= std.simd.f32x8.splat(0.5f32)
+    let down = frac <= std.simd.f32x8.splat(-0.5f32)
+    let plus = std.simd.i32x8.wrapping_add(
+        w_i,
+        std.simd.i32x8.splat(1i32),
+    )
+    let minus = std.simd.i32x8.wrapping_sub(
+        w_i,
+        std.simd.i32x8.splat(1i32),
+    )
+    let rounded_up = std.simd.i32x8.select(up, plus, w_i)
+    std.simd.i32x8.select(down, minus, rounded_up)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn tlbt_br_pack_snorm_10_10_10_2_batch_impl(
+    xyzw: [f32],
+    count: u32,
+    mut out_packed: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 4u64 > xyzw.len() || n > out_packed.len() {
+        return -1i32
+    }
+    let snorm10_v = std.simd.f32x8.splat(TNG_SNORM10_MAX)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let base = i * 4u64
+        let xv = std.simd.f32x8.from_array([
+            xyzw[base],
+            xyzw[base + 4u64],
+            xyzw[base + 8u64],
+            xyzw[base + 12u64],
+            xyzw[base + 16u64],
+            xyzw[base + 20u64],
+            xyzw[base + 24u64],
+            xyzw[base + 28u64],
+        ])
+        let yv = std.simd.f32x8.from_array([
+            xyzw[base + 1u64],
+            xyzw[base + 5u64],
+            xyzw[base + 9u64],
+            xyzw[base + 13u64],
+            xyzw[base + 17u64],
+            xyzw[base + 21u64],
+            xyzw[base + 25u64],
+            xyzw[base + 29u64],
+        ])
+        let zv = std.simd.f32x8.from_array([
+            xyzw[base + 2u64],
+            xyzw[base + 6u64],
+            xyzw[base + 10u64],
+            xyzw[base + 14u64],
+            xyzw[base + 18u64],
+            xyzw[base + 22u64],
+            xyzw[base + 26u64],
+            xyzw[base + 30u64],
+        ])
+        let wv = std.simd.f32x8.from_array([
+            xyzw[base + 3u64],
+            xyzw[base + 7u64],
+            xyzw[base + 11u64],
+            xyzw[base + 15u64],
+            xyzw[base + 19u64],
+            xyzw[base + 23u64],
+            xyzw[base + 27u64],
+            xyzw[base + 31u64],
+        ])
+        let xq = std.simd.i32x8.clamp(
+            tng_round_to_i32_x8(std.simd.f32x8.mul(
+                tng_sanitize_snorm_x8(xv),
+                snorm10_v,
+            )),
+            -511i32,
+            511i32,
+        )
+        let yq = std.simd.i32x8.clamp(
+            tng_round_to_i32_x8(std.simd.f32x8.mul(
+                tng_sanitize_snorm_x8(yv),
+                snorm10_v,
+            )),
+            -511i32,
+            511i32,
+        )
+        let zq = std.simd.i32x8.clamp(
+            tng_round_to_i32_x8(std.simd.f32x8.mul(
+                tng_sanitize_snorm_x8(zv),
+                snorm10_v,
+            )),
+            -511i32,
+            511i32,
+        )
+        let wq = std.simd.i32x8.clamp(
+            tng_round_to_i32_x8(tng_sanitize_snorm_x8(wv)),
+            -1i32,
+            1i32,
+        )
+        let xa = std.simd.i32x8.to_array(xq)
+        let ya = std.simd.i32x8.to_array(yq)
+        let za = std.simd.i32x8.to_array(zq)
+        let wa = std.simd.i32x8.to_array(wq)
+        let words: [u32; 8] = [0u32; 8]
+        let lane: u64 = 0u64
+        while lane < 8u64 {
+            let xl = (xa[lane] & 0x3FFi32).to_u32()
+            let yl = (ya[lane] & 0x3FFi32).to_u32()
+            let zl = (za[lane] & 0x3FFi32).to_u32()
+            let wl = (wa[lane] & 0x3i32).to_u32()
+            words[lane] = (wl << 30u32) | (zl << 20u32) |
+                (yl << 10u32) | xl
+            lane += 1u64
+        }
+        std.simd.u32x8.store_slice(
+            std.simd.u32x8.from_array(words),
+            mut out_packed,
+            i,
+        )
+        i += 8u64
+    }
+    while i < n {
+        let base = i * 4u64
+        let x10 = tng_quantize_snorm10(xyzw[base])
+        let y10 = tng_quantize_snorm10(xyzw[base + 1u64])
+        let z10 = tng_quantize_snorm10(xyzw[base + 2u64])
+        let w2 = tng_quantize_snorm2(xyzw[base + 3u64])
+        out_packed[i] = (w2 << 30u32) | (z10 << 20u32) | (y10 << 10u32) | x10
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD bit-cast helpers
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    std.simd.f32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_i32x4_to_u32x4(v: simd<i32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.i32x4.store(v, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_u32x4_to_i32x4(v: simd<u32, 4>) -> simd<i32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    std.simd.i32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_f32x8_to_u32x8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.f32x8.store(v, mut tmp, 0u64)
+    std.simd.u32x8.load(tmp, 0u64)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_u32x8_to_f32x8(v: simd<u32, 8>) -> simd<f32, 8> {
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(v, mut tmp, 0u64)
+    std.simd.f32x8.load(tmp, 0u64)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_i32x8_to_u32x8(v: simd<i32, 8>) -> simd<u32, 8> {
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store(v, mut tmp, 0u64)
+    std.simd.u32x8.load(tmp, 0u64)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_u32x8_to_i32x8(v: simd<u32, 8>) -> simd<i32, 8> {
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(v, mut tmp, 0u64)
+    std.simd.i32x8.load(tmp, 0u64)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_load_f32_tail(src: [f32], i: u64, rem: u64, pad: f32) -> simd<f32, 4> {
+    let tail: [f32; 4] = [pad, pad, pad, pad]
+    tail[0] = src[i]
+    if rem > 1u64 {
+        tail[1] = src[i + 1u64]
+    }
+    if rem > 2u64 {
+        tail[2] = src[i + 2u64]
+    }
+    std.simd.f32x4.from_array(tail)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_load_i32_tail(src: [i32], i: u64, rem: u64) -> simd<i32, 4> {
+    let tail: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+    tail[0] = src[i]
+    if rem > 1u64 {
+        tail[1] = src[i + 1u64]
+    }
+    if rem > 2u64 {
+        tail[2] = src[i + 2u64]
+    }
+    std.simd.i32x4.from_array(tail)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn spu_fm_store_f32_tail(
+    mut dst: [f32],
+    i: u64,
+    rem: u64,
+    out: [f32; 4],
+) {
+    dst[i] = out[0]
+    if rem > 1u64 {
+        dst[i + 1u64] = out[1]
+    }
+    if rem > 2u64 {
+        dst[i + 2u64] = out[2]
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn spu_fm_store_i32_tail(
+    mut dst: [i32],
+    i: u64,
+    rem: u64,
+    out: [i32; 4],
+) {
+    dst[i] = out[0]
+    if rem > 1u64 {
+        dst[i + 1u64] = out[1]
+    }
+    if rem > 2u64 {
+        dst[i + 2u64] = out[2]
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Reciprocal (1/x) with SPU zero clamping
+//
+// Fast bit-level reciprocal seed (magic 0x7EF311C3 on the normalized mantissa
+// in [1,2)) refined by three Newton-Raphson iterations.  Exponent handling is
+// exact: subnormal inputs are normalized by 2^24, results whose biased
+// exponent overflows saturate to +-FLT_MAX, and the two subnormal result bins
+// use round-to-nearest-even mantissa shifts.
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_rcp_x4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let bits = spu_fm_f32x4_to_u32x4(v)
+    let exp = (bits >> 23u32) & std.simd.u32x4.splat(0xFFu32)
+    let is_nonfinite = exp == std.simd.u32x4.splat(0xFFu32)
+    let san_bits = std.simd.u32x4.select(
+        is_nonfinite,
+        (bits & std.simd.u32x4.splat(0x80000000u32)) | std.simd.u32x4.splat(0x7F7FFFFFu32),
+        bits,
+    )
+    let abs_bits = san_bits & std.simd.u32x4.splat(0x7FFFFFFFu32)
+    let is_zero = abs_bits == std.simd.u32x4.splat(0u32)
+    let is_sub = abs_bits < std.simd.u32x4.splat(0x00800000u32)
+
+    // Normalize subnormal inputs by 2^24 so exponent extraction sees a normal.
+    let x_san = spu_fm_u32x4_to_f32x4(san_bits)
+    let y = std.simd.f32x4.select(
+        is_sub,
+        std.simd.f32x4.mul(x_san, std.simd.f32x4.splat(16777216.0f32)),
+        x_san,
+    )
+    let yb = spu_fm_f32x4_to_u32x4(y)
+    let exp_y = (yb >> 23u32) & std.simd.u32x4.splat(0xFFu32)
+    let sub24 = std.simd.u32x4.select(
+        is_sub,
+        std.simd.u32x4.splat(24u32),
+        std.simd.u32x4.splat(0u32),
+    )
+
+    // Reduce to mantissa m in [1,2), then fast reciprocal + 3 NR iterations.
+    let mb = (yb & std.simd.u32x4.splat(0x007FFFFFu32)) | std.simd.u32x4.splat(0x3F800000u32)
+    let m = spu_fm_u32x4_to_f32x4(mb)
+    let seed_bits = std.simd.u32x4.wrapping_sub(
+        std.simd.u32x4.splat(0x7EF311C3u32),
+        mb,
+    )
+    let y0 = spu_fm_u32x4_to_f32x4(seed_bits)
+    let neg_m = std.simd.f32x4.neg(m)
+    let two = std.simd.f32x4.splat(2.0f32)
+    let y1 = std.simd.f32x4.mul(y0, std.simd.f32x4.fma(neg_m, y0, two))
+    let y2 = std.simd.f32x4.mul(y1, std.simd.f32x4.fma(neg_m, y1, two))
+    let r = std.simd.f32x4.mul(y2, std.simd.f32x4.fma(neg_m, y2, two))
+
+    // Recombine exponent: result biased exponent E = r_exp + 127 + sub24 - exp_y.
+    // Keep E offset by +256 so all comparisons stay unsigned.
+    let rb = spu_fm_f32x4_to_u32x4(r)
+    let frac = rb & std.simd.u32x4.splat(0x007FFFFFu32)
+    let r_exp = (rb >> 23u32) & std.simd.u32x4.splat(0xFFu32)
+    let e_off = std.simd.u32x4.wrapping_sub(
+        std.simd.u32x4.wrapping_add(
+            std.simd.u32x4.wrapping_add(r_exp, std.simd.u32x4.splat(383u32)),
+            sub24,
+        ),
+        exp_y,
+    )
+
+    // Subnormal result rounding for E == 0 (divide significand by 2) and
+    // E == -1 (divide significand by 4), both round-to-nearest-even.
+    let full = frac | std.simd.u32x4.splat(0x00800000u32)
+    let q1 = full >> 1u32
+    let sub0 = std.simd.u32x4.wrapping_add(
+        q1,
+        (full & std.simd.u32x4.splat(1u32)) & (q1 & std.simd.u32x4.splat(1u32)),
+    )
+    let q2 = full >> 2u32
+    let rem2 = full & std.simd.u32x4.splat(3u32)
+    let inc2 = std.simd.u32x4.select(
+        rem2 > std.simd.u32x4.splat(2u32),
+        std.simd.u32x4.splat(1u32),
+        std.simd.u32x4.select(
+            rem2 == std.simd.u32x4.splat(2u32),
+            q2 & std.simd.u32x4.splat(1u32),
+            std.simd.u32x4.splat(0u32),
+        ),
+    )
+    let sub_m1 = std.simd.u32x4.wrapping_add(q2, inc2)
+
+    let sign = san_bits & std.simd.u32x4.splat(0x80000000u32)
+    let sat_bits = sign | std.simd.u32x4.splat(0x7F7FFFFFu32)
+    let normal_exp = std.simd.u32x4.wrapping_sub(e_off, std.simd.u32x4.splat(256u32))
+    let normal_bits = sign | (normal_exp << 23u32) | frac
+    let bits_sub0 = sign | sub0
+    let bits_subm1 = sign | sub_m1
+
+    let res_bits = std.simd.u32x4.select(
+        e_off >= std.simd.u32x4.splat(511u32),
+        sat_bits,
+        std.simd.u32x4.select(
+            e_off >= std.simd.u32x4.splat(257u32),
+            normal_bits,
+            std.simd.u32x4.select(
+                e_off == std.simd.u32x4.splat(256u32),
+                bits_sub0,
+                std.simd.u32x4.select(
+                    e_off == std.simd.u32x4.splat(255u32),
+                    bits_subm1,
+                    std.simd.u32x4.splat(0u32),
+                ),
+            ),
+        ),
+    )
+    let final_bits = std.simd.u32x4.select(is_zero, sat_bits, res_bits)
+    spu_fm_u32x4_to_f32x4(final_bits)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_rcp_x8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let bits = spu_fm_f32x8_to_u32x8(v)
+    let exp = (bits >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)
+    let is_nonfinite = exp == std.simd.u32x8.splat(0xFFu32)
+    let san_bits = std.simd.u32x8.select(
+        is_nonfinite,
+        (bits & std.simd.u32x8.splat(0x80000000u32)) | std.simd.u32x8.splat(0x7F7FFFFFu32),
+        bits,
+    )
+    let abs_bits = san_bits & std.simd.u32x8.splat(0x7FFFFFFFu32)
+    let is_zero = abs_bits == std.simd.u32x8.splat(0u32)
+    let is_sub = abs_bits < std.simd.u32x8.splat(0x00800000u32)
+
+    let x_san = spu_fm_u32x8_to_f32x8(san_bits)
+    let y = std.simd.f32x8.select(
+        is_sub,
+        std.simd.f32x8.mul(x_san, std.simd.f32x8.splat(16777216.0f32)),
+        x_san,
+    )
+    let yb = spu_fm_f32x8_to_u32x8(y)
+    let exp_y = (yb >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)
+    let sub24 = std.simd.u32x8.select(
+        is_sub,
+        std.simd.u32x8.splat(24u32),
+        std.simd.u32x8.splat(0u32),
+    )
+
+    let mb = (yb & std.simd.u32x8.splat(0x007FFFFFu32)) | std.simd.u32x8.splat(0x3F800000u32)
+    let m = spu_fm_u32x8_to_f32x8(mb)
+    let seed_bits = std.simd.u32x8.wrapping_sub(
+        std.simd.u32x8.splat(0x7EF311C3u32),
+        mb,
+    )
+    let y0 = spu_fm_u32x8_to_f32x8(seed_bits)
+    let neg_m = std.simd.f32x8.neg(m)
+    let two = std.simd.f32x8.splat(2.0f32)
+    let y1 = std.simd.f32x8.mul(y0, std.simd.f32x8.fma(neg_m, y0, two))
+    let y2 = std.simd.f32x8.mul(y1, std.simd.f32x8.fma(neg_m, y1, two))
+    let r = std.simd.f32x8.mul(y2, std.simd.f32x8.fma(neg_m, y2, two))
+
+    let rb = spu_fm_f32x8_to_u32x8(r)
+    let frac = rb & std.simd.u32x8.splat(0x007FFFFFu32)
+    let r_exp = (rb >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)
+    let e_off = std.simd.u32x8.wrapping_sub(
+        std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.wrapping_add(r_exp, std.simd.u32x8.splat(383u32)),
+            sub24,
+        ),
+        exp_y,
+    )
+
+    let full = frac | std.simd.u32x8.splat(0x00800000u32)
+    let q1 = full >> std.simd.u32x8.splat(1u32)
+    let sub0 = std.simd.u32x8.wrapping_add(
+        q1,
+        (full & std.simd.u32x8.splat(1u32)) & (q1 & std.simd.u32x8.splat(1u32)),
+    )
+    let q2 = full >> std.simd.u32x8.splat(2u32)
+    let rem2 = full & std.simd.u32x8.splat(3u32)
+    let inc2 = std.simd.u32x8.select(
+        rem2 > std.simd.u32x8.splat(2u32),
+        std.simd.u32x8.splat(1u32),
+        std.simd.u32x8.select(
+            rem2 == std.simd.u32x8.splat(2u32),
+            q2 & std.simd.u32x8.splat(1u32),
+            std.simd.u32x8.splat(0u32),
+        ),
+    )
+    let sub_m1 = std.simd.u32x8.wrapping_add(q2, inc2)
+
+    let sign = san_bits & std.simd.u32x8.splat(0x80000000u32)
+    let sat_bits = sign | std.simd.u32x8.splat(0x7F7FFFFFu32)
+    let normal_exp = std.simd.u32x8.wrapping_sub(e_off, std.simd.u32x8.splat(256u32))
+    let normal_bits = sign | (normal_exp << std.simd.u32x8.splat(23u32)) | frac
+    let bits_sub0 = sign | sub0
+    let bits_subm1 = sign | sub_m1
+
+    let res_bits = std.simd.u32x8.select(
+        e_off >= std.simd.u32x8.splat(511u32),
+        sat_bits,
+        std.simd.u32x8.select(
+            e_off >= std.simd.u32x8.splat(257u32),
+            normal_bits,
+            std.simd.u32x8.select(
+                e_off == std.simd.u32x8.splat(256u32),
+                bits_sub0,
+                std.simd.u32x8.select(
+                    e_off == std.simd.u32x8.splat(255u32),
+                    bits_subm1,
+                    std.simd.u32x8.splat(0u32),
+                ),
+            ),
+        ),
+    )
+    let final_bits = std.simd.u32x8.select(is_zero, sat_bits, res_bits)
+    spu_fm_u32x8_to_f32x8(final_bits)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn tlbt_br_spu_rcp_nr_batch_f32x4_impl(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if src.len() < n || dst.len() < n {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+        let v4 = std.simd.f32x8.load_slice(src, i + 32u64)
+        let v5 = std.simd.f32x8.load_slice(src, i + 40u64)
+        let v6 = std.simd.f32x8.load_slice(src, i + 48u64)
+        let v7 = std.simd.f32x8.load_slice(src, i + 56u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v0), mut dst, i)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v1), mut dst, i + 8u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v2), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v3), mut dst, i + 24u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v4), mut dst, i + 32u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v5), mut dst, i + 40u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v6), mut dst, i + 48u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v7), mut dst, i + 56u64)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v0), mut dst, i)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v1), mut dst, i + 8u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v2), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v3), mut dst, i + 24u64)
+        i += 32u64
+    }
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(spu_fm_rcp_x8(v), mut dst, i)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(src, i)
+        std.simd.f32x4.store_slice(spu_fm_rcp_x4(v), mut dst, i)
+        i += 4u64
+    }
+    if i < n {
+        let rem = n - i
+        let v = spu_fm_load_f32_tail(src, i, rem, 1.0f32)
+        let out = std.simd.f32x4.to_array(spu_fm_rcp_x4(v))
+        spu_fm_store_f32_tail(mut dst, i, rem, out)
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Inverse square root (1/sqrt(|x|)) with SPU zero clamping
+//
+// The input magnitude is reduced to z in [1,4) with an exact power-of-two
+// exponent split, seeded with a degree-3 minimax polynomial, and refined with
+// two Newton-Raphson iterations.  The result exponent is then restored; every
+// nonzero f32 magnitude has a normal f32 inverse square root.
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_rsqrt_x4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let raw = spu_fm_f32x4_to_u32x4(v)
+    let abs_bits = raw & std.simd.u32x4.splat(0x7FFFFFFFu32)
+    let exp0 = (abs_bits >> 23u32) & std.simd.u32x4.splat(0xFFu32)
+    let san_bits = std.simd.u32x4.select(
+        exp0 == std.simd.u32x4.splat(0xFFu32),
+        std.simd.u32x4.splat(0x7F7FFFFFu32),
+        abs_bits,
+    )
+    let is_zero = san_bits == std.simd.u32x4.splat(0u32)
+    let is_sub = san_bits < std.simd.u32x4.splat(0x00800000u32)
+
+    // Normalize subnormal magnitudes by 2^24 (compensated in the exponent).
+    let x_san = spu_fm_u32x4_to_f32x4(san_bits)
+    let y = std.simd.f32x4.select(
+        is_sub,
+        std.simd.f32x4.mul(x_san, std.simd.f32x4.splat(16777216.0f32)),
+        x_san,
+    )
+    let yb = spu_fm_f32x4_to_u32x4(y)
+    let exp_y = (yb >> 23u32) & std.simd.u32x4.splat(0xFFu32)
+    let sub24 = std.simd.u32x4.select(
+        is_sub,
+        std.simd.u32x4.splat(24u32),
+        std.simd.u32x4.splat(0u32),
+    )
+
+    // e = exp_y - 127 - sub24, kept offset by +256 (E_off) so parity,
+    // floor-halving and exponent restoration stay unsigned.
+    let e_off = std.simd.u32x4.wrapping_sub(
+        std.simd.u32x4.wrapping_add(exp_y, std.simd.u32x4.splat(129u32)),
+        sub24,
+    )
+    let parity = e_off & std.simd.u32x4.splat(1u32)
+    let is_odd = parity != std.simd.u32x4.splat(0u32)
+    let k_plus_128 = (std.simd.u32x4.wrapping_sub(e_off, parity)) >> 1u32
+
+    let mb = (yb & std.simd.u32x4.splat(0x007FFFFFu32)) | std.simd.u32x4.splat(0x3F800000u32)
+    let m = spu_fm_u32x4_to_f32x4(mb)
+    let z = std.simd.f32x4.select(
+        is_odd,
+        std.simd.f32x4.mul(m, std.simd.f32x4.splat(2.0f32)),
+        m,
+    )
+
+    // Fast-InvSqrt seed: degree-3 minimax polynomial for 1/sqrt(z), z in [1,4).
+    let c0 = std.simd.f32x4.splat(1.5371655f32)
+    let c1 = std.simd.f32x4.splat(-0.71163493f32)
+    let c2 = std.simd.f32x4.splat(0.18317261f32)
+    let c3 = std.simd.f32x4.splat(-0.017561692f32)
+    let s0 = std.simd.f32x4.fma(c3, z, c2)
+    let s1 = std.simd.f32x4.fma(s0, z, c1)
+    let seed = std.simd.f32x4.fma(s1, z, c0)
+
+    // Two Newton-Raphson iterations: y = y * (1.5 - 0.5*z*y*y).
+    let neg_half_z = std.simd.f32x4.neg(std.simd.f32x4.mul(z, std.simd.f32x4.splat(0.5f32)))
+    let one_half = std.simd.f32x4.splat(1.5f32)
+    let t1 = std.simd.f32x4.mul(seed, seed)
+    let r1 = std.simd.f32x4.mul(seed, std.simd.f32x4.fma(neg_half_z, t1, one_half))
+    let t2 = std.simd.f32x4.mul(r1, r1)
+    let r = std.simd.f32x4.mul(r1, std.simd.f32x4.fma(neg_half_z, t2, one_half))
+
+    // Restore exponent: res_exp = r_exp + 128 - (k + 128) = r_exp - k.
+    let rb = spu_fm_f32x4_to_u32x4(r)
+    let r_exp = (rb >> 23u32) & std.simd.u32x4.splat(0xFFu32)
+    let res_exp = std.simd.u32x4.wrapping_sub(
+        std.simd.u32x4.wrapping_add(r_exp, std.simd.u32x4.splat(128u32)),
+        k_plus_128,
+    )
+    let res_bits = (rb & std.simd.u32x4.splat(0x007FFFFFu32)) | (res_exp << 23u32)
+    let final_bits = std.simd.u32x4.select(
+        is_zero,
+        std.simd.u32x4.splat(0x7F7FFFFFu32),
+        res_bits,
+    )
+    spu_fm_u32x4_to_f32x4(final_bits)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_rsqrt_x8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let raw = spu_fm_f32x8_to_u32x8(v)
+    let abs_bits = raw & std.simd.u32x8.splat(0x7FFFFFFFu32)
+    let exp0 = (abs_bits >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)
+    let san_bits = std.simd.u32x8.select(
+        exp0 == std.simd.u32x8.splat(0xFFu32),
+        std.simd.u32x8.splat(0x7F7FFFFFu32),
+        abs_bits,
+    )
+    let is_zero = san_bits == std.simd.u32x8.splat(0u32)
+    let is_sub = san_bits < std.simd.u32x8.splat(0x00800000u32)
+
+    let x_san = spu_fm_u32x8_to_f32x8(san_bits)
+    let y = std.simd.f32x8.select(
+        is_sub,
+        std.simd.f32x8.mul(x_san, std.simd.f32x8.splat(16777216.0f32)),
+        x_san,
+    )
+    let yb = spu_fm_f32x8_to_u32x8(y)
+    let exp_y = (yb >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)
+    let sub24 = std.simd.u32x8.select(
+        is_sub,
+        std.simd.u32x8.splat(24u32),
+        std.simd.u32x8.splat(0u32),
+    )
+
+    let e_off = std.simd.u32x8.wrapping_sub(
+        std.simd.u32x8.wrapping_add(exp_y, std.simd.u32x8.splat(129u32)),
+        sub24,
+    )
+    let parity = e_off & std.simd.u32x8.splat(1u32)
+    let is_odd = parity != std.simd.u32x8.splat(0u32)
+    let k_plus_128 = (std.simd.u32x8.wrapping_sub(e_off, parity)) >> std.simd.u32x8.splat(1u32)
+
+    let mb = (yb & std.simd.u32x8.splat(0x007FFFFFu32)) | std.simd.u32x8.splat(0x3F800000u32)
+    let m = spu_fm_u32x8_to_f32x8(mb)
+    let z = std.simd.f32x8.select(
+        is_odd,
+        std.simd.f32x8.mul(m, std.simd.f32x8.splat(2.0f32)),
+        m,
+    )
+
+    let c0 = std.simd.f32x8.splat(1.5371655f32)
+    let c1 = std.simd.f32x8.splat(-0.71163493f32)
+    let c2 = std.simd.f32x8.splat(0.18317261f32)
+    let c3 = std.simd.f32x8.splat(-0.017561692f32)
+    let s0 = std.simd.f32x8.fma(c3, z, c2)
+    let s1 = std.simd.f32x8.fma(s0, z, c1)
+    let seed = std.simd.f32x8.fma(s1, z, c0)
+
+    let neg_half_z = std.simd.f32x8.neg(std.simd.f32x8.mul(z, std.simd.f32x8.splat(0.5f32)))
+    let one_half = std.simd.f32x8.splat(1.5f32)
+    let t1 = std.simd.f32x8.mul(seed, seed)
+    let r1 = std.simd.f32x8.mul(seed, std.simd.f32x8.fma(neg_half_z, t1, one_half))
+    let t2 = std.simd.f32x8.mul(r1, r1)
+    let r = std.simd.f32x8.mul(r1, std.simd.f32x8.fma(neg_half_z, t2, one_half))
+
+    let rb = spu_fm_f32x8_to_u32x8(r)
+    let r_exp = (rb >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)
+    let res_exp = std.simd.u32x8.wrapping_sub(
+        std.simd.u32x8.wrapping_add(r_exp, std.simd.u32x8.splat(128u32)),
+        k_plus_128,
+    )
+    let res_bits = (rb & std.simd.u32x8.splat(0x007FFFFFu32))
+        | (res_exp << std.simd.u32x8.splat(23u32))
+    let final_bits = std.simd.u32x8.select(
+        is_zero,
+        std.simd.u32x8.splat(0x7F7FFFFFu32),
+        res_bits,
+    )
+    spu_fm_u32x8_to_f32x8(final_bits)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn tlbt_br_spu_rsqrt_nr_batch_f32x4_impl(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if src.len() < n || dst.len() < n {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+        let v4 = std.simd.f32x8.load_slice(src, i + 32u64)
+        let v5 = std.simd.f32x8.load_slice(src, i + 40u64)
+        let v6 = std.simd.f32x8.load_slice(src, i + 48u64)
+        let v7 = std.simd.f32x8.load_slice(src, i + 56u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v0), mut dst, i)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v1), mut dst, i + 8u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v2), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v3), mut dst, i + 24u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v4), mut dst, i + 32u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v5), mut dst, i + 40u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v6), mut dst, i + 48u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v7), mut dst, i + 56u64)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v0), mut dst, i)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v1), mut dst, i + 8u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v2), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v3), mut dst, i + 24u64)
+        i += 32u64
+    }
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(spu_fm_rsqrt_x8(v), mut dst, i)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(src, i)
+        std.simd.f32x4.store_slice(spu_fm_rsqrt_x4(v), mut dst, i)
+        i += 4u64
+    }
+    if i < n {
+        let rem = n - i
+        let v = spu_fm_load_f32_tail(src, i, rem, 1.0f32)
+        let out = std.simd.f32x4.to_array(spu_fm_rsqrt_x4(v))
+        spu_fm_store_f32_tail(mut dst, i, rem, out)
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. cflts: float * 2^scale_exp -> saturating signed i32
+//
+// Power-of-two scaling is exact in f32 (split into two factors for
+// scale_exp > 127).  Saturation, truncation toward zero and NaN -> 0 then
+// come directly from the portable f32 -> i32 conversion.
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_cflts_saturate_x4(v: simd<f32, 4>) -> simd<i32, 4> {
+    let bits = spu_fm_f32x4_to_u32x4(v)
+    let exp = (bits >> 23u32) & std.simd.u32x4.splat(0xFFu32)
+    let mant = bits & std.simd.u32x4.splat(0x007FFFFFu32)
+    let is_nan = (exp == std.simd.u32x4.splat(0xFFu32))
+        & (mant != std.simd.u32x4.splat(0u32))
+    let is_zero = (bits & std.simd.u32x4.splat(0x7FFFFFFFu32)) == std.simd.u32x4.splat(0u32)
+    let is_neg = (bits & std.simd.u32x4.splat(0x80000000u32)) != std.simd.u32x4.splat(0u32)
+    let sat = std.simd.u32x4.select(
+        is_neg,
+        std.simd.u32x4.splat(0x80000000u32),
+        std.simd.u32x4.splat(0x7FFFFFFFu32),
+    )
+    let res_bits = std.simd.u32x4.select(
+        is_zero | is_nan,
+        std.simd.u32x4.splat(0u32),
+        sat,
+    )
+    spu_fm_u32x4_to_i32x4(res_bits)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_cflts_saturate_x8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let bits = spu_fm_f32x8_to_u32x8(v)
+    let exp = (bits >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)
+    let mant = bits & std.simd.u32x8.splat(0x007FFFFFu32)
+    let is_nan = (exp == std.simd.u32x8.splat(0xFFu32))
+        & (mant != std.simd.u32x8.splat(0u32))
+    let is_zero = (bits & std.simd.u32x8.splat(0x7FFFFFFFu32)) == std.simd.u32x8.splat(0u32)
+    let is_neg = (bits & std.simd.u32x8.splat(0x80000000u32)) != std.simd.u32x8.splat(0u32)
+    let sat = std.simd.u32x8.select(
+        is_neg,
+        std.simd.u32x8.splat(0x80000000u32),
+        std.simd.u32x8.splat(0x7FFFFFFFu32),
+    )
+    let res_bits = std.simd.u32x8.select(
+        is_zero | is_nan,
+        std.simd.u32x8.splat(0u32),
+        sat,
+    )
+    spu_fm_u32x8_to_i32x8(res_bits)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_cflts_scaled_x4(v: simd<f32, 4>, lo: simd<f32, 4>, hi: simd<f32, 4>) -> simd<i32, 4> {
+    let scaled = std.simd.f32x4.mul(std.simd.f32x4.mul(v, lo), hi)
+    std.simd.f32x4.to_i32(scaled)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_cflts_scaled_x8(v: simd<f32, 8>, lo: simd<f32, 8>, hi: simd<f32, 8>) -> simd<i32, 8> {
+    let scaled = std.simd.f32x8.mul(std.simd.f32x8.mul(v, lo), hi)
+    std.simd.f32x8.to_i32(scaled)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn tlbt_br_spu_cflts_batch_impl(
+    src: [f32],
+    scale_exp: u32,
+    mut dst_i32: [i32],
+    count: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if src.len() < n || dst_i32.len() < n {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    if scale_exp >= 180u32 {
+        while i + 64u64 <= n {
+            let v0 = std.simd.f32x8.load_slice(src, i)
+            let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+            let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+            let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+            let v4 = std.simd.f32x8.load_slice(src, i + 32u64)
+            let v5 = std.simd.f32x8.load_slice(src, i + 40u64)
+            let v6 = std.simd.f32x8.load_slice(src, i + 48u64)
+            let v7 = std.simd.f32x8.load_slice(src, i + 56u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v0), mut dst_i32, i)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v1), mut dst_i32, i + 8u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v2), mut dst_i32, i + 16u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v3), mut dst_i32, i + 24u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v4), mut dst_i32, i + 32u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v5), mut dst_i32, i + 40u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v6), mut dst_i32, i + 48u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v7), mut dst_i32, i + 56u64)
+            i += 64u64
+        }
+        while i + 32u64 <= n {
+            let v0 = std.simd.f32x8.load_slice(src, i)
+            let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+            let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+            let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v0), mut dst_i32, i)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v1), mut dst_i32, i + 8u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v2), mut dst_i32, i + 16u64)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v3), mut dst_i32, i + 24u64)
+            i += 32u64
+        }
+        while i + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(src, i)
+            std.simd.i32x8.store_slice(spu_fm_cflts_saturate_x8(v), mut dst_i32, i)
+            i += 8u64
+        }
+        while i + 4u64 <= n {
+            let v = std.simd.f32x4.load_slice(src, i)
+            std.simd.i32x4.store_slice(spu_fm_cflts_saturate_x4(v), mut dst_i32, i)
+            i += 4u64
+        }
+        if i < n {
+            let rem = n - i
+            let v = spu_fm_load_f32_tail(src, i, rem, 0.0f32)
+            let out = std.simd.i32x4.to_array(spu_fm_cflts_saturate_x4(v))
+            spu_fm_store_i32_tail(mut dst_i32, i, rem, out)
+        }
+        return count.to_i32()
+    }
+
+    let lo_bits: u32 = if scale_exp <= 127u32 {
+        0x3F800000u32
+    } else {
+        0x7F000000u32
+    }
+    let hi_bits: u32 = if scale_exp <= 127u32 {
+        (scale_exp + 127u32) << 23u32
+    } else {
+        scale_exp << 23u32
+    }
+    let lo = std.simd.f32x8.splat(std.f32.from_bits(lo_bits))
+    let hi = std.simd.f32x8.splat(std.f32.from_bits(hi_bits))
+    while i + 64u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+        let v4 = std.simd.f32x8.load_slice(src, i + 32u64)
+        let v5 = std.simd.f32x8.load_slice(src, i + 40u64)
+        let v6 = std.simd.f32x8.load_slice(src, i + 48u64)
+        let v7 = std.simd.f32x8.load_slice(src, i + 56u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v0, lo, hi), mut dst_i32, i)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v1, lo, hi), mut dst_i32, i + 8u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v2, lo, hi), mut dst_i32, i + 16u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v3, lo, hi), mut dst_i32, i + 24u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v4, lo, hi), mut dst_i32, i + 32u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v5, lo, hi), mut dst_i32, i + 40u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v6, lo, hi), mut dst_i32, i + 48u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v7, lo, hi), mut dst_i32, i + 56u64)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v0, lo, hi), mut dst_i32, i)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v1, lo, hi), mut dst_i32, i + 8u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v2, lo, hi), mut dst_i32, i + 16u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v3, lo, hi), mut dst_i32, i + 24u64)
+        i += 32u64
+    }
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        std.simd.i32x8.store_slice(spu_fm_cflts_scaled_x8(v, lo, hi), mut dst_i32, i)
+        i += 8u64
+    }
+    let lo4 = std.simd.f32x4.splat(std.f32.from_bits(lo_bits))
+    let hi4 = std.simd.f32x4.splat(std.f32.from_bits(hi_bits))
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(src, i)
+        std.simd.i32x4.store_slice(spu_fm_cflts_scaled_x4(v, lo4, hi4), mut dst_i32, i)
+        i += 4u64
+    }
+    if i < n {
+        let rem = n - i
+        let v = spu_fm_load_f32_tail(src, i, rem, 0.0f32)
+        let out = std.simd.i32x4.to_array(spu_fm_cflts_scaled_x4(v, lo4, hi4))
+        spu_fm_store_i32_tail(mut dst_i32, i, rem, out)
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. csflt: signed i32 -> float * 2^-scale_exp
+//
+// Converting i32 to f64 (exact), scaling by an exact f64 power of two, and
+// converting to f32 once gives a single round-to-nearest-even result even when
+// the destination is subnormal.  For scale_exp >= 181 every nonzero input
+// underflows to signed zero.
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_csflt_x4(v: simd<i32, 4>, scale: f64) -> simd<f32, 4> {
+    let a = std.simd.i32x4.to_array(v)
+    let scaled = std.simd.f64x4.mul(
+        std.simd.f64x4.from_array([
+            a[0].to_f64(),
+            a[1].to_f64(),
+            a[2].to_f64(),
+            a[3].to_f64(),
+        ]),
+        std.simd.f64x4.splat(scale),
+    )
+    let q = std.simd.f64x4.to_array(scaled)
+    std.simd.f32x4.from_array([
+        q[0].to_f32(),
+        q[1].to_f32(),
+        q[2].to_f32(),
+        q[3].to_f32(),
+    ])
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_csflt_x8(v: simd<i32, 8>, scale: f64) -> simd<f32, 8> {
+    let a = std.simd.i32x8.to_array(v)
+    let scale_v = std.simd.f64x4.splat(scale)
+    let lo = std.simd.f64x4.mul(
+        std.simd.f64x4.from_array([
+            a[0].to_f64(),
+            a[1].to_f64(),
+            a[2].to_f64(),
+            a[3].to_f64(),
+        ]),
+        scale_v,
+    )
+    let hi = std.simd.f64x4.mul(
+        std.simd.f64x4.from_array([
+            a[4].to_f64(),
+            a[5].to_f64(),
+            a[6].to_f64(),
+            a[7].to_f64(),
+        ]),
+        scale_v,
+    )
+    let l = std.simd.f64x4.to_array(lo)
+    let h = std.simd.f64x4.to_array(hi)
+    std.simd.f32x8.from_array([
+        l[0].to_f32(),
+        l[1].to_f32(),
+        l[2].to_f32(),
+        l[3].to_f32(),
+        h[0].to_f32(),
+        h[1].to_f32(),
+        h[2].to_f32(),
+        h[3].to_f32(),
+    ])
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_csflt_underflow_x4(v: simd<i32, 4>) -> simd<f32, 4> {
+    let u = spu_fm_i32x4_to_u32x4(v)
+    let sign_bits = u & std.simd.u32x4.splat(0x80000000u32)
+    spu_fm_u32x4_to_f32x4(sign_bits)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_csflt_underflow_x8(v: simd<i32, 8>) -> simd<f32, 8> {
+    let u = spu_fm_i32x8_to_u32x8(v)
+    let sign_bits = u & std.simd.u32x8.splat(0x80000000u32)
+    spu_fm_u32x8_to_f32x8(sign_bits)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn tlbt_br_spu_csflt_batch_impl(
+    src_i32: [i32],
+    scale_exp: u32,
+    mut dst: [f32],
+    count: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if src_i32.len() < n || dst.len() < n {
+        return -1i32
+    }
+    if scale_exp >= 181u32 {
+        let i: u64 = 0u64
+        while i + 64u64 <= n {
+            let v0 = std.simd.i32x8.load_slice(src_i32, i)
+            let v1 = std.simd.i32x8.load_slice(src_i32, i + 8u64)
+            let v2 = std.simd.i32x8.load_slice(src_i32, i + 16u64)
+            let v3 = std.simd.i32x8.load_slice(src_i32, i + 24u64)
+            let v4 = std.simd.i32x8.load_slice(src_i32, i + 32u64)
+            let v5 = std.simd.i32x8.load_slice(src_i32, i + 40u64)
+            let v6 = std.simd.i32x8.load_slice(src_i32, i + 48u64)
+            let v7 = std.simd.i32x8.load_slice(src_i32, i + 56u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v0), mut dst, i)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v1), mut dst, i + 8u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v2), mut dst, i + 16u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v3), mut dst, i + 24u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v4), mut dst, i + 32u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v5), mut dst, i + 40u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v6), mut dst, i + 48u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v7), mut dst, i + 56u64)
+            i += 64u64
+        }
+        while i + 32u64 <= n {
+            let v0 = std.simd.i32x8.load_slice(src_i32, i)
+            let v1 = std.simd.i32x8.load_slice(src_i32, i + 8u64)
+            let v2 = std.simd.i32x8.load_slice(src_i32, i + 16u64)
+            let v3 = std.simd.i32x8.load_slice(src_i32, i + 24u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v0), mut dst, i)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v1), mut dst, i + 8u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v2), mut dst, i + 16u64)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v3), mut dst, i + 24u64)
+            i += 32u64
+        }
+        while i + 8u64 <= n {
+            let v = std.simd.i32x8.load_slice(src_i32, i)
+            std.simd.f32x8.store_slice(spu_fm_csflt_underflow_x8(v), mut dst, i)
+            i += 8u64
+        }
+        while i + 4u64 <= n {
+            let v = std.simd.i32x4.load_slice(src_i32, i)
+            std.simd.f32x4.store_slice(spu_fm_csflt_underflow_x4(v), mut dst, i)
+            i += 4u64
+        }
+        if i < n {
+            let rem = n - i
+            let v = spu_fm_load_i32_tail(src_i32, i, rem)
+            let out = std.simd.f32x4.to_array(spu_fm_csflt_underflow_x4(v))
+            spu_fm_store_f32_tail(mut dst, i, rem, out)
+        }
+        return count.to_i32()
+    }
+
+    let scale = std.f64.from_bits(((1023u32 - scale_exp).to_u64()) << 52u64)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.i32x8.load_slice(src_i32, i)
+        let v1 = std.simd.i32x8.load_slice(src_i32, i + 8u64)
+        let v2 = std.simd.i32x8.load_slice(src_i32, i + 16u64)
+        let v3 = std.simd.i32x8.load_slice(src_i32, i + 24u64)
+        let v4 = std.simd.i32x8.load_slice(src_i32, i + 32u64)
+        let v5 = std.simd.i32x8.load_slice(src_i32, i + 40u64)
+        let v6 = std.simd.i32x8.load_slice(src_i32, i + 48u64)
+        let v7 = std.simd.i32x8.load_slice(src_i32, i + 56u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v0, scale), mut dst, i)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v1, scale), mut dst, i + 8u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v2, scale), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v3, scale), mut dst, i + 24u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v4, scale), mut dst, i + 32u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v5, scale), mut dst, i + 40u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v6, scale), mut dst, i + 48u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v7, scale), mut dst, i + 56u64)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v0 = std.simd.i32x8.load_slice(src_i32, i)
+        let v1 = std.simd.i32x8.load_slice(src_i32, i + 8u64)
+        let v2 = std.simd.i32x8.load_slice(src_i32, i + 16u64)
+        let v3 = std.simd.i32x8.load_slice(src_i32, i + 24u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v0, scale), mut dst, i)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v1, scale), mut dst, i + 8u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v2, scale), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v3, scale), mut dst, i + 24u64)
+        i += 32u64
+    }
+    while i + 8u64 <= n {
+        let v = std.simd.i32x8.load_slice(src_i32, i)
+        std.simd.f32x8.store_slice(spu_fm_csflt_x8(v, scale), mut dst, i)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.i32x4.load_slice(src_i32, i)
+        std.simd.f32x4.store_slice(spu_fm_csflt_x4(v, scale), mut dst, i)
+        i += 4u64
+    }
+    if i < n {
+        let rem = n - i
+        let v = spu_fm_load_i32_tail(src_i32, i, rem)
+        let out = std.simd.f32x4.to_array(spu_fm_csflt_x4(v, scale))
+        spu_fm_store_f32_tail(mut dst, i, rem, out)
+    }
+    count.to_i32()
+}
+
 // ----------------------------------------------------------------------------
 // Slots 5-7: Portable smooth normals, tangent frames and SNORM 10_10_10_2
 // ----------------------------------------------------------------------------
@@ -158,12 +1434,13 @@ pub fn blood_tlbt_compute_tangents_u16_fast_impl(
 }
 
 @c_fn("blood_tlbt_pack_snorm_10_10_10_2_batch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_tlbt_pack_snorm_10_10_10_2_batch_fast_impl(
     xyzw: [f32],
     count: u32,
     mut out_packed: [u32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_pack_snorm_10_10_10_2_batch(xyzw, count, mut out_packed)
+    tlbt_br_pack_snorm_10_10_10_2_batch_impl(xyzw, count, mut out_packed)
 }
 
 // ----------------------------------------------------------------------------
@@ -171,41 +1448,45 @@ pub fn blood_tlbt_pack_snorm_10_10_10_2_batch_fast_impl(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_tlbt_spu_rcp_nr_batch_f32x4_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_tlbt_spu_rcp_nr_batch_f32x4_fast_impl(
     src: [f32],
     mut dst: [f32],
     count: u32,
 ) -> i32 {
-    ps3_spu.native_spu_rcp_nr_batch_f32x4(src, mut dst, count)
+    tlbt_br_spu_rcp_nr_batch_f32x4_impl(src, mut dst, count)
 }
 
 @c_fn("blood_tlbt_spu_rsqrt_nr_batch_f32x4_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_tlbt_spu_rsqrt_nr_batch_f32x4_fast_impl(
     src: [f32],
     mut dst: [f32],
     count: u32,
 ) -> i32 {
-    ps3_spu.native_spu_rsqrt_nr_batch_f32x4(src, mut dst, count)
+    tlbt_br_spu_rsqrt_nr_batch_f32x4_impl(src, mut dst, count)
 }
 
 @c_fn("blood_tlbt_spu_cflts_batch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_tlbt_spu_cflts_batch_fast_impl(
     src: [f32],
     scale_exp: u32,
     mut dst_i32: [i32],
     count: u32,
 ) -> i32 {
-    ps3_spu.native_spu_cflts_batch(src, scale_exp, mut dst_i32, count)
+    tlbt_br_spu_cflts_batch_impl(src, scale_exp, mut dst_i32, count)
 }
 
 @c_fn("blood_tlbt_spu_csflt_batch_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_tlbt_spu_csflt_batch_fast_impl(
     src_i32: [i32],
     scale_exp: u32,
     mut dst: [f32],
     count: u32,
 ) -> i32 {
-    ps3_spu.native_spu_csflt_batch(src_i32, scale_exp, mut dst, count)
+    tlbt_br_spu_csflt_batch_impl(src_i32, scale_exp, mut dst, count)
 }
 
 @export("blood_tlb_tan_fast_kernel_addr")

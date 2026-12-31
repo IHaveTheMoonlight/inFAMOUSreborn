@@ -135,7 +135,414 @@ pub fn blood_spu_edf40_63d8_fast_impl(mut ls: [u8], mut gpr: [u32]) -> i32 {
 // 12..14: MFC DMA fast paths
 // ----------------------------------------------------------------------------
 
+// Local inlined kernels (pass-8): MFC copy/list executors widened to u8x64
+// and local-store zero fill ported from ps3_spu/spu_elf_loader_fast.
+const SPU_BR_MAX_DMA_SIZE: u32 = 0x4000u32
+const SPU_BR_MFC_OK: i32 = 0i32
+const SPU_BR_MFC_STALL: i32 = 1i32
+const SPU_BR_MFC_OOB: i32 = -1i32
+const SPU_BR_MFC_MMIO: i32 = -2i32
+const SPU_BR_MMIO_BASE: u32 = 0xC0000000u32
+const SPU_BR_ADDR_LIMIT: u64 = 0x100000000u64
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_br_mfc_copy_bytes(
+    mut dst: [u8],
+    d: u64,
+    src: [u8],
+    s: u64,
+    n: u64,
+) {
+    let i: u64 = 0u64
+    // Widen the streaming copy to 64-byte vectors, 4x unrolled (256 B/iter).
+    while i + 256u64 <= n {
+        let v0 = std.simd.u8x64.load_slice(src, s + i)
+        let v1 = std.simd.u8x64.load_slice(src, s + i + 64u64)
+        let v2 = std.simd.u8x64.load_slice(src, s + i + 128u64)
+        let v3 = std.simd.u8x64.load_slice(src, s + i + 192u64)
+        std.simd.u8x64.store_slice(v0, mut dst, d + i)
+        std.simd.u8x64.store_slice(v1, mut dst, d + i + 64u64)
+        std.simd.u8x64.store_slice(v2, mut dst, d + i + 128u64)
+        std.simd.u8x64.store_slice(v3, mut dst, d + i + 192u64)
+        i += 256u64
+    }
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x64.load_slice(src, s + i)
+        let v1 = std.simd.u8x64.load_slice(src, s + i + 64u64)
+        std.simd.u8x64.store_slice(v0, mut dst, d + i)
+        std.simd.u8x64.store_slice(v1, mut dst, d + i + 64u64)
+        i += 128u64
+    }
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x64.load_slice(src, s + i)
+        std.simd.u8x64.store_slice(v0, mut dst, d + i)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(src, s + i)
+        std.simd.u8x32.store_slice(v, mut dst, d + i)
+        i += 32u64
+    }
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load_slice(src, s + i)
+        std.simd.u8x16.store_slice(v, mut dst, d + i)
+        i += 16u64
+    }
+    if i + 8u64 <= n {
+        std.bytes.store_u64_le_slice(
+            mut dst,
+            d + i,
+            std.bytes.load_u64_le(src, s + i),
+        )
+        i += 8u64
+    }
+    if i + 4u64 <= n {
+        std.bytes.store_u32_le_slice(
+            mut dst,
+            d + i,
+            std.bytes.load_u32_le(src, s + i),
+        )
+        i += 4u64
+    }
+    if i + 2u64 <= n {
+        std.bytes.store_u16_le_slice(
+            mut dst,
+            d + i,
+            std.bytes.load_u16_le(src, s + i),
+        )
+        i += 2u64
+    }
+    if i < n {
+        dst[d + i] = src[s + i]
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn spu_br_mfc_copy_aligned16_impl(
+    mut dst: [u8],
+    dst_off: u32,
+    src: [u8],
+    src_off: u32,
+    size_bytes: u32,
+) -> i32 {
+    if size_bytes > SPU_BR_MAX_DMA_SIZE {
+        return -1i32
+    }
+    let n = size_bytes.to_u64()
+    let d = dst_off.to_u64()
+    let s = src_off.to_u64()
+    if d + n > dst.len() || s + n > src.len() {
+        return -1i32
+    }
+    spu_br_mfc_copy_bytes(mut dst, d, src, s, n)
+    size_bytes.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// List transfer validation / stepping helpers
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_br_mfc_transfer_lsa(dest_lsa: u32, eal: u32) -> u32 {
+    (dest_lsa & 0xFFFFFFF0u32) | (eal & 0xFu32)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_br_mfc_next_lsa(dest_lsa: u32, xfer_size: u32) -> u32 {
+    (dest_lsa & 0xFFFFFFF0u32) + ((xfer_size + 15u32) & 0xFFFFFFF0u32)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_br_mfc_check_transfer(
+    ls_len: u64,
+    vm_len: u64,
+    transfer_lsa: u32,
+    xfer_size: u32,
+    eal: u32,
+) -> i32 {
+    if xfer_size > SPU_BR_MAX_DMA_SIZE {
+        return SPU_BR_MFC_OOB
+    }
+    if xfer_size >= 16u32 && (xfer_size & 15u32) != 0u32 {
+        return SPU_BR_MFC_OOB
+    }
+    if eal >= SPU_BR_MMIO_BASE {
+        return SPU_BR_MFC_MMIO
+    }
+    let ea_end = eal.to_u64() + xfer_size.to_u64()
+    if ea_end > SPU_BR_ADDR_LIMIT {
+        return SPU_BR_MFC_OOB
+    }
+    if ea_end > SPU_BR_MMIO_BASE.to_u64() {
+        return SPU_BR_MFC_MMIO
+    }
+    if ea_end > vm_len {
+        return SPU_BR_MFC_OOB
+    }
+    let ls_end = transfer_lsa.to_u64() + xfer_size.to_u64()
+    if ls_end > ls_len {
+        return SPU_BR_MFC_OOB
+    }
+    SPU_BR_MFC_OK
+}
+
+// ----------------------------------------------------------------------------
+// GETL / GETLB / GETLF DMA list executor
+//
+// Each big-endian list entry is `{ size_flags: u32, eal: u32 }`:
+//   bits 0..14  transfer size (0..=16384)
+//   bit 31      stall-and-notify (entry transfers, then execution stops)
+// `lsa` starts at `base_lsa`; for each non-zero entry the LS address is
+// `(lsa & ~15) | (eal & 15)` and `lsa` advances by `align_up(size, 16)`.
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn spu_br_mfc_exec_get_list_impl(
+    mut ls: [u8],
+    vm: [u8],
+    base_lsa: u32,
+    list_lsa: u32,
+    list_bytes: u32,
+    mut out_total: [u32],
+) -> i32 {
+    if out_total.len() == 0u64 {
+        return SPU_BR_MFC_OOB
+    }
+    let list_end = list_lsa.to_u64() + list_bytes.to_u64()
+    if (list_bytes & 7u32) != 0u32 || list_end > ls.len() {
+        out_total[0] = 0u32
+        return SPU_BR_MFC_OOB
+    }
+
+    let num_entries = list_bytes / 8u32
+    let ls_len = ls.len()
+    let vm_len = vm.len()
+    let dest_lsa = base_lsa
+    let total: u32 = 0u32
+    let i: u32 = 0u32
+    let entry_off = list_lsa.to_u64()
+    while i < num_entries {
+        let ent = std.bytes.load_u64_be(ls, entry_off)
+        let size_and_flags = (ent >> 32u64).to_u32()
+        let eal = ent.to_u32()
+        let xfer_size = size_and_flags & 0x7FFFu32
+        let stall_notify = (size_and_flags >> 31u32) != 0u32
+
+        if xfer_size != 0u32 {
+            let transfer_lsa = spu_br_mfc_transfer_lsa(dest_lsa, eal)
+            let check = spu_br_mfc_check_transfer(
+                ls_len,
+                vm_len,
+                transfer_lsa,
+                xfer_size,
+                eal,
+            )
+            if check != SPU_BR_MFC_OK {
+                out_total[0] = total
+                return check
+            }
+            // `spu_br_mfc_check_transfer` already validated both ranges and
+            // size, so skip the public copy kernel's duplicate checks.
+            spu_br_mfc_copy_bytes(
+                mut ls,
+                transfer_lsa.to_u64(),
+                vm,
+                eal.to_u64(),
+                xfer_size.to_u64(),
+            )
+            total = total + xfer_size
+            dest_lsa = spu_br_mfc_next_lsa(dest_lsa, xfer_size)
+        }
+
+        if stall_notify {
+            out_total[0] = total
+            return SPU_BR_MFC_STALL
+        }
+        entry_off += 8u64
+        i = i + 1u32
+    }
+
+    out_total[0] = total
+    SPU_BR_MFC_OK
+}
+
+// ----------------------------------------------------------------------------
+// PUTL / PUTLB / PUTLF DMA list executor
+//
+// Same big-endian entry format and LS stepping as the GET list executor, with
+// data flowing from `ls` into `vm`.  Every transfer is validated before any
+// byte is written, and MMIO/OOB/stall entries stop the list cleanly.
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn spu_br_mfc_exec_put_list_impl(
+    ls: [u8],
+    mut vm: [u8],
+    base_lsa: u32,
+    list_lsa: u32,
+    list_bytes: u32,
+    mut out_total: [u32],
+) -> i32 {
+    if out_total.len() == 0u64 {
+        return SPU_BR_MFC_OOB
+    }
+    let list_end = list_lsa.to_u64() + list_bytes.to_u64()
+    if (list_bytes & 7u32) != 0u32 || list_end > ls.len() {
+        out_total[0] = 0u32
+        return SPU_BR_MFC_OOB
+    }
+
+    let num_entries = list_bytes / 8u32
+    let ls_len = ls.len()
+    let vm_len = vm.len()
+    let dest_lsa = base_lsa
+    let total: u32 = 0u32
+    let i: u32 = 0u32
+    let entry_off = list_lsa.to_u64()
+    while i < num_entries {
+        let ent = std.bytes.load_u64_be(ls, entry_off)
+        let size_and_flags = (ent >> 32u64).to_u32()
+        let eal = ent.to_u32()
+        let xfer_size = size_and_flags & 0x7FFFu32
+        let stall_notify = (size_and_flags >> 31u32) != 0u32
+
+        if xfer_size != 0u32 {
+            let transfer_lsa = spu_br_mfc_transfer_lsa(dest_lsa, eal)
+            let check = spu_br_mfc_check_transfer(
+                ls_len,
+                vm_len,
+                transfer_lsa,
+                xfer_size,
+                eal,
+            )
+            if check != SPU_BR_MFC_OK {
+                out_total[0] = total
+                return check
+            }
+            // Validated above; use the unchecked copy core directly.
+            spu_br_mfc_copy_bytes(
+                mut vm,
+                eal.to_u64(),
+                ls,
+                transfer_lsa.to_u64(),
+                xfer_size.to_u64(),
+            )
+            total = total + xfer_size
+            dest_lsa = spu_br_mfc_next_lsa(dest_lsa, xfer_size)
+        }
+
+        if stall_notify {
+            out_total[0] = total
+            return SPU_BR_MFC_STALL
+        }
+        entry_off += 8u64
+        i = i + 1u32
+    }
+
+    out_total[0] = total
+    SPU_BR_MFC_OK
+}
+
+const SPU_BR_LS_SIZE: u64 = 0x40000u64
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_br_ls_range_ok(ls_len: u64, start_lsa: u32, byte_len: u32) -> bool {
+    let cap = if ls_len < SPU_BR_LS_SIZE { ls_len } else { SPU_BR_LS_SIZE }
+    let start = start_lsa.to_u64()
+    let n = byte_len.to_u64()
+    if start > cap {
+        return false
+    }
+    n <= cap - start
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_br_zero_bytes(mut dst: [u8], dst_off: u64, len: u64) {
+    let z64 = std.simd.u8x64.splat(0u8)
+    let z32 = std.simd.u8x32.splat(0u8)
+    let i: u64 = 0u64
+    while i + 256u64 <= len {
+        std.simd.u8x64.store_slice(z64, mut dst, dst_off + i)
+        std.simd.u8x64.store_slice(z64, mut dst, dst_off + i + 64u64)
+        std.simd.u8x64.store_slice(z64, mut dst, dst_off + i + 128u64)
+        std.simd.u8x64.store_slice(z64, mut dst, dst_off + i + 192u64)
+        i += 256u64
+    }
+    while i + 128u64 <= len {
+        std.simd.u8x64.store_slice(z64, mut dst, dst_off + i)
+        std.simd.u8x64.store_slice(z64, mut dst, dst_off + i + 64u64)
+        i += 128u64
+    }
+    while i + 64u64 <= len {
+        std.simd.u8x64.store_slice(z64, mut dst, dst_off + i)
+        i += 64u64
+    }
+    while i + 32u64 <= len {
+        std.simd.u8x32.store_slice(z32, mut dst, dst_off + i)
+        i += 32u64
+    }
+    if i + 16u64 <= len {
+        std.simd.u8x16.store_slice(std.simd.u8x16.splat(0u8), mut dst, dst_off + i)
+        i += 16u64
+    }
+    if i + 8u64 <= len {
+        std.bytes.store_u64_le_slice(mut dst, dst_off + i, 0u64)
+        i += 8u64
+    }
+    if i + 4u64 <= len {
+        std.bytes.store_u32_le_slice(mut dst, dst_off + i, 0u32)
+        i += 4u64
+    }
+    if i + 2u64 <= len {
+        std.bytes.store_u16_le_slice(mut dst, dst_off + i, 0u16)
+        i += 2u64
+    }
+    if i < len {
+        dst[dst_off + i] = 0u8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn spu_br_ls_zero_range_simd_impl(
+    mut ls: [u8],
+    start_lsa: u32,
+    byte_len: u32,
+) -> i32 {
+    if byte_len > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !spu_br_ls_range_ok(ls.len(), start_lsa, byte_len) {
+        return -1i32
+    }
+    let off = start_lsa.to_u64()
+    let n = byte_len.to_u64()
+    spu_br_zero_bytes(mut ls, off, n)
+    byte_len.to_i32()
+}
+
+
 @c_fn("blood_spu_mfc_copy_aligned16_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_spu_mfc_copy_aligned16_fast_impl(
     mut dst: [u8],
     dst_off: u32,
@@ -143,10 +550,11 @@ pub fn blood_spu_mfc_copy_aligned16_fast_impl(
     src_off: u32,
     size_bytes: u32,
 ) -> i32 {
-    ps3_spu.native_spu_mfc_copy_aligned16(mut dst, dst_off, src, src_off, size_bytes)
+    spu_br_mfc_copy_aligned16_impl(mut dst, dst_off, src, src_off, size_bytes)
 }
 
 @c_fn("blood_spu_mfc_exec_get_list_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_spu_mfc_exec_get_list_fast_impl(
     mut ls: [u8],
     vm: [u8],
@@ -155,7 +563,7 @@ pub fn blood_spu_mfc_exec_get_list_fast_impl(
     list_bytes: u32,
     mut out_total: [u32],
 ) -> i32 {
-    ps3_spu.native_spu_mfc_exec_get_list(
+    spu_br_mfc_exec_get_list_impl(
         mut ls,
         vm,
         base_lsa,
@@ -166,6 +574,7 @@ pub fn blood_spu_mfc_exec_get_list_fast_impl(
 }
 
 @c_fn("blood_spu_mfc_exec_put_list_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_spu_mfc_exec_put_list_fast_impl(
     ls: [u8],
     mut vm: [u8],
@@ -174,7 +583,7 @@ pub fn blood_spu_mfc_exec_put_list_fast_impl(
     list_bytes: u32,
     mut out_total: [u32],
 ) -> i32 {
-    ps3_spu.native_spu_mfc_exec_put_list(
+    spu_br_mfc_exec_put_list_impl(
         ls,
         mut vm,
         base_lsa,
@@ -189,12 +598,13 @@ pub fn blood_spu_mfc_exec_put_list_fast_impl(
 // ----------------------------------------------------------------------------
 
 @c_fn("blood_spu_ls_zero_range_simd_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_spu_ls_zero_range_simd_fast_impl(
     mut ls: [u8],
     start_lsa: u32,
     byte_len: u32,
 ) -> i32 {
-    ps3_spu.native_spu_ls_zero_range_simd(mut ls, start_lsa, byte_len)
+    spu_br_ls_zero_range_simd_impl(mut ls, start_lsa, byte_len)
 }
 
 // ----------------------------------------------------------------------------

@@ -62,6 +62,805 @@ extern service RsxPostFastKernels {
     fn spv_validate_hash_fast() -> std.ffi.CFn<fn([u32], u32, mut [u64]) -> i32>
 }
 
+// Local inlined kernels (pass-8): ACES tonemap, Halton jitter, MSAA resolve,
+// CSM splits, instance packing and vertex-cache ACMR/remap ported from
+// ps3_rsx_backend to remove cross-package calls on hot paths.
+
+// ----------------------------------------------------------------------------
+// Scalar Narkowicz ACES filmic curve (reference used by the SIMD tail).
+//
+// `x` is the exposed HDR radiance. NaN inputs (and 0 * Inf products) map to
+// 0.0, negative values clamp to 0.0 before the rational curve (the curve is
+// non-monotonic for negative x), and +Inf saturates to 1.0 via the large
+// finite input clamp. The final result is clamped to [0, 1].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tm_post_aces_scalar(v: f32, exposure: f32) -> f32 {
+    let safe_v = if std.f32.is_nan(v) { 0.0f32 } else { v }
+    let safe_e = if std.f32.is_nan(exposure) { 1.0f32 } else { exposure }
+    let x1 = safe_v * safe_e
+    if std.f32.is_nan(x1) {
+        return 0.0f32
+    }
+    let x = std.f32.clamp(x1, 0.0f32, 10000000000.0f32)
+    let num = x * (2.51f32 * x + 0.03f32)
+    let den = x * (2.43f32 * x + 0.59f32) + 0.14f32
+    std.f32.clamp(num / den, 0.0f32, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD Narkowicz ACES filmic curve on four channels.
+//
+// Mirrors tm_post_aces_scalar exactly (mul/add order matches the scalar path):
+//   (x * (2.51*x + 0.03)) / (x * (2.43*x + 0.59) + 0.14)
+// NaN lanes become 0, exposure NaN defaults to 1, negative radiance clamps to
+// 0, +Inf clamps to 1e10 before the polynomial (keeping x*x finite), and the
+// result is clamped to [0, 1].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tm_post_aces_f32x4(v: simd<f32, 4>, exposure: f32) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let limit = std.simd.f32x4.splat(10000000000.0f32)
+    let safe_e = if std.f32.is_nan(exposure) { 1.0f32 } else { exposure }
+    let safe_v = std.simd.f32x4.select(v != v, zero, v)
+    let x0 = std.simd.f32x4.mul(safe_v, std.simd.f32x4.splat(safe_e))
+    let x1 = std.simd.f32x4.select(x0 != x0, zero, x0)
+    let x = std.simd.f32x4.min(std.simd.f32x4.max(x1, zero), limit)
+    let a = std.simd.f32x4.add(
+        std.simd.f32x4.mul(std.simd.f32x4.splat(2.51f32), x),
+        std.simd.f32x4.splat(0.03f32),
+    )
+    let num = std.simd.f32x4.mul(x, a)
+    let b = std.simd.f32x4.add(
+        std.simd.f32x4.mul(std.simd.f32x4.splat(2.43f32), x),
+        std.simd.f32x4.splat(0.59f32),
+    )
+    let den = std.simd.f32x4.add(
+        std.simd.f32x4.mul(x, b),
+        std.simd.f32x4.splat(0.14f32),
+    )
+    let y = std.simd.f32x4.div(num, den)
+    std.simd.f32x4.min(std.simd.f32x4.max(y, zero), one)
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD Narkowicz ACES filmic curve on eight channels. Mirrors
+// tm_post_aces_f32x4 lane-for-lane with the same operation ordering.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tm_post_aces_f32x8(v: simd<f32, 8>, exposure: f32) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let limit = std.simd.f32x8.splat(10000000000.0f32)
+    let safe_e = if std.f32.is_nan(exposure) { 1.0f32 } else { exposure }
+    let safe_v = std.simd.f32x8.select(v != v, zero, v)
+    let x0 = std.simd.f32x8.mul(safe_v, std.simd.f32x8.splat(safe_e))
+    let x1 = std.simd.f32x8.select(x0 != x0, zero, x0)
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(x1, zero), limit)
+    let a = std.simd.f32x8.add(
+        std.simd.f32x8.mul(std.simd.f32x8.splat(2.51f32), x),
+        std.simd.f32x8.splat(0.03f32),
+    )
+    let num = std.simd.f32x8.mul(x, a)
+    let b = std.simd.f32x8.add(
+        std.simd.f32x8.mul(std.simd.f32x8.splat(2.43f32), x),
+        std.simd.f32x8.splat(0.59f32),
+    )
+    let den = std.simd.f32x8.add(
+        std.simd.f32x8.mul(x, b),
+        std.simd.f32x8.splat(0.14f32),
+    )
+    let y = std.simd.f32x8.div(num, den)
+    std.simd.f32x8.min(std.simd.f32x8.max(y, zero), one)
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD Narkowicz ACES filmic tone-mapping over RGB triples.
+//
+// `hdr_rgb` holds `pixel_count` tightly packed RGB triples (3 * pixel_count
+// floats). Every channel is multiplied by `exposure`, passed through the ACES
+// curve and clamped to [0, 1] in `out_ldr_rgb`. Eight contiguous channel floats
+// are processed per `f32x8` vector, then four per `f32x4` vector, with the
+// remaining 0..3 channels using the scalar tail. NaN channels become 0, +Inf
+// saturates to 1, and a NaN exposure is treated as 1.0.
+//
+// Returns pixel_count, or -1 when pixel_count exceeds the non-negative i32
+// range or either slice is shorter than 3 * pixel_count floats (destination
+// untouched on error).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn post_br_aces_tonemap_f32x4_impl(
+    hdr_rgb: [f32],
+    mut out_ldr_rgb: [f32],
+    pixel_count: u32,
+    exposure: f32,
+) -> i32 {
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let count = pixel_count.to_u64()
+    let floats = count * 3u64
+    if floats > hdr_rgb.len() || floats > out_ldr_rgb.len() {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i + 16u64 <= floats {
+        let v0 = std.simd.f32x8.load_slice(hdr_rgb, i)
+        let v1 = std.simd.f32x8.load_slice(hdr_rgb, i + 8u64)
+        let m0 = tm_post_aces_f32x8(v0, exposure)
+        let m1 = tm_post_aces_f32x8(v1, exposure)
+        std.simd.f32x8.store_slice(m0, mut out_ldr_rgb, i)
+        std.simd.f32x8.store_slice(m1, mut out_ldr_rgb, i + 8u64)
+        i += 16u64
+    }
+    while i + 8u64 <= floats {
+        let v = std.simd.f32x8.load_slice(hdr_rgb, i)
+        let mapped = tm_post_aces_f32x8(v, exposure)
+        std.simd.f32x8.store_slice(mapped, mut out_ldr_rgb, i)
+        i += 8u64
+    }
+    if i + 4u64 <= floats {
+        let v = std.simd.f32x4.load_slice(hdr_rgb, i)
+        let mapped = tm_post_aces_f32x4(v, exposure)
+        std.simd.f32x4.store_slice(mapped, mut out_ldr_rgb, i)
+        i += 4u64
+    }
+    while i < floats {
+        out_ldr_rgb[i] = tm_post_aces_scalar(hdr_rgb[i], exposure)
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Exact radical-inverse Halton sequence value for `index` in `base`.
+// Returns 0 for index 0 or an invalid base (base <= 1).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_halton(index: u32, base: u32) -> f32 {
+    if index == 0u32 || base <= 1u32 {
+        return 0.0f32
+    }
+    let f: f32 = 1.0f32
+    let r: f32 = 0.0f32
+    let bf = base.to_f32()
+    let i = index
+    while i > 0u32 {
+        f = f / bf
+        r = r + f * (i % base).to_f32()
+        i = i / base
+    }
+    r
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Zero-centered Halton(2,3) subpixel jitter in NDC space.
+//
+// Frame phase `idx = (frame_idx % period) + 1`, where `period == 0` selects
+// the conventional 16-phase TAA sequence. Halton(2,3) values lie in (0, 1);
+// subtracting 0.5 centers them on zero and dividing by the render width/height
+// maps them into the NDC bounds [-0.5/render_w, +0.5/render_w] and
+// [-0.5/render_h, +0.5/render_h]. The same portable math runs identically on
+// every CPU and GPU, independent of any vendor upscaler.
+//
+// Writes [x_ndc, y_ndc] into `out_xy`. Returns 1 on success, or -1 when
+// `out_xy` has fewer than 2 elements or either render dimension is zero
+// (destination untouched).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn post_br_halton_jitter_impl(
+    frame_idx: u32,
+    period: u32,
+    render_w: u32,
+    render_h: u32,
+    mut out_xy: [f32],
+) -> i32 {
+    if out_xy.len() < 2u64 || render_w == 0u32 || render_h == 0u32 {
+        return -1i32
+    }
+    let phases = if period == 0u32 { 16u32 } else { period }
+    let idx = (frame_idx % phases) + 1u32
+    let jx = msaa_r_halton(idx, 2u32) - 0.5f32
+    let jy = msaa_r_halton(idx, 3u32) - 0.5f32
+    out_xy[0u64] = jx / render_w.to_f32()
+    out_xy[1u64] = jy / render_h.to_f32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Rounded 4-sample average of one RGBA8 channel: (s0+s1+s2+s3+2) >> 2.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_avg4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32
+}
+
+// ----------------------------------------------------------------------------
+// Resolve one 16-byte 4-sample RGBA8 pixel into one packed RGBA8 u32.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_resolve_px(
+    v: simd<u8, 16>,
+    gather: simd<u8, 16>,
+    ones16: simd<u8, 16>,
+    zero32: simd<u32, 4>,
+    round_bias: simd<u32, 4>,
+    shift2: simd<u32, 4>,
+) -> u32 {
+    let grouped = std.simd.u8x16.swizzle(v, gather)
+    let sums = std.simd.u8x16.udot(zero32, grouped, ones16)
+    let avg = std.simd.u32x4.wrapping_add(sums, round_bias) >> shift2
+    let lanes = std.simd.u32x4.to_array(avg)
+    lanes[0] | (lanes[1] << 8u32) |
+        (lanes[2] << 16u32) | (lanes[3] << 24u32)
+}
+
+// ----------------------------------------------------------------------------
+// Resolve two adjacent 16-byte 4-sample RGBA8 pixels with one u8x32 usdot.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_resolve_pair_px(
+    v: simd<u8, 32>,
+    gather32: simd<u8, 32>,
+    ones32: simd<i8, 32>,
+    zero_i32x8: simd<i32, 8>,
+    round_bias8: simd<i32, 8>,
+) -> (u32, u32) {
+    let grouped = std.simd.u8x32.swizzle(v, gather32)
+    let sums = std.simd.u8x32.usdot(zero_i32x8, grouped, ones32)
+    let avg = std.simd.i32x8.wrapping_add(sums, round_bias8) >> 2i32
+    let lanes = std.simd.i32x8.to_array(avg)
+    let p0 = lanes[0].to_u32() | (lanes[1].to_u32() << 8u32) |
+        (lanes[2].to_u32() << 16u32) | (lanes[3].to_u32() << 24u32)
+    let p1 = lanes[4].to_u32() | (lanes[5].to_u32() << 8u32) |
+        (lanes[6].to_u32() << 16u32) | (lanes[7].to_u32() << 24u32)
+    (p0, p1)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 4x MSAA RGBA8 -> 1x RGBA8 resolve.
+//
+// Source layout is 16 bytes per pixel: four contiguous RGBA8 samples
+// (sample 0 at +0..3, sample 1 at +4..7, sample 2 at +8..11, sample 3 at
+// +12..15). Each output channel is the rounded average
+// (s0 + s1 + s2 + s3 + 2) >> 2, matching the PS3 4x MSAA resolve convention.
+//
+// Returns the number of resolved pixels (`pixel_count`), 0 for an empty
+// resolve, or -1 when either slice is too small or `pixel_count` overflows
+// i32 (destination untouched).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn post_br_msaa4x_resolve_impl(
+    src_4x: [u8],
+    pixel_count: u32,
+    mut dst_1x: [u8],
+) -> i32 {
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let count = pixel_count.to_u64()
+    let src_need = count * 16u64
+    let dst_need = count * 4u64
+    if src_4x.len() < src_need || dst_1x.len() < dst_need {
+        return -1i32
+    }
+
+    // Gather each channel's four samples into one 4-byte group, then a
+    // single portable u8x16 dot product produces [R, G, B, A] sums.
+    let gather = std.simd.u8x16.from_array([
+        0u8, 4u8, 8u8, 12u8,
+        1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8,
+        3u8, 7u8, 11u8, 15u8,
+    ])
+    let ones16 = std.simd.u8x16.splat(1u8)
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let round_bias = std.simd.u32x4.splat(2u32)
+    let shift2 = std.simd.u32x4.splat(2u32)
+    let gather32 = std.simd.u8x32.from_array([
+        0u8, 4u8, 8u8, 12u8,
+        1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8,
+        3u8, 7u8, 11u8, 15u8,
+        0u8, 4u8, 8u8, 12u8,
+        1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8,
+        3u8, 7u8, 11u8, 15u8,
+    ])
+    let ones32 = std.simd.i8x32.splat(1i8)
+    let zero_i32x8 = std.simd.i32x8.splat(0i32)
+    let round_bias8 = std.simd.i32x8.splat(2i32)
+    let p: u64 = 0u64
+    while p + 8u64 <= count {
+        let s = p * 16u64
+        let (a0, a1) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s), gather32, ones32,
+            zero_i32x8, round_bias8,
+        )
+        let (a2, a3) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s + 32u64), gather32, ones32,
+            zero_i32x8, round_bias8,
+        )
+        let (a4, a5) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s + 64u64), gather32, ones32,
+            zero_i32x8, round_bias8,
+        )
+        let (a6, a7) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s + 96u64), gather32, ones32,
+            zero_i32x8, round_bias8,
+        )
+        let packed8 = std.simd.u32x8.from_array([
+            a0, a1, a2, a3, a4, a5, a6, a7,
+        ])
+        std.simd.u32x8.store(packed8, mut dst_1x, p * 4u64)
+        p += 8u64
+    }
+    if p + 4u64 <= count {
+        let s = p * 16u64
+        let (a0, a1) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s), gather32, ones32,
+            zero_i32x8, round_bias8,
+        )
+        let (a2, a3) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s + 32u64), gather32, ones32,
+            zero_i32x8, round_bias8,
+        )
+        std.simd.u32x4.store(
+            std.simd.u32x4.from_array([a0, a1, a2, a3]),
+            mut dst_1x,
+            p * 4u64,
+        )
+        p += 4u64
+    }
+    if p + 2u64 <= count {
+        let s = p * 16u64
+        let (a0, a1) = msaa_r_resolve_pair_px(
+            std.simd.u8x32.load(src_4x, s), gather32, ones32,
+            zero_i32x8, round_bias8,
+        )
+        std.bytes.store_u32_le_slice(mut dst_1x, p * 4u64, a0)
+        std.bytes.store_u32_le_slice(mut dst_1x, p * 4u64 + 4u64, a1)
+        p += 2u64
+    }
+    while p < count {
+        let s = p * 16u64
+        let packed = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s), gather, ones16,
+            zero32, round_bias, shift2,
+        )
+        std.bytes.store_u32_le_slice(mut dst_1x, p * 4u64, packed)
+        p += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// Pack four 0/1 visibility bits into four little-endian bytes and return the
+// visible-lane popcount. Callers guarantee out_vis has at least 4 bytes from
+// `base`.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn csm_fast_store_vis4(
+    mut out_vis: [u8],
+    base: u64,
+    mask: u32,
+) -> u32 {
+    let m = mask & 0xFu32
+    // Bit k of m lands on bit 8*k; the other product bits are discarded.
+    let packed = (m * 0x00204081u32) & 0x01010101u32
+    std.bytes.store_u32_le_slice(mut out_vis, base, packed)
+    std.u32.popcount(m)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn csm_fast_store_vis8(
+    mut out_vis: [u8],
+    base: u64,
+    mask: u32,
+) -> u32 {
+    let lo = mask & 0xFu32
+    let hi = (mask >> 4u32) & 0xFu32
+    // Bit k of each nibble lands on bit 8*k; other product bits are discarded.
+    std.bytes.store_u32_le_slice(
+        mut out_vis,
+        base,
+        (lo * 0x00204081u32) & 0x01010101u32,
+    )
+    std.bytes.store_u32_le_slice(
+        mut out_vis,
+        base + 4u64,
+        (hi * 0x00204081u32) & 0x01010101u32,
+    )
+    std.u32.popcount(lo) + std.u32.popcount(hi)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Practical Split Scheme cascade splits.
+//
+// For cascade index k = 1..cascade_count (stored at out_splits[k - 1]):
+//   p             = k / cascade_count
+//   log_split     = near_z * (far_z / near_z)^p
+//   uniform_split = near_z + (far_z - near_z) * p
+//   split         = lambda * log_split + (1 - lambda) * uniform_split
+//
+// `lambda` is clamped to [0, 1]: 0 gives purely uniform splits, 1 gives
+// purely logarithmic splits. The final split is pinned exactly to far_z so
+// floating-point drift never leaves a gap at the far plane.
+//
+// Returns the number of splits written (`cascade_count`), or -1 on invalid
+// cascade count (must be 1..8), non-finite / non-positive / inverted depth
+// range, NaN lambda, or insufficient output capacity. Output is untouched on
+// error.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn post_br_csm_splits_impl(
+    near_z: f32,
+    far_z: f32,
+    lambda: f32,
+    cascade_count: u32,
+    mut out_splits: [f32],
+) -> i32 {
+    if cascade_count == 0u32 || cascade_count > 8u32 {
+        return -1i32
+    }
+    let n = cascade_count.to_u64()
+    if out_splits.len() < n {
+        return -1i32
+    }
+    if !std.f32.is_finite(near_z) || !std.f32.is_finite(far_z) ||
+        !std.f32.is_finite(lambda) {
+        return -1i32
+    }
+    if !(near_z > 0.0f32) || !(far_z > near_z) {
+        return -1i32
+    }
+
+    let lam = std.f32.clamp(lambda, 0.0f32, 1.0f32)
+    let one_minus_lam = 1.0f32 - lam
+    let count_f = cascade_count.to_f32()
+    let inv_count = 1.0f32 / count_f
+    let ratio = far_z / near_z
+    let range = far_z - near_z
+
+    let i: u64 = 0u64
+    while i < n {
+        let p = (i + 1u64).to_f32() * inv_count
+        let log_split = near_z * std.f32.pow(ratio, p)
+        let uniform_split = near_z + range * p
+        let blended = lam * log_split + one_minus_lam * uniform_split
+        out_splits[i] = std.f32.clamp(blended, near_z, far_z)
+        i += 1u64
+    }
+    // Pin the final split exactly to far_z (removes pow/blend rounding drift).
+    out_splits[n - 1u64] = far_z
+    cascade_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: compact visible 4x4 affine world matrices into 4x3 records.
+//
+// Instance i owns the 16 floats at `mats16[i * 16]` in row-major order. Only
+// instances with `vis_mask[i] != 0` are packed, in increasing source order.
+// Each visible 4x4 affine matrix has its implicit last column [0, 0, 0, 1]
+// dropped, producing 12 floats:
+//   [m0, m1, m2, m4, m5, m6, m8, m9, m10, m12, m13, m14]
+// Rows are loaded as four f32x4 vectors and repacked into three f32x4 stores
+// per instance. Output capacity is bounded by both `out_mats12.len() / 12`
+// and `max_out` instances.
+//
+// Returns the number of packed visible instances, 0 when no instance is
+// visible (or `count == 0`), or -1 on OOB / capacity failure (output
+// untouched).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn post_br_instance_pack_impl(
+    mats16: [f32],
+    vis_mask: [u8],
+    count: u32,
+    mut out_mats12: [f32],
+    max_out: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > vis_mask.len() {
+        return -1i32
+    }
+    if n * 16u64 > mats16.len() {
+        return -1i32
+    }
+
+    // Pass 1: count visible instances with 16-lane byte masks before
+    // validating output capacity so the caller's buffer is never touched.
+    let out_cap = out_mats12.len() / 12u64
+    let max_cap = max_out.to_u64()
+    let capacity = if out_cap < max_cap { out_cap } else { max_cap }
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let zero32 = std.simd.u8x32.splat(0u8)
+    let visible: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let mask = std.simd.u8x32.load_slice(vis_mask, i) != zero32
+        visible += std.u32.popcount(
+            std.simd.boolx32.bitmask(mask),
+        ).to_u64()
+        if visible > capacity {
+            return -1i32
+        }
+        i += 32u64
+    }
+    while i + 16u64 <= n {
+        let mask = std.simd.u8x16.load_slice(vis_mask, i) != zero16
+        visible += std.u32.popcount(
+            std.simd.boolx16.bitmask(mask),
+        ).to_u64()
+        if visible > capacity {
+            return -1i32
+        }
+        i += 16u64
+    }
+    while i < n {
+        if vis_mask[i] != 0u8 {
+            visible = visible + 1u64
+        }
+        i = i + 1u64
+    }
+    if visible > capacity {
+        return -1i32
+    }
+    if visible == 0u64 {
+        return 0i32
+    }
+
+    // Pass 2: pack each visible matrix as three f32x4 stores (12 floats).
+    let dst: u64 = 0u64
+    i = 0u64
+    while i < n {
+        if vis_mask[i] != 0u8 {
+            let src = i * 16u64
+            let r0 = std.simd.f32x4.load_slice(mats16, src)
+            let r1 = std.simd.f32x4.load_slice(mats16, src + 4u64)
+            let r2 = std.simd.f32x4.load_slice(mats16, src + 8u64)
+            let r3 = std.simd.f32x4.load_slice(mats16, src + 12u64)
+            let p0 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(r0, 0u64),
+                std.simd.f32x4.lane(r0, 1u64),
+                std.simd.f32x4.lane(r0, 2u64),
+                std.simd.f32x4.lane(r1, 0u64),
+            ])
+            let p1 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(r1, 1u64),
+                std.simd.f32x4.lane(r1, 2u64),
+                std.simd.f32x4.lane(r2, 0u64),
+                std.simd.f32x4.lane(r2, 1u64),
+            ])
+            let p2 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(r2, 2u64),
+                std.simd.f32x4.lane(r3, 0u64),
+                std.simd.f32x4.lane(r3, 1u64),
+                std.simd.f32x4.lane(r3, 2u64),
+            ])
+            let out_at = dst * 12u64
+            std.simd.f32x4.store_slice(p0, mut out_mats12, out_at)
+            std.simd.f32x4.store_slice(p1, mut out_mats12, out_at + 4u64)
+            std.simd.f32x4.store_slice(p2, mut out_mats12, out_at + 8u64)
+            dst = dst + 1u64
+        }
+        i = i + 1u64
+    }
+    visible.to_i32()
+}
+
+// PS3 RSX NV4097 vertex-array format stride field is 8 bits wide.
+priv const VCO_MAX_VTX_STRIDE: u16 = 255u16
+
+// ----------------------------------------------------------------------------
+// Kernel 1: post-transform FIFO vertex-cache simulation (ACMR).
+//
+// Simulates a strict first-in-first-out vertex cache with `fifo_size` slots
+// (1..=64) over `tri_count` triangles (3 u16 indices each). Hits do not
+// refresh a slot; on a miss the new vertex is appended, and once full the
+// oldest slot is evicted.
+//
+// Writes the total cache miss count into `out_misses[0]` and returns the
+// average cache miss ratio `misses / tri_count` as f32. For `tri_count == 0`
+// the miss count is 0 and the returned ACMR is 0.0f32.
+//
+// Returns -1.0f32 on invalid `fifo_size`, short `out_misses`, index-buffer
+// OOB, or a miss count that cannot fit in u32 (out_misses untouched).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn post_br_vtx_acmr_impl(
+    idx: [u16],
+    tri_count: u32,
+    fifo_size: u32,
+    mut out_misses: [u32],
+) -> f32 {
+    if out_misses.len() < 1u64 {
+        return -1.0f32
+    }
+    let fifo = fifo_size.to_u64()
+    if fifo < 1u64 || fifo > 64u64 {
+        return -1.0f32
+    }
+    let n = tri_count.to_u64()
+    let needed = n * 3u64
+    if needed > idx.len() {
+        return -1.0f32
+    }
+    if needed > 0xFFFFFFFFu64 {
+        return -1.0f32
+    }
+    if n == 0u64 {
+        out_misses[0] = 0u32
+        return 0.0f32
+    }
+
+    // Duplicated ring buffer of cached vertex indices: slot `s` is mirrored at
+    // `s + fifo`, so scanning the live window from `head` never wraps/branches.
+    let cache: [u16; 128] = [0u16; 128]
+    let head: u64 = 0u64
+    let used: u64 = 0u64
+    let misses: u64 = 0u64
+
+    let t: u64 = 0u64
+    while t < n {
+        let base = t * 3u64
+        let lane: u64 = 0u64
+        while lane < 3u64 {
+            let v = idx[base + lane]
+            let hit = false
+            let k: u64 = 0u64
+            while k < used {
+                if cache[head + k] == v {
+                    hit = true
+                    break
+                }
+                k += 1u64
+            }
+            if !hit {
+                misses += 1u64
+                if used < fifo {
+                    let slot = head + used
+                    cache[slot] = v
+                    cache[slot + fifo] = v
+                    used += 1u64
+                } else {
+                    cache[head] = v
+                    cache[head + fifo] = v
+                    head += 1u64
+                    if head >= fifo {
+                        head = 0u64
+                    }
+                }
+            }
+            lane += 1u64
+        }
+        t += 1u64
+    }
+
+    out_misses[0] = misses.to_u32()
+    misses.to_f32() / tri_count.to_f32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: first-use vertex-fetch locality remap (u16 indices).
+//
+// Walks the first `idx_count` indices in traversal order and assigns each
+// distinct source vertex a contiguous sequential ID 0, 1, 2, ... on its first
+// use. `remap_tbl[old_id]` receives the new ID (`-1` for unused vertices) and
+// `out_idx[i]` receives the remapped index. `remap_tbl` must have at least
+// `vtx_count` entries; `out_idx` and `idx` must have at least `idx_count`.
+//
+// Every index is validated against `vtx_count` before any output is written,
+// so `remap_tbl` and `out_idx` are untouched on error.
+//
+// Returns the unique vertex count, 0 when `idx_count == 0`, or -1 on OOB /
+// out-of-range index / i32 overflow.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn post_br_vtx_remap_impl(
+    idx: [u16],
+    idx_count: u32,
+    vtx_count: u32,
+    mut remap_tbl: [i32],
+    mut out_idx: [u16],
+) -> i32 {
+    let n = idx_count.to_u64()
+    let v = vtx_count.to_u64()
+    if n > 0x7FFFFFFFu64 || v > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > idx.len() || n > out_idx.len() {
+        return -1i32
+    }
+    if v > remap_tbl.len() {
+        return -1i32
+    }
+
+    // Pass 1: validate every source index before mutating any output.
+    // When vtx_count > 65535 every u16 index is in range by construction, so
+    // the whole validation pass collapses to a no-op.
+    let i: u64 = 0u64
+    if v <= 65535u64 {
+        let vv = std.simd.u16x16.splat(v.to_u16())
+        while i + 16u64 <= n {
+            let block = std.simd.u16x16.load_slice(idx, i)
+            if std.simd.boolx16.bitmask(block >= vv) != 0u32 {
+                return -1i32
+            }
+            i += 16u64
+        }
+        while i < n {
+            if idx[i].to_u64() >= v {
+                return -1i32
+            }
+            i += 1u64
+        }
+    }
+
+    // Initialize the remap table to "unused" with i32x8 stores.
+    let neg1 = std.simd.i32x8.splat(-1i32)
+    i = 0u64
+    while i + 8u64 <= v {
+        std.simd.i32x8.store_slice(neg1, mut remap_tbl, i)
+        i += 8u64
+    }
+    while i < v {
+        remap_tbl[i] = -1i32
+        i += 1u64
+    }
+
+    // Pass 2: assign sequential IDs on first use.
+    let next_id: u32 = 0u32
+    i = 0u64
+    while i < n {
+        let old_u64 = idx[i].to_u64()
+        let rid = remap_tbl[old_u64]
+        if rid < 0i32 {
+            rid = next_id.to_i32()
+            remap_tbl[old_u64] = rid
+            next_id += 1u32
+        }
+        out_idx[i] = rid.to_u16()
+        i += 1u64
+    }
+    next_id.to_i32()
+}
+
 // ----------------------------------------------------------------------------
 // Slot 0: RGBA8 2x2 box-filter mipmap downsample.
 // ----------------------------------------------------------------------------
@@ -172,13 +971,14 @@ pub fn blood_rsx2_bc1_encode_fast_impl(
 // Slot 5: ACES filmic tonemap over packed f32 RGB triples.
 // ----------------------------------------------------------------------------
 @c_fn("blood_rsx2_aces_tonemap_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_rsx2_aces_tonemap_fast_impl(
     hdr_rgb: [f32],
     mut out_ldr_rgb: [f32],
     pixel_count: u32,
     exposure: f32,
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_aces_tonemap_f32x4(
+    post_br_aces_tonemap_f32x4_impl(
         hdr_rgb,
         mut out_ldr_rgb,
         pixel_count,
@@ -190,12 +990,13 @@ pub fn blood_rsx2_aces_tonemap_fast_impl(
 // Slot 6: 4x MSAA RGBA8 -> 1x RGBA8 resolve.
 // ----------------------------------------------------------------------------
 @c_fn("blood_rsx2_msaa4x_resolve_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_rsx2_msaa4x_resolve_fast_impl(
     src_4x: [u8],
     pixel_count: u32,
     mut dst_1x: [u8],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_msaa4x_resolve_rgba8(
+    post_br_msaa4x_resolve_impl(
         src_4x,
         pixel_count,
         mut dst_1x,
@@ -206,6 +1007,7 @@ pub fn blood_rsx2_msaa4x_resolve_fast_impl(
 // Slot 7: Zero-centered Halton(2,3) subpixel jitter in NDC space.
 // ----------------------------------------------------------------------------
 @c_fn("blood_rsx2_halton_jitter_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_rsx2_halton_jitter_fast_impl(
     frame_idx: u32,
     period: u32,
@@ -213,7 +1015,7 @@ pub fn blood_rsx2_halton_jitter_fast_impl(
     render_h: u32,
     mut out_xy: [f32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_halton_2_3_jitter(
+    post_br_halton_jitter_impl(
         frame_idx,
         period,
         render_w,
@@ -226,6 +1028,7 @@ pub fn blood_rsx2_halton_jitter_fast_impl(
 // Slot 8: Practical Split Scheme CSM cascade splits.
 // ----------------------------------------------------------------------------
 @c_fn("blood_rsx2_csm_splits_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_rsx2_csm_splits_fast_impl(
     near_z: f32,
     far_z: f32,
@@ -233,7 +1036,7 @@ pub fn blood_rsx2_csm_splits_fast_impl(
     cascade_count: u32,
     mut out_splits: [f32],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_csm_compute_splits(
+    post_br_csm_splits_impl(
         near_z,
         far_z,
         lambda,
@@ -264,6 +1067,7 @@ pub fn blood_rsx2_sh9_irradiance_fast_impl(
 // Slot 10: Filtered 4x3 instance matrix pack.
 // ----------------------------------------------------------------------------
 @c_fn("blood_rsx2_instance_pack_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_rsx2_instance_pack_fast_impl(
     mats16: [f32],
     vis_mask: [u8],
@@ -271,7 +1075,7 @@ pub fn blood_rsx2_instance_pack_fast_impl(
     mut out_mats12: [f32],
     max_out: u32,
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_pack_instances_4x3_filtered(
+    post_br_instance_pack_impl(
         mats16,
         vis_mask,
         count,
@@ -284,13 +1088,14 @@ pub fn blood_rsx2_instance_pack_fast_impl(
 // Slot 11: Vertex-cache ACMR over u16 triangle indices.
 // ----------------------------------------------------------------------------
 @c_fn("blood_rsx2_vtx_acmr_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_rsx2_vtx_acmr_fast_impl(
     idx: [u16],
     tri_count: u32,
     fifo_size: u32,
     mut out_misses: [u32],
 ) -> f32 {
-    ps3_rsx_backend.native_rsx_compute_acmr_u16(
+    post_br_vtx_acmr_impl(
         idx,
         tri_count,
         fifo_size,
@@ -302,6 +1107,7 @@ pub fn blood_rsx2_vtx_acmr_fast_impl(
 // Slot 12: Vertex-fetch remap order over u16 indices.
 // ----------------------------------------------------------------------------
 @c_fn("blood_rsx2_vtx_remap_fast", signal_safe: true)
+@overflow(wrap)
 pub fn blood_rsx2_vtx_remap_fast_impl(
     idx: [u16],
     idx_count: u32,
@@ -309,7 +1115,7 @@ pub fn blood_rsx2_vtx_remap_fast_impl(
     mut remap_tbl: [i32],
     mut out_idx: [u16],
 ) -> i32 {
-    ps3_rsx_backend.native_rsx_remap_vertex_fetch_order_u16(
+    post_br_vtx_remap_impl(
         idx,
         idx_count,
         vtx_count,

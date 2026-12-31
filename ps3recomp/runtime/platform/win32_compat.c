@@ -287,10 +287,15 @@ typedef struct ps3_obj {
 static pthread_mutex_t s_lock  = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  s_multi;                   /* initialised by wait_conds_init */
 static pthread_once_t  s_wait_once = PTHREAD_ONCE_INIT;
+static int             s_multi_ready;             /* release/acquire fast check */
 static int             s_multi_waiters;
 static ps3_obj*        s_threads;                 /* the thread table head */
 
-static void wait_conds_init(void) { ps3__cond_init(&s_multi); }
+static void wait_conds_init(void)
+{
+    ps3__cond_init(&s_multi);
+    __atomic_store_n(&s_multi_ready, 1, __ATOMIC_RELEASE);
+}
 
 static _Thread_local ps3_obj* t_current_thread;   /* set by the trampoline */
 
@@ -371,7 +376,7 @@ static void ft_store(FILETIME* out, unsigned long long v)
 static int obj_signaled_locked(const ps3_obj* o, unsigned long long now)
 {
     switch (o->kind) {
-    case OBJ_EVENT:     return o->signaled;
+    case OBJ_EVENT:     return __atomic_load_n(&o->signaled, __ATOMIC_RELAXED);
     case OBJ_SEMAPHORE: return o->count > 0;
     case OBJ_THREAD:    return o->done;
     case OBJ_TIMER:     return o->timer_set && now >= o->due_ns;
@@ -383,7 +388,7 @@ static int obj_signaled_locked(const ps3_obj* o, unsigned long long now)
 static void obj_consume_locked(ps3_obj* o, unsigned long long now)
 {
     switch (o->kind) {
-    case OBJ_EVENT:     if (!o->manual) o->signaled = 0; break;
+    case OBJ_EVENT:     if (!o->manual) __atomic_store_n(&o->signaled, 0, __ATOMIC_RELAXED); break;
     case OBJ_SEMAPHORE: o->count--; break;
     case OBJ_THREAD:    break;
     case OBJ_TIMER:
@@ -464,7 +469,7 @@ HANDLE CreateEventA(void* sa, BOOL manual_reset, BOOL initial_state, LPCSTR name
     ps3_obj* o = obj_new(OBJ_EVENT);
     if (!o) return NULL;
     o->manual   = manual_reset ? 1 : 0;
-    o->signaled = initial_state ? 1 : 0;
+    __atomic_store_n(&o->signaled, initial_state ? 1 : 0, __ATOMIC_RELAXED);
     return (HANDLE)o;
 }
 HANDLE CreateEventW(void* sa, BOOL manual_reset, BOOL initial_state, LPCWSTR name)
@@ -479,8 +484,13 @@ BOOL SetEvent(HANDLE h)
 {
     ps3_obj* o = obj_of(h);
     if (!o || o->kind != OBJ_EVENT) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    /* An event is binary: setting one that is already set is a no-op. The
+     * lock-free check linearises before any concurrent consume, so no wake
+     * can be lost -- a waiter only sleeps on a clear event. */
+    if (__builtin_expect(__atomic_load_n(&o->signaled, __ATOMIC_RELAXED), 1))
+        return TRUE;
     pthread_mutex_lock(&s_lock);
-    o->signaled = 1;
+    __atomic_store_n(&o->signaled, 1, __ATOMIC_RELAXED);
     obj_changed_locked(o);
     pthread_mutex_unlock(&s_lock);
     return TRUE;
@@ -489,8 +499,10 @@ BOOL ResetEvent(HANDLE h)
 {
     ps3_obj* o = obj_of(h);
     if (!o || o->kind != OBJ_EVENT) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!__atomic_load_n(&o->signaled, __ATOMIC_RELAXED))
+        return TRUE;
     pthread_mutex_lock(&s_lock);
-    o->signaled = 0;
+    __atomic_store_n(&o->signaled, 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&s_lock);
     return TRUE;
 }
@@ -499,9 +511,9 @@ BOOL PulseEvent(HANDLE h)
     ps3_obj* o = obj_of(h);
     if (!o || o->kind != OBJ_EVENT) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
     pthread_mutex_lock(&s_lock);
-    o->signaled = 1;
+    __atomic_store_n(&o->signaled, 1, __ATOMIC_RELAXED);
     obj_changed_locked(o);
-    o->signaled = 0;   /* waiters already woken re-check and consume nothing; Win32 PulseEvent is that unreliable too */
+    __atomic_store_n(&o->signaled, 0, __ATOMIC_RELAXED);   /* waiters already woken re-check and consume nothing; Win32 PulseEvent is that unreliable too */
     pthread_mutex_unlock(&s_lock);
     return TRUE;
 }
@@ -1451,10 +1463,8 @@ BOOL Thread32Next(HANDLE snapshot, THREADENTRY32* entry)
 }
 
 /* --- waits ----------------------------------------------------------------- */
-DWORD WaitForSingleObject(HANDLE h, DWORD ms)
+static PS3__NOINLINE DWORD wait_single_object(ps3_obj* o, DWORD ms)
 {
-    ps3_obj* o = obj_of(h);
-    if (!o) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     int is_timer = (o->kind == OBJ_TIMER);
     DWORD result = WAIT_TIMEOUT;
 
@@ -1483,11 +1493,16 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
         if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; break; }
         if (!ref_held) { o->refs++; ref_held = 1; }
         if (timed) {
-            if (!is_timer) now = mono_ns();
             if (!deadline_set) {
+                if (!is_timer) now = mono_ns();
                 deadline = now + (unsigned long long)ms * 1000000ull;
                 deadline_set = 1;
             }
+#if !defined(__linux__)
+            else if (!is_timer) {
+                now = mono_ns();
+            }
+#endif
         }
         o->waiters++;
         int wrc = wait_until_locked(&o->cv, deadline,
@@ -1504,6 +1519,13 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
     pthread_mutex_unlock(&s_lock);
     if (result == WAIT_TIMEOUT) SetLastError(ERROR_TIMEOUT);
     return result;
+}
+
+DWORD WaitForSingleObject(HANDLE h, DWORD ms)
+{
+    ps3_obj* o = obj_of(h);
+    if (!o) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    return wait_single_object(o, ms);
 }
 
 DWORD WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable)
@@ -1530,12 +1552,12 @@ static inline BOOL wait_check_locked(ps3_obj* const* objs, DWORD count, BOOL wai
     return FALSE;
 }
 
-DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, DWORD ms)
+enum { PS3_WAIT_MAX = 64 };   /* MAXIMUM_WAIT_OBJECTS */
+
+static PS3__NOINLINE DWORD wait_multiple_objects_slow(DWORD count, const HANDLE* handles,
+                                                      BOOL wait_all, DWORD ms)
 {
-    enum { MAX_WAIT = 64 };   /* MAXIMUM_WAIT_OBJECTS */
-    if (count == 0 || count > MAX_WAIT || !handles) { SetLastError(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
-    if (count == 1) return WaitForSingleObject(handles[0], ms);
-    ps3_obj* objs[MAX_WAIT];
+    ps3_obj* objs[PS3_WAIT_MAX];
     int has_timer = 0;
     for (DWORD i = 0; i < count; i++) {
         objs[i] = obj_of(handles[i]);
@@ -1564,17 +1586,23 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
         if (!registered) {
             /* Only a wait that can sleep needs the condvar, the references
              * and the multi-object waiter count; a ready set pays none. */
-            pthread_once(&s_wait_once, wait_conds_init);
+            if (__builtin_expect(!__atomic_load_n(&s_multi_ready, __ATOMIC_ACQUIRE), 0))
+                pthread_once(&s_wait_once, wait_conds_init);
             for (DWORD i = 0; i < count; i++) objs[i]->refs++;
             s_multi_waiters++;
             registered = 1;
         }
         if (timed) {
-            if (!has_timer) now = mono_ns();
             if (!deadline_set) {
+                if (!has_timer) now = mono_ns();
                 deadline = now + (unsigned long long)ms * 1000000ull;
                 deadline_set = 1;
             }
+#if !defined(__linux__)
+            else if (!has_timer) {
+                now = mono_ns();
+            }
+#endif
         }
         unsigned long long due = 0;
         if (has_timer) {
@@ -1594,6 +1622,13 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
     return result;
 }
 
+DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, DWORD ms)
+{
+    if (count == 0 || count > PS3_WAIT_MAX || !handles) { SetLastError(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
+    if (count == 1) return WaitForSingleObject(handles[0], ms);
+    return wait_multiple_objects_slow(count, handles, wait_all, ms);
+}
+
 BOOL CloseHandle(HANDLE h)
 {
     if (h == GetCurrentThread() || h == GetCurrentProcess()) return TRUE;   /* pseudo-handles */
@@ -1608,24 +1643,26 @@ BOOL CloseHandle(HANDLE h)
 /* ---------------------------------------------------------------------------
  * WaitOnAddress / WakeByAddress
  *
- * Separate 64B-aligned waiter counters per bucket (low 32 = Linux futex
+ * Separate 128B-aligned waiter counters per bucket (low 32 = Linux futex
  * waiters on 4B-aligned addresses, high 32 = parking-lot condvar waiters) so
  * WakeByAddress* skips mutex/cond/syscall completely when no waiter exists,
- * with a Dekker SEQ_CST fence/RMW preventing lost wakeups. Parking-lot
- * buckets are 128B-aligned to eliminate Zen 2 adjacent-line false sharing.
+ * with a Dekker SEQ_CST fence/RMW preventing lost wakeups. 128B alignment
+ * covers both x86-64's 64B line and Apple Silicon's 128B line, so adjacent
+ * buckets never share a line.
  * -----------------------------------------------------------------------*/
 #define PL_BUCKETS 64
 typedef struct {
-    __attribute__((aligned(64))) uint64_t packed;   /* lo32=futex, hi32=pl */
-    uint8_t pad[56];
+    __attribute__((aligned(128))) uint64_t packed;   /* lo32=futex, hi32=pl */
+    uint8_t pad[120];
 } pl_wait_slot;
 typedef struct {
     __attribute__((aligned(128))) pthread_mutex_t m;
     pthread_cond_t c;
 } pl_bucket_obj;
-static __attribute__((aligned(64)))  pl_wait_slot  s_pl_w[PL_BUCKETS];
+static __attribute__((aligned(128))) pl_wait_slot  s_pl_w[PL_BUCKETS];
 static __attribute__((aligned(128))) pl_bucket_obj s_pl[PL_BUCKETS];
 static pthread_once_t s_pl_once = PTHREAD_ONCE_INIT;
+static int            s_pl_ready;
 
 static void pl_init(void)
 {
@@ -1633,12 +1670,17 @@ static void pl_init(void)
         pthread_mutex_init(&s_pl[i].m, NULL);
         ps3__cond_init(&s_pl[i].c);
     }
+    __atomic_store_n(&s_pl_ready, 1, __ATOMIC_RELEASE);
 }
 static inline unsigned pl_bucket(const volatile void* a)
 {
     uintptr_t x = (uintptr_t)a;
     x ^= x >> 17; x *= 0x9E3779B1u; x ^= x >> 13;
     return (unsigned)(x & (PL_BUCKETS - 1u));
+}
+static PS3__NOINLINE int pl_equal_slow(const volatile void* a, const void* cmp, size_t size)
+{
+    return memcmp((const void*)a, cmp, size) == 0;
 }
 static inline int pl_equal(const volatile void* a, const void* cmp, size_t size)
 {
@@ -1651,84 +1693,74 @@ static inline int pl_equal(const volatile void* a, const void* cmp, size_t size)
         default: break;
         }
     }
-    return memcmp((const void*)a, cmp, size) == 0;
+    return pl_equal_slow(a, cmp, size);
+}
+static inline int pl_equal_aligned(const volatile void* a, const void* cmp, size_t size)
+{
+    switch (size) {
+    case 1: return __atomic_load_n((const volatile uint8_t*)a,  __ATOMIC_ACQUIRE) == *(const uint8_t*)cmp;
+    case 2: return __atomic_load_n((const volatile uint16_t*)a, __ATOMIC_ACQUIRE) == *(const uint16_t*)cmp;
+    case 4: return __atomic_load_n((const volatile uint32_t*)a, __ATOMIC_ACQUIRE) == *(const uint32_t*)cmp;
+    case 8: return __atomic_load_n((const volatile uint64_t*)a, __ATOMIC_ACQUIRE) == *(const uint64_t*)cmp;
+    default: return 0;
+    }
 }
 
-BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
-{
-    if (!address || !compare || (size != 1 && size != 2 && size != 4 && size != 8)) {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
 #if defined(__linux__)
-    /* Fast path: aligned 4-byte WaitOnAddress uses Linux futex directly. */
-    if (__builtin_expect(size == 4 && (((uintptr_t)address & 3u) == 0), 1)) {
-        uint32_t exp;
-        memcpy(&exp, compare, 4);
-        const volatile uint32_t* addr32 = (const volatile uint32_t*)address;
+static PS3__NOINLINE BOOL wait_on_address_u32_slow(const volatile uint32_t* addr32,
+                                                   uint32_t exp, DWORD ms)
+{
+    unsigned b = pl_bucket(addr32);
+    unsigned long long deadline = 0ull;
+    __atomic_fetch_add(&s_pl_w[b].packed, 1ull, __ATOMIC_SEQ_CST);
+    BOOL ok = TRUE;
+    for (;;) {
         if (__atomic_load_n(addr32, __ATOMIC_ACQUIRE) != exp)
-            return TRUE;
-        if (ms == 0) {
-            SetLastError(ERROR_TIMEOUT);
-            return FALSE;
+            break;
+        struct timespec rel;
+        struct timespec* ptimeout = NULL;
+        if (ms != INFINITE) {
+            unsigned long long now = mono_ns();
+            if (!deadline) {
+                deadline = now + (unsigned long long)ms * 1000000ull;
+            } else if (now >= deadline) {
+                ok = FALSE;
+                break;
+            }
+            unsigned long long rem = deadline - now;
+            rel.tv_sec  = (time_t)(rem / 1000000000ull);
+            rel.tv_nsec = (long)(rem % 1000000000ull);
+            ptimeout = &rel;
         }
-        unsigned b = pl_bucket(address);
-        unsigned long long deadline = 0ull;
-        __atomic_fetch_add(&s_pl_w[b].packed, 1ull, __ATOMIC_SEQ_CST);
-        BOOL ok = TRUE;
-        for (;;) {
-            if (__atomic_load_n(addr32, __ATOMIC_ACQUIRE) != exp)
-                break;
-            struct timespec rel;
-            struct timespec* ptimeout = NULL;
-            if (ms != INFINITE) {
-                unsigned long long now = mono_ns();
-                if (!deadline) {
-                    deadline = now + (unsigned long long)ms * 1000000ull;
-                } else if (now >= deadline) {
-                    ok = FALSE;
-                    break;
-                }
-                unsigned long long rem = deadline - now;
-                rel.tv_sec  = (time_t)(rem / 1000000000ull);
-                rel.tv_nsec = (long)(rem % 1000000000ull);
-                ptimeout = &rel;
-            }
-            long r = syscall(SYS_futex, (int*)(uintptr_t)address, FUTEX_WAIT_PRIVATE,
-                             (int)exp, ptimeout, NULL, 0);
-            if (r == 0 || errno == EAGAIN) {
-                /* Re-read with ACQUIRE so callers/TSan observe waker's publish. */
-                (void)__atomic_load_n(addr32, __ATOMIC_ACQUIRE);
-                break;
-            }
-            if (errno == ETIMEDOUT) {
-                ok = (__atomic_load_n(addr32, __ATOMIC_ACQUIRE) != exp);
-                break;
-            }
-            if (errno != EINTR) {
-                (void)__atomic_load_n(addr32, __ATOMIC_ACQUIRE);
-                break;
-            }
-            /* EINTR: retry until deadline */
+        long r = syscall(SYS_futex, (int*)(uintptr_t)addr32, FUTEX_WAIT_PRIVATE,
+                         (int)exp, ptimeout, NULL, 0);
+        if (r == 0 || errno == EAGAIN) {
+            /* Re-read with ACQUIRE so callers/TSan observe waker's publish. */
+            (void)__atomic_load_n(addr32, __ATOMIC_ACQUIRE);
+            break;
         }
-        __atomic_fetch_sub(&s_pl_w[b].packed, 1ull, __ATOMIC_RELEASE);
-        if (!ok) SetLastError(ERROR_TIMEOUT);
-        return ok;
+        if (errno == ETIMEDOUT) {
+            ok = (__atomic_load_n(addr32, __ATOMIC_ACQUIRE) != exp);
+            break;
+        }
+        if (errno != EINTR) {
+            (void)__atomic_load_n(addr32, __ATOMIC_ACQUIRE);
+            break;
+        }
+        /* EINTR: retry until deadline */
     }
+    __atomic_fetch_sub(&s_pl_w[b].packed, 1ull, __ATOMIC_RELEASE);
+    if (!ok) SetLastError(ERROR_TIMEOUT);
+    return ok;
+}
 #endif
 
-    /* Fast paths for the generic sizes: once the value differs there is
-     * nothing to wait for, and a zero timeout is a pure compare. Neither needs
-     * the bucket hash, one-time init or the bucket mutex. */
-    if (__builtin_expect(!pl_equal(address, compare, size), 0))
-        return TRUE;
-    if (ms == 0) {
-        SetLastError(ERROR_TIMEOUT);
-        return FALSE;
-    }
-
+static PS3__NOINLINE BOOL wait_on_address_generic(volatile VOID* address, PVOID compare,
+                                                  SIZE_T size, DWORD ms)
+{
     unsigned b = pl_bucket(address);
-    pthread_once(&s_pl_once, pl_init);
+    if (__builtin_expect(!__atomic_load_n(&s_pl_ready, __ATOMIC_ACQUIRE), 0))
+        pthread_once(&s_pl_once, pl_init);
     pthread_mutex_lock(&s_pl[b].m);
     BOOL ok = TRUE;
     __atomic_fetch_add(&s_pl_w[b].packed, (1ull << 32), __ATOMIC_SEQ_CST);
@@ -1752,18 +1784,56 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
     return ok;
 }
 
-static inline void ps3__wake_addr(PVOID address, int wake_all)
+static PS3__NOINLINE BOOL wait_on_address_unaligned(volatile VOID* address, PVOID compare,
+                                                     SIZE_T size, DWORD ms)
 {
-    if (__builtin_expect(!address, 0)) return;
-    unsigned b = pl_bucket(address);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    uint64_t w = __atomic_load_n(&s_pl_w[b].packed, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(w == 0ull, 1)) return;
+    if (!pl_equal(address, compare, size))
+        return TRUE;
+    if (ms == 0) {
+        SetLastError(ERROR_TIMEOUT);
+        return FALSE;
+    }
+    return wait_on_address_generic(address, compare, size, ms);
+}
+
+BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
+{
+    if (__builtin_expect(!address || !compare ||
+                         (size != 1 && size != 2 && size != 4 && size != 8), 0)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* Fast paths: once the value differs there is nothing to wait for, and a
+     * zero timeout is a pure compare. Neither needs the bucket hash, one-time
+     * init or the bucket mutex. */
+    if (__builtin_expect((((uintptr_t)address & (size - 1u)) != 0), 0))
+        return wait_on_address_unaligned(address, compare, size, ms);
+    if (__builtin_expect(!pl_equal_aligned(address, compare, size), 0))
+        return TRUE;
+    if (__builtin_expect(ms == 0, 0)) {
+        SetLastError(ERROR_TIMEOUT);
+        return FALSE;
+    }
+#if defined(__linux__)
+    /* Aligned 4-byte WaitOnAddress waits on Linux futex directly. */
+    if (__builtin_expect(size == 4, 1)) {
+        uint32_t exp;
+        memcpy(&exp, compare, 4);
+        return wait_on_address_u32_slow((const volatile uint32_t*)address, exp, ms);
+    }
+#endif
+    return wait_on_address_generic(address, compare, size, ms);
+}
+
+static PS3__NOINLINE void wake_addr_slow(PVOID address, uint64_t w,
+                                         unsigned b, int wake_all)
+{
 #if defined(__linux__)
     if (((uint32_t)w != 0u) && (((uintptr_t)address & 3u) == 0))
         syscall(SYS_futex, (int*)address, FUTEX_WAKE_PRIVATE,
                 wake_all ? INT_MAX : 1, NULL, NULL, 0);
 #else
+    (void)address;
     (void)wake_all;
 #endif
     if ((w >> 32) != 0ull) {
@@ -1773,6 +1843,16 @@ static inline void ps3__wake_addr(PVOID address, int wake_all)
         pthread_cond_broadcast(&s_pl[b].c);
         pthread_mutex_unlock(&s_pl[b].m);
     }
+}
+
+static inline void ps3__wake_addr(PVOID address, int wake_all)
+{
+    if (__builtin_expect(!address, 0)) return;
+    unsigned b = pl_bucket(address);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t w = __atomic_load_n(&s_pl_w[b].packed, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(w == 0ull, 1)) return;
+    wake_addr_slow(address, w, b, wake_all);
 }
 
 void WakeByAddressAll(PVOID address)    { ps3__wake_addr(address, 1); }

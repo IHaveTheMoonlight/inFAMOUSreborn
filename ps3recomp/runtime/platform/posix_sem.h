@@ -33,6 +33,12 @@
 #include <stdlib.h>
 #include <time.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define PS3_SEM_COLD static __attribute__((noinline, unused))
+#else
+#  define PS3_SEM_COLD static inline
+#endif
+
 typedef struct ps3_sem_impl {
     pthread_mutex_t m;
     pthread_cond_t  c;
@@ -68,13 +74,13 @@ static inline int ps3_sem_destroy(ps3_sem_t* s)
 
 /* Take one unit from a count value the caller already read. A RELAXED gate
  * load is enough to notice a non-zero count; the successful CAS's ACQ_REL
- * supplies the acquire for the take and publishes it, while failure legs
- * acquire the value they observed. */
+ * supplies the acquire for the take and publishes it. A failed attempt only
+ * refreshes the guess for the retry, so no ordering is needed on that leg. */
 static inline int ps3_sem_try_dec_val(ps3_sem_impl* p, unsigned c)
 {
     while (c != 0u) {
         if (__atomic_compare_exchange_n(&p->count, &c, c - 1u, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             return 1;
     }
     return 0;
@@ -86,26 +92,24 @@ static inline int ps3_sem_try_dec(ps3_sem_impl* p)
     return ps3_sem_try_dec_val(p, __atomic_load_n(&p->count, __ATOMIC_RELAXED));
 }
 
-/* Same take, but the load participates in the SEQ_CST waiters/count
+/* Same take, but the initial load participates in the SEQ_CST waiters/count
  * handshake with ps3_sem_post. Used by sleepers after waiters++ and after
- * every condition wake/timeout. */
+ * every condition wake/timeout. Once count is non-zero the CAS only needs
+ * ACQ_REL: the waiter is already registered, so its increment is what stops
+ * post from skipping the signal. */
 static inline int ps3_sem_try_dec_seq(ps3_sem_impl* p)
 {
     unsigned c = __atomic_load_n(&p->count, __ATOMIC_SEQ_CST);
     while (c != 0u) {
         if (__atomic_compare_exchange_n(&p->count, &c, c - 1u, 0,
-                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             return 1;
     }
     return 0;
 }
 
-static inline int ps3_sem_post(ps3_sem_t* s)
+PS3_SEM_COLD int ps3_sem_post_slow(ps3_sem_impl* p)
 {
-    ps3_sem_impl* p = s->p;
-    __atomic_fetch_add(&p->count, 1u, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&p->waiters, __ATOMIC_SEQ_CST) == 0u, 1))
-        return 0;
     pthread_mutex_lock(&p->m);
     /* Re-check under the mutex: waiters can only leave (or arrive) under it,
      * and a waiter arriving now will see count > 0 without sleeping. */
@@ -115,7 +119,16 @@ static inline int ps3_sem_post(ps3_sem_t* s)
     return 0;
 }
 
-static inline void ps3_sem_wait_slow(ps3_sem_impl* p)
+static inline int ps3_sem_post(ps3_sem_t* s)
+{
+    ps3_sem_impl* p = s->p;
+    __atomic_fetch_add(&p->count, 1u, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&p->waiters, __ATOMIC_SEQ_CST) == 0u, 1))
+        return 0;
+    return ps3_sem_post_slow(p);
+}
+
+PS3_SEM_COLD void ps3_sem_wait_slow(ps3_sem_impl* p)
 {
     pthread_mutex_lock(&p->m);
     /* A relaxed load gates the CAS: the slow path is usually entered with the
@@ -161,13 +174,9 @@ static inline int ps3_sem_getvalue(ps3_sem_t* s, int* value)
     return 0;
 }
 
-/* Returns 0 on success, -1 with errno = ETIMEDOUT when the deadline passes. */
-static inline int ps3_sem_timedwait(ps3_sem_t* s, const struct timespec* abs_deadline)
+PS3_SEM_COLD int ps3_sem_timedwait_slow(ps3_sem_impl* p,
+                                        const struct timespec* abs_deadline)
 {
-    ps3_sem_impl* p = s->p;
-    if (__builtin_expect(ps3_sem_try_dec(p), 1))
-        return 0;
-
     pthread_mutex_lock(&p->m);
     /* As in wait_slow: avoid a failing locked CAS when count is still zero.
      * No waiter is published yet, so the non-SEQ_CST take is safe here. */
@@ -190,6 +199,15 @@ static inline int ps3_sem_timedwait(ps3_sem_t* s, const struct timespec* abs_dea
     pthread_mutex_unlock(&p->m);
     if (!ok) { errno = ETIMEDOUT; return -1; }
     return 0;
+}
+
+/* Returns 0 on success, -1 with errno = ETIMEDOUT when the deadline passes. */
+static inline int ps3_sem_timedwait(ps3_sem_t* s, const struct timespec* abs_deadline)
+{
+    ps3_sem_impl* p = s->p;
+    if (__builtin_expect(ps3_sem_try_dec(p), 1))
+        return 0;
+    return ps3_sem_timedwait_slow(p, abs_deadline);
 }
 
 #endif /* !_WIN32 */

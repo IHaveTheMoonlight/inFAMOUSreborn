@@ -656,7 +656,7 @@ static PS3__ALWAYS_INLINE void ps3__cv_relock(int kind, void* lock)
     default:                 EnterCriticalSection((CRITICAL_SECTION*)lock); break;
     }
 }
-static inline BOOL ps3__cv_sleep(ps3_condvar* cv, DWORD ms, int kind, void* lock)
+static PS3__NOINLINE BOOL ps3__cv_sleep(ps3_condvar* cv, DWORD ms, int kind, void* lock)
 {
     if (!cv) return FALSE;
     pthread_mutex_lock(&cv->m);

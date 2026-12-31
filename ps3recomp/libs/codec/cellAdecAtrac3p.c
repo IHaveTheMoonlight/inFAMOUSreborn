@@ -81,13 +81,14 @@ static inline void atrac3p_put_be32(u8* dst, u32 v)
 }
 #endif
 
-/* Cold per-word path: build the four words here instead of in the caller's
- * frame so the hot entry points need no local array / stack canary. */
+/* Cold per-word path: issue the four stores directly, without a local word
+ * array in either the caller or this helper (drops the stack canary). */
 static PPU_MEM_NOINLINE void atrac3p_write_pcm_info_slow(u32 ea, u32 ch, u32 sr)
 {
-    const u32 words[4] = { ch, sr, CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME, 16u };
-    for (u32 i = 0; i < 4u; i++)
-        vm_write32(ea + i * 4u, words[i]);
+    vm_write32(ea + 0u,  ch);
+    vm_write32(ea + 4u,  sr);
+    vm_write32(ea + 8u,  CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME);
+    vm_write32(ea + 12u, 16u);
 }
 
 /* Write the 16-byte CellAdecAtrac3pPcmInfo block. Common path is one guarded

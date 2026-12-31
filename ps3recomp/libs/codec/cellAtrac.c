@@ -23,6 +23,7 @@
 #include "cellAtrac.h"
 #include "../../runtime/ppu/ppu_memory.h"
 #include "../../third_party/at3_standalone/at3_bridge.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,6 +43,10 @@
 #if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
   #include <arm_neon.h>
   #define ATRAC_SIMD_NEON 1
+#endif
+#if defined(ATRAC_SIMD_AVX2) || defined(ATRAC_SIMD_SSSE3) || \
+    defined(ATRAC_SIMD_SSE2) || defined(ATRAC_SIMD_NEON)
+  #define ATRAC_SIMD_VEC4 1
 #endif
 
 /* Keep the large pack loops and the frame decoder out of cellAtracDecode's
@@ -76,6 +81,7 @@ typedef struct {
     s32 next_frame;            /* frame the decoder expects next */
     s32 pcm_frame;             /* frame held in pcm[], -1 = none */
     float pcm[2][AT3P_SAMPLES];
+    AtracTrackInfo parse_tmp;  /* SetData parse target, off the stack */
 } AtracSlot;
 
 static AtracSlot s_slots[ATRAC_MAX_SLOTS];
@@ -210,9 +216,11 @@ static ATRAC_NOINLINE int decode_frame(AtracSlot* s, s32 k)
     const u8* frame = s->file + s->t.data_off +
                       (u32)s->next_frame * block_align;
     while (s->next_frame <= k) {
-        int n = 0;
-        if (at3p_decode(s->dec, s->pcm[0], s->pcm[1], &n, frame,
-                        (int)block_align) < 0 || n != AT3P_SAMPLES) {
+        /* Use pcm_frame as the out-count slot so no address-taken local
+         * forces a stack canary on every decoded frame; it is overwritten
+         * with k below and the decoder resets *samples to 0 itself. */
+        if (at3p_decode(s->dec, s->pcm[0], s->pcm[1], &s->pcm_frame, frame,
+                        (int)block_align) < 0 || s->pcm_frame != AT3P_SAMPLES) {
             /* A bad frame decodes as silence rather than ending the track. */
             memset(s->pcm, 0, sizeof(s->pcm));
         }
@@ -232,30 +240,33 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
     AtracSlot* s = slot_of(pHandle);
     if (!s) s = slot_of(0);
     if (!s) return (s32)CELL_ATRAC_ERROR_API_FAIL;
-    AtracTrackInfo t;
     const u8* file = vm_base + pucBufferAddr;
-    int rc = atrac_parse_riff(file, uiReadByte, &t);
+    /* Parse into scratch inside the slot (past all live fields) so the
+     * caller needs no stack struct/canary; on failure the live slot is
+     * still untouched and the next SetData overwrites the scratch. */
+    AtracTrackInfo* t = &s->parse_tmp;
+    int rc = atrac_parse_riff(file, uiReadByte, t);
     if (rc) {
         atrac_log_bad_riff((u32)rc);
         return rc;
     }
-    if (uiReadByte < t.data_off + t.data_bytes)
-        atrac_log_short_data(uiReadByte, t.data_off + t.data_bytes);
+    if (uiReadByte < t->data_off + t->data_bytes)
+        atrac_log_short_data(uiReadByte, t->data_off + t->data_bytes);
     if (s->dec) at3p_close(s->dec);
     const int slot_idx = (int)(s - s_slots);
-    memset(s, 0, sizeof(*s));
+    memset(s, 0, offsetof(AtracSlot, parse_tmp));
     s_slots_used |= (1u << slot_idx);
     s->handle_ea = pHandle;
     s_slot_hint = slot_idx;
     s->file = file;
-    s->t = t;
-    s->pos = t.first;
+    s->t = *t;
+    s->pos = t->first;
     s->next_frame = 0;         /* start of the stream, like the console */
     s->pcm_frame = -1;
     (void)uiBufferByte;
     if (puiWorkMemByte) vm_write32(puiWorkMemByte, 0x1000);
-    atrac_log_setdata(pHandle, t.channels, t.data_bytes / t.block_align,
-                      t.first, t.end, t.loop_start, t.loop_end);
+    atrac_log_setdata(pHandle, t->channels, t->data_bytes / t->block_align,
+                      t->first, t->end, t->loop_start, t->loop_end);
     return CELL_OK;
 }
 
@@ -266,8 +277,9 @@ s32 cellAtracCreateDecoder(u32 pHandle, u32 pucWorkMem, u32 uiPpuThreadPriority,
     AtracSlot* s = slot_of(pHandle);
     if (!s) return (s32)CELL_ATRAC_ERROR_UNSET_DATA;
     if (s->dec) return (s32)CELL_ATRAC_ERROR_DECODER_WAS_CREATED;
-    int ba = (int)s->t.block_align;
-    s->dec = at3p_open((int)s->t.channels, &ba);
+    /* Pass the slot field directly (u32/int are corresponding types) so no
+     * address-taken local forces a stack canary here; parse rejects 0. */
+    s->dec = at3p_open((int)s->t.channels, (int*)&s->t.block_align);
     return s->dec ? CELL_OK : (s32)CELL_ATRAC_ERROR_API_FAIL;
 }
 
@@ -306,6 +318,23 @@ static inline __m128i atrac_bswap32x4_sse2(__m128i v)
     return _mm_shufflehi_epi16(v, _MM_SHUFFLE(2,3,0,1));
 }
 #endif
+
+static inline void atrac_pack_stereo_one(u8* dst, const float* p0,
+                                         const float* p1, s32 i)
+{
+    u32 b0, b1;
+    memcpy(&b0, &p0[i], 4);
+    memcpy(&b1, &p1[i], 4);
+    atrac_store_be32(dst + (size_t)i * 8u, b0);
+    atrac_store_be32(dst + (size_t)i * 8u + 4u, b1);
+}
+
+static inline void atrac_pack_mono_one(u8* dst, const float* p0, s32 i)
+{
+    u32 b0;
+    memcpy(&b0, &p0[i], 4);
+    atrac_store_be32(dst + (size_t)i * 4u, b0);
+}
 
 /* Pack host float PCM as interleaved big-endian float words (same byte order
  * ps3_bswap32 + memcpy produces). The vector loops are unrolled to fill
@@ -524,13 +553,16 @@ static ATRAC_NOINLINE void atrac_pack_pcm_stereo_be(u8* dst, const float* p0, co
         vst1q_u32((uint32_t*)(void*)(dst + (size_t)i * 8u + 16u), vzip2q_u32(l, r));
     }
 #endif
-    for (; i < n; i++) {
-        u32 b0, b1;
-        memcpy(&b0, &p0[i], 4);
-        memcpy(&b1, &p1[i], 4);
-        atrac_store_be32(dst + (size_t)i * 8u, b0);
-        atrac_store_be32(dst + (size_t)i * 8u + 4u, b1);
-    }
+#if defined(ATRAC_SIMD_VEC4)
+    /* The 4-sample vector loop leaves at most three samples. Spell the tail
+     * out as straight branches so Clang does not auto-vectorise it into a
+     * bloated alias-checked epilogue with six callee-saved pushes. */
+    if (i < n) { atrac_pack_stereo_one(dst, p0, p1, i); i++; }
+    if (i < n) { atrac_pack_stereo_one(dst, p0, p1, i); i++; }
+    if (i < n) { atrac_pack_stereo_one(dst, p0, p1, i); }
+#else
+    for (; i < n; i++) atrac_pack_stereo_one(dst, p0, p1, i);
+#endif
 }
 
 static ATRAC_NOINLINE void atrac_pack_pcm_mono_be(u8* dst, const float* p0, s32 n)
@@ -669,11 +701,13 @@ static ATRAC_NOINLINE void atrac_pack_pcm_mono_be(u8* dst, const float* p0, s32 
         vst1q_u32((uint32_t*)(void*)(dst + (size_t)i * 4u), v);
     }
 #endif
-    for (; i < n; i++) {
-        u32 b0;
-        memcpy(&b0, &p0[i], 4);
-        atrac_store_be32(dst + (size_t)i * 4u, b0);
-    }
+#if defined(ATRAC_SIMD_VEC4)
+    if (i < n) { atrac_pack_mono_one(dst, p0, i); i++; }
+    if (i < n) { atrac_pack_mono_one(dst, p0, i); i++; }
+    if (i < n) { atrac_pack_mono_one(dst, p0, i); }
+#else
+    for (; i < n; i++) atrac_pack_mono_one(dst, p0, i);
+#endif
 }
 
 /* Per-sample fallback for the write-watch/reservation/coherence path; kept

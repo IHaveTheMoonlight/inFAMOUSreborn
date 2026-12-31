@@ -144,13 +144,24 @@ static PPU_MEM_NOINLINE void sail_log_player_boot(CellSailPlayerHandle handle)
     printf("[cellSail] PlayerBoot(%u)\n", handle);
 }
 
+/* Bounded view of a guest string for printf precision: no 512-byte stack
+ * copy and no stack canary in the cold logging helpers. */
+static inline const char* sail_guest_str_view(u32 ea, int* len)
+{
+    if (!ea) { *len = 0; return ""; }
+    const char* src = (const char*)(vm_base + ea);
+    const void* nul = memchr(src, '\0', 511u);
+    *len = nul ? (int)((const char*)nul - src) : 511;
+    return src;
+}
+
 static PPU_MEM_NOINLINE void sail_log_open_stream(CellSailPlayerHandle handle, u32 path_ea,
                                                   int has_path)
 {
-    char path_host[512];
-    sail_read_guest_str(path_ea, path_host, sizeof(path_host));
-    printf("[cellSail] PlayerOpenStream(%u, \"%s\") - stub\n", handle,
-           has_path ? path_host : "null");
+    const char* path = "null";
+    int len = 4;
+    if (has_path) path = sail_guest_str_view(path_ea, &len);
+    printf("[cellSail] PlayerOpenStream(%u, \"%.*s\") - stub\n", handle, len, path);
 }
 
 static PPU_MEM_NOINLINE void sail_log_player_start(CellSailPlayerHandle handle)
@@ -172,10 +183,11 @@ static PPU_MEM_NOINLINE void sail_log_create_descriptor(CellSailPlayerHandle han
                                                         s32 streamType, u32 uri_ea,
                                                         int has_uri)
 {
-    char uri_host[512];
-    sail_read_guest_str(uri_ea, uri_host, sizeof(uri_host));
-    printf("[cellSail] CreateDescriptor(player=%u, type=%d, uri=\"%s\")\n", handle,
-           streamType, has_uri ? uri_host : "null");
+    const char* uri = "null";
+    int len = 4;
+    if (has_uri) uri = sail_guest_str_view(uri_ea, &len);
+    printf("[cellSail] CreateDescriptor(player=%u, type=%d, uri=\"%.*s\")\n", handle,
+           streamType, len, uri);
 }
 
 static PPU_MEM_NOINLINE void sail_log_add_descriptor(CellSailPlayerHandle handle,
@@ -756,42 +768,41 @@ s32 cellSailGraphicsAdapterSetPreferredFormat(u32 pSelf, u32 pFormat)
     return CELL_OK;
 }
 
-static PPU_MEM_NOINLINE void sail_copy8_reserved(u32 dst_ea, const u8* src,
+static PPU_MEM_NOINLINE void sail_copy8_reserved(u32 dst_ea, u64 raw,
                                                  u32 first_hit)
 {
     spu_lockline_lock();
-    memcpy(vm_ptr8(dst_ea), src, 8u);
+    memcpy(vm_ptr8(dst_ea), &raw, 8u);
     vm_block_notify_from(first_hit, dst_ea, 8u);
     spu_lockline_unlock();
 }
 
 /* Reserved fast-path copy: read the source before taking the lock line, like
- * the original inlined sequence. Kept out of line with no caller stack array. */
+ * the original inlined sequence. Kept out of line; the value travels in a
+ * register instead of a stack array, so no stack canary is needed. */
 static PPU_MEM_NOINLINE void sail_copy8_reserved_from(u32 dst_ea, u32 src_ea,
                                                       u32 first_hit)
 {
-    u8 raw8[8];
-    memcpy(raw8, vm_ptr8(src_ea), 8u);
-    sail_copy8_reserved(dst_ea, raw8, first_hit);
+    u64 raw;
+    memcpy(&raw, vm_ptr8(src_ea), 8u);
+    sail_copy8_reserved(dst_ea, raw, first_hit);
 }
 
 /* Watched/reserved/coherent copy path, kept out of line so the common entry
  * has no local buffer / stack canary and just the gate + one 8-byte copy. */
 static PPU_MEM_NOINLINE void sail_mem_allocator_copy_slow(u32 alloc_ea, u32 funcs_ea)
 {
-    u8 raw8[8];
-    memcpy(raw8, vm_ptr8(funcs_ea), 8u);
+    u64 raw;
+    memcpy(&raw, vm_ptr8(funcs_ea), 8u);
     if (g_ww_hi && alloc_ea < g_ww_hi && (u64)alloc_ea + 8u > g_ww_lo) {
-        u32 p0, p1;
-        memcpy(&p0, raw8 + 0, 4); memcpy(&p1, raw8 + 4, 4);
-        PS3_WW_CHECK(alloc_ea + 0, ps3_bswap32(p0), 4);
-        PS3_WW_CHECK(alloc_ea + 4, ps3_bswap32(p1), 4);
+        PS3_WW_CHECK(alloc_ea + 0, vm_read32(funcs_ea + 0), 4);
+        PS3_WW_CHECK(alloc_ea + 4, vm_read32(funcs_ea + 4), 4);
     }
     uint32_t first_hit = 0;
     if (PPU_MEM_UNLIKELY(vm_block_first_reserved(alloc_ea, 8u, &first_hit))) {
-        sail_copy8_reserved(alloc_ea, raw8, first_hit);
+        sail_copy8_reserved(alloc_ea, raw, first_hit);
     } else {
-        memcpy(vm_ptr8(alloc_ea), raw8, 8u);
+        memcpy(vm_ptr8(alloc_ea), &raw, 8u);
     }
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
         ppu_resv_break_store(alloc_ea + 0);

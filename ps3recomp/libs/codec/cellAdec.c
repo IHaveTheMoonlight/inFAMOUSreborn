@@ -266,6 +266,17 @@ static PPU_MEM_NOINLINE void adec_write_pcm_slow(CellAdecHandle handle, u32 it,
   #define ADEC_NOINLINE
 #endif
 
+/* Logged startup notifies stay in their own cold helper so the ordinary hot
+ * notify path has no callee-saved spills around the log call (Clang). */
+static ADEC_NOINLINE void adec_notify_logged(CellAdecHandle handle, u32 msg_type,
+                                             s32 msg_data, const AdecSlot* a)
+{
+    adec_log_notify(handle, msg_type, msg_data, a);
+    if (!a->cbFunc || !g_ps3_guest_caller) return;
+    g_ps3_guest_caller(a->cbFunc, (u64)handle, (u64)msg_type,
+                       (u64)(s64)msg_data, (u64)a->cbArg, 0, 0, 0, 0);
+}
+
 /* Fire one guest callback.
  *
  * The guest's cbFunc is a guest EA naming an OPD, so it goes through the
@@ -285,8 +296,10 @@ static ADEC_NOINLINE void adec_notify(CellAdecHandle handle, u32 msg_type, s32 m
 {
     if (handle >= MAX_ADEC || !s_adec[handle].in_use) return;
     const AdecSlot* a = &s_adec[handle];
-    if (PPU_MEM_UNLIKELY(s_adec_notify_logs < 4))
-        adec_log_notify(handle, msg_type, msg_data, a);
+    if (PPU_MEM_UNLIKELY(s_adec_notify_logs < 4)) {
+        adec_notify_logged(handle, msg_type, msg_data, a);
+        return;
+    }
     if (!a->cbFunc || !g_ps3_guest_caller) return;
     g_ps3_guest_caller(a->cbFunc, (u64)handle, (u64)msg_type,
                        (u64)(s64)msg_data, (u64)a->cbArg, 0, 0, 0, 0);
@@ -295,6 +308,15 @@ static ADEC_NOINLINE void adec_notify(CellAdecHandle handle, u32 msg_type, s32 m
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
+
+/* Cold per-word fallback for QueryAttr: keeps the watch/write-watch slow
+ * stores out of the entry point's fast frame. */
+static PPU_MEM_NOINLINE void adec_query_attr_slow(u32 ea)
+{
+    vm_write32(ea + 0x0, 0x40000u);    /* workMemSize: 256 KB */
+    vm_write32(ea + 0x4, 0x00010000u); /* adecVerUpper */
+    vm_write32(ea + 0x8, 0u);          /* adecVerLower */
+}
 
 /* cellAdecQueryAttr: how much work memory the decoder wants, before Open.
  * CellAdecAttr (guest, big-endian): +0 u32 workMemSize, +4 u32 adecVerUpper,
@@ -307,15 +329,13 @@ s32 cellAdecQueryAttr(const CellAdecType* type, void* attr)
         return (s32)CELL_ADEC_ERROR_ARG;
     if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          vm_block_first_reserved(ea, 12u, NULL))) {
-        vm_write32(ea + 0x0, 0x40000u);    /* workMemSize: 256 KB */
-        vm_write32(ea + 0x4, 0x00010000u); /* adecVerUpper */
-        vm_write32(ea + 0x8, 0u);          /* adecVerLower */
-    } else {
-        u8* const dst = vm_ptr8(ea);
-        adec_put_be32(dst + 0x0, 0x40000u);
-        adec_put_be32(dst + 0x4, 0x00010000u);
-        adec_put_be32(dst + 0x8, 0u);
+        adec_query_attr_slow(ea);
+        return CELL_OK;
     }
+    u8* const dst = vm_ptr8(ea);
+    adec_put_be32(dst + 0x0, 0x40000u);
+    adec_put_be32(dst + 0x4, 0x00010000u);
+    adec_put_be32(dst + 0x8, 0u);
     return CELL_OK;
 }
 

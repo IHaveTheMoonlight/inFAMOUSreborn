@@ -215,6 +215,7 @@ priv fn bvh_max8(v: simd<f32, 8>, cur: f32) -> f32 {
 // Used only for the degenerate median-split fallback; zero heap allocation.
 // ----------------------------------------------------------------------------
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn bvh_sift_down(
@@ -263,6 +264,7 @@ priv fn bvh_sift_down(
     }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn bvh_sort_range_by_centroid(
@@ -619,6 +621,7 @@ priv fn bvh_ray_aabb_near8(
 // primitive ranges against prim_indices/prim_aabbs, and stack depth <= 64.
 // ----------------------------------------------------------------------------
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn bvh_tree_valid(
@@ -657,11 +660,30 @@ priv fn bvh_tree_valid(
                 return false
             }
             let k = first
-            while k < end {
-                if prim_indices[k].to_u64() >= max_prim {
-                    return false
+            if max_prim <= 0xFFFFFFFFu64 {
+                let max_prim32 = max_prim.to_u32()
+                let max_prim_v8 = std.simd.u32x8.splat(max_prim32)
+                while k + 8u64 <= end {
+                    let pv = std.simd.u32x8.load_slice(prim_indices, k)
+                    if std.simd.boolx8.bitmask(pv >= max_prim_v8) != 0u32 {
+                        return false
+                    }
+                    k += 8u64
                 }
-                k += 1u64
+                let max_prim_v4 = std.simd.u32x4.splat(max_prim32)
+                while k + 4u64 <= end {
+                    let pv = std.simd.u32x4.load_slice(prim_indices, k)
+                    if std.simd.boolx4.bitmask(pv >= max_prim_v4) != 0u32 {
+                        return false
+                    }
+                    k += 4u64
+                }
+                while k < end {
+                    if prim_indices[k].to_u64() >= max_prim {
+                        return false
+                    }
+                    k += 1u64
+                }
             }
         }
         i += 1u64
@@ -735,6 +757,26 @@ pub fn native_game_bvh_build_flat(
     }
 
     let init_i: u64 = 0u64
+    let ramp8 = std.simd.u32x8.from_array([
+        0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32,
+    ])
+    while init_i + 8u64 <= n {
+        let idx_v = std.simd.u32x8.wrapping_add(
+            std.simd.u32x8.splat(init_i.to_u32()),
+            ramp8,
+        )
+        std.simd.u32x8.store_slice(idx_v, mut prim_indices, init_i)
+        init_i += 8u64
+    }
+    let ramp4 = std.simd.u32x4.from_array([0u32, 1u32, 2u32, 3u32])
+    while init_i + 4u64 <= n {
+        let idx_v = std.simd.u32x4.wrapping_add(
+            std.simd.u32x4.splat(init_i.to_u32()),
+            ramp4,
+        )
+        std.simd.u32x4.store_slice(idx_v, mut prim_indices, init_i)
+        init_i += 4u64
+    }
     while init_i < n {
         prim_indices[init_i] = init_i.to_u32()
         init_i += 1u64
@@ -1290,6 +1332,8 @@ pub fn native_game_bvh_raycast_first(
     let inv_dx = if dx_zero { 0.0f32 } else { 1.0f32 / dx }
     let inv_dy = if dy_zero { 0.0f32 } else { 1.0f32 / dy }
     let inv_dz = if dz_zero { 0.0f32 } else { 1.0f32 / dz }
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
     let oxv = std.simd.f32x4.splat(ox)
     let oyv = std.simd.f32x4.splat(oy)
     let ozv = std.simd.f32x4.splat(oz)
@@ -1404,18 +1448,17 @@ pub fn native_game_bvh_raycast_first(
                     )
                     let ts = std.simd.f32x8.to_array(tv)
                     let prims: [u32; 8] = [p0, p1, p2, p3, p4, p5, p6, p7]
-                    let lane: u64 = 0u64
-                    while lane < 8u64 {
+                    let m = std.simd.boolx8.bitmask(tv >= zero8)
+                    while m != 0u32 {
+                        let lane = std.u32.trailing_zeros(m).to_u64()
                         let t = ts[lane]
                         let prim = prims[lane]
-                        if t >= 0.0f32 {
-                            if !found || t < best_t || (t == best_t && prim < best_prim) {
-                                best_t = t
-                                best_prim = prim
-                                found = true
-                            }
+                        if !found || t < best_t || (t == best_t && prim < best_prim) {
+                            best_t = t
+                            best_prim = prim
+                            found = true
                         }
-                        lane += 1u64
+                        m = m & (m - 1u32)
                     }
                     k += 8u64
                 }
@@ -1434,18 +1477,17 @@ pub fn native_game_bvh_raycast_first(
                     )
                     let ts = std.simd.f32x4.to_array(tv)
                     let prims: [u32; 4] = [p0, p1, p2, p3]
-                    let lane: u64 = 0u64
-                    while lane < 4u64 {
+                    let m = std.simd.boolx4.bitmask(tv >= zero4)
+                    while m != 0u32 {
+                        let lane = std.u32.trailing_zeros(m).to_u64()
                         let t = ts[lane]
                         let prim = prims[lane]
-                        if t >= 0.0f32 {
-                            if !found || t < best_t || (t == best_t && prim < best_prim) {
-                                best_t = t
-                                best_prim = prim
-                                found = true
-                            }
+                        if !found || t < best_t || (t == best_t && prim < best_prim) {
+                            best_t = t
+                            best_prim = prim
+                            found = true
                         }
-                        lane += 1u64
+                        m = m & (m - 1u32)
                     }
                     k += 4u64
                 }

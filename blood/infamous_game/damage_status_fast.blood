@@ -277,6 +277,9 @@ pub fn native_game_status_timers_step(
 
     let active: u32 = 0u32
     let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let dt8 = std.simd.f32x8.splat(dt)
+    let zero_u = std.simd.u32x8.splat(0u32)
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let p = i * 3u64
@@ -297,37 +300,106 @@ pub fn native_game_status_timers_step(
         ])
         let valid = dmg_k_finite_mask8(rem_v) & dmg_k_finite_mask8(acc_v)
             & dmg_k_finite_mask8(period_v) & (rem_v > zero8)
-        let rem_a = std.simd.f32x8.to_array(rem_v)
-        let acc_a = std.simd.f32x8.to_array(acc_v)
-        let period_a = std.simd.f32x8.to_array(period_v)
-        let valid_a = std.simd.boolx8.to_array(valid)
+        let safe_rem = std.simd.f32x8.select(valid, rem_v, zero8)
+        let step_dt = std.simd.f32x8.select(safe_rem < dt8, safe_rem, dt8)
+        let new_rem = std.simd.f32x8.sub(safe_rem, step_dt)
+        let safe_acc = std.simd.f32x8.select(valid, acc_v, zero8)
+        let period_pos = valid & (period_v > zero8)
+        let safe_period = std.simd.f32x8.select(period_pos, period_v, one8)
+        let total = std.simd.f32x8.add(safe_acc, step_dt)
+        let ratio = std.simd.f32x8.div(total, safe_period)
+        let ratio_safe = std.simd.f32x8.select(total > zero8, ratio, zero8)
+        let ticks_raw = std.simd.u32x8.select(
+            period_pos,
+            std.simd.f32x8.to_u32(ratio_safe),
+            zero_u,
+        )
+        let ticks_f = std.simd.u32x8.to_f32(ticks_raw)
+        let rem_acc = std.simd.f32x8.sub(
+            total,
+            std.simd.f32x8.mul(ticks_f, safe_period),
+        )
+        let out_acc = std.simd.f32x8.select(period_pos, rem_acc, acc_v)
+        std.simd.u32x8.store_slice(ticks_raw, mut out_ticks, i)
+        active += std.u32.popcount(
+            std.simd.boolx8.bitmask(valid & (new_rem > zero8)),
+        )
+        let rem_a = std.simd.f32x8.to_array(new_rem)
+        let acc_a = std.simd.f32x8.to_array(out_acc)
+        let pp_bits = std.simd.boolx8.bitmask(period_pos)
         let k: u64 = 0u64
         while k < 8u64 {
             let q = p + k * 3u64
-            if !valid_a[k] {
-                out_ticks[i + k] = 0u32
-                state_3f[q] = 0.0f32
-            } else {
-                let rem = rem_a[k]
-                let step_dt = std.f32.min(dt, rem)
-                let new_rem = rem - step_dt
-                state_3f[q] = new_rem
-                let period = period_a[k]
-                let ticks: u32 = 0u32
-                if period > 0.0f32 {
-                    let total = acc_a[k] + step_dt
-                    ticks = std.f32.to_u32_sat(std.f32.floor(total / period))
-                    state_3f[q + 1u64] = total - ticks.to_f32() * period
-                }
-                out_ticks[i + k] = ticks
-                if new_rem > 0.0f32 {
-                    active += 1u32
-                }
+            state_3f[q] = rem_a[k]
+            if (pp_bits & (1u32 << k.to_u32())) != 0u32 {
+                state_3f[q + 1u64] = acc_a[k]
             }
             k += 1u64
         }
         i += 8u64
     }
+
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let dt_v = std.simd.f32x4.splat(dt)
+    let inf_v = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
+    let zero_u4 = std.simd.u32x4.splat(0u32)
+    while i + 4u64 <= n {
+        let p = i * 3u64
+        let rem_v = std.simd.f32x4.from_array([
+            state_3f[p], state_3f[p + 3u64], state_3f[p + 6u64], state_3f[p + 9u64],
+        ])
+        let acc_v = std.simd.f32x4.from_array([
+            state_3f[p + 1u64], state_3f[p + 4u64],
+            state_3f[p + 7u64], state_3f[p + 10u64],
+        ])
+        let period_v = std.simd.f32x4.from_array([
+            state_3f[p + 2u64], state_3f[p + 5u64],
+            state_3f[p + 8u64], state_3f[p + 11u64],
+        ])
+        let valid = (std.simd.f32x4.abs(rem_v) < inf_v)
+            & (std.simd.f32x4.abs(acc_v) < inf_v)
+            & (std.simd.f32x4.abs(period_v) < inf_v)
+            & (rem_v > zero_v)
+        let safe_rem = std.simd.f32x4.select(valid, rem_v, zero_v)
+        let step_dt = std.simd.f32x4.select(safe_rem < dt_v, safe_rem, dt_v)
+        let new_rem = std.simd.f32x4.sub(safe_rem, step_dt)
+        let safe_acc = std.simd.f32x4.select(valid, acc_v, zero_v)
+        let period_pos = valid & (period_v > zero_v)
+        let safe_period = std.simd.f32x4.select(period_pos, period_v, one_v)
+        let total = std.simd.f32x4.add(safe_acc, step_dt)
+        let ratio = std.simd.f32x4.div(total, safe_period)
+        let ratio_safe = std.simd.f32x4.select(total > zero_v, ratio, zero_v)
+        let ticks_raw = std.simd.u32x4.select(
+            period_pos,
+            std.simd.f32x4.to_u32(ratio_safe),
+            zero_u4,
+        )
+        let ticks_f = std.simd.u32x4.to_f32(ticks_raw)
+        let rem_acc = std.simd.f32x4.sub(
+            total,
+            std.simd.f32x4.mul(ticks_f, safe_period),
+        )
+        let out_acc = std.simd.f32x4.select(period_pos, rem_acc, acc_v)
+        std.simd.u32x4.store_slice(ticks_raw, mut out_ticks, i)
+        active += std.u32.popcount(
+            std.simd.boolx4.bitmask(valid & (new_rem > zero_v)),
+        )
+        let rem_a = std.simd.f32x4.to_array(new_rem)
+        let acc_a = std.simd.f32x4.to_array(out_acc)
+        let pp_bits = std.simd.boolx4.bitmask(period_pos)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let q = p + k * 3u64
+            state_3f[q] = rem_a[k]
+            if (pp_bits & (1u32 << k.to_u32())) != 0u32 {
+                state_3f[q + 1u64] = acc_a[k]
+            }
+            k += 1u64
+        }
+        i += 4u64
+    }
+
     while i < n {
         let p = i * 3u64
         let rem = state_3f[p]

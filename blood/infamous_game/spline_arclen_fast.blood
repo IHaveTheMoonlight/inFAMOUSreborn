@@ -218,19 +218,21 @@ pub fn native_game_bezier_arclen_lut(
     let c3z8 = std.simd.f32x8.splat(ctrl12[11u64])
     let one8 = std.simd.f32x8.splat(1.0f32)
     let three8 = std.simd.f32x8.splat(3.0f32)
+    let ramp8 = std.simd.f32x8.from_array([
+        0.0f32, 1.0f32, 2.0f32, 3.0f32,
+        4.0f32, 5.0f32, 6.0f32, 7.0f32,
+    ])
+    let seg8 = std.simd.f32x8.splat(seg_f)
 
     let i: u32 = 1u32
     while i + 7u32 <= segments {
-        let tv = std.simd.f32x8.from_array([
-            i.to_f32() / seg_f,
-            (i + 1u32).to_f32() / seg_f,
-            (i + 2u32).to_f32() / seg_f,
-            (i + 3u32).to_f32() / seg_f,
-            (i + 4u32).to_f32() / seg_f,
-            (i + 5u32).to_f32() / seg_f,
-            (i + 6u32).to_f32() / seg_f,
-            (i + 7u32).to_f32() / seg_f,
-        ])
+        let tv = std.simd.f32x8.div(
+            std.simd.f32x8.add(
+                std.simd.f32x8.splat(i.to_f32()),
+                ramp8,
+            ),
+            seg8,
+        )
         let uv = std.simd.f32x8.sub(one8, tv)
         let uu = std.simd.f32x8.mul(uv, uv)
         let b0 = std.simd.f32x8.mul(uu, uv)
@@ -277,30 +279,64 @@ pub fn native_game_bezier_arclen_lut(
         let ys = std.simd.f32x8.to_array(pyv)
         let zs = std.simd.f32x8.to_array(pzv)
 
-        let k: u32 = 0u32
-        while k < 8u32 {
-            let dx = xs[k] - prev_x
-            let dy = ys[k] - prev_y
-            let dz = zs[k] - prev_z
-            total = total + std.f32.sqrt(dx * dx + dy * dy + dz * dz)
-            out_lut[(i + k).to_u64()] = total
-            prev_x = xs[k]
-            prev_y = ys[k]
-            prev_z = zs[k]
-            k += 1u32
-        }
+        let prev_xv = std.simd.f32x8.from_array([
+            prev_x, xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6],
+        ])
+        let prev_yv = std.simd.f32x8.from_array([
+            prev_y, ys[0], ys[1], ys[2], ys[3], ys[4], ys[5], ys[6],
+        ])
+        let prev_zv = std.simd.f32x8.from_array([
+            prev_z, zs[0], zs[1], zs[2], zs[3], zs[4], zs[5], zs[6],
+        ])
+        let dxv = std.simd.f32x8.sub(pxv, prev_xv)
+        let dyv = std.simd.f32x8.sub(pyv, prev_yv)
+        let dzv = std.simd.f32x8.sub(pzv, prev_zv)
+        let ds = std.simd.f32x8.to_array(
+            std.simd.f32x8.sqrt(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(dxv, dxv),
+                        std.simd.f32x8.mul(dyv, dyv),
+                    ),
+                    std.simd.f32x8.mul(dzv, dzv),
+                ),
+            ),
+        )
+        total = total + ds[0]
+        out_lut[i.to_u64()] = total
+        total = total + ds[1]
+        out_lut[(i + 1u32).to_u64()] = total
+        total = total + ds[2]
+        out_lut[(i + 2u32).to_u64()] = total
+        total = total + ds[3]
+        out_lut[(i + 3u32).to_u64()] = total
+        total = total + ds[4]
+        out_lut[(i + 4u32).to_u64()] = total
+        total = total + ds[5]
+        out_lut[(i + 5u32).to_u64()] = total
+        total = total + ds[6]
+        out_lut[(i + 6u32).to_u64()] = total
+        total = total + ds[7]
+        out_lut[(i + 7u32).to_u64()] = total
+        prev_x = xs[7]
+        prev_y = ys[7]
+        prev_z = zs[7]
         i += 8u32
     }
 
     let one_v = std.simd.f32x4.splat(1.0f32)
     let three_v = std.simd.f32x4.splat(3.0f32)
+    let ramp4 = std.simd.f32x4.from_array([0.0f32, 1.0f32, 2.0f32, 3.0f32])
+    let seg4 = std.simd.f32x4.splat(seg_f)
 
     while i + 3u32 <= segments {
-        let t0 = i.to_f32() / seg_f
-        let t1 = (i + 1u32).to_f32() / seg_f
-        let t2 = (i + 2u32).to_f32() / seg_f
-        let t3 = (i + 3u32).to_f32() / seg_f
-        let tv = std.simd.f32x4.from_array([t0, t1, t2, t3])
+        let tv = std.simd.f32x4.div(
+            std.simd.f32x4.add(
+                std.simd.f32x4.splat(i.to_f32()),
+                ramp4,
+            ),
+            seg4,
+        )
         let uv = std.simd.f32x4.sub(one_v, tv)
         let uu = std.simd.f32x4.mul(uv, uv)
         let b0 = std.simd.f32x4.mul(uu, uv)
@@ -347,18 +383,34 @@ pub fn native_game_bezier_arclen_lut(
         let ys = std.simd.f32x4.to_array(pyv)
         let zs = std.simd.f32x4.to_array(pzv)
 
-        let k: u32 = 0u32
-        while k < 4u32 {
-            let dx = xs[k] - prev_x
-            let dy = ys[k] - prev_y
-            let dz = zs[k] - prev_z
-            total = total + std.f32.sqrt(dx * dx + dy * dy + dz * dz)
-            out_lut[(i + k).to_u64()] = total
-            prev_x = xs[k]
-            prev_y = ys[k]
-            prev_z = zs[k]
-            k += 1u32
-        }
+        let prev_xv = std.simd.f32x4.from_array([prev_x, xs[0], xs[1], xs[2]])
+        let prev_yv = std.simd.f32x4.from_array([prev_y, ys[0], ys[1], ys[2]])
+        let prev_zv = std.simd.f32x4.from_array([prev_z, zs[0], zs[1], zs[2]])
+        let dxv = std.simd.f32x4.sub(pxv, prev_xv)
+        let dyv = std.simd.f32x4.sub(pyv, prev_yv)
+        let dzv = std.simd.f32x4.sub(pzv, prev_zv)
+        let ds = std.simd.f32x4.to_array(
+            std.simd.f32x4.sqrt(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(dxv, dxv),
+                        std.simd.f32x4.mul(dyv, dyv),
+                    ),
+                    std.simd.f32x4.mul(dzv, dzv),
+                ),
+            ),
+        )
+        total = total + ds[0]
+        out_lut[i.to_u64()] = total
+        total = total + ds[1]
+        out_lut[(i + 1u32).to_u64()] = total
+        total = total + ds[2]
+        out_lut[(i + 2u32).to_u64()] = total
+        total = total + ds[3]
+        out_lut[(i + 3u32).to_u64()] = total
+        prev_x = xs[3]
+        prev_y = ys[3]
+        prev_z = zs[3]
         i += 4u32
     }
 

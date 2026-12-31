@@ -441,6 +441,53 @@ pub fn native_game_reverb_zone_weights(
     active.to_i32()
 }
 
+// Insert one candidate into the sorted top-K output list, preserving the
+// lowest-index-first tie order. Allocation-free leaf helper shared by the
+// vectorized candidate scan and scalar tail.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn aco_voice_insert(
+    scores: [f32],
+    mut out_selected: [u32],
+    k: u64,
+    count_in: u64,
+    idx: u64,
+    score: f32,
+) -> u64 {
+    let count = count_in
+    if count < k {
+        // Existing entries have lower indices, so insert after any
+        // entry with an equal score to keep the lower index first.
+        let pos: u64 = 0u64
+        while pos < count && scores[out_selected[pos].to_u64()] >= score {
+            pos += 1u64
+        }
+        let shift: u64 = count
+        while shift > pos {
+            out_selected[shift] = out_selected[shift - 1u64]
+            shift -= 1u64
+        }
+        out_selected[pos] = idx.to_u32()
+        count + 1u64
+    } else {
+        let worst = scores[out_selected[k - 1u64].to_u64()]
+        if score > worst {
+            let pos: u64 = 0u64
+            while pos < k && scores[out_selected[pos].to_u64()] >= score {
+                pos += 1u64
+            }
+            let shift: u64 = k - 1u64
+            while shift > pos {
+                out_selected[shift] = out_selected[shift - 1u64]
+                shift -= 1u64
+            }
+            out_selected[pos] = idx.to_u32()
+        }
+        count
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 3. Voice priority top-K selector
 //
@@ -477,39 +524,68 @@ pub fn native_game_voice_priority_select(
     }
 
     let count: u64 = 0u64
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let inf8 = std.simd.f32x8.splat(std.f32.from_bits(0x7F800000u32))
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let sv = std.simd.f32x8.load_slice(scores, i)
+        let valid = (std.simd.f32x8.abs(sv) < inf8) & (sv > zero8)
+        let bits = std.simd.boolx8.bitmask(valid)
+        if bits != 0u32 {
+            let sa = std.simd.f32x8.to_array(sv)
+            let m = bits
+            while m != 0u32 {
+                let lane = std.u32.trailing_zeros(m).to_u64()
+                count = aco_voice_insert(
+                    scores,
+                    mut out_selected,
+                    k,
+                    count,
+                    i + lane,
+                    sa[lane],
+                )
+                m = m & (m - 1u32)
+            }
+        }
+        i += 8u64
+    }
+
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let inf4 = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
+    while i + 4u64 <= n {
+        let sv = std.simd.f32x4.load_slice(scores, i)
+        let valid = (std.simd.f32x4.abs(sv) < inf4) & (sv > zero4)
+        let bits = std.simd.boolx4.bitmask(valid)
+        if bits != 0u32 {
+            let sa = std.simd.f32x4.to_array(sv)
+            let m = bits
+            while m != 0u32 {
+                let lane = std.u32.trailing_zeros(m).to_u64()
+                count = aco_voice_insert(
+                    scores,
+                    mut out_selected,
+                    k,
+                    count,
+                    i + lane,
+                    sa[lane],
+                )
+                m = m & (m - 1u32)
+            }
+        }
+        i += 4u64
+    }
+
     while i < n {
         let score = scores[i]
         if std.f32.is_finite(score) && score > 0.0f32 {
-            if count < k {
-                // Existing entries have lower indices, so insert after any
-                // entry with an equal score to keep the lower index first.
-                let pos: u64 = 0u64
-                while pos < count && scores[out_selected[pos].to_u64()] >= score {
-                    pos += 1u64
-                }
-                let shift: u64 = count
-                while shift > pos {
-                    out_selected[shift] = out_selected[shift - 1u64]
-                    shift -= 1u64
-                }
-                out_selected[pos] = i.to_u32()
-                count += 1u64
-            } else {
-                let worst = scores[out_selected[k - 1u64].to_u64()]
-                if score > worst {
-                    let pos: u64 = 0u64
-                    while pos < k && scores[out_selected[pos].to_u64()] >= score {
-                        pos += 1u64
-                    }
-                    let shift: u64 = k - 1u64
-                    while shift > pos {
-                        out_selected[shift] = out_selected[shift - 1u64]
-                        shift -= 1u64
-                    }
-                    out_selected[pos] = i.to_u32()
-                }
-            }
+            count = aco_voice_insert(
+                scores,
+                mut out_selected,
+                k,
+                count,
+                i,
+                score,
+            )
         }
         i += 1u64
     }

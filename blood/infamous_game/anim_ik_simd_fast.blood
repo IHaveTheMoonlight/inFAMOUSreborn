@@ -33,27 +33,57 @@ priv fn anik_finite3(x: f32, y: f32, z: f32) -> bool {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn anik_fk_mul_col(
+priv fn anik_fk_mul_col2(
     w0: simd<f32, 4>,
     w1: simd<f32, 4>,
     w2: simd<f32, 4>,
     w3: simd<f32, 4>,
     local_mats16: [f32],
     col_base: u64,
-) -> simd<f32, 4> {
-    let col = std.simd.f32x4.load_slice(local_mats16, col_base)
-    let l0 = std.simd.f32x4.splat(std.simd.f32x4.lane(col, 0u64))
-    let l1 = std.simd.f32x4.splat(std.simd.f32x4.lane(col, 1u64))
-    let l2 = std.simd.f32x4.splat(std.simd.f32x4.lane(col, 2u64))
-    let l3 = std.simd.f32x4.splat(std.simd.f32x4.lane(col, 3u64))
-    std.simd.f32x4.fma(
+) -> (simd<f32, 4>, simd<f32, 4>) {
+    let colpair = std.simd.f32x8.load_slice(local_mats16, col_base)
+    let col = std.simd.f32x8.to_array(colpair)
+    let a0 = std.simd.f32x4.to_array(w0)
+    let a1 = std.simd.f32x4.to_array(w1)
+    let a2 = std.simd.f32x4.to_array(w2)
+    let a3 = std.simd.f32x4.to_array(w3)
+    let w0x = std.simd.f32x8.from_array([
+        a0[0], a0[1], a0[2], a0[3], a0[0], a0[1], a0[2], a0[3],
+    ])
+    let w1x = std.simd.f32x8.from_array([
+        a1[0], a1[1], a1[2], a1[3], a1[0], a1[1], a1[2], a1[3],
+    ])
+    let w2x = std.simd.f32x8.from_array([
+        a2[0], a2[1], a2[2], a2[3], a2[0], a2[1], a2[2], a2[3],
+    ])
+    let w3x = std.simd.f32x8.from_array([
+        a3[0], a3[1], a3[2], a3[3], a3[0], a3[1], a3[2], a3[3],
+    ])
+    let l0 = std.simd.f32x8.from_array([
+        col[0], col[0], col[0], col[0], col[4], col[4], col[4], col[4],
+    ])
+    let l1 = std.simd.f32x8.from_array([
+        col[1], col[1], col[1], col[1], col[5], col[5], col[5], col[5],
+    ])
+    let l2 = std.simd.f32x8.from_array([
+        col[2], col[2], col[2], col[2], col[6], col[6], col[6], col[6],
+    ])
+    let l3 = std.simd.f32x8.from_array([
+        col[3], col[3], col[3], col[3], col[7], col[7], col[7], col[7],
+    ])
+    let res = std.simd.f32x8.fma(
         l0,
-        w0,
-        std.simd.f32x4.fma(
+        w0x,
+        std.simd.f32x8.fma(
             l1,
-            w1,
-            std.simd.f32x4.fma(l2, w2, std.simd.f32x4.mul(l3, w3)),
+            w1x,
+            std.simd.f32x8.fma(l2, w2x, std.simd.f32x8.mul(l3, w3x)),
         ),
+    )
+    let r = std.simd.f32x8.to_array(res)
+    (
+        std.simd.f32x4.from_array([r[0], r[1], r[2], r[3]]),
+        std.simd.f32x4.from_array([r[4], r[5], r[6], r[7]]),
     )
 }
 
@@ -268,10 +298,8 @@ pub fn native_game_skeleton_fk_world_mats(
             let w2 = std.simd.f32x4.load_slice(world_mats16, pbase + 8u64)
             let w3 = std.simd.f32x4.load_slice(world_mats16, pbase + 12u64)
 
-            let r0 = anik_fk_mul_col(w0, w1, w2, w3, local_mats16, base)
-            let r1 = anik_fk_mul_col(w0, w1, w2, w3, local_mats16, base + 4u64)
-            let r2 = anik_fk_mul_col(w0, w1, w2, w3, local_mats16, base + 8u64)
-            let r3 = anik_fk_mul_col(w0, w1, w2, w3, local_mats16, base + 12u64)
+            let (r0, r1) = anik_fk_mul_col2(w0, w1, w2, w3, local_mats16, base)
+            let (r2, r3) = anik_fk_mul_col2(w0, w1, w2, w3, local_mats16, base + 8u64)
 
             std.simd.f32x4.store_slice(r0, mut world_mats16, base)
             std.simd.f32x4.store_slice(r1, mut world_mats16, base + 4u64)
@@ -599,6 +627,116 @@ pub fn native_game_quat_trans_to_mat4_batch(
             k += 1u64
         }
         i += 8u64
+    }
+
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let two4 = std.simd.f32x4.splat(2.0f32)
+    let eps4 = std.simd.f32x4.splat(1.0e-12f32)
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    while i + 4u64 <= n {
+        let b = i * 7u64
+        let qx = std.simd.f32x4.from_array([
+            qt7[b], qt7[b + 7u64], qt7[b + 14u64], qt7[b + 21u64],
+        ])
+        let qy = std.simd.f32x4.from_array([
+            qt7[b + 1u64], qt7[b + 8u64], qt7[b + 15u64], qt7[b + 22u64],
+        ])
+        let qz = std.simd.f32x4.from_array([
+            qt7[b + 2u64], qt7[b + 9u64], qt7[b + 16u64], qt7[b + 23u64],
+        ])
+        let qw = std.simd.f32x4.from_array([
+            qt7[b + 3u64], qt7[b + 10u64], qt7[b + 17u64], qt7[b + 24u64],
+        ])
+        let tx = std.simd.f32x4.from_array([
+            qt7[b + 4u64], qt7[b + 11u64], qt7[b + 18u64], qt7[b + 25u64],
+        ])
+        let ty = std.simd.f32x4.from_array([
+            qt7[b + 5u64], qt7[b + 12u64], qt7[b + 19u64], qt7[b + 26u64],
+        ])
+        let tz = std.simd.f32x4.from_array([
+            qt7[b + 6u64], qt7[b + 13u64], qt7[b + 20u64], qt7[b + 27u64],
+        ])
+
+        let n2 = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(qx, qx),
+                    std.simd.f32x4.mul(qy, qy),
+                ),
+                std.simd.f32x4.mul(qz, qz),
+            ),
+            std.simd.f32x4.mul(qw, qw),
+        )
+        let valid = n2 > eps4
+        let inv = std.simd.f32x4.div(one4, std.simd.f32x4.sqrt(n2))
+        let x = std.simd.f32x4.select(valid, std.simd.f32x4.mul(qx, inv), zero4)
+        let y = std.simd.f32x4.select(valid, std.simd.f32x4.mul(qy, inv), zero4)
+        let z = std.simd.f32x4.select(valid, std.simd.f32x4.mul(qz, inv), zero4)
+        let w = std.simd.f32x4.select(valid, std.simd.f32x4.mul(qw, inv), one4)
+
+        let xx = std.simd.f32x4.mul(x, x)
+        let yy = std.simd.f32x4.mul(y, y)
+        let zz = std.simd.f32x4.mul(z, z)
+        let xy = std.simd.f32x4.mul(x, y)
+        let xz = std.simd.f32x4.mul(x, z)
+        let yz = std.simd.f32x4.mul(y, z)
+        let wx = std.simd.f32x4.mul(w, x)
+        let wy = std.simd.f32x4.mul(w, y)
+        let wz = std.simd.f32x4.mul(w, z)
+
+        let r00 = std.simd.f32x4.sub(
+            one4,
+            std.simd.f32x4.mul(two4, std.simd.f32x4.add(yy, zz)),
+        )
+        let r10 = std.simd.f32x4.mul(two4, std.simd.f32x4.add(xy, wz))
+        let r20 = std.simd.f32x4.mul(two4, std.simd.f32x4.sub(xz, wy))
+        let r01 = std.simd.f32x4.mul(two4, std.simd.f32x4.sub(xy, wz))
+        let r11 = std.simd.f32x4.sub(
+            one4,
+            std.simd.f32x4.mul(two4, std.simd.f32x4.add(xx, zz)),
+        )
+        let r21 = std.simd.f32x4.mul(two4, std.simd.f32x4.add(yz, wx))
+        let r02 = std.simd.f32x4.mul(two4, std.simd.f32x4.add(xz, wy))
+        let r12 = std.simd.f32x4.mul(two4, std.simd.f32x4.sub(yz, wx))
+        let r22 = std.simd.f32x4.sub(
+            one4,
+            std.simd.f32x4.mul(two4, std.simd.f32x4.add(xx, yy)),
+        )
+
+        let r00a = std.simd.f32x4.to_array(r00)
+        let r10a = std.simd.f32x4.to_array(r10)
+        let r20a = std.simd.f32x4.to_array(r20)
+        let r01a = std.simd.f32x4.to_array(r01)
+        let r11a = std.simd.f32x4.to_array(r11)
+        let r21a = std.simd.f32x4.to_array(r21)
+        let r02a = std.simd.f32x4.to_array(r02)
+        let r12a = std.simd.f32x4.to_array(r12)
+        let r22a = std.simd.f32x4.to_array(r22)
+        let txa = std.simd.f32x4.to_array(tx)
+        let tya = std.simd.f32x4.to_array(ty)
+        let tza = std.simd.f32x4.to_array(tz)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let out_base = (i + k) * 16u64
+            std.simd.f32x8.store_slice(
+                std.simd.f32x8.from_array([
+                    r00a[k], r10a[k], r20a[k], 0.0f32,
+                    r01a[k], r11a[k], r21a[k], 0.0f32,
+                ]),
+                mut out_mats16,
+                out_base,
+            )
+            std.simd.f32x8.store_slice(
+                std.simd.f32x8.from_array([
+                    r02a[k], r12a[k], r22a[k], 0.0f32,
+                    txa[k], tya[k], tza[k], 1.0f32,
+                ]),
+                mut out_mats16,
+                out_base + 8u64,
+            )
+            k += 1u64
+        }
+        i += 4u64
     }
 
     while i < n {

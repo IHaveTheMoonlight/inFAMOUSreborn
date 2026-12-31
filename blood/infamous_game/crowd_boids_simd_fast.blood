@@ -136,7 +136,199 @@ pub fn native_game_crowd_flow_sample_2d(
     let max_gx = (grid_w - 1u32).to_f32()
     let max_gz = (grid_h - 1u32).to_f32()
 
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let ox8 = std.simd.f32x8.splat(origin_x)
+    let oz8 = std.simd.f32x8.splat(origin_z)
+    let inv8 = std.simd.f32x8.splat(inv_cell_size)
+    let max_gx8 = std.simd.f32x8.splat(max_gx)
+    let max_gz8 = std.simd.f32x8.splat(max_gz)
+
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let raw_gx = std.simd.f32x8.mul(
+            std.simd.f32x8.sub(std.simd.f32x8.load_slice(pos_x, i), ox8),
+            inv8,
+        )
+        let raw_gz = std.simd.f32x8.mul(
+            std.simd.f32x8.sub(std.simd.f32x8.load_slice(pos_z, i), oz8),
+            inv8,
+        )
+        let gx_v = std.simd.f32x8.select(
+            raw_gx >= zero8,
+            std.simd.f32x8.select(raw_gx > max_gx8, max_gx8, raw_gx),
+            zero8,
+        )
+        let gz_v = std.simd.f32x8.select(
+            raw_gz >= zero8,
+            std.simd.f32x8.select(raw_gz > max_gz8, max_gz8, raw_gz),
+            zero8,
+        )
+        let x0_v = std.simd.f32x8.to_i32(gx_v)
+        let z0_v = std.simd.f32x8.to_i32(gz_v)
+        let fx_v = std.simd.f32x8.sub(gx_v, std.simd.i32x8.to_f32(x0_v))
+        let fz_v = std.simd.f32x8.sub(gz_v, std.simd.i32x8.to_f32(z0_v))
+        let omfx_v = std.simd.f32x8.sub(one8, fx_v)
+        let omfz_v = std.simd.f32x8.sub(one8, fz_v)
+        let w00_v = std.simd.f32x8.mul(omfx_v, omfz_v)
+        let w10_v = std.simd.f32x8.mul(fx_v, omfz_v)
+        let w01_v = std.simd.f32x8.mul(omfx_v, fz_v)
+        let w11_v = std.simd.f32x8.mul(fx_v, fz_v)
+
+        let x0_a = std.simd.i32x8.to_array(x0_v)
+        let z0_a = std.simd.i32x8.to_array(z0_v)
+        let c00x: [f32; 8] = [0.0f32; 8]
+        let c10x: [f32; 8] = [0.0f32; 8]
+        let c01x: [f32; 8] = [0.0f32; 8]
+        let c11x: [f32; 8] = [0.0f32; 8]
+        let c00z: [f32; 8] = [0.0f32; 8]
+        let c10z: [f32; 8] = [0.0f32; 8]
+        let c01z: [f32; 8] = [0.0f32; 8]
+        let c11z: [f32; 8] = [0.0f32; 8]
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let x0 = x0_a[k].to_u32().to_u64()
+            let z0 = z0_a[k].to_u32().to_u64()
+            let x1 = if x0 + 1u64 < gw { x0 + 1u64 } else { x0 }
+            let z1 = if z0 + 1u64 < gh { z0 + 1u64 } else { z0 }
+            let row0 = z0 * gw
+            let row1 = z1 * gw
+            let idx00 = row0 + x0
+            let idx10 = row0 + x1
+            let idx01 = row1 + x0
+            let idx11 = row1 + x1
+            c00x[k] = grid_vx[idx00]
+            c10x[k] = grid_vx[idx10]
+            c01x[k] = grid_vx[idx01]
+            c11x[k] = grid_vx[idx11]
+            c00z[k] = grid_vz[idx00]
+            c10z[k] = grid_vz[idx10]
+            c01z[k] = grid_vz[idx01]
+            c11z[k] = grid_vz[idx11]
+            k += 1u64
+        }
+
+        let out_xv = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(std.simd.f32x8.from_array(c00x), w00_v),
+                    std.simd.f32x8.mul(std.simd.f32x8.from_array(c10x), w10_v),
+                ),
+                std.simd.f32x8.mul(std.simd.f32x8.from_array(c01x), w01_v),
+            ),
+            std.simd.f32x8.mul(std.simd.f32x8.from_array(c11x), w11_v),
+        )
+        let out_zv = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(std.simd.f32x8.from_array(c00z), w00_v),
+                    std.simd.f32x8.mul(std.simd.f32x8.from_array(c10z), w10_v),
+                ),
+                std.simd.f32x8.mul(std.simd.f32x8.from_array(c01z), w01_v),
+            ),
+            std.simd.f32x8.mul(std.simd.f32x8.from_array(c11z), w11_v),
+        )
+        std.simd.f32x8.store_slice(out_xv, mut out_vx, i)
+        std.simd.f32x8.store_slice(out_zv, mut out_vz, i)
+        i += 8u64
+    }
+
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let ox4 = std.simd.f32x4.splat(origin_x)
+    let oz4 = std.simd.f32x4.splat(origin_z)
+    let inv4 = std.simd.f32x4.splat(inv_cell_size)
+    let max_gx4 = std.simd.f32x4.splat(max_gx)
+    let max_gz4 = std.simd.f32x4.splat(max_gz)
+
+    while i + 4u64 <= n {
+        let raw_gx = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(std.simd.f32x4.load_slice(pos_x, i), ox4),
+            inv4,
+        )
+        let raw_gz = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(std.simd.f32x4.load_slice(pos_z, i), oz4),
+            inv4,
+        )
+        let gx_v = std.simd.f32x4.select(
+            raw_gx >= zero4,
+            std.simd.f32x4.select(raw_gx > max_gx4, max_gx4, raw_gx),
+            zero4,
+        )
+        let gz_v = std.simd.f32x4.select(
+            raw_gz >= zero4,
+            std.simd.f32x4.select(raw_gz > max_gz4, max_gz4, raw_gz),
+            zero4,
+        )
+        let x0_v = std.simd.f32x4.to_i32(gx_v)
+        let z0_v = std.simd.f32x4.to_i32(gz_v)
+        let fx_v = std.simd.f32x4.sub(gx_v, std.simd.i32x4.to_f32(x0_v))
+        let fz_v = std.simd.f32x4.sub(gz_v, std.simd.i32x4.to_f32(z0_v))
+        let omfx_v = std.simd.f32x4.sub(one4, fx_v)
+        let omfz_v = std.simd.f32x4.sub(one4, fz_v)
+        let w00_v = std.simd.f32x4.mul(omfx_v, omfz_v)
+        let w10_v = std.simd.f32x4.mul(fx_v, omfz_v)
+        let w01_v = std.simd.f32x4.mul(omfx_v, fz_v)
+        let w11_v = std.simd.f32x4.mul(fx_v, fz_v)
+
+        let x0_a = std.simd.i32x4.to_array(x0_v)
+        let z0_a = std.simd.i32x4.to_array(z0_v)
+        let c00x: [f32; 4] = [0.0f32; 4]
+        let c10x: [f32; 4] = [0.0f32; 4]
+        let c01x: [f32; 4] = [0.0f32; 4]
+        let c11x: [f32; 4] = [0.0f32; 4]
+        let c00z: [f32; 4] = [0.0f32; 4]
+        let c10z: [f32; 4] = [0.0f32; 4]
+        let c01z: [f32; 4] = [0.0f32; 4]
+        let c11z: [f32; 4] = [0.0f32; 4]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let x0 = x0_a[k].to_u32().to_u64()
+            let z0 = z0_a[k].to_u32().to_u64()
+            let x1 = if x0 + 1u64 < gw { x0 + 1u64 } else { x0 }
+            let z1 = if z0 + 1u64 < gh { z0 + 1u64 } else { z0 }
+            let row0 = z0 * gw
+            let row1 = z1 * gw
+            let idx00 = row0 + x0
+            let idx10 = row0 + x1
+            let idx01 = row1 + x0
+            let idx11 = row1 + x1
+            c00x[k] = grid_vx[idx00]
+            c10x[k] = grid_vx[idx10]
+            c01x[k] = grid_vx[idx01]
+            c11x[k] = grid_vx[idx11]
+            c00z[k] = grid_vz[idx00]
+            c10z[k] = grid_vz[idx10]
+            c01z[k] = grid_vz[idx01]
+            c11z[k] = grid_vz[idx11]
+            k += 1u64
+        }
+
+        let out_xv = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(std.simd.f32x4.from_array(c00x), w00_v),
+                    std.simd.f32x4.mul(std.simd.f32x4.from_array(c10x), w10_v),
+                ),
+                std.simd.f32x4.mul(std.simd.f32x4.from_array(c01x), w01_v),
+            ),
+            std.simd.f32x4.mul(std.simd.f32x4.from_array(c11x), w11_v),
+        )
+        let out_zv = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(std.simd.f32x4.from_array(c00z), w00_v),
+                    std.simd.f32x4.mul(std.simd.f32x4.from_array(c10z), w10_v),
+                ),
+                std.simd.f32x4.mul(std.simd.f32x4.from_array(c01z), w01_v),
+            ),
+            std.simd.f32x4.mul(std.simd.f32x4.from_array(c11z), w11_v),
+        )
+        std.simd.f32x4.store_slice(out_xv, mut out_vx, i)
+        std.simd.f32x4.store_slice(out_zv, mut out_vz, i)
+        i += 4u64
+    }
+
     while i < n {
         let raw_gx = (pos_x[i] - origin_x) * inv_cell_size
         let raw_gz = (pos_z[i] - origin_z) * inv_cell_size

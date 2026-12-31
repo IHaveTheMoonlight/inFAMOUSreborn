@@ -489,18 +489,17 @@ pub fn native_game_cone_best_target(
             )
             let scores = std.simd.f32x8.to_array(score)
             let dists = std.simd.f32x8.to_array(dist)
-            let k8: u64 = 0u64
-            while k8 < 8u64 {
-                if (vbits & (1u32 << k8.to_u32())) != 0u32 {
-                    let sc = scores[k8]
-                    if !found || sc > best_score {
-                        found = true
-                        best_idx = i + k8
-                        best_dist = dists[k8]
-                        best_score = sc
-                    }
+            let m = vbits
+            while m != 0u32 {
+                let lane = std.u32.trailing_zeros(m).to_u64()
+                let sc = scores[lane]
+                if !found || sc > best_score {
+                    found = true
+                    best_idx = i + lane
+                    best_dist = dists[lane]
+                    best_score = sc
                 }
-                k8 += 1u64
+                m = m & (m - 1u32)
             }
         }
         i += 8u64
@@ -542,18 +541,17 @@ pub fn native_game_cone_best_target(
             )
             let scores = std.simd.f32x4.to_array(score)
             let dists = std.simd.f32x4.to_array(dist)
-            let j: u64 = 0u64
-            while j < 4u64 {
-                if (vbits & (1u32 << j.to_u32())) != 0u32 {
-                    let sc = scores[j]
-                    if !found || sc > best_score {
-                        found = true
-                        best_idx = i + j
-                        best_dist = dists[j]
-                        best_score = sc
-                    }
+            let m = vbits
+            while m != 0u32 {
+                let lane = std.u32.trailing_zeros(m).to_u64()
+                let sc = scores[lane]
+                if !found || sc > best_score {
+                    found = true
+                    best_idx = i + lane
+                    best_dist = dists[lane]
+                    best_score = sc
                 }
-                j += 1u64
+                m = m & (m - 1u32)
             }
         }
         i += 4u64

@@ -494,34 +494,64 @@ static const char* http_find_header_end(const char* buf, u32 len)
 #if defined(HTTP_X86_SIMD)
     {
         const __m128i cr128 = _mm_set1_epi8('\r');
+        const __m128i lf128 = _mm_set1_epi8('\n');
+        /* Two vectors cover 32 bytes; mask all 29 complete candidate start
+         * positions, then overlap-advance by 29 bytes. */
+        while (i + 32u <= limit) {
+            const __m128i v0 = _mm_loadu_si128((const __m128i*)(buf + i));
+            const __m128i v1 = _mm_loadu_si128((const __m128i*)(buf + i + 16));
+            const u32 cr = (u32)_mm_movemask_epi8(
+                               _mm_cmpeq_epi8(v0, cr128)) |
+                           ((u32)_mm_movemask_epi8(
+                               _mm_cmpeq_epi8(v1, cr128)) << 16);
+            const u32 lf = (u32)_mm_movemask_epi8(
+                               _mm_cmpeq_epi8(v0, lf128)) |
+                           ((u32)_mm_movemask_epi8(
+                               _mm_cmpeq_epi8(v1, lf128)) << 16);
+            const u32 pat = cr & (lf >> 1) & (cr >> 2) & (lf >> 3) &
+                            0x1FFFFFFFu;
+            if (pat)
+                return buf + i + http_ctz32(pat) + 4;
+            i += 29u;
+        }
         while (i + 16u <= limit) {
             const __m128i v = _mm_loadu_si128((const __m128i*)(buf + i));
-            u32 mask = (u32)_mm_movemask_epi8(_mm_cmpeq_epi8(v, cr128));
-            while (mask) {
-                const u32 pos = i + http_ctz32(mask);
-                if (buf[pos + 1] == '\n' && buf[pos + 2] == '\r' &&
-                    buf[pos + 3] == '\n')
-                    return buf + pos + 4;
-                mask &= mask - 1u;
-            }
-            i += 16u;
+            const u32 cr = (u32)_mm_movemask_epi8(
+                _mm_cmpeq_epi8(v, cr128));
+            const u32 lf = (u32)_mm_movemask_epi8(
+                _mm_cmpeq_epi8(v, lf128));
+            const u32 pat = cr & (lf >> 1) & (cr >> 2) & (lf >> 3) & 0x1FFFu;
+            if (pat)
+                return buf + i + http_ctz32(pat) + 4;
+            i += 13u;
         }
     }
 #endif
 #if defined(HTTP_NEON)
     {
         const uint8x16_t cr128 = vdupq_n_u8('\r');
+        const uint8x16_t lf128 = vdupq_n_u8('\n');
+        while (i + 32u <= limit) {
+            const uint8x16_t v0 = vld1q_u8((const u8*)(buf + i));
+            const uint8x16_t v1 = vld1q_u8((const u8*)(buf + i + 16));
+            const u32 cr = http_neon_movemask(vceqq_u8(v0, cr128)) |
+                           (http_neon_movemask(vceqq_u8(v1, cr128)) << 16);
+            const u32 lf = http_neon_movemask(vceqq_u8(v0, lf128)) |
+                           (http_neon_movemask(vceqq_u8(v1, lf128)) << 16);
+            const u32 pat = cr & (lf >> 1) & (cr >> 2) & (lf >> 3) &
+                            0x1FFFFFFFu;
+            if (pat)
+                return buf + i + http_ctz32(pat) + 4;
+            i += 29u;
+        }
         while (i + 16u <= limit) {
             const uint8x16_t v = vld1q_u8((const u8*)(buf + i));
-            u32 mask = http_neon_movemask(vceqq_u8(v, cr128));
-            while (mask) {
-                const u32 pos = i + http_ctz32(mask);
-                if (buf[pos + 1] == '\n' && buf[pos + 2] == '\r' &&
-                    buf[pos + 3] == '\n')
-                    return buf + pos + 4;
-                mask &= mask - 1u;
-            }
-            i += 16u;
+            const u32 cr = http_neon_movemask(vceqq_u8(v, cr128));
+            const u32 lf = http_neon_movemask(vceqq_u8(v, lf128));
+            const u32 pat = cr & (lf >> 1) & (cr >> 2) & (lf >> 3) & 0x1FFFu;
+            if (pat)
+                return buf + i + http_ctz32(pat) + 4;
+            i += 13u;
         }
     }
 #endif

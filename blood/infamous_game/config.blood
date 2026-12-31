@@ -326,18 +326,34 @@ pub fn GameConfig.default() -> GameConfig {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn cfg_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn str_eq_ci_cfg(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        let ca = std.text.byte(a, i)
-        let cb = std.text.byte(b, i)
-        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
-        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
-        if la != lb { return false }
+    let ra: [u8] = a
+    let rb: [u8] = b
+    let n = ra.len()
+    if n != rb.len() { return false }
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(ra, i))
+        let bv = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(rb, i))
+        if !std.simd.boolx16.all(av == bv) { return false }
+        i += 16u64
+    }
+    while i < n {
+        if cfg_ascii_lower(ra[i]) != cfg_ascii_lower(rb[i]) { return false }
+        i += 1u64
     }
     true
 }
 
+@inline(always)
 priv fn parse_flag(s: str, default_val: bool) -> bool {
     let t: view str = std.text.trim_view(s)
     let v: str = t.to_owned()
@@ -350,16 +366,19 @@ priv fn parse_flag(s: str, default_val: bool) -> bool {
     }
 }
 
+@inline(always)
 priv fn parse_f32_or(s: str, fallback: f32) -> f32 {
     let t: view str = std.text.trim_view(s)
     (try std.num.parse_f32(t.to_owned())).ok() ?? fallback
 }
 
+@inline(always)
 priv fn parse_u32_or(s: str, fallback: u32) -> u32 {
     let t: view str = std.text.trim_view(s)
     (try std.num.parse_u32(t.to_owned())).ok() ?? fallback
 }
 
+@inline(always)
 priv fn parse_i32_or(s: str, fallback: i32) -> i32 {
     let t: view str = std.text.trim_view(s)
     (try std.num.parse_i32(t.to_owned())).ok() ?? fallback
@@ -386,6 +405,7 @@ priv fn parse_u64_hex_or_dec(s: str, fallback: u64) -> u64 {
 }
 
 /// Returns true if `key` is one of the 12 keys accepted by main.cpp load_settings_ini().
+@inline(always)
 pub fn is_settings_ini_key(key: str) -> bool {
     match key {
         "FULLSCREEN" | "PRESENT_VSYNC" | "UI_FPS_CAP" | "KBM_GLYPHS" | "PAD_MOUSE_SPEED" |
@@ -403,6 +423,7 @@ pub fn GameConfig.apply_settings_ini_kv(mut cfg: GameConfig, key: str, value: st
 }
 
 /// Applies the LOW_CPU=1 preset from main.cpp (wins over launcher defaults).
+@inline(always)
 pub fn GameConfig.apply_low_cpu_preset(mut cfg: GameConfig) {
     cfg.low_cpu = true
     cfg.anim_lod = true

@@ -188,6 +188,7 @@ pub struct TrainerRow {
     pub on: bool
 }
 
+@derive(Copy)
 pub struct KillEvent {
     pub obj_ea: u32
     pub delta: f32
@@ -215,9 +216,11 @@ pub fn M4.identity() -> M4 {
 pub fn m4_read_guest(vm: ps3_vm.GuestVm, addr: u32) -> M4 {
     let m: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
     for i in 0u64..4u64 {
-        for j in 0u64..4u64 {
-            m[i][j] = vm.read_f32(addr + (16u64 * i + 4u64 * j).to_u32()).to_f64()
-        }
+        let q = vm.read_u128(addr + (16u64 * i).to_u32())
+        m[i][0] = std.f32.from_bits(q.w0).to_f64()
+        m[i][1] = std.f32.from_bits(q.w1).to_f64()
+        m[i][2] = std.f32.from_bits(q.w2).to_f64()
+        m[i][3] = std.f32.from_bits(q.w3).to_f64()
     }
     M4 { m }
 }
@@ -225,9 +228,13 @@ pub fn m4_read_guest(vm: ps3_vm.GuestVm, addr: u32) -> M4 {
 @overflow(wrap)
 pub fn m4_write_guest(mut vm: ps3_vm.GuestVm, addr: u32, mat: M4) {
     for i in 0u64..4u64 {
-        for j in 0u64..4u64 {
-            vm.write_f32(addr + (16u64 * i + 4u64 * j).to_u32(), mat.m[i][j].to_f32())
+        let q = ps3_core.U128 {
+            w0: std.f32.to_bits(mat.m[i][0].to_f32()),
+            w1: std.f32.to_bits(mat.m[i][1].to_f32()),
+            w2: std.f32.to_bits(mat.m[i][2].to_f32()),
+            w3: std.f32.to_bits(mat.m[i][3].to_f32()),
         }
+        vm.write_u128(addr + (16u64 * i).to_u32(), q)
     }
 }
 
@@ -301,18 +308,23 @@ pub fn m4_inv(a: M4) -> Option<M4> {
 // Guest Pointer & Actor Validation Helpers
 // ============================================================================
 
+@inline(always)
 priv fn tr_heap_ptr(p: u32) -> bool {
     p >= 0x10000000u32 && p < 0xC0000000u32 && (p & 3u32) == 0u32
 }
 
+@inline(always)
 priv fn tr_data_ptr(p: u32) -> bool {
     p >= 0x00700000u32 && p < 0x00A00000u32 && (p & 3u32) == 0u32
 }
 
+@inline(always)
 priv fn tr_vtable_ok(v: u32) -> bool {
     v >= 0x00700000u32 && v < 0x00800000u32 && (v & 3u32) == 0u32
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn tr_f32_abs(x: f32) -> f32 {
     if x < 0.0f32 { 0.0f32 - x } else { x }
 }
@@ -386,6 +398,7 @@ priv fn trainer_player_object_with_hp(vm: ps3_vm.GuestVm) -> (u32, f32, f32) {
 }
 
 /// Majority vote over the 5 player pointer slots (requires >= 2 matching pointers & valid HP range).
+@inline(always)
 pub fn trainer_player_object(vm: ps3_vm.GuestVm) -> u32 {
     let (obj, _mx, _cur) = trainer_player_object_with_hp(vm)
     obj
@@ -516,6 +529,7 @@ pub fn trainer_standin_place(mut vm: ps3_vm.GuestVm, ped: u32, cole: u32) {
 // TrainerState (all cheats, row model, status/HUD lines, movement hooks)
 // ============================================================================
 
+@derive(Copy)
 pub struct TrainerTickReport {
     pub player_ea: u32
     pub health_updated: bool
@@ -1119,6 +1133,8 @@ pub fn TrainerState.anim_hook(t: TrainerState, anim_ea: u32) -> bool {
 // Overlay Menu Row API (rsx_ui_trainer.h contract)
 // ============================================================================
 
+@inline(always)
+@overflow(wrap)
 priv fn is_recent(ts_ms: u64, now_ms: u64) -> bool {
     ts_ms != 0u64 && now_ms >= ts_ms && (now_ms - ts_ms) < TR_RECENT_MS
 }

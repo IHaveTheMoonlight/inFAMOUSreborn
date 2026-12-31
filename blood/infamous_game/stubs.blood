@@ -326,12 +326,12 @@ pub fn pm_patch_lang_text(mut vm: ps3_vm.GuestVm, key_ea: u32, key: str, new_tex
     if old_len == 0u64 || old_len >= 64u64 || new_len > old_len {
         return false
     }
-    let same = true
-    for i in 0u64..new_len {
+    let same = for i in 0u64..new_len {
         if vm.read_u8(text_ea + i.to_u32()) != std.text.byte(new_text, i) {
-            same = false
-            break
+            break false
         }
+    } else {
+        true
     }
     if same && new_len == old_len {
         return false
@@ -349,11 +349,13 @@ pub fn pm_patch_lang_text(mut vm: ps3_vm.GuestVm, key_ea: u32, key: str, new_tex
 // Movie Texture Pool Race Guard (func_00185050)
 // ============================================================================
 
+@inline(always)
 pub fn infamous_movie_pool(vm: ps3_vm.GuestVm, player_ea: u32) -> u32 {
     if player_ea == 0u32 { return 0u32 }
     vm.read_u32(player_ea + MOVIE_OFF_POOL)
 }
 
+@inline(always)
 pub fn infamous_movie_pool_should_wait(vm: ps3_vm.GuestVm, player_ea: u32, waited_ms: u32, limit_ms: u32) -> bool {
     if player_ea == 0u32 || limit_ms == 0u32 || waited_ms >= limit_ms {
         return false
@@ -474,10 +476,12 @@ pub fn AnimLodState.from_config(cfg: GameConfig) -> AnimLodState {
     }
 }
 
+@inline(always)
 pub fn AnimLodState.enabled(s: AnimLodState, abx: i32) -> bool {
     s.env_on || (abx & ABX_ANIM_LOD_BIT) != 0
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn al_find(mut s: AnimLodState, obj: u32, add: bool) -> Option<u64> {
     let h = ((obj * 2654435761u32) >> 19u32).to_u64() & 8191u64
@@ -494,6 +498,8 @@ priv fn al_find(mut s: AnimLodState, obj: u32, add: bool) -> Option<u64> {
     .None
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn al_abs(x: f32) -> f32 {
     if x < 0.0f32 { 0.0f32 - x } else { x }
 }

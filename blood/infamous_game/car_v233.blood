@@ -71,6 +71,7 @@ pub struct CarInst {
     pub lr: u32
 }
 
+@inline(always)
 pub fn CarInst.empty() -> CarInst {
     CarInst {
         inst: 0u32,
@@ -88,10 +89,13 @@ pub fn CarInst.empty() -> CarInst {
     }
 }
 
+@inline(always)
 priv fn car_va(a: u32) -> bool {
     a >= 0x10000u32 && a < 0xF0000000u32 && (a & 3u32) == 0u32
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn car_dist3(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
     let x = ax - bx
     let y = ay - by
@@ -170,6 +174,7 @@ pub fn CarPopState.from_config(cfg: GameConfig) -> CarPopState {
     }
 }
 
+@inline(always)
 pub fn CarPopState.is_vehicle_spawner(s: CarPopState, self_ea: u32) -> bool {
     for i in 0u64..s.pop_nveh {
         if s.pop_veh[i] == self_ea {
@@ -179,10 +184,12 @@ pub fn CarPopState.is_vehicle_spawner(s: CarPopState, self_ea: u32) -> bool {
     false
 }
 
+@inline(always)
 pub fn CarPopState.enter(mut s: CarPopState, self_ea: u32) {
     s.pop_cur = self_ea
 }
 
+@inline(always)
 pub fn CarPopState.leave(mut s: CarPopState) {
     s.pop_cur = 0u32
 }
@@ -310,6 +317,7 @@ pub fn CarV233State.from_config(cfg: GameConfig) -> CarV233State {
     }
 }
 
+@inline(always)
 pub fn CarV233State.knobs_now(s: CarV233State, ab_phase: i32) -> bool {
     !s.phase_ab || (ab_phase & 1) == 0
 }
@@ -331,6 +339,7 @@ pub fn CarV233State.init_constants(mut s: CarV233State, vm: ps3_vm.GuestVm) -> b
     true
 }
 
+@inline(always)
 pub fn CarV233State.is_vmodel(s: CarV233State, model_ea: u32) -> bool {
     for i in 0u64..s.num_vmodels {
         if s.vmodels[i] == model_ea { return true }
@@ -366,6 +375,7 @@ pub fn CarV233State.find_inst(mut s: CarV233State, inst: u32, add: bool) -> Opti
     .None
 }
 
+@inline(always)
 priv fn view_index(mut s: CarV233State, view_ea: u32) -> u64 {
     for i in 0u64..CAR_MAX_VIEWS {
         if s.views[i] == view_ea { return i }

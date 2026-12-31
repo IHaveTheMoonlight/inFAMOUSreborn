@@ -64,7 +64,7 @@ pub struct ClockSnapshot {
 }
 
 /// Zero, near-zero (|f| < 0.01), or non-finite IEEE-754 float bits.
-@overflow(wrap)
+@inline(always)
 pub fn is_scale_stopped(bits: u32) -> bool {
     ((bits & CLOCK_STOPPED_EXP_MASK) == CLOCK_STOPPED_EXP_MASK) ||
     ((bits & CLOCK_STOPPED_ABS_MASK) < CLOCK_STOPPED_FLOOR_BITS)
@@ -85,8 +85,19 @@ pub fn clock_layout_valid(vm: ps3_vm.GuestVm) -> bool {
 @overflow(wrap)
 pub fn read_clock_snapshot(vm: ps3_vm.GuestVm) -> ClockSnapshot {
     let w: [u32; 36] = [0u32; 36]
-    for i in 0u64..36u64 {
-        w[i] = vm.read_u32(CLOCK_BASE_EA + (i * 4u64).to_u32())
+    let base_off = (CLOCK_BASE_EA & ps3_vm.VM_CHUNK_MASK).to_u64()
+    if base_off + 144u64 <= ps3_vm.VM_CHUNK_SIZE {
+        let slot = vm.page_dir[(CLOCK_BASE_EA >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        if slot >= 0i32 {
+            let chunk = vm.chunks[slot.to_u64()].view_of()
+            for i in 0u64..36u64 {
+                w[i] = std.bytes.load_u32_be(chunk, base_off + i * 4u64)
+            }
+        }
+    } else {
+        for i in 0u64..36u64 {
+            w[i] = vm.read_u32(CLOCK_BASE_EA + (i * 4u64).to_u32())
+        }
     }
     let factors: [f32; 16] = [0.0f32; 16]
     for i in 0u64..16u64 {
@@ -235,12 +246,14 @@ pub fn LodAdapt.begin(mut la: LodAdapt, now_ns: u64, ab_phase: i32) -> bool {
     false
 }
 
+@inline(always)
 pub fn LodAdapt.end(mut la: LodAdapt, now_ns: u64) {
     if la.enabled {
         la.last_end_ns = now_ns
     }
 }
 
+@inline(always)
 pub fn LodAdapt.effective_scale(la: LodAdapt) -> f32 {
     la.kscale * la.cur
 }
@@ -249,7 +262,7 @@ pub fn LodAdapt.effective_scale(la: LodAdapt) -> f32 {
 // Heartbeat & Unified Frame Pacer
 // ============================================================================
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct HeartbeatStats {
     pub enabled: bool
     pub window_start_ns: u64
@@ -486,23 +499,28 @@ pub fn FramePacer.tick_vblank_due(mut fp: FramePacer, now_ns: u64) -> u32 {
         fp.vblank_next_ns = now_ns
     }
     let fired: u32 = 0u32
-    while now_ns >= fp.vblank_next_ns && fired < MAX_CATCHUP_VBLANKS {
-        fp.vblank_next_ns = fp.vblank_next_ns + VBLANK_NTSC_PERIOD_NS
-        fired = fired + 1u32
-    }
-    if fired >= MAX_CATCHUP_VBLANKS {
-        fp.vblank_next_ns = now_ns
+    if now_ns >= fp.vblank_next_ns {
+        let due = (now_ns - fp.vblank_next_ns) / VBLANK_NTSC_PERIOD_NS + 1u64
+        if due >= MAX_CATCHUP_VBLANKS.to_u64() {
+            fired = MAX_CATCHUP_VBLANKS
+            fp.vblank_next_ns = now_ns
+        } else {
+            fired = due.to_u32()
+            fp.vblank_next_ns = fp.vblank_next_ns + due * VBLANK_NTSC_PERIOD_NS
+        }
     }
     fp.heartbeat.window_vblanks = fp.heartbeat.window_vblanks + fired.to_u64()
     fp.heartbeat.total_vblanks = fp.heartbeat.total_vblanks + fired.to_u64()
     fired
 }
 
+@inline(always)
 pub fn FramePacer.record_flip(mut fp: FramePacer) {
     fp.heartbeat.window_flips = fp.heartbeat.window_flips + 1u64
     fp.heartbeat.total_flips = fp.heartbeat.total_flips + 1u64
 }
 
+@inline(always)
 pub fn FramePacer.record_fifo_drain(mut fp: FramePacer) {
     fp.heartbeat.window_fifo_drains = fp.heartbeat.window_fifo_drains + 1u64
     fp.heartbeat.total_fifo_drains = fp.heartbeat.total_fifo_drains + 1u64

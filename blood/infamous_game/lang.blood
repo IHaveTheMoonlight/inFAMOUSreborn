@@ -175,6 +175,8 @@ pub fn GameLang.from_cell_sysutil_lang(cell: i32) -> GameLang {
     }
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 {
         b + 32u8
@@ -183,12 +185,23 @@ priv fn ascii_lower_byte(b: u8) -> u8 {
     }
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn str_eq_ci(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        if ascii_lower_byte(std.text.byte(a, i)) != ascii_lower_byte(std.text.byte(b, i)) {
-            return false
-        }
+    let ra: [u8] = a
+    let rb: [u8] = b
+    let n = ra.len()
+    if n != rb.len() { return false }
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let av = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(ra, i))
+        let bv = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(rb, i))
+        if !std.simd.boolx16.all(av == bv) { return false }
+        i += 16u64
+    }
+    while i < n {
+        if ascii_lower_byte(ra[i]) != ascii_lower_byte(rb[i]) { return false }
+        i += 1u64
     }
     true
 }
@@ -280,6 +293,7 @@ pub enum LangApplyResult {
     Applied { game_lang: i32, cell_lang: i32, release_idx: u32, entry_ea: u32 }
 }
 
+@derive(Copy)
 pub struct LangHookState {
     pub done: bool
     pub applied_game_lang: i32

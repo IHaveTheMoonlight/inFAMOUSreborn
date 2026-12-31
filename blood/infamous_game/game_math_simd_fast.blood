@@ -19,7 +19,7 @@ namespace infamous_game
 // input (except the count-based kernels, which return the processed count).
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn gm_simd_transpose_f32x4(
     r0: simd<f32, 4>,
@@ -49,6 +49,24 @@ priv fn gm_simd_transpose_f32x4(
 // non-negative entry distance (or the exit distance when the ray origin is
 // inside the box), clamped by max_t. Misses write -1.0f32.
 // ----------------------------------------------------------------------------
+
+// Loads four contiguous xyz triples (12 floats) with three vector loads and
+// de-interleaves them into x/y/z lane vectors.
+@inline(always)
+@overflow(wrap)
+priv fn gm_simd_load_xyz4(
+    xyz: [f32],
+    base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let v0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(xyz, base))
+    let v1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(xyz, base + 4u64))
+    let v2 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(xyz, base + 8u64))
+    (
+        std.simd.f32x4.from_array([v0[0], v0[3], v1[2], v2[1]]),
+        std.simd.f32x4.from_array([v0[1], v1[0], v1[3], v2[2]]),
+        std.simd.f32x4.from_array([v0[2], v1[1], v2[0], v2[3]]),
+    )
+}
 
 @inline(always)
 @overflow(wrap)
@@ -188,42 +206,8 @@ pub fn native_game_ray_aabb_batch_f32x4(
     let i: u64 = 0u64
     while i + 4u64 <= n {
         let b = i * 3u64
-        let mnx = std.simd.f32x4.from_array([
-            aabb_min_xyz[b],
-            aabb_min_xyz[b + 3u64],
-            aabb_min_xyz[b + 6u64],
-            aabb_min_xyz[b + 9u64],
-        ])
-        let mny = std.simd.f32x4.from_array([
-            aabb_min_xyz[b + 1u64],
-            aabb_min_xyz[b + 4u64],
-            aabb_min_xyz[b + 7u64],
-            aabb_min_xyz[b + 10u64],
-        ])
-        let mnz = std.simd.f32x4.from_array([
-            aabb_min_xyz[b + 2u64],
-            aabb_min_xyz[b + 5u64],
-            aabb_min_xyz[b + 8u64],
-            aabb_min_xyz[b + 11u64],
-        ])
-        let mxx = std.simd.f32x4.from_array([
-            aabb_max_xyz[b],
-            aabb_max_xyz[b + 3u64],
-            aabb_max_xyz[b + 6u64],
-            aabb_max_xyz[b + 9u64],
-        ])
-        let mxy = std.simd.f32x4.from_array([
-            aabb_max_xyz[b + 1u64],
-            aabb_max_xyz[b + 4u64],
-            aabb_max_xyz[b + 7u64],
-            aabb_max_xyz[b + 10u64],
-        ])
-        let mxz = std.simd.f32x4.from_array([
-            aabb_max_xyz[b + 2u64],
-            aabb_max_xyz[b + 5u64],
-            aabb_max_xyz[b + 8u64],
-            aabb_max_xyz[b + 11u64],
-        ])
+        let (mnx, mny, mnz) = gm_simd_load_xyz4(aabb_min_xyz, b)
+        let (mxx, mxy, mxz) = gm_simd_load_xyz4(aabb_max_xyz, b)
 
         let (lox, hix) = gm_simd_slab_axis4(
             std.simd.f32x4.sub(mnx, oxv),
@@ -501,12 +485,23 @@ pub fn native_game_skin_4bone_batch(
         return -1i32
     }
 
-    let k: u64 = 0u64
-    while k < need_w {
-        if bone_idx4[k].to_u64() >= nb {
-            return -1i32
+    // Bone indices are u8, so any bone_count >= 256 accepts every index.
+    if nb <= 255u64 {
+        let limit_v = std.simd.u8x16.splat(nb.to_u8())
+        let k: u64 = 0u64
+        while k + 16u64 <= need_w {
+            let idx_v = std.simd.u8x16.load_slice(bone_idx4, k)
+            if !std.simd.boolx16.all(idx_v < limit_v) {
+                return -1i32
+            }
+            k += 16u64
         }
-        k += 1u64
+        while k < need_w {
+            if bone_idx4[k].to_u64() >= nb {
+                return -1i32
+            }
+            k += 1u64
+        }
     }
 
     let zero = std.simd.f32x4.splat(0.0f32)

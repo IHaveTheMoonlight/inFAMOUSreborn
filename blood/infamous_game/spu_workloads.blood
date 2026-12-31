@@ -300,10 +300,12 @@ pub fn SpuWorkloadRegistry.register_all(mut r: SpuWorkloadRegistry) {
     r.active_image_id = 0
 }
 
+@inline(always)
 pub fn SpuWorkloadRegistry.workload_count(r: SpuWorkloadRegistry) -> u64 {
     r.workloads.len()
 }
 
+@inline(always)
 pub fn SpuWorkloadRegistry.jobmod_count(r: SpuWorkloadRegistry) -> u64 {
     r.jobmods.len()
 }
@@ -370,7 +372,7 @@ priv fn jobmod_static_name(image_id: i32) -> str {
     }
 }
 
-@inline
+@inline(always)
 priv fn find_jobmod_by_u64s(r: SpuWorkloadRegistry, lo: u64, hi: u64) -> Option<u64> {
     let jms = r.jobmods.view_of()
     let n = jms.len()
@@ -395,7 +397,7 @@ priv fn find_jobmod_by_u64s(r: SpuWorkloadRegistry, lo: u64, hi: u64) -> Option<
     .None
 }
 
-@inline
+@inline(always)
 pub fn SpuWorkloadRegistry.find_jobmod_by_sig(r: SpuWorkloadRegistry, sig: [u8; 16]) -> Option<u64> {
     find_jobmod_by_u64s(r, std.bytes.load_u64_le(sig, 0u64), std.bytes.load_u64_le(sig, 8u64))
 }

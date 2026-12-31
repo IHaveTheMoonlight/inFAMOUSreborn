@@ -173,6 +173,7 @@ pub enum BackendKind {
     WindowsD3d12,
 }
 
+@inline(always)
 pub fn default_backend_kind() -> BackendKind {
     match std.os.target() {
         .Windows => .WindowsD3d12,
@@ -236,6 +237,7 @@ pub struct LiveDrawConfig {
     pub rf_early: bool = false
 }
 
+@inline(always)
 pub fn LiveDrawConfig.default() -> LiveDrawConfig {
     LiveDrawConfig {}
 }
@@ -263,6 +265,7 @@ pub fn LiveDrawConfig.all_off() -> LiveDrawConfig {
     }
 }
 
+@inline(always)
 pub fn LiveDrawConfig.effective_split_cap(cfg: LiveDrawConfig) -> u32 {
     if cfg.frame_split_at >= FRAME_SPLIT_MIN_CAP && cfg.frame_split_at < MAX_DRAWS {
         cfg.frame_split_at
@@ -349,6 +352,7 @@ pub struct RsxRenderState {
     pub bs_zpass: u32 = RSX_STENCIL_KEEP
 }
 
+@inline(always)
 pub fn RsxRenderState.default() -> RsxRenderState {
     RsxRenderState {}
 }
@@ -393,6 +397,7 @@ priv fn fnv_u64(hash: u64, v: u64) -> u64 {
 // alpha_ref_raw, alpha_ref_format, and stencil reference are intentionally omitted!
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn hash_render_state(rs: RsxRenderState, seed: u64) -> u64 {
     let h = seed
     h = fnv_u32(h, rs.alpha_test_enable)
@@ -441,6 +446,7 @@ pub struct PsoKey {
     pub render_state: RsxRenderState = RsxRenderState {}
 }
 
+@inline(always)
 pub fn PsoKey.fixed(render_state: RsxRenderState, rt_fmt: u32, rt_count: u32) -> PsoKey {
     PsoKey {
         vp_hash: 0x4E464958u64,
@@ -458,6 +464,7 @@ pub fn PsoKey.fixed(render_state: RsxRenderState, rt_fmt: u32, rt_count: u32) ->
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PsoKey.hash_key(k: PsoKey) -> u64 {
     let h: u64 = 1469598103934665603u64
     h = fnv_u64(h, k.vp_hash)
@@ -489,6 +496,7 @@ priv fn restart_segment_bounds(cuts: [u32], source_refs: u32, seg_idx: u64) -> (
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn topology_index_count(primitive: u32, source_refs: u32, cuts: [u32]) -> u32 {
     let ncuts = cuts.len()
     match primitive {
@@ -553,13 +561,16 @@ pub fn expand_topology_indices(primitive: u32, source_refs: u32, cuts: [u32], oc
             let count = source_refs - (source_refs % 3u32)
             let cu = count.to_u64()
             if no_map {
+                let ramp = std.simd.u32x4.from_array([
+                    0u32, 1u32, 2u32, 3u32,
+                ])
                 let i: u64 = 0u64
                 while i + 4u64 <= cu {
-                    let b = i.to_u32()
-                    ov[i] = b
-                    ov[i + 1u64] = b + 1u32
-                    ov[i + 2u64] = b + 2u32
-                    ov[i + 3u64] = b + 3u32
+                    let v = std.simd.u32x4.wrapping_add(
+                        ramp,
+                        std.simd.u32x4.splat(i.to_u32()),
+                    )
+                    std.simd.u32x4.store_slice(v, mut ov, i)
                     i = i + 4u64
                 }
                 while i < cu {
@@ -569,10 +580,8 @@ pub fn expand_topology_indices(primitive: u32, source_refs: u32, cuts: [u32], oc
             } else if full_map {
                 let i: u64 = 0u64
                 while i + 4u64 <= cu {
-                    ov[i] = occ_to_unique[i]
-                    ov[i + 1u64] = occ_to_unique[i + 1u64]
-                    ov[i + 2u64] = occ_to_unique[i + 2u64]
-                    ov[i + 3u64] = occ_to_unique[i + 3u64]
+                    let v = std.simd.u32x4.load_slice(occ_to_unique, i)
+                    std.simd.u32x4.store_slice(v, mut ov, i)
                     i = i + 4u64
                 }
                 while i < cu {
@@ -841,6 +850,7 @@ pub fn expand_topology_indices(primitive: u32, source_refs: u32, cuts: [u32], oc
     out
 }
 
+@inline(always)
 pub fn surface_format_from_rsx(color_format: u32) -> u32 {
     match color_format & 0x1Fu32 {
         RSX_SURFACE_FMT_F_W16Z16Y16X16 => RSX_BE_FMT_R16G16B16A16F,

@@ -42,11 +42,13 @@ pub struct UiColor {
     pub a: f32 = 1.0f32
 }
 
+@inline(always)
 pub fn UiColor.rgba(r: f32, g: f32, b: f32, a: f32) -> UiColor {
     UiColor { r, g, b, a }
 }
 
 // Signature inFAMOUS electric blue accent from rsx_ui_overlay.c
+@inline(always)
 pub fn ui_electric_blue(alpha: f32) -> UiColor {
     UiColor { r: 0.36f32, g: 0.72f32, b: 1.0f32, a: alpha }
 }
@@ -127,11 +129,62 @@ priv fn glyph_5x7(code: u8) -> [u8; 7] {
 // Immediate-Mode 2D Primitives on SoftwareFramebuffer
 // ============================================================================
 
+@inline(always)
 pub fn ui_measure_text(s: str, scale: u32) -> u32 {
     let sc = if scale == 0u32 { 1u32 } else { scale }
     s.len().to_u32() * 6u32 * sc
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn ui_pack_unit4(v: simd<f32, 4>) -> simd<u32, 4> {
+    std.simd.f32x4.to_u32(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(
+                std.simd.f32x4.clamp(v, 0.0f32, 1.0f32),
+                std.simd.f32x4.splat(255.0f32),
+            ),
+            std.simd.f32x4.splat(0.5f32),
+        ),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ui_blend_rgba4(
+    packed: simd<u32, 4>,
+    sr_a: simd<f32, 4>,
+    sg_a: simd<f32, 4>,
+    sb_a: simd<f32, 4>,
+    sa: simd<f32, 4>,
+    inv: simd<f32, 4>,
+) -> simd<u32, 4> {
+    let mask = std.simd.u32x4.splat(0xFFu32)
+    let c255 = std.simd.f32x4.splat(255.0f32)
+    let dr = std.simd.f32x4.div(
+        std.simd.u32x4.to_f32(packed & mask),
+        c255,
+    )
+    let dg = std.simd.f32x4.div(
+        std.simd.u32x4.to_f32((packed >> 8u32) & mask),
+        c255,
+    )
+    let db = std.simd.f32x4.div(
+        std.simd.u32x4.to_f32((packed >> 16u32) & mask),
+        c255,
+    )
+    let da = std.simd.f32x4.div(
+        std.simd.u32x4.to_f32(packed >> 24u32),
+        c255,
+    )
+    let rr = ui_pack_unit4(std.simd.f32x4.add(sr_a, std.simd.f32x4.mul(dr, inv)))
+    let gg = ui_pack_unit4(std.simd.f32x4.add(sg_a, std.simd.f32x4.mul(dg, inv)))
+    let bb = ui_pack_unit4(std.simd.f32x4.add(sb_a, std.simd.f32x4.mul(db, inv)))
+    let aa = ui_pack_unit4(std.simd.f32x4.add(sa, std.simd.f32x4.mul(da, inv)))
+    rr | (gg << 8u32) | (bb << 16u32) | (aa << 24u32)
+}
+
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn ui_fill_rect(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, col: UiColor) {
     if w <= 0i32 || h <= 0i32 || col.a <= 0.0f32 { return }
@@ -139,14 +192,17 @@ pub fn ui_fill_rect(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32,
     let y0 = if y < 0i32 { 0i32 } else { y }
     let fbw = fb.width.to_i32()
     let fbh = fb.height.to_i32()
-    let x1 = if x + w > fbw { fbw } else { x + w }
-    let y1 = if y + h > fbh { fbh } else { y + h }
+    let x_end = x + w
+    let y_end = y + h
+    let x1 = if x_end > fbw { fbw } else { x_end }
+    let y1 = if y_end > fbh { fbh } else { y_end }
     if x0 >= x1 || y0 >= y1 { return }
     let sa = std.f32.clamp(col.a, 0.0f32, 1.0f32)
     let fbw_u = fb.width.to_u64()
     let col_m = fb.color.items.slice_mut(0u64, fbw_u * fb.height.to_u64() * 4u64)
     let row_stride = fbw_u << 2u64
     let span_w = (x1 - x0).to_u64()
+    let span_bytes = span_w << 2u64
     if sa >= 1.0f32 {
         let rr = u8_from_unit(col.r)
         let gg = u8_from_unit(col.g)
@@ -154,10 +210,15 @@ pub fn ui_fill_rect(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32,
         let px = rr.to_u32() | (gg.to_u32() << 8u32) | (bb.to_u32() << 16u32) | 0xFF000000u32
         let pat32 = std.simd.u32x8.splat(px)
         let pat16 = std.simd.u32x4.splat(px)
-        let span_bytes = span_w << 2u64
-        for py in y0..y1 {
+        let py = y0
+        while py < y1 {
             let base = py.to_u64() * row_stride + (x0.to_u64() << 2u64)
             let off: u64 = 0u64
+            while off + 64u64 <= span_bytes {
+                std.simd.u32x8.store(pat32, mut col_m, base + off)
+                std.simd.u32x8.store(pat32, mut col_m, base + off + 32u64)
+                off = off + 64u64
+            }
             while off + 32u64 <= span_bytes {
                 std.simd.u32x8.store(pat32, mut col_m, base + off)
                 off = off + 32u64
@@ -170,15 +231,30 @@ pub fn ui_fill_rect(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32,
                 ps3_core.write_le_u32(mut col_m, base + off, px)
                 off = off + 4u64
             }
+            py += 1i32
         }
     } else {
         let inv = 1.0f32 - sa
         let sr_a = col.r * sa
         let sg_a = col.g * sa
         let sb_a = col.b * sa
-        for py in y0..y1 {
-            let off = py.to_u64() * row_stride + (x0.to_u64() << 2u64)
-            for _px in x0..x1 {
+        let sr_v = std.simd.f32x4.splat(sr_a)
+        let sg_v = std.simd.f32x4.splat(sg_a)
+        let sb_v = std.simd.f32x4.splat(sb_a)
+        let sa_v = std.simd.f32x4.splat(sa)
+        let inv_v = std.simd.f32x4.splat(inv)
+        let py = y0
+        while py < y1 {
+            let base = py.to_u64() * row_stride + (x0.to_u64() << 2u64)
+            let end = base + span_bytes
+            let off = base
+            while off + 16u64 <= end {
+                let dst = std.simd.u32x4.load(col_m, off)
+                let packed = ui_blend_rgba4(dst, sr_v, sg_v, sb_v, sa_v, inv_v)
+                std.simd.u32x4.store(packed, mut col_m, off)
+                off = off + 16u64
+            }
+            while off < end {
                 let dr = U8_NORM_LUT[col_m[off].to_u64()]
                 let dg = U8_NORM_LUT[col_m[off + 1u64].to_u64()]
                 let db = U8_NORM_LUT[col_m[off + 2u64].to_u64()]
@@ -190,11 +266,13 @@ pub fn ui_fill_rect(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32,
                 ps3_core.write_le_u32(mut col_m, off, packed)
                 off = off + 4u64
             }
+            py += 1i32
         }
     }
     fb.pixels_written = fb.pixels_written + (y1 - y0).to_u64() * span_w
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn ui_fill_rect_gradient_h(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, c0: UiColor, c1: UiColor) {
     if w <= 0i32 || h <= 0i32 { return }
@@ -202,40 +280,71 @@ pub fn ui_fill_rect_gradient_h(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i
     let y0 = if y < 0i32 { 0i32 } else { y }
     let fbw = fb.width.to_i32()
     let fbh = fb.height.to_i32()
-    let x1 = if x + w > fbw { fbw } else { x + w }
-    let y1 = if y + h > fbh { fbh } else { y + h }
+    let x_end = x + w
+    let y_end = y + h
+    let x1 = if x_end > fbw { fbw } else { x_end }
+    let y1 = if y_end > fbh { fbh } else { y_end }
     if x0 >= x1 || y0 >= y1 { return }
     let inv_wf = 1.0f32 / std.f32.max((w - 1i32).to_f32(), 1.0f32)
     let fbw_u = fb.width.to_u64()
     let col_m = fb.color.items.slice_mut(0u64, fbw_u * fb.height.to_u64() * 4u64)
     let row_stride = fbw_u << 2u64
     let written: u64 = 0u64
-    for px in x0..x1 {
+    let px = x0
+    while px < x1 {
         let t = std.f32.clamp((px - x).to_f32() * inv_wf, 0.0f32, 1.0f32)
         let sa = std.f32.clamp(c0.a + (c1.a - c0.a) * t, 0.0f32, 1.0f32)
-        if sa <= 0.0f32 { continue }
-        let sr_a = (c0.r + (c1.r - c0.r) * t) * sa
-        let sg_a = (c0.g + (c1.g - c0.g) * t) * sa
-        let sb_a = (c0.b + (c1.b - c0.b) * t) * sa
-        let inv = 1.0f32 - sa
-        let off = y0.to_u64() * row_stride + (px.to_u64() << 2u64)
-        for _py in y0..y1 {
-            let dr = U8_NORM_LUT[col_m[off].to_u64()]
-            let dg = U8_NORM_LUT[col_m[off + 1u64].to_u64()]
-            let db = U8_NORM_LUT[col_m[off + 2u64].to_u64()]
-            let da = U8_NORM_LUT[col_m[off + 3u64].to_u64()]
-            let packed = u8_from_unit(sr_a + dr * inv).to_u32()
-                | (u8_from_unit(sg_a + dg * inv).to_u32() << 8u32)
-                | (u8_from_unit(sb_a + db * inv).to_u32() << 16u32)
-                | (u8_from_unit(sa + da * inv).to_u32() << 24u32)
-            ps3_core.write_le_u32(mut col_m, off, packed)
-            off = off + row_stride
+        if !(sa <= 0.0f32) {
+            let sr_a = (c0.r + (c1.r - c0.r) * t) * sa
+            let sg_a = (c0.g + (c1.g - c0.g) * t) * sa
+            let sb_a = (c0.b + (c1.b - c0.b) * t) * sa
+            let inv = 1.0f32 - sa
+            let sr_v = std.simd.f32x4.splat(sr_a)
+            let sg_v = std.simd.f32x4.splat(sg_a)
+            let sb_v = std.simd.f32x4.splat(sb_a)
+            let sa_v = std.simd.f32x4.splat(sa)
+            let inv_v = std.simd.f32x4.splat(inv)
+            let stride2 = row_stride * 2u64
+            let stride3 = row_stride * 3u64
+            let col_off = px.to_u64() << 2u64
+            let py = y0
+            while py < y1 {
+                let off = py.to_u64() * row_stride + col_off
+                if py + 4i32 <= y1 {
+                    let dst = std.simd.u32x4.from_array([
+                        std.bytes.load_u32_le(col_m, off),
+                        std.bytes.load_u32_le(col_m, off + row_stride),
+                        std.bytes.load_u32_le(col_m, off + stride2),
+                        std.bytes.load_u32_le(col_m, off + stride3),
+                    ])
+                    let packed = ui_blend_rgba4(dst, sr_v, sg_v, sb_v, sa_v, inv_v)
+                    let pa = std.simd.u32x4.to_array(packed)
+                    ps3_core.write_le_u32(mut col_m, off, pa[0])
+                    ps3_core.write_le_u32(mut col_m, off + row_stride, pa[1])
+                    ps3_core.write_le_u32(mut col_m, off + stride2, pa[2])
+                    ps3_core.write_le_u32(mut col_m, off + stride3, pa[3])
+                    py += 4i32
+                } else {
+                    let dr = U8_NORM_LUT[col_m[off].to_u64()]
+                    let dg = U8_NORM_LUT[col_m[off + 1u64].to_u64()]
+                    let db = U8_NORM_LUT[col_m[off + 2u64].to_u64()]
+                    let da = U8_NORM_LUT[col_m[off + 3u64].to_u64()]
+                    let packed = u8_from_unit(sr_a + dr * inv).to_u32()
+                        | (u8_from_unit(sg_a + dg * inv).to_u32() << 8u32)
+                        | (u8_from_unit(sb_a + db * inv).to_u32() << 16u32)
+                        | (u8_from_unit(sa + da * inv).to_u32() << 24u32)
+                    ps3_core.write_le_u32(mut col_m, off, packed)
+                    py += 1i32
+                }
+            }
+            written = written + (y1 - y0).to_u64()
         }
-        written = written + (y1 - y0).to_u64()
+        px += 1i32
     }
     fb.pixels_written = fb.pixels_written + written
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn ui_fill_rect_gradient_v(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, c0: UiColor, c1: UiColor) {
     if w <= 0i32 || h <= 0i32 { return }
@@ -243,73 +352,113 @@ pub fn ui_fill_rect_gradient_v(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i
     let y0 = if y < 0i32 { 0i32 } else { y }
     let fbw = fb.width.to_i32()
     let fbh = fb.height.to_i32()
-    let x1 = if x + w > fbw { fbw } else { x + w }
-    let y1 = if y + h > fbh { fbh } else { y + h }
+    let x_end = x + w
+    let y_end = y + h
+    let x1 = if x_end > fbw { fbw } else { x_end }
+    let y1 = if y_end > fbh { fbh } else { y_end }
     if x0 >= x1 || y0 >= y1 { return }
     let inv_hf = 1.0f32 / std.f32.max((h - 1i32).to_f32(), 1.0f32)
     let fbw_u = fb.width.to_u64()
     let col_m = fb.color.items.slice_mut(0u64, fbw_u * fb.height.to_u64() * 4u64)
     let row_stride = fbw_u << 2u64
+    let span_w = (x1 - x0).to_u64()
+    let span_bytes = span_w << 2u64
     let written: u64 = 0u64
-    for py in y0..y1 {
+    let py = y0
+    while py < y1 {
         let t = std.f32.clamp((py - y).to_f32() * inv_hf, 0.0f32, 1.0f32)
         let sa = std.f32.clamp(c0.a + (c1.a - c0.a) * t, 0.0f32, 1.0f32)
-        if sa <= 0.0f32 { continue }
-        let sr_a = (c0.r + (c1.r - c0.r) * t) * sa
-        let sg_a = (c0.g + (c1.g - c0.g) * t) * sa
-        let sb_a = (c0.b + (c1.b - c0.b) * t) * sa
-        let inv = 1.0f32 - sa
-        let off = py.to_u64() * row_stride + (x0.to_u64() << 2u64)
-        for _px in x0..x1 {
-            let dr = U8_NORM_LUT[col_m[off].to_u64()]
-            let dg = U8_NORM_LUT[col_m[off + 1u64].to_u64()]
-            let db = U8_NORM_LUT[col_m[off + 2u64].to_u64()]
-            let da = U8_NORM_LUT[col_m[off + 3u64].to_u64()]
-            let packed = u8_from_unit(sr_a + dr * inv).to_u32()
-                | (u8_from_unit(sg_a + dg * inv).to_u32() << 8u32)
-                | (u8_from_unit(sb_a + db * inv).to_u32() << 16u32)
-                | (u8_from_unit(sa + da * inv).to_u32() << 24u32)
-            ps3_core.write_le_u32(mut col_m, off, packed)
-            off = off + 4u64
+        if !(sa <= 0.0f32) {
+            let sr_a = (c0.r + (c1.r - c0.r) * t) * sa
+            let sg_a = (c0.g + (c1.g - c0.g) * t) * sa
+            let sb_a = (c0.b + (c1.b - c0.b) * t) * sa
+            let inv = 1.0f32 - sa
+            let sr_v = std.simd.f32x4.splat(sr_a)
+            let sg_v = std.simd.f32x4.splat(sg_a)
+            let sb_v = std.simd.f32x4.splat(sb_a)
+            let sa_v = std.simd.f32x4.splat(sa)
+            let inv_v = std.simd.f32x4.splat(inv)
+            let base = py.to_u64() * row_stride + (x0.to_u64() << 2u64)
+            let end = base + span_bytes
+            let off = base
+            while off + 16u64 <= end {
+                let dst = std.simd.u32x4.load(col_m, off)
+                let packed = ui_blend_rgba4(dst, sr_v, sg_v, sb_v, sa_v, inv_v)
+                std.simd.u32x4.store(packed, mut col_m, off)
+                off = off + 16u64
+            }
+            while off < end {
+                let dr = U8_NORM_LUT[col_m[off].to_u64()]
+                let dg = U8_NORM_LUT[col_m[off + 1u64].to_u64()]
+                let db = U8_NORM_LUT[col_m[off + 2u64].to_u64()]
+                let da = U8_NORM_LUT[col_m[off + 3u64].to_u64()]
+                let packed = u8_from_unit(sr_a + dr * inv).to_u32()
+                    | (u8_from_unit(sg_a + dg * inv).to_u32() << 8u32)
+                    | (u8_from_unit(sb_a + db * inv).to_u32() << 16u32)
+                    | (u8_from_unit(sa + da * inv).to_u32() << 24u32)
+                ps3_core.write_le_u32(mut col_m, off, packed)
+                off = off + 4u64
+            }
+            written = written + span_w
         }
-        written = written + (x1 - x0).to_u64()
+        py += 1i32
     }
     fb.pixels_written = fb.pixels_written + written
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn ui_draw_char(mut fb: SoftwareFramebuffer, code: u8, x: i32, y: i32, scale: u32, col: UiColor) {
     let sc = if scale == 0u32 { 1u32 } else { scale }
     let rows = glyph_5x7(code)
-    for ry in 0u64..7u64 {
+    let sc_i = sc.to_i32()
+    let ry: u64 = 0u64
+    while ry < 7u64 {
         let bits = rows[ry]
-        for rx in 0u32..5u32 {
+        let row_y = y + (ry.to_u32() * sc).to_i32()
+        let rx: u32 = 0u32
+        while rx < 5u32 {
             let mask = 1u8 << (4u32 - rx).to_u8()
             if (bits & mask) != 0u8 {
+                let start = rx
+                rx += 1u32
+                while rx < 5u32 {
+                    let next_mask = 1u8 << (4u32 - rx).to_u8()
+                    if (bits & next_mask) == 0u8 { break }
+                    rx += 1u32
+                }
                 ui_fill_rect(
                     mut fb,
-                    x + (rx * sc).to_i32(),
-                    y + (ry.to_u32() * sc).to_i32(),
-                    sc.to_i32(),
-                    sc.to_i32(),
+                    x + (start * sc).to_i32(),
+                    row_y,
+                    ((rx - start) * sc).to_i32(),
+                    sc_i,
                     col,
                 )
+            } else {
+                rx += 1u32
             }
         }
+        ry += 1u64
     }
 }
 
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn ui_draw_text(mut fb: SoftwareFramebuffer, s: str, x: i32, y: i32, scale: u32, col: UiColor) {
     let sc = if scale == 0u32 { 1u32 } else { scale }
     let raw: [u8] = s
+    let n = raw.len()
     let adv = (6u32 * sc).to_i32()
     let pen = x
-    for i in 0u64..raw.len() {
+    let i: u64 = 0u64
+    while i < n {
         let c = raw[i]
         if c != 32u8 {
             ui_draw_char(mut fb, c, pen, y, sc, col)
         }
         pen = pen + adv
+        i += 1u64
     }
 }
 

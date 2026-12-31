@@ -52,7 +52,8 @@ pub fn native_rsx_compute_acmr_u16(
     if out_misses.len() < 1u64 {
         return -1.0f32
     }
-    if fifo_size < 1u32 || fifo_size > 64u32 {
+    let fifo = fifo_size.to_u64()
+    if fifo < 1u64 || fifo > 64u64 {
         return -1.0f32
     }
     let n = tri_count.to_u64()
@@ -68,11 +69,11 @@ pub fn native_rsx_compute_acmr_u16(
         return 0.0f32
     }
 
-    // Ring buffer of cached vertex indices; only the first `used` slots
-    // starting at `head` are live.
-    let cache: [u32; 64] = [0u32; 64]
-    let head: u32 = 0u32
-    let used: u32 = 0u32
+    // Duplicated ring buffer of cached vertex indices: slot `s` is mirrored at
+    // `s + fifo`, so scanning the live window from `head` never wraps/branches.
+    let cache: [u16; 128] = [0u16; 128]
+    let head: u64 = 0u64
+    let used: u64 = 0u64
     let misses: u64 = 0u64
 
     let t: u64 = 0u64
@@ -80,30 +81,29 @@ pub fn native_rsx_compute_acmr_u16(
         let base = t * 3u64
         let lane: u64 = 0u64
         while lane < 3u64 {
-            let v = idx[base + lane].to_u32()
+            let v = idx[base + lane]
             let hit = false
-            let k: u32 = 0u32
+            let k: u64 = 0u64
             while k < used {
-                let slot = head + k
-                let s = if slot >= fifo_size { slot - fifo_size } else { slot }
-                if cache[s.to_u64()] == v {
+                if cache[head + k] == v {
                     hit = true
                     break
                 }
-                k += 1u32
+                k += 1u64
             }
             if !hit {
                 misses += 1u64
-                if used < fifo_size {
+                if used < fifo {
                     let slot = head + used
-                    let s = if slot >= fifo_size { slot - fifo_size } else { slot }
-                    cache[s.to_u64()] = v
-                    used += 1u32
+                    cache[slot] = v
+                    cache[slot + fifo] = v
+                    used += 1u64
                 } else {
-                    cache[head.to_u64()] = v
-                    head += 1u32
-                    if head >= fifo_size {
-                        head = 0u32
+                    cache[head] = v
+                    cache[head + fifo] = v
+                    head += 1u64
+                    if head >= fifo {
+                        head = 0u64
                     }
                 }
             }
@@ -154,16 +154,33 @@ pub fn native_rsx_remap_vertex_fetch_order_u16(
     }
 
     // Pass 1: validate every source index before mutating any output.
+    // When vtx_count > 65535 every u16 index is in range by construction, so
+    // the whole validation pass collapses to a no-op.
     let i: u64 = 0u64
-    while i < n {
-        if idx[i].to_u64() >= v {
-            return -1i32
+    if v <= 65535u64 {
+        let vv = std.simd.u16x16.splat(v.to_u16())
+        while i + 16u64 <= n {
+            let block = std.simd.u16x16.load_slice(idx, i)
+            if std.simd.boolx16.bitmask(block >= vv) != 0u32 {
+                return -1i32
+            }
+            i += 16u64
         }
-        i += 1u64
+        while i < n {
+            if idx[i].to_u64() >= v {
+                return -1i32
+            }
+            i += 1u64
+        }
     }
 
-    // Initialize the remap table to "unused".
+    // Initialize the remap table to "unused" with u32x4 stores.
+    let neg1 = std.simd.i32x4.splat(-1i32)
     i = 0u64
+    while i + 4u64 <= v {
+        std.simd.i32x4.store_slice(neg1, mut remap_tbl, i)
+        i += 4u64
+    }
     while i < v {
         remap_tbl[i] = -1i32
         i += 1u64
@@ -173,8 +190,7 @@ pub fn native_rsx_remap_vertex_fetch_order_u16(
     let next_id: u32 = 0u32
     i = 0u64
     while i < n {
-        let old = idx[i].to_u32()
-        let old_u64 = old.to_u64()
+        let old_u64 = idx[i].to_u64()
         let rid = remap_tbl[old_u64]
         if rid < 0i32 {
             rid = next_id.to_i32()
@@ -231,9 +247,35 @@ pub fn native_rsx_apply_vertex_remap_bytes(
     }
 
     // Pass 1: validate remap entries and find the highest destination slot.
-    let max_new: i32 = -1i32
+    let neg1v = std.simd.i32x4.splat(-1i32)
+    let zerov = std.simd.i32x4.splat(0i32)
+    let nv = std.simd.i32x4.splat(n.to_i32())
+    let maxv = neg1v
     let copied: u64 = 0u64
     let old: u64 = 0u64
+    while old + 4u64 <= n {
+        let rv = std.simd.i32x4.load_slice(remap_tbl, old)
+        let unused = rv == neg1v
+        let used_ok = (rv >= zerov) & (rv < nv)
+        if std.simd.boolx4.bitmask(unused | used_ok) != 0xFu32 {
+            return -1i32
+        }
+        copied += std.u32.popcount(std.simd.boolx4.bitmask(used_ok)).to_u64()
+        maxv = std.simd.i32x4.max(
+            maxv,
+            std.simd.i32x4.select(used_ok, rv, neg1v),
+        )
+        old += 4u64
+    }
+    let max_lanes = std.simd.i32x4.to_array(maxv)
+    let max_new = max_lanes[0]
+    let mi: u64 = 1u64
+    while mi < 4u64 {
+        if max_lanes[mi] > max_new {
+            max_new = max_lanes[mi]
+        }
+        mi += 1u64
+    }
     while old < n {
         let r = remap_tbl[old]
         if r != -1i32 {
@@ -268,6 +310,16 @@ pub fn native_rsx_apply_vertex_remap_bytes(
             let src_base = old * stride
             let dst_base = r.to_u64() * stride
             let off: u64 = 0u64
+            while off + 32u64 <= stride {
+                let block = std.simd.u8x32.load(src_vtx, src_base + off)
+                std.simd.u8x32.store(block, mut dst_vtx, dst_base + off)
+                off += 32u64
+            }
+            while off + 16u64 <= stride {
+                let block = std.simd.u8x16.load(src_vtx, src_base + off)
+                std.simd.u8x16.store(block, mut dst_vtx, dst_base + off)
+                off += 16u64
+            }
             while off + 8u64 <= stride {
                 let w = std.bytes.load_u64_le(src_vtx, src_base + off)
                 std.bytes.store_u64_le_slice(mut dst_vtx, dst_base + off, w)
@@ -316,21 +368,19 @@ pub fn native_rsx_validate_vtx_attrib_layout(
         strides_16.len() < 16u64 {
         return -1i32
     }
-    let i: u64 = 0u64
-    while i < 16u64 {
-        let t = types_16[i]
-        let s = sizes_16[i]
-        let st = strides_16[i]
-        if t < 1u8 || t > 7u8 {
-            return -1i32
-        }
-        if s < 1u8 || s > 4u8 {
-            return -1i32
-        }
-        if st < 1u16 || st > VCO_MAX_VTX_STRIDE {
-            return -1i32
-        }
-        i += 1u64
+    let one8 = std.simd.u8x16.splat(1u8)
+    let seven8 = std.simd.u8x16.splat(7u8)
+    let four8 = std.simd.u8x16.splat(4u8)
+    let types_v = std.simd.u8x16.load(types_16, 0u64)
+    let sizes_v = std.simd.u8x16.load(sizes_16, 0u64)
+    let strides_v = std.simd.u16x16.load_slice(strides_16, 0u64)
+    let one16 = std.simd.u16x16.splat(1u16)
+    let max16 = std.simd.u16x16.splat(VCO_MAX_VTX_STRIDE)
+    let t_ok = (types_v >= one8) & (types_v <= seven8)
+    let s_ok = (sizes_v >= one8) & (sizes_v <= four8)
+    let st_ok = (strides_v >= one16) & (strides_v <= max16)
+    if std.simd.boolx16.bitmask(t_ok & s_ok & st_ok) != 0xFFFFu32 {
+        return -1i32
     }
     std.u32.popcount(enabled_mask & 0xFFFFu32).to_i32()
 }
